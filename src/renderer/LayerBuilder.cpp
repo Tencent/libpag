@@ -1531,6 +1531,9 @@ class LayerBuilderContext {
       default:
         break;
     }
+    if (result != nullptr) {
+      result->setSourceTag(node);
+    }
     return result;
   }
 

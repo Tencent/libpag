@@ -120,6 +120,7 @@
 #include "tgfx/core/Typeface.h"
 #include "tgfx/layers/DisplayList.h"
 #include "tgfx/layers/Layer.h"
+#include "tgfx/layers/VectorDraw.h"
 #include "tgfx/layers/VectorLayer.h"
 #include "tgfx/layers/filters/BlendFilter.h"
 #include "tgfx/layers/filters/BlurFilter.h"
@@ -1021,6 +1022,55 @@ PAGX_TEST(PAGXTest, StaticBuildDoesNotWriteTextProductsToTemplate) {
   ASSERT_TRUE(scene != nullptr);
   EXPECT_NE(text->glyphData->textBlob, nullptr);
   EXPECT_NE(font->renderCache, nullptr);
+}
+
+class SourceTagDrawSink final : public tgfx::VectorDrawSink {
+ public:
+  void drawShape(const tgfx::VectorDrawOp& op) override {
+    shapeTags.push_back(op.sourceTag);
+  }
+
+  void drawGlyphRun(const tgfx::VectorDrawOp& op) override {
+    glyphTags.push_back(op.sourceTag);
+  }
+
+  void drawOwnGeometry(const tgfx::VectorDrawOp& op) override {
+    ownTags.push_back(op.sourceTag);
+  }
+
+  std::vector<const void*> shapeTags = {};
+  std::vector<const void*> glyphTags = {};
+  std::vector<const void*> ownTags = {};
+};
+
+/**
+ * T02: an export build attaches the authored PAGX element to every prepared draw so exporters can
+ * recover element identity without re-walking the element tree.
+ */
+PAGX_TEST(PAGXTest, ExportBuildTagsVectorDrawsWithSourceElements) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  auto* rectangle = doc->makeNode<pagx::Rectangle>();
+  rectangle->position = {50, 50};
+  rectangle->size = {40, 40};
+  auto* fill = doc->makeNode<pagx::Fill>();
+  auto* solid = doc->makeNode<pagx::SolidColor>();
+  solid->color = {1, 0, 0, 1};
+  fill->color = solid;
+  layer->contents = {rectangle, fill};
+  doc->layers.push_back(layer);
+  doc->applyLayout();
+
+  auto build = pagx::LayerBuilder::BuildWithMap(doc.get(), true);
+  auto it = build.layerMap.find(layer);
+  ASSERT_TRUE(it != build.layerMap.end());
+  ASSERT_TRUE(it->second != nullptr);
+  ASSERT_EQ(it->second->type(), tgfx::LayerType::Vector);
+  auto* vectorLayer = static_cast<tgfx::VectorLayer*>(it->second.get());
+  SourceTagDrawSink sink = {};
+  ASSERT_TRUE(vectorLayer->prepareDraws(&sink));
+  ASSERT_EQ(sink.shapeTags.size(), 1u);
+  EXPECT_EQ(sink.shapeTags[0], rectangle);
 }
 
 /**
