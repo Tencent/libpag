@@ -567,6 +567,8 @@ class PreparedDrawCollector : public tgfx::VectorDrawSink {
 };
 
 class SVGWriter {
+  friend class SVGExporter;
+
  public:
   SVGWriter(SVGBuilder* defs, SVGWriterContext* context, int indentSpaces = 2,
             bool convertTextToPath = true, LayoutContext* layoutContext = nullptr,
@@ -730,6 +732,9 @@ class SVGWriter {
   const LayerBuildResult& ensureBuildResult();
 
   bool rasterizeLayerAsImage(SVGBuilder& out, const Layer* layer);
+
+  // Bakes the full scene when backdrop-dependent layer styles make a local vector patch unsafe.
+  bool writeDocumentBackdropBake(SVGBuilder& out, float scale);
 
   // True when the layer's contents can be emitted from the prepared tgfx draws without losing
   // authored structure: only primitives plus background Fill/Stroke, no animation or modifiers.
@@ -4717,6 +4722,53 @@ bool SVGWriter::rasterizeLayerAsImage(SVGBuilder& out, const Layer* layer) {
   return true;
 }
 
+bool SVGWriter::writeDocumentBackdropBake(SVGBuilder& out, float scale) {
+  auto& buildResult = ensureBuildResult();
+  if (buildResult.root == nullptr) {
+    addWarning("backdrop bake failed: the document produced no render tree.", "backdrop-baked",
+               SVGDiagnosticAction::Rejected);
+    _rejected = true;
+    return false;
+  }
+  auto bounds = buildResult.root->getBounds();
+  if (bounds.isEmpty()) {
+    addWarning("backdrop bake failed: the rendered scene has empty bounds.", "backdrop-baked",
+               SVGDiagnosticAction::Rejected);
+    _rejected = true;
+    return false;
+  }
+  double pixelWidth = std::ceil(static_cast<double>(bounds.width()) * scale);
+  double pixelHeight = std::ceil(static_cast<double>(bounds.height()) * scale);
+  if (pixelWidth * pixelHeight > static_cast<double>(_budget.maxRasterPixels) ||
+      pixelWidth > static_cast<double>(_budget.maxRasterEdge) ||
+      pixelHeight > static_cast<double>(_budget.maxRasterEdge)) {
+    addWarning("backdrop bake skipped: the scene exceeds the raster budget.", "budget-exceeded",
+               SVGDiagnosticAction::Rejected);
+    _rejected = true;
+    return false;
+  }
+  auto pngData = RenderLayerCompositeWithBackdrop(&_gpu, buildResult.root, buildResult.root, scale);
+  if (!pngData || pngData->size() == 0) {
+    addWarning("backdrop bake failed: the renderer produced no pixel data.", "backdrop-baked",
+               SVGDiagnosticAction::Rejected);
+    _rejected = true;
+    return false;
+  }
+  out.openElement("image");
+  out.addAttribute("href",
+                   "data:image/png;base64," + Base64Encode(pngData->bytes(), pngData->size()));
+  out.addRequiredAttribute("x", bounds.left);
+  out.addRequiredAttribute("y", bounds.top);
+  out.addRequiredAttribute("width", bounds.width());
+  out.addRequiredAttribute("height", bounds.height());
+  out.closeElementSelfClosing();
+  addWarning(
+      "document contains backdrop-dependent layer styles; the full scene was baked into "
+      "one image and the vector prefix was replaced.",
+      "backdrop-baked", SVGDiagnosticAction::Approximated);
+  return true;
+}
+
 //==============================================================================
 // SVGWriter – element list and layer writing
 //==============================================================================
@@ -5425,6 +5477,58 @@ static void CollectDocumentFonts(const PAGXDocument* doc, std::vector<Font*>* fo
   }
 }
 
+static bool LayerHasExcludeChildEffectsStyle(const Layer* layer) {
+  if (layer == nullptr) {
+    return false;
+  }
+  for (const auto* style : layer->styles) {
+    if (style != nullptr && style->excludeChildEffects) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool LayerHasBackdropStyle(const Layer* layer) {
+  if (layer == nullptr) {
+    return false;
+  }
+  for (const auto* style : layer->styles) {
+    if (style == nullptr) {
+      continue;
+    }
+    if (style->nodeType() == NodeType::BackgroundBlurStyle ||
+        style->nodeType() == NodeType::GlassStyle) {
+      return true;
+    }
+  }
+  for (const auto* child : layer->children) {
+    if (LayerHasBackdropStyle(child)) {
+      return true;
+    }
+  }
+  if (layer->composition != nullptr) {
+    for (const auto* compLayer : layer->composition->layers) {
+      if (LayerHasBackdropStyle(compLayer)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+static bool DocumentHasBackdropStyle(const PAGXDocument* document) {
+  if (document == nullptr) {
+    return false;
+  }
+  for (const auto* layer : document->layers) {
+    if (LayerHasBackdropStyle(layer)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer) {
   // An animated visibility channel turns the layer into a lasting SMIL host, so the static invisible
   // state must not elide the element that carries the animation. A hidden layer is skipped
@@ -5453,6 +5557,29 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer) {
   // computes the final glyph matrices with the same tgfx algorithm.
   if (features.hasTextPath && CanBakeTextPaths(layer->contents)) {
     features.hasTextPath = false;
+  }
+  // excludeChildEffects selects a style input that excludes the children's own effects. Building
+  // that independent input in SVG would require re-recording a partial subtree, so the layer is
+  // baked with the renderer tree, which already applies the flag exactly.
+  bool exactStyleBake = LayerHasExcludeChildEffectsStyle(layer);
+  if (exactStyleBake) {
+    if (_rejectUnsupported || animated) {
+      addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
+                     "' uses excludeChildEffects and cannot be represented as vector or frozen.",
+                 "style-exclude-child-effects", SVGDiagnosticAction::Rejected);
+      _rejected = true;
+      return;
+    }
+    if (_bakeUnsupported) {
+      if (!rasterizeLayerAsImage(out, layer)) {
+        addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
+                       "' failed the excludeChildEffects bake.",
+                   "style-exclude-child-effects", SVGDiagnosticAction::Rejected);
+        _rejected = true;
+        return;
+      }
+      return;
+    }
   }
   // VectorOnly rejects content that cannot be expressed without a new effect bitmap instead of
   // silently degrading it.
@@ -5888,6 +6015,32 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
     }
   }
 
+  // Backdrop-dependent styles (BackgroundBlurStyle / GlassStyle) sample pixels drawn before the
+  // layer. A local vector patch would consume the prefix twice, so PreserveAppearance bakes the
+  // complete closed scene instead; VectorOnly rejects and an animated scene cannot be frozen.
+  bool bakeBackdropDocument = false;
+  if (DocumentHasBackdropStyle(&doc)) {
+    if (options.staticPolicy == SVGStaticExportPolicy::VectorOnly ||
+        (options.staticPolicy == SVGStaticExportPolicy::PreserveAppearance &&
+         animationPlan != nullptr && !animationPlan->empty())) {
+      if (options.diagnostics != nullptr) {
+        SVGDiagnostic diagnostic = {};
+        diagnostic.reasonCode = "backdrop-requires-bake";
+        diagnostic.channelOrOutput = "layerStyles";
+        diagnostic.outputClass = "none";
+        diagnostic.stateSource = "template-static";
+        diagnostic.message =
+            "backdrop-dependent layer styles require a full-scene bake; the policy rejected it.";
+        diagnostic.action = SVGDiagnosticAction::Rejected;
+        options.diagnostics->push_back(std::move(diagnostic));
+      }
+      return {};
+    }
+    if (options.staticPolicy == SVGStaticExportPolicy::PreserveAppearance) {
+      bakeBackdropDocument = true;
+    }
+  }
+
   // Pre-pass: build WOFF2 fonts for embedded vector fonts. Only Font resources whose first glyph
   // carries vector outline data (Glyph.path, no Glyph.image) participate — bitmap CBDT fonts
   // remain on the per-glyph <image> rendering path because per-glyph scales/skews cannot be
@@ -5951,8 +6104,14 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
   svg.closeElementStart();
 
   SVGBuilder bodyContent(true, options.indent, 1);
-  for (const auto* layer : doc.layers) {
-    writer.writeLayer(bodyContent, layer);
+  if (bakeBackdropDocument) {
+    if (!writer.writeDocumentBackdropBake(bodyContent, safeRasterScale)) {
+      return {};
+    }
+  } else {
+    for (const auto* layer : doc.layers) {
+      writer.writeLayer(bodyContent, layer);
+    }
   }
   if (writer.rejected()) {
     return {};

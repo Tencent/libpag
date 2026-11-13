@@ -1452,10 +1452,10 @@ PAGX_TEST(PAGXSVGTest, SVGExport_ShadowSpreadUsesMorphology) {
 }
 
 /**
- * GlassStyle has no faithful SVG representation. The base vector content remains visible and no
- * empty filter is emitted.
+ * GlassStyle samples the backdrop, so PreserveAppearance bakes the complete scene into one image
+ * instead of leaving a vector prefix that would be composited twice.
  */
-PAGX_TEST(PAGXSVGTest, SVGExport_GlassStylePreservesBaseContent) {
+PAGX_TEST(PAGXSVGTest, SVGExport_GlassStyleBakesCompleteScene) {
   auto doc = pagx::PAGXDocument::Make(200, 200);
   auto layer = doc->makeNode<pagx::Layer>();
   auto rect = doc->makeNode<pagx::Rectangle>();
@@ -1471,9 +1471,53 @@ PAGX_TEST(PAGXSVGTest, SVGExport_GlassStylePreservesBaseContent) {
   doc->layers.push_back(layer);
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
-  EXPECT_NE(svg.find("<rect"), std::string::npos);
-  EXPECT_EQ(svg.find("<filter"), std::string::npos);
+  EXPECT_NE(svg.find("<image"), std::string::npos);
+  EXPECT_NE(svg.find("data:image/png;base64,"), std::string::npos);
   EXPECT_EQ(svg.find("GlassStyle"), std::string::npos);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_GlassStyleVectorOnlyRejected) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {100, 100};
+  rect->size = {120, 80};
+  auto* fill = doc->makeNode<pagx::Fill>();
+  auto* solid = doc->makeNode<pagx::SolidColor>();
+  solid->color = {0.2f, 0.4f, 0.8f, 1.0f};
+  fill->color = solid;
+  layer->contents = {rect, fill};
+  layer->styles.push_back(doc->makeNode<pagx::GlassStyle>());
+  doc->layers.push_back(layer);
+
+  pagx::SVGExportOptions options = {};
+  options.staticPolicy = pagx::SVGStaticExportPolicy::VectorOnly;
+  std::vector<pagx::SVGDiagnostic> diagnostics;
+  options.diagnostics = &diagnostics;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  EXPECT_TRUE(svg.empty());
+  ASSERT_FALSE(diagnostics.empty());
+  EXPECT_EQ(diagnostics.front().reasonCode, "backdrop-requires-bake");
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_GlassStyleBestEffortKeepsVector) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {100, 100};
+  rect->size = {120, 80};
+  auto* fill = doc->makeNode<pagx::Fill>();
+  auto* solid = doc->makeNode<pagx::SolidColor>();
+  solid->color = {0.2f, 0.4f, 0.8f, 1.0f};
+  fill->color = solid;
+  layer->contents = {rect, fill};
+  layer->styles.push_back(doc->makeNode<pagx::GlassStyle>());
+  doc->layers.push_back(layer);
+
+  pagx::SVGExportOptions options = {};
+  options.staticPolicy = pagx::SVGStaticExportPolicy::BestEffort;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  EXPECT_NE(svg.find("<rect"), std::string::npos);
 }
 
 /**
@@ -7147,14 +7191,12 @@ PAGX_TEST(PAGXSVGTest, SVGExport_BackdropStylesAreReported) {
   std::vector<std::string> warnings;
   auto svg = pagx::SVGExporter::ToSVG(*doc, {}, &warnings);
   EXPECT_FALSE(svg.empty());
-  size_t reported = 0;
+  EXPECT_NE(svg.find("<image"), std::string::npos);
+  bool reported = false;
   for (const auto& warning : warnings) {
-    if (warning.find("GlassStyle") != std::string::npos ||
-        warning.find("BackgroundBlurStyle") != std::string::npos) {
-      ++reported;
-    }
+    reported = reported || warning.find("backdrop-dependent layer styles") != std::string::npos;
   }
-  EXPECT_EQ(reported, 2u);
+  EXPECT_TRUE(reported);
 }
 
 // ST8: a TextBox run whose GlyphRun data yields no outline (here: no Font) is dropped, and the
