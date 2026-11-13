@@ -4735,6 +4735,51 @@ PAGX_TEST(PAGXSVGTest, SVGExport_RootSelectionFollowsDeclarationOrder) {
   EXPECT_NE(allSvg.find("<animate"), std::string::npos);
 }
 
+// T07.2: two mounts of the same Composition resolve the same binding against their own driver.
+// Offsets and pause scopes stay per instance; one paused sibling does not pause the others.
+PAGX_TEST(PAGXSVGTest, SVGExport_CompositionInstancesKeepIndependentTiming) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* composition = doc->makeNode<pagx::Composition>("comp");
+  auto* inner = doc->makeNode<pagx::Layer>("inner");
+  auto* rect = doc->makeNode<pagx::Rectangle>("innerRect");
+  rect->position = {100, 100};
+  rect->size = {100, 100};
+  inner->contents = {rect, MakeSolidFillSVG(doc.get(), 1, 0, 0)};
+  composition->layers = {inner};
+
+  auto* mountA = doc->makeNode<pagx::Layer>("a");
+  mountA->composition = composition;
+  AttachTimeline(mountA, "anim", 0, true);
+  auto* mountB = doc->makeNode<pagx::Layer>("b");
+  mountB->composition = composition;
+  AttachTimeline(mountB, "anim", 30, true);
+  auto* mountC = doc->makeNode<pagx::Layer>("c");
+  mountC->composition = composition;
+  AttachTimeline(mountC, "anim", -15, false);
+  doc->layers = {mountA, mountB, mountC};
+
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "innerRect");
+  auto* width = MakeChannel<float>(doc.get(), object, "size.width");
+  width->keyframes.push_back({0, 100.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  width->keyframes.push_back({60, 60.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  size_t widthTracks = 0;
+  auto pos = std::string::npos;
+  while ((pos = svg.find("attributeName=\"width\"", pos + 1)) != std::string::npos) {
+    ++widthTracks;
+  }
+  EXPECT_EQ(widthTracks, 3u);
+  EXPECT_NE(svg.find("begin=\"0.5s\""), std::string::npos);
+  size_t pausedTracks = 0;
+  pos = std::string::npos;
+  while ((pos = svg.find("begin=\"indefinite\"", pos + 1)) != std::string::npos) {
+    ++pausedTracks;
+  }
+  EXPECT_EQ(pausedTracks, 4u);
+}
+
 // F10: animations inside a mask layer reach the actual <mask>/<clipPath> host, and a Strict
 // rejection inside the mask propagates to the whole export.
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimMaskContent) {

@@ -68,6 +68,14 @@ class SVGAnimationPlan {
     return _bindings.empty();
   }
 
+  /**
+   * Every binding in the plan, keyed by target node. Instance overlays use this to replace the
+   * timeline of each binding with the driver of the emitting composition instance.
+   */
+  const std::unordered_map<const Node*, std::vector<SVGAnimationBinding>>& AllBindings() const {
+    return _bindings;
+  }
+
   bool rejected() const {
     return _rejected;
   }

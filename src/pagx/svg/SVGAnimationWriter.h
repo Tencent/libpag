@@ -18,8 +18,12 @@
 
 #pragma once
 
+#include <deque>
 #include <string>
+#include <unordered_map>
 #include <vector>
+#include "pagx/nodes/AnimationTimeline.h"
+#include "pagx/svg/SVGAnimationPlan.h"
 #include "pagx/types/Matrix.h"
 
 namespace pagx {
@@ -80,6 +84,28 @@ class SVGAnimationWriter {
   const SVGAnimationPlan* plan() const {
     return _plan;
   }
+
+  /**
+   * Pushes the timeline drivers of one Composition instance. Bindings emitted while the instance
+   * is active use the instance's offset and pause state instead of the document-wide fallback.
+   * Same-id drivers aggregate: any paused driver pauses every track of that id in this instance.
+   */
+  void BeginInstance(const Layer* instance);
+
+  /**
+   * Pops the most recently pushed instance.
+   */
+  void EndInstance();
+
+  /**
+   * Instance-aware binding lookup. Checks the active instance overlays first, then the base plan.
+   */
+  const SVGAnimationBinding* FindBinding(const Node* node, const char* channelName) const;
+
+  /**
+   * Instance-aware binding list for a node.
+   */
+  const std::vector<SVGAnimationBinding>* BindingsFor(const Node* node) const;
 
   SVGAnimationWriter(const SVGAnimationWriter&) = delete;
   SVGAnimationWriter& operator=(const SVGAnimationWriter&) = delete;
@@ -375,7 +401,13 @@ class SVGAnimationWriter {
   float MaxChannelMagnitude(const Node* node, const char* channelName, float fallback) const;
 
  private:
+  struct AnimationOverlay {
+    std::unordered_map<const Node*, std::vector<SVGAnimationBinding>> bindings = {};
+    std::deque<AnimationTimeline> timelines = {};
+  };
+
   const SVGAnimationPlan* _plan = nullptr;
+  std::vector<AnimationOverlay> _overlays = {};
   std::vector<std::string>* _warnings = nullptr;
   // Used to allocate transient Polystar snapshots while sampling dynamic geometry. The document
   // owns them until the exporter's ModifierResolver cleans up its generated nodes.

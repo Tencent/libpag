@@ -592,6 +592,17 @@ class SVGWriter {
 
   void writeLayer(SVGBuilder& out, const Layer* layer);
 
+  /**
+   * Pushes/pops the timeline drivers of one emitted Composition instance.
+   */
+  void BeginLayerInstance(const Layer* layer) {
+    _animWriter.BeginInstance(layer);
+  }
+
+  void EndLayerInstance() {
+    _animWriter.EndInstance();
+  }
+
  private:
   SVGBuilder* _defs = nullptr;
   SVGWriterContext* _context = nullptr;
@@ -5757,6 +5768,10 @@ void SVGWriter::writeLayerBody(SVGBuilder& out, const Layer* layer, float perChi
     }
   }
   if (hasComposition) {
+    bool instanceDriven = !layer->timelines.empty();
+    if (instanceDriven) {
+      BeginLayerInstance(layer);
+    }
     for (const auto* compLayer : layer->composition->layers) {
       if (perChildAlpha < 1.0f) {
         out.openElement("g");
@@ -5767,6 +5782,9 @@ void SVGWriter::writeLayerBody(SVGBuilder& out, const Layer* layer, float perChi
       } else {
         writeLayer(out, compLayer);
       }
+    }
+    if (instanceDriven) {
+      EndLayerInstance();
     }
   }
   for (const auto* child : layer->children) {
@@ -6110,7 +6128,13 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
     }
   } else {
     for (const auto* layer : doc.layers) {
-      writer.writeLayer(bodyContent, layer);
+      if (layer != nullptr && !layer->timelines.empty()) {
+        writer.BeginLayerInstance(layer);
+        writer.writeLayer(bodyContent, layer);
+        writer.EndLayerInstance();
+      } else {
+        writer.writeLayer(bodyContent, layer);
+      }
     }
   }
   if (writer.rejected()) {

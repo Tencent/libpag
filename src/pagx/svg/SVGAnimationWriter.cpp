@@ -1063,6 +1063,81 @@ SVGAnimationWriter::SVGAnimationWriter(const SVGAnimationPlan* plan,
       _maxSamplesPerTrack(maxSamplesPerTrack) {
 }
 
+void SVGAnimationWriter::BeginInstance(const Layer* instance) {
+  AnimationOverlay overlay = {};
+  std::unordered_map<std::string, AnimationTimeline> drivers = {};
+  if (instance != nullptr) {
+    for (const auto& timeline : instance->timelines) {
+      if (timeline == nullptr || timeline->timelineType() != TimelineType::Animation) {
+        continue;
+      }
+      const auto* animationTimeline = static_cast<const AnimationTimeline*>(timeline.get());
+      auto inserted = drivers.emplace(animationTimeline->animationId, *animationTimeline);
+      if (!inserted.second && !animationTimeline->playing) {
+        inserted.first->second.playing = false;
+      }
+    }
+  }
+  if (_plan != nullptr) {
+    for (const auto& entry : _plan->AllBindings()) {
+      std::vector<SVGAnimationBinding> bindings = entry.second;
+      for (auto& binding : bindings) {
+        if (binding.animation == nullptr) {
+          continue;
+        }
+        auto driver = drivers.find(binding.animation->id);
+        if (driver == drivers.end()) {
+          continue;
+        }
+        overlay.timelines.push_back(driver->second);
+        binding.timeline = &overlay.timelines.back();
+      }
+      overlay.bindings.emplace(entry.first, std::move(bindings));
+    }
+  }
+  _overlays.push_back(std::move(overlay));
+}
+
+void SVGAnimationWriter::EndInstance() {
+  if (!_overlays.empty()) {
+    _overlays.pop_back();
+  }
+}
+
+const SVGAnimationBinding* SVGAnimationWriter::FindBinding(const Node* node,
+                                                           const char* channelName) const {
+  if (node == nullptr || channelName == nullptr) {
+    return nullptr;
+  }
+  for (auto it = _overlays.rbegin(); it != _overlays.rend(); ++it) {
+    auto found = it->bindings.find(node);
+    if (found == it->bindings.end()) {
+      continue;
+    }
+    const SVGAnimationBinding* result = nullptr;
+    for (const auto& binding : found->second) {
+      if (binding.channel != nullptr && binding.channel->name == channelName) {
+        result = &binding;
+      }
+    }
+    return result;
+  }
+  return _plan != nullptr ? _plan->Find(node, channelName) : nullptr;
+}
+
+const std::vector<SVGAnimationBinding>* SVGAnimationWriter::BindingsFor(const Node* node) const {
+  if (node == nullptr) {
+    return nullptr;
+  }
+  for (auto it = _overlays.rbegin(); it != _overlays.rend(); ++it) {
+    auto found = it->bindings.find(node);
+    if (found != it->bindings.end()) {
+      return &found->second;
+    }
+  }
+  return _plan != nullptr ? _plan->BindingsFor(node) : nullptr;
+}
+
 size_t SVGAnimationWriter::MaxSamplesForTrack() const {
   return std::min(MaxPathDataSamples, _maxSamplesPerTrack);
 }
@@ -1074,7 +1149,7 @@ void SVGAnimationWriter::AddWarning(std::string message) const {
 }
 
 bool SVGAnimationWriter::HasLayerAnimates(const Layer* layer) const {
-  return _plan != nullptr && _plan->BindingsFor(layer) != nullptr;
+  return _plan != nullptr && BindingsFor(layer) != nullptr;
 }
 
 bool SVGAnimationWriter::HasPainterAnimates(const Fill* fill, const Stroke* stroke) const {
@@ -1082,15 +1157,15 @@ bool SVGAnimationWriter::HasPainterAnimates(const Fill* fill, const Stroke* stro
 }
 
 bool SVGAnimationWriter::HasGroupAnimates(const Group* group) const {
-  return _plan != nullptr && _plan->BindingsFor(group) != nullptr;
+  return _plan != nullptr && BindingsFor(group) != nullptr;
 }
 
 bool SVGAnimationWriter::HasPainterOpacityAnimates(const Fill* fill, const Stroke* stroke) const {
   if (_plan == nullptr) {
     return false;
   }
-  return _plan->Find(fill, "alpha") != nullptr || _plan->Find(fill, "color") != nullptr ||
-         _plan->Find(stroke, "alpha") != nullptr || _plan->Find(stroke, "color") != nullptr;
+  return FindBinding(fill, "alpha") != nullptr || FindBinding(fill, "color") != nullptr ||
+         FindBinding(stroke, "alpha") != nullptr || FindBinding(stroke, "color") != nullptr;
 }
 
 bool SVGAnimationWriter::HasElementOpacityAnimates(const SVGGroupTransformStep* steps,
@@ -1099,7 +1174,7 @@ bool SVGAnimationWriter::HasElementOpacityAnimates(const SVGGroupTransformStep* 
     return false;
   }
   for (size_t i = 0; i < count; ++i) {
-    if (_plan->Find(steps[i].group, "alpha") != nullptr) {
+    if (FindBinding(steps[i].group, "alpha") != nullptr) {
       return true;
     }
   }
@@ -1120,7 +1195,7 @@ bool SVGAnimationWriter::WriteElementOpacityAnimates(XMLBuilder& out,
   std::vector<const Channel*> perStep(count, nullptr);
   std::vector<Frame> frames;
   for (size_t i = 0; i < count; ++i) {
-    auto* binding = _plan->Find(steps[i].group, "alpha");
+    auto* binding = FindBinding(steps[i].group, "alpha");
     if (binding == nullptr) {
       continue;
     }
@@ -1236,23 +1311,23 @@ bool SVGAnimationWriter::HasFilterAnimates(const Node* node) const {
   if (_plan == nullptr || node == nullptr) {
     return false;
   }
-  return _plan->Find(node, "blurX") != nullptr || _plan->Find(node, "blurY") != nullptr ||
-         _plan->Find(node, "offsetX") != nullptr || _plan->Find(node, "offsetY") != nullptr ||
-         _plan->Find(node, "color") != nullptr;
+  return FindBinding(node, "blurX") != nullptr || FindBinding(node, "blurY") != nullptr ||
+         FindBinding(node, "offsetX") != nullptr || FindBinding(node, "offsetY") != nullptr ||
+         FindBinding(node, "color") != nullptr;
 }
 
 bool SVGAnimationWriter::HasFilterBlurAnimates(const Node* node) const {
   if (_plan == nullptr || node == nullptr) {
     return false;
   }
-  return _plan->Find(node, "blurX") != nullptr || _plan->Find(node, "blurY") != nullptr;
+  return FindBinding(node, "blurX") != nullptr || FindBinding(node, "blurY") != nullptr;
 }
 
 bool SVGAnimationWriter::HasFilterOffsetAnimates(const Node* node) const {
   if (_plan == nullptr || node == nullptr) {
     return false;
   }
-  return _plan->Find(node, "offsetX") != nullptr || _plan->Find(node, "offsetY") != nullptr;
+  return FindBinding(node, "offsetX") != nullptr || FindBinding(node, "offsetY") != nullptr;
 }
 
 float SVGAnimationWriter::MaxChannelValue(const Node* node, const char* channelName,
@@ -1260,7 +1335,7 @@ float SVGAnimationWriter::MaxChannelValue(const Node* node, const char* channelN
   if (_plan == nullptr || node == nullptr) {
     return fallback;
   }
-  auto* binding = _plan->Find(node, channelName);
+  auto* binding = FindBinding(node, channelName);
   if (binding == nullptr || binding->channel->valueType() != ChannelValueType::Float) {
     return fallback;
   }
@@ -1277,7 +1352,7 @@ float SVGAnimationWriter::MaxChannelMagnitude(const Node* node, const char* chan
   if (_plan == nullptr || node == nullptr) {
     return fallback;
   }
-  auto* binding = _plan->Find(node, channelName);
+  auto* binding = FindBinding(node, channelName);
   if (binding == nullptr || binding->channel->valueType() != ChannelValueType::Float) {
     return fallback;
   }
@@ -1293,8 +1368,8 @@ bool SVGAnimationWriter::WriteFilterBlurAnimates(XMLBuilder& out, const Node* no
   if (_plan == nullptr || node == nullptr) {
     return false;
   }
-  auto* xBinding = _plan->Find(node, "blurX");
-  auto* yBinding = _plan->Find(node, "blurY");
+  auto* xBinding = FindBinding(node, "blurX");
+  auto* yBinding = FindBinding(node, "blurY");
   if (xBinding == nullptr && yBinding == nullptr) {
     return false;
   }
@@ -1351,8 +1426,8 @@ bool SVGAnimationWriter::WriteFilterOffsetAnimates(XMLBuilder& out, const Node* 
   if (_plan == nullptr || node == nullptr) {
     return false;
   }
-  auto* xBinding = _plan->Find(node, "offsetX");
-  auto* yBinding = _plan->Find(node, "offsetY");
+  auto* xBinding = FindBinding(node, "offsetX");
+  auto* yBinding = FindBinding(node, "offsetY");
   if (xBinding == nullptr && yBinding == nullptr) {
     return false;
   }
@@ -1383,7 +1458,7 @@ bool SVGAnimationWriter::HasFloodColorAnimates(const Node* node, const char* cha
   if (_plan == nullptr || node == nullptr || channelName == nullptr) {
     return false;
   }
-  auto* binding = _plan->Find(node, channelName);
+  auto* binding = FindBinding(node, channelName);
   return binding != nullptr && binding->channel->valueType() == ChannelValueType::Color;
 }
 
@@ -1396,7 +1471,7 @@ bool SVGAnimationWriter::WriteFloodColorAnimates(XMLBuilder& out, const Node* no
   if (_plan == nullptr || node == nullptr || channelName == nullptr) {
     return false;
   }
-  auto* binding = _plan->Find(node, channelName);
+  auto* binding = FindBinding(node, channelName);
   if (binding == nullptr || binding->channel->valueType() != ChannelValueType::Color) {
     return false;
   }
@@ -1434,7 +1509,7 @@ bool SVGAnimationWriter::HasShapeGeometryAnimates(const Node* element) const {
       isRectangle ? RectangleGeometryChannelNames : EllipseGeometryChannelNames;
   int count = isRectangle ? RectangleGeometryChannelCount : EllipseGeometryChannelCount;
   for (int i = 0; i < count; ++i) {
-    if (_plan->Find(element, names[i]) != nullptr) {
+    if (FindBinding(element, names[i]) != nullptr) {
       return true;
     }
   }
@@ -1485,7 +1560,7 @@ bool SVGAnimationWriter::WriteShapeGeometryAnimates(XMLBuilder& out, const Node*
   int animatedCount = 0;
   std::vector<Frame> frames;
   for (int i = 0; i < count; ++i) {
-    auto* binding = _plan->Find(element, names[i]);
+    auto* binding = FindBinding(element, names[i]);
     if (binding == nullptr) {
       continue;
     }
@@ -1518,7 +1593,7 @@ bool SVGAnimationWriter::WriteShapeGeometryAnimates(XMLBuilder& out, const Node*
     CollectSegmentSplines(singleChannel, frames, &splines, &useSpline);
   } else {
     for (int i = 0; i < count; ++i) {
-      auto* binding = _plan->Find(element, names[i]);
+      auto* binding = FindBinding(element, names[i]);
       if (binding != nullptr && HasBezierKeyframes(binding->channel)) {
         DensifyFrames(&frames, 8);
         break;
@@ -1542,23 +1617,23 @@ bool SVGAnimationWriter::WriteShapeGeometryAnimates(XMLBuilder& out, const Node*
     Point position = basePosition;
     Size size = baseSize;
     float roundness = baseRoundness;
-    auto* binding = _plan->Find(element, "position.x");
+    auto* binding = FindBinding(element, "position.x");
     if (binding != nullptr) {
       position.x = EvaluateChannelFloat(binding->channel, frame);
     }
-    binding = _plan->Find(element, "position.y");
+    binding = FindBinding(element, "position.y");
     if (binding != nullptr) {
       position.y = EvaluateChannelFloat(binding->channel, frame);
     }
-    binding = _plan->Find(element, "size.width");
+    binding = FindBinding(element, "size.width");
     if (binding != nullptr) {
       size.width = EvaluateChannelFloat(binding->channel, frame);
     }
-    binding = _plan->Find(element, "size.height");
+    binding = FindBinding(element, "size.height");
     if (binding != nullptr) {
       size.height = EvaluateChannelFloat(binding->channel, frame);
     }
-    binding = isRectangle ? _plan->Find(element, "roundness") : nullptr;
+    binding = isRectangle ? FindBinding(element, "roundness") : nullptr;
     if (binding != nullptr) {
       roundness = EvaluateChannelFloat(binding->channel, frame);
     }
@@ -1641,7 +1716,7 @@ bool SVGAnimationWriter::WriteElementTransformAnimates(XMLBuilder& out,
   std::vector<Frame> frames;
   for (size_t i = 0; i < count; ++i) {
     for (int c = 0; c < GroupTransformChannelCount; ++c) {
-      auto* binding = _plan->Find(steps[i].group, GroupTransformChannelNames[c]);
+      auto* binding = FindBinding(steps[i].group, GroupTransformChannelNames[c]);
       if (binding == nullptr) {
         continue;
       }
@@ -1683,7 +1758,7 @@ bool SVGAnimationWriter::WriteElementTransformAnimates(XMLBuilder& out,
   } else {
     for (size_t i = 0; i < count; ++i) {
       for (int c = 0; c < GroupTransformChannelCount; ++c) {
-        auto* binding = _plan->Find(steps[i].group, GroupTransformChannelNames[c]);
+        auto* binding = FindBinding(steps[i].group, GroupTransformChannelNames[c]);
         if (binding != nullptr && HasBezierKeyframes(binding->channel)) {
           DensifyFrames(&frames, 8);
           i = count;
@@ -1718,7 +1793,7 @@ bool SVGAnimationWriter::WriteElementTransformAnimates(XMLBuilder& out,
   bool rotationOnly = false;
   if (animatedChannels == 1 && count == 1) {
     const auto* group = steps[0].group;
-    auto* rotationBinding = _plan->Find(group, "rotation");
+    auto* rotationBinding = FindBinding(group, "rotation");
     rotationOnly = rotationBinding != nullptr && group->scale.x == 1.0f && group->scale.y == 1.0f &&
                    group->skew == 0.0f;
     if (rotationOnly) {
@@ -1764,13 +1839,13 @@ bool SVGAnimationWriter::WriteLayerTransformAnimates(XMLBuilder& out, const Laye
     keyTimes.push_back(std::clamp(static_cast<double>(frame) / span, 0.0, 1.0));
   }
   std::vector<float> rotationDegrees;
-  auto* rotationBinding = _plan->Find(layer, "rotation.z");
+  auto* rotationBinding = FindBinding(layer, "rotation.z");
   bool rotationOnly =
-      rotationBinding != nullptr && _plan->Find(layer, "matrix") == nullptr &&
-      _plan->Find(layer, "x") == nullptr && _plan->Find(layer, "y") == nullptr &&
-      _plan->Find(layer, "scale.x") == nullptr && _plan->Find(layer, "scale.y") == nullptr &&
-      _plan->Find(layer, "skew.x") == nullptr && _plan->Find(layer, "skew.y") == nullptr &&
-      _plan->Find(layer, "anchor.x") == nullptr && _plan->Find(layer, "anchor.y") == nullptr &&
+      rotationBinding != nullptr && FindBinding(layer, "matrix") == nullptr &&
+      FindBinding(layer, "x") == nullptr && FindBinding(layer, "y") == nullptr &&
+      FindBinding(layer, "scale.x") == nullptr && FindBinding(layer, "scale.y") == nullptr &&
+      FindBinding(layer, "skew.x") == nullptr && FindBinding(layer, "skew.y") == nullptr &&
+      FindBinding(layer, "anchor.x") == nullptr && FindBinding(layer, "anchor.y") == nullptr &&
       layer->scaleX == 1.0f && layer->scaleY == 1.0f && layer->skewX == 0.0f &&
       layer->skewY == 0.0f;
   if (rotationOnly) {
@@ -1800,7 +1875,7 @@ Matrix SVGAnimationWriter::LayerTransformBaseMatrix(const Layer* layer) const {
 }
 
 bool SVGAnimationWriter::WriteVisibilityAnimate(XMLBuilder& out, const Node* target) {
-  auto* binding = _plan->Find(target, "visible");
+  auto* binding = FindBinding(target, "visible");
   if (binding == nullptr || binding->channel->valueType() != ChannelValueType::Bool) {
     return false;
   }
@@ -1845,7 +1920,7 @@ bool SVGAnimationWriter::WriteChannelAnimateClamped(XMLBuilder& out, const Node*
                                                     const char* channelName,
                                                     const char* attributeName, float minValue,
                                                     float maxValue) {
-  auto* binding = _plan->Find(target, channelName);
+  auto* binding = FindBinding(target, channelName);
   if (binding == nullptr || binding->channel->valueType() != ChannelValueType::Float) {
     return false;
   }
@@ -1889,18 +1964,18 @@ bool SVGAnimationWriter::HasStopAnimates(const ColorStop* stop) const {
   if (_plan == nullptr || stop == nullptr) {
     return false;
   }
-  return _plan->Find(stop, "offset") != nullptr || _plan->Find(stop, "color") != nullptr;
+  return FindBinding(stop, "offset") != nullptr || FindBinding(stop, "color") != nullptr;
 }
 
 bool SVGAnimationWriter::HasStopColorAnimates(const ColorStop* stop) const {
-  return _plan != nullptr && stop != nullptr && _plan->Find(stop, "color") != nullptr;
+  return _plan != nullptr && stop != nullptr && FindBinding(stop, "color") != nullptr;
 }
 
 bool SVGAnimationWriter::StopColorTrackIsWideGamut(const ColorStop* stop) const {
   if (!HasStopColorAnimates(stop)) {
     return false;
   }
-  auto* binding = _plan->Find(stop, "color");
+  auto* binding = FindBinding(stop, "color");
   if (binding->channel->valueType() != ChannelValueType::Color) {
     return false;
   }
@@ -1918,7 +1993,7 @@ bool SVGAnimationWriter::WriteStopAnimates(XMLBuilder& out, const ColorStop* sto
     return false;
   }
   bool wrote = WriteChannelAnimate(out, stop, "offset", "offset");
-  auto* colorBinding = _plan->Find(stop, "color");
+  auto* colorBinding = FindBinding(stop, "color");
   if (colorBinding == nullptr || colorBinding->channel->valueType() != ChannelValueType::Color) {
     return wrote;
   }
@@ -1950,16 +2025,16 @@ bool SVGAnimationWriter::HasGradientGeometryAnimates(const Node* gradient) const
   if (gradient->nodeType() == NodeType::LinearGradient) {
     static const char* names[] = {"startPoint.x", "startPoint.y", "endPoint.x", "endPoint.y"};
     for (const auto* name : names) {
-      if (_plan->Find(gradient, name) != nullptr) {
+      if (FindBinding(gradient, name) != nullptr) {
         return true;
       }
     }
     return false;
   }
   if (gradient->nodeType() == NodeType::RadialGradient) {
-    return _plan->Find(gradient, "center.x") != nullptr ||
-           _plan->Find(gradient, "center.y") != nullptr ||
-           _plan->Find(gradient, "radius") != nullptr;
+    return FindBinding(gradient, "center.x") != nullptr ||
+           FindBinding(gradient, "center.y") != nullptr ||
+           FindBinding(gradient, "radius") != nullptr;
   }
   return false;
 }
@@ -2171,15 +2246,15 @@ bool SVGAnimationWriter::HasTextPositionAnimates(const Node* text) const {
   if (_plan == nullptr || text == nullptr || text->nodeType() != NodeType::Text) {
     return false;
   }
-  return _plan->Find(text, "x") != nullptr || _plan->Find(text, "y") != nullptr;
+  return FindBinding(text, "x") != nullptr || FindBinding(text, "y") != nullptr;
 }
 
 bool SVGAnimationWriter::WriteTextPositionAnimates(XMLBuilder& out, const Node* node) {
   if (!HasTextPositionAnimates(node)) {
     return false;
   }
-  auto* xBinding = _plan->Find(node, "x");
-  auto* yBinding = _plan->Find(node, "y");
+  auto* xBinding = FindBinding(node, "x");
+  auto* yBinding = FindBinding(node, "y");
   if (xBinding != nullptr && yBinding != nullptr && xBinding->animation != yBinding->animation) {
     AddWarning("channels 'x' and 'y' on <Text> '" + node->id +
                "' belong to different animations; the translate track is dropped.");
@@ -2241,7 +2316,7 @@ bool SVGAnimationWriter::HasPolystarDataAnimates(const Node* polystar) const {
   if (_plan == nullptr || polystar == nullptr || polystar->nodeType() != NodeType::Polystar) {
     return false;
   }
-  auto* list = _plan->BindingsFor(polystar);
+  auto* list = BindingsFor(polystar);
   if (list == nullptr || list->empty()) {
     return false;
   }
@@ -2263,7 +2338,7 @@ bool SVGAnimationWriter::WritePolystarDataAnimates(XMLBuilder& out, const Node* 
     return false;
   }
   const auto* polystar = static_cast<const Polystar*>(node);
-  auto* list = _plan->BindingsFor(node);
+  auto* list = BindingsFor(node);
   const Animation* animation = list->front().animation;
   for (const auto& binding : *list) {
     if (binding.animation != animation) {
@@ -2399,7 +2474,7 @@ bool SVGAnimationWriter::HasNoiseSeedAnimates(const Node* noise) const {
   if (noise->nodeType() != NodeType::NoiseFilter && noise->nodeType() != NodeType::NoiseStyle) {
     return false;
   }
-  return _plan->Find(noise, "seed") != nullptr;
+  return FindBinding(noise, "seed") != nullptr;
 }
 
 bool SVGAnimationWriter::WriteNoiseSeedAnimates(XMLBuilder& out, const Node* noise) {
@@ -2426,7 +2501,7 @@ bool SVGAnimationWriter::HasAnimatedModifierScope(const std::vector<Element*>& s
       continue;
     }
     auto type = element->nodeType();
-    auto* list = _plan->BindingsFor(element);
+    auto* list = BindingsFor(element);
     if (list == nullptr || list->empty()) {
       continue;
     }
@@ -2455,7 +2530,7 @@ bool SVGAnimationWriter::HasBakedShapeAnimates(const Node* source) const {
   if (_plan == nullptr || source == nullptr) {
     return false;
   }
-  auto* list = _plan->BindingsFor(source);
+  auto* list = BindingsFor(source);
   if (list == nullptr || list->empty()) {
     return false;
   }
@@ -2524,7 +2599,7 @@ bool SVGAnimationWriter::BuildBakedShapeDataTrack(const Path* baked, ModifierRes
   std::vector<TrimPath*> animatedTrims;
   std::vector<RoundCorner*> animatedCorners;
   if (HasBakedShapeAnimates(source)) {
-    auto* list = _plan->BindingsFor(source);
+    auto* list = BindingsFor(source);
     if (list != nullptr) {
       for (const auto& binding : *list) {
         sampled.push_back({source, &binding});
@@ -2536,7 +2611,7 @@ bool SVGAnimationWriter::BuildBakedShapeDataTrack(const Path* baked, ModifierRes
       continue;
     }
     auto type = element->nodeType();
-    auto* list = _plan->BindingsFor(element);
+    auto* list = BindingsFor(element);
     if (list == nullptr || list->empty()) {
       continue;
     }
@@ -2810,7 +2885,7 @@ bool SVGAnimationWriter::WriteWrapTransformAnimates(XMLBuilder& out, const Node*
   int animatedChannels = 0;
   std::vector<Frame> frames;
   for (int i = 0; i < GroupTransformChannelCount; ++i) {
-    auto* binding = _plan->Find(node, GroupTransformChannelNames[i]);
+    auto* binding = FindBinding(node, GroupTransformChannelNames[i]);
     if (binding == nullptr) {
       continue;
     }
@@ -2877,7 +2952,7 @@ bool SVGAnimationWriter::HasShadowColorAnimates(const Node* owner) const {
   if (_plan == nullptr || owner == nullptr) {
     return false;
   }
-  auto* binding = _plan->Find(owner, "color");
+  auto* binding = FindBinding(owner, "color");
   return binding != nullptr && binding->channel->valueType() == ChannelValueType::Color;
 }
 
@@ -2885,7 +2960,7 @@ bool SVGAnimationWriter::WriteShadowColorAnimates(XMLBuilder& out, const Node* o
   if (!HasShadowColorAnimates(owner)) {
     return false;
   }
-  auto* binding = _plan->Find(owner, "color");
+  auto* binding = FindBinding(owner, "color");
   SmilTiming timing;
   if (!ResolveTiming(binding->animation, binding->timeline, &timing)) {
     return false;
@@ -2926,7 +3001,7 @@ bool SVGAnimationWriter::HasSpreadAnimates(const Node* owner) const {
   if (_plan == nullptr || owner == nullptr) {
     return false;
   }
-  auto* binding = _plan->Find(owner, "spread");
+  auto* binding = FindBinding(owner, "spread");
   return binding != nullptr && binding->channel->valueType() == ChannelValueType::Float;
 }
 
@@ -2934,7 +3009,7 @@ int SVGAnimationWriter::SpreadDirection(const Node* owner) const {
   if (!HasSpreadAnimates(owner)) {
     return 0;
   }
-  auto* binding = _plan->Find(owner, "spread");
+  auto* binding = FindBinding(owner, "spread");
   const auto* typed = static_cast<const TypedChannel<float>*>(binding->channel);
   bool hasPositive = false;
   bool hasNegative = false;
@@ -2958,7 +3033,7 @@ bool SVGAnimationWriter::WriteSpreadRadiusAnimates(XMLBuilder& out, const Node* 
   if (!HasSpreadAnimates(owner)) {
     return false;
   }
-  auto* binding = _plan->Find(owner, "spread");
+  auto* binding = FindBinding(owner, "spread");
   SmilTiming timing;
   if (!ResolveTiming(binding->animation, binding->timeline, &timing)) {
     return false;
@@ -2999,14 +3074,14 @@ bool SVGAnimationWriter::HasNoiseSizeAnimates(const Node* noise) const {
   if (noise->nodeType() != NodeType::NoiseFilter && noise->nodeType() != NodeType::NoiseStyle) {
     return false;
   }
-  return _plan->Find(noise, "size") != nullptr;
+  return FindBinding(noise, "size") != nullptr;
 }
 
 bool SVGAnimationWriter::WriteNoiseSizeAnimates(XMLBuilder& out, const Node* noise) {
   if (!HasNoiseSizeAnimates(noise)) {
     return false;
   }
-  auto* binding = _plan->Find(noise, "size");
+  auto* binding = FindBinding(noise, "size");
   SmilTiming timing;
   if (!ResolveTiming(binding->animation, binding->timeline, &timing)) {
     return false;
@@ -3043,8 +3118,8 @@ bool SVGAnimationWriter::WriteNoiseSizeAnimates(XMLBuilder& out, const Node* noi
 
 bool SVGAnimationWriter::WritePaintAnimates(XMLBuilder& out, const Node* painter,
                                             const char* paintAttribute, float alphaMultiplier) {
-  auto* colorBinding = _plan->Find(painter, "color");
-  auto* alphaBinding = _plan->Find(painter, "alpha");
+  auto* colorBinding = FindBinding(painter, "color");
+  auto* alphaBinding = FindBinding(painter, "alpha");
 
   float painterAlpha = 1.0f;
   const ColorSource* colorSource = nullptr;
@@ -3059,7 +3134,7 @@ bool SVGAnimationWriter::WritePaintAnimates(XMLBuilder& out, const Node* painter
       colorSource->nodeType() == NodeType::SolidColor) {
     // A SolidColor resource may be shared by several Fill / Stroke painters. Each consumer emits
     // its own SMIL track so every painted element follows the source binding.
-    colorBinding = _plan->Find(colorSource, "color");
+    colorBinding = FindBinding(colorSource, "color");
   }
   float colorAlpha = StaticColorAlpha(colorSource);
 
