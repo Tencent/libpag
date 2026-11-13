@@ -62,7 +62,8 @@ static void PrintUsage() {
       << "  --output <file>             Output file (default: <first input>.<format>)\n"
       << "  --format <format>           Output format (svg, pptx, html; inferred from --output "
          "extension)\n"
-      << "  --text-to-path              Convert text to path geometry (default: native text)\n"
+      << "  --text-to-path              Convert text to path geometry (pptx only; SVG uses\n"
+      << "                              --svg-text-mode)\n"
       << "\n"
       << "SVG options:\n"
       << "  --svg-indent <n>            Indentation spaces (default: 2, valid range: 0-16)\n"
@@ -109,7 +110,8 @@ static void PrintUsage() {
       << "                                                   # multi-slide deck (one slide per "
          "input)\n"
       << "  pagx export --input icon.pagx --svg-indent 4     # 4-space indent\n"
-      << "  pagx export --input icon.pagx --text-to-path     # convert text to paths\n"
+      << "  pagx export --input icon.pagx --output out.pptx --text-to-path\n"
+      << "                                                   # PPT: convert text to paths\n"
       << "  pagx export --input icon.pagx --output out.pptx --ppt-no-bake-unsupported\n"
       << "                                                   # keep unsupported features "
          "editable\n"
@@ -231,6 +233,12 @@ static int ParseOptions(int argc, char* argv[], ExportOptions* options) {
 
   if (options->format != "pptx" && options->inputFiles.size() > 1) {
     std::cerr << "pagx export: error: multiple --input files are only supported for pptx output\n";
+    return 1;
+  }
+
+  if (options->textToPath && options->format == "svg") {
+    std::cerr << "pagx export: error: --text-to-path is not applicable to SVG output; use "
+                 "--svg-text-mode instead\n";
     return 1;
   }
 

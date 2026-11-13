@@ -1432,6 +1432,13 @@ CLI_TEST(PAGXCliTest, Export_UnknownOption) {
   EXPECT_NE(ret, 0);
 }
 
+CLI_TEST(PAGXCliTest, Export_TextToPathRejectedForSVG) {
+  auto inputPath = TestResourcePath("render_basic.pagx");
+  auto ret = CallRun(pagx::cli::RunExport,
+                     {"export", "--text-to-path", "--format", "svg", "--input", inputPath});
+  EXPECT_NE(ret, 0);
+}
+
 CLI_TEST(PAGXCliTest, Export_MissingInput) {
   auto ret = CallRun(pagx::cli::RunExport, {"export"});
   EXPECT_NE(ret, 0);

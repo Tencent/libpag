@@ -8378,6 +8378,24 @@ PAGX_TEST(PAGXSVGTest, SVGExport_ToFileFailureKeepsExistingFile) {
   std::filesystem::remove(path);
 }
 
+// A zero budget field selects the built-in fixed default instead of becoming unlimited.
+PAGX_TEST(PAGXSVGTest, SVGExport_ZeroBudgetUsesDefaultLimits) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {50, 50};
+  rect->size = {40, 40};
+  layer->contents = {rect, MakeSolidFillSVG(doc.get(), 1, 0, 0)};
+  doc->layers.push_back(layer);
+
+  pagx::SVGExportOptions zeroBudget = {};
+  zeroBudget.budget = {};
+  auto zeroSvg = pagx::SVGExporter::ToSVG(*doc, zeroBudget);
+  auto defaultSvg = pagx::SVGExporter::ToSVG(*doc);
+  EXPECT_FALSE(zeroSvg.empty());
+  EXPECT_EQ(zeroSvg, defaultSvg);
+}
+
 // S6: hard budgets reject oversized output and cap multiplicative repeater expansion.
 PAGX_TEST(PAGXSVGTest, SVGExport_BudgetsCapOutputAndRepeaterCopies) {
   auto doc = pagx::PAGXDocument::Make(100, 100);
