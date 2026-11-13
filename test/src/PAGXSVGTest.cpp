@@ -4897,6 +4897,44 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimSolidColorSourceDrivesFill) {
   EXPECT_NE(svg.find("dur=\"1s\""), std::string::npos);
 }
 
+// M4.1: one SolidColor resource drives every Fill consumer; the track must fan out to each
+// emitted paint host instead of stopping at the first endpoint.
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimSolidColorSourceFansOutToAllConsumers) {
+  auto doc = pagx::PAGXDocument::Make(200, 100);
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  auto* rectA = doc->makeNode<pagx::Rectangle>("rectA");
+  rectA->position = {50, 50};
+  rectA->size = {40, 40};
+  auto* rectB = doc->makeNode<pagx::Rectangle>("rectB");
+  rectB->position = {150, 50};
+  rectB->size = {40, 40};
+  auto* fillA = doc->makeNode<pagx::Fill>("fillA");
+  auto* fillB = doc->makeNode<pagx::Fill>("fillB");
+  auto* solid = doc->makeNode<pagx::SolidColor>("sharedColor");
+  solid->color = {1, 0, 0, 1};
+  fillA->color = solid;
+  fillB->color = solid;
+  layer->contents = {rectA, fillA, rectB, fillB};
+  doc->layers.push_back(layer);
+
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "sharedColor");
+  auto* channel = MakeChannel<pagx::Color>(doc.get(), object, "color");
+  channel->keyframes.push_back(
+      {0, pagx::Color{1, 0, 0, 1}, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  channel->keyframes.push_back(
+      {60, pagx::Color{0, 0, 1, 1}, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachTimeline(layer, "anim");
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  size_t fillTracks = 0;
+  auto pos = std::string::npos;
+  while ((pos = svg.find("attributeName=\"fill\"", pos + 1)) != std::string::npos) {
+    ++fillTracks;
+  }
+  EXPECT_EQ(fillTracks, 3u);
+}
+
 // M4.2: ColorStop offset and color are written on the <stop> host of the linear/radial def.
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimGradientStopOffsetAndColor) {
   auto doc = pagx::PAGXDocument::Make(100, 100);
