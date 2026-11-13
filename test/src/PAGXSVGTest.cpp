@@ -6982,8 +6982,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_FilterChainAdvancesAfterDropShadow) {
 }
 
 // ST4 remainder: a stroke-only contour mask cannot become a clip region, because <clipPath> uses
-// the filled area. The degradation has to be visible instead of silently clipping to the interior.
-PAGX_TEST(PAGXSVGTest, SVGExport_StrokeOnlyContourMaskWarns) {
+// the filled area. It is emitted as an alpha mask so the stroke ring stays visible.
+PAGX_TEST(PAGXSVGTest, SVGExport_StrokeOnlyContourMaskUsesMask) {
   auto doc = pagx::PAGXDocument::Make(200, 200);
   auto* mask = doc->makeNode<pagx::Layer>("strokeMask");
   auto* maskRect = doc->makeNode<pagx::Rectangle>();
@@ -7010,12 +7010,15 @@ PAGX_TEST(PAGXSVGTest, SVGExport_StrokeOnlyContourMaskWarns) {
 
   std::vector<std::string> warnings;
   auto svg = pagx::SVGExporter::ToSVG(*doc, {}, &warnings);
-  EXPECT_NE(svg.find("<clipPath"), std::string::npos);
+  EXPECT_EQ(svg.find("<clipPath"), std::string::npos);
+  EXPECT_NE(svg.find("<mask"), std::string::npos);
+  EXPECT_NE(svg.find("mask-type:alpha"), std::string::npos);
+  EXPECT_NE(svg.find("stroke-width=\"6\""), std::string::npos);
   bool warned = false;
   for (const auto& warning : warnings) {
     warned = warned || warning.find("stroke-only") != std::string::npos;
   }
-  EXPECT_TRUE(warned) << (warnings.empty() ? "no warnings" : warnings[0]);
+  EXPECT_FALSE(warned);
 }
 
 // ST7 remainder: backdrop effects have no SVG equivalent under D8=off. They must be reported as

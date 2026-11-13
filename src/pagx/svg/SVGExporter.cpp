@@ -2378,6 +2378,74 @@ void SVGWriter::writeMaskContent(SVGBuilder& out, const Layer* layer) {
   }
 }
 
+static bool MaskElementsHaveFill(const std::vector<Element*>& elements) {
+  for (const auto* element : elements) {
+    if (element == nullptr) {
+      continue;
+    }
+    switch (element->nodeType()) {
+      case NodeType::Fill:
+        return true;
+      case NodeType::Group:
+        if (MaskElementsHaveFill(static_cast<const Group*>(element)->elements)) {
+          return true;
+        }
+        break;
+      case NodeType::TextBox:
+        if (MaskElementsHaveFill(static_cast<const TextBox*>(element)->elements)) {
+          return true;
+        }
+        break;
+      default:
+        break;
+    }
+  }
+  return false;
+}
+
+static bool MaskElementsHaveStroke(const std::vector<Element*>& elements) {
+  for (const auto* element : elements) {
+    if (element == nullptr) {
+      continue;
+    }
+    switch (element->nodeType()) {
+      case NodeType::Stroke:
+        return true;
+      case NodeType::Group:
+        if (MaskElementsHaveStroke(static_cast<const Group*>(element)->elements)) {
+          return true;
+        }
+        break;
+      case NodeType::TextBox:
+        if (MaskElementsHaveStroke(static_cast<const TextBox*>(element)->elements)) {
+          return true;
+        }
+        break;
+      default:
+        break;
+    }
+  }
+  return false;
+}
+
+// True when a contour mask paints only strokes. A clipPath samples filled area, so such a mask
+// has to be emitted as an alpha mask that keeps the stroke ring.
+static bool IsStrokeOnlyContourMask(const Layer* layer) {
+  if (layer == nullptr) {
+    return false;
+  }
+  bool hasFill = MaskElementsHaveFill(layer->contents);
+  bool hasStroke = MaskElementsHaveStroke(layer->contents);
+  for (const auto* child : layer->children) {
+    if (child == nullptr) {
+      continue;
+    }
+    hasFill = hasFill || MaskElementsHaveFill(child->contents);
+    hasStroke = hasStroke || MaskElementsHaveStroke(child->contents);
+  }
+  return !hasFill && hasStroke;
+}
+
 void SVGWriter::writeClipPathContent(SVGBuilder& out, const Layer* layer) {
   // A contour clip is the filled area of the mask geometry. When the mask only paints a stroke, the
   // ring itself is not representable as a clip region, so the visible result would silently be the
@@ -5549,13 +5617,15 @@ void SVGWriter::writeLayerOuterAttributes(SVGBuilder& out, const Layer* layer) {
   }
 
   if (layer->mask != nullptr) {
-    if (layer->maskType == MaskType::Contour) {
+    if (layer->maskType == MaskType::Contour && !IsStrokeOnlyContourMask(layer->mask)) {
       // Contour masking uses <clipPath> which only supports geometry clipping.
       auto clipId = writeClipPathDef(layer->mask, layer);
       out.addAttribute("clip-path", "url(#" + clipId + ")");
     } else {
-      // Alpha and Luminance masking use <mask> which supports alpha channel.
-      auto maskId = writeMaskDef(layer->mask, layer, layer->maskType);
+      // Alpha and Luminance masking use <mask> which supports alpha channel. A stroke-only
+      // contour mask also needs the alpha channel because its ring has no filled area.
+      auto maskType = layer->maskType == MaskType::Contour ? MaskType::Alpha : layer->maskType;
+      auto maskId = writeMaskDef(layer->mask, layer, maskType);
       out.addAttribute("mask", "url(#" + maskId + ")");
     }
   }
