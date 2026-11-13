@@ -2949,6 +2949,30 @@ PAGX_TEST(PAGXSVGTest, SVGExport_StrokeAlignOutside) {
   EXPECT_NE(svg.find("height=\"110\""), std::string::npos);
 }
 
+// An adaptive dash stretches the pattern per segment, which a dasharray cannot express. The
+// pattern is baked into the emitted path geometry and the dash attributes are cleared.
+PAGX_TEST(PAGXSVGTest, SVGExport_AdaptiveDashRectangleBakesPattern) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {100, 100};
+  rect->size = {100, 100};
+  auto* stroke = doc->makeNode<pagx::Stroke>();
+  auto* color = doc->makeNode<pagx::SolidColor>();
+  color->color = {0, 0, 0, 1};
+  stroke->color = color;
+  stroke->width = 6.0f;
+  stroke->dashes = {10.0f, 5.0f};
+  stroke->dashAdaptive = true;
+  layer->contents = {rect, stroke};
+  doc->layers.push_back(layer);
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  EXPECT_NE(svg.find("<path"), std::string::npos);
+  EXPECT_EQ(svg.find("stroke-dasharray"), std::string::npos);
+  EXPECT_NE(svg.find("stroke-width=\"6\""), std::string::npos);
+}
+
 PAGX_TEST(PAGXSVGTest, SVGExport_StrokeMiterLimitAndBevel) {
   auto doc = pagx::PAGXDocument::Make(300, 100);
   auto* layer = doc->makeNode<pagx::Layer>();

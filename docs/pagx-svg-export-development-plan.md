@@ -1588,7 +1588,7 @@ cmake --build cmake-build-debug --target HTMLTest
 | T01 | S0/S6、ST32/37/41/43/46、F13 | ImplementedUnverified：旧三字段与 optional 映射已删除，policy/textMode 默认值与预算/诊断结构已落地；typed schema、全会话计数与其余预算站点 Pending |
 | T02 | S1/S4、ST1/5/8/12/16/21/23/24/33/34/35/45、F5/F9 | ImplementedUnverified：tgfx prepared 出口、`sourceTag`/`painterTag` 身份链、静态/导出构建会话缓存已完成；SVG 静态 shape/group/modifier 已从 prepared draws 发射（SVG 281/282，唯一失败为既有基线）；逐实例 actors、文字/动效消费、背景消费 Pending |
 | T03 | S3、ST9/10/18/20/22/28/29/30/31/36/44 | Pending：最终glyphscope/units/Selector/Native全出口，ST28已有正修复保留 |
-| T04 | S4、ST11/12/16/23/24/27/42/45 | ImplementedUnverified：静态 Rectangle/Ellipse 的 fill + 内外描边已拆分几何，fill 不再被内缩；新增回归。adaptive dash、glyph 描边、Merge/Repeater 余项 Pending |
+| T04 | S4、ST11/12/16/23/24/27/42/45 | ImplementedUnverified：静态 Rectangle/Ellipse 的 fill + 内外描边已拆分几何，fill 不再被内缩；adaptive dash 已烘焙进 rect/ellipse 的 path 几何并新增回归。glyph 描边、Merge/Repeater 余项 Pending |
 | T05 | S1/S2、ST2/3/4/5/6/7/17/38/39/40 | Pending：完整Mask/effect/背景prefix/3D与采样；不以已有标签证明 |
 | T06 | S5、ST13/14/15/19/25/26/36/37/42 | Pending：实资源/sampling/fit/空间色彩完整性 |
 | T07 | M1/M2/M4.0、F1/2/3/4/13/14/16/17 | Pending：逐实例graph、oracle/clock/资源fanout/mix |

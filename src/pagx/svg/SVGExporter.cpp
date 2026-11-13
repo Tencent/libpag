@@ -774,6 +774,8 @@ class SVGWriter {
   void writeEllipseElement(SVGBuilder& out, float cx, float cy, float rx, float ry, float x,
                            float y, float w, float h, const Matrix& m, const FillStrokeInfo& fs,
                            float alpha);
+  void writePreparedStrokePath(SVGBuilder& out, const tgfx::Path& path, const Matrix& m,
+                               const Stroke* stroke, float alpha);
   void writePath(SVGBuilder& out, const Path* path, const FillStrokeInfo& fs, const Matrix& m,
                  float alpha);
   void writeText(SVGBuilder& out, const Text* text, const FillStrokeInfo& fs, const Matrix& m,
@@ -2724,6 +2726,21 @@ void SVGWriter::finishTextElement(SVGBuilder& out, const FillStrokeInfo& fs, flo
   out.closeElement();
 }
 
+// Filters an adaptive dash pattern into the path so the emitted geometry already carries the
+// stretched pattern. Returns false when the pattern is empty or the effect filters nothing.
+static bool BuildAdaptiveDashPath(tgfx::Path* path, const Stroke* stroke) {
+  if (path == nullptr || stroke == nullptr) {
+    return false;
+  }
+  auto pattern = BuildStrokeDashPattern(stroke);
+  if (pattern.empty()) {
+    return false;
+  }
+  auto effect = tgfx::PathEffect::MakeDash(pattern.data(), static_cast<int>(pattern.size()),
+                                           stroke->dashOffset, true);
+  return effect != nullptr && effect->filterPath(path);
+}
+
 void SVGWriter::writeRectangleElement(SVGBuilder& out, float x, float y, float w, float h,
                                       float roundness, const Matrix& m, const FillStrokeInfo& fs,
                                       float alpha) {
@@ -2770,6 +2787,27 @@ void SVGWriter::writeRectangle(SVGBuilder& out, const Rectangle* rect, const Fil
   }
 
   // A non-centred stroke must move its own geometry, not the shared fill geometry.
+  bool adaptiveDash = !degenerate && fs.stroke != nullptr && fs.stroke->dashAdaptive &&
+                      !fs.stroke->dashes.empty() && fs.stroke->align == StrokeAlign::Center &&
+                      (_animWriter.plan() == nullptr || _animWriter.plan()->empty());
+  if (adaptiveDash) {
+    tgfx::Path dashedPath = {};
+    Rect rectBounds = Rect::MakeXYWH(x, y, w, h);
+    if (roundness > 0) {
+      dashedPath.addRoundRect(ToTGFX(rectBounds), roundness, roundness);
+    } else {
+      dashedPath.addRect(ToTGFX(rectBounds));
+    }
+    if (BuildAdaptiveDashPath(&dashedPath, fs.stroke)) {
+      if (fs.fill != nullptr) {
+        FillStrokeInfo fillOnly = {};
+        fillOnly.fill = fs.fill;
+        writeRectangleElement(out, x, y, w, h, roundness, m, fillOnly, alpha);
+      }
+      writePreparedStrokePath(out, dashedPath, m, fs.stroke, alpha);
+      return;
+    }
+  }
   bool splitFillAndStroke = !degenerate && fs.fill != nullptr && fs.stroke != nullptr &&
                             fs.stroke->align != StrokeAlign::Center &&
                             (_animWriter.plan() == nullptr || _animWriter.plan()->empty()) &&
@@ -2795,6 +2833,27 @@ void SVGWriter::writeRectangle(SVGBuilder& out, const Rectangle* rect, const Fil
     ApplyStrokeBoxInset(fs.stroke, x, y, w, h, &roundness);
   }
   writeRectangleElement(out, x, y, w, h, roundness, m, fs, alpha);
+}
+
+void SVGWriter::writePreparedStrokePath(SVGBuilder& out, const tgfx::Path& path, const Matrix& m,
+                                        const Stroke* stroke, float alpha) {
+  auto pathData = TGFXPathToSVGString(path);
+  if (pathData.empty()) {
+    return;
+  }
+  Stroke dashed = *stroke;
+  dashed.dashes.clear();
+  dashed.dashOffset = 0.0f;
+  FillStrokeInfo fs = {};
+  fs.stroke = &dashed;
+  out.openElement("path");
+  out.addAttribute("d", pathData);
+  auto transform = MatrixToSVGTransform(m);
+  if (!transform.empty()) {
+    out.addAttribute("transform", transform);
+  }
+  applyPainters(out, fs, FromTGFX(path.getBounds()), alpha);
+  finishShapeElement(out, fs, alpha);
 }
 
 void SVGWriter::writeEllipseElement(SVGBuilder& out, float cx, float cy, float rx, float ry,
@@ -2844,6 +2903,22 @@ void SVGWriter::writeEllipse(SVGBuilder& out, const Ellipse* ellipse, const Fill
   float x = renderPos.x - rx;
   float y = renderPos.y - ry;
 
+  bool adaptiveDash = !degenerate && fs.stroke != nullptr && fs.stroke->dashAdaptive &&
+                      !fs.stroke->dashes.empty() && fs.stroke->align == StrokeAlign::Center &&
+                      (_animWriter.plan() == nullptr || _animWriter.plan()->empty());
+  if (adaptiveDash) {
+    tgfx::Path dashedPath = {};
+    dashedPath.addOval(ToTGFX(Rect::MakeXYWH(x, y, w, h)));
+    if (BuildAdaptiveDashPath(&dashedPath, fs.stroke)) {
+      if (fs.fill != nullptr) {
+        FillStrokeInfo fillOnly = {};
+        fillOnly.fill = fs.fill;
+        writeEllipseElement(out, x + rx, y + ry, rx, ry, x, y, w, h, m, fillOnly, alpha);
+      }
+      writePreparedStrokePath(out, dashedPath, m, fs.stroke, alpha);
+      return;
+    }
+  }
   bool splitFillAndStroke = !degenerate && fs.fill != nullptr && fs.stroke != nullptr &&
                             fs.stroke->align != StrokeAlign::Center &&
                             (_animWriter.plan() == nullptr || _animWriter.plan()->empty()) &&
