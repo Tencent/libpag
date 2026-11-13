@@ -525,10 +525,25 @@ class SVGWriterContext {
 
 // Collects the prepared draws of a vector layer so the writer can emit authored shapes with the
 // painter topology produced by the shared tgfx traversal instead of replaying element semantics.
+struct PreparedDrawRecord {
+  std::shared_ptr<tgfx::Shape> shape = nullptr;
+  tgfx::Matrix matrix = {};
+  float paintAlpha = 1.0f;
+  const void* sourceTag = nullptr;
+  const void* painterTag = nullptr;
+};
+
 class PreparedDrawCollector : public tgfx::VectorDrawSink {
  public:
   void drawShape(const tgfx::VectorDrawOp& op) override {
-    draws.push_back(op);
+    PreparedDrawRecord record = {};
+    record.shape = op.shape;
+    record.matrix = op.matrix;
+    record.paintAlpha = op.paints.empty() ? 1.0f : op.paints.front().color.alpha;
+    record.sourceTag = op.sourceTag;
+    record.painterTag = op.painterTag;
+    draws.push_back(std::move(record));
+    hasMultiplePaints = hasMultiplePaints || op.paints.size() > 1;
   }
 
   void drawGlyphRun(const tgfx::VectorDrawOp& /*op*/) override {
@@ -539,9 +554,10 @@ class PreparedDrawCollector : public tgfx::VectorDrawSink {
     hasOwnGeometry = true;
   }
 
-  std::vector<tgfx::VectorDrawOp> draws = {};
+  std::vector<PreparedDrawRecord> draws = {};
   bool hasGlyphRun = false;
   bool hasOwnGeometry = false;
+  bool hasMultiplePaints = false;
 };
 
 class SVGWriter {
@@ -5263,66 +5279,11 @@ bool SVGWriter::writePreparedPathContents(SVGBuilder& out, const Layer* layer, f
   if (!vectorLayer->prepareDraws(&collector)) {
     return false;
   }
-  if (collector.hasGlyphRun || collector.draws.empty()) {
+  if (collector.hasGlyphRun || collector.hasMultiplePaints) {
     return false;
   }
-
-  struct PreparedPathGroup {
-    const Element* source = nullptr;
-    const Fill* fill = nullptr;
-    const Stroke* stroke = nullptr;
-    tgfx::Path path = {};
-    Matrix matrix = {};
-    float paintAlpha = 1.0f;
-    bool hasPath = false;
-  };
-  std::vector<PreparedPathGroup> groups = {};
-  for (const auto& draw : collector.draws) {
-    if (draw.sourceTag == nullptr || draw.painterTag == nullptr) {
-      return false;
-    }
-    auto* source = static_cast<const Element*>(draw.sourceTag);
-    auto sourceType = source->nodeType();
-    if (sourceType != NodeType::Rectangle && sourceType != NodeType::Ellipse &&
-        sourceType != NodeType::Path && sourceType != NodeType::Polystar) {
-      return false;
-    }
-    auto groupIt = groups.end();
-    for (auto it = groups.begin(); it != groups.end(); ++it) {
-      if (it->source == source) {
-        groupIt = it;
-        break;
-      }
-    }
-    if (groupIt == groups.end()) {
-      groups.push_back({source, nullptr, nullptr, {}, {}, 1.0f, false});
-      groupIt = groups.end() - 1;
-    }
-    if (!groupIt->hasPath) {
-      if (draw.shape == nullptr) {
-        return false;
-      }
-      groupIt->path = draw.shape->getPath();
-      groupIt->matrix = FromTGFX(draw.matrix);
-      groupIt->hasPath = true;
-    }
-    if (!draw.paints.empty()) {
-      groupIt->paintAlpha = draw.paints.front().color.alpha;
-    }
-    auto* painter = static_cast<const Element*>(draw.painterTag);
-    if (painter->nodeType() == NodeType::Fill) {
-      if (groupIt->fill != nullptr) {
-        return false;
-      }
-      groupIt->fill = static_cast<const Fill*>(painter);
-    } else if (painter->nodeType() == NodeType::Stroke) {
-      if (groupIt->stroke != nullptr) {
-        return false;
-      }
-      groupIt->stroke = static_cast<const Stroke*>(painter);
-    } else {
-      return false;
-    }
+  if (collector.draws.empty()) {
+    return true;
   }
 
   _pendingGeometry = nullptr;
@@ -5331,27 +5292,46 @@ bool SVGWriter::writePreparedPathContents(SVGBuilder& out, const Layer* layer, f
   _pendingPathAnimatedData = nullptr;
   _pendingPolystarAnimated = nullptr;
   _pendingBakedTrack = {};
-  for (const auto& group : groups) {
-    if (!group.hasPath) {
-      continue;
+  for (const auto& draw : collector.draws) {
+    if (draw.shape == nullptr || draw.sourceTag == nullptr || draw.painterTag == nullptr) {
+      return false;
     }
-    auto pathData = TGFXPathToSVGString(group.path);
+    auto sourceType = static_cast<const Element*>(draw.sourceTag)->nodeType();
+    if (sourceType != NodeType::Rectangle && sourceType != NodeType::Ellipse &&
+        sourceType != NodeType::Path && sourceType != NodeType::Polystar &&
+        sourceType != NodeType::MergePath) {
+      return false;
+    }
+    auto* painter = static_cast<const Element*>(draw.painterTag);
+    FillStrokeInfo fs = {};
+    float authoredAlpha = 1.0f;
+    if (painter->nodeType() == NodeType::Fill) {
+      fs.fill = static_cast<const Fill*>(painter);
+      authoredAlpha = fs.fill->alpha;
+    } else if (painter->nodeType() == NodeType::Stroke) {
+      fs.stroke = static_cast<const Stroke*>(painter);
+      authoredAlpha = fs.stroke->alpha;
+    } else {
+      return false;
+    }
+    auto pathData = TGFXPathToSVGString(draw.shape->getPath());
     if (pathData.empty()) {
       continue;
     }
-    FillStrokeInfo fs = {};
-    fs.fill = group.fill;
-    fs.stroke = group.stroke;
-    float authoredAlpha = group.fill != nullptr ? group.fill->alpha : group.stroke->alpha;
-    float paintAlpha = authoredAlpha > 0.0f ? group.paintAlpha / authoredAlpha : 1.0f;
+    // The prepared paint alpha already includes every group scope alpha. Divide out the authored
+    // painter alpha so applyPainters, which multiplies it back in, lands on the prepared value.
+    float paintScale = authoredAlpha > 0.0f ? draw.paintAlpha / authoredAlpha : 1.0f;
     out.openElement("path");
     out.addAttribute("d", pathData);
-    auto transform = MatrixToSVGTransform(group.matrix);
+    if (fs.fill != nullptr && draw.shape->fillType() == tgfx::PathFillType::EvenOdd) {
+      out.addAttribute("fill-rule", "evenodd");
+    }
+    auto transform = MatrixToSVGTransform(FromTGFX(draw.matrix));
     if (!transform.empty()) {
       out.addAttribute("transform", transform);
     }
-    applyPainters(out, fs, FromTGFX(group.path.getBounds()), alpha * paintAlpha);
-    finishShapeElement(out, fs, alpha * paintAlpha);
+    applyPainters(out, fs, FromTGFX(draw.shape->getPath().getBounds()), alpha * paintScale);
+    finishShapeElement(out, fs, alpha * paintScale);
   }
   return true;
 }
@@ -5622,14 +5602,28 @@ void SVGWriter::writeLayerBody(SVGBuilder& out, const Layer* layer, float perChi
   bool hasForeground = !hasComposition && HasForegroundPainter(layer->contents);
 
   if (!hasComposition) {
+    bool prepared = false;
     bool emitted = false;
     if (!hasForeground && canEmitPreparedShapes(layer)) {
+      prepared = true;
       emitted = writePreparedShapeContents(out, layer, perChildAlpha);
     }
-    if (!emitted && !hasForeground && canEmitPreparedPaths(layer)) {
+    if (!emitted && !prepared && !hasForeground && canEmitPreparedPaths(layer)) {
+      prepared = true;
       emitted = writePreparedPathContents(out, layer, perChildAlpha);
     }
-    if (!emitted) {
+    if (prepared && !emitted && !hasForeground && canEmitPreparedPaths(layer)) {
+      emitted = writePreparedPathContents(out, layer, perChildAlpha);
+    }
+    if (prepared && !emitted) {
+      addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
+                     "' selected prepared draw emission but the result could not be mapped back "
+                     "to authored painters; the export is rejected.",
+                 "prepared-draw-failed", SVGDiagnosticAction::Rejected);
+      _rejected = true;
+      return;
+    }
+    if (!prepared) {
       writeLayerContents(out, layer, {}, perChildAlpha, LayerPlacement::Background);
     }
   }

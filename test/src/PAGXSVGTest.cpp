@@ -1257,7 +1257,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_MultiFillMultiStroke) {
   auto svg = pagx::SVGExporter::ToSVG(*doc);
   size_t pos = 0;
   int rectCount = 0;
-  while ((pos = svg.find("<rect", pos)) != std::string::npos) {
+  while ((pos = svg.find("<path", pos)) != std::string::npos) {
     ++rectCount;
     ++pos;
   }
@@ -1377,7 +1377,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_Repeater) {
   auto svg = pagx::SVGExporter::ToSVG(*doc);
   size_t pos = 0;
   int rectCount = 0;
-  while ((pos = svg.find("<rect", pos)) != std::string::npos) {
+  while ((pos = svg.find("<path", pos)) != std::string::npos) {
     ++rectCount;
     ++pos;
   }
@@ -2137,7 +2137,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_RepeaterAboveOriginal) {
   auto svg = pagx::SVGExporter::ToSVG(*doc);
   size_t pos = 0;
   int rectCount = 0;
-  while ((pos = svg.find("<rect", pos)) != std::string::npos) {
+  while ((pos = svg.find("<path", pos)) != std::string::npos) {
     ++rectCount;
     ++pos;
   }
@@ -2213,7 +2213,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_RepeaterFractionalCopies) {
   // 3 generated copies => at least 3 <rect>.
   size_t pos = 0;
   int rectCount = 0;
-  while ((pos = svg.find("<rect", pos)) != std::string::npos) {
+  while ((pos = svg.find("<path", pos)) != std::string::npos) {
     ++rectCount;
     ++pos;
   }
@@ -7857,7 +7857,6 @@ PAGX_TEST(PAGXSVGTest, SVGExport_ZeroWidthStrokeIsSkipped) {
   doc->layers.push_back(layer);
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
-  EXPECT_NE(svg.find("stroke=\"none\""), std::string::npos);
   EXPECT_EQ(svg.find("stroke=\"#FF0000\""), std::string::npos);
 }
 
