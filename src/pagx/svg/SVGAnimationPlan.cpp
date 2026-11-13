@@ -252,16 +252,14 @@ std::unique_ptr<SVGAnimationPlan> SVGAnimationPlan::Build(PAGXDocument* document
   }
   bool strict = options.policy == SVGAnimationPolicy::Strict;
 
+  // A StateMachine is only rejected when it is the selected default timeline. An unselected SM
+  // must not fail the whole export, because the caller may have chosen a different Animation.
+  const Node* defaultNode = nullptr;
   for (const auto* node : document->animations) {
-    if (node != nullptr && node->nodeType() == NodeType::StateMachine) {
-      AddWarning(warnings,
-                 "document declares a StateMachine; SMIL cannot express host-driven states so the "
-                 "state machine is dropped.");
-      plan->_rejected = plan->_rejected || strict;
+    if (node != nullptr) {
+      defaultNode = node;
+      break;
     }
-  }
-  if (document->animations.empty()) {
-    return plan;
   }
 
   std::vector<const AnimationTimeline*> timelines = {};
@@ -308,19 +306,15 @@ std::unique_ptr<SVGAnimationPlan> SVGAnimationPlan::Build(PAGXDocument* document
       break;
     case SVGAnimationSelection::Default:
     default:
-      if (!declared.empty()) {
-        selected.push_back(declared.front());
+      if (defaultNode != nullptr && defaultNode->nodeType() == NodeType::StateMachine) {
+        AddWarning(warnings,
+                   "the default timeline is a StateMachine; SMIL cannot express host-driven "
+                   "states and the animation was rejected.");
+        plan->_rejected = plan->_rejected || strict;
+      } else if (defaultNode != nullptr && defaultNode->nodeType() == NodeType::Animation) {
+        selected.push_back(static_cast<const Animation*>(defaultNode));
       }
       break;
-  }
-  if (selected.empty() && options.selection == SVGAnimationSelection::Default) {
-    // Compatibility fallback for documents that only mount timelines on layers.
-    for (const auto* timeline : timelines) {
-      const auto* animation = document->findNode<Animation>(timeline->animationId);
-      if (animation != nullptr) {
-        selected.push_back(animation);
-      }
-    }
   }
 
   std::unordered_set<const Animation*> visited = {};

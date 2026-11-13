@@ -69,6 +69,7 @@
 #include "pagx/nodes/Repeater.h"
 #include "pagx/nodes/RoundCorner.h"
 #include "pagx/nodes/SolidColor.h"
+#include "pagx/nodes/StateMachine.h"
 #include "pagx/nodes/Stroke.h"
 #include "pagx/nodes/Text.h"
 #include "pagx/nodes/TextBox.h"
@@ -4703,6 +4704,35 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimatedInsideStrokeSplitsGeometry) {
     ++widthTrackCount;
   }
   EXPECT_EQ(widthTrackCount, 2u);
+}
+
+// D1: Default takes the first declared timeline even when it is a StateMachine; it is rejected
+// instead of being skipped. Named/All only consider top-level Animations and must not globally
+// reject because an unselected StateMachine exists.
+PAGX_TEST(PAGXSVGTest, SVGExport_RootSelectionFollowsDeclarationOrder) {
+  auto doc = MakeRectDocument();
+  auto* stateMachine = doc->makeNode<pagx::StateMachine>("sm");
+  doc->animations.push_back(stateMachine);
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "rect");
+  auto* width = MakeChannel<float>(doc.get(), object, "size.width");
+  width->keyframes.push_back({0, 100.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  width->keyframes.push_back({60, 60.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachTimeline(doc->layers[0], "anim");
+
+  auto defaultSvg = pagx::SVGExporter::ToSVG(*doc);
+  EXPECT_TRUE(defaultSvg.empty());
+
+  pagx::SVGExportOptions named = {};
+  named.animation.selection = pagx::SVGAnimationSelection::Named;
+  named.animation.animationId = "anim";
+  auto namedSvg = pagx::SVGExporter::ToSVG(*doc, named);
+  EXPECT_NE(namedSvg.find("<animate"), std::string::npos);
+
+  pagx::SVGExportOptions all = {};
+  all.animation.selection = pagx::SVGAnimationSelection::All;
+  auto allSvg = pagx::SVGExporter::ToSVG(*doc, all);
+  EXPECT_NE(allSvg.find("<animate"), std::string::npos);
 }
 
 // F10: animations inside a mask layer reach the actual <mask>/<clipPath> host, and a Strict
