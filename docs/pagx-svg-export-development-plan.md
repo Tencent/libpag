@@ -1591,7 +1591,7 @@ cmake --build cmake-build-debug --target HTMLTest
 | T04 | S4、ST11/12/16/23/24/27/42/45 | ImplementedUnverified：Rectangle/Ellipse 的 fill + 内外描边对静态和动画层都已拆分，几何轨道按各自 stroke 参数重算；adaptive dash 已烘焙进 path。glyph 描边、Merge/Repeater 余项 Pending |
 | T05 | S1/S2、ST2/3/4/5/6/7/17/38/39/40 | ImplementedUnverified：stroke-only Contour mask、mask 根 alpha/filter/blend/composition、隐藏 Mask 根均已处理；excludeChildEffects 通过层 bake、Glass/BackgroundBlur 通过整景 bake 实现闭合作用域替换，新增回归。effect 有序输入/3D 仍 Pending |
 | T06 | S5、ST13/14/15/19/25/26/36/37/42 | Pending：实资源/sampling/fit/空间色彩完整性 |
-| T07 | M1/M2/M4.0、F1/2/3/4/13/14/16/17 | Pending：逐实例graph、oracle/clock/资源fanout/mix |
+| T07 | M1/M2/M4.0、F1/2/3/4/13/14/16/17 | ImplementedUnverified：Default/Named/All 根选择按声明序、未选 SM 不全局拒绝、逐 Composition 实例 timeline offset/pause 覆盖、Layer channel priority 已落地并有回归。oracle/resource fanout/mix 仍 Pending |
 | T08 | M2/M3、F6/7/8/14/15/18 | Pending：精确操作链/事件、连续证书/global sample budget |
 | T09 | M4/M5.4、F8/10/11/17 | Pending：所有consumer颜色/effect/full bounds及dynamic closure |
 | T10 | M5.0—M5.4、F10/11/13/17/18 | Pending：全部最终d/shaping/Modifier/Selector/有限结构正例 |
