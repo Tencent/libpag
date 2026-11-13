@@ -404,13 +404,19 @@ static std::string BuildLayerTransform(const Layer* layer) {
 // True when the layer must be composited as a whole before its alpha is applied: a filter, a layer
 // style, a blend mode and a pixel mask all consume the composited result, so folding alpha into
 // each child would apply the effect before the group alpha instead of after it.
+// tgfx ignores the mask entirely when the mask layer is hidden; match that instead of applying
+// an empty or authored mask.
+static bool HasVisibleMask(const Layer* layer) {
+  return layer != nullptr && layer->mask != nullptr && layer->mask->visible;
+}
+
 static bool NeedsLayerIsolation(const Layer* layer) {
   if (layer == nullptr) {
     return false;
   }
   return !layer->filters.empty() || !layer->styles.empty() ||
          layer->blendMode != BlendMode::Normal ||
-         (layer->mask != nullptr && layer->maskType != MaskType::Contour);
+         (HasVisibleMask(layer) && layer->maskType != MaskType::Contour);
 }
 
 // Inverse of a 2D affine matrix; identity when the matrix is singular.
@@ -2849,9 +2855,7 @@ void SVGWriter::writeRectangle(SVGBuilder& out, const Rectangle* rect, const Fil
     }
   }
   bool splitFillAndStroke = !degenerate && fs.fill != nullptr && fs.stroke != nullptr &&
-                            fs.stroke->align != StrokeAlign::Center &&
-                            (_animWriter.plan() == nullptr || _animWriter.plan()->empty()) &&
-                            _pendingGroupSteps == nullptr;
+                            fs.stroke->align != StrokeAlign::Center;
   if (splitFillAndStroke) {
     FillStrokeInfo fillOnly = {};
     fillOnly.fill = fs.fill;
@@ -2960,9 +2964,7 @@ void SVGWriter::writeEllipse(SVGBuilder& out, const Ellipse* ellipse, const Fill
     }
   }
   bool splitFillAndStroke = !degenerate && fs.fill != nullptr && fs.stroke != nullptr &&
-                            fs.stroke->align != StrokeAlign::Center &&
-                            (_animWriter.plan() == nullptr || _animWriter.plan()->empty()) &&
-                            _pendingGroupSteps == nullptr;
+                            fs.stroke->align != StrokeAlign::Center;
   if (splitFillAndStroke) {
     FillStrokeInfo fillOnly = {};
     fillOnly.fill = fs.fill;
@@ -5044,7 +5046,7 @@ bool SVGWriter::canEmitPreparedShapes(const Layer* layer) const {
     return false;
   }
   if ((_animWriter.plan() != nullptr && !_animWriter.plan()->empty()) || !layer->styles.empty() ||
-      !layer->filters.empty() || layer->mask != nullptr || layer->hasScrollRect) {
+      !layer->filters.empty() || HasVisibleMask(layer) || layer->hasScrollRect) {
     return false;
   }
   bool hasGeometry = false;
@@ -5250,7 +5252,7 @@ bool SVGWriter::canEmitPreparedPaths(const Layer* layer) const {
     return false;
   }
   if ((_animWriter.plan() != nullptr && !_animWriter.plan()->empty()) || !layer->styles.empty() ||
-      !layer->filters.empty() || layer->mask != nullptr || layer->hasScrollRect) {
+      !layer->filters.empty() || HasVisibleMask(layer) || layer->hasScrollRect) {
     return false;
   }
   if (layer->contents.empty() || !CanEmitPreparedPathElements(layer->contents)) {
@@ -5484,7 +5486,7 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer) {
 
   bool needsGroup = !BuildLayerMatrix(layer).isIdentity() || layer->alpha < 1.0f ||
                     !layer->id.empty() || !layer->filters.empty() || !layer->styles.empty() ||
-                    layer->mask != nullptr || !layer->customData.empty() ||
+                    HasVisibleMask(layer) || !layer->customData.empty() ||
                     layer->blendMode != BlendMode::Normal || layer->hasScrollRect || animated ||
                     !layer->antiAlias;
 
@@ -5518,7 +5520,7 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer) {
   // an outer <g> (mask + filter + opacity + blend, NO transform) and an inner
   // <g> (transform + scrollRect clip). For layers without a mask, both sets
   // collapse onto a single <g> as before.
-  bool hasMask = layer->mask != nullptr;
+  bool hasMask = HasVisibleMask(layer);
 
   out.openElement("g");
   if (hasMask) {
@@ -5709,7 +5711,7 @@ void SVGWriter::writeLayerOuterAttributes(SVGBuilder& out, const Layer* layer) {
     }
   }
 
-  if (layer->mask != nullptr) {
+  if (HasVisibleMask(layer)) {
     if (layer->maskType == MaskType::Contour && !IsStrokeOnlyContourMask(layer->mask)) {
       // Contour masking uses <clipPath> which only supports geometry clipping.
       auto clipId = writeClipPathDef(layer->mask, layer);

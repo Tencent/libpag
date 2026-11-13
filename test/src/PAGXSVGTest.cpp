@@ -4628,6 +4628,39 @@ static std::shared_ptr<pagx::PAGXDocument> MakeRectDocument(pagx::Rectangle** ou
   return doc;
 }
 
+// 5B: an animated fill plus inside stroke emits separate fill and stroke elements. The fill keeps
+// the authored extent while the stroke applies the half-width inset on every frame.
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimatedInsideStrokeSplitsGeometry) {
+  pagx::Rectangle* rect = nullptr;
+  pagx::Stroke* stroke = nullptr;
+  auto doc = MakeRectDocument(&rect, nullptr, &stroke);
+  rect->size = {100, 100};
+  stroke->width = 20;
+  stroke->align = pagx::StrokeAlign::Inside;
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "rect");
+  auto* width = MakeChannel<float>(doc.get(), object, "size.width");
+  width->keyframes.push_back({0, 100.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  width->keyframes.push_back({60, 60.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachTimeline(doc->layers[0], "anim");
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  size_t rectCount = 0;
+  auto pos = std::string::npos;
+  while ((pos = svg.find("<rect", pos + 1)) != std::string::npos) {
+    ++rectCount;
+  }
+  EXPECT_EQ(rectCount, 2u);
+  EXPECT_NE(svg.find("width=\"100\""), std::string::npos);
+  EXPECT_NE(svg.find("width=\"80\""), std::string::npos);
+  size_t widthTrackCount = 0;
+  pos = std::string::npos;
+  while ((pos = svg.find("attributeName=\"width\"", pos + 1)) != std::string::npos) {
+    ++widthTrackCount;
+  }
+  EXPECT_EQ(widthTrackCount, 2u);
+}
+
 // F10: animations inside a mask layer reach the actual <mask>/<clipPath> host, and a Strict
 // rejection inside the mask propagates to the whole export.
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimMaskContent) {
@@ -7007,6 +7040,32 @@ PAGX_TEST(PAGXSVGTest, SVGExport_FilterChainAdvancesAfterDropShadow) {
 
 // ST4 remainder: a stroke-only contour mask cannot become a clip region, because <clipPath> uses
 // the filled area. It is emitted as an alpha mask so the stroke ring stays visible.
+// tgfx ignores a hidden mask root, so the owner renders unmasked and no mask def is emitted.
+PAGX_TEST(PAGXSVGTest, SVGExport_HiddenMaskRootIsIgnored) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* mask = doc->makeNode<pagx::Layer>("hiddenMask");
+  mask->visible = false;
+  auto* maskRect = doc->makeNode<pagx::Rectangle>();
+  maskRect->position = {100, 100};
+  maskRect->size = {40, 40};
+  mask->contents = {maskRect, MakeSolidFillSVG(doc.get(), 1, 1, 1)};
+
+  auto* owner = doc->makeNode<pagx::Layer>("owner");
+  owner->mask = mask;
+  owner->maskType = pagx::MaskType::Alpha;
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {100, 100};
+  rect->size = {100, 100};
+  owner->contents = {rect, MakeSolidFillSVG(doc.get(), 1, 0, 0)};
+  owner->children.push_back(mask);
+  doc->layers.push_back(owner);
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  EXPECT_EQ(svg.find("<mask"), std::string::npos);
+  EXPECT_EQ(svg.find("mask=\"url(#"), std::string::npos);
+  EXPECT_NE(svg.find("fill=\"#FF0000\""), std::string::npos);
+}
+
 // The mask root layer's own alpha and filters contribute to the mask body; dropping them would
 // make the mask ignore authored layer state.
 PAGX_TEST(PAGXSVGTest, SVGExport_MaskRootKeepsAlphaAndFilter) {
