@@ -767,8 +767,13 @@ class SVGWriter {
   // Shape writing
   void writeRectangle(SVGBuilder& out, const Rectangle* rect, const FillStrokeInfo& fs,
                       const Matrix& m, float alpha);
+  void writeRectangleElement(SVGBuilder& out, float x, float y, float w, float h, float roundness,
+                             const Matrix& m, const FillStrokeInfo& fs, float alpha);
   void writeEllipse(SVGBuilder& out, const Ellipse* ellipse, const FillStrokeInfo& fs,
                     const Matrix& m, float alpha);
+  void writeEllipseElement(SVGBuilder& out, float cx, float cy, float rx, float ry, float x,
+                           float y, float w, float h, const Matrix& m, const FillStrokeInfo& fs,
+                           float alpha);
   void writePath(SVGBuilder& out, const Path* path, const FillStrokeInfo& fs, const Matrix& m,
                  float alpha);
   void writeText(SVGBuilder& out, const Text* text, const FillStrokeInfo& fs, const Matrix& m,
@@ -2651,6 +2656,27 @@ void SVGWriter::finishTextElement(SVGBuilder& out, const FillStrokeInfo& fs, flo
   out.closeElement();
 }
 
+void SVGWriter::writeRectangleElement(SVGBuilder& out, float x, float y, float w, float h,
+                                      float roundness, const Matrix& m, const FillStrokeInfo& fs,
+                                      float alpha) {
+  std::string transform = MatrixToSVGTransform(m);
+  out.openElement("rect");
+  if (!transform.empty()) {
+    out.addAttribute("transform", transform);
+  }
+  out.addAttributeIfNonZero("x", x);
+  out.addAttributeIfNonZero("y", y);
+  out.addRequiredAttribute("width", w);
+  out.addRequiredAttribute("height", h);
+  if (roundness > 0) {
+    out.addAttribute("rx", roundness);
+    out.addAttribute("ry", roundness);
+  }
+  Rect bounds = Rect::MakeXYWH(x, y, w, h);
+  applyPainters(out, fs, bounds, alpha);
+  finishShapeElement(out, fs, alpha);
+}
+
 void SVGWriter::writeRectangle(SVGBuilder& out, const Rectangle* rect, const FillStrokeInfo& fs,
                                const Matrix& m, float alpha) {
   auto renderPos = rect->renderPosition();
@@ -2673,27 +2699,57 @@ void SVGWriter::writeRectangle(SVGBuilder& out, const Rectangle* rect, const Fil
     x = renderPos.x - w / 2.0f;
     y = renderPos.y - h / 2.0f;
     roundness = std::min(roundness, std::min(w, h) / 2.0f);
-  } else {
-    // SVG strokes, like OOXML, are always centred on the path geometry. Emulate
-    // StrokeAlign::Inside / Outside by shifting this stroke painter's geometry
-    // inward or outward by half the stroke width before emitting it. Fill-only
-    // painters (fs.stroke == nullptr) skip this branch so the fill geometry
-    // remains untouched.
-    ApplyStrokeBoxInset(fs.stroke, x, y, w, h, &roundness);
   }
 
-  std::string transform = MatrixToSVGTransform(m);
-  out.openElement("rect");
-  if (!transform.empty()) {
-    out.addAttribute("transform", transform);
+  // A non-centred stroke must move its own geometry, not the shared fill geometry.
+  bool splitFillAndStroke = !degenerate && fs.fill != nullptr && fs.stroke != nullptr &&
+                            fs.stroke->align != StrokeAlign::Center &&
+                            (_animWriter.plan() == nullptr || _animWriter.plan()->empty()) &&
+                            _pendingGroupSteps == nullptr;
+  if (splitFillAndStroke) {
+    FillStrokeInfo fillOnly = {};
+    fillOnly.fill = fs.fill;
+    writeRectangleElement(out, x, y, w, h, roundness, m, fillOnly, alpha);
+    float strokeX = x;
+    float strokeY = y;
+    float strokeWidth = w;
+    float strokeHeight = h;
+    float strokeRoundness = roundness;
+    ApplyStrokeBoxInset(fs.stroke, strokeX, strokeY, strokeWidth, strokeHeight, &strokeRoundness);
+    FillStrokeInfo strokeOnly = {};
+    strokeOnly.stroke = fs.stroke;
+    writeRectangleElement(out, strokeX, strokeY, strokeWidth, strokeHeight, strokeRoundness, m,
+                          strokeOnly, alpha);
+    return;
   }
-  out.addAttributeIfNonZero("x", x);
-  out.addAttributeIfNonZero("y", y);
-  out.addRequiredAttribute("width", w);
-  out.addRequiredAttribute("height", h);
-  if (roundness > 0) {
-    out.addAttribute("rx", roundness);
-    out.addAttribute("ry", roundness);
+
+  if (!degenerate) {
+    ApplyStrokeBoxInset(fs.stroke, x, y, w, h, &roundness);
+  }
+  writeRectangleElement(out, x, y, w, h, roundness, m, fs, alpha);
+}
+
+void SVGWriter::writeEllipseElement(SVGBuilder& out, float cx, float cy, float rx, float ry,
+                                    float x, float y, float w, float h, const Matrix& m,
+                                    const FillStrokeInfo& fs, float alpha) {
+  std::string transform = MatrixToSVGTransform(m);
+  if (FloatNearlyZero(rx - ry)) {
+    out.openElement("circle");
+    if (!transform.empty()) {
+      out.addAttribute("transform", transform);
+    }
+    out.addRequiredAttribute("cx", cx);
+    out.addRequiredAttribute("cy", cy);
+    out.addRequiredAttribute("r", rx);
+  } else {
+    out.openElement("ellipse");
+    if (!transform.empty()) {
+      out.addAttribute("transform", transform);
+    }
+    out.addRequiredAttribute("cx", cx);
+    out.addRequiredAttribute("cy", cy);
+    out.addRequiredAttribute("rx", rx);
+    out.addRequiredAttribute("ry", ry);
   }
   Rect bounds = Rect::MakeXYWH(x, y, w, h);
   applyPainters(out, fs, bounds, alpha);
@@ -2719,36 +2775,34 @@ void SVGWriter::writeEllipse(SVGBuilder& out, const Ellipse* ellipse, const Fill
   float ry = h / 2.0f;
   float x = renderPos.x - rx;
   float y = renderPos.y - ry;
+
+  bool splitFillAndStroke = !degenerate && fs.fill != nullptr && fs.stroke != nullptr &&
+                            fs.stroke->align != StrokeAlign::Center &&
+                            (_animWriter.plan() == nullptr || _animWriter.plan()->empty()) &&
+                            _pendingGroupSteps == nullptr;
+  if (splitFillAndStroke) {
+    FillStrokeInfo fillOnly = {};
+    fillOnly.fill = fs.fill;
+    writeEllipseElement(out, x + rx, y + ry, rx, ry, x, y, w, h, m, fillOnly, alpha);
+    float strokeX = x;
+    float strokeY = y;
+    float strokeWidth = w;
+    float strokeHeight = h;
+    ApplyStrokeBoxInset(fs.stroke, strokeX, strokeY, strokeWidth, strokeHeight);
+    FillStrokeInfo strokeOnly = {};
+    strokeOnly.stroke = fs.stroke;
+    writeEllipseElement(out, strokeX + strokeWidth / 2.0f, strokeY + strokeHeight / 2.0f,
+                        strokeWidth / 2.0f, strokeHeight / 2.0f, strokeX, strokeY, strokeWidth,
+                        strokeHeight, m, strokeOnly, alpha);
+    return;
+  }
+
   if (!degenerate) {
     ApplyStrokeBoxInset(fs.stroke, x, y, w, h);
     rx = w / 2.0f;
     ry = h / 2.0f;
   }
-  float cx = x + rx;
-  float cy = y + ry;
-
-  std::string transform = MatrixToSVGTransform(m);
-  if (FloatNearlyZero(rx - ry)) {
-    out.openElement("circle");
-    if (!transform.empty()) {
-      out.addAttribute("transform", transform);
-    }
-    out.addRequiredAttribute("cx", cx);
-    out.addRequiredAttribute("cy", cy);
-    out.addRequiredAttribute("r", rx);
-  } else {
-    out.openElement("ellipse");
-    if (!transform.empty()) {
-      out.addAttribute("transform", transform);
-    }
-    out.addRequiredAttribute("cx", cx);
-    out.addRequiredAttribute("cy", cy);
-    out.addRequiredAttribute("rx", rx);
-    out.addRequiredAttribute("ry", ry);
-  }
-  Rect bounds = Rect::MakeXYWH(x, y, w, h);
-  applyPainters(out, fs, bounds, alpha);
-  finishShapeElement(out, fs, alpha);
+  writeEllipseElement(out, x + rx, y + ry, rx, ry, x, y, w, h, m, fs, alpha);
 }
 
 static std::vector<float> BuildStrokeDashPattern(const Stroke* stroke) {

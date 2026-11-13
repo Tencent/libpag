@@ -1294,6 +1294,34 @@ PAGX_TEST(PAGXSVGTest, SVGExport_StrokeAlignInside) {
   SaveFile(svg, "PAGXSVGTest/svg_export_stroke_align_inside.svg");
 }
 
+// A non-centred stroke shifts only the stroke geometry; a sibling fill keeps the authored extent.
+PAGX_TEST(PAGXSVGTest, SVGExport_FillKeepsExtentWithInsideStroke) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {100, 100};
+  rect->size = {100, 100};
+  layer->contents.push_back(rect);
+  auto* fill = doc->makeNode<pagx::Fill>();
+  auto* fillColor = doc->makeNode<pagx::SolidColor>();
+  fillColor->color = {1.0f, 0.0f, 0.0f, 1.0f};
+  fill->color = fillColor;
+  layer->contents.push_back(fill);
+  auto* stroke = doc->makeNode<pagx::Stroke>();
+  auto* solid = doc->makeNode<pagx::SolidColor>();
+  solid->color = {0, 0, 0, 1};
+  stroke->color = solid;
+  stroke->width = 20;
+  stroke->align = pagx::StrokeAlign::Inside;
+  layer->contents.push_back(stroke);
+  doc->layers.push_back(layer);
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  EXPECT_NE(svg.find("width=\"100\""), std::string::npos);
+  EXPECT_NE(svg.find("width=\"80\""), std::string::npos);
+  EXPECT_NE(svg.find("fill=\"#FF0000\""), std::string::npos);
+}
+
 /**
  * Polystar: a 5-point star is resolved into a Path with a cubic / line contour.
  */
