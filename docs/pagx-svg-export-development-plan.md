@@ -1586,7 +1586,7 @@ cmake --build cmake-build-debug --target HTMLTest
 |---|---|---|
 | T00 | tgfx交付、ST44、M5.3 | ImplementedUnverified：tgfx 在独立 worktree `../tgfx-svg-export` 的 `feature/lifengdy_svg_export` 上本地提交（`a9672fcd3`、`75efe5d75`、`04fcb7476`），同步 vendor 验证编译；按已确认的本地优先流程，整案本地验收后再推送、回填 DEPS 并处理 PR CI，DEPS 与正式发布仍 Pending |
 | T01 | S0/S6、ST32/37/41/43/46、F13 | ImplementedUnverified：旧三字段与 optional 映射已删除，policy/textMode 默认值与预算/诊断结构已落地；typed schema、全会话计数与其余预算站点 Pending |
-| T02 | S1/S4、ST1/5/8/12/16/21/23/24/33/34/35/45、F5/F9 | ImplementedUnverified：tgfx prepared 出口与静态构建会话缓存已完成；逐实例 actors、SVG 导出消费 prepared draws、背景消费 Pending |
+| T02 | S1/S4、ST1/5/8/12/16/21/23/24/33/34/35/45、F5/F9 | ImplementedUnverified：tgfx prepared 出口、`sourceTag`/`painterTag` 身份链、静态/导出构建会话缓存已完成并有回归；SVG 导出消费 prepared draws、逐实例 actors、背景消费 Pending |
 | T03 | S3、ST9/10/18/20/22/28/29/30/31/36/44 | Pending：最终glyphscope/units/Selector/Native全出口，ST28已有正修复保留 |
 | T04 | S4、ST11/12/16/23/24/27/42/45 | Pending：所有primitive/glyph描边、append/跨scope、精度及临时归属 |
 | T05 | S1/S2、ST2/3/4/5/6/7/17/38/39/40 | Pending：完整Mask/effect/背景prefix/3D与采样；不以已有标签证明 |
