@@ -5958,6 +5958,25 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimLayerMatrixChannel) {
   EXPECT_NE(svg.find("values=\"1 1;2 2\""), std::string::npos);
 }
 
+PAGX_TEST(PAGXSVGTest, SVGExport_LayerMatrixSuppressesPositionChannels) {
+  auto doc = MakeRectDocument();
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "layer");
+  auto* matrix = MakeChannel<pagx::Matrix>(doc.get(), object, "matrix");
+  matrix->keyframes.push_back(
+      {0, pagx::Matrix::Identity(), pagx::KeyframeInterpolationType::Linear, {}, {}});
+  matrix->keyframes.push_back(
+      {60, pagx::Matrix::Scale(2.0f, 2.0f), pagx::KeyframeInterpolationType::Linear, {}, {}});
+  auto* x = MakeChannel<float>(doc.get(), object, "x");
+  x->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  x->keyframes.push_back({60, 50.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachTimeline(doc->layers[0], "anim");
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  EXPECT_NE(svg.find("type=\"scale\""), std::string::npos);
+  EXPECT_EQ(svg.find("type=\"translate\""), std::string::npos);
+}
+
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimUnsupportedLayerChannelWarns) {
   auto doc = MakeRectDocument();
   auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);

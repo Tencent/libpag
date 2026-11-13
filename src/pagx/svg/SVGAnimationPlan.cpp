@@ -32,6 +32,7 @@
 #include "pagx/nodes/SolidColor.h"
 #include "pagx/nodes/Stroke.h"
 #include "pagx/nodes/Timeline.h"
+#include "pagx/runtime/Matrix3DDecompose.h"
 #include "pagx/utils/StringParser.h"
 
 namespace pagx {
@@ -334,6 +335,56 @@ std::unique_ptr<SVGAnimationPlan> SVGAnimationPlan::Build(PAGXDocument* document
                                "' has a non-positive duration or frame rate; no track is emitted.");
       continue;
     }
+    // Mirror PAGAnimation's Layer priority within one animation: matrix3D suppresses
+    // matrix/x/y/z/transform components, matrix suppresses x/y/transform components.
+    std::unordered_map<const Node*, std::unordered_set<std::string>> suppressed = {};
+    for (const auto* object : animation->objects) {
+      if (object == nullptr) {
+        continue;
+      }
+      auto* target = document->findNode(object->target);
+      if (target == nullptr || target->nodeType() != NodeType::Layer) {
+        continue;
+      }
+      bool hasMatrix = false;
+      bool hasMatrix3D = false;
+      for (const auto* other : animation->objects) {
+        if (other == nullptr || other->target != object->target) {
+          continue;
+        }
+        for (const auto* channel : other->channels) {
+          if (channel == nullptr) {
+            continue;
+          }
+          hasMatrix = hasMatrix || channel->name == "matrix";
+          hasMatrix3D = hasMatrix3D || channel->name == "matrix3D";
+        }
+      }
+      if (!hasMatrix && !hasMatrix3D) {
+        continue;
+      }
+      auto& names = suppressed[target];
+      for (const auto* other : animation->objects) {
+        if (other == nullptr || other->target != object->target) {
+          continue;
+        }
+        for (const auto* channel : other->channels) {
+          if (channel == nullptr) {
+            continue;
+          }
+          auto component = Matrix3DComponent::RotateX;
+          bool overridden = channel->name == "x" || channel->name == "y" ||
+                            Matrix3DComponentFromChannel(channel->name, &component);
+          if (hasMatrix3D) {
+            overridden = overridden || channel->name == "z" || channel->name == "matrix";
+          }
+          if (overridden) {
+            names.insert(channel->name);
+          }
+        }
+      }
+    }
+
     const size_t bindingsBefore = plan->_bindingCount;
     for (const auto* object : animation->objects) {
       if (object == nullptr) {
@@ -349,6 +400,10 @@ std::unique_ptr<SVGAnimationPlan> SVGAnimationPlan::Build(PAGXDocument* document
       }
       for (const auto* channel : object->channels) {
         if (channel == nullptr || channel->name.empty()) {
+          continue;
+        }
+        auto suppressedIt = suppressed.find(target);
+        if (suppressedIt != suppressed.end() && suppressedIt->second.count(channel->name) != 0) {
           continue;
         }
         if (target->nodeType() == NodeType::ColorStop) {
