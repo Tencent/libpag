@@ -1028,6 +1028,7 @@ class SourceTagDrawSink final : public tgfx::VectorDrawSink {
  public:
   void drawShape(const tgfx::VectorDrawOp& op) override {
     shapeTags.push_back(op.sourceTag);
+    painterTags.push_back(op.painterTag);
   }
 
   void drawGlyphRun(const tgfx::VectorDrawOp& op) override {
@@ -1041,6 +1042,7 @@ class SourceTagDrawSink final : public tgfx::VectorDrawSink {
   std::vector<const void*> shapeTags = {};
   std::vector<const void*> glyphTags = {};
   std::vector<const void*> ownTags = {};
+  std::vector<const void*> painterTags = {};
 };
 
 /**
@@ -1071,6 +1073,8 @@ PAGX_TEST(PAGXTest, ExportBuildTagsVectorDrawsWithSourceElements) {
   ASSERT_TRUE(vectorLayer->prepareDraws(&sink));
   ASSERT_EQ(sink.shapeTags.size(), 1u);
   EXPECT_EQ(sink.shapeTags[0], rectangle);
+  ASSERT_EQ(sink.painterTags.size(), 1u);
+  EXPECT_EQ(sink.painterTags[0], fill);
 }
 
 /**
