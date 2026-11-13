@@ -7007,6 +7007,37 @@ PAGX_TEST(PAGXSVGTest, SVGExport_FilterChainAdvancesAfterDropShadow) {
 
 // ST4 remainder: a stroke-only contour mask cannot become a clip region, because <clipPath> uses
 // the filled area. It is emitted as an alpha mask so the stroke ring stays visible.
+// The mask root layer's own alpha and filters contribute to the mask body; dropping them would
+// make the mask ignore authored layer state.
+PAGX_TEST(PAGXSVGTest, SVGExport_MaskRootKeepsAlphaAndFilter) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* mask = doc->makeNode<pagx::Layer>("maskLayer");
+  mask->alpha = 0.5f;
+  auto* blur = doc->makeNode<pagx::BlurFilter>();
+  blur->blurX = 4.0f;
+  blur->blurY = 4.0f;
+  mask->filters = {blur};
+  auto* maskRect = doc->makeNode<pagx::Rectangle>();
+  maskRect->position = {100, 100};
+  maskRect->size = {80, 80};
+  mask->contents = {maskRect, MakeSolidFillSVG(doc.get(), 1, 1, 1)};
+
+  auto* owner = doc->makeNode<pagx::Layer>("owner");
+  owner->mask = mask;
+  owner->maskType = pagx::MaskType::Alpha;
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {100, 100};
+  rect->size = {100, 100};
+  owner->contents = {rect, MakeSolidFillSVG(doc.get(), 1, 0, 0)};
+  owner->children.push_back(mask);
+  doc->layers.push_back(owner);
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  EXPECT_NE(svg.find("<mask"), std::string::npos);
+  EXPECT_NE(svg.find("opacity=\"0.5\""), std::string::npos);
+  EXPECT_NE(svg.find("filter=\"url(#"), std::string::npos);
+}
+
 PAGX_TEST(PAGXSVGTest, SVGExport_StrokeOnlyContourMaskUsesMask) {
   auto doc = pagx::PAGXDocument::Make(200, 200);
   auto* mask = doc->makeNode<pagx::Layer>("strokeMask");

@@ -2357,10 +2357,28 @@ void SVGWriter::writeMaskContent(SVGBuilder& out, const Layer* layer) {
   // relative matrix (mask -> common ancestor -> owner parent), which is exactly what
   // Layer::getRelativeMatrix3D(owner) computes, so a cross-parent mask no longer drifts.
   std::string transform = MatrixToSVGTransform(_maskContentTransform);
-  bool needsWrapper = !transform.empty();
+  std::string filterId;
+  if (!layer->filters.empty() || !layer->styles.empty()) {
+    filterId = writeFilterAndStyleDefs(layer->filters, layer->styles, layer);
+  }
+  const char* blendStr =
+      layer->blendMode != BlendMode::Normal ? BlendModeToSVGString(layer->blendMode) : nullptr;
+  bool needsWrapper =
+      !transform.empty() || layer->alpha < 1.0f || !filterId.empty() || blendStr != nullptr;
   if (needsWrapper) {
     out.openElement("g");
-    out.addAttribute("transform", transform);
+    if (!transform.empty()) {
+      out.addAttribute("transform", transform);
+    }
+    if (layer->alpha < 1.0f) {
+      out.addAttribute("opacity", FloatToString(layer->alpha));
+    }
+    if (blendStr != nullptr) {
+      out.addAttribute("style", std::string("mix-blend-mode:") + blendStr);
+    }
+    if (!filterId.empty()) {
+      out.addAttribute("filter", "url(#" + filterId + ")");
+    }
     out.closeElementStart();
   }
   // Masks/clipPaths consume the alpha union of every painter on the layer, regardless of
@@ -2370,8 +2388,14 @@ void SVGWriter::writeMaskContent(SVGBuilder& out, const Layer* layer) {
   // approach emitted both passes back-to-back, which doubled the mask body and could
   // diverge from "max alpha" semantics when background and foreground painters carried
   // different alpha values).
-  writeLayerContents(out, layer, {}, 1.0f, LayerPlacement::Background,
-                     /*acceptAnyPlacement=*/true);
+  if (layer->composition != nullptr) {
+    for (const auto* compLayer : layer->composition->layers) {
+      writeLayer(out, compLayer);
+    }
+  } else {
+    writeLayerContents(out, layer, {}, 1.0f, LayerPlacement::Background,
+                       /*acceptAnyPlacement=*/true);
+  }
   for (const auto* child : layer->children) {
     writeLayer(out, child);
   }
