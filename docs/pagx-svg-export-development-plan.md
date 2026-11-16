@@ -1632,4 +1632,31 @@ cmake --build cmake-build-debug --target HTMLTest
 
 最终只输出一次：实现范围与尚未支持的**原定**限制、完整改动清单、源码/tgfx SHA、实际测试命令/退出码/报告目录、基准/发布真实阻塞。不能只说“写完”“功能已有”“账本全分类”或把未验收项推下一轮。D8禁用下MB不用实现，但其拒绝测试要通过。
 
-本轮交付是这份可继续实施的完整文档，不是T项源码实现。后续新终端按第0节启动，遵守唯一交付终点，避免逐批停下来汇报。
+本文保存完整实施契约；当前未提交实现与模型交接入口见第6.11节。后续执行仍遵守唯一交付终点，避免逐批停下来汇报。
+
+### 6.11 模型交接：先完成集成，再补剩余主线（2026-11-16）
+
+**先读本节，不要重新全文探索或重写已有模块。** 第6.9节记录的是此前启动状态，不代表本轮新增代码已验证；以当前diff、真实调用和实际测试结果为准。
+
+**工作区：** libpag `/Users/lifengdy/Desktop/project/libpag`，分支 `feature/lifengdy_svg_export`，接手基点 `976f2ffaa`；tgfx正式开发工作区 `/Users/lifengdy/Desktop/project/tgfx-svg-export`，基点 `ebf1543b7`。两库都有本轮未提交源码及测试。`third_party/tgfx`只同步过部分修改，必须再与正式工作区逐文件核对；不要切换被其他任务使用的 `../tgfx`，不要stash/reset或覆盖用户文件。
+
+**真实状态：** 已写typed schema/校验、资源endpoint扇出、私有字体缓存及Layer副本映射、共用AnimationEvaluator、owned prepared快照、实例Session、PreparedEmitter、TrackCompiler、局部modifier存储、图像五态资源、XML预算、文件事务和browser runner。它们尚未完整接线。没有本轮全量构建/测试通过证据；`git diff --check`通过只说明空白检查。T00—T12都不能标为Verified。新增测试文件不是测试通过证明。
+
+#### 下一步顺序
+
+1. **先消除真实接口不一致，跑必要编译探针，不能先继续堆新模块。**
+   - `TextSelectorUtils.h`已换为`_selectors`，`.cpp`仍用`Range/_ranges/NextRandom`。直接复用tgfx `TextSelector::CalculateCombinedFactor`，移除LCG及重复选择算法；参数通过已有ToTGFX转换，补Index offset、seed和组合模式对照。
+   - `SVGPathParser.cpp`已有`bool TGFXPathToSVGString(path, result, maxSegments, tolerance)`；头文件仍三参数，Exporter仍单参数返回string。统一一个签名并迁移全部调用，失败上抛；误差按最终文档变换缩放，不能局部0.25px放大后仍称合格。
+   - Writer已改`ConfigureBudget(shared_ptr<SVGExportBudget>, tolerance)`、`BeginInstance(instancePath)`，Exporter仍旧参数；构造及所有Mask子writer一起迁移，不用默认参数或兼容重载绕过。
+   - `RenderTiledPattern`已改为显式Context/ResourceResult/bounds/limits；SVG及`PPTStyleEmitter.cpp`仍旧调用。迁移实际资源和锁生命周期，不在失败时回模板或继续错误近似。
+   - CMake已加入Session/TrackCompiler，但还没加入PreparedEmitter；核对所有新增编译单元和测试。同步tgfx全部对应源码后构建，普通编译失败自行修复。
+2. **统一实际导出链（T02/T03/T04/T06/T07）。** `ToSVG`已创建Session并PrepareFrame(0)，但正文仍走旧`processVectorScope`与Shapes/Paths能力分流。接入`SVGPreparedEmitter`消费每个实例层的最终draw：统一ID分配、Background/children/Foreground顺序、WOFF2真实Typeface映射、Base/Overlay及独立alpha、Mask相对空间。完成文字/动画/Mask/effect迁移后删除旧解释器，不保长期fallback；prepare失败不回旧路径。
+3. **完成连续动画和最终依赖（T08/T09/T10）。** 将CompiledTrack挂到实际叶子ID，用同一实例FrameOracle；补全部alpha因子、ordered writer、动态gradient fit/退化、Mask和bake依赖。Polystar及modifier链仍有固定8段/HoldGap采样，必须替换为连续误差证书和精确事件。补联合Trim/Round/Merge/Repeater、七shaping、13 Modifier、6 Selector及有限copies/pointCount/ImageRef，不能加白名单后称支持。
+4. **补真实effect与背景合成（T05）。** 当前整景bake不是完整阶段事件方案。记录draw阶段与合成栈，按闭合作用域替换消费范围，halo/coverage分开，不能双合成或提前消费祖先foreground。保留已有Mask/Contour正确修复；隐藏Mask根以当前tgfx真实规则为准，不凭旧文字反转行为。static bake失败拒绝，D8禁用下不能冻结真正动态B场景。
+5. **收口并统一验收（T01/T11/T12/T00）。** 校验入口、全部分配前共享预算和诊断贯通；一套descriptor服务Plan/ledger/生成文档。CLI `svg-reference`与JS协议目前不一致：CLI输出template-static/animation、timeUs，JS要求static/animated、time及fonts等字段；统一真实数据，不猜版本/backend。跑源端对照和完整ST/F/C/A/TP、runtime/tgfx/SVG/PPT/HTML/browser门禁，失败修根因，不改基准或断言交差。最后处理同版本依赖复现与正式交付，发布/推送、系统工具及基准接受仍需实际授权。
+
+**重点文件：** `SVGExporter.cpp`为主接线；`SVGExportSession.{h,cpp}`为实际实例及帧；`SVGPreparedEmitter.{h,cpp}`为最终叶子；`SVGTrackCompiler.{h,cpp}`和`SVGAnimationWriter.{h,cpp}`为轨道；`AnimationEvaluator.{h,cpp}`为源共用求值。测试已有`PAGXPreparedSVGTest/PAGXResourceTest/PAGXSVGAnimationTest/PAGXSVGSessionTest/PAGXXMLTest.cpp`以及原测试增补，优先复用。
+
+**验证与权限：** 按6.8及项目规则先Read格式化脚本并检查工具/脏文件，再格式化、配置`-DPAG_BUILD_TESTS=ON`、构建和运行`PAGFullTest_OpenGL`；tgfx相关测试及browser/HTML/PPT另按真实环境执行。同工作区不得并行运行不同backend或接受基准。完成后按各库规则仅提交本轮实际改动，不夹用户文件，不自动发布。
+
+**省token执行规则：** 调用`execute-plan`；以任务33—46和实际diff恢复，不重问D1—D7，MB仍禁用。只读相关函数和所需契约，不重复全量评审、不让代理重复确认已定接口；按文件边界少量并行，主线程及时接线。用户主动询问才简短回复进度，其余持续执行到6.10全部门禁或真实阻塞。
