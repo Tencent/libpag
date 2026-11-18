@@ -19,6 +19,7 @@
 #include "pagx/SVGExporter.h"
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -28,6 +29,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <random>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -74,8 +76,11 @@
 #include "pagx/svg/SVGAnimationPlan.h"
 #include "pagx/svg/SVGAnimationWriter.h"
 #include "pagx/svg/SVGBlendMode.h"
+#include "pagx/svg/SVGExportBudget.h"
+#include "pagx/svg/SVGExportSession.h"
 #include "pagx/svg/SVGFeatureProbe.h"
 #include "pagx/svg/SVGPathParser.h"
+#include "pagx/svg/SVGPreparedEmitter.h"
 #include "pagx/types/Rect.h"
 #include "pagx/utils/Base64.h"
 #include "pagx/utils/ExporterUtils.h"
@@ -96,6 +101,7 @@
 #include "tgfx/core/PathEffect.h"
 #include "tgfx/layers/VectorDraw.h"
 #include "tgfx/layers/VectorLayer.h"
+#include "tgfx/layers/vectors/ImagePattern.h"
 
 namespace pagx {
 
@@ -406,6 +412,86 @@ static std::string BuildLayerTransform(const Layer* layer) {
 // each child would apply the effect before the group alpha instead of after it.
 // tgfx ignores the mask entirely when the mask layer is hidden; match that instead of applying
 // an empty or authored mask.
+// True when any authored node in the subtree owns an animation binding. Layer-level channels are
+// handled separately; gradient stops, painters and nested groups can animate without making the
+// layer itself an animation host, and baking such a layer would freeze them.
+static bool HasNodeAnimation(const SVGAnimationWriter& writer, const Node* node) {
+  if (node == nullptr) {
+    return false;
+  }
+  if (writer.BindingsFor(node) != nullptr) {
+    return true;
+  }
+  switch (node->nodeType()) {
+    case NodeType::Layer: {
+      const auto* layer = static_cast<const Layer*>(node);
+      if (HasNodeAnimation(writer, layer->mask)) {
+        return true;
+      }
+      for (const auto* element : layer->contents) {
+        if (HasNodeAnimation(writer, element)) {
+          return true;
+        }
+      }
+      for (const auto* child : layer->children) {
+        if (HasNodeAnimation(writer, child)) {
+          return true;
+        }
+      }
+      if (layer->composition != nullptr) {
+        for (const auto* compLayer : layer->composition->layers) {
+          if (HasNodeAnimation(writer, compLayer)) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+    case NodeType::Group:
+    case NodeType::TextBox: {
+      for (const auto* element : static_cast<const Group*>(node)->elements) {
+        if (HasNodeAnimation(writer, element)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    case NodeType::Fill:
+      return HasNodeAnimation(writer, static_cast<const Fill*>(node)->color);
+    case NodeType::Stroke:
+      return HasNodeAnimation(writer, static_cast<const Stroke*>(node)->color);
+    case NodeType::LinearGradient:
+    case NodeType::RadialGradient:
+    case NodeType::ConicGradient:
+    case NodeType::DiamondGradient: {
+      for (const auto* stop : static_cast<const Gradient*>(node)->colorStops) {
+        if (HasNodeAnimation(writer, stop)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    case NodeType::Text: {
+      for (const auto* run : static_cast<const Text*>(node)->glyphRuns) {
+        if (HasNodeAnimation(writer, run)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    case NodeType::TextModifier: {
+      for (const auto* selector : static_cast<const TextModifier*>(node)->selectors) {
+        if (HasNodeAnimation(writer, selector)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    default:
+      return false;
+  }
+}
+
 static bool HasVisibleMask(const Layer* layer) {
   return layer != nullptr && layer->mask != nullptr && layer->mask->visible;
 }
@@ -442,6 +528,12 @@ static Matrix InvertAffineMatrix(const Matrix& matrix) {
 
 class SVGWriterContext {
  public:
+  std::shared_ptr<SVGExportBudget> budget = nullptr;
+  std::shared_ptr<SVGBuilder::Budget> xmlBudget = nullptr;
+  std::unique_ptr<SVGExportSession> session = nullptr;
+  std::shared_ptr<const SVGFrameSnapshot> initialFrame = nullptr;
+  std::string instancePath = "root";
+
   // A generated id must never shadow an id the document itself uses, otherwise a later reference
   // (an author `grad0`, a mask suffix, a repeated composition instance) resolves to the wrong node.
   std::string generateId(const std::string& prefix) {
@@ -576,31 +668,53 @@ class SVGWriter {
             std::vector<std::string>* warnings = nullptr,
             const SVGAnimationPlan* animation = nullptr, bool rejectUnsupported = false,
             bool animationStrict = false, std::vector<SVGDiagnostic>* diagnostics = nullptr,
-            const SVGBudget& budget = {}, bool nativeText = false)
+            const SVGBudget& budget = {}, bool nativeText = false,
+            const SVGExportOptions& exportOptions = {})
       : _defs(defs), _context(context), _indentSpaces(indentSpaces),
         _convertTextToPath(convertTextToPath), _nativeText(nativeText),
         _bakeUnsupported(bakeUnsupported), _rejectUnsupported(rejectUnsupported),
         _animationStrict(animationStrict), _rasterScale(rasterScale), _budget(budget),
         _warnings(warnings), _diagnostics(diagnostics), _layoutContext(layoutContext),
         _resolver(doc, budget.maxGeneratedElements), _doc(doc),
-        _animWriter(animation, warnings, doc, budget.maxSamplesPerTrack) {
+        _animWriter(animation, warnings, budget.maxSamplesPerTrack) {
+    _exportOptions = exportOptions;
+    _exportOptions.rasterScale = rasterScale;
+    _exportOptions.budget = budget;
+    _exportOptions.diagnostics = diagnostics;
+    _exportOptions.exportAnimation = animation != nullptr;
+    _exportOptions.staticPolicy =
+        _rejectUnsupported ? SVGStaticExportPolicy::VectorOnly
+                           : (_bakeUnsupported ? SVGStaticExportPolicy::PreserveAppearance
+                                               : SVGStaticExportPolicy::BestEffort);
+    _exportOptions.textMode = nativeText ? SVGTextExportMode::Native : SVGTextExportMode::Fidelity;
+    _animWriter.ConfigureBudget(_context->budget, 1.0 / 255.0);
   }
 
   bool rejected() const {
-    return _rejected;
+    return _rejected || _animWriter.failed() ||
+           (_context->budget != nullptr && _context->budget->failed()) ||
+           (_context->xmlBudget != nullptr && _context->xmlBudget->failed);
   }
 
-  void writeLayer(SVGBuilder& out, const Layer* layer);
+  void writeLayer(SVGBuilder& out, const Layer* layer, const std::string& layerPath = {});
 
   /**
    * Pushes/pops the timeline drivers of one emitted Composition instance.
    */
-  void BeginLayerInstance(const Layer* layer) {
-    _animWriter.BeginInstance(layer);
+  void BeginLayerInstance(const std::string& instancePath) {
+    _scopePaths.push_back(instancePath);
+    _animWriter.BeginInstance(instancePath);
   }
 
   void EndLayerInstance() {
     _animWriter.EndInstance();
+    if (!_scopePaths.empty()) {
+      _scopePaths.pop_back();
+    }
+  }
+
+  const std::string& currentScopePath() const {
+    return _scopePaths.empty() ? _rootScopePath : _scopePaths.back();
   }
 
  private:
@@ -614,6 +728,13 @@ class SVGWriter {
   bool _animationStrict = false;
   bool _rejected = false;
   float _rasterScale = 2.0f;
+  SVGExportOptions _exportOptions = {};
+  std::unique_ptr<SVGPreparedEmitter> _preparedEmitter = nullptr;
+  std::unordered_set<const Node*> _authoredSources = {};
+  std::unordered_set<const void*> _primitiveExclusions = {};
+  // Actual instance scope currently being written, matching the session's instance paths.
+  std::vector<std::string> _scopePaths = {};
+  const std::string _rootScopePath = "root";
   SVGBudget _budget = {};
   std::vector<std::string>* _warnings = nullptr;
   std::vector<SVGDiagnostic>* _diagnostics = nullptr;
@@ -623,7 +744,6 @@ class SVGWriter {
   SVGAnimationWriter _animWriter;
   GPUContext _gpu;
   LayerBuildResult _buildResult = {};
-  bool _buildResultReady = false;
 
   Rect _gradientUserSpaceBounds = {};
 
@@ -724,6 +844,17 @@ class SVGWriter {
           }
         }
       }
+      // A Group / TextBox clone keeps the authored node's structural channels; the writer resolves
+      // the clone back through sourceOf() when it queries bindings.
+      if (!kept &&
+          (element->nodeType() == NodeType::Group || element->nodeType() == NodeType::TextBox)) {
+        for (auto* candidate : resolved) {
+          if (_resolver.sourceOf(candidate) == element) {
+            kept = true;
+            break;
+          }
+        }
+      }
       // An animated TrimPath / RoundCorner is consumed by the re-baked `d` track of the shape it
       // modifies.
       if (!kept && _animWriter.CanBakeModifier(element)) {
@@ -762,6 +893,15 @@ class SVGWriter {
   // Emits every prepared shape as an SVG path with its authored painter. Used when modifiers or
   // Groups make the authored element geometry differ from the prepared result.
   bool writePreparedPathContents(SVGBuilder& out, const Layer* layer, float alpha);
+
+  /** Returns the prepared leaf emitter shared by every static layer in this export. */
+  SVGPreparedEmitter& ensurePreparedEmitter();
+
+  /** Finds the session snapshot of a layer in the instance scope currently being written. */
+  const SVGInstanceLayerSnapshot* preparedSnapshot(const Layer* layer) const;
+
+  /** Emits all prepared draws of one static layer through the unified prepared emitter. */
+  bool writePreparedContents(SVGBuilder& out, const Layer* layer, float alpha);
 
   struct AccumulatedGeometry {
     const Element* element = nullptr;
@@ -853,7 +993,7 @@ class SVGWriter {
   void writeGradientStops(const std::vector<ColorStop*>& stops, bool animateStops);
   void finishGradientDef(const Node* gradient, const Matrix& matrix,
                          const std::vector<ColorStop*>& stops, bool fitsToGeometry,
-                         bool animateStops);
+                         bool animateStops, bool allowGeometryAnimation = true);
   void writeColorSourceDef(const ColorSource* source, const std::string& id);
   std::string writeImagePatternDef(const ImagePattern* pattern, const Rect& shapeBounds);
   std::string getColorSourceRef(const ColorSource* source, float* outAlpha,
@@ -958,7 +1098,8 @@ class SVGWriter {
   void writeLayerInnerAttributes(SVGBuilder& out, const Layer* layer);
   // Emits contents + composition layers + child layers. Used both for the
   // needs-group path (inside the <g>) and for the bare-through path.
-  void writeLayerBody(SVGBuilder& out, const Layer* layer, float perChildAlpha = 1.0f);
+  void writeLayerBody(SVGBuilder& out, const Layer* layer, const std::string& layerPath,
+                      float perChildAlpha = 1.0f);
 
   // Writes flood-color (and optional flood-opacity) on the current feFlood element, with Display
   // P3 override when the color's colorSpace is DisplayP3.
@@ -1031,7 +1172,7 @@ void SVGWriter::writeGradientStops(const std::vector<ColorStop*>& stops, bool an
 
 void SVGWriter::finishGradientDef(const Node* gradient, const Matrix& matrix,
                                   const std::vector<ColorStop*>& stops, bool fitsToGeometry,
-                                  bool animateStops) {
+                                  bool animateStops, bool allowGeometryAnimation) {
   // When fitsToGeometry is true the gradient coordinates live in normalized
   // (0-1) space mapped to each geometry's bounding box — SVG's
   // objectBoundingBox mode provides exactly this semantic. When false the
@@ -1059,7 +1200,8 @@ void SVGWriter::finishGradientDef(const Node* gradient, const Matrix& matrix,
   if (!effectiveMatrix.isIdentity()) {
     _defs->addAttribute("gradientTransform", MatrixToSVGTransform(effectiveMatrix));
   }
-  bool animateGeometry = gradient != nullptr && _animWriter.HasGradientGeometryAnimates(gradient);
+  bool animateGeometry = allowGeometryAnimation && gradient != nullptr &&
+                         _animWriter.HasGradientGeometryAnimates(gradient);
   if (stops.empty() && !animateGeometry) {
     _defs->closeElementSelfClosing();
   } else {
@@ -1078,6 +1220,23 @@ void SVGWriter::writeColorSourceDef(const ColorSource* source, const std::string
   switch (source->nodeType()) {
     case NodeType::LinearGradient: {
       auto grad = static_cast<const LinearGradient*>(source);
+      float dx = grad->endPoint.x - grad->startPoint.x;
+      float dy = grad->endPoint.y - grad->startPoint.y;
+      bool degenerate = dx * dx + dy * dy < 1e-8f;
+      bool animateGeometry = _animWriter.HasGradientGeometryAnimates(grad);
+      if (degenerate && animateGeometry) {
+        if (_animationStrict) {
+          addWarning("linear gradient '" + grad->id +
+                         "' is degenerate before the animation starts; Strict rejects it.",
+                     "animation-rejected", SVGDiagnosticAction::Rejected);
+          _rejected = true;
+          return;
+        }
+        addWarning("linear gradient '" + grad->id +
+                       "' is degenerate before the animation starts; the geometry track is "
+                       "dropped.",
+                   "animation-rejected", SVGDiagnosticAction::Dropped);
+      }
       _defs->openElement("linearGradient");
       _defs->addAttribute("id", id);
       _defs->addRequiredAttribute("x1", grad->startPoint.x);
@@ -1085,29 +1244,44 @@ void SVGWriter::writeColorSourceDef(const ColorSource* source, const std::string
       _defs->addRequiredAttribute("x2", grad->endPoint.x);
       _defs->addRequiredAttribute("y2", grad->endPoint.y);
       std::vector<ColorStop*> stops = grad->colorStops;
-      float dx = grad->endPoint.x - grad->startPoint.x;
-      float dy = grad->endPoint.y - grad->startPoint.y;
-      if (stops.size() > 1 && dx * dx + dy * dy < 1e-8f) {
+      if (stops.size() > 1 && degenerate) {
         // tgfx collapses a zero-length linear gradient to its first color; SVG would paint the
         // last stop instead.
         stops = {stops.front()};
       }
-      finishGradientDef(grad, grad->matrix, stops, grad->fitsToGeometry, true);
+      finishGradientDef(grad, grad->matrix, stops, grad->fitsToGeometry, true,
+                        !(degenerate && animateGeometry));
       break;
     }
     case NodeType::RadialGradient: {
       auto grad = static_cast<const RadialGradient*>(source);
+      bool degenerate = grad->radius < 1e-4f && grad->radius >= 0.0f;
+      bool animateGeometry = _animWriter.HasGradientGeometryAnimates(grad);
+      if (degenerate && animateGeometry) {
+        if (_animationStrict) {
+          addWarning("radial gradient '" + grad->id +
+                         "' is degenerate before the animation starts; Strict rejects it.",
+                     "animation-rejected", SVGDiagnosticAction::Rejected);
+          _rejected = true;
+          return;
+        }
+        addWarning("radial gradient '" + grad->id +
+                       "' is degenerate before the animation starts; the geometry track is "
+                       "dropped.",
+                   "animation-rejected", SVGDiagnosticAction::Dropped);
+      }
       _defs->openElement("radialGradient");
       _defs->addAttribute("id", id);
       _defs->addRequiredAttribute("cx", grad->center.x);
       _defs->addRequiredAttribute("cy", grad->center.y);
       _defs->addRequiredAttribute("r", grad->radius);
       std::vector<ColorStop*> stops = grad->colorStops;
-      if (stops.size() > 1 && grad->radius < 1e-4f && grad->radius >= 0.0f) {
+      if (stops.size() > 1 && degenerate) {
         // A near-zero radial gradient collapses to its last color in tgfx.
         stops = {stops.back()};
       }
-      finishGradientDef(grad, grad->matrix, stops, grad->fitsToGeometry, true);
+      finishGradientDef(grad, grad->matrix, stops, grad->fitsToGeometry, true,
+                        !(degenerate && animateGeometry));
       break;
     }
     case NodeType::ConicGradient: {
@@ -1118,6 +1292,22 @@ void SVGWriter::writeColorSourceDef(const ColorSource* source, const std::string
       // fitsToGeometry is true the center is already in normalized space and
       // objectBoundingBox handles it; when false use a fixed pixel radius.
       auto grad = static_cast<const ConicGradient*>(source);
+      for (const auto* stop : grad->colorStops) {
+        if (_animWriter.HasStopAnimates(stop)) {
+          if (_animationStrict) {
+            addWarning("ColorStop '" + stop->id +
+                           "' on a conic gradient is not a native stop host; Strict rejects it.",
+                       "animation-rejected", SVGDiagnosticAction::Rejected);
+            _rejected = true;
+            return;
+          }
+          addWarning("ColorStop '" + stop->id +
+                         "' on a conic gradient is not a native stop host; the stop track is "
+                         "dropped.",
+                     "animation-rejected", SVGDiagnosticAction::Dropped);
+          break;
+        }
+      }
       _defs->addRawContent(std::string(_indentSpaces, ' ') +
                            "<!-- conic gradient degraded to radial -->\n");
       _defs->openElement("radialGradient");
@@ -1132,6 +1322,22 @@ void SVGWriter::writeColorSourceDef(const ColorSource* source, const std::string
       // SVG has no diamond gradient either; radial is the closest portable
       // approximation. Same authoring caveat as ConicGradient.
       auto grad = static_cast<const DiamondGradient*>(source);
+      for (const auto* stop : grad->colorStops) {
+        if (_animWriter.HasStopAnimates(stop)) {
+          if (_animationStrict) {
+            addWarning("ColorStop '" + stop->id +
+                           "' on a diamond gradient is not a native stop host; Strict rejects it.",
+                       "animation-rejected", SVGDiagnosticAction::Rejected);
+            _rejected = true;
+            return;
+          }
+          addWarning("ColorStop '" + stop->id +
+                         "' on a diamond gradient is not a native stop host; the stop track is "
+                         "dropped.",
+                     "animation-rejected", SVGDiagnosticAction::Dropped);
+          break;
+        }
+      }
       _defs->addRawContent(std::string(_indentSpaces, ' ') +
                            "<!-- diamond gradient degraded to radial -->\n");
       _defs->openElement("radialGradient");
@@ -1240,14 +1446,30 @@ std::string SVGWriter::writeImagePatternDef(const ImagePattern* pattern, const R
   if (needsBaking && !shapeBounds.isEmpty()) {
     int w = static_cast<int>(ceilf(shapeBounds.width));
     int h = static_cast<int>(ceilf(shapeBounds.height));
-    float offsetX = pattern->matrix.tx - shapeBounds.x;
-    float offsetY = pattern->matrix.ty - shapeBounds.y;
     float pixelScale = _rasterScale;
-
-    auto tiledPng = RenderTiledPattern(&_gpu, pattern, w, h, offsetX, offsetY, pixelScale);
-    if (tiledPng && tiledPng->size() > 0) {
+    auto outputBounds = ToTGFX(shapeBounds);
+    ImageResourceLimits limits = {};
+    auto budget = _context->budget;
+    if (budget != nullptr) {
+      limits.maxPixels = budget->remaining(SVGBudgetKind::RasterPixels);
+      limits.maxEncodedBytes = budget->remaining(SVGBudgetKind::EncodedBytes);
+      limits.maxPixelBytes = limits.maxPixels > std::numeric_limits<size_t>::max() / 4
+                                 ? std::numeric_limits<size_t>::max()
+                                 : limits.maxPixels * 4;
+    }
+    ResourceResult tiled = {};
+    auto context = _gpu.lockContext();
+    if (context != nullptr) {
+      auto resource =
+          ResolveImageResource(pattern->image, ImageConsumer::ImagePattern, limits, context);
+      tiled = RenderTiledPattern(context, pattern, resource, outputBounds, outputBounds, pixelScale,
+                                 limits);
+      _gpu.unlock();
+    }
+    if (tiled.state == ResourceState::Ready && tiled.encodedData != nullptr &&
+        tiled.encodedData->size() > 0) {
       // Successfully baked the pattern to PNG - embed as data URI
-      std::string base64Data = Base64Encode(tiledPng->bytes(), tiledPng->size());
+      std::string base64Data = Base64Encode(tiled.encodedData->bytes(), tiled.encodedData->size());
       href = "data:image/png;base64," + base64Data;
 
       _defs->openElement("pattern");
@@ -2360,7 +2582,7 @@ std::string SVGWriter::writeMaskOrClipDef(const Layer* maskLayer, const Layer* o
   // to a zero preferred size and the mask body is emitted empty.
   auto* layoutMask = static_cast<LayoutNode*>(const_cast<Layer*>(maskLayer));
   layoutMask->updateSize(_layoutContext);
-  SVGBuilder paintDefs(true, _indentSpaces);
+  SVGBuilder paintDefs(true, _indentSpaces, 0, 4096, _context->xmlBudget);
   _defs->openElement(tag);
   _defs->addAttribute("id", defId);
   if (maskType == MaskType::Alpha) {
@@ -2897,8 +3119,11 @@ void SVGWriter::writeRectangle(SVGBuilder& out, const Rectangle* rect, const Fil
 
 void SVGWriter::writePreparedStrokePath(SVGBuilder& out, const tgfx::Path& path, const Matrix& m,
                                         const Stroke* stroke, float alpha) {
-  auto pathData = TGFXPathToSVGString(path);
-  if (pathData.empty()) {
+  float scaleX = std::sqrt(m.a * m.a + m.b * m.b);
+  float scaleY = std::sqrt(m.c * m.c + m.d * m.d);
+  float scale = std::max({scaleX, scaleY, 1e-6f});
+  std::string pathData;
+  if (!TGFXPathToSVGString(path, &pathData, 200000, 0.25f / scale) || pathData.empty()) {
     return;
   }
   Stroke dashed = *stroke;
@@ -3138,8 +3363,10 @@ void SVGWriter::writePath(SVGBuilder& out, const Path* path, const FillStrokeInf
     auto tgfxPath = ToTGFX(emitted);
     auto effect = tgfx::PathEffect::MakeDash(pattern.data(), static_cast<int>(pattern.size()),
                                              fs.stroke->dashOffset, true);
-    if (!pattern.empty() && effect != nullptr && effect->filterPath(&tgfxPath)) {
-      pathData = TGFXPathToSVGString(tgfxPath);
+    std::string dashedData;
+    if (!pattern.empty() && effect != nullptr && effect->filterPath(&tgfxPath) &&
+        TGFXPathToSVGString(tgfxPath, &dashedData, 200000, 0.25f / std::max(scale, 1e-6f))) {
+      pathData = std::move(dashedData);
       adjustedStroke->dashes.clear();
       adjustedStroke->dashOffset = 0.0f;
     }
@@ -3734,34 +3961,13 @@ static TextAnchor SvgAnchorForDirection(TextAnchor anchor, bool rtl) {
 }
 
 static void WriteSharedTextAttrs(SVGBuilder& out, const Text* text, TextAnchor anchor) {
-  // Browser-first bold/italic mapping. A real Bold / Italic face (the PAGX
-  // Text carries fontStyle="Bold" / "Italic" / "Bold Italic") is encoded by
-  // appending the style to the family name (e.g. "Arial Bold"), and the
-  // font-weight / font-style attributes are suppressed. Browsers and CoreText
-  // (Safari, Chromium, macOS Preview / QuickLook) resolve the styled family
-  // name directly to the real bold/italic glyph face — emitting just the
-  // bare family name plus font-weight="bold" instead made them apply
-  // faux-bold synthesis on top of the regular face, producing a visibly
-  // thicker stroke than the PAGX renderer (which loads the real Arial Bold
-  // face via MakeFromName(fontFamily, fontStyle)).
-  //
-  // fauxBold / fauxItalic still surface as font-weight / font-style — those
-  // flags exist precisely so the renderer synthesizes the style instead of
-  // locking onto a particular face. When both apply at once (a real Bold face
-  // plus an additional fauxBold), the styled family picks the real Bold face
-  // and font-weight="bold" layers the extra synthesis on top, mirroring
-  // tgfx's setFauxBold-on-top-of-Bold-primary behaviour in PAGX's own
-  // renderer.
-  //
-  // Trade-off: fontconfig-based viewers (librsvg, Inkscape on Linux, some
-  // online viewers) match "Arial Bold" against the *family* "Arial Bold"
-  // rather than family "Arial" + Bold face. No such family exists, so they
-  // fall back to a substitute font and lose the bold weight. The call here
-  // is that native browser / Preview fidelity matters more than fontconfig
-  // fallback behaviour. Mirrors BuildRunStyle in src/pagx/ppt/PPTWriter.h.
-  std::string typeface = BuildStyledTypeface(text->fontFamily, text->fontStyle);
-  if (!typeface.empty()) {
-    out.addAttribute("font-family", typeface);
+  // Keep the real family name and map the face style to font-weight/font-style. Appending the
+  // style to the family ("Arial Bold") makes browsers treat it as an unknown family and fall back
+  // to the regular face, which visibly loses the bold weight.
+  bool hasRealBold = text->fontStyle.find("Bold") != std::string::npos;
+  bool hasRealItalic = text->fontStyle.find("Italic") != std::string::npos;
+  if (!text->fontFamily.empty()) {
+    out.addAttribute("font-family", QuoteFontFamilyIfNeeded(text->fontFamily));
   }
   // Use the layout-resolved font size. PAGX layout may shrink a Text internally via
   // a textScale factor to fit dual-axis constraints (e.g. `left`+`right`,
@@ -3780,10 +3986,10 @@ static void WriteSharedTextAttrs(SVGBuilder& out, const Text* text, TextAnchor a
   } else if (anchor == TextAnchor::End) {
     out.addAttribute("text-anchor", "end");
   }
-  if (text->fauxBold) {
+  if (hasRealBold || text->fauxBold) {
     out.addAttribute("font-weight", "bold");
   }
-  if (text->fauxItalic) {
+  if (hasRealItalic || text->fauxItalic) {
     out.addAttribute("font-style", "italic");
   }
 }
@@ -4487,6 +4693,9 @@ void SVGWriter::writeTextBoxGroup(SVGBuilder& out, const TextBox* textBox,
         out.addAttribute("lengthAdjust", "spacing");
       }
     }
+    // xml:space="preserve" keeps every indentation newline before a nested tspan as a visible
+    // space, so the text subtree must stay on one line.
+    out.beginInline();
     out.closeElementStart();
 
     std::vector<SVGGlyphRunEmission> glyphRunsOnLine = {};
@@ -4574,6 +4783,7 @@ void SVGWriter::writeTextBoxGroup(SVGBuilder& out, const TextBox* textBox,
       ++i;
     }
     out.closeElement();
+    out.endInline(true);
 
     for (const auto& emission : glyphRunsOnLine) {
       FillStrokeInfo runFs = {};
@@ -4667,22 +4877,28 @@ void SVGWriter::writeText(SVGBuilder& out, const Text* text, const FillStrokeInf
 //==============================================================================
 
 const LayerBuildResult& SVGWriter::ensureBuildResult() {
-  if (!_buildResultReady) {
-    _buildResult = LayerBuilder::BuildWithMap(_doc, true);
-    _buildResultReady = true;
+  _buildResult.layerMap.clear();
+  _buildResult.root = _context->initialFrame == nullptr ? nullptr : _context->initialFrame->root;
+  if (_context->initialFrame != nullptr) {
+    for (const auto& layer : _context->initialFrame->layers) {
+      if (layer.instancePath == currentScopePath()) {
+        _buildResult.layerMap.emplace(layer.source, layer.runtimeLayer);
+      }
+    }
   }
   return _buildResult;
 }
 
 bool SVGWriter::rasterizeLayerAsImage(SVGBuilder& out, const Layer* layer) {
   auto& buildResult = ensureBuildResult();
-  auto tgfxLayer = buildResult.getLayer(layer);
-  if (!tgfxLayer) {
+  auto layerIt = buildResult.layerMap.find(layer);
+  if (layerIt == buildResult.layerMap.end() || layerIt->second == nullptr) {
     addWarning("rasterize skipped: layer '" +
                (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
                "' has no entry in the LayerBuilder map; falling back to vector emission.");
     return false;
   }
+  auto tgfxLayer = layerIt->second;
   // The <image> is emitted into `out`, which is the parent <g>'s body — that <g>'s transform
   // chain already equals the ancestor transforms up to the target layer's parent. Compute the
   // bounds and render the PNG in that parent coordinate space so the <image>'s x/y/width/height
@@ -4967,11 +5183,16 @@ void SVGWriter::processVectorScope(SVGBuilder& out, const std::vector<Element*>&
           // Modifier-only TextBox — already captured by FindModifierTextBox above.
           break;
         }
+        auto* animatedBox = tb;
+        if (auto* source = _resolver.sourceOf(tb);
+            source != nullptr && source->nodeType() == NodeType::TextBox) {
+          animatedBox = static_cast<const TextBox*>(source);
+        }
         Matrix tbMatrix = transform * BuildGroupMatrix(tb);
         float tbAlpha = alpha * tb->alpha;
         std::vector<SVGGroupTransformStep> tbPath = groupPath;
-        if (_animWriter.HasGroupAnimates(tb)) {
-          tbPath.push_back({tb, transform});
+        if (_animWriter.HasGroupAnimates(animatedBox)) {
+          tbPath.push_back({animatedBox, transform});
         }
         if (_convertTextToPath) {
           // Container TextBox under glyph-path mode: process as its own scope so
@@ -4989,11 +5210,11 @@ void SVGWriter::processVectorScope(SVGBuilder& out, const std::vector<Element*>&
           // The native path emits independent <text>/<tspan> elements with the box transform
           // already baked in, so an animated box needs a wrapper that carries the delta between
           // the animated and static transforms.
-          bool wrapTransform = _animWriter.HasGroupAnimates(tb);
+          bool wrapTransform = _animWriter.HasGroupAnimates(animatedBox);
           if (wrapTransform) {
             out.openElement("g");
             out.closeElementStart();
-            _animWriter.WriteWrapTransformAnimates(out, tb, transform, tbMatrix);
+            _animWriter.WriteWrapTransformAnimates(out, animatedBox, transform, tbMatrix);
           }
           writeTextBoxGroup(out, tb, innerWalked, tbMatrix, tbAlpha);
           if (wrapTransform) {
@@ -5064,11 +5285,16 @@ void SVGWriter::processVectorScope(SVGBuilder& out, const std::vector<Element*>&
       }
       case NodeType::Group: {
         auto* group = static_cast<const Group*>(element);
+        auto* animatedGroup = group;
+        if (auto* source = _resolver.sourceOf(group);
+            source != nullptr && source->nodeType() == NodeType::Group) {
+          animatedGroup = static_cast<const Group*>(source);
+        }
         Matrix groupMatrix = transform * BuildGroupMatrix(group);
         float groupAlpha = alpha * group->alpha;
         std::vector<SVGGroupTransformStep> innerPath = groupPath;
-        if (_animWriter.HasGroupAnimates(group)) {
-          innerPath.push_back({group, transform});
+        if (_animWriter.HasGroupAnimates(animatedGroup)) {
+          innerPath.push_back({animatedGroup, transform});
         }
         const std::vector<Element*> innerWalked = resolveIfEnabled(group->elements);
         processVectorScope(out, innerWalked, groupMatrix, groupAlpha, localTextBox, accumulator,
@@ -5176,91 +5402,7 @@ bool SVGWriter::canEmitPreparedShapes(const Layer* layer) const {
 }
 
 bool SVGWriter::writePreparedShapeContents(SVGBuilder& out, const Layer* layer, float alpha) {
-  auto& buildResult = ensureBuildResult();
-  auto layerIt = buildResult.layerMap.find(layer);
-  if (layerIt == buildResult.layerMap.end() || layerIt->second == nullptr ||
-      layerIt->second->type() != tgfx::LayerType::Vector) {
-    return false;
-  }
-  auto* vectorLayer = static_cast<tgfx::VectorLayer*>(layerIt->second.get());
-  PreparedDrawCollector collector = {};
-  if (!vectorLayer->prepareDraws(&collector)) {
-    return false;
-  }
-  if (collector.hasGlyphRun || collector.draws.empty()) {
-    return false;
-  }
-
-  struct PreparedShapeGroup {
-    const Element* source = nullptr;
-    const Fill* fill = nullptr;
-    const Stroke* stroke = nullptr;
-  };
-  std::vector<PreparedShapeGroup> groups = {};
-  for (const auto& draw : collector.draws) {
-    if (draw.sourceTag == nullptr || draw.painterTag == nullptr) {
-      return false;
-    }
-    auto* source = static_cast<const Element*>(draw.sourceTag);
-    auto sourceType = source->nodeType();
-    if (sourceType != NodeType::Rectangle && sourceType != NodeType::Ellipse &&
-        sourceType != NodeType::Path) {
-      return false;
-    }
-    auto groupIt = groups.end();
-    for (auto it = groups.begin(); it != groups.end(); ++it) {
-      if (it->source == source) {
-        groupIt = it;
-        break;
-      }
-    }
-    if (groupIt == groups.end()) {
-      groups.push_back({source, nullptr, nullptr});
-      groupIt = groups.end() - 1;
-    }
-    auto* painter = static_cast<const Element*>(draw.painterTag);
-    if (painter->nodeType() == NodeType::Fill) {
-      if (groupIt->fill != nullptr) {
-        return false;
-      }
-      groupIt->fill = static_cast<const Fill*>(painter);
-    } else if (painter->nodeType() == NodeType::Stroke) {
-      if (groupIt->stroke != nullptr) {
-        return false;
-      }
-      groupIt->stroke = static_cast<const Stroke*>(painter);
-    } else {
-      return false;
-    }
-  }
-
-  for (const auto& group : groups) {
-    FillStrokeInfo fs = {};
-    fs.fill = group.fill;
-    fs.stroke = group.stroke;
-    _pendingGeometry = group.source;
-    _pendingGroupSteps = nullptr;
-    _pendingStaticTransform = Matrix{};
-    _pendingPathAnimatedData = nullptr;
-    _pendingPolystarAnimated = nullptr;
-    _pendingBakedTrack = {};
-    switch (group.source->nodeType()) {
-      case NodeType::Rectangle:
-        writeRectangle(out, static_cast<const Rectangle*>(group.source), fs, Matrix{}, alpha);
-        break;
-      case NodeType::Ellipse:
-        writeEllipse(out, static_cast<const Ellipse*>(group.source), fs, Matrix{}, alpha);
-        break;
-      case NodeType::Path:
-        writePath(out, static_cast<const Path*>(group.source), fs, Matrix{}, alpha);
-        break;
-      default:
-        _pendingGeometry = nullptr;
-        return false;
-    }
-  }
-  _pendingGeometry = nullptr;
-  return true;
+  return writePreparedContents(out, layer, alpha);
 }
 
 static bool CanEmitPreparedPathElements(const std::vector<Element*>& elements) {
@@ -5333,72 +5475,75 @@ bool SVGWriter::canEmitPreparedPaths(const Layer* layer) const {
 }
 
 bool SVGWriter::writePreparedPathContents(SVGBuilder& out, const Layer* layer, float alpha) {
-  auto& buildResult = ensureBuildResult();
-  auto layerIt = buildResult.layerMap.find(layer);
-  if (layerIt == buildResult.layerMap.end() || layerIt->second == nullptr ||
-      layerIt->second->type() != tgfx::LayerType::Vector) {
-    return false;
-  }
-  auto* vectorLayer = static_cast<tgfx::VectorLayer*>(layerIt->second.get());
-  PreparedDrawCollector collector = {};
-  if (!vectorLayer->prepareDraws(&collector)) {
-    return false;
-  }
-  if (collector.hasGlyphRun || collector.hasMultiplePaints) {
-    return false;
-  }
-  if (collector.draws.empty()) {
-    return true;
-  }
+  return writePreparedContents(out, layer, alpha);
+}
 
-  _pendingGeometry = nullptr;
-  _pendingGroupSteps = nullptr;
-  _pendingStaticTransform = Matrix{};
-  _pendingPathAnimatedData = nullptr;
-  _pendingPolystarAnimated = nullptr;
-  _pendingBakedTrack = {};
-  for (const auto& draw : collector.draws) {
-    if (draw.shape == nullptr || draw.sourceTag == nullptr || draw.painterTag == nullptr) {
-      return false;
+SVGPreparedEmitter& SVGWriter::ensurePreparedEmitter() {
+  if (_preparedEmitter == nullptr) {
+    _authoredSources.clear();
+    if (_doc != nullptr) {
+      for (const auto& node : _doc->nodes) {
+        if (node != nullptr) {
+          _authoredSources.insert(node.get());
+        }
+      }
     }
-    auto sourceType = static_cast<const Element*>(draw.sourceTag)->nodeType();
-    if (sourceType != NodeType::Rectangle && sourceType != NodeType::Ellipse &&
-        sourceType != NodeType::Path && sourceType != NodeType::Polystar &&
-        sourceType != NodeType::MergePath) {
-      return false;
+    _preparedEmitter = std::make_unique<SVGPreparedEmitter>(
+        _defs, _exportOptions, _context->budget, _context->initialFrame.get(), &_gpu, _warnings);
+    _preparedEmitter->setAuthoredSources(&_authoredSources);
+    _preparedEmitter->setWoff2Fonts(&_context->woff2Fonts);
+    _preparedEmitter->setIdPools(&_context->reservedIds, &_context->usedIds);
+  }
+  return *_preparedEmitter;
+}
+
+const SVGInstanceLayerSnapshot* SVGWriter::preparedSnapshot(const Layer* layer) const {
+  if (layer == nullptr || _context->initialFrame == nullptr) {
+    return nullptr;
+  }
+  for (const auto& snapshot : _context->initialFrame->layers) {
+    if (snapshot.source == layer && snapshot.instancePath == currentScopePath()) {
+      return &snapshot;
     }
-    auto* painter = static_cast<const Element*>(draw.painterTag);
-    FillStrokeInfo fs = {};
-    float authoredAlpha = 1.0f;
-    if (painter->nodeType() == NodeType::Fill) {
-      fs.fill = static_cast<const Fill*>(painter);
-      authoredAlpha = fs.fill->alpha;
-    } else if (painter->nodeType() == NodeType::Stroke) {
-      fs.stroke = static_cast<const Stroke*>(painter);
-      authoredAlpha = fs.stroke->alpha;
-    } else {
-      return false;
+  }
+  return nullptr;
+}
+
+bool SVGWriter::writePreparedContents(SVGBuilder& out, const Layer* layer, float alpha) {
+  auto* snapshot = preparedSnapshot(layer);
+  if (snapshot == nullptr) {
+    return false;
+  }
+  auto& emitter = ensurePreparedEmitter();
+  emitter.setInstancePath(currentScopePath());
+  _primitiveExclusions.clear();
+  std::unordered_map<const void*, size_t> paintCounts = {};
+  for (const auto& op : snapshot->draws) {
+    paintCounts[op.sourceTag] += op.paints.size();
+  }
+  for (const auto& entry : paintCounts) {
+    if (entry.second > 2) {
+      _primitiveExclusions.insert(entry.first);
     }
-    auto pathData = TGFXPathToSVGString(draw.shape->getPath());
-    if (pathData.empty()) {
+  }
+  emitter.setPrimitiveExclusions(&_primitiveExclusions);
+  bool emitted = false;
+  bool anyFinite = false;
+  for (const auto& op : snapshot->draws) {
+    bool finite =
+        op.matrix.isFinite() && op.capturedInnerMatrix.isFinite() && op.finalMatrix.isFinite();
+    anyFinite = anyFinite || finite;
+    if (op.paintSnapshots.empty()) {
       continue;
     }
-    // The prepared paint alpha already includes every group scope alpha. Divide out the authored
-    // painter alpha so applyPainters, which multiplies it back in, lands on the prepared value.
-    float paintScale = authoredAlpha > 0.0f ? draw.paintAlpha / authoredAlpha : 1.0f;
-    out.openElement("path");
-    out.addAttribute("d", pathData);
-    if (fs.fill != nullptr && draw.shape->fillType() == tgfx::PathFillType::EvenOdd) {
-      out.addAttribute("fill-rule", "evenodd");
+    if (!emitter.Emit(out, op, alpha, LayerPlacement::Background)) {
+      return false;
     }
-    auto transform = MatrixToSVGTransform(FromTGFX(draw.matrix));
-    if (!transform.empty()) {
-      out.addAttribute("transform", transform);
+    if (!emitter.emittedLeaves().empty()) {
+      emitted = true;
     }
-    applyPainters(out, fs, FromTGFX(draw.shape->getPath().getBounds()), alpha * paintScale);
-    finishShapeElement(out, fs, alpha * paintScale);
   }
-  return true;
+  return emitted || snapshot->draws.empty() || !anyFinite;
 }
 
 void SVGWriter::writeLayerContents(SVGBuilder& out, const Layer* layer, const Matrix& transform,
@@ -5540,12 +5685,13 @@ static bool DocumentHasBackdropStyle(const PAGXDocument* document) {
   return false;
 }
 
-void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer) {
+void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::string& layerPath) {
   // An animated visibility channel turns the layer into a lasting SMIL host, so the static invisible
   // state must not elide the element that carries the animation. A hidden layer is skipped
   // regardless of whether it owns a mask: the mask only describes what the owner clips, it does not
   // make hidden content visible.
   bool animated = _animWriter.HasLayerAnimates(layer);
+  bool subtreeAnimated = animated || HasNodeAnimation(_animWriter, layer);
   if (!layer->visible && !animated) {
     return;
   }
@@ -5603,7 +5749,7 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer) {
   }
   // Rasterizing an animated layer would freeze it into a single frame, so animated layers always
   // stay on the vector path and report the degradation instead.
-  if (_bakeUnsupported && !animated) {
+  if (_bakeUnsupported && !subtreeAnimated) {
     if (features.needsRasterization()) {
       if (rasterizeLayerAsImage(out, layer)) {
         return;
@@ -5612,13 +5758,14 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer) {
   } else {
     if (features.needsRasterization()) {
       addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
-                 (animated ? "' is animated and uses SVG-unsupported features (TextPath / "
-                             "TextModifier / diamond or conic gradient); the layer is kept as "
-                             "best-effort vector with those features dropped or downgraded."
-                           : "' uses SVG-unsupported features (TextPath / TextModifier / diamond "
-                             "or conic gradient) and bakeUnsupported is false; emitting as "
-                             "best-effort vector with those features dropped or downgraded to "
-                             "radial."));
+                 (subtreeAnimated
+                      ? "' is animated and uses SVG-unsupported features (TextPath / "
+                        "TextModifier / diamond or conic gradient); the layer is kept as "
+                        "best-effort vector with those features dropped or downgraded."
+                      : "' uses SVG-unsupported features (TextPath / TextModifier / diamond "
+                        "or conic gradient) and bakeUnsupported is false; emitting as "
+                        "best-effort vector with those features dropped or downgraded to "
+                        "radial."));
     }
   }
 
@@ -5638,7 +5785,7 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer) {
   float perChildAlpha = (!useGroupAlpha && layer->alpha < 1.0f) ? layer->alpha : 1.0f;
 
   if (!needsGroup) {
-    writeLayerBody(out, layer, perChildAlpha);
+    writeLayerBody(out, layer, layerPath, perChildAlpha);
     return;
   }
 
@@ -5716,7 +5863,7 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer) {
     out.closeElementStart();
   }
 
-  writeLayerBody(out, layer, perChildAlpha);
+  writeLayerBody(out, layer, layerPath, perChildAlpha);
 
   if (hasScrollOffset) {
     out.closeElement();
@@ -5729,7 +5876,8 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer) {
   out.closeElement();
 }
 
-void SVGWriter::writeLayerBody(SVGBuilder& out, const Layer* layer, float perChildAlpha) {
+void SVGWriter::writeLayerBody(SVGBuilder& out, const Layer* layer, const std::string& layerPath,
+                               float perChildAlpha) {
   // PAGX placement: Fill/Stroke with placement="foreground" paint AFTER child layers and
   // composition layers, so they overlay child content. Mirror HTMLWriter::writeLayerInner's
   // two-pass dispatch (Background → children → Foreground) so the SVG output matches the
@@ -5768,26 +5916,35 @@ void SVGWriter::writeLayerBody(SVGBuilder& out, const Layer* layer, float perChi
     }
   }
   if (hasComposition) {
-    bool instanceDriven = !layer->timelines.empty();
-    if (instanceDriven) {
-      BeginLayerInstance(layer);
+    // A Composition instance owns its own animation scope; the scope key must match the path the
+    // session generated so per-instance bindings and prepared draws resolve to the copy being
+    // written. The scope is pushed even without timelines so instance lookups stay correct.
+    std::string scopePath = layerPath.empty() ? std::string() : layerPath + "/composition";
+    bool hasScope = !scopePath.empty();
+    if (hasScope) {
+      BeginLayerInstance(scopePath);
     }
-    for (const auto* compLayer : layer->composition->layers) {
+    const auto& compositionLayers = layer->composition->layers;
+    for (size_t index = 0; index < compositionLayers.size(); index++) {
+      const auto* compLayer = compositionLayers[index];
+      std::string compPath =
+          scopePath.empty() ? std::string() : scopePath + "/layer[" + std::to_string(index) + "]";
       if (perChildAlpha < 1.0f) {
         out.openElement("g");
         out.addAttribute("opacity", FloatToString(perChildAlpha));
         out.closeElementStart();
-        writeLayer(out, compLayer);
+        writeLayer(out, compLayer, compPath);
         out.closeElement();
       } else {
-        writeLayer(out, compLayer);
+        writeLayer(out, compLayer, compPath);
       }
     }
-    if (instanceDriven) {
+    if (hasScope) {
       EndLayerInstance();
     }
   }
-  for (const auto* child : layer->children) {
+  for (size_t index = 0; index < layer->children.size(); index++) {
+    const auto* child = layer->children[index];
     // The mask layer is authored as an invisible child of the layer it masks (the PAGX / HTML
     // importer attaches the rebuilt mask this way). It defines the clip shape, not visible content:
     // its geometry is already emitted into the <mask> / <clipPath> def via writeLayerOuterAttributes
@@ -5797,14 +5954,16 @@ void SVGWriter::writeLayerBody(SVGBuilder& out, const Layer* layer, float perChi
     if (child == layer->mask) {
       continue;
     }
+    std::string childPath =
+        layerPath.empty() ? std::string() : layerPath + "/layer[" + std::to_string(index) + "]";
     if (perChildAlpha < 1.0f) {
       out.openElement("g");
       out.addAttribute("opacity", FloatToString(perChildAlpha));
       out.closeElementStart();
-      writeLayer(out, child);
+      writeLayer(out, child, childPath);
       out.closeElement();
     } else {
-      writeLayer(out, child);
+      writeLayer(out, child, childPath);
     }
   }
   if (hasForeground) {
@@ -5967,14 +6126,29 @@ static SVGBudget ResolveBudget(const SVGBudget& budget) {
 
 std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
                                std::vector<std::string>* warnings) {
-  // Mirror PPTExporter: resolve layout before reading the matrix helpers. BuildLayerMatrix composes
-  // each Layer's generated layout position outside its authored x / y and transform, and
-  // BuildGroupMatrix reads each Group's renderPosition().
-  // Always re-run layout with the effective font config. A caller may have laid the document out
-  // with a different FontConfig, or edited constraints since the first layout; skipping here would
-  // serialize stale resolved geometry.
-  doc.applyLayout(options.fontConfig);
   const SVGBudget budget = ResolveBudget(options.budget);
+  auto sharedBudget = std::make_shared<SVGExportBudget>(budget);
+  if (!ValidateReachableInput(&doc, options, sharedBudget)) {
+    if (options.diagnostics != nullptr) {
+      SVGDiagnostic diagnostic = {};
+      diagnostic.reasonCode = sharedBudget->failureReason().find("budget exceeded") == 0
+                                  ? "budget-exceeded"
+                                  : "invalid-input";
+      diagnostic.instancePath = sharedBudget->failureInstancePath();
+      const auto* source = sharedBudget->failureNode();
+      diagnostic.nodeId = source == nullptr ? std::string{} : source->id;
+      diagnostic.channelOrOutput = "input";
+      diagnostic.outputClass = "none";
+      diagnostic.stateSource = "template-static";
+      diagnostic.message = sharedBudget->failureReason();
+      diagnostic.action = SVGDiagnosticAction::Rejected;
+      options.diagnostics->push_back(std::move(diagnostic));
+    }
+    return {};
+  }
+  const auto* effectiveFontConfig =
+      options.fontConfig != nullptr ? options.fontConfig : &doc.fontConfig();
+  doc.applyLayout(effectiveFontConfig);
   bool bakeUnsupported = false;
   bool rejectUnsupported = false;
   switch (options.staticPolicy) {
@@ -5999,9 +6173,15 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
   // away from float→int implementation-defined behaviour on huge canvases. Range matches
   // HTMLExportOptions::rasterScale.
   float safeRasterScale = std::clamp(options.rasterScale, 0.01f, 4.0f);
-  SVGBuilder svg(true, options.indent);
-  SVGBuilder defs(true, options.indent, 2);
+  auto xmlBudget = std::make_shared<SVGBuilder::Budget>();
+  xmlBudget->maxOutputBytes = budget.maxOutputBytes;
+  xmlBudget->maxGeneratedElements = budget.maxGeneratedElements;
+  xmlBudget->maxTagDepth = 512;
+  SVGBuilder svg(true, options.indent, 0, 4096, xmlBudget);
+  SVGBuilder defs(true, options.indent, 2, 4096, xmlBudget);
   SVGWriterContext context;
+  context.budget = sharedBudget;
+  context.xmlBudget = xmlBudget;
   // Reserve every authored id before anything is emitted, so a generated def id (grad0, mask0...)
   // can never shadow a name the document already uses.
   for (const auto& node : doc.nodes) {
@@ -6009,14 +6189,21 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
       context.reservedIds.insert(node->id);
     }
   }
-  auto layoutContext = std::make_unique<LayoutContext>(options.fontConfig);
+  auto layoutContext = std::make_unique<LayoutContext>(effectiveFontConfig);
 
   // Pre-pass: resolve every active AnimationTimeline into per-node channel bindings. The writer
   // consults the plan at each emission point to inject SMIL children, so a document without
   // animations produces exactly the same output as before.
-  std::unique_ptr<SVGAnimationPlan> animationPlan = nullptr;
+  context.session = SVGExportSession::Make(&doc, options, warnings, sharedBudget);
+  if (context.session == nullptr) {
+    return {};
+  }
+  context.initialFrame = context.session->PrepareFrame(0);
+  if (context.initialFrame == nullptr) {
+    return {};
+  }
+  const auto* animationPlan = context.session->animationPlan();
   if (options.exportAnimation) {
-    animationPlan = SVGAnimationPlan::Build(&doc, warnings, options.animation);
     if (animationPlan != nullptr && animationPlan->rejected()) {
       if (options.diagnostics != nullptr) {
         SVGDiagnostic diagnostic = {};
@@ -6105,9 +6292,9 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
 
   SVGWriter writer(
       &defs, &context, options.indent, convertTextToPath, layoutContext.get(), &doc,
-      bakeUnsupported, safeRasterScale, warnings, animationPlan.get(), rejectUnsupported,
+      bakeUnsupported, safeRasterScale, warnings, animationPlan, rejectUnsupported,
       options.exportAnimation && options.animation.policy == SVGAnimationPolicy::Strict,
-      options.diagnostics, budget, nativeText);
+      options.diagnostics, budget, nativeText, options);
 
   if (options.xmlDeclaration) {
     svg.appendDeclaration();
@@ -6121,19 +6308,24 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
   svg.addAttribute("viewBox", viewBox);
   svg.closeElementStart();
 
-  SVGBuilder bodyContent(true, options.indent, 1);
+  SVGBuilder bodyContent(true, options.indent, 1, 4096, xmlBudget);
   if (bakeBackdropDocument) {
     if (!writer.writeDocumentBackdropBake(bodyContent, safeRasterScale)) {
       return {};
     }
   } else {
-    for (const auto* layer : doc.layers) {
-      if (layer != nullptr && !layer->timelines.empty()) {
-        writer.BeginLayerInstance(layer);
-        writer.writeLayer(bodyContent, layer);
+    for (size_t index = 0; index < doc.layers.size(); index++) {
+      const auto* layer = doc.layers[index];
+      if (layer == nullptr) {
+        continue;
+      }
+      auto layerPath = "root/layer[" + std::to_string(index) + "]";
+      if (!layer->timelines.empty()) {
+        writer.BeginLayerInstance("root");
+        writer.writeLayer(bodyContent, layer, layerPath);
         writer.EndLayerInstance();
       } else {
-        writer.writeLayer(bodyContent, layer);
+        writer.writeLayer(bodyContent, layer, layerPath);
       }
     }
   }
@@ -6181,7 +6373,7 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
   svg.closeElement();  // </svg>
 
   std::string result = svg.release();
-  if (result.size() > budget.maxOutputBytes) {
+  if (xmlBudget->failed || sharedBudget->failed() || result.size() > budget.maxOutputBytes) {
     if (options.diagnostics != nullptr) {
       SVGDiagnostic diagnostic = {};
       diagnostic.reasonCode = "budget-exceeded";
@@ -6203,44 +6395,45 @@ bool SVGExporter::ToFile(PAGXDocument& document, const std::string& filePath,
   if (svgContent.empty()) {
     return false;
   }
-  // Write to a sibling temporary file and rename it into place, so a failed write never truncates
-  // an existing output. The contract stops here: it does not promise crash durability.
   std::error_code error = {};
   auto target = std::filesystem::path(filePath);
+  if (target.filename().empty()) {
+    return false;
+  }
   auto directory = target.parent_path();
   if (directory.empty()) {
     directory = ".";
   }
-  auto tempPath = directory / (target.filename().string() + ".tmp");
-  {
-    std::ofstream file(tempPath, std::ios::binary | std::ios::trunc);
-    if (!file) {
-      return false;
-    }
-    if (ShouldFailSvgFileStage("write")) {
-      file.close();
-      std::filesystem::remove(tempPath, error);
-      return false;
-    }
-    file.write(svgContent.data(), static_cast<std::streamsize>(svgContent.size()));
-    if (ShouldFailSvgFileStage("flush")) {
-      file.close();
-      std::filesystem::remove(tempPath, error);
-      return false;
-    }
-    file.flush();
-    if (!file.good()) {
-      file.close();
-      std::filesystem::remove(tempPath, error);
-      return false;
-    }
-    if (ShouldFailSvgFileStage("close")) {
-      file.close();
-      std::filesystem::remove(tempPath, error);
-      return false;
+  std::filesystem::path tempPath = {};
+  std::FILE* file = nullptr;
+  std::random_device random = {};
+  for (size_t attempt = 0; attempt < 16; ++attempt) {
+    auto suffix = std::to_string(random()) + "-" + std::to_string(random()) + "-" +
+                  std::to_string(random()) + "-" + std::to_string(random());
+    tempPath = directory / (target.filename().string() + ".tmp-" + suffix);
+#ifdef _WIN32
+    file = _wfopen(tempPath.c_str(), L"wbx");
+#else
+    file = std::fopen(tempPath.c_str(), "wbx");
+#endif
+    if (file != nullptr || errno != EEXIST) {
+      break;
     }
   }
-  if (ShouldFailSvgFileStage("replace")) {
+  if (file == nullptr) {
+    return false;
+  }
+  bool success = !ShouldFailSvgFileStage("write");
+  if (success) {
+    success = std::fwrite(svgContent.data(), 1, svgContent.size(), file) == svgContent.size();
+  }
+  if (std::fflush(file) != 0 || ShouldFailSvgFileStage("flush")) {
+    success = false;
+  }
+  if (std::fclose(file) != 0 || ShouldFailSvgFileStage("close")) {
+    success = false;
+  }
+  if (!success || ShouldFailSvgFileStage("replace")) {
     std::filesystem::remove(tempPath, error);
     return false;
   }

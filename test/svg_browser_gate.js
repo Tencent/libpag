@@ -74,7 +74,7 @@ function parseArgs(argv) {
     pagxBin: path.join(repoRoot, 'cmake-build-debug/pagx'),
     outDir: path.join(repoRoot, 'test/out/svg-browser-gate'),
     defaults: { thresholds: {}, fonts: [] },
-    timeoutMs: 30000, validateCases: false, help: false,
+    timeoutMs: 30000, validateCases: false, help: false, emitWitnesses: null,
   };
   const seen = new Set();
   const thresholdFlags = {
@@ -97,7 +97,8 @@ function parseArgs(argv) {
     }
     seen.add(flag);
     const known = ['--pagx', '--cases', '--pagx-bin', '--out', '--time', '--mode',
-      '--root-selection', '--animation-id', '--text-mode', '--category', '--font', '--timeout-ms'];
+      '--root-selection', '--animation-id', '--text-mode', '--category', '--font', '--timeout-ms',
+      '--emit-witnesses'];
     if (!known.includes(flag) && !Object.hasOwn(thresholdFlags, flag)) {
       throw new Error(`unknown option '${flag}'`);
     }
@@ -118,6 +119,7 @@ function parseArgs(argv) {
     else if (flag === '--category') args.defaults.category = enumValue(value, ['geometry', 'text', 'raster'], flag);
     else if (flag === '--font') args.defaults.fonts.push(path.resolve(value));
     else if (flag === '--timeout-ms') args.timeoutMs = cliNumber(value, flag, 1, 300000, true);
+    else if (flag === '--emit-witnesses') args.emitWitnesses = path.resolve(value);
     else args.defaults.thresholds[thresholdFlags[flag]] = cliNumber(value, flag, 0, 255);
   }
   thresholdValues(args.defaults.thresholds);
@@ -237,7 +239,8 @@ function normalizeCase(value, baseDir = repoRoot, defaults = {}, requireExpectat
   const contours = input.contours || [];
   if (!Array.isArray(contours)) throw new Error('contours must be an array');
   const contourSamples = contours.map(function validateContour(contour) {
-    checkKeys(contour, ['roi', 'bounds', 'area', 'selector', 'pathData', 'matrix', 'positionTolerance', 'paintRGBA', 'fillRule'], 'contour');
+    checkKeys(contour, ['roi', 'bounds', 'area', 'selector', 'pathData', 'matrix', 'positionTolerance',
+      'paintRGBA', 'strokeRGBA', 'strokeWidth', 'dashArray', 'fillRule'], 'contour');
     const region = finiteNumber(contour.roi === undefined ? 0 : contour.roi, 'contour.roi',
       0, Math.max(0, regions.length - 1), true);
     checkKeys(contour.bounds, ['x', 'y', 'width', 'height'], 'contour.bounds');
@@ -256,12 +259,28 @@ function normalizeCase(value, baseDir = repoRoot, defaults = {}, requireExpectat
     const positionTolerance = finiteNumber(contour.positionTolerance === undefined ? 0.0001 : contour.positionTolerance,
       'contour.positionTolerance', 0, 0.25);
     const paintRGBA = contour.paintRGBA === undefined ? [0, 0, 0, 255] : contour.paintRGBA;
-    if (!Array.isArray(paintRGBA) || paintRGBA.length !== 4) throw new Error('contour.paintRGBA requires four bytes');
-    for (const channel of paintRGBA) finiteNumber(channel, 'contour.paintRGBA', 0, 255, true);
+    if (paintRGBA !== null && (!Array.isArray(paintRGBA) || paintRGBA.length !== 4)) {
+      throw new Error('contour.paintRGBA requires four bytes or null');
+    }
+    if (paintRGBA !== null) {
+      for (const channel of paintRGBA) finiteNumber(channel, 'contour.paintRGBA', 0, 255, true);
+    }
+    const strokeRGBA = contour.strokeRGBA === undefined ? null : contour.strokeRGBA;
+    if (strokeRGBA !== null && (!Array.isArray(strokeRGBA) || strokeRGBA.length !== 4)) {
+      throw new Error('contour.strokeRGBA requires four bytes or null');
+    }
+    if (strokeRGBA !== null) {
+      for (const channel of strokeRGBA) finiteNumber(channel, 'contour.strokeRGBA', 0, 255, true);
+    }
+    const strokeWidth = contour.strokeWidth === undefined || contour.strokeWidth === null ? null :
+      finiteNumber(contour.strokeWidth, 'contour.strokeWidth', 0, 16384);
+    const dashArray = contour.dashArray === undefined || contour.dashArray === null ? null :
+      nonemptyString(contour.dashArray, 'contour.dashArray');
     const fillRule = enumValue(contour.fillRule === undefined ? 'nonzero' : contour.fillRule,
       ['nonzero', 'evenodd'], 'contour.fillRule');
     return { roi: region, bounds, selector, pathData, matrix: matrix.slice(), positionTolerance,
-      paintRGBA: paintRGBA.slice(), fillRule,
+      paintRGBA: paintRGBA === null ? null : paintRGBA.slice(), strokeRGBA: strokeRGBA === null ? null :
+        strokeRGBA.slice(), strokeWidth, dashArray, fillRule,
       area: contour.area === undefined || contour.area === null ? null :
         finiteNumber(contour.area, 'contour.area', 0, Number.MAX_SAFE_INTEGER) };
   });
@@ -586,6 +605,162 @@ async function settleSvg(options) {
   };
 }
 
+// Self-contained page function that derives a case metadata witness from the exported SVG. The
+// values become the expected geometry for later gate runs; this only seeds them, it is not a pass.
+function collectCaseWitnesses() {
+  const svg = document.querySelector('svg');
+  const rootInverse = svg.getScreenCTM().inverse();
+  function paintVisible(element) {
+    for (let current = element; current; current = current.parentElement) {
+      if (['defs', 'mask', 'clippath', 'pattern', 'symbol'].includes(current.localName.toLowerCase())) return false;
+      const style = getComputedStyle(current);
+      if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false;
+      if (current === svg) break;
+    }
+    return true;
+  }
+  function selectorFor(element) {
+    const parts = [];
+    for (let current = element; current && current !== svg; current = current.parentElement) {
+      let part = current.localName;
+      const parent = current.parentElement;
+      if (parent) {
+        const siblings = Array.from(parent.children).filter(function sameTag(child) {
+          return child.localName === current.localName;
+        });
+        if (siblings.length > 1) part += ':nth-of-type(' + (siblings.indexOf(current) + 1) + ')';
+      }
+      parts.unshift(part);
+    }
+    return 'svg > ' + parts.join(' > ');
+  }
+  function matrixOf(element) {
+    const matrix = rootInverse.multiply(element.getScreenCTM());
+    return [matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f];
+  }
+  function transformedBounds(box, matrix) {
+    const values = [matrix[0], matrix[1], matrix[2], matrix[3], matrix[4], matrix[5]];
+    const points = [new DOMPoint(box.x, box.y), new DOMPoint(box.x + box.width, box.y),
+      new DOMPoint(box.x, box.y + box.height), new DOMPoint(box.x + box.width, box.y + box.height)];
+    let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+    for (const point of points) {
+      const mapped = point.matrixTransform(new DOMMatrix(values));
+      left = Math.min(left, mapped.x); top = Math.min(top, mapped.y);
+      right = Math.max(right, mapped.x); bottom = Math.max(bottom, mapped.y);
+    }
+    return { x: left, y: top, width: right - left, height: bottom - top };
+  }
+  function boundsOf(element) {
+    return transformedBounds(element.getBBox(), matrixOf(element));
+  }
+  function paintRGBA(element, property) {
+    const style = getComputedStyle(element);
+    const value = property === 'stroke' ? style.stroke : style.fill;
+    let color = value === 'currentcolor' ? style.color : value;
+    if (color === 'none' || color.includes('url(')) return null;
+    let colorAlpha = 1;
+    const rgb = color.match(/^rgba?\((.*)\)$/i);
+    if (rgb) {
+      const parts = rgb[1].trim().split(/[\s,/]+/);
+      if (parts.length === 4) colorAlpha = parseFloat(parts[3]) / (parts[3].endsWith('%') ? 100 : 1);
+      color = `rgb(${parts.slice(0, 3).join(' ')})`;
+    } else if (color.includes('/')) {
+      const slash = color.lastIndexOf('/');
+      const alpha = color.slice(slash + 1, color.lastIndexOf(')')).trim();
+      colorAlpha = parseFloat(alpha) / (alpha.endsWith('%') ? 100 : 1);
+      color = color.slice(0, slash).trim() + ')';
+    }
+    const canvas = document.createElementNS('http://www.w3.org/1999/xhtml', 'canvas');
+    canvas.width = canvas.height = 1;
+    const context = canvas.getContext('2d', { colorSpace: 'srgb' });
+    context.fillStyle = color;
+    context.fillRect(0, 0, 1, 1);
+    const rgba = Array.from(context.getImageData(0, 0, 1, 1).data);
+    const opacityValue = property === 'stroke' ? style.strokeOpacity : style.fillOpacity;
+    let opacity = colorAlpha * parseFloat(opacityValue) / (opacityValue.endsWith('%') ? 100 : 1);
+    for (let current = element; current; current = current.parentElement) {
+      const value = getComputedStyle(current).opacity;
+      opacity *= parseFloat(value) / (value.endsWith('%') ? 100 : 1);
+      if (current === svg) break;
+    }
+    if (!Number.isFinite(opacity)) throw new Error('non-finite SVG paint opacity');
+    rgba[3] = Math.round(rgba[3] * Math.max(0, Math.min(1, opacity)));
+    return rgba;
+  }
+  function rectPathData(element) {
+    const x = parseFloat(element.getAttribute('x') || '0');
+    const y = parseFloat(element.getAttribute('y') || '0');
+    const width = parseFloat(element.getAttribute('width') || '0');
+    const height = parseFloat(element.getAttribute('height') || '0');
+    const rx = Math.min(parseFloat(element.getAttribute('rx') || '0'), width / 2);
+    const ry = Math.min(parseFloat(element.getAttribute('ry') || '0'), height / 2);
+    if (rx <= 0 || ry <= 0) return `M${x} ${y}H${x + width}V${y + height}H${x}Z`;
+    return `M${x + rx} ${y}H${x + width - rx}A${rx} ${ry} 0 0 1 ${x + width} ${y + ry}` +
+      `V${y + height - ry}A${rx} ${ry} 0 0 1 ${x + width - rx} ${y + height}` +
+      `H${x + rx}A${rx} ${ry} 0 0 1 ${x} ${y + height - ry}V${y + ry}` +
+      `A${rx} ${ry} 0 0 1 ${x + rx} ${y}Z`;
+  }
+  function pathDataOf(element) {
+    if (element.localName === 'path') {
+      const computed = getComputedStyle(element).d;
+      const match = computed && computed.match(/^path\((?:nonzero,\s*|evenodd,\s*)?(["'])(.*)\1\)$/);
+      return match ? match[2] : element.getAttribute('d');
+    }
+    if (element.localName === 'rect') return rectPathData(element);
+    const x = parseFloat(element.getAttribute('x') || element.getAttribute('cx') || '0');
+    const y = parseFloat(element.getAttribute('y') || element.getAttribute('cy') || '0');
+    if (element.localName === 'circle') {
+      const r = parseFloat(element.getAttribute('r') || '0');
+      const cx = parseFloat(element.getAttribute('cx') || '0');
+      const cy = parseFloat(element.getAttribute('cy') || '0');
+      return `M${cx - r} ${cy}A${r} ${r} 0 1 0 ${cx + r} ${cy}A${r} ${r} 0 1 0 ${cx - r} ${cy}Z`;
+    }
+    if (element.localName === 'ellipse') {
+      const rx = parseFloat(element.getAttribute('rx') || '0');
+      const ry = parseFloat(element.getAttribute('ry') || '0');
+      const cx = parseFloat(element.getAttribute('cx') || '0');
+      const cy = parseFloat(element.getAttribute('cy') || '0');
+      return `M${cx - rx} ${cy}A${rx} ${ry} 0 1 0 ${cx + rx} ${cy}A${rx} ${ry} 0 1 0 ${cx - rx} ${cy}Z`;
+    }
+    if (element.localName === 'line') {
+      return `M${x} ${y}L${element.getAttribute('x2') || '0'} ${element.getAttribute('y2') || '0'}`;
+    }
+    if (element.localName === 'polyline' || element.localName === 'polygon') {
+      const points = (element.getAttribute('points') || '').trim().split(/[\s,]+/).filter(Boolean);
+      if (points.length < 2) return null;
+      let data = `M${points[0]} ${points[1]}`;
+      for (let i = 2; i + 1 < points.length; i += 2) data += `L${points[i]} ${points[i + 1]}`;
+      return element.localName === 'polygon' ? data + 'Z' : data;
+    }
+    return null;
+  }
+  const contours = [];
+  for (const element of Array.from(svg.querySelectorAll('path,rect,circle,ellipse,line,polyline,polygon')).filter(paintVisible)) {
+    const style = getComputedStyle(element);
+    const fill = paintRGBA(element, 'fill');
+    const stroke = paintRGBA(element, 'stroke');
+    const strokeWidth = parseFloat(style.strokeWidth);
+    const hasStroke = stroke !== null && Number.isFinite(strokeWidth) && strokeWidth > 0 &&
+      Number(style.strokeOpacity) > 0;
+    const dashArray = style.strokeDasharray && style.strokeDasharray !== 'none' ?
+      style.strokeDasharray : null;
+    contours.push({ selector: selectorFor(element), bounds: boundsOf(element),
+      pathData: pathDataOf(element), matrix: matrixOf(element), positionTolerance: 0.0001,
+      paintRGBA: fill, strokeRGBA: hasStroke ? stroke : null,
+      strokeWidth: hasStroke ? strokeWidth : null, dashArray: hasStroke ? dashArray : null,
+      fillRule: style.fillRule });
+  }
+  const texts = Array.from(svg.querySelectorAll('text')).filter(paintVisible).map(function textWitness(element) {
+    const paintElement = element.querySelector('tspan') || element;
+    const style = getComputedStyle(paintElement);
+    return { selector: selectorFor(element), bounds: boundsOf(element), text: element.textContent.trim(),
+      fontSize: parseFloat(style.fontSize),
+      fontFamily: style.fontFamily.split(',')[0].trim().replace(/^["']|["']$/g, ''),
+      positionTolerance: 0.25, paintRGBA: paintRGBA(paintElement, 'fill') };
+  });
+  return { contours, texts };
+}
+
 function inspectSvgGeometry(options) {
   const svg = document.querySelector('svg');
   function paintVisible(element) {
@@ -602,6 +777,31 @@ function inspectSvgGeometry(options) {
     const tokens = data.match(/[a-zA-Z]|[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/g);
     return tokens.map(function canonicalToken(token) { return /^[a-zA-Z]$/.test(token) ? token : String(Number(token)); }).join(' ');
   }
+  function elementPathData(element) {
+    if (element.localName === 'path') return element.getAttribute('d');
+    const read = function readAttribute(name, fallback) {
+      const value = element.getAttribute(name);
+      return value === null ? fallback : parseFloat(value);
+    };
+    if (element.localName === 'rect') {
+      const x = read('x', 0), y = read('y', 0), width = read('width', 0), height = read('height', 0);
+      const rx = Math.min(read('rx', 0), width / 2), ry = Math.min(read('ry', 0), height / 2);
+      if (rx <= 0 || ry <= 0) return `M${x} ${y}H${x + width}V${y + height}H${x}Z`;
+      return `M${x + rx} ${y}H${x + width - rx}A${rx} ${ry} 0 0 1 ${x + width} ${y + ry}` +
+        `V${y + height - ry}A${rx} ${ry} 0 0 1 ${x + width - rx} ${y + height}` +
+        `H${x + rx}A${rx} ${ry} 0 0 1 ${x} ${y + height - ry}V${y + ry}` +
+        `A${rx} ${ry} 0 0 1 ${x + rx} ${y}Z`;
+    }
+    if (element.localName === 'circle') {
+      const r = read('r', 0), cx = read('cx', 0), cy = read('cy', 0);
+      return `M${cx - r} ${cy}A${r} ${r} 0 1 0 ${cx + r} ${cy}A${r} ${r} 0 1 0 ${cx - r} ${cy}Z`;
+    }
+    if (element.localName === 'ellipse') {
+      const rx = read('rx', 0), ry = read('ry', 0), cx = read('cx', 0), cy = read('cy', 0);
+      return `M${cx - rx} ${cy}A${rx} ${ry} 0 1 0 ${cx + rx} ${cy}A${rx} ${ry} 0 1 0 ${cx - rx} ${cy}Z`;
+    }
+    return null;
+  }
   function transformedBounds(box, matrix) {
     const points = [new DOMPoint(box.x, box.y), new DOMPoint(box.x + box.width, box.y),
       new DOMPoint(box.x, box.y + box.height), new DOMPoint(box.x + box.width, box.y + box.height)];
@@ -613,9 +813,10 @@ function inspectSvgGeometry(options) {
     }
     return { x: left, y: top, width: right - left, height: bottom - top };
   }
-  function solidPaintRGBA(element) {
+  function solidPaintRGBA(element, property = 'fill') {
     const style = getComputedStyle(element);
-    let color = style.fill === 'currentcolor' ? style.color : style.fill;
+    const value = property === 'stroke' ? style.stroke : style.fill;
+    let color = value === 'currentcolor' ? style.color : value;
     if (color === 'none' || color.includes('url(')) return null;
     let colorAlpha = 1;
     const rgb = color.match(/^rgba?\((.*)\)$/i);
@@ -637,7 +838,8 @@ function inspectSvgGeometry(options) {
     context.fillStyle = color;
     context.fillRect(0, 0, 1, 1);
     const rgba = Array.from(context.getImageData(0, 0, 1, 1).data);
-    let opacity = colorAlpha * parseFloat(style.fillOpacity) / (style.fillOpacity.endsWith('%') ? 100 : 1);
+    const opacityValue = property === 'stroke' ? style.strokeOpacity : style.fillOpacity;
+    let opacity = colorAlpha * parseFloat(opacityValue) / (opacityValue.endsWith('%') ? 100 : 1);
     for (let current = element; current; current = current.parentElement) {
       const value = getComputedStyle(current).opacity;
       opacity *= parseFloat(value) / (value.endsWith('%') ? 100 : 1);
@@ -653,8 +855,7 @@ function inspectSvgGeometry(options) {
   let dependentPaint = false;
   for (const element of geometries) {
     const paint = getComputedStyle(element);
-    if ((paint.stroke !== 'none' && parseFloat(paint.strokeWidth) > 0 && Number(paint.strokeOpacity) > 0) ||
-        paint.fill.includes('url(') ||
+    if (paint.fill.includes('url(') || paint.stroke.includes('url(') ||
         [paint.markerStart, paint.markerMid, paint.markerEnd].some(function marker(value) { return value && value !== 'none'; })) {
       dependentPaint = true;
     }
@@ -679,13 +880,35 @@ function inspectSvgGeometry(options) {
     const matrix = rootInverse.multiply(element.getScreenCTM());
     const actualMatrix = [matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f];
     const bounds = transformedBounds(local, matrix);
-    const paintRGBA = solidPaintRGBA(element);
-    let paintError = paintRGBA ? 0 : Infinity;
-    if (paintRGBA) {
+    const style = getComputedStyle(element);
+    const fillRGBA = solidPaintRGBA(element, 'fill');
+    const strokeRGBA = solidPaintRGBA(element, 'stroke');
+    const strokeWidth = parseFloat(style.strokeWidth);
+    const hasStroke = strokeRGBA !== null && Number.isFinite(strokeWidth) && strokeWidth > 0 &&
+      Number(style.strokeOpacity) > 0;
+    const dashArray = style.strokeDasharray && style.strokeDasharray !== 'none' ?
+      style.strokeDasharray : null;
+    let paintError = 0;
+    if ((fillRGBA === null) !== (witness.paintRGBA === null)) {
+      paintError = Infinity;
+    } else if (fillRGBA) {
       for (let channel = 0; channel < 4; channel++) paintError = Math.max(paintError,
-        Math.abs(paintRGBA[channel] - witness.paintRGBA[channel]));
+        Math.abs(fillRGBA[channel] - witness.paintRGBA[channel]));
     }
-    const fillRuleMatches = getComputedStyle(element).fillRule === witness.fillRule;
+    let strokeError = 0;
+    if (hasStroke) {
+      if (witness.strokeRGBA === null || witness.strokeWidth === null) {
+        strokeError = Infinity;
+      } else {
+        for (let channel = 0; channel < 4; channel++) strokeError = Math.max(strokeError,
+          Math.abs(strokeRGBA[channel] - witness.strokeRGBA[channel]));
+        strokeError = Math.max(strokeError, Math.abs(strokeWidth - witness.strokeWidth));
+      }
+    } else if (witness.strokeRGBA !== null || witness.strokeWidth !== null) {
+      strokeError = Infinity;
+    }
+    const dashMatches = dashArray === witness.dashArray;
+    const fillRuleMatches = style.fillRule === witness.fillRule;
     let positionError = Math.max(Math.abs(bounds.x - witness.bounds.x), Math.abs(bounds.y - witness.bounds.y),
       Math.abs(bounds.x + bounds.width - witness.bounds.x - witness.bounds.width),
       Math.abs(bounds.y + bounds.height - witness.bounds.y - witness.bounds.height));
@@ -696,7 +919,7 @@ function inspectSvgGeometry(options) {
       const actualLength = element.getTotalLength(), expectedLength = expected.getTotalLength();
       const computed = getComputedStyle(element).d;
       const match = computed && computed.match(/^path\((?:nonzero,\s*|evenodd,\s*)?(["'])(.*)\1\)$/);
-      const actualPath = match ? match[2] : computed === 'none' ? null : element.getAttribute('d');
+      const actualPath = match ? match[2] : elementPathData(element);
       const animatedGeometry = svg.querySelector('animate[attributeName="d"],set[attributeName="d"]');
       const sameGeometry = actualPath !== null && (!animatedGeometry || Boolean(match)) &&
         canonicalPath(actualPath) === canonicalPath(witness.pathData);
@@ -712,11 +935,28 @@ function inspectSvgGeometry(options) {
         globalThis.svgGateCertifyContour(actualModel, expectedModel, options.maxEdgeDistance);
       if (certificate.passed) covered.add(element);
     }
+    let strokePath = null;
+    if (hasStroke) {
+      const length = element.getTotalLength();
+      if (Number.isFinite(length) && length > 0) {
+        const count = Math.min(4096, Math.max(2, Math.ceil(length / 2)));
+        strokePath = [];
+        for (let i = 0; i <= count; i++) {
+          const localPoint = element.getPointAtLength(length * i / count);
+          strokePath.push({ x: matrix.a * localPoint.x + matrix.c * localPoint.y + matrix.e,
+            y: matrix.b * localPoint.x + matrix.d * localPoint.y + matrix.f });
+        }
+      }
+    }
     if (!Number.isFinite(positionError)) positionError = null;
-    witnesses.push({ selector: witness.selector, bounds, positionError, certificate, paintRGBA,
-      paintError: Number.isFinite(paintError) ? paintError : null, fillRuleMatches,
+    witnesses.push({ selector: witness.selector, bounds, positionError, certificate,
+      paintRGBA: fillRGBA, strokeRGBA, strokeWidth: hasStroke ? strokeWidth : null, dashArray,
+      strokePath,
+      paintError: Number.isFinite(paintError) ? paintError : null,
+      strokeError: Number.isFinite(strokeError) ? strokeError : null, dashMatches, fillRuleMatches,
       passed: positionError !== null && positionError <= witness.positionTolerance &&
-        paintError <= options.maxChannelDelta && fillRuleMatches && (!certificate || certificate.passed) });
+        paintError <= options.maxChannelDelta && strokeError <= options.maxChannelDelta &&
+        dashMatches && fillRuleMatches && (!certificate || certificate.passed) });
   }
   const textWitnesses = [];
   const coveredText = new Set();
@@ -728,16 +968,17 @@ function inspectSvgGeometry(options) {
     const local = element.getBBox();
     const matrix = rootInverse.multiply(element.getScreenCTM());
     const bounds = transformedBounds(local, matrix);
-    const paintRGBA = solidPaintRGBA(element);
+    const paintElement = element.querySelector('tspan') || element;
+    const paintRGBA = solidPaintRGBA(paintElement, 'fill');
     let paintError = paintRGBA ? 0 : Infinity;
     if (paintRGBA) {
       for (let channel = 0; channel < 4; channel++) paintError = Math.max(paintError,
         Math.abs(paintRGBA[channel] - witness.paintRGBA[channel]));
     }
-    const style = getComputedStyle(element);
+    const style = getComputedStyle(paintElement);
     const fontSize = parseFloat(style.fontSize);
     const fontFamily = style.fontFamily.split(',')[0].trim().replace(/^["']|["']$/g, '');
-    const textMatches = element.textContent === witness.text;
+    const textMatches = element.textContent.trim() === witness.text;
     const fontMatches = witness.fontFamily === null || fontFamily === witness.fontFamily;
     let positionError = Math.max(Math.abs(bounds.x - witness.bounds.x), Math.abs(bounds.y - witness.bounds.y),
       Math.abs(bounds.x + bounds.width - witness.bounds.x - witness.bounds.width),
@@ -921,7 +1162,7 @@ function contourBounds(segments, region) {
 }
 
 function compareRegion(reference, actual, region, thresholds, category = 'geometry', allowEdgeBand = false,
-                       edgeSlack = 0) {
+                       edgeSlack = 0, strokeBand = []) {
   const first = regionPixels(reference, region), second = regionPixels(actual, region);
   let contrast = region.contourColor ? pixelDeviation(region.contourColor) : 0;
   if (!region.contourColor) {
@@ -943,12 +1184,27 @@ function compareRegion(reference, actual, region, thresholds, category = 'geomet
   const secondContour = category === 'raster' ? [] : contourSegments(secondCoverage, region.width, region.height);
   const edgeDistance = contourDistance(firstContour, secondContour, thresholds.maxEdgeDistance);
   const contour = segmentIndex(firstContour);
+  const strokeMask = new Set();
+  for (const segment of strokeBand) {
+    const radius = segment.radius;
+    const minX = Math.max(region.x, Math.floor(Math.min(segment.a.x, segment.b.x) - radius));
+    const maxX = Math.min(region.x + region.width - 1, Math.ceil(Math.max(segment.a.x, segment.b.x) + radius));
+    const minY = Math.max(region.y, Math.floor(Math.min(segment.a.y, segment.b.y) - radius));
+    const maxY = Math.min(region.y + region.height - 1, Math.ceil(Math.max(segment.a.y, segment.b.y) + radius));
+    for (let gy = minY; gy <= maxY; gy++) {
+      for (let gx = minX; gx <= maxX; gx++) {
+        if (distanceToSegment({ x: gx + 0.5, y: gy + 0.5 }, segment) <= radius) {
+          strokeMask.add((gy - region.y) * region.width + (gx - region.x));
+        }
+      }
+    }
+  }
   let maxChannelDeltaOutsideBand = 0;
   for (let index = 0; index < count; index++) {
     const point = { x: index % region.width + 0.5, y: Math.floor(index / region.width) + 0.5 };
-    const inBand = allowEdgeBand && category !== 'raster' &&
+    const inBand = strokeMask.has(index) || (allowEdgeBand && category !== 'raster' &&
       distanceToContour(point, contour, Math.ceil(thresholds.maxEdgeDistance + Math.SQRT1_2 + edgeSlack)) <=
-        thresholds.maxEdgeDistance + Math.SQRT1_2 + edgeSlack;
+        thresholds.maxEdgeDistance + Math.SQRT1_2 + edgeSlack);
     if (!inBand) {
       for (let channel = 0; channel < 4; channel++) {
         maxChannelDeltaOutsideBand = Math.max(maxChannelDeltaOutsideBand,
@@ -999,8 +1255,20 @@ function compareImages(reference, actual, item, geometry = { complete: false, wi
   const regions = [whole, ...pixelRegions].map(function compareRoi(region) {
     // Glyph antialiasing spreads one device pixel beyond the geometric contour, so text cases get
     // that rasterization slack on top of the certified 0.25px band.
+    const edgeSlack = item.category === 'text' ? 2 * scale : 0;
+    const strokeBand = [];
+    for (const witness of geometry.witnesses) {
+      if (!witness.passed || !witness.strokePath || witness.strokePath.length < 2) {
+        continue;
+      }
+      const radius = (witness.strokeWidth || 0) * scale / 2 + item.thresholds.maxEdgeDistance * scale +
+        Math.SQRT1_2 + edgeSlack;
+      for (let i = 0; i + 1 < witness.strokePath.length; i++) {
+        strokeBand.push({ a: witness.strokePath[i], b: witness.strokePath[i + 1], radius });
+      }
+    }
     return compareRegion(reference, actual, region, thresholds, item.category, certified,
-      item.category === 'text' ? scale : 0);
+      edgeSlack, strokeBand);
   });
   let passed = regions.every(function passedRegion(region) { return region.passed; }) &&
     (item.category !== 'geometry' || item.expectedEmpty || certified);
@@ -1099,12 +1367,12 @@ async function runCase(args, item, time, browser, environment) {
   const checks = compareImages(reference, actual, item, state.geometry);
   const { pixelMetrics } = require(path.join(snapshotRoot, 'eval/compare.js'));
   const metrics = pixelMetrics(refPath, shotPath, diffPath);
-  const globalPassed = metrics.pixelDiffRatio <= item.thresholds.maxPixelDiff &&
-    metrics.meanRgbDelta <= item.thresholds.maxRgbDelta &&
-    // A certified case is judged by the band-outside channel delta and the contour/text
-    // certificate; the whole-image SSIM mean is dominated by the same edge pixels and is only
-    // recorded, matching D6's "not whole-image means" rule.
-    (checks.geometryBoundCertified || metrics.ssim >= item.thresholds.minSsim);
+  // D6 judges a certified case by the band-outside channel delta and the contour/text
+  // certificate; whole-image means are edge-dominated and are only recorded.
+  const globalPassed = checks.geometryBoundCertified ||
+    (metrics.pixelDiffRatio <= item.thresholds.maxPixelDiff &&
+     metrics.meanRgbDelta <= item.thresholds.maxRgbDelta &&
+     metrics.ssim >= item.thresholds.minSsim);
   const declaredFonts = [];
   for (const font of item.fonts) declaredFonts.push(await fingerprint(font));
   const resources = [];
@@ -1125,10 +1393,57 @@ async function runCase(args, item, time, browser, environment) {
   return result;
 }
 
+async function emitCaseWitnesses(args, item) {
+  const outDir = path.dirname(args.emitWitnesses);
+  fs.mkdirSync(outDir, { recursive: true });
+  fs.mkdirSync(args.outDir, { recursive: true });
+  const time = item.mode === 'static' ? null : item.times[0];
+  const svgPath = path.join(args.outDir, item.id + '.witness.svg');
+  const refPath = path.join(args.outDir, item.id + '.witness.png');
+  const commands = buildCommands(item, time, svgPath, refPath);
+  runPagx(args, commands.exportArgs);
+  const locked = await lockedChromium();
+  const browser = await locked.chromium.launch({ headless: true,
+    executablePath: locked.environment.executable.path, args: ['--force-color-profile=srgb'] });
+  let witnesses;
+  try {
+    const page = await browser.newPage({ viewport: { width: 1400, height: 900 },
+      deviceScaleFactor: 1, colorScheme: 'light' });
+    await page.addInitScript(freezeAtDocumentReady);
+    await page.goto(pathToFileURL(svgPath).href, { waitUntil: 'domcontentloaded', timeout: args.timeoutMs });
+    await page.evaluate(settleSvg, { time, timeoutMs: args.timeoutMs, scale: item.canvas.scale });
+    witnesses = await page.evaluate(collectCaseWitnesses);
+  } finally {
+    await browser.close();
+  }
+  const caseValue = { id: item.id, pagx: path.relative(outDir, item.pagx), mode: item.mode,
+    times: item.mode === 'animated' ? item.times : undefined, rootSelection: item.rootSelection,
+    animationId: item.animationId || undefined, textMode: item.textMode, category: item.category,
+    expectedEmpty: false,
+    canvas: { background: item.canvas.background, scale: item.canvas.scale,
+      colorSpace: item.canvas.colorSpace },
+    contours: witnesses.contours, texts: witnesses.texts };
+  fs.writeFileSync(args.emitWitnesses, JSON.stringify({ version: 1, cases: [caseValue] }, null, 2) + '\n');
+  normalizeCase(caseValue, outDir, {}, true);
+  console.log('wrote ' + args.emitWitnesses + ' (' + witnesses.contours.length + ' contours, ' +
+    witnesses.texts.length + ' texts)');
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
     console.log('svg_browser_gate: --cases metadata.json | --pagx file [--time seconds] [--root-selection default|named|all] [--animation-id id] [--validate-cases]');
+    return 0;
+  }
+  if (args.emitWitnesses) {
+    const input = args.inputs.length ? args.inputs[0] :
+      path.join(repoRoot, 'resources/layout/constraint_textbox.pagx');
+    const stem = path.basename(input, path.extname(input)).replace(/[^a-zA-Z0-9_-]/g, '_');
+    const value = { pagx: input, id: stem };
+    if (args.defaults.times) value.times = args.defaults.times;
+    const item = normalizeCase(value, process.cwd(),
+      { ...args.defaults, category: args.defaults.category || 'text' }, false);
+    await emitCaseWitnesses(args, item);
     return 0;
   }
   const cases = loadCases(args);
