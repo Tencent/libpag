@@ -1,0 +1,240 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "star-certified",
+      "pagx": "svg_browser_star_anim.pagx",
+      "mode": "animated",
+      "times": [
+        0.5
+      ],
+      "rootSelection": "default",
+      "textMode": "fidelity",
+      "category": "text",
+      "expectedEmpty": false,
+      "canvas": {
+        "background": "#FFFFFF",
+        "scale": 1,
+        "colorSpace": "srgb"
+      },
+      "contours": [
+        {
+          "selector": "svg > path",
+          "bounds": {
+            "x": 57.06224060058594,
+            "y": 15,
+            "width": 85.87551879882812,
+            "height": 82.01204681396484
+          },
+          "pathData": "M 100 15 C 107.069 15 112.931 42.2016 112.931 42.2016 C 112.931 42.2016 140.613 39.3716 142.798 46.0942 C 144.982 52.8169 120.923 66.7984 120.923 66.7984 C 120.923 66.7984 132.169 92.251 126.45 96.4058 C 120.732 100.561 100 82 100 82 C 100 82 79.2683 100.561 73.5497 96.4058 C 67.8311 92.251 79.0768 66.7984 79.0768 66.7984 C 79.0768 66.7984 55.0181 52.8169 57.2025 46.0942 C 59.3868 39.3716 87.0687 42.2016 87.0687 42.2016 C 87.0687 42.2016 92.9314 15 100 15 Z",
+          "matrix": [
+            1,
+            0,
+            0,
+            1,
+            0,
+            0
+          ],
+          "positionTolerance": 0.0001,
+          "paintRGBA": [
+            51,
+            102,
+            255,
+            255
+          ],
+          "strokeRGBA": null,
+          "strokeWidth": null,
+          "dashArray": null,
+          "fillRule": "nonzero"
+        }
+      ],
+      "texts": []
+    },
+    {
+      "id": "corner-certified",
+      "pagx": "svg_browser_corner_anim.pagx",
+      "mode": "animated",
+      "times": [
+        0.5
+      ],
+      "rootSelection": "default",
+      "textMode": "fidelity",
+      "category": "text",
+      "expectedEmpty": false,
+      "canvas": {
+        "background": "#FFFFFF",
+        "scale": 1,
+        "colorSpace": "srgb"
+      },
+      "contours": [
+        {
+          "selector": "svg > path",
+          "bounds": {
+            "x": 50,
+            "y": 50,
+            "width": 100,
+            "height": 100
+          },
+          "pathData": "M 136 50 C 143.732 50 150 56.268 150 64 L 150 136 C 150 143.732 143.732 150 136 150 L 64 150 C 56.268 150 50 143.732 50 136 L 50 64 C 50 56.268 56.268 50 64 50 L 136 50 Z",
+          "matrix": [
+            1,
+            0,
+            0,
+            1,
+            0,
+            0
+          ],
+          "positionTolerance": 0.0001,
+          "paintRGBA": null,
+          "strokeRGBA": [
+            34,
+            102,
+            204,
+            255
+          ],
+          "strokeWidth": 8,
+          "dashArray": null,
+          "fillRule": "nonzero"
+        }
+      ],
+      "texts": []
+    },
+    {
+      "id": "ellipse_trim-certified",
+      "pagx": "svg_browser_ellipse_trim_anim.pagx",
+      "mode": "animated",
+      "times": [
+        0.5
+      ],
+      "rootSelection": "default",
+      "textMode": "fidelity",
+      "category": "text",
+      "expectedEmpty": false,
+      "canvas": {
+        "background": "#FFFFFF",
+        "scale": 1,
+        "colorSpace": "srgb"
+      },
+      "contours": [
+        {
+          "selector": "svg > path",
+          "bounds": {
+            "x": 55.98323059082031,
+            "y": 70,
+            "width": 114.01676940917969,
+            "height": 60
+          },
+          "pathData": "M 110 70 Q 121.935 70 132.961 72.2836 Q 143.987 74.5672 152.426 78.7868 Q 160.866 83.0064 165.433 88.5195 Q 170 94.0326 170 100 Q 170 105.967 165.433 111.48 Q 160.866 116.994 152.426 121.213 Q 143.987 125.433 132.961 127.716 Q 121.935 130 110 130 Q 101.523 130 93.3787 128.797 Q 85.2349 127.595 78.0657 125.287 Q 70.8965 122.978 65.2654 119.751 Q 59.6344 116.524 55.9832 112.638",
+          "matrix": [
+            1,
+            0,
+            0,
+            1,
+            0,
+            0
+          ],
+          "positionTolerance": 0.0001,
+          "paintRGBA": null,
+          "strokeRGBA": [
+            17,
+            136,
+            68,
+            255
+          ],
+          "strokeWidth": 6,
+          "dashArray": null,
+          "fillRule": "nonzero"
+        }
+      ],
+      "texts": []
+    },
+    {
+      "id": "round_corner-certified",
+      "pagx": "svg_browser_round_corner_anim.pagx",
+      "mode": "animated",
+      "times": [
+        0.5
+      ],
+      "rootSelection": "default",
+      "textMode": "fidelity",
+      "category": "text",
+      "expectedEmpty": false,
+      "canvas": {
+        "background": "#FFFFFF",
+        "scale": 1,
+        "colorSpace": "srgb"
+      },
+      "contours": [
+        {
+          "selector": "svg > path",
+          "bounds": {
+            "x": 45,
+            "y": 60,
+            "width": 110,
+            "height": 80
+          },
+          "pathData": "M 143 60 C 149.627 60 155 65.3726 155 72 L 155 128 C 155 134.627 149.627 140 143 140 L 57 140 C 50.3726 140 45 134.627 45 128 L 45 72 C 45 65.3726 50.3726 60 57 60 L 143 60 Z",
+          "matrix": [
+            1,
+            0,
+            0,
+            1,
+            0,
+            0
+          ],
+          "positionTolerance": 0.0001,
+          "paintRGBA": null,
+          "strokeRGBA": [
+            34,
+            102,
+            204,
+            255
+          ],
+          "strokeWidth": 6,
+          "dashArray": null,
+          "fillRule": "nonzero"
+        }
+      ],
+      "texts": []
+    },
+    {
+      "id": "text-certified",
+      "pagx": "svg_browser_text_anim.pagx",
+      "mode": "animated",
+      "times": [
+        0.5
+      ],
+      "rootSelection": "default",
+      "textMode": "fidelity",
+      "category": "text",
+      "expectedEmpty": false,
+      "canvas": {
+        "background": "#FFFFFF",
+        "scale": 1,
+        "colorSpace": "srgb"
+      },
+      "contours": [],
+      "texts": [
+        {
+          "selector": "svg > g > text",
+          "bounds": {
+            "x": 70,
+            "y": 60,
+            "width": 72.921875,
+            "height": 36
+          },
+          "text": "Hello",
+          "fontSize": 32,
+          "fontFamily": "Arial",
+          "positionTolerance": 0.25,
+          "paintRGBA": [
+            0,
+            0,
+            0,
+            255
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1208,6 +1208,19 @@ if (PAG_BUILD_CLI)
             USES_TERMINAL
             COMMENT "Running animated SVG browser-fidelity gate in fixed Chromium")
 
+    # Certified animated cases: each case declares the geometry/text witnesses at its sampled time,
+    # so the gate can apply the 0.25px edge band and per-pixel certificate instead of whole-image
+    # means.
+    add_custom_target(SVGBrowserAnimCertifiedTest
+            COMMAND ${CMAKE_COMMAND} -E env PAGX_BIN=$<TARGET_FILE:pagx-cli>
+            SVG_BROWSER_OUT=${CMAKE_CURRENT_SOURCE_DIR}/test/out/svg-browser-anim-cert
+            bash ${CMAKE_CURRENT_SOURCE_DIR}/test/run_svg_browser_gate.sh
+            --cases ${CMAKE_CURRENT_SOURCE_DIR}/resources/cli/svg_browser_anim_certified_cases.json
+            DEPENDS pagx-cli
+            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+            USES_TERMINAL
+            COMMENT "Running the certified animated SVG cases in fixed Chromium")
+
     # Regenerates docs/svg-policy-baseline.md from resources/**/*.pagx across the three static
     # policies. Not part of the normal test run; run when policy defaults or resources change.
     add_custom_target(SVGPolicyBaseline
