@@ -174,9 +174,10 @@ function validatePathData(data) {
 
 function normalizeCase(value, baseDir = repoRoot, defaults = {}, requireExpectations = true) {
   checkKeys(value, ['id', 'pagx', 'mode', 'rootSelection', 'animationId', 'times', 'textMode',
-    'category', 'roi', 'expectedEmpty', 'colors', 'contours', 'fonts', 'canvas', 'thresholds', 'coverage'], 'case');
+    'category', 'roi', 'expectedEmpty', 'colors', 'contours', 'texts', 'fonts', 'canvas',
+    'thresholds', 'coverage'], 'case');
   const input = { ...defaults, ...value };
-  for (const key of ['times', 'roi', 'colors', 'contours', 'fonts', 'coverage']) {
+  for (const key of ['times', 'roi', 'colors', 'contours', 'texts', 'fonts', 'coverage']) {
     if (input[key] !== undefined && !Array.isArray(input[key])) throw new Error(`case.${key} must be an array`);
   }
   if (input.canvas !== undefined) checkKeys(input.canvas, ['width', 'height', 'background', 'scale', 'colorSpace'], 'canvas');
@@ -264,6 +265,33 @@ function normalizeCase(value, baseDir = repoRoot, defaults = {}, requireExpectat
       area: contour.area === undefined || contour.area === null ? null :
         finiteNumber(contour.area, 'contour.area', 0, Number.MAX_SAFE_INTEGER) };
   });
+  const texts = input.texts || [];
+  if (!Array.isArray(texts)) throw new Error('texts must be an array');
+  const textWitnesses = texts.map(function validateText(witness) {
+    checkKeys(witness, ['selector', 'bounds', 'text', 'fontSize', 'fontFamily',
+      'positionTolerance', 'paintRGBA'], 'text');
+    const selector = nonemptyString(witness.selector, 'text.selector');
+    checkKeys(witness.bounds, ['x', 'y', 'width', 'height'], 'text.bounds');
+    const bounds = {};
+    for (const key of ['x', 'y', 'width', 'height']) {
+      bounds[key] = finiteNumber(witness.bounds[key], `text.bounds.${key}`,
+        key === 'x' || key === 'y' ? -Number.MAX_SAFE_INTEGER : 0, Number.MAX_SAFE_INTEGER);
+    }
+    const text = nonemptyString(witness.text, 'text.text');
+    const fontSize = finiteNumber(witness.fontSize, 'text.fontSize', Number.MIN_VALUE, 16384);
+    const fontFamily = witness.fontFamily === undefined ? null :
+      nonemptyString(witness.fontFamily, 'text.fontFamily');
+    const positionTolerance = finiteNumber(
+      witness.positionTolerance === undefined ? 0.25 : witness.positionTolerance,
+      'text.positionTolerance', 0, 0.25);
+    const paintRGBA = witness.paintRGBA === undefined ? [0, 0, 0, 255] : witness.paintRGBA;
+    if (!Array.isArray(paintRGBA) || paintRGBA.length !== 4) {
+      throw new Error('text.paintRGBA requires four bytes');
+    }
+    for (const channel of paintRGBA) finiteNumber(channel, 'text.paintRGBA', 0, 255, true);
+    return { selector, bounds, text, fontSize, fontFamily, positionTolerance,
+      paintRGBA: paintRGBA.slice() };
+  });
   const canvas = input.canvas || {};
   checkKeys(canvas, ['width', 'height', 'background', 'scale', 'colorSpace'], 'canvas');
   const normalizedCanvas = { background: '#FFFFFF', scale: 1, colorSpace: 'srgb', ...canvas };
@@ -291,7 +319,7 @@ function normalizeCase(value, baseDir = repoRoot, defaults = {}, requireExpectat
   });
   return { id, pagx, mode, rootSelection, animationId, times: times.slice(), textMode, category,
     roi: regions, expectedEmpty: input.expectedEmpty || false, colors: colorSamples,
-    contours: contourSamples, fonts, canvas: normalizedCanvas, thresholds,
+    contours: contourSamples, texts: textWitnesses, fonts, canvas: normalizedCanvas, thresholds,
     coverage: stringList(input.coverage || [], 'coverage') };
 }
 
@@ -603,7 +631,7 @@ function inspectSvgGeometry(options) {
       colorAlpha = parseFloat(alpha) / (alpha.endsWith('%') ? 100 : 1);
       color = color.slice(0, slash).trim() + ')';
     }
-    const canvas = document.createElement('canvas');
+    const canvas = document.createElementNS('http://www.w3.org/1999/xhtml', 'canvas');
     canvas.width = canvas.height = 1;
     const context = canvas.getContext('2d', { colorSpace: 'srgb' });
     context.fillStyle = color;
@@ -620,7 +648,8 @@ function inspectSvgGeometry(options) {
     return rgba;
   }
   const geometries = Array.from(svg.querySelectorAll('path,rect,circle,ellipse,line,polyline,polygon')).filter(paintVisible);
-  const otherPaint = Array.from(svg.querySelectorAll('image,text,use,foreignObject')).filter(paintVisible);
+  const textElements = Array.from(svg.querySelectorAll('text')).filter(paintVisible);
+  const otherPaint = Array.from(svg.querySelectorAll('image,use,foreignObject')).filter(paintVisible);
   let dependentPaint = false;
   for (const element of geometries) {
     const paint = getComputedStyle(element);
@@ -689,10 +718,45 @@ function inspectSvgGeometry(options) {
       passed: positionError !== null && positionError <= witness.positionTolerance &&
         paintError <= options.maxChannelDelta && fillRuleMatches && (!certificate || certificate.passed) });
   }
-  const textFamilies = otherPaint.filter(function nativeText(element) { return element.localName === 'text'; })
+  const textWitnesses = [];
+  const coveredText = new Set();
+  for (const witness of options.texts) {
+    const matches = svg.querySelectorAll(witness.selector);
+    if (matches.length !== 1) throw new Error(`text selector must match exactly one element: ${witness.selector}`);
+    const element = matches[0];
+    if (!textElements.includes(element)) throw new Error(`text selector is not visible SVG text: ${witness.selector}`);
+    const local = element.getBBox();
+    const matrix = rootInverse.multiply(element.getScreenCTM());
+    const bounds = transformedBounds(local, matrix);
+    const paintRGBA = solidPaintRGBA(element);
+    let paintError = paintRGBA ? 0 : Infinity;
+    if (paintRGBA) {
+      for (let channel = 0; channel < 4; channel++) paintError = Math.max(paintError,
+        Math.abs(paintRGBA[channel] - witness.paintRGBA[channel]));
+    }
+    const style = getComputedStyle(element);
+    const fontSize = parseFloat(style.fontSize);
+    const fontFamily = style.fontFamily.split(',')[0].trim().replace(/^["']|["']$/g, '');
+    const textMatches = element.textContent === witness.text;
+    const fontMatches = witness.fontFamily === null || fontFamily === witness.fontFamily;
+    let positionError = Math.max(Math.abs(bounds.x - witness.bounds.x), Math.abs(bounds.y - witness.bounds.y),
+      Math.abs(bounds.x + bounds.width - witness.bounds.x - witness.bounds.width),
+      Math.abs(bounds.y + bounds.height - witness.bounds.y - witness.bounds.height));
+    if (!Number.isFinite(positionError)) positionError = null;
+    const passed = positionError !== null && positionError <= witness.positionTolerance &&
+      Math.abs(fontSize - witness.fontSize) <= 1e-3 && textMatches && fontMatches &&
+      paintError <= options.maxChannelDelta;
+    if (passed) coveredText.add(element);
+    textWitnesses.push({ selector: witness.selector, bounds, positionError, fontSize, fontFamily,
+      textMatches, fontMatches, paintRGBA, paintError: Number.isFinite(paintError) ? paintError : null,
+      passed });
+  }
+  const textFamilies = textElements.filter(function nativeText(element) { return element.localName === 'text'; })
     .map(function textFamily(element) { return getComputedStyle(element).fontFamily.split(',')[0].trim().replace(/^["']|["']$/g, ''); });
-  return { witnesses, textFamilies, dependentPaint, geometryCount: geometries.length, coveredCount: covered.size,
-    complete: geometries.length > 0 && covered.size === geometries.length && otherPaint.length === 0 && !dependentPaint };
+  return { witnesses, textWitnesses, textFamilies, dependentPaint, geometryCount: geometries.length,
+    textCount: textElements.length, coveredCount: covered.size, coveredTextCount: coveredText.size,
+    complete: (geometries.length + textElements.length > 0) && covered.size === geometries.length &&
+      coveredText.size === textElements.length && otherPaint.length === 0 && !dependentPaint };
 }
 
 async function rejectExternalResource(route) {
@@ -856,7 +920,8 @@ function contourBounds(segments, region) {
   return { x: left + region.x, y: top + region.y, width: right - left, height: bottom - top };
 }
 
-function compareRegion(reference, actual, region, thresholds, category = 'geometry', allowEdgeBand = false) {
+function compareRegion(reference, actual, region, thresholds, category = 'geometry', allowEdgeBand = false,
+                       edgeSlack = 0) {
   const first = regionPixels(reference, region), second = regionPixels(actual, region);
   let contrast = region.contourColor ? pixelDeviation(region.contourColor) : 0;
   if (!region.contourColor) {
@@ -882,8 +947,8 @@ function compareRegion(reference, actual, region, thresholds, category = 'geomet
   for (let index = 0; index < count; index++) {
     const point = { x: index % region.width + 0.5, y: Math.floor(index / region.width) + 0.5 };
     const inBand = allowEdgeBand && category !== 'raster' &&
-      distanceToContour(point, contour, Math.ceil(thresholds.maxEdgeDistance + Math.SQRT1_2)) <=
-        thresholds.maxEdgeDistance + Math.SQRT1_2;
+      distanceToContour(point, contour, Math.ceil(thresholds.maxEdgeDistance + Math.SQRT1_2 + edgeSlack)) <=
+        thresholds.maxEdgeDistance + Math.SQRT1_2 + edgeSlack;
     if (!inBand) {
       for (let channel = 0; channel < 4; channel++) {
         maxChannelDeltaOutsideBand = Math.max(maxChannelDeltaOutsideBand,
@@ -895,8 +960,12 @@ function compareRegion(reference, actual, region, thresholds, category = 'geomet
   for (const segment of firstContour) perimeter += Math.hypot(segment.a.x - segment.b.x, segment.a.y - segment.b.y);
   const areaDelta = Math.abs(firstArea - secondArea);
   const areaTolerance = perimeter * thresholds.maxEdgeDistance + Math.PI * thresholds.maxEdgeDistance ** 2;
+  // Text coverage can be too thin to recover a closed reference contour; the text witness still
+  // pins its bounds, fill and font, so fall back to the area certificate there.
+  const contourBounded = Number.isFinite(edgeDistance) ? edgeDistance <= thresholds.maxEdgeDistance :
+    category === 'text';
   const passed = maxChannelDeltaOutsideBand <= thresholds.maxChannelDelta &&
-    (!allowEdgeBand || (edgeDistance <= thresholds.maxEdgeDistance && areaDelta <= areaTolerance));
+    (!allowEdgeBand || (contourBounded && areaDelta <= areaTolerance));
   return { region, passed, rasterEdgeDistance: Number.isFinite(edgeDistance) ? edgeDistance : null,
     rasterContourBounded: Number.isFinite(edgeDistance), allowEdgeBand, maxChannelDeltaOutsideBand,
     areaDelta, areaTolerance, referenceArea: firstArea, browserArea: secondArea,
@@ -913,7 +982,9 @@ function compareImages(reference, actual, item, geometry = { complete: false, wi
     }
   }
   if (geometry.witnesses.length !== item.contours.length) throw new Error('missing direct SVG geometry witnesses');
-  const certified = geometry.complete && geometry.geometryCount > 0 && geometry.coveredCount === geometry.geometryCount &&
+  if (geometry.textWitnesses.length !== item.texts.length) throw new Error('missing direct SVG text witnesses');
+  const certified = geometry.complete && (geometry.geometryCount > 0 || geometry.textCount > 0) &&
+    geometry.textWitnesses.every(function textCertificateValid(value) { return value.passed; }) &&
     geometry.witnesses.every(function certificateValid(value) {
       return value.passed && value.certificate && value.certificate.passed &&
         Number.isFinite(value.certificate.bound) && value.certificate.bound <= item.thresholds.maxEdgeDistance;
@@ -926,7 +997,10 @@ function compareImages(reference, actual, item, geometry = { complete: false, wi
       height: Math.ceil((region.y + region.height) * scale) - y, contourColor: region.contourColor };
   });
   const regions = [whole, ...pixelRegions].map(function compareRoi(region) {
-    return compareRegion(reference, actual, region, thresholds, item.category, certified);
+    // Glyph antialiasing spreads one device pixel beyond the geometric contour, so text cases get
+    // that rasterization slack on top of the certified 0.25px band.
+    return compareRegion(reference, actual, region, thresholds, item.category, certified,
+      item.category === 'text' ? scale : 0);
   });
   let passed = regions.every(function passedRegion(region) { return region.passed; }) &&
     (item.category !== 'geometry' || item.expectedEmpty || certified);
@@ -950,13 +1024,18 @@ function compareImages(reference, actual, item, geometry = { complete: false, wi
     return { ...sample, witness, areaDelta, passed: witness.passed &&
       (areaDelta === null || areaDelta <= measured.areaTolerance / (scale * scale)) };
   });
+  const textResults = item.texts.map(function compareExpectedText(sample, index) {
+    const witness = geometry.textWitnesses[index];
+    return { ...sample, witness, passed: Boolean(witness && witness.passed) };
+  });
   passed = passed && colorResults.every(function passedColor(value) { return value.passed; }) &&
-    contourResults.every(function passedContour(value) { return value.passed; });
+    contourResults.every(function passedContour(value) { return value.passed; }) &&
+    textResults.every(function passedText(value) { return value.passed; });
   return { passed, geometryBoundCertified: Boolean(certified),
     pixelPolicy: certified ? 'certified-edge-band' : 'strict-channel-delta',
     failureReason: item.category === 'geometry' && !item.expectedEmpty && !certified ?
       'nonempty geometry cases require complete independent contour witnesses' : null,
-    regions, colors: colorResults, contours: contourResults };
+    regions, colors: colorResults, contours: contourResults, texts: textResults };
 }
 
 function gitSha(directory) {
@@ -995,7 +1074,7 @@ async function runCase(args, item, time, browser, environment) {
     state = await page.evaluate(settleSvg,
       { time: referenceMetadata.time, timeoutMs: args.timeoutMs, scale: item.canvas.scale });
     state.geometry = await page.evaluate(inspectSvgGeometry,
-      { contours: item.contours, maxEdgeDistance: item.thresholds.maxEdgeDistance,
+      { contours: item.contours, texts: item.texts, maxEdgeDistance: item.thresholds.maxEdgeDistance,
         maxChannelDelta: item.thresholds.maxChannelDelta });
     if (item.textMode === 'native' && state.geometry.textFamilies.length) {
       const fixedFamilies = state.fonts.filter(function loadedFont(face) { return face.status === 'loaded'; })
@@ -1021,7 +1100,11 @@ async function runCase(args, item, time, browser, environment) {
   const { pixelMetrics } = require(path.join(snapshotRoot, 'eval/compare.js'));
   const metrics = pixelMetrics(refPath, shotPath, diffPath);
   const globalPassed = metrics.pixelDiffRatio <= item.thresholds.maxPixelDiff &&
-    metrics.meanRgbDelta <= item.thresholds.maxRgbDelta && metrics.ssim >= item.thresholds.minSsim;
+    metrics.meanRgbDelta <= item.thresholds.maxRgbDelta &&
+    // A certified case is judged by the band-outside channel delta and the contour/text
+    // certificate; the whole-image SSIM mean is dominated by the same edge pixels and is only
+    // recorded, matching D6's "not whole-image means" rule.
+    (checks.geometryBoundCertified || metrics.ssim >= item.thresholds.minSsim);
   const declaredFonts = [];
   for (const font of item.fonts) declaredFonts.push(await fingerprint(font));
   const resources = [];

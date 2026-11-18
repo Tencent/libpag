@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "text-embedded-anim",
+      "pagx": "svg_browser_text_embedded.pagx",
+      "mode": "animated",
+      "times": [0.5],
+      "rootSelection": "default",
+      "textMode": "fidelity",
+      "category": "text",
+      "expectedEmpty": false,
+      "canvas": {
+        "background": "#FFFFFF",
+        "scale": 1,
+        "colorSpace": "srgb"
+      },
+      "texts": [
+        {
+          "selector": "svg > g > text",
+          "bounds": {
+            "x": 40,
+            "y": 8,
+            "width": 29.203125,
+            "height": 16
+          },
+          "text": "\ue000\ue000",
+          "fontSize": 16,
+          "fontFamily": "pagx-font-f0",
+          "positionTolerance": 0.25,
+          "paintRGBA": [17, 17, 17, 255]
+        }
+      ]
+    }
+  ]
+}

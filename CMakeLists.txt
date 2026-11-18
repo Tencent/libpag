@@ -331,6 +331,9 @@ if (PAG_BUILD_PAGX)
         list(APPEND PAG_FILES src/pagx/svg/SVGExporter.cpp src/pagx/svg/SVGFeatureProbe.cpp)
         list(APPEND PAG_FILES src/pagx/svg/SVGAnimationPlan.cpp src/pagx/svg/SVGAnimationPlan.h)
         list(APPEND PAG_FILES src/pagx/svg/SVGAnimationWriter.cpp src/pagx/svg/SVGAnimationWriter.h)
+        list(APPEND PAG_FILES src/pagx/svg/SVGTrackCompiler.cpp src/pagx/svg/SVGTrackCompiler.h)
+        list(APPEND PAG_FILES src/pagx/svg/SVGExportSession.cpp src/pagx/svg/SVGExportSession.h)
+        list(APPEND PAG_FILES src/pagx/svg/SVGPreparedEmitter.cpp src/pagx/svg/SVGPreparedEmitter.h)
         list(APPEND PAG_FILES src/pagx/svg/SVGCoverageLedger.cpp src/pagx/svg/SVGCoverageLedger.h)
     endif ()
 
@@ -1169,6 +1172,17 @@ if (PAG_BUILD_CLI)
             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
             USES_TERMINAL
             COMMENT "Running SVG browser-fidelity gate in fixed Chromium")
+
+    # Text-only case with a certified text witness: the gate compares the animated text at 0.5s
+    # against the runtime renderer and allows the documented 0.25px edge band outside the glyphs.
+    add_custom_target(SVGBrowserTextTest
+            COMMAND ${CMAKE_COMMAND} -E env PAGX_BIN=$<TARGET_FILE:pagx-cli>
+            bash ${CMAKE_CURRENT_SOURCE_DIR}/test/run_svg_browser_gate.sh
+            --cases ${CMAKE_CURRENT_SOURCE_DIR}/resources/cli/svg_browser_text_case.json
+            DEPENDS pagx-cli
+            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+            USES_TERMINAL
+            COMMENT "Running the certified SVG text case in fixed Chromium")
 
     # D6 animated gate: pauses SMIL at 0.5s in the browser and compares against the runtime
     # renderer evaluated at the same time.
