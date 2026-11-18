@@ -2,7 +2,7 @@
 <!-- D6 animated gate case: a layer spins a full 360 degrees over one second. The browser gate
      pauses SMIL, seeks to 0.25s (90 degrees) and compares against the runtime renderer. -->
 <pagx width="300" height="300">
-  <Layer id="layer" x="0" y="0" width="300" height="300">
+  <Layer id="layer" x="0" y="0" width="300" height="300" anchor="150,150">
     <Rectangle position="150,150" size="120,60"/>
     <Fill>
       <SolidColor color="#2266CC"/>
