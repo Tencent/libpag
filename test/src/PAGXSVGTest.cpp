@@ -5536,8 +5536,10 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimRoundCornerRebakesData) {
   auto values = svg.substr(valuesStart, valuesEnd - valuesStart);
   auto separator = values.find(';');
   ASSERT_NE(separator, std::string::npos) << values;
-  EXPECT_EQ(separator, values.rfind(';'));
+  // An animated corner re-bakes dense samples because the rounded outline changes per frame.
+  EXPECT_NE(values.find(';', separator + 1), std::string::npos) << values;
   EXPECT_NE(values.substr(0, separator), values.substr(separator + 1));
+  EXPECT_NE(svg.find("calcMode=\"discrete\""), std::string::npos) << svg;
 }
 
 // M5.4: an animated TrimPath on a static shape re-bakes the trimmed outline into a d track.
@@ -5576,8 +5578,11 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimTrimPathRebakesData) {
   auto values = svg.substr(valuesStart, valuesEnd - valuesStart);
   auto separator = values.find(';');
   ASSERT_NE(separator, std::string::npos) << values;
-  EXPECT_EQ(separator, values.rfind(';'));
+  // Trim topology changes cannot be expressed by one interpolated d, so the track is a dense
+  // discrete sample list.
+  EXPECT_NE(values.find(';', separator + 1), std::string::npos) << values;
   EXPECT_NE(values.substr(0, separator), values.substr(separator + 1));
+  EXPECT_NE(svg.find("calcMode=\"discrete\""), std::string::npos) << svg;
 }
 
 // A14: a RoundCorner chain re-bakes sampled Rectangle geometry through the same override.

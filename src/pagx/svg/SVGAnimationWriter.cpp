@@ -3751,6 +3751,22 @@ bool SVGAnimationWriter::BuildBakedShapeDataTrack(const Path* baked, ModifierRes
     AddWarning("geometry channels on <" + std::string(NodeTypeName(source->nodeType())) + "> '" +
                source->id + "' use bezier easing; the d track is sampled linearly.");
   }
+  bool topologySensitive = !animatedTrims.empty() || !animatedCorners.empty();
+  if (topologySensitive && !frames.empty()) {
+    // TrimPath and RoundCorner change the path's verb structure as the parameter crosses corners,
+    // which a single interpolated `d` animation cannot express; sample every frame (within the
+    // track budget) and emit the track as discrete steps.
+    auto bounds = std::minmax_element(frames.begin(), frames.end());
+    double first = *bounds.first;
+    double last = *bounds.second;
+    size_t count = static_cast<size_t>(std::max(0.0, last - first)) + 1;
+    size_t cap = std::max<size_t>(2, MaxSamplesForTrack());
+    size_t step = count > cap ? (count + cap - 1) / cap : 1;
+    for (double frame = first; frame <= last; frame += static_cast<double>(step)) {
+      detail.push_back(frame);
+    }
+    detail.push_back(last);
+  }
   if (!detail.empty()) {
     frames.insert(frames.end(), detail.begin(), detail.end());
   }
@@ -3907,7 +3923,7 @@ bool SVGAnimationWriter::BuildBakedShapeDataTrack(const Path* baked, ModifierRes
   track->source = source;
   track->animation = animation;
   track->timeline = sampled.front().binding->timeline;
-  track->discrete = allHold;
+  track->discrete = allHold || topologySensitive;
   return true;
 }
 
