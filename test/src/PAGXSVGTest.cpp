@@ -8327,6 +8327,33 @@ PAGX_TEST(PAGXSVGTest, SVGExport_EmbedsFontsFromExternalDocument) {
 }
 
 // ST30: native text must preserve authored whitespace instead of letting SVG collapse it.
+// A native TextBox may mix Text runs with other geometry; the non-Text child must still reach the
+// shared vector context instead of being dropped by the paragraph-only writer.
+PAGX_TEST(PAGXSVGTest, SVGExport_NativeTextBoxKeepsNonTextGeometry) {
+  auto doc = pagx::PAGXDocument::Make(200, 100);
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  auto* box = doc->makeNode<pagx::TextBox>("box");
+  box->width = 200;
+  box->height = 100;
+  auto* rect = doc->makeNode<pagx::Rectangle>("decoration");
+  rect->position = {50, 50};
+  rect->size = {80, 40};
+  auto* text = doc->makeNode<pagx::Text>("label");
+  text->text = "Hi";
+  text->fontSize = 20;
+  auto* fill = doc->makeNode<pagx::Fill>("fill");
+  auto* solid = doc->makeNode<pagx::SolidColor>("color");
+  solid->color = {1, 0, 0, 1};
+  fill->color = solid;
+  box->elements = {rect, text, fill};
+  layer->contents = {box};
+  doc->layers.push_back(layer);
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  EXPECT_NE(svg.find("<rect"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("Hi"), std::string::npos) << svg;
+}
+
 PAGX_TEST(PAGXSVGTest, SVGExport_TextBoxPreservesWhitespace) {
   auto doc = pagx::PAGXDocument::Make(200, 100);
   auto* layer = doc->makeNode<pagx::Layer>();

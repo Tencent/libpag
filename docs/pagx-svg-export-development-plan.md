@@ -1589,7 +1589,7 @@ cmake --build cmake-build-debug --target HTMLTest
 | T00 | tgfx交付、ST44、M5.3 | ImplementedUnverified：tgfx 在独立 worktree `../tgfx-svg-export` 的 `feature/lifengdy_svg_export` 上本地提交（`a9672fcd3`、`75efe5d75`、`04fcb7476`）并逐文件同步 vendor；本轮新增 `VectorPrepareUsage::Limit`（Draws/GeometryPoints/Glyphs/Copies/Depth）供导出侧归因预算。本地编译与 SVG/PAGX 单测通过；推送、回填 DEPS 与 PR CI 仍 Pending |
 | T01 | S0/S6、ST32/37/41/43/46、F13 | ImplementedUnverified：旧三字段与 optional 映射已删除，policy/textMode 默认值与预算/诊断结构已落地；本轮把 prepared XML/输出超限与 tgfx prepare 额度耗尽统一归因为 `budget-exceeded`，并携带具体 `maxGeneratedElements/maxGeometryPoints/maxGlyphs/maxReferenceDepth`。typed schema 的作者/运行时区分、descriptor、samples/instances/encoded 等剩余预算站点与逐站点诊断 Pending |
 | T02 | S1/S4、ST1/5/8/12/16/21/23/24/33/34/35/45、F5/F9 | ImplementedUnverified：tgfx prepared 出口、`sourceTag`/`painterTag` 身份链、静态/导出构建会话缓存已完成；会话 scope 栈、prepared 叶子发射与 leaf id 避让 authored/reserved id 已接线，静态 shape/group/modifier、mask 内 prepared 内容均从实际 draws 发射。文字 prepared 出口、全部背景消费与逐实例 actors 余项 Pending |
-| T03 | S3、ST9/10/18/20/22/28/29/30/31/36/44 | Pending：最终 glyph scope/units/Selector/Native 全出口未完成；既有 ST28 修复保留 |
+| T03 | S3、ST9/10/18/20/22/28/29/30/31/36/44 | Pending（部分落地）：Native TextBox 的非 Text 子几何已改走共享 vector context；最终 glyph scope/units/Selector/Native 全出口未完成；既有 ST28 修复保留 |
 | T04 | S4、ST11/12/16/23/24/27/42/45 | ImplementedUnverified：Rectangle/Ellipse 的 fill + 内外描边对静态和动画层都已拆分，几何轨道按各自 stroke 参数重算；adaptive dash 已烘焙进 path。glyph 描边、Merge/Repeater 余项 Pending |
 | T05 | S1/S2、ST2/3/4/5/6/7/17/38/39/40 | ImplementedUnverified：stroke-only Contour mask、mask 根 alpha/filter/blend/composition、隐藏 Mask 根均已处理；excludeChildEffects 通过层 bake、Glass/BackgroundBlur 通过整景 bake 实现闭合作用域替换，新增回归。effect 有序输入/3D 仍 Pending |
 | T06 | S5、ST13/14/15/19/25/26/36/37/42 | Pending（部分落地）：Image 五态 ResourceResult、runtimeImage data URI、tiled pattern 采样与 fit 已有实现；真实四格式×16 tile×4 fit、mipmap、空间色彩与完整资源预算未完成 |
@@ -1819,3 +1819,9 @@ T10 Polystar pointCount（2026-11-18）：
 - ledger 将 `Polystar.pointCount` 从 Planned 改为 Supported（class G / sampled-data）；`HasPolystarDataAnimates` 接受该通道，`WritePolystarDataAnimates` 在每帧快照中写入 `pointCount`，逐帧采样并输出 `calcMode="discrete"`，不再整轨丢弃。Strict 下也输出离散 `d` 轨道。
 - 原 `SVGExport_AnimPolystarPointCountRejected` 迁移为 `SVGExport_AnimPolystarPointCountIsDiscrete`，断言多值与 discrete；能力文档同步重新生成。
 - 验证：`PAGXSVGTest` 296/297（缺基线 1），核心 371/371。
+
+T03 Native TextBox（2026-11-18）：
+- `processVectorScope` 前新增 `HasNonTextBoxGeometry`；TextBox 含 Rectangle/Group/Path 等非 Text 子项时，与 glyph-path 模式一样进入共享 accumulator，保留非 Text geometry、额外 Painter 和 placement；只有纯 Text/TextModifier 的 TextBox 继续走 paragraph writer。
+- 新增 `SVGExport_NativeTextBoxKeepsNonTextGeometry`：Rectangle + Text + Fill 同时输出 `<rect` 与文本。
+- 验证：`PAGXSVGTest` 297/298（缺基线 1），核心 371/371。
+- 剩余：glyph scope/units/Selector 全出口、Native 多 run 段落与非 Text 交错的精确 order。

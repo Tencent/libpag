@@ -5113,6 +5113,24 @@ void SVGWriter::emitGeometryWithFs(SVGBuilder& out, const AccumulatedGeometry& e
   _pendingGeometry = nullptr;
 }
 
+static bool HasNonTextBoxGeometry(const std::vector<Element*>& elements) {
+  for (const auto* element : elements) {
+    if (element == nullptr) {
+      continue;
+    }
+    switch (element->nodeType()) {
+      case NodeType::Text:
+      case NodeType::Fill:
+      case NodeType::Stroke:
+      case NodeType::TextModifier:
+        break;
+      default:
+        return true;
+    }
+  }
+  return false;
+}
+
 // Walk a single scope's element list, growing `accumulator` with new geometry
 // and emitting a copy of every visible geometry whenever a painter is hit.
 // `scopeStart` is the index where the current Group's scope begins — painters
@@ -5194,19 +5212,22 @@ void SVGWriter::processVectorScope(SVGBuilder& out, const std::vector<Element*>&
         if (_animWriter.HasGroupAnimates(animatedBox)) {
           tbPath.push_back({animatedBox, transform});
         }
-        if (_convertTextToPath) {
+        const std::vector<Element*> innerWalked = resolveIfEnabled(tb->elements);
+        // A native TextBox only owns its Text paragraph; non-Text geometry and its painters must
+        // go through the same accumulated vector context as any other Group so paint order, extra
+        // painters and placement are preserved.
+        bool useContext = _convertTextToPath || HasNonTextBoxGeometry(innerWalked);
+        if (useContext) {
           // Container TextBox under glyph-path mode: process as its own scope so
           // child Text is added to the accumulator with the box's transform /
           // alpha, and box-level params surface as their textBox. Resolve
           // path modifiers nested inside the box before walking.
-          const std::vector<Element*> innerWalked = resolveIfEnabled(tb->elements);
           processVectorScope(out, innerWalked, tbMatrix, tbAlpha, tb, accumulator,
                              accumulator.size(), targetPlacement, acceptAnyPlacement, tbPath);
         } else {
           // Native text-box rendering: container TextBox owns its own paragraph
           // shaping and fill/stroke pairing. Don't add its child Text into the
-          // surrounding accumulator. Resolve text modifiers nested inside the box first.
-          const std::vector<Element*> innerWalked = resolveIfEnabled(tb->elements);
+          // surrounding accumulator.
           // The native path emits independent <text>/<tspan> elements with the box transform
           // already baked in, so an animated box needs a wrapper that carries the delta between
           // the animated and static transforms.
