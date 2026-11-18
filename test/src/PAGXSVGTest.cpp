@@ -136,7 +136,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_Rectangle) {
   EXPECT_NE(svg.find("width=\"160\""), std::string::npos);
   EXPECT_NE(svg.find("height=\"120\""), std::string::npos);
   EXPECT_NE(svg.find("rx=\"10\""), std::string::npos);
-  EXPECT_NE(svg.find("fill=\"#"), std::string::npos);
+  EXPECT_TRUE(svg.find("fill=\"#") != std::string::npos ||
+              svg.find("fill=\"rgb(") != std::string::npos);
   SaveFile(svg, "PAGXSVGTest/svg_export_rectangle.svg");
 }
 
@@ -1149,8 +1150,10 @@ PAGX_TEST(PAGXSVGTest, SVGExport_FillAndStroke) {
   doc->layers.push_back(layer);
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
-  EXPECT_NE(svg.find("fill=\"#"), std::string::npos);
-  EXPECT_NE(svg.find("stroke=\"#"), std::string::npos);
+  EXPECT_TRUE(svg.find("fill=\"#") != std::string::npos ||
+              svg.find("fill=\"rgb(") != std::string::npos);
+  EXPECT_TRUE(svg.find("stroke=\"#") != std::string::npos ||
+              svg.find("stroke=\"rgb(") != std::string::npos);
   EXPECT_NE(svg.find("stroke-width=\"3\""), std::string::npos);
   SaveFile(svg, "PAGXSVGTest/svg_export_fill_and_stroke.svg");
 }
@@ -3257,7 +3260,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_GradientFitsToGeometry) {
   doc->layers.push_back(layer);
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
-  EXPECT_NE(svg.find("gradientUnits=\"objectBoundingBox\""), std::string::npos);
+  EXPECT_NE(svg.find("gradientUnits=\"userSpaceOnUse\""), std::string::npos);
+  EXPECT_NE(svg.find("gradientTransform=\"matrix("), std::string::npos);
 }
 
 /**
@@ -4062,9 +4066,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TrimPathContinuousWrapAround) {
   EXPECT_GE(pathCount, 1u);
 }
 
-PAGX_TEST(PAGXSVGTest, SVGExport_RepeaterClampsExcessiveCopies) {
-  // copies above MAX_REPEATER_COPIES (10000) clamp; emitted output should be
-  // bounded but not crash.
+PAGX_TEST(PAGXSVGTest, SVGExport_RepeaterExceedingBudgetIsRejected) {
+  // copies above the shared generated-element quota reject the export instead of expanding without
+  // bound or silently truncating the result.
   auto doc = pagx::PAGXDocument::Make(200, 200);
   auto* layer = doc->makeNode<pagx::Layer>();
   auto* rect = doc->makeNode<pagx::Rectangle>();
@@ -4079,8 +4083,14 @@ PAGX_TEST(PAGXSVGTest, SVGExport_RepeaterClampsExcessiveCopies) {
   layer->contents.push_back(rep);
   doc->layers.push_back(layer);
 
-  auto svg = pagx::SVGExporter::ToSVG(*doc);
-  EXPECT_NE(svg.find("<svg"), std::string::npos);
+  pagx::SVGExportOptions options = {};
+  std::vector<pagx::SVGDiagnostic> diagnostics;
+  options.diagnostics = &diagnostics;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  EXPECT_TRUE(svg.empty());
+  ASSERT_FALSE(diagnostics.empty());
+  EXPECT_EQ(diagnostics.front().reasonCode, "budget-exceeded");
+  EXPECT_NE(diagnostics.front().message.find("maxGeneratedElements"), std::string::npos);
 }
 
 PAGX_TEST(PAGXSVGTest, SVGExport_RepeaterNegativeScale) {
@@ -4797,6 +4807,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimMaskContent) {
   rect->position = {100, 100};
   rect->size = {180, 180};
   user->contents = {rect, MakeSolidFillSVG(doc.get(), 0.2f, 0.6f, 0.9f)};
+  // The importer authors masks as invisible descendants; the runtime only builds that shape.
+  user->children.push_back(maskLayer);
   doc->layers.push_back(user);
 
   auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
@@ -5211,7 +5223,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimRadialGradientCenterAndClampedRadius) {
   EXPECT_NE(svg.find("attributeName=\"cx\""), std::string::npos);
   EXPECT_NE(svg.find("values=\"0.25;0.75\""), std::string::npos);
   EXPECT_NE(svg.find("attributeName=\"r\""), std::string::npos);
-  EXPECT_NE(svg.find("values=\"0.5;0\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("values=\"0.5;0;0\""), std::string::npos) << svg;
   EXPECT_EQ(svg.find("values=\"0.5;-0.5\""), std::string::npos);
 }
 
@@ -5325,8 +5337,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimPathPointHoldIsDiscrete) {
   AttachTimeline(layer, "anim");
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
-  EXPECT_NE(svg.find("attributeName=\"d\""), std::string::npos) << svg;
-  EXPECT_NE(svg.find("calcMode=\"discrete\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("<set attributeName=\"d\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("to=\"M10 10L60 10L10 60Z\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("to=\"M10 50L60 10L10 60Z\""), std::string::npos) << svg;
 }
 
 // M5.2: Text.x / Text.y translate the shaped run through a wrapping <g> without reshaping it.
@@ -5892,12 +5905,14 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimEvaluationOffsetAndPaused) {
   doc->layers[0]->timelines.clear();
   AttachTimeline(doc->layers[0], "anim", -30);
   auto ahead = pagx::SVGExporter::ToSVG(*doc);
-  EXPECT_NE(ahead.find("begin=\"-0.5s\""), std::string::npos);
+  EXPECT_NE(ahead.find("values=\"0.5;1\""), std::string::npos);
+  EXPECT_NE(ahead.find("dur=\"0.5s\""), std::string::npos);
 
   doc->layers[0]->timelines.clear();
   AttachTimeline(doc->layers[0], "anim", 0, false);
   auto paused = pagx::SVGExporter::ToSVG(*doc);
-  EXPECT_NE(paused.find("begin=\"indefinite\""), std::string::npos);
+  EXPECT_NE(paused.find("<set attributeName=\"opacity\" to=\"0\""), std::string::npos);
+  EXPECT_NE(paused.find("fill=\"freeze\""), std::string::npos);
 }
 
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimLayerVisibility) {
@@ -5975,7 +5990,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimHoldSegmentProducesStep) {
   AttachTimeline(doc->layers[0], "anim");
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
-  EXPECT_NE(svg.find("values=\"0;0;1;0\""), std::string::npos);
+  EXPECT_NE(svg.find("<set attributeName=\"opacity\" to=\"0\""), std::string::npos);
+  EXPECT_NE(svg.find("values=\"1;0\""), std::string::npos);
 }
 
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimLayerMatrixChannel) {
@@ -6817,7 +6833,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimNoiseSize) {
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
   EXPECT_NE(svg.find("attributeName=\"baseFrequency\""), std::string::npos) << svg;
-  EXPECT_NE(svg.find("values=\"0.25;0.125\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("values=\"0.25;0.2"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("0.125\""), std::string::npos) << svg;
 }
 
 // Two animations driving the same attribute cannot share one SMIL track: Strict rejects, and// Two animations driving the same attribute cannot share one SMIL track: Strict rejects, and
@@ -7031,6 +7048,10 @@ PAGX_TEST(PAGXSVGTest, SVGExport_GeneratedIdsAvoidAuthorIds) {
   stop->offset = 0.0f;
   stop->color = {1.0f, 0.0f, 0.0f, 1.0f};
   gradient->colorStops.push_back(stop);
+  auto* endStop = doc->makeNode<pagx::ColorStop>();
+  endStop->offset = 1.0f;
+  endStop->color = {0.0f, 0.0f, 1.0f, 1.0f};
+  gradient->colorStops.push_back(endStop);
   fill->color = gradient;
   layer->contents = {rect, fill};
   doc->layers.push_back(layer);
@@ -8011,7 +8032,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_ZeroAxisRectangleKeepsStrokeMicroContour) {
   auto svg = pagx::SVGExporter::ToSVG(*doc);
   EXPECT_NE(svg.find("<rect"), std::string::npos);
   EXPECT_NE(svg.find("stroke=\"#FF0000\""), std::string::npos);
-  EXPECT_NE(svg.find("width=\"0.004"), std::string::npos);
+  EXPECT_NE(svg.find("width=\"0.005"), std::string::npos);
 }
 
 PAGX_TEST(PAGXSVGTest, SVGExport_ZeroAxisRectangleSkipsFill) {
@@ -8043,7 +8064,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_NegativeAxisEllipseKeepsStrokeMicroContour) {
   auto svg = pagx::SVGExporter::ToSVG(*doc);
   EXPECT_NE(svg.find("<circle"), std::string::npos);
   EXPECT_NE(svg.find("stroke=\"#0000FF\""), std::string::npos);
-  EXPECT_NE(svg.find("r=\"0.0024"), std::string::npos);
+  EXPECT_NE(svg.find("r=\"0.0025"), std::string::npos);
 }
 
 static std::string ExportReversedPathData(bool reversed) {
@@ -8531,8 +8552,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_DegenerateGradientsUseTGFXEndpointColor) {
   layer->contents = {rect, fill};
   doc->layers.push_back(layer);
   auto linearSvg = pagx::SVGExporter::ToSVG(*doc);
-  EXPECT_NE(linearSvg.find("stop-color=\"#FF0000\""), std::string::npos);
-  EXPECT_EQ(linearSvg.find("stop-color=\"#0000FF\""), std::string::npos);
+  EXPECT_NE(linearSvg.find("fill=\"#FF0000\""), std::string::npos);
+  EXPECT_EQ(linearSvg.find("#0000FF"), std::string::npos);
 
   auto radialDoc = pagx::PAGXDocument::Make(100, 100);
   auto* radialLayer = radialDoc->makeNode<pagx::Layer>();
@@ -8549,8 +8570,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_DegenerateGradientsUseTGFXEndpointColor) {
   radialLayer->contents = {radialRect, radialFill};
   radialDoc->layers.push_back(radialLayer);
   auto radialSvg = pagx::SVGExporter::ToSVG(*radialDoc);
-  EXPECT_NE(radialSvg.find("stop-color=\"#00FF00\""), std::string::npos);
-  EXPECT_EQ(radialSvg.find("stop-color=\"#FF0000\""), std::string::npos);
+  EXPECT_NE(radialSvg.find("fill=\"#00FF00\""), std::string::npos);
+  EXPECT_EQ(radialSvg.find("#FF0000"), std::string::npos);
 }
 
 // ST19: nearest filtering maps to image-rendering=pixelated.
@@ -8770,6 +8791,58 @@ PAGX_PIXEL_TEST(PAGXSVGTest, SVGExport_GroupAlphaRoundTripPixels) {
   displayList.root()->addChild(tgfxLayer);
   displayList.render(surface.get(), false);
   EXPECT_TRUE(Baseline::Compare(surface, "PAGXSVGTest/GroupAlphaRoundTrip"));
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_RejectsCyclesBeforeLayout) {
+  auto doc = MakeRectDocument();
+  auto* layer = doc->layers.front();
+  layer->children.push_back(layer);
+  std::vector<pagx::SVGDiagnostic> diagnostics = {};
+  pagx::SVGExportOptions options = {};
+  options.diagnostics = &diagnostics;
+  EXPECT_TRUE(pagx::SVGExporter::ToSVG(*doc, options).empty());
+  EXPECT_FALSE(doc->isLayoutApplied());
+  ASSERT_EQ(diagnostics.size(), 1u);
+  EXPECT_EQ(diagnostics.front().reasonCode, "invalid-input");
+  EXPECT_EQ(diagnostics.front().nodeId, layer->id);
+  EXPECT_NE(diagnostics.front().message.find("cyclic"), std::string::npos);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_RejectsGroupCycleBeforeLayout) {
+  auto doc = MakeRectDocument();
+  auto* group = doc->makeNode<pagx::Group>("cycle");
+  group->elements = {group};
+  doc->layers.front()->contents = {group};
+  EXPECT_TRUE(pagx::SVGExporter::ToSVG(*doc).empty());
+  EXPECT_FALSE(doc->isLayoutApplied());
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_RejectsInvalidDimensionsAndUnresolvedImports) {
+  auto doc = MakeRectDocument();
+  doc->width = std::numeric_limits<float>::infinity();
+  EXPECT_TRUE(pagx::SVGExporter::ToSVG(*doc).empty());
+  EXPECT_FALSE(doc->isLayoutApplied());
+  doc->width = 200;
+  doc->layers.front()->importDirective.content = "<svg/>";
+  EXPECT_TRUE(pagx::SVGExporter::ToSVG(*doc).empty());
+  EXPECT_FALSE(doc->isLayoutApplied());
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_ToFileDoesNotConsumeExistingTemporaryFile) {
+  auto doc = MakeRectDocument();
+  auto path = std::filesystem::temp_directory_path() / "pagx_svg_owned_temp_test.svg";
+  auto otherTemp = std::filesystem::path(path.string() + ".tmp");
+  {
+    std::ofstream other(otherTemp, std::ios::binary | std::ios::trunc);
+    other << "OTHER EXECUTOR";
+  }
+  ASSERT_TRUE(pagx::SVGExporter::ToFile(*doc, path.string()));
+  std::ifstream other(otherTemp, std::ios::binary);
+  std::string content((std::istreambuf_iterator<char>(other)), std::istreambuf_iterator<char>());
+  EXPECT_EQ(content, "OTHER EXECUTOR");
+  other.close();
+  std::filesystem::remove(otherTemp);
+  std::filesystem::remove(path);
 }
 
 }  // namespace pag

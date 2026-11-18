@@ -53,16 +53,19 @@ static double SampleDerivative(double p1, double p2, double t) {
 static double SolveCurveX(double p1x, double p2x, double input) {
   constexpr int NEWTON_ITERATIONS = 8;
   constexpr int MAX_BISECTION_ITERATIONS = 60;
-  constexpr double EPSILON = 1.0e-7;
+  // Near a stationary x the curve barely moves, so a coarse value tolerance would accept a
+  // parameter far from the true inverse. Resolve x far below float precision instead.
+  constexpr double VALUE_EPSILON = 1.0e-12;
+  constexpr double DERIVATIVE_EPSILON = 1.0e-7;
 
   double t = input;
   for (int i = 0; i < NEWTON_ITERATIONS; ++i) {
     double currentX = SampleCurve(p1x, p2x, t) - input;
-    if (std::fabs(currentX) < EPSILON) {
+    if (std::fabs(currentX) < VALUE_EPSILON) {
       return t;
     }
     double derivative = SampleDerivative(p1x, p2x, t);
-    if (std::fabs(derivative) < EPSILON) {
+    if (std::fabs(derivative) < DERIVATIVE_EPSILON) {
       break;
     }
     t -= currentX / derivative;
@@ -77,7 +80,7 @@ static double SolveCurveX(double p1x, double p2x, double input) {
   t = input;
   for (int i = 0; i < MAX_BISECTION_ITERATIONS && low < high; ++i) {
     double currentX = SampleCurve(p1x, p2x, t);
-    if (std::fabs(currentX - input) < EPSILON) {
+    if (std::fabs(currentX - input) < VALUE_EPSILON) {
       return t;
     }
     if (input > currentX) {

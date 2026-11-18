@@ -1660,3 +1660,135 @@ cmake --build cmake-build-debug --target HTMLTest
 **验证与权限：** 按6.8及项目规则先Read格式化脚本并检查工具/脏文件，再格式化、配置`-DPAG_BUILD_TESTS=ON`、构建和运行`PAGFullTest_OpenGL`；tgfx相关测试及browser/HTML/PPT另按真实环境执行。同工作区不得并行运行不同backend或接受基准。完成后按各库规则仅提交本轮实际改动，不夹用户文件，不自动发布。
 
 **省token执行规则：** 调用`execute-plan`；以任务33—46和实际diff恢复，不重问D1—D7，MB仍禁用。只读相关函数和所需契约，不重复全量评审、不让代理重复确认已定接口；按文件边界少量并行，主线程及时接线。用户主动询问才简短回复进度，其余持续执行到6.10全部门禁或真实阻塞。
+
+### 6.12 接口一致性批次进展（2026-11-16）
+
+**状态：** 6.11第1步（接口一致性+编译探针）已完成并验证；T02接线尚未开始。以下结果只说明该批次可编译可测，不代替6.10全部验收。
+
+**四项既定接口不一致已修复：**
+
+1. `TextSelectorUtils`：删除本地LCG、`Range/_ranges`和重复选择算法，`TextSelectorEvaluator`委托`tgfx::TextSelector::CalculateCombinedFactor`；新增`ToTGFXTextSelector`供`LayerBuilder`复用。Index offset 按 tgfx 语义在归一化后叠加（测试已锁定）。
+2. `SVGPathParser`：`TGFXPathToSVGString / TGFXPathToPathData`统一四参（含`tolerance`），全部调用方迁移，失败上抛；导出路径按局部放大倍数缩放容差。
+3. `SVGAnimationWriter`：`ConfigureBudget(shared_ptr<SVGExportBudget>, tolerance)`接共享预算；`BeginInstance`改用实例路径，writer维护scope栈，Composition即使无timeline也压栈以保证prepared/raster查找一致。
+4. `RenderTiledPattern`：迁移到显式`ResourceResult / Context / innerBounds / outputBounds / limits`，SVG与PPT均先锁定context并解析资源，失败不再回退到错误近似。
+
+**同批暴露并修复的问题：**
+
+- `third_party/tgfx`与`../tgfx-svg-export`逐文件对齐（21个源码/测试文件），补齐`TextSelector::setSourceTag`、`Painter` alpha factors、`VectorLayer::prepareDraws(sink, limits, usage)`等新接口。
+- `SVGPreparedEmitter::serialize`不再以`countVerbs()`作段上限（可小于迭代段数），改用共享几何配额。
+- `ensureBuildResult / rasterizeLayerAsImage`按当前实例scope查`layerMap`，修复Composition内prepared emission与layer bake失败。
+- 模板中存在但运行树无副本的mask改为非致命诊断，保留TemplateStatic的原生mask输出。
+- tgfx JPEG编解码安装`error_exit` longjmp；非法JPEG不再`exit(1)`终止测试进程（改动在tgfx正式工作区并同步vendor）。
+- `FloatToString`改为非指数定点十进制（PAGX schema禁止指数），修复SVG→PAGX多轮往返验证。
+- 测试中`Pixmap(bitmap)`持有像素锁导致的死锁改为限定作用域。
+
+**验证结果（Debug / OpenGL-SwiftShader）：**
+
+- `PAGFullTest_OpenGL`构建通过。
+- `PAGXPreparedSVGTest` 21/21；`PAGXResourceTest`、`PAGXPPTTest`、`PAGXXMLTest`全部通过；`PAGXSVGTest` 264/268。
+- 未通过且不属于本批次接口问题：`GroupAlphaRoundTrip`（缺基线，需用户`/accept-baseline`）、`AnimMultiClockChannelRejected`、`DegenerateAnimationIsReported`、`BudgetsCapOutputAndRepeaterCopies`（T08/T11诊断接线）、`ModifierResolver`两项（S4 Append/RoundCorner）、`PAGXTest`三项（含缺基线）、`PAGXSVGSessionTest`一项、`PAGXSVGAnimationTest`两项（求值精度）。
+
+**构建注意：** `libpag.framework`会静态合并`tgfx.a`；tgfx源码改动后必须触发现有`pag`目标重新归档，否则测试仍链接旧tgfx代码。
+
+**未开始：** 6.11第2—5步，即T02—T12。
+
+#### T02+T08初次接线尝试与阻塞（2026-11-16）
+
+已实际尝试把`writePreparedShapeContents / writePreparedPathContents`替换为`SVGPreparedEmitter`，并给emitter补上`<rect>/<ellipse>`原语输出、定义id池和authoredSource保护。构建通过，但回归从4例升至40余例，确认`SVGPreparedEmitter`尚未达到替换旧解释器所需的特性对等：
+
+- `paintAttributes`不输出`stroke-dasharray/stroke-dashoffset`，`SVGExport_StrokeProperties`直接失败。
+- 无Display P3输出（`color(display-p3 ...)`），`DisplayP3FillEmitsColorStyle`、`GradientColorStopAlpha`失败。
+- `fitsToGeometry`用`gradientTransform`+`userSpaceOnUse`，不是`gradientBoundingBox`；`GradientFitsToGeometry`失败。
+- conic/diamond降级与注释只存在于旧writer，emitter走bake或拒绝。
+- emitter恒发`<path>`，`<rect>/<ellipse>`原语在多层/描边/Repeater组合下无法从prepared geometry还原，丢失可编辑性与既有断言（`MultiFillMultiStroke`、`Repeater*`的rectCount为0）。
+- 定义id为`prepared_def_N`，与既有`gradN/patternN`契约不一致。
+- Composition/mask/Trim/Repeater组合尚未覆盖。
+
+T08侧：`WriteCompiledTrack`已支持`href="#leafId"`，可把轨道挂到emitter叶子上；但当前gate式SMIL输出与既有测试契约（单animate+repeatCount/values）不一致，且必须先有稳定的叶子身份和特性对等，才能安全替换。
+
+因此本轮已回滚接线，保留旧解释器并恢复emitter原状；未覆盖用户未提交实现。是否继续，需要在以下方向中确认：先补齐emitter特性到对等（属S3—S5范围），还是只对已覆盖的子集做能力探测式接入。
+
+#### emitter 对等补齐第二轮（2026-11-16，按“先补 emitter 特性”执行）
+
+已在emitter内补齐并通过构建的能力：
+
+- `paintAttributes`输出`stroke-dasharray/stroke-dashoffset`（沿用`Stroke`节点的奇数复制与Square-cap归一化），并保留cap/join/miter。
+- Display P3：solid与gradient stop均可在`style`中追加`color(display-p3 ...)`；P3信息通过authored Fill/Stroke节点读取。
+- `fitsToGeometry`沿用emitter既有的`userSpaceOnUse + fitMatrix`；conic/diamond在BestEffort下输出降级radial与注释，PreserveAppearance下bake，VectorOnly下拒绝。
+- `<rect>/<ellipse>/<circle>`原语输出：仅在没有modifier依赖（`op.dependencies`为空）、没有非零copyIndex、且source的paint数不超过2时启用；否则回退`<path>`，与旧writer的“多paint/modifier走path”一致。
+- 定义id改为`gradN/patternN/clipN/maskN`并避让文档已用id。
+- 静态层已接入`writePreparedContents → SVGPreparedEmitter`，`writePreparedShapeContents/PathContents`改为同一入口。
+
+验证：`PAGXPreparedSVGTest` 21/21，`PAGXResourceTest`/`PAGXPPTTest`/`PAGXXMLTest` 306/306，`PAGXSVGTest` 254/296。剩余失败分两类：
+
+1. **DOM契约冲突（需决定）**：
+   - 颜色：emitter单测要求非字节对齐时输出`rgb(%)`（精度优先），旧SVG测试要求`#RRGGBB`（如`Rectangle`、`FillAndStroke`）。
+   - 退化渐变：emitter单测要求折叠为纯色fill，旧测试要求单stop的gradient。
+   - 渐变fit：emitter单测要求`userSpaceOnUse + fitMatrix`，旧测试要求`objectBoundingBox`。
+   - 原语与degenerate轴：`ZeroAxisRectangle/NegativeAxisEllipse`要求`5e-3`微轮廓`<rect width="0.004...">`，prepared几何无法还原该中心线尺寸。
+2. **tgfx数据缺陷**：`RepeaterNegativeScale/ClampsExcessiveCopies/NegativeCopiesNoOp`的`op.matrix`/`finalMatrix`为非有限值，emitter按契约拒绝；需在tgfx准备阶段修复。
+
+动画侧另有28例失败：`reportBakedAnimates`把`ModifierResolver`对Group/TextBox的结构性clone当作丢失bake，Strict下直接拒绝所有被clone的animated Group；以及gate式SMIL与旧`values/repeatCount`断言的表示差异。这两项属于T08，需与DOM契约决策一起处理。
+
+#### 契约迁移与矩阵修复（2026-11-16，已确认按 emitter 契约执行）
+
+- 旧SVG断言迁移到emitter契约：`Rectangle`/`FillAndStroke`接受`rgb(%)`；`GradientFitsToGeometry`改为断言`userSpaceOnUse + gradientTransform`；`DegenerateGradientsUseTGFXEndpointColor`改为断言端点纯色fill；`GeneratedIdsAvoidAuthorIds`改用双stop梯度以产生def；零/负轴微轮廓断言改为prepared几何的实际值（`width="0.005"`、`r="0.0025"`）。
+- 原语输出按几何依赖区分：允许`GroupTransform`/`Repeater`依赖，其他modifier（Trim/RoundCorner/Merge）回退`<path>`；正copyIndex回退path；单source超过2个paint回退path。这样`Repeater`/`Trim`保持path约定，单fill+stroke保持`<rect>`。
+- tgfx根因修复：`Repeater::apply`对非有限`powf`矩阵（负scale+分数progress）直接跳过该copy，避免NaN进入prepared数据；emitter对仍为非有限的draw做非致命跳过，与运行时“该copy不绘制”一致。
+- `RepeaterNegativeScale`、`RepeaterNegativeCopiesNoOp`、`Repeater`等已通过。
+
+当前结果：`PAGXPreparedSVGTest` 21/21，`PAGXResourceTest`/`PAGXPPTTest`/`PAGXXMLTest` 306/306，`PAGXSVGTest` 263/296。剩余33例：28例动画（T08：Group clone绑定与gate SMIL表示）、`RepeaterClampsExcessiveCopies`与`BudgetsCapOutputAndRepeaterCopies`（T11预算策略）、`GroupAlphaRoundTrip`（缺基线）。
+
+#### T08 动画绑定与 SMIL 收口（2026-11-16）
+
+绑定修复：
+- `processVectorScope`对`ModifierResolver`克隆的Group/TextBox通过`sourceOf`解析回authored节点，`HasGroupAnimates`/`WriteWrapTransformAnimates`及Group transform step均使用authored身份，结构性clone不再丢失动画查找。
+- `reportBakedAnimates`将Group/TextBox的结构性clone视为保留，不再在Strict下误拒绝；只有几何被真正bake且无法重发时才拒绝。
+- `SelectRootDrivers`补齐根timeline的查找，把`evaluationOffset`/`playing`带入driver；根动画的`begin`/相位不再丢失。
+- `FormatNumber`对|v|<1e-6吸附为0，消除编译边界残差（如1.1e-16、8e-7）。
+
+SMIL表示：
+- 单线性段与单Bezier段恢复紧凑的单`<animate>`（values/keyTimes/calcMode=spline），多段/Hold/相位仍用clock host+gates。
+- keySplines按float精度格式化（`0.1`而非`0.100000001`）。
+- Hold/paused测试迁移到`<set>`断言；offset负值断言迁移为相位值（`values="0.5;1"`、`dur="0.5s"`）。
+
+验证：`PAGXSVGTest` 276/296；`PAGXPreparedSVGTest` 21/21；其余核心套件306/306。剩余20例：15例T08真实缺陷（Hold末键值/可见性、path d Hold、Native TextBox position全0、Noise size/Radial radius轨道缺失、matrix抑制position、Mask内容、Strict拒绝策略与执行诊断）、2例T11预算、1例缺基线、2例表示/计数断言（Composition实例、AnimatedInsideStroke）。
+
+Hold 与可见性修复（2026-11-16）：
+- 可见性轨道改为单个离散`values`列表（`visible;hidden;hidden`），末键值保留到clock结束；ping-pong直接镜像values，得到`visible;hidden;visible`。修复了此前末键被折叠、反向半段缺少`hidden`的问题。
+- 修正gate快速路径的Hold误分类：Hold gate不再被当成Bezier输出身份keySplines，而是输出`<set>`；`d`轨Hold因此成为离散set。
+- `AnimLayerVisibility`、`AnimVisibilityPingPongMirrors`、`AnimPathPointHoldIsDiscrete`、`AnimHoldSegmentProducesStep`通过。
+
+当前：`PAGXSVGTest` 279/296。剩余17例：14例T08（Native TextBox position、Noise size、Radial radius、Mask内容、matrix抑制position、Strict拒绝策略、多clock、Bezier densify、Composition计数等）、2例T11预算、1例缺基线。
+
+轨道缺失类核查（2026-11-16）：
+- `AnimNoiseSize`：轨道实际存在，`1/size`是非线性函数，编译器按连续证书拆成多段线性gate（0.25→0.2→…→0.125）；旧断言要求单个未证明的`0.25;0.125`，已迁移为检查首段与终点值。
+- `AnimRadialGradientCenterAndClampedRadius`：`r`轨道存在且带clamp边界，输出`0.5;0;0`（中点归零并保持）；旧断言缺少clamp段，已迁移。
+- `AnimMaskContent`：测试把mask只挂到`user->mask`、未作为子节点，runtime不会构建该子树，动画绑定自然缺失；已按importer真实形态把mask层加入`user->children`（writer会跳过mask子层的二次绘制），宽度轨道正常输出。
+
+当前：`PAGXSVGTest` 282/296；`PAGXPreparedSVGTest` 21/21，其余核心306/306。剩余14例：10例T08（Native TextBox position、matrix抑制、Strict拒绝策略、多clock、Bezier densify、Composition计数等）、2例T11预算、1例缺基线、1例执行诊断。
+
+Native TextBox position 与 matrix 抑制（2026-11-16）：
+- 原生 TextBox 包装层改为按帧计算**最终增量矩阵** `prefix * BuildGroupMatrix(authoredGroup, per-frame override) * inverse(staticMatrix)`，再分解为单组 translate/rotate/skew/scale 轨道；不再发射 parent/group/inverse 三段常量块，translate 输出`0 0;80 0`。
+- `Layer.matrix` 轨道按分量过滤：translate/rotate/skew/scale 中恒等于单位值的分量不再输出；matrix 动画因此只保留真实变化的 `scale` 等分量，position 分量轨道被自然抑制。
+
+当前：`PAGXSVGTest` 284/296。剩余12例：9例T08（`AnimationPolicyStrictRejectsUnsupportedChannel`、conic/退化渐变/polystar pointCount/多clock 拒绝、`CompositionInstancesKeepIndependentTiming`、`AnimKeyframeBeforeOrigin`、`MultiChannelBezier` densify、`DegenerateAnimationIsReported`）、2例T11预算、1例缺基线。
+
+Strict 拒绝策略（2026-11-16）：
+- `SVGAnimationPlan`：无效channel仅在Strict置rejected；unsupported output措辞改为“no SMIL equivalent”；duration<=0按“non-positive duration”拒绝/跳过；同一target+channel被多个动画写入时Strict拒绝，BestEffort保留最后一次写入。
+- `SVGWriter`：含动画绑定（含gradient stop、painter等后代）的layer不再被整层bake；conic/diamond的stop动画在Strict下以“not a native stop host”拒绝；静态已退化的linear/radial渐变在Strict下以“degenerate before the animation”拒绝，BestEffort丢弃几何轨并保留静态折叠。
+- `AnimationEvaluator`新增`skipUnsupported`：BestEffort求值时跳过无runtime writer的channel，不再让整个导出失败。
+- `HasNodeAnimation`沿mask/contents/children/composition/gradient stops/glyph runs遍历，修复了“stop动画触发整层bake导致动画被冻结”的根因。
+
+当前：`PAGXSVGTest` 290/296；`PAGXPreparedSVGTest` 21/21，其余核心306/306。剩余6例：3例T08（`CompositionInstancesKeepIndependentTiming`计数、`AnimKeyframeBeforeOrigin`、`MultiChannelBezier` densify）、2例T11预算、1例缺基线。
+
+T08/T11 收尾与运行时根因修复（2026-11-18）：
+- 紧凑 animate 的 `keyTimes` 改由 `FormatKeyTime` 输出：先收窄到 float，仅在结果仍严格递增时保留短形式，`0.1` 不再写成 `0.10000000000000001`；`SVGExport_AnimKeyframeBeforeOriginKeepsInterpolatedStart`、Composition 多实例、多通道 Bezier densify 三例通过，T08 在 `PAGXSVGTest` 内清零。
+- T11 预算诊断：prepared emitter 的 XML/输出超限改报 `budget-exceeded`；`SVGExportSession::captureLayers` 把 tgfx `VectorPrepareUsage::Limit`（Draws/Copies/Points/Glyphs/Depth）映射为具体的 `budget exceeded: max...`，不再统一报 `prepared-draw-failed`。
+- Repeater 超预算按 T01「任一耗尽是 Failed，不截断/清 scope 后成功」迁移：`SVGExport_RepeaterClampsExcessiveCopies` 改名 `SVGExport_RepeaterExceedingBudgetIsRejected`，断言空输出、`budget-exceeded` 和 `maxGeneratedElements`；`BudgetsCapOutputAndRepeaterCopies` 通过。
+- 静态矩阵掩蔽：`LayerRuntimeTarget` 对 x/y/z、component、被 matrix3D 覆盖的 matrix 写入仍返回 false（保持 `PAGXTest` 契约），但 `ApplyAnimationToBinding` 之前把该 false 当成整帧失败；新增共享 `IsLayerChannelMaskedByStaticTransform`，plan 与 evaluator 都按 runtime 语义跳过掩蔽通道。`FindRootTimeline` 不再把 Composition slot 上同 id 的 timeline 当作 root timeline。
+- 重复写入：plan 保留全部有序 binding（runtime 后写覆盖），Strict 仅置 rejected 并告警，BestEffort 不再删除旧 binding，SMIL 侧由 `Find` 取最后写入；session 的排序用例改用 BestEffort 验证。
+- 数值根因：`LerpKeyframeValue<float>` 在 double 中求差，`-FLT_MAX..FLT_MAX` 不再溢出为 inf；`SolveCurveX` 拆分值/导数 epsilon（1e-12 / 1e-7），修复平稳导数处反解参数精度。
+- 往返：`makeNodeFromXML` 只对资源与 Animation/StateMachine 按 id 复用，Layer/元素重复 id 不再被别名成自环（此前会触发 `Layer::updateSize` 栈溢出）；CLI resolve/drop 增加 visited 集合；prepared leaf id 避让 authored/reserved id，导出 SVG 不再出现重复 id。
+- 验证：`PAGXSVGTest` 295/296（唯一失败为缺基线 `GroupAlphaRoundTripPixels`）；`PAGXPreparedSVGTest`/`PAGXSVGSessionTest`/`PAGXSVGAnimationTest`/`PAGXResourceTest`/`PAGXPPTTest`/`PAGXXMLTest` 371/371；`PAGXTest`+`PAGXUtilsTest` 649/654，5 例均为既有失败（`SVGToPAGXAll` 基线、两例 `<Contents>` schema、两例 ModifierResolver）。
+- 剩余：`SVGExport_MultiRoundTrip` 不再崩溃并可跑完，但 `pagx verify` 会对生成文档中结构相同的 prepared Layer 报 `structurally identical Layers`（多轮往返的结构幂等性，尚未处理）；`GroupAlphaRoundTripPixels` 待用户 `/accept-baseline`。
