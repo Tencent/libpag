@@ -1582,23 +1582,23 @@ cmake --build cmake-build-debug --target HTMLTest
 
 每项T状态在后续执行时直接更新下表，不再新增R阶段或把已完成日记继续长篇追加。状态词必须准确，有实际函数/测试/结果入口。
 
-| 执行项 | 覆盖原方案 | 启动时状态 / 不可跳过的余项 |
+| 执行项 | 覆盖原方案 | 当前状态 / 不可跳过的余项（更新 2026-11-18） |
 |---|---|---|
-| T00 | tgfx交付、ST44、M5.3 | ImplementedUnverified：tgfx 在独立 worktree `../tgfx-svg-export` 的 `feature/lifengdy_svg_export` 上本地提交（`a9672fcd3`、`75efe5d75`、`04fcb7476`），同步 vendor 验证编译；按已确认的本地优先流程，整案本地验收后再推送、回填 DEPS 并处理 PR CI，DEPS 与正式发布仍 Pending |
-| T01 | S0/S6、ST32/37/41/43/46、F13 | ImplementedUnverified：旧三字段与 optional 映射已删除，policy/textMode 默认值与预算/诊断结构已落地；typed schema、全会话计数与其余预算站点 Pending |
-| T02 | S1/S4、ST1/5/8/12/16/21/23/24/33/34/35/45、F5/F9 | ImplementedUnverified：tgfx prepared 出口、`sourceTag`/`painterTag` 身份链、静态/导出构建会话缓存已完成；SVG 静态 shape/group/modifier 已从 prepared draws 发射（SVG 281/282，唯一失败为既有基线）；逐实例 actors、文字/动效消费、背景消费 Pending |
-| T03 | S3、ST9/10/18/20/22/28/29/30/31/36/44 | Pending：最终glyphscope/units/Selector/Native全出口，ST28已有正修复保留 |
+| T00 | tgfx交付、ST44、M5.3 | ImplementedUnverified：tgfx 在独立 worktree `../tgfx-svg-export` 的 `feature/lifengdy_svg_export` 上本地提交（`a9672fcd3`、`75efe5d75`、`04fcb7476`）并逐文件同步 vendor；本轮新增 `VectorPrepareUsage::Limit`（Draws/GeometryPoints/Glyphs/Copies/Depth）供导出侧归因预算。本地编译与 SVG/PAGX 单测通过；推送、回填 DEPS 与 PR CI 仍 Pending |
+| T01 | S0/S6、ST32/37/41/43/46、F13 | ImplementedUnverified：旧三字段与 optional 映射已删除，policy/textMode 默认值与预算/诊断结构已落地；本轮把 prepared XML/输出超限与 tgfx prepare 额度耗尽统一归因为 `budget-exceeded`，并携带具体 `maxGeneratedElements/maxGeometryPoints/maxGlyphs/maxReferenceDepth`。typed schema 的作者/运行时区分、descriptor、samples/instances/encoded 等剩余预算站点与逐站点诊断 Pending |
+| T02 | S1/S4、ST1/5/8/12/16/21/23/24/33/34/35/45、F5/F9 | ImplementedUnverified：tgfx prepared 出口、`sourceTag`/`painterTag` 身份链、静态/导出构建会话缓存已完成；会话 scope 栈、prepared 叶子发射与 leaf id 避让 authored/reserved id 已接线，静态 shape/group/modifier、mask 内 prepared 内容均从实际 draws 发射。文字 prepared 出口、全部背景消费与逐实例 actors 余项 Pending |
+| T03 | S3、ST9/10/18/20/22/28/29/30/31/36/44 | Pending：最终 glyph scope/units/Selector/Native 全出口未完成；既有 ST28 修复保留 |
 | T04 | S4、ST11/12/16/23/24/27/42/45 | ImplementedUnverified：Rectangle/Ellipse 的 fill + 内外描边对静态和动画层都已拆分，几何轨道按各自 stroke 参数重算；adaptive dash 已烘焙进 path。glyph 描边、Merge/Repeater 余项 Pending |
 | T05 | S1/S2、ST2/3/4/5/6/7/17/38/39/40 | ImplementedUnverified：stroke-only Contour mask、mask 根 alpha/filter/blend/composition、隐藏 Mask 根均已处理；excludeChildEffects 通过层 bake、Glass/BackgroundBlur 通过整景 bake 实现闭合作用域替换，新增回归。effect 有序输入/3D 仍 Pending |
-| T06 | S5、ST13/14/15/19/25/26/36/37/42 | Pending：实资源/sampling/fit/空间色彩完整性 |
-| T07 | M1/M2/M4.0、F1/2/3/4/13/14/16/17 | ImplementedUnverified：Default/Named/All 根选择按声明序、未选 SM 不全局拒绝、逐 Composition 实例 timeline offset/pause 覆盖、Layer channel priority 已落地并有回归。oracle/resource fanout/mix 仍 Pending |
-| T08 | M2/M3、F6/7/8/14/15/18 | Pending：精确操作链/事件、连续证书/global sample budget |
-| T09 | M4/M5.4、F8/10/11/17 | Pending：所有consumer颜色/effect/full bounds及dynamic closure |
-| T10 | M5.0—M5.4、F10/11/13/17/18 | Pending：全部最终d/shaping/Modifier/Selector/有限结构正例 |
-| T11 | S6/M6、ST32/41/43/46、F12/17/18 | Pending：实现与descriptor/文档/真实输出和文件一致性 |
-| T12 | 全部ST1—ST46、F1—F18、C/A/TP全集 | Pending：统一实际运行验证；没有新通过结果 |
+| T06 | S5、ST13/14/15/19/25/26/36/37/42 | Pending（部分落地）：Image 五态 ResourceResult、runtimeImage data URI、tiled pattern 采样与 fit 已有实现；真实四格式×16 tile×4 fit、mipmap、空间色彩与完整资源预算未完成 |
+| T07 | M1/M2/M4.0、F1/2/3/4/13/14/16/17 | ImplementedUnverified：Default/Named/All 根选择按声明序、未选 SM 不全局拒绝、逐 Composition 实例 timeline offset/pause 覆盖、Layer channel priority 已落地并有回归；本轮修复 root timeline 误取 Composition slot 同 id timeline 的偏移污染。oracle/resource fanout/mix 仍 Pending |
+| T08 | M2/M3、F6/7/8/14/15/18 | ImplementedUnverified：actual driver 绑定、gate/紧凑 animate、可见性离散轨、Hold、Strict/BestEffort、masked channel 跳过与 `keyTimes` 精度已完成；`PAGXSVGTest` 的 T08 用例全绿，`PAGXSVGAnimationTest` 通过。连续误差证书、事件时钟、global sample budget、完整 StateMachine/effect 操作链 Pending |
+| T09 | M4/M5.4、F8/10/11/17 | Pending（部分落地）：TextModifier base/overlay paint、P3 转换与部分 paint 分支已有；所有 consumer 的颜色/effect/full bounds 与动态 closure 未完成 |
+| T10 | M5.0—M5.4、F10/11/13/17/18 | Pending（部分落地）：固定拓扑 Polystar/Trim/RoundCorner、8 段 Bezier 采样与部分 geometry 轨道已有；全部最终 d/shaping/Modifier/Selector/有限结构正例未完成 |
+| T11 | S6/M6、ST32/41/43/46、F12/17/18 | ImplementedUnverified：共享会话预算、prepared/预算诊断、Repeater 超预算确定拒绝与 `maxOutputBytes` 拒绝已贯通；descriptor 同时服务 Plan/ledger/生成文档、CLI 与 JS 协议字段统一、文件事务一致性仍 Pending |
+| T12 | 全部ST1—ST46、F1—F18、C/A/TP全集 | Pending（局部证据）：`PAGXSVGTest` 295/296（唯一失败为缺基线）、核心 SVG 371/371、`PAGXTest`+`PAGXUtilsTest` 649/654（5 例既有失败）；`SVGExport_MultiRoundTrip` 已不再崩溃但 verify 的生成文档结构 lint 未过。browser/HTML/PPT 矩阵、ST/F/C/A/TP 全集、同版本依赖复现未执行 |
 
-每项Pending包含已有代码需保留的部分；不能机械删除重写，也不能把Pending理解为所有函数从零开始。启动时代码变化使状态表过时，核实对应diff后更新，但只在Verified证据足够时完成。
+每项 Pending 包含已有代码需保留的部分；不能机械删除重写，也不能把 Pending 理解为所有函数从零开始。本表只记录当前可复现证据，未达到 T12 统一实测前不把任何项标为 Verified。
 
 **原组合编号到续作批次的完整映射（每项都需T12统一实测）：**
 
