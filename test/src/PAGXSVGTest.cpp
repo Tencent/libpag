@@ -1703,6 +1703,33 @@ PAGX_TEST(PAGXSVGTest, SVGExport_ImagePatternRepeat) {
   SaveFile(svg, "PAGXSVGTest/svg_export_imagepattern_repeat.svg");
 }
 
+// Each consumer must charge its embedded image bytes against the shared encoded-byte quota.
+PAGX_TEST(PAGXSVGTest, SVGExport_ImagePatternEncodedBudgetRejects) {
+  auto doc = pagx::PAGXDocument::Make(400, 300);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {50, 50};
+  rect->size = {200, 150};
+  auto* image = MakeTestPNGImage(doc.get());
+  auto* pattern = doc->makeNode<pagx::ImagePattern>();
+  pattern->image = image;
+  pattern->tileModeX = pagx::TileMode::Repeat;
+  pattern->tileModeY = pagx::TileMode::Repeat;
+  auto* fill = doc->makeNode<pagx::Fill>();
+  fill->color = pattern;
+  layer->contents = {rect, fill};
+  doc->layers.push_back(layer);
+
+  pagx::SVGExportOptions options = {};
+  options.budget.maxEncodedBytes = 8;
+  std::vector<pagx::SVGDiagnostic> diagnostics;
+  options.diagnostics = &diagnostics;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  EXPECT_TRUE(svg.empty());
+  ASSERT_FALSE(diagnostics.empty());
+  EXPECT_EQ(diagnostics.front().reasonCode, "budget-exceeded");
+}
+
 /**
  * Test SVG export of ImagePattern with Mirror tile mode (requires baking).
  */

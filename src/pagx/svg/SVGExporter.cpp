@@ -354,7 +354,12 @@ static std::string QuoteFontFamilyIfNeeded(const std::string& family) {
 // instead of being passed off as a PNG. `recognized` (when non-null) reports whether the payload
 // sits inside the set SVG consumers are required to decode (PNG/JPEG/WebP/GIF), so callers can
 // surface the degradation to the caller-supplied diagnostics channel.
-static std::string EncodeImageDataURI(const uint8_t* bytes, size_t size, bool* recognized) {
+static std::string EncodeImageDataURI(const uint8_t* bytes, size_t size,
+                                      SVGExportBudget* budget = nullptr,
+                                      bool* recognized = nullptr) {
+  if (budget != nullptr && !budget->consume(SVGBudgetKind::EncodedBytes, size)) {
+    return {};
+  }
   const char* mime = DetectImageMime(bytes, size);
   if (recognized != nullptr) {
     *recognized = IsSupportedImageMime(mime);
@@ -373,7 +378,8 @@ static std::string EncodeImageDataURI(const uint8_t* bytes, size_t size, bool* r
 // host-local path that would leak filesystem layout and never resolve elsewhere. The
 // optional `mimeRecognized` outparam is set to false when the encoded bytes fall outside the
 // PNG/JPEG/WebP/GIF set so the caller can record a warning.
-static std::string GetImageHref(const Image* image, bool* mimeRecognized = nullptr) {
+static std::string GetImageHref(const Image* image, SVGExportBudget* budget = nullptr,
+                                bool* mimeRecognized = nullptr) {
   // A host-supplied runtime image takes priority over the template resource, matching the
   // ImagePattern consumer chain. SVG can only use it when the PAGImage retains a data URI or a
   // readable file path; texture-only images fall through to the template bytes.
@@ -381,22 +387,25 @@ static std::string GetImageHref(const Image* image, bool* mimeRecognized = nullp
   if (runtimeImage != nullptr) {
     const auto& source = runtimeImage->source();
     if (source.rfind("data:", 0) == 0) {
+      if (budget != nullptr && !budget->consume(SVGBudgetKind::EncodedBytes, source.size())) {
+        return {};
+      }
       return source;
     }
     if (!source.empty()) {
       auto data = tgfx::Data::MakeFromFile(source);
       if (data != nullptr && data->size() > 0) {
-        return EncodeImageDataURI(data->bytes(), data->size(), mimeRecognized);
+        return EncodeImageDataURI(data->bytes(), data->size(), budget, mimeRecognized);
       }
     }
   }
   if (image->data) {
-    return EncodeImageDataURI(image->data->bytes(), image->data->size(), mimeRecognized);
+    return EncodeImageDataURI(image->data->bytes(), image->data->size(), budget, mimeRecognized);
   }
   if (!image->filePath.empty()) {
     auto data = GetImageData(image);
     if (data && data->size() > 0) {
-      return EncodeImageDataURI(data->bytes(), data->size(), mimeRecognized);
+      return EncodeImageDataURI(data->bytes(), data->size(), budget, mimeRecognized);
     }
   }
   return {};
@@ -1413,8 +1422,13 @@ std::string SVGWriter::writeImagePatternDef(const ImagePattern* pattern, const R
   }
   const char* imageRendering = pattern->filterMode == FilterMode::Nearest ? "pixelated" : nullptr;
   bool mimeRecognized = true;
-  std::string href = GetImageHref(pattern->image, &mimeRecognized);
+  std::string href = GetImageHref(pattern->image, _context->budget.get(), &mimeRecognized);
   if (href.empty()) {
+    if (_context->budget != nullptr && _context->budget->failed()) {
+      addWarning("ImagePattern dropped: the encoded byte budget was exhausted.", "budget-exceeded",
+                 SVGDiagnosticAction::Rejected);
+      return {};
+    }
     addWarning(
         "ImagePattern dropped: image bytes unavailable (no inline data and on-disk read "
         "from filePath '" +
@@ -1469,6 +1483,12 @@ std::string SVGWriter::writeImagePatternDef(const ImagePattern* pattern, const R
     if (tiled.state == ResourceState::Ready && tiled.encodedData != nullptr &&
         tiled.encodedData->size() > 0) {
       // Successfully baked the pattern to PNG - embed as data URI
+      if (_context->budget != nullptr &&
+          !_context->budget->consume(SVGBudgetKind::EncodedBytes, tiled.encodedData->size())) {
+        addWarning("ImagePattern bake exceeds the encoded byte budget; the fill is empty.",
+                   "budget-exceeded");
+        return {};
+      }
       std::string base64Data = Base64Encode(tiled.encodedData->bytes(), tiled.encodedData->size());
       href = "data:image/png;base64," + base64Data;
 
@@ -3521,7 +3541,7 @@ bool SVGWriter::WriteGlyphGeometry(SVGBuilder& out, const Text* text, float orig
       continue;
     }
     bool mimeRecognized = true;
-    std::string href = GetImageHref(item.image, &mimeRecognized);
+    std::string href = GetImageHref(item.image, _context->budget.get(), &mimeRecognized);
     if (href.empty()) {
       continue;
     }
@@ -3616,14 +3636,14 @@ static void EmitGlyphItemPaths(SVGBuilder& out, const std::vector<GlyphDrawItem>
 }
 
 static void EmitGlyphItemImages(SVGBuilder& out, const std::vector<GlyphDrawItem>& items,
-                                size_t start, size_t end, float alpha) {
+                                size_t start, size_t end, float alpha, SVGExportBudget* budget) {
   for (size_t i = start; i < end; i++) {
     const auto& item = items[i];
     if (item.image == nullptr) {
       continue;
     }
     bool mimeRecognized = true;
-    std::string href = GetImageHref(item.image, &mimeRecognized);
+    std::string href = GetImageHref(item.image, budget, &mimeRecognized);
     if (href.empty()) {
       continue;
     }
@@ -3708,7 +3728,7 @@ void SVGWriter::writeStyledGlyphRun(SVGBuilder& out, const std::vector<GlyphDraw
     out.addAttribute("fill", "none");
     out.addAttribute("stroke", "none");
     out.closeElementStart();
-    EmitGlyphItemImages(out, items, start, end, runAlpha);
+    EmitGlyphItemImages(out, items, start, end, runAlpha, _context->budget.get());
     out.closeElement();
   }
 
@@ -4938,6 +4958,14 @@ bool SVGWriter::rasterizeLayerAsImage(SVGBuilder& out, const Layer* layer) {
                "' produced no pixel data; falling back to vector emission.");
     return false;
   }
+  if (_context->budget != nullptr &&
+      !_context->budget->consume(SVGBudgetKind::EncodedBytes, pngData->size())) {
+    addWarning("rasterize skipped: PNG bake for layer '" +
+                   (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
+                   "' exceeds the encoded byte budget; falling back to vector emission.",
+               "budget-exceeded");
+    return false;
+  }
   std::string href = "data:image/png;base64," + Base64Encode(pngData->bytes(), pngData->size());
   out.openElement("image");
   out.addAttribute("href", href);
@@ -4977,6 +5005,13 @@ bool SVGWriter::writeDocumentBackdropBake(SVGBuilder& out, float scale) {
   auto pngData = RenderLayerCompositeWithBackdrop(&_gpu, buildResult.root, buildResult.root, scale);
   if (!pngData || pngData->size() == 0) {
     addWarning("backdrop bake failed: the renderer produced no pixel data.", "backdrop-baked",
+               SVGDiagnosticAction::Rejected);
+    _rejected = true;
+    return false;
+  }
+  if (_context->budget != nullptr &&
+      !_context->budget->consume(SVGBudgetKind::EncodedBytes, pngData->size())) {
+    addWarning("backdrop bake skipped: the encoded byte budget was exhausted.", "budget-exceeded",
                SVGDiagnosticAction::Rejected);
     _rejected = true;
     return false;
