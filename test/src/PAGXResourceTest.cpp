@@ -19,8 +19,12 @@
 #include <cstring>
 #include <limits>
 #include "pagx/PAGXDocument.h"
+#include "pagx/SVGExporter.h"
+#include "pagx/nodes/Fill.h"
 #include "pagx/nodes/Image.h"
 #include "pagx/nodes/ImagePattern.h"
+#include "pagx/nodes/Rectangle.h"
+#include "pagx/nodes/SolidColor.h"
 #include "pagx/tgfx.h"
 #include "pagx/utils/Base64.h"
 #include "pagx/utils/ImageFormatUtils.h"
@@ -499,6 +503,70 @@ PAGX_TEST(PAGXResourceTest, PatternEmptyInvalidAndBudgetFailureHaveNoEncodedFall
   result = pagx::RenderTiledPattern(nullptr, pattern, resource, bounds, bounds, 1, limits);
   EXPECT_EQ(result.state, pagx::ResourceState::Invalid);
   EXPECT_EQ(result.encodedData, nullptr);
+}
+
+// A non-sRGB source image keeps its color space through decode, PNG encoding and the runtime
+// snapshot used by the SVG data URI. tgfx writes the ICC profile into the encoded PNG.
+PAGX_TEST(PAGXResourceTest, P3ImageKeepsColorSpaceThroughEncodeAndSnapshot) {
+  auto document = pagx::PAGXDocument::Make(16, 16);
+  auto image = document->makeNode<pagx::Image>();
+  auto displayP3 = tgfx::ColorSpace::DisplayP3();
+  auto bitmap = MakeResourceBitmap(4, 4, tgfx::Color::Red(), displayP3);
+  image->data = ResourceEncodedData(bitmap, tgfx::EncodedFormat::PNG);
+  ASSERT_NE(image->data, nullptr);
+  pagx::ImageResourceLimits limits = {};
+  auto resolved =
+      pagx::ResolveImageResource(image, pagx::ImageConsumer::ImagePattern, limits, nullptr);
+  ASSERT_EQ(resolved.state, pagx::ResourceState::Ready) << resolved.reason;
+  ASSERT_NE(resolved.colorSpace, nullptr);
+  EXPECT_FALSE(resolved.colorSpace->isSRGB());
+
+  auto codec = tgfx::ImageCodec::MakeFrom(resolved.encodedData);
+  ASSERT_NE(codec, nullptr);
+  ASSERT_NE(codec->colorSpace(), nullptr);
+  EXPECT_FALSE(codec->colorSpace()->isSRGB());
+
+  DeviceLockScope lock;
+  ASSERT_TRUE(static_cast<bool>(lock));
+  auto snapshot = pagx::SnapshotImageResource(resolved.decodedImage, limits, lock.context());
+  ASSERT_EQ(snapshot.state, pagx::ResourceState::Ready) << snapshot.reason;
+  ASSERT_NE(snapshot.encodedData, nullptr);
+  auto snapshotCodec = tgfx::ImageCodec::MakeFrom(snapshot.encodedData);
+  ASSERT_NE(snapshotCodec, nullptr);
+  ASSERT_NE(snapshotCodec->colorSpace(), nullptr);
+  EXPECT_FALSE(snapshotCodec->colorSpace()->isSRGB());
+}
+
+// The P3 color space must survive into the SVG data URI, not just the intermediate snapshot.
+PAGX_TEST(PAGXResourceTest, SVGImageDataURIPreservesP3ColorSpace) {
+  auto document = pagx::PAGXDocument::Make(32, 32);
+  auto image = document->makeNode<pagx::Image>();
+  image->data = ResourceEncodedData(
+      MakeResourceBitmap(4, 4, tgfx::Color::Red(), tgfx::ColorSpace::DisplayP3()),
+      tgfx::EncodedFormat::PNG);
+  ASSERT_NE(image->data, nullptr);
+  auto* layer = document->makeNode<pagx::Layer>("layer");
+  auto* rect = document->makeNode<pagx::Rectangle>("rect");
+  rect->position = {16, 16};
+  rect->size = {24, 24};
+  auto* pattern = document->makeNode<pagx::ImagePattern>("pattern");
+  pattern->image = image;
+  auto* fill = document->makeNode<pagx::Fill>("fill");
+  fill->color = pattern;
+  layer->contents = {rect, fill};
+  document->layers = {layer};
+
+  auto svg = pagx::SVGExporter::ToSVG(*document);
+  auto start = svg.find("data:image/png;base64,");
+  ASSERT_NE(start, std::string::npos) << svg;
+  auto end = svg.find('"', start);
+  ASSERT_NE(end, std::string::npos);
+  auto bytes = pagx::DecodeBase64DataURI(svg.substr(start, end - start));
+  ASSERT_NE(bytes, nullptr);
+  auto codec = tgfx::ImageCodec::MakeFrom(tgfx::Data::MakeWithCopy(bytes->bytes(), bytes->size()));
+  ASSERT_NE(codec, nullptr);
+  ASSERT_NE(codec->colorSpace(), nullptr);
+  EXPECT_FALSE(codec->colorSpace()->isSRGB());
 }
 
 }  // namespace pag
