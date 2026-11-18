@@ -1592,7 +1592,7 @@ cmake --build cmake-build-debug --target HTMLTest
 | T03 | S3、ST9/10/18/20/22/28/29/30/31/36/44 | Pending（部分落地）：Native TextBox 的非 Text 子几何已改走共享 vector context；最终 glyph scope/units/Selector/Native 全出口未完成；既有 ST28 修复保留 |
 | T04 | S4、ST11/12/16/23/24/27/42/45 | ImplementedUnverified：Rectangle/Ellipse 的 fill + 内外描边对静态和动画层都已拆分，几何轨道按各自 stroke 参数重算；adaptive dash 已烘焙进 path。glyph 描边、Merge/Repeater 余项 Pending |
 | T05 | S1/S2、ST2/3/4/5/6/7/17/38/39/40 | ImplementedUnverified：stroke-only Contour mask、mask 根 alpha/filter/blend/composition、隐藏 Mask 根均已处理；excludeChildEffects 通过层 bake、Glass/BackgroundBlur 通过整景 bake 实现闭合作用域替换，新增回归。effect 有序输入/3D 仍 Pending |
-| T06 | S5、ST13/14/15/19/25/26/36/37/42 | Pending（部分落地）：Image 五态 ResourceResult、runtimeImage data URI、tiled pattern 采样与 fit 已有实现；真实四格式×16 tile×4 fit、mipmap、空间色彩与完整资源预算未完成 |
+| T06 | S5、ST13/14/15/19/25/26/36/37/42 | ImplementedUnverified：Image 五态 `ResourceResult`、runtimeImage data URI、tiled pattern 采样/fit 已实现；资源矩阵扩展到 4 fit × 16 tile × 6 sampling（384 组合），PNG/JPEG/WebP 编码与 GIF 解码均有覆盖。image color-space 传播、逐 consumer 编码预算与真实四格式 UI 矩阵仍 Pending |
 | T07 | M1/M2/M4.0、F1/2/3/4/13/14/16/17 | ImplementedUnverified：Default/Named/All 根选择按声明序、未选 SM 不全局拒绝、逐 Composition 实例 timeline offset/pause 覆盖、Layer channel priority 已落地并有回归；本轮修复 root timeline 误取 Composition slot 同 id timeline 的偏移污染。oracle/resource fanout/mix 仍 Pending |
 | T08 | M2/M3、F6/7/8/14/15/18 | ImplementedUnverified：actual driver 绑定、gate/紧凑 animate、可见性离散轨、Hold、Strict/BestEffort、masked channel 跳过与 `keyTimes` 精度已完成；`PAGXSVGTest` 的 T08 用例全绿，`PAGXSVGAnimationTest` 通过。连续误差证书、事件时钟、global sample budget、完整 StateMachine/effect 操作链 Pending |
 | T09 | M4/M5.4、F8/10/11/17 | Pending（部分落地）：TextModifier base/overlay paint、P3 转换与部分 paint 分支已有；所有 consumer 的颜色/effect/full bounds 与动态 closure 未完成 |
@@ -1825,3 +1825,8 @@ T03 Native TextBox（2026-11-18）：
 - 新增 `SVGExport_NativeTextBoxKeepsNonTextGeometry`：Rectangle + Text + Fill 同时输出 `<rect` 与文本。
 - 验证：`PAGXSVGTest` 297/298（缺基线 1），核心 371/371。
 - 剩余：glyph scope/units/Selector 全出口、Native 多 run 段落与非 Text 交错的精确 order。
+
+T06 资源矩阵（2026-11-18）：
+- `TiledPatternUsesSourceMatrixSamplingTilesAndGeometryFit` 从 96 组合扩展到 384：4 ScaleMode × 16 (tileX,tileY) × 6 (filter × mipmap)，全组合与 reference 逐像素对齐。
+- 四格式覆盖：PNG/JPEG/WebP 真实编码解码 + 截断流拒绝；GIF 解码与 MIME。
+- 剩余：image color-space 传播、逐 consumer 编码预算、真实 UI 矩阵。
