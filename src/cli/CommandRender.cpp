@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <string>
 #include "cli/CliUtils.h"
 #include "cli/XPathQuery.h"
@@ -36,12 +37,15 @@
 #include "pagx/PAGTimeline.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/nodes/Node.h"
+#include "pagx/svg/SVGExportSession.h"
+#include "pagx/svg/SVGFeatureProbe.h"
 #include "pagx/types/Color.h"
 #include "renderer/LayerBuilder.h"
 #include "rendering/gpu/Devices.h"
 #include "tgfx/core/Bitmap.h"
 #include "tgfx/core/ImageCodec.h"
 #include "tgfx/core/Pixmap.h"
+#include "tgfx/gpu/GPU.h"
 #include "tgfx/layers/DisplayList.h"
 
 namespace pagx::cli {
@@ -70,7 +74,11 @@ struct RenderOptions {
   // resulting frame is rendered through the runtime animation path (PAGScene + PAGTimeline) rather
   // than the static layer-tree path. Negative means "no time requested" (static render).
   bool hasTime = false;
-  float timeSeconds = 0.0f;
+  double timeSeconds = 0;
+  bool svgReference = false;
+  bool svgNoAnimation = false;
+  bool svgSelectionSet = false;
+  SVGAnimationOptions svgAnimation = {};
 };
 
 static void PrintRenderUsage() {
@@ -84,6 +92,10 @@ static void PrintRenderUsage() {
       << "  --scale <float>           Scale factor (default: 1.0)\n"
       << "  --time <seconds>          Evaluate animations at this playback time and render that "
          "frame\n"
+      << "  --svg-reference           Render the SVG exporter state without host initialization\n"
+      << "  --svg-no-animation        Use the template static reference without evaluating clocks\n"
+      << "  --svg-animation <id>      Select one root Animation for the SVG reference\n"
+      << "  --svg-all-animations      Select all root Animations for the SVG reference\n"
       << "  --crop <x,y,w,h>          Crop region in document coordinates\n"
       << "  --id <id>                 Render only the Layer with the specified id\n"
       << "  --xpath <expr>            Render only the Layer matched by XPath expression\n"
@@ -171,14 +183,35 @@ static int ParseRenderOptions(int argc, char* argv[], RenderOptions* options) {
       }
     } else if (arg == "--time" && i + 1 < argc) {
       char* endPtr = nullptr;
-      options->timeSeconds = strtof(argv[++i], &endPtr);
-      if (endPtr == argv[i] || *endPtr != '\0' || !std::isfinite(options->timeSeconds) ||
-          options->timeSeconds < 0.0f) {
+      errno = 0;
+      options->timeSeconds = strtod(argv[++i], &endPtr);
+      if (errno != 0 || endPtr == argv[i] || *endPtr != '\0' ||
+          !std::isfinite(options->timeSeconds) || options->timeSeconds < 0 ||
+          options->timeSeconds >= static_cast<double>(std::numeric_limits<int64_t>::max()) / 1e6) {
         std::cerr << "pagx render: invalid time '" << argv[i] << "', must be a non-negative number "
                   << "of seconds\n";
         return 1;
       }
       options->hasTime = true;
+    } else if (arg == "--svg-reference") {
+      options->svgReference = true;
+    } else if (arg == "--svg-no-animation") {
+      options->svgNoAnimation = true;
+    } else if (arg == "--svg-animation" && i + 1 < argc) {
+      if (options->svgSelectionSet) {
+        std::cerr << "pagx render: duplicate SVG animation selection\n";
+        return 1;
+      }
+      options->svgSelectionSet = true;
+      options->svgAnimation.selection = SVGAnimationSelection::Named;
+      options->svgAnimation.animationId = argv[++i];
+    } else if (arg == "--svg-all-animations") {
+      if (options->svgSelectionSet) {
+        std::cerr << "pagx render: duplicate SVG animation selection\n";
+        return 1;
+      }
+      options->svgSelectionSet = true;
+      options->svgAnimation.selection = SVGAnimationSelection::All;
     } else if (arg == "--crop" && i + 1 < argc) {
       options->hasCrop = true;
       if (!ParseCrop(argv[++i], &options->cropX, &options->cropY, &options->cropWidth,
@@ -223,6 +256,19 @@ static int ParseRenderOptions(int argc, char* argv[], RenderOptions* options) {
   }
   if (!options->id.empty() && !options->xpath.empty()) {
     std::cerr << "pagx render: --id and --xpath are mutually exclusive\n";
+    return 1;
+  }
+  if ((options->svgNoAnimation || options->svgSelectionSet) && !options->svgReference) {
+    std::cerr << "pagx render: SVG state options require --svg-reference\n";
+    return 1;
+  }
+  if (options->svgNoAnimation && (options->hasTime || options->svgSelectionSet)) {
+    std::cerr << "pagx render: --svg-no-animation cannot be combined with time or selection\n";
+    return 1;
+  }
+  if (options->svgReference &&
+      (options->hasCrop || !options->id.empty() || !options->xpath.empty())) {
+    std::cerr << "pagx render: --svg-reference requires the complete document canvas\n";
     return 1;
   }
   if (options->hasTime && (!options->id.empty() || !options->xpath.empty())) {
@@ -335,12 +381,126 @@ static tgfx::Bitmap RenderAnimatedFrame(const std::shared_ptr<PAGXDocument>& doc
   return bitmap;
 }
 
+static tgfx::Bitmap RenderSVGReference(const std::shared_ptr<PAGXDocument>& document,
+                                       const RenderOptions& options,
+                                       const std::shared_ptr<SVGExportBudget>& budget) {
+  SVGExportOptions exportOptions = {};
+  exportOptions.exportAnimation = !options.svgNoAnimation;
+  exportOptions.animation = options.svgAnimation;
+  auto session = SVGExportSession::Make(document.get(), exportOptions, nullptr, budget);
+  if (session == nullptr) {
+    std::cerr << "pagx render: failed to build SVG reference actors\n";
+    return {};
+  }
+  auto timeUs = options.hasTime ? static_cast<int64_t>(std::llround(options.timeSeconds * 1e6)) : 0;
+  auto frame = session->PrepareFrame(timeUs);
+  if (frame == nullptr || frame->root == nullptr) {
+    std::cerr << "pagx render: failed to evaluate SVG reference frame\n";
+    return {};
+  }
+  double width = std::ceil(static_cast<double>(document->width) * options.scale);
+  double height = std::ceil(static_cast<double>(document->height) * options.scale);
+  if (!std::isfinite(width) || !std::isfinite(height) || width <= 0 || height <= 0 ||
+      width > budget->limits.maxRasterEdge || height > budget->limits.maxRasterEdge) {
+    std::cerr << "pagx render: SVG reference canvas exceeds the pixel budget\n";
+    return {};
+  }
+  auto outputWidth = static_cast<int>(width);
+  auto outputHeight = static_cast<int>(height);
+  if (!budget->consume(SVGBudgetKind::RasterPixels,
+                       static_cast<size_t>(outputWidth) * static_cast<size_t>(outputHeight))) {
+    std::cerr << "pagx render: " << budget->failureReason() << '\n';
+    return {};
+  }
+  pag::DeviceLockScope lock = {};
+  if (!lock) {
+    std::cerr << "pagx render: failed to acquire SVG reference device\n";
+    return {};
+  }
+  auto* context = lock.context();
+  auto surface = tgfx::Surface::Make(context, outputWidth, outputHeight);
+  if (surface == nullptr) {
+    std::cerr << "pagx render: failed to create SVG reference surface\n";
+    return {};
+  }
+  tgfx::DisplayList displayList = {};
+  displayList.setRenderMode(tgfx::RenderMode::Direct);
+  displayList.root()->addChild(frame->root);
+  displayList.setZoomScale(options.scale);
+  if (options.hasBackground) {
+    displayList.setBackgroundColor(
+        tgfx::Color(options.bgRed, options.bgGreen, options.bgBlue, options.bgAlpha));
+  }
+  displayList.render(surface.get(), false);
+  tgfx::Bitmap bitmap(outputWidth, outputHeight, false, false);
+  if (bitmap.isEmpty()) {
+    return {};
+  }
+  tgfx::Pixmap pixels(bitmap);
+  if (!surface->readPixels(pixels.info(), pixels.writablePixels())) {
+    std::cerr << "pagx render: failed to read SVG reference pixels\n";
+    return {};
+  }
+  std::string backend = "unknown";
+  switch (context->backend()) {
+    case tgfx::Backend::OpenGL: {
+      const auto* info = context->gpu()->info();
+      backend = info != nullptr && info->renderer.find("SwiftShader") != std::string::npos
+                    ? "opengl-swiftshader"
+                    : "opengl";
+      break;
+    }
+    case tgfx::Backend::Metal:
+      backend = "metal";
+      break;
+    default:
+      break;
+  }
+  const char* selection = options.svgAnimation.selection == SVGAnimationSelection::Named ? "named"
+                          : options.svgAnimation.selection == SVGAnimationSelection::All
+                              ? "all"
+                              : "default";
+  std::cout << "svg-reference: {\"backend\":\"" << backend << "\",\"mode\":\""
+            << (options.hasTime ? "animated" : "static") << "\",\"rootSelection\":\"" << selection
+            << "\",\"time\":";
+  if (options.hasTime) {
+    char timeBuffer[32] = {};
+    snprintf(timeBuffer, sizeof(timeBuffer), "%.17g", options.timeSeconds);
+    std::cout << timeBuffer;
+  } else {
+    std::cout << "null";
+  }
+  std::cout << ",\"animationId\":";
+  if (options.svgAnimation.selection == SVGAnimationSelection::Named &&
+      !options.svgAnimation.animationId.empty()) {
+    std::cout << "\"" << EscapeJson(options.svgAnimation.animationId) << "\"";
+  } else {
+    std::cout << "null";
+  }
+  std::cout << ",\"fonts\":[";
+  for (size_t i = 0; i < options.fontFiles.size(); i++) {
+    if (i > 0) {
+      std::cout << ",";
+    }
+    std::cout << "\"" << EscapeJson(options.fontFiles[i]) << "\"";
+  }
+  std::cout << "],\"instances\":" << frame->instances.size() << "}\n";
+  return bitmap;
+}
+
 static tgfx::Bitmap RenderCore(const RenderOptions& options) {
   auto document = LoadDocument(options.inputFile, "pagx render");
   if (document == nullptr) {
     return {};
   }
-  if (document->hasUnresolvedImports()) {
+  std::shared_ptr<SVGExportBudget> referenceBudget = nullptr;
+  if (options.svgReference) {
+    referenceBudget = std::make_shared<SVGExportBudget>(SVGBudget{});
+    if (!ValidateReachableInput(document.get(), SVGExportOptions{}, referenceBudget)) {
+      std::cerr << "pagx render: " << referenceBudget->failureReason() << '\n';
+      return {};
+    }
+  } else if (document->hasUnresolvedImports()) {
     std::cerr << "pagx render: error: unresolved import directive, run 'pagx resolve' first\n";
     return {};
   }
@@ -349,7 +509,13 @@ static tgfx::Bitmap RenderCore(const RenderOptions& options) {
   if (!LoadFontConfig(&fontConfig, options.fontFiles, options.fallbacks, "pagx render")) {
     return {};
   }
-  document->applyLayout(&fontConfig);
+  const auto* effectiveFonts = options.fontFiles.empty() && options.fallbacks.empty()
+                                   ? &document->fontConfig()
+                                   : &fontConfig;
+  document->applyLayout(effectiveFonts);
+  if (options.svgReference) {
+    return RenderSVGReference(document, options, referenceBudget);
+  }
 
   // Animated frame requested: evaluate the timelines at the requested playback time and render
   // through the runtime scene. PAGScene::Make() reuses the already-applied layout.

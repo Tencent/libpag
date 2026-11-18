@@ -1596,7 +1596,7 @@ cmake --build cmake-build-debug --target HTMLTest
 | T09 | M4/M5.4、F8/10/11/17 | Pending（部分落地）：TextModifier base/overlay paint、P3 转换与部分 paint 分支已有；所有 consumer 的颜色/effect/full bounds 与动态 closure 未完成 |
 | T10 | M5.0—M5.4、F10/11/13/17/18 | Pending（部分落地）：固定拓扑 Polystar/Trim/RoundCorner、8 段 Bezier 采样与部分 geometry 轨道已有；全部最终 d/shaping/Modifier/Selector/有限结构正例未完成 |
 | T11 | S6/M6、ST32/41/43/46、F12/17/18 | ImplementedUnverified：共享会话预算、prepared/预算诊断、Repeater 超预算确定拒绝与 `maxOutputBytes` 拒绝已贯通；descriptor 同时服务 Plan/ledger/生成文档、CLI 与 JS 协议字段统一、文件事务一致性仍 Pending |
-| T12 | 全部ST1—ST46、F1—F18、C/A/TP全集 | Pending（局部证据）：`PAGXSVGTest` 295/296（唯一失败为缺基线）、核心 SVG 371/371、`PAGXTest`+`PAGXUtilsTest` 649/654（5 例既有失败）；`SVGExport_MultiRoundTrip` 已不再崩溃但 verify 的生成文档结构 lint 未过。browser/HTML/PPT 矩阵、ST/F/C/A/TP 全集、同版本依赖复现未执行 |
+| T12 | 全部ST1—ST46、F1—F18、C/A/TP全集 | Pending（实测进行中）：完整 `PAGFullTest_OpenGL` 3141/3149；`HTMLTest` 四套语料 baseline gate 全 PASS；`SVGBrowserTest` 已可运行，默认文本例严格阈值失败（历史 text 指标且无 certified edge band）；`SVGBrowserAnimTest` 5/13，6 例仅缺 edge band 证书、1 例 d 拓扑真实差异、1 例 fixture 在采样时刻出画。失败明细见 6.14；tgfx 源码链接、DEPS 干净复现、Metal/PPT 视觉环境仍未完成 |
 
 每项 Pending 包含已有代码需保留的部分；不能机械删除重写，也不能把 Pending 理解为所有函数从零开始。本表只记录当前可复现证据，未达到 T12 统一实测前不把任何项标为 Verified。
 
@@ -1792,3 +1792,11 @@ T08/T11 收尾与运行时根因修复（2026-11-18）：
 - 往返：`makeNodeFromXML` 只对资源与 Animation/StateMachine 按 id 复用，Layer/元素重复 id 不再被别名成自环（此前会触发 `Layer::updateSize` 栈溢出）；CLI resolve/drop 增加 visited 集合；prepared leaf id 避让 authored/reserved id，导出 SVG 不再出现重复 id。
 - 验证：`PAGXSVGTest` 295/296（唯一失败为缺基线 `GroupAlphaRoundTripPixels`）；`PAGXPreparedSVGTest`/`PAGXSVGSessionTest`/`PAGXSVGAnimationTest`/`PAGXResourceTest`/`PAGXPPTTest`/`PAGXXMLTest` 371/371；`PAGXTest`+`PAGXUtilsTest` 649/654，5 例均为既有失败（`SVGToPAGXAll` 基线、两例 `<Contents>` schema、两例 ModifierResolver）。
 - 剩余：`SVGExport_MultiRoundTrip` 不再崩溃并可跑完，但 `pagx verify` 会对生成文档中结构相同的 prepared Layer 报 `structurally identical Layers`（多轮往返的结构幂等性，尚未处理）；`GroupAlphaRoundTripPixels` 待用户 `/accept-baseline`。
+
+T12 实测（2026-11-18）：
+- 完整 `PAGFullTest_OpenGL`：85 个套件 3149 例，3141 通过（497 秒），8 失败。明细：`PAGXHtmlTest.HtmlScreenshotCompare` 4 个 HTML 基线缺失（`group`、`modifier_trim_path`、`showcase_mandala`、`showcase_text_art`）；`SVGExport_GroupAlphaRoundTripPixels` 缺 SVG 基线；`SVGExport_MultiRoundTrip` 的 Guidelines/Overview/UIkit verify 结构 lint；`PAGXTest.SVGToPAGXAll` 与两例 `<Contents>` schema、两例 ModifierResolver 为既有失败。前 6 例均需用户基准动作或属结构 lint，未发现新的导出崩溃。
+- `HTMLTest`：四套语料 baseline gate 全 PASS。`cases` SSIM 0.9662 / pd 0.0051 / rgb 0.9874；`cli` 0.9512 / 0.0060 / 1.1685；`websites` 0.8510 / 0.0261 / 3.9710；`generated` 0.8308 / 0.0208 / 3.5936。
+- `SVGBrowserTest`：先修运行器两处真实缺陷。CLI `render --svg-reference` 元数据改为 JS 协议：`mode=static|animated`、静态 `time=null`/动画输出秒、named 输出 `animationId`、输出实际 `fonts` 文件列表；JS 在独立 SVG 文档中用 XHTML namespace 创建探针 canvas。门禁已能执行，默认 `constraint_textbox` 仍失败：pixelDiff 0.0307、RGB 5.12、SSIM 0.419、`maxChannelDeltaOutsideBand=197`、无 certified edge band；与 2026-11-11 记录一致，属于尚未建立 text case 证书，而不是新回归。
+- `SVGBrowserAnimTest`：13 例中 5 例通过。6 例仅因整幅 raster 无 edge band 证书而失败（SSIM 0.993—0.999，chΔ 11—169）；`trim_anim` 是真实差异（pixelDiff 2.4%、RGB 4.22、SSIM 0.795、areaΔ 960），根因是 Trim 起止 `d` 的命令数不同，单条 `d` 动画无法表达该拓扑变化；`layer_rotate_anim` 在 0.25s 绕原点旋转后内容出画，属于 fixture 在采样时刻为空。
+- tgfx 源码链接构建：`-DTGFX_DIR=../tgfx-svg-export` 配置失败，`third_party/shaderc` 子依赖未同步（`glslang` 等缺失）；需先运行 `python third_party/shaderc/utils/git-sync-deps`（网络）。记为环境 Blocked，未改用其他 tgfx 工作区。
+- 未执行：Metal 全量（7 例已知缺基线）、PPT 视觉环境（LibreOffice）、DEPS 锁定干净工作区复现、descriptor/CLI/SDK 全矩阵。T12 仍不能标 Verified。

@@ -1,196 +1,1096 @@
 #!/usr/bin/env node
-/**
- * SVG browser-fidelity gate (D6).
- *
- * Pipeline: pagx export -> Chromium screenshot -> pagx render reference -> pixel metrics.
- * The environment is fixed: Playwright's bundled Chromium, viewport 1400x900, white background,
- * deviceScaleFactor 1. Pixel comparison uses pixelmatch threshold 0.1 (shared with the HTML eval).
- *
- * Usage:
- *   node test/svg_browser_gate.js --pagx <file.pagx> [--pagx-bin <path>] [--out <dir>]
- *        [--time <seconds>] [--max-pixel-diff 0.05] [--max-rgb-delta 10] [--min-ssim 0.4]
- */
+/** Fixed-environment SVG comparison with the exporter's own static or selected-animation oracle. */
 'use strict';
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
+const { pathToFileURL, fileURLToPath } = require('url');
 const { execFileSync } = require('child_process');
 
 const repoRoot = path.resolve(__dirname, '..');
-const { chromium } = require(path.join(repoRoot, 'tools/html-snapshot/node_modules/playwright'));
-const { pixelMetrics } = require(path.join(repoRoot, 'tools/html-snapshot/eval/compare.js'));
+const snapshotRoot = path.join(repoRoot, 'tools/html-snapshot');
+const defaultThresholds = {
+  maxPixelDiff: 0.01,
+  maxRgbDelta: 1,
+  minSsim: 0.99,
+  maxEdgeDistance: 0.25,
+  maxChannelDelta: 1,
+};
+
+function checkKeys(value, allowed, label) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(`${label} must be an object`);
+  }
+  for (const key of Object.keys(value)) {
+    if (!allowed.includes(key)) throw new Error(`${label}: unknown field '${key}'`);
+  }
+}
+
+function finiteNumber(value, label, min, max, integer = false) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max ||
+      (integer && !Number.isInteger(value))) {
+    throw new Error(`${label} must be ${integer ? 'an integer' : 'finite'} in [${min}, ${max}]`);
+  }
+  return value;
+}
+
+function cliNumber(value, label, min, max, integer = false) {
+  if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(value)) {
+    throw new Error(`${label} requires a numeric value`);
+  }
+  return finiteNumber(Number(value), label, min, max, integer);
+}
+
+function enumValue(value, values, label) {
+  if (!values.includes(value)) throw new Error(`${label} must be ${values.join(' | ')}`);
+  return value;
+}
+
+function nonemptyString(value, label) {
+  if (typeof value !== 'string' || !value.trim()) throw new Error(`${label} must be a nonempty string`);
+  return value;
+}
+
+function stringList(value, label) {
+  if (!Array.isArray(value)) throw new Error(`${label} must be an array`);
+  return value.map(function validateString(item) { return nonemptyString(item, label); });
+}
+
+function thresholdValues(value) {
+  checkKeys(value, Object.keys(defaultThresholds), 'thresholds');
+  const result = { ...defaultThresholds, ...value };
+  finiteNumber(result.maxPixelDiff, 'maxPixelDiff', 0, 1);
+  finiteNumber(result.maxRgbDelta, 'maxRgbDelta', 0, 255);
+  finiteNumber(result.minSsim, 'minSsim', 0, 1);
+  finiteNumber(result.maxEdgeDistance, 'maxEdgeDistance', 0, 0.25);
+  finiteNumber(result.maxChannelDelta, 'maxChannelDelta', 0, 1, true);
+  return result;
+}
 
 function parseArgs(argv) {
   const args = {
-    pagx: '',
+    inputs: [], cases: null,
     pagxBin: path.join(repoRoot, 'cmake-build-debug/pagx'),
     outDir: path.join(repoRoot, 'test/out/svg-browser-gate'),
-    time: null,
-    maxPixelDiff: 0.05,
-    maxRgbDelta: 10,
-    minSsim: 0.4,
+    defaults: { thresholds: {}, fonts: [] },
+    timeoutMs: 30000, validateCases: false, help: false,
   };
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    if (arg === '--pagx' && i + 1 < argv.length) {
-      args.pagx = path.resolve(argv[++i]);
-    } else if (arg === '--pagx-bin' && i + 1 < argv.length) {
-      args.pagxBin = path.resolve(argv[++i]);
-    } else if (arg === '--out' && i + 1 < argv.length) {
-      args.outDir = path.resolve(argv[++i]);
-    } else if (arg === '--time' && i + 1 < argv.length) {
-      args.time = Number(argv[++i]);
-    } else if (arg === '--max-pixel-diff' && i + 1 < argv.length) {
-      args.maxPixelDiff = Number(argv[++i]);
-    } else if (arg === '--max-rgb-delta' && i + 1 < argv.length) {
-      args.maxRgbDelta = Number(argv[++i]);
-    } else if (arg === '--min-ssim' && i + 1 < argv.length) {
-      args.minSsim = Number(argv[++i]);
+  const seen = new Set();
+  const thresholdFlags = {
+    '--max-pixel-diff': 'maxPixelDiff', '--max-rgb-delta': 'maxRgbDelta',
+    '--min-ssim': 'minSsim', '--max-edge-distance': 'maxEdgeDistance',
+    '--max-channel-delta': 'maxChannelDelta',
+  };
+  for (let index = 0; index < argv.length; index++) {
+    const flag = argv[index];
+    if (!flag.startsWith('-')) {
+      args.inputs.push(nonemptyString(flag, 'case'));
+      continue;
     }
+    if (flag === '--validate-cases' || flag === '--help') {
+      args[flag === '--help' ? 'help' : 'validateCases'] = true;
+      continue;
+    }
+    if (flag !== '--pagx' && flag !== '--font' && seen.has(flag)) {
+      throw new Error(`duplicate option '${flag}'`);
+    }
+    seen.add(flag);
+    const known = ['--pagx', '--cases', '--pagx-bin', '--out', '--time', '--mode',
+      '--root-selection', '--animation-id', '--text-mode', '--category', '--font', '--timeout-ms'];
+    if (!known.includes(flag) && !Object.hasOwn(thresholdFlags, flag)) {
+      throw new Error(`unknown option '${flag}'`);
+    }
+    if (index + 1 >= argv.length || argv[index + 1].startsWith('--')) {
+      throw new Error(`missing value for '${flag}'`);
+    }
+    const value = nonemptyString(argv[++index], flag);
+    if (flag === '--pagx') args.inputs.push(value);
+    else if (flag === '--cases') args.cases = path.resolve(value);
+    else if (flag === '--pagx-bin') args.pagxBin = path.resolve(value);
+    else if (flag === '--out') args.outDir = path.resolve(value);
+    else if (flag === '--time') args.defaults.times = [cliNumber(value, flag, 0, Number.MAX_SAFE_INTEGER)];
+    else if (flag === '--mode') args.defaults.mode = enumValue(value, ['static', 'animated'], flag);
+    else if (flag === '--root-selection') {
+      args.defaults.rootSelection = enumValue(value, ['default', 'named', 'all'], flag);
+    } else if (flag === '--animation-id') args.defaults.animationId = value;
+    else if (flag === '--text-mode') args.defaults.textMode = enumValue(value, ['fidelity', 'native'], flag);
+    else if (flag === '--category') args.defaults.category = enumValue(value, ['geometry', 'text', 'raster'], flag);
+    else if (flag === '--font') args.defaults.fonts.push(path.resolve(value));
+    else if (flag === '--timeout-ms') args.timeoutMs = cliNumber(value, flag, 1, 300000, true);
+    else args.defaults.thresholds[thresholdFlags[flag]] = cliNumber(value, flag, 0, 255);
   }
+  thresholdValues(args.defaults.thresholds);
+  if (args.cases && args.inputs.length) throw new Error('--cases cannot be combined with single-case inputs');
   return args;
 }
 
-function runPagx(args, commandArgs) {
-  try {
-    execFileSync(args.pagxBin, commandArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
-  } catch (error) {
-    const stderr = error.stderr ? error.stderr.toString() : '';
-    throw new Error(`pagx failed (${commandArgs.join(' ')}): ${stderr || error.message}`);
+function normalizeRegion(value, label) {
+  checkKeys(value, ['x', 'y', 'width', 'height', 'contourColor'], label);
+  const result = {};
+  for (const key of ['x', 'y', 'width', 'height']) {
+    result[key] = finiteNumber(value[key], `${label}.${key}`, key === 'x' || key === 'y' ? 0 : 1,
+      Number.MAX_SAFE_INTEGER, true);
+  }
+  if (value.contourColor !== undefined) {
+    if (!Array.isArray(value.contourColor) || value.contourColor.length !== 3) {
+      throw new Error(`${label}.contourColor must contain three RGB bytes`);
+    }
+    result.contourColor = value.contourColor.map(function validateChannel(channel) {
+      return finiteNumber(channel, `${label}.contourColor`, 0, 255, true);
+    });
+  }
+  return result;
+}
+
+function validatePathData(data) {
+  const pattern = /[a-zA-Z]|[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/g;
+  const tokens = data.match(pattern) || [];
+  const arity = { M: 2, L: 2, H: 1, V: 1, C: 6, S: 4, Q: 4, T: 2, A: 7, Z: 0 };
+  if (!tokens.length || tokens[0].toUpperCase() !== 'M' ||
+      data.replace(pattern, '').replace(/[\s,]/g, '') || /,\s*(?:,|[a-zA-Z])|[a-zA-Z]\s*,/.test(data)) {
+    throw new Error('invalid contour.pathData syntax');
+  }
+  let index = 0;
+  while (index < tokens.length) {
+    const command = tokens[index++].toUpperCase();
+    if (!Object.hasOwn(arity, command)) throw new Error('unknown contour.pathData command');
+    const values = [];
+    while (index < tokens.length && !/^[a-zA-Z]$/.test(tokens[index])) {
+      values.push(finiteNumber(Number(tokens[index++]), 'pathData coordinate', -Number.MAX_VALUE, Number.MAX_VALUE));
+    }
+    if (arity[command] === 0 ? values.length !== 0 : !values.length || values.length % arity[command] !== 0) {
+      throw new Error('contour.pathData command has incomplete parameters');
+    }
+    if (command === 'A') {
+      for (let offset = 0; offset < values.length; offset += 7) {
+        for (const flag of [values[offset + 3], values[offset + 4]]) {
+          if (flag !== 0 && flag !== 1) throw new Error('contour.pathData arc flag must be zero or one');
+        }
+      }
+    }
   }
 }
 
-async function main() {
-  const args = parseArgs(process.argv.slice(2));
-  if (!args.pagx) {
-    console.error('svg_browser_gate: --pagx is required');
-    process.exit(2);
+function normalizeCase(value, baseDir = repoRoot, defaults = {}, requireExpectations = true) {
+  checkKeys(value, ['id', 'pagx', 'mode', 'rootSelection', 'animationId', 'times', 'textMode',
+    'category', 'roi', 'expectedEmpty', 'colors', 'contours', 'fonts', 'canvas', 'thresholds', 'coverage'], 'case');
+  const input = { ...defaults, ...value };
+  for (const key of ['times', 'roi', 'colors', 'contours', 'fonts', 'coverage']) {
+    if (input[key] !== undefined && !Array.isArray(input[key])) throw new Error(`case.${key} must be an array`);
   }
-  fs.mkdirSync(args.outDir, { recursive: true });
-  const stem = path.basename(args.pagx, path.extname(args.pagx));
+  if (input.canvas !== undefined) checkKeys(input.canvas, ['width', 'height', 'background', 'scale', 'colorSpace'], 'canvas');
+  if (input.thresholds !== undefined) checkKeys(input.thresholds, Object.keys(defaultThresholds), 'thresholds');
+  const pagx = path.resolve(baseDir, nonemptyString(input.pagx, 'case.pagx'));
+  const derivedId = path.basename(pagx, path.extname(pagx)).replace(/[^a-zA-Z0-9_-]/g, '_');
+  const id = nonemptyString(input.id === undefined ? derivedId : input.id, 'case.id');
+  if (!/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error('case.id may only contain letters digits underscores and hyphens');
+  const mode = enumValue(input.mode === undefined ? (input.times ? 'animated' : 'static') : input.mode,
+    ['static', 'animated'], 'case.mode');
+  const rootSelection = enumValue(input.rootSelection === undefined ? 'default' : input.rootSelection,
+    ['default', 'named', 'all'], 'rootSelection');
+  const animationId = input.animationId === undefined || input.animationId === null ? null :
+    nonemptyString(input.animationId, 'animationId');
+  if ((rootSelection === 'named') !== (animationId !== null)) {
+    throw new Error('named rootSelection requires animationId and other selections forbid it');
+  }
+  const noStaticTime = input.times === undefined || (input.times.length === 1 && input.times[0] === null);
+  if (mode === 'static' && (!noStaticTime || rootSelection !== 'default')) {
+    throw new Error('static cases forbid playback times and animation selection');
+  }
+  const times = mode === 'static' ? [null] : (input.times || [0]);
+  if (!Array.isArray(times) || !times.length) throw new Error('animated times must be a nonempty array');
+  if (mode === 'animated') {
+    for (const time of times) finiteNumber(time, 'time', 0, Number.MAX_SAFE_INTEGER);
+    if (new Set(times).size !== times.length) throw new Error('duplicate case times');
+  }
+  const textMode = enumValue(input.textMode === undefined ? 'fidelity' : input.textMode, ['fidelity', 'native'], 'textMode');
+  const category = enumValue(input.category === undefined ? 'geometry' : input.category, ['geometry', 'text', 'raster'], 'category');
+  const thresholds = thresholdValues({ ...(defaults.thresholds || {}), ...(value.thresholds || {}) });
+  if (textMode === 'native' && thresholds.minSsim < 0.99) {
+    throw new Error('Native text differences cannot be accepted with a low SSIM threshold');
+  }
+  if (requireExpectations && typeof input.expectedEmpty !== 'boolean') {
+    throw new Error('metadata cases require an explicit expectedEmpty boolean');
+  }
+  if (input.expectedEmpty !== undefined && typeof input.expectedEmpty !== 'boolean') {
+    throw new Error('expectedEmpty must be boolean');
+  }
+  const roi = input.roi || [];
+  if (!Array.isArray(roi)) throw new Error('roi must be an array');
+  const regions = roi.map(function validateRegion(region, index) {
+    return normalizeRegion(region, `roi[${index}]`);
+  });
+  const colors = input.colors || [];
+  if (!Array.isArray(colors)) throw new Error('colors must be an array');
+  const colorSamples = colors.map(function validateColor(sample) {
+    checkKeys(sample, ['x', 'y', 'rgba'], 'color sample');
+    const x = finiteNumber(sample.x, 'color.x', 0, Number.MAX_SAFE_INTEGER, true);
+    const y = finiteNumber(sample.y, 'color.y', 0, Number.MAX_SAFE_INTEGER, true);
+    if (!Array.isArray(sample.rgba) || sample.rgba.length !== 4) throw new Error('color.rgba requires four bytes');
+    const rgba = sample.rgba.map(function validateByte(channel) {
+      return finiteNumber(channel, 'color.rgba', 0, 255, true);
+    });
+    return { x, y, rgba };
+  });
+  const contours = input.contours || [];
+  if (!Array.isArray(contours)) throw new Error('contours must be an array');
+  const contourSamples = contours.map(function validateContour(contour) {
+    checkKeys(contour, ['roi', 'bounds', 'area', 'selector', 'pathData', 'matrix', 'positionTolerance', 'paintRGBA', 'fillRule'], 'contour');
+    const region = finiteNumber(contour.roi === undefined ? 0 : contour.roi, 'contour.roi',
+      0, Math.max(0, regions.length - 1), true);
+    checkKeys(contour.bounds, ['x', 'y', 'width', 'height'], 'contour.bounds');
+    const bounds = {};
+    for (const key of ['x', 'y', 'width', 'height']) {
+      bounds[key] = finiteNumber(contour.bounds[key], `contour.bounds.${key}`,
+        key === 'x' || key === 'y' ? -Number.MAX_SAFE_INTEGER : 0, Number.MAX_SAFE_INTEGER);
+    }
+    const selector = nonemptyString(contour.selector, 'contour.selector');
+    const pathData = contour.pathData === undefined || contour.pathData === null ? null :
+      nonemptyString(contour.pathData, 'contour.pathData');
+    if (pathData) validatePathData(pathData);
+    const matrix = contour.matrix === undefined ? [1, 0, 0, 1, 0, 0] : contour.matrix;
+    if (!Array.isArray(matrix) || matrix.length !== 6) throw new Error('contour.matrix requires six finite components');
+    for (const component of matrix) finiteNumber(component, 'contour.matrix', -Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER);
+    const positionTolerance = finiteNumber(contour.positionTolerance === undefined ? 0.0001 : contour.positionTolerance,
+      'contour.positionTolerance', 0, 0.25);
+    const paintRGBA = contour.paintRGBA === undefined ? [0, 0, 0, 255] : contour.paintRGBA;
+    if (!Array.isArray(paintRGBA) || paintRGBA.length !== 4) throw new Error('contour.paintRGBA requires four bytes');
+    for (const channel of paintRGBA) finiteNumber(channel, 'contour.paintRGBA', 0, 255, true);
+    const fillRule = enumValue(contour.fillRule === undefined ? 'nonzero' : contour.fillRule,
+      ['nonzero', 'evenodd'], 'contour.fillRule');
+    return { roi: region, bounds, selector, pathData, matrix: matrix.slice(), positionTolerance,
+      paintRGBA: paintRGBA.slice(), fillRule,
+      area: contour.area === undefined || contour.area === null ? null :
+        finiteNumber(contour.area, 'contour.area', 0, Number.MAX_SAFE_INTEGER) };
+  });
+  const canvas = input.canvas || {};
+  checkKeys(canvas, ['width', 'height', 'background', 'scale', 'colorSpace'], 'canvas');
+  const normalizedCanvas = { background: '#FFFFFF', scale: 1, colorSpace: 'srgb', ...canvas };
+  if (normalizedCanvas.background !== '#FFFFFF' || normalizedCanvas.colorSpace !== 'srgb') {
+    throw new Error('D6 fixes a white sRGB canvas');
+  }
+  finiteNumber(normalizedCanvas.scale, 'canvas.scale', Number.MIN_VALUE, Number.MAX_SAFE_INTEGER);
+  for (const key of ['width', 'height']) {
+    if (normalizedCanvas[key] !== undefined) finiteNumber(normalizedCanvas[key], `canvas.${key}`, 1, 16384, true);
+  }
+  for (const region of regions) {
+    if ((normalizedCanvas.width !== undefined && region.x + region.width > normalizedCanvas.width) ||
+        (normalizedCanvas.height !== undefined && region.y + region.height > normalizedCanvas.height)) {
+      throw new Error('ROI exceeds the declared canvas');
+    }
+  }
+  for (const sample of colorSamples) {
+    if ((normalizedCanvas.width !== undefined && sample.x >= normalizedCanvas.width) ||
+        (normalizedCanvas.height !== undefined && sample.y >= normalizedCanvas.height)) {
+      throw new Error('color sample exceeds the declared canvas');
+    }
+  }
+  const fonts = stringList(input.fonts || [], 'fonts').map(function resolveFont(file) {
+    return path.resolve(baseDir, file);
+  });
+  return { id, pagx, mode, rootSelection, animationId, times: times.slice(), textMode, category,
+    roi: regions, expectedEmpty: input.expectedEmpty || false, colors: colorSamples,
+    contours: contourSamples, fonts, canvas: normalizedCanvas, thresholds,
+    coverage: stringList(input.coverage || [], 'coverage') };
+}
+
+function loadCases(args) {
+  let cases;
+  if (args.cases) {
+    const source = JSON.parse(fs.readFileSync(args.cases, 'utf8'));
+    if (!Array.isArray(source)) {
+      checkKeys(source, ['version', 'cases'], 'case metadata');
+      if (source.version !== 1) throw new Error('case metadata version must be 1');
+    }
+    const values = Array.isArray(source) ? source : source.cases;
+    if (!Array.isArray(values) || !values.length) throw new Error('case metadata list must not be empty');
+    cases = values.map(function parseCase(value) {
+      return normalizeCase(value, path.dirname(args.cases), args.defaults);
+    });
+  } else {
+    const inputs = args.inputs.length ? args.inputs : [path.join(repoRoot, 'resources/layout/constraint_textbox.pagx')];
+    cases = inputs.map(function parseSingle(input, index) {
+      const value = { pagx: input };
+      const at = input.lastIndexOf('@');
+      if (at >= 0) {
+        if (args.defaults.times) throw new Error('case@time conflicts with --time');
+        value.pagx = input.slice(0, at);
+        value.times = [cliNumber(input.slice(at + 1), 'case@time', 0, Number.MAX_SAFE_INTEGER)];
+      }
+      if (inputs.length > 1) {
+        const stem = path.basename(value.pagx, path.extname(value.pagx)).replace(/[^a-zA-Z0-9_-]/g, '_');
+        value.id = `${stem}-${index}`;
+      }
+      const defaults = { ...args.defaults, category: args.defaults.category || 'raster' };
+      return normalizeCase(value, process.cwd(), defaults, false);
+    });
+  }
+  const ids = new Set();
+  for (const item of cases) {
+    if (ids.has(item.id)) throw new Error(`duplicate case id '${item.id}'`);
+    ids.add(item.id);
+  }
+  return cases;
+}
+
+function buildCommands(item, time, svgPath, refPath) {
+  const selection = [];
+  if (item.mode === 'static') selection.push('--svg-no-animation');
+  else if (item.rootSelection === 'named') selection.push('--svg-animation', item.animationId);
+  else if (item.rootSelection === 'all') selection.push('--svg-all-animations');
+  const exportArgs = ['export', '--input', item.pagx, '--format', 'svg', '--output', svgPath,
+    '--svg-text-mode', item.textMode, ...selection];
+  const renderArgs = ['render', item.pagx, '--svg-reference', '--output', refPath,
+    '--background', item.canvas.background, '--scale', String(item.canvas.scale), ...selection];
+  if (item.mode === 'animated') renderArgs.push('--time', String(time));
+  for (const font of item.fonts) {
+    exportArgs.push('--font', font);
+    renderArgs.push('--font', font);
+  }
+  return { exportArgs, renderArgs };
+}
+
+function runPagx(args, commandArgs) {
+  const output = execFileSync(args.pagxBin, commandArgs, {
+    encoding: 'utf8', timeout: args.timeoutMs, maxBuffer: 8 * 1024 * 1024,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  return output;
+}
+
+function parseReferenceMetadata(stdout) {
+  const lines = stdout.split(/\r?\n/);
+  const matches = lines.filter(function metadataLine(line) { return line.startsWith('svg-reference: '); });
+  if (matches.length !== 1) throw new Error('--svg-reference must report one svg-reference JSON metadata line');
+  const result = JSON.parse(matches[0].slice('svg-reference: '.length));
+  if (!result || typeof result !== 'object' || typeof result.backend !== 'string' || !result.backend) {
+    throw new Error('SVG reference did not report its actual rendering backend');
+  }
+  enumValue(result.mode, ['static', 'animated'], 'reference.mode');
+  enumValue(result.rootSelection, ['default', 'named', 'all'], 'reference.rootSelection');
+  if (result.mode === 'static' ? result.time !== null :
+      typeof result.time !== 'number' || !Number.isFinite(result.time) || result.time < 0) {
+    throw new Error('reference.time must be null for static output or a finite animation time');
+  }
+  if (!Array.isArray(result.fonts)) throw new Error('reference must report a fonts supply fingerprint array');
+  return result;
+}
+
+function hashBytes(bytes) {
+  return crypto.createHash('sha256').update(bytes).digest('hex');
+}
+
+async function fingerprint(file) {
+  const hash = crypto.createHash('sha256');
+  const stream = fs.createReadStream(file);
+  let size = 0;
+  for await (const chunk of stream) { hash.update(chunk); size += chunk.length; }
+  return { path: fs.realpathSync(file), sha256: hash.digest('hex'), bytes: size };
+}
+
+async function lockedChromium() {
+  const lockPath = path.join(snapshotRoot, 'package-lock.json');
+  const lock = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+  const packages = {};
+  for (const name of ['playwright', 'playwright-core']) {
+    const expected = lock.packages && lock.packages[`node_modules/${name}`];
+    const installed = JSON.parse(fs.readFileSync(path.join(snapshotRoot, 'node_modules', name, 'package.json'), 'utf8'));
+    if (!expected || installed.version !== expected.version) {
+      throw new Error(`${name} does not match package-lock.json; install the locked dependencies`);
+    }
+    packages[name] = { version: installed.version, integrity: expected.integrity };
+  }
+  const coreRoot = path.join(snapshotRoot, 'node_modules/playwright-core');
+  const manifestPath = path.join(coreRoot, 'browsers.json');
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  const descriptor = manifest.browsers.find(function chromiumEntry(value) { return value.name === 'chromium'; });
+  if (!descriptor) throw new Error('locked Playwright has no Chromium descriptor');
+  const { chromium } = require(path.join(snapshotRoot, 'node_modules/playwright'));
+  const executable = chromium.executablePath();
+  if (!fs.existsSync(executable)) {
+    throw new Error('locked Playwright Chromium is missing; install its matching browser binary before running this gate');
+  }
+  const revision = executable.match(/chromium[-_]([0-9]+)/);
+  const revisions = [descriptor.revision, ...Object.values(descriptor.revisionOverrides || {})];
+  if (!revision || !revisions.includes(revision[1])) throw new Error('Chromium executable revision does not match locked Playwright');
+  return { chromium, expectedVersion: descriptor.browserVersion, environment: {
+    packages, lockfileVersion: lock.lockfileVersion, lockfile: await fingerprint(lockPath),
+    browserManifest: await fingerprint(manifestPath), revision: revision[1],
+    executable: await fingerprint(executable),
+  } };
+}
+
+/** Arc-length speed bounds cover every point between probes; insufficient budget cannot certify. */
+function certifyArcContour(actual, expected, tolerance, maxIntervals = 16384) {
+  function matrixNorm(matrix) {
+    const a = matrix[0], b = matrix[1], c = matrix[2], d = matrix[3];
+    const first = a * a + b * b, second = c * c + d * d, cross = a * c + b * d;
+    return Math.sqrt((first + second + Math.hypot(first - second, 2 * cross)) / 2);
+  }
+  function transformed(model, fraction) {
+    const point = model.pointAt(fraction);
+    const m = model.matrix;
+    return { x: m[0] * point.x + m[2] * point.y + m[4],
+      y: m[1] * point.x + m[3] * point.y + m[5] };
+  }
+  if (actual.sameGeometry && actual.localBounds) {
+    const box = actual.localBounds;
+    const x = Math.max(Math.abs(box.x), Math.abs(box.x + box.width));
+    const y = Math.max(Math.abs(box.y), Math.abs(box.y + box.height));
+    const a = actual.matrix, b = expected.matrix;
+    const dx = Math.abs(a[0] - b[0]) * x + Math.abs(a[2] - b[2]) * y + Math.abs(a[4] - b[4]);
+    const dy = Math.abs(a[1] - b[1]) * x + Math.abs(a[3] - b[3]) * y + Math.abs(a[5] - b[5]);
+    const bound = Math.hypot(dx, dy);
+    return { passed: Number.isFinite(bound) && bound <= tolerance, bound: Number.isFinite(bound) ? bound : null,
+      intervals: 0, method: 'identical-geometry-affine-bound' };
+  }
+  const speed = actual.arcLength * matrixNorm(actual.matrix) + expected.arcLength * matrixNorm(expected.matrix);
+  if (!Number.isFinite(speed) || speed < 0) return { passed: false, bound: null, reason: 'non-finite geometry' };
+  const pending = [{ start: 0, end: 1, depth: 0 }];
+  let intervals = 0, bound = 0;
+  while (pending.length) {
+    if (++intervals > maxIntervals) return { passed: false, bound: null, intervals, reason: 'contour budget exhausted' };
+    const interval = pending.pop();
+    const middle = (interval.start + interval.end) / 2;
+    const a = transformed(actual, middle), b = transformed(expected, middle);
+    const distance = Math.hypot(a.x - b.x, a.y - b.y);
+    if (!Number.isFinite(distance) || distance > tolerance) {
+      return { passed: false, bound: Number.isFinite(distance) ? distance : null, intervals, reason: 'contour displacement' };
+    }
+    const upper = distance + speed * (interval.end - interval.start) / 2;
+    if (upper <= tolerance) { bound = Math.max(bound, upper); continue; }
+    if (interval.depth === 24) return { passed: false, bound: null, intervals, reason: 'contour subdivision exhausted' };
+    pending.push({ start: interval.start, end: middle, depth: interval.depth + 1 },
+      { start: middle, end: interval.end, depth: interval.depth + 1 });
+  }
+  return { passed: true, bound, intervals, method: 'svg-arclength-lipschitz-bound' };
+}
+
+function freezeAtDocumentReady() {
+  function freezeSvg() {
+    const svg = document.querySelector('svg');
+    if (svg) { svg.pauseAnimations(); svg.setCurrentTime(0); }
+  }
+  document.addEventListener('DOMContentLoaded', freezeSvg, { once: true });
+}
+
+async function settleSvg(options) {
+  const svg = document.querySelector('svg');
+  if (!svg) throw new Error('export did not produce an SVG root');
+  document.documentElement.style.background = '#fff';
+  document.documentElement.style.margin = '0';
+  if (document.body) { document.body.style.background = '#fff'; document.body.style.margin = '0'; }
+  svg.style.background = '#fff';
+  svg.style.display = 'block';
+  const initialBounds = svg.getBoundingClientRect();
+  if (options.scale !== 1) {
+    if (!svg.hasAttribute('viewBox')) throw new Error('scaled SVG reference requires a viewBox');
+    svg.style.width = `${initialBounds.width * options.scale}px`;
+    svg.style.height = `${initialBounds.height * options.scale}px`;
+  }
+  const resources = [];
+  for (const element of svg.querySelectorAll('image')) {
+    const href = element.getAttribute('href') || element.getAttributeNS('http://www.w3.org/1999/xlink', 'href');
+    if (!href) throw new Error('SVG image has no resource');
+    const source = new URL(href, document.baseURI).href;
+    const image = new Image();
+    await new Promise(function awaitImage(resolve, reject) {
+      const timer = setTimeout(function imageTimeout() { reject(new Error('SVG image load timed out')); }, options.timeoutMs);
+      image.onload = function imageLoaded() { clearTimeout(timer); resolve(); };
+      image.onerror = function imageFailed() { clearTimeout(timer); reject(new Error('SVG image failed to load')); };
+      image.src = source;
+    });
+    await image.decode();
+    if (!image.naturalWidth || !image.naturalHeight) throw new Error('SVG image decoded empty pixels');
+    resources.push({ source, width: image.naturalWidth, height: image.naturalHeight });
+  }
+  const fontLoads = [];
+  for (const face of document.fonts) fontLoads.push(face.load());
+  fontLoads.push(document.fonts.ready);
+  let fontTimer;
+  await Promise.race([Promise.all(fontLoads), new Promise(function awaitFonts(resolve, reject) {
+    fontTimer = setTimeout(function fontsTimeout() { reject(new Error('SVG font loading timed out')); }, options.timeoutMs);
+  })]);
+  clearTimeout(fontTimer);
+  const fonts = [];
+  for (const face of document.fonts) {
+    if (face.status === 'error') throw new Error(`SVG font failed: ${face.family}`);
+    fonts.push({ family: face.family, style: face.style, weight: face.weight, status: face.status });
+  }
+  svg.pauseAnimations();
+  svg.setCurrentTime(options.time === null ? 0 : options.time);
+  await new Promise(function firstPaint(resolve) { requestAnimationFrame(resolve); });
+  await new Promise(function secondPaint(resolve) { requestAnimationFrame(resolve); });
+  const rect = svg.getBoundingClientRect();
+  const fontRules = [], fontSources = [];
+  let localFontSources = false;
+  function collectFontRules(rules) {
+    for (const rule of rules) {
+      if (rule.type !== CSSRule.FONT_FACE_RULE) {
+        if (rule.cssRules) collectFontRules(rule.cssRules);
+        continue;
+      }
+      fontRules.push(rule.cssText);
+      const sourceList = rule.style.getPropertyValue('src');
+      if (/local\s*\(/i.test(sourceList)) localFontSources = true;
+      const urls = /url\((?:"([^"]*)"|'([^']*)'|([^)]*))\)/g;
+      let match;
+      while ((match = urls.exec(sourceList)) !== null) {
+        const source = match[1] || match[2] || match[3].trim();
+        fontSources.push({ source: new URL(source, document.baseURI).href });
+      }
+    }
+  }
+  for (const style of document.querySelectorAll('style')) collectFontRules(style.sheet.cssRules);
+  // The gate loads a standalone SVG document, so createElement would return a null-namespace
+  // element without canvas APIs; create the probe canvases in the XHTML namespace instead.
+  const colorCanvas = document.createElementNS('http://www.w3.org/1999/xhtml', 'canvas');
+  const colorContext = colorCanvas.getContext('2d', { colorSpace: 'srgb' });
+  const gl = document.createElementNS('http://www.w3.org/1999/xhtml', 'canvas').getContext('webgl');
+  const debug = gl && gl.getExtension('WEBGL_debug_renderer_info');
+  return { box: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+    resources, fonts, fontRules, fontSources, localFontSources,
+    deviceScaleFactor: devicePixelRatio,
+    canvasColorAttributes: colorContext.getContextAttributes(),
+    browserGpu: gl ? { version: gl.getParameter(gl.VERSION),
+      renderer: gl.getParameter(debug ? debug.UNMASKED_RENDERER_WEBGL : gl.RENDERER) } : null,
+  };
+}
+
+function inspectSvgGeometry(options) {
+  const svg = document.querySelector('svg');
+  function paintVisible(element) {
+    for (let current = element; current; current = current.parentElement) {
+      if (['defs', 'mask', 'clippath', 'pattern', 'symbol'].includes(current.localName.toLowerCase())) return false;
+      const style = getComputedStyle(current);
+      if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false;
+      if (current === svg) break;
+    }
+    return true;
+  }
+  function canonicalPath(data) {
+    if (!data) return null;
+    const tokens = data.match(/[a-zA-Z]|[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/g);
+    return tokens.map(function canonicalToken(token) { return /^[a-zA-Z]$/.test(token) ? token : String(Number(token)); }).join(' ');
+  }
+  function transformedBounds(box, matrix) {
+    const points = [new DOMPoint(box.x, box.y), new DOMPoint(box.x + box.width, box.y),
+      new DOMPoint(box.x, box.y + box.height), new DOMPoint(box.x + box.width, box.y + box.height)];
+    let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+    for (const point of points) {
+      const mapped = point.matrixTransform(matrix);
+      left = Math.min(left, mapped.x); top = Math.min(top, mapped.y);
+      right = Math.max(right, mapped.x); bottom = Math.max(bottom, mapped.y);
+    }
+    return { x: left, y: top, width: right - left, height: bottom - top };
+  }
+  function solidPaintRGBA(element) {
+    const style = getComputedStyle(element);
+    let color = style.fill === 'currentcolor' ? style.color : style.fill;
+    if (color === 'none' || color.includes('url(')) return null;
+    let colorAlpha = 1;
+    const rgb = color.match(/^rgba?\((.*)\)$/i);
+    if (rgb) {
+      const parts = rgb[1].trim().split(/[\s,/]+/);
+      if (parts.length === 4) {
+        colorAlpha = parseFloat(parts[3]) / (parts[3].endsWith('%') ? 100 : 1);
+      }
+      color = `rgb(${parts.slice(0, 3).join(' ')})`;
+    } else if (color.includes('/')) {
+      const slash = color.lastIndexOf('/');
+      const alpha = color.slice(slash + 1, color.lastIndexOf(')')).trim();
+      colorAlpha = parseFloat(alpha) / (alpha.endsWith('%') ? 100 : 1);
+      color = color.slice(0, slash).trim() + ')';
+    }
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 1;
+    const context = canvas.getContext('2d', { colorSpace: 'srgb' });
+    context.fillStyle = color;
+    context.fillRect(0, 0, 1, 1);
+    const rgba = Array.from(context.getImageData(0, 0, 1, 1).data);
+    let opacity = colorAlpha * parseFloat(style.fillOpacity) / (style.fillOpacity.endsWith('%') ? 100 : 1);
+    for (let current = element; current; current = current.parentElement) {
+      const value = getComputedStyle(current).opacity;
+      opacity *= parseFloat(value) / (value.endsWith('%') ? 100 : 1);
+      if (current === svg) break;
+    }
+    if (!Number.isFinite(opacity)) throw new Error('non-finite SVG paint opacity');
+    rgba[3] = Math.round(rgba[3] * Math.max(0, Math.min(1, opacity)));
+    return rgba;
+  }
+  const geometries = Array.from(svg.querySelectorAll('path,rect,circle,ellipse,line,polyline,polygon')).filter(paintVisible);
+  const otherPaint = Array.from(svg.querySelectorAll('image,text,use,foreignObject')).filter(paintVisible);
+  let dependentPaint = false;
+  for (const element of geometries) {
+    const paint = getComputedStyle(element);
+    if ((paint.stroke !== 'none' && parseFloat(paint.strokeWidth) > 0 && Number(paint.strokeOpacity) > 0) ||
+        paint.fill.includes('url(') ||
+        [paint.markerStart, paint.markerMid, paint.markerEnd].some(function marker(value) { return value && value !== 'none'; })) {
+      dependentPaint = true;
+    }
+    for (let current = element; current; current = current.parentElement) {
+      const style = getComputedStyle(current);
+      if ((style.clipPath && style.clipPath !== 'none') || (style.maskImage && style.maskImage !== 'none') ||
+          (style.filter && style.filter !== 'none')) dependentPaint = true;
+      if (current === svg) break;
+    }
+  }
+  const covered = new Set();
+  const witnesses = [];
+  const rootInverse = svg.getScreenCTM().inverse();
+  for (const witness of options.contours) {
+    const matches = svg.querySelectorAll(witness.selector);
+    if (matches.length !== 1) throw new Error(`contour selector must match exactly one geometry: ${witness.selector}`);
+    const element = matches[0];
+    if (!geometries.includes(element) || typeof element.getTotalLength !== 'function') {
+      throw new Error(`contour selector is not visible SVG geometry: ${witness.selector}`);
+    }
+    const local = element.getBBox();
+    const matrix = rootInverse.multiply(element.getScreenCTM());
+    const actualMatrix = [matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f];
+    const bounds = transformedBounds(local, matrix);
+    const paintRGBA = solidPaintRGBA(element);
+    let paintError = paintRGBA ? 0 : Infinity;
+    if (paintRGBA) {
+      for (let channel = 0; channel < 4; channel++) paintError = Math.max(paintError,
+        Math.abs(paintRGBA[channel] - witness.paintRGBA[channel]));
+    }
+    const fillRuleMatches = getComputedStyle(element).fillRule === witness.fillRule;
+    let positionError = Math.max(Math.abs(bounds.x - witness.bounds.x), Math.abs(bounds.y - witness.bounds.y),
+      Math.abs(bounds.x + bounds.width - witness.bounds.x - witness.bounds.width),
+      Math.abs(bounds.y + bounds.height - witness.bounds.y - witness.bounds.height));
+    let certificate = null;
+    if (witness.pathData) {
+      const expected = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      expected.setAttribute('d', witness.pathData);
+      const actualLength = element.getTotalLength(), expectedLength = expected.getTotalLength();
+      const computed = getComputedStyle(element).d;
+      const match = computed && computed.match(/^path\((?:nonzero,\s*|evenodd,\s*)?(["'])(.*)\1\)$/);
+      const actualPath = match ? match[2] : computed === 'none' ? null : element.getAttribute('d');
+      const animatedGeometry = svg.querySelector('animate[attributeName="d"],set[attributeName="d"]');
+      const sameGeometry = actualPath !== null && (!animatedGeometry || Boolean(match)) &&
+        canonicalPath(actualPath) === canonicalPath(witness.pathData);
+      const discontinuous = (witness.pathData.match(/[mM]/g) || []).length !== 1 ||
+        (actualPath && (actualPath.match(/[mM]/g) || []).length !== 1);
+      const actualModel = { arcLength: actualLength, matrix: actualMatrix, sameGeometry,
+        localBounds: { x: local.x, y: local.y, width: local.width, height: local.height },
+        pointAt: function actualPoint(fraction) { return element.getPointAtLength(fraction * actualLength); } };
+      const expectedModel = { arcLength: expectedLength, matrix: witness.matrix,
+        pointAt: function expectedPoint(fraction) { return expected.getPointAtLength(fraction * expectedLength); } };
+      certificate = discontinuous && !sameGeometry ?
+        { passed: false, bound: null, reason: 'changed discontinuous contour needs per-subpath witnesses' } :
+        globalThis.svgGateCertifyContour(actualModel, expectedModel, options.maxEdgeDistance);
+      if (certificate.passed) covered.add(element);
+    }
+    if (!Number.isFinite(positionError)) positionError = null;
+    witnesses.push({ selector: witness.selector, bounds, positionError, certificate, paintRGBA,
+      paintError: Number.isFinite(paintError) ? paintError : null, fillRuleMatches,
+      passed: positionError !== null && positionError <= witness.positionTolerance &&
+        paintError <= options.maxChannelDelta && fillRuleMatches && (!certificate || certificate.passed) });
+  }
+  const textFamilies = otherPaint.filter(function nativeText(element) { return element.localName === 'text'; })
+    .map(function textFamily(element) { return getComputedStyle(element).fontFamily.split(',')[0].trim().replace(/^["']|["']$/g, ''); });
+  return { witnesses, textFamilies, dependentPaint, geometryCount: geometries.length, coveredCount: covered.size,
+    complete: geometries.length > 0 && covered.size === geometries.length && otherPaint.length === 0 && !dependentPaint };
+}
+
+async function rejectExternalResource(route) {
+  await route.abort('blockedbyclient');
+}
+
+async function resourceFingerprint(resource) {
+  if (resource.source.startsWith('data:')) {
+    const comma = resource.source.indexOf(',');
+    const header = resource.source.slice(5, comma);
+    const bytes = header.endsWith(';base64') ? Buffer.from(resource.source.slice(comma + 1), 'base64') :
+      Buffer.from(decodeURIComponent(resource.source.slice(comma + 1)));
+    return { mime: header.split(';')[0], sha256: hashBytes(bytes), bytes: bytes.length,
+      width: resource.width, height: resource.height };
+  }
+  if (!resource.source.startsWith('file:')) throw new Error('gate resources must be bundled data or local files');
+  return { ...await fingerprint(fileURLToPath(resource.source)), width: resource.width, height: resource.height };
+}
+
+function compositePixel(data, index) {
+  const alpha = data[index + 3] / 255;
+  return [Math.round(data[index] * alpha + 255 * (1 - alpha)),
+    Math.round(data[index + 1] * alpha + 255 * (1 - alpha)),
+    Math.round(data[index + 2] * alpha + 255 * (1 - alpha)), 255];
+}
+
+function pixelDeviation(pixel, index = 0) {
+  return Math.max(255 - pixel[index], 255 - pixel[index + 1], 255 - pixel[index + 2]);
+}
+
+function regionPixels(image, region) {
+  if (region.x + region.width > image.width || region.y + region.height > image.height) {
+    throw new Error('ROI exceeds the rendered canvas');
+  }
+  const pixels = new Uint8Array(region.width * region.height * 4);
+  for (let y = 0; y < region.height; y++) {
+    for (let x = 0; x < region.width; x++) {
+      const source = ((y + region.y) * image.width + x + region.x) * 4;
+      const target = (y * region.width + x) * 4;
+      const alpha = image.data[source + 3] / 255;
+      for (let channel = 0; channel < 3; channel++) {
+        pixels[target + channel] = Math.round(image.data[source + channel] * alpha + 255 * (1 - alpha));
+      }
+      pixels[target + 3] = 255;
+    }
+  }
+  return pixels;
+}
+
+function coverageAt(coverage, width, height, x, y) {
+  return x < 0 || y < 0 || x >= width || y >= height ? 0 : coverage[y * width + x];
+}
+
+function crossing(first, second, a, b) {
+  const t = (0.5 - first) / (second - first);
+  return { x: a.x + t * (b.x - a.x), y: a.y + t * (b.y - a.y) };
+}
+
+function contourSegments(coverage, width, height) {
+  const segments = [];
+  for (let y = -1; y < height; y++) {
+    for (let x = -1; x < width; x++) {
+      const v0 = coverageAt(coverage, width, height, x, y);
+      const v1 = coverageAt(coverage, width, height, x + 1, y);
+      const v2 = coverageAt(coverage, width, height, x + 1, y + 1);
+      const v3 = coverageAt(coverage, width, height, x, y + 1);
+      if ((v0 >= 0.5) === (v1 >= 0.5) && (v0 >= 0.5) === (v2 >= 0.5) &&
+          (v0 >= 0.5) === (v3 >= 0.5)) continue;
+      const points = [{ x: x + 0.5, y: y + 0.5 }, { x: x + 1.5, y: y + 0.5 },
+        { x: x + 1.5, y: y + 1.5 }, { x: x + 0.5, y: y + 1.5 }];
+      const values = [v0, v1, v2, v3];
+      const hits = [];
+      for (let edge = 0; edge < 4; edge++) {
+        const next = (edge + 1) % 4;
+        if ((values[edge] >= 0.5) !== (values[next] >= 0.5)) {
+          hits.push(crossing(values[edge], values[next], points[edge], points[next]));
+        }
+      }
+      if (hits.length === 2) segments.push({ a: hits[0], b: hits[1] });
+      else if (hits.length === 4) {
+        const center = (values[0] + values[1] + values[2] + values[3]) / 4;
+        if ((center >= 0.5) === (values[0] >= 0.5)) {
+          segments.push({ a: hits[0], b: hits[1] }, { a: hits[2], b: hits[3] });
+        } else segments.push({ a: hits[0], b: hits[3] }, { a: hits[1], b: hits[2] });
+      }
+    }
+  }
+  return segments;
+}
+
+function segmentIndex(segments) {
+  const buckets = new Map();
+  for (const segment of segments) {
+    for (let y = Math.floor(Math.min(segment.a.y, segment.b.y)); y <= Math.floor(Math.max(segment.a.y, segment.b.y)); y++) {
+      for (let x = Math.floor(Math.min(segment.a.x, segment.b.x)); x <= Math.floor(Math.max(segment.a.x, segment.b.x)); x++) {
+        const key = `${x},${y}`;
+        if (!buckets.has(key)) buckets.set(key, []);
+        buckets.get(key).push(segment);
+      }
+    }
+  }
+  return buckets;
+}
+
+function nearbySegments(point, index, radius = 1) {
+  const result = new Set();
+  const x = Math.floor(point.x), y = Math.floor(point.y);
+  for (let dy = -radius; dy <= radius; dy++) {
+    for (let dx = -radius; dx <= radius; dx++) {
+      for (const segment of index.get(`${x + dx},${y + dy}`) || []) result.add(segment);
+    }
+  }
+  return result;
+}
+
+function distanceToSegment(point, segment) {
+  const dx = segment.b.x - segment.a.x, dy = segment.b.y - segment.a.y;
+  const length = dx * dx + dy * dy;
+  const t = length ? Math.max(0, Math.min(1, ((point.x - segment.a.x) * dx + (point.y - segment.a.y) * dy) / length)) : 0;
+  return Math.hypot(point.x - segment.a.x - t * dx, point.y - segment.a.y - t * dy);
+}
+
+function distanceToContour(point, index, radius = 1) {
+  let distance = Infinity;
+  for (const segment of nearbySegments(point, index, radius)) distance = Math.min(distance, distanceToSegment(point, segment));
+  return distance;
+}
+
+/** Convex distance bounds cover entire contour segments, not only sampled endpoints. */
+function boundSegmentDistance(a, b, index, tolerance, depth = 0) {
+  const midpoint = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+  let upper = Infinity;
+  const radius = Math.ceil(tolerance) + 2;
+  for (const segment of nearbySegments(midpoint, index, radius)) {
+    upper = Math.min(upper, Math.max(distanceToSegment(a, segment), distanceToSegment(b, segment)));
+  }
+  if (upper <= tolerance) return upper;
+  if (distanceToContour(midpoint, index, radius) > tolerance || depth === 16) return Infinity;
+  return Math.max(boundSegmentDistance(a, midpoint, index, tolerance, depth + 1),
+    boundSegmentDistance(midpoint, b, index, tolerance, depth + 1));
+}
+
+function contourDistance(first, second, tolerance) {
+  if (!first.length || !second.length) return first.length === second.length ? 0 : Infinity;
+  const firstIndex = segmentIndex(first), secondIndex = segmentIndex(second);
+  let upper = 0;
+  for (const segment of first) upper = Math.max(upper, boundSegmentDistance(segment.a, segment.b, secondIndex, tolerance));
+  for (const segment of second) upper = Math.max(upper, boundSegmentDistance(segment.a, segment.b, firstIndex, tolerance));
+  return upper;
+}
+
+function contourBounds(segments, region) {
+  if (!segments.length) return null;
+  let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+  for (const segment of segments) {
+    for (const point of [segment.a, segment.b]) {
+      left = Math.min(left, point.x); top = Math.min(top, point.y);
+      right = Math.max(right, point.x); bottom = Math.max(bottom, point.y);
+    }
+  }
+  return { x: left + region.x, y: top + region.y, width: right - left, height: bottom - top };
+}
+
+function compareRegion(reference, actual, region, thresholds, category = 'geometry', allowEdgeBand = false) {
+  const first = regionPixels(reference, region), second = regionPixels(actual, region);
+  let contrast = region.contourColor ? pixelDeviation(region.contourColor) : 0;
+  if (!region.contourColor) {
+    for (let index = 0; index < first.length; index += 4) contrast = Math.max(contrast, pixelDeviation(first, index));
+  }
+  const count = first.length / 4;
+  const firstCoverage = new Float64Array(count), secondCoverage = new Float64Array(count);
+  let firstArea = 0, secondArea = 0, firstNonempty = false, secondNonempty = false;
+  for (let index = 0; index < count; index++) {
+    const a = pixelDeviation(first, index * 4), b = pixelDeviation(second, index * 4);
+    firstNonempty = firstNonempty || a > 0;
+    secondNonempty = secondNonempty || b > 0;
+    const ca = contrast ? Math.min(1, a / contrast) : 0;
+    const cb = contrast ? Math.min(1, b / contrast) : 0;
+    firstCoverage[index] = ca; secondCoverage[index] = cb;
+    firstArea += ca; secondArea += cb;
+  }
+  const firstContour = category === 'raster' ? [] : contourSegments(firstCoverage, region.width, region.height);
+  const secondContour = category === 'raster' ? [] : contourSegments(secondCoverage, region.width, region.height);
+  const edgeDistance = contourDistance(firstContour, secondContour, thresholds.maxEdgeDistance);
+  const contour = segmentIndex(firstContour);
+  let maxChannelDeltaOutsideBand = 0;
+  for (let index = 0; index < count; index++) {
+    const point = { x: index % region.width + 0.5, y: Math.floor(index / region.width) + 0.5 };
+    const inBand = allowEdgeBand && category !== 'raster' &&
+      distanceToContour(point, contour, Math.ceil(thresholds.maxEdgeDistance + Math.SQRT1_2)) <=
+        thresholds.maxEdgeDistance + Math.SQRT1_2;
+    if (!inBand) {
+      for (let channel = 0; channel < 4; channel++) {
+        maxChannelDeltaOutsideBand = Math.max(maxChannelDeltaOutsideBand,
+          Math.abs(first[index * 4 + channel] - second[index * 4 + channel]));
+      }
+    }
+  }
+  let perimeter = 0;
+  for (const segment of firstContour) perimeter += Math.hypot(segment.a.x - segment.b.x, segment.a.y - segment.b.y);
+  const areaDelta = Math.abs(firstArea - secondArea);
+  const areaTolerance = perimeter * thresholds.maxEdgeDistance + Math.PI * thresholds.maxEdgeDistance ** 2;
+  const passed = maxChannelDeltaOutsideBand <= thresholds.maxChannelDelta &&
+    (!allowEdgeBand || (edgeDistance <= thresholds.maxEdgeDistance && areaDelta <= areaTolerance));
+  return { region, passed, rasterEdgeDistance: Number.isFinite(edgeDistance) ? edgeDistance : null,
+    rasterContourBounded: Number.isFinite(edgeDistance), allowEdgeBand, maxChannelDeltaOutsideBand,
+    areaDelta, areaTolerance, referenceArea: firstArea, browserArea: secondArea,
+    referenceBounds: contourBounds(firstContour, region), browserBounds: contourBounds(secondContour, region),
+    referenceNonempty: firstNonempty, browserNonempty: secondNonempty };
+}
+
+function compareImages(reference, actual, item, geometry = { complete: false, witnesses: [] }) {
+  if (reference.width !== actual.width || reference.height !== actual.height) throw new Error('browser and oracle canvas dimensions differ');
+  const scale = item.canvas.scale;
+  for (const key of ['width', 'height']) {
+    if (item.canvas[key] !== undefined && reference[key] !== Math.ceil(item.canvas[key] * scale)) {
+      throw new Error(`canvas.${key} differs from metadata`);
+    }
+  }
+  if (geometry.witnesses.length !== item.contours.length) throw new Error('missing direct SVG geometry witnesses');
+  const certified = geometry.complete && geometry.geometryCount > 0 && geometry.coveredCount === geometry.geometryCount &&
+    geometry.witnesses.every(function certificateValid(value) {
+      return value.passed && value.certificate && value.certificate.passed &&
+        Number.isFinite(value.certificate.bound) && value.certificate.bound <= item.thresholds.maxEdgeDistance;
+    });
+  const thresholds = { ...item.thresholds, maxEdgeDistance: item.thresholds.maxEdgeDistance * scale };
+  const whole = { x: 0, y: 0, width: reference.width, height: reference.height };
+  const pixelRegions = item.roi.map(function scaledRegion(region) {
+    const x = Math.floor(region.x * scale), y = Math.floor(region.y * scale);
+    return { x, y, width: Math.ceil((region.x + region.width) * scale) - x,
+      height: Math.ceil((region.y + region.height) * scale) - y, contourColor: region.contourColor };
+  });
+  const regions = [whole, ...pixelRegions].map(function compareRoi(region) {
+    return compareRegion(reference, actual, region, thresholds, item.category, certified);
+  });
+  let passed = regions.every(function passedRegion(region) { return region.passed; }) &&
+    (item.category !== 'geometry' || item.expectedEmpty || certified);
+  if (regions[0].referenceNonempty === item.expectedEmpty || regions[0].browserNonempty === item.expectedEmpty) passed = false;
+  const colorResults = item.colors.map(function compareExpectedColor(sample) {
+    const x = Math.floor((sample.x + 0.5) * scale), y = Math.floor((sample.y + 0.5) * scale);
+    if (x >= reference.width || y >= reference.height) throw new Error('expected color sample is outside canvas');
+    const index = (y * reference.width + x) * 4;
+    const expected = compositePixel(sample.rgba, 0);
+    const a = compositePixel(reference.data, index), b = compositePixel(actual.data, index);
+    let delta = 0;
+    for (let channel = 0; channel < 4; channel++) delta = Math.max(delta, Math.abs(a[channel] - expected[channel]), Math.abs(b[channel] - expected[channel]));
+    return { ...sample, reference: a, browser: b, maxChannelDelta: delta, passed: delta <= item.thresholds.maxChannelDelta };
+  });
+  const contourResults = item.contours.map(function compareExpectedContour(sample, index) {
+    const measured = regions[item.roi.length ? sample.roi + 1 : 0];
+    const witness = geometry.witnesses[index];
+    const areaDelta = sample.area === null ? null : Math.max(
+      Math.abs(measured.referenceArea / (scale * scale) - sample.area),
+      Math.abs(measured.browserArea / (scale * scale) - sample.area));
+    return { ...sample, witness, areaDelta, passed: witness.passed &&
+      (areaDelta === null || areaDelta <= measured.areaTolerance / (scale * scale)) };
+  });
+  passed = passed && colorResults.every(function passedColor(value) { return value.passed; }) &&
+    contourResults.every(function passedContour(value) { return value.passed; });
+  return { passed, geometryBoundCertified: Boolean(certified),
+    pixelPolicy: certified ? 'certified-edge-band' : 'strict-channel-delta',
+    failureReason: item.category === 'geometry' && !item.expectedEmpty && !certified ?
+      'nonempty geometry cases require complete independent contour witnesses' : null,
+    regions, colors: colorResults, contours: contourResults };
+}
+
+function gitSha(directory) {
+  return execFileSync('git', ['-C', directory, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+}
+
+function gitDirty(directory) {
+  return execFileSync('git', ['-C', directory, 'status', '--porcelain'], { encoding: 'utf8' }).trim() !== '';
+}
+
+async function runCase(args, item, time, browser, environment) {
+  const suffix = time === null ? 'static' : `t${String(time).replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+  const stem = `${item.id}-${item.mode}-${item.rootSelection}-${suffix}`;
   const svgPath = path.join(args.outDir, `${stem}.svg`);
   const shotPath = path.join(args.outDir, `${stem}.browser.png`);
   const refPath = path.join(args.outDir, `${stem}.pagx.png`);
   const diffPath = path.join(args.outDir, `${stem}.diff.png`);
   const resultPath = path.join(args.outDir, `${stem}.result.json`);
-
-  runPagx(args, ['export', '--input', args.pagx, '--format', 'svg', '--output', svgPath]);
-  const renderArgs = ['render', args.pagx, '--output', refPath, '--background', '#FFFFFF', '--scale', '1'];
-  if (args.time !== null && Number.isFinite(args.time)) {
-    renderArgs.push('--time', String(args.time));
+  const commands = buildCommands(item, time, svgPath, refPath);
+  runPagx(args, commands.exportArgs);
+  const referenceMetadata = parseReferenceMetadata(runPagx(args, commands.renderArgs));
+  const timeMatches = time === null ? referenceMetadata.time === null :
+    Math.fround(referenceMetadata.time) === Math.fround(time);
+  if (referenceMetadata.mode !== item.mode || referenceMetadata.rootSelection !== item.rootSelection ||
+      !timeMatches || (item.rootSelection === 'named' && referenceMetadata.animationId !== item.animationId)) {
+    throw new Error('SVG reference mode root selection or time does not match the exported case');
   }
-  runPagx(args, renderArgs);
-
-  const bundledChromium = chromium.executablePath();
-  const launchOptions = { headless: true };
-  if (fs.existsSync(bundledChromium)) {
-    launchOptions.executablePath = bundledChromium;
-  } else {
-    // Keep the gate usable on machines without Playwright's bundled browser. The version is then
-    // host-dependent; CI should run `npx playwright install chromium` for a fixed build.
-    launchOptions.channel = 'chrome';
-  }
-  const browser = await chromium.launch(launchOptions);
-  let box = null;
+  const page = await browser.newPage({ viewport: { width: 1400, height: 900 }, deviceScaleFactor: 1, colorScheme: 'light' });
+  page.setDefaultTimeout(args.timeoutMs);
+  let state;
   try {
-    const page = await browser.newPage({
-      viewport: { width: 1400, height: 900 },
-      deviceScaleFactor: 1,
-    });
-    await page.goto('file://' + svgPath, { waitUntil: 'domcontentloaded' });
-    // Pause before the timeline can run to completion: seeking a filled transform animation
-    // backward after it finished leaves Chrome's painted output stale even though getScreenCTM
-    // already reports the new transform.
-    await page.evaluate(() => {
-      const svg = document.querySelector('svg');
-      if (svg && typeof svg.pauseAnimations === 'function') {
-        svg.pauseAnimations();
-        svg.setCurrentTime(0);
-      }
-    });
-    await page.evaluate(() => {
-      document.documentElement.style.background = '#fff';
-      document.documentElement.style.margin = '0';
-      if (document.body) {
-        document.body.style.background = '#fff';
-        document.body.style.margin = '0';
-      }
-      const svg = document.querySelector('svg');
-      if (svg) {
-        svg.style.background = '#fff';
-        svg.style.display = 'block';
-      }
-    });
-    await page.evaluate(async () => {
-      if (document.fonts && document.fonts.ready) {
-        await document.fonts.ready;
-      }
-      const svg = document.querySelector('svg');
-      if (svg && typeof svg.pauseAnimations === 'function') {
-        svg.pauseAnimations();
-      }
-    });
-    if (args.time !== null && Number.isFinite(args.time)) {
-      await page.evaluate((time) => {
-        const svg = document.querySelector('svg');
-        if (svg && typeof svg.setCurrentTime === 'function') {
-          svg.setCurrentTime(time);
+    await page.route(/^https?:\/\//, rejectExternalResource);
+    await page.addInitScript(freezeAtDocumentReady);
+    await page.addInitScript({ content: 'globalThis.svgGateCertifyContour = ' + certifyArcContour.toString() + ';' });
+    await page.goto(pathToFileURL(svgPath).href, { waitUntil: 'domcontentloaded', timeout: args.timeoutMs });
+    state = await page.evaluate(settleSvg,
+      { time: referenceMetadata.time, timeoutMs: args.timeoutMs, scale: item.canvas.scale });
+    state.geometry = await page.evaluate(inspectSvgGeometry,
+      { contours: item.contours, maxEdgeDistance: item.thresholds.maxEdgeDistance,
+        maxChannelDelta: item.thresholds.maxChannelDelta });
+    if (item.textMode === 'native' && state.geometry.textFamilies.length) {
+      const fixedFamilies = state.fonts.filter(function loadedFont(face) { return face.status === 'loaded'; })
+        .map(function fontFamily(face) { return face.family.replace(/^["']|["']$/g, ''); });
+      if (state.localFontSources || !state.fontSources.length || state.geometry.textFamilies.some(function missingFont(family) {
+        return !fixedFamilies.includes(family);
+      })) throw new Error('Native text has unpinned browser font resources; use embedded fixed fonts or Fidelity');
+    }
+    const box = state.box;
+    if (!Number.isFinite(box.width) || !Number.isFinite(box.height) || box.width <= 0 || box.height <= 0 ||
+        box.width > 16384 || box.height > 16384 || box.x !== 0 || box.y !== 0 || state.deviceScaleFactor !== 1) {
+      throw new Error('SVG canvas bounds or device scale differ from the fixed environment');
+    }
+    if (state.canvasColorAttributes.colorSpace !== 'srgb') throw new Error('browser canvas is not sRGB');
+    await page.screenshot({ path: shotPath, clip: { x: 0, y: 0, width: Math.ceil(box.width), height: Math.ceil(box.height) }, omitBackground: false });
+  } finally {
+    await page.close();
+  }
+  const { PNG } = require(path.join(snapshotRoot, 'node_modules/pngjs'));
+  const reference = PNG.sync.read(fs.readFileSync(refPath));
+  const actual = PNG.sync.read(fs.readFileSync(shotPath));
+  const checks = compareImages(reference, actual, item, state.geometry);
+  const { pixelMetrics } = require(path.join(snapshotRoot, 'eval/compare.js'));
+  const metrics = pixelMetrics(refPath, shotPath, diffPath);
+  const globalPassed = metrics.pixelDiffRatio <= item.thresholds.maxPixelDiff &&
+    metrics.meanRgbDelta <= item.thresholds.maxRgbDelta && metrics.ssim >= item.thresholds.minSsim;
+  const declaredFonts = [];
+  for (const font of item.fonts) declaredFonts.push(await fingerprint(font));
+  const resources = [];
+  for (const resource of state.resources) resources.push(await resourceFingerprint(resource));
+  const browserFontResources = [];
+  for (const source of state.fontSources) browserFontResources.push(await resourceFingerprint(source));
+  const fontRules = state.fontRules.map(function fontRuleHash(rule) { return { sha256: hashBytes(rule), bytes: Buffer.byteLength(rule) }; });
+  const result = { case: item, time, svg: svgPath, browserScreenshot: shotPath, reference: refPath,
+    diff: diffPath, commands, environment: { ...environment, reference: referenceMetadata, declaredFonts,
+      browserFonts: state.fonts, browserFontResources, embeddedFontRules: fontRules, resources, browserGpu: state.browserGpu,
+      viewport: { width: 1400, height: 900 }, canvas: { ...item.canvas,
+        logicalWidth: state.box.width / item.canvas.scale, logicalHeight: state.box.height / item.canvas.scale,
+        pixelWidth: actual.width, pixelHeight: actual.height },
+      canvasColorAttributes: state.canvasColorAttributes, deviceScaleFactor: state.deviceScaleFactor },
+    box: state.box, metrics, checks, globalPassed,
+    passed: checks.passed && globalPassed };
+  fs.writeFileSync(resultPath, JSON.stringify(result, null, 2));
+  return result;
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  if (args.help) {
+    console.log('svg_browser_gate: --cases metadata.json | --pagx file [--time seconds] [--root-selection default|named|all] [--animation-id id] [--validate-cases]');
+    return 0;
+  }
+  const cases = loadCases(args);
+  if (args.validateCases) { console.log(JSON.stringify({ version: 1, cases }, null, 2)); return 0; }
+  const locked = await lockedChromium();
+  fs.mkdirSync(args.outDir, { recursive: true });
+  const browser = await locked.chromium.launch({ headless: true, executablePath: locked.environment.executable.path,
+    args: ['--force-color-profile=srgb'] });
+  const results = [];
+  let status = 0;
+  let environment;
+  try {
+    const version = browser.version();
+    if (version !== locked.expectedVersion) throw new Error('actual Chromium version does not match the locked browser manifest');
+    environment = { ...locked.environment, browserVersion: version, nodeVersion: process.version,
+      platform: process.platform, architecture: process.arch, repoSha: gitSha(repoRoot), repoDirty: gitDirty(repoRoot),
+      tgfxSha: gitSha(path.join(repoRoot, 'third_party/tgfx')), tgfxDirty: gitDirty(path.join(repoRoot, 'third_party/tgfx')),
+      pagxExecutable: await fingerprint(args.pagxBin) };
+    for (const item of cases) {
+      for (const time of item.times) {
+        try {
+          const result = await runCase(args, item, time, browser, environment);
+          results.push(result);
+          if (!result.passed && status !== 2) status = 1;
+        } catch (error) {
+          results.push({ case: item, time, passed: false, error: error.message,
+            stderr: error.stderr ? error.stderr.toString() : undefined });
+          status = 2;
         }
-      }, args.time);
-      await page.waitForTimeout(100);
-    }
-    box = await page.evaluate(() => {
-      const svg = document.querySelector('svg');
-      if (!svg) {
-        return null;
       }
-      const rect = svg.getBoundingClientRect();
-      return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
-    });
-    if (box === null || box.width <= 0 || box.height <= 0) {
-      throw new Error('rendered SVG has no measurable bounds');
     }
-    await page.screenshot({
-      path: shotPath,
-      clip: {
-        x: Math.max(0, Math.floor(box.x)),
-        y: Math.max(0, Math.floor(box.y)),
-        width: Math.max(1, Math.ceil(box.width)),
-        height: Math.max(1, Math.ceil(box.height)),
-      },
-      omitBackground: false,
-    });
   } finally {
     await browser.close();
   }
-
-  const metrics = pixelMetrics(refPath, shotPath, diffPath);
-  const result = {
-    pagx: args.pagx,
-    svg: svgPath,
-    browserScreenshot: shotPath,
-    reference: refPath,
-    diff: diffPath,
-    time: args.time,
-    box,
-    metrics,
-    thresholds: {
-      maxPixelDiff: args.maxPixelDiff,
-      maxRgbDelta: args.maxRgbDelta,
-      minSsim: args.minSsim,
-    },
-  };
-  const passed =
-    metrics.pixelDiffRatio <= args.maxPixelDiff &&
-    metrics.meanRgbDelta <= args.maxRgbDelta &&
-    metrics.ssim >= args.minSsim;
-  result.passed = passed;
-  fs.writeFileSync(resultPath, JSON.stringify(result, null, 2));
-  console.log(JSON.stringify(result, null, 2));
-  process.exit(passed ? 0 : 1);
+  const summary = { version: 1, passed: status === 0, environment, results };
+  fs.writeFileSync(path.join(args.outDir, 'results.json'), JSON.stringify(summary, null, 2));
+  console.log(JSON.stringify(summary, null, 2));
+  return status;
 }
 
-main().catch((error) => {
-  console.error('svg_browser_gate: ' + error.message);
-  process.exit(2);
-});
+module.exports = { parseArgs, normalizeCase, loadCases, buildCommands, parseReferenceMetadata,
+  compareRegion, compareImages, certifyArcContour, contourDistance, contourSegments };
+if (require.main === module) {
+  main().then(function finished(status) { process.exitCode = status; }, function failed(error) {
+    console.error('svg_browser_gate: ' + error.message);
+    process.exitCode = 2;
+  });
+}
