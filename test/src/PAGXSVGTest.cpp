@@ -5742,8 +5742,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimPolystarRotationEmitsDataTrack) {
   EXPECT_NE(firstValue, secondValue);
 }
 
-// pointCount changes the vertex list, which one interpolated d track cannot carry.
-PAGX_TEST(PAGXSVGTest, SVGExport_AnimPolystarPointCountRejected) {
+// pointCount changes the vertex list; the exporter emits a dense discrete d track instead of
+// interpolating two different path structures.
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimPolystarPointCountIsDiscrete) {
   auto doc = pagx::PAGXDocument::Make(200, 200);
   auto* layer = doc->makeNode<pagx::Layer>("layer");
   auto* star = doc->makeNode<pagx::Polystar>("star");
@@ -5766,23 +5767,26 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimPolystarPointCountRejected) {
   channel->keyframes.push_back({60, 7.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
   AttachTimeline(layer, "anim");
 
-  std::vector<std::string> warnings;
   pagx::SVGExportOptions strict = {};
   strict.animation.policy = pagx::SVGAnimationPolicy::Strict;
-  auto strictSvg = pagx::SVGExporter::ToSVG(*doc, strict, &warnings);
-  EXPECT_TRUE(strictSvg.empty());
-  bool reported = false;
-  for (const auto& warning : warnings) {
-    reported = reported || warning.find("no SMIL equivalent") != std::string::npos ||
-               warning.find("bakes this element into new geometry") != std::string::npos;
-  }
-  EXPECT_TRUE(reported) << (warnings.empty() ? "no warnings" : warnings[0]);
+  auto strictSvg = pagx::SVGExporter::ToSVG(*doc, strict);
+  ASSERT_NE(strictSvg.find("attributeName=\"d\""), std::string::npos) << strictSvg;
+  EXPECT_NE(strictSvg.find("calcMode=\"discrete\""), std::string::npos) << strictSvg;
+  auto valuesStart = strictSvg.find("values=\"");
+  ASSERT_NE(valuesStart, std::string::npos);
+  valuesStart += 8;
+  auto valuesEnd = strictSvg.find('"', valuesStart);
+  ASSERT_NE(valuesEnd, std::string::npos);
+  auto values = strictSvg.substr(valuesStart, valuesEnd - valuesStart);
+  auto separator = values.find(';');
+  ASSERT_NE(separator, std::string::npos) << values;
+  EXPECT_NE(values.find(';', separator + 1), std::string::npos) << values;
 
   pagx::SVGExportOptions bestEffort = {};
   bestEffort.animation.policy = pagx::SVGAnimationPolicy::BestEffort;
   auto bestEffortSvg = pagx::SVGExporter::ToSVG(*doc, bestEffort);
   EXPECT_NE(bestEffortSvg.find("<path"), std::string::npos);
-  EXPECT_EQ(bestEffortSvg.find("<animate"), std::string::npos);
+  EXPECT_NE(bestEffortSvg.find("attributeName=\"d\""), std::string::npos);
 }
 
 // F8: when the colour's alpha and the painter alpha both animate, fill-opacity carries their

@@ -84,7 +84,7 @@ std::vector<SVGChannelEntry> BuildLedger() {
   // Polystar
   entries.push_back({NodeType::Polystar, "position.x", S, "d track with recomputed placement"});
   entries.push_back({NodeType::Polystar, "position.y", S, "d track with recomputed placement"});
-  entries.push_back({NodeType::Polystar, "pointCount", P, "topology change, needs a d track"});
+  entries.push_back({NodeType::Polystar, "pointCount", S, "discrete d track, topology change"});
   entries.push_back({NodeType::Polystar, "outerRadius", S, "d track, fixed topology"});
   entries.push_back({NodeType::Polystar, "innerRadius", S, "d track, fixed topology"});
   entries.push_back({NodeType::Polystar, "rotation", S, "d track, fixed topology"});

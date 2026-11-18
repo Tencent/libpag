@@ -3234,11 +3234,11 @@ bool SVGAnimationWriter::HasPolystarDataAnimates(const Node* polystar) const {
   }
   for (const auto& binding : *list) {
     const auto& name = binding.channel->name;
-    // pointCount and reversed change the vertex list or its direction, so they cannot be carried
-    // by one interpolated d track.
+    // pointCount changes the vertex list, so it is emitted as a dense discrete d track. The other
+    // channels keep a fixed topology.
     if (name != "rotation" && name != "outerRadius" && name != "innerRadius" &&
         name != "outerRoundness" && name != "innerRoundness" && name != "position.x" &&
-        name != "position.y") {
+        name != "position.y" && name != "pointCount") {
       return false;
     }
   }
@@ -3447,6 +3447,24 @@ bool SVGAnimationWriter::WritePolystarDataAnimates(XMLBuilder& out, const Node* 
     AddWarning("geometry channels on <Polystar> '" + node->id +
                "' use bezier easing; the d track is sampled linearly.");
   }
+  bool topologySensitive = false;
+  for (const auto& binding : *list) {
+    topologySensitive = topologySensitive || binding.channel->name == "pointCount";
+  }
+  if (topologySensitive && !frames.empty()) {
+    // pointCount changes the vertex list between frames, so sample every frame within the track
+    // budget and emit discrete steps instead of one interpolated d animation.
+    auto bounds = std::minmax_element(frames.begin(), frames.end());
+    double first = *bounds.first;
+    double last = *bounds.second;
+    size_t count = static_cast<size_t>(std::max(0.0, last - first)) + 1;
+    size_t cap = std::max<size_t>(2, MaxSamplesForTrack());
+    size_t step = count > cap ? (count + cap - 1) / cap : 1;
+    for (double frame = first; frame <= last; frame += static_cast<double>(step)) {
+      detail.push_back(frame);
+    }
+    detail.push_back(last);
+  }
   if (!detail.empty()) {
     frames.insert(frames.end(), detail.begin(), detail.end());
   }
@@ -3489,6 +3507,8 @@ bool SVGAnimationWriter::WritePolystarDataAnimates(XMLBuilder& out, const Node* 
         snapshot->position.x = *number;
       } else if (name == "position.y") {
         snapshot->position.y = *number;
+      } else if (name == "pointCount") {
+        snapshot->pointCount = std::max(0.0f, *number);
       }
     }
     if (!CheckPolystarPointBudget(snapshot, &_budget, true)) {
@@ -3507,7 +3527,7 @@ bool SVGAnimationWriter::WritePolystarDataAnimates(XMLBuilder& out, const Node* 
   if (sequence.values.size() < 2) {
     return false;
   }
-  if (allHold) {
+  if (allHold || topologySensitive) {
     sequence.discrete = true;
   }
   if (timing.mirror) {
