@@ -1812,4 +1812,5 @@ T11 descriptor（2026-11-18）：
 - `SVGAnimationPlan::SupportsChannel` 改为调用 `IsSVGChannelSupported`，Plan 与 ledger 共用同一判定，删除第二份硬编码 switch；新增 `SVGChannelDescriptorMatchesLedger` 校验 175 行 + Path point + Baked/Unsupported 代表项。
 - `docs/pagx-svg-animation-capabilities.md` 由测试重新生成，新增 Class/Representation 两列；`SVGAnimationCapabilitiesDocIsCurrent` 继续比对仓库文档与生成结果。
 - 验证：`PAGXSVGTest` 296/297（唯一失败为缺基线 `GroupAlphaRoundTripPixels`），核心 371/371。
+- 拒绝告警现在读取 descriptor：class B（3D/bake）明确提示 `finite-scene bake ... disabled`，class U 附带 ledger note，不再统一输出泛化的 “no SMIL equivalent”。
 - 剩余：descriptor 目前是描述性数据，Writer 发射点尚未反查；SDK/CLI 全选项正交、ToFile 的 write/flush/close/replace 故障矩阵与逐站点诊断仍未完成。

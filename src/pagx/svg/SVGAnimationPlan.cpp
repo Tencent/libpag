@@ -255,9 +255,19 @@ std::unique_ptr<SVGAnimationPlan> SVGAnimationPlan::Build(
         }
         if (!SupportsChannel(target.first->nodeType(), channel->name)) {
           plan->_rejected = plan->_rejected || strict;
+          auto descriptor = DescribeSVGChannel(target.first->nodeType(), channel->name);
+          std::string reason;
+          if (descriptor.capability == SVGCapabilityClass::Baked) {
+            reason = " requires a finite-scene bake (class B), which is disabled.";
+          } else {
+            reason = " has no SMIL equivalent for its output dependency";
+            if (!descriptor.note.empty()) {
+              reason += " (" + descriptor.note + ")";
+            }
+            reason += ".";
+          }
           AddWarning(warnings, driver,
-                     "channel '" + channel->name + "' on '" + target.first->id +
-                         "' has no SMIL equivalent for its output dependency.");
+                     "channel '" + channel->name + "' on '" + target.first->id + "'" + reason);
           continue;
         }
         SVGAnimationBinding binding = {};
