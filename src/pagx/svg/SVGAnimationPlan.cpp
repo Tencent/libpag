@@ -27,6 +27,7 @@
 #include "pagx/nodes/Stroke.h"
 #include "pagx/runtime/AnimationEvaluator.h"
 #include "pagx/runtime/Matrix3DDecompose.h"
+#include "pagx/svg/SVGCoverageLedger.h"
 #include "pagx/utils/LayerTransformUtils.h"
 #include "renderer/LayerBuilder.h"
 
@@ -78,62 +79,6 @@ bool IsGroupTransformChannel(const std::string& name) {
          name == "skewAxis";
 }
 
-bool IsSupportedChannel(NodeType type, const std::string& name) {
-  switch (type) {
-    case NodeType::Layer:
-      return name == "alpha" || name == "visible" || IsLayerTransformChannel(name);
-    case NodeType::Group:
-    case NodeType::TextBox:
-      return name == "alpha" || IsGroupTransformChannel(name);
-    case NodeType::Text:
-      return name == "x" || name == "y";
-    case NodeType::TrimPath:
-      return name == "start" || name == "end" || name == "offset";
-    case NodeType::RoundCorner:
-      return name == "radius";
-    case NodeType::Polystar:
-      return name == "rotation" || name == "outerRadius" || name == "innerRadius" ||
-             name == "outerRoundness" || name == "innerRoundness" || name == "position.x" ||
-             name == "position.y";
-    case NodeType::Rectangle:
-      return name == "position.x" || name == "position.y" || name == "size.width" ||
-             name == "size.height" || name == "roundness";
-    case NodeType::Ellipse:
-      return name == "position.x" || name == "position.y" || name == "size.width" ||
-             name == "size.height";
-    case NodeType::Fill:
-      return name == "color" || name == "alpha";
-    case NodeType::SolidColor:
-      return name == "color";
-    case NodeType::ColorStop:
-      return name == "offset" || name == "color";
-    case NodeType::LinearGradient:
-      return name == "startPoint.x" || name == "startPoint.y" || name == "endPoint.x" ||
-             name == "endPoint.y";
-    case NodeType::RadialGradient:
-      return name == "center.x" || name == "center.y" || name == "radius";
-    case NodeType::Stroke:
-      return name == "color" || name == "alpha" || name == "width" || name == "dashOffset" ||
-             name == "miterLimit";
-    case NodeType::BlurFilter:
-      return name == "blurX" || name == "blurY";
-    case NodeType::DropShadowFilter:
-    case NodeType::InnerShadowFilter:
-    case NodeType::DropShadowStyle:
-    case NodeType::InnerShadowStyle:
-      return name == "offsetX" || name == "offsetY" || name == "blurX" || name == "blurY" ||
-             name == "color" || name == "spread";
-    case NodeType::BlendFilter:
-      return name == "color";
-    case NodeType::NoiseFilter:
-    case NodeType::NoiseStyle:
-      return name == "size" || name == "seed" || name == "color" || name == "firstColor" ||
-             name == "secondColor";
-    default:
-      return false;
-  }
-}
-
 }  // namespace
 
 bool SVGAnimationPlan::IsTransformChannel(NodeType type, const std::string& name) {
@@ -143,14 +88,7 @@ bool SVGAnimationPlan::IsTransformChannel(NodeType type, const std::string& name
 }
 
 bool SVGAnimationPlan::SupportsChannel(NodeType type, const std::string& name) {
-  if (type == NodeType::Path) {
-    size_t index = 0;
-    bool isX = false;
-    if (ParsePathPointChannel(name, &index, &isX)) {
-      return true;
-    }
-  }
-  return IsSupportedChannel(type, name);
+  return IsSVGChannelSupported(type, name);
 }
 
 bool SVGAnimationPlan::SelectRootDrivers(PAGXDocument* document, RuntimeBinding* binding,

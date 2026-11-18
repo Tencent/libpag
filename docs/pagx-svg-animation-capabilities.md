@@ -11,325 +11,325 @@ Generated from `SVGChannelLedger()` in `src/pagx/svg/SVGCoverageLedger.cpp`. Do 
 
 ## Layer
 
-| Channel | Status | Notes |
-|---|---|---|
-| `visible` | Supported | animate visibility discrete |
-| `alpha` | Supported | animate opacity on the wrapping g |
-| `blendMode` | Not expressible | mix-blend-mode is a CSS property |
-| `x` | Supported | sampled into the layer matrix |
-| `y` | Supported | sampled into the layer matrix |
-| `z` | Planned | 3D, bake only |
-| `rotation.x` | Planned | 3D, bake only |
-| `rotation.y` | Planned | 3D, bake only |
-| `rotation.z` | Supported | sampled into the layer matrix |
-| `scale.x` | Supported | sampled into the layer matrix |
-| `scale.y` | Supported | sampled into the layer matrix |
-| `scale.z` | Planned | 3D, bake only |
-| `skew.x` | Supported | sampled into the layer matrix |
-| `skew.y` | Supported | sampled into the layer matrix |
-| `perspective` | Planned | 3D, bake only |
-| `matrix` | Supported | decomposed into four animateTransform tracks |
-| `matrix3D` | Planned | 3D, bake only |
-| `anchor.x` | Supported | sampled into the layer matrix |
-| `anchor.y` | Supported | sampled into the layer matrix |
-| `anchor.z` | Planned | 3D, bake only |
+| Channel | Status | Class | Representation | Notes |
+|---|---|---|---|---|
+| `visible` | Supported | N | visibility | animate visibility discrete |
+| `alpha` | Supported | N | opacity | animate opacity on the wrapping g |
+| `blendMode` | Not expressible | U | none | mix-blend-mode is a CSS property |
+| `x` | Supported | N | transform | sampled into the layer matrix |
+| `y` | Supported | N | transform | sampled into the layer matrix |
+| `z` | Planned | B | none | 3D, bake only |
+| `rotation.x` | Planned | B | none | 3D, bake only |
+| `rotation.y` | Planned | B | none | 3D, bake only |
+| `rotation.z` | Supported | N | transform | sampled into the layer matrix |
+| `scale.x` | Supported | N | transform | sampled into the layer matrix |
+| `scale.y` | Supported | N | transform | sampled into the layer matrix |
+| `scale.z` | Planned | B | none | 3D, bake only |
+| `skew.x` | Supported | N | transform | sampled into the layer matrix |
+| `skew.y` | Supported | N | transform | sampled into the layer matrix |
+| `perspective` | Planned | B | none | 3D, bake only |
+| `matrix` | Supported | G | transform | decomposed into four animateTransform tracks |
+| `matrix3D` | Planned | B | none | 3D, bake only |
+| `anchor.x` | Supported | N | transform | sampled into the layer matrix |
+| `anchor.y` | Supported | N | transform | sampled into the layer matrix |
+| `anchor.z` | Planned | B | none | 3D, bake only |
 
 ## Group
 
-| Channel | Status | Notes |
-|---|---|---|
-| `anchor.x` | Supported | pushed down to descendant elements |
-| `anchor.y` | Supported | pushed down to descendant elements |
-| `position.x` | Supported | pushed down to descendant elements |
-| `position.y` | Supported | pushed down to descendant elements |
-| `rotation` | Supported | pushed down to descendant elements |
-| `scale.x` | Supported | pushed down to descendant elements |
-| `scale.y` | Supported | pushed down to descendant elements |
-| `skew` | Supported | pushed down to descendant elements |
-| `skewAxis` | Supported | pushed down to descendant elements |
-| `alpha` | Supported | pushed down as fill/stroke-opacity |
+| Channel | Status | Class | Representation | Notes |
+|---|---|---|---|---|
+| `anchor.x` | Supported | G | transform | pushed down to descendant elements |
+| `anchor.y` | Supported | G | transform | pushed down to descendant elements |
+| `position.x` | Supported | G | transform | pushed down to descendant elements |
+| `position.y` | Supported | G | transform | pushed down to descendant elements |
+| `rotation` | Supported | G | transform | pushed down to descendant elements |
+| `scale.x` | Supported | G | transform | pushed down to descendant elements |
+| `scale.y` | Supported | G | transform | pushed down to descendant elements |
+| `skew` | Supported | G | transform | pushed down to descendant elements |
+| `skewAxis` | Supported | G | transform | pushed down to descendant elements |
+| `alpha` | Supported | N | opacity | pushed down as fill/stroke-opacity |
 
 ## TextBox
 
-| Channel | Status | Notes |
-|---|---|---|
-| `anchor.x` | Supported | pushed down to descendant elements |
-| `anchor.y` | Supported | pushed down to descendant elements |
-| `position.x` | Supported | pushed down to descendant elements |
-| `position.y` | Supported | pushed down to descendant elements |
-| `rotation` | Supported | pushed down to descendant elements |
-| `scale.x` | Supported | pushed down to descendant elements |
-| `scale.y` | Supported | pushed down to descendant elements |
-| `skew` | Supported | pushed down to descendant elements |
-| `skewAxis` | Supported | pushed down to descendant elements |
-| `alpha` | Supported | pushed down as fill/stroke-opacity |
+| Channel | Status | Class | Representation | Notes |
+|---|---|---|---|---|
+| `anchor.x` | Supported | G | transform | pushed down to descendant elements |
+| `anchor.y` | Supported | G | transform | pushed down to descendant elements |
+| `position.x` | Supported | G | transform | pushed down to descendant elements |
+| `position.y` | Supported | G | transform | pushed down to descendant elements |
+| `rotation` | Supported | G | transform | pushed down to descendant elements |
+| `scale.x` | Supported | G | transform | pushed down to descendant elements |
+| `scale.y` | Supported | G | transform | pushed down to descendant elements |
+| `skew` | Supported | G | transform | pushed down to descendant elements |
+| `skewAxis` | Supported | G | transform | pushed down to descendant elements |
+| `alpha` | Supported | N | opacity | pushed down as fill/stroke-opacity |
 
 ## Rectangle
 
-| Channel | Status | Notes |
-|---|---|---|
-| `position.x` | Supported | animate x on the rect |
-| `position.y` | Supported | animate y on the rect |
-| `size.width` | Supported | animate width on the rect |
-| `size.height` | Supported | animate height on the rect |
-| `roundness` | Supported | animate rx and ry |
+| Channel | Status | Class | Representation | Notes |
+|---|---|---|---|---|
+| `position.x` | Supported | N | attribute | animate x on the rect |
+| `position.y` | Supported | N | attribute | animate y on the rect |
+| `size.width` | Supported | N | attribute | animate width on the rect |
+| `size.height` | Supported | N | attribute | animate height on the rect |
+| `roundness` | Supported | N | attribute | animate rx and ry |
 
 ## Ellipse
 
-| Channel | Status | Notes |
-|---|---|---|
-| `position.x` | Supported | animate cx |
-| `position.y` | Supported | animate cy |
-| `size.width` | Supported | animate r or rx |
-| `size.height` | Supported | animate r or ry |
+| Channel | Status | Class | Representation | Notes |
+|---|---|---|---|---|
+| `position.x` | Supported | N | attribute | animate cx |
+| `position.y` | Supported | N | attribute | animate cy |
+| `size.width` | Supported | N | attribute | animate r or rx |
+| `size.height` | Supported | N | attribute | animate r or ry |
 
 ## Polystar
 
-| Channel | Status | Notes |
-|---|---|---|
-| `position.x` | Supported | d track with recomputed placement |
-| `position.y` | Supported | d track with recomputed placement |
-| `pointCount` | Planned | topology change, needs a d track |
-| `outerRadius` | Supported | d track, fixed topology |
-| `innerRadius` | Supported | d track, fixed topology |
-| `rotation` | Supported | d track, fixed topology |
-| `outerRoundness` | Supported | d track on the baked path, fixed topology |
-| `innerRoundness` | Supported | d track on the baked path, fixed topology |
+| Channel | Status | Class | Representation | Notes |
+|---|---|---|---|---|
+| `position.x` | Supported | G | sampled-data | d track with recomputed placement |
+| `position.y` | Supported | G | sampled-data | d track with recomputed placement |
+| `pointCount` | Planned | U | none | topology change, needs a d track |
+| `outerRadius` | Supported | G | sampled-data | d track, fixed topology |
+| `innerRadius` | Supported | G | sampled-data | d track, fixed topology |
+| `rotation` | Supported | G | sampled-data | d track, fixed topology |
+| `outerRoundness` | Supported | G | sampled-data | d track on the baked path, fixed topology |
+| `innerRoundness` | Supported | G | sampled-data | d track on the baked path, fixed topology |
 
 ## Text
 
-| Channel | Status | Notes |
-|---|---|---|
-| `text` | Planned | layout reshape, bake only |
-| `x` | Supported | wrapping g translate, no reshape |
-| `y` | Supported | wrapping g translate, no reshape |
-| `fontFamily` | Planned | layout reshape, bake only |
-| `fontStyle` | Planned | layout reshape, bake only |
-| `fontSize` | Planned | layout reshape, bake only |
-| `letterSpacing` | Planned | layout reshape, bake only |
-| `fauxBold` | Planned | layout reshape, bake only |
-| `fauxItalic` | Planned | layout reshape, bake only |
+| Channel | Status | Class | Representation | Notes |
+|---|---|---|---|---|
+| `text` | Planned | B | none | layout reshape, bake only |
+| `x` | Supported | N | attribute | wrapping g translate, no reshape |
+| `y` | Supported | N | attribute | wrapping g translate, no reshape |
+| `fontFamily` | Planned | B | none | layout reshape, bake only |
+| `fontStyle` | Planned | B | none | layout reshape, bake only |
+| `fontSize` | Planned | B | none | layout reshape, bake only |
+| `letterSpacing` | Planned | B | none | layout reshape, bake only |
+| `fauxBold` | Planned | B | none | layout reshape, bake only |
+| `fauxItalic` | Planned | B | none | layout reshape, bake only |
 
 ## Fill
 
-| Channel | Status | Notes |
-|---|---|---|
-| `color` | Supported | animate fill and fill-opacity (solid only) |
-| `alpha` | Supported | animate fill-opacity |
+| Channel | Status | Class | Representation | Notes |
+|---|---|---|---|---|
+| `color` | Supported | N | attribute | animate fill and fill-opacity (solid only) |
+| `alpha` | Supported | N | opacity | animate fill-opacity |
 
 ## Stroke
 
-| Channel | Status | Notes |
-|---|---|---|
-| `color` | Supported | animate stroke and stroke-opacity |
-| `width` | Supported | animate stroke-width |
-| `alpha` | Supported | animate stroke-opacity |
-| `miterLimit` | Supported | animate stroke-miterlimit |
-| `dashOffset` | Supported | animate stroke-dashoffset |
+| Channel | Status | Class | Representation | Notes |
+|---|---|---|---|---|
+| `color` | Supported | N | attribute | animate stroke and stroke-opacity |
+| `width` | Supported | N | attribute | animate stroke-width |
+| `alpha` | Supported | N | opacity | animate stroke-opacity |
+| `miterLimit` | Supported | N | attribute | animate stroke-miterlimit |
+| `dashOffset` | Supported | N | attribute | animate stroke-dashoffset |
 
 ## TrimPath
 
-| Channel | Status | Notes |
-|---|---|---|
-| `start` | Supported | baked into the sibling shape d track |
-| `end` | Supported | baked into the sibling shape d track |
-| `offset` | Supported | baked into the sibling shape d track |
+| Channel | Status | Class | Representation | Notes |
+|---|---|---|---|---|
+| `start` | Supported | G | sampled-data | baked into the sibling shape d track |
+| `end` | Supported | G | sampled-data | baked into the sibling shape d track |
+| `offset` | Supported | G | sampled-data | baked into the sibling shape d track |
 
 ## RoundCorner
 
-| Channel | Status | Notes |
-|---|---|---|
-| `radius` | Supported | baked into the sibling shape d track |
+| Channel | Status | Class | Representation | Notes |
+|---|---|---|---|---|
+| `radius` | Supported | G | sampled-data | baked into the sibling shape d track |
 
 ## Repeater
 
-| Channel | Status | Notes |
-|---|---|---|
-| `copies` | Planned | structural, bake only |
-| `offset` | Planned | per-copy transform, not implemented |
-| `anchor.x` | Planned | per-copy transform, not implemented |
-| `anchor.y` | Planned | per-copy transform, not implemented |
-| `position.x` | Planned | per-copy transform, not implemented |
-| `position.y` | Planned | per-copy transform, not implemented |
-| `rotation` | Planned | per-copy transform, not implemented |
-| `scale.x` | Planned | per-copy transform, not implemented |
-| `scale.y` | Planned | per-copy transform, not implemented |
-| `startAlpha` | Planned | per-copy alpha, not implemented |
-| `endAlpha` | Planned | per-copy alpha, not implemented |
+| Channel | Status | Class | Representation | Notes |
+|---|---|---|---|---|
+| `copies` | Planned | B | none | structural, bake only |
+| `offset` | Planned | U | none | per-copy transform, not implemented |
+| `anchor.x` | Planned | U | none | per-copy transform, not implemented |
+| `anchor.y` | Planned | U | none | per-copy transform, not implemented |
+| `position.x` | Planned | U | none | per-copy transform, not implemented |
+| `position.y` | Planned | U | none | per-copy transform, not implemented |
+| `rotation` | Planned | U | none | per-copy transform, not implemented |
+| `scale.x` | Planned | U | none | per-copy transform, not implemented |
+| `scale.y` | Planned | U | none | per-copy transform, not implemented |
+| `startAlpha` | Planned | U | none | per-copy alpha, not implemented |
+| `endAlpha` | Planned | U | none | per-copy alpha, not implemented |
 
 ## TextModifier
 
-| Channel | Status | Notes |
-|---|---|---|
-| `anchor.x` | Planned | per-glyph transform, bake only |
-| `anchor.y` | Planned | per-glyph transform, bake only |
-| `position.x` | Planned | per-glyph transform, bake only |
-| `position.y` | Planned | per-glyph transform, bake only |
-| `rotation` | Planned | per-glyph transform, bake only |
-| `scale.x` | Planned | per-glyph transform, bake only |
-| `scale.y` | Planned | per-glyph transform, bake only |
-| `skew` | Planned | per-glyph transform, bake only |
-| `skewAxis` | Planned | per-glyph transform, bake only |
-| `alpha` | Planned | per-glyph style, bake only |
-| `fillColor` | Planned | per-glyph style, bake only |
-| `strokeColor` | Planned | per-glyph style, bake only |
-| `strokeWidth` | Planned | per-glyph style, bake only |
+| Channel | Status | Class | Representation | Notes |
+|---|---|---|---|---|
+| `anchor.x` | Planned | B | none | per-glyph transform, bake only |
+| `anchor.y` | Planned | B | none | per-glyph transform, bake only |
+| `position.x` | Planned | B | none | per-glyph transform, bake only |
+| `position.y` | Planned | B | none | per-glyph transform, bake only |
+| `rotation` | Planned | B | none | per-glyph transform, bake only |
+| `scale.x` | Planned | B | none | per-glyph transform, bake only |
+| `scale.y` | Planned | B | none | per-glyph transform, bake only |
+| `skew` | Planned | B | none | per-glyph transform, bake only |
+| `skewAxis` | Planned | B | none | per-glyph transform, bake only |
+| `alpha` | Planned | B | none | per-glyph style, bake only |
+| `fillColor` | Planned | B | none | per-glyph style, bake only |
+| `strokeColor` | Planned | B | none | per-glyph style, bake only |
+| `strokeWidth` | Planned | B | none | per-glyph style, bake only |
 
 ## RangeSelector
 
-| Channel | Status | Notes |
-|---|---|---|
-| `start` | Planned | glyph factor, not implemented |
-| `end` | Planned | glyph factor, not implemented |
-| `offset` | Planned | glyph factor, not implemented |
-| `easeIn` | Planned | glyph factor, not implemented |
-| `easeOut` | Planned | glyph factor, not implemented |
-| `weight` | Planned | glyph factor, not implemented |
+| Channel | Status | Class | Representation | Notes |
+|---|---|---|---|---|
+| `start` | Planned | U | none | glyph factor, not implemented |
+| `end` | Planned | U | none | glyph factor, not implemented |
+| `offset` | Planned | U | none | glyph factor, not implemented |
+| `easeIn` | Planned | U | none | glyph factor, not implemented |
+| `easeOut` | Planned | U | none | glyph factor, not implemented |
+| `weight` | Planned | U | none | glyph factor, not implemented |
 
 ## SolidColor
 
-| Channel | Status | Notes |
-|---|---|---|
-| `color` | Supported | shared source drives every Fill/Stroke consumer |
+| Channel | Status | Class | Representation | Notes |
+|---|---|---|---|---|
+| `color` | Supported | N | attribute | shared source drives every Fill/Stroke consumer |
 
 ## LinearGradient
 
-| Channel | Status | Notes |
-|---|---|---|
-| `startPoint.x` | Supported | animate x1 |
-| `startPoint.y` | Supported | animate y1 |
-| `endPoint.x` | Supported | animate x2 |
-| `endPoint.y` | Supported | animate y2 |
+| Channel | Status | Class | Representation | Notes |
+|---|---|---|---|---|
+| `startPoint.x` | Supported | N | attribute | animate x1 |
+| `startPoint.y` | Supported | N | attribute | animate y1 |
+| `endPoint.x` | Supported | N | attribute | animate x2 |
+| `endPoint.y` | Supported | N | attribute | animate y2 |
 
 ## RadialGradient
 
-| Channel | Status | Notes |
-|---|---|---|
-| `center.x` | Supported | animate cx |
-| `center.y` | Supported | animate cy |
-| `radius` | Supported | animate r, negative samples clamped |
+| Channel | Status | Class | Representation | Notes |
+|---|---|---|---|---|
+| `center.x` | Supported | N | attribute | animate cx |
+| `center.y` | Supported | N | attribute | animate cy |
+| `radius` | Supported | N | attribute | animate r, negative samples clamped |
 
 ## ConicGradient
 
-| Channel | Status | Notes |
-|---|---|---|
-| `center.x` | Not expressible | conic degrades to a radial approximation |
-| `center.y` | Not expressible | conic degrades to a radial approximation |
-| `startAngle` | Not expressible | conic degrades to a radial approximation |
-| `endAngle` | Not expressible | conic degrades to a radial approximation |
+| Channel | Status | Class | Representation | Notes |
+|---|---|---|---|---|
+| `center.x` | Not expressible | U | none | conic degrades to a radial approximation |
+| `center.y` | Not expressible | U | none | conic degrades to a radial approximation |
+| `startAngle` | Not expressible | U | none | conic degrades to a radial approximation |
+| `endAngle` | Not expressible | U | none | conic degrades to a radial approximation |
 
 ## DiamondGradient
 
-| Channel | Status | Notes |
-|---|---|---|
-| `center.x` | Not expressible | diamond degrades to a radial approximation |
-| `center.y` | Not expressible | diamond degrades to a radial approximation |
-| `radius` | Not expressible | diamond degrades to a radial approximation |
+| Channel | Status | Class | Representation | Notes |
+|---|---|---|---|---|
+| `center.x` | Not expressible | U | none | diamond degrades to a radial approximation |
+| `center.y` | Not expressible | U | none | diamond degrades to a radial approximation |
+| `radius` | Not expressible | U | none | diamond degrades to a radial approximation |
 
 ## ColorStop
 
-| Channel | Status | Notes |
-|---|---|---|
-| `offset` | Supported | animate stop offset in linear/radial defs |
-| `color` | Supported | stop-color/stop-opacity in linear/radial; conic/diamond consumers are rejected |
+| Channel | Status | Class | Representation | Notes |
+|---|---|---|---|---|
+| `offset` | Supported | N | attribute | animate stop offset in linear/radial defs |
+| `color` | Supported | N | attribute | stop-color/stop-opacity in linear/radial; conic/diamond consumers are rejected |
 
 ## DropShadowStyle
 
-| Channel | Status | Notes |
-|---|---|---|
-| `offsetX` | Supported | animate feOffset dx |
-| `offsetY` | Supported | animate feOffset dy |
-| `blurX` | Supported | animate feGaussianBlur stdDeviation |
-| `blurY` | Supported | animate feGaussianBlur stdDeviation |
-| `spread` | Supported | animate feMorphology radius |
-| `color` | Supported | animate feColorMatrix values |
-| `showBehindLayer` | Planned | structural, feMerge order |
+| Channel | Status | Class | Representation | Notes |
+|---|---|---|---|---|
+| `offsetX` | Supported | N | attribute | animate feOffset dx |
+| `offsetY` | Supported | N | attribute | animate feOffset dy |
+| `blurX` | Supported | N | attribute | animate feGaussianBlur stdDeviation |
+| `blurY` | Supported | N | attribute | animate feGaussianBlur stdDeviation |
+| `spread` | Supported | N | attribute | animate feMorphology radius |
+| `color` | Supported | N | attribute | animate feColorMatrix values |
+| `showBehindLayer` | Planned | U | none | structural, feMerge order |
 
 ## InnerShadowStyle
 
-| Channel | Status | Notes |
-|---|---|---|
-| `offsetX` | Supported | animate feOffset dx |
-| `offsetY` | Supported | animate feOffset dy |
-| `blurX` | Supported | animate feGaussianBlur stdDeviation |
-| `blurY` | Supported | animate feGaussianBlur stdDeviation |
-| `spread` | Supported | animate feMorphology radius |
-| `color` | Supported | animate feColorMatrix values |
+| Channel | Status | Class | Representation | Notes |
+|---|---|---|---|---|
+| `offsetX` | Supported | N | attribute | animate feOffset dx |
+| `offsetY` | Supported | N | attribute | animate feOffset dy |
+| `blurX` | Supported | N | attribute | animate feGaussianBlur stdDeviation |
+| `blurY` | Supported | N | attribute | animate feGaussianBlur stdDeviation |
+| `spread` | Supported | N | attribute | animate feMorphology radius |
+| `color` | Supported | N | attribute | animate feColorMatrix values |
 
 ## BackgroundBlurStyle
 
-| Channel | Status | Notes |
-|---|---|---|
-| `blurX` | Planned | no backdrop blur in SVG |
-| `blurY` | Planned | no backdrop blur in SVG |
+| Channel | Status | Class | Representation | Notes |
+|---|---|---|---|---|
+| `blurX` | Planned | U | none | no backdrop blur in SVG |
+| `blurY` | Planned | U | none | no backdrop blur in SVG |
 
 ## GlassStyle
 
-| Channel | Status | Notes |
-|---|---|---|
-| `refraction` | Planned | no glass primitive in SVG |
-| `depth` | Planned | no glass primitive in SVG |
-| `frost` | Planned | no glass primitive in SVG |
-| `dispersion` | Planned | no glass primitive in SVG |
-| `splay` | Planned | no glass primitive in SVG |
-| `lightAngle` | Planned | no glass primitive in SVG |
-| `lightIntensity` | Planned | no glass primitive in SVG |
+| Channel | Status | Class | Representation | Notes |
+|---|---|---|---|---|
+| `refraction` | Planned | U | none | no glass primitive in SVG |
+| `depth` | Planned | U | none | no glass primitive in SVG |
+| `frost` | Planned | U | none | no glass primitive in SVG |
+| `dispersion` | Planned | U | none | no glass primitive in SVG |
+| `splay` | Planned | U | none | no glass primitive in SVG |
+| `lightAngle` | Planned | U | none | no glass primitive in SVG |
+| `lightIntensity` | Planned | U | none | no glass primitive in SVG |
 
 ## NoiseStyle
 
-| Channel | Status | Notes |
-|---|---|---|
-| `size` | Supported | animate baseFrequency (1/size) |
-| `density` | Planned | not implemented |
-| `seed` | Supported | animate feTurbulence seed |
-| `color` | Supported | animate feFlood color |
-| `firstColor` | Supported | animate feFlood color |
-| `secondColor` | Supported | animate feFlood color |
-| `opacity` | Planned | feComponentTransfer per mode |
+| Channel | Status | Class | Representation | Notes |
+|---|---|---|---|---|
+| `size` | Supported | N | attribute | animate baseFrequency (1/size) |
+| `density` | Planned | U | none | not implemented |
+| `seed` | Supported | N | attribute | animate feTurbulence seed |
+| `color` | Supported | N | attribute | animate feFlood color |
+| `firstColor` | Supported | N | attribute | animate feFlood color |
+| `secondColor` | Supported | N | attribute | animate feFlood color |
+| `opacity` | Planned | U | none | feComponentTransfer per mode |
 
 ## BlurFilter
 
-| Channel | Status | Notes |
-|---|---|---|
-| `blurX` | Supported | animate feGaussianBlur stdDeviation |
-| `blurY` | Supported | animate feGaussianBlur stdDeviation |
+| Channel | Status | Class | Representation | Notes |
+|---|---|---|---|---|
+| `blurX` | Supported | N | attribute | animate feGaussianBlur stdDeviation |
+| `blurY` | Supported | N | attribute | animate feGaussianBlur stdDeviation |
 
 ## DropShadowFilter
 
-| Channel | Status | Notes |
-|---|---|---|
-| `offsetX` | Supported | animate feOffset dx |
-| `offsetY` | Supported | animate feOffset dy |
-| `blurX` | Supported | animate feGaussianBlur stdDeviation |
-| `blurY` | Supported | animate feGaussianBlur stdDeviation |
-| `color` | Supported | animate feColorMatrix values |
-| `shadowOnly` | Planned | structural, feMerge order |
+| Channel | Status | Class | Representation | Notes |
+|---|---|---|---|---|
+| `offsetX` | Supported | N | attribute | animate feOffset dx |
+| `offsetY` | Supported | N | attribute | animate feOffset dy |
+| `blurX` | Supported | N | attribute | animate feGaussianBlur stdDeviation |
+| `blurY` | Supported | N | attribute | animate feGaussianBlur stdDeviation |
+| `color` | Supported | N | attribute | animate feColorMatrix values |
+| `shadowOnly` | Planned | U | none | structural, feMerge order |
 
 ## InnerShadowFilter
 
-| Channel | Status | Notes |
-|---|---|---|
-| `offsetX` | Supported | animate feOffset dx |
-| `offsetY` | Supported | animate feOffset dy |
-| `blurX` | Supported | animate feGaussianBlur stdDeviation |
-| `blurY` | Supported | animate feGaussianBlur stdDeviation |
-| `color` | Supported | animate feColorMatrix values |
-| `shadowOnly` | Planned | structural, feMerge order |
+| Channel | Status | Class | Representation | Notes |
+|---|---|---|---|---|
+| `offsetX` | Supported | N | attribute | animate feOffset dx |
+| `offsetY` | Supported | N | attribute | animate feOffset dy |
+| `blurX` | Supported | N | attribute | animate feGaussianBlur stdDeviation |
+| `blurY` | Supported | N | attribute | animate feGaussianBlur stdDeviation |
+| `color` | Supported | N | attribute | animate feColorMatrix values |
+| `shadowOnly` | Planned | U | none | structural, feMerge order |
 
 ## BlendFilter
 
-| Channel | Status | Notes |
-|---|---|---|
-| `color` | Supported | animate feFlood flood-color |
+| Channel | Status | Class | Representation | Notes |
+|---|---|---|---|---|
+| `color` | Supported | N | attribute | animate feFlood flood-color |
 
 ## NoiseFilter
 
-| Channel | Status | Notes |
-|---|---|---|
-| `size` | Supported | animate baseFrequency (1/size) |
-| `density` | Planned | not implemented |
-| `seed` | Supported | animate feTurbulence seed |
-| `color` | Supported | animate feFlood color |
-| `firstColor` | Supported | animate feFlood color |
-| `secondColor` | Supported | animate feFlood color |
-| `opacity` | Planned | feComponentTransfer per mode |
+| Channel | Status | Class | Representation | Notes |
+|---|---|---|---|---|
+| `size` | Supported | N | attribute | animate baseFrequency (1/size) |
+| `density` | Planned | U | none | not implemented |
+| `seed` | Supported | N | attribute | animate feTurbulence seed |
+| `color` | Supported | N | attribute | animate feFlood color |
+| `firstColor` | Supported | N | attribute | animate feFlood color |
+| `secondColor` | Supported | N | attribute | animate feFlood color |
+| `opacity` | Planned | U | none | feComponentTransfer per mode |

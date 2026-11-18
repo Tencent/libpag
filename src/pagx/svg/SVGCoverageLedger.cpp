@@ -17,7 +17,9 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "pagx/svg/SVGCoverageLedger.h"
+#include <string>
 #include <unordered_map>
+#include "pagx/PAGXChannelTable.h"
 
 namespace pagx {
 
@@ -262,6 +264,94 @@ const std::unordered_map<std::string, const SVGChannelEntry*>& GetLedgerIndex() 
   return index.map;
 }
 
+bool IsLayerPoseChannel(const std::string& channel) {
+  return channel == "x" || channel == "y" || channel == "z" || channel == "perspective" ||
+         channel == "matrix" || channel == "matrix3D" || channel.rfind("rotation", 0) == 0 ||
+         channel.rfind("scale", 0) == 0 || channel.rfind("skew", 0) == 0 ||
+         channel.rfind("anchor", 0) == 0;
+}
+
+SVGChannelRepresentation RepresentationOf(const SVGChannelEntry& entry) {
+  if (entry.status != SVGChannelStatus::Supported) {
+    return SVGChannelRepresentation::None;
+  }
+  std::string channel = entry.channel;
+  switch (entry.type) {
+    case NodeType::Layer:
+      if (channel == "visible") {
+        return SVGChannelRepresentation::Visibility;
+      }
+      if (channel == "alpha") {
+        return SVGChannelRepresentation::Opacity;
+      }
+      return SVGChannelRepresentation::Transform;
+    case NodeType::Group:
+    case NodeType::TextBox:
+      return channel == "alpha" ? SVGChannelRepresentation::Opacity
+                                : SVGChannelRepresentation::Transform;
+    case NodeType::Path:
+    case NodeType::TrimPath:
+    case NodeType::RoundCorner:
+    case NodeType::Polystar:
+      return SVGChannelRepresentation::SampledData;
+    case NodeType::Fill:
+    case NodeType::Stroke:
+      return channel == "alpha" ? SVGChannelRepresentation::Opacity
+                                : SVGChannelRepresentation::Attribute;
+    default:
+      return SVGChannelRepresentation::Attribute;
+  }
+}
+
+SVGCapabilityClass CapabilityOf(const SVGChannelEntry& entry,
+                                SVGChannelRepresentation representation) {
+  if (entry.status == SVGChannelStatus::NotExpressible) {
+    return SVGCapabilityClass::Unsupported;
+  }
+  if (entry.status == SVGChannelStatus::Planned) {
+    std::string note = entry.note != nullptr ? entry.note : "";
+    return note.find("3D") != std::string::npos || note.find("bake") != std::string::npos
+               ? SVGCapabilityClass::Baked
+               : SVGCapabilityClass::Unsupported;
+  }
+  if (entry.type == NodeType::Layer && std::string(entry.channel) == "matrix") {
+    return SVGCapabilityClass::Generated;
+  }
+  if (entry.type == NodeType::Group || entry.type == NodeType::TextBox) {
+    return std::string(entry.channel) == "alpha" ? SVGCapabilityClass::Native
+                                                 : SVGCapabilityClass::Generated;
+  }
+  return representation == SVGChannelRepresentation::SampledData ? SVGCapabilityClass::Generated
+                                                                 : SVGCapabilityClass::Native;
+}
+
+SVGChannelPrerequisite PrerequisitesOf(NodeType type, const std::string& channel) {
+  auto result = SVGChannelPrerequisite::HostWriter | SVGChannelPrerequisite::LayoutApplied;
+  if (type == NodeType::Text || type == NodeType::TextBox) {
+    result = result | SVGChannelPrerequisite::TextLayout;
+  }
+  if (type == NodeType::Layer && IsLayerPoseChannel(channel)) {
+    result = result | SVGChannelPrerequisite::StableStaticTransform;
+  }
+  if (type == NodeType::Image || type == NodeType::ImagePattern) {
+    result = result | SVGChannelPrerequisite::Resource;
+  }
+  return result;
+}
+
+SVGChannelReject RejectsOf(SVGCapabilityClass capability) {
+  auto result = SVGChannelReject::MissingTarget | SVGChannelReject::MissingWriter |
+                SVGChannelReject::UnsupportedOutput | SVGChannelReject::InvalidPayload |
+                SVGChannelReject::NonFinite | SVGChannelReject::DuplicateWrite |
+                SVGChannelReject::Budget;
+  if (capability == SVGCapabilityClass::Generated) {
+    result = result | SVGChannelReject::UnprovenContinuity | SVGChannelReject::TopologyChange;
+  } else if (capability == SVGCapabilityClass::Baked) {
+    result = result | SVGChannelReject::BakeDisabled;
+  }
+  return result;
+}
+
 }  // namespace
 
 const std::vector<SVGChannelEntry>& SVGChannelLedger() {
@@ -281,6 +371,52 @@ size_t SVGClassifiedNodeTypeCount() {
     types[static_cast<int>(entry.type)] = true;
   }
   return types.size();
+}
+
+SVGChannelDescriptor DescribeSVGChannel(NodeType type, const std::string& channel) {
+  SVGChannelDescriptor descriptor = {};
+  descriptor.type = type;
+  descriptor.channel = channel;
+  descriptor.prerequisites = PrerequisitesOf(type, channel);
+  descriptor.rejects = RejectsOf(SVGCapabilityClass::Unsupported);
+  size_t pointIndex = 0;
+  bool pointIsX = false;
+  if (type == NodeType::Path && ParsePathPointChannel(channel, &pointIndex, &pointIsX)) {
+    descriptor.status = SVGChannelStatus::Supported;
+    descriptor.capability = SVGCapabilityClass::Generated;
+    descriptor.representation = SVGChannelRepresentation::SampledData;
+    descriptor.authorType = ChannelValueType::Float;
+    descriptor.runtimeType = ChannelValueType::Float;
+    descriptor.note = "table-external Path point family";
+    descriptor.rejects = RejectsOf(descriptor.capability);
+    return descriptor;
+  }
+  const auto* entry = FindSVGChannelEntry(type, channel);
+  if (entry == nullptr) {
+    descriptor.note = "unclassified channel";
+    return descriptor;
+  }
+  descriptor.status = entry->status;
+  descriptor.representation = RepresentationOf(*entry);
+  descriptor.capability = CapabilityOf(*entry, descriptor.representation);
+  descriptor.note = entry->note != nullptr ? entry->note : "";
+  descriptor.rejects = RejectsOf(descriptor.capability);
+  const auto* definition = FindAnimationChannelDef(type, channel);
+  if (definition != nullptr) {
+    descriptor.authorType = definition->authorType;
+    descriptor.runtimeType = definition->runtimeType;
+  }
+  return descriptor;
+}
+
+bool IsSVGChannelSupported(NodeType type, const std::string& channel) {
+  size_t pointIndex = 0;
+  bool pointIsX = false;
+  if (type == NodeType::Path && ParsePathPointChannel(channel, &pointIndex, &pointIsX)) {
+    return true;
+  }
+  const auto* entry = FindSVGChannelEntry(type, channel);
+  return entry != nullptr && entry->status == SVGChannelStatus::Supported;
 }
 
 }  // namespace pagx

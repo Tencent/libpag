@@ -1597,7 +1597,7 @@ cmake --build cmake-build-debug --target HTMLTest
 | T08 | M2/M3、F6/7/8/14/15/18 | ImplementedUnverified：actual driver 绑定、gate/紧凑 animate、可见性离散轨、Hold、Strict/BestEffort、masked channel 跳过与 `keyTimes` 精度已完成；`PAGXSVGTest` 的 T08 用例全绿，`PAGXSVGAnimationTest` 通过。连续误差证书、事件时钟、global sample budget、完整 StateMachine/effect 操作链 Pending |
 | T09 | M4/M5.4、F8/10/11/17 | Pending（部分落地）：TextModifier base/overlay paint、P3 转换与部分 paint 分支已有；所有 consumer 的颜色/effect/full bounds 与动态 closure 未完成 |
 | T10 | M5.0—M5.4、F10/11/13/17/18 | Pending（部分落地）：固定拓扑 Polystar/Trim/RoundCorner、8 段 Bezier 采样与部分 geometry 轨道已有；全部最终 d/shaping/Modifier/Selector/有限结构正例未完成 |
-| T11 | S6/M6、ST32/41/43/46、F12/17/18 | ImplementedUnverified：共享会话预算、prepared/预算诊断、Repeater 超预算确定拒绝与 `maxOutputBytes` 拒绝已贯通；descriptor 同时服务 Plan/ledger/生成文档、CLI 与 JS 协议字段统一、文件事务一致性仍 Pending |
+| T11 | S6/M6、ST32/41/43/46、F12/17/18 | ImplementedUnverified：共享会话预算、prepared/预算诊断、Repeater 超预算确定拒绝与 `maxOutputBytes` 拒绝已贯通；本轮新增 `SVGChannelDescriptor`，Plan、ledger 与生成文档共用同一判定，包含 N/G/B/U、representation、静态前置、reject flags 与 author/runtime schema。SDK/CLI 全选项正交、ToFile 事务故障矩阵、逐站点诊断仍 Pending |
 | T12 | 全部ST1—ST46、F1—F18、C/A/TP全集 | Pending（实测进行中）：完整 `PAGFullTest_OpenGL` 3141/3149；`HTMLTest` 四套语料 baseline gate 全 PASS；`SVGBrowserTextTest` 2/2 PASS（含 `constraint_textbox` 静态证书）；`SVGBrowserAnimCertifiedTest` 5/5 PASS（star/corner/ellipse_trim/round_corner/text 的 0.5s 证书）；`SVGBrowserAnimTest` 7/13，剩余为 certified 已覆盖的 5 例与 filter 的 `shadow`。失败明细见 6.14；tgfx 源码链接、DEPS 干净复现、Metal/PPT 视觉环境仍未完成 |
 
 每项 Pending 包含已有代码需保留的部分；不能机械删除重写，也不能把 Pending 理解为所有函数从零开始。本表只记录当前可复现证据，未达到 T12 统一实测前不把任何项标为 Verified。
@@ -1806,3 +1806,10 @@ T12 实测（2026-11-18）：
 - `SVGBrowserAnimCertifiedTest`（新增）：`resources/cli/svg_browser_anim_certified_cases.json` 为 `star`/`corner`/`ellipse_trim`/`round_corner`/`text` 在 0.5s 建立几何或文本见证，5/5 PASS，全部 `certified=true`、`chΔ=0`；SSIM 0.9829—0.9994，证明单时刻动画状态可在证书口径下通过。该目标只验证采样时刻，不替代连续误差证书。
 - tgfx 源码链接构建：`-DTGFX_DIR=../tgfx-svg-export` 配置失败，`third_party/shaderc` 子依赖未同步（`glslang` 等缺失）；需先运行 `python third_party/shaderc/utils/git-sync-deps`（网络）。记为环境 Blocked，未改用其他 tgfx 工作区。
 - 未执行：Metal 全量（7 例已知缺基线）、PPT 视觉环境（LibreOffice）、DEPS 锁定干净工作区复现、descriptor/CLI/SDK 全矩阵。T12 仍不能标 Verified。
+
+T11 descriptor（2026-11-18）：
+- `SVGCoverageLedger` 新增 `SVGChannelDescriptor`：`status`、`SVGCapabilityClass`（N/G/B/U）、`SVGChannelRepresentation`、静态前置（HostWriter/LayoutApplied/TextLayout/StableStaticTransform/Resource）、`SVGChannelReject` flags、author/runtime schema 与 note。Path `point{N}.x/y` 作为表外 family 单独生成 descriptor。
+- `SVGAnimationPlan::SupportsChannel` 改为调用 `IsSVGChannelSupported`，Plan 与 ledger 共用同一判定，删除第二份硬编码 switch；新增 `SVGChannelDescriptorMatchesLedger` 校验 175 行 + Path point + Baked/Unsupported 代表项。
+- `docs/pagx-svg-animation-capabilities.md` 由测试重新生成，新增 Class/Representation 两列；`SVGAnimationCapabilitiesDocIsCurrent` 继续比对仓库文档与生成结果。
+- 验证：`PAGXSVGTest` 296/297（唯一失败为缺基线 `GroupAlphaRoundTripPixels`），核心 371/371。
+- 剩余：descriptor 目前是描述性数据，Writer 发射点尚未反查；SDK/CLI 全选项正交、ToFile 的 write/flush/close/replace 故障矩阵与逐站点诊断仍未完成。

@@ -6421,6 +6421,38 @@ PAGX_TEST(PAGXSVGTest, SVGCoverageLedgerIsComplete) {
 
 // The capability document is generated from the ledger. Regenerate it by running this test and
 // copying test/out/PAGXSVGTest/svg-animation-capabilities.md when the ledger changes.
+static const char* CapabilityClassName(pagx::SVGCapabilityClass value) {
+  switch (value) {
+    case pagx::SVGCapabilityClass::Native:
+      return "N";
+    case pagx::SVGCapabilityClass::Generated:
+      return "G";
+    case pagx::SVGCapabilityClass::Baked:
+      return "B";
+    case pagx::SVGCapabilityClass::Unsupported:
+      return "U";
+  }
+  return "U";
+}
+
+static const char* RepresentationName(pagx::SVGChannelRepresentation value) {
+  switch (value) {
+    case pagx::SVGChannelRepresentation::None:
+      return "none";
+    case pagx::SVGChannelRepresentation::Attribute:
+      return "attribute";
+    case pagx::SVGChannelRepresentation::Transform:
+      return "transform";
+    case pagx::SVGChannelRepresentation::Opacity:
+      return "opacity";
+    case pagx::SVGChannelRepresentation::Visibility:
+      return "visibility";
+    case pagx::SVGChannelRepresentation::SampledData:
+      return "sampled-data";
+  }
+  return "none";
+}
+
 PAGX_TEST(PAGXSVGTest, SVGAnimationCapabilitiesDocIsCurrent) {
   std::string doc;
   doc += "# PAGX to SVG animation capability matrix\n\n";
@@ -6467,7 +6499,7 @@ PAGX_TEST(PAGXSVGTest, SVGAnimationCapabilitiesDocIsCurrent) {
       firstType = false;
       doc += "## ";
       doc += pagx::NodeTypeName(currentType);
-      doc += "\n\n| Channel | Status | Notes |\n|---|---|---|\n";
+      doc += "\n\n| Channel | Status | Class | Representation | Notes |\n|---|---|---|---|---|\n";
     }
     const char* status = "Supported";
     if (entry.status == pagx::SVGChannelStatus::Planned) {
@@ -6475,10 +6507,15 @@ PAGX_TEST(PAGXSVGTest, SVGAnimationCapabilitiesDocIsCurrent) {
     } else if (entry.status == pagx::SVGChannelStatus::NotExpressible) {
       status = "Not expressible";
     }
+    auto descriptor = pagx::DescribeSVGChannel(entry.type, entry.channel);
     doc += "| `";
     doc += entry.channel;
     doc += "` | ";
     doc += status;
+    doc += " | ";
+    doc += CapabilityClassName(descriptor.capability);
+    doc += " | ";
+    doc += RepresentationName(descriptor.representation);
     doc += " | ";
     doc += entry.note != nullptr ? entry.note : "";
     doc += " |\n";
@@ -6916,6 +6953,39 @@ PAGX_TEST(PAGXSVGTest, SVGAnimationPlanWhitelistMatchesLedger) {
     EXPECT_TRUE(std::string(entry.channel).rfind("point", 0) != 0)
         << "the point family must stay out of the reflective ledger";
   }
+}
+
+// One descriptor backs both the Plan decision and the generated ledger/document fields.
+PAGX_TEST(PAGXSVGTest, SVGChannelDescriptorMatchesLedger) {
+  for (const auto& entry : pagx::SVGChannelLedger()) {
+    auto descriptor = pagx::DescribeSVGChannel(entry.type, entry.channel);
+    EXPECT_EQ(descriptor.status, entry.status);
+    EXPECT_EQ(descriptor.note, entry.note != nullptr ? entry.note : "");
+    EXPECT_TRUE(
+        pagx::HasPrerequisite(descriptor.prerequisites, pagx::SVGChannelPrerequisite::HostWriter));
+    if (entry.status == pagx::SVGChannelStatus::Supported) {
+      EXPECT_NE(descriptor.representation, pagx::SVGChannelRepresentation::None);
+      EXPECT_NE(descriptor.capability, pagx::SVGCapabilityClass::Unsupported);
+      EXPECT_EQ(pagx::IsSVGChannelSupported(entry.type, entry.channel), true);
+    } else {
+      EXPECT_EQ(descriptor.representation, pagx::SVGChannelRepresentation::None);
+      EXPECT_EQ(pagx::IsSVGChannelSupported(entry.type, entry.channel), false);
+    }
+  }
+  auto point = pagx::DescribeSVGChannel(pagx::NodeType::Path, "point3.x");
+  EXPECT_EQ(point.status, pagx::SVGChannelStatus::Supported);
+  EXPECT_EQ(point.capability, pagx::SVGCapabilityClass::Generated);
+  EXPECT_EQ(point.representation, pagx::SVGChannelRepresentation::SampledData);
+  EXPECT_TRUE(pagx::HasReject(point.rejects, pagx::SVGChannelReject::UnprovenContinuity));
+  EXPECT_TRUE(pagx::IsSVGChannelSupported(pagx::NodeType::Path, "point3.x"));
+
+  auto baked = pagx::DescribeSVGChannel(pagx::NodeType::Layer, "z");
+  EXPECT_EQ(baked.capability, pagx::SVGCapabilityClass::Baked);
+  EXPECT_TRUE(pagx::HasReject(baked.rejects, pagx::SVGChannelReject::BakeDisabled));
+
+  auto unsupported = pagx::DescribeSVGChannel(pagx::NodeType::Layer, "blendMode");
+  EXPECT_EQ(unsupported.capability, pagx::SVGCapabilityClass::Unsupported);
+  EXPECT_TRUE(pagx::HasReject(unsupported.rejects, pagx::SVGChannelReject::UnsupportedOutput));
 }
 
 // An animation that cannot produce a track must be reported, not silently treated as animated.

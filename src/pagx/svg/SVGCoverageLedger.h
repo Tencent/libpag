@@ -18,8 +18,10 @@
 
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <vector>
+#include "pagx/nodes/Channel.h"
 #include "pagx/nodes/Node.h"
 
 namespace pagx {
@@ -53,6 +55,91 @@ struct SVGChannelEntry {
   SVGChannelStatus status;
   const char* note;
 };
+
+/** Capability taxonomy from the design document: N/G/B/U. */
+enum class SVGCapabilityClass : uint8_t {
+  /** Native equivalent attribute/SMIL with a provable representation. */
+  Native,
+  /** Bounded generated expression, geometry or glyph expansion. */
+  Generated,
+  /** Requires an explicit finite-scene bake (currently disabled). */
+  Baked,
+  /** No effective runtime payload/writer or no SVG representation. */
+  Unsupported,
+};
+
+/** How the writer represents one channel in the SVG output. */
+enum class SVGChannelRepresentation : uint8_t {
+  None,
+  Attribute,
+  Transform,
+  Opacity,
+  Visibility,
+  SampledData,
+};
+
+/** Static preconditions required before the runtime writer can be used. */
+enum class SVGChannelPrerequisite : uint32_t {
+  None = 0,
+  HostWriter = 1u << 0,
+  LayoutApplied = 1u << 1,
+  TextLayout = 1u << 2,
+  StableStaticTransform = 1u << 3,
+  Resource = 1u << 4,
+};
+
+/** Machine-checkable rejection conditions attached to a descriptor. */
+enum class SVGChannelReject : uint32_t {
+  None = 0,
+  MissingTarget = 1u << 0,
+  MissingWriter = 1u << 1,
+  UnsupportedOutput = 1u << 2,
+  InvalidPayload = 1u << 3,
+  NonFinite = 1u << 4,
+  DuplicateWrite = 1u << 5,
+  Budget = 1u << 6,
+  UnprovenContinuity = 1u << 7,
+  TopologyChange = 1u << 8,
+  BakeDisabled = 1u << 9,
+};
+
+constexpr SVGChannelPrerequisite operator|(SVGChannelPrerequisite left,
+                                           SVGChannelPrerequisite right) {
+  return static_cast<SVGChannelPrerequisite>(static_cast<uint32_t>(left) |
+                                             static_cast<uint32_t>(right));
+}
+
+constexpr SVGChannelReject operator|(SVGChannelReject left, SVGChannelReject right) {
+  return static_cast<SVGChannelReject>(static_cast<uint32_t>(left) | static_cast<uint32_t>(right));
+}
+
+constexpr bool HasPrerequisite(SVGChannelPrerequisite value, SVGChannelPrerequisite flag) {
+  return (static_cast<uint32_t>(value) & static_cast<uint32_t>(flag)) != 0;
+}
+
+constexpr bool HasReject(SVGChannelReject value, SVGChannelReject flag) {
+  return (static_cast<uint32_t>(value) & static_cast<uint32_t>(flag)) != 0;
+}
+
+/** The single capability descriptor consumed by the Plan, ledger and generated documentation. */
+struct SVGChannelDescriptor {
+  NodeType type = NodeType::Document;
+  std::string channel = {};
+  SVGChannelStatus status = SVGChannelStatus::NotExpressible;
+  SVGCapabilityClass capability = SVGCapabilityClass::Unsupported;
+  SVGChannelRepresentation representation = SVGChannelRepresentation::None;
+  SVGChannelPrerequisite prerequisites = SVGChannelPrerequisite::None;
+  SVGChannelReject rejects = SVGChannelReject::None;
+  ChannelValueType authorType = ChannelValueType::Float;
+  ChannelValueType runtimeType = ChannelValueType::Float;
+  std::string note = {};
+};
+
+/** Resolves the descriptor for a reflective channel or the table-external Path point family. */
+SVGChannelDescriptor DescribeSVGChannel(NodeType type, const std::string& channel);
+
+/** Returns whether the Plan may bind this channel; both Plan and descriptor share this decision. */
+bool IsSVGChannelSupported(NodeType type, const std::string& channel);
 
 /**
  * Every animatable channel the PAGX reflection table knows about, in the order of
