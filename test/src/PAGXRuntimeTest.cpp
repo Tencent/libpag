@@ -1103,6 +1103,17 @@ PAGX_TEST(PAGXRuntimeTest, PhysicalSpringInvalidParametersFallBackToLinear) {
 }
 
 /**
+ * Test case: non-finite segment durations are invalid input and must not reach the response
+ * formula, where they could produce NaN or an accidental endpoint value.
+ */
+PAGX_TEST(PAGXRuntimeTest, PhysicalSpringInvalidDurationFallsBackToLinear) {
+  auto spring = MakePhysicalSpring(100.0f, 20.0f, 1.0f);
+  EXPECT_DOUBLE_EQ(PhysicalSpringValue(spring, 0.4, std::numeric_limits<double>::quiet_NaN()), 0.4);
+  EXPECT_DOUBLE_EQ(PhysicalSpringValue(spring, 0.4, std::numeric_limits<double>::infinity()), 0.4);
+  EXPECT_DOUBLE_EQ(PhysicalSpringValue(spring, 0.4, -std::numeric_limits<double>::infinity()), 0.4);
+}
+
+/**
  * Test case: the settle duration helper reports the time at which the response envelope reaches
  * the settle tolerance, and distinguishes undamped, invalid and normalized springs.
  */
