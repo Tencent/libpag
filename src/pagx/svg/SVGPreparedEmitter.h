@@ -1,0 +1,228 @@
+/////////////////////////////////////////////////////////////////////////////////////////////////
+//
+//  Tencent is pleased to support the open source community by making libpag available.
+//
+//  Copyright (C) 2026 Tencent. All rights reserved.
+//
+//  Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file
+//  except in compliance with the License. You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+//  unless required by applicable law or agreed to in writing, software distributed under the
+//  License is distributed on an "as is" basis, without warranties or conditions of any kind,
+//  either express or implied. See the License for the specific language governing permissions
+//  and limitations under the License.
+//
+/////////////////////////////////////////////////////////////////////////////////////////////////
+
+#pragma once
+
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+#include "pagx/SVGExporter.h"
+#include "pagx/svg/SVGExportBudget.h"
+#include "pagx/types/LayerPlacement.h"
+#include "pagx/utils/ImageFormatUtils.h"
+#include "pagx/utils/Woff2FontGenerator.h"
+#include "tgfx/layers/VectorDraw.h"
+
+namespace pagx {
+
+class ColorSource;
+class Element;
+class GPUContext;
+class Node;
+class XMLBuilder;
+struct SVGFrameSnapshot;
+
+/** Identifies one actual output leaf without collapsing glyph runs or repeated geometry copies. */
+struct SVGPreparedLeaf {
+  std::string id = {};
+  size_t drawOrdinal = 0;
+  size_t geometryOrdinal = 0;
+  size_t runOrdinal = 0;
+  size_t paintOrdinal = 0;
+  size_t glyphOrdinal = 0;
+  tgfx::VectorPaintSnapshot::Role role = tgfx::VectorPaintSnapshot::Role::Base;
+  const void* sourceTag = nullptr;
+  const void* painterTag = nullptr;
+  const void* sourceEndpoint = nullptr;
+  const void* painterEndpoint = nullptr;
+};
+
+/** Emits only frozen prepared geometry and paints; authored endpoint pointers remain identities. */
+class SVGPreparedEmitter {
+ public:
+  /** Shares definitions, actors, raster context, and quota across every actual export leaf. */
+  SVGPreparedEmitter(XMLBuilder* defs, const SVGExportOptions& options,
+                     std::shared_ptr<SVGExportBudget> budget, const SVGFrameSnapshot* frame,
+                     GPUContext* gpu, std::vector<std::string>* warnings);
+
+  /** Emits matching paints in their original order; valid empty output succeeds without a leaf. */
+  bool Emit(XMLBuilder& out, const tgfx::VectorDrawOp& op, float layerAlphaMultiplier,
+            LayerPlacement placement);
+
+  /** Selects the actual instance for font identity matching and structured diagnostics. */
+  void setInstancePath(const std::string& path) {
+    instancePath = path;
+  }
+
+  /** Supplies finite visible paint coverage without changing fitting bounds or native path topology. */
+  void setCoverageBounds(const tgfx::Rect& bounds) {
+    coverageBounds = bounds;
+  }
+
+  /** Reuses the caller's generated fonts; only actual actor-to-author typeface matches are used. */
+  void setWoff2Fonts(const std::unordered_map<const Font*, Woff2FontResult>* fonts) {
+    woff2Fonts = fonts;
+  }
+
+  /** Restricts tag dereferencing to nodes the caller proves are authored endpoints. */
+  void setAuthoredSources(const std::unordered_set<const Node*>* sources) {
+    authoredSources = sources;
+  }
+
+  /** Disables primitive elements for sources whose paints must stay one element per painter. */
+  void setPrimitiveExclusions(const std::unordered_set<const void*>* sources) {
+    primitiveExclusions = sources;
+  }
+
+  /** Shares the document's reserved and emitted ids so generated defs never shadow authored ones. */
+  void setIdPools(const std::unordered_set<std::string>* reserved,
+                  std::unordered_set<std::string>* used) {
+    reservedIds = reserved;
+    usedIds = used;
+  }
+
+  /** Returns output identities from the most recent call for instance-scoped track attachment. */
+  const std::vector<SVGPreparedLeaf>& emittedLeaves() const {
+    return leaves;
+  }
+
+  /** Reports the first local, shared allocation, or definitions failure without permitting fallback. */
+  bool failed() const;
+
+  /** Distinguishes an empty successful draw from any latched failure. */
+  bool validEmpty() const {
+    return empty && !failed();
+  }
+
+ private:
+  static constexpr size_t MAX_PATH_SEGMENT_BYTES = 400;
+
+  struct Geometry {
+    tgfx::Path path = {};
+    tgfx::Path coverage = {};
+    tgfx::Rect bounds = tgfx::Rect::MakeEmpty();
+    std::shared_ptr<tgfx::TextBlob> bitmapCoverage = nullptr;
+    tgfx::Path alignmentClip = {};
+    bool svgStroke = false;
+    // Hairline expansion can preserve its input path, which must never become a filled region.
+    bool unexpandedStroke = false;
+    bool needsAlignmentClip = false;
+  };
+
+  struct PaintValue {
+    std::string value = {};
+    std::string p3Value = {};
+    float alpha = 1;
+    bool bake = false;
+    bool empty = false;
+  };
+
+  struct ImageEntry {
+    std::shared_ptr<tgfx::Image> image = nullptr;
+    ResourceResult resource = {};
+    std::string uri = {};
+  };
+
+  struct GlyphImageEntry {
+    // Color glyph resources do not change when only synthetic bold differs.
+    tgfx::Font font = {};
+    tgfx::GlyphID glyph = 0;
+    tgfx::Stroke stroke = {};
+    bool stroked = false;
+    tgfx::Matrix matrix = tgfx::Matrix::I();
+    std::shared_ptr<tgfx::Image> image = nullptr;
+  };
+
+  static bool FiniteMatrix(const tgfx::Matrix& matrix);
+  static bool FiniteRect(const tgfx::Rect& bounds);
+  static bool FiniteColor(const tgfx::Color& color);
+  static std::string MatrixString(const tgfx::Matrix& matrix);
+  static std::string ColorString(const tgfx::Color& color);
+  static tgfx::Matrix GlyphMatrix(const tgfx::GlyphRun& run, size_t index);
+  static std::string GlyphCharacter(tgfx::GlyphID glyph);
+  static const char* BlendString(tgfx::BlendMode mode);
+  static bool HasNativeSampling(const tgfx::VectorColorSnapshot& source);
+
+  bool report(const std::string& code, const std::string& message, bool fatal,
+              const std::string& outputClass = "none");
+  bool open(XMLBuilder& out, const char* tag);
+  bool checkOutput(const XMLBuilder& out);
+  bool serialize(const tgfx::Path& path, std::string* result);
+  bool prepareGeometry(const tgfx::Path& original, const tgfx::LayerPaint& paint,
+                       Geometry* geometry);
+  bool preparePaint(const tgfx::VectorPaintSnapshot& snapshot, const Geometry& geometry,
+                    PaintValue* value);
+  bool emitStops(const tgfx::VectorColorSnapshot& source);
+  bool emitPattern(const tgfx::VectorPaintSnapshot& snapshot, const Geometry& geometry,
+                   PaintValue* value);
+  bool reserveImage(int width, int height, ImageResourceLimits* limits);
+  ImageEntry* imageResource(const std::shared_ptr<tgfx::Image>& image);
+  bool emitAlignmentClip(const Geometry& geometry, std::string* id);
+  const Element* authoredElement(const void* tag) const;
+  const ColorSource* authoredColorSource() const;
+  bool emitPrimitive(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex,
+                     size_t glyphIndex, const Geometry& geometry, const PaintValue& value,
+                     float alpha, bool* emitted);
+  bool emitPath(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex, size_t glyphIndex,
+                const Geometry& geometry, const PaintValue& value, float alpha);
+  bool emitBake(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex, size_t glyphIndex,
+                const Geometry& geometry, float alpha);
+  bool emitGlyphs(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex, float alpha);
+  bool emitBitmapGlyph(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex,
+                       size_t glyphIndex, const tgfx::GlyphRun& run, size_t runIndex,
+                       const tgfx::Matrix& matrix, float alpha);
+  bool emitWoff2Glyph(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex,
+                      size_t glyphIndex, const tgfx::GlyphRun& run, size_t runIndex,
+                      const tgfx::Matrix& matrix, const Geometry& geometry, const PaintValue& value,
+                      float alpha);
+  const Font* authorFont(const tgfx::Font& font) const;
+  const Woff2FontResult* matchedFont(const tgfx::Font& font, tgfx::GlyphID glyph) const;
+  void leafAttributes(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex,
+                      size_t glyphIndex, const tgfx::Matrix& matrix);
+  void paintAttributes(XMLBuilder& out, const tgfx::LayerPaint& paint, const PaintValue& value,
+                       bool stroke, float alpha);
+  std::string nextDefinition(const char* prefix);
+
+  XMLBuilder* defs = nullptr;
+  SVGExportOptions options = {};
+  std::shared_ptr<SVGExportBudget> budget = nullptr;
+  const SVGFrameSnapshot* frame = nullptr;
+  GPUContext* gpu = nullptr;
+  std::vector<std::string>* warnings = nullptr;
+  const std::unordered_map<const Font*, Woff2FontResult>* woff2Fonts = nullptr;
+  const std::unordered_set<const Node*>* authoredSources = nullptr;
+  const std::unordered_set<const void*>* primitiveExclusions = nullptr;
+  const std::unordered_set<std::string>* reservedIds = nullptr;
+  std::unordered_set<std::string>* usedIds = nullptr;
+  const Element* currentPainter = nullptr;
+  std::string instancePath = "root";
+  tgfx::Rect coverageBounds = tgfx::Rect::MakeEmpty();
+  std::vector<SVGPreparedLeaf> leaves = {};
+  std::vector<ImageEntry> images = {};
+  std::vector<GlyphImageEntry> glyphImages = {};
+  size_t leafOrdinal = 0;
+  size_t definitionOrdinal = 0;
+  bool failure = false;
+  bool empty = true;
+  bool nativeFallbackReported = false;
+  float resolutionScale = 1;
+};
+
+}  // namespace pagx
