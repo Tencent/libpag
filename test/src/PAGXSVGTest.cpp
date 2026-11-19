@@ -3659,6 +3659,30 @@ PAGX_TEST(PAGXSVGTest, SVGExport_EmbedFontsAsWoff2_Disabled) {
   SaveFile(svg, "PAGXSVGTest/svg_export_embed_fonts_woff2_disabled.svg");
 }
 
+// Glyph strokes honor StrokeAlign by clipping/masking the doubled stroke to the glyph fills.
+PAGX_TEST(PAGXSVGTest, SVGExport_GlyphStrokeAlignmentUsesClipAndMask) {
+  auto doc = MakeVectorGlyphRunDocSVG();
+  auto* group = static_cast<pagx::Group*>(doc->layers[0]->contents[0]);
+  auto* stroke = doc->makeNode<pagx::Stroke>();
+  stroke->width = 3;
+  stroke->align = pagx::StrokeAlign::Inside;
+  auto* solid = doc->makeNode<pagx::SolidColor>();
+  solid->color = {1, 0, 0, 1};
+  stroke->color = solid;
+  group->elements.push_back(stroke);
+
+  pagx::SVGExporter::Options opts;
+  opts.embedFontsAsWoff2 = false;
+  auto inside = pagx::SVGExporter::ToSVG(*doc, opts);
+  EXPECT_NE(inside.find("clip-path=\"url(#glyphStrokeClip"), std::string::npos) << inside;
+  EXPECT_NE(inside.find("stroke-width=\"6\""), std::string::npos) << inside;
+
+  stroke->align = pagx::StrokeAlign::Outside;
+  auto outside = pagx::SVGExporter::ToSVG(*doc, opts);
+  EXPECT_NE(outside.find("mask=\"url(#glyphStrokeMask"), std::string::npos) << outside;
+  EXPECT_NE(outside.find("stroke-width=\"6\""), std::string::npos) << outside;
+}
+
 /**
  * Bitmap (CBDT) fonts must be skipped by the WOFF2 pre-pass because plain SVG <text> cannot
  * express the per-glyph image transforms a bitmap glyph carries. The Text should fall back to

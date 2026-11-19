@@ -3452,9 +3452,94 @@ bool SVGWriter::WriteGlyphGeometry(SVGBuilder& out, const Text* text, float orig
     return false;
   }
 
+  bool strokeAligned = fs.stroke != nullptr && fs.stroke->align != StrokeAlign::Center;
+  if (strokeAligned && _animWriter.HasPainterAnimates(fs.fill, fs.stroke)) {
+    addWarning(
+        "glyph stroke alignment with animated painters is not expressible; using a "
+        "centered stroke.",
+        "glyph-stroke-align", SVGDiagnosticAction::Approximated);
+    strokeAligned = false;
+  }
+  FillStrokeInfo glyphFs = fs;
+  std::optional<Stroke> adjustedStroke = std::nullopt;
+  std::string clipId = {};
+  std::string maskId = {};
+  if (strokeAligned) {
+    adjustedStroke.emplace(*fs.stroke);
+    adjustedStroke->width *= 2.0f;
+    glyphFs.stroke = &*adjustedStroke;
+    if (fs.stroke->align == StrokeAlign::Inside) {
+      clipId = generateId("glyphStrokeClip");
+      _defs->openElement("clipPath");
+      _defs->addAttribute("id", clipId);
+      _defs->closeElementStart();
+      for (const auto& item : items) {
+        if (item.pathData == nullptr) {
+          continue;
+        }
+        _defs->openElement("path");
+        _defs->addAttribute("d", PathDataToSVGString(*item.pathData));
+        _defs->addAttribute("transform", MatrixToSVGTransform(item.transform));
+        _defs->closeElementSelfClosing();
+      }
+      _defs->closeElement();
+    } else {
+      float minX = std::numeric_limits<float>::max();
+      float minY = std::numeric_limits<float>::max();
+      float maxX = std::numeric_limits<float>::lowest();
+      float maxY = std::numeric_limits<float>::lowest();
+      for (const auto& item : items) {
+        if (item.pathData == nullptr) {
+          continue;
+        }
+        PathData baked = PathDataFromSVGString("");
+        baked = *item.pathData;
+        baked.transform(item.transform);
+        Rect bounds = baked.getBounds();
+        minX = std::min(minX, bounds.x);
+        minY = std::min(minY, bounds.y);
+        maxX = std::max(maxX, bounds.x + bounds.width);
+        maxY = std::max(maxY, bounds.y + bounds.height);
+      }
+      float pad = std::max(fs.stroke->width, 1.0f) * 2.0f;
+      maskId = generateId("glyphStrokeMask");
+      _defs->openElement("mask");
+      _defs->addAttribute("id", maskId);
+      _defs->addAttribute("maskUnits", "userSpaceOnUse");
+      _defs->addRequiredAttribute("x", minX - pad);
+      _defs->addRequiredAttribute("y", minY - pad);
+      _defs->addRequiredAttribute("width", maxX - minX + pad * 2.0f);
+      _defs->addRequiredAttribute("height", maxY - minY + pad * 2.0f);
+      _defs->closeElementStart();
+      _defs->openElement("rect");
+      _defs->addRequiredAttribute("x", minX - pad);
+      _defs->addRequiredAttribute("y", minY - pad);
+      _defs->addRequiredAttribute("width", maxX - minX + pad * 2.0f);
+      _defs->addRequiredAttribute("height", maxY - minY + pad * 2.0f);
+      _defs->addAttribute("fill", "white");
+      _defs->closeElementSelfClosing();
+      for (const auto& item : items) {
+        if (item.pathData == nullptr) {
+          continue;
+        }
+        _defs->openElement("path");
+        _defs->addAttribute("d", PathDataToSVGString(*item.pathData));
+        _defs->addAttribute("transform", MatrixToSVGTransform(item.transform));
+        _defs->addAttribute("fill", "black");
+        _defs->closeElementSelfClosing();
+      }
+      _defs->closeElement();
+    }
+  }
+
   out.openElement("g");
   if (!transform.empty()) {
     out.addAttribute("transform", transform);
+  }
+  if (!clipId.empty()) {
+    out.addAttribute("clip-path", "url(#" + clipId + ")");
+  } else if (!maskId.empty()) {
+    out.addAttribute("mask", "url(#" + maskId + ")");
   }
 
   // A gradient must span the whole glyph run, but the fill/stroke here is
@@ -3494,7 +3579,7 @@ bool SVGWriter::WriteGlyphGeometry(SVGBuilder& out, const Text* text, float orig
   // Fill/stroke here only apply to the vector glyph <path> children; <image>
   // children have an intrinsic bitmap and ignore fill. We still emit the group
   // attributes so SVG renderers inherit them onto the glyph paths.
-  applyPainters(out, fs, {}, alpha);
+  applyPainters(out, glyphFs, {}, alpha);
   // The gradient def was written by applyPainters; clear the run bounds so the
   // bitmap glyph branch and any nested writers fall back to the default mode.
   _gradientUserSpaceBounds = {};

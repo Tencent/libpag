@@ -1590,7 +1590,7 @@ cmake --build cmake-build-debug --target HTMLTest
 | T01 | S0/S6、ST32/37/41/43/46、F13 | ImplementedUnverified：旧三字段与 optional 映射已删除，policy/textMode 默认值与预算/诊断结构已落地；本轮把 prepared XML/输出超限与 tgfx prepare 额度耗尽统一归因为 `budget-exceeded`，并携带具体 `maxGeneratedElements/maxGeometryPoints/maxGlyphs/maxReferenceDepth`。typed schema 的作者/运行时区分、descriptor、samples/instances/encoded 等剩余预算站点与逐站点诊断 Pending |
 | T02 | S1/S4、ST1/5/8/12/16/21/23/24/33/34/35/45、F5/F9 | ImplementedUnverified：tgfx prepared 出口、`sourceTag`/`painterTag` 身份链、静态/导出构建会话缓存已完成；会话 scope 栈、prepared 叶子发射与 leaf id 避让 authored/reserved id 已接线，静态 shape/group/modifier、mask 内 prepared 内容均从实际 draws 发射。文字 prepared 出口、全部背景消费与逐实例 actors 余项 Pending |
 | T03 | S3、ST9/10/18/20/22/28/29/30/31/36/44 | Pending（部分落地）：Native TextBox 的非 Text 子几何已改走共享 vector context；最终 glyph scope/units/Selector/Native 全出口未完成；既有 ST28 修复保留 |
-| T04 | S4、ST11/12/16/23/24/27/42/45 | ImplementedUnverified：Rectangle/Ellipse 的 fill + 内外描边对静态和动画层都已拆分，几何轨道按各自 stroke 参数重算；adaptive dash 已烘焙进 path。glyph 描边、Merge/Repeater 余项 Pending |
+| T04 | S4、ST11/12/16/23/24/27/42/45 | ImplementedUnverified：Rectangle/Ellipse 的 fill + 内外描边对静态和动画层都已拆分，几何轨道按各自 stroke 参数重算；adaptive dash 已烘焙进 path；glyph StrokeAlign Inside/Outside 通过 glyph clipPath/mask 实现。Merge/Repeater 余项仍 Pending |
 | T05 | S1/S2、ST2/3/4/5/6/7/17/38/39/40 | ImplementedUnverified：stroke-only Contour mask、mask 根 alpha/filter/blend/composition、隐藏 Mask 根均已处理；excludeChildEffects 通过层 bake、Glass/BackgroundBlur 通过整景 bake 实现闭合作用域替换，新增回归。effect 有序输入/3D 仍 Pending |
 | T06 | S5、ST13/14/15/19/25/26/36/37/42 | ImplementedUnverified：Image 五态 `ResourceResult`、runtimeImage data URI、tiled pattern 采样/fit 已实现；资源矩阵扩展到 4 fit × 16 tile × 6 sampling（384 组合），PNG/JPEG/WebP 编码与 GIF 解码均有覆盖；P3 图像的 ICC 经 PNG 编码、runtime 快照和 SVG data URI 全链路保留；authored/runtime/glyph/baked pattern/layer/backdrop 的嵌入字节均计入共享 `maxEncodedBytes`。真实 UI 四格式矩阵仍 Pending |
 | T07 | M1/M2/M4.0、F1/2/3/4/13/14/16/17 | ImplementedUnverified：Default/Named/All 根选择按声明序、未选 SM 不全局拒绝、逐 Composition 实例 timeline offset/pause 覆盖、Layer channel priority 已落地并有回归；本轮修复 root timeline 误取 Composition slot 同 id timeline 的偏移污染。oracle/resource fanout/mix 仍 Pending |
@@ -1866,3 +1866,8 @@ T11 逐站点诊断（2026-11-18）：
 T11 CLI 矩阵（2026-11-18）：
 - 新增 `Export_SvgPolicyAndSelectionMatrix`：Strict 默认拒绝 / `--svg-animation-policy best-effort` 成功、`--svg-static-policy vector-only` 拒绝 / preserve-appearance 与 best-effort 成功、`--svg-animation` 与 `--svg-all-animations` 互斥、`--svg-text-mode native` 输出 `<text>`。
 - `PAGXCliTest` 318/318 通过。
+
+T04 glyph stroke（2026-11-18）：
+- `WriteGlyphGeometry` 对 `StrokeAlign::Inside` 构建全部 glyph paths 的 `clipPath` 并输出 2× stroke；`Outside` 构建白色底 + 黑色 glyph 的 `mask`，同样 2× stroke；Center 路径不变。
+- 带 animated painter 的 glyph 对齐暂降级为 Center 并给出 `glyph-stroke-align` 诊断，避免宽度轨与 2× 静态宽度冲突。
+- 新增 `SVGExport_GlyphStrokeAlignmentUsesClipAndMask`；`PAGXSVGTest` 300/301（唯一失败为缺基线）。
