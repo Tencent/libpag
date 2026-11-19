@@ -23,6 +23,7 @@
 #include "pagx/nodes/ImagePattern.h"
 #include "pagx/types/TileMode.h"
 #include "pagx/utils/ImageFormatUtils.h"
+#include "renderer/ToTGFX.h"
 #include "rendering/gpu/Devices.h"
 #include "tgfx/core/Bitmap.h"
 #include "tgfx/core/Canvas.h"
@@ -34,6 +35,7 @@
 #include "tgfx/core/Shader.h"
 #include "tgfx/core/Surface.h"
 #include "tgfx/layers/DisplayList.h"
+#include "tgfx/layers/vectors/ImagePattern.h"
 
 namespace pagx {
 
@@ -231,19 +233,6 @@ struct BackdropCompositeDrawer {
   }
 };
 
-// Fills the entire canvas with a pre-built image shader to rasterize a tiled
-// pattern into a PNG tile.
-struct TiledPatternDrawer {
-  std::shared_ptr<tgfx::Shader> shader;
-  int width;
-  int height;
-  void operator()(tgfx::Canvas* canvas) const {
-    tgfx::Paint paint;
-    paint.setShader(shader);
-    canvas->drawRect(tgfx::Rect::MakeWH(width, height), paint);
-  }
-};
-
 }  // namespace
 
 GPUContext::~GPUContext() = default;
@@ -371,52 +360,102 @@ std::shared_ptr<tgfx::Data> RenderLayerCompositeWithBackdrop(
   return result;
 }
 
-static tgfx::TileMode ToTGFXTileMode(TileMode mode) {
-  switch (mode) {
-    case TileMode::Repeat:
-      return tgfx::TileMode::Repeat;
-    case TileMode::Mirror:
-      return tgfx::TileMode::Mirror;
-    case TileMode::Decal:
-      return tgfx::TileMode::Decal;
-    default:
-      return tgfx::TileMode::Clamp;
-  }
+static ResourceResult PatternResourceError(ResourceState state, const char* reason) {
+  ResourceResult result = {};
+  result.state = state;
+  result.reason = reason;
+  return result;
 }
 
-std::shared_ptr<tgfx::Data> RenderTiledPattern(GPUContext* gpu, const ImagePattern* pattern,
-                                               int width, int height, float offsetX, float offsetY,
-                                               float pixelScale) {
-  if (width <= 0 || height <= 0 || !pattern || !pattern->image) {
-    return nullptr;
+static bool IsFinitePatternRect(const tgfx::Rect& rect) {
+  return std::isfinite(rect.left) && std::isfinite(rect.top) && std::isfinite(rect.right) &&
+         std::isfinite(rect.bottom) && std::isfinite(rect.width()) && std::isfinite(rect.height());
+}
+
+ResourceResult RenderTiledPattern(tgfx::Context* context, const ImagePattern* pattern,
+                                  const ResourceResult& resource, const tgfx::Rect& innerBounds,
+                                  const tgfx::Rect& outputBounds, float pixelScale,
+                                  const ImageResourceLimits& limits) {
+  if (pattern == nullptr) {
+    return PatternResourceError(ResourceState::Invalid, "Image pattern is unavailable.");
   }
-  auto imageData = GetImageData(pattern->image);
-  if (!imageData) {
-    return nullptr;
+  if (resource.state != ResourceState::Ready) {
+    return resource;
   }
-  auto tgfxImage = tgfx::Image::MakeFromEncoded(imageData);
-  if (!tgfxImage) {
-    return nullptr;
+  if (resource.decodedImage == nullptr) {
+    return PatternResourceError(ResourceState::Invalid, "Image pattern has no resolved pixels.");
   }
-  auto shader = tgfx::Shader::MakeImageShader(
-      std::move(tgfxImage), ToTGFXTileMode(pattern->tileModeX), ToTGFXTileMode(pattern->tileModeY));
-  if (!shader) {
-    return nullptr;
+  if (!IsFinitePatternRect(innerBounds) || !IsFinitePatternRect(outputBounds) ||
+      !std::isfinite(pixelScale) || pixelScale <= 0) {
+    return PatternResourceError(ResourceState::Invalid, "Image pattern raster bounds are invalid.");
   }
-  const auto& M = pattern->matrix;
-  tgfx::Matrix shaderMatrix = tgfx::Matrix::MakeAll(M.a, M.c, offsetX, M.b, M.d, offsetY);
-  shader = shader->makeWithMatrix(shaderMatrix);
-  if (!shader) {
-    return nullptr;
+  if (innerBounds.isEmpty() || outputBounds.isEmpty()) {
+    return PatternResourceError(ResourceState::ValidEmpty,
+                                "Image pattern raster bounds are empty.");
   }
-  auto context = gpu->lockContext();
-  if (!context) {
-    return nullptr;
+  auto pixelWidth = std::ceil(static_cast<double>(outputBounds.width()) * pixelScale);
+  auto pixelHeight = std::ceil(static_cast<double>(outputBounds.height()) * pixelScale);
+  constexpr double MAX_PATTERN_DIMENSION = 8192;
+  if (!std::isfinite(pixelWidth) || !std::isfinite(pixelHeight) ||
+      pixelWidth > MAX_PATTERN_DIMENSION || pixelHeight > MAX_PATTERN_DIMENSION || pixelWidth < 1 ||
+      pixelHeight < 1) {
+    return PatternResourceError(ResourceState::Failed,
+                                "Image pattern raster dimension limit exceeded.");
   }
-  auto result = RenderToPNG(context, width, height, pixelScale,
-                            TiledPatternDrawer{std::move(shader), width, height});
-  gpu->unlock();
-  return result;
+  auto width = static_cast<int>(pixelWidth);
+  auto height = static_cast<int>(pixelHeight);
+  if (!CheckImageResourceBudget(width, height, limits, true)) {
+    return PatternResourceError(ResourceState::Failed, "Image pattern raster budget exceeded.");
+  }
+  auto sourceMatrix = ToTGFX(pattern->matrix);
+  tgfx::Matrix inverse = {};
+  if (!sourceMatrix.isFinite() || !sourceMatrix.invert(&inverse)) {
+    return PatternResourceError(ResourceState::Invalid, "Image pattern matrix is not invertible.");
+  }
+  if (context == nullptr) {
+    return PatternResourceError(ResourceState::Failed,
+                                "Image pattern raster needs a locked context.");
+  }
+  auto textureImage = resource.decodedImage->makeTextureImage(context);
+  if (textureImage == nullptr) {
+    return PatternResourceError(ResourceState::Failed, "Image pattern context is incompatible.");
+  }
+  auto sampling = tgfx::SamplingOptions(ToTGFX(pattern->filterMode), ToTGFX(pattern->mipmapMode));
+  auto runtimePattern = tgfx::ImagePattern::Make(textureImage, ToTGFX(pattern->tileModeX),
+                                                 ToTGFX(pattern->tileModeY), sampling);
+  if (runtimePattern == nullptr) {
+    return PatternResourceError(ResourceState::Failed, "Image pattern source creation failed.");
+  }
+  runtimePattern->setMatrix(sourceMatrix);
+  runtimePattern->setScaleMode(ToTGFX(pattern->scaleMode));
+  auto shader = runtimePattern->getShader();
+  if (shader == nullptr) {
+    return PatternResourceError(ResourceState::Failed, "Image pattern shader creation failed.");
+  }
+  if (runtimePattern->fitsToGeometry()) {
+    auto fitMatrix = runtimePattern->getFitMatrix(innerBounds);
+    if (!fitMatrix.isFinite() || !fitMatrix.invert(&inverse)) {
+      return PatternResourceError(ResourceState::Invalid, "Image pattern fit matrix is invalid.");
+    }
+    shader = shader->makeWithMatrix(fitMatrix);
+    if (shader == nullptr) {
+      return PatternResourceError(ResourceState::Failed,
+                                  "Image pattern fit shader creation failed.");
+    }
+  }
+  auto surface =
+      tgfx::Surface::Make(context, width, height, false, 1, false, 0, resource.colorSpace);
+  if (surface == nullptr) {
+    return PatternResourceError(ResourceState::Failed,
+                                "Image pattern raster surface creation failed.");
+  }
+  auto canvas = surface->getCanvas();
+  canvas->scale(pixelScale, pixelScale);
+  canvas->translate(-outputBounds.left, -outputBounds.top);
+  tgfx::Paint paint;
+  paint.setShader(std::move(shader));
+  canvas->drawRect(outputBounds, paint);
+  return SnapshotSurfaceResource(surface, limits);
 }
 
 }  // namespace pagx

@@ -37,7 +37,7 @@ namespace pagx {
  */
 class LayoutContext {
  public:
-  explicit LayoutContext(FontConfig* fontConfig);
+  explicit LayoutContext(const FontConfig* fontConfig);
 
   // Finds a typeface for the given family/style. Searches user-registered fonts first,
   // then falls back to system font lookup via MakeFromName.
@@ -49,14 +49,14 @@ class LayoutContext {
   std::shared_ptr<tgfx::Typeface> fallbackTypeface(int32_t codepoint,
                                                    const tgfx::Typeface* primaryTypeface);
 
-  FontConfig* getFontConfig() const {
+  const FontConfig* getFontConfig() const {
     return fontConfig;
   }
 
  private:
   void ensureSystemFallbacks();
 
-  FontConfig* fontConfig = nullptr;
+  const FontConfig* fontConfig = nullptr;
   std::vector<TypefaceHolder> systemFallbacks = {};
   bool systemFallbacksLoaded = false;
   // System lookups are cached so that every text that asks for the same family and style shares

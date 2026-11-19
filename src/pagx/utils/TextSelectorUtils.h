@@ -19,17 +19,22 @@
 #pragma once
 
 #include <cstddef>
+#include <memory>
 #include <vector>
 #include "pagx/nodes/TextSelector.h"
+#include "tgfx/layers/vectors/TextSelector.h"
 
 namespace pagx {
 
 /**
- * Evaluates the selectors of one TextModifier for a text of `count` characters. Selector ranges are
- * converted from their unit into the character domain, the offset shifts both ends, and each
- * character's weight comes from the configured shape and easing. Weights are combined in selector
- * order: the first selector seeds the result directly (an explicit Subtract starts from 1), later
- * selectors merge with their own mode. The result is clamped to [-1, 1].
+ * Converts one authored text selector to the tgfx selector used by the runtime. Returns nullptr for
+ * selector types that carry no runtime range. The authored node is kept as the opaque source tag.
+ */
+std::shared_ptr<tgfx::TextSelector> ToTGFXTextSelector(const TextSelector* selector);
+
+/**
+ * Evaluates the selectors of one TextModifier for a text of `count` characters. Selector conversion,
+ * range shaping and mode combination are delegated to tgfx so static export and runtime agree.
  */
 class TextSelectorEvaluator {
  public:
@@ -45,16 +50,7 @@ class TextSelectorEvaluator {
   float weight(size_t index) const;
 
  private:
-  struct Range {
-    const TextSelector* selector = nullptr;
-    float start = 0.0f;
-    float end = 1.0f;
-    std::vector<size_t> order = {};
-  };
-
-  float evaluate(const Range& range, size_t index) const;
-
-  std::vector<Range> _ranges = {};
+  std::vector<std::shared_ptr<tgfx::TextSelector>> _selectors = {};
   size_t _count = 0;
 };
 

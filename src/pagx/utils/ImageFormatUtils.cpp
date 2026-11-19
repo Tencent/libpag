@@ -17,18 +17,477 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "pagx/utils/ImageFormatUtils.h"
+#include <cctype>
 #include <cstring>
 #include <fstream>
+#include <limits>
+#include <new>
 #include "pagx/nodes/Image.h"
 #include "pagx/utils/Base64.h"
+#include "pagx/utils/ImageMime.h"
+#include "renderer/LayerBuilder.h"
 #include "tgfx/core/Bitmap.h"
+#include "tgfx/core/Canvas.h"
 #include "tgfx/core/Data.h"
+#include "tgfx/core/Image.h"
 #include "tgfx/core/ImageCodec.h"
 #include "tgfx/core/Pixmap.h"
+#include "tgfx/core/Surface.h"
 
 namespace pagx {
 
 static const uint8_t PNG_SIGNATURE[8] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+
+static ResourceResult ResourceError(ResourceState state, const char* reason) {
+  ResourceResult result = {};
+  result.state = state;
+  result.reason = reason;
+  return result;
+}
+
+static uint64_t ImageSourceIdentity(const std::shared_ptr<tgfx::Data>& data) {
+  uint64_t hash = 14695981039346656037ULL;
+  for (size_t index = 0; index < data->size(); ++index) {
+    hash ^= data->bytes()[index];
+    hash *= 1099511628211ULL;
+  }
+  return hash;
+}
+
+static bool AddImageResourceBytes(size_t bytes, size_t* total) {
+  if (bytes > std::numeric_limits<size_t>::max() - *total) {
+    return false;
+  }
+  *total += bytes;
+  return true;
+}
+
+static bool GetPNGZlibBound(size_t bytes, size_t* bound) {
+  auto result = bytes;
+  if (!AddImageResourceBytes(bytes / 8 + (bytes % 8 != 0), &result) ||
+      !AddImageResourceBytes(bytes / 64 + (bytes % 64 != 0), &result) ||
+      !AddImageResourceBytes(11, &result)) {
+    return false;
+  }
+  *bound = result;
+  return true;
+}
+
+// The generated ICC profile has nine tags, four XYZ records, one shared analytic TRC and bounded
+// copyright/description text. The encoder never copies an arbitrary source ICC profile.
+bool GetImagePNGEncodingBound(int width, int height, size_t* maxEncodedBytes) {
+  if (!tgfx::ImageInfo::IsValidSize(width, height) || maxEncodedBytes == nullptr) {
+    return false;
+  }
+  auto w = static_cast<size_t>(width);
+  auto h = static_cast<size_t>(height);
+  if (w > std::numeric_limits<size_t>::max() / h / 4) {
+    return false;
+  }
+  auto rawBytes = w * h * 4;
+  if (!AddImageResourceBytes(h, &rawBytes)) {
+    return false;
+  }
+  size_t compressedBytes = 0;
+  if (!GetPNGZlibBound(rawBytes, &compressedBytes)) {
+    return false;
+  }
+  constexpr size_t PNG_IDAT_BUFFER_BYTES = 8192;
+  constexpr size_t PNG_CHUNK_FRAME_BYTES = 12;
+  constexpr size_t ICC_HEADER_BYTES = 132;
+  constexpr size_t ICC_TAG_TABLE_BYTES = 9 * 12;
+  constexpr size_t ICC_XYZ_BYTES = 4 * 20;
+  constexpr size_t ICC_ANALYTIC_TRC_BYTES = 40;
+  constexpr size_t ICC_COPYRIGHT_BYTES = (28 + 2 * 17 + 3) / 4 * 4;
+  constexpr size_t ICC_DESCRIPTION_BYTES = (28 + 2 * 37 + 3) / 4 * 4;
+  constexpr size_t ICC_PROFILE_BYTES = ICC_HEADER_BYTES + ICC_TAG_TABLE_BYTES + ICC_XYZ_BYTES +
+                                       ICC_ANALYTIC_TRC_BYTES + ICC_COPYRIGHT_BYTES +
+                                       ICC_DESCRIPTION_BYTES;
+  constexpr size_t PNG_FIXED_METADATA_BYTES = 8 + 25 + 12 + 16 + 16 + 44 + 13;
+  constexpr size_t PNG_ICC_FRAME_BYTES = 12 + 4 + 1 + 1;
+  size_t compressedICCBytes = 0;
+  if (!GetPNGZlibBound(ICC_PROFILE_BYTES, &compressedICCBytes)) {
+    return false;
+  }
+  auto chunkCount = compressedBytes / PNG_IDAT_BUFFER_BYTES + 1;
+  if (chunkCount > std::numeric_limits<size_t>::max() / PNG_CHUNK_FRAME_BYTES ||
+      !AddImageResourceBytes(chunkCount * PNG_CHUNK_FRAME_BYTES, &compressedBytes) ||
+      !AddImageResourceBytes(PNG_FIXED_METADATA_BYTES, &compressedBytes) ||
+      !AddImageResourceBytes(PNG_ICC_FRAME_BYTES, &compressedBytes) ||
+      !AddImageResourceBytes(compressedICCBytes, &compressedBytes)) {
+    return false;
+  }
+  *maxEncodedBytes = compressedBytes;
+  return true;
+}
+
+bool CheckImageResourceBudget(int width, int height, const ImageResourceLimits& limits,
+                              bool encodePNG) {
+  if (!tgfx::ImageInfo::IsValidSize(width, height)) {
+    return false;
+  }
+  auto w = static_cast<size_t>(width);
+  auto h = static_cast<size_t>(height);
+  if (w > limits.maxPixels / h || w > limits.maxPixelBytes / h / 4) {
+    return false;
+  }
+  if (!encodePNG) {
+    return true;
+  }
+  size_t encodedBytes = 0;
+  return GetImagePNGEncodingBound(width, height, &encodedBytes) &&
+         encodedBytes <= limits.maxEncodedBytes;
+}
+
+static uint16_t ReadBE16(const uint8_t* data);
+static uint32_t ReadBE32(const uint8_t* data);
+
+static bool IsCompletePNG(const uint8_t* bytes, size_t size) {
+  if (size < 8 || std::memcmp(bytes, PNG_SIGNATURE, 8) != 0) {
+    return false;
+  }
+  size_t offset = 8;
+  bool hasHeader = false;
+  bool hasPixels = false;
+  while (size - offset >= 12) {
+    auto length = static_cast<size_t>(ReadBE32(bytes + offset));
+    if (length > size - offset - 12) {
+      return false;
+    }
+    auto tag = bytes + offset + 4;
+    if (!hasHeader) {
+      if (length != 13 || std::memcmp(tag, "IHDR", 4) != 0) {
+        return false;
+      }
+      hasHeader = true;
+    } else if (std::memcmp(tag, "IDAT", 4) == 0) {
+      hasPixels = true;
+    } else if (std::memcmp(tag, "IEND", 4) == 0) {
+      return length == 0 && hasPixels;
+    }
+    offset += length + 12;
+  }
+  return false;
+}
+
+static bool IsCompleteJPEG(const uint8_t* bytes, size_t size) {
+  if (size < 2 || bytes[0] != 0xFF || bytes[1] != 0xD8) {
+    return false;
+  }
+  size_t offset = 2;
+  bool hasScan = false;
+  while (offset < size) {
+    if (bytes[offset++] != 0xFF) {
+      return false;
+    }
+    while (offset < size && bytes[offset] == 0xFF) {
+      ++offset;
+    }
+    if (offset == size) {
+      return false;
+    }
+    auto marker = bytes[offset++];
+    if (marker == 0xD9) {
+      return hasScan;
+    }
+    if (marker == 0 || marker == 0xD8) {
+      return false;
+    }
+    if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) {
+      continue;
+    }
+    if (size - offset < 2) {
+      return false;
+    }
+    auto length = static_cast<size_t>(ReadBE16(bytes + offset));
+    if (length < 2 || length > size - offset) {
+      return false;
+    }
+    offset += length;
+    if (marker != 0xDA) {
+      continue;
+    }
+    hasScan = true;
+    while (offset < size) {
+      if (bytes[offset] != 0xFF) {
+        ++offset;
+        continue;
+      }
+      auto markerOffset = offset++;
+      while (offset < size && bytes[offset] == 0xFF) {
+        ++offset;
+      }
+      if (offset == size) {
+        return false;
+      }
+      auto scanMarker = bytes[offset];
+      if (scanMarker == 0 || (scanMarker >= 0xD0 && scanMarker <= 0xD7)) {
+        ++offset;
+        continue;
+      }
+      offset = markerOffset;
+      break;
+    }
+  }
+  return false;
+}
+
+static bool IsCompleteWebP(const uint8_t* bytes, size_t size) {
+  if (size < 12 || std::memcmp(bytes, "RIFF", 4) != 0 || std::memcmp(bytes + 8, "WEBP", 4) != 0) {
+    return false;
+  }
+  auto declaredSize = static_cast<size_t>(bytes[4]) | (static_cast<size_t>(bytes[5]) << 8) |
+                      (static_cast<size_t>(bytes[6]) << 16) | (static_cast<size_t>(bytes[7]) << 24);
+  if (declaredSize < 4 || declaredSize > size - 8) {
+    return false;
+  }
+  auto end = declaredSize + 8;
+  size_t offset = 12;
+  while (end - offset >= 8) {
+    auto length = static_cast<size_t>(bytes[offset + 4]) |
+                  (static_cast<size_t>(bytes[offset + 5]) << 8) |
+                  (static_cast<size_t>(bytes[offset + 6]) << 16) |
+                  (static_cast<size_t>(bytes[offset + 7]) << 24);
+    if (length > end - offset - 8) {
+      return false;
+    }
+    offset += length + 8;
+    if (length % 2 != 0) {
+      if (offset == end) {
+        return false;
+      }
+      ++offset;
+    }
+  }
+  return offset == end;
+}
+
+static bool IsCompleteImageStream(const std::shared_ptr<tgfx::Data>& data, const char* mime) {
+  if (std::strcmp(mime, "image/png") == 0) {
+    return IsCompletePNG(data->bytes(), data->size());
+  }
+  if (std::strcmp(mime, "image/jpeg") == 0) {
+    return IsCompleteJPEG(data->bytes(), data->size());
+  }
+  if (std::strcmp(mime, "image/webp") == 0) {
+    return IsCompleteWebP(data->bytes(), data->size());
+  }
+  if (std::strcmp(mime, "image/gif") == 0) {
+    return data->size() >= 14 && data->bytes()[data->size() - 1] == 0x3B;
+  }
+  return true;
+}
+
+static ResourceResult DecodeOwnedImage(std::shared_ptr<tgfx::Data> data,
+                                       const ImageResourceLimits& limits) {
+  if (data == nullptr) {
+    return ResourceError(ResourceState::Failed, "Image byte ownership allocation failed.");
+  }
+  if (data->size() == 0) {
+    return ResourceError(ResourceState::Invalid, "Image bytes are empty.");
+  }
+  if (data->size() > limits.maxEncodedBytes) {
+    return ResourceError(ResourceState::Failed, "Image encoded byte budget exceeded.");
+  }
+  auto mime = DetectImageMime(data->bytes(), data->size());
+  if (mime == nullptr || !IsCompleteImageStream(data, mime)) {
+    return ResourceError(ResourceState::Invalid,
+                         "Image encoded stream is incomplete or unrecognized.");
+  }
+  auto codec = tgfx::ImageCodec::MakeFrom(data);
+  if (codec == nullptr) {
+    return ResourceError(ResourceState::Invalid, "Image codec rejected the encoded stream.");
+  }
+  if (!CheckImageResourceBudget(codec->width(), codec->height(), limits, false)) {
+    return ResourceError(ResourceState::Failed, "Image decoded pixel budget exceeded.");
+  }
+  tgfx::Bitmap bitmap(codec->width(), codec->height(), false, false, codec->colorSpace());
+  if (bitmap.isEmpty()) {
+    return ResourceError(ResourceState::Failed, "Image pixel allocation failed.");
+  }
+  tgfx::Pixmap pixmap(bitmap);
+  if (!codec->readPixels(pixmap.info(), pixmap.writablePixels())) {
+    return ResourceError(ResourceState::Invalid, "Image pixel decoding failed.");
+  }
+  auto decoded = tgfx::Image::MakeFrom(bitmap);
+  if (decoded != nullptr) {
+    decoded = decoded->makeOriented(codec->orientation());
+  }
+  if (decoded == nullptr) {
+    return ResourceError(ResourceState::Failed, "Decoded image creation failed.");
+  }
+  ResourceResult result = {};
+  result.state = ResourceState::Ready;
+  result.encodedData = std::move(data);
+  result.mimeType = mime;
+  result.decodedImage = std::move(decoded);
+  result.width = result.decodedImage->width();
+  result.height = result.decodedImage->height();
+  result.colorSpace = result.decodedImage->colorSpace();
+  result.sourceIdentity = ImageSourceIdentity(result.encodedData);
+  return result;
+}
+
+static bool HasDataURIScheme(const std::string& source) {
+  constexpr char DATA_SCHEME[] = "data:";
+  if (source.size() < sizeof(DATA_SCHEME) - 1) {
+    return false;
+  }
+  for (size_t index = 0; index < sizeof(DATA_SCHEME) - 1; ++index) {
+    if (std::tolower(static_cast<unsigned char>(source[index])) != DATA_SCHEME[index]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static ResourceResult ReadDataURIResource(const std::string& source,
+                                          const ImageResourceLimits& limits) {
+  auto comma = source.find(',');
+  if (comma == std::string::npos || comma == source.size() - 1) {
+    return ResourceError(ResourceState::Invalid, "Image data URI has no payload.");
+  }
+  if (comma < 7 || source.compare(comma - 7, 7, ";base64") != 0) {
+    return ResourceError(ResourceState::Invalid, "Image data URI is not base64 encoded.");
+  }
+  auto payloadSize = source.size() - comma - 1;
+  if (payloadSize % 4 != 0) {
+    return ResourceError(ResourceState::Invalid, "Image data URI base64 length is invalid.");
+  }
+  auto padding = source.back() == '=' ? size_t{1} : size_t{0};
+  if (payloadSize > 1 && source[source.size() - 2] == '=') {
+    ++padding;
+  }
+  if (payloadSize / 4 > std::numeric_limits<size_t>::max() / 3 ||
+      payloadSize / 4 * 3 - padding > limits.maxEncodedBytes) {
+    return ResourceError(ResourceState::Failed, "Image data URI byte budget exceeded.");
+  }
+  for (size_t index = comma + 1; index < source.size() - padding; ++index) {
+    if (source[index] == '=') {
+      return ResourceError(ResourceState::Invalid, "Image data URI base64 padding is invalid.");
+    }
+  }
+  auto data = DecodeBase64DataURI(source);
+  if (data == nullptr) {
+    return ResourceError(ResourceState::Invalid, "Image data URI decoding failed.");
+  }
+  return DecodeOwnedImage(tgfx::Data::MakeWithCopy(data->bytes(), data->size()), limits);
+}
+
+static ResourceResult ReadFileResource(const std::string& source,
+                                       const ImageResourceLimits& limits) {
+  if (source.find("://") != std::string::npos) {
+    return ResourceError(ResourceState::Missing, "External image bytes were not supplied.");
+  }
+  std::ifstream stream(source, std::ios::binary | std::ios::ate);
+  if (!stream) {
+    return ResourceError(ResourceState::Missing, "Image file is unavailable.");
+  }
+  auto end = stream.tellg();
+  if (end < 0) {
+    return ResourceError(ResourceState::Failed, "Image file size could not be read.");
+  }
+  auto length = static_cast<uintmax_t>(end);
+  if (length == 0) {
+    return ResourceError(ResourceState::Invalid, "Image file is empty.");
+  }
+  if (length > limits.maxEncodedBytes ||
+      length > static_cast<uintmax_t>(std::numeric_limits<std::streamsize>::max())) {
+    return ResourceError(ResourceState::Failed, "Image file byte budget exceeded.");
+  }
+  auto size = static_cast<size_t>(length);
+  std::unique_ptr<uint8_t[]> bytes(new (std::nothrow) uint8_t[size]);
+  if (bytes == nullptr) {
+    return ResourceError(ResourceState::Failed, "Image file byte allocation failed.");
+  }
+  stream.seekg(0);
+  if (!stream.read(reinterpret_cast<char*>(bytes.get()), static_cast<std::streamsize>(size))) {
+    return ResourceError(ResourceState::Failed, "Image file reading failed.");
+  }
+  auto data = tgfx::Data::MakeAdopted(bytes.release(), size);
+  return DecodeOwnedImage(std::move(data), limits);
+}
+
+ResourceResult ResolveImageResource(const Image* image, ImageConsumer consumer,
+                                    const ImageResourceLimits& limits, tgfx::Context* context) {
+  if (image == nullptr) {
+    return ResourceError(ResourceState::ValidEmpty, "Image reference is empty.");
+  }
+  if (consumer == ImageConsumer::ImagePattern) {
+    auto runtime = LayerBuilder::GetNodeRuntimeImage(image);
+    if (runtime != nullptr) {
+      auto decoded = LayerBuilder::GetTGFXImage(runtime);
+      if (decoded == nullptr) {
+        return ResourceError(ResourceState::Failed, "Runtime image has no decoded pixels.");
+      }
+      return SnapshotImageResource(decoded, limits, context);
+    }
+  }
+  if (image->data != nullptr) {
+    if (image->data->size() > limits.maxEncodedBytes) {
+      return ResourceError(ResourceState::Failed, "Image encoded byte budget exceeded.");
+    }
+    return DecodeOwnedImage(tgfx::Data::MakeWithCopy(image->data->bytes(), image->data->size()),
+                            limits);
+  }
+  if (image->filePath.empty()) {
+    return ResourceError(ResourceState::Missing, "Image has no supplied source.");
+  }
+  if (HasDataURIScheme(image->filePath)) {
+    return ReadDataURIResource(image->filePath, limits);
+  }
+  return ReadFileResource(image->filePath, limits);
+}
+
+ResourceResult SnapshotSurfaceResource(const std::shared_ptr<tgfx::Surface>& surface,
+                                       const ImageResourceLimits& limits) {
+  if (surface == nullptr) {
+    return ResourceError(ResourceState::Failed, "Image readback surface is unavailable.");
+  }
+  if (!CheckImageResourceBudget(surface->width(), surface->height(), limits, true)) {
+    return ResourceError(ResourceState::Failed, "Image snapshot allocation budget exceeded.");
+  }
+  tgfx::Bitmap bitmap(surface->width(), surface->height(), false, false, surface->colorSpace());
+  if (bitmap.isEmpty()) {
+    return ResourceError(ResourceState::Failed, "Image snapshot pixel allocation failed.");
+  }
+  tgfx::Pixmap pixmap(bitmap);
+  if (!surface->readPixels(pixmap.info(), pixmap.writablePixels())) {
+    return ResourceError(ResourceState::Failed, "Image GPU pixel readback failed.");
+  }
+  auto data = tgfx::ImageCodec::Encode(pixmap, tgfx::EncodedFormat::PNG, 100);
+  if (data == nullptr) {
+    return ResourceError(ResourceState::Failed, "Image snapshot PNG encoding failed.");
+  }
+  if (data->size() > limits.maxEncodedBytes) {
+    return ResourceError(ResourceState::Failed, "Image snapshot PNG byte budget exceeded.");
+  }
+  return DecodeOwnedImage(std::move(data), limits);
+}
+
+ResourceResult SnapshotImageResource(const std::shared_ptr<tgfx::Image>& image,
+                                     const ImageResourceLimits& limits, tgfx::Context* context) {
+  if (image == nullptr) {
+    return ResourceError(ResourceState::ValidEmpty, "Runtime image is empty.");
+  }
+  if (!CheckImageResourceBudget(image->width(), image->height(), limits, true)) {
+    return ResourceError(ResourceState::Failed, "Runtime image snapshot budget exceeded.");
+  }
+  if (context == nullptr) {
+    return ResourceError(ResourceState::Failed, "Runtime image snapshot needs a locked context.");
+  }
+  auto textureImage = image->makeTextureImage(context);
+  if (textureImage == nullptr) {
+    return ResourceError(ResourceState::Failed, "Runtime image context is incompatible.");
+  }
+  auto surface = tgfx::Surface::Make(context, image->width(), image->height(), false, 1, false, 0,
+                                     image->colorSpace());
+  if (surface == nullptr) {
+    return ResourceError(ResourceState::Failed, "Runtime image snapshot surface creation failed.");
+  }
+  surface->getCanvas()->drawImage(textureImage, tgfx::SamplingOptions(tgfx::FilterMode::Nearest));
+  return SnapshotSurfaceResource(surface, limits);
+}
 
 // Reads a big-endian 16-bit unsigned integer at `data`.
 // Used by JPEG (segment length, SOF width/height, JFIF density) decoders.
@@ -268,10 +727,20 @@ std::shared_ptr<tgfx::Data> ConvertWebPToPNG(const std::shared_ptr<tgfx::Data>& 
 }
 
 std::shared_ptr<tgfx::Data> GetImageData(const Image* image) {
-  if (image->data) {
-    return tgfx::Data::MakeWithoutCopy(image->data->bytes(), image->data->size());
+  if (image == nullptr) {
+    return nullptr;
   }
-  if (!image->filePath.empty()) {
+  if (image->data) {
+    return tgfx::Data::MakeWithCopy(image->data->bytes(), image->data->size());
+  }
+  if (HasDataURIScheme(image->filePath)) {
+    auto decoded = DecodeBase64DataURI(image->filePath);
+    if (decoded == nullptr) {
+      return nullptr;
+    }
+    return tgfx::Data::MakeWithCopy(decoded->bytes(), decoded->size());
+  }
+  if (!image->filePath.empty() && image->filePath.find("://") == std::string::npos) {
     return tgfx::Data::MakeFromFile(image->filePath);
   }
   return nullptr;

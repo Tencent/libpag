@@ -20,6 +20,7 @@
 
 #include <memory>
 #include <vector>
+#include "pagx/utils/ImageFormatUtils.h"
 #include "rendering/gpu/Devices.h"
 #include "tgfx/core/Rect.h"
 
@@ -127,13 +128,13 @@ std::shared_ptr<tgfx::Data> RenderLayerCompositeWithBackdrop(
     const std::shared_ptr<tgfx::Layer>& targetLayer, float pixelScale);
 
 /**
- * Rasterizes a tiled ImagePattern fill to a PNG-encoded Data object. `width`/`height` describe
- * the logical tile size and `offsetX`/`offsetY` the pattern matrix offset in the same logical
- * space. `pixelScale` controls the output pixel density: the encoded PNG has dimensions
- * ceil(width * pixelScale) × ceil(height * pixelScale). Returns nullptr if rendering fails.
+ * Rasterizes the resolved pattern with runtime sampling and fit semantics into outputBounds.
+ * innerBounds defines the geometry fit in the same coordinate space; pixelScale sets pixel density.
+ * context must be locked. Invalid inputs and allocation/readback failures remain distinct states.
  */
-std::shared_ptr<tgfx::Data> RenderTiledPattern(GPUContext* gpu, const ImagePattern* pattern,
-                                               int width, int height, float offsetX, float offsetY,
-                                               float pixelScale);
+ResourceResult RenderTiledPattern(tgfx::Context* context, const ImagePattern* pattern,
+                                  const ResourceResult& resource, const tgfx::Rect& innerBounds,
+                                  const tgfx::Rect& outputBounds, float pixelScale,
+                                  const ImageResourceLimits& limits);
 
 }  // namespace pagx

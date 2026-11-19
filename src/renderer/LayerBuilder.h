@@ -22,6 +22,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #include "base/utils/Log.h"
@@ -32,13 +33,16 @@
 
 namespace tgfx {
 class Gradient;
+class Typeface;
 }  // namespace tgfx
 
 namespace pagx {
 
 class ColorSource;
+class Font;
 class ImagePattern;
 class TextHolder;
+class Text;
 
 /**
  * Runtime color stop binding keeps the parent gradient and stop index for a ColorStop node.
@@ -128,6 +132,13 @@ struct RuntimeTarget {
   std::unordered_map<std::string, RuntimeReader> readers = {};
 };
 
+// Resource identity snapshots correlate every painter copy without selecting one bound object.
+struct RuntimeResourceEndpoint {
+  const Node* node = nullptr;
+  const void* identity = nullptr;
+  size_t index = 0;
+};
+
 struct RuntimeBinding {
   template <typename T>
   void set(const Node* node, std::shared_ptr<T> object) {
@@ -136,6 +147,19 @@ struct RuntimeBinding {
     }
     ensureTarget(node)->setObject(std::move(object));
   }
+
+  // Resources keep independent painter objects; identity/index prevents mixing one endpoint twice.
+  void addResourceEndpoint(const Node* node, const Node* owner, std::shared_ptr<void> object,
+                           const void* identity, size_t index = 0);
+
+  // Drops a painter's resource endpoints before refresh, even when its authored references changed.
+  void removeResourceOwner(const Node* owner);
+
+  // Matches an actual resource endpoint; ColorStop identity is its gradient plus the stop index.
+  bool isResourceEndpoint(const Node* node, const void* identity, size_t index = 0) const;
+
+  // Appends endpoint identities for a same-frame snapshot; the binding retains object ownership.
+  void collectResourceEndpoints(std::vector<RuntimeResourceEndpoint>& out) const;
 
   // Registers a writer and its symmetric reader for a channel in one call, declaring the channel as
   // two-way capable (ViewModel -> target via the writer, target -> ViewModel via the reader).
@@ -187,7 +211,10 @@ struct RuntimeBinding {
     if (colorSource == nullptr || element == nullptr) {
       return;
     }
-    colorSourceUsers[colorSource].push_back(element);
+    auto& users = colorSourceUsers[colorSource];
+    if (std::find(users.begin(), users.end(), element) == users.end()) {
+      users.push_back(element);
+    }
   }
 
   // Tracks an ImagePattern in the reverse index for its image. Called by LayerBuilder after an
@@ -196,43 +223,13 @@ struct RuntimeBinding {
     if (image == nullptr || pattern == nullptr) {
       return;
     }
-    imageUsers[image].push_back(pattern);
-  }
-
-  // Untrack an element from its color source's reverse index. Called when a Fill/Stroke is
-  // about to be removed from the binding.
-  void untrackColorSource(const Node* colorSource, const Node* element) {
-    if (colorSource == nullptr || element == nullptr) {
-      return;
-    }
-    auto it = colorSourceUsers.find(colorSource);
-    if (it != colorSourceUsers.end()) {
-      auto& vec = it->second;
-      vec.erase(std::remove(vec.begin(), vec.end(), element), vec.end());
-      if (vec.empty()) {
-        colorSourceUsers.erase(it);
-      }
+    auto& users = imageUsers[image];
+    if (std::find(users.begin(), users.end(), pattern) == users.end()) {
+      users.push_back(pattern);
     }
   }
 
-  // Untrack an ImagePattern from its image's reverse index. Called when an ImagePattern is
-  // about to be removed from the binding.
-  void untrackImage(const Node* image, const Node* pattern) {
-    if (image == nullptr || pattern == nullptr) {
-      return;
-    }
-    auto it = imageUsers.find(image);
-    if (it != imageUsers.end()) {
-      auto& vec = it->second;
-      vec.erase(std::remove(vec.begin(), vec.end(), pattern), vec.end());
-      if (vec.empty()) {
-        imageUsers.erase(it);
-      }
-    }
-  }
-
-  // Returns true if any element other than excludedOwner references the given color source. O(1)
-  // via the reverse index maintained during build.
+  // Returns true if another bound painter references the color source, using its reverse index.
   bool isColorSourceShared(const Node* colorSource, const Node* excludedOwner) const {
     auto it = colorSourceUsers.find(colorSource);
     if (it == colorSourceUsers.end()) {
@@ -246,8 +243,7 @@ struct RuntimeBinding {
     return false;
   }
 
-  // Returns true if any ImagePattern other than excludedPattern references the given image. O(1)
-  // via the reverse index maintained during build.
+  // Returns true if another bound pattern references the image, using its reverse index.
   bool isImageShared(const Node* image, const Node* excludedPattern) const {
     auto it = imageUsers.find(image);
     if (it == imageUsers.end()) {
@@ -299,6 +295,7 @@ struct RuntimeBinding {
       return nullptr;
     }
     auto* raw = target.get();
+    resourceTargets.erase(node);
     targets[node] = std::move(target);
     return raw;
   }
@@ -344,11 +341,10 @@ struct RuntimeBinding {
   }
 
   std::unordered_map<const Node*, std::unique_ptr<RuntimeTarget>> targets = {};
+  std::unordered_set<const Node*> resourceTargets = {};
+  std::unordered_map<const Node*, std::vector<const Node*>> resourcesByOwner = {};
 
-  // Reverse index: for each ColorSource bound to any Fill/Stroke, the set of Elements
-  // (Fill/Stroke) that reference it. Maintained incrementally by set/remove so
-  // unbindColorSourceIfUnreferenced can check for surviving references in O(1) instead of
-  // scanning all bound nodes.
+  // Reverse index of bound painters, pruned from stored ownership before refresh or removal.
   std::unordered_map<const Node*, std::vector<const Node*>> colorSourceUsers = {};
 
   // Reverse index: for each Image bound to any ImagePattern, the set of ImagePattern nodes that
@@ -372,6 +368,11 @@ struct LayerBuildResult {
   // 1:1 pagx Layer -> tgfx Layer map, exposing only the first copy when a Composition is
   // referenced by multiple Layers. Session users that need every copy use getTgfxLayers().
   std::unordered_map<const Layer*, std::shared_ptr<tgfx::Layer>> layerMap = {};
+  // Actual copies preserve construction order without changing the runtime's last-target binding.
+  std::unordered_map<const Layer*, std::vector<std::shared_ptr<tgfx::Layer>>> layerCopies = {};
+  // Export-only identity map avoids guessing authored font resources from a shaped font family.
+  std::unordered_map<const tgfx::Typeface*, const Font*> authorFonts = {};
+  std::vector<std::shared_ptr<tgfx::Typeface>> authorTypefaces = {};
 
   /**
    * Returns the tgfx layer corresponding to the specified PAGX Layer node, or nullptr if the node
@@ -396,6 +397,9 @@ class LayerBuilder {
  public:
   static std::shared_ptr<PAGImage> GetNodeRuntimeImage(const Image* node);
   static std::shared_ptr<tgfx::Image> GetTGFXImage(const std::shared_ptr<PAGImage>& image);
+
+  // Counts the actual pre-layout glyph inputs without populating text or font render caches.
+  static bool GetLayoutGlyphCount(const Text* text, size_t* out);
 
   /**
    * Builds a layer tree from a PAGXDocument.
@@ -426,16 +430,19 @@ class LayerBuilder {
    * populates each slot with an independent PAGComposition build via BuildCompositionSubtree(),
    * keeping per-slot layerMaps isolated.
    * @param document The document to build from. Must have had applyLayout() called.
+   * @param exportSession When true, render-time text and typeface caches remain session-local.
    */
-  static LayerBuildResult BuildForRuntime(PAGXDocument* document);
+  static LayerBuildResult BuildForRuntime(PAGXDocument* document, bool exportSession = false);
 
   /**
    * Builds a Composition's child layer subtree into a fresh LayerBuildResult. Used by the runtime
    * PAGComposition slot to obtain its own per-slot binding, masks, and tgfx layer instances.
    * @param composition The Composition to build. Must reference layers from a document that has
    *                    had applyLayout() called.
+   * @param exportSession When true, render-time text and typeface caches remain session-local.
    */
-  static LayerBuildResult BuildCompositionSubtree(const Composition* composition);
+  static LayerBuildResult BuildCompositionSubtree(const Composition* composition,
+                                                  bool exportSession = false);
 
   /**
    * Re-applies the current state of a single Layer node onto its existing tgfx::Layer in place,

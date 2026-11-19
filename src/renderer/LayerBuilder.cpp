@@ -17,11 +17,13 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "LayerBuilder.h"
+#include <limits>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include "ToTGFX.h"
 #include "base/utils/Log.h"
+#include "pagx/PAGXChannelTable.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/TextLayout.h"
 #include "pagx/nodes/BackgroundBlurStyle.h"
@@ -77,6 +79,7 @@
 #include "pagx/types/TileMode.h"
 #include "pagx/utils/Base64.h"
 #include "pagx/utils/LayerTransformUtils.h"
+#include "pagx/utils/TextSelectorUtils.h"
 #include "pagx/utils/TextUtils.h"
 #include "renderer/GlyphRunRenderer.h"
 #include "renderer/TextHolder.h"
@@ -128,8 +131,206 @@
 
 namespace pagx {
 
+// Resource instances must stay painter-local, while resource channels drive every actual endpoint.
+// Deduplicating by object/slot also keeps fractional mix independent of reference multiplicity.
+struct ResourceRuntimeTarget : RuntimeTarget {
+  struct Endpoint {
+    std::shared_ptr<void> object = nullptr;
+    const void* identity = nullptr;
+    size_t index = 0;
+    std::vector<const Node*> owners = {};
+  };
+
+  void add(const Node* owner, std::shared_ptr<void> endpointObject, const void* identity,
+           size_t index) {
+    for (auto& endpoint : endpoints) {
+      if (endpoint.identity == identity && endpoint.index == index) {
+        if (std::find(endpoint.owners.begin(), endpoint.owners.end(), owner) ==
+            endpoint.owners.end()) {
+          endpoint.owners.push_back(owner);
+        }
+        return;
+      }
+    }
+    endpoints.push_back({std::move(endpointObject), identity, index, {owner}});
+    object = endpoints.front().object;
+  }
+
+  bool contains(const void* identity, size_t index) const {
+    for (const auto& endpoint : endpoints) {
+      if (endpoint.identity == identity && endpoint.index == index) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void collect(const Node* node, std::vector<RuntimeResourceEndpoint>& out) const {
+    for (const auto& endpoint : endpoints) {
+      out.push_back({node, endpoint.identity, endpoint.index});
+    }
+  }
+
+  bool removeOwner(const Node* owner) {
+    auto destination = endpoints.begin();
+    for (auto& endpoint : endpoints) {
+      auto& owners = endpoint.owners;
+      owners.erase(std::remove(owners.begin(), owners.end(), owner), owners.end());
+      if (!owners.empty()) {
+        if (&*destination != &endpoint) {
+          *destination = std::move(endpoint);
+        }
+        ++destination;
+      }
+    }
+    endpoints.erase(destination, endpoints.end());
+    object = endpoints.empty() ? nullptr : endpoints.front().object;
+    return endpoints.empty();
+  }
+
+  bool apply(const std::string& channel, const KeyValue& value, float mix) override {
+    auto writer = writers.find(channel);
+    if (writer == writers.end() || endpoints.empty()) {
+      return false;
+    }
+    for (const auto& endpoint : endpoints) {
+      writer->second(endpoint.object.get(), value, mix);
+    }
+    return true;
+  }
+
+  // A shared resource has no single readback value after a painter-local write diverges its copies.
+  bool read(const std::string& channel, KeyValue* out) const override {
+    auto reader = readers.find(channel);
+    if (reader == readers.end() || endpoints.empty() || out == nullptr) {
+      return false;
+    }
+    KeyValue result;
+    if (!reader->second(endpoints.front().object.get(), &result)) {
+      return false;
+    }
+    for (size_t index = 1; index < endpoints.size(); ++index) {
+      KeyValue current;
+      if (!reader->second(endpoints[index].object.get(), &current) || !Equal(result, current)) {
+        return false;
+      }
+    }
+    *out = std::move(result);
+    return true;
+  }
+
+ private:
+  static bool Equal(const KeyValue& left, const KeyValue& right) {
+    auto* leftImage = std::get_if<std::shared_ptr<PAGImage>>(&left);
+    if (leftImage != nullptr) {
+      auto* rightImage = std::get_if<std::shared_ptr<PAGImage>>(&right);
+      return rightImage != nullptr &&
+             LayerBuilder::GetTGFXImage(*leftImage) == LayerBuilder::GetTGFXImage(*rightImage);
+    }
+    return left == right;
+  }
+
+  std::vector<Endpoint> endpoints = {};
+};
+
+void RuntimeBinding::addResourceEndpoint(const Node* node, const Node* owner,
+                                         std::shared_ptr<void> object, const void* identity,
+                                         size_t index) {
+  if (node == nullptr || owner == nullptr || object == nullptr || identity == nullptr) {
+    return;
+  }
+  if (resourceTargets.find(node) == resourceTargets.end()) {
+    targets[node] = std::make_unique<ResourceRuntimeTarget>();
+    resourceTargets.insert(node);
+  }
+  auto* target = static_cast<ResourceRuntimeTarget*>(targets[node].get());
+  target->add(owner, std::move(object), identity, index);
+  auto& resources = resourcesByOwner[owner];
+  if (std::find(resources.begin(), resources.end(), node) == resources.end()) {
+    resources.push_back(node);
+  }
+}
+
+bool RuntimeBinding::isResourceEndpoint(const Node* node, const void* identity,
+                                        size_t index) const {
+  auto target = targets.find(node);
+  if (resourceTargets.find(node) == resourceTargets.end() || target == targets.end()) {
+    return false;
+  }
+  return static_cast<const ResourceRuntimeTarget*>(target->second.get())->contains(identity, index);
+}
+
+void RuntimeBinding::collectResourceEndpoints(std::vector<RuntimeResourceEndpoint>& out) const {
+  for (const auto* node : resourceTargets) {
+    auto target = targets.find(node);
+    if (target != targets.end()) {
+      static_cast<const ResourceRuntimeTarget*>(target->second.get())->collect(node, out);
+    }
+  }
+}
+
+void RuntimeBinding::removeResourceOwner(const Node* owner) {
+  auto ownedResources = resourcesByOwner.find(owner);
+  if (ownedResources == resourcesByOwner.end()) {
+    return;
+  }
+  for (const auto* resource : ownedResources->second) {
+    if (resourceTargets.find(resource) == resourceTargets.end()) {
+      continue;
+    }
+    auto* target = static_cast<ResourceRuntimeTarget*>(targets[resource].get());
+    if (target->removeOwner(owner)) {
+      targets.erase(resource);
+      resourceTargets.erase(resource);
+    }
+  }
+  for (const auto* resource : ownedResources->second) {
+    auto colorSource = colorSourceUsers.find(resource);
+    if (colorSource != colorSourceUsers.end()) {
+      auto& users = colorSource->second;
+      users.erase(std::remove(users.begin(), users.end(), owner), users.end());
+      if (users.empty()) {
+        colorSourceUsers.erase(colorSource);
+      }
+    }
+    auto image = imageUsers.find(resource);
+    if (image != imageUsers.end()) {
+      if (!contains(resource)) {
+        imageUsers.erase(image);
+        continue;
+      }
+      auto& patterns = image->second;
+      auto destination = patterns.begin();
+      for (const auto* pattern : patterns) {
+        if (contains(pattern)) {
+          *destination++ = pattern;
+        }
+      }
+      patterns.erase(destination, patterns.end());
+      if (patterns.empty()) {
+        imageUsers.erase(image);
+      }
+    }
+  }
+  resourcesByOwner.erase(ownedResources);
+}
+
 void RuntimeBinding::remove(const Node* node) {
+  removeResourceOwner(node);
   targets.erase(node);
+  if (resourceTargets.erase(node) != 0) {
+    for (auto it = resourcesByOwner.begin(); it != resourcesByOwner.end();) {
+      auto& resources = it->second;
+      resources.erase(std::remove(resources.begin(), resources.end(), node), resources.end());
+      if (resources.empty()) {
+        it = resourcesByOwner.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  colorSourceUsers.erase(node);
+  imageUsers.erase(node);
   std::vector<std::shared_ptr<TextHolder>> stillAlive;
   for (auto& holder : textHolders) {
     if (holder != nullptr && !holder->removeNode(node)) {
@@ -519,10 +720,11 @@ struct PathRuntimeTarget : RuntimeTarget {
   bool apply(const std::string& channel, const KeyValue& value, float mix) override {
     size_t index = 0;
     bool isX = false;
-    if (ParsePointChannel(channel, index, isX)) {
+    if (ParsePathPointChannel(channel, &index, &isX)) {
       const auto* v = std::get_if<float>(&value);
-      if (v == nullptr || index >= points.size()) {
-        return true;
+      if (v == nullptr || !std::isfinite(*v) || !std::isfinite(mix) || !hasValidPoint(index) ||
+          !std::isfinite(scale)) {
+        return false;
       }
       if (isX) {
         points[index].x = MixFloat(points[index].x, *v, mix);
@@ -538,41 +740,42 @@ struct PathRuntimeTarget : RuntimeTarget {
   bool hasWriter(const std::string& channel) const override {
     size_t index = 0;
     bool isX = false;
-    if (ParsePointChannel(channel, index, isX)) {
-      return true;
+    if (ParsePathPointChannel(channel, &index, &isX)) {
+      return hasValidPoint(index);
     }
     return RuntimeTarget::hasWriter(channel);
   }
 
  private:
-  // Parses a "point{N}.x" / "point{N}.y" channel name into a point index and axis. Returns false
-  // for any other channel so the base writer table handles it.
-  static bool ParsePointChannel(const std::string& channel, size_t& index, bool& isX) {
-    if (channel.rfind("point", 0) != 0) {
+  bool hasValidPoint(size_t index) const {
+    if (shapePath == nullptr || index >= points.size()) {
       return false;
     }
-    auto dot = channel.rfind('.');
-    if (dot == std::string::npos || dot + 2 != channel.size()) {
-      return false;
-    }
-    char axis = channel[dot + 1];
-    if (axis != 'x' && axis != 'y') {
-      return false;
-    }
-    if (dot <= 5) {
-      return false;
-    }
-    size_t value = 0;
-    for (size_t i = 5; i < dot; i++) {
-      char c = channel[i];
-      if (c < '0' || c > '9') {
+    size_t pointCount = 0;
+    for (auto verb : verbs) {
+      size_t count = 0;
+      switch (verb) {
+        case PathVerb::Move:
+        case PathVerb::Line:
+          count = 1;
+          break;
+        case PathVerb::Quad:
+          count = 2;
+          break;
+        case PathVerb::Cubic:
+          count = 3;
+          break;
+        case PathVerb::Close:
+          break;
+        default:
+          return false;
+      }
+      if (count > points.size() - pointCount) {
         return false;
       }
-      value = value * 10 + static_cast<size_t>(c - '0');
+      pointCount += count;
     }
-    index = value;
-    isX = (axis == 'x');
-    return true;
+    return pointCount == points.size();
   }
 
   void rebuild() {
@@ -686,6 +889,33 @@ class LayerBuilderContext {
     _document = document;
   }
 
+  static bool GetLayoutGlyphCount(const Text* text, size_t* out) {
+    if (text == nullptr || out == nullptr || text->glyphData == nullptr) {
+      return false;
+    }
+    size_t count = 0;
+    if (!text->glyphData->layoutRuns.empty()) {
+      for (const auto& run : text->glyphData->layoutRuns) {
+        if (run.glyphs.size() > std::numeric_limits<size_t>::max() - count) {
+          return false;
+        }
+        count += run.glyphs.size();
+      }
+    } else {
+      for (const auto* run : text->glyphRuns) {
+        if (run == nullptr || run->font == nullptr || run->font->glyphs.empty()) {
+          continue;
+        }
+        if (run->glyphs.size() > std::numeric_limits<size_t>::max() - count) {
+          return false;
+        }
+        count += run->glyphs.size();
+      }
+    }
+    *out = count;
+    return true;
+  }
+
   // Builds a single Composition's subtree, exposed for PAGComposition runtime slots that need
   // their own independent layerMap. The returned LayerBuildResult.root is a fresh container layer
   // populated with the composition's child layers. Per-slot mask resolution still runs on the
@@ -704,6 +934,7 @@ class LayerBuilderContext {
     LayerBuildResult result = std::move(_result);
     _result = {};
     result.root = root;
+    collectBuildMaps(&result);
     return result;
   }
 
@@ -717,17 +948,26 @@ class LayerBuilderContext {
     // _result.
     result.binding = std::move(_result.binding);
     _result = {};
-    // LayerBuildResult exposes a 1:1 pagx Layer -> tgfx Layer map for historical reasons. When
-    // a Composition is referenced by multiple Layers a single pagx Layer node actually produces
-    // several tgfx Layers; we only surface the first one here to keep the public contract
-    // stable. Session users that need every copy go through getTgfxLayers() instead.
-    result.layerMap.reserve(_tgfxLayersByPagxLayer.size());
-    for (const auto& [pagxLayer, tgfxLayers] : _tgfxLayersByPagxLayer) {
-      if (!tgfxLayers.empty()) {
-        result.layerMap.emplace(pagxLayer, tgfxLayers.front());
+    collectBuildMaps(&result);
+    return result;
+  }
+
+  void collectBuildMaps(LayerBuildResult* result) const {
+    result->layerMap.reserve(_tgfxLayersByPagxLayer.size());
+    result->layerCopies = _tgfxLayersByPagxLayer;
+    for (const auto& entry : _tgfxLayersByPagxLayer) {
+      if (!entry.second.empty()) {
+        result->layerMap.emplace(entry.first, entry.second.front());
       }
     }
-    return result;
+    if (_exportSession) {
+      for (const auto& entry : _typefaceCache) {
+        if (entry.second != nullptr) {
+          result->authorFonts[entry.second.get()] = entry.first;
+          result->authorTypefaces.push_back(entry.second);
+        }
+      }
+    }
   }
 
   // Rewrites the current state of a single Layer node onto its existing tgfx::Layer, preserving the
@@ -779,10 +1019,8 @@ class LayerBuilderContext {
     // gained contents was promoted above, and one whose contents were cleared (now empty, but still
     // a VectorLayer) drops its stale elements via setContents({}). The type guard keeps the cast
     // safe for plain layers that never had contents.
-    // Collect old content elements that are currently bound so we can unbind those no longer present
-    // in node->contents after the rebuild. Without this, stale binding entries for removed elements
-    // (Fill/Stroke/Elements) remain in the RuntimeBinding, and shared ColorSource/Image unbind logic
-    // never triggers for them.
+    // Runtime contents retain the pre-edit structure, including children no longer in the source.
+    // Collect them before replacement so every old endpoint and accessor is detached.
     std::vector<Element*> oldElements;
     if (layer->type() == tgfx::LayerType::Vector) {
       auto* vecLayer = static_cast<tgfx::VectorLayer*>(layer.get());
@@ -790,23 +1028,10 @@ class LayerBuilderContext {
         collectElementTree(content.get(), &oldElements);
       }
     }
-    // Untrack all old elements from the reverse index before rebuilding, so that convertXxx (which
-    // calls trackColorSource/trackImage) starts from a clean slate. Surviving elements will be
-    // re-tracked during convertVectorElement; removed elements stay un-tracked and are cleaned up
-    // below. Without this, every refreshLayerInPlace call would append duplicate entries to the
-    // colorSourceUsers / imageUsers maps.
+    // A rebuilt painter can change shader type or disappear, so its old typed accessors must not
+    // survive. Removing its target also detaches resource endpoints and stale text holder entries.
     for (auto* element : oldElements) {
-      untrackElementColorSource(element);
-    }
-    // Clear old TextHolder entries for surviving Text elements before convertText rebuilds them.
-    // convertText's setTarget destroys the old TextRuntimeTarget for the node, but the old
-    // TextHolder still references it via entry.target; wireTextRuntime then appends a fresh holder
-    // without removing the stale one. Removing the binding now erases the old target and prunes the
-    // holder entry, so no dangling entry.target survives into flushTextHolders (use-after-free).
-    for (auto* element : oldElements) {
-      if (element->nodeType() == NodeType::Text) {
-        _result.binding.remove(element);
-      }
+      _result.binding.remove(element);
     }
     if (node->composition == nullptr && layer->type() == tgfx::LayerType::Vector) {
       auto* vectorLayer = static_cast<tgfx::VectorLayer*>(layer.get());
@@ -819,19 +1044,6 @@ class LayerBuilderContext {
         }
       }
       vectorLayer->setContents(contents);
-    }
-    // Unbind content elements that were removed from node->contents. A Group/TextBox subtree
-    // element is considered removed only when it cannot be reached from any top-level content.
-    if (!oldElements.empty()) {
-      std::vector<Element*> removed;
-      for (auto* element : oldElements) {
-        if (!isElementInContents(element, node->contents)) {
-          removed.push_back(element);
-        }
-      }
-      if (!removed.empty()) {
-        unbindContentElements(removed);
-      }
     }
     applyLayerAttributes(node, layer.get());
     // Unbind style/filter nodes that were removed from node->styles or node->filters.
@@ -936,14 +1148,6 @@ class LayerBuilderContext {
       auto type = element->nodeType();
       if (type == NodeType::Group || type == NodeType::TextBox) {
         unbindContentElements(static_cast<const Group*>(element)->elements);
-      } else if (type == NodeType::Fill) {
-        auto* fill = static_cast<const Fill*>(element);
-        _result.binding.untrackColorSource(fill->color, element);
-        unbindColorSourceIfUnreferenced(fill->color, element);
-      } else if (type == NodeType::Stroke) {
-        auto* stroke = static_cast<const Stroke*>(element);
-        _result.binding.untrackColorSource(stroke->color, element);
-        unbindColorSourceIfUnreferenced(stroke->color, element);
       }
       _result.binding.remove(element);
     }
@@ -971,96 +1175,6 @@ class LayerBuilderContext {
         collectElementTree(child.get(), out);
       }
     }
-  }
-
-  // Untracks the color source reverse-index entry for Fill/Stroke elements. If the color source
-  // is an ImagePattern, also untracks its imageUsers entry. Called before rebuilding content during
-  // refreshLayerInPlace so that surviving elements are re-tracked by convertXxx without accumulating
-  // duplicate entries.
-  void untrackElementColorSource(Element* element) {
-    if (element == nullptr) {
-      return;
-    }
-    auto type = element->nodeType();
-    if (type == NodeType::Fill) {
-      auto* fill = static_cast<const Fill*>(element);
-      untrackColorSourceAndImage(fill->color, element);
-    } else if (type == NodeType::Stroke) {
-      auto* stroke = static_cast<const Stroke*>(element);
-      untrackColorSourceAndImage(stroke->color, element);
-    }
-  }
-
-  void untrackColorSourceAndImage(const ColorSource* colorSource, const Node* owner) {
-    if (colorSource == nullptr) {
-      return;
-    }
-    _result.binding.untrackColorSource(colorSource, owner);
-    if (colorSource->nodeType() == NodeType::ImagePattern) {
-      auto* pattern = static_cast<const ImagePattern*>(colorSource);
-      if (pattern->image) {
-        _result.binding.untrackImage(pattern->image, pattern);
-      }
-    }
-  }
-
-  // Returns true if the element is reachable from any of the top-level contents, recursing into
-  // Group/TextBox containers.
-  static bool isElementInContents(Element* target, const std::vector<Element*>& contents) {
-    for (auto* element : contents) {
-      if (element == target) {
-        return true;
-      }
-      auto type = element->nodeType();
-      if (type == NodeType::Group || type == NodeType::TextBox) {
-        if (isElementInContents(target, static_cast<const Group*>(element)->elements)) {
-          return true;
-        }
-      }
-    }
-    return false;
-  }
-
-  // Unbinds a Fill/Stroke color source, but only if no Fill/Stroke other than excludedOwner still
-  // points at it. Shared color sources (referenced by several painters via "@id") stay bound as long
-  // as any referencing painter survives. A gradient's ColorStop bindings are owned children of the
-  // gradient and are dropped together with it; an ImagePattern's Image is an independently shareable
-  // resource and is dropped only when no surviving ImagePattern still references it. excludedOwner is
-  // the painter currently being removed; its own binding is dropped by the caller, so it must not
-  // count as a surviving reference.
-  void unbindColorSourceIfUnreferenced(const ColorSource* color, const Element* excludedOwner) {
-    if (color == nullptr || !_result.binding.contains(color)) {
-      return;
-    }
-    if (_result.binding.isColorSourceShared(color, excludedOwner)) {
-      return;
-    }
-    if (color->nodeType() == NodeType::ImagePattern) {
-      auto* pattern = static_cast<const ImagePattern*>(color);
-      if (pattern->image) {
-        _result.binding.untrackImage(pattern->image, pattern);
-      }
-      unbindImageIfUnreferenced(pattern);
-    } else if (color->nodeType() != NodeType::SolidColor) {
-      for (const auto* stop : static_cast<const Gradient*>(color)->colorStops) {
-        _result.binding.remove(stop);
-      }
-    }
-    _result.binding.remove(color);
-  }
-
-  // Unbinds the Image bound for an ImagePattern that is about to be removed, but only if no surviving
-  // ImagePattern other than pattern still references the same Image node. An Image is a shareable
-  // "@id" resource, so dropping it unconditionally would break other patterns still using it.
-  void unbindImageIfUnreferenced(const ImagePattern* pattern) {
-    const Image* image = pattern->image;
-    if (image == nullptr || !_result.binding.contains(image)) {
-      return;
-    }
-    if (_result.binding.isImageShared(image, pattern)) {
-      return;
-    }
-    _result.binding.remove(image);
   }
 
   // Builds a single Layer node into the supplied binding and returns its new tgfx::Layer. Mirrors
@@ -1769,6 +1883,11 @@ class LayerBuilderContext {
   }
 
   std::shared_ptr<tgfx::ShapePath> convertPath(const Path* node) {
+    if (node->data != nullptr && !node->data->isEmpty() &&
+        !IsValidPathPointChannel(node, "point0.x")) {
+      _result.binding.remove(node);
+      return nullptr;
+    }
     auto shapePath = tgfx::ShapePath::Make();
     shapePath->setPosition(ToTGFX(node->renderPosition()));
     float scale = node->renderScale();
@@ -1782,6 +1901,7 @@ class LayerBuilderContext {
     if (node->data != nullptr && !node->data->isEmpty()) {
       auto target = std::unique_ptr<PathRuntimeTarget>(new PathRuntimeTarget());
       target->shapePath = shapePath;
+      target->setObject(shapePath);
       target->verbs = node->data->verbs();
       const auto& pts = node->data->points();
       target->points.reserve(pts.size());
@@ -1861,7 +1981,7 @@ class LayerBuilderContext {
   std::shared_ptr<tgfx::FillStyle> convertFill(const Fill* node) {
     std::shared_ptr<tgfx::ColorSource> colorSource = nullptr;
     if (node->color) {
-      colorSource = convertColorSource(node->color);
+      colorSource = convertColorSource(node->color, node);
     }
     if (colorSource == nullptr) {
       // Image-backed fills drop out entirely until the underlying image arrives. Falling back to
@@ -1905,7 +2025,7 @@ class LayerBuilderContext {
   std::shared_ptr<tgfx::StrokeStyle> convertStroke(const Stroke* node) {
     std::shared_ptr<tgfx::ColorSource> colorSource = nullptr;
     if (node->color) {
-      colorSource = convertColorSource(node->color);
+      colorSource = convertColorSource(node->color, node);
     }
     if (colorSource == nullptr) {
       // Image-backed strokes drop out entirely until the underlying image arrives. Falling back
@@ -2023,6 +2143,15 @@ class LayerBuilderContext {
     return ReadSolidColor(solid, out);
   }
 
+  std::shared_ptr<tgfx::ColorSource> convertColorSource(const ColorSource* node,
+                                                        const Node* owner) {
+    auto* previousOwner = _resourceOwner;
+    _resourceOwner = owner;
+    auto result = convertColorSource(node);
+    _resourceOwner = previousOwner;
+    return result;
+  }
+
   std::shared_ptr<tgfx::ColorSource> convertColorSource(const ColorSource* node) {
     if (!node) {
       return nullptr;
@@ -2033,7 +2162,7 @@ class LayerBuilderContext {
         auto solid = static_cast<const SolidColor*>(node);
         auto tgfxSolid = tgfx::SolidColor::Make(ToTGFX(solid->color));
         if (tgfxSolid) {
-          _result.binding.set(solid, tgfxSolid);
+          _result.binding.addResourceEndpoint(solid, _resourceOwner, tgfxSolid, tgfxSolid.get());
           _result.binding.setAccessor(solid, "color", WriteSolidColor, ReadSolidColor);
         }
         return tgfxSolid;
@@ -2147,12 +2276,13 @@ class LayerBuilderContext {
       std::shared_ptr<tgfx::Gradient> gradient, const Gradient* node,
       const std::vector<ColorStop*>& colorStops) {
     if (gradient) {
-      _result.binding.set(node, gradient);
+      _result.binding.addResourceEndpoint(node, _resourceOwner, gradient, gradient.get());
       for (size_t index = 0; index < colorStops.size(); index++) {
         auto stopBinding = std::make_shared<RuntimeColorStop>();
         stopBinding->gradient = gradient;
         stopBinding->index = index;
-        _result.binding.set(colorStops[index], stopBinding);
+        _result.binding.addResourceEndpoint(colorStops[index], _resourceOwner, stopBinding,
+                                            gradient.get(), index);
         _result.binding.setAccessor(colorStops[index], "color", WriteColorStopColor,
                                     ReadColorStopColor);
         _result.binding.setAccessor(colorStops[index], "offset", WriteColorStopOffset,
@@ -2299,13 +2429,13 @@ class LayerBuilderContext {
       // rather than falling back to an opaque color that would be visibly wrong.
       return nullptr;
     }
-    _result.binding.set(imageNode, image);
+    _result.binding.addResourceEndpoint(imageNode, _resourceOwner, image, image.get());
 
     auto sampling = tgfx::SamplingOptions(ToTGFX(node->filterMode), ToTGFX(node->mipmapMode));
     auto pattern =
         tgfx::ImagePattern::Make(image, ToTGFX(node->tileModeX), ToTGFX(node->tileModeY), sampling);
     if (pattern) {
-      _result.binding.set(node, pattern);
+      _result.binding.addResourceEndpoint(node, _resourceOwner, pattern, pattern.get());
       // Two-way capable: ReadImagePatternImage wraps the pattern's current tgfx::Image in a fresh
       // PAGImage, so DataBindRuntime::syncBack compares the underlying tgfx::Image (not the wrapper
       // identity) to decide whether the image actually changed before writing it back.
@@ -2627,52 +2757,39 @@ class LayerBuilderContext {
     std::vector<std::shared_ptr<tgfx::TextSelector>> tgfxSelectors;
     tgfxSelectors.reserve(node->selectors.size());
     for (const auto* selector : node->selectors) {
-      if (selector->nodeType() == NodeType::RangeSelector) {
-        auto rangeSelector = static_cast<const RangeSelector*>(selector);
-        auto tgfxSelector = std::make_shared<tgfx::RangeSelector>();
-        tgfxSelector->setStart(rangeSelector->start);
-        tgfxSelector->setEnd(rangeSelector->end);
-        tgfxSelector->setOffset(rangeSelector->offset);
-        tgfxSelector->setUnit(ToTGFX(rangeSelector->unit));
-        tgfxSelector->setShape(ToTGFX(rangeSelector->shape));
-        tgfxSelector->setEaseIn(rangeSelector->easeIn);
-        tgfxSelector->setEaseOut(rangeSelector->easeOut);
-        tgfxSelector->setMode(ToTGFX(rangeSelector->mode));
-        tgfxSelector->setWeight(rangeSelector->weight);
-        tgfxSelector->setRandomOrder(rangeSelector->randomOrder);
-        tgfxSelector->setRandomSeed(static_cast<uint16_t>(rangeSelector->randomSeed));
-        _result.binding.set(rangeSelector, tgfxSelector);
-        _result.binding.setAccessor(
-            rangeSelector, "start",
-            WriteMixedFloat<tgfx::RangeSelector, &tgfx::RangeSelector::start,
-                            &tgfx::RangeSelector::setStart>,
-            ReadScalar<tgfx::RangeSelector, &tgfx::RangeSelector::start>);
-        _result.binding.setAccessor(rangeSelector, "end",
-                                    WriteMixedFloat<tgfx::RangeSelector, &tgfx::RangeSelector::end,
-                                                    &tgfx::RangeSelector::setEnd>,
-                                    ReadScalar<tgfx::RangeSelector, &tgfx::RangeSelector::end>);
-        _result.binding.setAccessor(
-            rangeSelector, "offset",
-            WriteMixedFloat<tgfx::RangeSelector, &tgfx::RangeSelector::offset,
-                            &tgfx::RangeSelector::setOffset>,
-            ReadScalar<tgfx::RangeSelector, &tgfx::RangeSelector::offset>);
-        _result.binding.setAccessor(
-            rangeSelector, "easeIn",
-            WriteMixedFloat<tgfx::RangeSelector, &tgfx::RangeSelector::easeIn,
-                            &tgfx::RangeSelector::setEaseIn>,
-            ReadScalar<tgfx::RangeSelector, &tgfx::RangeSelector::easeIn>);
-        _result.binding.setAccessor(
-            rangeSelector, "easeOut",
-            WriteMixedFloat<tgfx::RangeSelector, &tgfx::RangeSelector::easeOut,
-                            &tgfx::RangeSelector::setEaseOut>,
-            ReadScalar<tgfx::RangeSelector, &tgfx::RangeSelector::easeOut>);
-        _result.binding.setAccessor(
-            rangeSelector, "weight",
-            WriteMixedFloat<tgfx::RangeSelector, &tgfx::RangeSelector::weight,
-                            &tgfx::RangeSelector::setWeight>,
-            ReadScalar<tgfx::RangeSelector, &tgfx::RangeSelector::weight>);
-        tgfxSelectors.push_back(tgfxSelector);
+      auto converted = ToTGFXTextSelector(selector);
+      if (converted == nullptr) {
+        continue;
       }
+      auto rangeSelector = static_cast<const RangeSelector*>(selector);
+      auto tgfxSelector = std::static_pointer_cast<tgfx::RangeSelector>(converted);
+      _result.binding.set(rangeSelector, tgfxSelector);
+      _result.binding.setAccessor(rangeSelector, "start",
+                                  WriteMixedFloat<tgfx::RangeSelector, &tgfx::RangeSelector::start,
+                                                  &tgfx::RangeSelector::setStart>,
+                                  ReadScalar<tgfx::RangeSelector, &tgfx::RangeSelector::start>);
+      _result.binding.setAccessor(rangeSelector, "end",
+                                  WriteMixedFloat<tgfx::RangeSelector, &tgfx::RangeSelector::end,
+                                                  &tgfx::RangeSelector::setEnd>,
+                                  ReadScalar<tgfx::RangeSelector, &tgfx::RangeSelector::end>);
+      _result.binding.setAccessor(rangeSelector, "offset",
+                                  WriteMixedFloat<tgfx::RangeSelector, &tgfx::RangeSelector::offset,
+                                                  &tgfx::RangeSelector::setOffset>,
+                                  ReadScalar<tgfx::RangeSelector, &tgfx::RangeSelector::offset>);
+      _result.binding.setAccessor(rangeSelector, "easeIn",
+                                  WriteMixedFloat<tgfx::RangeSelector, &tgfx::RangeSelector::easeIn,
+                                                  &tgfx::RangeSelector::setEaseIn>,
+                                  ReadScalar<tgfx::RangeSelector, &tgfx::RangeSelector::easeIn>);
+      _result.binding.setAccessor(
+          rangeSelector, "easeOut",
+          WriteMixedFloat<tgfx::RangeSelector, &tgfx::RangeSelector::easeOut,
+                          &tgfx::RangeSelector::setEaseOut>,
+          ReadScalar<tgfx::RangeSelector, &tgfx::RangeSelector::easeOut>);
+      _result.binding.setAccessor(rangeSelector, "weight",
+                                  WriteMixedFloat<tgfx::RangeSelector, &tgfx::RangeSelector::weight,
+                                                  &tgfx::RangeSelector::setWeight>,
+                                  ReadScalar<tgfx::RangeSelector, &tgfx::RangeSelector::weight>);
+      tgfxSelectors.push_back(tgfxSelector);
     }
     modifier->setSelectors(std::move(tgfxSelectors));
 
@@ -3631,6 +3748,7 @@ class LayerBuilderContext {
   // invalidateAllImages() to prevent dangling-pointer lookups.
   const PAGXDocument* _document = nullptr;
   bool _exportSession = false;
+  const Node* _resourceOwner = nullptr;
   std::unordered_map<const Image*, std::shared_ptr<tgfx::Image>> _imageCache = {};
   // TextBlob fingerprint cache. Keyed by FNV-1a 64-bit hash over every BuildTextBlob input.
   // glyphSum acts as a secondary check guarding against the (vanishingly rare) hash collision.
@@ -3652,6 +3770,11 @@ class LayerBuilderContext {
 // Used by PAGScene / PAGComposition (BuildForRuntime / BuildCompositionSubtree / BuildLayerInto /
 // RefreshLayerInPlace). The static base is used for one-shot rendering (CLI / optimizer / export).
 class RuntimeLayerBuilderContext : public LayerBuilderContext {
+ public:
+  explicit RuntimeLayerBuilderContext(bool exportSession = false)
+      : LayerBuilderContext(exportSession) {
+  }
+
  protected:
   std::shared_ptr<tgfx::Layer> convertComposition(const Composition* comp) override {
     if (!comp) {
@@ -3835,7 +3958,7 @@ std::vector<std::shared_ptr<tgfx::Layer>> LayerBuilderSession::getTgfxLayers(
   return impl->context.getTgfxLayers(pagxLayer);
 }
 
-LayerBuildResult LayerBuilder::BuildForRuntime(PAGXDocument* document) {
+LayerBuildResult LayerBuilder::BuildForRuntime(PAGXDocument* document, bool exportSession) {
   if (document == nullptr) {
     return {};
   }
@@ -3846,15 +3969,16 @@ LayerBuildResult LayerBuilder::BuildForRuntime(PAGXDocument* document) {
     DEBUG_ASSERT(false);
     return {};
   }
-  RuntimeLayerBuilderContext context;
+  RuntimeLayerBuilderContext context(exportSession);
   return context.buildWithMap(*document);
 }
 
-LayerBuildResult LayerBuilder::BuildCompositionSubtree(const Composition* composition) {
+LayerBuildResult LayerBuilder::BuildCompositionSubtree(const Composition* composition,
+                                                       bool exportSession) {
   if (composition == nullptr) {
     return {};
   }
-  RuntimeLayerBuilderContext context;
+  RuntimeLayerBuilderContext context(exportSession);
   // Slot's recursive children build their own subtrees independently.
   return context.buildSubtree(composition);
 }
@@ -3878,6 +4002,10 @@ std::shared_ptr<tgfx::Layer> LayerBuilder::BuildLayerInto(const Layer* node,
   RuntimeLayerBuilderContext context;
   context.setDocument(document);
   return context.buildLayerInto(node, binding);
+}
+
+bool LayerBuilder::GetLayoutGlyphCount(const Text* text, size_t* out) {
+  return LayerBuilderContext::GetLayoutGlyphCount(text, out);
 }
 
 std::shared_ptr<PAGImage> LayerBuilder::GetNodeRuntimeImage(const Image* node) {
