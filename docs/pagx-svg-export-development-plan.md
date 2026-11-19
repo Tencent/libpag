@@ -1842,3 +1842,8 @@ T06 逐 consumer 编码预算（2026-11-18）：
 - 旧 writer 的 pattern bake、layer bake、backdrop bake 也在写 data URI 前 consume；任一耗尽会设置 budget failure 并输出 `budget-exceeded`，不再绕过 `maxEncodedBytes`。
 - 新增 `SVGExport_ImagePatternEncodedBudgetRejects`：8 字节上限时导出为空且首个诊断为 `budget-exceeded`。
 - 剩余：真实 UI 四格式矩阵、其余 consumer 的独立上限配置。
+
+T11/T12 收口（2026-11-18）：
+- `SVGAnimationWriter::WriteChannelAnimateClamped` 发射前读取 descriptor；attribute 写入只接受 Attribute/Opacity/Visibility representation，不一致直接 budget reject，避免 descriptor 与 Writer 再次分叉。
+- `pagx verify` 的结构重复 lint 跳过带 `data-draw/data-origins/data-role` 的 prepared 层及其纯生成父层，不再把 exporter 生成的重复结构误报为作者重复；`SVGExport_MultiRoundTrip` 通过。
+- `PAGXSVGTest` 300/300 中 299 通过，唯一失败仍是缺基线 `GroupAlphaRoundTripPixels`。

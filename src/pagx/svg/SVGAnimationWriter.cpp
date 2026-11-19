@@ -48,6 +48,7 @@
 #include "pagx/runtime/Matrix3DDecompose.h"
 #include "pagx/runtime/MatrixDecompose.h"
 #include "pagx/svg/SVGAnimationPlan.h"
+#include "pagx/svg/SVGCoverageLedger.h"
 #include "pagx/svg/SVGPathParser.h"
 #include "pagx/types/Color.h"
 #include "pagx/utils/ColorSpaceUtils.h"
@@ -2825,6 +2826,14 @@ bool SVGAnimationWriter::WriteChannelAnimateClamped(XMLBuilder& out, const Node*
                                                     float maxValue) {
   auto* binding = FindBinding(target, channelName);
   if (binding == nullptr) {
+    return false;
+  }
+  auto descriptor = DescribeSVGChannel(target->nodeType(), channelName);
+  if (descriptor.representation != SVGChannelRepresentation::Attribute &&
+      descriptor.representation != SVGChannelRepresentation::Opacity &&
+      descriptor.representation != SVGChannelRepresentation::Visibility) {
+    _budget.reject("channel '" + std::string(channelName) + "' on '" + target->id +
+                   "' is written through an attribute descriptor with a different representation");
     return false;
   }
   auto type = binding->channel->valueType();
