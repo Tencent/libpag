@@ -21,6 +21,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include "cli/CommandResolve.h"
 #include "cli/CommandVerify.h"
 #include "pagx/FontConfig.h"
@@ -1070,7 +1071,7 @@ PAGX_TEST(PAGXTest, ExportBuildTagsVectorDrawsWithSourceElements) {
   ASSERT_EQ(it->second->type(), tgfx::LayerType::Vector);
   auto* vectorLayer = static_cast<tgfx::VectorLayer*>(it->second.get());
   SourceTagDrawSink sink = {};
-  ASSERT_TRUE(vectorLayer->prepareDraws(&sink));
+  ASSERT_TRUE(vectorLayer->prepareDraws(&sink, tgfx::VectorPrepareLimits{}));
   ASSERT_EQ(sink.shapeTags.size(), 1u);
   EXPECT_EQ(sink.shapeTags[0], rectangle);
   ASSERT_EQ(sink.painterTags.size(), 1u);
@@ -5953,7 +5954,7 @@ PAGX_TEST(PAGXTest, AnimationAllTypesRoundTrip) {
   object->channels.push_back(boolProp);
 
   auto intProp = doc->makeNode<pagx::TypedChannel<int>>();
-  intProp->name = "blendMode";
+  intProp->name = "customInteger";
   intProp->keyframes.push_back({0, 1, pagx::KeyframeInterpolationType::Hold, {}, {}});
   intProp->keyframes.push_back({60, 4, pagx::KeyframeInterpolationType::Hold, {}, {}});
   object->channels.push_back(intProp);
@@ -6016,6 +6017,7 @@ PAGX_TEST(PAGXTest, AnimationAllTypesRoundTrip) {
 
   ASSERT_EQ(obj2->channels[2]->valueType(), pagx::ChannelValueType::Int);
   auto* p2 = static_cast<pagx::TypedChannel<int>*>(obj2->channels[2]);
+  EXPECT_EQ(p2->name, "customInteger");
   EXPECT_EQ(p2->keyframes[1].value, 4);
 
   ASSERT_EQ(obj2->channels[3]->valueType(), pagx::ChannelValueType::String);
@@ -6031,6 +6033,395 @@ PAGX_TEST(PAGXTest, AnimationAllTypesRoundTrip) {
   auto* p5 = static_cast<pagx::TypedChannel<pagx::Color>*>(obj2->channels[5]);
   EXPECT_FLOAT_EQ(p5->keyframes[0].value.red, 1.0f);
   EXPECT_FLOAT_EQ(p5->keyframes[1].value.green, 1.0f);
+}
+
+PAGX_TEST(PAGXTest, AnimationChannelTargetTypes) {
+  const std::string xml =
+      "<pagx width=\"100\" height=\"100\">"
+      "<Resources><Image id=\"img\"/><ImagePattern id=\"pattern\" image=\"@img\"/>"
+      "<SolidColor id=\"paint\" color=\"#FF0000\"/></Resources>"
+      "<Animations><Animation id=\"main\" duration=\"60\">"
+      "<Object target=\"L\"><Channel name=\"alpha\"><Key time=\"0\" value=\"0\"/>"
+      "<Key time=\"60\" value=\"1\"/></Channel>"
+      "<Channel name=\"visible\"><Key value=\"1\"/></Channel>"
+      "<Channel name=\"matrix\"><Key value=\"1,0,0,1,20,30\"/></Channel>"
+      "<Channel name=\"matrix3D\"><Key value=\"1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1\"/>"
+      "</Channel></Object>"
+      "<Object target=\"T\"><Channel name=\"text\"><Key value=\"123\"/></Channel></Object>"
+      "<Object target=\"selector\"><Channel name=\"randomSeed\"><Key value=\"42\"/>"
+      "</Channel></Object>"
+      "<Object target=\"paint\"><Channel name=\"color\"><Key value=\"#00FF00\"/>"
+      "</Channel></Object>"
+      "<Object target=\"pattern\"><Channel name=\"image\"><Key value=\"@img\"/>"
+      "</Channel></Object></Animation></Animations>"
+      "<Layer id=\"L\"><Text id=\"T\" text=\"A\"/>"
+      "<TextModifier><RangeSelector id=\"selector\"/></TextModifier></Layer></pagx>";
+  auto doc = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_TRUE(doc != nullptr);
+  ASSERT_TRUE(doc->errors.empty()) << doc->errors.front();
+  ASSERT_EQ(doc->animations.size(), 1u);
+  auto* animation = static_cast<pagx::Animation*>(doc->animations[0]);
+  ASSERT_EQ(animation->objects.size(), 5u);
+  const auto& channels = animation->objects[0]->channels;
+  ASSERT_EQ(channels.size(), 4u);
+  EXPECT_EQ(channels[0]->valueType(), pagx::ChannelValueType::Float);
+  EXPECT_FLOAT_EQ(std::get<float>(channels[0]->evaluateAt(pagx::Frame{30})), 0.5f);
+  EXPECT_EQ(channels[1]->valueType(), pagx::ChannelValueType::Bool);
+  EXPECT_EQ(channels[2]->valueType(), pagx::ChannelValueType::Matrix);
+  EXPECT_EQ(channels[3]->valueType(), pagx::ChannelValueType::Matrix3D);
+  EXPECT_EQ(animation->objects[1]->channels[0]->valueType(), pagx::ChannelValueType::String);
+  EXPECT_EQ(animation->objects[2]->channels[0]->valueType(), pagx::ChannelValueType::Int);
+  EXPECT_EQ(animation->objects[3]->channels[0]->valueType(), pagx::ChannelValueType::Color);
+  EXPECT_EQ(animation->objects[4]->channels[0]->valueType(), pagx::ChannelValueType::ImageRef);
+  const auto* image = pagx::FindAnimationChannelDef(pagx::NodeType::ImagePattern, "image");
+  ASSERT_TRUE(image != nullptr);
+  EXPECT_EQ(image->authorType, pagx::ChannelValueType::ImageRef);
+  EXPECT_EQ(image->runtimeType, pagx::ChannelValueType::PAGImage);
+}
+
+PAGX_TEST(PAGXTest, AnimationChannelExplicitTypeMismatch) {
+  const std::vector<std::string> types = {"int",   "bool",  "string", "enum",
+                                          "image", "color", "matrix", "matrix3D"};
+  for (const auto& type : types) {
+    const std::string xml =
+        "<pagx width=\"100\" height=\"100\">\n"
+        "<Animations><Animation id=\"main\" duration=\"60\"><Object target=\"L\">\n"
+        "<Channel name=\"alpha\" type=\"" +
+        type +
+        "\"><Key value=\"0\"/></Channel>\n"
+        "</Object></Animation></Animations><Layer id=\"L\"/></pagx>";
+    auto doc = pagx::PAGXImporter::FromXML(xml);
+    ASSERT_TRUE(doc != nullptr);
+    ASSERT_EQ(doc->errors.size(), 1u) << type;
+    EXPECT_NE(doc->errors[0].find("line 3"), std::string::npos);
+    EXPECT_NE(doc->errors[0].find("target 'L'"), std::string::npos);
+    EXPECT_NE(doc->errors[0].find("Channel 'alpha'"), std::string::npos);
+    EXPECT_NE(doc->errors[0].find("does not match target type 'float'"), std::string::npos);
+  }
+}
+
+PAGX_TEST(PAGXTest, AnimationChannelEnumAuthorRuntimeTypes) {
+  const std::vector<std::string> types = {"", " type=\"enum\"", " type=\"string\""};
+  for (const auto& type : types) {
+    const std::string xml =
+        "<pagx width=\"100\" height=\"100\"><Layer id=\"L\"/>"
+        "<Animations><Animation id=\"main\" duration=\"60\"><Object target=\"L\">"
+        "<Channel name=\"blendMode\"" +
+        type +
+        "><Key value=\"multiply\"/><Key time=\"60\" value=\"screen\"/></Channel>"
+        "</Object></Animation></Animations></pagx>";
+    auto doc = pagx::PAGXImporter::FromXML(xml);
+    ASSERT_TRUE(doc != nullptr);
+    ASSERT_TRUE(doc->errors.empty()) << doc->errors.front();
+    auto* animation = static_cast<pagx::Animation*>(doc->animations[0]);
+    auto* channel = animation->objects[0]->channels[0];
+    ASSERT_EQ(channel->valueType(), pagx::ChannelValueType::String);
+    EXPECT_EQ(std::get<std::string>(channel->evaluateAt(pagx::Frame{0})), "multiply");
+    const auto* field = pagx::FindAnimationChannelDef(pagx::NodeType::Layer, "blendMode");
+    ASSERT_TRUE(field != nullptr);
+    EXPECT_EQ(field->authorType, pagx::ChannelValueType::String);
+    EXPECT_EQ(field->runtimeType, pagx::ChannelValueType::Int);
+    ASSERT_TRUE(field->convertToRuntime != nullptr);
+    pagx::KeyValue runtimeValue = {};
+    EXPECT_TRUE(field->convertToRuntime(channel->evaluateAt(pagx::Frame{0}), &runtimeValue));
+    EXPECT_EQ(std::get<int>(runtimeValue), static_cast<int>(pagx::BlendMode::Multiply));
+    EXPECT_FALSE(field->convertToRuntime(std::string("invalid"), &runtimeValue));
+    EXPECT_FALSE(field->convertToRuntime(1, &runtimeValue));
+    auto reloaded = pagx::PAGXImporter::FromXML(pagx::PAGXExporter::ToXML(*doc));
+    ASSERT_TRUE(reloaded != nullptr);
+    EXPECT_TRUE(reloaded->errors.empty());
+  }
+  const std::vector<std::string> values = {"invalid", "3"};
+  for (const auto& value : values) {
+    const std::string xml =
+        "<pagx width=\"100\" height=\"100\"><Layer id=\"L\"/>"
+        "<Animations><Animation duration=\"60\"><Object target=\"L\">"
+        "<Channel name=\"blendMode\" type=\"enum\"><Key value=\"" +
+        value + "\"/></Channel></Object></Animation></Animations></pagx>";
+    auto doc = pagx::PAGXImporter::FromXML(xml);
+    ASSERT_TRUE(doc != nullptr);
+    ASSERT_EQ(doc->errors.size(), 1u);
+    EXPECT_NE(doc->errors[0].find("Invalid enum keyframe value"), std::string::npos);
+    EXPECT_NE(doc->errors[0].find("target 'L' Channel 'blendMode'"), std::string::npos);
+  }
+}
+
+PAGX_TEST(PAGXTest, AnimationChannelCompositionForwardTargetAndUnknownFields) {
+  const std::string xml =
+      "<pagx width=\"100\" height=\"100\"><Resources><Composition id=\"C\">"
+      "<Animations><Animation id=\"inner\" duration=\"60\"><Object target=\"innerLayer\">"
+      "<Channel name=\"x\"><Key value=\"10\"/></Channel>"
+      "<Channel name=\"unusedAuthorField\" type=\"string\"><Key value=\"preserved\"/>"
+      "</Channel></Object></Animation></Animations><Layer id=\"innerLayer\"/>"
+      "</Composition></Resources><Layer composition=\"@C\"/></pagx>";
+  auto doc = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_TRUE(doc != nullptr);
+  ASSERT_TRUE(doc->errors.empty()) << doc->errors.front();
+  auto* composition = doc->findNode<pagx::Composition>("C");
+  ASSERT_TRUE(composition != nullptr);
+  ASSERT_EQ(composition->animations.size(), 1u);
+  auto* animation = static_cast<pagx::Animation*>(composition->animations[0]);
+  ASSERT_EQ(animation->objects.size(), 1u);
+  ASSERT_EQ(animation->objects[0]->channels.size(), 2u);
+  EXPECT_EQ(animation->objects[0]->channels[0]->valueType(), pagx::ChannelValueType::Float);
+  EXPECT_EQ(animation->objects[0]->channels[1]->valueType(), pagx::ChannelValueType::String);
+}
+
+PAGX_TEST(PAGXTest, AnimationChannelExternalDocumentTargetTypes) {
+  const std::string parentXML =
+      "<pagx width=\"100\" height=\"100\"><Resources><SolidColor id=\"shared\"/>"
+      "</Resources><Layer id=\"first\" composition=\"child.pagx\"/>"
+      "<Layer id=\"second\" composition=\"child.pagx\"/></pagx>";
+  const std::string childXML =
+      "<pagx width=\"100\" height=\"100\"><Animations><Animation id=\"inner\" duration=\"60\">"
+      "<Object target=\"shared\"><Channel name=\"alpha\"><Key value=\"0\"/>"
+      "<Key time=\"60\" value=\"1\"/></Channel></Object></Animation></Animations>"
+      "<Layer id=\"shared\"/></pagx>";
+  auto doc = pagx::PAGXImporter::FromXML(parentXML);
+  ASSERT_TRUE(doc != nullptr);
+  ASSERT_TRUE(doc->errors.empty()) << doc->errors.front();
+  ASSERT_TRUE(
+      doc->loadFileData("child.pagx", pagx::Data::MakeWithCopy(childXML.data(), childXML.size())));
+  for (auto* layer : doc->layers) {
+    ASSERT_TRUE(layer->externalDoc != nullptr);
+    ASSERT_TRUE(layer->externalDoc->errors.empty());
+    ASSERT_EQ(layer->externalDoc->animations.size(), 1u);
+    auto* animation = static_cast<pagx::Animation*>(layer->externalDoc->animations[0]);
+    ASSERT_EQ(animation->objects.size(), 1u);
+    ASSERT_EQ(animation->objects[0]->channels.size(), 1u);
+    EXPECT_EQ(animation->objects[0]->channels[0]->valueType(), pagx::ChannelValueType::Float);
+    EXPECT_FLOAT_EQ(
+        std::get<float>(animation->objects[0]->channels[0]->evaluateAt(pagx::Frame{30})), 0.5f);
+  }
+}
+
+PAGX_TEST(PAGXTest, AnimationChannelMalformedTypedValues) {
+  const std::vector<std::pair<std::string, std::string>> cases = {
+      {"alpha", "nan"},
+      {"visible", "invalid"},
+      {"blendMode", "3"},
+      {"matrix", "1,0,0,1,10"},
+      {"matrix", "1,0,0,1,nan,10"},
+      {"matrix3D", "1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,nan"}};
+  for (const auto& entry : cases) {
+    const std::string xml =
+        "<pagx width=\"100\" height=\"100\"><Layer id=\"L\"/>"
+        "<Animations><Animation duration=\"60\"><Object target=\"L\">"
+        "<Channel name=\"" +
+        entry.first + "\"><Key value=\"" + entry.second +
+        "\"/></Channel></Object></Animation></Animations></pagx>";
+    auto doc = pagx::PAGXImporter::FromXML(xml);
+    ASSERT_TRUE(doc != nullptr);
+    ASSERT_EQ(doc->errors.size(), 1u) << entry.first << " " << entry.second;
+    EXPECT_NE(doc->errors[0].find("target 'L' Channel '" + entry.first + "'"), std::string::npos);
+  }
+  auto wrongEnumType = pagx::PAGXImporter::FromXML(
+      "<pagx width=\"100\" height=\"100\"><Layer id=\"L\"/>"
+      "<Animations><Animation duration=\"60\"><Object target=\"L\">"
+      "<Channel name=\"blendMode\" type=\"int\"><Key value=\"1\"/></Channel>"
+      "</Object></Animation></Animations></pagx>");
+  ASSERT_TRUE(wrongEnumType != nullptr);
+  ASSERT_EQ(wrongEnumType->errors.size(), 1u);
+  EXPECT_NE(wrongEnumType->errors[0].find("does not match target type 'string'"),
+            std::string::npos);
+}
+
+PAGX_TEST(PAGXTest, AnimationChannelProgrammaticNumericValidation) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* layer = doc->makeNode<pagx::Layer>("L");
+  auto* number = doc->makeNode<pagx::TypedChannel<float>>();
+  number->name = "alpha";
+  number->keyframes = {{-20, 0}, {-20, 1}, {60, 2}};
+  std::string reason = "previous failure";
+  EXPECT_TRUE(pagx::ValidateAnimationChannel(layer, number, &reason));
+  EXPECT_TRUE(reason.empty());
+  auto* color = doc->makeNode<pagx::TypedChannel<pagx::Color>>();
+  color->name = "unknownColor";
+  color->keyframes = {{0, {1, 0, 0, 1}}, {60, {0, 1, 0, 1}}};
+  auto* matrix = doc->makeNode<pagx::TypedChannel<pagx::Matrix>>();
+  matrix->name = "matrix";
+  matrix->keyframes = {{0, {}}, {60, {}}};
+  auto* matrix3D = doc->makeNode<pagx::TypedChannel<pagx::Matrix3D>>();
+  matrix3D->name = "matrix3D";
+  matrix3D->keyframes = {{0, {}}, {60, {}}};
+  const std::vector<float> invalidNumbers = {std::numeric_limits<float>::quiet_NaN(),
+                                             std::numeric_limits<float>::infinity(),
+                                             -std::numeric_limits<float>::infinity()};
+  for (auto value : invalidNumbers) {
+    number->keyframes.back().value = value;
+    EXPECT_FALSE(pagx::ValidateAnimationChannel(layer, number, &reason));
+    EXPECT_NE(reason.find("Key 2"), std::string::npos);
+    color->keyframes.back().value.red = value;
+    EXPECT_FALSE(pagx::ValidateAnimationChannel(layer, color, &reason));
+    color->keyframes.back().value = {0, 1, 0, 1};
+    color->keyframes.back().value.green = value;
+    EXPECT_FALSE(pagx::ValidateAnimationChannel(layer, color, nullptr));
+    color->keyframes.back().value = {0, 1, 0, 1};
+    color->keyframes.back().value.blue = value;
+    EXPECT_FALSE(pagx::ValidateAnimationChannel(layer, color, nullptr));
+    color->keyframes.back().value = {0, 1, 0, 1};
+    color->keyframes.back().value.alpha = value;
+    EXPECT_FALSE(pagx::ValidateAnimationChannel(layer, color, nullptr));
+    color->keyframes.back().value = {0, 1, 0, 1};
+    const std::vector<float pagx::Matrix::*> fields = {&pagx::Matrix::a,  &pagx::Matrix::b,
+                                                       &pagx::Matrix::c,  &pagx::Matrix::d,
+                                                       &pagx::Matrix::tx, &pagx::Matrix::ty};
+    for (auto field : fields) {
+      matrix->keyframes.back().value.*field = value;
+      EXPECT_FALSE(pagx::ValidateAnimationChannel(layer, matrix, &reason));
+      matrix->keyframes.back().value = {};
+    }
+    for (size_t i = 0; i < 16; ++i) {
+      matrix3D->keyframes.back().value.values[i] = value;
+      EXPECT_FALSE(pagx::ValidateAnimationChannel(layer, matrix3D, &reason));
+      matrix3D->keyframes.back().value = {};
+    }
+  }
+  number->keyframes.back().value = 2;
+  EXPECT_TRUE(pagx::ValidateAnimationChannel(layer, number, nullptr));
+  number->keyframes.back().time = -30;
+  EXPECT_FALSE(pagx::ValidateAnimationChannel(layer, number, &reason));
+  EXPECT_NE(reason.find("nondecreasing"), std::string::npos);
+  matrix3D->keyframes.back().value.values[0] = 0;
+  EXPECT_FALSE(pagx::ValidateAnimationChannel(layer, matrix3D, &reason));
+  matrix3D->keyframes.back().value = {};
+  EXPECT_TRUE(pagx::ValidateAnimationChannel(layer, matrix3D, nullptr));
+  matrix->keyframes.back().value.a = 0;
+  EXPECT_TRUE(pagx::ValidateAnimationChannel(layer, matrix, nullptr));
+  EXPECT_TRUE(pagx::ValidateAnimationChannel(nullptr, color, nullptr));
+}
+
+PAGX_TEST(PAGXTest, AnimationChannelProgrammaticEnumValidation) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* layer = doc->makeNode<pagx::Layer>("L");
+  auto* authorEnum = doc->makeNode<pagx::TypedChannel<std::string>>();
+  authorEnum->name = "blendMode";
+  authorEnum->keyframes = {{0, "normal"}, {60, "multiply"}};
+  std::string reason = {};
+  EXPECT_TRUE(pagx::ValidateAnimationChannel(layer, authorEnum, &reason));
+  authorEnum->keyframes.back().value = "invalid";
+  EXPECT_FALSE(pagx::ValidateAnimationChannel(layer, authorEnum, &reason));
+  authorEnum->name = "unknownAuthorString";
+  EXPECT_TRUE(pagx::ValidateAnimationChannel(layer, authorEnum, nullptr));
+  auto* runtimeEnum = doc->makeNode<pagx::TypedChannel<int>>();
+  runtimeEnum->name = "blendMode";
+  runtimeEnum->keyframes = {{0, static_cast<int>(pagx::BlendMode::Normal)},
+                            {60, static_cast<int>(pagx::BlendMode::Multiply)}};
+  const auto* field = pagx::FindAnimationChannelDef(pagx::NodeType::Layer, "blendMode");
+  ASSERT_TRUE(field != nullptr);
+  ASSERT_TRUE(field->isRuntimeValueValid != nullptr);
+  EXPECT_TRUE(pagx::ValidateAnimationChannel(layer, runtimeEnum, nullptr));
+  EXPECT_TRUE(field->isRuntimeValueValid(static_cast<int>(pagx::BlendMode::PlusDarker)));
+  for (auto value : {std::numeric_limits<int>::min(), -1, std::numeric_limits<int>::max()}) {
+    runtimeEnum->keyframes.back().value = value;
+    EXPECT_FALSE(field->isRuntimeValueValid(value));
+    EXPECT_FALSE(pagx::ValidateAnimationChannel(layer, runtimeEnum, &reason));
+  }
+  runtimeEnum->name = "unknownInteger";
+  EXPECT_TRUE(pagx::ValidateAnimationChannel(layer, runtimeEnum, nullptr));
+  runtimeEnum->name = "alpha";
+  layer->matrix = pagx::Matrix::Translate(20, 30);
+  EXPECT_FALSE(pagx::ValidateAnimationChannel(layer, runtimeEnum, &reason));
+  EXPECT_NE(reason.find("target schema"), std::string::npos);
+  authorEnum->name = "text";
+  authorEnum->keyframes.clear();
+  EXPECT_TRUE(pagx::ValidateAnimationChannel(layer, authorEnum, nullptr));
+}
+
+PAGX_TEST(PAGXTest, AnimationChannelProgrammaticControlPointValidation) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* boolean = doc->makeNode<pagx::TypedChannel<bool>>();
+  boolean->name = "unknownBoolean";
+  boolean->keyframes = {{-10, false}, {-10, true}, {10, true}};
+  auto* reference = doc->makeNode<pagx::TypedChannel<pagx::ImageRef>>();
+  reference->name = "unknownImage";
+  reference->keyframes = {{0, {"image"}}};
+  EXPECT_TRUE(pagx::ValidateAnimationChannel(nullptr, reference, nullptr));
+  const std::vector<float> invalidNumbers = {std::numeric_limits<float>::quiet_NaN(),
+                                             std::numeric_limits<float>::infinity()};
+  std::string reason = {};
+  for (auto value : invalidNumbers) {
+    boolean->keyframes.back().bezierOut.x = value;
+    EXPECT_FALSE(pagx::ValidateAnimationChannel(nullptr, boolean, &reason));
+    boolean->keyframes.back().bezierOut = {};
+    boolean->keyframes.back().bezierOut.y = value;
+    EXPECT_FALSE(pagx::ValidateAnimationChannel(nullptr, boolean, nullptr));
+    boolean->keyframes.back().bezierOut = {};
+    boolean->keyframes.back().bezierIn.x = value;
+    EXPECT_FALSE(pagx::ValidateAnimationChannel(nullptr, boolean, nullptr));
+    boolean->keyframes.back().bezierIn = {};
+    boolean->keyframes.back().bezierIn.y = value;
+    EXPECT_FALSE(pagx::ValidateAnimationChannel(nullptr, boolean, nullptr));
+    boolean->keyframes.back().bezierIn = {};
+  }
+  EXPECT_TRUE(pagx::ValidateAnimationChannel(nullptr, boolean, nullptr));
+  boolean->keyframes.back().interpolation = static_cast<pagx::KeyframeInterpolationType>(255);
+  EXPECT_FALSE(pagx::ValidateAnimationChannel(nullptr, boolean, &reason));
+  EXPECT_NE(reason.find("interpolation"), std::string::npos);
+  boolean->name.clear();
+  EXPECT_FALSE(pagx::ValidateAnimationChannel(nullptr, boolean, nullptr));
+  EXPECT_FALSE(pagx::ValidateAnimationChannel(nullptr, nullptr, nullptr));
+}
+
+PAGX_TEST(PAGXTest, AnimationPathPointChannelValidation) {
+  size_t index = 0;
+  bool isX = false;
+  EXPECT_TRUE(pagx::ParsePathPointChannel("point12.x", &index, &isX));
+  EXPECT_EQ(index, 12u);
+  EXPECT_TRUE(isX);
+  auto largest = std::to_string(std::numeric_limits<size_t>::max());
+  EXPECT_TRUE(pagx::ParsePathPointChannel("point" + largest + ".y", &index, &isX));
+  EXPECT_EQ(index, std::numeric_limits<size_t>::max());
+  EXPECT_FALSE(isX);
+  EXPECT_FALSE(pagx::ParsePathPointChannel("point" + largest + "0.x", &index, &isX));
+  const std::vector<std::string> invalid = {"point.x",   "point-1.x", "point1.z",
+                                            "point1.xy", "point1x",   "point1.2.x"};
+  for (const auto& name : invalid) {
+    EXPECT_FALSE(pagx::ParsePathPointChannel(name, &index, &isX)) << name;
+  }
+  const std::string prefix =
+      "<pagx width=\"100\" height=\"100\"><Animations><Animation duration=\"60\">"
+      "<Object target=\"P\"><Channel name=\"";
+  const std::string suffix =
+      "\"><Key value=\"10\"/></Channel></Object></Animation></Animations>"
+      "<Layer><Path id=\"P\" data=\"M0,0 L20,20 Z\"/></Layer></pagx>";
+  auto doc = pagx::PAGXImporter::FromXML(prefix + "point1.x" + suffix);
+  ASSERT_TRUE(doc != nullptr);
+  ASSERT_TRUE(doc->errors.empty()) << doc->errors.front();
+  auto* animation = static_cast<pagx::Animation*>(doc->animations[0]);
+  EXPECT_EQ(animation->objects[0]->channels[0]->valueType(), pagx::ChannelValueType::Float);
+  auto* path = doc->findNode<pagx::Path>("P");
+  ASSERT_TRUE(path != nullptr);
+  auto* pointChannel = animation->objects[0]->channels[0];
+  std::string reason = {};
+  EXPECT_TRUE(pagx::ValidateAnimationChannel(path, pointChannel, &reason));
+  pointChannel->name = "point2.x";
+  EXPECT_FALSE(pagx::ValidateAnimationChannel(path, pointChannel, &reason));
+  pointChannel->name = "point1.x";
+  auto* wrongPoint = doc->makeNode<pagx::TypedChannel<int>>();
+  wrongPoint->name = "point1.x";
+  wrongPoint->keyframes = {{0, 10}};
+  EXPECT_FALSE(pagx::ValidateAnimationChannel(path, wrongPoint, &reason));
+  EXPECT_TRUE(pagx::IsValidPathPointChannel(path, "point1.y"));
+  EXPECT_FALSE(pagx::IsValidPathPointChannel(path, "point2.x"));
+  path->data->_points.pop_back();
+  EXPECT_FALSE(pagx::IsValidPathPointChannel(path, "point0.x"));
+  EXPECT_FALSE(pagx::ValidateAnimationChannel(path, pointChannel, &reason));
+  path->data->_points.push_back({20, 20});
+  path->data->_verbs.push_back(static_cast<pagx::PathVerb>(255));
+  EXPECT_FALSE(pagx::IsValidPathPointChannel(path, "point0.x"));
+  EXPECT_FALSE(pagx::ValidateAnimationChannel(path, pointChannel, &reason));
+  for (const auto& name : {"point2.x", "point-1.x", "point999999999999999999999999999.x"}) {
+    auto invalidDoc = pagx::PAGXImporter::FromXML(prefix + name + suffix);
+    ASSERT_TRUE(invalidDoc != nullptr);
+    ASSERT_EQ(invalidDoc->errors.size(), 1u);
+    EXPECT_NE(invalidDoc->errors[0].find("target 'P' Channel '" + std::string(name) + "'"),
+              std::string::npos);
+  }
+  auto wrongType = pagx::PAGXImporter::FromXML(prefix + "point1.x\" type=\"int" + suffix);
+  ASSERT_TRUE(wrongType != nullptr);
+  ASSERT_EQ(wrongType->errors.size(), 1u);
+  EXPECT_NE(wrongType->errors[0].find("does not match target type 'float'"), std::string::npos);
 }
 
 /**

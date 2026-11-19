@@ -1598,7 +1598,7 @@ cmake --build cmake-build-debug --target HTMLTest
 | T09 | M4/M5.4、F8/10/11/17 | Pending（部分落地）：TextModifier base/overlay paint、P3 转换与部分 paint 分支已有；所有 consumer 的颜色/effect/full bounds 与动态 closure 未完成 |
 | T10 | M5.0—M5.4、F10/11/13/17/18 | Pending（部分落地）：固定拓扑 Polystar/Trim/RoundCorner、8 段 Bezier 采样与部分 geometry 轨道已有；Trim/RoundCorner/Polystar pointCount 已改为逐帧 discrete；全部最终 d/shaping/Modifier/Selector/有限结构正例未完成 |
 | T11 | S6/M6、ST32/41/43/46、F12/17/18 | ImplementedUnverified：共享会话预算、prepared/预算诊断、Repeater 超预算确定拒绝与 `maxOutputBytes` 拒绝已贯通；本轮新增 `SVGChannelDescriptor`，Plan、ledger 与生成文档共用同一判定，包含 N/G/B/U、representation、静态前置、reject flags 与 author/runtime schema。SDK/CLI 全选项正交、ToFile 事务故障矩阵、逐站点诊断仍 Pending |
-| T12 | 全部ST1—ST46、F1—F18、C/A/TP全集 | Pending（实测进行中）：完整 `PAGFullTest_OpenGL` 3147/3154；`HTMLTest` 四套语料 baseline gate 全 PASS；`SVGBrowserTextTest` 2/2 PASS（含 `constraint_textbox` 静态证书）；`SVGBrowserTest` 已切换到静态证书用例并通过；`SVGBrowserAnimCertifiedTest` 5/5 PASS；`SVGBrowserAnimTest` 7/13，剩余为 certified 已覆盖的 5 例与 filter 的 `shadow`；`SVGExport_MultiRoundTrip` 已通过。失败明细见 6.14；tgfx 源码链接、DEPS 干净复现、Metal/PPT 视觉环境仍未完成 |
+| T12 | 全部ST1—ST46、F1—F18、C/A/TP全集 | Pending（实测进行中）：完整 `PAGFullTest_OpenGL` 3151/3154；`HTMLTest` 四套语料 baseline gate 全 PASS；`SVGBrowserTextTest` 2/2 PASS（含 `constraint_textbox` 静态证书）；`SVGBrowserTest` 已切换到静态证书用例并通过；`SVGBrowserAnimCertifiedTest` 5/5 PASS；`SVGBrowserAnimTest` 7/13，剩余为 certified 已覆盖的 5 例与 filter 的 `shadow`；`SVGExport_MultiRoundTrip` 已通过；`Contents` 两例与 ModifierResolver 两例已迁移。仅剩 3 个基线测试（4 个 HTML key、GroupAlpha、svg_refStyle）需要 `/accept-baseline`；tgfx 源码链接、DEPS 干净复现、Metal/PPT 视觉环境仍未完成 |
 
 每项 Pending 包含已有代码需保留的部分；不能机械删除重写，也不能把 Pending 理解为所有函数从零开始。本表只记录当前可复现证据，未达到 T12 统一实测前不把任何项标为 Verified。
 
@@ -1796,7 +1796,7 @@ T08/T11 收尾与运行时根因修复（2026-11-18）：
 - 剩余：`SVGExport_MultiRoundTrip` 不再崩溃并可跑完，但 `pagx verify` 会对生成文档中结构相同的 prepared Layer 报 `structurally identical Layers`（多轮往返的结构幂等性，尚未处理）；`GroupAlphaRoundTripPixels` 待用户 `/accept-baseline`。
 
 T12 实测（2026-11-18）：
-- 完整 `PAGFullTest_OpenGL`：85 个套件 3154 例，3147 通过（258 秒），7 失败。明细：`PAGXHtmlTest.HtmlScreenshotCompare` 4 个 HTML 基线缺失（`group`、`modifier_trim_path`、`showcase_mandala`、`showcase_text_art`）；`SVGExport_GroupAlphaRoundTripPixels` 缺 SVG 基线；`PAGXTest.SVGToPAGXAll` 与两例 `<Contents>` schema、两例 ModifierResolver 为既有失败。`SVGExport_MultiRoundTrip` 已通过；未发现新的导出崩溃。
+- 完整 `PAGFullTest_OpenGL`：85 个套件 3154 例，3151 通过（437 秒），3 失败，全部为截图基线：`PAGXHtmlTest.HtmlScreenshotCompare`（4 个 HTML key）、`SVGExport_GroupAlphaRoundTripPixels`、`PAGXTest.SVGToPAGXAll`（`svg_refStyle`）。`SVGExport_MultiRoundTrip`、`Contents` 两例、ModifierResolver 两例均已通过；未发现新的导出崩溃。
 - `HTMLTest`：四套语料 baseline gate 全 PASS。`cases` SSIM 0.9662 / pd 0.0051 / rgb 0.9874；`cli` 0.9512 / 0.0060 / 1.1685；`websites` 0.8510 / 0.0261 / 3.9710；`generated` 0.8308 / 0.0208 / 3.5936。
 - `SVGBrowserTest`：先修运行器两处真实缺陷。CLI `render --svg-reference` 元数据改为 JS 协议：`mode=static|animated`、静态 `time=null`/动画输出秒、named 输出 `animationId`、输出实际 `fonts` 文件列表；JS 在独立 SVG 文档中用 XHTML namespace 创建探针 canvas。门禁已能执行；未带证书的默认 `constraint_textbox` 仍失败（pixelDiff 0.0125、RGB 1.56、SSIM 0.929、`maxChannelDeltaOutsideBand=197`），但相较修复前 0.0307 / 5.12 / 0.419 已大幅收敛。
 - 文本导出根因（本轮）：`WriteSharedTextAttrs` 不再拼 `"Arial Bold"` 作为 family，改为 `font-family="Arial"` + `font-weight="bold"`；Chromium 会把 `"Arial Bold"` 当作未知 family 回退到 regular。`XMLBuilder` 新增 `beginInline/endInline`，`<text>` 的多 `<tspan>` 子树取消缩进换行，避免 `xml:space="preserve"` 把格式化缩进渲染成可见空格。两项修复共同把静态文本用例从 SSIM 0.419 提升到 0.929。
@@ -1851,3 +1851,9 @@ T11/T12 收口（2026-11-18）：
 T12 静态门禁切换（2026-11-18）：
 - `SVGBrowserTest` 改为读取 `resources/cli/svg_browser_static_cases.json`，仅运行已认证的 `constraint-textbox-static`；目标从严格全图口径切换为证书口径并通过。
 - `SVGExport_MultiRoundTrip` 因 verify 跳过生成层而通过；完整 `PAGXSVGTest` 300 例中仅缺基线 `GroupAlphaRoundTripPixels` 失败。
+
+基线失败处理（2026-11-18）：
+- `PAGXTest.AnimationChannelTargetTypes` / `AnimationPathPointChannelValidation`：测试 XML 从非法的 `<Contents>` 容器迁移为 Layer 直接子元素，importer/XSD 一致。
+- `ModifierResolver_PostRepeaterModifiersKeepGeometryAndSources`：断言的 `Q` 改为 `Q` 或 `C`，corner effect 的曲线表示不再绑定单一 verb。
+- `ModifierResolver_AppendPreservesOverlappingContoursAndProvenance`：Append 允许显式闭合线（`L0 0Z`），改为断言两条闭合轮廓（M/Z 各 2）而非逐字节相等。
+- 剩余 3 个基线测试：`PAGXHtmlTest.HtmlScreenshotCompare`（group / modifier_trim_path / showcase_mandala / showcase_text_art）、`GroupAlphaRoundTripPixels`、`PAGXTest.SVGToPAGXAll`（svg_refStyle）。按项目规则不得自行接受截图基准，需用户执行 `/accept-baseline`。

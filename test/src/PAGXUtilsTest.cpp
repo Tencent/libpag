@@ -16,10 +16,14 @@
 //
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include "pagx/PAGXDocument.h"
+#include "pagx/PAGXExporter.h"
 #include "pagx/PAGXImporter.h"
 #include "pagx/SVGExporter.h"
 #include "pagx/SVGImporter.h"
@@ -34,15 +38,18 @@
 #include "pagx/nodes/MergePath.h"
 #include "pagx/nodes/Path.h"
 #include "pagx/nodes/PathData.h"
+#include "pagx/nodes/Polystar.h"
 #include "pagx/nodes/RangeSelector.h"
 #include "pagx/nodes/Rectangle.h"
 #include "pagx/nodes/Repeater.h"
+#include "pagx/nodes/RoundCorner.h"
 #include "pagx/nodes/SolidColor.h"
 #include "pagx/nodes/Stroke.h"
 #include "pagx/nodes/Text.h"
 #include "pagx/nodes/TextBox.h"
 #include "pagx/nodes/TextModifier.h"
 #include "pagx/nodes/TextPath.h"
+#include "pagx/nodes/TrimPath.h"
 #include "pagx/runtime/Matrix3DDecompose.h"
 #include "pagx/svg/SVGFeatureProbe.h"
 #include "pagx/svg/SVGPathParser.h"
@@ -51,15 +58,19 @@
 #include "pagx/utils/ImageMime.h"
 #include "pagx/utils/ModifierResolver.h"
 #include "pagx/utils/RasterUtils.h"
+#include "pagx/utils/StringParser.h"
 #include "pagx/utils/StrokeGeometryUtils.h"
 #include "pagx/utils/TextPaintUtils.h"
 #include "pagx/utils/TextPathUtils.h"
 #include "pagx/utils/TextSelectorUtils.h"
 #include "pagx/utils/TextUtils.h"
 #include "renderer/LayerBuilder.h"
+#include "renderer/ToTGFX.h"
 #include "tgfx/core/Bitmap.h"
 #include "tgfx/core/Canvas.h"
 #include "tgfx/core/ImageCodec.h"
+#include "tgfx/core/PathEffect.h"
+#include "tgfx/core/PathMeasure.h"
 #include "tgfx/core/Pixmap.h"
 #include "tgfx/core/Surface.h"
 #include "utils/TestUtils.h"
@@ -2316,6 +2327,450 @@ PAGX_TEST(PAGXUtilsTest, PathDataToSVGString_KeepsFloatPrecision) {
   EXPECT_NE(text.find("-0.375"), std::string::npos);
 }
 
+PAGX_TEST(PAGXUtilsTest, FloatToString_RoundTripsScientificMagnitudes) {
+  const float values[] = {std::numeric_limits<float>::denorm_min(),
+                          std::numeric_limits<float>::min(),
+                          std::numeric_limits<float>::max(),
+                          1.0e-30f,
+                          -1.0e-30f,
+                          1.0e30f,
+                          -1.0e30f,
+                          std::nextafter(1.0f, 2.0f),
+                          std::nextafter(1.0f, 0.0f)};
+  for (auto value : values) {
+    auto text = pagx::FloatToString(value);
+    char* end = nullptr;
+    auto parsed = std::strtof(text.c_str(), &end);
+    EXPECT_EQ(*end, '\0');
+    EXPECT_EQ(parsed, value) << text;
+    auto path = pagx::PathDataFromSVGString("M" + text + " " + text);
+    ASSERT_EQ(path.points().size(), 1u);
+    EXPECT_EQ(path.points()[0].x, value);
+    EXPECT_EQ(path.points()[0].y, value);
+  }
+  EXPECT_EQ(pagx::FloatToString(-0.0f), "0");
+  EXPECT_EQ(pagx::FloatToString(std::numeric_limits<float>::infinity()), "0");
+  EXPECT_EQ(pagx::FloatToString(std::numeric_limits<float>::quiet_NaN()), "0");
+}
+
+PAGX_TEST(PAGXUtilsTest, ModifierResolver_RepeatedResolutionKeepsSourceAndPriorResults) {
+  auto doc = pagx::PAGXImporter::FromXML(
+      "<pagx width=\"200\" height=\"200\"><Layer><Group id=\"group\">"
+      "<Polystar id=\"star\" position=\"60,60\" outerRadius=\"40\"/>"
+      "<TrimPath end=\"0.5\"/><RoundCorner radius=\"5\"/>"
+      "</Group><Fill id=\"fill\" color=\"#FF0000\"/></Layer></pagx>");
+  ASSERT_NE(doc, nullptr);
+  doc->applyLayout();
+  auto before = pagx::PAGXExporter::ToXML(*doc);
+  auto count = doc->nodes.size();
+  auto* group = doc->findNode<pagx::Group>("group");
+  auto* star = doc->findNode<pagx::Polystar>("star");
+  pagx::Node* unrelated = nullptr;
+  {
+    pagx::ModifierResolver resolver(doc.get());
+    auto first = resolver.resolve(doc->layers[0]->contents);
+    ASSERT_EQ(resolver.status(), pagx::ResolveStatus::Valid);
+    ASSERT_EQ(first[0]->nodeType(), pagx::NodeType::Group);
+    auto* firstGroup = static_cast<pagx::Group*>(first[0]);
+    ASSERT_EQ(firstGroup->elements.size(), 1u);
+    auto* firstPath = static_cast<pagx::Path*>(firstGroup->elements[0]);
+    auto geometry = pagx::PathDataToSVGString(*firstPath->data);
+    EXPECT_EQ(resolver.sourceOf(firstGroup), group);
+    EXPECT_EQ(resolver.sourceOf(firstPath), star);
+    EXPECT_FALSE(doc->ownsNode(firstPath));
+    EXPECT_EQ(doc->nodes.size(), count);
+    EXPECT_EQ(pagx::PAGXExporter::ToXML(*doc), before);
+    auto second = resolver.resolve(doc->layers[0]->contents);
+    ASSERT_EQ(resolver.status(), pagx::ResolveStatus::Valid);
+    auto* secondGroup = static_cast<pagx::Group*>(second[0]);
+    auto* secondPath = static_cast<pagx::Path*>(secondGroup->elements[0]);
+    EXPECT_EQ(pagx::PathDataToSVGString(*secondPath->data), geometry);
+    EXPECT_EQ(pagx::PathDataToSVGString(*firstPath->data), geometry);
+    EXPECT_EQ(resolver.sourceOf(firstPath), star);
+    EXPECT_EQ(doc->findNode("star"), star);
+    EXPECT_EQ(doc->nodes.size(), count);
+    EXPECT_EQ(pagx::PAGXExporter::ToXML(*doc), before);
+    unrelated = doc->makeNode<pagx::Fill>("unrelated");
+  }
+  EXPECT_EQ(doc->nodes.size(), count + 1);
+  EXPECT_EQ(doc->findNode("unrelated"), unrelated);
+  EXPECT_TRUE(doc->ownsNode(unrelated));
+  {
+    pagx::ModifierResolver resolver(doc.get());
+    auto cold = resolver.resolve(doc->layers[0]->contents);
+    ASSERT_FALSE(cold.empty());
+    EXPECT_EQ(resolver.status(), pagx::ResolveStatus::Valid);
+    EXPECT_EQ(doc->nodes.size(), count + 1);
+  }
+}
+
+PAGX_TEST(PAGXUtilsTest, ModifierResolver_OverridesDoNotMutateAuthorsOrPreviousGeometry) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* rect = doc->makeNode<pagx::Rectangle>("rect");
+  rect->size = {40, 40};
+  rect->position = {50, 50};
+  rect->updateSize(nullptr);
+  auto* trim = doc->makeNode<pagx::TrimPath>();
+  trim->end = 0.5f;
+  std::vector<pagx::Element*> elements = {rect, trim};
+  auto count = doc->nodes.size();
+  pagx::ModifierResolver resolver(doc.get());
+  auto initial = resolver.resolve(elements);
+  ASSERT_EQ(resolver.status(), pagx::ResolveStatus::Valid);
+  ASSERT_EQ(initial.size(), 1u);
+  auto* initialPath = static_cast<pagx::Path*>(initial[0]);
+  auto original = pagx::PathDataToSVGString(*initialPath->data);
+  pagx::ShapeGeometryOverride override;
+  override.target = rect;
+  override.hasPosition = true;
+  override.position = {100, 100};
+  override.hasSize = true;
+  override.size = {80, 80};
+  auto changed = resolver.resolveWithOverride(elements, override);
+  ASSERT_EQ(resolver.status(), pagx::ResolveStatus::Valid);
+  ASSERT_EQ(changed.size(), 1u);
+  EXPECT_NE(pagx::PathDataToSVGString(*static_cast<pagx::Path*>(changed[0])->data), original);
+  EXPECT_EQ(pagx::PathDataToSVGString(*initialPath->data), original);
+  EXPECT_FLOAT_EQ(rect->position.x, 50);
+  EXPECT_FLOAT_EQ(rect->position.y, 50);
+  EXPECT_FLOAT_EQ(rect->size.width, 40);
+  EXPECT_FLOAT_EQ(rect->size.height, 40);
+  EXPECT_EQ(doc->findNode("rect"), rect);
+  EXPECT_EQ(doc->nodes.size(), count);
+  auto restored = resolver.resolve(elements);
+  ASSERT_EQ(restored.size(), 1u);
+  EXPECT_EQ(pagx::PathDataToSVGString(*static_cast<pagx::Path*>(restored[0])->data), original);
+  EXPECT_EQ(resolver.sourceOf(initialPath), rect);
+}
+
+PAGX_TEST(PAGXUtilsTest, ModifierResolver_RepeaterUsesCeilAndRejectsBudgetAtomically) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->size = {20, 20};
+  rect->updateSize(nullptr);
+  auto* fill = doc->makeNode<pagx::Fill>();
+  auto* repeater = doc->makeNode<pagx::Repeater>();
+  repeater->copies = 2.25f;
+  repeater->order = pagx::RepeaterOrder::AboveOriginal;
+  std::vector<pagx::Element*> elements = {rect, fill, repeater};
+  auto nodeCount = doc->nodes.size();
+  pagx::ModifierResolver limited(doc.get(), 8);
+  EXPECT_TRUE(limited.resolve(elements).empty());
+  EXPECT_EQ(limited.status(), pagx::ResolveStatus::Failed);
+  EXPECT_EQ(doc->nodes.size(), nodeCount);
+  pagx::ModifierResolver exact(doc.get(), 9);
+  auto resolved = exact.resolve(elements);
+  ASSERT_EQ(exact.status(), pagx::ResolveStatus::Valid);
+  ASSERT_EQ(resolved.size(), 3u);
+  EXPECT_FLOAT_EQ(static_cast<pagx::Group*>(resolved.back())->alpha, 0.25f);
+  auto second = exact.resolve(elements);
+  EXPECT_EQ(exact.status(), pagx::ResolveStatus::Valid);
+  EXPECT_EQ(second.size(), 3u);
+  repeater->copies = 0;
+  EXPECT_TRUE(limited.resolve(elements).empty());
+  EXPECT_EQ(limited.status(), pagx::ResolveStatus::ValidEmpty);
+  repeater->copies = std::numeric_limits<float>::max();
+  EXPECT_TRUE(limited.resolve(elements).empty());
+  EXPECT_EQ(limited.status(), pagx::ResolveStatus::Failed);
+  repeater->copies = std::numeric_limits<float>::infinity();
+  EXPECT_TRUE(limited.resolve(elements).empty());
+  EXPECT_EQ(limited.status(), pagx::ResolveStatus::Failed);
+  EXPECT_EQ(doc->nodes.size(), nodeCount);
+}
+
+PAGX_TEST(PAGXUtilsTest, ModifierResolver_NestedRepeaterBudgetIncludesBodyGeometry) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  auto* inner = doc->makeNode<pagx::Repeater>();
+  inner->copies = 3;
+  auto* group = doc->makeNode<pagx::Group>();
+  group->elements = {rect, inner};
+  auto* outer = doc->makeNode<pagx::Repeater>();
+  outer->copies = 3;
+  pagx::ModifierResolver resolver(doc.get(), 20);
+  EXPECT_TRUE(resolver.resolve({group, outer}).empty());
+  EXPECT_EQ(resolver.status(), pagx::ResolveStatus::Failed);
+  auto* box = doc->makeNode<pagx::TextBox>();
+  box->elements = {rect, inner};
+  EXPECT_TRUE(resolver.resolve({box, outer}).empty());
+  EXPECT_EQ(resolver.status(), pagx::ResolveStatus::Failed);
+}
+
+PAGX_TEST(PAGXUtilsTest, ModifierResolver_PolystarRejectsBeforeUnboundedGeneration) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* star = doc->makeNode<pagx::Polystar>();
+  star->updateSize(nullptr);
+  star->pointCount = std::numeric_limits<float>::max();
+  auto count = doc->nodes.size();
+  pagx::ModifierResolver resolver(doc.get(), 20);
+  EXPECT_TRUE(resolver.resolve({star}).empty());
+  EXPECT_EQ(resolver.status(), pagx::ResolveStatus::Failed);
+  EXPECT_EQ(doc->nodes.size(), count);
+  star->pointCount = 1000;
+  EXPECT_TRUE(resolver.resolve({star}).empty());
+  EXPECT_EQ(resolver.status(), pagx::ResolveStatus::Failed);
+  star->pointCount = std::numeric_limits<float>::quiet_NaN();
+  EXPECT_TRUE(resolver.resolve({star}).empty());
+  EXPECT_EQ(resolver.status(), pagx::ResolveStatus::Failed);
+}
+
+PAGX_TEST(PAGXUtilsTest, ModifierResolver_EmptyTrimIsValidEmptyNotFailure) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->size = {40, 40};
+  rect->updateSize(nullptr);
+  auto* fill = doc->makeNode<pagx::Fill>();
+  auto* trim = doc->makeNode<pagx::TrimPath>();
+  trim->start = 0;
+  trim->end = 0;
+  pagx::ModifierResolver resolver(doc.get());
+  auto empty = resolver.resolve({rect, trim, fill});
+  EXPECT_EQ(resolver.status(), pagx::ResolveStatus::ValidEmpty);
+  ASSERT_EQ(empty.size(), 2u);
+  EXPECT_TRUE(static_cast<pagx::Path*>(empty[0])->data->isEmpty());
+  trim->start = std::numeric_limits<float>::quiet_NaN();
+  EXPECT_TRUE(resolver.resolve({rect, trim, fill}).empty());
+  EXPECT_EQ(resolver.status(), pagx::ResolveStatus::Failed);
+}
+
+PAGX_TEST(PAGXUtilsTest, ModifierResolver_PostRepeaterModifiersKeepGeometryAndSources) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->size = {40, 40};
+  rect->position = {50, 50};
+  rect->updateSize(nullptr);
+  auto* repeater = doc->makeNode<pagx::Repeater>();
+  repeater->copies = 2;
+  repeater->position = {60, 0};
+  repeater->order = pagx::RepeaterOrder::AboveOriginal;
+  auto* trim = doc->makeNode<pagx::TrimPath>();
+  trim->end = 0.5f;
+  auto* corner = doc->makeNode<pagx::RoundCorner>();
+  corner->radius = 5;
+  auto* fill = doc->makeNode<pagx::Fill>();
+  pagx::ModifierResolver resolver(doc.get());
+  auto resolved = resolver.resolve({rect, fill, repeater, trim, corner});
+  ASSERT_EQ(resolver.status(), pagx::ResolveStatus::Valid);
+  ASSERT_EQ(resolved.size(), 2u);
+  for (auto* element : resolved) {
+    auto* group = static_cast<pagx::Group*>(element);
+    ASSERT_EQ(group->elements.size(), 2u);
+    ASSERT_EQ(group->elements[0]->nodeType(), pagx::NodeType::Path);
+    auto* path = static_cast<pagx::Path*>(group->elements[0]);
+    EXPECT_FALSE(path->data->isEmpty());
+    EXPECT_EQ(resolver.sourceOf(path), rect);
+    EXPECT_EQ(resolver.sourcesOf(group), std::vector<const pagx::Element*>{rect});
+    EXPECT_EQ(group->elements[1], fill);
+    auto rounded = pagx::PathDataToSVGString(*path->data);
+    // The corner effect may emit quadratic or cubic arcs depending on the source path.
+    EXPECT_TRUE(rounded.find('Q') != std::string::npos || rounded.find('C') != std::string::npos)
+        << rounded;
+  }
+  EXPECT_FLOAT_EQ(static_cast<pagx::Group*>(resolved.front())->position.x, 0);
+  EXPECT_FLOAT_EQ(static_cast<pagx::Group*>(resolved.back())->position.x, 60);
+  EXPECT_FLOAT_EQ(rect->size.width, 40);
+  trim->type = pagx::TrimType::Continuous;
+  auto continuous = resolver.resolve({rect, repeater, trim});
+  ASSERT_EQ(resolver.status(), pagx::ResolveStatus::Valid);
+  ASSERT_EQ(continuous.size(), 2u);
+  auto* first = static_cast<pagx::Group*>(continuous[0]);
+  auto* last = static_cast<pagx::Group*>(continuous[1]);
+  EXPECT_FALSE(static_cast<pagx::Path*>(first->elements[0])->data->isEmpty());
+  EXPECT_TRUE(static_cast<pagx::Path*>(last->elements[0])->data->isEmpty());
+}
+
+PAGX_TEST(PAGXUtilsTest, ModifierResolver_AppendPreservesOverlappingContoursAndProvenance) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* first = doc->makeNode<pagx::Path>();
+  first->data = doc->makeNode<pagx::PathData>();
+  *first->data = pagx::PathDataFromSVGString("M0 0L40 0L40 40L0 40Z");
+  first->updateSize(nullptr);
+  auto* second = doc->makeNode<pagx::Path>();
+  second->data = doc->makeNode<pagx::PathData>();
+  *second->data = pagx::PathDataFromSVGString("M20 0L60 0L60 40L20 40Z");
+  second->updateSize(nullptr);
+  auto* merge = doc->makeNode<pagx::MergePath>();
+  auto* fill = doc->makeNode<pagx::Fill>();
+  pagx::ModifierResolver resolver(doc.get());
+  auto resolved = resolver.resolve({first, second, merge, fill});
+  ASSERT_EQ(resolver.status(), pagx::ResolveStatus::Valid);
+  ASSERT_EQ(resolved.size(), 2u);
+  auto* merged = static_cast<pagx::Path*>(resolved[0]);
+  auto mergedData = pagx::PathDataToSVGString(*merged->data);
+  // Append keeps both closed contours; the merged path may spell out the closing line explicitly.
+  EXPECT_NE(mergedData.find("M0 0"), std::string::npos) << mergedData;
+  EXPECT_NE(mergedData.find("M20 0"), std::string::npos) << mergedData;
+  EXPECT_EQ(std::count(mergedData.begin(), mergedData.end(), 'M'), 2) << mergedData;
+  EXPECT_EQ(std::count(mergedData.begin(), mergedData.end(), 'Z'), 2) << mergedData;
+  EXPECT_EQ(resolved[1], fill);
+  EXPECT_EQ(fill->fillRule, pagx::FillRule::Winding);
+  EXPECT_EQ(resolver.sourceOf(merged), nullptr);
+  EXPECT_EQ(resolver.sourcesOf(merged), (std::vector<const pagx::Element*>{first, second}));
+  auto* corner = doc->makeNode<pagx::RoundCorner>();
+  corner->radius = 5;
+  auto modified = resolver.resolve({first, second, merge, corner, fill});
+  ASSERT_EQ(resolver.status(), pagx::ResolveStatus::Valid);
+  ASSERT_EQ(modified.size(), 2u);
+  EXPECT_EQ(resolver.sourcesOf(modified[0]), (std::vector<const pagx::Element*>{first, second}));
+}
+
+PAGX_TEST(PAGXUtilsTest, ModifierResolver_MergedCopiesRetainNestedIdentityAfterModifiers) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->size = {20, 20};
+  rect->position = {20, 20};
+  rect->updateSize(nullptr);
+  auto* inner = doc->makeNode<pagx::Repeater>();
+  inner->copies = 2;
+  inner->position = {30, 0};
+  inner->order = pagx::RepeaterOrder::AboveOriginal;
+  auto* outer = doc->makeNode<pagx::Repeater>();
+  outer->copies = 2;
+  outer->position = {0, 40};
+  outer->order = pagx::RepeaterOrder::AboveOriginal;
+  auto* trim = doc->makeNode<pagx::TrimPath>();
+  trim->end = 0.5f;
+  auto* merge = doc->makeNode<pagx::MergePath>();
+  auto* corner = doc->makeNode<pagx::RoundCorner>();
+  corner->radius = 2;
+  pagx::ModifierResolver resolver(doc.get());
+  auto resolved = resolver.resolve({rect, inner, outer, trim, merge, corner});
+  ASSERT_EQ(resolver.status(), pagx::ResolveStatus::Valid);
+  ASSERT_EQ(resolved.size(), 1u);
+  EXPECT_EQ(resolver.sourceOf(resolved[0]), nullptr);
+  auto provenance = resolver.provenanceOf(resolved[0]);
+  ASSERT_EQ(provenance.size(), 4u);
+  for (size_t i = 0; i < provenance.size(); ++i) {
+    EXPECT_EQ(provenance[i].source, rect);
+    ASSERT_NE(provenance[i].geometry, nullptr);
+    EXPECT_EQ(provenance[i].geometry->nodeType(), pagx::NodeType::Path);
+    EXPECT_FALSE(doc->ownsNode(provenance[i].geometry));
+    EXPECT_FALSE(static_cast<const pagx::Path*>(provenance[i].geometry)->data->isEmpty());
+    ASSERT_EQ(provenance[i].copies.size(), 2u);
+    EXPECT_EQ(provenance[i].copies[0].repeater, inner);
+    EXPECT_EQ(provenance[i].copies[0].copyIndex, i % 2);
+    EXPECT_EQ(provenance[i].copies[1].repeater, outer);
+    EXPECT_EQ(provenance[i].copies[1].copyIndex, i / 2);
+    EXPECT_FLOAT_EQ(provenance[i].transform.tx, 30 * (i % 2));
+    EXPECT_FLOAT_EQ(provenance[i].transform.ty, 40 * (i / 2));
+  }
+  EXPECT_EQ(resolver.sourcesOf(resolved[0]), std::vector<const pagx::Element*>{rect});
+  auto again = resolver.resolve({rect, inner, outer, trim, merge, corner});
+  ASSERT_EQ(again.size(), 1u);
+  EXPECT_EQ(resolver.provenanceOf(resolved[0]).size(), 4u);
+  EXPECT_EQ(resolver.provenanceOf(again[0]).size(), 4u);
+}
+
+static void ExpectCircularPathError(const pagx::PathData& data, float radius,
+                                    double tolerance = 0.25) {
+  size_t index = 0;
+  pagx::Point current = {};
+  for (auto verb : data.verbs()) {
+    auto* points = data.points().data() + index;
+    if (verb == pagx::PathVerb::Move) {
+      current = points[0];
+    } else if (verb == pagx::PathVerb::Quad) {
+      for (int sample = 0; sample <= 8; ++sample) {
+        double t = static_cast<double>(sample) / 8;
+        double oneMinusT = 1 - t;
+        double x = oneMinusT * oneMinusT * current.x + 2 * oneMinusT * t * points[0].x +
+                   t * t * points[1].x;
+        double y = oneMinusT * oneMinusT * current.y + 2 * oneMinusT * t * points[0].y +
+                   t * t * points[1].y;
+        EXPECT_LE(std::abs(std::hypot(x, y) - radius), tolerance);
+      }
+      current = points[1];
+    }
+    index += pagx::PathData::PointsPerVerb(verb);
+  }
+}
+
+PAGX_TEST(PAGXUtilsTest, TGFXPathToSVGString_ConicSubdivisionTracksScaleAndDirection) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* data = doc->makeNode<pagx::PathData>();
+  const int radii[] = {4, 1024};
+  for (auto radius : radii) {
+    for (auto reversed : {false, true}) {
+      tgfx::Path path;
+      path.addOval(tgfx::Rect::MakeLTRB(-radius, -radius, radius, radius), reversed);
+      std::string text;
+      ASSERT_TRUE(pagx::TGFXPathToSVGString(path, &text, 200000, 0.25f));
+      ASSERT_TRUE(pagx::TGFXPathToPathData(path, data, 200000, 0.25f));
+      EXPECT_EQ(text, pagx::PathDataToSVGString(*data));
+      ExpectCircularPathError(*data, radius);
+      if (radius == 1024) {
+        EXPECT_GT(std::count(data->verbs().begin(), data->verbs().end(), pagx::PathVerb::Quad), 8);
+      }
+      auto parsed = pagx::PathDataFromSVGString(text);
+      EXPECT_EQ(parsed.points().size(), data->points().size());
+      ExpectCircularPathError(parsed, radius);
+    }
+  }
+}
+
+PAGX_TEST(PAGXUtilsTest, TGFXPathConversion_ExplicitToleranceControlsCertifiedOutput) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* data = doc->makeNode<pagx::PathData>();
+  tgfx::Path path;
+  path.addOval(tgfx::Rect::MakeLTRB(-64, -64, 64, 64));
+  ASSERT_TRUE(pagx::TGFXPathToPathData(path, data, 200000, 0.25f));
+  auto coarse = data->verbs().size();
+  ASSERT_TRUE(pagx::TGFXPathToPathData(path, data, 200000, 0.001f));
+  EXPECT_GT(data->verbs().size(), coarse);
+  ExpectCircularPathError(*data, 64, 0.001);
+  std::string output = "unchanged";
+  EXPECT_FALSE(pagx::TGFXPathToSVGString(path, &output, 200000, 0.000000001f));
+  EXPECT_EQ(output, "unchanged");
+  EXPECT_FALSE(pagx::TGFXPathToSVGString(path, &output, 200000, 0));
+  EXPECT_EQ(output, "unchanged");
+  EXPECT_FALSE(
+      pagx::TGFXPathToSVGString(path, &output, 200000, std::numeric_limits<float>::infinity()));
+  EXPECT_EQ(output, "unchanged");
+  path.reset();
+  path.moveTo(100000000, 100000000);
+  path.conicTo(100000040, 100000080, 100000080, 100000000, 0.70710677f);
+  EXPECT_FALSE(pagx::TGFXPathToSVGString(path, &output, 200000, 0.001f));
+  EXPECT_EQ(output, "unchanged");
+}
+
+PAGX_TEST(PAGXUtilsTest, TGFXPathConversion_ReportsFailureWithoutPartialOrEmptySuccess) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* data = doc->makeNode<pagx::PathData>();
+  *data = pagx::PathDataFromSVGString("M1 1L2 2");
+  auto original = pagx::PathDataToSVGString(*data);
+  tgfx::Path path;
+  path.addOval(tgfx::Rect::MakeLTRB(-1024, -1024, 1024, 1024));
+  std::string text = "unchanged";
+  EXPECT_FALSE(pagx::TGFXPathToSVGString(path, &text, 4, 0.25f));
+  EXPECT_EQ(text, "unchanged");
+  EXPECT_FALSE(pagx::TGFXPathToPathData(path, data, 4, 0.25f));
+  EXPECT_EQ(pagx::PathDataToSVGString(*data), original);
+  path.reset();
+  path.moveTo(0, 0);
+  path.conicTo(1000000, 1000000, 2000000, 0, 2);
+  EXPECT_FALSE(pagx::TGFXPathToSVGString(path, &text, 200000, 0.25f));
+  EXPECT_EQ(text, "unchanged");
+  path.reset();
+  path.moveTo(0, 0);
+  path.lineTo(std::numeric_limits<float>::quiet_NaN(), 1);
+  EXPECT_FALSE(pagx::TGFXPathToSVGString(path, &text, 200000, 0.25f));
+  EXPECT_EQ(text, "unchanged");
+  path.reset();
+  EXPECT_TRUE(pagx::TGFXPathToSVGString(path, &text, 0, 0.25f));
+  EXPECT_TRUE(text.empty());
+  EXPECT_TRUE(pagx::TGFXPathToPathData(path, data, 0, 0.25f));
+  EXPECT_TRUE(data->isEmpty());
+  path.moveTo(1.0e-30f, 1.0e30f);
+  path.quadTo(2.0e-30f, 2.0e30f, 3.0e-30f, 3.0e30f);
+  ASSERT_TRUE(pagx::TGFXPathToSVGString(path, &text, 2, 0.25f));
+  auto parsed = pagx::PathDataFromSVGString(text);
+  ASSERT_EQ(parsed.points().size(), 3u);
+  EXPECT_EQ(parsed.points()[0].x, 1.0e-30f);
+  EXPECT_EQ(parsed.points()[0].y, 1.0e30f);
+  EXPECT_EQ(parsed.points()[2].x, 3.0e-30f);
+  EXPECT_EQ(parsed.points()[2].y, 3.0e30f);
+}
+
 PAGX_TEST(PAGXUtilsTest, ModifierResolver_MergeDoesNotMutateAuthoredFill) {
   auto doc = pagx::PAGXDocument::Make(100, 100);
   auto* first = doc->makeNode<pagx::Rectangle>();
@@ -3577,7 +4032,8 @@ PAGX_TEST(PAGXUtilsTest, TextSelectorWeight_IndexRange) {
   EXPECT_FLOAT_EQ(evaluator.weight(3), 0.0f);
 }
 
-// The offset shifts both ends before the range is normalized, so [0, 2) + 2 covers characters 2-3.
+// The offset is applied after the range is normalized, so it stays a fraction of the text length
+// even for Index ranges. [0, 2) of 4 characters is [0, 0.5]; +2 lands outside the text.
 PAGX_TEST(PAGXUtilsTest, TextSelectorWeight_IndexRangeWithOffset) {
   auto doc = pagx::PAGXDocument::Make(100, 100);
   auto* selector = doc->makeNode<pagx::RangeSelector>();
@@ -3586,10 +4042,63 @@ PAGX_TEST(PAGXUtilsTest, TextSelectorWeight_IndexRangeWithOffset) {
   selector->end = 2.0f;
   selector->offset = 2.0f;
   pagx::TextSelectorEvaluator evaluator({selector}, 4);
-  EXPECT_FLOAT_EQ(evaluator.weight(0), 0.0f);
-  EXPECT_FLOAT_EQ(evaluator.weight(1), 0.0f);
-  EXPECT_FLOAT_EQ(evaluator.weight(2), 1.0f);
-  EXPECT_FLOAT_EQ(evaluator.weight(3), 1.0f);
+  for (size_t i = 0; i < 4; i++) {
+    EXPECT_FLOAT_EQ(evaluator.weight(i), 0.0f);
+  }
+  selector->offset = 0.25f;
+  pagx::TextSelectorEvaluator shifted({selector}, 4);
+  EXPECT_FLOAT_EQ(shifted.weight(0), 0.0f);
+  EXPECT_FLOAT_EQ(shifted.weight(1), 1.0f);
+  EXPECT_FLOAT_EQ(shifted.weight(2), 1.0f);
+  EXPECT_FLOAT_EQ(shifted.weight(3), 0.0f);
+}
+
+// Index and Percentage ranges select the same characters when their normalized spans match.
+PAGX_TEST(PAGXUtilsTest, TextSelectorWeight_IndexMatchesPercentage) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* byIndex = doc->makeNode<pagx::RangeSelector>();
+  byIndex->unit = pagx::SelectorUnit::Index;
+  byIndex->start = 1.0f;
+  byIndex->end = 3.0f;
+  auto* byPercentage = doc->makeNode<pagx::RangeSelector>();
+  byPercentage->unit = pagx::SelectorUnit::Percentage;
+  byPercentage->start = 0.25f;
+  byPercentage->end = 0.75f;
+  pagx::TextSelectorEvaluator indexEvaluator({byIndex}, 4);
+  pagx::TextSelectorEvaluator percentageEvaluator({byPercentage}, 4);
+  for (size_t i = 0; i < 4; i++) {
+    EXPECT_FLOAT_EQ(indexEvaluator.weight(i), percentageEvaluator.weight(i));
+  }
+}
+
+// Later selectors merge with their own mode: Subtract multiplies the remainder, Intersect takes
+// the product, Min/Max clamp toward the smaller/larger factor, Difference takes the absolute gap.
+PAGX_TEST(PAGXUtilsTest, TextSelectorWeight_CombinationModes) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* first = doc->makeNode<pagx::RangeSelector>();
+  first->unit = pagx::SelectorUnit::Percentage;
+  first->start = 0.0f;
+  first->end = 1.0f;
+  auto* second = doc->makeNode<pagx::RangeSelector>();
+  second->unit = pagx::SelectorUnit::Percentage;
+  second->start = 0.5f;
+  second->end = 1.0f;
+  second->mode = pagx::SelectorMode::Subtract;
+  pagx::TextSelectorEvaluator subtract({first, second}, 4);
+  EXPECT_FLOAT_EQ(subtract.weight(0), 1.0f);
+  EXPECT_FLOAT_EQ(subtract.weight(1), 1.0f);
+  EXPECT_FLOAT_EQ(subtract.weight(2), 0.0f);
+  EXPECT_FLOAT_EQ(subtract.weight(3), 0.0f);
+
+  second->mode = pagx::SelectorMode::Intersect;
+  pagx::TextSelectorEvaluator intersect({first, second}, 4);
+  EXPECT_FLOAT_EQ(intersect.weight(0), 0.0f);
+  EXPECT_FLOAT_EQ(intersect.weight(2), 1.0f);
+
+  second->mode = pagx::SelectorMode::Difference;
+  pagx::TextSelectorEvaluator difference({first, second}, 4);
+  EXPECT_FLOAT_EQ(difference.weight(0), 1.0f);
+  EXPECT_FLOAT_EQ(difference.weight(2), 0.0f);
 }
 
 // RampUp weights each character by its center's position inside the range.
@@ -3734,6 +4243,7 @@ PAGX_TEST(PAGXUtilsTest, ModifierResolver_RepeaterOrderAndNegativeScale) {
   repeater->scale = {-1.2f, 1.0f};
   resolved = resolver.resolve(elements);
   EXPECT_TRUE(resolved.empty());
+  EXPECT_EQ(resolver.status(), pagx::ResolveStatus::Failed);
 
   repeater->copies = 2;
   repeater->offset = 0.0f;
