@@ -2579,6 +2579,40 @@ PAGX_TEST(PAGXUtilsTest, ModifierResolver_PostRepeaterModifiersKeepGeometryAndSo
   EXPECT_TRUE(static_cast<pagx::Path*>(last->elements[0])->data->isEmpty());
 }
 
+PAGX_TEST(PAGXUtilsTest, ModifierResolver_MergeIncludesPreShapedTextGeometry) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->size = {40, 40};
+  rect->position = {20, 20};
+  rect->updateSize(nullptr);
+  auto* font = doc->makeNode<pagx::Font>();
+  font->unitsPerEm = 1000;
+  auto* glyph = doc->makeNode<pagx::Glyph>();
+  glyph->advance = 700;
+  glyph->path = doc->makeNode<pagx::PathData>();
+  *glyph->path = pagx::PathDataFromSVGString("M0 0L700 0L700 -800L0 -800Z");
+  font->glyphs.push_back(glyph);
+  auto* text = doc->makeNode<pagx::Text>();
+  text->fontSize = 20;
+  auto* run = doc->makeNode<pagx::GlyphRun>();
+  run->font = font;
+  run->fontSize = 20;
+  run->glyphs = {1};
+  run->x = 80;
+  run->y = 100;
+  text->glyphRuns.push_back(run);
+  auto* merge = doc->makeNode<pagx::MergePath>();
+  auto* fill = doc->makeNode<pagx::Fill>();
+  pagx::ModifierResolver resolver(doc.get());
+  auto resolved = resolver.resolve({rect, text, merge, fill});
+  ASSERT_EQ(resolver.status(), pagx::ResolveStatus::Valid);
+  ASSERT_EQ(resolved.size(), 2u);
+  auto* merged = static_cast<pagx::Path*>(resolved[0]);
+  auto data = pagx::PathDataToSVGString(*merged->data);
+  EXPECT_GT(std::count(data.begin(), data.end(), 'M'), 1) << data;
+  EXPECT_EQ(resolver.sourcesOf(merged), (std::vector<const pagx::Element*>{rect, text}));
+}
+
 PAGX_TEST(PAGXUtilsTest, ModifierResolver_AppendPreservesOverlappingContoursAndProvenance) {
   auto doc = pagx::PAGXDocument::Make(200, 200);
   auto* first = doc->makeNode<pagx::Path>();
