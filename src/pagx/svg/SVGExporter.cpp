@@ -963,6 +963,12 @@ class SVGWriter {
                            float alpha);
   void writePreparedStrokePath(SVGBuilder& out, const tgfx::Path& path, const Matrix& m,
                                const Stroke* stroke, float alpha);
+  /**
+   * Writes a clipPath (inside) or mask (outside) holding `geometryData` for a doubled stroke and
+   * returns the generated id. `bounds` is only used by the mask background rect.
+   */
+  std::string writeStrokeAlignmentDefs(const std::string& geometryData, const Rect& bounds,
+                                       const Stroke* stroke, bool inside);
   void writePath(SVGBuilder& out, const Path* path, const FillStrokeInfo& fs, const Matrix& m,
                  float alpha);
   void writeText(SVGBuilder& out, const Text* text, const FillStrokeInfo& fs, const Matrix& m,
@@ -3161,6 +3167,47 @@ void SVGWriter::writePreparedStrokePath(SVGBuilder& out, const tgfx::Path& path,
   finishShapeElement(out, fs, alpha);
 }
 
+std::string SVGWriter::writeStrokeAlignmentDefs(const std::string& geometryData, const Rect& bounds,
+                                                const Stroke* stroke, bool inside) {
+  if (stroke == nullptr) {
+    return {};
+  }
+  if (inside) {
+    auto id = generateId("strokeClip");
+    _defs->openElement("clipPath");
+    _defs->addAttribute("id", id);
+    _defs->closeElementStart();
+    _defs->openElement("path");
+    _defs->addAttribute("d", geometryData);
+    _defs->closeElementSelfClosing();
+    _defs->closeElement();
+    return id;
+  }
+  float pad = std::max(stroke->width, 1.0f) * 2.0f;
+  auto id = generateId("strokeMask");
+  _defs->openElement("mask");
+  _defs->addAttribute("id", id);
+  _defs->addAttribute("maskUnits", "userSpaceOnUse");
+  _defs->addRequiredAttribute("x", bounds.x - pad);
+  _defs->addRequiredAttribute("y", bounds.y - pad);
+  _defs->addRequiredAttribute("width", bounds.width + pad * 2.0f);
+  _defs->addRequiredAttribute("height", bounds.height + pad * 2.0f);
+  _defs->closeElementStart();
+  _defs->openElement("rect");
+  _defs->addRequiredAttribute("x", bounds.x - pad);
+  _defs->addRequiredAttribute("y", bounds.y - pad);
+  _defs->addRequiredAttribute("width", bounds.width + pad * 2.0f);
+  _defs->addRequiredAttribute("height", bounds.height + pad * 2.0f);
+  _defs->addAttribute("fill", "#FFFFFF");
+  _defs->closeElementSelfClosing();
+  _defs->openElement("path");
+  _defs->addAttribute("d", geometryData);
+  _defs->addAttribute("fill", "#000000");
+  _defs->closeElementSelfClosing();
+  _defs->closeElement();
+  return id;
+}
+
 void SVGWriter::writeEllipseElement(SVGBuilder& out, float cx, float cy, float rx, float ry,
                                     float x, float y, float w, float h, const Matrix& m,
                                     const FillStrokeInfo& fs, float alpha) {
@@ -3224,29 +3271,50 @@ void SVGWriter::writeEllipse(SVGBuilder& out, const Ellipse* ellipse, const Fill
       return;
     }
   }
-  bool splitFillAndStroke = !degenerate && fs.fill != nullptr && fs.stroke != nullptr &&
-                            fs.stroke->align != StrokeAlign::Center;
-  if (splitFillAndStroke) {
-    FillStrokeInfo fillOnly = {};
-    fillOnly.fill = fs.fill;
-    writeEllipseElement(out, x + rx, y + ry, rx, ry, x, y, w, h, m, fillOnly, alpha);
-    float strokeX = x;
-    float strokeY = y;
-    float strokeWidth = w;
-    float strokeHeight = h;
-    ApplyStrokeBoxInset(fs.stroke, strokeX, strokeY, strokeWidth, strokeHeight);
-    FillStrokeInfo strokeOnly = {};
-    strokeOnly.stroke = fs.stroke;
-    writeEllipseElement(out, strokeX + strokeWidth / 2.0f, strokeY + strokeHeight / 2.0f,
-                        strokeWidth / 2.0f, strokeHeight / 2.0f, strokeX, strokeY, strokeWidth,
-                        strokeHeight, m, strokeOnly, alpha);
-    return;
-  }
-
-  if (!degenerate) {
-    ApplyStrokeBoxInset(fs.stroke, x, y, w, h);
-    rx = w / 2.0f;
-    ry = h / 2.0f;
+  if (!degenerate && fs.stroke != nullptr && fs.stroke->align != StrokeAlign::Center) {
+    // Shrinking the radii is only exact for circles, so an ellipse swaps to a path and uses the
+    // same doubled-stroke clip/mask as any other path.
+    tgfx::Path oval = {};
+    oval.addOval(ToTGFX(Rect::MakeXYWH(x, y, w, h)));
+    float scaleX = std::sqrt(m.a * m.a + m.b * m.b);
+    float scaleY = std::sqrt(m.c * m.c + m.d * m.d);
+    float scale = std::max({scaleX, scaleY, 1e-6f});
+    std::string ovalData;
+    if (TGFXPathToSVGString(oval, &ovalData, 200000, 0.25f / scale) && !ovalData.empty()) {
+      if (fs.fill != nullptr) {
+        FillStrokeInfo fillOnly = {};
+        fillOnly.fill = fs.fill;
+        writeEllipseElement(out, x + rx, y + ry, rx, ry, x, y, w, h, m, fillOnly, alpha);
+      }
+      bool inside = fs.stroke->align == StrokeAlign::Inside;
+      Rect ovalBounds = Rect::MakeXYWH(x, y, w, h);
+      std::string clipId =
+          inside ? writeStrokeAlignmentDefs(ovalData, {}, fs.stroke, true) : std::string();
+      std::string maskId =
+          inside ? std::string() : writeStrokeAlignmentDefs(ovalData, ovalBounds, fs.stroke, false);
+      Stroke doubled = *fs.stroke;
+      doubled.width *= 2.0f;
+      FillStrokeInfo strokeOnly = {};
+      strokeOnly.stroke = &doubled;
+      out.openElement("path");
+      auto transform = MatrixToSVGTransform(m);
+      if (!transform.empty()) {
+        out.addAttribute("transform", transform);
+      }
+      if (!clipId.empty()) {
+        out.addAttribute("clip-path", "url(#" + clipId + ")");
+      }
+      if (!maskId.empty()) {
+        out.addAttribute("mask", "url(#" + maskId + ")");
+      }
+      out.addAttribute("d", ovalData);
+      applyPainters(out, strokeOnly, ovalBounds, alpha);
+      finishShapeElement(out, strokeOnly, alpha);
+      return;
+    }
+    addWarning("Ellipse '" + ellipse->id +
+                   "' stroke alignment cannot be converted to a path; using an inset ellipse.",
+               "stroke-align-approximated", SVGDiagnosticAction::Approximated);
   }
   writeEllipseElement(out, x + rx, y + ry, rx, ry, x, y, w, h, m, fs, alpha);
 }
@@ -3340,41 +3408,12 @@ void SVGWriter::writePath(SVGBuilder& out, const Path* path, const FillStrokeInf
     // SVG has no stroke-alignment property. Double the stroke and clip it to the fill region so
     // only the inner half survives.
     adjustedStroke->width *= 2.0f;
-    clipId = generateId("strokeClip");
-    _defs->openElement("clipPath");
-    _defs->addAttribute("id", clipId);
-    _defs->closeElementStart();
-    _defs->openElement("path");
-    _defs->addAttribute("d", originalPathData);
-    _defs->closeElementSelfClosing();
-    _defs->closeElement();
+    clipId = writeStrokeAlignmentDefs(originalPathData, {}, fs.stroke, true);
   }
   if (maskOutside) {
     // The outside half is the doubled stroke minus the fill region.
     adjustedStroke->width *= 2.0f;
-    auto bounds = emitted.getBounds();
-    float pad = std::max(fs.stroke->width, 1.0f) * 2.0f;
-    maskId = generateId("strokeMask");
-    _defs->openElement("mask");
-    _defs->addAttribute("id", maskId);
-    _defs->addAttribute("maskUnits", "userSpaceOnUse");
-    _defs->addRequiredAttribute("x", bounds.x - pad);
-    _defs->addRequiredAttribute("y", bounds.y - pad);
-    _defs->addRequiredAttribute("width", bounds.width + pad * 2.0f);
-    _defs->addRequiredAttribute("height", bounds.height + pad * 2.0f);
-    _defs->closeElementStart();
-    _defs->openElement("rect");
-    _defs->addRequiredAttribute("x", bounds.x - pad);
-    _defs->addRequiredAttribute("y", bounds.y - pad);
-    _defs->addRequiredAttribute("width", bounds.width + pad * 2.0f);
-    _defs->addRequiredAttribute("height", bounds.height + pad * 2.0f);
-    _defs->addAttribute("fill", "#FFFFFF");
-    _defs->closeElementSelfClosing();
-    _defs->openElement("path");
-    _defs->addAttribute("d", originalPathData);
-    _defs->addAttribute("fill", "#000000");
-    _defs->closeElementSelfClosing();
-    _defs->closeElement();
+    maskId = writeStrokeAlignmentDefs(originalPathData, emitted.getBounds(), fs.stroke, false);
   }
   if (adaptiveDash) {
     // SVG has no adaptive dash: bake the effect into the centerline and stroke it without a
@@ -5209,7 +5248,11 @@ void SVGWriter::emitGeometryWithFs(SVGBuilder& out, const AccumulatedGeometry& e
             break;
           }
         }
-        if (font != nullptr) {
+        // A non-centered alignment needs the glyph outlines: SVG has no stroke-alignment and the
+        // doubled stroke must be clipped/masked against the actual glyph geometry.
+        bool alignedStroke =
+            localFs.stroke != nullptr && localFs.stroke->align != StrokeAlign::Center;
+        if (font != nullptr && !alignedStroke) {
           auto it = _context->woff2Fonts.find(font);
           if (it != _context->woff2Fonts.end()) {
             emitted = writeTextAsFont(out, text, localFs, entry.transform, alpha, it->second);
@@ -5219,6 +5262,13 @@ void SVGWriter::emitGeometryWithFs(SVGBuilder& out, const AccumulatedGeometry& e
           writeTextAsPath(out, text, localFs, entry.transform, alpha);
         }
       } else if (!emitted) {
+        if (localFs.stroke != nullptr && localFs.stroke->align != StrokeAlign::Center) {
+          addWarning("Text '" + (text->id.empty() ? std::string("(unnamed)") : text->id) +
+                         "' has no pre-shaped outlines; <text> cannot express stroke alignment, "
+                         "so the stroke is centered.",
+                     "glyph-stroke-align", SVGDiagnosticAction::Approximated);
+          _rejected = _rejected || _rejectUnsupported;
+        }
         writeText(out, text, localFs, entry.transform, alpha);
       }
       if (wrapPosition) {

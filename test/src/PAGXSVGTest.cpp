@@ -9040,6 +9040,120 @@ PAGX_TEST(PAGXSVGTest, SVGExport_RepeaterOuterGradientFitsEachCopy) {
   EXPECT_TRUE(hasFit(30.0f, 18.0f, 45.0f, 21.0f)) << svg;
 }
 
+// T04: every align x cap x join combination keeps the authored stroke style. Rectangles express
+// inside/outside alignment with the equivalent inset box, while paths, ellipses and glyph
+// geometry use the doubled stroke plus clip/mask.
+PAGX_TEST(PAGXSVGTest, SVGExport_StrokeAlignCapJoinMatrix) {
+  const pagx::StrokeAlign aligns[] = {pagx::StrokeAlign::Center, pagx::StrokeAlign::Inside,
+                                      pagx::StrokeAlign::Outside};
+  const pagx::LineCap caps[] = {pagx::LineCap::Butt, pagx::LineCap::Round, pagx::LineCap::Square};
+  const pagx::LineJoin joins[] = {pagx::LineJoin::Miter, pagx::LineJoin::Round,
+                                  pagx::LineJoin::Bevel};
+  const char* capNames[] = {"", "round", "square"};
+  const char* joinNames[] = {"", "round", "bevel"};
+  constexpr int KindCount = 7;
+  for (int kind = 0; kind < KindCount; ++kind) {
+    for (int ai = 0; ai < 3; ++ai) {
+      for (int ci = 0; ci < 3; ++ci) {
+        for (int ji = 0; ji < 3; ++ji) {
+          auto doc = pagx::PAGXDocument::Make(100, 100);
+          auto* layer = doc->makeNode<pagx::Layer>("layer");
+          bool boxKind = kind < 2;
+          if (boxKind) {
+            auto* rect = doc->makeNode<pagx::Rectangle>("rect");
+            rect->position = {60, 60};
+            rect->size = {40, 40};
+            rect->roundness = kind == 1 ? 8.0f : 0.0f;
+            rect->updateSize(nullptr);
+            layer->contents.push_back(rect);
+          } else if (kind == 2 || kind == 3) {
+            auto* path = doc->makeNode<pagx::Path>("path");
+            path->data = doc->makeNode<pagx::PathData>();
+            *path->data = pagx::PathDataFromSVGString(
+                kind == 2 ? "M20 20L80 20L80 60" : "M20 20H80V80H20Z M40 40H60V60H40Z");
+            path->updateSize(nullptr);
+            layer->contents.push_back(path);
+          } else if (kind == 4 || kind == 5) {
+            auto* ellipse = doc->makeNode<pagx::Ellipse>("ellipse");
+            ellipse->position = {50, 50};
+            ellipse->size = kind == 4 ? pagx::Size{60, 30} : pagx::Size{40, 40};
+            ellipse->updateSize(nullptr);
+            layer->contents.push_back(ellipse);
+          } else {
+            auto* font = MakeSquareGlyphFont(doc.get());
+            layer->contents.push_back(MakeSquareGlyphText(doc.get(), font, {20, 40}));
+          }
+          auto* grad = doc->makeNode<pagx::LinearGradient>("grad");
+          grad->startPoint = {0, 0};
+          grad->endPoint = {1, 1};
+          auto* s1 = doc->makeNode<pagx::ColorStop>();
+          s1->offset = 0.0f;
+          s1->color = {1, 0, 0, 1};
+          auto* s2 = doc->makeNode<pagx::ColorStop>();
+          s2->offset = 1.0f;
+          s2->color = {0, 0, 1, 1};
+          grad->colorStops = {s1, s2};
+          auto* fill = doc->makeNode<pagx::Fill>("fill");
+          fill->color = grad;
+          auto* stroke = doc->makeNode<pagx::Stroke>("stroke");
+          stroke->width = 4;
+          stroke->align = aligns[ai];
+          stroke->cap = caps[ci];
+          stroke->join = joins[ji];
+          auto* solid = doc->makeNode<pagx::SolidColor>();
+          solid->color = {0, 0, 0, 1};
+          stroke->color = solid;
+          layer->contents.push_back(fill);
+          layer->contents.push_back(stroke);
+          doc->layers.push_back(layer);
+
+          auto svg = pagx::SVGExporter::ToSVG(*doc);
+          ASSERT_FALSE(svg.empty());
+          auto context = "kind=" + std::to_string(kind) + " align=" + std::to_string(ai) +
+                         " cap=" + std::to_string(ci) + " join=" + std::to_string(ji);
+          // The prepared route spells out butt/miter, the authored route relies on the SVG
+          // defaults; either way the effective value must match the authored one.
+          if (capNames[ci][0] == '\0') {
+            EXPECT_EQ(svg.find("stroke-linecap=\"round\""), std::string::npos) << context;
+            EXPECT_EQ(svg.find("stroke-linecap=\"square\""), std::string::npos) << context;
+          } else {
+            EXPECT_NE(svg.find(std::string("stroke-linecap=\"") + capNames[ci] + "\""),
+                      std::string::npos)
+                << context;
+          }
+          if (joinNames[ji][0] == '\0') {
+            EXPECT_EQ(svg.find("stroke-linejoin=\"round\""), std::string::npos) << context;
+            EXPECT_EQ(svg.find("stroke-linejoin=\"bevel\""), std::string::npos) << context;
+          } else {
+            EXPECT_NE(svg.find(std::string("stroke-linejoin=\"") + joinNames[ji] + "\""),
+                      std::string::npos)
+                << context;
+          }
+          bool aligned = aligns[ai] != pagx::StrokeAlign::Center;
+          if (!aligned || boxKind) {
+            EXPECT_NE(svg.find("stroke-width=\"4\""), std::string::npos) << context;
+            EXPECT_EQ(svg.find("clip-path="), std::string::npos) << context;
+            EXPECT_EQ(svg.find("mask=\""), std::string::npos) << context;
+            if (kind == 0 && aligned) {
+              auto inset = aligns[ai] == pagx::StrokeAlign::Inside
+                               ? "x=\"42\" y=\"42\" width=\"36\" height=\"36\""
+                               : "x=\"38\" y=\"38\" width=\"44\" height=\"44\"";
+              EXPECT_NE(svg.find(inset), std::string::npos) << context << "\n" << svg;
+            }
+          } else {
+            EXPECT_NE(svg.find("stroke-width=\"8\""), std::string::npos) << context;
+            if (aligns[ai] == pagx::StrokeAlign::Inside) {
+              EXPECT_NE(svg.find("clip-path="), std::string::npos) << context;
+            } else {
+              EXPECT_NE(svg.find("mask=\""), std::string::npos) << context;
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 PAGX_TEST(PAGXSVGTest, SVGExport_RejectsCyclesBeforeLayout) {
   auto doc = MakeRectDocument();
   auto* layer = doc->layers.front();
