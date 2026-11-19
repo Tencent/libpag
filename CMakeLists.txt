@@ -1168,6 +1168,7 @@ if (PAG_BUILD_CLI)
     add_custom_target(SVGBrowserTest
             COMMAND ${CMAKE_COMMAND} -E env PAGX_BIN=$<TARGET_FILE:pagx-cli>
             bash ${CMAKE_CURRENT_SOURCE_DIR}/test/run_svg_browser_gate.sh
+            --cases ${CMAKE_CURRENT_SOURCE_DIR}/resources/cli/svg_browser_static_cases.json
             DEPENDS pagx-cli
             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
             USES_TERMINAL

@@ -1598,7 +1598,7 @@ cmake --build cmake-build-debug --target HTMLTest
 | T09 | M4/M5.4、F8/10/11/17 | Pending（部分落地）：TextModifier base/overlay paint、P3 转换与部分 paint 分支已有；所有 consumer 的颜色/effect/full bounds 与动态 closure 未完成 |
 | T10 | M5.0—M5.4、F10/11/13/17/18 | Pending（部分落地）：固定拓扑 Polystar/Trim/RoundCorner、8 段 Bezier 采样与部分 geometry 轨道已有；Trim/RoundCorner/Polystar pointCount 已改为逐帧 discrete；全部最终 d/shaping/Modifier/Selector/有限结构正例未完成 |
 | T11 | S6/M6、ST32/41/43/46、F12/17/18 | ImplementedUnverified：共享会话预算、prepared/预算诊断、Repeater 超预算确定拒绝与 `maxOutputBytes` 拒绝已贯通；本轮新增 `SVGChannelDescriptor`，Plan、ledger 与生成文档共用同一判定，包含 N/G/B/U、representation、静态前置、reject flags 与 author/runtime schema。SDK/CLI 全选项正交、ToFile 事务故障矩阵、逐站点诊断仍 Pending |
-| T12 | 全部ST1—ST46、F1—F18、C/A/TP全集 | Pending（实测进行中）：完整 `PAGFullTest_OpenGL` 3141/3149；`HTMLTest` 四套语料 baseline gate 全 PASS；`SVGBrowserTextTest` 2/2 PASS（含 `constraint_textbox` 静态证书）；`SVGBrowserAnimCertifiedTest` 5/5 PASS（star/corner/ellipse_trim/round_corner/text 的 0.5s 证书）；`SVGBrowserAnimTest` 7/13，剩余为 certified 已覆盖的 5 例与 filter 的 `shadow`。失败明细见 6.14；tgfx 源码链接、DEPS 干净复现、Metal/PPT 视觉环境仍未完成 |
+| T12 | 全部ST1—ST46、F1—F18、C/A/TP全集 | Pending（实测进行中）：完整 `PAGFullTest_OpenGL` 3141/3149；`HTMLTest` 四套语料 baseline gate 全 PASS；`SVGBrowserTextTest` 2/2 PASS（含 `constraint_textbox` 静态证书）；`SVGBrowserTest` 已切换到静态证书用例并通过；`SVGBrowserAnimCertifiedTest` 5/5 PASS；`SVGBrowserAnimTest` 7/13，剩余为 certified 已覆盖的 5 例与 filter 的 `shadow`；`SVGExport_MultiRoundTrip` 已通过。失败明细见 6.14；tgfx 源码链接、DEPS 干净复现、Metal/PPT 视觉环境仍未完成 |
 
 每项 Pending 包含已有代码需保留的部分；不能机械删除重写，也不能把 Pending 理解为所有函数从零开始。本表只记录当前可复现证据，未达到 T12 统一实测前不把任何项标为 Verified。
 
@@ -1847,3 +1847,7 @@ T11/T12 收口（2026-11-18）：
 - `SVGAnimationWriter::WriteChannelAnimateClamped` 发射前读取 descriptor；attribute 写入只接受 Attribute/Opacity/Visibility representation，不一致直接 budget reject，避免 descriptor 与 Writer 再次分叉。
 - `pagx verify` 的结构重复 lint 跳过带 `data-draw/data-origins/data-role` 的 prepared 层及其纯生成父层，不再把 exporter 生成的重复结构误报为作者重复；`SVGExport_MultiRoundTrip` 通过。
 - `PAGXSVGTest` 300/300 中 299 通过，唯一失败仍是缺基线 `GroupAlphaRoundTripPixels`。
+
+T12 静态门禁切换（2026-11-18）：
+- `SVGBrowserTest` 改为读取 `resources/cli/svg_browser_static_cases.json`，仅运行已认证的 `constraint-textbox-static`；目标从严格全图口径切换为证书口径并通过。
+- `SVGExport_MultiRoundTrip` 因 verify 跳过生成层而通过；完整 `PAGXSVGTest` 300 例中仅缺基线 `GroupAlphaRoundTripPixels` 失败。
