@@ -24,6 +24,7 @@
 #include <vector>
 #include "pagx/nodes/AnimationTimeline.h"
 #include "pagx/svg/SVGAnimationPlan.h"
+#include "pagx/svg/SVGTrackCompiler.h"
 #include "pagx/types/Matrix.h"
 
 namespace pagx {
@@ -79,18 +80,43 @@ class SVGAnimationWriter {
  public:
   explicit SVGAnimationWriter(const SVGAnimationPlan* plan,
                               std::vector<std::string>* warnings = nullptr,
-                              PAGXDocument* document = nullptr, size_t maxSamplesPerTrack = 4096);
+                              size_t maxSamplesPerTrack = 4096);
+
+  using NumericSerializer = bool (*)(const std::vector<double>& values, std::string* result,
+                                     void* context);
+  using NumericParser = bool (*)(const std::string& value, std::vector<double>* result,
+                                 void* context);
+
+  /** Emits a validated typed track outside its already closed target leaf. */
+  bool WriteCompiledTrack(XMLBuilder& out, const SVGCompiledTrack& track, const char* attributeName,
+                          const std::string& targetId, const char* transformType = nullptr,
+                          bool replace = true);
+
+  /** Serializes a proved numeric track using its actual output topology and target identity. */
+  bool WriteCompiledNumericTrack(XMLBuilder& out, const SVGCompiledNumericTrack& track,
+                                 const char* attributeName, const std::string& targetId,
+                                 NumericSerializer serialize, NumericParser parse, void* context,
+                                 const char* transformType = nullptr, bool replace = true);
 
   const SVGAnimationPlan* plan() const {
     return _plan;
   }
 
-  /**
-   * Pushes the timeline drivers of one Composition instance. Bindings emitted while the instance
-   * is active use the instance's offset and pause state instead of the document-wide fallback.
-   * Same-id drivers aggregate: any paused driver pauses every track of that id in this instance.
-   */
-  void BeginInstance(const Layer* instance);
+  /** Configures the shared output and continuous proof budgets before emitting tracks. */
+  void ConfigureBudget(std::shared_ptr<SVGExportBudget> shared, double tolerance);
+
+  /** Reports a mandatory track compilation failure so the exporter can fail atomically. */
+  bool failed() const {
+    return _budget.failed || (_budget.shared != nullptr && _budget.shared->failed());
+  }
+
+  const std::string& failureReason() const {
+    return _budget.shared != nullptr && _budget.shared->failed() ? _budget.shared->failureReason()
+                                                                 : _budget.failureReason;
+  }
+
+  /** Selects one actual session scope without recreating or coalescing its ordered drivers. */
+  void BeginInstance(const std::string& instancePath);
 
   /**
    * Pops the most recently pushed instance.
@@ -325,13 +351,10 @@ class SVGAnimationWriter {
    */
   bool WriteSampledDataAnimates(XMLBuilder& out, const SVGSampledDataTrack& track);
 
-  /**
-   * Emits the opacity animation for a geometry element that sits under animated Group alpha
-   * channels. The group alpha is already folded into `baseAlpha`, so the emitted values are the
-   * animated ratio applied on top of it.
-   */
+  /** Emits the complete Group alpha product with an explicitly ungrouped constant multiplier. */
   bool WriteElementOpacityAnimates(XMLBuilder& out, const SVGGroupTransformStep* steps,
-                                   size_t count, float baseAlpha, const char* attributeName);
+                                   size_t count, float nonGroupAlphaMultiplier,
+                                   const char* attributeName);
 
   /**
    * Returns true when any Group on the path drives an alpha channel.
@@ -401,21 +424,17 @@ class SVGAnimationWriter {
   float MaxChannelMagnitude(const Node* node, const char* channelName, float fallback) const;
 
  private:
-  struct AnimationOverlay {
-    std::unordered_map<const Node*, std::vector<SVGAnimationBinding>> bindings = {};
-    std::deque<AnimationTimeline> timelines = {};
-  };
-
   const SVGAnimationPlan* _plan = nullptr;
-  std::vector<AnimationOverlay> _overlays = {};
+  std::vector<std::string> _instancePaths = {};
   std::vector<std::string>* _warnings = nullptr;
-  // Used to allocate transient Polystar snapshots while sampling dynamic geometry. The document
-  // owns them until the exporter's ModifierResolver cleans up its generated nodes.
-  PAGXDocument* _document = nullptr;
-
   size_t _maxSamplesPerTrack = 4096;
+  SVGTrackBudget _budget = {};
 
   size_t MaxSamplesForTrack() const;
+
+  bool WriteLayerComponentTransformAnimates(XMLBuilder& out, const Layer* layer);
+
+  bool WriteLayerMatrixTransformAnimates(XMLBuilder& out, const Layer* layer);
 
   bool WriteVisibilityAnimate(XMLBuilder& out, const Node* target);
 
