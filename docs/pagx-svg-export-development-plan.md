@@ -1898,3 +1898,4 @@ T10 动画椭圆描边对齐（2026-11-19）：
 - 动画椭圆不再被转成无法承载 `cx/cy/rx/ry` 的静态 `<path>`：非中心对齐时保留 `<ellipse>/<circle>` 宿主，几何轨道写在宿主上，并把同一组属性轨道复制到 `clipPath`（Inside）或 `mask`（Outside）子元素。
 - `SVGAnimationWriter::EllipseAnimationBounds` 用 position/size 通道的关键帧极值求蒙版覆盖范围，避免动画尺寸越出静态 bounds 后被蒙版裁掉。
 - 新增 `SVGExport_AnimEllipseInsideStrokeKeepsGeometryHost`：Inside/Outside 各断言两个椭圆宿主、两条 `rx` 轨道与 clip/mask；`PAGXSVGTest`/`PAGXSVGAnimationTest`/`PAGXPreparedSVGTest`/`PAGXUtilsTest` 合计 639/640（唯一失败为缺基线）。
+- 新增 `SVGExport_AnimMergedTrimChainKeepsEveryBinding`：Merge 结果同时受 shape 通道与 TrimPath 驱动时只产生一条 `calcMode="discrete"` 的 d 轨道，锚点/裁剪随每帧重烘焙。

@@ -5862,6 +5862,61 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimPolystarRotationEmitsDataTrack) {
   EXPECT_NE(firstValue, secondValue);
 }
 
+// T10: a merged path driven by a shape channel and an animated TrimPath still emits one d track
+// that carries the modifier chain; the topology changes force discrete sampling.
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimMergedTrimChainKeepsEveryBinding) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  auto* first = doc->makeNode<pagx::Rectangle>("first");
+  first->position = {60, 100};
+  first->size = {40, 40};
+  auto* second = doc->makeNode<pagx::Rectangle>("second");
+  second->position = {140, 100};
+  second->size = {40, 40};
+  auto* merge = doc->makeNode<pagx::MergePath>("merge");
+  merge->mode = pagx::MergePathMode::Union;
+  auto* trim = doc->makeNode<pagx::TrimPath>("trim");
+  trim->start = 0.0f;
+  trim->end = 0.5f;
+  auto* stroke = doc->makeNode<pagx::Stroke>("stroke");
+  auto* solid = doc->makeNode<pagx::SolidColor>("color");
+  solid->color = {0, 0, 0, 1};
+  stroke->color = solid;
+  stroke->width = 3;
+  layer->contents = {first, second, merge, trim, stroke};
+  doc->layers.push_back(layer);
+
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* firstObject = MakeAnimationObject(doc.get(), animation, "first");
+  auto* firstChannel = MakeChannel<float>(doc.get(), firstObject, "size.width");
+  firstChannel->keyframes.push_back({0, 40.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  firstChannel->keyframes.push_back({60, 60.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  auto* trimObject = MakeAnimationObject(doc.get(), animation, "trim");
+  auto* trimChannel = MakeChannel<float>(doc.get(), trimObject, "end");
+  trimChannel->keyframes.push_back({0, 1.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  trimChannel->keyframes.push_back({60, 0.5f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachTimeline(layer, "anim");
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty());
+  size_t tracks = 0;
+  size_t offset = 0;
+  while ((offset = svg.find("attributeName=\"d\"", offset)) != std::string::npos) {
+    ++tracks;
+    ++offset;
+  }
+  EXPECT_EQ(tracks, 1u) << svg;
+  EXPECT_NE(svg.find("calcMode=\"discrete\""), std::string::npos) << svg;
+  auto marker = svg.find("attributeName=\"d\"");
+  auto valuesStart = svg.find("values=\"", marker);
+  ASSERT_NE(valuesStart, std::string::npos) << svg;
+  valuesStart += 8;
+  auto valuesEnd = svg.find('"', valuesStart);
+  ASSERT_NE(valuesEnd, std::string::npos) << svg;
+  auto values = svg.substr(valuesStart, valuesEnd - valuesStart);
+  EXPECT_NE(values.find(';'), values.rfind(';')) << values;
+}
+
 // T10: an animated Polystar must pass through its TrimPath chain. The standalone polystar track
 // would emit closed outlines and silently drop the trim.
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimPolystarRotationWithTrimBakesChain) {
