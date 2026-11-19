@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <limits>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -31,108 +32,109 @@ namespace pagx {
 class Animation;
 class AnimationTimeline;
 class PAGXDocument;
+struct RuntimeBinding;
+struct LayerBuildResult;
 
-/**
- * Binds one animated Channel to the PAGX node it drives together with the Animation (duration,
- * frame rate, loop mode) and the AnimationTimeline (start offset, initial playing state) that
- * supply the SMIL timing. The timeline pointer may be null when the animation is reached through a
- * Composition rather than a Layer timeline.
- */
+/** One actual animation actor, scoped to a concrete root or Composition slot binding. */
+struct SVGAnimationDriver {
+  Animation* animation = nullptr;
+  const AnimationTimeline* timeline = nullptr;
+  PAGXDocument* contextDoc = nullptr;
+  RuntimeBinding* runtimeBinding = nullptr;
+  const LayerBuildResult* actors = nullptr;
+  std::string instancePath = {};
+  size_t driverOrdinal = 0;
+  int64_t offsetUs = 0;
+  bool playing = true;
+};
+
+/** One channel write in actual actor and object order; duplicate channel names remain ordered. */
 struct SVGAnimationBinding {
   const Channel* channel = nullptr;
   const Animation* animation = nullptr;
   const AnimationTimeline* timeline = nullptr;
+  const PAGXDocument* contextDoc = nullptr;
+  std::string instancePath = {};
+  size_t driverOrdinal = 0;
+  size_t writeOrdinal = 0;
+  size_t targetLayerCopy = std::numeric_limits<size_t>::max();
+  int64_t offsetUs = 0;
+  bool playing = true;
 };
 
-/**
- * SVGAnimationPlan is the pre-pass result consumed by SVGExporter. It answers two questions the
- * streaming SVG writer cannot answer on its own: which channels drive a given PAGX node, and
- * whether a node needs an SMIL host element at all.
- *
- * The plan only carries bindings for channels SVG can express as native SMIL: Layer alpha /
- * visible, the Layer and Group transform channels, and the Fill / Stroke paint channels. Every
- * other animated channel is reported through the warnings sink so batch pipelines can detect
- * silent drops.
- */
+/** Resolves actual runtime actor scopes into ordered per-node animation dependencies. */
 class SVGAnimationPlan {
  public:
-  /**
-   * Resolves every active timeline in the document into per-node channel bindings. Returns a
-   * non-null plan even when the document has no animations; callers can test empty().
-   */
+  using NodeBindings = std::unordered_map<const Node*, std::vector<SVGAnimationBinding>>;
+
+  /** Selects declared root animation drivers without changing nested Composition timelines. */
+  static bool SelectRootDrivers(PAGXDocument* document, RuntimeBinding* binding,
+                                const SVGAnimationOptions& options,
+                                std::vector<std::string>* warnings,
+                                std::vector<SVGAnimationDriver>* drivers,
+                                std::vector<SVGDiagnostic>* diagnostics = nullptr);
+
+  /** Builds selected root bindings; Session supplies actual nested drivers to the vector overload. */
   static std::unique_ptr<SVGAnimationPlan> Build(PAGXDocument* document,
                                                  std::vector<std::string>* warnings,
-                                                 const SVGAnimationOptions& options = {});
+                                                 const SVGAnimationOptions& options = {},
+                                                 std::vector<SVGDiagnostic>* diagnostics = nullptr);
+
+  /** Validates and records only targets contained by each actual actor's runtime binding. */
+  static std::unique_ptr<SVGAnimationPlan> Build(const std::vector<SVGAnimationDriver>& drivers,
+                                                 std::vector<std::string>* warnings,
+                                                 const SVGAnimationOptions& options = {},
+                                                 std::vector<SVGDiagnostic>* diagnostics = nullptr);
 
   bool empty() const {
-    return _bindings.empty();
+    return _bindingCount == 0;
   }
 
-  /**
-   * Every binding in the plan, keyed by target node. Instance overlays use this to replace the
-   * timeline of each binding with the driver of the emitting composition instance.
-   */
-  const std::unordered_map<const Node*, std::vector<SVGAnimationBinding>>& AllBindings() const {
-    return _bindings;
+  /** Returns bindings in the root scope; nested copies are queried by their instance path. */
+  const NodeBindings& AllBindings() const;
+
+  /** Returns every scope without collapsing shared authored nodes or independent clocks. */
+  const std::unordered_map<std::string, NodeBindings>& InstanceBindings() const {
+    return _instanceBindings;
   }
 
   bool rejected() const {
     return _rejected;
   }
 
-  /**
-   * Number of animations that were dropped before producing a single track: non-positive duration
-   * or frame rate, or no channel the exporter can express. Used by the coverage tests to prove a
-   * document is not silently reported as animated when nothing was emitted.
-   */
   size_t SkippedAnimationCount() const {
     return _skippedAnimations;
   }
 
-  /**
-   * Returns every binding that targets `node`, or nullptr when the node is not animated.
-   */
+  /** Returns ordered writes for node in the root scope, or nullptr when none contribute. */
   const std::vector<SVGAnimationBinding>* BindingsFor(const Node* node) const;
 
-  /**
-   * Returns the binding for `channelName` on `node`, or nullptr. Later bindings for the same
-   * channel win, matching the runtime's last-writer-wins apply order.
-   */
+  /** Returns ordered writes for node in the specified concrete runtime scope. */
+  const std::vector<SVGAnimationBinding>* BindingsFor(const std::string& instancePath,
+                                                      const Node* node) const;
+
+  /** Returns the last write of a channel in the root scope, without deleting earlier writes. */
   const SVGAnimationBinding* Find(const Node* node, const char* channelName) const;
 
+  /** Returns the last write of a channel in the specified concrete runtime scope. */
+  const SVGAnimationBinding* Find(const std::string& instancePath, const Node* node,
+                                  const char* channelName) const;
+
   bool HasVisibilityAnimation(const Node* node) const;
-
-  /**
-   * True when any transform component of `node` (Layer or Group / TextBox) is animated.
-   */
   bool HasTransformAnimation(const Node* node) const;
-
-  /**
-   * True when `node` has an animated alpha channel.
-   */
   bool HasAlphaAnimation(const Node* node) const;
-
-  /**
-   * True when any channel of the Fill or Stroke painter is animated. Null painters are ignored.
-   */
   bool HasPainterAnimation(const Node* fill, const Node* stroke) const;
 
-  /**
-   * True when `node` is a Layer or Group / TextBox whose transform channels are animated.
-   */
+  /** Reports whether channelName contributes to the node type's affine transform. */
   static bool IsTransformChannel(NodeType nodeType, const std::string& channelName);
 
-  /**
-   * Type-level answer to "can the SVG writer express this channel as native SMIL". Instance-level
-   * restrictions (ColorStop host gradient kind, degenerate gradients, Path point indices) are
-   * applied separately by Build and by the writer.
-   */
+  /** Reports type-level output support; actual target scope and typed values are checked in Build. */
   static bool SupportsChannel(NodeType nodeType, const std::string& channelName);
 
  private:
   SVGAnimationPlan() = default;
 
-  std::unordered_map<const Node*, std::vector<SVGAnimationBinding>> _bindings = {};
+  std::unordered_map<std::string, NodeBindings> _instanceBindings = {};
   size_t _bindingCount = 0;
   size_t _skippedAnimations = 0;
   bool _rejected = false;

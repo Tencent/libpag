@@ -4901,6 +4901,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimationPolicyStrictRejectsUnsupportedChannel)
   ASSERT_FALSE(strictDiagnostics.empty());
   EXPECT_EQ(strictDiagnostics.front().reasonCode, "animation-rejected");
   EXPECT_EQ(strictDiagnostics.front().action, pagx::SVGDiagnosticAction::Rejected);
+  EXPECT_EQ(strictDiagnostics.front().channelOrOutput, "rotation");
+  EXPECT_EQ(strictDiagnostics.front().nodeId, "rect");
 
   pagx::SVGExportOptions bestEffort = {};
   bestEffort.animation.policy = pagx::SVGAnimationPolicy::BestEffort;

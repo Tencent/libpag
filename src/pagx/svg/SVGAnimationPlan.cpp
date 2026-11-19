@@ -42,6 +42,26 @@ void AddWarning(std::vector<std::string>* warnings, const SVGAnimationDriver& dr
   }
 }
 
+void AddPlanDiagnostic(std::vector<SVGDiagnostic>* diagnostics, const SVGAnimationDriver& driver,
+                       const char* code, const std::string& channel, const std::string& message,
+                       SVGDiagnosticAction action, const Node* target = nullptr) {
+  if (diagnostics == nullptr) {
+    return;
+  }
+  SVGDiagnostic diagnostic = {};
+  diagnostic.reasonCode = code;
+  diagnostic.instancePath = driver.instancePath;
+  diagnostic.nodeId = target != nullptr
+                          ? target->id
+                          : (driver.animation != nullptr ? driver.animation->id : std::string());
+  diagnostic.channelOrOutput = channel;
+  diagnostic.outputClass = action == SVGDiagnosticAction::Rejected ? "none" : "native";
+  diagnostic.stateSource = "animation-plan";
+  diagnostic.message = message;
+  diagnostic.action = action;
+  diagnostics->push_back(std::move(diagnostic));
+}
+
 const AnimationTimeline* FindRootTimeline(const std::vector<Layer*>& layers,
                                           const Animation* animation) {
   for (const auto* layer : layers) {
@@ -171,7 +191,8 @@ bool SVGAnimationPlan::SelectRootDrivers(PAGXDocument* document, RuntimeBinding*
 
 std::unique_ptr<SVGAnimationPlan> SVGAnimationPlan::Build(PAGXDocument* document,
                                                           std::vector<std::string>* warnings,
-                                                          const SVGAnimationOptions& options) {
+                                                          const SVGAnimationOptions& options,
+                                                          std::vector<SVGDiagnostic>* diagnostics) {
   if (document == nullptr) {
     return std::unique_ptr<SVGAnimationPlan>(new SVGAnimationPlan());
   }
@@ -186,31 +207,36 @@ std::unique_ptr<SVGAnimationPlan> SVGAnimationPlan::Build(PAGXDocument* document
   for (auto& driver : drivers) {
     driver.actors = &actors;
   }
-  auto plan = Build(drivers, warnings, options);
+  auto plan = Build(drivers, warnings, options, diagnostics);
   plan->_rejected = plan->_rejected || !valid;
   return plan;
 }
 
 std::unique_ptr<SVGAnimationPlan> SVGAnimationPlan::Build(
     const std::vector<SVGAnimationDriver>& drivers, std::vector<std::string>* warnings,
-    const SVGAnimationOptions& options) {
+    const SVGAnimationOptions& options, std::vector<SVGDiagnostic>* diagnostics) {
   auto plan = std::unique_ptr<SVGAnimationPlan>(new SVGAnimationPlan());
   bool strict = options.policy == SVGAnimationPolicy::Strict;
   for (const auto& driver : drivers) {
     auto* animation = driver.animation;
     if (animation == nullptr || driver.contextDoc == nullptr || driver.runtimeBinding == nullptr) {
       plan->_rejected = true;
-      AddWarning(warnings, driver,
-                 "animation actor is missing its definition, context or binding.");
+      auto message = std::string("animation actor is missing its definition, context or binding.");
+      AddWarning(warnings, driver, message);
+      AddPlanDiagnostic(diagnostics, driver, "animation-rejected", "animation", message,
+                        SVGDiagnosticAction::Rejected);
       continue;
     }
     int64_t durationUs = 0;
     if (!AnimationDurationUs(animation, &durationUs) || durationUs <= 0) {
       plan->_skippedAnimations++;
       plan->_rejected = plan->_rejected || strict;
-      AddWarning(
-          warnings, driver,
-          "animation '" + animation->id + "' has a non-positive duration or invalid timing.");
+      auto message =
+          "animation '" + animation->id + "' has a non-positive duration or invalid timing.";
+      AddWarning(warnings, driver, message);
+      AddPlanDiagnostic(diagnostics, driver, strict ? "animation-rejected" : "animation-frozen",
+                        "animation", message,
+                        strict ? SVGDiagnosticAction::Rejected : SVGDiagnosticAction::Frozen);
       continue;
     }
     for (const auto* object : animation->objects) {
@@ -224,16 +250,21 @@ std::unique_ptr<SVGAnimationPlan> SVGAnimationPlan::Build(
           // A typed payload that violates its own schema is invalid input, not an unsupported
           // output, so BestEffort does not rescue it.
           plan->_rejected = true;
-          AddWarning(
-              warnings, driver,
-              "channel '" + channel->name + "' on '" + object->target + "' is invalid: " + reason);
+          auto message =
+              "channel '" + channel->name + "' on '" + object->target + "' is invalid: " + reason;
+          AddWarning(warnings, driver, message);
+          AddPlanDiagnostic(diagnostics, driver, "animation-rejected", channel->name, message,
+                            SVGDiagnosticAction::Rejected, target);
         }
       }
       if (target == nullptr) {
         plan->_rejected = plan->_rejected || strict;
-        AddWarning(warnings, driver,
-                   "animation '" + animation->id + "' target '" + object->target +
-                       "' is missing from its context document.");
+        auto message = "animation '" + animation->id + "' target '" + object->target +
+                       "' is missing from its context document.";
+        AddWarning(warnings, driver, message);
+        AddPlanDiagnostic(diagnostics, driver, strict ? "animation-rejected" : "animation-frozen",
+                          object->target, message,
+                          strict ? SVGDiagnosticAction::Rejected : SVGDiagnosticAction::Frozen);
       }
     }
     auto targets = ResolveAnimationTargets(animation, driver.runtimeBinding, driver.contextDoc);
@@ -248,9 +279,13 @@ std::unique_ptr<SVGAnimationPlan> SVGAnimationPlan::Build(
         }
         if (!driver.runtimeBinding->hasWriter(target.first, channel->name)) {
           plan->_rejected = plan->_rejected || strict;
-          AddWarning(warnings, driver,
-                     "channel '" + channel->name + "' on '" + target.first->id +
-                         "' has no effective runtime writer for its output dependency.");
+          auto message = "channel '" + channel->name + "' on '" + target.first->id +
+                         "' has no effective runtime writer for its output dependency.";
+          AddWarning(warnings, driver, message);
+          AddPlanDiagnostic(diagnostics, driver, strict ? "animation-rejected" : "animation-frozen",
+                            channel->name, message,
+                            strict ? SVGDiagnosticAction::Rejected : SVGDiagnosticAction::Frozen,
+                            target.first);
           continue;
         }
         if (!SupportsChannel(target.first->nodeType(), channel->name)) {
@@ -266,8 +301,12 @@ std::unique_ptr<SVGAnimationPlan> SVGAnimationPlan::Build(
             }
             reason += ".";
           }
-          AddWarning(warnings, driver,
-                     "channel '" + channel->name + "' on '" + target.first->id + "'" + reason);
+          auto message = "channel '" + channel->name + "' on '" + target.first->id + "'" + reason;
+          AddWarning(warnings, driver, message);
+          AddPlanDiagnostic(diagnostics, driver, strict ? "animation-rejected" : "animation-frozen",
+                            channel->name, message,
+                            strict ? SVGDiagnosticAction::Rejected : SVGDiagnosticAction::Frozen,
+                            target.first);
           continue;
         }
         SVGAnimationBinding binding = {};
@@ -304,11 +343,15 @@ std::unique_ptr<SVGAnimationPlan> SVGAnimationPlan::Build(
         if (duplicate) {
           // Every write stays in the ordered plan so the runtime still applies them in order; only
           // the SMIL projection cannot represent the conflict.
-          AddWarning(
-              warnings, driver,
+          auto message =
               "channel '" + channel->name + "' on '" + target.first->id +
-                  (strict ? "' is written by multiple animations; Strict rejects the conflict."
-                          : "' is written by multiple animations; the last write wins."));
+              (strict ? "' is written by multiple animations; Strict rejects the conflict."
+                      : "' is written by multiple animations; the last write wins.");
+          AddWarning(warnings, driver, message);
+          AddPlanDiagnostic(diagnostics, driver, strict ? "animation-rejected" : "animation-frozen",
+                            channel->name, message,
+                            strict ? SVGDiagnosticAction::Rejected : SVGDiagnosticAction::Frozen,
+                            target.first);
           plan->_rejected = plan->_rejected || strict;
         }
         bindings.push_back(std::move(binding));

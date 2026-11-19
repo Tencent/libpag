@@ -1857,3 +1857,8 @@ T12 静态门禁切换（2026-11-18）：
 - `ModifierResolver_PostRepeaterModifiersKeepGeometryAndSources`：断言的 `Q` 改为 `Q` 或 `C`，corner effect 的曲线表示不再绑定单一 verb。
 - `ModifierResolver_AppendPreservesOverlappingContoursAndProvenance`：Append 允许显式闭合线（`L0 0Z`），改为断言两条闭合轮廓（M/Z 各 2）而非逐字节相等。
 - 剩余 3 个基线测试：`PAGXHtmlTest.HtmlScreenshotCompare`（group / modifier_trim_path / showcase_mandala / showcase_text_art）、`GroupAlphaRoundTripPixels`、`PAGXTest.SVGToPAGXAll`（svg_refStyle）。按项目规则不得自行接受截图基准，需用户执行 `/accept-baseline`。
+
+T11 逐站点诊断（2026-11-18）：
+- `SVGAnimationPlan::Build` 接受 `diagnostics`：missing actor、非正时长、无效 channel、缺失 target、无 runtime writer、无 SMIL 表示、重复写入均产生带 `instancePath/nodeId/channelOrOutput/action` 的 `SVGDiagnostic`；Strict 统一 `animation-rejected`，BestEffort 为 `animation-frozen`。
+- `SVGExportSession` 将 `options.diagnostics` 传入 Build；Strict unsupported 测试断言首条诊断的 `channelOrOutput=rotation`、`nodeId=rect`。
+- 验证：`PAGXSVGTest` 299/300（唯一失败为缺基线）。

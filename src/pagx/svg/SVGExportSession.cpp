@@ -290,7 +290,7 @@ bool SVGExportSession::initialize() {
     return false;
   }
   if (options.exportAnimation) {
-    plan = SVGAnimationPlan::Build(drivers, warnings, options.animation);
+    plan = SVGAnimationPlan::Build(drivers, warnings, options.animation, options.diagnostics);
     if (plan->rejected()) {
       return report("animation-rejected", "root", document,
                     "An actual animation actor has an unsupported or invalid output dependency.");
