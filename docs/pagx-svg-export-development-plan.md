@@ -1596,7 +1596,7 @@ cmake --build cmake-build-debug --target HTMLTest
 | T07 | M1/M2/M4.0、F1/2/3/4/13/14/16/17 | ImplementedUnverified：Default/Named/All 根选择按声明序、未选 SM 不全局拒绝、逐 Composition 实例 timeline offset/pause 覆盖、Layer channel priority 已落地并有回归；本轮修复 root timeline 误取 Composition slot 同 id timeline 的偏移污染。oracle/resource fanout/mix 仍 Pending |
 | T08 | M2/M3、F6/7/8/14/15/18 | ImplementedUnverified：actual driver 绑定、gate/紧凑 animate、可见性离散轨、Hold、Strict/BestEffort、masked channel 跳过与 `keyTimes` 精度已完成；`PAGXSVGTest` 的 T08 用例全绿，`PAGXSVGAnimationTest` 通过。连续误差证书、事件时钟、global sample budget、完整 StateMachine/effect 操作链 Pending |
 | T09 | M4/M5.4、F8/10/11/17 | Pending（部分落地）：TextModifier base/overlay paint、P3 转换与部分 paint 分支已有；所有 consumer 的颜色/effect/full bounds 与动态 closure 未完成 |
-| T10 | M5.0—M5.4、F10/11/13/17/18 | Pending（部分落地）：固定拓扑 Polystar/Trim/RoundCorner、8 段 Bezier 采样与部分 geometry 轨道已有；Trim/RoundCorner/Polystar pointCount 已改为逐帧 discrete；全部最终 d/shaping/Modifier/Selector/有限结构正例未完成 |
+| T10 | M5.0—M5.4、F10/11/13/17/18 | Pending（部分落地）：固定拓扑 Polystar/Trim/RoundCorner、8 段 Bezier 采样与部分 geometry 轨道已有；Trim/RoundCorner/Polystar pointCount 已改为逐帧 discrete；本轮 Merge 后的单条 d 轨道可由多个 authored source 共同驱动，Polystar 的几何通道改为穿过 Trim/RoundCorner 链重烘焙。Selector/TextModifier 动态几何、Repeater copies 结构轨道与完整最终 d/shaping 正例未完成 |
 | T11 | S6/M6、ST32/41/43/46、F12/17/18 | ImplementedUnverified：共享会话预算、prepared/预算诊断、Repeater 超预算确定拒绝与 `maxOutputBytes` 拒绝已贯通；本轮新增 `SVGChannelDescriptor`，Plan、ledger 与生成文档共用同一判定，包含 N/G/B/U、representation、静态前置、reject flags 与 author/runtime schema。SDK/CLI 全选项正交、ToFile 事务故障矩阵、逐站点诊断仍 Pending |
 | T12 | 全部ST1—ST46、F1—F18、C/A/TP全集 | Pending（实测进行中）：完整 `PAGFullTest_OpenGL` 3151/3154；`HTMLTest` 四套语料 baseline gate 全 PASS；`SVGBrowserTextTest` 2/2 PASS（含 `constraint_textbox` 静态证书）；`SVGBrowserTest` 已切换到静态证书用例并通过；`SVGBrowserAnimCertifiedTest` 5/5 PASS；`SVGBrowserAnimTest` 7/13，剩余为 certified 已覆盖的 5 例与 filter 的 `shadow`；`SVGExport_MultiRoundTrip` 已通过；`Contents` 两例与 ModifierResolver 两例已迁移。仅剩 3 个基线测试（4 个 HTML key、GroupAlpha、svg_refStyle）需要 `/accept-baseline`；tgfx 源码链接、DEPS 干净复现、Metal/PPT 视觉环境仍未完成 |
 
@@ -1887,3 +1887,9 @@ T04 stroke matrix（2026-11-19）：
 - `<text>` 无法表达描边对齐：预整形 GlyphRun 在非中心对齐时强制走轮廓输出；没有轮廓的布局文本保留居中外描边并报 `glyph-stroke-align`，VectorOnly 下拒绝。
 - 新增 `SVGExport_StrokeAlignCapJoinMatrix`：rect/圆角 rect/开路径/带孔路径/椭圆/圆形/glyph 共 7 类几何 × 27 种 align×cap×join，校验 cap/join 有效值、矩形 inset 等价几何、其余几何的倍宽 + clip/mask。
 - 动画的 rect/ellipse 几何通道仍以 inset 采样表达对齐（SMIL `x/y/width/height`、`rx/ry`），留待 T10 的动态 `d` 轨道统一。
+
+T10 动态 d 轨道（2026-11-19）：
+- `ModifierResolver::resolveWithOverrides` 支持每帧传入多个 shape override；`ShapeGeometryOverride` 新增 Path point 数组与 Polystar 字段快照，resolver 不再临时改写 `PathData` 或 Polystar 节点的 authored 字段。
+- `BuildBakedShapeDataTrack` 改为按 `sourcesOf(baked)` 收集全部 authored 来源：Merge 后的单条路径可由多个 source 同时驱动，逐帧结果按来源集合匹配；Polystar 的 rotation/outerRadius/innerRadius/roundness/pointCount 也走同一条重烘焙链。
+- `writePath` 在 scope 含 TrimPath/RoundCorner 时不再选用独立 Polystar 轨道，避免未裁剪的 d 绕过 modifier 链；pointCount 变化仍按逐帧离散采样。
+- 新增 `SVGExport_AnimMergedShapesShareOneDataTrack`（Union 两矩形分别动 x/y，单条 d 轨道的首末 bounds 同时反映两者）与 `SVGExport_AnimPolystarRotationWithTrimBakesChain`（裁剪后为开放轮廓，不再带闭合 Z）。

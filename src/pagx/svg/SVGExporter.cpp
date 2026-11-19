@@ -847,7 +847,16 @@ class SVGWriter {
                          _animWriter.HasBakedShapeAnimates(element);
       if (!kept && reemittable) {
         for (auto* candidate : resolved) {
+          if (candidate == nullptr || candidate->nodeType() != NodeType::Path) {
+            continue;
+          }
           if (_resolver.sourceOf(candidate) == element) {
+            kept = true;
+            break;
+          }
+          auto merged = _resolver.sourcesOf(candidate);
+          if (merged.size() > 1 &&
+              std::find(merged.begin(), merged.end(), element) != merged.end()) {
             kept = true;
             break;
           }
@@ -3441,17 +3450,46 @@ void SVGWriter::writePath(SVGBuilder& out, const Path* path, const FillStrokeInf
   _pendingBakedTrack = {};
   if (!clipInside && !maskOutside && !adaptiveDash) {
     const Element* bakedSource = _resolver.sourceOf(path);
-    if (bakedSource != nullptr && _animWriter.HasPolystarDataAnimates(bakedSource)) {
+    auto scopeIt = _elementScopes.find(path);
+    bool hasOutlineModifier = false;
+    if (scopeIt != _elementScopes.end() && scopeIt->second != nullptr) {
+      for (const auto* element : *scopeIt->second) {
+        if (element != nullptr && (element->nodeType() == NodeType::TrimPath ||
+                                   element->nodeType() == NodeType::RoundCorner)) {
+          hasOutlineModifier = true;
+          break;
+        }
+      }
+    }
+    // Once a TrimPath / RoundCorner re-bakes the outline, the polystar's own d would bypass that
+    // chain; the sampled bake track below carries the full result instead.
+    if (bakedSource != nullptr && !hasOutlineModifier &&
+        _animWriter.HasPolystarDataAnimates(bakedSource)) {
       _pendingPolystarAnimated = static_cast<const Polystar*>(bakedSource);
     }
   }
   if (!clipInside && !maskOutside && !adaptiveDash && _pendingPolystarAnimated == nullptr) {
-    const Element* bakedSource = _resolver.sourceOf(path);
+    std::vector<const Element*> bakedSources = {};
+    if (const auto* single = _resolver.sourceOf(path); single != nullptr) {
+      bakedSources.push_back(single);
+    } else {
+      // A merged path has one baked result but several authored contributors.
+      auto merged = _resolver.sourcesOf(path);
+      if (merged.size() > 1) {
+        bakedSources = std::move(merged);
+      }
+    }
     auto scope = _elementScopes.find(path);
-    bool sourceAnimated = bakedSource != nullptr && _animWriter.HasBakedShapeAnimates(bakedSource);
+    bool sourceAnimated = false;
+    for (const auto* source : bakedSources) {
+      if (_animWriter.HasBakedShapeAnimates(source)) {
+        sourceAnimated = true;
+        break;
+      }
+    }
     bool trimAnimated = scope != _elementScopes.end() && scope->second != nullptr &&
                         _animWriter.HasAnimatedModifierScope(*scope->second);
-    if (bakedSource != nullptr && (sourceAnimated || trimAnimated) &&
+    if (!bakedSources.empty() && (sourceAnimated || trimAnimated) &&
         scope != _elementScopes.end() && scope->second != nullptr) {
       if (!_animWriter.BuildBakedShapeDataTrack(path, &_resolver, *scope->second,
                                                 &_pendingBakedTrack)) {

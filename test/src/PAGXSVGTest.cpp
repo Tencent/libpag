@@ -5510,6 +5510,73 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimShapeGeometryWithModifierRebakesData) {
   EXPECT_NE(values.substr(0, separator), values.substr(separator + 1));
 }
 
+// T10: two authored shapes merged into one path share a single sampled d track, and either
+// source's geometry channel drives it.
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimMergedShapesShareOneDataTrack) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  auto* first = doc->makeNode<pagx::Rectangle>("first");
+  first->position = {60, 100};
+  first->size = {40, 40};
+  auto* second = doc->makeNode<pagx::Rectangle>("second");
+  second->position = {140, 100};
+  second->size = {40, 40};
+  auto* merge = doc->makeNode<pagx::MergePath>("merge");
+  merge->mode = pagx::MergePathMode::Union;
+  auto* fill = doc->makeNode<pagx::Fill>("fill");
+  auto* solid = doc->makeNode<pagx::SolidColor>("color");
+  solid->color = {0, 0, 0, 1};
+  fill->color = solid;
+  layer->contents = {first, second, merge, fill};
+  doc->layers.push_back(layer);
+
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* firstObject = MakeAnimationObject(doc.get(), animation, "first");
+  auto* firstChannel = MakeChannel<float>(doc.get(), firstObject, "position.x");
+  firstChannel->keyframes.push_back({0, 60.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  firstChannel->keyframes.push_back({60, 80.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  auto* secondObject = MakeAnimationObject(doc.get(), animation, "second");
+  auto* secondChannel = MakeChannel<float>(doc.get(), secondObject, "position.y");
+  secondChannel->keyframes.push_back({0, 100.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  secondChannel->keyframes.push_back({60, 60.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachTimeline(layer, "anim");
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty());
+  size_t tracks = 0;
+  size_t offset = 0;
+  while ((offset = svg.find("attributeName=\"d\"", offset)) != std::string::npos) {
+    ++tracks;
+    ++offset;
+  }
+  EXPECT_EQ(tracks, 1u) << svg;
+  auto marker = svg.find("attributeName=\"d\"");
+  ASSERT_NE(marker, std::string::npos) << svg;
+  auto valuesStart = svg.find("values=\"", marker);
+  ASSERT_NE(valuesStart, std::string::npos) << svg;
+  valuesStart += 8;
+  auto valuesEnd = svg.find('"', valuesStart);
+  ASSERT_NE(valuesEnd, std::string::npos) << svg;
+  auto values = svg.substr(valuesStart, valuesEnd - valuesStart);
+  auto separator = values.find(';');
+  ASSERT_NE(separator, std::string::npos) << values;
+  EXPECT_EQ(separator, values.rfind(';'));
+  auto firstData = pagx::PathDataFromSVGString(values.substr(0, separator));
+  auto lastData = pagx::PathDataFromSVGString(values.substr(separator + 1));
+  auto firstBounds = firstData.getBounds();
+  auto lastBounds = lastData.getBounds();
+  // The union still spans both sources, so the x change comes from `first` and the y change from
+  // `second`.
+  EXPECT_FLOAT_EQ(firstBounds.x, 40.0f) << values;
+  EXPECT_FLOAT_EQ(firstBounds.width, 120.0f) << values;
+  EXPECT_FLOAT_EQ(firstBounds.y, 80.0f) << values;
+  EXPECT_FLOAT_EQ(firstBounds.height, 40.0f) << values;
+  EXPECT_FLOAT_EQ(lastBounds.x, 60.0f) << values;
+  EXPECT_FLOAT_EQ(lastBounds.width, 100.0f) << values;
+  EXPECT_FLOAT_EQ(lastBounds.y, 40.0f) << values;
+  EXPECT_FLOAT_EQ(lastBounds.height, 80.0f) << values;
+}
+
 // A14: continuous trim splits the sampled geometry per shape; the animated source still gets its
 // own d track while the untouched sibling keeps the static bake.
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimPathPointWithContinuousTrimRebakesData) {
@@ -5793,6 +5860,52 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimPolystarRotationEmitsDataTrack) {
   auto firstValue = values.substr(0, values.find(';'));
   auto secondValue = values.substr(values.find(';') + 1);
   EXPECT_NE(firstValue, secondValue);
+}
+
+// T10: an animated Polystar must pass through its TrimPath chain. The standalone polystar track
+// would emit closed outlines and silently drop the trim.
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimPolystarRotationWithTrimBakesChain) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  auto* star = doc->makeNode<pagx::Polystar>("star");
+  star->type = pagx::PolystarType::Star;
+  star->pointCount = 5;
+  star->outerRadius = 40;
+  star->innerRadius = 20;
+  star->position = {100, 100};
+  auto* trim = doc->makeNode<pagx::TrimPath>("trim");
+  trim->start = 0.0f;
+  trim->end = 0.5f;
+  auto* stroke = doc->makeNode<pagx::Stroke>("stroke");
+  auto* solid = doc->makeNode<pagx::SolidColor>("color");
+  solid->color = {0, 0, 0, 1};
+  stroke->color = solid;
+  stroke->width = 3;
+  layer->contents = {star, trim, stroke};
+  doc->layers.push_back(layer);
+
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "star");
+  auto* channel = MakeChannel<float>(doc.get(), object, "rotation");
+  channel->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  channel->keyframes.push_back({60, 45.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachTimeline(layer, "anim");
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty());
+  auto marker = svg.find("attributeName=\"d\"");
+  ASSERT_NE(marker, std::string::npos) << svg;
+  auto valuesStart = svg.find("values=\"", marker);
+  ASSERT_NE(valuesStart, std::string::npos) << svg;
+  valuesStart += 8;
+  auto valuesEnd = svg.find('"', valuesStart);
+  ASSERT_NE(valuesEnd, std::string::npos) << svg;
+  auto values = svg.substr(valuesStart, valuesEnd - valuesStart);
+  auto separator = values.find(';');
+  ASSERT_NE(separator, std::string::npos) << values;
+  // A trimmed star is an open contour; the untrimmed polystar track would keep the closing Z.
+  EXPECT_EQ(values.find('Z'), std::string::npos) << values;
+  EXPECT_NE(values.substr(0, separator), values.substr(separator + 1));
 }
 
 // pointCount changes the vertex list; the exporter emits a dense discrete d track instead of

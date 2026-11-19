@@ -44,6 +44,15 @@ class TrimPath;
  * converts the target to a tgfx::Path, so sampling never mutates the document or its resolved
  * layout. Unset fields fall back to the node's current values.
  */
+struct PolystarGeometryOverride {
+  float pointCount = 0.0f;
+  float outerRadius = 0.0f;
+  float innerRadius = 0.0f;
+  float rotation = 0.0f;
+  float outerRoundness = 0.0f;
+  float innerRoundness = 0.0f;
+};
+
 struct ShapeGeometryOverride {
   const Element* target = nullptr;
   bool hasPosition = false;
@@ -52,6 +61,10 @@ struct ShapeGeometryOverride {
   Size size = {};
   bool hasRoundness = false;
   float roundness = 0.0f;
+  bool hasPoints = false;
+  std::vector<Point> points = {};
+  bool hasPolystar = false;
+  PolystarGeometryOverride polystar = {};
 };
 
 enum class ResolveStatus { Valid, ValidEmpty, Failed };
@@ -91,6 +104,13 @@ class ModifierResolver {
    */
   std::vector<Element*> resolveWithOverride(const std::vector<Element*>& elements,
                                             const ShapeGeometryOverride& override);
+
+  /**
+   * Resolves with one override per animated shape, so a merged scope can move several sources in
+   * the same frame. Both lists are cleared before returning.
+   */
+  std::vector<Element*> resolveWithOverrides(const std::vector<Element*>& elements,
+                                             const std::vector<ShapeGeometryOverride>& overrides);
 
   /**
    * Returns true when every TextModifier inside `elements` can be baked into its target Texts
@@ -153,7 +173,7 @@ class ModifierResolver {
   std::unordered_map<const Element*, std::vector<const Element*>> bakedSources = {};
   std::unordered_map<const Element*, std::vector<ShapeProvenance>> bakedProvenance = {};
   std::unordered_map<const Element*, RepeaterIdentity> repeaterIdentities = {};
-  ShapeGeometryOverride shapeOverride = {};
+  std::vector<ShapeGeometryOverride> shapeOverrides = {};
 };
 
 }  // namespace pagx

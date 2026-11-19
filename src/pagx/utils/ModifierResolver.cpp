@@ -86,14 +86,32 @@ Element* ModifierResolver::makePathFromData(PathData* data) {
 // same coordinate space the painter assumes.
 //==============================================================================
 
-static tgfx::Path PrimitiveToTGFXPath(const Element* el, const ShapeGeometryOverride* override) {
+// Returns the override recorded for `el`, or null when the element keeps its authored geometry.
+static const ShapeGeometryOverride* FindShapeOverride(
+    const std::vector<ShapeGeometryOverride>& overrides, const Element* el) {
+  for (const auto& override : overrides) {
+    if (override.target == el) {
+      return &override;
+    }
+  }
+  return nullptr;
+}
+
+static tgfx::Path PrimitiveToTGFXPath(const Element* el,
+                                      const std::vector<ShapeGeometryOverride>& overrides) {
   auto type = el->nodeType();
   if (type == NodeType::Path) {
     auto* p = static_cast<const Path*>(el);
     if (p->data == nullptr) {
       return tgfx::Path();
     }
-    auto tp = ToTGFX(*p->data);
+    auto tp = tgfx::Path();
+    if (auto* override = FindShapeOverride(overrides, el);
+        override != nullptr && override->hasPoints) {
+      tp = ToTGFX(*p->data, override->points);
+    } else {
+      tp = ToTGFX(*p->data);
+    }
     auto scale = p->renderScale();
     if (scale != 1.0f) {
       tgfx::Matrix scaleM = tgfx::Matrix::MakeScale(scale, scale);
@@ -115,7 +133,7 @@ static tgfx::Path PrimitiveToTGFXPath(const Element* el, const ShapeGeometryOver
     auto renderSize = r->renderSize();
     auto renderPos = r->renderPosition();
     float roundness = r->roundness;
-    if (override != nullptr && override->target == el) {
+    if (auto* override = FindShapeOverride(overrides, el)) {
       if (override->hasPosition) {
         renderPos = override->position;
       }
@@ -147,7 +165,7 @@ static tgfx::Path PrimitiveToTGFXPath(const Element* el, const ShapeGeometryOver
     auto* e = static_cast<const Ellipse*>(el);
     auto renderSize = e->renderSize();
     auto renderPos = e->renderPosition();
-    if (override != nullptr && override->target == el) {
+    if (auto* override = FindShapeOverride(overrides, el)) {
       if (override->hasPosition) {
         renderPos = override->position;
       }
@@ -202,7 +220,8 @@ static void AppendGlyphGeometry(const Text* text, const tgfx::Matrix& parent, tg
 
 // Returns the actual geometry of `el` in its own coordinate space. A Text contributes its
 // pre-shaped glyph outlines, matching how the renderer turns text into drawable shapes.
-static tgfx::Path ElementToTGFXPath(const Element* el, const ShapeGeometryOverride* override) {
+static tgfx::Path ElementToTGFXPath(const Element* el,
+                                    const std::vector<ShapeGeometryOverride>& overrides) {
   if (el->nodeType() == NodeType::Text) {
     tgfx::Path path = {};
     bool first = true;
@@ -210,7 +229,7 @@ static tgfx::Path ElementToTGFXPath(const Element* el, const ShapeGeometryOverri
                         tgfx::PathOp::Append, &first);
     return path;
   }
-  return PrimitiveToTGFXPath(el, override);
+  return PrimitiveToTGFXPath(el, overrides);
 }
 
 // Appends every shape accumulated by `el` to `combined`, applying the parent matrix. Groups are
@@ -218,7 +237,7 @@ static tgfx::Path ElementToTGFXPath(const Element* el, const ShapeGeometryOverri
 // context-wide clear/merge. Painters and non-shape content are ignored.
 static void AppendGeometryToPath(const Element* el, const tgfx::Matrix& parent,
                                  tgfx::Path* combined, tgfx::PathOp op, bool* first,
-                                 const ShapeGeometryOverride* override) {
+                                 const std::vector<ShapeGeometryOverride>& overrides) {
   if (el == nullptr) {
     return;
   }
@@ -227,7 +246,7 @@ static void AppendGeometryToPath(const Element* el, const tgfx::Matrix& parent,
     auto matrix = parent;
     matrix.postConcat(ToTGFX(BuildGroupMatrix(group)));
     for (const auto* child : group->elements) {
-      AppendGeometryToPath(child, matrix, combined, op, first, override);
+      AppendGeometryToPath(child, matrix, combined, op, first, overrides);
     }
     return;
   }
@@ -240,7 +259,7 @@ static void AppendGeometryToPath(const Element* el, const tgfx::Matrix& parent,
       type != NodeType::Polystar) {
     return;
   }
-  auto path = PrimitiveToTGFXPath(el, override);
+  auto path = PrimitiveToTGFXPath(el, overrides);
   if (path.isEmpty()) {
     return;
   }
@@ -258,7 +277,7 @@ static void AppendGeometryToPath(const Element* el, const tgfx::Matrix& parent,
 //==============================================================================
 
 Element* ModifierResolver::applyTrimToElement(Element* shape, const TrimPath* trim) {
-  auto tp = ElementToTGFXPath(shape, &shapeOverride);
+  auto tp = ElementToTGFXPath(shape, shapeOverrides);
   if (tp.isEmpty()) {
     return shape;
   }
@@ -307,7 +326,7 @@ void ModifierResolver::applyContinuousTrim(const std::vector<GeometrySlot>& shap
   for (size_t i = 0; i < shapeCount; ++i) {
     size_t order = reversed ? (shapeCount - 1 - i) : i;
     const auto& slot = shapeSlots[order];
-    auto path = ElementToTGFXPath((*slot.elements)[slot.index], &shapeOverride);
+    auto path = ElementToTGFXPath((*slot.elements)[slot.index], shapeOverrides);
     if (reversed) {
       path.reverse();
     }
@@ -401,7 +420,7 @@ Element* ModifierResolver::applyRoundCornerToElement(Element* shape, const Round
   if (corner->radius <= 0.0f) {
     return shape;
   }
-  auto tp = ElementToTGFXPath(shape, &shapeOverride);
+  auto tp = ElementToTGFXPath(shape, shapeOverrides);
   if (tp.isEmpty()) {
     return shape;
   }
@@ -774,9 +793,14 @@ bool ModifierResolver::CanBakeTextModifiers(const std::vector<Element*>& element
 
 std::vector<Element*> ModifierResolver::resolveWithOverride(const std::vector<Element*>& elements,
                                                             const ShapeGeometryOverride& override) {
-  shapeOverride = override;
+  return resolveWithOverrides(elements, {override});
+}
+
+std::vector<Element*> ModifierResolver::resolveWithOverrides(
+    const std::vector<Element*>& elements, const std::vector<ShapeGeometryOverride>& overrides) {
+  shapeOverrides = overrides;
   auto result = resolve(elements);
-  shapeOverride = {};
+  shapeOverrides = {};
   return result;
 }
 
@@ -890,23 +914,37 @@ std::vector<Element*> ModifierResolver::resolveElements(const std::vector<Elemen
     switch (type) {
       case NodeType::Polystar: {
         auto* ps = static_cast<const Polystar*>(element);
+        auto* polystarOverride = FindShapeOverride(shapeOverrides, element);
+        bool overridden = polystarOverride != nullptr && polystarOverride->hasPolystar;
+        float pointCount = overridden ? polystarOverride->polystar.pointCount : ps->pointCount;
         double vertices = ps->type == PolystarType::Polygon
-                              ? std::floor(static_cast<double>(ps->pointCount))
-                              : std::ceil(static_cast<double>(ps->pointCount)) * 2;
+                              ? std::floor(static_cast<double>(pointCount))
+                              : std::ceil(static_cast<double>(pointCount)) * 2;
         vertices = std::max(0.0, vertices);
-        if (!std::isfinite(ps->pointCount) || vertices > std::numeric_limits<int>::max() ||
+        if (!std::isfinite(pointCount) || vertices > std::numeric_limits<int>::max() ||
             vertices + 2 > static_cast<double>(_maxGeneratedElements - _generatedSegments) ||
             _generatedElements == _maxGeneratedElements) {
           _status = ResolveStatus::Failed;
           return {};
         }
-        if (ps->pointCount <= 0) {
+        if (pointCount <= 0) {
           auto* path = makePathFromTGFX(tgfx::Path());
           RecordBake(element, path);
           output.push_back(path);
           break;
         }
         auto sample = SamplePolystar(ps);
+        if (overridden) {
+          sample.pointCount = pointCount;
+          sample.outerRadius = polystarOverride->polystar.outerRadius;
+          sample.innerRadius = polystarOverride->polystar.innerRadius;
+          sample.rotation = polystarOverride->polystar.rotation;
+          sample.outerRoundness = polystarOverride->polystar.outerRoundness;
+          sample.innerRoundness = polystarOverride->polystar.innerRoundness;
+        }
+        if (polystarOverride != nullptr && polystarOverride->hasPosition) {
+          sample.center = polystarOverride->position;
+        }
         if (!std::isfinite(sample.pointCount) || !std::isfinite(sample.center.x) ||
             !std::isfinite(sample.center.y) || !std::isfinite(sample.innerRadius) ||
             !std::isfinite(sample.outerRadius) || !std::isfinite(sample.innerRoundness) ||
@@ -933,7 +971,7 @@ std::vector<Element*> ModifierResolver::resolveElements(const std::vector<Elemen
           reversed = static_cast<const Path*>(element)->reversed;
         }
         if (reversed) {
-          auto tp = PrimitiveToTGFXPath(element, &shapeOverride);
+          auto tp = PrimitiveToTGFXPath(element, shapeOverrides);
           auto* path = makePathFromTGFX(tp);
           RecordBake(element, path);
           output.push_back(path);
@@ -1029,7 +1067,7 @@ std::vector<Element*> ModifierResolver::resolveElements(const std::vector<Elemen
               priorType != NodeType::Text) {
             continue;
           }
-          AppendGeometryToPath(prior, tgfx::Matrix::I(), &combined, op, &firstPath, &shapeOverride);
+          AppendGeometryToPath(prior, tgfx::Matrix::I(), &combined, op, &firstPath, shapeOverrides);
           for (auto* source : sourcesOf(prior)) {
             if (std::find(sources.begin(), sources.end(), source) == sources.end()) {
               sources.push_back(source);

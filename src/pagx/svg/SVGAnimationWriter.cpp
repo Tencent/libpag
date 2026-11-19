@@ -918,46 +918,6 @@ void CollectPathPointBindings(const SVGAnimationWriter* writer, const Node* path
   }
 }
 
-// Rebuilds the path data from a point array while keeping the authored verb list. Used when a
-// sampled frame changes Path point channels before the modifier chain runs.
-void FillPathDataFromPoints(const PathData& source, const std::vector<Point>& points,
-                            PathData* result) {
-  size_t index = 0;
-  for (auto verb : source.verbs()) {
-    switch (verb) {
-      case PathVerb::Move:
-        if (index < points.size()) {
-          result->moveTo(points[index].x, points[index].y);
-        }
-        index += 1;
-        break;
-      case PathVerb::Line:
-        if (index < points.size()) {
-          result->lineTo(points[index].x, points[index].y);
-        }
-        index += 1;
-        break;
-      case PathVerb::Quad:
-        if (index + 1 < points.size()) {
-          result->quadTo(points[index].x, points[index].y, points[index + 1].x,
-                         points[index + 1].y);
-        }
-        index += 2;
-        break;
-      case PathVerb::Cubic:
-        if (index + 2 < points.size()) {
-          result->cubicTo(points[index].x, points[index].y, points[index + 1].x,
-                          points[index + 1].y, points[index + 2].x, points[index + 2].y);
-        }
-        index += 3;
-        break;
-      case PathVerb::Close:
-        result->close();
-        break;
-    }
-  }
-}
-
 // Evaluates the layer transform at every keyframe time of the matrix channel, using the same
 // BuildLayerMatrix path the static export uses. This exporter's transform model has no rotation /
 // scale / skew / anchor components, so only the authored `matrix` can be animated.
@@ -3632,6 +3592,12 @@ bool SVGAnimationWriter::HasBakedShapeAnimates(const Node* source) const {
       if (!ParsePathPointChannel(name, &index, &isX)) {
         return false;
       }
+    } else if (source->nodeType() == NodeType::Polystar) {
+      if (name != "rotation" && name != "outerRadius" && name != "innerRadius" &&
+          name != "outerRoundness" && name != "innerRoundness" && name != "position.x" &&
+          name != "position.y" && name != "pointCount") {
+        return false;
+      }
     } else {
       return false;
     }
@@ -3661,15 +3627,35 @@ bool SVGAnimationWriter::WriteSampledDataAnimates(XMLBuilder& out,
                              nullptr);
 }
 
+static bool SameSourceSet(const std::vector<const Element*>& left,
+                          const std::vector<const Element*>& right) {
+  if (left.size() != right.size()) {
+    return false;
+  }
+  for (const auto* element : left) {
+    if (std::find(right.begin(), right.end(), element) == right.end()) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool SVGAnimationWriter::BuildBakedShapeDataTrack(const Path* baked, ModifierResolver* resolver,
                                                   const std::vector<Element*>& scope,
                                                   SVGSampledDataTrack* track) {
   if (_plan == nullptr || baked == nullptr || resolver == nullptr || track == nullptr) {
     return false;
   }
-  const Element* source = resolver->sourceOf(baked);
-  if (source == nullptr) {
+  auto sources = resolver->sourcesOf(baked);
+  // A plain authored Path reports itself as its own source; only baked geometry re-resolves into a
+  // d track here.
+  if (sources.empty() || (sources.size() == 1 && sources.front() == baked)) {
     return false;
+  }
+  for (const auto* source : sources) {
+    if (source->nodeType() == NodeType::Path && static_cast<const Path*>(source)->data == nullptr) {
+      return false;
+    }
   }
   struct SampledBinding {
     const Node* target = nullptr;
@@ -3678,12 +3664,16 @@ bool SVGAnimationWriter::BuildBakedShapeDataTrack(const Path* baked, ModifierRes
   std::vector<SampledBinding> sampled;
   std::vector<TrimPath*> animatedTrims;
   std::vector<RoundCorner*> animatedCorners;
-  if (HasBakedShapeAnimates(source)) {
+  for (const auto* source : sources) {
+    if (!HasBakedShapeAnimates(source)) {
+      continue;
+    }
     auto* list = BindingsFor(source);
-    if (list != nullptr) {
-      for (const auto& binding : *list) {
-        sampled.push_back({source, &binding});
-      }
+    if (list == nullptr) {
+      continue;
+    }
+    for (const auto& binding : *list) {
+      sampled.push_back({source, &binding});
     }
   }
   for (auto* element : scope) {
@@ -3727,19 +3717,14 @@ bool SVGAnimationWriter::BuildBakedShapeDataTrack(const Path* baked, ModifierRes
   const Animation* animation = sampled.front().binding->animation;
   for (const auto& entry : sampled) {
     if (entry.binding->animation != animation) {
-      AddWarning("geometry channels on <" + std::string(NodeTypeName(source->nodeType())) + "> '" +
-                 source->id + "' span multiple animations; the d track is dropped.");
+      AddWarning("geometry channels on <" + std::string(NodeTypeName(sources.front()->nodeType())) +
+                 "> '" + sources.front()->id +
+                 "' span multiple animations; the d track is dropped.");
       return false;
     }
   }
   auto span = static_cast<double>(animation->duration);
   if (span <= 0) {
-    return false;
-  }
-  auto* sourcePath = source->nodeType() == NodeType::Path
-                         ? const_cast<Path*>(static_cast<const Path*>(source))
-                         : nullptr;
-  if (sourcePath != nullptr && sourcePath->data == nullptr) {
     return false;
   }
 
@@ -3777,10 +3762,18 @@ bool SVGAnimationWriter::BuildBakedShapeDataTrack(const Path* baked, ModifierRes
     }
   }
   if (hasCurve) {
-    AddWarning("geometry channels on <" + std::string(NodeTypeName(source->nodeType())) + "> '" +
-               source->id + "' use bezier easing; the d track is sampled linearly.");
+    AddWarning("geometry channels on <" + std::string(NodeTypeName(sources.front()->nodeType())) +
+               "> '" + sources.front()->id +
+               "' use bezier easing; the d track is sampled linearly.");
   }
   bool topologySensitive = !animatedTrims.empty() || !animatedCorners.empty();
+  for (const auto& entry : sampled) {
+    if (entry.target != nullptr && entry.target->nodeType() == NodeType::Polystar &&
+        entry.binding->channel->name == "pointCount") {
+      topologySensitive = true;
+      break;
+    }
+  }
   if (topologySensitive && !frames.empty()) {
     // TrimPath and RoundCorner change the path's verb structure as the parameter crosses corners,
     // which a single interpolated `d` animation cannot express; sample every frame (within the
@@ -3821,71 +3814,107 @@ bool SVGAnimationWriter::BuildBakedShapeDataTrack(const Path* baked, ModifierRes
   track->values.clear();
   track->keyTimes.clear();
   for (auto frame : frames) {
-    ShapeGeometryOverride override = {};
-    override.target = source;
-    if (source->nodeType() == NodeType::Rectangle) {
-      const auto* rect = static_cast<const Rectangle*>(source);
-      override.position = rect->renderPosition();
-      override.size = rect->renderSize();
-      override.roundness = rect->roundness;
-      override.hasPosition = true;
-      override.hasSize = true;
-      override.hasRoundness = true;
-    } else if (source->nodeType() == NodeType::Ellipse) {
-      const auto* ellipse = static_cast<const Ellipse*>(source);
-      override.position = ellipse->renderPosition();
-      override.size = ellipse->renderSize();
-      override.hasPosition = true;
-      override.hasSize = true;
-    }
-    for (const auto& entry : sampled) {
-      if (entry.target != source) {
-        continue;
+    std::vector<ShapeGeometryOverride> overrides = {};
+    overrides.reserve(sources.size());
+    for (const auto* source : sources) {
+      ShapeGeometryOverride override = {};
+      override.target = source;
+      if (source->nodeType() == NodeType::Rectangle) {
+        const auto* rect = static_cast<const Rectangle*>(source);
+        override.position = rect->renderPosition();
+        override.size = rect->renderSize();
+        override.roundness = rect->roundness;
+        override.hasPosition = true;
+        override.hasSize = true;
+        override.hasRoundness = true;
+      } else if (source->nodeType() == NodeType::Ellipse) {
+        const auto* ellipse = static_cast<const Ellipse*>(source);
+        override.position = ellipse->renderPosition();
+        override.size = ellipse->renderSize();
+        override.hasPosition = true;
+        override.hasSize = true;
+      } else if (source->nodeType() == NodeType::Polystar) {
+        const auto* star = static_cast<const Polystar*>(source);
+        override.position = star->renderPosition();
+        override.hasPosition = true;
+        override.polystar.pointCount = star->pointCount;
+        override.polystar.outerRadius = star->outerRadius;
+        override.polystar.innerRadius = star->innerRadius;
+        override.polystar.rotation = star->rotation;
+        override.polystar.outerRoundness = star->outerRoundness;
+        override.polystar.innerRoundness = star->innerRoundness;
+        override.hasPolystar = true;
       }
-      auto value = entry.binding->channel->evaluateAt(frame);
-      const auto* number = std::get_if<float>(&value);
-      if (number == nullptr) {
-        continue;
-      }
-      const auto& name = entry.binding->channel->name;
-      if (name == "position.x") {
-        override.position.x = *number;
-      } else if (name == "position.y") {
-        override.position.y = *number;
-      } else if (name == "size.width") {
-        override.size.width = *number;
-      } else if (name == "size.height") {
-        override.size.height = *number;
-      } else if (name == "roundness") {
-        override.roundness = *number;
-      }
-    }
-    PathData local = PathDataFromSVGString("");
-    PathData* savedData = nullptr;
-    if (sourcePath != nullptr) {
-      std::vector<Point> points = sourcePath->data->points();
       for (const auto& entry : sampled) {
         if (entry.target != source) {
           continue;
         }
         auto value = entry.binding->channel->evaluateAt(frame);
         const auto* number = std::get_if<float>(&value);
-        size_t pointIndex = 0;
-        bool isX = false;
-        if (number == nullptr ||
-            !ParsePathPointChannel(entry.binding->channel->name, &pointIndex, &isX) ||
-            pointIndex >= points.size()) {
+        if (number == nullptr) {
           continue;
         }
-        if (isX) {
-          points[pointIndex].x = *number;
-        } else {
-          points[pointIndex].y = *number;
+        const auto& name = entry.binding->channel->name;
+        if (name == "position.x") {
+          override.position.x = *number;
+        } else if (name == "position.y") {
+          override.position.y = *number;
+        } else if (name == "size.width") {
+          override.size.width = *number;
+        } else if (name == "size.height") {
+          override.size.height = *number;
+        } else if (name == "roundness") {
+          override.roundness = *number;
+        } else if (name == "rotation") {
+          override.polystar.rotation = *number;
+        } else if (name == "outerRadius") {
+          override.polystar.outerRadius = *number;
+        } else if (name == "innerRadius") {
+          override.polystar.innerRadius = *number;
+        } else if (name == "outerRoundness") {
+          override.polystar.outerRoundness = *number;
+        } else if (name == "innerRoundness") {
+          override.polystar.innerRoundness = *number;
+        } else if (name == "pointCount") {
+          override.polystar.pointCount = std::max(0.0f, *number);
         }
       }
-      FillPathDataFromPoints(*sourcePath->data, points, &local);
-      savedData = sourcePath->data;
-      sourcePath->data = &local;
+      if (source->nodeType() == NodeType::Path) {
+        const auto* path = static_cast<const Path*>(source);
+        std::vector<Point> points = path->data->points();
+        bool changed = false;
+        for (const auto& entry : sampled) {
+          if (entry.target != source) {
+            continue;
+          }
+          auto value = entry.binding->channel->evaluateAt(frame);
+          const auto* number = std::get_if<float>(&value);
+          size_t pointIndex = 0;
+          bool isX = false;
+          if (number == nullptr ||
+              !ParsePathPointChannel(entry.binding->channel->name, &pointIndex, &isX) ||
+              pointIndex >= points.size()) {
+            continue;
+          }
+          if (isX) {
+            points[pointIndex].x = *number;
+          } else {
+            points[pointIndex].y = *number;
+          }
+          changed = true;
+        }
+        if (!changed) {
+          continue;
+        }
+        override.points = std::move(points);
+        override.hasPoints = true;
+        overrides.push_back(std::move(override));
+        continue;
+      }
+      if (source->nodeType() == NodeType::Rectangle || source->nodeType() == NodeType::Ellipse ||
+          source->nodeType() == NodeType::Polystar) {
+        overrides.push_back(std::move(override));
+      }
     }
     std::vector<TrimSnapshot> savedTrims;
     for (auto* trim : animatedTrims) {
@@ -3915,10 +3944,7 @@ bool SVGAnimationWriter::BuildBakedShapeDataTrack(const Path* baked, ModifierRes
       }
     }
     std::string d;
-    auto resolved = resolver->resolveWithOverride(scope, override);
-    if (savedData != nullptr) {
-      sourcePath->data = savedData;
-    }
+    auto resolved = resolver->resolveWithOverrides(scope, overrides);
     for (const auto& snapshot : savedTrims) {
       snapshot.trim->start = snapshot.start;
       snapshot.trim->end = snapshot.end;
@@ -3931,15 +3957,15 @@ bool SVGAnimationWriter::BuildBakedShapeDataTrack(const Path* baked, ModifierRes
       if (element->nodeType() != NodeType::Path) {
         continue;
       }
-      if (resolver->sourceOf(element) != source) {
+      if (!SameSourceSet(resolver->sourcesOf(element), sources)) {
         continue;
       }
       d = PathDataToSVGString(*static_cast<const Path*>(element)->data);
       break;
     }
     if (d.empty()) {
-      AddWarning("geometry track on <" + std::string(NodeTypeName(source->nodeType())) + "> '" +
-                 source->id + "' could not be re-baked through its modifiers.");
+      AddWarning("geometry track on <" + std::string(NodeTypeName(sources.front()->nodeType())) +
+                 "> '" + sources.front()->id + "' could not be re-baked through its modifiers.");
       return false;
     }
     track->values.push_back(std::move(d));
@@ -3949,7 +3975,7 @@ bool SVGAnimationWriter::BuildBakedShapeDataTrack(const Path* baked, ModifierRes
     return false;
   }
   track->baked = baked;
-  track->source = source;
+  track->source = sources.front();
   track->animation = animation;
   track->timeline = sampled.front().binding->timeline;
   track->discrete = allHold || topologySensitive;

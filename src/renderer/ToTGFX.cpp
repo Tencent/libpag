@@ -30,10 +30,9 @@
 
 namespace pagx {
 
-tgfx::Path ToTGFX(const PathData& pathData) {
+static tgfx::Path BuildPath(const PathData& pathData, const std::vector<Point>& points) {
   tgfx::Path path = {};
   const auto& verbs = pathData.verbs();
-  const auto& points = pathData.points();
   size_t pointIndex = 0;
   for (auto verb : verbs) {
     const Point* pts = points.data() + pointIndex;
@@ -57,6 +56,17 @@ tgfx::Path ToTGFX(const PathData& pathData) {
     pointIndex += PathData::PointsPerVerb(verb);
   }
   return path;
+}
+
+tgfx::Path ToTGFX(const PathData& pathData) {
+  return BuildPath(pathData, pathData.points());
+}
+
+tgfx::Path ToTGFX(const PathData& pathData, const std::vector<Point>& points) {
+  if (points.size() != pathData.points().size()) {
+    return BuildPath(pathData, pathData.points());
+  }
+  return BuildPath(pathData, points);
 }
 
 tgfx::Point ToTGFX(const Point& point) {
