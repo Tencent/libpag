@@ -5908,6 +5908,62 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimPolystarRotationWithTrimBakesChain) {
   EXPECT_NE(values.substr(0, separator), values.substr(separator + 1));
 }
 
+// T10: an animated ellipse with a non-centered stroke must keep the geometry animation on hosts
+// that actually own the animated attributes, including the clip/mask geometry.
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimEllipseInsideStrokeKeepsGeometryHost) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  auto* ellipse = doc->makeNode<pagx::Ellipse>("ellipse");
+  ellipse->position = {100, 100};
+  ellipse->size = {60, 40};
+  auto* stroke = doc->makeNode<pagx::Stroke>("stroke");
+  auto* solid = doc->makeNode<pagx::SolidColor>("color");
+  solid->color = {0, 0, 0, 1};
+  stroke->color = solid;
+  stroke->width = 4;
+  stroke->align = pagx::StrokeAlign::Inside;
+  layer->contents = {ellipse, stroke};
+  doc->layers.push_back(layer);
+
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "ellipse");
+  auto* channel = MakeChannel<float>(doc.get(), object, "size.width");
+  channel->keyframes.push_back({0, 60.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  channel->keyframes.push_back({60, 100.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachTimeline(layer, "anim");
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty());
+  EXPECT_NE(svg.find("<ellipse"), std::string::npos) << svg;
+  size_t ellipseHosts = 0;
+  size_t offset = 0;
+  while ((offset = svg.find("<ellipse ", offset)) != std::string::npos) {
+    ++ellipseHosts;
+    ++offset;
+  }
+  EXPECT_GE(ellipseHosts, 2u) << svg;
+  size_t radiusTracks = 0;
+  offset = 0;
+  while ((offset = svg.find("attributeName=\"rx\"", offset)) != std::string::npos) {
+    ++radiusTracks;
+    ++offset;
+  }
+  EXPECT_EQ(radiusTracks, 2u) << svg;
+  EXPECT_NE(svg.find("clip-path=\"url(#"), std::string::npos) << svg;
+
+  stroke->align = pagx::StrokeAlign::Outside;
+  auto outside = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(outside.empty());
+  radiusTracks = 0;
+  offset = 0;
+  while ((offset = outside.find("attributeName=\"rx\"", offset)) != std::string::npos) {
+    ++radiusTracks;
+    ++offset;
+  }
+  EXPECT_EQ(radiusTracks, 2u) << outside;
+  EXPECT_NE(outside.find("mask=\"url(#"), std::string::npos) << outside;
+}
+
 // pointCount changes the vertex list; the exporter emits a dense discrete d track instead of
 // interpolating two different path structures.
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimPolystarPointCountIsDiscrete) {

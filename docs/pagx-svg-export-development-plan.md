@@ -1886,10 +1886,15 @@ T04 stroke matrix（2026-11-19）：
 - 椭圆的 Inside/Outside 不再用缩放半径近似：非中心对齐时把椭圆几何转成 `<path>`，沿用倍宽描边 + `clipPath`/`mask`；`writeStrokeAlignmentDefs` 由 path 与 ellipse 共用，输出顺序与原 path 分支一致。
 - `<text>` 无法表达描边对齐：预整形 GlyphRun 在非中心对齐时强制走轮廓输出；没有轮廓的布局文本保留居中外描边并报 `glyph-stroke-align`，VectorOnly 下拒绝。
 - 新增 `SVGExport_StrokeAlignCapJoinMatrix`：rect/圆角 rect/开路径/带孔路径/椭圆/圆形/glyph 共 7 类几何 × 27 种 align×cap×join，校验 cap/join 有效值、矩形 inset 等价几何、其余几何的倍宽 + clip/mask。
-- 动画的 rect/ellipse 几何通道仍以 inset 采样表达对齐（SMIL `x/y/width/height`、`rx/ry`），留待 T10 的动态 `d` 轨道统一。
+- 动画的 rect 几何通道仍以 inset 采样表达对齐（SMIL `x/y/width/height`）；椭圆改为 `<ellipse>/<circle>` 宿主属性轨道，并把同源轨道写入动画 `clipPath`/`mask`。
 
 T10 动态 d 轨道（2026-11-19）：
 - `ModifierResolver::resolveWithOverrides` 支持每帧传入多个 shape override；`ShapeGeometryOverride` 新增 Path point 数组与 Polystar 字段快照，resolver 不再临时改写 `PathData` 或 Polystar 节点的 authored 字段。
 - `BuildBakedShapeDataTrack` 改为按 `sourcesOf(baked)` 收集全部 authored 来源：Merge 后的单条路径可由多个 source 同时驱动，逐帧结果按来源集合匹配；Polystar 的 rotation/outerRadius/innerRadius/roundness/pointCount 也走同一条重烘焙链。
 - `writePath` 在 scope 含 TrimPath/RoundCorner 时不再选用独立 Polystar 轨道，避免未裁剪的 d 绕过 modifier 链；pointCount 变化仍按逐帧离散采样。
 - 新增 `SVGExport_AnimMergedShapesShareOneDataTrack`（Union 两矩形分别动 x/y，单条 d 轨道的首末 bounds 同时反映两者）与 `SVGExport_AnimPolystarRotationWithTrimBakesChain`（裁剪后为开放轮廓，不再带闭合 Z）。
+
+T10 动画椭圆描边对齐（2026-11-19）：
+- 动画椭圆不再被转成无法承载 `cx/cy/rx/ry` 的静态 `<path>`：非中心对齐时保留 `<ellipse>/<circle>` 宿主，几何轨道写在宿主上，并把同一组属性轨道复制到 `clipPath`（Inside）或 `mask`（Outside）子元素。
+- `SVGAnimationWriter::EllipseAnimationBounds` 用 position/size 通道的关键帧极值求蒙版覆盖范围，避免动画尺寸越出静态 bounds 后被蒙版裁掉。
+- 新增 `SVGExport_AnimEllipseInsideStrokeKeepsGeometryHost`：Inside/Outside 各断言两个椭圆宿主、两条 `rx` 轨道与 clip/mask；`PAGXSVGTest`/`PAGXSVGAnimationTest`/`PAGXPreparedSVGTest`/`PAGXUtilsTest` 合计 639/640（唯一失败为缺基线）。

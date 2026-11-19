@@ -978,6 +978,18 @@ class SVGWriter {
    */
   std::string writeStrokeAlignmentDefs(const std::string& geometryData, const Rect& bounds,
                                        const Stroke* stroke, bool inside);
+  /**
+   * Opens a <circle> or <ellipse> with the given geometry attributes. The caller owns the content
+   * and closing, so the element can host clip/mask attributes and SMIL children.
+   */
+  void writeEllipseStart(SVGBuilder& out, float cx, float cy, float rx, float ry, const Matrix& m);
+  /**
+   * Writes an animated ellipse clipPath (inside) or mask (outside) whose child repeats the same
+   * geometry attribute tracks as the painted ellipse.
+   */
+  std::string writeEllipseAlignmentDefs(const Ellipse* ellipse, float cx, float cy, float rx,
+                                        float ry, bool inside, const Rect& bounds,
+                                        const Stroke* stroke);
   void writePath(SVGBuilder& out, const Path* path, const FillStrokeInfo& fs, const Matrix& m,
                  float alpha);
   void writeText(SVGBuilder& out, const Text* text, const FillStrokeInfo& fs, const Matrix& m,
@@ -3217,9 +3229,8 @@ std::string SVGWriter::writeStrokeAlignmentDefs(const std::string& geometryData,
   return id;
 }
 
-void SVGWriter::writeEllipseElement(SVGBuilder& out, float cx, float cy, float rx, float ry,
-                                    float x, float y, float w, float h, const Matrix& m,
-                                    const FillStrokeInfo& fs, float alpha) {
+void SVGWriter::writeEllipseStart(SVGBuilder& out, float cx, float cy, float rx, float ry,
+                                  const Matrix& m) {
   std::string transform = MatrixToSVGTransform(m);
   if (FloatNearlyZero(rx - ry)) {
     out.openElement("circle");
@@ -3239,9 +3250,57 @@ void SVGWriter::writeEllipseElement(SVGBuilder& out, float cx, float cy, float r
     out.addRequiredAttribute("rx", rx);
     out.addRequiredAttribute("ry", ry);
   }
+}
+
+void SVGWriter::writeEllipseElement(SVGBuilder& out, float cx, float cy, float rx, float ry,
+                                    float x, float y, float w, float h, const Matrix& m,
+                                    const FillStrokeInfo& fs, float alpha) {
+  writeEllipseStart(out, cx, cy, rx, ry, m);
   Rect bounds = Rect::MakeXYWH(x, y, w, h);
   applyPainters(out, fs, bounds, alpha);
   finishShapeElement(out, fs, alpha);
+}
+
+std::string SVGWriter::writeEllipseAlignmentDefs(const Ellipse* ellipse, float cx, float cy,
+                                                 float rx, float ry, bool inside,
+                                                 const Rect& bounds, const Stroke* stroke) {
+  if (ellipse == nullptr || stroke == nullptr) {
+    return {};
+  }
+  if (inside) {
+    auto id = generateId("strokeClip");
+    _defs->openElement("clipPath");
+    _defs->addAttribute("id", id);
+    _defs->closeElementStart();
+    writeEllipseStart(*_defs, cx, cy, rx, ry, {});
+    _defs->closeElementStart();
+    _animWriter.WriteShapeGeometryAnimates(*_defs, ellipse, nullptr);
+    _defs->closeElement();
+    return id;
+  }
+  float pad = std::max(stroke->width, 1.0f) * 2.0f;
+  auto id = generateId("strokeMask");
+  _defs->openElement("mask");
+  _defs->addAttribute("id", id);
+  _defs->addAttribute("maskUnits", "userSpaceOnUse");
+  _defs->addRequiredAttribute("x", bounds.x - pad);
+  _defs->addRequiredAttribute("y", bounds.y - pad);
+  _defs->addRequiredAttribute("width", bounds.width + pad * 2.0f);
+  _defs->addRequiredAttribute("height", bounds.height + pad * 2.0f);
+  _defs->closeElementStart();
+  _defs->openElement("rect");
+  _defs->addRequiredAttribute("x", bounds.x - pad);
+  _defs->addRequiredAttribute("y", bounds.y - pad);
+  _defs->addRequiredAttribute("width", bounds.width + pad * 2.0f);
+  _defs->addRequiredAttribute("height", bounds.height + pad * 2.0f);
+  _defs->addAttribute("fill", "#FFFFFF");
+  _defs->closeElementSelfClosing();
+  writeEllipseStart(*_defs, cx, cy, rx, ry, {});
+  _defs->closeElementStart();
+  _animWriter.WriteShapeGeometryAnimates(*_defs, ellipse, nullptr);
+  _defs->closeElement();
+  _defs->closeElement();
+  return id;
 }
 
 void SVGWriter::writeEllipse(SVGBuilder& out, const Ellipse* ellipse, const FillStrokeInfo& fs,
@@ -3281,6 +3340,40 @@ void SVGWriter::writeEllipse(SVGBuilder& out, const Ellipse* ellipse, const Fill
     }
   }
   if (!degenerate && fs.stroke != nullptr && fs.stroke->align != StrokeAlign::Center) {
+    if (_animWriter.HasShapeGeometryAnimates(ellipse)) {
+      // The geometry attributes must stay on an <ellipse>/<circle> host, so the clip/mask repeats
+      // the same attribute tracks instead of freezing a converted path.
+      Rect extent = _animWriter.EllipseAnimationBounds(ellipse);
+      if (extent.isEmpty()) {
+        extent = Rect::MakeXYWH(x, y, w, h);
+      }
+      if (fs.fill != nullptr) {
+        FillStrokeInfo fillOnly = {};
+        fillOnly.fill = fs.fill;
+        writeEllipseElement(out, x + rx, y + ry, rx, ry, x, y, w, h, m, fillOnly, alpha);
+      }
+      bool inside = fs.stroke->align == StrokeAlign::Inside;
+      std::string clipId = inside ? writeEllipseAlignmentDefs(ellipse, x + rx, y + ry, rx, ry, true,
+                                                              extent, fs.stroke)
+                                  : std::string();
+      std::string maskId = inside ? std::string()
+                                  : writeEllipseAlignmentDefs(ellipse, x + rx, y + ry, rx, ry,
+                                                              false, extent, fs.stroke);
+      Stroke doubled = *fs.stroke;
+      doubled.width *= 2.0f;
+      FillStrokeInfo strokeOnly = {};
+      strokeOnly.stroke = &doubled;
+      writeEllipseStart(out, x + rx, y + ry, rx, ry, m);
+      if (!clipId.empty()) {
+        out.addAttribute("clip-path", "url(#" + clipId + ")");
+      }
+      if (!maskId.empty()) {
+        out.addAttribute("mask", "url(#" + maskId + ")");
+      }
+      applyPainters(out, strokeOnly, extent, alpha);
+      finishShapeElement(out, strokeOnly, alpha);
+      return;
+    }
     // Shrinking the radii is only exact for circles, so an ellipse swaps to a path and uses the
     // same doubled-stroke clip/mask as any other path.
     tgfx::Path oval = {};
@@ -4613,7 +4706,6 @@ void SVGWriter::writeTextWithLayout(SVGBuilder& out, const Text* text, const Fil
 // TextBox reproduces per-run fill/stroke pairing. Walked by the shared
 // CollectRichTextRuns template in ExporterUtils.h.
 namespace {
-
 struct SVGRichTextRun {
   const Text* text = nullptr;
   const Fill* fill = nullptr;

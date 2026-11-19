@@ -1923,6 +1923,50 @@ bool SVGAnimationWriter::HasShapeGeometryAnimates(const Node* element) const {
   return false;
 }
 
+Rect SVGAnimationWriter::EllipseAnimationBounds(const Ellipse* ellipse) const {
+  if (_plan == nullptr || ellipse == nullptr) {
+    return {};
+  }
+  auto position = ellipse->renderPosition();
+  auto size = ellipse->renderSize();
+  float minX = position.x - size.width * 0.5f;
+  float minY = position.y - size.height * 0.5f;
+  float maxX = position.x + size.width * 0.5f;
+  float maxY = position.y + size.height * 0.5f;
+  const Channel* channels[EllipseGeometryChannelCount] = {};
+  Frame duration = 0;
+  for (int i = 0; i < EllipseGeometryChannelCount; ++i) {
+    auto* binding = FindBinding(ellipse, EllipseGeometryChannelNames[i]);
+    if (binding == nullptr) {
+      continue;
+    }
+    channels[i] = binding->channel;
+    duration = std::max(duration, binding->animation->duration);
+  }
+  if (duration <= 0) {
+    return Rect::MakeLTRB(minX, minY, maxX, maxY);
+  }
+  std::vector<double> frames = {};
+  for (const auto* channel : channels) {
+    AppendTrackFrames(channel, duration, &frames);
+  }
+  for (auto frame : frames) {
+    float centerX = channels[0] != nullptr ? EvaluateChannelFloat(channels[0], frame) : position.x;
+    float centerY = channels[1] != nullptr ? EvaluateChannelFloat(channels[1], frame) : position.y;
+    float width = channels[2] != nullptr ? EvaluateChannelFloat(channels[2], frame) : size.width;
+    float height = channels[3] != nullptr ? EvaluateChannelFloat(channels[3], frame) : size.height;
+    if (!std::isfinite(centerX) || !std::isfinite(centerY) || !std::isfinite(width) ||
+        !std::isfinite(height)) {
+      continue;
+    }
+    minX = std::min(minX, centerX - width * 0.5f);
+    minY = std::min(minY, centerY - height * 0.5f);
+    maxX = std::max(maxX, centerX + width * 0.5f);
+    maxY = std::max(maxY, centerY + height * 0.5f);
+  }
+  return Rect::MakeLTRB(minX, minY, maxX, maxY);
+}
+
 namespace {
 
 bool SameFloatTrack(const Channel* first, const Channel* second) {

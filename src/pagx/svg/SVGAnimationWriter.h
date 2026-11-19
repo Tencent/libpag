@@ -26,12 +26,14 @@
 #include "pagx/svg/SVGAnimationPlan.h"
 #include "pagx/svg/SVGTrackCompiler.h"
 #include "pagx/types/Matrix.h"
+#include "pagx/types/Rect.h"
 
 namespace pagx {
 
 class ColorSource;
 class ColorStop;
 class Element;
+class Ellipse;
 class Fill;
 class Group;
 class Layer;
@@ -371,6 +373,12 @@ class SVGAnimationWriter {
    * Returns true when the shape's own geometry channels (position / size / roundness) are animated.
    */
   bool HasShapeGeometryAnimates(const Node* element) const;
+
+  /**
+   * Returns the union of an ellipse's static bounds and the extents covered by its animated
+   * position / size channels, so clip and mask rects can cover every sampled frame.
+   */
+  Rect EllipseAnimationBounds(const Ellipse* ellipse) const;
 
   /**
    * Emits the geometry attribute animations for a Rectangle or Ellipse (x / y / width / height /
