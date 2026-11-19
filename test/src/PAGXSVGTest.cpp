@@ -8952,6 +8952,94 @@ PAGX_PIXEL_TEST(PAGXSVGTest, SVGExport_GroupAlphaRoundTripPixels) {
   EXPECT_TRUE(Baseline::Compare(surface, "PAGXSVGTest/GroupAlphaRoundTrip"));
 }
 
+// T04: a Fill outside a Repeater paints every copy, so each copy must keep its own geometry space
+// instead of the gradient being re-fitted to the union of all copies.
+struct GradientFitBox {
+  float width = 0.0f;
+  float height = 0.0f;
+  float x = 0.0f;
+  float y = 0.0f;
+};
+
+static std::vector<GradientFitBox> CollectGradientFitBoxes(const std::string& svg) {
+  std::vector<GradientFitBox> result = {};
+  const std::string key = "gradientTransform=\"matrix(";
+  size_t pos = 0;
+  while ((pos = svg.find(key, pos)) != std::string::npos) {
+    pos += key.size();
+    auto end = svg.find(')', pos);
+    if (end == std::string::npos) {
+      break;
+    }
+    auto values = svg.substr(pos, end - pos);
+    pos = end;
+    float fields[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+    const char* raw = values.c_str();
+    bool ok = true;
+    for (auto& field : fields) {
+      char* next = nullptr;
+      field = std::strtof(raw, &next);
+      if (next == raw) {
+        ok = false;
+        break;
+      }
+      raw = next;
+      while (*raw == ' ' || *raw == ',') {
+        ++raw;
+      }
+    }
+    if (ok) {
+      result.push_back({fields[0], fields[3], fields[4], fields[5]});
+    }
+  }
+  return result;
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_RepeaterOuterGradientFitsEachCopy) {
+  auto doc = pagx::PAGXDocument::Make(200, 100);
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  auto* rect = doc->makeNode<pagx::Rectangle>("rect");
+  rect->position = {20, 50};
+  rect->size = {30, 30};
+  rect->updateSize(nullptr);
+  auto* repeater = doc->makeNode<pagx::Repeater>("rep");
+  repeater->copies = 2;
+  repeater->position = {40, 0};
+  repeater->scale = {1.0f, 0.6f};
+  auto* grad = doc->makeNode<pagx::LinearGradient>("grad");
+  grad->startPoint = {0, 0};
+  grad->endPoint = {1, 1};
+  auto* s1 = doc->makeNode<pagx::ColorStop>();
+  s1->offset = 0.0f;
+  s1->color = {1, 0, 0, 1};
+  auto* s2 = doc->makeNode<pagx::ColorStop>();
+  s2->offset = 1.0f;
+  s2->color = {0, 0, 1, 1};
+  grad->colorStops = {s1, s2};
+  auto* fill = doc->makeNode<pagx::Fill>();
+  fill->color = grad;
+  layer->contents = {rect, repeater, fill};
+  doc->layers.push_back(layer);
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty());
+  EXPECT_NE(svg.find("data-copies=\"0\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("data-copies=\"1\""), std::string::npos) << svg;
+  auto fits = CollectGradientFitBoxes(svg);
+  ASSERT_EQ(fits.size(), 2u) << svg;
+  auto hasFit = [&fits](float width, float height, float x, float y) {
+    for (const auto& fit : fits) {
+      if (std::fabs(fit.width - width) < 1e-3f && std::fabs(fit.height - height) < 1e-3f &&
+          std::fabs(fit.x - x) < 1e-3f && std::fabs(fit.y - y) < 1e-3f) {
+        return true;
+      }
+    }
+    return false;
+  };
+  EXPECT_TRUE(hasFit(30.0f, 30.0f, 5.0f, 35.0f)) << svg;
+  EXPECT_TRUE(hasFit(30.0f, 18.0f, 45.0f, 21.0f)) << svg;
+}
+
 PAGX_TEST(PAGXSVGTest, SVGExport_RejectsCyclesBeforeLayout) {
   auto doc = MakeRectDocument();
   auto* layer = doc->layers.front();

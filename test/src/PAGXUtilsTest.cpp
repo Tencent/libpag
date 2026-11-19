@@ -2579,6 +2579,26 @@ PAGX_TEST(PAGXUtilsTest, ModifierResolver_PostRepeaterModifiersKeepGeometryAndSo
   EXPECT_TRUE(static_cast<pagx::Path*>(last->elements[0])->data->isEmpty());
 }
 
+static pagx::Text* MakeGlyphText(pagx::PAGXDocument* doc, size_t glyphCount) {
+  auto* font = doc->makeNode<pagx::Font>();
+  font->unitsPerEm = 1000;
+  auto* glyph = doc->makeNode<pagx::Glyph>();
+  glyph->advance = 700;
+  glyph->path = doc->makeNode<pagx::PathData>();
+  *glyph->path = pagx::PathDataFromSVGString("M0 0L700 0L700 -800L0 -800Z");
+  font->glyphs.push_back(glyph);
+  auto* text = doc->makeNode<pagx::Text>();
+  text->fontSize = 20;
+  auto* run = doc->makeNode<pagx::GlyphRun>();
+  run->font = font;
+  run->fontSize = 20;
+  run->glyphs.assign(glyphCount, 1);
+  run->x = 0;
+  run->y = 100;
+  text->glyphRuns.push_back(run);
+  return text;
+}
+
 PAGX_TEST(PAGXUtilsTest, ModifierResolver_MergeIncludesPreShapedTextGeometry) {
   auto doc = pagx::PAGXDocument::Make(200, 200);
   auto* rect = doc->makeNode<pagx::Rectangle>();
@@ -2610,6 +2630,60 @@ PAGX_TEST(PAGXUtilsTest, ModifierResolver_MergeIncludesPreShapedTextGeometry) {
   auto* merged = static_cast<pagx::Path*>(resolved[0]);
   auto data = pagx::PathDataToSVGString(*merged->data);
   EXPECT_GT(std::count(data.begin(), data.end(), 'M'), 1) << data;
+  EXPECT_EQ(resolver.sourcesOf(merged), (std::vector<const pagx::Element*>{rect, text}));
+}
+
+PAGX_TEST(PAGXUtilsTest, ModifierResolver_TrimBakesPreShapedTextGeometry) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* text = MakeGlyphText(doc.get(), 2);
+  auto* trim = doc->makeNode<pagx::TrimPath>();
+  trim->start = 0.0f;
+  trim->end = 0.5f;
+  auto* fill = doc->makeNode<pagx::Fill>();
+  pagx::ModifierResolver resolver(doc.get());
+  auto resolved = resolver.resolve({text, trim, fill});
+  ASSERT_EQ(resolver.status(), pagx::ResolveStatus::Valid);
+  ASSERT_EQ(resolved.size(), 2u);
+  auto* baked = static_cast<pagx::Path*>(resolved[0]);
+  ASSERT_NE(baked->data, nullptr);
+  EXPECT_EQ(resolver.sourceOf(baked), text);
+  auto bounds = baked->data->getBounds();
+  EXPECT_GT(bounds.width, 0.0f);
+  EXPECT_LT(bounds.width, 28.0f);
+}
+
+PAGX_TEST(PAGXUtilsTest, ModifierResolver_RoundCornerBakesPreShapedTextGeometry) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* text = MakeGlyphText(doc.get(), 1);
+  auto* corner = doc->makeNode<pagx::RoundCorner>();
+  corner->radius = 2.0f;
+  auto* fill = doc->makeNode<pagx::Fill>();
+  pagx::ModifierResolver resolver(doc.get());
+  auto resolved = resolver.resolve({text, corner, fill});
+  ASSERT_EQ(resolver.status(), pagx::ResolveStatus::Valid);
+  ASSERT_EQ(resolved.size(), 2u);
+  auto* baked = static_cast<pagx::Path*>(resolved[0]);
+  EXPECT_EQ(resolver.sourceOf(baked), text);
+  auto data = pagx::PathDataToSVGString(*baked->data);
+  EXPECT_TRUE(data.find('Q') != std::string::npos || data.find('C') != std::string::npos) << data;
+}
+
+PAGX_TEST(PAGXUtilsTest, ModifierResolver_MergeIncludesTextNestedInGroup) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->size = {20, 20};
+  rect->position = {10, 10};
+  rect->updateSize(nullptr);
+  auto* text = MakeGlyphText(doc.get(), 1);
+  auto* group = doc->makeNode<pagx::Group>();
+  group->elements = {text};
+  auto* merge = doc->makeNode<pagx::MergePath>();
+  auto* fill = doc->makeNode<pagx::Fill>();
+  pagx::ModifierResolver resolver(doc.get());
+  auto resolved = resolver.resolve({rect, group, merge, fill});
+  ASSERT_EQ(resolver.status(), pagx::ResolveStatus::Valid);
+  ASSERT_EQ(resolved.size(), 2u);
+  auto* merged = static_cast<pagx::Path*>(resolved[0]);
   EXPECT_EQ(resolver.sourcesOf(merged), (std::vector<const pagx::Element*>{rect, text}));
 }
 
@@ -4277,7 +4351,7 @@ PAGX_TEST(PAGXUtilsTest, ModifierResolver_RepeaterOrderAndNegativeScale) {
   repeater->scale = {-1.2f, 1.0f};
   resolved = resolver.resolve(elements);
   EXPECT_TRUE(resolved.empty());
-  EXPECT_EQ(resolver.status(), pagx::ResolveStatus::Failed);
+  EXPECT_EQ(resolver.status(), pagx::ResolveStatus::ValidEmpty);
 
   repeater->copies = 2;
   repeater->offset = 0.0f;

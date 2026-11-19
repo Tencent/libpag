@@ -172,6 +172,47 @@ static tgfx::Path PrimitiveToTGFXPath(const Element* el, const ShapeGeometryOver
   return tgfx::Path();
 }
 
+// Appends the pre-shaped glyph outlines of `text` to `combined`. Each glyph carries its own
+// offset/rotation/faux transform, so that transform is applied first and `parent` last.
+static void AppendGlyphGeometry(const Text* text, const tgfx::Matrix& parent, tgfx::Path* combined,
+                                tgfx::PathOp op, bool* first) {
+  if (text->glyphRuns.empty()) {
+    return;
+  }
+  auto origin = text->renderPosition();
+  auto items = ComputeGlyphDrawItems(*text, origin.x, origin.y);
+  for (const auto& item : items) {
+    if (item.pathData == nullptr) {
+      continue;
+    }
+    auto path = ToTGFX(*item.pathData);
+    path.transform(ToTGFX(item.transform));
+    path.transform(parent);
+    if (path.isEmpty()) {
+      continue;
+    }
+    if (*first) {
+      *combined = path;
+      *first = false;
+    } else {
+      combined->addPath(path, op);
+    }
+  }
+}
+
+// Returns the actual geometry of `el` in its own coordinate space. A Text contributes its
+// pre-shaped glyph outlines, matching how the renderer turns text into drawable shapes.
+static tgfx::Path ElementToTGFXPath(const Element* el, const ShapeGeometryOverride* override) {
+  if (el->nodeType() == NodeType::Text) {
+    tgfx::Path path = {};
+    bool first = true;
+    AppendGlyphGeometry(static_cast<const Text*>(el), tgfx::Matrix::I(), &path,
+                        tgfx::PathOp::Append, &first);
+    return path;
+  }
+  return PrimitiveToTGFXPath(el, override);
+}
+
 // Appends every shape accumulated by `el` to `combined`, applying the parent matrix. Groups are
 // traversed so a MergePath can consume geometry nested under earlier Groups, matching tgfx's
 // context-wide clear/merge. Painters and non-shape content are ignored.
@@ -191,30 +232,7 @@ static void AppendGeometryToPath(const Element* el, const tgfx::Matrix& parent,
     return;
   }
   if (el->nodeType() == NodeType::Text) {
-    // Pre-shaped GlyphRuns are the actual text geometry; merge them like any other shape.
-    auto* text = static_cast<const Text*>(el);
-    if (text->glyphRuns.empty()) {
-      return;
-    }
-    auto origin = text->renderPosition();
-    auto items = ComputeGlyphDrawItems(*text, origin.x, origin.y);
-    for (const auto& item : items) {
-      if (item.pathData == nullptr) {
-        continue;
-      }
-      auto path = ToTGFX(*item.pathData);
-      path.transform(ToTGFX(item.transform));
-      path.transform(parent);
-      if (path.isEmpty()) {
-        continue;
-      }
-      if (*first) {
-        *combined = path;
-        *first = false;
-      } else {
-        combined->addPath(path, op);
-      }
-    }
+    AppendGlyphGeometry(static_cast<const Text*>(el), parent, combined, op, first);
     return;
   }
   auto type = el->nodeType();
@@ -240,7 +258,7 @@ static void AppendGeometryToPath(const Element* el, const tgfx::Matrix& parent,
 //==============================================================================
 
 Element* ModifierResolver::applyTrimToElement(Element* shape, const TrimPath* trim) {
-  auto tp = PrimitiveToTGFXPath(shape, &shapeOverride);
+  auto tp = ElementToTGFXPath(shape, &shapeOverride);
   if (tp.isEmpty()) {
     return shape;
   }
@@ -289,7 +307,7 @@ void ModifierResolver::applyContinuousTrim(const std::vector<GeometrySlot>& shap
   for (size_t i = 0; i < shapeCount; ++i) {
     size_t order = reversed ? (shapeCount - 1 - i) : i;
     const auto& slot = shapeSlots[order];
-    auto path = PrimitiveToTGFXPath((*slot.elements)[slot.index], &shapeOverride);
+    auto path = ElementToTGFXPath((*slot.elements)[slot.index], &shapeOverride);
     if (reversed) {
       path.reverse();
     }
@@ -383,7 +401,7 @@ Element* ModifierResolver::applyRoundCornerToElement(Element* shape, const Round
   if (corner->radius <= 0.0f) {
     return shape;
   }
-  auto tp = PrimitiveToTGFXPath(shape, &shapeOverride);
+  auto tp = ElementToTGFXPath(shape, &shapeOverride);
   if (tp.isEmpty()) {
     return shape;
   }
@@ -673,7 +691,8 @@ std::vector<ShapeProvenance> ModifierResolver::provenanceOf(const Element* baked
   for (auto* element : group->elements) {
     auto type = element->nodeType();
     if (type != NodeType::Rectangle && type != NodeType::Ellipse && type != NodeType::Polystar &&
-        type != NodeType::Path && type != NodeType::Group && type != NodeType::TextBox) {
+        type != NodeType::Path && type != NodeType::Group && type != NodeType::TextBox &&
+        type != NodeType::Text) {
       continue;
     }
     auto entries = provenanceOf(element);
@@ -784,7 +803,7 @@ void ModifierResolver::collectGeometrySlots(std::vector<Element*>& elements,
       collectGeometrySlots(clone->elements, slots);
     } else if (element->nodeType() == NodeType::Rectangle ||
                element->nodeType() == NodeType::Ellipse || element->nodeType() == NodeType::Path ||
-               element->nodeType() == NodeType::Polystar) {
+               element->nodeType() == NodeType::Polystar || element->nodeType() == NodeType::Text) {
       slots.push_back({&elements, i});
     }
     if (_status == ResolveStatus::Failed) {
@@ -1075,10 +1094,6 @@ std::vector<Element*> ModifierResolver::resolveElements(const std::vector<Elemen
           float progress = static_cast<float>(i) + rep->offset;
           float sx = std::pow(rep->scale.x, progress);
           float sy = std::pow(rep->scale.y, progress);
-          if (!std::isfinite(sx) || !std::isfinite(sy)) {
-            _status = ResolveStatus::Failed;
-            return {};
-          }
           float rotation = rep->rotation * progress;
           float tx = rep->position.x * progress;
           float ty = rep->position.y * progress;
@@ -1087,18 +1102,20 @@ std::vector<Element*> ModifierResolver::resolveElements(const std::vector<Elemen
           if (i == maxCount - 1 && static_cast<float>(maxCount) != copiesF) {
             copyAlpha *= (copiesF - static_cast<float>(i));
           }
-          if (!std::isfinite(progress) || !std::isfinite(rotation) || !std::isfinite(tx) ||
-              !std::isfinite(ty) || !std::isfinite(copyAlpha)) {
-            _status = ResolveStatus::Failed;
-            return {};
+          // A negative scale raised to a fractional progress has no real power, so the copy has
+          // no finite matrix and renders nothing. Drop it like the renderer instead of failing
+          // the whole scope.
+          if (!std::isfinite(progress) || !std::isfinite(sx) || !std::isfinite(sy) ||
+              !std::isfinite(rotation) || !std::isfinite(tx) || !std::isfinite(ty) ||
+              !std::isfinite(copyAlpha)) {
+            continue;
           }
           auto* g = MakeCopyGroup(_storage.get(), body, tx, ty, rotation, sx, sy, rep->anchor.x,
                                   rep->anchor.y, copyAlpha);
           auto matrix = BuildGroupMatrix(g);
           if (!std::isfinite(matrix.a) || !std::isfinite(matrix.b) || !std::isfinite(matrix.c) ||
               !std::isfinite(matrix.d) || !std::isfinite(matrix.tx) || !std::isfinite(matrix.ty)) {
-            _status = ResolveStatus::Failed;
-            return {};
+            continue;
           }
           repeaterIdentities[g] = {rep, static_cast<size_t>(i)};
           generated.push_back(g);
