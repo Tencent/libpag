@@ -182,6 +182,60 @@ CLI_TEST(PAGXCliTest, Export_SvgStrictWarningsGoToStderr) {
 // Format tests
 //==============================================================================
 
+// T11: the CLI must expose the same static/animation/text policies and selection rules as the SDK.
+CLI_TEST(PAGXCliTest, Export_SvgPolicyAndSelectionMatrix) {
+  auto strictInput = TestResourcePath("svg_strict_reject.pagx");
+  auto strictOut = TempDir() + "/svg_strict_default.svg";
+  std::filesystem::remove(strictOut);
+  {
+    StreamCapture err(std::cerr);
+    EXPECT_NE(
+        CallRun(pagx::cli::RunExport, {"export", "--input", strictInput, "--output", strictOut}),
+        0);
+  }
+  EXPECT_FALSE(std::filesystem::exists(strictOut));
+  EXPECT_EQ(CallRun(pagx::cli::RunExport, {"export", "--input", strictInput, "--output", strictOut,
+                                           "--svg-animation-policy", "best-effort"}),
+            0);
+  EXPECT_TRUE(std::filesystem::exists(strictOut));
+
+  auto glassInput = TestResourcePath("verify_downgradeable_layer_glass.pagx");
+  auto vectorOut = TempDir() + "/svg_glass_vector.svg";
+  std::filesystem::remove(vectorOut);
+  {
+    StreamCapture err(std::cerr);
+    EXPECT_NE(CallRun(pagx::cli::RunExport, {"export", "--input", glassInput, "--output", vectorOut,
+                                             "--svg-static-policy", "vector-only"}),
+              0);
+  }
+  EXPECT_FALSE(std::filesystem::exists(vectorOut));
+  EXPECT_EQ(CallRun(pagx::cli::RunExport, {"export", "--input", glassInput, "--output", vectorOut,
+                                           "--svg-static-policy", "preserve-appearance"}),
+            0);
+  EXPECT_TRUE(std::filesystem::exists(vectorOut));
+  EXPECT_EQ(CallRun(pagx::cli::RunExport, {"export", "--input", glassInput, "--output", vectorOut,
+                                           "--svg-static-policy", "best-effort"}),
+            0);
+
+  auto conflictOut = TempDir() + "/svg_conflict.svg";
+  std::filesystem::remove(conflictOut);
+  {
+    StreamCapture err(std::cerr);
+    EXPECT_NE(
+        CallRun(pagx::cli::RunExport, {"export", "--input", glassInput, "--output", conflictOut,
+                                       "--svg-animation", "a", "--svg-all-animations"}),
+        0);
+  }
+  EXPECT_FALSE(std::filesystem::exists(conflictOut));
+
+  auto textInput = ProjectPath::Absolute("resources/layout/constraint_textbox.pagx");
+  auto nativeOut = TempDir() + "/svg_native_text.svg";
+  EXPECT_EQ(CallRun(pagx::cli::RunExport, {"export", "--input", textInput, "--output", nativeOut,
+                                           "--svg-text-mode", "native"}),
+            0);
+  EXPECT_NE(ReadFile(nativeOut).find("<text"), std::string::npos);
+}
+
 CLI_TEST(PAGXCliTest, Format_Indentation) {
   auto inputPath = TestResourcePath("format_messy_indent.pagx");
   auto outputPath = TempDir() + "/messy_out.pagx";

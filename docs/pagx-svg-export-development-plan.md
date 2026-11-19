@@ -1862,3 +1862,7 @@ T11 逐站点诊断（2026-11-18）：
 - `SVGAnimationPlan::Build` 接受 `diagnostics`：missing actor、非正时长、无效 channel、缺失 target、无 runtime writer、无 SMIL 表示、重复写入均产生带 `instancePath/nodeId/channelOrOutput/action` 的 `SVGDiagnostic`；Strict 统一 `animation-rejected`，BestEffort 为 `animation-frozen`。
 - `SVGExportSession` 将 `options.diagnostics` 传入 Build；Strict unsupported 测试断言首条诊断的 `channelOrOutput=rotation`、`nodeId=rect`。
 - 验证：`PAGXSVGTest` 299/300（唯一失败为缺基线）。
+
+T11 CLI 矩阵（2026-11-18）：
+- 新增 `Export_SvgPolicyAndSelectionMatrix`：Strict 默认拒绝 / `--svg-animation-policy best-effort` 成功、`--svg-static-policy vector-only` 拒绝 / preserve-appearance 与 best-effort 成功、`--svg-animation` 与 `--svg-all-animations` 互斥、`--svg-text-mode native` 输出 `<text>`。
+- `PAGXCliTest` 318/318 通过。
