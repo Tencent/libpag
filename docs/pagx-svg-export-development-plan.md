@@ -1598,7 +1598,7 @@ cmake --build cmake-build-debug --target HTMLTest
 | T09 | M4/M5.4、F8/10/11/17 | Pending（部分落地）：TextModifier base/overlay paint、P3 转换与部分 paint 分支已有；所有 consumer 的颜色/effect/full bounds 与动态 closure 未完成 |
 | T10 | M5.0—M5.4、F10/11/13/17/18 | Pending（部分落地）：固定拓扑 Polystar/Trim/RoundCorner、8 段 Bezier 采样与部分 geometry 轨道已有；Trim/RoundCorner/Polystar pointCount 已改为逐帧 discrete；全部最终 d/shaping/Modifier/Selector/有限结构正例未完成 |
 | T11 | S6/M6、ST32/41/43/46、F12/17/18 | ImplementedUnverified：共享会话预算、prepared/预算诊断、Repeater 超预算确定拒绝与 `maxOutputBytes` 拒绝已贯通；本轮新增 `SVGChannelDescriptor`，Plan、ledger 与生成文档共用同一判定，包含 N/G/B/U、representation、静态前置、reject flags 与 author/runtime schema。SDK/CLI 全选项正交、ToFile 事务故障矩阵、逐站点诊断仍 Pending |
-| T12 | 全部ST1—ST46、F1—F18、C/A/TP全集 | Pending（实测进行中）：完整 `PAGFullTest_OpenGL` 3141/3149；`HTMLTest` 四套语料 baseline gate 全 PASS；`SVGBrowserTextTest` 2/2 PASS（含 `constraint_textbox` 静态证书）；`SVGBrowserTest` 已切换到静态证书用例并通过；`SVGBrowserAnimCertifiedTest` 5/5 PASS；`SVGBrowserAnimTest` 7/13，剩余为 certified 已覆盖的 5 例与 filter 的 `shadow`；`SVGExport_MultiRoundTrip` 已通过。失败明细见 6.14；tgfx 源码链接、DEPS 干净复现、Metal/PPT 视觉环境仍未完成 |
+| T12 | 全部ST1—ST46、F1—F18、C/A/TP全集 | Pending（实测进行中）：完整 `PAGFullTest_OpenGL` 3147/3154；`HTMLTest` 四套语料 baseline gate 全 PASS；`SVGBrowserTextTest` 2/2 PASS（含 `constraint_textbox` 静态证书）；`SVGBrowserTest` 已切换到静态证书用例并通过；`SVGBrowserAnimCertifiedTest` 5/5 PASS；`SVGBrowserAnimTest` 7/13，剩余为 certified 已覆盖的 5 例与 filter 的 `shadow`；`SVGExport_MultiRoundTrip` 已通过。失败明细见 6.14；tgfx 源码链接、DEPS 干净复现、Metal/PPT 视觉环境仍未完成 |
 
 每项 Pending 包含已有代码需保留的部分；不能机械删除重写，也不能把 Pending 理解为所有函数从零开始。本表只记录当前可复现证据，未达到 T12 统一实测前不把任何项标为 Verified。
 
@@ -1796,7 +1796,7 @@ T08/T11 收尾与运行时根因修复（2026-11-18）：
 - 剩余：`SVGExport_MultiRoundTrip` 不再崩溃并可跑完，但 `pagx verify` 会对生成文档中结构相同的 prepared Layer 报 `structurally identical Layers`（多轮往返的结构幂等性，尚未处理）；`GroupAlphaRoundTripPixels` 待用户 `/accept-baseline`。
 
 T12 实测（2026-11-18）：
-- 完整 `PAGFullTest_OpenGL`：85 个套件 3149 例，3141 通过（373 秒），8 失败。明细：`PAGXHtmlTest.HtmlScreenshotCompare` 4 个 HTML 基线缺失（`group`、`modifier_trim_path`、`showcase_mandala`、`showcase_text_art`）；`SVGExport_GroupAlphaRoundTripPixels` 缺 SVG 基线；`SVGExport_MultiRoundTrip` 的 Guidelines/Overview/UIkit verify 结构 lint；`PAGXTest.SVGToPAGXAll` 与两例 `<Contents>` schema、两例 ModifierResolver 为既有失败。前 6 例均需用户基准动作或属结构 lint，未发现新的导出崩溃。
+- 完整 `PAGFullTest_OpenGL`：85 个套件 3154 例，3147 通过（258 秒），7 失败。明细：`PAGXHtmlTest.HtmlScreenshotCompare` 4 个 HTML 基线缺失（`group`、`modifier_trim_path`、`showcase_mandala`、`showcase_text_art`）；`SVGExport_GroupAlphaRoundTripPixels` 缺 SVG 基线；`PAGXTest.SVGToPAGXAll` 与两例 `<Contents>` schema、两例 ModifierResolver 为既有失败。`SVGExport_MultiRoundTrip` 已通过；未发现新的导出崩溃。
 - `HTMLTest`：四套语料 baseline gate 全 PASS。`cases` SSIM 0.9662 / pd 0.0051 / rgb 0.9874；`cli` 0.9512 / 0.0060 / 1.1685；`websites` 0.8510 / 0.0261 / 3.9710；`generated` 0.8308 / 0.0208 / 3.5936。
 - `SVGBrowserTest`：先修运行器两处真实缺陷。CLI `render --svg-reference` 元数据改为 JS 协议：`mode=static|animated`、静态 `time=null`/动画输出秒、named 输出 `animationId`、输出实际 `fonts` 文件列表；JS 在独立 SVG 文档中用 XHTML namespace 创建探针 canvas。门禁已能执行；未带证书的默认 `constraint_textbox` 仍失败（pixelDiff 0.0125、RGB 1.56、SSIM 0.929、`maxChannelDeltaOutsideBand=197`），但相较修复前 0.0307 / 5.12 / 0.419 已大幅收敛。
 - 文本导出根因（本轮）：`WriteSharedTextAttrs` 不再拼 `"Arial Bold"` 作为 family，改为 `font-family="Arial"` + `font-weight="bold"`；Chromium 会把 `"Arial Bold"` 当作未知 family 回退到 regular。`XMLBuilder` 新增 `beginInline/endInline`，`<text>` 的多 `<tspan>` 子树取消缩进换行，避免 `xml:space="preserve"` 把格式化缩进渲染成可见空格。两项修复共同把静态文本用例从 SSIM 0.419 提升到 0.929。
