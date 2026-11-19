@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <string>
 #include "pagx/nodes/PathData.h"
 #include "tgfx/core/Path.h"
@@ -29,10 +30,14 @@ PathData PathDataFromSVGString(const std::string& d);
 std::string PathDataToSVGString(const PathData& path);
 
 /**
- * Serializes a tgfx::Path to SVG path data with the same full-float precision as
- * PathDataToSVGString. Used by exporters that bake path effects (e.g. adaptive dash) before
- * emitting the geometry.
+ * Serializes bounded finite geometry with the given document-space tolerance; failure leaves result
+ * unchanged and valid empty succeeds.
  */
-std::string TGFXPathToSVGString(const tgfx::Path& path);
+bool TGFXPathToSVGString(const tgfx::Path& path, std::string* result, size_t maxSegments,
+                         float tolerance);
+
+/** Converts a bounded path using the same certified conic approximation as SVG serialization. */
+bool TGFXPathToPathData(const tgfx::Path& path, PathData* result, size_t maxSegments,
+                        float tolerance);
 
 }  // namespace pagx

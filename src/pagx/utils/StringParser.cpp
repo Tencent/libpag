@@ -21,6 +21,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <unordered_map>
 #include "base/utils/Log.h"
 
@@ -30,15 +31,20 @@ namespace pagx {
 // Helper macro for enum string conversions
 //==============================================================================
 
+template <typename EnumType>
+static std::unordered_map<std::string, EnumType> ReverseEnumMap(
+    const std::unordered_map<EnumType, std::string>& values) {
+  std::unordered_map<std::string, EnumType> result;
+  for (const auto& pair : values) {
+    result[pair.second] = pair.first;
+  }
+  return result;
+}
+
 #define DEFINE_ENUM_CONVERSION(EnumType, DefaultValue, ...)                                     \
   static const std::unordered_map<EnumType, std::string> EnumType##ToStringMap = {__VA_ARGS__}; \
-  static const std::unordered_map<std::string, EnumType> StringTo##EnumType##Map = [] {         \
-    std::unordered_map<std::string, EnumType> map = {};                                         \
-    for (const auto& pair : EnumType##ToStringMap) {                                            \
-      map[pair.second] = pair.first;                                                            \
-    }                                                                                           \
-    return map;                                                                                 \
-  }();                                                                                          \
+  static const std::unordered_map<std::string, EnumType> StringTo##EnumType##Map =              \
+      ReverseEnumMap(EnumType##ToStringMap);                                                    \
   std::string EnumType##ToString(EnumType value) {                                              \
     auto it = EnumType##ToStringMap.find(value);                                                \
     return it != EnumType##ToStringMap.end() ? it->second : "";                                 \
@@ -410,6 +416,19 @@ float NormaliseHueDegrees(float value, const std::string& unit) {
   return deg;
 }
 
+bool ConsumeCSSColorChannel(const char*& ptr, const char* end, float& out) {
+  float value = 0;
+  if (!ConsumeNumber(ptr, end, value)) {
+    return false;
+  }
+  auto unit = ConsumeUnit(ptr, end);
+  if (!unit.empty() && unit != "%") {
+    return false;
+  }
+  out = unit == "%" ? value / 100.0f : value;
+  return true;
+}
+
 float HueToRgbChannel(float p, float q, float t) {
   if (t < 0.0f) t += 1.0f;
   if (t > 1.0f) t -= 1.0f;
@@ -582,22 +601,10 @@ bool ParseCSSColorFunction(const std::string& value, Color& out) {
   // targeted diagnostic instead of silently picking the wrong primaries.
   if (space != "srgb") return false;
 
-  auto consumeChannel = [&](float& outValue) -> bool {
-    float v = 0;
-    if (!ConsumeNumber(ptr, end, v)) return false;
-    std::string unit = ConsumeUnit(ptr, end);
-    // CSS Color 4: a percentage is mapped to the 0..1 channel range; unitless values are
-    // already on 0..1. Anything else (deg/em/...) is invalid here.
-    if (!unit.empty() && unit != "%") return false;
-    if (unit == "%") v /= 100.0f;
-    outValue = v;
-    return true;
-  };
-
   float r = 0, g = 0, b = 0, a = 1.0f;
-  if (!consumeChannel(r)) return false;
-  if (!consumeChannel(g)) return false;
-  if (!consumeChannel(b)) return false;
+  if (!ConsumeCSSColorChannel(ptr, end, r)) return false;
+  if (!ConsumeCSSColorChannel(ptr, end, g)) return false;
+  if (!ConsumeCSSColorChannel(ptr, end, b)) return false;
   while (ptr < end && (*ptr == ' ' || *ptr == '\t' || *ptr == '\n' || *ptr == '\r')) {
     ++ptr;
   }
@@ -654,33 +661,27 @@ std::string FloatToString(float value) {
   if (value == 0.0f) {
     return "0";
   }
+  // PAGX float attributes reject exponent notation, so every value is expanded into plain decimal
+  // while keeping max_digits10 significant digits.
+  constexpr int MaxDigits = std::numeric_limits<float>::max_digits10;
+  int exponent = static_cast<int>(std::floor(std::log10(std::fabs(value))));
+  int decimals = std::max(0, MaxDigits - 1 - exponent);
   char buf[64] = {};
-  // FLT_DECIMAL_DIG significant digits: every distinct float round-trips through the text form.
-  snprintf(buf, sizeof(buf), "%.9g", value);
-  std::string s(buf);
-  // %g may pick scientific notation for very large or very small magnitudes. Re-emit those
-  // in fixed form so the result always matches the schema's decimal patterns. We deliberately
-  // do NOT snap small magnitudes to zero here: even sub-pixel residuals (e.g. sin/cos of an
-  // angle that almost lines up with a multiple of pi/2) still round-trip through XML losslessly
-  // and changing them would alter rendered output for baseline-sensitive callers.
-  if (s.find('e') != std::string::npos || s.find('E') != std::string::npos) {
-    // Use 9 fractional digits: this matches FLT_DECIMAL_DIG, the minimum precision that
-    // guarantees every distinct float value serializes to a distinct decimal string and
-    // round-trips back to the same bit pattern. Fewer digits would collapse near-denormal
-    // values (e.g. 1e-30f) onto 0 after the scientific-notation branch is rewritten. Trailing
-    // zeros are stripped below so typical values stay short.
-    snprintf(buf, sizeof(buf), "%.9f", value);
-    s = buf;
-    auto dot = s.find('.');
-    if (dot != std::string::npos) {
-      auto last = s.find_last_not_of('0');
-      if (last == dot) {
-        last--;  // strip trailing dot
-      }
-      s = s.substr(0, last + 1);
+  snprintf(buf, sizeof(buf), "%.*f", decimals, static_cast<double>(value));
+  std::string result = buf;
+  auto dot = result.find('.');
+  if (dot != std::string::npos) {
+    auto last = result.find_last_not_of('0');
+    if (last <= dot) {
+      result.erase(dot);
+    } else {
+      result.erase(last + 1);
     }
   }
-  return s;
+  if (result == "-0") {
+    return "0";
+  }
+  return result;
 }
 
 std::string CoordToString(float value) {
