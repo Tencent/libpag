@@ -25,6 +25,7 @@
 #include "pagx/nodes/DropShadowStyle.h"
 #include "pagx/nodes/InnerShadowFilter.h"
 #include "pagx/nodes/NoiseFilter.h"
+#include "pagx/nodes/TextureFilter.h"
 #include "pagx/svg/SVGNoiseUtils.h"
 #include "pagx/utils/StringParser.h"
 
@@ -98,6 +99,15 @@ bool SVGFilterParser::parse(const std::shared_ptr<DOMNode>& filterElement,
     return true;
   }
 
+  // Texture is a pipeline stage. Track the current primitive output so a shadow or blur that
+  // follows it remains part of the same layer filter chain.
+  std::string currentFilterResult = "SourceGraphic";
+  int currentFilterPrimitiveIndex = -1;
+  auto updateCurrentFilterResult = [&](size_t outputIndex) {
+    currentFilterPrimitiveIndex = static_cast<int>(outputIndex);
+    currentFilterResult = context_->getAttribute(primitives[outputIndex], "result");
+  };
+
   size_t index = 0;
   while (index < primitives.size()) {
     const auto& node = primitives[index];
@@ -107,7 +117,15 @@ bool SVGFilterParser::parse(const std::shared_ptr<DOMNode>& filterElement,
     }
 
     size_t consumed = 0;
-    if (node->name == "feColorMatrix" && context_->getAttribute(node, "in") == "SourceAlpha") {
+    if (node->name == "feDisplacementMap") {
+      consumed = parseTexture(primitives, index, currentFilterResult, filters);
+    } else if (node->name == "feColorMatrix" &&
+               context_->getAttribute(node, "in") == currentFilterResult &&
+               isAlphaExtractMatrix(node)) {
+      consumed =
+          parseCurrentResultShadow(primitives, index, currentFilterResult, filters);
+    } else if (node->name == "feColorMatrix" &&
+               context_->getAttribute(node, "in") == "SourceAlpha") {
       consumed = parseColorMatrixShadow(primitives, index, shadowOnly, filters);
     } else if (node->name == "feGaussianBlur" &&
                context_->getAttribute(node, "in") == "SourceAlpha") {
@@ -115,10 +133,12 @@ bool SVGFilterParser::parse(const std::shared_ptr<DOMNode>& filterElement,
     } else if (node->name == "feOffset") {
       consumed = parseOffsetShadow(primitives, index, shadowOnly, filters, styles);
     } else if (node->name == "feGaussianBlur") {
-      consumed = parseForegroundBlur(primitives, index, blurMergesWithSource, filters);
+      consumed = parseForegroundBlur(primitives, index, blurMergesWithSource, currentFilterResult,
+                                     currentFilterPrimitiveIndex, filters);
     }
 
     if (consumed > 0) {
+      updateCurrentFilterResult(index + consumed - 1);
       index += consumed;
     } else {
       ++index;
@@ -166,6 +186,22 @@ bool SVGFilterParser::isInnerShadowComposite(const std::shared_ptr<DOMNode>& nod
   // Figma writes k2=-1,k3=1; the SVG exporter writes k1=-1,k2=1. Both subtract the second
   // input, which distinguishes an inner shadow from a positive-coefficient glow.
   return (k2 < 0.0f && k3 > 0.0f) || (k1 < 0.0f && k2 > 0.0f);
+}
+
+bool SVGFilterParser::isAlphaExtractMatrix(const std::shared_ptr<DOMNode>& node) const {
+  if (context_->getAttribute(node, "type") != "matrix") {
+    return false;
+  }
+  const auto values = ParseFloatList(context_->getAttribute(node, "values"));
+  if (values.size() != 20) {
+    return false;
+  }
+  for (size_t index = 0; index < 18; ++index) {
+    if (std::fabs(values[index]) > 1e-6f) {
+      return false;
+    }
+  }
+  return std::fabs(values[18] - 1.0f) <= 1e-6f && std::fabs(values[19]) <= 1e-6f;
 }
 
 bool SVGFilterParser::isMorphologyInput(const std::shared_ptr<DOMNode>& node, float* spread) const {
@@ -298,6 +334,36 @@ size_t SVGFilterParser::parseColorMatrixShadow(
   return 0;
 }
 
+size_t SVGFilterParser::parseCurrentResultShadow(
+    const std::vector<std::shared_ptr<DOMNode>>& primitives, size_t index,
+    const std::string& currentFilterResult, std::vector<LayerFilter*>& filters) {
+  const size_t size = primitives.size();
+  if (index + 4 >= size || primitives[index + 1]->name != "feGaussianBlur" ||
+      primitives[index + 2]->name != "feOffset" ||
+      primitives[index + 3]->name != "feColorMatrix" ||
+      primitives[index + 4]->name != "feMerge" ||
+      context_->getAttribute(primitives[index + 1], "in") !=
+          context_->getAttribute(primitives[index], "result") ||
+      context_->getAttribute(primitives[index + 2], "in") !=
+          context_->getAttribute(primitives[index + 1], "result") ||
+      context_->getAttribute(primitives[index + 3], "in") !=
+          context_->getAttribute(primitives[index + 2], "result")) {
+    return 0;
+  }
+  const auto currentInput = context_->getAttribute(primitives[index], "in");
+  if (!currentFilterResult.empty() && currentInput != currentFilterResult) {
+    return 0;
+  }
+
+  auto [blurX, blurY] = context_->parseFilterBlur(primitives[index + 1]);
+  auto [offsetX, offsetY] = context_->parseFilterOffset(primitives[index + 2]);
+  auto color = context_->parseFilterColorMatrix(primitives[index + 3]);
+  auto* filter = context_->createDropShadow(offsetX, offsetY, blurX, blurY, color, false);
+  context_->registerFilterAnimationTarget(filter, primitives[index + 1], primitives[index + 2]);
+  filters.push_back(filter);
+  return 5;
+}
+
 size_t SVGFilterParser::parseBlurFirstShadow(
     const std::vector<std::shared_ptr<DOMNode>>& primitives, size_t index, bool shadowOnly,
     std::vector<LayerFilter*>& filters) {
@@ -392,10 +458,15 @@ size_t SVGFilterParser::parseOffsetShadow(const std::vector<std::shared_ptr<DOMN
 
 size_t SVGFilterParser::parseForegroundBlur(const std::vector<std::shared_ptr<DOMNode>>& primitives,
                                             size_t index, bool blurMergesWithSource,
+                                            const std::string& currentFilterResult,
+                                            int currentFilterPrimitiveIndex,
                                             std::vector<LayerFilter*>& filters) {
   const auto& node = primitives[index];
   const std::string in = context_->getAttribute(node, "in");
-  bool sourceGraphic = in == "SourceGraphic" || (in.empty() && index == 0);
+  bool sourceGraphic =
+      in == "SourceGraphic" || (in.empty() && index == 0) ||
+      (!currentFilterResult.empty() && in == currentFilterResult) ||
+      (in.empty() && currentFilterPrimitiveIndex == static_cast<int>(index) - 1);
   if (!sourceGraphic && index > 0 && primitives[index - 1]->name == "feBlend") {
     sourceGraphic = isBlendOfSourceGraphic(primitives, index - 1);
   }
@@ -412,6 +483,76 @@ size_t SVGFilterParser::parseForegroundBlur(const std::vector<std::shared_ptr<DO
   return 1;
 }
 
+size_t SVGFilterParser::parseTexture(
+    const std::vector<std::shared_ptr<DOMNode>>& primitives, size_t index,
+    const std::string& currentFilterResult, std::vector<LayerFilter*>& filters) {
+  const auto& displacement = primitives[index];
+  const auto input = context_->getAttribute(displacement, "in", "SourceGraphic");
+  if (!currentFilterResult.empty() && input != currentFilterResult) {
+    return 0;
+  }
+
+  const auto noiseResult = context_->getAttribute(displacement, "in2");
+  std::shared_ptr<DOMNode> turbulence;
+  for (const auto& primitive : primitives) {
+    if (primitive->name == "feTurbulence" &&
+        context_->getAttribute(primitive, "result") == noiseResult) {
+      turbulence = primitive;
+      break;
+    }
+  }
+  if (!turbulence) {
+    return 0;
+  }
+
+  const auto frequency = ParseFloatList(context_->getAttribute(turbulence, "baseFrequency"));
+  if (frequency.empty() || !IsFinitePositive(frequency[0]) ||
+      (frequency.size() > 1 && !IsFinitePositive(frequency[1])) ||
+      context_->getAttribute(turbulence, "type") != "fractalNoise" ||
+      context_->getAttribute(turbulence, "numOctaves", "3") != "3" ||
+      context_->getAttribute(displacement, "xChannelSelector") != "R" ||
+      context_->getAttribute(displacement, "yChannelSelector") != "G") {
+    return 0;
+  }
+
+  auto* texture = context_->_document->makeNode<TextureFilter>();
+  texture->sizeX = 1.0f / frequency[0];
+  texture->sizeY = frequency.size() > 1 ? 1.0f / frequency[1] : texture->sizeX;
+  texture->sizeX = ParseFloatOr(context_->getAttribute(turbulence, "data-pagx-size-x"),
+                                texture->sizeX);
+  texture->sizeY = ParseFloatOr(context_->getAttribute(turbulence, "data-pagx-size-y"),
+                                texture->sizeY);
+  texture->sizeX = std::clamp(texture->sizeX, 0.0f, 100.0f);
+  texture->sizeY = std::clamp(texture->sizeY, 0.0f, 100.0f);
+  const float scale = ParseFloatOr(context_->getAttribute(displacement, "scale"), 0.0f);
+  texture->radius = std::clamp(std::fabs(scale) * 0.5f, 0.0f, 100.0f);
+  const auto originalSeed = context_->getAttribute(turbulence, "data-pagx-seed");
+  const auto seedText =
+      originalSeed.empty() ? context_->getAttribute(turbulence, "seed", "0") : originalSeed;
+  texture->seed = static_cast<uint32_t>(std::strtoull(seedText.c_str(), nullptr, 10));
+  texture->clipToShape =
+      context_->getAttribute(turbulence, "data-pagx-clip-to-shape", "false") == "true";
+
+  size_t consumed = 1;
+  auto displacedResult = context_->getAttribute(displacement, "result");
+  if (index + consumed < primitives.size() &&
+      primitives[index + consumed]->name == "feComponentTransfer" &&
+      context_->getAttribute(primitives[index + consumed], "in") == displacedResult) {
+    displacedResult = context_->getAttribute(primitives[index + consumed], "result");
+    ++consumed;
+  }
+  if (index + consumed < primitives.size() &&
+      primitives[index + consumed]->name == "feComposite" &&
+      context_->getAttribute(primitives[index + consumed], "in") == displacedResult &&
+      context_->getAttribute(primitives[index + consumed], "in2") == input &&
+      context_->getAttribute(primitives[index + consumed], "operator") == "atop") {
+    texture->clipToShape = true;
+    ++consumed;
+  }
+  filters.push_back(texture);
+  return consumed;
+}
+
 size_t SVGFilterParser::parseNoise(const std::vector<std::shared_ptr<DOMNode>>& primitives,
                                    std::vector<LayerFilter*>& filters) {
   std::shared_ptr<DOMNode> turbulence;
@@ -426,6 +567,9 @@ size_t SVGFilterParser::parseNoise(const std::vector<std::shared_ptr<DOMNode>>& 
   for (const auto& primitive : primitives) {
     if (!primitive) {
       continue;
+    }
+    if (primitive->name == "feDisplacementMap") {
+      return 0;
     }
     if (primitive->name == "feTurbulence") {
       turbulence = primitive;

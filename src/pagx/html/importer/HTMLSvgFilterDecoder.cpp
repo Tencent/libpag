@@ -17,7 +17,9 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "pagx/html/importer/HTMLSvgFilterDecoder.h"
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <unordered_map>
 #include "pagx/PAGXDocument.h"
 #include "pagx/html/importer/HTMLDetail.h"
@@ -29,6 +31,7 @@
 #include "pagx/nodes/ColorMatrixFilter.h"
 #include "pagx/nodes/DropShadowFilter.h"
 #include "pagx/nodes/InnerShadowFilter.h"
+#include "pagx/nodes/TextureFilter.h"
 #include "pagx/svg/SVGBlendMode.h"
 #include "pagx/utils/StringParser.h"
 #include "pagx/xml/XMLDOM.h"
@@ -285,6 +288,7 @@ class FilterMatcher {
     if ((output = matchDropShadow(inputIndex, filter)) != kNoMatch) return output;
     if ((output = matchInnerShadow(inputIndex, filter)) != kNoMatch) return output;
     if ((output = matchBlend(inputIndex, filter)) != kNoMatch) return output;
+    if ((output = matchTexture(inputIndex, filter)) != kNoMatch) return output;
     if ((output = matchBlur(inputIndex, filter)) != kNoMatch) return output;
     if ((output = matchColorMatrix(inputIndex, filter)) != kNoMatch) return output;
     return kNoMatch;
@@ -401,6 +405,68 @@ class FilterMatcher {
       prim.consumed = true;
       filter = blur;
       return static_cast<int>(i);
+    }
+    return kNoMatch;
+  }
+
+  // ---- TextureFilter: feTurbulence -> feDisplacementMap [-> transfer -> atop]. ----
+  int matchTexture(int inputIndex, LayerFilter*& filter) {
+    for (size_t i = 0; i < _graph.primitives.size(); i++) {
+      auto& displacement = _graph.primitives[i];
+      if (displacement.consumed || !NameIs(displacement.node, "feDisplacementMap")) continue;
+      if (!readsInput(displacement, inputIndex)) continue;
+      if (Trim(Attr(displacement.node, "xChannelSelector")) != "R" ||
+          Trim(Attr(displacement.node, "yChannelSelector")) != "G") {
+        continue;
+      }
+
+      int noiseIndex = _graph.producerOf(displacement.in2);
+      if (noiseIndex < 0) continue;
+      auto& noise = _graph.primitives[static_cast<size_t>(noiseIndex)];
+      if (noise.consumed || !NameIs(noise.node, "feTurbulence") ||
+          Trim(Attr(noise.node, "type")) != "fractalNoise") {
+        continue;
+      }
+      auto frequency = ParseFloatList(Attr(noise.node, "baseFrequency"));
+      if (frequency.empty() || frequency[0] <= 0 || (frequency.size() > 1 && frequency[1] <= 0)) {
+        continue;
+      }
+
+      auto* texture = _document->makeNode<TextureFilter>();
+      texture->sizeX = 1.0f / frequency[0];
+      texture->sizeY = frequency.size() > 1 ? 1.0f / frequency[1] : texture->sizeX;
+      std::string sizeX = Trim(Attr(noise.node, "data-pagx-size-x"));
+      std::string sizeY = Trim(Attr(noise.node, "data-pagx-size-y"));
+      if (!sizeX.empty())
+        texture->sizeX = AttrFloat(noise.node, "data-pagx-size-x", texture->sizeX);
+      if (!sizeY.empty())
+        texture->sizeY = AttrFloat(noise.node, "data-pagx-size-y", texture->sizeY);
+      texture->sizeX = std::clamp(texture->sizeX, 0.0f, 100.0f);
+      texture->sizeY = std::clamp(texture->sizeY, 0.0f, 100.0f);
+      texture->radius = std::abs(AttrFloat(displacement.node, "scale", 0)) * 0.5f;
+      texture->radius = std::clamp(texture->radius, 0.0f, 100.0f);
+      auto originalSeed = Trim(Attr(noise.node, "data-pagx-seed"));
+      auto seedText = originalSeed.empty() ? Trim(Attr(noise.node, "seed")) : originalSeed;
+      texture->seed = static_cast<uint32_t>(std::strtoull(seedText.c_str(), nullptr, 10));
+      texture->clipToShape = Trim(Attr(noise.node, "data-pagx-clip-to-shape")) == "true";
+
+      noise.consumed = true;
+      displacement.consumed = true;
+      int output = static_cast<int>(i);
+      int transferIndex = consumerNamed(output, "feComponentTransfer");
+      if (transferIndex >= 0) {
+        int compositeIndex = consumerNamed(transferIndex, "feComposite");
+        if (compositeIndex >= 0 &&
+            Trim(Attr(_graph.primitives[static_cast<size_t>(compositeIndex)].node, "operator")) ==
+                "atop") {
+          _graph.primitives[static_cast<size_t>(transferIndex)].consumed = true;
+          _graph.primitives[static_cast<size_t>(compositeIndex)].consumed = true;
+          texture->clipToShape = true;
+          output = compositeIndex;
+        }
+      }
+      filter = texture;
+      return output;
     }
     return kNoMatch;
   }

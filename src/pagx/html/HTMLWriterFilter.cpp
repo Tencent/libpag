@@ -35,6 +35,7 @@
 #include "pagx/nodes/RadialGradient.h"
 #include "pagx/nodes/Rectangle.h"
 #include "pagx/nodes/SolidColor.h"
+#include "pagx/nodes/TextureFilter.h"
 #include "pagx/utils/ExporterUtils.h"
 #include "pagx/utils/StringParser.h"
 
@@ -111,7 +112,7 @@ std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters
         needSVG = true;
       }
     } else if (t == NodeType::InnerShadowFilter || t == NodeType::ColorMatrixFilter ||
-               t == NodeType::BlendFilter) {
+               t == NodeType::BlendFilter || t == NodeType::TextureFilter) {
       needSVG = true;
     }
   }
@@ -173,6 +174,13 @@ std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters
         signature += std::to_string(static_cast<int>(b->blendMode)) + "," + ColorToRGBA(b->color);
         break;
       }
+      case NodeType::TextureFilter: {
+        auto t = static_cast<const TextureFilter*>(f);
+        signature += CssFloatToString(t->sizeX) + "," + CssFloatToString(t->sizeY) + "," +
+                     CssFloatToString(t->radius) + "," + std::to_string(t->seed) + "," +
+                     (t->clipToShape ? "1" : "0");
+        break;
+      }
       default:
         break;
     }
@@ -185,10 +193,17 @@ std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters
   std::string fid = _ctx->nextId("filter");
   _defs->openTag("filter");
   _defs->addAttr("id", fid);
-  _defs->addAttr("x", "-50%");
-  _defs->addAttr("y", "-50%");
-  _defs->addAttr("width", "200%");
-  _defs->addAttr("height", "200%");
+  float filterExtent = 50;
+  for (const auto* filter : filters) {
+    if (filter->nodeType() == NodeType::TextureFilter) {
+      filterExtent =
+          std::max(filterExtent, std::ceil(static_cast<const TextureFilter*>(filter)->radius));
+    }
+  }
+  _defs->addAttr("x", "-" + CssFloatToString(filterExtent) + "%");
+  _defs->addAttr("y", "-" + CssFloatToString(filterExtent) + "%");
+  _defs->addAttr("width", CssFloatToString(100.0f + 2.0f * filterExtent) + "%");
+  _defs->addAttr("height", CssFloatToString(100.0f + 2.0f * filterExtent) + "%");
   _defs->addAttr("color-interpolation-filters", "sRGB");
   _defs->closeTagStart();
 
@@ -414,6 +429,69 @@ std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters
         // Blend preserves the alpha shape it was clipped against.
         alphaResult = alphaIn;
         alphaDirty = false;
+        break;
+      }
+      case NodeType::TextureFilter: {
+        auto texture = static_cast<const TextureFilter*>(f);
+        if (!std::isfinite(texture->sizeX) || !std::isfinite(texture->sizeY) ||
+            !std::isfinite(texture->radius)) {
+          break;
+        }
+        const auto sizeX = std::clamp(texture->sizeX, 0.0f, 100.0f);
+        const auto sizeY = std::clamp(texture->sizeY, 0.0f, 100.0f);
+        const auto radius = std::clamp(texture->radius, 0.0f, 100.0f);
+        const auto fallbackSize = 25.0f;
+        const auto frequencyX = 1.0f / (sizeX > 0.0f ? sizeX : fallbackSize);
+        const auto frequencyY = 1.0f / (sizeY > 0.0f ? sizeY : fallbackSize);
+        const auto effectiveRadius = sizeX > 0.0f && sizeY > 0.0f ? radius : 0.0f;
+        std::string i = std::to_string(si++);
+        std::string noiseId = "textureNoise" + i;
+        _defs->openTag("feTurbulence");
+        _defs->addAttr("baseFrequency",
+                       CssFloatToString(frequencyX) + " " + CssFloatToString(frequencyY));
+        _defs->addAttr("type", "fractalNoise");
+        _defs->addAttr("numOctaves", "3");
+        _defs->addAttr("seed", std::to_string(TextureSVGSeed(texture->seed)));
+        _defs->addAttr("data-pagx-seed", std::to_string(texture->seed));
+        _defs->addAttr("data-pagx-size-x", CssFloatToString(sizeX));
+        _defs->addAttr("data-pagx-size-y", CssFloatToString(sizeY));
+        _defs->addAttr("data-pagx-clip-to-shape", texture->clipToShape ? "true" : "false");
+        _defs->addAttr("result", noiseId);
+        _defs->closeTagSelfClosing();
+
+        std::string displacedId = "textureDisplaced" + i;
+        _defs->openTag("feDisplacementMap");
+        _defs->addAttr("in", currentInput);
+        _defs->addAttr("in2", noiseId);
+        _defs->addAttr("scale", CssFloatToString(2.0f * effectiveRadius));
+        _defs->addAttr("xChannelSelector", "R");
+        _defs->addAttr("yChannelSelector", "G");
+        _defs->addAttr("result", displacedId);
+        _defs->closeTagSelfClosing();
+        if (texture->clipToShape) {
+          std::string validId = "textureValid" + i;
+          _defs->openTag("feComponentTransfer");
+          _defs->addAttr("in", displacedId);
+          _defs->addAttr("result", validId);
+          _defs->closeTagStart();
+          _defs->openTag("feFuncA");
+          _defs->addAttr("type", "discrete");
+          _defs->addAttr("tableValues", TextureClipAlphaTable());
+          _defs->closeTagSelfClosing();
+          _defs->closeTag();
+
+          std::string clippedId = "textureClipped" + i;
+          _defs->openTag("feComposite");
+          _defs->addAttr("in", validId);
+          _defs->addAttr("in2", currentInput);
+          _defs->addAttr("operator", "atop");
+          _defs->addAttr("result", clippedId);
+          _defs->closeTagSelfClosing();
+          currentInput = clippedId;
+        } else {
+          currentInput = displacedId;
+        }
+        alphaDirty = true;
         break;
       }
       default:

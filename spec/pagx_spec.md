@@ -983,7 +983,7 @@ Layer child elements are automatically categorized into five collections by type
 |-------------------|----------|-------------|
 | VectorElement | contents | Geometry elements, modifiers, painters (participate in accumulation processing) |
 | LayerStyle | styles | DropShadowStyle, InnerShadowStyle, BackgroundBlurStyle, NoiseStyle, GlassStyle |
-| LayerFilter | filters | BlurFilter, DropShadowFilter, InnerShadowFilter, BlendFilter, ColorMatrixFilter, NoiseFilter |
+| LayerFilter | filters | BlurFilter, DropShadowFilter, InnerShadowFilter, BlendFilter, ColorMatrixFilter, NoiseFilter, TextureFilter |
 | `<Timelines>` | timelines | Container of `<Animation ref="@id" playing="..."/>` and `<StateMachine ref="@id"/>` entries that drive animations or state machines on the referenced Composition |
 | Layer | children | Nested child layers |
 
@@ -1319,6 +1319,18 @@ Transforms colors using a 4×5 color matrix.
 #### 5.4.6 NoiseFilter
 
 Overlays procedural Perlin noise on the layer. Accepts the same noise parameters as NoiseStyle (§5.3.4).
+
+#### 5.4.7 TextureFilter
+
+Displaces the layer content with a procedural GPU noise texture.
+
+| Attribute | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `sizeX` | float | 25 | Horizontal texture cell size in layer-local units in [0, 100]; zero is identity |
+| `sizeY` | float | 25 | Vertical texture cell size in layer-local units in [0, 100]; zero is identity |
+| `radius` | float | 20 | Maximum displacement in layer-local units in [0, 100] |
+| `seed` | uint32 | 0 | Deterministic texture pattern selector |
+| `clipToShape` | boolean | true | Preserve the input alpha while displacing RGB |
 
 ### 5.5 Clipping and Masking
 
@@ -2956,7 +2968,7 @@ This appendix describes node categorization and nesting rules.
 | **ViewModel** | `ViewModel`, `Property`, `DataBind`, `DataConverter` | ViewModel schema and data binding definitions. |
 | **Color Sources** | `SolidColor`, `LinearGradient`, `RadialGradient`, `ConicGradient`, `DiamondGradient`, `ImagePattern`, `ColorStop` | Color definitions used by painters. |
 | **Layer Styles** | `DropShadowStyle`, `InnerShadowStyle`, `BackgroundBlurStyle`, `NoiseStyle`, `GlassStyle` | Visual effects applied to Layer content. |
-| **Layer Filters** | `BlurFilter`, `DropShadowFilter`, `InnerShadowFilter`, `BlendFilter`, `ColorMatrixFilter`, `NoiseFilter` | Post-processing effects applied to composited Layer. |
+| **Layer Filters** | `BlurFilter`, `DropShadowFilter`, `InnerShadowFilter`, `BlendFilter`, `ColorMatrixFilter`, `NoiseFilter`, `TextureFilter` | Post-processing effects applied to composited Layer. |
 | **Geometry Elements** | `Rectangle`, `Ellipse`, `Polystar`, `Path`, `Text`, `GlyphRun` | Drawable geometry (shapes and text). Must be inside Layer/Group. |
 | **Modifiers** | `TrimPath`, `RoundCorner`, `MergePath`, `TextModifier`, `RangeSelector`, `TextPath`, `Repeater` | Transform or combine geometry and text. |
 | **Painters** | `Fill`, `Stroke` | Apply color/gradient to geometry. Must be inside Layer/Group. |
@@ -2973,7 +2985,7 @@ pagx (required attributes: width, height)
 │   ├── <svg>* (import directive, see §7)
 │   ├── Timelines? → Animation* (ref="@id", playing) or StateMachine* (ref="@id")
 │   ├── LayerStyle* (DropShadow / InnerShadow / BackgroundBlur / Noise / Glass)
-│   ├── LayerFilter* (Blur / DropShadow / InnerShadow / Blend / ColorMatrix / Noise)
+│   ├── LayerFilter* (Blur / DropShadow / InnerShadow / Blend / ColorMatrix / Noise / Texture)
 │   └── Layer* (child layers, recursive)
 │
 ├── Resources (optional, reusable definitions)

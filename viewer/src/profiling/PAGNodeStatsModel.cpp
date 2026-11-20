@@ -86,6 +86,7 @@ static QString GetNodeCategory(pagx::NodeType type) {
     case pagx::NodeType::BlendFilter:
     case pagx::NodeType::ColorMatrixFilter:
     case pagx::NodeType::NoiseFilter:
+    case pagx::NodeType::TextureFilter:
       return "Effects";
     default:
       return "Other";

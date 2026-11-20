@@ -893,6 +893,37 @@
     <xs:attribute name="opacity" type="xs:decimal" default="0.15"/>
   </xs:complexType>
 
+  <!-- TextureFilter -->
+  <xs:complexType name="TextureFilterType">
+    <xs:attributeGroup ref="CommonAttributes"/>
+    <xs:attribute name="sizeX" default="25">
+      <xs:simpleType>
+        <xs:restriction base="xs:decimal">
+          <xs:minInclusive value="0"/>
+          <xs:maxInclusive value="100"/>
+        </xs:restriction>
+      </xs:simpleType>
+    </xs:attribute>
+    <xs:attribute name="sizeY" default="25">
+      <xs:simpleType>
+        <xs:restriction base="xs:decimal">
+          <xs:minInclusive value="0"/>
+          <xs:maxInclusive value="100"/>
+        </xs:restriction>
+      </xs:simpleType>
+    </xs:attribute>
+    <xs:attribute name="radius" default="20">
+      <xs:simpleType>
+        <xs:restriction base="xs:decimal">
+          <xs:minInclusive value="0"/>
+          <xs:maxInclusive value="100"/>
+        </xs:restriction>
+      </xs:simpleType>
+    </xs:attribute>
+    <xs:attribute name="seed" type="xs:unsignedInt" default="0"/>
+    <xs:attribute name="clipToShape" type="xs:boolean" default="true"/>
+  </xs:complexType>
+
   <!-- ========================= VectorElement Group ========================= -->
 
   <!-- Group of all VectorElements that can appear in Layer or Group -->
@@ -969,6 +1000,7 @@
       <xs:element name="BlendFilter" type="BlendFilterType"/>
       <xs:element name="ColorMatrixFilter" type="ColorMatrixFilterType"/>
       <xs:element name="NoiseFilter" type="NoiseFilterType"/>
+      <xs:element name="TextureFilter" type="TextureFilterType"/>
       <!-- Timeline drivers -->
       <xs:element name="Timelines" type="TimelinesType"/>
       <!-- Child Layers -->

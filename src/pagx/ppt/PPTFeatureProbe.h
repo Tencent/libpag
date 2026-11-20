@@ -39,6 +39,7 @@ struct PPTFeatureFlags {
   bool hasUnsupportedBlend = false;  // Blend mode outside of {Normal, Multiply, Screen, Darken,
                                      // Lighten} on a layer or BlendFilter in the layer chain.
   bool hasColorMatrix = false;       // ColorMatrixFilter on the layer.
+  bool hasTextureFilter = false;     // TextureFilter on the layer.
   bool hasWideGamutColor = false;    // Any ColorSource references a non-sRGB color space.
   bool hasDiamondGradient = false;   // OOXML has no diamond-gradient primitive; the closest preset
                                      // (rectangular path gradient) does not produce a diamond
@@ -76,7 +77,7 @@ struct PPTFeatureFlags {
   // preserving depth changes the offscreen group-opacity semantics, so the conservative raster
   // output is intentional.
   bool needsRasterization(bool bakeUnsupported) const {
-    if (hasTextPath || hasTextModifier || hasColorMatrix || hasConicGradient ||
+    if (hasTextPath || hasTextModifier || hasColorMatrix || hasTextureFilter || hasConicGradient ||
         hasDiamondGradient || hasShearTransform || hasPerspectiveTransform || hasPreserve3D) {
       return true;
     }

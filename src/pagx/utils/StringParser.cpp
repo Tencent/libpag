@@ -105,6 +105,8 @@ const char* NodeTypeName(NodeType type) {
       return "ColorMatrixFilter";
     case NodeType::NoiseFilter:
       return "NoiseFilter";
+    case NodeType::TextureFilter:
+      return "TextureFilter";
     case NodeType::Rectangle:
       return "Rectangle";
     case NodeType::Ellipse:

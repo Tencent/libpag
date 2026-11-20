@@ -66,6 +66,7 @@
 #include "pagx/nodes/Text.h"
 #include "pagx/nodes/TextBox.h"
 #include "pagx/nodes/TextPath.h"
+#include "pagx/nodes/TextureFilter.h"
 #include "pagx/svg/SVGBlendMode.h"
 #include "pagx/svg/SVGFeatureProbe.h"
 #include "pagx/svg/SVGNoiseUtils.h"
@@ -510,6 +511,8 @@ class SVGWriter {
   std::string writeNoiseMultiCore(float size, float density, float seed, float opacity,
                                   const std::string& id);
   void writeNoiseFilter(const NoiseFilter* noise, int& noiseIndex, std::string& currentSource);
+  void writeTextureFilter(const TextureFilter* texture, int& textureIndex,
+                          std::string& currentSource);
   void writeNoiseResultBlend(const std::string& clippedResult, const std::string& filterId,
                              BlendMode blendMode, std::string& currentSource);
   void writeNoiseStyleClip(const std::string& noiseResult, const std::string& styleId);
@@ -1425,11 +1428,75 @@ void SVGWriter::writeNoiseStyleClip(const std::string& noiseResult, const std::s
   _defs->closeElementSelfClosing();
 }
 
+void SVGWriter::writeTextureFilter(const TextureFilter* texture, int& textureIndex,
+                                   std::string& currentSource) {
+  if (!std::isfinite(texture->sizeX) || !std::isfinite(texture->sizeY) ||
+      !std::isfinite(texture->radius)) {
+    return;
+  }
+  const auto sizeX = std::clamp(texture->sizeX, 0.0f, 100.0f);
+  const auto sizeY = std::clamp(texture->sizeY, 0.0f, 100.0f);
+  const auto radius = std::clamp(texture->radius, 0.0f, 100.0f);
+  const auto fallbackSize = 25.0f;
+  const auto frequencyX = 1.0f / (sizeX > 0.0f ? sizeX : fallbackSize);
+  const auto frequencyY = 1.0f / (sizeY > 0.0f ? sizeY : fallbackSize);
+  const auto effectiveRadius = sizeX > 0.0f && sizeY > 0.0f ? radius : 0.0f;
+
+  auto filterId = std::to_string(textureIndex++);
+  auto noiseResult = "textureNoise" + filterId;
+  _defs->openElement("feTurbulence");
+  _defs->addAttribute("baseFrequency", FloatToString(frequencyX) + " " + FloatToString(frequencyY));
+  _defs->addAttribute("type", "fractalNoise");
+  _defs->addAttribute("numOctaves", "3");
+  _defs->addAttribute("seed", std::to_string(TextureSVGSeed(texture->seed)));
+  _defs->addAttribute("data-pagx-seed", std::to_string(texture->seed));
+  _defs->addAttribute("data-pagx-size-x", FloatToString(sizeX));
+  _defs->addAttribute("data-pagx-size-y", FloatToString(sizeY));
+  _defs->addAttribute("data-pagx-clip-to-shape", texture->clipToShape ? "true" : "false");
+  _defs->addAttribute("result", noiseResult);
+  _defs->closeElementSelfClosing();
+
+  auto displacedResult = "textureDisplaced" + filterId;
+  _defs->openElement("feDisplacementMap");
+  _defs->addAttribute("in", currentSource);
+  _defs->addAttribute("in2", noiseResult);
+  _defs->addAttribute("scale", FloatToString(2.0f * effectiveRadius));
+  _defs->addAttribute("xChannelSelector", "R");
+  _defs->addAttribute("yChannelSelector", "G");
+  _defs->addAttribute("result", displacedResult);
+  _defs->closeElementSelfClosing();
+  if (!texture->clipToShape) {
+    currentSource = displacedResult;
+    return;
+  }
+
+  auto clippedResult = "textureClipped" + filterId;
+  _defs->openElement("feComponentTransfer");
+  _defs->addAttribute("in", displacedResult);
+  _defs->addAttribute("result", clippedResult);
+  _defs->closeElementStart();
+  _defs->openElement("feFuncA");
+  _defs->addAttribute("type", "discrete");
+  _defs->addAttribute("tableValues", TextureClipAlphaTable());
+  _defs->closeElementSelfClosing();
+  _defs->closeElement();
+
+  auto atopResult = "textureAtop" + filterId;
+  _defs->openElement("feComposite");
+  _defs->addAttribute("in", clippedResult);
+  _defs->addAttribute("in2", currentSource);
+  _defs->addAttribute("operator", "atop");
+  _defs->addAttribute("result", atopResult);
+  _defs->closeElementSelfClosing();
+  currentSource = atopResult;
+}
+
 void SVGWriter::writeFilterList(const std::vector<LayerFilter*>& filters, int& shadowIndex,
                                 ShadowAggregate& agg, std::string& currentSource) {
   int colorMatrixIndex = 0;
   int blurIndex = 0;
   int noiseIndex = 0;
+  int textureIndex = 0;
   for (const auto* filter : filters) {
     switch (filter->nodeType()) {
       case NodeType::BlurFilter: {
@@ -1472,6 +1539,9 @@ void SVGWriter::writeFilterList(const std::vector<LayerFilter*>& filters, int& s
         break;
       case NodeType::NoiseFilter:
         writeNoiseFilter(static_cast<const NoiseFilter*>(filter), noiseIndex, currentSource);
+        break;
+      case NodeType::TextureFilter:
+        writeTextureFilter(static_cast<const TextureFilter*>(filter), textureIndex, currentSource);
         break;
       default:
         break;
@@ -1663,6 +1733,14 @@ std::string SVGWriter::writeFilterAndStyleDefs(const std::vector<LayerFilter*>& 
         marginRight = std::max(marginRight, ex + std::max(0.0f, shadow->offsetX));
         marginTop = std::max(marginTop, ey + std::max(0.0f, -shadow->offsetY));
         marginBottom = std::max(marginBottom, ey + std::max(0.0f, shadow->offsetY));
+        break;
+      }
+      case NodeType::TextureFilter: {
+        auto texture = static_cast<const TextureFilter*>(filter);
+        marginLeft = std::max(marginLeft, texture->radius);
+        marginRight = std::max(marginRight, texture->radius);
+        marginTop = std::max(marginTop, texture->radius);
+        marginBottom = std::max(marginBottom, texture->radius);
         break;
       }
       default:

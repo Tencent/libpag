@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -64,6 +65,17 @@ bool HasForegroundPainter(const std::vector<Element*>& contents);
  * spelling on every <text>/<span> reference, otherwise the browser cannot resolve the font.
  */
 std::string EscapeCssFontFamily(const std::string& family);
+
+/**
+ * Maps the full uint32 texture seed to a positive integer that is exactly representable by
+ * SVG's float seed attribute.
+ */
+uint32_t TextureSVGSeed(uint32_t seed);
+
+/**
+ * Returns the 255-entry discrete alpha table used by TextureFilter clipToShape.
+ */
+const std::string& TextureClipAlphaTable();
 
 /**
  * Escapes a font-family value for safe emission inside a CSS declaration wrapped in single

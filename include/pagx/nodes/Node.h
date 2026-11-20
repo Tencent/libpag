@@ -177,6 +177,10 @@ enum class NodeType {
    * A noise filter.
    */
   NoiseFilter,
+  /**
+   * A procedural texture displacement filter.
+   */
+  TextureFilter,
 
   // Elements (geometry, painters, modifiers, containers)
   /**

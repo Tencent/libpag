@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -80,6 +81,7 @@
 #include "pagx/nodes/TextBox.h"
 #include "pagx/nodes/TextModifier.h"
 #include "pagx/nodes/TextPath.h"
+#include "pagx/nodes/TextureFilter.h"
 #include "pagx/nodes/TransitionCondition.h"
 #include "pagx/nodes/TrimPath.h"
 #include "pagx/nodes/ViewModel.h"
@@ -212,6 +214,7 @@ static BlendFilter* ParseBlendFilter(const DOMNode* node, PAGXDocument* doc);
 static ColorMatrixFilter* ParseColorMatrixFilter(const DOMNode* node, PAGXDocument* doc);
 static NoiseStyle* ParseNoiseStyle(const DOMNode* node, PAGXDocument* doc);
 static NoiseFilter* ParseNoiseFilter(const DOMNode* node, PAGXDocument* doc);
+static TextureFilter* ParseTextureFilter(const DOMNode* node, PAGXDocument* doc);
 
 // A `mask="@id"` reference whose target Layer was not yet registered when the owning Layer was
 // parsed. A mask layer is commonly authored as a (later-parsed) descendant of the masked layer —
@@ -676,7 +679,7 @@ static Layer* ParseLayer(const DOMNode* node, PAGXDocument* doc) {
                     " DropShadowStyle, InnerShadowStyle, BackgroundBlurStyle, NoiseStyle,"
                     " GlassStyle,"
                     " BlurFilter, DropShadowFilter, InnerShadowFilter,"
-                    " BlendFilter, ColorMatrixFilter, NoiseFilter.");
+                    " BlendFilter, ColorMatrixFilter, NoiseFilter, TextureFilter.");
   }
 
   return layer;
@@ -746,7 +749,8 @@ static void ParseFilters(const DOMNode* node, Layer* layer, PAGXDocument* doc) {
                   "Element '" + current->name +
                       "' is not allowed in 'filters'."
                       " Expected: BlurFilter, DropShadowFilter,"
-                      " InnerShadowFilter, BlendFilter, ColorMatrixFilter, NoiseFilter.");
+                      " InnerShadowFilter, BlendFilter, ColorMatrixFilter, NoiseFilter,"
+                      " TextureFilter.");
     }
   }
 }
@@ -898,6 +902,9 @@ static LayerFilter* ParseLayerFilter(const DOMNode* node, PAGXDocument* doc) {
   }
   if (node->name == "NoiseFilter") {
     return ParseNoiseFilter(node, doc);
+  }
+  if (node->name == "TextureFilter") {
+    return ParseTextureFilter(node, doc);
   }
   return nullptr;
 }
@@ -2644,6 +2651,29 @@ static NoiseFilter* ParseNoiseFilter(const DOMNode* node, PAGXDocument* doc) {
     filter->secondColor = GetColorAttribute(node, "secondColor", doc);
   }
   filter->opacity = GetFloatAttribute(node, "opacity", Default<NoiseFilter>().opacity, doc);
+  return filter;
+}
+
+static TextureFilter* ParseTextureFilter(const DOMNode* node, PAGXDocument* doc) {
+  auto filter = makeNodeFromXML<TextureFilter>(node, doc);
+  if (!filter) {
+    return nullptr;
+  }
+  filter->sizeX = GetFloatAttribute(node, "sizeX", Default<TextureFilter>().sizeX, doc);
+  filter->sizeY = GetFloatAttribute(node, "sizeY", Default<TextureFilter>().sizeY, doc);
+  filter->radius = GetFloatAttribute(node, "radius", Default<TextureFilter>().radius, doc);
+  const auto normalize = [](float value, float fallback) {
+    if (!std::isfinite(value)) return fallback;
+    return std::clamp(value, 0.0f, 100.0f);
+  };
+  filter->sizeX = normalize(filter->sizeX, Default<TextureFilter>().sizeX);
+  filter->sizeY = normalize(filter->sizeY, Default<TextureFilter>().sizeY);
+  filter->radius = normalize(filter->radius, Default<TextureFilter>().radius);
+  auto seed = GetInt64Attribute(node, "seed", Default<TextureFilter>().seed, doc);
+  filter->seed =
+      static_cast<uint32_t>(std::clamp<int64_t>(seed, 0, std::numeric_limits<uint32_t>::max()));
+  filter->clipToShape =
+      GetBoolAttribute(node, "clipToShape", Default<TextureFilter>().clipToShape, doc);
   return filter;
 }
 
