@@ -676,6 +676,27 @@ const Element* ModifierResolver::sourceOf(const Element* baked) const {
   return iter->second.front();
 }
 
+void ModifierResolver::setRepeaterCopiesOverride(const Repeater* repeater, float copies) {
+  if (repeater == nullptr) {
+    return;
+  }
+  repeaterCopiesOverrides[repeater] = copies;
+}
+
+bool ModifierResolver::repeaterCopyOf(const Element* element, const Repeater** repeater,
+                                      size_t* copyIndex) const {
+  if (element == nullptr || repeater == nullptr || copyIndex == nullptr) {
+    return false;
+  }
+  auto identity = repeaterIdentities.find(element);
+  if (identity == repeaterIdentities.end()) {
+    return false;
+  }
+  *repeater = static_cast<const Repeater*>(identity->second.repeater);
+  *copyIndex = identity->second.copyIndex;
+  return *repeater != nullptr;
+}
+
 std::vector<const Element*> ModifierResolver::sourcesOf(const Element* baked) const {
   std::vector<const Element*> sources;
   for (const auto& provenance : provenanceOf(baked)) {
@@ -1094,6 +1115,10 @@ std::vector<Element*> ModifierResolver::resolveElements(const std::vector<Elemen
       case NodeType::Repeater: {
         auto* rep = static_cast<const Repeater*>(element);
         float copiesF = rep->copies;
+        if (auto override = repeaterCopiesOverrides.find(rep);
+            override != repeaterCopiesOverrides.end()) {
+          copiesF = override->second;
+        }
         if (!std::isfinite(copiesF) || !std::isfinite(rep->offset) ||
             !std::isfinite(rep->position.x) || !std::isfinite(rep->position.y) ||
             !std::isfinite(rep->rotation) || !std::isfinite(rep->scale.x) ||

@@ -1596,7 +1596,7 @@ cmake --build cmake-build-debug --target HTMLTest
 | T07 | M1/M2/M4.0、F1/2/3/4/13/14/16/17 | ImplementedUnverified：Default/Named/All 根选择按声明序、未选 SM 不全局拒绝、逐 Composition 实例 timeline offset/pause 覆盖、Layer channel priority 已落地并有回归；本轮修复 root timeline 误取 Composition slot 同 id timeline 的偏移污染。oracle/resource fanout/mix 仍 Pending |
 | T08 | M2/M3、F6/7/8/14/15/18 | ImplementedUnverified：actual driver 绑定、gate/紧凑 animate、可见性离散轨、Hold、Strict/BestEffort、masked channel 跳过与 `keyTimes` 精度已完成；`PAGXSVGTest` 的 T08 用例全绿，`PAGXSVGAnimationTest` 通过。连续误差证书、事件时钟、global sample budget、完整 StateMachine/effect 操作链 Pending |
 | T09 | M4/M5.4、F8/10/11/17 | Pending（部分落地）：TextModifier base/overlay paint、P3 转换与部分 paint 分支已有；所有 consumer 的颜色/effect/full bounds 与动态 closure 未完成 |
-| T10 | M5.0—M5.4、F10/11/13/17/18 | Pending（部分落地）：固定拓扑 Polystar/Trim/RoundCorner、8 段 Bezier 采样与部分 geometry 轨道已有；Trim/RoundCorner/Polystar pointCount 已改为逐帧 discrete；本轮 Merge 后的单条 d 轨道可由多个 authored source 共同驱动，Polystar 的几何通道改为穿过 Trim/RoundCorner 链重烘焙。Selector/TextModifier 动态几何、Repeater copies 结构轨道与完整最终 d/shaping 正例未完成 |
+| T10 | M5.0—M5.4、F10/11/13/17/18 | Pending（部分落地）：固定拓扑 Polystar/Trim/RoundCorner、8 段 Bezier 采样与部分 geometry 轨道已有；Trim/RoundCorner/Polystar pointCount 已改为逐帧 discrete；Merge 后的单条 d 轨道可由多个 authored source 共同驱动，Polystar 的几何通道改为穿过 Trim/RoundCorner 链重烘焙；Repeater `copies` 已按时间线最大份数预建副本，用逐 copy 离散 opacity 轨道表达出现/消失与末副本分数 ramp。Selector/TextModifier 动态几何、Repeater offset/变换/alpha 通道与完整最终 d/shaping 正例未完成 |
 | T11 | S6/M6、ST32/41/43/46、F12/17/18 | ImplementedUnverified：共享会话预算、prepared/预算诊断、Repeater 超预算确定拒绝与 `maxOutputBytes` 拒绝已贯通；本轮新增 `SVGChannelDescriptor`，Plan、ledger 与生成文档共用同一判定，包含 N/G/B/U、representation、静态前置、reject flags 与 author/runtime schema。SDK/CLI 全选项正交、ToFile 事务故障矩阵、逐站点诊断仍 Pending |
 | T12 | 全部ST1—ST46、F1—F18、C/A/TP全集 | Pending（实测进行中）：完整 `PAGFullTest_OpenGL` 3151/3154；`HTMLTest` 四套语料 baseline gate 全 PASS；`SVGBrowserTextTest` 2/2 PASS（含 `constraint_textbox` 静态证书）；`SVGBrowserTest` 已切换到静态证书用例并通过；`SVGBrowserAnimCertifiedTest` 5/5 PASS；`SVGBrowserAnimTest` 7/13，剩余为 certified 已覆盖的 5 例与 filter 的 `shadow`；`SVGExport_MultiRoundTrip` 已通过；`Contents` 两例与 ModifierResolver 两例已迁移。仅剩 3 个基线测试（4 个 HTML key、GroupAlpha、svg_refStyle）需要 `/accept-baseline`；tgfx 源码链接、DEPS 干净复现、Metal/PPT 视觉环境仍未完成 |
 
@@ -1899,3 +1899,10 @@ T10 动画椭圆描边对齐（2026-11-19）：
 - `SVGAnimationWriter::EllipseAnimationBounds` 用 position/size 通道的关键帧极值求蒙版覆盖范围，避免动画尺寸越出静态 bounds 后被蒙版裁掉。
 - 新增 `SVGExport_AnimEllipseInsideStrokeKeepsGeometryHost`：Inside/Outside 各断言两个椭圆宿主、两条 `rx` 轨道与 clip/mask；`PAGXSVGTest`/`PAGXSVGAnimationTest`/`PAGXPreparedSVGTest`/`PAGXUtilsTest` 合计 639/640（唯一失败为缺基线）。
 - 新增 `SVGExport_AnimMergedTrimChainKeepsEveryBinding`：Merge 结果同时受 shape 通道与 TrimPath 驱动时只产生一条 `calcMode="discrete"` 的 d 轨道，锚点/裁剪随每帧重烘焙。
+
+T10 Repeater 结构轨道（2026-11-20）：
+- `Repeater.copies` 从 Planned 改为 Supported（G/sampled-data）。导出前按 `copies` 通道的关键帧极值取 `ceil(max)`，通过 `ModifierResolver::setRepeaterCopiesOverride` 预建所有可达副本；每帧 `copies` 小于某副本 index 时该副本以 0 透明度隐藏。
+- 每个副本的 alpha 完全复刻 tgfx `Repeater::apply`：`n=ceil(copies)`、`alphaT=(i+offset)/n`、末副本再乘 `copies-i`；范围含负数或非有限值时确定拒绝。逐帧采样后写成 `calcMode="discrete"` 的 `fill-opacity`/`stroke-opacity` 轨道，保留整数边界处所有副本的跳变。
+- 副本上下文按累加几何条目传递，painter 只乘一次 copy factor；`resolveIfEnabled` 在每次 scope 解析前注入 copies override，`reportBakedAnimates` 将 copies 通道视为已被副本轨道消费。
+- 限制：同一副本内的 painter 若自身带 opacity/color 动画会与副本轨道争用同一属性，Strict 下以 `repeater-copies` 拒绝；offset/position/rotation/scale/startAlpha/endAlpha 动画仍未实现。
+- 新增 `SVGExport_AnimRepeaterCopiesStructure`（2→4：4 个预建副本、初始隐藏两份、末副本 0.4 ramp、discrete）与 `SVGExport_AnimRepeaterCopiesWithPainterAnimationRejected`；SVG/utils/CLI/resource 六个相关套件 974/975（唯一失败为缺基线）。

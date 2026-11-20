@@ -5917,6 +5917,102 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimMergedTrimChainKeepsEveryBinding) {
   EXPECT_NE(values.find(';'), values.rfind(';')) << values;
 }
 
+// T10: an animated Repeater copies channel pre-builds every reachable copy and hides the inactive
+// ones with per-copy opacity steps; the last copy also carries the fractional ramp remaining.
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimRepeaterCopiesStructure) {
+  auto doc = pagx::PAGXDocument::Make(300, 100);
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  auto* rect = doc->makeNode<pagx::Rectangle>("rect");
+  rect->position = {30, 50};
+  rect->size = {20, 20};
+  rect->updateSize(nullptr);
+  auto* repeater = doc->makeNode<pagx::Repeater>("rep");
+  repeater->copies = 2;
+  repeater->position = {50, 0};
+  repeater->startAlpha = 1.0f;
+  repeater->endAlpha = 0.2f;
+  repeater->order = pagx::RepeaterOrder::AboveOriginal;
+  auto* fill = doc->makeNode<pagx::Fill>("fill");
+  auto* solid = doc->makeNode<pagx::SolidColor>("color");
+  solid->color = {0.2f, 0.4f, 1.0f, 1.0f};
+  fill->color = solid;
+  layer->contents = {rect, repeater, fill};
+  doc->layers.push_back(layer);
+
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "rep");
+  auto* channel = MakeChannel<float>(doc.get(), object, "copies");
+  channel->keyframes.push_back({0, 2.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  channel->keyframes.push_back({60, 4.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachTimeline(layer, "anim");
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty());
+  std::vector<std::string> tracks = {};
+  size_t pos = 0;
+  while ((pos = svg.find("attributeName=\"fill-opacity\"", pos)) != std::string::npos) {
+    auto valuesStart = svg.find("values=\"", pos);
+    ASSERT_NE(valuesStart, std::string::npos) << svg;
+    valuesStart += 8;
+    auto valuesEnd = svg.find('"', valuesStart);
+    ASSERT_NE(valuesEnd, std::string::npos) << svg;
+    tracks.push_back(svg.substr(valuesStart, valuesEnd - valuesStart));
+    pos = valuesEnd;
+  }
+  ASSERT_EQ(tracks.size(), 4u) << svg;
+  EXPECT_EQ(tracks[0].rfind("1", 0), 0u) << tracks[0];
+  EXPECT_EQ(tracks[1].rfind("0.6", 0), 0u) << tracks[1];
+  EXPECT_EQ(tracks[2].rfind("0", 0), 0u) << tracks[2];
+  EXPECT_EQ(tracks[3].rfind("0", 0), 0u) << tracks[3];
+  // The fourth copy appears only once `copies` crosses three.
+  auto lastStart = tracks[3].find(';');
+  ASSERT_NE(lastStart, std::string::npos) << tracks[3];
+  EXPECT_NE(tracks[3].substr(lastStart + 1), std::string("0")) << tracks[3];
+  EXPECT_NE(svg.find("calcMode=\"discrete\""), std::string::npos) << svg;
+}
+
+// T10: per-copy opacity tracks own fill-opacity, so a painter that animates the same attribute is
+// rejected instead of emitting two competing animations.
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimRepeaterCopiesWithPainterAnimationRejected) {
+  auto doc = pagx::PAGXDocument::Make(300, 100);
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  auto* rect = doc->makeNode<pagx::Rectangle>("rect");
+  rect->position = {30, 50};
+  rect->size = {20, 20};
+  rect->updateSize(nullptr);
+  auto* repeater = doc->makeNode<pagx::Repeater>("rep");
+  repeater->copies = 2;
+  repeater->position = {50, 0};
+  auto* fill = doc->makeNode<pagx::Fill>("fill");
+  auto* solid = doc->makeNode<pagx::SolidColor>("color");
+  solid->color = {0.2f, 0.4f, 1.0f, 1.0f};
+  fill->color = solid;
+  layer->contents = {rect, repeater, fill};
+  doc->layers.push_back(layer);
+
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* repeaterObject = MakeAnimationObject(doc.get(), animation, "rep");
+  auto* copiesChannel = MakeChannel<float>(doc.get(), repeaterObject, "copies");
+  copiesChannel->keyframes.push_back({0, 2.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  copiesChannel->keyframes.push_back({60, 4.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  auto* fillObject = MakeAnimationObject(doc.get(), animation, "fill");
+  auto* alphaChannel = MakeChannel<float>(doc.get(), fillObject, "alpha");
+  alphaChannel->keyframes.push_back({0, 1.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  alphaChannel->keyframes.push_back({60, 0.5f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachTimeline(layer, "anim");
+
+  pagx::SVGExportOptions options = {};
+  std::vector<pagx::SVGDiagnostic> diagnostics = {};
+  options.diagnostics = &diagnostics;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  EXPECT_TRUE(svg.empty());
+  bool rejected = false;
+  for (const auto& diagnostic : diagnostics) {
+    rejected = rejected || diagnostic.reasonCode == "repeater-copies";
+  }
+  EXPECT_TRUE(rejected);
+}
+
 // T10: an animated Polystar must pass through its TrimPath chain. The standalone polystar track
 // would emit closed outlines and silently drop the trim.
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimPolystarRotationWithTrimBakesChain) {

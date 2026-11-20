@@ -667,6 +667,13 @@ class PreparedDrawCollector : public tgfx::VectorDrawSink {
   bool hasMultiplePaints = false;
 };
 
+// Active Repeater copy whose per-copy occupancy/alpha is emitted as opacity tracks.
+struct RepeaterCopyContext {
+  const Repeater* repeater = nullptr;
+  size_t copyIndex = 0;
+  float factor = 1.0f;
+};
+
 class SVGWriter {
   friend class SVGExporter;
 
@@ -776,6 +783,11 @@ class SVGWriter {
   std::unordered_map<const Element*, const std::vector<Element*>*> _elementScopes = {};
   SVGSampledDataTrack _pendingBakedTrack = {};
 
+  // Active pre-built Repeater copy; painters inside it carry per-copy opacity tracks.
+  const RepeaterCopyContext* _pendingRepeaterCopy = nullptr;
+  float _pendingFillBaseAlpha = 1.0f;
+  float _pendingStrokeBaseAlpha = 1.0f;
+
   // Total transform applied to the mask layer body while a <mask> / <clipPath> def is being
   // written. Set by writeMaskOrClipDef so the content writers do not have to recompute it.
   Matrix _maskContentTransform = {};
@@ -808,12 +820,38 @@ class SVGWriter {
     // Modifiers are always resolved. Skipping them does not keep the content editable: Polystar,
     // TrimPath and Repeater have no SVG counterpart, so the shapes simply disappear from the
     // output. A wrong picture is worse than a baked one.
+    applyRepeaterCopiesOverrides(elements);
     std::vector<Element*> resolved = _resolver.resolve(elements);
     for (auto* element : resolved) {
       _elementScopes[element] = &elements;
     }
     reportBakedAnimates(elements, resolved);
     return resolved;
+  }
+
+  /**
+   * Pre-builds every copy an animated `copies` track can reach, so the writer can hide the
+   * inactive ones with opacity steps instead of rebuilding the scope.
+   */
+  void applyRepeaterCopiesOverrides(const std::vector<Element*>& elements) {
+    for (auto* element : elements) {
+      if (element == nullptr || element->nodeType() != NodeType::Repeater) {
+        continue;
+      }
+      auto* repeater = static_cast<const Repeater*>(element);
+      if (!_animWriter.HasRepeaterCopiesAnimates(repeater)) {
+        continue;
+      }
+      float maxCopies = _animWriter.MaxRepeaterCopies(repeater);
+      if (maxCopies < 0.0f) {
+        addWarning("Repeater '" + repeater->id +
+                       "' animates copies outside the supported non-negative range.",
+                   "repeater-copies", SVGDiagnosticAction::Rejected);
+        _rejected = true;
+        continue;
+      }
+      _resolver.setRepeaterCopiesOverride(repeater, maxCopies);
+    }
   }
 
   // A path modifier replaces the authored element with baked geometry, so any animation bound to
@@ -878,6 +916,11 @@ class SVGWriter {
       if (!kept && _animWriter.CanBakeModifier(element)) {
         kept = true;
       }
+      // An animated Repeater copies channel is consumed by the pre-built copy opacity tracks.
+      if (!kept && element->nodeType() == NodeType::Repeater &&
+          _animWriter.HasRepeaterCopiesAnimates(static_cast<const Repeater*>(element))) {
+        kept = true;
+      }
       if (kept) {
         continue;
       }
@@ -929,6 +972,11 @@ class SVGWriter {
     float alpha = 1.0f;
     const TextBox* textBox = nullptr;
     std::vector<SVGGroupTransformStep> animatedGroups = {};
+    // Pre-built Repeater copy this geometry belongs to, when its copies channel animates. The
+    // painter applies the factor once; the copy's own group alpha is not folded into `alpha`.
+    const Repeater* copyRepeater = nullptr;
+    size_t copyIndex = 0;
+    float copyFactor = 1.0f;
     // Paint overrides accumulated from TextModifiers for this Text. Empty means the text has no
     // override and can use the regular native/font/path emission.
     std::vector<GlyphPaintStyle> glyphStyles = {};
@@ -2882,6 +2930,14 @@ void SVGWriter::applyPaintColor(SVGBuilder& out, const char* paintAttr, const Co
   std::string paintStr = color ? getColorSourceRef(color, &alpha, shapeBounds) : "#000000";
   out.addAttribute(paintAttr, paintStr);
   float effectiveAlpha = alpha * painterAlpha * alphaMultiplier;
+  if (_pendingRepeaterCopy != nullptr) {
+    if (paintAttr != nullptr && std::strcmp(paintAttr, "fill") == 0) {
+      _pendingFillBaseAlpha = effectiveAlpha;
+    } else if (paintAttr != nullptr && std::strcmp(paintAttr, "stroke") == 0) {
+      _pendingStrokeBaseAlpha = effectiveAlpha;
+    }
+    effectiveAlpha *= _pendingRepeaterCopy->factor;
+  }
   std::string opacityAttr = paintAttr;
   opacityAttr += "-opacity";
   if (effectiveAlpha < 1.0f) {
@@ -2962,6 +3018,8 @@ void SVGWriter::applyFloodColor(const Color& color, const Node* owner, const cha
 
 void SVGWriter::applyPainters(SVGBuilder& out, const FillStrokeInfo& fs, const Rect& shapeBounds,
                               float alpha) {
+  _pendingFillBaseAlpha = 1.0f;
+  _pendingStrokeBaseAlpha = 1.0f;
   std::string p3Style;
   applyFillAttributes(out, fs.fill, shapeBounds, &p3Style, alpha);
   applyStrokeAttributes(out, fs.stroke, shapeBounds, &p3Style, alpha);
@@ -2987,8 +3045,20 @@ void SVGWriter::finishShapeElement(SVGBuilder& out, const FillStrokeInfo& fs, fl
   bool hasGroupOpacity =
       hasGroupAnimation && !_animWriter.HasPainterOpacityAnimates(fs.fill, fs.stroke) &&
       _animWriter.HasElementOpacityAnimates(_pendingGroupSteps->data(), _pendingGroupSteps->size());
+  bool hasCopyOpacity =
+      _pendingRepeaterCopy != nullptr && (fs.fill != nullptr || fs.stroke != nullptr);
+  if (hasCopyOpacity) {
+    // Two opacity writes on one attribute would fight; keep the copy track only when the painter
+    // has no opacity animation of its own.
+    if (_animWriter.HasPainterAnimates(fs.fill, fs.stroke) || hasGroupOpacity) {
+      addWarning("animated painters inside an animated Repeater copy are not supported.",
+                 "repeater-copies", SVGDiagnosticAction::Rejected);
+      _rejected = true;
+      hasCopyOpacity = false;
+    }
+  }
   if (!hasGroupAnimation && !hasGeometryAnimation && !hasPathDataAnimation &&
-      !hasPolystarDataAnimation && !hasBakedDataAnimation &&
+      !hasPolystarDataAnimation && !hasBakedDataAnimation && !hasCopyOpacity &&
       !_animWriter.HasPainterAnimates(fs.fill, fs.stroke)) {
     out.closeElementSelfClosing();
     return;
@@ -3021,6 +3091,11 @@ void SVGWriter::finishShapeElement(SVGBuilder& out, const FillStrokeInfo& fs, fl
                                               _pendingGroupSteps->size(), alpha, "stroke-opacity");
     }
   }
+  if (hasCopyOpacity) {
+    _animWriter.WriteRepeaterCopyOpacityAnimates(
+        out, _pendingRepeaterCopy->repeater, _pendingRepeaterCopy->copyIndex, _pendingFillBaseAlpha,
+        _pendingStrokeBaseAlpha, fs.fill != nullptr, fs.stroke != nullptr);
+  }
   _animWriter.WritePainterAnimates(out, fs.fill, fs.stroke, alpha);
   out.closeElement();
 }
@@ -3031,7 +3106,16 @@ void SVGWriter::finishTextElement(SVGBuilder& out, const FillStrokeInfo& fs, flo
   bool hasGroupOpacity =
       hasGroupAnimation && !_animWriter.HasPainterOpacityAnimates(fs.fill, fs.stroke) &&
       _animWriter.HasElementOpacityAnimates(_pendingGroupSteps->data(), _pendingGroupSteps->size());
-  if (!hasGroupAnimation && !_animWriter.HasPainterAnimates(fs.fill, fs.stroke)) {
+  bool hasCopyOpacity =
+      _pendingRepeaterCopy != nullptr && (fs.fill != nullptr || fs.stroke != nullptr);
+  if (hasCopyOpacity && (_animWriter.HasPainterAnimates(fs.fill, fs.stroke) || hasGroupOpacity)) {
+    addWarning("animated painters inside an animated Repeater copy are not supported.",
+               "repeater-copies", SVGDiagnosticAction::Rejected);
+    _rejected = true;
+    hasCopyOpacity = false;
+  }
+  if (!hasGroupAnimation && !hasCopyOpacity &&
+      !_animWriter.HasPainterAnimates(fs.fill, fs.stroke)) {
     out.closeElementWithText(content);
     return;
   }
@@ -3051,6 +3135,11 @@ void SVGWriter::finishTextElement(SVGBuilder& out, const FillStrokeInfo& fs, flo
       _animWriter.WriteElementOpacityAnimates(out, _pendingGroupSteps->data(),
                                               _pendingGroupSteps->size(), alpha, "stroke-opacity");
     }
+  }
+  if (hasCopyOpacity) {
+    _animWriter.WriteRepeaterCopyOpacityAnimates(
+        out, _pendingRepeaterCopy->repeater, _pendingRepeaterCopy->copyIndex, _pendingFillBaseAlpha,
+        _pendingStrokeBaseAlpha, fs.fill != nullptr, fs.stroke != nullptr);
   }
   _animWriter.WritePainterAnimates(out, fs.fill, fs.stroke, alpha);
   out.addTextContent(content);
@@ -5478,7 +5567,17 @@ void SVGWriter::processVectorScope(SVGBuilder& out, const std::vector<Element*>&
         // Every entry carries the alpha of the scope it was collected in, so geometry keeps a
         // Group's alpha even when the painter that finally draws it sits outside that Group.
         for (size_t i = scopeStart; i < accumulator.size(); ++i) {
-          emitGeometryWithFs(out, accumulator[i], painterFs, accumulator[i].alpha);
+          const auto& entry = accumulator[i];
+          RepeaterCopyContext copyContext = {};
+          const RepeaterCopyContext* previousCopy = _pendingRepeaterCopy;
+          if (entry.copyRepeater != nullptr) {
+            copyContext.repeater = entry.copyRepeater;
+            copyContext.copyIndex = entry.copyIndex;
+            copyContext.factor = entry.copyFactor;
+            _pendingRepeaterCopy = &copyContext;
+          }
+          emitGeometryWithFs(out, entry, painterFs, entry.alpha);
+          _pendingRepeaterCopy = previousCopy;
         }
         break;
       }
@@ -5492,6 +5591,11 @@ void SVGWriter::processVectorScope(SVGBuilder& out, const std::vector<Element*>&
         entry.alpha = alpha;
         entry.textBox = localTextBox;
         entry.animatedGroups = groupPath;
+        if (_pendingRepeaterCopy != nullptr) {
+          entry.copyRepeater = _pendingRepeaterCopy->repeater;
+          entry.copyIndex = _pendingRepeaterCopy->copyIndex;
+          entry.copyFactor = _pendingRepeaterCopy->factor;
+        }
         accumulator.push_back(entry);
         break;
       }
@@ -5613,6 +5717,26 @@ void SVGWriter::processVectorScope(SVGBuilder& out, const std::vector<Element*>&
         }
         Matrix groupMatrix = transform * BuildGroupMatrix(group);
         float groupAlpha = alpha * group->alpha;
+        const Repeater* copyRepeater = nullptr;
+        size_t copyIndex = 0;
+        RepeaterCopyContext copyContext = {};
+        const RepeaterCopyContext* previousCopy = _pendingRepeaterCopy;
+        if (_resolver.repeaterCopyOf(group, &copyRepeater, &copyIndex) &&
+            _animWriter.HasRepeaterCopiesAnimates(copyRepeater)) {
+          if (previousCopy != nullptr) {
+            addWarning("nested animated Repeater copies are not supported.", "repeater-copies",
+                       SVGDiagnosticAction::Rejected);
+            _rejected = true;
+            break;
+          }
+          copyContext.repeater = copyRepeater;
+          copyContext.copyIndex = copyIndex;
+          copyContext.factor = _animWriter.RepeaterCopyAlphaAtStart(copyRepeater, copyIndex);
+          _pendingRepeaterCopy = &copyContext;
+          // The painter applies the copy factor once, so the synthesized group alpha is ignored
+          // here instead of being folded into the descendants.
+          groupAlpha = alpha;
+        }
         std::vector<SVGGroupTransformStep> innerPath = groupPath;
         if (_animWriter.HasGroupAnimates(animatedGroup)) {
           innerPath.push_back({animatedGroup, transform});
@@ -5620,6 +5744,7 @@ void SVGWriter::processVectorScope(SVGBuilder& out, const std::vector<Element*>&
         const std::vector<Element*> innerWalked = resolveIfEnabled(group->elements);
         processVectorScope(out, innerWalked, groupMatrix, groupAlpha, localTextBox, accumulator,
                            accumulator.size(), targetPlacement, acceptAnyPlacement, innerPath);
+        _pendingRepeaterCopy = previousCopy;
         break;
       }
       case NodeType::Repeater:

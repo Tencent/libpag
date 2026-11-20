@@ -41,6 +41,7 @@ class ModifierResolver;
 class Node;
 class PAGXDocument;
 class Path;
+class Repeater;
 class Stroke;
 class SVGAnimationPlan;
 class XMLBuilder;
@@ -379,6 +380,31 @@ class SVGAnimationWriter {
    * position / size channels, so clip and mask rects can cover every sampled frame.
    */
   Rect EllipseAnimationBounds(const Ellipse* ellipse) const;
+
+  /**
+   * Returns true when the Repeater's `copies` channel animates and every other channel is static.
+   */
+  bool HasRepeaterCopiesAnimates(const Repeater* repeater) const;
+
+  /**
+   * Returns the largest copy count the timeline reaches (rounded up), or the authored count when
+   * the channel is not animated. Returns a negative value when the animation leaves the supported
+   * non-negative range.
+   */
+  float MaxRepeaterCopies(const Repeater* repeater) const;
+
+  /**
+   * Returns the effective alpha of one pre-built copy at the beginning of the timeline.
+   */
+  float RepeaterCopyAlphaAtStart(const Repeater* repeater, size_t copyIndex) const;
+
+  /**
+   * Emits discrete fill-opacity / stroke-opacity tracks for one pre-built copy so copies appear
+   * and disappear as `copies` crosses integer values, including the last-copy ramp factor.
+   */
+  bool WriteRepeaterCopyOpacityAnimates(XMLBuilder& out, const Repeater* repeater, size_t copyIndex,
+                                        float fillBaseAlpha, float strokeBaseAlpha, bool hasFill,
+                                        bool hasStroke);
 
   /**
    * Emits the geometry attribute animations for a Rectangle or Ellipse (x / y / width / height /

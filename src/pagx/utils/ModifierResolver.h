@@ -34,6 +34,7 @@ class Path;
 namespace pagx {
 
 class PathData;
+class Repeater;
 class RoundCorner;
 class Text;
 class TextModifier;
@@ -113,6 +114,17 @@ class ModifierResolver {
                                              const std::vector<ShapeGeometryOverride>& overrides);
 
   /**
+   * Overrides the copy count used when expanding `repeater`. The animated export pre-builds every
+   * copy the timeline can reach, then hides the inactive ones with per-copy opacity tracks.
+   */
+  void setRepeaterCopiesOverride(const Repeater* repeater, float copies);
+
+  /**
+   * Reports whether `element` is a synthesized Repeater copy group and which copy it is.
+   */
+  bool repeaterCopyOf(const Element* element, const Repeater** repeater, size_t* copyIndex) const;
+
+  /**
    * Returns true when every TextModifier inside `elements` can be baked into its target Texts
    * through GlyphRun channels alone, i.e. resolve() drops them instead of leaving them for a
    * rasterized fallback. Identity modifiers and modifiers with no target Text count as bakeable.
@@ -173,6 +185,7 @@ class ModifierResolver {
   std::unordered_map<const Element*, std::vector<const Element*>> bakedSources = {};
   std::unordered_map<const Element*, std::vector<ShapeProvenance>> bakedProvenance = {};
   std::unordered_map<const Element*, RepeaterIdentity> repeaterIdentities = {};
+  std::unordered_map<const Repeater*, float> repeaterCopiesOverrides = {};
   std::vector<ShapeGeometryOverride> shapeOverrides = {};
 };
 

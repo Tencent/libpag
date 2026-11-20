@@ -39,6 +39,7 @@
 #include "pagx/nodes/PathData.h"
 #include "pagx/nodes/Polystar.h"
 #include "pagx/nodes/Rectangle.h"
+#include "pagx/nodes/Repeater.h"
 #include "pagx/nodes/RoundCorner.h"
 #include "pagx/nodes/SolidColor.h"
 #include "pagx/nodes/Stroke.h"
@@ -1921,6 +1922,171 @@ bool SVGAnimationWriter::HasShapeGeometryAnimates(const Node* element) const {
     }
   }
   return false;
+}
+
+bool SVGAnimationWriter::HasRepeaterCopiesAnimates(const Repeater* repeater) const {
+  if (_plan == nullptr || repeater == nullptr) {
+    return false;
+  }
+  auto* list = BindingsFor(repeater);
+  if (list == nullptr || list->empty()) {
+    return false;
+  }
+  bool hasCopies = false;
+  for (const auto& binding : *list) {
+    if (binding.channel->name != "copies" ||
+        binding.channel->valueType() != ChannelValueType::Float) {
+      return false;
+    }
+    hasCopies = true;
+  }
+  return hasCopies;
+}
+
+float SVGAnimationWriter::MaxRepeaterCopies(const Repeater* repeater) const {
+  if (repeater == nullptr) {
+    return 0.0f;
+  }
+  if (!HasRepeaterCopiesAnimates(repeater)) {
+    return repeater->copies;
+  }
+  auto* binding = FindBinding(repeater, "copies");
+  if (binding == nullptr) {
+    return repeater->copies;
+  }
+  double maximum = repeater->copies;
+  std::vector<double> frames = {};
+  AppendTrackFrames(binding->channel, binding->animation->duration, &frames);
+  for (auto frame : frames) {
+    maximum = std::max(maximum, static_cast<double>(EvaluateChannelFloat(binding->channel, frame)));
+  }
+  if (!std::isfinite(maximum) || maximum < 0.0) {
+    return -1.0f;
+  }
+  return static_cast<float>(std::ceil(maximum));
+}
+
+namespace {
+
+bool RepeaterCopyFactor(const Repeater* repeater, size_t copyIndex, float copies, float* factor) {
+  if (!std::isfinite(copies) || copies < 0.0f) {
+    return false;
+  }
+  if (static_cast<float>(copyIndex) >= copies) {
+    *factor = 0.0f;
+    return true;
+  }
+  auto count = std::ceil(static_cast<double>(copies));
+  if (count <= 0.0) {
+    *factor = 0.0f;
+    return true;
+  }
+  // Mirrors tgfx Repeater::apply: progress includes the authored offset, the ramp divides by the
+  // ceiled count, and the last copy carries the fractional remainder.
+  double progress = static_cast<double>(copyIndex) + static_cast<double>(repeater->offset);
+  double alpha =
+      static_cast<double>(repeater->startAlpha) +
+      (static_cast<double>(repeater->endAlpha) - static_cast<double>(repeater->startAlpha)) *
+          (progress / count);
+  if (static_cast<double>(copyIndex) + 1.0 == count) {
+    alpha *= static_cast<double>(copies) - static_cast<double>(copyIndex);
+  }
+  if (!std::isfinite(alpha)) {
+    return false;
+  }
+  *factor = static_cast<float>(alpha);
+  return true;
+}
+
+}  // namespace
+
+float SVGAnimationWriter::RepeaterCopyAlphaAtStart(const Repeater* repeater,
+                                                   size_t copyIndex) const {
+  if (!HasRepeaterCopiesAnimates(repeater)) {
+    return 1.0f;
+  }
+  auto* binding = FindBinding(repeater, "copies");
+  if (binding == nullptr) {
+    return 1.0f;
+  }
+  float factor = 1.0f;
+  if (!RepeaterCopyFactor(repeater, copyIndex, EvaluateChannelFloat(binding->channel, 0),
+                          &factor)) {
+    return 1.0f;
+  }
+  return factor;
+}
+
+bool SVGAnimationWriter::WriteRepeaterCopyOpacityAnimates(XMLBuilder& out, const Repeater* repeater,
+                                                          size_t copyIndex, float fillBaseAlpha,
+                                                          float strokeBaseAlpha, bool hasFill,
+                                                          bool hasStroke) {
+  if (!hasFill && !hasStroke) {
+    return true;
+  }
+  if (!HasRepeaterCopiesAnimates(repeater)) {
+    return false;
+  }
+  auto* binding = FindBinding(repeater, "copies");
+  if (binding == nullptr || binding->animation->duration <= 0) {
+    return false;
+  }
+  auto span = static_cast<double>(binding->animation->duration);
+  size_t cap = std::max<size_t>(2, MaxSamplesForTrack());
+  size_t frameCount = static_cast<size_t>(span) + 1;
+  size_t step = frameCount > cap ? (frameCount + cap - 1) / cap : 1;
+  std::vector<double> frames = {};
+  for (size_t frame = 0; frame < frameCount; frame += step) {
+    frames.push_back(static_cast<double>(frame));
+  }
+  if (frames.empty() || frames.back() != span) {
+    frames.push_back(span);
+  }
+  SmilTiming timing = {};
+  if (!ResolveTiming(*binding, &timing)) {
+    return false;
+  }
+  std::vector<float> factors = {};
+  std::vector<double> keyTimes = {};
+  factors.reserve(frames.size());
+  keyTimes.reserve(frames.size());
+  for (auto frame : frames) {
+    float factor = 0.0f;
+    if (!RepeaterCopyFactor(repeater, copyIndex, EvaluateChannelFloat(binding->channel, frame),
+                            &factor)) {
+      _budget.reject("repeater copies must stay finite and non-negative");
+      return false;
+    }
+    factors.push_back(factor);
+    keyTimes.push_back(std::clamp(frame / span, 0.0, 1.0));
+  }
+  auto emit = [&](const char* attribute, float base) {
+    if (!_budget.reserve(frames.size(), 0)) {
+      return false;
+    }
+    SmilSequence sequence = {};
+    sequence.discrete = true;
+    sequence.keyTimes = keyTimes;
+    sequence.values.reserve(factors.size());
+    for (float factor : factors) {
+      sequence.values.push_back(FormatNumber(static_cast<double>(base) * factor));
+    }
+    SmilTiming localTiming = timing;
+    if (localTiming.mirror) {
+      ApplyPingPong(&sequence);
+      localTiming.durationSeconds *= 2.0;
+    }
+    return WriteAnimateElement(out, &_budget, attribute, nullptr, false, sequence, localTiming,
+                               nullptr, nullptr);
+  };
+  bool wrote = false;
+  if (hasFill) {
+    wrote = emit("fill-opacity", fillBaseAlpha) || wrote;
+  }
+  if (hasStroke) {
+    wrote = emit("stroke-opacity", strokeBaseAlpha) || wrote;
+  }
+  return wrote;
 }
 
 Rect SVGAnimationWriter::EllipseAnimationBounds(const Ellipse* ellipse) const {
