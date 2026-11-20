@@ -17,6 +17,7 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "pagx/PAGXExporter.h"
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <set>
@@ -73,6 +74,7 @@
 #include "pagx/nodes/TextBox.h"
 #include "pagx/nodes/TextModifier.h"
 #include "pagx/nodes/TextPath.h"
+#include "pagx/nodes/TextureFilter.h"
 #include "pagx/nodes/TransitionCondition.h"
 #include "pagx/nodes/TrimPath.h"
 #include "pagx/nodes/ViewModel.h"
@@ -1495,6 +1497,26 @@ static void WriteLayerFilter(XMLBuilder& xml, const LayerFilter* node) {
         xml.addAttribute("blendMode", BlendModeToString(filter->blendMode));
       }
       WriteNoiseColorAttributes(xml, filter);
+      WriteCustomData(xml, node);
+      xml.closeElementSelfClosing();
+      break;
+    }
+    case NodeType::TextureFilter: {
+      auto filter = static_cast<const TextureFilter*>(node);
+      const auto normalizedSizeX =
+          std::isfinite(filter->sizeX) ? std::clamp(filter->sizeX, 0.0f, 100.0f) : 25.0f;
+      const auto normalizedSizeY =
+          std::isfinite(filter->sizeY) ? std::clamp(filter->sizeY, 0.0f, 100.0f) : 25.0f;
+      const auto normalizedRadius =
+          std::isfinite(filter->radius) ? std::clamp(filter->radius, 0.0f, 100.0f) : 20.0f;
+      xml.openElement("TextureFilter");
+      xml.addAttribute("id", filter->id);
+      xml.addAttribute("sizeX", normalizedSizeX, Default<TextureFilter>().sizeX);
+      xml.addAttribute("sizeY", normalizedSizeY, Default<TextureFilter>().sizeY);
+      xml.addAttribute("radius", normalizedRadius, Default<TextureFilter>().radius);
+      xml.addAttribute("seed", static_cast<int64_t>(filter->seed),
+                       static_cast<int64_t>(Default<TextureFilter>().seed));
+      xml.addAttribute("clipToShape", filter->clipToShape, Default<TextureFilter>().clipToShape);
       WriteCustomData(xml, node);
       xml.closeElementSelfClosing();
       break;

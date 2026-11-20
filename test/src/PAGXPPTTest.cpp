@@ -66,6 +66,7 @@
 #include "pagx/nodes/TextBox.h"
 #include "pagx/nodes/TextModifier.h"
 #include "pagx/nodes/TextPath.h"
+#include "pagx/nodes/TextureFilter.h"
 #include "pagx/nodes/TrimPath.h"
 #include "pagx/ppt/PPTBoilerplate.h"
 #include "pagx/ppt/PPTFeatureProbe.h"
@@ -4993,6 +4994,35 @@ PAGX_TEST(PAGXPPTTest, PerspectiveLayerBakes) {
   features = pagx::ProbeLayerFeatures(layer);
   EXPECT_TRUE(features.hasPreserve3D);
   EXPECT_TRUE(features.needsRasterization(false));
+}
+
+PAGX_TEST(PAGXPPTTest, TextureFilterAlwaysUsesRasterFallback) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {100, 100};
+  rect->size = {120, 120};
+  layer->contents.push_back(rect);
+  layer->contents.push_back(MakeSolidFill(doc.get(), {0.3f, 0.6f, 0.9f, 1.0f}));
+  auto* texture = doc->makeNode<pagx::TextureFilter>();
+  texture->sizeX = 18;
+  texture->sizeY = 14;
+  texture->radius = 10;
+  texture->clipToShape = false;
+  layer->filters.push_back(texture);
+  doc->layers.push_back(layer);
+
+  auto features = pagx::ProbeLayerFeatures(layer);
+  EXPECT_TRUE(features.hasTextureFilter);
+  EXPECT_TRUE(features.needsRasterization(false));
+  EXPECT_TRUE(features.needsRasterization(true));
+
+  pagx::PPTExportOptions options;
+  options.bakeUnsupported = true;
+  auto data = pagx::PPTExporter::ToData({doc.get()}, options);
+  ASSERT_NE(data, nullptr);
+  std::string bytes(reinterpret_cast<const char*>(data->bytes()), data->size());
+  EXPECT_NE(bytes.find("ppt/media/image1.png"), std::string::npos);
 }
 
 PAGX_TEST(PAGXPPTTest, MultipleShadowStylesAndFilters) {

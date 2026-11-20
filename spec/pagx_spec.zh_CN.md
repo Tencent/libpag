@@ -980,7 +980,7 @@ Layer 的子元素按类型自动归类为五个集合：
 |-----------|------|------|
 | VectorElement | contents | 几何元素、修改器、绘制器（参与累积处理） |
 | LayerStyle | styles | DropShadowStyle、InnerShadowStyle、BackgroundBlurStyle、NoiseStyle、GlassStyle |
-| LayerFilter | filters | BlurFilter、DropShadowFilter、InnerShadowFilter、BlendFilter、ColorMatrixFilter、NoiseFilter |
+| LayerFilter | filters | BlurFilter、DropShadowFilter、InnerShadowFilter、BlendFilter、ColorMatrixFilter、NoiseFilter、TextureFilter |
 | Timeline | timelines | `<Timelines>` 容器内的 `<Animation ref="@id" playing="..."/>` 和 `<StateMachine ref="@id"/>` 条目，用于驱动引用合成上的动画或状态机 |
 | Layer | children | 嵌套子图层 |
 
@@ -1316,6 +1316,18 @@ SVG 的 `rotate(θ, cx, cy)` 可以用 `anchor="cx,cy"` 加只含线性部分（
 #### 5.4.6 噪声滤镜（NoiseFilter）
 
 在图层上叠加程序化柏林噪声。接受与 NoiseStyle（§5.3.4）相同的噪声参数。
+
+#### 5.4.7 纹理滤镜（TextureFilter）
+
+使用程序化 GPU 噪声纹理对图层内容进行位移。
+
+| 属性 | 类型 | 默认值 | 说明 |
+|------|------|--------|------|
+| `sizeX` | float | 25 | 图层局部坐标中的水平纹理单元尺寸，范围 [0, 100]；0 表示恒等 |
+| `sizeY` | float | 25 | 图层局部坐标中的垂直纹理单元尺寸，范围 [0, 100]；0 表示恒等 |
+| `radius` | float | 20 | 图层局部坐标中的最大位移，范围 [0, 100] |
+| `seed` | uint32 | 0 | 确定纹理图案的随机种子 |
+| `clipToShape` | boolean | true | 位移 RGB 时保留输入 alpha |
 
 ### 5.5 裁剪与遮罩（Clipping and Masking）
 
@@ -2945,7 +2957,7 @@ ViewModel 是属性的模式定义，包含名称、类型、默认值和可选�
 | **ViewModel** | `ViewModel`, `Property`, `DataBind`, `DataConverter` | ViewModel 模式与数据绑定定义。 |
 | **颜色源** | `SolidColor`, `LinearGradient`, `RadialGradient`, `ConicGradient`, `DiamondGradient`, `ImagePattern`, `ColorStop` | 绘制器使用的颜色定义。 |
 | **图层样式** | `DropShadowStyle`, `InnerShadowStyle`, `BackgroundBlurStyle`, `NoiseStyle`, `GlassStyle` | 应用于图层内容的视觉效果。 |
-| **图层滤镜** | `BlurFilter`, `DropShadowFilter`, `InnerShadowFilter`, `BlendFilter`, `ColorMatrixFilter`, `NoiseFilter` | 应用于合成图层的后期处理效果。 |
+| **图层滤镜** | `BlurFilter`, `DropShadowFilter`, `InnerShadowFilter`, `BlendFilter`, `ColorMatrixFilter`, `NoiseFilter`, `TextureFilter` | 应用于合成图层的后期处理效果。 |
 | **几何元素** | `Rectangle`, `Ellipse`, `Polystar`, `Path`, `Text`, `GlyphRun` | 可绘制的几何（形状和文本）。必须在 Layer/Group 内。 |
 | **修改器** | `TrimPath`, `RoundCorner`, `MergePath`, `TextModifier`, `RangeSelector`, `TextPath`, `Repeater` | 变换或组合几何图形和文本。 |
 | **绘制器** | `Fill`, `Stroke` | 对几何图形应用颜色/渐变。必须在 Layer/Group 内。 |
@@ -2962,7 +2974,7 @@ pagx（必需属性：width、height）
 │   ├── <svg>*（导入指令，见 §7）
 │   ├── Timelines? → Animation* (ref="@id", playing) 或 StateMachine* (ref="@id")
 │   ├── LayerStyle*（DropShadow / InnerShadow / BackgroundBlur / Noise / Glass）
-│   ├── LayerFilter*（Blur / DropShadow / InnerShadow / Blend / ColorMatrix / Noise）
+│   ├── LayerFilter*（Blur / DropShadow / InnerShadow / Blend / ColorMatrix / Noise / Texture）
 │   └── Layer*（子图层，递归）
 │
 ├── Resources（可选，可复用定义）

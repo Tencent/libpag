@@ -90,6 +90,7 @@ static void Merge(PPTFeatureFlags* dst, const PPTFeatureFlags& src) {
   dst->hasTextModifier |= src.hasTextModifier;
   dst->hasUnsupportedBlend |= src.hasUnsupportedBlend;
   dst->hasColorMatrix |= src.hasColorMatrix;
+  dst->hasTextureFilter |= src.hasTextureFilter;
   dst->hasWideGamutColor |= src.hasWideGamutColor;
   dst->hasDiamondGradient |= src.hasDiamondGradient;
   dst->hasConicGradient |= src.hasConicGradient;
@@ -226,6 +227,8 @@ PPTFeatureFlags ProbeLayerFeatures(const Layer* layer) {
     auto type = filter->nodeType();
     if (type == NodeType::ColorMatrixFilter) {
       out.hasColorMatrix = true;
+    } else if (type == NodeType::TextureFilter) {
+      out.hasTextureFilter = true;
     } else if (type == NodeType::BlendFilter) {
       auto* blend = static_cast<const BlendFilter*>(filter);
       if (!IsSupportedBlendFilterMode(blend->blendMode)) {
