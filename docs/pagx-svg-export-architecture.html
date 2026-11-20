@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>PAGX → SVG · 方案实施后的目标架构</title>
+<style>
+:root{--ink:#18293c;--muted:#5d6b7a;--line:#dbe3ec;--bg:#f4f7fb;--blue:#2064cf;--teal:#117f7b;--purple:#7554bf;--amber:#9c6614}
+*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;color:var(--ink);background:var(--bg);font:16px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}a{color:var(--blue);text-underline-offset:4px}code,pre{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}code{font-size:.88em;background:#eaf0f7;padding:2px 5px;border-radius:4px}header{background:#12283e;color:#fff;padding:54px 28px 34px}.wrap{max-width:1220px;margin:auto}header .eyebrow{color:#88c9ff;font-size:13px;letter-spacing:2px}h1{font-size:clamp(27px,4vw,44px);line-height:1.25;margin:14px 0 20px;letter-spacing:-1px}header p{max-width:850px;color:#d1deed;margin:12px 0}.badge{display:inline-block;font-size:12px;border:1px solid #567088;border-radius:20px;padding:3px 12px;color:#c9dbed}header a{color:#a5d6ff}nav{position:sticky;top:0;z-index:2;background:#ffffffed;border-bottom:1px solid var(--line);backdrop-filter:blur(8px)}nav .wrap{display:flex;gap:24px;padding:12px 28px;overflow-x:auto}nav a{white-space:nowrap;text-decoration:none;font-size:14px;font-weight:600}main{max-width:1220px;margin:auto;padding:26px 28px 50px}section{scroll-margin-top:70px;margin:24px 0 40px}h2{font-size:25px;line-height:1.4;margin:0 0 10px}h3{font-size:18px;margin:8px 0 12px}.num{color:var(--blue);font-size:13px;display:block;letter-spacing:1px;margin-bottom:4px}.lead{color:var(--muted);max-width:1000px}.callout{border-left:4px solid var(--blue);background:#edf4ff;padding:16px 20px;border-radius:0 8px 8px 0}.callout.warn{border-color:var(--amber);background:#fff7e8}.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}.grid.two{grid-template-columns:repeat(2,minmax(0,1fr))}.card{background:white;border:1px solid var(--line);border-radius:12px;padding:20px}.card p{margin:8px 0;color:var(--muted)}.card .tag{font-size:12px;color:var(--teal);font-weight:700}.diagram{background:white;border:1px solid var(--line);border-radius:12px;overflow:auto;margin:18px 0}.diagram svg{display:block;width:100%;min-width:1050px;height:auto}.legend{display:flex;flex-wrap:wrap;gap:20px;font-size:13px;color:var(--muted);margin:12px 0}.legend b{font-family:monospace;color:var(--ink)}.diagram-note{font-size:14px;color:var(--muted)}svg{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif}svg .box{fill:#fff;stroke:#cad6e4;stroke-width:1.5}svg .head{fill:#edf4ff}svg .source .head{fill:#eaf7f4}svg .compiler .head{fill:#f2edfb}svg .name{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:18px;font-weight:700;fill:#18293c}svg .body{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:14px;fill:#45566b}svg .desc{font-size:14px;fill:#5d6b7a}svg .edge{fill:none;stroke:#7187a0;stroke-width:1.8}svg .use{stroke-dasharray:6 5}svg .label{font-size:13px;fill:#526782}svg .separator{stroke:#dbe3ec;stroke-width:1}ol.flow{padding-left:24px;margin:12px 0}ol.flow li{padding:6px 0 8px 8px}ol.flow li::marker{color:var(--blue);font-weight:700}ol.flow li span{display:block;color:var(--muted);font-size:14px}pre{overflow:auto;border-radius:8px;background:#10283c;color:#d4e7f4;padding:20px;font-size:13px;line-height:1.7;margin:12px 0 0}table{border-collapse:collapse;width:100%;font-size:14px;background:#fff}th,td{padding:13px 14px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}th{background:#eaf0f7}td code{white-space:normal;overflow-wrap:anywhere}.table-wrap{overflow:auto;border:1px solid var(--line);border-radius:10px}details{border:1px solid var(--line);background:#fff;border-radius:9px;padding:14px 18px;margin:12px 0}summary{cursor:pointer;font-weight:600}details p{color:var(--muted)}footer{font-size:13px;color:var(--muted);border-top:1px solid var(--line);padding-top:22px}li{margin-bottom:5px}strong{font-weight:650}@media(max-width:760px){main{padding:20px 16px}header{padding:36px 20px 24px}nav .wrap{padding:10px 16px;gap:18px}.grid,.grid.two{grid-template-columns:minmax(0,1fr)}h2{font-size:22px}.card{padding:17px}}@media print{nav{position:static}header{background:white;color:#18293c;padding:20px}header p,header .eyebrow{color:#45566b}.diagram svg{min-width:0}section{break-inside:avoid}body{background:white}main{padding:12px}pre{white-space:pre-wrap}}
+</style>
+</head>
+<body>
+<header><div class="wrap">
+<div class="eyebrow">架构设计 / PAGX → SVG</div>
+<h1>先求真实绘制，再输出 SVG</h1>
+<span class="badge">方案实施后的目标结构 · 非当前完成状态</span>
+<p>静态与动效共用实例、资源、布局和 tgfx 最终 prepare。SVG 侧只负责等价表示、连续误差编译及输出事务，不再维护第二套 Painter / modifier 解释器。</p>
+<p><a href="pagx-svg-export-architecture.md">Markdown 整体逻辑说明</a> &nbsp;·&nbsp; <a href="pagx-svg-export-development-plan.md">完整技术方案</a></p>
+</div></header>
+<nav aria-label="页面导航"><div class="wrap"><a href="#overview">核心类图</a><a href="#source">源绘制类图</a><a href="#ownership">对象与身份</a><a href="#pipeline">静态 / 动效流程</a><a href="#rules">关键行为</a><a href="#modules">代码位置</a></div></nav>
+<main>
+<section id="overview">
+<span class="num">01 / 目标类图</span><h2>入口、会话、快照、表示与编译</h2>
+<p class="lead">使用现有类型名称表达最终职责。框内只列关键契约，不是完整 C++ 声明；箭头分别表示调用、关联、拥有或生成，不是统一的“继承”。</p>
+<div class="legend"><span><b>◆──</b> 拥有组成对象</span><span><b>──→</b> 借用 / 共享关联</span><span><b>┄┄→</b> 使用 / 产出，见边标签</span><span><b>──▷</b> 继承，见下一张图</span></div>
+<div class="diagram" tabindex="0" aria-label="可横向滚动的导出核心类图">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 1000" role="img" aria-labelledby="core-title core-desc">
+<title id="core-title">PAGX转SVG的目标核心类图</title><desc id="core-desc">Exporter创建Session并编排Writer。Session拥有Plan，共享预算，生成FrameSnapshot。Writer使用Emitter和AnimationWriter，后者通过Compiler生成轨道；叶子和轨道共用XMLBuilder输出。</desc>
+<defs><marker id="arrow" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto"><path d="M1 1 L9 4 L1 7" fill="none" stroke="#7187a0" stroke-width="1.5"/></marker><marker id="diamond" markerWidth="12" markerHeight="12" refX="0" refY="6" orient="auto"><path d="M0 6 L6 1 L12 6 L6 11 Z" fill="#7187a0"/></marker></defs>
+<path class="edge" d="M440 365 H400 V115 H360" marker-end="url(#arrow)"/><text class="label" x="371" y="244">借用模板</text>
+<path class="edge" d="M600 180 V300" marker-start="url(#diamond)"/><text class="label" x="614" y="244">创建会话</text>
+<path class="edge" d="M760 365 H800 V115 H840" marker-end="url(#arrow)"/><text class="label" x="806" y="244">共享额度</text>
+<path class="edge use" d="M440 114 H18 V625 H40" marker-end="url(#arrow)"/><text class="label" x="24" y="480">编排</text>
+<path class="edge" d="M440 365 H360" marker-start="url(#diamond)"/>
+<path class="edge use" d="M760 365 H840" marker-end="url(#arrow)"/><text class="label" x="773" y="350">生成帧</text>
+<path class="edge use" d="M600 550 V485 H1000 V430" marker-end="url(#arrow)"/><text class="label" x="774" y="478">读取最终绘制记录</text>
+<path class="edge use" d="M360 625 H440" marker-end="url(#arrow)"/><text class="label" x="375" y="610">叶子</text>
+<path class="edge use" d="M360 650 H395 V735 H1000 V690" marker-end="url(#arrow)"/><text class="label" x="650" y="727">经 SVGAnimationWriter 使用</text>
+<path class="edge use" d="M200 690 V810" marker-end="url(#arrow)"/><text class="label" x="212" y="773">组织 XML</text>
+<path class="edge use" d="M440 650 H417 V878 H360" marker-end="url(#arrow)"/>
+<path class="edge use" d="M600 690 V810" marker-end="url(#arrow)"/><text class="label" x="610" y="782">读取 owned 值</text>
+<path class="edge use" d="M1000 690 V810" marker-end="url(#arrow)"/><text class="label" x="1012" y="773">产出轨道</text>
+<g class="source" transform="translate(40 50)"><rect class="box" width="320" height="130" rx="10"/><path class="head" d="M10 0H310Q320 0 320 10V42H0V10Q0 0 10 0"/><text class="name" x="16" y="28">PAGXDocument</text><text class="body" x="16" y="69">nodes / resources / FontConfig</text><text class="desc" x="16" y="96">作者身份与数据，不承载实时播放值</text><text class="desc" x="16" y="117">导出期间借用；采样不写回模板</text></g>
+<g transform="translate(440 50)"><rect class="box" width="320" height="130" rx="10"/><path class="head" d="M10 0H310Q320 0 320 10V42H0V10Q0 0 10 0"/><text class="name" x="16" y="28">SVGExporter</text><text class="body" x="16" y="69">ToSVG() / ToFile()</text><text class="body" x="16" y="92">Options = SVGExportOptions</text><text class="desc" x="16" y="117">解析选项、协调转换、原子输出</text></g>
+<g transform="translate(840 50)"><rect class="box" width="320" height="130" rx="10"/><path class="head" d="M10 0H310Q320 0 320 10V42H0V10Q0 0 10 0"/><text class="name" x="16" y="28">SVGExportBudget</text><text class="body" x="16" y="69">consume(kind, amount)</text><text class="body" x="16" y="92">limits / first failure</text><text class="desc" x="16" y="117">每次导出共享，分配前检查</text></g>
+<g transform="translate(40 300)"><rect class="box" width="320" height="130" rx="10"/><path class="head" d="M10 0H310Q320 0 320 10V42H0V10Q0 0 10 0"/><text class="name" x="16" y="28">SVGAnimationPlan</text><text class="body" x="16" y="69">ordered instance bindings</text><text class="body" x="16" y="92">dependency closure</text><text class="desc" x="16" y="117">有效贡献、consumer、表示条件</text></g>
+<g transform="translate(440 300)"><rect class="box" width="320" height="130" rx="10"/><path class="head" d="M10 0H310Q320 0 320 10V42H0V10Q0 0 10 0"/><text class="name" x="16" y="28">SVGExportSession</text><text class="body" x="16" y="69">Make() / PrepareFrame(timeUs)</text><text class="body" x="16" y="92">instance / driver topology</text><text class="desc" x="16" y="117">私有 actors / layout / glyph cache</text></g>
+<g transform="translate(840 300)"><rect class="box" width="320" height="130" rx="10"/><path class="head" d="M10 0H310Q320 0 320 10V42H0V10Q0 0 10 0"/><text class="name" x="16" y="28">SVGFrameSnapshot</text><text class="body" x="16" y="69">instances[] / layers[]</text><text class="body" x="16" y="92">layer.draws: VectorDrawOp[]</text><text class="desc" x="16" y="117">帧间不改写的实际状态和绘制值</text></g>
+<g transform="translate(40 550)"><rect class="box" width="320" height="140" rx="10"/><path class="head" d="M10 0H310Q320 0 320 10V42H0V10Q0 0 10 0"/><text class="name" x="16" y="28">SVGWriter</text><text class="body" x="16" y="69">Layer stages / defs / IDs</text><text class="body" x="16" y="92">uses SVGAnimationWriter</text><text class="desc" x="16" y="117">按实际合成边界组织 SVG</text><text class="desc" x="16" y="136">不再解释作者元素作用域</text></g>
+<g transform="translate(440 550)"><rect class="box" width="320" height="140" rx="10"/><path class="head" d="M10 0H310Q320 0 320 10V42H0V10Q0 0 10 0"/><text class="name" x="16" y="28">SVGPreparedEmitter</text><text class="body" x="16" y="69">Emit(op) / emittedLeaves()</text><text class="body" x="16" y="92">SVGPreparedLeaf: stable ID</text><text class="desc" x="16" y="117">最终几何 / paint → 叶子</text><text class="desc" x="16" y="136">原语、字形、渐变、原 bitmap</text></g>
+<g class="compiler" transform="translate(840 550)"><rect class="box" width="320" height="140" rx="10"/><path class="head" d="M10 0H310Q320 0 320 10V42H0V10Q0 0 10 0"/><text class="name" x="16" y="28">SVGTrackCompiler</text><text class="body" x="16" y="69">Compile() / CompileLinear()</text><text class="body" x="16" y="92">SVGNumericTrackEvaluator</text><text class="desc" x="16" y="117">精确 N / 连续 CertifiedG</text><text class="desc" x="16" y="136">完整表达式、事件和误差界</text></g>
+<g transform="translate(40 810)"><rect class="box" width="320" height="140" rx="10"/><path class="head" d="M10 0H310Q320 0 320 10V42H0V10Q0 0 10 0"/><text class="name" x="16" y="28">XMLBuilder</text><text class="body" x="16" y="69">elements / escaping / bytes</text><text class="desc" x="16" y="96">叶子和 SMIL 进入同一输出</text><text class="desc" x="16" y="119">共享额度契约、失败不部分成功</text></g>
+<g class="source" transform="translate(440 810)"><rect class="box" width="320" height="140" rx="10"/><path class="head" d="M10 0H310Q320 0 320 10V42H0V10Q0 0 10 0"/><text class="name" x="16" y="28">tgfx::VectorDrawOp</text><text class="body" x="16" y="69">shape / blob / paintSnapshots</text><text class="body" x="16" y="92">matrix / roles / provenance</text><text class="desc" x="16" y="117">源 prepare 生成，帧记录持有</text><text class="desc" x="16" y="136">endpoint 只作身份，不后读值</text></g>
+<g class="compiler" transform="translate(840 810)"><rect class="box" width="320" height="140" rx="10"/><path class="head" d="M10 0H310Q320 0 320 10V42H0V10Q0 0 10 0"/><text class="name" x="16" y="28">SVGCompiledTrack</text><text class="body" x="16" y="69">+ SVGCompiledNumericTrack</text><text class="body" x="16" y="92">initial / clock / events</text><text class="desc" x="16" y="117">segments / certificates</text><text class="desc" x="16" y="136">两类记录，无继承关系</text></g>
+</svg></div>
+<p class="diagram-note">Frame 中的 layer record 持有 VectorDrawOp；Emitter 借用 Frame 并读取它们。编译器由 AnimationWriter 调用，生成的轨道挂到 Emitter 建立的实际叶子或 defs 宿主。XMLBuilder 可有专用预算记录，图示表达的是同一会话额度契约。</p>
+<div class="grid"><article class="card"><span class="tag">输入事实</span><h3>模板不是帧</h3><p>同一模板可以挂到多个 slot。动画写的是私有 runtime 对象，不是模板字段。</p></article><article class="card"><span class="tag">唯一语义</span><h3>prepare 决定真实绘制</h3><p>shape、glyph、Painter、后置 modifier、复制和最终 paint 在源端统一求值。</p></article><article class="card"><span class="tag">输出事实</span><h3>叶子与轨道共享身份</h3><p>静态属性是真实初值；动效绑定到实际副本、run、paint 分支，不只按 sourceNode 找宿主。</p></article></div>
+</section>
+<section id="source">
+<span class="num">02 / 源绘制继承关系</span><h2>保留 tgfx 的语义层，不在 SVG 内复制它</h2>
+<p class="lead">本图均为 tgfx 类型。PAGX 模板中的 Layer、Group、Fill、Stroke 与这些 runtime 类型分属不同层。</p>
+<div class="diagram" tabindex="0" aria-label="可横向滚动的tgfx类图">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 810" role="img" aria-labelledby="tgfx-title tgfx-desc">
+<title id="tgfx-title">tgfx最终绘制准备层的继承和接口关系</title><desc id="tgfx-desc">VectorLayer继承Layer，VectorElement继承LayerProperty，FillStyle和StrokeStyle继承VectorElement并创建对应Painter。FillPainter和StrokePainter继承Painter。VectorLayer使用VectorDrawSink接口，VectorContext拥有Geometry和Painter。</desc>
+<defs><marker id="inherit" markerWidth="14" markerHeight="14" refX="13" refY="7" orient="auto"><path d="M1 1 L13 7 L1 13 Z" fill="white" stroke="#7187a0" stroke-width="1.5"/></marker><marker id="use-arrow" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto"><path d="M1 1 L9 4 L1 7" fill="none" stroke="#7187a0" stroke-width="1.5"/></marker></defs>
+<path class="edge" d="M160 235 V145" marker-end="url(#inherit)"/><path class="edge" d="M535 235 V145" marker-end="url(#inherit)"/>
+<path class="edge" d="M410 460 V405 H535 V345" marker-end="url(#inherit)"/><path class="edge" d="M650 460 V405 H535 V345" marker-end="url(#inherit)"/>
+<path class="edge" d="M920 235 V195 H990 V155" marker-end="url(#inherit)"/><path class="edge" d="M1100 235 V195 H990 V155" marker-end="url(#inherit)"/>
+<path class="edge use" d="M160 345 V460" marker-end="url(#use-arrow)"/><text class="label" x="173" y="411">交付 owned op</text>
+<path class="edge use" d="M280 290 H315 V690 H360" marker-end="url(#use-arrow)"/><text class="label" x="326" y="632">使用</text>
+<path class="edge use" d="M410 460 V380 H920 V345" marker-end="url(#use-arrow)"/><text class="label" x="709" y="373">创建 FillPainter</text>
+<path class="edge use" d="M650 570 V595 H1185 V290 H1165" marker-end="url(#use-arrow)"/><text class="label" x="907" y="589">创建 StrokePainter</text>
+<path class="edge" d="M1140 118 H1175 V505 H1165" marker-end="url(#use-arrow)"/><text class="label" x="966" y="427">Painter 借用捕获的 Geometry</text>
+<path class="edge" d="M765 690 H794 V505 H835" marker-end="url(#use-arrow)"/><path d="M765 690 L771 685 L777 690 L771 695 Z" fill="#7187a0"/>
+<g class="source" transform="translate(40 55)"><rect class="box" width="240" height="90" rx="9"/><text class="name" x="16" y="35">Layer</text><text class="desc" x="16" y="65">变换 / children / 合成边界</text></g>
+<g class="source" transform="translate(40 235)"><rect class="box" width="240" height="110" rx="9"/><text class="name" x="16" y="34">VectorLayer</text><text class="body" x="16" y="67">contents / prepareDraws()</text><text class="desc" x="16" y="93">完整 element apply 后 prepare</text></g>
+<g class="source" transform="translate(410 55)"><rect class="box" width="250" height="90" rx="9"/><text class="name" x="16" y="35">LayerProperty</text><text class="desc" x="16" y="65">源层属性及失效传播</text></g>
+<g class="source" transform="translate(410 235)"><rect class="box" width="250" height="110" rx="9"/><text class="name" x="16" y="34">VectorElement</text><text class="body" x="16" y="67">apply(context)</text><text class="desc" x="16" y="93">geometry / style / modifier</text></g>
+<g class="source" transform="translate(850 55)"><rect class="box" width="290" height="100" rx="9"/><text class="name" x="16" y="34">Painter</text><text class="body" x="16" y="65">captured Geometry references</text><text class="desc" x="16" y="88">inner / final matrix、准备钩子</text></g>
+<g class="source" transform="translate(835 235)"><rect class="box" width="165" height="110" rx="9"/><text class="name" x="12" y="34">FillPainter</text><text class="desc" x="12" y="65">Fill / glyph 分支</text><text class="desc" x="12" y="89">Base + Overlay</text></g>
+<g class="source" transform="translate(1020 235)"><rect class="box" width="145" height="110" rx="9"/><text class="name" x="9" y="34" style="font-size:16px">StrokePainter</text><text class="desc" x="12" y="65">stroke / align</text><text class="desc" x="12" y="89">最终 run style</text></g>
+<g class="source" transform="translate(300 460)"><rect class="box" width="220" height="110" rx="9"/><text class="name" x="16" y="34">FillStyle</text><text class="body" x="16" y="65">apply(context)</text><text class="desc" x="16" y="92">创建 FillPainter</text></g>
+<g class="source" transform="translate(545 460)"><rect class="box" width="220" height="110" rx="9"/><text class="name" x="16" y="34">StrokeStyle</text><text class="body" x="16" y="65">apply(context)</text><text class="desc" x="16" y="92">创建 StrokePainter</text></g>
+<g class="source" transform="translate(835 450)"><rect class="box" width="330" height="105" rx="9"/><text class="name" x="16" y="34">Geometry</text><text class="body" x="16" y="65">matrix / shape / glyph state</text><text class="desc" x="16" y="91">Context 拥有；Painter 捕获引用</text></g>
+<g transform="translate(40 460)"><rect class="box" width="220" height="155" rx="9"/><text class="desc" x="16" y="27">«interface»</text><text class="name" x="16" y="55">VectorDrawSink</text><text class="body" x="16" y="84">drawShape(op)</text><text class="body" x="16" y="111">drawGlyphRun(op)</text><text class="body" x="16" y="138">drawOwnGeometry(op)</text></g>
+<g class="source" transform="translate(360 640)"><rect class="box" width="405" height="125" rx="9"/><text class="name" x="16" y="34">VectorContext</text><text class="body" x="16" y="65">owns Geometry[] / Painter[]</text><text class="desc" x="16" y="91">遍历局部状态；完整作者序、捕获与副本关系</text><text class="desc" x="16" y="114">最终 draw 冻结后不保留其临时 Geometry 指针</text></g>
+<g transform="translate(835 640)"><rect class="box" width="330" height="125" rx="9"/><text class="desc" x="16" y="30">VectorElement 的其他子类</text><text class="body" x="16" y="61">VectorGroup / Text / TrimPath</text><text class="body" x="16" y="84">RoundCorner / MergePath / Repeater</text><text class="body" x="16" y="107">TextPath / TextModifier / shapes</text></g>
+</svg></div>
+<div class="callout"><strong>为什么先 apply 完再画？</strong> Painter 捕获的是 geometry 引用和 inner matrix。后置 modifier 仍可改变它最后看到的形状或 glyph 样式；Merge 清除旧 Painter，Repeater 重绑定副本。源 renderer 与 SVG 必须共用这些准备结果。</div>
+</section>
+<section id="ownership">
+<span class="num">03 / 对象生命周期</span><h2>一份模板，多份私有运行态，一帧一份持有记录</h2>
+<div class="table-wrap"><table><thead><tr><th>关系</th><th>所有权 / 关联</th><th>为什么</th></tr></thead><tbody>
+<tr><td><code>Session → PAGXDocument</code></td><td>借用作者模板；布局产物及可写缓存另由会话持有</td><td>导出不改作者字段，也不把模板当实时帧</td></tr>
+<tr><td><code>Session → FrameSnapshot</code></td><td>生成并持有帧；快照可以由消费者共享</td><td>乱序探测、后续帧不污染前一帧</td></tr>
+<tr><td><code>FrameSnapshot ◆ ExportInstance</code></td><td>帧拥有实际 root / Composition 实例记录</td><td>同一 Composition 两个 slot 仍有独立状态</td></tr>
+<tr><td><code>ExportInstance ◆ LayerBuildResult</code></td><td>包含 actors、RuntimeBinding、字体与实际 Layer 副本映射</td><td>资源端点、父链和 scope 不只按 Node 指针查找</td></tr>
+<tr><td><code>RuntimeBinding ◆ RuntimeTarget</code></td><td>拥有目标对象映射；资源 target 保存去重的消费者端点</td><td>资源扇出每个端点 mix 一次，局部 Painter 写入仍局部</td></tr>
+<tr><td><code>LayerSnapshot ◆ VectorDrawOp</code></td><td>持有 geometry / paint 值；shape、blob、图片可共享持有</td><td>不保留已销毁的 Geometry，也不后读可变 ColorSource</td></tr>
+<tr><td><code>Emitter → Frame / XMLBuilder</code></td><td>借用消费；自身记录输出叶子的稳定身份</td><td>区别捕获源 draw 与选择 SVG 表示</td></tr>
+</tbody></table></div>
+<div class="grid" style="margin-top:18px">
+<article class="card"><h3>模板身份</h3><code>InstanceKey</code><p>ownerDocument + instancePath + sourceNode。外部文档同名资源不能误绑根节点。</p></article>
+<article class="card"><h3>驱动身份</h3><code>DriverKey</code><p>实例 + timelineOrdinal。一个实例中的多个 driver 保持声明与 apply 顺序。</p></article>
+<article class="card"><h3>暂停范围</h3><code>PausedKey</code><p>实例 + animationId。同 ID 任一 paused 禁 advance，但全部 apply；兄弟实例独立。</p></article>
+</div>
+<p class="diagram-note">InstanceGraph / DriverGraph 是 Session 内的逻辑拓扑，BakeConsumption / ExportResult 是数据契约。无需为每个概念新增公开类；Options 和 SVGBuilder 也只是别名。</p>
+</section>
+<section id="pipeline">
+<span class="num">04 / 代码主流程</span><h2>共享前半条链，分叉的是求值与输出编译</h2>
+<div class="callout"><strong>共同前置：</strong> 解析有效选项 → 校验可达引用 / schema / 资源 → 私有布局与字体产物 → 实例拓扑与 actors → 源共用 final prepare。预算与失败状态贯穿全部步骤。</div>
+<div class="grid two" style="margin-top:18px">
+<article class="card"><span class="tag">静态 · TemplateStatic</span><h3>一份有效初态 → SVG</h3><ol class="flow">
+<li>不执行动画或宿主初始化<span>不运行 StateMachine、VM 默认 DataBind；绘制 modifier 仍有效。</span></li>
+<li>求实际最终 draw<span>全 scope 的 shape / glyph / Painter / modifier 结果由 tgfx 准备。</span></li>
+<li>按合成阶段组织输出<span>Background / children / Foreground、Mask、filter、整体或逐项 alpha 保持源顺序。</span></li>
+<li>选择等价表示<span>原语 / path / WOFF2 / 原 bitmap；复杂效果按 policy 进入完整闭合 bake。</span></li>
+<li>验证完整结果<span>XML、唯一 ID、引用、资源及预算正确，才返回 bytes 或替换文件。</span></li>
+</ol></article>
+<article class="card"><span class="tag" style="color:var(--purple)">动效 · 同初态 FrameOracle</span><h3>表达式与事件 → SMIL</h3><ol class="flow">
+<li>选 root + 实际 nested drivers<span>Default / Named / All；绑定在所属 contextDoc 和实例内。</span></li>
+<li>随机访问真实帧<span>完整恢复 pose / endpoint / clock / glyph，再 ordered apply，文字只 flush 一次。</span></li>
+<li>关联最终输出表达式<span>geometry、paint、alpha、fit、Mask、effect 和副本依赖一起闭合。</span></li>
+<li>编译精确 N 或 CertifiedG<span>正确处理 Hold、Bezier、周期及拓扑事件；连续误差界决定细分和接受。</span></li>
+<li>轨道挂到实际宿主<span>叶子、defs、run、分支和副本各有稳定 ID，Writer 只序列化编译结果。</span></li>
+</ol></article>
+</div>
+<details><summary>CompiledTrack 为什么不是一串采样图？</summary><p>它保存真实初值、共享 clock、连续 segments、左右事件及误差证书。对 Linear 端点候选，适用条件成立时界为下式；其他候选直接求 F−SVG 残差。有限探点、固定 8 段或逐帧离散都不能替代区间证明。</p><pre>errorBound = sup(abs(F'')) * intervalWidth² / 8 + q
+q = endpoint + time + runtime + float + serialization errors</pre></details>
+<details><summary>为什么动画 t=0 不等于 TemplateStatic？</summary><p>TemplateStatic 不 apply 动画。Clock 保存 durationUs、frameRate、loopMode、evaluationOffsetUs、initialElapsedUs，按源整数微秒 fold/subtract 顺序求 content。动画 t=0 已执行选定根及 nested 驱动：Once 正 offset 前保持真实首值，paused 只禁 advance 不禁 apply。Loop 内容在 D 回到 0，进度可能报告 D；不能用进度或 begin 属性冒充内容时间。</p></details>
+</section>
+<section id="rules">
+<span class="num">05 / 结构背后的行为保证</span><h2>类分好了，语义也必须只有一份</h2>
+<div class="grid two">
+<article class="card"><h3>Text → Fill → Modifier</h3><p>后置 modifier 影响已捕获的 glyph。部分 override 是<strong>完整 Base 后叠 Overlay</strong>，不是先把 Base 减淡；两个分支独立应用 alpha。</p><pre>w = 0       → Base
+0 &lt; w &lt; 1   → Base + SrcOver Overlay
+w = 1       → Overlay only</pre><p>最终叶子替换原 draw，不重新进入祖先 Painter；Group alpha 也不传播给外部 Painter。</p></article>
+<article class="card"><h3>TextBox / TextPath</h3><p>TextBox 读同一次布局的继承尺寸，约束优先，0 与 NaN 分开，padding 只减一次。TextPath 汇总整个 scope 的 glyph，再求真实沿线矩阵。</p><pre>normal: firstMargin + anchor projection
+force:  shared advance + extraGap
+open:   extend along endpoint tangent</pre><p>Emitter 不逐 Text 再塑形或重新布局。字体身份来自真实 Typeface，而不是 family 字符串猜测。</p></article>
+<article class="card"><h3>资源与动态 paint</h3><p>ImagePattern 优先 runtimeImage，bitmap glyph 与默认 VM 图片使用自己的来源链。ResourceResult 的 href、尺寸和颜色空间来自同一真实资源。</p><p>完整 alphaFactors、stop / gradient 动态 fit 和每个 consumer 联合编译；资源更新去重扇出，Painter 局部颜色仍只写自身。</p></article>
+<article class="card"><h3>背景 bake 是范围替换</h3><p>BakeConsumption 记录阶段、合成栈、消费 draw 范围、替换 coverage 和 sampling halo。未闭合的 groupOpacity / filter / mask 不可被 prefix 切开。</p><p>patch 替换原范围，不叠回原背景；不提前消费祖先 foreground。Emitter 不自己决定整景背景范围。</p></article>
+</div>
+<div class="callout warn" style="margin-top:18px"><strong>表示边界：</strong> 静态 PreserveAppearance 可以在完整闭合条件下 bake；VectorOnly 不新增效果位图。动画 N/G 必须有算法与正例，不能以全部拒绝代替。真正动态 B 需要的 MB 帧序列在本方案中禁用；开放宿主历史为 U。</div>
+<details><summary>失败怎么传播到文件输出？</summary><p>所有实例、Mask、glyph、采样、像素、编码和 XML 扩容共享有限额度。0 取内建默认值，分配前 checked 检查；ValidEmpty 是成功无贡献，资源/塑形/prepare 失败不是“空”。诊断 sink 不改变 success。转换成功后才独占创建同目录随机 temp，检查 write/flush/close 再 atomic rename；失败保留旧 bytes，只清理自己的 temp。</p></details>
+</section>
+<section id="modules">
+<span class="num">06 / 代码位置与职责边界</span><h2>扩展已有模块，不新增通用场景框架</h2>
+<div class="table-wrap"><table><thead><tr><th>模块</th><th>代码位置</th><th>目标职责</th></tr></thead><tbody>
+<tr><td>公开入口</td><td><code>include/pagx/SVGExporter.h</code></td><td>policy、textMode、selection、诊断与结果</td></tr>
+<tr><td>会话 / 帧</td><td><code>src/pagx/svg/SVGExportSession.*</code></td><td>实际实例、私有 actors、FrameOracle</td></tr>
+<tr><td>源求值</td><td><code>src/renderer/LayerBuilder.*</code><br><code>src/pagx/runtime/AnimationEvaluator.*</code></td><td>typed bindings、资源端点、共用 clock 与 ordered apply</td></tr>
+<tr><td>源最终准备</td><td><code>tgfx/layers/VectorDraw.h</code><br><code>tgfx src/layers/VectorLayer.cpp</code></td><td>renderer / export 同源 prepare 与 owned snapshots</td></tr>
+<tr><td>静态叶子</td><td><code>src/pagx/svg/SVGPreparedEmitter.*</code></td><td>按最终值发原语、path、glyph、paint 和稳定 ID</td></tr>
+<tr><td>能力与动效</td><td><code>SVGAnimationPlan.* / SVGCoverageLedger.*</code><br><code>SVGTrackCompiler.* / SVGAnimationWriter.*</code></td><td>同一 descriptor、连续区间和事件编译、SMIL 序列化</td></tr>
+<tr><td>编排与资源</td><td><code>SVGExporter.cpp / ImageFormatUtils.*</code><br><code>RasterUtils.* / XMLBuilder.h</code></td><td>Layer 合成、范围 bake、资源与原子结果</td></tr>
+</tbody></table></div>
+<p class="lead">最终 SVG 链不再保留 processVectorScope 作为第二套作者语义；ModifierResolver 可保留其他消费者所需的共用几何工具，但不能继续承担 SVG 的独立作用域解释。Plan、ledger 和 Writer 不再各维护一套白名单。</p>
+<footer>目标来源：<a href="pagx-svg-export-development-plan.md">PAGX → SVG 导出开发方案</a>。完整文字说明：<a href="pagx-svg-export-architecture.md">目标架构 Markdown</a>。本页无脚本、外部字体或 CDN，直接本地打开即可；图中结构不代表源码已完成或验收通过。</footer>
+</section>
+</main>
+</body>
+</html>
