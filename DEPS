@@ -1,7 +1,8 @@
 {
   "version": "1.3.12",
   "vars": {
-    "PAG_GROUP": "https://github.com/libpag"
+    "PAG_GROUP": "https://github.com/libpag",
+    "DESIGN_THIRD_PARTY": "https://cnb.woa.com/tencent-design/third-party"
   },
   "repos": {
     "common": [
@@ -11,8 +12,8 @@
         "dir": "third_party/vendor_tools"
       },
       {
-        "url": "${PAG_GROUP}/tgfx.git",
-        "commit": "8768c634315d16005e1c828eced491085f0f4a41",
+        "url": "${DESIGN_THIRD_PARTY}/tgfx.git",
+        "commit": "3b58386cfbdc2ec4638ee7255fcaaa5339d4c310",
         "dir": "third_party/tgfx"
       },
       {
