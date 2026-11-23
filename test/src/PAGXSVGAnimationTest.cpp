@@ -884,4 +884,56 @@ TEST(PAGXSVGAnimationTest, MismatchedCertificateIntervalIsRejectedBeforeEmission
   EXPECT_TRUE(writer.failed());
 }
 
+// The writer tests above inject bindings directly, so they never exercise the plan's admission
+// path. This one builds the plan from the document: a supported root channel must produce one
+// ordered binding with the timeline's resolved clock, and an unsupported channel must latch
+// rejection without adding a binding.
+TEST(PAGXSVGAnimationTest, PlanBuildBindsSupportedRootChannelAndRejectsUnsupported) {
+  auto document = pagx::PAGXDocument::Make(100, 100);
+  auto* layer = document->makeNode<pagx::Layer>("layer");
+  document->layers.push_back(layer);
+
+  auto timeline = std::make_unique<pagx::AnimationTimeline>();
+  timeline->animationId = "anim";
+  timeline->evaluationOffset = 12;
+  timeline->playing = false;
+  layer->timelines.push_back(std::move(timeline));
+
+  auto* animation = document->makeNode<pagx::Animation>("anim");
+  animation->duration = 60;
+  animation->frameRate = 60;
+  document->animations.push_back(animation);
+
+  auto* object = document->makeNode<pagx::AnimationObject>();
+  object->target = "layer";
+  animation->objects.push_back(object);
+
+  auto* channel = MakeTestChannel<float>(document.get());
+  channel->name = "alpha";
+  channel->keyframes = {{0, 0, pagx::KeyframeInterpolationType::Linear, {}, {}},
+                        {60, 1, pagx::KeyframeInterpolationType::Linear, {}, {}}};
+  object->channels.push_back(channel);
+
+  document->applyLayout();
+
+  auto plan = pagx::SVGAnimationPlan::Build(document.get(), nullptr);
+  ASSERT_NE(plan, nullptr);
+  EXPECT_FALSE(plan->rejected());
+  auto* bindings = plan->BindingsFor(layer);
+  ASSERT_NE(bindings, nullptr);
+  ASSERT_EQ(bindings->size(), 1u);
+  EXPECT_EQ(bindings->front().channel, channel);
+  EXPECT_EQ(bindings->front().animation, animation);
+  EXPECT_EQ(bindings->front().instancePath, "root");
+  EXPECT_EQ(bindings->front().offsetUs, 200000);
+  EXPECT_FALSE(bindings->front().playing);
+  EXPECT_NE(plan->Find(layer, "alpha"), nullptr);
+
+  channel->name = "rotation.x";
+  auto rejected = pagx::SVGAnimationPlan::Build(document.get(), nullptr);
+  ASSERT_NE(rejected, nullptr);
+  EXPECT_TRUE(rejected->rejected());
+  EXPECT_EQ(rejected->BindingsFor(layer), nullptr);
+}
+
 }  // namespace pag
