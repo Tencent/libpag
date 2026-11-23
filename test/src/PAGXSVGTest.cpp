@@ -8900,9 +8900,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimTextModifierTranslationCertifies) {
   EXPECT_NE(svg.find("matrix("), std::string::npos) << svg;
 }
 
-// Rotation changes the prepared run matrix itself, so the transform certificate currently declines
-// and the per-frame sampled keys stay in charge.
-PAGX_TEST(PAGXSVGTest, SVGExport_AnimTextModifierRotationKeepsSampledKeys) {
+// Rotation is nonlinear in the authored channels but linear in the modifier matrix product, so the
+// certificate subdivides adaptively and stays far below the per-frame sample count.
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimTextModifierRotationCertifies) {
   auto doc = pagx::PAGXDocument::Make(200, 100);
   auto* font = MakeSquareGlyphFont(doc.get());
   auto* text = MakeSquareGlyphText(doc.get(), font, {20, 40});
@@ -8939,7 +8939,50 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimTextModifierRotationKeepsSampledKeys) {
       ++separators;
     }
   }
-  EXPECT_GT(separators, 10u) << values;
+  EXPECT_GT(separators, 1u) << values;
+  EXPECT_LT(separators, 40u) << values;
+}
+
+// A scale channel keeps the leaf matrix linear in frame, including the pivot offset, so a single
+// segment certifies the whole track.
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimTextModifierScaleCertifies) {
+  auto doc = pagx::PAGXDocument::Make(200, 100);
+  auto* font = MakeSquareGlyphFont(doc.get());
+  auto* text = MakeSquareGlyphText(doc.get(), font, {20, 40});
+  auto* selector = doc->makeNode<pagx::RangeSelector>();
+  selector->unit = pagx::SelectorUnit::Index;
+  selector->start = 0;
+  selector->end = 1;
+  auto* modifier = doc->makeNode<pagx::TextModifier>("modifier");
+  modifier->selectors = {selector};
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  layer->contents = {text, modifier, MakeSolidFillSVG(doc.get(), 0, 0, 1)};
+  doc->layers.push_back(layer);
+
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "modifier");
+  auto* channel = MakeChannel<float>(doc.get(), object, "scale.x");
+  channel->keyframes.push_back({0, 1.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  channel->keyframes.push_back({60, 3.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachTimeline(layer, "anim");
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty());
+  auto pos = svg.find("attributeName=\"transform\"");
+  ASSERT_NE(pos, std::string::npos) << svg;
+  auto valuesStart = svg.find("values=\"", pos);
+  ASSERT_NE(valuesStart, std::string::npos) << svg;
+  valuesStart += 8;
+  auto valuesEnd = svg.find('"', valuesStart);
+  ASSERT_NE(valuesEnd, std::string::npos) << svg;
+  auto values = svg.substr(valuesStart, valuesEnd - valuesStart);
+  size_t separators = 0;
+  for (char value : values) {
+    if (value == ';') {
+      ++separators;
+    }
+  }
+  EXPECT_EQ(separators, 1u) << values;
 }
 
 // An animated selector changes which glyphs a modifier reaches, so the factor is not static and the

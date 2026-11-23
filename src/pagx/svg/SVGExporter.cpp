@@ -558,8 +558,6 @@ using TextMatrixSamples =
 
 /** Static per-leaf inputs for the text transform certificate. */
 struct TextTransformBase {
-  tgfx::Matrix glyphMatrix = tgfx::Matrix::I();
-  tgfx::Matrix placement = tgfx::Matrix::I();
   tgfx::Point anchor = {};
   size_t glyphIndex = 0;
 };
@@ -6438,12 +6436,21 @@ static bool TextTransformChannelRange(const TextTransformChannel& source, double
     *range = {source.fallback, source.fallback};
     return true;
   }
-  std::vector<SVGInterval> ranges = {};
-  if (!SVGTrackCompiler::Range(source.channel, start, end, &ranges) || ranges.empty()) {
+  // TrackCompiler::Range encloses the whole keyframe segment, which cannot shrink under
+  // subdivision. The linear residual plus the interval endpoints does shrink, and stays exact for
+  // the common case of a channel that is linear in frame.
+  auto residual = SVGTrackCompiler::LinearResidual(source.channel, start, end, 0);
+  if (!std::isfinite(residual)) {
     return false;
   }
-  *range = {ranges.front().low, ranges.front().high};
-  return std::isfinite(range->low) && std::isfinite(range->high);
+  auto startValue = EvaluateFloatChannelAt(source.channel, start);
+  auto endValue = EvaluateFloatChannelAt(source.channel, end);
+  if (!std::isfinite(startValue) || !std::isfinite(endValue)) {
+    return false;
+  }
+  auto margin = 2 * std::fabs(residual);
+  *range = {std::min(startValue, endValue) - margin, std::max(startValue, endValue) + margin};
+  return true;
 }
 
 static void IncludeTextAngle(TextInterval* range, double value) {
@@ -6472,14 +6479,14 @@ static bool TextSinCosRange(double start, double end, TextInterval* sine, TextIn
       continue;
     }
     auto quadrant = ((index % 4) + 4) % 4;
-    if (quadrant == 1) {
+    if (quadrant == 0) {
       IncludeTextAngle(sine, 1);
-    } else if (quadrant == 3) {
-      IncludeTextAngle(sine, -1);
-    } else if (quadrant == 0) {
-      IncludeTextAngle(cosine, 1);
-    } else {
+    } else if (quadrant == 1) {
       IncludeTextAngle(cosine, -1);
+    } else if (quadrant == 2) {
+      IncludeTextAngle(sine, -1);
+    } else {
+      IncludeTextAngle(cosine, 1);
     }
   }
   return true;
@@ -6661,21 +6668,18 @@ static TextAffineInterval PointTextAffine(const tgfx::Matrix& matrix) {
 
 static tgfx::Matrix TextTransformValueAt(const std::vector<TextTransformModifier>& modifiers,
                                          size_t glyph, const tgfx::Point& anchor,
-                                         const tgfx::Matrix& base, const tgfx::Matrix& placement,
-                                         double frame) {
-  tgfx::Matrix result = base;
+                                         const tgfx::Matrix& left, double frame) {
+  tgfx::Matrix result = left;
   for (const auto& modifier : modifiers) {
     result.preConcat(TextModifierMatrixAt(modifier, glyph, anchor, frame));
   }
-  result.postConcat(placement);
   return result;
 }
 
 static bool TextTransformRangeAt(const std::vector<TextTransformModifier>& modifiers, size_t glyph,
-                                 const tgfx::Point& anchor, const tgfx::Matrix& base,
-                                 const tgfx::Matrix& placement, double start, double end,
-                                 TextAffineInterval* range) {
-  TextAffineInterval result = PointTextAffine(base);
+                                 const tgfx::Point& anchor, const tgfx::Matrix& left, double start,
+                                 double end, TextAffineInterval* range) {
+  TextAffineInterval result = PointTextAffine(left);
   for (const auto& modifier : modifiers) {
     TextAffineInterval local = {};
     if (!TextModifierRangeAt(modifier, glyph, anchor, start, end, &local)) {
@@ -6683,47 +6687,69 @@ static bool TextTransformRangeAt(const std::vector<TextTransformModifier>& modif
     }
     result = MultiplyTextAffine(result, local);
   }
-  result = MultiplyTextAffine(PointTextAffine(placement), result);
   *range = result;
   return true;
 }
 
+// SMIL interpolates the six matrix components independently, so the deviation that matters is the
+// gap between the enclosed component range and the straight line through the two endpoint values.
 static double TextIntervalChordGap(const TextInterval& range, double startValue, double endValue) {
   auto chordLow = std::min(startValue, endValue);
   auto chordHigh = std::max(startValue, endValue);
-  return std::max({0.0, range.low - chordHigh, chordLow - range.high});
+  return std::max({0.0, chordLow - range.low, range.high - chordHigh});
+}
+
+static void TextMatrixMidpointGap(const tgfx::Matrix& start, const tgfx::Matrix& end,
+                                  const tgfx::Matrix& middle, double* linearGap,
+                                  double* translateGap) {
+  auto gapX = std::fabs(middle.getScaleX() - (start.getScaleX() + end.getScaleX()) * 0.5f);
+  auto gapY = std::fabs(middle.getSkewY() - (start.getSkewY() + end.getSkewY()) * 0.5f);
+  auto gapU = std::fabs(middle.getSkewX() - (start.getSkewX() + end.getSkewX()) * 0.5f);
+  auto gapV = std::fabs(middle.getScaleY() - (start.getScaleY() + end.getScaleY()) * 0.5f);
+  auto gapTx =
+      std::fabs(middle.getTranslateX() - (start.getTranslateX() + end.getTranslateX()) * 0.5f);
+  auto gapTy =
+      std::fabs(middle.getTranslateY() - (start.getTranslateY() + end.getTranslateY()) * 0.5f);
+  *linearGap = std::max({gapX, gapY, gapU, gapV});
+  *translateGap = std::max(gapTx, gapTy);
 }
 
 static bool CompileTextTransformInterval(const std::vector<TextTransformModifier>& modifiers,
                                          size_t glyph, const tgfx::Point& anchor,
-                                         const tgfx::Matrix& base, const tgfx::Matrix& placement,
-                                         double start, double end, size_t depth,
-                                         double linearTolerance, double translateTolerance,
-                                         SVGTrackBudget* budget,
+                                         const tgfx::Matrix& left, double start, double end,
+                                         size_t depth, double linearTolerance,
+                                         double translateTolerance, SVGTrackBudget* budget,
                                          std::vector<TextTransformSegment>* segments) {
   TextTransformSegment segment = {};
   segment.startFrame = start;
   segment.endFrame = end;
-  segment.matrix =
-      TextTransformValueAt(modifiers, glyph, anchor, base, placement, std::nextafter(start, end));
-  auto endMatrix =
-      TextTransformValueAt(modifiers, glyph, anchor, base, placement, std::nextafter(end, start));
+  segment.matrix = TextTransformValueAt(modifiers, glyph, anchor, left, std::nextafter(start, end));
+  auto endMatrix = TextTransformValueAt(modifiers, glyph, anchor, left, std::nextafter(end, start));
   TextAffineInterval range = {};
   auto openStart = std::nextafter(start, end);
   auto openEnd = std::nextafter(end, start);
   bool certified = false;
+  double linearGap = 0;
+  double translateGap = 0;
+  double middleLinear = 0;
+  double middleTranslate = 0;
   if (openEnd > openStart &&
-      TextTransformRangeAt(modifiers, glyph, anchor, base, placement, openStart, openEnd, &range)) {
-    auto linearGap = std::max(
+      TextTransformRangeAt(modifiers, glyph, anchor, left, openStart, openEnd, &range)) {
+    linearGap = std::max(
         {TextIntervalChordGap(range.a, segment.matrix.getScaleX(), endMatrix.getScaleX()),
          TextIntervalChordGap(range.b, segment.matrix.getSkewY(), endMatrix.getSkewY()),
          TextIntervalChordGap(range.c, segment.matrix.getSkewX(), endMatrix.getSkewX()),
          TextIntervalChordGap(range.d, segment.matrix.getScaleY(), endMatrix.getScaleY())});
-    auto translateGap = std::max(
+    translateGap = std::max(
         {TextIntervalChordGap(range.tx, segment.matrix.getTranslateX(), endMatrix.getTranslateX()),
          TextIntervalChordGap(range.ty, segment.matrix.getTranslateY(),
                               endMatrix.getTranslateY())});
-    certified = linearGap <= linearTolerance && translateGap <= translateTolerance;
+    // The enclosure alone cannot see a bow that stays inside a wide component range, so the
+    // midpoint is also compared against the chord the animation actually interpolates.
+    auto middle = TextTransformValueAt(modifiers, glyph, anchor, left, start + (end - start) / 2);
+    TextMatrixMidpointGap(segment.matrix, endMatrix, middle, &middleLinear, &middleTranslate);
+    certified = linearGap <= linearTolerance && translateGap <= translateTolerance &&
+                middleLinear <= linearTolerance && middleTranslate <= translateTolerance;
   }
   if (certified) {
     size_t existing = segments->empty() ? 0 : segments->size() + 1;
@@ -6737,12 +6763,10 @@ static bool CompileTextTransformInterval(const std::vector<TextTransformModifier
   if (depth >= budget->maxDepth || middle <= start || middle >= end) {
     return false;
   }
-  return CompileTextTransformInterval(modifiers, glyph, anchor, base, placement, start, middle,
-                                      depth + 1, linearTolerance, translateTolerance, budget,
-                                      segments) &&
-         CompileTextTransformInterval(modifiers, glyph, anchor, base, placement, middle, end,
-                                      depth + 1, linearTolerance, translateTolerance, budget,
-                                      segments);
+  return CompileTextTransformInterval(modifiers, glyph, anchor, left, start, middle, depth + 1,
+                                      linearTolerance, translateTolerance, budget, segments) &&
+         CompileTextTransformInterval(modifiers, glyph, anchor, left, middle, end, depth + 1,
+                                      linearTolerance, translateTolerance, budget, segments);
 }
 
 bool SVGWriter::buildTextAlphaCertificate(const Layer* layer, const Text* text,
@@ -6926,16 +6950,11 @@ bool SVGWriter::buildTextTransformCertificate(const Layer* layer, const Text* te
     source.scaleY = TextTransformChannelOf(_animWriter, modifier, "scale.y", modifier->scale.y);
     source.skew = TextTransformChannelOf(_animWriter, modifier, "skew", modifier->skew);
     source.skewAxis = TextTransformChannelOf(_animWriter, modifier, "skewAxis", modifier->skewAxis);
-    if (source.anchorX.channel != nullptr || source.anchorY.channel != nullptr ||
-        source.rotation.channel != nullptr || source.scaleX.channel != nullptr ||
-        source.scaleY.channel != nullptr || source.skew.channel != nullptr ||
-        source.skewAxis.channel != nullptr) {
-      // Rotation, scale and skew change the prepared run matrix itself, which this model does not
-      // reproduce; those channels keep the sampled path.
-      return false;
-    }
-    animated =
-        animated || source.positionX.channel != nullptr || source.positionY.channel != nullptr;
+    animated = animated || source.anchorX.channel != nullptr || source.anchorY.channel != nullptr ||
+               source.positionX.channel != nullptr || source.positionY.channel != nullptr ||
+               source.rotation.channel != nullptr || source.scaleX.channel != nullptr ||
+               source.scaleY.channel != nullptr || source.skew.channel != nullptr ||
+               source.skewAxis.channel != nullptr;
     sources.push_back(std::move(source));
   }
   if (!animated) {
@@ -6988,16 +7007,19 @@ bool SVGWriter::buildTextTransformCertificate(const Layer* layer, const Text* te
     if (!modifiersAtStart.invert(&inverse)) {
       return false;
     }
-    tgfx::Matrix base = baseEntry.glyphMatrix;
-    base.preConcat(inverse);
+    // The prepared glyph matrix folds the modifier into the run matrix and pushes a residual
+    // translation back into the blob, so only the product is stable. Solve the static factor that
+    // maps the authored glyph outline into the sampled leaf space at frame zero.
+    tgfx::Matrix left = firstSample->second;
+    left.preConcat(inverse);
     bool valid = true;
     for (size_t index = 0; index < frames.size() && valid; index++) {
       auto iter = matrixSamples[index].find(entry.first);
       if (iter == matrixSamples[index].end()) {
         return false;
       }
-      auto expected = TextTransformValueAt(sources, baseEntry.glyphIndex, baseEntry.anchor, base,
-                                           baseEntry.placement, frames[index]);
+      auto expected = TextTransformValueAt(sources, baseEntry.glyphIndex, baseEntry.anchor, left,
+                                           frames[index]);
       const auto& actual = iter->second;
       valid = std::fabs(expected.getScaleX() - actual.getScaleX()) <= linearTolerance &&
               std::fabs(expected.getSkewY() - actual.getSkewY()) <= linearTolerance &&
@@ -7012,10 +7034,9 @@ bool SVGWriter::buildTextTransformCertificate(const Layer* layer, const Text* te
     std::vector<TextTransformSegment> segments = {};
     bool certified = true;
     for (size_t index = 0; index + 1 < certificateFrames.size() && certified; index++) {
-      certified = CompileTextTransformInterval(sources, baseEntry.glyphIndex, baseEntry.anchor,
-                                               base, baseEntry.placement, certificateFrames[index],
-                                               certificateFrames[index + 1], 0, linearTolerance,
-                                               positionTolerance, &budget, &segments);
+      certified = CompileTextTransformInterval(
+          sources, baseEntry.glyphIndex, baseEntry.anchor, left, certificateFrames[index],
+          certificateFrames[index + 1], 0, linearTolerance, positionTolerance, &budget, &segments);
     }
     if (!certified || segments.empty()) {
       addWarning("text transform track could not be certified; sampled keys are kept.",
@@ -7031,8 +7052,7 @@ bool SVGWriter::buildTextTransformCertificate(const Layer* layer, const Text* te
     }
     track.keyTimes.push_back(1.0);
     track.matrices.push_back(TextTransformValueAt(sources, baseEntry.glyphIndex, baseEntry.anchor,
-                                                  base, baseEntry.placement,
-                                                  std::nextafter(duration, 0.0)));
+                                                  left, std::nextafter(duration, 0.0)));
     bool changed = false;
     const auto& firstMatrix = track.matrices.front();
     for (const auto& matrix : track.matrices) {
@@ -7270,8 +7290,7 @@ bool SVGWriter::buildTextTracks(const Layer* layer) {
                 anchor.y += authoredRun->anchors[index].y;
               }
             }
-            transformBases.emplace(transformKey,
-                                   TextTransformBase{glyphMatrix, op.matrix, anchor, glyphIndex});
+            transformBases.emplace(transformKey, TextTransformBase{anchor, glyphIndex});
           }
           for (size_t paintIndex = 0; paintIndex < op.paintSnapshots.size(); ++paintIndex) {
             SVGPreparedLeafKey key = {op.sourceTag,  op.painterTag,
