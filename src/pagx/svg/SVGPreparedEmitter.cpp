@@ -933,6 +933,30 @@ bool SVGPreparedEmitter::emitTransformAnimates(XMLBuilder& out,
       track.durationSeconds <= 0) {
     return false;
   }
+  if (track.matrixValues) {
+    std::string values;
+    std::string keyTimes;
+    for (size_t i = 0; i < track.matrices.size(); ++i) {
+      if (!FiniteMatrix(track.matrices[i])) {
+        return false;
+      }
+      if (i > 0) {
+        values += ';';
+        keyTimes += ';';
+      }
+      values += MatrixString(track.matrices[i]);
+      keyTimes += FloatToString(static_cast<float>(track.keyTimes[i]));
+    }
+    out.openElement("animate");
+    out.addRequiredAttribute("attributeName", "transform");
+    out.addRequiredAttribute("values", values);
+    out.addRequiredAttribute("keyTimes", keyTimes);
+    out.addAttribute("calcMode", "linear");
+    out.addRequiredAttribute("dur", FloatToString(static_cast<float>(track.durationSeconds)) + "s");
+    out.addAttribute("fill", "freeze");
+    out.closeElementSelfClosing();
+    return !out.failed();
+  }
   std::vector<DecomposedMatrix> decomposed = {};
   decomposed.reserve(track.matrices.size());
   for (const auto& matrix : track.matrices) {

@@ -553,6 +553,19 @@ static Matrix InvertAffineMatrix(const Matrix& matrix) {
 using TextOpacitySamples =
     std::vector<std::unordered_map<SVGPreparedLeafKey, double, SVGPreparedLeafKeyHash>>;
 using TextLeafGlyphMap = std::unordered_map<SVGPreparedLeafKey, size_t, SVGPreparedLeafKeyHash>;
+using TextMatrixSamples =
+    std::vector<std::unordered_map<SVGPreparedLeafKey, tgfx::Matrix, SVGPreparedLeafKeyHash>>;
+
+/** Static per-leaf inputs for the text transform certificate. */
+struct TextTransformBase {
+  tgfx::Matrix glyphMatrix = tgfx::Matrix::I();
+  tgfx::Matrix placement = tgfx::Matrix::I();
+  tgfx::Point anchor = {};
+  size_t glyphIndex = 0;
+};
+
+using TextTransformBaseMap =
+    std::unordered_map<SVGPreparedLeafKey, TextTransformBase, SVGPreparedLeafKeyHash>;
 
 //==============================================================================
 // SVGWriterContext - shared state across SVGWriter instances
@@ -988,14 +1001,19 @@ class SVGWriter {
   // Bakes the full scene when backdrop-dependent layer styles make a local vector patch unsafe.
   bool writeDocumentBackdropBake(SVGBuilder& out, float scale);
 
+  // Result of the prepared-content path. Output and ValidEmpty mirror SVGPreparedEmitResult;
+  // Unavailable means the prepared snapshot or resource cannot serve this layer and the caller may
+  // use the authored path; Failed is a contract, budget or serialization failure that must reject.
+  enum class PreparedWriteResult { Output, ValidEmpty, Unavailable, Failed };
+
   // True when the layer's prepared draws can be emitted for both placements: only geometry and
   // painters, no content-level animation, and every image pattern resolvable from its own bytes.
   bool canEmitPreparedContents(const Layer* layer) const;
 
   // Emits the layer contents by pairing every prepared draw in placement with its authored
-  // geometry and painter. Returns false when the draws cannot be expressed for that placement.
-  bool writePreparedContents(SVGBuilder& out, const Layer* layer, float alpha,
-                             LayerPlacement placement);
+  // geometry and painter. ValidEmpty is a successful no-contribution; only Failed rejects.
+  PreparedWriteResult writePreparedContents(SVGBuilder& out, const Layer* layer, float alpha,
+                                            LayerPlacement placement);
 
   /** Returns the prepared leaf emitter shared by every static layer in this export. */
   SVGPreparedEmitter& ensurePreparedEmitter();
@@ -1018,6 +1036,12 @@ class SVGWriter {
                                  const TextOpacitySamples& opacitySamples,
                                  const TextLeafGlyphMap& leafGlyphs, double duration,
                                  double frameRate);
+  bool buildTextTransformCertificate(const Layer* layer, const Text* text,
+                                     const std::vector<const TextModifier*>& modifiers,
+                                     const std::vector<double>& frames,
+                                     const TextMatrixSamples& matrixSamples,
+                                     const TextTransformBaseMap& bases, double duration,
+                                     double frameRate);
   bool buildTextVariants(const Layer* layer);
   void writeTextVariants(SVGBuilder& out, const Layer* layer, float alpha);
   bool hasStructuralFilterAnimation(const Layer* layer) const;
@@ -1066,10 +1090,11 @@ class SVGWriter {
   const SVGInstanceLayerSnapshot* preparedSnapshot(const Layer* layer) const;
 
   /** Emits the prepared draws of one static layer for one placement through the unified emitter. */
-  bool writePreparedSnapshot(SVGBuilder& out, const Layer* layer, float alpha,
-                             const SVGFrameSnapshot* snapshot, const LeafOpacityTracks* opacity,
-                             const LeafTransformTracks* transform, const LeafPaintTracks* paint,
-                             LayerPlacement placement);
+  PreparedWriteResult writePreparedSnapshot(SVGBuilder& out, const Layer* layer, float alpha,
+                                            const SVGFrameSnapshot* snapshot,
+                                            const LeafOpacityTracks* opacity,
+                                            const LeafTransformTracks* transform,
+                                            const LeafPaintTracks* paint, LayerPlacement placement);
 
   struct AccumulatedGeometry {
     const Element* element = nullptr;
@@ -6349,6 +6374,377 @@ bool SVGWriter::hasTextAnimation(const Layer* layer) const {
   return !modifiers.empty() || !selectors.empty() || !texts.empty();
 }
 
+// Exact per-glyph text modifier transform: the runtime applies
+// T(position*f) * T(pivot) * R(rotation*f) * R(-axis) * K(-skew*f) * R(axis) * S(scale) * T(-pivot)
+// before the layout matrix, with pivot = glyph anchor + modifier anchor * f.
+struct TextTransformChannel {
+  const Channel* channel = nullptr;
+  double fallback = 0;
+};
+
+struct TextTransformModifier {
+  const TextModifier* modifier = nullptr;
+  std::vector<double> factors = {};
+  TextTransformChannel anchorX = {};
+  TextTransformChannel anchorY = {};
+  TextTransformChannel positionX = {};
+  TextTransformChannel positionY = {};
+  TextTransformChannel rotation = {};
+  TextTransformChannel scaleX = {};
+  TextTransformChannel scaleY = {};
+  TextTransformChannel skew = {};
+  TextTransformChannel skewAxis = {};
+};
+
+struct TextInterval {
+  double low = 0;
+  double high = 0;
+};
+
+struct TextAffineInterval {
+  TextInterval a = {1, 1};
+  TextInterval b = {0, 0};
+  TextInterval c = {0, 0};
+  TextInterval d = {1, 1};
+  TextInterval tx = {0, 0};
+  TextInterval ty = {0, 0};
+};
+
+static TextInterval AddTextInterval(const TextInterval& first, const TextInterval& second) {
+  return {first.low + second.low, first.high + second.high};
+}
+
+static TextInterval MultiplyTextInterval(const TextInterval& first, const TextInterval& second) {
+  std::array<double, 4> products = {first.low * second.low, first.low * second.high,
+                                    first.high * second.low, first.high * second.high};
+  return {*std::min_element(products.begin(), products.end()),
+          *std::max_element(products.begin(), products.end())};
+}
+
+static TextInterval ScaleTextInterval(const TextInterval& value, double factor) {
+  return MultiplyTextInterval(value, {factor, factor});
+}
+
+static double TextTransformChannelValue(const TextTransformChannel& source, double frame) {
+  if (source.channel == nullptr) {
+    return source.fallback;
+  }
+  return EvaluateFloatChannelAt(source.channel, frame);
+}
+
+static bool TextTransformChannelRange(const TextTransformChannel& source, double start, double end,
+                                      TextInterval* range) {
+  if (source.channel == nullptr) {
+    *range = {source.fallback, source.fallback};
+    return true;
+  }
+  std::vector<SVGInterval> ranges = {};
+  if (!SVGTrackCompiler::Range(source.channel, start, end, &ranges) || ranges.empty()) {
+    return false;
+  }
+  *range = {ranges.front().low, ranges.front().high};
+  return std::isfinite(range->low) && std::isfinite(range->high);
+}
+
+static void IncludeTextAngle(TextInterval* range, double value) {
+  range->low = std::min(range->low, value);
+  range->high = std::max(range->high, value);
+}
+
+static bool TextSinCosRange(double start, double end, TextInterval* sine, TextInterval* cosine) {
+  constexpr double TwoPi = 6.28318530717958647692;
+  if (!std::isfinite(start) || !std::isfinite(end) || end < start) {
+    return false;
+  }
+  if (end - start >= TwoPi) {
+    *sine = {-1, 1};
+    *cosine = {-1, 1};
+    return true;
+  }
+  *sine = {std::min(std::sin(start), std::sin(end)), std::max(std::sin(start), std::sin(end))};
+  *cosine = {std::min(std::cos(start), std::cos(end)), std::max(std::cos(start), std::cos(end))};
+  constexpr double HalfPi = 1.57079632679489661923;
+  auto first = static_cast<long long>(std::ceil((start - HalfPi) / HalfPi));
+  auto last = static_cast<long long>(std::floor((end - HalfPi) / HalfPi));
+  for (auto index = first; index <= last; ++index) {
+    auto angle = HalfPi + static_cast<double>(index) * HalfPi;
+    if (angle <= start || angle >= end) {
+      continue;
+    }
+    auto quadrant = ((index % 4) + 4) % 4;
+    if (quadrant == 1) {
+      IncludeTextAngle(sine, 1);
+    } else if (quadrant == 3) {
+      IncludeTextAngle(sine, -1);
+    } else if (quadrant == 0) {
+      IncludeTextAngle(cosine, 1);
+    } else {
+      IncludeTextAngle(cosine, -1);
+    }
+  }
+  return true;
+}
+
+static bool TextTanRange(double start, double end, TextInterval* tangent) {
+  constexpr double Pi = 3.14159265358979323846;
+  constexpr double HalfPi = 1.57079632679489661923;
+  if (!std::isfinite(start) || !std::isfinite(end) || end < start || end - start >= Pi) {
+    return false;
+  }
+  auto first = static_cast<long long>(std::ceil((start - HalfPi) / Pi));
+  auto last = static_cast<long long>(std::floor((end - HalfPi) / Pi));
+  for (auto index = first; index <= last; ++index) {
+    auto pole = HalfPi + static_cast<double>(index) * Pi;
+    if (pole >= start && pole <= end) {
+      return false;
+    }
+  }
+  *tangent = {std::min(std::tan(start), std::tan(end)), std::max(std::tan(start), std::tan(end))};
+  return true;
+}
+
+static TextAffineInterval MultiplyTextAffine(const TextAffineInterval& left,
+                                             const TextAffineInterval& right) {
+  TextAffineInterval result = {};
+  result.a =
+      AddTextInterval(MultiplyTextInterval(left.a, right.a), MultiplyTextInterval(left.c, right.b));
+  result.b =
+      AddTextInterval(MultiplyTextInterval(left.b, right.a), MultiplyTextInterval(left.d, right.b));
+  result.c =
+      AddTextInterval(MultiplyTextInterval(left.a, right.c), MultiplyTextInterval(left.c, right.d));
+  result.d =
+      AddTextInterval(MultiplyTextInterval(left.b, right.c), MultiplyTextInterval(left.d, right.d));
+  result.tx = AddTextInterval(AddTextInterval(MultiplyTextInterval(left.a, right.tx),
+                                              MultiplyTextInterval(left.c, right.ty)),
+                              left.tx);
+  result.ty = AddTextInterval(AddTextInterval(MultiplyTextInterval(left.b, right.tx),
+                                              MultiplyTextInterval(left.d, right.ty)),
+                              left.ty);
+  return result;
+}
+
+static void ApplyTextSkew(tgfx::Matrix* matrix, double skew, double skewAxis) {
+  if (skew == 0.0 && skewAxis == 0.0) {
+    return;
+  }
+  auto u = std::cos(skewAxis);
+  auto v = std::sin(skewAxis);
+  tgfx::Matrix temp = {};
+  temp.setAll(u, -v, 0, v, u, 0);
+  matrix->postConcat(temp);
+  auto w = std::tan(skew);
+  temp.setAll(1, w, 0, 0, 1, 0);
+  matrix->postConcat(temp);
+  temp.setAll(u, v, 0, -v, u, 0);
+  matrix->postConcat(temp);
+}
+
+static tgfx::Matrix TextModifierMatrixAt(const TextTransformModifier& source, size_t glyph,
+                                         const tgfx::Point& glyphAnchor, double frame) {
+  auto factor = source.factors[glyph];
+  auto anchorX = TextTransformChannelValue(source.anchorX, frame);
+  auto anchorY = TextTransformChannelValue(source.anchorY, frame);
+  auto positionX = TextTransformChannelValue(source.positionX, frame);
+  auto positionY = TextTransformChannelValue(source.positionY, frame);
+  auto rotation = TextTransformChannelValue(source.rotation, frame);
+  auto scaleX = TextTransformChannelValue(source.scaleX, frame);
+  auto scaleY = TextTransformChannelValue(source.scaleY, frame);
+  auto skew = TextTransformChannelValue(source.skew, frame);
+  auto skewAxis = TextTransformChannelValue(source.skewAxis, frame);
+  auto pivotX = static_cast<double>(glyphAnchor.x) + anchorX * factor;
+  auto pivotY = static_cast<double>(glyphAnchor.y) + anchorY * factor;
+  tgfx::Matrix transform = tgfx::Matrix::I();
+  transform.postTranslate(static_cast<float>(-pivotX), static_cast<float>(-pivotY));
+  transform.postScale(static_cast<float>((scaleX - 1.0) * factor + 1.0),
+                      static_cast<float>((scaleY - 1.0) * factor + 1.0));
+  ApplyTextSkew(&transform, -skew * factor * 3.14159265358979323846 / 180.0,
+                skewAxis * 3.14159265358979323846 / 180.0);
+  transform.postRotate(static_cast<float>(rotation * factor));
+  transform.postTranslate(static_cast<float>(pivotX), static_cast<float>(pivotY));
+  transform.postTranslate(static_cast<float>(positionX * factor),
+                          static_cast<float>(positionY * factor));
+  return transform;
+}
+
+static bool TextModifierRangeAt(const TextTransformModifier& source, size_t glyph,
+                                const tgfx::Point& glyphAnchor, double start, double end,
+                                TextAffineInterval* range) {
+  TextInterval anchorX, anchorY, positionX, positionY, rotation, scaleX, scaleY, skew, skewAxis;
+  if (!TextTransformChannelRange(source.anchorX, start, end, &anchorX) ||
+      !TextTransformChannelRange(source.anchorY, start, end, &anchorY) ||
+      !TextTransformChannelRange(source.positionX, start, end, &positionX) ||
+      !TextTransformChannelRange(source.positionY, start, end, &positionY) ||
+      !TextTransformChannelRange(source.rotation, start, end, &rotation) ||
+      !TextTransformChannelRange(source.scaleX, start, end, &scaleX) ||
+      !TextTransformChannelRange(source.scaleY, start, end, &scaleY) ||
+      !TextTransformChannelRange(source.skew, start, end, &skew) ||
+      !TextTransformChannelRange(source.skewAxis, start, end, &skewAxis)) {
+    return false;
+  }
+  auto factor = source.factors[glyph];
+  auto pivotX = AddTextInterval({glyphAnchor.x, glyphAnchor.x}, ScaleTextInterval(anchorX, factor));
+  auto pivotY = AddTextInterval({glyphAnchor.y, glyphAnchor.y}, ScaleTextInterval(anchorY, factor));
+  auto radians = 3.14159265358979323846 / 180.0;
+  auto rotationRadians = ScaleTextInterval(rotation, factor * radians);
+  TextInterval sine, cosine;
+  if (!TextSinCosRange(rotationRadians.low, rotationRadians.high, &sine, &cosine)) {
+    return false;
+  }
+  auto axisRadians = ScaleTextInterval(skewAxis, radians);
+  TextInterval axisSine, axisCosine;
+  if (!TextSinCosRange(axisRadians.low, axisRadians.high, &axisSine, &axisCosine)) {
+    return false;
+  }
+  auto skewRadians = ScaleTextInterval(skew, -factor * radians);
+  TextInterval tangent;
+  if (!TextTanRange(skewRadians.low, skewRadians.high, &tangent)) {
+    return false;
+  }
+  TextAffineInterval result = {};
+  result.tx = {-pivotX.high, -pivotX.low};
+  result.ty = {-pivotY.high, -pivotY.low};
+  TextAffineInterval scale = {};
+  scale.a = ScaleTextInterval(scaleX, factor);
+  scale.a = AddTextInterval(scale.a, {1.0 - factor, 1.0 - factor});
+  scale.d = ScaleTextInterval(scaleY, factor);
+  scale.d = AddTextInterval(scale.d, {1.0 - factor, 1.0 - factor});
+  result = MultiplyTextAffine(scale, result);
+  TextAffineInterval rotateAxis = {};
+  rotateAxis.a = axisCosine;
+  rotateAxis.b = axisSine;
+  rotateAxis.c = {-axisSine.high, -axisSine.low};
+  rotateAxis.d = axisCosine;
+  result = MultiplyTextAffine(rotateAxis, result);
+  TextAffineInterval shear = {};
+  shear.c = tangent;
+  result = MultiplyTextAffine(shear, result);
+  TextAffineInterval inverseAxis = {};
+  inverseAxis.a = axisCosine;
+  inverseAxis.b = {-axisSine.high, -axisSine.low};
+  inverseAxis.c = axisSine;
+  inverseAxis.d = axisCosine;
+  result = MultiplyTextAffine(inverseAxis, result);
+  TextAffineInterval rotate = {};
+  rotate.a = cosine;
+  rotate.b = sine;
+  rotate.c = {-sine.high, -sine.low};
+  rotate.d = cosine;
+  result = MultiplyTextAffine(rotate, result);
+  TextAffineInterval pivot = {};
+  pivot.tx = pivotX;
+  pivot.ty = pivotY;
+  result = MultiplyTextAffine(pivot, result);
+  TextAffineInterval position = {};
+  position.tx = ScaleTextInterval(positionX, factor);
+  position.ty = ScaleTextInterval(positionY, factor);
+  result = MultiplyTextAffine(position, result);
+  *range = result;
+  return true;
+}
+
+struct TextTransformSegment {
+  double startFrame = 0;
+  double endFrame = 0;
+  tgfx::Matrix matrix = tgfx::Matrix::I();
+};
+
+static TextAffineInterval PointTextAffine(const tgfx::Matrix& matrix) {
+  TextAffineInterval result = {};
+  result.a = {matrix.getScaleX(), matrix.getScaleX()};
+  result.b = {matrix.getSkewY(), matrix.getSkewY()};
+  result.c = {matrix.getSkewX(), matrix.getSkewX()};
+  result.d = {matrix.getScaleY(), matrix.getScaleY()};
+  result.tx = {matrix.getTranslateX(), matrix.getTranslateX()};
+  result.ty = {matrix.getTranslateY(), matrix.getTranslateY()};
+  return result;
+}
+
+static tgfx::Matrix TextTransformValueAt(const std::vector<TextTransformModifier>& modifiers,
+                                         size_t glyph, const tgfx::Point& anchor,
+                                         const tgfx::Matrix& base, const tgfx::Matrix& placement,
+                                         double frame) {
+  tgfx::Matrix result = base;
+  for (const auto& modifier : modifiers) {
+    result.preConcat(TextModifierMatrixAt(modifier, glyph, anchor, frame));
+  }
+  result.postConcat(placement);
+  return result;
+}
+
+static bool TextTransformRangeAt(const std::vector<TextTransformModifier>& modifiers, size_t glyph,
+                                 const tgfx::Point& anchor, const tgfx::Matrix& base,
+                                 const tgfx::Matrix& placement, double start, double end,
+                                 TextAffineInterval* range) {
+  TextAffineInterval result = PointTextAffine(base);
+  for (const auto& modifier : modifiers) {
+    TextAffineInterval local = {};
+    if (!TextModifierRangeAt(modifier, glyph, anchor, start, end, &local)) {
+      return false;
+    }
+    result = MultiplyTextAffine(result, local);
+  }
+  result = MultiplyTextAffine(PointTextAffine(placement), result);
+  *range = result;
+  return true;
+}
+
+static double TextIntervalChordGap(const TextInterval& range, double startValue, double endValue) {
+  auto chordLow = std::min(startValue, endValue);
+  auto chordHigh = std::max(startValue, endValue);
+  return std::max({0.0, range.low - chordHigh, chordLow - range.high});
+}
+
+static bool CompileTextTransformInterval(const std::vector<TextTransformModifier>& modifiers,
+                                         size_t glyph, const tgfx::Point& anchor,
+                                         const tgfx::Matrix& base, const tgfx::Matrix& placement,
+                                         double start, double end, size_t depth,
+                                         double linearTolerance, double translateTolerance,
+                                         SVGTrackBudget* budget,
+                                         std::vector<TextTransformSegment>* segments) {
+  TextTransformSegment segment = {};
+  segment.startFrame = start;
+  segment.endFrame = end;
+  segment.matrix =
+      TextTransformValueAt(modifiers, glyph, anchor, base, placement, std::nextafter(start, end));
+  auto endMatrix =
+      TextTransformValueAt(modifiers, glyph, anchor, base, placement, std::nextafter(end, start));
+  TextAffineInterval range = {};
+  auto openStart = std::nextafter(start, end);
+  auto openEnd = std::nextafter(end, start);
+  bool certified = false;
+  if (openEnd > openStart &&
+      TextTransformRangeAt(modifiers, glyph, anchor, base, placement, openStart, openEnd, &range)) {
+    auto linearGap = std::max(
+        {TextIntervalChordGap(range.a, segment.matrix.getScaleX(), endMatrix.getScaleX()),
+         TextIntervalChordGap(range.b, segment.matrix.getSkewY(), endMatrix.getSkewY()),
+         TextIntervalChordGap(range.c, segment.matrix.getSkewX(), endMatrix.getSkewX()),
+         TextIntervalChordGap(range.d, segment.matrix.getScaleY(), endMatrix.getScaleY())});
+    auto translateGap = std::max(
+        {TextIntervalChordGap(range.tx, segment.matrix.getTranslateX(), endMatrix.getTranslateX()),
+         TextIntervalChordGap(range.ty, segment.matrix.getTranslateY(),
+                              endMatrix.getTranslateY())});
+    certified = linearGap <= linearTolerance && translateGap <= translateTolerance;
+  }
+  if (certified) {
+    size_t existing = segments->empty() ? 0 : segments->size() + 1;
+    if (!budget->reserve(segments->empty() ? 2 : 1, existing)) {
+      return false;
+    }
+    segments->push_back(segment);
+    return true;
+  }
+  double middle = start + (end - start) / 2;
+  if (depth >= budget->maxDepth || middle <= start || middle >= end) {
+    return false;
+  }
+  return CompileTextTransformInterval(modifiers, glyph, anchor, base, placement, start, middle,
+                                      depth + 1, linearTolerance, translateTolerance, budget,
+                                      segments) &&
+         CompileTextTransformInterval(modifiers, glyph, anchor, base, placement, middle, end,
+                                      depth + 1, linearTolerance, translateTolerance, budget,
+                                      segments);
+}
+
 bool SVGWriter::buildTextAlphaCertificate(const Layer* layer, const Text* text,
                                           const std::vector<const TextModifier*>& modifiers,
                                           const std::vector<double>& frames,
@@ -6488,6 +6884,175 @@ bool SVGWriter::buildTextAlphaCertificate(const Layer* layer, const Text* text,
   return true;
 }
 
+static TextTransformChannel TextTransformChannelOf(const SVGAnimationWriter& writer,
+                                                   const Node* node, const char* name,
+                                                   double fallback) {
+  auto* binding = writer.FindBinding(node, name);
+  return {binding != nullptr ? binding->channel : nullptr, fallback};
+}
+
+bool SVGWriter::buildTextTransformCertificate(const Layer* layer, const Text* text,
+                                              const std::vector<const TextModifier*>& modifiers,
+                                              const std::vector<double>& frames,
+                                              const TextMatrixSamples& matrixSamples,
+                                              const TextTransformBaseMap& bases, double duration,
+                                              double frameRate) {
+  if (layer == nullptr || text == nullptr || matrixSamples.empty() || bases.empty() ||
+      frames.size() < 2 || duration <= 0 || frameRate <= 0) {
+    return false;
+  }
+  auto glyphCount = TextGlyphCount(*text);
+  if (glyphCount == 0) {
+    return false;
+  }
+  std::vector<TextTransformModifier> sources = {};
+  bool animated = false;
+  for (const auto* modifier : modifiers) {
+    TextTransformModifier source = {};
+    source.modifier = modifier;
+    TextSelectorEvaluator evaluator(modifier->selectors, glyphCount);
+    source.factors.reserve(glyphCount);
+    for (size_t index = 0; index < glyphCount; index++) {
+      source.factors.push_back(std::fabs(evaluator.weight(index)));
+    }
+    source.anchorX = TextTransformChannelOf(_animWriter, modifier, "anchor.x", modifier->anchor.x);
+    source.anchorY = TextTransformChannelOf(_animWriter, modifier, "anchor.y", modifier->anchor.y);
+    source.positionX =
+        TextTransformChannelOf(_animWriter, modifier, "position.x", modifier->position.x);
+    source.positionY =
+        TextTransformChannelOf(_animWriter, modifier, "position.y", modifier->position.y);
+    source.rotation = TextTransformChannelOf(_animWriter, modifier, "rotation", modifier->rotation);
+    source.scaleX = TextTransformChannelOf(_animWriter, modifier, "scale.x", modifier->scale.x);
+    source.scaleY = TextTransformChannelOf(_animWriter, modifier, "scale.y", modifier->scale.y);
+    source.skew = TextTransformChannelOf(_animWriter, modifier, "skew", modifier->skew);
+    source.skewAxis = TextTransformChannelOf(_animWriter, modifier, "skewAxis", modifier->skewAxis);
+    if (source.anchorX.channel != nullptr || source.anchorY.channel != nullptr ||
+        source.rotation.channel != nullptr || source.scaleX.channel != nullptr ||
+        source.scaleY.channel != nullptr || source.skew.channel != nullptr ||
+        source.skewAxis.channel != nullptr) {
+      // Rotation, scale and skew change the prepared run matrix itself, which this model does not
+      // reproduce; those channels keep the sampled path.
+      return false;
+    }
+    animated =
+        animated || source.positionX.channel != nullptr || source.positionY.channel != nullptr;
+    sources.push_back(std::move(source));
+  }
+  if (!animated) {
+    return false;
+  }
+  std::vector<double> certificateFrames = {0, duration};
+  for (const auto& source : sources) {
+    const TextTransformChannel* channels[] = {
+        &source.anchorX, &source.anchorY, &source.positionX, &source.positionY, &source.rotation,
+        &source.scaleX,  &source.scaleY,  &source.skew,      &source.skewAxis};
+    for (const auto* channel : channels) {
+      if (channel->channel == nullptr) {
+        continue;
+      }
+      std::vector<double> keys = {};
+      if (SVGTrackCompiler::CollectFrames(channel->channel, duration, &keys)) {
+        certificateFrames.insert(certificateFrames.end(), keys.begin(), keys.end());
+      }
+    }
+  }
+  std::sort(certificateFrames.begin(), certificateFrames.end());
+  certificateFrames.erase(std::unique(certificateFrames.begin(), certificateFrames.end()),
+                          certificateFrames.end());
+  for (auto& frame : certificateFrames) {
+    frame = std::clamp(frame, 0.0, duration);
+  }
+  SVGTrackBudget budget = {};
+  budget.maxSamplesPerTrack = std::max<size_t>(2, _budget.maxSamplesPerTrack);
+  budget.maxTotalSamples = _budget.maxTotalSamples;
+  budget.maxDepth = _budget.maxSubdivisionDepth;
+  auto positionTolerance =
+      std::clamp(static_cast<double>(_exportOptions.animation.maxPositionError), 1e-4, 1000.0);
+  auto linearTolerance = std::min(0.01, positionTolerance);
+  bool compiledAny = false;
+  for (const auto& entry : bases) {
+    const auto& baseEntry = entry.second;
+    if (baseEntry.glyphIndex >= glyphCount) {
+      return false;
+    }
+    auto firstSample = matrixSamples.front().find(entry.first);
+    if (firstSample == matrixSamples.front().end()) {
+      return false;
+    }
+    tgfx::Matrix modifiersAtStart = tgfx::Matrix::I();
+    for (const auto& source : sources) {
+      modifiersAtStart.preConcat(
+          TextModifierMatrixAt(source, baseEntry.glyphIndex, baseEntry.anchor, 0));
+    }
+    tgfx::Matrix inverse = tgfx::Matrix::I();
+    if (!modifiersAtStart.invert(&inverse)) {
+      return false;
+    }
+    tgfx::Matrix base = baseEntry.glyphMatrix;
+    base.preConcat(inverse);
+    bool valid = true;
+    for (size_t index = 0; index < frames.size() && valid; index++) {
+      auto iter = matrixSamples[index].find(entry.first);
+      if (iter == matrixSamples[index].end()) {
+        return false;
+      }
+      auto expected = TextTransformValueAt(sources, baseEntry.glyphIndex, baseEntry.anchor, base,
+                                           baseEntry.placement, frames[index]);
+      const auto& actual = iter->second;
+      valid = std::fabs(expected.getScaleX() - actual.getScaleX()) <= linearTolerance &&
+              std::fabs(expected.getSkewY() - actual.getSkewY()) <= linearTolerance &&
+              std::fabs(expected.getSkewX() - actual.getSkewX()) <= linearTolerance &&
+              std::fabs(expected.getScaleY() - actual.getScaleY()) <= linearTolerance &&
+              std::fabs(expected.getTranslateX() - actual.getTranslateX()) <= positionTolerance &&
+              std::fabs(expected.getTranslateY() - actual.getTranslateY()) <= positionTolerance;
+    }
+    if (!valid) {
+      return false;
+    }
+    std::vector<TextTransformSegment> segments = {};
+    bool certified = true;
+    for (size_t index = 0; index + 1 < certificateFrames.size() && certified; index++) {
+      certified = CompileTextTransformInterval(sources, baseEntry.glyphIndex, baseEntry.anchor,
+                                               base, baseEntry.placement, certificateFrames[index],
+                                               certificateFrames[index + 1], 0, linearTolerance,
+                                               positionTolerance, &budget, &segments);
+    }
+    if (!certified || segments.empty()) {
+      addWarning("text transform track could not be certified; sampled keys are kept.",
+                 "text-transform-certificate", SVGDiagnosticAction::Approximated, layer);
+      return false;
+    }
+    SVGPreparedLeafTransformTrack track = {};
+    track.durationSeconds = duration / frameRate;
+    track.matrixValues = true;
+    for (const auto& segment : segments) {
+      track.keyTimes.push_back(std::clamp(segment.startFrame / duration, 0.0, 1.0));
+      track.matrices.push_back(segment.matrix);
+    }
+    track.keyTimes.push_back(1.0);
+    track.matrices.push_back(TextTransformValueAt(sources, baseEntry.glyphIndex, baseEntry.anchor,
+                                                  base, baseEntry.placement,
+                                                  std::nextafter(duration, 0.0)));
+    bool changed = false;
+    const auto& firstMatrix = track.matrices.front();
+    for (const auto& matrix : track.matrices) {
+      changed = changed || std::fabs(matrix.getScaleX() - firstMatrix.getScaleX()) > 1e-6f ||
+                std::fabs(matrix.getSkewY() - firstMatrix.getSkewY()) > 1e-6f ||
+                std::fabs(matrix.getSkewX() - firstMatrix.getSkewX()) > 1e-6f ||
+                std::fabs(matrix.getScaleY() - firstMatrix.getScaleY()) > 1e-6f ||
+                std::fabs(matrix.getTranslateX() - firstMatrix.getTranslateX()) > 1e-4f ||
+                std::fabs(matrix.getTranslateY() - firstMatrix.getTranslateY()) > 1e-4f;
+    }
+    if (!changed) {
+      _leafTransformTracks.erase(entry.first);
+      continue;
+    }
+    _leafTransformTracks[entry.first] = std::move(track);
+    compiledAny = true;
+  }
+  return compiledAny;
+}
+
 bool SVGWriter::buildTextTracks(const Layer* layer) {
   _leafOpacityTracks.clear();
   _leafTransformTracks.clear();
@@ -6500,6 +7065,46 @@ bool SVGWriter::buildTextTracks(const Layer* layer) {
   if ((modifiers.empty() && selectors.empty() && texts.empty()) || _context->session == nullptr) {
     return false;
   }
+  const Text* certifiedText = nullptr;
+  bool singleText = selectors.empty() && texts.empty();
+  if (singleText) {
+    for (const auto* element : layer->contents) {
+      if (element == nullptr) {
+        singleText = false;
+        break;
+      }
+      auto type = element->nodeType();
+      if (type == NodeType::Text) {
+        if (certifiedText != nullptr) {
+          singleText = false;
+          break;
+        }
+        certifiedText = static_cast<const Text*>(element);
+      } else if (type == NodeType::Group || type == NodeType::TextBox) {
+        singleText = false;
+        break;
+      }
+    }
+    if (certifiedText == nullptr) {
+      singleText = false;
+    }
+  }
+  std::vector<const TextModifier*> allModifiers = {};
+  collectTextModifiers(layer->contents, &allModifiers);
+  bool transformCertifiable = singleText && !allModifiers.empty();
+  if (transformCertifiable) {
+    static const char* transformNames[] = {"anchor.x",   "anchor.y", "position.x",
+                                           "position.y", "rotation", "scale.x",
+                                           "scale.y",    "skew",     "skewAxis"};
+    bool animatedTransform = false;
+    for (const auto* modifier : allModifiers) {
+      for (const auto* name : transformNames) {
+        animatedTransform = animatedTransform || _animWriter.FindBinding(modifier, name) != nullptr;
+      }
+    }
+    transformCertifiable = animatedTransform;
+  }
+  TextTransformBaseMap transformBases = {};
   static const char* names[] = {
       "alpha",   "anchor.x", "anchor.y", "position.x", "position.y",  "rotation",   "scale.x",
       "scale.y", "skew",     "skewAxis", "fillColor",  "strokeColor", "strokeWidth"};
@@ -6652,9 +7257,22 @@ bool SVGWriter::buildTextTracks(const Layer* layer) {
           SVGPreparedLeafKey transformKey = {op.sourceTag,  op.painterTag,
                                              op.runOrdinal, 0,
                                              glyphIndex,    tgfx::VectorPaintSnapshot::Role::Base};
-          auto matrix = SVGPreparedEmitter::GlyphMatrix(run, index);
+          auto glyphMatrix = SVGPreparedEmitter::GlyphMatrix(run, index);
+          auto matrix = glyphMatrix;
           matrix.postConcat(op.matrix);
           sample.transform[transformKey] = {matrix, run.font.getSize()};
+          if (transformCertifiable) {
+            tgfx::Point anchor = {run.font.getAdvance(run.glyphs[index]) * 0.5f, 0};
+            if (certifiedText != nullptr && op.runOrdinal < certifiedText->glyphRuns.size()) {
+              const auto* authoredRun = certifiedText->glyphRuns[op.runOrdinal];
+              if (authoredRun != nullptr && index < authoredRun->anchors.size()) {
+                anchor.x += authoredRun->anchors[index].x;
+                anchor.y += authoredRun->anchors[index].y;
+              }
+            }
+            transformBases.emplace(transformKey,
+                                   TextTransformBase{glyphMatrix, op.matrix, anchor, glyphIndex});
+          }
           for (size_t paintIndex = 0; paintIndex < op.paintSnapshots.size(); ++paintIndex) {
             SVGPreparedLeafKey key = {op.sourceTag,  op.painterTag,
                                       op.runOrdinal, paintIndex,
@@ -6706,33 +7324,9 @@ bool SVGWriter::buildTextTracks(const Layer* layer) {
       _leafOpacityTracks[entry.first] = std::move(track);
     }
   }
-  // Certificate scope: one top-level Text and only TextModifier alpha channels animating. Static
-  // selector factors can be modelled exactly; transform/paint/shaping channels keep the sampled
-  // path. The sampled frames above act as the verification oracle for the model.
-  const Text* certifiedText = nullptr;
-  bool alphaCertifiable = selectors.empty() && texts.empty() && !modifiers.empty();
-  if (alphaCertifiable) {
-    for (const auto* element : layer->contents) {
-      if (element == nullptr) {
-        alphaCertifiable = false;
-        break;
-      }
-      auto type = element->nodeType();
-      if (type == NodeType::Text) {
-        if (certifiedText != nullptr) {
-          alphaCertifiable = false;
-          break;
-        }
-        certifiedText = static_cast<const Text*>(element);
-      } else if (type == NodeType::Group || type == NodeType::TextBox) {
-        alphaCertifiable = false;
-        break;
-      }
-    }
-    if (certifiedText == nullptr) {
-      alphaCertifiable = false;
-    }
-  }
+  // Certificate scope: one top-level Text with static selector factors. The sampled frames above
+  // act as the verification oracle for the per-leaf models.
+  bool alphaCertifiable = singleText && !modifiers.empty();
   if (alphaCertifiable) {
     for (const auto* modifier : modifiers) {
       for (const auto* name : names) {
@@ -6754,6 +7348,17 @@ bool SVGWriter::buildTextTracks(const Layer* layer) {
     }
     buildTextAlphaCertificate(layer, certifiedText, modifiers, frames, opacitySamples, leafGlyphs,
                               duration, frameRate);
+  }
+  TextMatrixSamples matrixSamples = {};
+  if (transformCertifiable) {
+    matrixSamples.reserve(samples.size());
+    for (const auto& sample : samples) {
+      std::unordered_map<SVGPreparedLeafKey, tgfx::Matrix, SVGPreparedLeafKeyHash> frame = {};
+      for (const auto& entry : sample.transform) {
+        frame[entry.first] = entry.second.matrix;
+      }
+      matrixSamples.push_back(std::move(frame));
+    }
   }
   if (hasTransform) {
     for (const auto& entry : samples.front().transform) {
@@ -6797,6 +7402,10 @@ bool SVGWriter::buildTextTracks(const Layer* layer) {
       }
       _leafTransformTracks[entry.first] = std::move(track);
     }
+  }
+  if (transformCertifiable) {
+    buildTextTransformCertificate(layer, certifiedText, allModifiers, frames, matrixSamples,
+                                  transformBases, duration, frameRate);
   }
   if (hasPaint) {
     for (size_t i = 1; i < samples.size(); ++i) {
@@ -7323,8 +7932,11 @@ void SVGWriter::writeTextVariants(SVGBuilder& out, const Layer* layer, float alp
     }
     auto* variantFrame = _textVariants[variantIndex].frame.get();
     auto* variant = &_textVariants[variantIndex];
-    if (!writePreparedSnapshot(out, layer, alpha, variantFrame, &variant->opacity,
-                               &variant->transform, &variant->paint, LayerPlacement::Background)) {
+    auto variantResult =
+        writePreparedSnapshot(out, layer, alpha, variantFrame, &variant->opacity,
+                              &variant->transform, &variant->paint, LayerPlacement::Background);
+    if (variantResult == PreparedWriteResult::Unavailable ||
+        variantResult == PreparedWriteResult::Failed) {
       _rejected = true;
       out.closeElement();
       return;
@@ -7534,23 +8146,23 @@ const SVGInstanceLayerSnapshot* SVGWriter::preparedSnapshot(const Layer* layer) 
   return nullptr;
 }
 
-bool SVGWriter::writePreparedContents(SVGBuilder& out, const Layer* layer, float alpha,
-                                      LayerPlacement placement) {
+SVGWriter::PreparedWriteResult SVGWriter::writePreparedContents(SVGBuilder& out, const Layer* layer,
+                                                                float alpha,
+                                                                LayerPlacement placement) {
   auto* snapshot = preparedSnapshot(layer);
   if (snapshot == nullptr) {
-    return false;
+    return PreparedWriteResult::Unavailable;
   }
   return writePreparedSnapshot(out, layer, alpha, _context->initialFrame.get(), &_leafOpacityTracks,
                                &_leafTransformTracks, &_leafPaintTracks, placement);
 }
 
-bool SVGWriter::writePreparedSnapshot(SVGBuilder& out, const Layer* layer, float alpha,
-                                      const SVGFrameSnapshot* frame,
-                                      const LeafOpacityTracks* opacity,
-                                      const LeafTransformTracks* transform,
-                                      const LeafPaintTracks* paint, LayerPlacement placement) {
+SVGWriter::PreparedWriteResult SVGWriter::writePreparedSnapshot(
+    SVGBuilder& out, const Layer* layer, float alpha, const SVGFrameSnapshot* frame,
+    const LeafOpacityTracks* opacity, const LeafTransformTracks* transform,
+    const LeafPaintTracks* paint, LayerPlacement placement) {
   if (frame == nullptr) {
-    return false;
+    return PreparedWriteResult::Unavailable;
   }
   const SVGInstanceLayerSnapshot* snapshot = nullptr;
   for (const auto& candidate : frame->layers) {
@@ -7560,7 +8172,7 @@ bool SVGWriter::writePreparedSnapshot(SVGBuilder& out, const Layer* layer, float
     }
   }
   if (snapshot == nullptr) {
-    return false;
+    return PreparedWriteResult::Unavailable;
   }
   // A pattern whose runtime image never materialized cannot be emitted from the prepared paint.
   // Only paints of the requested placement matter: a missing foreground pattern must not force the
@@ -7580,7 +8192,7 @@ bool SVGWriter::writePreparedSnapshot(SVGBuilder& out, const Layer* layer, float
       }
       const auto& image = paintSnapshot.colorSource.image;
       if (image == nullptr || image->width() <= 0 || image->height() <= 0) {
-        return false;
+        return PreparedWriteResult::Unavailable;
       }
     }
   }
@@ -7601,22 +8213,26 @@ bool SVGWriter::writePreparedSnapshot(SVGBuilder& out, const Layer* layer, float
     }
   }
   emitter.setPrimitiveExclusions(&_primitiveExclusions);
+  bool emitted = false;
   for (const auto& op : snapshot->draws) {
-    if (op.paintSnapshots.empty()) {
+    // An own-geometry draw legitimately carries neither paints nor snapshots. Every painted draw
+    // must reach EmitDraw so a missing snapshot fails the 1:1 contract instead of being silently
+    // skipped as an empty contribution.
+    if (op.paints.empty() && op.paintSnapshots.empty()) {
       continue;
     }
     auto result = emitter.EmitDraw(out, op, alpha, placement);
-    // ValidEmpty means every paint of this draw had no visible coverage. The renderer contributes
-    // nothing there, so the layer stays on the prepared chain instead of falling back to authored
-    // emission or rejecting the export; only Failed propagates.
     if (result == SVGPreparedEmitResult::Failed) {
-      return false;
+      return PreparedWriteResult::Failed;
+    }
+    if (result == SVGPreparedEmitResult::Output) {
+      emitted = true;
     }
   }
   if (emitter.failed()) {
-    return false;
+    return PreparedWriteResult::Failed;
   }
-  return true;
+  return emitted ? PreparedWriteResult::Output : PreparedWriteResult::ValidEmpty;
 }
 
 void SVGWriter::writeLayerContents(SVGBuilder& out, const Layer* layer, const Matrix& transform,
@@ -8015,7 +8631,10 @@ void SVGWriter::writeLayerBody(SVGBuilder& out, const Layer* layer, const std::s
         _rejected = true;
         return;
       }
-      if (!writePreparedContents(out, layer, perChildAlpha, LayerPlacement::Background)) {
+      auto textResult =
+          writePreparedContents(out, layer, perChildAlpha, LayerPlacement::Background);
+      if (textResult == PreparedWriteResult::Unavailable ||
+          textResult == PreparedWriteResult::Failed) {
         addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
                        "' failed prepared text emission.",
                    "text-animation-track", SVGDiagnosticAction::Rejected, layer);
@@ -8024,14 +8643,22 @@ void SVGWriter::writeLayerBody(SVGBuilder& out, const Layer* layer, const std::s
       }
       contentWritten = true;
     } else if (canEmitPreparedContents(layer)) {
-      preparedContent =
+      auto preparedResult =
           writePreparedContents(out, layer, perChildAlpha, LayerPlacement::Background);
+      if (preparedResult == PreparedWriteResult::Failed) {
+        addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
+                       "' failed its prepared draw contract.",
+                   "prepared-draw-failed", SVGDiagnosticAction::Rejected, layer);
+        _rejected = true;
+        return;
+      }
+      preparedContent = preparedResult != PreparedWriteResult::Unavailable;
       contentWritten = preparedContent;
-      if (!preparedContent) {
+      if (preparedResult == PreparedWriteResult::Unavailable) {
         addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
                        "' cannot be expressed by its prepared draws; falling back to authored "
                        "vector emission.",
-                   "prepared-draw-fallback", SVGDiagnosticAction::Dropped);
+                   "prepared-draw-fallback", SVGDiagnosticAction::Dropped, layer);
       }
     }
     if (!contentWritten) {
@@ -8090,8 +8717,20 @@ void SVGWriter::writeLayerBody(SVGBuilder& out, const Layer* layer, const std::s
     }
   }
   if (hasForeground) {
-    if (!preparedContent ||
-        !writePreparedContents(out, layer, perChildAlpha, LayerPlacement::Foreground)) {
+    bool foregroundWritten = false;
+    if (preparedContent) {
+      auto foregroundResult =
+          writePreparedContents(out, layer, perChildAlpha, LayerPlacement::Foreground);
+      if (foregroundResult == PreparedWriteResult::Failed) {
+        addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
+                       "' failed its prepared foreground draw contract.",
+                   "prepared-draw-failed", SVGDiagnosticAction::Rejected, layer);
+        _rejected = true;
+        return;
+      }
+      foregroundWritten = foregroundResult != PreparedWriteResult::Unavailable;
+    }
+    if (!foregroundWritten) {
       writeLayerContents(out, layer, {}, perChildAlpha, LayerPlacement::Foreground);
     }
   }

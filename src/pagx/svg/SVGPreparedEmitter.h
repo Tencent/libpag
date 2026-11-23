@@ -94,6 +94,8 @@ struct SVGPreparedLeafTransformTrack {
   std::vector<double> keyTimes = {};
   std::vector<tgfx::Matrix> matrices = {};
   double durationSeconds = 0;
+  /** Emits component-wise matrix interpolation instead of the decomposed transform parts. */
+  bool matrixValues = false;
 };
 
 /** A sampled per-paint color, alpha and stroke-width track for solid glyph paints. */
