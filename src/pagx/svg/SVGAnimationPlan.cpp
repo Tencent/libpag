@@ -28,6 +28,7 @@
 #include "pagx/runtime/AnimationEvaluator.h"
 #include "pagx/runtime/Matrix3DDecompose.h"
 #include "pagx/svg/SVGCoverageLedger.h"
+#include "pagx/svg/SVGTrackCompiler.h"
 #include "pagx/utils/LayerTransformUtils.h"
 #include "renderer/LayerBuilder.h"
 
@@ -54,12 +55,42 @@ void AddPlanDiagnostic(std::vector<SVGDiagnostic>* diagnostics, const SVGAnimati
   diagnostic.nodeId = target != nullptr
                           ? target->id
                           : (driver.animation != nullptr ? driver.animation->id : std::string());
+  diagnostic.sourceLine = target == nullptr ? -1 : target->sourceLine;
   diagnostic.channelOrOutput = channel;
   diagnostic.outputClass = action == SVGDiagnosticAction::Rejected ? "none" : "native";
-  diagnostic.stateSource = "animation-plan";
+  diagnostic.stateSource = "template-static";
   diagnostic.message = message;
   diagnostic.action = action;
+  if (action == SVGDiagnosticAction::Frozen) {
+    diagnostic.consumedRangeOrFreezeTime = "template-static:t=0";
+  }
   diagnostics->push_back(std::move(diagnostic));
+}
+
+// A channel whose every keyframe equals the target's authored value has no effective contribution.
+// tgfx applies the same value, so SMIL can omit the track instead of rejecting the whole export.
+bool IsNoOpChannel(const Node* target, const Channel* channel, double duration) {
+  if (target == nullptr || channel == nullptr) {
+    return false;
+  }
+  const auto* definition = FindChannelDef(target->nodeType(), channel->name);
+  if (definition == nullptr || definition->access == nullptr) {
+    return false;
+  }
+  KeyValue authored = {};
+  if (!definition->access(const_cast<Node*>(target), &authored, nullptr)) {
+    return false;
+  }
+  std::vector<double> frames = {};
+  if (!SVGTrackCompiler::CollectFrames(channel, duration, &frames) || frames.empty()) {
+    return false;
+  }
+  for (auto frame : frames) {
+    if (SVGTrackCompiler::Evaluate(channel, frame) != authored) {
+      return false;
+    }
+  }
+  return true;
 }
 
 const AnimationTimeline* FindRootTimeline(const std::vector<Layer*>& layers,
@@ -289,6 +320,9 @@ std::unique_ptr<SVGAnimationPlan> SVGAnimationPlan::Build(
           continue;
         }
         if (!SupportsChannel(target.first->nodeType(), channel->name)) {
+          if (IsNoOpChannel(target.first, channel, static_cast<double>(animation->duration))) {
+            continue;
+          }
           plan->_rejected = plan->_rejected || strict;
           auto descriptor = DescribeSVGChannel(target.first->nodeType(), channel->name);
           std::string reason;

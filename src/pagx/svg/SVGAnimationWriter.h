@@ -57,6 +57,9 @@ class AnimationTimeline;
 struct SVGGroupTransformStep {
   const Group* group = nullptr;
   Matrix prefix = {};
+  /** When set, this step is one pre-built Repeater copy instead of an authored Group. */
+  const Repeater* repeater = nullptr;
+  size_t copyIndex = 0;
 };
 
 /**
@@ -106,7 +109,8 @@ class SVGAnimationWriter {
   }
 
   /** Configures the shared output and continuous proof budgets before emitting tracks. */
-  void ConfigureBudget(std::shared_ptr<SVGExportBudget> shared, double tolerance);
+  void ConfigureBudget(std::shared_ptr<SVGExportBudget> shared, double positionTolerance,
+                       double alphaTolerance);
 
   /** Reports a mandatory track compilation failure so the exporter can fail atomically. */
   bool failed() const {
@@ -144,6 +148,9 @@ class SVGAnimationWriter {
    * attributes: opacity and visibility. Must be called right after that <g> was opened.
    */
   bool WriteLayerOuterAnimates(XMLBuilder& out, const Layer* layer);
+
+  /** Emits discrete style gates for an animated Layer.blendMode. */
+  bool WriteLayerBlendModeAnimates(XMLBuilder& out, const Layer* layer);
 
   /**
    * Writes the Layer transform animation. Must be called right after the <g> that carries the
@@ -380,6 +387,18 @@ class SVGAnimationWriter {
    * position / size channels, so clip and mask rects can cover every sampled frame.
    */
   Rect EllipseAnimationBounds(const Ellipse* ellipse) const;
+
+  /**
+   * Returns true when the Repeater has at least one animated channel that changes a copy's actual
+   * output (copies, offset, transform components or the alpha ramp).
+   */
+  bool HasRepeaterCopyAnimates(const Repeater* repeater) const;
+
+  /**
+   * Returns true when a Repeater channel changes the per-copy transform instead of only the copy
+   * count or alpha ramp.
+   */
+  bool HasRepeaterTransformAnimates(const Repeater* repeater) const;
 
   /**
    * Returns true when the Repeater's `copies` channel animates and every other channel is static.

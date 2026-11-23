@@ -1269,9 +1269,43 @@ PAGX_TEST(PAGXSVGTest, SVGExport_MultiFillMultiStroke) {
   SaveFile(svg, "PAGXSVGTest/svg_export_multi_fill_stroke.svg");
 }
 
+// Returns the bounds of the first emitted path data; a missing path yields an empty rect.
+static pagx::Rect FirstEmittedPathBounds(const std::string& svg) {
+  auto start = svg.find(" d=\"");
+  if (start == std::string::npos) {
+    return {};
+  }
+  start += 4;
+  auto end = svg.find('"', start);
+  if (end == std::string::npos) {
+    return {};
+  }
+  auto path = pagx::PathDataFromSVGString(svg.substr(start, end - start));
+  return path.getBounds();
+}
+
+static size_t CountPathMoves(const std::string& svg) {
+  auto start = svg.find(" d=\"");
+  if (start == std::string::npos) {
+    return 0;
+  }
+  start += 4;
+  auto end = svg.find('"', start);
+  if (end == std::string::npos) {
+    return 0;
+  }
+  size_t moves = 0;
+  for (size_t index = start; index < end; index++) {
+    if (svg[index] == 'M') {
+      ++moves;
+    }
+  }
+  return moves;
+}
+
 /**
- * StrokeAlign::Inside: the stroke geometry is shrunk by half the stroke width
- * so the visible rect width equals the authored width minus the stroke width.
+ * StrokeAlign::Inside: the prepared chain emits the exact inner band as an even-odd ring, so the
+ * outer contour keeps the authored extent and the hole is inset by the stroke width.
  */
 PAGX_TEST(PAGXSVGTest, SVGExport_StrokeAlignInside) {
   auto doc = pagx::PAGXDocument::Make(200, 200);
@@ -1292,9 +1326,11 @@ PAGX_TEST(PAGXSVGTest, SVGExport_StrokeAlignInside) {
   doc->layers.push_back(layer);
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
-  // Inside stroke shrinks the rect geometry by stroke->width total (half per side).
-  EXPECT_NE(svg.find("width=\"80\""), std::string::npos);
-  EXPECT_NE(svg.find("height=\"80\""), std::string::npos);
+  EXPECT_NE(svg.find("fill-rule=\"evenodd\""), std::string::npos) << svg;
+  EXPECT_EQ(CountPathMoves(svg), 2u) << svg;
+  auto bounds = FirstEmittedPathBounds(svg);
+  EXPECT_FLOAT_EQ(bounds.width, 100.0f) << svg;
+  EXPECT_FLOAT_EQ(bounds.height, 100.0f) << svg;
   SaveFile(svg, "PAGXSVGTest/svg_export_stroke_align_inside.svg");
 }
 
@@ -1321,8 +1357,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_FillKeepsExtentWithInsideStroke) {
   doc->layers.push_back(layer);
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
+  // The fill keeps the authored 100x100 extent; the inside stroke is the exact ring inside it.
   EXPECT_NE(svg.find("width=\"100\""), std::string::npos);
-  EXPECT_NE(svg.find("width=\"80\""), std::string::npos);
+  EXPECT_NE(svg.find("fill-rule=\"evenodd\""), std::string::npos);
   EXPECT_NE(svg.find("fill=\"#FF0000\""), std::string::npos);
 }
 
@@ -3019,9 +3056,11 @@ PAGX_TEST(PAGXSVGTest, SVGExport_StrokeAlignOutside) {
   doc->layers.push_back(layer);
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
-  // Outside stroke grows the rect by stroke->width (5 per side).
-  EXPECT_NE(svg.find("width=\"110\""), std::string::npos);
-  EXPECT_NE(svg.find("height=\"110\""), std::string::npos);
+  // Outside stroke grows the visible band by stroke->width on every side; the ring is the exact
+  // prepared contour, so its outer bounds grow by 2 * stroke width.
+  auto bounds = FirstEmittedPathBounds(svg);
+  EXPECT_FLOAT_EQ(bounds.width, 120.0f) << svg;
+  EXPECT_FLOAT_EQ(bounds.height, 120.0f) << svg;
 }
 
 // An adaptive dash stretches the pattern per segment, which a dasharray cannot express. The
@@ -4734,6 +4773,241 @@ static std::shared_ptr<pagx::PAGXDocument> MakeRectDocument(pagx::Rectangle** ou
   return doc;
 }
 
+// The prepared chain owns both placements: a foreground painter is emitted after the layer's
+// children, so it overlays nested content exactly like the renderer's two-pass paint order.
+PAGX_TEST(PAGXSVGTest, SVGExport_PreparedForegroundPaintsAfterChildren) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* layer = doc->makeNode<pagx::Layer>("parent");
+  auto* rect = doc->makeNode<pagx::Rectangle>("parentRect");
+  rect->position = {50, 50};
+  rect->size = {80, 80};
+  auto* background = doc->makeNode<pagx::Fill>("background");
+  auto* backgroundSolid = doc->makeNode<pagx::SolidColor>();
+  backgroundSolid->color = {1, 0, 0, 1};
+  background->color = backgroundSolid;
+  auto* foreground = doc->makeNode<pagx::Fill>("foreground");
+  foreground->placement = pagx::LayerPlacement::Foreground;
+  auto* foregroundSolid = doc->makeNode<pagx::SolidColor>();
+  foregroundSolid->color = {0, 0, 1, 1};
+  foreground->color = foregroundSolid;
+  layer->contents = {rect, background, foreground};
+
+  auto* child = doc->makeNode<pagx::Layer>("child");
+  auto* childRect = doc->makeNode<pagx::Rectangle>("childRect");
+  childRect->position = {50, 50};
+  childRect->size = {20, 20};
+  auto* childFill = doc->makeNode<pagx::Fill>("childFill");
+  auto* childSolid = doc->makeNode<pagx::SolidColor>();
+  childSolid->color = {0, 1, 0, 1};
+  childFill->color = childSolid;
+  child->contents = {childRect, childFill};
+  layer->children.push_back(child);
+  doc->layers.push_back(layer);
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  auto backgroundPos = svg.find("fill=\"#FF0000\"");
+  auto childPos = svg.find("fill=\"#00FF00\"");
+  auto foregroundPos = svg.find("fill=\"#0000FF\"");
+  ASSERT_NE(backgroundPos, std::string::npos) << svg;
+  ASSERT_NE(childPos, std::string::npos) << svg;
+  ASSERT_NE(foregroundPos, std::string::npos) << svg;
+  EXPECT_LT(backgroundPos, childPos) << svg;
+  EXPECT_LT(childPos, foregroundPos) << svg;
+  EXPECT_NE(svg.find("prepared_leaf_"), std::string::npos) << svg;
+}
+
+// A static layer keeps the prepared chain even when another layer in the same document animates:
+// layer-level channels live on the wrapping group, so they never force authored content emission.
+PAGX_TEST(PAGXSVGTest, SVGExport_StaticLayerStaysPreparedBesideAnimatedLayer) {
+  auto doc = MakeRectDocument();
+  auto* staticLayer = doc->makeNode<pagx::Layer>("static");
+  auto* staticRect = doc->makeNode<pagx::Rectangle>("staticRect");
+  staticRect->position = {40, 40};
+  staticRect->size = {30, 30};
+  auto* staticFill = doc->makeNode<pagx::Fill>("staticFill");
+  auto* staticSolid = doc->makeNode<pagx::SolidColor>();
+  staticSolid->color = {0, 1, 0, 1};
+  staticFill->color = staticSolid;
+  staticLayer->contents = {staticRect, staticFill};
+  doc->layers.push_back(staticLayer);
+
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "layer");
+  auto* channel = MakeChannel<float>(doc.get(), object, "x");
+  channel->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  channel->keyframes.push_back({60, 20.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachTimeline(doc->layers[0], "anim");
+
+  std::vector<std::string> warnings;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, {}, &warnings);
+  EXPECT_FALSE(svg.empty());
+  EXPECT_NE(svg.find("<animate"), std::string::npos) << svg;
+  size_t leafCount = 0;
+  auto pos = std::string::npos;
+  while ((pos = svg.find("prepared_leaf_", pos + 1)) != std::string::npos) {
+    ++leafCount;
+  }
+  // The animated layer keeps its two prepared paints (fill and stroke) and the static layer its
+  // fill, so no layer fell back to authored element emission.
+  EXPECT_EQ(leafCount, 3u) << svg;
+  for (const auto& warning : warnings) {
+    EXPECT_EQ(warning.find("prepared-draw-fallback"), std::string::npos) << warning;
+  }
+}
+
+// showBehindLayer=false removes the shadow inside the layer contour with an explicit
+// feComposite "out" step instead of silently drawing the shadow below the layer.
+PAGX_TEST(PAGXSVGTest, SVGExport_DropShadowStyleOutsideContour) {
+  auto doc = MakeRectDocument();
+  auto* shadow = doc->makeNode<pagx::DropShadowStyle>("style");
+  shadow->offsetX = 6;
+  shadow->offsetY = 8;
+  shadow->blurX = 4;
+  shadow->blurY = 4;
+  shadow->color = {1, 0, 0, 1};
+  shadow->showBehindLayer = false;
+  doc->layers[0]->styles.push_back(shadow);
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  EXPECT_NE(svg.find("<filter"), std::string::npos);
+  EXPECT_NE(svg.find("operator=\"out\""), std::string::npos);
+  EXPECT_NE(svg.find("Outside"), std::string::npos);
+}
+
+// An animated shadowOnly boolean is represented by two complete filter defs and a
+// discrete filter switch, because the merge structure cannot be animated in place.
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimShadowOnlySwitchesFilterDefs) {
+  auto doc = MakeRectDocument();
+  auto* shadow = doc->makeNode<pagx::DropShadowFilter>("shadow");
+  shadow->offsetX = 4;
+  shadow->offsetY = 4;
+  shadow->blurX = 3;
+  shadow->blurY = 3;
+  shadow->color = {0, 0, 0, 0.5f};
+  shadow->shadowOnly = false;
+  doc->layers[0]->filters.push_back(shadow);
+
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "shadow");
+  auto* channel = MakeChannel<bool>(doc.get(), object, "shadowOnly");
+  channel->keyframes.push_back({0, false, pagx::KeyframeInterpolationType::Hold, {}, {}});
+  channel->keyframes.push_back({30, true, pagx::KeyframeInterpolationType::Hold, {}, {}});
+  AttachTimeline(doc->layers[0], "anim");
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  size_t filterCount = 0;
+  auto pos = std::string::npos;
+  while ((pos = svg.find("<filter ", pos + 1)) != std::string::npos) {
+    ++filterCount;
+  }
+  EXPECT_EQ(filterCount, 2u);
+  EXPECT_NE(svg.find("attributeName=\"filter\""), std::string::npos);
+  EXPECT_NE(svg.find("keyTimes=\"0;0.5\""), std::string::npos);
+  EXPECT_NE(svg.find("calcMode=\"discrete\""), std::string::npos);
+}
+
+// showBehindLayer follows the same discrete filter-variant path.
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimShowBehindLayerSwitchesFilterDefs) {
+  auto doc = MakeRectDocument();
+  auto* shadow = doc->makeNode<pagx::DropShadowStyle>("style");
+  shadow->offsetX = 5;
+  shadow->offsetY = 5;
+  shadow->blurX = 3;
+  shadow->blurY = 3;
+  shadow->color = {0, 0, 0, 0.5f};
+  shadow->showBehindLayer = false;
+  doc->layers[0]->styles.push_back(shadow);
+
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "style");
+  auto* channel = MakeChannel<bool>(doc.get(), object, "showBehindLayer");
+  channel->keyframes.push_back({0, false, pagx::KeyframeInterpolationType::Hold, {}, {}});
+  channel->keyframes.push_back({30, true, pagx::KeyframeInterpolationType::Hold, {}, {}});
+  AttachTimeline(doc->layers[0], "anim");
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  EXPECT_NE(svg.find("attributeName=\"filter\""), std::string::npos);
+  EXPECT_NE(svg.find("operator=\"out\""), std::string::npos);
+}
+
+// A B-class channel under BestEffort must freeze at the template-static pose, report the
+// action and the freeze time, and must not emit a fake SMIL track.
+PAGX_TEST(PAGXSVGTest, SVGExport_BestEffortFreezesBakedChannel) {
+  auto doc = MakeRectDocument();
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "layer");
+  auto* channel = MakeChannel<float>(doc.get(), object, "z");
+  channel->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  channel->keyframes.push_back({60, 20.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachTimeline(doc->layers[0], "anim");
+
+  std::vector<pagx::SVGDiagnostic> diagnostics;
+  pagx::SVGExportOptions strict = {};
+  strict.animation.policy = pagx::SVGAnimationPolicy::Strict;
+  strict.diagnostics = &diagnostics;
+  auto strictSvg = pagx::SVGExporter::ToSVG(*doc, strict);
+  EXPECT_TRUE(strictSvg.empty());
+  ASSERT_FALSE(diagnostics.empty());
+  EXPECT_EQ(diagnostics.front().action, pagx::SVGDiagnosticAction::Rejected);
+
+  diagnostics.clear();
+  pagx::SVGExportOptions bestEffort = {};
+  bestEffort.animation.policy = pagx::SVGAnimationPolicy::BestEffort;
+  bestEffort.diagnostics = &diagnostics;
+  auto bestEffortSvg = pagx::SVGExporter::ToSVG(*doc, bestEffort);
+  EXPECT_FALSE(bestEffortSvg.empty());
+  EXPECT_EQ(bestEffortSvg.find("<animate"), std::string::npos);
+  ASSERT_FALSE(diagnostics.empty());
+  bool frozen = false;
+  for (const auto& diagnostic : diagnostics) {
+    frozen = frozen || (diagnostic.action == pagx::SVGDiagnosticAction::Frozen &&
+                        diagnostic.channelOrOutput == "z" &&
+                        diagnostic.consumedRangeOrFreezeTime == "template-static:t=0");
+  }
+  EXPECT_TRUE(frozen);
+}
+
+// Every B-class family must expose a Baked descriptor and the BakeDisabled rejection, and
+// must not claim a native SMIL output.
+PAGX_TEST(PAGXSVGTest, SVGExport_BakedChannelDescriptorsStayRejected) {
+  const std::pair<pagx::NodeType, const char*> channels[] = {
+      {pagx::NodeType::Layer, "z"},
+      {pagx::NodeType::Layer, "matrix3D"},
+      {pagx::NodeType::ConicGradient, "center.x"},
+      {pagx::NodeType::DiamondGradient, "radius"},
+      {pagx::NodeType::BackgroundBlurStyle, "blurX"},
+      {pagx::NodeType::GlassStyle, "frost"},
+      {pagx::NodeType::NoiseStyle, "density"},
+      {pagx::NodeType::NoiseFilter, "opacity"},
+  };
+  for (const auto& entry : channels) {
+    auto descriptor = pagx::DescribeSVGChannel(entry.first, entry.second);
+    EXPECT_EQ(descriptor.capability, pagx::SVGCapabilityClass::Baked);
+    EXPECT_TRUE(pagx::HasReject(descriptor.rejects, pagx::SVGChannelReject::BakeDisabled));
+    EXPECT_FALSE(pagx::IsSVGChannelSupported(entry.first, entry.second));
+  }
+}
+
+// A B-class channel with no effective contribution (density stays zero) is a no-op and
+// must not fail Strict export just because the channel exists.
+PAGX_TEST(PAGXSVGTest, SVGExport_ZeroDensityNoiseChannelIsNoOp) {
+  auto doc = MakeRectDocument();
+  auto* noise = doc->makeNode<pagx::NoiseStyle>("noise");
+  noise->density = 0;
+  doc->layers[0]->styles.push_back(noise);
+
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "noise");
+  auto* channel = MakeChannel<float>(doc.get(), object, "density");
+  channel->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Hold, {}, {}});
+  channel->keyframes.push_back({60, 0.0f, pagx::KeyframeInterpolationType::Hold, {}, {}});
+  AttachTimeline(doc->layers[0], "anim");
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  EXPECT_FALSE(svg.empty());
+  EXPECT_EQ(svg.find("attributeName=\"baseFrequency\""), std::string::npos);
+}
+
 // 5B: an animated fill plus inside stroke emits separate fill and stroke elements. The fill keeps
 // the authored extent while the stroke applies the half-width inset on every frame.
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimatedInsideStrokeSplitsGeometry) {
@@ -5132,7 +5406,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimConicStopRejected) {
   EXPECT_TRUE(strictSvg.empty());
   bool reported = false;
   for (const auto& warning : strictWarnings) {
-    reported = reported || warning.find("not a native stop host") != std::string::npos;
+    reported = reported || warning.find("diamond or conic gradient") != std::string::npos;
   }
   EXPECT_TRUE(reported) << (strictWarnings.empty() ? "no warnings" : strictWarnings[0]);
 
@@ -7360,9 +7634,9 @@ PAGX_TEST(PAGXSVGTest, SVGChannelDescriptorMatchesLedger) {
   EXPECT_EQ(baked.capability, pagx::SVGCapabilityClass::Baked);
   EXPECT_TRUE(pagx::HasReject(baked.rejects, pagx::SVGChannelReject::BakeDisabled));
 
-  auto unsupported = pagx::DescribeSVGChannel(pagx::NodeType::Layer, "blendMode");
-  EXPECT_EQ(unsupported.capability, pagx::SVGCapabilityClass::Unsupported);
-  EXPECT_TRUE(pagx::HasReject(unsupported.rejects, pagx::SVGChannelReject::UnsupportedOutput));
+  auto supported = pagx::DescribeSVGChannel(pagx::NodeType::Layer, "blendMode");
+  EXPECT_EQ(supported.capability, pagx::SVGCapabilityClass::Native);
+  EXPECT_TRUE(pagx::IsSVGChannelSupported(pagx::NodeType::Layer, "blendMode"));
 }
 
 // An animation that cannot produce a track must be reported, not silently treated as animated.
@@ -8843,7 +9117,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_SingularGroupKeepsFillAndStroke) {
 
 // ST11: SVG has no stroke-alignment property. Inside strokes are doubled and clipped to the fill
 // region so only the inner half is painted.
-PAGX_TEST(PAGXSVGTest, SVGExport_PathInsideStrokeUsesClip) {
+PAGX_TEST(PAGXSVGTest, SVGExport_PathInsideStrokeBakesContour) {
   auto doc = pagx::PAGXDocument::Make(100, 100);
   auto* layer = doc->makeNode<pagx::Layer>();
   auto* path = doc->makeNode<pagx::Path>();
@@ -8858,9 +9132,12 @@ PAGX_TEST(PAGXSVGTest, SVGExport_PathInsideStrokeUsesClip) {
   doc->layers.push_back(layer);
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
-  EXPECT_NE(svg.find("clip-path=\"url(#"), std::string::npos);
-  EXPECT_NE(svg.find("stroke-width=\"4\""), std::string::npos);
-  EXPECT_NE(svg.find("<clipPath"), std::string::npos);
+  // The inside band is the exact stroke contour: an outer and an inner subpath, filled even-odd.
+  EXPECT_NE(svg.find("fill-rule=\"evenodd\""), std::string::npos) << svg;
+  EXPECT_EQ(CountPathMoves(svg), 2u) << svg;
+  auto bounds = FirstEmittedPathBounds(svg);
+  EXPECT_FLOAT_EQ(bounds.width, 80.0f) << svg;
+  EXPECT_FLOAT_EQ(bounds.height, 80.0f) << svg;
 }
 
 // ST8: a TextBox run nested in a Group keeps that Group's alpha on its painter.
@@ -8942,7 +9219,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AdaptiveDashBakesIntoGeometry) {
   EXPECT_GE(moveCount, 2u);
 }
 
-PAGX_TEST(PAGXSVGTest, SVGExport_PathOutsideStrokeUsesMask) {
+PAGX_TEST(PAGXSVGTest, SVGExport_PathOutsideStrokeBakesContour) {
   auto doc = pagx::PAGXDocument::Make(100, 100);
   auto* layer = doc->makeNode<pagx::Layer>();
   auto* path = doc->makeNode<pagx::Path>();
@@ -8957,9 +9234,12 @@ PAGX_TEST(PAGXSVGTest, SVGExport_PathOutsideStrokeUsesMask) {
   doc->layers.push_back(layer);
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
-  EXPECT_NE(svg.find("mask=\"url(#"), std::string::npos);
-  EXPECT_NE(svg.find("<mask"), std::string::npos);
-  EXPECT_NE(svg.find("stroke-width=\"4\""), std::string::npos);
+  // The outside band is the exact contour outside the closed path, so its bounds grow by the
+  // stroke width on every side while the interior stays transparent.
+  EXPECT_NE(svg.find("fill-rule=\"evenodd\""), std::string::npos) << svg;
+  auto bounds = FirstEmittedPathBounds(svg);
+  EXPECT_FLOAT_EQ(bounds.width, 84.0f) << svg;
+  EXPECT_FLOAT_EQ(bounds.height, 84.0f) << svg;
 }
 
 // ST8: an embedded TextBox run nested in a translated Group keeps that Group transform on the
@@ -9431,42 +9711,52 @@ PAGX_TEST(PAGXSVGTest, SVGExport_StrokeAlignCapJoinMatrix) {
           ASSERT_FALSE(svg.empty());
           auto context = "kind=" + std::to_string(kind) + " align=" + std::to_string(ai) +
                          " cap=" + std::to_string(ci) + " join=" + std::to_string(ji);
-          // The prepared route spells out butt/miter, the authored route relies on the SVG
-          // defaults; either way the effective value must match the authored one.
-          if (capNames[ci][0] == '\0') {
-            EXPECT_EQ(svg.find("stroke-linecap=\"round\""), std::string::npos) << context;
-            EXPECT_EQ(svg.find("stroke-linecap=\"square\""), std::string::npos) << context;
-          } else {
-            EXPECT_NE(svg.find(std::string("stroke-linecap=\"") + capNames[ci] + "\""),
-                      std::string::npos)
-                << context;
-          }
-          if (joinNames[ji][0] == '\0') {
-            EXPECT_EQ(svg.find("stroke-linejoin=\"round\""), std::string::npos) << context;
-            EXPECT_EQ(svg.find("stroke-linejoin=\"bevel\""), std::string::npos) << context;
-          } else {
-            EXPECT_NE(svg.find(std::string("stroke-linejoin=\"") + joinNames[ji] + "\""),
-                      std::string::npos)
-                << context;
-          }
           bool aligned = aligns[ai] != pagx::StrokeAlign::Center;
-          if (!aligned || boxKind) {
-            EXPECT_NE(svg.find("stroke-width=\"4\""), std::string::npos) << context;
-            EXPECT_EQ(svg.find("clip-path="), std::string::npos) << context;
-            EXPECT_EQ(svg.find("mask=\""), std::string::npos) << context;
-            if (kind == 0 && aligned) {
-              auto inset = aligns[ai] == pagx::StrokeAlign::Inside
-                               ? "x=\"42\" y=\"42\" width=\"36\" height=\"36\""
-                               : "x=\"38\" y=\"38\" width=\"44\" height=\"44\"";
-              EXPECT_NE(svg.find(inset), std::string::npos) << context << "\n" << svg;
+          // A shape aligned stroke becomes the exact band contour, so the stroke attributes are
+          // baked into the outline instead of being re-emitted. Text keeps authored glyph hosts,
+          // and every centred stroke keeps its element attributes.
+          if (!aligned || kind == 6) {
+            // The prepared route spells out butt/miter, the authored route relies on the SVG
+            // defaults; either way the effective value must match the authored one.
+            if (capNames[ci][0] == '\0') {
+              EXPECT_EQ(svg.find("stroke-linecap=\"round\""), std::string::npos) << context;
+              EXPECT_EQ(svg.find("stroke-linecap=\"square\""), std::string::npos) << context;
+            } else {
+              EXPECT_NE(svg.find(std::string("stroke-linecap=\"") + capNames[ci] + "\""),
+                        std::string::npos)
+                  << context;
+            }
+            if (joinNames[ji][0] == '\0') {
+              EXPECT_EQ(svg.find("stroke-linejoin=\"round\""), std::string::npos) << context;
+              EXPECT_EQ(svg.find("stroke-linejoin=\"bevel\""), std::string::npos) << context;
+            } else {
+              EXPECT_NE(svg.find(std::string("stroke-linejoin=\"") + joinNames[ji] + "\""),
+                        std::string::npos)
+                  << context;
+            }
+            if (!aligned) {
+              EXPECT_NE(svg.find("stroke-width=\"4\""), std::string::npos) << context;
+              EXPECT_EQ(svg.find("clip-path="), std::string::npos) << context;
+              EXPECT_EQ(svg.find("mask=\""), std::string::npos) << context;
+              if (kind == 0) {
+                EXPECT_NE(svg.find("x=\"40\" y=\"40\" width=\"40\" height=\"40\""),
+                          std::string::npos)
+                    << context << "\n"
+                    << svg;
+              }
+            } else {
+              EXPECT_NE(svg.find("stroke-width=\"8\""), std::string::npos) << context;
+              if (aligns[ai] == pagx::StrokeAlign::Inside) {
+                EXPECT_NE(svg.find("clip-path="), std::string::npos) << context;
+              } else {
+                EXPECT_NE(svg.find("mask=\""), std::string::npos) << context;
+              }
             }
           } else {
-            EXPECT_NE(svg.find("stroke-width=\"8\""), std::string::npos) << context;
-            if (aligns[ai] == pagx::StrokeAlign::Inside) {
-              EXPECT_NE(svg.find("clip-path="), std::string::npos) << context;
-            } else {
-              EXPECT_NE(svg.find("mask=\""), std::string::npos) << context;
-            }
+            EXPECT_NE(svg.find("fill-rule=\"evenodd\""), std::string::npos) << context;
+            EXPECT_EQ(svg.find("stroke-width="), std::string::npos) << context;
+            EXPECT_EQ(svg.find("stroke-linecap="), std::string::npos) << context;
+            EXPECT_EQ(svg.find("stroke-linejoin="), std::string::npos) << context;
           }
         }
       }

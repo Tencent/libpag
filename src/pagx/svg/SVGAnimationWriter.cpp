@@ -49,6 +49,7 @@
 #include "pagx/runtime/Matrix3DDecompose.h"
 #include "pagx/runtime/MatrixDecompose.h"
 #include "pagx/svg/SVGAnimationPlan.h"
+#include "pagx/svg/SVGBlendMode.h"
 #include "pagx/svg/SVGCoverageLedger.h"
 #include "pagx/svg/SVGPathParser.h"
 #include "pagx/types/Color.h"
@@ -817,10 +818,208 @@ float EvaluateChannelFloat(const Channel* channel, double frame) {
   return result != nullptr ? *result : 0.0f;
 }
 
+bool EvaluateChannelBlendMode(const Channel* channel, double frame, BlendMode* mode) {
+  auto value = SVGTrackCompiler::Evaluate(channel, frame);
+  if (auto* result = std::get_if<int>(&value)) {
+    *mode = static_cast<BlendMode>(*result);
+    return true;
+  }
+  if (auto* result = std::get_if<std::string>(&value)) {
+    *mode = BlendModeFromString(*result);
+    return true;
+  }
+  return false;
+}
+
 Matrix EvaluateChannelMatrix(const Channel* channel, double frame) {
   auto value = SVGTrackCompiler::Evaluate(channel, frame);
   auto* result = std::get_if<Matrix>(&value);
   return result != nullptr ? *result : Matrix::Identity();
+}
+
+// Cached bindings for one Repeater copy. A copy's pose is derived from the Repeater channels, not
+// from the synthetic Group that the resolver created for the static template.
+struct RepeaterCopyTracks {
+  const Channel* copies = nullptr;
+  const Channel* offset = nullptr;
+  const Channel* anchorX = nullptr;
+  const Channel* anchorY = nullptr;
+  const Channel* positionX = nullptr;
+  const Channel* positionY = nullptr;
+  const Channel* rotation = nullptr;
+  const Channel* scaleX = nullptr;
+  const Channel* scaleY = nullptr;
+  const Channel* startAlpha = nullptr;
+  const Channel* endAlpha = nullptr;
+};
+
+const Channel* FindChannelOf(const SVGAnimationWriter* writer, const Node* node, const char* name) {
+  if (writer == nullptr || node == nullptr) {
+    return nullptr;
+  }
+  auto* binding = writer->FindBinding(node, name);
+  return binding == nullptr ? nullptr : binding->channel;
+}
+
+void CollectRepeaterCopyTracks(const SVGAnimationWriter* writer, const Repeater* repeater,
+                               RepeaterCopyTracks* tracks) {
+  *tracks = {};
+  if (repeater == nullptr) {
+    return;
+  }
+  tracks->copies = FindChannelOf(writer, repeater, "copies");
+  tracks->offset = FindChannelOf(writer, repeater, "offset");
+  tracks->anchorX = FindChannelOf(writer, repeater, "anchor.x");
+  tracks->anchorY = FindChannelOf(writer, repeater, "anchor.y");
+  tracks->positionX = FindChannelOf(writer, repeater, "position.x");
+  tracks->positionY = FindChannelOf(writer, repeater, "position.y");
+  tracks->rotation = FindChannelOf(writer, repeater, "rotation");
+  tracks->scaleX = FindChannelOf(writer, repeater, "scale.x");
+  tracks->scaleY = FindChannelOf(writer, repeater, "scale.y");
+  tracks->startAlpha = FindChannelOf(writer, repeater, "startAlpha");
+  tracks->endAlpha = FindChannelOf(writer, repeater, "endAlpha");
+}
+
+bool RepeaterCopyAlphaValue(const Repeater* repeater, size_t copyIndex, double copies,
+                            double offset, double startAlpha, double endAlpha, double* factor) {
+  if (repeater == nullptr || !std::isfinite(copies) || copies < 0 || !std::isfinite(offset) ||
+      !std::isfinite(startAlpha) || !std::isfinite(endAlpha)) {
+    return false;
+  }
+  if (static_cast<double>(copyIndex) >= copies) {
+    *factor = 0;
+    return true;
+  }
+  auto count = std::ceil(copies);
+  if (count <= 0) {
+    *factor = 0;
+    return true;
+  }
+  double progress = static_cast<double>(copyIndex) + offset;
+  double alpha = startAlpha + (endAlpha - startAlpha) * (progress / count);
+  if (static_cast<double>(copyIndex) + 1.0 == count) {
+    alpha *= copies - static_cast<double>(copyIndex);
+  }
+  if (!std::isfinite(alpha)) {
+    return false;
+  }
+  *factor = alpha;
+  return true;
+}
+
+bool EvaluateRepeaterCopyMatrix(const Repeater* repeater, size_t copyIndex,
+                                const RepeaterCopyTracks& tracks, double frame, Matrix* matrix,
+                                double* alpha = nullptr) {
+  if (repeater == nullptr || matrix == nullptr) {
+    return false;
+  }
+  double copies = tracks.copies != nullptr ? EvaluateChannelFloat(tracks.copies, frame)
+                                           : static_cast<double>(repeater->copies);
+  double offset = tracks.offset != nullptr ? EvaluateChannelFloat(tracks.offset, frame)
+                                           : static_cast<double>(repeater->offset);
+  double anchorX = tracks.anchorX != nullptr ? EvaluateChannelFloat(tracks.anchorX, frame)
+                                             : static_cast<double>(repeater->anchor.x);
+  double anchorY = tracks.anchorY != nullptr ? EvaluateChannelFloat(tracks.anchorY, frame)
+                                             : static_cast<double>(repeater->anchor.y);
+  double positionX = tracks.positionX != nullptr ? EvaluateChannelFloat(tracks.positionX, frame)
+                                                 : static_cast<double>(repeater->position.x);
+  double positionY = tracks.positionY != nullptr ? EvaluateChannelFloat(tracks.positionY, frame)
+                                                 : static_cast<double>(repeater->position.y);
+  double rotation = tracks.rotation != nullptr ? EvaluateChannelFloat(tracks.rotation, frame)
+                                               : static_cast<double>(repeater->rotation);
+  double scaleX = tracks.scaleX != nullptr ? EvaluateChannelFloat(tracks.scaleX, frame)
+                                           : static_cast<double>(repeater->scale.x);
+  double scaleY = tracks.scaleY != nullptr ? EvaluateChannelFloat(tracks.scaleY, frame)
+                                           : static_cast<double>(repeater->scale.y);
+  double startAlpha = tracks.startAlpha != nullptr ? EvaluateChannelFloat(tracks.startAlpha, frame)
+                                                   : static_cast<double>(repeater->startAlpha);
+  double endAlpha = tracks.endAlpha != nullptr ? EvaluateChannelFloat(tracks.endAlpha, frame)
+                                               : static_cast<double>(repeater->endAlpha);
+  double progress = static_cast<double>(copyIndex) + offset;
+  double copyScaleX = std::pow(scaleX, progress);
+  double copyScaleY = std::pow(scaleY, progress);
+  if (!std::isfinite(copies) || !std::isfinite(progress) || !std::isfinite(copyScaleX) ||
+      !std::isfinite(copyScaleY) || !std::isfinite(rotation) || !std::isfinite(positionX) ||
+      !std::isfinite(positionY) || !std::isfinite(anchorX) || !std::isfinite(anchorY)) {
+    return false;
+  }
+  auto translate = Matrix::Translate(static_cast<float>(positionX * progress + anchorX),
+                                     static_cast<float>(positionY * progress + anchorY));
+  auto rotate = Matrix::Rotate(static_cast<float>(rotation * progress));
+  auto scale = Matrix::Scale(static_cast<float>(copyScaleX), static_cast<float>(copyScaleY));
+  auto pivot = Matrix::Translate(static_cast<float>(-anchorX), static_cast<float>(-anchorY));
+  *matrix = translate * rotate * scale * pivot;
+  if (alpha != nullptr) {
+    return RepeaterCopyAlphaValue(repeater, copyIndex, copies, offset, startAlpha, endAlpha, alpha);
+  }
+  return true;
+}
+
+double RepeaterCopyResidualBound(const Repeater* repeater, size_t copyIndex,
+                                 const RepeaterCopyTracks& tracks, double start, double end) {
+  if (repeater == nullptr) {
+    return std::numeric_limits<double>::infinity();
+  }
+  auto residual = [&](const Channel* channel) {
+    return channel == nullptr ? 0.0 : SVGTrackCompiler::LinearResidual(channel, start, end);
+  };
+  auto valueAt = [&](const Channel* channel, double frame, double fallback) {
+    return channel == nullptr ? fallback
+                              : static_cast<double>(EvaluateChannelFloat(channel, frame));
+  };
+  double offsetError = residual(tracks.offset);
+  double offsetStart = valueAt(tracks.offset, start, repeater->offset);
+  double offsetEnd = valueAt(tracks.offset, end, repeater->offset);
+  double progressStart = static_cast<double>(copyIndex) + offsetStart;
+  double progressEnd = static_cast<double>(copyIndex) + offsetEnd;
+  double progressMagnitude = std::max(std::fabs(progressStart), std::fabs(progressEnd)) + 1.0;
+
+  double positionXError =
+      residual(tracks.positionX) * progressMagnitude +
+      std::max(std::fabs(valueAt(tracks.positionX, start, repeater->position.x)),
+               std::fabs(valueAt(tracks.positionX, end, repeater->position.x))) *
+          offsetError;
+  double positionYError =
+      residual(tracks.positionY) * progressMagnitude +
+      std::max(std::fabs(valueAt(tracks.positionY, start, repeater->position.y)),
+               std::fabs(valueAt(tracks.positionY, end, repeater->position.y))) *
+          offsetError;
+  double rotationError = residual(tracks.rotation) * progressMagnitude +
+                         std::max(std::fabs(valueAt(tracks.rotation, start, repeater->rotation)),
+                                  std::fabs(valueAt(tracks.rotation, end, repeater->rotation))) *
+                             offsetError;
+  double anchorXError = residual(tracks.anchorX);
+  double anchorYError = residual(tracks.anchorY);
+
+  auto scaleErrorFor = [&](const Channel* channel, float authored) {
+    if (channel == nullptr) {
+      return 0.0;
+    }
+    double baseStart = valueAt(channel, start, authored);
+    double baseEnd = valueAt(channel, end, authored);
+    double baseError = residual(channel);
+    double baseMin = std::max(1e-6, std::min(baseStart, baseEnd) - baseError);
+    double baseMax = std::max(baseMin, std::max(baseStart, baseEnd) + baseError);
+    double progressMin = std::min(progressStart, progressEnd) - offsetError;
+    double progressMax = std::max(progressStart, progressEnd) + offsetError;
+    double low = std::pow(baseMin, progressMin);
+    double high = std::pow(baseMax, progressMax);
+    double directStart = std::pow(baseStart, progressStart);
+    double directEnd = std::pow(baseEnd, progressEnd);
+    if (!std::isfinite(low) || !std::isfinite(high) || !std::isfinite(directStart) ||
+        !std::isfinite(directEnd)) {
+      return std::numeric_limits<double>::infinity();
+    }
+    return std::max(std::fabs(high - low), std::fabs(directEnd - directStart));
+  };
+  double scaleXError = scaleErrorFor(tracks.scaleX, repeater->scale.x);
+  double scaleYError = scaleErrorFor(tracks.scaleY, repeater->scale.y);
+  double error = std::max({positionXError, positionYError, rotationError, anchorXError,
+                           anchorYError, scaleXError, scaleYError});
+  if (!std::isfinite(error)) {
+    return error;
+  }
+  return std::nextafter(error, std::numeric_limits<double>::infinity());
 }
 
 // Appends the animation boundaries plus every keyframe inside the span. Keyframes outside
@@ -1402,7 +1601,7 @@ bool SVGAnimationWriter::WriteCompiledNumericTrack(
 }
 
 void SVGAnimationWriter::ConfigureBudget(std::shared_ptr<SVGExportBudget> shared,
-                                         double tolerance) {
+                                         double positionTolerance, double alphaTolerance) {
   _budget.shared = std::move(shared);
   if (_budget.shared != nullptr) {
     _budget.maxTotalSamples = _budget.shared->limits.maxTotalSamples;
@@ -1410,7 +1609,12 @@ void SVGAnimationWriter::ConfigureBudget(std::shared_ptr<SVGExportBudget> shared
     _maxSamplesPerTrack = _budget.maxSamplesPerTrack;
     _budget.maxDepth = _budget.shared->limits.maxSubdivisionDepth;
   }
-  _budget.tolerance = tolerance;
+  // The public contract is an upper bound. Keep the stricter scalar tolerance, because the same
+  // track budget also drives non-position channels such as stroke width and roundness.
+  constexpr double ScalarTolerance = 0.001;
+  _budget.tolerance = std::min(ScalarTolerance, positionTolerance);
+  _budget.alphaTolerance = alphaTolerance;
+  _budget.colorTolerance = 1.0 / 255.0;
   if (_budget.failed && _budget.shared != nullptr) {
     _budget.shared->reject(_budget.failureReason, _budget.instancePath);
   }
@@ -1924,6 +2128,41 @@ bool SVGAnimationWriter::HasShapeGeometryAnimates(const Node* element) const {
   return false;
 }
 
+bool SVGAnimationWriter::HasRepeaterCopyAnimates(const Repeater* repeater) const {
+  if (_plan == nullptr || repeater == nullptr) {
+    return false;
+  }
+  auto* list = BindingsFor(repeater);
+  if (list == nullptr || list->empty()) {
+    return false;
+  }
+  for (const auto& binding : *list) {
+    if (binding.channel->valueType() != ChannelValueType::Float) {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+bool SVGAnimationWriter::HasRepeaterTransformAnimates(const Repeater* repeater) const {
+  if (_plan == nullptr || repeater == nullptr) {
+    return false;
+  }
+  auto* list = BindingsFor(repeater);
+  if (list == nullptr) {
+    return false;
+  }
+  for (const auto& binding : *list) {
+    const auto& name = binding.channel->name;
+    if (name == "offset" || name == "anchor.x" || name == "anchor.y" || name == "position.x" ||
+        name == "position.y" || name == "rotation" || name == "scale.x" || name == "scale.y") {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool SVGAnimationWriter::HasRepeaterCopiesAnimates(const Repeater* repeater) const {
   if (_plan == nullptr || repeater == nullptr) {
     return false;
@@ -1966,55 +2205,26 @@ float SVGAnimationWriter::MaxRepeaterCopies(const Repeater* repeater) const {
   return static_cast<float>(std::ceil(maximum));
 }
 
-namespace {
-
-bool RepeaterCopyFactor(const Repeater* repeater, size_t copyIndex, float copies, float* factor) {
-  if (!std::isfinite(copies) || copies < 0.0f) {
-    return false;
-  }
-  if (static_cast<float>(copyIndex) >= copies) {
-    *factor = 0.0f;
-    return true;
-  }
-  auto count = std::ceil(static_cast<double>(copies));
-  if (count <= 0.0) {
-    *factor = 0.0f;
-    return true;
-  }
-  // Mirrors tgfx Repeater::apply: progress includes the authored offset, the ramp divides by the
-  // ceiled count, and the last copy carries the fractional remainder.
-  double progress = static_cast<double>(copyIndex) + static_cast<double>(repeater->offset);
-  double alpha =
-      static_cast<double>(repeater->startAlpha) +
-      (static_cast<double>(repeater->endAlpha) - static_cast<double>(repeater->startAlpha)) *
-          (progress / count);
-  if (static_cast<double>(copyIndex) + 1.0 == count) {
-    alpha *= static_cast<double>(copies) - static_cast<double>(copyIndex);
-  }
-  if (!std::isfinite(alpha)) {
-    return false;
-  }
-  *factor = static_cast<float>(alpha);
-  return true;
-}
-
-}  // namespace
-
 float SVGAnimationWriter::RepeaterCopyAlphaAtStart(const Repeater* repeater,
                                                    size_t copyIndex) const {
-  if (!HasRepeaterCopiesAnimates(repeater)) {
+  if (!HasRepeaterCopyAnimates(repeater)) {
     return 1.0f;
   }
-  auto* binding = FindBinding(repeater, "copies");
-  if (binding == nullptr) {
+  RepeaterCopyTracks tracks = {};
+  CollectRepeaterCopyTracks(this, repeater, &tracks);
+  double copies = tracks.copies != nullptr ? EvaluateChannelFloat(tracks.copies, 0)
+                                           : static_cast<double>(repeater->copies);
+  double offset = tracks.offset != nullptr ? EvaluateChannelFloat(tracks.offset, 0)
+                                           : static_cast<double>(repeater->offset);
+  double startAlpha = tracks.startAlpha != nullptr ? EvaluateChannelFloat(tracks.startAlpha, 0)
+                                                   : static_cast<double>(repeater->startAlpha);
+  double endAlpha = tracks.endAlpha != nullptr ? EvaluateChannelFloat(tracks.endAlpha, 0)
+                                               : static_cast<double>(repeater->endAlpha);
+  double factor = 1.0;
+  if (!RepeaterCopyAlphaValue(repeater, copyIndex, copies, offset, startAlpha, endAlpha, &factor)) {
     return 1.0f;
   }
-  float factor = 1.0f;
-  if (!RepeaterCopyFactor(repeater, copyIndex, EvaluateChannelFloat(binding->channel, 0),
-                          &factor)) {
-    return 1.0f;
-  }
-  return factor;
+  return static_cast<float>(factor);
 }
 
 bool SVGAnimationWriter::WriteRepeaterCopyOpacityAnimates(XMLBuilder& out, const Repeater* repeater,
@@ -2024,19 +2234,44 @@ bool SVGAnimationWriter::WriteRepeaterCopyOpacityAnimates(XMLBuilder& out, const
   if (!hasFill && !hasStroke) {
     return true;
   }
-  if (!HasRepeaterCopiesAnimates(repeater)) {
+  if (!HasRepeaterCopyAnimates(repeater)) {
     return false;
   }
-  auto* binding = FindBinding(repeater, "copies");
+  RepeaterCopyTracks tracks = {};
+  CollectRepeaterCopyTracks(this, repeater, &tracks);
+  const Channel* channels[] = {tracks.copies, tracks.offset, tracks.startAlpha, tracks.endAlpha};
+  const SVGAnimationBinding* binding = nullptr;
+  for (const auto* channel : channels) {
+    if (channel == nullptr) {
+      continue;
+    }
+    auto* current = FindBinding(repeater, channel == tracks.copies       ? "copies"
+                                          : channel == tracks.offset     ? "offset"
+                                          : channel == tracks.startAlpha ? "startAlpha"
+                                                                         : "endAlpha");
+    if (current == nullptr) {
+      continue;
+    }
+    if (binding != nullptr && binding->animation != current->animation) {
+      _budget.reject("repeater copy opacity requires compatible source animation clocks");
+      return false;
+    }
+    if (binding == nullptr) {
+      binding = current;
+    }
+  }
   if (binding == nullptr || binding->animation->duration <= 0) {
     return false;
   }
   auto span = static_cast<double>(binding->animation->duration);
   size_t cap = std::max<size_t>(2, MaxSamplesForTrack());
   size_t frameCount = static_cast<size_t>(span) + 1;
-  size_t step = frameCount > cap ? (frameCount + cap - 1) / cap : 1;
+  if (frameCount > cap) {
+    _budget.reject("repeater copy opacity exceeds the per-track sample budget");
+    return false;
+  }
   std::vector<double> frames = {};
-  for (size_t frame = 0; frame < frameCount; frame += step) {
+  for (size_t frame = 0; frame < frameCount; ++frame) {
     frames.push_back(static_cast<double>(frame));
   }
   if (frames.empty() || frames.back() != span) {
@@ -2051,13 +2286,22 @@ bool SVGAnimationWriter::WriteRepeaterCopyOpacityAnimates(XMLBuilder& out, const
   factors.reserve(frames.size());
   keyTimes.reserve(frames.size());
   for (auto frame : frames) {
-    float factor = 0.0f;
-    if (!RepeaterCopyFactor(repeater, copyIndex, EvaluateChannelFloat(binding->channel, frame),
-                            &factor)) {
-      _budget.reject("repeater copies must stay finite and non-negative");
+    double copies = tracks.copies != nullptr ? EvaluateChannelFloat(tracks.copies, frame)
+                                             : static_cast<double>(repeater->copies);
+    double offset = tracks.offset != nullptr ? EvaluateChannelFloat(tracks.offset, frame)
+                                             : static_cast<double>(repeater->offset);
+    double startAlpha = tracks.startAlpha != nullptr
+                            ? EvaluateChannelFloat(tracks.startAlpha, frame)
+                            : static_cast<double>(repeater->startAlpha);
+    double endAlpha = tracks.endAlpha != nullptr ? EvaluateChannelFloat(tracks.endAlpha, frame)
+                                                 : static_cast<double>(repeater->endAlpha);
+    double factor = 0.0;
+    if (!RepeaterCopyAlphaValue(repeater, copyIndex, copies, offset, startAlpha, endAlpha,
+                                &factor)) {
+      _budget.reject("repeater copy alpha must stay finite and non-negative");
       return false;
     }
-    factors.push_back(factor);
+    factors.push_back(static_cast<float>(factor));
     keyTimes.push_back(std::clamp(frame / span, 0.0, 1.0));
   }
   auto emit = [&](const char* attribute, float base) {
@@ -2370,7 +2614,69 @@ bool SVGAnimationWriter::WriteLayerOuterAnimates(XMLBuilder& out, const Layer* l
   }
   bool wrote = WriteChannelAnimate(out, layer, "alpha", "opacity");
   wrote = WriteVisibilityAnimate(out, layer) || wrote;
+  wrote = WriteLayerBlendModeAnimates(out, layer) || wrote;
   return wrote && !failed();
+}
+
+bool SVGAnimationWriter::WriteLayerBlendModeAnimates(XMLBuilder& out, const Layer* layer) {
+  auto* binding = FindBinding(layer, "blendMode");
+  if (binding == nullptr) {
+    return false;
+  }
+  auto duration = static_cast<double>(binding->animation->duration);
+  if (duration <= 0) {
+    _budget.reject("Layer.blendMode animation has an invalid duration");
+    return false;
+  }
+  std::vector<double> frames = {0, duration};
+  AppendTrackFrames(binding->channel, binding->animation->duration, &frames);
+  std::sort(frames.begin(), frames.end());
+  frames.erase(std::unique(frames.begin(), frames.end()), frames.end());
+  std::vector<std::string> values;
+  values.reserve(frames.size());
+  for (auto frame : frames) {
+    BlendMode mode = BlendMode::Normal;
+    if (!EvaluateChannelBlendMode(binding->channel, frame, &mode)) {
+      _budget.reject("Layer.blendMode animation has an invalid typed value");
+      return false;
+    }
+    auto* name = BlendModeToSVGString(mode);
+    if (name == nullptr) {
+      _budget.reject("Layer.blendMode animation has no mix-blend-mode equivalent");
+      return false;
+    }
+    values.push_back(std::string("mix-blend-mode:") + name);
+  }
+  if (values.empty()) {
+    return false;
+  }
+  SmilSequence sequence = {};
+  sequence.discrete = true;
+  sequence.initialValue = values.front();
+  sequence.finalValue = values.back();
+  sequence.clockId = ClockIdentity({}, &_budget);
+  for (size_t i = 0; i + 1 < frames.size(); ++i) {
+    SmilGate gate = {};
+    gate.start = std::clamp(frames[i] / duration, 0.0, 1.0);
+    gate.end = std::clamp(frames[i + 1] / duration, 0.0, 1.0);
+    gate.startValue = values[i];
+    gate.endValue = values[i];
+    gate.kind = SVGCompiledSegmentKind::Hold;
+    sequence.gates.push_back(gate);
+  }
+  if (sequence.gates.empty()) {
+    return false;
+  }
+  SmilTiming timing = {};
+  if (!ResolveTiming(*binding, &timing)) {
+    _budget.reject("Layer.blendMode animation has an invalid clock");
+    return false;
+  }
+  if (timing.mirror) {
+    ApplyPingPong(&sequence);
+    timing.durationSeconds *= 2;
+  }
+  return WriteGatedSequence(out, "style", nullptr, true, sequence, timing, nullptr, nullptr);
 }
 
 namespace {
@@ -2550,11 +2856,36 @@ class GroupTransformTrackEvaluator : public SVGNumericTrackEvaluator {
   std::vector<const Group*> groups = {};
   std::vector<const Channel*> channels = {};
   std::vector<Matrix> constants = {};
+  std::vector<const Repeater*> repeaters = {};
+  std::vector<size_t> copyIndices = {};
+  std::vector<RepeaterCopyTracks> repeaterTracks = {};
 
   bool evaluate(double frame, std::vector<double>* values) const override {
     values->clear();
     AppendMatrix(constants.front(), values);
     for (size_t i = 0; i < groups.size(); ++i) {
+      if (repeaters[i] != nullptr) {
+        Matrix copyMatrix = {};
+        double copyAlpha = 1;
+        if (!EvaluateRepeaterCopyMatrix(repeaters[i], copyIndices[i], repeaterTracks[i], frame,
+                                        &copyMatrix, &copyAlpha)) {
+          return false;
+        }
+        auto decomposed = DecomposeAffine(copyMatrix.a, copyMatrix.b, copyMatrix.c, copyMatrix.d,
+                                          copyMatrix.tx, copyMatrix.ty);
+        const double result[] = {decomposed.translateX,
+                                 decomposed.translateY,
+                                 decomposed.rotation * 57.2957795130823208768,
+                                 0.0,
+                                 0.0,
+                                 decomposed.scaleX,
+                                 decomposed.scaleY,
+                                 0.0,
+                                 0.0};
+        values->insert(values->end(), std::begin(result), std::end(result));
+        AppendMatrix(constants[i + 1], values);
+        continue;
+      }
       const auto* group = groups[i];
       auto position = group->renderPosition();
       const double defaults[] = {position.x,      position.y,      group->anchor.x,
@@ -2578,6 +2909,11 @@ class GroupTransformTrackEvaluator : public SVGNumericTrackEvaluator {
                        const std::vector<double>&) const override {
     double error = 0;
     for (size_t i = 0; i < groups.size(); ++i) {
+      if (repeaters[i] != nullptr) {
+        error = std::max(error, RepeaterCopyResidualBound(repeaters[i], copyIndices[i],
+                                                          repeaterTracks[i], start, end));
+        continue;
+      }
       double errors[GroupTransformChannelCount] = {};
       for (size_t j = 0; j < GroupTransformChannelCount; ++j) {
         const auto* channel = channels[i * GroupTransformChannelCount + j];
@@ -2721,17 +3057,40 @@ bool CompileGroupTransform(XMLBuilder& out, const SVGAnimationWriter* writer,
   const SVGAnimationBinding* primary = nullptr;
   for (size_t i = 0; i < count; ++i) {
     evaluator.groups.push_back(steps[i].group);
-    for (const auto* name : GroupTransformChannelNames) {
-      auto* binding = writer->FindBinding(steps[i].group, name);
-      evaluator.channels.push_back(binding != nullptr ? binding->channel : nullptr);
-      if (binding != nullptr) {
+    evaluator.repeaters.push_back(steps[i].repeater);
+    evaluator.copyIndices.push_back(steps[i].copyIndex);
+    RepeaterCopyTracks repeaterTracks = {};
+    if (steps[i].repeater != nullptr) {
+      CollectRepeaterCopyTracks(writer, steps[i].repeater, &repeaterTracks);
+      const char* names[] = {"copies",     "offset",     "anchor.x", "anchor.y",
+                             "position.x", "position.y", "rotation", "scale.x",
+                             "scale.y",    "startAlpha", "endAlpha"};
+      for (const auto* name : names) {
+        auto* binding = writer->FindBinding(steps[i].repeater, name);
+        evaluator.channels.push_back(binding != nullptr ? binding->channel : nullptr);
+        if (binding == nullptr) {
+          continue;
+        }
         if (primary != nullptr && primary->animation != binding->animation) {
-          budget->reject("group transform requires compatible source animation clocks");
+          budget->reject("repeater copy transform requires compatible source animation clocks");
           return false;
         }
         primary = binding;
       }
+    } else {
+      for (const auto* name : GroupTransformChannelNames) {
+        auto* binding = writer->FindBinding(steps[i].group, name);
+        evaluator.channels.push_back(binding != nullptr ? binding->channel : nullptr);
+        if (binding != nullptr) {
+          if (primary != nullptr && primary->animation != binding->animation) {
+            budget->reject("group transform requires compatible source animation clocks");
+            return false;
+          }
+          primary = binding;
+        }
+      }
     }
+    evaluator.repeaterTracks.push_back(repeaterTracks);
     Matrix inverse = {};
     Matrix previous = steps[i].prefix * BuildGroupMatrix(steps[i].group);
     if (!InvertAffine(previous, &inverse)) {
@@ -3638,8 +3997,11 @@ bool SVGAnimationWriter::WritePolystarDataAnimates(XMLBuilder& out, const Node* 
     double last = *bounds.second;
     size_t count = static_cast<size_t>(std::max(0.0, last - first)) + 1;
     size_t cap = std::max<size_t>(2, MaxSamplesForTrack());
-    size_t step = count > cap ? (count + cap - 1) / cap : 1;
-    for (double frame = first; frame <= last; frame += static_cast<double>(step)) {
+    if (count > cap) {
+      _budget.reject("topology-sensitive d track exceeds the per-track sample budget");
+      return false;
+    }
+    for (double frame = first; frame <= last; frame += 1.0) {
       detail.push_back(frame);
     }
     detail.push_back(last);
@@ -3993,8 +4355,11 @@ bool SVGAnimationWriter::BuildBakedShapeDataTrack(const Path* baked, ModifierRes
     double last = *bounds.second;
     size_t count = static_cast<size_t>(std::max(0.0, last - first)) + 1;
     size_t cap = std::max<size_t>(2, MaxSamplesForTrack());
-    size_t step = count > cap ? (count + cap - 1) / cap : 1;
-    for (double frame = first; frame <= last; frame += static_cast<double>(step)) {
+    if (count > cap) {
+      _budget.reject("topology-sensitive d track exceeds the per-track sample budget");
+      return false;
+    }
+    for (double frame = first; frame <= last; frame += 1.0) {
       detail.push_back(frame);
     }
     detail.push_back(last);

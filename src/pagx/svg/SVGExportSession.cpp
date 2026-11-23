@@ -257,10 +257,14 @@ bool SVGExportSession::report(const std::string& code, const std::string& path, 
     diagnostic.reasonCode = code;
     diagnostic.instancePath = path;
     diagnostic.nodeId = source == nullptr ? "" : source->id;
+    diagnostic.sourceLine = source == nullptr ? -1 : source->sourceLine;
     diagnostic.outputClass = "none";
     diagnostic.stateSource = "export-session";
     diagnostic.message = message;
     diagnostic.action = fatal ? SVGDiagnosticAction::Rejected : SVGDiagnosticAction::Frozen;
+    if (!fatal) {
+      diagnostic.consumedRangeOrFreezeTime = "template-static:t=0";
+    }
     options.diagnostics->push_back(std::move(diagnostic));
   }
   if (fatal) {

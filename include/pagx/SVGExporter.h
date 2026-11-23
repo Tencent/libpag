@@ -86,6 +86,19 @@ struct SVGAnimationOptions {
    * The animation policy. The default is Strict.
    */
   SVGAnimationPolicy policy = SVGAnimationPolicy::Strict;
+
+  /**
+   * Maximum accepted geometric error in document pixels when a channel is approximated by a
+   * certified sampled track. The default is 0.25. Values that are not finite or not positive are
+   * replaced by the built-in default. The exporter may use a stricter internal tolerance.
+   */
+  float maxPositionError = 0.25f;
+
+  /**
+   * Maximum accepted alpha or color component error, in the normalized 0..1 range. The default is
+   * 1/255. Values that are not finite or not positive are replaced by the built-in default.
+   */
+  float maxAlphaError = 1.0f / 255.0f;
 };
 
 /**
@@ -118,6 +131,11 @@ struct SVGDiagnostic {
    * Authored node id when the diagnostic is tied to a node.
    */
   std::string nodeId = {};
+
+  /**
+   * Authored source line of the node, or -1 when the diagnostic is not tied to a node.
+   */
+  int sourceLine = -1;
 
   /**
    * Channel name or affected output element.
@@ -331,8 +349,8 @@ class SVGExporter {
    *        behaviour.
    * @param warnings optional pointer to receive human-readable warnings whenever a layer or asset
    *        had to be degraded — image data could not be loaded, a tiled pattern bake failed, a
-   *        layer rasterization failed, or an SVG-unsupported feature was emitted as vector
-   *        because `bakeUnsupported` is false. Useful for CI / batch pipelines to detect silent
+   *        layer rasterization failed, or an SVG-unsupported feature was emitted as vector by the
+   *        BestEffort static policy. Useful for CI / batch pipelines to detect silent
    *        degradation. May be nullptr to suppress collection.
    */
   static std::string ToSVG(PAGXDocument& document, const Options& options = {},

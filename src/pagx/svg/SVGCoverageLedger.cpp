@@ -27,7 +27,6 @@ namespace {
 
 constexpr auto S = SVGChannelStatus::Supported;
 constexpr auto P = SVGChannelStatus::Planned;
-constexpr auto X = SVGChannelStatus::NotExpressible;
 
 std::vector<SVGChannelEntry> BuildLedger() {
   std::vector<SVGChannelEntry> entries = {};
@@ -35,7 +34,7 @@ std::vector<SVGChannelEntry> BuildLedger() {
   // Layer
   entries.push_back({NodeType::Layer, "visible", S, "animate visibility discrete"});
   entries.push_back({NodeType::Layer, "alpha", S, "animate opacity on the wrapping g"});
-  entries.push_back({NodeType::Layer, "blendMode", X, "mix-blend-mode is a CSS property"});
+  entries.push_back({NodeType::Layer, "blendMode", S, "discrete mix-blend-mode style switch"});
   entries.push_back({NodeType::Layer, "x", S, "sampled into the layer matrix"});
   entries.push_back({NodeType::Layer, "y", S, "sampled into the layer matrix"});
   entries.push_back({NodeType::Layer, "z", P, "3D, bake only"});
@@ -94,15 +93,15 @@ std::vector<SVGChannelEntry> BuildLedger() {
       {NodeType::Polystar, "innerRoundness", S, "d track on the baked path, fixed topology"});
 
   // Text
-  entries.push_back({NodeType::Text, "text", P, "layout reshape, bake only"});
+  entries.push_back({NodeType::Text, "text", S, "prepared text variant dictionary"});
   entries.push_back({NodeType::Text, "x", S, "wrapping g translate, no reshape"});
   entries.push_back({NodeType::Text, "y", S, "wrapping g translate, no reshape"});
-  entries.push_back({NodeType::Text, "fontFamily", P, "layout reshape, bake only"});
-  entries.push_back({NodeType::Text, "fontStyle", P, "layout reshape, bake only"});
-  entries.push_back({NodeType::Text, "fontSize", P, "layout reshape, bake only"});
-  entries.push_back({NodeType::Text, "letterSpacing", P, "layout reshape, bake only"});
-  entries.push_back({NodeType::Text, "fauxBold", P, "layout reshape, bake only"});
-  entries.push_back({NodeType::Text, "fauxItalic", P, "layout reshape, bake only"});
+  entries.push_back({NodeType::Text, "fontFamily", S, "prepared text variant dictionary"});
+  entries.push_back({NodeType::Text, "fontStyle", S, "prepared text variant dictionary"});
+  entries.push_back({NodeType::Text, "fontSize", S, "prepared glyph placement with font scale"});
+  entries.push_back({NodeType::Text, "letterSpacing", S, "prepared glyph placement track"});
+  entries.push_back({NodeType::Text, "fauxBold", S, "prepared text variant dictionary"});
+  entries.push_back({NodeType::Text, "fauxItalic", S, "prepared text variant dictionary"});
 
   // Fill / Stroke
   entries.push_back({NodeType::Fill, "color", S, "animate fill and fill-opacity (solid only)"});
@@ -120,37 +119,38 @@ std::vector<SVGChannelEntry> BuildLedger() {
   entries.push_back({NodeType::RoundCorner, "radius", S, "baked into the sibling shape d track"});
   entries.push_back(
       {NodeType::Repeater, "copies", S, "pre-built copies with per-copy opacity steps"});
-  entries.push_back({NodeType::Repeater, "offset", P, "per-copy transform, not implemented"});
-  entries.push_back({NodeType::Repeater, "anchor.x", P, "per-copy transform, not implemented"});
-  entries.push_back({NodeType::Repeater, "anchor.y", P, "per-copy transform, not implemented"});
-  entries.push_back({NodeType::Repeater, "position.x", P, "per-copy transform, not implemented"});
-  entries.push_back({NodeType::Repeater, "position.y", P, "per-copy transform, not implemented"});
-  entries.push_back({NodeType::Repeater, "rotation", P, "per-copy transform, not implemented"});
-  entries.push_back({NodeType::Repeater, "scale.x", P, "per-copy transform, not implemented"});
-  entries.push_back({NodeType::Repeater, "scale.y", P, "per-copy transform, not implemented"});
-  entries.push_back({NodeType::Repeater, "startAlpha", P, "per-copy alpha, not implemented"});
-  entries.push_back({NodeType::Repeater, "endAlpha", P, "per-copy alpha, not implemented"});
+  entries.push_back({NodeType::Repeater, "offset", S, "per-copy transform and alpha ramp"});
+  entries.push_back({NodeType::Repeater, "anchor.x", S, "per-copy transform"});
+  entries.push_back({NodeType::Repeater, "anchor.y", S, "per-copy transform"});
+  entries.push_back({NodeType::Repeater, "position.x", S, "per-copy transform"});
+  entries.push_back({NodeType::Repeater, "position.y", S, "per-copy transform"});
+  entries.push_back({NodeType::Repeater, "rotation", S, "per-copy transform"});
+  entries.push_back({NodeType::Repeater, "scale.x", S, "per-copy transform"});
+  entries.push_back({NodeType::Repeater, "scale.y", S, "per-copy transform"});
+  entries.push_back({NodeType::Repeater, "startAlpha", S, "per-copy alpha ramp"});
+  entries.push_back({NodeType::Repeater, "endAlpha", S, "per-copy alpha ramp"});
 
   // Text modifiers
-  entries.push_back({NodeType::TextModifier, "anchor.x", P, "per-glyph transform, bake only"});
-  entries.push_back({NodeType::TextModifier, "anchor.y", P, "per-glyph transform, bake only"});
-  entries.push_back({NodeType::TextModifier, "position.x", P, "per-glyph transform, bake only"});
-  entries.push_back({NodeType::TextModifier, "position.y", P, "per-glyph transform, bake only"});
-  entries.push_back({NodeType::TextModifier, "rotation", P, "per-glyph transform, bake only"});
-  entries.push_back({NodeType::TextModifier, "scale.x", P, "per-glyph transform, bake only"});
-  entries.push_back({NodeType::TextModifier, "scale.y", P, "per-glyph transform, bake only"});
-  entries.push_back({NodeType::TextModifier, "skew", P, "per-glyph transform, bake only"});
-  entries.push_back({NodeType::TextModifier, "skewAxis", P, "per-glyph transform, bake only"});
-  entries.push_back({NodeType::TextModifier, "alpha", P, "per-glyph style, bake only"});
-  entries.push_back({NodeType::TextModifier, "fillColor", P, "per-glyph style, bake only"});
-  entries.push_back({NodeType::TextModifier, "strokeColor", P, "per-glyph style, bake only"});
-  entries.push_back({NodeType::TextModifier, "strokeWidth", P, "per-glyph style, bake only"});
-  entries.push_back({NodeType::RangeSelector, "start", P, "glyph factor, not implemented"});
-  entries.push_back({NodeType::RangeSelector, "end", P, "glyph factor, not implemented"});
-  entries.push_back({NodeType::RangeSelector, "offset", P, "glyph factor, not implemented"});
-  entries.push_back({NodeType::RangeSelector, "easeIn", P, "glyph factor, not implemented"});
-  entries.push_back({NodeType::RangeSelector, "easeOut", P, "glyph factor, not implemented"});
-  entries.push_back({NodeType::RangeSelector, "weight", P, "glyph factor, not implemented"});
+  entries.push_back({NodeType::TextModifier, "anchor.x", S, "prepared glyph transform track"});
+  entries.push_back({NodeType::TextModifier, "anchor.y", S, "prepared glyph transform track"});
+  entries.push_back({NodeType::TextModifier, "position.x", S, "prepared glyph transform track"});
+  entries.push_back({NodeType::TextModifier, "position.y", S, "prepared glyph transform track"});
+  entries.push_back({NodeType::TextModifier, "rotation", S, "prepared glyph transform track"});
+  entries.push_back({NodeType::TextModifier, "scale.x", S, "prepared glyph transform track"});
+  entries.push_back({NodeType::TextModifier, "scale.y", S, "prepared glyph transform track"});
+  entries.push_back({NodeType::TextModifier, "skew", S, "prepared glyph transform track"});
+  entries.push_back({NodeType::TextModifier, "skewAxis", S, "prepared glyph transform track"});
+  entries.push_back({NodeType::TextModifier, "alpha", S, "relative prepared glyph opacity track"});
+  entries.push_back({NodeType::TextModifier, "fillColor", S, "prepared solid fill color track"});
+  entries.push_back(
+      {NodeType::TextModifier, "strokeColor", S, "prepared solid stroke color track"});
+  entries.push_back({NodeType::TextModifier, "strokeWidth", S, "prepared stroke width track"});
+  entries.push_back({NodeType::RangeSelector, "start", S, "prepared glyph factor sampling"});
+  entries.push_back({NodeType::RangeSelector, "end", S, "prepared glyph factor sampling"});
+  entries.push_back({NodeType::RangeSelector, "offset", S, "prepared glyph factor sampling"});
+  entries.push_back({NodeType::RangeSelector, "easeIn", S, "prepared glyph factor sampling"});
+  entries.push_back({NodeType::RangeSelector, "easeOut", S, "prepared glyph factor sampling"});
+  entries.push_back({NodeType::RangeSelector, "weight", S, "prepared glyph factor sampling"});
 
   // Color sources
   entries.push_back(
@@ -162,20 +162,20 @@ std::vector<SVGChannelEntry> BuildLedger() {
   entries.push_back({NodeType::RadialGradient, "center.x", S, "animate cx"});
   entries.push_back({NodeType::RadialGradient, "center.y", S, "animate cy"});
   entries.push_back({NodeType::RadialGradient, "radius", S, "animate r, negative samples clamped"});
-  entries.push_back(
-      {NodeType::ConicGradient, "center.x", X, "conic degrades to a radial approximation"});
-  entries.push_back(
-      {NodeType::ConicGradient, "center.y", X, "conic degrades to a radial approximation"});
-  entries.push_back(
-      {NodeType::ConicGradient, "startAngle", X, "conic degrades to a radial approximation"});
-  entries.push_back(
-      {NodeType::ConicGradient, "endAngle", X, "conic degrades to a radial approximation"});
-  entries.push_back(
-      {NodeType::DiamondGradient, "center.x", X, "diamond degrades to a radial approximation"});
-  entries.push_back(
-      {NodeType::DiamondGradient, "center.y", X, "diamond degrades to a radial approximation"});
-  entries.push_back(
-      {NodeType::DiamondGradient, "radius", X, "diamond degrades to a radial approximation"});
+  entries.push_back({NodeType::ConicGradient, "center.x", P,
+                     "requires a finite-scene bake; degenerate constants stay native"});
+  entries.push_back({NodeType::ConicGradient, "center.y", P,
+                     "requires a finite-scene bake; degenerate constants stay native"});
+  entries.push_back({NodeType::ConicGradient, "startAngle", P,
+                     "requires a finite-scene bake; degenerate constants stay native"});
+  entries.push_back({NodeType::ConicGradient, "endAngle", P,
+                     "requires a finite-scene bake; degenerate constants stay native"});
+  entries.push_back({NodeType::DiamondGradient, "center.x", P,
+                     "requires a finite-scene bake; degenerate constants stay native"});
+  entries.push_back({NodeType::DiamondGradient, "center.y", P,
+                     "requires a finite-scene bake; degenerate constants stay native"});
+  entries.push_back({NodeType::DiamondGradient, "radius", P,
+                     "requires a finite-scene bake; degenerate constants stay native"});
   entries.push_back(
       {NodeType::ColorStop, "offset", S, "animate stop offset in linear/radial defs"});
   entries.push_back({NodeType::ColorStop, "color", S,
@@ -189,7 +189,7 @@ std::vector<SVGChannelEntry> BuildLedger() {
   entries.push_back({NodeType::DropShadowStyle, "blurY", S, "animate feGaussianBlur stdDeviation"});
   entries.push_back({NodeType::DropShadowStyle, "spread", S, "animate feMorphology radius"});
   entries.push_back({NodeType::DropShadowStyle, "color", S, "animate feColorMatrix values"});
-  entries.push_back({NodeType::DropShadowStyle, "showBehindLayer", P, "structural, feMerge order"});
+  entries.push_back({NodeType::DropShadowStyle, "showBehindLayer", S, "discrete filter variant"});
   entries.push_back({NodeType::InnerShadowStyle, "offsetX", S, "animate feOffset dx"});
   entries.push_back({NodeType::InnerShadowStyle, "offsetY", S, "animate feOffset dy"});
   entries.push_back(
@@ -198,22 +198,30 @@ std::vector<SVGChannelEntry> BuildLedger() {
       {NodeType::InnerShadowStyle, "blurY", S, "animate feGaussianBlur stdDeviation"});
   entries.push_back({NodeType::InnerShadowStyle, "spread", S, "animate feMorphology radius"});
   entries.push_back({NodeType::InnerShadowStyle, "color", S, "animate feColorMatrix values"});
-  entries.push_back({NodeType::BackgroundBlurStyle, "blurX", P, "no backdrop blur in SVG"});
-  entries.push_back({NodeType::BackgroundBlurStyle, "blurY", P, "no backdrop blur in SVG"});
-  entries.push_back({NodeType::GlassStyle, "refraction", P, "no glass primitive in SVG"});
-  entries.push_back({NodeType::GlassStyle, "depth", P, "no glass primitive in SVG"});
-  entries.push_back({NodeType::GlassStyle, "frost", P, "no glass primitive in SVG"});
-  entries.push_back({NodeType::GlassStyle, "dispersion", P, "no glass primitive in SVG"});
-  entries.push_back({NodeType::GlassStyle, "splay", P, "no glass primitive in SVG"});
-  entries.push_back({NodeType::GlassStyle, "lightAngle", P, "no glass primitive in SVG"});
-  entries.push_back({NodeType::GlassStyle, "lightIntensity", P, "no glass primitive in SVG"});
+  entries.push_back(
+      {NodeType::BackgroundBlurStyle, "blurX", P, "requires a finite-scene backdrop bake"});
+  entries.push_back(
+      {NodeType::BackgroundBlurStyle, "blurY", P, "requires a finite-scene backdrop bake"});
+  entries.push_back(
+      {NodeType::GlassStyle, "refraction", P, "requires a finite-scene background bake"});
+  entries.push_back({NodeType::GlassStyle, "depth", P, "requires a finite-scene background bake"});
+  entries.push_back({NodeType::GlassStyle, "frost", P, "requires a finite-scene background bake"});
+  entries.push_back(
+      {NodeType::GlassStyle, "dispersion", P, "requires a finite-scene background bake"});
+  entries.push_back({NodeType::GlassStyle, "splay", P, "requires a finite-scene background bake"});
+  entries.push_back(
+      {NodeType::GlassStyle, "lightAngle", P, "requires a finite-scene background bake"});
+  entries.push_back(
+      {NodeType::GlassStyle, "lightIntensity", P, "requires a finite-scene background bake"});
   entries.push_back({NodeType::NoiseStyle, "size", S, "animate baseFrequency (1/size)"});
-  entries.push_back({NodeType::NoiseStyle, "density", P, "not implemented"});
+  entries.push_back(
+      {NodeType::NoiseStyle, "density", P, "active noise requires a finite-scene bake"});
   entries.push_back({NodeType::NoiseStyle, "seed", S, "animate feTurbulence seed"});
   entries.push_back({NodeType::NoiseStyle, "color", S, "animate feFlood color"});
   entries.push_back({NodeType::NoiseStyle, "firstColor", S, "animate feFlood color"});
   entries.push_back({NodeType::NoiseStyle, "secondColor", S, "animate feFlood color"});
-  entries.push_back({NodeType::NoiseStyle, "opacity", P, "feComponentTransfer per mode"});
+  entries.push_back(
+      {NodeType::NoiseStyle, "opacity", P, "per-mode compositing requires a finite-scene bake"});
 
   // Layer filters
   entries.push_back({NodeType::BlurFilter, "blurX", S, "animate feGaussianBlur stdDeviation"});
@@ -225,7 +233,7 @@ std::vector<SVGChannelEntry> BuildLedger() {
   entries.push_back(
       {NodeType::DropShadowFilter, "blurY", S, "animate feGaussianBlur stdDeviation"});
   entries.push_back({NodeType::DropShadowFilter, "color", S, "animate feColorMatrix values"});
-  entries.push_back({NodeType::DropShadowFilter, "shadowOnly", P, "structural, feMerge order"});
+  entries.push_back({NodeType::DropShadowFilter, "shadowOnly", S, "discrete filter variant"});
   entries.push_back({NodeType::InnerShadowFilter, "offsetX", S, "animate feOffset dx"});
   entries.push_back({NodeType::InnerShadowFilter, "offsetY", S, "animate feOffset dy"});
   entries.push_back(
@@ -233,15 +241,17 @@ std::vector<SVGChannelEntry> BuildLedger() {
   entries.push_back(
       {NodeType::InnerShadowFilter, "blurY", S, "animate feGaussianBlur stdDeviation"});
   entries.push_back({NodeType::InnerShadowFilter, "color", S, "animate feColorMatrix values"});
-  entries.push_back({NodeType::InnerShadowFilter, "shadowOnly", P, "structural, feMerge order"});
+  entries.push_back({NodeType::InnerShadowFilter, "shadowOnly", S, "discrete filter variant"});
   entries.push_back({NodeType::BlendFilter, "color", S, "animate feFlood flood-color"});
   entries.push_back({NodeType::NoiseFilter, "size", S, "animate baseFrequency (1/size)"});
-  entries.push_back({NodeType::NoiseFilter, "density", P, "not implemented"});
+  entries.push_back(
+      {NodeType::NoiseFilter, "density", P, "active noise requires a finite-scene bake"});
   entries.push_back({NodeType::NoiseFilter, "seed", S, "animate feTurbulence seed"});
   entries.push_back({NodeType::NoiseFilter, "color", S, "animate feFlood color"});
   entries.push_back({NodeType::NoiseFilter, "firstColor", S, "animate feFlood color"});
   entries.push_back({NodeType::NoiseFilter, "secondColor", S, "animate feFlood color"});
-  entries.push_back({NodeType::NoiseFilter, "opacity", P, "feComponentTransfer per mode"});
+  entries.push_back(
+      {NodeType::NoiseFilter, "opacity", P, "per-mode compositing requires a finite-scene bake"});
 
   return entries;
 }
@@ -285,6 +295,9 @@ SVGChannelRepresentation RepresentationOf(const SVGChannelEntry& entry) {
       if (channel == "alpha") {
         return SVGChannelRepresentation::Opacity;
       }
+      if (channel == "blendMode") {
+        return SVGChannelRepresentation::Attribute;
+      }
       return SVGChannelRepresentation::Transform;
     case NodeType::Group:
     case NodeType::TextBox:
@@ -299,6 +312,14 @@ SVGChannelRepresentation RepresentationOf(const SVGChannelEntry& entry) {
     case NodeType::Stroke:
       return channel == "alpha" ? SVGChannelRepresentation::Opacity
                                 : SVGChannelRepresentation::Attribute;
+    case NodeType::Text:
+      return channel == "x" || channel == "y" ? SVGChannelRepresentation::Attribute
+                                              : SVGChannelRepresentation::SampledData;
+    case NodeType::TextModifier:
+      return channel == "alpha" ? SVGChannelRepresentation::Attribute
+                                : SVGChannelRepresentation::SampledData;
+    case NodeType::RangeSelector:
+      return SVGChannelRepresentation::SampledData;
     case NodeType::Repeater:
       return SVGChannelRepresentation::SampledData;
     default:

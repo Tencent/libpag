@@ -54,6 +54,64 @@ struct SVGPreparedLeaf {
   const void* painterEndpoint = nullptr;
 };
 
+/** Stable cross-frame identity for attaching a sampled track to one prepared glyph leaf. */
+struct SVGPreparedLeafKey {
+  const void* sourceTag = nullptr;
+  const void* painterTag = nullptr;
+  size_t runOrdinal = 0;
+  size_t paintOrdinal = 0;
+  size_t glyphOrdinal = 0;
+  tgfx::VectorPaintSnapshot::Role role = tgfx::VectorPaintSnapshot::Role::Base;
+
+  bool operator==(const SVGPreparedLeafKey& other) const {
+    return sourceTag == other.sourceTag && painterTag == other.painterTag &&
+           runOrdinal == other.runOrdinal && paintOrdinal == other.paintOrdinal &&
+           glyphOrdinal == other.glyphOrdinal && role == other.role;
+  }
+};
+
+struct SVGPreparedLeafKeyHash {
+  size_t operator()(const SVGPreparedLeafKey& key) const noexcept {
+    auto hash = std::hash<const void*>{}(key.sourceTag);
+    hash ^= std::hash<const void*>{}(key.painterTag) << 1;
+    hash ^= std::hash<size_t>{}(key.runOrdinal) << 3;
+    hash ^= std::hash<size_t>{}(key.paintOrdinal) << 5;
+    hash ^= std::hash<size_t>{}(key.glyphOrdinal) << 7;
+    hash ^= static_cast<size_t>(key.role) << 9;
+    return hash;
+  }
+};
+
+/** A sampled per-leaf opacity track; values are relative to the t=0 prepared glyph alpha. */
+struct SVGPreparedLeafOpacityTrack {
+  std::vector<double> keyTimes = {};
+  std::vector<double> values = {};
+  double durationSeconds = 0;
+};
+
+/** A sampled per-glyph placement track; matrices are absolute geometry-to-layer transforms. */
+struct SVGPreparedLeafTransformTrack {
+  std::vector<double> keyTimes = {};
+  std::vector<tgfx::Matrix> matrices = {};
+  double durationSeconds = 0;
+};
+
+/** A sampled per-paint color, alpha and stroke-width track for solid glyph paints. */
+struct SVGPreparedLeafPaintTrack {
+  std::vector<double> keyTimes = {};
+  std::vector<std::string> colors = {};
+  std::vector<double> alphas = {};
+  std::vector<double> strokeWidths = {};
+  bool stroke = false;
+  bool hasColor = false;
+  bool hasAlpha = false;
+  bool hasWidth = false;
+  double durationSeconds = 0;
+};
+
+/** Three-state result of one prepared draw emission; ValidEmpty is not a failure. */
+enum class SVGPreparedEmitResult { Output, ValidEmpty, Failed };
+
 /** Emits only frozen prepared geometry and paints; authored endpoint pointers remain identities. */
 class SVGPreparedEmitter {
  public:
@@ -63,8 +121,14 @@ class SVGPreparedEmitter {
                      GPUContext* gpu, std::vector<std::string>* warnings);
 
   /** Emits matching paints in their original order; valid empty output succeeds without a leaf. */
+  SVGPreparedEmitResult EmitDraw(XMLBuilder& out, const tgfx::VectorDrawOp& op,
+                                 float layerAlphaMultiplier, LayerPlacement placement);
+
+  /** Bool compatibility wrapper for existing callers; Failed is the only false value. */
   bool Emit(XMLBuilder& out, const tgfx::VectorDrawOp& op, float layerAlphaMultiplier,
-            LayerPlacement placement);
+            LayerPlacement placement) {
+    return EmitDraw(out, op, layerAlphaMultiplier, placement) != SVGPreparedEmitResult::Failed;
+  }
 
   /** Selects the actual instance for font identity matching and structured diagnostics. */
   void setInstancePath(const std::string& path) {
@@ -80,6 +144,37 @@ class SVGPreparedEmitter {
   void setWoff2Fonts(const std::unordered_map<const Font*, Woff2FontResult>* fonts) {
     woff2Fonts = fonts;
   }
+
+  /** Selects the frame that provides actual actor/font identities for this emission. */
+  void setFrame(const SVGFrameSnapshot* value) {
+    frame = value;
+  }
+
+  /** Attaches sampled per-leaf opacity tracks to matching prepared glyph leaves. */
+  void setLeafOpacityTracks(
+      const std::unordered_map<SVGPreparedLeafKey, SVGPreparedLeafOpacityTrack,
+                               SVGPreparedLeafKeyHash>* tracks) {
+    leafOpacityTracks = tracks;
+  }
+
+  /** Returns the per-glyph placement matrix used by the prepared glyph output. */
+  static tgfx::Matrix GlyphMatrix(const tgfx::GlyphRun& run, size_t index);
+
+  /** Attaches sampled per-glyph placement tracks to matching prepared glyph leaves. */
+  void setLeafTransformTracks(
+      const std::unordered_map<SVGPreparedLeafKey, SVGPreparedLeafTransformTrack,
+                               SVGPreparedLeafKeyHash>* tracks) {
+    leafTransformTracks = tracks;
+  }
+
+  /** Attaches sampled solid paint tracks to matching prepared glyph leaves. */
+  void setLeafPaintTracks(const std::unordered_map<SVGPreparedLeafKey, SVGPreparedLeafPaintTrack,
+                                                   SVGPreparedLeafKeyHash>* tracks) {
+    leafPaintTracks = tracks;
+  }
+
+  /** Formats one prepared solid color as an SVG color string. */
+  static std::string ColorString(const tgfx::Color& color);
 
   /** Restricts tag dereferencing to nodes the caller proves are authored endpoints. */
   void setAuthoredSources(const std::unordered_set<const Node*>* sources) {
@@ -154,8 +249,6 @@ class SVGPreparedEmitter {
   static bool FiniteRect(const tgfx::Rect& bounds);
   static bool FiniteColor(const tgfx::Color& color);
   static std::string MatrixString(const tgfx::Matrix& matrix);
-  static std::string ColorString(const tgfx::Color& color);
-  static tgfx::Matrix GlyphMatrix(const tgfx::GlyphRun& run, size_t index);
   static std::string GlyphCharacter(tgfx::GlyphID glyph);
   static const char* BlendString(tgfx::BlendMode mode);
   static bool HasNativeSampling(const tgfx::VectorColorSnapshot& source);
@@ -168,7 +261,7 @@ class SVGPreparedEmitter {
   bool prepareGeometry(const tgfx::Path& original, const tgfx::LayerPaint& paint,
                        Geometry* geometry);
   bool preparePaint(const tgfx::VectorPaintSnapshot& snapshot, const Geometry& geometry,
-                    PaintValue* value);
+                    PaintValue* value, bool excludeGlyphAlpha = false);
   bool emitStops(const tgfx::VectorColorSnapshot& source);
   bool emitPattern(const tgfx::VectorPaintSnapshot& snapshot, const Geometry& geometry,
                    PaintValue* value);
@@ -177,11 +270,13 @@ class SVGPreparedEmitter {
   bool emitAlignmentClip(const Geometry& geometry, std::string* id);
   const Element* authoredElement(const void* tag) const;
   const ColorSource* authoredColorSource() const;
+  bool KeepsDashPattern() const;
   bool emitPrimitive(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex,
                      size_t glyphIndex, const Geometry& geometry, const PaintValue& value,
                      float alpha, bool* emitted);
   bool emitPath(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex, size_t glyphIndex,
-                const Geometry& geometry, const PaintValue& value, float alpha);
+                const Geometry& geometry, const PaintValue& value, float alpha,
+                const tgfx::Matrix& placement);
   bool emitBake(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex, size_t glyphIndex,
                 const Geometry& geometry, float alpha);
   bool emitGlyphs(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex, float alpha);
@@ -191,11 +286,13 @@ class SVGPreparedEmitter {
   bool emitWoff2Glyph(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex,
                       size_t glyphIndex, const tgfx::GlyphRun& run, size_t runIndex,
                       const tgfx::Matrix& matrix, const Geometry& geometry, const PaintValue& value,
-                      float alpha);
+                      float alpha, const tgfx::Matrix& placement);
   const Font* authorFont(const tgfx::Font& font) const;
   const Woff2FontResult* matchedFont(const tgfx::Font& font, tgfx::GlyphID glyph) const;
   void leafAttributes(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex,
                       size_t glyphIndex, const tgfx::Matrix& matrix);
+  bool attachLeafAnimations(XMLBuilder& out, const SVGPreparedLeafKey& key);
+  bool emitTransformAnimates(XMLBuilder& out, const SVGPreparedLeafTransformTrack& track);
   void paintAttributes(XMLBuilder& out, const tgfx::LayerPaint& paint, const PaintValue& value,
                        bool stroke, float alpha);
   std::string nextDefinition(const char* prefix);
@@ -207,6 +304,13 @@ class SVGPreparedEmitter {
   GPUContext* gpu = nullptr;
   std::vector<std::string>* warnings = nullptr;
   const std::unordered_map<const Font*, Woff2FontResult>* woff2Fonts = nullptr;
+  const std::unordered_map<SVGPreparedLeafKey, SVGPreparedLeafOpacityTrack, SVGPreparedLeafKeyHash>*
+      leafOpacityTracks = nullptr;
+  const std::unordered_map<SVGPreparedLeafKey, SVGPreparedLeafTransformTrack,
+                           SVGPreparedLeafKeyHash>* leafTransformTracks = nullptr;
+  const std::unordered_map<SVGPreparedLeafKey, SVGPreparedLeafPaintTrack, SVGPreparedLeafKeyHash>*
+      leafPaintTracks = nullptr;
+  SVGPreparedLeafKey lastLeafKey = {};
   const std::unordered_set<const Node*>* authoredSources = nullptr;
   const std::unordered_set<const void*>* primitiveExclusions = nullptr;
   const std::unordered_set<std::string>* reservedIds = nullptr;
