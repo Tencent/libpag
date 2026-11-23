@@ -291,7 +291,8 @@ class SVGPreparedEmitter {
   const Woff2FontResult* matchedFont(const tgfx::Font& font, tgfx::GlyphID glyph) const;
   void leafAttributes(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex,
                       size_t glyphIndex, const tgfx::Matrix& matrix);
-  bool attachLeafAnimations(XMLBuilder& out, const SVGPreparedLeafKey& key);
+  bool attachLeafAnimations(XMLBuilder& out, const SVGPreparedLeafKey& key,
+                            const char* textContent = nullptr);
   bool emitTransformAnimates(XMLBuilder& out, const SVGPreparedLeafTransformTrack& track);
   void paintAttributes(XMLBuilder& out, const tgfx::LayerPaint& paint, const PaintValue& value,
                        bool stroke, float alpha);

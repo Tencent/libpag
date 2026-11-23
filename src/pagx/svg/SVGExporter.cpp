@@ -95,6 +95,7 @@
 #include "pagx/utils/StrokeGeometryUtils.h"
 #include "pagx/utils/TextPaintUtils.h"
 #include "pagx/utils/TextPathUtils.h"
+#include "pagx/utils/TextSelectorUtils.h"
 #include "pagx/utils/TextUtils.h"
 #include "pagx/utils/Woff2FontGenerator.h"
 #include "pagx/xml/XMLBuilder.h"
@@ -548,6 +549,10 @@ static Matrix InvertAffineMatrix(const Matrix& matrix) {
   result.ty = -(result.b * matrix.tx + result.d * matrix.ty);
   return result;
 }
+
+using TextOpacitySamples =
+    std::vector<std::unordered_map<SVGPreparedLeafKey, double, SVGPreparedLeafKeyHash>>;
+using TextLeafGlyphMap = std::unordered_map<SVGPreparedLeafKey, size_t, SVGPreparedLeafKeyHash>;
 
 //==============================================================================
 // SVGWriterContext - shared state across SVGWriter instances
@@ -1007,6 +1012,12 @@ class SVGWriter {
   bool hasTextAnimation(const Layer* layer) const;
   bool hasDiscreteTextAnimation(const Layer* layer) const;
   bool buildTextTracks(const Layer* layer);
+  bool buildTextAlphaCertificate(const Layer* layer, const Text* text,
+                                 const std::vector<const TextModifier*>& modifiers,
+                                 const std::vector<double>& frames,
+                                 const TextOpacitySamples& opacitySamples,
+                                 const TextLeafGlyphMap& leafGlyphs, double duration,
+                                 double frameRate);
   bool buildTextVariants(const Layer* layer);
   void writeTextVariants(SVGBuilder& out, const Layer* layer, float alpha);
   bool hasStructuralFilterAnimation(const Layer* layer) const;
@@ -6196,6 +6207,135 @@ void SVGWriter::collectAnimatedTextSelectors(const std::vector<Element*>& elemen
   }
 }
 
+// One animated TextModifier alpha channel and its static selector factor per glyph. The runtime
+// multiplies max(0, (alpha - 1) * abs(factor) + 1) into every glyph the modifier reaches.
+struct TextAlphaFactor {
+  const Channel* channel = nullptr;
+  std::vector<double> factors = {};
+};
+
+// Per-glyph alpha model: a t=0 base alpha times the product of the animated modifier factors.
+struct TextAlphaLeafModel {
+  std::vector<const TextAlphaFactor*> sources = {};
+  size_t glyph = 0;
+  double baseAlpha = 0;
+};
+
+struct TextAlphaSegment {
+  double startFrame = 0;
+  double endFrame = 0;
+  double startValue = 0;
+  double endValue = 0;
+};
+
+static double EvaluateFloatChannelAt(const Channel* channel, double frame) {
+  auto value = SVGTrackCompiler::Evaluate(channel, frame);
+  auto* result = std::get_if<float>(&value);
+  return result != nullptr ? static_cast<double>(*result) : 0.0;
+}
+
+static double TextAlphaProductValue(const TextAlphaLeafModel& model, double frame) {
+  double product = 1.0;
+  for (const auto* source : model.sources) {
+    auto factor = source->factors[model.glyph];
+    product *= std::max(0.0, (EvaluateFloatChannelAt(source->channel, frame) - 1.0) * factor + 1.0);
+  }
+  return product;
+}
+
+static bool TextAlphaProductRange(const TextAlphaLeafModel& model, double start, double end,
+                                  double* low, double* high) {
+  double lowProduct = 1.0;
+  double highProduct = 1.0;
+  for (const auto* source : model.sources) {
+    std::vector<SVGInterval> ranges = {};
+    if (!SVGTrackCompiler::Range(source->channel, start, end, &ranges) || ranges.empty()) {
+      return false;
+    }
+    auto factor = source->factors[model.glyph];
+    auto lowFactor = std::max(0.0, (ranges.front().low - 1.0) * factor + 1.0);
+    auto highFactor = std::max(0.0, (ranges.front().high - 1.0) * factor + 1.0);
+    if (lowFactor > highFactor) {
+      std::swap(lowFactor, highFactor);
+    }
+    lowProduct *= lowFactor;
+    highProduct *= highFactor;
+  }
+  *low = lowProduct;
+  *high = highProduct;
+  return std::isfinite(lowProduct) && std::isfinite(highProduct);
+}
+
+static bool CompileTextAlphaInterval(const TextAlphaLeafModel& model, double start, double end,
+                                     size_t depth, SVGTrackBudget* budget,
+                                     std::vector<TextAlphaSegment>* segments);
+
+static bool CompileTextAlphaLeaf(const TextAlphaLeafModel& model, const std::vector<double>& frames,
+                                 SVGTrackBudget* budget, std::vector<TextAlphaSegment>* segments) {
+  segments->clear();
+  for (size_t i = 0; i + 1 < frames.size(); ++i) {
+    if (!CompileTextAlphaInterval(model, frames[i], frames[i + 1], 0, budget, segments)) {
+      return false;
+    }
+  }
+  return !segments->empty();
+}
+
+static bool CompileTextAlphaInterval(const TextAlphaLeafModel& model, double start, double end,
+                                     size_t depth, SVGTrackBudget* budget,
+                                     std::vector<TextAlphaSegment>* segments) {
+  constexpr double Infinity = std::numeric_limits<double>::infinity();
+  // The channels are floats, so probe past the float-resolution edge like other track compilers.
+  constexpr double EndpointMargin = 1e-4;
+  double startProbe = start;
+  double endProbe = end;
+  if (end - start > EndpointMargin * 3) {
+    startProbe += EndpointMargin;
+    endProbe -= EndpointMargin;
+  } else {
+    startProbe = endProbe = start + (end - start) / 2;
+  }
+  TextAlphaSegment segment = {};
+  segment.startFrame = start;
+  segment.endFrame = end;
+  segment.startValue = model.baseAlpha * TextAlphaProductValue(model, startProbe);
+  segment.endValue = model.baseAlpha * TextAlphaProductValue(model, endProbe);
+  if (!std::isfinite(segment.startValue) || !std::isfinite(segment.endValue)) {
+    budget->reject("text alpha track must stay finite");
+    return false;
+  }
+  auto openStart = std::nextafter(start, end);
+  auto openEnd = std::nextafter(end, start);
+  double low = 1.0;
+  double high = 1.0;
+  auto bound = Infinity;
+  if (openEnd > openStart && TextAlphaProductRange(model, openStart, openEnd, &low, &high)) {
+    low *= model.baseAlpha;
+    high *= model.baseAlpha;
+    auto chordLow = std::min(segment.startValue, segment.endValue);
+    auto chordHigh = std::max(segment.startValue, segment.endValue);
+    auto residual = std::max({0.0, low - chordHigh, chordLow - high});
+    bound = std::nextafter(residual + 8 * std::numeric_limits<float>::epsilon() *
+                                          std::max({std::fabs(low), std::fabs(high)}),
+                           Infinity);
+  }
+  if (bound <= budget->alphaTolerance) {
+    size_t existing = segments->empty() ? 0 : segments->size() + 1;
+    if (!budget->reserve(segments->empty() ? 2 : 1, existing)) {
+      return false;
+    }
+    segments->push_back(segment);
+    return true;
+  }
+  double middle = start + (end - start) / 2;
+  if (depth >= budget->maxDepth || middle <= start || middle >= end) {
+    budget->reject("text alpha certificate exceeded its subdivision budget");
+    return false;
+  }
+  return CompileTextAlphaInterval(model, start, middle, depth + 1, budget, segments) &&
+         CompileTextAlphaInterval(model, middle, end, depth + 1, budget, segments);
+}
+
 bool SVGWriter::hasTextAnimation(const Layer* layer) const {
   if (layer == nullptr || _animWriter.plan() == nullptr) {
     return false;
@@ -6207,6 +6347,145 @@ bool SVGWriter::hasTextAnimation(const Layer* layer) const {
   std::vector<const Text*> texts = {};
   collectAnimatedTextNodes(layer->contents, &texts);
   return !modifiers.empty() || !selectors.empty() || !texts.empty();
+}
+
+bool SVGWriter::buildTextAlphaCertificate(const Layer* layer, const Text* text,
+                                          const std::vector<const TextModifier*>& modifiers,
+                                          const std::vector<double>& frames,
+                                          const TextOpacitySamples& opacitySamples,
+                                          const TextLeafGlyphMap& leafGlyphs, double duration,
+                                          double frameRate) {
+  if (layer == nullptr || text == nullptr || opacitySamples.empty() || frames.size() < 2 ||
+      duration <= 0 || frameRate <= 0) {
+    return false;
+  }
+  auto glyphCount = TextGlyphCount(*text);
+  if (glyphCount == 0) {
+    return false;
+  }
+  std::vector<TextAlphaFactor> sources = {};
+  for (const auto* modifier : modifiers) {
+    auto* binding = _animWriter.FindBinding(modifier, "alpha");
+    if (binding == nullptr) {
+      continue;
+    }
+    TextSelectorEvaluator evaluator(modifier->selectors, glyphCount);
+    TextAlphaFactor source = {};
+    source.channel = binding->channel;
+    source.factors.reserve(glyphCount);
+    for (size_t index = 0; index < glyphCount; index++) {
+      source.factors.push_back(std::fabs(evaluator.weight(index)));
+    }
+    sources.push_back(std::move(source));
+  }
+  if (sources.empty()) {
+    return false;
+  }
+  std::vector<double> certificateFrames = {0, duration};
+  for (const auto& source : sources) {
+    std::vector<double> keys = {};
+    if (SVGTrackCompiler::CollectFrames(source.channel, duration, &keys)) {
+      certificateFrames.insert(certificateFrames.end(), keys.begin(), keys.end());
+    }
+  }
+  std::sort(certificateFrames.begin(), certificateFrames.end());
+  certificateFrames.erase(std::unique(certificateFrames.begin(), certificateFrames.end()),
+                          certificateFrames.end());
+  for (auto& frame : certificateFrames) {
+    frame = std::clamp(frame, 0.0, duration);
+  }
+  SVGTrackBudget budget = {};
+  budget.maxSamplesPerTrack = std::max<size_t>(2, _budget.maxSamplesPerTrack);
+  budget.maxTotalSamples = _budget.maxTotalSamples;
+  budget.maxDepth = _budget.maxSubdivisionDepth;
+  budget.alphaTolerance =
+      std::clamp(static_cast<double>(_exportOptions.animation.maxAlphaError), 1e-6, 1.0);
+  // A certificate failure falls back to the sampled tracks, so it must not latch the export budget.
+  std::unordered_map<size_t, std::vector<TextAlphaSegment>> compiled = {};
+  for (const auto& entry : opacitySamples.front()) {
+    auto glyphIter = leafGlyphs.find(entry.first);
+    if (glyphIter == leafGlyphs.end() || glyphIter->second >= glyphCount) {
+      return false;
+    }
+    auto glyph = glyphIter->second;
+    if (compiled.count(glyph) != 0) {
+      continue;
+    }
+    TextAlphaLeafModel model = {};
+    for (const auto& source : sources) {
+      model.sources.push_back(&source);
+    }
+    model.glyph = glyph;
+    bool resolved = false;
+    for (size_t index = 0; index < frames.size(); index++) {
+      auto product = TextAlphaProductValue(model, frames[index]);
+      if (product <= 1e-6) {
+        continue;
+      }
+      auto sample = opacitySamples[index].find(entry.first);
+      if (sample == opacitySamples[index].end()) {
+        continue;
+      }
+      model.baseAlpha = sample->second / product;
+      resolved = true;
+      break;
+    }
+    if (!resolved) {
+      continue;
+    }
+    std::vector<TextAlphaSegment> segments = {};
+    if (!CompileTextAlphaLeaf(model, certificateFrames, &budget, &segments)) {
+      addWarning("text alpha track could not be certified; sampled keys are kept.",
+                 "text-alpha-certificate", SVGDiagnosticAction::Approximated, layer);
+      return false;
+    }
+    bool valid = true;
+    for (size_t index = 0; index < frames.size() && valid; index++) {
+      auto sample = opacitySamples[index].find(entry.first);
+      if (sample == opacitySamples[index].end()) {
+        valid = false;
+        break;
+      }
+      auto expected = model.baseAlpha * TextAlphaProductValue(model, frames[index]);
+      valid = std::fabs(expected - sample->second) <= budget.alphaTolerance;
+    }
+    if (!valid) {
+      return false;
+    }
+    compiled[glyph] = std::move(segments);
+  }
+  if (compiled.empty()) {
+    return false;
+  }
+  for (const auto& entry : opacitySamples.front()) {
+    auto glyphIter = leafGlyphs.find(entry.first);
+    if (glyphIter == leafGlyphs.end()) {
+      continue;
+    }
+    auto segmentIter = compiled.find(glyphIter->second);
+    if (segmentIter == compiled.end()) {
+      continue;
+    }
+    const auto& segments = segmentIter->second;
+    SVGPreparedLeafOpacityTrack track = {};
+    track.durationSeconds = duration / frameRate;
+    for (const auto& segment : segments) {
+      track.keyTimes.push_back(std::clamp(segment.startFrame / duration, 0.0, 1.0));
+      track.values.push_back(segment.startValue);
+    }
+    track.keyTimes.push_back(1.0);
+    track.values.push_back(segments.back().endValue);
+    bool changed = false;
+    for (auto value : track.values) {
+      changed = changed || std::fabs(value - track.values.front()) > budget.alphaTolerance;
+    }
+    if (!changed) {
+      _leafOpacityTracks.erase(entry.first);
+      continue;
+    }
+    _leafOpacityTracks[entry.first] = std::move(track);
+  }
+  return true;
 }
 
 bool SVGWriter::buildTextTracks(const Layer* layer) {
@@ -6343,6 +6622,7 @@ bool SVGWriter::buildTextTracks(const Layer* layer) {
   };
   std::vector<FrameSample> samples = {};
   samples.reserve(frames.size());
+  TextLeafGlyphMap leafGlyphs = {};
   for (auto frame : frames) {
     auto timeUs = static_cast<int64_t>(std::llround(frame / frameRate * 1000000.0));
     auto snapshot = _context->session->PrepareFrame(timeUs);
@@ -6379,6 +6659,7 @@ bool SVGWriter::buildTextTracks(const Layer* layer) {
             SVGPreparedLeafKey key = {op.sourceTag,  op.painterTag,
                                       op.runOrdinal, paintIndex,
                                       glyphIndex,    op.paintSnapshots[paintIndex].role};
+            leafGlyphs[key] = glyphIndex;
             const auto& paintSnapshot = op.paintSnapshots[paintIndex];
             sample.opacity[key] = paintSnapshot.glyphAlpha;
             if (paintSnapshot.shaderIsSolid) {
@@ -6424,6 +6705,55 @@ bool SVGWriter::buildTextTracks(const Layer* layer) {
       }
       _leafOpacityTracks[entry.first] = std::move(track);
     }
+  }
+  // Certificate scope: one top-level Text and only TextModifier alpha channels animating. Static
+  // selector factors can be modelled exactly; transform/paint/shaping channels keep the sampled
+  // path. The sampled frames above act as the verification oracle for the model.
+  const Text* certifiedText = nullptr;
+  bool alphaCertifiable = selectors.empty() && texts.empty() && !modifiers.empty();
+  if (alphaCertifiable) {
+    for (const auto* element : layer->contents) {
+      if (element == nullptr) {
+        alphaCertifiable = false;
+        break;
+      }
+      auto type = element->nodeType();
+      if (type == NodeType::Text) {
+        if (certifiedText != nullptr) {
+          alphaCertifiable = false;
+          break;
+        }
+        certifiedText = static_cast<const Text*>(element);
+      } else if (type == NodeType::Group || type == NodeType::TextBox) {
+        alphaCertifiable = false;
+        break;
+      }
+    }
+    if (certifiedText == nullptr) {
+      alphaCertifiable = false;
+    }
+  }
+  if (alphaCertifiable) {
+    for (const auto* modifier : modifiers) {
+      for (const auto* name : names) {
+        if (std::string(name) != "alpha" && _animWriter.FindBinding(modifier, name) != nullptr) {
+          alphaCertifiable = false;
+          break;
+        }
+      }
+      if (!alphaCertifiable) {
+        break;
+      }
+    }
+  }
+  if (alphaCertifiable) {
+    TextOpacitySamples opacitySamples = {};
+    opacitySamples.reserve(samples.size());
+    for (const auto& sample : samples) {
+      opacitySamples.push_back(sample.opacity);
+    }
+    buildTextAlphaCertificate(layer, certifiedText, modifiers, frames, opacitySamples, leafGlyphs,
+                              duration, frameRate);
   }
   if (hasTransform) {
     for (const auto& entry : samples.front().transform) {

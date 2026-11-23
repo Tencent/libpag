@@ -8821,6 +8821,89 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextModifierAppliesPerGlyphRange) {
   EXPECT_NEAR(pixel[3], 255, 4);
 }
 
+// A TextModifier alpha driven by a static selector is modelled exactly, so the leaf opacity becomes
+// a certified linear track instead of one key per sampled frame.
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimTextModifierAlphaCertifies) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* font = MakeSquareGlyphFont(doc.get());
+  auto* text = MakeSquareGlyphText(doc.get(), font, {20, 40});
+  auto* selector = doc->makeNode<pagx::RangeSelector>();
+  selector->unit = pagx::SelectorUnit::Index;
+  selector->start = 0;
+  selector->end = 1;
+  auto* modifier = doc->makeNode<pagx::TextModifier>("modifier");
+  modifier->selectors = {selector};
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  layer->contents = {text, modifier, MakeSolidFillSVG(doc.get(), 0, 0, 1)};
+  doc->layers.push_back(layer);
+
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "modifier");
+  auto* channel = MakeChannel<float>(doc.get(), object, "alpha");
+  channel->keyframes.push_back({0, 1.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  channel->keyframes.push_back({60, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachTimeline(layer, "anim");
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty());
+  auto pos = svg.find("attributeName=\"opacity\"");
+  ASSERT_NE(pos, std::string::npos) << svg;
+  auto valuesStart = svg.find("values=\"", pos);
+  ASSERT_NE(valuesStart, std::string::npos) << svg;
+  valuesStart += 8;
+  auto valuesEnd = svg.find('"', valuesStart);
+  ASSERT_NE(valuesEnd, std::string::npos) << svg;
+  auto values = svg.substr(valuesStart, valuesEnd - valuesStart);
+  // A certified linear ramp is two values, not one key per frame.
+  ASSERT_NE(values.find(';'), std::string::npos) << values;
+  EXPECT_EQ(values.rfind(';'), values.find(';')) << values;
+  EXPECT_NE(svg.find("keyTimes=\"0;1\""), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("calcMode=\"discrete\""), std::string::npos) << svg;
+}
+
+// An animated selector changes which glyphs a modifier reaches, so the factor is not static and the
+// per-frame sampled path stays in charge.
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimTextSelectorKeepsSampledKeys) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* font = MakeSquareGlyphFont(doc.get());
+  auto* text = MakeSquareGlyphText(doc.get(), font, {20, 40});
+  auto* selector = doc->makeNode<pagx::RangeSelector>("selector");
+  selector->unit = pagx::SelectorUnit::Index;
+  selector->start = 0;
+  selector->end = 1;
+  auto* modifier = doc->makeNode<pagx::TextModifier>("modifier");
+  modifier->alpha = 0.0f;
+  modifier->selectors = {selector};
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  layer->contents = {text, modifier, MakeSolidFillSVG(doc.get(), 0, 0, 1)};
+  doc->layers.push_back(layer);
+
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "selector");
+  auto* channel = MakeChannel<float>(doc.get(), object, "start");
+  channel->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  channel->keyframes.push_back({60, 1.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachTimeline(layer, "anim");
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty());
+  auto pos = svg.find("attributeName=\"opacity\"");
+  ASSERT_NE(pos, std::string::npos) << svg;
+  auto valuesStart = svg.find("values=\"", pos);
+  ASSERT_NE(valuesStart, std::string::npos) << svg;
+  valuesStart += 8;
+  auto valuesEnd = svg.find('"', valuesStart);
+  ASSERT_NE(valuesEnd, std::string::npos) << svg;
+  auto values = svg.substr(valuesStart, valuesEnd - valuesStart);
+  size_t separators = 0;
+  for (char value : values) {
+    if (value == ';') {
+      ++separators;
+    }
+  }
+  EXPECT_GT(separators, 10u) << values;
+}
+
 // ST22: a TextPath over pre-shaped glyph runs is emitted as vector outlines with the final glyph
 // matrices instead of rasterizing the whole layer.
 PAGX_TEST(PAGXSVGTest, SVGExport_TextPathEmitsPlacedGlyphs) {

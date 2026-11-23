@@ -829,7 +829,8 @@ static bool WriteSampledPaintAnimate(XMLBuilder& out, const char* attribute,
   return true;
 }
 
-bool SVGPreparedEmitter::attachLeafAnimations(XMLBuilder& out, const SVGPreparedLeafKey& key) {
+bool SVGPreparedEmitter::attachLeafAnimations(XMLBuilder& out, const SVGPreparedLeafKey& key,
+                                              const char* textContent) {
   const SVGPreparedLeafOpacityTrack* opacityTrack = nullptr;
   if (leafOpacityTracks != nullptr) {
     auto iter = leafOpacityTracks->find(key);
@@ -918,6 +919,9 @@ bool SVGPreparedEmitter::attachLeafAnimations(XMLBuilder& out, const SVGPrepared
       }
       WriteSampledPaintAnimate(out, "stroke-width", values, keyTimes, paintTrack->durationSeconds);
     }
+  }
+  if (textContent != nullptr && textContent[0] != '\0') {
+    out.addTextContent(textContent);
   }
   out.closeElement();
   return true;
@@ -1440,7 +1444,10 @@ bool SVGPreparedEmitter::emitWoff2Glyph(XMLBuilder& out, const tgfx::VectorDrawO
   out.addRequiredAttribute("font-kerning", "none");
   out.addRequiredAttribute("font-variant-ligatures", "none");
   paintAttributes(out, op.paints[paintIndex], value, geometry.svgStroke, alpha);
-  out.closeElementWithText(GlyphCharacter(run.glyphs[runIndex]));
+  auto glyphText = GlyphCharacter(run.glyphs[runIndex]);
+  if (!attachLeafAnimations(out, lastLeafKey, glyphText.c_str())) {
+    out.closeElementWithText(glyphText);
+  }
   return checkOutput(out);
 }
 
@@ -1532,7 +1539,9 @@ bool SVGPreparedEmitter::emitBitmapGlyph(XMLBuilder& out, const tgfx::VectorDraw
       out.addRequiredAttribute("style",
                                std::string("mix-blend-mode:") + BlendString(paint.blendMode));
     }
-    out.closeElementSelfClosing();
+    if (!attachLeafAnimations(out, lastLeafKey)) {
+      out.closeElementSelfClosing();
+    }
     return checkOutput(out);
   }
   auto bounds = imageMatrix.mapRect(tgfx::Rect::MakeWH(
@@ -1594,7 +1603,9 @@ bool SVGPreparedEmitter::emitBitmapGlyph(XMLBuilder& out, const tgfx::VectorDraw
   out.addRequiredAttribute("height", bounds.height());
   out.addRequiredAttribute("mask", "url(#" + id + ")");
   paintAttributes(out, paint, value, false, alpha);
-  out.closeElementSelfClosing();
+  if (!attachLeafAnimations(out, lastLeafKey)) {
+    out.closeElementSelfClosing();
+  }
   return checkOutput(out);
 }
 
