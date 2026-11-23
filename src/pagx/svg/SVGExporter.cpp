@@ -8175,12 +8175,16 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
   std::string result = svg.release();
   if (xmlBudget->failed || sharedBudget->failed() || result.size() > budget.maxOutputBytes) {
     if (options.diagnostics != nullptr) {
+      const auto& failureReason = sharedBudget->failureReason();
+      bool budgetFailure = result.size() > budget.maxOutputBytes || failureReason.empty() ||
+                           failureReason.find("budget") != std::string::npos;
       SVGDiagnostic diagnostic = {};
-      diagnostic.reasonCode = "budget-exceeded";
-      diagnostic.channelOrOutput = "totalOutputBytes";
+      diagnostic.reasonCode = budgetFailure ? "budget-exceeded" : "animation-rejected";
+      diagnostic.channelOrOutput = budgetFailure ? "totalOutputBytes" : "export";
       diagnostic.outputClass = "none";
       diagnostic.stateSource = "template-static";
-      diagnostic.message = "SVG output exceeded maxOutputBytes; nothing is emitted.";
+      diagnostic.message =
+          budgetFailure ? "SVG output exceeded maxOutputBytes; nothing is emitted." : failureReason;
       diagnostic.action = SVGDiagnosticAction::Rejected;
       options.diagnostics->push_back(std::move(diagnostic));
     }

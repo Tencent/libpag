@@ -1022,6 +1022,329 @@ double RepeaterCopyResidualBound(const Repeater* repeater, size_t copyIndex,
   return std::nextafter(error, std::numeric_limits<double>::infinity());
 }
 
+// The copy alpha ramp is startAlpha + (endAlpha - startAlpha) * (copyIndex + offset) / ceil(copies),
+// with an extra (copies - copyIndex) factor on the last copy. Only ceil(copies) and the
+// copyIndex >= copies test are discrete, so the continuous parts can be certified per interval.
+struct CopyAlphaRange {
+  double low = 0;
+  double high = 0;
+};
+
+CopyAlphaRange AddRange(const CopyAlphaRange& a, const CopyAlphaRange& b) {
+  return {a.low + b.low, a.high + b.high};
+}
+
+CopyAlphaRange SubtractRange(const CopyAlphaRange& a, const CopyAlphaRange& b) {
+  return {a.low - b.high, a.high - b.low};
+}
+
+CopyAlphaRange MultiplyRange(const CopyAlphaRange& a, const CopyAlphaRange& b) {
+  std::array<double, 4> products = {a.low * b.low, a.low * b.high, a.high * b.low, a.high * b.high};
+  return {*std::min_element(products.begin(), products.end()),
+          *std::max_element(products.begin(), products.end())};
+}
+
+struct CopyAlphaSources {
+  const Repeater* repeater = nullptr;
+  size_t copyIndex = 0;
+  const Channel* copies = nullptr;
+  const Channel* offset = nullptr;
+  const Channel* startAlpha = nullptr;
+  const Channel* endAlpha = nullptr;
+};
+
+double CopyChannelValue(const Channel* channel, double frame, double fallback) {
+  return channel == nullptr ? fallback : static_cast<double>(EvaluateChannelFloat(channel, frame));
+}
+
+bool CopyChannelRange(const Channel* channel, double fallback, double start, double end,
+                      CopyAlphaRange* range) {
+  if (channel == nullptr) {
+    *range = {fallback, fallback};
+    return true;
+  }
+  std::vector<SVGInterval> ranges = {};
+  if (!SVGTrackCompiler::Range(channel, start, end, &ranges) || ranges.empty()) {
+    return false;
+  }
+  *range = {ranges.front().low, ranges.front().high};
+  return std::isfinite(range->low) && std::isfinite(range->high) && range->low <= range->high;
+}
+
+bool CopyAlphaValue(const CopyAlphaSources& sources, double frame, double* value) {
+  const auto* repeater = sources.repeater;
+  auto copies = CopyChannelValue(sources.copies, frame, repeater->copies);
+  auto offset = CopyChannelValue(sources.offset, frame, repeater->offset);
+  auto startAlpha = CopyChannelValue(sources.startAlpha, frame, repeater->startAlpha);
+  auto endAlpha = CopyChannelValue(sources.endAlpha, frame, repeater->endAlpha);
+  return RepeaterCopyAlphaValue(repeater, sources.copyIndex, copies, offset, startAlpha, endAlpha,
+                                value);
+}
+
+// Returns the certified residual over the open interval: the exact event frames are excluded so a
+// topology change stored at a boundary value is not mistaken for an interior discontinuity.
+double CopyAlphaResidualBound(const CopyAlphaSources& sources, double start, double end,
+                              double startValue, double endValue) {
+  constexpr auto Infinity = std::numeric_limits<double>::infinity();
+  if (!(end > start)) {
+    return 0;
+  }
+  auto openStart = std::nextafter(start, end);
+  auto openEnd = std::nextafter(end, start);
+  if (!(openEnd > openStart)) {
+    return 0;
+  }
+  const auto* repeater = sources.repeater;
+  CopyAlphaRange copies = {};
+  CopyAlphaRange offset = {};
+  CopyAlphaRange startAlpha = {};
+  CopyAlphaRange endAlpha = {};
+  if (!CopyChannelRange(sources.copies, repeater->copies, openStart, openEnd, &copies) ||
+      !CopyChannelRange(sources.offset, repeater->offset, openStart, openEnd, &offset) ||
+      !CopyChannelRange(sources.startAlpha, repeater->startAlpha, openStart, openEnd,
+                        &startAlpha) ||
+      !CopyChannelRange(sources.endAlpha, repeater->endAlpha, openStart, openEnd, &endAlpha)) {
+    return Infinity;
+  }
+  // The interval hull is outward-rounded, so an exact integer keyframe value arrives as
+  // 1.9999999 and would look like a topology change. Shave that rounding margin before deciding;
+  // genuine crossings were already removed as explicit jump brackets.
+  auto margin = 1e-6 * std::max({1.0, std::fabs(copies.low), std::fabs(copies.high)});
+  auto copiesLow = copies.low + margin;
+  auto copiesHigh = copies.high - margin;
+  if (!(copiesHigh >= copiesLow)) {
+    return 0;
+  }
+  if (std::floor(copiesLow) != std::floor(copiesHigh)) {
+    return Infinity;
+  }
+  auto count = std::ceil(copiesLow);
+  if (count <= 0) {
+    return 0;
+  }
+  auto index = static_cast<double>(sources.copyIndex);
+  if (index >= copiesHigh) {
+    return 0;
+  }
+  if (index >= copiesLow) {
+    return Infinity;
+  }
+  auto progress = AddRange(offset, {index, index});
+  CopyAlphaRange ratio = {progress.low / count, progress.high / count};
+  auto delta = SubtractRange(endAlpha, startAlpha);
+  auto alpha = AddRange(startAlpha, MultiplyRange(delta, ratio));
+  if (index + 1 == count) {
+    alpha = MultiplyRange(alpha, {copiesLow - index, copiesHigh - index});
+  }
+  if (!std::isfinite(alpha.low) || !std::isfinite(alpha.high)) {
+    return Infinity;
+  }
+  auto chordLow = std::min(startValue, endValue);
+  auto chordHigh = std::max(startValue, endValue);
+  auto bound = std::max({0.0, alpha.low - chordHigh, chordLow - alpha.high});
+  auto magnitude = std::max(
+      {std::fabs(chordLow), std::fabs(chordHigh), std::fabs(alpha.low), std::fabs(alpha.high)});
+  bound += 8 * std::numeric_limits<float>::epsilon() * magnitude;
+  return std::nextafter(bound, Infinity);
+}
+
+struct CopyAlphaSegment {
+  double startFrame = 0;
+  double endFrame = 0;
+  double startValue = 0;
+  double endValue = 0;
+  bool hold = false;
+};
+
+bool CompileCopyAlphaInterval(const CopyAlphaSources& sources, double start, double end,
+                              size_t depth, SVGTrackBudget* budget,
+                              std::vector<CopyAlphaSegment>* segments) {
+  CopyAlphaSegment segment = {};
+  segment.startFrame = start;
+  segment.endFrame = end;
+  // Float channel values keep their last ULP across a wider span than nextafter, so the endpoint
+  // probes must sit past the float-resolution edge to see the same topology as the interval hull.
+  constexpr double EndpointMargin = 1e-4;
+  double startProbe = start;
+  double endProbe = end;
+  if (end - start > EndpointMargin * 3) {
+    startProbe += EndpointMargin;
+    endProbe -= EndpointMargin;
+  } else {
+    startProbe = endProbe = start + (end - start) / 2;
+  }
+  if (!CopyAlphaValue(sources, startProbe, &segment.startValue) ||
+      !CopyAlphaValue(sources, endProbe, &segment.endValue) || !std::isfinite(segment.startValue) ||
+      !std::isfinite(segment.endValue)) {
+    budget->reject("repeater copy alpha must stay finite");
+    return false;
+  }
+  auto bound = CopyAlphaResidualBound(sources, start, end, segment.startValue, segment.endValue);
+  if (bound <= budget->alphaTolerance) {
+    size_t existing = segments->empty() ? 0 : segments->size() + 1;
+    if (!budget->reserve(segments->empty() ? 2 : 1, existing)) {
+      return false;
+    }
+    segments->push_back(segment);
+    return true;
+  }
+  double middle = start + (end - start) / 2;
+  if (depth >= budget->maxDepth || middle <= start || middle >= end) {
+    budget->reject("repeater copy alpha certificate exceeded its subdivision budget");
+    return false;
+  }
+  return CompileCopyAlphaInterval(sources, start, middle, depth + 1, budget, segments) &&
+         CompileCopyAlphaInterval(sources, middle, end, depth + 1, budget, segments);
+}
+
+// Every integer value of copies can change ceil(copies) or the copyIndex >= copies test. Split the
+// span there so each certified interval has one fixed topology; the crossing bracket itself is left
+// uncertified and becomes a hold, which keeps the event timing within a microsecond.
+bool CollectCopyAlphaBoundaries(const RepeaterCopyTracks& tracks, double duration,
+                                std::vector<double>* boundaries) {
+  boundaries->clear();
+  boundaries->push_back(0);
+  boundaries->push_back(duration);
+  const Channel* channels[] = {tracks.copies, tracks.offset, tracks.startAlpha, tracks.endAlpha};
+  for (const auto* channel : channels) {
+    if (channel == nullptr) {
+      continue;
+    }
+    std::vector<double> frames = {};
+    if (SVGTrackCompiler::CollectFrames(channel, duration, &frames)) {
+      boundaries->insert(boundaries->end(), frames.begin(), frames.end());
+    }
+  }
+  std::sort(boundaries->begin(), boundaries->end());
+  boundaries->erase(std::unique(boundaries->begin(), boundaries->end()), boundaries->end());
+  for (auto& boundary : *boundaries) {
+    boundary = std::clamp(boundary, 0.0, duration);
+  }
+  return true;
+}
+
+bool CollectCopyAlphaJumps(const Channel* copies, double duration,
+                           std::vector<std::pair<double, double>>* jumps) {
+  if (copies == nullptr) {
+    return true;
+  }
+  std::vector<double> frames = {0, duration};
+  if (!SVGTrackCompiler::CollectFrames(copies, duration, &frames)) {
+    return true;
+  }
+  std::sort(frames.begin(), frames.end());
+  frames.erase(std::unique(frames.begin(), frames.end()), frames.end());
+  constexpr int ScanSteps = 32;
+  for (size_t i = 0; i + 1 < frames.size(); ++i) {
+    auto left = frames[i];
+    auto right = frames[i + 1];
+    auto previousValue = static_cast<double>(EvaluateChannelFloat(copies, left));
+    for (int step = 1; step <= ScanSteps; ++step) {
+      auto current = left + (right - left) * step / ScanSteps;
+      auto currentValue = static_cast<double>(EvaluateChannelFloat(copies, current));
+      if (std::floor(previousValue) == std::floor(currentValue)) {
+        previousValue = currentValue;
+        continue;
+      }
+      auto low = left + (right - left) * (step - 1) / ScanSteps;
+      auto high = current;
+      auto lowValue = previousValue;
+      // Channel values are floats, so the crossing cannot be isolated below float resolution.
+      // A 1e-3 frame bracket (a few microseconds) is well inside the runtime's microsecond clock.
+      for (int iteration = 0; iteration < 48 && high - low > 1e-3; ++iteration) {
+        auto middle = low + (high - low) / 2;
+        auto middleValue = static_cast<double>(EvaluateChannelFloat(copies, middle));
+        if (std::floor(middleValue) == std::floor(lowValue)) {
+          low = middle;
+          lowValue = middleValue;
+        } else {
+          high = middle;
+        }
+      }
+      low = std::max(left, low - 1e-4);
+      high = std::min(right, high + 1e-4);
+      jumps->push_back({low, high});
+      previousValue = currentValue;
+    }
+  }
+  std::sort(jumps->begin(), jumps->end());
+  return true;
+}
+
+bool CompileCopyAlphaSegments(const CopyAlphaSources& sources, const RepeaterCopyTracks& tracks,
+                              double duration, SVGTrackBudget* budget,
+                              std::vector<CopyAlphaSegment>* segments) {
+  std::vector<double> boundaries = {};
+  if (!CollectCopyAlphaBoundaries(tracks, duration, &boundaries)) {
+    return false;
+  }
+  std::vector<std::pair<double, double>> jumps = {};
+  if (!CollectCopyAlphaJumps(tracks.copies, duration, &jumps)) {
+    budget->reject("repeater copy alpha has an unisolatable copies event");
+    return false;
+  }
+  size_t jumpIndex = 0;
+  for (size_t i = 0; i + 1 < boundaries.size(); ++i) {
+    auto cursor = boundaries[i];
+    auto end = boundaries[i + 1];
+    while (jumpIndex < jumps.size() && jumps[jumpIndex].second <= cursor) {
+      ++jumpIndex;
+    }
+    while (jumpIndex < jumps.size() && jumps[jumpIndex].first < end) {
+      auto low = std::max(cursor, jumps[jumpIndex].first);
+      auto high = std::min(end, jumps[jumpIndex].second);
+      if (low > cursor && !CompileCopyAlphaInterval(sources, cursor, low, 0, budget, segments)) {
+        return false;
+      }
+      double leftValue = 0;
+      double rightValue = 0;
+      if (!CopyAlphaValue(sources, low, &leftValue) || !std::isfinite(leftValue) ||
+          !CopyAlphaValue(sources, std::nextafter(high, end), &rightValue) ||
+          !std::isfinite(rightValue)) {
+        budget->reject("repeater copy alpha must stay finite");
+        return false;
+      }
+      // An integer copies crossing only changes the value for some copies; when both sides agree,
+      // the certified intervals join without an event and the compact form can carry the track.
+      if (std::fabs(leftValue - rightValue) > budget->alphaTolerance) {
+        CopyAlphaSegment hold = {};
+        hold.startFrame = low;
+        hold.endFrame = std::max(low, high);
+        hold.startValue = leftValue;
+        hold.endValue = leftValue;
+        hold.hold = true;
+        segments->push_back(hold);
+      }
+      cursor = std::max(cursor, high);
+      ++jumpIndex;
+    }
+    if (end > cursor && !CompileCopyAlphaInterval(sources, cursor, end, 0, budget, segments)) {
+      return false;
+    }
+  }
+  if (segments->empty()) {
+    return false;
+  }
+  // copies often sits on an exact integer at t=0, where the runtime still uses the left-hand
+  // topology (for example the last copy's zero tail). The certified segment starts at the right
+  // limit, so hold the exact start value for the first clock tick before the ramp begins.
+  double initialValue = 0;
+  constexpr double InitialHoldFrames = 1e-3;
+  if (segments->front().startFrame == 0 && segments->front().endFrame > InitialHoldFrames * 2 &&
+      CopyAlphaValue(sources, 0, &initialValue) && std::isfinite(initialValue) &&
+      std::fabs(segments->front().startValue - initialValue) > budget->alphaTolerance) {
+    CopyAlphaSegment hold = {};
+    hold.startFrame = 0;
+    hold.endFrame = InitialHoldFrames;
+    hold.startValue = initialValue;
+    hold.endValue = initialValue;
+    hold.hold = true;
+    segments->front().startFrame = InitialHoldFrames;
+    segments->insert(segments->begin(), hold);
+  }
+  return true;
+}
+
 // Appends the animation boundaries plus every keyframe inside the span. Keyframes outside
 // [0, duration] are left to Channel::evaluateAt at the boundary frames so a segment that straddles
 // the start still reports its interpolated value there.
@@ -2264,64 +2587,66 @@ bool SVGAnimationWriter::WriteRepeaterCopyOpacityAnimates(XMLBuilder& out, const
     return false;
   }
   auto span = static_cast<double>(binding->animation->duration);
-  size_t cap = std::max<size_t>(2, MaxSamplesForTrack());
-  size_t frameCount = static_cast<size_t>(span) + 1;
-  if (frameCount > cap) {
-    _budget.reject("repeater copy opacity exceeds the per-track sample budget");
-    return false;
-  }
-  std::vector<double> frames = {};
-  for (size_t frame = 0; frame < frameCount; ++frame) {
-    frames.push_back(static_cast<double>(frame));
-  }
-  if (frames.empty() || frames.back() != span) {
-    frames.push_back(span);
-  }
   SmilTiming timing = {};
   if (!ResolveTiming(*binding, &timing)) {
     return false;
   }
-  std::vector<float> factors = {};
-  std::vector<double> keyTimes = {};
-  factors.reserve(frames.size());
-  keyTimes.reserve(frames.size());
-  for (auto frame : frames) {
-    double copies = tracks.copies != nullptr ? EvaluateChannelFloat(tracks.copies, frame)
-                                             : static_cast<double>(repeater->copies);
-    double offset = tracks.offset != nullptr ? EvaluateChannelFloat(tracks.offset, frame)
-                                             : static_cast<double>(repeater->offset);
-    double startAlpha = tracks.startAlpha != nullptr
-                            ? EvaluateChannelFloat(tracks.startAlpha, frame)
-                            : static_cast<double>(repeater->startAlpha);
-    double endAlpha = tracks.endAlpha != nullptr ? EvaluateChannelFloat(tracks.endAlpha, frame)
-                                                 : static_cast<double>(repeater->endAlpha);
-    double factor = 0.0;
-    if (!RepeaterCopyAlphaValue(repeater, copyIndex, copies, offset, startAlpha, endAlpha,
-                                &factor)) {
-      _budget.reject("repeater copy alpha must stay finite and non-negative");
-      return false;
+  CopyAlphaSources sources = {};
+  sources.repeater = repeater;
+  sources.copyIndex = copyIndex;
+  sources.copies = tracks.copies;
+  sources.offset = tracks.offset;
+  sources.startAlpha = tracks.startAlpha;
+  sources.endAlpha = tracks.endAlpha;
+  std::vector<CopyAlphaSegment> segments = {};
+  if (!CompileCopyAlphaSegments(sources, tracks, span, &_budget, &segments)) {
+    return false;
+  }
+  bool hasDiscontinuity = false;
+  for (size_t i = 0; i < segments.size(); i++) {
+    if (segments[i].hold) {
+      hasDiscontinuity = true;
+      continue;
     }
-    factors.push_back(static_cast<float>(factor));
-    keyTimes.push_back(std::clamp(frame / span, 0.0, 1.0));
+    if (i > 0 && !segments[i - 1].hold &&
+        std::fabs(segments[i - 1].endValue - segments[i].startValue) > _budget.alphaTolerance) {
+      hasDiscontinuity = true;
+    }
   }
   auto emit = [&](const char* attribute, float base) {
-    if (!_budget.reserve(frames.size(), 0)) {
+    if (!_budget.reserve(segments.size() + 1, 0)) {
       return false;
     }
     SmilSequence sequence = {};
-    sequence.discrete = true;
-    sequence.keyTimes = keyTimes;
-    sequence.values.reserve(factors.size());
-    for (float factor : factors) {
-      sequence.values.push_back(FormatNumber(static_cast<double>(base) * factor));
+    sequence.initialValue = FormatNumber(static_cast<double>(base) * segments.front().startValue);
+    sequence.gates.reserve(segments.size());
+    for (const auto& segment : segments) {
+      SmilGate gate = {};
+      gate.start = segment.startFrame / span;
+      gate.end = segment.endFrame / span;
+      gate.startValue = FormatNumber(static_cast<double>(base) * segment.startValue);
+      gate.endValue = FormatNumber(static_cast<double>(base) * segment.endValue);
+      gate.kind = segment.hold ? SVGCompiledSegmentKind::Hold : SVGCompiledSegmentKind::Linear;
+      sequence.gates.push_back(std::move(gate));
     }
     SmilTiming localTiming = timing;
     if (localTiming.mirror) {
       ApplyPingPong(&sequence);
       localTiming.durationSeconds *= 2.0;
     }
-    return WriteAnimateElement(out, &_budget, attribute, nullptr, false, sequence, localTiming,
-                               nullptr, nullptr);
+    if (!hasDiscontinuity) {
+      return WriteAnimateElement(out, &_budget, attribute, nullptr, false, sequence, localTiming,
+                                 nullptr, nullptr);
+    }
+    // A value jump has no single keyTime pair, so the gated form emits one element per interval and
+    // the jump lands exactly on the boundary instead of ramping across the whole segment.
+    sequence.clockId = ClockIdentity({}, &_budget);
+    if (!WriteGatedSequence(out, attribute, nullptr, false, sequence, localTiming, nullptr,
+                            nullptr)) {
+      _budget.reject("repeater copy alpha track lacks its certified clock phase boundary");
+      return false;
+    }
+    return true;
   };
   bool wrote = false;
   if (hasFill) {

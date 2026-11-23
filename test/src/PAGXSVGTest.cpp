@@ -6276,31 +6276,91 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimRepeaterCopiesStructure) {
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
   ASSERT_FALSE(svg.empty());
-  std::vector<std::string> tracks = {};
+  // Each copy is its own rect with certified opacity gates; count them in document order.
+  std::vector<std::string> copies = {};
   size_t pos = 0;
-  while ((pos = svg.find("attributeName=\"fill-opacity\"", pos)) != std::string::npos) {
-    auto valuesStart = svg.find("values=\"", pos);
-    ASSERT_NE(valuesStart, std::string::npos) << svg;
-    valuesStart += 8;
-    auto valuesEnd = svg.find('"', valuesStart);
-    ASSERT_NE(valuesEnd, std::string::npos) << svg;
-    tracks.push_back(svg.substr(valuesStart, valuesEnd - valuesStart));
-    pos = valuesEnd;
+  while ((pos = svg.find("<rect", pos)) != std::string::npos) {
+    auto end = svg.find("</rect>", pos);
+    ASSERT_NE(end, std::string::npos) << svg;
+    copies.push_back(svg.substr(pos, end - pos));
+    pos = end;
   }
-  ASSERT_EQ(tracks.size(), 4u) << svg;
-  EXPECT_EQ(tracks[0].rfind("1", 0), 0u) << tracks[0];
-  EXPECT_EQ(tracks[1].rfind("0.6", 0), 0u) << tracks[1];
-  EXPECT_EQ(tracks[2].rfind("0", 0), 0u) << tracks[2];
-  EXPECT_EQ(tracks[3].rfind("0", 0), 0u) << tracks[3];
-  // The fourth copy appears only once `copies` crosses three.
-  auto lastStart = tracks[3].find(';');
-  ASSERT_NE(lastStart, std::string::npos) << tracks[3];
-  EXPECT_NE(tracks[3].substr(lastStart + 1), std::string("0")) << tracks[3];
-  EXPECT_NE(svg.find("calcMode=\"discrete\""), std::string::npos) << svg;
+  ASSERT_EQ(copies.size(), 4u) << svg;
+  // The original copy keeps the authored start alpha.
+  EXPECT_NE(copies[0].find("values=\"1;1;1\""), std::string::npos) << copies[0];
+  // The second copy starts at the authored ramp value for two copies and steps when the count
+  // crosses three.
+  EXPECT_NE(copies[1].find("to=\"0.60000000149"), std::string::npos) << copies[1];
+  EXPECT_NE(copies[1].find("values=\"0.73333333"), std::string::npos) << copies[1];
+  // The third copy is only the fractional last copy until the count grows.
+  EXPECT_NE(copies[2].find("values=\"0.60000000149"), std::string::npos) << copies[2];
+  // The fourth copy stays transparent until copies crosses three at half the duration, then ramps
+  // in as the new last copy.
+  EXPECT_NE(copies[3].find("values=\"0;0;0.39998"), std::string::npos) << copies[3];
+  EXPECT_NE(copies[3].find("0.499983"), std::string::npos) << copies[3];
+  // Certified intervals use linear gates, not a per-frame discrete sampling.
+  EXPECT_EQ(svg.find("calcMode=\"discrete\""), std::string::npos) << svg;
 }
 
-// T10: per-copy opacity tracks own fill-opacity, so a painter that animates the same attribute is
-// rejected instead of emitting two competing animations.
+// A curved copies channel makes the last copy's alpha nonlinear, so the certificate must
+// subdivide into several linear gates instead of sampling every frame.
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimRepeaterCopyAlphaCertifiesCurvedCopies) {
+  auto doc = pagx::PAGXDocument::Make(300, 100);
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  auto* rect = doc->makeNode<pagx::Rectangle>("rect");
+  rect->position = {30, 50};
+  rect->size = {20, 20};
+  rect->updateSize(nullptr);
+  auto* repeater = doc->makeNode<pagx::Repeater>("rep");
+  repeater->copies = 2;
+  repeater->position = {50, 0};
+  repeater->startAlpha = 1.0f;
+  repeater->endAlpha = 0.0f;
+  repeater->order = pagx::RepeaterOrder::AboveOriginal;
+  auto* fill = doc->makeNode<pagx::Fill>("fill");
+  auto* solid = doc->makeNode<pagx::SolidColor>("color");
+  solid->color = {0.2f, 0.4f, 1.0f, 1.0f};
+  fill->color = solid;
+  layer->contents = {rect, repeater, fill};
+  doc->layers.push_back(layer);
+
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "rep");
+  auto* channel = MakeChannel<float>(doc.get(), object, "copies");
+  channel->keyframes.push_back(
+      {0, 2.0f, pagx::KeyframeInterpolationType::Bezier, {0.42f, 0.0f}, {}});
+  channel->keyframes.push_back(
+      {60, 4.0f, pagx::KeyframeInterpolationType::Bezier, {}, {0.58f, 1.0f}});
+  AttachTimeline(layer, "anim");
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty());
+  std::vector<std::string> copies = {};
+  size_t pos = 0;
+  while ((pos = svg.find("<rect", pos)) != std::string::npos) {
+    auto end = svg.find("</rect>", pos);
+    ASSERT_NE(end, std::string::npos) << svg;
+    copies.push_back(svg.substr(pos, end - pos));
+    pos = end;
+  }
+  ASSERT_EQ(copies.size(), 4u) << svg;
+  const auto& lastCopy = copies[3];
+  auto valuesPos = lastCopy.find("values=\"");
+  ASSERT_NE(valuesPos, std::string::npos) << lastCopy;
+  valuesPos += 8;
+  auto valuesEnd = lastCopy.find('"', valuesPos);
+  ASSERT_NE(valuesEnd, std::string::npos) << lastCopy;
+  size_t intervalCount = 0;
+  for (auto index = valuesPos; index < valuesEnd; index++) {
+    if (lastCopy[index] == ';') {
+      ++intervalCount;
+    }
+  }
+  // A curved copies channel needs more than one certified linear interval.
+  EXPECT_GT(intervalCount, 1u) << lastCopy;
+  EXPECT_EQ(svg.find("calcMode=\"discrete\""), std::string::npos) << svg;
+}
+
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimRepeaterCopiesWithPainterAnimationRejected) {
   auto doc = pagx::PAGXDocument::Make(300, 100);
   auto* layer = doc->makeNode<pagx::Layer>("layer");
