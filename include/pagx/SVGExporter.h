@@ -315,8 +315,9 @@ struct SVGExportOptions {
   /**
    * Whether to export PAGX animations as SVG SMIL elements. A document without animations produces
    * byte-identical output either way, because the exporter only changes structure for elements that
-   * actually carry an exportable channel. Channels without a native SMIL equivalent (text content,
-   * blend modes, path data) are reported through the warnings sink and dropped.
+   * actually carry an exportable channel. A channel that cannot be represented is reported through
+   * the diagnostics sink and rejected under SVGAnimationPolicy::Strict, or frozen under
+   * SVGAnimationPolicy::BestEffort.
    *
    * The export is template-static: it reads the document's authored state and serializes tracks, but
    * never advances a timeline, evaluates a StateMachine, or applies a default DataBind. State that

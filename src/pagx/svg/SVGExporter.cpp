@@ -6748,16 +6748,21 @@ bool SVGWriter::buildVariantTracks(const Layer* layer, TextVariant* variant,
     if (segment.variant != variantIndex) {
       continue;
     }
-    size_t first = static_cast<size_t>(std::ceil(segment.start * duration));
-    size_t last = static_cast<size_t>(std::floor(segment.end * duration));
-    for (size_t frame = first; frame <= last; ++frame) {
+    const auto first = std::llround(segment.start * duration);
+    const auto last = std::llround(segment.end * duration);
+    for (auto frame = first; frame <= last; ++frame) {
       frames.push_back(static_cast<double>(frame));
     }
   }
   std::sort(frames.begin(), frames.end());
   frames.erase(std::unique(frames.begin(), frames.end()), frames.end());
   if (frames.empty()) {
-    return false;
+    // A discrete state that only exists between two whole frames still needs its visibility gate,
+    // but it carries no continuous track; the captured variant frame is emitted as is.
+    variant->opacity.clear();
+    variant->transform.clear();
+    variant->paint.clear();
+    return true;
   }
   size_t maxSamples = std::max<size_t>(2, _budget.maxSamplesPerTrack);
   if (frames.size() > maxSamples) {
@@ -7228,11 +7233,19 @@ bool SVGWriter::writePreparedSnapshot(SVGBuilder& out, const Layer* layer, float
     return false;
   }
   // A pattern whose runtime image never materialized cannot be emitted from the prepared paint.
-  // Bail out before writing anything so the caller can fall back to authored template bytes.
+  // Only paints of the requested placement matter: a missing foreground pattern must not force the
+  // background pass to fall back, and vice versa. Bail out before writing anything so the caller can
+  // fall back to authored template bytes for that placement.
+  const auto target = placement == LayerPlacement::Foreground ? tgfx::LayerPlacement::Foreground
+                                                              : tgfx::LayerPlacement::Background;
   for (const auto& op : snapshot->draws) {
-    for (const auto& paintSnapshot : op.paintSnapshots) {
+    for (size_t index = 0; index < op.paintSnapshots.size(); index++) {
+      const auto& paintSnapshot = op.paintSnapshots[index];
       if (paintSnapshot.shaderIsSolid ||
           paintSnapshot.colorSource.kind != tgfx::VectorColorSnapshot::Kind::ImagePattern) {
+        continue;
+      }
+      if (index < op.paints.size() && op.paints[index].placement != target) {
         continue;
       }
       const auto& image = paintSnapshot.colorSource.image;
@@ -7258,21 +7271,21 @@ bool SVGWriter::writePreparedSnapshot(SVGBuilder& out, const Layer* layer, float
     }
   }
   emitter.setPrimitiveExclusions(&_primitiveExclusions);
-  bool emitted = false;
   for (const auto& op : snapshot->draws) {
     if (op.paintSnapshots.empty()) {
       continue;
     }
     auto result = emitter.EmitDraw(out, op, alpha, placement);
+    // ValidEmpty means every paint of this draw had no visible coverage. The renderer contributes
+    // nothing there, so the layer stays on the prepared chain instead of falling back to authored
+    // emission or rejecting the export; only Failed propagates.
     if (result == SVGPreparedEmitResult::Failed) {
       return false;
     }
-    emitted = emitted || result == SVGPreparedEmitResult::Output;
   }
   if (emitter.failed()) {
     return false;
   }
-  // Output and ValidEmpty are both successful; only Failed propagates to the caller.
   return true;
 }
 

@@ -4855,6 +4855,60 @@ PAGX_TEST(PAGXSVGTest, SVGExport_StaticLayerStaysPreparedBesideAnimatedLayer) {
   }
 }
 
+// A prepared layer whose paints all have empty coverage is a successful no-contribution: it must
+// not fall back to authored emission, reject the export, or emit a placeholder element.
+PAGX_TEST(PAGXSVGTest, SVGExport_EmptyCoverageStaysValidEmpty) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+
+  auto* zeroLayer = doc->makeNode<pagx::Layer>("zero");
+  auto* zeroRect = doc->makeNode<pagx::Rectangle>("zeroRect");
+  zeroRect->position = {50, 50};
+  zeroRect->size = {0, 0};
+  auto* zeroFill = doc->makeNode<pagx::Fill>("zeroFill");
+  auto* zeroSolid = doc->makeNode<pagx::SolidColor>();
+  zeroSolid->color = {1, 0, 0, 1};
+  zeroFill->color = zeroSolid;
+  zeroLayer->contents = {zeroRect, zeroFill};
+  doc->layers.push_back(zeroLayer);
+
+  auto* trimLayer = doc->makeNode<pagx::Layer>("trim");
+  auto* trimRect = doc->makeNode<pagx::Rectangle>("trimRect");
+  trimRect->position = {50, 50};
+  trimRect->size = {60, 60};
+  auto* trim = doc->makeNode<pagx::TrimPath>("trimPath");
+  trim->start = 0.5f;
+  trim->end = 0.5f;
+  auto* trimFill = doc->makeNode<pagx::Fill>("trimFill");
+  auto* trimSolid = doc->makeNode<pagx::SolidColor>();
+  trimSolid->color = {0, 1, 0, 1};
+  trimFill->color = trimSolid;
+  trimLayer->contents = {trimRect, trim, trimFill};
+  doc->layers.push_back(trimLayer);
+
+  auto* visibleLayer = doc->makeNode<pagx::Layer>("visible");
+  auto* visibleRect = doc->makeNode<pagx::Rectangle>("visibleRect");
+  visibleRect->position = {50, 50};
+  visibleRect->size = {40, 40};
+  auto* visibleFill = doc->makeNode<pagx::Fill>("visibleFill");
+  auto* visibleSolid = doc->makeNode<pagx::SolidColor>();
+  visibleSolid->color = {0, 0, 1, 1};
+  visibleFill->color = visibleSolid;
+  visibleLayer->contents = {visibleRect, visibleFill};
+  doc->layers.push_back(visibleLayer);
+
+  std::vector<std::string> warnings = {};
+  auto svg = pagx::SVGExporter::ToSVG(*doc, {}, &warnings);
+  EXPECT_FALSE(svg.empty());
+  EXPECT_NE(svg.find("fill=\"#0000FF\""), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("fill=\"#FF0000\""), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("fill=\"#00FF00\""), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("width=\"0\""), std::string::npos) << svg;
+  for (const auto& warning : warnings) {
+    EXPECT_EQ(warning.find("prepared-draw-fallback"), std::string::npos) << warning;
+    EXPECT_EQ(warning.find("rejected"), std::string::npos) << warning;
+  }
+}
+
 // showBehindLayer=false removes the shadow inside the layer contour with an explicit
 // feComposite "out" step instead of silently drawing the shadow below the layer.
 PAGX_TEST(PAGXSVGTest, SVGExport_DropShadowStyleOutsideContour) {
