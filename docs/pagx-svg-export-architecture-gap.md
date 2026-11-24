@@ -1,0 +1,120 @@
+# PAGX → SVG 架构收敛清单
+
+对照[目标架构](pagx-svg-export-architecture.md)与当前实现，只记录「目标已定义、实现未满足」的差距、关闭判据与迁移批次。功能层面的缺口仍以[开发方案](pagx-svg-export-development-plan.md)为准。
+
+## 判定口径
+
+一条差距关闭需同时满足三条，缺一不计：
+
+1. 并行的两套实现只保留目标那一套，不是新增一条更快的旁路。
+2. 失败语义按架构 §9 传播：prepare / 编译 / 编码失败不回退到另一套解释器。
+3. 行为由测试固定，并标注开发方案的验收编号（ST / A / C / F）。
+
+## 差距项
+
+| ID | 架构条款 | 现状 | 关闭判据 |
+|---|---|---|---|
+| G1 | §5、§10 单一源准备路径 | prepared 只覆盖「无内容动画 + 白名单元素」的静态场景，其余仍由作者节点遍历器输出 | `processVectorScope` / `writeElements` 删除；未命中 prepared 的内容按 policy 拒绝 |
+| G2 | §9 失败不回旧路径 | `PreparedWriteResult::Unavailable` 记 `Dropped` 警告后继续 authored 输出 | 改为 Rejected，`ToSVG` 返回空 |
+| G3 | §3.2 RenderId 维度 | 叶子键缺几何副本、copy lineage、draw 序号 | 键覆盖 §3.2 全部维度，多字形 per-glyph 动画能建立轨道 |
+| G4 | §7.1 证书归 Compiler | 副本 alpha 证书在 Writer，文字三证在 Writer 层编排对象 | 证书与区间证明统一由 `SVGTrackCompiler` 持有 |
+| G5 | §8 BakeConsumption | 只有整文档 backdrop bake，无局部 patch 消费范围 | 有消费范围 / 闭合 scope / replacement coverage / sampling halo 的记录与校验 |
+| G6 | §11 验收矩阵 | 方案 110 个验收编号，`test/` 引用 42 个 | 每个编号至少一个用例，或在方案中显式改判为不适用 |
+
+### G1 双解释器仍在
+
+`canEmitPreparedContents`（`src/pagx/svg/SVGExporter.cpp:6091`）在以下任一条件成立时关闭 prepared：
+
+- layer 有 composition；
+- `HasContentAnimation` 为真（任意内容节点带动画）；
+- 内容不是 `CanEmitPreparedPathElements` 白名单（`SVGExporter.cpp:6034`：Rectangle / Ellipse / Polystar / TrimPath / RoundCorner / MergePath / Repeater / Path / Group / Fill / Stroke）；
+- 没有顶层 prepared geometry（`HasTopLevelPreparedGeometry`，`SVGExporter.cpp:6073`）。
+
+不满足时走 `writeLayerContents` → `writeElements`（`SVGExporter.cpp:5980`）→ `processVectorScope`（`SVGExporter.cpp:5742`），由作者节点自行解释 painter 作用域、modifier 顺序与文字布局。结果是静态 Text、任意内容动画、效果与填充链、ImagePattern 都落在第二套解释器里；已有动画几何用例断言的 `d` 轨道来自这条路径，而不是 prepared 快照（`test/src/PAGXSVGTest.cpp:5836`）。
+
+关闭动作：
+
+1. 把 Text 与内容动画纳入 prepared 白名单，`writePreparedContents` 成为默认路径。
+2. 删除 `processVectorScope`、`writeElements`、`writeLayerContents` 及其调用点（`SVGExporter.cpp:9019`、`:9088`）。
+3. 失败改按 G2 处理，不保留「作者向量兜底」。
+
+### G2 prepared 失败静默回退
+
+`writeLayerBody` 在 `Unavailable` 时写入 `prepared-draw-fallback`（`SVGDiagnosticAction::Dropped`，`SVGExporter.cpp:9015`）并继续导出，与 §9「prepare 失败向上传播，不回旧路径假成功」相反。
+
+关闭动作：
+
+- `Unavailable` 与 `Failed` 合并为 Rejected；`BestEffort` 允许的损失只有「冻结为静态」，不允许换解释器。
+- 诊断码保留 `prepared-draw-failed`，不再产出 `prepared-draw-fallback`。
+
+### G3 RenderId 不完整
+
+`SVGPreparedLeafKey`（`src/pagx/svg/SVGPreparedEmitter.h:58`）当前为 sourceTag / painterTag / runOrdinal / paintOrdinal / glyphOrdinal / role。
+
+缺：
+
+- `geometryOrdinal`：同一 source 的多个 geometry（Merge、Text→Shape、副本展开）会撞键；
+- copy lineage：Repeater 副本与合并来源无法区分；
+- draw 序号：同一 run 的多个 draw 分支无法区分。
+
+已观察到的后果：多字形文本叠加 per-glyph 样式差异时，tgfx 按样式拆分的 run 数量随帧变化，`runOrdinal` 失配导致采样轨道建不起来，整层被拒绝（`SVGExporter.cpp:7589` 的 `layerSnapshot == nullptr`、`:7748` 的 `!present` 路径）。
+
+关闭动作：
+
+1. 键补齐 `geometryOrdinal`、`copyProvenance` 摘要、`drawOrdinal`。
+2. 轨道装配改为「按稳定身份聚合」，不再按单帧的 run 划分做全等匹配。
+3. 用例：多字形 + 滑动 selector + per-glyph alpha，断言轨道存在且段数远小于帧数。
+
+### G4 证书不在 Compiler
+
+现状分布：
+
+- `SVGAnimationWriter::WriteRepeaterCopyOpacityAnimates`（`src/pagx/svg/SVGAnimationWriter.cpp:2553`）自行构造区间证书；
+- `SVGWriter::buildTextAlphaCertificate`（`SVGExporter.cpp:7072`）与 `buildTextTransformCertificate`（`:7227`）在编排对象里完成因子模型、区间细分和矩阵分解；
+- `SVGTrackCompiler` + `SVGNumericTrackEvaluator` 只承担几何/矩阵数值轨道。
+
+与 §7.1「Compiler 持有完整表达式、初值、事件、精确插值与连续误差界；Writer 只序列化已编译轨道」不符：现在 Writer 与编排对象各自决定运行语义，证书无法统一复用到 authored 路径。
+
+关闭动作：
+
+1. 抽出 `SVGNumericTrackEvaluator` 的文字/副本实现，含 `evaluate(frame)` 与 `residualBound(start, end)`。
+2. Writer 只接收 `SVGCompiledTrack` / `SVGCompiledNumericTrack`，不再计算残差与细分。
+3. 关闭后 `SVGExporter.cpp` 内的 `CompileText*` 一族函数删除。
+
+### G5 局部 bake 缺失
+
+`bakeBackdropDocument`（`SVGExporter.cpp:9368`）只在 backdrop 依赖样式时整文档烘焙（`writeDocumentBackdropBake`，`SVGExporter.cpp:5535`），没有 §8 要求的局部 patch 记录：消费 draw 范围、闭合作用域、replacement coverage、sampling halo。
+
+关闭动作：
+
+- 增加 `BakeConsumption` 记录（可为内部结构，不必新增公开类）：consumed draws、closed scope、replacement coverage、halo、coordinate space；
+- 未闭合的 groupOpacity / filter / mask 扩大到闭合祖先，不切 prefix；
+- 用例：局部 filter 的 patch 覆盖范围与 halo 分离，祖先 foreground 不被二次消费。
+
+### G6 验收矩阵缺口
+
+方案附录 D/E 共 110 个编号，`test/` 命中 42 个。缺口集中在 A01–A22、C01–C24 多数、F1/F2/F4/F11/F13–F18、ST2/3/12/13/14/23/24/25/32/35/36/38/39/41/42/44。
+
+关闭动作：逐编号补用例或在方案中改判，不留「隐式覆盖」。
+
+## 迁移批次
+
+每批可独立提交、独立回归；后一批依赖前一批的键与路径稳定。
+
+| 批次 | 内容 | 关闭 | 依赖 | 验收 |
+|---|---|---|---|---|
+| P0 | 叶子键补齐 RenderId 维度，轨道按稳定身份聚合 | G3 | — | 多字形 per-glyph 动画建轨道；既有 leaf 相关用例不变 |
+| P1 | Text 与内容动画纳入 prepared；`writePreparedContents` 成为默认 | G1 | P0 | 静态 Text 与动画几何用例改为断言 prepared 快照来源 |
+| P2 | 删除 authored 遍历器与 `prepared-draw-fallback` | G1、G2 | P1 | `processVectorScope` 等符号不存在；失败用例返回空 SVG |
+| P3 | 证书下沉到 `SVGTrackCompiler` | G4 | P1 | 文字/副本用例通过；Writer 不再含残差计算 |
+| P4 | 局部 bake 与消费范围记录 | G5 | P2 | filter/mask patch 用例 |
+| P5 | 补附录 D/E 验收编号 | G6 | P2–P4 | 编号 100% 有引用或改判 |
+
+## 保持现状的部分
+
+以下已与目标一致，不在迁移范围：
+
+- 单一 channel descriptor：`SVGAnimationPlan::SupportsChannel` → `IsSVGChannelSupported`，Plan / ledger / 文档共用一张表（`src/pagx/svg/SVGCoverageLedger.h:125`）。
+- Session / FrameOracle：每次探测重建私有 actors，快照不可变（`src/pagx/svg/SVGExportSession.cpp`）。
+- 预算与文件事务：checked 分配、失败传播（`src/pagx/svg/SVGExporter.cpp:9499`）、temp + atomic rename（`src/pagx/svg/SVGExporter.cpp:9518` 起）。
+- `ModifierResolver` 作为通用几何工具保留，只退出 SVG 解释器职责（架构 §10 允许）。
