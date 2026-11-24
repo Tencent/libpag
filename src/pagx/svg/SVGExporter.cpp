@@ -6198,9 +6198,12 @@ void SVGWriter::collectTextModifiers(const std::vector<Element*>& elements,
   }
 }
 
+// The RangeSelector channels that can drive the per-glyph selection factor over time.
+static const char* TextSelectorChannelNames[] = {"start",  "end",     "offset",
+                                                 "easeIn", "easeOut", "weight"};
+
 void SVGWriter::collectAnimatedTextSelectors(const std::vector<Element*>& elements,
                                              std::vector<const RangeSelector*>* selectors) const {
-  static const char* names[] = {"start", "end", "offset", "easeIn", "easeOut", "weight"};
   for (const auto* element : elements) {
     if (element == nullptr) {
       continue;
@@ -6210,7 +6213,7 @@ void SVGWriter::collectAnimatedTextSelectors(const std::vector<Element*>& elemen
         if (selector == nullptr || selector->nodeType() != NodeType::RangeSelector) {
           continue;
         }
-        for (const auto* name : names) {
+        for (const auto* name : TextSelectorChannelNames) {
           if (_animWriter.FindBinding(selector, name) != nullptr) {
             selectors->push_back(static_cast<const RangeSelector*>(selector));
             break;
@@ -6230,12 +6233,305 @@ void SVGWriter::collectAnimatedTextSelectors(const std::vector<Element*>& elemen
   }
 }
 
-// One animated TextModifier alpha channel and its static selector factor per glyph. The runtime
+// One animated RangeSelector channel that drives the per-glyph selection factor.
+struct TextSelectorChannel {
+  const Channel* channel = nullptr;
+  double fallback = 0;
+};
+
+// One authored RangeSelector plus the tgfx copy the certificate mutates while probing.
+struct TextSelectorDriver {
+  std::shared_ptr<tgfx::RangeSelector> runtime = {};
+  TextSelectorChannel start = {};
+  TextSelectorChannel end = {};
+  TextSelectorChannel offset = {};
+  TextSelectorChannel easeIn = {};
+  TextSelectorChannel easeOut = {};
+  TextSelectorChannel weight = {};
+};
+
+struct TextFactorInterval {
+  double low = 0;
+  double high = 0;
+};
+
+static double EvaluateFloatChannelAt(const Channel* channel, double frame) {
+  auto value = SVGTrackCompiler::Evaluate(channel, frame);
+  auto* result = std::get_if<float>(&value);
+  return result != nullptr ? static_cast<double>(*result) : 0.0;
+}
+
+// Encloses a scalar channel over [start, end] from its endpoint values plus the track compiler's
+// linear residual. The residual covers Bezier easing without inheriting the full keyframe segment.
+static bool TextChannelEnclosure(const Channel* channel, double fallback, double start, double end,
+                                 TextFactorInterval* range) {
+  if (channel == nullptr) {
+    *range = {fallback, fallback};
+    return true;
+  }
+  auto residual = SVGTrackCompiler::LinearResidual(channel, start, end, 0);
+  if (!std::isfinite(residual)) {
+    return false;
+  }
+  auto startValue = EvaluateFloatChannelAt(channel, start);
+  auto endValue = EvaluateFloatChannelAt(channel, end);
+  if (!std::isfinite(startValue) || !std::isfinite(endValue)) {
+    return false;
+  }
+  auto margin = 2 * std::fabs(residual);
+  *range = {std::min(startValue, endValue) - margin, std::max(startValue, endValue) + margin};
+  return true;
+}
+
+static TextFactorInterval AddFactorInterval(const TextFactorInterval& first,
+                                            const TextFactorInterval& second) {
+  return {first.low + second.low, first.high + second.high};
+}
+
+static TextFactorInterval MultiplyFactorInterval(const TextFactorInterval& first,
+                                                 const TextFactorInterval& second) {
+  std::array<double, 4> products = {first.low * second.low, first.low * second.high,
+                                    first.high * second.low, first.high * second.high};
+  return {*std::min_element(products.begin(), products.end()),
+          *std::max_element(products.begin(), products.end())};
+}
+
+// Interval form of tgfx's OverlayFactor: every selector mode is monotone in both operands except
+// Subtract, which branches on the sign of the incoming factor.
+static TextFactorInterval OverlayFactorInterval(const TextFactorInterval& base,
+                                                const TextFactorInterval& factor,
+                                                tgfx::SelectorMode mode) {
+  switch (mode) {
+    case tgfx::SelectorMode::Add:
+      return AddFactorInterval(base, factor);
+    case tgfx::SelectorMode::Subtract: {
+      TextFactorInterval positive =
+          MultiplyFactorInterval(base, {1.0 - factor.high, 1.0 - factor.low});
+      TextFactorInterval negative =
+          MultiplyFactorInterval(base, {-1.0 - factor.high, -1.0 - factor.low});
+      return {std::min(positive.low, negative.low), std::max(positive.high, negative.high)};
+    }
+    case tgfx::SelectorMode::Intersect:
+      return MultiplyFactorInterval(base, factor);
+    case tgfx::SelectorMode::Min:
+      return {std::min(base.low, factor.low), std::min(base.high, factor.high)};
+    case tgfx::SelectorMode::Max:
+      return {std::max(base.low, factor.low), std::max(base.high, factor.high)};
+    case tgfx::SelectorMode::Difference: {
+      auto maximum = std::max(std::fabs(base.low - factor.high), std::fabs(base.high - factor.low));
+      auto overlaps = base.low <= factor.high && factor.low <= base.high;
+      auto minimum =
+          overlaps ? 0.0
+                   : std::min(std::fabs(base.low - factor.high), std::fabs(factor.low - base.high));
+      return {minimum, maximum};
+    }
+    default:
+      return factor;
+  }
+}
+
+/**
+ * Exact per-glyph selection factors of one TextModifier, plus an interval enclosure over a frame
+ * range. Values reuse tgfx's own range shaping and mode combination; the enclosure probes the
+ * extremal range placements a shape can reach, so it never replaces the source math with a copy.
+ */
+class TextSelectorFactors {
+ public:
+  TextSelectorFactors() = default;
+
+  TextSelectorFactors(const std::vector<TextSelector*>& selectors, size_t count,
+                      const SVGAnimationWriter& writer)
+      : _count(count) {
+    for (auto* selector : selectors) {
+      if (selector == nullptr || selector->nodeType() != NodeType::RangeSelector) {
+        continue;
+      }
+      auto* range = static_cast<const RangeSelector*>(selector);
+      auto converted = ToTGFXTextSelector(range);
+      if (converted == nullptr) {
+        continue;
+      }
+      TextSelectorDriver driver = {};
+      driver.runtime = std::static_pointer_cast<tgfx::RangeSelector>(converted);
+      driver.start = MakeChannel(writer, range, "start", range->start);
+      driver.end = MakeChannel(writer, range, "end", range->end);
+      driver.offset = MakeChannel(writer, range, "offset", range->offset);
+      driver.easeIn = MakeChannel(writer, range, "easeIn", range->easeIn);
+      driver.easeOut = MakeChannel(writer, range, "easeOut", range->easeOut);
+      driver.weight = MakeChannel(writer, range, "weight", range->weight);
+      _animated = _animated || driver.start.channel != nullptr || driver.end.channel != nullptr ||
+                  driver.offset.channel != nullptr || driver.easeIn.channel != nullptr ||
+                  driver.easeOut.channel != nullptr || driver.weight.channel != nullptr;
+      _runtime.push_back(std::move(converted));
+      _drivers.push_back(std::move(driver));
+    }
+  }
+
+  /** Returns true when at least one selector channel is driven by an animation. */
+  bool animated() const {
+    return _animated;
+  }
+
+  /** Returns the exact combined factor of `glyph` at `frame`. */
+  double value(size_t glyph, double frame) const {
+    if (_runtime.empty()) {
+      return 1.0;
+    }
+    for (const auto& driver : _drivers) {
+      ApplyChannels(driver, frame);
+    }
+    return tgfx::TextSelector::CalculateCombinedFactor(_runtime, glyph, _count);
+  }
+
+  /**
+   * Encloses the combined factor of `glyph` over [start, end]. Returns false when the selector
+   * cannot be bounded: animated easing on the triangle shape and shuffled order both break the
+   * placement envelope, so those keep the sampled path.
+   */
+  bool range(size_t glyph, double start, double end, TextFactorInterval* result) const {
+    if (_runtime.empty()) {
+      *result = {1.0, 1.0};
+      return true;
+    }
+    TextFactorInterval total = {};
+    bool first = true;
+    for (const auto& driver : _drivers) {
+      TextFactorInterval factor = {};
+      if (!SelectorRange(driver, glyph, start, end, &factor)) {
+        return false;
+      }
+      if (first && driver.runtime->mode() != tgfx::SelectorMode::Subtract) {
+        total = factor;
+      } else {
+        total = OverlayFactorInterval(total, factor, driver.runtime->mode());
+      }
+      first = false;
+    }
+    *result = {std::clamp(total.low, -1.0, 1.0), std::clamp(total.high, -1.0, 1.0)};
+    return true;
+  }
+
+ private:
+  static TextSelectorChannel MakeChannel(const SVGAnimationWriter& writer,
+                                         const RangeSelector* node, const char* name,
+                                         float fallback) {
+    TextSelectorChannel channel = {};
+    channel.fallback = fallback;
+    auto* binding = writer.FindBinding(node, name);
+    if (binding != nullptr) {
+      channel.channel = binding->channel;
+    }
+    return channel;
+  }
+
+  // Writes the channel values of `frame` into the tgfx copy. The copy is private to this object,
+  // which is what lets the const probes above work without touching the exported document.
+  void ApplyChannels(const TextSelectorDriver& driver, double frame) const {
+    auto* runtime = driver.runtime.get();
+    runtime->setStart(static_cast<float>(TextSelectorChannelValue(driver.start, frame)));
+    runtime->setEnd(static_cast<float>(TextSelectorChannelValue(driver.end, frame)));
+    runtime->setOffset(static_cast<float>(TextSelectorChannelValue(driver.offset, frame)));
+    runtime->setEaseIn(static_cast<float>(TextSelectorChannelValue(driver.easeIn, frame)));
+    runtime->setEaseOut(static_cast<float>(TextSelectorChannelValue(driver.easeOut, frame)));
+    runtime->setWeight(static_cast<float>(TextSelectorChannelValue(driver.weight, frame)));
+  }
+
+  static double TextSelectorChannelValue(const TextSelectorChannel& source, double frame) {
+    if (source.channel == nullptr) {
+      return source.fallback;
+    }
+    return EvaluateFloatChannelAt(source.channel, frame);
+  }
+
+  bool SelectorRange(const TextSelectorDriver& driver, size_t glyph, double start, double end,
+                     TextFactorInterval* result) const {
+    auto* runtime = driver.runtime.get();
+    if (runtime->randomOrder()) {
+      return false;
+    }
+    if (runtime->shape() == tgfx::SelectorShape::Triangle &&
+        (driver.easeIn.channel != nullptr || driver.easeOut.channel != nullptr)) {
+      return false;
+    }
+    TextFactorInterval startRange, endRange, offsetRange, easeInRange, easeOutRange, weightRange;
+    if (!TextChannelEnclosure(driver.start.channel, driver.start.fallback, start, end,
+                              &startRange) ||
+        !TextChannelEnclosure(driver.end.channel, driver.end.fallback, start, end, &endRange) ||
+        !TextChannelEnclosure(driver.offset.channel, driver.offset.fallback, start, end,
+                              &offsetRange) ||
+        !TextChannelEnclosure(driver.easeIn.channel, driver.easeIn.fallback, start, end,
+                              &easeInRange) ||
+        !TextChannelEnclosure(driver.easeOut.channel, driver.easeOut.fallback, start, end,
+                              &easeOutRange) ||
+        !TextChannelEnclosure(driver.weight.channel, driver.weight.fallback, start, end,
+                              &weightRange)) {
+      return false;
+    }
+    auto scale = runtime->unit() == tgfx::SelectorUnit::Index ? static_cast<double>(_count) : 1.0;
+    if (scale <= 0) {
+      return false;
+    }
+    auto lowLow = std::min(startRange.low, startRange.high) / scale + offsetRange.low;
+    auto lowHigh = std::max(startRange.low, startRange.high) / scale + offsetRange.high;
+    auto highLow = std::min(endRange.low, endRange.high) / scale + offsetRange.low;
+    auto highHigh = std::max(endRange.low, endRange.high) / scale + offsetRange.high;
+    auto center = (static_cast<double>(glyph) + 0.5) / static_cast<double>(_count);
+    // Every probe is an endpoint pair the range can actually reach, so the enclosure tightens as
+    // the frame interval shrinks instead of inheriting the whole keyframe span.
+    const double placements[4][2] = {{lowLow, highHigh},
+                                     {lowHigh, highLow},
+                                     {lowLow, highLow},
+                                     {lowHigh, highHigh}};
+    double lowest = std::numeric_limits<double>::infinity();
+    double highest = -std::numeric_limits<double>::infinity();
+    for (const auto& placement : placements) {
+      auto* range = driver.runtime.get();
+      range->setStart(static_cast<float>(std::min(placement[0], placement[1]) * scale));
+      range->setEnd(static_cast<float>(std::max(placement[0], placement[1]) * scale));
+      range->setOffset(0);
+      range->setEaseIn(static_cast<float>(easeInRange.low));
+      range->setEaseOut(static_cast<float>(easeOutRange.low));
+      range->setWeight(1);
+      auto factor = static_cast<double>(range->calculateFactor(glyph, _count));
+      lowest = std::min(lowest, factor);
+      highest = std::max(highest, factor);
+    }
+    // The centred shapes peak at 1 when the glyph centre lies inside the reachable range centre,
+    // and every shape drops to 0 when the range can miss the glyph span entirely.
+    auto centerLow = (lowLow + highLow) * 0.5;
+    auto centerHigh = (lowHigh + highHigh) * 0.5;
+    auto glyphStart = static_cast<double>(glyph) / static_cast<double>(_count);
+    auto glyphEnd = static_cast<double>(glyph + 1) / static_cast<double>(_count);
+    if (centerLow <= center && center <= centerHigh) {
+      highest = std::max(highest, 1.0);
+    }
+    if (highLow <= glyphStart || lowLow >= glyphEnd) {
+      lowest = std::min(lowest, 0.0);
+    }
+    *result = MultiplyFactorInterval({lowest, highest}, weightRange);
+    return std::isfinite(result->low) && std::isfinite(result->high);
+  }
+
+  std::vector<TextSelectorDriver> _drivers = {};
+  std::vector<std::shared_ptr<tgfx::TextSelector>> _runtime = {};
+  size_t _count = 0;
+  bool _animated = false;
+};
+
+// One animated TextModifier alpha channel and the selector factors of every glyph. The runtime
 // multiplies max(0, (alpha - 1) * abs(factor) + 1) into every glyph the modifier reaches.
 struct TextAlphaFactor {
   const Channel* channel = nullptr;
-  std::vector<double> factors = {};
+  double fallback = 1.0;
+  TextSelectorFactors factors = {};
 };
+
+static double TextAlphaFactorValue(const TextAlphaFactor& source, double frame) {
+  if (source.channel == nullptr) {
+    return source.fallback;
+  }
+  return EvaluateFloatChannelAt(source.channel, frame);
+}
 
 // Per-glyph alpha model: a t=0 base alpha times the product of the animated modifier factors.
 struct TextAlphaLeafModel {
@@ -6251,17 +6547,11 @@ struct TextAlphaSegment {
   double endValue = 0;
 };
 
-static double EvaluateFloatChannelAt(const Channel* channel, double frame) {
-  auto value = SVGTrackCompiler::Evaluate(channel, frame);
-  auto* result = std::get_if<float>(&value);
-  return result != nullptr ? static_cast<double>(*result) : 0.0;
-}
-
 static double TextAlphaProductValue(const TextAlphaLeafModel& model, double frame) {
   double product = 1.0;
   for (const auto* source : model.sources) {
-    auto factor = source->factors[model.glyph];
-    product *= std::max(0.0, (EvaluateFloatChannelAt(source->channel, frame) - 1.0) * factor + 1.0);
+    auto factor = std::fabs(source->factors.value(model.glyph, frame));
+    product *= std::max(0.0, (TextAlphaFactorValue(*source, frame) - 1.0) * factor + 1.0);
   }
   return product;
 }
@@ -6271,15 +6561,24 @@ static bool TextAlphaProductRange(const TextAlphaLeafModel& model, double start,
   double lowProduct = 1.0;
   double highProduct = 1.0;
   for (const auto* source : model.sources) {
-    std::vector<SVGInterval> ranges = {};
-    if (!SVGTrackCompiler::Range(source->channel, start, end, &ranges) || ranges.empty()) {
+    TextFactorInterval channel = {};
+    if (!TextChannelEnclosure(source->channel, source->fallback, start, end, &channel)) {
       return false;
     }
-    auto factor = source->factors[model.glyph];
-    auto lowFactor = std::max(0.0, (ranges.front().low - 1.0) * factor + 1.0);
-    auto highFactor = std::max(0.0, (ranges.front().high - 1.0) * factor + 1.0);
-    if (lowFactor > highFactor) {
-      std::swap(lowFactor, highFactor);
+    TextFactorInterval factor = {};
+    if (!source->factors.range(model.glyph, start, end, &factor)) {
+      return false;
+    }
+    auto lowFactor = std::numeric_limits<double>::infinity();
+    auto highFactor = -std::numeric_limits<double>::infinity();
+    const double alphas[2] = {channel.low, channel.high};
+    const double factors[2] = {std::fabs(factor.low), std::fabs(factor.high)};
+    for (double alpha : alphas) {
+      for (double value : factors) {
+        auto contribution = std::max(0.0, (alpha - 1.0) * value + 1.0);
+        lowFactor = std::min(lowFactor, contribution);
+        highFactor = std::max(highFactor, contribution);
+      }
     }
     lowProduct *= lowFactor;
     highProduct *= highFactor;
@@ -6338,6 +6637,11 @@ static bool CompileTextAlphaInterval(const TextAlphaLeafModel& model, double sta
     auto chordLow = std::min(segment.startValue, segment.endValue);
     auto chordHigh = std::max(segment.startValue, segment.endValue);
     auto residual = std::max({0.0, low - chordHigh, chordLow - high});
+    // A selector sweep can bow inside an enclosure whose endpoints already match the chord, so the
+    // midpoint is compared against the value the animation actually interpolates.
+    auto middle = model.baseAlpha * TextAlphaProductValue(model, start + (end - start) / 2);
+    residual =
+        std::max(residual, std::fabs(middle - (segment.startValue + segment.endValue) * 0.5));
     bound = std::nextafter(residual + 8 * std::numeric_limits<float>::epsilon() *
                                           std::max({std::fabs(low), std::fabs(high)}),
                            Infinity);
@@ -6382,7 +6686,7 @@ struct TextTransformChannel {
 
 struct TextTransformModifier {
   const TextModifier* modifier = nullptr;
-  std::vector<double> factors = {};
+  TextSelectorFactors factors = {};
   TextTransformChannel anchorX = {};
   TextTransformChannel anchorY = {};
   TextTransformChannel positionX = {};
@@ -6432,24 +6736,11 @@ static double TextTransformChannelValue(const TextTransformChannel& source, doub
 
 static bool TextTransformChannelRange(const TextTransformChannel& source, double start, double end,
                                       TextInterval* range) {
-  if (source.channel == nullptr) {
-    *range = {source.fallback, source.fallback};
-    return true;
-  }
-  // TrackCompiler::Range encloses the whole keyframe segment, which cannot shrink under
-  // subdivision. The linear residual plus the interval endpoints does shrink, and stays exact for
-  // the common case of a channel that is linear in frame.
-  auto residual = SVGTrackCompiler::LinearResidual(source.channel, start, end, 0);
-  if (!std::isfinite(residual)) {
+  TextFactorInterval enclosure = {};
+  if (!TextChannelEnclosure(source.channel, source.fallback, start, end, &enclosure)) {
     return false;
   }
-  auto startValue = EvaluateFloatChannelAt(source.channel, start);
-  auto endValue = EvaluateFloatChannelAt(source.channel, end);
-  if (!std::isfinite(startValue) || !std::isfinite(endValue)) {
-    return false;
-  }
-  auto margin = 2 * std::fabs(residual);
-  *range = {std::min(startValue, endValue) - margin, std::max(startValue, endValue) + margin};
+  *range = {enclosure.low, enclosure.high};
   return true;
 }
 
@@ -6548,7 +6839,7 @@ static void ApplyTextSkew(tgfx::Matrix* matrix, double skew, double skewAxis) {
 
 static tgfx::Matrix TextModifierMatrixAt(const TextTransformModifier& source, size_t glyph,
                                          const tgfx::Point& glyphAnchor, double frame) {
-  auto factor = source.factors[glyph];
+  auto factor = source.factors.value(glyph, frame);
   auto anchorX = TextTransformChannelValue(source.anchorX, frame);
   auto anchorY = TextTransformChannelValue(source.anchorY, frame);
   auto positionX = TextTransformChannelValue(source.positionX, frame);
@@ -6588,11 +6879,17 @@ static bool TextModifierRangeAt(const TextTransformModifier& source, size_t glyp
       !TextTransformChannelRange(source.skewAxis, start, end, &skewAxis)) {
     return false;
   }
-  auto factor = source.factors[glyph];
-  auto pivotX = AddTextInterval({glyphAnchor.x, glyphAnchor.x}, ScaleTextInterval(anchorX, factor));
-  auto pivotY = AddTextInterval({glyphAnchor.y, glyphAnchor.y}, ScaleTextInterval(anchorY, factor));
+  TextFactorInterval factorRange = {};
+  if (!source.factors.range(glyph, start, end, &factorRange)) {
+    return false;
+  }
+  TextInterval factor = {factorRange.low, factorRange.high};
+  auto pivotX =
+      AddTextInterval({glyphAnchor.x, glyphAnchor.x}, MultiplyTextInterval(anchorX, factor));
+  auto pivotY =
+      AddTextInterval({glyphAnchor.y, glyphAnchor.y}, MultiplyTextInterval(anchorY, factor));
   auto radians = 3.14159265358979323846 / 180.0;
-  auto rotationRadians = ScaleTextInterval(rotation, factor * radians);
+  auto rotationRadians = MultiplyTextInterval(rotation, ScaleTextInterval(factor, radians));
   TextInterval sine, cosine;
   if (!TextSinCosRange(rotationRadians.low, rotationRadians.high, &sine, &cosine)) {
     return false;
@@ -6602,7 +6899,8 @@ static bool TextModifierRangeAt(const TextTransformModifier& source, size_t glyp
   if (!TextSinCosRange(axisRadians.low, axisRadians.high, &axisSine, &axisCosine)) {
     return false;
   }
-  auto skewRadians = ScaleTextInterval(skew, -factor * radians);
+  auto skewRadians =
+      MultiplyTextInterval(skew, ScaleTextInterval({-factor.high, -factor.low}, radians));
   TextInterval tangent;
   if (!TextTanRange(skewRadians.low, skewRadians.high, &tangent)) {
     return false;
@@ -6611,10 +6909,12 @@ static bool TextModifierRangeAt(const TextTransformModifier& source, size_t glyp
   result.tx = {-pivotX.high, -pivotX.low};
   result.ty = {-pivotY.high, -pivotY.low};
   TextAffineInterval scale = {};
-  scale.a = ScaleTextInterval(scaleX, factor);
-  scale.a = AddTextInterval(scale.a, {1.0 - factor, 1.0 - factor});
-  scale.d = ScaleTextInterval(scaleY, factor);
-  scale.d = AddTextInterval(scale.d, {1.0 - factor, 1.0 - factor});
+  // Written as 1 + (scale - 1) * factor so an unanimated scale of 1 cannot widen through the
+  // correlated factor terms.
+  TextInterval scaleDeltaX = {scaleX.low - 1.0, scaleX.high - 1.0};
+  TextInterval scaleDeltaY = {scaleY.low - 1.0, scaleY.high - 1.0};
+  scale.a = AddTextInterval(MultiplyTextInterval(scaleDeltaX, factor), {1.0, 1.0});
+  scale.d = AddTextInterval(MultiplyTextInterval(scaleDeltaY, factor), {1.0, 1.0});
   result = MultiplyTextAffine(scale, result);
   TextAffineInterval rotateAxis = {};
   rotateAxis.a = axisCosine;
@@ -6642,8 +6942,8 @@ static bool TextModifierRangeAt(const TextTransformModifier& source, size_t glyp
   pivot.ty = pivotY;
   result = MultiplyTextAffine(pivot, result);
   TextAffineInterval position = {};
-  position.tx = ScaleTextInterval(positionX, factor);
-  position.ty = ScaleTextInterval(positionY, factor);
+  position.tx = MultiplyTextInterval(positionX, factor);
+  position.ty = MultiplyTextInterval(positionY, factor);
   result = MultiplyTextAffine(position, result);
   *range = result;
   return true;
@@ -6786,26 +7086,35 @@ bool SVGWriter::buildTextAlphaCertificate(const Layer* layer, const Text* text,
   std::vector<TextAlphaFactor> sources = {};
   for (const auto* modifier : modifiers) {
     auto* binding = _animWriter.FindBinding(modifier, "alpha");
-    if (binding == nullptr) {
+    TextSelectorFactors factors(modifier->selectors, glyphCount, _animWriter);
+    if (binding == nullptr && !factors.animated()) {
       continue;
     }
-    TextSelectorEvaluator evaluator(modifier->selectors, glyphCount);
     TextAlphaFactor source = {};
-    source.channel = binding->channel;
-    source.factors.reserve(glyphCount);
-    for (size_t index = 0; index < glyphCount; index++) {
-      source.factors.push_back(std::fabs(evaluator.weight(index)));
-    }
+    source.channel = binding != nullptr ? binding->channel : nullptr;
+    source.fallback = modifier->alpha;
+    source.factors = std::move(factors);
     sources.push_back(std::move(source));
   }
   if (sources.empty()) {
     return false;
   }
   std::vector<double> certificateFrames = {0, duration};
-  for (const auto& source : sources) {
+  for (const auto* modifier : modifiers) {
+    auto* alpha = _animWriter.FindBinding(modifier, "alpha");
     std::vector<double> keys = {};
-    if (SVGTrackCompiler::CollectFrames(source.channel, duration, &keys)) {
+    if (alpha != nullptr && SVGTrackCompiler::CollectFrames(alpha->channel, duration, &keys)) {
       certificateFrames.insert(certificateFrames.end(), keys.begin(), keys.end());
+    }
+    for (const auto* selector : modifier->selectors) {
+      for (const auto* name : TextSelectorChannelNames) {
+        auto* binding = _animWriter.FindBinding(selector, name);
+        if (binding == nullptr ||
+            !SVGTrackCompiler::CollectFrames(binding->channel, duration, &keys)) {
+          continue;
+        }
+        certificateFrames.insert(certificateFrames.end(), keys.begin(), keys.end());
+      }
     }
   }
   std::sort(certificateFrames.begin(), certificateFrames.end());
@@ -6934,11 +7243,7 @@ bool SVGWriter::buildTextTransformCertificate(const Layer* layer, const Text* te
   for (const auto* modifier : modifiers) {
     TextTransformModifier source = {};
     source.modifier = modifier;
-    TextSelectorEvaluator evaluator(modifier->selectors, glyphCount);
-    source.factors.reserve(glyphCount);
-    for (size_t index = 0; index < glyphCount; index++) {
-      source.factors.push_back(std::fabs(evaluator.weight(index)));
-    }
+    source.factors = TextSelectorFactors(modifier->selectors, glyphCount, _animWriter);
     source.anchorX = TextTransformChannelOf(_animWriter, modifier, "anchor.x", modifier->anchor.x);
     source.anchorY = TextTransformChannelOf(_animWriter, modifier, "anchor.y", modifier->anchor.y);
     source.positionX =
@@ -6954,7 +7259,7 @@ bool SVGWriter::buildTextTransformCertificate(const Layer* layer, const Text* te
                source.positionX.channel != nullptr || source.positionY.channel != nullptr ||
                source.rotation.channel != nullptr || source.scaleX.channel != nullptr ||
                source.scaleY.channel != nullptr || source.skew.channel != nullptr ||
-               source.skewAxis.channel != nullptr;
+               source.skewAxis.channel != nullptr || source.factors.animated();
     sources.push_back(std::move(source));
   }
   if (!animated) {
@@ -6972,6 +7277,18 @@ bool SVGWriter::buildTextTransformCertificate(const Layer* layer, const Text* te
       std::vector<double> keys = {};
       if (SVGTrackCompiler::CollectFrames(channel->channel, duration, &keys)) {
         certificateFrames.insert(certificateFrames.end(), keys.begin(), keys.end());
+      }
+    }
+    for (const auto* selector : source.modifier->selectors) {
+      for (const auto* name : TextSelectorChannelNames) {
+        auto* binding = _animWriter.FindBinding(selector, name);
+        if (binding == nullptr) {
+          continue;
+        }
+        std::vector<double> keys = {};
+        if (SVGTrackCompiler::CollectFrames(binding->channel, duration, &keys)) {
+          certificateFrames.insert(certificateFrames.end(), keys.begin(), keys.end());
+        }
       }
     }
   }
@@ -7086,7 +7403,7 @@ bool SVGWriter::buildTextTracks(const Layer* layer) {
     return false;
   }
   const Text* certifiedText = nullptr;
-  bool singleText = selectors.empty() && texts.empty();
+  bool singleText = texts.empty();
   if (singleText) {
     for (const auto* element : layer->contents) {
       if (element == nullptr) {
@@ -7120,6 +7437,12 @@ bool SVGWriter::buildTextTracks(const Layer* layer) {
     for (const auto* modifier : allModifiers) {
       for (const auto* name : transformNames) {
         animatedTransform = animatedTransform || _animWriter.FindBinding(modifier, name) != nullptr;
+      }
+      for (const auto* selector : modifier->selectors) {
+        for (const auto* name : TextSelectorChannelNames) {
+          animatedTransform =
+              animatedTransform || _animWriter.FindBinding(selector, name) != nullptr;
+        }
       }
     }
     transformCertifiable = animatedTransform;
@@ -7343,21 +7666,33 @@ bool SVGWriter::buildTextTracks(const Layer* layer) {
       _leafOpacityTracks[entry.first] = std::move(track);
     }
   }
-  // Certificate scope: one top-level Text with static selector factors. The sampled frames above
+  // Certificate scope: one top-level Text and per-glyph selector factors. The sampled frames above
   // act as the verification oracle for the per-leaf models.
-  bool alphaCertifiable = singleText && !modifiers.empty();
+  bool alphaCertifiable = singleText && !allModifiers.empty();
   if (alphaCertifiable) {
-    for (const auto* modifier : modifiers) {
+    bool alphaAnimated = false;
+    for (const auto* modifier : allModifiers) {
       for (const auto* name : names) {
-        if (std::string(name) != "alpha" && _animWriter.FindBinding(modifier, name) != nullptr) {
+        auto* binding = _animWriter.FindBinding(modifier, name);
+        if (binding == nullptr) {
+          continue;
+        }
+        if (std::string(name) != "alpha") {
           alphaCertifiable = false;
           break;
         }
+        alphaAnimated = true;
       }
       if (!alphaCertifiable) {
         break;
       }
+      for (const auto* selector : modifier->selectors) {
+        for (const auto* name : TextSelectorChannelNames) {
+          alphaAnimated = alphaAnimated || _animWriter.FindBinding(selector, name) != nullptr;
+        }
+      }
     }
+    alphaCertifiable = alphaCertifiable && alphaAnimated;
   }
   if (alphaCertifiable) {
     TextOpacitySamples opacitySamples = {};
@@ -7365,8 +7700,8 @@ bool SVGWriter::buildTextTracks(const Layer* layer) {
     for (const auto& sample : samples) {
       opacitySamples.push_back(sample.opacity);
     }
-    buildTextAlphaCertificate(layer, certifiedText, modifiers, frames, opacitySamples, leafGlyphs,
-                              duration, frameRate);
+    buildTextAlphaCertificate(layer, certifiedText, allModifiers, frames, opacitySamples,
+                              leafGlyphs, duration, frameRate);
   }
   TextMatrixSamples matrixSamples = {};
   if (transformCertifiable) {

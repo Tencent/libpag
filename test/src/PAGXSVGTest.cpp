@@ -8985,9 +8985,95 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimTextModifierScaleCertifies) {
   EXPECT_EQ(separators, 1u) << values;
 }
 
-// An animated selector changes which glyphs a modifier reaches, so the factor is not static and the
-// per-frame sampled path stays in charge.
-PAGX_TEST(PAGXSVGTest, SVGExport_AnimTextSelectorKeepsSampledKeys) {
+// A smooth selector range produces a curved per-glyph factor, so the envelope still certifies it
+// with a handful of linear segments instead of every frame.
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimTextSelectorSoftRangeCertifies) {
+  auto doc = pagx::PAGXDocument::Make(200, 100);
+  auto* font = MakeSquareGlyphFont(doc.get());
+  auto* text = MakeSquareGlyphText(doc.get(), font, {20, 40});
+  auto* selector = doc->makeNode<pagx::RangeSelector>("selector");
+  selector->shape = pagx::SelectorShape::Smooth;
+  auto* modifier = doc->makeNode<pagx::TextModifier>("modifier");
+  modifier->alpha = 0.0f;
+  modifier->selectors = {selector};
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  layer->contents = {text, modifier, MakeSolidFillSVG(doc.get(), 0, 0, 1)};
+  doc->layers.push_back(layer);
+
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "selector");
+  auto* channel = MakeChannel<float>(doc.get(), object, "start");
+  channel->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  channel->keyframes.push_back({30, 0.5f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachTimeline(layer, "anim");
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty());
+  auto pos = svg.find("attributeName=\"opacity\"");
+  ASSERT_NE(pos, std::string::npos) << svg;
+  auto valuesStart = svg.find("values=\"", pos);
+  ASSERT_NE(valuesStart, std::string::npos) << svg;
+  valuesStart += 8;
+  auto valuesEnd = svg.find('"', valuesStart);
+  ASSERT_NE(valuesEnd, std::string::npos) << svg;
+  auto values = svg.substr(valuesStart, valuesEnd - valuesStart);
+  size_t separators = 0;
+  for (char value : values) {
+    if (value == ';') {
+      ++separators;
+    }
+  }
+  EXPECT_GT(separators, 1u) << values;
+  EXPECT_LT(separators, 30u) << values;
+}
+
+// A static rotation driven by an animated selector keeps the leaf matrix a bounded envelope of the
+// selection factor, so the transform certificate replaces the per-frame keys.
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimTextSelectorRotationCertifies) {
+  auto doc = pagx::PAGXDocument::Make(200, 100);
+  auto* font = MakeSquareGlyphFont(doc.get());
+  auto* text = MakeSquareGlyphText(doc.get(), font, {20, 40});
+  auto* selector = doc->makeNode<pagx::RangeSelector>("selector");
+  selector->unit = pagx::SelectorUnit::Index;
+  selector->start = 0;
+  selector->end = 1;
+  auto* modifier = doc->makeNode<pagx::TextModifier>("modifier");
+  modifier->rotation = 45;
+  modifier->selectors = {selector};
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  layer->contents = {text, modifier, MakeSolidFillSVG(doc.get(), 0, 0, 1)};
+  doc->layers.push_back(layer);
+
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "selector");
+  auto* channel = MakeChannel<float>(doc.get(), object, "start");
+  channel->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  channel->keyframes.push_back({60, 1.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachTimeline(layer, "anim");
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty());
+  auto pos = svg.find("attributeName=\"transform\"");
+  ASSERT_NE(pos, std::string::npos) << svg;
+  auto valuesStart = svg.find("values=\"", pos);
+  ASSERT_NE(valuesStart, std::string::npos) << svg;
+  valuesStart += 8;
+  auto valuesEnd = svg.find('"', valuesStart);
+  ASSERT_NE(valuesEnd, std::string::npos) << svg;
+  auto values = svg.substr(valuesStart, valuesEnd - valuesStart);
+  size_t separators = 0;
+  for (char value : values) {
+    if (value == ';') {
+      ++separators;
+    }
+  }
+  EXPECT_GT(separators, 1u) << values;
+  EXPECT_LT(separators, 40u) << values;
+}
+
+// An animated selector sweeps its range across the glyph, so the per-glyph factor is a bounded
+// envelope and the opacity certificate replaces the per-frame keys.
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimTextSelectorCertifies) {
   auto doc = pagx::PAGXDocument::Make(100, 100);
   auto* font = MakeSquareGlyphFont(doc.get());
   auto* text = MakeSquareGlyphText(doc.get(), font, {20, 40});
@@ -9025,7 +9111,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimTextSelectorKeepsSampledKeys) {
       ++separators;
     }
   }
-  EXPECT_GT(separators, 10u) << values;
+  EXPECT_EQ(separators, 1u) << values;
 }
 
 // ST22: a TextPath over pre-shaped glyph runs is emitted as vector outlines with the final glyph
