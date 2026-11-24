@@ -36,6 +36,7 @@
 #include "pagx/utils/Base64.h"
 #include "pagx/utils/RasterUtils.h"
 #include "pagx/utils/StringParser.h"
+#include "pagx/utils/TextUtils.h"
 #include "pagx/xml/XMLBuilder.h"
 #include "tgfx/core/Canvas.h"
 #include "tgfx/core/Data.h"
@@ -1458,6 +1459,99 @@ const Woff2FontResult* SVGPreparedEmitter::matchedFont(const tgfx::Font& font,
   return &result->second;
 }
 
+// Native keeps the authored string so the target can re-typeset it; the prepared glyphs only
+// supply the line origin and the paint. Only a single-line run of one family qualifies, because a
+// wrapped or mixed-family string needs per-line or per-run hosts.
+bool SVGPreparedEmitter::canEmitNativeText(const tgfx::VectorDrawOp& op, size_t paintIndex,
+                                           size_t glyphIndex, const tgfx::GlyphRun& run) const {
+  const auto* source = authoredText(op.sourceTag);
+  if (source == nullptr || source->text.empty() || source->text.find('\n') != std::string::npos ||
+      source->glyphRuns.size() > 1) {
+    return false;
+  }
+  if (options.textMode != SVGTextExportMode::Native) {
+    return false;
+  }
+  if (!source->glyphRuns.empty() && run.glyphCount != source->glyphRuns.front()->glyphs.size()) {
+    return false;
+  }
+  const auto& paint = op.paints[paintIndex];
+  if (paint.pathEffect || paint.strokeAlign != tgfx::StrokeAlign::Center) {
+    return false;
+  }
+  auto matrix = GlyphMatrix(run, 0);
+  if (matrix.getScaleX() != 1 || matrix.getScaleY() != 1 || matrix.getSkewX() != 0 ||
+      matrix.getSkewY() != 0) {
+    return false;
+  }
+  for (size_t index = 0; index < run.glyphCount; index++) {
+    auto leafGlyph = glyphIndex + index;
+    SVGPreparedLeafKey baseKey = {op.sourceTag,       op.painterTag,
+                                  op.geometryOrdinal, 0,
+                                  leafGlyph,          tgfx::VectorPaintSnapshot::Role::Base};
+    if (leafTransformTracks != nullptr && leafTransformTracks->count(baseKey) != 0) {
+      return false;
+    }
+    for (size_t ordinal = 0; ordinal < op.paintSnapshots.size(); ordinal++) {
+      SVGPreparedLeafKey paintKey = {op.sourceTag, op.painterTag, op.geometryOrdinal,
+                                     ordinal,      leafGlyph,     op.paintSnapshots[ordinal].role};
+      if (leafOpacityTracks != nullptr && leafOpacityTracks->count(paintKey) != 0) {
+        return false;
+      }
+      if (leafPaintTracks != nullptr && leafPaintTracks->count(paintKey) != 0) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool SVGPreparedEmitter::emitNativeText(XMLBuilder& out, const tgfx::VectorDrawOp& op,
+                                        size_t paintIndex, size_t glyphIndex,
+                                        const tgfx::GlyphRun& run, const Geometry& geometry,
+                                        const PaintValue& value, float alpha) {
+  const auto* source = authoredText(op.sourceTag);
+  if (source == nullptr) {
+    return false;
+  }
+  auto matrix = GlyphMatrix(run, 0);
+  auto x = matrix.getTranslateX();
+  auto y = matrix.getTranslateY();
+  auto fontSize = source->renderFontSize();
+  if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(fontSize) || fontSize <= 0) {
+    return report("prepared-native-size", "Native text placement must be finite.", true);
+  }
+  if (!open(out, "text")) {
+    return false;
+  }
+  leafAttributes(out, op, paintIndex, glyphIndex, op.matrix);
+  out.addRequiredAttribute("x", x);
+  out.addRequiredAttribute("y", y);
+  if (!source->fontFamily.empty()) {
+    if (source->fontFamily.find_first_of(" \t") != std::string::npos) {
+      out.addAttribute("font-family", "'" + source->fontFamily + "'");
+    } else {
+      out.addAttribute("font-family", source->fontFamily);
+    }
+  }
+  out.addRequiredAttribute("font-size", fontSize);
+  if (source->fontStyle.find("Bold") != std::string::npos || source->fauxBold) {
+    out.addAttribute("font-weight", "bold");
+  }
+  if (source->fontStyle.find("Italic") != std::string::npos || source->fauxItalic) {
+    out.addAttribute("font-style", "italic");
+  }
+  if (source->text.find_first_of(" \t\n\r") != std::string::npos) {
+    out.addAttribute("xml:space", "preserve");
+  }
+  if (HasRTLParagraphBase(source->text)) {
+    out.addAttribute("direction", "rtl");
+  }
+  paintAttributes(out, op.paints[paintIndex], value, geometry.svgStroke, alpha);
+  out.closeElementWithText(source->text);
+  return checkOutput(out);
+}
+
 // A whole prepared run can stay one <text> element when every glyph is placed by translation only,
 // shares the embedded face and carries no per-glyph track. This matches the authored x/y list form
 // instead of exploding the run into one element per glyph.
@@ -1784,7 +1878,8 @@ bool SVGPreparedEmitter::emitGlyphs(XMLBuilder& out, const tgfx::VectorDrawOp& o
       glyphIndex += run.glyphCount;
       continue;
     }
-    if (canEmitTextRun(op, paintIndex, glyphIndex, run)) {
+    bool nativeText = canEmitNativeText(op, paintIndex, glyphIndex, run);
+    if (nativeText || canEmitTextRun(op, paintIndex, glyphIndex, run)) {
       tgfx::Path firstPath = {};
       if (run.font.getPath(run.glyphs[0], &firstPath) && !firstPath.isEmpty()) {
         firstPath.transform(GlyphMatrix(run, 0));
@@ -1794,6 +1889,13 @@ bool SVGPreparedEmitter::emitGlyphs(XMLBuilder& out, const tgfx::VectorDrawOp& o
             !runGeometry.coverage.isEmpty() &&
             preparePaint(op.paintSnapshots[paintIndex], runGeometry, &runValue) &&
             !runValue.empty) {
+          if (nativeText) {
+            if (!emitNativeText(out, op, paintIndex, glyphIndex, run, runGeometry, runValue,
+                                alpha)) {
+              return false;
+            }
+            return checkOutput(out);
+          }
           if (!emitTextRun(out, op, paintIndex, glyphIndex, run, runGeometry, runValue, alpha)) {
             return false;
           }

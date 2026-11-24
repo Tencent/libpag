@@ -301,6 +301,11 @@ class SVGPreparedEmitter {
   bool emitGlyphs(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex, float alpha);
   bool canEmitTextRun(const tgfx::VectorDrawOp& op, size_t paintIndex, size_t glyphIndex,
                       const tgfx::GlyphRun& run) const;
+  bool canEmitNativeText(const tgfx::VectorDrawOp& op, size_t paintIndex, size_t glyphIndex,
+                         const tgfx::GlyphRun& run) const;
+  bool emitNativeText(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex,
+                      size_t glyphIndex, const tgfx::GlyphRun& run, const Geometry& geometry,
+                      const PaintValue& value, float alpha);
   bool emitTextRun(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex,
                    size_t glyphIndex, const tgfx::GlyphRun& run, const Geometry& geometry,
                    const PaintValue& value, float alpha);

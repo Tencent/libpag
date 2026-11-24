@@ -6047,8 +6047,8 @@ static bool CanEmitPreparedPathElements(const std::vector<Element*>& elements) {
       case NodeType::Path:
         break;
       case NodeType::Text:
-        // Text without authored glyph runs is re-typeset from its original string by the text
-        // encoder, so only shaped runs belong to the prepared glyph path.
+        // Text without authored glyph runs is re-typeset from its original string and the source
+        // prepare has no glyphs for it, so only shaped runs belong to the prepared glyph path.
         if (static_cast<const Text*>(element)->glyphRuns.empty()) {
           return false;
         }
@@ -6096,19 +6096,10 @@ static bool HasTopLevelPreparedGeometry(const std::vector<Element*>& elements) {
   return false;
 }
 
-static bool ContainsTextDeep(const std::vector<Element*>& elements);
-
 bool SVGWriter::canEmitPreparedContents(const Layer* layer) const {
   if (layer == nullptr || layer->composition != nullptr || _doc == nullptr) {
     return false;
   }
-  // Native keeps a readable string that the target re-typesets, which only the text encoder can
-  // build, so a Native layer stays on that path.
-  if (_exportOptions.textMode != SVGTextExportMode::Fidelity && ContainsTextDeep(layer->contents)) {
-    return false;
-  }
-  // A glyph host cannot carry the band contour of an aligned stroke, so text with an inside or
-  // outside stroke keeps the contour treatment of the text encoder.
   if (HasContentAnimation(_animWriter, layer)) {
     return false;
   }
@@ -8636,16 +8627,6 @@ void SVGWriter::writeLayerContents(SVGBuilder& out, const Layer* layer, const Ma
                 acceptAnyPlacement);
 }
 
-static bool TextHasDrawableGlyphs(const Text* text) {
-  for (const auto* run : text->glyphRuns) {
-    if (run->font == nullptr || run->font->unitsPerEm <= 0 || run->glyphs.empty()) {
-      continue;
-    }
-    return true;
-  }
-  return false;
-}
-
 static bool ContainsTextDeep(const std::vector<Element*>& elements) {
   for (const auto* element : elements) {
     if (element == nullptr) {
@@ -8662,6 +8643,16 @@ static bool ContainsTextDeep(const std::vector<Element*>& elements) {
         !static_cast<const TextBox*>(element)->elements.empty()) {
       return true;
     }
+  }
+  return false;
+}
+
+static bool TextHasDrawableGlyphs(const Text* text) {
+  for (const auto* run : text->glyphRuns) {
+    if (run->font == nullptr || run->font->unitsPerEm <= 0 || run->glyphs.empty()) {
+      continue;
+    }
+    return true;
   }
   return false;
 }

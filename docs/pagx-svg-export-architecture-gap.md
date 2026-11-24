@@ -35,12 +35,13 @@
 当前边界（prepared 文本编码器落地后）：
 
 - Fidelity + 作者已整形 GlyphRun 的 Text 已走 prepared：整 run 合并成一个 `<text>`，带 `x/y` 列表、`@font-face`、faux 的 `font-weight`/`font-style`、含空白时的 `xml:space`；逐字形 track 存在时退回逐字形元素。
-- 字形对齐描边已由 prepared 处理：`prepareGeometry` 把 `strokeAlign` 展开成 band contour（inside 取交、outside 取差），`fill-rule="evenodd"` 填充，与 shape 同一路径，不再需要 clip/双倍宽度，也不再退回文本编码器。
-- 仍留在文本编码器的两种情况：`textMode=Native`（需要原文重排）、Text 无作者 GlyphRun（系统字体按原文发射）。两者都是「按原文重排」的语义，不是描边或几何差异。
+- 字形对齐描边已由 prepared 处理：`prepareGeometry` 把 `strokeAlign` 展开成 band contour（inside 取交、outside 取差），`fill-rule="evenodd"` 填充，与 shape 同一路径，不再需要 clip/双倍宽度。
+- `textMode=Native` 且作者有 GlyphRun 的 Text 已由 prepared 发射：一个 `<text>` 带原文、`font-family`、`renderFontSize`、faux、`xml:space`、`direction`，位置取首字形原点，不再依赖文本编码器。
+- 仍留在文本编码器的只有「Text 没有作者 GlyphRun」这一种：此时源 prepare 不产出字形（系统字体未解析），prepared 无内容可发射，文本编码器按原文输出以保持可读。这与运行时「无字形即不绘制」不一致，是否保留待定。
 
 关闭动作：
 
-1. 把 Native 原文与无 GlyphRun 的 Text 纳入 prepared（按行分组，逐行 `<text>` + `tspan`），删除文本编码器的对应分支。
+1. 决定「无字形文本」的输出契约：与运行时一致（不发射）还是保留可读原文；据此删除文本编码器或把它降级为独立文档化例外。
 2. 内容动画的 `d` 轨道改由 prepared 快照生成，删除动画 authored 分支。
 3. 删除 `processVectorScope`、`writeElements`、`writeLayerContents` 及其调用点（`SVGExporter.cpp:9019`、`:9088`）。
 4. 失败改按 G2 处理，不保留「作者向量兜底」。
