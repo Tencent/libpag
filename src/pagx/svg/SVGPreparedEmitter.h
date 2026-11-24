@@ -90,18 +90,27 @@ struct SVGPreparedLeafKeyHash {
 /** Advances a per-geometry glyph cursor so run-split draw ops keep a text-global ordinal. */
 using SVGPreparedGlyphCursors = std::unordered_map<size_t, size_t>;
 
-/** A sampled per-leaf opacity track; values are relative to the t=0 prepared glyph alpha. */
+/** SMIL timing shared by every sampled leaf track, taken from the source animation clock. */
+struct SVGLeafTiming {
+  double durationSeconds = 0;
+  std::string begin = {};
+  bool repeatIndefinite = false;
+  bool mirror = false;
+  bool paused = false;
+};
+
+/** A sampled per-leaf opacity track; values are the absolute scope / painter / glyph alpha. */
 struct SVGPreparedLeafOpacityTrack {
   std::vector<double> keyTimes = {};
   std::vector<double> values = {};
-  double durationSeconds = 0;
+  SVGLeafTiming timing = {};
 };
 
 /** A sampled per-glyph placement track; matrices are absolute geometry-to-layer transforms. */
 struct SVGPreparedLeafTransformTrack {
   std::vector<double> keyTimes = {};
   std::vector<tgfx::Matrix> matrices = {};
-  double durationSeconds = 0;
+  SVGLeafTiming timing = {};
   /** Emits component-wise matrix interpolation instead of the decomposed transform parts. */
   bool matrixValues = false;
 };
@@ -116,7 +125,7 @@ struct SVGPreparedLeafPaintTrack {
   bool hasColor = false;
   bool hasAlpha = false;
   bool hasWidth = false;
-  double durationSeconds = 0;
+  SVGLeafTiming timing = {};
 };
 
 /** Three-state result of one prepared draw emission; ValidEmpty is not a failure. */

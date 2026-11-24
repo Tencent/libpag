@@ -464,7 +464,10 @@ bool SVGPreparedEmitter::preparePaint(const tgfx::VectorPaintSnapshot& snapshot,
       return report("prepared-alpha-factor", "Prepared scope alpha factors must be finite.", true);
     }
   }
-  value->alpha = snapshot.scopePainterAlpha * (excludeGlyphAlpha ? 1.0f : snapshot.glyphAlpha);
+  // A leaf with an animated opacity track carries its whole scope / glyph alpha in that track, so
+  // the static attribute keeps only the shader's own color alpha. Keeping the static scope factor
+  // here would multiply it twice and would also freeze a t=0 scope alpha of zero.
+  value->alpha = excludeGlyphAlpha ? 1.0f : snapshot.scopePainterAlpha * snapshot.glyphAlpha;
   if (!std::isfinite(value->alpha)) {
     return report("prepared-paint-alpha", "Prepared paint alpha overflowed.", true);
   }
@@ -824,8 +827,8 @@ void SVGPreparedEmitter::leafAttributes(XMLBuilder& out, const tgfx::VectorDrawO
 
 static bool WriteSampledPaintAnimate(XMLBuilder& out, const char* attribute,
                                      const std::vector<std::string>& values,
-                                     const std::string& keyTimes, double durationSeconds) {
-  if (values.empty() || durationSeconds <= 0) {
+                                     const std::string& keyTimes, const SVGLeafTiming& timing) {
+  if (values.empty() || timing.durationSeconds <= 0) {
     return false;
   }
   out.openElement("animate");
@@ -840,7 +843,13 @@ static bool WriteSampledPaintAnimate(XMLBuilder& out, const char* attribute,
   out.addRequiredAttribute("values", joined);
   out.addRequiredAttribute("keyTimes", keyTimes);
   out.addAttribute("calcMode", "linear");
-  out.addAttribute("dur", FloatToString(static_cast<float>(durationSeconds)) + "s");
+  out.addAttribute("dur", FloatToString(static_cast<float>(timing.durationSeconds)) + "s");
+  if (!timing.begin.empty()) {
+    out.addAttribute("begin", timing.begin);
+  }
+  if (timing.repeatIndefinite) {
+    out.addAttribute("repeatCount", "indefinite");
+  }
   out.addAttribute("fill", "freeze");
   out.closeElementSelfClosing();
   return true;
@@ -878,7 +887,7 @@ bool SVGPreparedEmitter::attachLeafAnimations(XMLBuilder& out, const SVGPrepared
   out.closeElementStart();
   if (opacityTrack != nullptr && !opacityTrack->values.empty() &&
       opacityTrack->keyTimes.size() == opacityTrack->values.size() &&
-      opacityTrack->durationSeconds > 0) {
+      opacityTrack->timing.durationSeconds > 0) {
     out.openElement("animate");
     out.addRequiredAttribute("attributeName", "opacity");
     std::string values;
@@ -898,7 +907,14 @@ bool SVGPreparedEmitter::attachLeafAnimations(XMLBuilder& out, const SVGPrepared
     }
     out.addRequiredAttribute("keyTimes", keyTimes);
     out.addAttribute("calcMode", "linear");
-    out.addAttribute("dur", FloatToString(static_cast<float>(opacityTrack->durationSeconds)) + "s");
+    out.addAttribute("dur",
+                     FloatToString(static_cast<float>(opacityTrack->timing.durationSeconds)) + "s");
+    if (!opacityTrack->timing.begin.empty()) {
+      out.addAttribute("begin", opacityTrack->timing.begin);
+    }
+    if (opacityTrack->timing.repeatIndefinite) {
+      out.addAttribute("repeatCount", "indefinite");
+    }
     out.addAttribute("fill", "freeze");
     out.closeElementSelfClosing();
   }
@@ -907,7 +923,7 @@ bool SVGPreparedEmitter::attachLeafAnimations(XMLBuilder& out, const SVGPrepared
       return false;
     }
   }
-  if (paintTrack != nullptr && paintTrack->durationSeconds > 0) {
+  if (paintTrack != nullptr && paintTrack->timing.durationSeconds > 0) {
     std::string keyTimes;
     for (size_t i = 0; i < paintTrack->keyTimes.size(); ++i) {
       if (i > 0) {
@@ -917,7 +933,7 @@ bool SVGPreparedEmitter::attachLeafAnimations(XMLBuilder& out, const SVGPrepared
     }
     if (paintTrack->hasColor) {
       WriteSampledPaintAnimate(out, paintTrack->stroke ? "stroke" : "fill", paintTrack->colors,
-                               keyTimes, paintTrack->durationSeconds);
+                               keyTimes, paintTrack->timing);
     }
     if (paintTrack->hasAlpha) {
       std::vector<std::string> values = {};
@@ -926,7 +942,7 @@ bool SVGPreparedEmitter::attachLeafAnimations(XMLBuilder& out, const SVGPrepared
         values.push_back(FloatToString(static_cast<float>(alpha)));
       }
       WriteSampledPaintAnimate(out, paintTrack->stroke ? "stroke-opacity" : "fill-opacity", values,
-                               keyTimes, paintTrack->durationSeconds);
+                               keyTimes, paintTrack->timing);
     }
     if (paintTrack->hasWidth) {
       std::vector<std::string> values = {};
@@ -934,7 +950,7 @@ bool SVGPreparedEmitter::attachLeafAnimations(XMLBuilder& out, const SVGPrepared
       for (double width : paintTrack->strokeWidths) {
         values.push_back(FloatToString(static_cast<float>(width)));
       }
-      WriteSampledPaintAnimate(out, "stroke-width", values, keyTimes, paintTrack->durationSeconds);
+      WriteSampledPaintAnimate(out, "stroke-width", values, keyTimes, paintTrack->timing);
     }
   }
   if (textContent != nullptr && textContent[0] != '\0') {
@@ -947,7 +963,7 @@ bool SVGPreparedEmitter::attachLeafAnimations(XMLBuilder& out, const SVGPrepared
 bool SVGPreparedEmitter::emitTransformAnimates(XMLBuilder& out,
                                                const SVGPreparedLeafTransformTrack& track) {
   if (track.matrices.empty() || track.keyTimes.size() != track.matrices.size() ||
-      track.durationSeconds <= 0) {
+      track.timing.durationSeconds <= 0) {
     return false;
   }
   if (track.matrixValues) {
@@ -969,7 +985,14 @@ bool SVGPreparedEmitter::emitTransformAnimates(XMLBuilder& out,
     out.addRequiredAttribute("values", values);
     out.addRequiredAttribute("keyTimes", keyTimes);
     out.addAttribute("calcMode", "linear");
-    out.addRequiredAttribute("dur", FloatToString(static_cast<float>(track.durationSeconds)) + "s");
+    out.addRequiredAttribute("dur",
+                             FloatToString(static_cast<float>(track.timing.durationSeconds)) + "s");
+    if (!track.timing.begin.empty()) {
+      out.addAttribute("begin", track.timing.begin);
+    }
+    if (track.timing.repeatIndefinite) {
+      out.addAttribute("repeatCount", "indefinite");
+    }
     out.addAttribute("fill", "freeze");
     out.closeElementSelfClosing();
     return !out.failed();
@@ -1023,7 +1046,13 @@ bool SVGPreparedEmitter::emitTransformAnimates(XMLBuilder& out,
     out.addRequiredAttribute("values", values);
     out.addRequiredAttribute("keyTimes", keyTimes);
     out.addAttribute("calcMode", "linear");
-    out.addAttribute("dur", FloatToString(static_cast<float>(track.durationSeconds)) + "s");
+    out.addAttribute("dur", FloatToString(static_cast<float>(track.timing.durationSeconds)) + "s");
+    if (!track.timing.begin.empty()) {
+      out.addAttribute("begin", track.timing.begin);
+    }
+    if (track.timing.repeatIndefinite) {
+      out.addAttribute("repeatCount", "indefinite");
+    }
     out.addAttribute("fill", "freeze");
     out.closeElementSelfClosing();
   }
@@ -1459,9 +1488,27 @@ const Woff2FontResult* SVGPreparedEmitter::matchedFont(const tgfx::Font& font,
   return &result->second;
 }
 
+// Counts the Unicode scalar values of a UTF-8 string so the authored text can be compared with the
+// prepared glyph count. A string whose codepoints and glyphs disagree cannot be re-typeset as one
+// <text> without changing the visible characters.
+static size_t Utf8CodepointCount(const std::string& text) {
+  size_t count = 0;
+  for (size_t i = 0; i < text.size(); i++) {
+    auto byte = static_cast<unsigned char>(text[i]);
+    if ((byte & 0xC0) == 0x80) {
+      continue;
+    }
+    count++;
+  }
+  return count;
+}
+
 // Native keeps the authored string so the target can re-typeset it; the prepared glyphs only
 // supply the line origin and the paint. Only a single-line run of one family qualifies, because a
-// wrapped or mixed-family string needs per-line or per-run hosts.
+// wrapped or mixed-family string needs per-line or per-run hosts. The authored string is also only
+// reusable when the actual glyph layout follows the run's own advances: a sparse positions array or
+// per-glyph placement would be replaced by the target's typesetting, so the run must fall back to
+// Fidelity instead of claiming Native.
 bool SVGPreparedEmitter::canEmitNativeText(const tgfx::VectorDrawOp& op, size_t paintIndex,
                                            size_t glyphIndex, const tgfx::GlyphRun& run) const {
   const auto* source = authoredText(op.sourceTag);
@@ -1475,14 +1522,40 @@ bool SVGPreparedEmitter::canEmitNativeText(const tgfx::VectorDrawOp& op, size_t 
   if (!source->glyphRuns.empty() && run.glyphCount != source->glyphRuns.front()->glyphs.size()) {
     return false;
   }
+  // Every authored character must map to exactly one prepared glyph, otherwise ligatures or
+  // combining marks would be re-shaped into a different sequence.
+  if (Utf8CodepointCount(source->text) != run.glyphCount) {
+    return false;
+  }
   const auto& paint = op.paints[paintIndex];
   if (paint.pathEffect || paint.strokeAlign != tgfx::StrokeAlign::Center) {
     return false;
   }
-  auto matrix = GlyphMatrix(run, 0);
-  if (matrix.getScaleX() != 1 || matrix.getScaleY() != 1 || matrix.getSkewX() != 0 ||
-      matrix.getSkewY() != 0) {
+  auto tolerance =
+      std::isfinite(options.animation.maxPositionError) && options.animation.maxPositionError > 0
+          ? options.animation.maxPositionError
+          : 0.25f;
+  auto origin = GlyphMatrix(run, 0);
+  if (origin.getScaleX() != 1 || origin.getScaleY() != 1 || origin.getSkewX() != 0 ||
+      origin.getSkewY() != 0) {
     return false;
+  }
+  // The target lays the string out from the run's own advances, so the prepared placement must
+  // match that sequence. A moved, rotated or sparse-positioned glyph would drop its placement.
+  double expectedX = origin.getTranslateX();
+  for (size_t index = 0; index < run.glyphCount; index++) {
+    auto matrix = GlyphMatrix(run, index);
+    if (matrix.getScaleX() != 1 || matrix.getScaleY() != 1 || matrix.getSkewX() != 0 ||
+        matrix.getSkewY() != 0) {
+      return false;
+    }
+    if (index > 0) {
+      expectedX += run.font.getAdvance(run.glyphs[index - 1]);
+    }
+    if (std::fabs(matrix.getTranslateX() - expectedX) > tolerance ||
+        std::fabs(matrix.getTranslateY() - origin.getTranslateY()) > tolerance) {
+      return false;
+    }
   }
   for (size_t index = 0; index < run.glyphCount; index++) {
     auto leafGlyph = glyphIndex + index;
@@ -1864,14 +1937,7 @@ bool SVGPreparedEmitter::emitBitmapGlyph(XMLBuilder& out, const tgfx::VectorDraw
 
 bool SVGPreparedEmitter::emitGlyphs(XMLBuilder& out, const tgfx::VectorDrawOp& op,
                                     size_t paintIndex, float alpha) {
-  if (options.textMode == SVGTextExportMode::Native && !nativeFallbackReported) {
-    if (!report("prepared-native-layout-unproven",
-                "Owned glyph IDs have no proven original-text mapping; Fidelity preserves layout.",
-                false, "expanded")) {
-      return false;
-    }
-    nativeFallbackReported = true;
-  }
+  bool emittedNative = false;
   size_t glyphIndex = TakeGlyphOrdinal(op, &glyphCursors);
   for (const auto& run : *op.textBlob) {
     if (run.glyphCount == 0 || run.font.getSize() == 0) {
@@ -1894,7 +1960,9 @@ bool SVGPreparedEmitter::emitGlyphs(XMLBuilder& out, const tgfx::VectorDrawOp& o
                                 alpha)) {
               return false;
             }
-            return checkOutput(out);
+            emittedNative = true;
+            glyphIndex += run.glyphCount;
+            continue;
           }
           if (!emitTextRun(out, op, paintIndex, glyphIndex, run, runGeometry, runValue, alpha)) {
             return false;
@@ -1965,6 +2033,17 @@ bool SVGPreparedEmitter::emitGlyphs(XMLBuilder& out, const tgfx::VectorDrawOp& o
         return false;
       }
     }
+  }
+  if (options.textMode == SVGTextExportMode::Native && !emittedNative && !nativeFallbackReported) {
+    // Native was requested but no run proved that the target can reproduce the actual layout, so
+    // the glyphs were emitted as Fidelity output instead of re-typeset text.
+    if (!report("prepared-native-layout-unproven",
+                "Native text was requested but the prepared glyph layout cannot be reproduced by "
+                "re-typesetting; Fidelity output preserves the actual layout.",
+                false, "expanded")) {
+      return false;
+    }
+    nativeFallbackReported = true;
   }
   return checkOutput(out);
 }

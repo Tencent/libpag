@@ -550,6 +550,24 @@ static Matrix InvertAffineMatrix(const Matrix& matrix) {
   return result;
 }
 
+// Rejects a singular matrix instead of substituting identity, so callers can report the failure.
+static bool TryInvertAffineMatrix(const Matrix& matrix, Matrix* result) {
+  double determinant =
+      static_cast<double>(matrix.a) * matrix.d - static_cast<double>(matrix.b) * matrix.c;
+  if (determinant == 0 || !std::isfinite(determinant)) {
+    return false;
+  }
+  double inverse = 1 / determinant;
+  result->a = static_cast<float>(matrix.d * inverse);
+  result->b = static_cast<float>(-matrix.b * inverse);
+  result->c = static_cast<float>(-matrix.c * inverse);
+  result->d = static_cast<float>(matrix.a * inverse);
+  result->tx = -(result->a * matrix.tx + result->c * matrix.ty);
+  result->ty = -(result->b * matrix.tx + result->d * matrix.ty);
+  return std::isfinite(result->a) && std::isfinite(result->b) && std::isfinite(result->c) &&
+         std::isfinite(result->d) && std::isfinite(result->tx) && std::isfinite(result->ty);
+}
+
 using TextOpacitySamples =
     std::vector<std::unordered_map<SVGPreparedLeafKey, double, SVGPreparedLeafKeyHash>>;
 using TextLeafGlyphMap = std::unordered_map<SVGPreparedLeafKey, size_t, SVGPreparedLeafKeyHash>;
@@ -1114,6 +1132,34 @@ class SVGWriter {
     std::vector<GlyphTransformOverride> glyphTransforms = {};
   };
 
+  // One deferred output emitted after the whole element list has been applied. TextModifiers only
+  // mutate already captured geometry, so a painter that appeared before a modifier still paints the
+  // modifier's final result; emitting each painter at the end in author order reproduces the source
+  // "apply every element, then draw every captured painter" rule.
+  struct PendingOutput {
+    enum class Kind { Paint, TextBoxGroup };
+    Kind kind = Kind::Paint;
+    FillStrokeInfo fs = {};
+    size_t begin = 0;
+    size_t end = 0;
+    const Repeater* copyRepeater = nullptr;
+    size_t copyIndex = 0;
+    float copyFactor = 1.0f;
+    const TextBox* textBox = nullptr;
+    std::vector<Element*> elements = {};
+    Matrix transform = {};
+    float alpha = 1.0f;
+    bool wrapTransform = false;
+    const Group* animatedBox = nullptr;
+    Matrix parentTransform = {};
+  };
+
+  // Emits every deferred painter / native text box in the order it was captured.
+  void flushPendingOutputs(SVGBuilder& out, const std::vector<AccumulatedGeometry>& accumulator);
+
+  // Deferred painters / native text boxes of the element list currently being applied.
+  std::vector<PendingOutput> _pendingOutputs = {};
+
   // Layer / element writing
   void writeLayerContents(SVGBuilder& out, const Layer* layer, const Matrix& transform = {},
                           float alpha = 1.0f,
@@ -1214,9 +1260,13 @@ class SVGWriter {
                                 const Rect& shapeBounds = {});
 
   // Filter defs (write to _defs)
+  // Returns an alpha-only input for the next filter stage: SourceAlpha for the original graphic,
+  // otherwise a feColorMatrix that keeps the current chain output's alpha channel so chained
+  // shadows consume the previous result instead of always the untouched source.
+  std::string alphaChainInput(const std::string& source, int* alphaIndex);
   void writeShadowBlurAndOffset(float blurX, float blurY, float offsetX, float offsetY,
                                 const std::string& blurResult, const std::string& offsetResult,
-                                const Node* owner, float spread);
+                                const Node* owner, float spread, const std::string& alphaInput);
   void writeShadowColorMatrix(const Color& c, const std::string& inResult,
                               const std::string& outResult, const Node* owner);
   // Emits a drop-shadow fragment (blur + offset + color matrix) and returns the
@@ -1224,13 +1274,13 @@ class SVGWriter {
   // DropShadowStyle which differ only in source node type.
   std::string writeDropShadowFragment(float blurX, float blurY, float offsetX, float offsetY,
                                       const Color& color, int shadowIndex, const Node* owner,
-                                      float spread);
+                                      float spread, const std::string& alphaInput);
   // Emits an inner-shadow fragment (blur + offset + invert composite + color matrix)
   // and returns the result name of the final colored inner shadow. Shared between
   // InnerShadowFilter and InnerShadowStyle.
   std::string writeInnerShadowFragment(float blurX, float blurY, float offsetX, float offsetY,
                                        const Color& color, int shadowIndex, const Node* owner,
-                                       float spread);
+                                       float spread, const std::string& alphaInput);
   // Image-transforming filter primitives. Each reads from `currentSource` and
   // updates it to its own result so that a chain of filters (e.g. Blur →
   // ColorMatrix → Blend) flows through consecutive primitives rather than
@@ -1676,8 +1726,18 @@ std::string SVGWriter::writeImagePatternDef(const ImagePattern* pattern, const R
       (pattern->tileModeX == TileMode::Mirror || pattern->tileModeY == TileMode::Mirror ||
        pattern->tileModeX == TileMode::Clamp || pattern->tileModeY == TileMode::Clamp);
 
-  // Try baking for unsupported tile modes (Mirror, Clamp)
+  // Mirror and Clamp have no portable SVG primitive, so they need a new effect bitmap. The static
+  // policy decides what that means: VectorOnly forbids adding one, PreserveAppearance must produce
+  // it or fail, and only BestEffort may keep an explicitly reported approximation.
   if (needsBaking && !shapeBounds.isEmpty()) {
+    if (_rejectUnsupported) {
+      addWarning(
+          "ImagePattern with Mirror/Clamp tiling was rejected by staticPolicy VectorOnly: it "
+          "requires a newly rendered effect bitmap.",
+          "unsupported-feature", SVGDiagnosticAction::Rejected);
+      _rejected = true;
+      return {};
+    }
     int w = static_cast<int>(ceilf(shapeBounds.width));
     int h = static_cast<int>(ceilf(shapeBounds.height));
     float pixelScale = _rasterScale;
@@ -1706,7 +1766,8 @@ std::string SVGWriter::writeImagePatternDef(const ImagePattern* pattern, const R
       if (_context->budget != nullptr &&
           !_context->budget->consume(SVGBudgetKind::EncodedBytes, tiled.encodedData->size())) {
         addWarning("ImagePattern bake exceeds the encoded byte budget; the fill is empty.",
-                   "budget-exceeded");
+                   "budget-exceeded", SVGDiagnosticAction::Rejected);
+        _rejected = true;
         return {};
       }
       std::string base64Data = Base64Encode(tiled.encodedData->bytes(), tiled.encodedData->size());
@@ -1731,15 +1792,23 @@ std::string SVGWriter::writeImagePatternDef(const ImagePattern* pattern, const R
       _defs->closeElement();
       return "url(#" + defId + ")";
     }
-    // Baking failed for Mirror/Clamp. SVG has no native equivalent for those wrap
-    // modes, so the fall-through below either degrades them to Repeat (when the
-    // other axis is Repeat) or paints a single tile across the shape. Surface the
-    // semantic loss explicitly instead of silently picking the Repeat path.
+    if (_bakeUnsupported) {
+      // PreserveAppearance cannot turn a failed bake into a silently different appearance.
+      addWarning(
+          "ImagePattern Mirror/Clamp bake failed under staticPolicy PreserveAppearance; the "
+          "fill cannot be preserved (" +
+              tiled.reason + ").",
+          "unsupported-feature", SVGDiagnosticAction::Rejected);
+      _rejected = true;
+      return {};
+    }
+    // BestEffort reports the semantic loss instead of silently picking another wrap mode.
     addWarning(needsNativeTiling
                    ? "ImagePattern: Mirror/Clamp tile bake failed; the Mirror/Clamp axis "
                      "falls back to Repeat tiling and loses its wrap mode."
                    : "ImagePattern: Mirror/Clamp tile bake failed; falling back to a single "
-                     "image fill, the Mirror/Clamp wrap mode will be lost.");
+                     "image fill, the Mirror/Clamp wrap mode will be lost.",
+               "unsupported-feature", SVGDiagnosticAction::Approximated);
   }
 
   // Fall back to native SVG pattern handling for Repeat mode and non-bakeable cases.
@@ -1874,10 +1943,10 @@ std::string SVGWriter::getColorSourceRef(const ColorSource* source, float* outAl
 void SVGWriter::writeShadowBlurAndOffset(float blurX, float blurY, float offsetX, float offsetY,
                                          const std::string& blurResult,
                                          const std::string& offsetResult, const Node* owner,
-                                         float spread) {
+                                         float spread, const std::string& alphaInput) {
   // A non-zero spread grows or shrinks the shadow silhouette before it is blurred, which is what
   // feMorphology does; without it a spread style renders like a plain shadow.
-  std::string blurInput = "SourceAlpha";
+  std::string blurInput = alphaInput;
   bool spreadAnimated = owner != nullptr && _animWriter.HasSpreadAnimates(owner);
   int spreadDirection = spread > 0.0f ? 1 : (spread < 0.0f ? -1 : 1);
   if (spreadAnimated) {
@@ -1896,7 +1965,7 @@ void SVGWriter::writeShadowBlurAndOffset(float blurX, float blurY, float offsetX
   if (spread != 0.0f || spreadAnimated) {
     std::string morphResult = blurResult + "Spread";
     _defs->openElement("feMorphology");
-    _defs->addAttribute("in", "SourceAlpha");
+    _defs->addAttribute("in", alphaInput);
     _defs->addAttribute("operator", spreadDirection > 0 ? "dilate" : "erode");
     _defs->addAttribute("radius", FloatToString(std::fabs(spread)));
     _defs->addAttribute("result", morphResult);
@@ -1970,34 +2039,53 @@ void SVGWriter::writeShadowColorMatrix(const Color& c, const std::string& inResu
   }
 }
 
+std::string SVGWriter::alphaChainInput(const std::string& source, int* alphaIndex) {
+  if (source.empty() || source == "SourceGraphic") {
+    return "SourceAlpha";
+  }
+  // Keep only the alpha channel: the shadow silhouette is the alpha of the previous stage's full
+  // output, which may already carry its own color and offset.
+  auto idx = std::to_string((*alphaIndex)++);
+  std::string result = "chainAlpha" + idx;
+  _defs->openElement("feColorMatrix");
+  _defs->addAttribute("in", source);
+  _defs->addAttribute("type", "matrix");
+  _defs->addAttribute("values", "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0");
+  _defs->addAttribute("result", result);
+  _defs->closeElementSelfClosing();
+  return result;
+}
+
 std::string SVGWriter::writeDropShadowFragment(float blurX, float blurY, float offsetX,
                                                float offsetY, const Color& color, int shadowIndex,
-                                               const Node* owner, float spread) {
+                                               const Node* owner, float spread,
+                                               const std::string& alphaInput) {
   std::string idx = std::to_string(shadowIndex);
   std::string offsetResult = "shadowOffset" + idx;
   std::string shadowResult = "shadow" + idx;
   writeShadowBlurAndOffset(blurX, blurY, offsetX, offsetY, "shadowBlur" + idx, offsetResult, owner,
-                           spread);
+                           spread, alphaInput);
   writeShadowColorMatrix(color, offsetResult, shadowResult, owner);
   return shadowResult;
 }
 
 std::string SVGWriter::writeInnerShadowFragment(float blurX, float blurY, float offsetX,
                                                 float offsetY, const Color& color, int shadowIndex,
-                                                const Node* owner, float spread) {
+                                                const Node* owner, float spread,
+                                                const std::string& alphaInput) {
   std::string idx = std::to_string(shadowIndex);
   std::string offsetResult = "innerOffset" + idx;
   std::string compositeResult = "innerComposite" + idx;
   std::string shadowResult = "innerShadow" + idx;
   writeShadowBlurAndOffset(blurX, blurY, offsetX, offsetY, "innerBlur" + idx, offsetResult, owner,
-                           spread);
+                           spread, alphaInput);
 
   // Inner shadow carves away the offset/blurred alpha from inside the source:
-  // result = k1*S*O + k2*S = S*(1 - O), where S = SourceAlpha, O = offsetResult.
+  // result = k1*S*O + k2*S = S*(1 - O), where S is the incoming alpha and O = offsetResult.
   // This keeps only the portion of the source that is NOT covered by the offset
   // blur, producing the shadow along the inner edge opposite the offset direction.
   _defs->openElement("feComposite");
-  _defs->addAttribute("in", "SourceAlpha");
+  _defs->addAttribute("in", alphaInput);
   _defs->addAttribute("in2", offsetResult);
   _defs->addAttribute("operator", "arithmetic");
   _defs->addAttribute("k1", "-1");
@@ -2419,6 +2507,7 @@ void SVGWriter::writeFilterList(const std::vector<LayerFilter*>& filters, int& s
   int colorMatrixIndex = 0;
   int blurIndex = 0;
   int noiseIndex = 0;
+  int alphaIndex = 0;
   for (const auto* filter : filters) {
     switch (filter->nodeType()) {
       case NodeType::BlurFilter: {
@@ -2440,11 +2529,12 @@ void SVGWriter::writeFilterList(const std::vector<LayerFilter*>& filters, int& s
       }
       case NodeType::DropShadowFilter: {
         auto shadow = static_cast<const DropShadowFilter*>(filter);
-        // Filters chain: the shadow becomes the new input for whatever follows, so a blur after a
-        // drop shadow blurs the shadow too instead of reading the pre-shadow source.
+        // Filters chain: the shadow reads the alpha of the previous stage's complete output, so a
+        // second shadow accumulates the first one's offset instead of restarting from the source.
+        std::string alphaInput = alphaChainInput(currentSource, &alphaIndex);
         std::string shadowResult =
             writeDropShadowFragment(shadow->blurX, shadow->blurY, shadow->offsetX, shadow->offsetY,
-                                    shadow->color, shadowIndex++, filter, 0.0f);
+                                    shadow->color, shadowIndex++, filter, 0.0f, alphaInput);
         bool shadowOnly = shadow->shadowOnly;
         if (_shadowOverrides != nullptr) {
           auto iter = _shadowOverrides->shadowOnly.find(filter);
@@ -2457,9 +2547,10 @@ void SVGWriter::writeFilterList(const std::vector<LayerFilter*>& filters, int& s
       }
       case NodeType::InnerShadowFilter: {
         auto shadow = static_cast<const InnerShadowFilter*>(filter);
+        std::string alphaInput = alphaChainInput(currentSource, &alphaIndex);
         std::string shadowResult =
             writeInnerShadowFragment(shadow->blurX, shadow->blurY, shadow->offsetX, shadow->offsetY,
-                                     shadow->color, shadowIndex++, filter, 0.0f);
+                                     shadow->color, shadowIndex++, filter, 0.0f, alphaInput);
         bool shadowOnly = shadow->shadowOnly;
         if (_shadowOverrides != nullptr) {
           auto iter = _shadowOverrides->shadowOnly.find(filter);
@@ -2500,9 +2591,9 @@ void SVGWriter::writeStyleList(const std::vector<LayerStyle*>& styles, int& shad
     switch (style->nodeType()) {
       case NodeType::DropShadowStyle: {
         auto shadow = static_cast<const DropShadowStyle*>(style);
-        auto result =
-            writeDropShadowFragment(shadow->blurX, shadow->blurY, shadow->offsetX, shadow->offsetY,
-                                    shadow->color, shadowIndex++, style, shadow->spread);
+        auto result = writeDropShadowFragment(shadow->blurX, shadow->blurY, shadow->offsetX,
+                                              shadow->offsetY, shadow->color, shadowIndex++, style,
+                                              shadow->spread, "SourceAlpha");
         bool showBehind = shadow->showBehindLayer;
         if (_shadowOverrides != nullptr) {
           auto iter = _shadowOverrides->showBehind.find(style);
@@ -2526,9 +2617,9 @@ void SVGWriter::writeStyleList(const std::vector<LayerStyle*>& styles, int& shad
       }
       case NodeType::InnerShadowStyle: {
         auto shadow = static_cast<const InnerShadowStyle*>(style);
-        agg.innerShadowResults.push_back(
-            writeInnerShadowFragment(shadow->blurX, shadow->blurY, shadow->offsetX, shadow->offsetY,
-                                     shadow->color, shadowIndex++, style, shadow->spread));
+        agg.innerShadowResults.push_back(writeInnerShadowFragment(
+            shadow->blurX, shadow->blurY, shadow->offsetX, shadow->offsetY, shadow->color,
+            shadowIndex++, style, shadow->spread, "SourceAlpha"));
         agg.needSourceGraphic = true;
         break;
       }
@@ -2689,6 +2780,10 @@ std::string SVGWriter::writeFilterAndStyleDefs(const std::vector<LayerFilter*>& 
   float marginTop = 0;
   float marginBottom = 0;
   constexpr float BLUR_MULTIPLIER = 3.0f;
+  // Chained shadows consume the previous stage's offset output, so their displacement and blur
+  // accumulate across the chain instead of being measured one filter at a time.
+  float accumulatedOffsetX = 0;
+  float accumulatedOffsetY = 0;
 
   for (const auto* filter : filters) {
     switch (filter->nodeType()) {
@@ -2696,10 +2791,10 @@ std::string SVGWriter::writeFilterAndStyleDefs(const std::vector<LayerFilter*>& 
         auto blur = static_cast<const BlurFilter*>(filter);
         float ex = _animWriter.MaxChannelValue(blur, "blurX", blur->blurX) * BLUR_MULTIPLIER;
         float ey = _animWriter.MaxChannelValue(blur, "blurY", blur->blurY) * BLUR_MULTIPLIER;
-        marginLeft = std::max(marginLeft, ex);
-        marginRight = std::max(marginRight, ex);
-        marginTop = std::max(marginTop, ey);
-        marginBottom = std::max(marginBottom, ey);
+        marginLeft = std::max(marginLeft, ex + accumulatedOffsetX);
+        marginRight = std::max(marginRight, ex + accumulatedOffsetX);
+        marginTop = std::max(marginTop, ey + accumulatedOffsetY);
+        marginBottom = std::max(marginBottom, ey + accumulatedOffsetY);
         break;
       }
       case NodeType::DropShadowFilter: {
@@ -2709,10 +2804,12 @@ std::string SVGWriter::writeFilterAndStyleDefs(const std::vector<LayerFilter*>& 
         // The region covers the whole animation, so both sides grow by the largest offset seen.
         float offsetX = _animWriter.MaxChannelMagnitude(shadow, "offsetX", shadow->offsetX);
         float offsetY = _animWriter.MaxChannelMagnitude(shadow, "offsetY", shadow->offsetY);
-        marginLeft = std::max(marginLeft, ex + offsetX);
-        marginRight = std::max(marginRight, ex + offsetX);
-        marginTop = std::max(marginTop, ey + offsetY);
-        marginBottom = std::max(marginBottom, ey + offsetY);
+        accumulatedOffsetX += offsetX;
+        accumulatedOffsetY += offsetY;
+        marginLeft = std::max(marginLeft, ex + accumulatedOffsetX);
+        marginRight = std::max(marginRight, ex + accumulatedOffsetX);
+        marginTop = std::max(marginTop, ey + accumulatedOffsetY);
+        marginBottom = std::max(marginBottom, ey + accumulatedOffsetY);
         break;
       }
       default:
@@ -5776,21 +5873,21 @@ void SVGWriter::processVectorScope(SVGBuilder& out, const std::vector<Element*>&
         if (!acceptAnyPlacement && painterPlacement != targetPlacement) {
           break;
         }
-        // Every entry carries the alpha of the scope it was collected in, so geometry keeps a
-        // Group's alpha even when the painter that finally draws it sits outside that Group.
-        for (size_t i = scopeStart; i < accumulator.size(); ++i) {
-          const auto& entry = accumulator[i];
-          RepeaterCopyContext copyContext = {};
-          const RepeaterCopyContext* previousCopy = _pendingRepeaterCopy;
-          if (entry.copyRepeater != nullptr) {
-            copyContext.repeater = entry.copyRepeater;
-            copyContext.copyIndex = entry.copyIndex;
-            copyContext.factor = entry.copyFactor;
-            _pendingRepeaterCopy = &copyContext;
-          }
-          emitGeometryWithFs(out, entry, painterFs, entry.alpha);
-          _pendingRepeaterCopy = previousCopy;
+        // Painters are captured here but emitted after the whole element list has been applied, so
+        // a TextModifier that follows the painter still contributes its final paint. Capturing the
+        // geometry range at this point keeps the source rule that a painter only draws geometry
+        // that already existed when it was applied.
+        PendingOutput pending = {};
+        pending.kind = PendingOutput::Kind::Paint;
+        pending.fs = painterFs;
+        pending.begin = scopeStart;
+        pending.end = accumulator.size();
+        if (_pendingRepeaterCopy != nullptr) {
+          pending.copyRepeater = _pendingRepeaterCopy->repeater;
+          pending.copyIndex = _pendingRepeaterCopy->copyIndex;
+          pending.copyFactor = _pendingRepeaterCopy->factor;
         }
+        _pendingOutputs.push_back(std::move(pending));
         break;
       }
       case NodeType::Rectangle:
@@ -5847,16 +5944,16 @@ void SVGWriter::processVectorScope(SVGBuilder& out, const std::vector<Element*>&
           // The native path emits independent <text>/<tspan> elements with the box transform
           // already baked in, so an animated box needs a wrapper that carries the delta between
           // the animated and static transforms.
-          bool wrapTransform = _animWriter.HasGroupAnimates(animatedBox);
-          if (wrapTransform) {
-            out.openElement("g");
-            out.closeElementStart();
-            _animWriter.WriteWrapTransformAnimates(out, animatedBox, transform, tbMatrix);
-          }
-          writeTextBoxGroup(out, tb, innerWalked, tbMatrix, tbAlpha);
-          if (wrapTransform) {
-            out.closeElement();
-          }
+          PendingOutput pending = {};
+          pending.kind = PendingOutput::Kind::TextBoxGroup;
+          pending.textBox = tb;
+          pending.elements = innerWalked;
+          pending.transform = tbMatrix;
+          pending.alpha = tbAlpha;
+          pending.parentTransform = transform;
+          pending.animatedBox = animatedBox;
+          pending.wrapTransform = _animWriter.HasGroupAnimates(animatedBox);
+          _pendingOutputs.push_back(std::move(pending));
         }
         break;
       }
@@ -5888,11 +5985,31 @@ void SVGWriter::processVectorScope(SVGBuilder& out, const std::vector<Element*>&
         break;
       }
       case NodeType::TextPath: {
+        // The source TextPath lays out every glyph collected in its scope as one sequence, so
+        // forcing alignment across several Text nodes distributes them along the whole path
+        // instead of restarting at the first margin for each Text.
         auto* textPath = static_cast<const TextPath*>(element);
-        for (size_t i = scopeStart; i < accumulator.size(); ++i) {
-          auto& entry = accumulator[i];
+        struct ScopeGlyphs {
+          size_t entryIndex = 0;
+          Matrix inverseTransform = {};
+          std::vector<GlyphPlacement> placements = {};
+        };
+        std::vector<ScopeGlyphs> scopeGlyphs = {};
+        std::vector<TextPathGlyphInput> inputs = {};
+        bool usable = true;
+        for (size_t i = scopeStart; i < accumulator.size() && usable; ++i) {
+          const auto& entry = accumulator[i];
           if (entry.element->nodeType() != NodeType::Text) {
             continue;
+          }
+          Matrix inverse = {};
+          if (!TryInvertAffineMatrix(entry.transform, &inverse)) {
+            addWarning("TextPath '" + textPath->id +
+                           "' spans a singular Text transform; the glyphs are left unplaced.",
+                       "text-path-singular", SVGDiagnosticAction::Rejected);
+            _rejected = _rejected || _rejectUnsupported || _animationStrict;
+            usable = false;
+            break;
           }
           auto* text = static_cast<const Text*>(entry.element);
           auto origin = text->renderPosition();
@@ -5900,22 +6017,30 @@ void SVGWriter::processVectorScope(SVGBuilder& out, const std::vector<Element*>&
             origin.x += entry.textBox->padding.left;
             origin.y += entry.textBox->padding.top;
           }
-          auto placements =
+          ScopeGlyphs glyphs = {};
+          glyphs.entryIndex = i;
+          glyphs.inverseTransform = inverse;
+          glyphs.placements =
               ComputeGlyphPlacements(*text, origin.x, origin.y, entry.glyphTransforms);
-          std::vector<TextPathGlyphInput> inputs = {};
-          inputs.reserve(placements.size());
-          for (const auto& placement : placements) {
-            inputs.push_back({placement.transform, placement.anchor, placement.advance});
+          for (const auto& placement : glyphs.placements) {
+            Matrix scopeTransform = entry.transform * placement.transform;
+            inputs.push_back({scopeTransform, placement.anchor, placement.advance});
           }
-          std::vector<Matrix> outputs = {};
-          if (!ApplyTextPathToGlyphs(*textPath, inputs, &outputs)) {
-            continue;
-          }
-          entry.glyphTransforms.resize(TextGlyphCount(*text));
-          for (size_t j = 0; j < placements.size(); j++) {
-            auto& transform = entry.glyphTransforms[placements[j].glyphIndex];
-            transform.transform = outputs[j];
-            transform.valid = true;
+          scopeGlyphs.push_back(std::move(glyphs));
+        }
+        std::vector<Matrix> outputs = {};
+        if (usable && !inputs.empty() && ApplyTextPathToGlyphs(*textPath, inputs, &outputs) &&
+            outputs.size() == inputs.size()) {
+          size_t cursor = 0;
+          for (auto& glyphs : scopeGlyphs) {
+            auto& entry = accumulator[glyphs.entryIndex];
+            auto* text = static_cast<const Text*>(entry.element);
+            entry.glyphTransforms.resize(TextGlyphCount(*text));
+            for (const auto& placement : glyphs.placements) {
+              auto& transform = entry.glyphTransforms[placement.glyphIndex];
+              transform.transform = glyphs.inverseTransform * outputs[cursor++];
+              transform.valid = true;
+            }
           }
         }
         break;
@@ -5977,6 +6102,48 @@ void SVGWriter::processVectorScope(SVGBuilder& out, const std::vector<Element*>&
   }
 }
 
+void SVGWriter::flushPendingOutputs(SVGBuilder& out,
+                                    const std::vector<AccumulatedGeometry>& accumulator) {
+  if (_pendingOutputs.empty()) {
+    return;
+  }
+  auto outputs = std::move(_pendingOutputs);
+  _pendingOutputs.clear();
+  for (const auto& pending : outputs) {
+    if (pending.kind == PendingOutput::Kind::TextBoxGroup) {
+      if (pending.wrapTransform) {
+        out.openElement("g");
+        out.closeElementStart();
+        _animWriter.WriteWrapTransformAnimates(out, pending.animatedBox, pending.parentTransform,
+                                               pending.transform);
+      }
+      writeTextBoxGroup(out, pending.textBox, pending.elements, pending.transform, pending.alpha);
+      if (pending.wrapTransform) {
+        out.closeElement();
+      }
+      continue;
+    }
+    for (size_t i = pending.begin; i < pending.end && i < accumulator.size(); ++i) {
+      const auto& entry = accumulator[i];
+      RepeaterCopyContext copyContext = {};
+      const RepeaterCopyContext* previousCopy = _pendingRepeaterCopy;
+      if (pending.copyRepeater != nullptr) {
+        copyContext.repeater = pending.copyRepeater;
+        copyContext.copyIndex = pending.copyIndex;
+        copyContext.factor = pending.copyFactor;
+        _pendingRepeaterCopy = &copyContext;
+      } else if (entry.copyRepeater != nullptr) {
+        copyContext.repeater = entry.copyRepeater;
+        copyContext.copyIndex = entry.copyIndex;
+        copyContext.factor = entry.copyFactor;
+        _pendingRepeaterCopy = &copyContext;
+      }
+      emitGeometryWithFs(out, entry, pending.fs, entry.alpha);
+      _pendingRepeaterCopy = previousCopy;
+    }
+  }
+}
+
 void SVGWriter::writeElements(SVGBuilder& out, const std::vector<Element*>& elements,
                               const Matrix& transform, float alpha, const TextBox* parentTextBox,
                               LayerPlacement targetPlacement, bool acceptAnyPlacement,
@@ -5989,8 +6156,14 @@ void SVGWriter::writeElements(SVGBuilder& out, const std::vector<Element*>& elem
 
   std::vector<AccumulatedGeometry> accumulator;
   accumulator.reserve(walked.size());
+  // A nested write (mask defs) owns its own pending list; the caller's deferred painters stay
+  // suspended until its own element list is fully applied.
+  auto savedOutputs = std::move(_pendingOutputs);
+  _pendingOutputs.clear();
   processVectorScope(out, walked, transform, alpha, parentTextBox, accumulator, /*scopeStart=*/0,
                      targetPlacement, acceptAnyPlacement, groupPath);
+  flushPendingOutputs(out, accumulator);
+  _pendingOutputs = std::move(savedOutputs);
 }
 
 // A pattern must resolve to bytes the prepared chain can measure and emit: it consumes the runtime
@@ -7205,7 +7378,7 @@ bool SVGWriter::buildTextAlphaCertificate(const Layer* layer, const Text* text,
     }
     const auto& segments = segmentIter->second;
     SVGPreparedLeafOpacityTrack track = {};
-    track.durationSeconds = duration / frameRate;
+    track.timing.durationSeconds = duration / frameRate;
     for (const auto& segment : segments) {
       track.keyTimes.push_back(std::clamp(segment.startFrame / duration, 0.0, 1.0));
       track.values.push_back(segment.startValue);
@@ -7369,7 +7542,7 @@ bool SVGWriter::buildTextTransformCertificate(const Layer* layer, const Text* te
       return false;
     }
     SVGPreparedLeafTransformTrack track = {};
-    track.durationSeconds = duration / frameRate;
+    track.timing.durationSeconds = duration / frameRate;
     track.matrixValues = true;
     for (const auto& segment : segments) {
       track.keyTimes.push_back(std::clamp(segment.startFrame / duration, 0.0, 1.0));
@@ -7420,6 +7593,74 @@ static void TextAuthoredAnchorAt(const Text* text, size_t glyphIndex, tgfx::Poin
     }
     base += count;
   }
+}
+
+// Extends a sampled forward track into one full ping-pong period: the forward half followed by its
+// mirror. Mirrors ApplyPingPong so a repeated sampled track reverses instead of restarting.
+template <typename T>
+static void MirrorSampledTrack(std::vector<double>* keyTimes, std::vector<T>* values) {
+  if (keyTimes == nullptr || values == nullptr || keyTimes->size() != values->size() ||
+      values->size() < 2) {
+    return;
+  }
+  auto forwardTimes = *keyTimes;
+  auto forwardValues = *values;
+  size_t count = forwardValues.size();
+  for (size_t i = count - 1; i-- > 0;) {
+    values->push_back(forwardValues[i]);
+    keyTimes->push_back(2.0 - forwardTimes[i]);
+  }
+  for (auto& time : *keyTimes) {
+    time *= 0.5;
+  }
+}
+
+// Applies the source clock to a sampled opacity track. Ping-pong doubles the sampled period; loop
+// and delay are carried by the SMIL timing attributes, and a paused driver emits no track at all.
+static void ApplyLeafTiming(const SVGLeafTiming& clock, SVGPreparedLeafOpacityTrack* track) {
+  track->timing = clock;
+  if (!clock.mirror) {
+    return;
+  }
+  MirrorSampledTrack(&track->keyTimes, &track->values);
+  track->timing.mirror = false;
+  track->timing.durationSeconds *= 2.0;
+}
+
+static void ApplyLeafTiming(const SVGLeafTiming& clock, SVGPreparedLeafTransformTrack* track) {
+  track->timing = clock;
+  if (!clock.mirror) {
+    return;
+  }
+  MirrorSampledTrack(&track->keyTimes, &track->matrices);
+  track->timing.mirror = false;
+  track->timing.durationSeconds *= 2.0;
+}
+
+static void ApplyLeafTiming(const SVGLeafTiming& clock, SVGPreparedLeafPaintTrack* track) {
+  track->timing = clock;
+  if (!clock.mirror) {
+    return;
+  }
+  auto times = track->keyTimes;
+  auto colors = track->colors;
+  auto alphas = track->alphas;
+  auto widths = track->strokeWidths;
+  size_t count = times.size();
+  if (count < 2) {
+    return;
+  }
+  for (size_t i = count - 1; i-- > 0;) {
+    track->keyTimes.push_back(2.0 - times[i]);
+    track->colors.push_back(colors[i]);
+    track->alphas.push_back(alphas[i]);
+    track->strokeWidths.push_back(widths[i]);
+  }
+  for (auto& time : track->keyTimes) {
+    time *= 0.5;
+  }
+  track->timing.mirror = false;
+  track->timing.durationSeconds *= 2.0;
 }
 
 bool SVGWriter::buildTextTracks(const Layer* layer) {
@@ -7565,10 +7806,26 @@ bool SVGWriter::buildTextTracks(const Layer* layer) {
   if (primary == nullptr || primary->animation->duration <= 0) {
     return false;
   }
-  double duration = static_cast<double>(primary->animation->duration);
+  // The sampled tracks inherit the binding's complete clock: a paused driver keeps the static
+  // t=0 attributes (which already include its offset), and loop / ping-pong / delay decide the
+  // emitted duration and repetition.
+  SVGLeafTiming leafTiming = {};
+  if (!_animWriter.ResolveLeafTiming(*primary, &leafTiming)) {
+    return false;
+  }
+  if (leafTiming.paused) {
+    return true;
+  }
+  if (!(leafTiming.durationSeconds > 0)) {
+    return false;
+  }
+  double duration = leafTiming.durationSeconds * primary->animation->frameRate;
+  if (!(duration > 0)) {
+    return false;
+  }
   double frameRate = primary->animation->frameRate > 0 ? primary->animation->frameRate : 60.0;
   size_t maxSamples = std::max<size_t>(2, _budget.maxSamplesPerTrack);
-  size_t frameCount = static_cast<size_t>(duration) + 1;
+  size_t frameCount = static_cast<size_t>(leafTiming.durationSeconds * frameRate) + 1;
   if (frameCount > maxSamples) {
     addWarning("text animation exceeds the per-track sample budget.", "text-animation-budget",
                SVGDiagnosticAction::Rejected, layer);
@@ -7578,7 +7835,7 @@ bool SVGWriter::buildTextTracks(const Layer* layer) {
   for (size_t frame = 0; frame < frameCount; ++frame) {
     frames.push_back(static_cast<double>(frame));
   }
-  if (frames.empty() || frames.back() != duration) {
+  if (frames.back() != duration) {
     frames.push_back(duration);
   }
   using OpacityMap = std::unordered_map<SVGPreparedLeafKey, double, SVGPreparedLeafKeyHash>;
@@ -7649,7 +7906,9 @@ bool SVGWriter::buildTextTracks(const Layer* layer) {
                                       glyphIndex,         op.paintSnapshots[paintIndex].role};
             leafGlyphs[key] = glyphIndex;
             const auto& paintSnapshot = op.paintSnapshots[paintIndex];
-            sample.opacity[key] = paintSnapshot.glyphAlpha;
+            // The leaf opacity track replaces the whole scope / Painter / glyph alpha product, not
+            // only the glyph factor, so an animated Fill.alpha stays part of the same expression.
+            sample.opacity[key] = paintSnapshot.scopePainterAlpha * paintSnapshot.glyphAlpha;
             if (paintSnapshot.shaderIsSolid) {
               PaintSample paint = {};
               paint.color = SVGPreparedEmitter::ColorString(paintSnapshot.shaderSolidColor);
@@ -7667,7 +7926,9 @@ bool SVGWriter::buildTextTracks(const Layer* layer) {
   if (samples.empty()) {
     return false;
   }
-  if (hasOpacity) {
+  // Every leaf is checked, not only the leaves a TextModifier alpha channel reaches: a Painter
+  // alpha animation changes the same product and must land in the same expression.
+  {
     for (const auto& entry : samples.front().opacity) {
       bool present = true;
       bool changed = false;
@@ -7686,7 +7947,7 @@ bool SVGWriter::buildTextTracks(const Layer* layer) {
         continue;
       }
       SVGPreparedLeafOpacityTrack track = {};
-      track.durationSeconds = duration / frameRate;
+      track.timing.durationSeconds = duration / frameRate;
       for (size_t i = 0; i < frames.size(); ++i) {
         track.keyTimes.push_back(std::clamp(frames[i] / duration, 0.0, 1.0));
         track.values.push_back(values[i]);
@@ -7777,7 +8038,7 @@ bool SVGWriter::buildTextTracks(const Layer* layer) {
         continue;
       }
       SVGPreparedLeafTransformTrack track = {};
-      track.durationSeconds = duration / frameRate;
+      track.timing.durationSeconds = duration / frameRate;
       for (size_t i = 0; i < frames.size(); ++i) {
         track.keyTimes.push_back(std::clamp(frames[i] / duration, 0.0, 1.0));
         track.matrices.push_back(matrices[i]);
@@ -7837,7 +8098,7 @@ bool SVGWriter::buildTextTracks(const Layer* layer) {
         continue;
       }
       SVGPreparedLeafPaintTrack track = {};
-      track.durationSeconds = duration / frameRate;
+      track.timing.durationSeconds = duration / frameRate;
       track.stroke = baseline.stroke;
       track.hasColor = colorChanged;
       track.hasAlpha = alphaChanged;
@@ -7850,6 +8111,17 @@ bool SVGWriter::buildTextTracks(const Layer* layer) {
       }
       _leafPaintTracks[entry.first] = std::move(track);
     }
+  }
+  // Every sampled and certified track inherits the same source clock. Ping-pong mirroring doubles
+  // the period exactly once here, and the SMIL timing attributes carry loop / delay / paused.
+  for (auto& entry : _leafOpacityTracks) {
+    ApplyLeafTiming(leafTiming, &entry.second);
+  }
+  for (auto& entry : _leafTransformTracks) {
+    ApplyLeafTiming(leafTiming, &entry.second);
+  }
+  for (auto& entry : _leafPaintTracks) {
+    ApplyLeafTiming(leafTiming, &entry.second);
   }
   return !_leafOpacityTracks.empty() || !_leafTransformTracks.empty() || !_leafPaintTracks.empty();
 }
@@ -8181,7 +8453,7 @@ bool SVGWriter::buildVariantTracks(const Layer* layer, TextVariant* variant,
       continue;
     }
     SVGPreparedLeafOpacityTrack track = {};
-    track.durationSeconds = duration / frameRate;
+    track.timing.durationSeconds = duration / frameRate;
     for (size_t i = 0; i < frames.size(); ++i) {
       track.keyTimes.push_back(std::clamp(frames[i] / duration, 0.0, 1.0));
       track.values.push_back(values[i]);
@@ -8213,7 +8485,7 @@ bool SVGWriter::buildVariantTracks(const Layer* layer, TextVariant* variant,
       continue;
     }
     SVGPreparedLeafTransformTrack track = {};
-    track.durationSeconds = duration / frameRate;
+    track.timing.durationSeconds = duration / frameRate;
     for (size_t i = 0; i < frames.size(); ++i) {
       track.keyTimes.push_back(std::clamp(frames[i] / duration, 0.0, 1.0));
       track.matrices.push_back(matrices[i]);
@@ -8248,7 +8520,7 @@ bool SVGWriter::buildVariantTracks(const Layer* layer, TextVariant* variant,
       continue;
     }
     SVGPreparedLeafPaintTrack track = {};
-    track.durationSeconds = duration / frameRate;
+    track.timing.durationSeconds = duration / frameRate;
     track.stroke = baseline.stroke;
     track.hasColor = colorChanged;
     track.hasAlpha = alphaChanged;
@@ -8495,22 +8767,41 @@ void SVGWriter::writeFilterStructureAnimates(SVGBuilder& out) {
   if (_filterVariantSegments.size() <= 1 || _filterVariantPaused || _filterVariants.empty()) {
     return;
   }
+  // PingPong plays the mirrored sequence, so each switch also fires at the mirrored time and the
+  // emitted period doubles. A forward-only list under repeatCount would restart instead of reverse.
+  std::vector<std::pair<double, size_t>> points = {};
+  for (size_t i = 0; i < _filterVariantSegments.size(); ++i) {
+    auto variant = _filterVariantSegments[i].variant;
+    if (_filterVariantLoop == LoopMode::PingPong) {
+      points.push_back({_filterVariantSegments[i].start * 0.5, variant});
+      points.push_back({1.0 - _filterVariantSegments[i].end * 0.5, variant});
+    } else {
+      points.push_back({_filterVariantSegments[i].start, variant});
+    }
+  }
+  if (_filterVariantLoop == LoopMode::PingPong) {
+    std::sort(points.begin(), points.end());
+  }
   std::string values;
   std::string keyTimes;
-  for (size_t i = 0; i < _filterVariantSegments.size(); ++i) {
+  for (size_t i = 0; i < points.size(); ++i) {
     if (i > 0) {
       values += ';';
       keyTimes += ';';
     }
-    values += "url(#" + _filterVariants[_filterVariantSegments[i].variant].id + ")";
-    keyTimes += FloatToString(static_cast<float>(_filterVariantSegments[i].start));
+    values += "url(#" + _filterVariants[points[i].second].id + ")";
+    keyTimes += FloatToString(static_cast<float>(points[i].first));
+  }
+  double durationSeconds = _filterVariantDurationSeconds;
+  if (_filterVariantLoop == LoopMode::PingPong) {
+    durationSeconds *= 2.0;
   }
   out.openElement("animate");
   out.addAttribute("attributeName", "filter");
   out.addAttribute("values", values);
   out.addAttribute("keyTimes", keyTimes);
   out.addAttribute("calcMode", "discrete");
-  out.addAttribute("dur", FloatToString(static_cast<float>(_filterVariantDurationSeconds)) + "s");
+  out.addAttribute("dur", FloatToString(static_cast<float>(durationSeconds)) + "s");
   if (_filterVariantLoop != LoopMode::Once) {
     out.addAttribute("repeatCount", "indefinite");
   }

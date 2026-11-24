@@ -26,6 +26,7 @@
 #include "pagx/svg/SVGAnimationPlan.h"
 #include "pagx/svg/SVGTrackCompiler.h"
 #include "pagx/types/Matrix.h"
+#include "pagx/types/PathVerb.h"
 #include "pagx/types/Rect.h"
 
 namespace pagx {
@@ -42,12 +43,15 @@ class Node;
 class PAGXDocument;
 class Path;
 class Repeater;
+class RoundCorner;
 class Stroke;
 class SVGAnimationPlan;
+class TrimPath;
 class XMLBuilder;
 
 class Animation;
 class AnimationTimeline;
+struct SVGLeafTiming;
 
 /**
  * One animated Group on the path from a Layer to a geometry element. `prefix` is the accumulated
@@ -74,6 +78,29 @@ struct SVGSampledDataTrack {
   std::vector<std::string> values = {};
   std::vector<double> keyTimes = {};
   bool discrete = false;
+};
+
+/** One animated channel feeding a baked shape frame, with the node it targets. */
+struct SVGSampledShapeBinding {
+  const Node* target = nullptr;
+  const SVGAnimationBinding* binding = nullptr;
+};
+
+/** One re-baked shape frame: the serialized `d`, its points and its command structure. */
+struct SVGShapeFrame {
+  std::string d = {};
+  std::vector<Point> points = {};
+  std::vector<PathVerb> verbs = {};
+};
+
+/** Immutable inputs shared by every frame of one baked shape track. */
+struct SVGShapeBakeContext {
+  ModifierResolver* resolver = nullptr;
+  const std::vector<Element*>* scope = nullptr;
+  const std::vector<const Element*>* sources = nullptr;
+  const std::vector<SVGSampledShapeBinding>* sampled = nullptr;
+  const std::vector<TrimPath*>* trims = nullptr;
+  const std::vector<RoundCorner*>* corners = nullptr;
 };
 
 /**
@@ -116,6 +143,12 @@ class SVGAnimationWriter {
   bool failed() const {
     return _budget.failed || (_budget.shared != nullptr && _budget.shared->failed());
   }
+
+  /**
+   * Resolves the source clock of one binding into the timing a sampled leaf track must carry, so
+   * offsets, loop repetition, ping-pong mirroring and paused state reach every output track.
+   */
+  bool ResolveLeafTiming(const SVGAnimationBinding& binding, SVGLeafTiming* timing) const;
 
   const std::string& failureReason() const {
     return _budget.shared != nullptr && _budget.shared->failed() ? _budget.shared->failureReason()
@@ -484,6 +517,13 @@ class SVGAnimationWriter {
   SVGTrackBudget _budget = {};
 
   size_t MaxSamplesForTrack() const;
+
+  bool BakeShapeFrame(const SVGShapeBakeContext& context, double frame, SVGShapeFrame* result);
+
+  bool AppendRefinedShapeInterval(const SVGShapeBakeContext& context, double startFrame,
+                                  const SVGShapeFrame& start, double endFrame,
+                                  const SVGShapeFrame& end, int depth, std::vector<double>* frames,
+                                  std::vector<SVGShapeFrame>* shapes);
 
   bool WriteLayerComponentTransformAnimates(XMLBuilder& out, const Layer* layer);
 
