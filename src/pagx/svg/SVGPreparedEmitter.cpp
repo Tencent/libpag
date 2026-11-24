@@ -1958,8 +1958,10 @@ bool SVGPreparedEmitter::emitGlyphs(XMLBuilder& out, const tgfx::VectorDrawOp& o
       if (value.empty) {
         continue;
       }
+      // The host transform is the draw placement only: the glyph's own translation is written
+      // into x/y, so passing the combined matrix here would apply it twice.
       if (!emitWoff2Glyph(out, op, paintIndex, glyphIndex, run, index, matrix, geometry, value,
-                          alpha, placement)) {
+                          alpha, op.matrix)) {
         return false;
       }
     }
