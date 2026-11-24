@@ -105,6 +105,49 @@
 
 关闭动作：逐编号补用例或在方案中改判，不留「隐式覆盖」。
 
+## P2 删除计划
+
+删除 `processVectorScope` 前必须让所有内容都能由 prepared 表达。实测（PAGXSVGTest + PAGXPreparedSVGTest + PAGXSVGAnimationTest + PAGXSVGSessionTest，为每层首个拒绝原因计数）：
+
+| 触发点 | 命中层数 | 原因 | 归属 |
+|---|---:|---|---|
+| `HasTopLevelPreparedGeometry` 为假 | 648 | 只认顶层 Rectangle/Ellipse/Path/Polystar/Text，Group/TextBox 内的几何全部被拒 | P2a |
+| `HasContentAnimation` 为真 | 51 | prepared 侧没有几何轨道 | P2b |
+| 白名单拒绝 `TextBox` | 19 | 容器未递归 | P2a |
+| 白名单拒绝 `TextModifier` | 10 | modifier 元素本身不产 draw | P2a |
+| 白名单拒绝 `TextPath` | 1 | 同上 | P2a |
+
+### P2a 机械放开（已实测，未落地）
+
+改动：几何判定改为递归（Group / TextBox），白名单接受 `TextBox`（递归）、`TextModifier`、`TextPath`（两者只影响 prepare，不产 draw）。
+
+实测结果：fallback 从约 730 层降到 3 层，但新增 5 例失败，需逐条判定后才能提交：
+
+| 用例 | 判定要点 |
+|---|---|
+| `SVGExport_TextModifierAppliesPerGlyphRange` | prepared 按 glyph 分支输出 Base/Overlay；需确认断言与新结构一致 |
+| `SVGExport_TextPathEmitsPlacedGlyphs` | prepared 沿路径的旋转字形应仍输出轮廓，需确认 transform 形态 |
+| `SVGExport_SingularGroupKeepsEmptyGeometry` | 奇异矩阵在运行时渲染为空，prepared 不发射更接近运行时；是否保留退化元素需定契约 |
+| `SVGExport_SingularGroupKeepsFillAndStroke` | 同上 |
+| `SVGExport_TextBoxRunKeepsGroupTransform` | TextBox 内 Group 变换在 prepared 快照中的传递，需确认是回归还是断言差异 |
+
+### P2b 内容动画的几何轨道
+
+51 层受影响。需要 prepared 侧的 path data 数值轨道：复用 `SVGCompiledNumericTrack`，从同一 FrameOracle 采样最终 `d`，证书针对源 PathMeasure 的近似与阈值。完成前不能删除动画 authored 分支。
+
+### P2c 删除动作
+
+1. 删 `processVectorScope`、`writeElements`、`writeLayerContents` 及声明（`SVGExporter.cpp:1127`、`:5742`、`:5980`、`:8592`）。
+2. 删 `prepared-draw-fallback`（`:9015`），`Unavailable` 按 G2 记为 Rejected。
+3. 删 `CanEmitPreparedPathElements` 白名单，prepared 成为唯一内容路径。
+4. `ModifierResolver` 退出 SVG 调用，只保留其他消费者的几何工具职责。
+
+### P2 验收
+
+- `processVectorScope` / `writeElements` / `prepared-draw-fallback` 符号不存在。
+- 未命中 prepared 的内容返回空 SVG 并带 `prepared-draw-failed`，不产出部分结果。
+- 全量 PAGX* 用例通过；奇异矩阵、空几何按运行时语义断言。
+
 ## 迁移批次
 
 每批可独立提交、独立回归；后一批依赖前一批的键与路径稳定。
