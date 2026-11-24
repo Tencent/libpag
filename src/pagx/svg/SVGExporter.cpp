@@ -6311,25 +6311,6 @@ static bool HasStructureModifier(const std::vector<Element*>& elements) {
   return false;
 }
 
-// A non-centered stroke emits an aligned band contour instead of the primitive, which would move the
-// animated channel onto a path host.
-static bool HasAlignedStroke(const std::vector<Element*>& elements) {
-  for (const auto* element : elements) {
-    if (element == nullptr) {
-      continue;
-    }
-    if (element->nodeType() == NodeType::Stroke &&
-        static_cast<const Stroke*>(element)->align != StrokeAlign::Center) {
-      return true;
-    }
-    if (element->nodeType() == NodeType::Group &&
-        HasAlignedStroke(static_cast<const Group*>(element)->elements)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 static bool CanEmitPreparedPathElements(const std::vector<Element*>& elements) {
   for (const auto* element : elements) {
     if (element == nullptr) {
@@ -6408,7 +6389,7 @@ bool SVGWriter::canEmitPreparedContents(const Layer* layer) const {
   if (!HasContentAnimation(_animWriter, layer)) {
     return true;
   }
-  if (HasStructureModifier(layer->contents) || HasAlignedStroke(layer->contents)) {
+  if (HasStructureModifier(layer->contents)) {
     return false;
   }
   return CanHostPreparedAnimation(_animWriter, layer->contents);
@@ -9068,6 +9049,7 @@ SVGWriter::PreparedWriteResult SVGWriter::writePreparedSnapshot(
     }
   }
   auto& emitter = ensurePreparedEmitter();
+  emitter.setAlignmentPrimitiveHost(HasContentAnimation(_animWriter, layer));
   emitter.setFrame(frame);
   emitter.setInstancePath(currentScopePath());
   emitter.resetGlyphCursors();

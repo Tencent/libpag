@@ -39,6 +39,7 @@
 #include "pagx/utils/Base64.h"
 #include "pagx/utils/RasterUtils.h"
 #include "pagx/utils/StringParser.h"
+#include "pagx/utils/StrokeGeometryUtils.h"
 #include "pagx/utils/TextUtils.h"
 #include "pagx/xml/XMLBuilder.h"
 #include "tgfx/core/Canvas.h"
@@ -358,9 +359,26 @@ bool SVGPreparedEmitter::prepareGeometry(const tgfx::Path& original, const tgfx:
         }
       }
     } else if (paint.strokeAlign == tgfx::StrokeAlign::Inside) {
-      geometry->coverage.addPath(original, tgfx::PathOp::Intersect);
+      if (alignmentPrimitiveHost && currentSourceIsRectangle) {
+        geometry->svgStroke = true;
+      } else if (alignmentPrimitiveHost && currentSourceIsEllipse) {
+        geometry->svgStroke = true;
+        geometry->needsAlignmentClip = true;
+        geometry->alignmentClip = original;
+      } else {
+        geometry->coverage.addPath(original, tgfx::PathOp::Intersect);
+      }
     } else if (paint.strokeAlign == tgfx::StrokeAlign::Outside) {
-      geometry->coverage.addPath(original, tgfx::PathOp::Difference);
+      if (alignmentPrimitiveHost && currentSourceIsRectangle) {
+        geometry->svgStroke = true;
+      } else if (alignmentPrimitiveHost && currentSourceIsEllipse) {
+        geometry->svgStroke = true;
+        geometry->needsAlignmentClip = true;
+        geometry->alignmentClip = original;
+        geometry->alignmentClip.toggleInverseFillType();
+      } else {
+        geometry->coverage.addPath(original, tgfx::PathOp::Difference);
+      }
     } else {
       geometry->svgStroke = true;
     }
@@ -1119,17 +1137,138 @@ void SVGPreparedEmitter::paintAttributes(XMLBuilder& out, const tgfx::LayerPaint
   }
 }
 
-bool SVGPreparedEmitter::emitAlignmentClip(const Geometry& geometry, std::string* id) {
-  auto clip = geometry.alignmentClip;
-  if (clip.isInverseFillType()) {
+bool SVGPreparedEmitter::emitAlignmentShape(XMLBuilder& out, const Geometry& geometry,
+                                            const char* fill) {
+  const auto* source = authoredElement(currentSourceTag);
+  if (source != nullptr &&
+      (source->nodeType() == NodeType::Rectangle || source->nodeType() == NodeType::Ellipse)) {
+    tgfx::Rect rect = {};
+    tgfx::Point corner = {};
+    bool rounded = false;
+    bool matched = false;
+    if (source->nodeType() == NodeType::Ellipse) {
+      matched = geometry.path.isOval(&rect);
+    } else if (geometry.path.isRect(&rect)) {
+      matched = true;
+    } else {
+      tgfx::RRect rrect = {};
+      if (geometry.path.isRRect(&rrect) && rrect.type() == tgfx::RRect::Type::Simple) {
+        rect = rrect.rect();
+        corner = rrect.radii().front();
+        rounded = corner.x > 0 || corner.y > 0;
+        matched = true;
+      }
+    }
+    if (matched && FiniteRect(rect) && !rect.isEmpty()) {
+      bool circle = source->nodeType() == NodeType::Ellipse &&
+                    std::fabs(rect.width() - rect.height()) < 1e-6f;
+      const char* tag =
+          circle ? "circle" : (source->nodeType() == NodeType::Ellipse ? "ellipse" : "rect");
+      if (!open(out, tag)) {
+        return false;
+      }
+      if (circle) {
+        out.addRequiredAttribute("cx", rect.centerX());
+        out.addRequiredAttribute("cy", rect.centerY());
+        out.addRequiredAttribute("r", rect.width() / 2);
+      } else if (source->nodeType() == NodeType::Ellipse) {
+        out.addRequiredAttribute("cx", rect.centerX());
+        out.addRequiredAttribute("cy", rect.centerY());
+        out.addRequiredAttribute("rx", rect.width() / 2);
+        out.addRequiredAttribute("ry", rect.height() / 2);
+      } else {
+        out.addAttributeIfNonZero("x", rect.left);
+        out.addAttributeIfNonZero("y", rect.top);
+        out.addRequiredAttribute("width", rect.width());
+        out.addRequiredAttribute("height", rect.height());
+        if (rounded) {
+          out.addRequiredAttribute("rx", corner.x);
+          out.addRequiredAttribute("ry", corner.y);
+        }
+      }
+      if (fill != nullptr) {
+        out.addRequiredAttribute("fill", fill);
+      }
+      const auto* stroke =
+          currentPainter != nullptr && currentPainter->nodeType() == NodeType::Stroke
+              ? static_cast<const Stroke*>(currentPainter)
+              : nullptr;
+      if (shapeAnimations != nullptr && shapeAnimations->HasShapeGeometryAnimates(source)) {
+        out.closeElementStart();
+        if (!shapeAnimations->WriteShapeGeometryAnimates(out, source, stroke)) {
+          return false;
+        }
+        out.closeElement();
+      } else {
+        out.closeElementSelfClosing();
+      }
+      return true;
+    }
+  }
+  std::string data = {};
+  if (!serialize(geometry.path, &data) || !open(out, "path")) {
+    return false;
+  }
+  out.addRequiredAttribute("d", data);
+  const auto* rule =
+      geometry.path.getFillType() == tgfx::PathFillType::EvenOdd ? "evenodd" : "nonzero";
+  if (fill != nullptr) {
+    out.addRequiredAttribute("fill", fill);
+  } else {
+    out.addRequiredAttribute("fill-rule", rule);
+    out.addRequiredAttribute("clip-rule", rule);
+  }
+  out.closeElementSelfClosing();
+  return true;
+}
+
+bool SVGPreparedEmitter::emitAlignmentClip(const Geometry& geometry, std::string* id,
+                                           bool* isMask) {
+  if (id == nullptr || isMask == nullptr) {
+    return false;
+  }
+  const bool inverse = geometry.alignmentClip.isInverseFillType();
+  *isMask = inverse && alignmentPrimitiveHost && currentSourceIsEllipse;
+  if (*isMask) {
+    // An animated ellipse keeps its element outside the shape: the doubled stroke is masked by a
+    // white window with the authored ellipse punched out, matching the authored mask structure.
+    tgfx::Rect window = geometry.bounds;
+    if (!FiniteRect(window) || window.isEmpty()) {
+      return report("prepared-coverage-unbounded",
+                    "Inverse geometry requires a finite coverage window.", true);
+    }
+    *id = nextDefinition("mask");
+    if (!open(*defs, "mask")) {
+      return false;
+    }
+    defs->addRequiredAttribute("id", *id);
+    defs->addRequiredAttribute("maskUnits", "userSpaceOnUse");
+    defs->addRequiredAttribute("x", window.left);
+    defs->addRequiredAttribute("y", window.top);
+    defs->addRequiredAttribute("width", window.width());
+    defs->addRequiredAttribute("height", window.height());
+    defs->closeElementStart();
+    if (!open(*defs, "rect")) {
+      return false;
+    }
+    defs->addRequiredAttribute("x", window.left);
+    defs->addRequiredAttribute("y", window.top);
+    defs->addRequiredAttribute("width", window.width());
+    defs->addRequiredAttribute("height", window.height());
+    defs->addRequiredAttribute("fill", "#FFFFFF");
+    defs->closeElementSelfClosing();
+    if (!emitAlignmentShape(*defs, geometry, "#000000")) {
+      return false;
+    }
+    defs->closeElement();
+    return !failed();
+  }
+  Geometry clipGeometry = geometry;
+  if (inverse) {
     tgfx::Path window = {};
     window.addRect(geometry.bounds);
-    window.addPath(clip, tgfx::PathOp::Intersect);
-    clip = window;
-  }
-  std::string path = {};
-  if (!serialize(clip, &path)) {
-    return false;
+    window.addPath(clipGeometry.alignmentClip, tgfx::PathOp::Intersect);
+    clipGeometry.path = window;
   }
   *id = nextDefinition("clip");
   if (!open(*defs, "clipPath")) {
@@ -1138,16 +1277,43 @@ bool SVGPreparedEmitter::emitAlignmentClip(const Geometry& geometry, std::string
   defs->addRequiredAttribute("id", *id);
   defs->addRequiredAttribute("clipPathUnits", "userSpaceOnUse");
   defs->closeElementStart();
-  if (!open(*defs, "path")) {
+  if (!emitAlignmentShape(*defs, clipGeometry, nullptr)) {
     return false;
   }
-  const auto* fill = clip.getFillType() == tgfx::PathFillType::EvenOdd ? "evenodd" : "nonzero";
-  defs->addRequiredAttribute("d", path);
-  defs->addRequiredAttribute("fill-rule", fill);
-  defs->addRequiredAttribute("clip-rule", fill);
-  defs->closeElementSelfClosing();
   defs->closeElement();
   return !failed();
+}
+
+static std::vector<float> BuildDashPattern(const Stroke* stroke) {
+  if (stroke == nullptr || stroke->dashes.empty()) {
+    return {};
+  }
+  std::vector<float> pattern = stroke->dashes;
+  if (pattern.size() % 2 != 0) {
+    pattern.insert(pattern.end(), stroke->dashes.begin(), stroke->dashes.end());
+  }
+  if (stroke->cap != LineCap::Square) {
+    return pattern;
+  }
+  float addedPaintLength = 0.0f;
+  std::vector<float> simplified = {};
+  for (size_t i = 0; i + 1 < pattern.size(); i += 2) {
+    float painted = pattern[i];
+    float unpainted = pattern[i + 1];
+    if (unpainted <= stroke->width) {
+      addedPaintLength += painted + unpainted;
+    } else {
+      simplified.push_back(painted + addedPaintLength);
+      simplified.push_back(unpainted);
+      addedPaintLength = 0.0f;
+    }
+  }
+  return simplified;
+}
+
+static std::string DisplayP3ColorString(const Color& color) {
+  return "color(display-p3 " + FloatToString(color.red) + " " + FloatToString(color.green) + " " +
+         FloatToString(color.blue) + ")";
 }
 
 const Text* SVGPreparedEmitter::authoredText(const void* tag) const {
@@ -1237,38 +1403,6 @@ bool SVGPreparedEmitter::KeepsDashPattern() const {
   return !stroke->dashAdaptive;
 }
 
-static std::vector<float> BuildDashPattern(const Stroke* stroke) {
-  if (stroke == nullptr || stroke->dashes.empty()) {
-    return {};
-  }
-  std::vector<float> pattern = stroke->dashes;
-  if (pattern.size() % 2 != 0) {
-    pattern.insert(pattern.end(), stroke->dashes.begin(), stroke->dashes.end());
-  }
-  if (stroke->cap != LineCap::Square) {
-    return pattern;
-  }
-  float addedPaintLength = 0.0f;
-  std::vector<float> simplified = {};
-  for (size_t i = 0; i + 1 < pattern.size(); i += 2) {
-    float painted = pattern[i];
-    float unpainted = pattern[i + 1];
-    if (unpainted <= stroke->width) {
-      addedPaintLength += painted + unpainted;
-    } else {
-      simplified.push_back(painted + addedPaintLength);
-      simplified.push_back(unpainted);
-      addedPaintLength = 0.0f;
-    }
-  }
-  return simplified;
-}
-
-static std::string DisplayP3ColorString(const Color& color) {
-  return "color(display-p3 " + FloatToString(color.red) + " " + FloatToString(color.green) + " " +
-         FloatToString(color.blue) + ")";
-}
-
 bool SVGPreparedEmitter::emitPrimitive(XMLBuilder& out, const tgfx::VectorDrawOp& op,
                                        size_t paintIndex, size_t glyphIndex,
                                        const Geometry& geometry, const PaintValue& value,
@@ -1317,8 +1451,29 @@ bool SVGPreparedEmitter::emitPrimitive(XMLBuilder& out, const tgfx::VectorDrawOp
     return true;
   }
   std::string clipId = {};
-  if (geometry.needsAlignmentClip && !emitAlignmentClip(geometry, &clipId)) {
+  bool clipIsMask = false;
+  if (geometry.needsAlignmentClip && !emitAlignmentClip(geometry, &clipId, &clipIsMask)) {
     return false;
+  }
+  const auto* alignmentStroke =
+      currentPainter != nullptr && currentPainter->nodeType() == NodeType::Stroke
+          ? static_cast<const Stroke*>(currentPainter)
+          : nullptr;
+  if (alignmentPrimitiveHost && currentSourceIsRectangle && alignmentStroke != nullptr &&
+      alignmentStroke->align != StrokeAlign::Center) {
+    // A primitive keeps its authored element: the alignment half is expressed by insetting the
+    // rectangle or ellipse instead of clipping a doubled stroke.
+    float insetX = rect.left;
+    float insetY = rect.top;
+    float insetWidth = rect.width();
+    float insetHeight = rect.height();
+    float insetCorner = corner.x;
+    ApplyStrokeBoxInset(alignmentStroke, insetX, insetY, insetWidth, insetHeight,
+                        rounded ? &insetCorner : nullptr);
+    rect = tgfx::Rect::MakeXYWH(insetX, insetY, insetWidth, insetHeight);
+    if (rounded) {
+      corner = tgfx::Point::Make(insetCorner, insetCorner);
+    }
   }
   bool circle = type == NodeType::Ellipse && std::fabs(rect.width() - rect.height()) < 1e-6f;
   const char* tag = circle ? "circle" : (type == NodeType::Ellipse ? "ellipse" : "rect");
@@ -1346,7 +1501,7 @@ bool SVGPreparedEmitter::emitPrimitive(XMLBuilder& out, const tgfx::VectorDrawOp
     }
   }
   if (!clipId.empty()) {
-    out.addRequiredAttribute("clip-path", "url(#" + clipId + ")");
+    out.addRequiredAttribute(clipIsMask ? "mask" : "clip-path", "url(#" + clipId + ")");
   }
   auto emittedPaint = op.paints[paintIndex];
   if (geometry.needsAlignmentClip) {
@@ -1393,7 +1548,8 @@ bool SVGPreparedEmitter::emitPath(XMLBuilder& out, const tgfx::VectorDrawOp& op,
     return true;
   }
   std::string clipId = {};
-  if (geometry.needsAlignmentClip && !emitAlignmentClip(geometry, &clipId)) {
+  bool clipIsMask = false;
+  if (geometry.needsAlignmentClip && !emitAlignmentClip(geometry, &clipId, &clipIsMask)) {
     return false;
   }
   std::string path = {};
@@ -1408,7 +1564,7 @@ bool SVGPreparedEmitter::emitPath(XMLBuilder& out, const tgfx::VectorDrawOp& op,
   auto emittedPaint = op.paints[paintIndex];
   if (geometry.needsAlignmentClip) {
     emittedPaint.stroke.width *= 2;
-    out.addRequiredAttribute("clip-path", "url(#" + clipId + ")");
+    out.addRequiredAttribute(clipIsMask ? "mask" : "clip-path", "url(#" + clipId + ")");
   }
   paintAttributes(out, emittedPaint, value, geometry.svgStroke, alpha);
   const bool stroked = emittedPaint.style == tgfx::PaintStyle::Stroke;
@@ -2157,6 +2313,12 @@ SVGPreparedEmitResult SVGPreparedEmitter::EmitDraw(XMLBuilder& out, const tgfx::
     return SVGPreparedEmitResult::ValidEmpty;
   }
   currentPainter = authoredElement(op.painterTag);
+  currentSourceTag = op.sourceTag;
+  const auto* sourceElement = authoredElement(op.sourceTag);
+  currentSourceIsRectangle =
+      sourceElement != nullptr && sourceElement->nodeType() == NodeType::Rectangle;
+  currentSourceIsEllipse =
+      sourceElement != nullptr && sourceElement->nodeType() == NodeType::Ellipse;
   if (op.matrix.hasPerspective()) {
     report("prepared-projective-placement",
            "Projective draw placement requires a complete isolated layer composition.", true);

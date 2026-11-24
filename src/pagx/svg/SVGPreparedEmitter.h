@@ -213,6 +213,15 @@ class SVGPreparedEmitter {
     shapeAnimations = writer;
   }
 
+  /**
+   * Keeps a rectangle or ellipse element for a non-centered stroke instead of its band contour.
+   * Static output keeps the exact band contract; only a layer whose channels animate on the
+   * primitive needs the element so width / radius tracks have a host.
+   */
+  void setAlignmentPrimitiveHost(bool value) {
+    alignmentPrimitiveHost = value;
+  }
+
   /** Disables primitive elements for sources whose paints must stay one element per painter. */
   void setPrimitiveExclusions(const std::unordered_set<const void*>* sources) {
     primitiveExclusions = sources;
@@ -304,7 +313,8 @@ class SVGPreparedEmitter {
                    PaintValue* value);
   bool reserveImage(int width, int height, ImageResourceLimits* limits);
   ImageEntry* imageResource(const std::shared_ptr<tgfx::Image>& image);
-  bool emitAlignmentClip(const Geometry& geometry, std::string* id);
+  bool emitAlignmentClip(const Geometry& geometry, std::string* id, bool* isMask);
+  bool emitAlignmentShape(XMLBuilder& out, const Geometry& geometry, const char* fill);
   const Element* authoredElement(const void* tag) const;
   const Text* authoredText(const void* tag) const;
   const ColorSource* authoredColorSource() const;
@@ -371,10 +381,14 @@ class SVGPreparedEmitter {
   SVGPreparedGlyphCursors glyphCursors = {};
   const std::unordered_set<const Node*>* authoredSources = nullptr;
   SVGAnimationWriter* shapeAnimations = nullptr;
+  bool alignmentPrimitiveHost = false;
   const std::unordered_set<const void*>* primitiveExclusions = nullptr;
   const std::unordered_set<std::string>* reservedIds = nullptr;
   std::unordered_set<std::string>* usedIds = nullptr;
   const Element* currentPainter = nullptr;
+  const void* currentSourceTag = nullptr;
+  bool currentSourceIsRectangle = false;
+  bool currentSourceIsEllipse = false;
   std::string instancePath = "root";
   tgfx::Rect coverageBounds = tgfx::Rect::MakeEmpty();
   std::vector<SVGPreparedLeaf> leaves = {};
