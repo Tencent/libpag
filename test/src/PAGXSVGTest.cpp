@@ -10187,10 +10187,10 @@ PAGX_TEST(PAGXSVGTest, SVGExport_StrokeAlignCapJoinMatrix) {
           auto context = "kind=" + std::to_string(kind) + " align=" + std::to_string(ai) +
                          " cap=" + std::to_string(ci) + " join=" + std::to_string(ji);
           bool aligned = aligns[ai] != pagx::StrokeAlign::Center;
-          // A shape aligned stroke becomes the exact band contour, so the stroke attributes are
-          // baked into the outline instead of being re-emitted. Text keeps authored glyph hosts,
-          // and every centred stroke keeps its element attributes.
-          if (!aligned || kind == 6) {
+          // An aligned stroke becomes the exact band contour on shapes and glyphs alike, so the
+          // stroke attributes are baked into the outline instead of being re-emitted. Every
+          // centred stroke keeps its element attributes.
+          if (!aligned) {
             // The prepared route spells out butt/miter, the authored route relies on the SVG
             // defaults; either way the effective value must match the authored one.
             if (capNames[ci][0] == '\0') {

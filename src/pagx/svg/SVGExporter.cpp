@@ -6097,7 +6097,6 @@ static bool HasTopLevelPreparedGeometry(const std::vector<Element*>& elements) {
 }
 
 static bool ContainsTextDeep(const std::vector<Element*>& elements);
-static bool ContainsAlignedStroke(const std::vector<Element*>& elements);
 
 bool SVGWriter::canEmitPreparedContents(const Layer* layer) const {
   if (layer == nullptr || layer->composition != nullptr || _doc == nullptr) {
@@ -6110,9 +6109,6 @@ bool SVGWriter::canEmitPreparedContents(const Layer* layer) const {
   }
   // A glyph host cannot carry the band contour of an aligned stroke, so text with an inside or
   // outside stroke keeps the contour treatment of the text encoder.
-  if (ContainsTextDeep(layer->contents) && ContainsAlignedStroke(layer->contents)) {
-    return false;
-  }
   if (HasContentAnimation(_animWriter, layer)) {
     return false;
   }
@@ -8646,27 +8642,6 @@ static bool TextHasDrawableGlyphs(const Text* text) {
       continue;
     }
     return true;
-  }
-  return false;
-}
-
-static bool ContainsAlignedStroke(const std::vector<Element*>& elements) {
-  for (const auto* element : elements) {
-    if (element == nullptr) {
-      continue;
-    }
-    if (element->nodeType() == NodeType::Stroke &&
-        static_cast<const Stroke*>(element)->align != StrokeAlign::Center) {
-      return true;
-    }
-    if (element->nodeType() == NodeType::Group &&
-        ContainsAlignedStroke(static_cast<const Group*>(element)->elements)) {
-      return true;
-    }
-    if (element->nodeType() == NodeType::TextBox &&
-        ContainsAlignedStroke(static_cast<const TextBox*>(element)->elements)) {
-      return true;
-    }
   }
   return false;
 }

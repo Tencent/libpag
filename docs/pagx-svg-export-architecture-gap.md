@@ -35,15 +35,15 @@
 当前边界（prepared 文本编码器落地后）：
 
 - Fidelity + 作者已整形 GlyphRun 的 Text 已走 prepared：整 run 合并成一个 `<text>`，带 `x/y` 列表、`@font-face`、faux 的 `font-weight`/`font-style`、含空白时的 `xml:space`；逐字形 track 存在时退回逐字形元素。
-- 仍留在文本编码器的三种情况：`textMode=Native`（需要原文重排）、Text 无作者 GlyphRun（系统字体按原文发射）、Text 叠加非居中描边（需要 band contour）。前两种是语义差异，第三种是 prepared 侧尚未实现描边轮廓。
+- 字形对齐描边已由 prepared 处理：`prepareGeometry` 把 `strokeAlign` 展开成 band contour（inside 取交、outside 取差），`fill-rule="evenodd"` 填充，与 shape 同一路径，不再需要 clip/双倍宽度，也不再退回文本编码器。
+- 仍留在文本编码器的两种情况：`textMode=Native`（需要原文重排）、Text 无作者 GlyphRun（系统字体按原文发射）。两者都是「按原文重排」的语义，不是描边或几何差异。
 
 关闭动作：
 
-1. 把 Native 原文与无 GlyphRun 的 Text 纳入 prepared（连续文本按行分组，逐行 `<text>` + `tspan`），删除文本编码器的 painter 无关分支。
+1. 把 Native 原文与无 GlyphRun 的 Text 纳入 prepared（按行分组，逐行 `<text>` + `tspan`），删除文本编码器的对应分支。
 2. 内容动画的 `d` 轨道改由 prepared 快照生成，删除动画 authored 分支。
-3. 补齐 prepared 侧的字形描边轮廓（`strokeAlign != Center` 的 band + clip），去掉对齐描边门控。
-4. 删除 `processVectorScope`、`writeElements`、`writeLayerContents` 及其调用点（`SVGExporter.cpp:9019`、`:9088`）。
-5. 失败改按 G2 处理，不保留「作者向量兜底」。
+3. 删除 `processVectorScope`、`writeElements`、`writeLayerContents` 及其调用点（`SVGExporter.cpp:9019`、`:9088`）。
+4. 失败改按 G2 处理，不保留「作者向量兜底」。
 
 ### G2 prepared 失败静默回退
 
