@@ -17,6 +17,7 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -10541,6 +10542,58 @@ PAGX_TEST(PAGXSVGTest, SVGExport_VectorOnlyRejectsPatternBake) {
     rejected = rejected || diagnostic.reasonCode == "unsupported-feature";
   }
   EXPECT_TRUE(rejected);
+}
+
+// R04: a ping-pong text track mirrors its samples and doubles the emitted period instead of
+// replaying the forward half.
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimTextModifierPingPongMirrors) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* font = MakeSquareGlyphFont(doc.get());
+  auto* text = MakeSquareGlyphText(doc.get(), font, {20, 40});
+  auto* modifier = doc->makeNode<pagx::TextModifier>("modifier");
+  modifier->position = {10, 0};
+  auto* layer = doc->makeNode<pagx::Layer>();
+  layer->contents = {text, modifier, MakeSolidFillSVG(doc.get(), 0, 0, 1)};
+  doc->layers.push_back(layer);
+
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::PingPong);
+  auto* object = MakeAnimationObject(doc.get(), animation, "modifier");
+  auto* channel = MakeChannel<float>(doc.get(), object, "position.x");
+  channel->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  channel->keyframes.push_back({60, 40.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachTimeline(layer, "anim");
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty()) << svg;
+  // One mirrored ping-pong period lasts twice the animation duration.
+  char expected[32] = {};
+  std::snprintf(expected, sizeof(expected), "dur=\"%gs\"",
+                2.0 * 60.0 / static_cast<double>(animation->frameRate));
+  EXPECT_NE(svg.find(expected), std::string::npos) << svg;
+  EXPECT_NE(svg.find("repeatCount=\"indefinite\""), std::string::npos) << svg;
+}
+
+// R04: a paused driver keeps the complete t=0 attributes and emits no track at all.
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimTextModifierPausedEmitsNoTrack) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* font = MakeSquareGlyphFont(doc.get());
+  auto* text = MakeSquareGlyphText(doc.get(), font, {20, 40});
+  auto* modifier = doc->makeNode<pagx::TextModifier>("modifier");
+  modifier->position = {10, 0};
+  auto* layer = doc->makeNode<pagx::Layer>();
+  layer->contents = {text, modifier, MakeSolidFillSVG(doc.get(), 0, 0, 1)};
+  doc->layers.push_back(layer);
+
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Loop);
+  auto* object = MakeAnimationObject(doc.get(), animation, "modifier");
+  auto* channel = MakeChannel<float>(doc.get(), object, "position.x");
+  channel->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  channel->keyframes.push_back({60, 40.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachTimeline(layer, "anim", 0, /*playing=*/false);
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty()) << svg;
+  EXPECT_EQ(svg.find("repeatCount"), std::string::npos) << svg;
 }
 
 }  // namespace pag
