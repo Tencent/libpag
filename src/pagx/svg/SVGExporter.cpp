@@ -732,6 +732,9 @@ struct RepeaterCopyContext {
 
 static bool CompatibleSampledClock(const SVGAnimationBinding* primary,
                                    const SVGAnimationBinding* binding);
+static bool MergeSampledClock(const std::vector<const SVGAnimationBinding*>& bindings,
+                              double* totalSeconds, double* frameRate, bool* repeatIndefinite,
+                              bool* paused);
 
 struct SVGShadowOverrides {
   std::unordered_map<const Node*, bool> showBehind = {};
@@ -7855,6 +7858,7 @@ bool SVGWriter::buildTextTracks(const Layer* layer) {
       "alpha",   "anchor.x", "anchor.y", "position.x", "position.y",  "rotation",   "scale.x",
       "scale.y", "skew",     "skewAxis", "fillColor",  "strokeColor", "strokeWidth"};
   const SVGAnimationBinding* primary = nullptr;
+  std::vector<const SVGAnimationBinding*> clockBindings = {};
   bool hasOpacity = false;
   bool hasTransform = false;
   bool hasPaint = false;
@@ -7864,12 +7868,8 @@ bool SVGWriter::buildTextTracks(const Layer* layer) {
       if (binding == nullptr) {
         continue;
       }
-      if (primary != nullptr && !CompatibleSampledClock(primary, binding)) {
-        addWarning("text animation requires a compatible source animation clock.",
-                   "text-animation-clock", SVGDiagnosticAction::Rejected, modifier);
-        return false;
-      }
       primary = binding;
+      clockBindings.push_back(binding);
       std::string channelName = name;
       hasOpacity = hasOpacity || channelName == "alpha";
       hasPaint = hasPaint || channelName == "fillColor" || channelName == "strokeColor" ||
@@ -7886,12 +7886,8 @@ bool SVGWriter::buildTextTracks(const Layer* layer) {
       if (binding == nullptr) {
         continue;
       }
-      if (primary != nullptr && !CompatibleSampledClock(primary, binding)) {
-        addWarning("text animation requires a compatible source animation clock.",
-                   "text-animation-clock", SVGDiagnosticAction::Rejected, selector);
-        return false;
-      }
       primary = binding;
+      clockBindings.push_back(binding);
       hasSelectorAnimation = true;
     }
   }
@@ -7902,12 +7898,8 @@ bool SVGWriter::buildTextTracks(const Layer* layer) {
       if (binding == nullptr) {
         continue;
       }
-      if (primary != nullptr && !CompatibleSampledClock(primary, binding)) {
-        addWarning("text animation requires a compatible source animation clock.",
-                   "text-animation-clock", SVGDiagnosticAction::Rejected, text);
-        return false;
-      }
       primary = binding;
+      clockBindings.push_back(binding);
       hasTransform = true;
     }
   }
@@ -7933,27 +7925,32 @@ bool SVGWriter::buildTextTracks(const Layer* layer) {
   if (!hasOpacity && !hasTransform && !hasPaint) {
     return true;
   }
-  if (primary == nullptr || primary->animation->duration <= 0) {
+  if (primary == nullptr || clockBindings.empty()) {
     return false;
   }
-  // The sampled tracks inherit the binding's complete clock: a paused driver keeps the static
-  // t=0 attributes (which already include its offset), and loop / ping-pong / delay decide the
-  // emitted duration and repetition.
-  SVGLeafTiming leafTiming = {};
-  if (!_animWriter.ResolveLeafTiming(*primary, &leafTiming)) {
+  // Every driven channel shares one SMIL timeline. The merged period is an exact common multiple of
+  // the source periods, so sampling that window keeps each animation's own phase and loop seam.
+  double totalSeconds = 0;
+  double mergedFrameRate = 0;
+  bool repeatIndefinite = false;
+  bool paused = false;
+  if (!MergeSampledClock(clockBindings, &totalSeconds, &mergedFrameRate, &repeatIndefinite,
+                         &paused)) {
+    addWarning("text animation requires a bounded common source clock.", "text-animation-clock",
+               SVGDiagnosticAction::Rejected, layer);
     return false;
   }
-  if (leafTiming.paused) {
+  if (paused) {
     return true;
   }
-  if (!(leafTiming.durationSeconds > 0)) {
-    return false;
-  }
-  double duration = leafTiming.durationSeconds * primary->animation->frameRate;
+  SVGLeafTiming leafTiming = {};
+  leafTiming.durationSeconds = totalSeconds;
+  leafTiming.repeatIndefinite = repeatIndefinite;
+  double duration = totalSeconds * mergedFrameRate;
   if (!(duration > 0)) {
     return false;
   }
-  double frameRate = primary->animation->frameRate > 0 ? primary->animation->frameRate : 60.0;
+  double frameRate = mergedFrameRate > 0 ? mergedFrameRate : 60.0;
   size_t maxSamples = std::max<size_t>(2, _budget.maxSamplesPerTrack);
   size_t frameCount = static_cast<size_t>(leafTiming.durationSeconds * frameRate) + 1;
   if (frameCount > maxSamples) {
@@ -8272,6 +8269,75 @@ static bool CompatibleSampledClock(const SVGAnimationBinding* primary,
   return left->duration == right->duration && left->frameRate == right->frameRate &&
          left->loop == right->loop && primary->offsetUs == binding->offsetUs &&
          primary->playing == binding->playing;
+}
+
+// Several source animations can share one SMIL timeline when their periods have a bounded common
+// multiple. The sampled tracks then cover that whole period, so every animation keeps its own phase
+// without the writer inventing per-animation begin offsets.
+static bool MergeSampledClock(const std::vector<const SVGAnimationBinding*>& bindings,
+                              double* totalSeconds, double* frameRate, bool* repeatIndefinite,
+                              bool* paused) {
+  if (bindings.empty() || totalSeconds == nullptr || frameRate == nullptr ||
+      repeatIndefinite == nullptr || paused == nullptr) {
+    return false;
+  }
+  constexpr int64_t MicrosecondsPerSecond = 1000000;
+  constexpr int64_t MaxPeriodSeconds = 10000;
+  auto gcd = [](int64_t left, int64_t right) {
+    int64_t a = std::abs(left);
+    int64_t b = std::abs(right);
+    while (b != 0) {
+      auto next = a % b;
+      a = b;
+      b = next;
+    }
+    return a;
+  };
+  int64_t ticks = 1;
+  double rate = 0;
+  bool anyRepeat = false;
+  bool anyPaused = false;
+  bool anyPlaying = false;
+  for (const auto* binding : bindings) {
+    if (binding == nullptr || binding->animation == nullptr) {
+      return false;
+    }
+    const auto* animation = binding->animation;
+    if (animation->duration <= 0 || animation->frameRate <= 0) {
+      return false;
+    }
+    // Ping-pong is one 2D period; sampling it forward covers the mirrored half exactly once.
+    auto period =
+        static_cast<double>(animation->duration) / static_cast<double>(animation->frameRate);
+    if (animation->loop == LoopMode::PingPong) {
+      period *= 2.0;
+    }
+    auto periodTicks = std::llround(period * static_cast<double>(MicrosecondsPerSecond));
+    if (periodTicks <= 0) {
+      return false;
+    }
+    auto divisor = gcd(ticks, periodTicks);
+    if (divisor == 0) {
+      return false;
+    }
+    auto reduced = ticks / divisor;
+    if ((MaxPeriodSeconds * MicrosecondsPerSecond) / periodTicks < reduced) {
+      return false;
+    }
+    ticks = reduced * periodTicks;
+    rate = std::max(rate, static_cast<double>(animation->frameRate));
+    anyRepeat = anyRepeat || !binding->playing || animation->loop != LoopMode::Once;
+    anyPaused = anyPaused || !binding->playing;
+    anyPlaying = anyPlaying || binding->playing;
+  }
+  if (anyPaused && anyPlaying) {
+    return false;
+  }
+  *totalSeconds = static_cast<double>(ticks) / static_cast<double>(MicrosecondsPerSecond);
+  *frameRate = rate;
+  *repeatIndefinite = anyRepeat;
+  *paused = anyPaused;
+  return true;
 }
 
 static std::string TextDiscreteValue(const KeyValue& value) {

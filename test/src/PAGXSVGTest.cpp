@@ -10414,6 +10414,44 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimTextModifierLoopsWithClock) {
   EXPECT_NE(svg.find("repeatCount=\"indefinite\""), std::string::npos) << svg;
 }
 
+// Two text modifiers driven by animations of different periods must share one bounded common
+// timeline instead of rejecting the layer. The merged period is the exact common multiple.
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimTextModifiersMergeBoundedClocks) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* font = MakeSquareGlyphFont(doc.get());
+  auto* text = MakeSquareGlyphText(doc.get(), font, {20, 40});
+  auto* first = doc->makeNode<pagx::TextModifier>("first");
+  first->position = {10, 0};
+  auto* second = doc->makeNode<pagx::TextModifier>("second");
+  second->position = {0, 6};
+  auto* layer = doc->makeNode<pagx::Layer>();
+  layer->contents = {text, first, second, MakeSolidFillSVG(doc.get(), 0, 0, 1)};
+  doc->layers.push_back(layer);
+
+  auto* shortAnim = MakeAnimation(doc.get(), 30, pagx::LoopMode::Loop, 30.0f);
+  auto* longAnim = doc->makeNode<pagx::Animation>("anim2");
+  longAnim->duration = 45;
+  longAnim->frameRate = 30.0f;
+  longAnim->loop = pagx::LoopMode::Loop;
+  doc->animations.push_back(longAnim);
+  auto* shortObject = MakeAnimationObject(doc.get(), shortAnim, "first");
+  auto* shortChannel = MakeChannel<float>(doc.get(), shortObject, "position.x");
+  shortChannel->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  shortChannel->keyframes.push_back({30, 20.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  auto* longObject = MakeAnimationObject(doc.get(), longAnim, "second");
+  auto* longChannel = MakeChannel<float>(doc.get(), longObject, "position.y");
+  longChannel->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  longChannel->keyframes.push_back({45, 12.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachTimeline(layer, "anim");
+  AttachTimeline(layer, "anim2");
+
+  pagx::SVGExportOptions options = {};
+  options.animation.selection = pagx::SVGAnimationSelection::All;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  ASSERT_FALSE(svg.empty()) << svg;
+  EXPECT_NE(svg.find("dur=\"3s\""), std::string::npos) << svg;
+}
+
 // R05: a Painter alpha animation joins the same leaf expression as the glyph alpha instead of
 // being dropped when only the transform channel animated before.
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimTextPainterAlphaJoinsGlyphTrack) {
