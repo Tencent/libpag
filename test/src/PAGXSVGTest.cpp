@@ -8583,6 +8583,22 @@ static pagx::Font* MakeSquareGlyphFont(pagx::PAGXDocument* doc) {
   return font;
 }
 
+static pagx::Text* MakeSquareGlyphStrip(pagx::PAGXDocument* doc, pagx::Font* font,
+                                        const pagx::Point& position, size_t count) {
+  auto* text = doc->makeNode<pagx::Text>();
+  text->position = position;
+  text->fontSize = 100;
+  auto* run = doc->makeNode<pagx::GlyphRun>();
+  run->font = font;
+  run->fontSize = 100;
+  for (size_t index = 0; index < count; index++) {
+    run->glyphs.push_back(1);
+    run->positions.push_back({static_cast<float>(index) * 20.0f, 0.0f});
+  }
+  text->glyphRuns.push_back(run);
+  return text;
+}
+
 static pagx::Text* MakeSquareGlyphText(pagx::PAGXDocument* doc, pagx::Font* font,
                                        const pagx::Point& position) {
   auto* text = doc->makeNode<pagx::Text>();
@@ -9056,6 +9072,55 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimTextSelectorRotationCertifies) {
   auto pos = svg.find("attributeName=\"transform\"");
   ASSERT_NE(pos, std::string::npos) << svg;
   auto valuesStart = svg.find("values=\"", pos);
+  ASSERT_NE(valuesStart, std::string::npos) << svg;
+  valuesStart += 8;
+  auto valuesEnd = svg.find('"', valuesStart);
+  ASSERT_NE(valuesEnd, std::string::npos) << svg;
+  auto values = svg.substr(valuesStart, valuesEnd - valuesStart);
+  size_t separators = 0;
+  for (char value : values) {
+    if (value == ';') {
+      ++separators;
+    }
+  }
+  EXPECT_GT(separators, 1u) << values;
+  EXPECT_LT(separators, 40u) << values;
+}
+
+// Four glyphs get different alpha at the same frame, so the source prepare splits the text into a
+// varying number of runs; the text-global glyph ordinal still identifies every leaf across frames.
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimTextSelectorMultiGlyphKeepsTracks) {
+  auto doc = pagx::PAGXDocument::Make(400, 100);
+  auto* font = MakeSquareGlyphFont(doc.get());
+  auto* text = MakeSquareGlyphStrip(doc.get(), font, {20, 40}, 4);
+  auto* selector = doc->makeNode<pagx::RangeSelector>("selector");
+  selector->start = 0.5f;
+  selector->end = 1.0f;
+  selector->shape = pagx::SelectorShape::Smooth;
+  auto* modifier = doc->makeNode<pagx::TextModifier>("modifier");
+  modifier->alpha = 0.0f;
+  modifier->selectors = {selector};
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  layer->contents = {text, modifier, MakeSolidFillSVG(doc.get(), 0, 0, 1)};
+  doc->layers.push_back(layer);
+
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "selector");
+  auto* channel = MakeChannel<float>(doc.get(), object, "offset");
+  channel->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  channel->keyframes.push_back({60, 0.5f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachTimeline(layer, "anim");
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty());
+  size_t animateCount = 0;
+  auto pos = svg.find("attributeName=\"opacity\"");
+  while (pos != std::string::npos) {
+    ++animateCount;
+    pos = svg.find("attributeName=\"opacity\"", pos + 1);
+  }
+  EXPECT_GE(animateCount, 2u) << svg;
+  auto valuesStart = svg.find("values=\"", svg.find("attributeName=\"opacity\""));
   ASSERT_NE(valuesStart, std::string::npos) << svg;
   valuesStart += 8;
   auto valuesEnd = svg.find('"', valuesStart);

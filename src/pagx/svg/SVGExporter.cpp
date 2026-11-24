@@ -7390,6 +7390,30 @@ bool SVGWriter::buildTextTransformCertificate(const Layer* layer, const Text* te
   return compiledAny;
 }
 
+// Adds the authored anchor of the text-global glyph `glyphIndex` to `anchor`, so a modifier pivot
+// stays correct even when the source prepare splits the text into different glyph runs per frame.
+static void TextAuthoredAnchorAt(const Text* text, size_t glyphIndex, tgfx::Point* anchor) {
+  if (text == nullptr || anchor == nullptr) {
+    return;
+  }
+  size_t base = 0;
+  for (const auto* run : text->glyphRuns) {
+    if (run == nullptr) {
+      continue;
+    }
+    auto count = run->glyphs.size();
+    if (glyphIndex < base + count) {
+      auto index = glyphIndex - base;
+      if (index < run->anchors.size()) {
+        anchor->x += run->anchors[index].x;
+        anchor->y += run->anchors[index].y;
+      }
+      return;
+    }
+    base += count;
+  }
+}
+
 bool SVGWriter::buildTextTracks(const Layer* layer) {
   _leafOpacityTracks.clear();
   _leafTransformTracks.clear();
@@ -7590,35 +7614,31 @@ bool SVGWriter::buildTextTracks(const Layer* layer) {
       return false;
     }
     FrameSample sample = {};
+    SVGPreparedGlyphCursors glyphCursors = {};
     for (const auto& op : layerSnapshot->draws) {
       if (op.textBlob == nullptr || op.paintSnapshots.size() != op.paints.size()) {
         continue;
       }
-      size_t glyphIndex = 0;
+      size_t glyphIndex = SVGPreparedEmitter::TakeGlyphOrdinal(op, &glyphCursors);
       for (const auto& run : *op.textBlob) {
         for (size_t index = 0; index < run.glyphCount; ++index, ++glyphIndex) {
-          SVGPreparedLeafKey transformKey = {op.sourceTag,  op.painterTag,
-                                             op.runOrdinal, 0,
-                                             glyphIndex,    tgfx::VectorPaintSnapshot::Role::Base};
+          SVGPreparedLeafKey transformKey = {
+              op.sourceTag,       op.painterTag,
+              op.geometryOrdinal, 0,
+              glyphIndex,         tgfx::VectorPaintSnapshot::Role::Base};
           auto glyphMatrix = SVGPreparedEmitter::GlyphMatrix(run, index);
           auto matrix = glyphMatrix;
           matrix.postConcat(op.matrix);
           sample.transform[transformKey] = {matrix, run.font.getSize()};
           if (transformCertifiable) {
             tgfx::Point anchor = {run.font.getAdvance(run.glyphs[index]) * 0.5f, 0};
-            if (certifiedText != nullptr && op.runOrdinal < certifiedText->glyphRuns.size()) {
-              const auto* authoredRun = certifiedText->glyphRuns[op.runOrdinal];
-              if (authoredRun != nullptr && index < authoredRun->anchors.size()) {
-                anchor.x += authoredRun->anchors[index].x;
-                anchor.y += authoredRun->anchors[index].y;
-              }
-            }
+            TextAuthoredAnchorAt(certifiedText, glyphIndex, &anchor);
             transformBases.emplace(transformKey, TextTransformBase{anchor, glyphIndex});
           }
           for (size_t paintIndex = 0; paintIndex < op.paintSnapshots.size(); ++paintIndex) {
-            SVGPreparedLeafKey key = {op.sourceTag,  op.painterTag,
-                                      op.runOrdinal, paintIndex,
-                                      glyphIndex,    op.paintSnapshots[paintIndex].role};
+            SVGPreparedLeafKey key = {op.sourceTag,       op.painterTag,
+                                      op.geometryOrdinal, paintIndex,
+                                      glyphIndex,         op.paintSnapshots[paintIndex].role};
             leafGlyphs[key] = glyphIndex;
             const auto& paintSnapshot = op.paintSnapshots[paintIndex];
             sample.opacity[key] = paintSnapshot.glyphAlpha;
@@ -8100,22 +8120,24 @@ bool SVGWriter::buildVariantTracks(const Layer* layer, TextVariant* variant,
       return false;
     }
     FrameSample sample = {};
+    SVGPreparedGlyphCursors glyphCursors = {};
     for (const auto& op : layerSnapshot->draws) {
       if (op.textBlob == nullptr || op.paintSnapshots.size() != op.paints.size()) {
         continue;
       }
-      size_t glyphIndex = 0;
+      size_t glyphIndex = SVGPreparedEmitter::TakeGlyphOrdinal(op, &glyphCursors);
       for (const auto& run : *op.textBlob) {
         for (size_t index = 0; index < run.glyphCount; ++index, ++glyphIndex) {
-          SVGPreparedLeafKey transformKey = {op.sourceTag,  op.painterTag,
-                                             op.runOrdinal, 0,
-                                             glyphIndex,    tgfx::VectorPaintSnapshot::Role::Base};
+          SVGPreparedLeafKey transformKey = {
+              op.sourceTag,       op.painterTag,
+              op.geometryOrdinal, 0,
+              glyphIndex,         tgfx::VectorPaintSnapshot::Role::Base};
           auto matrix = SVGPreparedEmitter::GlyphMatrix(run, index);
           matrix.postConcat(op.matrix);
           sample.transform[transformKey] = {matrix, run.font.getSize()};
           for (size_t paintIndex = 0; paintIndex < op.paintSnapshots.size(); ++paintIndex) {
             const auto& paintSnapshot = op.paintSnapshots[paintIndex];
-            SVGPreparedLeafKey key = {op.sourceTag, op.painterTag, op.runOrdinal,
+            SVGPreparedLeafKey key = {op.sourceTag, op.painterTag, op.geometryOrdinal,
                                       paintIndex,   glyphIndex,    paintSnapshot.role};
             sample.opacity[key] = paintSnapshot.glyphAlpha;
             if (paintSnapshot.shaderIsSolid) {
@@ -8553,6 +8575,7 @@ SVGWriter::PreparedWriteResult SVGWriter::writePreparedSnapshot(
   auto& emitter = ensurePreparedEmitter();
   emitter.setFrame(frame);
   emitter.setInstancePath(currentScopePath());
+  emitter.resetGlyphCursors();
   emitter.setLeafOpacityTracks(opacity != nullptr && !opacity->empty() ? opacity : nullptr);
   emitter.setLeafTransformTracks(transform != nullptr && !transform->empty() ? transform : nullptr);
   emitter.setLeafPaintTracks(paint != nullptr && !paint->empty() ? paint : nullptr);

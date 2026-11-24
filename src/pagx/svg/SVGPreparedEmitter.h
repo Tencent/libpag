@@ -54,18 +54,22 @@ struct SVGPreparedLeaf {
   const void* painterEndpoint = nullptr;
 };
 
-/** Stable cross-frame identity for attaching a sampled track to one prepared glyph leaf. */
+/**
+ * Stable cross-frame identity for attaching a sampled track to one prepared leaf. The run ordinal
+ * is excluded on purpose: the source prepare may split one geometry into a different number of
+ * glyph runs per frame, while the geometry ordinal and the text-global glyph ordinal stay fixed.
+ */
 struct SVGPreparedLeafKey {
   const void* sourceTag = nullptr;
   const void* painterTag = nullptr;
-  size_t runOrdinal = 0;
+  size_t geometryOrdinal = 0;
   size_t paintOrdinal = 0;
   size_t glyphOrdinal = 0;
   tgfx::VectorPaintSnapshot::Role role = tgfx::VectorPaintSnapshot::Role::Base;
 
   bool operator==(const SVGPreparedLeafKey& other) const {
     return sourceTag == other.sourceTag && painterTag == other.painterTag &&
-           runOrdinal == other.runOrdinal && paintOrdinal == other.paintOrdinal &&
+           geometryOrdinal == other.geometryOrdinal && paintOrdinal == other.paintOrdinal &&
            glyphOrdinal == other.glyphOrdinal && role == other.role;
   }
 };
@@ -74,13 +78,16 @@ struct SVGPreparedLeafKeyHash {
   size_t operator()(const SVGPreparedLeafKey& key) const noexcept {
     auto hash = std::hash<const void*>{}(key.sourceTag);
     hash ^= std::hash<const void*>{}(key.painterTag) << 1;
-    hash ^= std::hash<size_t>{}(key.runOrdinal) << 3;
+    hash ^= std::hash<size_t>{}(key.geometryOrdinal) << 3;
     hash ^= std::hash<size_t>{}(key.paintOrdinal) << 5;
     hash ^= std::hash<size_t>{}(key.glyphOrdinal) << 7;
     hash ^= static_cast<size_t>(key.role) << 9;
     return hash;
   }
 };
+
+/** Advances a per-geometry glyph cursor so run-split draw ops keep a text-global ordinal. */
+using SVGPreparedGlyphCursors = std::unordered_map<size_t, size_t>;
 
 /** A sampled per-leaf opacity track; values are relative to the t=0 prepared glyph alpha. */
 struct SVGPreparedLeafOpacityTrack {
@@ -162,6 +169,9 @@ class SVGPreparedEmitter {
   /** Returns the per-glyph placement matrix used by the prepared glyph output. */
   static tgfx::Matrix GlyphMatrix(const tgfx::GlyphRun& run, size_t index);
 
+  /** Returns the text-global first glyph ordinal of `op` and advances the geometry cursor. */
+  static size_t TakeGlyphOrdinal(const tgfx::VectorDrawOp& op, SVGPreparedGlyphCursors* cursors);
+
   /** Attaches sampled per-glyph placement tracks to matching prepared glyph leaves. */
   void setLeafTransformTracks(
       const std::unordered_map<SVGPreparedLeafKey, SVGPreparedLeafTransformTrack,
@@ -193,6 +203,11 @@ class SVGPreparedEmitter {
                   std::unordered_set<std::string>* used) {
     reservedIds = reserved;
     usedIds = used;
+  }
+
+  /** Restarts the per-layer glyph ordinals so each emission pass numbers glyphs from zero. */
+  void resetGlyphCursors() {
+    glyphCursors.clear();
   }
 
   /** Returns output identities from the most recent call for instance-scoped track attachment. */
@@ -314,6 +329,7 @@ class SVGPreparedEmitter {
   const std::unordered_map<SVGPreparedLeafKey, SVGPreparedLeafPaintTrack, SVGPreparedLeafKeyHash>*
       leafPaintTracks = nullptr;
   SVGPreparedLeafKey lastLeafKey = {};
+  SVGPreparedGlyphCursors glyphCursors = {};
   const std::unordered_set<const Node*>* authoredSources = nullptr;
   const std::unordered_set<const void*>* primitiveExclusions = nullptr;
   const std::unordered_set<std::string>* reservedIds = nullptr;

@@ -128,6 +128,21 @@ tgfx::Matrix SVGPreparedEmitter::GlyphMatrix(const tgfx::GlyphRun& run, size_t i
   return tgfx::Matrix::I();
 }
 
+size_t SVGPreparedEmitter::TakeGlyphOrdinal(const tgfx::VectorDrawOp& op,
+                                            SVGPreparedGlyphCursors* cursors) {
+  if (cursors == nullptr) {
+    return 0;
+  }
+  auto& next = (*cursors)[op.geometryOrdinal];
+  auto base = next;
+  if (op.textBlob != nullptr) {
+    for (const auto& run : *op.textBlob) {
+      next += run.glyphCount;
+    }
+  }
+  return base;
+}
+
 std::string SVGPreparedEmitter::GlyphCharacter(tgfx::GlyphID glyph) {
   auto value = 0xE000u + static_cast<uint32_t>(glyph) - 1u;
   std::string text = {};
@@ -777,7 +792,7 @@ void SVGPreparedEmitter::leafAttributes(XMLBuilder& out, const tgfx::VectorDrawO
   leaf.painterTag = op.painterTag;
   leaf.sourceEndpoint = op.sourceEndpoint;
   leaf.painterEndpoint = op.painterEndpoint;
-  lastLeafKey = {op.sourceTag, op.painterTag, op.runOrdinal,
+  lastLeafKey = {op.sourceTag, op.painterTag, op.geometryOrdinal,
                  paintIndex,   glyphIndex,    op.paintSnapshots[paintIndex].role};
   out.addRequiredAttribute("id", leaf.id);
   out.addRequiredAttribute("data-draw", std::to_string(op.drawOrdinal));
@@ -1643,7 +1658,7 @@ bool SVGPreparedEmitter::emitGlyphs(XMLBuilder& out, const tgfx::VectorDrawOp& o
     }
     nativeFallbackReported = true;
   }
-  size_t glyphIndex = 0;
+  size_t glyphIndex = TakeGlyphOrdinal(op, &glyphCursors);
   for (const auto& run : *op.textBlob) {
     if (run.glyphCount == 0 || run.font.getSize() == 0) {
       glyphIndex += run.glyphCount;
@@ -1654,9 +1669,9 @@ bool SVGPreparedEmitter::emitGlyphs(XMLBuilder& out, const tgfx::VectorDrawOp& o
       if (!FiniteMatrix(matrix)) {
         return report("prepared-glyph-transform", "Prepared glyph positions must be finite.", true);
       }
-      SVGPreparedLeafKey transformKey = {op.sourceTag,  op.painterTag,
-                                         op.runOrdinal, 0,
-                                         glyphIndex,    tgfx::VectorPaintSnapshot::Role::Base};
+      SVGPreparedLeafKey transformKey = {op.sourceTag,       op.painterTag,
+                                         op.geometryOrdinal, 0,
+                                         glyphIndex,         tgfx::VectorPaintSnapshot::Role::Base};
       bool animatedTransform =
           leafTransformTracks != nullptr && leafTransformTracks->count(transformKey) != 0;
       tgfx::Matrix placement = matrix;
@@ -1689,9 +1704,9 @@ bool SVGPreparedEmitter::emitGlyphs(XMLBuilder& out, const tgfx::VectorDrawOp& o
         continue;
       }
       PaintValue value = {};
-      SVGPreparedLeafKey opacityKey = {op.sourceTag,  op.painterTag,
-                                       op.runOrdinal, paintIndex,
-                                       glyphIndex,    op.paintSnapshots[paintIndex].role};
+      SVGPreparedLeafKey opacityKey = {op.sourceTag,       op.painterTag,
+                                       op.geometryOrdinal, paintIndex,
+                                       glyphIndex,         op.paintSnapshots[paintIndex].role};
       bool hasOpacityTrack =
           leafOpacityTracks != nullptr && leafOpacityTracks->count(opacityKey) != 0;
       if (!preparePaint(op.paintSnapshots[paintIndex], geometry, &value, hasOpacityTrack)) {
