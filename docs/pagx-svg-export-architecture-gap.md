@@ -121,15 +121,29 @@
 
 改动：几何判定改为递归（Group / TextBox），白名单接受 `TextBox`（递归）、`TextModifier`、`TextPath`（两者只影响 prepare，不产 draw）。
 
-实测结果：fallback 从约 730 层降到 3 层，但新增 5 例失败，需逐条判定后才能提交：
+实测结果：fallback 从约 730 层降到 3 层，新增 5 例失败。逐条判定后分三类：
 
-| 用例 | 判定要点 |
-|---|---|
-| `SVGExport_TextModifierAppliesPerGlyphRange` | prepared 按 glyph 分支输出 Base/Overlay；需确认断言与新结构一致 |
-| `SVGExport_TextPathEmitsPlacedGlyphs` | prepared 沿路径的旋转字形应仍输出轮廓，需确认 transform 形态 |
-| `SVGExport_SingularGroupKeepsEmptyGeometry` | 奇异矩阵在运行时渲染为空，prepared 不发射更接近运行时；是否保留退化元素需定契约 |
-| `SVGExport_SingularGroupKeepsFillAndStroke` | 同上 |
-| `SVGExport_TextBoxRunKeepsGroupTransform` | TextBox 内 Group 变换在 prepared 快照中的传递，需确认是回归还是断言差异 |
+| 用例 | 实测差异 | 性质 | 归属 |
+|---|---|---|---|
+| `SVGExport_SingularGroupKeepsEmptyGeometry` | prepared 输出 `<rect transform="matrix(0 0 0 0 0 0)" ... fill="#FF0000"/>`，元素与 fill 都在；断言查的是逗号形式 `matrix(0,0,0,0` | 契约 + 序列化 | P2a-1 |
+| `SVGExport_SingularGroupKeepsFillAndStroke` | 同上，fill/stroke 断言已通过，只差矩阵分隔符 | 契约 + 序列化 | P2a-1 |
+| `SVGExport_TextBoxRunKeepsGroupTransform` | prepared 输出 `matrix(1 0 0 1 50 0)`，断言查 `matrix(1,0,0,1,50,0)` | 序列化 | P2a-1 |
+| `SVGExport_TextModifierAppliesPerGlyphRange` | 像素断言失败：第一个字形应为红、第二个应为蓝，prepared 输出颜色不对 | **真实回归** | P2a-2 |
+| `SVGExport_TextPathEmitsPlacedGlyphs` | prepared 输出 `<text>` 且 `<path>` 数为 0（断言要求无 `<text>`、3 个 `<path>`）——TextPath 在 prepared 侧未生效 | **真实回归** | P2a-3 |
+
+因此 P2a 拆成三步：
+
+1. **P2a-1**：递归几何 + TextBox 容器；`TextModifier` / `TextPath` 暂时继续拒绝；更新三例的矩阵序列化断言。不引入回归。
+2. **P2a-2**：修静态 TextModifier 的逐字形颜色（prepared Base/Overlay 分支），通过像素用例后再允许 `TextModifier`。
+3. **P2a-3**：TextPath 必须先进入 tgfx prepared（当前 `LayerBuilder` 没有把 TextPath 转成 tgfx 元素，prepared 拿到的是未沿路径布局的字形）。完成前 `TextPath` 保持拒绝。
+
+### 奇异与退化变换契约
+
+- 判定：内容变换矩阵行列式为 0（scale 为 0、singular skew 等）时，几何没有可见面积。
+- 输出：**不裁剪**。仍然发射元素与其变换 `matrix(a b c d e f)`，让 SVG→PAGX 往返保留原始内容与结构；禁止用极小非零 scale、`opacity="0"` 或删元素来「修复」退化输出。
+- 空 coverage 与奇异不同：空 coverage 是 ValidEmpty，不发射元素也不判失败；奇异变换仍发射退化元素。
+- 序列化：矩阵参数用空格分隔。prepared 已统一为 `matrix(0 0 0 0 0 0)`；authored 仍是逗号形式，P2c 前两者并存，断言只对走 prepared 的层要求空格形式。
+- 诊断：奇异不是错误，不产生 `SVGDiagnostic`。
 
 ### P2b 内容动画的几何轨道
 
