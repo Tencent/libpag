@@ -34,6 +34,7 @@ namespace pagx {
 
 class ColorSource;
 class Element;
+class Text;
 class GPUContext;
 class Node;
 class XMLBuilder;
@@ -286,6 +287,7 @@ class SVGPreparedEmitter {
   ImageEntry* imageResource(const std::shared_ptr<tgfx::Image>& image);
   bool emitAlignmentClip(const Geometry& geometry, std::string* id);
   const Element* authoredElement(const void* tag) const;
+  const Text* authoredText(const void* tag) const;
   const ColorSource* authoredColorSource() const;
   bool KeepsDashPattern() const;
   bool emitPrimitive(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex,
@@ -297,6 +299,11 @@ class SVGPreparedEmitter {
   bool emitBake(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex, size_t glyphIndex,
                 const Geometry& geometry, float alpha);
   bool emitGlyphs(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex, float alpha);
+  bool canEmitTextRun(const tgfx::VectorDrawOp& op, size_t paintIndex, size_t glyphIndex,
+                      const tgfx::GlyphRun& run) const;
+  bool emitTextRun(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex,
+                   size_t glyphIndex, const tgfx::GlyphRun& run, const Geometry& geometry,
+                   const PaintValue& value, float alpha);
   bool emitBitmapGlyph(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex,
                        size_t glyphIndex, const tgfx::GlyphRun& run, size_t runIndex,
                        const tgfx::Matrix& matrix, float alpha);

@@ -32,11 +32,18 @@
 
 不满足时走 `writeLayerContents` → `writeElements`（`SVGExporter.cpp:5980`）→ `processVectorScope`（`SVGExporter.cpp:5742`），由作者节点自行解释 painter 作用域、modifier 顺序与文字布局。结果是静态 Text、任意内容动画、效果与填充链、ImagePattern 都落在第二套解释器里；已有动画几何用例断言的 `d` 轨道来自这条路径，而不是 prepared 快照（`test/src/PAGXSVGTest.cpp:5836`）。
 
+当前边界（prepared 文本编码器落地后）：
+
+- Fidelity + 作者已整形 GlyphRun 的 Text 已走 prepared：整 run 合并成一个 `<text>`，带 `x/y` 列表、`@font-face`、faux 的 `font-weight`/`font-style`、含空白时的 `xml:space`；逐字形 track 存在时退回逐字形元素。
+- 仍留在文本编码器的三种情况：`textMode=Native`（需要原文重排）、Text 无作者 GlyphRun（系统字体按原文发射）、Text 叠加非居中描边（需要 band contour）。前两种是语义差异，第三种是 prepared 侧尚未实现描边轮廓。
+
 关闭动作：
 
-1. 把 Text 与内容动画纳入 prepared 白名单，`writePreparedContents` 成为默认路径。
-2. 删除 `processVectorScope`、`writeElements`、`writeLayerContents` 及其调用点（`SVGExporter.cpp:9019`、`:9088`）。
-3. 失败改按 G2 处理，不保留「作者向量兜底」。
+1. 把 Native 原文与无 GlyphRun 的 Text 纳入 prepared（连续文本按行分组，逐行 `<text>` + `tspan`），删除文本编码器的 painter 无关分支。
+2. 内容动画的 `d` 轨道改由 prepared 快照生成，删除动画 authored 分支。
+3. 补齐 prepared 侧的字形描边轮廓（`strokeAlign != Center` 的 band + clip），去掉对齐描边门控。
+4. 删除 `processVectorScope`、`writeElements`、`writeLayerContents` 及其调用点（`SVGExporter.cpp:9019`、`:9088`）。
+5. 失败改按 G2 处理，不保留「作者向量兜底」。
 
 ### G2 prepared 失败静默回退
 

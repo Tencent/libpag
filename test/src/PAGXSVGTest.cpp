@@ -4441,14 +4441,11 @@ PAGX_TEST(PAGXSVGTest, SVGExport_NestedGroupForegroundPainter) {
 }
 
 /**
- * A Text whose GlyphRuns disagree on `fontSize` cannot be expressed by a single <text> element
- * (SVG <text> assigns one font-size to all glyphs). The fix: writeTextAsFont returns false on
- * mismatched sizes so the caller falls back to writeTextAsPath, which emits one <path> per
- * glyph at the correct authored scale. Regression: if the fontSize-uniformity check is
- * removed, both runs render at one size — the larger run is squashed onto the smaller's
- * font-size attribute, producing visibly mis-scaled glyphs.
+ * A Text whose GlyphRuns disagree on `fontSize` cannot share one <text> element, because SVG
+ * assigns a single font-size per element. Each prepared run keeps its own <text> host with its own
+ * size, so both runs stay text at the authored scale instead of collapsing to one size.
  */
-PAGX_TEST(PAGXSVGTest, SVGExport_MultipleGlyphRunFontSizesFallToPath) {
+PAGX_TEST(PAGXSVGTest, SVGExport_MultipleGlyphRunFontSizesKeepPerRunText) {
   auto doc = pagx::PAGXDocument::Make(300, 100);
   auto* font = doc->makeNode<pagx::Font>();
   font->unitsPerEm = 1000;
@@ -4480,9 +4477,11 @@ PAGX_TEST(PAGXSVGTest, SVGExport_MultipleGlyphRunFontSizesFallToPath) {
   doc->layers.push_back(layer);
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
-  // No <text> element — falling back to <path> per glyph at the authored size.
-  EXPECT_EQ(svg.find("<text"), std::string::npos);
-  EXPECT_NE(svg.find("<path"), std::string::npos);
+  // One host per run keeps both authored sizes; a single host would squash one of them.
+  EXPECT_NE(svg.find("<text"), std::string::npos);
+  EXPECT_NE(svg.find("font-size=\"12\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("font-size=\"24\""), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("<path"), std::string::npos) << svg;
 }
 
 /**
@@ -8320,8 +8319,12 @@ PAGX_TEST(PAGXSVGTest, SVGExport_FontPathRequiresSingleFont) {
   doc->layers.push_back(layer);
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
-  EXPECT_EQ(svg.find("<text"), std::string::npos);
-  EXPECT_NE(svg.find("<path"), std::string::npos);
+  // ST9: one <text> names one family, so runs of different Fonts keep one host each rather than
+  // collapsing to a single family or falling back to outlines.
+  auto firstText = svg.find("<text");
+  ASSERT_NE(firstText, std::string::npos) << svg;
+  EXPECT_NE(svg.find("<text", firstText + 1), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("<path"), std::string::npos) << svg;
 }
 
 // ST9: SVG rotates each character around its own (x, y) while PAGX pivots around mid-advance plus

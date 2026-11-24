@@ -29,6 +29,7 @@
 #include "pagx/nodes/Rectangle.h"
 #include "pagx/nodes/SolidColor.h"
 #include "pagx/nodes/Stroke.h"
+#include "pagx/nodes/Text.h"
 #include "pagx/runtime/MatrixDecompose.h"
 #include "pagx/svg/SVGExportSession.h"
 #include "pagx/svg/SVGPathParser.h"
@@ -1116,6 +1117,14 @@ bool SVGPreparedEmitter::emitAlignmentClip(const Geometry& geometry, std::string
   return !failed();
 }
 
+const Text* SVGPreparedEmitter::authoredText(const void* tag) const {
+  auto* element = authoredElement(tag);
+  if (element == nullptr || element->nodeType() != NodeType::Text) {
+    return nullptr;
+  }
+  return static_cast<const Text*>(element);
+}
+
 const Element* SVGPreparedEmitter::authoredElement(const void* tag) const {
   if (tag == nullptr || authoredSources == nullptr ||
       authoredSources->count(static_cast<const Node*>(tag)) == 0) {
@@ -1432,8 +1441,7 @@ const Font* SVGPreparedEmitter::authorFont(const tgfx::Font& font) const {
 const Woff2FontResult* SVGPreparedEmitter::matchedFont(const tgfx::Font& font,
                                                        tgfx::GlyphID glyph) const {
   if (!options.embedFontsAsWoff2 || !woff2Fonts || glyph == 0 || font.hasColor() ||
-      font.isFauxBold() || font.isFauxItalic() || !font.getTypeface() ||
-      font.getTypeface()->unitsPerEm() <= 0) {
+      !font.getTypeface() || font.getTypeface()->unitsPerEm() <= 0) {
     return nullptr;
   }
   const auto* author = authorFont(font);
@@ -1448,6 +1456,111 @@ const Woff2FontResult* SVGPreparedEmitter::matchedFont(const tgfx::Font& font,
     return nullptr;
   }
   return &result->second;
+}
+
+// A whole prepared run can stay one <text> element when every glyph is placed by translation only,
+// shares the embedded face and carries no per-glyph track. This matches the authored x/y list form
+// instead of exploding the run into one element per glyph.
+bool SVGPreparedEmitter::canEmitTextRun(const tgfx::VectorDrawOp& op, size_t paintIndex,
+                                        size_t glyphIndex, const tgfx::GlyphRun& run) const {
+  if (run.glyphCount < 2 || run.font.getSize() <= 0 ||
+      options.textMode != SVGTextExportMode::Fidelity) {
+    return false;
+  }
+  const auto& paint = op.paints[paintIndex];
+  if (paint.pathEffect || paint.strokeAlign != tgfx::StrokeAlign::Center || run.font.hasColor()) {
+    return false;
+  }
+  for (size_t index = 0; index < run.glyphCount; index++) {
+    auto matrix = GlyphMatrix(run, index);
+    if (matrix.getScaleX() != 1 || matrix.getScaleY() != 1 || matrix.getSkewX() != 0 ||
+        matrix.getSkewY() != 0) {
+      return false;
+    }
+    if (matchedFont(run.font, run.glyphs[index]) == nullptr) {
+      return false;
+    }
+    auto leafGlyph = glyphIndex + index;
+    SVGPreparedLeafKey baseKey = {op.sourceTag,       op.painterTag,
+                                  op.geometryOrdinal, 0,
+                                  leafGlyph,          tgfx::VectorPaintSnapshot::Role::Base};
+    if (leafTransformTracks != nullptr && leafTransformTracks->count(baseKey) != 0) {
+      return false;
+    }
+    for (size_t ordinal = 0; ordinal < op.paintSnapshots.size(); ordinal++) {
+      SVGPreparedLeafKey paintKey = {op.sourceTag, op.painterTag, op.geometryOrdinal,
+                                     ordinal,      leafGlyph,     op.paintSnapshots[ordinal].role};
+      if (leafOpacityTracks != nullptr && leafOpacityTracks->count(paintKey) != 0) {
+        return false;
+      }
+      if (leafPaintTracks != nullptr && leafPaintTracks->count(paintKey) != 0) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool SVGPreparedEmitter::emitTextRun(XMLBuilder& out, const tgfx::VectorDrawOp& op,
+                                     size_t paintIndex, size_t glyphIndex,
+                                     const tgfx::GlyphRun& run, const Geometry& geometry,
+                                     const PaintValue& value, float alpha) {
+  const auto* result = matchedFont(run.font, run.glyphs[0]);
+  const auto* author = authorFont(run.font);
+  if (result == nullptr || author == nullptr || run.font.getTypeface() == nullptr) {
+    return false;
+  }
+  auto scale = run.font.getSize() / static_cast<float>(run.font.getTypeface()->unitsPerEm());
+  auto fontSize = scale * static_cast<float>(result->unitsPerEm) / result->designScale;
+  if (!std::isfinite(fontSize) || fontSize <= 0 || !std::isfinite(scale)) {
+    return report("prepared-woff2-size", "Prepared font unit conversion is invalid.", true);
+  }
+  std::string xList = {};
+  std::string yList = {};
+  std::string text = {};
+  for (size_t index = 0; index < run.glyphCount; index++) {
+    auto matrix = GlyphMatrix(run, index);
+    if (!FiniteMatrix(matrix)) {
+      return report("prepared-glyph-transform", "Prepared glyph positions must be finite.", true);
+    }
+    const auto* glyph = author->glyphs[run.glyphs[index] - 1];
+    pagx::Point offset = glyph != nullptr ? glyph->offset : pagx::Point{};
+    auto x = matrix.getTranslateX() + offset.x * scale;
+    auto y = matrix.getTranslateY() + offset.y * scale;
+    if (!std::isfinite(x) || !std::isfinite(y)) {
+      return report("prepared-glyph-transform", "Prepared glyph placement must be finite.", true);
+    }
+    if (index > 0) {
+      xList += ' ';
+      yList += ' ';
+    }
+    xList += FloatToString(x);
+    yList += FloatToString(y);
+    text += GlyphCharacter(run.glyphs[index]);
+  }
+  if (!open(out, "text")) {
+    return false;
+  }
+  leafAttributes(out, op, paintIndex, glyphIndex, op.matrix);
+  out.addRequiredAttribute("x", xList);
+  out.addRequiredAttribute("y", yList);
+  out.addRequiredAttribute("font-family", result->familyName);
+  out.addRequiredAttribute("font-size", fontSize);
+  out.addRequiredAttribute("font-kerning", "none");
+  out.addRequiredAttribute("font-variant-ligatures", "none");
+  if (run.font.isFauxBold()) {
+    out.addAttribute("font-weight", "bold");
+  }
+  if (run.font.isFauxItalic()) {
+    out.addAttribute("font-style", "italic");
+  }
+  const auto* source = authoredText(op.sourceTag);
+  if (source != nullptr && source->text.find_first_of(" \t\n\r") != std::string::npos) {
+    out.addAttribute("xml:space", "preserve");
+  }
+  paintAttributes(out, op.paints[paintIndex], value, geometry.svgStroke, alpha);
+  out.closeElementWithText(text);
+  return checkOutput(out);
 }
 
 bool SVGPreparedEmitter::emitWoff2Glyph(XMLBuilder& out, const tgfx::VectorDrawOp& op,
@@ -1482,6 +1595,13 @@ bool SVGPreparedEmitter::emitWoff2Glyph(XMLBuilder& out, const tgfx::VectorDrawO
   out.addRequiredAttribute("font-size", fontSize);
   out.addRequiredAttribute("font-kerning", "none");
   out.addRequiredAttribute("font-variant-ligatures", "none");
+  // The embedded face is the regular weight only, so faux flags have to travel as CSS.
+  if (run.font.isFauxBold()) {
+    out.addAttribute("font-weight", "bold");
+  }
+  if (run.font.isFauxItalic()) {
+    out.addAttribute("font-style", "italic");
+  }
   paintAttributes(out, op.paints[paintIndex], value, geometry.svgStroke, alpha);
   auto glyphText = GlyphCharacter(run.glyphs[runIndex]);
   if (!attachLeafAnimations(out, lastLeafKey, glyphText.c_str())) {
@@ -1663,6 +1783,27 @@ bool SVGPreparedEmitter::emitGlyphs(XMLBuilder& out, const tgfx::VectorDrawOp& o
     if (run.glyphCount == 0 || run.font.getSize() == 0) {
       glyphIndex += run.glyphCount;
       continue;
+    }
+    if (canEmitTextRun(op, paintIndex, glyphIndex, run)) {
+      tgfx::Path firstPath = {};
+      if (run.font.getPath(run.glyphs[0], &firstPath) && !firstPath.isEmpty()) {
+        firstPath.transform(GlyphMatrix(run, 0));
+        Geometry runGeometry = {};
+        PaintValue runValue = {};
+        if (prepareGeometry(firstPath, op.paints[paintIndex], &runGeometry) &&
+            !runGeometry.coverage.isEmpty() &&
+            preparePaint(op.paintSnapshots[paintIndex], runGeometry, &runValue) &&
+            !runValue.empty) {
+          if (!emitTextRun(out, op, paintIndex, glyphIndex, run, runGeometry, runValue, alpha)) {
+            return false;
+          }
+          glyphIndex += run.glyphCount;
+          continue;
+        }
+        if (failed()) {
+          return false;
+        }
+      }
     }
     for (size_t index = 0; index < run.glyphCount; index++, glyphIndex++) {
       auto matrix = GlyphMatrix(run, index);

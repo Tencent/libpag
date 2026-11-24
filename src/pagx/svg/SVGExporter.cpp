@@ -6046,6 +6046,13 @@ static bool CanEmitPreparedPathElements(const std::vector<Element*>& elements) {
       case NodeType::Repeater:
       case NodeType::Path:
         break;
+      case NodeType::Text:
+        // Text without authored glyph runs is re-typeset from its original string by the text
+        // encoder, so only shaped runs belong to the prepared glyph path.
+        if (static_cast<const Text*>(element)->glyphRuns.empty()) {
+          return false;
+        }
+        break;
       case NodeType::Group:
         if (!CanEmitPreparedPathElements(static_cast<const Group*>(element)->elements)) {
           return false;
@@ -6080,6 +6087,7 @@ static bool HasTopLevelPreparedGeometry(const std::vector<Element*>& elements) {
       case NodeType::Ellipse:
       case NodeType::Path:
       case NodeType::Polystar:
+      case NodeType::Text:
         return true;
       default:
         break;
@@ -6088,8 +6096,21 @@ static bool HasTopLevelPreparedGeometry(const std::vector<Element*>& elements) {
   return false;
 }
 
+static bool ContainsTextDeep(const std::vector<Element*>& elements);
+static bool ContainsAlignedStroke(const std::vector<Element*>& elements);
+
 bool SVGWriter::canEmitPreparedContents(const Layer* layer) const {
   if (layer == nullptr || layer->composition != nullptr || _doc == nullptr) {
+    return false;
+  }
+  // Native keeps a readable string that the target re-typesets, which only the text encoder can
+  // build, so a Native layer stays on that path.
+  if (_exportOptions.textMode != SVGTextExportMode::Fidelity && ContainsTextDeep(layer->contents)) {
+    return false;
+  }
+  // A glyph host cannot carry the band contour of an aligned stroke, so text with an inside or
+  // outside stroke keeps the contour treatment of the text encoder.
+  if (ContainsTextDeep(layer->contents) && ContainsAlignedStroke(layer->contents)) {
     return false;
   }
   if (HasContentAnimation(_animWriter, layer)) {
@@ -8625,6 +8646,27 @@ static bool TextHasDrawableGlyphs(const Text* text) {
       continue;
     }
     return true;
+  }
+  return false;
+}
+
+static bool ContainsAlignedStroke(const std::vector<Element*>& elements) {
+  for (const auto* element : elements) {
+    if (element == nullptr) {
+      continue;
+    }
+    if (element->nodeType() == NodeType::Stroke &&
+        static_cast<const Stroke*>(element)->align != StrokeAlign::Center) {
+      return true;
+    }
+    if (element->nodeType() == NodeType::Group &&
+        ContainsAlignedStroke(static_cast<const Group*>(element)->elements)) {
+      return true;
+    }
+    if (element->nodeType() == NodeType::TextBox &&
+        ContainsAlignedStroke(static_cast<const TextBox*>(element)->elements)) {
+      return true;
+    }
   }
   return false;
 }
