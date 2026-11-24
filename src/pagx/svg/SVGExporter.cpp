@@ -6228,6 +6228,10 @@ static bool IsPreparedHostAnimation(const SVGAnimationWriter& writer, const Elem
     case NodeType::Rectangle:
     case NodeType::Ellipse:
       return writer.HasShapeGeometryAnimates(element);
+    case NodeType::Path:
+      return writer.HasPathPointAnimates(element);
+    case NodeType::Polystar:
+      return writer.HasPolystarDataAnimates(element);
     case NodeType::Fill:
       return IsSolidColorPainter(element) &&
              writer.HasPainterAnimates(static_cast<const Fill*>(element), nullptr);

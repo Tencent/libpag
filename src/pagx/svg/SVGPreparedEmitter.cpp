@@ -26,6 +26,8 @@
 #include "pagx/nodes/Fill.h"
 #include "pagx/nodes/Font.h"
 #include "pagx/nodes/Gradient.h"
+#include "pagx/nodes/Path.h"
+#include "pagx/nodes/Polystar.h"
 #include "pagx/nodes/Rectangle.h"
 #include "pagx/nodes/SolidColor.h"
 #include "pagx/nodes/Stroke.h"
@@ -1190,6 +1192,31 @@ bool SVGPreparedEmitter::hasPainterAnimates(bool stroked) const {
          shapeAnimations->HasPainterAnimates(static_cast<const Fill*>(currentPainter), nullptr);
 }
 
+bool SVGPreparedEmitter::hasDataAnimates(const Element* source) const {
+  if (shapeAnimations == nullptr || source == nullptr) {
+    return false;
+  }
+  if (source->nodeType() == NodeType::Path) {
+    return shapeAnimations->HasPathPointAnimates(source);
+  }
+  if (source->nodeType() == NodeType::Polystar) {
+    return shapeAnimations->HasPolystarDataAnimates(source);
+  }
+  return false;
+}
+
+bool SVGPreparedEmitter::writeDataAnimates(XMLBuilder& out, const Element* source) {
+  if (shapeAnimations == nullptr || source == nullptr) {
+    return false;
+  }
+  if (source->nodeType() == NodeType::Path) {
+    const auto* path = static_cast<const Path*>(source);
+    return shapeAnimations->WritePathDataAnimates(out, source, path->renderPosition(),
+                                                  path->renderScale());
+  }
+  return shapeAnimations->WritePolystarDataAnimates(out, source);
+}
+
 bool SVGPreparedEmitter::writePainterAnimates(XMLBuilder& out, bool stroked, float alpha) {
   const auto type = currentPainter == nullptr ? NodeType::Layer : currentPainter->nodeType();
   if (stroked) {
@@ -1385,12 +1412,17 @@ bool SVGPreparedEmitter::emitPath(XMLBuilder& out, const tgfx::VectorDrawOp& op,
   }
   paintAttributes(out, emittedPaint, value, geometry.svgStroke, alpha);
   const bool stroked = emittedPaint.style == tgfx::PaintStyle::Stroke;
+  const auto* source = authoredElement(op.sourceTag);
+  const bool dataAnimated = hasDataAnimates(source);
   if (!attachLeafAnimations(out, lastLeafKey)) {
-    if (!hasPainterAnimates(stroked)) {
+    if (!hasPainterAnimates(stroked) && !dataAnimated) {
       out.closeElementSelfClosing();
     } else {
       out.closeElementStart();
-      if (!writePainterAnimates(out, stroked, alpha)) {
+      if (dataAnimated && !writeDataAnimates(out, source)) {
+        return false;
+      }
+      if (hasPainterAnimates(stroked) && !writePainterAnimates(out, stroked, alpha)) {
         return false;
       }
       out.closeElement();

@@ -312,6 +312,10 @@ class SVGPreparedEmitter {
   bool hasPainterAnimates(bool stroked) const;
   /** Writes the authored painter tracks that decorate the element just opened. */
   bool writePainterAnimates(XMLBuilder& out, bool stroked, float alpha);
+  /** True when the authored source drives a `d` track on this prepared path host. */
+  bool hasDataAnimates(const Element* source) const;
+  /** Writes the authored `d` track on the prepared path element just opened. */
+  bool writeDataAnimates(XMLBuilder& out, const Element* source);
   bool KeepsDashPattern() const;
   bool emitPrimitive(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex,
                      size_t glyphIndex, const Geometry& geometry, const PaintValue& value,
