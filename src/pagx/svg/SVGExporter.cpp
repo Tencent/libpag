@@ -52,6 +52,7 @@
 #include "pagx/nodes/Ellipse.h"
 #include "pagx/nodes/Fill.h"
 #include "pagx/nodes/Font.h"
+#include "pagx/nodes/Gradient.h"
 #include "pagx/nodes/Group.h"
 #include "pagx/nodes/Image.h"
 #include "pagx/nodes/ImagePattern.h"
@@ -6192,12 +6193,130 @@ static bool PreparedColorSourceUsable(const ColorSource* source) {
   return PreparedPatternImageUsable(static_cast<const ImagePattern*>(source));
 }
 
+// True when an animated content node can keep the prepared host: the emitted primitive carries both
+// its frozen attributes and the native tracks compiled for the authored source. Geometry channels of
+// a Rectangle or Ellipse and any Fill / Stroke paint channel qualify; structure-changing modifiers,
+// Path point data, Polystar point counts and text still need the authored scope.
 // A layer keeps the prepared draw chain unless one of its own content nodes hosts an animation.
 // Layer-level channels (transform, alpha, visibility, filters, styles, mask, scroll, blend) live on
 // the wrapping groups and stay orthogonal to the prepared leaves.
 static bool HasContentAnimation(const SVGAnimationWriter& writer, const Layer* layer) {
   for (const auto* element : layer->contents) {
     if (HasNodeAnimation(writer, element)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool IsSolidColorPainter(const Element* element) {
+  const ColorSource* source = nullptr;
+  if (element->nodeType() == NodeType::Fill) {
+    source = static_cast<const Fill*>(element)->color;
+  } else if (element->nodeType() == NodeType::Stroke) {
+    source = static_cast<const Stroke*>(element)->color;
+  }
+  return source == nullptr || source->nodeType() == NodeType::SolidColor;
+}
+
+static bool IsPreparedHostAnimation(const SVGAnimationWriter& writer, const Element* element) {
+  auto* bindings = writer.BindingsFor(element);
+  if (bindings == nullptr) {
+    return true;
+  }
+  switch (element->nodeType()) {
+    case NodeType::Rectangle:
+    case NodeType::Ellipse:
+      return writer.HasShapeGeometryAnimates(element);
+    case NodeType::Fill:
+      return IsSolidColorPainter(element) &&
+             writer.HasPainterAnimates(static_cast<const Fill*>(element), nullptr);
+    case NodeType::Stroke:
+      return IsSolidColorPainter(element) &&
+             writer.HasPainterAnimates(nullptr, static_cast<const Stroke*>(element));
+    default:
+      return false;
+  }
+}
+
+// Gradient stops and endpoints are hosted by <defs>, so an animated color source keeps the authored
+// scope; only a solid painter animates on the prepared element itself.
+static bool HasHostedColorSource(const SVGAnimationWriter& writer, const Element* element) {
+  const ColorSource* source = nullptr;
+  if (element->nodeType() == NodeType::Fill) {
+    source = static_cast<const Fill*>(element)->color;
+  } else if (element->nodeType() == NodeType::Stroke) {
+    source = static_cast<const Stroke*>(element)->color;
+  }
+  if (source == nullptr) {
+    return false;
+  }
+  if (writer.BindingsFor(source) != nullptr) {
+    return true;
+  }
+  auto type = source->nodeType();
+  if (type != NodeType::LinearGradient && type != NodeType::RadialGradient &&
+      type != NodeType::ConicGradient && type != NodeType::DiamondGradient) {
+    return false;
+  }
+  for (const auto* stop : static_cast<const Gradient*>(source)->colorStops) {
+    if (stop != nullptr && writer.BindingsFor(stop) != nullptr) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool CanHostPreparedAnimation(const SVGAnimationWriter& writer,
+                                     const std::vector<Element*>& elements) {
+  for (const auto* element : elements) {
+    if (element == nullptr) {
+      return false;
+    }
+    if (!IsPreparedHostAnimation(writer, element) || HasHostedColorSource(writer, element)) {
+      return false;
+    }
+    if (element->nodeType() == NodeType::Group &&
+        !CanHostPreparedAnimation(writer, static_cast<const Group*>(element)->elements)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// A structure modifier recomputes the contour, so the authored scope must keep it even when the
+// driven channel sits on a primitive. Trim / RoundCorner / MergePath own those events.
+static bool HasStructureModifier(const std::vector<Element*>& elements) {
+  for (const auto* element : elements) {
+    if (element == nullptr) {
+      continue;
+    }
+    auto type = element->nodeType();
+    if (type == NodeType::TrimPath || type == NodeType::RoundCorner ||
+        type == NodeType::MergePath) {
+      return true;
+    }
+    if (type == NodeType::Group &&
+        HasStructureModifier(static_cast<const Group*>(element)->elements)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// A non-centered stroke emits an aligned band contour instead of the primitive, which would move the
+// animated channel onto a path host.
+static bool HasAlignedStroke(const std::vector<Element*>& elements) {
+  for (const auto* element : elements) {
+    if (element == nullptr) {
+      continue;
+    }
+    if (element->nodeType() == NodeType::Stroke &&
+        static_cast<const Stroke*>(element)->align != StrokeAlign::Center) {
+      return true;
+    }
+    if (element->nodeType() == NodeType::Group &&
+        HasAlignedStroke(static_cast<const Group*>(element)->elements)) {
       return true;
     }
   }
@@ -6273,13 +6392,19 @@ bool SVGWriter::canEmitPreparedContents(const Layer* layer) const {
   if (layer == nullptr || layer->composition != nullptr || _doc == nullptr) {
     return false;
   }
-  if (HasContentAnimation(_animWriter, layer)) {
-    return false;
-  }
   if (layer->contents.empty() || !CanEmitPreparedPathElements(layer->contents)) {
     return false;
   }
-  return HasTopLevelPreparedGeometry(layer->contents);
+  if (!HasTopLevelPreparedGeometry(layer->contents)) {
+    return false;
+  }
+  if (!HasContentAnimation(_animWriter, layer)) {
+    return true;
+  }
+  if (HasStructureModifier(layer->contents) || HasAlignedStroke(layer->contents)) {
+    return false;
+  }
+  return CanHostPreparedAnimation(_animWriter, layer->contents);
 }
 
 SVGPreparedEmitter& SVGWriter::ensurePreparedEmitter() {
@@ -6295,6 +6420,7 @@ SVGPreparedEmitter& SVGWriter::ensurePreparedEmitter() {
     _preparedEmitter = std::make_unique<SVGPreparedEmitter>(
         _defs, _exportOptions, _context->budget, _context->initialFrame.get(), &_gpu, _warnings);
     _preparedEmitter->setAuthoredSources(&_authoredSources);
+    _preparedEmitter->setShapeAnimations(&_animWriter);
     _preparedEmitter->setWoff2Fonts(&_context->woff2Fonts);
     _preparedEmitter->setIdPools(&_context->reservedIds, &_context->usedIds);
   }

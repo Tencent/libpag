@@ -31,6 +31,7 @@
 #include "pagx/nodes/Stroke.h"
 #include "pagx/nodes/Text.h"
 #include "pagx/runtime/MatrixDecompose.h"
+#include "pagx/svg/SVGAnimationWriter.h"
 #include "pagx/svg/SVGExportSession.h"
 #include "pagx/svg/SVGPathParser.h"
 #include "pagx/utils/Base64.h"
@@ -1176,6 +1177,31 @@ const ColorSource* SVGPreparedEmitter::authoredColorSource() const {
   return nullptr;
 }
 
+bool SVGPreparedEmitter::hasPainterAnimates(bool stroked) const {
+  if (shapeAnimations == nullptr) {
+    return false;
+  }
+  const auto type = currentPainter == nullptr ? NodeType::Layer : currentPainter->nodeType();
+  if (stroked) {
+    return type == NodeType::Stroke &&
+           shapeAnimations->HasPainterAnimates(nullptr, static_cast<const Stroke*>(currentPainter));
+  }
+  return type == NodeType::Fill &&
+         shapeAnimations->HasPainterAnimates(static_cast<const Fill*>(currentPainter), nullptr);
+}
+
+bool SVGPreparedEmitter::writePainterAnimates(XMLBuilder& out, bool stroked, float alpha) {
+  const auto type = currentPainter == nullptr ? NodeType::Layer : currentPainter->nodeType();
+  if (stroked) {
+    return type == NodeType::Stroke &&
+           shapeAnimations->WritePainterAnimates(out, nullptr,
+                                                 static_cast<const Stroke*>(currentPainter), alpha);
+  }
+  return type == NodeType::Fill &&
+         shapeAnimations->WritePainterAnimates(out, static_cast<const Fill*>(currentPainter),
+                                               nullptr, alpha);
+}
+
 bool SVGPreparedEmitter::KeepsDashPattern() const {
   if (currentPainter == nullptr || currentPainter->nodeType() != NodeType::Stroke) {
     return false;
@@ -1300,7 +1326,24 @@ bool SVGPreparedEmitter::emitPrimitive(XMLBuilder& out, const tgfx::VectorDrawOp
     emittedPaint.stroke.width *= 2;
   }
   paintAttributes(out, emittedPaint, value, geometry.svgStroke, alpha);
-  out.closeElementSelfClosing();
+  const bool stroked = emittedPaint.style == tgfx::PaintStyle::Stroke;
+  bool hasShapeAnimation =
+      shapeAnimations != nullptr && shapeAnimations->HasShapeGeometryAnimates(source);
+  bool hasPainterAnimation = hasPainterAnimates(stroked);
+  if (!hasShapeAnimation && !hasPainterAnimation) {
+    out.closeElementSelfClosing();
+  } else {
+    out.closeElementStart();
+    if (hasShapeAnimation &&
+        !shapeAnimations->WriteShapeGeometryAnimates(
+            out, source, stroked ? static_cast<const Stroke*>(currentPainter) : nullptr)) {
+      return false;
+    }
+    if (hasPainterAnimation && !writePainterAnimates(out, stroked, alpha)) {
+      return false;
+    }
+    out.closeElement();
+  }
   *emitted = true;
   return checkOutput(out);
 }
@@ -1341,8 +1384,17 @@ bool SVGPreparedEmitter::emitPath(XMLBuilder& out, const tgfx::VectorDrawOp& op,
     out.addRequiredAttribute("clip-path", "url(#" + clipId + ")");
   }
   paintAttributes(out, emittedPaint, value, geometry.svgStroke, alpha);
+  const bool stroked = emittedPaint.style == tgfx::PaintStyle::Stroke;
   if (!attachLeafAnimations(out, lastLeafKey)) {
-    out.closeElementSelfClosing();
+    if (!hasPainterAnimates(stroked)) {
+      out.closeElementSelfClosing();
+    } else {
+      out.closeElementStart();
+      if (!writePainterAnimates(out, stroked, alpha)) {
+        return false;
+      }
+      out.closeElement();
+    }
   }
   return checkOutput(out);
 }

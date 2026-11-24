@@ -34,6 +34,7 @@ namespace pagx {
 
 class ColorSource;
 class Element;
+class SVGAnimationWriter;
 class Text;
 class GPUContext;
 class Node;
@@ -203,6 +204,15 @@ class SVGPreparedEmitter {
     authoredSources = sources;
   }
 
+  /**
+   * Shares the writer that owns native per-channel SMIL. A prepared primitive element is the single
+   * host for both its frozen attributes and the tracks compiled for the authored source, so width,
+   * height, radius and corner channels animate on the same element the static path emits.
+   */
+  void setShapeAnimations(SVGAnimationWriter* writer) {
+    shapeAnimations = writer;
+  }
+
   /** Disables primitive elements for sources whose paints must stay one element per painter. */
   void setPrimitiveExclusions(const std::unordered_set<const void*>* sources) {
     primitiveExclusions = sources;
@@ -298,6 +308,10 @@ class SVGPreparedEmitter {
   const Element* authoredElement(const void* tag) const;
   const Text* authoredText(const void* tag) const;
   const ColorSource* authoredColorSource() const;
+  /** True when the authored painter of this draw carries a paint channel track. */
+  bool hasPainterAnimates(bool stroked) const;
+  /** Writes the authored painter tracks that decorate the element just opened. */
+  bool writePainterAnimates(XMLBuilder& out, bool stroked, float alpha);
   bool KeepsDashPattern() const;
   bool emitPrimitive(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex,
                      size_t glyphIndex, const Geometry& geometry, const PaintValue& value,
@@ -352,6 +366,7 @@ class SVGPreparedEmitter {
   SVGPreparedLeafKey lastLeafKey = {};
   SVGPreparedGlyphCursors glyphCursors = {};
   const std::unordered_set<const Node*>* authoredSources = nullptr;
+  SVGAnimationWriter* shapeAnimations = nullptr;
   const std::unordered_set<const void*>* primitiveExclusions = nullptr;
   const std::unordered_set<std::string>* reservedIds = nullptr;
   std::unordered_set<std::string>* usedIds = nullptr;
