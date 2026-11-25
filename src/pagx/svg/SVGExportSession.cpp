@@ -482,8 +482,24 @@ std::shared_ptr<SVGFrameSnapshot> SVGExportSession::buildActors() {
     instance->composition = scope.composition;
     instance->slot = scope.slot;
     instance->parentInstance = scope.parentInstance;
+    // Pre-build every copy an animated `copies` channel can reach, so the writer hides the inactive
+    // ones with opacity steps instead of rebuilding the scope per frame.
+    std::unordered_map<const Repeater*, float> repeaterCopies = {};
+    const auto* plan = animationPlan();
+    if (plan != nullptr && scope.contextDoc != nullptr) {
+      for (const auto& node : scope.contextDoc->nodes) {
+        if (node == nullptr || node->nodeType() != NodeType::Repeater) {
+          continue;
+        }
+        const auto* repeater = static_cast<const Repeater*>(node.get());
+        auto maxCopies = plan->MaxRepeaterCopies(scope.instancePath, repeater);
+        if (maxCopies >= 0.0f && maxCopies > repeater->copies) {
+          repeaterCopies[repeater] = maxCopies;
+        }
+      }
+    }
     instance->actors = scope.composition == nullptr
-                           ? LayerBuilder::BuildForRuntime(scope.contextDoc, true)
+                           ? LayerBuilder::BuildForRuntime(scope.contextDoc, true, &repeaterCopies)
                            : LayerBuilder::BuildCompositionSubtree(scope.composition, true);
     if (instance->actors.root == nullptr) {
       report("actor-build-failed", scope.instancePath, scope.slot,

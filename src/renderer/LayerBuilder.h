@@ -41,6 +41,7 @@ namespace pagx {
 class ColorSource;
 class Font;
 class ImagePattern;
+class Repeater;
 class TextHolder;
 class Text;
 
@@ -433,6 +434,16 @@ class LayerBuilder {
    * @param exportSession When true, render-time text and typeface caches remain session-local.
    */
   static LayerBuildResult BuildForRuntime(PAGXDocument* document, bool exportSession = false);
+
+  /**
+   * Builds the runtime tree with an explicit repeater copy count per authored Repeater. An animated
+   * `copies` channel needs every reachable copy present in the tree so the animation can hide the
+   * inactive ones instead of rebuilding the scope; runtime callers keep the default overload.
+   * @param repeaterCopies Pre-built copy count keyed by authored Repeater; null keeps authored values.
+   */
+  static LayerBuildResult BuildForRuntime(
+      PAGXDocument* document, bool exportSession,
+      const std::unordered_map<const Repeater*, float>* repeaterCopies);
 
   /**
    * Builds a Composition's child layer subtree into a fresh LayerBuildResult. Used by the runtime

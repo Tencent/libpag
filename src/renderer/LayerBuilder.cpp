@@ -883,7 +883,11 @@ class LayerBuilderContext {
  public:
   explicit LayerBuilderContext(bool exportSession = false) : _exportSession(exportSession) {
   }
+
   virtual ~LayerBuilderContext() = default;
+
+  // A caller that pre-builds repeater copies for animation overrides the authored count here.
+  const std::unordered_map<const Repeater*, float>* repeaterCopies = nullptr;
 
   void setDocument(const PAGXDocument* document) {
     _document = document;
@@ -2555,7 +2559,14 @@ class LayerBuilderContext {
 
   std::shared_ptr<tgfx::Repeater> convertRepeater(const Repeater* node) {
     auto repeater = tgfx::Repeater::Make();
-    repeater->setCopies(node->copies);
+    float copies = node->copies;
+    if (repeaterCopies != nullptr) {
+      auto iter = repeaterCopies->find(node);
+      if (iter != repeaterCopies->end()) {
+        copies = iter->second;
+      }
+    }
+    repeater->setCopies(copies);
     repeater->setOffset(node->offset);
     repeater->setOrder(ToTGFX(node->order));
     repeater->setAnchor(ToTGFX(node->anchor));
@@ -3771,8 +3782,11 @@ class LayerBuilderContext {
 // RefreshLayerInPlace). The static base is used for one-shot rendering (CLI / optimizer / export).
 class RuntimeLayerBuilderContext : public LayerBuilderContext {
  public:
-  explicit RuntimeLayerBuilderContext(bool exportSession = false)
+  explicit RuntimeLayerBuilderContext(
+      bool exportSession = false,
+      const std::unordered_map<const Repeater*, float>* copies = nullptr)
       : LayerBuilderContext(exportSession) {
+    repeaterCopies = copies;
   }
 
  protected:
@@ -3970,6 +3984,23 @@ LayerBuildResult LayerBuilder::BuildForRuntime(PAGXDocument* document, bool expo
     return {};
   }
   RuntimeLayerBuilderContext context(exportSession);
+  return context.buildWithMap(*document);
+}
+
+LayerBuildResult LayerBuilder::BuildForRuntime(
+    PAGXDocument* document, bool exportSession,
+    const std::unordered_map<const Repeater*, float>* repeaterCopies) {
+  if (document == nullptr) {
+    return {};
+  }
+  if (!document->isLayoutApplied()) {
+    LOGE(
+        "LayerBuilder::BuildForRuntime() called before applyLayout(). Call "
+        "document->applyLayout() first.");
+    DEBUG_ASSERT(false);
+    return {};
+  }
+  RuntimeLayerBuilderContext context(exportSession, repeaterCopies);
   return context.buildWithMap(*document);
 }
 
