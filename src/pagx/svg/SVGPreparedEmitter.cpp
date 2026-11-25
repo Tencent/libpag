@@ -1417,11 +1417,8 @@ bool SVGPreparedEmitter::emitPrimitive(XMLBuilder& out, const tgfx::VectorDrawOp
       return true;
     }
   }
-  for (const auto& copy : op.copyProvenance) {
-    if (copy.copyIndex != 0) {
-      return true;
-    }
-  }
+  // A repeater copy keeps its primitive host: the prepared matrix already carries the copy
+  // transform, and copyProvenance preserves the authored copyOrder for the emitted element.
   auto* source = authoredElement(op.sourceTag);
   if (source == nullptr) {
     return true;
