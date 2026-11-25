@@ -38,6 +38,7 @@ class SVGAnimationWriter;
 class Text;
 class GPUContext;
 class Node;
+class Repeater;
 class XMLBuilder;
 struct SVGFrameSnapshot;
 
@@ -322,6 +323,13 @@ class SVGPreparedEmitter {
   bool hasPainterAnimates(bool stroked) const;
   /** Writes the authored painter tracks that decorate the element just opened. */
   bool writePainterAnimates(XMLBuilder& out, bool stroked, float alpha);
+  /** Returns the authored Repeater that produced this draw's copy lineage, if any. */
+  const Repeater* copyRepeater(const tgfx::VectorDrawOp& op) const;
+  /** True when the draw belongs to a Repeater whose `copies` channel animates. */
+  bool hasCopyAlphaAnimates(const tgfx::VectorDrawOp& op) const;
+  /** Emits the discrete per-copy opacity steps on the element just opened. */
+  bool writeCopyAlphaAnimates(XMLBuilder& out, const tgfx::VectorDrawOp& op, bool stroked,
+                              float alpha);
   /** True when the authored source drives a `d` track on this prepared path host. */
   bool hasDataAnimates(const Element* source) const;
   /** Writes the authored `d` track on the prepared path element just opened. */

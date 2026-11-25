@@ -29,6 +29,7 @@
 #include "pagx/nodes/Path.h"
 #include "pagx/nodes/Polystar.h"
 #include "pagx/nodes/Rectangle.h"
+#include "pagx/nodes/Repeater.h"
 #include "pagx/nodes/SolidColor.h"
 #include "pagx/nodes/Stroke.h"
 #include "pagx/nodes/Text.h"
@@ -1358,6 +1359,41 @@ bool SVGPreparedEmitter::hasPainterAnimates(bool stroked) const {
          shapeAnimations->HasPainterAnimates(static_cast<const Fill*>(currentPainter), nullptr);
 }
 
+const Repeater* SVGPreparedEmitter::copyRepeater(const tgfx::VectorDrawOp& op) const {
+  for (const auto& copy : op.copyProvenance) {
+    auto* element = authoredElement(copy.sourceTag);
+    if (element != nullptr && element->nodeType() == NodeType::Repeater) {
+      return static_cast<const Repeater*>(element);
+    }
+  }
+  return nullptr;
+}
+
+bool SVGPreparedEmitter::hasCopyAlphaAnimates(const tgfx::VectorDrawOp& op) const {
+  if (shapeAnimations == nullptr) {
+    return false;
+  }
+  const auto* repeater = copyRepeater(op);
+  return repeater != nullptr && shapeAnimations->HasRepeaterCopiesAnimates(repeater);
+}
+
+bool SVGPreparedEmitter::writeCopyAlphaAnimates(XMLBuilder& out, const tgfx::VectorDrawOp& op,
+                                                bool stroked, float alpha) {
+  const auto* repeater = copyRepeater(op);
+  if (repeater == nullptr || shapeAnimations == nullptr) {
+    return false;
+  }
+  for (const auto& copy : op.copyProvenance) {
+    if (copy.sourceTag != repeater) {
+      continue;
+    }
+    return shapeAnimations->WriteRepeaterCopyOpacityAnimates(
+        out, repeater, copy.copyIndex, stroked ? 0.0f : alpha, stroked ? alpha : 0.0f, !stroked,
+        stroked);
+  }
+  return false;
+}
+
 bool SVGPreparedEmitter::hasDataAnimates(const Element* source) const {
   if (shapeAnimations == nullptr || source == nullptr) {
     return false;
@@ -1509,7 +1545,8 @@ bool SVGPreparedEmitter::emitPrimitive(XMLBuilder& out, const tgfx::VectorDrawOp
   bool hasShapeAnimation =
       shapeAnimations != nullptr && shapeAnimations->HasShapeGeometryAnimates(source);
   bool hasPainterAnimation = hasPainterAnimates(stroked);
-  if (!hasShapeAnimation && !hasPainterAnimation) {
+  const bool hasCopyAnimation = hasCopyAlphaAnimates(op);
+  if (!hasShapeAnimation && !hasPainterAnimation && !hasCopyAnimation) {
     out.closeElementSelfClosing();
   } else {
     out.closeElementStart();
@@ -1519,6 +1556,9 @@ bool SVGPreparedEmitter::emitPrimitive(XMLBuilder& out, const tgfx::VectorDrawOp
       return false;
     }
     if (hasPainterAnimation && !writePainterAnimates(out, stroked, alpha)) {
+      return false;
+    }
+    if (hasCopyAnimation && !writeCopyAlphaAnimates(out, op, stroked, alpha)) {
       return false;
     }
     out.closeElement();
@@ -1567,8 +1607,9 @@ bool SVGPreparedEmitter::emitPath(XMLBuilder& out, const tgfx::VectorDrawOp& op,
   const bool stroked = emittedPaint.style == tgfx::PaintStyle::Stroke;
   const auto* source = authoredElement(op.sourceTag);
   const bool dataAnimated = hasDataAnimates(source);
+  const bool copyAnimated = hasCopyAlphaAnimates(op);
   if (!attachLeafAnimations(out, lastLeafKey)) {
-    if (!hasPainterAnimates(stroked) && !dataAnimated) {
+    if (!hasPainterAnimates(stroked) && !dataAnimated && !copyAnimated) {
       out.closeElementSelfClosing();
     } else {
       out.closeElementStart();
@@ -1576,6 +1617,9 @@ bool SVGPreparedEmitter::emitPath(XMLBuilder& out, const tgfx::VectorDrawOp& op,
         return false;
       }
       if (hasPainterAnimates(stroked) && !writePainterAnimates(out, stroked, alpha)) {
+        return false;
+      }
+      if (copyAnimated && !writeCopyAlphaAnimates(out, op, stroked, alpha)) {
         return false;
       }
       out.closeElement();
