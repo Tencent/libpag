@@ -2524,26 +2524,11 @@ bool SVGAnimationWriter::HasRepeaterCopiesAnimates(const Repeater* repeater) con
 }
 
 float SVGAnimationWriter::MaxRepeaterCopies(const Repeater* repeater) const {
-  if (repeater == nullptr) {
-    return 0.0f;
+  if (_plan == nullptr) {
+    return repeater == nullptr ? 0.0f : repeater->copies;
   }
-  if (!HasRepeaterCopiesAnimates(repeater)) {
-    return repeater->copies;
-  }
-  auto* binding = FindBinding(repeater, "copies");
-  if (binding == nullptr) {
-    return repeater->copies;
-  }
-  double maximum = repeater->copies;
-  std::vector<double> frames = {};
-  AppendTrackFrames(binding->channel, binding->animation->duration, &frames);
-  for (auto frame : frames) {
-    maximum = std::max(maximum, static_cast<double>(EvaluateChannelFloat(binding->channel, frame)));
-  }
-  if (!std::isfinite(maximum) || maximum < 0.0) {
-    return -1.0f;
-  }
-  return static_cast<float>(std::ceil(maximum));
+  const std::string& instancePath = _instancePaths.empty() ? std::string() : _instancePaths.back();
+  return _plan->MaxRepeaterCopies(instancePath, repeater);
 }
 
 float SVGAnimationWriter::RepeaterCopyAlphaAtStart(const Repeater* repeater,

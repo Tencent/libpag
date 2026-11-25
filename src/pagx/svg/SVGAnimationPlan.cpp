@@ -24,6 +24,7 @@
 #include "pagx/nodes/AnimationObject.h"
 #include "pagx/nodes/AnimationTimeline.h"
 #include "pagx/nodes/Fill.h"
+#include "pagx/nodes/Repeater.h"
 #include "pagx/nodes/Stroke.h"
 #include "pagx/runtime/AnimationEvaluator.h"
 #include "pagx/runtime/Matrix3DDecompose.h"
@@ -400,6 +401,34 @@ const SVGAnimationPlan::NodeBindings& SVGAnimationPlan::AllBindings() const {
   static const NodeBindings Empty = {};
   auto iter = _instanceBindings.find("root");
   return iter == _instanceBindings.end() ? Empty : iter->second;
+}
+
+float SVGAnimationPlan::MaxRepeaterCopies(const std::string& instancePath,
+                                          const Repeater* repeater) const {
+  if (repeater == nullptr) {
+    return 0.0f;
+  }
+  const auto* binding =
+      instancePath.empty() ? Find(repeater, "copies") : Find(instancePath, repeater, "copies");
+  if (binding == nullptr || binding->channel == nullptr || binding->animation == nullptr) {
+    return repeater->copies;
+  }
+  auto duration = static_cast<double>(binding->animation->duration);
+  std::vector<double> frames = {};
+  if (!SVGTrackCompiler::CollectFrames(binding->channel, duration, &frames)) {
+    return repeater->copies;
+  }
+  double maximum = repeater->copies;
+  for (auto frame : frames) {
+    auto value = SVGTrackCompiler::Evaluate(binding->channel, frame);
+    if (const auto* number = std::get_if<float>(&value)) {
+      maximum = std::max(maximum, static_cast<double>(*number));
+    }
+  }
+  if (!std::isfinite(maximum) || maximum < 0.0) {
+    return -1.0f;
+  }
+  return static_cast<float>(std::ceil(maximum));
 }
 
 const std::vector<SVGAnimationBinding>* SVGAnimationPlan::BindingsFor(const Node* node) const {

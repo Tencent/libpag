@@ -31,6 +31,7 @@ namespace pagx {
 
 class Animation;
 class AnimationTimeline;
+class Repeater;
 class PAGXDocument;
 struct RuntimeBinding;
 struct LayerBuildResult;
@@ -119,6 +120,13 @@ class SVGAnimationPlan {
   /** Returns the last write of a channel in the specified concrete runtime scope. */
   const SVGAnimationBinding* Find(const std::string& instancePath, const Node* node,
                                   const char* channelName) const;
+
+  /**
+   * Returns the copy count a Repeater must be pre-built with so every animated frame has its copies:
+   * the static value raised to the track maximum and rounded up. Negative or non-finite maxima return
+   * -1 so the caller can reject instead of guessing a count.
+   */
+  float MaxRepeaterCopies(const std::string& instancePath, const Repeater* repeater) const;
 
   bool HasVisibilityAnimation(const Node* node) const;
   bool HasTransformAnimation(const Node* node) const;
