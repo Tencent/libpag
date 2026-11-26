@@ -1068,6 +1068,12 @@ class SVGWriter {
   /** Finds the session snapshot of a layer in the instance scope currently being written. */
   const SVGInstanceLayerSnapshot* preparedSnapshot(const Layer* layer) const;
 
+  /** Returns the geometry radius a layer transform error acts on, in document pixels. */
+  double layerTransformExtent(const Layer* layer) const;
+
+  /** Writes the layer transform tracks with the document-space certificate extent applied. */
+  void writeLayerTransformTracks(SVGBuilder& out, const Layer* layer);
+
   /** Emits the prepared draws of one static layer for one placement through the unified emitter. */
   PreparedWriteResult writePreparedSnapshot(SVGBuilder& out, const Layer* layer, float alpha,
                                             const SVGFrameSnapshot* snapshot,
@@ -9040,6 +9046,39 @@ const SVGInstanceLayerSnapshot* SVGWriter::preparedSnapshot(const Layer* layer) 
   return nullptr;
 }
 
+double SVGWriter::layerTransformExtent(const Layer* layer) const {
+  tgfx::Rect bounds = tgfx::Rect::MakeEmpty();
+  auto* snapshot = preparedSnapshot(layer);
+  if (snapshot != nullptr) {
+    for (const auto& op : snapshot->draws) {
+      if (op.shape == nullptr) {
+        continue;
+      }
+      auto shapeBounds = op.shape->getBounds();
+      if (shapeBounds.isEmpty()) {
+        continue;
+      }
+      bounds.join(op.matrix.mapRect(shapeBounds));
+    }
+  }
+  if (bounds.isEmpty() && layer != nullptr) {
+    bounds = ToTGFX(layer->layoutBounds());
+  }
+  if (bounds.isEmpty()) {
+    auto width = _doc == nullptr ? 0.0 : static_cast<double>(_doc->width);
+    auto height = _doc == nullptr ? 0.0 : static_cast<double>(_doc->height);
+    return std::hypot(width, height);
+  }
+  auto maxX = std::max(std::fabs(bounds.left), std::fabs(bounds.right));
+  auto maxY = std::max(std::fabs(bounds.top), std::fabs(bounds.bottom));
+  return std::hypot(maxX, maxY);
+}
+
+void SVGWriter::writeLayerTransformTracks(SVGBuilder& out, const Layer* layer) {
+  _animWriter.SetTransformExtent(layerTransformExtent(layer));
+  _animWriter.WriteLayerTransformAnimates(out, layer);
+}
+
 SVGWriter::PreparedWriteResult SVGWriter::writePreparedContents(SVGBuilder& out, const Layer* layer,
                                                                 float alpha,
                                                                 LayerPlacement placement) {
@@ -9439,7 +9478,7 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
     if (animated) {
       out.closeElementStart();
       _animWriter.WriteLayerOuterAnimates(out, layer);
-      _animWriter.WriteLayerTransformAnimates(out, layer);
+      writeLayerTransformTracks(out, layer);
       out.closeElement();
       return;
     }
@@ -9466,10 +9505,10 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
     writeLayerInnerAttributes(out, layer);
     out.closeElementStart();
     if (transformAnimated) {
-      _animWriter.WriteLayerTransformAnimates(out, layer);
+      writeLayerTransformTracks(out, layer);
     }
   } else if (transformAnimated) {
-    _animWriter.WriteLayerTransformAnimates(out, layer);
+    writeLayerTransformTracks(out, layer);
   }
 
   // When scrollRect is active, wrap all content in an inner <g> that shifts

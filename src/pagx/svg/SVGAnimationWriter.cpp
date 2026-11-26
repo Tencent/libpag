@@ -3062,6 +3062,9 @@ class LayerComponentTrackEvaluator : public SVGNumericTrackEvaluator {
   const Layer* layer = nullptr;
   std::vector<const Channel*> channels = {};
   std::vector<double> staticValues = {};
+  // See LayerMatrixTrackEvaluator::extent: degrees and unitless factors have to be scaled by the
+  // geometry radius before they can be compared with the document-space tolerance.
+  double extent = 1.0;
 
   bool evaluate(double frame, std::vector<double>* values) const override {
     std::vector<double> components;
@@ -3097,10 +3100,12 @@ class LayerComponentTrackEvaluator : public SVGNumericTrackEvaluator {
       }
     }
     double skewError = correctionResidual(start, end, errors[5], errors[6]);
-    return std::nextafter(
-        std::max({errors[0] + errors[7], errors[1] + errors[8], errors[2], errors[3], errors[4],
-                  errors[5], errors[6], errors[7], errors[8], skewError}),
-        std::numeric_limits<double>::infinity());
+    double translationError = std::max(errors[0] + errors[7], errors[1] + errors[8]);
+    constexpr double RadiansPerDegree = 0.017453292519943295769;
+    double linearError =
+        std::max({errors[3], errors[4], errors[6], skewError, errors[2] * RadiansPerDegree});
+    return std::nextafter(std::max(translationError, linearError * extent),
+                          std::numeric_limits<double>::infinity());
   }
 
  private:
@@ -3150,6 +3155,9 @@ class LayerMatrixTrackEvaluator : public SVGNumericTrackEvaluator {
   const Channel* matrix = nullptr;
   const Channel* anchorX = nullptr;
   const Channel* anchorY = nullptr;
+  // Radius of the affected geometry. A unitless affine error displaces a point by that radius,
+  // so the certificate has to leave component space before it is compared with document pixels.
+  double extent = 1.0;
 
   bool evaluate(double frame, std::vector<double>* values) const override {
     auto components = SVGTrackCompiler::MatrixComponents(matrix, frame);
@@ -3176,11 +3184,13 @@ class LayerMatrixTrackEvaluator : public SVGNumericTrackEvaluator {
                        const std::vector<double>&) const override {
     double x = anchorX != nullptr ? SVGTrackCompiler::LinearResidual(anchorX, start, end) : 0;
     double y = anchorY != nullptr ? SVGTrackCompiler::LinearResidual(anchorY, start, end) : 0;
-    double error = std::max(SVGTrackCompiler::LinearResidual(matrix, start, end, 0) + x,
-                            SVGTrackCompiler::LinearResidual(matrix, start, end, 1) + y);
+    double translationError = std::max(SVGTrackCompiler::LinearResidual(matrix, start, end, 0) + x,
+                                       SVGTrackCompiler::LinearResidual(matrix, start, end, 1) + y);
+    double linearError = 0;
     for (size_t i = 2; i < 6; ++i) {
-      error = std::max(error, SVGTrackCompiler::LinearResidual(matrix, start, end, i));
+      linearError = std::max(linearError, SVGTrackCompiler::LinearResidual(matrix, start, end, i));
     }
+    double error = std::max(translationError, linearError * extent);
     return std::nextafter(error, std::numeric_limits<double>::infinity());
   }
 };
@@ -3512,6 +3522,7 @@ bool SVGAnimationWriter::WriteLayerComponentTransformAnimates(XMLBuilder& out, c
                          "skew.x", "skew.y", "anchor.x",   "anchor.y"};
   LayerComponentTrackEvaluator evaluator = {};
   evaluator.layer = layer;
+  evaluator.extent = _transformExtent;
   evaluator.staticValues = {layer->x,      layer->y,        layer->rotationZ,
                             layer->scaleX, layer->scaleY,   layer->skewX,
                             layer->skewY,  layer->anchor.x, layer->anchor.y};
@@ -3596,6 +3607,7 @@ bool SVGAnimationWriter::WriteLayerMatrixTransformAnimates(XMLBuilder& out, cons
   }
   LayerMatrixTrackEvaluator evaluator = {};
   evaluator.layer = layer;
+  evaluator.extent = _transformExtent;
   evaluator.matrix = binding->channel;
   evaluator.anchorX = anchorX != nullptr ? anchorX->channel : nullptr;
   evaluator.anchorY = anchorY != nullptr ? anchorY->channel : nullptr;

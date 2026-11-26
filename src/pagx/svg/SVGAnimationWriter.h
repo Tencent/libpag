@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <cmath>
 #include <deque>
 #include <string>
 #include <unordered_map>
@@ -147,6 +148,11 @@ class SVGAnimationWriter {
   /** Configures the shared output and continuous proof budgets before emitting tracks. */
   void ConfigureBudget(std::shared_ptr<SVGExportBudget> shared, double positionTolerance,
                        double alphaTolerance);
+
+  /** Sets the geometry radius one layer transform error acts on, in document pixels. */
+  void SetTransformExtent(double extent) {
+    _transformExtent = extent > 0 && std::isfinite(extent) ? extent : 1.0;
+  }
 
   /** Selects whether an unrepresentable effective dependency must fail the whole export. */
   void SetStrictPolicy(bool strict) {
@@ -536,6 +542,7 @@ class SVGAnimationWriter {
   size_t _maxSamplesPerTrack = 4096;
   SVGTrackBudget _budget = {};
   bool _strict = true;
+  double _transformExtent = 1.0;
 
   size_t MaxSamplesForTrack() const;
 
