@@ -3112,7 +3112,12 @@ void SVGWriter::writeClipPathContentRecursive(SVGBuilder& out, const Layer* laye
   // emitting the geometry twice.
   writeLayerContents(out, layer, combined, 1.0f, LayerPlacement::Background,
                      /*acceptAnyPlacement=*/true);
+  // The contour root keeps its own alpha, but a hidden or fully transparent descendant covers
+  // nothing and must not enlarge the clip region.
   for (const auto* child : layer->children) {
+    if (child == nullptr || !child->visible || child->alpha <= 0) {
+      continue;
+    }
     writeClipPathContentRecursive(out, child, combined);
   }
 }
