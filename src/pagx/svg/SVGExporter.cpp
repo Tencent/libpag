@@ -8012,6 +8012,15 @@ bool SVGWriter::buildTextTracks(const Layer* layer) {
   }
   double frameRate = mergedFrameRate > 0 ? mergedFrameRate : 60.0;
   size_t maxSamples = std::max<size_t>(2, _budget.maxSamplesPerTrack);
+  // The merged window expands one segment per sampled frame, so it consumes the shared
+  // common-period quota before any of those samples are built.
+  if (_context->budget != nullptr &&
+      !_context->budget->consume(SVGBudgetKind::CommonPeriodSegments,
+                                 static_cast<size_t>(duration) + 1)) {
+    addWarning("text animation exceeds the shared common-period segment budget.", "budget-exceeded",
+               SVGDiagnosticAction::Rejected, layer);
+    return false;
+  }
   size_t frameCount = static_cast<size_t>(leafTiming.durationSeconds * frameRate) + 1;
   if (frameCount > maxSamples) {
     addWarning("text animation exceeds the per-track sample budget.", "text-animation-budget",
