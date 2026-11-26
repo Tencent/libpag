@@ -2950,6 +2950,36 @@ PAGX_TEST(PAGXSVGTest, SVGExport_MaskContour) {
   SaveFile(svg, "PAGXSVGTest/svg_export_mask_contour.svg");
 }
 
+// A contour mask that also paints a stroke covers the ring outside the fill area, which a clip
+// region cannot express, so it must fall back to an alpha <mask>.
+PAGX_TEST(PAGXSVGTest, SVGExport_MaskContourWithStrokeUsesAlphaMask) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* maskLayer = doc->makeNode<pagx::Layer>("mask");
+  auto* maskEllipse = doc->makeNode<pagx::Ellipse>("ellipse");
+  maskEllipse->position = {100, 100};
+  maskEllipse->size = {120, 120};
+  auto* maskStroke = doc->makeNode<pagx::Stroke>("maskStroke");
+  auto* maskSolid = doc->makeNode<pagx::SolidColor>("maskColor");
+  maskSolid->color = {1, 1, 1, 1};
+  maskStroke->color = maskSolid;
+  maskStroke->width = 8;
+  maskLayer->contents = {maskEllipse, MakeSolidFillSVG(doc.get(), 1, 1, 1), maskStroke};
+
+  auto* user = doc->makeNode<pagx::Layer>("user");
+  user->mask = maskLayer;
+  user->maskType = pagx::MaskType::Contour;
+  auto* rect = doc->makeNode<pagx::Rectangle>("rect");
+  rect->position = {100, 100};
+  rect->size = {180, 180};
+  user->contents = {rect, MakeSolidFillSVG(doc.get(), 0.2f, 0.6f, 0.9f)};
+  doc->layers.push_back(user);
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty()) << svg;
+  EXPECT_NE(svg.find("<mask"), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("clip-path=\"url(#clip"), std::string::npos) << svg;
+}
+
 // Regression: a mask layer authored as an INVISIBLE CHILD of the layer it masks
 // (the pattern the PAGX / HTML importer produces) must be emitted only into the
 // <clipPath> / <mask> def, never again as a visible <g> in the body. Otherwise

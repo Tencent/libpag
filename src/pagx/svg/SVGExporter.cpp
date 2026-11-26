@@ -3046,31 +3046,6 @@ void SVGWriter::writeMaskContent(SVGBuilder& out, const Layer* layer) {
   }
 }
 
-static bool MaskElementsHaveFill(const std::vector<Element*>& elements) {
-  for (const auto* element : elements) {
-    if (element == nullptr) {
-      continue;
-    }
-    switch (element->nodeType()) {
-      case NodeType::Fill:
-        return true;
-      case NodeType::Group:
-        if (MaskElementsHaveFill(static_cast<const Group*>(element)->elements)) {
-          return true;
-        }
-        break;
-      case NodeType::TextBox:
-        if (MaskElementsHaveFill(static_cast<const TextBox*>(element)->elements)) {
-          return true;
-        }
-        break;
-      default:
-        break;
-    }
-  }
-  return false;
-}
-
 static bool MaskElementsHaveStroke(const std::vector<Element*>& elements) {
   for (const auto* element : elements) {
     if (element == nullptr) {
@@ -3098,32 +3073,25 @@ static bool MaskElementsHaveStroke(const std::vector<Element*>& elements) {
 
 // True when a contour mask paints only strokes. A clipPath samples filled area, so such a mask
 // has to be emitted as an alpha mask that keeps the stroke ring.
-static bool IsStrokeOnlyContourMask(const Layer* layer) {
+// A contour mask only equals its clip region when every painter is a fill. Any stroke adds a ring
+// outside the fill area, which <clipPath> cannot express, so those masks need an alpha <mask>.
+static bool ContourMaskNeedsAlpha(const Layer* layer) {
   if (layer == nullptr) {
     return false;
   }
-  bool hasFill = MaskElementsHaveFill(layer->contents);
   bool hasStroke = MaskElementsHaveStroke(layer->contents);
   for (const auto* child : layer->children) {
     if (child == nullptr) {
       continue;
     }
-    hasFill = hasFill || MaskElementsHaveFill(child->contents);
     hasStroke = hasStroke || MaskElementsHaveStroke(child->contents);
   }
-  return !hasFill && hasStroke;
+  return hasStroke;
 }
 
 void SVGWriter::writeClipPathContent(SVGBuilder& out, const Layer* layer) {
-  // A contour clip is the filled area of the mask geometry. When the mask only paints a stroke, the
-  // ring itself is not representable as a clip region, so the visible result would silently be the
-  // interior of the stroke path. Report it instead of hiding the divergence.
-  auto painters = CollectFillStroke(layer->contents);
-  if (painters.fill == nullptr && painters.stroke != nullptr) {
-    addWarning("contour mask '" + layer->id +
-               "' is stroke-only; SVG <clipPath> uses the fill area, so the stroke ring is not "
-               "represented.");
-  }
+  // Only fill-only contour masks reach this path; any stroke ring is routed through an alpha
+  // <mask> instead, because a clip region cannot include it.
   // _maskContentTransform already includes the mask layer's own matrix, so the root layer is
   // emitted with it directly and children keep accumulating their own transforms.
   writeLayerContents(out, layer, _maskContentTransform, 1.0f, LayerPlacement::Background,
@@ -9733,13 +9701,13 @@ void SVGWriter::writeLayerOuterAttributes(SVGBuilder& out, const Layer* layer) {
   }
 
   if (hasValidMask(layer)) {
-    if (layer->maskType == MaskType::Contour && !IsStrokeOnlyContourMask(layer->mask)) {
+    if (layer->maskType == MaskType::Contour && !ContourMaskNeedsAlpha(layer->mask)) {
       // Contour masking uses <clipPath> which only supports geometry clipping.
       auto clipId = writeClipPathDef(layer->mask, layer);
       out.addAttribute("clip-path", "url(#" + clipId + ")");
     } else {
-      // Alpha and Luminance masking use <mask> which supports alpha channel. A stroke-only
-      // contour mask also needs the alpha channel because its ring has no filled area.
+      // Alpha and Luminance masking use <mask> which supports the alpha channel. A contour mask
+      // with any stroke also needs it, because its ring lies outside the fill area.
       auto maskType = layer->maskType == MaskType::Contour ? MaskType::Alpha : layer->maskType;
       auto maskId = writeMaskDef(layer->mask, layer, maskType);
       out.addAttribute("mask", "url(#" + maskId + ")");
