@@ -894,12 +894,12 @@ class LayerBuilderContext {
   }
 
   static bool GetLayoutGlyphCount(const Text* text, size_t* out) {
-    if (text == nullptr || out == nullptr || text->glyphData == nullptr) {
+    if (text == nullptr || out == nullptr || text->glyphData() == nullptr) {
       return false;
     }
     size_t count = 0;
-    if (!text->glyphData->layoutRuns.empty()) {
-      for (const auto& run : text->glyphData->layoutRuns) {
+    if (!text->glyphData()->layoutRuns.empty()) {
+      for (const auto& run : text->glyphData()->layoutRuns) {
         if (run.glyphs.size() > std::numeric_limits<size_t>::max() - count) {
           return false;
         }
@@ -1436,19 +1436,19 @@ class LayerBuilderContext {
   PreparedTextState& PrepareTextBlob(Text* text, const tgfx::Matrix& inverseMatrix) {
     auto& prepared = _preparedText[text];
     if (usesSharedTextCache()) {
-      if (!text->glyphData->layoutRuns.empty()) {
-        text->glyphData->textBlob = GlyphRunRenderer::BuildTextBlobFromLayoutRuns(
-            text->glyphData->layoutRuns, inverseMatrix);
+      if (!text->glyphData()->layoutRuns.empty()) {
+        text->glyphData()->textBlob = GlyphRunRenderer::BuildTextBlobFromLayoutRuns(
+            text->glyphData()->layoutRuns, inverseMatrix);
       } else if (!text->glyphRuns.empty()) {
         GlyphRunRenderer::BuildTextBlob(text, inverseMatrix);
       }
-      prepared.textBlob = text->glyphData->textBlob;
-      prepared.anchors = text->glyphData->anchors;
+      prepared.textBlob = text->glyphData()->textBlob;
+      prepared.anchors = text->glyphData()->anchors;
       return prepared;
     }
-    if (!text->glyphData->layoutRuns.empty()) {
-      prepared.textBlob =
-          GlyphRunRenderer::BuildTextBlobFromLayoutRuns(text->glyphData->layoutRuns, inverseMatrix);
+    if (!text->glyphData()->layoutRuns.empty()) {
+      prepared.textBlob = GlyphRunRenderer::BuildTextBlobFromLayoutRuns(
+          text->glyphData()->layoutRuns, inverseMatrix);
     } else if (!text->glyphRuns.empty()) {
       prepared.textBlob =
           GlyphRunRenderer::BuildTextBlob(text, inverseMatrix, &prepared.anchors, &_typefaceCache);
@@ -1539,20 +1539,20 @@ class LayerBuilderContext {
   // TextBlob and per-glyph anchors from the cache. On miss builds via PrepareTextBlob and
   // stashes the result.
   void prepareTextBlobCached(Text* text, const tgfx::Matrix& inverseMatrix) {
-    if (!text || !text->glyphData) return;
+    if (!text || !text->glyphData()) return;
     // Already prepared in this build session.
     auto preparedIt = _preparedText.find(text);
     if (preparedIt != _preparedText.end() && preparedIt->second.textBlob) return;
-    if (usesSharedTextCache() && text->glyphData->textBlob) {
+    if (usesSharedTextCache() && text->glyphData()->textBlob) {
       auto& prepared = _preparedText[text];
-      prepared.textBlob = text->glyphData->textBlob;
-      prepared.anchors = text->glyphData->anchors;
+      prepared.textBlob = text->glyphData()->textBlob;
+      prepared.anchors = text->glyphData()->anchors;
       return;
     }
     // The runtime-shaping path uses layoutRuns rather than glyphRuns; the fingerprint scheme
     // here covers only the embedded glyphRuns path, which is what cocraft exports. Fall back
     // to the uncached path for layoutRuns to stay correct.
-    if (!text->glyphData->layoutRuns.empty() || text->glyphRuns.empty()) {
+    if (!text->glyphData()->layoutRuns.empty() || text->glyphRuns.empty()) {
       PrepareTextBlob(text, inverseMatrix);
       return;
     }
@@ -1564,8 +1564,8 @@ class LayerBuilderContext {
       prepared.textBlob = it->second.textBlob;
       prepared.anchors = it->second.anchors;
       if (usesSharedTextCache()) {
-        text->glyphData->textBlob = it->second.textBlob;
-        text->glyphData->anchors = it->second.anchors;
+        text->glyphData()->textBlob = it->second.textBlob;
+        text->glyphData()->anchors = it->second.anchors;
       }
       return;
     }

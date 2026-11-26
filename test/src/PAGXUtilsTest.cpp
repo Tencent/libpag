@@ -179,6 +179,8 @@ PAGX_TEST(PAGXUtilsTest, SVGExportPreservesDepthWithoutPerspective) {
   auto imported = pagx::SVGImporter::ParseString(svg);
   ASSERT_NE(imported, nullptr);
   imported->applyLayout();
+  // The export owns its layout products, so the source document measures itself.
+  original->applyLayout();
   auto originalRoot = pagx::LayerBuilder::Build(original.get());
   auto importedRoot = pagx::LayerBuilder::Build(imported.get());
   ASSERT_NE(originalRoot, nullptr);
@@ -210,6 +212,8 @@ PAGX_TEST(PAGXUtilsTest, SVGExportPreservesShared3DProjection) {
   auto imported = pagx::SVGImporter::ParseString(svg);
   ASSERT_NE(imported, nullptr);
   imported->applyLayout();
+  // The export owns its layout products, so the source document measures itself.
+  original->applyLayout();
   auto originalRoot = pagx::LayerBuilder::Build(original.get());
   auto importedRoot = pagx::LayerBuilder::Build(imported.get());
   ASSERT_NE(originalRoot, nullptr);

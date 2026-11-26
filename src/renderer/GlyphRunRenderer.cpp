@@ -190,10 +190,10 @@ std::shared_ptr<tgfx::Typeface> GlyphRunRenderer::BuildTypefaceUncached(Font* fo
   return typeface;
 }
 void GlyphRunRenderer::BuildTextBlob(Text* text, const tgfx::Matrix& inverseMatrix) {
-  if (text == nullptr || text->glyphData == nullptr) {
+  if (text == nullptr || text->glyphData() == nullptr) {
     return;
   }
-  text->glyphData->textBlob = BuildTextBlob(text, inverseMatrix, &text->glyphData->anchors);
+  text->glyphData()->textBlob = BuildTextBlob(text, inverseMatrix, &text->glyphData()->anchors);
 }
 
 std::shared_ptr<tgfx::TextBlob> GlyphRunRenderer::BuildTextBlob(const Text* text,

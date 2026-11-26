@@ -242,6 +242,15 @@ class PAGXDocument : public Node {
   }
 
   /**
+   * Marks whether this document's own nodes carry layout products. A consumer that keeps the
+   * products in its own storage clears the flag so a later consumer re-measures instead of reading
+   * unset values.
+   */
+  void setLayoutApplied(bool value) {
+    layoutApplied = value;
+  }
+
+  /**
    * Embeds font data into the document by collecting layout glyph runs from all Text nodes.
    * The document must have had applyLayout() called first so that Text nodes contain valid
    * layout run data.

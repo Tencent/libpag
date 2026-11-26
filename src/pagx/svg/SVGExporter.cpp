@@ -59,6 +59,7 @@
 #include "pagx/nodes/InnerShadowFilter.h"
 #include "pagx/nodes/InnerShadowStyle.h"
 #include "pagx/nodes/LayerStyle.h"
+#include "pagx/nodes/LayoutNode.h"
 #include "pagx/nodes/LinearGradient.h"
 #include "pagx/nodes/NoiseFilter.h"
 #include "pagx/nodes/NoiseStyle.h"
@@ -179,6 +180,95 @@ static std::string ColorToDisplayP3String(const Color& color) {
   float channels[3] = {color.red, color.green, color.blue};
   return "color(display-p3 " + JoinFloats(channels, 3, ' ') + ")";
 }
+
+// Owns the layout products of one export. Installing the blocks before layout keeps the authored
+// document untouched, and the destructor always detaches them so no later consumer sees a dangling
+// pointer.
+struct SVGLayoutOwnership {
+  std::unordered_map<LayoutNode*, LayoutNode::LayoutOutputs> layoutOutputs = {};
+  std::unordered_map<Text*, Text::TextOutputs> textOutputs = {};
+  // The session shapes into its own glyph storage so the authored Text keeps the glyphs the host
+  // already rendered from.
+  std::vector<std::unique_ptr<Text::GlyphData>> glyphStorage = {};
+  // The document-level flag follows the layout products: a document whose nodes were never
+  // written must stay "not laid out" so a later consumer re-measures instead of reading NaN.
+  std::vector<std::pair<PAGXDocument*, bool>> claimedDocuments = {};
+
+  ~SVGLayoutOwnership() {
+    clear();
+  }
+
+  void install(PAGXDocument* document, std::unordered_set<const PAGXDocument*>* visited) {
+    if (document == nullptr || visited == nullptr || !visited->insert(document).second) {
+      return;
+    }
+    claimedDocuments.emplace_back(document, document->isLayoutApplied());
+    for (auto& node : document->nodes) {
+      if (node == nullptr) {
+        continue;
+      }
+      auto* layoutNode = layoutNodeOf(node.get());
+      if (layoutNode != nullptr) {
+        auto& block = layoutOutputs[layoutNode];
+        layoutNode->setLayoutOutputs(&block);
+      }
+      if (node->nodeType() == NodeType::Text) {
+        auto* text = static_cast<Text*>(node.get());
+        auto& block = textOutputs[text];
+        glyphStorage.emplace_back(new Text::GlyphData());
+        block.glyphData = glyphStorage.back().get();
+        text->setTextOutputs(&block);
+      }
+    }
+    for (auto& node : document->nodes) {
+      if (node == nullptr || node->nodeType() != NodeType::Layer) {
+        continue;
+      }
+      auto* layer = static_cast<Layer*>(node.get());
+      if (layer->externalDoc != nullptr) {
+        install(layer->externalDoc.get(), visited);
+      }
+    }
+  }
+
+  void clear() {
+    for (auto& entry : layoutOutputs) {
+      entry.first->setLayoutOutputs(nullptr);
+    }
+    for (auto& entry : textOutputs) {
+      entry.first->setTextOutputs(nullptr);
+    }
+    layoutOutputs.clear();
+    textOutputs.clear();
+    glyphStorage.clear();
+    for (auto& entry : claimedDocuments) {
+      entry.first->setLayoutApplied(entry.second);
+    }
+    claimedDocuments.clear();
+  }
+
+  static LayoutNode* layoutNodeOf(Node* node) {
+    if (node == nullptr) {
+      return nullptr;
+    }
+    if (node->nodeType() == NodeType::Layer) {
+      return static_cast<Layer*>(node);
+    }
+    switch (node->nodeType()) {
+      case NodeType::Rectangle:
+      case NodeType::Ellipse:
+      case NodeType::Path:
+      case NodeType::Polystar:
+      case NodeType::Text:
+      case NodeType::TextPath:
+      case NodeType::Group:
+      case NodeType::TextBox:
+        return LayoutNode::AsLayoutNode(static_cast<Element*>(node));
+      default:
+        return nullptr;
+    }
+  }
+};
 
 // feGaussianBlur stdDeviation string: one value when blurX == blurY, otherwise two.
 // Compare via the formatted strings so ULP-level differences from upstream transform
@@ -9858,6 +9948,11 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
   }
   const auto* effectiveFontConfig =
       options.fontConfig != nullptr ? options.fontConfig : &doc.fontConfig();
+  // Layout products belong to this export: the authored nodes keep whatever the host already
+  // rendered, and the blocks are detached when this scope ends.
+  SVGLayoutOwnership layoutOwnership = {};
+  std::unordered_set<const PAGXDocument*> laidOutDocuments = {};
+  layoutOwnership.install(&doc, &laidOutDocuments);
   doc.applyLayout(effectiveFontConfig);
   bool bakeUnsupported = false;
   bool rejectUnsupported = false;

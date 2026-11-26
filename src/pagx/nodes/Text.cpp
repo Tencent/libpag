@@ -25,28 +25,29 @@
 namespace pagx {
 
 Text::~Text() {
-  delete glyphData;
+  delete glyphData();
 }
 
-Text::Text() : glyphData(new GlyphData()) {
+Text::Text() {
+  glyphData() = new GlyphData();
 }
 
 void Text::onMeasure(LayoutContext* context) {
-  textScale = 1.0f;
+  textScale() = 1.0f;
   auto params = MakeStandaloneParams(this);
   auto result = TextLayout::Layout({{this, MakeGlyphParams(this)}}, params, context);
-  glyphData->layoutRuns = result.extractLayoutRuns(this);
+  glyphData()->layoutRuns = result.extractLayoutRuns(this);
   // The cached TextBlob was shaped from the previous layoutRuns; clear it so a re-layout (e.g. a
   // font or text change applied through applyLayout) re-shapes from the new runs instead of the
   // render-time cache returning the stale blob.
-  glyphData->textBlob = nullptr;
-  textBounds = result.bounds;
-  // position is the text origin (x, baseline); textBounds is relative to position.
-  preferredX = position.x + textBounds.x;
-  preferredY = position.y + textBounds.y;
+  glyphData()->textBlob = nullptr;
+  textBounds() = result.bounds;
+  // position is the text origin (x, baseline); textBounds() is relative to position.
+  preferredX() = position.x + textBounds().x;
+  preferredY() = position.y + textBounds().y;
   // Preferred size: authored width/height overrides the intrinsic text bounds when present.
-  preferredWidth = std::isnan(width) ? textBounds.width : width;
-  preferredHeight = std::isnan(height) ? textBounds.height : height;
+  preferredWidth() = std::isnan(width) ? textBounds().width : width;
+  preferredHeight() = std::isnan(height) ? textBounds().height : height;
 }
 
 void Text::setLayoutSize(LayoutContext* context, float targetWidth, float targetHeight) {
@@ -57,37 +58,37 @@ void Text::setLayoutSize(LayoutContext* context, float targetWidth, float target
   float tW = targetWidth;
   float tH = targetHeight;
   if (std::isnan(tW) && std::isnan(tH)) {
-    tW = preferredWidth;
-    tH = preferredHeight;
+    tW = preferredWidth();
+    tH = preferredHeight();
   }
-  float scale = LayoutNode::ComputeUniformScale(textBounds.width, textBounds.height, tW, tH);
-  float origW = textBounds.width;
-  float origH = textBounds.height;
+  float scale = LayoutNode::ComputeUniformScale(textBounds().width, textBounds().height, tW, tH);
+  float origW = textBounds().width;
+  float origH = textBounds().height;
   if (scale != 1.0f) {
-    textScale = scale;
+    textScale() = scale;
     auto params = MakeStandaloneParams(this);
     params.textScale = scale;
     auto result = TextLayout::Layout({{this, MakeGlyphParams(this)}}, params, context);
-    glyphData->layoutRuns = result.extractLayoutRuns(this);
+    glyphData()->layoutRuns = result.extractLayoutRuns(this);
     // Re-shaped runs invalidate the cached TextBlob; clear it so the render-time cache rebuilds.
-    glyphData->textBlob = nullptr;
-    textBounds = result.bounds;
+    glyphData()->textBlob = nullptr;
+    textBounds() = result.bounds;
   }
-  // Use mathematically scaled dimensions instead of textBounds from re-typesetting, because font
+  // Use mathematically scaled dimensions instead of textBounds() from re-typesetting, because font
   // hinting may cause slight differences. renderPosition() compensates via centering.
-  layoutWidth = origW * scale;
-  layoutHeight = origH * scale;
+  layoutWidth() = origW * scale;
+  layoutHeight() = origH * scale;
 }
 
 Point Text::renderPosition() const {
   auto bounds = layoutBounds();
-  float offsetX = (bounds.width - textBounds.width) * 0.5f;
-  float offsetY = (bounds.height - textBounds.height) * 0.5f;
-  return {bounds.x + offsetX - textBounds.x, bounds.y + offsetY - textBounds.y};
+  float offsetX = (bounds.width - textBounds().width) * 0.5f;
+  float offsetY = (bounds.height - textBounds().height) * 0.5f;
+  return {bounds.x + offsetX - textBounds().x, bounds.y + offsetY - textBounds().y};
 }
 
 float Text::renderFontSize() const {
-  return fontSize * textScale;
+  return fontSize * textScale();
 }
 
 }  // namespace pagx

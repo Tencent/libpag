@@ -136,6 +136,36 @@ class LayoutNode {
    */
   Point layoutPosition() const;
 
+  /**
+   * Layout products owned by one consumer. A consumer such as the export session installs a block
+   * before running layout so the authored node keeps its own values; clearing it restores them.
+   */
+  struct LayoutOutputs {
+    float preferredX = 0;
+    float preferredY = 0;
+    float preferredWidth = NAN;
+    float preferredHeight = NAN;
+    float layoutX = NAN;
+    float layoutY = NAN;
+    float layoutWidth = NAN;
+    float layoutHeight = NAN;
+  };
+
+  /** Installs or clears the per-consumer layout output block. The block is borrowed. */
+  void setLayoutOutputs(LayoutOutputs* outputs) {
+    if (outputs != nullptr && _layoutOutputs == nullptr) {
+      outputs->preferredX = _preferredX;
+      outputs->preferredY = _preferredY;
+      outputs->preferredWidth = _preferredWidth;
+      outputs->preferredHeight = _preferredHeight;
+      outputs->layoutX = _layoutX;
+      outputs->layoutY = _layoutY;
+      outputs->layoutWidth = _layoutWidth;
+      outputs->layoutHeight = _layoutHeight;
+    }
+    _layoutOutputs = outputs;
+  }
+
   /** Returns the horizontal extent contributed by constraints for parent measurement. */
   float constraintExtentX() const;
 
@@ -254,16 +284,68 @@ class LayoutNode {
   // Preferred position and size: the node's own preferred layout output, written by onMeasure
   // during updateSize(). Preferred size already folds in the authored width/height when present.
   // Read-only after updateSize().
-  float preferredX = 0;
-  float preferredY = 0;
-  float preferredWidth = NAN;
-  float preferredHeight = NAN;
+  float _preferredX = 0;
+  float _preferredY = 0;
+  float _preferredWidth = NAN;
+  float _preferredHeight = NAN;
 
   // Layout-resolved position and size (written during layout phase, readable via layoutBounds()).
-  float layoutX = NAN;
-  float layoutY = NAN;
-  float layoutWidth = NAN;
-  float layoutHeight = NAN;
+  float _layoutX = NAN;
+  float _layoutY = NAN;
+  float _layoutWidth = NAN;
+  float _layoutHeight = NAN;
+
+  LayoutOutputs* _layoutOutputs = nullptr;
+
+  float& preferredX() {
+    return _layoutOutputs != nullptr ? _layoutOutputs->preferredX : _preferredX;
+  }
+  float& preferredY() {
+    return _layoutOutputs != nullptr ? _layoutOutputs->preferredY : _preferredY;
+  }
+  float& preferredWidth() {
+    return _layoutOutputs != nullptr ? _layoutOutputs->preferredWidth : _preferredWidth;
+  }
+  float& preferredHeight() {
+    return _layoutOutputs != nullptr ? _layoutOutputs->preferredHeight : _preferredHeight;
+  }
+  float& layoutX() {
+    return _layoutOutputs != nullptr ? _layoutOutputs->layoutX : _layoutX;
+  }
+  float& layoutY() {
+    return _layoutOutputs != nullptr ? _layoutOutputs->layoutY : _layoutY;
+  }
+  float& layoutWidth() {
+    return _layoutOutputs != nullptr ? _layoutOutputs->layoutWidth : _layoutWidth;
+  }
+  float& layoutHeight() {
+    return _layoutOutputs != nullptr ? _layoutOutputs->layoutHeight : _layoutHeight;
+  }
+
+  float preferredX() const {
+    return _layoutOutputs != nullptr ? _layoutOutputs->preferredX : _preferredX;
+  }
+  float preferredY() const {
+    return _layoutOutputs != nullptr ? _layoutOutputs->preferredY : _preferredY;
+  }
+  float preferredWidth() const {
+    return _layoutOutputs != nullptr ? _layoutOutputs->preferredWidth : _preferredWidth;
+  }
+  float preferredHeight() const {
+    return _layoutOutputs != nullptr ? _layoutOutputs->preferredHeight : _preferredHeight;
+  }
+  float layoutX() const {
+    return _layoutOutputs != nullptr ? _layoutOutputs->layoutX : _layoutX;
+  }
+  float layoutY() const {
+    return _layoutOutputs != nullptr ? _layoutOutputs->layoutY : _layoutY;
+  }
+  float layoutWidth() const {
+    return _layoutOutputs != nullptr ? _layoutOutputs->layoutWidth : _layoutWidth;
+  }
+  float layoutHeight() const {
+    return _layoutOutputs != nullptr ? _layoutOutputs->layoutHeight : _layoutHeight;
+  }
 
   friend class Rectangle;
   friend class Ellipse;

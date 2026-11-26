@@ -963,9 +963,9 @@ PAGX_TEST(PAGXTest, NotifyChangeRebuildsTextBlobOnFontEdit) {
   // Building the scene shapes the text and populates the cached TextBlob.
   auto scene = pagx::PAGScene::Make(doc);
   ASSERT_TRUE(scene != nullptr);
-  ASSERT_NE(text->glyphData->textBlob, nullptr);
-  auto oldBlob = text->glyphData->textBlob;
-  float oldHeight = text->textBounds.height;
+  ASSERT_NE(text->glyphData()->textBlob, nullptr);
+  auto oldBlob = text->glyphData()->textBlob;
+  float oldHeight = text->textBounds().height;
 
   // Edit the font size and notify with layoutChanged=true: this re-runs layout (clearing the cached
   // blob) and refreshes the runtime tree in place, re-shaping from the new layout runs.
@@ -973,9 +973,9 @@ PAGX_TEST(PAGXTest, NotifyChangeRebuildsTextBlobOnFontEdit) {
   doc->notifyChange({text}, true);
 
   // The runtime tree now holds a freshly shaped blob (not the original) reflecting the larger font.
-  ASSERT_NE(text->glyphData->textBlob, nullptr);
-  EXPECT_NE(text->glyphData->textBlob, oldBlob);
-  EXPECT_GT(text->textBounds.height, oldHeight);
+  ASSERT_NE(text->glyphData()->textBlob, nullptr);
+  EXPECT_NE(text->glyphData()->textBlob, oldBlob);
+  EXPECT_GT(text->textBounds().height, oldHeight);
 }
 
 /**
@@ -1013,15 +1013,15 @@ PAGX_TEST(PAGXTest, StaticBuildDoesNotWriteTextProductsToTemplate) {
   doc->layers.push_back(layer);
   doc->applyLayout();
 
-  ASSERT_EQ(text->glyphData->textBlob, nullptr);
+  ASSERT_EQ(text->glyphData()->textBlob, nullptr);
   auto staticBuild = pagx::LayerBuilder::Build(doc.get(), true);
   ASSERT_TRUE(staticBuild != nullptr);
-  EXPECT_EQ(text->glyphData->textBlob, nullptr);
+  EXPECT_EQ(text->glyphData()->textBlob, nullptr);
   EXPECT_EQ(font->renderCache, nullptr);
 
   auto scene = pagx::PAGScene::Make(doc);
   ASSERT_TRUE(scene != nullptr);
-  EXPECT_NE(text->glyphData->textBlob, nullptr);
+  EXPECT_NE(text->glyphData()->textBlob, nullptr);
   EXPECT_NE(font->renderCache, nullptr);
 }
 
@@ -1627,9 +1627,9 @@ PAGX_TEST(PAGXTest, LayoutHorizontalEqualWidth) {
 
   float expectedChildWidth = 284.0f;
 
-  EXPECT_EQ(card1->layoutWidth, expectedChildWidth);
-  EXPECT_EQ(card2->layoutWidth, expectedChildWidth);
-  EXPECT_EQ(card3->layoutWidth, expectedChildWidth);
+  EXPECT_EQ(card1->layoutWidth(), expectedChildWidth);
+  EXPECT_EQ(card2->layoutWidth(), expectedChildWidth);
+  EXPECT_EQ(card3->layoutWidth(), expectedChildWidth);
 
   EXPECT_EQ(card1->renderPosition().x, 20.0f);
   EXPECT_EQ(card2->renderPosition().x, 20 + 284 + 14);
@@ -1833,8 +1833,8 @@ PAGX_TEST(PAGXTest, LayoutPaddingWithFlex) {
 
   doc->applyLayout();
 
-  EXPECT_EQ(child1->layoutWidth, 190.0f);
-  EXPECT_EQ(child2->layoutWidth, 190.0f);
+  EXPECT_EQ(child1->layoutWidth(), 190.0f);
+  EXPECT_EQ(child2->layoutWidth(), 190.0f);
   EXPECT_EQ(child1->renderPosition().x, 10.0f);
   EXPECT_EQ(child2->renderPosition().x, 200.0f);
 }
@@ -1867,9 +1867,9 @@ PAGX_TEST(PAGXTest, LayoutFlexEqualDistribution) {
 
   doc->applyLayout();
 
-  EXPECT_EQ(child1->layoutWidth, 100.0f);
-  EXPECT_EQ(child2->layoutWidth, 100.0f);
-  EXPECT_EQ(child3->layoutWidth, 100.0f);
+  EXPECT_EQ(child1->layoutWidth(), 100.0f);
+  EXPECT_EQ(child2->layoutWidth(), 100.0f);
+  EXPECT_EQ(child3->layoutWidth(), 100.0f);
   EXPECT_EQ(child1->renderPosition().x, 0.0f);
   EXPECT_EQ(child2->renderPosition().x, 100.0f);
   EXPECT_EQ(child3->renderPosition().x, 200.0f);
@@ -1899,9 +1899,9 @@ PAGX_TEST(PAGXTest, LayoutFlexMixedWithFixed) {
 
   doc->applyLayout();
 
-  EXPECT_EQ(child1->layoutWidth, 100.0f);
-  EXPECT_EQ(child2->layoutWidth, 150.0f);
-  EXPECT_EQ(child3->layoutWidth, 150.0f);
+  EXPECT_EQ(child1->layoutWidth(), 100.0f);
+  EXPECT_EQ(child2->layoutWidth(), 150.0f);
+  EXPECT_EQ(child3->layoutWidth(), 150.0f);
   EXPECT_EQ(child1->renderPosition().x, 0.0f);
   EXPECT_EQ(child2->renderPosition().x, 100.0f);
   EXPECT_EQ(child3->renderPosition().x, 250.0f);
@@ -1931,9 +1931,9 @@ PAGX_TEST(PAGXTest, LayoutFlexWeightedDistribution) {
 
   doc->applyLayout();
 
-  EXPECT_EQ(child1->layoutWidth, 100.0f);
-  EXPECT_EQ(child2->layoutWidth, 200.0f);
-  EXPECT_EQ(child3->layoutWidth, 300.0f);
+  EXPECT_EQ(child1->layoutWidth(), 100.0f);
+  EXPECT_EQ(child2->layoutWidth(), 200.0f);
+  EXPECT_EQ(child3->layoutWidth(), 300.0f);
   EXPECT_EQ(child1->renderPosition().x, 0.0f);
   EXPECT_EQ(child2->renderPosition().x, 100.0f);
   EXPECT_EQ(child3->renderPosition().x, 300.0f);
@@ -1961,7 +1961,7 @@ PAGX_TEST(PAGXTest, LayoutFlexContentMeasuredDefault) {
   doc->applyLayout();
 
   // Content-measured width = 80 (from rectangle).
-  EXPECT_EQ(child->layoutWidth, 80.0f);
+  EXPECT_EQ(child->layoutWidth(), 80.0f);
   EXPECT_EQ(child->renderPosition().x, 0.0f);
 }
 
@@ -1997,9 +1997,9 @@ PAGX_TEST(PAGXTest, LayoutFlexMixedWithContentMeasured) {
   doc->applyLayout();
 
   // fixed=100, measured=80, flex gets 600-100-80=420.
-  EXPECT_EQ(fixedChild->layoutWidth, 100.0f);
-  EXPECT_EQ(measuredChild->layoutWidth, 80.0f);
-  EXPECT_EQ(flexChild->layoutWidth, 420.0f);
+  EXPECT_EQ(fixedChild->layoutWidth(), 100.0f);
+  EXPECT_EQ(measuredChild->layoutWidth(), 80.0f);
+  EXPECT_EQ(flexChild->layoutWidth(), 420.0f);
   EXPECT_EQ(fixedChild->renderPosition().x, 0.0f);
   EXPECT_EQ(measuredChild->renderPosition().x, 100.0f);
   EXPECT_EQ(flexChild->renderPosition().x, 180.0f);
@@ -2194,7 +2194,7 @@ PAGX_TEST(PAGXTest, LayoutNested) {
 
   doc->applyLayout();
 
-  EXPECT_EQ(right->layoutWidth, 300.0f);
+  EXPECT_EQ(right->layoutWidth(), 300.0f);
   EXPECT_EQ(right->renderPosition().x, 200.0f);
 
   EXPECT_EQ(inner1->renderPosition().y, 0.0f);
@@ -2224,8 +2224,8 @@ PAGX_TEST(PAGXTest, LayoutMeasureFromChildren) {
 
   doc->applyLayout();
 
-  EXPECT_EQ(parent->layoutWidth, 220.0f);
-  EXPECT_EQ(parent->layoutHeight, 80.0f);
+  EXPECT_EQ(parent->layoutWidth(), 220.0f);
+  EXPECT_EQ(parent->layoutHeight(), 80.0f);
 }
 
 // =====================================================================================
@@ -2257,13 +2257,13 @@ PAGX_TEST(PAGXTest, LayoutSnapToPixelGrid) {
   doc->applyLayout();
 
   EXPECT_EQ(child1->renderPosition().x, std::round(child1->renderPosition().x));
-  EXPECT_EQ(child1->layoutWidth, std::round(child1->layoutWidth));
+  EXPECT_EQ(child1->layoutWidth(), std::round(child1->layoutWidth()));
   EXPECT_EQ(child2->renderPosition().x, std::round(child2->renderPosition().x));
-  EXPECT_EQ(child2->layoutWidth, std::round(child2->layoutWidth));
+  EXPECT_EQ(child2->layoutWidth(), std::round(child2->layoutWidth()));
   EXPECT_EQ(child3->renderPosition().x, std::round(child3->renderPosition().x));
-  EXPECT_EQ(child3->layoutWidth, std::round(child3->layoutWidth));
+  EXPECT_EQ(child3->layoutWidth(), std::round(child3->layoutWidth()));
 
-  EXPECT_EQ(child1->layoutWidth + child2->layoutWidth + child3->layoutWidth, 100.0f);
+  EXPECT_EQ(child1->layoutWidth() + child2->layoutWidth() + child3->layoutWidth(), 100.0f);
 }
 
 // =====================================================================================
@@ -2290,15 +2290,15 @@ PAGX_TEST(PAGXTest, LayoutMeasureCacheIdempotent) {
   child2->height = 80;
 
   doc->applyLayout();
-  float w1 = child1->layoutWidth;
+  float w1 = child1->layoutWidth();
   float x1 = child1->renderPosition().x;
-  float w2 = child2->layoutWidth;
+  float w2 = child2->layoutWidth();
   float x2 = child2->renderPosition().x;
 
   doc->applyLayout();
-  EXPECT_EQ(child1->layoutWidth, w1);
+  EXPECT_EQ(child1->layoutWidth(), w1);
   EXPECT_EQ(child1->renderPosition().x, x1);
-  EXPECT_EQ(child2->layoutWidth, w2);
+  EXPECT_EQ(child2->layoutWidth(), w2);
   EXPECT_EQ(child2->renderPosition().x, x2);
 }
 
@@ -3089,7 +3089,7 @@ PAGX_TEST(PAGXTest, LayoutContainerIncludeInLayoutMeasure) {
   doc->applyLayout();
 
   // Measured width = 100 + 10 + 100 = 210 (badge excluded).
-  EXPECT_FLOAT_EQ(parent->layoutWidth, 210.0f);
+  EXPECT_FLOAT_EQ(parent->layoutWidth(), 210.0f);
 }
 
 // =====================================================================================
@@ -3119,8 +3119,8 @@ PAGX_TEST(PAGXTest, LayoutContainerStretch) {
 
   doc->applyLayout();
 
-  EXPECT_FLOAT_EQ(child1->layoutHeight, 200.0f);
-  EXPECT_FLOAT_EQ(child2->layoutHeight, 200.0f);
+  EXPECT_FLOAT_EQ(child1->layoutHeight(), 200.0f);
+  EXPECT_FLOAT_EQ(child2->layoutHeight(), 200.0f);
   EXPECT_FLOAT_EQ(child1->renderPosition().y, 0.0f);
   EXPECT_FLOAT_EQ(child2->renderPosition().y, 0.0f);
 }
@@ -3144,7 +3144,7 @@ PAGX_TEST(PAGXTest, LayoutContainerStretchWithPadding) {
 
   doc->applyLayout();
 
-  EXPECT_FLOAT_EQ(child->layoutHeight, 180.0f);
+  EXPECT_FLOAT_EQ(child->layoutHeight(), 180.0f);
   EXPECT_FLOAT_EQ(child->renderPosition().y, 10.0f);
 }
 
@@ -3173,7 +3173,7 @@ PAGX_TEST(PAGXTest, LayoutContainerStretchExplicitSize) {
   // child1 has explicit height, not affected by Stretch.
   EXPECT_FLOAT_EQ(child1->height, 80.0f);
   // child2 has no explicit height, stretched.
-  EXPECT_FLOAT_EQ(child2->layoutHeight, 200.0f);
+  EXPECT_FLOAT_EQ(child2->layoutHeight(), 200.0f);
 }
 
 PAGX_TEST(PAGXTest, LayoutContainerStretchVertical) {
@@ -3194,7 +3194,7 @@ PAGX_TEST(PAGXTest, LayoutContainerStretchVertical) {
 
   doc->applyLayout();
 
-  EXPECT_FLOAT_EQ(child->layoutWidth, 600.0f);
+  EXPECT_FLOAT_EQ(child->layoutWidth(), 600.0f);
   EXPECT_FLOAT_EQ(child->renderPosition().x, 0.0f);
 }
 
@@ -3230,7 +3230,7 @@ PAGX_TEST(PAGXTest, LayoutIncludeInLayoutWithStretch) {
   EXPECT_FLOAT_EQ(badge->renderPosition().y, 5.0f);
 
   // child is stretched.
-  EXPECT_FLOAT_EQ(child->layoutHeight, 200.0f);
+  EXPECT_FLOAT_EQ(child->layoutHeight(), 200.0f);
   EXPECT_FLOAT_EQ(child->renderPosition().x, 0.0f);
 }
 
@@ -3271,7 +3271,7 @@ PAGX_TEST(PAGXTest, LayoutIncludeInLayoutMixedVisibility) {
   doc->applyLayout();
 
   // child2, child3, child4 participate: measured width = 300 + 10 + 100 + 10 + 100 = 520.
-  EXPECT_FLOAT_EQ(parent->layoutWidth, 520.0f);
+  EXPECT_FLOAT_EQ(parent->layoutWidth(), 520.0f);
   // child2 (invisible but still participates) is positioned first.
   EXPECT_FLOAT_EQ(child2->renderPosition().x, 0.0f);
   EXPECT_FLOAT_EQ(child3->renderPosition().x, 310.0f);
@@ -3309,8 +3309,8 @@ PAGX_TEST(PAGXTest, LayoutContainerWithConstraints) {
 
   doc->applyLayout();
 
-  EXPECT_EQ(left->layoutWidth, 300.0f);
-  EXPECT_EQ(right->layoutWidth, 300.0f);
+  EXPECT_EQ(left->layoutWidth(), 300.0f);
+  EXPECT_EQ(right->layoutWidth(), 300.0f);
 
   // rect centered in left (300x400): center at (150, 200)
   auto bounds = rect->layoutBounds();
@@ -3438,7 +3438,7 @@ PAGX_TEST(PAGXTest, LayoutRoundTripAlignmentStretch) {
 
   // Verify stretch behavior works after round-trip.
   doc2->applyLayout();
-  EXPECT_FLOAT_EQ(parent2->children[0]->layoutHeight, 200.0f);
+  EXPECT_FLOAT_EQ(parent2->children[0]->layoutHeight(), 200.0f);
 }
 
 PAGX_TEST(PAGXTest, LayoutRoundTripConstraints) {
@@ -3657,7 +3657,7 @@ PAGX_TEST(PAGXTest, LayerConstraintLeftRightDeriveWidth) {
   // x = left = 30
   EXPECT_FLOAT_EQ(child->renderPosition().x, 30.0f);
   // width = parentWidth - left - right = 400 - 30 - 50 = 320
-  EXPECT_FLOAT_EQ(child->layoutWidth, 320.0f);
+  EXPECT_FLOAT_EQ(child->layoutWidth(), 320.0f);
 }
 
 PAGX_TEST(PAGXTest, LayerConstraintTopBottomDeriveHeight) {
@@ -3681,7 +3681,7 @@ PAGX_TEST(PAGXTest, LayerConstraintTopBottomDeriveHeight) {
   // y = top = 20
   EXPECT_FLOAT_EQ(child->renderPosition().y, 20.0f);
   // height = parentHeight - top - bottom = 300 - 20 - 40 = 240
-  EXPECT_FLOAT_EQ(child->layoutHeight, 240.0f);
+  EXPECT_FLOAT_EQ(child->layoutHeight(), 240.0f);
 }
 
 PAGX_TEST(PAGXTest, LayerConstraintAllFourEdges) {
@@ -3705,8 +3705,8 @@ PAGX_TEST(PAGXTest, LayerConstraintAllFourEdges) {
 
   EXPECT_FLOAT_EQ(child->renderPosition().x, 10.0f);
   EXPECT_FLOAT_EQ(child->renderPosition().y, 30.0f);
-  EXPECT_FLOAT_EQ(child->layoutWidth, 370.0f);   // 400 - 10 - 20
-  EXPECT_FLOAT_EQ(child->layoutHeight, 230.0f);  // 300 - 30 - 40
+  EXPECT_FLOAT_EQ(child->layoutWidth(), 370.0f);   // 400 - 10 - 20
+  EXPECT_FLOAT_EQ(child->layoutHeight(), 230.0f);  // 300 - 30 - 40
 }
 
 PAGX_TEST(PAGXTest, LayerConstraintLeftRightOverridesExplicitWidth) {
@@ -3728,7 +3728,7 @@ PAGX_TEST(PAGXTest, LayerConstraintLeftRightOverridesExplicitWidth) {
   doc->applyLayout();
 
   EXPECT_FLOAT_EQ(child->renderPosition().x, 30.0f);
-  EXPECT_FLOAT_EQ(child->layoutWidth,
+  EXPECT_FLOAT_EQ(child->layoutWidth(),
                   320.0f);  // 400 - 30 - 50, left+right overrides explicit width.
 }
 
@@ -3851,8 +3851,8 @@ PAGX_TEST(PAGXTest, LayerConstraintIncludeInLayoutFalseDeriveSize) {
 
   EXPECT_FLOAT_EQ(overlay->renderPosition().x, 50.0f);
   EXPECT_FLOAT_EQ(overlay->renderPosition().y, 40.0f);
-  EXPECT_FLOAT_EQ(overlay->layoutWidth, 500.0f);   // 600 - 50 - 50
-  EXPECT_FLOAT_EQ(overlay->layoutHeight, 300.0f);  // 400 - 40 - 60
+  EXPECT_FLOAT_EQ(overlay->layoutWidth(), 500.0f);   // 600 - 50 - 50
+  EXPECT_FLOAT_EQ(overlay->layoutHeight(), 300.0f);  // 400 - 40 - 60
 }
 
 // =====================================================================================
@@ -4342,7 +4342,7 @@ PAGX_TEST(PAGXTest, LayerConstraintCenterYMeasurementContribution) {
   doc->applyLayout();
 
   // Parent height should measure from child: |-30| * 2 + 60 = 120
-  EXPECT_FLOAT_EQ(parent->layoutHeight, 120.0f)
+  EXPECT_FLOAT_EQ(parent->layoutHeight(), 120.0f)
       << "Parent should measure centerY contribution as |centerY| * 2 + content_height";
 }
 
@@ -4378,9 +4378,9 @@ PAGX_TEST(PAGXTest, LayoutContainerFlexVsExplicitSize) {
   doc->applyLayout();
 
   // child1: explicit width=150 wins over flex.
-  EXPECT_FLOAT_EQ(child1->layoutWidth, 150.0f) << "Explicit width should override flex";
+  EXPECT_FLOAT_EQ(child1->layoutWidth(), 150.0f) << "Explicit width should override flex";
   // child2: remaining = 600 - 150 - 10(gap) = 440, flex share = 440/1 = 440.
-  EXPECT_FLOAT_EQ(child2->layoutWidth, 440.0f) << "Flex child gets all remaining space";
+  EXPECT_FLOAT_EQ(child2->layoutWidth(), 440.0f) << "Flex child gets all remaining space";
   // Positioning: child1 at x=0, child2 at x=160.
   EXPECT_FLOAT_EQ(child1->renderPosition().x, 0.0f);
   EXPECT_FLOAT_EQ(child2->renderPosition().x, 160.0f);
@@ -4414,7 +4414,7 @@ PAGX_TEST(PAGXTest, LayoutContainerStretchVsExplicitCross) {
   // child1: explicit height=100 preserved despite Stretch.
   EXPECT_FLOAT_EQ(child1->height, 100.0f) << "Explicit cross-axis size overrides Stretch";
   // child2: no explicit height, Stretch fills to container height=300.
-  EXPECT_FLOAT_EQ(child2->layoutHeight, 300.0f)
+  EXPECT_FLOAT_EQ(child2->layoutHeight(), 300.0f)
       << "Stretch fills child without explicit cross-axis size";
 }
 
@@ -4478,10 +4478,11 @@ PAGX_TEST(PAGXTest, LayerConstraintOppositeEdgeOverridesExplicitSize) {
 
   // Horizontal: left+right overrides explicit width.
   EXPECT_FLOAT_EQ(child->renderPosition().x, 10.0f);
-  EXPECT_FLOAT_EQ(child->layoutWidth, 370.0f) << "left+right derives width: 400 - 10 - 20 = 370";
+  EXPECT_FLOAT_EQ(child->layoutWidth(), 370.0f) << "left+right derives width: 400 - 10 - 20 = 370";
   // Vertical: top+bottom overrides explicit height.
   EXPECT_FLOAT_EQ(child->renderPosition().y, 30.0f);
-  EXPECT_FLOAT_EQ(child->layoutHeight, 230.0f) << "top+bottom derives height: 300 - 30 - 40 = 230";
+  EXPECT_FLOAT_EQ(child->layoutHeight(), 230.0f)
+      << "top+bottom derives height: 300 - 30 - 40 = 230";
 }
 
 PAGX_TEST(PAGXTest, LayoutNestedContainers) {
@@ -4520,16 +4521,16 @@ PAGX_TEST(PAGXTest, LayoutNestedContainers) {
   doc->applyLayout();
 
   // Outer Horizontal: each column gets 600 / 2 = 300.
-  EXPECT_FLOAT_EQ(leftCol->layoutWidth, 300.0f) << "Left column flex=1 gets half width";
-  EXPECT_FLOAT_EQ(rightCol->layoutWidth, 300.0f) << "Right column flex=1 gets half width";
+  EXPECT_FLOAT_EQ(leftCol->layoutWidth(), 300.0f) << "Left column flex=1 gets half width";
+  EXPECT_FLOAT_EQ(rightCol->layoutWidth(), 300.0f) << "Right column flex=1 gets half width";
 
   // Left column is stretched to 400 on cross-axis (height).
-  EXPECT_FLOAT_EQ(leftCol->layoutHeight, 400.0f) << "Left column stretched to parent cross-axis";
+  EXPECT_FLOAT_EQ(leftCol->layoutHeight(), 400.0f) << "Left column stretched to parent cross-axis";
 
   // topItem: flex=1 in Vertical, gets remaining = leftCol.height - bottomItem.height = 400 - 100 = 300.
   // centerY should be ignored since parent is Vertical layout.
-  EXPECT_FLOAT_EQ(bottomItem->layoutHeight, 100.0f) << "Bottom item keeps explicit height";
-  EXPECT_FLOAT_EQ(topItem->layoutHeight, 300.0f)
+  EXPECT_FLOAT_EQ(bottomItem->layoutHeight(), 100.0f) << "Bottom item keeps explicit height";
+  EXPECT_FLOAT_EQ(topItem->layoutHeight(), 300.0f)
       << "Top item flex=1 gets remaining: 400 - 100 = 300";
   EXPECT_FLOAT_EQ(topItem->renderPosition().y, 0.0f) << "centerY ignored in container layout";
   EXPECT_FLOAT_EQ(bottomItem->renderPosition().y, 300.0f) << "Bottom item positioned after top";
@@ -4569,7 +4570,7 @@ PAGX_TEST(PAGXTest, LayoutIncludeInLayoutFalseNotAffectingMeasurement) {
 
   // Parent height measured from participating children only: max(80, 120) = 120.
   // overlay's height=500 should NOT influence this.
-  EXPECT_FLOAT_EQ(parent->layoutHeight, 120.0f)
+  EXPECT_FLOAT_EQ(parent->layoutHeight(), 120.0f)
       << "includeInLayout=false child should not affect parent measurement";
   // Participating children positioned normally.
   EXPECT_FLOAT_EQ(child1->renderPosition().x, 0.0f);
@@ -4615,7 +4616,7 @@ PAGX_TEST(PAGXTest, GroupChildConstraintAffectsMeasurement) {
   // With alignment=center, row.x = (400 - 260) / 2 = 70.
   EXPECT_FLOAT_EQ(row->renderPosition().x, 70.0f)
       << "Group child left constraint should contribute to measurement";
-  EXPECT_FLOAT_EQ(row->layoutWidth, 260.0f)
+  EXPECT_FLOAT_EQ(row->layoutWidth(), 260.0f)
       << "Row width should be measured as 260 from Group contents";
 }
 
@@ -4646,7 +4647,7 @@ PAGX_TEST(PAGXTest, GroupChildCenterXConstraintAffectsMeasurement) {
   doc->applyLayout();
 
   // Group measured width = |50| * 2 + 80 = 180.
-  EXPECT_FLOAT_EQ(row->layoutWidth, 180.0f)
+  EXPECT_FLOAT_EQ(row->layoutWidth(), 180.0f)
       << "Group child centerX constraint should contribute to measurement";
   EXPECT_FLOAT_EQ(row->renderPosition().x, 110.0f) << "Row centered: (400 - 180) / 2 = 110";
 }
@@ -5003,8 +5004,8 @@ PAGX_TEST(PAGXTest, ClipToBoundsAutoMeasured) {
   doc->applyLayout();
 
   // After layout, parent should have measured dimensions from children.
-  EXPECT_EQ(parent->layoutWidth, 200);
-  EXPECT_EQ(parent->layoutHeight, 100);
+  EXPECT_EQ(parent->layoutWidth(), 200);
+  EXPECT_EQ(parent->layoutHeight(), 100);
   // clipToBounds writes scrollRect based on layoutWidth/layoutHeight.
   EXPECT_TRUE(parent->hasScrollRect);
   EXPECT_EQ(parent->scrollRect.width, 200);
@@ -5031,8 +5032,8 @@ PAGX_TEST(PAGXTest, LayoutIdempotent) {
   doc->applyLayout();
 
   auto firstBounds = rect->layoutBounds();
-  float layerActualW = layer->layoutWidth;
-  float layerActualH = layer->layoutHeight;
+  float layerActualW = layer->layoutWidth();
+  float layerActualH = layer->layoutHeight();
 
   // Re-layout with empty font config to verify layout results are stable.
   pagx::FontConfig config;
@@ -5043,8 +5044,8 @@ PAGX_TEST(PAGXTest, LayoutIdempotent) {
   EXPECT_FLOAT_EQ(secondBounds.y, firstBounds.y);
   EXPECT_FLOAT_EQ(secondBounds.width, firstBounds.width);
   EXPECT_FLOAT_EQ(secondBounds.height, firstBounds.height);
-  EXPECT_FLOAT_EQ(layer->layoutWidth, layerActualW);
-  EXPECT_FLOAT_EQ(layer->layoutHeight, layerActualH);
+  EXPECT_FLOAT_EQ(layer->layoutWidth(), layerActualW);
+  EXPECT_FLOAT_EQ(layer->layoutHeight(), layerActualH);
 }
 
 PAGX_TEST(PAGXTest, FlexDoesNotWriteBackWidthHeight) {
@@ -5067,8 +5068,8 @@ PAGX_TEST(PAGXTest, FlexDoesNotWriteBackWidthHeight) {
   EXPECT_TRUE(std::isnan(child1->width));
   EXPECT_TRUE(std::isnan(child2->width));
   // Actual sizes should be set.
-  EXPECT_FLOAT_EQ(child1->layoutWidth, 100);
-  EXPECT_FLOAT_EQ(child2->layoutWidth, 200);
+  EXPECT_FLOAT_EQ(child1->layoutWidth(), 100);
+  EXPECT_FLOAT_EQ(child2->layoutWidth(), 200);
 }
 
 PAGX_TEST(PAGXTest, VerifyNestedFlexNoFalsePositive) {
@@ -5148,7 +5149,7 @@ PAGX_TEST(PAGXTest, FlexRoundingErrorPropagation) {
   doc->applyLayout();
 
   // Total should exactly equal container width (100), no gaps.
-  float total = c1->layoutWidth + c2->layoutWidth + c3->layoutWidth;
+  float total = c1->layoutWidth() + c2->layoutWidth() + c3->layoutWidth();
   EXPECT_FLOAT_EQ(total, 100);
 }
 
@@ -5290,14 +5291,14 @@ PAGX_TEST(PAGXTest, LayoutTextPathMeasurement) {
   doc->applyLayout();
 
   // TextPath path bounds: 200x100.
-  EXPECT_FLOAT_EQ(textPath->preferredWidth, 200);
-  EXPECT_FLOAT_EQ(textPath->preferredHeight, 100);
+  EXPECT_FLOAT_EQ(textPath->preferredWidth(), 200);
+  EXPECT_FLOAT_EQ(textPath->preferredHeight(), 100);
 
   // Group should have measured from TextPath bounds.
-  EXPECT_FLOAT_EQ(group->preferredWidth, 200);
-  EXPECT_FLOAT_EQ(group->preferredHeight, 100);
-  EXPECT_FLOAT_EQ(group->layoutWidth, 200);
-  EXPECT_FLOAT_EQ(group->layoutHeight, 100);
+  EXPECT_FLOAT_EQ(group->preferredWidth(), 200);
+  EXPECT_FLOAT_EQ(group->preferredHeight(), 100);
+  EXPECT_FLOAT_EQ(group->layoutWidth(), 200);
+  EXPECT_FLOAT_EQ(group->layoutHeight(), 100);
 }
 
 // =====================================================================================
@@ -5326,9 +5327,9 @@ PAGX_TEST(PAGXTest, LayoutConstraintScalePathSingleAxis) {
   doc->applyLayout();
 
   // scale = 360 / 100 = 3.6
-  EXPECT_FLOAT_EQ(path->layoutWidth, 360);
+  EXPECT_FLOAT_EQ(path->layoutWidth(), 360);
   // Height should scale proportionally: 80 * 3.6 = 288.
-  EXPECT_FLOAT_EQ(path->layoutHeight, 288);
+  EXPECT_FLOAT_EQ(path->layoutHeight(), 288);
 }
 
 PAGX_TEST(PAGXTest, LayoutTextScaledPositionAnchor) {
@@ -5360,7 +5361,7 @@ PAGX_TEST(PAGXTest, LayoutTextScaledPositionAnchor) {
   // Target width = 400 - 50 - 50 = 300.
   // After scaling, text should be centered in the 300px area.
   // Verify the scaled text has a valid actual size.
-  EXPECT_GT(text->layoutWidth, 0);
+  EXPECT_GT(text->layoutWidth(), 0);
   // Original fontSize should be preserved, but renderFontSize() returns scaled value.
   EXPECT_EQ(text->fontSize, 30);
   EXPECT_NE(text->renderFontSize(), 30);
@@ -5433,7 +5434,7 @@ PAGX_TEST(PAGXTest, TextLayoutGlyphRunIntegrity) {
                           typeface->fontFamily(), typeface->fontStyle());
   doc->applyLayout(&fontConfig);
 
-  auto& layoutRuns = text->glyphData->layoutRuns;
+  auto& layoutRuns = text->glyphData()->layoutRuns;
   ASSERT_FALSE(layoutRuns.empty());
 
   size_t totalGlyphs = 0;
@@ -5479,7 +5480,7 @@ PAGX_TEST(PAGXTest, TextBoxLayoutGlyphRunIntegrity) {
                           typeface->fontFamily(), typeface->fontStyle());
   doc->applyLayout(&fontConfig);
 
-  auto& layoutRuns = text->glyphData->layoutRuns;
+  auto& layoutRuns = text->glyphData()->layoutRuns;
   ASSERT_FALSE(layoutRuns.empty());
   size_t totalGlyphs = 0;
   for (auto& run : layoutRuns) {
@@ -5646,7 +5647,7 @@ PAGX_TEST(PAGXTest, VerticalTextLayoutGlyphRun) {
                           typeface->fontFamily(), typeface->fontStyle());
   doc->applyLayout(&fontConfig);
 
-  auto& layoutRuns = text->glyphData->layoutRuns;
+  auto& layoutRuns = text->glyphData()->layoutRuns;
   ASSERT_FALSE(layoutRuns.empty());
 
   // Vertical Latin text should have per-glyph xforms (rotation for sideways glyphs).
@@ -5702,12 +5703,12 @@ PAGX_TEST(PAGXTest, TextBoundsDirectValidation) {
   doc->applyLayout(&fontConfig);
 
   // Standalone Text: textBounds should have positive width and height.
-  auto standaloneBounds = standalone->textBounds;
+  auto standaloneBounds = standalone->textBounds();
   EXPECT_GT(standaloneBounds.width, 0);
   EXPECT_GT(standaloneBounds.height, 0);
 
   // TextBox child Text: textBounds should also have positive dimensions.
-  auto boxTextBounds = boxText->textBounds;
+  auto boxTextBounds = boxText->textBounds();
   EXPECT_GT(boxTextBounds.width, 0);
   EXPECT_GT(boxTextBounds.height, 0);
 }

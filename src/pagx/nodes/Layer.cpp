@@ -96,15 +96,15 @@ void Layer::updateSize(LayoutContext* context) {
 }
 
 void Layer::onMeasure(LayoutContext*) {
-  preferredX = x;
-  preferredY = y;
+  preferredX() = x;
+  preferredY() = y;
   // Preferred size: if both width/height are authored, use them directly (skip content
   // measurement). Otherwise compute per-axis from composition/children/contents, letting an
   // authored axis still override the content-measured value. percentWidth/percentHeight are not
   // consulted here; they are resolved by the parent via PerformConstraintLayout.
   if (!std::isnan(width) && !std::isnan(height)) {
-    preferredWidth = width;
-    preferredHeight = height;
+    preferredWidth() = width;
+    preferredHeight() = height;
     return;
   }
 
@@ -137,8 +137,8 @@ void Layer::onMeasure(LayoutContext*) {
       // preferredWidth/Height already folds in the child's authored width/height.
       // percentWidth/percentHeight cannot participate because the parent's layout size is not
       // known yet.
-      float childMain = horizontal ? child->preferredWidth : child->preferredHeight;
-      float childCross = horizontal ? child->preferredHeight : child->preferredWidth;
+      float childMain = horizontal ? child->preferredWidth() : child->preferredHeight();
+      float childCross = horizontal ? child->preferredHeight() : child->preferredWidth();
       totalMain += childMain;
       maxCross = std::max(maxCross, childCross);
     }
@@ -166,8 +166,8 @@ void Layer::onMeasure(LayoutContext*) {
       if (!child->includeInLayout) {
         continue;
       }
-      float cx = child->preferredWidth + child->constraintExtentX();
-      float cy = child->preferredHeight + child->constraintExtentY();
+      float cx = child->preferredWidth() + child->constraintExtentX();
+      float cy = child->preferredHeight() + child->constraintExtentY();
       constraintW = std::max(constraintW, cx);
       constraintH = std::max(constraintH, cy);
     }
@@ -177,8 +177,8 @@ void Layer::onMeasure(LayoutContext*) {
   measuredW = std::max(measuredW, constraintW);
   measuredH = std::max(measuredH, constraintH);
 
-  preferredWidth = !std::isnan(width) ? width : measuredW;
-  preferredHeight = !std::isnan(height) ? height : measuredH;
+  preferredWidth() = !std::isnan(width) ? width : measuredW;
+  preferredHeight() = !std::isnan(height) ? height : measuredH;
 }
 
 void Layer::setLayoutSize(LayoutContext* context, float targetWidth, float targetHeight) {
@@ -194,12 +194,13 @@ void Layer::setLayoutSize(LayoutContext* context, float targetWidth, float targe
   bool canDefer = layout == LayoutMode::None && composition == nullptr;
   bool deferWidth = widthFromContent && canDefer;
   bool deferHeight = heightFromContent && canDefer;
-  layoutWidth = deferWidth ? NAN : (!std::isnan(targetWidth) ? targetWidth : preferredWidth);
-  layoutHeight = deferHeight ? NAN : (!std::isnan(targetHeight) ? targetHeight : preferredHeight);
+  layoutWidth() = deferWidth ? NAN : (!std::isnan(targetWidth) ? targetWidth : preferredWidth());
+  layoutHeight() =
+      deferHeight ? NAN : (!std::isnan(targetHeight) ? targetHeight : preferredHeight());
   updateScrollRect();
   updateLayout(context);
-  bool sizeChanged = (!std::isnan(targetWidth) && targetWidth != preferredWidth) ||
-                     (!std::isnan(targetHeight) && targetHeight != preferredHeight);
+  bool sizeChanged = (!std::isnan(targetWidth) && targetWidth != preferredWidth()) ||
+                     (!std::isnan(targetHeight) && targetHeight != preferredHeight());
   bool needRefine =
       deferWidth || deferHeight || ((widthFromContent || heightFromContent) && sizeChanged);
   if (!needRefine) {
@@ -214,8 +215,8 @@ void Layer::setLayoutSize(LayoutContext* context, float targetWidth, float targe
     }
     // Match MeasureChildNodes: unconstrained nodes use their preferredX/Y as extent origin (so
     // an element with a negative preferredY such as a centered Path is not over-measured).
-    float extX = node->hasConstraints() ? node->constraintExtentX() : node->preferredX;
-    float extY = node->hasConstraints() ? node->constraintExtentY() : node->preferredY;
+    float extX = node->hasConstraints() ? node->constraintExtentX() : node->preferredX();
+    float extY = node->hasConstraints() ? node->constraintExtentY() : node->preferredY();
     extX += node->layoutBounds().width;
     extY += node->layoutBounds().height;
     maxX = std::max(maxX, extX);
@@ -231,8 +232,8 @@ void Layer::setLayoutSize(LayoutContext* context, float targetWidth, float targe
         continue;
       }
       visibleCount++;
-      float childMain = horizontal ? child->layoutWidth : child->layoutHeight;
-      float childCross = horizontal ? child->layoutHeight : child->layoutWidth;
+      float childMain = horizontal ? child->layoutWidth() : child->layoutHeight();
+      float childCross = horizontal ? child->layoutHeight() : child->layoutWidth();
       totalMain += childMain;
       maxCross = std::max(maxCross, childCross);
     }
@@ -253,16 +254,16 @@ void Layer::setLayoutSize(LayoutContext* context, float targetWidth, float targe
       if (!child->includeInLayout) {
         continue;
       }
-      float extX = child->constraintExtentX() + child->layoutWidth;
-      float extY = child->constraintExtentY() + child->layoutHeight;
+      float extX = child->constraintExtentX() + child->layoutWidth();
+      float extY = child->constraintExtentY() + child->layoutHeight();
       maxX = std::max(maxX, extX);
       maxY = std::max(maxY, extY);
     }
     maxX += padding.left + padding.right;
     maxY += padding.top + padding.bottom;
   }
-  float prevW = layoutWidth;
-  float prevH = layoutHeight;
+  float prevW = layoutWidth();
+  float prevH = layoutHeight();
   // Content-measured refinement: `maxX` / `maxY` are measurement results derived from children's
   // actual layout bounds (or flex main-axis totals), not sizes allocated by the layout engine.
   // Keep them un-ceiled so the container mirrors the exact extent of its children — rounding here
@@ -270,16 +271,16 @@ void Layer::setLayoutSize(LayoutContext* context, float targetWidth, float targe
   // layout-allocation sites (PerformConstraintLayout's targetW/H, ComputeExplicitMainSize/CrossSize
   // for percent dimensions, TextBox cross-axis re-typesetting).
   if (widthFromContent) {
-    layoutWidth = maxX;
+    layoutWidth() = maxX;
   }
   if (heightFromContent) {
-    layoutHeight = maxY;
+    layoutHeight() = maxY;
   }
   // Pass 2: if an axis was deferred and the refined value differs from the NaN placeholder, run
   // updateLayout again so descendants that depend on the container size (width/height=100%, etc.)
   // pick up the final value.
-  bool needSecondPass = (deferWidth && !std::isnan(layoutWidth) && layoutWidth != prevW) ||
-                        (deferHeight && !std::isnan(layoutHeight) && layoutHeight != prevH);
+  bool needSecondPass = (deferWidth && !std::isnan(layoutWidth()) && layoutWidth() != prevW) ||
+                        (deferHeight && !std::isnan(layoutHeight()) && layoutHeight() != prevH);
   if (needSecondPass) {
     updateScrollRect();
     updateLayout(context);
@@ -289,11 +290,11 @@ void Layer::setLayoutSize(LayoutContext* context, float targetWidth, float targe
 void Layer::updateScrollRect() {
   // An authored scroll rect wins over the one clipToBounds would generate, and a rect generated by
   // an earlier layout must be refreshed when the resolved size changes.
-  if (!clipToBounds || (hasScrollRect && !scrollRectFromLayout) || std::isnan(layoutWidth) ||
-      std::isnan(layoutHeight)) {
+  if (!clipToBounds || (hasScrollRect && !scrollRectFromLayout) || std::isnan(layoutWidth()) ||
+      std::isnan(layoutHeight())) {
     return;
   }
-  scrollRect = Rect::MakeXYWH(0, 0, layoutWidth, layoutHeight);
+  scrollRect = Rect::MakeXYWH(0, 0, layoutWidth(), layoutHeight());
   hasScrollRect = true;
   scrollRectFromLayout = true;
 }
@@ -311,7 +312,8 @@ void Layer::updateLayout(LayoutContext* context) {
 
   // VectorElements (contents): use padding-inset bounds.
   auto contentNodes = LayoutNode::CollectLayoutNodes(contents, false);
-  LayoutNode::PerformConstraintLayout(contentNodes, layoutWidth, layoutHeight, padding, context);
+  LayoutNode::PerformConstraintLayout(contentNodes, layoutWidth(), layoutHeight(), padding,
+                                      context);
 
   // Child Layers not in flex flow: use padding-inset bounds.
   std::vector<LayoutNode*> childNodes;
@@ -322,15 +324,16 @@ void Layer::updateLayout(LayoutContext* context) {
     }
   }
   if (!childNodes.empty()) {
-    LayoutNode::PerformConstraintLayout(childNodes, layoutWidth, layoutHeight, padding, context);
+    LayoutNode::PerformConstraintLayout(childNodes, layoutWidth(), layoutHeight(), padding,
+                                        context);
   }
 }
 
 void Layer::performContainerLayout(LayoutContext* context) {
   bool horizontal = (layout == LayoutMode::Horizontal);
 
-  float containerMainSize = horizontal ? layoutWidth : layoutHeight;
-  float containerCrossSize = horizontal ? layoutHeight : layoutWidth;
+  float containerMainSize = horizontal ? layoutWidth() : layoutHeight();
+  float containerCrossSize = horizontal ? layoutHeight() : layoutWidth();
 
   float paddingMainStart = horizontal ? padding.left : padding.top;
   float paddingMainEnd = horizontal ? padding.right : padding.bottom;
@@ -382,9 +385,9 @@ void Layer::performContainerLayout(LayoutContext* context) {
       float targetW = horizontal ? explicitMain : crossTarget;
       float targetH = horizontal ? crossTarget : explicitMain;
       child->setLayoutSize(context, targetW, targetH);
-      childMainSizes[idx] = horizontal ? child->layoutWidth : child->layoutHeight;
+      childMainSizes[idx] = horizontal ? child->layoutWidth() : child->layoutHeight();
     }
-    childCrossSizes[idx] = horizontal ? child->layoutHeight : child->layoutWidth;
+    childCrossSizes[idx] = horizontal ? child->layoutHeight() : child->layoutWidth();
   }
 
   // Distribute flex space. Non-flex children (including explicit-size children with flex > 0)
@@ -415,7 +418,7 @@ void Layer::performContainerLayout(LayoutContext* context) {
     float targetW = horizontal ? childMainSizes[idx] : crossTarget;
     float targetH = horizontal ? crossTarget : childMainSizes[idx];
     child->setLayoutSize(context, targetW, targetH);
-    childCrossSizes[idx] = horizontal ? child->layoutHeight : child->layoutWidth;
+    childCrossSizes[idx] = horizontal ? child->layoutHeight() : child->layoutWidth();
   }
 
   // ==================== Pass 2: Position ====================

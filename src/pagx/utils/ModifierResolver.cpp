@@ -575,7 +575,7 @@ Text* ModifierResolver::bakeTextModifier(const Text* text, const TextModifier* m
   }
   auto* clone = _storage->makeNode<Text>();
   *clone = *text;
-  clone->glyphData = nullptr;
+  clone->glyphData() = nullptr;
   clone->id.clear();
   clone->glyphRuns.clear();
   TextSelectorEvaluator evaluator(modifier->selectors, totalCount);

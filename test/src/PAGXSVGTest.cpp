@@ -9584,6 +9584,32 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextModeSelectsGlyphSource) {
   EXPECT_EQ(embeddedSvg.find(">A<"), std::string::npos);
 }
 
+// S3/S5: the export owns its layout products, so a document that was never laid out keeps its
+// untouched fields while the SVG still carries the resolved geometry.
+PAGX_TEST(PAGXSVGTest, SVGExport_KeepsAuthoredLayoutUntouched) {
+  auto doc = pagx::PAGXDocument::Make(200, 100);
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  layer->width = 200;
+  layer->height = 100;
+  auto* text = doc->makeNode<pagx::Text>("text");
+  text->text = "Hi";
+  text->position = {20, 60};
+  text->fontFamily = "Arial";
+  text->fontSize = 20;
+  layer->contents = {text, MakeSolidFillSVG(doc.get(), 0, 0, 0)};
+  doc->layers.push_back(layer);
+  ASSERT_FALSE(doc->isLayoutApplied());
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty()) << svg;
+  EXPECT_NE(svg.find(">Hi<"), std::string::npos) << svg;
+  EXPECT_EQ(text->textBounds().width, 0.0f);
+  EXPECT_EQ(text->textBounds().height, 0.0f);
+  EXPECT_FLOAT_EQ(text->textScale(), 1.0f);
+  EXPECT_TRUE(text->glyphData() == nullptr || text->glyphData()->layoutRuns.empty());
+  EXPECT_TRUE(std::isnan(layer->layoutWidth()));
+}
+
 // S3/S5: exporting after a constraint edit must re-run layout instead of serializing stale
 // resolved geometry.
 PAGX_TEST(PAGXSVGTest, SVGExport_ReLayoutsAfterConstraintEdit) {

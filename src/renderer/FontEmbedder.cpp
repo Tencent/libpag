@@ -453,7 +453,7 @@ bool FontEmbedder::embed(PAGXDocument* document) {
   // the collection loop then reads it instead of re-probing the font (ClassifyGlyph() asks for both
   // the outline and the image of a glyph, and a document repeats the same glyphs across its texts).
   for (auto* text : textOrder) {
-    for (auto& tlRun : text->glyphData->layoutRuns) {
+    for (auto& tlRun : text->glyphData()->layoutRuns) {
       auto* typeface = tlRun.font.getTypeface().get();
       if (typeface == nullptr) {
         continue;
@@ -480,7 +480,7 @@ bool FontEmbedder::embed(PAGXDocument* document) {
     if (!text->fauxItalic) {
       continue;
     }
-    for (auto& tlRun : text->glyphData->layoutRuns) {
+    for (auto& tlRun : text->glyphData()->layoutRuns) {
       if (!tlRun.font.isFauxItalic()) {
         continue;
       }
@@ -504,7 +504,7 @@ bool FontEmbedder::embed(PAGXDocument* document) {
   // First pass: collect vector/bitmap/spacing glyph data.
   // Uses TextLayoutGlyphRun populated by applyLayout(). Text nodes without layoutRuns are skipped.
   for (auto* text : textOrder) {
-    auto& layoutRuns = text->glyphData->layoutRuns;
+    auto& layoutRuns = text->glyphData()->layoutRuns;
     if (layoutRuns.empty()) {
       continue;
     }
@@ -564,8 +564,8 @@ bool FontEmbedder::embed(PAGXDocument* document) {
   // Uses TextLayoutGlyphRun (direct mapping). Text nodes without layoutRuns produce no GlyphRuns.
   for (auto* text : textOrder) {
     text->glyphRuns.clear();
-    auto textBounds = text->textBounds;
-    auto& layoutRuns = text->glyphData->layoutRuns;
+    auto textBounds = text->textBounds();
+    auto& layoutRuns = text->glyphData()->layoutRuns;
 
     if (!layoutRuns.empty()) {
       // New path: create GlyphRuns directly from TextLayoutGlyphRun.

@@ -33,18 +33,18 @@ void Group::updateSize(LayoutContext* context) {
 }
 
 void Group::onMeasure(LayoutContext*) {
-  preferredX = position.x;
-  preferredY = position.y;
+  preferredX() = position.x;
+  preferredY() = position.y;
   // Preferred size: authored width/height overrides the content-measured size. percentWidth/
   // percentHeight are not consulted here; they are resolved by the parent via
   // PerformConstraintLayout.
-  MeasureChildNodes(elements, width, height, preferredWidth, preferredHeight);
+  MeasureChildNodes(elements, width, height, preferredWidth(), preferredHeight());
   if (!padding.isZero()) {
     if (std::isnan(width)) {
-      preferredWidth += padding.left + padding.right;
+      preferredWidth() += padding.left + padding.right;
     }
     if (std::isnan(height)) {
-      preferredHeight += padding.top + padding.bottom;
+      preferredHeight() += padding.top + padding.bottom;
     }
   }
 }
@@ -55,9 +55,10 @@ void Group::setLayoutSize(LayoutContext* context, float targetWidth, float targe
   // updateLayout again so size-dependent descendants pick up the refined container size.
   bool widthFromContent = std::isnan(targetWidth) && std::isnan(this->width);
   bool heightFromContent = std::isnan(targetHeight) && std::isnan(this->height);
-  layoutWidth = widthFromContent ? NAN : (!std::isnan(targetWidth) ? targetWidth : preferredWidth);
-  layoutHeight =
-      heightFromContent ? NAN : (!std::isnan(targetHeight) ? targetHeight : preferredHeight);
+  layoutWidth() =
+      widthFromContent ? NAN : (!std::isnan(targetWidth) ? targetWidth : preferredWidth());
+  layoutHeight() =
+      heightFromContent ? NAN : (!std::isnan(targetHeight) ? targetHeight : preferredHeight());
   updateLayout(context);
   if (!widthFromContent && !heightFromContent) {
     return;
@@ -70,8 +71,8 @@ void Group::setLayoutSize(LayoutContext* context, float targetWidth, float targe
       continue;
     }
     // Match MeasureChildNodes: unconstrained nodes use their preferredX/Y as extent origin.
-    float extX = node->hasConstraints() ? node->constraintExtentX() : node->preferredX;
-    float extY = node->hasConstraints() ? node->constraintExtentY() : node->preferredY;
+    float extX = node->hasConstraints() ? node->constraintExtentX() : node->preferredX();
+    float extY = node->hasConstraints() ? node->constraintExtentY() : node->preferredY();
     extX += node->layoutBounds().width;
     extY += node->layoutBounds().height;
     maxX = std::max(maxX, extX);
@@ -81,8 +82,8 @@ void Group::setLayoutSize(LayoutContext* context, float targetWidth, float targe
     maxX += padding.left + padding.right;
     maxY += padding.top + padding.bottom;
   }
-  float prevW = layoutWidth;
-  float prevH = layoutHeight;
+  float prevW = layoutWidth();
+  float prevH = layoutHeight();
   // Content-measured refinement: `maxX` / `maxY` are measurement results derived from children's
   // actual layout bounds, not sizes allocated by the layout engine. Keep them un-ceiled so the
   // container mirrors the exact extent of its children — rounding here would drift the container
@@ -90,12 +91,13 @@ void Group::setLayoutSize(LayoutContext* context, float targetWidth, float targe
   // (PerformConstraintLayout's targetW/H, Layer flex main/cross computation, TextBox cross-axis
   // re-typesetting).
   if (widthFromContent) {
-    layoutWidth = maxX;
+    layoutWidth() = maxX;
   }
   if (heightFromContent) {
-    layoutHeight = maxY;
+    layoutHeight() = maxY;
   }
-  if ((widthFromContent && layoutWidth != prevW) || (heightFromContent && layoutHeight != prevH)) {
+  if ((widthFromContent && layoutWidth() != prevW) ||
+      (heightFromContent && layoutHeight() != prevH)) {
     updateLayout(context);
   }
 }
@@ -107,7 +109,7 @@ Point Group::renderPosition() const {
 
 void Group::updateLayout(LayoutContext* context) {
   auto nodes = CollectLayoutNodes(elements, false);
-  PerformConstraintLayout(nodes, layoutWidth, layoutHeight, padding, context);
+  PerformConstraintLayout(nodes, layoutWidth(), layoutHeight(), padding, context);
 }
 
 }  // namespace pagx
