@@ -2950,6 +2950,37 @@ PAGX_TEST(PAGXSVGTest, SVGExport_MaskContour) {
   SaveFile(svg, "PAGXSVGTest/svg_export_mask_contour.svg");
 }
 
+// A mask layer authored under a different parent is still only a mask: it must not be painted a
+// second time as ordinary content of that parent.
+PAGX_TEST(PAGXSVGTest, SVGExport_CrossParentMaskIsNotPaintedAsContent) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* owner = doc->makeNode<pagx::Layer>("owner");
+  auto* mask = doc->makeNode<pagx::Layer>("crossMask");
+  auto* maskRect = doc->makeNode<pagx::Rectangle>("maskRect");
+  maskRect->position = {100, 100};
+  maskRect->size = {120, 120};
+  mask->contents = {maskRect, MakeSolidFillSVG(doc.get(), 0, 1, 0)};
+  auto* holder = doc->makeNode<pagx::Layer>("holder");
+  holder->children.push_back(mask);
+  auto* rect = doc->makeNode<pagx::Rectangle>("rect");
+  rect->position = {100, 100};
+  rect->size = {160, 160};
+  owner->contents = {rect, MakeSolidFillSVG(doc.get(), 1, 0, 0)};
+  owner->mask = mask;
+  doc->layers.push_back(holder);
+  doc->layers.push_back(owner);
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty()) << svg;
+  size_t occurrences = 0;
+  size_t pos = 0;
+  while ((pos = svg.find("#00FF00", pos)) != std::string::npos) {
+    ++occurrences;
+    ++pos;
+  }
+  EXPECT_EQ(occurrences, 1u) << svg;
+}
+
 // A contour mask that also paints a stroke covers the ring outside the fill area, which a clip
 // region cannot express, so it must fall back to an alpha <mask>.
 PAGX_TEST(PAGXSVGTest, SVGExport_MaskContourWithStrokeUsesAlphaMask) {

@@ -689,6 +689,12 @@ class SVGWriterContext {
   std::unordered_map<const Layer*, const Layer*> layerParentMap = {};
   bool layerParentMapReady = false;
 
+  // Layers referenced as another layer's mask. They are drawn only into the mask definition, so
+  // every body path must skip them; a mask authored under a different parent would otherwise be
+  // painted again as ordinary content.
+  std::unordered_set<const Layer*> maskOwners = {};
+  bool maskOwnersReady = false;
+
   // (mask layer, MaskType) → def-id cache. A single mask Layer can be referenced by many owners
   // (PAGX allows it explicitly), and without this cache `<mask>` / `<clipPath>` definitions get
   // re-emitted into <defs> on every reference, producing duplicate `id` values with undefined
@@ -1405,6 +1411,9 @@ class SVGWriter {
   // space and would silently misplace the mask otherwise, so a warning is surfaced via
   // addWarning when a cross-parent reference is detected.
   const Layer* findLayerParent(const Layer* layer) const;
+
+  /** Returns true when the layer is another layer's mask and must not be painted as content. */
+  bool isMaskOwner(const Layer* layer) const;
   // Mirrors tgfx Layer::hasValidMask(): the mask must exist, be visible, differ from the owner and
   // resolve to the same top-level layer root.
   bool hasValidMask(const Layer* layer) const;
@@ -3220,6 +3229,9 @@ const Layer* SVGWriter::findLayerParent(const Layer* layer) const {
       if (!visited.insert(parent).second) {
         return;
       }
+      if (parent->mask != nullptr) {
+        _context->maskOwners.insert(parent->mask);
+      }
       for (const auto* child : parent->children) {
         if (map.find(child) == map.end()) {
           map[child] = parent;
@@ -3246,6 +3258,15 @@ const Layer* SVGWriter::findLayerParent(const Layer* layer) const {
   }
   auto it = _context->layerParentMap.find(layer);
   return it == _context->layerParentMap.end() ? nullptr : it->second;
+}
+
+bool SVGWriter::isMaskOwner(const Layer* layer) const {
+  if (layer == nullptr || _doc == nullptr) {
+    return false;
+  }
+  // Building the parent map also collects the mask owners, so one walk serves both queries.
+  findLayerParent(layer);
+  return _context->maskOwners.count(layer) != 0;
 }
 
 bool SVGWriter::hasValidMask(const Layer* layer) const {
@@ -9736,7 +9757,7 @@ void SVGWriter::writeLayerBody(SVGBuilder& out, const Layer* layer, const std::s
     // and referenced by the wrapping <g>. Emitting it again here as a normal child would paint the
     // mask's own fill (e.g. a solid rounded rect) on top of the masked content as an opaque patch.
     // The node stays in `children` because the mask-def writers and the tgfx bake path both need it.
-    if (child == layer->mask) {
+    if (isMaskOwner(child)) {
       continue;
     }
     std::string childPath =
