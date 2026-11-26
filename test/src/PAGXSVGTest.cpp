@@ -3468,8 +3468,10 @@ PAGX_TEST(PAGXSVGTest, SVGExport_JpegMimeDetection) {
   layer->contents.push_back(fill);
   doc->layers.push_back(layer);
 
+  // A stream that carries only a JPEG header cannot be decoded, so embedding it as image/jpeg
+  // would hand viewers bytes they are required to decode but cannot.
   auto svg = pagx::SVGExporter::ToSVG(*doc);
-  EXPECT_NE(svg.find("data:image/jpeg;base64,"), std::string::npos);
+  EXPECT_EQ(svg.find("data:image/jpeg;base64,"), std::string::npos);
 }
 
 /**
@@ -3496,7 +3498,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_WebpMimeDetection) {
   doc->layers.push_back(layer);
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
-  EXPECT_NE(svg.find("data:image/webp;base64,"), std::string::npos);
+  EXPECT_EQ(svg.find("data:image/webp;base64,"), std::string::npos);
 }
 
 /**

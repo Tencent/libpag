@@ -354,94 +354,47 @@ static std::string QuoteFontFamilyIfNeeded(const std::string& family) {
   return "'" + EscapeCssFontFamily(family) + "'";
 }
 
-// Encodes the image bytes as a data URI. The MIME is sniffed from the payload rather than
-// guessed: bytes whose format matches no known signature are labelled `application/octet-stream`
-// instead of being passed off as a PNG. `recognized` (when non-null) reports whether the payload
-// sits inside the set SVG consumers are required to decode (PNG/JPEG/WebP/GIF), so callers can
-// surface the degradation to the caller-supplied diagnostics channel.
-static std::string EncodeImageDataURI(const uint8_t* bytes, size_t size,
-                                      SVGExportBudget* budget = nullptr,
-                                      bool* recognized = nullptr) {
-  if (budget != nullptr && !budget->consume(SVGBudgetKind::EncodedBytes, size)) {
+static std::string GetImageHref(const Image* image, SVGExportBudget* budget = nullptr,
+                                bool* mimeRecognized = nullptr,
+                                ImageConsumer consumer = ImageConsumer::ImagePattern,
+                                tgfx::Context* context = nullptr, int* outWidth = nullptr,
+                                int* outHeight = nullptr) {
+  if (image == nullptr) {
     return {};
   }
-  const char* mime = DetectImageMime(bytes, size);
-  if (recognized != nullptr) {
-    *recognized = IsSupportedImageMime(mime);
+  ImageResourceLimits limits = {};
+  if (budget != nullptr) {
+    limits.maxPixels = budget->remaining(SVGBudgetKind::RasterPixels);
+    limits.maxEncodedBytes = budget->remaining(SVGBudgetKind::EncodedBytes);
+    limits.maxPixelBytes = limits.maxPixels > std::numeric_limits<size_t>::max() / 4
+                               ? std::numeric_limits<size_t>::max()
+                               : limits.maxPixels * 4;
+  }
+  // Every consumer selects, decodes and measures the image once here, so the emitted href and the
+  // dimensions that drive the placement always describe the same bytes.
+  auto result = ResolveImageResource(image, consumer, limits, context);
+  if (mimeRecognized != nullptr) {
+    *mimeRecognized = IsSupportedImageMime(result.mimeType.c_str());
+  }
+  if (result.state != ResourceState::Ready || result.encodedData == nullptr ||
+      result.encodedData->size() == 0) {
+    return {};
+  }
+  if (budget != nullptr &&
+      !budget->consume(SVGBudgetKind::EncodedBytes, result.encodedData->size())) {
+    return {};
+  }
+  if (outWidth != nullptr) {
+    *outWidth = result.width;
+  }
+  if (outHeight != nullptr) {
+    *outHeight = result.height;
   }
   std::string href = "data:";
-  href += (mime != nullptr ? mime : "application/octet-stream");
+  href += result.mimeType.empty() ? "application/octet-stream" : result.mimeType;
   href += ";base64,";
-  href += Base64Encode(bytes, size);
+  href += Base64Encode(result.encodedData->bytes(), result.encodedData->size());
   return href;
-}
-
-// SVG cross-environment usage (e.g. embedded in HTML, opened in a browser) cannot
-// rely on absolute filesystem paths resolving, so prefer to inline the encoded image
-// bytes as a data URI. Reads from disk on demand when only filePath is populated. When
-// reading fails, return empty so the caller skips the asset rather than embedding a
-// host-local path that would leak filesystem layout and never resolve elsewhere. The
-// optional `mimeRecognized` outparam is set to false when the encoded bytes fall outside the
-// PNG/JPEG/WebP/GIF set so the caller can record a warning.
-static std::string GetImageHref(const Image* image, SVGExportBudget* budget = nullptr,
-                                bool* mimeRecognized = nullptr, bool useRuntimeImage = true,
-                                tgfx::Context* context = nullptr) {
-  // A host-supplied runtime image is authoritative for its consumer. When it is texture-only it
-  // must be read back through the locked context; falling back to authored template bytes would
-  // silently export a different image.
-  if (useRuntimeImage && image->getRuntimeImage() != nullptr) {
-    const auto& runtimeImage = image->getRuntimeImage();
-    const auto& source = runtimeImage->source();
-    if (source.rfind("data:", 0) == 0) {
-      if (budget != nullptr && !budget->consume(SVGBudgetKind::EncodedBytes, source.size())) {
-        return {};
-      }
-      return source;
-    }
-    if (!source.empty()) {
-      auto data = tgfx::Data::MakeFromFile(source);
-      if (data != nullptr && data->size() > 0) {
-        return EncodeImageDataURI(data->bytes(), data->size(), budget, mimeRecognized);
-      }
-    }
-    if (context == nullptr) {
-      return {};
-    }
-    ImageResourceLimits limits = {};
-    if (budget != nullptr) {
-      limits.maxPixels = budget->remaining(SVGBudgetKind::RasterPixels);
-      limits.maxEncodedBytes = budget->remaining(SVGBudgetKind::EncodedBytes);
-      limits.maxPixelBytes = limits.maxPixels > std::numeric_limits<size_t>::max() / 4
-                                 ? std::numeric_limits<size_t>::max()
-                                 : limits.maxPixels * 4;
-    }
-    auto snapshot =
-        SnapshotImageResource(LayerBuilder::GetTGFXImage(runtimeImage), limits, context);
-    if (snapshot.state != ResourceState::Ready || snapshot.encodedData == nullptr ||
-        snapshot.encodedData->size() == 0) {
-      return {};
-    }
-    if (budget != nullptr &&
-        !budget->consume(SVGBudgetKind::EncodedBytes, snapshot.encodedData->size())) {
-      return {};
-    }
-    std::string href = "data:image/png;base64,";
-    href += Base64Encode(snapshot.encodedData->bytes(), snapshot.encodedData->size());
-    if (mimeRecognized != nullptr) {
-      *mimeRecognized = true;
-    }
-    return href;
-  }
-  if (image->data) {
-    return EncodeImageDataURI(image->data->bytes(), image->data->size(), budget, mimeRecognized);
-  }
-  if (!image->filePath.empty()) {
-    auto data = GetImageData(image);
-    if (data && data->size() > 0) {
-      return EncodeImageDataURI(data->bytes(), data->size(), budget, mimeRecognized);
-    }
-  }
-  return {};
 }
 
 static std::string BuildLayerTransform(const Layer* layer) {
@@ -1693,15 +1646,19 @@ std::string SVGWriter::writeImagePatternDef(const ImagePattern* pattern, const R
   }
   const char* imageRendering = pattern->filterMode == FilterMode::Nearest ? "pixelated" : nullptr;
   bool mimeRecognized = true;
+  int resolvedWidth = 0;
+  int resolvedHeight = 0;
   std::string href = {};
   if (pattern->image->getRuntimeImage() != nullptr) {
     auto context = _gpu.lockContext();
     if (context != nullptr) {
-      href = GetImageHref(pattern->image, _context->budget.get(), &mimeRecognized, true, context);
+      href = GetImageHref(pattern->image, _context->budget.get(), &mimeRecognized,
+                          ImageConsumer::ImagePattern, context, &resolvedWidth, &resolvedHeight);
       _gpu.unlock();
     }
   } else {
-    href = GetImageHref(pattern->image, _context->budget.get(), &mimeRecognized, false);
+    href = GetImageHref(pattern->image, _context->budget.get(), &mimeRecognized,
+                        ImageConsumer::ImagePattern, nullptr, &resolvedWidth, &resolvedHeight);
   }
   if (href.empty()) {
     if (_context->budget != nullptr && _context->budget->failed()) {
@@ -1825,9 +1782,9 @@ std::string SVGWriter::writeImagePatternDef(const ImagePattern* pattern, const R
   // All paths use patternUnits="userSpaceOnUse" so that <image> width/height are in
   // pixel coordinates — objectBoundingBox would reinterpret them as bbox fractions,
   // making the raster content invisible or distorted.
-  int imgW = 0;
-  int imgH = 0;
-  bool hasImageSize = GetImagePNGDimensions(pattern->image, &imgW, &imgH) && imgW > 0 && imgH > 0;
+  int imgW = resolvedWidth;
+  int imgH = resolvedHeight;
+  bool hasImageSize = imgW > 0 && imgH > 0;
 
   _defs->openElement("pattern");
   _defs->addAttribute("id", defId);
@@ -4177,7 +4134,8 @@ bool SVGWriter::WriteGlyphGeometry(SVGBuilder& out, const Text* text, float orig
       continue;
     }
     bool mimeRecognized = true;
-    std::string href = GetImageHref(item.image, _context->budget.get(), &mimeRecognized, false);
+    std::string href = GetImageHref(item.image, _context->budget.get(), &mimeRecognized,
+                                    ImageConsumer::BitmapGlyph);
     if (href.empty()) {
       continue;
     }
@@ -4279,7 +4237,8 @@ static void EmitGlyphItemImages(SVGBuilder& out, const std::vector<GlyphDrawItem
       continue;
     }
     bool mimeRecognized = true;
-    std::string href = GetImageHref(item.image, budget, &mimeRecognized, false);
+    std::string href =
+        GetImageHref(item.image, budget, &mimeRecognized, ImageConsumer::BitmapGlyph);
     if (href.empty()) {
       continue;
     }
