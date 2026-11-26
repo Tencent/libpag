@@ -5619,6 +5619,14 @@ SVGWriter::RasterizeResult SVGWriter::rasterizeLayerAsImage(SVGBuilder& out, con
   std::string href = "data:image/png;base64," + Base64Encode(pngData->bytes(), pngData->size());
   out.openElement("image");
   out.addAttribute("href", href);
+  // The bake renders the layer in isolation, so the blend against the real backdrop has to be
+  // applied again when the patch is composited back.
+  if (layer->blendMode != BlendMode::Normal) {
+    auto blendStr = BlendModeToSVGString(layer->blendMode);
+    if (blendStr != nullptr) {
+      out.addAttribute("style", std::string("mix-blend-mode:") + blendStr);
+    }
+  }
   out.addRequiredAttribute("x", bounds.left);
   out.addRequiredAttribute("y", bounds.top);
   out.addRequiredAttribute("width", bounds.width());

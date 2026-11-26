@@ -10137,6 +10137,35 @@ PAGX_TEST(PAGXSVGTest, SVGExport_StandaloneTextWhitespaceAndRTL) {
   EXPECT_EQ(rtlSvg.find("text-anchor=\"end\""), std::string::npos);
 }
 
+// A baked layer patch is composited back into the page, so the layer's own blend mode has to
+// survive the isolated render.
+PAGX_TEST(PAGXSVGTest, SVGExport_BakedLayerKeepsBlendMode) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  layer->blendMode = pagx::BlendMode::Multiply;
+  auto* rect = doc->makeNode<pagx::Rectangle>("rect");
+  rect->position = {100, 100};
+  rect->size = {120, 120};
+  auto* grad = doc->makeNode<pagx::ConicGradient>("conic");
+  grad->center = {100, 100};
+  auto* first = doc->makeNode<pagx::ColorStop>("c0");
+  first->offset = 0.0f;
+  first->color = {1, 0, 0, 1};
+  auto* second = doc->makeNode<pagx::ColorStop>("c1");
+  second->offset = 1.0f;
+  second->color = {0, 0, 1, 1};
+  grad->colorStops = {first, second};
+  auto* fill = doc->makeNode<pagx::Fill>("fill");
+  fill->color = grad;
+  layer->contents = {rect, fill};
+  doc->layers.push_back(layer);
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty()) << svg;
+  ASSERT_NE(svg.find("data:image/png;base64,"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("mix-blend-mode:multiply"), std::string::npos) << svg;
+}
+
 // S6: a raster pixel budget rejects the bake and falls back to vector emission.
 PAGX_TEST(PAGXSVGTest, SVGExport_RasterPixelBudgetSkipsBake) {
   auto doc = pagx::PAGXDocument::Make(200, 200);
