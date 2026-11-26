@@ -482,8 +482,10 @@ TEST(PAGXSVGAnimationTest, WriterPausedOffsetFreezesPoseUntilHostStarts) {
   output.closeElement();
   auto xml = output.release();
   EXPECT_NE(xml.find("to=\"0.5\""), std::string::npos);
-  // A paused track keeps the frozen pose as its static value and never starts on its own.
-  EXPECT_NE(xml.find("begin=\"indefinite\""), std::string::npos);
+  // A paused track still applies its t=0 pose and simply never advances, so it starts at 0s
+  // instead of being gated behind an indefinite begin.
+  EXPECT_NE(xml.find("begin=\"0s\""), std::string::npos);
+  EXPECT_EQ(xml.find("begin=\"indefinite\""), std::string::npos);
 }
 
 TEST(PAGXSVGAnimationTest, WriterSmallBudgetPropagatesFailure) {
