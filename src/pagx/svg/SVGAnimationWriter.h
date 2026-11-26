@@ -135,9 +135,29 @@ class SVGAnimationWriter {
     return _plan;
   }
 
+  /** Reports whether the active instance scope animates a node's visibility. */
+  bool HasVisibilityAnimation(const Node* node) const;
+
+  /** Reports whether the active instance scope animates any affine transform channel. */
+  bool HasTransformAnimation(const Node* node) const;
+
+  /** Reports whether the active instance scope animates a node's alpha. */
+  bool HasAlphaAnimation(const Node* node) const;
+
   /** Configures the shared output and continuous proof budgets before emitting tracks. */
   void ConfigureBudget(std::shared_ptr<SVGExportBudget> shared, double positionTolerance,
                        double alphaTolerance);
+
+  /** Selects whether an unrepresentable effective dependency must fail the whole export. */
+  void SetStrictPolicy(bool strict) {
+    _strict = strict;
+    _budget.strict = strict;
+  }
+
+  /** Retains the diagnostic sink so rejected and frozen tracks report their first cause. */
+  void SetDiagnostics(std::vector<SVGDiagnostic>* diagnostics) {
+    _diagnostics = diagnostics;
+  }
 
   /** Reports a mandatory track compilation failure so the exporter can fail atomically. */
   bool failed() const {
@@ -157,7 +177,6 @@ class SVGAnimationWriter {
 
   /** Selects one actual session scope without recreating or coalescing its ordered drivers. */
   void BeginInstance(const std::string& instancePath);
-
   /**
    * Pops the most recently pushed instance.
    */
@@ -513,10 +532,16 @@ class SVGAnimationWriter {
   const SVGAnimationPlan* _plan = nullptr;
   std::vector<std::string> _instancePaths = {};
   std::vector<std::string>* _warnings = nullptr;
+  std::vector<SVGDiagnostic>* _diagnostics = nullptr;
   size_t _maxSamplesPerTrack = 4096;
   SVGTrackBudget _budget = {};
+  bool _strict = true;
 
   size_t MaxSamplesForTrack() const;
+
+  std::string ActiveInstancePath() const {
+    return _instancePaths.empty() ? std::string("root") : _instancePaths.back();
+  }
 
   bool BakeShapeFrame(const SVGShapeBakeContext& context, double frame, SVGShapeFrame* result);
 
@@ -545,6 +570,10 @@ class SVGAnimationWriter {
   static bool IsSolidColorPainter(const Node* painter);
 
   void AddWarning(std::string message) const;
+
+  // Latches a failure for an effective dependency that has no equivalent output, so a Strict
+  // export cannot silently emit the static template instead of the animation.
+  void RejectTrack(const std::string& message, const Node* source = nullptr);
 };
 
 }  // namespace pagx

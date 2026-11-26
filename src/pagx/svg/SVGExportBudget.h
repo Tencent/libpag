@@ -59,6 +59,15 @@ class SVGExportBudget {
     return true;
   }
 
+  /** Returns an over-reserved amount after the real allocation turned out smaller. */
+  void release(SVGBudgetKind kind, size_t amount) {
+    auto index = static_cast<size_t>(kind);
+    if (failed() || index >= counts.size()) {
+      return;
+    }
+    counts[index] = amount > counts[index] ? 0 : counts[index] - amount;
+  }
+
   /** Returns the unconsumed quota, or zero after a failure. */
   size_t remaining(SVGBudgetKind kind) const {
     auto index = static_cast<size_t>(kind);

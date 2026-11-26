@@ -343,7 +343,8 @@ class SVGPreparedEmitter {
                 const tgfx::Matrix& placement);
   bool emitBake(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex, size_t glyphIndex,
                 const Geometry& geometry, float alpha);
-  bool emitGlyphs(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex, float alpha);
+  bool emitGlyphs(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex,
+                  size_t glyphIndex, float alpha);
   bool canEmitTextRun(const tgfx::VectorDrawOp& op, size_t paintIndex, size_t glyphIndex,
                       const tgfx::GlyphRun& run) const;
   bool canEmitNativeText(const tgfx::VectorDrawOp& op, size_t paintIndex, size_t glyphIndex,

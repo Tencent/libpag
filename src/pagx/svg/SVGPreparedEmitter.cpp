@@ -2217,9 +2217,8 @@ bool SVGPreparedEmitter::emitBitmapGlyph(XMLBuilder& out, const tgfx::VectorDraw
 }
 
 bool SVGPreparedEmitter::emitGlyphs(XMLBuilder& out, const tgfx::VectorDrawOp& op,
-                                    size_t paintIndex, float alpha) {
+                                    size_t paintIndex, size_t glyphIndex, float alpha) {
   bool emittedNative = false;
-  size_t glyphIndex = TakeGlyphOrdinal(op, &glyphCursors);
   for (const auto& run : *op.textBlob) {
     if (run.glyphCount == 0 || run.font.getSize() == 0) {
       glyphIndex += run.glyphCount;
@@ -2391,6 +2390,9 @@ SVGPreparedEmitResult SVGPreparedEmitter::EmitDraw(XMLBuilder& out, const tgfx::
   }
   const auto target = placement == LayerPlacement::Foreground ? tgfx::LayerPlacement::Foreground
                                                               : tgfx::LayerPlacement::Background;
+  // The glyph ordinal belongs to the source geometry, so every paint role of this op consumes the
+  // same range instead of stepping the shared run cursor once per paint.
+  auto glyphBase = op.textBlob != nullptr ? TakeGlyphOrdinal(op, &glyphCursors) : 0;
   bool glyphsReserved = false;
   for (size_t index = 0; index < op.paints.size(); index++) {
     const auto& paint = op.paints[index];
@@ -2424,7 +2426,7 @@ SVGPreparedEmitResult SVGPreparedEmitter::EmitDraw(XMLBuilder& out, const tgfx::
         }
         glyphsReserved = true;
       }
-      if (!emitGlyphs(out, op, index, layerAlphaMultiplier)) {
+      if (!emitGlyphs(out, op, index, glyphBase, layerAlphaMultiplier)) {
         return SVGPreparedEmitResult::Failed;
       }
       continue;

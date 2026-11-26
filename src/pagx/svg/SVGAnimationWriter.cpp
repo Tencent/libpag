@@ -409,7 +409,7 @@ bool WriteGatedSequence(XMLBuilder& out, const char* attributeName, const char* 
   }
   if (timing.paused) {
     if (transformType == nullptr) {
-      WriteGateSet(out, attributeName, initial, "indefinite", "", true, sequence.targetId);
+      WriteGateSet(out, attributeName, initial, "0s", "", true, sequence.targetId);
     } else {
       out.openElement("animateTransform");
       if (!sequence.targetId.empty()) {
@@ -559,7 +559,11 @@ bool WriteAnimateElement(XMLBuilder& out, SVGTrackBudget* budget, const char* at
       bezier = false;
       break;
     }
-    if (linear || bezier) {
+    // A trailing hold repeats the previous value across the interval; the endpoint itself is only
+    // distinct when the source's last event value differs from the held value.
+    bool trailingHoldLossless =
+        !trailingHold || sequence.gates.back().endValue == sequence.finalValue;
+    if ((linear || bezier) && trailingHoldLossless) {
       std::vector<std::string> values = {};
       std::vector<double> keyTimes = {};
       values.push_back(sequence.gates.front().startValue);
@@ -612,7 +616,7 @@ bool WriteAnimateElement(XMLBuilder& out, SVGTrackBudget* budget, const char* at
   if (!sequence.gates.empty()) {
     bool result = WriteGatedSequence(out, attributeName, transformType, additiveReplace, sequence,
                                      timing, extraName, extraValue);
-    if (!result) {
+    if (!result && budget->strict) {
       budget->reject("SVG track emission failed or lacks its certified clock phase boundary");
     }
     return result;
@@ -623,9 +627,18 @@ bool WriteAnimateElement(XMLBuilder& out, SVGTrackBudget* budget, const char* at
       if (transformType != nullptr) {
         value = std::string(transformType) + "(" + value + ")";
       }
-      WriteGateSet(out, attributeName, value, "indefinite", "", true, sequence.targetId);
+      WriteGateSet(out, attributeName, value, "0s", "", true, sequence.targetId);
     }
     return !out.failed();
+  }
+  // The serialized sample list carries no re-evaluation entry, so a loop phase cannot be re-based
+  // onto its key times. Freezing is reported instead of emitting wrong timing. Mirror was already
+  // expanded into the sample list by the caller.
+  if (timing.phase != 0) {
+    if (budget->strict) {
+      budget->reject("sampled track cannot carry its source clock phase");
+    }
+    return false;
   }
   out.openElement(transformType == nullptr ? "animate" : "animateTransform");
   if (!sequence.targetId.empty()) {
@@ -2000,9 +2013,44 @@ size_t SVGAnimationWriter::MaxSamplesForTrack() const {
   return _maxSamplesPerTrack;
 }
 
+bool SVGAnimationWriter::HasVisibilityAnimation(const Node* node) const {
+  return _plan != nullptr && _plan->HasVisibilityAnimation(ActiveInstancePath(), node);
+}
+
+bool SVGAnimationWriter::HasTransformAnimation(const Node* node) const {
+  return _plan != nullptr && node != nullptr &&
+         _plan->HasTransformAnimation(ActiveInstancePath(), node);
+}
+
+bool SVGAnimationWriter::HasAlphaAnimation(const Node* node) const {
+  return _plan != nullptr && _plan->HasAlphaAnimation(ActiveInstancePath(), node);
+}
+
 void SVGAnimationWriter::AddWarning(std::string message) const {
   if (_warnings != nullptr) {
     _warnings->push_back(std::move(message));
+  }
+}
+
+void SVGAnimationWriter::RejectTrack(const std::string& message, const Node* source) {
+  AddWarning(message);
+  if (_diagnostics != nullptr) {
+    SVGDiagnostic diagnostic = {};
+    diagnostic.reasonCode = "animation-rejected";
+    diagnostic.instancePath = _instancePaths.empty() ? "root" : _instancePaths.back();
+    diagnostic.nodeId = source == nullptr ? "" : source->id;
+    diagnostic.sourceLine = source == nullptr ? -1 : source->sourceLine;
+    diagnostic.message = message;
+    diagnostic.action = _strict ? SVGDiagnosticAction::Rejected : SVGDiagnosticAction::Frozen;
+    diagnostic.stateSource = "template-static";
+    diagnostic.outputClass = _strict ? "none" : "native";
+    if (!_strict) {
+      diagnostic.consumedRangeOrFreezeTime = "template-static:t=0";
+    }
+    _diagnostics->push_back(std::move(diagnostic));
+  }
+  if (_strict) {
+    _budget.reject(message);
   }
 }
 
@@ -3475,7 +3523,10 @@ bool SVGAnimationWriter::WriteLayerComponentTransformAnimates(XMLBuilder& out, c
       continue;
     }
     if (primary != nullptr && primary->animation != binding->animation) {
-      _budget.reject("layer transform requires compatible source animation clocks");
+      RejectTrack(
+          "layer transform components span multiple animations and cannot share one "
+          "attribute chain.",
+          layer);
       return false;
     }
     primary = binding;
@@ -3526,8 +3577,22 @@ bool SVGAnimationWriter::WriteLayerMatrixTransformAnimates(XMLBuilder& out, cons
   auto* anchorY = FindBinding(layer, "anchor.y");
   if ((anchorX != nullptr && anchorX->animation != binding->animation) ||
       (anchorY != nullptr && anchorY->animation != binding->animation)) {
-    _budget.reject("matrix and anchor tracks require compatible animation clocks");
+    RejectTrack("matrix and anchor tracks require compatible animation clocks.", layer);
     return false;
+  }
+  // A matrix track suppresses x/y and the other affine components inside its own animation only.
+  // Components ordered from another animation would otherwise disappear without any output.
+  static const char* suppressedChannels[] = {"x",       "y",      "rotation.z", "scale.x",
+                                             "scale.y", "skew.x", "skew.y"};
+  for (const auto* name : suppressedChannels) {
+    auto* component = FindBinding(layer, name);
+    if (component != nullptr && component->animation != binding->animation) {
+      RejectTrack("layer component '" + std::string(name) +
+                      "' belongs to another animation than its matrix track and cannot be "
+                      "composed into one output chain.",
+                  layer);
+      return false;
+    }
   }
   LayerMatrixTrackEvaluator evaluator = {};
   evaluator.layer = layer;
@@ -4000,8 +4065,8 @@ bool SVGAnimationWriter::WritePathDataAnimates(XMLBuilder& out, const Node* node
   const Animation* animation = bindings.front().binding->animation;
   for (const auto& binding : bindings) {
     if (binding.binding->animation != animation) {
-      AddWarning("path point channels on <Path> '" + node->id +
-                 "' span multiple animations; the d track is dropped.");
+      RejectTrack("path point channels on <Path> '" + node->id +
+                  "' span multiple animations; the d track is dropped.");
       return false;
     }
   }
@@ -4061,8 +4126,8 @@ bool SVGAnimationWriter::WriteTextPositionAnimates(XMLBuilder& out, const Node* 
   auto* xBinding = FindBinding(node, "x");
   auto* yBinding = FindBinding(node, "y");
   if (xBinding != nullptr && yBinding != nullptr && xBinding->animation != yBinding->animation) {
-    AddWarning("channels 'x' and 'y' on <Text> '" + node->id +
-               "' belong to different animations; the translate track is dropped.");
+    RejectTrack("channels 'x' and 'y' on <Text> '" + node->id +
+                "' belong to different animations; the translate track is dropped.");
     return false;
   }
   const auto* primary = xBinding != nullptr ? xBinding : yBinding;
@@ -4262,8 +4327,8 @@ bool SVGAnimationWriter::WritePolystarDataAnimates(XMLBuilder& out, const Node* 
   const Animation* animation = list->front().animation;
   for (const auto& binding : *list) {
     if (binding.animation != animation) {
-      AddWarning("geometry channels on <Polystar> '" + node->id +
-                 "' span multiple animations; the d track is dropped.");
+      RejectTrack("geometry channels on <Polystar> '" + node->id +
+                  "' span multiple animations; the d track is dropped.");
       return false;
     }
   }
@@ -4310,8 +4375,8 @@ bool SVGAnimationWriter::WritePolystarDataAnimates(XMLBuilder& out, const Node* 
     }
   }
   if (hasCurve) {
-    AddWarning("geometry channels on <Polystar> '" + node->id +
-               "' use bezier easing; the d track is sampled linearly.");
+    RejectTrack("geometry channels on <Polystar> '" + node->id +
+                "' use bezier easing; the d track is sampled linearly.");
   }
   bool topologySensitive = false;
   for (const auto& binding : *list) {
@@ -4833,9 +4898,9 @@ bool SVGAnimationWriter::BuildBakedShapeDataTrack(const Path* baked, ModifierRes
   const Animation* animation = sampled.front().binding->animation;
   for (const auto& entry : sampled) {
     if (entry.binding->animation != animation) {
-      AddWarning("geometry channels on <" + std::string(NodeTypeName(sources.front()->nodeType())) +
-                 "> '" + sources.front()->id +
-                 "' span multiple animations; the d track is dropped.");
+      RejectTrack("geometry channels on <" +
+                  std::string(NodeTypeName(sources.front()->nodeType())) + "> '" +
+                  sources.front()->id + "' span multiple animations; the d track is dropped.");
       return false;
     }
   }
@@ -4878,9 +4943,9 @@ bool SVGAnimationWriter::BuildBakedShapeDataTrack(const Path* baked, ModifierRes
     }
   }
   if (hasCurve) {
-    AddWarning("geometry channels on <" + std::string(NodeTypeName(sources.front()->nodeType())) +
-               "> '" + sources.front()->id +
-               "' use bezier easing; the d track is sampled linearly.");
+    RejectTrack("geometry channels on <" + std::string(NodeTypeName(sources.front()->nodeType())) +
+                "> '" + sources.front()->id +
+                "' use bezier easing; the d track is sampled linearly.");
   }
   bool topologySensitive = !animatedTrims.empty() || !animatedCorners.empty();
   for (const auto& entry : sampled) {
@@ -4938,8 +5003,8 @@ bool SVGAnimationWriter::BuildBakedShapeDataTrack(const Path* baked, ModifierRes
     for (double frame = frames.front(); frame <= frames.back(); frame += 1.0) {
       SVGShapeFrame bakedFrame = {};
       if (!BakeShapeFrame(context, frame, &bakedFrame)) {
-        AddWarning("geometry track on <" + std::string(NodeTypeName(sources.front()->nodeType())) +
-                   "> '" + sources.front()->id + "' could not be re-baked through its modifiers.");
+        RejectTrack("geometry track on <" + std::string(NodeTypeName(sources.front()->nodeType())) +
+                    "> '" + sources.front()->id + "' could not be re-baked through its modifiers.");
         return false;
       }
       if (havePrevious && bakedFrame.verbs != previous) {
@@ -4956,8 +5021,8 @@ bool SVGAnimationWriter::BuildBakedShapeDataTrack(const Path* baked, ModifierRes
   for (auto frame : keyFrames) {
     SVGShapeFrame bakedFrame = {};
     if (!BakeShapeFrame(context, frame, &bakedFrame)) {
-      AddWarning("geometry track on <" + std::string(NodeTypeName(sources.front()->nodeType())) +
-                 "> '" + sources.front()->id + "' could not be re-baked through its modifiers.");
+      RejectTrack("geometry track on <" + std::string(NodeTypeName(sources.front()->nodeType())) +
+                  "> '" + sources.front()->id + "' could not be re-baked through its modifiers.");
       return false;
     }
     keyShapes.push_back(std::move(bakedFrame));
@@ -5294,9 +5359,9 @@ bool SVGAnimationWriter::WritePaintAnimates(XMLBuilder& out, const Node* painter
       }
     }
   } else if (colorBinding != nullptr && !IsSolidColorPainter(painter)) {
-    AddWarning(std::string("channel 'color' on a gradient or pattern ") +
-               (painter->nodeType() == NodeType::Fill ? "fill" : "stroke") +
-               " is dropped: SMIL cannot animate a color source reference.");
+    RejectTrack(std::string("channel 'color' on a gradient or pattern ") +
+                (painter->nodeType() == NodeType::Fill ? "fill" : "stroke") +
+                " is dropped: SMIL cannot animate a color source reference.");
   }
 
   if (alphaBinding != nullptr) {

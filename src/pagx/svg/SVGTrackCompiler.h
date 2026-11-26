@@ -62,6 +62,8 @@ struct SVGTrackBudget {
   double colorTolerance = 1.0 / 255;
   double alphaTolerance = 1.0 / 255;
   bool failed = false;
+  // True when an unrepresentable but effective dependency must fail the whole export.
+  bool strict = true;
   std::string failureReason = {};
   std::shared_ptr<SVGExportBudget> shared = nullptr;
   std::string instancePath = "root";

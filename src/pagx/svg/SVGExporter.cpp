@@ -779,6 +779,8 @@ class SVGWriter {
       alphaError = SVGAnimationOptions{}.maxAlphaError;
     }
     _animWriter.ConfigureBudget(_context->budget, positionError, alphaError);
+    _animWriter.SetStrictPolicy(_animationStrict);
+    _animWriter.SetDiagnostics(_diagnostics);
   }
 
   bool rejected() const {
@@ -1016,7 +1018,11 @@ class SVGWriter {
 
   const LayerBuildResult& ensureBuildResult();
 
-  bool rasterizeLayerAsImage(SVGBuilder& out, const Layer* layer);
+  // Bakes one isolated layer into a PNG. ValidEmpty is a successful no-contribution, while Failed
+  // means the requested bake could not be produced at all and PreserveAppearance must reject.
+  enum class RasterizeResult { Baked, ValidEmpty, Failed };
+
+  RasterizeResult rasterizeLayerAsImage(SVGBuilder& out, const Layer* layer);
 
   // Bakes the full scene when backdrop-dependent layer styles make a local vector patch unsafe.
   bool writeDocumentBackdropBake(SVGBuilder& out, float scale);
@@ -5565,14 +5571,15 @@ const LayerBuildResult& SVGWriter::ensureBuildResult() {
   return _buildResult;
 }
 
-bool SVGWriter::rasterizeLayerAsImage(SVGBuilder& out, const Layer* layer) {
+SVGWriter::RasterizeResult SVGWriter::rasterizeLayerAsImage(SVGBuilder& out, const Layer* layer) {
   auto& buildResult = ensureBuildResult();
   auto layerIt = buildResult.layerMap.find(layer);
   if (layerIt == buildResult.layerMap.end() || layerIt->second == nullptr) {
-    addWarning("rasterize skipped: layer '" +
-               (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
-               "' has no entry in the LayerBuilder map; falling back to vector emission.");
-    return false;
+    addWarning("rasterize failed: layer '" +
+                   (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
+                   "' has no entry in the LayerBuilder map.",
+               "bake-unavailable", SVGDiagnosticAction::Rejected, layer);
+    return RasterizeResult::Failed;
   }
   auto tgfxLayer = layerIt->second;
   // The <image> is emitted into `out`, which is the parent <g>'s body — that <g>'s transform
@@ -5590,37 +5597,78 @@ bool SVGWriter::rasterizeLayerAsImage(SVGBuilder& out, const Layer* layer) {
   // pixels, leaking transparent borders outside the visible window.
   auto bounds = ComputeRasterizedLayerBoundsInSpace(tgfxLayer, coordinateSpace);
   if (bounds.isEmpty()) {
-    addWarning("rasterize skipped: layer '" +
-               (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
-               "' reported empty bounds; falling back to vector emission.");
-    return false;
+    if (layer->contents.empty() && layer->children.empty() && layer->composition == nullptr) {
+      return RasterizeResult::ValidEmpty;
+    }
+    addWarning("rasterize failed: layer '" +
+                   (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
+                   "' has content but reported empty raster bounds.",
+               "bake-unavailable", SVGDiagnosticAction::Rejected, layer);
+    return RasterizeResult::Failed;
   }
   auto pixelScale = _rasterScale;
   double pixelWidth = std::ceil(static_cast<double>(bounds.width()) * pixelScale);
   double pixelHeight = std::ceil(static_cast<double>(bounds.height()) * pixelScale);
-  if (pixelWidth * pixelHeight > static_cast<double>(_budget.maxRasterPixels) ||
-      pixelWidth > static_cast<double>(_budget.maxRasterEdge) ||
-      pixelHeight > static_cast<double>(_budget.maxRasterEdge)) {
-    addWarning("rasterize skipped: layer '" +
+  if (!std::isfinite(pixelWidth) || !std::isfinite(pixelHeight) || pixelWidth < 1 ||
+      pixelHeight < 1) {
+    addWarning("rasterize failed: layer '" +
                    (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
-                   "' exceeds the raster pixel budget; falling back to vector emission.",
-               "budget-exceeded");
-    return false;
+                   "' has non-finite raster dimensions.",
+               "bake-unavailable", SVGDiagnosticAction::Rejected, layer);
+    return RasterizeResult::Failed;
+  }
+  auto width = static_cast<int>(pixelWidth);
+  auto height = static_cast<int>(pixelHeight);
+  ImageResourceLimits limits = {};
+  limits.maxPixels = _context->budget != nullptr
+                         ? _context->budget->remaining(SVGBudgetKind::RasterPixels)
+                         : _budget.maxRasterPixels;
+  limits.maxEncodedBytes = _context->budget != nullptr
+                               ? _context->budget->remaining(SVGBudgetKind::EncodedBytes)
+                               : _budget.maxEncodedBytes;
+  limits.maxPixelBytes = limits.maxPixels > std::numeric_limits<size_t>::max() / 4
+                             ? std::numeric_limits<size_t>::max()
+                             : limits.maxPixels * 4;
+  if (static_cast<size_t>(width) > _budget.maxRasterEdge ||
+      static_cast<size_t>(height) > _budget.maxRasterEdge ||
+      !CheckImageResourceBudget(width, height, limits, true)) {
+    addWarning("rasterize failed: layer '" +
+                   (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
+                   "' exceeds the shared raster budget.",
+               "budget-exceeded", SVGDiagnosticAction::Rejected, layer);
+    if (_context->budget != nullptr) {
+      _context->budget->reject("budget exceeded: maxRasterPixels", currentScopePath(), layer);
+    }
+    return RasterizeResult::Failed;
+  }
+  size_t encodedBound = 0;
+  if (!GetImagePNGEncodingBound(width, height, &encodedBound)) {
+    addWarning("rasterize failed: layer '" +
+                   (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
+                   "' has an unrepresentable PNG encoding bound.",
+               "bake-unavailable", SVGDiagnosticAction::Rejected, layer);
+    return RasterizeResult::Failed;
+  }
+  if (_context->budget != nullptr &&
+      (!_context->budget->consume(SVGBudgetKind::RasterPixels,
+                                  static_cast<size_t>(width) * static_cast<size_t>(height)) ||
+       !_context->budget->consume(SVGBudgetKind::EncodedBytes, encodedBound))) {
+    addWarning("rasterize failed: layer '" +
+                   (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
+                   "' exceeds the shared raster budget.",
+               "budget-exceeded", SVGDiagnosticAction::Rejected, layer);
+    return RasterizeResult::Failed;
   }
   auto pngData = RenderMaskedLayer(&_gpu, buildResult.root, tgfxLayer, coordinateSpace, pixelScale);
   if (!pngData || pngData->size() == 0) {
     addWarning("rasterize failed: PNG bake for layer '" +
-               (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
-               "' produced no pixel data; falling back to vector emission.");
-    return false;
-  }
-  if (_context->budget != nullptr &&
-      !_context->budget->consume(SVGBudgetKind::EncodedBytes, pngData->size())) {
-    addWarning("rasterize skipped: PNG bake for layer '" +
                    (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
-                   "' exceeds the encoded byte budget; falling back to vector emission.",
-               "budget-exceeded");
-    return false;
+                   "' produced no pixel data.",
+               "bake-failed", SVGDiagnosticAction::Rejected, layer);
+    return RasterizeResult::Failed;
+  }
+  if (_context->budget != nullptr && encodedBound > pngData->size()) {
+    _context->budget->release(SVGBudgetKind::EncodedBytes, encodedBound - pngData->size());
   }
   std::string href = "data:image/png;base64," + Base64Encode(pngData->bytes(), pngData->size());
   out.openElement("image");
@@ -5630,7 +5678,7 @@ bool SVGWriter::rasterizeLayerAsImage(SVGBuilder& out, const Layer* layer) {
   out.addRequiredAttribute("width", bounds.width());
   out.addRequiredAttribute("height", bounds.height());
   out.closeElementSelfClosing();
-  return true;
+  return RasterizeResult::Baked;
 }
 
 bool SVGWriter::writeDocumentBackdropBake(SVGBuilder& out, float scale) {
@@ -5650,10 +5698,45 @@ bool SVGWriter::writeDocumentBackdropBake(SVGBuilder& out, float scale) {
   }
   double pixelWidth = std::ceil(static_cast<double>(bounds.width()) * scale);
   double pixelHeight = std::ceil(static_cast<double>(bounds.height()) * scale);
-  if (pixelWidth * pixelHeight > static_cast<double>(_budget.maxRasterPixels) ||
-      pixelWidth > static_cast<double>(_budget.maxRasterEdge) ||
-      pixelHeight > static_cast<double>(_budget.maxRasterEdge)) {
-    addWarning("backdrop bake skipped: the scene exceeds the raster budget.", "budget-exceeded",
+  if (!std::isfinite(pixelWidth) || !std::isfinite(pixelHeight) || pixelWidth < 1 ||
+      pixelHeight < 1) {
+    addWarning("backdrop bake failed: the scene has non-finite raster dimensions.",
+               "budget-exceeded", SVGDiagnosticAction::Rejected);
+    _rejected = true;
+    return false;
+  }
+  auto width = static_cast<int>(pixelWidth);
+  auto height = static_cast<int>(pixelHeight);
+  ImageResourceLimits limits = {};
+  limits.maxPixels = _context->budget != nullptr
+                         ? _context->budget->remaining(SVGBudgetKind::RasterPixels)
+                         : _budget.maxRasterPixels;
+  limits.maxEncodedBytes = _context->budget != nullptr
+                               ? _context->budget->remaining(SVGBudgetKind::EncodedBytes)
+                               : _budget.maxEncodedBytes;
+  limits.maxPixelBytes = limits.maxPixels > std::numeric_limits<size_t>::max() / 4
+                             ? std::numeric_limits<size_t>::max()
+                             : limits.maxPixels * 4;
+  if (static_cast<size_t>(width) > _budget.maxRasterEdge ||
+      static_cast<size_t>(height) > _budget.maxRasterEdge ||
+      !CheckImageResourceBudget(width, height, limits, true)) {
+    addWarning("backdrop bake failed: the scene exceeds the raster budget.", "budget-exceeded",
+               SVGDiagnosticAction::Rejected);
+    _rejected = true;
+    return false;
+  }
+  size_t encodedBound = 0;
+  if (!GetImagePNGEncodingBound(width, height, &encodedBound)) {
+    addWarning("backdrop bake failed: the scene has an unrepresentable PNG encoding bound.",
+               "budget-exceeded", SVGDiagnosticAction::Rejected);
+    _rejected = true;
+    return false;
+  }
+  if (_context->budget != nullptr &&
+      (!_context->budget->consume(SVGBudgetKind::RasterPixels,
+                                  static_cast<size_t>(width) * static_cast<size_t>(height)) ||
+       !_context->budget->consume(SVGBudgetKind::EncodedBytes, encodedBound))) {
+    addWarning("backdrop bake failed: the shared raster budget was exhausted.", "budget-exceeded",
                SVGDiagnosticAction::Rejected);
     _rejected = true;
     return false;
@@ -5665,12 +5748,8 @@ bool SVGWriter::writeDocumentBackdropBake(SVGBuilder& out, float scale) {
     _rejected = true;
     return false;
   }
-  if (_context->budget != nullptr &&
-      !_context->budget->consume(SVGBudgetKind::EncodedBytes, pngData->size())) {
-    addWarning("backdrop bake skipped: the encoded byte budget was exhausted.", "budget-exceeded",
-               SVGDiagnosticAction::Rejected);
-    _rejected = true;
-    return false;
+  if (_context->budget != nullptr && encodedBound > pngData->size()) {
+    _context->budget->release(SVGBudgetKind::EncodedBytes, encodedBound - pngData->size());
   }
   out.openElement("image");
   out.addAttribute("href",
@@ -9289,9 +9368,11 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
       return;
     }
     if (_bakeUnsupported) {
-      if (!rasterizeLayerAsImage(out, layer)) {
+      auto result = rasterizeLayerAsImage(out, layer);
+      if (result == RasterizeResult::Failed) {
         addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
-                       "' failed the excludeChildEffects bake.",
+                       "' failed the excludeChildEffects bake and PreserveAppearance cannot "
+                       "fall back to vector output.",
                    "style-exclude-child-effects", SVGDiagnosticAction::Rejected);
         _rejected = true;
         return;
@@ -9328,9 +9409,16 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
                      "best-effort vector with those features dropped or downgraded.",
                  "unsupported-feature", SVGDiagnosticAction::Approximated);
     } else if (_bakeUnsupported) {
-      if (rasterizeLayerAsImage(out, layer)) {
+      auto result = rasterizeLayerAsImage(out, layer);
+      if (result == RasterizeResult::Baked || result == RasterizeResult::ValidEmpty) {
         return;
       }
+      addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
+                     "' uses SVG-unsupported features and its required bake failed; "
+                     "PreserveAppearance cannot emit a lossy vector fallback.",
+                 "unsupported-feature", SVGDiagnosticAction::Rejected, layer);
+      _rejected = true;
+      return;
     } else {
       addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
                      "' uses SVG-unsupported features (TextPath / TextModifier / diamond "
@@ -9350,8 +9438,7 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
   // per-child distribution so overlapping children keep compositing exactly as before. A layer that
   // needs an offscreen composite (filter, style, blend, pixel mask) must also fold alpha onto the
   // group: distributing it per child would apply the effect before the group alpha instead of after.
-  bool alphaAnimated =
-      _animWriter.plan() != nullptr && _animWriter.plan()->HasAlphaAnimation(layer);
+  bool alphaAnimated = _animWriter.HasAlphaAnimation(layer);
   bool useGroupAlpha = alphaAnimated || layer->groupOpacity || needsLayerIsolation(layer);
   float perChildAlpha = (!useGroupAlpha && layer->alpha < 1.0f) ? layer->alpha : 1.0f;
 
@@ -9404,8 +9491,7 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
     _animWriter.WriteLayerOuterAnimates(out, layer);
   }
 
-  bool transformAnimated =
-      _animWriter.plan() != nullptr && _animWriter.plan()->HasTransformAnimation(layer);
+  bool transformAnimated = _animWriter.HasTransformAnimation(layer);
 
   // Inner <g> carrying the layer's own transform + scrollRect clip. Only
   // emitted when the outer <g> took the mask attribute; otherwise everything
@@ -9603,13 +9689,13 @@ void SVGWriter::writeLayerOuterAttributes(SVGBuilder& out, const Layer* layer) {
 
   if (layer->alpha < 1.0f && (layer->groupOpacity || needsLayerIsolation(layer))) {
     out.addAttribute("opacity", FloatToString(layer->alpha));
-  } else if (_animWriter.plan() != nullptr && _animWriter.plan()->HasAlphaAnimation(layer)) {
+  } else if (_animWriter.HasAlphaAnimation(layer)) {
     // Animated alpha always takes the group form, so the static value becomes the SMIL baseline.
     out.addAttribute("opacity", FloatToString(layer->alpha));
   }
 
   if (!layer->visible && _animWriter.plan() != nullptr &&
-      _animWriter.plan()->HasVisibilityAnimation(layer)) {
+      _animWriter.HasVisibilityAnimation(layer)) {
     // Only reachable when writeLayer kept the layer because it drives a visibility animation.
     out.addAttribute("visibility", "hidden");
   }
@@ -9655,8 +9741,7 @@ void SVGWriter::writeLayerOuterAttributes(SVGBuilder& out, const Layer* layer) {
 void SVGWriter::writeLayerInnerAttributes(SVGBuilder& out, const Layer* layer) {
   // An animated transform is emitted as additive <animateTransform> children, so the static
   // attribute becomes the frame-0 baseline that applies before the timeline starts.
-  bool transformAnimated =
-      _animWriter.plan() != nullptr && _animWriter.plan()->HasTransformAnimation(layer);
+  bool transformAnimated = _animWriter.HasTransformAnimation(layer);
   std::string transform = transformAnimated
                               ? MatrixToSVGTransform(_animWriter.LayerTransformBaseMatrix(layer))
                               : BuildLayerTransform(layer);

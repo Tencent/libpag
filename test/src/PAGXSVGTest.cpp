@@ -5174,12 +5174,14 @@ PAGX_TEST(PAGXSVGTest, SVGExport_CompositionInstancesKeepIndependentTiming) {
   }
   EXPECT_EQ(widthTracks, 3u);
   EXPECT_NE(svg.find("begin=\"0.5s\""), std::string::npos);
+  // A paused driver still applies its t=0 pose, so its tracks start at 0s and simply never advance
+  // instead of being gated behind an indefinite begin.
   size_t pausedTracks = 0;
   pos = std::string::npos;
   while ((pos = svg.find("begin=\"indefinite\"", pos + 1)) != std::string::npos) {
     ++pausedTracks;
   }
-  EXPECT_EQ(pausedTracks, 4u);
+  EXPECT_EQ(pausedTracks, 0u);
 }
 
 // F10: animations inside a mask layer reach the actual <mask>/<clipPath> host, and a Strict
@@ -9983,7 +9985,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_RasterPixelBudgetSkipsBake) {
   std::vector<pagx::SVGDiagnostic> diagnostics;
   options.diagnostics = &diagnostics;
   auto svg = pagx::SVGExporter::ToSVG(*doc, options);
-  EXPECT_EQ(svg.find("data:image/png;base64,"), std::string::npos);
+  // PreserveAppearance must not fall back to vector output when the required bake cannot run.
+  EXPECT_TRUE(svg.empty());
   bool found = false;
   for (const auto& diagnostic : diagnostics) {
     found = found || diagnostic.reasonCode == "budget-exceeded";

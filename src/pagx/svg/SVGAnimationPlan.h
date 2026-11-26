@@ -128,10 +128,11 @@ class SVGAnimationPlan {
    */
   float MaxRepeaterCopies(const std::string& instancePath, const Repeater* repeater) const;
 
-  bool HasVisibilityAnimation(const Node* node) const;
-  bool HasTransformAnimation(const Node* node) const;
-  bool HasAlphaAnimation(const Node* node) const;
-  bool HasPainterAnimation(const Node* fill, const Node* stroke) const;
+  bool HasVisibilityAnimation(const std::string& instancePath, const Node* node) const;
+  bool HasTransformAnimation(const std::string& instancePath, const Node* node) const;
+  bool HasAlphaAnimation(const std::string& instancePath, const Node* node) const;
+  bool HasPainterAnimation(const std::string& instancePath, const Node* fill,
+                           const Node* stroke) const;
 
   /** Reports whether channelName contributes to the node type's affine transform. */
   static bool IsTransformChannel(NodeType nodeType, const std::string& channelName);

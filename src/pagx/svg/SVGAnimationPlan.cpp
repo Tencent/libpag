@@ -18,14 +18,22 @@
 
 #include "pagx/svg/SVGAnimationPlan.h"
 #include <cmath>
+#include <unordered_set>
 #include "pagx/PAGXChannelTable.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/nodes/Animation.h"
 #include "pagx/nodes/AnimationObject.h"
 #include "pagx/nodes/AnimationTimeline.h"
+#include "pagx/nodes/ColorStop.h"
 #include "pagx/nodes/Fill.h"
+#include "pagx/nodes/Gradient.h"
+#include "pagx/nodes/Group.h"
+#include "pagx/nodes/Image.h"
+#include "pagx/nodes/ImagePattern.h"
 #include "pagx/nodes/Repeater.h"
 #include "pagx/nodes/Stroke.h"
+#include "pagx/nodes/TextBox.h"
+#include "pagx/nodes/TextModifier.h"
 #include "pagx/runtime/AnimationEvaluator.h"
 #include "pagx/runtime/Matrix3DDecompose.h"
 #include "pagx/svg/SVGCoverageLedger.h"
@@ -42,6 +50,126 @@ void AddWarning(std::vector<std::string>* warnings, const SVGAnimationDriver& dr
   if (warnings != nullptr) {
     warnings->push_back(driver.instancePath + ": " + message);
   }
+}
+
+static bool IsMountedElement(const Element* element, const Node* target,
+                             std::unordered_set<const Node*>* visited, size_t depth);
+
+// Returns true when the node belongs to the actual mounted tree of one actor scope, so an absent
+// runtime binding is a real loss instead of a definition this instance never mounts.
+static bool IsMountedLayer(const Layer* layer, const Node* target,
+                           std::unordered_set<const Node*>* visited, size_t depth) {
+  if (layer == nullptr || depth > 64 || !visited->insert(layer).second) {
+    return false;
+  }
+  if (target == layer) {
+    return true;
+  }
+  for (const auto* style : layer->styles) {
+    if (style == target) {
+      return true;
+    }
+  }
+  for (const auto* filter : layer->filters) {
+    if (filter == target) {
+      return true;
+    }
+  }
+  for (const auto* element : layer->contents) {
+    if (IsMountedElement(element, target, visited, depth)) {
+      return true;
+    }
+  }
+  for (const auto* child : layer->children) {
+    if (IsMountedLayer(child, target, visited, depth + 1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool IsMountedElement(const Element* element, const Node* target,
+                             std::unordered_set<const Node*>* visited, size_t depth) {
+  if (element == nullptr || target == nullptr || depth > 64) {
+    return false;
+  }
+  if (element == target) {
+    return true;
+  }
+  switch (element->nodeType()) {
+    case NodeType::Group:
+    case NodeType::TextBox: {
+      for (const auto* child : static_cast<const Group*>(element)->elements) {
+        if (IsMountedElement(child, target, visited, depth + 1)) {
+          return true;
+        }
+      }
+      break;
+    }
+    case NodeType::Fill:
+    case NodeType::Stroke: {
+      const auto& color = element->nodeType() == NodeType::Fill
+                              ? static_cast<const Fill*>(element)->color
+                              : static_cast<const Stroke*>(element)->color;
+      if (color == target) {
+        return true;
+      }
+      if (color == nullptr) {
+        break;
+      }
+      switch (color->nodeType()) {
+        case NodeType::LinearGradient:
+        case NodeType::RadialGradient:
+        case NodeType::ConicGradient:
+        case NodeType::DiamondGradient: {
+          for (const auto* stop : static_cast<const Gradient*>(color)->colorStops) {
+            if (stop == target) {
+              return true;
+            }
+          }
+          break;
+        }
+        case NodeType::ImagePattern: {
+          if (static_cast<const Node*>(static_cast<const ImagePattern*>(color)->image) == target) {
+            return true;
+          }
+          break;
+        }
+        default:
+          break;
+      }
+      break;
+    }
+    case NodeType::TextModifier: {
+      for (const auto* selector : static_cast<const TextModifier*>(element)->selectors) {
+        if (selector == target) {
+          return true;
+        }
+      }
+      break;
+    }
+    default:
+      break;
+  }
+  return false;
+}
+
+static bool IsMountedInScope(const Node* target, const LayerBuildResult* actors) {
+  if (target == nullptr || actors == nullptr) {
+    return false;
+  }
+  if (target->nodeType() == NodeType::Layer) {
+    auto* layer = static_cast<const Layer*>(target);
+    return actors->layerMap.find(layer) != actors->layerMap.end() ||
+           actors->layerCopies.find(layer) != actors->layerCopies.end();
+  }
+  std::unordered_set<const Node*> visited = {};
+  for (const auto& entry : actors->layerMap) {
+    if (IsMountedLayer(entry.first, target, &visited, 0)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 void AddPlanDiagnostic(std::vector<SVGDiagnostic>* diagnostics, const SVGAnimationDriver& driver,
@@ -271,6 +399,22 @@ std::unique_ptr<SVGAnimationPlan> SVGAnimationPlan::Build(
                         strict ? SVGDiagnosticAction::Rejected : SVGDiagnosticAction::Frozen);
       continue;
     }
+    // The whole clock, including the frame rate and the offset fold, is validated once at the
+    // dependency boundary so no output representation can reach a later timing failure.
+    int64_t resolvedDurationUs = 0;
+    int64_t resolvedOffsetUs = 0;
+    if (!SVGTrackCompiler::Clock(animation, driver.timeline)
+             .resolve(&resolvedDurationUs, &resolvedOffsetUs)) {
+      plan->_skippedAnimations++;
+      plan->_rejected = plan->_rejected || strict;
+      auto message = "animation '" + animation->id +
+                     "' has a frame rate or evaluation offset that cannot form a valid clock.";
+      AddWarning(warnings, driver, message);
+      AddPlanDiagnostic(diagnostics, driver, strict ? "animation-rejected" : "animation-frozen",
+                        "animation", message,
+                        strict ? SVGDiagnosticAction::Rejected : SVGDiagnosticAction::Frozen);
+      continue;
+    }
     for (const auto* object : animation->objects) {
       if (object == nullptr) {
         continue;
@@ -297,6 +441,15 @@ std::unique_ptr<SVGAnimationPlan> SVGAnimationPlan::Build(
         AddPlanDiagnostic(diagnostics, driver, strict ? "animation-rejected" : "animation-frozen",
                           object->target, message,
                           strict ? SVGDiagnosticAction::Rejected : SVGDiagnosticAction::Frozen);
+      } else if (!driver.runtimeBinding->contains(target) &&
+                 IsMountedInScope(target, driver.actors)) {
+        plan->_rejected = plan->_rejected || strict;
+        auto message = "animation '" + animation->id + "' target '" + object->target +
+                       "' is mounted in this scope but has no runtime binding.";
+        AddWarning(warnings, driver, message);
+        AddPlanDiagnostic(
+            diagnostics, driver, strict ? "animation-rejected" : "animation-frozen", object->target,
+            message, strict ? SVGDiagnosticAction::Rejected : SVGDiagnosticAction::Frozen, target);
       }
     }
     auto targets = ResolveAnimationTargets(animation, driver.runtimeBinding, driver.contextDoc);
@@ -403,6 +556,39 @@ const SVGAnimationPlan::NodeBindings& SVGAnimationPlan::AllBindings() const {
   return iter == _instanceBindings.end() ? Empty : iter->second;
 }
 
+namespace {
+
+// Returns a rigorous upper bound for a scalar track, including Bezier easing outside [0, 1].
+// The eased progress of one segment is the y component of a cubic Bezier whose control points are
+// (0, 0), (x1, y1), (x2, y2) and (1, 1), so it stays inside the convex hull of those four values.
+static bool ScalarTrackUpperBound(const Channel* channel, double staticValue, double* bound) {
+  double maximum = staticValue;
+  auto* typed = channel == nullptr ? nullptr : static_cast<const TypedChannel<float>*>(channel);
+  if (typed == nullptr || typed->keyframes.empty()) {
+    *bound = maximum;
+    return std::isfinite(maximum);
+  }
+  for (const auto& keyframe : typed->keyframes) {
+    maximum = std::max(maximum, static_cast<double>(keyframe.value));
+  }
+  for (size_t index = 0; index + 1 < typed->keyframes.size(); index++) {
+    const auto& left = typed->keyframes[index];
+    const auto& right = typed->keyframes[index + 1];
+    double low = std::min(static_cast<double>(left.value), static_cast<double>(right.value));
+    double high = std::max(static_cast<double>(left.value), static_cast<double>(right.value));
+    double easedHigh = 1.0;
+    if (left.interpolation == KeyframeInterpolationType::Bezier) {
+      easedHigh = std::max(
+          {1.0, static_cast<double>(left.bezierOut.y), static_cast<double>(left.bezierIn.y)});
+    }
+    maximum = std::max(maximum, low + (high - low) * easedHigh);
+  }
+  *bound = maximum;
+  return std::isfinite(maximum);
+}
+
+}  // namespace
+
 float SVGAnimationPlan::MaxRepeaterCopies(const std::string& instancePath,
                                           const Repeater* repeater) const {
   if (repeater == nullptr) {
@@ -413,18 +599,11 @@ float SVGAnimationPlan::MaxRepeaterCopies(const std::string& instancePath,
   if (binding == nullptr || binding->channel == nullptr || binding->animation == nullptr) {
     return repeater->copies;
   }
-  auto duration = static_cast<double>(binding->animation->duration);
-  std::vector<double> frames = {};
-  if (!SVGTrackCompiler::CollectFrames(binding->channel, duration, &frames)) {
-    return repeater->copies;
-  }
   double maximum = repeater->copies;
-  for (auto frame : frames) {
-    auto value = SVGTrackCompiler::Evaluate(binding->channel, frame);
-    if (const auto* number = std::get_if<float>(&value)) {
-      maximum = std::max(maximum, static_cast<double>(*number));
-    }
+  if (!ScalarTrackUpperBound(binding->channel, repeater->copies, &maximum)) {
+    return -1.0f;
   }
+  maximum = std::max(maximum, static_cast<double>(repeater->copies));
   if (!std::isfinite(maximum) || maximum < 0.0) {
     return -1.0f;
   }
@@ -463,12 +642,14 @@ const SVGAnimationBinding* SVGAnimationPlan::Find(const std::string& instancePat
   return result;
 }
 
-bool SVGAnimationPlan::HasVisibilityAnimation(const Node* node) const {
-  return Find(node, "visible") != nullptr;
+bool SVGAnimationPlan::HasVisibilityAnimation(const std::string& instancePath,
+                                              const Node* node) const {
+  return Find(instancePath, node, "visible") != nullptr;
 }
 
-bool SVGAnimationPlan::HasTransformAnimation(const Node* node) const {
-  auto* list = BindingsFor(node);
+bool SVGAnimationPlan::HasTransformAnimation(const std::string& instancePath,
+                                             const Node* node) const {
+  auto* list = BindingsFor(instancePath, node);
   if (list != nullptr) {
     for (const auto& binding : *list) {
       if (IsTransformChannel(node->nodeType(), binding.channel->name)) {
@@ -479,19 +660,22 @@ bool SVGAnimationPlan::HasTransformAnimation(const Node* node) const {
   return false;
 }
 
-bool SVGAnimationPlan::HasAlphaAnimation(const Node* node) const {
-  return Find(node, "alpha") != nullptr;
+bool SVGAnimationPlan::HasAlphaAnimation(const std::string& instancePath, const Node* node) const {
+  return Find(instancePath, node, "alpha") != nullptr;
 }
 
-bool SVGAnimationPlan::HasPainterAnimation(const Node* fill, const Node* stroke) const {
-  if (fill != nullptr && (BindingsFor(fill) != nullptr ||
-                          (fill->nodeType() == NodeType::Fill &&
-                           BindingsFor(static_cast<const Fill*>(fill)->color) != nullptr))) {
+bool SVGAnimationPlan::HasPainterAnimation(const std::string& instancePath, const Node* fill,
+                                           const Node* stroke) const {
+  if (fill != nullptr &&
+      (BindingsFor(instancePath, fill) != nullptr ||
+       (fill->nodeType() == NodeType::Fill &&
+        BindingsFor(instancePath, static_cast<const Fill*>(fill)->color) != nullptr))) {
     return true;
   }
-  return stroke != nullptr && (BindingsFor(stroke) != nullptr ||
-                               (stroke->nodeType() == NodeType::Stroke &&
-                                BindingsFor(static_cast<const Stroke*>(stroke)->color) != nullptr));
+  return stroke != nullptr &&
+         (BindingsFor(instancePath, stroke) != nullptr ||
+          (stroke->nodeType() == NodeType::Stroke &&
+           BindingsFor(instancePath, static_cast<const Stroke*>(stroke)->color) != nullptr));
 }
 
 }  // namespace pagx
