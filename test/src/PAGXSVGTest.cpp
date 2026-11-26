@@ -9559,13 +9559,29 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextModeSelectsGlyphSource) {
   EXPECT_NE(fidelitySvg.find("@font-face"), std::string::npos);
   EXPECT_NE(fidelitySvg.find("<text"), std::string::npos);
 
-  auto nativeDoc = makeDoc();
+  // Native keeps the readable string only for a face the viewer can resolve itself.
+  auto nativeDoc = pagx::PAGXDocument::Make(100, 100);
+  auto* nativeText = nativeDoc->makeNode<pagx::Text>("text");
+  nativeText->text = "A";
+  nativeText->position = {20, 40};
+  nativeText->fontFamily = "Arial";
+  nativeText->fontSize = 20;
+  auto* nativeLayer = nativeDoc->makeNode<pagx::Layer>("layer");
+  nativeLayer->contents = {nativeText, MakeSolidFillSVG(nativeDoc.get(), 1, 0, 0)};
+  nativeDoc->layers.push_back(nativeLayer);
   pagx::SVGExportOptions native = {};
   native.textMode = pagx::SVGTextExportMode::Native;
   auto nativeSvg = pagx::SVGExporter::ToSVG(*nativeDoc, native);
   EXPECT_EQ(nativeSvg.find("@font-face"), std::string::npos);
   EXPECT_NE(nativeSvg.find("<text"), std::string::npos);
   EXPECT_NE(nativeSvg.find(">A<"), std::string::npos);
+
+  // An embedded face cannot be resolved by the viewer, so Native must keep the shaped glyphs
+  // instead of emitting a readable string that would be reshaped with another typeface.
+  auto embeddedDoc = makeDoc();
+  auto embeddedSvg = pagx::SVGExporter::ToSVG(*embeddedDoc, native);
+  ASSERT_FALSE(embeddedSvg.empty()) << embeddedSvg;
+  EXPECT_EQ(embeddedSvg.find(">A<"), std::string::npos);
 }
 
 // S3/S5: exporting after a constraint edit must re-run layout instead of serializing stale

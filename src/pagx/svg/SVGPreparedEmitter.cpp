@@ -1787,6 +1787,25 @@ bool SVGPreparedEmitter::canEmitNativeText(const tgfx::VectorDrawOp& op, size_t 
       std::isfinite(options.animation.maxPositionError) && options.animation.maxPositionError > 0
           ? options.animation.maxPositionError
           : 0.25f;
+  // An embedded or externally supplied face is not installed in the viewer, so a readable string
+  // would be reshaped with a different typeface. Such content must use the Fidelity glyph output.
+  auto typeface = run.font.getTypeface();
+  if (typeface != nullptr && frame != nullptr) {
+    for (const auto& instance : frame->instances) {
+      if (instance == nullptr || instance->instancePath != instancePath) {
+        continue;
+      }
+      auto font = instance->actors.authorFonts.find(typeface.get());
+      if (font == instance->actors.authorFonts.end()) {
+        continue;
+      }
+      const auto* resource = font->second;
+      if (resource != nullptr && (!resource->glyphs.empty() || !resource->file.empty())) {
+        return false;
+      }
+      break;
+    }
+  }
   auto origin = GlyphMatrix(run, 0);
   if (origin.getScaleX() != 1 || origin.getScaleY() != 1 || origin.getSkewX() != 0 ||
       origin.getSkewY() != 0) {
