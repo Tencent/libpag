@@ -10748,6 +10748,31 @@ PAGX_TEST(PAGXSVGTest, SVGExport_ChainedShadowConsumesPreviousOutput) {
   EXPECT_NE(secondBlur, std::string::npos) << svg;
 }
 
+// C09: a style is staged below / above the un-filtered content, so an ordered filter must consume
+// the merged style output instead of restarting from SourceGraphic.
+PAGX_TEST(PAGXSVGTest, SVGExport_FilterConsumesStyledStage) {
+  auto doc = MakeRectDocument();
+  auto* style = doc->makeNode<pagx::DropShadowStyle>("shadow");
+  style->offsetX = 6;
+  style->offsetY = 6;
+  style->blurX = 4;
+  style->blurY = 4;
+  style->color = {0, 0, 0, 0.5f};
+  doc->layers[0]->styles.push_back(style);
+  auto* blur = doc->makeNode<pagx::BlurFilter>("blur");
+  blur->blurX = 3;
+  blur->blurY = 3;
+  doc->layers[0]->filters.push_back(blur);
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty()) << svg;
+  auto merged = svg.find("result=\"styled\"");
+  auto blurPrimitive = svg.find("<feGaussianBlur in=\"styled\"");
+  ASSERT_NE(merged, std::string::npos) << svg;
+  ASSERT_NE(blurPrimitive, std::string::npos) << svg;
+  EXPECT_LT(merged, blurPrimitive) << svg;
+}
+
 // R08: VectorOnly forbids adding a newly rendered effect bitmap, so a Mirror pattern is rejected
 // instead of silently baking one.
 PAGX_TEST(PAGXSVGTest, SVGExport_VectorOnlyRejectsPatternBake) {

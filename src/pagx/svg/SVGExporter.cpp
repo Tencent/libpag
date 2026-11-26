@@ -1277,7 +1277,10 @@ class SVGWriter {
                        std::string& currentSource);
   void writeStyleList(const std::vector<LayerStyle*>& styles, int& shadowIndex,
                       ShadowAggregate& agg);
-  void writeShadowMerge(const ShadowAggregate& agg, const std::string& currentSource);
+  // Merges the staged style results. When mergedSource is provided, the merge is named so a later
+  // filter stage can consume the complete styled output instead of SourceGraphic.
+  void writeShadowMerge(const ShadowAggregate& agg, const std::string& currentSource,
+                        std::string* mergedSource);
   std::string writeFilterAndStyleDefs(const std::vector<LayerFilter*>& filters,
                                       const std::vector<LayerStyle*>& styles, const Layer* owner,
                                       const SVGShadowOverrides* overrides = nullptr);
@@ -2655,7 +2658,8 @@ std::string SVGWriter::mergeShadowIntoChain(const std::string& shadowResult,
   return merged;
 }
 
-void SVGWriter::writeShadowMerge(const ShadowAggregate& agg, const std::string& currentSource) {
+void SVGWriter::writeShadowMerge(const ShadowAggregate& agg, const std::string& currentSource,
+                                 std::string* mergedSource) {
   bool hasShadows = !agg.dropShadowResults.empty() || !agg.innerShadowResults.empty();
   bool hasAbove = !agg.aboveResults.empty();
   if (!hasShadows && !hasAbove) {
@@ -2667,13 +2671,19 @@ void SVGWriter::writeShadowMerge(const ShadowAggregate& agg, const std::string& 
   }
   bool multipleShadows = (agg.dropShadowResults.size() + agg.innerShadowResults.size()) > 1;
   if (!agg.needSourceGraphic && !multipleShadows) {
-    // Single shadow with shadowOnly / no source overlay: the shadow primitive
-    // is the filter's implicit output. When upstream filters mutated the
-    // source (e.g. Blur before a shadowOnly InnerShadow) the mutated source
-    // is intentionally hidden — the authored shadowOnly semantics dominate.
+    // A single shadowOnly shadow is the staged output on its own, so a later filter stage must
+    // consume that result rather than the untouched source.
+    if (mergedSource != nullptr) {
+      *mergedSource = agg.dropShadowResults.empty() ? agg.innerShadowResults.front()
+                                                    : agg.dropShadowResults.front();
+    }
     return;
   }
   _defs->openElement("feMerge");
+  if (mergedSource != nullptr) {
+    *mergedSource = "styled";
+    _defs->addAttribute("result", *mergedSource);
+  }
   _defs->closeElementStart();
   for (const auto& result : agg.dropShadowResults) {
     _defs->openElement("feMergeNode");
@@ -2827,9 +2837,13 @@ std::string SVGWriter::writeFilterAndStyleDefs(const std::vector<LayerFilter*>& 
   ShadowAggregate agg;
   std::string currentSource = "SourceGraphic";
   _shadowOverrides = const_cast<SVGShadowOverrides*>(overrides);
-  writeFilterList(filters, shadowIndex, currentSource);
+  // Below / Above styles act on the un-filtered content, so they run first and expose their
+  // merged result; the authored filter list then consumes that complete staged output.
+  std::string mergedSource = currentSource;
   writeStyleList(styles, shadowIndex, agg);
-  writeShadowMerge(agg, currentSource);
+  writeShadowMerge(agg, currentSource, &mergedSource);
+  currentSource = mergedSource;
+  writeFilterList(filters, shadowIndex, currentSource);
   _shadowOverrides = nullptr;
 
   _defs->closeElement();  // </filter>
