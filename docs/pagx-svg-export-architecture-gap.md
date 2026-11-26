@@ -1,6 +1,8 @@
 # PAGX → SVG 架构收敛清单
 
-对照[目标架构](pagx-svg-export-architecture.md)与当前实现，只记录「目标已定义、实现未满足」的差距、关闭判据与迁移批次。功能层面的缺口仍以[开发方案](pagx-svg-export-development-plan.md)为准。
+本文保留早期对照[目标架构](pagx-svg-export-architecture.md)整理的差距、关闭判据与迁移批次。完整功能契约仍以[开发方案](pagx-svg-export-development-plan.md)为准。
+
+**当前修复入口：[实现问题与修复验收清单](pagx-svg-export-implementation-review.md)，审查基点为 `50c8a0a1b`，问题编号为 `SVG-01`—`SVG-27`。** 本文下列旧行号、计数、P2 实测叙述和“保持现状”判断只作为历史线索，不代表该基点已经验收。尤其不能据此认定 descriptor、预算或私有布局已完整闭合，也不能以编号引用率替代直接行为检测；具体修复以最新清单的源码证据和主方案条款为准。
 
 ## 判定口径
 
