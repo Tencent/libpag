@@ -52,7 +52,7 @@
 namespace pagx {
 
 static std::vector<float> BuildDashPattern(const Stroke* stroke);
-static std::string DisplayP3ColorString(const Color& color);
+static std::string DisplayP3ColorString(const tgfx::Color& color);
 
 SVGPreparedEmitter::SVGPreparedEmitter(XMLBuilder* defs, const SVGExportOptions& options,
                                        std::shared_ptr<SVGExportBudget> budget,
@@ -449,23 +449,14 @@ bool SVGPreparedEmitter::emitStops(const tgfx::VectorColorSnapshot& source) {
     defs->addRequiredAttribute("offset", position);
     defs->addRequiredAttribute("stop-color", ColorString(color));
     defs->addRequiredAttribute("stop-opacity", std::clamp(color.alpha, 0.0f, 1.0f));
-    auto* authored = authoredColorSource();
-    bool gradientSource =
-        authored != nullptr && (authored->nodeType() == NodeType::LinearGradient ||
-                                authored->nodeType() == NodeType::RadialGradient ||
-                                authored->nodeType() == NodeType::ConicGradient ||
-                                authored->nodeType() == NodeType::DiamondGradient);
-    if (gradientSource) {
-      const auto* gradient = static_cast<const Gradient*>(authored);
-      if (index < gradient->colorStops.size()) {
-        const auto& stopColor = gradient->colorStops[index]->color;
-        if (stopColor.colorSpace == ColorSpace::DisplayP3) {
-          std::string style = "stop-color:" + ColorString(color) +
-                              ";stop-color:" + DisplayP3ColorString(stopColor) + ";stop-opacity:" +
-                              FloatToString(std::clamp(color.alpha, 0.0f, 1.0f)) + ";";
-          defs->addAttribute("style", style);
-        }
-      }
+    bool displayP3 = index < source.colorSpaces.size()
+                         ? source.colorSpaces[index] == tgfx::VectorColorSpace::DisplayP3
+                         : source.colorSpace == tgfx::VectorColorSpace::DisplayP3;
+    if (displayP3) {
+      std::string style =
+          "stop-color:" + ColorString(color) + ";stop-color:" + DisplayP3ColorString(color) +
+          ";stop-opacity:" + FloatToString(std::clamp(color.alpha, 0.0f, 1.0f)) + ";";
+      defs->addAttribute("style", style);
     }
     defs->closeElementSelfClosing();
   }
@@ -570,22 +561,15 @@ bool SVGPreparedEmitter::preparePaint(const tgfx::VectorPaintSnapshot& snapshot,
     }
     value->value = ColorString(color);
     value->alpha *= std::clamp(color.alpha, 0.0f, 1.0f);
-    auto* authored = authoredColorSource();
-    if (authored != nullptr && authored->nodeType() == NodeType::SolidColor) {
-      const auto& authoredColor = static_cast<const SolidColor*>(authored)->color;
-      if (authoredColor.colorSpace == ColorSpace::DisplayP3) {
-        value->p3Value = DisplayP3ColorString(authoredColor);
-      }
+    if (source.colorSpace == tgfx::VectorColorSpace::DisplayP3) {
+      value->p3Value = DisplayP3ColorString(color);
     }
     return true;
   }
   if (source.kind == tgfx::VectorColorSnapshot::Kind::Conic ||
       source.kind == tgfx::VectorColorSnapshot::Kind::Diamond) {
-    auto* authored = authoredColorSource();
-    bool degrade = options.staticPolicy == SVGStaticExportPolicy::BestEffort &&
-                   authored != nullptr &&
-                   (authored->nodeType() == NodeType::ConicGradient ||
-                    authored->nodeType() == NodeType::DiamondGradient);
+    // The snapshot kind already identifies the source, so the policy is the only input left.
+    bool degrade = options.staticPolicy == SVGStaticExportPolicy::BestEffort;
     if (!degrade) {
       value->bake = true;
       return true;
@@ -1312,7 +1296,7 @@ static std::vector<float> BuildDashPattern(const Stroke* stroke) {
   return simplified;
 }
 
-static std::string DisplayP3ColorString(const Color& color) {
+static std::string DisplayP3ColorString(const tgfx::Color& color) {
   return "color(display-p3 " + FloatToString(color.red) + " " + FloatToString(color.green) + " " +
          FloatToString(color.blue) + ")";
 }
@@ -1331,19 +1315,6 @@ const Element* SVGPreparedEmitter::authoredElement(const void* tag) const {
     return nullptr;
   }
   return static_cast<const Element*>(tag);
-}
-
-const ColorSource* SVGPreparedEmitter::authoredColorSource() const {
-  if (currentPainter == nullptr) {
-    return nullptr;
-  }
-  if (currentPainter->nodeType() == NodeType::Fill) {
-    return static_cast<const Fill*>(currentPainter)->color;
-  }
-  if (currentPainter->nodeType() == NodeType::Stroke) {
-    return static_cast<const Stroke*>(currentPainter)->color;
-  }
-  return nullptr;
 }
 
 bool SVGPreparedEmitter::hasPainterAnimates(bool stroked) const {

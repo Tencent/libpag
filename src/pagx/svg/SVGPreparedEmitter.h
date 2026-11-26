@@ -318,7 +318,6 @@ class SVGPreparedEmitter {
   bool emitAlignmentShape(XMLBuilder& out, const Geometry& geometry, const char* fill);
   const Element* authoredElement(const void* tag) const;
   const Text* authoredText(const void* tag) const;
-  const ColorSource* authoredColorSource() const;
   /** True when the authored painter of this draw carries a paint channel track. */
   bool hasPainterAnimates(bool stroked) const;
   /** Writes the authored painter tracks that decorate the element just opened. */

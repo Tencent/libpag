@@ -2184,6 +2184,9 @@ class LayerBuilderContext {
         auto solid = static_cast<const SolidColor*>(node);
         auto tgfxSolid = tgfx::SolidColor::Make(ToTGFX(solid->color));
         if (tgfxSolid) {
+          tgfxSolid->setColorSpace(solid->color.colorSpace == ColorSpace::DisplayP3
+                                       ? tgfx::VectorColorSpace::DisplayP3
+                                       : tgfx::VectorColorSpace::SRGB);
           _result.binding.addResourceEndpoint(solid, _resourceOwner, tgfxSolid, tgfxSolid.get());
           _result.binding.setAccessor(solid, "color", WriteSolidColor, ReadSolidColor);
         }
@@ -2298,6 +2301,14 @@ class LayerBuilderContext {
       std::shared_ptr<tgfx::Gradient> gradient, const Gradient* node,
       const std::vector<ColorStop*>& colorStops) {
     if (gradient) {
+      std::vector<tgfx::VectorColorSpace> colorSpaces = {};
+      colorSpaces.reserve(colorStops.size());
+      for (const auto* stop : colorStops) {
+        colorSpaces.push_back(stop->color.colorSpace == ColorSpace::DisplayP3
+                                  ? tgfx::VectorColorSpace::DisplayP3
+                                  : tgfx::VectorColorSpace::SRGB);
+      }
+      gradient->setColorSpaces(std::move(colorSpaces));
       _result.binding.addResourceEndpoint(node, _resourceOwner, gradient, gradient.get());
       for (size_t index = 0; index < colorStops.size(); index++) {
         auto stopBinding = std::make_shared<RuntimeColorStop>();
