@@ -26,8 +26,30 @@
 
 namespace pagx {
 
+bool TextInsertionSlot::insert(const std::shared_ptr<tgfx::Text>& text) const {
+  if (text == nullptr) {
+    return false;
+  }
+  if (group != nullptr) {
+    auto elements = group->elements();
+    elements.insert(
+        elements.begin() + static_cast<std::ptrdiff_t>(std::min(index, elements.size())), text);
+    group->setElements(std::move(elements));
+    return true;
+  }
+  if (layer != nullptr) {
+    auto contents = layer->contents();
+    contents.insert(
+        contents.begin() + static_cast<std::ptrdiff_t>(std::min(index, contents.size())), text);
+    layer->setContents(std::move(contents));
+    return true;
+  }
+  return false;
+}
+
 void TextHolder::addEntry(Text* node, RuntimeTarget* target, const TextGlyphParams& glyph,
-                          const tgfx::Matrix& inverseMatrix, float paddingLeft, float paddingTop) {
+                          const tgfx::Matrix& inverseMatrix, float paddingLeft, float paddingTop,
+                          const TextInsertionSlot& insertion) {
   if (node == nullptr || target == nullptr) {
     return;
   }
@@ -38,6 +60,7 @@ void TextHolder::addEntry(Text* node, RuntimeTarget* target, const TextGlyphPara
   entry.inverseMatrix = inverseMatrix;
   entry.paddingLeft = paddingLeft;
   entry.paddingTop = paddingTop;
+  entry.insertion = insertion;
   entries.push_back(std::move(entry));
 }
 
@@ -57,6 +80,13 @@ const TextHolderEntry* TextHolder::findEntry(Text* node) const {
     }
   }
   return nullptr;
+}
+
+void TextHolder::setInsertionSlot(Text* node, const TextInsertionSlot& slot) {
+  auto* entry = findEntry(node);
+  if (entry != nullptr) {
+    entry->insertion = slot;
+  }
 }
 
 void TextHolder::apply(Text* node, const std::string& channel, const KeyValue& value, float mix) {
@@ -171,14 +201,34 @@ void TextHolder::flush(FontConfig* fontConfig) {
   // embedded fast path that would only report the original bounds.
   auto result = TextLayout::Layout(elements, params, &context, false);
   for (auto& entry : entries) {
-    auto text = entry.target->getObject<tgfx::Text>();
-    if (text == nullptr) {
-      continue;
-    }
     auto runs = result.extractLayoutRuns(entry.node);
     // Bake the container padding offset into the run positions the same way TextBox::updateLayout
     // does, so a reshaped TextBox child stays aligned with its box inset.
     ApplyPaddingToRuns(runs, entry.paddingLeft, entry.paddingTop);
+    auto text = entry.target->getObject<tgfx::Text>();
+    if (text == nullptr) {
+      // A Text that shaped to nothing at build time has no element yet. Introduce it once the
+      // reshape produces glyphs, keeping the authored position and draw order.
+      if (runs.empty()) {
+        continue;
+      }
+      auto createdBlob = GlyphRunRenderer::BuildTextBlobFromLayoutRuns(runs, entry.inverseMatrix);
+      if (createdBlob == nullptr) {
+        continue;
+      }
+      auto created = tgfx::Text::Make(createdBlob);
+      if (created == nullptr) {
+        continue;
+      }
+      auto createdPos = entry.node->renderPosition();
+      created->setPosition(tgfx::Point::Make(createdPos.x, createdPos.y));
+      if (!entry.insertion.insert(created)) {
+        continue;
+      }
+      created->setSourceTag(entry.node);
+      entry.target->setObject(created);
+      continue;
+    }
     if (runs.empty()) {
       // The new content legitimately has no glyphs (empty text or every glyph dropped). Clear the
       // blob instead of keeping the previous glyphs; the Text object and its position survive.

@@ -25,7 +25,9 @@
 #include "pagx/TextLayoutParams.h"
 #include "pagx/nodes/Channel.h"
 #include "tgfx/core/Matrix.h"
+#include "tgfx/layers/VectorLayer.h"
 #include "tgfx/layers/vectors/Text.h"
+#include "tgfx/layers/vectors/VectorGroup.h"
 
 namespace pagx {
 
@@ -34,6 +36,17 @@ class LayoutContext;
 class Node;
 struct RuntimeTarget;
 class Text;
+
+// Records where a Text element must be re-inserted when its initial shape had no glyphs, so a later
+// reshape can introduce the element at its authored position instead of painting it last.
+struct TextInsertionSlot {
+  tgfx::VectorGroup* group = nullptr;
+  tgfx::VectorLayer* layer = nullptr;
+  size_t index = 0;
+
+  // Inserts text at the recorded index; returns false when no container was recorded.
+  bool insert(const std::shared_ptr<tgfx::Text>& text) const;
+};
 
 // One Text node driven by a TextHolder: its runtime target (whose bound tgfx::Text is replaced on
 // reshape), the current glyph attributes (document values with ViewModel overrides applied in
@@ -45,6 +58,7 @@ struct TextHolderEntry {
   tgfx::Matrix inverseMatrix = {};
   float paddingLeft = 0.0f;
   float paddingTop = 0.0f;
+  TextInsertionSlot insertion = {};
 };
 
 // Owns the runtime text objects for one text layout source (a standalone Text, or a TextBox with
@@ -63,7 +77,11 @@ class TextHolder {
   // from the node's document fields; inverseMatrix / padding position its rebuilt TextBlob in the
   // node's local coordinate system (identity / zero for a standalone Text).
   void addEntry(Text* node, RuntimeTarget* target, const TextGlyphParams& glyph,
-                const tgfx::Matrix& inverseMatrix, float paddingLeft, float paddingTop);
+                const tgfx::Matrix& inverseMatrix, float paddingLeft, float paddingTop,
+                const TextInsertionSlot& insertion = {});
+
+  // Records where the element belongs when its initial shape produced no glyphs.
+  void setInsertionSlot(Text* node, const TextInsertionSlot& slot);
 
   // ViewModel/Animation -> target. Updates the entry's glyph attribute for the channel (continuous
   // fontSize/letterSpacing mix from the current value; discrete text/font/faux overwrite) and marks

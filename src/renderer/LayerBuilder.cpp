@@ -1261,11 +1261,16 @@ class LayerBuilderContext {
   // Builds the tgfx VectorElement list for a pagx Layer's contents, skipping elements that
   // convert to null. Shared by convertVectorLayer() (initial build) and rebuildVectorContents()
   // (progressive image refresh) so the two paths cannot drift.
-  std::vector<std::shared_ptr<tgfx::VectorElement>> buildVectorContents(const Layer* node) {
+  std::vector<std::shared_ptr<tgfx::VectorElement>> buildVectorContents(const Layer* node,
+                                                                        tgfx::VectorLayer* owner) {
     std::vector<std::shared_ptr<tgfx::VectorElement>> contents;
     contents.reserve(node->contents.size());
     for (const auto& element : node->contents) {
+      _currentGroup = nullptr;
+      _currentVectorLayer = owner;
+      _currentChildIndex = contents.size();
       auto tgfxElement = convertVectorElement(element);
+      _currentVectorLayer = nullptr;
       if (tgfxElement) {
         contents.push_back(tgfxElement);
       }
@@ -1281,7 +1286,7 @@ class LayerBuilderContext {
       return false;
     }
     auto* vectorLayer = static_cast<tgfx::VectorLayer*>(tgfxLayer);
-    vectorLayer->setContents(buildVectorContents(pagxLayer));
+    vectorLayer->setContents(buildVectorContents(pagxLayer, vectorLayer));
     return true;
   }
 
@@ -1414,7 +1419,7 @@ class LayerBuilderContext {
 
   std::shared_ptr<tgfx::Layer> convertVectorLayer(const Layer* node) {
     auto layer = tgfx::VectorLayer::Make();
-    layer->setContents(buildVectorContents(node));
+    layer->setContents(buildVectorContents(node, layer.get()));
     return layer;
   }
 
@@ -1920,7 +1925,7 @@ class LayerBuilderContext {
 
   static void WriteTextX(void* object, const KeyValue& value, float mix) {
     auto* v = std::get_if<float>(&value);
-    if (v == nullptr) {
+    if (v == nullptr || object == nullptr) {
       return;
     }
     auto* text = static_cast<tgfx::Text*>(object);
@@ -1931,7 +1936,7 @@ class LayerBuilderContext {
 
   static void WriteTextY(void* object, const KeyValue& value, float mix) {
     auto* v = std::get_if<float>(&value);
-    if (v == nullptr) {
+    if (v == nullptr || object == nullptr) {
       return;
     }
     auto* text = static_cast<tgfx::Text*>(object);
@@ -1954,6 +1959,19 @@ class LayerBuilderContext {
     prepareTextBlobCached(node, tgfx::Matrix::I());
     auto preparedIt = _preparedText.find(node);
     if (preparedIt == _preparedText.end() || preparedIt->second.textBlob == nullptr) {
+      // An empty initial shape still owns a runtime identity: the shaping channels must reach a
+      // holder so a later reshape can introduce the element, and x / y stay trackable.
+      auto* emptyTarget = static_cast<TextRuntimeTarget*>(
+          _result.binding.setTarget(node, std::unique_ptr<RuntimeTarget>(new TextRuntimeTarget())));
+      emptyTarget->node = node;
+      emptyTarget->setWriter("x", WriteTextX);
+      emptyTarget->setReader("x", ReadTextX);
+      emptyTarget->setWriter("y", WriteTextY);
+      emptyTarget->setReader("y", ReadTextY);
+      wireTextRuntime(node, emptyTarget);
+      if (emptyTarget->holder != nullptr) {
+        emptyTarget->holder->setInsertionSlot(node, currentInsertionSlot());
+      }
       return nullptr;
     }
     auto tgfxText = tgfx::Text::Make(preparedIt->second.textBlob, preparedIt->second.anchors);
@@ -2829,7 +2847,11 @@ class LayerBuilderContext {
         }
       }
 
+      _currentGroup = group.get();
+      _currentVectorLayer = nullptr;
+      _currentChildIndex = elements.size();
       auto tgfxElement = convertVectorElement(element);
+      _currentGroup = nullptr;
       if (tgfxElement) {
         elements.push_back(tgfxElement);
       }
@@ -3773,6 +3795,20 @@ class LayerBuilderContext {
   std::unordered_map<uint64_t, TextBlobCacheEntry> _textBlobCache = {};
   std::unordered_map<const Text*, PreparedTextState> _preparedText = {};
   GlyphRunRenderer::TypefaceCache _typefaceCache = {};
+
+  // Container and index of the element currently being converted, so a Text that shapes to nothing
+  // still knows where to insert itself when a later reshape produces glyphs.
+  tgfx::VectorGroup* _currentGroup = nullptr;
+  tgfx::VectorLayer* _currentVectorLayer = nullptr;
+  size_t _currentChildIndex = 0;
+
+  TextInsertionSlot currentInsertionSlot() const {
+    TextInsertionSlot slot = {};
+    slot.group = _currentGroup;
+    slot.layer = _currentVectorLayer;
+    slot.index = _currentChildIndex;
+    return slot;
+  }
 };
 
 // Runtime build variant. Adds the "live" runtime structure the static base omits:

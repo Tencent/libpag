@@ -5844,6 +5844,39 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimTextPositionEmitsTranslate) {
   EXPECT_NE(svg.find("</g>"), std::string::npos) << svg;
 }
 
+// A17: a Text that shapes to nothing at t=0 still owns a runtime identity, so a later frame that
+// produces glyphs is drawn instead of staying an empty element.
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimTextFromEmptyGainsGlyphs) {
+  auto doc = pagx::PAGXDocument::Make(300, 100);
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  auto* text = doc->makeNode<pagx::Text>("text");
+  text->text = "";
+  text->position = {30, 60};
+  text->fontFamily = "Arial";
+  text->fontSize = 24;
+  auto* fill = doc->makeNode<pagx::Fill>("fill");
+  auto* solid = doc->makeNode<pagx::SolidColor>("color");
+  solid->color = {0, 0, 0, 1};
+  fill->color = solid;
+  layer->contents = {text, fill};
+  doc->layers.push_back(layer);
+
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "text");
+  auto* channel = MakeChannel<std::string>(doc.get(), object, "text");
+  channel->keyframes.push_back({0, std::string(), pagx::KeyframeInterpolationType::Hold, {}, {}});
+  channel->keyframes.push_back(
+      {30, std::string("Hi"), pagx::KeyframeInterpolationType::Hold, {}, {}});
+  channel->keyframes.push_back(
+      {60, std::string("Hi"), pagx::KeyframeInterpolationType::Hold, {}, {}});
+  AttachTimeline(layer, "anim");
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty()) << svg;
+  // The non-empty variant must carry the shaped glyphs rather than an empty element.
+  EXPECT_NE(svg.find("<path"), std::string::npos) << svg;
+}
+
 // A14: an animated Rectangle re-resolves through the static TrimPath with an explicit geometry
 // override, so the d track follows the size change without touching the document's layout.
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimShapeGeometryWithModifierRebakesData) {
