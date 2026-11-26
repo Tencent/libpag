@@ -327,16 +327,37 @@ SVGChannelRepresentation RepresentationOf(const SVGChannelEntry& entry) {
   }
 }
 
+// Channels that need a finite-scene bake, listed explicitly so capability never depends on the
+// wording of a note. Adding a Planned row without classifying it here keeps it Unsupported.
+bool IsBakeOnlyChannel(NodeType type, const std::string& channel) {
+  switch (type) {
+    case NodeType::Layer:
+      return channel == "z" || channel == "rotation.x" || channel == "rotation.y" ||
+             channel == "scale.z" || channel == "perspective" || channel == "matrix3D" ||
+             channel == "anchor.z";
+    case NodeType::ConicGradient:
+    case NodeType::DiamondGradient:
+      return true;
+    case NodeType::BackgroundBlurStyle:
+      return channel == "blurX" || channel == "blurY";
+    case NodeType::GlassStyle:
+      return true;
+    case NodeType::NoiseStyle:
+    case NodeType::NoiseFilter:
+      return channel == "density" || channel == "opacity";
+    default:
+      return false;
+  }
+}
+
 SVGCapabilityClass CapabilityOf(const SVGChannelEntry& entry,
                                 SVGChannelRepresentation representation) {
   if (entry.status == SVGChannelStatus::NotExpressible) {
     return SVGCapabilityClass::Unsupported;
   }
   if (entry.status == SVGChannelStatus::Planned) {
-    std::string note = entry.note != nullptr ? entry.note : "";
-    return note.find("3D") != std::string::npos || note.find("bake") != std::string::npos
-               ? SVGCapabilityClass::Baked
-               : SVGCapabilityClass::Unsupported;
+    return IsBakeOnlyChannel(entry.type, entry.channel) ? SVGCapabilityClass::Baked
+                                                        : SVGCapabilityClass::Unsupported;
   }
   if (entry.type == NodeType::Layer && std::string(entry.channel) == "matrix") {
     return SVGCapabilityClass::Generated;

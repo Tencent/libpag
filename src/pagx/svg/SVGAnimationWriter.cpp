@@ -4736,11 +4736,11 @@ bool SVGAnimationWriter::BakeShapeFrame(const SVGShapeBakeContext& context, doub
       float number = EvaluateChannelFloat(entry.binding->channel, frame);
       const auto& name = entry.binding->channel->name;
       if (name == "start") {
-        trim->start = number;
+        savedTrims.back().start = number;
       } else if (name == "end") {
-        trim->end = number;
+        savedTrims.back().end = number;
       } else {
-        trim->offset = number;
+        savedTrims.back().offset = number;
       }
     }
   }
@@ -4749,19 +4749,20 @@ bool SVGAnimationWriter::BakeShapeFrame(const SVGShapeBakeContext& context, doub
     savedCorners.push_back({corner, corner->radius});
     for (const auto& entry : sampled) {
       if (entry.target == corner) {
-        corner->radius = EvaluateChannelFloat(entry.binding->channel, frame);
+        savedCorners.back().radius = EvaluateChannelFloat(entry.binding->channel, frame);
       }
     }
   }
-  auto resolved = context.resolver->resolveWithOverrides(*context.scope, overrides);
+  // The sampled values go to the resolver instead of the authored node, so one probe frame never
+  // rewrites shared input and no failure path has to restore it.
   for (const auto& snapshot : savedTrims) {
-    snapshot.trim->start = snapshot.start;
-    snapshot.trim->end = snapshot.end;
-    snapshot.trim->offset = snapshot.offset;
+    context.resolver->setTrimOverride(snapshot.trim, snapshot.start, snapshot.end, snapshot.offset);
   }
   for (const auto& snapshot : savedCorners) {
-    snapshot.corner->radius = snapshot.radius;
+    context.resolver->setCornerRadiusOverride(snapshot.corner, snapshot.radius);
   }
+  auto resolved = context.resolver->resolveWithOverrides(*context.scope, overrides);
+  context.resolver->clearModifierOverrides();
   for (auto* element : resolved) {
     if (element->nodeType() != NodeType::Path) {
       continue;

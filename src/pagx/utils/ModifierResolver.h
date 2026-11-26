@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <array>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -120,6 +121,18 @@ class ModifierResolver {
   void setRepeaterCopiesOverride(const Repeater* repeater, float copies);
 
   /**
+   * Substitutes one TrimPath / RoundCorner parameter for the next resolutions, so sampling a
+   * modifier track never rewrites the authored node.
+   */
+  void setTrimOverride(const TrimPath* trim, float start, float end, float offset);
+
+  /** Substitutes a sampled RoundCorner radius for the next resolutions. */
+  void setCornerRadiusOverride(const RoundCorner* corner, float radius);
+
+  /** Drops every modifier parameter substitution. */
+  void clearModifierOverrides();
+
+  /**
    * Reports whether `element` is a synthesized Repeater copy group and which copy it is.
    */
   bool repeaterCopyOf(const Element* element, const Repeater** repeater, size_t* copyIndex) const;
@@ -177,6 +190,10 @@ class ModifierResolver {
   Element* applyTrimToElement(Element* shape, const TrimPath* trim);
   void applyContinuousTrim(const std::vector<GeometrySlot>& shapeSlots, const TrimPath* trim);
   Element* applyRoundCornerToElement(Element* shape, const RoundCorner* corner);
+
+  void trimValues(const TrimPath* trim, float* start, float* end, float* offset) const;
+
+  float cornerRadius(const RoundCorner* corner) const;
   Text* bakeTextModifier(const Text* text, const TextModifier* modifier, size_t baseIndex,
                          size_t totalCount);
   TextModifier* makePaintOnlyModifier(const TextModifier* modifier);
@@ -186,6 +203,8 @@ class ModifierResolver {
   std::unordered_map<const Element*, std::vector<ShapeProvenance>> bakedProvenance = {};
   std::unordered_map<const Element*, RepeaterIdentity> repeaterIdentities = {};
   std::unordered_map<const Repeater*, float> repeaterCopiesOverrides = {};
+  std::unordered_map<const TrimPath*, std::array<float, 3>> trimOverrides = {};
+  std::unordered_map<const RoundCorner*, float> cornerRadiusOverrides = {};
   std::vector<ShapeGeometryOverride> shapeOverrides = {};
 };
 

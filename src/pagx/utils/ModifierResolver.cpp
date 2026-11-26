@@ -281,9 +281,13 @@ Element* ModifierResolver::applyTrimToElement(Element* shape, const TrimPath* tr
   if (tp.isEmpty()) {
     return shape;
   }
-  float offset = trim->offset / 360.0f;
-  float start = trim->start + offset;
-  float end = trim->end + offset;
+  float startValue = 0;
+  float endValue = 0;
+  float offsetValue = 0;
+  trimValues(trim, &startValue, &endValue, &offsetValue);
+  float offset = offsetValue / 360.0f;
+  float start = startValue + offset;
+  float end = endValue + offset;
   if (!std::isfinite(start) || !std::isfinite(end)) {
     _status = ResolveStatus::Failed;
     return nullptr;
@@ -303,9 +307,13 @@ Element* ModifierResolver::applyTrimToElement(Element* shape, const TrimPath* tr
 
 void ModifierResolver::applyContinuousTrim(const std::vector<GeometrySlot>& shapeSlots,
                                            const TrimPath* trim) {
-  float offset = trim->offset / 360.0f;
-  float start = trim->start + offset;
-  float end = trim->end + offset;
+  float startValue = 0;
+  float endValue = 0;
+  float offsetValue = 0;
+  trimValues(trim, &startValue, &endValue, &offsetValue);
+  float offset = offsetValue / 360.0f;
+  float start = startValue + offset;
+  float end = endValue + offset;
   if (!std::isfinite(start) || !std::isfinite(end)) {
     _status = ResolveStatus::Failed;
     return;
@@ -417,14 +425,15 @@ void ModifierResolver::applyContinuousTrim(const std::vector<GeometrySlot>& shap
 }
 
 Element* ModifierResolver::applyRoundCornerToElement(Element* shape, const RoundCorner* corner) {
-  if (corner->radius <= 0.0f) {
+  auto radius = cornerRadius(corner);
+  if (radius <= 0.0f) {
     return shape;
   }
   auto tp = ElementToTGFXPath(shape, shapeOverrides);
   if (tp.isEmpty()) {
     return shape;
   }
-  auto effect = tgfx::PathEffect::MakeCorner(corner->radius);
+  auto effect = tgfx::PathEffect::MakeCorner(radius);
   if (effect == nullptr) {
     return shape;
   }
@@ -681,6 +690,44 @@ void ModifierResolver::setRepeaterCopiesOverride(const Repeater* repeater, float
     return;
   }
   repeaterCopiesOverrides[repeater] = copies;
+}
+
+void ModifierResolver::setTrimOverride(const TrimPath* trim, float start, float end, float offset) {
+  if (trim == nullptr) {
+    return;
+  }
+  trimOverrides[trim] = {start, end, offset};
+}
+
+void ModifierResolver::setCornerRadiusOverride(const RoundCorner* corner, float radius) {
+  if (corner == nullptr) {
+    return;
+  }
+  cornerRadiusOverrides[corner] = radius;
+}
+
+void ModifierResolver::clearModifierOverrides() {
+  trimOverrides.clear();
+  cornerRadiusOverrides.clear();
+}
+
+void ModifierResolver::trimValues(const TrimPath* trim, float* start, float* end,
+                                  float* offset) const {
+  auto iter = trimOverrides.find(trim);
+  if (iter == trimOverrides.end()) {
+    *start = trim->start;
+    *end = trim->end;
+    *offset = trim->offset;
+    return;
+  }
+  *start = iter->second[0];
+  *end = iter->second[1];
+  *offset = iter->second[2];
+}
+
+float ModifierResolver::cornerRadius(const RoundCorner* corner) const {
+  auto iter = cornerRadiusOverrides.find(corner);
+  return iter == cornerRadiusOverrides.end() ? corner->radius : iter->second;
 }
 
 bool ModifierResolver::repeaterCopyOf(const Element* element, const Repeater** repeater,
@@ -1027,8 +1074,11 @@ std::vector<Element*> ModifierResolver::resolveElements(const std::vector<Elemen
       }
       case NodeType::TrimPath: {
         auto* trim = static_cast<const TrimPath*>(element);
-        if (!std::isfinite(trim->start) || !std::isfinite(trim->end) ||
-            !std::isfinite(trim->offset)) {
+        float trimStart = 0;
+        float trimEnd = 0;
+        float trimOffset = 0;
+        trimValues(trim, &trimStart, &trimEnd, &trimOffset);
+        if (!std::isfinite(trimStart) || !std::isfinite(trimEnd) || !std::isfinite(trimOffset)) {
           _status = ResolveStatus::Failed;
           return {};
         }
@@ -1052,7 +1102,7 @@ std::vector<Element*> ModifierResolver::resolveElements(const std::vector<Elemen
       }
       case NodeType::RoundCorner: {
         auto* rc = static_cast<const RoundCorner*>(element);
-        if (!std::isfinite(rc->radius)) {
+        if (!std::isfinite(cornerRadius(rc))) {
           _status = ResolveStatus::Failed;
           return {};
         }

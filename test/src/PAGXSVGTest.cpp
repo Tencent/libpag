@@ -7042,6 +7042,104 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimKeyframeBeforeOriginKeepsInterpolatedStart)
   EXPECT_NE(svg.find("keyTimes=\"0;0.1;1\""), std::string::npos);
 }
 
+// F7: a hold tail keeps the previous value across its interval, but the exact endpoint still
+// reports the source's own event value instead of freezing on the held one.
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimTrailingHoldKeepsEndpointEvent) {
+  auto doc = MakeRectDocument();
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "layer");
+  auto* channel = MakeChannel<float>(doc.get(), object, "x");
+  channel->keyframes.push_back({0, 10.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  channel->keyframes.push_back({30, 20.0f, pagx::KeyframeInterpolationType::Hold, {}, {}});
+  channel->keyframes.push_back({60, 30.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachTimeline(doc->layers[0], "anim");
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty()) << svg;
+  // The last continuous interval holds 20, and the t=60 event must still carry 30.
+  EXPECT_NE(svg.find("values=\"30 0;30 0\""), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("values=\"10 0;20 0;20 0\""), std::string::npos) << svg;
+}
+
+// F14: a matrix track and a component track from another animation cannot be composed into one
+// attribute chain; the export must reject instead of dropping the component.
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimCrossAnimationTransformRejected) {
+  auto doc = MakeRectDocument();
+  auto* matrixAnimation = doc->makeNode<pagx::Animation>("animMatrix");
+  matrixAnimation->duration = 60;
+  matrixAnimation->frameRate = 60;
+  doc->animations.push_back(matrixAnimation);
+  auto* matrixObject = MakeAnimationObject(doc.get(), matrixAnimation, "layer");
+  auto* matrixChannel = MakeChannel<pagx::Matrix>(doc.get(), matrixObject, "matrix");
+  matrixChannel->keyframes.push_back(
+      {0, pagx::Matrix::Identity(), pagx::KeyframeInterpolationType::Linear, {}, {}});
+  matrixChannel->keyframes.push_back(
+      {60, pagx::Matrix::Scale(2.0f, 2.0f), pagx::KeyframeInterpolationType::Linear, {}, {}});
+
+  auto* componentAnimation = doc->makeNode<pagx::Animation>("animOffset");
+  componentAnimation->duration = 60;
+  componentAnimation->frameRate = 60;
+  doc->animations.push_back(componentAnimation);
+  auto* componentObject = MakeAnimationObject(doc.get(), componentAnimation, "layer");
+  auto* componentChannel = MakeChannel<float>(doc.get(), componentObject, "x");
+  componentChannel->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  componentChannel->keyframes.push_back(
+      {60, 40.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+
+  AttachTimeline(doc->layers[0], "animMatrix");
+  AttachTimeline(doc->layers[0], "animOffset");
+
+  std::vector<std::string> warnings = {};
+  pagx::SVGExportOptions options = {};
+  // Both declarations must drive the layer, which only the All selection does by default.
+  options.animation.selection = pagx::SVGAnimationSelection::All;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options, &warnings);
+  EXPECT_TRUE(svg.empty()) << svg;
+  bool reported = false;
+  for (const auto& warning : warnings) {
+    reported = reported || warning.find("another animation") != std::string::npos;
+  }
+  EXPECT_TRUE(reported);
+}
+
+// F17: the pre-built copy count is a whole-interval bound, so Bezier easing that overshoots the
+// key values still reserves every copy the runtime can reach.
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimRepeaterCopiesCoversOvershoot) {
+  auto doc = pagx::PAGXDocument::Make(400, 100);
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  auto* rect = doc->makeNode<pagx::Rectangle>("rect");
+  rect->position = {20, 50};
+  rect->size = {20, 20};
+  auto* repeater = doc->makeNode<pagx::Repeater>("rep");
+  repeater->copies = 1;
+  repeater->position = {60, 0};
+  auto* fill = doc->makeNode<pagx::Fill>("fill");
+  auto* solid = doc->makeNode<pagx::SolidColor>("color");
+  solid->color = {0.2f, 0.4f, 1.0f, 1.0f};
+  fill->color = solid;
+  layer->contents = {rect, repeater, fill};
+  doc->layers.push_back(layer);
+
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "rep");
+  auto* channel = MakeChannel<float>(doc.get(), object, "copies");
+  channel->keyframes.push_back(
+      {0, 1.0f, pagx::KeyframeInterpolationType::Bezier, {0.5f, 1.4f}, {0.5f, 1.0f}});
+  channel->keyframes.push_back({60, 3.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachTimeline(layer, "anim");
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty()) << svg;
+  // 1 + (3 - 1) * 1.4 = 3.8, so four copies must exist even though no key exceeds three.
+  size_t rectCount = 0;
+  size_t pos = 0;
+  while ((pos = svg.find("<rect", pos)) != std::string::npos) {
+    ++rectCount;
+    ++pos;
+  }
+  EXPECT_EQ(rectCount, 4u);
+}
+
 //==============================================================================
 // P1: filter parameter animation
 //==============================================================================
@@ -10520,6 +10618,37 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimTrimPathStaysContinuous) {
   auto marker = svg.find("attributeName=\"d\"");
   ASSERT_NE(marker, std::string::npos) << svg;
   EXPECT_EQ(svg.find("calcMode=\"discrete\""), std::string::npos) << svg;
+}
+
+// F11: sampling an animated modifier must not rewrite the authored node, so the document is
+// unchanged after a probe and a second export sees the same input.
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimTrimPathKeepsAuthoredInput) {
+  auto doc = pagx::PAGXDocument::Make(200, 100);
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  auto* path = doc->makeNode<pagx::Path>("path");
+  path->data = doc->makeNode<pagx::PathData>();
+  *path->data = pagx::PathDataFromSVGString("M0 50 L100 50");
+  auto* trim = doc->makeNode<pagx::TrimPath>("trim");
+  trim->start = 0.1f;
+  trim->end = 0.3f;
+  trim->offset = 5.0f;
+  layer->contents = {path, trim, MakeSolidFillSVG(doc.get(), 0, 0, 1)};
+  doc->layers.push_back(layer);
+
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "trim");
+  auto* channel = MakeChannel<float>(doc.get(), object, "end");
+  channel->keyframes.push_back({0, 0.3f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  channel->keyframes.push_back({60, 1.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachTimeline(layer, "anim");
+
+  auto first = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(first.empty()) << first;
+  EXPECT_FLOAT_EQ(trim->start, 0.1f);
+  EXPECT_FLOAT_EQ(trim->end, 0.3f);
+  EXPECT_FLOAT_EQ(trim->offset, 5.0f);
+  auto second = pagx::SVGExporter::ToSVG(*doc);
+  EXPECT_EQ(first, second);
 }
 
 // R07: a second shadow filter consumes the first shadow's complete output, so two shadowOnly
