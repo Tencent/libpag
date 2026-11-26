@@ -10756,6 +10756,34 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimTrimPathStaysContinuous) {
   EXPECT_EQ(svg.find("calcMode=\"discrete\""), std::string::npos) << svg;
 }
 
+// F4: a sampled d list covers one period, so a source phase is carried by starting the element
+// that far in the past instead of freezing the track.
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimTrimPathCarriesLoopPhase) {
+  auto doc = pagx::PAGXDocument::Make(200, 100);
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  auto* path = doc->makeNode<pagx::Path>("path");
+  path->data = doc->makeNode<pagx::PathData>();
+  *path->data = pagx::PathDataFromSVGString("M0 50 L100 50");
+  auto* trim = doc->makeNode<pagx::TrimPath>("trim");
+  trim->start = 0.0f;
+  trim->end = 0.2f;
+  layer->contents = {path, trim, MakeSolidFillSVG(doc.get(), 0, 0, 1)};
+  doc->layers.push_back(layer);
+
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Loop);
+  auto* object = MakeAnimationObject(doc.get(), animation, "trim");
+  auto* channel = MakeChannel<float>(doc.get(), object, "end");
+  channel->keyframes.push_back({0, 0.2f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  channel->keyframes.push_back({60, 1.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachTimeline(layer, "anim", 30);
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty()) << svg;
+  auto marker = svg.find("attributeName=\"d\"");
+  ASSERT_NE(marker, std::string::npos) << svg;
+  EXPECT_NE(svg.find("begin=\"-"), std::string::npos) << svg;
+}
+
 // F11: sampling an animated modifier must not rewrite the authored node, so the document is
 // unchanged after a probe and a second export sees the same input.
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimTrimPathKeepsAuthoredInput) {

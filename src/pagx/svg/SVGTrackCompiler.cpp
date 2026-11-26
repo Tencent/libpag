@@ -847,9 +847,13 @@ bool CompileLinearInterval(const SVGNumericTrackEvaluator& evaluator, double sta
   certificate.depth = depth;
   certificate.approximationError =
       evaluator.residualBound(start, end, segment.startValue, segment.endValue);
-  certificate.quantizationError = Upper(8 * std::numeric_limits<float>::epsilon() * magnitude +
-                                        64 * std::numeric_limits<double>::epsilon() *
-                                            std::max(std::fabs(start), std::fabs(end)) * slope);
+  // The number formatter clamps values below 1e-6 to zero, so a serialized value can differ from
+  // the evaluated one by that constant; it stays in the certificate instead of being assumed away.
+  constexpr double NumberFormatQuantum = 1e-6;
+  certificate.quantizationError =
+      Upper(NumberFormatQuantum + 8 * std::numeric_limits<float>::epsilon() * magnitude +
+            64 * std::numeric_limits<double>::epsilon() *
+                std::max(std::fabs(start), std::fabs(end)) * slope);
   if (certificate.approximationError >= 0 &&
       certificate.approximationError + certificate.quantizationError <= budget->tolerance) {
     size_t existing = track->segments.empty() ? 0 : track->segments.size() + 1;

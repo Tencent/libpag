@@ -631,14 +631,12 @@ bool WriteAnimateElement(XMLBuilder& out, SVGTrackBudget* budget, const char* at
     }
     return !out.failed();
   }
-  // The serialized sample list carries no re-evaluation entry, so a loop phase cannot be re-based
-  // onto its key times. Freezing is reported instead of emitting wrong timing. Mirror was already
-  // expanded into the sample list by the caller.
+  // A sampled list covers one full window, so its source phase is carried by starting the element
+  // that far in the past. Negative begin is the SMIL way to express an already progressed clock,
+  // and it keeps the list, key times and repeat behaviour untouched.
+  std::string beginAttribute = timing.begin;
   if (timing.phase != 0) {
-    if (budget->strict) {
-      budget->reject("sampled track cannot carry its source clock phase");
-    }
-    return false;
+    beginAttribute = FormatSeconds(-timing.phase * timing.durationSeconds);
   }
   out.openElement(transformType == nullptr ? "animate" : "animateTransform");
   if (!sequence.targetId.empty()) {
@@ -671,8 +669,8 @@ bool WriteAnimateElement(XMLBuilder& out, SVGTrackBudget* budget, const char* at
     }
     out.addAttribute("keySplines", JoinValues(splines, ';'));
   }
-  if (!timing.begin.empty()) {
-    out.addAttribute("begin", timing.begin);
+  if (!beginAttribute.empty()) {
+    out.addAttribute("begin", beginAttribute);
   }
   out.addRequiredAttribute("dur", FormatSeconds(timing.durationSeconds).c_str());
   if (timing.repeatIndefinite) {
@@ -1992,6 +1990,11 @@ const SVGAnimationBinding* SVGAnimationWriter::FindBinding(const Node* node,
     return nullptr;
   }
   if (_plan == nullptr) {
+    return nullptr;
+  }
+  // The capability descriptor is the single gate: an emission point cannot bind a channel that the
+  // ledger does not classify as supported, even when the plan recorded it.
+  if (!IsSVGChannelSupported(node->nodeType(), channelName)) {
     return nullptr;
   }
   return _instancePaths.empty() ? _plan->Find(node, channelName)

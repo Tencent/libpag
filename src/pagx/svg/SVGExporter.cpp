@@ -1786,7 +1786,10 @@ std::string SVGWriter::writeImagePatternDef(const ImagePattern* pattern, const R
   // non-baking branch below emits (and crucially RenderTiledPattern ignores scaleMode,
   // so baking would crop the image to the shape origin and lose LetterBox/Zoom/Stretch
   // fit). Mirror and Clamp have no portable SVG primitive and still require baking.
+  // A fitted source already covers the whole shape, so a repeated tile coincides with the first
+  // one. Only the unfitted (matrix-driven) case has a real tile grid.
   bool needsNativeTiling =
+      pattern->scaleMode == ScaleMode::None &&
       (pattern->tileModeX == TileMode::Repeat || pattern->tileModeY == TileMode::Repeat);
   bool needsBaking =
       (pattern->tileModeX == TileMode::Mirror || pattern->tileModeY == TileMode::Mirror ||
