@@ -3520,6 +3520,18 @@ bool CompileGroupTransform(XMLBuilder& out, const SVGAnimationWriter* writer,
 
 }  // namespace
 
+static bool SameSourceClock(const SVGAnimationBinding* left, const SVGAnimationBinding* right) {
+  if (left == nullptr || right == nullptr || left->animation == nullptr ||
+      right->animation == nullptr) {
+    return false;
+  }
+  const auto* first = left->animation;
+  const auto* second = right->animation;
+  return first->duration == second->duration && first->frameRate == second->frameRate &&
+         first->loop == second->loop && left->offsetUs == right->offsetUs &&
+         left->playing == right->playing;
+}
+
 bool SVGAnimationWriter::WriteLayerComponentTransformAnimates(XMLBuilder& out, const Layer* layer) {
   const char* names[] = {"x",      "y",      "rotation.z", "scale.x", "scale.y",
                          "skew.x", "skew.y", "anchor.x",   "anchor.y"};
@@ -3536,10 +3548,13 @@ bool SVGAnimationWriter::WriteLayerComponentTransformAnimates(XMLBuilder& out, c
     if (binding == nullptr) {
       continue;
     }
-    if (primary != nullptr && primary->animation != binding->animation) {
+    // Two declarations may write different components of the same pose. They can share one
+    // attribute chain whenever their content clocks agree; only a genuinely different clock
+    // forces the rejection.
+    if (primary != nullptr && !SameSourceClock(primary, binding)) {
       RejectTrack(
-          "layer transform components span multiple animations and cannot share one "
-          "attribute chain.",
+          "layer transform components span animations with different content clocks and cannot "
+          "share one attribute chain.",
           layer);
       return false;
     }
