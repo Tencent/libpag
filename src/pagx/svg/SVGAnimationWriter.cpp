@@ -3659,6 +3659,22 @@ bool SVGAnimationWriter::WriteLayerMatrixTransformAnimates(XMLBuilder& out, cons
 }
 
 bool SVGAnimationWriter::WriteLayerTransformAnimates(XMLBuilder& out, const Layer* layer) {
+  if (layer != nullptr && FindBinding(layer, "matrix") != nullptr) {
+    // A matrix write replaces the whole pose, so a component written alongside it would be
+    // silently dropped. Composing the two needs an ordered pose that this projection cannot prove
+    // yet, so report it instead of emitting a pose that ignores half of the declarations.
+    static const char* componentNames[] = {"x",      "y",      "rotation.z", "scale.x", "scale.y",
+                                           "skew.x", "skew.y", "anchor.x",   "anchor.y"};
+    for (const auto* name : componentNames) {
+      if (FindBinding(layer, name) != nullptr) {
+        RejectTrack("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
+                        "' animates both matrix and '" + name +
+                        "'; the ordered pose cannot be proven from one attribute chain.",
+                    layer);
+        return false;
+      }
+    }
+  }
   if (layer != nullptr && FindBinding(layer, "matrix") != nullptr && layer->matrix3D.isIdentity()) {
     return WriteLayerMatrixTransformAnimates(out, layer);
   }

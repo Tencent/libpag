@@ -7228,7 +7228,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimCrossAnimationTransformRejected) {
   EXPECT_TRUE(svg.empty()) << svg;
   bool reported = false;
   for (const auto& warning : warnings) {
-    reported = reported || warning.find("another animation") != std::string::npos;
+    reported = reported || warning.find("ordered pose") != std::string::npos;
   }
   EXPECT_TRUE(reported);
 }
