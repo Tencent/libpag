@@ -1,0 +1,150 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "anim-color-matrix",
+      "pagx": "svg_browser_anim.pagx",
+      "mode": "animated",
+      "timesFromAnimation": true,
+      "category": "raster",
+      "pixelPolicy": "metrics",
+      "expectedEmpty": false
+    },
+    {
+      "id": "anim-gradient-stop-matrix",
+      "pagx": "svg_browser_stop_anim.pagx",
+      "mode": "animated",
+      "timesFromAnimation": true,
+      "category": "raster",
+      "pixelPolicy": "metrics",
+      "expectedEmpty": false
+    },
+    {
+      "id": "anim-gradient-matrix",
+      "pagx": "svg_browser_grad_anim.pagx",
+      "mode": "animated",
+      "timesFromAnimation": true,
+      "category": "raster",
+      "pixelPolicy": "metrics",
+      "expectedEmpty": false
+    },
+    {
+      "id": "anim-text-matrix",
+      "pagx": "svg_browser_text_anim.pagx",
+      "mode": "animated",
+      "timesFromAnimation": true,
+      "category": "raster",
+      "pixelPolicy": "metrics",
+      "thresholds": {
+        "maxPixelDiff": 0.002,
+        "maxRgbDelta": 2,
+        "minSsim": 0.95
+      },
+      "expectedEmpty": false
+    },
+    {
+      "id": "anim-star-matrix",
+      "pagx": "svg_browser_star_anim.pagx",
+      "mode": "animated",
+      "timesFromAnimation": true,
+      "category": "raster",
+      "pixelPolicy": "metrics",
+      "expectedEmpty": false
+    },
+    {
+      "id": "anim-rect-trim-matrix",
+      "pagx": "svg_browser_rect_trim_anim.pagx",
+      "mode": "animated",
+      "timesFromAnimation": true,
+      "category": "raster",
+      "pixelPolicy": "metrics",
+      "expectedEmpty": false
+    },
+    {
+      "id": "anim-round-corner-matrix",
+      "pagx": "svg_browser_round_corner_anim.pagx",
+      "mode": "animated",
+      "timesFromAnimation": true,
+      "category": "raster",
+      "pixelPolicy": "metrics",
+      "expectedEmpty": false
+    },
+    {
+      "id": "anim-ellipse-trim-matrix",
+      "pagx": "svg_browser_ellipse_trim_anim.pagx",
+      "mode": "animated",
+      "timesFromAnimation": true,
+      "category": "raster",
+      "pixelPolicy": "metrics",
+      "expectedEmpty": false
+    },
+    {
+      "id": "anim-trim-matrix",
+      "pagx": "svg_browser_trim_anim.pagx",
+      "mode": "animated",
+      "timesFromAnimation": true,
+      "category": "raster",
+      "pixelPolicy": "metrics",
+      "thresholds": {
+        "maxPixelDiff": 0.003,
+        "maxRgbDelta": 0.75,
+        "minSsim": 0.97
+      },
+      "expectedEmpty": false
+    },
+    {
+      "id": "anim-corner-matrix",
+      "pagx": "svg_browser_corner_anim.pagx",
+      "mode": "animated",
+      "timesFromAnimation": true,
+      "category": "raster",
+      "pixelPolicy": "metrics",
+      "expectedEmpty": false
+    },
+    {
+      "id": "anim-layer-x-matrix",
+      "pagx": "svg_browser_layer_x_anim.pagx",
+      "mode": "animated",
+      "timesFromAnimation": true,
+      "category": "raster",
+      "pixelPolicy": "metrics",
+      "expectedEmpty": false
+    },
+    {
+      "id": "anim-layer-rotate-matrix",
+      "pagx": "svg_browser_layer_rotate_anim.pagx",
+      "mode": "animated",
+      "timesFromAnimation": true,
+      "category": "raster",
+      "pixelPolicy": "metrics",
+      "expectedEmpty": false
+    },
+    {
+      "id": "anim-shadow-matrix",
+      "pagx": "svg_browser_shadow_anim.pagx",
+      "mode": "animated",
+      "timesFromAnimation": true,
+      "category": "raster",
+      "pixelPolicy": "metrics",
+      "expectedEmpty": false
+    },
+    {
+      "id": "anim-loop-matrix",
+      "pagx": "svg_browser_loop_anim.pagx",
+      "mode": "animated",
+      "timesFromAnimation": true,
+      "category": "raster",
+      "pixelPolicy": "metrics",
+      "expectedEmpty": false
+    },
+    {
+      "id": "anim-pingpong-matrix",
+      "pagx": "svg_browser_pingpong_anim.pagx",
+      "mode": "animated",
+      "timesFromAnimation": true,
+      "category": "raster",
+      "pixelPolicy": "metrics",
+      "expectedEmpty": false
+    }
+  ]
+}

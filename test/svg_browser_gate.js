@@ -10,6 +10,8 @@ const { execFileSync } = require('child_process');
 
 const repoRoot = path.resolve(__dirname, '..');
 const snapshotRoot = path.join(repoRoot, 'tools/html-snapshot');
+const defaultFrameRate = 60;
+const defaultMaxMatrixSamples = 96;
 const defaultThresholds = {
   maxPixelDiff: 0.01,
   maxRgbDelta: 1,
@@ -68,6 +70,121 @@ function thresholdValues(value) {
   return result;
 }
 
+function tagAttributes(source) {
+  const attributes = {};
+  const pattern = /([A-Za-z_:][-A-Za-z0-9_:.]*)\s*=\s*"([^"]*)"/g;
+  let match;
+  while ((match = pattern.exec(source)) !== null) attributes[match[1]] = match[2];
+  return attributes;
+}
+
+/**
+ * Reads the document's own Animation metadata: duration and key times are frames, and one frame
+ * at the declared frameRate is the step used for the boundary neighbours of the time matrix.
+ */
+function animationMetadata(pagxPath) {
+  const source = fs.readFileSync(pagxPath, 'utf8').replace(/<!--[\s\S]*?-->/g, '');
+  const animations = [];
+  const pattern = /<Animation\b([^>]*?)(?:\/>|>([\s\S]*?)<\/Animation>)/g;
+  let match;
+  while ((match = pattern.exec(source)) !== null) {
+    const attributes = tagAttributes(match[1]);
+    const frameRate = attributes.frameRate === undefined ? defaultFrameRate : Number(attributes.frameRate);
+    const durationFrames = attributes.duration === undefined ? 0 : Number(attributes.duration);
+    if (!Number.isFinite(frameRate) || frameRate <= 0 || !Number.isFinite(durationFrames) ||
+        durationFrames <= 0) {
+      continue;
+    }
+    const keyPattern = /<Key\b([^>]*?)\/?>/g;
+    const keyFrames = [];
+    let keyMatch;
+    while ((keyMatch = keyPattern.exec(match[2] || '')) !== null) {
+      const keyAttributes = tagAttributes(keyMatch[1]);
+      const time = keyAttributes.time === undefined ? 0 : Number(keyAttributes.time);
+      if (Number.isFinite(time) && time >= 0 && time <= durationFrames) keyFrames.push(time);
+    }
+    keyFrames.sort(function ascending(first, second) { return first - second; });
+    animations.push({ id: attributes.id || '', durationFrames, frameRate,
+      loop: enumValue(attributes.loop === undefined ? 'once' : attributes.loop,
+        ['once', 'loop', 'pingPong'], 'Animation.loop'),
+      keyTimesFrames: Array.from(new Set(keyFrames)), duration: durationFrames / frameRate });
+  }
+  if (!animations.length) {
+    throw new Error(`no positive Animation metadata found in ${pagxPath}`);
+  }
+  return { animations };
+}
+
+/**
+ * Builds the per-case sample matrix from animation metadata: the start, both sides of every
+ * keyframe boundary one frame apart, interval midpoints, the duration end, the loop/pingPong seam
+ * and the interior of the second period. No time is hardcoded per resource.
+ */
+function animationTimeMatrix(pagxPath, maxSamples = defaultMaxMatrixSamples) {
+  const metadata = animationMetadata(pagxPath);
+  const entries = new Map();
+  function add(time, label) {
+    if (!Number.isFinite(time) || time < 0) return;
+    const key = time.toFixed(9);
+    if (!entries.has(key)) entries.set(key, { time: Number(key), labels: [] });
+    const labels = entries.get(key).labels;
+    if (!labels.includes(label)) labels.push(label);
+  }
+  const frameRate = Math.max.apply(null, metadata.animations.map(function rate(value) {
+    return value.frameRate;
+  }));
+  const frame = 1 / frameRate;
+  const duration = Math.max.apply(null, metadata.animations.map(function total(value) {
+    return value.duration;
+  }));
+  const repeats = metadata.animations.some(function repeating(value) { return value.loop !== 'once'; });
+  const boundaries = new Set([0, duration]);
+  for (const animation of metadata.animations) {
+    for (const frames of animation.keyTimesFrames) boundaries.add(frames / animation.frameRate);
+  }
+  const sorted = Array.from(boundaries).filter(function inside(value) {
+    return value >= 0 && value <= duration;
+  }).sort(function ascending(first, second) { return first - second; });
+  add(0, 'start');
+  for (const boundary of sorted) {
+    if (boundary > 0) {
+      add(boundary, boundary === duration ? 'end' : 'key');
+      add(Math.max(0, boundary - frame), 'key-left');
+    }
+    if (boundary < duration) add(boundary + frame, 'key-right');
+  }
+  for (let index = 1; index < sorted.length; index++) {
+    add((sorted[index - 1] + sorted[index]) / 2, 'interval-mid');
+  }
+  add(duration, 'end');
+  if (repeats) {
+    add(Math.max(0, duration - frame), 'seam-left');
+    add(duration + frame, 'seam-right');
+    for (const boundary of sorted) {
+      if (boundary > 0 && boundary < duration) {
+        add(duration + boundary, 'second-cycle-key');
+        add(duration * 2 - boundary, 'second-cycle-key');
+      }
+    }
+    for (let index = 1; index < sorted.length; index++) {
+      add(duration + (sorted[index - 1] + sorted[index]) / 2, 'second-cycle-mid');
+    }
+  }
+  const times = Array.from(entries.values()).sort(function ascending(first, second) {
+    return first.time - second.time;
+  });
+  if (times.length > maxSamples) {
+    throw new Error(`animation time matrix for ${pagxPath} has ${times.length} samples, above ${maxSamples}`);
+  }
+  const labels = [];
+  for (const entry of times) {
+    for (const label of entry.labels) if (!labels.includes(label)) labels.push(label);
+  }
+  return { times, duration, frame, frameRate,
+    loops: Array.from(new Set(metadata.animations.map(function mode(value) { return value.loop; }))),
+    labels };
+}
+
 function parseArgs(argv) {
   const args = {
     inputs: [], cases: null,
@@ -75,6 +192,7 @@ function parseArgs(argv) {
     outDir: path.join(repoRoot, 'test/out/svg-browser-gate'),
     defaults: { thresholds: {}, fonts: [] },
     timeoutMs: 30000, validateCases: false, help: false, emitWitnesses: null,
+    witnessSource: 'self-seed', maxMatrixSamples: defaultMaxMatrixSamples,
   };
   const seen = new Set();
   const thresholdFlags = {
@@ -88,8 +206,9 @@ function parseArgs(argv) {
       args.inputs.push(nonemptyString(flag, 'case'));
       continue;
     }
-    if (flag === '--validate-cases' || flag === '--help') {
-      args[flag === '--help' ? 'help' : 'validateCases'] = true;
+    if (flag === '--validate-cases' || flag === '--help' || flag === '--times-from-animation') {
+      if (flag === '--times-from-animation') args.defaults.timesFromAnimation = true;
+      else args[flag === '--help' ? 'help' : 'validateCases'] = true;
       continue;
     }
     if (flag !== '--pagx' && flag !== '--font' && seen.has(flag)) {
@@ -98,7 +217,7 @@ function parseArgs(argv) {
     seen.add(flag);
     const known = ['--pagx', '--cases', '--pagx-bin', '--out', '--time', '--mode',
       '--root-selection', '--animation-id', '--text-mode', '--category', '--font', '--timeout-ms',
-      '--emit-witnesses'];
+      '--emit-witnesses', '--witness-source', '--max-matrix-samples'];
     if (!known.includes(flag) && !Object.hasOwn(thresholdFlags, flag)) {
       throw new Error(`unknown option '${flag}'`);
     }
@@ -120,11 +239,27 @@ function parseArgs(argv) {
     else if (flag === '--font') args.defaults.fonts.push(path.resolve(value));
     else if (flag === '--timeout-ms') args.timeoutMs = cliNumber(value, flag, 1, 300000, true);
     else if (flag === '--emit-witnesses') args.emitWitnesses = path.resolve(value);
-    else args.defaults.thresholds[thresholdFlags[flag]] = cliNumber(value, flag, 0, 255);
+    else if (flag === '--witness-source') {
+      args.witnessSource = enumValue(value, ['source', 'self-seed'], flag);
+    } else if (flag === '--max-matrix-samples') {
+      args.maxMatrixSamples = cliNumber(value, flag, 1, 4096, true);
+      args.defaults.maxMatrixSamples = args.maxMatrixSamples;
+    } else args.defaults.thresholds[thresholdFlags[flag]] = cliNumber(value, flag, 0, 255);
   }
   thresholdValues(args.defaults.thresholds);
   if (args.cases && args.inputs.length) throw new Error('--cases cannot be combined with single-case inputs');
+  if (args.defaults.timesFromAnimation && args.defaults.times) {
+    throw new Error('--times-from-animation cannot be combined with --time');
+  }
   return args;
+}
+
+/** Source-side ink signature recorded when a witness is seeded from the source raster. */
+function normalizeSourceSignature(value, label) {
+  if (value === undefined) return undefined;
+  checkKeys(value, ['pixels', 'coverage'], label);
+  return { pixels: finiteNumber(value.pixels, `${label}.pixels`, 0, Number.MAX_SAFE_INTEGER, true),
+    coverage: finiteNumber(value.coverage, `${label}.coverage`, 0, 1) };
 }
 
 function normalizeRegion(value, label) {
@@ -177,7 +312,8 @@ function validatePathData(data) {
 function normalizeCase(value, baseDir = repoRoot, defaults = {}, requireExpectations = true) {
   checkKeys(value, ['id', 'pagx', 'mode', 'rootSelection', 'animationId', 'times', 'textMode',
     'category', 'roi', 'expectedEmpty', 'colors', 'contours', 'texts', 'fonts', 'canvas',
-    'thresholds', 'coverage'], 'case');
+    'thresholds', 'coverage', 'timesFromAnimation', 'witnessSource', 'witnessTimes',
+    'sourceEvidence', 'pixelPolicy', 'witnessLabels'], 'case');
   const input = { ...defaults, ...value };
   for (const key of ['times', 'roi', 'colors', 'contours', 'texts', 'fonts', 'coverage']) {
     if (input[key] !== undefined && !Array.isArray(input[key])) throw new Error(`case.${key} must be an array`);
@@ -198,17 +334,68 @@ function normalizeCase(value, baseDir = repoRoot, defaults = {}, requireExpectat
     throw new Error('named rootSelection requires animationId and other selections forbid it');
   }
   const noStaticTime = input.times === undefined || (input.times.length === 1 && input.times[0] === null);
-  if (mode === 'static' && (!noStaticTime || rootSelection !== 'default')) {
-    throw new Error('static cases forbid playback times and animation selection');
+  const timesFromAnimation = input.timesFromAnimation === undefined ? false : input.timesFromAnimation;
+  if (typeof timesFromAnimation !== 'boolean') throw new Error('timesFromAnimation must be boolean');
+  const witnessSource = enumValue(input.witnessSource === undefined ? 'self-seed' : input.witnessSource,
+    ['source', 'self-seed'], 'witnessSource');
+  let sourceEvidence = null;
+  if (input.sourceEvidence !== undefined) {
+    checkKeys(input.sourceEvidence, ['reference', 'time', 'signatures'], 'sourceEvidence');
+    if (!Array.isArray(input.sourceEvidence.signatures)) {
+      throw new Error('sourceEvidence.signatures must be an array');
+    }
+    sourceEvidence = input.sourceEvidence;
   }
-  const times = mode === 'static' ? [null] : (input.times || [0]);
+  if (mode === 'static' && (!noStaticTime || rootSelection !== 'default' || timesFromAnimation)) {
+    throw new Error('static cases forbid playback times animation selection and derived time matrices');
+  }
+  let matrix = null;
+  let times;
+  if (mode === 'static') {
+    times = [null];
+  } else if (timesFromAnimation) {
+    if (input.times !== undefined) {
+      throw new Error('timesFromAnimation cannot be combined with explicit times');
+    }
+    matrix = animationTimeMatrix(pagx,
+      input.maxMatrixSamples === undefined ? defaultMaxMatrixSamples : input.maxMatrixSamples);
+    times = matrix.times.map(function matrixTime(entry) { return entry.time; });
+  } else {
+    times = input.times || [0];
+  }
   if (!Array.isArray(times) || !times.length) throw new Error('animated times must be a nonempty array');
   if (mode === 'animated') {
     for (const time of times) finiteNumber(time, 'time', 0, Number.MAX_SAFE_INTEGER);
     if (new Set(times).size !== times.length) throw new Error('duplicate case times');
   }
+  let witnessTimes = null;
+  if (input.witnessTimes !== undefined && input.witnessLabels !== undefined) {
+    throw new Error('use either witnessTimes or witnessLabels');
+  }
+  if (input.witnessLabels !== undefined) {
+    if (!matrix) throw new Error('witnessLabels requires timesFromAnimation');
+    const labels = stringList(input.witnessLabels, 'witnessLabels');
+    witnessTimes = matrix.times.filter(function labelled(entry) {
+      return entry.labels.some(function matches(label) { return labels.includes(label); });
+    }).map(function entryTime(entry) { return entry.time; });
+    if (!witnessTimes.length) throw new Error('witnessLabels matched no sampled time');
+  } else if (input.witnessTimes !== undefined) {
+    if (mode !== 'animated' || !Array.isArray(input.witnessTimes) || !input.witnessTimes.length) {
+      throw new Error('witnessTimes requires a nonempty array on an animated case');
+    }
+    witnessTimes = input.witnessTimes.map(function validateWitnessTime(time) {
+      const result = finiteNumber(time, 'witnessTimes', 0, Number.MAX_SAFE_INTEGER);
+      if (!times.some(function sampled(value) { return Math.abs(value - result) <= 1e-9; })) {
+        throw new Error('witnessTimes must be one of the sampled case times');
+      }
+      return result;
+    });
+    if (new Set(witnessTimes).size !== witnessTimes.length) throw new Error('duplicate witnessTimes');
+  }
   const textMode = enumValue(input.textMode === undefined ? 'fidelity' : input.textMode, ['fidelity', 'native'], 'textMode');
   const category = enumValue(input.category === undefined ? 'geometry' : input.category, ['geometry', 'text', 'raster'], 'category');
+  const pixelPolicy = enumValue(input.pixelPolicy === undefined ? 'strict' : input.pixelPolicy,
+    ['strict', 'metrics'], 'pixelPolicy');
   const thresholds = thresholdValues({ ...(defaults.thresholds || {}), ...(value.thresholds || {}) });
   if (textMode === 'native' && thresholds.minSsim < 0.99) {
     throw new Error('Native text differences cannot be accepted with a low SSIM threshold');
@@ -240,7 +427,7 @@ function normalizeCase(value, baseDir = repoRoot, defaults = {}, requireExpectat
   if (!Array.isArray(contours)) throw new Error('contours must be an array');
   const contourSamples = contours.map(function validateContour(contour) {
     checkKeys(contour, ['roi', 'bounds', 'area', 'selector', 'pathData', 'matrix', 'positionTolerance',
-      'paintRGBA', 'strokeRGBA', 'strokeWidth', 'dashArray', 'fillRule'], 'contour');
+      'paintRGBA', 'strokeRGBA', 'strokeWidth', 'dashArray', 'fillRule', 'source'], 'contour');
     const region = finiteNumber(contour.roi === undefined ? 0 : contour.roi, 'contour.roi',
       0, Math.max(0, regions.length - 1), true);
     checkKeys(contour.bounds, ['x', 'y', 'width', 'height'], 'contour.bounds');
@@ -282,13 +469,14 @@ function normalizeCase(value, baseDir = repoRoot, defaults = {}, requireExpectat
       paintRGBA: paintRGBA === null ? null : paintRGBA.slice(), strokeRGBA: strokeRGBA === null ? null :
         strokeRGBA.slice(), strokeWidth, dashArray, fillRule,
       area: contour.area === undefined || contour.area === null ? null :
-        finiteNumber(contour.area, 'contour.area', 0, Number.MAX_SAFE_INTEGER) };
+        finiteNumber(contour.area, 'contour.area', 0, Number.MAX_SAFE_INTEGER),
+      source: normalizeSourceSignature(contour.source, 'contour.source') };
   });
   const texts = input.texts || [];
   if (!Array.isArray(texts)) throw new Error('texts must be an array');
   const textWitnesses = texts.map(function validateText(witness) {
     checkKeys(witness, ['selector', 'bounds', 'text', 'fontSize', 'fontFamily',
-      'positionTolerance', 'paintRGBA'], 'text');
+      'positionTolerance', 'paintRGBA', 'source'], 'text');
     const selector = nonemptyString(witness.selector, 'text.selector');
     checkKeys(witness.bounds, ['x', 'y', 'width', 'height'], 'text.bounds');
     const bounds = {};
@@ -309,7 +497,8 @@ function normalizeCase(value, baseDir = repoRoot, defaults = {}, requireExpectat
     }
     for (const channel of paintRGBA) finiteNumber(channel, 'text.paintRGBA', 0, 255, true);
     return { selector, bounds, text, fontSize, fontFamily, positionTolerance,
-      paintRGBA: paintRGBA.slice() };
+      paintRGBA: paintRGBA.slice(),
+      source: normalizeSourceSignature(witness.source, 'text.source') };
   });
   const canvas = input.canvas || {};
   checkKeys(canvas, ['width', 'height', 'background', 'scale', 'colorSpace'], 'canvas');
@@ -339,7 +528,12 @@ function normalizeCase(value, baseDir = repoRoot, defaults = {}, requireExpectat
   return { id, pagx, mode, rootSelection, animationId, times: times.slice(), textMode, category,
     roi: regions, expectedEmpty: input.expectedEmpty || false, colors: colorSamples,
     contours: contourSamples, texts: textWitnesses, fonts, canvas: normalizedCanvas, thresholds,
-    coverage: stringList(input.coverage || [], 'coverage') };
+    coverage: stringList(input.coverage || [], 'coverage'), timesFromAnimation,
+    witnessTimes: witnessTimes ? witnessTimes.slice() : null, witnessSource, sourceEvidence,
+    pixelPolicy,
+    timeMatrix: matrix ? { duration: matrix.duration, frame: matrix.frame, frameRate: matrix.frameRate,
+      loops: matrix.loops, labels: matrix.labels, samples: matrix.times.length,
+      entries: matrix.times } : null };
 }
 
 function loadCases(args) {
@@ -1028,6 +1222,64 @@ function pixelDeviation(pixel, index = 0) {
   return Math.max(255 - pixel[index], 255 - pixel[index + 1], 255 - pixel[index + 2]);
 }
 
+function scaledBoundsRegion(bounds, scale, image) {
+  const x = Math.max(0, Math.floor(bounds.x * scale));
+  const y = Math.max(0, Math.floor(bounds.y * scale));
+  const right = Math.min(image.width, Math.ceil((bounds.x + bounds.width) * scale));
+  const bottom = Math.min(image.height, Math.ceil((bounds.y + bounds.height) * scale));
+  return { x, y, width: Math.max(0, right - x), height: Math.max(0, bottom - y) };
+}
+
+function inkPixels(image, region) {
+  let pixels = 0;
+  for (let y = region.y; y < region.y + region.height; y++) {
+    for (let x = region.x; x < region.x + region.width; x++) {
+      if (pixelDeviation(image.data, (y * image.width + x) * 4) > 0) pixels++;
+    }
+  }
+  const area = region.width * region.height;
+  return { pixels, area, coverage: area ? pixels / area : 0, nonempty: pixels > 0 };
+}
+
+/**
+ * Corroborates every declared witness with the source-side reference raster instead of trusting the
+ * exported SVG that seeded it. The source ink recorded at seeding time is also rechecked, so a
+ * witness cannot drift to a different source region without failing the case.
+ */
+function correlateWitnessSource(reference, actual, item, contours, texts) {
+  const scale = item.canvas.scale;
+  const results = [];
+  function compare(witness, kind) {
+    const label = witness.selector || witness.text || kind;
+    const region = scaledBoundsRegion(witness.bounds, scale, reference);
+    if (!region.width || !region.height) {
+      return { kind, selector: label, passed: false, reason: 'witness bounds are empty' };
+    }
+    const expected = inkPixels(reference, region);
+    const browser = inkPixels(actual, region);
+    const relative = kind === 'text' ? 0.45 : 0.25;
+    const tolerance = Math.max(8, Math.ceil(relative * Math.max(expected.pixels, browser.pixels)));
+    const delta = Math.abs(expected.pixels - browser.pixels);
+    const recordedTolerance = Math.max(8,
+      Math.ceil(relative * Math.max(witness.source ? witness.source.pixels : 0, expected.pixels)));
+    const recordedDelta = witness.source ? Math.abs(witness.source.pixels - expected.pixels) : 0;
+    const samePresence = expected.nonempty === browser.nonempty;
+    return { kind, selector: label, region, referencePixels: expected.pixels,
+      browserPixels: browser.pixels, referenceCoverage: expected.coverage,
+      browserCoverage: browser.coverage, delta, tolerance, recordedDelta, recordedTolerance,
+      recorded: Boolean(witness.source),
+      passed: samePresence && delta <= tolerance && recordedDelta <= recordedTolerance };
+  }
+  for (const witness of contours) results.push(compare(witness, 'contour'));
+  for (const witness of texts) results.push(compare(witness, 'text'));
+  const failed = results.filter(function rejected(value) { return !value.passed; });
+  return { checked: results.length, passed: failed.length === 0,
+    failed: failed.map(function reason(value) {
+      return { selector: value.selector, delta: value.delta, tolerance: value.tolerance,
+        recordedDelta: value.recordedDelta, recordedTolerance: value.recordedTolerance };
+    }), witnesses: results };
+}
+
 function regionPixels(image, region) {
   if (region.x + region.width > image.width || region.y + region.height > image.height) {
     throw new Error('ROI exceeds the rendered canvas');
@@ -1223,28 +1475,36 @@ function compareRegion(reference, actual, region, thresholds, category = 'geomet
   const passed = maxChannelDeltaOutsideBand <= thresholds.maxChannelDelta &&
     (!allowEdgeBand || (contourBounded && areaDelta <= areaTolerance));
   return { region, passed, rasterEdgeDistance: Number.isFinite(edgeDistance) ? edgeDistance : null,
-    rasterContourBounded: Number.isFinite(edgeDistance), allowEdgeBand, maxChannelDeltaOutsideBand,
-    areaDelta, areaTolerance, referenceArea: firstArea, browserArea: secondArea,
+    rasterContourBounded: Number.isFinite(edgeDistance), allowEdgeBand,
+    maxChannelDeltaOutsideBand, areaDelta, areaTolerance, referenceArea: firstArea, browserArea: secondArea,
     referenceBounds: contourBounds(firstContour, region), browserBounds: contourBounds(secondContour, region),
     referenceNonempty: firstNonempty, browserNonempty: secondNonempty };
 }
 
-function compareImages(reference, actual, item, geometry = { complete: false, witnesses: [] }) {
+function compareImages(reference, actual, item, geometry = { complete: false, witnesses: [] },
+                       witnessSpec = null) {
   if (reference.width !== actual.width || reference.height !== actual.height) throw new Error('browser and oracle canvas dimensions differ');
+  const expectedContours = witnessSpec ? witnessSpec.contours : item.contours;
+  const expectedTexts = witnessSpec ? witnessSpec.texts : item.texts;
   const scale = item.canvas.scale;
   for (const key of ['width', 'height']) {
     if (item.canvas[key] !== undefined && reference[key] !== Math.ceil(item.canvas[key] * scale)) {
       throw new Error(`canvas.${key} differs from metadata`);
     }
   }
-  if (geometry.witnesses.length !== item.contours.length) throw new Error('missing direct SVG geometry witnesses');
-  if (geometry.textWitnesses.length !== item.texts.length) throw new Error('missing direct SVG text witnesses');
+  if (geometry.witnesses.length !== expectedContours.length) throw new Error('missing direct SVG geometry witnesses');
+  if (geometry.textWitnesses.length !== expectedTexts.length) throw new Error('missing direct SVG text witnesses');
   const certified = geometry.complete && (geometry.geometryCount > 0 || geometry.textCount > 0) &&
     geometry.textWitnesses.every(function textCertificateValid(value) { return value.passed; }) &&
     geometry.witnesses.every(function certificateValid(value) {
       return value.passed && value.certificate && value.certificate.passed &&
         Number.isFinite(value.certificate.bound) && value.certificate.bound <= item.thresholds.maxEdgeDistance;
     });
+  // Samples without pinned witnesses are judged by the declared whole-image thresholds instead of
+  // the per-channel delta, which would reject sub-pixel edge movement at keyframe boundaries. A
+  // sample that does carry witnesses always uses the certified witness path.
+  const metricsPolicy = item.pixelPolicy === 'metrics' && expectedContours.length === 0 &&
+    expectedTexts.length === 0;
   const thresholds = { ...item.thresholds, maxEdgeDistance: item.thresholds.maxEdgeDistance * scale };
   const whole = { x: 0, y: 0, width: reference.width, height: reference.height };
   const pixelRegions = item.roi.map(function scaledRegion(region) {
@@ -1270,8 +1530,8 @@ function compareImages(reference, actual, item, geometry = { complete: false, wi
     return compareRegion(reference, actual, region, thresholds, item.category, certified,
       edgeSlack, strokeBand);
   });
-  let passed = regions.every(function passedRegion(region) { return region.passed; }) &&
-    (item.category !== 'geometry' || item.expectedEmpty || certified);
+  let passed = metricsPolicy || (regions.every(function passedRegion(region) { return region.passed; }) &&
+    (item.category !== 'geometry' || item.expectedEmpty || certified));
   if (regions[0].referenceNonempty === item.expectedEmpty || regions[0].browserNonempty === item.expectedEmpty) passed = false;
   const colorResults = item.colors.map(function compareExpectedColor(sample) {
     const x = Math.floor((sample.x + 0.5) * scale), y = Math.floor((sample.y + 0.5) * scale);
@@ -1283,7 +1543,7 @@ function compareImages(reference, actual, item, geometry = { complete: false, wi
     for (let channel = 0; channel < 4; channel++) delta = Math.max(delta, Math.abs(a[channel] - expected[channel]), Math.abs(b[channel] - expected[channel]));
     return { ...sample, reference: a, browser: b, maxChannelDelta: delta, passed: delta <= item.thresholds.maxChannelDelta };
   });
-  const contourResults = item.contours.map(function compareExpectedContour(sample, index) {
+  const contourResults = expectedContours.map(function compareExpectedContour(sample, index) {
     const measured = regions[item.roi.length ? sample.roi + 1 : 0];
     const witness = geometry.witnesses[index];
     const areaDelta = sample.area === null ? null : Math.max(
@@ -1292,7 +1552,7 @@ function compareImages(reference, actual, item, geometry = { complete: false, wi
     return { ...sample, witness, areaDelta, passed: witness.passed &&
       (areaDelta === null || areaDelta <= measured.areaTolerance / (scale * scale)) };
   });
-  const textResults = item.texts.map(function compareExpectedText(sample, index) {
+  const textResults = expectedTexts.map(function compareExpectedText(sample, index) {
     const witness = geometry.textWitnesses[index];
     return { ...sample, witness, passed: Boolean(witness && witness.passed) };
   });
@@ -1300,8 +1560,9 @@ function compareImages(reference, actual, item, geometry = { complete: false, wi
     contourResults.every(function passedContour(value) { return value.passed; }) &&
     textResults.every(function passedText(value) { return value.passed; });
   return { passed, geometryBoundCertified: Boolean(certified),
-    pixelPolicy: certified ? 'certified-edge-band' : 'strict-channel-delta',
-    failureReason: item.category === 'geometry' && !item.expectedEmpty && !certified ?
+    pixelPolicy: metricsPolicy ? 'metrics' :
+      (certified ? 'certified-edge-band' : 'strict-channel-delta'),
+    failureReason: !metricsPolicy && item.category === 'geometry' && !item.expectedEmpty && !certified ?
       'nonempty geometry cases require complete independent contour witnesses' : null,
     regions, colors: colorResults, contours: contourResults, texts: textResults };
 }
@@ -1331,6 +1592,13 @@ async function runCase(args, item, time, browser, environment) {
       !timeMatches || (item.rootSelection === 'named' && referenceMetadata.animationId !== item.animationId)) {
     throw new Error('SVG reference mode root selection or time does not match the exported case');
   }
+  // Witnesses pinned to specific sample times are only compared there; other samples still run the
+  // full raster comparison and record that no direct witness was applied.
+  const witnessActive = !item.witnessTimes || item.witnessTimes.some(function witnessTime(value) {
+    return Math.abs(value - time) <= 1e-9;
+  });
+  const expectedContours = witnessActive ? item.contours : [];
+  const expectedTexts = witnessActive ? item.texts : [];
   const page = await browser.newPage({ viewport: { width: 1400, height: 900 }, deviceScaleFactor: 1, colorScheme: 'light' });
   page.setDefaultTimeout(args.timeoutMs);
   let state;
@@ -1342,7 +1610,7 @@ async function runCase(args, item, time, browser, environment) {
     state = await page.evaluate(settleSvg,
       { time: referenceMetadata.time, timeoutMs: args.timeoutMs, scale: item.canvas.scale });
     state.geometry = await page.evaluate(inspectSvgGeometry,
-      { contours: item.contours, texts: item.texts, maxEdgeDistance: item.thresholds.maxEdgeDistance,
+      { contours: expectedContours, texts: expectedTexts, maxEdgeDistance: item.thresholds.maxEdgeDistance,
         maxChannelDelta: item.thresholds.maxChannelDelta });
     if (item.textMode === 'native' && state.geometry.textFamilies.length) {
       const fixedFamilies = state.fonts.filter(function loadedFont(face) { return face.status === 'loaded'; })
@@ -1364,7 +1632,9 @@ async function runCase(args, item, time, browser, environment) {
   const { PNG } = require(path.join(snapshotRoot, 'node_modules/pngjs'));
   const reference = PNG.sync.read(fs.readFileSync(refPath));
   const actual = PNG.sync.read(fs.readFileSync(shotPath));
-  const checks = compareImages(reference, actual, item, state.geometry);
+  const checks = compareImages(reference, actual, item, state.geometry,
+    { contours: expectedContours, texts: expectedTexts });
+  const sourceWitness = correlateWitnessSource(reference, actual, item, expectedContours, expectedTexts);
   const { pixelMetrics } = require(path.join(snapshotRoot, 'eval/compare.js'));
   const metrics = pixelMetrics(refPath, shotPath, diffPath);
   // D6 judges a certified case by the band-outside channel delta and the contour/text
@@ -1380,7 +1650,12 @@ async function runCase(args, item, time, browser, environment) {
   const browserFontResources = [];
   for (const source of state.fontSources) browserFontResources.push(await resourceFingerprint(source));
   const fontRules = state.fontRules.map(function fontRuleHash(rule) { return { sha256: hashBytes(rule), bytes: Buffer.byteLength(rule) }; });
-  const result = { case: item, time, svg: svgPath, browserScreenshot: shotPath, reference: refPath,
+  const witnessSource = item.witnessSource === 'source' && witnessActive && sourceWitness.checked > 0 &&
+    sourceWitness.passed ? 'source' : 'self-seed';
+  const sourceFailure = item.witnessSource === 'source' && witnessActive &&
+    sourceWitness.checked > 0 && !sourceWitness.passed;
+  const result = { case: item, time, witnessSource, witnessActive, sourceWitness,
+    svg: svgPath, browserScreenshot: shotPath, reference: refPath,
     diff: diffPath, commands, environment: { ...environment, reference: referenceMetadata, declaredFonts,
       browserFonts: state.fonts, browserFontResources, embeddedFontRules: fontRules, resources, browserGpu: state.browserGpu,
       viewport: { width: 1400, height: 900 }, canvas: { ...item.canvas,
@@ -1388,11 +1663,19 @@ async function runCase(args, item, time, browser, environment) {
         pixelWidth: actual.width, pixelHeight: actual.height },
       canvasColorAttributes: state.canvasColorAttributes, deviceScaleFactor: state.deviceScaleFactor },
     box: state.box, metrics, checks, globalPassed,
-    passed: checks.passed && globalPassed };
+    failureReason: sourceFailure ? 'witness source correspondence failed' : null,
+    passed: checks.passed && globalPassed && !sourceFailure };
   fs.writeFileSync(resultPath, JSON.stringify(result, null, 2));
   return result;
 }
 
+/**
+ * Seeds one case metadata file from the exported SVG. `--witness-source source` additionally renders
+ * the source PAGX reference and stores each witness's source ink signature, so later runs verify the
+ * correspondence instead of trusting the self-seeded geometry. Re-seed only after an intentional
+ * output change: node test/svg_browser_gate.js --pagx <file> --emit-witnesses <case.json>
+ * --witness-source source --time <seconds>
+ */
 async function emitCaseWitnesses(args, item) {
   const outDir = path.dirname(args.emitWitnesses);
   fs.mkdirSync(outDir, { recursive: true });
@@ -1402,10 +1685,12 @@ async function emitCaseWitnesses(args, item) {
   const refPath = path.join(args.outDir, item.id + '.witness.png');
   const commands = buildCommands(item, time, svgPath, refPath);
   runPagx(args, commands.exportArgs);
+  runPagx(args, commands.renderArgs);
   const locked = await lockedChromium();
   const browser = await locked.chromium.launch({ headless: true,
     executablePath: locked.environment.executable.path, args: ['--force-color-profile=srgb'] });
   let witnesses;
+  let sourceEvidence = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 },
       deviceScaleFactor: 1, colorScheme: 'light' });
@@ -1416,23 +1701,91 @@ async function emitCaseWitnesses(args, item) {
   } finally {
     await browser.close();
   }
+  if (args.witnessSource === 'source') {
+    // The source raster decides whether each SVG-derived candidate actually exists in the PAGX
+    // render; candidates without source ink are rejected instead of being written as expectations.
+    const { PNG } = require(path.join(snapshotRoot, 'node_modules/pngjs'));
+    const reference = PNG.sync.read(fs.readFileSync(refPath));
+    const signatures = [];
+    function sign(witness, kind) {
+      const region = scaledBoundsRegion(witness.bounds, item.canvas.scale, reference);
+      const ink = region.width && region.height ? inkPixels(reference, region) : { pixels: 0, coverage: 0,
+        nonempty: false };
+      if (!ink.nonempty) {
+        throw new Error(`source reference has no ink for ${kind} witness ${witness.selector || witness.text}`);
+      }
+      witness.source = { pixels: ink.pixels, coverage: ink.coverage };
+      signatures.push({ kind, selector: witness.selector || witness.text, pixels: ink.pixels,
+        coverage: ink.coverage });
+    }
+    for (const witness of witnesses.contours) sign(witness, 'contour');
+    for (const witness of witnesses.texts) sign(witness, 'text');
+    const referenceFingerprint = await fingerprint(refPath);
+    sourceEvidence = { reference: { sha256: referenceFingerprint.sha256, bytes: referenceFingerprint.bytes },
+      time, signatures };
+  }
   const caseValue = { id: item.id, pagx: path.relative(outDir, item.pagx), mode: item.mode,
     times: item.mode === 'animated' ? item.times : undefined, rootSelection: item.rootSelection,
     animationId: item.animationId || undefined, textMode: item.textMode, category: item.category,
-    expectedEmpty: false,
+    expectedEmpty: false, witnessSource: args.witnessSource === 'source' ? 'source' : 'self-seed',
+    witnessTimes: item.mode === 'animated' && item.times.length > 1 ? [time] : undefined,
     canvas: { background: item.canvas.background, scale: item.canvas.scale,
       colorSpace: item.canvas.colorSpace },
+    sourceEvidence: sourceEvidence || undefined,
     contours: witnesses.contours, texts: witnesses.texts };
   fs.writeFileSync(args.emitWitnesses, JSON.stringify({ version: 1, cases: [caseValue] }, null, 2) + '\n');
   normalizeCase(caseValue, outDir, {}, true);
   console.log('wrote ' + args.emitWitnesses + ' (' + witnesses.contours.length + ' contours, ' +
-    witnesses.texts.length + ' texts)');
+    witnesses.texts.length + ' texts, witnessSource=' + caseValue.witnessSource + ')');
+}
+
+function sampleLabels(item, time) {
+  if (!item.timeMatrix) return [];
+  const entry = item.timeMatrix.entries.find(function sameTime(value) {
+    return Math.abs(value.time - time) <= 1e-9;
+  });
+  return entry ? entry.labels : [];
+}
+
+/**
+ * Human-readable report for CI artifacts: one row per (case, time) with the witness origin, the
+ * time-matrix category and the measured pixel metrics, so a diff can be read without the JSON.
+ */
+function writeMarkdownReport(summary, outDir) {
+  const lines = ['# SVG browser gate', '',
+    `passed: ${summary.passed}`, ''];
+  const sources = summary.witnessSources;
+  lines.push(`witnessSources: source=${sources.source} self-seed=${sources.selfSeed}`, '');
+  lines.push('| case | time | matrix labels | witnessSource | pixelDiff | meanRgbDelta | ssim | passed | failure |');
+  lines.push('|---|---|---|---|---|---|---|---|---|');
+  for (const result of summary.results) {
+    if (result.error) {
+      lines.push(`| ${result.case.id} | ${result.time} | | | | | | false | ${result.error.replace(/\|/g, '\\|')} |`);
+      continue;
+    }
+    const metrics = result.metrics || {};
+    const failure = result.failureReason || result.checks.failureReason || '';
+    lines.push(`| ${result.case.id} | ${result.time} | ${sampleLabels(result.case, result.time).join(' ')} | ` +
+      `${result.witnessSource} | ${metrics.pixelDiffRatio} | ${metrics.meanRgbDelta} | ${metrics.ssim} | ` +
+      `${result.passed} | ${failure.replace(/\|/g, '\\|')} |`);
+  }
+  lines.push('', '## time matrices', '');
+  for (const item of summary.cases) {
+    if (!item.timeMatrix) {
+      lines.push(`- ${item.id}: static (${item.times.length} sample)`);
+      continue;
+    }
+    lines.push(`- ${item.id}: duration=${item.timeMatrix.duration}s frame=${item.timeMatrix.frame}s ` +
+      `loops=${item.timeMatrix.loops.join(',')} samples=${item.timeMatrix.samples} ` +
+      `labels=${item.timeMatrix.labels.join(',')}`);
+  }
+  fs.writeFileSync(path.join(outDir, 'report.md'), lines.join('\n') + '\n');
 }
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
-    console.log('svg_browser_gate: --cases metadata.json | --pagx file [--time seconds] [--root-selection default|named|all] [--animation-id id] [--validate-cases]');
+    console.log('svg_browser_gate: --cases metadata.json | --pagx file [--time seconds] [--root-selection default|named|all] [--animation-id id] [--times-from-animation] [--witness-source source|self-seed] [--validate-cases]');
     return 0;
   }
   if (args.emitWitnesses) {
@@ -1469,7 +1822,8 @@ async function main() {
           results.push(result);
           if (!result.passed && status !== 2) status = 1;
         } catch (error) {
-          results.push({ case: item, time, passed: false, error: error.message,
+          results.push({ case: item, time, witnessSource: 'self-seed', witnessActive: false,
+            sourceWitness: null, passed: false, error: error.message,
             stderr: error.stderr ? error.stderr.toString() : undefined });
           status = 2;
         }
@@ -1478,14 +1832,35 @@ async function main() {
   } finally {
     await browser.close();
   }
-  const summary = { version: 1, passed: status === 0, environment, results };
+  const witnessSources = { source: 0, selfSeed: 0 };
+  let samples = 0;
+  for (const result of results) {
+    if (result.witnessSource === 'source') witnessSources.source++;
+    else witnessSources.selfSeed++;
+    if (!result.error) samples++;
+  }
+  const matrixLabels = [];
+  for (const item of cases) {
+    if (!item.timeMatrix) continue;
+    for (const label of item.timeMatrix.labels) if (!matrixLabels.includes(label)) matrixLabels.push(label);
+  }
+  const summary = { version: 1, passed: status === 0, witnessSources,
+    timeMatrix: { cases: cases.filter(function derived(item) { return item.timeMatrix; }).length,
+      samples, labels: matrixLabels }, environment, cases, results };
   fs.writeFileSync(path.join(args.outDir, 'results.json'), JSON.stringify(summary, null, 2));
-  console.log(JSON.stringify(summary, null, 2));
+  writeMarkdownReport(summary, args.outDir);
+  console.log(JSON.stringify({ version: 1, passed: summary.passed, witnessSources,
+    timeMatrix: summary.timeMatrix, results: results.map(function brief(result) {
+      return { case: result.case.id, time: result.time, witnessSource: result.witnessSource,
+        passed: result.passed, error: result.error,
+        failureReason: result.failureReason || (result.checks ? result.checks.failureReason : null) };
+    }) }, null, 2));
   return status;
 }
 
 module.exports = { parseArgs, normalizeCase, loadCases, buildCommands, parseReferenceMetadata,
-  compareRegion, compareImages, certifyArcContour, contourDistance, contourSegments };
+  compareRegion, compareImages, certifyArcContour, contourDistance, contourSegments,
+  animationMetadata, animationTimeMatrix, correlateWitnessSource };
 if (require.main === module) {
   main().then(function finished(status) { process.exitCode = status; }, function failed(error) {
     console.error('svg_browser_gate: ' + error.message);

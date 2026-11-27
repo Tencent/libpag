@@ -1167,6 +1167,7 @@ if (PAG_BUILD_CLI)
     # Cases default to resources/layout/constraint_textbox.pagx; override with SVG_BROWSER_CASES.
     add_custom_target(SVGBrowserTest
             COMMAND ${CMAKE_COMMAND} -E env PAGX_BIN=$<TARGET_FILE:pagx-cli>
+            SVG_BROWSER_OUT=${CMAKE_CURRENT_SOURCE_DIR}/test/out/svg-browser-static
             bash ${CMAKE_CURRENT_SOURCE_DIR}/test/run_svg_browser_gate.sh
             --cases ${CMAKE_CURRENT_SOURCE_DIR}/resources/cli/svg_browser_static_cases.json
             DEPENDS pagx-cli
@@ -1178,6 +1179,7 @@ if (PAG_BUILD_CLI)
     # against the runtime renderer and allows the documented 0.25px edge band outside the glyphs.
     add_custom_target(SVGBrowserTextTest
             COMMAND ${CMAKE_COMMAND} -E env PAGX_BIN=$<TARGET_FILE:pagx-cli>
+            SVG_BROWSER_OUT=${CMAKE_CURRENT_SOURCE_DIR}/test/out/svg-browser-text
             bash ${CMAKE_CURRENT_SOURCE_DIR}/test/run_svg_browser_gate.sh
             --cases ${CMAKE_CURRENT_SOURCE_DIR}/resources/cli/svg_browser_text_case.json
             DEPENDS pagx-cli
@@ -1185,33 +1187,23 @@ if (PAG_BUILD_CLI)
             USES_TERMINAL
             COMMENT "Running the certified SVG text case in fixed Chromium")
 
-    # D6 animated gate: pauses SMIL at 0.5s in the browser and compares against the runtime
-    # renderer evaluated at the same time.
+    # D6 animated gate: pauses SMIL in the browser and compares against the runtime renderer at the
+    # same time. Every case derives its samples from its own Animation metadata: t=0, one frame on
+    # both sides of each keyframe boundary, interval midpoints, the duration end, the loop/pingPong
+    # seam and the second period.
     add_custom_target(SVGBrowserAnimTest
             COMMAND ${CMAKE_COMMAND} -E env PAGX_BIN=$<TARGET_FILE:pagx-cli>
             SVG_BROWSER_OUT=${CMAKE_CURRENT_SOURCE_DIR}/test/out/svg-browser-anim-gate
             bash ${CMAKE_CURRENT_SOURCE_DIR}/test/run_svg_browser_gate.sh
-            ${CMAKE_CURRENT_SOURCE_DIR}/resources/cli/svg_browser_anim.pagx@0.5
-            ${CMAKE_CURRENT_SOURCE_DIR}/resources/cli/svg_browser_stop_anim.pagx@0.5
-            ${CMAKE_CURRENT_SOURCE_DIR}/resources/cli/svg_browser_grad_anim.pagx@0.5
-            ${CMAKE_CURRENT_SOURCE_DIR}/resources/cli/svg_browser_text_anim.pagx@0.5
-            ${CMAKE_CURRENT_SOURCE_DIR}/resources/cli/svg_browser_star_anim.pagx@0.5
-            ${CMAKE_CURRENT_SOURCE_DIR}/resources/cli/svg_browser_rect_trim_anim.pagx@0.5
-            ${CMAKE_CURRENT_SOURCE_DIR}/resources/cli/svg_browser_round_corner_anim.pagx@0.5
-            ${CMAKE_CURRENT_SOURCE_DIR}/resources/cli/svg_browser_ellipse_trim_anim.pagx@0.5
-            ${CMAKE_CURRENT_SOURCE_DIR}/resources/cli/svg_browser_trim_anim.pagx@0.5
-            ${CMAKE_CURRENT_SOURCE_DIR}/resources/cli/svg_browser_corner_anim.pagx@0.5
-            ${CMAKE_CURRENT_SOURCE_DIR}/resources/cli/svg_browser_layer_x_anim.pagx@0.5
-            ${CMAKE_CURRENT_SOURCE_DIR}/resources/cli/svg_browser_layer_rotate_anim.pagx@0.25
-            ${CMAKE_CURRENT_SOURCE_DIR}/resources/cli/svg_browser_shadow_anim.pagx@0.5
+            --cases ${CMAKE_CURRENT_SOURCE_DIR}/resources/cli/svg_browser_anim_matrix_cases.json
             DEPENDS pagx-cli
             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
             USES_TERMINAL
-            COMMENT "Running animated SVG browser-fidelity gate in fixed Chromium")
+            COMMENT "Running the animated SVG browser-fidelity matrix in fixed Chromium")
 
-    # Certified animated cases: each case declares the geometry/text witnesses at its sampled time,
-    # so the gate can apply the 0.25px edge band and per-pixel certificate instead of whole-image
-    # means.
+    # Certified animated cases: the witnesses are source-corroborated and pinned to 0.5s, where the
+    # gate applies the 0.25px edge band and per-pixel certificate. Every other sample of the
+    # metadata-derived matrix is judged by the case thresholds so the whole timeline stays gated.
     add_custom_target(SVGBrowserAnimCertifiedTest
             COMMAND ${CMAKE_COMMAND} -E env PAGX_BIN=$<TARGET_FILE:pagx-cli>
             SVG_BROWSER_OUT=${CMAKE_CURRENT_SOURCE_DIR}/test/out/svg-browser-anim-cert
