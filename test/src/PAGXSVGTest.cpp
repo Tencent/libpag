@@ -2950,6 +2950,41 @@ PAGX_TEST(PAGXSVGTest, SVGExport_MaskContour) {
   SaveFile(svg, "PAGXSVGTest/svg_export_mask_contour.svg");
 }
 
+// A mask layer can carry its own mask. The inner def is emitted before the outer one and referenced
+// by the body wrapper, so the nested coverage applies instead of being ignored.
+PAGX_TEST(PAGXSVGTest, SVGExport_NestedMaskAppliesInnerCoverage) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* inner = doc->makeNode<pagx::Layer>("innerMask");
+  auto* innerRect = doc->makeNode<pagx::Rectangle>("innerRect");
+  innerRect->position = {100, 100};
+  innerRect->size = {80, 80};
+  inner->contents = {innerRect, MakeSolidFillSVG(doc.get(), 1, 1, 1)};
+
+  auto* outer = doc->makeNode<pagx::Layer>("outerMask");
+  auto* outerRect = doc->makeNode<pagx::Rectangle>("outerRect");
+  outerRect->position = {100, 100};
+  outerRect->size = {140, 140};
+  outer->contents = {outerRect, MakeSolidFillSVG(doc.get(), 1, 1, 1)};
+  outer->mask = inner;
+  outer->maskType = pagx::MaskType::Alpha;
+
+  auto* owner = doc->makeNode<pagx::Layer>("owner");
+  auto* rect = doc->makeNode<pagx::Rectangle>("rect");
+  rect->position = {100, 100};
+  rect->size = {160, 160};
+  owner->contents = {rect, MakeSolidFillSVG(doc.get(), 1, 0, 0)};
+  owner->mask = outer;
+  doc->layers.push_back(owner);
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty()) << svg;
+  EXPECT_NE(svg.find("<mask id=\"innerMask_a\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("<mask id=\"outerMask_a\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("mask=\"url(#innerMask_a)\""), std::string::npos) << svg;
+  // The inner def must be closed before the outer one starts, or the XML nests one def in another.
+  EXPECT_LT(svg.find("<mask id=\"innerMask_a\""), svg.find("<mask id=\"outerMask_a\"")) << svg;
+}
+
 // A mask layer authored under a different parent is still only a mask: it must not be painted a
 // second time as ordinary content of that parent.
 PAGX_TEST(PAGXSVGTest, SVGExport_CrossParentMaskIsNotPaintedAsContent) {

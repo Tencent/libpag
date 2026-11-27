@@ -726,6 +726,9 @@ class SVGWriterContext {
     }
   };
   std::unordered_map<MaskDefKey, std::string, MaskDefKeyHash> emittedMaskDefs = {};
+  // Defs currently being built. A mask that (directly or through a chain) references itself while
+  // its own body is emitted would recurse forever, so the second entry is rejected.
+  std::unordered_set<MaskDefKey, MaskDefKeyHash> emittingMaskDefs = {};
 
  private:
   int nextDefId = 0;
@@ -862,6 +865,9 @@ class SVGWriter {
  private:
   SVGBuilder* _defs = nullptr;
   SVGWriterContext* _context = nullptr;
+  // Def id of the mask that applies to the mask body currently being written (a mask layer can
+  // itself be masked). Empty when the body needs no inner mask.
+  std::string _nestedMaskRef = {};
   int _indentSpaces = 2;
   bool _convertTextToPath = true;
   bool _nativeText = false;
@@ -3018,6 +3024,11 @@ std::string SVGWriter::writeMaskOrClipDef(const Layer* maskLayer, const Layer* o
   // `<clipPath id="m">`). Suffix the layer id with a MaskType-specific tag so each
   // (layer, maskType) pair has a unique element id in <defs>, regardless of whether the
   // layer carries a user-assigned id.
+  if (!_context->emittingMaskDefs.insert(key).second) {
+    addWarning("mask '" + (maskLayer->id.empty() ? std::string("(unnamed)") : maskLayer->id) +
+               "' participates in a mask cycle; the inner reference is dropped.");
+    return {};
+  }
   std::string defId;
   if (maskLayer->id.empty()) {
     defId = generateId(idPrefix);
@@ -3041,6 +3052,12 @@ std::string SVGWriter::writeMaskOrClipDef(const Layer* maskLayer, const Layer* o
   // to a zero preferred size and the mask body is emitted empty.
   auto* layoutMask = static_cast<LayoutNode*>(const_cast<Layer*>(maskLayer));
   layoutMask->updateSize(_layoutContext);
+  // A mask body can itself be masked. The inner def must exist before the outer <mask> start tag
+  // is written, because a def cannot be nested inside another def's body.
+  std::string nestedMaskId = {};
+  if (!isClipPath && hasValidMask(maskLayer)) {
+    nestedMaskId = writeMaskDef(maskLayer->mask, maskLayer, maskLayer->maskType);
+  }
   SVGBuilder paintDefs(true, _indentSpaces, 0, 4096, _context->xmlBudget);
   _defs->openElement(tag);
   _defs->addAttribute("id", defId);
@@ -3052,6 +3069,7 @@ std::string SVGWriter::writeMaskOrClipDef(const Layer* maskLayer, const Layer* o
                          _doc, _bakeUnsupported, _rasterScale, _warnings, _animWriter.plan(),
                          _rejectUnsupported, _animationStrict, _diagnostics, _budget, _nativeText);
   nestedWriter._maskContentTransform = maskRelativeMatrix(maskLayer, owner);
+  nestedWriter._nestedMaskRef = nestedMaskId;
   nestedWriter._clipPathContent = isClipPath;
   nestedWriter.BeginLayerInstance(currentScopePath());
   (nestedWriter.*writer)(*_defs, maskLayer);
@@ -3063,6 +3081,7 @@ std::string SVGWriter::writeMaskOrClipDef(const Layer* maskLayer, const Layer* o
     _defs->addRawContent(paintDefsStr);
   }
   _context->emittedMaskDefs[key] = defId;
+  _context->emittingMaskDefs.erase(key);
   return defId;
 }
 
@@ -3084,8 +3103,8 @@ void SVGWriter::writeMaskContent(SVGBuilder& out, const Layer* layer) {
   }
   const char* blendStr =
       layer->blendMode != BlendMode::Normal ? BlendModeToSVGString(layer->blendMode) : nullptr;
-  bool needsWrapper =
-      !transform.empty() || layer->alpha < 1.0f || !filterId.empty() || blendStr != nullptr;
+  bool needsWrapper = !transform.empty() || layer->alpha < 1.0f || !filterId.empty() ||
+                      blendStr != nullptr || !_nestedMaskRef.empty();
   if (needsWrapper) {
     out.openElement("g");
     if (!transform.empty()) {
@@ -3099,6 +3118,9 @@ void SVGWriter::writeMaskContent(SVGBuilder& out, const Layer* layer) {
     }
     if (!filterId.empty()) {
       out.addAttribute("filter", "url(#" + filterId + ")");
+    }
+    if (!_nestedMaskRef.empty()) {
+      out.addAttribute("mask", "url(#" + _nestedMaskRef + ")");
     }
     out.closeElementStart();
   }
