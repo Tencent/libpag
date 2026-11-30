@@ -561,42 +561,77 @@ Matrix3D EvalMatrix3DChannel(const Channel* ch, Frame frame, const Matrix3D& fal
   return v != nullptr ? *v : fallback;
 }
 
-// Pivot of a fixed-point matrix channel: the point every key rotates about. Taken from the keys
-// rather than from the evaluated frame, so the emitted function list has the same shape at every
-// stop - an identity key has no unique fixed point on its own, and the runtime adopts its partner's
-// pivot in that case. Returns false when the keys disagree, which is the runtime's own signal to
-// fall back to a linear translation.
-bool FindSharedMatrixPivot(const Channel* channel, Point* pivot) {
+// Mirrors LerpKeyframeValueWithMode<Matrix>: one segment is spelled from a fixed point only when
+// both of its keys share one, or when one of them is the identity pose and the other supplies one.
+// A key that merely fails to produce a fixed point is not identity - a pure translation has none -
+// and for that segment the runtime falls back to a linearly interpolated translation, so claiming a
+// pivot there would swallow the translation.
+bool SegmentMatrixPivot(const Keyframe<Matrix>& from, const Keyframe<Matrix>& to, Point* pivot) {
+  Point fromPivot = {};
+  Point toPivot = {};
+  const bool fromHas = SolveMatrixFixedPoint(from.value, &fromPivot.x, &fromPivot.y);
+  const bool toHas = SolveMatrixFixedPoint(to.value, &toPivot.x, &toPivot.y);
+  if (fromHas && toHas) {
+    // The runtime requires both centres to agree to within half a pixel.
+    if (std::abs(fromPivot.x - toPivot.x) < 0.5f && std::abs(fromPivot.y - toPivot.y) < 0.5f) {
+      *pivot = fromPivot;
+      return true;
+    }
+    return false;
+  }
+  if (toHas && IsIdentityTransform(from.value)) {
+    *pivot = toPivot;
+    return true;
+  }
+  if (fromHas && IsIdentityTransform(to.value)) {
+    *pivot = fromPivot;
+    return true;
+  }
+  return false;
+}
+
+// Pivot shared by every segment of the channel.
+//
+// The runtime decides the mode per key pair, but one CSS rule carries one chain: at a shared key the
+// chain's parameters are single values, so two segments rotating about different centres - or a
+// pivot segment next to a linear one - cannot both be spelled. Such a channel keeps the linear
+// translation for every stop, which is the runtime's own fallback for a segment without a pivot;
+// the per-segment case stays a documented support boundary rather than being papered over with
+// extra stops.
+bool ChannelMatrixPivot(const Channel* channel, Point* pivot) {
   if (channel == nullptr || channel->valueType() != ChannelValueType::Matrix) {
     return false;
   }
-  bool found = false;
+  const auto& keys = static_cast<const TypedChannel<Matrix>*>(channel)->keyframes;
+  if (keys.size() < 2) {
+    return false;
+  }
   Point shared = {};
-  for (const auto& key : static_cast<const TypedChannel<Matrix>*>(channel)->keyframes) {
-    Point candidate = {};
-    if (!SolveMatrixFixedPoint(key.value, &candidate.x, &candidate.y)) {
+  for (size_t index = 0; index + 1 < keys.size(); ++index) {
+    Point segment = {};
+    if (!SegmentMatrixPivot(keys[index], keys[index + 1], &segment)) {
+      // One segment already needs the linear form, so the rule cannot carry a chain.
+      return false;
+    }
+    if (index == 0) {
+      shared = segment;
       continue;
     }
-    if (!found) {
-      shared = candidate;
-      found = true;
-      continue;
-    }
-    if (std::abs(shared.x - candidate.x) > 0.5f || std::abs(shared.y - candidate.y) > 0.5f) {
+    if (std::abs(shared.x - segment.x) >= 0.5f || std::abs(shared.y - segment.y) >= 0.5f) {
       return false;
     }
   }
-  if (found) {
-    *pivot = shared;
-  }
-  return found;
+  *pivot = shared;
+  return true;
 }
 
 // Per-rule bookkeeping for a matrix channel. `DecomposeAffine` reports every angle inside
-// (-180, 180], so a turn that crosses that boundary would otherwise be interpolated the long way
-// round: consecutive stops have to keep accumulating the angle.
+// (-180, 180], so consecutive stops have to accumulate: the direction of each step is taken from the
+// raw pair, exactly like MixDecomposed wraps its rotDiff, and only then added to the running total.
+// Comparing the total against the raw angle instead flips an exact half turn.
 struct MatrixAngleState {
   bool hasPrevious = false;
+  float previousRawDegrees = 0.0f;
   float previousDegrees = 0.0f;
 };
 
@@ -605,42 +640,42 @@ struct MatrixAngleState {
 //    a reflection and refuses to interpolate at all when an endpoint is singular;
 //  - a function list interpolates one factor at a time, which is exactly what the runtime's
 //    DecomposeAffine / MixDecomposed pair does, so the browser never re-derives anything.
-// `pivot` spells the runtime's fixed-point mode: the conjugation keeps the translation consistent
-// with the rotation at every stop, so the whole curve needs no extra stop.
-std::string FormatDecomposedMatrixCss(const Matrix& matrix, MatrixAngleState* angleState,
-                                      const Point* pivot) {
+//
+// Both the layer anchor and a fixed-point channel are spelled as translations *around* the
+// interpolated body, never mixed into it: baking either one into the endpoint translation is what
+// drags the centre of a rotation along a chord between stops.
+std::string FormatDecomposedMatrixCss(const Matrix& matrix, const Point& anchor, const Point* pivot,
+                                      MatrixAngleState* angleState) {
   auto components = DecomposeAffine(matrix.a, matrix.b, matrix.c, matrix.d, matrix.tx, matrix.ty);
   static constexpr float RadiansToDegrees = 57.29577951308232f;
-  float degrees = components.rotation * RadiansToDegrees;
+  const float rawDegrees = components.rotation * RadiansToDegrees;
+  float degrees = rawDegrees;
   if (angleState != nullptr) {
     if (angleState->hasPrevious) {
-      // MixDecomposed takes the shortest arc, so each emitted step stays inside (-180, 180].
-      while (degrees - angleState->previousDegrees > 180.0f) {
-        degrees -= 360.0f;
+      float delta = rawDegrees - angleState->previousRawDegrees;
+      if (delta > 180.0f) {
+        delta -= 360.0f;
+      } else if (delta < -180.0f) {
+        delta += 360.0f;
       }
-      while (degrees - angleState->previousDegrees < -180.0f) {
-        degrees += 360.0f;
-      }
+      degrees = angleState->previousDegrees + delta;
     }
     angleState->hasPrevious = true;
+    angleState->previousRawDegrees = rawDegrees;
     angleState->previousDegrees = degrees;
   }
-  std::string transform = {};
-  if (pivot != nullptr) {
-    transform =
-        "translate(" + CssFloatToString(pivot->x) + "px, " + CssFloatToString(pivot->y) + "px) ";
-  } else {
-    transform = "translate(" + CssFloatToString(components.translateX) + "px, " +
-                CssFloatToString(components.translateY) + "px) ";
-  }
-  transform += "rotate(" + CssFloatToString(degrees) + "deg) skewX(" +
-               CssFloatToString(components.skew * RadiansToDegrees) + "deg) scale(" +
-               CssFloatToString(components.scaleX) + ", " + CssFloatToString(components.scaleY) +
-               ")";
-  if (pivot != nullptr) {
-    transform +=
-        " translate(" + CssFloatToString(-pivot->x) + "px, " + CssFloatToString(-pivot->y) + "px)";
-  }
+  Point lead = pivot != nullptr ? *pivot : Point{components.translateX, components.translateY};
+  Point tail = pivot != nullptr ? Point{-pivot->x, -pivot->y} : Point{0.0f, 0.0f};
+  lead.x += anchor.x;
+  lead.y += anchor.y;
+  tail.x -= anchor.x;
+  tail.y -= anchor.y;
+  std::string transform = "translate(" + CssFloatToString(lead.x) + "px, " +
+                          CssFloatToString(lead.y) + "px) rotate(" + CssFloatToString(degrees) +
+                          "deg) skewX(" + CssFloatToString(components.skew * RadiansToDegrees) +
+                          "deg) scale(" + CssFloatToString(components.scaleX) + ", " +
+                          CssFloatToString(components.scaleY) + ") translate(" +
+                          CssFloatToString(tail.x) + "px, " + CssFloatToString(tail.y) + "px)";
   return transform;
 }
 
@@ -2693,28 +2728,21 @@ void EmitTransformCssAtFrame(const DomTargetBundle& bundle, const BundleChannelS
     if (chSet.matrixCh != nullptr) {
       Matrix staticMatrix = hostLayer != nullptr ? hostLayer->matrix : Matrix::Identity();
       auto matrix = EvalMatrixChannel(chSet.matrixCh, t, staticMatrix);
-      // The anchor conjugates the affine part, exactly as the runtime and the static
-      // LayerTransformCSS do: without it the layer orbits its own origin instead of turning in place.
-      // A 2D layer has an identity projection row, so only the translation column comes back.
+      // The anchor is a conjugation of its own and stays outside the interpolated body: the runtime
+      // interpolates the matrix first and applies the anchor to the result, so baking it into the
+      // endpoint translations would drag a rotation's centre along a chord.
+      Point anchor = {};
       if (hostLayer != nullptr) {
-        const auto anchored = ApplyAnchorToMatrix(LiftMatrixToMatrix3D(matrix, 0.0f),
-                                                  hostLayer->anchor, hostLayer->anchorZ);
-        matrix.tx = anchored.values[12];
-        matrix.ty = anchored.values[13];
+        anchor.x = hostLayer->anchor.x;
+        anchor.y = hostLayer->anchor.y;
       }
-      // A fixed-point channel carries its pivot through the whole chain, so the emitted functions
-      // stay a conjugation instead of a linearly interpolated translation.
+      // A fixed-point segment carries its pivot the same way, as a conjugation around the body.
       Point pivot = {};
       const Point* pivotRef = nullptr;
-      if (chSet.matrixCh->pivotInterpolation && FindSharedMatrixPivot(chSet.matrixCh, &pivot)) {
-        // The anchor shifts the pivot into the space the emitted matrix lives in.
-        if (hostLayer != nullptr) {
-          pivot.x += hostLayer->anchor.x;
-          pivot.y += hostLayer->anchor.y;
-        }
+      if (chSet.matrixCh->pivotInterpolation && ChannelMatrixPivot(chSet.matrixCh, &pivot)) {
         pivotRef = &pivot;
       }
-      matrixPart = FormatDecomposedMatrixCss(matrix, matrixAngle, pivotRef);
+      matrixPart = FormatDecomposedMatrixCss(matrix, anchor, pivotRef, matrixAngle);
     } else if (hostLayer != nullptr) {
       matrixPart = LayerTransformCSS(hostLayer);
     }

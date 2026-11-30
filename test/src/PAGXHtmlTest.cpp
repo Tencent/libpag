@@ -5046,6 +5046,84 @@ CLI_TEST(PAGXHtmlTest, AnimationMatrixPivotChannelKeepsItsPivot) {
   EXPECT_NE(html.find("translate(-160px, -100px)"), std::string::npos) << html;
 }
 
+// A key that merely has no fixed point is not the identity pose: a pure translation still has to
+// reach the last stop, or the pivot chain would spell it as the identity and drop the movement.
+CLI_TEST(PAGXHtmlTest, AnimationMatrixPivotDoesNotSwallowATranslation) {
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadAndConvert(ProjectPath::Absolute("resources/pagx_to_html/animations/layer/"
+                                                   "04g_matrix_pivot_then_translate.pagx"),
+                             options);
+  ASSERT_FALSE(html.empty());
+  // The segment has no shared fixed point, so both stops carry their own decomposed translation.
+  EXPECT_NE(html.find("translate(60px, 0px)"), std::string::npos) << html;
+  EXPECT_EQ(html.find("translate(-100px, -100px)"), std::string::npos) << html;
+}
+
+// The layer anchor is a conjugation of the interpolated matrix, so it has to stay outside the
+// body: baking it into the endpoint translations drags a rotation's centre along a chord.
+CLI_TEST(PAGXHtmlTest, AnimationMatrixAnchorStaysOutsideTheInterpolation) {
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadAndConvert(ProjectPath::Absolute("resources/pagx_to_html/animations/layer/"
+                                                   "04i_matrix_rotation_with_anchor.pagx"),
+                             options);
+  ASSERT_FALSE(html.empty());
+  auto last = KeyframeStopOf(html, "id=\"anchorSpin\"", "100%");
+  ASSERT_FALSE(last.empty()) << html;
+  // Anchor (100, 100) around a quarter turn about the origin: the chain keeps the anchor explicit.
+  EXPECT_NE(last.find("rotate(90deg)"), std::string::npos) << last;
+  EXPECT_NE(last.find("translate(100px, 100px)"), std::string::npos) << last;
+  EXPECT_NE(last.find("translate(-100px, -100px)"), std::string::npos) << last;
+}
+
+// An exact half turn keeps the sign the raw pair gives it: the direction comes from the raw angles,
+// and only then accumulates, so the emitted stops run 180 / 270 / 450 instead of unwinding.
+CLI_TEST(PAGXHtmlTest, AnimationMatrixHalfTurnKeepsTheRuntimeDirection) {
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadAndConvert(ProjectPath::Absolute("resources/pagx_to_html/animations/layer/"
+                                                   "04j_matrix_half_turn_direction.pagx"),
+                             options);
+  ASSERT_FALSE(html.empty());
+  EXPECT_NE(html.find("rotate(180deg)"), std::string::npos) << html;
+  EXPECT_NE(html.find("rotate(270deg)"), std::string::npos) << html;
+  EXPECT_NE(html.find("rotate(450deg)"), std::string::npos) << html;
+}
+
+// The runtime picks the pivot per key pair, but one CSS rule carries one chain. When two segments
+// turn about different centres the rule keeps the linear translation and the stops stay exact; the
+// per-segment case is a documented support boundary, not something to fix with extra stops.
+CLI_TEST(PAGXHtmlTest, AnimationMatrixMixedPivotSegmentsFallBackToLinear) {
+  const char* xml = R"(<pagx width="320" height="200">
+    <Layer id="twoPivots" x="0" y="0" width="320" height="200">
+      <Rectangle position="160,100" size="100,36"/>
+      <Fill color="#1D4ED8"/>
+    </Layer>
+    <Animations>
+      <Animation id="twoCentreTurn" duration="90" frameRate="60" loop="once">
+        <Object target="twoPivots">
+          <Channel name="matrix" type="matrix" pivotInterpolation="true">
+            <Key time="0" value="0,1,-1,0,200,0" interpolation="linear"/>
+            <Key time="45" value="1,0,0,1,0,0" interpolation="linear"/>
+            <Key time="90" value="0,1,-1,0,320,-120"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadXMLAndConvert(xml, options);
+  ASSERT_FALSE(html.empty());
+  // No chain: every stop ends with a zero tail and carries its own decomposed translation.
+  EXPECT_EQ(html.find("translate(-100px, -100px)"), std::string::npos) << html;
+  EXPECT_EQ(html.find("translate(-220px, -100px)"), std::string::npos) << html;
+  EXPECT_NE(html.find("translate(200px, 0px)"), std::string::npos) << html;
+  EXPECT_NE(html.find("translate(320px, -120px)"), std::string::npos) << html;
+}
+
 // A painted Path's point channels move the shape itself, so the frame rewrites `d`. Clipping the
 // static outline to the new geometry would leave only their intersection painted.
 CLI_TEST(PAGXHtmlTest, AnimationPathPointsRewriteDInsteadOfClipping) {
@@ -5183,11 +5261,14 @@ CLI_TEST(PAGXHtmlTest, AnimationMatrixChannelMathsTheAnchor) {
       ProjectPath::Absolute("resources/pagx_to_html/animations/layer/04c_matrix_with_anchor.pagx"),
       options);
   ASSERT_FALSE(html.empty());
-  // Scale 2 about (40, 40): tx = 120 + 40 - 2 * 40, ty = 60 + 40 - 2 * 40.
+  // Scale 2 about (40, 40). The anchor stays an explicit conjugation around the body, so the stop
+  // reads translate(120 + 40) ... scale(2, 2) ... translate(-40), which composes to tx = 80, ty = 20.
   auto last = KeyframeStopOf(html, "id=\"anchoredMatrix\"", "100%");
   ASSERT_FALSE(last.empty()) << html;
-  EXPECT_NE(last.find("translate(80px, 20px)"), std::string::npos) << last;
+  EXPECT_NE(last.find("translate(160px, 100px)"), std::string::npos) << last;
+  EXPECT_NE(last.find("translate(-40px, -40px)"), std::string::npos) << last;
   EXPECT_NE(last.find("scale(2, 2)"), std::string::npos) << last;
+  // The authored translation alone would mean the anchor was dropped.
   EXPECT_EQ(last.find("translate(120px, 60px)"), std::string::npos) << last;
 }
 
