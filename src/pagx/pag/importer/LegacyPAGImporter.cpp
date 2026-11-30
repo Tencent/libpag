@@ -18,6 +18,7 @@
 
 #include "pagx/LegacyPAGImporter.h"
 #include <unordered_map>
+#include "base/utils/Interpolate.h"
 #include "base/utils/MathUtil.h"
 #include "pag/file.h"
 #include "pagx/PAGXDocument.h"
@@ -88,6 +89,8 @@ void MigrateShapeElementAnimation(pag::ShapeElement* element, float frameRate,
                                   AnimationObject* colorObject);
 void MigrateGlowEffectAnimation(pag::GlowEffect* effect, float frameRate, PAGXDocument* document,
                                 AnimationObject* object);
+void MigrateFastBlurEffectAnimation(pag::FastBlurEffect* effect, float frameRate,
+                                    PAGXDocument* document, AnimationObject* object);
 void MigrateMosaicEffectAnimation(pag::MosaicEffect* effect, float frameRate,
                                   PAGXDocument* document, AnimationObject* object);
 void MigrateRadialBlurEffectAnimation(pag::RadialBlurEffect* effect, float frameRate,
@@ -315,7 +318,7 @@ static float LegacyLineHeight(const pag::TextDocument* textDocument) {
 // Legacy sourceText keyframes swap whole TextDocuments (AE source text is always Hold): each
 // keyframe shows its startValue until its endTime, and the last keyframe's endValue holds after
 // it. The document fields that change across the keyframes migrate as Hold channels on the Text
-// (shaping fields and baselineShift) and on its TextBox (line height and alignment). Legacy
+// (shaping fields and baselineShift) and on its TextBox (line height, alignment and direction). Legacy
 // keyframe times are composition-absolute, so they carry over without a layer offset.
 static void MigrateSourceTextAnimation(ConvertState* state, pag::TextLayer* legacyText, Text* text,
                                        TextBox* textBox) {
@@ -358,12 +361,16 @@ static void MigrateSourceTextAnimation(ConvertState* state, pag::TextLayer* lega
   std::vector<pag::Frame> times = {};
   std::vector<float> lineHeights = {};
   std::vector<int> textAligns = {};
+  std::vector<int> writingModes = {};
   bool paintChanges = false;
   const auto* first = documents.front().second;
   for (const auto& entry : documents) {
     times.push_back(entry.first);
     lineHeights.push_back(LegacyLineHeight(entry.second));
     textAligns.push_back(static_cast<int>(ConvertJustification(entry.second->justification)));
+    writingModes.push_back(static_cast<int>(entry.second->direction == pag::TextDirection::Vertical
+                                                ? WritingMode::Vertical
+                                                : WritingMode::Horizontal));
     paintChanges = paintChanges || !(entry.second->fillColor == first->fillColor) ||
                    !(entry.second->strokeColor == first->strokeColor) ||
                    entry.second->strokeWidth != first->strokeWidth ||
@@ -378,6 +385,7 @@ static void MigrateSourceTextAnimation(ConvertState* state, pag::TextLayer* lega
   boxObject->target = textBox->id;
   AddSourceTextHoldChannel(document, boxObject, "lineHeight", times, lineHeights);
   AddSourceTextHoldChannel(document, boxObject, "textAlign", times, textAligns);
+  AddSourceTextHoldChannel(document, boxObject, "writingMode", times, writingModes);
   if (!boxObject->channels.empty()) {
     state->currentAnimation->objects.push_back(boxObject);
   }
@@ -460,16 +468,12 @@ static void MigrateTextAnimators(ConvertState* state, pag::TextLayer* legacyText
         modifier->alpha = PropertyValueAtStart(typo->opacity, startFrame, nullptr) / 255.0f;
       }
     }
-    auto* colorProps = animator->colorProperties;
-    if (colorProps != nullptr) {
-      if (colorProps->fillColor != nullptr) {
-        modifier->fillColor =
-            ConvertColor(PropertyValueAtStart(colorProps->fillColor, startFrame, nullptr));
-      }
-      if (colorProps->strokeColor != nullptr) {
-        modifier->strokeColor =
-            ConvertColor(PropertyValueAtStart(colorProps->strokeColor, startFrame, nullptr));
-      }
+    // The legacy TextAnimatorRenderer only applies the typography properties and never the
+    // animator's fill/stroke colors, so migrating them would recolor text that the legacy player
+    // always drew in the document colors.
+    if (animator->colorProperties != nullptr) {
+      state->warn(PAGExportWarning::UnsupportedColorSource,
+                  "text animator colors dropped (the legacy player does not render them)");
     }
     for (size_t selectorIndex = 0; selectorIndex < animator->selectors.size(); selectorIndex++) {
       auto* selector = animator->selectors[selectorIndex];
@@ -683,13 +687,97 @@ BlendMode ConvertBlendMode(pag::BlendMode mode) {
   return BlendMode::Normal;
 }
 
+// Mirrors the legacy ConvertColorStop/ConvertAlphaStop expansion: a midpoint other than 0.5
+// inserts an extra stop holding the halfway value at the midpoint position.
+template <typename Stop, typename Value>
+static void ExpandLegacyGradientStops(const std::vector<Stop>& stops, Value Stop::*field,
+                                      std::vector<Value>* values, std::vector<float>* positions) {
+  for (size_t i = 0; i < stops.size(); i++) {
+    const auto& stop = stops[i];
+    values->push_back(stop.*field);
+    positions->push_back(stop.position);
+    if (stop.midpoint != 0.5f && i + 1 < stops.size()) {
+      const auto& next = stops[i + 1];
+      values->push_back(pag::Interpolate(stop.*field, next.*field, 0.5f));
+      positions->push_back(stop.position + (next.position - stop.position) * stop.midpoint);
+    }
+  }
+}
+
+static void AddLegacyGradientStop(PAGXDocument* document, Gradient* gradient, float position,
+                                  const pag::Color& color, pag::Opacity opacity) {
+  auto* colorStop = document->makeNode<ColorStop>();
+  colorStop->offset = position;
+  colorStop->color = ConvertColor(color);
+  colorStop->color.alpha = static_cast<float>(opacity) / 255.0f;
+  gradient->colorStops.push_back(colorStop);
+}
+
+// Mirrors the legacy GradientPaint stop merge: the color and alpha stop lists merge by position,
+// each side interpolating the other at a merged position with the legacy 8-bit truncation, and
+// past either list's end the other list's last value holds. Alpha stops placed between color
+// stops therefore keep their own stops instead of being sampled only at the color positions. A
+// missing alpha list counts as fully opaque.
+static void AppendLegacyGradientStops(PAGXDocument* document, const pag::GradientColor& colors,
+                                      Gradient* gradient) {
+  std::vector<pag::Color> colorValues = {};
+  std::vector<float> colorPositions = {};
+  ExpandLegacyGradientStops(colors.colorStops, &pag::ColorStop::color, &colorValues,
+                            &colorPositions);
+  if (colorValues.empty()) {
+    return;
+  }
+  std::vector<pag::Opacity> alphaValues = {};
+  std::vector<float> alphaPositions = {};
+  ExpandLegacyGradientStops(colors.alphaStops, &pag::AlphaStop::opacity, &alphaValues,
+                            &alphaPositions);
+  if (alphaValues.empty()) {
+    alphaValues.push_back(pag::Opaque);
+    alphaPositions.push_back(colorPositions.front());
+  }
+  size_t colorIndex = 0;
+  size_t alphaIndex = 0;
+  while (colorIndex < colorValues.size() && alphaIndex < alphaValues.size()) {
+    auto colorPosition = colorPositions[colorIndex];
+    auto alphaPosition = alphaPositions[alphaIndex];
+    if (colorPosition == alphaPosition) {
+      AddLegacyGradientStop(document, gradient, colorPosition, colorValues[colorIndex++],
+                            alphaValues[alphaIndex++]);
+    } else if (colorPosition < alphaPosition) {
+      auto opacity = alphaValues[alphaIndex];
+      if (alphaIndex > 0) {
+        auto lastPosition = alphaPositions[alphaIndex - 1];
+        auto factor = (colorPosition - lastPosition) / (alphaPosition - lastPosition);
+        opacity = pag::Interpolate(alphaValues[alphaIndex - 1], alphaValues[alphaIndex], factor);
+      }
+      AddLegacyGradientStop(document, gradient, colorPosition, colorValues[colorIndex++], opacity);
+    } else {
+      auto color = colorValues[colorIndex];
+      if (colorIndex > 0) {
+        auto lastPosition = colorPositions[colorIndex - 1];
+        auto factor = (alphaPosition - lastPosition) / (colorPosition - lastPosition);
+        color = pag::Interpolate(colorValues[colorIndex - 1], colorValues[colorIndex], factor);
+      }
+      AddLegacyGradientStop(document, gradient, alphaPosition, color, alphaValues[alphaIndex++]);
+    }
+  }
+  for (; colorIndex < colorValues.size(); colorIndex++) {
+    AddLegacyGradientStop(document, gradient, colorPositions[colorIndex], colorValues[colorIndex],
+                          alphaValues.back());
+  }
+  for (; alphaIndex < alphaValues.size(); alphaIndex++) {
+    AddLegacyGradientStop(document, gradient, alphaPositions[alphaIndex], colorValues.back(),
+                          alphaValues[alphaIndex]);
+  }
+}
+
 // Shape element conversion (skeleton scope): Rectangle / Ellipse / Polystar / Path geometry
 // and solid Fill / Stroke painters with static values. Trim paths, merge paths, and gradient
 // painters report an issue and are skipped until their phase-3 tasks.
 // Builds a PAGX gradient color source (Linear or Radial) from a legacy gradient element's
-// start/end points and color stops. Alpha stops fold into the color stop alpha values so a
-// single color-stop list carries both. Legacy gradients use absolute layer-space coordinates,
-// so fitsToGeometry stays false.
+// start/end points and color stops. Alpha stops merge into the color stop list the way the
+// legacy GradientPaint does, so a single color-stop list carries both. Legacy gradients use
+// absolute layer-space coordinates, so fitsToGeometry stays false.
 ColorSource* ConvertGradientColorSource(ConvertState* state, pag::GradientFillType fillType,
                                         const pag::Point& startPoint, const pag::Point& endPoint,
                                         const std::shared_ptr<pag::GradientColor>& colors,
@@ -711,38 +799,7 @@ ColorSource* ConvertGradientColorSource(ConvertState* state, pag::GradientFillTy
   if (colors == nullptr) {
     return gradient;
   }
-  for (const auto& stop : colors->colorStops) {
-    auto* colorStop = state->document->makeNode<ColorStop>();
-    colorStop->offset = stop.position;
-    colorStop->color = ConvertColor(stop.color);
-    // The legacy color carries no alpha; the gradient alpha comes from the alpha stops only.
-    // The alpha stops form an opacity ramp; the color stop's alpha is the ramp's interpolated
-    // value at the stop's position. Multiplying the qualifying stops instead would zero out
-    // every stop after a transparent one (e.g. ramp 0 -> 127 made the far stop alpha 0).
-    float alpha = 1.0f;
-    if (!colors->alphaStops.empty()) {
-      const auto& first = colors->alphaStops.front();
-      const auto& last = colors->alphaStops.back();
-      if (stop.position <= first.position) {
-        alpha = first.opacity / 255.0f;
-      } else if (stop.position >= last.position) {
-        alpha = last.opacity / 255.0f;
-      } else {
-        for (size_t i = 0; i + 1 < colors->alphaStops.size(); i++) {
-          const auto& a = colors->alphaStops[i];
-          const auto& b = colors->alphaStops[i + 1];
-          if (stop.position >= a.position && stop.position <= b.position) {
-            auto span = b.position - a.position;
-            auto t = span > 0.0f ? (stop.position - a.position) / span : 0.0f;
-            alpha = (a.opacity + (b.opacity - a.opacity) * t) / 255.0f;
-            break;
-          }
-        }
-      }
-    }
-    colorStop->color.alpha = alpha;
-    gradient->colorStops.push_back(colorStop);
-  }
+  AppendLegacyGradientStops(state->document, *colors, gradient);
   return gradient;
 }
 
@@ -2201,7 +2258,8 @@ void ConvertLayerEffects(ConvertState* state, pag::Layer* legacyLayer, Layer* la
       }
     } else if (effect->type() == pag::EffectType::FastBlur) {
       auto* legacy = static_cast<pag::FastBlurEffect*>(effect);
-      auto* blur = state->document->makeNode<BlurFilter>();
+      auto* blur = state->document->makeNode<BlurFilter>("pag-legacy-blur-" +
+                                                         std::to_string(legacy->uniqueID));
       auto blurriness = PropertyValueAtStart(legacy->blurriness, legacyLayer->startTime, nullptr);
       auto direction =
           PropertyValueAtStart(legacy->blurDimensions, legacyLayer->startTime, nullptr);
@@ -2214,7 +2272,19 @@ void ConvertLayerEffects(ConvertState* state, pag::Layer* legacyLayer, Layer* la
       auto repeatEdge =
           PropertyValueAtStart(legacy->repeatEdgePixels, legacyLayer->startTime, nullptr);
       blur->tileMode = repeatEdge ? TileMode::Clamp : TileMode::Decal;
+      if (legacy->repeatEdgePixels->animatable()) {
+        state->warn(PAGExportWarning::UnsupportedColorSource,
+                    "animated blur edge pixels approximated as static");
+      }
       layer->filters.push_back(blur);
+      if (state->currentAnimation != nullptr) {
+        auto* object = state->document->makeNode<AnimationObject>();
+        object->target = blur->id;
+        MigrateFastBlurEffectAnimation(legacy, state->currentFrameRate, state->document, object);
+        if (!object->channels.empty()) {
+          state->currentAnimation->objects.push_back(object);
+        }
+      }
     } else {
       state->warn(PAGExportWarning::UnsupportedColorSource, "unsupported layer effect");
     }
@@ -2263,6 +2333,30 @@ void ConvertLayerMasks(ConvertState* state, pag::Layer* legacyLayer, Layer* laye
   }
 }
 
+// The legacy renderer clips a vector composition's content to the composition rect
+// (RenderVectorComposition and PAGComposition::draw both save a clip of its size) before the
+// layer's effects and styles apply, so their output can still reach past it. A PAGX scrollRect
+// clips the layer's visible output instead, so a layer with filters or styles mounts the
+// composition on a clipped child layer and keeps them on the outer one, which takes the
+// composition size as its legacy bounds; a plain layer clips itself. The child's id derives from
+// the outer layer's ("<id>-content") so the legacy composition accessors (time lock, duration,
+// audio) can still locate the mounted composition.
+static void ClipCompositionContent(ConvertState* state, Layer* layer) {
+  if (layer->filters.empty() && layer->styles.empty()) {
+    layer->clipToBounds = true;
+    return;
+  }
+  auto* mount = state->document->makeNode<Layer>(layer->id + "-content");
+  mount->composition = layer->composition;
+  mount->startTime = layer->startTime;
+  mount->clipToBounds = true;
+  layer->composition = nullptr;
+  layer->startTime = 0.0f;
+  layer->width = mount->composition->width;
+  layer->height = mount->composition->height;
+  layer->children.push_back(mount);
+}
+
 Layer* ConvertLayer(ConvertState* state, pag::Layer* legacyLayer, float parentFrameRate) {
   if (legacyLayer == nullptr) {
     return nullptr;
@@ -2304,6 +2398,9 @@ Layer* ConvertLayer(ConvertState* state, pag::Layer* legacyLayer, float parentFr
       ConvertLayerEffects(state, legacyLayer, layer);
       ConvertLayerStyles(state, legacyLayer, layer);
       ConvertLayerMasks(state, legacyLayer, layer);
+      if (composition != nullptr && legacy->composition->type() == pag::CompositionType::Vector) {
+        ClipCompositionContent(state, layer);
+      }
       return layer;
     }
     case pag::LayerType::Solid: {
@@ -2596,6 +2693,8 @@ std::shared_ptr<PAGXDocument> LegacyPAGImporter::Convert(const std::shared_ptr<p
   // the content instead of a default 4x4 box (a clipped slot would cut the content).
   topLayer->width = composition->width;
   topLayer->height = composition->height;
+  // The legacy root composition clips its content to its own size like any vector precompose.
+  topLayer->clipToBounds = rootLayer->composition->type() == pag::CompositionType::Vector;
   document->layers.push_back(topLayer);
 
   // The root fallback animation always exists (design doc 7.3): legacy files have a single

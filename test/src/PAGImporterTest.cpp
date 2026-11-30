@@ -2377,6 +2377,59 @@ PAGX_TEST(PAGImporterTest, LegacyImporterSkeletonSmoke) {
   EXPECT_TRUE(decoded != nullptr);
 }
 
+PAGX_TEST(PAGImporterTest, LegacyImporterClipsPrecomposeBeforeEffects) {
+  // The legacy renderer clips a vector composition to its rect before the layer's effects, so a
+  // precompose layer with effects mounts its composition on a clipped child layer whose id derives
+  // from the outer layer, and that id survives the v4 binary for the legacy composition accessors.
+  const std::string legacyPath =
+      pag::ProjectPath::Absolute("resources/filter/corner_pin_scale.pag");
+  auto file = pag::File::Load(legacyPath);
+  if (file == nullptr) {
+    GTEST_SKIP() << "legacy sample missing: " << legacyPath;
+  }
+  std::vector<PAGExportIssue> issues = {};
+  auto doc = LegacyPAGImporter::Convert(file, &issues);
+  ASSERT_TRUE(doc != nullptr);
+  ASSERT_EQ(doc->layers.size(), 1u);
+  EXPECT_TRUE(doc->layers[0]->clipToBounds);
+
+  Layer* outer = nullptr;
+  for (auto& node : doc->nodes) {
+    if (node->nodeType() != NodeType::Layer) {
+      continue;
+    }
+    auto* layer = static_cast<Layer*>(node.get());
+    if (!layer->filters.empty() && layer->filters[0]->nodeType() == NodeType::CornerPinFilter) {
+      outer = layer;
+    }
+  }
+  ASSERT_TRUE(outer != nullptr);
+  EXPECT_TRUE(outer->composition == nullptr);
+  EXPECT_FALSE(outer->clipToBounds);
+  ASSERT_EQ(outer->children.size(), 1u);
+  auto* mount = outer->children[0];
+  EXPECT_EQ(mount->id, outer->id + "-content");
+  ASSERT_TRUE(mount->composition != nullptr);
+  EXPECT_TRUE(mount->clipToBounds);
+  EXPECT_EQ(outer->width, mount->composition->width);
+  EXPECT_EQ(outer->height, mount->composition->height);
+
+  ASSERT_TRUE(PAGExporter::ExportToPAG(doc, "/tmp/legacy_precompose_clip.pag").success);
+  auto decoded = PAGImporter::LoadFromPAG("/tmp/legacy_precompose_clip.pag");
+  ASSERT_TRUE(decoded != nullptr);
+  Layer* decodedMount = nullptr;
+  for (auto& node : decoded->nodes) {
+    if (node->nodeType() == NodeType::Layer && node->id == mount->id) {
+      decodedMount = static_cast<Layer*>(node.get());
+    }
+  }
+  ASSERT_TRUE(decodedMount != nullptr);
+  EXPECT_TRUE(decodedMount->composition != nullptr);
+  EXPECT_TRUE(decodedMount->hasScrollRect);
+  EXPECT_EQ(decodedMount->scrollRect.width, mount->composition->width);
+  EXPECT_EQ(decodedMount->scrollRect.height, mount->composition->height);
+}
+
 PAGX_TEST(PAGImporterTest, LegacyImporterVideoSequenceSmoke) {
   // P3-10b sequence migration: a legacy video composition converts with every sequence's
   // frames preserved byte-identically in ImageTable sequence entries (the container keeps the

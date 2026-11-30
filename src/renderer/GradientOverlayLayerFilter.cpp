@@ -19,6 +19,7 @@
 #include "renderer/GradientOverlayLayerFilter.h"
 #include <cmath>
 #include "base/utils/MathUtil.h"
+#include "renderer/LegacyFilterBounds.h"
 #include "tgfx/core/Canvas.h"
 #include "tgfx/core/Paint.h"
 #include "tgfx/core/PictureRecorder.h"
@@ -71,7 +72,7 @@ void GradientOverlayLayerFilter::setGradientStops(std::vector<tgfx::Color> color
 
 std::shared_ptr<tgfx::Image> GradientOverlayLayerFilter::onFilterImage(
     std::shared_ptr<tgfx::Image> input, float, const tgfx::Rect& contentBounds, tgfx::Point*,
-    const tgfx::Point& inputOrigin) {
+    const tgfx::Point&) {
   if (input == nullptr || _colors.empty() || _positions.empty()) {
     return input;
   }
@@ -110,14 +111,14 @@ std::shared_ptr<tgfx::Image> GradientOverlayLayerFilter::onFilterImage(
   matrix.postScale(gradientScale, gradientScale, centerX, centerY);
   matrix.postRotate(360.0f - angle, centerX, centerY);
   matrix.postTranslate(_offsetX * 0.01f * width, _offsetY * 0.01f * height);
-  // Map content units onto the input pixels: pixel = k * (contentPoint + contentBounds.origin -
-  // inputOrigin). The per-axis ratios reproduce the input raster's placement of the content,
-  // which is what the framework draws the filtered output against.
+  // Map content units onto the input pixels. filterBounds() requests the whole content as the
+  // input, so the input raster is the content bounds rounded out and starts at the content's
+  // top-left like the legacy source raster; the per-axis ratios stretch the content units over
+  // the rounded raster just as the legacy gradient spans its whole source raster. (The tgfx
+  // contentBounds origin is not the content's position in the input, so it is not used.)
   auto scaleX = static_cast<float>(input->width()) / width;
   auto scaleY = static_cast<float>(input->height()) / height;
   matrix.postScale(scaleX, scaleY);
-  matrix.postTranslate(scaleX * (contentBounds.left - inputOrigin.x),
-                       scaleY * (contentBounds.top - inputOrigin.y));
 
   auto colors = _colors;
   auto positions = _positions;
@@ -194,6 +195,16 @@ std::shared_ptr<tgfx::Image> GradientOverlayLayerFilter::onFilterImage(
     return input;
   }
   return tgfx::Image::MakeFrom(std::move(picture), input->width(), input->height());
+}
+
+tgfx::Rect GradientOverlayLayerFilter::filterBounds(const tgfx::Rect& srcRect, float,
+                                                    tgfx::MapDirection direction) {
+  // The legacy style draws over the whole content raster, so the gradient spans the content
+  // bounds no matter which part of the layer is visible.
+  if (direction == tgfx::MapDirection::Reverse) {
+    return LegacyWholeSourceBounds(srcRect);
+  }
+  return srcRect;
 }
 
 }  // namespace pagx

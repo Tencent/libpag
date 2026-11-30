@@ -192,7 +192,7 @@ void TextHolder::applyContainer(const std::string& channel, const KeyValue& valu
     params.textAlign = static_cast<TextAlign>(*v);
   } else if (channel == "writingMode") {
     const auto* v = std::get_if<int>(&value);
-    if (v == nullptr) {
+    if (v == nullptr || static_cast<WritingMode>(*v) == params.writingMode) {
       return;
     }
     params.writingMode = static_cast<WritingMode>(*v);

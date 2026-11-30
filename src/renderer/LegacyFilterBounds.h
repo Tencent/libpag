@@ -24,7 +24,8 @@ namespace pagx {
 
 // Reverse filter-bounds mapping for the layer filters that reuse legacy RuntimeFilter shaders
 // working in uv fractions of the whole layer content (the legacy effects whose
-// processVisibleAreaOnly() is false: MotionTile, CornerPin, Bulge, Mosaic). The legacy renderer
+// processVisibleAreaOnly() is false: MotionTile, CornerPin, Bulge, Mosaic) and for the gradient
+// overlay style, whose gradient spans the whole content raster. The legacy renderer
 // always fed those shaders the full content texture, while tgfx shrinks a layer
 // filter's input to the reverse-mapped clip, which would rescale the shader geometry to the
 // visible part only. Requesting an unbounded source makes the layer intersect it with its own

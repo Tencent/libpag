@@ -86,6 +86,9 @@ class GradientOverlayLayerFilter : public tgfx::LayerFilter {
   // Replaces the gradient color stops (parallel color and position arrays, positions in 0-1).
   void setGradientStops(std::vector<tgfx::Color> colors, std::vector<float> positions);
 
+  tgfx::Rect filterBounds(const tgfx::Rect& srcRect, float contentScale,
+                          tgfx::MapDirection direction) override;
+
  protected:
   std::shared_ptr<tgfx::Image> onFilterImage(std::shared_ptr<tgfx::Image> input, float scale,
                                              const tgfx::Rect& contentBounds, tgfx::Point* offset,

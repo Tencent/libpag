@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 #include "base/PAGTest.h"
@@ -41,9 +42,9 @@ using pag::PAGFile;
 using pag::PAGPlayer;
 using pag::PAGSurface;
 
-// Long dimension cap (matches PAGCompareFrameTest) so large samples stay fast; both pipelines
-// render at the same scaled size.
-constexpr float kMaxFrameSize = 360.0f;
+// A pixel counts as visibly different when any channel differs by more than this (out of 255);
+// smaller deltas are rounding, anti-aliasing and resampling noise that cannot be seen.
+constexpr int VISIBLE_CHANNEL_DELTA = 64;
 // First-pass sampling cap (spec C34's full sweep lands once the pipeline converges): at most
 // this many frames per sample, evenly spaced across the duration.
 constexpr int kMaxFramesPerSample = 6;
@@ -367,6 +368,10 @@ struct SampleResult {
   int framesCompared = 0;
   int framesPassed = 0;
   std::string firstDiff;  // "frame=N diff=1.23%"
+  int framesVisible = 0;  // frames with at least one visibly different pixel
+  double worstVisible = 0.0;
+  int worstVisibleFrame = -1;
+  int maxDelta = 0;
   bool decoded = false;
   std::string error;
 };
@@ -389,22 +394,6 @@ void CollectPagFiles(const std::string& dir, std::vector<std::string>* out) {
     }
   }
   closedir(d);
-}
-
-void ScaleToFit(int width, int height, int* outWidth, int* outHeight) {
-  auto w = static_cast<float>(width);
-  auto h = static_cast<float>(height);
-  if (std::max(w, h) > kMaxFrameSize) {
-    if (w > h) {
-      h = ceilf(h * kMaxFrameSize / w);
-      w = kMaxFrameSize;
-    } else {
-      w = ceilf(w * kMaxFrameSize / h);
-      h = kMaxFrameSize;
-    }
-  }
-  *outWidth = static_cast<int>(roundf(w));
-  *outHeight = static_cast<int>(roundf(h));
 }
 
 bool RenderLegacyFrame(PAGPlayer* player, const std::shared_ptr<PAGSurface>& surface, int width,
@@ -430,17 +419,48 @@ bool RenderMigratedFrame(pagx::PAGScene* scene, const std::shared_ptr<pagx::PAGS
   return surface->readPixels(pixels->data(), static_cast<size_t>(width) * 4);
 }
 
-double DiffPercent(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+struct FrameDiff {
+  double diffPercent = 0.0;
+  double visiblePercent = 0.0;
+  int maxDelta = 0;
+};
+
+FrameDiff CompareFrames(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+  FrameDiff result = {};
   if (a.size() != b.size() || a.empty()) {
-    return 100.0;
+    result.diffPercent = 100.0;
+    result.visiblePercent = 100.0;
+    result.maxDelta = 255;
+    return result;
+  }
+  if (memcmp(a.data(), b.data(), a.size()) == 0) {
+    return result;
   }
   size_t diff = 0;
+  size_t visible = 0;
   for (size_t i = 0; i < a.size(); i += 4) {
-    if (a[i] != b[i] || a[i + 1] != b[i + 1] || a[i + 2] != b[i + 2] || a[i + 3] != b[i + 3]) {
-      diff++;
+    int delta = 0;
+    for (size_t c = i; c < i + 4; c++) {
+      int channelDelta = a[c] > b[c] ? a[c] - b[c] : b[c] - a[c];
+      if (channelDelta > delta) {
+        delta = channelDelta;
+      }
+    }
+    if (delta == 0) {
+      continue;
+    }
+    diff++;
+    if (delta > VISIBLE_CHANNEL_DELTA) {
+      visible++;
+    }
+    if (delta > result.maxDelta) {
+      result.maxDelta = delta;
     }
   }
-  return 100.0 * static_cast<double>(diff) / (static_cast<double>(a.size()) / 4.0);
+  auto pixelCount = static_cast<double>(a.size()) / 4.0;
+  result.diffPercent = 100.0 * static_cast<double>(diff) / pixelCount;
+  result.visiblePercent = 100.0 * static_cast<double>(visible) / pixelCount;
+  return result;
 }
 
 void CompareSample(const std::string& path, SampleResult* result) {
@@ -448,23 +468,16 @@ void CompareSample(const std::string& path, SampleResult* result) {
   auto slash = path.rfind('/');
   result->fileName = slash == std::string::npos ? path : path.substr(slash + 1);
 
-  // Legacy pipeline: PAGFile + PAGPlayer at the scaled size.
+  // Legacy pipeline: PAGFile + PAGPlayer at the document size.
   auto pagFile = PAGFile::Load(path);
   if (pagFile == nullptr) {
     result->error = "legacy load failed";
     return;
   }
   result->decoded = true;
-  int width = 0;
-  int height = 0;
-  ScaleToFit(pagFile->width(), pagFile->height(), &width, &height);
-  // Both pipelines render with an identity matrix, so the default surface only covers the
-  // top-left kMaxFrameSize crop of large documents. PAG_EQ_FULL_FRAME renders the whole document
-  // instead (diagnosis only: the reported metrics are defined on the crop).
-  if (getenv("PAG_EQ_FULL_FRAME") != nullptr) {
-    width = pagFile->width();
-    height = pagFile->height();
-  }
+  // Both pipelines render the whole document at its native size with an identity matrix.
+  int width = pagFile->width();
+  int height = pagFile->height();
 
   auto legacySurface = PAGSurface::MakeOffscreen(width, height);
   if (legacySurface == nullptr) {
@@ -580,7 +593,16 @@ void CompareSample(const std::string& path, SampleResult* result) {
       continue;
     }
     result->framesCompared++;
-    auto diff = DiffPercent(legacyPixels, migratedPixels);
+    auto frameDiff = CompareFrames(legacyPixels, migratedPixels);
+    auto diff = frameDiff.diffPercent;
+    result->maxDelta = std::max(result->maxDelta, frameDiff.maxDelta);
+    if (frameDiff.visiblePercent > 0.0) {
+      result->framesVisible++;
+      if (frameDiff.visiblePercent > result->worstVisible) {
+        result->worstVisible = frameDiff.visiblePercent;
+        result->worstVisibleFrame = frame;
+      }
+    }
     // PAG_DUMP_EQ dumps the frame-0 legacy/migrated RGBA renders of every sample whose file name
     // contains PAG_DUMP_EQ_FILTER (all samples when unset) as raw files plus a manifest, for the
     // side-by-side comparison page tooling. No effect on normal runs.
@@ -629,7 +651,9 @@ void CompareSample(const std::string& path, SampleResult* result) {
 PAG_TEST(PAGMigrationEquivalenceTest, AllSamples) {
   // P3-15 (spec C34): every decodable legacy sample renders identically through the migrated
   // pipeline at every integer frame. The strict gate is pixel-exact; this first pass reports
-  // the pass rate and per-sample diffs so the remaining gaps converge task by task.
+  // the pass rate and per-sample diffs so the remaining gaps converge task by task, plus the
+  // visible differences (any channel off by more than VISIBLE_CHANNEL_DELTA) that separate the
+  // real mismatches from rounding noise.
   std::vector<std::string> files = {};
   CollectPagFiles(pag::ProjectPath::Absolute("resources"), &files);
   ASSERT_GT(files.size(), 100u);
@@ -638,6 +662,8 @@ PAG_TEST(PAGMigrationEquivalenceTest, AllSamples) {
   int fullyPassed = 0;
   int framesCompared = 0;
   int framesPassed = 0;
+  int samplesVisible = 0;
+  int framesVisible = 0;
   std::string failures;
   int processed = 0;
   // PAG_EQ_ONLY restricts the run to the samples whose path contains the given text, so a single
@@ -660,6 +686,10 @@ PAG_TEST(PAGMigrationEquivalenceTest, AllSamples) {
     decoded++;
     framesCompared += result.framesCompared;
     framesPassed += result.framesPassed;
+    framesVisible += result.framesVisible;
+    if (result.framesVisible > 0) {
+      samplesVisible++;
+    }
     if (!result.error.empty()) {
       failures += "  " + result.fileName + ": " + result.error + "\n";
       continue;
@@ -667,9 +697,19 @@ PAG_TEST(PAGMigrationEquivalenceTest, AllSamples) {
     if (result.framesCompared > 0 && result.framesCompared == result.framesPassed) {
       fullyPassed++;
     } else {
-      char buffer[160] = {};
-      snprintf(buffer, sizeof(buffer), "  %s: %d/%d frames %s\n", result.fileName.c_str(),
-               result.framesPassed, result.framesCompared, result.firstDiff.c_str());
+      char buffer[256] = {};
+      if (result.framesVisible > 0) {
+        snprintf(buffer, sizeof(buffer),
+                 "  %s: %d/%d frames %s visibleFrames=%d worstVisible=%.2f%% at frame=%d "
+                 "maxDelta=%d\n",
+                 result.fileName.c_str(), result.framesPassed, result.framesCompared,
+                 result.firstDiff.c_str(), result.framesVisible, result.worstVisible,
+                 result.worstVisibleFrame, result.maxDelta);
+      } else {
+        snprintf(buffer, sizeof(buffer), "  %s: %d/%d frames %s visibleFrames=0 maxDelta=%d\n",
+                 result.fileName.c_str(), result.framesPassed, result.framesCompared,
+                 result.firstDiff.c_str(), result.maxDelta);
+      }
       failures += buffer;
     }
   }
@@ -677,6 +717,10 @@ PAG_TEST(PAGMigrationEquivalenceTest, AllSamples) {
          fullyPassed);
   printf("[migration-eq] frames: %d/%d passed (%.1f%%)\n", framesPassed, framesCompared,
          framesCompared > 0 ? 100.0 * framesPassed / framesCompared : 0.0);
+  printf(
+      "[migration-eq] visible (channel delta > %d): %d/%d samples clean, %d/%d frames with "
+      "visible differences\n",
+      VISIBLE_CHANNEL_DELTA, decoded - samplesVisible, decoded, framesVisible, framesCompared);
   if (!failures.empty()) {
     printf("[migration-eq] failing samples:\n%s", failures.c_str());
   }

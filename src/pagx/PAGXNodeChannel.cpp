@@ -697,7 +697,7 @@ static std::vector<ChannelDef> BuildTextBoxFields() {
   std::vector<ChannelDef> table = {
       FIELD_ENUM(TextBox, "textAlign", textAlign, AnimLayout, TextAlign),
       FIELD_ENUM(TextBox, "paragraphAlign", paragraphAlign, Layout, ParagraphAlign),
-      FIELD_ENUM(TextBox, "writingMode", writingMode, Layout, WritingMode),
+      FIELD_ENUM(TextBox, "writingMode", writingMode, AnimLayout, WritingMode),
       FIELD_FLOAT(TextBox, "lineHeight", lineHeight, AnimLayout),
       FIELD_BOOL(TextBox, "wordWrap", wordWrap, Layout),
       FIELD_ENUM(TextBox, "overflow", overflow, Layout, Overflow),

@@ -444,6 +444,76 @@ void MigrateGlowEffectAnimation(pag::GlowEffect* effect, float frameRate, PAGXDo
   }
 }
 
+// FastBlur effect channels (spec 7.5): the legacy GaussianBlurFilter halves the blurriness and
+// zeroes the axis the blur dimensions exclude, so a blurriness animation becomes blurX/blurY
+// channels at half the value (scaling the values keeps the eases intact). Animated blur
+// dimensions switch the blurred axes over time, so both channels then sample every frame. Legacy
+// effect keyframes are composition-absolute, so raw keyframe times carry over without a layer
+// offset.
+void MigrateFastBlurEffectAnimation(pag::FastBlurEffect* effect, float frameRate,
+                                    PAGXDocument* document, AnimationObject* object) {
+  if (effect == nullptr || object == nullptr || effect->blurriness == nullptr ||
+      effect->blurDimensions == nullptr) {
+    return;
+  }
+  auto* blurAnimatable = effect->blurriness->animatable()
+                             ? static_cast<pag::AnimatableProperty<float>*>(effect->blurriness)
+                             : nullptr;
+  auto* directionAnimatable =
+      effect->blurDimensions->animatable()
+          ? static_cast<pag::AnimatableProperty<pag::BlurDimensionsDirection>*>(
+                effect->blurDimensions)
+          : nullptr;
+  if (directionAnimatable == nullptr) {
+    if (blurAnimatable == nullptr) {
+      return;
+    }
+    auto direction = effect->blurDimensions->getValueAt(0);
+    const char* channelNames[2] = {"blurX", "blurY"};
+    bool blurred[2] = {direction != pag::BlurDimensionsDirection::Vertical,
+                       direction != pag::BlurDimensionsDirection::Horizontal};
+    for (int i = 0; i < 2; i++) {
+      if (!blurred[i]) {
+        continue;
+      }
+      auto* channel = document->makeNode<TypedChannel<float>>();
+      channel->name = channelNames[i];
+      ConvertFloatChannel(effect->blurriness, frameRate, channel);
+      for (auto& keyframe : channel->keyframes) {
+        keyframe.value *= 0.5f;
+      }
+      object->channels.push_back(channel);
+    }
+    return;
+  }
+  auto first = directionAnimatable->keyframes.front()->startTime;
+  auto last = directionAnimatable->keyframes.back()->endTime;
+  if (blurAnimatable != nullptr) {
+    first = std::min(first, blurAnimatable->keyframes.front()->startTime);
+    last = std::max(last, blurAnimatable->keyframes.back()->endTime);
+  }
+  auto* channelX = document->makeNode<TypedChannel<float>>();
+  channelX->name = "blurX";
+  auto* channelY = document->makeNode<TypedChannel<float>>();
+  channelY->name = "blurY";
+  for (auto frame = first; frame <= last; frame++) {
+    auto blur = effect->blurriness->getValueAt(frame) * 0.5f;
+    auto direction = effect->blurDimensions->getValueAt(frame);
+    Keyframe<float> keyX = {};
+    keyX.time = frame;
+    keyX.value = direction == pag::BlurDimensionsDirection::Vertical ? 0.0f : blur;
+    keyX.interpolation = KeyframeInterpolationType::Linear;
+    channelX->keyframes.push_back(keyX);
+    Keyframe<float> keyY = {};
+    keyY.time = frame;
+    keyY.value = direction == pag::BlurDimensionsDirection::Horizontal ? 0.0f : blur;
+    keyY.interpolation = KeyframeInterpolationType::Linear;
+    channelY->keyframes.push_back(keyY);
+  }
+  object->channels.push_back(channelX);
+  object->channels.push_back(channelY);
+}
+
 // Mosaic effect channels (spec 7.5): the block counts are uint16 legacy properties but float
 // PAGX channels, so the keyframes convert value-by-value (interpolation and bezier eases carry
 // over, and the final segment endpoint is appended like ConvertFloatChannel does). sharpColors
@@ -1055,12 +1125,12 @@ void MigrateRangeSelectorAnimation(pag::TextRangeSelector* legacy, float frameRa
   MigrateSelectorFloatChannel(legacy->easeHigh, "easeOut", frameRate, document, object);
 }
 
-// Samples one animated legacy animator color property (per-frame evaluated by the legacy
-// property system) into a PAGX color channel with 0-1 normalized components. The legacy color
-// property carries RGB only; the alpha stays 1 (the animator opacity channel drives it).
-static void MigrateAnimatorColorChannel(pag::Property<pag::Color>* legacy, const std::string& name,
-                                        float frameRate, PAGXDocument* document,
-                                        AnimationObject* object) {
+// Samples one animated legacy color property (per-frame evaluated by the legacy property system)
+// into a PAGX color channel with 0-1 normalized components. The legacy color property carries RGB
+// only; the alpha stays 1 (the painter opacity channel drives it).
+static void MigrateLegacyColorChannel(pag::Property<pag::Color>* legacy, const std::string& name,
+                                      float frameRate, PAGXDocument* document,
+                                      AnimationObject* object) {
   (void)frameRate;
   auto* animatable = dynamic_cast<pag::AnimatableProperty<pag::Color>*>(legacy);
   if (animatable == nullptr || animatable->keyframes.empty()) {
@@ -1137,12 +1207,6 @@ void MigrateTextModifierAnimation(pag::TextAnimator* animator, float frameRate,
       ConvertOpacityChannel(typo->opacity, frameRate, channel);
       object->channels.push_back(channel);
     }
-  }
-  auto* colorProps = animator->colorProperties;
-  if (colorProps != nullptr) {
-    MigrateAnimatorColorChannel(colorProps->fillColor, "fillColor", frameRate, document, object);
-    MigrateAnimatorColorChannel(colorProps->strokeColor, "strokeColor", frameRate, document,
-                                object);
   }
 }
 
@@ -1667,7 +1731,7 @@ void MigrateShapeElementAnimation(pag::ShapeElement* element, float frameRate,
       auto* legacy = static_cast<pag::FillElement*>(element);
       MigrateAnimatedOpacity(legacy->opacity, "alpha", document, object);
       if (colorObject != nullptr && legacy->color != nullptr && legacy->color->animatable()) {
-        MigrateAnimatorColorChannel(legacy->color, "color", frameRate, document, colorObject);
+        MigrateLegacyColorChannel(legacy->color, "color", frameRate, document, colorObject);
       }
       break;
     }
@@ -1677,7 +1741,7 @@ void MigrateShapeElementAnimation(pag::ShapeElement* element, float frameRate,
       MigrateAnimatedFloat(legacy->strokeWidth, "width", document, object);
       MigrateAnimatedFloat(legacy->dashOffset, "dashOffset", document, object);
       if (colorObject != nullptr && legacy->color != nullptr && legacy->color->animatable()) {
-        MigrateAnimatorColorChannel(legacy->color, "color", frameRate, document, colorObject);
+        MigrateLegacyColorChannel(legacy->color, "color", frameRate, document, colorObject);
       }
       break;
     }
