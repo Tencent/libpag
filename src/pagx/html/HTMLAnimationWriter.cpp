@@ -5171,7 +5171,7 @@ void HTMLAnimationSession::ResolveAnimationTargets(
               LookupChannelRole(nType, ch->name) == TargetChannelRole::FilterFloodColor) {
             // The filter def is written while the body is emitted, so decide the id here, before it;
             // the def emitter picks it up from this map.
-            std::string floodId = _ctx.nextId("flood");
+            std::string floodId = GenerateUnusedNodeId(_doc, _ctx, "flood");
             _ctx.animation.filterFloodIds[targetNode] = floodId;
             _ctx.animation.elementIds[targetNode] = floodId;
           }
@@ -5181,7 +5181,7 @@ void HTMLAnimationSession::ResolveAnimationTargets(
         auto* layer = static_cast<Layer*>(targetNode);
         if (layer->id.empty()) {
           _restoredNodeIds.emplace_back(layer, layer->id);
-          layer->id = _ctx.nextId("animL");
+          layer->id = GenerateUnusedNodeId(_doc, _ctx, "animL");
         }
         _ctx.animation.elementIds[layer] = layer->id;
         for (auto* ch : obj->channels) {
@@ -5244,7 +5244,7 @@ void HTMLAnimationSession::ResolveAnimationTargets(
           _ctx.animation.animatedRangeSelectors.insert(selector);
           if (selector->id.empty()) {
             _restoredNodeIds.emplace_back(selector, selector->id);
-            selector->id = _ctx.nextId("animRS");
+            selector->id = GenerateUnusedNodeId(_doc, _ctx, "animRS");
           }
         }
       } else if (nType == NodeType::Repeater) {
@@ -5261,7 +5261,7 @@ void HTMLAnimationSession::ResolveAnimationTargets(
             _ctx.animation.animatedRepeaters.insert(repeater);
             if (repeater->id.empty()) {
               _restoredNodeIds.emplace_back(repeater, repeater->id);
-              repeater->id = _ctx.nextId("animRep");
+              repeater->id = GenerateUnusedNodeId(_doc, _ctx, "animRep");
             }
             if (repeaterRole == TargetChannelRole::RepeaterCopies &&
                 ch->valueType() == ChannelValueType::Float) {
@@ -5316,7 +5316,7 @@ void HTMLAnimationSession::ResolveAnimationTargets(
         for (auto* channel : obj->channels) {
           if (channel != nullptr &&
               LookupChannelRole(nType, channel->name) == TargetChannelRole::FilterFloodColor) {
-            std::string floodId = _ctx.nextId("flood");
+            std::string floodId = GenerateUnusedNodeId(_doc, _ctx, "flood");
             _ctx.animation.filterFloodIds[targetNode] = floodId;
             _ctx.animation.elementIds[targetNode] = floodId;
           }
@@ -5328,7 +5328,7 @@ void HTMLAnimationSession::ResolveAnimationTargets(
           if (role == TargetChannelRole::ShadowOffsetX ||
               role == TargetChannelRole::ShadowOffsetY || role == TargetChannelRole::ShadowColor ||
               role == TargetChannelRole::ShadowSpread) {
-            std::string id = _ctx.nextId("shadow");
+            std::string id = GenerateUnusedNodeId(_doc, _ctx, "shadow");
             _ctx.animation.shadowStyleIds[targetNode] = id;
             _ctx.animation.elementIds[targetNode] = id;
             break;
@@ -5338,7 +5338,7 @@ void HTMLAnimationSession::ResolveAnimationTargets(
         for (auto* channel : obj->channels) {
           if (channel != nullptr &&
               LookupChannelRole(nType, channel->name) == TargetChannelRole::StopColor) {
-            std::string id = _ctx.nextId("stopAnim");
+            std::string id = GenerateUnusedNodeId(_doc, _ctx, "stopAnim");
             _ctx.animation.colorStopIds[targetNode] = id;
             _ctx.animation.elementIds[targetNode] = id;
           }
@@ -5357,7 +5357,7 @@ void HTMLAnimationSession::ResolveAnimationTargets(
         if (hasGradientChannel) {
           // The gradient element is written while the body is emitted, so the id has to exist by
           // then; the def emitter picks it up from this map.
-          std::string id = _ctx.nextId("gradAnim");
+          std::string id = GenerateUnusedNodeId(_doc, _ctx, "gradAnim");
           _ctx.animation.gradientIds[targetNode] = id;
           _ctx.animation.elementIds[targetNode] = id;
         }
@@ -5373,7 +5373,7 @@ void HTMLAnimationSession::ResolveAnimationTargets(
         }
         if (hasGeometryChannel) {
           _ctx.animation.elementIds[targetNode] =
-              targetNode->id.empty() ? _ctx.nextId("animGeo") : targetNode->id;
+              targetNode->id.empty() ? GenerateUnusedNodeId(_doc, _ctx, "animGeo") : targetNode->id;
         }
       } else if (nType == NodeType::TrimPath) {
         auto* trim = static_cast<const TrimPath*>(targetNode);
@@ -5387,7 +5387,7 @@ void HTMLAnimationSession::ResolveAnimationTargets(
             if (role == TargetChannelRole::TrimEnd || role == TargetChannelRole::TrimStart ||
                 role == TargetChannelRole::TrimOffset) {
               _ctx.animation.elementIds[trim] =
-                  trim->id.empty() ? _ctx.nextId("animTrim") : trim->id;
+                  trim->id.empty() ? GenerateUnusedNodeId(_doc, _ctx, "animTrim") : trim->id;
               break;
             }
           }
@@ -5400,9 +5400,10 @@ void HTMLAnimationSession::ResolveAnimationTargets(
           // so it claims an id like an animated geometry node.
           const Element* shape = shapes.front();
           // Prefer the modifier's own id so the rewritten <path> is recognisable in the output.
-          std::string id = !roundCorner->id.empty()
-                               ? roundCorner->id
-                               : (!shape->id.empty() ? shape->id : _ctx.nextId("animRC"));
+          std::string id =
+              !roundCorner->id.empty()
+                  ? roundCorner->id
+                  : (!shape->id.empty() ? shape->id : GenerateUnusedNodeId(_doc, _ctx, "animRC"));
           _ctx.animation.roundCornerShapes[roundCorner] = shape;
           _ctx.animation.elementIds[shape] = id;
           // The bundle is keyed by the modifier, which renders no tag of its own: route it to the
@@ -5413,7 +5414,7 @@ void HTMLAnimationSession::ResolveAnimationTargets(
         auto* group = static_cast<Group*>(targetNode);
         std::string domId = !group->id.empty() ? group->id : StripAtPrefix(obj->target);
         if (domId.empty()) {
-          domId = _ctx.nextId("animG");
+          domId = GenerateUnusedNodeId(_doc, _ctx, "animG");
         }
         _ctx.animation.elementIds[group] = domId;
       } else if (nType == NodeType::SolidColor) {
@@ -5422,14 +5423,14 @@ void HTMLAnimationSession::ResolveAnimationTargets(
         if (it != _solidToPainter.end() && it->second != nullptr) {
           std::string domId = !solid->id.empty() ? solid->id : StripAtPrefix(obj->target);
           if (domId.empty()) {
-            domId = _ctx.nextId("animC");
+            domId = GenerateUnusedNodeId(_doc, _ctx, "animC");
           }
           _ctx.animation.elementIds[it->second] = domId;
         }
       } else if (nType == NodeType::Fill || nType == NodeType::Stroke) {
         std::string domId = !targetNode->id.empty() ? targetNode->id : StripAtPrefix(obj->target);
         if (domId.empty()) {
-          domId = _ctx.nextId("animP");
+          domId = GenerateUnusedNodeId(_doc, _ctx, "animP");
         }
         _ctx.animation.elementIds[targetNode] = domId;
       } else if (nType == NodeType::BlurFilter || nType == NodeType::DropShadowFilter) {
@@ -5439,14 +5440,15 @@ void HTMLAnimationSession::ResolveAnimationTargets(
           auto* hostLayer = const_cast<Layer*>(it->second);
           if (hostLayer->id.empty()) {
             _restoredNodeIds.emplace_back(hostLayer, hostLayer->id);
-            hostLayer->id = _ctx.nextId("animF");
+            hostLayer->id = GenerateUnusedNodeId(_doc, _ctx, "animF");
           }
         }
       } else if (nType == NodeType::Text) {
         auto* text = static_cast<Text*>(targetNode);
         // A Text renders as a span that can carry font-size / letter-spacing keyframes. The id is
         // not restored afterwards: it only has to be unique within this export.
-        _ctx.animation.elementIds[text] = !text->id.empty() ? text->id : _ctx.nextId("animT");
+        _ctx.animation.elementIds[text] =
+            !text->id.empty() ? text->id : GenerateUnusedNodeId(_doc, _ctx, "animT");
         for (const auto* channel : obj->channels) {
           if (channel != nullptr &&
               (channel->name == "fontSize" || channel->name == "letterSpacing")) {
@@ -5463,7 +5465,7 @@ void HTMLAnimationSession::ResolveAnimationTargets(
             // own `clip-path`, so that element carries the id its bundle is keyed by.
             if (hostLayer->id.empty()) {
               _restoredNodeIds.emplace_back(hostLayer, hostLayer->id);
-              hostLayer->id = _ctx.nextId("animM");
+              hostLayer->id = GenerateUnusedNodeId(_doc, _ctx, "animM");
             }
             _ctx.animation.elementIds.emplace(hostLayer, hostLayer->id);
           } else {
@@ -5480,7 +5482,7 @@ void HTMLAnimationSession::ResolveAnimationTargets(
         } else {
           std::string domId = !pathNode->id.empty() ? pathNode->id : StripAtPrefix(obj->target);
           if (domId.empty()) {
-            domId = _ctx.nextId("animPath");
+            domId = GenerateUnusedNodeId(_doc, _ctx, "animPath");
           }
           _ctx.animation.elementIds[pathNode] = domId;
         }
