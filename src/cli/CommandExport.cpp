@@ -17,6 +17,10 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "cli/CommandExport.h"
+#include <algorithm>
+#include <cerrno>
+#include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -25,10 +29,19 @@
 #include <string>
 #include <vector>
 #include "cli/CliUtils.h"
+#include "cli/VideoEncoder.h"
+#include "cli/VideoFrameSource.h"
+#include "pagx/FontConfig.h"
 #include "pagx/HTMLExporter.h"
 #include "pagx/PAGXImporter.h"
 #include "pagx/PPTExporter.h"
 #include "pagx/SVGExporter.h"
+#include "pagx/VideoExportInternal.h"
+#include "pagx/VideoExporter.h"
+#include "pagx/types/Color.h"
+#include "rendering/gpu/Devices.h"
+#include "tgfx/gpu/Context.h"
+#include "tgfx/gpu/GPU.h"
 
 namespace pagx::cli {
 
@@ -49,84 +62,157 @@ struct ExportOptions {
   bool textToPath = false;
   bool pptBakeUnsupported = true;
   bool pptIgnoreGlyphRuns = false;
+  // Sampling options shared with the render command. Zero frame rate means "use the document
+  // animation frame rate"; a non-positive duration means "the longest full playback period".
+  // State machines require an explicit positive duration.
+  VideoFrameRate frameRate = {};
+  float duration = -1.0f;
+  float scale = 1.0f;
+  // Video containers carry no alpha, so the background is drawn by default and must be opaque.
+  float bgRed = 1.0f;
+  float bgGreen = 1.0f;
+  float bgBlue = 1.0f;
+  float bgAlpha = 1.0f;
+  // Negative crf and an empty preset omit the corresponding ffmpeg option, which encoders like
+  // h264_videotoolbox do not accept.
+  int crf = 20;
+  std::string preset = "medium";
+  std::string encoder = {};
+  std::vector<std::string> encoderArgs = {};
+  std::string ffmpegPath = {};
+  bool dryRun = false;
+  std::vector<std::string> fontFiles = {};
+  std::vector<std::string> fallbacks = {};
+  // First option that only a video format understands, so a mismatch can be reported instead of
+  // silently ignored.
+  std::string firstVideoOnlyOption = {};
+  // First vector/PPT option that a video format cannot honor.
+  std::string firstNonVideoOption = {};
 };
 
+constexpr const char* kCommonUsage = R"(Usage: pagx export [options]
+
+Export a PAGX file to another format.
+
+Options:
+  --input <file>              Input PAGX file (required; repeat to add more slides,
+                              pptx only). Each --input becomes one slide in the deck.
+  --output <file>             Output file (default: <first input>.<format>)
+  --format <format>           Output format (svg, pptx, html, mp4; inferred from --output extension)
+  --text-to-path              Convert text to path geometry (default: native text)
+  --font <path>               Register a font file (repeatable; used by mp4 rendering)
+  --fallback <path|name>      Add a fallback font file or system font name (repeatable;
+                              used by mp4 rendering)
+
+)";
+
+constexpr const char* kSVGUsage = R"(SVG options:
+  --svg-indent <n>            Indentation spaces (default: 2, valid range: 0-16)
+  --svg-no-xml-declaration    Omit the <?xml ...?> declaration
+  --svg-static-policy <p>     vector-only | preserve-appearance | best-effort
+  --svg-text-mode <m>         native | fidelity
+  --svg-no-animation          Do not export SMIL animations
+  --svg-animation <id>        Export only the named Animation
+  --svg-all-animations        Export every top-level Animation
+  --svg-animation-policy <p>  strict | best-effort (default: strict)
+
+)";
+
+constexpr const char* kPPTUsage = R"(PPT options:
+  --ppt-no-bake-unsupported
+                              Do not bake layers that use features OOXML cannot
+                              represent natively (masks, scrollRect clipping, blend
+                              modes outside of Normal/Multiply/Screen/Darken/Lighten,
+                              wide-gamut color, and BackgroundBlurStyle) into PNG
+                              patches. By default these layers are baked so the slide
+                              matches the tgfx renderer; for unsupported blend modes
+                              and BackgroundBlurStyle the backdrop beneath the layer
+                              is baked too so the composite (or frosted-glass blur)
+                              renders correctly, at the cost of turning native content
+                              under the patch into pixels. Pass this flag to silently
+                              drop those features and emit the layer as editable
+                              shapes instead (mask ignored, scrollRect dropped, blend
+                              falls back to Normal, wide-gamut clamped to sRGB).
+  --ppt-ignore-glyphruns
+                              Ignore the GlyphRun geometry carried by Text nodes and
+                              emit native, editable PowerPoint text derived from the
+                              Text's text attribute instead. By default a Text with
+                              GlyphRun data is rendered as custom glyph paths for exact
+                              fidelity; pass this flag to trade that fidelity for
+                              editable text. Text nodes without GlyphRun data are
+                              unaffected. Opposite of --text-to-path; if both are
+                              given, --text-to-path wins.
+
+)";
+
+constexpr const char* kMP4Usage =
+    R"(MP4 options (requires an external ffmpeg executable: --ffmpeg, $FFMPEG_BIN, or PATH):
+  --fps <n|num/den>           Sampling frame rate (default: the integer document animation
+                              frame rate, falling back to 60); valid range: 1-120;
+                              use 30000/1001 for NTSC; mixed/non-integer document rates
+                              require an explicit value
+  --duration <seconds>        Sequence length (default: the longest full playback period;
+                              static documents produce one frame; state machines require
+                              an explicit value)
+  --scale <float>             Output scale applied to the document size (default: 1.0;
+                              automatically downscaled to the GPU texture limit)
+  --background <color>        Opaque background color as #RRGGBB (default: #FFFFFF);
+                              mp4 cannot carry alpha
+  --crf <0-51>                Constant rate factor (default: 20, lower is better)
+  --no-crf                    Do not pass -crf, for encoders without CRF support
+  --preset <name>             Encoder preset (default: medium)
+  --no-preset                 Do not pass -preset, for encoders without preset support
+  --encoder <name>            Encoder (default: libx264; macOS can explicitly select )"
+    "h264_videotoolbox)\n"
+    R"(  --encoder-args "<args>"      Encoding options only: -b:v, -maxrate, -bufsize, -g,
+                              and -x264-params, each followed by one value
+  --ffmpeg <path>             ffmpeg executable (default: $FFMPEG_BIN, then PATH)
+  --dry-run                   Print the ffmpeg command line instead of encoding
+
+)";
+
+constexpr const char* kExampleUsage = R"(Examples:
+  pagx export --input icon.pagx                    # PAGX to icon.svg
+  pagx export --input icon.pagx --output out.svg   # PAGX to out.svg
+  pagx export --input icon.pagx --output out.pptx  # PAGX to out.pptx
+  pagx export --format svg --input icon.pagx       # force SVG output format
+  pagx export --format pptx --input icon.pagx      # force PPTX output format
+  pagx export --input a.pagx --input b.pagx --output deck.pptx
+                                                   # multi-slide deck (one slide per input)
+  pagx export --input icon.pagx --svg-indent 4     # 4-space indent
+  pagx export --input icon.pagx --svg-text-mode native
+                                                   # SVG: keep authored text
+  pagx export --input motion.pagx --svg-all-animations
+                                                   # SVG: export every animation
+  pagx export --input icon.pagx --text-to-path     # convert text to paths
+  pagx export --input icon.pagx --output out.pptx --ppt-no-bake-unsupported
+                                                   # keep unsupported features editable
+  pagx export --input icon.pagx --output out.pptx --ppt-ignore-glyphruns
+                                                   # emit editable text, ignore GlyphRuns
+  pagx export --input icon.pagx --output icon.html # PAGX to HTML
+  pagx export --input motion.pagx --output out.mp4 --fps 60 --crf 20
+                                                   # animated PAGX to MP4
+  pagx export --input motion.pagx --output out.mp4 --dry-run
+                                                   # print the ffmpeg command line
+)";
+
 static void PrintUsage() {
-  std::cout
-      << "Usage: pagx export [options]\n"
-      << "\n"
-      << "Export a PAGX file to another format.\n"
-      << "\n"
-      << "Options:\n"
-      << "  --input <file>              Input PAGX file (required; repeat to add more slides,\n"
-      << "                              pptx only). Each --input becomes one slide in the deck.\n"
-      << "  --output <file>             Output file (default: <first input>.<format>)\n"
-      << "  --format <format>           Output format (svg, pptx, html; inferred from --output "
-         "extension)\n"
-      << "  --text-to-path              Convert text to path geometry (pptx only; SVG uses\n"
-      << "                              --svg-text-mode)\n"
-      << "\n"
-      << "SVG options:\n"
-      << "  --svg-indent <n>            Indentation spaces (default: 2, valid range: 0-16)\n"
-      << "  --svg-no-xml-declaration    Omit the <?xml ...?> declaration\n"
-      << "  --svg-static-policy <p>     vector-only | preserve-appearance | best-effort\n"
-      << "  --svg-text-mode <m>         native | fidelity\n"
-      << "  --svg-no-animation          Do not export SMIL animations\n"
-      << "  --svg-animation <id>        Export only the named Animation\n"
-      << "  --svg-all-animations        Export every top-level Animation\n"
-      << "  --svg-animation-policy <p>  strict | best-effort (default: strict)\n"
-      << "  --font <path>               Register a font file for SVG output (repeatable)\n"
-      << "\n"
-      << "PPT options:\n"
-      << "  --ppt-no-bake-unsupported\n"
-      << "                              Do not bake layers that use features OOXML cannot\n"
-      << "                              represent natively (masks, scrollRect clipping, blend\n"
-      << "                              modes outside of Normal/Multiply/Screen/Darken/Lighten,\n"
-      << "                              wide-gamut color, and BackgroundBlurStyle) into PNG\n"
-      << "                              patches. By default these layers are baked so the slide\n"
-      << "                              matches the tgfx renderer; for unsupported blend modes\n"
-      << "                              and BackgroundBlurStyle the backdrop beneath the layer\n"
-      << "                              is baked too so the composite (or frosted-glass blur)\n"
-      << "                              renders correctly, at the cost of turning native content\n"
-      << "                              under the patch into pixels. Pass this flag to silently\n"
-      << "                              drop those features and emit the layer as editable\n"
-      << "                              shapes instead (mask ignored, scrollRect dropped, blend\n"
-      << "                              falls back to Normal, wide-gamut clamped to sRGB).\n"
-      << "  --ppt-ignore-glyphruns\n"
-      << "                              Ignore the GlyphRun geometry carried by Text nodes and\n"
-      << "                              emit native, editable PowerPoint text derived from the\n"
-      << "                              Text's text attribute instead. By default a Text with\n"
-      << "                              GlyphRun data is rendered as custom glyph paths for exact\n"
-      << "                              fidelity; pass this flag to trade that fidelity for\n"
-      << "                              editable text. Text nodes without GlyphRun data are\n"
-      << "                              unaffected. Opposite of --text-to-path; if both are\n"
-      << "                              given, --text-to-path wins.\n"
-      << "\n"
-      << "Examples:\n"
-      << "  pagx export --input icon.pagx                    # PAGX to icon.svg\n"
-      << "  pagx export --input icon.pagx --output out.svg   # PAGX to out.svg\n"
-      << "  pagx export --input icon.pagx --output out.pptx  # PAGX to out.pptx\n"
-      << "  pagx export --format svg --input icon.pagx       # force SVG output format\n"
-      << "  pagx export --format pptx --input icon.pagx      # force PPTX output format\n"
-      << "  pagx export --input a.pagx --input b.pagx --output deck.pptx\n"
-      << "                                                   # multi-slide deck (one slide per "
-         "input)\n"
-      << "  pagx export --input icon.pagx --svg-indent 4     # 4-space indent\n"
-      << "  pagx export --input icon.pagx --output out.pptx --text-to-path\n"
-      << "                                                   # PPT: convert text to paths\n"
-      << "  pagx export --input icon.pagx --output out.pptx --ppt-no-bake-unsupported\n"
-      << "                                                   # keep unsupported features "
-         "editable\n"
-      << "  pagx export --input icon.pagx --output out.pptx --ppt-ignore-glyphruns\n"
-      << "                                                   # emit editable text, ignore "
-         "GlyphRuns\n"
-      << "  pagx export --input icon.pagx --output icon.html # PAGX to HTML\n";
+  std::cout << kCommonUsage << kSVGUsage << kPPTUsage << kMP4Usage << kExampleUsage;
 }
 
 static int ParseOptions(int argc, char* argv[], ExportOptions* options) {
   int i = 1;
   while (i < argc) {
     std::string arg = argv[i];
+    bool videoOption = false;
+    auto videoResult = ParseVideoOption(argc, argv, &i, options, &videoOption);
+    if (videoOption) {
+      if (videoResult != 0) {
+        return videoResult;
+      }
+      i++;
+      continue;
+    }
     if (arg == "--input" && i + 1 < argc) {
       options->inputFiles.emplace_back(argv[++i]);
     } else if (arg == "--output" && i + 1 < argc) {
@@ -134,15 +220,17 @@ static int ParseOptions(int argc, char* argv[], ExportOptions* options) {
     } else if (arg == "--format" && i + 1 < argc) {
       options->format = argv[++i];
     } else if (arg == "--svg-indent" && i + 1 < argc) {
-      char* endPtr = nullptr;
-      long value = strtol(argv[++i], &endPtr, 10);
-      if (endPtr == argv[i] || *endPtr != '\0' || value < 0 || value > 16) {
+      long value = 0;
+      ++i;
+      if (!ParseIntOption(argv[i], 0, 16, &value)) {
         std::cerr << "pagx export: error: invalid indent '" << argv[i] << "' (must be 0-16)\n";
         return 1;
       }
       options->svgIndent = static_cast<int>(value);
+      MarkNonVideoOption(options, "--svg-indent");
     } else if (arg == "--svg-no-xml-declaration") {
       options->svgNoXmlDeclaration = true;
+      MarkNonVideoOption(options, "--svg-no-xml-declaration");
     } else if (arg == "--svg-static-policy" && i + 1 < argc) {
       std::string value = argv[++i];
       if (value == "vector-only") {
@@ -155,6 +243,7 @@ static int ParseOptions(int argc, char* argv[], ExportOptions* options) {
         std::cerr << "pagx export: error: invalid --svg-static-policy '" << value << "'\n";
         return 1;
       }
+      MarkNonVideoOption(options, "--svg-static-policy");
     } else if (arg == "--svg-text-mode" && i + 1 < argc) {
       std::string value = argv[++i];
       if (value == "native") {
@@ -165,8 +254,10 @@ static int ParseOptions(int argc, char* argv[], ExportOptions* options) {
         std::cerr << "pagx export: error: invalid --svg-text-mode '" << value << "'\n";
         return 1;
       }
+      MarkNonVideoOption(options, "--svg-text-mode");
     } else if (arg == "--svg-no-animation") {
       options->svgNoAnimation = true;
+      MarkNonVideoOption(options, "--svg-no-animation");
     } else if (arg == "--svg-animation" && i + 1 < argc) {
       if (options->svgAnimationSelected) {
         std::cerr << "pagx export: error: --svg-animation and --svg-all-animations are "
@@ -176,6 +267,7 @@ static int ParseOptions(int argc, char* argv[], ExportOptions* options) {
       options->svgAnimationSelection = pagx::SVGAnimationSelection::Named;
       options->svgAnimationId = argv[++i];
       options->svgAnimationSelected = true;
+      MarkNonVideoOption(options, "--svg-animation");
     } else if (arg == "--svg-animation-policy" && i + 1 < argc) {
       std::string value = argv[++i];
       if (value == "strict") {
@@ -186,6 +278,7 @@ static int ParseOptions(int argc, char* argv[], ExportOptions* options) {
         std::cerr << "pagx export: error: invalid --svg-animation-policy '" << value << "'\n";
         return 1;
       }
+      MarkNonVideoOption(options, "--svg-animation-policy");
     } else if (arg == "--svg-all-animations") {
       if (options->svgAnimationSelected) {
         std::cerr << "pagx export: error: --svg-animation and --svg-all-animations are "
@@ -194,14 +287,21 @@ static int ParseOptions(int argc, char* argv[], ExportOptions* options) {
       }
       options->svgAnimationSelection = pagx::SVGAnimationSelection::All;
       options->svgAnimationSelected = true;
-    } else if (arg == "--font" && i + 1 < argc) {
-      options->fontFiles.emplace_back(argv[++i]);
+      MarkNonVideoOption(options, "--svg-all-animations");
     } else if (arg == "--text-to-path") {
       options->textToPath = true;
+      MarkNonVideoOption(options, "--text-to-path");
     } else if (arg == "--ppt-no-bake-unsupported") {
       options->pptBakeUnsupported = false;
+      MarkNonVideoOption(options, "--ppt-no-bake-unsupported");
     } else if (arg == "--ppt-ignore-glyphruns") {
       options->pptIgnoreGlyphRuns = true;
+      MarkNonVideoOption(options, "--ppt-ignore-glyphruns");
+    } else if (arg == "--font" && i + 1 < argc) {
+      options->fontFiles.emplace_back(argv[++i]);
+    } else if (arg == "--fallback" && i + 1 < argc) {
+      options->fallbacks.emplace_back(argv[++i]);
+      MarkVideoOnlyOption(options, "--fallback");
     } else if (arg == "--help" || arg == "-h") {
       PrintUsage();
       return -1;
@@ -216,45 +316,184 @@ static int ParseOptions(int argc, char* argv[], ExportOptions* options) {
     i++;
   }
 
-  if (options->svgNoAnimation && options->svgAnimationSelected) {
-    std::cerr << "pagx export: error: --svg-no-animation conflicts with the animation selection\n";
+  return ResolveExportOptions(options);
+}
+
+static void LimitOutputToTextureSize(const PAGXDocument& document, VideoExportOptions* options) {
+  if (!std::isfinite(document.width) || !std::isfinite(document.height) || document.width <= 0 ||
+      document.height <= 0) {
+    return;
+  }
+  int requestedWidth = 0;
+  int requestedHeight = 0;
+  if (!ComputeVideoOutputDimensions(document.width, document.height, options->scale, false,
+                                    &requestedWidth, &requestedHeight)) {
+    return;
+  }
+  auto device = pag::Devices::MakeDefault();
+  if (device == nullptr) {
+    return;
+  }
+  auto* context = pag::Devices::LockContext(device);
+  if (context == nullptr || context->gpu() == nullptr || context->gpu()->limits() == nullptr) {
+    if (context != nullptr) {
+      device->unlock();
+    }
+    return;
+  }
+  auto maxTextureSize = context->gpu()->limits()->maxTextureDimension2D;
+  device->unlock();
+  // Keep the final even-size adjustment within the device limit as well.
+  auto maxOutputSize =
+      options->padToEvenSize ? maxTextureSize - maxTextureSize % 2 : maxTextureSize;
+  if (maxOutputSize <= 0 || (requestedWidth <= maxOutputSize && requestedHeight <= maxOutputSize)) {
+    return;
+  }
+  auto limitedScale = std::min(static_cast<double>(maxOutputSize) / document.width,
+                               static_cast<double>(maxOutputSize) / document.height);
+  std::cerr << "pagx export: output size " << requestedWidth << "x" << requestedHeight
+            << " exceeds maxTextureDimension2D (" << maxTextureSize << "), downscaling\n";
+  auto adjustedScale = static_cast<float>(limitedScale);
+  // Match ardot's ceil + clamp boundary behavior without letting float rounding exceed the limit.
+  while (adjustedScale > 0.0f) {
+    int adjustedWidth = 0;
+    int adjustedHeight = 0;
+    auto validSize = ComputeVideoOutputDimensions(document.width, document.height, adjustedScale,
+                                                  false, &adjustedWidth, &adjustedHeight);
+    if (validSize && adjustedWidth <= maxOutputSize && adjustedHeight <= maxOutputSize) {
+      break;
+    }
+    adjustedScale = std::nextafter(adjustedScale, 0.0f);
+  }
+  options->scale = adjustedScale;
+}
+
+static FFmpegLocation ResolveFFmpegForExport(const ExportOptions& options) {
+  if (!options.dryRun) {
+    return FindFFmpeg(options.ffmpegPath);
+  }
+  FFmpegLocation location = {};
+  location.path = options.ffmpegPath;
+  if (location.path.empty()) {
+    const auto* environmentPath = std::getenv("FFMPEG_BIN");
+    if (environmentPath != nullptr) {
+      location.path = environmentPath;
+    }
+  }
+  if (location.path.empty()) {
+    location.path = "ffmpeg";
+  }
+  return location;
+}
+
+static VideoExportOptions BuildVideoExportOptions(const ExportOptions& options,
+                                                  const VideoFormatSpec& format) {
+  VideoExportOptions videoOptions = {};
+  videoOptions.frameRate = options.frameRate;
+  videoOptions.duration = options.duration;
+  videoOptions.scale = options.scale;
+  videoOptions.background =
+      Color{options.bgRed, options.bgGreen, options.bgBlue, options.bgAlpha, ColorSpace::SRGB};
+  videoOptions.padToEvenSize = format.requiresEvenDimensions;
+  return videoOptions;
+}
+
+static void PrintSizeNotice(const PAGXDocument& document, const VideoExportOptions& videoOptions,
+                            const VideoExporter& exporter, const VideoFormatSpec& format) {
+  int requestedWidth = 0;
+  int requestedHeight = 0;
+  if (!ComputeVideoOutputDimensions(document.width, document.height, videoOptions.scale, false,
+                                    &requestedWidth, &requestedHeight)) {
+    return;
+  }
+  if (requestedWidth != exporter.width() || requestedHeight != exporter.height()) {
+    std::cerr << "pagx export: " << requestedWidth << "x" << requestedHeight << " rounded up to "
+              << exporter.width() << "x" << exporter.height() << " for the " << format.pixelFormat
+              << " pixel format\n";
+  }
+}
+
+static bool WriteMP4Frame(const VideoFrameView& frame, void* context, std::string* errorMsg) {
+  return static_cast<VideoEncoder*>(context)->writeFrame(frame.pixels, frame.rowBytes, errorMsg);
+}
+
+// Encodes the document's animations into a video file through an external ffmpeg executable. The
+// frames come from VideoExporter one at a time and go straight into ffmpeg's stdin, so the whole
+// sequence is never held in memory and no codec is linked into pagx.
+static int ExportToMP4(const ExportOptions& options, const VideoFormatSpec& format) {
+  auto document = LoadVideoDocument(options.inputFiles.front(), options.fontFiles,
+                                    options.fallbacks, "pagx export");
+  if (document == nullptr) {
     return 1;
   }
 
-  if (options->inputFiles.empty()) {
-    std::cerr << "pagx export: error: missing --input file\n";
+  auto location = ResolveFFmpegForExport(options);
+  if (location.path.empty()) {
+    std::cerr << "pagx export: error: " << location.error << "\n"
+              << "pagx export: install ffmpeg (for example 'brew install ffmpeg'), pass "
+                 "--ffmpeg <path>, or set FFMPEG_BIN. To write an image sequence instead, use "
+                 "'pagx render --frames-dir <dir>'.\n";
     return 1;
   }
 
-  if (options->format.empty() && !options->outputFile.empty()) {
-    options->format = GetFileExtension(options->outputFile);
+  auto videoOptions = BuildVideoExportOptions(options, format);
+  LimitOutputToTextureSize(*document, &videoOptions);
+
+  std::string errorMsg = {};
+  auto source = VideoFrameSource::Make(document, videoOptions, &errorMsg);
+  if (source == nullptr) {
+    std::cerr << "pagx export: error: " << errorMsg << "\n";
+    return 1;
   }
-  if (options->format.empty()) {
-    std::cerr << "pagx export: error: cannot infer output format, use --format or specify an "
-                 "output file with a known extension\n";
+  const auto& exporter = source->exporter();
+  auto width = exporter->width();
+  auto height = exporter->height();
+  PrintSizeNotice(*document, videoOptions, *exporter, format);
+
+  VideoEncodeOptions encodeOptions = {};
+  encodeOptions.width = width;
+  encodeOptions.height = height;
+  encodeOptions.frameRate = exporter->frameRate();
+  encodeOptions.crf = options.crf;
+  encodeOptions.preset = options.preset;
+  encodeOptions.encoder = options.encoder;
+  encodeOptions.extraArgs = options.encoderArgs;
+  encodeOptions.outputFile = options.outputFile;
+
+  std::vector<std::string> arguments = {};
+  if (!BuildFFmpegCommandLine(location.path, format, encodeOptions, options.outputFile + ".part",
+                              &arguments, &errorMsg)) {
+    std::cerr << "pagx export: error: " << errorMsg << "\n";
+    return 1;
+  }
+  if (options.dryRun) {
+    std::cout << FormatCommandLine(arguments) << "\n";
+    return 0;
+  }
+
+  auto encoder = VideoEncoder::Start(location.path, format, encodeOptions, &errorMsg);
+  if (encoder == nullptr) {
+    std::cerr << "pagx export: error: " << errorMsg << "\n";
     return 1;
   }
 
-  if (options->format != "pptx" && options->inputFiles.size() > 1) {
-    std::cerr << "pagx export: error: multiple --input files are only supported for pptx output\n";
+  auto frameRate = exporter->frameRate();
+  auto frameCount = exporter->frameCount();
+  if (!RunVideoFrames(*source, "pagx export", "pagx export: error: ", WriteMP4Frame, encoder.get(),
+                      &errorMsg)) {
+    return 1;
+  }
+  if (!encoder->finish(&errorMsg)) {
+    std::cerr << "pagx export: error: " << errorMsg << "\n";
     return 1;
   }
 
-  if (options->format != "svg" && !options->fontFiles.empty()) {
-    std::cerr << "pagx export: error: --font requires SVG output\n";
-    return 1;
-  }
-
-  if (options->textToPath && options->format == "svg") {
-    std::cerr << "pagx export: error: --text-to-path is not applicable to SVG output; use "
-                 "--svg-text-mode instead\n";
-    return 1;
-  }
-
-  if (options->outputFile.empty()) {
-    options->outputFile = ReplaceExtension(options->inputFiles.front(), options->format);
-  }
-
+  auto encoderName = encodeOptions.encoder.empty() ? format.defaultEncoder : encodeOptions.encoder;
+  auto durationSeconds =
+      static_cast<float>(static_cast<double>(frameCount) / frameRate.framesPerSecond());
+  std::cout << "pagx export: wrote " << options.outputFile << " (" << width << "x" << height << ", "
+            << FormatVideoFrameRate(frameRate) << " fps, " << durationSeconds << "s, " << frameCount
+            << " frames, " << encoderName << ")\n";
   return 0;
 }
 
@@ -263,8 +502,7 @@ static int ExportToSVG(const ExportOptions& options) {
   if (document == nullptr) {
     return 1;
   }
-  if (document->hasUnresolvedImports()) {
-    std::cerr << "pagx export: error: unresolved import directive, run 'pagx resolve' first\n";
+  if (!PrepareDocumentForRendering(document.get(), nullptr, "pagx export")) {
     return 1;
   }
 
@@ -312,8 +550,7 @@ static int ExportToHTML(const ExportOptions& options) {
   for (auto& error : document->errors) {
     std::cerr << "pagx export: warning: " << error << "\n";
   }
-  if (document->hasUnresolvedImports()) {
-    std::cerr << "pagx export: error: unresolved import directive, run 'pagx resolve' first\n";
+  if (!PrepareDocumentForRendering(document.get(), nullptr, "pagx export")) {
     return 1;
   }
 
@@ -339,9 +576,12 @@ static int ExportToPPT(const ExportOptions& options) {
     for (auto& error : document->errors) {
       std::cerr << "pagx export: warning: " << error << "\n";
     }
-    if (document->hasUnresolvedImports()) {
-      std::cerr << "pagx export: error: unresolved import directive in '" << inputFile
-                << "', run 'pagx resolve' first\n";
+    auto errorCount = document->errors.size();
+    if (!PrepareDocumentForRendering(document.get(), nullptr, "pagx export")) {
+      return 1;
+    }
+    if (document->errors.size() != errorCount) {
+      std::cerr << "pagx export: error: layout failed for '" << inputFile << "'\n";
       return 1;
     }
     documents.emplace_back(std::move(document));
@@ -383,6 +623,11 @@ int RunExport(int argc, char* argv[]) {
 
   if (options.format == "html") {
     return ExportToHTML(options);
+  }
+
+  auto* videoFormat = FindVideoFormat(options.format);
+  if (videoFormat != nullptr) {
+    return ExportToMP4(options, *videoFormat);
   }
 
   std::cerr << "pagx export: error: unsupported format '" << options.format << "'\n";

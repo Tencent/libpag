@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <functional>
 #include <string>
 #include <vector>
@@ -25,8 +26,6 @@
 namespace pag {
 class Directory {
  public:
-  static std::string GetFileName(const std::string& filePath);
-
   static std::string GetParentDirectory(const std::string& filePath);
 
   static std::string JoinPath(const std::string& folder, const std::string& file);

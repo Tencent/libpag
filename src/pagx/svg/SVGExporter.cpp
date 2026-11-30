@@ -702,12 +702,11 @@ class SVGWriterContext {
   // see the divergence between SVG mask placement (mask->matrix only) and the PAGX renderer's
   // mask->getRelativeMatrix3D(owner) — emission itself is preserved so cross-parent owners are
   // not silently dropped.
-  std::unordered_map<const Layer*, const Layer*> layerParentMap = {};
-  bool layerParentMapReady = false;
 
   // Layers referenced as another layer's mask. They are drawn only into the mask definition, so
   // every body path must skip them; a mask authored under a different parent would otherwise be
-  // painted again as ordinary content.
+  // painted again as ordinary content. Imported documents keep them visible=true, so the
+  // visibility check in writeLayer cannot identify them.
   std::unordered_set<const Layer*> maskOwners = {};
   bool maskOwnersReady = false;
 
@@ -1443,12 +1442,9 @@ class SVGWriter {
   std::string writeMaskDef(const Layer* maskLayer, const Layer* owner,
                            MaskType maskType = MaskType::Alpha);
   std::string writeClipPathDef(const Layer* maskLayer, const Layer* owner);
-  // Lazily builds and caches `_context->layerParentMap` covering the entire document tree on
-  // the first call, then returns the parent layer of `layer` (or nullptr for top-level layers /
-  // layers not reachable from any composition). Used by writeMaskDef/writeClipPathDef to detect
-  // cross-parent mask references; the SVG output assumes the mask shares the owner's parent
-  // space and would silently misplace the mask otherwise, so a warning is surfaced via
-  // addWarning when a cross-parent reference is detected.
+  // Returns the actual parent layer of `layer` in the export session's instance graph, or nullptr
+  // for top-level layers. writeMaskDef/writeClipPathDef use it to detect cross-parent mask
+  // references, where the mask no longer shares the owner's parent space.
   const Layer* findLayerParent(const Layer* layer) const;
 
   /** Returns true when the layer is another layer's mask and must not be painted as content. */
@@ -9684,6 +9680,10 @@ static bool DocumentHasBackdropStyle(const PAGXDocument* document) {
 
 void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::string& layerPath) {
   if (layer == nullptr) {
+    return;
+  }
+  // A mask target is emitted into <defs>, never as ordinary content.
+  if (isMaskOwner(layer)) {
     return;
   }
   std::string resolvedPath = layerPath;

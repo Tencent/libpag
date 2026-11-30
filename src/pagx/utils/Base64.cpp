@@ -27,7 +27,7 @@
 
 namespace pagx {
 
-static std::shared_ptr<Data> DecodeBase64Range(const std::string& encodedString, size_t inputOffset,
+static std::shared_ptr<Data> DecodeBase64Range(std::string_view encodedString, size_t inputOffset,
                                                size_t inputLength, size_t maxOutputBytes) {
   static const std::array<unsigned char, 128> decodingTable = {
       64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
@@ -112,15 +112,29 @@ static std::shared_ptr<Data> DecodeBase64Range(const std::string& encodedString,
   return RetainAllocation(std::move(result), std::move(storage));
 }
 
-std::shared_ptr<Data> Base64Decode(const std::string& encodedString) {
+std::shared_ptr<Data> Base64Decode(std::string_view encodedString) {
   return DecodeBase64Range(encodedString, 0, encodedString.size(),
                            std::numeric_limits<size_t>::max());
+}
+
+bool IsDataUri(std::string_view uri) {
+  static constexpr const char* DATA_SCHEME = "data:";
+  static constexpr size_t DATA_SCHEME_LENGTH = 5;
+  if (uri.size() < DATA_SCHEME_LENGTH) {
+    return false;
+  }
+  for (size_t i = 0; i < DATA_SCHEME_LENGTH; i++) {
+    if (std::tolower(static_cast<unsigned char>(uri[i])) != DATA_SCHEME[i]) {
+      return false;
+    }
+  }
+  return true;
 }
 
 // Returns the offset of the base64 payload inside a `data:` URI, or std::string::npos when the
 // URI is not a base64-encoded one. The scheme is compared case-insensitively because RFC 3986
 // makes URI schemes case-insensitive, and a hand-authored `DATA:` reaches the same callers.
-static size_t Base64PayloadOffset(const std::string& dataURI) {
+static size_t Base64PayloadOffset(std::string_view dataURI) {
   static constexpr const char* DATA_SCHEME = "data:";
   static constexpr size_t DATA_SCHEME_LENGTH = 5;
   if (dataURI.size() < DATA_SCHEME_LENGTH) {
@@ -142,7 +156,7 @@ static size_t Base64PayloadOffset(const std::string& dataURI) {
   return commaPos + 1;
 }
 
-std::shared_ptr<Data> DecodeBase64DataURI(const std::string& dataURI) {
+std::shared_ptr<Data> DecodeBase64DataURI(std::string_view dataURI) {
   auto payloadOffset = Base64PayloadOffset(dataURI);
   if (payloadOffset == std::string::npos) {
     return nullptr;

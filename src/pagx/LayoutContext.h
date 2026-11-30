@@ -18,9 +18,11 @@
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 #include "TypefaceHolder.h"
 #include "pagx/FontConfig.h"
@@ -31,6 +33,8 @@ class Typeface;
 }
 
 namespace pagx {
+
+class LayoutNode;
 
 /**
  * Internal layout context that provides font lookup capabilities during the layout phase.
@@ -72,6 +76,18 @@ class LayoutContext {
       --layoutDepth;
     }
   }
+
+  // Per-pass memo for Layer::setLayoutSize: maps each Layer that already received a setLayoutSize
+  // call in this pass to the (targetWidth, targetHeight) it was given. Within one pass a
+  // subtree's measured sizes are fixed, so an unchanged target reproduces the same layout and the
+  // callee can skip re-laying the subtree. The context is constructed fresh by every applyLayout
+  // pass, so the memo dies with the pass and no cross-pass invalidation convention is needed.
+  std::unordered_map<const LayoutNode*, std::pair<float, float>> layoutTargets = {};
+
+  // How many setLayoutSize calls the memo above short-circuited in this pass. The engine never
+  // reads it: it exists so the layout-memo test can assert the memo is actually hit, instead of
+  // only asserting that geometry still matches — which it would even with the memo deleted.
+  int layoutMemoHits = 0;
 
  private:
   void ensureSystemFallbacks();

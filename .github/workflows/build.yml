@@ -34,7 +34,7 @@ jobs:
 
       - name: Run depsync
         run: |
-          npm install depsync -g
+          npm install depsync@1.4.6 -g
           depsync
         shell: bash
 
@@ -91,7 +91,7 @@ jobs:
 
       - name: Run depsync
         run: |
-          npm install depsync -g
+          npm install depsync@1.4.6 -g
           depsync
         shell: bash
 
@@ -134,7 +134,7 @@ jobs:
 
       - name: Run depsync
         run: |
-          npm install depsync -g
+          npm install depsync@1.4.6 -g
           depsync
 
       - uses: seanmiddleditch/gha-setup-ninja@master
@@ -236,7 +236,7 @@ jobs:
 
       - name: Run depsync
         run: |
-          npm install depsync -g
+          npm install depsync@1.4.6 -g
           depsync
 
       - name: Build Web
@@ -358,7 +358,7 @@ jobs:
       # third_party/vendor_tools, which is only populated by depsync (or the cache above).
       - name: Run depsync
         run: |
-          npm install depsync -g
+          npm install depsync@1.4.6 -g
           depsync
 
       - name: Install npm Dependencies and Cypress
@@ -458,7 +458,7 @@ jobs:
 
       - name: Run depsync
         run: |
-          npm install depsync -g
+          npm install depsync@1.4.6 -g
           depsync
         shell: bash
 
@@ -466,6 +466,9 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path third_party/tgfx/out/cache
           node third_party/vendor_tools/ms-build -a x64 win/Win32Demo.sln
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node build_pag pagx-cli -a x64 -i -DPAG_BUILD_CLI=ON -DPAG_BUILD_SHARED=OFF
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Save Third-Party Cache
         if: ${{ (github.event_name == 'push') && (steps.third-party-cache.outputs.cache-hit != 'true') }}
@@ -501,18 +504,19 @@ jobs:
 
       - name: Run depsync
         run: |
-          npm install depsync -g
+          npm install depsync@1.4.6 -g
           depsync
         shell: bash
 
       - uses: awalsh128/cache-apt-pkgs-action@latest
         with:
-          packages: libx11-dev
+          packages: libx11-dev libfontconfig1-dev libegl1-mesa-dev libgles2-mesa-dev
           version: 1.0
 
       - name: Build Linux
         run: |
           mkdir -p third_party/tgfx/out/cache
+          node build_pag pagx-cli -a x64 -i -DPAG_BUILD_CLI=ON -DPAG_BUILD_SHARED=OFF
           cd linux
           ./build_pag.sh
           cmake -B ./build -DCMAKE_BUILD_TYPE=Release
@@ -552,7 +556,7 @@ jobs:
 
       - name: Run depsync
         run: |
-          npm install depsync -g
+          npm install depsync@1.4.6 -g
           depsync
         shell: bash
 
@@ -681,7 +685,7 @@ jobs:
 
       - name: Run depsync
         run: |
-          npm install depsync -g
+          npm install depsync@1.4.6 -g
           depsync
 
       - name: Install ohpm dependencies

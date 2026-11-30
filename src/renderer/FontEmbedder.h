@@ -51,9 +51,10 @@ class FontEmbedder {
   static void ClearEmbeddedGlyphRuns(PAGXDocument* document);
 
   /**
-   * Embeds valid layout glyph runs after applyLayout(). Runs split only at consecutive font
-   * boundaries, retaining bitmap/vector/blank glyph order. Returns false for incomplete layout
-   * or glyph extraction instead of omitting part of the text.
+   * Embeds layout glyph runs from Text nodes owned by the document. Mounted composition domains
+   * remain unchanged; flatten imports before embedding them. Layout must already have been applied.
+   * Runs split only at consecutive font boundaries, retaining bitmap/vector/blank glyph order, and
+   * incomplete layout or glyph extraction returns false instead of omitting part of the text.
    */
   bool embed(PAGXDocument* document);
 };
