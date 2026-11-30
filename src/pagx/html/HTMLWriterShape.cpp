@@ -945,6 +945,25 @@ Matrix BuildRepeaterCopyMatrix(const Repeater* rep, int i) {
   return m;
 }
 
+// Single place for the "does this stroke carry a dash pattern" question, so the branches that
+// decide whether a geometry needs an explicit `<path>` cannot drift apart. It only answers the
+// predicate; whether a `<path>` is needed at all stays a decision of each branch.
+static bool StrokeHasDashes(const Stroke* stroke) {
+  return stroke != nullptr && !stroke->dashes.empty();
+}
+
+// Fills `pathData` with a geometry contour in the coordinate space of the SVG output. This is the
+// emitter that carries the native parameterization: an Ellipse starts at 12 o'clock, a Rectangle
+// at its top-right corner, and `reversed` flips the travel direction. Use it wherever the contour
+// start is observable, such as a dash phase or a trim window.
+//
+// Curves are emitted as cubics, so ellipse quarters and rounded corners are a kappa approximation
+// of the native conic/arc. That is visually equivalent but not the same geometry; callers that
+// need the exact arc form use RectToPathData() or EllipseToPathData() below.
+//
+// Changing a contour rule here means checking the two string emitters below as well: for the same
+// input they must keep the same start point, travel direction, endpoint order and closing
+// position, and the HTML tests in test/src/PAGXHtmlTest.cpp pin those properties.
 void GeoToPathData(const Element* element, NodeType type, PathData& pathData) {
   pathData = PathDataFromSVGString("");
   switch (type) {
@@ -1061,6 +1080,15 @@ void GeoToPathData(const Element* element, NodeType type, PathData& pathData) {
   }
 }
 
+// SVG `d` string for a rectangle that keeps rounded corners as exact `A` arcs. The start corner and
+// the travel direction follow the native renderer (top-right corner, `reversed` walks the contour
+// the other way), which is what lets a dashed rectangle be emitted without a phase shift. A
+// reversed contour has to round its corners in traversal order; flipping only the arc sweep leaves
+// the corners concave.
+//
+// Shared constraint with GeoToPathData(): for the same input both must produce the same start
+// point, direction, endpoint order and closing position. Keep them in sync and re-run the rounded
+// and square rectangle HTML tests.
 std::string RectToPathData(const Rectangle* r) {
   auto pos = r->renderPosition();
   auto size = r->renderSize();
@@ -1128,6 +1156,14 @@ std::string RectToPathData(const Rectangle* r) {
   return d;
 }
 
+// SVG `d` string for an ellipse built from two half-turn `A` arcs. Unlike GeoToPathData() it starts
+// at 9 o'clock, so it must not be used anywhere the contour start is observable: a dashed stroke
+// would land a quarter perimeter away from the native rendering. Its only consumer is
+// GeoToSVGPathData(), i.e. clip paths and the Merge intersect base path.
+//
+// This is a known gap for the intersect case, not a solved one: the native boolean op
+// re-parameterizes the resulting contour, so switching this emitter to the 12 o'clock form still
+// does not reproduce the native dash layout.
 std::string EllipseToPathData(const Ellipse* e) {
   auto pos = e->renderPosition();
   auto size = e->renderSize();
@@ -1631,8 +1667,10 @@ void HTMLWriter::renderCSSDiv(HTMLBuilder& out, const GeoInfo& geo, const Fill* 
   out.closeTagSelfClosing();
 }
 
-// Returns the SVG path-data string for a geometry element. Handles the common dispatch over
-// Rectangle/Ellipse/Path/Polystar that appears in multiple functions.
+// Returns the SVG `d` string for a geometry element. Used for clip paths and for the Merge
+// intersect base path; the visible fill/stroke path is emitted through GeoToPathData() instead.
+// The two representations differ (arcs against cubics, and the ellipse start point), so swapping
+// one for the other is a geometry change, not a refactor.
 std::string HTMLWriter::GeoToSVGPathData(const GeoInfo& geo) {
   if (!geo.modifiedPathData.empty()) {
     return geo.modifiedPathData;
@@ -2004,7 +2042,7 @@ void HTMLWriter::renderSVG(HTMLBuilder& out, const std::vector<GeoInfo>& geos, c
         // phase depends on where the path begins. tgfx uses top-right as the start corner
         // (via SkRRect startIndex=2), so emit a `<path>` whenever a dashed stroke exists
         // and let RectToPathData produce the matching start.
-        bool needsPathForDash = stroke && !stroke->dashes.empty();
+        bool needsPathForDash = StrokeHasDashes(stroke);
         if (trim || needsPathForDash) {
           std::string d;
           if (needsPathForDash && !trim) {
@@ -2058,7 +2096,7 @@ void HTMLWriter::renderSVG(HTMLBuilder& out, const std::vector<GeoInfo>& geos, c
         // native curve, because the cubics only approximate it. The Rectangle case above follows
         // the same rule. Dashed conic-gradient strokes never reach here (see
         // renderSVGConicStroke) and keep their existing output.
-        if (trim || (stroke && !stroke->dashes.empty())) {
+        if (trim || StrokeHasDashes(stroke)) {
           PathData pathData = PathDataFromSVGString("");
           GeoToPathData(g.element, g.type, pathData);
           std::string d = PathDataToSVGString(pathData);
