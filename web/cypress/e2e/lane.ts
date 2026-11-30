@@ -3,7 +3,7 @@
  * The lane is selected by the BACKEND cypress env: `cypress run --env BACKEND=webgpu`
  * switches every spec to the lib-webgpu build and enables the WebGPU-only tests.
  */
-const backend = Cypress.env('BACKEND') ?? 'webgl';
+const backend = Cypress.expose('BACKEND') ?? 'webgl';
 if (backend !== 'webgl' && backend !== 'webgpu') {
   throw new Error(`Unsupported Cypress backend: ${backend}`);
 }
@@ -45,7 +45,7 @@ let softwareWebGPUAdapter: boolean | undefined;
 export const isSoftwareWebGPU = async (): Promise<boolean> => {
   if (!isWebGPU) return false;
   // Cypress coerces env values, so CYPRESS_WEBGPU_SOFTWARE=1 arrives as the number 1.
-  const declared = Cypress.env('WEBGPU_SOFTWARE');
+  const declared = Cypress.expose('WEBGPU_SOFTWARE');
   if (declared === true || declared === 1 || declared === '1') return true;
   if (softwareWebGPUAdapter === undefined) {
     // Probe from the spec frame directly: awaiting a Cypress chainable does not yield the
