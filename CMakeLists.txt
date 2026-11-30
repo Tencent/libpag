@@ -12,11 +12,9 @@ if (PAG_USE_METAL AND NOT DEFINED DEPLOYMENT_TARGET AND PLATFORM MATCHES "^(OS|S
     set(DEPLOYMENT_TARGET "15.0" CACHE STRING "Minimum iOS deployment target" FORCE)
 endif ()
 
-if (PAG_TOOLCHAIN_ONLY)
-    project(PAG LANGUAGES CXX)
-else ()
-    project(PAG)
-endif ()
+# xcode-gen reads this declaration to derive the workspace project name. Keep a single plain
+# declaration so metadata-only probes cannot change the generated iOS project references.
+project(PAG)
 
 function(GetPAGTestToolchain output)
     set(compilerName "${CMAKE_CXX_COMPILER_ID}")
