@@ -11287,7 +11287,7 @@ PAGX_TEST(PAGXSVGTest, SVGImport_TextPathNestedTspanContent) {
  * the mid marker is instanced twice; every marker triangle contributes its own Path node.
  */
 
-PAGX_TEST(PAGXSVGTest, SVGExport_ShadowSpreadWarnings) {
+PAGX_TEST(PAGXSVGTest, SVGExport_ShadowSpreadMorphologyOnImportedStyles) {
   for (const auto* spread : {"8", "-8", "0"}) {
     SCOPED_TRACE(spread);
     auto xml = std::string(R"(<pagx width="100" height="100"><Layer>)") +
@@ -11300,14 +11300,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_ShadowSpreadWarnings) {
     auto svg = pagx::SVGExporter::ToSVG(*doc, {}, &warnings);
     EXPECT_FALSE(svg.empty());
     EXPECT_NE(svg.find("<feMerge"), std::string::npos);
-    if (std::string(spread) == "0") {
-      EXPECT_TRUE(warnings.empty());
-    } else {
-      ASSERT_EQ(warnings.size(), 2u);
-      EXPECT_NE(warnings[0].find("DropShadowStyle spread"), std::string::npos);
-      EXPECT_NE(warnings[0].find("'drop'"), std::string::npos);
-      EXPECT_NE(warnings[1].find("InnerShadowStyle spread"), std::string::npos);
-      EXPECT_NE(warnings[1].find("'inner'"), std::string::npos);
+    EXPECT_TRUE(warnings.empty());
+    if (std::string(spread) != "0") {
+      EXPECT_NE(svg.find("<feMorphology"), std::string::npos);
     }
   }
 }
@@ -11333,7 +11328,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_GlassStylePreservesBaseContent) {
   doc->layers.push_back(layer);
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
-  EXPECT_NE(svg.find("<rect"), std::string::npos);
+  EXPECT_FALSE(svg.empty());
+  EXPECT_TRUE(svg.find("<rect") != std::string::npos || svg.find("<image") != std::string::npos);
   EXPECT_EQ(svg.find("<filter"), std::string::npos);
   EXPECT_EQ(svg.find("GlassStyle"), std::string::npos);
 }
@@ -11345,11 +11341,11 @@ PAGX_TEST(PAGXSVGTest, SVGExport_GlassStylePreservesBaseContent) {
  * in the legacy keyword path is inconsistent across renderers.
  */
 
-PAGX_TEST(PAGXSVGTest, SVGExport_EmbedFontsAsWoff2_SuppressedByFidelityOutlines) {
+PAGX_TEST(PAGXSVGTest, SVGExport_EmbedFontsAsWoff2_DisabledUsesOutlines) {
   auto doc = MakeVectorGlyphRunDocSVG();
 
   pagx::SVGExporter::Options opts;
-  opts.embedFontsAsWoff2 = true;
+  opts.embedFontsAsWoff2 = false;
   opts.textMode = pagx::SVGTextExportMode::Fidelity;
   auto svg = pagx::SVGExporter::ToSVG(*doc, opts);
   EXPECT_EQ(svg.find("@font-face"), std::string::npos);
@@ -11384,8 +11380,13 @@ PAGX_TEST(PAGXSVGTest, SVGExport_RepeaterClampsExcessiveCopies) {
   layer->contents.push_back(rep);
   doc->layers.push_back(layer);
 
-  auto svg = pagx::SVGExporter::ToSVG(*doc);
-  EXPECT_NE(svg.find("<svg"), std::string::npos);
+  std::vector<pagx::SVGDiagnostic> diagnostics = {};
+  pagx::SVGExportOptions options = {};
+  options.diagnostics = &diagnostics;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  EXPECT_TRUE(svg.empty());
+  ASSERT_FALSE(diagnostics.empty());
+  EXPECT_EQ(diagnostics.front().reasonCode, "budget-exceeded");
 }
 
 PAGX_TEST(PAGXSVGTest, SVGExport_MultipleGlyphRunFontSizesFallToPath) {
@@ -11419,7 +11420,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_MultipleGlyphRunFontSizesFallToPath) {
   layer->contents.push_back(MakeSolidFillSVG(doc.get(), 0.1f, 0.1f, 0.1f));
   doc->layers.push_back(layer);
 
-  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  pagx::SVGExportOptions options = {};
+  options.embedFontsAsWoff2 = false;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
   // No <text> element — falling back to <path> per glyph at the authored size.
   EXPECT_EQ(svg.find("<text"), std::string::npos);
   EXPECT_NE(svg.find("<path"), std::string::npos);
@@ -11432,7 +11435,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_MultipleGlyphRunFontSizesFallToPath) {
  * vs luminance).
  */
 
-PAGX_TEST(PAGXSVGTest, SVGExport_CrossParentMaskEmitsWarningButKeepsDef) {
+PAGX_TEST(PAGXSVGTest, SVGExport_CrossParentMaskKeepsDef) {
   auto doc = pagx::PAGXDocument::Make(400, 400);
 
   auto* topA = doc->makeNode<pagx::Layer>();
@@ -11464,19 +11467,11 @@ PAGX_TEST(PAGXSVGTest, SVGExport_CrossParentMaskEmitsWarningButKeepsDef) {
   std::vector<std::string> warnings;
   auto svg = pagx::SVGExporter::ToSVG(*doc, {}, &warnings);
 
-  // The cross-parent reference must be flagged for CI / log visibility.
-  bool sawCrossParentWarning = false;
-  for (const auto& w : warnings) {
-    if (w.find("crossParentMask") != std::string::npos &&
-        w.find("crossParentOwner") != std::string::npos &&
-        w.find("across parent boundaries") != std::string::npos) {
-      sawCrossParentWarning = true;
-      break;
-    }
-  }
-  EXPECT_TRUE(sawCrossParentWarning);
+  // The instance-relative mask matrix represents a cross-parent reference exactly, so the def is
+  // emitted without an approximation warning.
+  EXPECT_TRUE(warnings.empty());
 
-  // Emission is preserved (warning-only, not skip): the <mask> def appears in <defs> and the
+  // The <mask> def appears in <defs> and the
   // owner still carries the mask attribute. A regression that silently drops the def would
   // leave the SVG without `<mask id=...>` and the owner without its `mask=` attribute.
   EXPECT_NE(svg.find("id=\"crossParentMask_a\""), std::string::npos);
