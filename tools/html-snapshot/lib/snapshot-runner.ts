@@ -46,8 +46,7 @@ import {
 import { errMessage, SNAPSHOT_DEFAULTS } from './common';
 import { applyCanvasViewport } from './canvas-viewport';
 import { responseBytes } from './browser-engine';
-import { capturePseudoContents, captureTextLayout, installTextLayout } from './text-layout';
-import { captureControlPaints, installControlPaints } from './control-capture';
+import { capturePseudoContents, installMeasuredLayout } from './text-layout';
 import type {
   Page,
   BrowserResponse,
@@ -808,20 +807,7 @@ async function captureSnapshot(
       }, aliases);
     }
 
-    try {
-      await page.evaluate(installControlPaints, await captureControlPaints(page, engine));
-    } catch (err) {
-      if (log) log(`native control paint capture unavailable: ${errMessage(err)}`);
-    }
-
-    // Read text boundaries after viewport settlement. Geometry is still measured
-    // by the in-page walker, in its temporarily untransformed coordinate system.
-    try {
-      const textLayout = await captureTextLayout(page, engine);
-      await page.evaluate(installTextLayout, textLayout);
-    } catch (err) {
-      if (log) log(`text layout capture unavailable; using DOM ranges: ${errMessage(err)}`);
-    }
+    await installMeasuredLayout(page, engine, log ?? undefined);
 
     // `takeSnapshot` lives on `window.__pagxSnapshot` thanks to
     // `SNAPSHOT_INIT_SCRIPT` registered above; the evaluate call only

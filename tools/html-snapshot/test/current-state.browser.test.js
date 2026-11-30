@@ -18,6 +18,20 @@ afterAll(async () => {
   if (mirror) await mirror.browser.close();
 });
 
+test('returns the mirror paint warning and the original source hierarchy', async () => {
+  const page = await newPage(source, { viewport: { width: 320, height: 200 } });
+  try {
+    await page.setContent('<div id="depth" style="transform-style:preserve-3d">' +
+      '<div id="contents" style="display:contents"><span id="label">hello</span></div></div>');
+    const before = await page.content();
+    const result = await captureCurrentPage(page, { mirror });
+    expect(result.warnings.filter(message => message.includes('paint:preserve-3d: <div>#depth'))).toHaveLength(1);
+    const parent = result.sourceTree.find(node => node.elementId === 'contents');
+    expect(result.sourceTree.find(node => node.elementId === 'label').parentId).toBe(parent.id);
+    expect(await page.content()).toBe(before);
+  } finally { await page.close(); }
+});
+
 test('captures current values, hover, animation and scrolling without mutating the live page', async () => {
   const page = await newPage(source, { viewport: { width: 640, height: 480 } });
   try {

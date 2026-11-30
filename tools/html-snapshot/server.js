@@ -586,7 +586,8 @@ async function convertSnapshot(req, res, ctx, source, task) {
     let json;
     if (acceptsJson) {
       const body = { width: result.width, height: result.height, readiness: task.readiness };
-      if (result.name) { body.checkpoint = result.name; body.warnings = result.warnings; }
+      if (result.name) body.checkpoint = result.name;
+      if (result.name || result.warnings?.length) body.warnings = result.warnings;
       if (wantsHtml) body.html = result.html;
       if (wantsPagx) body.pagx = pagx;
       json = JSON.stringify(body);

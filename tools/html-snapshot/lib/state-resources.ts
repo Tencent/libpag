@@ -22,13 +22,14 @@ export class StateResources {
   onResponse = (response: BrowserResponse): void => {
     const request = response.request();
     const type = request.resourceType();
-    if (!['image', 'font', 'stylesheet'].includes(type) || !response.ok()) return;
+    if (!['image', 'font', 'stylesheet'].includes(type)) return;
     const url = request.url();
     if (url.startsWith('data:')) return;
     const version = (this.versions.get(url) || 0) + 1;
     this.versions.set(url, version);
     // Invalidate first: a failed new response must not reuse the previous state.
     this.entries.delete(url);
+    if (!response.ok()) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const read = Promise.race([responseBytes(response, this.engine), new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(new Error('response body timed out')), 10000);

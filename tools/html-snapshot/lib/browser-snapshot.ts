@@ -3551,7 +3551,8 @@ function renderTextInput(el, parentRect, rect, left, top, computed, opts) {
       const style = buildStyle(fragment.x - bl - pad.left, y, fragment.width, h, cs, {
         text: true, box: false,
       });
-      return `<span style="${style}">${escapeHtml(fragment.text.replace(/ /g, BOUNDARY_SPACE))}</span>`;
+      const text = fragment.text.replace(/^ +| +$| {2,}/g, spaces => BOUNDARY_SPACE.repeat(spaces.length));
+      return `<span style="${style}">${escapeHtml(text)}</span>`;
     }).join('');
     const clip = `position: absolute; left: ${px(pad.left)}; top: ${px(pad.top)}; ` +
       `width: ${px(width)}; height: ${px(height)}; overflow: hidden`;
@@ -5291,7 +5292,11 @@ ${clipDefsSvg}${content}
 function snapshotMain(opts) {
   if (opts && opts.mode === 'current-state') {
     SNAPSHOT_CURRENT_STATE = true;
-    try { return snapshotMainImpl(opts); }
+    try {
+      const result = snapshotMainImpl(opts);
+      result.warnings = [...new Set([...(window.__pagxTextLayoutWarnings || []), ...PAINT_CAPTURE.warnings])];
+      return result;
+    }
     finally { SNAPSHOT_CURRENT_STATE = false; endPaintCapture(); }
   }
   normalizeEmptyImagePlaceholders();

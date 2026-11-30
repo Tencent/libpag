@@ -1,6 +1,7 @@
 // Browser-only state is passed through explicit providers. The snapshot bundle
 // can install the same data without depending on a debugging protocol.
 import type { EngineName, Page } from './browser-engine';
+import { SnapshotRestorationError } from './errors';
 
 export interface ControlTextFragment {
   text: string;
@@ -38,7 +39,7 @@ export function installControlPaints(paints: ControlPaint[]): void {
 // Keep transform-created containing blocks while measuring untransformed boxes.
 // Changing transform to `none` would move absolute/fixed descendants.
 export function beginUntransformedLayout(): void {
-  const changes: { element: HTMLElement; style: string | null }[] = [];
+  const changes: { element: HTMLElement; style: string | null; overrides: [string, string][] }[] = [];
   for (const element of document.querySelectorAll<HTMLElement>('*')) {
     if (!element.style) continue;
     const cs = getComputedStyle(element);
@@ -48,10 +49,12 @@ export function beginUntransformedLayout(): void {
     if (cs.scale !== 'none') overrides.push(['scale', '1']);
     if (cs.translate !== 'none') overrides.push(['translate', '0px']);
     if (!overrides.length) continue;
-    changes.push({ element, style: element.getAttribute('style') });
-    for (const [name, value] of overrides) element.style.setProperty(name, value, 'important');
+    changes.push({ element, style: element.getAttribute('style'), overrides });
   }
   (window as unknown as Record<string, unknown>).__pagxCaptureTransforms = changes;
+  for (const { element, overrides } of changes) {
+    for (const [name, value] of overrides) element.style.setProperty(name, value, 'important');
+  }
 }
 
 export function endUntransformedLayout(): void {
@@ -73,9 +76,10 @@ export function endUntransformedLayout(): void {
 // page: that would bake ancestor backgrounds, opacity and overlapping siblings
 // into the control, then apply them a second time in the exported document.
 export async function captureControlPaints(page: Page, engine: EngineName): Promise<ControlPaint[]> {
-  await page.evaluate(beginUntransformedLayout);
   const paints: ControlPaint[] = [];
+  let failure: unknown;
   try {
+    await page.evaluate(beginUntransformedLayout);
     const paths: number[][] = await page.evaluate(() => {
       const result: number[][] = [];
       for (const element of document.querySelectorAll('input,select,progress,meter,fieldset')) {
@@ -114,6 +118,7 @@ export async function captureControlPaints(page: Page, engine: EngineName): Prom
       return result;
     });
     for (const path of paths) {
+      let paintFailure: unknown;
       try {
         const bounds = await page.evaluate((nodePath: number[]) => {
           let node: Node = document;
@@ -185,6 +190,9 @@ export async function captureControlPaints(page: Page, engine: EngineName): Prom
           path, src: `data:image/png;base64,${Buffer.from(bytes).toString('base64')}`,
           x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height,
         });
+      } catch (error) {
+        paintFailure = error;
+        throw error;
       } finally {
         await page.evaluate(() => {
           const state = window as unknown as Record<string, unknown>;
@@ -203,11 +211,16 @@ export async function captureControlPaints(page: Page, engine: EngineName): Prom
             else element.setAttribute('style', style);
           }
           delete state.__pagxIsolatedControl;
-        });
+        }).catch((error: unknown) => { throw new SnapshotRestorationError(error, paintFailure); });
       }
     }
     return paints;
+  } catch (error) {
+    failure = error;
+    throw error;
   } finally {
-    await page.evaluate(endUntransformedLayout);
+    await page.evaluate(endUntransformedLayout).catch((error: unknown) => {
+      throw failure instanceof SnapshotRestorationError ? failure : new SnapshotRestorationError(error, failure);
+    });
   }
 }

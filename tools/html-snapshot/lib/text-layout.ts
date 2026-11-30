@@ -3,8 +3,25 @@
 // different zoom scale, and its multicolumn boxes do not always include the column
 // translation. The in-page emitter measures the corresponding DOM Ranges instead.
 import type { EngineName, Page } from './browser-engine';
-import { beginUntransformedLayout, endUntransformedLayout } from './control-capture';
+import { beginUntransformedLayout, endUntransformedLayout, captureControlPaints, installControlPaints } from './control-capture';
 import type { ControlText } from './control-capture';
+import { SnapshotRestorationError } from './errors';
+import { errMessage } from './common';
+
+export async function installMeasuredLayout(page: Page, engine: EngineName, warn?: (message: string) => void) {
+  try {
+    await page.evaluate(installControlPaints, await captureControlPaints(page, engine));
+  } catch (error) {
+    if (error instanceof SnapshotRestorationError) throw error;
+    warn?.(`native control paint capture unavailable: ${errMessage(error)}`);
+  }
+  try {
+    await page.evaluate(installTextLayout, await captureTextLayout(page, engine));
+  } catch (error) {
+    if (error instanceof SnapshotRestorationError) throw error;
+    warn?.(`text layout capture unavailable; using DOM ranges: ${errMessage(error)}`);
+  }
+}
 
 export const TEXT_LAYOUT_PROPERTIES = [
   'font-family', 'font-size', 'font-weight', 'font-style', 'font-stretch',
@@ -185,8 +202,9 @@ export async function captureTextLayout(page: Page, engine: EngineName): Promise
       }
     }
     if (controlPaths.size) {
-      await page.evaluate(beginUntransformedLayout);
+      let failure: unknown;
       try {
+        await page.evaluate(beginUntransformedLayout);
         const rects: { width: number; height: number }[] = await page.evaluate((items: number[][]) =>
           items.map(path => {
             let node: Node = document;
@@ -238,10 +256,13 @@ export async function captureTextLayout(page: Page, engine: EngineName): Promise
           }
         }
         result.controls = [...controls.values()];
-      } catch {
+      } catch (error) {
+        failure = error;
         result.warnings!.push('html-snapshot: native text layout unavailable; using control text fallback');
       } finally {
-        await page.evaluate(endUntransformedLayout);
+        await page.evaluate(endUntransformedLayout).catch((error: unknown) => {
+          throw new SnapshotRestorationError(error, failure);
+        });
       }
     }
     return result;

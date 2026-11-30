@@ -155,6 +155,7 @@ function makeInProcessSnapshot(engineHandle: EngineWrapper, website = false): Sn
       }
       if (navigationError) throw new Error(navigationError);
       const capturedFiles = new Map<string, string>();
+      warnings.push(...(result.warnings || []));
       for (const font of result.fonts || []) for (const url of font.urls || [font.url]) capturedFiles.set(url, font.path);
       const html = website ? portableWebsiteSnapshot(result.html, snapshotArgs.imageDir, warnings, capturedFiles) : result.html;
       await writeFileAtomic(snapshotArgs.output, html, { reuseExisting: false, task });

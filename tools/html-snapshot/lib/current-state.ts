@@ -11,6 +11,8 @@ import {
 import { inlineIconFontsOnPage, ICON_FONT_INIT_SCRIPT } from './icon-font';
 import type { StateResource } from './state-resources';
 import type { SavedFont } from './font-download';
+import type { SceneSource } from './paint-plan';
+import { installMeasuredLayout } from './text-layout';
 
 export interface CaptureOptions {
   task?: ConversionTask;
@@ -47,6 +49,7 @@ export interface CurrentStateResult {
   warnings: string[];
   url: string;
   fonts?: SavedFont[];
+  sourceTree?: SceneSource[];
 }
 
 export interface CaptureResources {
@@ -364,15 +367,20 @@ async function renderPage(
         .map(face => `font ${face.family}: failed to load; using font fallback`);
     }, options.timeoutMs ?? 15000);
     for (const warning of fontWarnings) warnings.push(warning);
-    const differences = await page.evaluate((state: CapturedPage) => {
+    const differences = await page.evaluate((state: Pick<CapturedPage, 'boxes' | 'scroll'>) => {
+      const nodes = new Map<string, Element>();
+      for (const node of document.querySelectorAll('[data-pagx-capture-id]')) {
+        const id = node.getAttribute('data-pagx-capture-id')!;
+        if (!nodes.has(id)) nodes.set(id, node);
+      }
       for (const box of state.boxes) {
-        const node = document.querySelector(`[data-pagx-capture-id="${box.id}"]`);
+        const node = nodes.get(String(box.id));
         if (node) { node.scrollLeft = box.scroll[0]; node.scrollTop = box.scroll[1]; }
       }
       window.scrollTo(state.scroll[0], state.scroll[1]);
       const errors: string[] = [];
       for (const box of state.boxes) {
-        const node = document.querySelector(`[data-pagx-capture-id="${box.id}"]`);
+        const node = nodes.get(String(box.id));
         if (!node) { errors.push(`${box.tag}: missing from static copy`); continue; }
         const rect = node.getBoundingClientRect();
         if ([rect.x, rect.y, rect.width, rect.height].some((v, i) => Math.abs(v - box.rect[i]) > 1)) {
@@ -380,7 +388,7 @@ async function renderPage(
         }
       }
       return errors;
-    }, captured);
+    }, { boxes: captured.boxes, scroll: captured.scroll });
     for (const difference of differences) warnings.push(difference);
     // Do not pass blocked URLs from older payloads on to the native importer.
     const resourceWarnings: string[] = await page.evaluate(() => {
@@ -449,12 +457,14 @@ async function renderPage(
     await page.evaluate(inlineCanvases);
     if (options.inlineIconFonts !== false) await inlineIconFontsOnPage(page, { task: options.task });
     await page.evaluate(materializeDecorativePseudoElements);
+    await installMeasuredLayout(page, mirror.engine, warning => warnings.push(warning));
     const snapshot = await page.evaluate((extent: string) => {
       const api = (window as unknown as { __pagxSnapshot: { takeSnapshot: (opts: object) =>
-        { html: string; width: number; height: number } } }).__pagxSnapshot;
+        Pick<CurrentStateResult, 'html' | 'width' | 'height' | 'warnings' | 'sourceTree'> } }).__pagxSnapshot;
       return api.takeSnapshot({ mode: 'current-state', extent });
     }, options.extent || 'viewport');
     snapshot.html = snapshot.html.replace(/ data-pagx-capture-id="\d+"/g, '');
+    warnings.push(...snapshot.warnings);
     for (const url of missing) warnings.push(`Uncaptured resource omitted: ${url}`);
     if (captured.webFonts?.length) warnings.push(
       'Web fonts require native font fallbacks; use pagx import --html-embed-fonts for a portable PAGX file.');
