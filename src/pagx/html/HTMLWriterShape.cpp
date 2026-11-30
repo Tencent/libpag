@@ -2178,9 +2178,11 @@ void HTMLWriter::emitSVGContent(HTMLBuilder& out, const std::vector<GeoInfo>& ge
     // A RoundCorner paints through this shape too: its radius animation resolves by node and scope,
     // so the modifier needs a record on the same tag (R27).
     std::vector<const Node*> geoIdCandidates = {stroke, fill, trim, g.element};
+    bool animatedCorner = false;
     for (const auto& entry : _ctx->animation.roundCornerShapes) {
       if (entry.second == g.element) {
         geoIdCandidates.push_back(entry.first);
+        animatedCorner = true;
       }
     }
     std::string geoAnimId = _ctx->claimAnimatedDomId(geoIdCandidates);
@@ -2209,9 +2211,10 @@ void HTMLWriter::emitSVGContent(HTMLBuilder& out, const std::vector<GeoInfo>& ge
         // (via SkRRect startIndex=2), so emit a `<path>` whenever a dashed stroke exists
         // and let RectToPathData produce the matching start.
         bool needsPathForDash = StrokeHasDashes(stroke);
-        if (trim || needsPathForDash) {
+        // A RoundCorner animation rewrites d, so it needs the same path outlet as a trim or dash.
+        if (trim || animatedCorner || needsPathForDash) {
           std::string d;
-          if (needsPathForDash && !trim) {
+          if (needsPathForDash && !trim && !animatedCorner) {
             d = RectToPathData(r);
           } else {
             PathData pathData = PathDataFromSVGString("");
@@ -2262,7 +2265,7 @@ void HTMLWriter::emitSVGContent(HTMLBuilder& out, const std::vector<GeoInfo>& ge
         // 3 o'clock, draws only the default direction and cannot move its closing seam, so the
         // native start point, direction and seam are unreachable. The cubics approximate the
         // native curve. Conic-gradient strokes are handled in renderSVGConicStroke instead.
-        if (trim || StrokeHasDashes(stroke)) {
+        if (trim || animatedCorner || StrokeHasDashes(stroke)) {
           PathData pathData = PathDataFromSVGString("");
           GeoToPathData(g.element, g.type, pathData);
           std::string d = PathDataToSVGString(pathData);

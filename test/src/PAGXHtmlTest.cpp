@@ -4853,6 +4853,73 @@ CLI_TEST(PAGXHtmlTest, AnimationShapeGeometryAndRoundCornerShareOneTag) {
   EXPECT_NE(last.find("border-radius: 24px"), std::string::npos) << last;
 }
 
+// A non-zero authored radius bakes a rounded outline into the static path, so the tag is a <path>
+// and `border-radius` has no effect on it: the radius animation has to keep rewriting `d`.
+CLI_TEST(PAGXHtmlTest, AnimationRoundCornerOnBakedPathKeepsRebuildingD) {
+  const char* xml = R"(<pagx width="320" height="200">
+    <Layer left="0" right="0" top="0" bottom="0">
+      <Rectangle id="card" position="160,100" size="120,80"/>
+      <RoundCorner id="corner" radius="8"/>
+      <Fill color="#9333EA"/>
+    </Layer>
+    <Animations>
+      <Animation id="a" duration="60" frameRate="60" loop="once">
+        <Object target="corner">
+          <Channel name="radius" type="float">
+            <Key time="0" value="8" interpolation="linear"/>
+            <Key time="60" value="30"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadXMLAndConvert(xml, options);
+  ASSERT_FALSE(html.empty());
+  auto tag = FindTagContaining(html, "id=\"corner\"");
+  ASSERT_FALSE(tag.empty()) << html;
+  ASSERT_NE(tag.rfind("<path", 0), std::string::npos) << tag;
+  auto first = KeyframeStopOf(html, "id=\"corner\"", "0%");
+  auto last = KeyframeStopOf(html, "id=\"corner\"", "100%");
+  ASSERT_FALSE(first.empty()) << html;
+  ASSERT_FALSE(last.empty()) << html;
+  EXPECT_NE(first.find("d: path("), std::string::npos) << first;
+  EXPECT_NE(last.find("d: path("), std::string::npos) << last;
+  EXPECT_NE(first, last) << first << last;
+}
+
+// The runtime's corner effect only rounds sharp joins, so a box that already carries an authored
+// roundness keeps that radius instead of adding the animated one on top.
+CLI_TEST(PAGXHtmlTest, AnimationRoundCornerDoesNotAddToAnAuthoredRoundness) {
+  const char* xml = R"(<pagx width="320" height="200">
+    <Layer left="0" right="0" top="0" bottom="0">
+      <Rectangle id="card" position="160,100" size="120,80" roundness="10"/>
+      <RoundCorner id="corner" radius="0"/>
+      <Fill color="#9333EA"/>
+    </Layer>
+    <Animations>
+      <Animation id="a" duration="60" frameRate="60" loop="once">
+        <Object target="corner">
+          <Channel name="radius" type="float">
+            <Key time="0" value="0" interpolation="linear"/>
+            <Key time="60" value="16"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadXMLAndConvert(xml, options);
+  ASSERT_FALSE(html.empty());
+  auto last = KeyframeStopOf(html, "id=\"corner\"", "100%");
+  ASSERT_FALSE(last.empty()) << html;
+  EXPECT_NE(last.find("border-radius: 10px"), std::string::npos) << last;
+}
+
 CLI_TEST(PAGXHtmlTest, AnimationRepeaterCopiesGrowsTheRow) {
   const char* xml = R"(<pagx width="320" height="200">
     <Layer left="0" right="0" top="0" bottom="0">

@@ -423,6 +423,9 @@ class HTMLWriterContext {
     // RoundCorner node -> the single shape it rounds. The radius animation rebuilds that shape's
     // path per frame, so the emitter needs the geometry the modifier applies to.
     std::unordered_map<const RoundCorner*, const Element*> roundCornerShapes = {};
+    // Shape -> the matrix a flattened Group baked into its static path data. The frame rebuilds the
+    // same path in the shape's own space, so it has to reapply the matrix the tag no longer carries.
+    std::unordered_map<const Element*, Matrix> bakedShapeMatrices = {};
 
     // A Repeater paints one DOM copy per repetition, so an animated repeater channel is fanned out
     // to every copy instead of one tag. Each copy is recorded with the index it was emitted for.

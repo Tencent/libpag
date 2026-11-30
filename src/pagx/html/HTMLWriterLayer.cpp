@@ -1044,6 +1044,11 @@ void HTMLWriter::flattenGroup(HTMLBuilder& out, const Group* group, float alpha,
             std::string svgPath = gm.isIdentity() ? PathDataToSVGString(rounded)
                                                   : TransformPathDataToSVG(rounded, gm);
             g.modifiedPathData = svgPath;
+            if (!gm.isIdentity()) {
+              // The path data carries the flattened Group's matrix, so a frame that rebuilds it has
+              // to reapply the same transform: the tag has no `transform` of its own left.
+              _ctx->animation.bakedShapeMatrices[g.element] = gm;
+            }
           }
         }
         // `geos` mirrors groupGeos — keep them in sync so the later paintGeos sees

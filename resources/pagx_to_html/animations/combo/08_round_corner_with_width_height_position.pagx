@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Tests: a RoundCorner radius sharing one <path> with the box's width, height and position. Every
+     channel feeds the same per-frame `d`, so none of them may be dropped by the corner route.
+     Target: Composite  Channel: radius,size.width,size.height,position.x  Type: float
+     Ref: - -->
+<pagx width="320" height="240">
+  <Layer left="0" right="0" top="0" bottom="0">
+    <Rectangle left="0" right="0" top="0" bottom="0"/>
+    <Fill color="#F8FAFC"/>
+  </Layer>
+  <Layer left="0" right="0" top="0" bottom="0">
+    <Rectangle id="growingBox" position="160,120" size="120,80" roundness="10"/>
+    <RoundCorner id="growingCorner" radius="0"/>
+    <Fill color="#0E7490"/>
+  </Layer>
+  <Animations>
+    <Animation id="boxGrow" duration="60" frameRate="60" loop="once">
+      <Object target="growingBox">
+        <Channel name="size.width" type="float">
+          <Key time="0" value="120" interpolation="linear"/>
+          <Key time="60" value="200"/>
+        </Channel>
+        <Channel name="size.height" type="float">
+          <Key time="0" value="80" interpolation="linear"/>
+          <Key time="60" value="140"/>
+        </Channel>
+        <Channel name="position.x" type="float">
+          <Key time="0" value="160" interpolation="linear"/>
+          <Key time="60" value="120"/>
+        </Channel>
+      </Object>
+      <Object target="growingCorner">
+        <Channel name="radius" type="float">
+          <Key time="0" value="0" interpolation="linear"/>
+          <Key time="60" value="16"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+</pagx>

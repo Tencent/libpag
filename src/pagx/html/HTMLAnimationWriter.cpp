@@ -1393,9 +1393,10 @@ struct BundleChannelSet {
   const Channel* rangeEaseOutCh = nullptr;
   const Channel* rangeWeightCh = nullptr;
   const HTMLWriterContext::AnimationState::RangeSelectorGlyph* rangeGlyph = nullptr;
-  // A RoundCorner on a Rectangle is exactly CSS border-radius, so it stays on the div and can share
-  // the element with the shape's own geometry channels instead of taking over its `d`.
-  bool roundCornerAsCss = false;
+  // A flattened Group bakes its matrix into the rounded shape's static path data, so the frame has
+  // to reapply it: the tag keeps no `transform` of its own.
+  bool hasRoundCornerShapeMatrix = false;
+  Matrix roundCornerShapeMatrix = {};
   const Repeater* repeaterTarget = nullptr;
   int repeaterIndex = -1;
   // RoundCorner rounds the geometry declared before it, so the frame rebuilds that shape's `d`.
@@ -3084,7 +3085,7 @@ void EmitGeometryCssAtFrame(const DomTargetBundle& bundle, const BundleChannelSe
     return;
   }
   if (chSet.roundCornerCh != nullptr && chSet.roundCornerTarget != nullptr &&
-      chSet.roundCornerShape != nullptr && !chSet.roundCornerAsCss) {
+      chSet.roundCornerShape != nullptr && tagName == "path") {
     // The radius reshapes the outline, so every stop rewrites the path with that frame's radius.
     // Geometry channels on the same shape feed the same rewrite: dropping them here would leave the
     // outline at its authored size while the reference grows.
@@ -3093,22 +3094,29 @@ void EmitGeometryCssAtFrame(const DomTargetBundle& bundle, const BundleChannelSe
     if (shapeType == NodeType::Rectangle) {
       auto* rect = static_cast<const Rectangle*>(chSet.roundCornerShape);
       auto size = rect->renderSize();
-      if (chSet.geometryWidthCh != nullptr) {
-        overrides.hasSize = true;
-        overrides.width = EvalFloatChannel(chSet.geometryWidthCh, t, size.width);
-        overrides.height = size.height;
-      }
-      if (chSet.roundnessCh != nullptr) {
-        overrides.hasRoundness = true;
-        overrides.roundness = EvalFloatChannel(chSet.roundnessCh, t, rect->roundness);
-      }
+      auto pos = rect->renderPosition();
+      // A position channel is authored in the node's own space while renderPosition() folds in the
+      // layout slot, so the frame applies the delta.
+      pos.x += EvalFloatChannel(chSet.geometryPosXCh, t, rect->position.x) - rect->position.x;
+      pos.y += EvalFloatChannel(chSet.geometryPosYCh, t, rect->position.y) - rect->position.y;
+      overrides.hasPosition = true;
+      overrides.position = pos;
+      overrides.hasSize = true;
+      overrides.width = EvalFloatChannel(chSet.geometryWidthCh, t, size.width);
+      overrides.height = EvalFloatChannel(chSet.geometryHeightCh, t, size.height);
+      overrides.hasRoundness = true;
+      overrides.roundness = EvalFloatChannel(chSet.roundnessCh, t, rect->roundness);
     }
     PathData raw = PathDataFromSVGString("");
     GeoToPathData(chSet.roundCornerShape, shapeType, raw, &overrides);
     float radius = EvalFloatChannel(chSet.roundCornerCh, t, chSet.roundCornerTarget->radius);
     PathData rounded = PathDataFromSVGString("");
     ApplyRoundCorner(raw, radius, rounded);
-    AppendCssDecl(decls, "d", "path(\"" + PathDataToSVGString(rounded) + "\")");
+    // A flattened Group leaves its matrix in the static path data instead of on the tag.
+    std::string d = chSet.hasRoundCornerShapeMatrix
+                        ? TransformPathDataToSVG(rounded, chSet.roundCornerShapeMatrix)
+                        : PathDataToSVGString(rounded);
+    AppendCssDecl(decls, "d", "path(\"" + d + "\")");
     return;
   }
   auto type = bundle.primaryHost->nodeType();
@@ -3167,30 +3175,40 @@ void EmitGeometryCssAtFrame(const DomTargetBundle& bundle, const BundleChannelSe
     }
     return;
   }
-  // A RoundCorner targets the modifier, so the bundle's host is the RoundCorner rather than the box
-  // it rounds; the CSS route has to read the box from the recorded shape (R27).
-  if (chSet.roundCornerAsCss && chSet.roundCornerTarget != nullptr &&
+  // A RoundCorner on a Rectangle that still paints as a box costs one CSS length, so it runs on the
+  // same div/rect as the box's own geometry channels. A baked roundness turns the shape into a
+  // <path>, where `border-radius` does nothing: that case is handled by the `d` route above, which
+  // is selected by the emitted tag rather than by the shape type.
+  if (chSet.roundCornerCh != nullptr && chSet.roundCornerTarget != nullptr &&
       chSet.roundCornerShape != nullptr &&
-      chSet.roundCornerShape->nodeType() == NodeType::Rectangle) {
+      chSet.roundCornerShape->nodeType() == NodeType::Rectangle &&
+      (tagName == "div" || tagName == "rect")) {
     auto* rect = static_cast<const Rectangle*>(chSet.roundCornerShape);
     auto size = rect->renderSize();
     float width = EvalFloatChannel(chSet.geometryWidthCh, t, size.width);
-    // size.height has no channel binding yet; the clamp only needs the value used for layout.
-    float height = size.height;
+    float height = EvalFloatChannel(chSet.geometryHeightCh, t, size.height);
     float radius = EvalFloatChannel(chSet.roundCornerCh, t, chSet.roundCornerTarget->radius);
     float roundness = EvalFloatChannel(chSet.roundnessCh, t, rect->roundness);
-    // PAGX rounds the corners by `radius` on top of the shape's own roundness, clamped to half the
-    // shorter side; CSS border-radius takes the two as a single length.
-    float corner = std::min(roundness + radius, std::min(width, height) * 0.5f);
+    // The runtime's corner effect only rounds sharp (line-to-line) joins, so it does nothing once
+    // the box already carries an authored roundness: the two lengths never add up.
+    float corner = roundness > 0.0f ? roundness : radius;
+    corner = std::min(corner, std::min(width, height) * 0.5f);
     AppendCssDecl(decls, tagName == "rect" ? "rx" : "border-radius",
                   CssFloatToString(corner) + "px");
     if (tagName == "rect") {
       AppendCssDecl(decls, "ry", CssFloatToString(corner) + "px");
     }
-    if (chSet.geometryWidthCh != nullptr) {
+    if (chSet.geometryWidthCh != nullptr || chSet.geometryHeightCh != nullptr ||
+        chSet.geometryPosXCh != nullptr || chSet.geometryPosYCh != nullptr) {
+      auto pos = rect->renderPosition();
+      pos.x += EvalFloatChannel(chSet.geometryPosXCh, t, rect->position.x) - rect->position.x;
+      pos.y += EvalFloatChannel(chSet.geometryPosYCh, t, rect->position.y) - rect->position.y;
       AppendCssDecl(decls, tagName == "rect" ? "x" : "left",
-                    CssFloatToString(rect->renderPosition().x - width * 0.5f) + "px");
+                    CssFloatToString(pos.x - width * 0.5f) + "px");
+      AppendCssDecl(decls, tagName == "rect" ? "y" : "top",
+                    CssFloatToString(pos.y - height * 0.5f) + "px");
       AppendCssDecl(decls, "width", CssFloatToString(width) + "px");
+      AppendCssDecl(decls, "height", CssFloatToString(height) + "px");
     }
     return;
   }
@@ -5595,10 +5613,10 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
           // Record the rounded box either way: the CSS route needs its size, the `d` route needs
           // its geometry.
           chSet.roundCornerShape = shapeIt->second;
-          if (shapeIt->second->nodeType() == NodeType::Rectangle) {
-            // border-radius runs on the same div as left/width, so a geometry channel can animate
-            // next to it; the path rewrite below cannot interpolate when the command list changes.
-            chSet.roundCornerAsCss = true;
+          auto matrixIt = _ctx.animation.bakedShapeMatrices.find(shapeIt->second);
+          if (matrixIt != _ctx.animation.bakedShapeMatrices.end()) {
+            chSet.hasRoundCornerShapeMatrix = true;
+            chSet.roundCornerShapeMatrix = matrixIt->second;
           }
         }
       }
