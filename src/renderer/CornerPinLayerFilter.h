@@ -69,6 +69,9 @@ class CornerPinLayerFilter : public tgfx::LayerImageFilter {
 
   void setCorner(int index, float x, float y);
 
+  tgfx::Rect filterBounds(const tgfx::Rect& srcRect, float contentScale,
+                          tgfx::MapDirection direction) override;
+
  protected:
   std::shared_ptr<tgfx::ImageFilter> onCreateImageFilter(float scale) override;
 

@@ -225,6 +225,23 @@ float EffectiveTextBoxHeight(const TextBox* box);
 TextLayoutParams MakeTextBoxParams(const TextBox* box);
 
 /**
+ * Builds the TextLayoutParams a TextBox typesets its child Texts with for the given content box
+ * size: the container attributes plus the first child Text's baseline, firstBaseLine,
+ * baselineShift and background. A migrated legacy point text sets Alphabetic so its first line's
+ * baseline sits at the box origin, matching the legacy renderer.
+ */
+TextLayoutParams MakeTextBoxLayoutParams(const TextBox* box, float boxWidth, float boxHeight,
+                                         const std::vector<Text*>& childText);
+
+/**
+ * Builds the TextLayoutParams matching the TextBox's settled layout pass, for reshaping its child
+ * Texts at runtime: the content box is the layout-resolved size minus padding, and a content-sized
+ * axis stays unconstrained (NaN) exactly like TextBox::updateLayout, so Center/End alignment keeps
+ * anchoring at the box origin.
+ */
+TextLayoutParams MakeTextBoxTypesetParams(const TextBox* box, const std::vector<Text*>& childText);
+
+/**
  * Builds TextLayoutParams from a standalone Text element's attributes.
  */
 TextLayoutParams MakeStandaloneParams(const Text* text);

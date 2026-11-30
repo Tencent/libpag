@@ -570,6 +570,8 @@ static std::vector<ChannelDef> BuildTextFields() {
       FIELD_STRING(Text, "fontStyle", fontStyle, AnimLayout),
       FIELD_FLOAT(Text, "fontSize", fontSize, AnimLayout),
       FIELD_FLOAT(Text, "letterSpacing", letterSpacing, AnimLayout),
+      FIELD_FLOAT(Text, "tracking", tracking, AnimLayout),
+      FIELD_FLOAT(Text, "baselineShift", baselineShift, AnimLayout),
       FIELD_BOOL(Text, "fauxBold", fauxBold, AnimLayout),
       FIELD_BOOL(Text, "fauxItalic", fauxItalic, AnimLayout),
       FIELD_ENUM(Text, "textAnchor", textAnchor, Layout, TextAnchor),
@@ -693,10 +695,10 @@ static std::vector<ChannelDef> BuildGroupFields() {
 
 static std::vector<ChannelDef> BuildTextBoxFields() {
   std::vector<ChannelDef> table = {
-      FIELD_ENUM(TextBox, "textAlign", textAlign, Layout, TextAlign),
+      FIELD_ENUM(TextBox, "textAlign", textAlign, AnimLayout, TextAlign),
       FIELD_ENUM(TextBox, "paragraphAlign", paragraphAlign, Layout, ParagraphAlign),
       FIELD_ENUM(TextBox, "writingMode", writingMode, Layout, WritingMode),
-      FIELD_FLOAT(TextBox, "lineHeight", lineHeight, Layout),
+      FIELD_FLOAT(TextBox, "lineHeight", lineHeight, AnimLayout),
       FIELD_BOOL(TextBox, "wordWrap", wordWrap, Layout),
       FIELD_ENUM(TextBox, "overflow", overflow, Layout, Overflow),
   };

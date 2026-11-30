@@ -17,7 +17,10 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "MosaicLayerFilter.h"
+#include <algorithm>
+#include <cmath>
 #include <utility>
+#include "LegacyFilterBounds.h"
 #include "rendering/filters/MosaicFilter.h"
 #include "tgfx/core/ImageFilter.h"
 #include "tgfx/core/Point.h"
@@ -65,10 +68,21 @@ std::shared_ptr<tgfx::Image> MosaicLayerFilter::onFilterImage(std::shared_ptr<tg
     return nullptr;
   }
   // Mirrors the legacy MosaicFilter::Apply math: the RuntimeFilter shader quantizes uv space,
-  // so the block counts invert into block sizes before handing over.
-  auto filter = std::make_shared<pag::MosaicFilter>(nullptr, 1.0f / _horizontalBlocks,
-                                                    1.0f / _verticalBlocks, _sharpColors);
+  // so the block counts invert into block sizes before handing over. The legacy block counts are
+  // uint16 properties whose interpolation truncates, so animated (fractional) counts floor here.
+  auto horizontalBlocks = std::max(1.0f, std::floor(_horizontalBlocks));
+  auto verticalBlocks = std::max(1.0f, std::floor(_verticalBlocks));
+  auto filter = std::make_shared<pag::MosaicFilter>(nullptr, 1.0f / horizontalBlocks,
+                                                    1.0f / verticalBlocks, _sharpColors);
   return input->makeWithFilter(tgfx::ImageFilter::Runtime(std::move(filter)), offset);
+}
+
+tgfx::Rect MosaicLayerFilter::filterBounds(const tgfx::Rect& srcRect, float,
+                                           tgfx::MapDirection direction) {
+  if (direction == tgfx::MapDirection::Reverse) {
+    return LegacyWholeSourceBounds(srcRect);
+  }
+  return srcRect;
 }
 
 }  // namespace pagx

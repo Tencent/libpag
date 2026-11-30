@@ -713,8 +713,8 @@ struct TextRuntimeTarget : RuntimeTarget {
 
   static bool IsShapingChannel(const std::string& channel) {
     return channel == "text" || channel == "fontFamily" || channel == "fontStyle" ||
-           channel == "fontSize" || channel == "letterSpacing" || channel == "fauxBold" ||
-           channel == "fauxItalic";
+           channel == "fontSize" || channel == "letterSpacing" || channel == "tracking" ||
+           channel == "baselineShift" || channel == "fauxBold" || channel == "fauxItalic";
   }
 
   bool apply(const std::string& channel, const KeyValue& value, float mix) override {
@@ -5424,7 +5424,7 @@ class RuntimeLayerBuilderContext : public LayerBuilderContext {
     // instance for the duration of the subtree build so wireTextRuntime() can read it as each child
     // Text is converted (Texts may sit under intermediate Groups), then cleared on return.
     TextBoxConvertContext context = {};
-    context.holder = std::make_shared<TextHolder>(MakeTextBoxParams(node));
+    context.holder = std::make_shared<TextHolder>(MakeTextBoxTypesetParams(node, childText));
     bool hasPadding = !node->padding.isZero();
     context.paddingLeft = hasPadding ? node->padding.left : 0.0f;
     context.paddingTop = hasPadding ? node->padding.top : 0.0f;

@@ -102,6 +102,18 @@ void TextHolder::apply(Text* node, const std::string& channel, const KeyValue& v
       return;
     }
     glyph.tracking = mixed;
+  } else if (channel == "baselineShift") {
+    // The shift is a container-level layout parameter taken from the first Text
+    // (MakeTextBoxLayoutParams), so it updates the holder's params rather than the glyph params.
+    const auto* v = std::get_if<float>(&value);
+    if (v == nullptr) {
+      return;
+    }
+    auto mixed = MixFloat(params.baselineShift, *v, mix);
+    if (mixed == params.baselineShift) {
+      return;
+    }
+    params.baselineShift = mixed;
   } else if (channel == "text") {
     const auto* v = std::get_if<std::string>(&value);
     if (v == nullptr || *v == glyph.text) {
@@ -159,6 +171,8 @@ bool TextHolder::read(Text* node, const std::string& channel, KeyValue* out) con
     *out = KeyValue{glyph.letterSpacing};
   } else if (channel == "tracking") {
     *out = KeyValue{glyph.tracking};
+  } else if (channel == "baselineShift") {
+    *out = KeyValue{params.baselineShift};
   } else if (channel == "fauxBold") {
     *out = KeyValue{glyph.fauxBold};
   } else if (channel == "fauxItalic") {
@@ -172,7 +186,7 @@ bool TextHolder::read(Text* node, const std::string& channel, KeyValue* out) con
 void TextHolder::applyContainer(const std::string& channel, const KeyValue& value, float mix) {
   if (channel == "textAlign") {
     const auto* v = std::get_if<int>(&value);
-    if (v == nullptr) {
+    if (v == nullptr || static_cast<TextAlign>(*v) == params.textAlign) {
       return;
     }
     params.textAlign = static_cast<TextAlign>(*v);

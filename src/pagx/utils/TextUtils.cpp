@@ -17,6 +17,7 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "pagx/utils/TextUtils.h"
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <limits>
@@ -529,6 +530,48 @@ TextLayoutParams MakeTextBoxParams(const TextBox* box) {
   params.wordWrap = box->wordWrap;
   params.overflow = box->overflow;
   return params;
+}
+
+TextLayoutParams MakeTextBoxLayoutParams(const TextBox* box, float boxWidth, float boxHeight,
+                                         const std::vector<Text*>& childText) {
+  TextLayoutParams params = {};
+  params.boxWidth = boxWidth;
+  params.boxHeight = boxHeight;
+  params.textAlign = box->textAlign;
+  params.paragraphAlign = box->paragraphAlign;
+  params.writingMode = box->writingMode;
+  params.lineHeight = box->lineHeight;
+  params.wordWrap = box->wordWrap;
+  params.overflow = box->overflow;
+  for (auto* text : childText) {
+    if (text != nullptr) {
+      params.baseline = text->baseline;
+      params.firstBaseLine = text->firstBaseLine;
+      params.baselineShift = text->baselineShift;
+      params.backgroundColor = text->backgroundColor;
+      params.backgroundAlpha = text->backgroundAlpha;
+      break;
+    }
+  }
+  return params;
+}
+
+TextLayoutParams MakeTextBoxTypesetParams(const TextBox* box, const std::vector<Text*>& childText) {
+  auto bounds = box->layoutBounds();
+  bool hasPadding = !box->padding.isZero();
+  float boxW = hasPadding ? std::max(0.0f, bounds.width - box->padding.left - box->padding.right)
+                          : bounds.width;
+  float boxH = hasPadding ? std::max(0.0f, bounds.height - box->padding.top - box->padding.bottom)
+                          : bounds.height;
+  if (std::isnan(box->width) && std::isnan(box->percentWidth) &&
+      (std::isnan(box->left) || std::isnan(box->right))) {
+    boxW = NAN;
+  }
+  if (std::isnan(box->height) && std::isnan(box->percentHeight) &&
+      (std::isnan(box->top) || std::isnan(box->bottom))) {
+    boxH = NAN;
+  }
+  return MakeTextBoxLayoutParams(box, boxW, boxH, childText);
 }
 
 TextLayoutParams MakeStandaloneParams(const Text* text) {

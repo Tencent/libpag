@@ -265,6 +265,124 @@ SelectorMode ConvertSelectorMode(pag::TextSelectorMode mode) {
   }
 }
 
+TextAlign ConvertJustification(pag::ParagraphJustification justification);
+
+using SourceTextDocuments = std::vector<std::pair<pag::Frame, const pag::TextDocument*>>;
+
+template <typename T>
+static void AddSourceTextHoldChannel(PAGXDocument* document, AnimationObject* object,
+                                     const char* name, const std::vector<pag::Frame>& times,
+                                     const std::vector<T>& values) {
+  bool changes = false;
+  for (size_t i = 1; i < values.size(); i++) {
+    if (!(values[i] == values[0])) {
+      changes = true;
+      break;
+    }
+  }
+  if (!changes) {
+    return;
+  }
+  auto* channel = document->makeNode<TypedChannel<T>>();
+  channel->name = name;
+  for (size_t i = 0; i < values.size(); i++) {
+    Keyframe<T> keyframe = {};
+    keyframe.time = times[i];
+    keyframe.value = values[i];
+    keyframe.interpolation = KeyframeInterpolationType::Hold;
+    channel->keyframes.push_back(keyframe);
+  }
+  object->channels.push_back(channel);
+}
+
+template <typename T>
+static void AddSourceTextFieldChannel(PAGXDocument* document, AnimationObject* object,
+                                      const char* name, const SourceTextDocuments& documents,
+                                      T pag::TextDocument::*field) {
+  std::vector<pag::Frame> times = {};
+  std::vector<T> values = {};
+  for (const auto& entry : documents) {
+    times.push_back(entry.first);
+    values.push_back(entry.second->*field);
+  }
+  AddSourceTextHoldChannel(document, object, name, times, values);
+}
+
+static float LegacyLineHeight(const pag::TextDocument* textDocument) {
+  return textDocument->leading == 0 ? roundf(textDocument->fontSize * 1.2f) : textDocument->leading;
+}
+
+// Legacy sourceText keyframes swap whole TextDocuments (AE source text is always Hold): each
+// keyframe shows its startValue until its endTime, and the last keyframe's endValue holds after
+// it. The document fields that change across the keyframes migrate as Hold channels on the Text
+// (shaping fields and baselineShift) and on its TextBox (line height and alignment). Legacy
+// keyframe times are composition-absolute, so they carry over without a layer offset.
+static void MigrateSourceTextAnimation(ConvertState* state, pag::TextLayer* legacyText, Text* text,
+                                       TextBox* textBox) {
+  if (state->currentAnimation == nullptr || legacyText->sourceText == nullptr ||
+      !legacyText->sourceText->animatable()) {
+    return;
+  }
+  auto* animatable =
+      static_cast<pag::AnimatableProperty<pag::TextDocumentHandle>*>(legacyText->sourceText);
+  if (animatable->keyframes.empty()) {
+    return;
+  }
+  SourceTextDocuments documents = {};
+  for (auto* keyframe : animatable->keyframes) {
+    documents.emplace_back(keyframe->startTime, keyframe->startValue.get());
+  }
+  auto* lastKeyframe = animatable->keyframes.back();
+  documents.emplace_back(lastKeyframe->endTime, lastKeyframe->endValue.get());
+  auto* document = state->document;
+  auto* textObject = document->makeNode<AnimationObject>();
+  textObject->target = text->id;
+  AddSourceTextFieldChannel(document, textObject, "text", documents, &pag::TextDocument::text);
+  AddSourceTextFieldChannel(document, textObject, "fontFamily", documents,
+                            &pag::TextDocument::fontFamily);
+  AddSourceTextFieldChannel(document, textObject, "fontStyle", documents,
+                            &pag::TextDocument::fontStyle);
+  AddSourceTextFieldChannel(document, textObject, "fontSize", documents,
+                            &pag::TextDocument::fontSize);
+  AddSourceTextFieldChannel(document, textObject, "tracking", documents,
+                            &pag::TextDocument::tracking);
+  AddSourceTextFieldChannel(document, textObject, "baselineShift", documents,
+                            &pag::TextDocument::baselineShift);
+  AddSourceTextFieldChannel(document, textObject, "fauxBold", documents,
+                            &pag::TextDocument::fauxBold);
+  AddSourceTextFieldChannel(document, textObject, "fauxItalic", documents,
+                            &pag::TextDocument::fauxItalic);
+  if (!textObject->channels.empty()) {
+    state->currentAnimation->objects.push_back(textObject);
+  }
+  std::vector<pag::Frame> times = {};
+  std::vector<float> lineHeights = {};
+  std::vector<int> textAligns = {};
+  bool paintChanges = false;
+  const auto* first = documents.front().second;
+  for (const auto& entry : documents) {
+    times.push_back(entry.first);
+    lineHeights.push_back(LegacyLineHeight(entry.second));
+    textAligns.push_back(static_cast<int>(ConvertJustification(entry.second->justification)));
+    paintChanges = paintChanges || !(entry.second->fillColor == first->fillColor) ||
+                   !(entry.second->strokeColor == first->strokeColor) ||
+                   entry.second->strokeWidth != first->strokeWidth ||
+                   entry.second->applyFill != first->applyFill ||
+                   entry.second->applyStroke != first->applyStroke;
+  }
+  if (paintChanges) {
+    state->warn(PAGExportWarning::UnsupportedColorSource,
+                "animated source text paint approximated as static");
+  }
+  auto* boxObject = document->makeNode<AnimationObject>();
+  boxObject->target = textBox->id;
+  AddSourceTextHoldChannel(document, boxObject, "lineHeight", times, lineHeights);
+  AddSourceTextHoldChannel(document, boxObject, "textAlign", times, textAligns);
+  if (!boxObject->channels.empty()) {
+    state->currentAnimation->objects.push_back(boxObject);
+  }
+}
+
 // Legacy text animators (AE per-character animation) migrate as TextModifier elements (spec
 // 6.5.3): one modifier per animator, its RangeSelectors as child selector nodes. The modifier
 // sits after the Text element and before the painters, so tgfx applies it to the accumulated
@@ -2238,7 +2356,10 @@ Layer* ConvertLayer(ConvertState* state, pag::Layer* legacyLayer, float parentFr
       ConvertTransform2D(state, legacyLayer->transform, layer, legacyLayer->startTime);
       auto textDocument = legacyText->getTextDocument();
       if (textDocument != nullptr) {
-        auto* textBox = state->document->makeNode<TextBox>();
+        auto sourceTextAnimated =
+            legacyText->sourceText != nullptr && legacyText->sourceText->animatable();
+        auto* textBox = state->document->makeNode<TextBox>(
+            sourceTextAnimated ? LegacyLayerTargetId(legacyLayer) + "-textbox" : "");
         textBox->position.x = textDocument->boxTextPos.x;
         textBox->position.y = textDocument->boxTextPos.y;
         if (textDocument->boxText) {
@@ -2280,12 +2401,12 @@ Layer* ConvertLayer(ConvertState* state, pag::Layer* legacyLayer, float parentFr
           text->backgroundAlpha = textDocument->backgroundAlpha / 255.0f;
         }
         textBox->elements.push_back(text);
+        MigrateSourceTextAnimation(state, legacyText, text, textBox);
         MigrateTextAnimators(state, legacyText, textBox);
         MigrateTextPathOptions(state, legacyText, textBox);
         // The legacy derives line spacing from the document leading (auto = 1.2 x fontSize); the
         // PAGX auto mode uses font metrics instead, so the spacing is always mapped explicitly.
-        textBox->lineHeight = textDocument->leading == 0 ? roundf(textDocument->fontSize * 1.2f)
-                                                         : textDocument->leading;
+        textBox->lineHeight = LegacyLineHeight(textDocument.get());
         textBox->textAlign = ConvertJustification(textDocument->justification);
         if (textDocument->direction == pag::TextDirection::Vertical) {
           textBox->writingMode = WritingMode::Vertical;
@@ -2374,19 +2495,17 @@ Layer* ConvertLayer(ConvertState* state, pag::Layer* legacyLayer, float parentFr
         // translate(-anchor) * scale(1 / scaleFactor) (ImageContentCache.cpp). Mirror that
         // mapping on the pattern matrix and disable per-geometry fitting so the bitmap lands
         // exactly where the legacy renderer put it; the default Decal tile mode keeps the
-        // stripped transparent border empty. Files without the metadata (width == 0, V1)
-        // keep stretching the bitmap over the bounds.
+        // stripped transparent border empty. The mapping applies even with a zero anchor and a unit
+        // scale factor: a border stripped only at the right/bottom edge leaves a bitmap smaller
+        // than the bounds, which the legacy draws at its native size. Files without the metadata
+        // (width == 0, V1) keep stretching the bitmap over the bounds.
         if (imageBytes->width > 0 && imageBytes->height > 0) {
           auto scaleFactor = imageBytes->scaleFactor > 0.0f ? imageBytes->scaleFactor : 1.0f;
-          if (imageBytes->anchorX != 0 || imageBytes->anchorY != 0 || scaleFactor != 1.0f) {
-            pattern->scaleMode = ScaleMode::None;
-            pattern->matrix.a = 1.0f / scaleFactor;
-            pattern->matrix.d = 1.0f / scaleFactor;
-            pattern->matrix.tx = -static_cast<float>(imageBytes->anchorX) / scaleFactor;
-            pattern->matrix.ty = -static_cast<float>(imageBytes->anchorY) / scaleFactor;
-          } else {
-            pattern->scaleMode = ScaleMode::Stretch;
-          }
+          pattern->scaleMode = ScaleMode::None;
+          pattern->matrix.a = 1.0f / scaleFactor;
+          pattern->matrix.d = 1.0f / scaleFactor;
+          pattern->matrix.tx = -static_cast<float>(imageBytes->anchorX) / scaleFactor;
+          pattern->matrix.ty = -static_cast<float>(imageBytes->anchorY) / scaleFactor;
         } else {
           pattern->scaleMode = ScaleMode::Stretch;
         }

@@ -18,6 +18,7 @@
 
 #include "CornerPinLayerFilter.h"
 #include <utility>
+#include "LegacyFilterBounds.h"
 #include "rendering/filters/CornerPinFilter.h"
 #include "tgfx/core/ImageFilter.h"
 
@@ -58,6 +59,16 @@ std::shared_ptr<tgfx::ImageFilter> CornerPinLayerFilter::onCreateImageFilter(flo
   };
   auto filter = std::make_shared<pag::CornerPinFilter>(nullptr, points);
   return tgfx::ImageFilter::Runtime(std::move(filter));
+}
+
+tgfx::Rect CornerPinLayerFilter::filterBounds(const tgfx::Rect& srcRect, float contentScale,
+                                              tgfx::MapDirection direction) {
+  // The quad warp maps the whole input texture onto the corner points, so it needs the whole
+  // content as input regardless of the visible clip.
+  if (direction == tgfx::MapDirection::Reverse) {
+    return LegacyWholeSourceBounds(srcRect);
+  }
+  return LayerImageFilter::filterBounds(srcRect, contentScale, direction);
 }
 
 }  // namespace pagx

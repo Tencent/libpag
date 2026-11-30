@@ -18,6 +18,7 @@
 
 #include "MotionTileLayerFilter.h"
 #include <utility>
+#include "LegacyFilterBounds.h"
 #include "rendering/filters/MotionTileFilter.h"
 #include "tgfx/core/ImageFilter.h"
 #include "tgfx/core/MapDirection.h"
@@ -105,28 +106,32 @@ void MotionTileLayerFilter::setHorizontalPhaseShift(bool value) {
 }
 
 std::shared_ptr<tgfx::Image> MotionTileLayerFilter::onFilterImage(
-    std::shared_ptr<tgfx::Image> input, float, const tgfx::Rect& contentBounds, tgfx::Point* offset,
-    const tgfx::Point&) {
-  if (input == nullptr || contentBounds.isEmpty()) {
+    std::shared_ptr<tgfx::Image> input, float scale, const tgfx::Rect& contentBounds,
+    tgfx::Point* offset, const tgfx::Point& inputOrigin) {
+  if (input == nullptr || contentBounds.isEmpty() || scale <= 0.0f) {
     return input;
   }
   // Mirrors the legacy MotionTileFilter::Apply: the tile center normalizes into uv fractions of
-  // the content bounds; the remaining values carry over raw (percent-like shader inputs).
+  // the layer-local content bounds; the remaining values carry over raw (percent-like shader
+  // inputs). The tgfx content bounds are in scaled image pixels, so they convert back to
+  // layer-local units before normalizing a layer-local point.
+  auto width = contentBounds.width() / scale;
+  auto height = contentBounds.height() / scale;
   auto filter = std::make_shared<pag::MotionTileFilter>(
       nullptr,
-      pag::Point{_tileCenter.x / contentBounds.width(), _tileCenter.y / contentBounds.height()},
+      pag::Point{(_tileCenter.x - inputOrigin.x) / width, (_tileCenter.y - inputOrigin.y) / height},
       _tileWidth, _tileHeight, _outputWidth, _outputHeight, _mirrorEdges, _phase,
       _horizontalPhaseShift);
   return input->makeWithFilter(tgfx::ImageFilter::Runtime(std::move(filter)), offset);
 }
 
 tgfx::Rect MotionTileLayerFilter::filterBounds(const tgfx::Rect& srcRect, float,
-                                               tgfx::MapDirection) {
+                                               tgfx::MapDirection direction) {
+  if (direction == tgfx::MapDirection::Reverse) {
+    return LegacyWholeSourceBounds(srcRect);
+  }
   // Mirrors the legacy MotionTileEffect::transformBounds: the output region scales the content
-  // bounds by the output percent, centered. The mapping applies to both directions: the legacy
-  // never needed a reverse mapping (its input texture was fixed at the content bounds), and a
-  // tiling filter always needs its full source, which the expansion keeps intact (intersecting
-  // the expanded rect preserves the original content rect).
+  // bounds by the output percent, centered.
   auto width = srcRect.width() * _outputWidth / 100.0f;
   auto height = srcRect.height() * _outputHeight / 100.0f;
   auto x = srcRect.left + (srcRect.width() - width) * 0.5f;

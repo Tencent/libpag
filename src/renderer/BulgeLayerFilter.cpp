@@ -18,6 +18,7 @@
 
 #include "BulgeLayerFilter.h"
 #include <utility>
+#include "LegacyFilterBounds.h"
 #include "rendering/filters/BulgeFilter.h"
 #include "tgfx/core/ImageFilter.h"
 #include "tgfx/core/MapDirection.h"
@@ -78,18 +79,22 @@ void BulgeLayerFilter::setPinning(bool value) {
 }
 
 std::shared_ptr<tgfx::Image> BulgeLayerFilter::onFilterImage(std::shared_ptr<tgfx::Image> input,
-                                                             float, const tgfx::Rect& contentBounds,
+                                                             float scale,
+                                                             const tgfx::Rect& contentBounds,
                                                              tgfx::Point* offset,
-                                                             const tgfx::Point&) {
-  if (input == nullptr || contentBounds.isEmpty()) {
+                                                             const tgfx::Point& inputOrigin) {
+  if (input == nullptr || contentBounds.isEmpty() || scale <= 0.0f) {
     return input;
   }
   // Mirrors the legacy BulgeFilter::Apply normalization: the radii and center convert into uv
-  // fractions of the content bounds. The tgfx content bounds carry a zero origin, which matches
-  // the legacy content bounds whenever the layer content starts at the layer-local origin.
+  // fractions of the layer-local content bounds. The tgfx content bounds are in scaled image
+  // pixels, so they convert back to layer-local units before normalizing layer-local values.
+  auto width = contentBounds.width() / scale;
+  auto height = contentBounds.height() / scale;
   auto filter = std::make_shared<pag::BulgeFilter>(
-      nullptr, _horizontalRadius / contentBounds.width(), _verticalRadius / contentBounds.height(),
-      pag::Point{_bulgeCenter.x / contentBounds.width(), _bulgeCenter.y / contentBounds.height()},
+      nullptr, _horizontalRadius / width, _verticalRadius / height,
+      pag::Point{(_bulgeCenter.x - inputOrigin.x) / width,
+                 (_bulgeCenter.y - inputOrigin.y) / height},
       _bulgeHeight, _pinning ? 1.0f : 0.0f);
   return input->makeWithFilter(tgfx::ImageFilter::Runtime(std::move(filter)), offset);
 }
@@ -99,11 +104,8 @@ tgfx::Rect BulgeLayerFilter::filterBounds(const tgfx::Rect& srcRect, float conte
   if (srcRect.isEmpty()) {
     return srcRect;
   }
-  // The reverse pass asks how much input fills a destination rect: the bulge samples inside
-  // its own region, so the input needed is the destination itself (the legacy never needed a
-  // reverse mapping - its input texture was fixed at the content bounds).
   if (direction == tgfx::MapDirection::Reverse) {
-    return srcRect;
+    return LegacyWholeSourceBounds(srcRect);
   }
   // The legacy RuntimeFilter bounds expansion is self-contained given a rect and uv params, so
   // the layer-level mapping normalizes against the incoming rect (layer-local at scale 1.0 for

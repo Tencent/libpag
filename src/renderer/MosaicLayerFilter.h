@@ -62,6 +62,9 @@ class MosaicLayerFilter : public tgfx::LayerFilter {
                                              const tgfx::Rect& contentBounds, tgfx::Point* offset,
                                              const tgfx::Point& inputOrigin) override;
 
+  tgfx::Rect filterBounds(const tgfx::Rect& srcRect, float contentScale,
+                          tgfx::MapDirection direction) override;
+
  private:
   float _horizontalBlocks = 1.0f;
   float _verticalBlocks = 1.0f;

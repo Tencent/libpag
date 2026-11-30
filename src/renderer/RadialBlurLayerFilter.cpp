@@ -48,22 +48,23 @@ void RadialBlurLayerFilter::setCenter(float x, float y) {
 }
 
 std::shared_ptr<tgfx::Image> RadialBlurLayerFilter::onFilterImage(
-    std::shared_ptr<tgfx::Image> input, float, const tgfx::Rect& contentBounds, tgfx::Point* offset,
-    const tgfx::Point&) {
+    std::shared_ptr<tgfx::Image> input, float scale, const tgfx::Rect& contentBounds,
+    tgfx::Point* offset, const tgfx::Point&) {
   if (input == nullptr) {
     return nullptr;
   }
-  printf("[rb-render] input=%dx%d contentBounds=(%f,%f,%f,%f) amount=%f center=(%f,%f)\n",
-         input->width(), input->height(), contentBounds.left, contentBounds.top,
-         contentBounds.right, contentBounds.bottom, _amount, _center.x, _center.y);
+  if (contentBounds.isEmpty() || scale <= 0.0f) {
+    return input;
+  }
   // Mirrors the legacy RadialBlurFilter::Apply math: the amount scales by 1/160 and clamps at
-  // 0.25, and the center normalizes against the content bounds size into uv space.
+  // 0.25, and the center normalizes against the layer-local content bounds size into uv space
+  // (the tgfx content bounds are in scaled image pixels, so they convert back first).
   auto amount = static_cast<double>(_amount) * 0.00625;
   if (amount > 0.25) {
     amount = 0.25;
   }
-  auto width = contentBounds.width();
-  auto height = contentBounds.height();
+  auto width = contentBounds.width() / scale;
+  auto height = contentBounds.height() / scale;
   tgfx::Point center = {_center.x / width, _center.y / height};
   auto filter = std::make_shared<pag::RadialBlurFilter>(nullptr, amount, center);
   return input->makeWithFilter(tgfx::ImageFilter::Runtime(std::move(filter)), offset);

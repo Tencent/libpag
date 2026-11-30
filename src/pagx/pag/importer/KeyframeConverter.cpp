@@ -361,7 +361,7 @@ void ConvertPositionChannel(pag::Property<pag::Point>* legacy, float frameRate,
   channelY->name = "y";
   auto first = animatable->keyframes.front()->startTime;
   auto last = animatable->keyframes.back()->endTime;
-  for (auto frame = first; frame < last; frame++) {
+  for (auto frame = first; frame <= last; frame++) {
     auto value = animatable->getValueAt(frame);
     Keyframe<float> keyX = {};
     keyX.time = frame;
@@ -1070,7 +1070,7 @@ static void MigrateAnimatorColorChannel(pag::Property<pag::Color>* legacy, const
   auto last = animatable->keyframes.back()->endTime;
   auto* channel = document->makeNode<TypedChannel<Color>>();
   channel->name = name;
-  for (auto frame = first; frame < last; frame++) {
+  for (auto frame = first; frame <= last; frame++) {
     auto color = legacy->getValueAt(frame);
     Keyframe<Color> keyframe = {};
     keyframe.time = frame;
@@ -1283,7 +1283,7 @@ void MigrateDropShadowStyleAnimation(pag::DropShadowStyle* style, float frameRat
     channelX->name = "offsetX";
     auto* channelY = document->makeNode<TypedChannel<float>>();
     channelY->name = "offsetY";
-    for (auto frame = first; frame < last; frame++) {
+    for (auto frame = first; frame <= last; frame++) {
       auto distance = style->distance->getValueAt(frame);
       auto angle = style->angle->getValueAt(frame);
       auto offsetX = 0.0f;
@@ -1315,7 +1315,7 @@ void MigrateDropShadowStyleAnimation(pag::DropShadowStyle* style, float frameRat
       auto* channelY = document->makeNode<TypedChannel<float>>();
       channelY->name = "blurY";
       for (auto frame = animatable->keyframes.front()->startTime;
-           frame < animatable->keyframes.back()->endTime; frame++) {
+           frame <= animatable->keyframes.back()->endTime; frame++) {
         // The node stores the pre-spread blur (half the legacy size); the spread channel drives
         // the core/falloff split at render time, so the blur no longer bakes the spread factor.
         auto blur = style->size->getValueAt(frame) / 2.0f;
@@ -1382,7 +1382,7 @@ void MigrateDropShadowStyleAnimation(pag::DropShadowStyle* style, float frameRat
     }
     auto* channel = document->makeNode<TypedChannel<Color>>();
     channel->name = "color";
-    for (auto frame = first; frame < last; frame++) {
+    for (auto frame = first; frame <= last; frame++) {
       auto color = style->color->getValueAt(frame);
       auto opacity = style->opacity->getValueAt(frame);
       Keyframe<Color> keyframe = {};
@@ -1473,7 +1473,7 @@ void MigrateOuterGlowStyleAnimation(pag::OuterGlowStyle* style, float frameRate,
     auto last = colorAnimatable->keyframes.back()->endTime;
     auto* channel = document->makeNode<TypedChannel<Color>>();
     channel->name = "color";
-    for (auto frame = first; frame < last; frame++) {
+    for (auto frame = first; frame <= last; frame++) {
       auto color = style->color->getValueAt(frame);
       Keyframe<Color> keyframe = {};
       keyframe.time = frame;
@@ -1565,7 +1565,7 @@ void MigrateStrokeStyleAnimation(pag::StrokeStyle* style, float frameRate, PAGXD
     auto last = colorAnimatable->keyframes.back()->endTime;
     auto* channel = document->makeNode<TypedChannel<Color>>();
     channel->name = "color";
-    for (auto frame = first; frame < last; frame++) {
+    for (auto frame = first; frame <= last; frame++) {
       auto color = style->color->getValueAt(frame);
       Keyframe<Color> keyframe = {};
       keyframe.time = frame;
