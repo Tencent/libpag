@@ -6,6 +6,22 @@ const { ConversionTask, ConversionTimeoutError } = require('../dist/lib/conversi
 const { runSnapshot } = require('../dist/lib/snapshot-runner');
 const { CaptureStore, installResourcePolicy } = require('../dist/lib/resource-policy');
 const { PAGX_VIRTUAL_CLOCK_INIT_SCRIPT } = require('../dist/lib/animation-capture');
+const { openAndSettlePage } = require('../dist/lib/page-loader');
+
+test.each(['puppeteer', 'playwright'])('%s discovers the last capturable region of an initially tall page', async engine => {
+  const browser = await launchBrowser({ engine });
+  try {
+    const html = '<!doctype html><style>body{margin:0;height:22000px}i{position:absolute;height:40px}</style>' +
+      '<i id="inside" style="top:16250px">inside</i><i id="outside" style="top:19000px">outside</i>' +
+      '<script>const seen=new IntersectionObserver(entries=>{for(const e of entries)if(e.isIntersecting)e.target.dataset.seen="yes"});' +
+      'document.querySelectorAll("i").forEach(e=>seen.observe(e))</script>';
+    const page = await openAndSettlePage(browser, 'data:text/html,' + encodeURIComponent(html),
+      { viewportWidth: 400, viewportHeight: 1600, waitMs: 0 });
+    expect(await page.evaluate(() => [document.querySelector('#inside').dataset.seen || '',
+      document.querySelector('#outside').dataset.seen || '', scrollY, Boolean(window.__pagxScrollImages)]))
+      .toEqual(['yes', '', 0, false]);
+  } finally { await browser.browser.close(); }
+}, 30000);
 
 test.each(['puppeteer', 'playwright'])('%s keeps explicit wait/reveal after preparation timeout and cancels a hard timeout', async engine => {
   const browser = await launchBrowser({ engine });

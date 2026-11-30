@@ -56,8 +56,8 @@ describe('openAndSettlePage — reduced motion', () => {
         expressions.push(expression);
         // The sweep returns the stable document height. Three identical rounds
         // satisfy settleLazyContent's two-stable-round exit condition.
-        if (typeof expression === 'string' && expression.includes('return docHeight();')) {
-          return 1200;
+        if (typeof expression === 'string' && expression.includes('atLimit:')) {
+          return { height: 1200, top: 300, atLimit: false };
         }
         return undefined;
       }),

@@ -105,25 +105,61 @@ const AUTO_SCROLL_SWEEP_SCRIPT = `(async (cfg) => {
   );
   const viewportH = window.innerHeight || 900;
   const step = Math.max(1, Math.floor(viewportH * cfg.stepFraction));
-  let y = window.scrollY || 0;
   let stopped = false;
   const timer = st(() => { stopped = true; }, cfg.maxDurationMs);
   try {
   for (let pass = 0; pass < cfg.maxStepsPerSweep && !stopped; pass++) {
-    const height = docHeight();
-    y = Math.min(y + step, height);
-    try { window.scrollTo(0, y); } catch (_) { /* ignore */ }
+    window.__pagxScrollImages.refresh();
+    const previous = window.scrollY || 0;
+    const end = Math.max(0, Math.min(docHeight(), cfg.maxHeightPx) - viewportH);
+    try { window.scrollTo(0, Math.min(previous + step, end)); } catch (_) { /* ignore */ }
     // Nudge legacy scroll-listener lazy loaders; IntersectionObserver fires on
     // its own once the element enters view, so this is only a belt-and-braces
     // signal for older libraries.
     try { window.dispatchEvent(new Event('scroll')); } catch (_) { /* ignore */ }
     await sleep(cfg.stepDelayMs);
-    if ((y + viewportH) >= docHeight() - 2) break;
-    if (docHeight() >= cfg.maxHeightPx) break;
+    if (window.scrollY <= previous || window.scrollY + viewportH >= Math.min(docHeight(), cfg.maxHeightPx) - 1) break;
   }
-  return docHeight();
+  return { height: docHeight(), top: window.scrollY, atLimit: window.scrollY + viewportH >= cfg.maxHeightPx - 1 };
   } finally { (window.__pagxRealClearTimeout || clearTimeout)(timer); }
 })`;
+
+// IntersectionObserver includes clipping by ancestors. A transparent image still
+// qualifies, and a replacement src must acquire its own observation.
+function observeScrollImages() {
+  const states = new WeakMap<HTMLImageElement, { source: string; known: boolean; seen: boolean }>();
+  const source = (img: HTMLImageElement) => [img.currentSrc, img.getAttribute('src'), img.srcset, img.sizes].join('\u0000');
+  const observer = new IntersectionObserver(entries => {
+    for (const entry of entries) {
+      const image = entry.target as HTMLImageElement;
+      const state = states.get(image);
+      if (state && state.source === source(image)) {
+        state.known = true;
+        state.seen ||= entry.isIntersecting;
+      }
+    }
+  });
+  const refresh = () => {
+    for (const image of document.images) {
+      if (image.complete || image.loading !== 'lazy') continue;
+      const version = source(image);
+      if (states.get(image)?.source === version) continue;
+      states.set(image, { source: version, known: false, seen: false });
+      observer.unobserve(image);
+      observer.observe(image);
+    }
+  };
+  (window as any).__pagxScrollImages = {
+    refresh,
+    pending(image: HTMLImageElement) {
+      if (image.complete) return false;
+      const state = states.get(image);
+      return image.loading !== 'lazy' || !state?.known || state.seen;
+    },
+    close() { observer.disconnect(); delete (window as any).__pagxScrollImages; },
+  };
+  refresh();
+}
 
 // Wait (bounded) for any in-flight images to finish decoding so they actually
 // paint, then return to the origin so downstream rect measurement / screenshot
@@ -135,14 +171,15 @@ const AUTO_SCROLL_FINALIZE_SCRIPT = `(async (cfg) => {
   // timer or it would never time out.
   const st = window.__pagxRealSetTimeout || setTimeout;
   const sleep = (ms) => new Promise((r) => st(r, ms));
+  let expired = cfg.imageWaitMs <= 0;
+  const timer = st(() => { expired = true; }, cfg.imageWaitMs);
   try {
-    const imgs = Array.prototype.slice.call(document.images || [])
-      .filter((im) => im && !im.complete);
-    await Promise.race([
-      Promise.all(imgs.map((im) => (im.decode ? im.decode().catch(() => {}) : Promise.resolve()))),
-      sleep(cfg.imageWaitMs),
-    ]);
-  } catch (_) { /* non-fatal */ }
+    while (!expired) {
+      window.__pagxScrollImages.refresh();
+      if (!Array.from(document.images).some(im => window.__pagxScrollImages.pending(im))) break;
+      await sleep(Math.min(50, cfg.imageWaitMs));
+    }
+  } finally { (window.__pagxRealClearTimeout || clearTimeout)(timer); }
   pagxResetRootScroll();
   if (document.body) { void document.body.offsetHeight; }
   // A layout flush can engage scroll anchoring; pin the root once more immediately
@@ -244,10 +281,11 @@ const AUTO_SCROLL_CONFIG = {
 // Node-side `networkidle` wait, repeating until the document stops growing (or
 // a bound trips). Non-fatal: a page that throws mid-scroll (or an engine that
 // rejects the evaluate) falls through to whatever is already rendered.
-async function settleLazyContent(page: Page, engine: EngineName, task?: ConversionTask): Promise<void> {
+async function settleLazyContent(page: Page, engine: EngineName, task?: ConversionTask, discoverOnly = false): Promise<void> {
   const cfg = AUTO_SCROLL_CONFIG;
   const startedAt = performance.now();
   let lastHeight = -1;
+  let lastTop = -1;
   let stable = 0;
   try {
     // Neutralise `html { scroll-behavior: smooth }` for the duration of the
@@ -258,29 +296,32 @@ async function settleLazyContent(page: Page, engine: EngineName, task?: Conversi
     // would leave the page mid-animation away from the origin. Forcing
     // `auto !important` on <html>/<body> makes every scroll here synchronous.
     await page.evaluate(ROOT_SCROLL_RESET_EXPR);
+    await page.evaluate(observeScrollImages);
     for (let round = 0; round < cfg.maxRounds; round++) {
       const localRemaining = cfg.maxTotalMs - (performance.now() - startedAt);
       if (localRemaining <= 0) break;
       const maxDurationMs = task?.settleRemaining(localRemaining) ?? localRemaining;
       if (!maxDurationMs) { task?.markPreparationTimeout('lazy-scroll'); break; }
-      const height: number = await page.evaluate(
+      const position = await page.evaluate(
         `${AUTO_SCROLL_SWEEP_SCRIPT}(${JSON.stringify({ ...cfg, maxDurationMs })})`,
       );
+      if (discoverOnly) break;
       // Let this round's freshly-triggered data/image fetches land before we
       // judge whether the page has stopped growing.
       if (task) await task.prepare('lazy-network', cfg.networkIdleMs, ms => waitForNetworkIdle(page, engine, ms));
       else await waitForNetworkIdle(page, engine, cfg.networkIdleMs);
-      if (typeof height === 'number' && Math.abs(height - lastHeight) < 4) {
+      if (!position || position.atLimit) break;
+      if (Math.abs(position.height - lastHeight) < 4 && position.top === lastTop) {
         stable += 1;
       } else {
         stable = 0;
-        lastHeight = typeof height === 'number' ? height : lastHeight;
+        lastHeight = position.height;
+        lastTop = position.top;
       }
       if (stable >= cfg.stableRounds) break;
-      if (typeof height === 'number' && height >= cfg.maxHeightPx) break;
     }
-    const imageWaitMs = task?.settleRemaining(cfg.imageWaitMs) ?? cfg.imageWaitMs;
-    if (!imageWaitMs) task?.markPreparationTimeout('lazy-images');
+    const imageWaitMs = discoverOnly ? 0 : (task?.settleRemaining(cfg.imageWaitMs) ?? cfg.imageWaitMs);
+    if (!discoverOnly && !imageWaitMs) task?.markPreparationTimeout('lazy-images');
     await page.evaluate(`${AUTO_SCROLL_FINALIZE_SCRIPT}(${JSON.stringify({ imageWaitMs })})`);
   } catch (_) {
     // Best-effort: still try to return the page to the origin so later framing
@@ -288,6 +329,8 @@ async function settleLazyContent(page: Page, engine: EngineName, task?: Conversi
     try {
       await page.evaluate(ROOT_SCROLL_RESET_EXPR);
     } catch (_e) { /* ignore */ }
+  } finally {
+    await page.evaluate('window.__pagxScrollImages?.close()').catch(() => {});
   }
 }
 
@@ -369,24 +412,17 @@ export async function openAndSettlePage(
       await addCookies(page, engine, scoped);
     }
 
-    // Navigate gating on `load` (document + all subresources fetched), not
-    // `networkidle`. `networkidle` is fragile: it resolves only after the
-    // network stays quiet for ~500ms, which is easily defeated by pages that
-    // keep connections open or stream a long tail of external requests (CDN
-    // keep-alive, Google Fonts, icon webfonts, the Tailwind Play CDN, image
-    // hosts). Worse, when many pages load concurrently the shared CDNs saturate
-    // and even reaching `<body>` can blow past the 30s deadline — a
-    // parser-blocking `<script src="cdn…">` placed after slow stylesheets stalls
-    // the parser, so the timeout fallback would see no body and fail the whole
-    // render. `load` is reliable under that contention and guarantees a body.
+    // Discover lazy resources while unrelated subresources are still loading.
+    // A scenario owns the scroll position and waits for load before its first action.
+    const waitUntil = mapWaitUntil(engine, autoScroll ? 'domcontentloaded' : 'load');
     try {
       if (task) {
         const ready = await task.prepare('navigation', 30000, async timeout => {
-          await page.goto(url, { waitUntil: mapWaitUntil(engine, 'load'), timeout });
+          await page.goto(url, { waitUntil, timeout });
           return true;
         });
         if (!ready) throw new Error('Navigation timeout');
-      } else await page.goto(url, { waitUntil: mapWaitUntil(engine, 'load'), timeout: 30000 });
+      } else await page.goto(url, { waitUntil, timeout: 30000 });
     } catch (err) {
       // A navigation *timeout* should still not fail the whole render: the
       // document is usually parsed and painted well before every last subresource
@@ -414,6 +450,16 @@ export async function openAndSettlePage(
           .catch(() => false);
         if (!hasBody) throw err;
       }
+    }
+
+    if (autoScroll && await page.evaluate('document.readyState !== "complete"')) {
+      await settleLazyContent(page, engine, task, true);
+      const load = (timeout: number) => engine === 'playwright'
+        ? page.waitForLoadState('load', { timeout }).then(() => true, () => false)
+        : page.waitForFunction('document.readyState === "complete"', { timeout, polling: 100 }).then(
+          async (handle: any) => { await handle.dispose(); return true; }, () => false);
+      if (task) await task.prepare('document-load', 30000, load);
+      else await load(30000);
     }
 
     // Best-effort settle: give the network a short, bounded chance to go quiet so

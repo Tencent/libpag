@@ -43,7 +43,7 @@ import {
   type CaptureLogger,
   type CaptureResponseListener,
 } from './capture-listener';
-import { errMessage, SNAPSHOT_DEFAULTS } from './common';
+import { errMessage, MAX_CAPTURE_HEIGHT_PX, SNAPSHOT_DEFAULTS } from './common';
 import { applyCanvasViewport } from './canvas-viewport';
 import { responseBytes } from './browser-engine';
 import { capturePseudoContents, installMeasuredLayout } from './text-layout';
@@ -228,7 +228,7 @@ export interface RunSnapshotOptions {
 // the final geometry is unchanged — only the visibility/state is advanced.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 async function scrollThroughPage(page: any, settleMs: number, finalWaitMs: number, task: ConversionTask): Promise<void> {
-  await page.evaluate(async (perStepMs: number) => {
+  await page.evaluate(async ({ perStepMs, maxHeight }: { perStepMs: number; maxHeight: number }) => {
     // Native setTimeout stashed by PAGX_VIRTUAL_CLOCK_INIT_SCRIPT before it froze
     // the page's timers. The page's own setTimeout only fires when the virtual
     // clock is advanced, so a sleep on it here would never resolve and this
@@ -246,7 +246,7 @@ async function scrollThroughPage(page: any, settleMs: number, finalWaitMs: numbe
     // cannot loop forever.
     for (let i = 0; i < 200; i++) {
       const prevY = window.scrollY;
-      const target = Math.min(prevY + step, docHeight());
+      const target = Math.min(prevY + step, Math.max(0, Math.min(docHeight(), maxHeight) - viewport));
       window.scrollTo(0, target);
       await sleep(perStepMs);
       // No further progress (reached the bottom or scroll is pinned): stop.
@@ -269,7 +269,7 @@ async function scrollThroughPage(page: any, settleMs: number, finalWaitMs: numbe
         try { root.scrollTop = 0; } catch (_) { /* ignore */ }
       }
     }
-  }, settleMs);
+  }, { perStepMs: settleMs, maxHeight: MAX_CAPTURE_HEIGHT_PX });
   if (finalWaitMs > 0) {
     await task.wait(finalWaitMs);
   }
