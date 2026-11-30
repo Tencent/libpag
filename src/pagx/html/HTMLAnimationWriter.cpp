@@ -152,6 +152,21 @@ std::string GenerateUnusedNodeId(const PAGXDocument& doc, HTMLWriterContext& ctx
   return id;
 }
 
+// The id a target's tag carries: the authored one when there is one, otherwise the reference the
+// animation used (the authored id minus any '@'), and only then a generated id that the document
+// does not already use.
+std::string TargetDomId(const Node* node, const std::string& target, PAGXDocument& doc,
+                        HTMLWriterContext& ctx, const char* prefix) {
+  if (node != nullptr && !node->id.empty()) {
+    return node->id;
+  }
+  std::string stripped = StripAtPrefix(target);
+  if (!stripped.empty()) {
+    return stripped;
+  }
+  return GenerateUnusedNodeId(doc, ctx, prefix);
+}
+
 Node* ResolveTargetNode(PAGXDocument& doc, const std::string& target) {
   if (target.empty()) {
     return nullptr;
@@ -2139,6 +2154,19 @@ Frame PausedPoseFrame(const BundleTimingInfo& timing) {
   return timing.bundleShiftFrames;
 }
 
+// The frame a stop evaluates. A paused mount shows one pose, so every stop reads that frame while
+// the stops themselves keep the rule's own span - a rule collapsed onto {held, held + 1} only holds
+// the pose for one frame and lets the last stop evaluate a frame later.
+Frame EvalFrameFor(const BundleChannelSet& chSet, Frame t) {
+  return chSet.pausedFrame >= 0 ? chSet.pausedFrame : t;
+}
+
+// Same rule at sub-frame precision: glyph pieces are cut at fractional times, and rounding them to a
+// whole frame would move the stop.
+double EvalFrameForAt(const BundleChannelSet& chSet, double t) {
+  return chSet.pausedFrame >= 0 ? static_cast<double>(chSet.pausedFrame) : t;
+}
+
 // True when a channel of the animation keeps keys beyond the animation's own duration. Such a
 // timeline cannot share a rule with a longer one: the merged window would evaluate those keys
 // instead of freezing at the timeline's end, which is what the runtime does (R14).
@@ -3431,11 +3459,9 @@ std::string EvaluateKeyframeCssDecls(const DomTargetBundle& bundle, const Bundle
                                      const float* alphaOverride = nullptr,
                                      MatrixAngleState* matrixAngle = nullptr) {
   std::string decls;
-  if (chSet.pausedFrame >= 0) {
-    // A paused mount holds its first frame. Making every stop evaluate that frame keeps the pose the
-    // runtime shows, and a capture that drives `currentTime` cannot advance it either (R47).
-    t = chSet.pausedFrame;
-  }
+  // A paused mount holds its first frame; every stop evaluates it, so a capture that drives
+  // `currentTime` cannot advance the pose either.
+  t = EvalFrameFor(chSet, t);
   // `propertyGroups` says which halves of this rule are active. A bundle normally drives both; when
   // opacity and the transform/paint group need different timing functions it is emitted as two rules
   // with disjoint properties, because one stop's timing function covers every property in its rule.
@@ -4008,6 +4034,7 @@ struct RangeValues {
 
 RangeValues RangeValuesAt(const BundleChannelSet& chSet, double t) {
   const RangeSelector* selector = chSet.rangeGlyph->selector;
+  t = EvalFrameForAt(chSet, t);
   return {EvalLinearFloatAt(chSet.rangeStartCh, t, selector->start),
           EvalLinearFloatAt(chSet.rangeEndCh, t, selector->end),
           EvalLinearFloatAt(chSet.rangeOffsetCh, t, selector->offset)};
@@ -4383,6 +4410,7 @@ std::string RangeGlyphDecls(const RangeSelectorGlyph& glyph, double factor) {
 std::string ModifierGlyphDecls(const RangeSelectorGlyph& glyph, const BundleChannelSet& chSet,
                                Frame t) {
   const TextModifier* modifier = glyph.modifier;
+  t = EvalFrameFor(chSet, t);
   // The static writer baked `modifier value * selector factor` per glyph, where the factor is the
   // selector's value at the authored state. An animated selector changes that factor every frame,
   // so re-derive it here whenever the glyph carries its selector - not only on the composed path.
@@ -4747,11 +4775,6 @@ std::string EmitModifierGlyphStops(const BundleChannelSet& chSet, const BundleTi
   }
   times.insert(windowStart);
   times.insert(windowEnd);
-  if (chSet.pausedFrame >= 0) {
-    // A paused mount holds its first frame: the stops collapse onto that frame, so a capture that
-    // drives `currentTime` cannot advance the glyph (R47).
-    times = {chSet.pausedFrame, chSet.pausedFrame + 1};
-  }
   // A selector-driven factor is not linear in time: it bends where a range edge crosses a glyph
   // edge and is clamped to [0, 1] outside the range, so the keys alone would let the browser
   // interpolate straight across the bend. Cut the window at those crossings - the same edges the
@@ -4814,11 +4837,6 @@ std::string EmitRangeSelectorGlyphStops(const BundleChannelSet& chSet,
   const double windowStart = static_cast<double>(timing.bundleShiftFrames);
   const double windowEnd = windowStart + static_cast<double>(timing.effectiveDuration);
   std::set<double> cuts = {windowStart, windowEnd};
-  if (chSet.pausedFrame >= 0) {
-    // Same pause rule as the modifier exit: both stops sit on the held frame (R47).
-    const double held = static_cast<double>(chSet.pausedFrame);
-    cuts = {held, held + 1.0};
-  }
   for (Frame key : chSet.keyTimes) {
     double t = static_cast<double>(key);
     if (t > windowStart && t < windowEnd) {
@@ -5017,6 +5035,39 @@ bool IsHtmlSpace(char c) {
   return c == ' ' || c == '\t' || c == '\n' || c == '\r';
 }
 
+// Reverses HTMLBuilder::EscapeAttr for the five entities it emits. The index has to be keyed by the
+// id the document holds: an authored `a&b` reaches the markup as `a&amp;b`, and looking that up
+// verbatim finds nothing, so the animation silently detaches from its element.
+std::string UnescapeAttr(const std::string& escaped) {
+  std::string out = {};
+  out.reserve(escaped.size());
+  for (size_t i = 0; i < escaped.size(); ++i) {
+    if (escaped[i] != '&') {
+      out += escaped[i];
+      continue;
+    }
+    if (escaped.compare(i, 5, "&amp;") == 0) {
+      out += '&';
+      i += 4;
+    } else if (escaped.compare(i, 6, "&quot;") == 0) {
+      out += '"';
+      i += 5;
+    } else if (escaped.compare(i, 5, "&#39;") == 0) {
+      out += '\'';
+      i += 4;
+    } else if (escaped.compare(i, 4, "&lt;") == 0) {
+      out += '<';
+      i += 3;
+    } else if (escaped.compare(i, 4, "&gt;") == 0) {
+      out += '>';
+      i += 3;
+    } else {
+      out += escaped[i];
+    }
+  }
+  return out;
+}
+
 // Reads the id attribute of the opening tag spanning [`tagStart`, `tagEnd`), starting the attribute
 // search at `nameEnd` so the tag name itself is never matched.
 std::string ReadTagId(const std::string& html, size_t tagStart, size_t tagEnd, size_t nameEnd) {
@@ -5030,7 +5081,7 @@ std::string ReadTagId(const std::string& html, size_t tagStart, size_t tagEnd, s
     if (idPos > tagStart && IsHtmlSpace(html[idPos - 1])) {
       auto idEnd = html.find('"', idPos + 4);
       if (idEnd != std::string::npos && idEnd < tagEnd) {
-        return html.substr(idPos + 4, idEnd - idPos - 4);
+        return UnescapeAttr(html.substr(idPos + 4, idEnd - idPos - 4));
       }
       return {};
     }
@@ -5261,6 +5312,18 @@ bool FindRoundCornerShapes(const std::vector<Layer*>& layers, const RoundCorner*
   return false;
 }
 
+std::string HTMLAnimationSession::ensureNodeId(Node* node, const char* prefix) {
+  if (node == nullptr) {
+    return {};
+  }
+  if (!node->id.empty()) {
+    return node->id;
+  }
+  _restoredNodeIds.emplace_back(node, node->id);
+  node->id = GenerateUnusedNodeId(_doc, _ctx, prefix);
+  return node->id;
+}
+
 void HTMLAnimationSession::ResolveAnimationTargets(
     const std::vector<const Animation*>& animations) {
   for (auto* anim : animations) {
@@ -5295,11 +5358,7 @@ void HTMLAnimationSession::ResolveAnimationTargets(
       }
       if (nType == NodeType::Layer) {
         auto* layer = static_cast<Layer*>(targetNode);
-        if (layer->id.empty()) {
-          _restoredNodeIds.emplace_back(layer, layer->id);
-          layer->id = GenerateUnusedNodeId(_doc, _ctx, "animL");
-        }
-        _ctx.animation.elementIds[layer] = layer->id;
+        _ctx.animation.elementIds[layer] = ensureNodeId(layer, "animL");
         for (auto* ch : obj->channels) {
           if (ch == nullptr) {
             continue;
@@ -5358,10 +5417,7 @@ void HTMLAnimationSession::ResolveAnimationTargets(
         // easing per piece cannot reproduce; such a selector keeps its static pose.
         if (bound && exact) {
           _ctx.animation.animatedRangeSelectors.insert(selector);
-          if (selector->id.empty()) {
-            _restoredNodeIds.emplace_back(selector, selector->id);
-            selector->id = GenerateUnusedNodeId(_doc, _ctx, "animRS");
-          }
+          ensureNodeId(selector, "animRS");
         }
       } else if (nType == NodeType::Repeater) {
         auto* repeater = static_cast<Repeater*>(targetNode);
@@ -5375,10 +5431,7 @@ void HTMLAnimationSession::ResolveAnimationTargets(
             // The repeater itself renders nothing: its copies do. Record the node so writeRepeater
             // hands every copy an id, and keep the base id stable across mounts.
             _ctx.animation.animatedRepeaters.insert(repeater);
-            if (repeater->id.empty()) {
-              _restoredNodeIds.emplace_back(repeater, repeater->id);
-              repeater->id = GenerateUnusedNodeId(_doc, _ctx, "animRep");
-            }
+            ensureNodeId(repeater, "animRep");
             if (repeaterRole == TargetChannelRole::RepeaterCopies &&
                 ch->valueType() == ChannelValueType::Float) {
               float maxCopies = repeater->copies;
@@ -5489,7 +5542,7 @@ void HTMLAnimationSession::ResolveAnimationTargets(
         }
         if (hasGeometryChannel) {
           _ctx.animation.elementIds[targetNode] =
-              targetNode->id.empty() ? GenerateUnusedNodeId(_doc, _ctx, "animGeo") : targetNode->id;
+              TargetDomId(targetNode, obj->target, _doc, _ctx, "animGeo");
         }
       } else if (nType == NodeType::TrimPath) {
         auto* trim = static_cast<const TrimPath*>(targetNode);
@@ -5503,7 +5556,7 @@ void HTMLAnimationSession::ResolveAnimationTargets(
             if (role == TargetChannelRole::TrimEnd || role == TargetChannelRole::TrimStart ||
                 role == TargetChannelRole::TrimOffset) {
               _ctx.animation.elementIds[trim] =
-                  trim->id.empty() ? GenerateUnusedNodeId(_doc, _ctx, "animTrim") : trim->id;
+                  TargetDomId(trim, obj->target, _doc, _ctx, "animTrim");
               break;
             }
           }
@@ -5516,10 +5569,9 @@ void HTMLAnimationSession::ResolveAnimationTargets(
           // so it claims an id like an animated geometry node.
           const Element* shape = shapes.front();
           // Prefer the modifier's own id so the rewritten <path> is recognisable in the output.
-          std::string id =
-              !roundCorner->id.empty()
-                  ? roundCorner->id
-                  : (!shape->id.empty() ? shape->id : GenerateUnusedNodeId(_doc, _ctx, "animRC"));
+          std::string id = !roundCorner->id.empty()
+                               ? roundCorner->id
+                               : TargetDomId(shape, obj->target, _doc, _ctx, "animRC");
           _ctx.animation.roundCornerShapes[roundCorner] = shape;
           _ctx.animation.elementIds[shape] = id;
           // The bundle is keyed by the modifier, which renders no tag of its own: route it to the
@@ -5528,43 +5580,28 @@ void HTMLAnimationSession::ResolveAnimationTargets(
         }
       } else if (nType == NodeType::Group || nType == NodeType::TextBox) {
         auto* group = static_cast<Group*>(targetNode);
-        std::string domId = !group->id.empty() ? group->id : StripAtPrefix(obj->target);
-        if (domId.empty()) {
-          domId = GenerateUnusedNodeId(_doc, _ctx, "animG");
-        }
-        _ctx.animation.elementIds[group] = domId;
+        _ctx.animation.elementIds[group] = TargetDomId(group, obj->target, _doc, _ctx, "animG");
       } else if (nType == NodeType::SolidColor) {
         auto* solid = static_cast<const SolidColor*>(targetNode);
         auto it = _solidToPainter.find(solid);
         if (it != _solidToPainter.end() && it->second != nullptr) {
-          std::string domId = !solid->id.empty() ? solid->id : StripAtPrefix(obj->target);
-          if (domId.empty()) {
-            domId = GenerateUnusedNodeId(_doc, _ctx, "animC");
-          }
-          _ctx.animation.elementIds[it->second] = domId;
+          _ctx.animation.elementIds[it->second] =
+              TargetDomId(solid, obj->target, _doc, _ctx, "animC");
         }
       } else if (nType == NodeType::Fill || nType == NodeType::Stroke) {
-        std::string domId = !targetNode->id.empty() ? targetNode->id : StripAtPrefix(obj->target);
-        if (domId.empty()) {
-          domId = GenerateUnusedNodeId(_doc, _ctx, "animP");
-        }
-        _ctx.animation.elementIds[targetNode] = domId;
+        _ctx.animation.elementIds[targetNode] =
+            TargetDomId(targetNode, obj->target, _doc, _ctx, "animP");
       } else if (nType == NodeType::BlurFilter || nType == NodeType::DropShadowFilter) {
         auto* filter = static_cast<const LayerFilter*>(targetNode);
         auto it = _filterToLayer.find(filter);
         if (it != _filterToLayer.end() && it->second != nullptr) {
-          auto* hostLayer = const_cast<Layer*>(it->second);
-          if (hostLayer->id.empty()) {
-            _restoredNodeIds.emplace_back(hostLayer, hostLayer->id);
-            hostLayer->id = GenerateUnusedNodeId(_doc, _ctx, "animF");
-          }
+          ensureNodeId(const_cast<Layer*>(it->second), "animF");
         }
       } else if (nType == NodeType::Text) {
         auto* text = static_cast<Text*>(targetNode);
         // A Text renders as a span that can carry font-size / letter-spacing keyframes. The id is
         // not restored afterwards: it only has to be unique within this export.
-        _ctx.animation.elementIds[text] =
-            !text->id.empty() ? text->id : GenerateUnusedNodeId(_doc, _ctx, "animT");
+        _ctx.animation.elementIds[text] = TargetDomId(text, obj->target, _doc, _ctx, "animT");
         for (const auto* channel : obj->channels) {
           if (channel != nullptr &&
               (channel->name == "fontSize" || channel->name == "letterSpacing")) {
@@ -5579,11 +5616,7 @@ void HTMLAnimationSession::ResolveAnimationTargets(
           if (!MaskPathHasOwnTag(hostLayer)) {
             // A contour mask is a clip outline: the animated geometry lands on the masked element's
             // own `clip-path`, so that element carries the id its bundle is keyed by.
-            if (hostLayer->id.empty()) {
-              _restoredNodeIds.emplace_back(hostLayer, hostLayer->id);
-              hostLayer->id = GenerateUnusedNodeId(_doc, _ctx, "animM");
-            }
-            _ctx.animation.elementIds.emplace(hostLayer, hostLayer->id);
+            _ctx.animation.elementIds.emplace(hostLayer, ensureNodeId(hostLayer, "animM"));
           } else {
             // The mask geometry animates on its own tag inside the inline <mask>, so that tag
             // carries the id, not the masked layer. The id is generated rather than authored: it
@@ -5596,11 +5629,8 @@ void HTMLAnimationSession::ResolveAnimationTargets(
             _ctx.animation.animatedMaskHosts.insert(hostLayer);
           }
         } else {
-          std::string domId = !pathNode->id.empty() ? pathNode->id : StripAtPrefix(obj->target);
-          if (domId.empty()) {
-            domId = GenerateUnusedNodeId(_doc, _ctx, "animPath");
-          }
-          _ctx.animation.elementIds[pathNode] = domId;
+          _ctx.animation.elementIds[pathNode] =
+              TargetDomId(pathNode, obj->target, _doc, _ctx, "animPath");
         }
       }
     }
@@ -5805,6 +5835,12 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
         continue;
       }
       BundleTimingInfo timing = ComputeBundleTiming(anim, mount.offset, chSet);
+      if (pausedMount) {
+        // A paused mount shows a single pose. Recording the held frame on the channel set lets every
+        // path below - keyed stops, glyph stops and mask geometry - evaluate it, while the stops
+        // themselves keep the rule's own span.
+        chSet.pausedFrame = PausedPoseFrame(timing);
+      }
       const MixedLayoutCache* mixedLayout = nullptr;
       if (bundle.composedGlyph && timing.effectiveDuration > 0) {
         const auto* owner = chSet.rangeGlyph->ownerText;
@@ -5855,16 +5891,10 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
         }
         stopTimes.insert(windowStart);
         stopTimes.insert(windowEnd);
-        if (pausedMount) {
-          // A paused mount holds one pose, mask geometry included: both stops sit on that frame,
-          // so a capture that drives `currentTime` cannot morph the mask.
-          const Frame held = PausedPoseFrame(timing);
-          stopTimes = {held, held + 1};
-        }
         std::string stops = {};
         for (Frame t : stopTimes) {
-          std::string d =
-              RebuildAnimatedPathSVGString(bundle.maskPath, chSet.maskPtX, chSet.maskPtY, t);
+          std::string d = RebuildAnimatedPathSVGString(bundle.maskPath, chSet.maskPtX,
+                                                       chSet.maskPtY, EvalFrameFor(chSet, t));
           Frame relTime = (t >= windowStart) ? (t - windowStart) : 0;
           // The mask writes `d` directly instead of going through the CSS emitters, so it has to
           // carry its own timing: a hold key on a mask point used to be sampled like any other and
@@ -6000,9 +6030,6 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
           // container opacity. The rule therefore publishes the registered variable the paints read,
           // which keeps one rule for the layer and needs no selector to find them.
           BundleChannelSet stopSet = ruleSet;
-          if (pausedMount) {
-            stopSet.pausedFrame = PausedPoseFrame(ruleTiming);
-          }
           if (ruleSet.fauxBoldCh != nullptr) {
             // The emulation and a real Stroke write the same width variable. When the span has a
             // real outline the emulation adds to its width instead of replacing it; when that width

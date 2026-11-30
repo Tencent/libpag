@@ -4650,6 +4650,38 @@ CLI_TEST(PAGXHtmlTest, AnimatedFontFamilyIsEscapedLikeTheStaticPath) {
   EXPECT_EQ(CountOccurrences(html, "<style>"), CountOccurrences(html, "</style>")) << html;
 }
 
+// An authored id reaches the markup escaped, so the weaver has to unescape what it reads back: an
+// id containing `&` used to look like it belonged to no element and the animation detached from it.
+CLI_TEST(PAGXHtmlTest, AnimationTargetIdIsUnescapedWhenReadBack) {
+  const char* xml = R"(<pagx width="320" height="200">
+    <Layer id="rock&amp;roll" left="0" top="0" width="120" height="80">
+      <Rectangle position="60,40" size="120,80"/>
+      <Fill color="#BE123C"/>
+    </Layer>
+    <Animations>
+      <Animation id="slide" duration="60" frameRate="60" loop="once">
+        <Object target="rock&amp;roll">
+          <Channel name="x" type="float">
+            <Key time="0" value="0" interpolation="linear"/>
+            <Key time="60" value="80"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadXMLAndConvert(xml, options);
+  ASSERT_FALSE(html.empty());
+  // The attribute keeps the escaped spelling; the rule has to reach it anyway.
+  EXPECT_NE(html.find("id=\"rock&amp;roll\""), std::string::npos) << html;
+  EXPECT_NE(html.find("@keyframes"), std::string::npos) << html;
+  auto tag = FindTagContaining(html, "id=\"rock&amp;roll\"");
+  ASSERT_FALSE(tag.empty()) << html;
+  EXPECT_FALSE(AnimationNameOfTag(tag).empty()) << tag;
+}
+
 // The mask geometry used to be targeted by a `#<id>` selector built from the authored Path id, so a
 // crafted id could close the <style> element. The tag carries a generated id and the declaration is
 // inline now, which keeps every character of the authored id out of the stylesheet.
