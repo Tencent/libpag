@@ -9604,24 +9604,53 @@ static bool CanBakeTextPaths(const SVGAnimationWriter& writer,
   return true;
 }
 
-static void CollectDocumentFonts(const PAGXDocument* doc, std::vector<Font*>* fonts,
-                                 std::unordered_set<const PAGXDocument*>* visited) {
-  if (doc == nullptr || !visited->insert(doc).second) {
-    return;
+// Collects the Text nodes under one element list; a Font is only embedded when an actual Text
+// glyph run references it, so font definitions nothing uses stay out of the WOFF2 pre-pass.
+static void CollectDeepTexts(const std::vector<Element*>& elements,
+                             std::vector<const Text*>* texts) {
+  for (const auto* element : elements) {
+    if (element == nullptr) {
+      continue;
+    }
+    if (element->nodeType() == NodeType::Text) {
+      texts->push_back(static_cast<const Text*>(element));
+      continue;
+    }
+    if (element->nodeType() == NodeType::Group) {
+      CollectDeepTexts(static_cast<const Group*>(element)->elements, texts);
+    } else if (element->nodeType() == NodeType::TextBox) {
+      CollectDeepTexts(static_cast<const TextBox*>(element)->elements, texts);
+    }
   }
-  for (const auto& node : doc->nodes) {
-    if (node == nullptr) {
+}
+
+static void CollectReachableFonts(const std::vector<Layer*>& roots,
+                                  std::unordered_set<const Layer*>* seenLayers,
+                                  std::unordered_set<const PAGXDocument*>* seenDocs,
+                                  std::vector<Font*>* fonts) {
+  for (auto* layer : roots) {
+    if (layer == nullptr || !seenLayers->insert(layer).second) {
       continue;
     }
-    if (node->nodeType() == NodeType::Font) {
-      fonts->push_back(static_cast<Font*>(node.get()));
-      continue;
-    }
-    if (node->nodeType() == NodeType::Layer) {
-      auto* layer = static_cast<Layer*>(node.get());
-      if (layer->externalDoc != nullptr) {
-        CollectDocumentFonts(layer->externalDoc.get(), fonts, visited);
+    std::vector<const Text*> texts = {};
+    CollectDeepTexts(layer->contents, &texts);
+    for (const auto* text : texts) {
+      for (const auto* run : text->glyphRuns) {
+        if (run != nullptr && run->font != nullptr) {
+          fonts->push_back(run->font);
+        }
       }
+    }
+    CollectReachableFonts(layer->children, seenLayers, seenDocs, fonts);
+    if (layer->mask != nullptr) {
+      std::vector<Layer*> mask = {layer->mask};
+      CollectReachableFonts(mask, seenLayers, seenDocs, fonts);
+    }
+    if (layer->composition != nullptr) {
+      CollectReachableFonts(layer->composition->layers, seenLayers, seenDocs, fonts);
+    }
+    if (layer->externalDoc != nullptr && seenDocs->insert(layer->externalDoc.get()).second) {
+      CollectReachableFonts(layer->externalDoc->layers, seenLayers, seenDocs, fonts);
     }
   }
 }
@@ -10360,7 +10389,8 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
   if (options.embedFontsAsWoff2 && !convertTextToPath && !nativeText) {
     std::vector<Font*> fonts = {};
     std::unordered_set<const PAGXDocument*> visitedDocs = {};
-    CollectDocumentFonts(&doc, &fonts, &visitedDocs);
+    std::unordered_set<const Layer*> visitedLayers = {};
+    CollectReachableFonts(doc.layers, &visitedLayers, &visitedDocs, &fonts);
     std::unordered_set<const Font*> seenFonts = {};
     for (auto* font : fonts) {
       if (font == nullptr || !seenFonts.insert(font).second) {

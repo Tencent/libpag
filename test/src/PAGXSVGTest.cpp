@@ -11356,6 +11356,32 @@ PAGX_TEST(PAGXSVGTest, SVGExport_GlassStylePreservesBaseContent) {
  * in the legacy keyword path is inconsistent across renderers.
  */
 
+// A Font definition no Text references is not part of the exported scene; the WOFF2 pre-pass
+// must not embed it or charge its bytes to the export quota.
+PAGX_TEST(PAGXSVGTest, SVGExport_EmbedFontsSkipsUnreferencedFonts) {
+  auto doc = MakeVectorGlyphRunDocSVG();
+  auto* unused = doc->makeNode<pagx::Font>();
+  unused->id = "unusedFont";
+  unused->unitsPerEm = 1000;
+  auto* glyph = doc->makeNode<pagx::Glyph>();
+  glyph->path = doc->makeNode<pagx::PathData>();
+  *glyph->path = pagx::PathDataFromSVGString("M 0,0 L 500,0 L 500,-500 L 0,-500 Z");
+  glyph->advance = 500;
+  unused->glyphs.push_back(glyph);
+
+  pagx::SVGExportOptions options = {};
+  options.embedFontsAsWoff2 = true;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  ASSERT_FALSE(svg.empty());
+  size_t count = 0;
+  size_t pos = 0;
+  while ((pos = svg.find("@font-face", pos)) != std::string::npos) {
+    ++count;
+    pos += 10;
+  }
+  EXPECT_EQ(count, 1u) << svg;
+}
+
 PAGX_TEST(PAGXSVGTest, SVGExport_EmbedFontsAsWoff2_DisabledUsesOutlines) {
   auto doc = MakeVectorGlyphRunDocSVG();
 
