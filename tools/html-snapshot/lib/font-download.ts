@@ -43,6 +43,7 @@ import { writeFileAtomic } from './atomic-write';
 import { makeCaptureListener, type CaptureLogger, type CaptureResponseListener } from './capture-listener';
 import { loadFontCodec } from './font-codec';
 import type { EngineName } from './browser-engine';
+import type { CaptureBudget } from './capture-budget';
 
 const fsp = fs.promises;
 
@@ -233,9 +234,11 @@ export function makeFontCaptureListener(
   engine: EngineName,
   cache: Map<string, Buffer>,
   log: CaptureLogger | null,
+  budget?: CaptureBudget,
 ): CaptureResponseListener {
   const capture = makeCaptureListener<Buffer>({
     resourceType: 'font',
+    budget,
     engine,
     cache,
     log,

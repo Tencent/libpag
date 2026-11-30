@@ -57,6 +57,8 @@ import type {
 import { ResourceCache, type CachedResource } from './resource-cache';
 import { CaptureStore } from './resource-policy';
 import { ConversionTask, withConversionTask, type ConversionReadiness } from './conversion-task';
+import type { CaptureBudget } from './capture-budget';
+import { checkDocumentSize, evaluateJson } from './browser-transfer';
 
 // Build a `page.on('response')` listener that captures every successful
 // image response into `cache` as a `url -> { buffer, contentType }` mapping.
@@ -73,9 +75,11 @@ export function makeImageCaptureListener(
   engine: EngineName,
   cache: Map<string, ImageCaptureValue>,
   log: CaptureLogger | null,
+  budget?: CaptureBudget,
 ): CaptureResponseListener {
   return makeCaptureListener<ImageCaptureValue>({
     resourceType: 'image',
+    budget,
     engine,
     cache,
     log,
@@ -424,9 +428,9 @@ async function captureSnapshot(
   // skipped: ..." line, so a real CDN failure was indistinguishable from a
   // healthy run — the snapshot was missing assets but nothing told the
   // operator why.
-  const captureImage = makeImageCaptureListener(engine, imageBytesByUrl, log);
+  const captureImage = makeImageCaptureListener(engine, imageBytesByUrl, log, task.capture);
   const captureFont: CaptureResponseListener | null = downloadFonts || inlineIconFonts
-    ? makeFontCaptureListener(engine, fontBytesByUrl, log)
+    ? makeFontCaptureListener(engine, fontBytesByUrl, log, task.capture)
     : null;
   const onResponse: (resp: BrowserResponse) => void = captureFont
     ? (resp: BrowserResponse) => {
@@ -454,7 +458,10 @@ async function captureSnapshot(
       : null,
     onPageError: log ? (err: Error) => log(`page exception: ${errMessage(err)}`) : null,
     onResponse,
-    beforeNavigate: opts?.beforeNavigate,
+    beforeNavigate: async page => {
+      await opts?.beforeNavigate?.(page);
+      await task.capture.monitor(page, engine, () => imageBytesByUrl.sealed && (!captureFont || fontBytesByUrl.sealed));
+    },
     // Ship both helper bundles to the page exactly once at navigation
     // time. Subsequent `page.evaluate(...)` calls only have to send the
     // entry expression (`TAKE_SNAPSHOT_EXPR` and the icon-font helpers'
@@ -480,6 +487,7 @@ async function captureSnapshot(
 
   try {
     task.checkpoint();
+    await checkDocumentSize(page, task);
     // Keep the original expression intact when serializing browser functions.
     const evaluate = page.evaluate.bind(page);
     page.evaluate = async (...args: any[]) => {
@@ -570,7 +578,7 @@ async function captureSnapshot(
           srcByUrl[url] = entryToDataUri(entry);
         }
       }
-      await page.evaluate(inlineExternalImages, srcByUrl);
+      await evaluateJson(page, inlineExternalImages, srcByUrl, task);
       await syncResources();
     };
     await inlineCapturedImages();
@@ -661,7 +669,7 @@ async function captureSnapshot(
       } catch (err) {
         if (log) log(`generated text capture unavailable; using CSS strings: ${errMessage(err)}`);
       }
-      await page.evaluate(materializeDecorativePseudoElements, contents);
+      await evaluateJson(page, materializeDecorativePseudoElements, contents, task);
     } catch (err) {
       if (log) {
         log(`WARNING: pseudo-element materialisation skipped — decorative ::before/::after boxes will be missing from the snapshot: ${errMessage(err)}`);
@@ -779,7 +787,7 @@ async function captureSnapshot(
     // the names the native typeface loader reads from the actual font files.
     let fonts: SavedFont[] = [];
     if (downloadFonts && fontDir) {
-      const faces = await page.evaluate(collectWebFontFaces) as Record<string, string>[];
+      const faces = await evaluateJson(page, collectWebFontFaces, undefined, task) as Record<string, string>[];
       const sources = faces.flatMap((face) => {
         const urls = [...face.src.matchAll(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*?))\s*\)/gi)];
         return urls.map((match) => ({
@@ -807,12 +815,12 @@ async function captureSnapshot(
       }, aliases);
     }
 
-    await installMeasuredLayout(page, engine, log ?? undefined);
+    await installMeasuredLayout(page, engine, task, log ?? undefined);
 
     // `takeSnapshot` lives on `window.__pagxSnapshot` thanks to
     // `SNAPSHOT_INIT_SCRIPT` registered above; the evaluate call only
     // ships the ~70-byte entry expression now.
-    const snapshot = await page.evaluate(snapshotExpr) as {
+    const snapshot = await evaluateJson(page, snapshotExpr, undefined, task) as {
       html: string; width: number; height: number; warnings?: string[];
       sourceTree?: import('./paint-plan').SceneSource[];
     };

@@ -1,6 +1,7 @@
 // Copyright (C) 2026 Tencent. Licensed under the Apache License, Version 2.0.
 import { setTimeout as delay } from 'node:timers/promises';
 import { trackCliResource } from './cli-lifecycle';
+import { CaptureBudget } from './capture-budget';
 
 export interface ConversionLimits {
   totalMs?: number;
@@ -39,6 +40,7 @@ export interface OwnedResource<T> {
 /** One owner controls the deadline and cleanup, including resources created after cancellation. */
 export class ConversionTask {
   private readonly controller = new AbortController();
+  readonly capture = new CaptureBudget(this.controller.signal, error => this.abort(error));
   private readonly started = performance.now();
   private readonly deadline: number;
   private readonly settleDeadline: number;

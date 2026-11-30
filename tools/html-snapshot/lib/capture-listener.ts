@@ -17,6 +17,7 @@
 
 import { responseBytes, type BrowserResponse, type EngineName } from './browser-engine';
 import { errMessage } from './common';
+import type { CaptureBudget } from './capture-budget';
 
 export type CaptureLogger = (msg: string) => void;
 
@@ -24,6 +25,7 @@ export interface CaptureListenerOptions<TValue> {
   resourceType: string;
   engine: EngineName;
   cache: Map<string, TValue>;
+  budget?: CaptureBudget;
   log?: CaptureLogger | null;
   label?: string;
   project?: (buf: Buffer, resp: BrowserResponse) => TValue;
@@ -43,6 +45,7 @@ export function makeCaptureListener<TValue>({
   resourceType,
   engine,
   cache,
+  budget,
   log = null,
   label,
   project,
@@ -64,6 +67,8 @@ export function makeCaptureListener<TValue>({
       if (!url || url.startsWith('data:')) return;
       if (!resp.ok()) return;
       if (cache.has(url)) return;
+      const read = () => budget ? budget.read(resp, engine, () => Boolean((cache as { sealed?: boolean }).sealed))
+        : responseBytes(resp, engine);
       let buf: Buffer;
       if (timeoutMs > 0) {
         // Clear the timer once the race settles (either branch) so a
@@ -72,7 +77,7 @@ export function makeCaptureListener<TValue>({
         // was guarding.
         let timer: NodeJS.Timeout | undefined;
         buf = await Promise.race([
-          responseBytes(resp, engine),
+          read(),
           new Promise<Buffer>((_resolve, reject) => {
             timer = setTimeout(
               () => reject(new Error(timeoutMessage || `timed out reading ${resolvedLabel} body`)),
@@ -81,7 +86,7 @@ export function makeCaptureListener<TValue>({
           }),
         ]).finally(() => clearTimeout(timer));
       } else {
-        buf = await responseBytes(resp, engine);
+        buf = await read();
       }
       if (skipEmptyBody && (!buf || !buf.length)) return;
       cache.set(url, projectFn(buf, resp));

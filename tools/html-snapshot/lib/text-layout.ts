@@ -7,17 +7,21 @@ import { beginUntransformedLayout, endUntransformedLayout, captureControlPaints,
 import type { ControlText } from './control-capture';
 import { SnapshotRestorationError } from './errors';
 import { errMessage } from './common';
+import { evaluateJson } from './browser-transfer';
+import type { ConversionTask } from './conversion-task';
 
-export async function installMeasuredLayout(page: Page, engine: EngineName, warn?: (message: string) => void) {
+export async function installMeasuredLayout(page: Page, engine: EngineName, task: ConversionTask, warn?: (message: string) => void) {
   try {
-    await page.evaluate(installControlPaints, await captureControlPaints(page, engine));
+    await evaluateJson(page, installControlPaints, await captureControlPaints(page, engine), task);
   } catch (error) {
+    task.checkpoint();
     if (error instanceof SnapshotRestorationError) throw error;
     warn?.(`native control paint capture unavailable: ${errMessage(error)}`);
   }
   try {
-    await page.evaluate(installTextLayout, await captureTextLayout(page, engine));
+    await evaluateJson(page, installTextLayout, await captureTextLayout(page, engine), task);
   } catch (error) {
+    task.checkpoint();
     if (error instanceof SnapshotRestorationError) throw error;
     warn?.(`text layout capture unavailable; using DOM ranges: ${errMessage(error)}`);
   }

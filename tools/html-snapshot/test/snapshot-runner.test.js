@@ -8,6 +8,11 @@ const { TAKE_SNAPSHOT_EXPR, MEASURE_CANVAS_EXPR } = require('../dist/lib/browser
 const { openAndSettlePage } = require('../dist/lib/page-loader');
 const { runSnapshot } = require('../dist/lib/snapshot-runner');
 
+function handle(value) {
+  return { evaluate: async (fn, arg) => fn(value, arg),
+    evaluateHandle: async fn => handle(fn(value)), dispose: async () => {} };
+}
+
 describe('runSnapshot — reduced motion', () => {
   beforeEach(() => {
     jest.clearAllMocks();
@@ -24,6 +29,7 @@ describe('runSnapshot — reduced motion', () => {
       close: jest.fn().mockResolvedValue(undefined),
     };
     openAndSettlePage.mockResolvedValue(page);
+    page.evaluateHandle = async (...args) => handle(await page.evaluate(...args));
 
     const result = await runSnapshot(
       { browser: {}, engine: 'puppeteer' },
@@ -51,6 +57,7 @@ describe('runSnapshot — reduced motion', () => {
       close: jest.fn().mockResolvedValue(undefined),
     };
     openAndSettlePage.mockResolvedValue(page);
+    page.evaluateHandle = async (...args) => handle(await page.evaluate(...args));
 
     await runSnapshot(
       { browser: {}, engine: 'puppeteer' },

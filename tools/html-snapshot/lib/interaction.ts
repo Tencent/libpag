@@ -396,7 +396,7 @@ async function captureScenario(
     throw new Error(`Unknown checkpoint '${options.checkpoint}'`);
   }
   const { browser, engine } = engineHandle;
-  const resourceCapture = new StateResources(engine, options.log);
+  const resourceCapture = new StateResources(engine, options.log, options.task!.capture);
   if (engine !== 'playwright' && scenario.steps.some(s => s.target?.role)) {
     throw new Error('Role locators require --browser-engine playwright');
   }
@@ -407,8 +407,7 @@ async function captureScenario(
   let closeMirror: (() => Promise<void>) | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let cancelled = false;
-  const deadline = Date.now() + scenario.timeoutMs;
-  const remaining = (step?: Step) => Math.max(1, Math.min(step?.timeoutMs ?? scenario.stepTimeoutMs, deadline - Date.now(), task.remaining()));
+  const deadline = performance.now() + scenario.timeoutMs;
   const work = async () => {
     const page = await openAndSettlePage({ engine, browser: context }, url, {
       task,
@@ -416,20 +415,28 @@ async function captureScenario(
       waitMs: 0, reducedMotion: false, autoScroll: false,
       cookies: options.cookies, headers: options.headers,
       onResponse: resourceCapture.onResponse,
+      beforeNavigate: page => resourceCapture.monitor(page),
     });
     const results: Checkpoint[] = [];
     for (let index = 0; index < scenario.steps.length; index++) {
       task.checkpoint('scenario');
-      if (cancelled || Date.now() >= deadline) throw new Error('Scenario timed out');
+      if (cancelled || performance.now() >= deadline) throw new Error('Scenario timed out');
       const step = scenario.steps[index];
+      const stepDeadline = Math.min(deadline, performance.now() + (step.timeoutMs ?? scenario.stepTimeoutMs));
+      const remaining = () => {
+        const ms = stepDeadline - performance.now();
+        if (cancelled || ms <= 0) throw new Error('Step timed out');
+        return Math.min(Math.ceil(ms), task.remaining());
+      };
       let stepTimer: ReturnType<typeof setTimeout> | undefined;
       options.log?.(`step ${index + 1}/${scenario.steps.length}: ${step.type}${step.name ? ` ${step.name}` : ''}`);
       try {
         const stepWork = (async (): Promise<boolean> => {
           if (step.type === 'capture') {
             if (options.checkpoint && step.name !== options.checkpoint) return false;
-            const readinessWarnings = await waitForCaptureReady(page, remaining(step), scenario.stableMs, step.extent);
-            const resources = await resourceCapture.snapshot(remaining(step));
+            const epoch = resourceCapture.epoch;
+            const readinessWarnings = await waitForCaptureReady(page, remaining(), scenario.stableMs, step.extent);
+            const resources = await resourceCapture.snapshot(remaining());
             task.checkpoint();
             if (cancelled) throw new Error('Scenario timed out');
             if (!mirror) {
@@ -441,7 +448,7 @@ async function captureScenario(
               throw new Error('Scenario timed out');
             }
             const result: Checkpoint = { ...await captureCurrentPage(page, {
-              task, mirror, engine, extent: step.extent, timeoutMs: remaining(step),
+              task, mirror, engine, extent: step.extent, timeoutMs: remaining(),
               inlineIconFonts: options.inlineIconFonts,
               resources,
             }), name: step.name! };
@@ -462,9 +469,9 @@ async function captureScenario(
                 result.html = result.html.split(urls[index]).join(escaped);
               }
             }
-            result.warnings = Array.from(new Set([...readinessWarnings, ...result.warnings]));
-            task.checkpoint();
-            if (cancelled) throw new Error('Scenario timed out');
+            result.warnings = Array.from(new Set([...resourceCapture.warnings, ...readinessWarnings, ...result.warnings]));
+            remaining();
+            if (resourceCapture.epoch !== epoch || page.url() !== result.url) throw new Error('Document changed during capture');
             results.push(result);
             if (options.onCheckpoint) await options.onCheckpoint(result);
             if (options.checkpoint) return true;
@@ -472,21 +479,22 @@ async function captureScenario(
             // The URL waiter starts before the input; no implicit click retry on
             // navigation/readiness timeout. Each input is sent at most once here.
             const waitUrl = step.url && step.type !== 'waitFor'
-              ? waitCondition(page, engine, { type: 'waitFor', url: new URL(step.url, page.url()).href }, remaining(step)) : null;
+              ? waitCondition(page, engine, { type: 'waitFor', url: new URL(step.url, page.url()).href }, remaining()) : null;
             if (waitUrl) {
-              const done = await Promise.allSettled([waitUrl, perform(page, engine, step, remaining(step))]);
+              const done = await Promise.allSettled([waitUrl, perform(page, engine, step, remaining())]);
               for (const item of done) if (item.status === 'rejected') throw item.reason;
-            } else await perform(page, engine, step, remaining(step));
+            } else await perform(page, engine, step, remaining());
           }
           return false;
         })();
         const stop = await Promise.race([stepWork, new Promise<never>((_, reject) => {
-          const timeout = remaining(step);
+          const timeout = remaining();
           stepTimer = setTimeout(() => {
             cancelled = true;
             reject(new Error(`Step timed out after ${timeout} ms`));
           }, timeout);
         })]);
+        remaining();
         if (stop) break;
       } catch (err) {
         throw new Error(`Scenario step ${index + 1} (${step.type}${step.name ? ` ${step.name}` : ''}): ${(err as Error).message}`);
@@ -501,6 +509,7 @@ async function captureScenario(
     })]);
   } finally {
     cancelled = true;
+    resourceCapture.close();
     if (timer) clearTimeout(timer);
     await ownedContext.close();
     if (mirror) await closeMirror!();

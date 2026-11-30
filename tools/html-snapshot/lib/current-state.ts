@@ -13,6 +13,7 @@ import type { StateResource } from './state-resources';
 import type { SavedFont } from './font-download';
 import type { SceneSource } from './paint-plan';
 import { installMeasuredLayout } from './text-layout';
+import { checkDocumentSize, evaluateJson } from './browser-transfer';
 
 export interface CaptureOptions {
   task?: ConversionTask;
@@ -323,6 +324,7 @@ async function renderPage(
 ): Promise<CurrentStateResult> {
   if (captured.version !== 1) throw new Error('Unsupported captured-page version');
   const warnings = [...captured.unsupported];
+  const task = options.task!;
   const owned = await options.task!.own(() => newPage(mirror, { viewport: captured.viewport }), closePage);
   const page = owned.value;
   try {
@@ -345,15 +347,22 @@ async function renderPage(
     }
     // Older version-1 collectors may have retained embedded documents. Keep the
     // renderer inert even when accepting those payloads with capture warnings.
-    const html = await page.evaluate((source: string) => {
+    await evaluateJson(page, (source: string) => {
       const doc = new DOMParser().parseFromString(source, 'text/html');
       const policy = doc.createElement('meta');
       policy.httpEquiv = 'Content-Security-Policy';
       policy.content = "script-src 'none'; frame-src 'none'; object-src 'none'";
       doc.head.prepend(policy);
-      return (doc.doctype ? new XMLSerializer().serializeToString(doc.doctype) : '') + doc.documentElement.outerHTML;
-    }, captured.html);
-    await page.setContent(html, { waitUntil: 'load', timeout: options.timeoutMs ?? 15000 });
+      const html = (doc.doctype ? new XMLSerializer().serializeToString(doc.doctype) : '') + doc.documentElement.outerHTML;
+      document.open();
+      document.write(html);
+      document.close();
+    }, captured.html, task);
+    const timeout = task.remaining(options.timeoutMs ?? 15000);
+    const loaded = mirror.engine === 'playwright'
+      ? await page.waitForFunction('document.readyState === "complete"', undefined, { timeout })
+      : await page.waitForFunction('document.readyState === "complete"', { timeout });
+    await loaded.dispose();
     await page.evaluate(SNAPSHOT_INIT_SCRIPT);
     await page.evaluate(ICON_FONT_INIT_SCRIPT);
     const fontWarnings: string[] = await page.evaluate(async (timeoutMs: number) => {
@@ -367,7 +376,7 @@ async function renderPage(
         .map(face => `font ${face.family}: failed to load; using font fallback`);
     }, options.timeoutMs ?? 15000);
     for (const warning of fontWarnings) warnings.push(warning);
-    const differences = await page.evaluate((state: Pick<CapturedPage, 'boxes' | 'scroll'>) => {
+    const differences = await evaluateJson(page, (state: Pick<CapturedPage, 'boxes' | 'scroll'>) => {
       const nodes = new Map<string, Element>();
       for (const node of document.querySelectorAll('[data-pagx-capture-id]')) {
         const id = node.getAttribute('data-pagx-capture-id')!;
@@ -388,7 +397,7 @@ async function renderPage(
         }
       }
       return errors;
-    }, { boxes: captured.boxes, scroll: captured.scroll });
+    }, { boxes: captured.boxes, scroll: captured.scroll }, task);
     for (const difference of differences) warnings.push(difference);
     // Do not pass blocked URLs from older payloads on to the native importer.
     const resourceWarnings: string[] = await page.evaluate(() => {
@@ -457,14 +466,14 @@ async function renderPage(
     await page.evaluate(inlineCanvases);
     if (options.inlineIconFonts !== false) await inlineIconFontsOnPage(page, { task: options.task });
     await page.evaluate(materializeDecorativePseudoElements);
-    await installMeasuredLayout(page, mirror.engine, warning => warnings.push(warning));
-    const snapshot = await page.evaluate((extent: string) => {
+    await installMeasuredLayout(page, mirror.engine, task, warning => warnings.push(warning));
+    const snapshot = await evaluateJson(page, (extent: string) => {
       const api = (window as unknown as { __pagxSnapshot: { takeSnapshot: (opts: object) =>
         Pick<CurrentStateResult, 'html' | 'width' | 'height' | 'warnings' | 'sourceTree'> } }).__pagxSnapshot;
       return api.takeSnapshot({ mode: 'current-state', extent });
-    }, options.extent || 'viewport');
+    }, options.extent || 'viewport', task);
     snapshot.html = snapshot.html.replace(/ data-pagx-capture-id="\d+"/g, '');
-    warnings.push(...snapshot.warnings);
+    for (const warning of snapshot.warnings) warnings.push(warning);
     for (const url of missing) warnings.push(`Uncaptured resource omitted: ${url}`);
     if (captured.webFonts?.length) warnings.push(
       'Web fonts require native font fallbacks; use pagx import --html-embed-fonts for a portable PAGX file.');
@@ -490,7 +499,8 @@ async function capturePage(
     if (entry.type === 'stylesheet') resources.stylesheets![url] = entry.buffer.toString('utf8');
     else resources.urls![url] = `data:${entry.contentType};base64,${entry.buffer.toString('base64')}`;
   }
-  const captured = await page.evaluate(collectCurrentState, resources) as CapturedPage;
+  await checkDocumentSize(page, options.task!);
+  const captured = await evaluateJson(page, collectCurrentState, resources, options.task!);
   options.task!.checkpoint();
   const owned = options.mirror ? undefined : await options.task!.own(
     () => launchBrowser({ engine: options.engine }), handle => handle.browser.close());

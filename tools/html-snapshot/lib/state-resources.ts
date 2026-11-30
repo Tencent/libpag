@@ -1,7 +1,8 @@
 // Copyright (C) 2026 Tencent. All rights reserved.
 // Licensed under the Apache License, Version 2.0.
 
-import { responseBytes, type BrowserResponse, type EngineName } from './browser-engine';
+import type { BrowserResponse, EngineName, Page } from './browser-engine';
+import { CaptureBudget } from './capture-budget';
 
 export interface StateResource {
   buffer: Buffer;
@@ -17,10 +18,42 @@ export class StateResources {
   private entries = new Map<string, StateResource>();
   private versions = new Map<string, number>();
   private pending = new Set<Promise<void>>();
-  constructor(private engine: EngineName, private log?: (message: string) => void) {}
+  private documents = new WeakMap<object, number>();
+  private issues = new Set<string>();
+  private closed = false;
+  epoch = 0;
+  constructor(private engine: EngineName, private log?: (message: string) => void, private budget = new CaptureBudget()) {}
+
+  get warnings(): string[] { return [...this.issues]; }
+
+  private warn(message: string, rawUrl: string): void {
+    let location = '';
+    try { const url = new URL(rawUrl); location = (url.origin + url.pathname).slice(0, 512); } catch { /* optional context */ }
+    if (this.issues.size < 100) this.issues.add(`${message} ${location}`.trim());
+    else this.issues.add('Additional resource warnings omitted');
+  }
+
+  async monitor(page: Page): Promise<void> {
+    page.on('request', (request: object) => this.documents.set(request, this.epoch));
+    page.on('requestfailed', (request: any) => {
+      if (!this.closed && this.documents.get(request) === this.epoch && ['image', 'font', 'stylesheet', 'script'].includes(request.resourceType())) {
+        this.warn(`Resource request failed (${request.resourceType()})`, request.url());
+      }
+    });
+    await this.budget.monitor(page, this.engine, () => this.closed, () => {
+      this.epoch++;
+      this.entries.clear();
+      this.versions.clear();
+      this.issues.clear();
+    });
+  }
+
+  close(): void { this.closed = true; }
 
   onResponse = (response: BrowserResponse): void => {
     const request = response.request();
+    const epoch = this.documents.get(request) ?? this.epoch;
+    if (this.closed || epoch !== this.epoch) return;
     const type = request.resourceType();
     if (!['image', 'font', 'stylesheet'].includes(type)) return;
     const url = request.url();
@@ -29,16 +62,23 @@ export class StateResources {
     this.versions.set(url, version);
     // Invalidate first: a failed new response must not reuse the previous state.
     this.entries.delete(url);
-    if (!response.ok()) return;
+    if (!response.ok()) {
+      this.warn(`Resource HTTP ${response.status?.() ?? 'error'} (${type})`, url);
+      return;
+    }
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const read = Promise.race([responseBytes(response, this.engine), new Promise<never>((_, reject) => {
+    const obsolete = () => this.closed || this.epoch !== epoch || this.versions.get(url) !== version;
+    const read = Promise.race([this.budget.read(response, this.engine, obsolete), new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(new Error('response body timed out')), 10000);
     })]).then(buffer => {
-      if (buffer.length && this.versions.get(url) === version) this.entries.set(url, {
+      if (buffer.length && !obsolete()) this.entries.set(url, {
         buffer, type, contentType: response.headers()['content-type'] ||
           (type === 'stylesheet' ? 'text/css' : type === 'font' ? 'font/woff2' : 'application/octet-stream'),
       });
-    }).catch(err => { this.log?.(`Resource capture failed (${type}): ${(err as Error).message}`); })
+    }).catch(err => {
+      if (!obsolete()) this.warn(`Resource capture failed (${type})`, url);
+      this.log?.(`Resource capture failed (${type}): ${(err as Error).message}`);
+    })
       .finally(() => { clearTimeout(timer); this.pending.delete(read); });
     this.pending.add(read);
   };
@@ -51,6 +91,7 @@ export class StateResources {
       })(), new Promise<never>((_, reject) => {
         timer = setTimeout(() => reject(new Error('Checkpoint resources timed out')), timeoutMs);
       })]);
+      this.budget.check();
       return new Map(this.entries);
     } finally { clearTimeout(timer); }
   }

@@ -83,6 +83,7 @@ require('./ensure-built').ensureBuilt();
 
 const { launchBrowser, resolveEngine, SUPPORTED_ENGINES } = require('./dist/lib/browser-engine');
 const { ConversionTask, ConversionTimeoutError } = require('./dist/lib/conversion-task');
+const { CaptureLimitError } = require('./dist/lib/capture-budget');
 const { handleArchiveHttp } = require('./dist/lib/archive-http');
 const { ZipSourceError } = require('./dist/lib/zip-source');
 const { runSnapshot } = require('./dist/lib/snapshot-runner');
@@ -636,7 +637,7 @@ async function runRoute(req, res, ctx, sourceFactory) {
     source.startedAt = startedAt;
     await handleSnapshot(req, res, ctx, source);
   } catch (err) {
-    const status = err instanceof HttpError || err instanceof ConversionTimeoutError ? err.status : 500;
+    const status = err instanceof HttpError || err instanceof ConversionTimeoutError || err instanceof CaptureLimitError ? err.status : 500;
     const message = errMessage(err);
     log(`${req.method} ${(req.url || '').split('?')[0]} ${status} ${message}`);
     if (!res.headersSent) {
@@ -719,7 +720,7 @@ function handlePostArchive(req, res, ctx) {
   handleArchiveHttp(req, res, { pagxBin: ctx.opts.pagxBin, browserEngine: ctx.opts.browserEngine,
     scriptDir: __dirname, maxBodyBytes: ctx.opts.maxBodyBytes, readBody, log, signal: controller.signal })
     .catch(error => {
-      const status = error instanceof HttpError || error instanceof ConversionTimeoutError || error instanceof ZipSourceError
+      const status = error instanceof HttpError || error instanceof ConversionTimeoutError || error instanceof CaptureLimitError || error instanceof ZipSourceError
         ? error.status : 500;
       log(`POST /snapshot-archive ${status} ${errMessage(error)}`);
       if (!res.headersSent && !res.destroyed) jsonError(res, status, errMessage(error));
