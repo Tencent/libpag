@@ -391,8 +391,12 @@ void CollectKeyframeTimesAndEasing(const std::vector<Keyframe<T>>& keys, std::se
         seg.p2 = inPt;
         if (outPt.x < 0.0f || outPt.x > 1.0f || inPt.x < 0.0f || inPt.x > 1.0f) {
           // CSS requires both x handles inside [0, 1] and rejects the whole `animation` declaration
-          // otherwise, while the runtime accepts the curve. Sample the segment instead of clamping,
-          // which would change its shape.
+          // otherwise, while the runtime accepts the curve.
+          //
+          // Sampling here is a stop gap and must not be extended: it inflates a two-key channel into
+          // dozens of stops, which loses the authored keyframes. The replacement has to keep the keys
+          // (see the review's non-baking decision); until then this stays the only thing that keeps
+          // such a document animating at all.
           mixedOut.insert(k.time);
         }
       }
