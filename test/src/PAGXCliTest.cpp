@@ -2394,30 +2394,26 @@ CLI_TEST(PAGXCliTest, Export_MultipleInputsRejectedForSvg) {
   EXPECT_FALSE(std::filesystem::exists(outputPath));
 }
 
-// HTML-only flags are prefixed like the SVG and PPT ones; the legacy spelling stays accepted so
-// existing scripts keep working.
+// HTML-only flags are prefixed like the SVG and PPT ones, and the unprefixed spelling is not an
+// alias: there is no compatibility layer to keep in step with.
 CLI_TEST(PAGXCliTest, Export_HtmlNoAnimationsFlagIsPrefixed) {
   auto inputPath = CopyResourceToTemp(
       "resources/pagx_to_html/animations/fill/04_alpha_on_text.pagx", "CliHtmlNoAnim.pagx");
   auto prefixedOutput = TempDir() + "/CliHtmlNoAnim_prefixed.html";
-  auto legacyOutput = TempDir() + "/CliHtmlNoAnim_legacy.html";
   auto withAnimations = TempDir() + "/CliHtmlNoAnim_on.html";
 
   EXPECT_EQ(CallRun(pagx::cli::RunExport, {"export", "--html-no-animations", "--input", inputPath,
                                            "--output", prefixedOutput}),
             0);
-  EXPECT_EQ(CallRun(pagx::cli::RunExport,
-                    {"export", "--no-animations", "--input", inputPath, "--output", legacyOutput}),
-            0);
   EXPECT_EQ(
       CallRun(pagx::cli::RunExport, {"export", "--input", inputPath, "--output", withAnimations}),
       0);
 
-  auto prefixed = ReadFile(prefixedOutput);
-  auto legacy = ReadFile(legacyOutput);
-  EXPECT_EQ(prefixed.find("@keyframes"), std::string::npos);
-  EXPECT_EQ(prefixed, legacy);
+  EXPECT_EQ(ReadFile(prefixedOutput).find("@keyframes"), std::string::npos);
   EXPECT_NE(ReadFile(withAnimations).find("@keyframes"), std::string::npos);
+  EXPECT_NE(CallRun(pagx::cli::RunExport, {"export", "--no-animations", "--input", inputPath,
+                                           "--output", prefixedOutput}),
+            0);
 }
 
 // A format-scoped flag used with another format used to be dropped without a word, so the export
@@ -2431,8 +2427,8 @@ CLI_TEST(PAGXCliTest, Export_RejectsFormatScopedFlagOnOtherFormat) {
   std::filesystem::remove(svgOutput);
   std::filesystem::remove(htmlOutput);
 
-  EXPECT_NE(CallRun(pagx::cli::RunExport,
-                    {"export", "--no-animations", "--input", inputPath, "--output", svgOutput}),
+  EXPECT_NE(CallRun(pagx::cli::RunExport, {"export", "--html-no-animations", "--input", inputPath,
+                                           "--output", svgOutput}),
             0);
   EXPECT_FALSE(std::filesystem::exists(svgOutput));
 

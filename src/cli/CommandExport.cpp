@@ -107,7 +107,6 @@ constexpr const char* kSVGUsage = R"(SVG options:
 
 constexpr const char* kHTMLUsage = R"(HTML options:
   --html-no-animations        Omit CSS @keyframes and animation declarations
-                              (--no-animations is accepted as a deprecated alias)
 
 )";
 
@@ -360,7 +359,7 @@ static int ParseOptions(int argc, char* argv[], ExportOptions* options) {
       options->svgIndent = static_cast<int>(value);
       svgFlagUsed = arg;
       MarkNonVideoOption(options, "--svg-indent");
-    } else if (arg == "--html-no-animations" || arg == "--no-animations") {
+    } else if (arg == "--html-no-animations") {
       options->htmlExportAnimations = false;
       htmlFlagUsed = arg;
       MarkNonVideoOption(options, arg.c_str());
