@@ -22,7 +22,9 @@
 #include <cstdint>
 #include "pagx/PAGScene.h"
 #include "pagx/nodes/Animation.h"
+#include "pagx/nodes/Channel.h"
 #include "pagx/runtime/AnimationEvaluator.h"
+#include "renderer/LayerBuilder.h"
 
 namespace pagx {
 
@@ -30,25 +32,6 @@ static int64_t DurationMicros(const Animation* animation) {
   int64_t duration = 0;
   AnimationDurationUs(animation, &duration);
   return duration;
-}
-
-// Evaluates the given animation at the given microsecond time and writes the results into the
-// supplied runtime binding, using the pre-resolved (target node, channels) pairs to avoid a
-// per-frame node lookup. Stateless: depends only on its arguments.
-static void ApplyResolved(
-    const std::vector<std::pair<Node*, std::vector<Channel*>>>& resolvedTargets,
-    Animation* animation, RuntimeBinding* binding, int64_t microseconds, float mix) {
-  if (animation == nullptr || binding == nullptr) {
-    return;
-  }
-  for (const auto& entry : resolvedTargets) {
-    auto* targetNode = entry.first;
-    for (auto* channel : entry.second) {
-      auto value = channel->evaluateAt(microseconds, animation->frameRate);
-      binding->apply(targetNode, channel->name, value, mix);
-    }
-  }
-}
 }
 
 PAGAnimation::PAGAnimation(Animation* anim, RuntimeBinding* binding, PAGXDocument* contextDoc,

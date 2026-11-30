@@ -74,6 +74,12 @@ namespace pag {
 
 namespace {
 
+static std::string ReadFile(const std::string& path) {
+  std::ifstream in(path);
+  return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+
 void SetTestEnv(const char* name, const char* value) {
 #ifdef _WIN32
   _putenv_s(name, value);

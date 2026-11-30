@@ -25,6 +25,8 @@
 
 namespace pagx {
 
+class Channel;
+
 // Independent properties of a node channel, combined as a bitmask. The two axes are orthogonal: a
 // channel may be neither, either, or both (e.g. a shape's size.width is animated in place AND, when
 // edited on the document, must re-run layout before the edit shows up).

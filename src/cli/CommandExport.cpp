@@ -25,7 +25,6 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
-#include <optional>
 #include <string>
 #include <vector>
 #include "cli/CliUtils.h"
@@ -55,10 +54,9 @@ struct ExportOptions {
   std::optional<pagx::SVGTextExportMode> svgTextMode = std::nullopt;
   bool svgNoAnimation = false;
   pagx::SVGAnimationSelection svgAnimationSelection = pagx::SVGAnimationSelection::Default;
-  pagx::SVGAnimationPolicy svgAnimationPolicy = pagx::SVGAnimationPolicy::Strict;
   std::string svgAnimationId = {};
+  pagx::SVGAnimationPolicy svgAnimationPolicy = pagx::SVGAnimationPolicy::Strict;
   bool svgAnimationSelected = false;
-  std::vector<std::string> fontFiles = {};
   bool textToPath = false;
   bool pptBakeUnsupported = true;
   bool pptIgnoreGlyphRuns = false;
@@ -198,6 +196,143 @@ constexpr const char* kExampleUsage = R"(Examples:
 
 static void PrintUsage() {
   std::cout << kCommonUsage << kSVGUsage << kPPTUsage << kMP4Usage << kExampleUsage;
+}
+
+static void MarkVideoOnlyOption(ExportOptions* options, const char* option) {
+  if (options->firstVideoOnlyOption.empty()) {
+    options->firstVideoOnlyOption = option;
+  }
+}
+
+static void MarkNonVideoOption(ExportOptions* options, const char* option) {
+  if (options->firstNonVideoOption.empty()) {
+    options->firstNonVideoOption = option;
+  }
+}
+
+static int ParseVideoOption(int argc, char* argv[], int* index, ExportOptions* options,
+                            bool* matched) {
+  auto& i = *index;
+  std::string arg = argv[i];
+  *matched = true;
+  if (arg == "--fps" && i + 1 < argc) {
+    ++i;
+    if (!ParseVideoFrameRate(argv[i], &options->frameRate)) {
+      std::cerr << "pagx export: error: invalid fps '" << argv[i]
+                << "', must be 1-120 or a ratio such as 30000/1001\n";
+      return 1;
+    }
+    MarkVideoOnlyOption(options, "--fps");
+  } else if (arg == "--duration" && i + 1 < argc) {
+    ++i;
+    if (!ParseFloatOption(argv[i], 0.0f, false, &options->duration)) {
+      std::cerr << "pagx export: error: invalid duration '" << argv[i]
+                << "', must be a positive number of seconds\n";
+      return 1;
+    }
+    MarkVideoOnlyOption(options, "--duration");
+  } else if (arg == "--scale" && i + 1 < argc) {
+    ++i;
+    if (!ParseFloatOption(argv[i], 0.0f, false, &options->scale)) {
+      std::cerr << "pagx export: error: invalid scale '" << argv[i] << "'\n";
+      return 1;
+    }
+    MarkVideoOnlyOption(options, "--scale");
+  } else if (arg == "--background" && i + 1 < argc) {
+    if (!ParseHexColor(argv[++i], &options->bgRed, &options->bgGreen, &options->bgBlue,
+                       &options->bgAlpha)) {
+      std::cerr << "pagx export: error: invalid color format, expected #RRGGBB or #RRGGBBAA\n";
+      return 1;
+    }
+    MarkVideoOnlyOption(options, "--background");
+  } else if (arg == "--crf" && i + 1 < argc) {
+    long value = 0;
+    ++i;
+    if (!ParseIntOption(argv[i], 0, VideoEncoder::MAX_CRF, &value)) {
+      std::cerr << "pagx export: error: invalid crf '" << argv[i] << "', must be 0-51\n";
+      return 1;
+    }
+    options->crf = static_cast<int>(value);
+    MarkVideoOnlyOption(options, "--crf");
+  } else if (arg == "--no-crf") {
+    options->crf = -1;
+    MarkVideoOnlyOption(options, "--no-crf");
+  } else if (arg == "--preset" && i + 1 < argc) {
+    options->preset = argv[++i];
+    MarkVideoOnlyOption(options, "--preset");
+  } else if (arg == "--no-preset") {
+    options->preset.clear();
+    MarkVideoOnlyOption(options, "--no-preset");
+  } else if (arg == "--encoder" && i + 1 < argc) {
+    options->encoder = argv[++i];
+    MarkVideoOnlyOption(options, "--encoder");
+  } else if (arg == "--encoder-args" && i + 1 < argc) {
+    std::vector<std::string> extraArgs = {};
+    std::string parseError = {};
+    if (!SplitArguments(argv[++i], &extraArgs, &parseError)) {
+      std::cerr << "pagx export: error: invalid --encoder-args: " << parseError << "\n";
+      return 1;
+    }
+    options->encoderArgs.insert(options->encoderArgs.end(), extraArgs.begin(), extraArgs.end());
+    MarkVideoOnlyOption(options, "--encoder-args");
+  } else if (arg == "--ffmpeg" && i + 1 < argc) {
+    options->ffmpegPath = argv[++i];
+    MarkVideoOnlyOption(options, "--ffmpeg");
+  } else if (arg == "--dry-run") {
+    options->dryRun = true;
+    MarkVideoOnlyOption(options, "--dry-run");
+  } else {
+    *matched = false;
+  }
+  return 0;
+}
+
+static int ResolveExportOptions(ExportOptions* options) {
+  if (options->svgNoAnimation && options->svgAnimationSelected) {
+    std::cerr << "pagx export: error: --svg-no-animation conflicts with the animation selection\n";
+    return 1;
+  }
+  if (options->textToPath && options->format == "svg") {
+    std::cerr << "pagx export: error: --text-to-path is not applicable to SVG output; use "
+                 "--svg-text-mode instead\n";
+    return 1;
+  }
+  if (options->inputFiles.empty()) {
+    std::cerr << "pagx export: error: missing --input file\n";
+    return 1;
+  }
+  if (options->format.empty() && !options->outputFile.empty()) {
+    options->format = GetFileExtension(options->outputFile);
+  }
+  if (options->format.empty()) {
+    std::cerr << "pagx export: error: cannot infer output format, use --format or specify an "
+                 "output file with a known extension\n";
+    return 1;
+  }
+  if (options->format != "pptx" && options->inputFiles.size() > 1) {
+    std::cerr << "pagx export: error: multiple --input files are only supported for pptx output\n";
+    return 1;
+  }
+  auto* videoFormat = FindVideoFormat(options->format);
+  if (videoFormat == nullptr && !options->firstVideoOnlyOption.empty()) {
+    std::cerr << "pagx export: error: " << options->firstVideoOnlyOption
+              << " is only supported for video formats (mp4)\n";
+    return 1;
+  }
+  if (videoFormat != nullptr && !options->firstNonVideoOption.empty()) {
+    std::cerr << "pagx export: error: " << options->firstNonVideoOption
+              << " is not supported for video formats (mp4)\n";
+    return 1;
+  }
+  if (videoFormat != nullptr && videoFormat->requiresOpaque && options->bgAlpha < 1.0f) {
+    std::cerr << "pagx export: error: " << videoFormat->name
+              << " output cannot carry alpha, --background must be opaque\n";
+    return 1;
+  }
+  if (options->outputFile.empty()) {
+    options->outputFile = ReplaceExtension(options->inputFiles.front(), options->format);
+  }
+  return 0;
 }
 
 static int ParseOptions(int argc, char* argv[], ExportOptions* options) {
@@ -502,12 +637,11 @@ static int ExportToSVG(const ExportOptions& options) {
   if (document == nullptr) {
     return 1;
   }
-  if (!PrepareDocumentForRendering(document.get(), nullptr, "pagx export")) {
-    return 1;
-  }
-
   FontConfig fontConfig = document->fontConfig();
   if (!LoadFontConfig(&fontConfig, options.fontFiles, {}, "pagx export")) {
+    return 1;
+  }
+  if (!PrepareDocumentForRendering(document.get(), &fontConfig, "pagx export")) {
     return 1;
   }
 
@@ -523,17 +657,9 @@ static int ExportToSVG(const ExportOptions& options) {
   svgOptions.animation.animationId = options.svgAnimationId;
   svgOptions.animation.policy = options.svgAnimationPolicy;
 
-  std::vector<std::string> warnings;
-  if (!SVGExporter::ToFile(*document, options.outputFile, svgOptions, &warnings)) {
-    for (const auto& warning : warnings) {
-      std::cerr << "pagx export: warning: " << warning << "\n";
-    }
-    std::cerr << "pagx export: error: failed to write '" << options.outputFile
-              << "' (see warnings above)\n";
+  if (!SVGExporter::ToFile(*document, options.outputFile, svgOptions)) {
+    std::cerr << "pagx export: error: failed to write '" << options.outputFile << "'\n";
     return 1;
-  }
-  for (const auto& warning : warnings) {
-    std::cerr << "pagx export: warning: " << warning << "\n";
   }
 
   std::cout << "pagx export: wrote " << options.outputFile << "\n";
