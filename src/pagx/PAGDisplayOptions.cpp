@@ -17,6 +17,7 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "pagx/PAGDisplayOptions.h"
+#include <cmath>
 #include "pagx/PAGScene.h"
 
 // The fallback values used when getDisplayList() returns nullptr must match the default member
@@ -75,7 +76,7 @@ void PAGDisplayOptions::setZoomScale(float zoomScale) {
   auto displayList = getDisplayList();
   if (displayList != nullptr) {
     auto previous = displayList->zoomScale();
-    displayList->setZoomScale(zoomScale);
+    displayList->setZoomScale(std::isfinite(zoomScale) ? zoomScale : 0.0f);
     if (previous != displayList->zoomScale()) {
       scene->outputViewDirty = true;
     }

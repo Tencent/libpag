@@ -772,22 +772,24 @@ bool PAGScene::draw(const std::shared_ptr<PAGSurface>& surface, bool autoClear) 
 
 bool PAGScene::renderTo(const std::shared_ptr<PAGSurface>& surface, tgfx::Context* context,
                         bool autoClear) {
-  auto tgfxSurface = surface->drawable->getSurface(context);
-  if (tgfxSurface == nullptr) {
-    return false;
-  }
-  if (outputViewStatus == OutputViewStatus::Invalid) {
+  auto outputBounds = getOutputBounds();
+  if (outputViewStatus != OutputViewStatus::None && !outputBounds.has_value()) {
     // The declaration cannot be rendered, so there is nothing left to redraw. Release any prepared
     // wrapper and consume the flag to keep hosts from retrying the same failed draw forever.
     outputTargetState.reset();
     outputViewDirty = false;
     return false;
   }
-  if (outputViewStatus == OutputViewStatus::Valid) {
-    auto zoomScale = displayList->zoomScale();
-    if (zoomScale <= 0.0f) {
-      return false;
-    }
+  auto zoomScale = outputBounds.has_value() ? displayList->zoomScale() : 1.0f;
+  if (!(zoomScale > 0.0f)) {
+    outputViewDirty = false;
+    return false;
+  }
+  auto tgfxSurface = surface->drawable->getSurface(context);
+  if (tgfxSurface == nullptr) {
+    return false;
+  }
+  if (outputBounds.has_value()) {
     auto canvas = tgfxSurface->getCanvas();
     // The surface keeps one Canvas across frames, so the view transform must be scoped to this
     // draw. Otherwise every frame accumulates the translate/scale and the content drifts out of
@@ -800,17 +802,6 @@ bool PAGScene::renderTo(const std::shared_ptr<PAGSurface>& surface, tgfx::Contex
       canvas->drawColor(background);
     }
     const auto& contentOffset = displayList->contentOffset();
-    // Read the window through the same accessor hosts use: outputBounds is public and editable, so
-    // a host that clears it without notifyChange() leaves the cached state Valid while the field
-    // is already empty.
-    auto outputBounds = getOutputBounds();
-    if (!outputBounds.has_value()) {
-      // The window was cleared without a declaration change: consume the pending redraw but also
-      // release the wrapper so a later re-declaration prepares against the current tree.
-      outputTargetState.reset();
-      outputViewDirty = false;
-      return false;
-    }
     const auto& bounds = *outputBounds;
     ApplyOutputViewTransform(canvas, bounds, zoomScale, contentOffset);
     // The output window is the only visible area. A host that keeps sizing its surface from
@@ -837,27 +828,33 @@ bool PAGScene::renderTo(const std::shared_ptr<PAGSurface>& surface, tgfx::Contex
 }
 
 std::optional<Rect> PAGScene::getOutputBounds() const {
-  return getOutputViewInfo().bounds;
+  return getOutputViewStatus() == OutputViewStatus::Valid ? document->outputBounds : std::nullopt;
 }
 
 OutputViewInfo PAGScene::getOutputViewInfo() const {
   OutputViewInfo info = {};
-  info.status = outputViewStatus;
-  if (outputViewStatus == OutputViewStatus::Valid && document != nullptr) {
-    // Read the live field: a host that clears outputBounds without notifyChange() leaves the
-    // cached status Valid, and this accessor must report the same absence renderTo() observes.
+  info.status = getOutputViewStatus();
+  if (info.status == OutputViewStatus::Valid) {
     info.bounds = document->outputBounds;
-  } else if (outputViewStatus == OutputViewStatus::Invalid) {
-    info.error = outputViewError;
+  } else if (info.status == OutputViewStatus::Invalid) {
+    info.error = getOutputViewError();
   }
   return info;
 }
 
 OutputViewStatus PAGScene::getOutputViewStatus() const {
+  if (outputViewStatus == OutputViewStatus::Valid &&
+      (document == nullptr || !document->outputBounds.has_value())) {
+    return OutputViewStatus::Invalid;
+  }
   return outputViewStatus;
 }
 
 std::string PAGScene::getOutputViewError() const {
+  if (outputViewStatus == OutputViewStatus::Valid &&
+      getOutputViewStatus() == OutputViewStatus::Invalid) {
+    return "The 'outputBounds' attribute was cleared without notifying the scene.";
+  }
   return outputViewError;
 }
 

@@ -70,9 +70,8 @@ struct OutputViewInfo {
   OutputViewStatus status = OutputViewStatus::None;
 
   /**
-   * The output view bounds in document-root coordinates when status is Valid, otherwise
-   * std::nullopt. It reflects the document's current bounds, so it is std::nullopt when a host
-   * cleared outputBounds without notifying the scene.
+   * The output view bounds in document-root coordinates. Always present when status is Valid
+   * and std::nullopt otherwise.
    */
   std::optional<Rect> bounds = std::nullopt;
 
@@ -217,7 +216,9 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
    * Returns the state of the document's output view. None means the document renders
    * the whole canvas; Valid means draw() renders only the target layer into getOutputBounds();
    * Invalid means the declaration cannot be honored and draw() fails until the declaration is fixed
-   * or cleared. The state is refreshed when the document notifies the scene of a change.
+   * or cleared. The state is refreshed when the document notifies the scene of a change. A
+   * previously valid view whose outputBounds were cleared directly is reported as Invalid until
+   * the declaration is restored or the scene is notified.
    */
   OutputViewStatus getOutputViewStatus() const;
 
@@ -387,12 +388,13 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
 
   // Tracks document, resource and display changes that require a target-view redraw. The reusable
   // wrapper is kept separately in outputTargetState; repreparing it is not itself a content change.
-  // Consume this flag only after a successful target draw.
+  // Consume this flag after a successful draw or when the view cannot render until its declaration
+  // or zoom changes.
   bool outputViewDirty = true;
 
   // Snapshot captured by the last successful full validation. Compared against each notification
   // to skip repeated resolver scans for render-only leaf edits.
-  std::unique_ptr<OutputViewValidationSnapshot> outputViewValidation = nullptr;
+  std::unique_ptr<OutputViewValidationSnapshot> outputViewValidation;
 
   // Number of full resolver runs and fast-path reuses since construction. Tests read these to
   // assert that a notification took the intended path without relying on machine-dependent timing.
@@ -403,7 +405,7 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
   // released before any tree rebuild, node edit or image refresh. Ordinary targets keep the
   // wrapper across frames; external mask targets restore their hookup after every draw so public
   // aggregate bounds queries keep their original semantics.
-  std::unique_ptr<OutputTargetState> outputTargetState = nullptr;
+  std::unique_ptr<OutputTargetState> outputTargetState;
 
   std::unique_ptr<PAGDisplayOptions> displayOptions = nullptr;
 

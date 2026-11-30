@@ -17,6 +17,7 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include <algorithm>
+#include <limits>
 #include <optional>
 #include "pagx/PAGAnimation.h"
 #include "pagx/PAGScene.h"
@@ -1259,10 +1260,22 @@ PAGX_TEST(PAGXRuntimeTest, TargetViewClearedBoundsWithoutNotifyFailsDraw) {
   ASSERT_TRUE(surface != nullptr);
   ASSERT_TRUE(scene->draw(surface));
 
-  // outputBounds is public: clearing it without notifyChange() leaves the cached state Valid, so
-  // draw() has to reject the frame instead of dereferencing the now-empty optional.
-  doc->outputBounds = std::nullopt;
+  doc->outputBounds.reset();
+  auto info = scene->getOutputViewInfo();
+  EXPECT_EQ(info.status, pagx::OutputViewStatus::Invalid);
+  EXPECT_FALSE(info.bounds.has_value());
+  EXPECT_NE(info.error.find("outputBounds"), std::string::npos);
+  EXPECT_EQ(scene->getOutputViewStatus(), info.status);
+  EXPECT_EQ(scene->getOutputViewError(), info.error);
+  EXPECT_FALSE(scene->getOutputBounds().has_value());
   EXPECT_FALSE(scene->draw(surface));
+
+  doc->clearOutputView();
+  info = scene->getOutputViewInfo();
+  EXPECT_EQ(info.status, pagx::OutputViewStatus::None);
+  EXPECT_FALSE(info.bounds.has_value());
+  EXPECT_TRUE(info.error.empty());
+  EXPECT_TRUE(scene->draw(surface));
 }
 
 /**
@@ -1782,10 +1795,19 @@ PAGX_TEST(PAGXRuntimeTest, OutputViewDisplayChangesInvalidateRenderedContent) {
   options->setZoomScalePrecision(1);
   EXPECT_FALSE(scene->hasContentChanged());
 
-  options->setZoomScale(0);
-  EXPECT_TRUE(scene->hasContentChanged());
-  EXPECT_FALSE(scene->draw(surface));
-  EXPECT_TRUE(scene->hasContentChanged());
+  for (auto zoom : {0.0f, -1.0f, std::numeric_limits<float>::quiet_NaN(),
+                    std::numeric_limits<float>::infinity()}) {
+    options->setZoomScale(zoom);
+    EXPECT_FLOAT_EQ(options->getZoomScale(), 0.0f);
+    EXPECT_TRUE(scene->hasContentChanged());
+    EXPECT_FALSE(scene->draw(surface));
+    EXPECT_FALSE(scene->hasContentChanged());
+
+    options->setZoomScale(1.0f);
+    EXPECT_TRUE(scene->hasContentChanged());
+    EXPECT_TRUE(scene->draw(surface));
+    EXPECT_FALSE(scene->hasContentChanged());
+  }
 }
 
 PAGX_TEST(PAGXRuntimeTest, OutputViewRecordConsumesContentChanges) {
