@@ -819,6 +819,57 @@ bool SVGExportSession::selectDrivers(SVGFrameSnapshot* frame) {
     return report("animation-selection-failed", "root", document,
                   "The requested root animation selection is missing or host-driven.");
   }
+  {
+    // Root-document layers carry their own timelines too. The runtime evaluates an animation
+    // through the timeline attached to its layer, so the plan must inherit that timeline's
+    // evaluation offset and playing state instead of assuming the authored start.
+    std::unordered_map<std::string, const AnimationTimeline*> layerTimelines = {};
+    std::vector<const Layer*> pending = {};
+    std::unordered_set<const Layer*> visited = {};
+    for (auto* layer : document->layers) {
+      pending.push_back(layer);
+    }
+    while (!pending.empty()) {
+      auto* layer = pending.back();
+      pending.pop_back();
+      if (layer == nullptr || !visited.insert(layer).second) {
+        continue;
+      }
+      for (auto* child : layer->children) {
+        pending.push_back(child);
+      }
+      if (layer->composition != nullptr) {
+        for (auto* compLayer : layer->composition->layers) {
+          pending.push_back(compLayer);
+        }
+      }
+      for (const auto& timeline : layer->timelines) {
+        if (timeline == nullptr || timeline->timelineType() != TimelineType::Animation) {
+          continue;
+        }
+        const auto* animationTimeline = static_cast<const AnimationTimeline*>(timeline.get());
+        layerTimelines.emplace(animationTimeline->animationId, animationTimeline);
+      }
+    }
+    for (auto& driver : root->drivers) {
+      if (driver.animation == nullptr) {
+        continue;
+      }
+      auto found = layerTimelines.find(driver.animation->id);
+      if (found == layerTimelines.end()) {
+        continue;
+      }
+      int64_t offsetUs = 0;
+      if (!FramesToUsChecked(found->second->evaluationOffset, driver.animation->frameRate,
+                            &offsetUs)) {
+        return report("animation-time-invalid", "root", driver.animation,
+                      "An actual root layer timeline offset is outside safe bounds.");
+      }
+      driver.timeline = found->second;
+      driver.offsetUs = offsetUs;
+      driver.playing = found->second->playing;
+    }
+  }
   for (size_t index = 1; index < frame->instances.size(); index++) {
     auto* instance = frame->instances[index].get();
     std::unordered_set<std::string> pausedIds = {};

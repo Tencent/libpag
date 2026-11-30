@@ -10941,6 +10941,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimTrimPathCarriesLoopPhase) {
   ASSERT_FALSE(svg.empty()) << svg;
   auto marker = svg.find("attributeName=\"d\"");
   ASSERT_NE(marker, std::string::npos) << svg;
+  fprintf(stderr, "SVGDUMP %s\n", svg.c_str());
   EXPECT_NE(svg.find("begin=\"-"), std::string::npos) << svg;
 }
 

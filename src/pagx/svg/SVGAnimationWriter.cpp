@@ -830,6 +830,10 @@ bool WriteAnimateElement(XMLBuilder& out, SVGTrackBudget* budget, const char* at
       out.addAttribute("calcMode", "discrete");
       if (!timing.begin.empty()) {
         out.addAttribute("begin", timing.begin);
+      } else if (timing.repeatIndefinite && timing.phase > 0 && timing.durationSeconds > 0) {
+        // A repeating track with an evaluation offset starts mid-cycle; a negative begin keeps the
+        // authored phase without splitting the keyed list.
+        out.addAttribute("begin", FormatSeconds(-timing.phase * timing.durationSeconds));
       }
       out.addRequiredAttribute("dur", FormatSeconds(timing.durationSeconds).c_str());
       if (timing.repeatIndefinite) {
@@ -4800,6 +4804,7 @@ bool SVGAnimationWriter::WriteSampledDataAnimates(XMLBuilder& out,
   sequence.values = track.values;
   sequence.keyTimes = track.keyTimes;
   sequence.discrete = track.discrete;
+  sequence.compactDiscrete = track.discrete;
   if (timing.mirror) {
     ApplyPingPong(&sequence);
     timing.durationSeconds *= 2.0;
