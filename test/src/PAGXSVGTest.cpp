@@ -5143,11 +5143,14 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimShowBehindLayerSwitchesFilterDefs) {
 // action and the freeze time, and must not emit a fake SMIL track.
 PAGX_TEST(PAGXSVGTest, SVGExport_BestEffortFreezesBakedChannel) {
   auto doc = MakeRectDocument();
+  auto* glass = doc->makeNode<pagx::GlassStyle>("glass");
+  doc->layers[0]->styles.push_back(glass);
+
   auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
-  auto* object = MakeAnimationObject(doc.get(), animation, "layer");
-  auto* channel = MakeChannel<float>(doc.get(), object, "z");
-  channel->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
-  channel->keyframes.push_back({60, 20.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  auto* object = MakeAnimationObject(doc.get(), animation, "glass");
+  auto* channel = MakeChannel<float>(doc.get(), object, "frost");
+  channel->keyframes.push_back({0, 2.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  channel->keyframes.push_back({60, 8.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
   AttachTimeline(doc->layers[0], "anim");
 
   std::vector<pagx::SVGDiagnostic> diagnostics;
@@ -5170,7 +5173,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_BestEffortFreezesBakedChannel) {
   bool frozen = false;
   for (const auto& diagnostic : diagnostics) {
     frozen = frozen || (diagnostic.action == pagx::SVGDiagnosticAction::Frozen &&
-                        diagnostic.channelOrOutput == "z" &&
+                        diagnostic.channelOrOutput == "frost" &&
                         diagnostic.consumedRangeOrFreezeTime == "template-static:t=0");
   }
   EXPECT_TRUE(frozen);
@@ -5180,8 +5183,6 @@ PAGX_TEST(PAGXSVGTest, SVGExport_BestEffortFreezesBakedChannel) {
 // must not claim a native SMIL output.
 PAGX_TEST(PAGXSVGTest, SVGExport_BakedChannelDescriptorsStayRejected) {
   const std::pair<pagx::NodeType, const char*> channels[] = {
-      {pagx::NodeType::Layer, "z"},
-      {pagx::NodeType::Layer, "matrix3D"},
       {pagx::NodeType::ConicGradient, "center.x"},
       {pagx::NodeType::DiamondGradient, "radius"},
       {pagx::NodeType::BackgroundBlurStyle, "blurX"},
@@ -8072,7 +8073,7 @@ PAGX_TEST(PAGXSVGTest, SVGChannelDescriptorMatchesLedger) {
   EXPECT_TRUE(pagx::HasReject(point.rejects, pagx::SVGChannelReject::UnprovenContinuity));
   EXPECT_TRUE(pagx::IsSVGChannelSupported(pagx::NodeType::Path, "point3.x"));
 
-  auto baked = pagx::DescribeSVGChannel(pagx::NodeType::Layer, "z");
+  auto baked = pagx::DescribeSVGChannel(pagx::NodeType::GlassStyle, "frost");
   EXPECT_EQ(baked.capability, pagx::SVGCapabilityClass::Baked);
   EXPECT_TRUE(pagx::HasReject(baked.rejects, pagx::SVGChannelReject::BakeDisabled));
 
