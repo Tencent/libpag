@@ -5048,6 +5048,20 @@ CLI_TEST(PAGXHtmlTest, SampledRuleKeepsALinearShorthand) {
   EXPECT_EQ(html.find("cubic-bezier"), std::string::npos) << html;
 }
 
+// A 2D matrix channel is the layer's whole transform and its anchor conjugates the affine part, so
+// the frame's translation is not the authored one: a layer anchored at its centre grows in place.
+CLI_TEST(PAGXHtmlTest, AnimationMatrixChannelMathsTheAnchor) {
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadAndConvert(
+      ProjectPath::Absolute("resources/pagx_to_html/animations/layer/04c_matrix_with_anchor.pagx"),
+      options);
+  ASSERT_FALSE(html.empty());
+  // Scale 2 about (40, 40): tx = 120 + 40 - 2 * 40, ty = 60 + 40 - 2 * 40.
+  EXPECT_NE(html.find("matrix(2,0,0,2,80,20)"), std::string::npos) << html;
+  EXPECT_EQ(html.find("matrix(2,0,0,2,120,60)"), std::string::npos) << html;
+}
+
 // CSS rejects a cubic-bezier whose x handle leaves [0, 1] and drops the whole declaration with it,
 // while the runtime plays the curve: such a segment has to be sampled rather than emitted as-is.
 CLI_TEST(PAGXHtmlTest, OutOfRangeBezierIsSampledInsteadOfEmitted) {

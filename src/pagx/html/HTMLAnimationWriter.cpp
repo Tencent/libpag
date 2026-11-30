@@ -2636,6 +2636,15 @@ void EmitTransformCssAtFrame(const DomTargetBundle& bundle, const BundleChannelS
     if (chSet.matrixCh != nullptr) {
       Matrix staticMatrix = hostLayer != nullptr ? hostLayer->matrix : Matrix::Identity();
       auto matrix = EvalMatrixChannel(chSet.matrixCh, t, staticMatrix);
+      // The anchor conjugates the affine part, exactly as the runtime and the static
+      // LayerTransformCSS do: without it the layer orbits its own origin instead of turning in place.
+      // A 2D layer has an identity projection row, so only the translation column comes back.
+      if (hostLayer != nullptr) {
+        const auto anchored = ApplyAnchorToMatrix(LiftMatrixToMatrix3D(matrix, 0.0f),
+                                                  hostLayer->anchor, hostLayer->anchorZ);
+        matrix.tx = anchored.values[12];
+        matrix.ty = anchored.values[13];
+      }
       matrixPart = HasSingularMatrixKey(chSet.matrixCh) ? FormatDecomposedMatrixCss(matrix)
                                                         : FormatMatrixCss(matrix);
     } else if (hostLayer != nullptr) {
@@ -2685,9 +2694,12 @@ void EmitTransformCssAtFrame(const DomTargetBundle& bundle, const BundleChannelS
         // composes the layout slot outside the local pose - so the constraint slot has to come back
         // through the translate (composite/34 sat at the origin without it).
         // Only the slot: an authored x/y already rides in `LayerTransformCSS` below, and adding it
-        // here as well shifted every layer/scale or layer/skew case by its own position.
-        basePosX = std::isnan(layer->left) ? 0.0f : layer->left;
-        basePosY = std::isnan(layer->top) ? 0.0f : layer->top;
+        // here as well shifted every layer/scale or layer/skew case by its own position. The slot is
+        // the resolved layout position, which is what left/top carry for a constrained layer - a
+        // right / bottom / centre box has them unset and would otherwise sit at the origin.
+        auto layoutPos = layer->layoutPosition();
+        basePosX = std::isnan(layoutPos.x) ? 0.0f : layoutPos.x;
+        basePosY = std::isnan(layoutPos.y) ? 0.0f : layoutPos.y;
       }
       baseRot = layer->rotationZ;
       baseSX = layer->scaleX;
