@@ -24,11 +24,10 @@
 #include "pagx/nodes/Animation.h"
 #include "pagx/nodes/AnimationTimeline.h"
 #include "pagx/nodes/Channel.h"
+#include "pagx/svg/SVGAnimationPlan.h"
 #include "pagx/svg/SVGExportBudget.h"
 
 namespace pagx {
-
-struct SVGAnimationBinding;
 
 struct SVGTrackClock {
   Frame duration = 0;
@@ -38,6 +37,7 @@ struct SVGTrackClock {
   int64_t resolvedOffsetUs = 0;
   bool hasResolvedOffset = false;
   bool playing = true;
+  int64_t repeatStartUs = 0;
 
   /** Resolves author frame counts through the same checked microsecond conversion as runtime. */
   bool resolve(int64_t* durationUs, int64_t* offsetUs) const;
@@ -50,6 +50,9 @@ struct SVGTrackClock {
 
   /** Maps an integer document clock through the runtime's shared offset and loop mapper. */
   bool contentFrameAtUs(int64_t elapsedUs, double* frame) const;
+
+  /** Returns the first nonnegative content tick whose source frame is at least the given position. */
+  bool firstUsAtFrame(double frame, int64_t* microseconds) const;
 };
 
 struct SVGTrackBudget {
@@ -82,6 +85,14 @@ struct SVGInterval {
   double high = 0;
 };
 
+struct SVGExpressionBounds {
+  SVGInterval value = {};
+  SVGInterval firstDerivative = {};
+  SVGInterval secondDerivative = {};
+  double roundoff = 0;
+  bool smooth = true;
+};
+
 struct SVGErrorCertificate {
   double startFrame = 0;
   double endFrame = 0;
@@ -105,8 +116,23 @@ struct SVGTrackEvent {
   KeyValue leftValue = 0.0f;
 };
 
+enum class SVGErrorMetric { Scalar, Position, Alpha, Color };
+
+struct SVGCompiledTransformPart {
+  std::string type = {};
+  size_t first = 0;
+  size_t count = 0;
+};
+
+struct SVGTransformConstantError {
+  size_t startOperation = 0;
+  size_t endOperation = 0;
+  double normalizedError = 0;
+};
+
 struct SVGCompiledTrack {
   SVGTrackClock clock = {};
+  SVGErrorMetric metric = SVGErrorMetric::Scalar;
   KeyValue initialValue = 0.0f;
   std::vector<SVGCompiledSegment> segments = {};
   std::vector<SVGErrorCertificate> certificates = {};
@@ -128,6 +154,7 @@ struct SVGNumericTrackEvent {
 
 struct SVGCompiledNumericTrack {
   SVGTrackClock clock = {};
+  SVGErrorMetric metric = SVGErrorMetric::Scalar;
   std::vector<double> initialValue = {};
   std::vector<SVGNumericSegment> segments = {};
   std::vector<SVGErrorCertificate> certificates = {};
@@ -139,9 +166,16 @@ struct SVGCompiledNumericTrack {
 class SVGNumericTrackEvaluator {
  public:
   virtual ~SVGNumericTrackEvaluator() = default;
+  /** Declares the units of the complete output residual and its serialization bound. */
+  virtual SVGErrorMetric errorMetric() const {
+    return SVGErrorMetric::Scalar;
+  }
   virtual bool evaluate(double frame, std::vector<double>* values) const = 0;
   virtual double residualBound(double start, double end, const std::vector<double>& startValue,
                                const std::vector<double>& endValue) const = 0;
+  /** Bounds output quantization in the same units as residualBound, including actual serialization. */
+  virtual double quantizationBound(double start, double end, const std::vector<double>& startValue,
+                                   const std::vector<double>& endValue) const;
 };
 
 enum class SVGExpressionOperator {
@@ -158,7 +192,17 @@ enum class SVGExpressionOperator {
   Max,
   Sin,
   Cos,
-  PositivePower
+  PositivePower,
+  Sqrt,
+  Atan,
+  Atan2,
+  Tan,
+  Asin,
+  Select,
+  Ceil,
+  Floor,
+  IntegerPower,
+  Square
 };
 
 struct SVGExpressionNode {
@@ -166,6 +210,8 @@ struct SVGExpressionNode {
   size_t left = 0;
   size_t right = 0;
   const Channel* channel = nullptr;
+  SVGTrackClock sourceClock = {};
+  bool documentClock = false;
   size_t component = 0;
   double value = 0;
   double minimum = 0;
@@ -175,21 +221,49 @@ struct SVGExpressionNode {
 /** Owns a topologically ordered dependency expression with outward-rounded continuous bounds. */
 class SVGExpressionEvaluator : public SVGNumericTrackEvaluator {
  public:
+  /** Selects units only after all dependency and document-space propagation is present. */
+  void setErrorMetric(SVGErrorMetric value) {
+    metric = value;
+  }
+  SVGErrorMetric errorMetric() const override {
+    return metric;
+  }
   size_t Constant(double value);
   size_t Time();
   size_t Keyframe(const Channel* channel, size_t component = 0);
+  /** Binds a keyframe to its actual source clock; expression time is document microseconds. */
+  size_t Keyframe(const SVGAnimationBinding& binding, size_t component = 0);
+  /** Retains a source clock used by an owned geometry/layout enclosure rather than a scalar root. */
+  void DependOn(const SVGAnimationBinding& binding);
   size_t Unary(SVGExpressionOperator operation, size_t source, double minimum = 0,
                double maximum = 1);
   size_t Binary(SVGExpressionOperator operation, size_t left, size_t right);
+  /** Selects a branch by the sign of a proved condition, retaining unsplit crossing bounds. */
+  size_t Select(size_t condition, size_t nonnegative, size_t negative);
   void Outputs(const std::vector<size_t>& roots);
   std::vector<const Channel*> channels() const;
   bool evaluate(double frame, std::vector<double>* values) const override;
   double residualBound(double start, double end, const std::vector<double>& startValue,
                        const std::vector<double>& endValue) const override;
+  /** Returns one independent whole-interval residual certificate for each output root. */
+  bool residualBounds(double start, double end, const std::vector<double>& startValue,
+                      const std::vector<double>& endValue, std::vector<double>* errors) const;
+  /** Returns continuous outward value and derivative bounds for the selected output roots. */
+  bool bounds(double start, double end, std::vector<SVGExpressionBounds>* result) const;
+  /** Builds a finite prefix and checked common period from actual document-clock dependencies. */
+  bool resolveClock(SVGTrackBudget* budget, SVGTrackClock* clock,
+                    std::vector<double>* boundaries) const;
+  /** Isolates floor and ceil changes with interval proof and exact source integer-microsecond ticks. */
+  bool collectIntegerEvents(const SVGTrackClock& clock, SVGTrackBudget* budget,
+                            std::vector<double>* boundaries) const;
 
  private:
   std::vector<SVGExpressionNode> nodes = {};
   std::vector<size_t> roots = {};
+  SVGErrorMetric metric = SVGErrorMetric::Scalar;
+  std::vector<SVGAnimationBinding> clockDependencies = {};
+
+  bool reachableNodes(std::vector<bool>* reachable) const;
 };
 
 /** Compiles typed author channels into exact gates or continuously certified linear intervals. */
@@ -200,6 +274,15 @@ class SVGTrackCompiler {
   static SVGTrackClock Clock(const SVGAnimationBinding& binding);
 
   static KeyValue Evaluate(const Channel* channel, double frame);
+
+  /** Reports whether source solver uncertainty requires document-clock cells for exact events. */
+  static bool RequiresDocumentClock(const Channel* channel);
+
+  /** Propagates parameter residuals through the emitted SVG operation chain in document pixels. */
+  static double TransformError(const std::vector<SVGCompiledTransformPart>& parts,
+                               const std::vector<SVGExpressionBounds>& bounds,
+                               const std::vector<double>& errors, double extent,
+                               const std::vector<SVGTransformConstantError>& constants = {});
 
   static std::vector<double> MatrixComponents(const Channel* channel, double frame);
 
@@ -219,9 +302,27 @@ class SVGTrackCompiler {
 
   static bool CollectFrames(const Channel* channel, double duration, std::vector<double>* frames);
 
+  /** Collects actual initial and reachable source ticks without activating unplayed author keys. */
+  static bool CollectReachableFrames(const Channel* channel, const SVGTrackClock& clock,
+                                     std::vector<double>* frames);
+
+  /** Crops a native easing interval at a real clock event without changing its parameter curve. */
+  static bool ClipSpline(const std::array<double, 4>& source, double start,
+                         std::array<double, 4>* clipped, double* progress);
+
+  /** Collects exact integer-us folds and typed key boundaries over one finite document window. */
+  static bool CollectClockFrames(const Channel* channel, const SVGTrackClock& sourceClock,
+                                 int64_t endUs, SVGTrackBudget* budget,
+                                 std::vector<double>* frames);
+
+  /** Compiles document-clock expressions with all source folds and their finite repeated tail. */
+  static bool CompileExpression(const SVGExpressionEvaluator& evaluator, SVGTrackBudget* budget,
+                                SVGCompiledNumericTrack* track);
+
   static bool CompileLinear(const SVGNumericTrackEvaluator& evaluator,
                             const std::vector<const Channel*>& channels, const SVGTrackClock& clock,
-                            SVGTrackBudget* budget, SVGCompiledNumericTrack* track);
+                            SVGTrackBudget* budget, SVGCompiledNumericTrack* track,
+                            const std::vector<double>& additionalFrames = {});
 };
 
 }  // namespace pagx

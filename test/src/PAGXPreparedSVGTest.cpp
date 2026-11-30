@@ -862,4 +862,74 @@ PAGX_TEST(PAGXPreparedSVGTest, GeometryGlyphAndBakeBudgetsRejectBeforeOutput) {
   EXPECT_TRUE(bakeOut.release().empty());
 }
 
+PAGX_TEST(PAGXPreparedSVGTest, GlyphRangesBelongToTheActualPainterAndNotItsPaintRoles) {
+  const tgfx::GlyphID glyphs[] = {1, 1};
+  const tgfx::Point positions[] = {{0, 0}, {20, 0}};
+  auto op = PreparedSVGTestData::ShapeDraw();
+  op.shape = nullptr;
+  op.textBlob = tgfx::TextBlob::MakeFrom(glyphs, positions, 2, PreparedSVGTestData::PathFont());
+  ASSERT_NE(op.textBlob, nullptr);
+  int firstPainter = 0;
+  int secondPainter = 0;
+  op.geometryOrdinal = 7;
+  op.painterEndpoint = &firstPainter;
+  auto overlay = op.paintSnapshots.front();
+  overlay.role = tgfx::VectorPaintSnapshot::Role::Overlay;
+  overlay.colorSource.color = {0, 0, 1, 1};
+  op.paintSnapshots.push_back(overlay);
+  op.paints.push_back(op.paints.front());
+  pagx::SVGPreparedGlyphCursors cursors = {};
+  EXPECT_EQ(pagx::SVGPreparedEmitter::TakeGlyphOrdinal(op, &cursors), 0u);
+  op.painterEndpoint = &secondPainter;
+  EXPECT_EQ(pagx::SVGPreparedEmitter::TakeGlyphOrdinal(op, &cursors), 0u);
+  op.painterEndpoint = &firstPainter;
+  EXPECT_EQ(pagx::SVGPreparedEmitter::TakeGlyphOrdinal(op, &cursors), 2u);
+  pagx::XMLBuilder defs;
+  pagx::XMLBuilder output;
+  pagx::SVGPreparedEmitter emitter(&defs, {}, nullptr, nullptr, nullptr, nullptr);
+  EXPECT_NE(emitter.EmitDraw(output, op, 1, pagx::LayerPlacement::Background),
+            pagx::SVGPreparedEmitResult::Failed);
+  const auto xml = output.release();
+  EXPECT_NE(xml.find("data-glyph=\"0\""), std::string::npos);
+  EXPECT_NE(xml.find("data-glyph=\"1\""), std::string::npos);
+  EXPECT_EQ(xml.find("data-glyph=\"2\""), std::string::npos);
+}
+
+PAGX_TEST(PAGXPreparedSVGTest, StableLeafIdentitySurvivesAnAbsentBaseAndChangingGeometryOrdinals) {
+  int source = 0;
+  int painter = 0;
+  int firstSourceEndpoint = 0;
+  int secondSourceEndpoint = 0;
+  int firstPainterEndpoint = 0;
+  int secondPainterEndpoint = 0;
+  pagx::SVGInstanceLayerSnapshot first = {};
+  first.layerPath = "root/layer[0]/composition/layer[1]";
+  first.elementPaths[&firstSourceEndpoint] = "/element[0]";
+  first.elementPaths[&firstPainterEndpoint] = "/element[1]";
+  pagx::SVGInstanceLayerSnapshot second = {};
+  second.layerPath = first.layerPath;
+  second.elementPaths[&secondSourceEndpoint] = "/element[0]";
+  second.elementPaths[&secondPainterEndpoint] = "/element[1]";
+  auto op = PreparedSVGTestData::ShapeDraw();
+  op.sourceTag = &source;
+  op.painterTag = &painter;
+  op.sourceEndpoint = &firstSourceEndpoint;
+  op.painterEndpoint = &firstPainterEndpoint;
+  op.geometryOrdinal = 2;
+  const auto role = tgfx::VectorPaintSnapshot::Role::Overlay;
+  const auto key = pagx::SVGPreparedEmitter::LeafKey(op, 3, role, &first);
+  const auto id = pagx::SVGPreparedDrawIdentity(first, op, 3, role);
+  op.sourceEndpoint = &secondSourceEndpoint;
+  op.painterEndpoint = &secondPainterEndpoint;
+  op.geometryOrdinal = 9;
+  const auto later = pagx::SVGPreparedEmitter::LeafKey(op, 3, role, &second);
+  EXPECT_EQ(key, later);
+  EXPECT_EQ(pagx::SVGPreparedLeafKeyHash{}(key), pagx::SVGPreparedLeafKeyHash{}(later));
+  EXPECT_EQ(id, pagx::SVGPreparedDrawIdentity(second, op, 3, role));
+  EXPECT_FALSE(key == pagx::SVGPreparedEmitter::LeafKey(
+                          op, 3, tgfx::VectorPaintSnapshot::Role::Base, &second));
+  second.elementPaths[&secondPainterEndpoint] = "/element[2]";
+  EXPECT_FALSE(key == pagx::SVGPreparedEmitter::LeafKey(op, 3, role, &second));
+}
+
 }  // namespace pag

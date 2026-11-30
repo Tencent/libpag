@@ -78,14 +78,51 @@ enum class SVGChannelRepresentation : uint8_t {
   SampledData,
 };
 
+/** The real output dependency that consumes a channel, independently of its node declaration. */
+enum class SVGChannelConsumer : uint8_t {
+  None,
+  LayerPose,
+  LayerComposite,
+  GroupPose,
+  Geometry,
+  PreparedText,
+  Painter,
+  ColorSource,
+  Gradient,
+  GradientStop,
+  Filter,
+  ImageDictionary,
+};
+
+/** Operator and representation conditions checked by the actual output compiler. */
+enum class SVGChannelCondition : uint32_t {
+  None = 0,
+  ContinuousProof = 1u << 0,
+  AffineProjection = 1u << 1,
+  PreparedGeometry = 1u << 2,
+  FiniteDictionary = 1u << 3,
+  FullTimeNoOp = 1u << 4,
+  PaintSpace = 1u << 5,
+  OrderedPose = 1u << 6,
+  SerializedReconstruction = 1u << 7,
+};
+
+constexpr SVGChannelCondition operator|(SVGChannelCondition left, SVGChannelCondition right) {
+  return static_cast<SVGChannelCondition>(static_cast<uint32_t>(left) |
+                                          static_cast<uint32_t>(right));
+}
+
+constexpr bool HasCondition(SVGChannelCondition value, SVGChannelCondition flag) {
+  return (static_cast<uint32_t>(value) & static_cast<uint32_t>(flag)) != 0;
+}
+
 /** Static preconditions required before the runtime writer can be used. */
 enum class SVGChannelPrerequisite : uint32_t {
   None = 0,
   HostWriter = 1u << 0,
   LayoutApplied = 1u << 1,
   TextLayout = 1u << 2,
-  StableStaticTransform = 1u << 3,
-  Resource = 1u << 4,
+  Resource = 1u << 3,
 };
 
 /** Machine-checkable rejection conditions attached to a descriptor. */
@@ -96,11 +133,10 @@ enum class SVGChannelReject : uint32_t {
   UnsupportedOutput = 1u << 2,
   InvalidPayload = 1u << 3,
   NonFinite = 1u << 4,
-  DuplicateWrite = 1u << 5,
-  Budget = 1u << 6,
-  UnprovenContinuity = 1u << 7,
-  TopologyChange = 1u << 8,
-  BakeDisabled = 1u << 9,
+  Budget = 1u << 5,
+  UnprovenContinuity = 1u << 6,
+  TopologyChange = 1u << 7,
+  BakeDisabled = 1u << 8,
 };
 
 constexpr SVGChannelPrerequisite operator|(SVGChannelPrerequisite left,
@@ -128,6 +164,9 @@ struct SVGChannelDescriptor {
   SVGChannelStatus status = SVGChannelStatus::NotExpressible;
   SVGCapabilityClass capability = SVGCapabilityClass::Unsupported;
   SVGChannelRepresentation representation = SVGChannelRepresentation::None;
+  SVGChannelConsumer consumer = SVGChannelConsumer::None;
+  SVGChannelCondition conditions = SVGChannelCondition::None;
+  std::vector<SVGChannelRepresentation> representations = {};
   SVGChannelPrerequisite prerequisites = SVGChannelPrerequisite::None;
   SVGChannelReject rejects = SVGChannelReject::None;
   ChannelValueType authorType = ChannelValueType::Float;
@@ -137,6 +176,11 @@ struct SVGChannelDescriptor {
 
 /** Resolves the descriptor for a reflective channel or the table-external Path point family. */
 SVGChannelDescriptor DescribeSVGChannel(NodeType type, const std::string& channel);
+
+/** Checks the actual writer's consumer, representation and typed payload against one descriptor. */
+bool ValidateSVGChannelOutput(const SVGChannelDescriptor& descriptor, SVGChannelConsumer consumer,
+                              SVGChannelRepresentation representation, ChannelValueType payload,
+                              std::string* reason);
 
 /** Returns whether the Plan may bind this channel; both Plan and descriptor share this decision. */
 bool IsSVGChannelSupported(NodeType type, const std::string& channel);

@@ -17,51 +17,81 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "renderer/TextHolder.h"
+#include <algorithm>
+#include <cmath>
+#include <limits>
 #include <variant>
 #include "base/utils/Log.h"
 #include "pagx/LayoutContext.h"
 #include "pagx/runtime/MixUtils.h"
+#include "pagx/utils/TextUtils.h"
 #include "renderer/GlyphRunRenderer.h"
 #include "renderer/LayerBuilder.h"
 
 namespace pagx {
 
+static size_t FindInsertionIndex(const std::vector<std::shared_ptr<tgfx::VectorElement>>& elements,
+                                 const TextInsertionSlot& slot) {
+  for (size_t index = slot.index + 1; index < slot.order->elements.size(); ++index) {
+    auto successor = slot.order->elements[index].lock();
+    if (successor == nullptr) {
+      continue;
+    }
+    auto found = std::find(elements.begin(), elements.end(), successor);
+    if (found != elements.end()) {
+      return static_cast<size_t>(std::distance(elements.begin(), found));
+    }
+  }
+  return elements.size();
+}
+
 bool TextInsertionSlot::insert(const std::shared_ptr<tgfx::Text>& text) const {
-  if (text == nullptr) {
+  if (text == nullptr || order == nullptr || index >= order->elements.size()) {
     return false;
   }
   if (group != nullptr) {
     auto elements = group->elements();
-    elements.insert(
-        elements.begin() + static_cast<std::ptrdiff_t>(std::min(index, elements.size())), text);
+    auto position = FindInsertionIndex(elements, *this);
+    elements.insert(elements.begin() + static_cast<std::ptrdiff_t>(position), text);
     group->setElements(std::move(elements));
-    return true;
-  }
-  if (layer != nullptr) {
+  } else if (layer != nullptr) {
     auto contents = layer->contents();
-    contents.insert(
-        contents.begin() + static_cast<std::ptrdiff_t>(std::min(index, contents.size())), text);
+    auto position = FindInsertionIndex(contents, *this);
+    contents.insert(contents.begin() + static_cast<std::ptrdiff_t>(position), text);
     layer->setContents(std::move(contents));
-    return true;
+  } else {
+    return false;
   }
-  return false;
+  order->elements[index] = text;
+  return true;
 }
 
 void TextHolder::addEntry(Text* node, RuntimeTarget* target, const TextGlyphParams& glyph,
                           const tgfx::Matrix& inverseMatrix, float paddingLeft, float paddingTop,
-                          const TextInsertionSlot& insertion) {
+                          TextLayoutStatus status, const std::vector<tgfx::Point>& anchors,
+                          const char* failureReason) {
   if (node == nullptr || target == nullptr) {
+    return;
+  }
+  size_t anchorBytes = 0;
+  if (!CheckedAllocationSize(anchors.size(), sizeof(tgfx::Point), &anchorBytes) ||
+      anchorBytes > std::numeric_limits<size_t>::max() - 2 * sizeof(TextHolderEntry) ||
+      !storage->grow(anchorBytes + 2 * sizeof(TextHolderEntry))) {
+    fail(node, "text-layout-failed");
     return;
   }
   TextHolderEntry entry = {};
   entry.node = node;
   entry.target = target;
-  entry.glyph = glyph;
+  entry.glyph = CopyGlyphParams(glyph);
+  entry.status = entry.glyph.valid ? status : TextLayoutStatus::Failed;
+  entry.failureReason = entry.glyph.valid ? failureReason : "text-layout-failed";
+  entry.anchors = anchors;
   entry.inverseMatrix = inverseMatrix;
   entry.paddingLeft = paddingLeft;
   entry.paddingTop = paddingTop;
-  entry.insertion = insertion;
   entries.push_back(std::move(entry));
+  updateStatus();
 }
 
 TextHolderEntry* TextHolder::findEntry(Text* node) {
@@ -89,71 +119,68 @@ void TextHolder::setInsertionSlot(Text* node, const TextInsertionSlot& slot) {
   }
 }
 
-void TextHolder::apply(Text* node, const std::string& channel, const KeyValue& value, float mix) {
+// Unchanged hold values do not schedule another reshape, while failed flushes remain observable.
+bool TextHolder::apply(Text* node, const std::string& channel, const KeyValue& value, float mix) {
   auto* entry = findEntry(node);
-  if (entry == nullptr) {
-    return;
+  if (entry == nullptr || !std::isfinite(mix)) {
+    return false;
   }
   auto& glyph = entry->glyph;
-  // Continuous attributes mix from the current value (the role a tgfx object plays for other
-  // channels); discrete attributes ignore mix and overwrite, matching the existing writer
-  // convention (WriteLayerBlendMode / WriteLayerName). Only mark dirty when the value actually
-  // changes: Hold-interpolated animation channels re-apply the same value every advance, so a
-  // blind dirty flag would trigger a full reshape at every draw.
   if (channel == "fontSize") {
     const auto* v = std::get_if<float>(&value);
-    if (v == nullptr) {
-      return;
+    if (v == nullptr || !std::isfinite(*v) || *v < 0) {
+      return false;
     }
     auto mixed = MixFloat(glyph.fontSize, *v, mix);
+    if (!std::isfinite(mixed) || mixed < 0) {
+      return false;
+    }
     if (mixed == glyph.fontSize) {
-      return;
+      return true;
     }
     glyph.fontSize = mixed;
   } else if (channel == "letterSpacing") {
     const auto* v = std::get_if<float>(&value);
-    if (v == nullptr) {
-      return;
+    if (v == nullptr || !std::isfinite(*v)) {
+      return false;
     }
     auto mixed = MixFloat(glyph.letterSpacing, *v, mix);
+    if (!std::isfinite(mixed)) {
+      return false;
+    }
     if (mixed == glyph.letterSpacing) {
-      return;
+      return true;
     }
     glyph.letterSpacing = mixed;
-  } else if (channel == "text") {
+  } else if (channel == "text" || channel == "fontFamily" || channel == "fontStyle") {
     const auto* v = std::get_if<std::string>(&value);
-    if (v == nullptr || *v == glyph.text) {
-      return;
+    if (v == nullptr) {
+      return false;
     }
-    glyph.text = *v;
-  } else if (channel == "fontFamily") {
-    const auto* v = std::get_if<std::string>(&value);
-    if (v == nullptr || *v == glyph.fontFamily) {
-      return;
+    auto* current = channel == "text"         ? &glyph.text
+                    : channel == "fontFamily" ? &glyph.fontFamily
+                                              : &glyph.fontStyle;
+    if (*v == *current) {
+      return true;
     }
-    glyph.fontFamily = *v;
-  } else if (channel == "fontStyle") {
-    const auto* v = std::get_if<std::string>(&value);
-    if (v == nullptr || *v == glyph.fontStyle) {
-      return;
+    if (!SetGlyphParamsString(glyph, channel, *v)) {
+      return false;
     }
-    glyph.fontStyle = *v;
-  } else if (channel == "fauxBold") {
+  } else if (channel == "fauxBold" || channel == "fauxItalic") {
     const auto* v = std::get_if<bool>(&value);
-    if (v == nullptr || *v == glyph.fauxBold) {
-      return;
+    if (v == nullptr) {
+      return false;
     }
-    glyph.fauxBold = *v;
-  } else if (channel == "fauxItalic") {
-    const auto* v = std::get_if<bool>(&value);
-    if (v == nullptr || *v == glyph.fauxItalic) {
-      return;
+    auto* current = channel == "fauxBold" ? &glyph.fauxBold : &glyph.fauxItalic;
+    if (*v == *current) {
+      return true;
     }
-    glyph.fauxItalic = *v;
+    *current = *v;
   } else {
-    return;
+    return false;
   }
   dirty = true;
+  return true;
 }
 
 bool TextHolder::read(Text* node, const std::string& channel, KeyValue* out) const {
@@ -185,81 +212,133 @@ bool TextHolder::read(Text* node, const std::string& channel, KeyValue* out) con
   return true;
 }
 
-void TextHolder::flush(FontConfig* fontConfig) {
+bool TextHolder::fail(Text* node, const char* reason) {
+  lastStatus = TextLayoutStatus::Failed;
+  failureNode = node;
+  failureCode = reason;
+  for (auto& entry : entries) {
+    entry.status = TextLayoutStatus::Failed;
+    entry.failureReason = reason;
+    auto text = entry.target->getObject<tgfx::Text>();
+    if (text != nullptr) {
+      text->clearTextBlob();
+    }
+  }
+  LOGE("TextHolder::flush: %s for Text '%s'.", reason, node != nullptr ? node->id.c_str() : "");
+  return false;
+}
+
+void TextHolder::updateStatus() {
+  lastStatus = TextLayoutStatus::ValidEmpty;
+  failureNode = nullptr;
+  failureCode = nullptr;
+  for (const auto& entry : entries) {
+    if (entry.status == TextLayoutStatus::Failed ||
+        entry.status == TextLayoutStatus::Uninitialized) {
+      lastStatus = TextLayoutStatus::Failed;
+      failureNode = entry.node;
+      failureCode = entry.failureReason;
+      return;
+    }
+    if (entry.status == TextLayoutStatus::Ready) {
+      lastStatus = TextLayoutStatus::Ready;
+    }
+  }
+}
+
+// Prepare all blobs before replacing any of them, so a shared layout never exposes a partial frame.
+bool TextHolder::flush(FontConfig* fontConfig) {
   if (!dirty) {
-    return;
+    return lastStatus != TextLayoutStatus::Failed;
   }
   dirty = false;
+  auto budget = GetAllocationBudget();
+  ScopedAllocationBudget allocationScope(budget);
+  AllocationReservation working(budget, AllocationKind::WorkingBytes);
+  size_t bytes = 0;
+  if (!CheckedAllocationSize(entries.size(), 2 * sizeof(TextElement) + 256, &bytes) ||
+      !working.resize(bytes)) {
+    return fail(entries.empty() ? nullptr : entries.front().node, "text-layout-failed");
+  }
   std::vector<TextElement> elements = {};
   elements.reserve(entries.size());
   for (const auto& entry : entries) {
-    elements.push_back({entry.node, entry.glyph});
+    elements.push_back({entry.node, CopyGlyphParams(entry.glyph)});
   }
   LayoutContext context(fontConfig);
-  // A shaping channel changed, so the readable Text content is authoritative even when the node
-  // still carries authored GlyphRuns from the document. Force the real shaping path instead of the
-  // embedded fast path that would only report the original bounds.
   auto result = TextLayout::Layout(elements, params, &context, false);
+  if (result.status == TextLayoutStatus::Failed) {
+    return fail(result.failedText, "text-layout-failed");
+  }
+  struct PendingUpdate {
+    TextHolderEntry* entry = nullptr;
+    GlyphRunRenderer::BuildResult glyphs = {};
+    std::shared_ptr<tgfx::Text> created = nullptr;
+  };
+  std::vector<PendingUpdate> updates = {};
+  updates.reserve(entries.size());
   for (auto& entry : entries) {
+    auto state = result.getTextStatus(entry.node);
+    if (state == TextLayoutStatus::Uninitialized) {
+      return fail(entry.node, "text-layout-missing");
+    }
     auto runs = result.extractLayoutRuns(entry.node);
-    // Bake the container padding offset into the run positions the same way TextBox::updateLayout
-    // does, so a reshaped TextBox child stays aligned with its box inset.
     ApplyPaddingToRuns(runs, entry.paddingLeft, entry.paddingTop);
-    auto text = entry.target->getObject<tgfx::Text>();
-    if (text == nullptr) {
-      // A Text that shaped to nothing at build time has no element yet. Introduce it once the
-      // reshape produces glyphs, keeping the authored position and draw order.
-      if (runs.empty()) {
-        continue;
-      }
-      auto createdBlob = GlyphRunRenderer::BuildTextBlobFromLayoutRuns(runs, entry.inverseMatrix);
-      if (createdBlob == nullptr) {
-        continue;
-      }
-      auto created = tgfx::Text::Make(createdBlob);
-      if (created == nullptr) {
-        continue;
-      }
-      auto createdPos = entry.node->renderPosition();
-      created->setPosition(tgfx::Point::Make(createdPos.x, createdPos.y));
-      if (!entry.insertion.insert(created)) {
-        continue;
-      }
-      created->setSourceTag(entry.node);
-      entry.target->setObject(created);
-      continue;
+    auto glyphs = GlyphRunRenderer::BuildTextBlobFromLayoutRuns(runs, entry.inverseMatrix);
+    if (glyphs.status == TextLayoutStatus::Failed ||
+        (state == TextLayoutStatus::Ready && glyphs.status != TextLayoutStatus::Ready)) {
+      return fail(entry.node, "text-blob-failed");
     }
-    if (runs.empty()) {
-      // The new content legitimately has no glyphs (empty text or every glyph dropped). Clear the
-      // blob instead of keeping the previous glyphs; the Text object and its position survive.
-      text->clearTextBlob();
-      continue;
-    }
-    auto textBlob = GlyphRunRenderer::BuildTextBlobFromLayoutRuns(runs, entry.inverseMatrix);
-    if (textBlob == nullptr) {
-      LOGE(
-          "TextHolder::flush: shaping produced runs but no blob for Text '%s'; clearing the "
-          "stale glyphs.",
-          entry.node->id.c_str());
-      text->clearTextBlob();
-      continue;
-    }
-    // Reshape in place: replace the existing tgfx::Text's blob rather than building a new object.
-    // The render tree (parent VectorGroup / VectorLayer) and the binding both hold the same Text
-    // object, so an in-place blob swap takes effect on the next draw without any reference sync.
-    // The runtime position set by x / y writers is preserved because the object is not replaced.
-    // Explicit anchors are kept per glyph order and resized to the new glyph count; without
-    // explicit anchors setTextBlob's empty vector keeps the default advance/2 anchors.
-    std::vector<tgfx::Point> anchors = text->anchors();
-    if (!anchors.empty()) {
+    glyphs.anchors = entry.anchors;
+    if (glyphs.textBlob != nullptr && !glyphs.anchors.empty()) {
       size_t glyphCount = 0;
-      for (auto run : *textBlob) {
+      for (const auto& run : *glyphs.textBlob) {
         glyphCount += run.glyphCount;
       }
-      anchors.resize(glyphCount, tgfx::Point::Zero());
+      glyphs.anchors.resize(glyphCount, tgfx::Point::Zero());
     }
-    text->setTextBlob(textBlob, std::move(anchors));
+    PendingUpdate update = {};
+    update.entry = &entry;
+    update.glyphs = std::move(glyphs);
+    if (entry.target->rawObject() == nullptr && update.glyphs.status == TextLayoutStatus::Ready) {
+      update.created = tgfx::Text::Make(update.glyphs.textBlob, update.glyphs.anchors);
+      KeyValue x = {};
+      KeyValue y = {};
+      if (update.created == nullptr || !entry.target->read("x", &x) ||
+          !entry.target->read("y", &y)) {
+        return fail(entry.node, "text-blob-failed");
+      }
+      const auto* positionX = std::get_if<float>(&x);
+      const auto* positionY = std::get_if<float>(&y);
+      if (positionX == nullptr || positionY == nullptr) {
+        return fail(entry.node, "text-position-failed");
+      }
+      update.created->setPosition({*positionX, *positionY});
+      update.created->setSourceTag(entry.node);
+    }
+    updates.push_back(std::move(update));
   }
+  for (auto& update : updates) {
+    auto& entry = *update.entry;
+    if (update.created != nullptr) {
+      if (!entry.insertion.insert(update.created)) {
+        return fail(entry.node, "text-insertion-failed");
+      }
+      entry.target->setObject(update.created);
+    }
+    auto text = entry.target->getObject<tgfx::Text>();
+    if (text != nullptr) {
+      if (update.glyphs.status == TextLayoutStatus::ValidEmpty) {
+        text->clearTextBlob();
+      } else {
+        text->setTextBlob(update.glyphs.textBlob, std::move(update.glyphs.anchors));
+      }
+    }
+    entry.status = update.glyphs.status;
+    entry.failureReason = nullptr;
+  }
+  updateStatus();
+  return lastStatus != TextLayoutStatus::Failed;
 }
 
 bool TextHolder::removeNode(const Node* node) {
@@ -278,6 +357,8 @@ bool TextHolder::removeNode(const Node* node) {
   }
   if (writeIndex < entries.size()) {
     entries.resize(writeIndex);
+    dirty = !entries.empty();
+    updateStatus();
   }
   return entries.empty();
 }

@@ -22,22 +22,35 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include "pagx/utils/AllocationBudget.h"
 
 namespace tgfx {
 class ColorSpace;
 class Context;
 class Data;
 class Image;
+class ImageCodec;
 class Surface;
 }  // namespace tgfx
 
 namespace pagx {
 
 class Image;
+class PAGXDocument;
 
 enum class ResourceState { Ready, ValidEmpty, Missing, Invalid, Failed };
 
 enum class ImageConsumer { ImagePattern, BitmapGlyph, ViewModelDefault };
+
+enum class ResourceSourceKind {
+  Empty,
+  AuthoredData,
+  DataURI,
+  File,
+  RuntimeImage,
+  SnapshotImage,
+  SnapshotSurface
+};
 
 /**
  * Bounds the encoded stream and the decoded RGBA pixel storage before allocation.
@@ -57,11 +70,112 @@ struct ResourceResult {
   std::shared_ptr<tgfx::Data> encodedData = nullptr;
   std::string mimeType = {};
   std::shared_ptr<tgfx::Image> decodedImage = nullptr;
+  std::shared_ptr<tgfx::Image> actualImage = nullptr;
+  std::shared_ptr<tgfx::ImageCodec> decodedCodec = nullptr;
+  ResourceSourceKind sourceKind = ResourceSourceKind::Empty;
+  const Image* sourceImage = nullptr;
+  const void* actualSourceIdentity = nullptr;
+  const PAGXDocument* ownerDocument = nullptr;
+  uint64_t generation = 0;
   int width = 0;
   int height = 0;
   std::shared_ptr<tgfx::ColorSpace> colorSpace = nullptr;
   uint64_t sourceIdentity = 0;
   std::string reason = {};
+};
+
+/** Owns immutable resource and data-URI products for one export and its source consumers. */
+class ImageResourceCache {
+ public:
+  explicit ImageResourceCache(std::shared_ptr<AllocationBudget> budget);
+  ~ImageResourceCache();
+
+  ImageResourceCache(const ImageResourceCache&) = delete;
+  ImageResourceCache& operator=(const ImageResourceCache&) = delete;
+
+  /** Resolves consumer priority once per source, context document and generation. */
+  std::shared_ptr<const ResourceResult> resolve(const Image* image, ImageConsumer consumer,
+                                                const ImageResourceLimits& limits,
+                                                tgfx::Context* context,
+                                                const PAGXDocument* ownerDocument = nullptr,
+                                                uint64_t generation = 0);
+
+  /** Snapshots an actual image; GPU compatibility is checked even when the cache already owns bytes. */
+  std::shared_ptr<const ResourceResult> snapshot(const std::shared_ptr<tgfx::Image>& image,
+                                                 const ImageResourceLimits& limits,
+                                                 tgfx::Context* context, uint64_t generation = 0);
+
+  /** Caches one immutable surface generation; the producer must advance generation after drawing. */
+  std::shared_ptr<const ResourceResult> snapshotSurface(
+      const std::shared_ptr<tgfx::Surface>& surface, const ImageResourceLimits& limits,
+      uint64_t generation);
+
+  /** Returns the same owned MIME/data URI without repeating encoding or Base64 expansion. */
+  std::shared_ptr<const std::string> dataURI(const std::shared_ptr<const ResourceResult>& resource);
+
+  const std::shared_ptr<AllocationBudget>& allocationBudget() const;
+
+  /** Reports the first resolved missing, invalid or failed source independently of diagnostic sinks. */
+  std::shared_ptr<const ResourceResult> firstFailure() const;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl = nullptr;
+};
+
+/** Borrows a session-owned resource cache through nested source builders and exporters. */
+class ScopedImageResourceCache {
+ public:
+  explicit ScopedImageResourceCache(std::shared_ptr<ImageResourceCache> cache,
+                                    tgfx::Context* lockedContext = nullptr,
+                                    const PAGXDocument* ownerDocument = nullptr)
+      : previous(CurrentSlot()), previousContext(CurrentContextSlot()),
+        previousDocument(CurrentDocumentSlot()) {
+    CurrentSlot() = std::move(cache);
+    CurrentContextSlot() = lockedContext;
+    CurrentDocumentSlot() = ownerDocument;
+  }
+
+  ~ScopedImageResourceCache() {
+    CurrentSlot() = std::move(previous);
+    CurrentContextSlot() = previousContext;
+    CurrentDocumentSlot() = previousDocument;
+  }
+
+  ScopedImageResourceCache(const ScopedImageResourceCache&) = delete;
+  ScopedImageResourceCache& operator=(const ScopedImageResourceCache&) = delete;
+
+  static std::shared_ptr<ImageResourceCache> Current() {
+    return CurrentSlot();
+  }
+
+  static tgfx::Context* CurrentContext() {
+    return CurrentContextSlot();
+  }
+
+  static const PAGXDocument* CurrentDocument() {
+    return CurrentDocumentSlot();
+  }
+
+ private:
+  static std::shared_ptr<ImageResourceCache>& CurrentSlot() {
+    static thread_local std::shared_ptr<ImageResourceCache> cache = nullptr;
+    return cache;
+  }
+
+  static tgfx::Context*& CurrentContextSlot() {
+    static thread_local tgfx::Context* context = nullptr;
+    return context;
+  }
+
+  static const PAGXDocument*& CurrentDocumentSlot() {
+    static thread_local const PAGXDocument* document = nullptr;
+    return document;
+  }
+
+  std::shared_ptr<ImageResourceCache> previous = nullptr;
+  tgfx::Context* previousContext = nullptr;
+  const PAGXDocument* previousDocument = nullptr;
 };
 
 /**

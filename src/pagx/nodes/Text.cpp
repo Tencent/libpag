@@ -36,7 +36,11 @@ void Text::onMeasure(LayoutContext* context) {
   textScale() = 1.0f;
   auto params = MakeStandaloneParams(this);
   auto result = TextLayout::Layout({{this, MakeGlyphParams(this)}}, params, context);
+  glyphData()->layoutStatus = result.getTextStatus(this);
+  glyphData()->embeddedGlyphRuns = result.embeddedGlyphRuns;
+  glyphData()->layoutStorage = result.storage;
   glyphData()->layoutRuns = result.extractLayoutRuns(this);
+  glyphData()->anchors.clear();
   // The cached TextBlob was shaped from the previous layoutRuns; clear it so a re-layout (e.g. a
   // font or text change applied through applyLayout) re-shapes from the new runs instead of the
   // render-time cache returning the stale blob.
@@ -69,7 +73,11 @@ void Text::setLayoutSize(LayoutContext* context, float targetWidth, float target
     auto params = MakeStandaloneParams(this);
     params.textScale = scale;
     auto result = TextLayout::Layout({{this, MakeGlyphParams(this)}}, params, context);
+    glyphData()->layoutStatus = result.getTextStatus(this);
+    glyphData()->embeddedGlyphRuns = result.embeddedGlyphRuns;
+    glyphData()->layoutStorage = result.storage;
     glyphData()->layoutRuns = result.extractLayoutRuns(this);
+    glyphData()->anchors.clear();
     // Re-shaped runs invalidate the cached TextBlob; clear it so the render-time cache rebuilds.
     glyphData()->textBlob = nullptr;
     textBounds() = result.bounds;

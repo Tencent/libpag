@@ -177,8 +177,8 @@ jobs:
   svg_browser:
     # D6 browser gate: exports every animated/static/text case, rasterizes it in the Playwright
     # Chromium pinned by tools/html-snapshot/package-lock.json, seeks SMIL to each sampled time and
-    # compares against the source PAGX reference rendered by the same runtime. The animated cases
-    # derive their samples from each document's own Animation metadata.
+    # compares each source-prepared draw at exact selected-driver clock samples.
+    # The matrix covers key neighbours, offsets, paused clocks and two complete repeating periods.
     name: svg-browser (chromium)
     runs-on: macos-15
     timeout-minutes: 120
@@ -218,10 +218,11 @@ jobs:
           key: playwright-svg-gate-${{ hashFiles('tools/html-snapshot/package-lock.json') }}
           restore-keys: playwright-svg-gate-
 
-      - name: Install Playwright Chromium
+      - name: Install and Build SVG Gate Dependencies
         run: |
           cd tools/html-snapshot
           npm ci
+          npm run build
           npx playwright install --with-deps chromium
         shell: bash
 
@@ -229,7 +230,7 @@ jobs:
         run: |
           cmake -G Ninja -B cmake-build-svg-gate \
             -DPAG_USE_METAL=OFF -DPAG_USE_OPENGL=ON -DPAG_USE_SWIFTSHADER=ON \
-            -DPAG_BUILD_CLI=ON -DCMAKE_BUILD_TYPE=Release
+            -DPAG_BUILD_CLI=ON -DPAG_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Release
         shell: bash
 
       - name: Run SVG Browser Gates

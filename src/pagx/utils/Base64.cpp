@@ -17,13 +17,18 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "Base64.h"
+#include <algorithm>
 #include <array>
 #include <cctype>
+#include <limits>
 #include <memory>
+#include <new>
+#include "pagx/utils/AllocationBudget.h"
 
 namespace pagx {
 
-std::shared_ptr<Data> Base64Decode(const std::string& encodedString) {
+static std::shared_ptr<Data> DecodeBase64Range(const std::string& encodedString, size_t inputOffset,
+                                               size_t inputLength, size_t maxOutputBytes) {
   static const std::array<unsigned char, 128> decodingTable = {
       64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
       64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 62,
@@ -32,22 +37,32 @@ std::shared_ptr<Data> Base64Decode(const std::string& encodedString) {
       23, 24, 25, 64, 64, 64, 64, 64, 64, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38,
       39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 64, 64, 64, 64, 64};
 
-  size_t inputLength = encodedString.size();
-  if (inputLength % 4 != 0) {
+  if (inputOffset > encodedString.size() || inputLength > encodedString.size() - inputOffset ||
+      inputLength % 4 != 0 || inputLength / 4 > std::numeric_limits<size_t>::max() / 3) {
     return nullptr;
   }
-
+  auto inputEnd = inputOffset + inputLength;
   size_t outputLength = inputLength / 4 * 3;
-  if (inputLength >= 1 && encodedString[inputLength - 1] == '=') {
-    outputLength--;
+  if (inputLength >= 1 && encodedString[inputEnd - 1] == '=') {
+    --outputLength;
   }
-  if (inputLength >= 2 && encodedString[inputLength - 2] == '=') {
-    outputLength--;
+  if (inputLength >= 2 && encodedString[inputEnd - 2] == '=') {
+    --outputLength;
   }
-
-  auto output = std::make_unique<uint8_t[]>(outputLength);
-
-  for (size_t i = 0, j = 0; i < inputLength;) {
+  outputLength = std::min(outputLength, maxOutputBytes);
+  auto budget = GetAllocationBudget();
+  AllocationReservation encoded(budget, AllocationKind::EncodedBytes);
+  auto storage = std::make_shared<AllocationReservation>(budget, AllocationKind::WorkingBytes);
+  if (!encoded.resize(outputLength) || !storage->resize(outputLength)) {
+    return nullptr;
+  }
+  std::unique_ptr<uint8_t[]> output(new (std::nothrow) uint8_t[outputLength]);
+  if (output == nullptr) {
+    budget->reject("base64 decoded storage allocation failed");
+    return nullptr;
+  }
+  encoded.commit();
+  for (size_t i = inputOffset, j = 0; i < inputEnd;) {
     auto ch0 = static_cast<unsigned char>(encodedString[i]);
     auto ch1 = static_cast<unsigned char>(encodedString[i + 1]);
     auto ch2 = static_cast<unsigned char>(encodedString[i + 2]);
@@ -69,6 +84,12 @@ std::shared_ptr<Data> Base64Decode(const std::string& encodedString) {
     if (d >= 64 && encodedString[i - 1] != '=') {
       return nullptr;
     }
+    if ((c >= 64 || d >= 64) && i != inputEnd) {
+      return nullptr;
+    }
+    if (c >= 64 && encodedString[i - 1] != '=') {
+      return nullptr;
+    }
 
     uint32_t triple = (a << 3 * 6) + (b << 2 * 6) + (c << 1 * 6) + (d << 0 * 6);
 
@@ -83,7 +104,17 @@ std::shared_ptr<Data> Base64Decode(const std::string& encodedString) {
     }
   }
 
-  return Data::MakeAdopt(output.release(), outputLength);
+  auto result = Data::MakeAdopt(output.release(), outputLength);
+  if (result == nullptr) {
+    budget->reject("base64 decoded data ownership failed");
+    return nullptr;
+  }
+  return RetainAllocation(std::move(result), std::move(storage));
+}
+
+std::shared_ptr<Data> Base64Decode(const std::string& encodedString) {
+  return DecodeBase64Range(encodedString, 0, encodedString.size(),
+                           std::numeric_limits<size_t>::max());
 }
 
 // Returns the offset of the base64 payload inside a `data:` URI, or std::string::npos when the
@@ -116,7 +147,8 @@ std::shared_ptr<Data> DecodeBase64DataURI(const std::string& dataURI) {
   if (payloadOffset == std::string::npos) {
     return nullptr;
   }
-  return Base64Decode(dataURI.substr(payloadOffset));
+  return DecodeBase64Range(dataURI, payloadOffset, dataURI.size() - payloadOffset,
+                           std::numeric_limits<size_t>::max());
 }
 
 std::shared_ptr<Data> DecodeBase64DataURIPrefix(const std::string& dataURI, size_t maxBytes) {
@@ -130,34 +162,42 @@ std::shared_ptr<Data> DecodeBase64DataURIPrefix(const std::string& dataURI, size
     return nullptr;
   }
   auto payloadLength = dataURI.size() - payloadOffset;
-  // Cut on a group boundary so the prefix is a self-contained base64 sequence: a partial group
-  // would be rejected by Base64Decode() (the encoded length must be a multiple of four).
-  size_t groupCount = (maxBytes + BYTES_PER_BASE64_GROUP - 1) / BYTES_PER_BASE64_GROUP;
-  size_t prefixLength = groupCount * BASE64_CHARS_PER_GROUP;
-  if (prefixLength < payloadLength) {
-    payloadLength = prefixLength;
+  size_t groupCount = maxBytes / BYTES_PER_BASE64_GROUP + (maxBytes % BYTES_PER_BASE64_GROUP != 0);
+  if (groupCount <= payloadLength / BASE64_CHARS_PER_GROUP) {
+    payloadLength = groupCount * BASE64_CHARS_PER_GROUP;
   }
   if (payloadLength == 0) {
     return nullptr;
   }
-  return Base64Decode(dataURI.substr(payloadOffset, payloadLength));
+  return DecodeBase64Range(dataURI, payloadOffset, payloadLength, maxBytes);
 }
 
 std::string Base64Encode(const uint8_t* data, size_t length) {
   static const char encodingTable[] =
       "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  std::string result;
-  result.reserve((length + 2) / 3 * 4);
-
-  for (size_t i = 0; i < length; i += 3) {
+  auto budget = GetAllocationBudget();
+  size_t groups = length / 3 + (length % 3 != 0);
+  size_t outputLength = 0;
+  if ((data == nullptr && length != 0) || !CheckedAllocationSize(groups, 4, &outputLength) ||
+      outputLength == std::numeric_limits<size_t>::max()) {
+    budget->reject("base64 encoded byte size is invalid");
+    return {};
+  }
+  AllocationReservation encoded(budget, AllocationKind::OutputBytes);
+  AllocationReservation storage(budget, AllocationKind::WorkingBytes);
+  if (!encoded.resize(outputLength) || !storage.resize(outputLength + 1)) {
+    return {};
+  }
+  std::string result(outputLength, '\0');
+  encoded.commit();
+  for (size_t i = 0, position = 0; i < length; i += 3) {
     uint32_t val = (data[i] << 16);
     if (i + 1 < length) val += (data[i + 1] << 8);
     if (i + 2 < length) val += data[i + 2];
-
-    result += encodingTable[(val >> 18) & 0x3F];
-    result += encodingTable[(val >> 12) & 0x3F];
-    result += (i + 1 < length) ? encodingTable[(val >> 6) & 0x3F] : '=';
-    result += (i + 2 < length) ? encodingTable[val & 0x3F] : '=';
+    result[position++] = encodingTable[(val >> 18) & 0x3F];
+    result[position++] = encodingTable[(val >> 12) & 0x3F];
+    result[position++] = (i + 1 < length) ? encodingTable[(val >> 6) & 0x3F] : '=';
+    result[position++] = (i + 2 < length) ? encodingTable[val & 0x3F] : '=';
   }
   return result;
 }

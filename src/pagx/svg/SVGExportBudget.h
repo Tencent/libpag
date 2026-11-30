@@ -23,6 +23,7 @@
 #include <string>
 #include "pagx/SVGExporter.h"
 #include "pagx/nodes/Node.h"
+#include "pagx/utils/AllocationBudget.h"
 
 namespace pagx {
 
@@ -35,13 +36,36 @@ enum class SVGBudgetKind : size_t {
   RasterPixels,
   EncodedBytes,
   CommonPeriodSegments,
+  SourceOutputBytes,
+  WorkingBytes,
   Count
 };
 
 /** Shares checked allocation quotas and the first failure across every export consumer. */
-class SVGExportBudget {
+class SVGExportBudget : public AllocationBudget {
  public:
   explicit SVGExportBudget(const SVGBudget& limits) : limits(limits) {
+  }
+
+  bool reserve(AllocationKind kind, size_t amount) override {
+    auto mapped = SourceKind(kind);
+    if (mapped == SVGBudgetKind::Count) {
+      reject("invalid source allocation quota");
+      return false;
+    }
+    return consume(mapped, amount);
+  }
+
+  void release(AllocationKind kind, size_t amount) override {
+    release(SourceKind(kind), amount);
+  }
+
+  size_t remaining(AllocationKind kind) const override {
+    return remaining(SourceKind(kind));
+  }
+
+  void reject(const std::string& reason) override {
+    reject(reason, {}, nullptr);
   }
 
   /** Reserves a quota before allocation without wrapping or accepting a partial result. */
@@ -53,6 +77,21 @@ class SVGExportBudget {
     auto maximum = limit(kind);
     if (index >= counts.size() || counts[index] > maximum || amount > maximum - counts[index]) {
       reject(std::string("budget exceeded: ") + Name(kind));
+      return false;
+    }
+    counts[index] += amount;
+    return true;
+  }
+
+  /** Reserves a quota and attributes a rejection to the actual instance and source node. */
+  bool consume(SVGBudgetKind kind, size_t amount, const std::string& path, const Node* node) {
+    if (failed()) {
+      return false;
+    }
+    auto index = static_cast<size_t>(kind);
+    auto maximum = limit(kind);
+    if (index >= counts.size() || counts[index] > maximum || amount > maximum - counts[index]) {
+      reject(std::string("budget exceeded: ") + Name(kind), path, node);
       return false;
     }
     counts[index] += amount;
@@ -79,7 +118,7 @@ class SVGExportBudget {
   }
 
   /** Retains the first failure together with its actual instance and source node. */
-  void reject(const std::string& reason, const std::string& path = {}, const Node* node = nullptr) {
+  void reject(const std::string& reason, const std::string& path, const Node* node = nullptr) {
     if (!failure.empty()) {
       return;
     }
@@ -88,11 +127,11 @@ class SVGExportBudget {
     source = node;
   }
 
-  bool failed() const {
+  bool failed() const override {
     return !failure.empty();
   }
 
-  const std::string& failureReason() const {
+  const std::string& failureReason() const override {
     return failure;
   }
 
@@ -107,6 +146,28 @@ class SVGExportBudget {
   SVGBudget limits = {};
 
  private:
+  static SVGBudgetKind SourceKind(AllocationKind kind) {
+    switch (kind) {
+      case AllocationKind::Glyphs:
+        return SVGBudgetKind::Glyphs;
+      case AllocationKind::GeometryPoints:
+        return SVGBudgetKind::GeometryPoints;
+      case AllocationKind::GeneratedElements:
+        return SVGBudgetKind::GeneratedElements;
+      case AllocationKind::Pixels:
+        return SVGBudgetKind::RasterPixels;
+      case AllocationKind::EncodedBytes:
+        return SVGBudgetKind::EncodedBytes;
+      case AllocationKind::OutputBytes:
+        return SVGBudgetKind::SourceOutputBytes;
+      case AllocationKind::WorkingBytes:
+        return SVGBudgetKind::WorkingBytes;
+      case AllocationKind::Count:
+        return SVGBudgetKind::Count;
+    }
+    return SVGBudgetKind::Count;
+  }
+
   size_t limit(SVGBudgetKind kind) const {
     switch (kind) {
       case SVGBudgetKind::Instances:
@@ -125,6 +186,10 @@ class SVGExportBudget {
         return limits.maxEncodedBytes;
       case SVGBudgetKind::CommonPeriodSegments:
         return limits.maxCommonPeriodSegments;
+      case SVGBudgetKind::SourceOutputBytes:
+        return limits.maxOutputBytes;
+      case SVGBudgetKind::WorkingBytes:
+        return AllocationLimits{}.maxWorkingBytes;
       case SVGBudgetKind::Count:
         return 0;
     }
@@ -149,6 +214,10 @@ class SVGExportBudget {
         return "maxEncodedBytes";
       case SVGBudgetKind::CommonPeriodSegments:
         return "maxCommonPeriodSegments";
+      case SVGBudgetKind::SourceOutputBytes:
+        return "maxOutputBytes";
+      case SVGBudgetKind::WorkingBytes:
+        return "maxWorkingBytes";
       case SVGBudgetKind::Count:
         return "invalid quota";
     }

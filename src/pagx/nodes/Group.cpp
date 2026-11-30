@@ -18,11 +18,16 @@
 
 #include "pagx/nodes/Group.h"
 #include <cmath>
+#include "pagx/TextLayout.h"
+#include "pagx/LayoutContext.h"
 #include "pagx/nodes/LayoutNode.h"
 
 namespace pagx {
 
 void Group::updateSize(LayoutContext* context) {
+  if (context != nullptr && !context->enterLayoutNode()) {
+    return;
+  }
   for (auto* child : elements) {
     auto* node = LayoutNode::AsLayoutNode(child);
     if (node) {
@@ -30,6 +35,9 @@ void Group::updateSize(LayoutContext* context) {
     }
   }
   LayoutNode::updateSize(context);
+  if (context != nullptr) {
+    context->leaveLayoutNode();
+  }
 }
 
 void Group::onMeasure(LayoutContext*) {
@@ -110,6 +118,7 @@ Point Group::renderPosition() const {
 void Group::updateLayout(LayoutContext* context) {
   auto nodes = CollectLayoutNodes(elements, false);
   PerformConstraintLayout(nodes, layoutWidth(), layoutHeight(), padding, context);
+  TextLayout::ApplyModifierTextBoxes(elements, context);
 }
 
 }  // namespace pagx

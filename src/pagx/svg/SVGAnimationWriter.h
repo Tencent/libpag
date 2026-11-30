@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <deque>
 #include <string>
@@ -25,6 +26,7 @@
 #include <vector>
 #include "pagx/nodes/AnimationTimeline.h"
 #include "pagx/svg/SVGAnimationPlan.h"
+#include "pagx/svg/SVGCoverageLedger.h"
 #include "pagx/svg/SVGTrackCompiler.h"
 #include "pagx/types/Matrix.h"
 #include "pagx/types/PathVerb.h"
@@ -47,6 +49,8 @@ class Repeater;
 class RoundCorner;
 class Stroke;
 class SVGAnimationPlan;
+class SVGExportSession;
+struct SVGInstanceLayerSnapshot;
 class TrimPath;
 class XMLBuilder;
 
@@ -136,6 +140,14 @@ class SVGAnimationWriter {
     return _plan;
   }
 
+  /** Uses the session's fresh ordered runtime actors for evaluation, never for interval proof. */
+  void setFrameOracle(SVGExportSession* session) {
+    _frameOracle = session;
+  }
+
+  /** Selects one actual layer slot so normal writes never animate other copies of the same node. */
+  void SetLayerContext(const SVGInstanceLayerSnapshot* layer);
+
   /** Reports whether the active instance scope animates a node's visibility. */
   bool HasVisibilityAnimation(const Node* node) const;
 
@@ -151,7 +163,11 @@ class SVGAnimationWriter {
 
   /** Sets the geometry radius one layer transform error acts on, in document pixels. */
   void SetTransformExtent(double extent) {
-    _transformExtent = extent > 0 && std::isfinite(extent) ? extent : 1.0;
+    if (!std::isfinite(extent) || extent < 0) {
+      _budget.reject("transform extent lacks a finite document-space certificate");
+      return;
+    }
+    _transformExtent = std::max(extent, 1.0);
   }
 
   /** Selects whether an unrepresentable effective dependency must fail the whole export. */
@@ -193,6 +209,10 @@ class SVGAnimationWriter {
    */
   const SVGAnimationBinding* FindBinding(const Node* node, const char* channelName) const;
 
+  /** Checks the actual emission route against the bound channel's single capability descriptor. */
+  bool ValidateOutput(const Node* node, const char* channelName, SVGChannelConsumer consumer,
+                      SVGChannelRepresentation representation);
+
   /**
    * Instance-aware binding list for a node.
    */
@@ -205,7 +225,7 @@ class SVGAnimationWriter {
    * Writes the Layer channels that live on the group that carries the mask / filter / blend
    * attributes: opacity and visibility. Must be called right after that <g> was opened.
    */
-  bool WriteLayerOuterAnimates(XMLBuilder& out, const Layer* layer);
+  bool WriteLayerOuterAnimates(XMLBuilder& out, const Layer* layer, bool includeAlpha = true);
 
   /** Emits discrete style gates for an animated Layer.blendMode. */
   bool WriteLayerBlendModeAnimates(XMLBuilder& out, const Layer* layer);
@@ -230,12 +250,8 @@ class SVGAnimationWriter {
    */
   bool HasLayerAnimates(const Layer* layer) const;
 
-  /**
-   * Returns the layer transform at frame 0 of its transform animation, used as the static baseline
-   * that applies before the SMIL timeline starts. Falls back to the static transform when the layer
-   * has no transform animation.
-   */
-  Matrix LayerTransformBaseMatrix(const Layer* layer) const;
+  /** Returns the actual t=0 slot matrix; missing source identity or projection locks a failure. */
+  Matrix LayerTransformBaseMatrix(const Layer* layer);
 
   /**
    * Returns true when the Fill or Stroke painter carries at least one exportable animation.
@@ -479,6 +495,19 @@ class SVGAnimationWriter {
    * Emits discrete fill-opacity / stroke-opacity tracks for one pre-built copy so copies appear
    * and disappear as `copies` crosses integer values, including the last-copy ramp factor.
    */
+  /** Builds the exact copy-alpha factor in an existing complete draw expression. */
+  bool BuildRepeaterAlphaExpression(const Repeater* repeater, size_t copyIndex,
+                                    SVGExpressionEvaluator* expression, size_t* value);
+
+  /** Appends the complete actual Group transform coefficients to a document-clock expression. */
+  bool BuildGroupMatrixExpression(const Group* group, SVGExpressionEvaluator* expression,
+                                  std::vector<size_t>* matrix);
+
+  /** Appends one actual copy's transform coefficients without recovering from a static inverse. */
+  bool BuildRepeaterMatrixExpression(const Repeater* repeater, size_t copyIndex,
+                                     SVGExpressionEvaluator* expression,
+                                     std::vector<size_t>* matrix);
+
   bool WriteRepeaterCopyOpacityAnimates(XMLBuilder& out, const Repeater* repeater, size_t copyIndex,
                                         float fillBaseAlpha, float strokeBaseAlpha, bool hasFill,
                                         bool hasStroke);
@@ -536,6 +565,11 @@ class SVGAnimationWriter {
 
  private:
   const SVGAnimationPlan* _plan = nullptr;
+  SVGExportSession* _frameOracle = nullptr;
+  const Layer* _activeLayerSource = nullptr;
+  std::string _activeLayerPath = {};
+  std::string _activeLayerInstancePath = {};
+  bool _activeLayerIsBindingTarget = true;
   std::vector<std::string> _instancePaths = {};
   std::vector<std::string>* _warnings = nullptr;
   std::vector<SVGDiagnostic>* _diagnostics = nullptr;
@@ -543,8 +577,13 @@ class SVGAnimationWriter {
   SVGTrackBudget _budget = {};
   bool _strict = true;
   double _transformExtent = 1.0;
+  double _positionTolerance = 0.25;
 
   size_t MaxSamplesForTrack() const;
+
+  bool OwnsLayerContext(const Node* node) const;
+
+  double ToleranceForMetric(SVGErrorMetric metric) const;
 
   std::string ActiveInstancePath() const {
     return _instancePaths.empty() ? std::string("root") : _instancePaths.back();
@@ -560,6 +599,8 @@ class SVGAnimationWriter {
   bool WriteLayerComponentTransformAnimates(XMLBuilder& out, const Layer* layer);
 
   bool WriteLayerMatrixTransformAnimates(XMLBuilder& out, const Layer* layer);
+
+  bool WriteLayerOrderedTransformAnimates(XMLBuilder& out, const Layer* layer);
 
   bool WriteVisibilityAnimate(XMLBuilder& out, const Node* target);
 

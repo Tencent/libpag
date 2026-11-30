@@ -110,6 +110,7 @@
 #include "pagx/types/Padding.h"
 #include "pagx/utils/StringParser.h"
 #include "renderer/FontEmbedder.h"
+#include "renderer/GlyphRunRenderer.h"
 #include "renderer/LayerBuilder.h"
 #include "tgfx/core/Data.h"
 #include "tgfx/core/Font.h"
@@ -5611,6 +5612,102 @@ PAGX_TEST(PAGXTest, FontEmbedderAppliesSynthesizedItalicExactlyOnce) {
   EXPECT_FALSE(vectorOnly.textFauxItalic);
   ASSERT_FALSE(vectorOnly.vectorGlyphPoints.empty());
   EXPECT_NE(vectorOnly.vectorGlyphPoints, upright.vectorGlyphPoints);
+}
+
+PAGX_TEST(PAGXTest, FontEmbedderPreservesBitmapBlankBitmapGlyphOrder) {
+  auto typeface =
+      tgfx::Typeface::MakeFromPath(ProjectPath::Absolute("resources/font/NotoColorEmoji.ttf"));
+  ASSERT_NE(typeface, nullptr);
+  tgfx::Font font(typeface, 40);
+  auto emoji = font.getGlyphID(0x1F600);
+  auto space = font.getGlyphID(' ');
+  ASSERT_NE(emoji, 0);
+  ASSERT_NE(space, 0);
+  auto document = pagx::PAGXDocument::Make(200, 100);
+  auto* layer = document->makeNode<pagx::Layer>();
+  auto* text = document->makeNode<pagx::Text>();
+  layer->contents = {text};
+  document->layers = {layer};
+  document->applyLayout();
+  pagx::TextLayoutGlyphRun layout = {};
+  layout.font = font;
+  layout.glyphs = {emoji, space, emoji};
+  layout.positions = {{10, 20}, {30, 20}, {50, 20}};
+  text->glyphData()->layoutStatus = pagx::TextLayoutStatus::Ready;
+  text->glyphData()->layoutRuns = {layout};
+  ASSERT_TRUE(pagx::FontEmbedder().embed(document.get()));
+  ASSERT_EQ(text->glyphRuns.size(), 3u);
+  for (size_t index = 0; index < text->glyphRuns.size(); ++index) {
+    auto* run = text->glyphRuns[index];
+    ASSERT_EQ(run->glyphs.size(), 1u);
+    ASSERT_EQ(run->positions.size(), 1u);
+    EXPECT_EQ(run->positions[0], (pagx::Point{10 + 20 * static_cast<float>(index), 20}));
+    ASSERT_NE(run->font, nullptr);
+    auto* glyph = run->font->glyphs[run->glyphs[0] - 1];
+    EXPECT_EQ(glyph->image != nullptr, index != 1);
+    if (index == 1) {
+      EXPECT_EQ(glyph->path, nullptr);
+      EXPECT_FLOAT_EQ(glyph->advance * run->fontSize / run->font->unitsPerEm,
+                      font.getAdvance(space));
+    }
+  }
+  pagx::GlyphRunRenderer::TypefaceCache cache = {};
+  auto built = pagx::GlyphRunRenderer::BuildTextBlob(text, tgfx::Matrix::I(), &cache);
+  ASSERT_EQ(built.status, pagx::TextLayoutStatus::Ready);
+  ASSERT_NE(built.textBlob, nullptr);
+  size_t count = 0;
+  for (const auto& run : *built.textBlob) {
+    ASSERT_EQ(run.glyphCount, 1u);
+    ASSERT_EQ(run.positioning, tgfx::GlyphPositioning::Point);
+    EXPECT_FLOAT_EQ(run.positions[0], 10 + 20 * static_cast<float>(count));
+    ++count;
+  }
+  EXPECT_EQ(count, 3u);
+  auto xml = pagx::PAGXExporter::ToXML(*document);
+  auto reloaded = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_NE(reloaded, nullptr);
+  reloaded->applyLayout();
+  auto* roundTripText = static_cast<pagx::Text*>(reloaded->layers[0]->contents[0]);
+  ASSERT_EQ(roundTripText->glyphRuns.size(), 3u);
+  EXPECT_NE(roundTripText->glyphRuns[0]->font->glyphs[0]->image, nullptr);
+  EXPECT_EQ(roundTripText->glyphRuns[1]->font->glyphs[0]->image, nullptr);
+  EXPECT_NE(roundTripText->glyphRuns[2]->font->glyphs[0]->image, nullptr);
+  auto result = pagx::LayerBuilder::BuildForRuntime(reloaded.get(), true);
+  EXPECT_TRUE(result.textFailures.empty());
+  ASSERT_NE(result.binding.get<tgfx::Text>(roundTripText), nullptr);
+}
+
+PAGX_TEST(PAGXTest, FontEmbedderPreservesOriginBasedGlyphTransforms) {
+  auto typeface =
+      tgfx::Typeface::MakeFromPath(ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf"));
+  ASSERT_NE(typeface, nullptr);
+  tgfx::Font font(typeface, 20);
+  auto document = pagx::PAGXDocument::Make(100, 100);
+  auto* layer = document->makeNode<pagx::Layer>();
+  auto* text = document->makeNode<pagx::Text>();
+  layer->contents = {text};
+  document->layers = {layer};
+  document->applyLayout();
+  pagx::TextLayoutGlyphRun layout = {};
+  layout.font = font;
+  layout.glyphs = {font.getGlyphID('A'), font.getGlyphID('A')};
+  layout.positions = {{10, 20}, {30, 40}};
+  layout.xforms = {tgfx::RSXform::Make(0, 1, 10, 20), tgfx::RSXform::Make(2, 0, 30, 40)};
+  text->glyphData()->layoutStatus = pagx::TextLayoutStatus::Ready;
+  text->glyphData()->layoutRuns = {layout};
+  ASSERT_TRUE(pagx::FontEmbedder().embed(document.get()));
+  pagx::GlyphRunRenderer::TypefaceCache cache = {};
+  auto result = pagx::GlyphRunRenderer::BuildTextBlob(text, tgfx::Matrix::I(), &cache);
+  ASSERT_EQ(result.status, pagx::TextLayoutStatus::Ready);
+  ASSERT_NE(result.textBlob, nullptr);
+  auto run = *result.textBlob->begin();
+  ASSERT_EQ(run.glyphCount, 2u);
+  ASSERT_EQ(run.positioning, tgfx::GlyphPositioning::RSXform);
+  const float expected[] = {0, 1, 10, 20, 2, 0, 30, 40};
+  for (size_t index = 0; index < 8; ++index) {
+    EXPECT_NEAR(run.positions[index], expected[index], 0.0001f);
+  }
+  EXPECT_TRUE(result.anchors.empty());
 }
 
 /**

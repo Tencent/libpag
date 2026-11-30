@@ -30,6 +30,8 @@
 #include "pagx/nodes/Group.h"
 #include "pagx/nodes/Image.h"
 #include "pagx/nodes/ImagePattern.h"
+#include "pagx/nodes/NoiseFilter.h"
+#include "pagx/nodes/NoiseStyle.h"
 #include "pagx/nodes/Repeater.h"
 #include "pagx/nodes/Stroke.h"
 #include "pagx/nodes/TextBox.h"
@@ -196,9 +198,56 @@ void AddPlanDiagnostic(std::vector<SVGDiagnostic>* diagnostics, const SVGAnimati
   diagnostics->push_back(std::move(diagnostic));
 }
 
-// A channel whose every keyframe equals the target's authored value has no effective contribution.
-// tgfx applies the same value, so SMIL can omit the track instead of rejecting the whole export.
-bool IsNoOpChannel(const Node* target, const Channel* channel, double duration) {
+bool ImageReferencesExist(const Channel* channel, const SVGAnimationDriver& driver,
+                          std::string* reason) {
+  if (channel == nullptr || channel->valueType() != ChannelValueType::ImageRef) {
+    return true;
+  }
+  SVGAnimationBinding binding;
+  binding.animation = driver.animation;
+  binding.timeline = driver.timeline;
+  binding.offsetUs = driver.offsetUs;
+  binding.playing = driver.playing;
+  auto clock = SVGTrackCompiler::Clock(binding);
+  std::vector<double> frames;
+  if (!SVGTrackCompiler::CollectReachableFrames(channel, clock, &frames)) {
+    *reason = "ImageRef source clock or reachable events are invalid";
+    return false;
+  }
+  for (auto frame : frames) {
+    auto value = SVGTrackCompiler::Evaluate(channel, frame);
+    const auto* reference = std::get_if<ImageRef>(&value);
+    const auto* resource =
+        reference != nullptr ? driver.contextDoc->findNode(reference->id) : nullptr;
+    if (resource == nullptr || resource->nodeType() != NodeType::Image) {
+      *reason = "reachable ImageRef does not identify an Image resource";
+      return false;
+    }
+  }
+  return true;
+}
+
+template <typename T>
+bool KeysAreConstant(const Channel* channel, const KeyValue& authored) {
+  const auto* value = std::get_if<T>(&authored);
+  if (value == nullptr) {
+    return false;
+  }
+  const auto& keys = static_cast<const TypedChannel<T>*>(channel)->keyframes;
+  if (keys.empty()) {
+    return T{} == *value;
+  }
+  for (const auto& key : keys) {
+    if (key.value != *value) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Equal scalar or discrete keys prove a constant for every easing and both clock directions.
+// Matrix decomposition can change even equal keys, so it needs its own representation proof.
+bool IsNoOpChannel(const Node* target, const Channel* channel) {
   if (target == nullptr || channel == nullptr) {
     return false;
   }
@@ -210,61 +259,91 @@ bool IsNoOpChannel(const Node* target, const Channel* channel, double duration) 
   if (!definition->access(const_cast<Node*>(target), &authored, nullptr)) {
     return false;
   }
-  std::vector<double> frames = {};
-  if (!SVGTrackCompiler::CollectFrames(channel, duration, &frames) || frames.empty()) {
-    return false;
-  }
-  for (auto frame : frames) {
-    if (SVGTrackCompiler::Evaluate(channel, frame) != authored) {
+  switch (channel->valueType()) {
+    case ChannelValueType::Float:
+      return KeysAreConstant<float>(channel, authored);
+    case ChannelValueType::Bool:
+      return KeysAreConstant<bool>(channel, authored);
+    case ChannelValueType::Int:
+      return KeysAreConstant<int>(channel, authored);
+    case ChannelValueType::String:
+      return KeysAreConstant<std::string>(channel, authored);
+    case ChannelValueType::ImageRef:
+      return KeysAreConstant<ImageRef>(channel, authored);
+    case ChannelValueType::Color:
+      return KeysAreConstant<Color>(channel, authored);
+    default:
       return false;
-    }
   }
-  return true;
 }
 
-const AnimationTimeline* FindRootTimeline(const std::vector<Layer*>& layers,
-                                          const Animation* animation) {
-  for (const auto* layer : layers) {
-    // A Composition slot's timelines drive that instance's animations, not root animations that
-    // happen to share the id.
-    if (layer == nullptr || layer->composition != nullptr) {
+static bool ScalarTrackUpperBound(const Channel* channel, double staticValue, double* bound);
+
+bool ScalarNeverPositive(const std::vector<SVGAnimationDriver>& drivers,
+                         const std::string& instancePath, const Node* target, const char* name,
+                         float authored) {
+  const Channel* effective = nullptr;
+  const SVGAnimationDriver* actor = nullptr;
+  for (const auto& driver : drivers) {
+    if (driver.instancePath != instancePath || driver.animation == nullptr) {
       continue;
     }
-    for (const auto& timeline : layer->timelines) {
-      if (timeline == nullptr || timeline->timelineType() != TimelineType::Animation) {
+    for (const auto* object : driver.animation->objects) {
+      if (object == nullptr || object->target != target->id) {
         continue;
       }
-      const auto* animationTimeline = static_cast<const AnimationTimeline*>(timeline.get());
-      if (animationTimeline->animationId == animation->id) {
-        return animationTimeline;
+      for (const auto* channel : object->channels) {
+        if (channel != nullptr && channel->name == name) {
+          effective = channel;
+          actor = &driver;
+        }
       }
     }
-    auto* nested = FindRootTimeline(layer->children, animation);
-    if (nested != nullptr) {
-      return nested;
-    }
   }
-  return nullptr;
+  if (effective == nullptr) {
+    return authored <= 0;
+  }
+  if (effective->valueType() != ChannelValueType::Float) {
+    return false;
+  }
+  if (!actor->playing) {
+    SVGAnimationBinding binding;
+    binding.animation = actor->animation;
+    binding.timeline = actor->timeline;
+    binding.offsetUs = actor->offsetUs;
+    binding.playing = false;
+    auto frame = SVGTrackCompiler::Clock(binding).contentFrame(0);
+    return std::get<float>(SVGTrackCompiler::Evaluate(effective, frame)) <= 0;
+  }
+  double bound = 0;
+  return ScalarTrackUpperBound(effective, 0, &bound) && bound <= 0;
 }
 
-bool IsLayerTransformChannel(const std::string& name) {
-  return name == "matrix" || name == "x" || name == "y" || name == "rotation.z" ||
-         name == "scale.x" || name == "scale.y" || name == "skew.x" || name == "skew.y" ||
-         name == "anchor.x" || name == "anchor.y";
-}
-
-bool IsGroupTransformChannel(const std::string& name) {
-  return name == "position.x" || name == "position.y" || name == "anchor.x" || name == "anchor.y" ||
-         name == "rotation" || name == "scale.x" || name == "scale.y" || name == "skew" ||
-         name == "skewAxis";
+bool InactiveNoise(const std::vector<SVGAnimationDriver>& drivers, const SVGAnimationDriver& driver,
+                   const Node* target) {
+  if (target->nodeType() != NodeType::NoiseStyle && target->nodeType() != NodeType::NoiseFilter) {
+    return false;
+  }
+  auto density = target->nodeType() == NodeType::NoiseStyle
+                     ? static_cast<const NoiseStyle*>(target)->density
+                     : static_cast<const NoiseFilter*>(target)->density;
+  auto opacity = target->nodeType() == NodeType::NoiseStyle
+                     ? static_cast<const NoiseStyle*>(target)->opacity
+                     : static_cast<const NoiseFilter*>(target)->opacity;
+  auto mode = target->nodeType() == NodeType::NoiseStyle
+                  ? static_cast<const NoiseStyle*>(target)->mode
+                  : static_cast<const NoiseFilter*>(target)->mode;
+  return ScalarNeverPositive(drivers, driver.instancePath, target, "density", density) ||
+         (mode == NoiseMode::Multi &&
+          ScalarNeverPositive(drivers, driver.instancePath, target, "opacity", opacity));
 }
 
 }  // namespace
 
 bool SVGAnimationPlan::IsTransformChannel(NodeType type, const std::string& name) {
-  return type == NodeType::Layer ? IsLayerTransformChannel(name)
-                                 : (type == NodeType::Group || type == NodeType::TextBox) &&
-                                       IsGroupTransformChannel(name);
+  auto descriptor = DescribeSVGChannel(type, name);
+  return descriptor.consumer == SVGChannelConsumer::LayerPose ||
+         descriptor.consumer == SVGChannelConsumer::GroupPose;
 }
 
 bool SVGAnimationPlan::SupportsChannel(NodeType type, const std::string& name) {
@@ -276,7 +355,7 @@ bool SVGAnimationPlan::SelectRootDrivers(PAGXDocument* document, RuntimeBinding*
                                          std::vector<std::string>* warnings,
                                          std::vector<SVGAnimationDriver>* drivers,
                                          std::vector<SVGDiagnostic>* diagnostics) {
-  if (document == nullptr || binding == nullptr || drivers == nullptr) {
+  if (document == nullptr || drivers == nullptr) {
     return false;
   }
   bool selected = false;
@@ -319,20 +398,10 @@ bool SVGAnimationPlan::SelectRootDrivers(PAGXDocument* document, RuntimeBinding*
         return false;
       }
     } else {
-      auto* animation = static_cast<Animation*>(node);
-      auto* timeline = FindRootTimeline(document->layers, animation);
-      int64_t offsetUs = 0;
-      if (timeline != nullptr &&
-          !FramesToUsChecked(timeline->evaluationOffset, animation->frameRate, &offsetUs)) {
-        AddWarning(
-            warnings, driver,
-            "animation '" + animation->id + "' has an evaluation offset outside safe bounds.");
-        return false;
-      }
-      driver.animation = animation;
-      driver.timeline = timeline;
-      driver.offsetUs = offsetUs;
-      driver.playing = timeline == nullptr || timeline->playing;
+      driver.animation = static_cast<Animation*>(node);
+      driver.timeline = nullptr;
+      driver.offsetUs = 0;
+      driver.playing = true;
       driver.driverOrdinal = ordinal;
       drivers->push_back(driver);
     }
@@ -387,6 +456,14 @@ std::unique_ptr<SVGAnimationPlan> SVGAnimationPlan::Build(
                         SVGDiagnosticAction::Rejected);
       continue;
     }
+    if (!driver.contextDoc->isLayoutApplied()) {
+      plan->_rejected = true;
+      auto message = std::string("animation actor lacks its source layout products.");
+      AddWarning(warnings, driver, message);
+      AddPlanDiagnostic(diagnostics, driver, "animation-rejected", "layout", message,
+                        SVGDiagnosticAction::Rejected);
+      continue;
+    }
     int64_t durationUs = 0;
     if (!AnimationDurationUs(animation, &durationUs) || durationUs <= 0) {
       plan->_skippedAnimations++;
@@ -422,7 +499,9 @@ std::unique_ptr<SVGAnimationPlan> SVGAnimationPlan::Build(
       auto* target = driver.contextDoc->findNode(object->target);
       for (const auto* channel : object->channels) {
         std::string reason = {};
-        if (channel != nullptr && !ValidateAnimationChannel(target, channel, &reason)) {
+        if (channel != nullptr && (!ValidateAnimationChannel(target, channel, &reason) ||
+                                   (target != nullptr && driver.runtimeBinding->contains(target) &&
+                                    !ImageReferencesExist(channel, driver, &reason)))) {
           // A typed payload that violates its own schema is invalid input, not an unsupported
           // output, so BestEffort does not rescue it.
           plan->_rejected = true;
@@ -473,13 +552,15 @@ std::unique_ptr<SVGAnimationPlan> SVGAnimationPlan::Build(
                             target.first);
           continue;
         }
-        if (!SupportsChannel(target.first->nodeType(), channel->name)) {
-          if (IsNoOpChannel(target.first, channel, static_cast<double>(animation->duration))) {
+        auto descriptor = DescribeSVGChannel(target.first->nodeType(), channel->name);
+        std::string reason;
+        if (!ValidateSVGChannelOutput(descriptor, descriptor.consumer, descriptor.representation,
+                                      channel->valueType(), &reason)) {
+          if (IsNoOpChannel(target.first, channel) ||
+              InactiveNoise(drivers, driver, target.first)) {
             continue;
           }
           plan->_rejected = plan->_rejected || strict;
-          auto descriptor = DescribeSVGChannel(target.first->nodeType(), channel->name);
-          std::string reason;
           if (descriptor.capability == SVGCapabilityClass::Baked) {
             reason = " requires a finite-scene bake (class B), which is disabled.";
           } else {
@@ -521,27 +602,6 @@ std::unique_ptr<SVGAnimationPlan> SVGAnimationPlan::Build(
         binding.offsetUs = driver.offsetUs;
         binding.playing = driver.playing;
         auto& bindings = plan->_instanceBindings[driver.instancePath][target.first];
-        bool duplicate = false;
-        for (const auto& existing : bindings) {
-          if (existing.channel->name == channel->name) {
-            duplicate = true;
-            break;
-          }
-        }
-        if (duplicate) {
-          // Every write stays in the ordered plan so the runtime still applies them in order; only
-          // the SMIL projection cannot represent the conflict.
-          auto message =
-              "channel '" + channel->name + "' on '" + target.first->id +
-              (strict ? "' is written by multiple animations; Strict rejects the conflict."
-                      : "' is written by multiple animations; the last write wins.");
-          AddWarning(warnings, driver, message);
-          AddPlanDiagnostic(diagnostics, driver, strict ? "animation-rejected" : "animation-frozen",
-                            channel->name, message,
-                            strict ? SVGDiagnosticAction::Rejected : SVGDiagnosticAction::Frozen,
-                            target.first);
-          plan->_rejected = plan->_rejected || strict;
-        }
         bindings.push_back(std::move(binding));
         plan->_bindingCount++;
       }
@@ -558,9 +618,7 @@ const SVGAnimationPlan::NodeBindings& SVGAnimationPlan::AllBindings() const {
 
 namespace {
 
-// Returns a rigorous upper bound for a scalar track, including Bezier easing outside [0, 1].
-// The eased progress of one segment is the y component of a cubic Bezier whose control points are
-// (0, 0), (x1, y1), (x2, y2) and (1, 1), so it stays inside the convex hull of those four values.
+// The signed value controls, not an unsigned easing maximum, bound rising and falling tracks.
 static bool ScalarTrackUpperBound(const Channel* channel, double staticValue, double* bound) {
   double maximum = staticValue;
   auto* typed = channel == nullptr ? nullptr : static_cast<const TypedChannel<float>*>(channel);
@@ -574,14 +632,12 @@ static bool ScalarTrackUpperBound(const Channel* channel, double staticValue, do
   for (size_t index = 0; index + 1 < typed->keyframes.size(); index++) {
     const auto& left = typed->keyframes[index];
     const auto& right = typed->keyframes[index + 1];
-    double low = std::min(static_cast<double>(left.value), static_cast<double>(right.value));
-    double high = std::max(static_cast<double>(left.value), static_cast<double>(right.value));
-    double easedHigh = 1.0;
-    if (left.interpolation == KeyframeInterpolationType::Bezier) {
-      easedHigh = std::max(
-          {1.0, static_cast<double>(left.bezierOut.y), static_cast<double>(left.bezierIn.y)});
+    if (left.interpolation == KeyframeInterpolationType::Bezier && left.time < right.time) {
+      double first = left.value;
+      double delta = static_cast<double>(right.value) - first;
+      maximum =
+          std::max({maximum, first + delta * left.bezierOut.y, first + delta * right.bezierIn.y});
     }
-    maximum = std::max(maximum, low + (high - low) * easedHigh);
   }
   *bound = maximum;
   return std::isfinite(maximum);
@@ -604,7 +660,8 @@ float SVGAnimationPlan::MaxRepeaterCopies(const std::string& instancePath,
     return -1.0f;
   }
   maximum = std::max(maximum, static_cast<double>(repeater->copies));
-  if (!std::isfinite(maximum) || maximum < 0.0) {
+  if (!std::isfinite(maximum) || maximum < 0.0 ||
+      std::ceil(maximum) > std::numeric_limits<int>::max()) {
     return -1.0f;
   }
   return static_cast<float>(std::ceil(maximum));

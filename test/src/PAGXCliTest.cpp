@@ -38,6 +38,7 @@
 #include "pagx/PAGXDocument.h"
 #include "pagx/PAGXExporter.h"
 #include "pagx/PAGXImporter.h"
+#include "pagx/SVGExporter.h"
 #include "pagx/nodes/Font.h"
 #include "pagx/nodes/Group.h"
 #include "pagx/nodes/Image.h"
@@ -1518,6 +1519,137 @@ CLI_TEST(PAGXCliTest, Export_PagxToSvg_Text) {
   EXPECT_EQ(ret, 0);
   auto output = ReadFile(outputPath);
   EXPECT_NE(output.find("<svg"), std::string::npos);
+}
+
+CLI_TEST(PAGXCliTest, Render_SvgSourceMetadataUsesActualSelectedDrivers) {
+  auto inputPath = TestResourcePath("svg_browser_clock_scopes.pagx");
+  for (const auto& selection : {std::string("default"), std::string("named"), std::string("all")}) {
+    auto outputPath = TempDir() + "/SVGSource_" + selection + ".json";
+    auto imagePath = TempDir() + "/SVGSource_" + selection + ".png";
+    std::filesystem::remove(imagePath);
+    std::vector<std::string> args = {"render",          inputPath,
+                                     "--svg-reference", "--time",
+                                     "0.000001",        "--svg-source-witness",
+                                     outputPath,        "--svg-source-metadata-only",
+                                     "--output",        imagePath,
+                                     "--background",    "#FFFFFF"};
+    if (selection == "named") {
+      args.insert(args.end(), {"--svg-animation", "namedClock"});
+    } else if (selection == "all") {
+      args.push_back("--svg-all-animations");
+    }
+    ASSERT_EQ(CallRun(pagx::cli::RunRender, std::move(args)), 0);
+    EXPECT_FALSE(std::filesystem::exists(imagePath));
+    auto output = ReadFile(outputPath);
+    EXPECT_NE(output.find("\"origin\":\"actual-source-frame-oracle\""), std::string::npos);
+    EXPECT_NE(output.find("\"timeUs\":1"), std::string::npos);
+    EXPECT_NE(output.find("\"rootSelection\":\"" + selection + "\""), std::string::npos);
+    EXPECT_NE(output.find("\"scope\":\"nested\""), std::string::npos);
+    EXPECT_NE(output.find("\"playing\":false"), std::string::npos);
+    EXPECT_NE(output.find("\"evaluationOffsetUs\":250000"), std::string::npos);
+    EXPECT_NE(output.find("\"evaluationOffsetUs\":-250000"), std::string::npos);
+    EXPECT_NE(output.find("\"inkPathData\":"), std::string::npos);
+    EXPECT_NE(output.find("\"animationId\":\"cardClock\""), std::string::npos);
+    EXPECT_EQ(output.find("\"animationId\":\"defaultClock\"") != std::string::npos,
+              selection != "named");
+    EXPECT_EQ(output.find("\"animationId\":\"namedClock\"") != std::string::npos,
+              selection != "default");
+  }
+}
+
+CLI_TEST(PAGXCliTest, Render_SvgSourceMetadataValidatesProtocol) {
+  auto inputPath = TestResourcePath("svg_browser_clock_scopes.pagx");
+  auto outputPath = TempDir() + "/SVGSource_Invalid.json";
+  const std::string previous = "previous source witness";
+  {
+    std::ofstream output(outputPath);
+    output << previous;
+  }
+  StreamCapture err(std::cerr);
+  EXPECT_NE(CallRun(pagx::cli::RunRender, {"render", inputPath, "--svg-source-witness", outputPath,
+                                           "--svg-source-metadata-only"}),
+            0);
+  EXPECT_NE(CallRun(pagx::cli::RunRender,
+                    {"render", inputPath, "--svg-reference", "--svg-source-metadata-only"}),
+            0);
+  EXPECT_NE(CallRun(pagx::cli::RunRender,
+                    {"render", inputPath, "--svg-reference", "--svg-source-witness", outputPath,
+                     "--svg-source-metadata-only", "--svg-animation", "unmountedClock"}),
+            0);
+  EXPECT_EQ(ReadFile(outputPath), previous);
+}
+
+CLI_TEST(PAGXCliTest, Render_SvgSourceStaticAndSuppliedFontMetadata) {
+  auto inputPath = TestResourcePath("svg_browser_font_supplied.pagx");
+  auto sansPath = ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf");
+  auto serifPath = ProjectPath::Absolute("resources/font/NotoSerifSC-Regular.otf");
+  auto outputPath = TempDir() + "/SVGSource_Fonts.json";
+  ASSERT_EQ(CallRun(pagx::cli::RunRender,
+                    {"render", inputPath, "--svg-reference", "--svg-no-animation", "--font",
+                     sansPath, "--font", serifPath, "--svg-source-witness", outputPath,
+                     "--svg-source-metadata-only", "--background", "#FFFFFF"}),
+            0);
+  auto output = ReadFile(outputPath);
+  EXPECT_NE(output.find("\"stateSource\":\"template-static\""), std::string::npos);
+  EXPECT_NE(output.find("\"timeUs\":0"), std::string::npos);
+  EXPECT_NE(output.find("\"clocks\":[]"), std::string::npos);
+  EXPECT_NE(output.find("\"kind\":\"glyph\""), std::string::npos);
+  EXPECT_NE(output.find("\"family\":\"Noto Sans SC\""), std::string::npos);
+  EXPECT_NE(output.find("\"family\":\"Noto Serif SC\""), std::string::npos);
+  EXPECT_NE(output.find("\"fontResourceId\":"), std::string::npos);
+}
+
+CLI_TEST(PAGXCliTest, Export_SvgSuppliedFontsMatchSDK) {
+  auto inputPath = TestResourcePath("svg_browser_font_supplied.pagx");
+  auto sansPath = ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf");
+  auto serifPath = ProjectPath::Absolute("resources/font/NotoSerifSC-Regular.otf");
+  for (const auto& textMode : {std::string("native"), std::string("fidelity")}) {
+    auto document = pagx::PAGXImporter::FromFile(inputPath);
+    ASSERT_NE(document, nullptr);
+    pagx::FontConfig fontConfig = document->fontConfig();
+    fontConfig.registerFont(sansPath, 0);
+    fontConfig.registerFont(serifPath, 0);
+    pagx::SVGExporter::Options options = {};
+    options.exportAnimation = false;
+    options.fontConfig = &fontConfig;
+    options.textMode =
+        textMode == "native" ? pagx::SVGTextExportMode::Native : pagx::SVGTextExportMode::Fidelity;
+    auto expected = pagx::SVGExporter::ToSVG(*document, options);
+    ASSERT_FALSE(expected.empty());
+    auto outputPath = TempDir() + "/ExportSVG_Fonts_" + textMode + ".svg";
+    ASSERT_EQ(CallRun(pagx::cli::RunExport,
+                      {"export", "--input", inputPath, "--output", outputPath, "--svg-no-animation",
+                       "--svg-text-mode", textMode, "--font", sansPath, "--font", serifPath}),
+              0);
+    EXPECT_EQ(ReadFile(outputPath), expected);
+  }
+}
+
+CLI_TEST(PAGXCliTest, Export_SvgInvalidFontPreservesOutput) {
+  auto inputPath = TestResourcePath("svg_browser_font_supplied.pagx");
+  auto outputPath = TempDir() + "/ExportSVG_InvalidFont.svg";
+  const std::string previous = "previous successful output";
+  {
+    std::ofstream output(outputPath);
+    output << previous;
+  }
+  StreamCapture err(std::cerr);
+  EXPECT_NE(
+      CallRun(pagx::cli::RunExport, {"export", "--input", inputPath, "--output", outputPath,
+                                     "--svg-no-animation", "--font", "missing-browser-font.otf"}),
+      0);
+  EXPECT_NE(err.str().find("failed to load font"), std::string::npos);
+  EXPECT_EQ(ReadFile(outputPath), previous);
+}
+
+CLI_TEST(PAGXCliTest, Export_FontRejectsUnconsumedFormat) {
+  auto inputPath = TestResourcePath("svg_browser_font_supplied.pagx");
+  auto fontPath = ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf");
+  StreamCapture err(std::cerr);
+  EXPECT_NE(CallRun(pagx::cli::RunExport,
+                    {"export", "--input", inputPath, "--format", "html", "--font", fontPath}),
+            0);
+  EXPECT_NE(err.str().find("--font requires SVG output"), std::string::npos);
 }
 
 CLI_TEST(PAGXCliTest, Export_PagxToSvg_Scale) {

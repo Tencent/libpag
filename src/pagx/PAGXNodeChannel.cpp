@@ -1244,7 +1244,7 @@ static bool IsValidNumericAnimationValue(const KeyValue& value) {
     return IsFiniteMatrix(*matrix);
   }
   if (const auto* matrix = std::get_if<Matrix3D>(&value)) {
-    return IsInvertibleMatrix3D(*matrix);
+    return IsFiniteMatrix3D(*matrix);
   }
   return true;
 }

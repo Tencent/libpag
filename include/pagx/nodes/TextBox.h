@@ -98,7 +98,10 @@ class TextBox : public Group {
  private:
   TextBox() = default;
 
+  void applyTextLayout(const std::vector<Element*>& textElements, LayoutContext* context) const;
+
   friend class PAGXDocument;
+  friend class TextLayout;
 };
 
 }  // namespace pagx

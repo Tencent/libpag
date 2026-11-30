@@ -97,6 +97,13 @@
 #include "utils/TestUtils.h"
 
 namespace pag {
+
+// Native text keeps the authored string and needs the environment to resolve the same face.
+static pagx::SVGExportOptions NativeTextOptions() {
+  pagx::SVGExportOptions options = {};
+  options.textMode = pagx::SVGTextExportMode::Native;
+  return options;
+}
 using namespace tgfx;
 
 static std::string SaveFile(const std::string& content, const std::string& key) {
@@ -228,7 +235,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_Text) {
   layer->contents.push_back(group);
   doc->layers.push_back(layer);
 
-  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  pagx::SVGExportOptions nativeOptions = {};
+  nativeOptions.textMode = pagx::SVGTextExportMode::Native;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, nativeOptions);
   EXPECT_NE(svg.find("<text"), std::string::npos);
   EXPECT_NE(svg.find("Hello SVG Export"), std::string::npos);
   EXPECT_NE(svg.find("font-family=\"Arial\""), std::string::npos);
@@ -1593,6 +1602,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_WritingModeVertical) {
   doc->layers.push_back(layer);
 
   pagx::SVGExportOptions options;
+
+  options.textMode = pagx::SVGTextExportMode::Native;
   auto svg = pagx::SVGExporter::ToSVG(*doc, options);
   EXPECT_NE(svg.find("writing-mode=\"vertical-rl\""), std::string::npos);
   SaveFile(svg, "PAGXSVGTest/svg_export_writing_mode_vertical.svg");
@@ -1636,6 +1647,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_WritingModeVerticalJustifyEmitsTextLength) {
   doc->layers.push_back(layer);
 
   pagx::SVGExportOptions options;
+
+  options.textMode = pagx::SVGTextExportMode::Native;
   auto svg = pagx::SVGExporter::ToSVG(*doc, options);
   EXPECT_NE(svg.find("writing-mode=\"vertical-rl\""), std::string::npos);
   EXPECT_NE(svg.find("textLength="), std::string::npos);
@@ -1725,6 +1738,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_ImagePatternRepeat) {
   pattern->image = image;
   pattern->tileModeX = pagx::TileMode::Repeat;
   pattern->tileModeY = pagx::TileMode::Repeat;
+  pattern->mipmapMode = pagx::MipmapMode::None;
   pattern->matrix = {0.5f, 0.0f, 0.0f, 0.5f, 0.0f, 0.0f};
 
   auto* fill = doc->makeNode<pagx::Fill>();
@@ -1803,7 +1817,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_ImagePatternMirror) {
     messages += diagnostic.reasonCode + ": " + diagnostic.message + "\n";
   }
   // Should contain baked pattern with data URI
-  EXPECT_NE(svg.find("<pattern"), std::string::npos) << messages;
+  EXPECT_EQ(svg.find("<pattern"), std::string::npos) << messages;
+  EXPECT_NE(svg.find("<image"), std::string::npos) << messages;
   EXPECT_NE(svg.find("data:image/png;base64,"), std::string::npos) << messages;
   SaveFile(svg, "PAGXSVGTest/svg_export_imagepattern_mirror.svg");
 }
@@ -1836,7 +1851,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_ImagePatternClamp) {
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
   // Should contain baked pattern with data URI
-  EXPECT_NE(svg.find("<pattern"), std::string::npos);
+  EXPECT_EQ(svg.find("<pattern"), std::string::npos);
+  EXPECT_NE(svg.find("<image"), std::string::npos);
   EXPECT_NE(svg.find("data:image/png;base64,"), std::string::npos);
   SaveFile(svg, "PAGXSVGTest/svg_export_imagepattern_clamp.svg");
 }
@@ -1856,6 +1872,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_ImagePatternDecal) {
   pattern->image = image;
   pattern->tileModeX = pagx::TileMode::Decal;
   pattern->tileModeY = pagx::TileMode::Decal;
+  pattern->mipmapMode = pagx::MipmapMode::None;
   pattern->matrix = {0.5f, 0.0f, 0.0f, 0.5f, 0.0f, 0.0f};
 
   auto* fill = doc->makeNode<pagx::Fill>();
@@ -1889,6 +1906,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_ImagePatternMixedModes) {
   pattern->image = image;
   pattern->tileModeX = pagx::TileMode::Mirror;
   pattern->tileModeY = pagx::TileMode::Repeat;
+  pattern->mipmapMode = pagx::MipmapMode::None;
   pattern->matrix = {0.5f, 0.0f, 0.0f, 0.5f, 0.0f, 0.0f};
 
   auto* fill = doc->makeNode<pagx::Fill>();
@@ -1900,7 +1918,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_ImagePatternMixedModes) {
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
   // Should contain baked pattern due to Mirror in X
-  EXPECT_NE(svg.find("<pattern"), std::string::npos);
+  EXPECT_EQ(svg.find("<pattern"), std::string::npos);
+  EXPECT_NE(svg.find("<image"), std::string::npos);
   EXPECT_NE(svg.find("data:image/png;base64,"), std::string::npos);
   SaveFile(svg, "PAGXSVGTest/svg_export_imagepattern_mixed.svg");
 }
@@ -2936,6 +2955,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_MaskContour) {
 
   auto* user = doc->makeNode<pagx::Layer>();
   user->mask = maskLayer;
+  user->children.push_back(maskLayer);
   user->maskType = pagx::MaskType::Contour;
   auto* rect = doc->makeNode<pagx::Rectangle>();
   rect->position = {100, 100};
@@ -2966,6 +2986,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_NestedMaskAppliesInnerCoverage) {
   outerRect->size = {140, 140};
   outer->contents = {outerRect, MakeSolidFillSVG(doc.get(), 1, 1, 1)};
   outer->mask = inner;
+  outer->children.push_back(inner);
   outer->maskType = pagx::MaskType::Alpha;
 
   auto* owner = doc->makeNode<pagx::Layer>("owner");
@@ -2974,6 +2995,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_NestedMaskAppliesInnerCoverage) {
   rect->size = {160, 160};
   owner->contents = {rect, MakeSolidFillSVG(doc.get(), 1, 0, 0)};
   owner->mask = outer;
+  owner->children.push_back(outer);
   doc->layers.push_back(owner);
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
@@ -3033,6 +3055,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_MaskContourWithStrokeUsesAlphaMask) {
 
   auto* user = doc->makeNode<pagx::Layer>("user");
   user->mask = maskLayer;
+  user->children.push_back(maskLayer);
   user->maskType = pagx::MaskType::Contour;
   auto* rect = doc->makeNode<pagx::Rectangle>("rect");
   rect->position = {100, 100};
@@ -3101,6 +3124,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_MaskContourWithScrollRectCoexist) {
 
   auto* user = doc->makeNode<pagx::Layer>();
   user->mask = maskLayer;
+  user->children.push_back(maskLayer);
   user->maskType = pagx::MaskType::Contour;
   user->hasScrollRect = true;
   user->scrollRect = {10, 20, 200, 150};
@@ -3141,6 +3165,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_MaskAlpha) {
   rect->size = {180, 180};
   user->contents.push_back(rect);
   user->contents.push_back(MakeSolidFillSVG(doc.get(), 0.5f, 0.5f, 0.1f));
+  user->children.push_back(maskLayer);
   doc->layers.push_back(user);
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
@@ -3457,6 +3482,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_ImagePatternRotatedMatrix) {
   pattern->image = image;
   pattern->tileModeX = pagx::TileMode::Decal;
   pattern->tileModeY = pagx::TileMode::Decal;
+  pattern->mipmapMode = pagx::MipmapMode::None;
   pattern->scaleMode = pagx::ScaleMode::None;
   // Matrix carrying skew so b/c are non-zero -> ComputePlacedImageRectSVG returns false.
   pattern->matrix = {1.0f, 0.5f, 0.5f, 1.0f, 10.0f, 20.0f};
@@ -3658,6 +3684,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextMultiLine) {
   doc->layers.push_back(layer);
 
   pagx::SVGExporter::Options opts;
+
+  opts.textMode = pagx::SVGTextExportMode::Native;
   auto svg = pagx::SVGExporter::ToSVG(*doc, opts);
   EXPECT_NE(svg.find("<text"), std::string::npos);
 }
@@ -3684,6 +3712,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextInContainer) {
   doc->layers.push_back(layer);
 
   pagx::SVGExporter::Options opts;
+
+  opts.textMode = pagx::SVGTextExportMode::Native;
   auto svg = pagx::SVGExporter::ToSVG(*doc, opts);
   EXPECT_NE(svg.find("<text"), std::string::npos);
 }
@@ -4456,7 +4486,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TrimPathOnEllipse) {
  * argument, and applies that. Regression: if entry.alpha sneaks back in, the outer fill would
  * be emitted with `fill-opacity="0.5"` or equivalent.
  */
-PAGX_TEST(PAGXSVGTest, SVGExport_PaintersOutsideGroupApplyGroupAlpha) {
+PAGX_TEST(PAGXSVGTest, SVGExport_PaintersOutsideGroupIgnoreGroupAlpha) {
   auto doc = pagx::PAGXDocument::Make(200, 200);
   auto* layer = doc->makeNode<pagx::Layer>();
   auto* group = doc->makeNode<pagx::Group>();
@@ -4466,12 +4496,14 @@ PAGX_TEST(PAGXSVGTest, SVGExport_PaintersOutsideGroupApplyGroupAlpha) {
   rect->size = {80, 80};
   group->elements.push_back(rect);
   layer->contents.push_back(group);
-  // Painter lives in the layer scope, OUTSIDE the group; the geometry keeps the group's alpha.
+  // The painter sits outside the group, so the group alpha must not reach it: the geometry travels
+  // up with its final matrix only.
   layer->contents.push_back(MakeSolidFillSVG(doc.get(), 1.0f, 0.0f, 0.0f));
   doc->layers.push_back(layer);
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
-  EXPECT_NE(svg.find("fill-opacity=\"0.5\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("fill-opacity=\"1\""), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("fill-opacity=\"0.5\""), std::string::npos) << svg;
 }
 
 /**
@@ -4495,6 +4527,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_MaskOuterTransformIsolation) {
 
   auto* user = doc->makeNode<pagx::Layer>();
   user->mask = maskLayer;
+  user->children.push_back(maskLayer);
   user->maskType = pagx::MaskType::Alpha;
   // Non-identity transform: position the layer 50 pixels right and down.
   user->matrix = pagx::Matrix::Translate(50, 50);
@@ -4614,6 +4647,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_SharedMaskLayerDifferentMaskTypesEmitDistinctDe
   maskLayer->contents.push_back(MakeSolidFillSVG(doc.get(), 1, 1, 1));
 
   auto* alphaOwner = doc->makeNode<pagx::Layer>();
+
+  doc->layers.push_back(maskLayer);
   alphaOwner->mask = maskLayer;
   alphaOwner->maskType = pagx::MaskType::Alpha;
   auto* alphaRect = doc->makeNode<pagx::Rectangle>();
@@ -4683,6 +4718,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_SharedMaskLayerSameMaskTypeReusesSingleDef) {
   maskRect->size = {80, 80};
   maskLayer->contents.push_back(maskRect);
   maskLayer->contents.push_back(MakeSolidFillSVG(doc.get(), 1, 1, 1));
+  doc->layers.push_back(maskLayer);
 
   for (int i = 0; i < 3; ++i) {
     auto* owner = doc->makeNode<pagx::Layer>();
@@ -4697,7 +4733,6 @@ PAGX_TEST(PAGXSVGTest, SVGExport_SharedMaskLayerSameMaskTypeReusesSingleDef) {
   }
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
-
   size_t maskOpenCount = 0;
   size_t pos = 0;
   while ((pos = svg.find("<mask ", pos)) != std::string::npos) {
@@ -4733,6 +4768,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_SharedMaskLayerMaskAndContourEmitDistinctDefs) 
   maskLayer->contents.push_back(MakeSolidFillSVG(doc.get(), 1, 1, 1));
 
   auto* alphaOwner = doc->makeNode<pagx::Layer>();
+
+  doc->layers.push_back(maskLayer);
   alphaOwner->mask = maskLayer;
   alphaOwner->maskType = pagx::MaskType::Alpha;
   auto* alphaRect = doc->makeNode<pagx::Rectangle>();
@@ -5867,6 +5904,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimNativeTextBoxPosition) {
   AttachTimeline(layer, "anim");
 
   pagx::SVGExportOptions options = {};
+
+  options.textMode = pagx::SVGTextExportMode::Native;
   auto svg = pagx::SVGExporter::ToSVG(*doc, options);
   EXPECT_NE(svg.find("<text"), std::string::npos) << svg;
   EXPECT_NE(svg.find("animateTransform"), std::string::npos) << svg;
@@ -8457,7 +8496,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextBoxGlyphRunWithoutOutlinesWarns) {
   doc->layers.push_back(layer);
 
   std::vector<std::string> warnings;
-  auto svg = pagx::SVGExporter::ToSVG(*doc, {}, &warnings);
+  auto svg = pagx::SVGExporter::ToSVG(*doc, NativeTextOptions(), &warnings);
   EXPECT_FALSE(svg.empty());
   bool warned = false;
   for (const auto& warning : warnings) {
@@ -8652,7 +8691,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_HiddenOverflowDropsAllLines) {
   doc->layers.push_back(layer);
 
   std::vector<std::string> warnings;
-  auto svg = pagx::SVGExporter::ToSVG(*doc, {}, &warnings);
+  auto svg = pagx::SVGExporter::ToSVG(*doc, NativeTextOptions(), &warnings);
   EXPECT_EQ(svg.find("<text"), std::string::npos);
   bool warned = false;
   for (const auto& warning : warnings) {
@@ -8692,6 +8731,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextBoxAnchorUsesResolvedWidth) {
   doc->applyLayout();
 
   pagx::SVGExportOptions options = {};
+
+  options.textMode = pagx::SVGTextExportMode::Native;
   auto svg = pagx::SVGExporter::ToSVG(*doc, options);
   SaveFile(svg, "PAGXSVGTest/svg_export_textbox_resolved_width.svg");
   EXPECT_NE(svg.find(" x=\"240\""), std::string::npos);
@@ -8719,7 +8760,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_HiddenOverflowWithZeroResolvedHeightDropsAllLin
   doc->layers.push_back(layer);
 
   std::vector<std::string> warnings;
-  auto svg = pagx::SVGExporter::ToSVG(*doc, {}, &warnings);
+  auto svg = pagx::SVGExporter::ToSVG(*doc, NativeTextOptions(), &warnings);
   EXPECT_EQ(svg.find("<text"), std::string::npos);
   bool warned = false;
   for (const auto& warning : warnings) {
@@ -8766,13 +8807,14 @@ PAGX_TEST(PAGXSVGTest, SVGExport_NativeTextCarriesFauxStyle) {
   auto* layer = doc->makeNode<pagx::Layer>("layer");
   auto* text = doc->makeNode<pagx::Text>("run");
   text->text = "Hi";
+  text->fontFamily = "Arial";
   text->fontSize = 20;
   text->fauxBold = true;
   text->fauxItalic = true;
   layer->contents = {text, MakeSolidFillSVG(doc.get(), 0, 0, 0)};
   doc->layers.push_back(layer);
 
-  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  auto svg = pagx::SVGExporter::ToSVG(*doc, NativeTextOptions());
   EXPECT_NE(svg.find("<text"), std::string::npos);
   EXPECT_NE(svg.find("font-weight=\"bold\""), std::string::npos);
   EXPECT_NE(svg.find("font-style=\"italic\""), std::string::npos);
@@ -9666,7 +9708,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_KeepsAuthoredLayoutUntouched) {
   doc->layers.push_back(layer);
   ASSERT_FALSE(doc->isLayoutApplied());
 
-  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  auto svg = pagx::SVGExporter::ToSVG(*doc, NativeTextOptions());
   ASSERT_FALSE(svg.empty()) << svg;
   EXPECT_NE(svg.find(">Hi<"), std::string::npos) << svg;
   EXPECT_EQ(text->textBounds().width, 0.0f);
@@ -9701,6 +9743,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_ReLayoutsAfterConstraintEdit) {
   doc->applyLayout();
 
   pagx::SVGExportOptions options = {};
+
+  options.textMode = pagx::SVGTextExportMode::Native;
   auto before = pagx::SVGExporter::ToSVG(*doc, options);
   EXPECT_NE(before.find(" x=\"90\""), std::string::npos);
 
@@ -9759,7 +9803,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_NativeTextBoxKeepsNonTextGeometry) {
   layer->contents = {box};
   doc->layers.push_back(layer);
 
-  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  auto svg = pagx::SVGExporter::ToSVG(*doc, NativeTextOptions());
   EXPECT_NE(svg.find("<rect"), std::string::npos) << svg;
   EXPECT_NE(svg.find("Hi"), std::string::npos) << svg;
 }
@@ -9779,6 +9823,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextBoxPreservesWhitespace) {
   doc->layers.push_back(layer);
 
   pagx::SVGExportOptions options = {};
+
+  options.textMode = pagx::SVGTextExportMode::Native;
   auto svg = pagx::SVGExporter::ToSVG(*doc, options);
   EXPECT_NE(svg.find("xml:space=\"preserve\""), std::string::npos);
   EXPECT_NE(svg.find("A  B"), std::string::npos);
@@ -9801,6 +9847,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextBoxTabUsesLayoutPosition) {
   doc->layers.push_back(layer);
 
   pagx::SVGExportOptions options = {};
+
+  options.textMode = pagx::SVGTextExportMode::Native;
   auto svg = pagx::SVGExporter::ToSVG(*doc, options);
   EXPECT_EQ(svg.find('\t'), std::string::npos);
   size_t tspanCount = 0;
@@ -9828,6 +9876,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextBoxRTLBaseDirection) {
   doc->layers.push_back(layer);
 
   pagx::SVGExportOptions options = {};
+
+  options.textMode = pagx::SVGTextExportMode::Native;
   auto svg = pagx::SVGExporter::ToSVG(*doc, options);
   EXPECT_NE(svg.find("direction=\"rtl\""), std::string::npos);
   EXPECT_NE(svg.find("x=\"100\""), std::string::npos);
@@ -9851,6 +9901,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextBoxCJKJustifyUsesTextLength) {
   doc->layers.push_back(layer);
 
   pagx::SVGExportOptions options = {};
+
+  options.textMode = pagx::SVGTextExportMode::Native;
   auto svg = pagx::SVGExporter::ToSVG(*doc, options);
   EXPECT_NE(svg.find("textLength="), std::string::npos);
   EXPECT_NE(svg.find("lengthAdjust=\"spacing\""), std::string::npos);
@@ -10023,7 +10075,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextBoxRunKeepsGroupTransform) {
   layer->contents = {box};
   doc->layers.push_back(layer);
 
-  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  auto svg = pagx::SVGExporter::ToSVG(*doc, NativeTextOptions());
   EXPECT_NE(svg.find("matrix(1,0,0,1,50,0)"), std::string::npos);
 }
 
@@ -10112,6 +10164,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_ImagePatternNearestFilter) {
   auto* pattern = doc->makeNode<pagx::ImagePattern>();
   pattern->image = image;
   pattern->filterMode = pagx::FilterMode::Nearest;
+  pattern->mipmapMode = pagx::MipmapMode::None;
   auto* fill = doc->makeNode<pagx::Fill>();
   fill->color = pattern;
   layer->contents = {rect, fill};
@@ -10216,6 +10269,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_StandaloneTextWhitespaceAndRTL) {
   doc->layers.push_back(layer);
 
   pagx::SVGExportOptions options = {};
+
+  options.textMode = pagx::SVGTextExportMode::Native;
   auto svg = pagx::SVGExporter::ToSVG(*doc, options);
   EXPECT_NE(svg.find("xml:space=\"preserve\""), std::string::npos);
 
@@ -10294,18 +10349,18 @@ PAGX_TEST(PAGXSVGTest, SVGExport_RasterPixelBudgetSkipsBake) {
   EXPECT_TRUE(found);
 }
 
-// A Group's alpha has to survive until the painter that draws its geometry, even when that painter
-// sits outside the Group.
-PAGX_TEST(PAGXSVGTest, SVGExport_GroupAlphaReachesOuterPainter) {
+// A Group's alpha belongs to the painters inside that Group; geometry that travels further up keeps
+// its final matrix but not the alpha.
+PAGX_TEST(PAGXSVGTest, SVGExport_GroupAlphaAppliesToInternalPainters) {
   auto doc = pagx::PAGXDocument::Make(200, 100);
   auto* layer = doc->makeNode<pagx::Layer>("layer");
   auto* group = doc->makeNode<pagx::Group>("group");
   group->alpha = 0.5f;
-  auto* text = doc->makeNode<pagx::Text>("run");
-  text->text = "Hi";
-  text->fontSize = 20;
-  group->elements = {text};
-  layer->contents = {group, MakeSolidFillSVG(doc.get(), 0, 0, 0)};
+  auto* rect = doc->makeNode<pagx::Rectangle>("rect");
+  rect->position = {100, 50};
+  rect->size = {40, 30};
+  group->elements = {rect, MakeSolidFillSVG(doc.get(), 0, 0, 0)};
+  layer->contents = {group};
   doc->layers.push_back(layer);
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);

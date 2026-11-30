@@ -21,6 +21,7 @@
 #include "pagx/TextLayout.h"
 #include "pagx/TextLayoutParams.h"
 #include "pagx/nodes/LayoutNode.h"
+#include "pagx/utils/TextUtils.h"
 
 namespace pagx {
 
@@ -56,7 +57,8 @@ void TextBox::onMeasure(LayoutContext* context) {
   }
   auto params = MakeTextLayoutParams(this, boxW, boxH);
   std::vector<Text*> childText = {};
-  TextLayout::CollectTextElements(elements, childText);
+  std::vector<tgfx::Matrix> matrices = {};
+  TextLayout::CollectScopeTextElements(elements, childText, matrices);
   auto result = TextLayout::Layout(TextLayout::MakeElements(childText), params, context);
   preferredWidth() = std::isnan(width) ? result.bounds.width : width;
   preferredHeight() = std::isnan(height) ? result.bounds.height : height;
@@ -107,7 +109,8 @@ void TextBox::setLayoutSize(LayoutContext* context, float targetWidth, float tar
         hasPadding ? std::max(0.0f, layoutHeight() - padding.top - padding.bottom) : layoutHeight();
     auto params = MakeTextLayoutParams(this, boxW, boxH);
     std::vector<Text*> childText = {};
-    TextLayout::CollectTextElements(elements, childText);
+    std::vector<tgfx::Matrix> matrices = {};
+    TextLayout::CollectScopeTextElements(elements, childText, matrices);
     auto result = TextLayout::Layout(TextLayout::MakeElements(childText), params, context);
     // Measurement result: keep un-rounded so the TextBox mirrors the exact typeset extent.
     // Rounding is reserved for layout-allocation sites (see LayoutNode::setLayoutSize contract).
@@ -128,26 +131,38 @@ void TextBox::setLayoutSize(LayoutContext* context, float targetWidth, float tar
 }
 
 void TextBox::updateLayout(LayoutContext* context) {
-  bool hasPadding = !padding.isZero();
-  float cw =
-      hasPadding ? std::max(0.0f, layoutWidth() - padding.left - padding.right) : layoutWidth();
-  float ch =
-      hasPadding ? std::max(0.0f, layoutHeight() - padding.top - padding.bottom) : layoutHeight();
   // Non-Text elements: constraint layout with padding.
   auto nodes = CollectLayoutNodes(elements, true);
   for (auto* node : nodes) {
     node->updateSize(context);
   }
   PerformConstraintLayout(nodes, layoutWidth(), layoutHeight(), padding, context);
-  // Text elements: typeset with inset bounds, then offset positions by padding.
-  auto params = MakeTextLayoutParams(this, cw, ch);
+  applyTextLayout(elements, context);
+}
+
+void TextBox::applyTextLayout(const std::vector<Element*>& textElements,
+                              LayoutContext* context) const {
+  auto* modifier = FindModifierTextBox(textElements);
+  if (modifier != nullptr && modifier != this) {
+    modifier->applyTextLayout(textElements, context);
+    return;
+  }
+  bool hasPadding = !padding.isZero();
+  auto params = MakeTextBoxParams(this);
   std::vector<Text*> childText = {};
-  TextLayout::CollectTextElements(elements, childText);
+  std::vector<tgfx::Matrix> matrices = {};
+  TextLayout::CollectScopeTextElements(textElements, childText, matrices);
   auto result = TextLayout::Layout(TextLayout::MakeElements(childText), params, context);
   for (size_t i = 0; i < childText.size(); i++) {
     auto* text = childText[i];
     text->textBounds() = result.getTextBounds(text);
+    text->textScale() = 1;
+    text->glyphData()->layoutStatus = result.getTextStatus(text);
+    text->glyphData()->embeddedGlyphRuns = result.embeddedGlyphRuns;
+    text->glyphData()->layoutStorage = result.storage;
     text->glyphData()->layoutRuns = result.extractLayoutRuns(text);
+    text->glyphData()->textBlob = nullptr;
+    text->glyphData()->anchors.clear();
     if (hasPadding) {
       text->textBounds().x += padding.left;
       text->textBounds().y += padding.top;

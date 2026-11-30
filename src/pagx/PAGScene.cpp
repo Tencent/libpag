@@ -519,7 +519,9 @@ bool PAGScene::draw(const std::shared_ptr<PAGSurface>& surface, bool autoClear) 
     return false;
   }
   flushDataBinds();
-  flushTextHolders();
+  if (!flushTextHolders()) {
+    return false;
+  }
   auto& drawable = surface->drawable;
   auto device = drawable->getDevice();
   if (device == nullptr) {
@@ -576,16 +578,18 @@ void PAGScene::flushDataBinds() {
   if (_rootComposition != nullptr) _rootComposition->updateDataBinds();
 }
 
-void PAGScene::flushTextHolders() {
+bool PAGScene::flushTextHolders() {
   if (document == nullptr) {
-    return;
+    return false;
   }
   auto* fontConfig = &document->_fontConfig;
-  for (auto& holder : textHolders) {
-    if (holder != nullptr) {
-      holder->flush(fontConfig);
+  bool success = true;
+  for (const auto& holder : textHolders) {
+    if (holder != nullptr && !holder->flush(fontConfig)) {
+      success = false;
     }
   }
+  return success;
 }
 
 void PAGScene::collectTextHolders() {
@@ -819,7 +823,7 @@ bool PAGScene::hasContentChanged() const {
   // iterated directly so the common case (no text reshape in the document) costs only a vector
   // size check.
   for (const auto& holder : textHolders) {
-    if (holder != nullptr && holder->isDirty()) {
+    if (holder != nullptr && (holder->isDirty() || holder->status() == TextLayoutStatus::Failed)) {
       return true;
     }
   }
@@ -834,7 +838,9 @@ std::unique_ptr<tgfx::Recording> Record(tgfx::Context* context,
     return nullptr;
   }
   scene->flushDataBinds();
-  scene->flushTextHolders();
+  if (!scene->flushTextHolders()) {
+    return nullptr;
+  }
   if (!scene->renderTo(surface, context, autoClear)) {
     return nullptr;
   }

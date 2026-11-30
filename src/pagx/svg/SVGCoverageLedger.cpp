@@ -17,6 +17,7 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "pagx/svg/SVGCoverageLedger.h"
+#include <algorithm>
 #include <string>
 #include <unordered_map>
 #include "pagx/PAGXChannelTable.h"
@@ -37,21 +38,28 @@ std::vector<SVGChannelEntry> BuildLedger() {
   entries.push_back({NodeType::Layer, "blendMode", S, "discrete mix-blend-mode style switch"});
   entries.push_back({NodeType::Layer, "x", S, "sampled into the layer matrix"});
   entries.push_back({NodeType::Layer, "y", S, "sampled into the layer matrix"});
-  entries.push_back({NodeType::Layer, "z", P, "3D, bake only"});
-  entries.push_back({NodeType::Layer, "rotation.x", P, "3D, bake only"});
-  entries.push_back({NodeType::Layer, "rotation.y", P, "3D, bake only"});
+  entries.push_back(
+      {NodeType::Layer, "z", S, "generated when the complete pose has affine projection"});
+  entries.push_back(
+      {NodeType::Layer, "rotation.x", S, "generated with a full-time affine projection proof"});
+  entries.push_back(
+      {NodeType::Layer, "rotation.y", S, "generated with a full-time affine projection proof"});
   entries.push_back({NodeType::Layer, "rotation.z", S, "sampled into the layer matrix"});
   entries.push_back({NodeType::Layer, "scale.x", S, "sampled into the layer matrix"});
   entries.push_back({NodeType::Layer, "scale.y", S, "sampled into the layer matrix"});
-  entries.push_back({NodeType::Layer, "scale.z", P, "3D, bake only"});
+  entries.push_back(
+      {NodeType::Layer, "scale.z", S, "generated with a full-time affine projection proof"});
   entries.push_back({NodeType::Layer, "skew.x", S, "sampled into the layer matrix"});
   entries.push_back({NodeType::Layer, "skew.y", S, "sampled into the layer matrix"});
-  entries.push_back({NodeType::Layer, "perspective", P, "3D, bake only"});
+  entries.push_back({NodeType::Layer, "perspective", S,
+                     "generated only for a provable plane-constant homogeneous divisor"});
   entries.push_back({NodeType::Layer, "matrix", S, "decomposed into four animateTransform tracks"});
-  entries.push_back({NodeType::Layer, "matrix3D", P, "3D, bake only"});
+  entries.push_back(
+      {NodeType::Layer, "matrix3D", S, "generated with a complete affine projection certificate"});
   entries.push_back({NodeType::Layer, "anchor.x", S, "sampled into the layer matrix"});
   entries.push_back({NodeType::Layer, "anchor.y", S, "sampled into the layer matrix"});
-  entries.push_back({NodeType::Layer, "anchor.z", P, "3D, bake only"});
+  entries.push_back(
+      {NodeType::Layer, "anchor.z", S, "generated with a full-time affine projection proof"});
 
   // Group / TextBox share the same animation contract.
   for (auto type : {NodeType::Group, NodeType::TextBox}) {
@@ -213,13 +221,16 @@ std::vector<SVGChannelEntry> BuildLedger() {
       {NodeType::GlassStyle, "lightAngle", P, "requires a finite-scene background bake"});
   entries.push_back(
       {NodeType::GlassStyle, "lightIntensity", P, "requires a finite-scene background bake"});
-  entries.push_back({NodeType::NoiseStyle, "size", S, "animate baseFrequency (1/size)"});
+  entries.push_back({NodeType::NoiseStyle, "size", P, "active noise requires a finite-scene bake"});
   entries.push_back(
       {NodeType::NoiseStyle, "density", P, "active noise requires a finite-scene bake"});
-  entries.push_back({NodeType::NoiseStyle, "seed", S, "animate feTurbulence seed"});
-  entries.push_back({NodeType::NoiseStyle, "color", S, "animate feFlood color"});
-  entries.push_back({NodeType::NoiseStyle, "firstColor", S, "animate feFlood color"});
-  entries.push_back({NodeType::NoiseStyle, "secondColor", S, "animate feFlood color"});
+  entries.push_back({NodeType::NoiseStyle, "seed", P, "active noise requires a finite-scene bake"});
+  entries.push_back(
+      {NodeType::NoiseStyle, "color", P, "active noise requires a finite-scene bake"});
+  entries.push_back(
+      {NodeType::NoiseStyle, "firstColor", P, "active noise requires a finite-scene bake"});
+  entries.push_back(
+      {NodeType::NoiseStyle, "secondColor", P, "active noise requires a finite-scene bake"});
   entries.push_back(
       {NodeType::NoiseStyle, "opacity", P, "per-mode compositing requires a finite-scene bake"});
 
@@ -243,13 +254,18 @@ std::vector<SVGChannelEntry> BuildLedger() {
   entries.push_back({NodeType::InnerShadowFilter, "color", S, "animate feColorMatrix values"});
   entries.push_back({NodeType::InnerShadowFilter, "shadowOnly", S, "discrete filter variant"});
   entries.push_back({NodeType::BlendFilter, "color", S, "animate feFlood flood-color"});
-  entries.push_back({NodeType::NoiseFilter, "size", S, "animate baseFrequency (1/size)"});
+  entries.push_back(
+      {NodeType::NoiseFilter, "size", P, "active noise requires a finite-scene bake"});
   entries.push_back(
       {NodeType::NoiseFilter, "density", P, "active noise requires a finite-scene bake"});
-  entries.push_back({NodeType::NoiseFilter, "seed", S, "animate feTurbulence seed"});
-  entries.push_back({NodeType::NoiseFilter, "color", S, "animate feFlood color"});
-  entries.push_back({NodeType::NoiseFilter, "firstColor", S, "animate feFlood color"});
-  entries.push_back({NodeType::NoiseFilter, "secondColor", S, "animate feFlood color"});
+  entries.push_back(
+      {NodeType::NoiseFilter, "seed", P, "active noise requires a finite-scene bake"});
+  entries.push_back(
+      {NodeType::NoiseFilter, "color", P, "active noise requires a finite-scene bake"});
+  entries.push_back(
+      {NodeType::NoiseFilter, "firstColor", P, "active noise requires a finite-scene bake"});
+  entries.push_back(
+      {NodeType::NoiseFilter, "secondColor", P, "active noise requires a finite-scene bake"});
   entries.push_back(
       {NodeType::NoiseFilter, "opacity", P, "per-mode compositing requires a finite-scene bake"});
 
@@ -313,7 +329,7 @@ SVGChannelRepresentation RepresentationOf(const SVGChannelEntry& entry) {
       return channel == "alpha" ? SVGChannelRepresentation::Opacity
                                 : SVGChannelRepresentation::Attribute;
     case NodeType::Text:
-      return channel == "x" || channel == "y" ? SVGChannelRepresentation::Attribute
+      return channel == "x" || channel == "y" ? SVGChannelRepresentation::Transform
                                               : SVGChannelRepresentation::SampledData;
     case NodeType::TextModifier:
       return channel == "alpha" ? SVGChannelRepresentation::Attribute
@@ -324,6 +340,90 @@ SVGChannelRepresentation RepresentationOf(const SVGChannelEntry& entry) {
       return SVGChannelRepresentation::SampledData;
     default:
       return SVGChannelRepresentation::Attribute;
+  }
+}
+
+SVGChannelConsumer ConsumerOf(NodeType type, const std::string& channel) {
+  switch (type) {
+    case NodeType::Layer:
+      return IsLayerPoseChannel(channel) ? SVGChannelConsumer::LayerPose
+                                         : SVGChannelConsumer::LayerComposite;
+    case NodeType::Group:
+    case NodeType::TextBox:
+      return channel == "alpha" ? SVGChannelConsumer::Painter : SVGChannelConsumer::GroupPose;
+    case NodeType::Path:
+    case NodeType::Rectangle:
+    case NodeType::Ellipse:
+    case NodeType::Polystar:
+    case NodeType::TrimPath:
+    case NodeType::RoundCorner:
+    case NodeType::Repeater:
+      return SVGChannelConsumer::Geometry;
+    case NodeType::Text:
+    case NodeType::TextModifier:
+    case NodeType::RangeSelector:
+      return SVGChannelConsumer::PreparedText;
+    case NodeType::Fill:
+    case NodeType::Stroke:
+      return SVGChannelConsumer::Painter;
+    case NodeType::SolidColor:
+      return SVGChannelConsumer::ColorSource;
+    case NodeType::LinearGradient:
+    case NodeType::RadialGradient:
+    case NodeType::ConicGradient:
+    case NodeType::DiamondGradient:
+      return SVGChannelConsumer::Gradient;
+    case NodeType::ColorStop:
+      return SVGChannelConsumer::GradientStop;
+    case NodeType::ImagePattern:
+      return SVGChannelConsumer::ImageDictionary;
+    case NodeType::BlurFilter:
+    case NodeType::DropShadowFilter:
+    case NodeType::InnerShadowFilter:
+    case NodeType::BlendFilter:
+    case NodeType::NoiseFilter:
+    case NodeType::DropShadowStyle:
+    case NodeType::InnerShadowStyle:
+    case NodeType::NoiseStyle:
+    case NodeType::BackgroundBlurStyle:
+    case NodeType::GlassStyle:
+      return SVGChannelConsumer::Filter;
+    default:
+      return SVGChannelConsumer::None;
+  }
+}
+
+void CompleteDescriptor(SVGChannelDescriptor* descriptor) {
+  descriptor->consumer = ConsumerOf(descriptor->type, descriptor->channel);
+  descriptor->conditions = SVGChannelCondition::SerializedReconstruction;
+  if (descriptor->capability == SVGCapabilityClass::Generated) {
+    descriptor->conditions = descriptor->conditions | SVGChannelCondition::ContinuousProof;
+  }
+  descriptor->representations = {descriptor->representation};
+  switch (descriptor->consumer) {
+    case SVGChannelConsumer::LayerPose:
+      descriptor->conditions = descriptor->conditions | SVGChannelCondition::OrderedPose |
+                               SVGChannelCondition::AffineProjection;
+      break;
+    case SVGChannelConsumer::Geometry:
+    case SVGChannelConsumer::PreparedText:
+      descriptor->conditions = descriptor->conditions | SVGChannelCondition::PreparedGeometry;
+      descriptor->representations.push_back(SVGChannelRepresentation::SampledData);
+      break;
+    case SVGChannelConsumer::Painter:
+    case SVGChannelConsumer::ColorSource:
+    case SVGChannelConsumer::Gradient:
+    case SVGChannelConsumer::GradientStop:
+      descriptor->conditions = descriptor->conditions | SVGChannelCondition::PaintSpace;
+      break;
+    case SVGChannelConsumer::ImageDictionary:
+      descriptor->conditions = descriptor->conditions | SVGChannelCondition::FiniteDictionary;
+      break;
+    default:
+      break;
+  }
+  if (descriptor->type == NodeType::NoiseStyle || descriptor->type == NodeType::NoiseFilter) {
+    descriptor->conditions = descriptor->conditions | SVGChannelCondition::FullTimeNoOp;
   }
 }
 
@@ -344,7 +444,7 @@ bool IsBakeOnlyChannel(NodeType type, const std::string& channel) {
       return true;
     case NodeType::NoiseStyle:
     case NodeType::NoiseFilter:
-      return channel == "density" || channel == "opacity";
+      return true;
     default:
       return false;
   }
@@ -359,7 +459,7 @@ SVGCapabilityClass CapabilityOf(const SVGChannelEntry& entry,
     return IsBakeOnlyChannel(entry.type, entry.channel) ? SVGCapabilityClass::Baked
                                                         : SVGCapabilityClass::Unsupported;
   }
-  if (entry.type == NodeType::Layer && std::string(entry.channel) == "matrix") {
+  if (entry.type == NodeType::Layer && IsLayerPoseChannel(entry.channel)) {
     return SVGCapabilityClass::Generated;
   }
   if (entry.type == NodeType::Group || entry.type == NodeType::TextBox) {
@@ -370,13 +470,11 @@ SVGCapabilityClass CapabilityOf(const SVGChannelEntry& entry,
                                                                  : SVGCapabilityClass::Native;
 }
 
-SVGChannelPrerequisite PrerequisitesOf(NodeType type, const std::string& channel) {
+SVGChannelPrerequisite PrerequisitesOf(NodeType type) {
   auto result = SVGChannelPrerequisite::HostWriter | SVGChannelPrerequisite::LayoutApplied;
-  if (type == NodeType::Text || type == NodeType::TextBox) {
+  if (type == NodeType::Text || type == NodeType::TextBox || type == NodeType::TextModifier ||
+      type == NodeType::RangeSelector) {
     result = result | SVGChannelPrerequisite::TextLayout;
-  }
-  if (type == NodeType::Layer && IsLayerPoseChannel(channel)) {
-    result = result | SVGChannelPrerequisite::StableStaticTransform;
   }
   if (type == NodeType::Image || type == NodeType::ImagePattern) {
     result = result | SVGChannelPrerequisite::Resource;
@@ -387,8 +485,7 @@ SVGChannelPrerequisite PrerequisitesOf(NodeType type, const std::string& channel
 SVGChannelReject RejectsOf(SVGCapabilityClass capability) {
   auto result = SVGChannelReject::MissingTarget | SVGChannelReject::MissingWriter |
                 SVGChannelReject::UnsupportedOutput | SVGChannelReject::InvalidPayload |
-                SVGChannelReject::NonFinite | SVGChannelReject::DuplicateWrite |
-                SVGChannelReject::Budget;
+                SVGChannelReject::NonFinite | SVGChannelReject::Budget;
   if (capability == SVGCapabilityClass::Generated) {
     result = result | SVGChannelReject::UnprovenContinuity | SVGChannelReject::TopologyChange;
   } else if (capability == SVGCapabilityClass::Baked) {
@@ -422,8 +519,13 @@ SVGChannelDescriptor DescribeSVGChannel(NodeType type, const std::string& channe
   SVGChannelDescriptor descriptor = {};
   descriptor.type = type;
   descriptor.channel = channel;
-  descriptor.prerequisites = PrerequisitesOf(type, channel);
+  descriptor.prerequisites = PrerequisitesOf(type);
   descriptor.rejects = RejectsOf(SVGCapabilityClass::Unsupported);
+  const auto* definition = FindAnimationChannelDef(type, channel);
+  if (definition != nullptr) {
+    descriptor.authorType = definition->authorType;
+    descriptor.runtimeType = definition->runtimeType;
+  }
   size_t pointIndex = 0;
   bool pointIsX = false;
   if (type == NodeType::Path && ParsePathPointChannel(channel, &pointIndex, &pointIsX)) {
@@ -434,11 +536,24 @@ SVGChannelDescriptor DescribeSVGChannel(NodeType type, const std::string& channe
     descriptor.runtimeType = ChannelValueType::Float;
     descriptor.note = "table-external Path point family";
     descriptor.rejects = RejectsOf(descriptor.capability);
+    CompleteDescriptor(&descriptor);
+    return descriptor;
+  }
+  if (type == NodeType::ImagePattern && channel == "image") {
+    descriptor.status = SVGChannelStatus::Supported;
+    descriptor.capability = SVGCapabilityClass::Generated;
+    descriptor.representation = SVGChannelRepresentation::SampledData;
+    descriptor.authorType = ChannelValueType::ImageRef;
+    descriptor.runtimeType = ChannelValueType::PAGImage;
+    descriptor.note = "finite typed ImageRef resource dictionary";
+    descriptor.rejects = RejectsOf(descriptor.capability);
+    CompleteDescriptor(&descriptor);
     return descriptor;
   }
   const auto* entry = FindSVGChannelEntry(type, channel);
   if (entry == nullptr) {
     descriptor.note = "unclassified channel";
+    CompleteDescriptor(&descriptor);
     return descriptor;
   }
   descriptor.status = entry->status;
@@ -446,22 +561,49 @@ SVGChannelDescriptor DescribeSVGChannel(NodeType type, const std::string& channe
   descriptor.capability = CapabilityOf(*entry, descriptor.representation);
   descriptor.note = entry->note != nullptr ? entry->note : "";
   descriptor.rejects = RejectsOf(descriptor.capability);
-  const auto* definition = FindAnimationChannelDef(type, channel);
-  if (definition != nullptr) {
-    descriptor.authorType = definition->authorType;
-    descriptor.runtimeType = definition->runtimeType;
-  }
+  CompleteDescriptor(&descriptor);
   return descriptor;
 }
 
-bool IsSVGChannelSupported(NodeType type, const std::string& channel) {
-  size_t pointIndex = 0;
-  bool pointIsX = false;
-  if (type == NodeType::Path && ParsePathPointChannel(channel, &pointIndex, &pointIsX)) {
-    return true;
+bool ValidateSVGChannelOutput(const SVGChannelDescriptor& descriptor, SVGChannelConsumer consumer,
+                              SVGChannelRepresentation representation, ChannelValueType payload,
+                              std::string* reason) {
+  if (descriptor.status != SVGChannelStatus::Supported ||
+      descriptor.capability == SVGCapabilityClass::Baked ||
+      descriptor.capability == SVGCapabilityClass::Unsupported) {
+    if (reason != nullptr) {
+      *reason = descriptor.note.empty() ? "channel has no certified SVG output" : descriptor.note;
+    }
+    return false;
   }
-  const auto* entry = FindSVGChannelEntry(type, channel);
-  return entry != nullptr && entry->status == SVGChannelStatus::Supported;
+  if (descriptor.consumer == SVGChannelConsumer::None || descriptor.consumer != consumer) {
+    if (reason != nullptr) {
+      *reason = "channel was routed to a different output consumer";
+    }
+    return false;
+  }
+  if (std::find(descriptor.representations.begin(), descriptor.representations.end(),
+                representation) == descriptor.representations.end()) {
+    if (reason != nullptr) {
+      *reason = "channel was routed to an undeclared output representation";
+    }
+    return false;
+  }
+  if (payload != descriptor.authorType && payload != descriptor.runtimeType) {
+    if (reason != nullptr) {
+      *reason = "output payload does not match the descriptor schema";
+    }
+    return false;
+  }
+  return true;
+}
+
+bool IsSVGChannelSupported(NodeType type, const std::string& channel) {
+  auto descriptor = DescribeSVGChannel(type, channel);
+  return descriptor.status == SVGChannelStatus::Supported &&
+         descriptor.capability != SVGCapabilityClass::Baked &&
+         descriptor.capability != SVGCapabilityClass::Unsupported &&
+         descriptor.consumer != SVGChannelConsumer::None;
 }
 
 }  // namespace pagx

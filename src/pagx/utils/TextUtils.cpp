@@ -25,6 +25,8 @@
 #include "pagx/nodes/GlyphRun.h"
 #include "pagx/nodes/Image.h"
 #include "pagx/nodes/PathData.h"
+#include "renderer/ToTGFX.h"
+#include "renderer/UTF8Utils.h"
 
 namespace pagx {
 
@@ -40,6 +42,48 @@ const TextBox* FindModifierTextBox(const std::vector<Element*>& elements) {
   return nullptr;
 }
 
+GlyphRunPlacement ResolveGlyphRunPlacement(const GlyphRun& run, size_t index, float advance,
+                                           float cursorX) {
+  GlyphRunPlacement placement = {};
+  placement.position = {cursorX, run.y};
+  if (index < run.positions.size()) {
+    placement.position = {run.x + run.positions[index].x, run.y + run.positions[index].y};
+    if (index < run.xOffsets.size()) {
+      placement.position.x += run.xOffsets[index];
+    }
+  } else if (index < run.xOffsets.size()) {
+    placement.position.x = run.x + run.xOffsets[index];
+  }
+  if (index < run.anchors.size()) {
+    placement.anchorOffset = run.anchors[index];
+  }
+  placement.anchor = {advance * 0.5f + placement.anchorOffset.x, placement.anchorOffset.y};
+  bool hasRotation = index < run.rotations.size() && run.rotations[index] != 0;
+  bool hasSkew = index < run.skews.size() && run.skews[index] != 0;
+  bool hasScale =
+      index < run.scales.size() && (run.scales[index].x != 1 || run.scales[index].y != 1);
+  if (!hasRotation && !hasSkew && !hasScale) {
+    placement.transform = Matrix::Translate(placement.position.x, placement.position.y);
+    return placement;
+  }
+  auto matrix = tgfx::Matrix::MakeTrans(placement.position.x + placement.anchor.x,
+                                        placement.position.y + placement.anchor.y);
+  if (index < run.rotations.size()) {
+    matrix.preRotate(run.rotations[index]);
+  }
+  if (index < run.skews.size()) {
+    auto shear = tgfx::Matrix::I();
+    shear.setSkewX(-std::tan(pag::DegreesToRadians(run.skews[index])));
+    matrix.preConcat(shear);
+  }
+  if (index < run.scales.size()) {
+    matrix.preScale(run.scales[index].x, run.scales[index].y);
+  }
+  matrix.preTranslate(-placement.anchor.x, -placement.anchor.y);
+  placement.transform = FromTGFX(matrix);
+  return placement;
+}
+
 namespace {
 
 struct PositionedGlyph {
@@ -47,79 +91,6 @@ struct PositionedGlyph {
   Matrix transform;
   size_t glyphIndex = 0;
 };
-
-// Resolves the layer-space pen position for glyph `i` of `run`. The GlyphRun
-// exposes three positioning channels that take precedence in the order below;
-// only the highest-priority channel present for this glyph contributes.
-//   1. `positions[i]` — absolute offset from the run origin. When paired with
-//      `xOffsets[i]` the x-offset is additive on top.
-//   2. `xOffsets[i]` — absolute x offset from the run origin (y stays on the
-//      run baseline).
-//   3. Advance-accumulator fallback `currentX` — each glyph's pen position is
-//      the sum of all prior glyph advances in the same run.
-// `baseX`/`baseY` are the run origin (textPos + run->x / run->y) pre-hoisted
-// by WalkGlyphs so we don't re-add them per glyph.
-static void ResolveGlyphPosition(const GlyphRun* run, size_t i, float baseX, float baseY,
-                                 float currentX, float* posX, float* posY) {
-  if (i < run->positions.size()) {
-    *posX = baseX + run->positions[i].x;
-    *posY = baseY + run->positions[i].y;
-    if (i < run->xOffsets.size()) {
-      *posX += run->xOffsets[i];
-    }
-  } else if (i < run->xOffsets.size()) {
-    *posX = baseX + run->xOffsets[i];
-    *posY = baseY;
-  } else {
-    *posX = currentX;
-    *posY = baseY;
-  }
-}
-
-// Builds the layer-space transform for a single glyph, mirroring
-// GlyphRunRenderer::BuildTextBlob: the font scale is applied first, then the
-// pen translation, then (only if any of rotation/skew/glyph-scale is non-trivial)
-// the rotation/skew/scale are composed around T(pos)*T(anchor). Anchor lives in
-// user (post-font-scale) units. Matching this exact order is what keeps scaled
-// glyphs from collapsing onto each other in PPT/SVG output.
-static Matrix ComposeGlyphMatrix(const Glyph* glyph, const GlyphRun* run, size_t i, float scale,
-                                 float posX, float posY) {
-  Matrix glyphMatrix = Matrix::Scale(scale, scale);
-  glyphMatrix = Matrix::Translate(posX, posY) * glyphMatrix;
-
-  bool hasRotation = i < run->rotations.size() && run->rotations[i] != 0;
-  bool hasGlyphScale = i < run->scales.size() && (run->scales[i].x != 1 || run->scales[i].y != 1);
-  bool hasSkew = i < run->skews.size() && run->skews[i] != 0;
-
-  if (!hasRotation && !hasGlyphScale && !hasSkew) {
-    return glyphMatrix;
-  }
-
-  float anchorX = glyph->advance * 0.5f * scale;
-  float anchorY = 0;
-  if (i < run->anchors.size()) {
-    anchorX += run->anchors[i].x;
-    anchorY += run->anchors[i].y;
-  }
-
-  glyphMatrix = Matrix::Translate(anchorX, anchorY) * glyphMatrix;
-  if (hasRotation) {
-    glyphMatrix = Matrix::Rotate(run->rotations[i]) * glyphMatrix;
-  }
-  if (hasSkew) {
-    // Match GlyphRunRenderer::BuildTextBlob: skewX = -tan(angle). The
-    // sign is what makes positive skew tilt the glyph forward (top-right)
-    // once it's combined with the ascender-negative-Y glyph path coords.
-    Matrix shear = {};
-    shear.c = -std::tan(pag::DegreesToRadians(run->skews[i]));
-    glyphMatrix = shear * glyphMatrix;
-  }
-  if (hasGlyphScale) {
-    glyphMatrix = Matrix::Scale(run->scales[i].x, run->scales[i].y) * glyphMatrix;
-  }
-  glyphMatrix = Matrix::Translate(-anchorX, -anchorY) * glyphMatrix;
-  return glyphMatrix;
-}
 
 // Shared per-glyph walker — both ComputeGlyphPaths (vector outlines) and
 // ComputeGlyphImages (bitmap glyphs) need exactly the same positioning logic
@@ -160,7 +131,8 @@ static bool TryMakeGlyphPath(const Glyph* glyph, const Matrix& transform, GlyphP
   if (!glyph->path || glyph->path->isEmpty()) {
     return false;
   }
-  *out = {transform, glyph->path};
+  auto pathMatrix = transform * Matrix::Translate(glyph->offset.x, glyph->offset.y);
+  *out = {pathMatrix, glyph->path};
   return true;
 }
 
@@ -172,6 +144,9 @@ std::vector<GlyphPlacement> ComputeGlyphPlacements(
   std::vector<GlyphPlacement> result;
   size_t totalGlyphs = 0;
   for (const auto* run : text.glyphRuns) {
+    if (run == nullptr || run->glyphs.size() > std::numeric_limits<size_t>::max() - totalGlyphs) {
+      return {};
+    }
     totalGlyphs += run->glyphs.size();
   }
   result.reserve(totalGlyphs);
@@ -182,9 +157,7 @@ std::vector<GlyphPlacement> ComputeGlyphPlacements(
       continue;
     }
     float scale = run->fontSize / static_cast<float>(run->font->unitsPerEm);
-    float baseX = textPosX + run->x;
-    float baseY = textPosY + run->y;
-    float currentX = baseX;
+    float currentX = run->x;
     for (size_t i = 0; i < run->glyphs.size(); i++) {
       size_t currentGlyphIndex = glyphIndex++;
       uint16_t glyphID = run->glyphs[i];
@@ -199,19 +172,17 @@ std::vector<GlyphPlacement> ComputeGlyphPlacements(
       if (!glyph) {
         continue;
       }
-      float posX = 0;
-      float posY = 0;
-      ResolveGlyphPosition(run, i, baseX, baseY, currentX, &posX, &posY);
-      currentX += glyph->advance * scale;
-      Matrix transform = ComposeGlyphMatrix(glyph, run, i, scale, posX, posY);
+      float advance = glyph->advance * scale;
+      auto placement = ResolveGlyphRunPlacement(*run, i, advance, currentX);
+      currentX += advance;
+      auto transform =
+          Matrix::Translate(textPosX, textPosY) * placement.transform * Matrix::Scale(scale, scale);
       if (currentGlyphIndex < transforms.size() && transforms[currentGlyphIndex].valid) {
         transform = transforms[currentGlyphIndex].transform;
       }
-      float advance = glyph->advance * scale;
-      Point anchor = {advance * 0.5f, 0};
-      if (i < run->anchors.size()) {
-        anchor.x += run->anchors[i].x;
-        anchor.y += run->anchors[i].y;
+      Point anchor = {};
+      if (scale != 0) {
+        anchor = {placement.anchor.x / scale, placement.anchor.y / scale};
       }
       result.push_back({glyph, transform, anchor, advance, currentGlyphIndex});
     }
@@ -293,7 +264,9 @@ std::vector<GlyphDrawItem> ComputeGlyphDrawItems(
 size_t TextGlyphCount(const Text& text) {
   size_t count = 0;
   for (const auto* run : text.glyphRuns) {
-    count += run->glyphs.size();
+    if (run != nullptr) {
+      count += run->glyphs.size();
+    }
   }
   return count;
 }
@@ -314,9 +287,7 @@ Rect ComputeGlyphRunTextBounds(const Text& text) {
       continue;
     }
     float scale = run->fontSize / static_cast<float>(run->font->unitsPerEm);
-    float baseX = run->x;
-    float baseY = run->y;
-    float currentX = baseX;
+    float currentX = run->x;
     for (size_t i = 0; i < run->glyphs.size(); i++) {
       uint16_t glyphID = run->glyphs[i];
       if (glyphID == 0) {
@@ -330,13 +301,11 @@ Rect ComputeGlyphRunTextBounds(const Text& text) {
       if (!glyph) {
         continue;
       }
-      float posX = 0;
-      float posY = 0;
-      ResolveGlyphPosition(run, i, baseX, baseY, currentX, &posX, &posY);
       float advance = glyph->advance * scale;
+      auto placement = ResolveGlyphRunPlacement(*run, i, advance, currentX);
       currentX += advance;
-      minX = std::min(minX, posX);
-      maxX = std::max(maxX, posX + advance);
+      minX = std::min(minX, placement.position.x);
+      maxX = std::max(maxX, placement.position.x + advance);
       hasGlyph = true;
     }
   }
@@ -633,8 +602,42 @@ TextLayoutParams MakeStandaloneParams(const Text* text) {
   return params;
 }
 
+static std::shared_ptr<AllocationReservation> ReserveGlyphStrings(const std::string& text,
+                                                                  const std::string& family,
+                                                                  const std::string& style) {
+  auto budget = GetAllocationBudget();
+  size_t bytes = 3;
+  for (const auto* value : {&text, &family, &style}) {
+    if (value->size() > std::numeric_limits<size_t>::max() - bytes) {
+      budget->reject("glyph attribute string allocation size overflow");
+      return nullptr;
+    }
+    bytes += value->size();
+  }
+  size_t characters = 0;
+  for (size_t position = 0; position < text.size();) {
+    if (characters >= budget->remaining(AllocationKind::Glyphs)) {
+      budget->reject("source allocation budget exceeded: glyph attribute input");
+      return nullptr;
+    }
+    position += UTF8CharLength(text.data() + position, text.size() - position);
+    ++characters;
+  }
+  auto storage = std::make_shared<AllocationReservation>(budget, AllocationKind::WorkingBytes);
+  return storage->resize(bytes) ? storage : nullptr;
+}
+
 TextGlyphParams MakeGlyphParams(const Text* text) {
   TextGlyphParams params = {};
+  if (text == nullptr) {
+    params.valid = false;
+    return params;
+  }
+  params.storage = ReserveGlyphStrings(text->text, text->fontFamily, text->fontStyle);
+  if (params.storage == nullptr) {
+    params.valid = false;
+    return params;
+  }
   params.text = text->text;
   params.fontFamily = text->fontFamily;
   params.fontStyle = text->fontStyle;
@@ -643,6 +646,40 @@ TextGlyphParams MakeGlyphParams(const Text* text) {
   params.fauxBold = text->fauxBold;
   params.fauxItalic = text->fauxItalic;
   return params;
+}
+
+TextGlyphParams CopyGlyphParams(const TextGlyphParams& glyph) {
+  TextGlyphParams result = {};
+  auto storage =
+      glyph.valid ? ReserveGlyphStrings(glyph.text, glyph.fontFamily, glyph.fontStyle) : nullptr;
+  if (storage == nullptr) {
+    result.valid = false;
+    return result;
+  }
+  result = glyph;
+  result.storage = std::move(storage);
+  return result;
+}
+
+bool SetGlyphParamsString(TextGlyphParams& glyph, const std::string& channel,
+                          const std::string& value) {
+  auto* field = channel == "text"         ? &glyph.text
+                : channel == "fontFamily" ? &glyph.fontFamily
+                : channel == "fontStyle"  ? &glyph.fontStyle
+                                          : nullptr;
+  if (field == nullptr) {
+    return false;
+  }
+  auto storage = ReserveGlyphStrings(channel == "text" ? value : glyph.text,
+                                     channel == "fontFamily" ? value : glyph.fontFamily,
+                                     channel == "fontStyle" ? value : glyph.fontStyle);
+  if (storage == nullptr) {
+    return false;
+  }
+  *field = value;
+  glyph.storage = std::move(storage);
+  glyph.valid = true;
+  return true;
 }
 
 std::string StripQuotes(const std::string& s) {

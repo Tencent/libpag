@@ -37,14 +37,18 @@ class Node;
 struct RuntimeTarget;
 class Text;
 
-// Records where a Text element must be re-inserted when its initial shape had no glyphs, so a later
-// reshape can introduce the element at its authored position instead of painting it last.
+struct TextInsertionOrder {
+  std::vector<std::weak_ptr<tgfx::VectorElement>> elements = {};
+};
+
+// Empty Texts share the source order of their container; live successors locate a stable slot.
 struct TextInsertionSlot {
   tgfx::VectorGroup* group = nullptr;
   tgfx::VectorLayer* layer = nullptr;
+  std::shared_ptr<TextInsertionOrder> order = nullptr;
   size_t index = 0;
 
-  // Inserts text at the recorded index; returns false when no container was recorded.
+  // Inserts before the first surviving successor and records the new element's source slot.
   bool insert(const std::shared_ptr<tgfx::Text>& text) const;
 };
 
@@ -55,6 +59,9 @@ struct TextHolderEntry {
   Text* node = nullptr;
   RuntimeTarget* target = nullptr;
   TextGlyphParams glyph = {};
+  TextLayoutStatus status = TextLayoutStatus::Uninitialized;
+  const char* failureReason = nullptr;
+  std::vector<tgfx::Point> anchors = {};
   tgfx::Matrix inverseMatrix = {};
   float paddingLeft = 0.0f;
   float paddingTop = 0.0f;
@@ -70,7 +77,9 @@ class TextHolder {
  public:
   // params: container-level layout parameters snapshotted from the source document at build time
   //         (box size / alignment / writing mode / baseline / textScale). Not overridden.
-  explicit TextHolder(TextLayoutParams params) : params(std::move(params)) {
+  explicit TextHolder(TextLayoutParams params)
+      : params(std::move(params)), storage(std::make_shared<AllocationReservation>(
+                                       GetAllocationBudget(), AllocationKind::WorkingBytes)) {
   }
 
   // Registers a Text node participating in this layout. glyph is the initial current state derived
@@ -78,7 +87,8 @@ class TextHolder {
   // node's local coordinate system (identity / zero for a standalone Text).
   void addEntry(Text* node, RuntimeTarget* target, const TextGlyphParams& glyph,
                 const tgfx::Matrix& inverseMatrix, float paddingLeft, float paddingTop,
-                const TextInsertionSlot& insertion = {});
+                TextLayoutStatus status, const std::vector<tgfx::Point>& anchors,
+                const char* failureReason);
 
   // Records where the element belongs when its initial shape produced no glyphs.
   void setInsertionSlot(Text* node, const TextInsertionSlot& slot);
@@ -86,14 +96,29 @@ class TextHolder {
   // ViewModel/Animation -> target. Updates the entry's glyph attribute for the channel (continuous
   // fontSize/letterSpacing mix from the current value; discrete text/font/faux overwrite) and marks
   // the holder dirty. mix follows the existing writer convention: discrete channels ignore it.
-  void apply(Text* node, const std::string& channel, const KeyValue& value, float mix);
+  bool apply(Text* node, const std::string& channel, const KeyValue& value, float mix);
 
   // target -> ViewModel. Reads the entry's current effective attribute for the channel.
   bool read(Text* node, const std::string& channel, KeyValue* out) const;
 
-  // Reshapes the whole source and rebuilds every entry's tgfx::Text if dirty. fontConfig is
-  // borrowed for the duration of the call to build a LayoutContext; the holder does not retain it.
-  void flush(FontConfig* fontConfig);
+  // Reshapes once after all writes. A failed layout or blob clears stale glyphs and stays failed
+  // until a later successful reshape; no partial result is rendered.
+  bool flush(FontConfig* fontConfig);
+
+  // Reports the last complete layout result, including an unchanged failed result.
+  TextLayoutStatus status() const {
+    return lastStatus;
+  }
+
+  // Returns the source of the last failure for consumer diagnostics.
+  const Text* failedNode() const {
+    return failureNode;
+  }
+
+  // Returns a stable failure reason code, or nullptr after a successful flush.
+  const char* failureReason() const {
+    return failureCode;
+  }
 
   // Returns true if apply() has recorded a change since the last flush(). Callers (PAGScene's
   // content-changed check) use this to avoid skipping a frame that would otherwise drop the reshape
@@ -110,10 +135,16 @@ class TextHolder {
  private:
   TextHolderEntry* findEntry(Text* node);
   const TextHolderEntry* findEntry(Text* node) const;
+  bool fail(Text* node, const char* reason);
+  void updateStatus();
 
   TextLayoutParams params = {};
   std::vector<TextHolderEntry> entries = {};
+  std::shared_ptr<AllocationReservation> storage = nullptr;
   bool dirty = false;
+  TextLayoutStatus lastStatus = TextLayoutStatus::ValidEmpty;
+  const Text* failureNode = nullptr;
+  const char* failureCode = nullptr;
 };
 
 }  // namespace pagx

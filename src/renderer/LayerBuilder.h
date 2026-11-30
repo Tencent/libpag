@@ -29,6 +29,7 @@
 #include "pagx/PAGImage.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/nodes/Channel.h"
+#include "pagx/utils/ImageFormatUtils.h"
 #include "tgfx/layers/Layer.h"
 
 namespace tgfx {
@@ -295,6 +296,7 @@ struct RuntimeBinding {
     if (node == nullptr || target == nullptr) {
       return nullptr;
     }
+    removeTextHolderNode(node);
     auto* raw = target.get();
     resourceTargets.erase(node);
     targets[node] = std::move(target);
@@ -307,6 +309,12 @@ struct RuntimeBinding {
     auto it = targets.find(node);
     return it != targets.end() ? it->second.get() : nullptr;
   }
+
+  // Tracks Text ownership even when an empty layout has no corresponding vector element.
+  void trackTextOwner(const Node* text, const void* owner);
+
+  // Removes all Text targets of a vector layer before rebuilding or detaching its contents.
+  void removeTextOwner(const void* owner);
 
   // Registers a TextHolder that owns the runtime text objects for a text layout source. Holders
   // are flushed once per draw so ViewModel/Animation-driven text-shaping changes reshape at most
@@ -329,6 +337,8 @@ struct RuntimeBinding {
   }
 
  private:
+  void removeTextHolderNode(const Node* node);
+
   // Returns the existing target for the node, creating a plain RuntimeTarget if none exists yet.
   RuntimeTarget* ensureTarget(const Node* node) {
     auto it = targets.find(node);
@@ -358,6 +368,20 @@ struct RuntimeBinding {
   // up when their RuntimeTargets are removed via remove(node) to prevent use-after-free on
   // subsequent flush.
   std::vector<std::shared_ptr<TextHolder>> textHolders = {};
+  std::unordered_map<const void*, std::vector<const Node*>> textNodesByOwner = {};
+};
+
+struct RuntimeTextFailure {
+  const Text* node = nullptr;
+  const char* reason = nullptr;
+};
+
+enum class RuntimeNoiseKind { Mono, Duo, Multi };
+
+struct RuntimeResourceFailure {
+  const Node* node = nullptr;
+  ResourceState state = ResourceState::Failed;
+  std::string reason = {};
 };
 
 /**
@@ -366,6 +390,15 @@ struct RuntimeBinding {
 struct LayerBuildResult {
   std::shared_ptr<tgfx::Layer> root = nullptr;
   RuntimeBinding binding = {};
+  // Text failures are retained independently of whether a runtime consumer collects diagnostics.
+  std::vector<RuntimeTextFailure> textFailures = {};
+  std::vector<RuntimeResourceFailure> resourceFailures = {};
+  std::string allocationFailure = {};
+  std::unordered_map<const void*, std::shared_ptr<const ResourceResult>> resourceResults = {};
+  // Every actual style/filter copy retains its source even when binding lookup selects another copy.
+  std::unordered_map<const void*, const Node*> effectSources = {};
+  // Noise kind records the constructor branch, not an authored mode read back after conversion.
+  std::unordered_map<const void*, RuntimeNoiseKind> noiseKinds = {};
   // 1:1 pagx Layer -> tgfx Layer map, exposing only the first copy when a Composition is
   // referenced by multiple Layers. Session users that need every copy use getTgfxLayers().
   std::unordered_map<const Layer*, std::shared_ptr<tgfx::Layer>> layerMap = {};
@@ -408,8 +441,7 @@ class LayerBuilder {
    * @param exportSession When true, shaped text blobs and built typefaces stay in the build
    *        context instead of being written back into the shared Text / Font nodes. Exporters
    *        pass true so the template document keeps only authored state.
-   * @return The root layer of the built layer tree, or nullptr if document is null or layout was
-   *         not applied.
+   * @return The root layer, or nullptr if the document/layout is invalid or text preparation fails.
    */
   static std::shared_ptr<tgfx::Layer> Build(PAGXDocument* document, bool exportSession = false);
 
@@ -418,9 +450,8 @@ class LayerBuilder {
    * mapping allows callers to look up the rendered layer for any PAGX Layer node.
    * @param document The document to build from. Must have had applyLayout() called.
    * @param exportSession Same meaning as in Build().
-   * @return A LayerBuildResult containing the root layer and runtime binding maps. Returns empty
-   *         result if document is null or
-   *         layout was not applied.
+   * @return The layer tree and binding maps. Invalid document/layout returns an empty result;
+   *         text failures retain diagnostics in textFailures and leave root null.
    */
   static LayerBuildResult BuildWithMap(PAGXDocument* document, bool exportSession = false);
 
@@ -465,7 +496,7 @@ class LayerBuilder {
    * @param node The Layer node to refresh.
    * @param binding The runtime binding that maps the node to its tgfx::Layer.
    * @param document The owning document, used to decode image resources.
-   * @return true if the node had a tgfx::Layer in the binding and was refreshed, false otherwise.
+   * @return true if the layer was refreshed and text preparation succeeded, false otherwise.
    */
   static bool RefreshLayerInPlace(const Layer* node, RuntimeBinding* binding,
                                   const PAGXDocument* document);
@@ -479,7 +510,7 @@ class LayerBuilder {
    * @param node The Layer node to build.
    * @param binding The runtime binding to populate with the node's mapping.
    * @param document The owning document, used to decode image resources.
-   * @return The new tgfx::Layer for the node, or nullptr if node or binding is null.
+   * @return The new layer, or nullptr if node/binding is null or text preparation fails.
    */
   static std::shared_ptr<tgfx::Layer> BuildLayerInto(const Layer* node, RuntimeBinding* binding,
                                                      const PAGXDocument* document);

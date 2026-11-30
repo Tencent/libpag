@@ -36,6 +36,21 @@ namespace pagx {
 class Image;
 class PathData;
 class Glyph;
+class GlyphRun;
+
+struct GlyphRunPlacement {
+  Matrix transform = {};
+  Point position = {};
+  Point anchor = {};
+  Point anchorOffset = {};
+};
+
+/**
+ * Resolves one glyph's run-local pen, anchor and transform. cursorX is the run origin plus all
+ * preceding advances, including glyphs with explicit positions; excess array entries are ignored.
+ */
+GlyphRunPlacement ResolveGlyphRunPlacement(const GlyphRun& run, size_t index, float advance,
+                                           float cursorX);
 
 struct GlyphPath {
   Matrix transform;
@@ -158,6 +173,7 @@ struct GlyphTransformOverride {
 struct GlyphPlacement {
   const Glyph* glyph = nullptr;
   Matrix transform = {};
+  // The transform includes font scale, so the anchor remains in glyph design coordinates.
   Point anchor = {};
   float advance = 0;
   size_t glyphIndex = 0;
@@ -305,6 +321,13 @@ TextLayoutParams MakeStandaloneParams(const Text* text);
  * element's document fields. Used to feed the shaper without reading the Text node directly.
  */
 TextGlyphParams MakeGlyphParams(const Text* text);
+
+/** Copies source glyph attributes only after reserving their owned string storage. */
+TextGlyphParams CopyGlyphParams(const TextGlyphParams& glyph);
+
+/** Updates a string shaping attribute after reserving the complete replacement storage. */
+bool SetGlyphParamsString(TextGlyphParams& glyph, const std::string& channel,
+                          const std::string& value);
 
 /**
  * Logical Start / End describe the *paragraph-relative* edges; the physical

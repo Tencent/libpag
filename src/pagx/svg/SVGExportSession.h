@@ -43,6 +43,20 @@ struct SVGExportInstance {
   std::vector<RuntimeResourceEndpoint> resourceEndpoints = {};
 };
 
+/** Freezes one actual effect consumer without reading author parameters after frame preparation. */
+struct SVGEffectSnapshot {
+  const Node* source = nullptr;
+  const void* runtimeEndpoint = nullptr;
+  NodeType type = NodeType::Document;
+  std::vector<std::pair<std::string, KeyValue>> parameters = {};
+  std::vector<float> colorMatrix = {};
+  tgfx::BlendMode blendMode = tgfx::BlendMode::SrcOver;
+  tgfx::TileMode tileMode = tgfx::TileMode::Decal;
+  bool above = false;
+  bool excludeChildEffects = false;
+  bool requiresBackground = false;
+};
+
 /** Captures real runtime layer attributes and final owned draws for one actual layer copy. */
 struct SVGInstanceLayerSnapshot {
   std::string instancePath = {};
@@ -58,6 +72,8 @@ struct SVGInstanceLayerSnapshot {
   const tgfx::Layer* runtimeParent = nullptr;
   std::vector<std::shared_ptr<tgfx::LayerFilter>> filters = {};
   std::vector<std::shared_ptr<tgfx::LayerStyle>> styles = {};
+  std::vector<SVGEffectSnapshot> filterSnapshots = {};
+  std::vector<SVGEffectSnapshot> styleSnapshots = {};
   tgfx::Matrix matrix = tgfx::Matrix::I();
   tgfx::Matrix3D matrix3D = {};
   tgfx::Rect scrollRect = tgfx::Rect::MakeEmpty();
@@ -69,9 +85,18 @@ struct SVGInstanceLayerSnapshot {
   bool groupOpacity = true;
   bool passThroughBackground = true;
   bool antiAlias = true;
+  bool compositesAlpha = true;
+  bool needsOffscreen = false;
+  bool preserves3DContext = false;
   std::vector<tgfx::VectorDrawOp> draws = {};
   tgfx::VectorPrepareUsage prepareUsage = {};
+  std::unordered_map<const void*, std::string> elementPaths = {};
 };
+
+/** Returns one stable source/consumer/copy/glyph identity shared by output and source witnesses. */
+std::string SVGPreparedDrawIdentity(const SVGInstanceLayerSnapshot& layer,
+                                    const tgfx::VectorDrawOp& draw, size_t glyphOrdinal,
+                                    tgfx::VectorPaintSnapshot::Role role);
 
 /** Retains a complete immutable-by-session frame; preparing another frame never rewrites its actors. */
 struct SVGFrameSnapshot {
@@ -100,6 +125,8 @@ struct SVGFrameSnapshot {
 };
 
 /** Owns export-only actors and evaluates random-access frames without touching authored fields. */
+class ImageResourceCache;
+
 class SVGExportSession {
  public:
   /** Builds the actual instance graph using an already laid-out template and a shared export quota.
@@ -179,6 +206,10 @@ class SVGExportSession {
   SVGExportOptions options = {};
   std::vector<std::string>* warnings = nullptr;
   std::shared_ptr<SVGExportBudget> budget = nullptr;
+  // Owns one resolve per image source so missing, invalid and failed resources cannot collapse into
+  // a valid empty paint.
+  std::shared_ptr<ImageResourceCache> imageResources = nullptr;
+  bool useResourceCache = true;
   std::vector<ScopeDefinition> scopes = {};
   std::vector<LayerDefinition> layerDefinitions = {};
   std::vector<SVGAnimationDriver> drivers = {};

@@ -16,4 +16,15 @@ if [ ${#ARGS[@]} -eq 0 ]; then
   fi
 fi
 
+VALIDATE_ONLY=false
+for arg in "${ARGS[@]}"; do
+  if [ "$arg" = "--validate-cases" ] || [ "$arg" = "--help" ]; then
+    VALIDATE_ONLY=true
+  fi
+done
+if [ "$VALIDATE_ONLY" = false ] && [ ! -f "$ROOT/tools/html-snapshot/dist/lib/page-loader.js" ]; then
+  printf '%s\n' 'SVG gate dependencies are not built; run npm ci and npm run build in tools/html-snapshot.' >&2
+  exit 2
+fi
+
 exec node "$ROOT/test/svg_browser_gate.js" --pagx-bin "$PAGX_BIN" --out "$OUT_DIR" "${ARGS[@]}"

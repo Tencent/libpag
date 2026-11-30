@@ -1548,7 +1548,7 @@ Layer* SVGParserContext::convertMaskElement(const std::shared_ptr<DOMNode>& mask
   auto maskLayer = _document->makeNode<Layer>();
   maskLayer->id = getAttribute(maskElement, "id");
   maskLayer->name = maskLayer->id;
-  maskLayer->visible = false;
+  maskLayer->visible = true;
 
   // Compute inherited style from the mask element itself (it may have fill="white" etc.).
   InheritedStyle maskStyle = computeInheritedStyle(maskElement, parentStyle);

@@ -64,6 +64,7 @@
 #include "pagx/utils/TextPathUtils.h"
 #include "pagx/utils/TextSelectorUtils.h"
 #include "pagx/utils/TextUtils.h"
+#include "renderer/GlyphRunRenderer.h"
 #include "renderer/LayerBuilder.h"
 #include "renderer/ToTGFX.h"
 #include "tgfx/core/Bitmap.h"
@@ -4376,6 +4377,288 @@ PAGX_TEST(PAGXUtilsTest, TextSelectorWeight_RandomOrderKeepsFirstSlotStable) {
   selector->randomSeed = 0;
   pagx::TextSelectorEvaluator evaluator({selector}, 4);
   EXPECT_FLOAT_EQ(evaluator.weight(0), 1.0f);
+}
+
+struct BlobGlyphRecord {
+  tgfx::Font font = {};
+  tgfx::GlyphID glyph = 0;
+  tgfx::Matrix matrix = {};
+};
+
+static std::vector<BlobGlyphRecord> CollectBlobGlyphRecords(const tgfx::TextBlob& blob) {
+  std::vector<BlobGlyphRecord> records = {};
+  for (const auto& run : blob) {
+    for (size_t index = 0; index < run.glyphCount; ++index) {
+      tgfx::Matrix matrix = {};
+      switch (run.positioning) {
+        case tgfx::GlyphPositioning::Default:
+        case tgfx::GlyphPositioning::Horizontal:
+          matrix.setTranslate(run.positions[index], run.offsetY);
+          break;
+        case tgfx::GlyphPositioning::Point:
+          matrix.setTranslate(run.positions[index * 2], run.positions[index * 2 + 1]);
+          break;
+        case tgfx::GlyphPositioning::RSXform: {
+          const auto* values = run.positions + index * 4;
+          matrix.setAll(values[0], -values[1], values[2], values[1], values[0], values[3]);
+          break;
+        }
+        case tgfx::GlyphPositioning::Matrix: {
+          const auto* values = run.positions + index * 6;
+          matrix.setAll(values[0], values[1], values[2], values[3], values[4], values[5]);
+          break;
+        }
+      }
+      records.push_back({run.font, run.glyphs[index], matrix});
+    }
+  }
+  return records;
+}
+
+static void SetGlyphRunArrays(pagx::GlyphRun* run, size_t positions, size_t offsets, size_t anchors,
+                              size_t scales, size_t rotations, size_t skews) {
+  run->positions.clear();
+  run->xOffsets.clear();
+  run->anchors.clear();
+  run->scales.clear();
+  run->rotations.clear();
+  run->skews.clear();
+  for (size_t index = 0; index < positions; ++index) {
+    float value = static_cast<float>(index);
+    run->positions.push_back({20 + 11 * value, 30 + 7 * value});
+  }
+  for (size_t index = 0; index < offsets; ++index) {
+    run->xOffsets.push_back(3 + 2 * static_cast<float>(index));
+  }
+  for (size_t index = 0; index < anchors; ++index) {
+    float value = static_cast<float>(index);
+    run->anchors.push_back({4 + value, 6 + 2 * value});
+  }
+  for (size_t index = 0; index < scales; ++index) {
+    run->scales.push_back({index % 2 == 0 ? -1.0f : 2.0f, 3});
+  }
+  run->rotations.assign(rotations, 90);
+  run->skews.assign(skews, 45);
+}
+
+// Evaluates the pivot formula directly, independently of both placement implementations.
+static pagx::Point ReferenceGlyphPoint(const pagx::GlyphRun& run, const pagx::Glyph& glyph,
+                                       size_t index, const pagx::Point& point) {
+  float fontScale = run.fontSize / static_cast<float>(run.font->unitsPerEm);
+  float advance = glyph.advance * fontScale;
+  float x = run.x + static_cast<float>(index) * advance;
+  float y = run.y;
+  if (index < run.positions.size()) {
+    x = run.x + run.positions[index].x;
+    y += run.positions[index].y;
+  } else if (index < run.xOffsets.size()) {
+    x = run.x;
+  }
+  if (index < run.xOffsets.size()) {
+    x += run.xOffsets[index];
+  }
+  float anchorX = advance * 0.5f;
+  float anchorY = 0;
+  if (index < run.anchors.size()) {
+    anchorX += run.anchors[index].x;
+    anchorY += run.anchors[index].y;
+  }
+  float localX = (point.x + glyph.offset.x) * fontScale - anchorX;
+  float localY = (point.y + glyph.offset.y) * fontScale - anchorY;
+  if (index < run.scales.size()) {
+    localX *= run.scales[index].x;
+    localY *= run.scales[index].y;
+  }
+  if (index < run.skews.size()) {
+    localX -= std::tan(run.skews[index] * 3.14159265358979323846f / 180) * localY;
+  }
+  float rotation = index < run.rotations.size() ? run.rotations[index] : 0;
+  float radians = rotation * 3.14159265358979323846f / 180;
+  float rotatedX = std::cos(radians) * localX - std::sin(radians) * localY;
+  float rotatedY = std::sin(radians) * localX + std::cos(radians) * localY;
+  return {17 + x + anchorX + rotatedX, 19 + y + anchorY + rotatedY};
+}
+
+static void CheckGlyphRunArrayCase(pagx::Text* text, const pagx::Glyph* glyph,
+                                   pagx::GlyphRunRenderer::TypefaceCache* cache) {
+  auto built = pagx::GlyphRunRenderer::BuildTextBlob(text, tgfx::Matrix::I(), cache);
+  ASSERT_EQ(built.status, pagx::TextLayoutStatus::Ready);
+  ASSERT_NE(built.textBlob, nullptr);
+  auto records = CollectBlobGlyphRecords(*built.textBlob);
+  auto items = pagx::ComputeGlyphDrawItems(*text, 17, 19);
+  ASSERT_EQ(records.size(), 5u);
+  ASSERT_EQ(items.size(), 5u);
+  bool hasAnchors = !text->glyphRuns[0]->anchors.empty() || !text->glyphRuns[1]->anchors.empty();
+  EXPECT_EQ(built.anchors.size(), hasAnchors ? 5u : 0u);
+  size_t glyphIndex = 0;
+  for (const auto* run : text->glyphRuns) {
+    for (size_t index = 0; index < run->glyphs.size(); ++index, ++glyphIndex) {
+      tgfx::Path outline = {};
+      ASSERT_TRUE(records[glyphIndex].font.getPath(records[glyphIndex].glyph, &outline));
+      auto bounds = outline.getBounds();
+      tgfx::Point blobPoints[] = {records[glyphIndex].matrix.mapXY(bounds.left, bounds.top),
+                                  records[glyphIndex].matrix.mapXY(bounds.right, bounds.bottom)};
+      const pagx::Point points[] = {{0, 0}, {6, 8}};
+      for (size_t pointIndex = 0; pointIndex < 2; ++pointIndex) {
+        auto expected = ReferenceGlyphPoint(*run, *glyph, index, points[pointIndex]);
+        auto utilityPoint = items[glyphIndex].transform.mapPoint(points[pointIndex]);
+        EXPECT_NEAR(blobPoints[pointIndex].x + 17, expected.x, 0.0001f);
+        EXPECT_NEAR(blobPoints[pointIndex].y + 19, expected.y, 0.0001f);
+        EXPECT_NEAR(utilityPoint.x, expected.x, 0.0001f);
+        EXPECT_NEAR(utilityPoint.y, expected.y, 0.0001f);
+      }
+      if (hasAnchors && built.anchors.size() == 5) {
+        auto expected =
+            index < run->anchors.size() ? pagx::ToTGFX(run->anchors[index]) : tgfx::Point::Zero();
+        EXPECT_EQ(built.anchors[glyphIndex], expected);
+      }
+    }
+  }
+}
+
+PAGX_TEST(PAGXUtilsTest, GlyphRunArraysShareCursorPivotAndOffsets) {
+  auto document = pagx::PAGXDocument::Make(100, 100);
+  auto* font = document->makeNode<pagx::Font>();
+  font->unitsPerEm = 100;
+  auto* glyph = document->makeNode<pagx::Glyph>();
+  glyph->path = document->makeNode<pagx::PathData>();
+  *glyph->path = pagx::PathDataFromSVGString("M0 0 L6 0 L6 8 L0 8 Z");
+  glyph->advance = 10;
+  glyph->offset = {3, 5};
+  font->glyphs = {glyph};
+  auto* text = document->makeNode<pagx::Text>();
+  auto* first = document->makeNode<pagx::GlyphRun>();
+  auto* second = document->makeNode<pagx::GlyphRun>();
+  first->font = font;
+  first->fontSize = 100;
+  first->x = 5;
+  first->y = 7;
+  first->glyphs = {1, 1, 1};
+  second->font = font;
+  second->fontSize = 200;
+  second->x = 11;
+  second->y = 13;
+  second->glyphs = {1, 1};
+  text->glyphRuns = {first, second};
+  pagx::GlyphRunRenderer::TypefaceCache cache = {};
+  const size_t lengths[] = {0, 1, 3, 4};
+  for (auto positions : lengths) {
+    for (auto offsets : lengths) {
+      for (auto anchors : lengths) {
+        for (auto scales : lengths) {
+          for (auto rotations : lengths) {
+            for (auto skews : lengths) {
+              SetGlyphRunArrays(first, positions, offsets, anchors, scales, rotations, skews);
+              SetGlyphRunArrays(second, positions, offsets, anchors, scales, rotations, skews);
+              CheckGlyphRunArrayCase(text, glyph, &cache);
+            }
+          }
+        }
+      }
+    }
+  }
+  EXPECT_EQ(font->renderCache, nullptr);
+  EXPECT_EQ(text->glyphData()->textBlob, nullptr);
+}
+
+PAGX_TEST(PAGXUtilsTest, GlyphRunSparsePositionsKeepLaterAdvanceAndCrossRunAnchors) {
+  auto document = pagx::PAGXDocument::Make(100, 100);
+  auto* font = document->makeNode<pagx::Font>();
+  font->unitsPerEm = 100;
+  auto* glyph = document->makeNode<pagx::Glyph>();
+  glyph->path = document->makeNode<pagx::PathData>();
+  *glyph->path = pagx::PathDataFromSVGString("M0 0 L6 0 L6 8 Z");
+  glyph->advance = 10;
+  font->glyphs = {glyph};
+  auto* text = document->makeNode<pagx::Text>();
+  auto* first = document->makeNode<pagx::GlyphRun>();
+  auto* second = document->makeNode<pagx::GlyphRun>();
+  first->font = font;
+  first->fontSize = 100;
+  first->x = 5;
+  first->y = 7;
+  first->glyphs = {1, 1, 1};
+  first->positions = {{20, 30}};
+  first->xOffsets = {3, 17};
+  second->font = font;
+  second->fontSize = 200;
+  second->x = 11;
+  second->y = 13;
+  second->glyphs = {1, 1};
+  second->anchors = {{8, 10}, {12, 14}, {99, 99}};
+  text->glyphRuns = {first, second};
+  pagx::GlyphRunRenderer::TypefaceCache cache = {};
+  auto built = pagx::GlyphRunRenderer::BuildTextBlob(text, tgfx::Matrix::I(), &cache);
+  ASSERT_EQ(built.status, pagx::TextLayoutStatus::Ready);
+  ASSERT_NE(built.textBlob, nullptr);
+  auto records = CollectBlobGlyphRecords(*built.textBlob);
+  auto placements = pagx::ComputeGlyphPlacements(*text, 0, 0);
+  ASSERT_EQ(records.size(), 5u);
+  ASSERT_EQ(placements.size(), 5u);
+  const float expectedX[] = {28, 22, 25, 11, 31};
+  const float expectedY[] = {37, 7, 7, 13, 13};
+  for (size_t index = 0; index < records.size(); ++index) {
+    EXPECT_FLOAT_EQ(records[index].matrix.getTranslateX(), expectedX[index]);
+    EXPECT_FLOAT_EQ(records[index].matrix.getTranslateY(), expectedY[index]);
+    EXPECT_FLOAT_EQ(placements[index].transform.tx, expectedX[index]);
+    EXPECT_FLOAT_EQ(placements[index].transform.ty, expectedY[index]);
+  }
+  ASSERT_EQ(built.anchors.size(), 5u);
+  EXPECT_EQ(built.anchors[0], tgfx::Point::Zero());
+  EXPECT_EQ(built.anchors[1], tgfx::Point::Zero());
+  EXPECT_EQ(built.anchors[2], tgfx::Point::Zero());
+  EXPECT_EQ(built.anchors[3], (tgfx::Point{8, 10}));
+  EXPECT_EQ(built.anchors[4], (tgfx::Point{12, 14}));
+  EXPECT_EQ(placements[3].anchor, (pagx::Point{9, 5}));
+  EXPECT_EQ(placements[4].anchor, (pagx::Point{11, 7}));
+}
+
+PAGX_TEST(PAGXUtilsTest, GlyphBlobFailureIsAtomicAndBlankSlotsStayAligned) {
+  auto document = pagx::PAGXDocument::Make(100, 100);
+  auto* font = document->makeNode<pagx::Font>();
+  font->unitsPerEm = 100;
+  auto* blank = document->makeNode<pagx::Glyph>();
+  blank->advance = 10;
+  font->glyphs = {blank};
+  auto* text = document->makeNode<pagx::Text>();
+  auto* run = document->makeNode<pagx::GlyphRun>();
+  run->font = font;
+  run->fontSize = 100;
+  run->glyphs = {1, 0, 65535, 1};
+  run->anchors = {{2, 4}};
+  text->glyphRuns = {run};
+  pagx::GlyphRunRenderer::TypefaceCache cache = {};
+  auto blankResult = pagx::GlyphRunRenderer::BuildTextBlob(text, tgfx::Matrix::I(), &cache);
+  ASSERT_EQ(blankResult.status, pagx::TextLayoutStatus::Ready);
+  ASSERT_NE(blankResult.textBlob, nullptr);
+  EXPECT_EQ(CollectBlobGlyphRecords(*blankResult.textBlob).size(), 4u);
+  EXPECT_EQ(blankResult.anchors.size(), 4u);
+  auto placements = pagx::ComputeGlyphPlacements(*text, 0, 0);
+  ASSERT_EQ(placements.size(), 2u);
+  EXPECT_EQ(placements[0].glyphIndex, 0u);
+  EXPECT_EQ(placements[1].glyphIndex, 3u);
+  EXPECT_FLOAT_EQ(placements[1].transform.tx, 10);
+  EXPECT_TRUE(pagx::ComputeGlyphDrawItems(*text, 0, 0).empty());
+  auto* invalid = document->makeNode<pagx::GlyphRun>();
+  invalid->glyphs = {1};
+  text->glyphRuns.push_back(invalid);
+  auto failed = pagx::GlyphRunRenderer::BuildTextBlob(text, tgfx::Matrix::I(), &cache);
+  EXPECT_EQ(failed.status, pagx::TextLayoutStatus::Failed);
+  EXPECT_EQ(failed.textBlob, nullptr);
+  EXPECT_TRUE(failed.anchors.empty());
+  pagx::TextLayoutGlyphRun goodLayout = {};
+  goodLayout.font = CollectBlobGlyphRecords(*blankResult.textBlob)[0].font;
+  goodLayout.glyphs = {1};
+  goodLayout.positions = {{0, 0}};
+  auto badLayout = goodLayout;
+  badLayout.positions.clear();
+  auto failedLayout = pagx::GlyphRunRenderer::BuildTextBlobFromLayoutRuns({goodLayout, badLayout},
+                                                                          tgfx::Matrix::I());
+  EXPECT_EQ(failedLayout.status, pagx::TextLayoutStatus::Failed);
+  EXPECT_EQ(failedLayout.textBlob, nullptr);
+  auto empty = pagx::GlyphRunRenderer::BuildTextBlobFromLayoutRuns({}, tgfx::Matrix::I());
+  EXPECT_EQ(empty.status, pagx::TextLayoutStatus::ValidEmpty);
+  EXPECT_EQ(empty.textBlob, nullptr);
 }
 
 }  // namespace pag

@@ -34,6 +34,33 @@ class Layer;
 namespace pagx {
 
 class ImagePattern;
+class SVGExportBudget;
+class GPUContext;
+
+/** Pixel-grid layout computed without allocating a Surface or rounding logical sizes twice. */
+struct RasterRegionLayout {
+  int sampleWidth = 0;
+  int sampleHeight = 0;
+  int outputWidth = 0;
+  int outputHeight = 0;
+  int cropX = 0;
+  int cropY = 0;
+  double sampleLeft = 0;
+  double sampleTop = 0;
+};
+
+/** Aligns halo sampling to the replacement pixel grid while retaining fractional logical extents. */
+bool ComputeRasterRegionLayout(const tgfx::Rect& replacementRegion,
+                               const tgfx::Rect& samplingRegion, float pixelScale, size_t maxEdge,
+                               RasterRegionLayout* result);
+
+/** Draws a source-owned tree with its real masks/effects, sampling halo before cropping replacement. */
+ResourceResult RenderOwnedLayerRegion(GPUContext* gpu, const std::shared_ptr<tgfx::Layer>& root,
+                                      const tgfx::Layer* coordinateSpace,
+                                      const tgfx::Rect& replacementRegion,
+                                      const tgfx::Rect& samplingRegion,
+                                      const tgfx::Rect& sourceViewport, float pixelScale,
+                                      const std::shared_ptr<SVGExportBudget>& budget);
 
 /**
  * Manages a lazily-created GPU device and context for off-screen rendering.

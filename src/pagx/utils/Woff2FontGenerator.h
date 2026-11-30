@@ -19,12 +19,11 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
-
-namespace tgfx {
-class Path;
-}
+#include "pagx/utils/AllocationBudget.h"
+#include "tgfx/core/Path.h"
 
 namespace pagx {
 
@@ -33,6 +32,7 @@ class PathData;
 
 struct Woff2FontResult {
   std::vector<uint8_t> woff2Data;
+  std::shared_ptr<AllocationReservation> storage = nullptr;
   std::string familyName;
   std::string relativeUrl;
   // Exported OpenType unitsPerEm read back from the generated SFNT head table.
@@ -48,10 +48,10 @@ struct Woff2FontResult {
 Woff2FontResult BuildWoff2FromFont(const Font* font, const std::string& fontId);
 
 /**
- * Resolves a winding-filled glyph path into a non-overlapping outline suitable for CFF
- * rasterizers that apply parity semantics to overlapping contours.
+ * Resolves a winding-filled glyph path into a non-overlapping CFF outline. Returns std::nullopt
+ * when the boolean operation fails; an empty path is a successfully resolved empty fill.
  */
-tgfx::Path ResolveWoff2GlyphPath(const PathData& path);
+std::optional<tgfx::Path> ResolveWoff2GlyphPath(const PathData& path);
 
 /**
  * Builds the Type 2 charstring used for a vector glyph. Exposed separately so callers can validate

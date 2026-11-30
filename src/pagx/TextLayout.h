@@ -26,6 +26,7 @@
 #include "pagx/TextLayoutParams.h"
 #include "pagx/nodes/Text.h"
 #include "pagx/types/Rect.h"
+#include "pagx/utils/AllocationBudget.h"
 #include "tgfx/core/Font.h"
 #include "tgfx/core/Matrix.h"
 #include "tgfx/core/Point.h"
@@ -46,7 +47,12 @@ struct TextLayoutGlyphRun {
   std::vector<tgfx::RSXform> xforms = {};
 };
 
+enum class TextLayoutStatus { Uninitialized, Ready, ValidEmpty, Failed };
+
 struct Text::GlyphData {
+  TextLayoutStatus layoutStatus = TextLayoutStatus::Uninitialized;
+  bool embeddedGlyphRuns = false;
+  std::shared_ptr<AllocationReservation> layoutStorage = nullptr;
   std::shared_ptr<tgfx::TextBlob> textBlob = nullptr;
   std::vector<tgfx::Point> anchors = {};
   std::vector<TextLayoutGlyphRun> layoutRuns = {};
@@ -104,6 +110,16 @@ struct TextLayoutLineInfo {
 class TextLayoutResult {
  public:
   Rect bounds = {};
+  TextLayoutStatus status = TextLayoutStatus::ValidEmpty;
+  Text* failedText = nullptr;
+  bool embeddedGlyphRuns = false;
+  std::shared_ptr<AllocationReservation> storage = nullptr;
+
+  /**
+   * Returns the effective layout state for a Text, distinguishing empty output from missing data
+   * and any failure in the shared layout source.
+   */
+  TextLayoutStatus getTextStatus(Text* text) const;
 
   /**
    * Returns the linebox bounds for a specific Text element in the layout coordinate system.
@@ -143,12 +159,14 @@ class TextLayoutResult {
   const std::vector<TextLayoutLineInfo>* getTextLines(Text* text) const;
 
  private:
+  std::unordered_map<Text*, TextLayoutStatus> textStatus = {};
   std::unordered_map<Text*, std::vector<PositionedGlyph>> horizontalGlyphs = {};
   std::unordered_map<Text*, std::vector<VerticalPositionedGlyph>> verticalGlyphs = {};
   std::unordered_map<Text*, Rect> perTextBounds = {};
   std::unordered_map<Text*, std::vector<TextLayoutGlyphRun>> layoutGlyphRuns = {};
   std::unordered_map<Text*, std::vector<TextLayoutLineInfo>> textLines = {};
   friend class TextLayoutContext;
+  friend class TextLayout;
 };
 
 /**
@@ -186,6 +204,20 @@ class TextLayout {
   static void CollectTextElements(const std::vector<Element*>& elements,
                                   std::vector<Text*>& outText,
                                   std::vector<tgfx::Matrix>& outMatrices);
+
+  /**
+   * Collects Texts belonging to one layout scope, excluding nested TextBoxes and Groups with
+   * their own TextBox modifier. Matrices use the effective runtime positions.
+   */
+  static void CollectScopeTextElements(const std::vector<Element*>& elements,
+                                       std::vector<Text*>& outText,
+                                       std::vector<tgfx::Matrix>& outMatrices);
+
+  /**
+   * Applies the local modifier-only TextBox after constraint allocation using the shared layout
+   * path. Nested layout scopes retain their own glyph data.
+   */
+  static void ApplyModifierTextBoxes(const std::vector<Element*>& elements, LayoutContext* context);
 
   /**
    * Builds TextElement entries from Text nodes, deriving each node's glyph attributes from its

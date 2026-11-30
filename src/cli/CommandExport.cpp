@@ -45,6 +45,7 @@ struct ExportOptions {
   pagx::SVGAnimationPolicy svgAnimationPolicy = pagx::SVGAnimationPolicy::Strict;
   std::string svgAnimationId = {};
   bool svgAnimationSelected = false;
+  std::vector<std::string> fontFiles = {};
   bool textToPath = false;
   bool pptBakeUnsupported = true;
   bool pptIgnoreGlyphRuns = false;
@@ -74,6 +75,7 @@ static void PrintUsage() {
       << "  --svg-animation <id>        Export only the named Animation\n"
       << "  --svg-all-animations        Export every top-level Animation\n"
       << "  --svg-animation-policy <p>  strict | best-effort (default: strict)\n"
+      << "  --font <path>               Register a font file for SVG output (repeatable)\n"
       << "\n"
       << "PPT options:\n"
       << "  --ppt-no-bake-unsupported\n"
@@ -192,6 +194,8 @@ static int ParseOptions(int argc, char* argv[], ExportOptions* options) {
       }
       options->svgAnimationSelection = pagx::SVGAnimationSelection::All;
       options->svgAnimationSelected = true;
+    } else if (arg == "--font" && i + 1 < argc) {
+      options->fontFiles.emplace_back(argv[++i]);
     } else if (arg == "--text-to-path") {
       options->textToPath = true;
     } else if (arg == "--ppt-no-bake-unsupported") {
@@ -236,6 +240,11 @@ static int ParseOptions(int argc, char* argv[], ExportOptions* options) {
     return 1;
   }
 
+  if (options->format != "svg" && !options->fontFiles.empty()) {
+    std::cerr << "pagx export: error: --font requires SVG output\n";
+    return 1;
+  }
+
   if (options->textToPath && options->format == "svg") {
     std::cerr << "pagx export: error: --text-to-path is not applicable to SVG output; use "
                  "--svg-text-mode instead\n";
@@ -259,7 +268,13 @@ static int ExportToSVG(const ExportOptions& options) {
     return 1;
   }
 
+  FontConfig fontConfig = document->fontConfig();
+  if (!LoadFontConfig(&fontConfig, options.fontFiles, {}, "pagx export")) {
+    return 1;
+  }
+
   SVGExporter::Options svgOptions = {};
+  svgOptions.fontConfig = &fontConfig;
   svgOptions.indent = options.svgIndent;
   svgOptions.xmlDeclaration = !options.svgNoXmlDeclaration;
   svgOptions.staticPolicy =

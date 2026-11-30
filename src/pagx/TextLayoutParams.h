@@ -25,6 +25,7 @@
 #include "pagx/types/TextAlign.h"
 #include "pagx/types/TextBaseline.h"
 #include "pagx/types/WritingMode.h"
+#include "pagx/utils/AllocationBudget.h"
 
 namespace pagx {
 
@@ -41,6 +42,8 @@ struct TextGlyphParams {
   float letterSpacing = 0.0f;
   bool fauxBold = false;
   bool fauxItalic = false;
+  bool valid = true;
+  std::shared_ptr<AllocationReservation> storage = nullptr;
 };
 
 /**

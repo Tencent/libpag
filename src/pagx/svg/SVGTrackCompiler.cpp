@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numeric>
 #include <type_traits>
 #include "pagx/PAGXChannelTable.h"
 #include "pagx/runtime/AnimationEvaluator.h"
@@ -35,6 +36,7 @@ struct ParameterCurve {
   std::array<double, 4> x = {0, 1.0 / 3, 2.0 / 3, 1};
   std::array<double, 4> y = {0, 1.0 / 3, 2.0 / 3, 1};
   double rootUncertainty = 0;
+  double solverPrecision = 0;
 };
 
 double Upper(double value) {
@@ -169,6 +171,8 @@ void SplitCurve(const ParameterCurve& source, ParameterCurve* left, ParameterCur
   Split(source.y, 0.5, &left->y, &right->y);
   left->rootUncertainty = source.rootUncertainty * 2;
   right->rootUncertainty = source.rootUncertainty * 2;
+  left->solverPrecision = source.solverPrecision;
+  right->solverPrecision = source.solverPrecision;
 }
 
 bool IsHold(KeyframeInterpolationType type) {
@@ -187,6 +191,30 @@ const Keyframe<T>* SegmentAt(const TypedChannel<T>* channel, double frame,
   auto upper = std::upper_bound(keys.begin(), keys.end(), frame, FramePositionBeforeKeyframe<T>);
   *right = &*upper;
   return &*(upper - 1);
+}
+
+bool DiagonalEasing(const Point& out, const Point& in) {
+  return out.x == out.y && in.x == in.y;
+}
+
+bool ProvableEasing(const Point& out, const Point& in) {
+  if (!std::isfinite(out.x) || !std::isfinite(out.y) || !std::isfinite(in.x) ||
+      !std::isfinite(in.y)) {
+    return false;
+  }
+  if (DiagonalEasing(out, in) || (out.x >= 0 && out.x <= 1 && in.x >= 0 && in.x <= 1)) {
+    return true;
+  }
+  double a = 3 * (1 + 3 * static_cast<double>(out.x) - 3 * static_cast<double>(in.x));
+  double b = 6 * (static_cast<double>(in.x) - 2 * static_cast<double>(out.x));
+  double c = 3 * static_cast<double>(out.x);
+  if (a <= 0) {
+    return false;
+  }
+  double minimum = c - b * b / (4 * a);
+  double roundoff = 128 * std::numeric_limits<double>::epsilon() *
+                    std::max({1.0, std::fabs(c), std::fabs(b * b / (4 * a))});
+  return Lower(minimum - roundoff) > 0;
 }
 
 template <typename T>
@@ -216,15 +244,17 @@ bool ValidKeys(const TypedChannel<T>* channel) {
     if (i > 0 && key.time < channel->keyframes[i - 1].time) {
       return false;
     }
-    if (key.interpolation == KeyframeInterpolationType::Bezier &&
-        (!std::isfinite(key.bezierOut.x) || !std::isfinite(key.bezierOut.y) ||
-         key.bezierOut.x < 0 || key.bezierOut.x > 1)) {
+    if (!std::isfinite(key.bezierOut.x) || !std::isfinite(key.bezierOut.y) ||
+        !std::isfinite(key.bezierIn.x) || !std::isfinite(key.bezierIn.y)) {
       return false;
     }
-    if (i > 0 && channel->keyframes[i - 1].interpolation == KeyframeInterpolationType::Bezier &&
-        (!std::isfinite(key.bezierIn.x) || !std::isfinite(key.bezierIn.y) || key.bezierIn.x < 0 ||
-         key.bezierIn.x > 1)) {
-      return false;
+    if constexpr (std::is_same<T, float>::value || std::is_same<T, Color>::value ||
+                  std::is_same<T, Matrix>::value || std::is_same<T, Matrix3D>::value) {
+      if (i + 1 < channel->keyframes.size() &&
+          key.interpolation == KeyframeInterpolationType::Bezier &&
+          !ProvableEasing(key.bezierOut, channel->keyframes[i + 1].bezierIn)) {
+        return false;
+      }
     }
   }
   return true;
@@ -234,9 +264,11 @@ template <typename T>
 ParameterCurve CurveBetween(const Keyframe<T>& left, const Keyframe<T>& right, double start,
                             double end) {
   ParameterCurve curve = {};
-  if (left.interpolation == KeyframeInterpolationType::Bezier) {
+  if (left.interpolation == KeyframeInterpolationType::Bezier &&
+      !DiagonalEasing(left.bezierOut, right.bezierIn)) {
     curve.x = {0, left.bezierOut.x, right.bezierIn.x, 1};
     curve.y = {0, left.bezierOut.y, right.bezierIn.y, 1};
+    curve.solverPrecision = BezierValuePrecision;
   }
   double span = static_cast<double>(right.time) - static_cast<double>(left.time);
   return Clip(curve, (start - static_cast<double>(left.time)) / span,
@@ -398,7 +430,7 @@ double Quantization(const ParameterCurve& curve, const std::array<double, 4>& va
     magnitude = std::max(magnitude, std::fabs(value));
   }
   double valueError = 4 * std::numeric_limits<float>::epsilon() * magnitude;
-  double timeError = 32 * std::numeric_limits<double>::epsilon();
+  double timeError = curve.solverPrecision + 32 * std::numeric_limits<double>::epsilon();
   double span = curve.x[3] - curve.x[0];
   double slope = span > 0 ? std::fabs(values[3] - values[0]) / span : 0;
   double derivative = 0;
@@ -616,6 +648,33 @@ bool CompileTyped(const Channel* channel, const SVGTrackClock& clock, SVGTrackBu
     budget->reject("invalid typed animation keyframe sequence");
     return false;
   }
+  if constexpr (!std::is_same<T, Matrix>::value) {
+    int64_t durationUs = 0;
+    int64_t offsetUs = 0;
+    if (!clock.resolve(&durationUs, &offsetUs)) {
+      budget->reject("discrete track has an invalid source clock");
+      return false;
+    }
+    std::vector<double> snapped = {0, clock.endFrame()};
+    for (auto frame : frames) {
+      int64_t tick = 0;
+      if (!clock.firstUsAtFrame(frame, &tick) || tick > durationUs) {
+        continue;
+      }
+      double position = static_cast<double>(tick) * clock.frameRate / 1000000;
+      if (position == clock.endFrame() && tick < durationUs &&
+          EvaluateTyped<T>(channel, position) !=
+              EvaluateTyped<T>(channel, static_cast<double>(std::max<int64_t>(tick - 1, 0)) *
+                                            clock.frameRate / 1000000)) {
+        budget->reject("discrete boundary exceeds the content-frame time representation");
+        return false;
+      }
+      snapped.push_back(position);
+    }
+    std::sort(snapped.begin(), snapped.end());
+    snapped.erase(std::unique(snapped.begin(), snapped.end()), snapped.end());
+    frames = std::move(snapped);
+  }
   AppendClockOrigin(clock, &frames);
   track->initialValue = EvaluateTyped<T>(channel, clock.contentFrame(0));
   for (size_t i = 0; i + 1 < frames.size(); ++i) {
@@ -642,14 +701,25 @@ bool CompileTyped(const Channel* channel, const SVGTrackClock& clock, SVGTrackBu
     if (!AppendSegment(segment, certificate, budget, track)) {
       return false;
     }
+    double leftFrame = std::nextafter(frames[i], -std::numeric_limits<double>::infinity());
+    if constexpr (!std::is_same<T, Matrix>::value) {
+      int64_t tick = 0;
+      if (clock.firstUsAtFrame(frames[i], &tick)) {
+        leftFrame = static_cast<double>(std::max<int64_t>(tick - 1, 0)) * clock.frameRate / 1000000;
+      }
+    }
     track->events.push_back(
-        {frames[i], EvaluateTyped<T>(channel, frames[i]),
-         EvaluateTyped<T>(channel,
-                          std::nextafter(frames[i], -std::numeric_limits<double>::infinity()))});
+        {frames[i], EvaluateTyped<T>(channel, frames[i]), EvaluateTyped<T>(channel, leftFrame)});
   }
-  track->events.push_back(
-      {frames.back(), EvaluateTyped<T>(channel, frames.back()),
-       EvaluateTyped<T>(channel, std::nextafter(frames.back(), frames.front()))});
+  double finalLeft = std::nextafter(frames.back(), frames.front());
+  if constexpr (!std::is_same<T, Matrix>::value) {
+    int64_t tick = 0;
+    if (clock.firstUsAtFrame(frames.back(), &tick)) {
+      finalLeft = static_cast<double>(std::max<int64_t>(tick - 1, 0)) * clock.frameRate / 1000000;
+    }
+  }
+  track->events.push_back({frames.back(), EvaluateTyped<T>(channel, frames.back()),
+                           EvaluateTyped<T>(channel, finalLeft)});
   return true;
 }
 
@@ -785,11 +855,15 @@ bool TypedRange(const Channel* channel, double startFrame, double endFrame,
   }
   if constexpr (std::is_same<T, float>::value) {
     double value = EvaluateKeyframeSequence(typed->keyframes, startFrame);
-    if (left == nullptr || IsHold(left->interpolation)) {
+    if (left == nullptr || IsHold(left->interpolation) || left->value == right->value) {
       ranges->push_back({value, value});
     } else {
       auto curve = CurveBetween(*left, *right, startFrame, endFrame);
-      ranges->push_back(CurveHull(curve, ScalarControls(curve, left->value, right->value, 1)));
+      auto controls = ScalarControls(curve, left->value, right->value, 1);
+      auto range = CurveHull(curve, controls);
+      double error = TimeMappingError(
+          curve, controls, curve.solverPrecision + 256 * std::numeric_limits<double>::epsilon());
+      ranges->push_back({Lower(range.low - error), Upper(range.high + error)});
     }
   } else {
     Color value = EvaluateKeyframeSequence(typed->keyframes, startFrame);
@@ -829,8 +903,6 @@ bool CompileLinearInterval(const SVGNumericTrackEvaluator& evaluator, double sta
     budget->reject("derived animation evaluation failed");
     return false;
   }
-  double magnitude = 1;
-  double slope = 0;
   for (size_t i = 0; i < segment.startValue.size(); ++i) {
     double a = segment.startValue[i];
     double b = segment.endValue[i];
@@ -838,8 +910,6 @@ bool CompileLinearInterval(const SVGNumericTrackEvaluator& evaluator, double sta
       budget->reject("derived animation contains a non-finite value");
       return false;
     }
-    magnitude = std::max(magnitude, std::max(std::fabs(a), std::fabs(b)));
-    slope = std::max(slope, std::fabs(b - a) / (end - start));
   }
   SVGErrorCertificate certificate = {};
   certificate.startFrame = start;
@@ -847,13 +917,9 @@ bool CompileLinearInterval(const SVGNumericTrackEvaluator& evaluator, double sta
   certificate.depth = depth;
   certificate.approximationError =
       evaluator.residualBound(start, end, segment.startValue, segment.endValue);
-  // The number formatter clamps values below 1e-6 to zero, so a serialized value can differ from
-  // the evaluated one by that constant; it stays in the certificate instead of being assumed away.
-  constexpr double NumberFormatQuantum = 1e-6;
   certificate.quantizationError =
-      Upper(NumberFormatQuantum + 8 * std::numeric_limits<float>::epsilon() * magnitude +
-            64 * std::numeric_limits<double>::epsilon() *
-                std::max(std::fabs(start), std::fabs(end)) * slope);
+      evaluator.quantizationBound(start, end, segment.startValue, segment.endValue);
+
   if (certificate.approximationError >= 0 &&
       certificate.approximationError + certificate.quantizationError <= budget->tolerance) {
     size_t existing = track->segments.empty() ? 0 : track->segments.size() + 1;
@@ -865,6 +931,9 @@ bool CompileLinearInterval(const SVGNumericTrackEvaluator& evaluator, double sta
     return true;
   }
   double middle = start + (end - start) / 2;
+  if (track->clock.frameRate == 1000000) {
+    middle = std::floor(middle);
+  }
   if (depth >= budget->maxDepth || middle <= start || middle >= end) {
     budget->reject("derived animation proof depth exceeded on [" + std::to_string(start) + "," +
                    std::to_string(end) + "] with residual " +
@@ -878,12 +947,34 @@ bool CompileLinearInterval(const SVGNumericTrackEvaluator& evaluator, double sta
 
 }  // namespace
 
+double SVGNumericTrackEvaluator::quantizationBound(double start, double end,
+                                                   const std::vector<double>& startValue,
+                                                   const std::vector<double>& endValue) const {
+  if (startValue.size() != endValue.size() || end <= start) {
+    return std::numeric_limits<double>::infinity();
+  }
+  double magnitude = 1;
+  double slope = 0;
+  for (size_t i = 0; i < startValue.size(); ++i) {
+    magnitude = std::max({magnitude, std::fabs(startValue[i]), std::fabs(endValue[i])});
+    slope = std::max(slope, std::fabs(endValue[i] - startValue[i]) / (end - start));
+  }
+  return Upper(1e-6 + 8 * std::numeric_limits<double>::epsilon() * magnitude +
+               64 * std::numeric_limits<double>::epsilon() *
+                   std::max(std::fabs(start), std::fabs(end)) * slope);
+}
+
 bool SVGTrackClock::resolve(int64_t* durationUs, int64_t* offsetUs) const {
+  if (durationUs == nullptr || offsetUs == nullptr) {
+    return false;
+  }
   int64_t resolvedDuration = 0;
   int64_t resolvedOffset = hasResolvedOffset ? resolvedOffsetUs : 0;
   int64_t ignored = 0;
   if (!FramesToUsChecked(duration, frameRate, &resolvedDuration) || resolvedDuration <= 0 ||
+      repeatStartUs < 0 || repeatStartUs >= resolvedDuration ||
       (!hasResolvedOffset && !FramesToUsChecked(evaluationOffset, frameRate, &resolvedOffset)) ||
+      (repeatStartUs > 0 && (loop != LoopMode::Loop || resolvedOffset != 0)) ||
       !ResolveContentTime(0, resolvedOffset, resolvedDuration, loop, &ignored)) {
     return false;
   }
@@ -903,8 +994,19 @@ bool SVGTrackClock::contentFrameAtUs(int64_t elapsedUs, double* frame) const {
   int64_t durationUs = 0;
   int64_t offsetUs = 0;
   int64_t contentUs = 0;
-  if (frame == nullptr || !resolve(&durationUs, &offsetUs) ||
-      !ResolveContentTime(playing ? elapsedUs : 0, offsetUs, durationUs, loop, &contentUs)) {
+  if (frame == nullptr || !resolve(&durationUs, &offsetUs)) {
+    return false;
+  }
+  elapsedUs = playing ? elapsedUs : 0;
+  if (repeatStartUs > 0 && elapsedUs >= repeatStartUs) {
+    if (!ResolveContentTime(elapsedUs, repeatStartUs, durationUs - repeatStartUs, LoopMode::Loop,
+                            &contentUs)) {
+      return false;
+    }
+    contentUs += repeatStartUs;
+  } else if (repeatStartUs > 0) {
+    contentUs = std::max<int64_t>(elapsedUs, 0);
+  } else if (!ResolveContentTime(elapsedUs, offsetUs, durationUs, loop, &contentUs)) {
     return false;
   }
   *frame = static_cast<double>(contentUs) * frameRate / 1000000;
@@ -1047,6 +1149,40 @@ std::vector<double> SVGTrackCompiler::MatrixComponents(const Channel* channel, d
           value.scaleY};
 }
 
+namespace {
+
+template <typename T>
+bool NonlinearSourceClock(const Channel* channel) {
+  const auto& keys = static_cast<const TypedChannel<T>*>(channel)->keyframes;
+  for (size_t i = 0; i + 1 < keys.size(); ++i) {
+    if (keys[i].interpolation == KeyframeInterpolationType::Bezier &&
+        !DiagonalEasing(keys[i].bezierOut, keys[i + 1].bezierIn)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+bool SVGTrackCompiler::RequiresDocumentClock(const Channel* channel) {
+  if (channel == nullptr) {
+    return false;
+  }
+  switch (channel->valueType()) {
+    case ChannelValueType::Float:
+      return NonlinearSourceClock<float>(channel);
+    case ChannelValueType::Color:
+      return NonlinearSourceClock<Color>(channel);
+    case ChannelValueType::Matrix:
+      return NonlinearSourceClock<Matrix>(channel);
+    case ChannelValueType::Matrix3D:
+      return NonlinearSourceClock<Matrix3D>(channel);
+    default:
+      return false;
+  }
+}
+
 bool SVGTrackCompiler::CollectFrames(const Channel* channel, double duration,
                                      std::vector<double>* frames) {
   if (channel == nullptr || duration <= 0 || frames == nullptr) {
@@ -1075,6 +1211,173 @@ bool SVGTrackCompiler::CollectFrames(const Channel* channel, double duration,
   return false;
 }
 
+bool SVGTrackCompiler::CollectReachableFrames(const Channel* channel, const SVGTrackClock& clock,
+                                              std::vector<double>* frames) {
+  if (channel == nullptr || frames == nullptr) {
+    return false;
+  }
+  int64_t durationUs = 0;
+  int64_t offsetUs = 0;
+  int64_t initialUs = 0;
+  double initialFrame = 0;
+  if (!clock.resolve(&durationUs, &offsetUs) || !clock.contentFrameAtUs(0, &initialFrame) ||
+      !ResolveContentTime(0, offsetUs, durationUs, clock.loop, &initialUs)) {
+    return false;
+  }
+  std::vector<double> result = {initialFrame};
+  int64_t firstTick = clock.loop == LoopMode::Once ? initialUs : 0;
+  int64_t lastTick = durationUs;
+  if (clock.loop == LoopMode::Loop) {
+    --lastTick;
+  } else if (clock.loop == LoopMode::Once &&
+             !ResolveContentTime(INT64_MAX, offsetUs, durationUs, clock.loop, &lastTick)) {
+    return false;
+  }
+  if (clock.playing && firstTick < lastTick) {
+    std::vector<double> keys;
+    double lastFrame = static_cast<double>(lastTick) * clock.frameRate / 1000000;
+    if (!CollectFrames(channel, lastFrame, &keys)) {
+      return false;
+    }
+    for (auto key : keys) {
+      int64_t tick = 0;
+      if (clock.firstUsAtFrame(key, &tick) && tick >= firstTick && tick <= lastTick) {
+        result.push_back(static_cast<double>(tick) * clock.frameRate / 1000000);
+      }
+    }
+  }
+  std::sort(result.begin(), result.end());
+  result.erase(std::unique(result.begin(), result.end()), result.end());
+  *frames = std::move(result);
+  return true;
+}
+
+double SVGTrackCompiler::TransformError(const std::vector<SVGCompiledTransformPart>& parts,
+                                        const std::vector<SVGExpressionBounds>& bounds,
+                                        const std::vector<double>& errors, double extent,
+                                        const std::vector<SVGTransformConstantError>& constants) {
+  if (!std::isfinite(extent) || extent <= 0 || bounds.size() != errors.size()) {
+    return std::numeric_limits<double>::infinity();
+  }
+  double norm = 1;
+  double error = 0;
+  std::vector<double> prefixNorms;
+  for (size_t index = 0; index < parts.size(); ++index) {
+    const auto& part = parts[index];
+    prefixNorms.push_back(norm + error);
+    if (part.first >= bounds.size() || part.count == 0 || part.count > bounds.size() - part.first) {
+      return std::numeric_limits<double>::infinity();
+    }
+    double localNorm = 1;
+    double localError = errors[part.first];
+    if (part.type == "translate" || part.type == "scale") {
+      if (part.count != 2) {
+        return std::numeric_limits<double>::infinity();
+      }
+      const auto& xRange = bounds[part.first].value;
+      const auto& yRange = bounds[part.first + 1].value;
+      auto x = std::max(std::fabs(xRange.low), std::fabs(xRange.high));
+      auto y = std::max(std::fabs(yRange.low), std::fabs(yRange.high));
+      localError = std::max(localError, errors[part.first + 1]);
+      if (part.type == "translate") {
+        localNorm = 1 + std::max(x, y) / extent;
+        localError /= extent;
+      } else {
+        localNorm = std::max({1.0, x, y});
+      }
+    } else if (part.type == "rotate") {
+      localNorm = bounds[part.first].value.low == 0 && bounds[part.first].value.high == 0
+                      ? 1
+                      : 1.41421356237309504880;
+      localError *= 0.034906585039886591538;
+    } else if (part.type == "skewX" || part.type == "skewY") {
+      constexpr double Radians = 0.017453292519943295769;
+      constexpr double Pi = 3.14159265358979323846;
+      auto low = (bounds[part.first].value.low - errors[part.first]) * Radians;
+      auto high = (bounds[part.first].value.high + errors[part.first]) * Radians;
+      if (std::ceil((low - Pi / 2) / Pi) <= std::floor((high - Pi / 2) / Pi)) {
+        return std::numeric_limits<double>::infinity();
+      }
+      auto tangent = std::max(std::fabs(std::tan(low)), std::fabs(std::tan(high)));
+      localNorm = 1 + tangent;
+      localError *= Radians * (1 + tangent * tangent);
+    } else {
+      return std::numeric_limits<double>::infinity();
+    }
+    if (!std::isfinite(localNorm) || !std::isfinite(localError) || localError < 0) {
+      return std::numeric_limits<double>::infinity();
+    }
+    error = Upper(error * localNorm + (norm + error) * localError);
+    norm = Upper(norm * localNorm);
+    for (const auto& constant : constants) {
+      if (constant.startOperation > constant.endOperation ||
+          constant.endOperation >= parts.size() || !std::isfinite(constant.normalizedError) ||
+          constant.normalizedError < 0) {
+        return std::numeric_limits<double>::infinity();
+      }
+      if (constant.endOperation == index) {
+        error = Upper(error + prefixNorms[constant.startOperation] * constant.normalizedError);
+      }
+    }
+  }
+  return Upper(error * extent * 1.41421356237309504880);
+}
+
+bool SVGTrackCompiler::ClipSpline(const std::array<double, 4>& source, double start,
+                                  std::array<double, 4>* clipped, double* progress) {
+  if (clipped == nullptr || progress == nullptr || start < 0 || start >= 1) {
+    return false;
+  }
+  for (auto value : source) {
+    if (!std::isfinite(value) || value < 0 || value > 1) {
+      return false;
+    }
+  }
+  ParameterCurve curve;
+  curve.x = {0, source[0], source[2], 1};
+  curve.y = {0, source[1], source[3], 1};
+  auto cropped = Clip(curve, start, 1);
+  *progress = cropped.y[0];
+  return NativeSpline(cropped, clipped);
+}
+
+namespace {
+
+bool CompileHeldPose(const Channel* channel, const SVGTrackClock& clock, SVGTrackBudget* budget,
+                     SVGCompiledTrack* track, float scale, float minValue, float maxValue) {
+  auto value = SVGTrackCompiler::Evaluate(channel, clock.contentFrame(0));
+  if (auto* number = std::get_if<float>(&value)) {
+    if (!std::isfinite(*number)) {
+      budget->reject("initial scalar pose is non-finite");
+      return false;
+    }
+    *number = std::clamp(*number * scale, minValue, maxValue);
+    if (!std::isfinite(*number)) {
+      budget->reject("initial scalar pose is non-finite");
+      return false;
+    }
+  } else if (auto* color = std::get_if<Color>(&value)) {
+    *color = ConvertColorSpace(*color, ColorSpace::SRGB);
+    if (!std::isfinite(color->red) || !std::isfinite(color->green) || !std::isfinite(color->blue) ||
+        !std::isfinite(color->alpha)) {
+      budget->reject("initial color pose is non-finite");
+      return false;
+    }
+    track->metric = SVGErrorMetric::Color;
+  }
+  if (!budget->reserve(2, 0)) {
+    return false;
+  }
+  track->initialValue = value;
+  track->segments.push_back(
+      {0, clock.endFrame(), value, value, SVGCompiledSegmentKind::Hold, {0, 0, 1, 1}});
+  track->certificates.push_back({0, clock.endFrame(), 0, 0, 0});
+  track->events = {{0, value, value}, {clock.endFrame(), value, value}};
+  return true;
+}
+
+}  // namespace
+
 bool SVGTrackCompiler::Compile(const Channel* channel, const SVGTrackClock& clock,
                                SVGTrackBudget* budget, SVGCompiledTrack* track, float scale,
                                float minValue, float maxValue) {
@@ -1095,10 +1398,17 @@ bool SVGTrackCompiler::Compile(const Channel* channel, const SVGTrackClock& cloc
   }
   *track = {};
   track->clock = clock;
+  bool held =
+      !clock.playing || (clock.loop == LoopMode::Once && clock.contentFrame(0) == clock.endFrame());
+  if (held && channel->valueType() != ChannelValueType::Matrix3D &&
+      channel->valueType() != ChannelValueType::PAGImage) {
+    return CompileHeldPose(channel, clock, budget, track, scale, minValue, maxValue);
+  }
   switch (channel->valueType()) {
     case ChannelValueType::Float:
       return CompileFloat(channel, clock, budget, track, scale, minValue, maxValue);
     case ChannelValueType::Color:
+      track->metric = SVGErrorMetric::Color;
       return CompileColor(channel, clock, budget, track);
     case ChannelValueType::Bool:
       return CompileTyped<bool>(channel, clock, budget, track);
@@ -1153,6 +1463,10 @@ bool SVGTrackCompiler::CompileForTarget(const Node* target, const Channel* chann
   if (field == nullptr || field->authorType == field->runtimeType) {
     return true;
   }
+  if (field->authorType == ChannelValueType::ImageRef &&
+      field->runtimeType == ChannelValueType::PAGImage) {
+    return true;
+  }
   if (!ConvertCompiledValue(*field, &track->initialValue)) {
     budget->reject("compiled author value cannot be materialized for its runtime target");
     return false;
@@ -1185,6 +1499,22 @@ bool SVGTrackCompiler::Range(const Channel* channel, double startFrame, double e
   }
   if (channel->valueType() == ChannelValueType::Color) {
     return TypedRange<Color>(channel, startFrame, endFrame, ranges);
+  }
+  if (channel->valueType() == ChannelValueType::Matrix3D) {
+    SVGExpressionEvaluator expression;
+    std::vector<size_t> outputs;
+    for (size_t i = 0; i < 16; ++i) {
+      outputs.push_back(expression.Keyframe(channel, i));
+    }
+    expression.Outputs(outputs);
+    std::vector<SVGExpressionBounds> bounds;
+    if (!expression.bounds(startFrame, endFrame, &bounds)) {
+      return false;
+    }
+    for (const auto& bound : bounds) {
+      ranges->push_back(bound.value);
+    }
+    return true;
   }
   if (channel->valueType() == ChannelValueType::Matrix) {
     const auto* typed = static_cast<const TypedChannel<Matrix>*>(channel);
@@ -1227,9 +1557,10 @@ double SVGTrackCompiler::LinearResidual(const Channel* channel, double startFram
       return std::numeric_limits<double>::infinity();
     }
     auto curve = CurveBetween(*left, *right, startFrame, endFrame);
-    return Residual(curve, ScalarControls(curve, left->value, right->value, 1),
-                    -std::numeric_limits<double>::infinity(),
-                    std::numeric_limits<double>::infinity());
+    auto controls = ScalarControls(curve, left->value, right->value, 1);
+    auto error = Residual(curve, controls, -std::numeric_limits<double>::infinity(),
+                          std::numeric_limits<double>::infinity());
+    return curve.solverPrecision > 0 ? Upper(error + Quantization(curve, controls)) : error;
   }
   if (channel->valueType() == ChannelValueType::Color && component < 4) {
     const auto* typed = static_cast<const TypedChannel<Color>*>(channel);
@@ -1245,7 +1576,9 @@ double SVGTrackCompiler::LinearResidual(const Channel* channel, double startFram
     auto a = ColorComponents(left->value);
     auto b = ColorComponents(ConvertColorSpace(right->value, left->value.colorSpace));
     auto curve = CurveBetween(*left, *right, startFrame, endFrame);
-    return Residual(curve, ScalarControls(curve, a[component], b[component], 1), 0, 1);
+    auto controls = ScalarControls(curve, a[component], b[component], 1);
+    auto error = Residual(curve, controls, 0, 1);
+    return curve.solverPrecision > 0 ? Upper(error + Quantization(curve, controls)) : error;
   }
   if (channel->valueType() == ChannelValueType::Matrix && component < 6) {
     const auto* typed = static_cast<const TypedChannel<Matrix>*>(channel);
@@ -1260,17 +1593,184 @@ double SVGTrackCompiler::LinearResidual(const Channel* channel, double startFram
     auto a = MatrixComponents(channel, static_cast<double>(left->time));
     auto b = MatrixComponents(channel, static_cast<double>(right->time));
     auto curve = CurveBetween(*left, *right, startFrame, endFrame);
-    return Residual(curve, ScalarControls(curve, a[component], b[component], 1),
-                    -std::numeric_limits<double>::infinity(),
-                    std::numeric_limits<double>::infinity());
+    auto controls = ScalarControls(curve, a[component], b[component], 1);
+    auto error = Residual(curve, controls, -std::numeric_limits<double>::infinity(),
+                          std::numeric_limits<double>::infinity());
+    return curve.solverPrecision > 0 ? Upper(error + Quantization(curve, controls)) : error;
   }
   return std::numeric_limits<double>::infinity();
+}
+
+namespace {
+
+bool AddClockFrame(int64_t value, int64_t endUs, SVGTrackBudget* budget,
+                   std::vector<double>* frames) {
+  if (value < 0 || value > endUs) {
+    return true;
+  }
+  if (frames->size() >= budget->maxSamplesPerTrack) {
+    budget->reject("merged clock exceeded the mandatory event budget");
+    return false;
+  }
+  frames->push_back(static_cast<double>(value));
+  return true;
+}
+
+bool CheckedTimeAdd(int64_t a, int64_t b, int64_t* result) {
+  if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) {
+    return false;
+  }
+  *result = a + b;
+  return true;
+}
+
+int64_t ClockModulo(int64_t value, int64_t period) {
+  auto result = value % period;
+  return result < 0 ? result + period : result;
+}
+
+bool ContentTick(double frame, float frameRate, int64_t* tick) {
+  if (!std::isfinite(frame) || frame < 0) {
+    return false;
+  }
+  if (frame == 0) {
+    *tick = 0;
+    return true;
+  }
+  double value = std::ceil(frame * 1000000 / frameRate);
+  if (!std::isfinite(value) || value < 0 || value >= 0x1p63) {
+    return false;
+  }
+  auto high = static_cast<int64_t>(value);
+  if (static_cast<double>(high) * frameRate / 1000000 < frame) {
+    high = INT64_MAX;
+    if (static_cast<double>(high) * frameRate / 1000000 < frame) {
+      return false;
+    }
+  } else if (high == 0 || static_cast<double>(high - 1) * frameRate / 1000000 < frame) {
+    *tick = high;
+    return true;
+  }
+  int64_t low = 0;
+  while (high - low > 1) {
+    auto middle = low + (high - low) / 2;
+    if (static_cast<double>(middle) * frameRate / 1000000 >= frame) {
+      high = middle;
+    } else {
+      low = middle;
+    }
+  }
+  *tick = high;
+  return true;
+}
+
+bool AddPeriodicClockFrames(int64_t phase, int64_t period, int64_t endUs, SVGTrackBudget* budget,
+                            std::vector<double>* frames) {
+  for (int64_t time = phase; time <= endUs;) {
+    if (!AddClockFrame(time, endUs, budget, frames)) {
+      return false;
+    }
+    if (time > endUs - period) {
+      break;
+    }
+    time += period;
+  }
+  return true;
+}
+
+}  // namespace
+
+bool SVGTrackClock::firstUsAtFrame(double frame, int64_t* microseconds) const {
+  return microseconds != nullptr && std::isfinite(frameRate) && frameRate > 0 &&
+         ContentTick(frame, frameRate, microseconds);
+}
+
+bool SVGTrackCompiler::CollectClockFrames(const Channel* channel, const SVGTrackClock& sourceClock,
+                                          int64_t endUs, SVGTrackBudget* budget,
+                                          std::vector<double>* frames) {
+  int64_t durationUs = 0;
+  int64_t offsetUs = 0;
+  if (budget == nullptr || frames == nullptr) {
+    return false;
+  }
+  if (endUs <= 0 || !sourceClock.resolve(&durationUs, &offsetUs)) {
+    budget->reject("merged animation has an invalid source clock");
+    return false;
+  }
+  if (!sourceClock.playing) {
+    return true;
+  }
+  std::vector<double> contentFrames = {0, sourceClock.endFrame()};
+  if (channel != nullptr && !CollectFrames(channel, sourceClock.endFrame(), &contentFrames)) {
+    budget->reject("merged animation has an invalid typed source");
+    return false;
+  }
+  std::vector<int64_t> ticks;
+  for (double frame : contentFrames) {
+    int64_t tick = 0;
+    if (!sourceClock.firstUsAtFrame(frame, &tick)) {
+      budget->reject("source key time cannot be represented as an integer clock event");
+      return false;
+    }
+    ticks.push_back(std::min(tick, durationUs));
+  }
+  if (sourceClock.loop == LoopMode::Once) {
+    for (auto tick : ticks) {
+      int64_t event = 0;
+      if (CheckedTimeAdd(offsetUs, tick, &event)) {
+        if (!AddClockFrame(event, endUs, budget, frames) ||
+            (event < INT64_MAX && !AddClockFrame(event + 1, endUs, budget, frames))) {
+          return false;
+        }
+      }
+    }
+  } else {
+    int64_t period = sourceClock.loop == LoopMode::PingPong ? durationUs * 2 : durationUs;
+    int64_t offset = ClockModulo(offsetUs, period);
+    for (auto tick : ticks) {
+      auto phase = ClockModulo(offset - ClockModulo(-tick, period), period);
+      if (!AddPeriodicClockFrames(phase, period, endUs, budget, frames) ||
+          !AddPeriodicClockFrames(phase == period - 1 ? 0 : phase + 1, period, endUs, budget,
+                                  frames)) {
+        return false;
+      }
+      if (sourceClock.loop == LoopMode::PingPong && tick > 0) {
+        auto reverse = period - tick + 1;
+        auto reversePhase = ClockModulo(offset - ClockModulo(-reverse, period), period);
+        if (!AddPeriodicClockFrames(reversePhase, period, endUs, budget, frames)) {
+          return false;
+        }
+      }
+    }
+  }
+  std::sort(frames->begin(), frames->end());
+  frames->erase(std::unique(frames->begin(), frames->end()), frames->end());
+  return true;
+}
+
+bool SVGTrackCompiler::CompileExpression(const SVGExpressionEvaluator& evaluator,
+                                         SVGTrackBudget* budget, SVGCompiledNumericTrack* track) {
+  if (budget == nullptr) {
+    return false;
+  }
+  for (const auto* channel : evaluator.channels()) {
+    std::string reason;
+    if (!ValidateAnimationChannel(nullptr, channel, &reason)) {
+      budget->reject(reason);
+      return false;
+    }
+  }
+  SVGTrackClock clock = {};
+  std::vector<double> boundaries;
+  return evaluator.resolveClock(budget, &clock, &boundaries) &&
+         CompileLinear(evaluator, {}, clock, budget, track, boundaries);
 }
 
 bool SVGTrackCompiler::CompileLinear(const SVGNumericTrackEvaluator& evaluator,
                                      const std::vector<const Channel*>& channels,
                                      const SVGTrackClock& clock, SVGTrackBudget* budget,
-                                     SVGCompiledNumericTrack* track) {
+                                     SVGCompiledNumericTrack* track,
+                                     const std::vector<double>& additionalFrames) {
   if (budget == nullptr) {
     return false;
   }
@@ -1281,7 +1781,19 @@ bool SVGTrackCompiler::CompileLinear(const SVGNumericTrackEvaluator& evaluator,
   }
   *track = {};
   track->clock = clock;
+  track->metric = evaluator.errorMetric();
+  if (additionalFrames.size() > budget->maxSamplesPerTrack) {
+    budget->reject("derived animation exceeded its mandatory event budget");
+    return false;
+  }
   std::vector<double> frames = {0, clock.endFrame()};
+  for (auto frame : additionalFrames) {
+    if (!std::isfinite(frame) || frame < 0 || frame > clock.endFrame()) {
+      budget->reject("derived animation has an invalid mandatory event");
+      return false;
+    }
+    frames.push_back(frame);
+  }
   for (const auto* channel : channels) {
     std::string reason;
     if (channel != nullptr && !ValidateAnimationChannel(nullptr, channel, &reason)) {
@@ -1306,9 +1818,12 @@ bool SVGTrackCompiler::CompileLinear(const SVGNumericTrackEvaluator& evaluator,
   for (double frame : frames) {
     SVGNumericTrackEvent event = {};
     event.frame = frame;
+    // The left limit of the content origin is the origin itself; probing below frame zero would
+    // leave the clock domain even though no earlier content exists.
+    double leftFrame =
+        frame > 0 ? std::nextafter(frame, -std::numeric_limits<double>::infinity()) : frame;
     if (!evaluator.evaluate(frame, &event.value) ||
-        !evaluator.evaluate(std::nextafter(frame, -std::numeric_limits<double>::infinity()),
-                            &event.leftValue) ||
+        !evaluator.evaluate(leftFrame, &event.leftValue) ||
         !FiniteNumericValues(event.value, track->initialValue.size()) ||
         !FiniteNumericValues(event.leftValue, track->initialValue.size())) {
       budget->reject("derived animation event evaluation failed");
@@ -1344,6 +1859,12 @@ double Magnitude(SVGInterval value) {
 }
 
 SVGInterval Add(SVGInterval a, SVGInterval b) {
+  if (a.low == 0 && a.high == 0) {
+    return b;
+  }
+  if (b.low == 0 && b.high == 0) {
+    return a;
+  }
   return {Lower(a.low + b.low), Upper(a.high + b.high)};
 }
 
@@ -1356,9 +1877,22 @@ SVGInterval Subtract(SVGInterval a, SVGInterval b) {
 }
 
 SVGInterval Multiply(SVGInterval a, SVGInterval b) {
+  if ((a.low == 0 && a.high == 0) || (b.low == 0 && b.high == 0)) {
+    return {};
+  }
   const double values[] = {a.low * b.low, a.low * b.high, a.high * b.low, a.high * b.high};
   return {Lower(*std::min_element(std::begin(values), std::end(values))),
           Upper(*std::max_element(std::begin(values), std::end(values)))};
+}
+
+SVGInterval Square(SVGInterval value) {
+  if (value.low == 0 && value.high == 0) {
+    return {};
+  }
+  double a = value.low * value.low;
+  double b = value.high * value.high;
+  double low = value.low <= 0 && value.high >= 0 ? 0 : std::min(a, b);
+  return {std::max(0.0, Lower(low)), Upper(std::max(a, b))};
 }
 
 SVGInterval Reciprocal(SVGInterval value) {
@@ -1499,16 +2033,21 @@ ExpressionJet TypedKeyframeJet(const Channel* channel, size_t component, double 
     return result;
   }
   result.value = ranges[component];
-  result.roundoff =
-      Upper(8 * std::numeric_limits<float>::epsilon() * std::max(1.0, Magnitude(result.value)));
   if (left == nullptr || IsHold(left->interpolation)) {
     return result;
   }
+  result.roundoff =
+      Upper(8 * std::numeric_limits<float>::epsilon() * std::max(1.0, Magnitude(result.value)));
   double a = 0;
   double b = 0;
   if constexpr (std::is_same<T, float>::value) {
     a = left->value;
     b = right->value;
+    if (a == b) {
+      result.value = Interval(a);
+      result.roundoff = 0;
+      return result;
+    }
   } else if constexpr (std::is_same<T, Color>::value) {
     if (left->value.colorSpace != ColorSpace::SRGB && component != 3) {
       result.smooth = false;
@@ -1548,7 +2087,9 @@ ExpressionJet TypedKeyframeJet(const Channel* channel, size_t component, double 
   return result;
 }
 
-ExpressionJet KeyframeJet(const SVGExpressionNode& node, double start, double end) {
+ExpressionJet Matrix3DKeyframeJet(const SVGExpressionNode& node, double start, double end);
+
+ExpressionJet ContentKeyframeJet(const SVGExpressionNode& node, double start, double end) {
   if (node.channel == nullptr) {
     ExpressionJet result = {};
     result.valid = false;
@@ -1561,12 +2102,112 @@ ExpressionJet KeyframeJet(const SVGExpressionNode& node, double start, double en
       return TypedKeyframeJet<Color>(node.channel, node.component, start, end);
     case ChannelValueType::Matrix:
       return TypedKeyframeJet<Matrix>(node.channel, node.component, start, end);
+    case ChannelValueType::Matrix3D:
+      return Matrix3DKeyframeJet(node, start, end);
     default: {
       ExpressionJet result = {};
       result.valid = false;
       return result;
     }
   }
+}
+
+bool KeyframeComponent(const SVGExpressionNode& node, double frame, double* output);
+
+bool ContinuousClockInterval(const SVGTrackClock& clock, int64_t startUs, int64_t endUs) {
+  if (!clock.playing || clock.loop == LoopMode::Once || startUs == endUs) {
+    return true;
+  }
+  int64_t durationUs = 0;
+  int64_t offsetUs = 0;
+  if (!clock.resolve(&durationUs, &offsetUs)) {
+    return false;
+  }
+  auto period = clock.loop == LoopMode::PingPong ? durationUs * 2 : durationUs;
+  auto phase = ClockModulo(ClockModulo(startUs, period) - ClockModulo(offsetUs, period), period);
+  auto span = endUs - startUs;
+  if (span >= period - phase) {
+    return false;
+  }
+  return clock.loop != LoopMode::PingPong || phase > durationUs || span <= durationUs - phase;
+}
+
+ExpressionJet KeyframeJet(const SVGExpressionNode& node, double start, double end) {
+  if (!node.documentClock) {
+    return ContentKeyframeJet(node, start, end);
+  }
+  ExpressionJet result = {};
+  if (!std::isfinite(start) || !std::isfinite(end) || start < 0 || end >= 0x1p63) {
+    result.valid = false;
+    return result;
+  }
+  auto startUs = static_cast<int64_t>(start);
+  auto endUs = static_cast<int64_t>(std::nextafter(end, start));
+  double a = 0;
+  double b = 0;
+  if (!ContinuousClockInterval(node.sourceClock, startUs, endUs) ||
+      !node.sourceClock.contentFrameAtUs(startUs, &a) ||
+      !node.sourceClock.contentFrameAtUs(endUs, &b)) {
+    result.valid = false;
+    return result;
+  }
+  if (startUs == endUs || a == b) {
+    double value = 0;
+    if (!KeyframeComponent(node, start, &value)) {
+      result.valid = false;
+    } else {
+      result.value = Interval(value);
+    }
+    return result;
+  }
+  result = ContentKeyframeJet(node, std::min(a, b), std::max(a, b));
+  double rate = static_cast<double>(node.sourceClock.frameRate) / 1000000;
+  result.first = Multiply(result.first, Interval(a < b ? rate : -rate));
+  result.second = Multiply(result.second, Interval(rate * rate));
+  result.roundoff = Upper(result.roundoff + Magnitude(result.first));
+  return result;
+}
+
+bool ExactScalarRange(const SVGExpressionNode& node, double start, double end, SVGInterval* range) {
+  if (node.channel == nullptr || node.channel->valueType() != ChannelValueType::Float) {
+    return false;
+  }
+  if (node.documentClock) {
+    if (start < 0 || end >= 0x1p63 || !std::isfinite(start) || !std::isfinite(end)) {
+      return false;
+    }
+    auto first = static_cast<int64_t>(start);
+    auto last = static_cast<int64_t>(std::nextafter(end, start));
+    if (!ContinuousClockInterval(node.sourceClock, first, last)) {
+      return false;
+    }
+    if (first == last || !node.sourceClock.playing) {
+      double value = 0;
+      if (!KeyframeComponent(node, start, &value)) {
+        return false;
+      }
+      *range = {value, value};
+      return true;
+    }
+    if (!node.sourceClock.contentFrameAtUs(first, &start) ||
+        !node.sourceClock.contentFrameAtUs(last, &end)) {
+      return false;
+    }
+    if (start > end) {
+      std::swap(start, end);
+    }
+  }
+  std::vector<SVGInterval> values;
+  if (!SVGTrackCompiler::Range(node.channel, start, end, &values) || values.empty()) {
+    return false;
+  }
+  auto low = static_cast<double>(static_cast<float>(values[0].low));
+  auto high = static_cast<double>(static_cast<float>(values[0].high));
+  if (!std::isfinite(low) || !std::isfinite(high)) {
+    return false;
+  }
+  *range = {low, high};
+  return true;
 }
 
 ExpressionJet OperationJet(const SVGExpressionNode& node, const ExpressionJet& a,
@@ -1581,8 +2222,139 @@ ExpressionJet OperationJet(const SVGExpressionNode& node, const ExpressionJet& a
       return JetMultiply(a, b);
     case SVGExpressionOperator::Divide:
       return JetMultiply(a, JetReciprocal(b));
+    case SVGExpressionOperator::IntegerPower: {
+      if (a.value.low > 0) {
+        return JetExp(JetMultiply(JetLog(a), b));
+      }
+      result.valid = a.valid && b.valid && b.value.low == b.value.high &&
+                     std::floor(b.value.low) == b.value.low &&
+                     std::fabs(b.value.low) <= 9007199254740991;
+      if (!result.valid) {
+        return result;
+      }
+      auto exponent = static_cast<int64_t>(b.value.low);
+      auto count = static_cast<uint64_t>(exponent < 0 ? -exponent : exponent);
+      ExpressionJet power = a;
+      result.value = Interval(1);
+      while (count > 0) {
+        if ((count & 1) != 0) {
+          result = JetMultiply(result, power);
+        }
+        count >>= 1;
+        if (count > 0) {
+          power = JetMultiply(power, power);
+        }
+      }
+      return exponent < 0 ? JetReciprocal(result) : result;
+    }
     case SVGExpressionOperator::PositivePower:
       return JetExp(JetMultiply(JetLog(a), b));
+    case SVGExpressionOperator::Square:
+      result = JetMultiply(a, a);
+      result.value = Square(a.value);
+      return result;
+    case SVGExpressionOperator::Sqrt: {
+      result.valid = a.valid && a.value.low >= 0;
+      if (!result.valid) {
+        return result;
+      }
+      result.value = {std::max(0.0, Lower(std::sqrt(a.value.low))), Upper(std::sqrt(a.value.high))};
+      result.smooth = a.smooth && a.value.low > 0;
+      if (a.value.high == 0) {
+        result.smooth = true;
+        result.value = {};
+      } else if (result.smooth) {
+        auto derivative = Divide(Interval(0.5), result.value);
+        result.first = Multiply(derivative, a.first);
+        result.second = Subtract(
+            Multiply(derivative, a.second),
+            Divide(Square(a.first), Multiply(Interval(4), Multiply(a.value, result.value))));
+      }
+      result.roundoff = a.value.low > a.roundoff
+                            ? Upper(a.roundoff / (2 * std::sqrt(a.value.low - a.roundoff)))
+                            : Upper(std::sqrt(a.roundoff));
+      return result;
+    }
+    case SVGExpressionOperator::Asin: {
+      result.valid = a.valid && a.value.low >= -1 && a.value.high <= 1;
+      if (!result.valid) {
+        return result;
+      }
+      result.value = {Lower(std::asin(a.value.low)), Upper(std::asin(a.value.high))};
+      auto square = Subtract(Interval(1), Square(a.value));
+      result.smooth = a.smooth && square.low > 0;
+      if (result.smooth) {
+        SVGInterval inverse = {Lower(1 / std::sqrt(square.high)), Upper(1 / std::sqrt(square.low))};
+        result.first = Multiply(inverse, a.first);
+        result.second =
+            Add(Multiply(inverse, a.second),
+                Multiply(a.value, Multiply(Square(a.first), Multiply(Square(inverse), inverse))));
+        result.roundoff = Upper(a.roundoff * Magnitude(inverse));
+      } else {
+        result.roundoff = Upper(2 * std::sqrt(a.roundoff));
+      }
+      return result;
+    }
+    case SVGExpressionOperator::Atan: {
+      result.value = {Lower(std::atan(a.value.low)), Upper(std::atan(a.value.high))};
+      auto inverse = Reciprocal(Add(Interval(1), Square(a.value)));
+      result.first = Multiply(inverse, a.first);
+      result.second = Subtract(
+          Multiply(inverse, a.second),
+          Multiply(Interval(2), Multiply(a.value, Multiply(Square(a.first), Square(inverse)))));
+      result.roundoff = a.roundoff;
+      result.smooth = a.smooth;
+      result.valid = a.valid;
+      return result;
+    }
+    case SVGExpressionOperator::Atan2: {
+      auto radius = Add(Square(a.value), Square(b.value));
+      result.valid = a.valid && b.valid && radius.low > 0;
+      if (!result.valid) {
+        return result;
+      }
+      const double values[] = {
+          std::atan2(a.value.low, b.value.low), std::atan2(a.value.low, b.value.high),
+          std::atan2(a.value.high, b.value.low), std::atan2(a.value.high, b.value.high)};
+      bool branch = b.value.low < 0 && a.value.low <= 0 && a.value.high >= 0;
+      result.value =
+          branch ? SVGInterval{-3.14159265358979323846, 3.14159265358979323846}
+                 : SVGInterval{Lower(*std::min_element(std::begin(values), std::end(values))),
+                               Upper(*std::max_element(std::begin(values), std::end(values)))};
+      auto numerator = Subtract(Multiply(b.value, a.first), Multiply(a.value, b.first));
+      result.first = Divide(numerator, radius);
+      auto radiusFirst =
+          Multiply(Interval(2), Add(Multiply(a.value, a.first), Multiply(b.value, b.first)));
+      result.second = Divide(
+          Subtract(
+              Multiply(Subtract(Multiply(b.value, a.second), Multiply(a.value, b.second)), radius),
+              Multiply(numerator, radiusFirst)),
+          Square(radius));
+      result.roundoff =
+          Upper((Magnitude(b.value) * a.roundoff + Magnitude(a.value) * b.roundoff) / radius.low);
+      result.smooth = a.smooth && b.smooth && !branch;
+      return result;
+    }
+    case SVGExpressionOperator::Tan: {
+      constexpr double Pi = 3.14159265358979323846;
+      double low = a.value.low - a.roundoff;
+      double high = a.value.high + a.roundoff;
+      result.valid = a.valid && std::ceil((low - Pi / 2) / Pi) > std::floor((high - Pi / 2) / Pi);
+      if (!result.valid) {
+        return result;
+      }
+      result.value = {Lower(std::tan(a.value.low)), Upper(std::tan(a.value.high))};
+      auto secant = Add(Interval(1), Square(result.value));
+      result.first = Multiply(secant, a.first);
+      result.second =
+          Add(Multiply(secant, a.second),
+              Multiply(Interval(2), Multiply(result.value, Multiply(secant, Square(a.first)))));
+      result.roundoff =
+          Upper((1 + std::max(std::tan(low) * std::tan(low), std::tan(high) * std::tan(high))) *
+                a.roundoff);
+      result.smooth = a.smooth;
+      return result;
+    }
     case SVGExpressionOperator::Sin:
     case SVGExpressionOperator::Cos: {
       bool cosine = node.operation == SVGExpressionOperator::Cos;
@@ -1594,6 +2366,18 @@ ExpressionJet OperationJet(const SVGExpressionNode& node, const ExpressionJet& a
       result.roundoff = a.roundoff;
       result.smooth = a.smooth;
       result.valid = a.valid;
+      return result;
+    }
+    case SVGExpressionOperator::Ceil:
+    case SVGExpressionOperator::Floor: {
+      bool ceil = node.operation == SVGExpressionOperator::Ceil;
+      auto low = a.value.low - a.roundoff;
+      auto high = a.value.high + a.roundoff;
+      result.value = ceil ? SVGInterval{std::ceil(low), std::ceil(high)}
+                          : SVGInterval{std::floor(low), std::floor(high)};
+      result.smooth = result.value.low == result.value.high;
+      result.valid = a.valid;
+      result.roundoff = 0;
       return result;
     }
     case SVGExpressionOperator::Clamp: {
@@ -1645,6 +2429,183 @@ ExpressionJet OperationJet(const SVGExpressionNode& node, const ExpressionJet& a
   }
 }
 
+ExpressionJet ConstantJet(double value) {
+  ExpressionJet result = {};
+  result.value = Interval(value);
+  return result;
+}
+
+ExpressionJet ScaleJet(const ExpressionJet& source, double value) {
+  return JetMultiply(source, ConstantJet(value));
+}
+
+ExpressionJet MixJet(double a, double b, const ExpressionJet& progress) {
+  return JetAdd(ConstantJet(a), ScaleJet(progress, b - a), false);
+}
+
+ExpressionJet UnaryJet(SVGExpressionOperator operation, const ExpressionJet& value) {
+  SVGExpressionNode node = {};
+  node.operation = operation;
+  return OperationJet(node, value, value);
+}
+
+ExpressionJet Matrix3DProgressJet(const Keyframe<Matrix3D>& left, const Keyframe<Matrix3D>& right,
+                                  double start, double end) {
+  auto curve = CurveBetween(left, right, start, end);
+  ExpressionJet result = {};
+  result.value = CurveHull(curve, curve.y);
+  double derivative = 0;
+  for (size_t i = 0; i < 3; ++i) {
+    derivative = std::max(derivative, 3 * std::fabs(curve.y[i + 1] - curve.y[i]));
+  }
+  result.roundoff =
+      Upper(128 * std::numeric_limits<double>::epsilon() * std::max(1.0, Magnitude(result.value)) +
+            TimeMappingError(curve, curve.y,
+                             curve.solverPrecision + 64 * std::numeric_limits<double>::epsilon()) +
+            derivative * (curve.rootUncertainty + SolverRootUncertainty(curve)));
+  auto x1 = FirstHull(curve.x);
+  auto x2 = SecondHull(curve.x);
+  auto y1 = FirstHull(curve.y);
+  auto y2 = SecondHull(curve.y);
+  auto span = static_cast<double>(right.time) - left.time;
+  result.smooth = x1.low > 0;
+  if (result.smooth) {
+    result.first = Multiply(Interval(1 / span), Divide(y1, x1));
+    result.second =
+        Multiply(Interval(1 / (span * span)),
+                 Divide(Subtract(Multiply(y2, x1), Multiply(y1, x2)), Multiply(Square(x1), x1)));
+  }
+  SVGExpressionNode clamp = {};
+  clamp.operation = SVGExpressionOperator::Clamp;
+  return OperationJet(clamp, result, result);
+}
+
+void QuaternionJets(const Quaternion& first, const Quaternion& second,
+                    const ExpressionJet& progress, ExpressionJet result[4]) {
+  double a[] = {first.x, first.y, first.z, first.w};
+  double b[] = {second.x, second.y, second.z, second.w};
+  double dot = first.x * second.x + first.y * second.y + first.z * second.z + first.w * second.w;
+  if (dot < 0) {
+    dot = -dot;
+    for (auto& value : b) {
+      value = -value;
+    }
+  }
+  dot = std::clamp(dot, -1.0, 1.0);
+  if (dot > 0.9995) {
+    ExpressionJet norm = {};
+    for (size_t i = 0; i < 4; ++i) {
+      result[i] = MixJet(a[i], b[i], progress);
+      auto square = JetMultiply(result[i], result[i]);
+      square.value = Square(result[i].value);
+      norm = JetAdd(norm, square, false);
+    }
+    auto inverse = JetReciprocal(UnaryJet(SVGExpressionOperator::Sqrt, norm));
+    for (size_t i = 0; i < 4; ++i) {
+      result[i] = JetMultiply(result[i], inverse);
+    }
+    return;
+  }
+  auto angle = std::acos(dot);
+  auto weightA = ScaleJet(
+      UnaryJet(SVGExpressionOperator::Sin, ScaleJet(JetAdd(ConstantJet(1), progress, true), angle)),
+      1 / std::sin(angle));
+  auto weightB = ScaleJet(UnaryJet(SVGExpressionOperator::Sin, ScaleJet(progress, angle)),
+                          1 / std::sin(angle));
+  for (size_t i = 0; i < 4; ++i) {
+    result[i] = JetAdd(ScaleJet(weightA, a[i]), ScaleJet(weightB, b[i]), false);
+  }
+}
+
+void RotationJets(const ExpressionJet q[4], ExpressionJet rotation[3][3]) {
+  auto xx = JetMultiply(q[0], q[0]);
+  auto yy = JetMultiply(q[1], q[1]);
+  auto zz = JetMultiply(q[2], q[2]);
+  auto xy = JetMultiply(q[0], q[1]);
+  auto xz = JetMultiply(q[0], q[2]);
+  auto yz = JetMultiply(q[1], q[2]);
+  auto wx = JetMultiply(q[3], q[0]);
+  auto wy = JetMultiply(q[3], q[1]);
+  auto wz = JetMultiply(q[3], q[2]);
+  rotation[0][0] = JetAdd(ConstantJet(1), ScaleJet(JetAdd(yy, zz, false), 2), true);
+  rotation[0][1] = ScaleJet(JetAdd(xy, wz, true), 2);
+  rotation[0][2] = ScaleJet(JetAdd(xz, wy, false), 2);
+  rotation[1][0] = ScaleJet(JetAdd(xy, wz, false), 2);
+  rotation[1][1] = JetAdd(ConstantJet(1), ScaleJet(JetAdd(xx, zz, false), 2), true);
+  rotation[1][2] = ScaleJet(JetAdd(yz, wx, true), 2);
+  rotation[2][0] = ScaleJet(JetAdd(xz, wy, true), 2);
+  rotation[2][1] = ScaleJet(JetAdd(yz, wx, false), 2);
+  rotation[2][2] = JetAdd(ConstantJet(1), ScaleJet(JetAdd(xx, yy, false), 2), true);
+}
+
+ExpressionJet Matrix3DKeyframeJet(const SVGExpressionNode& node, double start, double end) {
+  ExpressionJet result = {};
+  if (node.component >= 16) {
+    result.valid = false;
+    return result;
+  }
+  const auto* channel = static_cast<const TypedChannel<Matrix3D>*>(node.channel);
+  const Keyframe<Matrix3D>* right = nullptr;
+  const auto* left = SegmentAt(channel, start, &right);
+  if (left == nullptr || IsHold(left->interpolation) || left->value == right->value) {
+    auto value = EvaluateKeyframeSequence(channel->keyframes, start);
+    return ConstantJet(value.values[node.component]);
+  }
+  if (end > static_cast<double>(right->time)) {
+    result.valid = false;
+    return result;
+  }
+  auto progress = Matrix3DProgressJet(*left, *right, start, end);
+  DecomposedMatrix3D a = {};
+  DecomposedMatrix3D b = {};
+  if (!DecomposeMatrix3D(left->value, &a) || !DecomposeMatrix3D(right->value, &b)) {
+    result =
+        MixJet(left->value.values[node.component], right->value.values[node.component], progress);
+  } else {
+    ExpressionJet q[4] = {};
+    ExpressionJet rotation[3][3] = {};
+    QuaternionJets(a.rotation, b.rotation, progress, q);
+    RotationJets(q, rotation);
+    ExpressionJet shear[3][3] = {};
+    for (size_t i = 0; i < 3; ++i) {
+      shear[i][i] = MixJet(a.scale[i], b.scale[i], progress);
+    }
+    shear[0][1] = JetMultiply(MixJet(a.skew[0], b.skew[0], progress), shear[1][1]);
+    shear[0][2] = JetMultiply(MixJet(a.skew[1], b.skew[1], progress), shear[2][2]);
+    shear[1][2] = JetMultiply(MixJet(a.skew[2], b.skew[2], progress), shear[2][2]);
+    ExpressionJet affine[4][4] = {};
+    for (size_t row = 0; row < 3; ++row) {
+      affine[row][3] = MixJet(a.translate[row], b.translate[row], progress);
+      for (size_t column = 0; column < 3; ++column) {
+        for (size_t k = 0; k < 3; ++k) {
+          affine[row][column] =
+              JetAdd(affine[row][column], JetMultiply(rotation[row][k], shear[k][column]), false);
+        }
+      }
+    }
+    affine[3][3] = ConstantJet(1);
+    size_t row = node.component % 4;
+    size_t column = node.component / 4;
+    if (row < 3) {
+      result = affine[row][column];
+    } else {
+      for (size_t i = 0; i < 4; ++i) {
+        result = JetAdd(
+            result,
+            JetMultiply(MixJet(a.perspective[i], b.perspective[i], progress), affine[i][column]),
+            false);
+      }
+    }
+  }
+  double keyMagnitude = std::max(std::fabs(left->value.values[node.component]),
+                                 std::fabs(right->value.values[node.component]));
+  result.roundoff =
+      Upper(result.roundoff + 16 * std::numeric_limits<float>::epsilon() * Magnitude(result.value) +
+            256 * std::numeric_limits<double>::epsilon() * keyMagnitude +
+            8 * std::numeric_limits<float>::denorm_min());
+  return result;
+}
+
 bool EvaluateExpressionJets(const std::vector<SVGExpressionNode>& nodes, double start, double end,
                             std::vector<ExpressionJet>* jets) {
   jets->clear();
@@ -1662,13 +2623,51 @@ bool EvaluateExpressionJets(const std::vector<SVGExpressionNode>& nodes, double 
       if (node.left >= i || node.right >= i) {
         return false;
       }
-      result = OperationJet(node, (*jets)[node.left], (*jets)[node.right]);
-      result.roundoff = Upper(result.roundoff + 8 * std::numeric_limits<float>::epsilon() *
-                                                    std::max(1.0, Magnitude(result.value)));
+      if ((node.operation == SVGExpressionOperator::Ceil ||
+           node.operation == SVGExpressionOperator::Floor) &&
+          nodes[node.left].operation == SVGExpressionOperator::Keyframe &&
+          nodes[node.left].channel != nullptr &&
+          nodes[node.left].channel->valueType() == ChannelValueType::Float) {
+        SVGInterval range;
+        result.valid = ExactScalarRange(nodes[node.left], start, end, &range);
+        if (result.valid) {
+          result.value = node.operation == SVGExpressionOperator::Ceil
+                             ? SVGInterval{std::ceil(range.low), std::ceil(range.high)}
+                             : SVGInterval{std::floor(range.low), std::floor(range.high)};
+          result.smooth = result.value.low == result.value.high;
+        }
+      } else if (node.operation == SVGExpressionOperator::Select) {
+        if (node.component >= i) {
+          return false;
+        }
+        const auto& condition = (*jets)[node.left];
+        const auto& positive = (*jets)[node.right];
+        const auto& negative = (*jets)[node.component];
+        if (condition.value.low >= 0) {
+          result = positive;
+        } else if (condition.value.high < 0) {
+          result = negative;
+        } else {
+          result.value = {std::min(positive.value.low, negative.value.low),
+                          std::max(positive.value.high, negative.value.high)};
+          result.first = {std::min(positive.first.low, negative.first.low),
+                          std::max(positive.first.high, negative.first.high)};
+          result.second = {std::min(positive.second.low, negative.second.low),
+                           std::max(positive.second.high, negative.second.high)};
+          result.roundoff = std::max(positive.roundoff, negative.roundoff);
+          result.smooth = false;
+          result.valid = condition.valid && positive.valid && negative.valid;
+        }
+      } else {
+        result = OperationJet(node, (*jets)[node.left], (*jets)[node.right]);
+      }
+      result.roundoff = Upper(result.roundoff +
+                              8 * std::numeric_limits<float>::epsilon() * Magnitude(result.value) +
+                              8 * std::numeric_limits<float>::denorm_min());
     }
-    if (!result.valid || !std::isfinite(result.value.low) || !std::isfinite(result.value.high) ||
+    if (!std::isfinite(result.value.low) || !std::isfinite(result.value.high) ||
         !std::isfinite(result.roundoff)) {
-      return false;
+      result.valid = false;
     }
     jets->push_back(result);
   }
@@ -1686,7 +2685,7 @@ double ExpressionIntervalResidual(const std::vector<SVGExpressionNode>& nodes,
   }
   double error = 0;
   for (size_t i = 0; i < roots.size(); ++i) {
-    if (roots[i] >= jets.size()) {
+    if (roots[i] >= jets.size() || !jets[roots[i]].valid) {
       return std::numeric_limits<double>::infinity();
     }
     double a = (intervalStart - start) / (end - start);
@@ -1712,6 +2711,12 @@ double ExpressionIntervalResidual(const std::vector<SVGExpressionNode>& nodes,
 }
 
 bool KeyframeComponent(const SVGExpressionNode& node, double frame, double* output) {
+  if (node.documentClock) {
+    if (!std::isfinite(frame) || frame < -0x1p63 || frame >= 0x1p63 ||
+        !node.sourceClock.contentFrameAtUs(static_cast<int64_t>(frame), &frame)) {
+      return false;
+    }
+  }
   auto value = SVGTrackCompiler::Evaluate(node.channel, frame);
   if (const auto* scalar = std::get_if<float>(&value)) {
     *output = *scalar;
@@ -1722,6 +2727,13 @@ bool KeyframeComponent(const SVGExpressionNode& node, double frame, double* outp
       return false;
     }
     *output = ColorComponents(ConvertColorSpace(*color, ColorSpace::SRGB))[node.component];
+    return true;
+  }
+  if (const auto* matrix = std::get_if<Matrix3D>(&value)) {
+    if (node.component >= 16) {
+      return false;
+    }
+    *output = matrix->values[node.component];
     return true;
   }
   if (std::holds_alternative<Matrix>(value)) {
@@ -1760,8 +2772,61 @@ size_t SVGExpressionEvaluator::Keyframe(const Channel* channel, size_t component
   return nodes.size() - 1;
 }
 
+size_t SVGExpressionEvaluator::Keyframe(const SVGAnimationBinding& binding, size_t component) {
+  SVGExpressionNode node = {};
+  node.operation = SVGExpressionOperator::Keyframe;
+  node.channel = binding.channel;
+  node.sourceClock = SVGTrackCompiler::Clock(binding);
+  node.documentClock = true;
+  node.component = component;
+  nodes.push_back(node);
+  return nodes.size() - 1;
+}
+
+void SVGExpressionEvaluator::DependOn(const SVGAnimationBinding& binding) {
+  clockDependencies.push_back(binding);
+}
+
 size_t SVGExpressionEvaluator::Unary(SVGExpressionOperator operation, size_t source, double minimum,
                                      double maximum) {
+  if (source < nodes.size() && nodes[source].operation == SVGExpressionOperator::Constant) {
+    double value = nodes[source].value;
+    switch (operation) {
+      case SVGExpressionOperator::Sin:
+        return Constant(std::sin(value));
+      case SVGExpressionOperator::Cos:
+        return Constant(std::cos(value));
+      case SVGExpressionOperator::Tan:
+        return Constant(std::tan(value));
+      case SVGExpressionOperator::Atan:
+        return Constant(std::atan(value));
+      case SVGExpressionOperator::Asin:
+        if (value >= -1 && value <= 1) {
+          return Constant(std::asin(value));
+        }
+        break;
+      case SVGExpressionOperator::Square:
+        return Constant(value * value);
+      case SVGExpressionOperator::Sqrt:
+        if (value >= 0) {
+          return Constant(std::sqrt(value));
+        }
+        break;
+      case SVGExpressionOperator::Abs:
+        return Constant(std::fabs(value));
+      case SVGExpressionOperator::Ceil:
+        return Constant(std::ceil(value));
+      case SVGExpressionOperator::Floor:
+        return Constant(std::floor(value));
+      case SVGExpressionOperator::Clamp:
+        if (minimum <= maximum) {
+          return Constant(std::clamp(value, minimum, maximum));
+        }
+        break;
+      default:
+        break;
+    }
+  }
   SVGExpressionNode node = {};
   node.operation = operation;
   node.left = source;
@@ -1773,6 +2838,40 @@ size_t SVGExpressionEvaluator::Unary(SVGExpressionOperator operation, size_t sou
 }
 
 size_t SVGExpressionEvaluator::Binary(SVGExpressionOperator operation, size_t left, size_t right) {
+  if (operation == SVGExpressionOperator::Multiply && left == right) {
+    return Unary(SVGExpressionOperator::Square, left);
+  }
+  if (left < nodes.size() && right < nodes.size()) {
+    bool leftConstant = nodes[left].operation == SVGExpressionOperator::Constant;
+    bool rightConstant = nodes[right].operation == SVGExpressionOperator::Constant;
+    if ((operation == SVGExpressionOperator::PositivePower ||
+         operation == SVGExpressionOperator::IntegerPower) &&
+        leftConstant && nodes[left].value == 1) {
+      return Constant(1);
+    }
+    if (operation == SVGExpressionOperator::Multiply &&
+        ((leftConstant && nodes[left].value == 0) || (rightConstant && nodes[right].value == 0))) {
+      return Constant(0);
+    }
+    if ((operation == SVGExpressionOperator::Add || operation == SVGExpressionOperator::Subtract) &&
+        rightConstant && nodes[right].value == 0) {
+      return left;
+    }
+    if (operation == SVGExpressionOperator::Add && leftConstant && nodes[left].value == 0) {
+      return right;
+    }
+    if (operation == SVGExpressionOperator::Subtract && left == right) {
+      return Constant(0);
+    }
+    if (operation == SVGExpressionOperator::Multiply && leftConstant && nodes[left].value == 1) {
+      return right;
+    }
+    if ((operation == SVGExpressionOperator::Multiply ||
+         operation == SVGExpressionOperator::Divide) &&
+        rightConstant && nodes[right].value == 1) {
+      return left;
+    }
+  }
   SVGExpressionNode node = {};
   node.operation = operation;
   node.left = left;
@@ -1781,16 +2880,71 @@ size_t SVGExpressionEvaluator::Binary(SVGExpressionOperator operation, size_t le
   return nodes.size() - 1;
 }
 
+size_t SVGExpressionEvaluator::Select(size_t condition, size_t nonnegative, size_t negative) {
+  if (condition < nodes.size() && nodes[condition].operation == SVGExpressionOperator::Constant) {
+    return nodes[condition].value >= 0 ? nonnegative : negative;
+  }
+  SVGExpressionNode node = {};
+  node.operation = SVGExpressionOperator::Select;
+  node.left = condition;
+  node.right = nonnegative;
+  node.component = negative;
+  nodes.push_back(node);
+  return nodes.size() - 1;
+}
+
 void SVGExpressionEvaluator::Outputs(const std::vector<size_t>& outputs) {
   roots = outputs;
 }
 
+bool SVGExpressionEvaluator::reachableNodes(std::vector<bool>* reachable) const {
+  reachable->assign(nodes.size(), false);
+  std::vector<size_t> pending = roots;
+  while (!pending.empty()) {
+    auto index = pending.back();
+    pending.pop_back();
+    if (index >= nodes.size()) {
+      return false;
+    }
+    if ((*reachable)[index]) {
+      continue;
+    }
+    (*reachable)[index] = true;
+    const auto& node = nodes[index];
+    if (node.operation != SVGExpressionOperator::Constant &&
+        node.operation != SVGExpressionOperator::Time &&
+        node.operation != SVGExpressionOperator::Keyframe) {
+      if (node.left >= index || node.right >= index ||
+          (node.operation == SVGExpressionOperator::Select && node.component >= index)) {
+        return false;
+      }
+      pending.push_back(node.left);
+      pending.push_back(node.right);
+      if (node.operation == SVGExpressionOperator::Select) {
+        pending.push_back(node.component);
+      }
+    }
+  }
+  return true;
+}
+
 std::vector<const Channel*> SVGExpressionEvaluator::channels() const {
   std::vector<const Channel*> result;
-  for (const auto& node : nodes) {
-    if (node.channel != nullptr &&
+  std::vector<bool> reachable;
+  if (!reachableNodes(&reachable)) {
+    return result;
+  }
+  for (size_t i = 0; i < nodes.size(); ++i) {
+    const auto& node = nodes[i];
+    if (reachable[i] && node.channel != nullptr &&
         std::find(result.begin(), result.end(), node.channel) == result.end()) {
       result.push_back(node.channel);
+    }
+  }
+  for (const auto& binding : clockDependencies) {
+    if (binding.channel != nullptr &&
+        std::find(result.begin(), result.end(), binding.channel) == result.end()) {
+      result.push_back(binding.channel);
     }
   }
   return result;
@@ -1807,7 +2961,7 @@ bool SVGExpressionEvaluator::evaluate(double frame, std::vector<double>* output)
       value = frame;
     } else if (node.operation == SVGExpressionOperator::Keyframe) {
       if (!KeyframeComponent(node, frame, &value)) {
-        return false;
+        value = std::numeric_limits<double>::quiet_NaN();
       }
     } else {
       if (node.left >= i || node.right >= i) {
@@ -1826,10 +2980,13 @@ bool SVGExpressionEvaluator::evaluate(double frame, std::vector<double>* output)
           value = a * b;
           break;
         case SVGExpressionOperator::Divide:
-          if (b == 0) {
-            return false;
-          }
-          value = a / b;
+          value = b == 0 ? std::numeric_limits<double>::quiet_NaN() : a / b;
+          break;
+        case SVGExpressionOperator::Ceil:
+          value = std::ceil(a);
+          break;
+        case SVGExpressionOperator::Floor:
+          value = std::floor(a);
           break;
         case SVGExpressionOperator::Clamp:
           if (node.minimum > node.maximum) {
@@ -1852,29 +3009,330 @@ bool SVGExpressionEvaluator::evaluate(double frame, std::vector<double>* output)
         case SVGExpressionOperator::Cos:
           value = std::cos(a);
           break;
+        case SVGExpressionOperator::Square:
+          value = a * a;
+          break;
+        case SVGExpressionOperator::IntegerPower:
+          value = a <= 0 && std::floor(b) != b ? std::numeric_limits<double>::quiet_NaN()
+                                               : std::pow(a, b);
+          break;
         case SVGExpressionOperator::PositivePower:
-          if (a <= 0) {
+          value = a <= 0 ? std::numeric_limits<double>::quiet_NaN() : std::pow(a, b);
+          break;
+        case SVGExpressionOperator::Sqrt:
+          value = a < 0 ? std::numeric_limits<double>::quiet_NaN() : std::sqrt(a);
+          break;
+        case SVGExpressionOperator::Atan:
+          value = std::atan(a);
+          break;
+        case SVGExpressionOperator::Atan2:
+          value = a == 0 && b == 0 ? std::numeric_limits<double>::quiet_NaN() : std::atan2(a, b);
+          break;
+        case SVGExpressionOperator::Tan:
+          value = std::tan(a);
+          break;
+        case SVGExpressionOperator::Asin:
+          value = a < -1 || a > 1 ? std::numeric_limits<double>::quiet_NaN() : std::asin(a);
+          break;
+        case SVGExpressionOperator::Select:
+          if (node.component >= i) {
             return false;
           }
-          value = std::pow(a, b);
+          value = !std::isfinite(a) ? std::numeric_limits<double>::quiet_NaN()
+                                    : (a >= 0 ? b : values[node.component]);
           break;
         default:
           return false;
       }
     }
-    if (!std::isfinite(value)) {
-      return false;
-    }
     values.push_back(value);
   }
   output->clear();
   for (auto root : roots) {
-    if (root >= values.size()) {
+    if (root >= values.size() || !std::isfinite(values[root])) {
       return false;
     }
     output->push_back(values[root]);
   }
   return !output->empty();
+}
+
+bool SVGExpressionEvaluator::bounds(double start, double end,
+                                    std::vector<SVGExpressionBounds>* result) const {
+  if (result == nullptr || !std::isfinite(start) || !std::isfinite(end) || end < start) {
+    return false;
+  }
+  std::vector<ExpressionJet> jets;
+  if (!EvaluateExpressionJets(nodes, start, end, &jets)) {
+    return false;
+  }
+  result->clear();
+  for (auto root : roots) {
+    if (root >= jets.size() || !jets[root].valid) {
+      return false;
+    }
+    const auto& jet = jets[root];
+    result->push_back({jet.value, jet.first, jet.second, jet.roundoff, jet.smooth});
+  }
+  return !result->empty();
+}
+
+namespace {
+
+bool IsolateIntegerEvents(const SVGExpressionEvaluator& counts, double start, double end,
+                          size_t depth, size_t* visits, SVGTrackBudget* budget,
+                          std::vector<double>* boundaries) {
+  auto limitDepth = std::max<size_t>(budget->maxDepth, 1);
+  if (budget->maxSamplesPerTrack > std::numeric_limits<size_t>::max() / limitDepth ||
+      *visits >= budget->maxSamplesPerTrack * limitDepth) {
+    budget->reject("integer-event proof exceeded its interval budget");
+    return false;
+  }
+  ++*visits;
+  std::vector<SVGExpressionBounds> bounds;
+  if (!counts.bounds(start, end, &bounds)) {
+    budget->reject("integer-event input lacks finite continuous bounds");
+    return false;
+  }
+  bool stable = true;
+  for (const auto& value : bounds) {
+    stable = stable && value.value.low == value.value.high;
+  }
+  if (stable) {
+    std::vector<double> right;
+    if (!counts.evaluate(end, &right) || right.size() != bounds.size()) {
+      budget->reject("integer-event endpoint evaluation failed");
+      return false;
+    }
+    bool changed = false;
+    for (size_t i = 0; i < bounds.size(); ++i) {
+      changed = changed || right[i] != bounds[i].value.low;
+    }
+    if (changed && std::find(boundaries->begin(), boundaries->end(), end) == boundaries->end()) {
+      if (boundaries->size() >= budget->maxSamplesPerTrack) {
+        budget->reject("integer events exceeded the mandatory boundary budget");
+        return false;
+      }
+      boundaries->push_back(end);
+    }
+    return true;
+  }
+  if (end - start <= 1) {
+    std::vector<double> left;
+    std::vector<double> right;
+    if (!counts.evaluate(start, &left) || !counts.evaluate(end, &right)) {
+      budget->reject("integer-event source evaluation failed");
+      return false;
+    }
+    if (left != right) {
+      if (boundaries->size() >= budget->maxSamplesPerTrack) {
+        budget->reject("integer events exceeded the mandatory boundary budget");
+        return false;
+      }
+      boundaries->push_back(end);
+    }
+    return true;
+  }
+  double middle = std::floor(start + (end - start) / 2);
+  if (depth >= budget->maxDepth || middle <= start || middle >= end) {
+    budget->reject("integer event cannot be isolated within the clock proof depth");
+    return false;
+  }
+  return IsolateIntegerEvents(counts, start, middle, depth + 1, visits, budget, boundaries) &&
+         IsolateIntegerEvents(counts, middle, end, depth + 1, visits, budget, boundaries);
+}
+
+}  // namespace
+
+bool SVGExpressionEvaluator::collectIntegerEvents(const SVGTrackClock& clock,
+                                                  SVGTrackBudget* budget,
+                                                  std::vector<double>* boundaries) const {
+  if (budget == nullptr || boundaries == nullptr) {
+    return false;
+  }
+  if (clock.frameRate != 1000000 || clock.endFrame() <= 0) {
+    budget->reject("integer events require a document microsecond clock");
+    return false;
+  }
+  std::vector<bool> reachable(nodes.size(), false);
+  std::vector<size_t> pending = roots;
+  std::vector<size_t> integers;
+  while (!pending.empty()) {
+    auto index = pending.back();
+    pending.pop_back();
+    if (index >= nodes.size()) {
+      budget->reject("integer events require valid expression dependencies");
+      return false;
+    }
+    if (reachable[index]) {
+      continue;
+    }
+    reachable[index] = true;
+    const auto& node = nodes[index];
+    if (node.operation == SVGExpressionOperator::Ceil ||
+        node.operation == SVGExpressionOperator::Floor) {
+      integers.push_back(index);
+    }
+    if (node.operation != SVGExpressionOperator::Constant &&
+        node.operation != SVGExpressionOperator::Time &&
+        node.operation != SVGExpressionOperator::Keyframe) {
+      if (node.left >= index || node.right >= index ||
+          (node.operation == SVGExpressionOperator::Select && node.component >= index)) {
+        budget->reject("integer events have a cyclic or missing operand");
+        return false;
+      }
+      pending.push_back(node.left);
+      pending.push_back(node.right);
+      if (node.operation == SVGExpressionOperator::Select) {
+        pending.push_back(node.component);
+      }
+    }
+  }
+  if (integers.empty()) {
+    return true;
+  }
+  SVGExpressionEvaluator counts = *this;
+  counts.roots = integers;
+  auto intervals = *boundaries;
+  std::sort(intervals.begin(), intervals.end());
+  intervals.erase(std::unique(intervals.begin(), intervals.end()), intervals.end());
+  size_t visits = 0;
+  for (size_t i = 0; i + 1 < intervals.size(); ++i) {
+    if (!IsolateIntegerEvents(counts, intervals[i], intervals[i + 1], 0, &visits, budget,
+                              boundaries)) {
+      return false;
+    }
+  }
+  std::sort(boundaries->begin(), boundaries->end());
+  boundaries->erase(std::unique(boundaries->begin(), boundaries->end()), boundaries->end());
+  return true;
+}
+
+bool SVGExpressionEvaluator::resolveClock(SVGTrackBudget* budget, SVGTrackClock* clock,
+                                          std::vector<double>* boundaries) const {
+  if (budget == nullptr || clock == nullptr || boundaries == nullptr) {
+    return false;
+  }
+  for (const auto* channel : channels()) {
+    std::string reason;
+    if (!ValidateAnimationChannel(nullptr, channel, &reason)) {
+      budget->reject(reason);
+      return false;
+    }
+  }
+  std::vector<bool> reachable;
+  if (!reachableNodes(&reachable)) {
+    budget->reject("document expression has a missing or cyclic dependency");
+    return false;
+  }
+  std::vector<SVGExpressionNode> dependencies;
+  for (size_t i = 0; i < nodes.size(); ++i) {
+    if (reachable[i] && nodes[i].channel != nullptr) {
+      dependencies.push_back(nodes[i]);
+    }
+  }
+  for (const auto& binding : clockDependencies) {
+    SVGExpressionNode node;
+    node.channel = binding.channel;
+    node.sourceClock = SVGTrackCompiler::Clock(binding);
+    node.documentClock = true;
+    dependencies.push_back(node);
+  }
+  int64_t prefix = 0;
+  int64_t period = 0;
+  constexpr int64_t MaxExactTime = 9007199254740991;
+  for (const auto& node : dependencies) {
+    if (node.channel == nullptr) {
+      continue;
+    }
+    int64_t durationUs = 0;
+    int64_t offsetUs = 0;
+    if (!node.documentClock || !node.sourceClock.resolve(&durationUs, &offsetUs)) {
+      budget->reject("document expression requires an actual source clock on every keyframe");
+      return false;
+    }
+    if (!node.sourceClock.playing) {
+      continue;
+    }
+    if (node.sourceClock.loop == LoopMode::Once) {
+      int64_t end = 0;
+      if (!CheckedTimeAdd(offsetUs, durationUs, &end)) {
+        budget->reject("finite animation prefix exceeds the representable document clock");
+        return false;
+      }
+      prefix = std::max(prefix, end);
+    } else {
+      auto next = node.sourceClock.loop == LoopMode::PingPong ? durationUs * 2 : durationUs;
+      auto divisor = period == 0 ? next : std::gcd(period, next);
+      auto multiple = period == 0 ? 1 : period / divisor;
+      if (next > MaxExactTime / multiple) {
+        budget->reject("common animation period exceeds the exact time representation budget");
+        return false;
+      }
+      period = multiple * next;
+    }
+  }
+  int64_t endUs = 0;
+  if (!CheckedTimeAdd(prefix, period, &endUs) || endUs > MaxExactTime) {
+    budget->reject("merged animation window exceeds exact integer-microsecond representation");
+    return false;
+  }
+  endUs = std::max<int64_t>(endUs, 1);
+  *clock = {};
+  clock->duration = endUs;
+  clock->frameRate = 1000000;
+  clock->loop = period > 0 ? LoopMode::Loop : LoopMode::Once;
+  clock->repeatStartUs = period > 0 ? prefix : 0;
+  boundaries->clear();
+  if (!AddClockFrame(0, endUs, budget, boundaries) ||
+      !AddClockFrame(endUs, endUs, budget, boundaries) ||
+      (prefix > 0 && !AddClockFrame(prefix, endUs, budget, boundaries))) {
+    return false;
+  }
+  std::vector<const SVGExpressionNode*> collected;
+  for (const auto& node : dependencies) {
+    if (node.channel == nullptr) {
+      continue;
+    }
+    bool duplicate = false;
+    for (const auto* existing : collected) {
+      duplicate = duplicate ||
+                  (existing->channel == node.channel &&
+                   existing->sourceClock.duration == node.sourceClock.duration &&
+                   existing->sourceClock.frameRate == node.sourceClock.frameRate &&
+                   existing->sourceClock.loop == node.sourceClock.loop &&
+                   existing->sourceClock.resolvedOffsetUs == node.sourceClock.resolvedOffsetUs &&
+                   existing->sourceClock.playing == node.sourceClock.playing);
+    }
+    if (!duplicate) {
+      collected.push_back(&node);
+      if (!SVGTrackCompiler::CollectClockFrames(node.channel, node.sourceClock, endUs, budget,
+                                                boundaries)) {
+        return false;
+      }
+    }
+  }
+  return collectIntegerEvents(*clock, budget, boundaries);
+}
+
+bool SVGExpressionEvaluator::residualBounds(double start, double end,
+                                            const std::vector<double>& startValue,
+                                            const std::vector<double>& endValue,
+                                            std::vector<double>* errors) const {
+  if (errors == nullptr || startValue.size() != roots.size() || endValue.size() != roots.size()) {
+    return false;
+  }
+  errors->clear();
+  SVGExpressionEvaluator component = *this;
+  for (size_t i = 0; i < roots.size(); ++i) {
+    component.roots = {roots[i]};
+    auto error = component.residualBound(start, end, {startValue[i]}, {endValue[i]});
+    if (!std::isfinite(error) || error < 0) {
+      return false;
+    }
+    errors->push_back(error);
+  }
+  return true;
 }
 
 double SVGExpressionEvaluator::residualBound(double start, double end,
@@ -1895,7 +3353,7 @@ double SVGExpressionEvaluator::residualBound(double start, double end,
   double error = 0;
   bool smooth = true;
   for (size_t i = 0; i < roots.size(); ++i) {
-    if (roots[i] >= jets.size()) {
+    if (roots[i] >= jets.size() || !jets[roots[i]].valid) {
       return std::numeric_limits<double>::infinity();
     }
     const auto& jet = jets[roots[i]];

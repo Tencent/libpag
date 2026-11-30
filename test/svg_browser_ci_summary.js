@@ -62,19 +62,22 @@ function main() {
     const name = path.relative(process.cwd(), directory) || directory;
     if (!loaded.results) {
       lines.push(`## ${name}: missing results.json`);
-      console.log(`::warning::missing ${path.join(directory, 'results.json')}`);
+      console.log(`::error::missing ${path.join(directory, 'results.json')}`);
+      failed++;
       continue;
     }
     const summary = loaded.results;
-    const sources = summary.witnessSources || { source: 0, selfSeed: 0 };
+    const sources = summary.witnessSources || { source: 0, missing: 0 };
     const matrix = summary.timeMatrix || { samples: 0, labels: [] };
     const failures = (summary.results || []).filter(function rejected(result) {
       return !result.passed;
     });
     samples += (summary.results || []).length;
     failed += failures.length;
+    if (summary.passed !== true && failures.length === 0) failed++;
+    if (!Array.isArray(summary.results) || summary.results.length === 0) failed++;
     lines.push(`## ${name}: passed=${summary.passed} samples=${(summary.results || []).length} ` +
-      `witnessSource(source=${sources.source}, self-seed=${sources.selfSeed}) ` +
+      `witnessSource(source=${sources.source}, missing=${sources.missing}) ` +
       `matrixSamples=${matrix.samples} labels=${matrix.labels.join(',')}`);
     for (const failure of failures) {
       lines.push(failureLine(failure));
@@ -89,12 +92,15 @@ function main() {
     fs.writeFileSync(args.out, markdown);
   }
   console.log(markdown);
-  return 0;
+  return failed === 0 ? 0 : 1;
 }
 
-try {
-  process.exitCode = main();
-} catch (error) {
-  console.error('svg_browser_ci_summary: ' + error.message);
-  process.exitCode = 2;
+module.exports = { parseArgs, readResults, failureLine };
+if (require.main === module) {
+  try {
+    process.exitCode = main();
+  } catch (error) {
+    console.error('svg_browser_ci_summary: ' + error.message);
+    process.exitCode = 2;
+  }
 }

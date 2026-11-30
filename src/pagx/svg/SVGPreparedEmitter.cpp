@@ -19,6 +19,7 @@
 #include "SVGPreparedEmitter.h"
 #include <algorithm>
 #include <cmath>
+#include <cctype>
 #include <cstdio>
 #include <limits>
 #include "pagx/nodes/ColorStop.h"
@@ -33,10 +34,12 @@
 #include "pagx/nodes/SolidColor.h"
 #include "pagx/nodes/Stroke.h"
 #include "pagx/nodes/Text.h"
+#include "pagx/SystemFonts.h"
 #include "pagx/runtime/MatrixDecompose.h"
 #include "pagx/svg/SVGAnimationWriter.h"
 #include "pagx/svg/SVGExportSession.h"
 #include "pagx/svg/SVGPathParser.h"
+#include "pagx/svg/SVGPreparedTrackCompiler.h"
 #include "pagx/utils/Base64.h"
 #include "pagx/utils/RasterUtils.h"
 #include "pagx/utils/StringParser.h"
@@ -48,11 +51,26 @@
 #include "tgfx/core/RRect.h"
 #include "tgfx/core/Surface.h"
 #include "tgfx/core/TextBlobBuilder.h"
+#include "tgfx/core/UTF.h"
 
 namespace pagx {
 
 static std::vector<float> BuildDashPattern(const Stroke* stroke);
 static std::string DisplayP3ColorString(const tgfx::Color& color);
+
+// A plain family name stays unquoted so the attribute reads like the authored value; anything with
+// CSS-significant characters is quoted and escaped so it cannot break out of the attribute.
+static std::string QuoteFontFamily(const std::string& family) {
+  bool plain = !family.empty() && !std::isdigit(static_cast<unsigned char>(family.front()));
+  for (unsigned char character : family) {
+    plain = plain && (std::isalnum(character) != 0 || character == ' ' || character == '-' ||
+                      character == '_');
+  }
+  if (plain) {
+    return family;
+  }
+  return "'" + EscapeCssFontFamily(family) + "'";
+}
 
 SVGPreparedEmitter::SVGPreparedEmitter(XMLBuilder* defs, const SVGExportOptions& options,
                                        std::shared_ptr<SVGExportBudget> budget,
@@ -140,7 +158,10 @@ size_t SVGPreparedEmitter::TakeGlyphOrdinal(const tgfx::VectorDrawOp& op,
   if (cursors == nullptr) {
     return 0;
   }
-  auto& next = (*cursors)[op.geometryOrdinal];
+  const auto* painter = op.painterEndpoint != nullptr ? op.painterEndpoint : op.painterTag;
+  SVGPreparedLeafKey key = {
+      op.sourceTag, painter, op.geometryOrdinal, 0, 0, tgfx::VectorPaintSnapshot::Role::Base};
+  auto& next = (*cursors)[key];
   auto base = next;
   if (op.textBlob != nullptr) {
     for (const auto& run : *op.textBlob) {
@@ -148,6 +169,23 @@ size_t SVGPreparedEmitter::TakeGlyphOrdinal(const tgfx::VectorDrawOp& op,
     }
   }
   return base;
+}
+
+SVGPreparedLeafKey SVGPreparedEmitter::LeafKey(const tgfx::VectorDrawOp& op, size_t glyphIndex,
+                                               tgfx::VectorPaintSnapshot::Role role,
+                                               const SVGInstanceLayerSnapshot* layer) {
+  size_t branch = role == tgfx::VectorPaintSnapshot::Role::Base ? 0 : 1;
+  SVGPreparedLeafKey key = {op.sourceTag, op.painterTag, op.geometryOrdinal,
+                            branch,       glyphIndex,    role};
+  if (layer != nullptr) {
+    key.renderIdentity = SVGPreparedDrawIdentity(*layer, op, glyphIndex, role);
+    key.renderIdentity.resize(key.renderIdentity.find_last_of('/'));
+  }
+  return key;
+}
+
+const SVGInstanceLayerSnapshot* SVGPreparedEmitter::currentLayer() const {
+  return frame == nullptr || layerPath.empty() ? nullptr : frame->LookupLayer(layerPath);
 }
 
 std::string SVGPreparedEmitter::GlyphCharacter(tgfx::GlyphID glyph) {
@@ -208,9 +246,8 @@ const char* SVGPreparedEmitter::BlendString(tgfx::BlendMode mode) {
 }
 
 bool SVGPreparedEmitter::HasNativeSampling(const tgfx::VectorColorSnapshot& source) {
-  // SVG has no mipmap control, so a mipmap request neither blocks a native pattern nor changes the
-  // visible result; only a min/mag filter difference is inexpressible through image-rendering.
-  return source.sampling.minFilterMode == source.sampling.magFilterMode &&
+  return source.sampling.mipmapMode == tgfx::MipmapMode::None &&
+         source.sampling.minFilterMode == source.sampling.magFilterMode &&
          (source.tileModeX == tgfx::TileMode::Repeat ||
           source.tileModeX == tgfx::TileMode::Decal) &&
          (source.tileModeY == tgfx::TileMode::Repeat || source.tileModeY == tgfx::TileMode::Decal);
@@ -360,9 +397,7 @@ bool SVGPreparedEmitter::prepareGeometry(const tgfx::Path& original, const tgfx:
         }
       }
     } else if (paint.strokeAlign == tgfx::StrokeAlign::Inside) {
-      if (alignmentPrimitiveHost && currentSourceIsRectangle) {
-        geometry->svgStroke = true;
-      } else if (alignmentPrimitiveHost && currentSourceIsEllipse) {
+      if (alignmentPrimitiveHost && (currentSourceIsRectangle || currentSourceIsEllipse)) {
         geometry->svgStroke = true;
         geometry->needsAlignmentClip = true;
         geometry->alignmentClip = original;
@@ -370,9 +405,7 @@ bool SVGPreparedEmitter::prepareGeometry(const tgfx::Path& original, const tgfx:
         geometry->coverage.addPath(original, tgfx::PathOp::Intersect);
       }
     } else if (paint.strokeAlign == tgfx::StrokeAlign::Outside) {
-      if (alignmentPrimitiveHost && currentSourceIsRectangle) {
-        geometry->svgStroke = true;
-      } else if (alignmentPrimitiveHost && currentSourceIsEllipse) {
+      if (alignmentPrimitiveHost && (currentSourceIsRectangle || currentSourceIsEllipse)) {
         geometry->svgStroke = true;
         geometry->needsAlignmentClip = true;
         geometry->alignmentClip = original;
@@ -445,6 +478,11 @@ bool SVGPreparedEmitter::emitStops(const tgfx::VectorColorSnapshot& source) {
     previous = position;
     if (!open(*defs, "stop")) {
       return false;
+    }
+    if (compiledRecord != nullptr) {
+      auto id = nextDefinition("stop");
+      compiledOutputIds["stop[" + std::to_string(index) + "]"] = id;
+      defs->addRequiredAttribute("id", id);
     }
     defs->addRequiredAttribute("offset", position);
     defs->addRequiredAttribute("stop-color", ColorString(color));
@@ -803,9 +841,19 @@ void SVGPreparedEmitter::leafAttributes(XMLBuilder& out, const tgfx::VectorDrawO
   leaf.painterTag = op.painterTag;
   leaf.sourceEndpoint = op.sourceEndpoint;
   leaf.painterEndpoint = op.painterEndpoint;
-  lastLeafKey = {op.sourceTag, op.painterTag, op.geometryOrdinal,
-                 paintIndex,   glyphIndex,    op.paintSnapshots[paintIndex].role};
+  const auto* layer = currentLayer();
+  lastLeafKey =
+      compiledRecord == nullptr ? LeafKey(op, glyphIndex, leaf.role, layer) : compiledRecord->key;
   out.addRequiredAttribute("id", leaf.id);
+  if (compiledRecord != nullptr && !lastLeafKey.renderIdentity.empty()) {
+    out.addRequiredAttribute(
+        "data-pagx-draw-id",
+        lastLeafKey.renderIdentity +
+            (lastLeafKey.role == tgfx::VectorPaintSnapshot::Role::Base ? "/base" : "/overlay"));
+  } else if (layer != nullptr) {
+    out.addRequiredAttribute("data-pagx-draw-id",
+                             SVGPreparedDrawIdentity(*layer, op, glyphIndex, leaf.role));
+  }
   out.addRequiredAttribute("data-draw", std::to_string(op.drawOrdinal));
   out.addRequiredAttribute("data-geometry", std::to_string(op.geometryOrdinal));
   out.addRequiredAttribute("data-run", std::to_string(op.runOrdinal));
@@ -826,7 +874,49 @@ void SVGPreparedEmitter::leafAttributes(XMLBuilder& out, const tgfx::VectorDrawO
     }
     out.addRequiredAttribute("data-copies", copies);
   }
-  out.addRequiredAttribute("transform", MatrixString(matrix));
+  std::string transform = MatrixString(matrix);
+  if (compiledRecord != nullptr && !compiledRecord->transform.segments.empty()) {
+    transform.clear();
+    for (const auto& part : compiledRecord->transformParts) {
+      SVGPreparedAttributeContext context = {};
+      context.first = part.first;
+      context.count = part.count;
+      std::string numbers = {};
+      if (!SerializeSVGPreparedNumbers(compiledRecord->transform.initialValue, &numbers,
+                                       &context)) {
+        report("prepared-transform-initial-invalid",
+               "A compiled transform has no valid serialized initial operation.", true);
+        break;
+      }
+      if (!transform.empty()) {
+        transform += ' ';
+      }
+      transform += part.type + "(" + numbers + ")";
+    }
+  }
+  if (!transform.empty()) {
+    out.addRequiredAttribute("transform", transform);
+  }
+  if (compiledRecord != nullptr && !compiledRecord->opacity.initialValue.empty()) {
+    SVGPreparedAttributeContext context = {};
+    context.count = 1;
+    std::string opacity = {};
+    if (!SerializeSVGPreparedNumbers(compiledRecord->opacity.initialValue, &opacity, &context)) {
+      report("prepared-opacity-initial-invalid",
+             "Compiled opacity must have a finite initial value.", true);
+    } else {
+      out.addRequiredAttribute("opacity", opacity);
+    }
+  }
+  if (compiledRecord != nullptr && !compiledRecord->visibilityGate.events.empty()) {
+    const auto* visible = std::get_if<bool>(&compiledRecord->visibilityGate.initialValue);
+    if (visible == nullptr) {
+      report("prepared-visibility-initial-invalid",
+             "A compiled visibility gate must carry a typed initial value.", true);
+    } else {
+      out.addRequiredAttribute("visibility", *visible ? "visible" : "hidden");
+    }
+  }
   leaves.push_back(std::move(leaf));
   empty = false;
 }
@@ -861,8 +951,153 @@ static bool WriteSampledPaintAnimate(XMLBuilder& out, const char* attribute,
   return true;
 }
 
+static bool SelectPreparedComponents(const SVGCompiledNumericTrack& source, size_t first,
+                                     size_t count, SVGCompiledNumericTrack* result) {
+  if (result == nullptr || count == 0) {
+    return false;
+  }
+  const std::vector<double>* endpoints[] = {&source.initialValue, &source.finalValue};
+  for (const auto* endpoint : endpoints) {
+    if (first > endpoint->size() || count > endpoint->size() - first) {
+      return false;
+    }
+  }
+  SVGCompiledNumericTrack selected = {};
+  selected.clock = source.clock;
+  selected.metric = source.metric;
+  selected.initialValue.assign(source.initialValue.begin() + first,
+                               source.initialValue.begin() + first + count);
+  selected.finalValue.assign(source.finalValue.begin() + first,
+                             source.finalValue.begin() + first + count);
+  selected.certificates = source.certificates;
+  for (const auto& segment : source.segments) {
+    if (first > segment.startValue.size() || count > segment.startValue.size() - first ||
+        first > segment.endValue.size() || count > segment.endValue.size() - first) {
+      return false;
+    }
+    SVGNumericSegment output = {};
+    output.startFrame = segment.startFrame;
+    output.endFrame = segment.endFrame;
+    output.startValue.assign(segment.startValue.begin() + first,
+                             segment.startValue.begin() + first + count);
+    output.endValue.assign(segment.endValue.begin() + first,
+                           segment.endValue.begin() + first + count);
+    selected.segments.push_back(std::move(output));
+  }
+  for (const auto& event : source.events) {
+    if (first > event.value.size() || count > event.value.size() - first ||
+        first > event.leftValue.size() || count > event.leftValue.size() - first) {
+      return false;
+    }
+    SVGNumericTrackEvent output = {};
+    output.frame = event.frame;
+    output.value.assign(event.value.begin() + first, event.value.begin() + first + count);
+    output.leftValue.assign(event.leftValue.begin() + first,
+                            event.leftValue.begin() + first + count);
+    selected.events.push_back(std::move(output));
+  }
+  *result = std::move(selected);
+  return true;
+}
+
+static bool EmitPreparedNumeric(SVGAnimationWriter* writer, XMLBuilder& out,
+                                const SVGCompiledNumericTrack& track, const char* attribute,
+                                const std::string& target, SVGPreparedNumericSerializer serializer,
+                                SVGPreparedNumericParser parser, void* context,
+                                const char* transformType, bool replace) {
+  return track.segments.empty() ||
+         (writer != nullptr &&
+          writer->WriteCompiledNumericTrack(out, track, attribute, target, serializer, parser,
+                                            context, transformType, replace));
+}
+
+bool SVGPreparedEmitter::emitCompiledTracks(XMLBuilder& out, const std::string& targetId) {
+  const auto& record = *compiledRecord;
+  SVGPreparedAttributeContext context = {};
+  context.verbs = record.geometryVerbs;
+  if (!EmitPreparedNumeric(shapeAnimations, out, record.geometry, "d", targetId,
+                           SerializeSVGPreparedPath, ParseSVGPreparedPath, &context, nullptr,
+                           true)) {
+    return false;
+  }
+  for (size_t index = 0; index < record.transformParts.size(); index++) {
+    const auto& part = record.transformParts[index];
+    SVGCompiledNumericTrack track = {};
+    if (!SelectPreparedComponents(record.transform, part.first, part.count, &track) ||
+        !EmitPreparedNumeric(shapeAnimations, out, track, "transform", targetId,
+                             SerializeSVGPreparedNumbers, ParseSVGPreparedNumbers, nullptr,
+                             part.type.c_str(), index == 0)) {
+      return false;
+    }
+  }
+  const bool stroke = record.originalGeometry && !record.strokeCoverage &&
+                      record.prototype.paints.front().style == tgfx::PaintStyle::Stroke;
+  const char* paintAttribute = stroke ? "stroke" : "fill";
+  const char* shaderAlphaAttribute = stroke ? "stroke-opacity" : "fill-opacity";
+  if (!record.paint.segments.empty()) {
+    SVGCompiledNumericTrack rgb = {};
+    SVGCompiledNumericTrack alpha = {};
+    if (!SelectPreparedComponents(record.paint, 0, 3, &rgb) ||
+        !SelectPreparedComponents(record.paint, 3, 1, &alpha) ||
+        !EmitPreparedNumeric(shapeAnimations, out, rgb, paintAttribute, targetId,
+                             SerializeSVGPreparedColor, ParseSVGPreparedColor, nullptr, nullptr,
+                             true) ||
+        !EmitPreparedNumeric(shapeAnimations, out, alpha, shaderAlphaAttribute, targetId,
+                             SerializeSVGPreparedNumbers, ParseSVGPreparedNumbers, nullptr, nullptr,
+                             true)) {
+      return false;
+    }
+  }
+  if (!EmitPreparedNumeric(shapeAnimations, out, record.opacity, "opacity", targetId,
+                           SerializeSVGPreparedNumbers, ParseSVGPreparedNumbers, nullptr, nullptr,
+                           true) ||
+      !EmitPreparedNumeric(shapeAnimations, out, record.strokeWidth, "stroke-width", targetId,
+                           SerializeSVGPreparedNumbers, ParseSVGPreparedNumbers, nullptr, nullptr,
+                           true)) {
+    return false;
+  }
+  const std::vector<SVGPreparedAttributeTrack>* lists[] = {&record.gradientParams,
+                                                           &record.attributes};
+  for (const auto* list : lists) {
+    for (const auto& attribute : *list) {
+      const auto found = compiledOutputIds.find(attribute.outputIdentity);
+      const auto& target =
+          attribute.outputIdentity.empty()
+              ? targetId
+              : (found == compiledOutputIds.end() ? attribute.outputIdentity : found->second);
+      if (!attribute.outputIdentity.empty() && found == compiledOutputIds.end()) {
+        return report("prepared-track-host-missing",
+                      "A compiled attribute has no actual emitted output host.", true);
+      }
+      if (!EmitPreparedNumeric(
+              shapeAnimations, out, attribute.track, attribute.attributeName.c_str(), target,
+              attribute.serializer, attribute.parser, attribute.context.get(),
+              attribute.transformType.empty() ? nullptr : attribute.transformType.c_str(),
+              attribute.additiveReplace)) {
+        return false;
+      }
+    }
+  }
+  return record.visibilityGate.segments.empty() ||
+         (shapeAnimations != nullptr &&
+          shapeAnimations->WriteCompiledTrack(out, record.visibilityGate, "visibility", targetId));
+}
+
 bool SVGPreparedEmitter::attachLeafAnimations(XMLBuilder& out, const SVGPreparedLeafKey& key,
                                               const char* textContent) {
+  if (compiledRecord != nullptr) {
+    out.closeElementStart();
+    const auto target = leaves.empty() ? std::string{} : leaves.back().id;
+    if (target.empty() || !emitCompiledTracks(out, target)) {
+      report("prepared-track-emission-failed",
+             "A prepared output could not emit its validated compiled tracks.", true);
+    }
+    if (textContent != nullptr && textContent[0] != '\0') {
+      out.addTextContent(textContent);
+    }
+    out.closeElement();
+    return true;
+  }
   const SVGPreparedLeafOpacityTrack* opacityTrack = nullptr;
   if (leafOpacityTracks != nullptr) {
     auto iter = leafOpacityTracks->find(key);
@@ -1073,7 +1308,10 @@ void SVGPreparedEmitter::paintAttributes(XMLBuilder& out, const tgfx::LayerPaint
   std::string style = {};
   if (stroke) {
     out.addRequiredAttribute("fill", "none");
-    out.addRequiredAttribute("stroke-width", paint.stroke.width);
+    auto width = compiledRecord != nullptr && !compiledRecord->strokeWidth.initialValue.empty()
+                     ? static_cast<float>(compiledRecord->strokeWidth.initialValue.front())
+                     : paint.stroke.width;
+    out.addRequiredAttribute("stroke-width", width);
     const auto* cap = paint.stroke.cap == tgfx::LineCap::Round    ? "round"
                       : paint.stroke.cap == tgfx::LineCap::Square ? "square"
                                                                   : "butt";
@@ -1318,7 +1556,7 @@ const Element* SVGPreparedEmitter::authoredElement(const void* tag) const {
 }
 
 bool SVGPreparedEmitter::hasPainterAnimates(bool stroked) const {
-  if (shapeAnimations == nullptr) {
+  if (compiledRecord != nullptr || shapeAnimations == nullptr) {
     return false;
   }
   const auto type = currentPainter == nullptr ? NodeType::Layer : currentPainter->nodeType();
@@ -1341,7 +1579,7 @@ const Repeater* SVGPreparedEmitter::copyRepeater(const tgfx::VectorDrawOp& op) c
 }
 
 bool SVGPreparedEmitter::hasCopyAlphaAnimates(const tgfx::VectorDrawOp& op) const {
-  if (shapeAnimations == nullptr) {
+  if (compiledRecord != nullptr || shapeAnimations == nullptr) {
     return false;
   }
   const auto* repeater = copyRepeater(op);
@@ -1366,7 +1604,7 @@ bool SVGPreparedEmitter::writeCopyAlphaAnimates(XMLBuilder& out, const tgfx::Vec
 }
 
 bool SVGPreparedEmitter::hasDataAnimates(const Element* source) const {
-  if (shapeAnimations == nullptr || source == nullptr) {
+  if (compiledRecord != nullptr || shapeAnimations == nullptr || source == nullptr) {
     return false;
   }
   if (source->nodeType() == NodeType::Path) {
@@ -1415,6 +1653,9 @@ bool SVGPreparedEmitter::emitPrimitive(XMLBuilder& out, const tgfx::VectorDrawOp
                                        const Geometry& geometry, const PaintValue& value,
                                        float alpha, bool* emitted) {
   *emitted = false;
+  if (compiledRecord != nullptr && !compiledRecord->geometry.segments.empty()) {
+    return true;
+  }
   if (primitiveExclusions != nullptr && primitiveExclusions->count(op.sourceTag) != 0) {
     return true;
   }
@@ -1459,26 +1700,6 @@ bool SVGPreparedEmitter::emitPrimitive(XMLBuilder& out, const tgfx::VectorDrawOp
   if (geometry.needsAlignmentClip && !emitAlignmentClip(geometry, &clipId, &clipIsMask)) {
     return false;
   }
-  const auto* alignmentStroke =
-      currentPainter != nullptr && currentPainter->nodeType() == NodeType::Stroke
-          ? static_cast<const Stroke*>(currentPainter)
-          : nullptr;
-  if (alignmentPrimitiveHost && currentSourceIsRectangle && alignmentStroke != nullptr &&
-      alignmentStroke->align != StrokeAlign::Center) {
-    // A primitive keeps its authored element: the alignment half is expressed by insetting the
-    // rectangle or ellipse instead of clipping a doubled stroke.
-    float insetX = rect.left;
-    float insetY = rect.top;
-    float insetWidth = rect.width();
-    float insetHeight = rect.height();
-    float insetCorner = corner.x;
-    ApplyStrokeBoxInset(alignmentStroke, insetX, insetY, insetWidth, insetHeight,
-                        rounded ? &insetCorner : nullptr);
-    rect = tgfx::Rect::MakeXYWH(insetX, insetY, insetWidth, insetHeight);
-    if (rounded) {
-      corner = tgfx::Point::Make(insetCorner, insetCorner);
-    }
-  }
   bool circle = type == NodeType::Ellipse && std::fabs(rect.width() - rect.height()) < 1e-6f;
   const char* tag = circle ? "circle" : (type == NodeType::Ellipse ? "ellipse" : "rect");
   if (!open(out, tag)) {
@@ -1513,11 +1734,13 @@ bool SVGPreparedEmitter::emitPrimitive(XMLBuilder& out, const tgfx::VectorDrawOp
   }
   paintAttributes(out, emittedPaint, value, geometry.svgStroke, alpha);
   const bool stroked = emittedPaint.style == tgfx::PaintStyle::Stroke;
-  bool hasShapeAnimation =
-      shapeAnimations != nullptr && shapeAnimations->HasShapeGeometryAnimates(source);
+  bool hasShapeAnimation = compiledRecord == nullptr && shapeAnimations != nullptr &&
+                           shapeAnimations->HasShapeGeometryAnimates(source);
   bool hasPainterAnimation = hasPainterAnimates(stroked);
   const bool hasCopyAnimation = hasCopyAlphaAnimates(op);
-  if (!hasShapeAnimation && !hasPainterAnimation && !hasCopyAnimation) {
+  if (compiledRecord != nullptr) {
+    attachLeafAnimations(out, lastLeafKey);
+  } else if (!hasShapeAnimation && !hasPainterAnimation && !hasCopyAnimation) {
     out.closeElementSelfClosing();
   } else {
     out.closeElementStart();
@@ -1561,7 +1784,17 @@ bool SVGPreparedEmitter::emitPath(XMLBuilder& out, const tgfx::VectorDrawOp& op,
     return false;
   }
   std::string path = {};
-  if (!serialize(geometry.path, &path) || !open(out, "path")) {
+  if (compiledRecord != nullptr && !compiledRecord->geometry.initialValue.empty()) {
+    SVGPreparedAttributeContext context = {};
+    context.verbs = compiledRecord->geometryVerbs;
+    if (!SerializeSVGPreparedPath(compiledRecord->geometry.initialValue, &path, &context)) {
+      return report("prepared-geometry-initial-invalid",
+                    "A compiled path must carry its real serialized initial geometry.", true);
+    }
+  } else if (!serialize(geometry.path, &path)) {
+    return false;
+  }
+  if (!open(out, "path")) {
     return false;
   }
   leafAttributes(out, op, paintIndex, glyphIndex, placement);
@@ -1602,7 +1835,7 @@ bool SVGPreparedEmitter::emitPath(XMLBuilder& out, const tgfx::VectorDrawOp& op,
 bool SVGPreparedEmitter::emitBake(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex,
                                   size_t glyphIndex, const Geometry& geometry, float alpha) {
   if (options.staticPolicy == SVGStaticExportPolicy::VectorOnly) {
-    return report("prepared-effect-bitmap-forbidden",
+    return report("unsupported-feature",
                   "This prepared paint requires a new effect bitmap under VectorOnly.", true);
   }
   const auto& paint = op.paints[paintIndex];
@@ -1740,43 +1973,99 @@ const Woff2FontResult* SVGPreparedEmitter::matchedFont(const tgfx::Font& font,
   return &result->second;
 }
 
-// Counts the Unicode scalar values of a UTF-8 string so the authored text can be compared with the
-// prepared glyph count. A string whose codepoints and glyphs disagree cannot be re-typeset as one
-// <text> without changing the visible characters.
 static size_t Utf8CodepointCount(const std::string& text) {
-  size_t count = 0;
-  for (size_t i = 0; i < text.size(); i++) {
-    auto byte = static_cast<unsigned char>(text[i]);
-    if ((byte & 0xC0) == 0x80) {
-      continue;
-    }
-    count++;
-  }
-  return count;
+  auto count = tgfx::UTF::CountUTF8(text.data(), text.size());
+  return count < 0 ? std::numeric_limits<size_t>::max() : static_cast<size_t>(count);
 }
 
-// Native keeps the authored string so the target can re-typeset it; the prepared glyphs only
-// supply the line origin and the paint. Only a single-line run of one family qualifies, because a
-// wrapped or mixed-family string needs per-line or per-run hosts. The authored string is also only
-// reusable when the actual glyph layout follows the run's own advances: a sparse positions array or
-// per-glyph placement would be replaced by the target's typesetting, so the run must fall back to
-// Fidelity instead of claiming Native.
+bool SVGPreparedEmitter::effectiveText(const tgfx::VectorDrawOp& op, TextGlyphParams* state) const {
+  const auto* source = authoredText(op.sourceTag);
+  if (source == nullptr || state == nullptr) {
+    return false;
+  }
+  *state = {source->text,          source->fontFamily, source->fontStyle, source->fontSize,
+            source->letterSpacing, source->fauxBold,   source->fauxItalic};
+  const auto* binding = frame == nullptr ? nullptr : frame->Bindings(instancePath);
+  if (binding == nullptr) {
+    return true;
+  }
+  static const char* names[] = {"text",          "fontFamily", "fontStyle", "fontSize",
+                                "letterSpacing", "fauxBold",   "fauxItalic"};
+  KeyValue values[7] = {};
+  for (size_t index = 0; index < 7; index++) {
+    if (!binding->read(source, names[index], &values[index])) {
+      return false;
+    }
+  }
+  const auto* text = std::get_if<std::string>(&values[0]);
+  const auto* family = std::get_if<std::string>(&values[1]);
+  const auto* style = std::get_if<std::string>(&values[2]);
+  const auto* size = std::get_if<float>(&values[3]);
+  const auto* spacing = std::get_if<float>(&values[4]);
+  const auto* bold = std::get_if<bool>(&values[5]);
+  const auto* italic = std::get_if<bool>(&values[6]);
+  if (text == nullptr || family == nullptr || style == nullptr || size == nullptr ||
+      spacing == nullptr || bold == nullptr || italic == nullptr) {
+    return false;
+  }
+  *state = {*text, *family, *style, *size, *spacing, *bold, *italic};
+  return std::isfinite(*size) && std::isfinite(*spacing);
+}
+
+static bool NativeTypefaceMatches(const tgfx::GlyphRun& run, const std::string& text) {
+  auto typeface = run.font.getTypeface();
+  if (typeface == nullptr) {
+    return false;
+  }
+  const auto family = typeface->fontFamily();
+  const auto style = typeface->fontStyle();
+  if (family.empty() || (style != "Regular" && style != "Normal" && style != "Roman" &&
+                         style != "Book" && style != "Bold" && style != "Italic" &&
+                         style != "Bold Italic" && style != "Oblique" && style != "Bold Oblique")) {
+    return false;
+  }
+  // The viewer resolves a face the same way the source layout did, including the on-disk fallback
+  // used when the platform font manager has no direct name lookup for the family.
+  auto viewerTypeface = SystemFonts::ResolveTypeface(family, style);
+  if (viewerTypeface == nullptr ||
+      !SystemFonts::FontNamesMatch(family, viewerTypeface->fontFamily())) {
+    return false;
+  }
+  tgfx::Font viewerFont(viewerTypeface, run.font.getSize());
+  // Both sides synthesize faux weight and slant from the same base face, so the outline and
+  // advance comparison must apply the same flags.
+  viewerFont.setFauxBold(run.font.isFauxBold());
+  viewerFont.setFauxItalic(run.font.isFauxItalic());
+  const auto* cursor = text.data();
+  const auto* end = cursor + text.size();
+  for (size_t index = 0; index < run.glyphCount; index++) {
+    auto character = tgfx::UTF::NextUTF8(&cursor, end);
+    if (character < 0 || viewerTypeface->getGlyphID(character) != run.glyphs[index] ||
+        typeface->getGlyphID(character) != run.glyphs[index]) {
+      return false;
+    }
+    tgfx::Path sourcePath = {};
+    tgfx::Path viewerPath = {};
+    bool sourceOutline = run.font.getPath(run.glyphs[index], &sourcePath);
+    bool viewerOutline = viewerFont.getPath(run.glyphs[index], &viewerPath);
+    if (sourceOutline != viewerOutline || sourcePath != viewerPath ||
+        (!sourceOutline && character != ' ' && character != '\t') ||
+        run.font.getAdvance(run.glyphs[index]) != viewerFont.getAdvance(run.glyphs[index])) {
+      return false;
+    }
+  }
+  return cursor == end;
+}
+
 bool SVGPreparedEmitter::canEmitNativeText(const tgfx::VectorDrawOp& op, size_t paintIndex,
                                            size_t glyphIndex, const tgfx::GlyphRun& run) const {
-  const auto* source = authoredText(op.sourceTag);
-  if (source == nullptr || source->text.empty() || source->text.find('\n') != std::string::npos ||
-      source->glyphRuns.size() > 1) {
-    return false;
-  }
-  if (options.textMode != SVGTextExportMode::Native) {
-    return false;
-  }
-  if (!source->glyphRuns.empty() && run.glyphCount != source->glyphRuns.front()->glyphs.size()) {
-    return false;
-  }
-  // Every authored character must map to exactly one prepared glyph, otherwise ligatures or
-  // combining marks would be re-shaped into a different sequence.
-  if (Utf8CodepointCount(source->text) != run.glyphCount) {
+  TextGlyphParams state = {};
+  bool ok = options.textMode != SVGTextExportMode::Native || glyphIndex != 0 ||
+            run.glyphCount == 0 || !effectiveText(op, &state) || state.text.empty() ||
+            state.text.find('\n') != std::string::npos ||
+            Utf8CodepointCount(state.text) != run.glyphCount ||
+            !NativeTypefaceMatches(run, state.text);
+  if (ok) {
     return false;
   }
   const auto& paint = op.paints[paintIndex];
@@ -1811,34 +2100,37 @@ bool SVGPreparedEmitter::canEmitNativeText(const tgfx::VectorDrawOp& op, size_t 
       origin.getSkewY() != 0) {
     return false;
   }
-  // The target lays the string out from the run's own advances, so the prepared placement must
-  // match that sequence. A moved, rotated or sparse-positioned glyph would drop its placement.
-  double expectedX = origin.getTranslateX();
+  // Shaped text stays one anchored <text>: the viewer applies the same face and shaping, so the
+  // string keeps its authored form. Authored explicit positions must be pinned per glyph instead.
+  bool authoredPositions = false;
+  if (const auto* authored = authoredText(op.sourceTag); authored != nullptr) {
+    for (const auto* authoredRun : authored->glyphRuns) {
+      authoredPositions = authoredPositions ||
+                          (authoredRun != nullptr && (!authoredRun->positions.empty() ||
+                                                      !authoredRun->xOffsets.empty()));
+    }
+  }
+  if (authoredPositions && HasRTLParagraphBase(state.text)) {
+    return false;
+  }
   for (size_t index = 0; index < run.glyphCount; index++) {
     auto matrix = GlyphMatrix(run, index);
     if (matrix.getScaleX() != 1 || matrix.getScaleY() != 1 || matrix.getSkewX() != 0 ||
         matrix.getSkewY() != 0) {
       return false;
     }
-    if (index > 0) {
-      expectedX += run.font.getAdvance(run.glyphs[index - 1]);
-    }
-    if (std::fabs(matrix.getTranslateX() - expectedX) > tolerance ||
-        std::fabs(matrix.getTranslateY() - origin.getTranslateY()) > tolerance) {
+    if (std::fabs(matrix.getTranslateY() - origin.getTranslateY()) > tolerance) {
       return false;
     }
   }
   for (size_t index = 0; index < run.glyphCount; index++) {
     auto leafGlyph = glyphIndex + index;
-    SVGPreparedLeafKey baseKey = {op.sourceTag,       op.painterTag,
-                                  op.geometryOrdinal, 0,
-                                  leafGlyph,          tgfx::VectorPaintSnapshot::Role::Base};
+    auto baseKey = LeafKey(op, leafGlyph, tgfx::VectorPaintSnapshot::Role::Base, currentLayer());
     if (leafTransformTracks != nullptr && leafTransformTracks->count(baseKey) != 0) {
       return false;
     }
     for (size_t ordinal = 0; ordinal < op.paintSnapshots.size(); ordinal++) {
-      SVGPreparedLeafKey paintKey = {op.sourceTag, op.painterTag, op.geometryOrdinal,
-                                     ordinal,      leafGlyph,     op.paintSnapshots[ordinal].role};
+      auto paintKey = LeafKey(op, leafGlyph, op.paintSnapshots[ordinal].role, currentLayer());
       if (leafOpacityTracks != nullptr && leafOpacityTracks->count(paintKey) != 0) {
         return false;
       }
@@ -1854,45 +2146,76 @@ bool SVGPreparedEmitter::emitNativeText(XMLBuilder& out, const tgfx::VectorDrawO
                                         size_t paintIndex, size_t glyphIndex,
                                         const tgfx::GlyphRun& run, const Geometry& geometry,
                                         const PaintValue& value, float alpha) {
-  const auto* source = authoredText(op.sourceTag);
-  if (source == nullptr) {
-    return false;
+  TextGlyphParams state = {};
+  auto typeface = run.font.getTypeface();
+  if (!effectiveText(op, &state) || typeface == nullptr) {
+    return report("prepared-native-state", "Native text requires its effective runtime state.",
+                  true);
   }
   auto matrix = GlyphMatrix(run, 0);
   auto x = matrix.getTranslateX();
   auto y = matrix.getTranslateY();
-  auto fontSize = source->renderFontSize();
+  auto fontSize = run.font.getSize();
   if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(fontSize) || fontSize <= 0) {
     return report("prepared-native-size", "Native text placement must be finite.", true);
+  }
+  bool authoredPositions = false;
+  const auto* authoredRun = authoredText(op.sourceTag);
+  if (authoredRun != nullptr) {
+    for (const auto* candidate : authoredRun->glyphRuns) {
+      authoredPositions = authoredPositions ||
+                          (candidate != nullptr && (!candidate->positions.empty() ||
+                                                    !candidate->xOffsets.empty()));
+    }
+  }
+  std::string glyphX = {};
+  if (authoredPositions && !HasRTLParagraphBase(state.text)) {
+    for (size_t index = 0; index < run.glyphCount; index++) {
+      if (index > 0) {
+        glyphX += ' ';
+      }
+      glyphX += FloatToString(GlyphMatrix(run, index).getTranslateX());
+    }
   }
   if (!open(out, "text")) {
     return false;
   }
   leafAttributes(out, op, paintIndex, glyphIndex, op.matrix);
-  out.addRequiredAttribute("x", x);
+  out.addRequiredAttribute("data-glyph-count", std::to_string(run.glyphCount));
+  out.addRequiredAttribute("x", glyphX.empty() ? FloatToString(x) : glyphX);
   out.addRequiredAttribute("y", y);
-  if (!source->fontFamily.empty()) {
-    if (source->fontFamily.find_first_of(" \t") != std::string::npos) {
-      out.addAttribute("font-family", "'" + source->fontFamily + "'");
-    } else {
-      out.addAttribute("font-family", source->fontFamily);
+  if (glyphX.empty()) {
+    const auto* authored = authoredText(op.sourceTag);
+    auto anchor = authored == nullptr ? TextAnchor::Start : authored->textAnchor;
+    if (anchor == TextAnchor::Center) {
+      out.addAttribute("text-anchor", "middle");
+    } else if (anchor == TextAnchor::End) {
+      out.addAttribute("text-anchor", "end");
     }
   }
+  out.addRequiredAttribute("font-family", QuoteFontFamily(typeface->fontFamily()));
   out.addRequiredAttribute("font-size", fontSize);
-  if (source->fontStyle.find("Bold") != std::string::npos || source->fauxBold) {
+  out.addRequiredAttribute("font-kerning", "none");
+  out.addRequiredAttribute("font-variant-ligatures", "none");
+  const auto style = typeface->fontStyle();
+  if (run.font.isFauxBold() || style.find("Bold") != std::string::npos) {
     out.addAttribute("font-weight", "bold");
   }
-  if (source->fontStyle.find("Italic") != std::string::npos || source->fauxItalic) {
+  if (run.font.isFauxItalic()) {
     out.addAttribute("font-style", "italic");
+  } else if (style.find("Italic") != std::string::npos) {
+    out.addAttribute("font-style", "italic");
+  } else if (style.find("Oblique") != std::string::npos) {
+    out.addAttribute("font-style", "oblique");
   }
-  if (source->text.find_first_of(" \t\n\r") != std::string::npos) {
+  if (state.text.find_first_of(" \t\n\r") != std::string::npos) {
     out.addAttribute("xml:space", "preserve");
   }
-  if (HasRTLParagraphBase(source->text)) {
+  if (HasRTLParagraphBase(state.text)) {
     out.addAttribute("direction", "rtl");
   }
   paintAttributes(out, op.paints[paintIndex], value, geometry.svgStroke, alpha);
-  out.closeElementWithText(source->text);
+  out.closeElementWithText(state.text);
   return checkOutput(out);
 }
 
@@ -1919,15 +2242,12 @@ bool SVGPreparedEmitter::canEmitTextRun(const tgfx::VectorDrawOp& op, size_t pai
       return false;
     }
     auto leafGlyph = glyphIndex + index;
-    SVGPreparedLeafKey baseKey = {op.sourceTag,       op.painterTag,
-                                  op.geometryOrdinal, 0,
-                                  leafGlyph,          tgfx::VectorPaintSnapshot::Role::Base};
+    auto baseKey = LeafKey(op, leafGlyph, tgfx::VectorPaintSnapshot::Role::Base, currentLayer());
     if (leafTransformTracks != nullptr && leafTransformTracks->count(baseKey) != 0) {
       return false;
     }
     for (size_t ordinal = 0; ordinal < op.paintSnapshots.size(); ordinal++) {
-      SVGPreparedLeafKey paintKey = {op.sourceTag, op.painterTag, op.geometryOrdinal,
-                                     ordinal,      leafGlyph,     op.paintSnapshots[ordinal].role};
+      auto paintKey = LeafKey(op, leafGlyph, op.paintSnapshots[ordinal].role, currentLayer());
       if (leafOpacityTracks != nullptr && leafOpacityTracks->count(paintKey) != 0) {
         return false;
       }
@@ -2008,8 +2328,10 @@ bool SVGPreparedEmitter::emitWoff2Glyph(XMLBuilder& out, const tgfx::VectorDrawO
                                         const PaintValue& value, float alpha,
                                         const tgfx::Matrix& placement) {
   const auto* result = matchedFont(run.font, run.glyphs[runIndex]);
-  if (result == nullptr || leafTransformTracks != nullptr || matrix.getScaleX() != 1 ||
-      matrix.getScaleY() != 1 || matrix.getSkewX() != 0 || matrix.getSkewY() != 0 || value.bake ||
+  if (result == nullptr ||
+      (compiledRecord != nullptr && !compiledRecord->geometry.segments.empty()) ||
+      leafTransformTracks != nullptr || matrix.getScaleX() != 1 || matrix.getScaleY() != 1 ||
+      matrix.getSkewX() != 0 || matrix.getSkewY() != 0 || value.bake ||
       op.paints[paintIndex].pathEffect ||
       op.paints[paintIndex].strokeAlign != tgfx::StrokeAlign::Center) {
     return emitPath(out, op, paintIndex, glyphIndex, geometry, value, alpha, placement);
@@ -2267,9 +2589,8 @@ bool SVGPreparedEmitter::emitGlyphs(XMLBuilder& out, const tgfx::VectorDrawOp& o
       if (!FiniteMatrix(matrix)) {
         return report("prepared-glyph-transform", "Prepared glyph positions must be finite.", true);
       }
-      SVGPreparedLeafKey transformKey = {op.sourceTag,       op.painterTag,
-                                         op.geometryOrdinal, 0,
-                                         glyphIndex,         tgfx::VectorPaintSnapshot::Role::Base};
+      auto transformKey =
+          LeafKey(op, glyphIndex, tgfx::VectorPaintSnapshot::Role::Base, currentLayer());
       bool animatedTransform =
           leafTransformTracks != nullptr && leafTransformTracks->count(transformKey) != 0;
       tgfx::Matrix placement = matrix;
@@ -2302,9 +2623,7 @@ bool SVGPreparedEmitter::emitGlyphs(XMLBuilder& out, const tgfx::VectorDrawOp& o
         continue;
       }
       PaintValue value = {};
-      SVGPreparedLeafKey opacityKey = {op.sourceTag,       op.painterTag,
-                                       op.geometryOrdinal, paintIndex,
-                                       glyphIndex,         op.paintSnapshots[paintIndex].role};
+      auto opacityKey = LeafKey(op, glyphIndex, op.paintSnapshots[paintIndex].role, currentLayer());
       bool hasOpacityTrack =
           leafOpacityTracks != nullptr && leafOpacityTracks->count(opacityKey) != 0;
       if (!preparePaint(op.paintSnapshots[paintIndex], geometry, &value, hasOpacityTrack)) {
@@ -2335,9 +2654,104 @@ bool SVGPreparedEmitter::emitGlyphs(XMLBuilder& out, const tgfx::VectorDrawOp& o
   return checkOutput(out);
 }
 
+SVGPreparedEmitResult SVGPreparedEmitter::emitCompiledDraw(XMLBuilder& out,
+                                                           const SVGPreparedCompiledRecord& record,
+                                                           float layerAlphaMultiplier,
+                                                           LayerPlacement placement) {
+  if (record.prototype.paints.size() != 1 || record.prototype.paintSnapshots.size() != 1 ||
+      record.prototypeFrame == nullptr || shapeAnimations == nullptr) {
+    report("prepared-compiled-record-invalid",
+           "A compiled leaf requires one complete owned paint and its retained source frame.",
+           true);
+    return SVGPreparedEmitResult::Failed;
+  }
+  auto prototype = record.prototype;
+  auto& paint = prototype.paints.front();
+  auto& snapshot = prototype.paintSnapshots.front();
+  if (!record.opacity.initialValue.empty()) {
+    snapshot.scopePainterAlpha = 1;
+    snapshot.glyphAlpha = 1;
+    snapshot.alphaFactors.clear();
+  }
+  if (!record.paint.initialValue.empty()) {
+    if (record.paint.initialValue.size() != 4) {
+      report("prepared-compiled-paint-invalid", "A compiled solid paint requires four components.",
+             true);
+      return SVGPreparedEmitResult::Failed;
+    }
+    snapshot.shaderIsSolid = true;
+    snapshot.shaderSolidColor = {static_cast<float>(record.paint.initialValue[0]),
+                                 static_cast<float>(record.paint.initialValue[1]),
+                                 static_cast<float>(record.paint.initialValue[2]),
+                                 static_cast<float>(record.paint.initialValue[3])};
+    snapshot.colorSource.kind = tgfx::VectorColorSnapshot::Kind::Solid;
+    snapshot.colorSource.color = snapshot.shaderSolidColor;
+    snapshot.colorSource.colorSpace = tgfx::VectorColorSpace::SRGB;
+  }
+  if (record.strokeWidth.segments.empty() && !record.strokeWidth.initialValue.empty()) {
+    paint.stroke.width = static_cast<float>(record.strokeWidth.initialValue.front());
+  }
+  if (record.pathEffectApplied) {
+    paint.pathEffect = nullptr;
+  }
+  if (record.strokeCoverage || !record.originalGeometry) {
+    paint.style = tgfx::PaintStyle::Fill;
+    paint.pathEffect = nullptr;
+  }
+  const auto* previous = compiledRecord;
+  const auto* previousFrame = frame;
+  compiledRecord = &record;
+  frame = record.prototypeFrame.get();
+  compiledOutputIds.clear();
+  auto result = EmitDraw(out, prototype, record.layerAlphaIncluded ? 1 : layerAlphaMultiplier,
+                         placement, record.sourceGlyphOrdinal);
+  compiledRecord = previous;
+  frame = previousFrame;
+  return result;
+}
+
 SVGPreparedEmitResult SVGPreparedEmitter::EmitDraw(XMLBuilder& out, const tgfx::VectorDrawOp& op,
                                                    float layerAlphaMultiplier,
-                                                   LayerPlacement placement) {
+                                                   LayerPlacement placement, size_t glyphOrdinal) {
+  ScopedAllocationBudget sourceBudget(budget);
+  if (contourMode) {
+    if (op.paints.size() != op.paintSnapshots.size()) {
+      report("prepared-contour-invalid", "Contour paint snapshots must remain complete.", true);
+      return SVGPreparedEmitResult::Failed;
+    }
+    auto contour = op;
+    for (size_t index = 0; index < contour.paints.size(); index++) {
+      auto& paint = contour.paints[index];
+      auto& snapshot = contour.paintSnapshots[index];
+      paint.color = tgfx::Color::White();
+      paint.blendMode = tgfx::BlendMode::SrcOver;
+      snapshot.scopePainterAlpha = 1;
+      snapshot.glyphAlpha = 1;
+      snapshot.alphaFactors.clear();
+      if (snapshot.colorSource.kind != tgfx::VectorColorSnapshot::Kind::ImagePattern) {
+        paint.shader = nullptr;
+        snapshot.shaderIsSolid = true;
+        snapshot.shaderSolidColor = tgfx::Color::White();
+        snapshot.colorSource = {};
+        snapshot.colorSource.color = tgfx::Color::White();
+      }
+    }
+    SVGPreparedCompiledRecord contourRecord = {};
+    const auto* previous = compiledRecord;
+    if (previous != nullptr) {
+      contourRecord = *previous;
+      contourRecord.prototype = contour;
+      contourRecord.paint = {};
+      contourRecord.opacity = {};
+      contourRecord.gradientParams.clear();
+      compiledRecord = &contourRecord;
+    }
+    contourMode = false;
+    auto result = EmitDraw(out, contour, 1, placement, glyphOrdinal);
+    contourMode = true;
+    compiledRecord = previous;
+    return result;
+  }
   leaves.clear();
   empty = true;
   if (!checkOutput(out)) {
@@ -2350,11 +2764,8 @@ SVGPreparedEmitResult SVGPreparedEmitter::EmitDraw(XMLBuilder& out, const tgfx::
   }
   if (!FiniteMatrix(op.matrix) || !FiniteMatrix(op.capturedInnerMatrix) ||
       !FiniteMatrix(op.finalMatrix) || !std::isfinite(layerAlphaMultiplier)) {
-    // tgfx repeats with a negative base and fractional progress produce NaN matrices; the runtime
-    // draws nothing for those copies, so skipping them preserves the rendered image.
-    report("prepared-draw-nonfinite",
-           "Prepared draw has a non-finite placement matrix and renders nothing.", false);
-    return SVGPreparedEmitResult::ValidEmpty;
+    report("prepared-draw-nonfinite", "Prepared draw placement must be finite.", true);
+    return SVGPreparedEmitResult::Failed;
   }
   if (op.paints.empty()) {
     return SVGPreparedEmitResult::ValidEmpty;
@@ -2399,7 +2810,9 @@ SVGPreparedEmitResult SVGPreparedEmitter::EmitDraw(XMLBuilder& out, const tgfx::
                                                               : tgfx::LayerPlacement::Background;
   // The glyph ordinal belongs to the source geometry, so every paint role of this op consumes the
   // same range instead of stepping the shared run cursor once per paint.
-  auto glyphBase = op.textBlob != nullptr ? TakeGlyphOrdinal(op, &glyphCursors) : 0;
+  auto glyphBase = glyphOrdinal != std::numeric_limits<size_t>::max()
+                       ? glyphOrdinal
+                       : (op.textBlob != nullptr ? TakeGlyphOrdinal(op, &glyphCursors) : 0);
   bool glyphsReserved = false;
   for (size_t index = 0; index < op.paints.size(); index++) {
     const auto& paint = op.paints[index];

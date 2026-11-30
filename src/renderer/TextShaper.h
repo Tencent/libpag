@@ -22,6 +22,7 @@
 
 #include <string>
 #include <vector>
+#include "pagx/utils/AllocationBudget.h"
 #include "tgfx/core/Font.h"
 
 namespace pagx {
@@ -38,16 +39,20 @@ struct ShapedGlyph {
   tgfx::Font font = {};
 };
 
+struct ShapingResult {
+  bool success = false;
+  std::vector<ShapedGlyph> glyphs = {};
+  std::shared_ptr<AllocationReservation> storage = nullptr;
+};
+
 class TextShaper {
  public:
   /**
-   * Shapes the given UTF-8 text using the primary font and a LayoutContext for character-level
-   * fallback. Returns shaped glyphs with positioning info. Glyphs with glyphID=0 could not be
-   * shaped by any font.
+   * Shapes UTF-8 text with character-level fallback. Any failed font or shaping run rejects the
+   * entire result instead of returning partial glyphs; empty text succeeds without glyphs.
    */
-  static std::vector<ShapedGlyph> Shape(const std::string& text, const tgfx::Font& primaryFont,
-                                        LayoutContext& layoutContext, bool vertical = false,
-                                        bool rtl = false);
+  static ShapingResult Shape(const std::string& text, const tgfx::Font& primaryFont,
+                             LayoutContext& layoutContext, bool vertical = false, bool rtl = false);
 
   /**
    * Purges internal HarfBuzz font caches.

@@ -334,6 +334,10 @@ if (PAG_BUILD_PAGX)
         list(APPEND PAG_FILES src/pagx/svg/SVGTrackCompiler.cpp src/pagx/svg/SVGTrackCompiler.h)
         list(APPEND PAG_FILES src/pagx/svg/SVGExportSession.cpp src/pagx/svg/SVGExportSession.h)
         list(APPEND PAG_FILES src/pagx/svg/SVGPreparedEmitter.cpp src/pagx/svg/SVGPreparedEmitter.h)
+        list(APPEND PAG_FILES src/pagx/svg/SVGPreparedTrackCompiler.cpp
+                src/pagx/svg/SVGPreparedTrackCompiler.h)
+        list(APPEND PAG_FILES src/pagx/svg/SVGCompositePlan.cpp src/pagx/svg/SVGCompositePlan.h)
+        list(APPEND PAG_FILES src/pagx/svg/SVGEffectEmitter.cpp src/pagx/svg/SVGEffectEmitter.h)
         list(APPEND PAG_FILES src/pagx/svg/SVGCoverageLedger.cpp src/pagx/svg/SVGCoverageLedger.h)
     endif ()
 
@@ -1162,54 +1166,56 @@ if (PAG_BUILD_CLI)
             USES_TERMINAL
             COMMENT "Running HTML browser-fidelity eval over resources/html corpora")
 
-    # D6 SVG browser-fidelity gate: pagx export -> fixed Chromium screenshot -> pagx render
-    # reference -> pixel/SSIM metrics. Playwright's bundled Chromium and Node.js are required.
-    # Cases default to resources/layout/constraint_textbox.pagx; override with SVG_BROWSER_CASES.
+    add_custom_target(SVGBrowserGateUnitTest
+            COMMAND node --test ${CMAKE_CURRENT_SOURCE_DIR}/test/svg_browser_gate.test.js
+            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+            USES_TERMINAL
+            COMMENT "Checking independent SVG clock and pixel contracts without Chromium")
+
+    # Each source draw and clock is prepared independently of the tested SVG.
+    # The fixed Chromium screenshot retains the 0.25 document-pixel and 1/255 channel limits.
     add_custom_target(SVGBrowserTest
             COMMAND ${CMAKE_COMMAND} -E env PAGX_BIN=$<TARGET_FILE:pagx-cli>
             SVG_BROWSER_OUT=${CMAKE_CURRENT_SOURCE_DIR}/test/out/svg-browser-static
             bash ${CMAKE_CURRENT_SOURCE_DIR}/test/run_svg_browser_gate.sh
             --cases ${CMAKE_CURRENT_SOURCE_DIR}/resources/cli/svg_browser_static_cases.json
-            DEPENDS pagx-cli
+            DEPENDS pagx-cli SVGBrowserGateUnitTest
             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
             USES_TERMINAL
             COMMENT "Running SVG browser-fidelity gate in fixed Chromium")
 
-    # Text-only case with a certified text witness: the gate compares the animated text at 0.5s
-    # against the runtime renderer and allows the documented 0.25px edge band outside the glyphs.
+    # Every glyph is matched to its actual source outline, font, matrix, and paint.
+    # Text antialiasing receives no additional device-pixel allowance.
     add_custom_target(SVGBrowserTextTest
             COMMAND ${CMAKE_COMMAND} -E env PAGX_BIN=$<TARGET_FILE:pagx-cli>
             SVG_BROWSER_OUT=${CMAKE_CURRENT_SOURCE_DIR}/test/out/svg-browser-text
             bash ${CMAKE_CURRENT_SOURCE_DIR}/test/run_svg_browser_gate.sh
             --cases ${CMAKE_CURRENT_SOURCE_DIR}/resources/cli/svg_browser_text_case.json
-            DEPENDS pagx-cli
+            DEPENDS pagx-cli SVGBrowserGateUnitTest
             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
             USES_TERMINAL
             COMMENT "Running the certified SVG text case in fixed Chromium")
 
-    # D6 animated gate: pauses SMIL in the browser and compares against the runtime renderer at the
-    # same time. Every case derives its samples from its own Animation metadata: t=0, one frame on
-    # both sides of each keyframe boundary, interval midpoints, the duration end, the loop/pingPong
-    # seam and the second period.
+    # Samples union actual selected root/nested clock events at integer microsecond precision.
+    # Loop and PingPong include two complete periods, offsets, paused state, and key neighbours.
     add_custom_target(SVGBrowserAnimTest
             COMMAND ${CMAKE_COMMAND} -E env PAGX_BIN=$<TARGET_FILE:pagx-cli>
             SVG_BROWSER_OUT=${CMAKE_CURRENT_SOURCE_DIR}/test/out/svg-browser-anim-gate
             bash ${CMAKE_CURRENT_SOURCE_DIR}/test/run_svg_browser_gate.sh
             --cases ${CMAKE_CURRENT_SOURCE_DIR}/resources/cli/svg_browser_anim_matrix_cases.json
-            DEPENDS pagx-cli
+            DEPENDS pagx-cli SVGBrowserGateUnitTest
             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
             USES_TERMINAL
             COMMENT "Running the animated SVG browser-fidelity matrix in fixed Chromium")
 
-    # Certified animated cases: the witnesses are source-corroborated and pinned to 0.5s, where the
-    # gate applies the 0.25px edge band and per-pixel certificate. Every other sample of the
-    # metadata-derived matrix is judged by the case thresholds so the whole timeline stays gated.
+    # Pinned assertions supplement independent per-frame source correspondence.
+    # Unpinned samples retain the same strict channel and source-contour requirements.
     add_custom_target(SVGBrowserAnimCertifiedTest
             COMMAND ${CMAKE_COMMAND} -E env PAGX_BIN=$<TARGET_FILE:pagx-cli>
             SVG_BROWSER_OUT=${CMAKE_CURRENT_SOURCE_DIR}/test/out/svg-browser-anim-cert
             bash ${CMAKE_CURRENT_SOURCE_DIR}/test/run_svg_browser_gate.sh
             --cases ${CMAKE_CURRENT_SOURCE_DIR}/resources/cli/svg_browser_anim_certified_cases.json
-            DEPENDS pagx-cli
+            DEPENDS pagx-cli SVGBrowserGateUnitTest
             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
             USES_TERMINAL
             COMMENT "Running the certified animated SVG cases in fixed Chromium")

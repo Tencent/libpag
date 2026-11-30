@@ -17,10 +17,13 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "pagx/utils/RasterUtils.h"
+#include <algorithm>
 #include <cmath>
+#include <limits>
 #include <vector>
 #include "base/utils/Log.h"
 #include "pagx/nodes/ImagePattern.h"
+#include "pagx/svg/SVGExportBudget.h"
 #include "pagx/types/TileMode.h"
 #include "pagx/utils/ImageFormatUtils.h"
 #include "renderer/ToTGFX.h"
@@ -55,37 +58,27 @@ static std::shared_ptr<tgfx::Data> EncodeSurfaceToPNG(const std::shared_ptr<tgfx
   return tgfx::ImageCodec::Encode(pixmap, tgfx::EncodedFormat::PNG, 100);
 }
 
-// Common skeleton shared by every off-screen GPU render path in this file.
-// Validates the requested size, allocates a Surface at `width * pixelScale` by
-// `height * pixelScale` pixels, pre-applies a matching scale on the Canvas so
-// that drawer commands can stay in the caller's logical coordinate space, then
-// encodes the surface as PNG. The encoded PNG is the scaled pixel size — the
-// caller is responsible for placing it at the original logical extent so that
-// the consumer stretches the higher-density bitmap back over the same visible
-// area. `Drawer` must be callable as `drawer(tgfx::Canvas*)`; named functors
-// defined below supply the actual draw logic (the project forbids lambdas).
+// Logical extents remain fractional until their final pixel conversion.
 template <typename Drawer>
-static std::shared_ptr<tgfx::Data> RenderToPNG(tgfx::Context* context, int width, int height,
+static std::shared_ptr<tgfx::Data> RenderToPNG(tgfx::Context* context, double width, double height,
                                                float pixelScale, Drawer drawer) {
-  if (width <= 0 || height <= 0 || pixelScale <= 0.0f) {
+  if (context == nullptr || !std::isfinite(width) || !std::isfinite(height) ||
+      !std::isfinite(pixelScale) || width <= 0 || height <= 0 || pixelScale <= 0) {
     return nullptr;
   }
-  // Compute in double and cap the pixel dimensions: an extreme transform (e.g. a 1e7 scale) would
-  // otherwise overflow the int conversion or attempt a boundless allocation. The caller's vector
-  // fallback keeps the layer vector output.
-  double pixelWidthD = std::ceil(static_cast<double>(width) * pixelScale);
-  double pixelHeightD = std::ceil(static_cast<double>(height) * pixelScale);
-  constexpr double MAX_BAKE_PIXELS_PER_SIDE = 8192.0;
-  if (pixelWidthD > MAX_BAKE_PIXELS_PER_SIDE || pixelHeightD > MAX_BAKE_PIXELS_PER_SIDE) {
-    LOGE("RasterUtils: bake size %.0fx%.0f exceeds the %d px limit, keeping vector output.",
-         pixelWidthD, pixelHeightD, static_cast<int>(MAX_BAKE_PIXELS_PER_SIDE));
+  double pixelWidthD = std::ceil(width * pixelScale);
+  double pixelHeightD = std::ceil(height * pixelScale);
+  constexpr double MAX_BAKE_PIXELS_PER_SIDE = 8192;
+  if (!std::isfinite(pixelWidthD) || !std::isfinite(pixelHeightD) ||
+      pixelWidthD > MAX_BAKE_PIXELS_PER_SIDE || pixelHeightD > MAX_BAKE_PIXELS_PER_SIDE ||
+      pixelWidthD < 1 || pixelHeightD < 1) {
+    LOGE("RasterUtils: bake dimensions exceed the finite pixel limit.");
     return nullptr;
   }
   int pixelWidth = static_cast<int>(pixelWidthD);
   int pixelHeight = static_cast<int>(pixelHeightD);
-  if (pixelWidth <= 0 || pixelHeight <= 0) {
-    return nullptr;
-  }
+  ImageResourceLimits limits = {};
+  if (!CheckImageResourceBudget(pixelWidth, pixelHeight, limits, true)) return nullptr;
   auto surface = tgfx::Surface::Make(context, pixelWidth, pixelHeight);
   if (surface == nullptr) {
     return nullptr;
@@ -264,12 +257,12 @@ void GPUContext::unlock() {
 tgfx::Rect ComputeRasterizedLayerBoundsInSpace(const std::shared_ptr<tgfx::Layer>& targetLayer,
                                                const tgfx::Layer* coordinateSpace) {
   auto bounds = targetLayer->getBounds(coordinateSpace, true);
-  // A huge or non-finite extent (e.g. from an extreme matrix3D scale) would overflow the int
-  // conversions below; reject it before any of that, so the callers keep the vector output.
   constexpr float MAX_BAKE_LOGICAL_DIMENSION = 1.0e8f;
-  if (!std::isfinite(bounds.width()) || !std::isfinite(bounds.height()) ||
-      bounds.width() > MAX_BAKE_LOGICAL_DIMENSION || bounds.height() > MAX_BAKE_LOGICAL_DIMENSION) {
-    LOGE("RasterUtils: bake bounds %.0fx%.0f are not renderable, keeping vector output.",
+  if (!std::isfinite(bounds.left) || !std::isfinite(bounds.top) || !std::isfinite(bounds.right) ||
+      !std::isfinite(bounds.bottom) || !std::isfinite(bounds.width()) ||
+      !std::isfinite(bounds.height()) || bounds.width() > MAX_BAKE_LOGICAL_DIMENSION ||
+      bounds.height() > MAX_BAKE_LOGICAL_DIMENSION) {
+    LOGE("RasterUtils: bake bounds %.0fx%.0f are not renderable.",
          static_cast<double>(bounds.width()), static_cast<double>(bounds.height()));
     return tgfx::Rect::MakeEmpty();
   }
@@ -307,8 +300,8 @@ std::shared_ptr<tgfx::Data> RenderMaskedLayer(GPUContext* gpu,
   if (context == nullptr) {
     return nullptr;
   }
-  int width = static_cast<int>(ceilf(globalBounds.width()));
-  int height = static_cast<int>(ceilf(globalBounds.height()));
+  double width = globalBounds.width();
+  double height = globalBounds.height();
   auto result = RenderToPNG(context, width, height, pixelScale,
                             MaskedLayerDrawer{root, targetLayer, root.get(), globalBounds});
   gpu->unlock();
@@ -329,8 +322,8 @@ std::shared_ptr<tgfx::Data> RenderMaskedLayer(GPUContext* gpu,
   if (context == nullptr) {
     return nullptr;
   }
-  int width = static_cast<int>(ceilf(bounds.width()));
-  int height = static_cast<int>(ceilf(bounds.height()));
+  double width = bounds.width();
+  double height = bounds.height();
   auto result = RenderToPNG(context, width, height, pixelScale,
                             MaskedLayerDrawer{root, targetLayer, coordinateSpace, bounds});
   gpu->unlock();
@@ -348,8 +341,8 @@ std::shared_ptr<tgfx::Data> RenderLayerCompositeWithBackdrop(
   if (context == nullptr) {
     return nullptr;
   }
-  int width = static_cast<int>(ceilf(globalBounds.width()));
-  int height = static_cast<int>(ceilf(globalBounds.height()));
+  double width = globalBounds.width();
+  double height = globalBounds.height();
   // Hide every layer that is drawn after the target along its ancestor chain so the bake captures
   // only the target plus its true backdrop (pixels drawn before it). Without this guard the
   // surrounding writer would re-emit those siblings on top of the PNG, double-painting them.
@@ -357,6 +350,193 @@ std::shared_ptr<tgfx::Data> RenderLayerCompositeWithBackdrop(
   auto result =
       RenderToPNG(context, width, height, pixelScale, BackdropCompositeDrawer{root, globalBounds});
   gpu->unlock();
+  return result;
+}
+
+static bool FiniteRasterRect(const tgfx::Rect& rect) {
+  return std::isfinite(rect.left) && std::isfinite(rect.top) && std::isfinite(rect.right) &&
+         std::isfinite(rect.bottom) && std::isfinite(rect.width()) && std::isfinite(rect.height());
+}
+
+bool ComputeRasterRegionLayout(const tgfx::Rect& replacementRegion,
+                               const tgfx::Rect& samplingRegion, float pixelScale, size_t maxEdge,
+                               RasterRegionLayout* result) {
+  if (result == nullptr || !FiniteRasterRect(replacementRegion) ||
+      !FiniteRasterRect(samplingRegion) || replacementRegion.isEmpty() ||
+      samplingRegion.isEmpty() || !std::isfinite(pixelScale) || pixelScale <= 0 || maxEdge == 0 ||
+      samplingRegion.left > replacementRegion.left || samplingRegion.top > replacementRegion.top ||
+      samplingRegion.right < replacementRegion.right ||
+      samplingRegion.bottom < replacementRegion.bottom)
+    return false;
+  const auto outputWidth = std::ceil(static_cast<double>(replacementRegion.width()) * pixelScale);
+  const auto outputHeight = std::ceil(static_cast<double>(replacementRegion.height()) * pixelScale);
+  const auto left =
+      std::floor((static_cast<double>(samplingRegion.left) - replacementRegion.left) * pixelScale);
+  const auto top =
+      std::floor((static_cast<double>(samplingRegion.top) - replacementRegion.top) * pixelScale);
+  const auto right =
+      std::ceil((static_cast<double>(samplingRegion.right) - replacementRegion.left) * pixelScale);
+  const auto bottom =
+      std::ceil((static_cast<double>(samplingRegion.bottom) - replacementRegion.top) * pixelScale);
+  const auto sampleWidth = right - left, sampleHeight = bottom - top;
+  const auto limit =
+      static_cast<double>(std::min(maxEdge, static_cast<size_t>(std::numeric_limits<int>::max())));
+  if (!std::isfinite(sampleWidth) || !std::isfinite(sampleHeight) || !std::isfinite(outputWidth) ||
+      !std::isfinite(outputHeight) || sampleWidth < 1 || sampleHeight < 1 || outputWidth < 1 ||
+      outputHeight < 1 || sampleWidth > limit || sampleHeight > limit || outputWidth > limit ||
+      outputHeight > limit || left > 0 || top > 0 || -left + outputWidth > sampleWidth ||
+      -top + outputHeight > sampleHeight)
+    return false;
+  RasterRegionLayout layout = {};
+  layout.sampleWidth = static_cast<int>(sampleWidth);
+  layout.sampleHeight = static_cast<int>(sampleHeight);
+  layout.outputWidth = static_cast<int>(outputWidth);
+  layout.outputHeight = static_cast<int>(outputHeight);
+  layout.cropX = static_cast<int>(-left);
+  layout.cropY = static_cast<int>(-top);
+  layout.sampleLeft = replacementRegion.left + left / pixelScale;
+  layout.sampleTop = replacementRegion.top + top / pixelScale;
+  if (!std::isfinite(layout.sampleLeft) || !std::isfinite(layout.sampleTop) ||
+      std::fabs(layout.sampleLeft) > std::numeric_limits<float>::max() ||
+      std::fabs(layout.sampleTop) > std::numeric_limits<float>::max())
+    return false;
+  *result = layout;
+  return true;
+}
+
+static ResourceResult RasterRegionError(ResourceState state, const std::string& reason,
+                                        const std::shared_ptr<SVGExportBudget>& budget) {
+  ResourceResult result = {};
+  result.state = state;
+  result.reason = reason;
+  if (budget != nullptr && state == ResourceState::Failed) budget->reject(reason);
+  return result;
+}
+
+ResourceResult RenderOwnedLayerRegion(GPUContext* gpu, const std::shared_ptr<tgfx::Layer>& root,
+                                      const tgfx::Layer* coordinateSpace,
+                                      const tgfx::Rect& replacementRegion,
+                                      const tgfx::Rect& samplingRegion,
+                                      const tgfx::Rect& sourceViewport, float pixelScale,
+                                      const std::shared_ptr<SVGExportBudget>& budget) {
+  if (root == nullptr || gpu == nullptr || budget == nullptr || budget->failed()) {
+    return RasterRegionError(ResourceState::Failed,
+                             "Closed raster source or budget is unavailable.", budget);
+  }
+  if (!FiniteRasterRect(replacementRegion) || !FiniteRasterRect(samplingRegion) ||
+      !FiniteRasterRect(sourceViewport)) {
+    return RasterRegionError(ResourceState::Failed, "Closed raster coverage is non-finite.",
+                             budget);
+  }
+  if (replacementRegion.isEmpty()) {
+    return RasterRegionError(ResourceState::ValidEmpty, "Closed raster replacement is empty.",
+                             budget);
+  }
+  RasterRegionLayout layout = {};
+  if (!ComputeRasterRegionLayout(replacementRegion, samplingRegion, pixelScale,
+                                 budget->limits.maxRasterEdge, &layout)) {
+    return RasterRegionError(ResourceState::Failed,
+                             "Closed raster grid exceeds its finite dimension limit.", budget);
+  }
+  if (static_cast<size_t>(layout.sampleWidth) >
+          std::numeric_limits<size_t>::max() / static_cast<size_t>(layout.sampleHeight) ||
+      static_cast<size_t>(layout.outputWidth) >
+          std::numeric_limits<size_t>::max() / static_cast<size_t>(layout.outputHeight)) {
+    return RasterRegionError(ResourceState::Failed, "Closed raster pixel reservation overflows.",
+                             budget);
+  }
+  const auto samplePixels =
+      static_cast<size_t>(layout.sampleWidth) * static_cast<size_t>(layout.sampleHeight);
+  const auto outputPixels =
+      static_cast<size_t>(layout.outputWidth) * static_cast<size_t>(layout.outputHeight);
+  size_t pngBound = 0;
+  if (!GetImagePNGEncodingBound(layout.outputWidth, layout.outputHeight, &pngBound) ||
+      !budget->consume(SVGBudgetKind::RasterPixels, samplePixels) ||
+      !budget->consume(SVGBudgetKind::RasterPixels, outputPixels) ||
+      !budget->consume(SVGBudgetKind::EncodedBytes, pngBound)) {
+    return RasterRegionError(ResourceState::Failed,
+                             "Closed raster Surface or PNG reservation failed.", budget);
+  }
+  auto* context = gpu->lockContext();
+  if (context == nullptr) {
+    return RasterRegionError(ResourceState::Failed,
+                             "Closed raster source needs a locked GPU context.", budget);
+  }
+  auto surface = tgfx::Surface::Make(context, layout.sampleWidth, layout.sampleHeight);
+  if (surface == nullptr) {
+    gpu->unlock();
+    return RasterRegionError(ResourceState::Failed, "Closed raster Surface creation failed.",
+                             budget);
+  }
+  tgfx::DisplayList displayList = {};
+  displayList.setRenderMode(tgfx::RenderMode::Direct);
+  displayList.root()->addChild(root);
+  tgfx::Matrix coordinateInverse = tgfx::Matrix::I();
+  if (coordinateSpace != nullptr &&
+      !coordinateSpace->getRelativeMatrix(displayList.root()).invert(&coordinateInverse)) {
+    gpu->unlock();
+    return RasterRegionError(ResourceState::Failed,
+                             "Closed raster coordinate space is not invertible.", budget);
+  }
+  auto* canvas = surface->getCanvas();
+  canvas->scale(pixelScale, pixelScale);
+  canvas->translate(static_cast<float>(-layout.sampleLeft), static_cast<float>(-layout.sampleTop));
+  canvas->concat(coordinateInverse);
+  if (!canvas->getMatrix().isFinite()) {
+    gpu->unlock();
+    return RasterRegionError(ResourceState::Failed,
+                             "Closed raster coordinate transform is non-finite.", budget);
+  }
+  if (!sourceViewport.isEmpty()) {
+    auto matrix = root->getRelativeMatrix(displayList.root());
+    if (!matrix.isFinite()) {
+      gpu->unlock();
+      return RasterRegionError(ResourceState::Failed,
+                               "Closed raster viewport transform is non-finite.", budget);
+    }
+    tgfx::Path viewport = {};
+    viewport.addRect(sourceViewport);
+    viewport.transform(matrix);
+    canvas->clipPath(viewport);
+  }
+  displayList.root()->draw(canvas);
+  if (budget->failed()) {
+    gpu->unlock();
+    return RasterRegionError(ResourceState::Failed,
+                             "Closed raster source preparation exceeded its shared budget.",
+                             budget);
+  }
+  tgfx::Bitmap bitmap(layout.outputWidth, layout.outputHeight, false, false, surface->colorSpace());
+  if (bitmap.isEmpty()) {
+    gpu->unlock();
+    return RasterRegionError(ResourceState::Failed, "Closed raster readback allocation failed.",
+                             budget);
+  }
+  tgfx::Pixmap pixels(bitmap);
+  if (!surface->readPixels(pixels.info(), pixels.writablePixels(), layout.cropX, layout.cropY)) {
+    gpu->unlock();
+    return RasterRegionError(ResourceState::Failed, "Closed raster readback failed.", budget);
+  }
+  auto encoded = tgfx::ImageCodec::Encode(pixels, tgfx::EncodedFormat::PNG, 100);
+  if (encoded == nullptr || encoded->size() > pngBound) {
+    gpu->unlock();
+    return RasterRegionError(ResourceState::Failed, "Closed raster PNG encoding failed.", budget);
+  }
+  budget->release(SVGBudgetKind::EncodedBytes, pngBound - encoded->size());
+  auto image = tgfx::Image::MakeFrom(bitmap.makeBuffer());
+  gpu->unlock();
+  if (image == nullptr) {
+    return RasterRegionError(ResourceState::Failed,
+                             "Closed raster owned pixels could not be retained.", budget);
+  }
+  ResourceResult result = {};
+  result.state = ResourceState::Ready;
+  result.encodedData = std::move(encoded);
+  result.decodedImage = std::move(image);
+  result.width = layout.outputWidth;
+  result.height = layout.outputHeight;
+  result.colorSpace = bitmap.colorSpace();
+  result.mimeType = "image/png";
   return result;
 }
 

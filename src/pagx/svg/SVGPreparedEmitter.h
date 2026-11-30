@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <limits>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -41,6 +42,9 @@ class Node;
 class Repeater;
 class XMLBuilder;
 struct SVGFrameSnapshot;
+struct SVGInstanceLayerSnapshot;
+struct SVGPreparedCompiledRecord;
+struct TextGlyphParams;
 
 /** Identifies one actual output leaf without collapsing glyph runs or repeated geometry copies. */
 struct SVGPreparedLeaf {
@@ -69,8 +73,13 @@ struct SVGPreparedLeafKey {
   size_t paintOrdinal = 0;
   size_t glyphOrdinal = 0;
   tgfx::VectorPaintSnapshot::Role role = tgfx::VectorPaintSnapshot::Role::Base;
+  std::string renderIdentity = {};
 
   bool operator==(const SVGPreparedLeafKey& other) const {
+    if (!renderIdentity.empty() || !other.renderIdentity.empty()) {
+      return renderIdentity == other.renderIdentity && paintOrdinal == other.paintOrdinal &&
+             role == other.role;
+    }
     return sourceTag == other.sourceTag && painterTag == other.painterTag &&
            geometryOrdinal == other.geometryOrdinal && paintOrdinal == other.paintOrdinal &&
            glyphOrdinal == other.glyphOrdinal && role == other.role;
@@ -79,18 +88,24 @@ struct SVGPreparedLeafKey {
 
 struct SVGPreparedLeafKeyHash {
   size_t operator()(const SVGPreparedLeafKey& key) const noexcept {
-    auto hash = std::hash<const void*>{}(key.sourceTag);
-    hash ^= std::hash<const void*>{}(key.painterTag) << 1;
-    hash ^= std::hash<size_t>{}(key.geometryOrdinal) << 3;
+    size_t hash = 0;
+    if (key.renderIdentity.empty()) {
+      hash = std::hash<const void*>{}(key.sourceTag);
+      hash ^= std::hash<const void*>{}(key.painterTag) << 1;
+      hash ^= std::hash<size_t>{}(key.geometryOrdinal) << 3;
+      hash ^= std::hash<size_t>{}(key.glyphOrdinal) << 7;
+    } else {
+      hash = std::hash<std::string>{}(key.renderIdentity);
+    }
     hash ^= std::hash<size_t>{}(key.paintOrdinal) << 5;
-    hash ^= std::hash<size_t>{}(key.glyphOrdinal) << 7;
     hash ^= static_cast<size_t>(key.role) << 9;
     return hash;
   }
 };
 
-/** Advances a per-geometry glyph cursor so run-split draw ops keep a text-global ordinal. */
-using SVGPreparedGlyphCursors = std::unordered_map<size_t, size_t>;
+/** Tracks glyph ranges independently for each actual painter consuming a source geometry. */
+using SVGPreparedGlyphCursors =
+    std::unordered_map<SVGPreparedLeafKey, size_t, SVGPreparedLeafKeyHash>;
 
 /** SMIL timing shared by every sampled leaf track, taken from the source animation clock. */
 struct SVGLeafTiming {
@@ -143,7 +158,12 @@ class SVGPreparedEmitter {
 
   /** Emits matching paints in their original order; valid empty output succeeds without a leaf. */
   SVGPreparedEmitResult EmitDraw(XMLBuilder& out, const tgfx::VectorDrawOp& op,
-                                 float layerAlphaMultiplier, LayerPlacement placement);
+                                 float layerAlphaMultiplier, LayerPlacement placement,
+                                 size_t glyphOrdinal = std::numeric_limits<size_t>::max());
+
+  /** Emits an owned prototype with its proved geometry, paint, clock and stable source identity. */
+  SVGPreparedEmitResult emitCompiledDraw(XMLBuilder& out, const SVGPreparedCompiledRecord& record,
+                                         float layerAlphaMultiplier, LayerPlacement placement);
 
   /** Bool compatibility wrapper for existing callers; Failed is the only false value. */
   bool Emit(XMLBuilder& out, const tgfx::VectorDrawOp& op, float layerAlphaMultiplier,
@@ -154,6 +174,16 @@ class SVGPreparedEmitter {
   /** Selects the actual instance for font identity matching and structured diagnostics. */
   void setInstancePath(const std::string& path) {
     instancePath = path;
+  }
+
+  /** Selects the actual layer copy used to correlate output with an independent source witness. */
+  void setLayerPath(const std::string& path) {
+    layerPath = path;
+  }
+
+  /** Selects source contour coverage without applying effect colors or painter alpha. */
+  void setContourMode(bool value) {
+    contourMode = value;
   }
 
   /** Supplies finite visible paint coverage without changing fitting bounds or native path topology. */
@@ -183,6 +213,11 @@ class SVGPreparedEmitter {
 
   /** Returns the text-global first glyph ordinal of `op` and advances the geometry cursor. */
   static size_t TakeGlyphOrdinal(const tgfx::VectorDrawOp& op, SVGPreparedGlyphCursors* cursors);
+
+  /** Identifies a paint branch independently of the presence of its base or overlay sibling. */
+  static SVGPreparedLeafKey LeafKey(const tgfx::VectorDrawOp& op, size_t glyphIndex,
+                                    tgfx::VectorPaintSnapshot::Role role,
+                                    const SVGInstanceLayerSnapshot* layer);
 
   /** Attaches sampled per-glyph placement tracks to matching prepared glyph leaves. */
   void setLeafTransformTracks(
@@ -318,6 +353,8 @@ class SVGPreparedEmitter {
   bool emitAlignmentShape(XMLBuilder& out, const Geometry& geometry, const char* fill);
   const Element* authoredElement(const void* tag) const;
   const Text* authoredText(const void* tag) const;
+  bool effectiveText(const tgfx::VectorDrawOp& op, TextGlyphParams* state) const;
+  const SVGInstanceLayerSnapshot* currentLayer() const;
   /** True when the authored painter of this draw carries a paint channel track. */
   bool hasPainterAnimates(bool stroked) const;
   /** Writes the authored painter tracks that decorate the element just opened. */
@@ -367,6 +404,7 @@ class SVGPreparedEmitter {
                       size_t glyphIndex, const tgfx::Matrix& matrix);
   bool attachLeafAnimations(XMLBuilder& out, const SVGPreparedLeafKey& key,
                             const char* textContent = nullptr);
+  bool emitCompiledTracks(XMLBuilder& out, const std::string& targetId);
   bool emitTransformAnimates(XMLBuilder& out, const SVGPreparedLeafTransformTrack& track);
   void paintAttributes(XMLBuilder& out, const tgfx::LayerPaint& paint, const PaintValue& value,
                        bool stroke, float alpha);
@@ -398,6 +436,7 @@ class SVGPreparedEmitter {
   bool currentSourceIsRectangle = false;
   bool currentSourceIsEllipse = false;
   std::string instancePath = "root";
+  std::string layerPath = {};
   tgfx::Rect coverageBounds = tgfx::Rect::MakeEmpty();
   std::vector<SVGPreparedLeaf> leaves = {};
   std::vector<ImageEntry> images = {};
@@ -407,6 +446,9 @@ class SVGPreparedEmitter {
   bool failure = false;
   bool empty = true;
   bool nativeFallbackReported = false;
+  bool contourMode = false;
+  const SVGPreparedCompiledRecord* compiledRecord = nullptr;
+  std::unordered_map<std::string, std::string> compiledOutputIds = {};
   float resolutionScale = 1;
 };
 

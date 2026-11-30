@@ -68,7 +68,7 @@ class SVGAnimationPlan {
  public:
   using NodeBindings = std::unordered_map<const Node*, std::vector<SVGAnimationBinding>>;
 
-  /** Selects declared root animation drivers without changing nested Composition timelines. */
+  /** Selects source root drivers; binding may be null before actor creation and is only retained. */
   static bool SelectRootDrivers(PAGXDocument* document, RuntimeBinding* binding,
                                 const SVGAnimationOptions& options,
                                 std::vector<std::string>* warnings,

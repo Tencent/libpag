@@ -25,6 +25,7 @@
 #include "pagx/nodes/Font.h"
 #include "pagx/nodes/Group.h"
 #include "pagx/nodes/LinearGradient.h"
+#include "pagx/nodes/NoiseFilter.h"
 #include "pagx/nodes/Path.h"
 #include "pagx/nodes/Polystar.h"
 #include "pagx/nodes/Rectangle.h"
@@ -839,6 +840,152 @@ PAGX_TEST(PAGXSVGSessionTest, SessionBuildDoesNotPopulateAuthorTextOrFontCaches)
   EXPECT_EQ(frame->instances[0]->actors.authorFonts.size(), 1u);
   EXPECT_EQ(text->text, "abc");
   EXPECT_TRUE(document->liveScenes.empty());
+}
+
+PAGX_TEST(PAGXSVGSessionTest, StrictDuplicateChannelsKeepEveryOrderedWrite) {
+  auto document = pagx::PAGXDocument::Make(100, 100);
+  auto* layer = MakeSessionLayer(document.get(), "layer");
+  auto* first = MakeSessionAnimation(document.get(), "first", "layer", "x", 0, 100);
+  auto* second = MakeSessionAnimation(document.get(), "second", "layer", "x", 100, 200);
+  second->duration = 20;
+  second->frameRate = 10;
+  document->layers = {layer};
+  document->animations = {first, second};
+  document->applyLayout();
+  pagx::SVGExportOptions options;
+  options.animation.selection = pagx::SVGAnimationSelection::All;
+  options.animation.policy = pagx::SVGAnimationPolicy::Strict;
+  auto session = pagx::SVGExportSession::Make(document.get(), options);
+  ASSERT_NE(session, nullptr);
+  ASSERT_FALSE(session->animationPlan()->rejected());
+  const auto* writes = session->animationPlan()->BindingsFor("root", layer);
+  ASSERT_NE(writes, nullptr);
+  ASSERT_EQ(writes->size(), 2u);
+  EXPECT_EQ((*writes)[0].driverOrdinal, 0u);
+  EXPECT_EQ((*writes)[1].driverOrdinal, 1u);
+  const int64_t times[] = {0, 1, 499999, 500000, 999999, 1000000, 1000001, 2000000};
+  for (auto time : times) {
+    auto frame = session->PrepareFrame(time);
+    ASSERT_NE(frame, nullptr);
+    auto* expected =
+        static_cast<pagx::TypedChannel<float>*>(second->objects.front()->channels.front());
+    EXPECT_FLOAT_EQ(frame->LookupLayer("root", layer)->runtimeLayer->position().x,
+                    std::get<float>(expected->evaluateAt(time, second->frameRate)));
+  }
+}
+
+PAGX_TEST(PAGXSVGSessionTest, OrderedMixMatchesSharedActualApplyAndKeepsFrozenFrames) {
+  auto document = pagx::PAGXDocument::Make(100, 100);
+  auto* layer = MakeSessionLayer(document.get(), "layer");
+  auto* matrix = document->makeNode<pagx::TypedChannel<pagx::Matrix>>();
+  matrix->name = "matrix";
+  matrix->keyframes = {
+      {0,
+       pagx::Matrix::Translate(10, 20) * pagx::Matrix::Rotate(20) * pagx::Matrix::Scale(2, 3),
+       pagx::KeyframeInterpolationType::Linear,
+       {},
+       {}},
+      {10,
+       pagx::Matrix::Translate(30, 40) * pagx::Matrix::Rotate(60) * pagx::Matrix::Scale(4, 5),
+       pagx::KeyframeInterpolationType::Linear,
+       {},
+       {}}};
+  auto* first = document->makeNode<pagx::Animation>("matrix");
+  first->duration = 10;
+  first->frameRate = 10;
+  auto* object = document->makeNode<pagx::AnimationObject>();
+  object->target = "layer";
+  object->channels = {matrix};
+  first->objects = {object};
+  auto* translation = MakeSessionAnimation(document.get(), "translation", "layer", "x", 0, 100);
+  auto* anchor = MakeSessionAnimation(document.get(), "anchor", "layer", "anchor.x", 0, 10);
+  document->layers = {layer};
+  document->animations = {first, translation, anchor};
+  document->applyLayout();
+  pagx::SVGExportOptions options;
+  options.animation.selection = pagx::SVGAnimationSelection::All;
+  auto session = pagx::SVGExportSession::Make(document.get(), options);
+  ASSERT_NE(session, nullptr);
+  auto frozen = session->PrepareFrame(250000, 0.5f);
+  ASSERT_NE(frozen, nullptr);
+  auto frozenMatrix = frozen->LookupLayer("root", layer)->matrix3D;
+  const int64_t times[] = {0, 1, 250000, 499999, 500000, 999999, 1000000};
+  for (auto time : times) {
+    auto expectedActors = pagx::LayerBuilder::BuildForRuntime(document.get(), true);
+    for (auto* animation : {first, translation, anchor}) {
+      ASSERT_TRUE(pagx::ApplyAnimationToBinding(animation, &expectedActors.binding, document.get(),
+                                                time, 0, 0.5f));
+    }
+    auto expected = expectedActors.binding.get<tgfx::Layer>(layer);
+    ASSERT_NE(expected, nullptr);
+    auto frame = session->PrepareFrame(time, 0.5f);
+    ASSERT_NE(frame, nullptr);
+    const auto& actual = frame->LookupLayer("root", layer)->matrix3D;
+    for (int row = 0; row < 4; ++row) {
+      for (int column = 0; column < 4; ++column) {
+        EXPECT_FLOAT_EQ(actual.getRowColumn(row, column),
+                        expected->matrix3D().getRowColumn(row, column));
+        EXPECT_FLOAT_EQ(frozen->LookupLayer("root", layer)->matrix3D.getRowColumn(row, column),
+                        frozenMatrix.getRowColumn(row, column));
+      }
+    }
+    EXPECT_EQ(layer->x, 0);
+    EXPECT_EQ(layer->anchor.x, 0);
+  }
+}
+
+PAGX_TEST(PAGXSVGSessionTest, SourceDriverSelectionIgnoresOrdinaryLayerTimelines) {
+  auto document = pagx::PAGXDocument::Make(100, 100);
+  auto* layer = MakeSessionLayer(document.get(), "layer");
+  auto* first = MakeSessionAnimation(document.get(), "first", "layer", "x", 0, 100);
+  auto* second = MakeSessionAnimation(document.get(), "second", "layer", "y", 0, 100);
+  AddSessionTimeline(layer, "second", -5, false);
+  document->layers = {layer};
+  document->animations = {first, second};
+  pagx::SVGAnimationOptions options;
+  options.selection = pagx::SVGAnimationSelection::Named;
+  options.animationId = "second";
+  std::vector<pagx::SVGAnimationDriver> drivers;
+  ASSERT_TRUE(pagx::SVGAnimationPlan::SelectRootDrivers(document.get(), nullptr, options, nullptr,
+                                                        &drivers));
+  ASSERT_EQ(drivers.size(), 1u);
+  EXPECT_EQ(drivers.front().animation, second);
+  EXPECT_EQ(drivers.front().runtimeBinding, nullptr);
+  EXPECT_EQ(drivers.front().timeline, nullptr);
+  EXPECT_EQ(drivers.front().offsetUs, 0);
+  EXPECT_TRUE(drivers.front().playing);
+}
+
+PAGX_TEST(PAGXSVGSessionTest, NoiseNoOpRequiresWholeDomainAndActualMode) {
+  auto document = pagx::PAGXDocument::Make(100, 100);
+  auto* layer = MakeSessionLayer(document.get(), "layer");
+  auto* noise = document->makeNode<pagx::NoiseFilter>("noise");
+  noise->density = 0;
+  auto* animation = MakeSessionAnimation(document.get(), "noiseAnim", "noise", "size", 2, 4);
+  layer->filters = {noise};
+  document->layers = {layer};
+  document->animations = {animation};
+  document->applyLayout();
+  auto session = pagx::SVGExportSession::Make(document.get());
+  ASSERT_NE(session, nullptr);
+  EXPECT_TRUE(session->animationPlan()->empty());
+  ASSERT_NE(session->PrepareFrame(500000), nullptr);
+  session.reset();
+  noise->density = 1;
+  noise->opacity = 0;
+  noise->mode = pagx::NoiseMode::Mono;
+  auto active = pagx::SVGAnimationPlan::Build(document.get(), nullptr);
+  ASSERT_NE(active, nullptr);
+  EXPECT_TRUE(active->rejected());
+  auto* density = document->makeNode<pagx::TypedChannel<float>>();
+  density->name = "density";
+  density->keyframes = {{0, 0, pagx::KeyframeInterpolationType::Bezier, {0, -4}, {}},
+                        {10, 0, pagx::KeyframeInterpolationType::Linear, {}, {1, 4}}};
+  animation->objects.front()->channels.push_back(density);
+  auto inactive = pagx::SVGAnimationPlan::Build(document.get(), nullptr);
+  ASSERT_NE(inactive, nullptr);
+  EXPECT_FALSE(inactive->rejected());
+  EXPECT_TRUE(inactive->empty());
 }
 
 }  // namespace pag

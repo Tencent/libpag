@@ -9,10 +9,10 @@
       "witnessLabels": [
         "interval-mid"
       ],
-      "pixelPolicy": "metrics",
+      "pixelPolicy": "strict",
       "rootSelection": "default",
       "textMode": "fidelity",
-      "category": "text",
+      "category": "geometry",
       "expectedEmpty": false,
       "witnessSource": "source",
       "canvas": {
@@ -61,10 +61,10 @@
       "witnessLabels": [
         "interval-mid"
       ],
-      "pixelPolicy": "metrics",
+      "pixelPolicy": "strict",
       "rootSelection": "default",
       "textMode": "fidelity",
-      "category": "text",
+      "category": "geometry",
       "expectedEmpty": false,
       "witnessSource": "source",
       "canvas": {
@@ -113,10 +113,10 @@
       "witnessLabels": [
         "interval-mid"
       ],
-      "pixelPolicy": "metrics",
+      "pixelPolicy": "strict",
       "rootSelection": "default",
       "textMode": "fidelity",
-      "category": "text",
+      "category": "geometry",
       "expectedEmpty": false,
       "witnessSource": "source",
       "canvas": {
@@ -165,10 +165,10 @@
       "witnessLabels": [
         "interval-mid"
       ],
-      "pixelPolicy": "metrics",
+      "pixelPolicy": "strict",
       "rootSelection": "default",
       "textMode": "fidelity",
-      "category": "text",
+      "category": "geometry",
       "expectedEmpty": false,
       "witnessSource": "source",
       "canvas": {
@@ -217,10 +217,10 @@
       "witnessLabels": [
         "interval-mid"
       ],
-      "pixelPolicy": "metrics",
+      "pixelPolicy": "strict",
       "thresholds": {
-        "maxRgbDelta": 2,
-        "minSsim": 0.95
+        "maxRgbDelta": 1,
+        "minSsim": 0.99
       },
       "rootSelection": "default",
       "textMode": "fidelity",

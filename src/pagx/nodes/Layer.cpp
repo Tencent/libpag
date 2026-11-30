@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cmath>
 #include <vector>
+#include "pagx/TextLayout.h"
 #include "pagx/nodes/Composition.h"
 #include "pagx/nodes/LayoutNode.h"
 #include "pagx/types/Alignment.h"
@@ -314,6 +315,7 @@ void Layer::updateLayout(LayoutContext* context) {
   auto contentNodes = LayoutNode::CollectLayoutNodes(contents, false);
   LayoutNode::PerformConstraintLayout(contentNodes, layoutWidth(), layoutHeight(), padding,
                                       context);
+  TextLayout::ApplyModifierTextBoxes(contents, context);
 
   // Child Layers not in flex flow: use padding-inset bounds.
   std::vector<LayoutNode*> childNodes;

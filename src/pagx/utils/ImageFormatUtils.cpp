@@ -22,10 +22,14 @@
 #include <fstream>
 #include <limits>
 #include <new>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
 #include "pagx/nodes/Image.h"
 #include "pagx/utils/Base64.h"
 #include "pagx/utils/ImageMime.h"
 #include "renderer/LayerBuilder.h"
+#include "renderer/ToTGFX.h"
 #include "tgfx/core/Bitmap.h"
 #include "tgfx/core/Canvas.h"
 #include "tgfx/core/Data.h"
@@ -278,6 +282,83 @@ static bool IsCompleteImageStream(const std::shared_ptr<tgfx::Data>& data, const
   return true;
 }
 
+class OwnedPixelCodec : public tgfx::ImageCodec {
+ public:
+  OwnedPixelCodec(std::shared_ptr<tgfx::ImageCodec> pixels, std::shared_ptr<tgfx::Data> encoded,
+                  tgfx::Orientation orientation)
+      : ImageCodec(pixels->width(), pixels->height(), orientation, pixels->colorSpace()),
+        pixels(std::move(pixels)), encoded(std::move(encoded)) {
+  }
+
+ protected:
+  bool onReadPixels(tgfx::ColorType colorType, tgfx::AlphaType alphaType, size_t rowBytes,
+                    std::shared_ptr<tgfx::ColorSpace> colorSpace,
+                    void* destination) const override {
+    auto info = tgfx::ImageInfo::Make(width(), height(), colorType, alphaType, rowBytes,
+                                      std::move(colorSpace));
+    return pixels->readPixels(info, destination);
+  }
+
+  std::shared_ptr<tgfx::Data> getEncodedData() const override {
+    return encoded;
+  }
+
+ private:
+  std::shared_ptr<tgfx::ImageCodec> pixels = nullptr;
+  std::shared_ptr<tgfx::Data> encoded = nullptr;
+};
+
+static void ReleaseBitmapPixels(const void*, void* context) {
+  delete static_cast<std::shared_ptr<tgfx::Bitmap>*>(context);
+}
+
+static std::shared_ptr<tgfx::ImageCodec> MakeOwnedPixelCodec(
+    std::shared_ptr<tgfx::Bitmap> bitmap, const std::shared_ptr<tgfx::Data>& encoded,
+    tgfx::Orientation orientation) {
+  auto* pixels = bitmap->lockPixels();
+  if (pixels == nullptr) {
+    return nullptr;
+  }
+  auto* owner = new std::shared_ptr<tgfx::Bitmap>(bitmap);
+  auto data =
+      tgfx::Data::MakeAdopted(pixels, bitmap->info().byteSize(), ReleaseBitmapPixels, owner);
+  bitmap->unlockPixels();
+  if (data == nullptr) {
+    delete owner;
+    return nullptr;
+  }
+  auto codec = tgfx::ImageCodec::MakeFrom(bitmap->info(), data);
+  return codec != nullptr ? std::make_shared<OwnedPixelCodec>(codec, encoded, orientation)
+                          : nullptr;
+}
+
+static ResourceResult MakeReadyImageResource(std::shared_ptr<tgfx::Data> data,
+                                             std::shared_ptr<tgfx::Bitmap> bitmap,
+                                             tgfx::Orientation orientation,
+                                             const std::shared_ptr<AllocationReservation>& storage,
+                                             const char* mime) {
+  auto decoded = tgfx::Image::MakeFrom(*bitmap);
+  if (decoded != nullptr) {
+    decoded = decoded->makeOriented(orientation);
+  }
+  auto codec = MakeOwnedPixelCodec(bitmap, data, orientation);
+  if (decoded == nullptr || codec == nullptr) {
+    return ResourceError(ResourceState::Failed, "Decoded image ownership failed.");
+  }
+  ResourceResult result = {};
+  result.state = ResourceState::Ready;
+  result.encodedData = std::move(data);
+  result.mimeType = mime;
+  result.decodedImage = RetainAllocation(std::move(decoded), storage);
+  result.actualImage = result.decodedImage;
+  result.decodedCodec = std::move(codec);
+  result.width = result.decodedImage->width();
+  result.height = result.decodedImage->height();
+  result.colorSpace = result.decodedImage->colorSpace();
+  result.sourceIdentity = ImageSourceIdentity(result.encodedData);
+  return result;
+}
+
 static ResourceResult DecodeOwnedImage(std::shared_ptr<tgfx::Data> data,
                                        const ImageResourceLimits& limits) {
   if (data == nullptr) {
@@ -298,34 +379,40 @@ static ResourceResult DecodeOwnedImage(std::shared_ptr<tgfx::Data> data,
   if (codec == nullptr) {
     return ResourceError(ResourceState::Invalid, "Image codec rejected the encoded stream.");
   }
+  if (codec->width() <= 0 || codec->height() <= 0) {
+    return ResourceError(ResourceState::Invalid, "Image codec dimensions are invalid.");
+  }
   if (!CheckImageResourceBudget(codec->width(), codec->height(), limits, false)) {
     return ResourceError(ResourceState::Failed, "Image decoded pixel budget exceeded.");
   }
-  tgfx::Bitmap bitmap(codec->width(), codec->height(), false, false, codec->colorSpace());
-  if (bitmap.isEmpty()) {
+  auto budget = GetAllocationBudget();
+  size_t pixelCount = 0;
+  size_t bytes = 0;
+  AllocationReservation pixels(budget, AllocationKind::Pixels);
+  auto storage = std::make_shared<AllocationReservation>(budget, AllocationKind::WorkingBytes);
+  if (!CheckedAllocationSize(static_cast<size_t>(codec->width()),
+                             static_cast<size_t>(codec->height()), &pixelCount) ||
+      !CheckedAllocationSize(pixelCount, 4, &bytes) || !pixels.resize(pixelCount) ||
+      !storage->resize(bytes)) {
+    return ResourceError(ResourceState::Failed, "Image decoded storage budget exceeded.");
+  }
+  auto bitmap = std::make_shared<tgfx::Bitmap>(codec->width(), codec->height(), false, false,
+                                               codec->colorSpace());
+  if (bitmap->isEmpty()) {
     return ResourceError(ResourceState::Failed, "Image pixel allocation failed.");
   }
-  tgfx::Pixmap pixmap(bitmap);
-  if (!codec->readPixels(pixmap.info(), pixmap.writablePixels())) {
-    return ResourceError(ResourceState::Invalid, "Image pixel decoding failed.");
+  pixels.commit();
+  bitmap = RetainAllocation(std::move(bitmap), storage);
+  {
+    // The Pixmap keeps the pixel lock alive; release it before adopting the bitmap as an owned
+    // codec, which locks the same pixels again.
+    tgfx::Pixmap pixmap(*bitmap);
+    if (!codec->readPixels(pixmap.info(), pixmap.writablePixels())) {
+      return ResourceError(ResourceState::Invalid, "Image pixel decoding failed.");
+    }
   }
-  auto decoded = tgfx::Image::MakeFrom(bitmap);
-  if (decoded != nullptr) {
-    decoded = decoded->makeOriented(codec->orientation());
-  }
-  if (decoded == nullptr) {
-    return ResourceError(ResourceState::Failed, "Decoded image creation failed.");
-  }
-  ResourceResult result = {};
-  result.state = ResourceState::Ready;
-  result.encodedData = std::move(data);
-  result.mimeType = mime;
-  result.decodedImage = std::move(decoded);
-  result.width = result.decodedImage->width();
-  result.height = result.decodedImage->height();
-  result.colorSpace = result.decodedImage->colorSpace();
-  result.sourceIdentity = ImageSourceIdentity(result.encodedData);
-  return result;
+  return MakeReadyImageResource(std::move(data), std::move(bitmap), codec->orientation(), storage,
+                                mime);
 }
 
 static bool HasDataURIScheme(const std::string& source) {
@@ -369,9 +456,11 @@ static ResourceResult ReadDataURIResource(const std::string& source,
   }
   auto data = DecodeBase64DataURI(source);
   if (data == nullptr) {
-    return ResourceError(ResourceState::Invalid, "Image data URI decoding failed.");
+    return ResourceError(
+        GetAllocationBudget()->failed() ? ResourceState::Failed : ResourceState::Invalid,
+        "Image data URI decoding failed.");
   }
-  return DecodeOwnedImage(tgfx::Data::MakeWithCopy(data->bytes(), data->size()), limits);
+  return DecodeOwnedImage(ToTGFXData(data), limits);
 }
 
 static ResourceResult ReadFileResource(const std::string& source,
@@ -396,20 +485,32 @@ static ResourceResult ReadFileResource(const std::string& source,
     return ResourceError(ResourceState::Failed, "Image file byte budget exceeded.");
   }
   auto size = static_cast<size_t>(length);
+  auto budget = GetAllocationBudget();
+  AllocationReservation encoded(budget, AllocationKind::EncodedBytes);
+  auto storage = std::make_shared<AllocationReservation>(budget, AllocationKind::WorkingBytes);
+  if (!encoded.resize(size) || !storage->resize(size)) {
+    return ResourceError(ResourceState::Failed, "Image file storage budget exceeded.");
+  }
   std::unique_ptr<uint8_t[]> bytes(new (std::nothrow) uint8_t[size]);
   if (bytes == nullptr) {
     return ResourceError(ResourceState::Failed, "Image file byte allocation failed.");
   }
+  encoded.commit();
   stream.seekg(0);
   if (!stream.read(reinterpret_cast<char*>(bytes.get()), static_cast<std::streamsize>(size))) {
     return ResourceError(ResourceState::Failed, "Image file reading failed.");
   }
-  auto data = tgfx::Data::MakeAdopted(bytes.release(), size);
+  auto data = RetainAllocation(tgfx::Data::MakeAdopted(bytes.release(), size), std::move(storage));
   return DecodeOwnedImage(std::move(data), limits);
 }
 
-ResourceResult ResolveImageResource(const Image* image, ImageConsumer consumer,
-                                    const ImageResourceLimits& limits, tgfx::Context* context) {
+static ResourceResult SnapshotImageResourceUncached(const std::shared_ptr<tgfx::Image>& image,
+                                                    const ImageResourceLimits& limits,
+                                                    tgfx::Context* context);
+
+static ResourceResult ResolveImageResourceUncached(const Image* image, ImageConsumer consumer,
+                                                   const ImageResourceLimits& limits,
+                                                   tgfx::Context* context) {
   if (image == nullptr) {
     return ResourceError(ResourceState::ValidEmpty, "Image reference is empty.");
   }
@@ -420,15 +521,14 @@ ResourceResult ResolveImageResource(const Image* image, ImageConsumer consumer,
       if (decoded == nullptr) {
         return ResourceError(ResourceState::Failed, "Runtime image has no decoded pixels.");
       }
-      return SnapshotImageResource(decoded, limits, context);
+      return SnapshotImageResourceUncached(decoded, limits, context);
     }
   }
   if (image->data != nullptr) {
     if (image->data->size() > limits.maxEncodedBytes) {
       return ResourceError(ResourceState::Failed, "Image encoded byte budget exceeded.");
     }
-    return DecodeOwnedImage(tgfx::Data::MakeWithCopy(image->data->bytes(), image->data->size()),
-                            limits);
+    return DecodeOwnedImage(ToTGFXData(image->data), limits);
   }
   if (image->filePath.empty()) {
     return ResourceError(ResourceState::Missing, "Image has no supplied source.");
@@ -439,34 +539,64 @@ ResourceResult ResolveImageResource(const Image* image, ImageConsumer consumer,
   return ReadFileResource(image->filePath, limits);
 }
 
-ResourceResult SnapshotSurfaceResource(const std::shared_ptr<tgfx::Surface>& surface,
-                                       const ImageResourceLimits& limits) {
+static ResourceResult SnapshotSurfaceResourceUncached(const std::shared_ptr<tgfx::Surface>& surface,
+                                                      const ImageResourceLimits& limits) {
   if (surface == nullptr) {
     return ResourceError(ResourceState::Failed, "Image readback surface is unavailable.");
   }
   if (!CheckImageResourceBudget(surface->width(), surface->height(), limits, true)) {
     return ResourceError(ResourceState::Failed, "Image snapshot allocation budget exceeded.");
   }
-  tgfx::Bitmap bitmap(surface->width(), surface->height(), false, false, surface->colorSpace());
-  if (bitmap.isEmpty()) {
+  auto budget = GetAllocationBudget();
+  size_t pixelCount = 0;
+  size_t bytes = 0;
+  size_t encodedBound = 0;
+  AllocationReservation pixels(budget, AllocationKind::Pixels);
+  AllocationReservation encoded(budget, AllocationKind::EncodedBytes);
+  auto storage = std::make_shared<AllocationReservation>(budget, AllocationKind::WorkingBytes);
+  auto outputStorage =
+      std::make_shared<AllocationReservation>(budget, AllocationKind::WorkingBytes);
+  if (!CheckedAllocationSize(static_cast<size_t>(surface->width()),
+                             static_cast<size_t>(surface->height()), &pixelCount) ||
+      !CheckedAllocationSize(pixelCount, 4, &bytes) ||
+      !GetImagePNGEncodingBound(surface->width(), surface->height(), &encodedBound) ||
+      !pixels.resize(pixelCount) || !encoded.resize(encodedBound) || !storage->resize(bytes) ||
+      !outputStorage->resize(encodedBound)) {
+    return ResourceError(ResourceState::Failed, "Image snapshot storage budget exceeded.");
+  }
+  auto bitmap = std::make_shared<tgfx::Bitmap>(surface->width(), surface->height(), false, false,
+                                               surface->colorSpace());
+  if (bitmap->isEmpty()) {
     return ResourceError(ResourceState::Failed, "Image snapshot pixel allocation failed.");
   }
-  tgfx::Pixmap pixmap(bitmap);
-  if (!surface->readPixels(pixmap.info(), pixmap.writablePixels())) {
-    return ResourceError(ResourceState::Failed, "Image GPU pixel readback failed.");
+  pixels.commit();
+  bitmap = RetainAllocation(std::move(bitmap), storage);
+  std::shared_ptr<tgfx::Data> data = {};
+  {
+    // The Pixmap holds the pixel lock until the last copy is destroyed, so it must not outlive this
+    // scope: MakeReadyImageResource adopts the same bitmap and locks its pixels again.
+    tgfx::Pixmap pixmap(*bitmap);
+    if (!surface->readPixels(pixmap.info(), pixmap.writablePixels())) {
+      return ResourceError(ResourceState::Failed, "Image GPU pixel readback failed.");
+    }
+    data = tgfx::ImageCodec::Encode(pixmap, tgfx::EncodedFormat::PNG, 100);
   }
-  auto data = tgfx::ImageCodec::Encode(pixmap, tgfx::EncodedFormat::PNG, 100);
-  if (data == nullptr) {
+  if (data == nullptr || data->size() > encodedBound ||
+      !IsCompletePNG(data->bytes(), data->size())) {
     return ResourceError(ResourceState::Failed, "Image snapshot PNG encoding failed.");
   }
-  if (data->size() > limits.maxEncodedBytes) {
+  if (!encoded.resize(data->size()) || !outputStorage->resize(data->size())) {
     return ResourceError(ResourceState::Failed, "Image snapshot PNG byte budget exceeded.");
   }
-  return DecodeOwnedImage(std::move(data), limits);
+  encoded.commit();
+  data = RetainAllocation(std::move(data), std::move(outputStorage));
+  return MakeReadyImageResource(std::move(data), std::move(bitmap), tgfx::Orientation::TopLeft,
+                                storage, "image/png");
 }
 
-ResourceResult SnapshotImageResource(const std::shared_ptr<tgfx::Image>& image,
-                                     const ImageResourceLimits& limits, tgfx::Context* context) {
+static ResourceResult SnapshotImageResourceUncached(const std::shared_ptr<tgfx::Image>& image,
+                                                    const ImageResourceLimits& limits,
+                                                    tgfx::Context* context) {
   if (image == nullptr) {
     return ResourceError(ResourceState::ValidEmpty, "Runtime image is empty.");
   }
@@ -476,17 +606,362 @@ ResourceResult SnapshotImageResource(const std::shared_ptr<tgfx::Image>& image,
   if (context == nullptr) {
     return ResourceError(ResourceState::Failed, "Runtime image snapshot needs a locked context.");
   }
+  auto budget = GetAllocationBudget();
+  size_t pixelCount = 0;
+  AllocationReservation upload(budget, AllocationKind::Pixels);
+  AllocationReservation pixels(budget, AllocationKind::Pixels);
+  if (!CheckedAllocationSize(static_cast<size_t>(image->width()),
+                             static_cast<size_t>(image->height()), &pixelCount) ||
+      (!image->isTextureBacked() && !upload.resize(pixelCount)) || !pixels.resize(pixelCount)) {
+    return ResourceError(ResourceState::Failed, "Runtime image surface budget exceeded.");
+  }
   auto textureImage = image->makeTextureImage(context);
   if (textureImage == nullptr) {
     return ResourceError(ResourceState::Failed, "Runtime image context is incompatible.");
+  }
+  if (!image->isTextureBacked() && textureImage != image) {
+    upload.commit();
   }
   auto surface = tgfx::Surface::Make(context, image->width(), image->height(), false, 1, false, 0,
                                      image->colorSpace());
   if (surface == nullptr) {
     return ResourceError(ResourceState::Failed, "Runtime image snapshot surface creation failed.");
   }
+  pixels.commit();
   surface->getCanvas()->drawImage(textureImage, tgfx::SamplingOptions(tgfx::FilterMode::Nearest));
-  return SnapshotSurfaceResource(surface, limits);
+  auto result = SnapshotSurfaceResourceUncached(surface, limits);
+  if (result.state == ResourceState::Ready) {
+    result.actualImage = image;
+  }
+  return result;
+}
+
+struct ImageCacheKey {
+  ResourceSourceKind kind = ResourceSourceKind::Empty;
+  ImageConsumer consumer = ImageConsumer::ImagePattern;
+  const void* identity = nullptr;
+  const void* context = nullptr;
+  const PAGXDocument* owner = nullptr;
+  uint64_t generation = 0;
+  std::string_view locator = {};
+
+  bool operator==(const ImageCacheKey& other) const {
+    return kind == other.kind && consumer == other.consumer && identity == other.identity &&
+           context == other.context && owner == other.owner && generation == other.generation &&
+           locator == other.locator;
+  }
+};
+
+struct ImageCacheKeyHash {
+  size_t operator()(const ImageCacheKey& key) const {
+    auto hash = std::hash<const void*>{}(key.identity);
+    hash ^= std::hash<const void*>{}(key.context) << 1;
+    hash ^= std::hash<const void*>{}(key.owner) << 2;
+    hash ^= std::hash<std::string_view>{}(key.locator) << 3;
+    hash ^= std::hash<uint64_t>{}(key.generation) << 4;
+    hash ^= static_cast<size_t>(key.kind) << 5;
+    hash ^= static_cast<size_t>(key.consumer) << 6;
+    return hash;
+  }
+};
+
+struct CachedImageResource {
+  std::shared_ptr<const ResourceResult> result = nullptr;
+  std::shared_ptr<const void> source = nullptr;
+  std::shared_ptr<const std::string> locator = nullptr;
+  std::shared_ptr<AllocationReservation> storage = nullptr;
+};
+
+struct CachedImageURI {
+  std::shared_ptr<const ResourceResult> resource = nullptr;
+  std::shared_ptr<const std::string> value = nullptr;
+};
+
+struct ImageResourceCache::Impl {
+  explicit Impl(std::shared_ptr<AllocationBudget> budget) : budget(std::move(budget)) {
+    if (this->budget == nullptr) {
+      this->budget = GetAllocationBudget();
+    }
+  }
+
+  std::shared_ptr<const ResourceResult> record(std::shared_ptr<const ResourceResult> result) {
+    if (firstFailure == nullptr && result->state != ResourceState::Ready &&
+        result->state != ResourceState::ValidEmpty) {
+      firstFailure = result;
+    }
+    return result;
+  }
+
+  std::shared_ptr<AllocationReservation> reserveEntry(const ImageCacheKey& key) {
+    constexpr size_t ENTRY_BYTES = sizeof(ImageCacheKey) + sizeof(CachedImageResource) + 256;
+    if (key.locator.size() > std::numeric_limits<size_t>::max() - ENTRY_BYTES - 1 ||
+        !CheckAllocationCount(budget, AllocationKind::GeneratedElements, 1)) {
+      budget->reject("image resource cache allocation size overflow");
+      return nullptr;
+    }
+    auto storage = std::make_shared<AllocationReservation>(budget, AllocationKind::WorkingBytes);
+    return storage->resize(ENTRY_BYTES + key.locator.size() + 1) ? storage : nullptr;
+  }
+
+  std::shared_ptr<const ResourceResult> store(ImageCacheKey key, std::shared_ptr<const void> source,
+                                              ResourceResult result,
+                                              std::shared_ptr<AllocationReservation> storage) {
+    AllocationReservation element(budget, AllocationKind::GeneratedElements);
+    if (!element.resize(1)) {
+      return std::make_shared<ResourceResult>(
+          ResourceError(ResourceState::Failed, "Image cache entry budget exceeded."));
+    }
+    result.sourceKind = key.kind;
+    result.actualSourceIdentity = key.identity;
+    result.ownerDocument = key.owner;
+    result.generation = key.generation;
+    CachedImageResource entry = {};
+    entry.result = std::make_shared<ResourceResult>(std::move(result));
+    entry.source = std::move(source);
+    if (!key.locator.empty()) {
+      entry.locator = std::make_shared<const std::string>(key.locator);
+      key.locator = *entry.locator;
+    }
+    entry.storage = std::move(storage);
+    auto inserted = resources.emplace(std::move(key), std::move(entry));
+    element.commit();
+    return record(inserted.first->second.result);
+  }
+
+  std::shared_ptr<AllocationBudget> budget = nullptr;
+  std::unordered_map<ImageCacheKey, CachedImageResource, ImageCacheKeyHash> resources = {};
+  std::unordered_map<const ResourceResult*, CachedImageURI> uris = {};
+  std::shared_ptr<const ResourceResult> firstFailure = nullptr;
+};
+
+static std::shared_ptr<const ResourceResult> ResourceLimitResult(
+    const std::shared_ptr<const ResourceResult>& resource, const ImageResourceLimits& limits) {
+  if (resource->state == ResourceState::Ready &&
+      (resource->encodedData == nullptr || resource->encodedData->size() > limits.maxEncodedBytes ||
+       !CheckImageResourceBudget(resource->width, resource->height, limits, false))) {
+    auto result = std::make_shared<ResourceResult>(*resource);
+    result->state = ResourceState::Failed;
+    result->reason = "Cached image exceeds the consumer allocation limits.";
+    return result;
+  }
+  return resource;
+}
+
+ImageResourceCache::ImageResourceCache(std::shared_ptr<AllocationBudget> budget)
+    : impl(std::make_unique<Impl>(std::move(budget))) {
+}
+
+ImageResourceCache::~ImageResourceCache() = default;
+
+const std::shared_ptr<AllocationBudget>& ImageResourceCache::allocationBudget() const {
+  return impl->budget;
+}
+
+std::shared_ptr<const ResourceResult> ImageResourceCache::firstFailure() const {
+  return impl->firstFailure;
+}
+
+std::shared_ptr<const ResourceResult> ImageResourceCache::resolve(
+    const Image* image, ImageConsumer consumer, const ImageResourceLimits& limits,
+    tgfx::Context* context, const PAGXDocument* ownerDocument, uint64_t generation) {
+  ScopedAllocationBudget allocationScope(impl->budget);
+  ImageCacheKey key = {};
+  key.consumer = consumer;
+  key.owner = ownerDocument;
+  key.generation = generation;
+  std::shared_ptr<const void> source = nullptr;
+  auto runtime = consumer == ImageConsumer::ImagePattern && image != nullptr
+                     ? LayerBuilder::GetNodeRuntimeImage(image)
+                     : nullptr;
+  if (runtime != nullptr) {
+    key.kind = ResourceSourceKind::RuntimeImage;
+    auto actual = LayerBuilder::GetTGFXImage(runtime);
+    key.identity = actual != nullptr ? static_cast<const void*>(actual.get()) : runtime.get();
+    key.context = context;
+    source = actual != nullptr ? std::shared_ptr<const void>(actual) : runtime;
+    if (actual == nullptr || context == nullptr ||
+        !CheckImageResourceBudget(actual->width(), actual->height(), limits, true) ||
+        (actual->isTextureBacked() && actual->makeTextureImage(context) == nullptr)) {
+      auto found = impl->resources.find(key);
+      if (found != impl->resources.end() && found->second.result->state == ResourceState::Failed) {
+        return found->second.result;
+      }
+      auto failure = ResourceError(ResourceState::Failed, "Runtime image context is incompatible.");
+      failure.sourceImage = image;
+      if (found != impl->resources.end()) {
+        return impl->record(std::make_shared<ResourceResult>(std::move(failure)));
+      }
+      auto storage = impl->reserveEntry(key);
+      if (storage == nullptr) {
+        return std::make_shared<ResourceResult>(
+            ResourceError(ResourceState::Failed, "Image cache storage budget exceeded."));
+      }
+      return impl->store(std::move(key), std::move(source), std::move(failure), std::move(storage));
+    }
+  } else if (image != nullptr && image->data != nullptr) {
+    key.kind = ResourceSourceKind::AuthoredData;
+    key.identity = image->data.get();
+    key.generation = 0;
+    source = image->data;
+  } else if (image != nullptr && !image->filePath.empty()) {
+    key.kind =
+        HasDataURIScheme(image->filePath) ? ResourceSourceKind::DataURI : ResourceSourceKind::File;
+    key.locator = image->filePath;
+    if (key.kind == ResourceSourceKind::DataURI) {
+      key.generation = 0;
+    }
+  } else {
+    key.identity = image;
+  }
+  auto found = impl->resources.find(key);
+  if (found != impl->resources.end()) {
+    return impl->record(ResourceLimitResult(found->second.result, limits));
+  }
+  auto storage = impl->reserveEntry(key);
+  if (storage == nullptr) {
+    return std::make_shared<ResourceResult>(
+        ResourceError(ResourceState::Failed, "Image cache storage budget exceeded."));
+  }
+  auto result = ResolveImageResourceUncached(image, consumer, limits, context);
+  result.sourceImage = image;
+  return impl->store(std::move(key), std::move(source), std::move(result), std::move(storage));
+}
+
+std::shared_ptr<const ResourceResult> ImageResourceCache::snapshot(
+    const std::shared_ptr<tgfx::Image>& image, const ImageResourceLimits& limits,
+    tgfx::Context* context, uint64_t generation) {
+  ScopedAllocationBudget allocationScope(impl->budget);
+  ImageCacheKey key = {};
+  key.kind = ResourceSourceKind::SnapshotImage;
+  key.identity = image.get();
+  key.context = context;
+  key.generation = generation;
+  if (image != nullptr &&
+      (context == nullptr ||
+       !CheckImageResourceBudget(image->width(), image->height(), limits, true) ||
+       (image->isTextureBacked() && image->makeTextureImage(context) == nullptr))) {
+    auto found = impl->resources.find(key);
+    if (found != impl->resources.end() && found->second.result->state == ResourceState::Failed) {
+      return found->second.result;
+    }
+    auto failure = ResourceError(ResourceState::Failed, "Image snapshot context is incompatible.");
+    if (found != impl->resources.end()) {
+      return impl->record(std::make_shared<ResourceResult>(std::move(failure)));
+    }
+    auto storage = impl->reserveEntry(key);
+    if (storage == nullptr) {
+      return impl->record(std::make_shared<ResourceResult>(std::move(failure)));
+    }
+    return impl->store(std::move(key), image, std::move(failure), std::move(storage));
+  }
+  auto found = impl->resources.find(key);
+  if (found != impl->resources.end()) {
+    return impl->record(ResourceLimitResult(found->second.result, limits));
+  }
+  auto storage = impl->reserveEntry(key);
+  if (storage == nullptr) {
+    return std::make_shared<ResourceResult>(
+        ResourceError(ResourceState::Failed, "Image cache storage budget exceeded."));
+  }
+  auto result = SnapshotImageResourceUncached(image, limits, context);
+  return impl->store(std::move(key), image, std::move(result), std::move(storage));
+}
+
+std::shared_ptr<const ResourceResult> ImageResourceCache::snapshotSurface(
+    const std::shared_ptr<tgfx::Surface>& surface, const ImageResourceLimits& limits,
+    uint64_t generation) {
+  ScopedAllocationBudget allocationScope(impl->budget);
+  ImageCacheKey key = {};
+  key.kind = ResourceSourceKind::SnapshotSurface;
+  key.identity = surface.get();
+  key.generation = generation;
+  auto found = impl->resources.find(key);
+  if (found != impl->resources.end()) {
+    return impl->record(ResourceLimitResult(found->second.result, limits));
+  }
+  auto storage = impl->reserveEntry(key);
+  if (storage == nullptr) {
+    return std::make_shared<ResourceResult>(
+        ResourceError(ResourceState::Failed, "Image cache storage budget exceeded."));
+  }
+  auto result = SnapshotSurfaceResourceUncached(surface, limits);
+  return impl->store(std::move(key), surface, std::move(result), std::move(storage));
+}
+
+std::shared_ptr<const std::string> ImageResourceCache::dataURI(
+    const std::shared_ptr<const ResourceResult>& resource) {
+  ScopedAllocationBudget allocationScope(impl->budget);
+  if (resource == nullptr || resource->state != ResourceState::Ready ||
+      resource->encodedData == nullptr || resource->mimeType.empty()) {
+    return nullptr;
+  }
+  auto found = impl->uris.find(resource.get());
+  if (found != impl->uris.end()) {
+    return found->second.value;
+  }
+  size_t groups = resource->encodedData->size() / 3 + (resource->encodedData->size() % 3 != 0);
+  size_t encodedLength = 0;
+  if (!CheckedAllocationSize(groups, 4, &encodedLength) ||
+      resource->mimeType.size() > std::numeric_limits<size_t>::max() - 14 ||
+      encodedLength > std::numeric_limits<size_t>::max() - resource->mimeType.size() - 14) {
+    impl->budget->reject("image data URI allocation size overflow");
+    return nullptr;
+  }
+  size_t prefixLength = resource->mimeType.size() + 13;
+  auto storage =
+      std::make_shared<AllocationReservation>(impl->budget, AllocationKind::WorkingBytes);
+  AllocationReservation prefix(impl->budget, AllocationKind::OutputBytes);
+  AllocationReservation entry(impl->budget, AllocationKind::GeneratedElements);
+  if (!storage->resize(encodedLength + prefixLength + 1) || !prefix.resize(prefixLength) ||
+      !entry.resize(1)) {
+    return nullptr;
+  }
+  auto encoded = Base64Encode(resource->encodedData->bytes(), resource->encodedData->size());
+  if (impl->budget->failed()) {
+    return nullptr;
+  }
+  AllocationReservation growingStorage(impl->budget, AllocationKind::WorkingBytes);
+  if (encoded.capacity() == std::numeric_limits<size_t>::max() ||
+      !growingStorage.resize(encoded.capacity() + 1)) {
+    return nullptr;
+  }
+  encoded.reserve(encodedLength + prefixLength);
+  encoded.insert(0, "data:" + resource->mimeType + ";base64,");
+  auto value = std::make_shared<const std::string>(std::move(encoded));
+  value = RetainAllocation(std::move(value), std::move(storage));
+  CachedImageURI cached = {};
+  cached.resource = resource;
+  cached.value = value;
+  impl->uris.emplace(resource.get(), std::move(cached));
+  prefix.commit();
+  entry.commit();
+  return value;
+}
+
+ResourceResult ResolveImageResource(const Image* image, ImageConsumer consumer,
+                                    const ImageResourceLimits& limits, tgfx::Context* context) {
+  auto cache = ScopedImageResourceCache::Current();
+  if (cache != nullptr) {
+    return *cache->resolve(image, consumer, limits, context);
+  }
+  ScopedAllocationBudget allocationScope(GetAllocationBudget());
+  return ResolveImageResourceUncached(image, consumer, limits, context);
+}
+
+ResourceResult SnapshotImageResource(const std::shared_ptr<tgfx::Image>& image,
+                                     const ImageResourceLimits& limits, tgfx::Context* context) {
+  auto cache = ScopedImageResourceCache::Current();
+  if (cache != nullptr) {
+    return *cache->snapshot(image, limits, context);
+  }
+  ScopedAllocationBudget allocationScope(GetAllocationBudget());
+  return SnapshotImageResourceUncached(image, limits, context);
+}
+
+ResourceResult SnapshotSurfaceResource(const std::shared_ptr<tgfx::Surface>& surface,
+                                       const ImageResourceLimits& limits) {
+  ScopedAllocationBudget allocationScope(GetAllocationBudget());
+  return SnapshotSurfaceResourceUncached(surface, limits);
 }
 
 // Reads a big-endian 16-bit unsigned integer at `data`.
