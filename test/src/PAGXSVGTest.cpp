@@ -1220,9 +1220,14 @@ PAGX_TEST(PAGXSVGTest, SVGExport_GroupSkew) {
   ASSERT_NE(matrixPos, std::string::npos);
   auto matrixEnd = svg.find(")", matrixPos);
   auto matrixStr = svg.substr(matrixPos + 7, matrixEnd - matrixPos - 7);
-  // Parse matrix(a,b,c,d,e,f) — c is the third value.
+  // Parse matrix(a b c d e f) — c is the third value. SVG accepts both separators.
+  for (auto& character : matrixStr) {
+    if (character == ',') {
+      character = ' ';
+    }
+  }
   float a = 0, b = 0, c = 0, d = 0;
-  sscanf(matrixStr.c_str(), "%f,%f,%f,%f", &a, &b, &c, &d);
+  sscanf(matrixStr.c_str(), "%f %f %f %f", &a, &b, &c, &d);
   // skewX component (c) is the negation of tan(skew) under PAGX's convention.
   EXPECT_NEAR(c, -std::tan(30 * static_cast<float>(M_PI) / 180), 0.001f);
   SaveFile(svg, "PAGXSVGTest/svg_export_group_skew.svg");
@@ -3936,7 +3941,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_EmbedFontsAsWoff2_PerGlyphScaleFallback) {
  * userSpaceOnUse gradient transform. The @font-face is still emitted, but the GlyphRun renders
  * as <path>.
  */
-PAGX_TEST(PAGXSVGTest, SVGExport_EmbedFontsAsWoff2_GradientFillFallback) {
+PAGX_TEST(PAGXSVGTest, SVGExport_EmbedFontsAsWoff2_GradientFillStaysText) {
   auto doc = MakeVectorGlyphRunDocSVG();
   // Replace the Group's solid Fill with a linear gradient Fill.
   for (auto& nodePtr : doc->nodes) {
@@ -3969,10 +3974,12 @@ PAGX_TEST(PAGXSVGTest, SVGExport_EmbedFontsAsWoff2_GradientFillFallback) {
   auto svg = pagx::SVGExporter::ToSVG(*doc);
   EXPECT_NE(svg.find("@font-face"), std::string::npos);
   EXPECT_NE(svg.find("<linearGradient"), std::string::npos);
-  EXPECT_NE(svg.find("<path"), std::string::npos);
-  // Same as PerGlyphScaleFallback: assert <text> is absent so a regression that lets a gradient-
-  // filled GlyphRun escape as <text> (and silently lose the glyph-clipped gradient) is caught.
-  EXPECT_EQ(svg.find("<text"), std::string::npos);
+  // A gradient paint server on <text> is clipped to the glyphs, so the run stays native instead of
+  // falling back to one path per glyph.
+  EXPECT_NE(svg.find("<text"), std::string::npos);
+  EXPECT_NE(svg.find("fill=\"url(#grad"), std::string::npos);
+  // The glyph-clipped gradient travels on the <text> fill itself.
+  EXPECT_NE(svg.find("<text"), std::string::npos);
   SaveFile(svg, "PAGXSVGTest/svg_export_embed_fonts_woff2_gradient_fallback.svg");
 }
 
@@ -6984,7 +6991,13 @@ PAGX_TEST(PAGXSVGTest, SVGExport_LayerMatrixSuppressesPositionChannels) {
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
   EXPECT_NE(svg.find("type=\"scale\""), std::string::npos);
-  EXPECT_EQ(svg.find("type=\"translate\""), std::string::npos);
+  // The transform chain keeps a constant translate part, but the animated x channel is suppressed
+  // by the matrix pose, so that part never leaves zero.
+  auto translatePos = svg.find("type=\"translate\"");
+  ASSERT_NE(translatePos, std::string::npos);
+  auto valuesPos = svg.find("values=\"", translatePos);
+  ASSERT_NE(valuesPos, std::string::npos);
+  EXPECT_EQ(svg.compare(valuesPos, 16, "values=\"0 0;0 0\""), 0);
 }
 
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimUnsupportedLayerChannelWarns) {
