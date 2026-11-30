@@ -57,6 +57,7 @@
 #include "pagx/nodes/TextBox.h"
 #include "pagx/nodes/TextModifier.h"
 #include "pagx/nodes/TrimPath.h"
+#include "pagx/runtime/KeyframeEvaluatorImpl.h"
 #include "pagx/runtime/Matrix3DDecompose.h"
 #include "pagx/runtime/MatrixDecompose.h"
 #include "pagx/svg/SVGPathParser.h"
@@ -560,36 +561,87 @@ Matrix3D EvalMatrix3DChannel(const Channel* ch, Frame frame, const Matrix3D& fal
   return v != nullptr ? *v : fallback;
 }
 
-std::string FormatMatrixCss(const Matrix& m) {
-  return "matrix(" + CssFloatToString(m.a) + "," + CssFloatToString(m.b) + "," +
-         CssFloatToString(m.c) + "," + CssFloatToString(m.d) + "," + CssFloatToString(m.tx) + "," +
-         CssFloatToString(m.ty) + ")";
-}
-
-// CSS interpolates matrix() by decomposition, but refuses to interpolate when either endpoint is
-// singular (e.g. a progress bar whose initial scaleX is zero). Express the same runtime components
-// as separate CSS functions so each factor, including a zero scale, interpolates continuously.
-std::string FormatDecomposedMatrixCss(const Matrix& matrix) {
-  auto components = DecomposeAffine(matrix.a, matrix.b, matrix.c, matrix.d, matrix.tx, matrix.ty);
-  static constexpr float RadiansToDegrees = 57.29577951308232f;
-  return "translate(" + CssFloatToString(components.translateX) + "px, " +
-         CssFloatToString(components.translateY) + "px) rotate(" +
-         CssFloatToString(components.rotation * RadiansToDegrees) + "deg) skewX(" +
-         CssFloatToString(components.skew * RadiansToDegrees) + "deg) scale(" +
-         CssFloatToString(components.scaleX) + ", " + CssFloatToString(components.scaleY) + ")";
-}
-
-bool HasSingularMatrixKey(const Channel* channel) {
+// Pivot of a fixed-point matrix channel: the point every key rotates about. Taken from the keys
+// rather than from the evaluated frame, so the emitted function list has the same shape at every
+// stop - an identity key has no unique fixed point on its own, and the runtime adopts its partner's
+// pivot in that case. Returns false when the keys disagree, which is the runtime's own signal to
+// fall back to a linear translation.
+bool FindSharedMatrixPivot(const Channel* channel, Point* pivot) {
   if (channel == nullptr || channel->valueType() != ChannelValueType::Matrix) {
     return false;
   }
+  bool found = false;
+  Point shared = {};
   for (const auto& key : static_cast<const TypedChannel<Matrix>*>(channel)->keyframes) {
-    const auto& matrix = key.value;
-    if (FloatNearlyZero(matrix.a * matrix.d - matrix.b * matrix.c)) {
-      return true;
+    Point candidate = {};
+    if (!SolveMatrixFixedPoint(key.value, &candidate.x, &candidate.y)) {
+      continue;
+    }
+    if (!found) {
+      shared = candidate;
+      found = true;
+      continue;
+    }
+    if (std::abs(shared.x - candidate.x) > 0.5f || std::abs(shared.y - candidate.y) > 0.5f) {
+      return false;
     }
   }
-  return false;
+  if (found) {
+    *pivot = shared;
+  }
+  return found;
+}
+
+// Per-rule bookkeeping for a matrix channel. `DecomposeAffine` reports every angle inside
+// (-180, 180], so a turn that crosses that boundary would otherwise be interpolated the long way
+// round: consecutive stops have to keep accumulating the angle.
+struct MatrixAngleState {
+  bool hasPrevious = false;
+  float previousDegrees = 0.0f;
+};
+
+// Expresses an affine matrix as a CSS function list instead of matrix(). Two reasons:
+//  - CSS interpolates matrix() through its own decomposition, which disagrees with the runtime for
+//    a reflection and refuses to interpolate at all when an endpoint is singular;
+//  - a function list interpolates one factor at a time, which is exactly what the runtime's
+//    DecomposeAffine / MixDecomposed pair does, so the browser never re-derives anything.
+// `pivot` spells the runtime's fixed-point mode: the conjugation keeps the translation consistent
+// with the rotation at every stop, so the whole curve needs no extra stop.
+std::string FormatDecomposedMatrixCss(const Matrix& matrix, MatrixAngleState* angleState,
+                                      const Point* pivot) {
+  auto components = DecomposeAffine(matrix.a, matrix.b, matrix.c, matrix.d, matrix.tx, matrix.ty);
+  static constexpr float RadiansToDegrees = 57.29577951308232f;
+  float degrees = components.rotation * RadiansToDegrees;
+  if (angleState != nullptr) {
+    if (angleState->hasPrevious) {
+      // MixDecomposed takes the shortest arc, so each emitted step stays inside (-180, 180].
+      while (degrees - angleState->previousDegrees > 180.0f) {
+        degrees -= 360.0f;
+      }
+      while (degrees - angleState->previousDegrees < -180.0f) {
+        degrees += 360.0f;
+      }
+    }
+    angleState->hasPrevious = true;
+    angleState->previousDegrees = degrees;
+  }
+  std::string transform = {};
+  if (pivot != nullptr) {
+    transform =
+        "translate(" + CssFloatToString(pivot->x) + "px, " + CssFloatToString(pivot->y) + "px) ";
+  } else {
+    transform = "translate(" + CssFloatToString(components.translateX) + "px, " +
+                CssFloatToString(components.translateY) + "px) ";
+  }
+  transform += "rotate(" + CssFloatToString(degrees) + "deg) skewX(" +
+               CssFloatToString(components.skew * RadiansToDegrees) + "deg) scale(" +
+               CssFloatToString(components.scaleX) + ", " + CssFloatToString(components.scaleY) +
+               ")";
+  if (pivot != nullptr) {
+    transform +=
+        " translate(" + CssFloatToString(-pivot->x) + "px, " + CssFloatToString(-pivot->y) + "px)";
+  }
+  return transform;
 }
 
 std::string FormatPercent(Frame time, Frame duration) {
@@ -2409,7 +2461,8 @@ BundleTimingInfo ComputeBundleTiming(const Animation* anim, int64_t evalOffsetFr
 }
 
 void EmitTransformCssAtFrame(const DomTargetBundle& bundle, const BundleChannelSet& chSet, Frame t,
-                             std::string& decls, bool& needsZeroOrigin) {
+                             std::string& decls, bool& needsZeroOrigin,
+                             MatrixAngleState* matrixAngle) {
   if ((chSet.textAnchorXCh != nullptr || chSet.textAnchorYCh != nullptr) && bundle.hasTextOrigin &&
       bundle.primaryHost != nullptr && bundle.primaryHost->nodeType() == NodeType::Text) {
     // Text.x / Text.y feed the layout anchor, so the tag keeps its position:absolute placement and
@@ -2649,8 +2702,19 @@ void EmitTransformCssAtFrame(const DomTargetBundle& bundle, const BundleChannelS
         matrix.tx = anchored.values[12];
         matrix.ty = anchored.values[13];
       }
-      matrixPart = HasSingularMatrixKey(chSet.matrixCh) ? FormatDecomposedMatrixCss(matrix)
-                                                        : FormatMatrixCss(matrix);
+      // A fixed-point channel carries its pivot through the whole chain, so the emitted functions
+      // stay a conjugation instead of a linearly interpolated translation.
+      Point pivot = {};
+      const Point* pivotRef = nullptr;
+      if (chSet.matrixCh->pivotInterpolation && FindSharedMatrixPivot(chSet.matrixCh, &pivot)) {
+        // The anchor shifts the pivot into the space the emitted matrix lives in.
+        if (hostLayer != nullptr) {
+          pivot.x += hostLayer->anchor.x;
+          pivot.y += hostLayer->anchor.y;
+        }
+        pivotRef = &pivot;
+      }
+      matrixPart = FormatDecomposedMatrixCss(matrix, matrixAngle, pivotRef);
     } else if (hostLayer != nullptr) {
       matrixPart = LayerTransformCSS(hostLayer);
     }
@@ -3336,7 +3400,8 @@ void AppendStopTimingFunction(const BundleChannelSet& chSet, const BundleTimingI
 std::string EvaluateKeyframeCssDecls(const DomTargetBundle& bundle, const BundleChannelSet& chSet,
                                      const BundleTimingInfo& timing, const std::string& tagName,
                                      Frame t, bool& needsZeroOrigin,
-                                     const float* alphaOverride = nullptr) {
+                                     const float* alphaOverride = nullptr,
+                                     MatrixAngleState* matrixAngle = nullptr) {
   std::string decls;
   if (chSet.pausedFrame >= 0) {
     // A paused mount holds its first frame. Making every stop evaluate that frame keeps the pose the
@@ -3443,7 +3508,7 @@ std::string EvaluateKeyframeCssDecls(const DomTargetBundle& bundle, const Bundle
     // A stepped rule carries only its discrete property; pose and paint belong to the continuous one.
     return decls;
   }
-  EmitTransformCssAtFrame(bundle, chSet, t, decls, needsZeroOrigin);
+  EmitTransformCssAtFrame(bundle, chSet, t, decls, needsZeroOrigin, matrixAngle);
   EmitGeometryCssAtFrame(bundle, chSet, tagName, t, decls, needsZeroOrigin);
   if ((chSet.trimEndCh != nullptr || chSet.trimStartCh != nullptr ||
        chSet.trimOffsetCh != nullptr) &&
@@ -4871,6 +4936,9 @@ std::string EmitBundleKeyframeStops(const DomTargetBundle& bundle, const BundleC
       }
     }
   }
+  // The stops are written in time order, so one state keeps a matrix channel's angle continuous
+  // across them (see FormatDecomposedMatrixCss).
+  MatrixAngleState matrixAngle = {};
   for (Frame t : stopTimes) {
     if (chSet.alphaCh != nullptr && chSet.alphaCh->valueType() == ChannelValueType::Float &&
         t > timing.bundleShiftFrames && timing.effectiveDuration > 0) {
@@ -4893,15 +4961,19 @@ std::string EmitBundleKeyframeStops(const DomTargetBundle& bundle, const BundleC
           std::ostringstream offset;
           offset << std::fixed << std::setprecision(8) << percent << '%';
           float beforeJump = first->value;
-          auto beforeDecls = EvaluateKeyframeCssDecls(bundle, chSet, timing, tagName, t,
-                                                      outNeedsZeroOrigin, &beforeJump);
+          // The extra stop sits a hair before t, so it sees the same previous angle: restore the
+          // state afterwards and the next stop continues from the same place.
+          MatrixAngleState angleBefore = matrixAngle;
+          auto beforeDecls = EvaluateKeyframeCssDecls(
+              bundle, chSet, timing, tagName, t, outNeedsZeroOrigin, &beforeJump, &matrixAngle);
+          matrixAngle = angleBefore;
           AppendCssDecl(beforeDecls, "animation-timing-function", "steps(1, end)");
           stops += "  " + offset.str() + " { " + beforeDecls + "; }\n";
         }
       }
     }
-    std::string decls =
-        EvaluateKeyframeCssDecls(bundle, chSet, timing, tagName, t, outNeedsZeroOrigin);
+    std::string decls = EvaluateKeyframeCssDecls(bundle, chSet, timing, tagName, t,
+                                                 outNeedsZeroOrigin, nullptr, &matrixAngle);
     Frame relTime = (t >= timing.bundleShiftFrames) ? (t - timing.bundleShiftFrames) : 0;
     stops += "  " + FormatPercent(relTime, timing.effectiveDuration) + " { " + decls + "; }\n";
   }

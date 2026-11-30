@@ -4113,8 +4113,8 @@ CLI_TEST(PAGXHtmlTest, AnimationLayerMatrixAndRotationScale) {
   auto html = LoadXMLAndConvert(xml, opts);
   ASSERT_FALSE(html.empty());
 
-  EXPECT_NE(html.find("0% { transform: matrix(1,0,0,1,0,0); }"), std::string::npos);
-  EXPECT_NE(html.find("100% { transform: matrix(2,0,0,2,10,20); }"), std::string::npos);
+  EXPECT_NE(html.find("0% { transform: translate(0px, 0px) rotate(0deg)"), std::string::npos);
+  EXPECT_NE(html.find("100% { transform: translate(10px, 20px) rotate(0deg)"), std::string::npos);
   EXPECT_NE(html.find("0% { transform: rotate(0deg) scale(1); }"), std::string::npos);
   EXPECT_NE(html.find("100% { transform: rotate(180deg) scale(1.5); }"), std::string::npos);
 
@@ -4178,8 +4178,9 @@ CLI_TEST(PAGXHtmlTest, AnimationMatrixChannelOwnsLayerTranslation) {
   ASSERT_FALSE(tag.empty());
   EXPECT_EQ(tag.find("left:"), std::string::npos) << tag;
   EXPECT_EQ(tag.find("top:"), std::string::npos) << tag;
-  EXPECT_NE(html.find("matrix(1,0,0,1,120,60)"), std::string::npos) << html;
-  EXPECT_NE(html.find("matrix(1,0,0,1,200,60)"), std::string::npos) << html;
+  // The channel carries the translation, and it is emitted as a decomposed function list.
+  EXPECT_NE(html.find("translate(120px, 60px)"), std::string::npos) << html;
+  EXPECT_NE(html.find("translate(200px, 60px)"), std::string::npos) << html;
 }
 
 CLI_TEST(PAGXHtmlTest, AnimationLayerTranslationWithMatrixChannel) {
@@ -4211,11 +4212,14 @@ CLI_TEST(PAGXHtmlTest, AnimationLayerTranslationWithMatrixChannel) {
 
   // A matrix channel is the layer's whole transform, translation included: measured against the
   // renderer, the animated x is not added on top of the matrix (t=0.9 sits at the matrix's 83,65,
-  // not at 120+83). So the frame emits the matrix alone.
-  EXPECT_NE(html.find("0% { transform: matrix(1,0,0,1,0,0); }"), std::string::npos) << html;
-  EXPECT_NE(html.find("100% { transform: matrix(2,0,0,2,0,0); }"), std::string::npos) << html;
+  // not at 120+83). So the frame emits the matrix alone, decomposed into its functions.
+  EXPECT_NE(html.find("0% { transform: translate(0px, 0px) rotate(0deg)"), std::string::npos)
+      << html;
+  EXPECT_NE(html.find("100% { transform: translate(0px, 0px) rotate(0deg)"), std::string::npos)
+      << html;
+  EXPECT_NE(html.find("scale(2, 2)"), std::string::npos) << html;
   EXPECT_EQ(html.find("translate(40px"), std::string::npos) << html;
-  EXPECT_EQ(html.find("matrix(0,1,-1,0,0,0); }"), std::string::npos);
+  EXPECT_EQ(html.find("matrix("), std::string::npos) << html;
 }
 
 CLI_TEST(PAGXHtmlTest, AnimationFillInRepeaterAnimatesEveryCopy) {
@@ -4998,6 +5002,50 @@ CLI_TEST(PAGXHtmlTest, AnimationRoundCornerDoesNotAddToAnAuthoredRoundness) {
   EXPECT_NE(last.find("border-radius: 10px"), std::string::npos) << last;
 }
 
+// A matrix channel is emitted as a function list rather than matrix(): the browser's own
+// decomposition disagrees with the runtime for a reflection, and it refuses to interpolate at all
+// when an endpoint is singular.
+CLI_TEST(PAGXHtmlTest, AnimationMatrixChannelEmitsDecomposedFunctions) {
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadAndConvert(
+      ProjectPath::Absolute("resources/pagx_to_html/animations/layer/04e_matrix_reflection.pagx"),
+      options);
+  ASSERT_FALSE(html.empty());
+  // The mirror decomposes to a half turn plus a negative Y scale, which is what the runtime mixes.
+  EXPECT_NE(html.find("rotate(180deg)"), std::string::npos) << html;
+  EXPECT_NE(html.find("scale(1, -1)"), std::string::npos) << html;
+  EXPECT_EQ(html.find("matrix("), std::string::npos) << html;
+}
+
+// Stops carry one continuous angle: a turn past +/-180 degrees keeps accumulating instead of
+// unwinding between stops.
+CLI_TEST(PAGXHtmlTest, AnimationMatrixAnglesAccumulateAcrossStops) {
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadAndConvert(
+      ProjectPath::Absolute("resources/pagx_to_html/animations/layer/04f_matrix_multi_turn.pagx"),
+      options);
+  ASSERT_FALSE(html.empty());
+  EXPECT_NE(html.find("rotate(170deg)"), std::string::npos) << html;
+  EXPECT_NE(html.find("rotate(340deg)"), std::string::npos) << html;
+  EXPECT_NE(html.find("rotate(510deg)"), std::string::npos) << html;
+  EXPECT_EQ(html.find("rotate(-20deg)"), std::string::npos) << html;
+}
+
+// A fixed-point channel spells the pivot into every stop, so the rotation happens in place instead
+// of the translation being interpolated along a chord.
+CLI_TEST(PAGXHtmlTest, AnimationMatrixPivotChannelKeepsItsPivot) {
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadAndConvert(ProjectPath::Absolute("resources/pagx_to_html/animations/layer/"
+                                                   "04d_matrix_pivot_interpolation.pagx"),
+                             options);
+  ASSERT_FALSE(html.empty());
+  EXPECT_NE(html.find("translate(160px, 100px) rotate(0deg)"), std::string::npos) << html;
+  EXPECT_NE(html.find("translate(-160px, -100px)"), std::string::npos) << html;
+}
+
 // A painted Path's point channels move the shape itself, so the frame rewrites `d`. Clipping the
 // static outline to the new geometry would leave only their intersection painted.
 CLI_TEST(PAGXHtmlTest, AnimationPathPointsRewriteDInsteadOfClipping) {
@@ -5136,8 +5184,11 @@ CLI_TEST(PAGXHtmlTest, AnimationMatrixChannelMathsTheAnchor) {
       options);
   ASSERT_FALSE(html.empty());
   // Scale 2 about (40, 40): tx = 120 + 40 - 2 * 40, ty = 60 + 40 - 2 * 40.
-  EXPECT_NE(html.find("matrix(2,0,0,2,80,20)"), std::string::npos) << html;
-  EXPECT_EQ(html.find("matrix(2,0,0,2,120,60)"), std::string::npos) << html;
+  auto last = KeyframeStopOf(html, "id=\"anchoredMatrix\"", "100%");
+  ASSERT_FALSE(last.empty()) << html;
+  EXPECT_NE(last.find("translate(80px, 20px)"), std::string::npos) << last;
+  EXPECT_NE(last.find("scale(2, 2)"), std::string::npos) << last;
+  EXPECT_EQ(last.find("translate(120px, 60px)"), std::string::npos) << last;
 }
 
 // CSS rejects a cubic-bezier whose x handle leaves [0, 1] and drops the whole declaration with it,
