@@ -6630,11 +6630,73 @@ static bool HasTopLevelPreparedGeometry(const std::vector<Element*>& elements) {
   return false;
 }
 
+// The prepared emitter positions glyphs from the horizontal layout it receives; a vertical TextBox
+// is authored as CSS writing-mode plus column advances by the vector text writer.
+static bool HasVerticalTextBox(const std::vector<Element*>& elements) {
+  for (const auto* element : elements) {
+    if (element == nullptr) {
+      continue;
+    }
+    if (element->nodeType() == NodeType::TextBox) {
+      const auto* box = static_cast<const TextBox*>(element);
+      if (box->writingMode == WritingMode::Vertical || HasVerticalTextBox(box->elements)) {
+        return true;
+      }
+    } else if (element->nodeType() == NodeType::Group) {
+      if (HasVerticalTextBox(static_cast<const Group*>(element)->elements)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+static bool HasUnshapedText(const std::vector<Element*>& elements) {
+  for (const auto* element : elements) {
+    if (element == nullptr) {
+      continue;
+    }
+    switch (element->nodeType()) {
+      case NodeType::Text:
+        if (static_cast<const Text*>(element)->glyphRuns.empty()) {
+          return true;
+        }
+        break;
+      case NodeType::TextPath:
+      case NodeType::TextModifier:
+        return true;
+      case NodeType::TextBox:
+        if (HasUnshapedText(static_cast<const TextBox*>(element)->elements)) {
+          return true;
+        }
+        break;
+      case NodeType::Group:
+        if (HasUnshapedText(static_cast<const Group*>(element)->elements)) {
+          return true;
+        }
+        break;
+      default:
+        break;
+    }
+  }
+  return false;
+}
+
 bool SVGWriter::canEmitPreparedContents(const Layer* layer) const {
   if (layer == nullptr || layer->composition != nullptr || _doc == nullptr) {
     return false;
   }
-  if (!HasContentAnimation(_animWriter, layer)) {
+  if (HasVerticalTextBox(layer->contents)) {
+    return false;
+  }
+  // Static text without authored glyph runs is re-typeset from its string; the vector writer owns
+  // shaping, line layout, modifiers, paths and the authored-string text forms, while prepared draws
+  // exist to carry shaped glyph verbs.
+  bool contentAnimated = HasContentAnimation(_animWriter, layer);
+  if (!contentAnimated && HasUnshapedText(layer->contents)) {
+    return false;
+  }
+  if (!contentAnimated) {
     return preparedSnapshot(layer) != nullptr;
   }
   if (!CanEmitPreparedPathElements(layer->contents) ||
