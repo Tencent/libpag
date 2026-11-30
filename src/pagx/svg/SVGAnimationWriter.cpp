@@ -124,6 +124,8 @@ struct SmilSequence {
   std::vector<SmilSpline> splines = {};
   bool useSpline = false;
   bool discrete = false;
+  // A pure keyed discrete track can be one calcMode="discrete" animate instead of per-value gates.
+  bool compactDiscrete = false;
 };
 
 struct SmilTiming {
@@ -803,6 +805,40 @@ bool WriteAnimateElement(XMLBuilder& out, SVGTrackBudget* budget, const char* at
     return WriteConstantSequence(out, attributeName, transformType, additiveReplace, sequence);
   }
   if (sequence.discrete && sequence.gates.empty()) {
+    if (sequence.compactDiscrete && sequence.values.size() >= 2 &&
+        sequence.values.size() == sequence.keyTimes.size() && !HasIsolatedEvents(sequence)) {
+      out.openElement(transformType == nullptr ? "animate" : "animateTransform");
+      if (!sequence.targetId.empty()) {
+        out.addAttribute("href", "#" + sequence.targetId);
+      }
+      out.addAttribute("attributeName", attributeName);
+      if (transformType != nullptr) {
+        out.addAttribute("type", transformType);
+        out.addAttribute("additive", additiveReplace ? "replace" : "sum");
+      }
+      if (extraName != nullptr && extraValue != nullptr) {
+        out.addAttribute(extraName, extraValue);
+      }
+      out.addAttribute("values", JoinValues(sequence.values, ';'));
+      std::vector<std::string> times = {};
+      double previous = -1;
+      for (auto time : sequence.keyTimes) {
+        times.push_back(FormatKeyTime(time, previous));
+        previous = std::strtod(times.back().c_str(), nullptr);
+      }
+      out.addAttribute("keyTimes", JoinValues(times, ';'));
+      out.addAttribute("calcMode", "discrete");
+      if (!timing.begin.empty()) {
+        out.addAttribute("begin", timing.begin);
+      }
+      out.addRequiredAttribute("dur", FormatSeconds(timing.durationSeconds).c_str());
+      if (timing.repeatIndefinite) {
+        out.addAttribute("repeatCount", "indefinite");
+      }
+      out.addAttribute("fill", "freeze");
+      out.closeElementSelfClosing();
+      return !out.failed();
+    }
     auto gated = sequence;
     ConvertDiscreteSequence(&gated);
     gated.clockId = ClockIdentity(gated.targetId, budget);
@@ -4642,6 +4678,7 @@ bool SVGAnimationWriter::WritePolystarDataAnimates(XMLBuilder& out, const Node* 
   }
   if (allHold || topologySensitive) {
     sequence.discrete = true;
+    sequence.compactDiscrete = topologySensitive;
   }
   if (timing.mirror) {
     ApplyPingPong(&sequence);
