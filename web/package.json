@@ -43,7 +43,7 @@
     "prettier:fix": "prettier --write \"src/**/*.ts\"",
     "UnitTest": "node ./script/UnitTest.js",
     "cypress": "cypress run --browser electron --headless --env BACKEND=webgl",
-    "cypress:webgpu": "cypress run --browser chrome --headless --env BACKEND=webgpu",
+    "cypress:webgpu": "node script/cypress-webgpu.cjs",
     "test:bundle": "node --test script/bundle-format.test.cjs",
     "test:cypress-runner": "node --test script/UnitTest.test.cjs script/cypress-config.test.cjs",
     "test:video": "node --test script/video-prepare.test.cjs script/video-reader.test.cjs script/wechat-video-reader.test.cjs",
