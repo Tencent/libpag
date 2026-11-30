@@ -294,6 +294,15 @@ class PAGXDocument : public Node {
   void applyLayout(const FontConfig* fontConfig = nullptr);
 
   /**
+   * Lays out only the layers an actual instance can reach: root layers, their children, mask
+   * owners and the compositions those layers reference. Definitions that nothing mounted is not
+   * measured, so an unmounted composition cannot activate its own cyclic content during export.
+   * Local external documents are laid out with the host font config like applyLayout.
+   * @param fontConfig optional font config for text measurement; nullptr keeps the current one.
+   */
+  void applyReachableLayout(const FontConfig* fontConfig = nullptr);
+
+  /**
    * Returns true if applyLayout() has been called at least once.
    */
   bool isLayoutApplied() const {
@@ -400,7 +409,8 @@ class PAGXDocument : public Node {
   // the re-layout is appended to it, so notifyChange can auto-refresh siblings that auto layout
   // repositioned without the caller having to list them.
   void applyLayout(const FontConfig* config, std::unordered_set<const PAGXDocument*>& visited,
-                   std::vector<Layer*>* changedOut, bool mountImports);
+                   std::vector<Layer*>* changedOut, bool mountImports,
+                   bool reachableOnly = false);
   static void layoutLayers(const std::vector<Layer*>& layers, float containerW, float containerH,
                            LayoutContext* context);
 

@@ -10636,6 +10636,21 @@ PAGX_TEST(PAGXSVGTest, SVGExport_RejectsGroupCycleBeforeLayout) {
   EXPECT_FALSE(doc->isLayoutApplied());
 }
 
+// An unmounted composition is a definition, not part of the exported scene. Its cyclic content
+// must not be measured: reachable-only layout skips it instead of recursing forever.
+PAGX_TEST(PAGXSVGTest, SVGExport_IgnoresUnmountedCompositionCycle) {
+  auto doc = MakeRectDocument();
+  auto* composition = doc->makeNode<pagx::Composition>("unmounted");
+  auto* layer = doc->makeNode<pagx::Layer>("unmountedLayer");
+  auto* group = doc->makeNode<pagx::Group>("cycle");
+  group->elements = {group};
+  layer->contents = {group};
+  composition->layers = {layer};
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  EXPECT_FALSE(svg.empty());
+  EXPECT_FALSE(doc->isLayoutApplied());
+}
+
 PAGX_TEST(PAGXSVGTest, SVGExport_RejectsInvalidDimensionsAndUnresolvedImports) {
   auto doc = MakeRectDocument();
   doc->width = std::numeric_limits<float>::infinity();

@@ -10250,7 +10250,8 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
   SVGLayoutOwnership layoutOwnership = {};
   std::unordered_set<const PAGXDocument*> laidOutDocuments = {};
   layoutOwnership.install(&doc, &laidOutDocuments);
-  doc.applyLayout(effectiveFontConfig);
+  // Export owns a reachable-only layout: unmounted definitions must not be measured or activated.
+  doc.applyReachableLayout(effectiveFontConfig);
   bool bakeUnsupported = false;
   bool rejectUnsupported = false;
   switch (options.staticPolicy) {
