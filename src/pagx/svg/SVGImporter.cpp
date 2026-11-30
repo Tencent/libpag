@@ -28,7 +28,6 @@
 #include "pagx/nodes/AnimationObject.h"
 #include "pagx/nodes/Channel.h"
 #include "pagx/nodes/Image.h"
-#include "pagx/nodes/NoiseFilter.h"
 #include "pagx/nodes/SolidColor.h"
 #include "pagx/svg/SVGBlendMode.h"
 #include "pagx/svg/SVGCssRules.h"

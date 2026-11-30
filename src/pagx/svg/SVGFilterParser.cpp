@@ -180,6 +180,7 @@ bool SVGFilterParser::isMorphologyInput(const std::shared_ptr<DOMNode>& node, fl
   if (radiusValues.empty() || !IsFinitePositive(radiusValues[0])) {
     return false;
   }
+  // PAGX has a single spread value; a two-value radius (x/y) uses the x component.
   const float radius = radiusValues[0];
   const bool erode = context_->getAttribute(node, "operator") == "erode";
   *spread = erode ? -radius : radius;
@@ -306,8 +307,13 @@ size_t SVGFilterParser::parseBlurFirstShadow(
   }
 
   const bool hasComposite = index + 2 < size && primitives[index + 2]->name == "feComposite";
-  if (hasComposite && !isInnerShadowComposite(primitives[index + 2])) {
-    return 0;
+  const bool innerShadow = hasComposite && isInnerShadowComposite(primitives[index + 2]);
+  if (hasComposite && !innerShadow) {
+    // Arithmetic with positive coefficients is a glow, which PAGX cannot represent here; other
+    // operators (out/over/in) still produce a drop shadow from the offset blur.
+    if (context_->getAttribute(primitives[index + 2], "operator") == "arithmetic") {
+      return 0;
+    }
   }
 
   auto [blurX, blurY] = context_->parseFilterBlur(primitives[index]);
@@ -320,7 +326,7 @@ size_t SVGFilterParser::parseBlurFirstShadow(
   }
 
   LayerFilter* filter = nullptr;
-  if (hasComposite) {
+  if (innerShadow) {
     filter = createInnerShadow(offsetX, offsetY, blurX, blurY, color, shadowOnly);
   } else {
     filter = context_->createDropShadow(offsetX, offsetY, blurX, blurY, color, shadowOnly);
@@ -414,7 +420,7 @@ size_t SVGFilterParser::parseNoise(const std::vector<std::shared_ptr<DOMNode>>& 
   bool hasDensity = false;
   bool hasOpacity = false;
   float density = 0.5f;
-  float opacity = 0.15f;
+  float opacity = 0.0f;
   std::vector<Color> floodColors;
 
   for (const auto& primitive : primitives) {
@@ -474,10 +480,10 @@ size_t SVGFilterParser::parseNoise(const std::vector<std::shared_ptr<DOMNode>>& 
   if (!turbulence || hasShadowPrimitive) {
     return 0;
   }
-  // PAGX noise is always fractal Perlin noise with three octaves and stitched tiling. Other
-  // turbulence types, octave counts and anisotropic base frequencies are approximated.
-  const std::string type = context_->getAttribute(turbulence, "type", "fractalNoise");
-  if (type != "fractalNoise") {
+  // PAGX noise is always fractal Perlin noise with three octaves and stitched tiling. Both SVG
+  // turbulence types, other octave counts and anisotropic base frequencies are approximated.
+  const std::string type = context_->getAttribute(turbulence, "type", "turbulence");
+  if (type != "fractalNoise" && type != "turbulence") {
     return 0;
   }
   if (floodColors.empty() && !hasRgbTransfer) {

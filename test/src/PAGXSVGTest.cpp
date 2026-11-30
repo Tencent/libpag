@@ -7764,8 +7764,7 @@ PAGX_TEST(PAGXSVGTest, SVGImport_ImplicitOffsetShadowUsesSourceGraphic) {
 }
 
 PAGX_TEST(PAGXSVGTest, SVGImport_MorphologyChainPreservesSpread) {
-  auto doc =
-      pagx::SVGImporter::Parse(ProjectPath::Absolute("resources/svg/filter/morphology_shadow.svg"));
+  auto doc = pagx::SVGImporter::Parse(ProjectPath::Absolute("resources/svg/morphology_shadow.svg"));
   ASSERT_NE(doc, nullptr);
   auto* style = FindUniqueShadowStyle(doc.get());
   ASSERT_NE(style, nullptr);
@@ -7864,6 +7863,56 @@ PAGX_TEST(PAGXSVGTest, SVGImport_NoiseExportRoundTripPreservesFloodAlpha) {
 PAGX_TEST(PAGXSVGTest, SVGImport_MultiNoiseRoundTripKeepsBoundaryOpacity) {
   EXPECT_FLOAT_EQ(RoundTripMultiNoiseOpacity(0.0f), 0.0f);
   EXPECT_FLOAT_EQ(RoundTripMultiNoiseOpacity(1.0f), 1.0f);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_OffsetCompositeOutDropShadow) {
+  auto doc =
+      pagx::SVGImporter::Parse(ProjectPath::Absolute("resources/svg/filter/offset_out_shadow.svg"));
+  ASSERT_NE(doc, nullptr);
+  auto* filtered = FindUniqueFilterLayer(doc.get());
+  ASSERT_NE(filtered, nullptr);
+  ASSERT_EQ(filtered->filters.size(), 1u);
+  ASSERT_EQ(filtered->filters[0]->nodeType(), pagx::NodeType::DropShadowFilter);
+  auto* shadow = static_cast<pagx::DropShadowFilter*>(filtered->filters[0]);
+  EXPECT_FLOAT_EQ(shadow->offsetY, 4.0f);
+  EXPECT_FLOAT_EQ(shadow->blurX, 2.0f);
+  EXPECT_FLOAT_EQ(shadow->color.alpha, 0.3f);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_BaselineMorphologyUsesSpreadStyle) {
+  auto doc = pagx::SVGImporter::Parse(ProjectPath::Absolute("resources/svg/Baseline.svg"));
+  ASSERT_NE(doc, nullptr);
+  auto* style = FindUniqueShadowStyle(doc.get());
+  ASSERT_NE(style, nullptr);
+  EXPECT_FLOAT_EQ(style->spread, 6.0f);
+  EXPECT_FLOAT_EQ(style->offsetY, 8.0f);
+  EXPECT_FLOAT_EQ(style->blurY, 6.0f);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_TurbulenceTypeIsAccepted) {
+  auto doc =
+      pagx::SVGImporter::Parse(ProjectPath::Absolute("resources/svg/filter/noise_turbulence.svg"));
+  ASSERT_NE(doc, nullptr);
+  auto* filtered = FindUniqueFilterLayer(doc.get());
+  ASSERT_NE(filtered, nullptr);
+  ASSERT_EQ(filtered->filters.size(), 1u);
+  ASSERT_EQ(filtered->filters[0]->nodeType(), pagx::NodeType::NoiseFilter);
+  auto* noise = static_cast<pagx::NoiseFilter*>(filtered->filters[0]);
+  EXPECT_EQ(noise->mode, pagx::NoiseMode::Mono);
+  EXPECT_FLOAT_EQ(noise->color.alpha, 0.5f);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_MultiNoiseIgnoresLuminanceMatrixAlpha) {
+  auto doc = pagx::SVGImporter::Parse(
+      ProjectPath::Absolute("resources/svg/filter/multi_noise_luminance_alpha.svg"));
+  ASSERT_NE(doc, nullptr);
+  auto* filtered = FindUniqueFilterLayer(doc.get());
+  ASSERT_NE(filtered, nullptr);
+  ASSERT_EQ(filtered->filters.size(), 1u);
+  ASSERT_EQ(filtered->filters[0]->nodeType(), pagx::NodeType::NoiseFilter);
+  auto* noise = static_cast<pagx::NoiseFilter*>(filtered->filters[0]);
+  EXPECT_EQ(noise->mode, pagx::NoiseMode::Multi);
+  EXPECT_FLOAT_EQ(noise->opacity, 0.4f);
 }
 
 }  // namespace pag
