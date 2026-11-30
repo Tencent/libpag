@@ -85,6 +85,7 @@
 #include "pagx/utils/Woff2FontGenerator.h"
 #include "pagx/xml/XMLBuilder.h"
 #include "renderer/LayerBuilder.h"
+#include "tgfx/layers/Layer.h"
 
 namespace pagx {
 
@@ -530,7 +531,7 @@ class SVGWriter {
                       ShadowAggregate& agg);
   void writeShadowMerge(const ShadowAggregate& agg, const std::string& currentSource);
   std::string writeFilterAndStyleDefs(const std::vector<LayerFilter*>& filters,
-                                      const std::vector<LayerStyle*>& styles);
+                                      const std::vector<LayerStyle*>& styles, const Layer* layer);
 
   // Mask / clip-path defs
   using ContentWriter = void (SVGWriter::*)(SVGBuilder&, const Layer*);
@@ -1470,20 +1471,9 @@ void SVGWriter::writeTextureFilter(const TextureFilter* texture, int& textureInd
     return;
   }
 
-  auto clippedResult = "textureClipped" + filterId;
-  _defs->openElement("feComponentTransfer");
-  _defs->addAttribute("in", displacedResult);
-  _defs->addAttribute("result", clippedResult);
-  _defs->closeElementStart();
-  _defs->openElement("feFuncA");
-  _defs->addAttribute("type", "discrete");
-  _defs->addAttribute("tableValues", TextureClipAlphaTable());
-  _defs->closeElementSelfClosing();
-  _defs->closeElement();
-
   auto atopResult = "textureAtop" + filterId;
   _defs->openElement("feComposite");
-  _defs->addAttribute("in", clippedResult);
+  _defs->addAttribute("in", displacedResult);
   _defs->addAttribute("in2", currentSource);
   _defs->addAttribute("operator", "atop");
   _defs->addAttribute("result", atopResult);
@@ -1677,7 +1667,8 @@ void SVGWriter::writeShadowMerge(const ShadowAggregate& agg, const std::string& 
 }
 
 std::string SVGWriter::writeFilterAndStyleDefs(const std::vector<LayerFilter*>& filters,
-                                               const std::vector<LayerStyle*>& styles) {
+                                               const std::vector<LayerStyle*>& styles,
+                                               const Layer* layer) {
   if (filters.empty() && styles.empty()) {
     return {};
   }
@@ -1703,16 +1694,15 @@ std::string SVGWriter::writeFilterAndStyleDefs(const std::vector<LayerFilter*>& 
   // outward by ~3*stdDeviation + offset in each direction; blur filters
   // expand symmetrically by ~3*stdDeviation. Inner shadows and background
   // blur are clipped to the source and need no extra room.
-  // The SVG filter region is specified as a percentage of the source bbox,
-  // so we use a fixed baseline of 50% and bump it up when any effect needs
-  // more. Using percentages (rather than absolute pixels) keeps the region
-  // correct regardless of the element's actual size.
+  // Existing filters use percentage regions. Texture chains instead use the runtime's local
+  // output bounds so displacement margins remain correct for small artwork.
   float marginLeft = 0;
   float marginRight = 0;
   float marginTop = 0;
   float marginBottom = 0;
   constexpr float BLUR_MULTIPLIER = 3.0f;
 
+  float textureMargin = 0.0f;
   for (const auto* filter : filters) {
     switch (filter->nodeType()) {
       case NodeType::BlurFilter: {
@@ -1737,10 +1727,7 @@ std::string SVGWriter::writeFilterAndStyleDefs(const std::vector<LayerFilter*>& 
       }
       case NodeType::TextureFilter: {
         auto texture = static_cast<const TextureFilter*>(filter);
-        marginLeft = std::max(marginLeft, texture->radius);
-        marginRight = std::max(marginRight, texture->radius);
-        marginTop = std::max(marginTop, texture->radius);
-        marginBottom = std::max(marginBottom, texture->radius);
+        textureMargin += TextureFilterOutset(texture);
         break;
       }
       default:
@@ -1769,10 +1756,26 @@ std::string SVGWriter::writeFilterAndStyleDefs(const std::vector<LayerFilter*>& 
   std::string filterId = generateId("filter");
   _defs->openElement("filter");
   _defs->addAttribute("id", filterId);
-  _defs->addAttribute("x", "-" + FloatToString(pctLeft) + "%");
-  _defs->addAttribute("y", "-" + FloatToString(pctTop) + "%");
-  _defs->addAttribute("width", FloatToString(100.0f + pctLeft + pctRight) + "%");
-  _defs->addAttribute("height", FloatToString(100.0f + pctTop + pctBottom) + "%");
+  tgfx::Rect textureBounds = {};
+  if (textureMargin > 0.0f) {
+    auto runtimeLayer = ensureBuildResult().getLayer(layer);
+    if (runtimeLayer != nullptr) {
+      textureBounds = runtimeLayer->getBounds(runtimeLayer.get());
+    }
+  }
+  if (!textureBounds.isEmpty()) {
+    // Absolute bounds keep displacement in local units even when layout and artwork sizes differ.
+    _defs->addAttribute("filterUnits", "userSpaceOnUse");
+    _defs->addAttribute("x", textureBounds.left);
+    _defs->addAttribute("y", textureBounds.top);
+    _defs->addAttribute("width", textureBounds.width());
+    _defs->addAttribute("height", textureBounds.height());
+  } else {
+    _defs->addAttribute("x", "-" + FloatToString(pctLeft) + "%");
+    _defs->addAttribute("y", "-" + FloatToString(pctTop) + "%");
+    _defs->addAttribute("width", FloatToString(100.0f + pctLeft + pctRight) + "%");
+    _defs->addAttribute("height", FloatToString(100.0f + pctTop + pctBottom) + "%");
+  }
   _defs->addAttribute("color-interpolation-filters", "sRGB");
   _defs->closeElementStart();
 
@@ -3533,7 +3536,7 @@ void SVGWriter::writeLayerOuterAttributes(SVGBuilder& out, const Layer* layer) {
   }
 
   if (!layer->filters.empty() || !layer->styles.empty()) {
-    auto filterId = writeFilterAndStyleDefs(layer->filters, layer->styles);
+    auto filterId = writeFilterAndStyleDefs(layer->filters, layer->styles, layer);
     if (!filterId.empty()) {
       out.addAttribute("filter", "url(#" + filterId + ")");
     }

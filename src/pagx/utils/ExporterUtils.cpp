@@ -17,10 +17,13 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "pagx/utils/ExporterUtils.h"
+#include <algorithm>
 #include <cmath>
 #include "base/utils/MathUtil.h"
 #include "pagx/PAGXDocument.h"
+#include "pagx/nodes/TextureFilter.h"
 #include "pagx/runtime/Matrix3DDecompose.h"
+#include "tgfx/layers/filters/TextureFilter.h"
 
 namespace pagx {
 
@@ -98,16 +101,14 @@ uint32_t TextureSVGSeed(uint32_t seed) {
   return 1U + seed % 16777215U;
 }
 
-const std::string& TextureClipAlphaTable() {
-  static const std::string table = [] {
-    std::string result = "0";
-    result.reserve(512);
-    for (int index = 1; index < 255; index++) {
-      result += " 1";
-    }
-    return result;
-  }();
-  return table;
+float TextureFilterOutset(const TextureFilter* filter) {
+  auto runtime = tgfx::TextureFilter::Make(filter->sizeX, filter->sizeY, filter->radius,
+                                           filter->seed, filter->clipToShape);
+  if (runtime == nullptr) {
+    return 0.0f;
+  }
+  auto bounds = runtime->filterBounds(tgfx::Rect::MakeWH(1.0f, 1.0f), 1.0f);
+  return std::max(0.0f, -bounds.left);
 }
 
 Matrix BuildLayerMatrix(const Layer* layer) {

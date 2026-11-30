@@ -460,11 +460,11 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextureFilter) {
   EXPECT_NE(svg.find("scale=\"160\""), std::string::npos);
   EXPECT_NE(svg.find("xChannelSelector=\"R\""), std::string::npos);
   EXPECT_NE(svg.find("yChannelSelector=\"G\""), std::string::npos);
-  EXPECT_NE(svg.find("<feComponentTransfer"), std::string::npos);
+  EXPECT_EQ(svg.find("<feComponentTransfer"), std::string::npos);
   EXPECT_NE(svg.find("operator=\"atop\""), std::string::npos);
   EXPECT_NE(svg.find("data-pagx-clip-to-shape=\"true\""), std::string::npos);
-  EXPECT_NE(svg.find("x=\"-80%\""), std::string::npos);
-  EXPECT_NE(svg.find("width=\"260%\""), std::string::npos);
+  EXPECT_NE(svg.find("x=\"-50%\""), std::string::npos);
+  EXPECT_NE(svg.find("width=\"200%\""), std::string::npos);
 
   auto reloaded = pagx::SVGImporter::ParseString(svg);
   ASSERT_TRUE(reloaded != nullptr);
@@ -510,8 +510,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextureFilterClipOff) {
   EXPECT_NE(svg.find("data-pagx-clip-to-shape=\"false\""), std::string::npos);
   EXPECT_EQ(svg.find("<feComponentTransfer"), std::string::npos);
   EXPECT_EQ(svg.find("operator=\"atop\""), std::string::npos);
-  EXPECT_NE(svg.find("x=\"-80%\""), std::string::npos);
-  EXPECT_NE(svg.find("width=\"260%\""), std::string::npos);
+  EXPECT_NE(svg.find("filterUnits=\"userSpaceOnUse\""), std::string::npos);
+  EXPECT_NE(svg.find("width=\"524\""), std::string::npos);
 
   auto reloaded = pagx::SVGImporter::ParseString(svg);
   ASSERT_TRUE(reloaded != nullptr);
@@ -524,6 +524,32 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextureFilterClipOff) {
   }
   ASSERT_NE(imported, nullptr);
   EXPECT_FALSE(imported->clipToShape);
+}
+
+CLI_TEST(PAGXSVGTextureFilterCliTest, SmallArtworkUsesLocalOutputBounds) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  layer->width = 200;
+  layer->height = 200;
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->size = {20, 20};
+  rect->position = {10, 10};
+  auto* fill = doc->makeNode<pagx::Fill>();
+  auto* color = doc->makeNode<pagx::SolidColor>();
+  color->color = {0.2f, 0.4f, 0.8f, 0.5f};
+  fill->color = color;
+  auto* texture = doc->makeNode<pagx::TextureFilter>();
+  texture->sizeX = 10;
+  texture->sizeY = 10;
+  texture->radius = 20;
+  texture->clipToShape = false;
+  layer->contents = {rect, fill};
+  layer->filters = {texture};
+  doc->layers = {layer};
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  EXPECT_NE(svg.find("filterUnits=\"userSpaceOnUse\""), std::string::npos);
+  EXPECT_NE(svg.find("x=\"-52\""), std::string::npos);
+  EXPECT_NE(svg.find("width=\"124\""), std::string::npos);
 }
 
 CLI_TEST(PAGXSVGTextureFilterCliTest, ZeroSizeIsIdentity) {

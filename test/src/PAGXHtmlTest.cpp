@@ -2731,7 +2731,7 @@ CLI_TEST(PAGXHtmlTest, TextureFilterRoundTrip) {
   ASSERT_FALSE(html.empty());
   EXPECT_NE(html.find("<feTurbulence"), std::string::npos);
   EXPECT_NE(html.find("<feDisplacementMap"), std::string::npos);
-  EXPECT_NE(html.find("<feComponentTransfer"), std::string::npos);
+  EXPECT_EQ(html.find("<feComponentTransfer"), std::string::npos);
   EXPECT_NE(html.find("data-pagx-seed=\"3491\""), std::string::npos);
   EXPECT_NE(html.find("data-pagx-clip-to-shape=\"true\""), std::string::npos);
 
@@ -2794,6 +2794,47 @@ CLI_TEST(PAGXHtmlTest, TextureFilterClipOff) {
   }
   ASSERT_NE(imported, nullptr);
   EXPECT_FALSE(imported->clipToShape);
+}
+
+CLI_TEST(PAGXHtmlTest, TextureFilterSmallBoundsAndPreciseSizes) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* texture = doc->makeNode<pagx::TextureFilter>();
+  texture->sizeX = 0.00001f;
+  texture->sizeY = 0.00002f;
+  texture->radius = 20.f;
+  texture->clipToShape = false;
+  for (const auto dimension : {20.f, 100.f}) {
+    auto* layer = doc->makeNode<pagx::Layer>();
+    layer->width = dimension;
+    layer->height = dimension;
+    auto* rect = doc->makeNode<pagx::Rectangle>();
+    rect->size = {dimension, dimension};
+    rect->position = {dimension / 2, dimension / 2};
+    auto* fill = doc->makeNode<pagx::Fill>();
+    auto* color = doc->makeNode<pagx::SolidColor>();
+    color->color = {0.2f, 0.4f, 0.8f, 0.5f};
+    fill->color = color;
+    layer->contents = {rect, fill};
+    layer->filters = {texture};
+    doc->layers.push_back(layer);
+  }
+  auto html = ConvertToHTML(doc);
+  ASSERT_FALSE(html.empty());
+  EXPECT_NE(html.find("width=\"720%\""), std::string::npos);
+  EXPECT_NE(html.find("width=\"304%\""), std::string::npos);
+  EXPECT_NE(html.find("baseFrequency=\"100000 50000\""), std::string::npos);
+  auto imported = pagx::HTMLImporter::ParseString(
+      "<html><body style=\"width:200px;height:200px\">" + html + "</body></html>");
+  ASSERT_NE(imported, nullptr);
+  size_t textures = 0;
+  for (const auto& node : imported->nodes) {
+    if (node->nodeType() != pagx::NodeType::TextureFilter) continue;
+    auto* restored = static_cast<const pagx::TextureFilter*>(node.get());
+    EXPECT_FLOAT_EQ(restored->sizeX, texture->sizeX);
+    EXPECT_FLOAT_EQ(restored->sizeY, texture->sizeY);
+    textures++;
+  }
+  EXPECT_EQ(textures, 2u);
 }
 
 CLI_TEST(PAGXHtmlTest, TextureFilterZeroSizeIsIdentity) {
