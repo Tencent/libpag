@@ -47,6 +47,7 @@ export interface CapturedPage {
   /** Capture limitations, retained in version-1 payloads and returned as warnings. */
   unsupported: string[];
   webFonts?: string[];
+  blobUrls?: string[];
 }
 
 export interface CurrentStateResult {
@@ -85,6 +86,7 @@ export function collectCurrentState(resources: CaptureResources = {}, table?: Fr
   };
   const boxes: CapturedBox[] = [];
   const unsupported: string[] = [];
+  const blobs = new Map<string, number>();
   const seenWarnings = new Set<string>();
   const warn = (message: string): void => {
     if (!seenWarnings.has(message)) { seenWarnings.add(message); unsupported.push(message); }
@@ -104,6 +106,11 @@ export function collectCurrentState(resources: CaptureResources = {}, table?: Fr
       const captured = resources.urls?.[url.href];
       if (captured && (/^data:/i.test(captured) || (resources.assetOrigin && captured.startsWith(resources.assetOrigin + '/')))) {
         return (table?.reference(captured) ?? captured) + fragment;
+      }
+      if (table && resources.assetOrigin && url.protocol === 'blob:') {
+        const source = url.href + fragment;
+        if (!blobs.has(source)) blobs.set(source, blobs.size);
+        return resources.assetOrigin + '/blob/' + blobs.get(source);
       }
       warn(`Uncaptured resource omitted: ${url.href}`);
     } catch (_) { warn(`Invalid resource URL omitted: ${raw}`); }
@@ -334,7 +341,55 @@ export function collectCurrentState(resources: CaptureResources = {}, table?: Fr
     : document.compatMode === 'BackCompat' ? '' : '<!DOCTYPE html>';
   return { version: 1, html: doctype + '\n' + root.outerHTML, url: location.href,
     viewport: { width: innerWidth, height: innerHeight }, scroll: [scrollX, scrollY], boxes, unsupported,
+    ...(blobs.size && { blobUrls: [...blobs.keys()] }),
     webFonts: Array.from(new Set(Array.from(document.fonts).filter(face => face.status === 'loaded').map(face => face.family))) };
+}
+
+// Blob URLs are immutable within their source document and cannot be opened in
+// the mirror. Resolve only the URLs encountered by the synchronous collector.
+async function freezeBlobUrls(page: Page, captured: CapturedPage, task: ConversionTask): Promise<void> {
+  if (!captured.blobUrls?.length) return;
+  const references: string[] = [];
+  for (const url of captured.blobUrls) {
+    task.checkpoint();
+    const result = await evaluateJson(page, async (input: { url: string; maxBytes: number; maxPixels: number }) => {
+      const source = new URL(input.url);
+      if (source.protocol !== 'blob:') return {};
+      try {
+        const response = await fetch(input.url);
+        if (!response.ok) return {};
+        const blob = await response.blob();
+        if (blob.size > input.maxBytes) return { limit: true };
+        if (source.hash && blob.type.split(';')[0] === 'image/svg+xml') {
+          const image = new Image();
+          image.src = input.url;
+          await image.decode();
+          const pixels = image.naturalWidth * image.naturalHeight;
+          if (!pixels) return {};
+          if (pixels > input.maxPixels) return { limit: true };
+          const canvas = document.createElement('canvas');
+          canvas.width = image.naturalWidth; canvas.height = image.naturalHeight;
+          canvas.getContext('2d')!.drawImage(image, 0, 0);
+          return { data: canvas.toDataURL(), pixels };
+        }
+        const data = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result));
+          reader.onerror = () => reject(reader.error);
+          reader.readAsDataURL(blob);
+        });
+        return { data };
+      } catch { return {}; }
+    }, { url, maxBytes: task.capture.maxResourceBytes, maxPixels: Math.min(task.capture.maxPixels, task.capture.remainingPixels) }, task,
+    task.assets.encodedLimit);
+    if (result.limit) task.capture.exceed('Blob image exceeds the capture limit');
+    if (result.pixels) task.capture.chargePixels(result.pixels);
+    if (!result.data) captured.unsupported.push('Blob resource was unavailable in the captured document');
+    references.push(task.assets.putData(result.data || TRANSPARENT_PIXEL));
+  }
+  const markers = new RegExp(task.assets.origin.replace(/\./g, '\\.') + '/blob/(\\d+)', 'g');
+  captured.html = captured.html.replace(markers, (ref, index) => references[Number(index)] ?? ref);
+  delete captured.blobUrls;
 }
 
 /** Rebuild only the captured state. Never runs the source application's scripts. */
@@ -548,6 +603,7 @@ async function capturePage(
   }
   await checkDocumentSize(page, options.task!);
   const captured = await task.assets.capture(page, collectCurrentState, resources, task);
+  await freezeBlobUrls(page, captured, task);
   options.task!.checkpoint();
   const owned = options.mirror ? undefined : await options.task!.own(
     () => launchBrowser({ engine: options.engine }), handle => handle.browser.close());

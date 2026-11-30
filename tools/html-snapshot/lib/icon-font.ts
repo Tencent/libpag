@@ -470,17 +470,30 @@ const ICON_FONT_FETCH_TIMEOUT_MS = 10_000;
 // through URL resolution doesn't silently become a no-op.
 export async function fetchFontBytes(url: string, task?: ConversionTask): Promise<Buffer> {
   task?.checkpoint();
+  async function readChunks(chunks: AsyncIterable<Uint8Array>): Promise<Buffer> {
+    const parts: Uint8Array[] = [];
+    let size = 0;
+    for await (const part of chunks) {
+      size += part.length;
+      task!.capture.chargeBody(part.length, size);
+      parts.push(part);
+    }
+    return Buffer.concat(parts, size);
+  }
   if (url.startsWith('data:')) {
     const comma = url.indexOf(',');
     if (comma < 0) throw new Error('malformed data: URL');
     const meta = url.slice(5, comma);
     const payload = url.slice(comma + 1);
-    if (/;base64/i.test(meta)) {
-      return Buffer.from(payload, 'base64');
-    }
-    return Buffer.from(decodeURIComponent(payload), 'binary');
+    const base64 = /;base64/i.test(meta);
+    const decoded = decodeURIComponent(payload);
+    const encoding = base64 ? 'base64' : 'binary';
+    const bytes = Buffer.byteLength(decoded, encoding);
+    task?.capture.chargeBody(bytes);
+    return Buffer.from(decoded, encoding);
   }
   if (url.startsWith('file://')) {
+    if (task) return readChunks(fs.createReadStream(new URL(url), { signal: task.signal }));
     return fsp.readFile(new URL(url));
   }
   if (!/^https?:/i.test(url)) {
@@ -493,6 +506,10 @@ export async function fetchFontBytes(url: string, task?: ConversionTask): Promis
   try {
     const res = await fetch(url, { signal: task ? AbortSignal.any([task.signal, timeout]) : timeout });
     if (!res.ok) throw new Error('HTTP ' + res.status);
+    if (task && res.body) {
+      if (Number(res.headers.get('content-length')) > task.capture.maxResourceBytes) task.capture.exceed('Font exceeds the resource byte limit');
+      return await readChunks(res.body as unknown as AsyncIterable<Uint8Array>);
+    }
     return Buffer.from(await res.arrayBuffer());
   } catch (error) {
     task?.checkpoint();

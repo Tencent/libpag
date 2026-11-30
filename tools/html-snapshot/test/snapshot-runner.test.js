@@ -15,7 +15,7 @@ function handle(value) {
 }
 
 function attachHandles(page, snapshot) {
-  page.evaluateHandle = async expression => handle(expression.startsWith('request =>')
+  page.evaluateHandle = async expression => handle(expression.startsWith('(function freeze(')
     ? runInNewContext(expression, { window: { __pagxSnapshot: { takeSnapshot: () => snapshot } } })
     : () => undefined);
 }

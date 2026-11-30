@@ -371,6 +371,12 @@ export async function preparePageFonts(page: Page, captured: ReadonlyMap<string,
     }
   }
   let fonts: SavedFont[];
+  for (const raw of bytes.values()) {
+    if (raw.length > task.capture.maxResourceBytes ||
+        (raw.length >= 20 && (isWoff(raw) || isWoff2(raw)) && raw.readUInt32BE(16) > task.capture.maxResourceBytes)) {
+      task.capture.exceed('Font exceeds the resource byte limit');
+    }
+  }
   try { fonts = await saveDownloadedFonts(bytes, directory, log, preparation); }
   catch (error) { log?.(`font download failed: ${errMessage(error)}`); return []; }
   task.checkpoint();

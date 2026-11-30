@@ -61,7 +61,9 @@ export class SnapshotAssets {
 
   put(buffer: Buffer, mime = 'application/octet-stream'): string {
     const mediaType = mime.split(';', 1)[0].trim().toLowerCase();
-    const contentType = /^[\w.+-]+\/[\w.+-]+$/.test(mediaType) ? mediaType : 'application/octet-stream';
+    const charset = /;\s*charset\s*=\s*["']?([\w.-]+)["']?\s*(?:;|$)/i.exec(mime)?.[1];
+    const contentType = (/^[\w.+-]+\/[\w.+-]+$/.test(mediaType) ? mediaType : 'application/octet-stream') +
+      (charset ? ';charset=' + charset.toLowerCase() : '');
     if (buffer.length > this.budget.maxResourceBytes) this.budget.exceed('Asset exceeds the resource byte limit');
     const digest = createHash('sha256').update(contentType).update('\0').update(buffer).digest('hex');
     const ref = this.origin + '/' + digest + (contentType.split(';')[0].toLowerCase() === 'image/svg+xml' ? '.svg' : '');
@@ -74,6 +76,14 @@ export class SnapshotAssets {
   }
 
   get(url: string): Asset | undefined { return this.items.get(url); }
+
+  get encodedLimit(): number { return 4 * Math.ceil(this.budget.maxResourceBytes / 3) + 2048; }
+
+  putData(uri: string): string {
+    const comma = uri.indexOf(',');
+    const payload = uri.slice(comma + 1);
+    return this.put(Buffer.from(payload.includes('%') ? decodeURIComponent(payload) : payload, 'base64'), uri.slice(5, comma - ';base64'.length));
+  }
 
   private pattern(): RegExp {
     return new RegExp(this.origin.replace(/\./g, '\\.') + '/[0-9a-f]{64}(?:\\.svg)?', 'g');
@@ -100,7 +110,11 @@ export class SnapshotAssets {
     if (bytes > this.budget.maxBytes) this.budget.exceed('Snapshot HTML exceeds the byte limit');
     return html.replace(this.pattern(), ref => {
       const path = paths.get(ref);
-      if (path) return path;
+      if (path) {
+        bytes += Buffer.byteLength(path) - ref.length;
+        if (bytes > this.budget.maxBytes) this.budget.exceed('Snapshot HTML exceeds the byte limit');
+        return path;
+      }
       const asset = this.get(ref);
       if (!asset) throw new Error('Unknown frozen snapshot resource');
       const prefix = 'data:' + asset.contentType + ';base64,';
@@ -115,20 +129,28 @@ export class SnapshotAssets {
     const nonce = randomUUID();
     const prefix = this.origin + '/' + nonce + '/';
     // Only converter-owned functions are serialized here. Page input travels as a protocol argument.
-    const callable = await page.evaluateHandle('request => { const table = (' + createAssetTable.toString() +
-      ')(request.options); const value = (' + collect.toString() + ')(request.input, table); return {value, assets: table.values, pixels: table.pixels}; }');
+    const callable = await page.evaluateHandle('(function freeze(request) { const table = (' + createAssetTable.toString() +
+      ')(request.options); const value = (' + collect.toString() + ')(request.input, table); freeze.assets = table.values;' +
+      ' return { value, count: table.values.length, pixels: table.pixels }; })');
+    let reader;
     try {
-      const packet = await evaluateJson<{ value: T; assets: string[]; pixels: number }, unknown>(page, callable, {
+      const packet = await evaluateJson<{ value: T; count: number; pixels: number }, unknown>(page, callable, {
         input, options: { prefix, maxBytes: this.budget.maxBytes, maxResourceBytes: this.budget.maxResourceBytes,
           maxPixels: this.budget.maxPixels, remainingPixels: this.budget.remainingPixels },
       }, task);
       this.budget.chargePixels(packet.pixels);
-      const refs = packet.assets.map(uri => {
-        const comma = uri.indexOf(',');
-        const payload = uri.slice(comma + 1);
-        return this.put(Buffer.from(payload.includes('%') ? decodeURIComponent(payload) : payload, 'base64'), uri.slice(5, comma - ';base64'.length));
-      });
-      if (refs.length) {
+      if (packet.count) {
+        // The HTML limit applies to its structure. Drain binary resources one at
+        // a time so Base64 overhead across unrelated assets cannot exhaust it.
+        reader = await callable.evaluateHandle((fn: { assets: string[] }) => (index: number) => {
+          const uri = fn.assets[index];
+          fn.assets[index] = '';
+          return uri;
+        });
+        const refs: string[] = [];
+        for (let index = 0; index < packet.count; index++) {
+          refs.push(this.putData(await evaluateJson<string, number>(page, reader, index, task, this.encodedLimit)));
+        }
         const pattern = new RegExp(this.origin.replace(/\./g, '\\.') + '/' + nonce + '/(\\d+)', 'g');
         packet.value.html = packet.value.html.replace(pattern, (ref, index) => refs[Number(index)] ?? ref);
       }
@@ -136,6 +158,6 @@ export class SnapshotAssets {
     } catch (error) {
       if (String(error).includes('PAGX_SNAPSHOT_ASSET_LIMIT')) this.budget.exceed('Generated resource exceeds the snapshot limit');
       throw error;
-    } finally { await callable.dispose(); }
+    } finally { await Promise.allSettled([reader, callable].filter(Boolean).map(handle => handle.dispose())); }
   }
 }

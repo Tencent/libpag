@@ -19,22 +19,28 @@ export class StateResources {
   private versions = new Map<string, number>();
   private pending = new Set<Promise<void>>();
   private documents = new WeakMap<object, { epoch: number; version?: number }>();
-  private issues = new Set<string>();
+  private issues = new Map<string, string>();
+  private omittedIssues = false;
   private closed = false;
   epoch = 0;
   constructor(private engine: EngineName, private log?: (message: string) => void, private budget = new CaptureBudget()) {}
 
-  get warnings(): string[] { return [...this.issues]; }
+  get warnings(): string[] {
+    const values = new Set(this.issues.values());
+    if (this.omittedIssues) values.add('Additional resource warnings omitted');
+    return [...values];
+  }
 
   private warn(message: string, rawUrl: string): void {
     let location = '';
     try { const url = new URL(rawUrl); location = (url.origin + url.pathname).slice(0, 512); } catch { /* optional context */ }
-    if (this.issues.size < 100) this.issues.add(`${message} ${location}`.trim());
-    else this.issues.add('Additional resource warnings omitted');
+    if (this.issues.size < 100 || this.issues.has(rawUrl)) this.issues.set(rawUrl, `${message} ${location}`.trim());
+    else this.omittedIssues = true;
   }
 
   private nextVersion(url: string): number {
     const version = (this.versions.get(url) ?? 0) + 1;
+    this.issues.delete(url);
     this.versions.set(url, version);
     this.entries.delete(url);
     return version;
@@ -62,6 +68,7 @@ export class StateResources {
       this.pending.clear();
       this.versions.clear();
       this.issues.clear();
+      this.omittedIssues = false;
     });
   }
 

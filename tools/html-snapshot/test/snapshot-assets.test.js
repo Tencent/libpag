@@ -37,3 +37,20 @@ test.each(['puppeteer', 'playwright'])('%s freezes repeated data before serializ
     expect(standalone).not.toContain(task.assets.origin);
   } finally { await task.finish(); await browser.browser.close(); }
 }, 30000);
+
+test('separate binary assets can fill the byte budget without paying for the combined Base64 envelope', async () => {
+  const previous = process.env.HTML_SNAPSHOT_MAX_BYTES;
+  process.env.HTML_SNAPSHOT_MAX_BYTES = '2048';
+  const task = new ConversionTask();
+  if (previous === undefined) delete process.env.HTML_SNAPSHOT_MAX_BYTES;
+  else process.env.HTML_SNAPSHOT_MAX_BYTES = previous;
+  const browser = await launchBrowser({ engine: 'puppeteer' });
+  try {
+    const page = await newPage(browser);
+    const value = await task.assets.capture(page, (_, table) => ({
+      html: ['QUJD', 'REVG'].map(fill => '<img src="' + table.reference('data:image/png;base64,' + fill.repeat(300)) + '">').join(''),
+    }), null, task);
+    expect(task.assets.referenced(value.html).size).toBe(2);
+    await expect(task.assets.exportHtml(value.html)).rejects.toMatchObject({ status: 413 });
+  } finally { await task.finish(); await browser.browser.close(); }
+}, 30000);

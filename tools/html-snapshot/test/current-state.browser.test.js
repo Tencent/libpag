@@ -158,3 +158,28 @@ test('propagates a translucent body background across the canvas only once',asyn
     }
   } finally {await page.close();await preview.close();}
 });
+
+test('freezes a CSS blob image in its source document before revocation', async () => {
+  const page = await newPage(source, { viewport: { width: 80, height: 40 } });
+  try {
+    await page.setContent('<style>body{margin:0}div{width:80px;height:40px}</style><div id="box"></div>');
+    const url = await page.evaluate(async () => {
+      const pixel = document.createElement('canvas');
+      pixel.width = pixel.height = 2;
+      const ctx = pixel.getContext('2d'); ctx.fillStyle = '#ff0000'; ctx.fillRect(0, 0, 2, 2);
+      const url = URL.createObjectURL(await new Promise(resolve => pixel.toBlob(resolve)));
+      document.querySelector('#box').style.backgroundImage = 'url("' + url + '")';
+      return url;
+    });
+    const result = await captureCurrentPage(page, { mirror });
+    await page.evaluate(value => URL.revokeObjectURL(value), url);
+    expect(result.html).not.toContain('blob:');
+    expect(result.html).toContain('data:image/png;base64,');
+    const preview = await newPage(mirror, { viewport: { width: 80, height: 40 } });
+    try {
+      await preview.setContent(result.html);
+      const png = PNG.sync.read(Buffer.from(await preview.screenshot()));
+      expect([...png.data.subarray(0, 4)]).toEqual([255, 0, 0, 255]);
+    } finally { await preview.close(); }
+  } finally { await page.close(); }
+});

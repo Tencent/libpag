@@ -96,4 +96,9 @@ test('a failed newer request invalidates old bytes even if an older response arr
   cache.onResponse({ ...resource(), request: () => second });
   expect((await cache.snapshot(100)).has(url)).toBe(false);
   expect(cache.warnings).toEqual(['Resource request failed (image) https://site.test/image']);
+  const recovered = request();
+  page.emit('request', recovered);
+  cache.onResponse({ ...resource(), request: () => recovered });
+  expect((await cache.snapshot(100)).has(url)).toBe(true);
+  expect(cache.warnings).toEqual([]);
 });

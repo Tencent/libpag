@@ -25,7 +25,7 @@ export async function checkDocumentSize(page: Page, task: ConversionTask, charge
 export interface RemoteCallable { evaluateHandle(fn: Function, argument: unknown): Promise<any> }
 
 export async function evaluateJson<T, A = undefined>(page: Page, expression: RemoteCallable | ((argument: A) => T | Promise<T>),
-    argument: A, task: ConversionTask): Promise<T> {
+    argument: A, task: ConversionTask, resultLimit = task.capture.maxBytes): Promise<T> {
   task.checkpoint();
   const maxBytes = task.capture.maxBytes;
   let input, parts, callable, serialized;
@@ -55,7 +55,7 @@ export async function evaluateJson<T, A = undefined>(page: Page, expression: Rem
       ({ text: JSON.stringify(await fn(box.value)) }), arg);
     const length: number = await serialized.evaluate((value: { text?: string }) => value.text?.length ?? -1);
     if (length < 0) return undefined as T;
-    if (length > maxBytes) task.capture.exceed('Snapshot result exceeds the byte limit');
+    if (length > resultLimit) task.capture.exceed('Snapshot result exceeds the byte limit');
     const chunks: string[] = [];
     let bytes = 0;
     for (let offset = 0; offset < length;) {
@@ -67,7 +67,7 @@ export async function evaluateJson<T, A = undefined>(page: Page, expression: Rem
         return text.slice(range.offset, end);
       }, { offset, size: chunkLength });
       bytes += Buffer.byteLength(part);
-      if (bytes > maxBytes) task.capture.exceed('Snapshot result exceeds the byte limit');
+      if (bytes > resultLimit) task.capture.exceed('Snapshot result exceeds the byte limit');
       chunks.push(part);
       offset += part.length;
     }

@@ -44,6 +44,12 @@ export class CaptureBudget {
     this.usedPixels += count;
   }
 
+  chargeBody(bytes: number, resourceSize = bytes): void {
+    this.check();
+    if (resourceSize > this.maxResourceBytes || bytes > this.maxBytes - this.decoded) this.exceed('Captured resource bytes exceed the limit');
+    this.decoded += bytes;
+  }
+
   exceed(message: string): never {
     this.failure ??= new CaptureLimitError(message);
     this.wakeWaiting();
@@ -99,8 +105,7 @@ export class CaptureBudget {
       const bytes = await responseBytes(response, engine);
       this.check();
       if (sealed()) return Buffer.alloc(0);
-      this.decoded += bytes.length;
-      if (bytes.length > this.maxResourceBytes || this.decoded > this.maxBytes) this.exceed('Captured resource bytes exceed the limit');
+      this.chargeBody(bytes.length);
       return bytes;
     } finally {
       const next = this.waiting.shift();
