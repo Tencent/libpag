@@ -2024,6 +2024,19 @@ void HTMLWriter::emitStrokeClipDefs(HTMLBuilder& out, const std::vector<GeoInfo>
   out.closeTag();  // </defs>
 }
 
+// Opens the viewport that hosts one painted draw. The single-draw path and the coalesced path emit
+// the same geometry attributes, so both go through here.
+static void OpenSvgViewport(HTMLBuilder& out, const std::string& style, float x0, float y0,
+                            float sw, float sh) {
+  out.openTag("svg");
+  out.addAttr("width", CssFloatToString(sw));
+  out.addAttr("height", CssFloatToString(sh));
+  out.addAttr("viewBox", CssFloatToString(x0) + " " + CssFloatToString(y0) + " " +
+                             CssFloatToString(sw) + " " + CssFloatToString(sh));
+  out.addAttr("style", style);
+  out.closeTagStart();
+}
+
 void HTMLWriter::renderSVG(HTMLBuilder& out, const std::vector<GeoInfo>& geos, const Fill* fill,
                            const Stroke* stroke, float alpha, BlendMode painterBlend,
                            const TrimPath* trim, MergePathMode) {
@@ -2068,13 +2081,7 @@ void HTMLWriter::renderSVG(HTMLBuilder& out, const std::vector<GeoInfo>& geos, c
     svgStyle += PaintOpacityCss(_ctx->fadeVars, alpha);
   }
 
-  out.openTag("svg");
-  out.addAttr("width", CssFloatToString(sw));
-  out.addAttr("height", CssFloatToString(sh));
-  out.addAttr("viewBox", CssFloatToString(x0) + " " + CssFloatToString(y0) + " " +
-                             CssFloatToString(sw) + " " + CssFloatToString(sh));
-  out.addAttr("style", svgStyle);
-  out.closeTagStart();
+  OpenSvgViewport(out, svgStyle, x0, y0, sw, sh);
 
   emitSVGContent(out, geos, fill, stroke, 1.0f, trim, x0, y0, sw, sh);
 
@@ -2121,16 +2128,17 @@ void HTMLWriter::flushPendingSVGDraws(HTMLBuilder& out) {
   std::string svgStyle =
       "position:absolute;left:" + CssFloatToString(x0 + _ctx->savedChildLayerOffsetX) +
       "px;top:" + CssFloatToString(y0 + _ctx->savedChildLayerOffsetY) + "px";
-  out.openTag("svg");
-  out.addAttr("width", CssFloatToString(sw));
-  out.addAttr("height", CssFloatToString(sh));
-  out.addAttr("viewBox", CssFloatToString(x0) + " " + CssFloatToString(y0) + " " +
-                             CssFloatToString(sw) + " " + CssFloatToString(sh));
-  out.addAttr("style", svgStyle);
-  out.closeTagStart();
+  if (!_ctx->fadeVars.empty()) {
+    // The draws below share this viewport, so a fading ancestor multiplies in once here instead of
+    // once per draw. An `opacity` attribute cannot hold the calc(), hence the style declaration.
+    svgStyle += PaintOpacityCss(_ctx->fadeVars, 1.0f);
+  }
+  OpenSvgViewport(out, svgStyle, x0, y0, sw, sh);
   for (const auto& draw : draws) {
     float dx0 = x0, dy0 = y0, dsw = sw, dsh = sh;
-    ComputeGeosBoundingBox(draw.geos, 0.0f, true, dx0, dy0, dsw, dsh);
+    // The clip def for an outside stroke compares the padded extent against the shape itself, so
+    // this box has to carry the same stroke padding the single-draw path uses.
+    ComputeGeosBoundingBox(draw.geos, StrokeExtentPad(draw.stroke), true, dx0, dy0, dsw, dsh);
     emitSVGContent(out, draw.geos, draw.fill, draw.stroke, draw.alpha, draw.trim, dx0, dy0, dsw,
                    dsh);
   }

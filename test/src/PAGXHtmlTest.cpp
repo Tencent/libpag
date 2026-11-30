@@ -5006,6 +5006,24 @@ CLI_TEST(PAGXHtmlTest, AnimationNonCssFilterStageStaysOutOfTheKeyframes) {
   EXPECT_NE(html.find("<filter"), std::string::npos) << html;
 }
 
+// Two draws of one layer share a single viewport when the layer does not fade per paint, and an
+// outside stroke keeps its own clip def. That def compares a padded extent against the shape, so an
+// unpadded box would make it clip the whole stroke away.
+CLI_TEST(PAGXHtmlTest, AnimationCoalescedOutsideStrokeKeepsItsPaddedClip) {
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html =
+      LoadAndConvert(ProjectPath::Absolute("resources/pagx_to_html/animations/composite/"
+                                           "38_coalesced_draws_fade_and_outside_stroke.pagx"),
+                     options);
+  ASSERT_FALSE(html.empty());
+  // One content viewport for both draws (the hidden <defs> holder is not a draw).
+  EXPECT_EQ(CountOccurrences(html, "<svg"), 2u) << html;
+  // The stroke is 12 wide and outside-aligned, so the clip's outer rect is the bbox grown by 24.
+  EXPECT_NE(html.find("M21,21H289V179H21Z"), std::string::npos) << html;
+  EXPECT_NE(html.find(R"(clip-rule="evenodd")"), std::string::npos) << html;
+}
+
 // When every stage of the chain is residual there is no CSS property left to animate, so no
 // keyframes rule is emitted at all instead of an empty one that only attaches a no-op animation.
 CLI_TEST(PAGXHtmlTest, AnimationAllResidualFilterEmitsNoEmptyKeyframes) {

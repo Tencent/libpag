@@ -74,7 +74,8 @@ void HTMLWriter::writeGroup(HTMLBuilder& out, const Group* group, float alpha, b
     elements = &paintedElements;
   }
   // The layer's alpha has to reach the paints inside a retained group: with `groupOpacity=false`
-  // each paint fades on its own, so an overlap keeps the extra opacity the second paint adds.
+  // each paint carries that share itself, and every draw keeps its own opacity group, so the draws
+  // may still share one viewport.
   writeElements(out, *elements, alpha, distribute, false, LayerPlacement::Background, groupPadding);
   // Recurse through nested Group / TextBox containers so a foreground painter inside a child
   // Group still triggers the second pass — the shallow flat-list scan would otherwise leave it
