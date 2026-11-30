@@ -48,6 +48,7 @@
 #include "tgfx/core/ImageCodec.h"
 #include "tgfx/core/Path.h"
 #include "utils/Baseline.h"
+#include "utils/CliTestUtils.h"
 #include "utils/ProjectPath.h"
 #include "woff2/decode.h"
 
@@ -4853,6 +4854,83 @@ CLI_TEST(PAGXHtmlTest, AnimationShapeGeometryAndRoundCornerShareOneTag) {
   EXPECT_NE(last.find("border-radius: 24px"), std::string::npos) << last;
 }
 
+// Two static forms are frozen behind the single animation gate: a TextBox container carries its group
+// matrix only for the animated export, and a TrimPath written after the painter only trims there.
+// Both are corrections the animation frames build on, so they wait for a static baseline of their own.
+CLI_TEST(PAGXHtmlTest, StaticFormsStayFrozenWhileTheAnimationGateIsOpen) {
+  auto textBoxXml = [](bool animated) {
+    return std::string(R"(<pagx width="320" height="200">
+    <Layer left="0" right="0" top="0" bottom="0">
+      <Rectangle left="0" right="0" top="0" bottom="0"/>
+      <Fill color="#F8FAFC"/>
+    </Layer>
+    <Layer left="0" right="0" top="0" bottom="0">
+      <TextBox id="box" left="40" top="40" width="120" height="40" rotation="20">
+        <Text text="AB" fontFamily="Arial" fontSize="20"/>
+        <Fill color="#1D4ED8"/>
+      </TextBox>
+    </Layer>)") +
+           (animated ? R"(
+    <Animations>
+      <Animation id="move" duration="60" frameRate="60" loop="once">
+        <Object target="box">
+          <Channel name="position.x" type="float">
+            <Key time="0" value="0" interpolation="linear"/>
+            <Key time="60" value="40"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>)"
+                     : "") +
+           "\n  </pagx>";
+  };
+
+  pagx::HTMLExportOptions staticOptions;
+  staticOptions.extractStyleSheet = false;
+  auto staticHtml = LoadXMLAndConvert(textBoxXml(false), staticOptions);
+  ASSERT_FALSE(staticHtml.empty());
+  auto staticTag = FindTagContaining(staticHtml, "width:120px;height:40px");
+  ASSERT_FALSE(staticTag.empty()) << staticHtml;
+  EXPECT_EQ(staticTag.find("transform:"), std::string::npos) << staticTag;
+
+  pagx::HTMLExportOptions animatedOptions;
+  animatedOptions.extractStyleSheet = false;
+  auto animatedHtml = LoadXMLAndConvert(textBoxXml(true), animatedOptions);
+  ASSERT_FALSE(animatedHtml.empty());
+  auto animatedTag = FindTagContaining(animatedHtml, "width:120px;height:40px");
+  ASSERT_FALSE(animatedTag.empty()) << animatedHtml;
+  EXPECT_NE(animatedTag.find("rotate(20deg)"), std::string::npos) << animatedTag;
+
+  // The same gate decides whether a lone TrimPath placed after the painter trims the stroke.
+  auto trimXml = [](bool animated) {
+    return std::string(R"(<pagx width="320" height="200">
+    <Layer left="0" right="0" top="0" bottom="0">
+      <Rectangle position="160,100" size="200,120"/>
+      <Stroke id="outline" color="#0E7490" width="6"/>
+      <TrimPath start="0" end="0.5"/>
+    </Layer>)") +
+           (animated ? R"(
+    <Animations>
+      <Animation id="tint" duration="60" frameRate="60" loop="once">
+        <Object target="outline">
+          <Channel name="color" type="color">
+            <Key time="0" value="#0E7490" interpolation="linear"/>
+            <Key time="60" value="#B91C1C"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>)"
+                     : "") +
+           "\n  </pagx>";
+  };
+  auto staticTrim = LoadXMLAndConvert(trimXml(false), staticOptions);
+  ASSERT_FALSE(staticTrim.empty());
+  EXPECT_EQ(staticTrim.find("stroke-dasharray"), std::string::npos) << staticTrim;
+  auto animatedTrim = LoadXMLAndConvert(trimXml(true), animatedOptions);
+  ASSERT_FALSE(animatedTrim.empty());
+  EXPECT_NE(animatedTrim.find("stroke-dasharray"), std::string::npos) << animatedTrim;
+}
+
 // A non-zero authored radius bakes a rounded outline into the static path, so the tag is a <path>
 // and `border-radius` has no effect on it: the radius animation has to keep rewriting `d`.
 CLI_TEST(PAGXHtmlTest, AnimationRoundCornerOnBakedPathKeepsRebuildingD) {
@@ -7723,6 +7801,55 @@ CLI_TEST(PAGXHtmlTest, InterpolationNoneDoesNotStepTheLinearChannel) {
   ASSERT_NE(slideEnd, std::string::npos) << html;
   auto slideRule = html.substr(slideStart, slideEnd - slideStart);
   EXPECT_EQ(slideRule.find("steps(1, end)"), std::string::npos) << slideRule;
+}
+
+// ToFile stages the assets under "<stem>.tmp" and only moves them next to the html once the whole
+// document rendered. The markup therefore has to reference the final folder, and nothing staged may
+// survive a successful export.
+CLI_TEST(PAGXHtmlTest, ExportToFileStagesResourcesBesideTheHtml) {
+  auto base = TempDir() + "/StagedExport";
+  std::filesystem::remove_all(base);
+  std::filesystem::create_directories(base);
+  auto htmlPath = base + "/card.html";
+  auto resourceDir = base + "/card";
+  auto doc = pagx::PAGXImporter::FromFile(
+      ProjectPath::Absolute("resources/pagx_to_html/unit/embedded_font_with_animation.pagx"));
+  ASSERT_TRUE(doc != nullptr);
+  pagx::HTMLExportOptions options;
+  std::string error;
+  ASSERT_TRUE(pagx::HTMLExporter::ToFile(*doc, htmlPath, options, &error)) << error;
+  EXPECT_TRUE(std::filesystem::exists(htmlPath));
+  EXPECT_TRUE(std::filesystem::exists(resourceDir + "/fonts"));
+  EXPECT_FALSE(std::filesystem::exists(base + "/card.tmp"));
+  EXPECT_FALSE(std::filesystem::exists(base + "/card.bak"));
+  auto html = ReadTextFile(htmlPath);
+  EXPECT_NE(html.find("card/fonts/"), std::string::npos) << html;
+  EXPECT_EQ(html.find(".tmp"), std::string::npos) << html;
+}
+
+// A failed export must not leave the staged assets behind, and must not touch the folder the
+// previous successful export produced.
+CLI_TEST(PAGXHtmlTest, ExportToFileKeepsPreviousResourcesWhenItFails) {
+  auto base = TempDir() + "/StagedFailure";
+  std::filesystem::remove_all(base);
+  auto resourceDir = base + "/card";
+  std::filesystem::create_directories(resourceDir + "/fonts");
+  {
+    std::ofstream marker(resourceDir + "/fonts/marker.txt");
+    marker << "previous";
+  }
+  // Point the html path at a directory: the write fails after the assets were staged.
+  std::filesystem::create_directories(base + "/card.html");
+  auto doc = pagx::PAGXImporter::FromFile(
+      ProjectPath::Absolute("resources/pagx_to_html/unit/embedded_font_with_animation.pagx"));
+  ASSERT_TRUE(doc != nullptr);
+  pagx::HTMLExportOptions options;
+  std::string error;
+  EXPECT_FALSE(pagx::HTMLExporter::ToFile(*doc, base + "/card.html", options, &error));
+  EXPECT_FALSE(error.empty());
+  EXPECT_FALSE(std::filesystem::exists(base + "/card.tmp"));
+  EXPECT_FALSE(std::filesystem::exists(base + "/card.bak"));
+  EXPECT_TRUE(std::filesystem::exists(resourceDir + "/fonts/marker.txt"));
 }
 
 }  // namespace pag

@@ -256,6 +256,16 @@ std::string PaintOpacityCss(const std::vector<std::string>& fadeVars, float valu
 
 class HTMLWriterContext {
  public:
+  // The single document-level answer to "is this export animating?". Set once by the animation
+  // session, which decides it from the playable animations it indexed - including the ones that live
+  // inside a Composition, and excluding the ones that cannot play.
+  //
+  // Everything that only exists to serve animations asks this field: the residual filter defs, the
+  // per-paint fade variables, and the corrected static forms the animation frames build on. The
+  // separate question "will any element have its own attributes rewritten per frame?" is answered by
+  // a non-empty `animation.elementIds` (that set is only filled for non-Layer targets), which is what
+  // the coalesced viewport and the `<path>` forcing need.
+  bool animationsActive = false;
   // Fade variables of the layers that currently distribute their alpha to their paints, outermost
   // first. A paint multiplies all of them, so nested fading layers compound (R16).
   std::vector<std::string> fadeVars = {};
@@ -265,10 +275,6 @@ class HTMLWriterContext {
   unsigned fadeVarCounter = 0;
   float docWidth = 0;
   float docHeight = 0;
-  // True when the document carries keyframe animations and the caller asked for them. The body is
-  // written before the animation pass resolves, so this is the only "will anything animate?" signal
-  // available while emitting markup (a static export must stay byte-identical).
-  bool hasAnimations = false;
   std::string animationError = {};
   std::unordered_set<const Composition*> visitedCompositions = {};
 
@@ -590,7 +596,7 @@ class HTMLWriterContext {
   // Same contract as the initializer-list form, for callers whose candidate list is built at run
   // time (a shape plus the RoundCorners that round it, for instance).
   std::string claimAnimatedDomId(const std::vector<const Node*>& candidates) {
-    if (animation.elementIds.empty()) {
+    if (!animationsActive) {
       return {};
     }
     std::string id = {};

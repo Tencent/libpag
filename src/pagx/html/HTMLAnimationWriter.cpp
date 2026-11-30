@@ -5077,6 +5077,7 @@ HTMLAnimationSession::HTMLAnimationSession(PAGXDocument& doc, HTMLWriterContext&
     return;
   }
   _active = true;
+  _ctx.animationsActive = true;
 
   _solidToPainter = std::move(index.solidToPainter);
   _filterToLayer = std::move(index.filterToLayer);

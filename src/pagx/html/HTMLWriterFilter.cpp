@@ -817,8 +817,8 @@ void HTMLWriter::writeMaskElements(HTMLBuilder& out, const std::vector<Element*>
       out.closeTagSelfClosing();
     } else if (e->nodeType() == NodeType::Ellipse) {
       auto el = static_cast<const Ellipse*>(e);
-      auto pos = el->renderPosition();
-      auto sz = el->renderSize();
+      auto pos = _ctx->animationsActive ? el->renderPosition() : el->position;
+      auto sz = _ctx->animationsActive ? el->renderSize() : el->size;
       out.openTag("ellipse");
       if (!tr.empty()) {
         out.addAttr("transform", tr);
@@ -949,8 +949,10 @@ void HTMLWriter::writeClipContent(HTMLBuilder& out, const Layer* layer, const Ma
       }
     } else if (e->nodeType() == NodeType::Rectangle) {
       auto r = static_cast<const Rectangle*>(e);
-      auto pos = r->renderPosition();
-      auto sz = r->renderSize();
+      // The animation frames read the animated size / position off this clip box, so they need the
+      // resolved geometry; the static picture keeps the authored attributes it always emitted.
+      auto pos = _ctx->animationsActive ? r->renderPosition() : r->position;
+      auto sz = _ctx->animationsActive ? r->renderSize() : r->size;
       out.openTag("rect");
       if (!tr.empty()) {
         out.addAttr("transform", tr);
@@ -971,8 +973,8 @@ void HTMLWriter::writeClipContent(HTMLBuilder& out, const Layer* layer, const Ma
       out.closeTagSelfClosing();
     } else if (e->nodeType() == NodeType::Ellipse) {
       auto el = static_cast<const Ellipse*>(e);
-      auto pos = el->renderPosition();
-      auto sz = el->renderSize();
+      auto pos = _ctx->animationsActive ? el->renderPosition() : el->position;
+      auto sz = _ctx->animationsActive ? el->renderSize() : el->size;
       out.openTag("ellipse");
       if (!tr.empty()) {
         out.addAttr("transform", tr);

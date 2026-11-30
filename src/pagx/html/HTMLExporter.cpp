@@ -343,6 +343,26 @@ std::string BuildHTML(PAGXDocument& doc, HTMLOutputMode mode, const HTMLExporter
   return result;
 }
 
+// Writes the document's assets into `writeDir` and returns the markup that references them under
+// `urlPrefix`. The two are separate so a caller can stage the assets somewhere else than where the
+// html will finally point.
+std::string BuildHTMLForDirectory(PAGXDocument& doc, const std::string& writeDir,
+                                  const std::string& urlPrefix, HTMLOutputMode mode,
+                                  const HTMLExporter::Options& options, std::string* errorMsg) {
+  HTMLWriterContext ctx;
+  ctx.docWidth = doc.width;
+  ctx.docHeight = doc.height;
+  ctx.staticImgDir = writeDir;
+  ctx.staticImgUrlPrefix = urlPrefix;
+  ctx.rasterScale = std::clamp(options.rasterScale, 0.01f, 4.0f);
+
+  auto result = BuildHTML(doc, mode, options, ctx);
+  if (errorMsg != nullptr && !ctx.animationError.empty()) {
+    *errorMsg = ctx.animationError;
+  }
+  return result;
+}
+
 }  // namespace
 
 std::string HTMLExporter::ToHTML(PAGXDocument& doc, const std::string& resourceDir,
@@ -386,19 +406,7 @@ std::string HTMLExporter::ToHTML(PAGXDocument& doc, const std::string& resourceD
     urlPrefix += '/';
   }
 
-  HTMLWriterContext ctx;
-  ctx.docWidth = doc.width;
-  ctx.docHeight = doc.height;
-  ctx.hasAnimations = options.exportAnimations && !doc.animations.empty();
-  ctx.staticImgDir = resourceDir;
-  ctx.staticImgUrlPrefix = urlPrefix;
-  ctx.rasterScale = std::clamp(options.rasterScale, 0.01f, 4.0f);
-
-  auto result = BuildHTML(doc, mode, options, ctx);
-  if (errorMsg != nullptr && !ctx.animationError.empty()) {
-    *errorMsg = ctx.animationError;
-  }
-  return result;
+  return BuildHTMLForDirectory(doc, resourceDir, urlPrefix, mode, options, errorMsg);
 }
 
 bool HTMLExporter::ToFile(PAGXDocument& document, const std::string& filePath,
@@ -418,38 +426,92 @@ bool HTMLExporter::ToFile(PAGXDocument& document, const std::string& filePath,
   auto parentDir = htmlPath.parent_path();
   auto resourceDir = parentDir / stem;
 
-  // ToFile always produces a full HTML document (standalone file needs DOCTYPE).
-  auto html =
-      ToHTML(document, resourceDir.string(), HTMLOutputMode::FullDocument, options, errorMsg);
-  if (html.empty()) {
-    if (errorMsg && errorMsg->empty()) {
-      *errorMsg = "document produced no HTML output.";
-    }
-    return false;
-  }
   if (!parentDir.empty() && !std::filesystem::exists(parentDir)) {
-    std::error_code ec = {};
-    std::filesystem::create_directories(parentDir, ec);
-    if (ec) {
+    std::error_code dirEc = {};
+    std::filesystem::create_directories(parentDir, dirEc);
+    if (dirEc) {
       if (errorMsg) {
         *errorMsg = "failed to create directory: " + parentDir.string();
       }
       return false;
     }
   }
-  std::ofstream file(filePath, std::ios::binary);
-  if (!file) {
-    if (errorMsg) {
-      *errorMsg = "failed to write file: " + filePath;
+
+  // The export writes fonts and rasterized assets while it builds the markup, and it can still fail
+  // afterwards (a channel the animation writer cannot express). Staging the assets keeps such a
+  // failure from leaving a half-written resource folder next to the previous html, and from
+  // overwriting that folder's contents before the new html exists. The staging directory is a
+  // sibling of the final one, so moving it into place never crosses a filesystem.
+  auto stagingDir = parentDir / (stem + ".tmp");
+  auto backupDir = parentDir / (stem + ".bak");
+  std::error_code ec = {};
+  std::filesystem::remove_all(stagingDir, ec);
+
+  // ToFile always produces a full HTML document (standalone file needs DOCTYPE). The markup has to
+  // reference the final directory name, not the staging one.
+  auto html = BuildHTMLForDirectory(document, stagingDir.string(), stem + "/",
+                                    HTMLOutputMode::FullDocument, options, errorMsg);
+  if (html.empty()) {
+    std::filesystem::remove_all(stagingDir, ec);
+    if (errorMsg && errorMsg->empty()) {
+      *errorMsg = "document produced no HTML output.";
     }
     return false;
   }
-  file.write(html.data(), static_cast<std::streamsize>(html.size()));
-  if (!file.good()) {
+  {
+    std::ofstream file(filePath, std::ios::binary);
+    if (!file) {
+      std::filesystem::remove_all(stagingDir, ec);
+      if (errorMsg) {
+        *errorMsg = "failed to write file: " + filePath;
+      }
+      return false;
+    }
+    file.write(html.data(), static_cast<std::streamsize>(html.size()));
+    if (!file.good()) {
+      file.close();
+      std::filesystem::remove(filePath, ec);
+      std::filesystem::remove_all(stagingDir, ec);
+      if (errorMsg) {
+        *errorMsg = "write error after opening file: " + filePath;
+      }
+      return false;
+    }
+  }
+
+  // A document that wrote no assets leaves no staging directory: keep whatever the previous export
+  // produced rather than creating an empty folder or deleting a folder this export never filled.
+  if (!std::filesystem::exists(stagingDir)) {
+    return true;
+  }
+  // Move the staged assets into place, keeping the previous folder until the new one is there.
+  std::filesystem::remove_all(backupDir, ec);
+  const bool hadResources = std::filesystem::exists(resourceDir);
+  if (hadResources) {
+    std::filesystem::rename(resourceDir, backupDir, ec);
+    if (ec) {
+      std::filesystem::remove_all(stagingDir, ec);
+      if (errorMsg) {
+        *errorMsg = "failed to replace the resource directory: " + ec.message();
+      }
+      return false;
+    }
+  }
+  std::filesystem::rename(stagingDir, resourceDir, ec);
+  if (ec) {
+    std::error_code restoreEc = {};
+    if (hadResources) {
+      std::filesystem::rename(backupDir, resourceDir, restoreEc);
+    }
+    std::error_code cleanupEc = {};
+    std::filesystem::remove_all(stagingDir, cleanupEc);
     if (errorMsg) {
-      *errorMsg = "write error after opening file: " + filePath;
+      *errorMsg = "failed to move the resource directory into place: " + ec.message();
     }
     return false;
+  }
+  if (hadResources) {
+    std::filesystem::remove_all(backupDir, ec);
   }
   return true;
 }
@@ -464,7 +526,6 @@ std::shared_ptr<Data> HTMLExporter::ToData(PAGXDocument& document, const Options
   HTMLWriterContext ctx;
   ctx.docWidth = document.width;
   ctx.docHeight = document.height;
-  ctx.hasAnimations = options.exportAnimations && !document.animations.empty();
   ctx.zipWriter = &zipWriter;
   ctx.staticImgUrlPrefix = "assets/";
   ctx.rasterScale = std::clamp(options.rasterScale, 0.01f, 4.0f);

@@ -469,8 +469,12 @@ void HTMLWriter::writeElements(HTMLBuilder& out, const std::vector<Element*>& el
   // The runtime applies a modifier wherever it sits in the list, so a TrimPath written after the
   // painter still trims the shape that painter flushes. Collect a lone one up front; two or more
   // keep the positional rule, where "which shape owns it" is ambiguous.
+  //
+  // Only the animation export takes this route: the frames build their dashed outline on top of the
+  // trimmed base, while the static picture keeps the positional rule it has always used. Correcting
+  // the static side is a separate change with its own baseline.
   const TrimPath* leadingTrim = nullptr;
-  {
+  if (_ctx->animationsActive) {
     int trimCount = 0;
     for (auto* element : elements) {
       if (element != nullptr && element->nodeType() == NodeType::TrimPath) {
@@ -1088,6 +1092,12 @@ void HTMLWriter::flattenGroup(HTMLBuilder& out, const Group* group, float alpha,
 
 void HTMLWriter::appendTextBoxContainerStyle(std::string& style, const TextBox* tb,
                                              const std::string& extraTransform) {
+  if (!_ctx->animationsActive) {
+    // The static picture keeps the form it had before this exporter learned to animate a TextBox:
+    // its container never carried the group matrix or the node alpha. Correcting that is a static
+    // change with its own baseline, so it stays out of the animation gate.
+    return;
+  }
   // A TextBox is a Group, so its container carries the same two things writeGroup emits for a plain
   // Group: the group matrix (anchor, scale, skew, rotation) and the node alpha. Both TextBox paths
   // build their own style string and used to skip this, which left every TextBox transform-only
@@ -2605,7 +2615,7 @@ void HTMLWriter::writeLayer(HTMLBuilder& out, const Layer* layer, float parentAl
     // written, so "is anything animated?" is not answerable here; a static document simply carries an
     // unreferenced def.
     std::vector<LayerFilter*> residual = {};
-    if (_ctx->hasAnimations) {
+    if (_ctx->animationsActive) {
       for (auto* f : layer->filters) {
         if (f == nullptr) {
           continue;
