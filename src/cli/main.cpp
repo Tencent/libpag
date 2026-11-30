@@ -16,15 +16,16 @@
 //
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
-#include <cstring>
 #include <iostream>
 #include <string>
-#include "cli/CommandBounds.h"
-#include "cli/NodeTool.h"
+#include <vector>
 #ifdef _WIN32
-#include <shellapi.h>
 #include <windows.h>
+// shellapi.h uses Win32 types declared by windows.h.
+#include <shellapi.h>
+#include "cli/CliUtils.h"
 #endif
+#include "cli/CommandBounds.h"
 #include "cli/CommandEmbed.h"
 #include "cli/CommandExport.h"
 #include "cli/CommandFont.h"
@@ -119,8 +120,8 @@ static int RunCommand(int argc, char* argv[]) {
   return 1;
 }
 
-int main(int argc, char* argv[]) {
 #ifdef _WIN32
+int main() {
   // The narrow CRT argv uses the local codepage. Preserve Unicode paths from npm/PowerShell.
   int count = 0;
   auto wideArgs = CommandLineToArgvW(GetCommandLineW(), &count);
@@ -132,7 +133,9 @@ int main(int argc, char* argv[]) {
   for (auto& arg : utf8) args.push_back(arg.data());
   args.push_back(nullptr);
   return RunCommand(count, args.data());
-#else
-  return RunCommand(argc, argv);
-#endif
 }
+#else
+int main(int argc, char* argv[]) {
+  return RunCommand(argc, argv);
+}
+#endif
