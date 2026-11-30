@@ -961,9 +961,16 @@ static bool StrokeHasDashes(const Stroke* stroke) {
 // of the native conic/arc. That is visually equivalent but not the same geometry; callers that
 // need the exact arc form use RectToPathData() or EllipseToPathData() below.
 //
-// Changing a contour rule here means checking the two string emitters below as well: for the same
-// input they must keep the same start point, travel direction, endpoint order and closing
-// position, and the HTML tests in test/src/PAGXHtmlTest.cpp pin those properties.
+// The contour constraints every emitter in this file has to agree on are the start point, the
+// travel direction, the order in which edges and corners are visited, and where the contour
+// closes. Those are what a dash phase and a trim window measure, and the HTML tests in
+// test/src/PAGXHtmlTest.cpp pin them for the shapes they cover.
+//
+// They do not currently agree on everything. GeoToPathData() starts an Ellipse at 12 o'clock and
+// walks it as four cubics, while EllipseToPathData() below still starts at 9 o'clock with two
+// half-turn arcs; RectToPathData() keeps exact arcs where this emitter uses cubics. Those are
+// known, deliberate differences rather than an invariant. Changing a contour rule here therefore
+// means checking the two string emitters below by hand -- do not assume they move together.
 void GeoToPathData(const Element* element, NodeType type, PathData& pathData) {
   pathData = PathDataFromSVGString("");
   switch (type) {
@@ -1667,10 +1674,14 @@ void HTMLWriter::renderCSSDiv(HTMLBuilder& out, const GeoInfo& geo, const Fill* 
   out.closeTagSelfClosing();
 }
 
-// Returns the SVG `d` string for a geometry element. Used for clip paths and for the Merge
-// intersect base path; the visible fill/stroke path is emitted through GeoToPathData() instead.
-// The two representations differ (arcs against cubics, and the ellipse start point), so swapping
-// one for the other is a geometry change, not a refactor.
+// Returns the SVG `d` string for a geometry element by dispatching to the string emitters
+// (RectToPathData / EllipseToPathData / the Path and Polystar helpers). Its consumers are:
+//   - clip paths only: the outside-align stroke clip, and the Merge intersect clip for shapes 2..n;
+//   - the Merge intersect base path for shape 1, which is then filled and stroked, so its start
+//     point and travel direction are observable through the dash pattern.
+// Dashed rectangles do not come through here -- they call RectToPathData() directly.
+// The string emitters differ from GeoToPathData() (exact arcs against cubics, and the ellipse
+// start point), so swapping one for the other is a geometry change, not a refactor.
 std::string HTMLWriter::GeoToSVGPathData(const GeoInfo& geo) {
   if (!geo.modifiedPathData.empty()) {
     return geo.modifiedPathData;
