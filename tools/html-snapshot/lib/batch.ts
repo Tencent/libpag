@@ -7,7 +7,8 @@ import { throwIfCancelled } from './cli-lifecycle';
 import { writeFileAtomic } from './atomic-write';
 import { generateContactSheet, validatePreviewOptions, type ContactSheetItem, type ContactSheetResult } from './contact-sheet';
 
-import { launchBrowser, type EngineWrapper, type LaunchOptions } from './browser-engine';
+import { launchBrowser, type LaunchOptions } from './browser-engine';
+import { SharedBrowser } from './shared-browser';
 import { withConversionTask, type ConversionTask } from './conversion-task';
 import { portableWebsiteSnapshot } from './website-snapshot';
 import { runSnapshot } from './snapshot-runner';
@@ -96,8 +97,8 @@ export function collectBatchInputs(root: string, outputRoot = ''): string[] {
 // Build the in-process snapshot adapter. The returned function has the
 // same `(snapshotArgs) => SpawnCaptureResult` shape as
 // `pipeline.forkSnapshotCli`, but instead of forking `snapshot.js` it calls
-// `lib/snapshot-runner.ts` against the long-lived `engineHandle`.
-function makeInProcessSnapshot(engineHandle: EngineWrapper, website = false): SnapshotImpl {
+// `lib/snapshot-runner.ts` against the batch's shared browser.
+function makeInProcessSnapshot(browsers: SharedBrowser, website = false): SnapshotImpl {
   const fontPreparation = new FontPreparation();
   return async function inProcessSnapshot(
     snapshotArgs: BuildSnapshotArgsOptions,
@@ -111,14 +112,12 @@ function makeInProcessSnapshot(engineHandle: EngineWrapper, website = false): Sn
     const fail = (message: string): never => { throw new Error(message); };
     const cookieParams = (snapshotArgs.cookies || []).map(value => parseCookie('--cookie', value, fail));
     const headerPairs = (snapshotArgs.headers || []).map(value => parseHeader('--header', value, fail));
-    const { engine, browser } = engineHandle;
     const task = snapshotArgs.task!;
-    const owned = await task.own<EngineWrapper['browser']>(() => engine === 'playwright' ? browser.newContext() : browser.createBrowserContext(), context => context.close());
-    const context = owned.value;
+    const owned = await browsers.context(task);
     try {
       const warnings: string[] = [];
       let navigationError = '';
-      const result = await runSnapshot({ engine, browser: context }, targetUrl, {
+      const result = await runSnapshot(owned.value, targetUrl, {
         task,
         capturedResourcesOnly: website,
         beforeNavigate: website ? async page => {
@@ -333,10 +332,10 @@ export async function runBatchInputs(opts: RunBatchOptions, inputs: BatchInput[]
     return { processed, skipped, failed: 0, total };
   }
 
-  // Launch Chromium once.
-  const engineHandle = await launchBrowser({ ...opts.launchOptions, engine: opts.browserEngine });
-  const snapshotImpl = makeInProcessSnapshot(engineHandle, opts.website);
-  const abort = () => { void engineHandle.browser.close().catch(() => {}); };
+  // Replacement processes must inherit the same ZIP proxy and engine options.
+  const browsers = new SharedBrowser(() => launchBrowser({ ...opts.launchOptions, engine: opts.browserEngine }));
+  const snapshotImpl = makeInProcessSnapshot(browsers, opts.website);
+  const abort = () => { void browsers.close().catch(() => {}); };
   opts.signal?.addEventListener('abort', abort, { once: true });
   // Each input has its own deadline; an archive/HTTP owner's cancellation reaches all stages.
   const convert = async <T>(work: (task: ConversionTask) => Promise<T>): Promise<T> => {
@@ -367,6 +366,8 @@ export async function runBatchInputs(opts: RunBatchOptions, inputs: BatchInput[]
   const previewItems: ContactSheetItem[] = [];
 
   try {
+    opts.signal?.throwIfAborted();
+    await browsers.get();
     for (let i = 0; i < total; i++) {
       throwIfCancelled();
       opts.signal?.throwIfAborted();
@@ -455,7 +456,7 @@ export async function runBatchInputs(opts: RunBatchOptions, inputs: BatchInput[]
   } finally {
     opts.signal?.removeEventListener('abort', abort);
     try {
-      await engineHandle.browser.close();
+      await browsers.close();
     } catch (closeErr) {
       process.stderr.write(`browser close error: ${errMessage(closeErr)}\n`);
     }

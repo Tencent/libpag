@@ -82,6 +82,7 @@ const path = require('path');
 require('./ensure-built').ensureBuilt();
 
 const { launchBrowser, resolveEngine, SUPPORTED_ENGINES } = require('./dist/lib/browser-engine');
+const { SharedBrowser } = require('./dist/lib/shared-browser');
 const { ConversionTask, ConversionTimeoutError } = require('./dist/lib/conversion-task');
 const { CaptureLimitError } = require('./dist/lib/capture-budget');
 const { handleArchiveHttp } = require('./dist/lib/archive-http');
@@ -553,7 +554,9 @@ async function convertSnapshot(req, res, ctx, source, task) {
       try { result = (await runScenario(session, targetUrl, runOpts.scenario, runOpts))[0]; }
       finally { await owned.close(); }
     } else {
-      result = await runSnapshot(ctx.engineHandle, targetUrl, runOpts);
+      const scope = await ctx.browsers.context(task);
+      try { result = await runSnapshot(scope.value, targetUrl, runOpts); }
+      finally { await scope.close(); }
     }
 
     let pagx = null;
@@ -687,7 +690,7 @@ function makeUnexpectedHandler(res) {
 function handleHealth(req, res, ctx) {
   jsonResponse(res, 200, {
     status: 'ok',
-    engine: ctx.engineHandle.engine,
+    engine: ctx.engine,
     pagxBin: ctx.opts.pagxBin,
     pagxBinExists: ctx.pagxBinExists,
     activeRequests: ctx.activeRequests,
@@ -756,8 +759,9 @@ async function startServer(opts) {
   const archiveConcurrency = Number(process.env.HTML_SNAPSHOT_ARCHIVE_MAX_CONCURRENT || 2);
   if (!Number.isSafeInteger(archiveConcurrency) || archiveConcurrency <= 0) throw new Error('Invalid archive concurrency limit');
   log(`launching ${opts.browserEngine}…`);
-  const engineHandle = await launchBrowser({ engine: opts.browserEngine });
-  log(`browser ready (engine=${engineHandle.engine})`);
+  const browsers = new SharedBrowser(() => launchBrowser({ engine: opts.browserEngine }));
+  const { engine } = await browsers.get();
+  log(`browser ready (engine=${engine})`);
 
   // Probe the pagx binary up front so the operator gets one boot-time log
   // line instead of discovering on the first PAGX request that the binary
@@ -775,7 +779,7 @@ async function startServer(opts) {
     );
   }
 
-  const ctx = { engineHandle, opts, activeRequests: 0, pagxBinExists, archiveConcurrency, archiveControllers: new Set() };
+  const ctx = { browsers, engine, opts, activeRequests: 0, pagxBinExists, archiveConcurrency, archiveControllers: new Set() };
 
   const server = http.createServer((req, res) => dispatch(req, res, ctx));
 
@@ -810,7 +814,7 @@ async function startServer(opts) {
     // its end of the connection.
     await closeServer();
     try {
-      await engineHandle.browser.close();
+      await browsers.close();
       log('browser closed');
     } catch (closeErr) {
       log(`browser close error: ${errMessage(closeErr)}`);

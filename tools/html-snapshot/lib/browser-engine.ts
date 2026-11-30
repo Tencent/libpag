@@ -48,6 +48,7 @@ export type BrowserResponse = any;
 export interface EngineWrapper {
   browser: Browser;
   engine: EngineName;
+  openPage?: (options?: NewPageOptions) => Promise<Page>;
 }
 
 // Normalise `name` to one of SUPPORTED_ENGINES, falling back to the env var
@@ -233,6 +234,7 @@ export async function newPage(
   wrapperOrBrowser: EngineWrapper | Browser,
   opts?: NewPageOptions,
 ): Promise<Page> {
+  if (isWrapper(wrapperOrBrowser) && wrapperOrBrowser.openPage) return wrapperOrBrowser.openPage(opts);
   const { browser, engine } = unwrap(wrapperOrBrowser);
   const viewport = (opts && opts.viewport) || null;
   if (engine === 'playwright') {
