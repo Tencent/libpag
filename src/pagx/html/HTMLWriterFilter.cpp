@@ -94,7 +94,8 @@ bool HTMLWriter::NeedsMirrorTiling(const Layer* layer) {
 // HTMLWriter – filter defs
 //==============================================================================
 
-std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters) {
+std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters,
+                                        const Layer* layer) {
   if (filters.empty()) {
     return {};
   }
@@ -176,8 +177,8 @@ std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters
       }
       case NodeType::TextureFilter: {
         auto t = static_cast<const TextureFilter*>(f);
-        signature += CssFloatToString(t->sizeX) + "," + CssFloatToString(t->sizeY) + "," +
-                     CssFloatToString(t->radius) + "," + std::to_string(t->seed) + "," +
+        signature += FloatToString(t->sizeX) + "," + FloatToString(t->sizeY) + "," +
+                     FloatToString(t->radius) + "," + std::to_string(t->seed) + "," +
                      (t->clipToShape ? "1" : "0");
         break;
       }
@@ -186,6 +187,16 @@ std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters
     }
     signature += "|";
   }
+  float textureMargin = 0.0f;
+  for (const auto* filter : filters) {
+    if (filter->nodeType() == NodeType::TextureFilter) {
+      textureMargin += TextureFilterOutset(static_cast<const TextureFilter*>(filter));
+    }
+  }
+  auto bounds = layer->layoutBounds();
+  if (textureMargin > 0.0f) {
+    signature += FloatToString(bounds.width) + "," + FloatToString(bounds.height);
+  }
   auto cachedId = lookupFilterId(signature);
   if (!cachedId.empty()) {
     return "url(#" + cachedId + ")";
@@ -193,17 +204,20 @@ std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters
   std::string fid = _ctx->nextId("filter");
   _defs->openTag("filter");
   _defs->addAttr("id", fid);
-  float filterExtent = 50;
-  for (const auto* filter : filters) {
-    if (filter->nodeType() == NodeType::TextureFilter) {
-      filterExtent =
-          std::max(filterExtent, std::ceil(static_cast<const TextureFilter*>(filter)->radius));
+  auto extentX = 50.0f;
+  auto extentY = 50.0f;
+  if (textureMargin > 0.0f) {
+    if (bounds.width > 0.0f) {
+      extentX += std::ceil(textureMargin * 100.0f / bounds.width);
+    }
+    if (bounds.height > 0.0f) {
+      extentY += std::ceil(textureMargin * 100.0f / bounds.height);
     }
   }
-  _defs->addAttr("x", "-" + CssFloatToString(filterExtent) + "%");
-  _defs->addAttr("y", "-" + CssFloatToString(filterExtent) + "%");
-  _defs->addAttr("width", CssFloatToString(100.0f + 2.0f * filterExtent) + "%");
-  _defs->addAttr("height", CssFloatToString(100.0f + 2.0f * filterExtent) + "%");
+  _defs->addAttr("x", "-" + CssFloatToString(extentX) + "%");
+  _defs->addAttr("y", "-" + CssFloatToString(extentY) + "%");
+  _defs->addAttr("width", CssFloatToString(100.0f + 2.0f * extentX) + "%");
+  _defs->addAttr("height", CssFloatToString(100.0f + 2.0f * extentY) + "%");
   _defs->addAttr("color-interpolation-filters", "sRGB");
   _defs->closeTagStart();
 
@@ -448,13 +462,13 @@ std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters
         std::string noiseId = "textureNoise" + i;
         _defs->openTag("feTurbulence");
         _defs->addAttr("baseFrequency",
-                       CssFloatToString(frequencyX) + " " + CssFloatToString(frequencyY));
+                       FloatToString(frequencyX) + " " + FloatToString(frequencyY));
         _defs->addAttr("type", "fractalNoise");
         _defs->addAttr("numOctaves", "3");
         _defs->addAttr("seed", std::to_string(TextureSVGSeed(texture->seed)));
         _defs->addAttr("data-pagx-seed", std::to_string(texture->seed));
-        _defs->addAttr("data-pagx-size-x", CssFloatToString(sizeX));
-        _defs->addAttr("data-pagx-size-y", CssFloatToString(sizeY));
+        _defs->addAttr("data-pagx-size-x", FloatToString(sizeX));
+        _defs->addAttr("data-pagx-size-y", FloatToString(sizeY));
         _defs->addAttr("data-pagx-clip-to-shape", texture->clipToShape ? "true" : "false");
         _defs->addAttr("result", noiseId);
         _defs->closeTagSelfClosing();
@@ -463,26 +477,15 @@ std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters
         _defs->openTag("feDisplacementMap");
         _defs->addAttr("in", currentInput);
         _defs->addAttr("in2", noiseId);
-        _defs->addAttr("scale", CssFloatToString(2.0f * effectiveRadius));
+        _defs->addAttr("scale", FloatToString(2.0f * effectiveRadius));
         _defs->addAttr("xChannelSelector", "R");
         _defs->addAttr("yChannelSelector", "G");
         _defs->addAttr("result", displacedId);
         _defs->closeTagSelfClosing();
         if (texture->clipToShape) {
-          std::string validId = "textureValid" + i;
-          _defs->openTag("feComponentTransfer");
-          _defs->addAttr("in", displacedId);
-          _defs->addAttr("result", validId);
-          _defs->closeTagStart();
-          _defs->openTag("feFuncA");
-          _defs->addAttr("type", "discrete");
-          _defs->addAttr("tableValues", TextureClipAlphaTable());
-          _defs->closeTagSelfClosing();
-          _defs->closeTag();
-
           std::string clippedId = "textureClipped" + i;
           _defs->openTag("feComposite");
-          _defs->addAttr("in", validId);
+          _defs->addAttr("in", displacedId);
           _defs->addAttr("in2", currentInput);
           _defs->addAttr("operator", "atop");
           _defs->addAttr("result", clippedId);

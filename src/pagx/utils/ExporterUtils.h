@@ -34,6 +34,7 @@
 namespace pagx {
 
 class PAGXDocument;
+class TextureFilter;
 
 struct FillStrokeInfo {
   const Fill* fill = nullptr;
@@ -72,10 +73,8 @@ std::string EscapeCssFontFamily(const std::string& family);
  */
 uint32_t TextureSVGSeed(uint32_t seed);
 
-/**
- * Returns the 255-entry discrete alpha table used by TextureFilter clipToShape.
- */
-const std::string& TextureClipAlphaTable();
+// Returns the texture displacement margin in layer-local units.
+float TextureFilterOutset(const TextureFilter* filter);
 
 /**
  * Escapes a font-family value for safe emission inside a CSS declaration wrapped in single

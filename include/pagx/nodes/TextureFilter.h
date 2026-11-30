@@ -41,7 +41,7 @@ class TextureFilter : public LayerFilter {
   float sizeY = 25.0f;
 
   /**
-   * Maximum displacement in layer-local units, in [0, 100].
+   * Displacement radius in layer-local units, in [0, 100].
    */
   float radius = 20.0f;
 
@@ -51,7 +51,7 @@ class TextureFilter : public LayerFilter {
   uint32_t seed = 0;
 
   /**
-   * Preserve the input alpha while displacing RGB.
+   * Preserve the input alpha. Transparent displaced samples reveal the undisplaced input.
    */
   bool clipToShape = true;
 

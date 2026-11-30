@@ -409,7 +409,7 @@ class FilterMatcher {
     return kNoMatch;
   }
 
-  // ---- TextureFilter: feTurbulence -> feDisplacementMap [-> transfer -> atop]. ----
+  // ---- TextureFilter: feTurbulence -> feDisplacementMap [-> atop]. ----
   int matchTexture(int inputIndex, LayerFilter*& filter) {
     for (size_t i = 0; i < _graph.primitives.size(); i++) {
       auto& displacement = _graph.primitives[i];
@@ -454,13 +454,16 @@ class FilterMatcher {
       displacement.consumed = true;
       int output = static_cast<int>(i);
       int transferIndex = consumerNamed(output, "feComponentTransfer");
-      if (transferIndex >= 0) {
-        int compositeIndex = consumerNamed(transferIndex, "feComposite");
-        if (compositeIndex >= 0 &&
-            Trim(Attr(_graph.primitives[static_cast<size_t>(compositeIndex)].node, "operator")) ==
-                "atop") {
-          _graph.primitives[static_cast<size_t>(transferIndex)].consumed = true;
-          _graph.primitives[static_cast<size_t>(compositeIndex)].consumed = true;
+      int compositeIndex =
+          consumerNamed(transferIndex >= 0 ? transferIndex : output, "feComposite");
+      if (compositeIndex >= 0) {
+        auto& composite = _graph.primitives[static_cast<size_t>(compositeIndex)];
+        if (Trim(Attr(composite.node, "operator")) == "atop" &&
+            _graph.producerOf(composite.in2) == inputIndex) {
+          if (transferIndex >= 0) {
+            _graph.primitives[static_cast<size_t>(transferIndex)].consumed = true;
+          }
+          composite.consumed = true;
           texture->clipToShape = true;
           output = compositeIndex;
         }

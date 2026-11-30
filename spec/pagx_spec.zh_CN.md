@@ -1325,9 +1325,9 @@ SVG 的 `rotate(θ, cx, cy)` 可以用 `anchor="cx,cy"` 加只含线性部分（
 |------|------|--------|------|
 | `sizeX` | float | 25 | 图层局部坐标中的水平纹理单元尺寸，范围 [0, 100]；0 表示恒等 |
 | `sizeY` | float | 25 | 图层局部坐标中的垂直纹理单元尺寸，范围 [0, 100]；0 表示恒等 |
-| `radius` | float | 20 | 图层局部坐标中的最大位移，范围 [0, 100] |
+| `radius` | float | 20 | 图层局部坐标中的位移半径，范围 [0, 100] |
 | `seed` | uint32 | 0 | 确定纹理图案的随机种子 |
-| `clipToShape` | boolean | true | 位移 RGB 时保留输入 alpha |
+| `clipToShape` | boolean | true | 保留输入 alpha；位移后的透明样本露出原始输入 |
 
 ### 5.5 裁剪与遮罩（Clipping and Masking）
 

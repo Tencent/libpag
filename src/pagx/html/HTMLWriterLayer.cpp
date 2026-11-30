@@ -2276,7 +2276,7 @@ void HTMLWriter::writeLayer(HTMLBuilder& out, const Layer* layer, float parentAl
   }
 
   if (!layer->filters.empty() && !useMirrorTile) {
-    std::string filterCSS = writeFilterDefs(layer->filters);
+    std::string filterCSS = writeFilterDefs(layer->filters, layer);
     if (!filterCSS.empty()) {
       filterValues += filterCSS;
     }

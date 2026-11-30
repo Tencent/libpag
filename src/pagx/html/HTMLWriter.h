@@ -571,7 +571,7 @@ class HTMLWriter {
   float computeGeoPathLength(const GeoInfo& geo);
 
   // Filter defs
-  std::string writeFilterDefs(const std::vector<LayerFilter*>& filters);
+  std::string writeFilterDefs(const std::vector<LayerFilter*>& filters, const Layer* layer);
 
   // Returns true when the layer is a candidate for the 3x3 mirror-tile DOM emission path used
   // to approximate BlurFilter.tileMode=Mirror in HTML. The path requires a single BlurFilter

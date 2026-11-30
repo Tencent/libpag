@@ -1328,9 +1328,9 @@ Displaces the layer content with a procedural GPU noise texture.
 |-----------|------|---------|-------------|
 | `sizeX` | float | 25 | Horizontal texture cell size in layer-local units in [0, 100]; zero is identity |
 | `sizeY` | float | 25 | Vertical texture cell size in layer-local units in [0, 100]; zero is identity |
-| `radius` | float | 20 | Maximum displacement in layer-local units in [0, 100] |
+| `radius` | float | 20 | Displacement radius in layer-local units in [0, 100] |
 | `seed` | uint32 | 0 | Deterministic texture pattern selector |
-| `clipToShape` | boolean | true | Preserve the input alpha while displacing RGB |
+| `clipToShape` | boolean | true | Preserve the input alpha; transparent displaced samples reveal the undisplaced input |
 
 ### 5.5 Clipping and Masking
 
