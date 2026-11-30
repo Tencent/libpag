@@ -6,7 +6,7 @@ import { openAndSettlePage } from './page-loader';
 import { captureCurrentPage, type CaptureOptions, type CurrentStateResult } from './current-state';
 import { launchBrowser, type EngineWrapper, type Page, type CookieParam } from './browser-engine';
 import { StateResources } from './state-resources';
-import { saveDownloadedFonts } from './font-download';
+import { FontPreparation } from './font-download';
 
 export interface Target {
   css?: string;
@@ -396,6 +396,7 @@ async function captureScenario(
   }
   const { browser, engine } = engineHandle;
   const resourceCapture = new StateResources(engine, options.log, options.task!.capture);
+  const fontPreparation = options.downloadFonts ? new FontPreparation() : undefined;
   if (engine !== 'playwright' && scenario.steps.some(s => s.target?.role)) {
     throw new Error('Role locators require --browser-engine playwright');
   }
@@ -450,13 +451,9 @@ async function captureScenario(
               task, mirror, engine, extent: step.extent, timeoutMs: remaining(),
               inlineIconFonts: options.inlineIconFonts,
               imageDir: options.downloadImages ? options.imageDir : undefined,
+              fontDir: options.downloadFonts ? options.fontDir : undefined, fontPreparation,
               resources,
             }), name: step.name! };
-            if (options.downloadFonts) {
-              const fonts = new Map(Array.from(resources).filter(([, value]) => value.type === 'font')
-                .map(([url, value]) => [url, value.buffer]));
-              result.fonts = await saveDownloadedFonts(fonts, options.fontDir!, warning => result.warnings.push(warning));
-            }
             result.warnings = Array.from(new Set([...resourceCapture.warnings, ...readinessWarnings, ...result.warnings]));
             remaining();
             if (resourceCapture.epoch !== epoch || page.url() !== result.url) throw new Error('Document changed during capture');

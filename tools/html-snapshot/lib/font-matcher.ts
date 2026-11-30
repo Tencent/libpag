@@ -105,7 +105,10 @@ export class FontMatcher {
   match(request: HtmlFontRequest): FontTarget | null {
     // Preserve exact spelling here: normalized catalog collisions must not poison exact lookups.
     const key = JSON.stringify([request.families, fontRequestKey(request)]);
-    if (!this.requestCache.has(key)) this.requestCache.set(key, this.matchRequest(request));
+    if (!this.requestCache.has(key)) {
+      if (this.requestCache.size >= 4096) this.requestCache.clear();
+      this.requestCache.set(key, this.matchRequest(request));
+    }
     const target = this.requestCache.get(key);
     return target ? { ...target } : null;
   }
@@ -113,7 +116,10 @@ export class FontMatcher {
   private matchRequest(request: HtmlFontRequest): FontTarget | null {
     for (const candidate of request.families) {
       if (GENERIC_FAMILIES.has(normalizeName(candidate))) continue;
-      if (!this.familyCache.has(candidate)) this.familyCache.set(candidate, this.findFamily(candidate));
+      if (!this.familyCache.has(candidate)) {
+        if (this.familyCache.size >= 4096) this.familyCache.clear();
+        this.familyCache.set(candidate, this.findFamily(candidate));
+      }
       const family = this.familyCache.get(candidate);
       if (!family) continue;
       const faces = this.families.get(family)!;

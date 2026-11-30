@@ -26,10 +26,9 @@ import {
 } from './animation-capture';
 import {
   makeFontCaptureListener,
-  saveDownloadedFonts,
-  collectWebFontFaces,
-  decodeDataFont,
+  preparePageFonts,
   type SavedFont,
+  type FontPreparation,
 } from './font-download';
 import {
   saveDownloadedImages,
@@ -213,6 +212,7 @@ export interface RunSnapshotOptions {
   captureAnimations?: boolean;
   scrollReveal?: boolean;
   downloadFonts?: boolean;
+  fontPreparation?: FontPreparation;
   fontDir?: string;
   downloadImages?: boolean;
   imageDir?: string;
@@ -795,32 +795,8 @@ async function captureSnapshot(
     // the names the native typeface loader reads from the actual font files.
     let fonts: SavedFont[] = [];
     if (downloadFonts && fontDir) {
-      const faces = await evaluateJson(page, collectWebFontFaces, undefined, task) as Record<string, string>[];
-      const sources = faces.flatMap((face) => {
-        const urls = [...face.src.matchAll(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*?))\s*\)/gi)];
-        return urls.map((match) => ({
-          face,
-          url: new URL(match[1] || match[2] || match[3], face.base).href,
-        }));
-      });
-      for (const { url } of sources) {
-        if (url.startsWith('data:') && !fontBytesByUrl.has(url)) {
-          try { fontBytesByUrl.setLocal(url, decodeDataFont(url)); }
-          catch (err) { if (log) log(`inline font skipped: ${errMessage(err)}`); }
-        }
-      }
       if (!fontBytesByUrl.sealed) await fontBytesByUrl.drain(task, 'font-responses');
-      fonts = await bestEffortSave(saveDownloadedFonts, fontBytesByUrl, fontDir, log, 'font');
-      const aliases = sources.flatMap(({ face, url }) => {
-        const font = fonts.find((f) => f.url === url || f.urls?.includes(url));
-        return font ? [{
-          from: face['font-family'].replace(/^["']|["']$/g, ''),
-          to: font.family, weight: face['font-weight'], style: face['font-style'],
-        }] : [];
-      });
-      await page.evaluate((value: unknown) => {
-        (window as unknown as Record<string, unknown>).__pagxFontAliases = value;
-      }, aliases);
+      fonts = await preparePageFonts(page, fontBytesByUrl, fontDir, task, opts?.fontPreparation, log ?? undefined);
     }
 
     await installMeasuredLayout(page, engine, task, log ?? undefined);

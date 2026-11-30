@@ -30,7 +30,7 @@ import { ConversionTask, withConversionTask } from './conversion-task';
 import { ChildProcessError, type ChildProcessErrorInit } from './errors';
 import { prepareSnapshotFontReplacements } from './snapshot-fonts';
 import type { FontReplacement } from './snapshot-fonts';
-import type { AvailableFont } from './font-matcher';
+import type { AvailableFont, FontMatcher } from './font-matcher';
 
 // Recover the `<repo-root>/cmake-build-debug/pagx` path the way pagx import
 // does, so callers that don't pass --pagx-bin / $PAGX_BIN still hit the
@@ -124,7 +124,7 @@ export interface RunPagxImportOptions {
   pagxBin?: string;
   html?: string;
   log?: ((msg: string) => void) | null;
-  availableFonts?: AvailableFont[];
+  availableFonts?: AvailableFont[] | FontMatcher;
 }
 
 // Convenience wrapper: drop the snapshot HTML into a per-call temp dir,

@@ -42,8 +42,10 @@ import { errMessage } from './common';
 import { writeFileAtomic } from './atomic-write';
 import { makeCaptureListener, type CaptureLogger, type CaptureResponseListener } from './capture-listener';
 import { loadFontCodec } from './font-codec';
-import type { EngineName } from './browser-engine';
+import type { EngineName, Page } from './browser-engine';
 import type { CaptureBudget } from './capture-budget';
+import type { ConversionTask } from './conversion-task';
+import { evaluateJson } from './browser-transfer';
 
 const fsp = fs.promises;
 
@@ -305,6 +307,86 @@ export function collectWebFontFaces(): Record<string, string>[] {
   return out;
 }
 
+interface PreparedFont { sfnt: Buffer; hash: string; meta: FontMeta }
+
+/** Owned by one scenario or batch. URL aliases and output paths stay local to each page. */
+export class FontPreparation {
+  private readonly pending = new Map<string, Promise<PreparedFont | null>>();
+  private readonly prepared = new Map<string, PreparedFont>();
+  private readonly writes = new Map<string, Promise<void>>();
+  private retained = 0;
+  constructor(private maxRetained = 64 * 1024 * 1024) {}
+
+  prepare(raw: Buffer): Promise<PreparedFont | null> {
+    const key = crypto.createHash('sha256').update(raw).digest('hex');
+    const hit = this.prepared.get(key);
+    if (hit) return Promise.resolve(hit);
+    const pending = this.pending.get(key);
+    if (pending) return pending;
+    const decoding = toSfnt(raw).then(sfnt => {
+      if (!sfnt?.length) return null;
+      const result = { sfnt, hash: crypto.createHash('sha1').update(sfnt).digest('hex'), meta: readFontMeta(sfnt) };
+      if (sfnt.length <= this.maxRetained) {
+        while (this.retained + sfnt.length > this.maxRetained || this.prepared.size >= 4096) {
+          const oldest = this.prepared.entries().next().value!;
+          this.retained -= oldest[1].sfnt.length;
+          this.prepared.delete(oldest[0]);
+        }
+        this.prepared.set(key, result);
+        this.retained += sfnt.length;
+      }
+      return result;
+    }).finally(() => this.pending.delete(key));
+    this.pending.set(key, decoding);
+    return decoding;
+  }
+
+  async write(file: string, bytes: Buffer): Promise<void> {
+    if (fs.existsSync(file)) return;
+    let pending = this.writes.get(file);
+    if (!pending) {
+      pending = writeFileAtomic(file, bytes).finally(() => this.writes.delete(file));
+      this.writes.set(file, pending);
+    }
+    await pending;
+  }
+}
+
+export async function preparePageFonts(page: Page, captured: ReadonlyMap<string, Buffer>, directory: string,
+    task: ConversionTask, preparation?: FontPreparation, log?: CaptureLogger,
+    frozen?: ReadonlyMap<string, { url: string; buffer: Buffer }>): Promise<SavedFont[]> {
+  const faces = await evaluateJson(page, collectWebFontFaces, undefined, task);
+  const bytes = new Map(captured);
+  const sources: { url: string; face: Record<string, string> }[] = [];
+  for (const face of faces) {
+    for (const match of face.src.matchAll(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*?))\s*\)/gi)) {
+      try {
+        const source = new URL(match[1] || match[2] || match[3], face.base).href;
+        const asset = frozen?.get(source);
+        const url = asset?.url ?? source;
+        if (asset) bytes.set(url, asset.buffer);
+        else if (url.startsWith('data:') && !bytes.has(url)) bytes.set(url, decodeDataFont(url));
+        sources.push({ url, face });
+      } catch (error) { log?.(`invalid font source: ${errMessage(error)}`); }
+    }
+  }
+  let fonts: SavedFont[];
+  try { fonts = await saveDownloadedFonts(bytes, directory, log, preparation); }
+  catch (error) { log?.(`font download failed: ${errMessage(error)}`); return []; }
+  task.checkpoint();
+  const byUrl = new Map<string, SavedFont>();
+  for (const font of fonts) for (const url of font.urls ?? [font.url]) byUrl.set(url, font);
+  const aliases = sources.flatMap(({ face, url }) => {
+    const font = byUrl.get(url);
+    return font ? [{ from: face['font-family'].replace(/^["']|["']$/g, ''), to: font.family,
+      weight: face['font-weight'], style: face['font-style'], stretch: face['font-stretch'] }] : [];
+  });
+  await evaluateJson(page, (value: unknown) => {
+    (window as unknown as Record<string, unknown>).__pagxFontAliases = value;
+  }, aliases, task);
+  return fonts;
+}
+
 // Convert the captured `url -> Buffer` map into on-disk SFNT files under
 // `outDir`. Returns `[{ url, path, family, style }]` for the unique faces
 // captured. De-dupes by the decompressed SFNT's content hash so the same face
@@ -317,6 +399,7 @@ export async function saveDownloadedFonts(
   fontBytesByUrl: Map<string, Buffer> | null | undefined,
   outDir: string,
   logger?: CaptureLogger,
+  preparation = new FontPreparation(),
 ): Promise<SavedFont[]> {
   const log: CaptureLogger = typeof logger === 'function' ? logger : () => {};
   const entries = fontBytesByUrl ? Array.from(fontBytesByUrl.entries()) : [];
@@ -329,11 +412,8 @@ export async function saveDownloadedFonts(
   type Decoded = { url: string; sfnt: Buffer; hash: string; meta: ReturnType<typeof readFontMeta> };
   const decoded = await Promise.all(entries.map(async ([url, raw]): Promise<Decoded | null> => {
     try {
-      const sfnt = await toSfnt(raw);
-      if (!sfnt || !sfnt.length) return null;
-      const hash = crypto.createHash('sha1').update(sfnt).digest('hex');
-      const meta = readFontMeta(sfnt);
-      return { url, sfnt, hash, meta };
+      const prepared = await preparation.prepare(raw);
+      return prepared && { url, ...prepared };
     } catch (err) {
       log(`failed to save font ${url}: ${errMessage(err)}`);
       return null;
@@ -362,9 +442,7 @@ export async function saveDownloadedFonts(
   // observe a partial file.
   const results = await Promise.all(pending.map(async ({ url, urls, sfnt, filePath, meta }) => {
     try {
-      if (!fs.existsSync(filePath)) {
-        await writeFileAtomic(filePath, sfnt);
-      }
+      await preparation.write(filePath, sfnt);
       return { url, urls, path: filePath, family: meta.family, style: meta.style } as SavedFont;
     } catch (err) {
       log(`failed to save font ${url}: ${errMessage(err)}`);

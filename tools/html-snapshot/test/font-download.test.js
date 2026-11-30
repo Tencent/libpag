@@ -9,6 +9,7 @@ const {
   decodeDataFont,
   makeFontCaptureListener,
   saveDownloadedFonts,
+  FontPreparation,
 } = require('../dist/lib/font-download');
 
 // A throwaway buffer that is neither WOFF nor WOFF2 (so toSfnt returns it
@@ -168,6 +169,20 @@ describe('saveDownloadedFonts', () => {
     expect(saved[0].url).toBe('https://x/a.ttf');
     expect(fs.existsSync(saved[0].path)).toBe(true);
     expect(path.dirname(saved[0].path)).toBe(outDir);
+  });
+
+  test('coalesces simultaneous preparations and keeps manifests and directories page-local', async () => {
+    const preparation = new FontPreparation();
+    const face = fakeSfnt('REUSE');
+    const first = preparation.prepare(face);
+    expect(preparation.prepare(Buffer.from(face))).toBe(first);
+    expect(await preparation.prepare(face)).toBe(await first);
+    const a = await saveDownloadedFonts(new Map([['/first', face], ['/other', fakeSfnt('OTHER')]]), outDir, undefined, preparation);
+    const b = await saveDownloadedFonts(new Map([['/alias', Buffer.from(face)]]), path.join(outDir, 'second'), undefined, preparation);
+    expect(a).toHaveLength(2);
+    expect(b.map(font => font.urls)).toEqual([['/alias']]);
+    expect(fs.readFileSync(b[0].path)).toEqual(fs.readFileSync(a[0].path));
+    expect(a[0].path).not.toBe(b[0].path);
   });
 
   test('de-dupes identical bytes served from different URLs', async () => {

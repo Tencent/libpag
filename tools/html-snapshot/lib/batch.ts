@@ -11,6 +11,7 @@ import { launchBrowser, type EngineWrapper, type LaunchOptions } from './browser
 import { withConversionTask, type ConversionTask } from './conversion-task';
 import { portableWebsiteSnapshot } from './website-snapshot';
 import { runSnapshot } from './snapshot-runner';
+import { FontPreparation } from './font-download';
 import { errMessage } from './common';
 import { parseCookie, parseHeader } from './cli';
 import {
@@ -97,6 +98,7 @@ export function collectBatchInputs(root: string, outputRoot = ''): string[] {
 // `pipeline.forkSnapshotCli`, but instead of forking `snapshot.js` it calls
 // `lib/snapshot-runner.ts` against the long-lived `engineHandle`.
 function makeInProcessSnapshot(engineHandle: EngineWrapper, website = false): SnapshotImpl {
+  const fontPreparation = new FontPreparation();
   return async function inProcessSnapshot(
     snapshotArgs: BuildSnapshotArgsOptions,
   ): Promise<SpawnCaptureResult> {
@@ -144,6 +146,7 @@ function makeInProcessSnapshot(engineHandle: EngineWrapper, website = false): Sn
         reducedMotion: !snapshotArgs.captureAnimations,
         scrollReveal: snapshotArgs.scrollReveal,
         downloadFonts: snapshotArgs.downloadFonts,
+        fontPreparation,
         fontDir: snapshotArgs.fontDir,
         downloadImages: snapshotArgs.downloadImages,
         imageDir: snapshotArgs.imageDir,

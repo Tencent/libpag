@@ -271,10 +271,10 @@ export interface FontReplacement {
 }
 
 /** Match the available catalog before native conversion, keeping the snapshot unchanged. */
-export function prepareSnapshotFontReplacements(html: string, availableFonts: AvailableFont[]): {
+export function prepareSnapshotFontReplacements(html: string, availableFonts: AvailableFont[] | FontMatcher): {
   replacements: FontReplacement[]; mapping: FontMappingResult;
 } {
-  const matcher = new FontMatcher(availableFonts);
+  const matcher = availableFonts instanceof FontMatcher ? availableFonts : new FontMatcher(availableFonts);
   const { runs } = readSnapshot(html);
   const mapping = { replaced: 0, unmatched: 0, missingRequests: 0 };
   const replacements = new Map<string, FontReplacement>();

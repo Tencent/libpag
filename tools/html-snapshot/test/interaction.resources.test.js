@@ -70,6 +70,9 @@ test('captures lazy authenticated assets, relative font URLs and changed image b
   expect(results[1].html).toContain(blue.toString('base64'));
   expect(results[1].html).not.toContain(red.toString('base64'));
   expect(results[0].fonts.length).toBeGreaterThan(0);
+  expect(results[0].html).toContain(results[0].fonts[0].family);
+  expect(results[1].fonts[0].path).toBe(results[0].fonts[0].path);
+  expect(results[0].fonts[0].url).toBe(origin + '/font.woff2');
   expect(fs.existsSync(results[0].fonts[0].path)).toBe(true);
   expect(hits.every(hit=>hit.authorized)).toBe(true);
   expect(hits.filter(hit=>hit.url==='/image.png')).toHaveLength(2);

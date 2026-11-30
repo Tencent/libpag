@@ -618,8 +618,7 @@ export async function resolveIconFontSvgs(
       if (options?.capturedResourcesOnly && !url.startsWith('data:') && !options.capturedFonts?.has(url)) {
         throw new Error('Font was not captured by the website browser');
       }
-      const bytes = (options?.capturedResourcesOnly || options?.task?.readiness.status === 'partial') && options.capturedFonts?.has(url)
-        ? options.capturedFonts.get(url)! : await fetchFontBytes(url, options?.task);
+      const bytes = options?.capturedFonts?.get(url) ?? await fetchFontBytes(url, options?.task);
       const font = await parseFontBuffer(bytes);
       fontByUrl.set(url, font);
     } catch (err) {

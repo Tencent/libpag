@@ -10,7 +10,7 @@ import {
 } from './browser-snapshot';
 import { inlineIconFontsOnPage, ICON_FONT_INIT_SCRIPT } from './icon-font';
 import type { StateResource } from './state-resources';
-import type { SavedFont } from './font-download';
+import { preparePageFonts, type FontPreparation, type SavedFont } from './font-download';
 import type { SceneSource } from './paint-plan';
 import { installMeasuredLayout } from './text-layout';
 import { checkDocumentSize, evaluateJson } from './browser-transfer';
@@ -23,6 +23,8 @@ export interface CaptureOptions {
   inlineIconFonts?: boolean;
   resources?: Map<string, StateResource>;
   imageDir?: string;
+  fontDir?: string;
+  fontPreparation?: FontPreparation;
 }
 
 export interface CapturedBox {
@@ -481,7 +483,20 @@ async function renderPage(
     const sources = Object.fromEntries(Array.from(task.assets.referenced(captured.html).keys(), url => [url, url]));
     await evaluateJson(page, inlineExternalImages, sources, task);
     await page.evaluate(inlineCanvases);
-    if (options.inlineIconFonts !== false) await inlineIconFontsOnPage(page, { task: options.task });
+    const frozenFonts = new Map<string, { url: string; buffer: Buffer }>();
+    for (const [url, entry] of options.resources ?? []) {
+      if (entry.type === 'font') frozenFonts.set(task.assets.put(entry.buffer, entry.contentType), { url, buffer: entry.buffer });
+    }
+    // Inline font faces from source CSS are frozen too, and have no network request URL.
+    for (const [ref, asset] of task.assets.referenced(captured.html)) {
+      if (!frozenFonts.has(ref) && /font|opentype|truetype/i.test(asset.contentType)) {
+        frozenFonts.set(ref, { url: 'data:' + asset.contentType + ';base64,' + asset.buffer.toString('base64'), buffer: asset.buffer });
+      }
+    }
+    const fonts = options.fontDir ? await preparePageFonts(page, new Map(), options.fontDir, task, options.fontPreparation,
+      warning => warnings.push(warning), frozenFonts) : undefined;
+    if (options.inlineIconFonts !== false) await inlineIconFontsOnPage(page, { task, capturedResourcesOnly: true,
+      capturedFonts: new Map(Array.from(frozenFonts, ([ref, asset]) => [ref, asset.buffer])) });
     await page.evaluate(materializeDecorativePseudoElements);
     await installMeasuredLayout(page, mirror.engine, task, warning => warnings.push(warning));
     const snapshot = await task.assets.capture(page, (extent: string, table) => {
@@ -495,7 +510,7 @@ async function renderPage(
     for (const url of missing) warnings.push(`Uncaptured resource omitted: ${url}`);
     if (captured.webFonts?.length) warnings.push(
       'Web fonts require native font fallbacks; use pagx import --html-embed-fonts for a portable PAGX file.');
-    return { ...snapshot, warnings: Array.from(new Set(warnings)), url: captured.url };
+    return { ...snapshot, ...(fonts && { fonts }), warnings: Array.from(new Set(warnings)), url: captured.url };
   } finally { await owned.close(); }
 }
 
