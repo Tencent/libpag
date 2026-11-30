@@ -4639,12 +4639,57 @@ CLI_TEST(PAGXHtmlTest, AnimatedFontFamilyIsEscapedLikeTheStaticPath) {
   // The quote is escaped, and the characters that could leave the CSS string or the style element
   // are stripped rather than emitted.
   EXPECT_NE(html.find("O\\'Brien"), std::string::npos) << html;
-  auto styleStart = html.find("<style>");
-  auto styleEnd = html.find("</style>", styleStart);
-  ASSERT_NE(styleStart, std::string::npos);
-  ASSERT_NE(styleEnd, std::string::npos);
-  auto styleBody = html.substr(styleStart, styleEnd - styleStart);
-  EXPECT_EQ(styleBody.find("<script>"), std::string::npos) << styleBody;
+  // The payload closes <style> itself, so a check confined to the first style body would pass while
+  // the script sits right after it. The whole document has to stay script-free.
+  EXPECT_EQ(html.find("<script"), std::string::npos) << html;
+  EXPECT_EQ(CountOccurrences(html, "<style>"), CountOccurrences(html, "</style>")) << html;
+}
+
+// The mask geometry used to be targeted by a `#<id>` selector built from the authored Path id, so a
+// crafted id could close the <style> element. The tag carries a generated id and the declaration is
+// inline now, which keeps every character of the authored id out of the stylesheet.
+CLI_TEST(PAGXHtmlTest, AnimatedMaskPathIdNeverReachesTheStylesheet) {
+  const char* xml = R"(<pagx width="320" height="200">
+    <Layer left="0" right="0" top="0" bottom="0">
+      <Layer id="softMask" visible="false">
+        <Path id="x&lt;/style&gt;&lt;script&gt;alert(1)&lt;/script&gt;"
+              data="M 40 20 L 280 20 L 280 180 L 40 180 Z"/>
+        <Fill>
+          <LinearGradient startPoint="0.6,0.5" endPoint="1,0.5">
+            <ColorStop offset="0" color="#FFFFFFFF"/>
+            <ColorStop offset="1" color="#FFFFFF00"/>
+          </LinearGradient>
+        </Fill>
+      </Layer>
+      <Layer mask="@softMask" maskType="alpha">
+        <Rectangle position="160,100" size="240,160"/>
+        <Fill color="#2563EB"/>
+      </Layer>
+    </Layer>
+    <Animations>
+      <Animation id="softSlide" duration="60" frameRate="60" loop="loop">
+        <Object target="x&lt;/style&gt;&lt;script&gt;alert(1)&lt;/script&gt;">
+          <Channel name="point1.x" type="float">
+            <Key time="0" value="260" interpolation="linear"/>
+            <Key time="60" value="40"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadXMLAndConvert(xml, options);
+  ASSERT_FALSE(html.empty());
+  EXPECT_NE(html.find("mask-type:alpha"), std::string::npos) << html;
+  EXPECT_EQ(html.find("alert(1)"), std::string::npos) << html;
+  EXPECT_EQ(html.find("<script"), std::string::npos) << html;
+  EXPECT_EQ(CountOccurrences(html, "<style>"), CountOccurrences(html, "</style>")) << html;
+  // The mask path still animates, so the id is unused rather than merely dropped.
+  auto maskPathTag = FindTagContaining(html, "d=\"M40 20L280 20L280 180L40 180Z\"");
+  ASSERT_FALSE(maskPathTag.empty()) << html;
+  EXPECT_FALSE(AnimationNameOfTag(maskPathTag).empty()) << maskPathTag;
 }
 
 CLI_TEST(PAGXHtmlTest, UnreachableTailKeyDoesNotDriveTheSampling) {
@@ -5480,10 +5525,16 @@ CLI_TEST(PAGXHtmlTest, AnimationAlphaMaskKeepsSoftMaskInsteadOfClipPath) {
   // The mask keeps its paint and its own animatable geometry.
   EXPECT_NE(html.find("mask-type:alpha"), std::string::npos) << html;
   EXPECT_NE(html.find("maskContentUnits=\"userSpaceOnUse\""), std::string::npos) << html;
-  auto rule = KeyframesRuleNamed(html, "pagx_softPath_0");
+  // The mask path is the animation target and carries an inline declaration like every other one:
+  // the id stays out of the CSS, so an authored id can neither break the rule nor close <style>.
+  auto maskPathTag = FindTagContaining(html, "d=\"M40 20L300 20L300 180L40 180Z\"");
+  ASSERT_FALSE(maskPathTag.empty()) << html;
+  auto maskPathName = AnimationNameOfTag(maskPathTag);
+  ASSERT_FALSE(maskPathName.empty()) << maskPathTag;
+  auto rule = KeyframesRuleNamed(html, maskPathName);
   ASSERT_FALSE(rule.empty());
   EXPECT_NE(rule.find("d: path(\"M40 20L260 20L260 180L40 180Z\")"), std::string::npos) << rule;
-  EXPECT_NE(html.find("#softPath { animation: pagx_softPath_0"), std::string::npos) << html;
+  EXPECT_EQ(html.find("#softPath"), std::string::npos) << html;
 }
 
 // The weaver resolves a target by scanning the emitted body for `id="..."`. Text content that
@@ -5804,10 +5855,13 @@ CLI_TEST(PAGXHtmlTest, AnimationMaskPathOnUnnamedLayerKeepsKeyframes) {
   options.extractStyleSheet = false;
   auto html = LoadXMLAndConvert(xml, options);
   ASSERT_FALSE(html.empty());
-  // The masked layer had no authored id, so the exporter assigns one to route the bundle.
-  EXPECT_NE(html.find("id=\"animM"), std::string::npos) << html;
+  // The mask geometry is the animation target, so the masked layer needs no id of its own and the
+  // authored path id never reaches the CSS.
   EXPECT_NE(html.find("mask-image:url(#"), std::string::npos) << html;
-  EXPECT_NE(html.find("#softPath { animation: "), std::string::npos) << html;
+  auto maskPathTag = FindTagContaining(html, "d=\"M40 20L300 20L300 180L40 180Z\"");
+  ASSERT_FALSE(maskPathTag.empty()) << html;
+  EXPECT_FALSE(AnimationNameOfTag(maskPathTag).empty()) << maskPathTag;
+  EXPECT_EQ(html.find("#softPath"), std::string::npos) << html;
 }
 
 // The clip has to follow the mask layer's own transform: its position offsets every masked pixel,

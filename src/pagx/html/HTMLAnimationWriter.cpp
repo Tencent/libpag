@@ -133,6 +133,24 @@ std::string StripAtPrefix(const std::string& ref) {
   return ref;
 }
 
+// A coverage mask (Alpha / Luminance) is emitted as an inline <mask> whose geometry is a live SVG
+// subtree, so the animated mask path needs a tag of its own. A contour mask is a clip outline: its
+// animated geometry belongs to the masked element's `clip-path` instead.
+bool MaskPathHasOwnTag(const Layer* maskedLayer) {
+  return maskedLayer != nullptr && maskedLayer->maskType != MaskType::Contour;
+}
+
+// A generated DOM id must not collide with an authored one: the tag index keeps the first match, so
+// a collision silently attaches the keyframes to another element.
+std::string GenerateUnusedNodeId(const PAGXDocument& doc, HTMLWriterContext& ctx,
+                                 const std::string& prefix) {
+  std::string id = ctx.nextId(prefix);
+  while (doc.findNode(id) != nullptr) {
+    id = ctx.nextId(prefix);
+  }
+  return id;
+}
+
 Node* ResolveTargetNode(PAGXDocument& doc, const std::string& target) {
   if (target.empty()) {
     return nullptr;
@@ -1267,6 +1285,10 @@ struct DomTargetBundle {
   int rangeGlyphIndex = -1;
   bool composedGlyph = false;
   size_t glyphScope = 0;
+  // Set for a mask source bundle: the animated geometry lives inside the masked element's inline
+  // <mask>, on a tag of its own. The masked layer keeps a separate bundle, so its own channels are
+  // not consumed by the mask rule.
+  const Path* maskPath = nullptr;
   // Set when the layer's filter chain has stages CSS cannot rewrite per frame: the frame appends
   // this def to its own `blur()` / `drop-shadow()` chain.
   std::string residualFilterId = {};
@@ -3532,6 +3554,7 @@ std::vector<DomTargetBundle> GroupObjectsIntoDomBundles(
     }
     std::string domId;
     const Node* primaryHost = targetNode;
+    const Path* maskPath = nullptr;
     auto nType = targetNode->nodeType();
     bool composedTarget = false;
     for (size_t index = 0; index < ctx.animation.rangeSelectorGlyphs.size(); ++index) {
@@ -3704,8 +3727,20 @@ std::vector<DomTargetBundle> GroupObjectsIntoDomBundles(
       auto* pathNode = static_cast<const Path*>(targetNode);
       auto mIt = maskPathToLayer.find(pathNode);
       if (mIt != maskPathToLayer.end() && mIt->second != nullptr) {
-        primaryHost = mIt->second;
-        domId = primaryHost->id;
+        if (MaskPathHasOwnTag(mIt->second)) {
+          // A coverage mask paints inside the masked element's inline <mask> on a tag of its own.
+          // Keying that tag's bundle by the masked layer merged the layer's alpha / position /
+          // filter channels into the mask rule, which only rewrites `d` and dropped them.
+          maskPath = pathNode;
+          auto idIt = ctx.animation.elementIds.find(pathNode);
+          if (idIt != ctx.animation.elementIds.end()) {
+            domId = idIt->second;
+          }
+        } else {
+          // A contour mask is a clip outline, so its animated geometry lands on the masked element.
+          primaryHost = mIt->second;
+          domId = primaryHost->id;
+        }
       } else {
         auto idIt = ctx.animation.elementIds.find(pathNode);
         if (idIt != ctx.animation.elementIds.end()) {
@@ -3723,6 +3758,7 @@ std::vector<DomTargetBundle> GroupObjectsIntoDomBundles(
       DomTargetBundle b;
       b.domId = domId;
       b.primaryHost = primaryHost;
+      b.maskPath = maskPath;
       if (primaryHost != nullptr && primaryHost->nodeType() == NodeType::Layer) {
         auto residualIt = ctx.animation.residualFilterIds.find(primaryHost);
         if (residualIt != ctx.animation.residualFilterIds.end()) {
@@ -4896,9 +4932,24 @@ AnimatedTagIndex BuildAnimatedTagIndex(const HTMLWriterContext& ctx) {
 
 std::vector<BundleElement> FindBundleElementsForNode(
     const std::unordered_map<std::string, std::string>& tagIndex,
-    const AnimatedTagIndex& tagIndexByNode, const DomTargetBundle& bundle, size_t scope) {
+    const AnimatedTagIndex& tagIndexByNode, const DomTargetBundle& bundle, size_t scope,
+    const std::map<std::pair<const Path*, size_t>, std::string>& maskPathIds) {
   std::vector<BundleElement> elements = {};
   std::set<std::string> addedIds = {};
+  if (bundle.maskPath != nullptr) {
+    // A mask source renders once per mount inside the masked element's inline <mask>, and its id
+    // carries the mount scope, so only the id the writer recorded for this exact mount is a match.
+    auto idIt = maskPathIds.find({bundle.maskPath, scope});
+    if (idIt == maskPathIds.end()) {
+      return {};
+    }
+    auto nameIt = tagIndex.find(idIt->second);
+    if (nameIt == tagIndex.end()) {
+      return {};
+    }
+    elements.push_back({idIt->second, nameIt->second});
+    return elements;
+  }
   if (bundle.composedGlyph) {
     if (scope == bundle.glyphScope) {
       return FindBundleElements(tagIndex, bundle.domId);
@@ -5333,21 +5384,25 @@ void HTMLAnimationSession::ResolveAnimationTargets(
         auto maskIt = _maskPathToLayer.find(pathNode);
         if (maskIt != _maskPathToLayer.end() && maskIt->second != nullptr) {
           auto* hostLayer = maskIt->second;
-          // The masked layer id is the routing key of this bundle: without it the bundle resolves
-          // to no tag and the mask keyframes would be skipped. A masked layer that is not animated
-          // itself therefore still needs one, assigned here and restored by the destructor.
-          if (hostLayer->id.empty()) {
-            _restoredNodeIds.emplace_back(hostLayer, hostLayer->id);
-            hostLayer->id = _ctx.nextId("animM");
+          if (!MaskPathHasOwnTag(hostLayer)) {
+            // A contour mask is a clip outline: the animated geometry lands on the masked element's
+            // own `clip-path`, so that element carries the id its bundle is keyed by.
+            if (hostLayer->id.empty()) {
+              _restoredNodeIds.emplace_back(hostLayer, hostLayer->id);
+              hostLayer->id = _ctx.nextId("animM");
+            }
+            _ctx.animation.elementIds.emplace(hostLayer, hostLayer->id);
+          } else {
+            // The mask geometry animates on its own tag inside the inline <mask>, so that tag
+            // carries the id, not the masked layer. The id is generated rather than authored: it
+            // reaches the CSS text, where an authored id could break the rule or close the <style>
+            // element, and it has to survive the escaping an id attribute applies.
+            _ctx.animation.elementIds[pathNode] = GenerateUnusedNodeId(_doc, _ctx, "maskPath");
+            // Coverage masks keep their paint, so they are emitted as an inline <mask> whose
+            // geometry is animated instead of being reduced to a clip polygon.
+            _ctx.animation.maskPaths.insert(pathNode);
+            _ctx.animation.animatedMaskHosts.insert(hostLayer);
           }
-          // The host is registered like any animated node, so each render of it claims a distinct
-          // DOM id. A Composition mounted several times renders the same host layer several times,
-          // and each instance needs its own tag for its own keyframes.
-          _ctx.animation.elementIds.emplace(hostLayer, hostLayer->id);
-          // Coverage masks keep their paint, so they are emitted as an inline <mask> whose
-          // geometry is animated instead of being reduced to a clip polygon.
-          _ctx.animation.maskPaths.insert(pathNode);
-          _ctx.animation.animatedMaskHosts.insert(hostLayer);
         } else {
           std::string domId = !pathNode->id.empty() ? pathNode->id : StripAtPrefix(obj->target);
           if (domId.empty()) {
@@ -5526,8 +5581,8 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
     std::vector<std::pair<std::string, std::string>> emittedRules = {};
     std::unordered_map<const Text*, MixedLayoutCache> mixedLayouts;
     for (const auto& bundle : bundles) {
-      auto elements =
-          FindBundleElementsForNode(tagIndex.nameById, tagIndexByNode, bundle, mount.scope);
+      auto elements = FindBundleElementsForNode(tagIndex.nameById, tagIndexByNode, bundle,
+                                                mount.scope, _ctx.animation.maskPathIds);
       if (elements.empty()) {
         continue;
       }
@@ -5589,69 +5644,57 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
         chSet.steppedConflict = false;
       }
 
-      if (chSet.animatedMaskPath != nullptr) {
-        // The mask copy rendered in this mount's scope: a Composition mounted several times writes
-        // one inline <mask> per instance, each with its own path id and its own timeline.
-        auto idIt = _ctx.animation.maskPathIds.find({chSet.animatedMaskPath, mount.scope});
-        // A paused mount never advances, so its mask stays at the authored geometry the def already
-        // carries. Emitting the keyframes with `animation-play-state: paused` would look the same in
-        // a browser but not under a capture that drives every animation's currentTime, which is how
-        // the reference is sampled; leaving the mask static matches both.
-        if (idIt != _ctx.animation.maskPathIds.end()) {
-          // The mask is an inline SVG subtree, so its geometry animates on its own: emit `d` stops
-          // for the mask path and let the masked element keep its static style. A coverage mask
-          // must never be rewritten as a clip polygon, which would drop its paint.
-          const Frame windowStart = timing.bundleShiftFrames;
-          const Frame windowEnd = windowStart + timing.effectiveDuration;
-          std::set<Frame> stopTimes = {};
-          for (Frame t : chSet.keyTimes) {
-            if (t >= windowStart && t <= windowEnd) {
-              stopTimes.insert(t);
-            }
+      if (bundle.maskPath != nullptr) {
+        // A mask source renders inside the masked element's inline <mask>: its geometry animates on
+        // its own tag, with the same inline declaration every other target uses. A coverage mask
+        // must never be rewritten as a clip polygon, which would drop its paint.
+        const Frame windowStart = timing.bundleShiftFrames;
+        const Frame windowEnd = windowStart + timing.effectiveDuration;
+        std::set<Frame> stopTimes = {};
+        for (Frame t : chSet.keyTimes) {
+          if (t >= windowStart && t <= windowEnd) {
+            stopTimes.insert(t);
           }
-          for (Frame pin : chSet.holdPinTimes) {
-            if (pin > windowStart && pin <= windowEnd) {
-              stopTimes.insert(pin);
-            }
-          }
-          stopTimes.insert(windowStart);
-          stopTimes.insert(windowEnd);
-          if (pausedMount) {
-            // A paused mount holds one pose, mask geometry included: both stops sit on that frame,
-            // so a capture that drives `currentTime` cannot morph the mask (R47).
-            const Frame held = PausedPoseFrame(timing);
-            stopTimes = {held, held + 1};
-          }
-          std::string stops = {};
-          for (Frame t : stopTimes) {
-            std::string d = RebuildAnimatedPathSVGString(chSet.animatedMaskPath, chSet.maskPtX,
-                                                         chSet.maskPtY, t);
-            Frame relTime = (t >= windowStart) ? (t - windowStart) : 0;
-            // The mask writes `d` directly instead of going through the CSS emitters, so it has to
-            // carry its own timing: a hold key on a mask point used to be sampled like any other and
-            // the vertex crept toward the next key instead of jumping at the key after the hold.
-            std::string timingDecl = {};
-            AppendStopTimingFunction(chSet, timing, t, timingDecl);
-            std::string body = "d: path(\"" + d + "\");";
-            if (!timingDecl.empty()) {
-              body += " " + timingDecl + ";";
-            }
-            stops +=
-                "  " + FormatPercent(relTime, timing.effectiveDuration) + " { " + body + " }\n";
-          }
-          std::string kfName = MakeSafeKeyframesName(idIt->second, animCounter++);
-          keyframesCss += "@keyframes " + kfName + " {\n" + stops + "}\n";
-          keyframesCss +=
-              "#" + idIt->second + " { animation: " +
-              BuildAnimationShorthand(anim, kfName, timing, mount.offset, mount.scope != 0) +
-              "; }\n";
-          continue;
         }
-        if (idIt != _ctx.animation.maskPathIds.end()) {
-          // A mask bundle must not fall through to the generic emitters: they would turn the mask
-          // geometry into a `clip-path` on the host element.
-          continue;
+        for (Frame pin : chSet.holdPinTimes) {
+          if (pin > windowStart && pin <= windowEnd) {
+            stopTimes.insert(pin);
+          }
         }
+        stopTimes.insert(windowStart);
+        stopTimes.insert(windowEnd);
+        if (pausedMount) {
+          // A paused mount holds one pose, mask geometry included: both stops sit on that frame,
+          // so a capture that drives `currentTime` cannot morph the mask.
+          const Frame held = PausedPoseFrame(timing);
+          stopTimes = {held, held + 1};
+        }
+        std::string stops = {};
+        for (Frame t : stopTimes) {
+          std::string d =
+              RebuildAnimatedPathSVGString(bundle.maskPath, chSet.maskPtX, chSet.maskPtY, t);
+          Frame relTime = (t >= windowStart) ? (t - windowStart) : 0;
+          // The mask writes `d` directly instead of going through the CSS emitters, so it has to
+          // carry its own timing: a hold key on a mask point used to be sampled like any other and
+          // the vertex crept toward the next key instead of jumping at the key after the hold.
+          std::string timingDecl = {};
+          AppendStopTimingFunction(chSet, timing, t, timingDecl);
+          std::string body = "d: path(\"" + d + "\");";
+          if (!timingDecl.empty()) {
+            body += " " + timingDecl + ";";
+          }
+          stops += "  " + FormatPercent(relTime, timing.effectiveDuration) + " { " + body + " }\n";
+        }
+        // The mask path resolves to exactly one tag, so every rule of this bundle lands on it.
+        const std::string& maskId = elements.front().id;
+        std::string kfName = MakeSafeKeyframesName(maskId, animCounter++);
+        keyframesCss += "@keyframes " + kfName + " {\n" + stops + "}\n";
+        if (edits.animDecls.find(maskId) == edits.animDecls.end()) {
+          edits.idOrder.push_back(maskId);
+        }
+        edits.animDecls[maskId].push_back(
+            BuildAnimationShorthand(anim, kfName, timing, mount.offset, mount.scope != 0));
+        continue;
       }
 
       // One animated node can render into tags of different kinds (a Fill painting both a box and
