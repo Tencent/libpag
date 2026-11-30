@@ -18,6 +18,7 @@
 
 #include "pagx/html/importer/HTMLDetail.h"
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>

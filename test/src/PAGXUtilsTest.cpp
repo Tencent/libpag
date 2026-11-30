@@ -1136,6 +1136,22 @@ PAGX_TEST(PAGXUtilsTest, GetImagePNGDimensions_WithData) {
   EXPECT_EQ(h, 32);
 }
 
+PAGX_TEST(PAGXUtilsTest, GetImagePNGDimensions_UppercaseDataUriScheme) {
+  uint8_t png[] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00,
+                   0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x10,  // width = 16
+                   0x00, 0x00, 0x00, 0x20};                                     // height = 32
+  auto uri = pagx::ImageDataUri(png, sizeof(png));
+  ASSERT_EQ(uri.compare(0, 5, "data:"), 0);
+  uri.replace(0, 5, "DATA:");
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto image = doc->makeNode<pagx::Image>();
+  image->filePath = uri;
+  int w = 0, h = 0;
+  EXPECT_TRUE(pagx::GetImagePNGDimensions(image, &w, &h));
+  EXPECT_EQ(w, 16);
+  EXPECT_EQ(h, 32);
+}
+
 PAGX_TEST(PAGXUtilsTest, GetImagePNGDimensions_NeitherDataNorFile) {
   auto doc = pagx::PAGXDocument::Make(100, 100);
   auto image = doc->makeNode<pagx::Image>();

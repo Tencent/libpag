@@ -214,6 +214,44 @@ PAG_TEST(BaselineRegistrationTest, CachePublicationRecordsActualToolchain) {
   EXPECT_FALSE(std::filesystem::exists(instance.cacheToolchainPath + ".tmp"));
 }
 
+PAG_TEST(BaselineRegistrationTest, CachePublishedByAnotherToolchainIsRejected) {
+  BaselineCacheDirectory directory("CachePublishedByAnotherToolchainIsRejected");
+  ASSERT_TRUE(directory.prepare());
+  const std::string versions = "{\"suite\":{\"image\":\"v1\"}}\n";
+  ASSERT_TRUE(WriteBaselineTestFile(directory.baselinePath + "/version.json", versions));
+  ASSERT_TRUE(WriteBaselineTestFile(directory.cachePath + "/version.json", versions));
+  ASSERT_TRUE(
+      WriteBaselineTestFile(directory.cachePath + "/md5.json", "{\"suite\":{\"image\":\"d\"}}\n"));
+  ASSERT_TRUE(WriteBaselineTestFile(directory.cachePath + "/toolchain.txt",
+                                    "previous-toolchain Release\n"));
+
+  Baseline instance(directory.baselinePath, directory.cachePath, directory.outputPath);
+  EXPECT_FALSE(instance.compareMd5("suite/image", "d"));
+  auto stats = instance.comparisonStats();
+  EXPECT_EQ(stats.compared, 0u);
+  EXPECT_EQ(stats.versionSkipped, 0u);
+  EXPECT_EQ(stats.missingBaseline, 1u);
+}
+
+PAG_TEST(BaselineRegistrationTest, CachePublicationPublishesVersionBeforeMD5) {
+  BaselineCacheDirectory directory("CachePublicationPublishesVersionBeforeMD5");
+  ASSERT_TRUE(directory.prepare());
+  const std::string oldMD5 = "{\"suite\":{\"image\":\"old-digest\"}}\n";
+  ASSERT_TRUE(WriteBaselineTestFile(directory.cachePath + "/md5.json", oldMD5));
+  const std::string versions = "{\"suite\":{\"image\":\"v1\"}}\n";
+  ASSERT_TRUE(WriteBaselineTestFile(directory.baselinePath + "/version.json", versions));
+  Baseline instance(directory.baselinePath, directory.cachePath, directory.outputPath);
+  instance.outputMD5 = {{"suite", {{"image", "new-digest"}}}};
+  std::error_code error;
+  std::filesystem::create_directory(instance.cacheMD5Path + ".tmp", error);
+  ASSERT_FALSE(error);
+
+  EXPECT_FALSE(instance.writeCacheData());
+  EXPECT_FALSE(instance.cacheError.empty());
+  EXPECT_EQ(ReadBaselineTestFile(instance.cacheVersionPath), versions);
+  EXPECT_EQ(ReadBaselineTestFile(instance.cacheMD5Path), oldMD5);
+}
+
 PAG_TEST(BaselineRegistrationTest, CachePublicationFailureInvalidatesOldToolchain) {
   BaselineCacheDirectory directory("CachePublicationFailureInvalidatesOldToolchain");
   ASSERT_TRUE(directory.prepare());

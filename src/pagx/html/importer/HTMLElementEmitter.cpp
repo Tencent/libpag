@@ -57,7 +57,7 @@ namespace {
 // sources route through an SVG import directive rather than a raster image fill.
 bool IsExternalSvgSrc(const std::string& src) {
   if (src.size() <= 4) return false;
-  if (src.compare(0, 5, "data:") == 0) return false;
+  if (IsDataUri(src)) return false;
   return ToLower(src.substr(src.size() - 4)) == ".svg";
 }
 
@@ -315,10 +315,21 @@ std::string StripXmlProlog(std::string svg) {
 // the result is embedded as a document fragment rather than parsed as a document of its own.
 std::string DecodeSvgDataUri(const std::string& dataUri) {
   static const char* Prefix = "data:image/svg+xml";
-  if (dataUri.compare(0, std::strlen(Prefix), Prefix) != 0) return {};
+  const auto prefixLength = std::strlen(Prefix);
+  // RFC 3986 makes the scheme case-insensitive, and HTML lowercases nothing but tag/attribute
+  // names, so `DATA:IMAGE/SVG+XML` must decode exactly like the lower-case form.
+  if (dataUri.size() <= prefixLength || ToLower(dataUri.substr(0, prefixLength)) != Prefix) {
+    return {};
+  }
+  // The media type must end at a parameter separator or the payload, otherwise a longer type such
+  // as `data:image/svg+xmlz,...` would be accepted as SVG.
+  const char boundary = dataUri[prefixLength];
+  if (boundary != ';' && boundary != ',') {
+    return {};
+  }
   auto comma = dataUri.find(',');
   if (comma == std::string::npos) return {};
-  std::string meta = dataUri.substr(std::strlen(Prefix), comma - std::strlen(Prefix));
+  std::string meta = dataUri.substr(prefixLength, comma - prefixLength);
   if (ToLower(meta).find("base64") != std::string::npos) {
     auto data = DecodeBase64DataURI(dataUri);
     if (data == nullptr || data->size() == 0) return {};
@@ -359,10 +370,11 @@ bool IsSvgImportSource(const std::string& src, std::string* decoded = nullptr) {
 // Returns the media type declared by a `data:` URI, lower-cased and stripped of any parameters
 // (`;base64`, `;charset=…`). Empty when `uri` is not a data URI or carries no media type at all.
 std::string DeclaredDataUriMime(const std::string& uri) {
-  if (uri.compare(0, 5, "data:") != 0) return {};
+  if (!IsDataUri(uri)) return {};
+  auto colon = uri.find(':');
   auto comma = uri.find(',');
-  if (comma == std::string::npos) return {};
-  std::string meta = uri.substr(5, comma - 5);
+  if (comma == std::string::npos || comma < colon) return {};
+  std::string meta = uri.substr(colon + 1, comma - colon - 1);
   auto semicolon = meta.find(';');
   if (semicolon != std::string::npos) {
     meta = meta.substr(0, semicolon);
@@ -1635,7 +1647,7 @@ std::pair<int, int> HTMLParserContext::decodeImageNativeSize(const Image* image)
     auto data = tgfx::Data::MakeWithCopy(image->data->bytes(), image->data->size());
     codec = tgfx::ImageCodec::MakeFrom(std::move(data));
   } else if (!image->filePath.empty()) {
-    if (image->filePath.compare(0, 5, "data:") == 0) {
+    if (IsDataUri(image->filePath)) {
       auto decoded = DecodeBase64DataURI(image->filePath);
       if (decoded && decoded->size() > 0) {
         auto data = tgfx::Data::MakeWithCopy(decoded->bytes(), decoded->size());
@@ -1655,7 +1667,7 @@ Image* HTMLParserContext::registerImageResource(const std::string& imageSource) 
 }
 
 void HTMLParserContext::warnIfUnsupportedImageSource(const std::string& imageSource) {
-  bool isDataUri = imageSource.compare(0, 5, "data:") == 0;
+  bool isDataUri = IsDataUri(imageSource);
   std::string format = DeclaredDataUriMime(imageSource);
   if (format.empty() && !isDataUri) {
     // A file path / remote URL is read and decoded by the renderer itself, so there is no declared

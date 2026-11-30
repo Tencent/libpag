@@ -61,7 +61,16 @@ MAIN_COMMIT=$(git rev-parse --verify 'origin/main^{commit}')
 MAIN_VERSION=$(git show "$MAIN_COMMIT:test/baseline/version.json")
 
 CACHE_DIR="$WORKSPACE/test/baseline/.cache/$BACKEND_NAME"
-if [ -f "$CACHE_DIR/version.json" ] && [ -f "$CACHE_DIR/md5.json" ]; then
+# This script always builds Debug. A cache whose marker says otherwise was produced by a
+# different configuration (for example the Windows Release scripts in the same workspace), so
+# report it as stale and rebuild instead of reusing it. The exact compiler identity is verified
+# by the test binary, which treats a cache published by another toolchain as missing.
+CACHE_TOOLCHAIN=""
+if [ -f "$CACHE_DIR/toolchain.txt" ]; then
+  CACHE_TOOLCHAIN=$(tr -d '\r' < "$CACHE_DIR/toolchain.txt")
+fi
+if [ -f "$CACHE_DIR/version.json" ] && [ -f "$CACHE_DIR/md5.json" ] &&
+   [ -n "$CACHE_TOOLCHAIN" ] && [ "${CACHE_TOOLCHAIN% Debug}" != "$CACHE_TOOLCHAIN" ]; then
   CACHE_VERSION=$(cat "$CACHE_DIR/version.json")
   if [ "$MAIN_VERSION" = "$CACHE_VERSION" ]; then
     echo "Baseline cache for '$BACKEND_NAME' is up to date."

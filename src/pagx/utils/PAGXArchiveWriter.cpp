@@ -77,6 +77,9 @@ const char* ExternalReferenceReason(const std::string& filePath) {
 }
 
 bool IsAbsolutePath(const std::string& path) {
+  // URI references are never local absolute paths: the archive must not reserve an images/
+  // suffix taken from a remote or host-supplied reference. IsRelativeFilePath() also reports
+  // false for them, so this branch cannot be folded into the negation below.
   if (path.empty() || HasUriScheme(path)) {
     return false;
   }

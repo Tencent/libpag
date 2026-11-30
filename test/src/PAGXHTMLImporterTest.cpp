@@ -9570,6 +9570,23 @@ PAG_TEST(PAGXHTMLImporterTest, ImgSvgDataUriRoutesAsImportDirective) {
   EXPECT_FALSE(HasImagePatternFill(layer));
 }
 
+PAG_TEST(PAGXHTMLImporterTest, ImgMixedCaseSvgDataUriRoutesAsImportDirective) {
+  // The scheme and media type are case-insensitive per RFC 3986, and the DOM layer preserves
+  // attribute values verbatim, so an upper-case prefix must decode through the same path.
+  auto doc = ParseRaw(R"HTML(
+    <html><body style="width:50px;height:50px">
+      <img src="DATA:IMAGE/SVG+XML;base64,PHN2ZyB3aWR0aD0iMjQiIGhlaWdodD0iMjQiIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj4KICA8cGF0aCBkPSJNMjAgNkw5IDE3TDQgMTIiIHN0cm9rZT0iIzJFMTkxOSIgc3Ryb2tlLXdpZHRoPSIyIiBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS1saW5lam9pbj0icm91bmQiLz4KPC9zdmc+Cg=="
+           style="width:50px;height:50px"/>
+    </body></html>
+  )HTML");
+  ASSERT_NE(doc, nullptr);
+  ASSERT_FALSE(doc->layers.front()->children.empty());
+  auto* layer = doc->layers.front()->children.front();
+  EXPECT_EQ(layer->importDirective.format, "svg");
+  EXPECT_TRUE(layer->importDirective.source.empty());
+  EXPECT_NE(layer->importDirective.content.find("<path"), std::string::npos);
+}
+
 PAG_TEST(PAGXHTMLImporterTest, SvgDataUriPrologStrippedFromImportDirective) {
   // Hand-exported SVG files (Sketch / Figma / Illustrator) open with an `<?xml ... ?>` prolog, and
   // html-snapshot inlines them verbatim as data URIs. A prolog is only legal at the very start of a

@@ -238,8 +238,11 @@ CLI_TEST(ImageStorageTest, EmbedEmptyFilePathIsLeftAlone) {
 CLI_TEST(ImageStorageTest, EmbedMissingWindowsLocalPathsEmitWarnings) {
   ImageStorageOptions options = {};
   options.mode = ImageStorageMode::Embed;
+  // Network shares are deliberately excluded: reading a missing UNC path can block on SMB
+  // resolution in sandboxed CI. UNC classification is covered without I/O by
+  // PAGXUtilsTest.ResourcePathClassification.
   for (const std::string& source :
-       {R"(C:\pagx-missing-image.png)", R"(\\localhost\PAGXMissingShare\pagx-missing-image.png)",
+       {R"(C:\pagx-missing-image.png)", R"(C:\pagx-missing-dir\pagx-missing-image.png)",
         R"(\\?\C:\pagx-missing-image.png)"}) {
     auto doc = PAGXDocument::Make(100, 100);
     auto* image = AddImage(doc.get(), source);

@@ -51,7 +51,10 @@
 
 namespace pagx {
 
-static bool IsExternalFilePath(const std::string& filePath) {
+// A reference that needs host-supplied bytes. This is broader than IsLocalFilePath(): a remote
+// URL is external here (the host may download it) but not locally readable, so the two predicates
+// must not be merged.
+static bool IsExternalResourceReference(const std::string& filePath) {
   return !filePath.empty() && !IsDataUri(filePath);
 }
 
@@ -75,7 +78,7 @@ void PAGXDocument::appendExternalFilePaths(std::vector<std::string>* paths,
       if (image->data != nullptr) {
         continue;
       }
-      if (!IsExternalFilePath(image->filePath)) {
+      if (!IsExternalResourceReference(image->filePath)) {
         continue;
       }
       paths->push_back(image->filePath);
@@ -86,7 +89,7 @@ void PAGXDocument::appendExternalFilePaths(std::vector<std::string>* paths,
           mounted != mountedCompositions.end() && mounted->second == MountType::InlineImport &&
           (!layer->compositionFilePath.empty() || !layer->importDirective.source.empty());
       if ((layer->composition == nullptr || supersededInline) &&
-          IsExternalFilePath(layer->compositionFilePath)) {
+          IsExternalResourceReference(layer->compositionFilePath)) {
         if (chain.find(layer->compositionFilePath) == chain.end()) {
           paths->push_back(layer->compositionFilePath);
         }

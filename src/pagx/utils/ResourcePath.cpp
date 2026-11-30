@@ -34,33 +34,37 @@ bool HasDrivePrefix(const std::string& path) {
   return path.size() >= 2 && path[1] == ':' && IsAsciiAlpha(path[0]);
 }
 
-}  // namespace
-
-std::string GetUriScheme(const std::string& path) {
+// Returns the colon that terminates an RFC 3986 scheme, or npos when the path has no scheme.
+// Keeping the scan separate lets the boolean predicates avoid materializing the scheme string.
+size_t FindSchemeColon(const std::string& path) {
   auto colon = path.find(':');
   if (colon == std::string::npos || colon == 0) {
-    return {};
+    return std::string::npos;
   }
   auto separator = path.find_first_of("/\\");
   if (separator != std::string::npos && separator < colon) {
-    return {};
+    return std::string::npos;
   }
-  if (HasDrivePrefix(path)) {
-    return {};
-  }
-  if (!IsAsciiAlpha(path[0])) {
-    return {};
+  if (HasDrivePrefix(path) || !IsAsciiAlpha(path[0])) {
+    return std::string::npos;
   }
   for (size_t i = 1; i < colon; i++) {
     if (!IsSchemeCharacter(path[i])) {
-      return {};
+      return std::string::npos;
     }
   }
-  return path.substr(0, colon);
+  return colon;
+}
+
+}  // namespace
+
+std::string GetUriScheme(const std::string& path) {
+  auto colon = FindSchemeColon(path);
+  return colon == std::string::npos ? std::string() : path.substr(0, colon);
 }
 
 bool HasUriScheme(const std::string& path) {
-  return !GetUriScheme(path).empty();
+  return FindSchemeColon(path) != std::string::npos;
 }
 
 bool IsRelativeFilePath(const std::string& path) {

@@ -3279,6 +3279,19 @@ CLI_TEST(PAGXCliTest, Resolve_ExpandExternalSource) {
   EXPECT_FALSE(doc->hasUnresolvedImports());
 }
 
+CLI_TEST(PAGXCliTest, Resolve_JoinPathLeavesUrisAndAbsolutePathsAlone) {
+  // Shared classification: only a relative file path may be re-rooted against the document
+  // directory. A non-http scheme must not become baseDir + "ftp://..." either.
+  EXPECT_EQ(pagx::cli::JoinPath("/base/", "icon.svg"), "/base/icon.svg");
+  EXPECT_EQ(pagx::cli::JoinPath("/base/", "nested/icon.svg"), "/base/nested/icon.svg");
+  EXPECT_EQ(pagx::cli::JoinPath("/base/", "ftp://host/icon.svg"), "ftp://host/icon.svg");
+  EXPECT_EQ(pagx::cli::JoinPath("/base/", "mailto:icon@example.com"), "mailto:icon@example.com");
+  EXPECT_EQ(pagx::cli::JoinPath("/base/", "HTTP://host/icon.svg"), "HTTP://host/icon.svg");
+  EXPECT_EQ(pagx::cli::JoinPath("/base/", "C:/assets/icon.svg"), "C:/assets/icon.svg");
+  EXPECT_EQ(pagx::cli::JoinPath("/base/", R"(\\?\C:\assets\icon.svg)"),
+            R"(\\?\C:\assets\icon.svg)");
+}
+
 CLI_TEST(PAGXCliTest, Resolve_BoxedInlineSvgKeepsVisualWrapper) {
   auto imported = pagx::cli::ImportString(
       R"HTML(<html><body style="width:80px;height:80px">

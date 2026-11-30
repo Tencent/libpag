@@ -884,12 +884,12 @@ CLI_TEST(PAGXHtmlTest, ImageSourceReadableAbsoluteFileIsCopied) {
 CLI_TEST(PAGXHtmlTest, ImageSourceMissingAbsoluteFilesAreNotExposed) {
   pagx::HTMLExportOptions options;
   options.extractStyleSheet = false;
+  // Missing UNC paths are excluded on purpose: probing them can block on SMB resolution in
+  // sandboxed CI. ResourcePath tests cover UNC classification without file I/O.
   for (const std::string& source :
        {"/pagx-missing-image.png", "C:/pagx-missing-image.png", R"(C:\pagx-missing-image.png)",
         "C:pagx-missing-image.png", R"(\pagx-missing-image.png)",
-        R"(\\localhost\PAGXMissingShare\pagx-missing-image.png)",
-        "//localhost/PAGXMissingShare/pagx-missing-image.png", R"(\\?\C:\pagx-missing-image.png)",
-        R"(\\?\UNC\localhost\PAGXMissingShare\pagx-missing-image.png)"}) {
+        "C:/pagx-missing-dir/pagx-missing-image.png", R"(\\?\C:\pagx-missing-image.png)"}) {
     for (auto tileMode : {pagx::TileMode::Repeat, pagx::TileMode::Decal}) {
       auto html = ConvertToHTML(MakeImageSourceDocument(source, tileMode), options);
 
