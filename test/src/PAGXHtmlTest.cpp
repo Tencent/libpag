@@ -789,6 +789,100 @@ CLI_TEST(PAGXHtmlTest, ReversedDashedEllipseIsExportedAsTopStartedPath) {
   EXPECT_NEAR(path.points()[3].y, 100.0f, 0.01f);
 }
 
+// A reversed rounded rectangle starts at the right edge's upper tangent and rounds the top-right
+// corner counter-clockwise before walking the top edge towards the left. Reordering the edges
+// without reordering the corners would keep the sweep flag of a clockwise traversal, which turns
+// every corner inwards and offsets the dash pattern along the wrong contour.
+CLI_TEST(PAGXHtmlTest, ReversedDashedRoundedRectKeepsTheNativeContour) {
+  auto html = LoadXMLAndConvert(R"(
+    <pagx width="240" height="200">
+      <Layer width="240" height="200">
+        <Rectangle position="120,100" size="200,140" roundness="30" reversed="true"/>
+        <Stroke color="#000000" width="4" dashes="10,6"/>
+      </Layer>
+    </pagx>)");
+  ASSERT_FALSE(html.empty());
+  auto tag = FindTagContaining(html, "stroke-dasharray");
+  ASSERT_FALSE(tag.empty());
+  auto d = FindAttribute(tag, "d");
+  ASSERT_FALSE(d.empty());
+  auto path = pagx::PathDataFromSVGString(d);
+  ASSERT_GE(path.verbs().size(), 9u);
+  ASSERT_GE(path.points().size(), 16u);
+  EXPECT_EQ(path.verbs()[0], pagx::PathVerb::Move);
+  EXPECT_EQ(path.verbs().back(), pagx::PathVerb::Close);
+  // Start on the right edge's upper tangent: (x + w, y + roundness).
+  EXPECT_NEAR(path.points()[0].x, 220.0f, 0.01f);
+  EXPECT_NEAR(path.points()[0].y, 60.0f, 0.01f);
+  // The first segment rounds the top-right corner up to the top tangent, so its control point
+  // stays on the right edge and moves upwards; an inverted corner would move leftwards instead.
+  ASSERT_EQ(path.verbs()[1], pagx::PathVerb::Cubic);
+  EXPECT_NEAR(path.points()[1].x, 220.0f, 0.1f);
+  EXPECT_LT(path.points()[1].y, 60.0f);
+  EXPECT_NEAR(path.points()[3].x, 190.0f, 0.01f);
+  EXPECT_NEAR(path.points()[3].y, 30.0f, 0.01f);
+  // Then the top edge is walked towards the left.
+  ASSERT_EQ(path.verbs()[2], pagx::PathVerb::Line);
+  EXPECT_NEAR(path.points()[4].x, 50.0f, 0.01f);
+  EXPECT_NEAR(path.points()[4].y, 30.0f, 0.01f);
+}
+
+// The clockwise contour is unchanged: it leaves the same tangent downwards along the right edge.
+CLI_TEST(PAGXHtmlTest, DashedRoundedRectKeepsTheClockwiseContour) {
+  auto html = LoadXMLAndConvert(R"(
+    <pagx width="240" height="200">
+      <Layer width="240" height="200">
+        <Rectangle position="120,100" size="200,140" roundness="30"/>
+        <Stroke color="#000000" width="4" dashes="10,6"/>
+      </Layer>
+    </pagx>)");
+  ASSERT_FALSE(html.empty());
+  auto tag = FindTagContaining(html, "stroke-dasharray");
+  ASSERT_FALSE(tag.empty());
+  auto d = FindAttribute(tag, "d");
+  ASSERT_FALSE(d.empty());
+  auto path = pagx::PathDataFromSVGString(d);
+  ASSERT_GE(path.verbs().size(), 9u);
+  EXPECT_EQ(path.verbs()[0], pagx::PathVerb::Move);
+  EXPECT_NEAR(path.points()[0].x, 220.0f, 0.01f);
+  EXPECT_NEAR(path.points()[0].y, 60.0f, 0.01f);
+  ASSERT_EQ(path.verbs()[1], pagx::PathVerb::Line);
+  EXPECT_NEAR(path.points()[1].x, 220.0f, 0.01f);
+  EXPECT_NEAR(path.points()[1].y, 140.0f, 0.01f);
+  ASSERT_EQ(path.verbs()[2], pagx::PathVerb::Cubic);
+  EXPECT_NEAR(path.points()[4].x, 190.0f, 0.01f);
+  EXPECT_NEAR(path.points()[4].y, 170.0f, 0.01f);
+}
+
+// A zero-roundness reversed rectangle keeps its top-right start and its plain edge order.
+CLI_TEST(PAGXHtmlTest, ReversedDashedSquareRectKeepsTheTopRightStart) {
+  auto html = LoadXMLAndConvert(R"(
+    <pagx width="240" height="200">
+      <Layer width="240" height="200">
+        <Rectangle position="120,100" size="200,140" reversed="true"/>
+        <Stroke color="#000000" width="4" dashes="10,6"/>
+      </Layer>
+    </pagx>)");
+  ASSERT_FALSE(html.empty());
+  auto tag = FindTagContaining(html, "stroke-dasharray");
+  ASSERT_FALSE(tag.empty());
+  auto d = FindAttribute(tag, "d");
+  ASSERT_FALSE(d.empty());
+  auto path = pagx::PathDataFromSVGString(d);
+  ASSERT_GE(path.verbs().size(), 5u);
+  ASSERT_GE(path.points().size(), 4u);
+  EXPECT_EQ(path.verbs()[0], pagx::PathVerb::Move);
+  EXPECT_EQ(path.verbs().back(), pagx::PathVerb::Close);
+  EXPECT_NEAR(path.points()[0].x, 220.0f, 0.01f);
+  EXPECT_NEAR(path.points()[0].y, 30.0f, 0.01f);
+  EXPECT_NEAR(path.points()[1].x, 20.0f, 0.01f);
+  EXPECT_NEAR(path.points()[1].y, 30.0f, 0.01f);
+  EXPECT_NEAR(path.points()[2].x, 20.0f, 0.01f);
+  EXPECT_NEAR(path.points()[2].y, 170.0f, 0.01f);
+  EXPECT_NEAR(path.points()[3].x, 220.0f, 0.01f);
+  EXPECT_NEAR(path.points()[3].y, 170.0f, 0.01f);
+}
+
 CLI_TEST(PAGXHtmlTest, GeometryPolystar) {
   auto html =
       LoadAndConvert(ProjectPath::Absolute("resources/pagx_to_html/geometry_polystar.pagx"));

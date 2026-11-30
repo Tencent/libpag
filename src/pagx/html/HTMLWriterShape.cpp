@@ -1089,20 +1089,22 @@ std::string RectToPathData(const Rectangle* r) {
   float rn = std::min(r->roundness, std::min(w / 2, h / 2));
   std::string d;
   if (r->reversed) {
-    // Counter-clockwise from top-right, starting just past the top-right round corner.
+    // Counter-clockwise from the right edge's upper tangent: round the top-right corner first and
+    // then walk the top edge leftwards, which is the order the native contour uses. Keeping the
+    // sweep flag at 0 while walking the edges in the clockwise order instead would turn every
+    // corner inwards, so the whole traversal order has to follow the direction.
     d += "M" + CssFloatToString(x + w) + "," + CssFloatToString(y + rn);
-    d += "V" + CssFloatToString(y + h - rn);
     d += "A" + CssFloatToString(rn) + "," + CssFloatToString(rn) + " 0 0 0 " +
-         CssFloatToString(x + w - rn) + "," + CssFloatToString(y + h);
+         CssFloatToString(x + w - rn) + "," + CssFloatToString(y);
     d += "H" + CssFloatToString(x + rn);
     d += "A" + CssFloatToString(rn) + "," + CssFloatToString(rn) + " 0 0 0 " + CssFloatToString(x) +
-         "," + CssFloatToString(y + h - rn);
-    d += "V" + CssFloatToString(y + rn);
+         "," + CssFloatToString(y + rn);
+    d += "V" + CssFloatToString(y + h - rn);
     d += "A" + CssFloatToString(rn) + "," + CssFloatToString(rn) + " 0 0 0 " +
-         CssFloatToString(x + rn) + "," + CssFloatToString(y);
+         CssFloatToString(x + rn) + "," + CssFloatToString(y + h);
     d += "H" + CssFloatToString(x + w - rn);
     d += "A" + CssFloatToString(rn) + "," + CssFloatToString(rn) + " 0 0 0 " +
-         CssFloatToString(x + w) + "," + CssFloatToString(y + rn);
+         CssFloatToString(x + w) + "," + CssFloatToString(y + h - rn);
     d += "Z";
   } else {
     // Clockwise from top-right, starting just past the top-right round corner (SkRRect
