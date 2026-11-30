@@ -10254,6 +10254,9 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
   auto sharedBudget = std::make_shared<SVGExportBudget>(budget);
   ScopedAllocationBudget sourceBudget(sharedBudget);
   if (!ValidateReachableInput(&doc, options, sharedBudget)) {
+    if (warnings != nullptr) {
+      warnings->push_back(sharedBudget->failureReason());
+    }
     if (options.diagnostics != nullptr) {
       SVGDiagnostic diagnostic = {};
       diagnostic.reasonCode = sharedBudget->failureReason().find("budget exceeded") == 0

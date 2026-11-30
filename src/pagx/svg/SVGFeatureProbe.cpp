@@ -224,8 +224,8 @@ class SVGInputValidator {
       if (options.animation.policy == SVGAnimationPolicy::BestEffort) {
         return true;
       }
-      budget->reject("invalid reachable animation clock", scopes[scopeIndex].path,
-                     driver.animation);
+      budget->reject("animation has a non-positive duration or invalid timing",
+                     scopes[scopeIndex].path, driver.animation);
       return false;
     }
     for (const auto* object : driver.animation->objects) {
