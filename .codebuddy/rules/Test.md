@@ -58,7 +58,7 @@ cmake --build cmake-build-debug --target PAGFullTest_OpenGL
 - 配置：Windows 上使用 `-DPAG_USE_D3D12=ON`；`-DPAG_D3D12_USE_WARP=ON` 固定 WARP，硬件优先时不加该选项。
 - 目标：`PAGFullTest_D3D12`、`PAGUnitTest_D3D12`、`UpdateBaseline_D3D12`。MSVC 可直接构建，但私有访问套件会被编译掉；完整覆盖使用 clang-cl。
 - 缓存：硬件优先为 `test/baseline/.cache/d3d12/`，固定 WARP 为 `test/baseline/.cache/d3d12-warp/`，由 `PAG_BACKEND_NAME` 决定。
-- 本机没有对应 `md5.json` 时，截图比较会按"版本变更"跳过，测试全绿不代表像素已校验。D3D12 的接受结果只能由用户执行 `/accept-baseline USE_D3D12` 或 `USE_D3D12_WARP` 生成。
+- 对应 `md5.json`、`toolchain.txt` 或版本台账缺失、不完整，或工具链标记与当前二进制不匹配时，原生截图比较会失败并在 `test/out` 输出截图，不再把缺失缓存当作"版本变更"静默跳过。完整且工具链匹配的缓存仍保留正常的版本变更跳过逻辑，因此测试全绿不代表每张图均已比较像素。D3D12 的接受结果只能由用户执行 `/accept-baseline USE_D3D12` 或 `USE_D3D12_WARP` 生成。
 - `PAGBlendD3D12Test`、`D3D12Test` 的新 key 在未接受前应保持失败并在 `test/out` 输出截图，不要跳过。
 - `PAG_USE_C=ON` 时测试目标会编译并链接 `test/c/CApiCheck.c`，用于校验公共 C 头对真实 C 消费者的兼容性。
 
