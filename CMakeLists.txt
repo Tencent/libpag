@@ -1359,9 +1359,12 @@ if (PAG_BUILD_TESTS)
     if (MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         set(PAG_TEST_COMPILER_NAME "clang-cl")
     endif ()
+    set(PAG_TEST_TOOLCHAIN "${PAG_TEST_COMPILER_NAME} $<CONFIG>")
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/baseline-toolchain-$<CONFIG>.txt"
+            CONTENT "${PAG_TEST_TOOLCHAIN}\n")
     set_property(SOURCE test/src/utils/Baseline.cpp test/src/BaselineRegistrationTest.cpp
             APPEND PROPERTY COMPILE_DEFINITIONS
-            "PAG_BASELINE_TOOLCHAIN=\"${PAG_TEST_COMPILER_NAME} $<CONFIG>\"")
+            "PAG_BASELINE_TOOLCHAIN=\"${PAG_TEST_TOOLCHAIN}\"")
     list(APPEND PAG_TEST_DEFINES ${PAG_DEFINES} PAG_BACKEND_NAME="${PAG_BACKEND_NAME}")
     if (FFAVC_LIB)
         list(APPEND PAG_TEST_DEFINES PAG_HAS_EXTERNAL_FFAVC)

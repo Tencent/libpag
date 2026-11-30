@@ -58,7 +58,13 @@ class BaselineCacheDirectory {
       return false;
     }
     std::filesystem::create_directories(cachePath, error);
-    return !error;
+    if (error) {
+      return false;
+    }
+    std::ofstream marker(cachePath + "/toolchain.txt");
+    marker << PAG_BASELINE_TOOLCHAIN << std::endl;
+    marker.close();
+    return !marker.fail();
   }
 
   const std::string rootPath;
@@ -68,11 +74,22 @@ class BaselineCacheDirectory {
 };
 
 static bool WriteBaselineTestFile(const std::string& path, const std::string& contents) {
-  std::ofstream file(path);
+  std::ofstream file(path, std::ios::binary);
   file << contents;
   file.close();
   return !file.fail();
 }
+
+#if !defined(__EMSCRIPTEN__)
+static bool WriteVersionChangeCache(const BaselineCacheDirectory& directory) {
+  return WriteBaselineTestFile(directory.baselinePath + "/version.json",
+                               "{\"suite\":{\"image\":\"v2\"}}\n") &&
+         WriteBaselineTestFile(directory.cachePath + "/version.json",
+                               "{\"suite\":{\"image\":\"v1\"}}\n") &&
+         WriteBaselineTestFile(directory.cachePath + "/md5.json",
+                               "{\"suite\":{\"image\":\"old-digest\"}}\n");
+}
+#endif
 
 static std::string ReadBaselineTestFile(const std::string& path) {
   std::ifstream file(path);
@@ -150,7 +167,9 @@ CLI_PIXEL_TEST(BaselineCliRegistrationTest, RegisteredCommandIsRecognizedBeforeC
 
 #if !defined(UPDATE_BASELINE) && defined(PAG_TEST_ACCESS_PRIVATE)
 PAG_TEST(BaselineRegistrationTest, CountsComparisonsWithoutChangingExpectedValues) {
-  Baseline instance("/missing/baseline", "/missing/cache", "/missing/output");
+  BaselineCacheDirectory directory("CountsComparisonsWithoutChangingExpectedValues");
+  ASSERT_TRUE(directory.prepare());
+  Baseline instance(directory.baselinePath, directory.cachePath, directory.outputPath);
   instance.baselineVersions = {{"suite", {{"image", "v1"}}}};
   instance.cacheVersions = instance.baselineVersions;
   instance.cacheMD5 = {{"suite", {{"image", "expected"}}}};
@@ -165,7 +184,9 @@ PAG_TEST(BaselineRegistrationTest, CountsComparisonsWithoutChangingExpectedValue
 }
 
 PAG_TEST(BaselineRegistrationTest, CountsAcceptedVersionChangesSeparately) {
-  Baseline instance("/missing/baseline", "/missing/cache", "/missing/output");
+  BaselineCacheDirectory directory("CountsAcceptedVersionChangesSeparately");
+  ASSERT_TRUE(directory.prepare());
+  Baseline instance(directory.baselinePath, directory.cachePath, directory.outputPath);
   instance.baselineVersions = {{"suite", {{"image", "v2"}}}};
   instance.cacheVersions = {{"suite", {{"image", "v1"}}}};
   instance.cacheMD5 = {{"suite", {{"image", "expected"}}}};
@@ -182,19 +203,38 @@ PAG_TEST(BaselineRegistrationTest, RejectsMissingRegisteredBaseline) {
   EXPECT_EQ(instance.comparisonStats().missingBaseline, 1u);
 }
 
-PAG_TEST(BaselineRegistrationTest, MissingCacheIsNotAnAcceptedWebVersionChange) {
-  Baseline instance("/missing/baseline", "/missing/cache", "/missing/output");
+PAG_TEST(BaselineRegistrationTest, MissingCacheIsNotAnAcceptedVersionChange) {
+  BaselineCacheDirectory directory("MissingCacheIsNotAnAcceptedVersionChange");
+  ASSERT_TRUE(directory.prepare());
+  Baseline instance(directory.baselinePath, directory.cachePath, directory.outputPath);
   instance.baselineVersions = {{"suite", {{"image", "v2"}}}};
-#if defined(__EMSCRIPTEN__)
+  instance.cacheVersions = {{"suite", {{"image", "v1"}}}};
   EXPECT_FALSE(instance.compareMd5("suite/image", "actual"));
   EXPECT_EQ(instance.comparisonStats().missingBaseline, 1u);
-#else
-  EXPECT_TRUE(instance.compareMd5("suite/image", "actual"));
-  EXPECT_EQ(instance.comparisonStats().versionSkipped, 1u);
-#endif
+  EXPECT_EQ(instance.comparisonStats().versionSkipped, 0u);
   instance.cacheVersions = instance.baselineVersions;
   EXPECT_FALSE(instance.compareMd5("suite/image", "actual"));
   EXPECT_EQ(instance.comparisonStats().compared, 0u);
+}
+
+PAG_TEST(BaselineRegistrationTest, TruncatedCacheMD5IsNotAnAcceptedVersionChange) {
+  BaselineCacheDirectory directory("TruncatedCacheMD5IsNotAnAcceptedVersionChange");
+  ASSERT_TRUE(directory.prepare());
+  ASSERT_TRUE(WriteBaselineTestFile(directory.baselinePath + "/version.json",
+                                    "{\"suite\":{\"image\":\"v2\"}}\n"));
+  ASSERT_TRUE(WriteBaselineTestFile(directory.cachePath + "/version.json",
+                                    "{\"suite\":{\"image\":\"v1\"}}\n"));
+  ASSERT_TRUE(WriteBaselineTestFile(directory.cachePath + "/md5.json",
+                                    "{\"suite\":{\"image\":\"old-digest"));
+
+  Baseline reader(directory.baselinePath, directory.cachePath, directory.outputPath);
+  EXPECT_FALSE(reader.cacheToolchainMismatch);
+  EXPECT_TRUE(reader.cacheMD5.empty());
+  EXPECT_FALSE(reader.compareMd5("suite/image", "old-digest"));
+  auto stats = reader.comparisonStats();
+  EXPECT_EQ(stats.compared, 0u);
+  EXPECT_EQ(stats.versionSkipped, 0u);
+  EXPECT_EQ(stats.missingBaseline, 1u);
 }
 
 PAG_TEST(BaselineRegistrationTest, CachePublicationRecordsActualToolchain) {
@@ -214,31 +254,95 @@ PAG_TEST(BaselineRegistrationTest, CachePublicationRecordsActualToolchain) {
   EXPECT_FALSE(std::filesystem::exists(instance.cacheToolchainPath + ".tmp"));
 }
 
+#if !defined(__EMSCRIPTEN__)
 PAG_TEST(BaselineRegistrationTest, CachePublishedByAnotherToolchainIsRejected) {
   BaselineCacheDirectory directory("CachePublishedByAnotherToolchainIsRejected");
   ASSERT_TRUE(directory.prepare());
-  const std::string versions = "{\"suite\":{\"image\":\"v1\"}}\n";
-  ASSERT_TRUE(WriteBaselineTestFile(directory.baselinePath + "/version.json", versions));
-  ASSERT_TRUE(WriteBaselineTestFile(directory.cachePath + "/version.json", versions));
-  ASSERT_TRUE(
-      WriteBaselineTestFile(directory.cachePath + "/md5.json", "{\"suite\":{\"image\":\"d\"}}\n"));
+  ASSERT_TRUE(WriteVersionChangeCache(directory));
   ASSERT_TRUE(WriteBaselineTestFile(directory.cachePath + "/toolchain.txt",
                                     "previous-toolchain Release\n"));
 
   Baseline instance(directory.baselinePath, directory.cachePath, directory.outputPath);
-  EXPECT_FALSE(instance.compareMd5("suite/image", "d"));
+  EXPECT_FALSE(instance.compareMd5("suite/image", "old-digest"));
   auto stats = instance.comparisonStats();
   EXPECT_EQ(stats.compared, 0u);
   EXPECT_EQ(stats.versionSkipped, 0u);
   EXPECT_EQ(stats.missingBaseline, 1u);
 }
 
+PAG_TEST(BaselineRegistrationTest, MissingToolchainMarkerIsNotAnAcceptedVersionChange) {
+  BaselineCacheDirectory directory("MissingToolchainMarkerIsNotAnAcceptedVersionChange");
+  ASSERT_TRUE(directory.prepare());
+  ASSERT_TRUE(WriteVersionChangeCache(directory));
+  std::error_code error;
+  ASSERT_TRUE(std::filesystem::remove(directory.cachePath + "/toolchain.txt", error));
+  ASSERT_FALSE(error);
+
+  Baseline reader(directory.baselinePath, directory.cachePath, directory.outputPath);
+  EXPECT_FALSE(reader.compareMd5("suite/image", "old-digest"));
+  auto stats = reader.comparisonStats();
+  EXPECT_EQ(stats.compared, 0u);
+  EXPECT_EQ(stats.versionSkipped, 0u);
+  EXPECT_EQ(stats.missingBaseline, 1u);
+}
+
+PAG_TEST(BaselineRegistrationTest, EmptyToolchainMarkerIsNotAnAcceptedVersionChange) {
+  BaselineCacheDirectory directory("EmptyToolchainMarkerIsNotAnAcceptedVersionChange");
+  ASSERT_TRUE(directory.prepare());
+  ASSERT_TRUE(WriteVersionChangeCache(directory));
+  ASSERT_TRUE(WriteBaselineTestFile(directory.cachePath + "/toolchain.txt", ""));
+
+  Baseline reader(directory.baselinePath, directory.cachePath, directory.outputPath);
+  EXPECT_FALSE(reader.compareMd5("suite/image", "old-digest"));
+  auto stats = reader.comparisonStats();
+  EXPECT_EQ(stats.compared, 0u);
+  EXPECT_EQ(stats.versionSkipped, 0u);
+  EXPECT_EQ(stats.missingBaseline, 1u);
+}
+
+PAG_TEST(BaselineRegistrationTest, MultilineToolchainMarkerIsNotAnAcceptedVersionChange) {
+  BaselineCacheDirectory directory("MultilineToolchainMarkerIsNotAnAcceptedVersionChange");
+  ASSERT_TRUE(directory.prepare());
+  ASSERT_TRUE(WriteVersionChangeCache(directory));
+  ASSERT_TRUE(WriteBaselineTestFile(directory.cachePath + "/toolchain.txt",
+                                    std::string(PAG_BASELINE_TOOLCHAIN) + "\nextra-line\n"));
+
+  Baseline reader(directory.baselinePath, directory.cachePath, directory.outputPath);
+  EXPECT_FALSE(reader.compareMd5("suite/image", "old-digest"));
+  auto stats = reader.comparisonStats();
+  EXPECT_EQ(stats.compared, 0u);
+  EXPECT_EQ(stats.versionSkipped, 0u);
+  EXPECT_EQ(stats.missingBaseline, 1u);
+}
+
+PAG_TEST(BaselineRegistrationTest, CacheToolchainMarkerAcceptsLineEndings) {
+  BaselineCacheDirectory directory("CacheToolchainMarkerAcceptsLineEndings");
+  ASSERT_TRUE(directory.prepare());
+  ASSERT_TRUE(WriteVersionChangeCache(directory));
+  const std::string lineEndings[] = {"\n", "\r\n", ""};
+  for (const auto& lineEnding : lineEndings) {
+    SCOPED_TRACE(lineEnding.size());
+    ASSERT_TRUE(WriteBaselineTestFile(directory.cachePath + "/toolchain.txt",
+                                      std::string(PAG_BASELINE_TOOLCHAIN) + lineEnding));
+    Baseline reader(directory.baselinePath, directory.cachePath, directory.outputPath);
+    EXPECT_FALSE(reader.cacheToolchainMismatch);
+    EXPECT_TRUE(reader.compareMd5("suite/image", "actual"));
+    auto stats = reader.comparisonStats();
+    EXPECT_EQ(stats.compared, 0u);
+    EXPECT_EQ(stats.versionSkipped, 1u);
+    EXPECT_EQ(stats.missingBaseline, 0u);
+  }
+}
+#endif
+
 PAG_TEST(BaselineRegistrationTest, CachePublicationPublishesVersionBeforeMD5) {
   BaselineCacheDirectory directory("CachePublicationPublishesVersionBeforeMD5");
   ASSERT_TRUE(directory.prepare());
   const std::string oldMD5 = "{\"suite\":{\"image\":\"old-digest\"}}\n";
   ASSERT_TRUE(WriteBaselineTestFile(directory.cachePath + "/md5.json", oldMD5));
-  const std::string versions = "{\"suite\":{\"image\":\"v1\"}}\n";
+  const std::string oldVersions = "{\"suite\":{\"image\":\"v1\"}}\n";
+  ASSERT_TRUE(WriteBaselineTestFile(directory.cachePath + "/version.json", oldVersions));
+  const std::string versions = "{\"suite\":{\"image\":\"v2\"}}\n";
   ASSERT_TRUE(WriteBaselineTestFile(directory.baselinePath + "/version.json", versions));
   Baseline instance(directory.baselinePath, directory.cachePath, directory.outputPath);
   instance.outputMD5 = {{"suite", {{"image", "new-digest"}}}};
@@ -250,16 +354,59 @@ PAG_TEST(BaselineRegistrationTest, CachePublicationPublishesVersionBeforeMD5) {
   EXPECT_FALSE(instance.cacheError.empty());
   EXPECT_EQ(ReadBaselineTestFile(instance.cacheVersionPath), versions);
   EXPECT_EQ(ReadBaselineTestFile(instance.cacheMD5Path), oldMD5);
+#if !defined(__EMSCRIPTEN__)
+  EXPECT_FALSE(std::filesystem::exists(instance.cacheToolchainPath));
+  Baseline reader(directory.baselinePath, directory.cachePath, directory.outputPath);
+  EXPECT_FALSE(reader.compareMd5("suite/image", "old-digest"));
+  auto stats = reader.comparisonStats();
+  EXPECT_EQ(stats.compared, 0u);
+  EXPECT_EQ(stats.versionSkipped, 0u);
+  EXPECT_EQ(stats.missingBaseline, 1u);
+#endif
+}
+
+PAG_TEST(BaselineRegistrationTest, CachePublicationStopsWhenVersionCannotBeStaged) {
+  BaselineCacheDirectory directory("CachePublicationStopsWhenVersionCannotBeStaged");
+  ASSERT_TRUE(directory.prepare());
+  const std::string oldVersions = "{\"suite\":{\"image\":\"v1\"}}\n";
+  ASSERT_TRUE(WriteBaselineTestFile(directory.cachePath + "/version.json", oldVersions));
+  const std::string oldMD5 = "{\"suite\":{\"image\":\"old-digest\"}}\n";
+  ASSERT_TRUE(WriteBaselineTestFile(directory.cachePath + "/md5.json", oldMD5));
+  const std::string versions = "{\"suite\":{\"image\":\"v2\"}}\n";
+  ASSERT_TRUE(WriteBaselineTestFile(directory.baselinePath + "/version.json", versions));
+  Baseline instance(directory.baselinePath, directory.cachePath, directory.outputPath);
+  instance.outputMD5 = {{"suite", {{"image", "new-digest"}}}};
+  std::error_code error;
+  std::filesystem::create_directory(instance.cacheVersionPath + ".tmp", error);
+  ASSERT_FALSE(error);
+
+  EXPECT_FALSE(instance.writeCacheData());
+  EXPECT_FALSE(instance.cacheError.empty());
+  EXPECT_EQ(ReadBaselineTestFile(instance.cacheVersionPath), oldVersions);
+  EXPECT_EQ(ReadBaselineTestFile(instance.cacheMD5Path), oldMD5);
+  EXPECT_FALSE(std::filesystem::exists(instance.cacheMD5Path + ".tmp"));
+  EXPECT_FALSE(std::filesystem::exists(instance.cacheToolchainPath));
+#if !defined(__EMSCRIPTEN__)
+  Baseline reader(directory.baselinePath, directory.cachePath, directory.outputPath);
+  EXPECT_FALSE(reader.compareMd5("suite/image", "old-digest"));
+  auto stats = reader.comparisonStats();
+  EXPECT_EQ(stats.compared, 0u);
+  EXPECT_EQ(stats.versionSkipped, 0u);
+  EXPECT_EQ(stats.missingBaseline, 1u);
+#endif
 }
 
 PAG_TEST(BaselineRegistrationTest, CachePublicationFailureInvalidatesOldToolchain) {
   BaselineCacheDirectory directory("CachePublicationFailureInvalidatesOldToolchain");
   ASSERT_TRUE(directory.prepare());
-  const std::string versions = "{\"suite\":{\"image\":\"v1\"}}\n";
+  const std::string oldVersions = "{\"suite\":{\"image\":\"v1\"}}\n";
+  ASSERT_TRUE(WriteBaselineTestFile(directory.cachePath + "/version.json", oldVersions));
+  ASSERT_TRUE(WriteBaselineTestFile(directory.cachePath + "/md5.json",
+                                    "{\"suite\":{\"image\":\"old-digest\"}}\n"));
+  const std::string versions = "{\"suite\":{\"image\":\"v2\"}}\n";
   ASSERT_TRUE(WriteBaselineTestFile(directory.baselinePath + "/version.json", versions));
   Baseline instance(directory.baselinePath, directory.cachePath, directory.outputPath);
   instance.outputMD5 = {{"suite", {{"image", "new-digest"}}}};
-  ASSERT_TRUE(WriteBaselineTestFile(instance.cacheToolchainPath, "previous-toolchain Release\n"));
   std::error_code error;
   std::filesystem::create_directory(instance.cacheToolchainPath + ".tmp", error);
   ASSERT_FALSE(error);
@@ -268,6 +415,14 @@ PAG_TEST(BaselineRegistrationTest, CachePublicationFailureInvalidatesOldToolchai
   EXPECT_EQ(ReadBaselineTestFile(instance.cacheMD5Path), instance.outputMD5.dump(4) + "\n");
   EXPECT_EQ(ReadBaselineTestFile(instance.cacheVersionPath), versions);
   EXPECT_FALSE(std::filesystem::exists(instance.cacheToolchainPath));
+#if !defined(__EMSCRIPTEN__)
+  Baseline reader(directory.baselinePath, directory.cachePath, directory.outputPath);
+  EXPECT_FALSE(reader.compareMd5("suite/image", "new-digest"));
+  auto stats = reader.comparisonStats();
+  EXPECT_EQ(stats.compared, 0u);
+  EXPECT_EQ(stats.versionSkipped, 0u);
+  EXPECT_EQ(stats.missingBaseline, 1u);
+#endif
 }
 
 PAG_TEST(BaselineRegistrationTest, CachePublicationStopsWhenToolchainCannotBeInvalidated) {
@@ -278,6 +433,8 @@ PAG_TEST(BaselineRegistrationTest, CachePublicationStopsWhenToolchainCannotBeInv
   Baseline instance(directory.baselinePath, directory.cachePath, directory.outputPath);
   instance.outputMD5 = {{"suite", {{"image", "new-digest"}}}};
   std::error_code error;
+  ASSERT_TRUE(std::filesystem::remove(instance.cacheToolchainPath, error));
+  ASSERT_FALSE(error);
   std::filesystem::create_directory(instance.cacheToolchainPath, error);
   ASSERT_FALSE(error);
   ASSERT_TRUE(WriteBaselineTestFile(instance.cacheToolchainPath + "/occupied", "occupied"));

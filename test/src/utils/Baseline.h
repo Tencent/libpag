@@ -91,7 +91,7 @@ class Baseline {
   std::string cacheToolchainPath;
   std::string outMD5Path;
   std::string cacheError;
-  bool cacheToolchainMismatch = false;
+  bool cacheToolchainMismatch = true;
 
   static bool IsNonGpuPixelComparison(const std::string& testSuite, const std::string& testName,
                                       const std::string& key);

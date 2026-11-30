@@ -41,6 +41,7 @@
 #include "pagx/utils/Base64.h"
 #include "pagx/utils/ImageMime.h"
 #include "pagx/utils/StringParser.h"
+#include "pagx/utils/StringUtils.h"
 #include "pagx/xml/XMLDOM.h"
 #include "renderer/ToTGFX.h"
 #include "tgfx/core/Data.h"
@@ -307,6 +308,21 @@ std::string StripXmlProlog(std::string svg) {
   return svg.substr(SkipSvgWhitespace(svg, close + 2));
 }
 
+// Returns the media type declared by a `data:` URI, lower-cased and stripped of any parameters
+// (`;base64`, `;charset=…`). Empty when `uri` is not a data URI or carries no media type at all.
+std::string DeclaredDataUriMime(const std::string& uri) {
+  if (!IsDataUri(uri)) return {};
+  auto colon = uri.find(':');
+  auto comma = uri.find(',');
+  if (comma == std::string::npos || comma < colon) return {};
+  std::string meta = uri.substr(colon + 1, comma - colon - 1);
+  auto semicolon = meta.find(';');
+  if (semicolon != std::string::npos) {
+    meta = meta.substr(0, semicolon);
+  }
+  return ToLowerAscii(Trim(meta));
+}
+
 // Decodes a `data:image/svg+xml,...` URI payload into raw SVG text. Two encodings are accepted:
 // base64 (what html-snapshot pages embed in `<img src>` for inline SVG icons) and percent-encoded
 // (what the HTML exporter emits for mask SVGs, where only the `%XX` escapes it produced — `<`,
@@ -314,23 +330,11 @@ std::string StripXmlProlog(std::string svg) {
 // `image/svg+xml` data URI or the payload fails to decode. A leading XML prolog is dropped, since
 // the result is embedded as a document fragment rather than parsed as a document of its own.
 std::string DecodeSvgDataUri(const std::string& dataUri) {
-  static const char* Prefix = "data:image/svg+xml";
-  const auto prefixLength = std::strlen(Prefix);
-  // RFC 3986 makes the scheme case-insensitive, and HTML lowercases nothing but tag/attribute
-  // names, so `DATA:IMAGE/SVG+XML` must decode exactly like the lower-case form.
-  if (dataUri.size() <= prefixLength || ToLower(dataUri.substr(0, prefixLength)) != Prefix) {
-    return {};
-  }
-  // The media type must end at a parameter separator or the payload, otherwise a longer type such
-  // as `data:image/svg+xmlz,...` would be accepted as SVG.
-  const char boundary = dataUri[prefixLength];
-  if (boundary != ';' && boundary != ',') {
-    return {};
-  }
+  if (DeclaredDataUriMime(dataUri) != "image/svg+xml") return {};
   auto comma = dataUri.find(',');
   if (comma == std::string::npos) return {};
-  std::string meta = dataUri.substr(prefixLength, comma - prefixLength);
-  if (ToLower(meta).find("base64") != std::string::npos) {
+  std::string meta = dataUri.substr(0, comma);
+  if (ToLowerAscii(meta).find("base64") != std::string::npos) {
     auto data = DecodeBase64DataURI(dataUri);
     if (data == nullptr || data->size() == 0) return {};
     return StripXmlProlog(std::string(reinterpret_cast<const char*>(data->bytes()), data->size()));
@@ -365,21 +369,6 @@ bool IsSvgImportSource(const std::string& src, std::string* decoded = nullptr) {
     *decoded = std::move(svg);
   }
   return true;
-}
-
-// Returns the media type declared by a `data:` URI, lower-cased and stripped of any parameters
-// (`;base64`, `;charset=…`). Empty when `uri` is not a data URI or carries no media type at all.
-std::string DeclaredDataUriMime(const std::string& uri) {
-  if (!IsDataUri(uri)) return {};
-  auto colon = uri.find(':');
-  auto comma = uri.find(',');
-  if (comma == std::string::npos || comma < colon) return {};
-  std::string meta = uri.substr(colon + 1, comma - colon - 1);
-  auto semicolon = meta.find(';');
-  if (semicolon != std::string::npos) {
-    meta = meta.substr(0, semicolon);
-  }
-  return ToLower(Trim(meta));
 }
 
 // Maps a `background-repeat` keyword onto a per-axis tile mode. CSS `repeat` / `repeat-x` /

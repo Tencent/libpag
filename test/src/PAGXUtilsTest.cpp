@@ -2956,6 +2956,41 @@ PAGX_TEST(PAGXUtilsTest, IsSupportedImageMimePinsTheSpecSet) {
   EXPECT_FALSE(pagx::IsSupportedImageMime(nullptr));
 }
 
+PAGX_TEST(PAGXUtilsTest, DecodeBase64DataURIAsciiEncodingMetadata) {
+  const std::string payload = "AbCdEf";
+  auto encoded =
+      pagx::Base64Encode(reinterpret_cast<const uint8_t*>(payload.data()), payload.size());
+  const std::string metadata[] = {"data:image/svg+xml ;base64,", "DaTa:ImAgE/SvG+XmL;BaSe64,",
+                                  "DATA:IMAGE/SVG+XML;CHARSET=UTF-8;BASE64,",
+                                  "data:;base64;charset=utf-8,"};
+  for (const auto& meta : metadata) {
+    SCOPED_TRACE(meta);
+    auto uri = meta + encoded;
+    auto data = pagx::DecodeBase64DataURI(uri);
+    ASSERT_NE(data, nullptr);
+    ASSERT_EQ(data->size(), payload.size());
+    EXPECT_EQ(std::memcmp(data->bytes(), payload.data(), payload.size()), 0);
+    auto prefix = pagx::DecodeBase64DataURIPrefix(uri, 3);
+    ASSERT_NE(prefix, nullptr);
+    ASSERT_EQ(prefix->size(), 3u);
+    EXPECT_EQ(std::memcmp(prefix->bytes(), payload.data(), prefix->size()), 0);
+  }
+}
+
+PAGX_TEST(PAGXUtilsTest, DecodeBase64DataURIRejectsInvalidEncodingMetadata) {
+  const std::string uris[] = {
+      "data:image/svg+xml;base64junk,QUJD",      "data:image/svg+xml;BASE64JUNK,QUJD",
+      "data:image/svg+xml;encoding=base64,QUJD", "data:image/svg+xml;base64=1,QUJD",
+      "data:image/svg+xml;notbase64,QUJD",       "data:base64,QUJD",
+      "data:image/svg+xml,QUJD;base64,",         "data:image/svg+xml;base64",
+      "https://example.com/;base64,QUJD"};
+  for (const auto& uri : uris) {
+    SCOPED_TRACE(uri);
+    EXPECT_EQ(pagx::DecodeBase64DataURI(uri), nullptr);
+    EXPECT_EQ(pagx::DecodeBase64DataURIPrefix(uri, 3), nullptr);
+  }
+}
+
 // Resource discovery, image embedding, import resolution and the HTML exporter all need the same
 // answer for "scheme, drive path, absolute path or relative path"; pin that classification here.
 PAGX_TEST(PAGXUtilsTest, ResourcePathClassification) {

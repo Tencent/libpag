@@ -268,6 +268,20 @@ static void CreateFolder(const std::string& path) {
   std::filesystem::create_directories(filePath.parent_path());
 }
 
+static nlohmann::json ReadBaselineJSON(const std::string& path) {
+  std::ifstream file(path);
+  if (!file.is_open()) {
+    return nlohmann::json::object();
+  }
+  auto content = nlohmann::json::parse(file, nullptr, false);
+  if (!content.is_object()) {
+    std::cerr << "Invalid baseline cache JSON: " << path << std::endl;
+    return nlohmann::json::object();
+  }
+  return content;
+}
+
+#if !defined(__EMSCRIPTEN__) && !defined(UPDATE_BASELINE)
 static std::string ReadToolchainMarker(const std::string& path) {
   std::ifstream file(path);
   if (!file.is_open()) {
@@ -278,8 +292,12 @@ static std::string ReadToolchainMarker(const std::string& path) {
   if (!marker.empty() && marker.back() == '\r') {
     marker.pop_back();
   }
-  return marker;
+  if (!file.eof() && file.peek() != std::ifstream::traits_type::eof()) {
+    return {};
+  }
+  return file.bad() ? std::string() : marker;
 }
+#endif
 
 Baseline::Baseline(const std::string& baselinePath, const std::string& cachePath,
                    const std::string& outputPath, const std::string& prefix) {
@@ -290,33 +308,24 @@ Baseline::Baseline(const std::string& baselinePath, const std::string& cachePath
   outVersionPath = outputPath + "/" + prefix + "version.json";
   outMD5Path = outputPath + "/" + prefix + "md5.json";
 
-  std::ifstream baselineVersionFile(baselineVersionPath);
-  if (baselineVersionFile.is_open()) {
-    baselineVersionFile >> baselineVersions;
-    baselineVersionFile.close();
-  }
-  std::ifstream cacheVersionFile(cacheVersionPath);
-  if (cacheVersionFile.is_open()) {
-    cacheVersionFile >> cacheVersions;
-    cacheVersionFile.close();
-  }
+  baselineVersions = ReadBaselineJSON(baselineVersionPath);
+  cacheVersions = ReadBaselineJSON(cacheVersionPath);
+  cacheMD5 = ReadBaselineJSON(cacheMD5Path);
 
-  std::ifstream cacheMD5File(cacheMD5Path);
-  if (cacheMD5File.is_open()) {
-    cacheMD5File >> cacheMD5;
-    cacheMD5File.close();
-  }
-
-  // A cache published under a different compiler or build type must not authenticate this run.
-  // A missing marker is accepted for caches produced before the marker existed; the publishing
-  // scripts rebuild those before the tests run.
+#if !defined(__EMSCRIPTEN__) && !defined(UPDATE_BASELINE)
+  // The marker is the publication commit point. A missing or unreadable marker must not make a
+  // failed publication indistinguishable from a complete cache whose versions legitimately differ.
+  // Web validates its separate provenance/hash manifest before staging the cache into MEMFS.
   auto cacheToolchain = ReadToolchainMarker(cacheToolchainPath);
-  cacheToolchainMismatch = !cacheToolchain.empty() && cacheToolchain != PAG_BASELINE_TOOLCHAIN;
+  cacheToolchainMismatch = cacheToolchain != PAG_BASELINE_TOOLCHAIN;
   if (cacheToolchainMismatch) {
-    std::cerr << "Baseline cache at " << cachePath << " was published by '" << cacheToolchain
-              << "' but this binary uses '" << PAG_BASELINE_TOOLCHAIN
-              << "'; pixel comparisons are treated as missing until the cache is refreshed.\n";
+    std::cerr << "Baseline cache at " << cachePath << " has toolchain '" << cacheToolchain
+              << "' but this binary requires '" << PAG_BASELINE_TOOLCHAIN
+              << "'; refresh the incomplete or incompatible cache before pixel comparisons.\n";
   }
+#else
+  cacheToolchainMismatch = false;
+#endif
 
   std::ifstream headFile(cachePath + "/HEAD");
   if (headFile.is_open()) {
@@ -341,10 +350,9 @@ bool Baseline::writeCacheData() {
     cacheError = "cannot remove the previous toolchain marker: " + error.message();
     return false;
   }
-  // Publish the version ledger before the MD5 values. A run interrupted between the two writes
-  // then leaves an old MD5 next to the new ledger, which compares as a mismatch and fails loudly.
-  // The opposite order would leave a new MD5 next to the old ledger, which compareMd5() treats as
-  // an accepted version change and would silently skip every pixel comparison.
+  // Stage and replace complete files before publishing the commit marker. Readers reject the
+  // absent marker throughout this interval, so independent file replacements cannot be mistaken
+  // for an accepted version change even when a publication is interrupted.
   auto versionTempPath = cacheVersionPath + ".tmp";
   std::filesystem::copy_file(baselineVersionPath, versionTempPath,
                              std::filesystem::copy_options::overwrite_existing, error);
@@ -434,12 +442,8 @@ bool Baseline::compareMd5(const std::string& key, const std::string& md5) {
   auto baselineVersion = getJSONValue(baselineVersions, key);
   auto cacheVersion = getJSONValue(cacheVersions, key);
   auto expectedMD5 = getJSONValue(cacheMD5, key);
-  auto missing = baselineVersion.empty() || cacheToolchainMismatch;
-#if defined(__EMSCRIPTEN__)
-  missing = missing || cacheVersion.empty() || expectedMD5.empty();
-#else
-  missing = missing || (baselineVersion == cacheVersion && expectedMD5.empty());
-#endif
+  auto missing = baselineVersion.empty() || cacheVersion.empty() || expectedMD5.empty() ||
+                 cacheToolchainMismatch;
   bool matches = false;
   if (missing) {
     ++missingBaseline;
