@@ -4,6 +4,7 @@ import * as fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { DOMParser, XMLSerializer } from '@xmldom/xmldom';
 import { lookup } from 'mime-types';
+import { TRANSPARENT_PIXEL } from './common';
 
 /** Residual remote/missing references must not reach the native filesystem resolver. */
 export function portableWebsiteSnapshot(html: string, imageDirectory: string | undefined, warnings: string[],
@@ -34,24 +35,38 @@ export function portableWebsiteSnapshot(html: string, imageDirectory: string | u
     warnings.push(`Uncaptured resource omitted: ${value}`);
     return undefined;
   };
-  const css = (value: string) => value.replace(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)/gi,
-    (_original, quoted, single, bare) => {
-      const resolved = resource((quoted ?? single ?? bare).trim());
-      return resolved === undefined ? 'none' : `url("${resolved}")`;
+  const css = (value: string, property = '') => {
+    // Quoted strings and comments can contain declaration delimiters or literal url() text.
+    const tokens = /\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|url\(\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|([^)]*))\s*\)|(?:^|[;{}])\s*([-\w]+)\s*:/gi;
+    return value.replace(tokens, (token, quoted, single, bare, declaration) => {
+      if (declaration) { property = declaration.toLowerCase(); return token; }
+      const source = quoted ?? single ?? bare;
+      if (source === undefined) return token;
+      const resolved = resource(source.trim().replace(/\\(["'\\()])/g, '$1'));
+      if (resolved !== undefined) return `url("${resolved}")`;
+      return /^(?:-webkit-)?mask(?:-image)?$/.test(property) ? `url("${TRANSPARENT_PIXEL}")` : 'none';
     });
+  };
   for (const element of Array.from(doc.getElementsByTagName('*'))) {
     if (element.localName === 'style') element.textContent = css(element.textContent || '');
     for (const name of ['src', 'href', 'xlink:href']) {
       const value = element.getAttribute(name);
       if (value) {
         const resolved = resource(value);
-        if (resolved === undefined) element.removeAttribute(name);
+        if (resolved === undefined) {
+          if (element.localName === 'img' && name === 'src' &&
+              (element.hasAttribute('width') || element.hasAttribute('height') || element.hasAttribute('style'))) {
+            element.setAttribute(name, TRANSPARENT_PIXEL);
+            element.removeAttribute('srcset');
+            element.removeAttribute('sizes');
+          } else element.removeAttribute(name);
+        }
         else if (resolved !== value) element.setAttribute(name, resolved);
       }
     }
     for (const attribute of Array.from(element.attributes)) {
       if (!/url\(/i.test(attribute.value)) continue;
-      element.setAttribute(attribute.name, css(attribute.value));
+      element.setAttribute(attribute.name, css(attribute.value, attribute.name));
     }
   }
   return new XMLSerializer().serializeToString(doc);

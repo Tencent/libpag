@@ -26,6 +26,7 @@ export interface CaptureListenerOptions<TValue> {
   engine: EngineName;
   cache: Map<string, TValue>;
   budget?: CaptureBudget;
+  failed?: Map<string, number>;
   log?: CaptureLogger | null;
   label?: string;
   project?: (buf: Buffer, resp: BrowserResponse) => TValue;
@@ -46,6 +47,7 @@ export function makeCaptureListener<TValue>({
   engine,
   cache,
   budget,
+  failed,
   log = null,
   label,
   project,
@@ -54,6 +56,7 @@ export function makeCaptureListener<TValue>({
   skipEmptyBody = false,
 }: CaptureListenerOptions<TValue>): CaptureResponseListener {
   const resolvedLabel = label || resourceType;
+  const reading = new Map<string, object>();
   // Identity projection: only safe when TValue is Buffer; the type system
   // can't enforce that here without making `project` always required, so we
   // assert via cast — both call sites that omit `project` use Buffer.
@@ -65,31 +68,47 @@ export function makeCaptureListener<TValue>({
       if (req.resourceType() !== resourceType) return;
       const url = req.url();
       if (!url || url.startsWith('data:')) return;
-      if (!resp.ok()) return;
-      if (cache.has(url)) return;
-      const read = () => budget ? budget.read(resp, engine, () => Boolean((cache as { sealed?: boolean }).sealed))
-        : responseBytes(resp, engine);
-      let buf: Buffer;
-      if (timeoutMs > 0) {
-        // Clear the timer once the race settles (either branch) so a
-        // successfully-read body never leaves the timer pending — an
-        // uncleared timer keeps the Node event loop alive past the work it
-        // was guarding.
-        let timer: NodeJS.Timeout | undefined;
-        buf = await Promise.race([
-          read(),
-          new Promise<Buffer>((_resolve, reject) => {
-            timer = setTimeout(
-              () => reject(new Error(timeoutMessage || `timed out reading ${resolvedLabel} body`)),
-              timeoutMs,
-            );
-          }),
-        ]).finally(() => clearTimeout(timer));
-      } else {
-        buf = await read();
+      if (!resp.ok()) {
+        const status = resp.status?.();
+        if (failed && status >= 400) {
+          if (!failed.has(url) && failed.size >= 4096) budget?.exceed('Too many failed resources');
+          failed.set(url, status);
+          reading.delete(url);
+          cache.delete(url);
+        }
+        return;
       }
-      if (skipEmptyBody && (!buf || !buf.length)) return;
-      cache.set(url, projectFn(buf, resp));
+      failed?.delete(url);
+      if (cache.has(url)) return;
+      const version = {};
+      reading.set(url, version);
+      try {
+        const read = () => budget ? budget.read(resp, engine, () => Boolean((cache as { sealed?: boolean }).sealed))
+          : responseBytes(resp, engine);
+        let buf: Buffer;
+        if (timeoutMs > 0) {
+          // Clear the timer once the race settles (either branch) so a
+          // successfully-read body never leaves the timer pending — an
+          // uncleared timer keeps the Node event loop alive past the work it
+          // was guarding.
+          let timer: NodeJS.Timeout | undefined;
+          buf = await Promise.race([
+            read(),
+            new Promise<Buffer>((_resolve, reject) => {
+              timer = setTimeout(
+                () => reject(new Error(timeoutMessage || `timed out reading ${resolvedLabel} body`)),
+                timeoutMs,
+              );
+            }),
+          ]).finally(() => clearTimeout(timer));
+        } else {
+          buf = await read();
+        }
+        if (skipEmptyBody && (!buf || !buf.length)) return;
+        if (reading.get(url) === version) cache.set(url, projectFn(buf, resp));
+      } finally {
+        if (reading.get(url) === version) reading.delete(url);
+      }
     } catch (err) {
       // Common case: response detached after a navigation, or the body was
       // served from cache and is no longer accessible. Drop it — callers

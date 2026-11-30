@@ -55,3 +55,15 @@ test('sanitizes percent-encoded SVG payloads, bounds nesting and drops invalid e
   expect(() => portableWebsiteSnapshot(nested, undefined, limited)).not.toThrow();
   expect(limited).toEqual(['Invalid nested SVG resource omitted']);
 });
+
+test('a missing mask stays transparent and a missing sized image keeps its box', () => {
+  const warnings = [];
+  const result = portableWebsiteSnapshot('<html><head><style>.m{content:"url(keep)";mask-image:url(https://site/mask)}</style></head>' +
+    '<body><img width="40" height="30" src="https://site/missing"/><div style="mask-image:url(https://site/mask2)"></div></body></html>', undefined, warnings);
+  const doc = new DOMParser().parseFromString(result, 'text/html');
+  expect(doc.getElementsByTagName('style')[0].textContent).toContain('content:"url(keep)";mask-image:url("data:image/png;base64,');
+  expect(doc.getElementsByTagName('div')[0].getAttribute('style')).toContain('mask-image:url("data:image/png;base64,');
+  expect(doc.getElementsByTagName('img')[0].getAttribute('width')).toBe('40');
+  expect(doc.getElementsByTagName('img')[0].getAttribute('src')).toMatch(/^data:image\/png/);
+  expect(warnings).toHaveLength(3);
+});

@@ -16,6 +16,7 @@ import { installMeasuredLayout } from './text-layout';
 import { checkDocumentSize, evaluateJson } from './browser-transfer';
 import type { FrozenAssetTable } from './snapshot-assets';
 import { inlinePageImages } from './raster';
+import { TRANSPARENT_PIXEL } from './common';
 
 export interface CaptureOptions {
   task?: ConversionTask;
@@ -73,6 +74,15 @@ export function collectCurrentState(resources: CaptureResources = {}, table?: Fr
   // Importing into an inert document avoids running custom-element constructors
   // or connected callbacks while making the detached copy.
   const inert = document.implementation.createHTMLDocument('');
+  let blank: string | undefined;
+  const transparent = () => {
+    if (!blank) {
+      const pixel = inert.createElement('canvas');
+      pixel.width = pixel.height = 1;
+      blank = pixel.toDataURL();
+    }
+    return table?.reference(blank) ?? blank;
+  };
   const boxes: CapturedBox[] = [];
   const unsupported: string[] = [];
   const seenWarnings = new Set<string>();
@@ -99,12 +109,12 @@ export function collectCurrentState(resources: CaptureResources = {}, table?: Fr
     } catch (_) { warn(`Invalid resource URL omitted: ${raw}`); }
     return null;
   };
-  const rewriteUrls = (value: string, base = document.baseURI, onMissing?: () => void): string => value.replace(
+  const rewriteUrls = (value: string, base = document.baseURI, onMissing?: () => void, mask = false): string => value.replace(
     /url\(\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|([^)]*))\s*\)/gi,
     (_original, double, single, unquoted) => {
       const raw = String(double ?? single ?? unquoted).trim().replace(/\\(["'\\()])/g, '$1');
       const result = resolveResource(raw, base);
-      if (result === null) { onMissing?.(); return 'none'; }
+      if (result === null) { onMissing?.(); return mask ? `url("${transparent()}")` : 'none'; }
       return `url("${result.replace(/"/g, '%22')}")`;
     });
   const marginSides = ['margin-top', 'margin-right', 'margin-bottom', 'margin-left'];
@@ -121,7 +131,8 @@ export function collectCurrentState(resources: CaptureResources = {}, table?: Fr
     for (const key of Array.from(computed)) {
       // Copy actual values now: CSSStyleDeclaration is a live view.
       if (marginProperties.has(key) || key.startsWith('animation') || key.startsWith('transition')) continue;
-      result.push(`${key}:${rewriteUrls(computed.getPropertyValue(key))} !important`);
+      const mask = /^(?:-webkit-)?mask(?:-image)?$/.test(key);
+      result.push(`${key}:${rewriteUrls(computed.getPropertyValue(key), document.baseURI, undefined, mask)} !important`);
     }
     // Chromium can report 0px for an auto margin even when the box is centered.
     // Retain that keyword from Typed OM; freeze other margins at their resolved values.
@@ -211,6 +222,7 @@ export function collectCurrentState(resources: CaptureResources = {}, table?: Fr
         src = '';
       }
       if (src) clone.setAttribute('src', table?.reference(src) ?? src);
+      else if (painted && source.getAttribute('src')) clone.setAttribute('src', transparent());
       else clone.removeAttribute('src');
       clone.setAttribute('loading', 'eager');
     }
@@ -419,7 +431,7 @@ async function renderPage(
     }, { boxes: captured.boxes, scroll: captured.scroll }, task);
     for (const difference of differences) warnings.push(difference);
     // Do not pass blocked URLs from older payloads on to the native importer.
-    const resourceWarnings: string[] = await page.evaluate((assetOrigin: string) => {
+    const resourceWarnings: string[] = await page.evaluate(({ assetOrigin, transparent }: { assetOrigin: string; transparent: string }) => {
       const warnings = new Set<string>();
       const base = new URL(document.baseURI);
       base.hash = '';
@@ -434,10 +446,10 @@ async function renderPage(
         } catch (_) { warnings.add(`Invalid resource URL omitted: ${raw}`); }
         return false;
       };
-      const cleanUrls = (value: string): string => value.replace(
+      const cleanUrls = (value: string, key: string): string => value.replace(
         /url\(\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|([^)]*))\s*\)/gi,
         (token, double, single, unquoted) => local(String(double ?? single ?? unquoted).trim()
-          .replace(/\\(["'\\()])/g, '$1')) ? token : 'none');
+          .replace(/\\(["'\\()])/g, '$1')) ? token : /^(?:-webkit-)?mask(?:-image)?$/.test(key) ? `url("${transparent}")` : 'none');
       // Pseudo-elements inherit their URLs from stylesheet rules, rather than
       // the element's inline/computed style. Clean those before materialization.
       const cleanRules = (rules: CSSRuleList): void => {
@@ -445,7 +457,7 @@ async function renderPage(
           if (rule.type === CSSRule.STYLE_RULE) {
             const style = (rule as CSSStyleRule).style;
             for (const key of Array.from(style)) {
-              const value = style.getPropertyValue(key), clean = cleanUrls(value);
+              const value = style.getPropertyValue(key), clean = cleanUrls(value, key);
               if (clean !== value) style.setProperty(key, clean, style.getPropertyPriority(key));
             }
           }
@@ -463,7 +475,7 @@ async function renderPage(
         for (const key of Array.from(style)) {
           const value = style.getPropertyValue(key);
           if (!/url\(/i.test(value)) continue;
-          const clean = cleanUrls(value);
+          const clean = cleanUrls(value, key);
           if (clean !== value && 'style' in el) (el as HTMLElement).style.setProperty(key, clean, 'important');
         }
         const attrs = el instanceof HTMLImageElement || el instanceof HTMLInputElement ? ['src']
@@ -479,10 +491,10 @@ async function renderPage(
         }
       }
       return Array.from(warnings);
-    }, task.assets.origin);
+    }, { assetOrigin: task.assets.origin, transparent: TRANSPARENT_PIXEL });
     for (const warning of resourceWarnings) warnings.push(warning);
     const sources = Object.fromEntries(Array.from(task.assets.referenced(captured.html).keys(), url => [url, url]));
-    await inlinePageImages(page, sources, task);
+    await inlinePageImages(page, sources, task, undefined, warning => warnings.push(warning));
     await page.evaluate(inlineCanvases);
     const frozenFonts = new Map<string, { url: string; buffer: Buffer }>();
     for (const [url, entry] of options.resources ?? []) {

@@ -5703,9 +5703,30 @@ async function inlineExternalImages(cachedMap) {
   const limits = bounded ? cachedMap[2] : { maxResourceBytes: 64 * 1024 * 1024,
     maxPixels: 16 * 1024 * 1024, remainingPixels: 128 * 1024 * 1024 };
   if (bounded) cachedMap = cachedMap[1];
+  const missing = new Map(limits.failed || []);
+  const warnings = new Set<string>();
+  let blank = limits.transparent;
+  const transparent = () => {
+    if (!blank) {
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 1;
+      blank = canvas.toDataURL();
+    }
+    return blank;
+  };
+  const reportMissing = url => {
+    let name = '';
+    try { const parsed = new URL(url, document.baseURI); name = (parsed.origin + parsed.pathname).slice(0, 512); } catch (_) {}
+    const status = missing.get(url);
+    const message = 'Uncaptured image' + (status ? ' (HTTP ' + status + ')' : '') + ': ' + name;
+    if (warnings.size < 100 && !warnings.has(message)) { warnings.add(message); console.warn(message); }
+  };
   let usedPixels = 0;
   let failure;
-  const limit = message => { throw failure = new Error('PAGX_RASTER_LIMIT: ' + message); };
+  const limit = message => {
+    failure = new Error('PAGX_RASTER_LIMIT: ' + message);
+    throw failure;
+  };
   const converted = new Map();
   let serial = Promise.resolve();
   const resources = window.__pagxResources;
@@ -5913,7 +5934,7 @@ async function inlineExternalImages(cachedMap) {
       if (fsPath) img.setAttribute('data-snapshot-src', fsPath);
       continue;
     }
-    if (!/^https?:/i.test(src)) continue;
+    if (!/^(?:https?|blob):/i.test(src)) continue;
     const cached = cache[src];
     if (cached) {
       // Re-encoding an unsupported format needs the browser's codec, so it runs in the same
@@ -5924,18 +5945,23 @@ async function inlineExternalImages(cachedMap) {
     pending.push({ img, src });
   }
 
+  const downloads = new Map();
+  function download(url) {
+    if (!downloads.has(url)) downloads.set(url, (async () => {
+      if (missing.has(url)) throw new Error('Image response failed');
+      const res = await fetchResource(url, { credentials: 'omit' });
+      if (!res.ok) { missing.set(url, res.status); throw new Error('Image response failed'); }
+      return blobToNormalizedDataUri(await res.blob(), url);
+    })());
+    return downloads.get(url);
+  }
+
   async function processOne(entry) {
-    try {
-      const res = await fetchResource(entry.src, { credentials: 'omit' });
-      if (!res.ok) {
-        console.warn(`html-snapshot: image fetch ${res.status} for ${entry.src}`);
-        return;
-      }
-      const dataUri = await blobToNormalizedDataUri(await res.blob(), entry.src);
-      entry.img.setAttribute('data-snapshot-src', dataUri);
-    } catch (err) {
+    try { entry.img.setAttribute('data-snapshot-src', await download(entry.src)); }
+    catch (error) {
       if (failure) throw failure;
-      console.warn(`html-snapshot: failed to inline ${entry.src}: ${err && err.message}`);
+      reportMissing(entry.src);
+      entry.img.setAttribute('data-snapshot-src', transparent());
     }
   }
 
@@ -5967,22 +5993,25 @@ async function inlineExternalImages(cachedMap) {
   const bgInlinePending = [];
   const allEls = Array.from(document.querySelectorAll('*'));
   for (const el of allEls) {
-    const bg = getComputedStyle(el).getPropertyValue('background-image').trim();
-    const matches = cssUrls(bg);
-    // Each element owns one mutable token list. Concurrent downloads replace their own token;
-    // writing from the original string on each completion would erase previously inlined layers.
-    const state = { el, bg, matches, replacements: matches.map(m => m[0]) };
-    for (let index = 0; index < matches.length; index++) {
-      const token = matches[index][0];
-      let url = token.slice(token.indexOf('(') + 1, -1).trim();
-      if (url[0] === '"' || url[0] === "'") url = url.slice(1, -1);
-      url = url.replace(/\\(['"\\])/g, '$1');
-      if (!url || /^file:/i.test(url)) continue;
-      if (url.startsWith('data:')) {
-        bgInlinePending.push({ state, index, src: url, current: url });
-      } else if (/^https?:/i.test(url)) {
-        if (cache[url]) bgInlinePending.push({ state, index, src: cache[url], current: url });
-        else bgPending.push({ state, index, url });
+    const computed = getComputedStyle(el);
+    for (const property of ['background-image', 'mask-image']) {
+      const bg = computed.getPropertyValue(property).trim();
+      const matches = cssUrls(bg);
+      // Each element owns one mutable token list. Concurrent downloads replace their own token;
+      // writing from the original string on each completion would erase previously inlined layers.
+      const state = { el, property, bg, matches, replacements: matches.map(m => m[0]) };
+      for (let index = 0; index < matches.length; index++) {
+        const token = matches[index][0];
+        let url = token.slice(token.indexOf('(') + 1, -1).trim();
+        if (url[0] === '"' || url[0] === "'") url = url.slice(1, -1);
+        url = url.replace(/\\(['"\\])/g, '$1');
+        if (!url || /^file:/i.test(url)) continue;
+        if (url.startsWith('data:')) {
+          bgInlinePending.push({ state, index, src: url, current: url });
+        } else if (/^(?:https?|blob):/i.test(url)) {
+          if (cache[url]) bgInlinePending.push({ state, index, src: cache[url], current: url });
+          else bgPending.push({ state, index, url });
+        }
       }
     }
   }
@@ -5996,20 +6025,15 @@ async function inlineExternalImages(cachedMap) {
       result += state.bg.slice(at, match.index) + state.replacements[i];
       at = match.index + match[0].length;
     }
-    state.el.style.backgroundImage = result + state.bg.slice(at);
+    state.el.style.setProperty(state.property, result + state.bg.slice(at));
   }
 
   async function processOneBg(entry) {
-    try {
-      const res = await fetchResource(entry.url, { credentials: 'omit' });
-      if (!res.ok) {
-        console.warn(`html-snapshot: bg-image fetch ${res.status} for ${entry.url}`);
-        return;
-      }
-      writeInlinedBackground(entry, await blobToNormalizedDataUri(await res.blob(), entry.url));
-    } catch (err) {
+    try { writeInlinedBackground(entry, await download(entry.url)); }
+    catch (error) {
       if (failure) throw failure;
-      console.warn(`html-snapshot: failed to inline bg ${entry.url}: ${err && err.message}`);
+      reportMissing(entry.url);
+      writeInlinedBackground(entry, transparent());
     }
   }
 
@@ -6031,7 +6055,7 @@ async function inlineExternalImages(cachedMap) {
     const slice = bgPending.slice(i, i + FETCH_CHUNK_SIZE);
     await Promise.all(slice.map(processOneBg));
   }
-  if (bounded) return usedPixels;
+  if (bounded) return { pixels: usedPixels, warnings: [...warnings] };
 }
 
 // ===== Pre-snapshot pass: snapshot live <canvas> bitmaps =====

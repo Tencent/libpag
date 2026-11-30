@@ -75,3 +75,25 @@ test('a stalled body is bounded and omitted after its timeout', async () => {
     expect(jest.getTimerCount()).toBe(0);
   } finally { jest.useRealTimers(); }
 });
+
+test('a failed newer request invalidates old bytes even if an older response arrives later', async () => {
+  const { EventEmitter } = require('node:events');
+  const cache = new StateResources('puppeteer');
+  const page = new EventEmitter();
+  const session = Object.assign(new EventEmitter(), { send: jest.fn() });
+  page.createCDPSession = async () => session;
+  await cache.monitor(page);
+  const url = 'https://site.test/image?private=secret';
+  const request = () => ({ resourceType: () => 'image', url: () => url });
+  const first = request();
+  page.emit('request', first);
+  cache.onResponse({ ...resource(), request: () => first });
+  expect((await cache.snapshot(100)).has(url)).toBe(true);
+  const second = request(), third = request();
+  page.emit('request', second);
+  page.emit('request', third);
+  page.emit('requestfailed', third);
+  cache.onResponse({ ...resource(), request: () => second });
+  expect((await cache.snapshot(100)).has(url)).toBe(false);
+  expect(cache.warnings).toEqual(['Resource request failed (image) https://site.test/image']);
+});

@@ -74,10 +74,12 @@ export function makeImageCaptureListener(
   cache: Map<string, ImageCaptureValue>,
   log: CaptureLogger | null,
   budget?: CaptureBudget,
+  failed?: Map<string, number>,
 ): CaptureResponseListener {
   return makeCaptureListener<ImageCaptureValue>({
     resourceType: 'image',
     budget,
+    failed,
     engine,
     cache,
     log,
@@ -427,7 +429,8 @@ async function captureSnapshot(
   // skipped: ..." line, so a real CDN failure was indistinguishable from a
   // healthy run — the snapshot was missing assets but nothing told the
   // operator why.
-  const captureImage = makeImageCaptureListener(engine, imageBytesByUrl, log, task.capture);
+  const failedImages = new Map<string, number>();
+  const captureImage = makeImageCaptureListener(engine, imageBytesByUrl, log, task.capture, failedImages);
   const captureFont: CaptureResponseListener | null = downloadFonts || inlineIconFonts
     ? makeFontCaptureListener(engine, fontBytesByUrl, log, task.capture)
     : null;
@@ -550,6 +553,7 @@ async function captureSnapshot(
     // carrying `data-snapshot-src`, so only the newly mounted images are
     // touched.
     const images: SavedImage[] = [];
+    const imageWarnings = new Set<string>();
     const seenImageUrls = new Set<string>();
     const inlineCapturedImages = async (): Promise<void> => {
       await imageBytesByUrl.drain(task, 'image-responses');
@@ -572,7 +576,7 @@ async function captureSnapshot(
             images.push(item);
           }
         }
-        await inlinePageImages(page, srcByUrl, task);
+        await inlinePageImages(page, srcByUrl, task, failedImages, message => imageWarnings.add(message));
       } else {
         const indexes = new Map<string, number>();
         const values: string[] = [];
@@ -587,7 +591,7 @@ async function captureSnapshot(
           }
           entries.push([url, index]);
         }
-        await inlinePageImages(page, [entries, values], task);
+        await inlinePageImages(page, [entries, values], task, failedImages, message => imageWarnings.add(message));
       }
       await syncResources();
     };
@@ -813,6 +817,7 @@ async function captureSnapshot(
       return api.takeSnapshot({ ...canvas, reference: table.reference });
     }, canvasOptions, task);
     snapshot.html = await task.assets.exportHtml(snapshot.html);
+    if (imageWarnings.size) snapshot.warnings = [...new Set([...(snapshot.warnings || []), ...imageWarnings])];
     for (const warning of snapshot.warnings || []) {
       if (log) log(warning);
     }

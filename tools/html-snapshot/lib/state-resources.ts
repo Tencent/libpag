@@ -18,7 +18,7 @@ export class StateResources {
   private entries = new Map<string, StateResource>();
   private versions = new Map<string, number>();
   private pending = new Set<Promise<void>>();
-  private documents = new WeakMap<object, number>();
+  private documents = new WeakMap<object, { epoch: number; version?: number }>();
   private issues = new Set<string>();
   private closed = false;
   epoch = 0;
@@ -33,16 +33,33 @@ export class StateResources {
     else this.issues.add('Additional resource warnings omitted');
   }
 
+  private nextVersion(url: string): number {
+    const version = (this.versions.get(url) ?? 0) + 1;
+    this.versions.set(url, version);
+    this.entries.delete(url);
+    return version;
+  }
+
   async monitor(page: Page): Promise<void> {
-    page.on('request', (request: object) => this.documents.set(request, this.epoch));
+    page.on('request', (request: any) => {
+      if (this.closed) return;
+      const url = request.url();
+      const version = ['image', 'font', 'stylesheet'].includes(request.resourceType()) && !url.startsWith('data:')
+        ? this.nextVersion(url) : undefined;
+      this.documents.set(request, { epoch: this.epoch, version });
+    });
     page.on('requestfailed', (request: any) => {
-      if (!this.closed && this.documents.get(request) === this.epoch && ['image', 'font', 'stylesheet', 'script'].includes(request.resourceType())) {
+      const record = this.documents.get(request);
+      if (!this.closed && record?.epoch === this.epoch && (!record.version || record.version === this.versions.get(request.url())) &&
+          ['image', 'font', 'stylesheet', 'script'].includes(request.resourceType())) {
+        if (record.version) this.nextVersion(request.url());
         this.warn(`Resource request failed (${request.resourceType()})`, request.url());
       }
     });
     await this.budget.monitor(page, this.engine, () => this.closed, () => {
       this.epoch++;
       this.entries.clear();
+      this.pending.clear();
       this.versions.clear();
       this.issues.clear();
     });
@@ -52,16 +69,15 @@ export class StateResources {
 
   onResponse = (response: BrowserResponse): void => {
     const request = response.request();
-    const epoch = this.documents.get(request) ?? this.epoch;
+    const record = this.documents.get(request);
+    const epoch = record?.epoch ?? this.epoch;
     if (this.closed || epoch !== this.epoch) return;
     const type = request.resourceType();
     if (!['image', 'font', 'stylesheet'].includes(type)) return;
     const url = request.url();
     if (url.startsWith('data:')) return;
-    const version = (this.versions.get(url) || 0) + 1;
-    this.versions.set(url, version);
-    // Invalidate first: a failed new response must not reuse the previous state.
-    this.entries.delete(url);
+    const version = record?.version ?? this.nextVersion(url);
+    if (this.versions.get(url) !== version) return;
     if (!response.ok()) {
       this.warn(`Resource HTTP ${response.status?.() ?? 'error'} (${type})`, url);
       return;
