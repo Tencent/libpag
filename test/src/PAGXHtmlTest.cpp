@@ -5006,6 +5006,82 @@ CLI_TEST(PAGXHtmlTest, AnimationNonCssFilterStageStaysOutOfTheKeyframes) {
   EXPECT_NE(html.find("<filter"), std::string::npos) << html;
 }
 
+// A rule that was sampled between its keys plays linearly: the curve lives on the sub-stops. Letting
+// the shorthand keep the common curve eased every sample a second time.
+CLI_TEST(PAGXHtmlTest, SampledRuleKeepsALinearShorthand) {
+  const char* xml = R"(<pagx width="320" height="200">
+    <Layer left="0" right="0" top="0" bottom="0">
+      <Rectangle left="0" right="0" top="0" bottom="0"/>
+      <Fill color="#F8FAFC"/>
+    </Layer>
+    <Layer id="slide" left="40" top="70" width="80" height="60">
+      <Rectangle position="40,30" size="80,60"/>
+      <Fill color="#1D4ED8"/>
+    </Layer>
+    <Animations>
+      <Animation id="mixedCurves" duration="60" frameRate="60" loop="once">
+        <Object target="slide">
+          <Channel name="x" type="float">
+            <Key time="0" value="0" interpolation="linear"/>
+            <Key time="60" value="160"/>
+          </Channel>
+          <Channel name="rotation.z" type="float">
+            <Key time="0" value="0" interpolation="bezier" bezierOut="0.9,0"/>
+            <Key time="60" value="45" bezierIn="0.1,1"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadXMLAndConvert(xml, options);
+  ASSERT_FALSE(html.empty());
+  auto tag = FindTagContaining(html, "id=\"slide\"");
+  ASSERT_FALSE(tag.empty()) << html;
+  auto declStart = tag.find("animation:");
+  ASSERT_NE(declStart, std::string::npos) << tag;
+  auto decl = tag.substr(declStart);
+  EXPECT_NE(decl.find("linear"), std::string::npos) << decl;
+  // The sampled stops carry no curve of their own, so nothing may be left of the authored beziers.
+  EXPECT_EQ(html.find("cubic-bezier"), std::string::npos) << html;
+}
+
+// CSS rejects a cubic-bezier whose x handle leaves [0, 1] and drops the whole declaration with it,
+// while the runtime plays the curve: such a segment has to be sampled rather than emitted as-is.
+CLI_TEST(PAGXHtmlTest, OutOfRangeBezierIsSampledInsteadOfEmitted) {
+  const char* xml = R"(<pagx width="320" height="200">
+    <Layer id="overshoot" left="40" top="70" width="80" height="60">
+      <Rectangle position="40,30" size="80,60"/>
+      <Fill color="#1D4ED8"/>
+    </Layer>
+    <Animations>
+      <Animation id="overshootAnim" duration="60" frameRate="60" loop="once">
+        <Object target="overshoot">
+          <Channel name="x" type="float">
+            <Key time="0" value="0" interpolation="bezier" bezierOut="1.6,0"/>
+            <Key time="60" value="160" bezierIn="1.4,1"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadXMLAndConvert(xml, options);
+  ASSERT_FALSE(html.empty());
+  auto tag = FindTagContaining(html, "id=\"overshoot\"");
+  ASSERT_FALSE(tag.empty()) << html;
+  auto declStart = tag.find("animation:");
+  ASSERT_NE(declStart, std::string::npos) << tag;
+  auto decl = tag.substr(declStart);
+  EXPECT_EQ(decl.find("cubic-bezier"), std::string::npos) << decl;
+  // The curve is still played: the stops between the keys carry the interpolated positions.
+  EXPECT_NE(html.find("translate("), std::string::npos) << html;
+}
+
 // Two draws of one layer share a single viewport when the layer does not fade per paint, and an
 // outside stroke keeps its own clip def. That def compares a padded extent against the shape, so an
 // unpadded box would make it clip the whole stroke away.

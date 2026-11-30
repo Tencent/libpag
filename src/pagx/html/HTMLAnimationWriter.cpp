@@ -389,6 +389,12 @@ void CollectKeyframeTimesAndEasing(const std::vector<Keyframe<T>>& keys, std::se
         }
         seg.p1 = outPt;
         seg.p2 = inPt;
+        if (outPt.x < 0.0f || outPt.x > 1.0f || inPt.x < 0.0f || inPt.x > 1.0f) {
+          // CSS requires both x handles inside [0, 1] and rejects the whole `animation` declaration
+          // otherwise, while the runtime accepts the curve. Sample the segment instead of clamping,
+          // which would change its shape.
+          mixedOut.insert(k.time);
+        }
       }
       // A CSS stop's timing function drives every property in the rule, so two channels with
       // different curves on the same segment cannot share one stop: remember the time and split the
@@ -2346,6 +2352,15 @@ BundleChannelSet CollectBundleChannels(
   return result;
 }
 
+// A selector channel moves the range edges every frame, so the glyph factor is not one easing per
+// key segment: the frame samples it and writes the timing per stop instead.
+bool IsSelectorDriven(const BundleChannelSet& chSet) {
+  return chSet.rangeGlyph != nullptr &&
+         (chSet.rangeStartCh != nullptr || chSet.rangeEndCh != nullptr ||
+          chSet.rangeOffsetCh != nullptr || chSet.rangeEaseInCh != nullptr ||
+          chSet.rangeEaseOutCh != nullptr || chSet.rangeWeightCh != nullptr);
+}
+
 BundleTimingInfo ComputeBundleTiming(const Animation* anim, int64_t evalOffsetFrames,
                                      const BundleChannelSet& chSet) {
   BundleTimingInfo timing = {};
@@ -2379,6 +2394,12 @@ BundleTimingInfo ComputeBundleTiming(const Animation* anim, int64_t evalOffsetFr
     } else if (timing.commonEasing != kv.second) {
       timing.uniformEasing = false;
     }
+  }
+  // A rule that was sampled between keys - a mixed curve, or a selector channel that bends the
+  // factor every frame - has no single easing: those stops are linear and the curve lives on the
+  // sub-stops. Leaving the shorthand on the common curve would ease every sample a second time.
+  if (!chSet.mixedEasingTimes.empty() || IsSelectorDriven(chSet)) {
+    timing.uniformEasing = false;
   }
   return timing;
 }
@@ -4616,10 +4637,7 @@ std::string EmitModifierGlyphStops(const BundleChannelSet& chSet, const BundleTi
   // interpolate straight across the bend. Cut the window at those crossings - the same edges the
   // composed path uses - and sample inside each cut, so every stop pair stays on one monotonic
   // stretch of the curve.
-  const bool selectorDriven = glyph.selector != nullptr &&
-                              (chSet.rangeStartCh != nullptr || chSet.rangeEndCh != nullptr ||
-                               chSet.rangeOffsetCh != nullptr || chSet.rangeEaseInCh != nullptr ||
-                               chSet.rangeEaseOutCh != nullptr || chSet.rangeWeightCh != nullptr);
+  const bool selectorDriven = IsSelectorDriven(chSet);
   if (selectorDriven) {
     std::vector<Frame> keyCuts(times.begin(), times.end());
     for (size_t k = 0; k + 1 < keyCuts.size(); ++k) {
