@@ -12,7 +12,7 @@ import type { ConversionTask } from './conversion-task';
 
 export async function installMeasuredLayout(page: Page, engine: EngineName, task: ConversionTask, warn?: (message: string) => void) {
   try {
-    await evaluateJson(page, installControlPaints, await captureControlPaints(page, engine), task);
+    await evaluateJson(page, installControlPaints, await captureControlPaints(page, engine, task.capture), task);
   } catch (error) {
     task.checkpoint();
     if (error instanceof SnapshotRestorationError) throw error;

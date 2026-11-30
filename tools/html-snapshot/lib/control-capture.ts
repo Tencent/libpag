@@ -1,6 +1,7 @@
 // Browser-only state is passed through explicit providers. The snapshot bundle
 // can install the same data without depending on a debugging protocol.
 import type { EngineName, Page } from './browser-engine';
+import type { CaptureBudget } from './capture-budget';
 import { SnapshotRestorationError } from './errors';
 
 export interface ControlTextFragment {
@@ -75,7 +76,7 @@ export function endUntransformedLayout(): void {
 // Isolate the native paint on a transparent canvas. Never crop the composited
 // page: that would bake ancestor backgrounds, opacity and overlapping siblings
 // into the control, then apply them a second time in the exported document.
-export async function captureControlPaints(page: Page, engine: EngineName): Promise<ControlPaint[]> {
+export async function captureControlPaints(page: Page, engine: EngineName, budget?: CaptureBudget): Promise<ControlPaint[]> {
   const paints: ControlPaint[] = [];
   let failure: unknown;
   try {
@@ -174,13 +175,18 @@ export async function captureControlPaints(page: Page, engine: EngineName): Prom
           const right = Math.ceil((rect.right + scrollX + outline) * dpr) / dpr;
           const bottom = Math.ceil((rect.bottom + scrollY + outline) * dpr) / dpr;
           return {
-            left, top, width: right - left, height: bottom - top,
+            left, top, width: right - left, height: bottom - top, dpr,
             x: left - rect.left - scrollX, y: top - rect.top - scrollY,
           };
         }, path);
         // Off-canvas paint is still clipped by the document. Avoid passing an
         // invalid protocol clip and report it through the missing-provider path.
         if (bounds.left < 0 || bounds.top < 0) continue;
+        if (budget) {
+          const pixels = Math.round(bounds.width * bounds.dpr) * Math.round(bounds.height * bounds.dpr);
+          if (pixels > budget.maxPixels) budget.exceed('Native control exceeds the raster pixel limit');
+          budget.chargePixels(pixels);
+        }
         const bytes = await page.screenshot({
           type: 'png', omitBackground: true,
           clip: { x: bounds.left, y: bounds.top, width: bounds.width, height: bounds.height },

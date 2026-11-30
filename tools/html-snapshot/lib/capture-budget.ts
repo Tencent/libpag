@@ -15,6 +15,9 @@ function byteLimit(name: string, fallback: number): number {
 export class CaptureBudget {
   readonly maxBytes = byteLimit('HTML_SNAPSHOT_MAX_BYTES', 512 * 1024 * 1024);
   readonly maxResourceBytes = Math.min(this.maxBytes, byteLimit('HTML_SNAPSHOT_MAX_RESOURCE_BYTES', 64 * 1024 * 1024));
+  readonly maxTotalPixels = byteLimit('HTML_SNAPSHOT_MAX_TOTAL_RASTER_PIXELS', 128 * 1024 * 1024);
+  readonly maxPixels = Math.min(this.maxTotalPixels, byteLimit('HTML_SNAPSHOT_MAX_RASTER_PIXELS', 16 * 1024 * 1024));
+  private usedPixels = 0;
   private received = 0;
   private decoded = 0;
   private active = 0;
@@ -32,6 +35,13 @@ export class CaptureBudget {
   check(): void {
     this.signal?.throwIfAborted();
     if (this.failure) throw this.failure;
+  }
+
+  get remainingPixels(): number { return this.maxTotalPixels - this.usedPixels; }
+
+  chargePixels(count: number): void {
+    if (!Number.isSafeInteger(count) || count < 0 || count > this.remainingPixels) this.exceed('Capture exceeds the total raster pixel limit');
+    this.usedPixels += count;
   }
 
   exceed(message: string): never {

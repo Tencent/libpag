@@ -10,7 +10,6 @@
 import {
   MEASURE_CANVAS_EXPR,
   SNAPSHOT_INIT_SCRIPT,
-  inlineExternalImages,
   normalizeEmptyImagePlaceholders,
   inlineCanvases,
   materializeDecorativePseudoElements,
@@ -57,6 +56,7 @@ import { CaptureStore } from './resource-policy';
 import { ConversionTask, withConversionTask, type ConversionReadiness } from './conversion-task';
 import type { CaptureBudget } from './capture-budget';
 import { checkDocumentSize, evaluateJson } from './browser-transfer';
+import { inlinePageImages } from './raster';
 
 // Build a `page.on('response')` listener that captures every successful
 // image response into `cache` as a `url -> { buffer, contentType }` mapping.
@@ -486,7 +486,7 @@ async function captureSnapshot(
 
   try {
     task.checkpoint();
-    await checkDocumentSize(page, task);
+    await checkDocumentSize(page, task, true);
     // Keep the original expression intact when serializing browser functions.
     const evaluate = page.evaluate.bind(page);
     page.evaluate = async (...args: any[]) => {
@@ -572,7 +572,7 @@ async function captureSnapshot(
             images.push(item);
           }
         }
-        await evaluateJson(page, inlineExternalImages, srcByUrl, task);
+        await inlinePageImages(page, srcByUrl, task);
       } else {
         const indexes = new Map<string, number>();
         const values: string[] = [];
@@ -587,7 +587,7 @@ async function captureSnapshot(
           }
           entries.push([url, index]);
         }
-        await evaluateJson(page, inlineExternalImages, [entries, values], task);
+        await inlinePageImages(page, [entries, values], task);
       }
       await syncResources();
     };

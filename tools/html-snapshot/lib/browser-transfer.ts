@@ -6,17 +6,20 @@ import type { ConversionTask } from './conversion-task';
 const chunkLength = 128 * 1024;
 
 /** Check the live document before requesting Chromium's indivisible DOMSnapshot response. */
-export async function checkDocumentSize(page: Page, task: ConversionTask): Promise<void> {
+export async function checkDocumentSize(page: Page, task: ConversionTask, chargeCanvases = false): Promise<void> {
   task.checkpoint();
-  const issue = await page.evaluate(({ total, resource }: { total: number; resource: number }) => {
+  const issue = await page.evaluate(({ total, maxPixels }: { total: number; maxPixels: number }) => {
     if (document.getElementsByTagName('*').length > 50000) return 'Document exceeds the snapshot element limit';
+    let pixels = 0;
     for (const canvas of document.querySelectorAll('canvas')) {
-      if (canvas.width * canvas.height * 4 > resource) return 'Canvas pixels exceed the resource byte limit';
+      if (canvas.width * canvas.height > maxPixels) return 'Canvas exceeds the raster pixel limit';
+      pixels += canvas.width * canvas.height;
     }
     if (new Blob([document.documentElement.outerHTML]).size > total) return 'Document exceeds the snapshot byte limit';
-    return undefined;
-  }, { total: task.capture.maxBytes, resource: task.capture.maxResourceBytes });
-  if (issue) task.capture.exceed(issue);
+    return pixels;
+  }, { total: task.capture.maxBytes, maxPixels: task.capture.maxPixels });
+  if (typeof issue === 'string') task.capture.exceed(issue);
+  if (chargeCanvases && issue) task.capture.chargePixels(issue);
 }
 
 export interface RemoteCallable { evaluateHandle(fn: Function, argument: unknown): Promise<any> }

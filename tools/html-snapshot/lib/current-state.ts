@@ -5,7 +5,7 @@
 import { ConversionTask, withConversionTask } from './conversion-task';
 import { launchBrowser, newPage, closePage, type EngineName, type EngineWrapper, type Page } from './browser-engine';
 import {
-  SNAPSHOT_INIT_SCRIPT, inlineExternalImages, inlineCanvases,
+  SNAPSHOT_INIT_SCRIPT, inlineCanvases,
   materializeDecorativePseudoElements,
 } from './browser-snapshot';
 import { inlineIconFontsOnPage, ICON_FONT_INIT_SCRIPT } from './icon-font';
@@ -15,6 +15,7 @@ import type { SceneSource } from './paint-plan';
 import { installMeasuredLayout } from './text-layout';
 import { checkDocumentSize, evaluateJson } from './browser-transfer';
 import type { FrozenAssetTable } from './snapshot-assets';
+import { inlinePageImages } from './raster';
 
 export interface CaptureOptions {
   task?: ConversionTask;
@@ -481,7 +482,7 @@ async function renderPage(
     }, task.assets.origin);
     for (const warning of resourceWarnings) warnings.push(warning);
     const sources = Object.fromEntries(Array.from(task.assets.referenced(captured.html).keys(), url => [url, url]));
-    await evaluateJson(page, inlineExternalImages, sources, task);
+    await inlinePageImages(page, sources, task);
     await page.evaluate(inlineCanvases);
     const frozenFonts = new Map<string, { url: string; buffer: Buffer }>();
     for (const [url, entry] of options.resources ?? []) {

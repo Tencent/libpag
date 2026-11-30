@@ -5699,6 +5699,15 @@ const MEASURE_CANVAS_EXPR = '(() => window.__pagxSnapshot.measureCanvas())()';
 // the snapshot will then fall back to the original URL and render as an
 // empty box rather than aborting the pipeline.
 async function inlineExternalImages(cachedMap) {
+  const bounded = Array.isArray(cachedMap) && cachedMap[0] === 'capture';
+  const limits = bounded ? cachedMap[2] : { maxResourceBytes: 64 * 1024 * 1024,
+    maxPixels: 16 * 1024 * 1024, remainingPixels: 128 * 1024 * 1024 };
+  if (bounded) cachedMap = cachedMap[1];
+  let usedPixels = 0;
+  let failure;
+  const limit = message => { throw failure = new Error('PAGX_RASTER_LIMIT: ' + message); };
+  const converted = new Map();
+  let serial = Promise.resolve();
   const resources = window.__pagxResources;
   const fetchResource = resources ? resources.fetch.bind(resources) : fetch.bind(window);
   // Convert a Blob into a `data:` URI without the FileReader callback dance.
@@ -5706,6 +5715,7 @@ async function inlineExternalImages(cachedMap) {
   // call stack size" trap that String.fromCharCode(...big) hits on large
   // images.
   async function blobToDataUri(blob) {
+    if (blob.size > limits.maxResourceBytes) limit('encoded image bytes');
     const buf = await blob.arrayBuffer();
     const bytes = new Uint8Array(buf);
     let binary = '';
@@ -5748,8 +5758,13 @@ async function inlineExternalImages(cachedMap) {
   // no AVIF/HEIC decoder), so the re-encode happens here: decode the blob, draw it 1:1 and let the
   // browser's own WebP encoder produce the replacement bytes.
   async function transcodeToWebpDataUri(blob) {
+    if (failure) throw failure;
+    if (blob.size > limits.maxResourceBytes) limit('encoded image bytes');
     const bitmap = await createImageBitmap(blob);
     try {
+      const pixels = bitmap.width * bitmap.height;
+      if (pixels > limits.maxPixels || pixels > limits.remainingPixels - usedPixels) limit('image transcode pixels');
+      usedPixels += pixels;
       const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
       canvas.getContext('2d').drawImage(bitmap, 0, 0);
       const encoded = await canvas.convertToBlob({ type: 'image/webp', quality: WEBP_QUALITY });
@@ -5770,14 +5785,21 @@ async function inlineExternalImages(cachedMap) {
   // as-is; anything else is replaced by its WebP re-encode. Re-encoding failures keep the original
   // bytes and warn — a kept AVIF still renders wherever the codec exists, whereas dropping the
   // image would lose it everywhere.
-  async function blobToNormalizedDataUri(blob) {
+  async function blobToNormalizedDataUri(blob, version) {
     const mime = (blob.type || '').split(';')[0].trim().toLowerCase();
     if (PASSTHROUGH_MIMES.indexOf(mime) >= 0) {
       return await blobToDataUri(blob);
     }
+    let pending = converted.get(version);
+    if (!pending) {
+      pending = serial.then(() => transcodeToWebpDataUri(blob));
+      serial = pending.catch(() => {});
+      converted.set(version, pending);
+    }
     try {
-      return await transcodeToWebpDataUri(blob);
+      return await pending;
     } catch (err) {
+      if (failure) throw failure;
       console.warn(
         `html-snapshot: keeping ${mime || 'unlabelled'} image as-is (${err && err.message})`,
       );
@@ -5796,8 +5818,9 @@ async function inlineExternalImages(cachedMap) {
     if (PASSTHROUGH_MIMES.indexOf(dataUriMime(src)) >= 0) return src;
     try {
       const res = await fetchResource(src);
-      return await blobToNormalizedDataUri(await res.blob());
+      return await blobToNormalizedDataUri(await res.blob(), src);
     } catch (err) {
+      if (failure) throw failure;
       const mime = dataUriMime(src) || 'unlabelled';
       console.warn(`html-snapshot: keeping ${mime} image as-is (${err && err.message})`);
       return src;
@@ -5908,9 +5931,10 @@ async function inlineExternalImages(cachedMap) {
         console.warn(`html-snapshot: image fetch ${res.status} for ${entry.src}`);
         return;
       }
-      const dataUri = await blobToNormalizedDataUri(await res.blob());
+      const dataUri = await blobToNormalizedDataUri(await res.blob(), entry.src);
       entry.img.setAttribute('data-snapshot-src', dataUri);
     } catch (err) {
+      if (failure) throw failure;
       console.warn(`html-snapshot: failed to inline ${entry.src}: ${err && err.message}`);
     }
   }
@@ -5982,8 +6006,9 @@ async function inlineExternalImages(cachedMap) {
         console.warn(`html-snapshot: bg-image fetch ${res.status} for ${entry.url}`);
         return;
       }
-      writeInlinedBackground(entry, await blobToNormalizedDataUri(await res.blob()));
+      writeInlinedBackground(entry, await blobToNormalizedDataUri(await res.blob(), entry.url));
     } catch (err) {
+      if (failure) throw failure;
       console.warn(`html-snapshot: failed to inline bg ${entry.url}: ${err && err.message}`);
     }
   }
@@ -6006,7 +6031,7 @@ async function inlineExternalImages(cachedMap) {
     const slice = bgPending.slice(i, i + FETCH_CHUNK_SIZE);
     await Promise.all(slice.map(processOneBg));
   }
-
+  if (bounded) return usedPixels;
 }
 
 // ===== Pre-snapshot pass: snapshot live <canvas> bitmaps =====

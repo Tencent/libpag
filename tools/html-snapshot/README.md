@@ -28,6 +28,15 @@ Normal captures retain late-loaded resources; only a partial capture seals its
 network resource set. Helper fetches coalesce requests and retain failures across
 inline passes, without modifying the source application's networking or timers.
 
+Resource capture and browser transfers use `HTML_SNAPSHOT_MAX_BYTES` (512 MiB by
+default) and `HTML_SNAPSHOT_MAX_RESOURCE_BYTES` (64 MiB per resource). Both
+settings take positive integer byte counts. Raster work has a separate pixel
+budget. `HTML_SNAPSHOT_MAX_RASTER_PIXELS` defaults to 16,777,216 per surface and
+`HTML_SNAPSHOT_MAX_TOTAL_RASTER_PIXELS` to 134,217,728 per conversion, including
+its checkpoints. Exceeding a capture limit fails the conversion and returns HTTP
+413 on the snapshot endpoint. Repeated references share immutable image bytes
+within the conversion. Standalone HTML includes the referenced data.
+
 The import runtime validates PAGX and rendered PNG files in a private staging
 directory before publishing them. A requested preview shares this transaction and
 deadline. Failed import/embed/render/preview work leaves existing outputs intact;

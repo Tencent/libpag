@@ -10,9 +10,10 @@ export interface FrozenAssetTable {
   reference(value: string): string;
   checkPixels(width: number, height: number): void;
   values: string[];
+  readonly pixels: number;
 }
 
-interface FreezeOptions { prefix: string; maxBytes: number; maxResourceBytes: number }
+interface FreezeOptions { prefix: string; maxBytes: number; maxResourceBytes: number; maxPixels: number; remainingPixels: number }
 
 // Serialized with the collector. All writes are to the local table. Freezing the
 // pixels and recording their reference happen in the same browser evaluation.
@@ -20,12 +21,15 @@ function createAssetTable(options: FreezeOptions): FrozenAssetTable {
   const values: string[] = [];
   const references = new Map<string, string>();
   let bytes = 0;
+  let pixels = 0;
   const limit = () => { throw new Error('PAGX_SNAPSHOT_ASSET_LIMIT'); };
   return {
     values,
+    get pixels() { return pixels; },
     checkPixels(width, height) {
-      const size = width * height * 4;
-      if (!Number.isSafeInteger(size) || size > options.maxResourceBytes) limit();
+      const size = width * height;
+      if (!Number.isSafeInteger(size) || size > options.maxPixels || size > options.remainingPixels - pixels) limit();
+      pixels += size;
     },
     reference(value) {
       if (!/^data:[^,]*;base64,/i.test(value)) return value;
@@ -112,11 +116,13 @@ export class SnapshotAssets {
     const prefix = this.origin + '/' + nonce + '/';
     // Only converter-owned functions are serialized here. Page input travels as a protocol argument.
     const callable = await page.evaluateHandle('request => { const table = (' + createAssetTable.toString() +
-      ')(request.options); const value = (' + collect.toString() + ')(request.input, table); return {value, assets: table.values}; }');
+      ')(request.options); const value = (' + collect.toString() + ')(request.input, table); return {value, assets: table.values, pixels: table.pixels}; }');
     try {
-      const packet = await evaluateJson<{ value: T; assets: string[] }, unknown>(page, callable, {
-        input, options: { prefix, maxBytes: this.budget.maxBytes, maxResourceBytes: this.budget.maxResourceBytes },
+      const packet = await evaluateJson<{ value: T; assets: string[]; pixels: number }, unknown>(page, callable, {
+        input, options: { prefix, maxBytes: this.budget.maxBytes, maxResourceBytes: this.budget.maxResourceBytes,
+          maxPixels: this.budget.maxPixels, remainingPixels: this.budget.remainingPixels },
       }, task);
+      this.budget.chargePixels(packet.pixels);
       const refs = packet.assets.map(uri => {
         const comma = uri.indexOf(',');
         const payload = uri.slice(comma + 1);
