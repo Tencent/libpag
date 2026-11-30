@@ -8529,7 +8529,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextBoxGlyphRunWithoutOutlinesWarns) {
 // ST8: a TextBox run with usable glyph outlines is emitted as a <g> of <path>s instead of being
 // re-shaped. TextLayout never reports lines for embedded GlyphRuns, so this always goes through
 // the per-run fallback path.
-PAGX_TEST(PAGXSVGTest, SVGExport_TextBoxGlyphRunEmitsOutlines) {
+PAGX_TEST(PAGXSVGTest, SVGExport_TextBoxGlyphRunKeepsEmbeddedFontText) {
   auto doc = pagx::PAGXDocument::Make(200, 100);
   auto* font = doc->makeNode<pagx::Font>("vectorFont");
   font->unitsPerEm = 1000;
@@ -8557,7 +8557,10 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextBoxGlyphRunEmitsOutlines) {
 
   std::vector<std::string> warnings;
   auto svg = pagx::SVGExporter::ToSVG(*doc, {}, &warnings);
-  EXPECT_NE(svg.find("<path"), std::string::npos);
+  // A vector font carried by the run becomes one embedded WOFF2 face used by <text>; the Fidelity
+  // glyph output is the fallback only when the face cannot be embedded.
+  EXPECT_NE(svg.find("<text"), std::string::npos);
+  EXPECT_NE(svg.find("data:font/woff2"), std::string::npos);
   for (const auto& warning : warnings) {
     EXPECT_EQ(warning.find("no line layout"), std::string::npos) << warning;
     EXPECT_EQ(warning.find("no usable glyph outline"), std::string::npos) << warning;
