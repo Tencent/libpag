@@ -4316,13 +4316,22 @@ std::string ModifierGlyphDecls(const RangeSelectorGlyph& glyph, const BundleChan
 
   std::string transform = "translate(" + CssFloatToString(glyph.glyphX) + "px, " +
                           CssFloatToString(glyph.glyphY) + "px)";
-  if (!FloatNearlyZero(posX * f) || !FloatNearlyZero(posY * f)) {
+  // Whether a function appears depends on the channels that drive it and on the authored values,
+  // never on this frame's value: a list that changes between stops makes the browser decompose the
+  // matrices instead of interpolating each function, which drifts the pivot (a rotation starting at
+  // 0 used to lose its rotate() at the 0% stop).
+  bool hasPosition = chSet.modPosXCh != nullptr || chSet.modPosYCh != nullptr ||
+                     !FloatNearlyZero(modifier->position.x * f) ||
+                     !FloatNearlyZero(modifier->position.y * f);
+  if (hasPosition) {
     transform +=
         " translate(" + CssFloatToString(posX * f) + "px, " + CssFloatToString(posY * f) + "px)";
   }
-  bool hasRotation = !FloatNearlyZero(rotation);
-  bool hasScale = !FloatNearlyZero(scaleX - 1.0f) || !FloatNearlyZero(scaleY - 1.0f);
-  bool hasSkew = !FloatNearlyZero(skew);
+  bool hasRotation = chSet.modRotationCh != nullptr || !FloatNearlyZero(modifier->rotation);
+  bool hasScale = chSet.modScaleXCh != nullptr || chSet.modScaleYCh != nullptr ||
+                  !FloatNearlyZero(modifier->scale.x - 1.0f) ||
+                  !FloatNearlyZero(modifier->scale.y - 1.0f);
+  bool hasSkew = chSet.modSkewCh != nullptr || !FloatNearlyZero(modifier->skew);
   if (hasRotation || hasScale || hasSkew) {
     float pivotX = glyph.pivotX + anchorX * absF;
     float pivotY = anchorY * absF;
@@ -4377,8 +4386,8 @@ std::string ModifierGlyphDecls(const RangeSelectorGlyph& glyph, const BundleChan
       if (chSet.modStrokeColorCh != nullptr) {
         Color tint = EvalColorChannel(chSet.modStrokeColorCh, t,
                                       modifier->strokeColor.value_or(glyph.baseStrokeColor));
-        strokeColor = (glyph.hasBaseStrokeColor && glyph.factor > 0.0f)
-                          ? LerpColor(glyph.baseStrokeColor, tint, glyph.factor)
+        strokeColor = (glyph.hasBaseStrokeColor && absF > 0.0f)
+                          ? LerpColor(glyph.baseStrokeColor, tint, absF)
                           : tint;
       }
       float width = EvalFloatChannel(chSet.modStrokeWidthCh, t, glyph.baseStrokeWidth);
@@ -4394,8 +4403,8 @@ std::string ModifierGlyphDecls(const RangeSelectorGlyph& glyph, const BundleChan
           EvalColorChannel(chSet.modStrokeColorCh, t, modifier->strokeColor.value_or(Color()));
       // The glyph keeps its own outline and the modifier colour is mixed in by the selector factor:
       // scaling the alpha instead measured 0.917 against 0.971 for the mix.
-      Color painted = (glyph.hasBaseStrokeColor && glyph.factor > 0.0f)
-                          ? LerpColor(glyph.baseStrokeColor, tint, glyph.factor)
+      Color painted = (glyph.hasBaseStrokeColor && absF > 0.0f)
+                          ? LerpColor(glyph.baseStrokeColor, tint, absF)
                           : tint;
       AppendCssDecl(decls, "stroke", ColorToSVGHex(painted));
     }
@@ -4412,8 +4421,10 @@ std::string ModifierGlyphDecls(const RangeSelectorGlyph& glyph, const BundleChan
   // An animated modifier alpha owns the glyph's opacity for the whole rule, so the stop has to say
   // `1` as well: omitting it at 1 left the attribute's authored base showing through (R32).
   if (glyph.composed || chSet.modAlphaCh != nullptr || alpha < 1.0f) {
-    AppendCssDecl(decls, "opacity",
-                  CssFloatToString(1.0f + (alpha - 1.0f) * (glyph.composed ? absF : f)));
+    // The runtime scales the glyph's alpha by |factor|: a mirrored glyph keeps its opacity, and a
+    // weight above 1 cannot push the value past the alpha it started from.
+    float opacity = std::clamp(1.0f + (alpha - 1.0f) * absF, 0.0f, 1.0f);
+    AppendCssDecl(decls, "opacity", CssFloatToString(opacity));
   }
   return decls;
 }
