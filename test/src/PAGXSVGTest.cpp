@@ -6962,7 +6962,15 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimHoldSegmentProducesStep) {
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
   EXPECT_NE(svg.find("<set attributeName=\"opacity\" to=\"0\""), std::string::npos);
-  EXPECT_NE(svg.find("values=\"1;0\""), std::string::npos);
+  // The authored 100-frame duration truncates to 1666666us, so the runtime's last content frame is
+  // 99.99996 and the linear tail ends within the quantization tolerance of zero.
+  auto tail = svg.find("values=\"1;");
+  ASSERT_NE(tail, std::string::npos) << svg;
+  auto tailStart = tail + std::strlen("values=\"1;");
+  auto tailEnd = svg.find('"', tailStart);
+  ASSERT_NE(tailEnd, std::string::npos) << svg;
+  EXPECT_NEAR(std::strtod(svg.substr(tailStart, tailEnd - tailStart).c_str(), nullptr), 0.0, 1e-5)
+      << svg;
 }
 
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimLayerMatrixChannel) {

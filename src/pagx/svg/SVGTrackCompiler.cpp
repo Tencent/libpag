@@ -893,18 +893,13 @@ bool FiniteNumericValues(const std::vector<double>& values, size_t components) {
 }
 
 bool CompileLinearInterval(const SVGNumericTrackEvaluator& evaluator, double start, double end,
-                           bool closedEnd, size_t depth, SVGTrackBudget* budget,
-                           SVGCompiledNumericTrack* track) {
+                           size_t depth, SVGTrackBudget* budget, SVGCompiledNumericTrack* track) {
   SVGNumericSegment segment = {};
   segment.startFrame = start;
   segment.endFrame = end;
-  // Interior boundaries take the left limit so the next segment owns the new value. A one-shot
-  // track's final instant is part of the source domain, so its endpoint is the value at the frame
-  // itself instead of the microsecond before it.
-  double endProbe = closedEnd ? end : std::nextafter(end, start);
   if (!evaluator.evaluate(std::nextafter(start, end), &segment.startValue) ||
-      !evaluator.evaluate(endProbe, &segment.endValue) || segment.startValue.empty() ||
-      segment.startValue.size() != segment.endValue.size()) {
+      !evaluator.evaluate(std::nextafter(end, start), &segment.endValue) ||
+      segment.startValue.empty() || segment.startValue.size() != segment.endValue.size()) {
     budget->reject("derived animation evaluation failed");
     return false;
   }
@@ -946,8 +941,8 @@ bool CompileLinearInterval(const SVGNumericTrackEvaluator& evaluator, double sta
                    std::to_string(certificate.quantizationError));
     return false;
   }
-  return CompileLinearInterval(evaluator, start, middle, false, depth + 1, budget, track) &&
-         CompileLinearInterval(evaluator, middle, end, closedEnd, depth + 1, budget, track);
+  return CompileLinearInterval(evaluator, start, middle, depth + 1, budget, track) &&
+         CompileLinearInterval(evaluator, middle, end, depth + 1, budget, track);
 }
 
 }  // namespace
@@ -1849,10 +1844,8 @@ bool SVGTrackCompiler::CompileLinear(const SVGNumericTrackEvaluator& evaluator,
     }
     track->events.push_back(std::move(event));
   }
-  bool closedEnd = clock.loop == LoopMode::Once;
   for (size_t i = 0; i + 1 < frames.size(); ++i) {
-    if (!CompileLinearInterval(evaluator, frames[i], frames[i + 1],
-                               closedEnd && i + 2 == frames.size(), 0, budget, track)) {
+    if (!CompileLinearInterval(evaluator, frames[i], frames[i + 1], 0, budget, track)) {
       return false;
     }
   }

@@ -188,7 +188,11 @@ std::string FormatSeconds(double value) {
 }
 
 std::string FormatSpline(double value) {
-  return FormatTimeNumber(value);
+  // SVG keySplines are timing controls bounded to [0,1]; six significant digits keep the authored
+  // decimal form instead of expanding the float32 noise of values such as 0.1f.
+  char buffer[32] = {};
+  snprintf(buffer, sizeof(buffer), "%.6g", value == 0 ? 0 : value);
+  return buffer;
 }
 
 // Short decimals are allowed only when they reconstruct the exact clock ratio and keep order.
@@ -896,8 +900,14 @@ bool WriteAnimateElement(XMLBuilder& out, SVGTrackBudget* budget, const char* at
       std::vector<double> keyTimes = {};
       values.push_back(sequence.gates.front().startValue);
       keyTimes.push_back(0);
-      for (const auto& gate : sequence.gates) {
-        values.push_back(gate.endValue);
+      for (size_t i = 0; i < sequence.gates.size(); ++i) {
+        const auto& gate = sequence.gates[i];
+        // A one-shot track's values list is closed at the domain end, so its final key reports the
+        // source's own endpoint instead of the microsecond-left sample that interior boundaries
+        // keep for the next segment.
+        values.push_back(!timing.repeatIndefinite && i + 1 == sequence.gates.size()
+                             ? sequence.finalValue
+                             : gate.endValue);
         keyTimes.push_back(gate.end);
       }
       out.openElement(transformType == nullptr ? "animate" : "animateTransform");
