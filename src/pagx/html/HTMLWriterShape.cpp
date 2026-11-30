@@ -2049,12 +2049,15 @@ void HTMLWriter::renderSVG(HTMLBuilder& out, const std::vector<GeoInfo>& geos, c
       }
       case NodeType::Ellipse: {
         // `<ellipse>` always begins its contour at 3 o'clock and can only draw the default
-        // direction, while a PAGX Ellipse begins at 12 o'clock and honours `reversed`. A dash
-        // pattern is measured from the contour start and wraps at the closing seam, so the two
-        // parameterizations cannot be reconciled with a constant offset: the seam would stay at a
-        // different point and the pattern would jump there by the perimeter modulo the dash
-        // period. The `<path>` form carries the exact contour instead, start point and direction
-        // included, so a dashed oval degrades to it — the rule the Rectangle case above follows.
+        // direction, while a PAGX Ellipse begins at 12 o'clock and honours `reversed`. In this
+        // plain-stroke branch a dash pattern is measured from the contour start and wraps at the
+        // closing seam, so the two parameterizations cannot be reconciled with a constant offset:
+        // the seam would stay at a different point and the pattern would jump there by the
+        // perimeter modulo the dash period. Emitting the contour as `<path>` aligns the start
+        // point, the travel direction and the closing position; it is not a byte-exact copy of the
+        // native curve, because the cubics only approximate it. The Rectangle case above follows
+        // the same rule. Dashed conic-gradient strokes never reach here (see
+        // renderSVGConicStroke) and keep their existing output.
         if (trim || (stroke && !stroke->dashes.empty())) {
           PathData pathData = PathDataFromSVGString("");
           GeoToPathData(g.element, g.type, pathData);

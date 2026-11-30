@@ -793,6 +793,116 @@ CLI_TEST(PAGXHtmlTest, ReversedDashedEllipseIsExportedAsTopStartedPath) {
 // corner counter-clockwise before walking the top edge towards the left. Reordering the edges
 // without reordering the corners would keep the sweep flag of a clockwise traversal, which turns
 // every corner inwards and offsets the dash pattern along the wrong contour.
+// The parameterization comes from the native oval: top midpoint, then 3, 6 and 9 o'clock clockwise,
+// closing back onto the start point. The semi-axes differ (40 against 30), so swapping the x and y
+// control offsets moves the checked control points even though the four anchors stay put.
+CLI_TEST(PAGXHtmlTest, DashedEllipseFollowsTheNativeContourOrder) {
+  auto html = LoadXMLAndConvert(R"(
+    <pagx width="240" height="200">
+      <Layer width="240" height="200">
+        <Ellipse position="120,100" size="80,60"/>
+        <Stroke color="#000000" width="4" dashes="10,6"/>
+      </Layer>
+    </pagx>)");
+  ASSERT_FALSE(html.empty());
+  auto tag = FindTagContaining(html, "stroke-dasharray");
+  ASSERT_FALSE(tag.empty());
+  auto d = FindAttribute(tag, "d");
+  ASSERT_FALSE(d.empty());
+  auto path = pagx::PathDataFromSVGString(d);
+  ASSERT_EQ(path.verbs().size(), 6u);
+  ASSERT_EQ(path.points().size(), 13u);
+  EXPECT_EQ(path.verbs()[0], pagx::PathVerb::Move);
+  for (size_t i = 1; i <= 4; i++) {
+    EXPECT_EQ(path.verbs()[i], pagx::PathVerb::Cubic);
+  }
+  EXPECT_EQ(path.verbs().back(), pagx::PathVerb::Close);
+  // Anchors: top midpoint, 3, 6, 9 o'clock, then back onto the start point.
+  EXPECT_NEAR(path.points()[0].x, 120.0f, 0.01f);
+  EXPECT_NEAR(path.points()[0].y, 70.0f, 0.01f);
+  EXPECT_NEAR(path.points()[3].x, 160.0f, 0.01f);
+  EXPECT_NEAR(path.points()[3].y, 100.0f, 0.01f);
+  EXPECT_NEAR(path.points()[6].x, 120.0f, 0.01f);
+  EXPECT_NEAR(path.points()[6].y, 130.0f, 0.01f);
+  EXPECT_NEAR(path.points()[9].x, 80.0f, 0.01f);
+  EXPECT_NEAR(path.points()[9].y, 100.0f, 0.01f);
+  EXPECT_NEAR(path.points()[12].x, 120.0f, 0.01f);
+  EXPECT_NEAR(path.points()[12].y, 70.0f, 0.01f);
+  // Quarter-oval control offsets use 4/3*(sqrt(2)-1) scaled by the matching semi-axis: the first
+  // control leaves along the top by rx, the second arrives on the 3 o'clock anchor by ry.
+  EXPECT_NEAR(path.points()[1].x, 142.0914f, 0.01f);
+  EXPECT_NEAR(path.points()[1].y, 70.0f, 0.01f);
+  EXPECT_NEAR(path.points()[2].x, 160.0f, 0.01f);
+  EXPECT_NEAR(path.points()[2].y, 83.4315f, 0.01f);
+}
+
+CLI_TEST(PAGXHtmlTest, ReversedDashedEllipseFollowsTheNativeContourOrder) {
+  auto html = LoadXMLAndConvert(R"(
+    <pagx width="240" height="200">
+      <Layer width="240" height="200">
+        <Ellipse position="120,100" size="80,60" reversed="true"/>
+        <Stroke color="#000000" width="4" dashes="10,6"/>
+      </Layer>
+    </pagx>)");
+  ASSERT_FALSE(html.empty());
+  auto tag = FindTagContaining(html, "stroke-dasharray");
+  ASSERT_FALSE(tag.empty());
+  auto d = FindAttribute(tag, "d");
+  ASSERT_FALSE(d.empty());
+  auto path = pagx::PathDataFromSVGString(d);
+  ASSERT_EQ(path.verbs().size(), 6u);
+  ASSERT_EQ(path.points().size(), 13u);
+  EXPECT_EQ(path.verbs()[0], pagx::PathVerb::Move);
+  for (size_t i = 1; i <= 4; i++) {
+    EXPECT_EQ(path.verbs()[i], pagx::PathVerb::Cubic);
+  }
+  EXPECT_EQ(path.verbs().back(), pagx::PathVerb::Close);
+  // Same anchors in reverse order: top midpoint, 9, 6, 3 o'clock, back onto the start point.
+  EXPECT_NEAR(path.points()[0].x, 120.0f, 0.01f);
+  EXPECT_NEAR(path.points()[0].y, 70.0f, 0.01f);
+  EXPECT_NEAR(path.points()[3].x, 80.0f, 0.01f);
+  EXPECT_NEAR(path.points()[3].y, 100.0f, 0.01f);
+  EXPECT_NEAR(path.points()[6].x, 120.0f, 0.01f);
+  EXPECT_NEAR(path.points()[6].y, 130.0f, 0.01f);
+  EXPECT_NEAR(path.points()[9].x, 160.0f, 0.01f);
+  EXPECT_NEAR(path.points()[9].y, 100.0f, 0.01f);
+  EXPECT_NEAR(path.points()[12].x, 120.0f, 0.01f);
+  EXPECT_NEAR(path.points()[12].y, 70.0f, 0.01f);
+  EXPECT_NEAR(path.points()[1].x, 97.9086f, 0.01f);
+  EXPECT_NEAR(path.points()[1].y, 70.0f, 0.01f);
+  EXPECT_NEAR(path.points()[2].x, 80.0f, 0.01f);
+  EXPECT_NEAR(path.points()[2].y, 83.4315f, 0.01f);
+}
+
+// A stroke without a dash pattern has no arc-length consumer, so the semantic element is kept.
+CLI_TEST(PAGXHtmlTest, PlainStrokedEllipseKeepsTheEllipseElement) {
+  auto html = LoadXMLAndConvert(R"(
+    <pagx width="240" height="200">
+      <Layer width="240" height="200">
+        <Ellipse position="120,100" size="80,60"/>
+        <Stroke color="#000000" width="4"/>
+      </Layer>
+    </pagx>)");
+  ASSERT_FALSE(html.empty());
+  auto tag = FindTagContaining(html, "stroke-width");
+  ASSERT_FALSE(tag.empty());
+  EXPECT_NE(tag.find("<ellipse"), std::string::npos);
+  EXPECT_EQ(tag.find("<path"), std::string::npos);
+  EXPECT_EQ(tag.find("stroke-dasharray"), std::string::npos);
+  auto cx = FindAttribute(tag, "cx");
+  auto cy = FindAttribute(tag, "cy");
+  auto rx = FindAttribute(tag, "rx");
+  auto ry = FindAttribute(tag, "ry");
+  ASSERT_FALSE(cx.empty());
+  ASSERT_FALSE(cy.empty());
+  ASSERT_FALSE(rx.empty());
+  ASSERT_FALSE(ry.empty());
+  EXPECT_NEAR(std::stof(cx), 120.0f, 0.01f);
+  EXPECT_NEAR(std::stof(cy), 100.0f, 0.01f);
+  EXPECT_NEAR(std::stof(rx), 40.0f, 0.01f);
+  EXPECT_NEAR(std::stof(ry), 30.0f, 0.01f);
+}
+
 CLI_TEST(PAGXHtmlTest, ReversedDashedRoundedRectKeepsTheNativeContour) {
   auto html = LoadXMLAndConvert(R"(
     <pagx width="240" height="200">
@@ -825,6 +935,23 @@ CLI_TEST(PAGXHtmlTest, ReversedDashedRoundedRectKeepsTheNativeContour) {
   ASSERT_EQ(path.verbs()[2], pagx::PathVerb::Line);
   EXPECT_NEAR(path.points()[4].x, 50.0f, 0.01f);
   EXPECT_NEAR(path.points()[4].y, 30.0f, 0.01f);
+  // Remaining corners, straight edges and the closing edge, in traversal order.
+  ASSERT_EQ(path.verbs()[3], pagx::PathVerb::Cubic);
+  EXPECT_NEAR(path.points()[7].x, 20.0f, 0.01f);
+  EXPECT_NEAR(path.points()[7].y, 60.0f, 0.01f);
+  ASSERT_EQ(path.verbs()[4], pagx::PathVerb::Line);
+  EXPECT_NEAR(path.points()[8].x, 20.0f, 0.01f);
+  EXPECT_NEAR(path.points()[8].y, 140.0f, 0.01f);
+  ASSERT_EQ(path.verbs()[5], pagx::PathVerb::Cubic);
+  EXPECT_NEAR(path.points()[11].x, 50.0f, 0.01f);
+  EXPECT_NEAR(path.points()[11].y, 170.0f, 0.01f);
+  ASSERT_EQ(path.verbs()[6], pagx::PathVerb::Line);
+  EXPECT_NEAR(path.points()[12].x, 190.0f, 0.01f);
+  EXPECT_NEAR(path.points()[12].y, 170.0f, 0.01f);
+  ASSERT_EQ(path.verbs()[7], pagx::PathVerb::Cubic);
+  EXPECT_NEAR(path.points()[15].x, 220.0f, 0.01f);
+  EXPECT_NEAR(path.points()[15].y, 140.0f, 0.01f);
+  EXPECT_EQ(path.verbs().back(), pagx::PathVerb::Close);
 }
 
 // The clockwise contour is unchanged: it leaves the same tangent downwards along the right edge.
