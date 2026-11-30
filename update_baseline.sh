@@ -119,8 +119,11 @@ CacheMatches() {
 # libpag configuration is needed when compiler type/version, build type and ledger already match.
 # A fresh probe observes the selected compiler without binding the cache to its installation path.
 CACHE_DIR="$WORKSPACE/test/baseline/.cache/$BACKEND_NAME"
-EXPECTED_TOOLCHAIN=$(ProbeToolchain)
-if CacheMatches "$CACHE_DIR" "$EXPECTED_TOOLCHAIN" "$MAIN_VERSION"; then
+EXPECTED_TOOLCHAIN=""
+if command -v cmake >/dev/null 2>&1; then
+  EXPECTED_TOOLCHAIN=$(ProbeToolchain)
+fi
+if [ -n "$EXPECTED_TOOLCHAIN" ] && CacheMatches "$CACHE_DIR" "$EXPECTED_TOOLCHAIN" "$MAIN_VERSION"; then
   echo "Baseline cache for '$BACKEND_NAME' is up to date for '$EXPECTED_TOOLCHAIN'."
   exit 0
 fi
@@ -176,7 +179,7 @@ depsync
 cmake -S "$WORKSPACE" -B "$BUILD_DIR" "${CMAKE_BACKEND_ARGS[@]}" "${CMAKE_IMAGE_ARGS[@]}" \
       -DPAG_BUILD_TESTS=ON -DPAG_SKIP_BASELINE_CHECK=ON -DCMAKE_BUILD_TYPE=Debug
 GENERATED_TOOLCHAIN=$(ReadBuildToolchain "$BUILD_DIR")
-if [ "$GENERATED_TOOLCHAIN" != "$EXPECTED_TOOLCHAIN" ]; then
+if [ -n "$EXPECTED_TOOLCHAIN" ] && [ "$GENERATED_TOOLCHAIN" != "$EXPECTED_TOOLCHAIN" ]; then
   echo "Error: main selected '$GENERATED_TOOLCHAIN' instead of '$EXPECTED_TOOLCHAIN'." >&2
   exit 1
 fi
