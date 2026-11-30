@@ -110,10 +110,8 @@ if errorlevel 1 (
 
 set "CMAKE_COMPILER_ARGS=-DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl"
 set "COMPILER_LABEL=MSVC"
-set "TOOLCHAIN_LABEL=MSVC Release"
 if "%USE_CLANG_CL%"=="1" (
   set "COMPILER_LABEL=clang-cl"
-  set "TOOLCHAIN_LABEL=clang-cl Release"
   if defined VS_DIR if exist "%VS_DIR%\VC\Tools\Llvm\x64\bin" set "PATH=%VS_DIR%\VC\Tools\Llvm\x64\bin;%PATH%"
   where clang-cl >nul 2>nul
   if errorlevel 1 (
@@ -131,6 +129,35 @@ if "%USE_CLANG_CL%"=="1" (
     )
     set "CMAKE_COMPILER_ARGS=-DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DCMAKE_C_COMPILER_LAUNCHER="py;-3;%WORKSPACE%\win\tools\filter_clang.py" -DCMAKE_CXX_COMPILER_LAUNCHER="py;-3;%WORKSPACE%\win\tools\filter_clang.py""
   )
+)
+
+rem Detect the current compiler before checking the cache or switching to origin/main.
+set "PROBE_DIR=%WORKSPACE%\build-update-baseline-toolchain"
+if /i "%PROBE_DIR%"=="%BUILD_DIR%" (
+  call :Fail "The toolchain probe must not use the baseline build directory."
+  goto :cleanup
+)
+if exist "%PROBE_DIR%" rmdir /s /q "%PROBE_DIR%"
+if exist "%PROBE_DIR%" (
+  call :Fail "Cannot clear the toolchain probe directory."
+  goto :cleanup
+)
+cmake -G Ninja -S "%WORKSPACE%" -B "%PROBE_DIR%" %CMAKE_COMPILER_ARGS% -DPAG_TOOLCHAIN_ONLY=ON -DCMAKE_BUILD_TYPE=Release
+set "PROBE_RESULT=%ERRORLEVEL%"
+set "TOOLCHAIN_LABEL="
+if "%PROBE_RESULT%"=="0" if exist "%PROBE_DIR%\baseline-toolchain-Release.txt" set /p TOOLCHAIN_LABEL=<"%PROBE_DIR%\baseline-toolchain-Release.txt"
+if exist "%PROBE_DIR%" rmdir /s /q "%PROBE_DIR%"
+if exist "%PROBE_DIR%" (
+  call :Fail "Cannot remove the toolchain probe directory."
+  goto :cleanup
+)
+if not "%PROBE_RESULT%"=="0" (
+  call :Fail "CMake toolchain detection failed."
+  goto :cleanup
+)
+if not defined TOOLCHAIN_LABEL (
+  call :Fail "CMake did not produce a toolchain label."
+  goto :cleanup
 )
 
 if "%NO_CHECKOUT%"=="1" goto :skip_checkout
@@ -258,6 +285,16 @@ if errorlevel 1 (
   goto :cleanup
 )
 
+call :ReadBuildToolchain
+if errorlevel 1 (
+  call :Fail "Cannot read the compiler type, version and build configuration from CMake metadata."
+  goto :cleanup
+)
+if /i not "%ACTUAL_TOOLCHAIN%"=="%TOOLCHAIN_LABEL%" (
+  call :Fail "The baseline build uses '%ACTUAL_TOOLCHAIN%' instead of the detected '%TOOLCHAIN_LABEL%'."
+  goto :cleanup
+)
+
 set "BASELINE_TARGET=UpdateBaseline_%TARGET_SUFFIX%"
 set "GENERATED_CACHE_DIR=%CACHE_DIR%"
 if not exist "%BUILD_DIR%\CMakeFiles\%BASELINE_TARGET%.dir" (
@@ -313,17 +350,22 @@ call :RequireFile "%GENERATED_CACHE_DIR%\md5.json" "md5.json"
 if errorlevel 1 goto :cleanup
 call :RequireFile "%GENERATED_CACHE_DIR%\HEAD" "HEAD"
 if errorlevel 1 goto :cleanup
+git diff --no-index --quiet --ignore-cr-at-eol -- "%WORKSPACE%\test\baseline\version.json" "%GENERATED_CACHE_DIR%\version.json" >nul 2>nul
+if errorlevel 1 (
+  call :Fail "%BASELINE_TARGET% left a version ledger that does not match test\baseline\version.json."
+  goto :cleanup
+)
+rem Older main revisions do not publish a marker. Use only the verified full-build metadata after
+rem the refresh succeeds and produces a matching ledger, never a guessed compiler label.
+if not exist "%GENERATED_CACHE_DIR%\toolchain.txt" (
+  > "%GENERATED_CACHE_DIR%\toolchain.txt" echo(!ACTUAL_TOOLCHAIN!
+)
 call :RequireFile "%GENERATED_CACHE_DIR%\toolchain.txt" "toolchain.txt"
 if errorlevel 1 goto :cleanup
 set "GENERATED_TOOLCHAIN="
 set /p GENERATED_TOOLCHAIN=<"%GENERATED_CACHE_DIR%\toolchain.txt"
 if /i not "%GENERATED_TOOLCHAIN%"=="%TOOLCHAIN_LABEL%" (
   call :Fail "%BASELINE_TARGET% produced a cache for '%GENERATED_TOOLCHAIN%' instead of '%TOOLCHAIN_LABEL%'."
-  goto :cleanup
-)
-git diff --no-index --quiet --ignore-cr-at-eol -- "%WORKSPACE%\test\baseline\version.json" "%GENERATED_CACHE_DIR%\version.json" >nul 2>nul
-if errorlevel 1 (
-  call :Fail "%BASELINE_TARGET% left a version ledger that does not match test\baseline\version.json."
   goto :cleanup
 )
 
@@ -480,6 +522,30 @@ if "%RECOVERY_OWNED%"=="1" (
   )
   set "RECOVERY_OWNED=0"
 )
+exit /b 0
+
+:ReadBuildToolchain
+set "ACTUAL_COMPILER_ID="
+set "ACTUAL_COMPILER_VERSION="
+set "ACTUAL_SIMULATE_ID="
+set "ACTUAL_BUILD_TYPE="
+set "ACTUAL_TOOLCHAIN="
+set "COMPILER_METADATA_COUNT=0"
+for /d %%D in ("%BUILD_DIR%\CMakeFiles\*") do if exist "%%~fD\CMakeCXXCompiler.cmake" (
+  set /a "COMPILER_METADATA_COUNT+=1" >nul
+  for /f "usebackq tokens=2,3 delims=() " %%A in ("%%~fD\CMakeCXXCompiler.cmake") do (
+    if "%%A"=="CMAKE_CXX_COMPILER_ID" set "ACTUAL_COMPILER_ID=%%~B"
+    if "%%A"=="CMAKE_CXX_COMPILER_VERSION" set "ACTUAL_COMPILER_VERSION=%%~B"
+    if "%%A"=="CMAKE_CXX_SIMULATE_ID" set "ACTUAL_SIMULATE_ID=%%~B"
+  )
+)
+if not "%COMPILER_METADATA_COUNT%"=="1" exit /b 1
+if not defined ACTUAL_COMPILER_VERSION exit /b 1
+if "%ACTUAL_COMPILER_ID%"=="Clang" if "%ACTUAL_SIMULATE_ID%"=="MSVC" set "ACTUAL_COMPILER_ID=clang-cl"
+if not "%ACTUAL_COMPILER_ID%"=="MSVC" if not "%ACTUAL_COMPILER_ID%"=="clang-cl" exit /b 1
+for /f "tokens=1,* delims==" %%A in ('findstr /b /l /c:"CMAKE_BUILD_TYPE:" "%BUILD_DIR%\CMakeCache.txt"') do set "ACTUAL_BUILD_TYPE=%%B"
+if not "%ACTUAL_BUILD_TYPE%"=="Release" exit /b 1
+set "ACTUAL_TOOLCHAIN=%ACTUAL_COMPILER_ID% %ACTUAL_COMPILER_VERSION% %ACTUAL_BUILD_TYPE%"
 exit /b 0
 
 :ImportLegacyCache

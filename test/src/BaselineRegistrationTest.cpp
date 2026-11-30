@@ -270,6 +270,26 @@ PAG_TEST(BaselineRegistrationTest, CachePublishedByAnotherToolchainIsRejected) {
   EXPECT_EQ(stats.missingBaseline, 1u);
 }
 
+PAG_TEST(BaselineRegistrationTest, CompilerVersionMismatchIsNotAnAcceptedVersionChange) {
+  BaselineCacheDirectory directory("CompilerVersionMismatchIsNotAnAcceptedVersionChange");
+  ASSERT_TRUE(directory.prepare());
+  ASSERT_TRUE(WriteVersionChangeCache(directory));
+  std::string toolchain = PAG_BASELINE_TOOLCHAIN;
+  auto versionStart = toolchain.find(' ');
+  auto versionEnd = toolchain.rfind(' ');
+  ASSERT_NE(versionStart, std::string::npos);
+  ASSERT_GT(versionEnd, versionStart);
+  toolchain.replace(versionStart + 1, versionEnd - versionStart - 1, "0.0.0");
+  ASSERT_TRUE(WriteBaselineTestFile(directory.cachePath + "/toolchain.txt", toolchain + "\n"));
+
+  Baseline reader(directory.baselinePath, directory.cachePath, directory.outputPath);
+  EXPECT_FALSE(reader.compareMd5("suite/image", "old-digest"));
+  auto stats = reader.comparisonStats();
+  EXPECT_EQ(stats.compared, 0u);
+  EXPECT_EQ(stats.versionSkipped, 0u);
+  EXPECT_EQ(stats.missingBaseline, 1u);
+}
+
 PAG_TEST(BaselineRegistrationTest, MissingToolchainMarkerIsNotAnAcceptedVersionChange) {
   BaselineCacheDirectory directory("MissingToolchainMarkerIsNotAnAcceptedVersionChange");
   ASSERT_TRUE(directory.prepare());

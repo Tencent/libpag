@@ -12,7 +12,28 @@ if (PAG_USE_METAL AND NOT DEFINED DEPLOYMENT_TARGET AND PLATFORM MATCHES "^(OS|S
     set(DEPLOYMENT_TARGET "15.0" CACHE STRING "Minimum iOS deployment target" FORCE)
 endif ()
 
-project(PAG)
+if (PAG_TOOLCHAIN_ONLY)
+    project(PAG LANGUAGES CXX)
+else ()
+    project(PAG)
+endif ()
+
+function(GetPAGTestToolchain output)
+    set(compilerName "${CMAKE_CXX_COMPILER_ID}")
+    if (MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        set(compilerName "clang-cl")
+    endif ()
+    set(${output} "${compilerName} ${CMAKE_CXX_COMPILER_VERSION} $<CONFIG>" PARENT_SCOPE)
+endfunction()
+
+# This metadata-only entry point detects the current compiler without installing dependencies or
+# configuring libpag targets. Cache identity includes the version, not the installation path.
+if (PAG_TOOLCHAIN_ONLY)
+    GetPAGTestToolchain(toolchain)
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/baseline-toolchain-$<CONFIG>.txt"
+            CONTENT "${toolchain}\n")
+    return()
+endif ()
 
 if (APPLE)
     enable_language(OBJC OBJCXX)
@@ -1357,11 +1378,7 @@ if (PAG_BUILD_TESTS)
         list(APPEND PAG_TEST_COMPILE_OPTIONS -fno-access-control)
         list(APPEND PAG_TEST_DEFINES PAG_TEST_ACCESS_PRIVATE)
     endif ()
-    set(PAG_TEST_COMPILER_NAME "${CMAKE_CXX_COMPILER_ID}")
-    if (MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-        set(PAG_TEST_COMPILER_NAME "clang-cl")
-    endif ()
-    set(PAG_TEST_TOOLCHAIN "${PAG_TEST_COMPILER_NAME} $<CONFIG>")
+    GetPAGTestToolchain(PAG_TEST_TOOLCHAIN)
     file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/baseline-toolchain-$<CONFIG>.txt"
             CONTENT "${PAG_TEST_TOOLCHAIN}\n")
     set_property(SOURCE test/src/utils/Baseline.cpp test/src/BaselineRegistrationTest.cpp

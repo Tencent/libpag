@@ -61,7 +61,7 @@ MAIN_COMMIT=$(git rev-parse --verify 'origin/main^{commit}')
 MAIN_VERSION=$(git show "$MAIN_COMMIT:test/baseline/version.json")
 
 ReadBuildToolchain() {
-  local directory="$1" compiler_file="" candidate compiler simulate config
+  local directory="$1" compiler_file="" candidate compiler version simulate config
   for candidate in "$directory"/CMakeFiles/*/CMakeCXXCompiler.cmake; do
     [ -f "$candidate" ] || continue
     if [ -n "$compiler_file" ]; then
@@ -75,17 +75,34 @@ ReadBuildToolchain() {
     return 1
   fi
   compiler=$(awk -F '"' '$1 == "set(CMAKE_CXX_COMPILER_ID " { print $2; exit }' "$compiler_file")
+  version=$(awk -F '"' '$1 == "set(CMAKE_CXX_COMPILER_VERSION " { print $2; exit }' "$compiler_file")
   simulate=$(awk -F '"' '$1 == "set(CMAKE_CXX_SIMULATE_ID " { print $2; exit }' "$compiler_file")
   config=$(awk -F '=' '$1 == "CMAKE_BUILD_TYPE:STRING" { sub(/\r$/, "", $2); print $2; exit }' \
     "$directory/CMakeCache.txt")
-  if [ -z "$compiler" ] || [ "$config" != Debug ]; then
+  if [ -z "$compiler" ] || [ -z "$version" ] || [ "$config" != Debug ]; then
     echo "Error: cannot verify the Debug toolchain in '$directory'." >&2
     return 1
   fi
   if [ "$simulate" = MSVC ] && [[ "$compiler" == *Clang* ]]; then
     compiler=clang-cl
   fi
-  printf '%s %s\n' "$compiler" "$config"
+  printf '%s %s %s\n' "$compiler" "$version" "$config"
+}
+
+ProbeToolchain() {
+  local directory toolchain
+  directory=$(mktemp -d "$WORKSPACE/build-toolchain-probe.XXXXXX") || return 1
+  if ! cmake -S "$WORKSPACE" -B "$directory" -DPAG_TOOLCHAIN_ONLY=ON \
+      -DCMAKE_BUILD_TYPE=Debug >&2; then
+    rm -rf "$directory"
+    return 1
+  fi
+  if ! toolchain=$(ReadBuildToolchain "$directory"); then
+    rm -rf "$directory"
+    return 1
+  fi
+  rm -rf "$directory"
+  printf '%s\n' "$toolchain"
 }
 
 MarkerMatches() {
@@ -93,27 +110,25 @@ MarkerMatches() {
     '{ sub(/\r$/, ""); if ($0 != expected) bad = 1 } END { exit (NR != 1 || bad) }' "$1"
 }
 
-# Configure before reusing a cache: the actual compiler selected by CMake, not a Debug suffix or
-# environment-variable guess, determines which cache can authenticate the subsequent test run.
+CacheMatches() {
+  [ -s "$1/version.json" ] && [ -s "$1/md5.json" ] &&
+    MarkerMatches "$1/toolchain.txt" "$2" && [ "$(cat "$1/version.json")" = "$3" ]
+}
+
+# Detect only compiler metadata before a cache hit. No dependency installation, depsync or full
+# libpag configuration is needed when compiler type/version, build type and ledger already match.
+# A fresh probe observes the selected compiler without binding the cache to its installation path.
 CACHE_DIR="$WORKSPACE/test/baseline/.cache/$BACKEND_NAME"
+EXPECTED_TOOLCHAIN=$(ProbeToolchain)
+if CacheMatches "$CACHE_DIR" "$EXPECTED_TOOLCHAIN" "$MAIN_VERSION"; then
+  echo "Baseline cache for '$BACKEND_NAME' is up to date for '$EXPECTED_TOOLCHAIN'."
+  exit 0
+fi
 BUILD_DIR="$WORKSPACE/build-update-baseline"
 rm -rf "$BUILD_DIR"
-./install_tools.sh
-depsync
 CMAKE_IMAGE_ARGS=(-DPAG_SKIP_GENERATE_BASELINE_IMAGES=OFF)
 if [ "$SKIP_IMAGES" -eq 1 ]; then
   CMAKE_IMAGE_ARGS=(-DPAG_SKIP_GENERATE_BASELINE_IMAGES=ON)
-fi
-cmake -S "$WORKSPACE" -B "$BUILD_DIR" "${CMAKE_BACKEND_ARGS[@]}" "${CMAKE_IMAGE_ARGS[@]}" \
-      -DPAG_BUILD_TESTS=ON -DPAG_SKIP_BASELINE_CHECK=ON -DCMAKE_BUILD_TYPE=Debug
-EXPECTED_TOOLCHAIN=$(ReadBuildToolchain "$BUILD_DIR")
-if [ -s "$CACHE_DIR/version.json" ] && [ -s "$CACHE_DIR/md5.json" ] &&
-   MarkerMatches "$CACHE_DIR/toolchain.txt" "$EXPECTED_TOOLCHAIN"; then
-  CACHE_VERSION=$(cat "$CACHE_DIR/version.json")
-  if [ "$MAIN_VERSION" = "$CACHE_VERSION" ]; then
-    echo "Baseline cache for '$BACKEND_NAME' is up to date for '$EXPECTED_TOOLCHAIN'."
-    exit 0
-  fi
 fi
 CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD)
 CURRENT_COMMIT=$(git rev-parse HEAD)

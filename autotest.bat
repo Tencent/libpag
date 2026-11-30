@@ -68,11 +68,7 @@ set "CACHE_DIR=%WORKSPACE%\test\baseline\.cache\%BACKEND_NAME%"
 set "BUILD_DIR=%WORKSPACE%\build-autotest"
 set "RESULT_DIR=%WORKSPACE%\result"
 set "REFRESH_COMMAND=update_baseline.bat %BACKEND%"
-set "EXPECTED_TOOLCHAIN=MSVC Release"
-if "%USE_CLANG_CL%"=="1" (
-  set "REFRESH_COMMAND=update_baseline.bat %BACKEND% --clang-cl"
-  set "EXPECTED_TOOLCHAIN=clang-cl Release"
-)
+if "%USE_CLANG_CL%"=="1" set "REFRESH_COMMAND=update_baseline.bat %BACKEND% --clang-cl"
 
 where git >nul 2>nul
 if errorlevel 1 (
@@ -97,13 +93,6 @@ if not exist "%CACHE_DIR%\toolchain.txt" (
   echo Error: the baseline cache for '%BACKEND_NAME%' has no toolchain marker. Run "%REFRESH_COMMAND%" first.
   exit /b 1
 )
-set "CACHED_TOOLCHAIN="
-set /p CACHED_TOOLCHAIN=<"%CACHE_DIR%\toolchain.txt"
-if /i not "%CACHED_TOOLCHAIN%"=="%EXPECTED_TOOLCHAIN%" (
-  echo Error: the baseline cache for '%BACKEND_NAME%' was built with "%CACHED_TOOLCHAIN%" but this run uses "%EXPECTED_TOOLCHAIN%". Run "%REFRESH_COMMAND%" first.
-  exit /b 1
-)
-
 rem Configure MSVC, CMake, Ninja and the Windows SDK in this cmd process.
 call "win\tools\vs-env.bat"
 if errorlevel 1 (
@@ -130,6 +119,41 @@ if "%USE_CLANG_CL%"=="1" (
     )
     set "CMAKE_COMPILER_ARGS=-DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DCMAKE_C_COMPILER_LAUNCHER="py;-3;%WORKSPACE%\win\tools\filter_clang.py" -DCMAKE_CXX_COMPILER_LAUNCHER="py;-3;%WORKSPACE%\win\tools\filter_clang.py""
   )
+)
+
+rem Detect the exact compiler version before trusting the cache, without configuring dependencies.
+set "PROBE_DIR=%WORKSPACE%\build-autotest-toolchain"
+if /i "%PROBE_DIR%"=="%BUILD_DIR%" (
+  echo Error: the toolchain probe must not use the test build directory.
+  exit /b 1
+)
+if exist "%PROBE_DIR%" rmdir /s /q "%PROBE_DIR%"
+if exist "%PROBE_DIR%" (
+  echo Error: cannot clear the toolchain probe directory.
+  exit /b 1
+)
+cmake -G Ninja -S "%WORKSPACE%" -B "%PROBE_DIR%" %CMAKE_COMPILER_ARGS% -DPAG_TOOLCHAIN_ONLY=ON -DCMAKE_BUILD_TYPE=Release
+set "PROBE_RESULT=%ERRORLEVEL%"
+set "EXPECTED_TOOLCHAIN="
+if "%PROBE_RESULT%"=="0" if exist "%PROBE_DIR%\baseline-toolchain-Release.txt" set /p EXPECTED_TOOLCHAIN=<"%PROBE_DIR%\baseline-toolchain-Release.txt"
+if exist "%PROBE_DIR%" rmdir /s /q "%PROBE_DIR%"
+if exist "%PROBE_DIR%" (
+  echo Error: cannot remove the toolchain probe directory.
+  exit /b 1
+)
+if not "%PROBE_RESULT%"=="0" (
+  echo Error: CMake toolchain detection failed.
+  exit /b 1
+)
+if not defined EXPECTED_TOOLCHAIN (
+  echo Error: CMake did not produce a toolchain label.
+  exit /b 1
+)
+set "CACHED_TOOLCHAIN="
+set /p CACHED_TOOLCHAIN=<"%CACHE_DIR%\toolchain.txt"
+if /i not "%CACHED_TOOLCHAIN%"=="%EXPECTED_TOOLCHAIN%" (
+  echo Error: the baseline cache for '%BACKEND_NAME%' was built with "%CACHED_TOOLCHAIN%" but this run uses "%EXPECTED_TOOLCHAIN%". Run "%REFRESH_COMMAND%" first.
+  exit /b 1
 )
 
 where node >nul 2>nul
