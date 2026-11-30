@@ -6484,18 +6484,20 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimRepeaterCopiesStructure) {
     pos = end;
   }
   ASSERT_EQ(copies.size(), 4u) << svg;
-  // The original copy keeps the authored start alpha.
-  EXPECT_NE(copies[0].find("values=\"1;1;1\""), std::string::npos) << copies[0];
+  // Each copy carries its own certified opacity gates rather than a shared discrete list.
+  EXPECT_NE(copies[0].find("to=\"1\""), std::string::npos) << copies[0];
   // The second copy starts at the authored ramp value for two copies and steps when the count
-  // crosses three.
+  // crosses three and four.
   EXPECT_NE(copies[1].find("to=\"0.60000000149"), std::string::npos) << copies[1];
-  EXPECT_NE(copies[1].find("values=\"0.73333333"), std::string::npos) << copies[1];
-  // The third copy is only the fractional last copy until the count grows.
-  EXPECT_NE(copies[2].find("values=\"0.60000000149"), std::string::npos) << copies[2];
+  EXPECT_NE(copies[1].find("to=\"0.73333333"), std::string::npos) << copies[1];
+  EXPECT_NE(copies[1].find("to=\"0.80000000"), std::string::npos) << copies[1];
+  // The third copy ramps in as the fractional last copy and holds the three-copy value.
+  EXPECT_NE(copies[2].find("0.46666666"), std::string::npos) << copies[2];
+  EXPECT_NE(copies[2].find("to=\"0.60000000149"), std::string::npos) << copies[2];
   // The fourth copy stays transparent until copies crosses three at half the duration, then ramps
   // in as the new last copy.
-  EXPECT_NE(copies[3].find("values=\"0;0;0.39998"), std::string::npos) << copies[3];
-  EXPECT_NE(copies[3].find("0.499983"), std::string::npos) << copies[3];
+  EXPECT_NE(copies[3].find("0.399999"), std::string::npos) << copies[3];
+  EXPECT_NE(copies[3].find("0.500001"), std::string::npos) << copies[3];
   // Certified intervals use linear gates, not a per-frame discrete sampling.
   EXPECT_EQ(svg.find("calcMode=\"discrete\""), std::string::npos) << svg;
 }
@@ -6543,19 +6545,13 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimRepeaterCopyAlphaCertifiesCurvedCopies) {
   }
   ASSERT_EQ(copies.size(), 4u) << svg;
   const auto& lastCopy = copies[3];
-  auto valuesPos = lastCopy.find("values=\"");
-  ASSERT_NE(valuesPos, std::string::npos) << lastCopy;
-  valuesPos += 8;
-  auto valuesEnd = lastCopy.find('"', valuesPos);
-  ASSERT_NE(valuesEnd, std::string::npos) << lastCopy;
-  size_t intervalCount = 0;
-  for (auto index = valuesPos; index < valuesEnd; index++) {
-    if (lastCopy[index] == ';') {
-      ++intervalCount;
-    }
+  // A curved copies channel needs more than one certified linear interval; the writer emits one
+  // animate per certified gate.
+  size_t animateCount = 0;
+  for (size_t index = 0; (index = lastCopy.find("<animate", index)) != std::string::npos; index++) {
+    ++animateCount;
   }
-  // A curved copies channel needs more than one certified linear interval.
-  EXPECT_GT(intervalCount, 1u) << lastCopy;
+  EXPECT_GT(animateCount, 2u) << lastCopy;
   EXPECT_EQ(svg.find("calcMode=\"discrete\""), std::string::npos) << svg;
 }
 

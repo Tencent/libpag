@@ -2676,7 +2676,11 @@ bool EvaluateExpressionJets(const std::vector<SVGExpressionNode>& nodes, double 
         const auto& negative = (*jets)[node.component];
         if (condition.value.low >= 0) {
           result = positive;
-        } else if (condition.value.high < 0) {
+        } else if (condition.value.high < 0 ||
+                   (condition.smooth && condition.value.high <= condition.roundoff)) {
+          // A segment's domain excludes its boundary instants, so a smooth condition whose range
+          // only reaches zero within its own roundoff budget stays on the negative branch; the
+          // boundary instant itself is carried by the isolated event.
           result = negative;
         } else {
           result.value = {std::min(positive.value.low, negative.value.low),

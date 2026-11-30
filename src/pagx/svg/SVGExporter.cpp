@@ -861,6 +861,16 @@ class SVGWriter {
            (_context->xmlBudget != nullptr && _context->xmlBudget->failed);
   }
 
+  std::string rejectionReason() const {
+    if (_animWriter.failed()) {
+      return _animWriter.failureReason();
+    }
+    if (_context->budget != nullptr && _context->budget->failed()) {
+      return _context->budget->failureReason();
+    }
+    return {};
+  }
+
   void writeLayer(SVGBuilder& out, const Layer* layer, const std::string& layerPath = {});
 
   /**
@@ -1133,17 +1143,15 @@ class SVGWriter {
   bool hasDiscreteTextAnimation(const Layer* layer) const;
   bool buildTextTracks(const Layer* layer);
   TextCertificateResult buildTextAlphaCertificate(const Layer* layer, const Text* text,
-                                 const std::vector<const TextModifier*>& modifiers,
-                                 const std::vector<double>& frames,
-                                 const TextOpacitySamples& opacitySamples,
-                                 const TextLeafGlyphMap& leafGlyphs, double duration,
-                                 double frameRate, bool periodic);
-  TextCertificateResult buildTextTransformCertificate(const Layer* layer, const Text* text,
-                                     const std::vector<const TextModifier*>& modifiers,
-                                     const std::vector<double>& frames,
-                                     const TextMatrixSamples& matrixSamples,
-                                     const TextTransformBaseMap& bases, double duration,
-                                     double frameRate, bool periodic);
+                                                  const std::vector<const TextModifier*>& modifiers,
+                                                  const std::vector<double>& frames,
+                                                  const TextOpacitySamples& opacitySamples,
+                                                  const TextLeafGlyphMap& leafGlyphs,
+                                                  double duration, double frameRate, bool periodic);
+  TextCertificateResult buildTextTransformCertificate(
+      const Layer* layer, const Text* text, const std::vector<const TextModifier*>& modifiers,
+      const std::vector<double>& frames, const TextMatrixSamples& matrixSamples,
+      const TextTransformBaseMap& bases, double duration, double frameRate, bool periodic);
   bool buildTextVariants(const Layer* layer);
   void writeTextVariants(SVGBuilder& out, const Layer* layer, float alpha);
   bool hasStructuralFilterAnimation(const Layer* layer) const;
@@ -6833,8 +6841,8 @@ static double SourceContentFrame(const SVGAnimationBinding* binding, double fram
 
 // Adds every source wrap inside the merged window as a certificate boundary, so no interval spans a
 // loop or ping-pong seam where the content frame jumps.
-static void AppendWrapFrames(const std::vector<const SVGAnimationBinding*>& bindings, double duration,
-                             double frameRate, std::vector<double>* frames) {
+static void AppendWrapFrames(const std::vector<const SVGAnimationBinding*>& bindings,
+                             double duration, double frameRate, std::vector<double>* frames) {
   if (frames == nullptr || !(duration > 0) || !(frameRate > 0)) {
     return;
   }
@@ -7131,8 +7139,8 @@ static double TextAlphaFactorValue(const TextAlphaFactor& source, double frame) 
   if (source.channel == nullptr) {
     return source.fallback;
   }
-  return EvaluateFloatChannelAt(
-      source.channel, SourceContentFrame(source.binding, source.mergedFrameRate, frame));
+  return EvaluateFloatChannelAt(source.channel,
+                                SourceContentFrame(source.binding, source.mergedFrameRate, frame));
 }
 
 // Per-glyph alpha model: a t=0 base alpha times the product of the animated modifier factors.
@@ -7350,8 +7358,7 @@ static double TextTransformChannelValue(const TextTransformChannel& source, doub
     return source.fallback;
   }
   return EvaluateFloatChannelAt(
-      source.channel,
-      SourceContentFrame(source.binding, source.mergedFrameRate, frame, leftLimit));
+      source.channel, SourceContentFrame(source.binding, source.mergedFrameRate, frame, leftLimit));
 }
 
 static bool TextTransformChannelRange(const TextTransformChannel& source, double start, double end,
@@ -7367,7 +7374,8 @@ static bool TextTransformChannelRange(const TextTransformChannel& source, double
     contentEnd = static_cast<double>(source.binding->animation->duration);
   }
   TextFactorInterval enclosure = {};
-  if (!TextChannelEnclosure(source.channel, source.fallback, contentStart, contentEnd, &enclosure)) {
+  if (!TextChannelEnclosure(source.channel, source.fallback, contentStart, contentEnd,
+                            &enclosure)) {
     return false;
   }
   *range = {enclosure.low, enclosure.high};
@@ -7701,12 +7709,10 @@ static bool CompileTextTransformInterval(const std::vector<TextTransformModifier
                                       linearTolerance, translateTolerance, budget, segments);
 }
 
-TextCertificateResult SVGWriter::buildTextAlphaCertificate(const Layer* layer, const Text* text,
-                                          const std::vector<const TextModifier*>& modifiers,
-                                          const std::vector<double>& frames,
-                                          const TextOpacitySamples& opacitySamples,
-                                          const TextLeafGlyphMap& leafGlyphs, double duration,
-                                          double frameRate, bool periodic) {
+TextCertificateResult SVGWriter::buildTextAlphaCertificate(
+    const Layer* layer, const Text* text, const std::vector<const TextModifier*>& modifiers,
+    const std::vector<double>& frames, const TextOpacitySamples& opacitySamples,
+    const TextLeafGlyphMap& leafGlyphs, double duration, double frameRate, bool periodic) {
   if (layer == nullptr || text == nullptr || opacitySamples.empty() || frames.size() < 2 ||
       duration <= 0 || frameRate <= 0) {
     return TextCertificateResult::NotApplicable;
@@ -7870,12 +7876,10 @@ static TextTransformChannel TextTransformChannelOf(const SVGAnimationWriter& wri
   return {binding != nullptr ? binding->channel : nullptr, fallback, binding, 0};
 }
 
-TextCertificateResult SVGWriter::buildTextTransformCertificate(const Layer* layer, const Text* text,
-                                              const std::vector<const TextModifier*>& modifiers,
-                                              const std::vector<double>& frames,
-                                              const TextMatrixSamples& matrixSamples,
-                                              const TextTransformBaseMap& bases, double duration,
-                                              double frameRate, bool periodic) {
+TextCertificateResult SVGWriter::buildTextTransformCertificate(
+    const Layer* layer, const Text* text, const std::vector<const TextModifier*>& modifiers,
+    const std::vector<double>& frames, const TextMatrixSamples& matrixSamples,
+    const TextTransformBaseMap& bases, double duration, double frameRate, bool periodic) {
   if (layer == nullptr || text == nullptr || matrixSamples.empty() || bases.empty() ||
       frames.size() < 2 || duration <= 0 || frameRate <= 0) {
     return TextCertificateResult::NotApplicable;
@@ -8013,12 +8017,13 @@ TextCertificateResult SVGWriter::buildTextTransformCertificate(const Layer* laye
       auto expected = TextTransformValueAt(sources, baseEntry.glyphIndex, baseEntry.anchor, left,
                                            frames[index], false);
       const auto& actual = iter->second;
-      bool frameValid = std::fabs(expected.getScaleX() - actual.getScaleX()) <= linearTolerance &&
-              std::fabs(expected.getSkewY() - actual.getSkewY()) <= linearTolerance &&
-              std::fabs(expected.getSkewX() - actual.getSkewX()) <= linearTolerance &&
-              std::fabs(expected.getScaleY() - actual.getScaleY()) <= linearTolerance &&
-              std::fabs(expected.getTranslateX() - actual.getTranslateX()) <= positionTolerance &&
-              std::fabs(expected.getTranslateY() - actual.getTranslateY()) <= positionTolerance;
+      bool frameValid =
+          std::fabs(expected.getScaleX() - actual.getScaleX()) <= linearTolerance &&
+          std::fabs(expected.getSkewY() - actual.getSkewY()) <= linearTolerance &&
+          std::fabs(expected.getSkewX() - actual.getSkewX()) <= linearTolerance &&
+          std::fabs(expected.getScaleY() - actual.getScaleY()) <= linearTolerance &&
+          std::fabs(expected.getTranslateX() - actual.getTranslateX()) <= positionTolerance &&
+          std::fabs(expected.getTranslateY() - actual.getTranslateY()) <= positionTolerance;
       valid = frameValid;
     }
     if (!valid) {
@@ -10470,6 +10475,22 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
     }
   }
   if (writer.rejected()) {
+    // A rejected track or budget must name its cause; an empty document without a reason leaves
+    // the caller unable to distinguish invalid input from an unsupported output.
+    const auto failureReason = writer.rejectionReason();
+    if (warnings != nullptr && !failureReason.empty()) {
+      warnings->push_back("root: " + failureReason);
+    }
+    if (options.diagnostics != nullptr && !failureReason.empty()) {
+      SVGDiagnostic diagnostic = {};
+      diagnostic.reasonCode = "animation-rejected";
+      diagnostic.channelOrOutput = "animation";
+      diagnostic.outputClass = "none";
+      diagnostic.stateSource = "template-static";
+      diagnostic.message = failureReason;
+      diagnostic.action = SVGDiagnosticAction::Rejected;
+      options.diagnostics->push_back(std::move(diagnostic));
+    }
     return {};
   }
 
