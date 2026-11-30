@@ -7361,4 +7361,75 @@ CLI_TEST(PAGXHtmlTest, MultiGroupSVGDrawsCoalesceAndExpandStrokeBounds) {
   EXPECT_EQ(staticHtml.find("@keyframes"), std::string::npos);
 }
 
+// A matrix3D channel is the layer's whole transform and the frame applies the layer's own anchor to
+// it, so a layer that carries an anchor is not a reason to drop the channel.
+CLI_TEST(PAGXHtmlTest, AnimationMatrix3DOnAnchoredLayerIsExported) {
+  const char* xml = R"(<pagx width="320" height="200">
+    <Layer left="0" right="0" top="0" bottom="0">
+      <Rectangle left="0" right="0" top="0" bottom="0"/>
+      <Fill color="#F8FAFC"/>
+    </Layer>
+    <Layer id="anchored3DBox" x="120" y="60" width="80" height="80" perspective="400"
+           anchor="40,40,0">
+      <Polystar type="polygon" pointCount="4" outerRadius="44" position="40,40"/>
+      <Fill color="#4F46E5"/>
+    </Layer>
+    <Animations>
+      <Animation id="anchoredTurn" duration="60" frameRate="60" loop="once">
+        <Object target="anchored3DBox">
+          <Channel name="matrix3D" type="matrix3D">
+            <Key time="0" value="1,0,0,0,0,1,0,0,0,0,1,0,120,60,0,1" interpolation="linear"/>
+            <Key time="60" value="0.5,0,-0.866,0,0,1,0,0,0.866,0,0.5,0,120,60,0,1"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadXMLAndConvert(xml, options);
+  ASSERT_FALSE(html.empty());
+  auto tag = FindTagContaining(html, "id=\"anchored3DBox\"");
+  ASSERT_FALSE(tag.empty()) << html;
+  auto name = AnimationNameOfTag(tag);
+  ASSERT_FALSE(name.empty()) << tag;
+  auto rule = KeyframesRuleNamed(html, name);
+  ASSERT_FALSE(rule.empty()) << html;
+  EXPECT_NE(rule.find("matrix3d("), std::string::npos) << rule;
+  // The anchor conjugates the affine part, so the start pose is not the identity translation.
+  EXPECT_NE(rule.find("120,60,0"), std::string::npos) << rule;
+}
+
+// `none` means "hold", exactly like `hold`, so a `none` key must not force its own stepped rule onto
+// the linear channel it shares a stop with.
+CLI_TEST(PAGXHtmlTest, InterpolationNoneDoesNotStepTheLinearChannel) {
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadAndConvert(
+      ProjectPath::Absolute(
+          "resources/pagx_to_html/animations/boundary/07_interpolation_none_next_to_linear.pagx"),
+      options);
+  ASSERT_FALSE(html.empty());
+  auto tag = FindTagContaining(html, "id=\"holdAlphaSlide\"");
+  ASSERT_FALSE(tag.empty()) << html;
+  // The held alpha keeps its step, the slide keeps a linear rule.
+  auto alphaStop = html.find("100% { opacity: 1; }");
+  ASSERT_NE(alphaStop, std::string::npos) << html;
+  auto alphaStart = html.rfind("@keyframes ", alphaStop);
+  ASSERT_NE(alphaStart, std::string::npos) << html;
+  auto alphaEnd = html.find("\n}\n", alphaStop);
+  ASSERT_NE(alphaEnd, std::string::npos) << html;
+  auto alphaRule = html.substr(alphaStart, alphaEnd - alphaStart);
+  EXPECT_NE(alphaRule.find("steps(1, end)"), std::string::npos) << alphaRule;
+  auto slideStop = html.find("100% { transform: translate(160px, 0px); }");
+  ASSERT_NE(slideStop, std::string::npos) << html;
+  auto slideStart = html.rfind("@keyframes ", slideStop);
+  ASSERT_NE(slideStart, std::string::npos) << html;
+  auto slideEnd = html.find("\n}\n", slideStop);
+  ASSERT_NE(slideEnd, std::string::npos) << html;
+  auto slideRule = html.substr(slideStart, slideEnd - slideStart);
+  EXPECT_EQ(slideRule.find("steps(1, end)"), std::string::npos) << slideRule;
+}
+
 }  // namespace pag

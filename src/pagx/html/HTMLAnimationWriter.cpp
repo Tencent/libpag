@@ -317,6 +317,11 @@ DocumentIndex BuildDocumentIndex(const PAGXDocument& doc) {
   return index;
 }
 
+// The runtime reads `None` and `Hold` the same way: the value jumps at the next key.
+bool IsHoldInterpolation(KeyframeInterpolationType type) {
+  return type == KeyframeInterpolationType::Hold || type == KeyframeInterpolationType::None;
+}
+
 // Segment easing descriptor extracted from a Channel at a given keyframe time.
 struct SegmentEasing {
   KeyframeInterpolationType type = KeyframeInterpolationType::Linear;
@@ -324,7 +329,7 @@ struct SegmentEasing {
   Point p2 = {1.0f, 1.0f};
 
   std::string toCss() const {
-    if (type == KeyframeInterpolationType::Hold || type == KeyframeInterpolationType::None) {
+    if (type == KeyframeInterpolationType::Hold) {
       return "steps(1, end)";
     }
     if (type == KeyframeInterpolationType::Bezier) {
@@ -361,7 +366,10 @@ void CollectKeyframeTimesAndEasing(const std::vector<Keyframe<T>>& keys, std::se
     timesOut.insert(k.time);
     if (i + 1 < keys.size()) {
       SegmentEasing seg = {};
-      seg.type = k.interpolation;
+      // Normalize once here, so a `None` segment cannot share a stop with a linear channel as
+      // `steps(1, end)` and freeze it.
+      seg.type =
+          IsHoldInterpolation(k.interpolation) ? KeyframeInterpolationType::Hold : k.interpolation;
       if (seg.type == KeyframeInterpolationType::Hold) {
         holdEndsByStart[k.time].insert(keys[i + 1].time);
       }
@@ -390,11 +398,9 @@ void CollectKeyframeTimesAndEasing(const std::vector<Keyframe<T>>& keys, std::se
         easingOut[k.time] = seg;
         segmentEndOut[k.time] = keys[i + 1].time;
       } else {
-        bool hasEasing = it->second.type != KeyframeInterpolationType::None &&
-                         seg.type != KeyframeInterpolationType::None;
         bool curveConflict = it->second != seg &&
                              it->second.type != KeyframeInterpolationType::Hold &&
-                             seg.type != KeyframeInterpolationType::Hold && hasEasing;
+                             seg.type != KeyframeInterpolationType::Hold;
         if (curveConflict) {
           // Two channels disagree on this segment.
           mixedOut.insert(k.time);
@@ -402,8 +408,8 @@ void CollectKeyframeTimesAndEasing(const std::vector<Keyframe<T>>& keys, std::se
         // A hold beside an interpolating channel cannot stay a step: one stop's timing function
         // covers every property in the rule, so `steps(1, end)` would freeze the other channel.
         // Record the conflict so the emitter can pin the held value with an extra stop instead.
-        bool holdVsOther = hasEasing && (it->second.type == KeyframeInterpolationType::Hold) !=
-                                            (seg.type == KeyframeInterpolationType::Hold);
+        bool holdVsOther = (it->second.type == KeyframeInterpolationType::Hold) !=
+                           (seg.type == KeyframeInterpolationType::Hold);
         auto holdEnds = holdEndsByStart.find(k.time);
         bool pinable = holdEnds != holdEndsByStart.end();
         if (holdVsOther && pinable) {
@@ -914,16 +920,6 @@ std::string BuildLiftedSvgTag(const std::string& svgTag) {
 //   1. Add a semantic role in `TargetChannelRole` (if not already covered).
 //   2. Register `{NodeType::..., "channelName", TargetChannelRole::...}` in `kChannelBindingTable`.
 //   3. Handle the role in `BindChannelToBundleSet` and the corresponding `Emit*Css` helper.
-
-// True when the layer has a pivot, which the matrix3d keyframes cannot reproduce yet.
-bool LayerHasAnchorFor3D(const Node* target) {
-  if (target == nullptr || target->nodeType() != NodeType::Layer) {
-    return false;
-  }
-  auto* layer = static_cast<const Layer*>(target);
-  return !FloatNearlyZero(layer->anchor.x) || !FloatNearlyZero(layer->anchor.y) ||
-         !FloatNearlyZero(layer->anchorZ);
-}
 
 enum class TargetChannelRole {
   Unknown = 0,
@@ -1603,9 +1599,6 @@ bool BindChannelToBundleSet(
       out.layerPerspectiveCh = ch;
       return true;
     case TargetChannelRole::LayerMatrix3D:
-      if (LayerHasAnchorFor3D(objTarget)) {
-        return false;
-      }
       out.layerMatrix3DCh = ch;
       return true;
     case TargetChannelRole::LayerSkewX:
@@ -4355,7 +4348,7 @@ void MixedHoldLeft(const Channel*& channel, Frame time,
     ++index;
   }
   if (index == 0 || index == keys.size() || keys[index].time != time ||
-      keys[index - 1].interpolation != KeyframeInterpolationType::Hold) {
+      !IsHoldInterpolation(keys[index - 1].interpolation)) {
     return;
   }
   auto constant = std::make_unique<TypedChannel<T>>();
