@@ -5917,7 +5917,12 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimNativeTextBoxPosition) {
   EXPECT_NE(svg.find("<text"), std::string::npos) << svg;
   EXPECT_NE(svg.find("animateTransform"), std::string::npos) << svg;
   EXPECT_NE(svg.find("type=\"translate\""), std::string::npos) << svg;
-  EXPECT_NE(svg.find("values=\"0 0;80 0\""), std::string::npos) << svg;
+  // The wrapper composes parent * animated box * inverse(static box): the box track moves the
+  // baked 40,20 origin to 120,20 and the inverse translate cancels the static origin, so the
+  // wrapper's net motion is 0,0 to 80,0.
+  EXPECT_NE(svg.find("values=\"40 20;120 20\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("values=\"-40 -20;-40 -20\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("<text transform=\"matrix(1,0,0,1,40,20)\""), std::string::npos) << svg;
 }
 
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimTextPositionEmitsTranslate) {
@@ -7640,10 +7645,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimVisibilityPingPongMirrors) {
   // The mirrored period lasts twice the authored duration; the false key sits exactly on the turn,
   // so it is carried as a seam gate rather than a half-period hold.
   EXPECT_NE(svg.find("dur=\"2s\""), std::string::npos) << svg;
-  EXPECT_NE(svg.find("<set attributeName=\"visibility\" to=\"visible\""), std::string::npos)
-      << svg;
-  EXPECT_NE(svg.find("<set attributeName=\"visibility\" to=\"hidden\""), std::string::npos)
-      << svg;
+  EXPECT_NE(svg.find("<set attributeName=\"visibility\" to=\"visible\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("<set attributeName=\"visibility\" to=\"hidden\""), std::string::npos) << svg;
 }
 
 // M2: Layer transform components are sampled into the layer matrix per frame.
@@ -11114,7 +11117,6 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimTextModifierPausedEmitsNoTrack) {
   ASSERT_FALSE(svg.empty()) << svg;
   EXPECT_EQ(svg.find("repeatCount"), std::string::npos) << svg;
 }
-
 
 //==============================================================================
 // SVG SMIL import coverage (merged from main)

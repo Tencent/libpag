@@ -893,13 +893,18 @@ bool FiniteNumericValues(const std::vector<double>& values, size_t components) {
 }
 
 bool CompileLinearInterval(const SVGNumericTrackEvaluator& evaluator, double start, double end,
-                           size_t depth, SVGTrackBudget* budget, SVGCompiledNumericTrack* track) {
+                           bool closedEnd, size_t depth, SVGTrackBudget* budget,
+                           SVGCompiledNumericTrack* track) {
   SVGNumericSegment segment = {};
   segment.startFrame = start;
   segment.endFrame = end;
+  // Interior boundaries take the left limit so the next segment owns the new value. A one-shot
+  // track's final instant is part of the source domain, so its endpoint is the value at the frame
+  // itself instead of the microsecond before it.
+  double endProbe = closedEnd ? end : std::nextafter(end, start);
   if (!evaluator.evaluate(std::nextafter(start, end), &segment.startValue) ||
-      !evaluator.evaluate(std::nextafter(end, start), &segment.endValue) ||
-      segment.startValue.empty() || segment.startValue.size() != segment.endValue.size()) {
+      !evaluator.evaluate(endProbe, &segment.endValue) || segment.startValue.empty() ||
+      segment.startValue.size() != segment.endValue.size()) {
     budget->reject("derived animation evaluation failed");
     return false;
   }
@@ -941,8 +946,8 @@ bool CompileLinearInterval(const SVGNumericTrackEvaluator& evaluator, double sta
                    std::to_string(certificate.quantizationError));
     return false;
   }
-  return CompileLinearInterval(evaluator, start, middle, depth + 1, budget, track) &&
-         CompileLinearInterval(evaluator, middle, end, depth + 1, budget, track);
+  return CompileLinearInterval(evaluator, start, middle, false, depth + 1, budget, track) &&
+         CompileLinearInterval(evaluator, middle, end, closedEnd, depth + 1, budget, track);
 }
 
 }  // namespace
@@ -1664,6 +1669,18 @@ bool ContentTick(double frame, float frameRate, int64_t* tick) {
   return true;
 }
 
+// A sliver after an event is only needed where the source value actually steps; a continuous key
+// shares its value across the boundary, so splitting there would inject a spurious track edge.
+bool IsDiscreteClockEvent(const Channel* channel, double frame) {
+  if (channel == nullptr) {
+    return false;
+  }
+  auto before = SVGTrackCompiler::Evaluate(
+      channel, std::nextafter(frame, -std::numeric_limits<double>::infinity()));
+  auto after = SVGTrackCompiler::Evaluate(channel, frame);
+  return before != after;
+}
+
 bool AddPeriodicClockFrames(int64_t phase, int64_t period, int64_t endUs, SVGTrackBudget* budget,
                             std::vector<double>* frames) {
   for (int64_t time = phase; time <= endUs;) {
@@ -1719,7 +1736,8 @@ bool SVGTrackCompiler::CollectClockFrames(const Channel* channel, const SVGTrack
       int64_t event = 0;
       if (CheckedTimeAdd(offsetUs, tick, &event)) {
         if (!AddClockFrame(event, endUs, budget, frames) ||
-            (event < INT64_MAX && !AddClockFrame(event + 1, endUs, budget, frames))) {
+            (event < INT64_MAX && IsDiscreteClockEvent(channel, static_cast<double>(tick)) &&
+             !AddClockFrame(event + 1, endUs, budget, frames))) {
           return false;
         }
       }
@@ -1831,8 +1849,10 @@ bool SVGTrackCompiler::CompileLinear(const SVGNumericTrackEvaluator& evaluator,
     }
     track->events.push_back(std::move(event));
   }
+  bool closedEnd = clock.loop == LoopMode::Once;
   for (size_t i = 0; i + 1 < frames.size(); ++i) {
-    if (!CompileLinearInterval(evaluator, frames[i], frames[i + 1], 0, budget, track)) {
+    if (!CompileLinearInterval(evaluator, frames[i], frames[i + 1],
+                               closedEnd && i + 2 == frames.size(), 0, budget, track)) {
       return false;
     }
   }
