@@ -21,8 +21,10 @@
 // baseline hashes identical across OpenGL / Metal / D3D12 and avoids a CommonCrypto dependency
 // on Windows.
 #include <chrono>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <system_error>
 #include "base/utils/USE.h"
 #include "core/utils/MD5.h"
 #pragma clang diagnostic push
@@ -266,36 +268,136 @@ static void CreateFolder(const std::string& path) {
   std::filesystem::create_directories(filePath.parent_path());
 }
 
+static nlohmann::json ReadBaselineJSON(const std::string& path) {
+  std::ifstream file(path);
+  if (!file.is_open()) {
+    return nlohmann::json::object();
+  }
+  auto content = nlohmann::json::parse(file, nullptr, false);
+  if (!content.is_object()) {
+    std::cerr << "Invalid baseline cache JSON: " << path << std::endl;
+    return nlohmann::json::object();
+  }
+  return content;
+}
+
+#if !defined(__EMSCRIPTEN__) && !defined(UPDATE_BASELINE)
+static std::string ReadToolchainMarker(const std::string& path) {
+  std::ifstream file(path);
+  if (!file.is_open()) {
+    return {};
+  }
+  std::string marker;
+  std::getline(file, marker);
+  if (!marker.empty() && marker.back() == '\r') {
+    marker.pop_back();
+  }
+  if (!file.eof() && file.peek() != std::ifstream::traits_type::eof()) {
+    return {};
+  }
+  return file.bad() ? std::string() : marker;
+}
+#endif
+
 Baseline::Baseline(const std::string& baselinePath, const std::string& cachePath,
                    const std::string& outputPath, const std::string& prefix) {
   baselineVersionPath = baselinePath + "/" + prefix + "version.json";
   cacheVersionPath = cachePath + "/" + prefix + "version.json";
   cacheMD5Path = cachePath + "/" + prefix + "md5.json";
+  cacheToolchainPath = cachePath + "/" + prefix + "toolchain.txt";
   outVersionPath = outputPath + "/" + prefix + "version.json";
   outMD5Path = outputPath + "/" + prefix + "md5.json";
 
-  std::ifstream baselineVersionFile(baselineVersionPath);
-  if (baselineVersionFile.is_open()) {
-    baselineVersionFile >> baselineVersions;
-    baselineVersionFile.close();
-  }
-  std::ifstream cacheVersionFile(cacheVersionPath);
-  if (cacheVersionFile.is_open()) {
-    cacheVersionFile >> cacheVersions;
-    cacheVersionFile.close();
-  }
+  baselineVersions = ReadBaselineJSON(baselineVersionPath);
+  cacheVersions = ReadBaselineJSON(cacheVersionPath);
+  cacheMD5 = ReadBaselineJSON(cacheMD5Path);
 
-  std::ifstream cacheMD5File(cacheMD5Path);
-  if (cacheMD5File.is_open()) {
-    cacheMD5File >> cacheMD5;
-    cacheMD5File.close();
+#if !defined(__EMSCRIPTEN__) && !defined(UPDATE_BASELINE)
+  // The marker is the publication commit point. A missing or unreadable marker must not make a
+  // failed publication indistinguishable from a complete cache whose versions legitimately differ.
+  // Web validates its separate provenance/hash manifest before staging the cache into MEMFS.
+  auto cacheToolchain = ReadToolchainMarker(cacheToolchainPath);
+  cacheToolchainMismatch = cacheToolchain != PAG_BASELINE_TOOLCHAIN;
+  if (cacheToolchainMismatch) {
+    std::cerr << "Baseline cache at " << cachePath << " has toolchain '" << cacheToolchain
+              << "' but this binary requires '" << PAG_BASELINE_TOOLCHAIN
+              << "'; refresh the incomplete or incompatible cache before pixel comparisons.\n";
   }
+#else
+  cacheToolchainMismatch = false;
+#endif
 
   std::ifstream headFile(cachePath + "/HEAD");
   if (headFile.is_open()) {
     headFile >> currentVersion;
     headFile.close();
   }
+}
+
+bool Baseline::writeCacheData() {
+  cacheError.clear();
+  std::error_code error;
+  auto cacheDirectory = std::filesystem::path(cacheMD5Path).parent_path();
+  std::filesystem::create_directories(cacheDirectory, error);
+  if (error) {
+    cacheError = "cannot create " + cacheDirectory.string() + ": " + error.message();
+    return false;
+  }
+  // Invalidate provenance before replacing any cache data. Interrupted or failed publications
+  // must not leave an old toolchain marker attached to newly written MD5 values.
+  std::filesystem::remove(cacheToolchainPath, error);
+  if (error) {
+    cacheError = "cannot remove the previous toolchain marker: " + error.message();
+    return false;
+  }
+  // Stage and replace complete files before publishing the commit marker. Readers reject the
+  // absent marker throughout this interval, so independent file replacements cannot be mistaken
+  // for an accepted version change even when a publication is interrupted.
+  auto versionTempPath = cacheVersionPath + ".tmp";
+  std::filesystem::copy_file(baselineVersionPath, versionTempPath,
+                             std::filesystem::copy_options::overwrite_existing, error);
+  if (error) {
+    cacheError = "cannot stage " + cacheVersionPath + ": " + error.message();
+    return false;
+  }
+  std::filesystem::rename(versionTempPath, cacheVersionPath, error);
+  if (error) {
+    auto message = error.message();
+    std::filesystem::remove(versionTempPath, error);
+    cacheError = "cannot replace " + cacheVersionPath + ": " + message;
+    return false;
+  }
+  auto md5TempPath = cacheMD5Path + ".tmp";
+  std::ofstream md5File(md5TempPath);
+  md5File << std::setw(4) << outputMD5 << std::endl;
+  md5File.close();
+  if (md5File.fail()) {
+    cacheError = "cannot stage " + cacheMD5Path;
+    std::filesystem::remove(md5TempPath, error);
+    return false;
+  }
+  std::filesystem::rename(md5TempPath, cacheMD5Path, error);
+  if (error) {
+    auto message = error.message();
+    std::filesystem::remove(md5TempPath, error);
+    cacheError = "cannot replace " + cacheMD5Path + ": " + message;
+    return false;
+  }
+  auto temporaryToolchainPath = cacheToolchainPath + ".tmp";
+  std::ofstream toolchainFile(temporaryToolchainPath);
+  toolchainFile << PAG_BASELINE_TOOLCHAIN << std::endl;
+  toolchainFile.close();
+  if (toolchainFile.fail()) {
+    cacheError = "cannot stage the toolchain marker";
+    std::filesystem::remove(temporaryToolchainPath, error);
+    return false;
+  }
+  std::filesystem::rename(temporaryToolchainPath, cacheToolchainPath, error);
+  if (error) {
+    cacheError = "cannot publish the toolchain marker: " + error.message();
+    return false;
+  }
+  return true;
 }
 
 void Baseline::saveData() {
@@ -308,13 +410,10 @@ void Baseline::saveData() {
       std::filesystem::rename(OUT_ROOT, outPath);
     }
 #endif
-    CreateFolder(cacheMD5Path);
-    std::ofstream outMD5File(cacheMD5Path);
-    outMD5File << std::setw(4) << outputMD5 << std::endl;
-    outMD5File.close();
-    CreateFolder(cacheVersionPath);
-    std::filesystem::copy(baselineVersionPath, cacheVersionPath,
-                          std::filesystem::copy_options::overwrite_existing);
+    if (!writeCacheData()) {
+      ADD_FAILURE() << "Failed to publish baseline cache at " << cacheMD5Path
+                    << (cacheError.empty() ? std::string() : ": " + cacheError);
+    }
   } else {
     std::filesystem::remove_all(OUT_ROOT);
   }
@@ -343,12 +442,8 @@ bool Baseline::compareMd5(const std::string& key, const std::string& md5) {
   auto baselineVersion = getJSONValue(baselineVersions, key);
   auto cacheVersion = getJSONValue(cacheVersions, key);
   auto expectedMD5 = getJSONValue(cacheMD5, key);
-  auto missing = baselineVersion.empty();
-#if defined(__EMSCRIPTEN__)
-  missing = missing || cacheVersion.empty() || expectedMD5.empty();
-#else
-  missing = missing || (baselineVersion == cacheVersion && expectedMD5.empty());
-#endif
+  auto missing = baselineVersion.empty() || cacheVersion.empty() || expectedMD5.empty() ||
+                 cacheToolchainMismatch;
   bool matches = false;
   if (missing) {
     ++missingBaseline;
