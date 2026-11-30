@@ -7016,11 +7016,12 @@ PAGX_TEST(PAGXSVGTest, SVGExport_LayerMatrixSuppressesPositionChannels) {
   EXPECT_EQ(svg.compare(valuesPos, 16, "values=\"0 0;0 0\""), 0);
 }
 
-PAGX_TEST(PAGXSVGTest, SVGExport_AnimUnsupportedLayerChannelWarns) {
+// The full-time affine projection of a 3D rotation is a supported sampled track: the y scale
+// follows the cosine of the authored angle instead of the channel being dropped with a warning.
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimRotationXProjectsAffineTrack) {
   auto doc = MakeRectDocument();
   auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
   auto* object = MakeAnimationObject(doc.get(), animation, "layer");
-  // The 3D transform model is not projected by this exporter, so the channel cannot be expressed.
   auto* channel = MakeChannel<float>(doc.get(), object, "rotation.x");
   channel->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
   channel->keyframes.push_back({60, 90.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
@@ -7028,9 +7029,13 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimUnsupportedLayerChannelWarns) {
 
   std::vector<std::string> warnings;
   auto svg = pagx::SVGExporter::ToSVG(*doc, {}, &warnings);
-  EXPECT_EQ(svg.find("<animate"), std::string::npos);
-  ASSERT_FALSE(warnings.empty());
-  EXPECT_NE(warnings[0].find("rotation.x"), std::string::npos);
+  EXPECT_TRUE(warnings.empty()) << svg;
+  auto scalePos = svg.find("type=\"scale\"");
+  ASSERT_NE(scalePos, std::string::npos) << svg;
+  auto valuesPos = svg.find("values=\"", scalePos);
+  ASSERT_NE(valuesPos, std::string::npos) << svg;
+  // The orthographic projection keeps x at 1 and shrinks y from 1 towards the edge-on zero.
+  EXPECT_EQ(svg.compare(valuesPos, 21, "values=\"1 1;1 0.99879"), 0) << svg;
 }
 
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimGroupTransform) {
@@ -7238,7 +7243,19 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimKeyframeBeforeOriginKeepsInterpolatedStart)
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
   EXPECT_NE(svg.find("values=\"0.5;1;1\""), std::string::npos);
-  EXPECT_NE(svg.find("keyTimes=\"0;0.1;1\""), std::string::npos);
+  // The key lands on the 10-frame clock tick, which is a fraction of a microsecond away from 0.1
+  // and is kept in full precision so the event stays on its real tick.
+  auto keyTimes = svg.find("keyTimes=\"");
+  ASSERT_NE(keyTimes, std::string::npos) << svg;
+  keyTimes += std::strlen("keyTimes=\"");
+  auto secondKey = svg.find(';', keyTimes);
+  ASSERT_NE(secondKey, std::string::npos) << svg;
+  auto thirdKey = svg.find(';', secondKey + 1);
+  ASSERT_NE(thirdKey, std::string::npos) << svg;
+  EXPECT_NEAR(std::strtod(svg.substr(secondKey + 1, thirdKey - secondKey).c_str(), nullptr), 0.1,
+              1e-5)
+      << svg;
+  EXPECT_EQ(svg.compare(thirdKey, 2, ";1"), 0) << svg;
 }
 
 // F7: a hold tail keeps the previous value across its interval, but the exact endpoint still
@@ -7260,9 +7277,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimTrailingHoldKeepsEndpointEvent) {
   EXPECT_EQ(svg.find("values=\"10 0;20 0;20 0\""), std::string::npos) << svg;
 }
 
-// F14: a matrix track and a component track from another animation cannot be composed into one
-// attribute chain; the export must reject instead of dropping the component.
-PAGX_TEST(PAGXSVGTest, SVGExport_AnimCrossAnimationTransformRejected) {
+// F14: a matrix track and a component track from another animation compose into one ordered pose,
+// with the later component write decomposing the already-animated matrix.
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimCrossAnimationTransformComposesOrderedPose) {
   auto doc = MakeRectDocument();
   auto* matrixAnimation = doc->makeNode<pagx::Animation>("animMatrix");
   matrixAnimation->duration = 60;
@@ -7293,12 +7310,14 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimCrossAnimationTransformRejected) {
   // Both declarations must drive the layer, which only the All selection does by default.
   options.animation.selection = pagx::SVGAnimationSelection::All;
   auto svg = pagx::SVGExporter::ToSVG(*doc, options, &warnings);
-  EXPECT_TRUE(svg.empty()) << svg;
-  bool reported = false;
-  for (const auto& warning : warnings) {
-    reported = reported || warning.find("ordered pose") != std::string::npos;
-  }
-  EXPECT_TRUE(reported);
+  EXPECT_FALSE(svg.empty()) << svg;
+  EXPECT_TRUE(warnings.empty()) << (warnings.empty() ? "" : warnings[0]);
+  // The matrix track decomposes into translate and scale parts, and the x component from the
+  // other animation is mixed into the same ordered pose instead of being dropped.
+  EXPECT_NE(svg.find("type=\"translate\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("40 0\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("type=\"scale\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("2 2\""), std::string::npos) << svg;
 }
 
 // F17: the pre-built copy count is a whole-interval bound, so Bezier easing that overshoots the
@@ -7360,7 +7379,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimBlurFilterStdDeviation) {
   auto svg = pagx::SVGExporter::ToSVG(*doc);
   EXPECT_NE(svg.find("attributeName=\"stdDeviation\""), std::string::npos);
   // The non-animated axis keeps its authored value, so the pair form is used throughout.
-  EXPECT_NE(svg.find("values=\"0 0;8 0\""), std::string::npos);
+  EXPECT_NE(svg.find("values=\"0 0;8 0\""), std::string::npos) << svg;
 }
 
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimDropShadowOffset) {
@@ -7960,9 +7979,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimNoiseSize) {
   EXPECT_NE(svg.find("0.125\""), std::string::npos) << svg;
 }
 
-// Two animations driving the same attribute cannot share one SMIL track: Strict rejects, and// Two animations driving the same attribute cannot share one SMIL track: Strict rejects, and
-// BestEffort keeps the later animation's track (the runtime's last-writer-wins order).
-PAGX_TEST(PAGXSVGTest, SVGExport_AnimMultiClockChannelRejected) {
+// F14: two animations driving the same attribute resolve by runtime order, so the later
+// animation's track is the one the exported SVG carries; BestEffort keeps the same track.
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimMultiClockChannelKeepsLastWriter) {
   auto doc = MakeRectDocument();
   auto* first = doc->makeNode<pagx::Animation>("a1");
   first->duration = 60;
@@ -7989,12 +8008,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimMultiClockChannelRejected) {
   strict.animation.selection = pagx::SVGAnimationSelection::All;
   strict.animation.policy = pagx::SVGAnimationPolicy::Strict;
   auto strictSvg = pagx::SVGExporter::ToSVG(*doc, strict, &warnings);
-  EXPECT_TRUE(strictSvg.empty());
-  bool reported = false;
-  for (const auto& warning : warnings) {
-    reported = reported || warning.find("multiple animations") != std::string::npos;
-  }
-  EXPECT_TRUE(reported) << (warnings.empty() ? "no warnings" : warnings[0]);
+  EXPECT_FALSE(strictSvg.empty()) << strictSvg;
+  EXPECT_TRUE(warnings.empty()) << (warnings.empty() ? "" : warnings[0]);
+  EXPECT_NE(strictSvg.find("values=\"1;0.6"), std::string::npos) << strictSvg;
 
   pagx::SVGExportOptions bestEffort = {};
   bestEffort.animation.selection = pagx::SVGAnimationSelection::All;

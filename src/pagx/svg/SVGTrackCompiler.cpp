@@ -2427,6 +2427,24 @@ ExpressionJet OperationJet(const SVGExpressionNode& node, const ExpressionJet& a
       if (b.value.high <= a.value.low) {
         return minimum ? b : a;
       }
+      // A range padded for rounding can overlap the other operand by less than its own roundoff
+      // budget. The dominant operand then represents the min/max within that budget, which keeps
+      // a one-sided clamp such as max(x, 0) linear instead of splitting it at an artificial kink.
+      if (minimum) {
+        if (a.value.low <= b.value.low && a.value.high - b.value.low <= a.roundoff) {
+          return a;
+        }
+        if (b.value.low <= a.value.low && b.value.high - a.value.low <= b.roundoff) {
+          return b;
+        }
+      } else {
+        if (a.value.high >= b.value.high && b.value.high - a.value.low <= a.roundoff) {
+          return a;
+        }
+        if (b.value.high >= a.value.high && a.value.high - b.value.low <= b.roundoff) {
+          return b;
+        }
+      }
       result.value = minimum ? SVGInterval{std::min(a.value.low, b.value.low),
                                            std::min(a.value.high, b.value.high)}
                              : SVGInterval{std::max(a.value.low, b.value.low),
