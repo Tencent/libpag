@@ -6889,8 +6889,11 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimLayerVisibility) {
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
   EXPECT_NE(svg.find("attributeName=\"visibility\""), std::string::npos);
-  EXPECT_NE(svg.find("calcMode=\"discrete\""), std::string::npos);
-  EXPECT_NE(svg.find("values=\"visible;hidden;hidden\""), std::string::npos);
+  // Discrete values are carried as mutually exclusive half-open gates.
+  EXPECT_NE(svg.find("<set attributeName=\"visibility\" to=\"visible\""), std::string::npos);
+  auto hidden = svg.find("<set attributeName=\"visibility\" to=\"hidden\"");
+  ASSERT_NE(hidden, std::string::npos);
+  EXPECT_NE(svg.find("+0.5s", hidden), std::string::npos);
 }
 
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimFillColor) {
@@ -7634,8 +7637,13 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimVisibilityPingPongMirrors) {
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
   EXPECT_NE(svg.find("attributeName=\"visibility\""), std::string::npos) << svg;
-  EXPECT_NE(svg.find("values=\"visible;hidden;visible\""), std::string::npos) << svg;
+  // The mirrored period lasts twice the authored duration; the false key sits exactly on the turn,
+  // so it is carried as a seam gate rather than a half-period hold.
   EXPECT_NE(svg.find("dur=\"2s\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("<set attributeName=\"visibility\" to=\"visible\""), std::string::npos)
+      << svg;
+  EXPECT_NE(svg.find("<set attributeName=\"visibility\" to=\"hidden\""), std::string::npos)
+      << svg;
 }
 
 // M2: Layer transform components are sampled into the layer matrix per frame.
