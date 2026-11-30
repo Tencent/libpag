@@ -42,6 +42,22 @@ namespace pagx {
 
 using pag::FloatNearlyZero;
 
+bool IsCssAnimatableFilter(const LayerFilter* filter) {
+  if (filter == nullptr) {
+    return false;
+  }
+  if (filter->nodeType() == NodeType::BlurFilter) {
+    return true;
+  }
+  if (filter->nodeType() == NodeType::DropShadowFilter) {
+    auto* shadow = static_cast<const DropShadowFilter*>(filter);
+    // `drop-shadow()` paints the source too, so a shadow-only stage has no CSS equivalent, and the
+    // single radius it takes cannot carry separate x/y blur.
+    return shadow->blurX == shadow->blurY && !shadow->shadowOnly;
+  }
+  return false;
+}
+
 // Emits a feColorMatrix that extracts the alpha channel of `currentInput` into a fresh result
 // node, but only if the cached `alphaResult` is stale. Mutates the four pipeline state
 // variables in place (allocating a fresh result name through `si`) and returns the name of the

@@ -4957,6 +4957,87 @@ CLI_TEST(PAGXHtmlTest, AnimationPathPointsRewriteDInsteadOfClipping) {
   EXPECT_EQ(html.find("clip-path: path("), std::string::npos) << html;
 }
 
+// A shadow-only drop shadow has no CSS equivalent, so that stage rides on a residual def. The frame
+// may rewrite the blur next to it, but painting the shadow as `drop-shadow()` too would draw it
+// twice - and would paint the source the runtime removed.
+CLI_TEST(PAGXHtmlTest, AnimationNonCssFilterStageStaysOutOfTheKeyframes) {
+  const char* xml = R"(<pagx width="320" height="200">
+    <Layer x="60" y="60" width="140" height="100">
+      <Polystar type="polygon" pointCount="6" outerRadius="50" position="70,50"/>
+      <Fill color="#15803D"/>
+      <BlurFilter id="soften" blurX="0" blurY="0"/>
+      <DropShadowFilter id="shadowOnly" offsetX="10" offsetY="10" blurX="0" blurY="0"
+                        color="#1E3A8A" shadowOnly="true"/>
+    </Layer>
+    <Animations>
+      <Animation id="a" duration="60" frameRate="60" loop="once">
+        <Object target="soften">
+          <Channel name="blurX" type="float">
+            <Key time="0" value="0" interpolation="linear"/>
+            <Key time="60" value="6"/>
+          </Channel>
+          <Channel name="blurY" type="float">
+            <Key time="0" value="0" interpolation="linear"/>
+            <Key time="60" value="6"/>
+          </Channel>
+        </Object>
+        <Object target="shadowOnly">
+          <Channel name="offsetX" type="float">
+            <Key time="0" value="10" interpolation="linear"/>
+            <Key time="60" value="60"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadXMLAndConvert(xml, options);
+  ASSERT_FALSE(html.empty());
+  auto tag = FindTagContaining(html, "id=\"animF0\"");
+  ASSERT_FALSE(tag.empty()) << html;
+  auto rule = KeyframesRuleNamed(html, AnimationNameOfTag(tag));
+  ASSERT_FALSE(rule.empty()) << html;
+  // The blur is rewritten per frame, the shadow-only stage is not.
+  EXPECT_NE(rule.find("blur("), std::string::npos) << rule;
+  EXPECT_EQ(rule.find("drop-shadow("), std::string::npos) << rule;
+  // The residual def still carries it.
+  EXPECT_NE(html.find("<filter"), std::string::npos) << html;
+}
+
+// When every stage of the chain is residual there is no CSS property left to animate, so no
+// keyframes rule is emitted at all instead of an empty one that only attaches a no-op animation.
+CLI_TEST(PAGXHtmlTest, AnimationAllResidualFilterEmitsNoEmptyKeyframes) {
+  const char* xml = R"(<pagx width="320" height="200">
+    <Layer x="60" y="60" width="140" height="100">
+      <Polystar type="polygon" pointCount="6" outerRadius="50" position="70,50"/>
+      <Fill color="#15803D"/>
+      <DropShadowFilter id="shadowOnly" offsetX="10" offsetY="10" blurX="0" blurY="0"
+                        color="#1E3A8A" shadowOnly="true"/>
+    </Layer>
+    <Animations>
+      <Animation id="a" duration="60" frameRate="60" loop="once">
+        <Object target="shadowOnly">
+          <Channel name="offsetX" type="float">
+            <Key time="0" value="10" interpolation="linear"/>
+            <Key time="60" value="60"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadXMLAndConvert(xml, options);
+  ASSERT_FALSE(html.empty());
+  EXPECT_EQ(html.find("@keyframes"), std::string::npos) << html;
+  EXPECT_EQ(html.find("drop-shadow("), std::string::npos) << html;
+  // The authored chain keeps drawing the shadow without its source.
+  EXPECT_NE(html.find("filter:url(#"), std::string::npos) << html;
+}
+
 CLI_TEST(PAGXHtmlTest, AnimationRepeaterCopiesGrowsTheRow) {
   const char* xml = R"(<pagx width="320" height="200">
     <Layer left="0" right="0" top="0" bottom="0">

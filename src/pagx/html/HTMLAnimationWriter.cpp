@@ -1514,7 +1514,6 @@ struct BundleChannelSet {
   bool hasFauxBoldBaseWidth = false;
   // The layer's authored alpha: the ratio in the stops is relative to it, since the paints' static
   // `calc(var(--pagx-fade,1) * <product>)` already contains it.
-  float fadeBase = 1.0f;
 };
 
 struct BundleTimingInfo {
@@ -3034,6 +3033,11 @@ void EmitFilterCssAtFrame(const DomTargetBundle& bundle, const BundleChannelSet&
     if (f == nullptr) {
       continue;
     }
+    if (!IsCssAnimatableFilter(f)) {
+      // This stage rides on the residual def (or on the untouched static chain when the whole list
+      // is residual), so rewriting it per frame would paint it twice.
+      continue;
+    }
     auto fIt = chSet.filterChMap.find(f);
     const FilterChannelSlot* fc = (fIt != chSet.filterChMap.end()) ? &fIt->second : nullptr;
     if (f->nodeType() == NodeType::BlurFilter) {
@@ -3311,10 +3315,10 @@ std::string EvaluateKeyframeCssDecls(const DomTargetBundle& bundle, const Bundle
   if (wantsOpacity && chSet.alphaCh != nullptr) {
     float a = alphaOverride != nullptr ? *alphaOverride : EvalFloatChannel(chSet.alphaCh, t, 1.0f);
     if (!chSet.fadeVarName.empty()) {
-      // The paints already carry the authored alpha in `calc(var(...) * <product>)`, so the stop
-      // publishes the ratio that brings them to this frame's value.
-      float ratio = chSet.fadeBase > 0.0f ? a / chSet.fadeBase : 0.0f;
-      AppendCssDecl(decls, chSet.fadeVarName, CssFloatToString(ratio));
+      // The paints read only the fading layers' variables, so the stop publishes this frame's
+      // absolute alpha. A ratio against the authored value would divide by zero on a layer that
+      // starts fully transparent.
+      AppendCssDecl(decls, chSet.fadeVarName, CssFloatToString(a));
     } else {
       AppendCssDecl(decls, "opacity", CssFloatToString(a));
     }
@@ -3448,6 +3452,20 @@ std::string EvaluateKeyframeCssDecls(const DomTargetBundle& bundle, const Bundle
   // handling in EmitBundleKeyframeStops), so no easing goes here.
   AppendStopTimingFunction(chSet, timing, t, decls);
   return decls;
+}
+
+// True when at least one stop declares a property. A rule whose stops are all empty - a channel with
+// no CSS outlet, such as the offset of a shadow-only drop shadow - would only attach a no-op
+// animation to the element.
+bool StopsDeclareSomething(const std::string& stops) {
+  size_t pos = 0;
+  while ((pos = stops.find("{ ", pos)) != std::string::npos) {
+    pos += 2;
+    if (pos < stops.size() && stops[pos] != ';') {
+      return true;
+    }
+  }
+  return false;
 }
 
 std::string MakeSafeKeyframesName(const std::string& domId, int animIndex) {
@@ -5833,7 +5851,6 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
           // surface: two overlapping paints at 0.5 composite to 0.75 that way and to 0.5 through a
           // container opacity. The rule therefore publishes the registered variable the paints read,
           // which keeps one rule for the layer and needs no selector to find them.
-          // A layer authored fully transparent has nothing to divide by and keeps the container path.
           BundleChannelSet stopSet = ruleSet;
           if (pausedMount) {
             stopSet.pausedFrame = PausedPoseFrame(ruleTiming);
@@ -5870,13 +5887,11 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
           // A filter makes the runtime composite the layer offscreen first, so its alpha lands on
           // that single surface instead of on each paint (composite/28).
           const bool fadeOnPaints = ruleSet.alphaCh != nullptr && alphaHost != nullptr &&
-                                    !alphaHost->groupOpacity && alphaHost->filters.empty() &&
-                                    alphaHost->alpha > 0.0f;
+                                    !alphaHost->groupOpacity && alphaHost->filters.empty();
           if (fadeOnPaints) {
             auto fadeNameIt = _ctx.fadeVarNames.find(alphaHost);
             if (fadeNameIt != _ctx.fadeVarNames.end()) {
               stopSet.fadeVarName = fadeNameIt->second;
-              stopSet.fadeBase = alphaHost->alpha;
               edits.fadeVariable = true;
               edits.fadeVariableNames.insert(fadeNameIt->second);
             }
@@ -5887,6 +5902,9 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
                                     ? MixedGlyphStops(stopSet, ruleTiming, *mixedLayout)
                                     : EmitBundleKeyframeStops(bundle, stopSet, ruleTiming,
                                                               element.tagName, needsZeroOrigin);
+            if (!StopsDeclareSomething(stops)) {
+              continue;
+            }
             std::string kfName = {};
             for (const auto& rule : emittedRules) {
               if (rule.first == stops) {

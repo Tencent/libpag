@@ -2610,15 +2610,7 @@ void HTMLWriter::writeLayer(HTMLBuilder& out, const Layer* layer, float parentAl
         if (f == nullptr) {
           continue;
         }
-        auto type = f->nodeType();
-        bool cssAnimatable = false;
-        if (type == NodeType::BlurFilter) {
-          cssAnimatable = true;
-        } else if (type == NodeType::DropShadowFilter) {
-          auto* ds = static_cast<const DropShadowFilter*>(f);
-          cssAnimatable = ds->blurX == ds->blurY && !ds->shadowOnly;
-        }
-        if (!cssAnimatable) {
+        if (!IsCssAnimatableFilter(f)) {
           residual.push_back(f);
         }
       }
@@ -3095,6 +3087,11 @@ void HTMLWriter::writeLayer(HTMLBuilder& out, const Layer* layer, float parentAl
   }
 
   float contentAlpha = childDistribute ? layerAlpha : 1.0f;
+  if (fadeScope.active) {
+    // The paints read this layer's animated alpha from its own variable, which carries the absolute
+    // value, so they must not multiply the authored one on top of it.
+    contentAlpha = distributeAlpha ? parentAlpha : 1.0f;
+  }
 
   // Set font hoist context so writeText can skip inherited font properties.
   auto savedFontHoistSig = _ctx->fontHoistSignature;

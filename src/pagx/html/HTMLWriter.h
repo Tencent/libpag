@@ -157,6 +157,11 @@ void ReversePathData(const PathData& pathData, PathData& output);
 void ApplyRoundCorner(const PathData& pathData, float radius, PathData& output);
 std::string TransformPathDataToSVG(const PathData& pathData, const Matrix& m);
 
+// True when a CSS filter function reproduces this stage exactly. The static writer decides from it
+// which stages have to go into a residual def, and the animation pass decides from the same answer
+// which stages it may rewrite per frame, so the two can never disagree.
+bool IsCssAnimatableFilter(const LayerFilter* filter);
+
 // Returns the transform matrix of the i-th copy produced by a Repeater, using the same formula
 // writeRepeater applies per copy: anchor recenter + scale^prog + rotate*prog + position*prog.
 // `i` is the raw loop index; the order (AboveOriginal vs BelowOriginal) and offset are folded in.
