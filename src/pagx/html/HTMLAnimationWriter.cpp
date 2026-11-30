@@ -1285,6 +1285,9 @@ struct DomTargetBundle {
   // <mask>, on a tag of its own. The masked layer keeps a separate bundle, so its own channels are
   // not consumed by the mask rule.
   const Path* maskPath = nullptr;
+  // Set for a contour mask's animated path: its geometry is a clip outline on the masked element
+  // rather than a painted shape with a tag of its own.
+  bool maskPathAsClip = false;
   // Set when the layer's filter chain has stages CSS cannot rewrite per frame: the frame appends
   // this def to its own `blur()` / `drop-shadow()` chain.
   std::string residualFilterId = {};
@@ -1439,7 +1442,9 @@ struct BundleChannelSet {
   std::unordered_map<const LayerFilter*, FilterChannelSlot> filterChMap = {};
   bool hasFilterAnim = false;
 
-  const Path* animatedMaskPath = nullptr;
+  // A Path whose point channels animate. The runtime moves the geometry itself, so the frame
+  // rewrites `d`; only a contour mask turns that into a clip outline instead.
+  const Path* pointPath = nullptr;
   std::unordered_map<size_t, const Channel*> maskPtX = {};
   std::unordered_map<size_t, const Channel*> maskPtY = {};
   // Mask layer transform. A clip-path carries no matrix of its own, so the mask geometry has to be
@@ -1533,7 +1538,7 @@ bool BindChannelToBundleSet(
     if (!ParsePointChannelName(ch->name, ptIdx, isX)) {
       return false;
     }
-    out.animatedMaskPath = static_cast<const Path*>(objTarget);
+    out.pointPath = static_cast<const Path*>(objTarget);
     if (isX) {
       out.maskPtX[ptIdx] = ch;
     } else {
@@ -2329,12 +2334,12 @@ BundleChannelSet CollectBundleChannels(
     // inside the window makes the rule exist and evaluate that held value (R42).
     result.keyTimes.insert(0);
   }
-  if (result.animatedMaskPath != nullptr) {
-    auto maskIt = maskPathToLayer.find(result.animatedMaskPath);
+  if (result.pointPath != nullptr) {
+    auto maskIt = maskPathToLayer.find(result.pointPath);
     if (maskIt != maskPathToLayer.end() && maskIt->second != nullptr &&
         maskIt->second->mask != nullptr) {
       Matrix maskMatrix = {};
-      if (FindMaskPathMatrix(maskIt->second->mask, result.animatedMaskPath, {}, maskMatrix)) {
+      if (FindMaskPathMatrix(maskIt->second->mask, result.pointPath, {}, maskMatrix)) {
         result.maskMatrix = maskMatrix;
       }
     }
@@ -3425,10 +3430,17 @@ std::string EvaluateKeyframeCssDecls(const DomTargetBundle& bundle, const Bundle
   EmitFloodColorCssAtFrame(chSet, tagName, t, decls);
   EmitGradientCssAtFrame(chSet, tagName, t, decls);
 
-  if (chSet.animatedMaskPath != nullptr) {
-    std::string dStr = RebuildAnimatedPathSVGString(chSet.animatedMaskPath, chSet.maskPtX,
-                                                    chSet.maskPtY, t, chSet.maskMatrix);
-    AppendCssDecl(decls, "clip-path", "path(\"" + dStr + "\")");
+  if (chSet.pointPath != nullptr) {
+    std::string dStr = RebuildAnimatedPathSVGString(chSet.pointPath, chSet.maskPtX, chSet.maskPtY,
+                                                    t, chSet.maskMatrix);
+    // A contour mask is an outline the host clips to, so its moving geometry becomes a clip path.
+    // Any other Path is painted geometry: the runtime moves the shape itself, so the frame rewrites
+    // `d` and leaves the element's own clip alone.
+    if (bundle.maskPathAsClip) {
+      AppendCssDecl(decls, "clip-path", "path(\"" + dStr + "\")");
+    } else {
+      AppendCssDecl(decls, "d", "path(\"" + dStr + "\")");
+    }
   }
 
   // A stop's timing function drives every property in its rule. When the channels behind this rule
@@ -3566,6 +3578,7 @@ std::vector<DomTargetBundle> GroupObjectsIntoDomBundles(
     std::string domId;
     const Node* primaryHost = targetNode;
     const Path* maskPath = nullptr;
+    bool maskPathAsClip = false;
     auto nType = targetNode->nodeType();
     bool composedTarget = false;
     for (size_t index = 0; index < ctx.animation.rangeSelectorGlyphs.size(); ++index) {
@@ -3749,6 +3762,7 @@ std::vector<DomTargetBundle> GroupObjectsIntoDomBundles(
           }
         } else {
           // A contour mask is a clip outline, so its animated geometry lands on the masked element.
+          maskPathAsClip = true;
           primaryHost = mIt->second;
           domId = primaryHost->id;
         }
@@ -3770,6 +3784,7 @@ std::vector<DomTargetBundle> GroupObjectsIntoDomBundles(
       b.domId = domId;
       b.primaryHost = primaryHost;
       b.maskPath = maskPath;
+      b.maskPathAsClip = maskPathAsClip;
       if (primaryHost != nullptr && primaryHost->nodeType() == NodeType::Layer) {
         auto residualIt = ctx.animation.residualFilterIds.find(primaryHost);
         if (residualIt != ctx.animation.residualFilterIds.end()) {

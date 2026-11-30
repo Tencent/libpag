@@ -4920,6 +4920,43 @@ CLI_TEST(PAGXHtmlTest, AnimationRoundCornerDoesNotAddToAnAuthoredRoundness) {
   EXPECT_NE(last.find("border-radius: 10px"), std::string::npos) << last;
 }
 
+// A painted Path's point channels move the shape itself, so the frame rewrites `d`. Clipping the
+// static outline to the new geometry would leave only their intersection painted.
+CLI_TEST(PAGXHtmlTest, AnimationPathPointsRewriteDInsteadOfClipping) {
+  const char* xml = R"(<pagx width="320" height="200">
+    <Layer left="0" right="0" top="0" bottom="0">
+      <Path id="bentPath" data="M 80 100 L 160 40 L 240 100 L 160 160 Z"/>
+      <Fill color="#7C3AED"/>
+    </Layer>
+    <Animations>
+      <Animation id="bend" duration="60" frameRate="60" loop="once">
+        <Object target="bentPath">
+          <Channel name="point1.x" type="float">
+            <Key time="0" value="160" interpolation="linear"/>
+            <Key time="60" value="240"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadXMLAndConvert(xml, options);
+  ASSERT_FALSE(html.empty());
+  auto tag = FindTagContaining(html, "id=\"bentPath\"");
+  ASSERT_FALSE(tag.empty()) << html;
+  ASSERT_NE(tag.rfind("<path", 0), std::string::npos) << tag;
+  auto first = KeyframeStopOf(html, "id=\"bentPath\"", "0%");
+  auto last = KeyframeStopOf(html, "id=\"bentPath\"", "100%");
+  ASSERT_FALSE(first.empty()) << html;
+  ASSERT_FALSE(last.empty()) << html;
+  EXPECT_NE(first.find("d: path("), std::string::npos) << first;
+  EXPECT_NE(last.find("d: path("), std::string::npos) << last;
+  EXPECT_NE(first, last) << first << last;
+  EXPECT_EQ(html.find("clip-path: path("), std::string::npos) << html;
+}
+
 CLI_TEST(PAGXHtmlTest, AnimationRepeaterCopiesGrowsTheRow) {
   const char* xml = R"(<pagx width="320" height="200">
     <Layer left="0" right="0" top="0" bottom="0">
