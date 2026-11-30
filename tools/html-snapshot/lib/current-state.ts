@@ -14,6 +14,7 @@ import type { SavedFont } from './font-download';
 import type { SceneSource } from './paint-plan';
 import { installMeasuredLayout } from './text-layout';
 import { checkDocumentSize, evaluateJson } from './browser-transfer';
+import type { FrozenAssetTable } from './snapshot-assets';
 
 export interface CaptureOptions {
   task?: ConversionTask;
@@ -21,6 +22,7 @@ export interface CaptureOptions {
   timeoutMs?: number;
   inlineIconFonts?: boolean;
   resources?: Map<string, StateResource>;
+  imageDir?: string;
 }
 
 export interface CapturedBox {
@@ -56,6 +58,7 @@ export interface CurrentStateResult {
 export interface CaptureResources {
   urls?: Record<string, string>;
   stylesheets?: Record<string, string>;
+  assetOrigin?: string;
 }
 
 /**
@@ -63,7 +66,7 @@ export interface CaptureResources {
  * Do not add await, scrolling, focus changes, animation cancellation, or styles
  * to the live document here. Also exported by the standalone browser bundle.
  */
-export function collectCurrentState(resources: CaptureResources = {}): CapturedPage {
+export function collectCurrentState(resources: CaptureResources = {}, table?: FrozenAssetTable): CapturedPage {
   // Importing into an inert document avoids running custom-element constructors
   // or connected callbacks while making the detached copy.
   const inert = document.implementation.createHTMLDocument('');
@@ -79,14 +82,16 @@ export function collectCurrentState(resources: CaptureResources = {}): CapturedP
   const documentUrl = new URL(document.URL);
   documentUrl.hash = '';
   const resolveResource = (raw: string, base = document.baseURI): string | null => {
-    if (raw.startsWith('#') || /^data:/i.test(raw)) return raw;
+    if (raw.startsWith('#') || /^data:/i.test(raw)) return table?.reference(raw) ?? raw;
     try {
       const url = new URL(raw, base);
       const fragment = url.hash;
       url.hash = '';
       if (fragment && url.href === documentUrl.href) return fragment;
       const captured = resources.urls?.[url.href];
-      if (captured && /^data:/i.test(captured)) return captured + fragment;
+      if (captured && (/^data:/i.test(captured) || (resources.assetOrigin && captured.startsWith(resources.assetOrigin + '/')))) {
+        return (table?.reference(captured) ?? captured) + fragment;
+      }
       warn(`Uncaptured resource omitted: ${url.href}`);
     } catch (_) { warn(`Invalid resource URL omitted: ${raw}`); }
     return null;
@@ -156,9 +161,11 @@ export function collectCurrentState(resources: CaptureResources = {}): CapturedP
     let placeholder = ['iframe', 'object', 'embed', 'video', 'audio'].includes(tag);
     let clone = placeholder ? inert.createElement('div') : inert.importNode(source, false) as Element;
     if (source instanceof HTMLCanvasElement) {
+      table?.checkPixels(source.width, source.height);
       try {
         const image = inert.createElement('img');
-        image.src = source.toDataURL('image/png');
+        const uri = source.toDataURL('image/png');
+        image.src = uri;
         if (image.src === 'data:,') throw new Error('Empty canvas');
         clone = image;
       } catch (_) {
@@ -166,6 +173,7 @@ export function collectCurrentState(resources: CaptureResources = {}): CapturedP
         clone = inert.createElement('div');
         placeholder = true;
       }
+      if (clone instanceof HTMLImageElement) clone.src = table?.reference(clone.src) ?? clone.src;
     }
     for (const attr of Array.from(clone.attributes)) {
       if (/^on/i.test(attr.name) || ['srcdoc', 'autofocus', 'srcset', 'sizes'].includes(attr.name)) {
@@ -185,6 +193,7 @@ export function collectCurrentState(resources: CaptureResources = {}): CapturedP
       // Freeze the decoded frame, including blob URLs and animated images, in
       // the source context. This only writes a detached canvas.
       if (source.complete && source.naturalWidth > 0) {
+        table?.checkPixels(source.naturalWidth, source.naturalHeight);
         try {
           const canvas = inert.createElement('canvas');
           canvas.width = source.naturalWidth; canvas.height = source.naturalHeight;
@@ -198,7 +207,7 @@ export function collectCurrentState(resources: CaptureResources = {}): CapturedP
         if (painted && src) warn(`${label}: image is not decoded; image omitted`);
         src = '';
       }
-      if (src) clone.setAttribute('src', src);
+      if (src) clone.setAttribute('src', table?.reference(src) ?? src);
       else clone.removeAttribute('src');
       clone.setAttribute('loading', 'eager');
     }
@@ -334,6 +343,8 @@ async function renderPage(
     if (mirror.engine === 'playwright') {
       await page.route('**/*', async (route: any) => {
         const url = route.request().url();
+        const asset = task.assets.get(url);
+        if (asset) return route.fulfill({ body: asset.buffer, contentType: asset.contentType, headers: { 'access-control-allow-origin': '*' } });
         if (/^(data:|about:)/.test(url)) return route.continue();
         missing.add(url); await route.abort();
       });
@@ -341,6 +352,11 @@ async function renderPage(
       await page.setRequestInterception(true);
       page.on('request', (request: any) => {
         const url = request.url();
+        const asset = task.assets.get(url);
+        if (asset) {
+          void request.respond({ body: asset.buffer, contentType: asset.contentType, headers: { 'access-control-allow-origin': '*' } }).catch(() => {});
+          return;
+        }
         if (/^(data:|about:)/.test(url)) { void request.continue().catch(() => {}); return; }
         missing.add(url); void request.abort().catch(() => {});
       });
@@ -400,12 +416,12 @@ async function renderPage(
     }, { boxes: captured.boxes, scroll: captured.scroll }, task);
     for (const difference of differences) warnings.push(difference);
     // Do not pass blocked URLs from older payloads on to the native importer.
-    const resourceWarnings: string[] = await page.evaluate(() => {
+    const resourceWarnings: string[] = await page.evaluate((assetOrigin: string) => {
       const warnings = new Set<string>();
       const base = new URL(document.baseURI);
       base.hash = '';
       const local = (raw: string): boolean => {
-        if (raw.startsWith('#') || /^data:/i.test(raw)) return true;
+        if (raw.startsWith('#') || /^data:/i.test(raw) || raw.startsWith(assetOrigin + '/')) return true;
         try {
           const url = new URL(raw, document.baseURI);
           const fragment = url.hash;
@@ -460,19 +476,21 @@ async function renderPage(
         }
       }
       return Array.from(warnings);
-    });
+    }, task.assets.origin);
     for (const warning of resourceWarnings) warnings.push(warning);
-    await page.evaluate(inlineExternalImages, {});
+    const sources = Object.fromEntries(Array.from(task.assets.referenced(captured.html).keys(), url => [url, url]));
+    await evaluateJson(page, inlineExternalImages, sources, task);
     await page.evaluate(inlineCanvases);
     if (options.inlineIconFonts !== false) await inlineIconFontsOnPage(page, { task: options.task });
     await page.evaluate(materializeDecorativePseudoElements);
     await installMeasuredLayout(page, mirror.engine, task, warning => warnings.push(warning));
-    const snapshot = await evaluateJson(page, (extent: string) => {
+    const snapshot = await task.assets.capture(page, (extent: string, table) => {
       const api = (window as unknown as { __pagxSnapshot: { takeSnapshot: (opts: object) =>
         Pick<CurrentStateResult, 'html' | 'width' | 'height' | 'warnings' | 'sourceTree'> } }).__pagxSnapshot;
-      return api.takeSnapshot({ mode: 'current-state', extent });
+      return api.takeSnapshot({ mode: 'current-state', extent, reference: table.reference });
     }, options.extent || 'viewport', task);
-    snapshot.html = snapshot.html.replace(/ data-pagx-capture-id="\d+"/g, '');
+    snapshot.html = await task.assets.exportHtml(snapshot.html.replace(/ data-pagx-capture-id="\d+"/g, ''), options.imageDir,
+      warning => warnings.push(warning));
     for (const warning of snapshot.warnings) warnings.push(warning);
     for (const url of missing) warnings.push(`Uncaptured resource omitted: ${url}`);
     if (captured.webFonts?.length) warnings.push(
@@ -494,13 +512,14 @@ async function capturePage(
   if (options.mirror?.browser === sourceBrowser) {
     throw new Error('The static-copy renderer must use a separate browser to preserve source focus');
   }
-  const resources: CaptureResources = { urls: {}, stylesheets: {} };
+  const task = options.task!;
+  const resources: CaptureResources = { urls: Object.create(null), stylesheets: Object.create(null), assetOrigin: task.assets.origin };
   for (const [url, entry] of options.resources || []) {
     if (entry.type === 'stylesheet') resources.stylesheets![url] = entry.buffer.toString('utf8');
-    else resources.urls![url] = `data:${entry.contentType};base64,${entry.buffer.toString('base64')}`;
+    else resources.urls![url] = task.assets.put(entry.buffer, entry.contentType);
   }
   await checkDocumentSize(page, options.task!);
-  const captured = await evaluateJson(page, collectCurrentState, resources, options.task!);
+  const captured = await task.assets.capture(page, collectCurrentState, resources, task);
   options.task!.checkpoint();
   const owned = options.mirror ? undefined : await options.task!.own(
     () => launchBrowser({ engine: options.engine }), handle => handle.browser.close());

@@ -673,7 +673,9 @@ function emitPaintItems(root, items, target, identities, pendingClips = []) {
 function buildPaintScene(html): PaintScene {
   const template = document.createElement('template');
   template.innerHTML = html;
-  const host = document.createElement('div');
+  // Adopting an img into the live document starts a fetch even for a detached
+  // host. Keep the complete paint plan in the template's inert document.
+  const host = template.content.ownerDocument.createElement('div');
   host.appendChild(template.content);
   const root = { el: host, source: PAINT_CAPTURE.nodes[0], parent: null, order: -1, children: [] };
   const sequence = { value: 0 };
@@ -691,7 +693,7 @@ function buildPaintScene(html): PaintScene {
 }
 
 function serializePaintScene(scene) {
-  const output = document.createElement('div');
+  const output = scene.root.el.ownerDocument.createElement('div');
   emitPaintItems(scene.root, scene.items, output, new Set());
   if (!output.hasChildNodes()) return '';
   // The native importer consumes XML-compatible HTML. innerHTML would turn <img/> into

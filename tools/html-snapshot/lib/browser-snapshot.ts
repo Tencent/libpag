@@ -71,6 +71,7 @@ const INTRINSIC_WIDTH_ATTR = 'data-pagx-intrinsic-width';
 // Only enabled while converting an inert, computed-style copy. Its viewport,
 // root layout, scroll offsets and sampled animation values must stay intact.
 let SNAPSHOT_CURRENT_STATE = false;
+let SNAPSHOT_REFERENCE = value => value;
 
 // Whitespace-collapse pattern that spares NBSP (U+00A0). Source pages run English-typography
 // pre-passes that glue short function words to their neighbours with NBSP (e.g. getflect.app's
@@ -181,7 +182,7 @@ function normalizeBackgroundImage(value) {
         if (/^\/[A-Za-z]:/.test(url)) url = url.slice(1);
       } catch (_) { return 'none'; }
     }
-    const escaped = url.replace(/\\/g, '\\\\').replace(/"/g, "'").replace(/'/g, "\\'");
+    const escaped = SNAPSHOT_REFERENCE(url).replace(/\\/g, '\\\\').replace(/"/g, "'").replace(/'/g, "\\'");
     return `url('${escaped}')`;
   });
   return found || hasGradient ? normalized : '';
@@ -1197,7 +1198,7 @@ function renderControlPaint(el, parentRect, rect, left, top, computed, opts) {
   }
   const surfaceStyle = textFragmentStyle(computed, overrides);
   const style = buildStyle(left, top, rect.width, rect.height, surfaceStyle, { box: true, ...opts });
-  const image = markPaintSurface(`<img src="${escapeHtml(paint.src)}" alt="" style="position: absolute; ` +
+  const image = markPaintSurface(`<img src="${escapeHtml(SNAPSHOT_REFERENCE(paint.src))}" alt="" style="position: absolute; ` +
     `left: ${px(paint.x)}; top: ${px(paint.y)}; width: ${px(paint.width)}; height: ${px(paint.height)}"/>`);
   // The original fieldset still lays out its rendered legend. Only its own
   // decoration is captured; all descendants retain editable/vector content.
@@ -3490,9 +3491,10 @@ function forwardDataAttrs(el) {
 // <img>: wrapper + nested <img> sized to fill it. Asymmetric borders are
 // baked into overlay rectangles painted on top.
 function renderImg(el, parentRect, rect, left, top, computed, opts) {
-  const src = imgSrc(el);
+  const source = imgSrc(el);
+  const src = SNAPSHOT_REFERENCE(source);
   const alt = escapeHtml(imgAlt(el));
-  const svg = isSvgSource(src);
+  const svg = isSvgSource(source);
   const imgStyle = replacedImageStyle(rect, computed, opts, svg);
   const dataAttrs = forwardDataAttrs(el);
   const natural = el.naturalWidth > 0 && el.naturalHeight > 0
@@ -3515,7 +3517,7 @@ function renderImg(el, parentRect, rect, left, top, computed, opts) {
 // Canvas, etc. round-trip through this path without their JS runtime ever
 // touching PAGX's renderer.
 function renderCanvas(el, parentRect, rect, left, top, computed, opts) {
-  const src = el.getAttribute('data-snapshot-canvas-src') || '';
+  const src = SNAPSHOT_REFERENCE(el.getAttribute('data-snapshot-canvas-src') || '');
   const imgStyle = replacedImageStyle(rect, computed, opts, false);
   const inner = `<img src="${escapeHtml(src)}" alt="" data-pagx-image-width="${el.width}" ` +
     `data-pagx-image-height="${el.height}" style="${imgStyle}"/>`;
@@ -5290,6 +5292,13 @@ ${clipDefsSvg}${content}
 // pre-pass. Normalise source-less placeholders here as a final safety net,
 // then always restore the live DOM once the flat snapshot has been built.
 function snapshotMain(opts) {
+  const previous = SNAPSHOT_REFERENCE;
+  if (opts?.reference) SNAPSHOT_REFERENCE = opts.reference;
+  try { return snapshotWithPaint(opts); }
+  finally { SNAPSHOT_REFERENCE = previous; }
+}
+
+function snapshotWithPaint(opts) {
   if (opts && opts.mode === 'current-state') {
     SNAPSHOT_CURRENT_STATE = true;
     try {
@@ -5333,6 +5342,7 @@ function snapshotMain(opts) {
 const PAYLOAD_CONSTANTS_SRC = `
 ${PAINT_PLAN_CONSTANTS_SRC}
 let SNAPSHOT_CURRENT_STATE = false;
+let SNAPSHOT_REFERENCE = value => value;
 const DROP_TAGS = new Set(${DROP_TAG_NAMES_JSON});
 
 const MAX_CAPTURE_HEIGHT_PX = ${MAX_CAPTURE_HEIGHT_PX_NODE};
@@ -5606,6 +5616,7 @@ const HELPER_FNS = [
   normalizeFontFaceStyle,
   collectCarryOverFontFaces,
   snapshotMainImpl,
+  snapshotWithPaint,
   snapshotMain,
 ];
 
@@ -5813,7 +5824,9 @@ async function inlineExternalImages(cachedMap) {
     }
   }
 
-  const cache = cachedMap || {};
+  const cache = Array.isArray(cachedMap)
+    ? Object.fromEntries(cachedMap[0].map(([url, index]) => [url, cachedMap[1][index]]))
+    : cachedMap || {};
   const imgs = Array.from(document.querySelectorAll('img'));
   // Resource pixels and CSS natural size are different for density-selected sources. Read
   // selected resources without srcset once, using the browser's decoded-resource cache.

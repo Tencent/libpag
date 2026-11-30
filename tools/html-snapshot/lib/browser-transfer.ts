@@ -19,13 +19,15 @@ export async function checkDocumentSize(page: Page, task: ConversionTask): Promi
   if (issue) task.capture.exceed(issue);
 }
 
-export async function evaluateJson<T, A = undefined>(page: Page, expression: string | ((argument: A) => T | Promise<T>),
+export interface RemoteCallable { evaluateHandle(fn: Function, argument: unknown): Promise<any> }
+
+export async function evaluateJson<T, A = undefined>(page: Page, expression: RemoteCallable | ((argument: A) => T | Promise<T>),
     argument: A, task: ConversionTask): Promise<T> {
   task.checkpoint();
   const maxBytes = task.capture.maxBytes;
-  let input, parts, result, serialized;
+  let input, parts, callable, serialized;
   try {
-    let arg: any = argument;
+    let arg: any = { value: argument };
     if (argument !== undefined) {
       const json = JSON.stringify(argument);
       if (Buffer.byteLength(json) > maxBytes) task.capture.exceed('Snapshot argument exceeds the byte limit');
@@ -39,13 +41,15 @@ export async function evaluateJson<T, A = undefined>(page: Page, expression: str
           await parts.evaluate((items: string[], part: string) => { items.push(part); }, json.slice(offset, end));
           offset = end;
         }
-        input = await parts.evaluateHandle((items: string[]) => JSON.parse(items.join('')));
+        input = await parts.evaluateHandle((items: string[]) => ({ value: JSON.parse(items.join('')) }));
         arg = input;
       }
     }
-    result = argument === undefined ? await page.evaluateHandle(expression) : await page.evaluateHandle(expression, arg);
-    // A primitive string handle travels by value on some drivers, repeating the entire payload for each slice.
-    serialized = await result.evaluateHandle((value: unknown) => ({ text: JSON.stringify(value) }));
+    // Keep both arguments and results in objects. Chromium returns primitive string
+    // handles by value even when the caller explicitly requests a remote handle.
+    if (typeof expression === 'function') callable = await page.evaluateHandle('(' + expression.toString() + ')');
+    serialized = await (callable ?? expression).evaluateHandle(async (fn: Function, box: { value: A }) =>
+      ({ text: JSON.stringify(await fn(box.value)) }), arg);
     const length: number = await serialized.evaluate((value: { text?: string }) => value.text?.length ?? -1);
     if (length < 0) return undefined as T;
     if (length > maxBytes) task.capture.exceed('Snapshot result exceeds the byte limit');
@@ -67,6 +71,6 @@ export async function evaluateJson<T, A = undefined>(page: Page, expression: str
     task.checkpoint();
     return JSON.parse(chunks.join(''));
   } finally {
-    await Promise.allSettled([serialized, result, input, parts].filter(Boolean).map(handle => handle.dispose()));
+    await Promise.allSettled([serialized, callable, input, parts].filter(Boolean).map(handle => handle.dispose()));
   }
 }

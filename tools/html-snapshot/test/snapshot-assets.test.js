@@ -1,0 +1,39 @@
+'use strict';
+const { launchBrowser, newPage } = require('../dist/lib/browser-engine');
+const { ConversionTask } = require('../dist/lib/conversion-task');
+
+test('frozen assets preserve versions, MIME and conversion isolation', async () => {
+  const first = new ConversionTask();
+  const other = new ConversionTask();
+  try {
+    const bytes = Buffer.from('red');
+    const red = first.assets.put(bytes, 'image/png');
+    bytes.write('new');
+    const changed = first.assets.put(bytes, 'image/png');
+    expect(changed).not.toBe(red);
+    expect(first.assets.get(red).buffer.toString()).toBe('red');
+    expect(first.assets.put(Buffer.from('red'), 'image/png')).toBe(red);
+    expect(first.assets.put(Buffer.from('red'), 'image/webp')).not.toBe(red);
+    expect(other.assets.get(red)).toBeUndefined();
+    expect(await first.assets.exportHtml(red + ' ' + changed)).toBe('data:image/png;base64,cmVk data:image/png;base64,bmV3');
+  } finally { await first.finish(); await other.finish(); }
+});
+
+test.each(['puppeteer', 'playwright'])('%s freezes repeated data before serializing HTML', async engine => {
+  const browser = await launchBrowser({ engine });
+  const task = new ConversionTask();
+  try {
+    const page = await newPage(browser);
+    const captured = await task.assets.capture(page, (n, table) => {
+      const uri = 'data:image/png;base64,' + 'QUJD'.repeat(16000);
+      const tags = Array.from({ length: n }, () => '<img src="' + table.reference(uri) + '">');
+      return { html: tags.join(''), transferredAssets: table.values.length };
+    }, 96, task);
+    expect(captured.transferredAssets).toBe(1);
+    expect(captured.html.length).toBeLessThan(16000);
+    expect(task.assets.referenced(captured.html).size).toBe(1);
+    const standalone = await task.assets.exportHtml(captured.html);
+    expect(standalone.match(/data:image\/png;base64,/g)).toHaveLength(96);
+    expect(standalone).not.toContain(task.assets.origin);
+  } finally { await task.finish(); await browser.browser.close(); }
+}, 30000);

@@ -2,6 +2,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { trackCliResource } from './cli-lifecycle';
 import { CaptureBudget } from './capture-budget';
+import { SnapshotAssets } from './snapshot-assets';
 
 export interface ConversionLimits {
   totalMs?: number;
@@ -41,6 +42,7 @@ export interface OwnedResource<T> {
 export class ConversionTask {
   private readonly controller = new AbortController();
   readonly capture = new CaptureBudget(this.controller.signal, error => this.abort(error));
+  readonly assets = new SnapshotAssets(this.capture);
   private readonly started = performance.now();
   private readonly deadline: number;
   private readonly settleDeadline: number;

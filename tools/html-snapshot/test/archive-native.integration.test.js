@@ -44,6 +44,7 @@ nativeTest.each(['puppeteer', 'playwright'])('%s imports nested pages, modules, 
   await run(args);
   const manifestFile = path.join(output, 'import-manifest.json');
   let manifest = JSON.parse(fs.readFileSync(manifestFile));
+  expect(manifest.outputs.flatMap(item => item.warnings || [])).toEqual([]);
   expect(manifest.status).toBe('complete'); expect(manifest.outputs).toHaveLength(2);
   for (const item of manifest.outputs) {
     const xml = fs.readFileSync(path.join(output, item.pagx), 'utf8');

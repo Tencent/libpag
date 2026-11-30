@@ -7,7 +7,6 @@ import { captureCurrentPage, type CaptureOptions, type CurrentStateResult } from
 import { launchBrowser, type EngineWrapper, type Page, type CookieParam } from './browser-engine';
 import { StateResources } from './state-resources';
 import { saveDownloadedFonts } from './font-download';
-import { saveDownloadedImages } from './image-download';
 
 export interface Target {
   css?: string;
@@ -450,24 +449,13 @@ async function captureScenario(
             const result: Checkpoint = { ...await captureCurrentPage(page, {
               task, mirror, engine, extent: step.extent, timeoutMs: remaining(),
               inlineIconFonts: options.inlineIconFonts,
+              imageDir: options.downloadImages ? options.imageDir : undefined,
               resources,
             }), name: step.name! };
             if (options.downloadFonts) {
               const fonts = new Map(Array.from(resources).filter(([, value]) => value.type === 'font')
                 .map(([url, value]) => [url, value.buffer]));
               result.fonts = await saveDownloadedFonts(fonts, options.fontDir!, warning => result.warnings.push(warning));
-            }
-            if (options.downloadImages) {
-              const urls = Array.from(new Set(result.html.match(/data:image\/[^;,"'\s]+;base64,[a-zA-Z0-9+/=]+/g) || []));
-              const images = new Map(urls.map((url, index) => [`https://capture.invalid/image${index}`, {
-                buffer: Buffer.from(url.slice(url.indexOf(',') + 1), 'base64'), contentType: url.slice(5, url.indexOf(';')),
-              }]));
-              const saved = await saveDownloadedImages(images, options.imageDir!, warning => result.warnings.push(warning));
-              for (const image of saved) {
-                const index = Number(new URL(image.url).pathname.slice('/image'.length));
-                const escaped = image.path.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
-                result.html = result.html.split(urls[index]).join(escaped);
-              }
             }
             result.warnings = Array.from(new Set([...resourceCapture.warnings, ...readinessWarnings, ...result.warnings]));
             remaining();

@@ -8,7 +8,6 @@
 // Returns: { html, width, height }
 
 import {
-  TAKE_SNAPSHOT_EXPR,
   MEASURE_CANVAS_EXPR,
   SNAPSHOT_INIT_SCRIPT,
   inlineExternalImages,
@@ -573,12 +572,23 @@ async function captureSnapshot(
             images.push(item);
           }
         }
+        await evaluateJson(page, inlineExternalImages, srcByUrl, task);
       } else {
+        const indexes = new Map<string, number>();
+        const values: string[] = [];
+        const entries: [string, number][] = [];
         for (const [url, entry] of imageBytesByUrl) {
-          srcByUrl[url] = entryToDataUri(entry);
+          const ref = task.assets.put(entry.buffer, entry.contentType);
+          let index = indexes.get(ref);
+          if (index === undefined) {
+            index = values.length;
+            indexes.set(ref, index);
+            values.push(entryToDataUri(entry));
+          }
+          entries.push([url, index]);
         }
+        await evaluateJson(page, inlineExternalImages, [entries, values], task);
       }
-      await evaluateJson(page, inlineExternalImages, srcByUrl, task);
       await syncResources();
     };
     await inlineCapturedImages();
@@ -746,7 +756,7 @@ async function captureSnapshot(
     // measured against the resized viewport. When the guard reverts the resize,
     // we fall back to the no-arg snapshot, which re-measures the canvas at the
     // settle viewport — exactly what the baseline clips to in that case.
-    let snapshotExpr = TAKE_SNAPSHOT_EXPR;
+    let canvasOptions: { canvasWidth?: number; canvasHeight?: number } = {};
     try {
       const canvas = await page.evaluate(MEASURE_CANVAS_EXPR) as {
         width: number; height: number;
@@ -771,9 +781,7 @@ async function captureSnapshot(
           }
         }
         if (!reverted) {
-          snapshotExpr =
-            `(() => window.__pagxSnapshot.takeSnapshot(` +
-            `{canvasWidth:${canvas.width},canvasHeight:${canvas.height}}))()`;
+          canvasOptions = { canvasWidth: canvas.width, canvasHeight: canvas.height };
         }
       }
     } catch (err) {
@@ -820,10 +828,15 @@ async function captureSnapshot(
     // `takeSnapshot` lives on `window.__pagxSnapshot` thanks to
     // `SNAPSHOT_INIT_SCRIPT` registered above; the evaluate call only
     // ships the ~70-byte entry expression now.
-    const snapshot = await evaluateJson(page, snapshotExpr, undefined, task) as {
+    type PageSnapshot = {
       html: string; width: number; height: number; warnings?: string[];
       sourceTree?: import('./paint-plan').SceneSource[];
     };
+    const snapshot = await task.assets.capture(page, (canvas, table) => {
+      const api = (window as unknown as { __pagxSnapshot: { takeSnapshot(options: object): PageSnapshot } }).__pagxSnapshot;
+      return api.takeSnapshot({ ...canvas, reference: table.reference });
+    }, canvasOptions, task);
+    snapshot.html = await task.assets.exportHtml(snapshot.html);
     for (const warning of snapshot.warnings || []) {
       if (log) log(warning);
     }
