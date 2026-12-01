@@ -36,6 +36,7 @@
 #include "pagx/nodes/Rectangle.h"
 #include "pagx/nodes/SolidColor.h"
 #include "pagx/runtime/Drawable.h"
+#include "pagx/runtime/EasingMath.h"
 #include "pagx/runtime/KeyframeEvaluator.h"
 #include "pagx/runtime/KeyframeEvaluatorImpl.h"
 #include "pagx/runtime/MixUtils.h"
@@ -827,6 +828,92 @@ PAGX_TEST(PAGXRuntimeTest, EvaluateKeyframeSegmentBasic) {
 }
 
 /**
+ * Test case: Bezier evaluation uses control points as authored, including x outside [0,1], and
+ * preserves y overshoot.
+ */
+PAGX_TEST(PAGXRuntimeTest, BezierEasingPreservesAuthoredControlPoints) {
+  auto authored = pagx::SolveCubicBezierEasing(1.2, 0.0, -0.2, 1.0, 0.2);
+  auto clampedReference = pagx::SolveCubicBezierEasing(1.0, 0.0, 0.0, 1.0, 0.2);
+  EXPECT_TRUE(std::isfinite(authored));
+  EXPECT_GT(std::fabs(authored - clampedReference), 1.0e-4);
+
+  auto overshoot = pagx::SolveCubicBezierEasing(0.45, 1.45, 0.8, 1.0, 0.6);
+  EXPECT_GT(overshoot, 1.0);
+}
+
+/**
+ * Test case: the public physical spring entry keeps the response past the keyframe interval and
+ * matches the zero-velocity step response.
+ */
+PAGX_TEST(PAGXRuntimeTest, EasingMathPhysicalSpringKeepsTail) {
+  pagx::SpringParameters spring = {100.0, 5.0, 1.0};
+  auto at1000 = pagx::EvaluatePhysicalSpring(spring, 1.0);
+  auto at1500 = pagx::EvaluatePhysicalSpring(spring, 1.5);
+  auto at1999 = pagx::EvaluatePhysicalSpring(spring, 1.999);
+  ASSERT_TRUE(at1000.has_value());
+  ASSERT_TRUE(at1500.has_value());
+  ASSERT_TRUE(at1999.has_value());
+  EXPECT_NEAR(*at1000, 1.08478, 1.0e-4);
+  EXPECT_NEAR(*at1500, 1.00324, 1.0e-4);
+  EXPECT_NEAR(*at1999, 0.99325, 1.0e-4);
+}
+
+/**
+ * Test case: the public physical spring entry rejects parameters outside its domain.
+ */
+PAGX_TEST(PAGXRuntimeTest, EasingMathRejectsInvalidSpringParameters) {
+  EXPECT_FALSE(pagx::EvaluatePhysicalSpring({0.0, 5.0, 1.0}, 1.0).has_value());
+  EXPECT_FALSE(pagx::EvaluatePhysicalSpring({100.0, -1.0, 1.0}, 1.0).has_value());
+  EXPECT_FALSE(pagx::EvaluatePhysicalSpring({100.0, 5.0, 0.0}, 1.0).has_value());
+  EXPECT_FALSE(
+      pagx::EvaluatePhysicalSpring({100.0, 5.0, 1.0}, std::numeric_limits<double>::quiet_NaN())
+          .has_value());
+}
+
+/**
+ * Test case: the public Time spring entry uses the 0.1% settled response, keeps the endpoint
+ * exact, and preserves overdamped parameters.
+ */
+PAGX_TEST(PAGXRuntimeTest, EasingMathTimeSpringUsesNormalizedSettle) {
+  pagx::SpringParameters spring = {100.0, 5.0, 1.0};
+  auto atStart = pagx::EvaluateTimeSpring(spring, 0.0);
+  auto atHalf = pagx::EvaluateTimeSpring(spring, 0.5);
+  auto nearEnd = pagx::EvaluateTimeSpring(spring, 0.999);
+  auto atEnd = pagx::EvaluateTimeSpring(spring, 1.0);
+  ASSERT_TRUE(atStart.has_value());
+  ASSERT_TRUE(atHalf.has_value());
+  ASSERT_TRUE(nearEnd.has_value());
+  ASSERT_TRUE(atEnd.has_value());
+  EXPECT_DOUBLE_EQ(*atStart, 0.0);
+  EXPECT_NEAR(*atHalf, 0.97385, 1.0e-4);
+  EXPECT_NEAR(*nearEnd, 0.999895, 1.0e-4);
+  EXPECT_DOUBLE_EQ(*atEnd, 1.0);
+
+  pagx::SpringParameters slow = {80.0, 20.0, 1.0};
+  auto slowHalf = pagx::EvaluateTimeSpring(slow, 0.5);
+  ASSERT_TRUE(slowHalf.has_value());
+  EXPECT_NEAR(*slowHalf, 0.959814, 1.0e-4);
+}
+
+/**
+ * Test case: the public settle duration uses the same 0.1% tolerance as the Time entry and
+ * requires positive damping.
+ */
+PAGX_TEST(PAGXRuntimeTest, EasingMathSpringSettleDuration) {
+  auto fast = pagx::SpringSettleDurationSeconds({100.0, 5.0, 1.0});
+  auto slow = pagx::SpringSettleDurationSeconds({80.0, 20.0, 1.0});
+  auto tiny = pagx::SpringSettleDurationSeconds({10000.0, 150.0, 1.0});
+  ASSERT_TRUE(fast.has_value());
+  ASSERT_TRUE(slow.has_value());
+  ASSERT_TRUE(tiny.has_value());
+  EXPECT_NEAR(*fast, 2.77601, 1.0e-4);
+  EXPECT_NEAR(*slow, 1.33668, 1.0e-4);
+  EXPECT_NEAR(*tiny, 0.0976146, 1.0e-6);
+  EXPECT_FALSE(pagx::SpringSettleDurationSeconds({100.0, 0.0, 1.0}).has_value());
+  EXPECT_FALSE(pagx::EvaluateTimeSpring({100.0, 0.0, 1.0}, 0.5).has_value());
+}
+
+/**
  * Test case: Spring easing pins both endpoints for underdamped, critically damped and overdamped
  * bounces, and stays finite across the segment.
  */
@@ -924,6 +1011,31 @@ PAGX_TEST(PAGXRuntimeTest, SpringEasingNearCriticalDamping) {
     double critical = progress(0.0f, sample);
     EXPECT_NEAR(progress(1.0e-5f, sample), critical, 5.0e-3);
     EXPECT_NEAR(progress(-1.0e-5f, sample), critical, 5.0e-3);
+  }
+}
+
+/**
+ * Test case: damping ratios inside the near-critical band use the critical response, so float
+ * inputs on either side evaluate identically instead of amplifying 1 / sqrt(1 - zeta^2).
+ */
+PAGX_TEST(PAGXRuntimeTest, SpringEasingNearCriticalBandIsContinuous) {
+  pagx::SpringEasing critical = {};
+  pagx::SpringEasing belowCritical = {};
+  belowCritical.bounce = 5.0e-5f;
+  pagx::SpringEasing aboveCritical = {};
+  aboveCritical.bounce = -5.0e-5f;
+  const double samples[] = {0.1, 0.3, 0.5, 0.7, 0.9};
+  for (double sample : samples) {
+    auto criticalValue = pagx::EvaluateKeyframeInterpolationProgress(
+        pagx::KeyframeInterpolationType::Spring, pagx::Point{}, pagx::Point{}, critical, sample);
+    auto belowValue = pagx::EvaluateKeyframeInterpolationProgress(
+        pagx::KeyframeInterpolationType::Spring, pagx::Point{}, pagx::Point{}, belowCritical,
+        sample);
+    auto aboveValue = pagx::EvaluateKeyframeInterpolationProgress(
+        pagx::KeyframeInterpolationType::Spring, pagx::Point{}, pagx::Point{}, aboveCritical,
+        sample);
+    EXPECT_DOUBLE_EQ(belowValue, criticalValue);
+    EXPECT_DOUBLE_EQ(aboveValue, criticalValue);
   }
 }
 
@@ -1073,6 +1185,32 @@ PAGX_TEST(PAGXRuntimeTest, PhysicalSpringSequenceUsesFrameRate) {
 }
 
 /**
+ * Test case: a physical spring in the last segment keeps oscillating past the last keyframe and
+ * snaps to the target at the settle duration.
+ */
+PAGX_TEST(PAGXRuntimeTest, PhysicalSpringSequenceKeepsLastSegmentTail) {
+  auto spring = MakePhysicalSpring(100.0f, 5.0f, 1.0f);
+  pagx::Keyframe<float> left = {};
+  left.time = 0;
+  left.value = 50.0f;
+  left.interpolation = pagx::KeyframeInterpolationType::Spring;
+  left.spring = spring;
+
+  pagx::Keyframe<float> right = {};
+  right.time = 60;
+  right.value = 150.0f;
+
+  auto atLast = pagx::EvaluateKeyframeSequence<float>({left, right}, 60.0, false, 60.0f);
+  auto at1500 = pagx::EvaluateKeyframeSequence<float>({left, right}, 90.0, false, 60.0f);
+  auto at1999 = pagx::EvaluateKeyframeSequence<float>({left, right}, 119.94, false, 60.0f);
+  auto afterSettle = pagx::EvaluateKeyframeSequence<float>({left, right}, 167.0, false, 60.0f);
+  EXPECT_NEAR(atLast, 158.4776, 1.0e-3);
+  EXPECT_NEAR(at1500, 150.3241, 1.0e-3);
+  EXPECT_NEAR(at1999, 149.3246, 1.0e-3);
+  EXPECT_NEAR(afterSettle, 150.0, 1.0e-3);
+}
+
+/**
  * Test case: invalid physical parameters fall back to linear progress instead of producing a
  * non-finite easing value.
  */
@@ -1098,11 +1236,11 @@ PAGX_TEST(PAGXRuntimeTest, PhysicalSpringInvalidDurationFallsBackToLinear) {
  */
 PAGX_TEST(PAGXRuntimeTest, SpringSettleDuration) {
   EXPECT_NEAR(pagx::EvaluateSpringSettleDurationSeconds(MakePhysicalSpring(100.0f, 20.0f, 1.0f)),
-              0.6638, 1.0e-4);
+              0.9233, 1.0e-4);
   EXPECT_NEAR(pagx::EvaluateSpringSettleDurationSeconds(MakePhysicalSpring(100.0f, 10.0f, 1.0f)),
-              1.3276, 1.0e-4);
+              1.4103, 1.0e-4);
   EXPECT_NEAR(pagx::EvaluateSpringSettleDurationSeconds(MakePhysicalSpring(100.0f, 40.0f, 1.0f)),
-              2.4777, 1.0e-4);
+              2.6058, 1.0e-4);
   EXPECT_TRUE(std::isinf(
       pagx::EvaluateSpringSettleDurationSeconds(MakePhysicalSpring(100.0f, 0.0f, 1.0f))));
   EXPECT_DOUBLE_EQ(pagx::EvaluateSpringSettleDurationSeconds(MakePhysicalSpring(0.0f, 20.0f, 1.0f)),
@@ -1200,14 +1338,14 @@ PAGX_TEST(PAGXRuntimeTest, SpringEasingPAGXEndToEnd) {
   };
 
   EXPECT_NEAR(valueAt(normalizedX, pagx::Frame{0}), 20.0f, 1.0e-4);
-  EXPECT_NEAR(valueAt(normalizedX, pagx::Frame{15}), 204.710f, 0.01f);
-  EXPECT_NEAR(valueAt(normalizedX, pagx::Frame{30}), 176.715f, 0.01f);
-  EXPECT_NEAR(valueAt(normalizedX, pagx::Frame{45}), 180.304f, 0.01f);
+  EXPECT_NEAR(valueAt(normalizedX, pagx::Frame{15}), 205.946f, 0.01f);
+  EXPECT_NEAR(valueAt(normalizedX, pagx::Frame{30}), 175.841f, 0.01f);
+  EXPECT_NEAR(valueAt(normalizedX, pagx::Frame{45}), 180.658f, 0.01f);
   EXPECT_NEAR(valueAt(normalizedX, pagx::Frame{60}), 180.0f, 1.0e-4);
 
-  EXPECT_NEAR(valueAt(overdampedX, pagx::Frame{15}), 141.191f, 0.01f);
-  EXPECT_NEAR(valueAt(overdampedX, pagx::Frame{30}), 172.831f, 0.01f);
-  EXPECT_NEAR(valueAt(overdampedX, pagx::Frame{45}), 178.854f, 0.01f);
+  EXPECT_NEAR(valueAt(overdampedX, pagx::Frame{15}), 145.724f, 0.01f);
+  EXPECT_NEAR(valueAt(overdampedX, pagx::Frame{30}), 174.270f, 0.01f);
+  EXPECT_NEAR(valueAt(overdampedX, pagx::Frame{45}), 179.043f, 0.01f);
   EXPECT_NEAR(valueAt(overdampedX, pagx::Frame{60}), 180.0f, 1.0e-4);
 
   EXPECT_NEAR(valueAt(physicalX, pagx::Frame{15}), 169.128f, 0.01f);
