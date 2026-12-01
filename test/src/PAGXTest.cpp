@@ -2705,6 +2705,64 @@ PAGX_TEST(PAGXTest, TextAlignLastPerParagraphLine) {
   EXPECT_LT(MaxGlyphRightOnLine(*autoRuns, (*autoLines)[1].baselineY), 190.0f);
 }
 
+static pagx::TextLayoutResult LayoutTypesetText(pagx::Text* text, pagx::FontConfig* fontConfig,
+                                                pagx::Typesetting typesetting, float boxWidth,
+                                                float boxHeight) {
+  pagx::LayoutContext layoutContext(fontConfig);
+  pagx::TextLayoutParams params = {};
+  params.boxWidth = boxWidth;
+  params.boxHeight = boxHeight;
+  params.typesetting = typesetting;
+  return pagx::TextLayout::Layout(pagx::TextLayout::MakeElements({text}), params, &layoutContext,
+                                  false);
+}
+
+PAGX_TEST(PAGXTest, LegacyTypesettingCentersByLineSlots) {
+  // Legacy box typesetting centers the block by line slots: a single line in a box that holds
+  // nine 24px slots starts around the middle instead of at the first line box.
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* text = doc->makeNode<pagx::Text>();
+  text->text = "Hi";
+  text->fontSize = 20;
+  pagx::FontConfig fontConfig;
+
+  auto standard = LayoutTypesetText(text, &fontConfig, pagx::Typesetting::Standard, 200, 200);
+  auto legacy = LayoutTypesetText(text, &fontConfig, pagx::Typesetting::Legacy, 200, 200);
+  auto* standardLines = standard.getTextLines(text);
+  auto* legacyLines = legacy.getTextLines(text);
+  ASSERT_NE(standardLines, nullptr);
+  ASSERT_NE(legacyLines, nullptr);
+  ASSERT_EQ(legacyLines->size(), 1u);
+  // Nine slots of round(1.2 * 20) = 24px hold one line, so its baseline sits four slots down.
+  EXPECT_NEAR((*legacyLines)[0].baselineY, 4.0f * 24.0f, 0.5f);
+  EXPECT_LT((*standardLines)[0].baselineY, (*legacyLines)[0].baselineY);
+}
+
+PAGX_TEST(PAGXTest, LegacyTypesettingShrinksToFit) {
+  // Legacy box typesetting shrinks the font one pixel at a time until the text fits the box; the
+  // standard mode keeps the authored size and lets the text overflow.
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* text = doc->makeNode<pagx::Text>();
+  text->text = "WWWWWWWWWWWWWWWWWWWW";
+  text->fontSize = 20;
+  pagx::FontConfig fontConfig;
+
+  auto standard = LayoutTypesetText(text, &fontConfig, pagx::Typesetting::Standard, 60, 40);
+  auto legacy = LayoutTypesetText(text, &fontConfig, pagx::Typesetting::Legacy, 60, 40);
+  auto* standardRuns = standard.getGlyphRuns(text);
+  auto* legacyRuns = legacy.getGlyphRuns(text);
+  ASSERT_NE(standardRuns, nullptr);
+  ASSERT_NE(legacyRuns, nullptr);
+  ASSERT_FALSE(standardRuns->empty());
+  ASSERT_FALSE(legacyRuns->empty());
+  EXPECT_FLOAT_EQ(standardRuns->front().font.getSize(), 20.0f);
+  EXPECT_LT(legacyRuns->front().font.getSize(), 20.0f);
+  EXPECT_GE(legacyRuns->front().font.getSize(), 5.0f);
+  // The shrunk text stays inside the box width.
+  auto bounds = legacy.getTextBounds(text);
+  EXPECT_LE(bounds.width, 60.5f);
+}
+
 PAGX_TEST(PAGXTest, LayoutConstraintScaleTextSingleAxis) {
   auto doc = pagx::PAGXDocument::Make(400, 200);
   auto layer = doc->makeNode<pagx::Layer>();
