@@ -233,8 +233,11 @@ std::string ColorCorrection::canonical() const {
   std::string key = {};
   key.reserve(COLOR_CORRECTION_VALUE_COUNT * 8);
   for (auto value : values) {
+    // Negative zero is folded in here as well, not only on parse: a caller that builds the struct
+    // itself must still get the same key for parameter sets that render identically.
+    auto normalized = NormalizeZero(value);
     uint32_t encoded = 0;
-    std::memcpy(&encoded, &value, sizeof(encoded));
+    std::memcpy(&encoded, &normalized, sizeof(encoded));
     for (int shift = 28; shift >= 0; shift -= 4) {
       key.push_back(HEX_DIGITS[(encoded >> shift) & 0xF]);
     }
