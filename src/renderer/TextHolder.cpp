@@ -290,6 +290,10 @@ bool TextHolder::flush(FontConfig* fontConfig) {
       return fail(entry.node, "text-blob-failed");
     }
     glyphs.anchors = entry.anchors;
+    auto current = entry.target->getObject<tgfx::Text>();
+    if (current != nullptr && !current->anchors().empty()) {
+      glyphs.anchors = current->anchors();
+    }
     if (glyphs.textBlob != nullptr && !glyphs.anchors.empty()) {
       size_t glyphCount = 0;
       for (const auto& run : *glyphs.textBlob) {

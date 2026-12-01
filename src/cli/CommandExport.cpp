@@ -314,6 +314,10 @@ static int ResolveExportOptions(ExportOptions* options) {
     return 1;
   }
   auto* videoFormat = FindVideoFormat(options->format);
+  if (!options->fontFiles.empty() && videoFormat == nullptr && options->format != "svg") {
+    std::cerr << "pagx export: error: --font requires SVG output\n";
+    return 1;
+  }
   if (videoFormat == nullptr && !options->firstVideoOnlyOption.empty()) {
     std::cerr << "pagx export: error: " << options->firstVideoOnlyOption
               << " is only supported for video formats (mp4)\n";

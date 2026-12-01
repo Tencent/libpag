@@ -809,7 +809,10 @@ bool CompileColor(const Channel* channel, const SVGTrackClock& clock, SVGTrackBu
     }
   }
   AppendClockOrigin(clock, &frames);
-  track->initialValue = EvaluateKeyframeSequence(typed->keyframes, clock.contentFrame(0));
+  // The compiled initial value is materialized in sRGB; P3 segments keep their authored space for
+  // native color() emission.
+  track->initialValue = ConvertColorSpace(
+      EvaluateKeyframeSequence(typed->keyframes, clock.contentFrame(0)), ColorSpace::SRGB);
   for (size_t i = 0; i + 1 < frames.size(); ++i) {
     const Keyframe<Color>* right = nullptr;
     const auto* left = SegmentAt(typed, frames[i], &right);
@@ -3395,8 +3398,10 @@ double SVGExpressionEvaluator::residualBound(double start, double end,
     }
     const auto& jet = jets[roots[i]];
     smooth = smooth && jet.smooth;
+    // Segment endpoints come from the same evaluator, so a constant evaluation bias cancels against
+    // the chord; only curvature and the measured endpoint mismatch affect the emitted linear error.
     error = std::max(
-        error, Upper(Magnitude(jet.second) * (end - start) * (end - start) / 8 + jet.roundoff +
+        error, Upper(Magnitude(jet.second) * (end - start) * (end - start) / 8 +
                      std::max(std::fabs(a[i] - startValue[i]), std::fabs(b[i] - endValue[i]))));
   }
   if (smooth && std::isfinite(error)) {

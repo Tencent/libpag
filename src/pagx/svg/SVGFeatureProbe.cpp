@@ -437,7 +437,7 @@ class SVGInputValidator {
         scopes[activeScope].visible[layer] = layer->visible;
         valid = checkCount(layerCount, 1, budget->limits.maxGeneratedElements,
                            "maxGeneratedElements", path, node);
-        if (valid &&
+        if (valid && layer->composition == nullptr &&
             (!layer->importDirective.source.empty() || !layer->importDirective.content.empty())) {
           budget->reject("unresolved layer import", path, node);
           valid = false;

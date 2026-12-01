@@ -1334,6 +1334,9 @@ class LayerBuilderContext {
       auto it = _tgfxLayersByPagxLayer.find(maskPagx);
       if (it != _tgfxLayersByPagxLayer.end() && !it->second.empty()) {
         auto maskLayer = it->second.front();
+        // tgfx requires mask layer to be visible for hasValidMask() check.
+        // The mask layer won't be drawn because maskOwner is set.
+        maskLayer->setVisible(true);
         layer->setMask(maskLayer);
         layer->setMaskType(maskType);
       }

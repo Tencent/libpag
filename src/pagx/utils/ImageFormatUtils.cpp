@@ -354,7 +354,13 @@ static ResourceResult MakeReadyImageResource(std::shared_ptr<tgfx::Data> data,
   result.decodedCodec = std::move(codec);
   result.width = result.decodedImage->width();
   result.height = result.decodedImage->height();
+  // Consumers decode the encoded bytes, and an ICC round-trip may not hash equal to the in-memory
+  // bitmap's parametric space, so report the color space those bytes actually carry.
   result.colorSpace = result.decodedImage->colorSpace();
+  auto encodedCodec = tgfx::ImageCodec::MakeFrom(result.encodedData);
+  if (encodedCodec != nullptr && encodedCodec->colorSpace() != nullptr) {
+    result.colorSpace = encodedCodec->colorSpace();
+  }
   result.sourceIdentity = ImageSourceIdentity(result.encodedData);
   return result;
 }
@@ -508,6 +514,20 @@ static ResourceResult SnapshotImageResourceUncached(const std::shared_ptr<tgfx::
                                                     const ImageResourceLimits& limits,
                                                     tgfx::Context* context);
 
+// Authored bytes can be replaced on the Image node at any time, so the resolved resource keeps an
+// independent copy instead of aliasing the live node buffer.
+static ResourceResult DecodeAuthoredImageData(const std::shared_ptr<Data>& source,
+                                              const ImageResourceLimits& limits) {
+  if (source == nullptr || source->size() == 0) {
+    return DecodeOwnedImage(ToTGFXData(source), limits);
+  }
+  auto copy = Data::MakeWithCopy(source->data(), source->size());
+  if (copy == nullptr) {
+    return ResourceError(ResourceState::Failed, "Image encoded byte allocation failed.");
+  }
+  return DecodeOwnedImage(ToTGFXData(copy), limits);
+}
+
 static ResourceResult ResolveImageResourceUncached(const Image* image, ImageConsumer consumer,
                                                    const ImageResourceLimits& limits,
                                                    tgfx::Context* context) {
@@ -528,7 +548,7 @@ static ResourceResult ResolveImageResourceUncached(const Image* image, ImageCons
     if (image->data->size() > limits.maxEncodedBytes) {
       return ResourceError(ResourceState::Failed, "Image encoded byte budget exceeded.");
     }
-    return DecodeOwnedImage(ToTGFXData(image->data), limits);
+    return DecodeAuthoredImageData(image->data, limits);
   }
   if (image->filePath.empty()) {
     return ResourceError(ResourceState::Missing, "Image has no supplied source.");

@@ -1119,7 +1119,7 @@ bool HTMLParserContext::applyRasterImageMask(Layer* layer, const HTMLBoxAttribut
   fill->color = pattern;
   maskLayer->contents.push_back(fill);
 
-  maskLayer->visible = true;
+  maskLayer->visible = false;
   maskLayer->includeInLayout = false;
   applyMaskSizeAndPosition(maskLayer, box, intrinsicW, intrinsicH);
   // A stable id keeps the `mask="@id"` reference intact across a PAGX export / re-import round-trip.

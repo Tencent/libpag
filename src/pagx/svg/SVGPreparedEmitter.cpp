@@ -2030,7 +2030,16 @@ bool SVGPreparedEmitter::emitBake(XMLBuilder& out, const tgfx::VectorDrawOp& op,
     return report("prepared-bake-context", "Prepared bake requires a compatible GPU context.",
                   true);
   }
-  auto surface = tgfx::Surface::Make(context, width, height);
+  // A baked image pattern must keep its source color space, otherwise the emitted PNG loses P3.
+  std::shared_ptr<tgfx::ColorSpace> bakeColorSpace = nullptr;
+  if (paintIndex < op.paintSnapshots.size()) {
+    const auto& colorSource = op.paintSnapshots[paintIndex].colorSource;
+    if (colorSource.image != nullptr) {
+      bakeColorSpace = colorSource.image->colorSpace();
+    }
+  }
+  auto surface =
+      tgfx::Surface::Make(context, width, height, false, 1, false, 0, std::move(bakeColorSpace));
   if (!surface) {
     gpu->unlock();
     return report("prepared-bake-surface", "Prepared bake surface allocation failed.", true);

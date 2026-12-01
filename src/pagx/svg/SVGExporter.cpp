@@ -148,7 +148,7 @@ static void AppendStyleEntry(std::string& style, const char* name, const std::st
 }
 
 // Joins floats formatted via FloatToString with a single-character separator. Used
-// for matrix(a,b,c,d,e,f), feColorMatrix values, and shadow color rows where the
+// for matrix(a b c d e f), feColorMatrix values, and shadow color rows where the
 // repeated `result += FloatToString(...); result += sep;` pattern obscured intent.
 static std::string JoinFloats(const float* values, size_t count, char separator) {
   std::string result;
@@ -390,12 +390,12 @@ static std::string MatrixToSVGTransform(const Matrix& matrix) {
   if (matrix.isIdentity()) {
     return {};
   }
-  // SVG matrix(a, b, c, d, e, f) matches the 2D affine matrix:
+  // SVG matrix(a b c d e f) matches the 2D affine matrix:
   // [a c e]   [scaleX skewX  transX]
   // [b d f] = [skewY  scaleY transY]
   // [0 0 1]   [0      0      1     ]
   float values[6] = {matrix.a, matrix.b, matrix.c, matrix.d, matrix.tx, matrix.ty};
-  return "matrix(" + JoinFloats(values, 6, ',') + ")";
+  return "matrix(" + JoinFloats(values, 6, ' ') + ")";
 }
 
 // Returns true when the painter's color source is a gradient (of any kind).
@@ -3667,6 +3667,11 @@ bool SVGWriter::hasValidMask(const Layer* layer) const {
   const auto* snapshot = scopedSnapshot(layer);
   if (snapshot == nullptr || snapshot->runtimeLayer == nullptr ||
       _context->initialFrame->root == nullptr) {
+    return false;
+  }
+  // A hidden authored mask is ignored by the renderer even though the runtime build makes the
+  // mask layer visible for tgfx's hasValidMask check.
+  if (layer->mask != nullptr && !layer->mask->visible) {
     return false;
   }
   auto mask = snapshot->runtimeLayer->mask();

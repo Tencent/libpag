@@ -22,6 +22,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -98,8 +99,8 @@ static size_t CountOccurrences(const std::string& text, const std::string& needl
 
 struct DecodedCharStringBounds {
   bool valid = false;
-  float minX = 0;
-  float maxX = 0;
+  float minX = std::numeric_limits<float>::max();
+  float maxX = std::numeric_limits<float>::lowest();
   // Number of rmoveto operators, i.e. how many contours the program starts. The encoder may emit
   // several rmoveto for one source contour when a single movement is split, so this equals the
   // contour count only for outlines whose deltas fit the operand range.

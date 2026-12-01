@@ -152,6 +152,15 @@ void TextBox::applyTextLayout(const std::vector<Element*>& textElements,
   std::vector<Text*> childText = {};
   std::vector<tgfx::Matrix> matrices = {};
   TextLayout::CollectScopeTextElements(textElements, childText, matrices);
+  // Sibling texts with explicit origins are independent visual lines; reflowing them into the box
+  // would collapse their authored positions onto one line.
+  if (childText.size() > 1) {
+    for (const auto* text : childText) {
+      if (text->position.x != 0 || text->position.y != 0) {
+        return;
+      }
+    }
+  }
   auto result = TextLayout::Layout(TextLayout::MakeElements(childText), params, context);
   for (size_t i = 0; i < childText.size(); i++) {
     auto* text = childText[i];

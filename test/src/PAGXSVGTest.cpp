@@ -4611,8 +4611,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_MaskOuterTransformIsolation) {
   auto outerTag = svg.substr(tagStart, tagEnd - tagStart);
   EXPECT_EQ(outerTag.find("transform="), std::string::npos);
   // And the inner wrapper must exist with the layer's matrix. SVG serializes affine transforms
-  // as `matrix(a,b,c,d,tx,ty)`; a pure translation by (50,50) becomes `matrix(1,0,0,1,50,50)`.
-  EXPECT_NE(svg.find("matrix(1,0,0,1,50,50)"), std::string::npos);
+  // as `matrix(a b c d tx ty)`; a pure translation by (50,50) becomes `matrix(1 0 0 1 50 50)`.
+  EXPECT_NE(svg.find("matrix(1 0 0 1 50 50)"), std::string::npos);
 }
 
 /**
@@ -4898,11 +4898,11 @@ PAGX_TEST(PAGXSVGTest, SVGExport_CrossParentMaskUsesRelativeMatrix) {
   auto svg = pagx::SVGExporter::ToSVG(*doc, {}, &warnings);
 
   // The mask body is placed in the owner's parent space: translate(10) relative to translate(100)
-  // is matrix(1,0,0,1,-90,0). The old implementation applied only the mask layer's own matrix and
+  // is matrix(1 0 0 1 -90 0). The old implementation applied only the mask layer's own matrix and
   // reported a warning instead.
   EXPECT_NE(svg.find("id=\"crossParentMask_a\""), std::string::npos);
   EXPECT_NE(svg.find("mask=\"url(#crossParentMask_a)\""), std::string::npos);
-  EXPECT_NE(svg.find("matrix(1,0,0,1,-90,0)"), std::string::npos);
+  EXPECT_NE(svg.find("matrix(1 0 0 1 -90 0)"), std::string::npos);
   for (const auto& warning : warnings) {
     EXPECT_EQ(warning.find("across parent boundaries"), std::string::npos) << warning;
   }
@@ -5984,7 +5984,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimNativeTextBoxPosition) {
   // wrapper's net motion is 0,0 to 80,0.
   EXPECT_NE(svg.find("values=\"40 20;120 20\""), std::string::npos) << svg;
   EXPECT_NE(svg.find("values=\"-40 -20;-40 -20\""), std::string::npos) << svg;
-  EXPECT_NE(svg.find("<text transform=\"matrix(1,0,0,1,40,20)\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("<text transform=\"matrix(1 0 0 1 40 20)\""), std::string::npos) << svg;
 }
 
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimTextPositionEmitsTranslate) {
@@ -9831,7 +9831,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_SingularGroupKeepsEmptyGeometry) {
   auto svg = pagx::SVGExporter::ToSVG(*doc);
   EXPECT_NE(svg.find("<svg"), std::string::npos);
   bool keepsSingularTransform =
-      svg.find("matrix(0,0,0,0") != std::string::npos || svg.find("scale(0") != std::string::npos;
+      svg.find("matrix(0 0 0 0") != std::string::npos || svg.find("scale(0") != std::string::npos;
   EXPECT_TRUE(keepsSingularTransform) << svg;
 }
 
@@ -10145,7 +10145,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_SingularGroupKeepsFillAndStroke) {
   doc->layers.push_back(layer);
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
-  EXPECT_NE(svg.find("matrix(0,0,0,0"), std::string::npos);
+  EXPECT_NE(svg.find("matrix(0 0 0 0"), std::string::npos);
   EXPECT_NE(svg.find("fill=\"#FF0000\""), std::string::npos);
   EXPECT_NE(svg.find("stroke=\"#0000FF\""), std::string::npos);
 }
@@ -10296,7 +10296,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextBoxRunKeepsGroupTransform) {
   doc->layers.push_back(layer);
 
   auto svg = pagx::SVGExporter::ToSVG(*doc, NativeTextOptions());
-  EXPECT_NE(svg.find("matrix(1,0,0,1,50,0)"), std::string::npos);
+  EXPECT_NE(svg.find("matrix(1 0 0 1 50 0)"), std::string::npos);
 }
 
 // ST15: a host-supplied runtime image with a data URI is preferred over the template resource.

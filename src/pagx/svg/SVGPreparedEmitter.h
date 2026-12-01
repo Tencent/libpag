@@ -467,6 +467,9 @@ class SVGPreparedEmitter {
   bool contourMode = false;
   const SVGPreparedCompiledRecord* compiledRecord = nullptr;
   std::unordered_map<std::string, std::string> compiledOutputIds = {};
+  // The clip/mask representation of a non-centered stroke needs a doubled vector width so the
+  // surviving half keeps the authored width.
+  double alignmentStrokeScale = 1;
   float resolutionScale = 1;
 };
 

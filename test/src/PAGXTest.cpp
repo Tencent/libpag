@@ -7325,7 +7325,8 @@ PAGX_TEST(PAGXTest, AnimationChannelProgrammaticNumericValidation) {
   EXPECT_FALSE(pagx::ValidateAnimationChannel(layer, number, &reason));
   EXPECT_NE(reason.find("nondecreasing"), std::string::npos);
   matrix3D->keyframes.back().value.values[0] = 0;
-  EXPECT_FALSE(pagx::ValidateAnimationChannel(layer, matrix3D, &reason));
+  // A finite singular matrix is a valid 3D pose; only non-finite components are rejected here.
+  EXPECT_TRUE(pagx::ValidateAnimationChannel(layer, matrix3D, &reason));
   matrix3D->keyframes.back().value = {};
   EXPECT_TRUE(pagx::ValidateAnimationChannel(layer, matrix3D, nullptr));
   matrix->keyframes.back().value.a = 0;
