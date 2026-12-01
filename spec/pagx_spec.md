@@ -1508,6 +1508,8 @@ Controls how `position.y` is interpreted for vertical positioning.
 | `lineBox` | `position.y` is the linebox top (based on font metrics line height) (default) |
 | `alphabetic` | `position.y` is the alphabetic baseline. Text is rendered directly at the baseline position |
 
+In vertical writing mode the baseline runs along the column instead: with `alphabetic`, `position.x` is the first column's center line.
+
 **Runtime Layout Rendering Flow**:
 1. Find system font based on `fontFamily` and `fontStyle`; if unavailable, select fallback font according to runtime-configured fallback list
 2. Shape using `text` attribute (or CDATA child node); newlines trigger line breaks (default line height from font metrics: ascent + descent + leading, customizable via TextBox)
@@ -2644,6 +2646,7 @@ childTime = (parentClock − startTime) × timeScale
 ```
 
 - **Parent clock**: in the main document, the parent clock is the current time (seconds) of the document's default timeline (which must be an `Animation`); inside another time-locked instance, the parent clock is that instance's child time (nesting applies level by level).
+- **Nested instances**: a composition instance mounted inside a time-locked instance follows that ancestor's child time even when it declares no time-locking attributes of its own. Only the timelines of instances that have no locked ancestor run on the document clock.
 - If the default timeline is not an `Animation` (it is a `StateMachine` or absent), locking has no effect; timelines inside the instance fall back to advancing on their own, and `pagx verify` reports a warning.
 - **Boundary behavior** (aligned with the observable behavior of legacy PAG precompositions):
   - Negative child time: clamped to 0 (an `Animation` shows its 0-time state; a `StateMachine` stays in its initial state)

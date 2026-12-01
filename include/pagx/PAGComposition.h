@@ -56,7 +56,7 @@ class PAGComposition : public PAGLayer {
 
   void advance(int64_t deltaMicroseconds) override;
   void apply(float mix = 1.0f) override;
-  void propagateTimeLock(double parentClockSeconds) override;
+  void propagateTimeLock(double parentClockSeconds, bool insideLockedInstance) override;
 
   /**
    * Returns the ViewModel instance for this composition, or nullptr if the composition has no

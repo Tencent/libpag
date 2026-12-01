@@ -165,10 +165,10 @@ void PAGLayer::advance(int64_t deltaMicroseconds) {
   }
 }
 
-void PAGLayer::propagateTimeLock(double parentClockSeconds) {
+void PAGLayer::propagateTimeLock(double parentClockSeconds, bool insideLockedInstance) {
   for (auto& child : children) {
     DEBUG_ASSERT(child != nullptr);
-    child->propagateTimeLock(parentClockSeconds);
+    child->propagateTimeLock(parentClockSeconds, insideLockedInstance);
   }
 }
 

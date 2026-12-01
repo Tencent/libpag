@@ -2401,7 +2401,9 @@ void ReadLayerBlockContent(
                header.code == TagCode::CornerPinFilter || header.code == TagCode::BulgeFilter ||
                header.code == TagCode::GlowFilter ||
                header.code == TagCode::DisplacementMapFilter ||
-               header.code == TagCode::RadialBlurFilter || header.code == TagCode::MosaicFilter) {
+               header.code == TagCode::RadialBlurFilter || header.code == TagCode::MosaicFilter ||
+               header.code == TagCode::HueSaturationFilter ||
+               header.code == TagCode::BrightnessContrastFilter) {
       auto* filter =
           ReadLayerFilterTag(&tagBytes, header.code, context, pendingDisplacementMapRefsTarget);
       if (filter != nullptr) {

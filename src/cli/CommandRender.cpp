@@ -293,9 +293,10 @@ static bool WriteDataToFile(const std::string& filePath, const std::shared_ptr<t
 // order) is positioned at the requested playback time before drawing, so an animated element's
 // alpha / position / color reflect that time. An Animation timeline seeks directly; a
 // StateMachine has no progress interface, so it advances from its initial state in frame steps
-// up to the requested time (the same semantics the comparison page uses). Static documents (no
-// animations) fall through to a plain draw, which is equivalent to the layer-tree path at the
-// default state.
+// up to the requested time (the same semantics the comparison page uses). The scene clock then
+// advances by the same amount, which is what drives composition-scoped animations and the
+// time-lock pass (spec 8.3.3); positioning the default timeline alone leaves them at frame 0.
+// Static documents (no animations) advance nothing and draw at the default state.
 static tgfx::Bitmap RenderAnimatedFrame(const std::shared_ptr<PAGXDocument>& document,
                                         const RenderOptions& options) {
   auto scene = PAGScene::Make(document);
@@ -305,25 +306,26 @@ static tgfx::Bitmap RenderAnimatedFrame(const std::shared_ptr<PAGXDocument>& doc
   }
 
   auto timeUs = static_cast<int64_t>(llround(static_cast<double>(options.timeSeconds) * 1e6));
+  // The scene starts at time zero, so one advance of timeUs positions every timeline at the
+  // requested time. The default timeline is top-level and the scene's auto-play pass skips it,
+  // so it advances explicitly; the scene then advances and applies everything else.
   auto defaultTimeline = scene->getDefaultTimeline();
-  if (defaultTimeline != nullptr) {
-    auto animation = std::dynamic_pointer_cast<PAGAnimation>(defaultTimeline);
-    if (animation != nullptr) {
-      animation->setCurrentTime(timeUs);
-      animation->apply(1.0f);
-    } else {
-      auto stateMachine = std::dynamic_pointer_cast<PAGStateMachine>(defaultTimeline);
-      if (stateMachine != nullptr) {
-        constexpr int64_t FrameStepUs = 16667;
-        auto advanced = static_cast<int64_t>(0);
-        while (advanced < timeUs) {
-          auto step = std::min(FrameStepUs, timeUs - advanced);
-          stateMachine->advance(step);
-          advanced += step;
-        }
+  auto animation = std::dynamic_pointer_cast<PAGAnimation>(defaultTimeline);
+  if (animation != nullptr) {
+    animation->advanceAndApply(timeUs);
+  } else {
+    auto stateMachine = std::dynamic_pointer_cast<PAGStateMachine>(defaultTimeline);
+    if (stateMachine != nullptr) {
+      constexpr int64_t FrameStepUs = 16667;
+      auto advanced = static_cast<int64_t>(0);
+      while (advanced < timeUs) {
+        auto step = std::min(FrameStepUs, timeUs - advanced);
+        stateMachine->advanceAndApply(step);
+        advanced += step;
       }
     }
   }
+  scene->advanceAndApply(timeUs);
 
   int outputWidth = static_cast<int>(ceilf(document->width * options.scale));
   int outputHeight = static_cast<int>(ceilf(document->height * options.scale));

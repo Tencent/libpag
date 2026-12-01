@@ -174,7 +174,11 @@ std::shared_ptr<tgfx::Image> SequencePlayer::frameAt(double compositionTime) {
     return nullptr;
   }
   // Legacy TimeToFrame rounding: floor(time * frameRate), clamped to the sequence range.
+  // Time reaches this player as an int64 microsecond tick (animation channels round to the same
+  // grid), so snap to it before flooring: a float start time such as -7/24 leaves the composition
+  // time an epsilon below the frame boundary and the floor then drops a frame.
   auto seconds = compositionTime < 0.0 ? 0.0 : compositionTime;
+  seconds = static_cast<double>(llround(seconds * 1e6)) / 1e6;
   auto rawFrame = static_cast<int64_t>(floor(seconds * static_cast<double>(_frameRate)));
   auto targetFrame =
       static_cast<pag::Frame>(std::min<int64_t>(rawFrame, static_cast<int64_t>(_frameCount) - 1));

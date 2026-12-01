@@ -162,8 +162,11 @@ class PAGLayer : public std::enable_shared_from_this<PAGLayer> {
    * (spec 6.3). Plain layers pass the clock through to children; PAGComposition overrides
    * this to consume the clock when time-locked. Called by the scene after advance/seek so
    * locked instances are positioned from the parent clock instead of their own timelines.
+   * @param parentClockSeconds the effective clock of the enclosing timeline, in seconds.
+   * @param insideLockedInstance true when an ancestor instance declared a time-lock mount;
+   * descendants then follow that ancestor's child time instead of the scene clock.
    */
-  virtual void propagateTimeLock(double parentClockSeconds);
+  virtual void propagateTimeLock(double parentClockSeconds, bool insideLockedInstance);
 
   /**
    * Returns the source Layer node associated with this runtime layer, or nullptr for the root

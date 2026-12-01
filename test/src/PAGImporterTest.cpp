@@ -42,6 +42,7 @@
 #include "pagx/nodes/BackgroundBlurStyle.h"
 #include "pagx/nodes/BlendFilter.h"
 #include "pagx/nodes/BlurFilter.h"
+#include "pagx/nodes/BrightnessContrastFilter.h"
 #include "pagx/nodes/BulgeFilter.h"
 #include "pagx/nodes/Channel.h"
 #include "pagx/nodes/ColorMatrixFilter.h"
@@ -60,6 +61,7 @@
 #include "pagx/nodes/GlowFilter.h"
 #include "pagx/nodes/GlyphRun.h"
 #include "pagx/nodes/Group.h"
+#include "pagx/nodes/HueSaturationFilter.h"
 #include "pagx/nodes/Image.h"
 #include "pagx/nodes/ImagePattern.h"
 #include "pagx/nodes/InnerShadowFilter.h"
@@ -103,6 +105,8 @@
 #include "pagx/runtime/SequencePlayer.h"
 #include "pagx/types/ColorSpace.h"
 #include "renderer/LayerBuilder.h"
+#include "tgfx/core/Bitmap.h"
+#include "tgfx/core/Pixmap.h"
 #include "tgfx/layers/Layer.h"
 #include "tgfx/layers/filters/ColorMatrixFilter.h"
 #include "tgfx/layers/vectors/ImagePattern.h"
@@ -2597,6 +2601,95 @@ PAGX_TEST(PAGImporterTest, LegacyAccessorEquivalentsTest) {
   EXPECT_NEAR(runtimeComp->audioStartTime(), 0.25f, 0.001f);
 }
 
+PAGX_TEST(PAGImporterTest, NestedTimeLockTest) {
+  // An unlocked composition mounted inside a time-locked instance follows that ancestor's child
+  // time (spec 8.3.3): its composition-scoped animation is positioned from the locked clock
+  // instead of running on the document clock. The inner alpha ramp identifies the child time, so
+  // the rendered pixel tells which clock the nested timeline actually used.
+  auto doc = PAGXDocument::Make(200, 200);
+  auto* inner = doc->makeNode<Composition>("inner");
+  inner->width = 200;
+  inner->height = 200;
+  auto* pulseLayer = doc->makeNode<Layer>("pulse");
+  pulseLayer->width = 200;
+  pulseLayer->height = 200;
+  auto* rect = doc->makeNode<Rectangle>();
+  rect->size.width = 200;
+  rect->size.height = 200;
+  pulseLayer->contents.push_back(rect);
+  auto* fill = doc->makeNode<Fill>();
+  auto* solid = doc->makeNode<SolidColor>();
+  solid->color = {1.0f, 0.0f, 0.0f, 1.0f, ColorSpace::SRGB};
+  fill->color = solid;
+  pulseLayer->contents.push_back(fill);
+  inner->layers.push_back(pulseLayer);
+
+  auto* pulseAnimation = doc->makeNode<Animation>("pulseAnim");
+  pulseAnimation->duration = 20;
+  pulseAnimation->frameRate = 10;
+  auto* pulseObject = doc->makeNode<AnimationObject>();
+  pulseObject->target = "pulse";
+  auto* alphaChannel = doc->makeNode<TypedChannel<float>>();
+  alphaChannel->name = "alpha";
+  Keyframe<float> alphaStart = {};
+  alphaStart.time = 0;
+  alphaStart.value = 0.0f;
+  alphaStart.interpolation = KeyframeInterpolationType::Linear;
+  alphaChannel->keyframes.push_back(alphaStart);
+  Keyframe<float> alphaEnd = {};
+  alphaEnd.time = 20;
+  alphaEnd.value = 1.0f;
+  alphaEnd.interpolation = KeyframeInterpolationType::Linear;
+  alphaChannel->keyframes.push_back(alphaEnd);
+  pulseObject->channels.push_back(alphaChannel);
+  pulseAnimation->objects.push_back(pulseObject);
+  inner->animations.push_back(pulseAnimation);
+
+  auto* outer = doc->makeNode<Composition>("outer");
+  outer->width = 200;
+  outer->height = 200;
+  auto* innerMount = doc->makeNode<Layer>();
+  innerMount->width = 200;
+  innerMount->height = 200;
+  innerMount->composition = inner;
+  outer->layers.push_back(innerMount);
+
+  auto* outerMount = doc->makeNode<Layer>();
+  outerMount->width = 200;
+  outerMount->height = 200;
+  outerMount->composition = outer;
+  outerMount->startTime = 0.5f;
+  doc->layers.push_back(outerMount);
+
+  auto* clock = doc->makeNode<Animation>("clock");
+  clock->duration = 100;
+  clock->frameRate = 10;
+  doc->animations.push_back(clock);
+
+  auto scene = PAGScene::Make(doc);
+  ASSERT_TRUE(scene != nullptr);
+  auto surface = PAGSurface::MakeOffscreen(200, 200);
+  ASSERT_TRUE(surface != nullptr);
+  auto clockAnimation = std::dynamic_pointer_cast<PAGAnimation>(scene->getDefaultTimeline());
+  ASSERT_TRUE(clockAnimation != nullptr);
+
+  std::vector<uint8_t> pixels(200 * 200 * 4, 0);
+  // Parent clock 0.5s -> locked child time 0 -> the inner instance is at its start, so the ramp
+  // has not started and the canvas stays fully transparent.
+  clockAnimation->advanceAndApply(500000);
+  scene->advanceAndApply(500000);
+  ASSERT_TRUE(scene->draw(surface));
+  ASSERT_TRUE(surface->readPixels(pixels.data(), 200 * 4));
+  EXPECT_EQ(pixels[(100 * 200 + 100) * 4 + 3], 0);
+
+  // Parent clock 1.5s -> locked child time 1s -> the ramp sits at half.
+  clockAnimation->advanceAndApply(1000000);
+  scene->advanceAndApply(1000000);
+  ASSERT_TRUE(scene->draw(surface));
+  ASSERT_TRUE(surface->readPixels(pixels.data(), 200 * 4));
+  EXPECT_NEAR(pixels[(100 * 200 + 100) * 4 + 3], 128, 2);
+}
+
 PAGX_TEST(PAGImporterTest, EditableViewModelMappingTest) {
   // P3-12: legacy editable texts and images map onto ViewModel properties (spec 7.2) bound to
   // the migrated nodes — text<i> drives the Text node's text channel, image<i> drives the
@@ -2948,6 +3041,116 @@ PAGX_TEST(PAGImporterTest, SequenceFrameSchedulingTest) {
     if (a[i] != b[i] || a[i + 1] != b[i + 1] || a[i + 2] != b[i + 2]) diff++;
   }
   EXPECT_GT(diff, 0);
+}
+
+PAGX_TEST(PAGImporterTest, SequenceFrameBoundarySnapTest) {
+  // frameAt() snaps the composition time to the microsecond grid before flooring
+  // (floor(time * frameRate)). A migrated legacy sequence sits in a time-locked mount whose float
+  // start time (-7/24 here) shifts the composition time: at the parent time that should land on
+  // frame 420 the subtraction leaves 17.49999965s, which floors to 419 without the snap.
+  constexpr int FrameCount = 421;
+  constexpr float FrameRate = 24.0f;
+  BitmapSequenceContainer container = {};
+  container.frameRate = FrameRate;
+  container.width = 8;
+  container.height = 8;
+  for (int i = 0; i < FrameCount; i++) {
+    tgfx::Bitmap frame(8, 8, false, false);
+    ASSERT_FALSE(frame.isEmpty());
+    // Adjacent frames alternate between two shades so a one-frame difference survives encoding.
+    auto red = static_cast<uint8_t>(i % 2 == 0 ? 240 : 20);
+    // The writable Pixmap holds the pixel lock; it must be released before encode() takes it.
+    {
+      tgfx::Pixmap pixmap(frame);
+      auto* bytes = static_cast<uint8_t*>(pixmap.writablePixels());
+      for (int y = 0; y < 8; y++) {
+        auto* row = bytes + y * pixmap.rowBytes();
+        for (int x = 0; x < 8; x++) {
+          row[x * 4] = red;
+          row[x * 4 + 1] = 60;
+          row[x * 4 + 2] = 120;
+          row[x * 4 + 3] = 255;
+        }
+      }
+    }
+    auto encoded = frame.encode(tgfx::EncodedFormat::WEBP);
+    ASSERT_TRUE(encoded != nullptr);
+    BitmapSequenceFrame sequenceFrame = {};
+    sequenceFrame.isKeyframe = true;
+    BitmapSequenceBlock block = {};
+    block.x = 0;
+    block.y = 0;
+    block.data = Data::MakeWithCopy(encoded->data(), encoded->size());
+    sequenceFrame.bitmaps.push_back(block);
+    container.frames.push_back(sequenceFrame);
+  }
+  auto containerData = SequenceCodec::EncodeBitmapSequence(container);
+  ASSERT_TRUE(containerData != nullptr);
+
+  auto doc = PAGXDocument::Make(200, 200);
+  auto* composition = doc->makeNode<Composition>("seqComp");
+  composition->width = 200;
+  composition->height = 200;
+  auto* contentLayer = doc->makeNode<Layer>();
+  contentLayer->width = 200;
+  contentLayer->height = 200;
+  auto* rect = doc->makeNode<Rectangle>();
+  rect->size.width = 200;
+  rect->size.height = 200;
+  contentLayer->contents.push_back(rect);
+  auto* fill = doc->makeNode<Fill>();
+  auto* pattern = doc->makeNode<ImagePattern>();
+  auto* image = doc->makeNode<Image>();
+  image->isSequence = true;
+  image->sequenceMediaType = 3;
+  image->data = containerData;
+  image->logicalWidth = 200;
+  image->logicalHeight = 200;
+  image->sequenceFrameRate = FrameRate;
+  image->sequenceFrameCount = FrameCount;
+  pattern->image = image;
+  pattern->scaleMode = ScaleMode::Stretch;
+  fill->color = pattern;
+  contentLayer->contents.push_back(fill);
+  composition->layers.push_back(contentLayer);
+
+  auto* mountLayer = doc->makeNode<Layer>();
+  mountLayer->width = 200;
+  mountLayer->height = 200;
+  mountLayer->composition = composition;
+  mountLayer->startTime = static_cast<float>(-7.0 / 24.0);
+  doc->layers.push_back(mountLayer);
+
+  // One hour of playback so the probe times below stay inside the Once clamp.
+  auto* animation = doc->makeNode<Animation>("seqSnap");
+  animation->duration = 3600;
+  animation->frameRate = 1;
+  doc->animations.push_back(animation);
+
+  auto scene = PAGScene::Make(doc);
+  ASSERT_TRUE(scene != nullptr);
+  auto surface = PAGSurface::MakeOffscreen(200, 200);
+  ASSERT_TRUE(surface != nullptr);
+  auto seqAnim = std::dynamic_pointer_cast<PAGAnimation>(scene->getAnimation("seqSnap"));
+  ASSERT_TRUE(seqAnim != nullptr);
+
+  std::vector<uint8_t> shifted(200 * 200 * 4, 0);
+  std::vector<uint8_t> atBoundary(200 * 200 * 4, 0);
+  std::vector<uint8_t> previousFrame(200 * 200 * 4, 0);
+  // Parent clock 17.208333s: child time 17.49999965s, i.e. frame 420 minus 8.2us.
+  seqAnim->setCurrentTime(17208333);
+  ASSERT_TRUE(scene->draw(surface));
+  ASSERT_TRUE(surface->readPixels(shifted.data(), 200 * 4));
+  // Parent clock 17.208334s: child time 17.50000066s, unambiguously frame 420.
+  seqAnim->setCurrentTime(17208334);
+  ASSERT_TRUE(scene->draw(surface));
+  ASSERT_TRUE(surface->readPixels(atBoundary.data(), 200 * 4));
+  // Parent clock 17.208300s: child time 17.49996566s, unambiguously frame 419.
+  seqAnim->setCurrentTime(17208300);
+  ASSERT_TRUE(scene->draw(surface));
+  ASSERT_TRUE(surface->readPixels(previousFrame.data(), 200 * 4));
+  EXPECT_EQ(memcmp(shifted.data(), atBoundary.data(), shifted.size()), 0);
+  EXPECT_NE(memcmp(shifted.data(), previousFrame.data(), shifted.size()), 0);
 }
 
 PAGX_TEST(PAGImporterTest, LegacyImporterKeyframeSmoke) {
@@ -3413,6 +3616,110 @@ PAGX_TEST(PAGImporterTest, FilterExtensionsRoundTrip) {
 
   int byteCount = 0;
   EXPECT_TRUE(AssertSteadyStateIdempotency(decoded, "filter-ext", &byteCount));
+}
+
+static void AddHoldFloatChannel(PAGXDocument* doc, Animation* animation, const std::string& target,
+                                const std::string& name, float from, float to) {
+  auto* object = doc->makeNode<AnimationObject>();
+  object->target = target;
+  auto* channel = doc->makeNode<TypedChannel<float>>();
+  channel->name = name;
+  Keyframe<float> start = {};
+  start.time = 0;
+  start.value = from;
+  start.interpolation = KeyframeInterpolationType::Hold;
+  channel->keyframes.push_back(start);
+  Keyframe<float> end = {};
+  end.time = 5;
+  end.value = to;
+  end.interpolation = KeyframeInterpolationType::Hold;
+  channel->keyframes.push_back(end);
+  object->channels.push_back(channel);
+  animation->objects.push_back(object);
+}
+
+PAGX_TEST(PAGImporterTest, ColorAdjustmentFiltersRoundTrip) {
+  // HueSaturationFilter (589) and BrightnessContrastFilter (590) sit in the same layer child
+  // dispatch as the other filters. A missing case does not only drop the filter, it also shifts
+  // every later RetainedId onto the previous node, so the id lookups below cover the node
+  // numbering in addition to the fields.
+  auto doc = PAGXDocument::Make(200, 200);
+  auto* layer = doc->makeNode<Layer>();
+  doc->layers.push_back(layer);
+
+  auto* hue = doc->makeNode<HueSaturationFilter>("p37Hue");
+  hue->hue = 45.0f;
+  hue->saturation = -30.0f;
+  hue->lightness = 12.0f;
+  hue->colorize = true;
+  hue->colorizeHue = 200.0f;
+  hue->colorizeSaturation = 60.0f;
+  hue->colorizeLightness = -15.0f;
+  layer->filters.push_back(hue);
+
+  auto* brightness = doc->makeNode<BrightnessContrastFilter>("p37Brightness");
+  brightness->brightness = 0.3f;
+  brightness->contrast = 1.4f;
+  brightness->useOldVersion = true;
+  layer->filters.push_back(brightness);
+
+  auto* mosaic = doc->makeNode<MosaicFilter>("p37MosaicAfter");
+  mosaic->horizontalBlocks = 12.0f;
+  mosaic->verticalBlocks = 9.0f;
+  layer->filters.push_back(mosaic);
+
+  // Filters keep their id only when an AnimationObject targets them (spec 9.0), which is what
+  // makes the id lookups below exercise the node numbering.
+  auto* animation = doc->makeNode<Animation>();
+  animation->id = "colorAdjustChannels";
+  animation->duration = 10;
+  animation->frameRate = 10;
+  AddHoldFloatChannel(doc.get(), animation, "p37Hue", "hue", 45.0f, 90.0f);
+  AddHoldFloatChannel(doc.get(), animation, "p37Brightness", "brightness", 0.3f, 0.6f);
+  AddHoldFloatChannel(doc.get(), animation, "p37MosaicAfter", "horizontalBlocks", 12.0f, 20.0f);
+  doc->animations.push_back(animation);
+
+  ASSERT_TRUE(PAGExporter::ExportToPAG(doc, "/tmp/color_adjust_filters.pag").success);
+  auto decoded = PAGImporter::LoadFromPAG("/tmp/color_adjust_filters.pag");
+  ASSERT_TRUE(decoded != nullptr);
+  ASSERT_EQ(decoded->layers.size(), 1u);
+  auto* dstLayer = decoded->layers[0];
+  ASSERT_EQ(dstLayer->filters.size(), 3u);
+
+  auto* dHue = static_cast<HueSaturationFilter*>(dstLayer->filters[0]);
+  ASSERT_EQ(dHue->nodeType(), NodeType::HueSaturationFilter);
+  EXPECT_EQ(dHue->hue, 45.0f);
+  EXPECT_EQ(dHue->saturation, -30.0f);
+  EXPECT_EQ(dHue->lightness, 12.0f);
+  EXPECT_TRUE(dHue->colorize);
+  EXPECT_EQ(dHue->colorizeHue, 200.0f);
+  EXPECT_EQ(dHue->colorizeSaturation, 60.0f);
+  EXPECT_EQ(dHue->colorizeLightness, -15.0f);
+
+  auto* dBrightness = static_cast<BrightnessContrastFilter*>(dstLayer->filters[1]);
+  ASSERT_EQ(dBrightness->nodeType(), NodeType::BrightnessContrastFilter);
+  EXPECT_EQ(dBrightness->brightness, 0.3f);
+  EXPECT_EQ(dBrightness->contrast, 1.4f);
+  EXPECT_TRUE(dBrightness->useOldVersion);
+
+  auto* dMosaic = static_cast<MosaicFilter*>(dstLayer->filters[2]);
+  EXPECT_EQ(dMosaic->horizontalBlocks, 12.0f);
+  EXPECT_EQ(dMosaic->verticalBlocks, 9.0f);
+
+  // The two animation targets still resolve to the nodes that carry their ids: an undecoded
+  // filter above shifts the RetainedIdTable indices and these lookups land on the wrong node.
+  auto* hueNode = decoded->findNode("p37Hue");
+  ASSERT_TRUE(hueNode != nullptr);
+  EXPECT_EQ(hueNode->nodeType(), NodeType::HueSaturationFilter);
+  auto* brightnessNode = decoded->findNode("p37Brightness");
+  ASSERT_TRUE(brightnessNode != nullptr);
+  EXPECT_EQ(brightnessNode->nodeType(), NodeType::BrightnessContrastFilter);
+  auto* mosaicNode = decoded->findNode("p37MosaicAfter");
+  ASSERT_TRUE(mosaicNode != nullptr);
+  EXPECT_EQ(mosaicNode->nodeType(), NodeType::MosaicFilter);
+
+  int byteCount = 0;
+  EXPECT_TRUE(AssertSteadyStateIdempotency(decoded, "color-adjust-filters", &byteCount));
 }
 
 PAGX_TEST(PAGImporterTest, MaskPathExtensionsRoundTrip) {

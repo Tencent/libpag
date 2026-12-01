@@ -204,13 +204,30 @@ std::shared_ptr<tgfx::Image> DisplacementMapLayerFilter::onFilterImage(
   if (referenceImage == nullptr) {
     return input;
   }
+  auto layerMatrix = targetLayer->matrix();
+  // TileMap mode tiles the map across the whole layer space in the legacy renderer, which first
+  // clips the map to the target content bounds mapped through the layer matrix; outside that
+  // rect the shader samples a transparent map instead of the tiled one.
+  if (_displacementMapBehavior == DisplacementMapBehavior::TileMap) {
+    auto clipBounds = contentBounds;
+    layerMatrix.mapRect(&clipBounds);
+    tgfx::PictureRecorder clipRecorder = {};
+    auto* clipCanvas = clipRecorder.beginRecording();
+    clipCanvas->clipRect(clipBounds);
+    clipCanvas->drawImage(referenceImage, 0, 0);
+    auto clipPicture = clipRecorder.finishRecordingAsPicture();
+    if (clipPicture != nullptr) {
+      referenceImage =
+          tgfx::Image::MakeFrom(std::move(clipPicture), static_cast<int>(displacementWidth),
+                                static_cast<int>(displacementHeight));
+    }
+  }
   // All shader inputs stay in layer-local units, exactly like the legacy renderer; the raster
   // scale above only sharpens the texture, so the UV math is scale-independent.
   auto size =
       tgfx::Size::Make(_targetWidth > 0 ? _targetWidth : targetLayer->getBounds().width(),
                        _targetHeight > 0 ? _targetHeight : targetLayer->getBounds().height());
   auto displacementSize = tgfx::Size::Make(displacementWidth, displacementHeight);
-  auto layerMatrix = targetLayer->matrix();
   auto filter = std::make_shared<pag::DisplacementMapFilter>(
       nullptr, static_cast<pag::DisplacementMapSource>(_useForHorizontalDisplacement),
       _maxHorizontalDisplacement,

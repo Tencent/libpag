@@ -128,16 +128,20 @@ void PAGComposition::apply(float mix) {
   PAGLayer::apply(mix);
 }
 
-void PAGComposition::propagateTimeLock(double parentClockSeconds) {
+void PAGComposition::propagateTimeLock(double parentClockSeconds, bool insideLockedInstance) {
   // Time-lock propagation (spec 6.3): a locked instance derives its child time from the
   // parent clock and positions every animation timeline it owns (state-machine timelines keep
-  // advancing on their own; positioning them from a scalar clock is not defined). Non-locked
-  // compositions pass the effective clock through untouched, so a locked descendant always
-  // hangs off the nearest locked ancestor's child time (or the document default timeline).
+  // advancing on their own; positioning them from a scalar clock is not defined). Compositions
+  // nested inside a locked instance are positioned the same way from that ancestor's child time,
+  // so their timelines stop following the scene clock. A locked descendant below an unlocked one
+  // always hangs off the nearest locked ancestor.
+  auto positionedFromParentClock = timeLocked || insideLockedInstance;
   double effectiveClock = parentClockSeconds;
   if (timeLocked) {
     effectiveClock = (parentClockSeconds - static_cast<double>(timeLockStartValue)) *
                      static_cast<double>(timeLockScaleValue);
+  }
+  if (positionedFromParentClock) {
     for (auto& timeline : timelines) {
       auto animation = std::dynamic_pointer_cast<PAGAnimation>(timeline);
       if (animation != nullptr) {
@@ -147,7 +151,7 @@ void PAGComposition::propagateTimeLock(double parentClockSeconds) {
   }
   for (auto& child : children) {
     DEBUG_ASSERT(child != nullptr);
-    child->propagateTimeLock(effectiveClock);
+    child->propagateTimeLock(effectiveClock, positionedFromParentClock);
   }
 }
 

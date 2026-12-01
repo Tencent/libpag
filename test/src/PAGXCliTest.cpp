@@ -100,18 +100,37 @@ static bool CompareRenderedImage(const std::string& imagePath, const std::string
   return Baseline::Compare(pixmap, key);
 }
 
-static bool RenderAndCompare(std::vector<std::string> args, const std::string& key) {
+static Bitmap RenderBitmap(const std::vector<std::string>& args) {
   std::vector<char*> argv = {};
   argv.reserve(args.size());
   for (auto& arg : args) {
-    argv.push_back(arg.data());
+    argv.push_back(const_cast<char*>(arg.c_str()));
   }
-  auto bitmap = pagx::cli::RenderToBitmap(static_cast<int>(argv.size()), argv.data());
+  return pagx::cli::RenderToBitmap(static_cast<int>(argv.size()), argv.data());
+}
+
+static bool RenderAndCompare(const std::vector<std::string>& args, const std::string& key) {
+  auto bitmap = RenderBitmap(args);
   if (bitmap.isEmpty()) {
     return false;
   }
   Pixmap pixmap(bitmap);
   return Baseline::Compare(pixmap, key);
+}
+
+static int CountDifferingPixels(Bitmap& a, Bitmap& b) {
+  if (a.width() != b.width() || a.height() != b.height()) {
+    return -1;
+  }
+  int count = 0;
+  for (int y = 0; y < a.height(); y++) {
+    for (int x = 0; x < a.width(); x++) {
+      if (a.getColor(x, y) != b.getColor(x, y)) {
+        count++;
+      }
+    }
+  }
+  return count;
 }
 
 static std::string ReadFile(const std::string& path) {
@@ -393,6 +412,30 @@ CLI_TEST(PAGXCliTest, Render_Background) {
   auto inputPath = TestResourcePath("render_background.pagx");
   EXPECT_TRUE(RenderAndCompare({"render", "--background", "#0088FF", inputPath},
                                "PAGXCliTest/RenderBackground"));
+}
+
+CLI_TEST(PAGXCliTest, Render_TimeAdvancesDefaultTimeline) {
+  auto inputPath = ProjectPath::Absolute("resources/pagx_to_pag/animation/loop_loop.pagx");
+  auto start = RenderBitmap({"render", "--time", "0", inputPath});
+  auto quarter = RenderBitmap({"render", "--time", "0.25", inputPath});
+  ASSERT_FALSE(start.isEmpty());
+  ASSERT_FALSE(quarter.isEmpty());
+  EXPECT_GT(CountDifferingPixels(start, quarter), 0);
+}
+
+CLI_TEST(PAGXCliTest, Render_TimeAdvancesSceneClock) {
+  // A composition-mounted animation auto-plays on the scene clock (spec 8.1.2) and this document
+  // has no default timeline at all, so --time only has an effect when the scene clock advances.
+  auto inputPath =
+      ProjectPath::Absolute("resources/pagx_to_pag/animation/composition_scope_autoplay.pagx");
+  auto start = RenderBitmap({"render", "--time", "0", inputPath});
+  auto quarter = RenderBitmap({"render", "--time", "0.25", inputPath});
+  ASSERT_FALSE(start.isEmpty());
+  ASSERT_FALSE(quarter.isEmpty());
+  EXPECT_GT(CountDifferingPixels(start, quarter), 0);
+  auto repeat = RenderBitmap({"render", "--time", "0", inputPath});
+  ASSERT_FALSE(repeat.isEmpty());
+  EXPECT_EQ(CountDifferingPixels(start, repeat), 0);
 }
 
 CLI_TEST(PAGXCliTest, Render_BackdropStyles) {

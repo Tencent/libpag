@@ -578,8 +578,8 @@ void PAGScene::advanceAndApply(int64_t deltaMicroseconds) {
     auto defaultTimeline = getDefaultTimeline();
     auto animation = std::dynamic_pointer_cast<PAGAnimation>(defaultTimeline);
     if (animation != nullptr) {
-      _rootComposition->propagateTimeLock(static_cast<double>(animation->currentTime()) /
-                                          1000000.0);
+      _rootComposition->propagateTimeLock(static_cast<double>(animation->currentTime()) / 1000000.0,
+                                          false);
     }
     _rootComposition->apply();
   }

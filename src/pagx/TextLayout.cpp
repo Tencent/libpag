@@ -1584,6 +1584,11 @@ class TextLayoutContext {
         case ParagraphAlign::Far:
           break;
       }
+      // The alphabetic baseline is a line through the first column, so a point text anchors that
+      // column's center line at the position (the legacy vertical layout centers it on the origin).
+      if (params.baseline == TextBaseline::Alphabetic) {
+        xStart = columns.front().maxColumnWidth / 2;
+      }
     }
 
     // The baseline attributes act on the block-flow axis, which points right in vertical mode
