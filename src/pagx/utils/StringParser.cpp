@@ -212,6 +212,9 @@ DEFINE_ENUM_CONVERSION(TextAlignLast, TextAlignLast::Auto, {TextAlignLast::Auto,
                        {TextAlignLast::Start, "start"}, {TextAlignLast::Center, "center"},
                        {TextAlignLast::End, "end"}, {TextAlignLast::Justify, "justify"})
 
+DEFINE_ENUM_CONVERSION(Typesetting, Typesetting::Standard, {Typesetting::Standard, "standard"},
+                       {Typesetting::Legacy, "legacy"})
+
 DEFINE_ENUM_CONVERSION(ParagraphAlign, ParagraphAlign::Near, {ParagraphAlign::Near, "near"},
                        {ParagraphAlign::Middle, "middle"}, {ParagraphAlign::Far, "far"})
 

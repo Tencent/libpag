@@ -1998,6 +1998,7 @@ As a container, TextBox processes its child Text elements and text modifiers (Te
 | `lineHeight` | float | 0 | Line height in pixels. 0 means auto (calculated from font metrics: ascent + descent + leading). Following CSS Writing Modes conventions, this is a logical property: in vertical mode it controls column width |
 | `wordWrap` | bool | true | Enable automatic word wrapping at the box width boundary (horizontal mode) or height boundary (vertical mode). Has no effect when that dimension is NaN |
 | `overflow` | Overflow | visible | Overflow behavior when text exceeds the box height (horizontal mode) or width (vertical mode). Has no effect when that dimension is NaN |
+| `typesetting` | Typesetting | standard | Typesetting mode; `legacy` reproduces the legacy PAG text renderer. Only effective when both `width` and `height` are set |
 
 TextBox inherits all Group attributes (`position`, `anchor`, `rotation`, `scale`, `skew`, `skewAxis`, `alpha`, `padding`) and constraint attributes (see §4.3). For TextBox, `width`/`height` default to NaN (no boundary, auto-sizing); NaN means no boundary in that dimension, which may cause `wordWrap` or `overflow` to have no effect. The `padding` attribute insets the text layout area and the constraint reference frame for non-Text child elements. The `position` attribute specifies the top-left corner of the text area in the parent coordinate system. Prefer constraint attributes (`left`/`top`) for positioning — when constraints are set, `position` is computed automatically.
 
@@ -2021,6 +2022,17 @@ Selects how a paragraph's last line (horizontal mode) or last column (vertical m
 | `center` | Center every paragraph's last line |
 | `end` | Align every paragraph's last line to the end of the inline direction |
 | `justify` | Stretch every paragraph's last line like the other lines |
+
+**Typesetting (Typesetting Mode)**:
+
+Selects the layout algorithm used inside the box. Only effective when both `width` and `height` are set; otherwise the box auto-sizes and both modes lay out as point text.
+
+| Value | Description |
+|-------|-------------|
+| `standard` | The line-box model described in this section (default) |
+| `legacy` | The legacy PAG text renderer: a fixed line pitch of `lineHeight`, or `round(1.2 × fontSize)` when `lineHeight` is 0; tracking rounded to whole pixels; shrink-to-fit when the text overflows the box, decreasing the font size one pixel at a time down to 5; vertical centering by line slots when the text needs fewer lines than the box holds; and greedy per-glyph line breaking that only breaks at the box edge or a forced break, without word boundaries or punctuation rules |
+
+The legacy mode exists so that content migrated from legacy PAG keeps its authored look. Prefer `standard` for new content.
 
 **ParagraphAlign (Paragraph Alignment)**:
 
@@ -3022,6 +3034,7 @@ Additionally, `Layer` (but not `Group`) may contain `<svg>` as an import directi
 | **SelectorMode** | `add`, `subtract`, `intersect`, `min`, `max`, `difference` |
 | **TextAlign** | `start`, `center`, `end`, `justify` |
 | **TextAlignLast** | `auto`, `start`, `center`, `end`, `justify` |
+| **Typesetting** | `standard`, `legacy` |
 | **TextAnchor** | `start`, `center`, `end` |
 | **TextBaseline** | `lineBox`, `alphabetic` |
 | **ParagraphAlign** | `near`, `middle`, `far` |

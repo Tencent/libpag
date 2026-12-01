@@ -2481,6 +2481,9 @@ Layer* ConvertLayer(ConvertState* state, pag::Layer* legacyLayer, float parentFr
         if (textDocument->boxText) {
           textBox->width = textDocument->boxTextSize.x;
           textBox->height = textDocument->boxTextSize.y;
+          // The legacy renderer typesets boxes with a fixed pitch, shrink-to-fit and greedy
+          // per-glyph breaking; the legacy mode keeps that look after editing.
+          textBox->typesetting = Typesetting::Legacy;
         }
         auto* text = state->document->makeNode<Text>("pag-editable-text-" +
                                                      std::to_string(state->textIdCounter++));

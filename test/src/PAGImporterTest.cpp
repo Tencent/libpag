@@ -1129,6 +1129,7 @@ PAGX_TEST(PAGImporterTest, TextBoxRoundTrip) {
   textBox->lineHeight = 24.0f;
   textBox->wordWrap = false;
   textBox->overflow = Overflow::Hidden;
+  textBox->typesetting = Typesetting::Legacy;
   textBox->alpha = 0.8f;
 
   auto* text = doc->makeNode<Text>();
@@ -1161,6 +1162,7 @@ PAGX_TEST(PAGImporterTest, TextBoxRoundTrip) {
   EXPECT_EQ(dTextBox->lineHeight, 24.0f);
   EXPECT_FALSE(dTextBox->wordWrap);
   EXPECT_EQ(dTextBox->overflow, Overflow::Hidden);
+  EXPECT_EQ(dTextBox->typesetting, Typesetting::Legacy);
   EXPECT_NEAR(dTextBox->alpha, 0.8f, 0.01f);
   ASSERT_EQ(dTextBox->elements.size(), 2u);
   auto* dText = static_cast<Text*>(dTextBox->elements[0]);
@@ -1173,6 +1175,7 @@ PAGX_TEST(PAGImporterTest, TextBoxRoundTrip) {
   auto xml = PAGXExporter::ToXML(*doc);
   ASSERT_FALSE(xml.empty());
   EXPECT_NE(xml.find("textAlignLast=\"end\""), std::string::npos);
+  EXPECT_NE(xml.find("typesetting=\"legacy\""), std::string::npos);
   auto xmlDecoded = PAGXImporter::FromXML(xml);
   ASSERT_TRUE(xmlDecoded != nullptr);
   TextBox* xmlTextBox = nullptr;
@@ -1184,6 +1187,7 @@ PAGX_TEST(PAGImporterTest, TextBoxRoundTrip) {
   }
   ASSERT_TRUE(xmlTextBox != nullptr);
   EXPECT_EQ(xmlTextBox->textAlignLast, TextAlignLast::End);
+  EXPECT_EQ(xmlTextBox->typesetting, Typesetting::Legacy);
   auto plainXml = PAGXExporter::ToXML(*PAGXDocument::Make(100, 100));
   EXPECT_EQ(plainXml.find("textAlignLast"), std::string::npos);
 

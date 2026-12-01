@@ -318,6 +318,13 @@
     </xs:restriction>
   </xs:simpleType>
 
+  <xs:simpleType name="TypesettingType">
+    <xs:restriction base="xs:string">
+      <xs:enumeration value="standard"/>
+      <xs:enumeration value="legacy"/>
+    </xs:restriction>
+  </xs:simpleType>
+
   <xs:simpleType name="TextAlignLastType">
     <xs:restriction base="xs:string">
       <xs:enumeration value="auto"/>
@@ -755,6 +762,7 @@
     <xs:attribute name="lineHeight" type="xs:decimal" default="0"/>
     <xs:attribute name="wordWrap" type="BoolType" default="true"/>
     <xs:attribute name="overflow" type="OverflowType" default="visible"/>
+    <xs:attribute name="typesetting" type="TypesettingType" default="standard"/>
     <xs:attribute name="anchor" type="PointType" default="0,0"/>
     <xs:attribute name="position" type="PointType" default="0,0"/>
     <xs:attribute name="rotation" type="xs:decimal" default="0"/>

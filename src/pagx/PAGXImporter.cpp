@@ -1401,6 +1401,7 @@ static TextBox* ParseTextBox(const DOMNode* node, PAGXDocument* doc) {
   textBox->textAlignLast = GET_ENUM(node, "textAlignLast", "auto", doc, TextAlignLast);
   textBox->paragraphAlign = GET_ENUM(node, "paragraphAlign", "near", doc, ParagraphAlign);
   textBox->writingMode = GET_ENUM(node, "writingMode", "horizontal", doc, WritingMode);
+  textBox->typesetting = GET_ENUM(node, "typesetting", "standard", doc, Typesetting);
   textBox->lineHeight = GetFloatAttribute(node, "lineHeight", Default<TextBox>().lineHeight, doc);
   textBox->wordWrap = GetBoolAttribute(node, "wordWrap", Default<TextBox>().wordWrap, doc);
   textBox->overflow = GET_ENUM(node, "overflow", "visible", doc, Overflow);

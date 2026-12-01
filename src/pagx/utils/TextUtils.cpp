@@ -558,6 +558,7 @@ TextLayoutParams MakeTextBoxParams(const TextBox* box) {
   params.lineHeight = box->lineHeight;
   params.wordWrap = box->wordWrap;
   params.overflow = box->overflow;
+  params.typesetting = box->typesetting;
   return params;
 }
 
@@ -573,6 +574,7 @@ TextLayoutParams MakeTextBoxLayoutParams(const TextBox* box, float boxWidth, flo
   params.lineHeight = box->lineHeight;
   params.wordWrap = box->wordWrap;
   params.overflow = box->overflow;
+  params.typesetting = box->typesetting;
   for (auto* text : childText) {
     if (text != nullptr) {
       params.baseline = text->baseline;

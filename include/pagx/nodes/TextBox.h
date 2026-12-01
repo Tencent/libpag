@@ -23,6 +23,7 @@
 #include "pagx/types/ParagraphAlign.h"
 #include "pagx/types/TextAlign.h"
 #include "pagx/types/TextAlignLast.h"
+#include "pagx/types/Typesetting.h"
 #include "pagx/types/WritingMode.h"
 
 namespace pagx {
@@ -94,6 +95,14 @@ class TextBox : public Group {
    * The default value is Visible.
    */
   Overflow overflow = Overflow::Visible;
+
+  /**
+   * The typesetting mode. Standard uses the line-box model described by this specification;
+   * Legacy reproduces the legacy PAG text renderer (fixed line pitch, shrink-to-fit, centering by
+   * line slots, greedy per-glyph line breaking). Only effective when both width and height are
+   * set. The default value is Standard.
+   */
+  Typesetting typesetting = Typesetting::Standard;
 
   NodeType nodeType() const override {
     return NodeType::TextBox;

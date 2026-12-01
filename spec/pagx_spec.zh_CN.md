@@ -1993,6 +1993,7 @@ TextBox 是**仅参与预排版**的节点：它在渲染前的排版阶段被�
 | `lineHeight` | float | 0 | 行高（像素值）。0 表示自动（根据字体 metrics 计算：ascent + descent + leading）。遵循 CSS Writing Modes 的逻辑属性惯例，竖排模式下控制列宽 |
 | `wordWrap` | bool | true | 是否启用自动换行，在盒子宽度边界（横排）或高度边界（竖排）处换行。当该维度为 NaN 时无效果 |
 | `overflow` | Overflow | visible | 文本超出盒子高度（横排）或宽度（竖排）时的溢出行为。当该维度为 NaN 时无效果 |
+| `typesetting` | Typesetting | standard | 排版模式；`legacy` 复刻旧 PAG 文本渲染器。仅当 `width` 与 `height` 都有值时生效 |
 
 TextBox 继承 Group 的所有属性（`position`、`anchor`、`rotation`、`scale`、`skew`、`skewAxis`、`alpha`、`padding`）和约束属性（见 §4.3）。TextBox 的 `width`/`height` 默认为 NaN（无边界，自动尺寸）；NaN 表示该维度上无边界，可能导致 `wordWrap` 或 `overflow` 无效果。`padding` 属性内缩文本排版区域和非 Text 子元素的约束参考系。`position` 属性指定文本区域左上角在父坐标系中的坐标。推荐使用约束属性（`left`/`top`）进行定位——设置约束属性时，`position` 由约束系统自动计算。
 
@@ -2016,6 +2017,17 @@ TextBox 继承 Group 的所有属性（`position`、`anchor`、`rotation`、`sca
 | `center` | 每个段落的末行居中 |
 | `end` | 每个段落的末行按行内方向终点对齐 |
 | `justify` | 每个段落的末行与其他行一样拉伸 |
+
+**Typesetting（排版模式）**：
+
+选择框内的排版算法。仅当 `width` 与 `height` 都有值时生效；否则文本框自动撑开，两种模式都按点文本排版。
+
+| 值 | 说明 |
+|------|------|
+| `standard` | 本节描述的行盒模型（默认值） |
+| `legacy` | 复刻旧 PAG 文本渲染器：固定行距为 `lineHeight`，为 0 时取 `round(1.2 × fontSize)`；字距取整到像素；文本溢出时逐像素缩小字号自适应（最小 5）；行数少于框内容纳的行槽数时按行槽居中；逐字贪心断行，只在框边缘或强制换行处断行，不考虑词边界与标点禁则 |
+
+legacy 模式用于让旧 PAG 迁移来的内容保持原有观感，新内容请使用 `standard`。
 
 **ParagraphAlign（段落对齐）**：
 
@@ -3016,6 +3028,7 @@ Layer / Group
 | **SelectorMode** | `add`, `subtract`, `intersect`, `min`, `max`, `difference` |
 | **TextAlign** | `start`, `center`, `end`, `justify` |
 | **TextAlignLast** | `auto`, `start`, `center`, `end`, `justify` |
+| **Typesetting** | `standard`, `legacy` |
 | **TextAnchor** | `start`, `center`, `end` |
 | **TextBaseline** | `lineBox`, `alphabetic` |
 | **ParagraphAlign** | `near`, `middle`, `far` |

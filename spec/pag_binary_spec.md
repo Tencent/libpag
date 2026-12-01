@@ -544,7 +544,7 @@ skew（f32，0）、skewAxis（f32，0）、alpha（u8，255）、width（存在
 
 432 字段 = 434 全部 + padding（存在位 + 4×f32，全 0 省略；排版输入，保留）+ textAlign（u8，Start=0）、
 paragraphAlign（u8，Near=0）、writingMode（u8，Horizontal=0）、lineHeight（f32，0）、wordWrap（bool 显式，true）、
-overflow（u8，Visible=0）、textAlignLast（u8，Auto=0）。
+overflow（u8，Visible=0）、textAlignLast（u8，Auto=0）、typesetting（u8，Standard=0）。
 431 内容：`[432] [elements…] End`。
 
 **420 TextBlock + 421 TextAttributes + 422 GlyphRun**

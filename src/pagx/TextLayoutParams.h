@@ -26,6 +26,7 @@
 #include "pagx/types/TextAlign.h"
 #include "pagx/types/TextAlignLast.h"
 #include "pagx/types/TextBaseline.h"
+#include "pagx/types/Typesetting.h"
 #include "pagx/types/WritingMode.h"
 
 namespace pagx {
@@ -65,6 +66,7 @@ struct TextLayoutParams {
   float lineHeight = 0.0f;
   bool wordWrap = true;
   Overflow overflow = Overflow::Visible;
+  Typesetting typesetting = Typesetting::Standard;
   TextBaseline baseline = TextBaseline::LineBox;
   float textScale = 1.0f;
   // Box text only: the distance from the box top to the first line's baseline. NaN keeps the

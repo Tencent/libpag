@@ -1169,6 +1169,9 @@ static void WriteVectorElement(XMLBuilder& xml, const Element* node, const Optio
       if (textBox->writingMode != Default<TextBox>().writingMode) {
         xml.addAttribute("writingMode", WritingModeToString(textBox->writingMode));
       }
+      if (textBox->typesetting != Default<TextBox>().typesetting) {
+        xml.addAttribute("typesetting", TypesettingToString(textBox->typesetting));
+      }
       xml.addAttribute("lineHeight", textBox->lineHeight, Default<TextBox>().lineHeight);
       xml.addAttribute("wordWrap", textBox->wordWrap, Default<TextBox>().wordWrap);
       if (textBox->overflow != Default<TextBox>().overflow) {
