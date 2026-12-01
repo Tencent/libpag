@@ -412,9 +412,6 @@ bool SVGPreparedEmitter::prepareGeometry(const tgfx::Path& original, const tgfx:
     if (paint.strokeAlign != tgfx::StrokeAlign::Center) {
       stroke.width *= 2;
     }
-    // Glyph outlines keep the authored vector stroke with a clip/mask; other paths bake the
-    // half-width contour because a clip can change their fill rule or dash coverage.
-    const bool glyphSource = authoredText(currentSourceTag) != nullptr;
     geometry->coverage = geometry->path;
     if (!std::isfinite(stroke.width) || !stroke.applyToPath(&geometry->coverage, resolutionScale)) {
       return report("prepared-stroke-failed", "Prepared stroke expansion failed.", true);
@@ -435,8 +432,7 @@ bool SVGPreparedEmitter::prepareGeometry(const tgfx::Path& original, const tgfx:
         }
       }
     } else if (paint.strokeAlign == tgfx::StrokeAlign::Inside) {
-      if (glyphSource ||
-          (alignmentPrimitiveHost && (currentSourceIsRectangle || currentSourceIsEllipse))) {
+      if (alignmentPrimitiveHost && (currentSourceIsRectangle || currentSourceIsEllipse)) {
         geometry->svgStroke = true;
         geometry->needsAlignmentClip = true;
         geometry->alignmentClip = original;
@@ -444,8 +440,7 @@ bool SVGPreparedEmitter::prepareGeometry(const tgfx::Path& original, const tgfx:
         geometry->coverage.addPath(original, tgfx::PathOp::Intersect);
       }
     } else if (paint.strokeAlign == tgfx::StrokeAlign::Outside) {
-      if (glyphSource ||
-          (alignmentPrimitiveHost && (currentSourceIsRectangle || currentSourceIsEllipse))) {
+      if (alignmentPrimitiveHost && (currentSourceIsRectangle || currentSourceIsEllipse)) {
         geometry->svgStroke = true;
         geometry->needsAlignmentClip = true;
         geometry->alignmentClip = original;
@@ -1512,8 +1507,7 @@ bool SVGPreparedEmitter::emitAlignmentClip(const Geometry& geometry, std::string
     return false;
   }
   const bool inverse = geometry.alignmentClip.isInverseFillType();
-  const bool glyph = authoredText(currentSourceTag) != nullptr;
-  *isMask = inverse && (glyph || (alignmentPrimitiveHost && currentSourceIsEllipse));
+  *isMask = inverse && alignmentPrimitiveHost && currentSourceIsEllipse;
   if (*isMask) {
     // An animated ellipse keeps its element outside the shape: the doubled stroke is masked by a
     // white window with the authored ellipse punched out, matching the authored mask structure.
@@ -1522,7 +1516,7 @@ bool SVGPreparedEmitter::emitAlignmentClip(const Geometry& geometry, std::string
       return report("prepared-coverage-unbounded",
                     "Inverse geometry requires a finite coverage window.", true);
     }
-    *id = nextDefinition(glyph ? "glyphStrokeMask" : "mask");
+    *id = nextDefinition("mask");
     if (!open(*defs, "mask")) {
       return false;
     }
@@ -1555,7 +1549,7 @@ bool SVGPreparedEmitter::emitAlignmentClip(const Geometry& geometry, std::string
     window.addPath(clipGeometry.alignmentClip, tgfx::PathOp::Intersect);
     clipGeometry.path = window;
   }
-  *id = nextDefinition(glyph ? "glyphStrokeClip" : "clip");
+  *id = nextDefinition("clip");
   if (!open(*defs, "clipPath")) {
     return false;
   }
