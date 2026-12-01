@@ -6879,6 +6879,7 @@ static bool CanUseCompiledTracks(const std::vector<Element*>& elements) {
       case NodeType::Fill:
         break;
       case NodeType::Stroke:
+      case NodeType::TrimPath:
         break;
       case NodeType::Ellipse:
       case NodeType::Polystar:
@@ -6908,7 +6909,9 @@ bool SVGWriter::canEmitPreparedContents(const Layer* layer) const {
     return false;
   }
   if (HasStructureModifier(layer->contents)) {
-    return false;
+    // Trim / Round / Merge recompute the contour per frame; the compiled prepared plan owns their
+    // events and the caller falls back to the authored vector path when compilation fails.
+    return true;
   }
   return CanHostPreparedAnimation(_animWriter, layer->contents);
 }

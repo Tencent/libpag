@@ -538,7 +538,7 @@ bool ClockForLayer(const SVGAnimationPlan* plan, const SVGFrameSnapshot& frame,
 }
 
 std::string PrototypeShapeIdentity(const PreparedLeafSource& leaf, size_t geometryLimit,
-                                   double tolerance) {
+                                   double tolerance, bool includeVerbs = true) {
   if (leaf.glyphLeaf) {
     return "glyph:" + std::to_string(leaf.glyph) + ":" + leaf.font.getTypeface()->fontFamily() +
            ":" + leaf.font.getTypeface()->fontStyle() + ":" +
@@ -553,8 +553,10 @@ std::string PrototypeShapeIdentity(const PreparedLeafSource& leaf, size_t geomet
     return {};
   }
   std::string result = "shape:";
-  for (auto verb : verbs) {
-    result += std::to_string(static_cast<int>(verb));
+  if (includeVerbs) {
+    for (auto verb : verbs) {
+      result += std::to_string(static_cast<int>(verb));
+    }
   }
   auto kind = leaf.op.paintSnapshots.front().colorSource.kind;
   result += ":" + std::to_string(static_cast<int>(kind));
@@ -1225,6 +1227,7 @@ class PreparedOutputEvaluator : public SVGNumericTrackEvaluator {
   size_t primitiveComponent = 0;
   bool canonicalCubics = false;
   bool cornerCanonical = false;
+  bool sampledTrim = false;
   std::string gradientAttribute = {};
   size_t stopIndex = std::numeric_limits<size_t>::max();
 
@@ -1252,6 +1255,11 @@ class PreparedOutputEvaluator : public SVGNumericTrackEvaluator {
       if (output == PreparedOutput::Opacity) {
         *values = {0};
         return true;
+      }
+      // A sampled trim has no analytic expression to fall back to, so a missing leaf is a gap in
+      // the actual source geometry rather than a scalar value that could be extrapolated.
+      if (sampledTrim) {
+        return false;
       }
       return expression.evaluate(time, values);
     }
@@ -1389,6 +1397,23 @@ class PreparedOutputEvaluator : public SVGNumericTrackEvaluator {
     }
     if (start < active.start || end > active.end) {
       return std::numeric_limits<double>::infinity();
+    }
+    if (output == PreparedOutput::Geometry && sampledTrim) {
+      if (a.size() != b.size() || a.empty() || a.size() % 2 != 0) {
+        return std::numeric_limits<double>::infinity();
+      }
+      double displacement = 0;
+      for (size_t i = 0; i < a.size(); i += 2) {
+        double dx = a[i] - b[i];
+        double dy = a[i + 1] - b[i + 1];
+        if (!std::isfinite(dx) || !std::isfinite(dy)) {
+          return std::numeric_limits<double>::infinity();
+        }
+        displacement = std::max(displacement, std::hypot(dx, dy));
+      }
+      // The trimmed contour is static, so the largest control-point travel is the certificate's
+      // main term; a midpoint probe must never replace this whole-interval displacement.
+      return std::nextafter(displacement * documentScale, std::numeric_limits<double>::infinity());
     }
     if (output == PreparedOutput::Transform) {
       std::vector<double> errors;
@@ -1878,6 +1903,147 @@ const RoundCorner* SingleDynamicCorner(const PreparedLeafSource& leaf, SVGAnimat
   return result;
 }
 
+const TrimPath* SingleDynamicTrim(const PreparedLeafSource& leaf, SVGAnimationWriter* writer,
+                                  const void** endpoint) {
+  const auto* layer = leaf.frame->LookupLayer(leaf.layerPath);
+  if (layer == nullptr) {
+    return nullptr;
+  }
+  const TrimPath* result = nullptr;
+  for (const auto& dependency : leaf.op.dependencies) {
+    if (dependency.kind == tgfx::VectorGeometryDependency::Kind::GroupTransform ||
+        dependency.kind == tgfx::VectorGeometryDependency::Kind::Repeater) {
+      continue;
+    }
+    const auto* node = SourceNode(*layer, dependency.sourceTag);
+    if (dependency.kind != tgfx::VectorGeometryDependency::Kind::TrimPath || node == nullptr ||
+        node->nodeType() != NodeType::TrimPath || result != nullptr ||
+        !NodeAnimated(*writer, *leaf.frame, *layer, node, dependency.runtimeEndpoint)) {
+      return nullptr;
+    }
+    result = static_cast<const TrimPath*>(node);
+    *endpoint = dependency.runtimeEndpoint;
+  }
+  return result;
+}
+
+bool IsTrimGeometryLeaf(const PreparedLeafSource& leaf, SVGAnimationWriter* writer) {
+  const void* endpoint = nullptr;
+  if (SingleDynamicTrim(leaf, writer, &endpoint) == nullptr || leaf.glyphLeaf ||
+      leaf.op.shape == nullptr) {
+    return false;
+  }
+  const auto* layer = leaf.frame->LookupLayer(leaf.layerPath);
+  const auto* source = layer == nullptr ? nullptr : SourceNode(*layer, leaf.op.sourceTag);
+  if (source == nullptr ||
+      NodeAnimated(*writer, *leaf.frame, *layer, source, leaf.op.sourceEndpoint)) {
+    return false;
+  }
+  return source->nodeType() == NodeType::Rectangle || source->nodeType() == NodeType::Path ||
+         source->nodeType() == NodeType::Polystar || source->nodeType() == NodeType::Ellipse;
+}
+
+bool TrimGeometry(const PreparedLeafSource& leaf, PreparedFrameCache* cache, int64_t elapsedUs,
+                  size_t pointLimit, std::vector<PathVerb>* verbs, std::vector<double>* points) {
+  const auto* leaves = cache->at(elapsedUs);
+  if (leaves == nullptr) {
+    return false;
+  }
+  const auto* sample = cache->find(elapsedUs, leaf.key);
+  if (sample == nullptr || sample->op.shape == nullptr) {
+    // A trimmed draw may legitimately disappear while its range is empty; a surviving draw from
+    // the same source means the leaf identity moved to a branch this model cannot partition.
+    for (const auto& candidate : *leaves) {
+      if (candidate.op.sourceTag == leaf.op.sourceTag) {
+        return false;
+      }
+    }
+    verbs->clear();
+    points->clear();
+    return true;
+  }
+  return SplitPath(sample->op.shape->getPath(), pointLimit, 0.001, verbs, points);
+}
+
+double TrimClockStep(const SVGAnimationWriter& writer, const TrimPath* trim,
+                     const SVGTrackClock& clock) {
+  double rate = 60;
+  const auto* bindings = writer.BindingsFor(trim);
+  if (bindings != nullptr) {
+    for (const auto& binding : *bindings) {
+      if (binding.animation != nullptr && binding.animation->frameRate > 0) {
+        rate = std::max(rate, static_cast<double>(binding.animation->frameRate));
+      }
+    }
+  }
+  // The document clock counts microseconds, so one authored frame spans frameRate / rate frames.
+  return clock.frameRate / rate;
+}
+
+enum class TrimTopology { Stable, Split, Rejected };
+
+TrimTopology FindTrimSplit(const PreparedLeafSource& leaf, PreparedFrameCache* cache,
+                           const SVGAnimationWriter& writer, const TrimPath* trim,
+                           const PreparedActiveRange& active, const SVGTrackClock& clock,
+                           size_t pointLimit, size_t sampleLimit, double* splitFrame) {
+  if (splitFrame == nullptr || active.end <= active.start || !(clock.frameRate > 0) ||
+      sampleLimit < 2) {
+    return TrimTopology::Rejected;
+  }
+  auto step = TrimClockStep(writer, trim, clock);
+  if (!std::isfinite(step) || step < 1) {
+    step = 1;
+  }
+  auto count = static_cast<size_t>(std::ceil((active.end - active.start) / step)) + 1;
+  if (count > sampleLimit || count < 2) {
+    return TrimTopology::Rejected;
+  }
+  auto startUs = static_cast<int64_t>(std::ceil(active.start));
+  auto endUs = static_cast<int64_t>(std::floor(active.end));
+  if (endUs <= startUs) {
+    return TrimTopology::Stable;
+  }
+  std::vector<PathVerb> reference;
+  std::vector<double> points;
+  if (!TrimGeometry(leaf, cache, startUs, pointLimit, &reference, &points)) {
+    return TrimTopology::Rejected;
+  }
+  auto stepUs = std::max<int64_t>(1, static_cast<int64_t>(std::ceil(step)));
+  auto previous = startUs;
+  for (auto us = std::min(startUs + stepUs, endUs);; us = std::min(us + stepUs, endUs)) {
+    std::vector<PathVerb> actual;
+    if (!TrimGeometry(leaf, cache, us, pointLimit, &actual, &points)) {
+      return TrimTopology::Rejected;
+    }
+    if (actual != reference) {
+      int64_t low = previous;
+      int64_t high = us;
+      while (high - low > 1) {
+        auto middle = low + (high - low) / 2;
+        std::vector<PathVerb> probe;
+        if (!TrimGeometry(leaf, cache, middle, pointLimit, &probe, &points)) {
+          return TrimTopology::Rejected;
+        }
+        if (probe == reference) {
+          low = middle;
+        } else {
+          high = middle;
+        }
+      }
+      if (high > startUs && high < endUs) {
+        *splitFrame = static_cast<double>(high);
+        return TrimTopology::Split;
+      }
+      return TrimTopology::Stable;
+    }
+    previous = us;
+    if (us >= endUs) {
+      break;
+    }
+  }
+  return TrimTopology::Stable;
+}
+
 double AffineNormOver(SVGExpressionEvaluator expression, const std::vector<size_t>& matrix,
                       double start, double end) {
   expression.Outputs(matrix);
@@ -1897,7 +2063,8 @@ bool BuildBasicRecord(const PreparedLeafSource& leaf, const PreparedActiveRange&
                       const std::shared_ptr<PreparedFrameCache>& cache, const SVGTrackClock& clock,
                       const std::vector<double>& boundaries, const SVGExportOptions& options,
                       const std::shared_ptr<SVGExportBudget>& shared, SVGAnimationWriter* writer,
-                      SVGPreparedCompiledRecord* record, std::vector<std::string>* warnings) {
+                      SVGPreparedCompiledRecord* record, double* splitFrame, bool* skipRecord,
+                      std::vector<std::string>* warnings) {
   const auto* layer = leaf.frame->LookupLayer(leaf.layerPath);
   if (layer == nullptr || leaf.op.paintSnapshots.empty()) {
     return false;
@@ -1908,6 +2075,37 @@ bool BuildBasicRecord(const PreparedLeafSource& leaf, const PreparedActiveRange&
         shared, leaf.layerPath, source,
         "dynamic boolean input lacks a closed intersection/topology certificate (class B)",
         warnings);
+  }
+  const void* trimEndpoint = nullptr;
+  const auto* trim = SingleDynamicTrim(leaf, writer, &trimEndpoint);
+  bool sourceAnimated = NodeAnimated(*writer, *leaf.frame, *layer, source, leaf.op.sourceEndpoint);
+  bool trimSupported =
+      trim != nullptr && !sourceAnimated && !leaf.glyphLeaf && leaf.op.shape != nullptr &&
+      source != nullptr &&
+      (source->nodeType() == NodeType::Rectangle || source->nodeType() == NodeType::Path ||
+       source->nodeType() == NodeType::Polystar || source->nodeType() == NodeType::Ellipse);
+  std::vector<PathVerb> trimVerbs;
+  std::vector<double> trimPoints;
+  if (trimSupported) {
+    auto topology = FindTrimSplit(leaf, cache.get(), *writer, trim, active, clock,
+                                  shared->limits.maxGeometryPoints,
+                                  shared->limits.maxSamplesPerTrack, splitFrame);
+    if (topology == TrimTopology::Rejected) {
+      return FailPrepared(shared, leaf.layerPath, source,
+                          "trim topology cannot be enclosed by an integer-frame proof", warnings);
+    }
+    if (topology == TrimTopology::Split) {
+      return false;
+    }
+    if (!TrimGeometry(leaf, cache.get(), static_cast<int64_t>(std::ceil(active.start)),
+                      shared->limits.maxGeometryPoints, &trimVerbs, &trimPoints)) {
+      return FailPrepared(shared, leaf.layerPath, source,
+                          "trim source geometry has no stable initial verb topology", warnings);
+    }
+    if (trimVerbs.empty() && skipRecord != nullptr) {
+      *skipRecord = true;
+      return true;
+    }
   }
   *record = {};
   record->key = leaf.key;
@@ -2007,8 +2205,7 @@ bool BuildBasicRecord(const PreparedLeafSource& leaf, const PreparedActiveRange&
   record->transformParts = transform.transformParts;
   const void* cornerEndpoint = nullptr;
   const auto* corner = SingleDynamicCorner(leaf, writer, &cornerEndpoint);
-  bool sourceAnimated = NodeAnimated(*writer, *leaf.frame, *layer, source, leaf.op.sourceEndpoint);
-  if (DynamicShapeModifier(leaf, writer) && corner == nullptr) {
+  if (DynamicShapeModifier(leaf, writer) && corner == nullptr && trim == nullptr) {
     return FailPrepared(shared, leaf.layerPath, source,
                         "prepared modifier requires a complete source geometry enclosure",
                         warnings);
@@ -2048,6 +2245,28 @@ bool BuildBasicRecord(const PreparedLeafSource& leaf, const PreparedActiveRange&
         documentScale * AffineNormOver(geometry.expression, outer, active.start, active.end);
     points = ApplyAffineModel(&geometry.expression, captured, points);
     geometry.expression.Outputs(points);
+    if (!CompilePreparedOutput(&geometry, clock, boundaries, options, shared, &record->geometry)) {
+      return false;
+    }
+    record->geometryVerbs = geometry.verbs;
+    return true;
+  }
+  if (trim != nullptr) {
+    if (!trimSupported) {
+      return FailPrepared(shared, leaf.layerPath, source,
+                          "trim input requires a static Rectangle/Path/Polystar/Ellipse source",
+                          warnings);
+    }
+    PreparedOutputEvaluator geometry;
+    geometry.cache = cache;
+    geometry.reference = leaf;
+    geometry.active = active;
+    geometry.output = PreparedOutput::Geometry;
+    geometry.metric = SVGErrorMetric::Position;
+    geometry.documentScale = documentScale;
+    geometry.pointLimit = shared->limits.maxGeometryPoints;
+    geometry.sampledTrim = true;
+    geometry.verbs = std::move(trimVerbs);
     if (!CompilePreparedOutput(&geometry, clock, boundaries, options, shared, &record->geometry)) {
       return false;
     }
@@ -2389,6 +2608,59 @@ bool IncludeCompiledBounds(const SVGPreparedCompiledRecord& record, tgfx::Rect* 
   return true;
 }
 
+bool BuildRecordRange(const PreparedLeafSource& prototype, double start, double end, bool last,
+                      const std::shared_ptr<PreparedFrameCache>& cache, const SVGTrackClock& clock,
+                      const std::vector<double>& boundaries, const SVGExportOptions& options,
+                      const std::shared_ptr<SVGExportBudget>& shared, SVGAnimationWriter* writer,
+                      SVGPreparedTrackPlan* result, std::vector<std::string>* warnings,
+                      size_t depth) {
+  const auto* layer = prototype.frame->LookupLayer(prototype.layerPath);
+  const Node* source = layer == nullptr ? nullptr : layer->source;
+  if (depth > shared->limits.maxSubdivisionDepth) {
+    return FailPrepared(shared, prototype.layerPath, source,
+                        "trim topology partition exceeds the subdivision budget", warnings);
+  }
+  if (!shared->consume(SVGBudgetKind::GeneratedElements, 1, prototype.layerPath, source) ||
+      !shared->consume(SVGBudgetKind::Samples, boundaries.size(), prototype.layerPath, source)) {
+    return false;
+  }
+  double splitFrame = std::numeric_limits<double>::infinity();
+  bool skipRecord = false;
+  PreparedActiveRange active = {start, end, last};
+  SVGPreparedCompiledRecord record;
+  if (!BuildBasicRecord(prototype, active, cache, clock, boundaries, options, shared, writer,
+                        &record, &splitFrame, &skipRecord, warnings)) {
+    if (!std::isfinite(splitFrame) || splitFrame <= start || splitFrame >= end) {
+      return false;
+    }
+    std::vector<double> partitioned = boundaries;
+    partitioned.push_back(splitFrame);
+    std::sort(partitioned.begin(), partitioned.end());
+    partitioned.erase(std::unique(partitioned.begin(), partitioned.end()), partitioned.end());
+    const auto* right = cache->find(static_cast<int64_t>(splitFrame), prototype.key);
+    // The right partition may legitimately begin empty after the trim range closes; the old
+    // prototype still carries the stable key and paint, and its scan will skip that span.
+    if (right == nullptr) {
+      return BuildRecordRange(prototype, start, splitFrame, false, cache, clock, partitioned,
+                              options, shared, writer, result, warnings, depth + 1) &&
+             BuildRecordRange(prototype, splitFrame, end, last, cache, clock, partitioned, options,
+                              shared, writer, result, warnings, depth + 1);
+    }
+    return BuildRecordRange(prototype, start, splitFrame, false, cache, clock, partitioned, options,
+                            shared, writer, result, warnings, depth + 1) &&
+           BuildRecordRange(*right, splitFrame, end, last, cache, clock, partitioned, options,
+                            shared, writer, result, warnings, depth + 1);
+  }
+  if (skipRecord) {
+    return true;
+  }
+  if (!IncludeCompiledBounds(record, &result->fullTimeBounds)) {
+    return false;
+  }
+  result->records.push_back(std::move(record));
+  return true;
+}
+
 }  // namespace
 
 bool CompileSVGPreparedTracks(SVGExportSession* session, const std::string& layerPath,
@@ -2463,6 +2735,8 @@ bool CompileSVGPreparedTracks(SVGExportSession* session, const std::string& laye
     }
     std::vector<PreparedLeafSource> prototypes;
     std::vector<std::string> identities;
+    std::vector<std::string> representations;
+    std::vector<bool> trimLeaves;
     for (auto time : candidates) {
       const auto* leaves = cache->at(time);
       if (leaves == nullptr) {
@@ -2474,10 +2748,14 @@ bool CompileSVGPreparedTracks(SVGExportSession* session, const std::string& laye
         if (identity.empty()) {
           return false;
         }
+        auto representation = PrototypeShapeIdentity(leaf, budget->limits.maxGeometryPoints,
+                                                     options.animation.maxPositionError / 4, false);
+        bool trimLeaf = IsTrimGeometryLeaf(leaf, &writer);
         bool found = false;
         for (size_t index = 0; index < prototypes.size(); ++index) {
           if (prototypes[index].key == leaf.key) {
-            if (identities[index] != identity) {
+            if (identities[index] != identity &&
+                (!trimLeaves[index] || !trimLeaf || representations[index] != representation)) {
               return FailPrepared(budget, layerPath, layer->source,
                                   "source representation branch requires its exact event partition",
                                   warnings);
@@ -2489,23 +2767,17 @@ bool CompileSVGPreparedTracks(SVGExportSession* session, const std::string& laye
         if (!found) {
           prototypes.push_back(leaf);
           identities.push_back(std::move(identity));
+          representations.push_back(std::move(representation));
+          trimLeaves.push_back(trimLeaf);
         }
       }
     }
+    bool last = i + 2 == boundaries.size() && clock.loop == LoopMode::Once;
     for (const auto& prototype : prototypes) {
-      if (!budget->consume(SVGBudgetKind::GeneratedElements, 1, layerPath, layer->source) ||
-          !budget->consume(SVGBudgetKind::Samples, boundaries.size(), layerPath, layer->source)) {
+      if (!BuildRecordRange(prototype, start, end, last, cache, clock, boundaries, options, budget,
+                            &writer, result, warnings, 0)) {
         return false;
       }
-      PreparedActiveRange active = {start, end,
-                                    i + 2 == boundaries.size() && clock.loop == LoopMode::Once};
-      SVGPreparedCompiledRecord record;
-      if (!BuildBasicRecord(prototype, active, cache, clock, boundaries, options, budget, &writer,
-                            &record, warnings) ||
-          !IncludeCompiledBounds(record, &result->fullTimeBounds)) {
-        return false;
-      }
-      result->records.push_back(std::move(record));
     }
   }
   result->validEmpty = result->records.empty();
