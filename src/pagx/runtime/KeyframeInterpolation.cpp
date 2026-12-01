@@ -20,6 +20,7 @@
 #include <cmath>
 #include <limits>
 #include "pagx/runtime/BezierEasing.h"
+#include "pagx/runtime/EasingMath.h"
 #include "pagx/runtime/KeyframeEvaluator.h"
 
 namespace pagx {
@@ -27,17 +28,23 @@ namespace pagx {
 namespace {
 
 // normalized-v1 models the segment as the step response of a second-order system whose duration
-// is one normalized time unit. The natural frequency is derived from the damping ratio so that the
-// response is at rest at the end of the segment: for critical damping the displacement residual is
-// (1 + omega) * e^(-omega), and the decay below is the omega at which that residual reaches 1% of
-// the span. For zeta < 1 both the displacement and velocity envelopes decay as e^(-zeta * omega),
-// so the same constant bounds both; for zeta > 1 the slow mode decays as
-// e^(-(zeta - sqrt(zeta^2 - 1)) * omega) and the frequency is scaled by the inverse exponent.
-constexpr double SPRING_SETTLE_DECAY = 6.638;
+// is one normalized time unit. The natural frequency is derived from the damping ratio so that
+// the response envelope reaches 0.1% of the step at the end of the segment. The public Time and
+// settle entries use the same tolerance.
+constexpr double SPRING_SETTLE_TOLERANCE = 1.0e-3;
 
-// Bounce 1 maps to a damping ratio of zero, which never settles. Keep the response finite and the
-// endpoint normalization meaningful by flooring the damping ratio.
+// The underdamped and overdamped closed forms have removable singularities at zeta == 1.
+// Within this band the critical response is used so float inputs close to critical cannot
+// amplify the 1 / sqrt(1 - zeta^2) term.
+constexpr double NEAR_CRITICAL_DAMPING_RATIO = 1.0e-4;
+
+// Bounce 1 maps to a damping ratio of zero, which never settles. Keep the response finite by
+// flooring the damping ratio.
 constexpr double MIN_SPRING_DAMPING_RATIO = 0.05;
+
+bool IsNearCriticalDamping(double zeta) {
+  return std::fabs(zeta - 1.0) <= NEAR_CRITICAL_DAMPING_RATIO;
+}
 
 double ClampBounce(float bounce) {
   if (!std::isfinite(bounce)) {
@@ -47,15 +54,40 @@ double ClampBounce(float bounce) {
                     static_cast<double>(MaxSpringBounce));
 }
 
-double SpringNaturalFrequency(double zeta) {
+// Solves (1 + tau) * e^(-tau) = tolerance for the critical-damping settle time.
+double CriticalSettleFrequency() {
+  double low = 0.0;
+  double high = 1.0;
+  while ((1.0 + high) * std::exp(-high) > SPRING_SETTLE_TOLERANCE) {
+    high *= 2.0;
+  }
+  for (int i = 0; i < 80; ++i) {
+    double mid = (low + high) * 0.5;
+    if ((1.0 + mid) * std::exp(-mid) > SPRING_SETTLE_TOLERANCE) {
+      low = mid;
+    } else {
+      high = mid;
+    }
+  }
+  return (low + high) * 0.5;
+}
+
+// Returns the normalized frequency at which the response envelope reaches the settle tolerance at
+// a normalized time of one. Undamped springs never settle and return positive infinity.
+double NormalizedSpringFrequency(double zeta) {
+  if (!(zeta > 0.0)) {
+    return std::numeric_limits<double>::infinity();
+  }
+  if (IsNearCriticalDamping(zeta)) {
+    return CriticalSettleFrequency();
+  }
   if (zeta < 1.0) {
-    return SPRING_SETTLE_DECAY / zeta;
+    double damped = std::sqrt(1.0 - zeta * zeta);
+    return std::log(1.0 / (SPRING_SETTLE_TOLERANCE * damped)) / zeta;
   }
-  if (zeta > 1.0) {
-    // Equivalent to C / (zeta - sqrt(zeta^2 - 1)), written as the sum to avoid cancellation.
-    return SPRING_SETTLE_DECAY * (zeta + std::sqrt(zeta * zeta - 1.0));
-  }
-  return SPRING_SETTLE_DECAY;
+  double overdamped = std::sqrt(zeta * zeta - 1.0);
+  double amplitude = 0.5 * (1.0 + zeta / overdamped);
+  return std::log(amplitude / SPRING_SETTLE_TOLERANCE) / (zeta - overdamped);
 }
 
 // Unit step response. For normalized springs time is the normalized segment position in [0, 1];
@@ -63,6 +95,10 @@ double SpringNaturalFrequency(double zeta) {
 double SpringStepResponse(double zeta, double omega, double time) {
   if (time <= 0.0) {
     return 0.0;
+  }
+  if (IsNearCriticalDamping(zeta)) {
+    double decay = std::exp(-omega * time);
+    return 1.0 - decay * (1.0 + omega * time);
   }
   if (zeta < 1.0) {
     double damped = std::sqrt(1.0 - zeta * zeta);
@@ -89,14 +125,12 @@ double SolveNormalizedSpringEasing(double zeta, double progress) {
   if (progress >= 1.0) {
     return 1.0;
   }
-  double omega = SpringNaturalFrequency(zeta);
-  // Endpoint normalization pins e(0) = 0 and e(1) = 1 exactly while preserving the overshoot of
-  // the raw response between them.
-  double end = SpringStepResponse(zeta, omega, 1.0);
-  if (!std::isfinite(end) || std::fabs(end) < 1.0e-6) {
+  double omega = NormalizedSpringFrequency(zeta);
+  if (!std::isfinite(omega) || omega <= 0.0) {
     return progress;
   }
-  return SpringStepResponse(zeta, omega, progress) / end;
+  double value = SpringStepResponse(zeta, omega, progress);
+  return std::isfinite(value) ? value : progress;
 }
 
 // physical-v1 keeps the authored time base: progress is scaled by the segment duration in seconds,
@@ -179,7 +213,78 @@ double EvaluateSpringSettleDurationSeconds(const SpringEasing& spring) {
   if (zeta <= 0.0) {
     return std::numeric_limits<double>::infinity();
   }
-  return SpringNaturalFrequency(zeta) / omega;
+  return NormalizedSpringFrequency(zeta) / omega;
+}
+
+double SolveCubicBezierEasing(double p1x, double p1y, double p2x, double p2y, double progress) {
+  return SolveBezierEasing(p1x, p1y, p2x, p2y, progress);
+}
+
+std::optional<double> EvaluatePhysicalSpring(const SpringParameters& spring,
+                                             double elapsedSeconds) {
+  if (!std::isfinite(spring.stiffness) || !std::isfinite(spring.damping) ||
+      !std::isfinite(spring.mass) || spring.stiffness <= 0.0 || spring.mass <= 0.0 ||
+      spring.damping < 0.0 || !std::isfinite(elapsedSeconds)) {
+    return std::nullopt;
+  }
+  if (elapsedSeconds <= 0.0) {
+    return 0.0;
+  }
+  double zeta = spring.damping / (2.0 * std::sqrt(spring.stiffness * spring.mass));
+  double omega = std::sqrt(spring.stiffness / spring.mass);
+  if (!std::isfinite(zeta) || !std::isfinite(omega) || omega <= 0.0) {
+    return std::nullopt;
+  }
+  double value = SpringStepResponse(zeta, omega, elapsedSeconds);
+  if (!std::isfinite(value)) {
+    return std::nullopt;
+  }
+  return value;
+}
+
+std::optional<double> EvaluateTimeSpring(const SpringParameters& spring, double progress) {
+  if (!std::isfinite(spring.stiffness) || !std::isfinite(spring.damping) ||
+      !std::isfinite(spring.mass) || spring.stiffness <= 0.0 || spring.mass <= 0.0 ||
+      spring.damping <= 0.0 || !std::isfinite(progress)) {
+    return std::nullopt;
+  }
+  if (progress <= 0.0) {
+    return 0.0;
+  }
+  if (progress >= 1.0) {
+    return 1.0;
+  }
+  double zeta = spring.damping / (2.0 * std::sqrt(spring.stiffness * spring.mass));
+  if (!std::isfinite(zeta) || zeta <= 0.0) {
+    return std::nullopt;
+  }
+  double omega = NormalizedSpringFrequency(zeta);
+  if (!std::isfinite(omega) || omega <= 0.0) {
+    return std::nullopt;
+  }
+  double value = SpringStepResponse(zeta, omega, progress);
+  if (!std::isfinite(value)) {
+    return std::nullopt;
+  }
+  return value;
+}
+
+std::optional<double> SpringSettleDurationSeconds(const SpringParameters& spring) {
+  if (!std::isfinite(spring.stiffness) || !std::isfinite(spring.damping) ||
+      !std::isfinite(spring.mass) || spring.stiffness <= 0.0 || spring.mass <= 0.0 ||
+      spring.damping <= 0.0) {
+    return std::nullopt;
+  }
+  double zeta = spring.damping / (2.0 * std::sqrt(spring.stiffness * spring.mass));
+  double omega = std::sqrt(spring.stiffness / spring.mass);
+  if (!std::isfinite(zeta) || !std::isfinite(omega) || zeta <= 0.0 || omega <= 0.0) {
+    return std::nullopt;
+  }
+  double normalized = NormalizedSpringFrequency(zeta);
+  if (!std::isfinite(normalized) || normalized <= 0.0) {
+    return std::nullopt;
+  }
+  return normalized / omega;
 }
 
 }  // namespace pagx

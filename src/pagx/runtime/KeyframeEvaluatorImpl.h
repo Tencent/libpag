@@ -23,6 +23,7 @@
 #include <string>
 #include <vector>
 #include "pagx/nodes/Keyframe.h"
+#include "pagx/runtime/EasingMath.h"
 #include "pagx/runtime/KeyframeEvaluator.h"
 #include "pagx/runtime/Matrix3DDecompose.h"
 #include "pagx/runtime/MatrixDecompose.h"
@@ -189,9 +190,49 @@ static bool ResolveKeyframeSegment(const std::vector<Keyframe<T>>& keyframes, do
   }
   double rawT = (framePosition - leftTime) / span;
   double spanSeconds = frameRate > 0.0f ? span / static_cast<double>(frameRate) : 0.0;
-  *fraction = EvaluateKeyframeInterpolationProgress(
-      (*left)->interpolation, (*left)->bezierOut, (*right)->bezierIn, (*left)->spring, rawT,
-      spanSeconds);
+  *fraction =
+      EvaluateKeyframeInterpolationProgress((*left)->interpolation, (*left)->bezierOut,
+                                            (*right)->bezierIn, (*left)->spring, rawT, spanSeconds);
+  return true;
+}
+
+// Resolves the trailing physical spring segment at positions at or beyond the last keyframe.
+// Returns false when the last segment is not a physical spring or its parameters are invalid;
+// callers then keep the last keyframe value.
+template <typename T>
+static bool ResolveTrailingPhysicalSpring(const std::vector<Keyframe<T>>& keyframes,
+                                          double framePosition, float frameRate,
+                                          const Keyframe<T>** left, const Keyframe<T>** right,
+                                          double* progress) {
+  if (keyframes.size() < 2 || !(frameRate > 0.0f) || !std::isfinite(framePosition)) {
+    return false;
+  }
+  const Keyframe<T>& last = keyframes.back();
+  const Keyframe<T>& previous = keyframes[keyframes.size() - 2];
+  if (previous.interpolation != KeyframeInterpolationType::Spring ||
+      previous.spring.model != SpringEasingModel::PhysicalV1) {
+    return false;
+  }
+  double span = static_cast<double>(last.time) - static_cast<double>(previous.time);
+  if (!(span > 0.0)) {
+    return false;
+  }
+  double elapsedSeconds =
+      (framePosition - static_cast<double>(previous.time)) / static_cast<double>(frameRate);
+  if (!(elapsedSeconds > 0.0)) {
+    return false;
+  }
+  SpringParameters parameters = {static_cast<double>(previous.spring.stiffness),
+                                 static_cast<double>(previous.spring.damping),
+                                 static_cast<double>(previous.spring.mass)};
+  auto value = EvaluatePhysicalSpring(parameters, elapsedSeconds);
+  if (!value.has_value()) {
+    return false;
+  }
+  auto settle = SpringSettleDurationSeconds(parameters);
+  *progress = settle.has_value() && elapsedSeconds >= *settle ? 1.0 : *value;
+  *left = &previous;
+  *right = &last;
   return true;
 }
 
@@ -214,6 +255,13 @@ T EvaluateKeyframeSequence(const std::vector<Keyframe<T>>& keyframes, double fra
     return keyframes.front().value;
   }
   if (framePosition >= static_cast<double>(keyframes.back().time)) {
+    const Keyframe<T>* left = nullptr;
+    const Keyframe<T>* right = nullptr;
+    double progress = 0.0;
+    if (ResolveTrailingPhysicalSpring(keyframes, framePosition, frameRate, &left, &right,
+                                      &progress)) {
+      return LerpKeyframeValueWithMode<T>(left->value, right->value, progress, pivotInterpolation);
+    }
     return keyframes.back().value;
   }
   const Keyframe<T>* left = nullptr;
@@ -240,6 +288,13 @@ inline float EvaluatePerspectiveSequence(const std::vector<Keyframe<float>>& key
     return SanitizePerspectiveDistance(keyframes.front().value);
   }
   if (framePosition >= static_cast<double>(keyframes.back().time)) {
+    const Keyframe<float>* left = nullptr;
+    const Keyframe<float>* right = nullptr;
+    double progress = 0.0;
+    if (ResolveTrailingPhysicalSpring(keyframes, framePosition, frameRate, &left, &right,
+                                      &progress)) {
+      return MixPerspectiveDistance(left->value, right->value, static_cast<float>(progress));
+    }
     return SanitizePerspectiveDistance(keyframes.back().value);
   }
   const Keyframe<float>* left = nullptr;
