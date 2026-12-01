@@ -40,6 +40,7 @@
 #include "pagx/runtime/Drawable.h"
 #include "pagx/tgfx.h"
 #include "pagx/types/Matrix.h"
+#include "pagx/utils/Base64.h"
 #include "pagx/utils/ImportFormat.h"
 #include "pagx/utils/OutputView.h"
 #include "renderer/LayerBuilder.h"
@@ -171,7 +172,7 @@ static std::shared_ptr<PAGImage> DecodeImageNode(const Image* imageNode) {
   if (imageNode->data) {
     return PAGImage::MakeFromData(imageNode->data);
   }
-  if (imageNode->filePath.find("data:") == 0) {
+  if (IsDataUri(imageNode->filePath)) {
     return PAGImage::MakeFromDataURI(imageNode->filePath);
   }
   if (!imageNode->filePath.empty()) {

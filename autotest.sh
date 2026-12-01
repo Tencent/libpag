@@ -73,6 +73,16 @@ cp -R "$WORKSPACE/test/baseline" "$WORKSPACE/result/"
 cmake -S "$WORKSPACE" -B "$WORKSPACE/build" "${CMAKE_BACKEND_ARGS[@]}" \
       -DCMAKE_CXX_FLAGS="-fprofile-arcs -ftest-coverage -g -O0" \
       -DPAG_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Debug
+CACHE_DIR="$WORKSPACE/test/baseline/.cache/$BACKEND_NAME"
+EXPECTED_TOOLCHAIN=$(cat "$WORKSPACE/build/baseline-toolchain-Debug.txt")
+if [ ! -s "$CACHE_DIR/md5.json" ] || [ ! -s "$CACHE_DIR/toolchain.txt" ] ||
+   ! cmp -s "$WORKSPACE/test/baseline/version.json" "$CACHE_DIR/version.json" ||
+   ! awk -v expected="$EXPECTED_TOOLCHAIN" \
+     '{ sub(/\r$/, ""); if ($0 != expected) bad = 1 } END { exit (NR != 1 || bad) }' \
+     "$CACHE_DIR/toolchain.txt"; then
+  echo "Error: baseline cache for '$BACKEND_NAME' is incomplete or incompatible with '$EXPECTED_TOOLCHAIN'." >&2
+  exit 1
+fi
 cmake --build "$WORKSPACE/build" --target "PAGFullTest_$TARGET_SUFFIX" -- -j 12
 
 cd "$WORKSPACE/build"
