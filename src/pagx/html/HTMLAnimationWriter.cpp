@@ -4410,7 +4410,9 @@ std::string RangeGlyphDecls(const RangeSelectorGlyph& glyph, double factor) {
   std::string decls = {};
   AppendCssDecl(decls, "transform", transform);
   if (modifier->alpha < 1.0f) {
-    AppendCssDecl(decls, "opacity", CssFloatToString(1.0f + (modifier->alpha - 1.0f) * f));
+    // The runtime scales the alpha by |factor| and never past the range it started from.
+    float opacity = std::clamp(1.0f + (modifier->alpha - 1.0f) * std::abs(f), 0.0f, 1.0f);
+    AppendCssDecl(decls, "opacity", CssFloatToString(opacity));
   }
   return decls;
 }
@@ -4527,9 +4529,12 @@ std::string ModifierGlyphDecls(const RangeSelectorGlyph& glyph, const BundleChan
       }
       float width = EvalFloatChannel(chSet.modStrokeWidthCh, t, glyph.baseStrokeWidth);
       width = glyph.baseStrokeWidth + (width - glyph.baseStrokeWidth) * absF;
+      // `-webkit-text-stroke` takes a single colour, so the painter's own alpha has to ride in it:
+      // the static tag uses `ColorToRGBA(colour, stroke->alpha)` for the same reason.
       if (width > 0.0f) {
-        AppendCssDecl(decls, "-webkit-text-stroke",
-                      CssFloatToString(width) + "px " + ColorToRGBA(strokeColor));
+        AppendCssDecl(
+            decls, "-webkit-text-stroke",
+            CssFloatToString(width) + "px " + ColorToRGBA(strokeColor, glyph.baseStrokeAlpha));
       }
     }
   } else {
@@ -4546,11 +4551,11 @@ std::string ModifierGlyphDecls(const RangeSelectorGlyph& glyph, const BundleChan
     if (chSet.modStrokeWidthCh != nullptr && glyph.hasBaseStrokeWidth) {
       float width =
           EvalFloatChannel(chSet.modStrokeWidthCh, t, modifier->strokeWidth.value_or(0.0f));
-      if (glyph.hasBaseStrokeWidth) {
-        // Same mix, against the text's own stroke width rather than zero.
-        width = glyph.baseStrokeWidth + (width - glyph.baseStrokeWidth) * absF;
-      }
-      AppendCssDecl(decls, "stroke-width", CssFloatToString(width) + "px");
+      // Same mix, against the text's own stroke width rather than zero.
+      width = glyph.baseStrokeWidth + (width - glyph.baseStrokeWidth) * absF;
+      // A negative width is not a valid CSS length: the declaration would be dropped and the tag's
+      // authored width would paint an outline the runtime does not draw.
+      AppendCssDecl(decls, "stroke-width", CssFloatToString(std::max(width, 0.0f)) + "px");
     }
   }
   // An animated modifier alpha owns the glyph's opacity for the whole rule, so the stop has to say

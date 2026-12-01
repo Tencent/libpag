@@ -1591,9 +1591,11 @@ void HTMLWriter::writeTextModifier(HTMLBuilder& out, const std::vector<GeoInfo>&
               record.hasBaseFillColor = true;
               record.baseFillColor = static_cast<const SolidColor*>(fill->color)->color;
             }
+            record.baseFillAlpha = fill != nullptr ? fill->alpha : 1.0f;
             if (stroke != nullptr) {
               record.hasBaseStrokeWidth = true;
               record.baseStrokeWidth = stroke->width;
+              record.baseStrokeAlpha = stroke->alpha;
               if (stroke->color && stroke->color->nodeType() == NodeType::SolidColor) {
                 record.hasBaseStrokeColor = true;
                 record.baseStrokeColor = static_cast<const SolidColor*>(stroke->color)->color;
@@ -1899,9 +1901,11 @@ void HTMLWriter::writeTextModifier(HTMLBuilder& out, const std::vector<GeoInfo>&
               record.hasBaseFillColor = true;
               record.baseFillColor = static_cast<const SolidColor*>(fill->color)->color;
             }
+            record.baseFillAlpha = fill != nullptr ? fill->alpha : 1.0f;
             if (stroke != nullptr) {
               record.hasBaseStrokeWidth = true;
               record.baseStrokeWidth = stroke->width;
+              record.baseStrokeAlpha = stroke->alpha;
               if (stroke->color && stroke->color->nodeType() == NodeType::SolidColor) {
                 record.hasBaseStrokeColor = true;
                 record.baseStrokeColor = static_cast<const SolidColor*>(stroke->color)->color;

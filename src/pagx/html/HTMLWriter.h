@@ -492,6 +492,11 @@ class HTMLWriterContext {
       Color baseStrokeColor = {};
       bool hasBaseStrokeWidth = false;
       float baseStrokeWidth = 0.0f;
+      // The painter alphas the static tag carries outside the colour: `fill-opacity` is
+      // `fill->alpha * colour.alpha` and `stroke-opacity` is `stroke->alpha * colour.alpha`, while a
+      // modifier only modulates the colour. A frame that repaints the glyph has to keep the products.
+      float baseFillAlpha = 1.0f;
+      float baseStrokeAlpha = 1.0f;
       std::string id = {};
     };
     // Text -> the left/top the exported tag was placed at, so an animated `x` / `y` channel can
@@ -787,7 +792,6 @@ class HTMLWriter {
     bool paintOrderStrokeFill = false;
   };
   static TextStrokeCss ResolveTextStrokeCss(float width, StrokeAlign align, bool hasFill);
-
   // For vertical-writing-mode TextBoxes, inserts a literal '\n' (which the HTML emit path
   // turns into `<br>`) before every glyph that tgfx placed into a new column. Without this,
   // Chromium re-runs its own line-break algorithm on the raw text and — lacking PAGX's UAX-14
