@@ -1610,7 +1610,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_WritingModeVertical) {
 
   options.textMode = pagx::SVGTextExportMode::Native;
   auto svg = pagx::SVGExporter::ToSVG(*doc, options);
-  EXPECT_NE(svg.find("writing-mode=\"vertical-rl\""), std::string::npos);
+  EXPECT_NE(svg.find("writing-mode=\"vertical-rl\""), std::string::npos) << svg;
   SaveFile(svg, "PAGXSVGTest/svg_export_writing_mode_vertical.svg");
 }
 
@@ -3338,7 +3338,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_FilterCombinationDropShadowPlusBlur) {
   EXPECT_NE(svg.find("stdDeviation=\"4 8\""), std::string::npos);
 }
 
-PAGX_TEST(PAGXSVGTest, SVGExport_ConvertTextToPathDisabled) {
+PAGX_TEST(PAGXSVGTest, SVGExport_FidelitySystemFontUsesOutlines) {
   // Exercises native <text> emission path (writeText) for a Text without authored glyphs.
   auto doc = pagx::PAGXDocument::Make(300, 100);
   auto* layer = doc->makeNode<pagx::Layer>();
@@ -3361,10 +3361,12 @@ PAGX_TEST(PAGXSVGTest, SVGExport_ConvertTextToPathDisabled) {
 
   pagx::SVGExporter::Options opts;
   auto svg = pagx::SVGExporter::ToSVG(*doc, opts);
-  EXPECT_NE(svg.find("<text"), std::string::npos);
-  EXPECT_NE(svg.find("Native"), std::string::npos);
-  EXPECT_NE(svg.find("font-style=\"italic\""), std::string::npos);
-  EXPECT_NE(svg.find("letter-spacing="), std::string::npos);
+  // Fidelity consumes the final shaped glyphs; a system font has no supplied resource, so the
+  // exporter keeps the real outlines instead of re-shaping the string in the viewer.
+  EXPECT_NE(svg.find("<path"), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("<text"), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("@font-face"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("fill=\"rgb(10%,10%,10%)\""), std::string::npos) << svg;
 }
 
 PAGX_TEST(PAGXSVGTest, SVGExport_InvisibleLayerSkipped) {
@@ -9047,7 +9049,12 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextModifierOverridePixels) {
   doc->layers.push_back(layer);
   doc->applyLayout();
 
-  auto pixel = RenderSVGPixel(context, pagx::SVGExporter::ToSVG(*doc), 30, 30);
+  pagx::SVGExporter::Options options = {};
+  // The round-trip renderer has no WOFF2 decoder, so this pixel gate asks for outlines.
+  options.embedFontsAsWoff2 = false;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  SaveFile(svg, "PAGXSVGTest/svg_export_text_modifier_override.svg");
+  auto pixel = RenderSVGPixel(context, svg, 30, 30);
   ASSERT_EQ(pixel.size(), 4u);
   EXPECT_NEAR(pixel[0], 128, 4);
   EXPECT_NEAR(pixel[1], 0, 4);
@@ -9087,8 +9094,10 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextModifierAlphaAndAccumulationPixels) {
     return doc;
   };
 
+  pagx::SVGExporter::Options options = {};
+  options.embedFontsAsWoff2 = false;
   auto halfAlpha = makeDoc(0.5f, 0.5f, false);
-  auto pixel = RenderSVGPixel(context, pagx::SVGExporter::ToSVG(*halfAlpha), 30, 30);
+  auto pixel = RenderSVGPixel(context, pagx::SVGExporter::ToSVG(*halfAlpha, options), 30, 30);
   ASSERT_EQ(pixel.size(), 4u);
   EXPECT_NEAR(pixel[0], 64, 4);
   EXPECT_NEAR(pixel[1], 0, 4);
@@ -9096,7 +9105,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextModifierAlphaAndAccumulationPixels) {
   EXPECT_NEAR(pixel[3], 159, 4);
 
   auto fullOverride = makeDoc(0.5f, 1.0f, false);
-  pixel = RenderSVGPixel(context, pagx::SVGExporter::ToSVG(*fullOverride), 30, 30);
+  pixel = RenderSVGPixel(context, pagx::SVGExporter::ToSVG(*fullOverride, options), 30, 30);
   ASSERT_EQ(pixel.size(), 4u);
   EXPECT_NEAR(pixel[0], 128, 4);
   EXPECT_NEAR(pixel[1], 0, 4);
@@ -9104,7 +9113,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextModifierAlphaAndAccumulationPixels) {
   EXPECT_NEAR(pixel[3], 128, 4);
 
   auto accumulated = makeDoc(1.0f, 0.5f, true);
-  pixel = RenderSVGPixel(context, pagx::SVGExporter::ToSVG(*accumulated), 30, 30);
+  pixel = RenderSVGPixel(context, pagx::SVGExporter::ToSVG(*accumulated, options), 30, 30);
   ASSERT_EQ(pixel.size(), 4u);
   EXPECT_NEAR(pixel[0], 64, 4);
   EXPECT_NEAR(pixel[1], 128, 4);
@@ -9172,14 +9181,18 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextModifierAppliesPerGlyphRange) {
   doc->layers.push_back(layer);
   doc->applyLayout();
 
-  auto pixel = RenderSVGPixel(context, pagx::SVGExporter::ToSVG(*doc), 30, 30);
+  pagx::SVGExporter::Options options = {};
+  options.embedFontsAsWoff2 = false;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  SaveFile(svg, "PAGXSVGTest/svg_export_text_modifier_range.svg");
+  auto pixel = RenderSVGPixel(context, svg, 30, 30);
   ASSERT_EQ(pixel.size(), 4u);
   EXPECT_NEAR(pixel[0], 255, 4);
   EXPECT_NEAR(pixel[1], 0, 4);
   EXPECT_NEAR(pixel[2], 0, 4);
   EXPECT_NEAR(pixel[3], 255, 4);
 
-  pixel = RenderSVGPixel(context, pagx::SVGExporter::ToSVG(*doc), 50, 30);
+  pixel = RenderSVGPixel(context, svg, 50, 30);
   ASSERT_EQ(pixel.size(), 4u);
   EXPECT_NEAR(pixel[0], 0, 4);
   EXPECT_NEAR(pixel[1], 0, 4);
@@ -9554,12 +9567,11 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextPathEmitsPlacedGlyphs) {
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
   EXPECT_EQ(svg.find("data:image/png"), std::string::npos);
-  EXPECT_EQ(svg.find("<text"), std::string::npos);
-  size_t pathCount = 0;
-  for (size_t pos = svg.find("<path"); pos != std::string::npos; pos = svg.find("<path", pos + 1)) {
-    ++pathCount;
-  }
-  EXPECT_EQ(pathCount, 3u);
+  // Fidelity keeps the final glyph run: the three placed glyphs become one anchored <text> whose
+  // x list carries the TextPath margins instead of three separate outlines.
+  EXPECT_NE(svg.find("<text"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("x=\"10 30 50"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("font-family=\"pagx-font-"), std::string::npos) << svg;
 }
 
 // ST27: tgfx clamps zero / negative axes to a 5e-3 micro contour for stroke, while a fill on that
@@ -10775,12 +10787,12 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextPathForceSpansTexts) {
   ASSERT_FALSE(svg.empty()) << svg;
   // Two advances of 20 on a 100-long path with zero margins place the anchors at x=10 and x=90,
   // so the second glyph shifts by 80 relative to the first instead of restarting at the margin.
-  EXPECT_NE(svg.find("matrix(1,0,0,1,80,0)"), std::string::npos) << svg;
-  size_t glyphCount = 0;
-  for (size_t pos = svg.find("<path"); pos != std::string::npos; pos = svg.find("<path", pos + 1)) {
-    ++glyphCount;
+  EXPECT_NE(svg.find("x=\"80\""), std::string::npos) << svg;
+  size_t textCount = 0;
+  for (size_t pos = svg.find("<text"); pos != std::string::npos; pos = svg.find("<text", pos + 1)) {
+    ++textCount;
   }
-  EXPECT_EQ(glyphCount, 2u) << svg;
+  EXPECT_EQ(textCount, 2u) << svg;
 }
 
 // R03: Native keeps the authored string only while the actual glyph layout follows the run's own

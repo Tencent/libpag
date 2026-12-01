@@ -6676,37 +6676,6 @@ static bool HasVerticalJustifyTextBox(const std::vector<Element*>& elements) {
   return false;
 }
 
-static bool HasUnshapedText(const std::vector<Element*>& elements) {
-  for (const auto* element : elements) {
-    if (element == nullptr) {
-      continue;
-    }
-    switch (element->nodeType()) {
-      case NodeType::Text:
-        if (static_cast<const Text*>(element)->glyphRuns.empty()) {
-          return true;
-        }
-        break;
-      case NodeType::TextPath:
-      case NodeType::TextModifier:
-        return true;
-      case NodeType::TextBox:
-        if (HasUnshapedText(static_cast<const TextBox*>(element)->elements)) {
-          return true;
-        }
-        break;
-      case NodeType::Group:
-        if (HasUnshapedText(static_cast<const Group*>(element)->elements)) {
-          return true;
-        }
-        break;
-      default:
-        break;
-    }
-  }
-  return false;
-}
-
 // A modifier-only TextBox contributes padding and writing-mode that the layout pass applies to the
 // authored string; prepared glyphs do not carry them, so the prepared text emission applies both.
 static void CollectModifierTextScopes(
@@ -6742,6 +6711,40 @@ static void CollectModifierTextScopes(
         break;
     }
   }
+}
+
+// Fidelity must consume the final shaped glyphs; only Native keeps the readable string, and only
+// when the viewer can reproduce the layout. A Text without authored glyphRuns still has runtime
+// glyphs, so the split follows the export mode rather than the presence of glyphRuns.
+static bool HasUnshapedText(const std::vector<Element*>& elements) {
+  for (const auto* element : elements) {
+    if (element == nullptr) {
+      continue;
+    }
+    switch (element->nodeType()) {
+      case NodeType::Text:
+        if (static_cast<const Text*>(element)->glyphRuns.empty()) {
+          return true;
+        }
+        break;
+      case NodeType::TextPath:
+      case NodeType::TextModifier:
+        return true;
+      case NodeType::TextBox:
+        if (HasUnshapedText(static_cast<const TextBox*>(element)->elements)) {
+          return true;
+        }
+        break;
+      case NodeType::Group:
+        if (HasUnshapedText(static_cast<const Group*>(element)->elements)) {
+          return true;
+        }
+        break;
+      default:
+        break;
+    }
+  }
+  return false;
 }
 
 // Native text keeps the readable string and the run's enclosing transforms; prepared draws bake
@@ -6785,8 +6788,8 @@ bool SVGWriter::canEmitPreparedContents(const Layer* layer) const {
   // shaping, line layout, modifiers, paths and the authored-string text forms, while prepared draws
   // exist to carry shaped glyph verbs.
   bool contentAnimated = HasContentAnimation(_animWriter, layer);
-  if (!contentAnimated && (HasUnshapedText(layer->contents) ||
-                           (_nativeText && HasShapedTextInTextBox(layer->contents, false)))) {
+  if (!contentAnimated && _nativeText &&
+      (HasUnshapedText(layer->contents) || HasShapedTextInTextBox(layer->contents, false))) {
     return false;
   }
   if (!contentAnimated) {
