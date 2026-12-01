@@ -5216,7 +5216,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_ZeroDensityNoiseChannelIsNoOp) {
 }
 
 // 5B: an animated fill plus inside stroke emits separate fill and stroke elements. The fill keeps
-// the authored extent while the stroke applies the half-width inset on every frame.
+// the authored extent while the stroke keeps a doubled vector width clipped to the inset outline,
+// so both the fill and the inner geometry animate on every frame.
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimatedInsideStrokeSplitsGeometry) {
   pagx::Rectangle* rect = nullptr;
   pagx::Stroke* stroke = nullptr;
@@ -5237,15 +5238,19 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimatedInsideStrokeSplitsGeometry) {
   while ((pos = svg.find("<rect", pos + 1)) != std::string::npos) {
     ++rectCount;
   }
-  EXPECT_EQ(rectCount, 2u);
-  EXPECT_NE(svg.find("width=\"100\""), std::string::npos);
-  EXPECT_NE(svg.find("width=\"80\""), std::string::npos);
+  // Inside alignment keeps the authored fill plus a doubled vector stroke clipped by the inner
+  // outline, so the clip and the stroke carry the same animated inner geometry.
+  EXPECT_EQ(rectCount, 3u);
+  EXPECT_NE(svg.find("clip-path=\"url(#clip"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("stroke-width=\"40\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("values=\"100;60\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("values=\"80;40\""), std::string::npos) << svg;
   size_t widthTrackCount = 0;
   pos = std::string::npos;
   while ((pos = svg.find("attributeName=\"width\"", pos + 1)) != std::string::npos) {
     ++widthTrackCount;
   }
-  EXPECT_EQ(widthTrackCount, 2u);
+  EXPECT_EQ(widthTrackCount, 3u);
 }
 
 // D1: Default takes the first declared timeline even when it is a StateMachine; it is rejected

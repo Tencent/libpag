@@ -412,6 +412,9 @@ bool SVGPreparedEmitter::prepareGeometry(const tgfx::Path& original, const tgfx:
     if (paint.strokeAlign != tgfx::StrokeAlign::Center) {
       stroke.width *= 2;
     }
+    // Glyph outlines keep the authored vector stroke with a clip/mask; other paths bake the
+    // half-width contour because a clip can change their fill rule or dash coverage.
+    const bool glyphSource = authoredText(currentSourceTag) != nullptr;
     geometry->coverage = geometry->path;
     if (!std::isfinite(stroke.width) || !stroke.applyToPath(&geometry->coverage, resolutionScale)) {
       return report("prepared-stroke-failed", "Prepared stroke expansion failed.", true);
@@ -432,7 +435,8 @@ bool SVGPreparedEmitter::prepareGeometry(const tgfx::Path& original, const tgfx:
         }
       }
     } else if (paint.strokeAlign == tgfx::StrokeAlign::Inside) {
-      if (alignmentPrimitiveHost && (currentSourceIsRectangle || currentSourceIsEllipse)) {
+      if (glyphSource ||
+          (alignmentPrimitiveHost && (currentSourceIsRectangle || currentSourceIsEllipse))) {
         geometry->svgStroke = true;
         geometry->needsAlignmentClip = true;
         geometry->alignmentClip = original;
@@ -440,7 +444,8 @@ bool SVGPreparedEmitter::prepareGeometry(const tgfx::Path& original, const tgfx:
         geometry->coverage.addPath(original, tgfx::PathOp::Intersect);
       }
     } else if (paint.strokeAlign == tgfx::StrokeAlign::Outside) {
-      if (alignmentPrimitiveHost && (currentSourceIsRectangle || currentSourceIsEllipse)) {
+      if (glyphSource ||
+          (alignmentPrimitiveHost && (currentSourceIsRectangle || currentSourceIsEllipse))) {
         geometry->svgStroke = true;
         geometry->needsAlignmentClip = true;
         geometry->alignmentClip = original;
@@ -530,8 +535,8 @@ bool SVGPreparedEmitter::emitStops(const tgfx::VectorColorSnapshot& source) {
       const auto* authoredSource = AuthoredColorSource(currentPainter);
       if (IsGradientSource(authoredSource)) {
         const auto* gradient = static_cast<const Gradient*>(authoredSource);
-        if (gradient->colorStops.size() == source.colors.size() && index < gradient->colorStops.size() &&
-            gradient->colorStops[index] != nullptr &&
+        if (gradient->colorStops.size() == source.colors.size() &&
+            index < gradient->colorStops.size() && gradient->colorStops[index] != nullptr &&
             gradient->colorStops[index]->color.colorSpace == ColorSpace::DisplayP3) {
           p3Value = DisplayP3ColorString(AuthoredP3Color(gradient->colorStops[index]->color));
         }
@@ -652,9 +657,10 @@ bool SVGPreparedEmitter::preparePaint(const tgfx::VectorPaintSnapshot& snapshot,
                                    currentPainter->nodeType() == NodeType::Stroke)) {
       const auto* authoredSource = AuthoredColorSource(currentPainter);
       if (authoredSource != nullptr && authoredSource->nodeType() == NodeType::SolidColor &&
-          static_cast<const SolidColor*>(authoredSource)->color.colorSpace == ColorSpace::DisplayP3) {
-        value->p3Value =
-            DisplayP3ColorString(AuthoredP3Color(static_cast<const SolidColor*>(authoredSource)->color));
+          static_cast<const SolidColor*>(authoredSource)->color.colorSpace ==
+              ColorSpace::DisplayP3) {
+        value->p3Value = DisplayP3ColorString(
+            AuthoredP3Color(static_cast<const SolidColor*>(authoredSource)->color));
       }
     }
     return true;
@@ -1506,7 +1512,8 @@ bool SVGPreparedEmitter::emitAlignmentClip(const Geometry& geometry, std::string
     return false;
   }
   const bool inverse = geometry.alignmentClip.isInverseFillType();
-  *isMask = inverse && alignmentPrimitiveHost && currentSourceIsEllipse;
+  const bool glyph = authoredText(currentSourceTag) != nullptr;
+  *isMask = inverse && (glyph || (alignmentPrimitiveHost && currentSourceIsEllipse));
   if (*isMask) {
     // An animated ellipse keeps its element outside the shape: the doubled stroke is masked by a
     // white window with the authored ellipse punched out, matching the authored mask structure.
@@ -1515,7 +1522,7 @@ bool SVGPreparedEmitter::emitAlignmentClip(const Geometry& geometry, std::string
       return report("prepared-coverage-unbounded",
                     "Inverse geometry requires a finite coverage window.", true);
     }
-    *id = nextDefinition("mask");
+    *id = nextDefinition(glyph ? "glyphStrokeMask" : "mask");
     if (!open(*defs, "mask")) {
       return false;
     }
@@ -1548,7 +1555,7 @@ bool SVGPreparedEmitter::emitAlignmentClip(const Geometry& geometry, std::string
     window.addPath(clipGeometry.alignmentClip, tgfx::PathOp::Intersect);
     clipGeometry.path = window;
   }
-  *id = nextDefinition("clip");
+  *id = nextDefinition(glyph ? "glyphStrokeClip" : "clip");
   if (!open(*defs, "clipPath")) {
     return false;
   }

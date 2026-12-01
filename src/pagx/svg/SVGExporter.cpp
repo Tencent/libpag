@@ -6707,9 +6707,8 @@ static bool HasPaddingTextBox(const std::vector<Element*>& elements) {
     }
     if (element->nodeType() == NodeType::TextBox) {
       const auto* box = static_cast<const TextBox*>(element);
-      if (box->elements.empty() &&
-          (box->padding.left != 0 || box->padding.top != 0 || box->padding.right != 0 ||
-           box->padding.bottom != 0)) {
+      if (box->elements.empty() && (box->padding.left != 0 || box->padding.top != 0 ||
+                                    box->padding.right != 0 || box->padding.bottom != 0)) {
         return true;
       }
       if (HasPaddingTextBox(box->elements)) {
@@ -6717,6 +6716,24 @@ static bool HasPaddingTextBox(const std::vector<Element*>& elements) {
       }
     } else if (element->nodeType() == NodeType::Group) {
       if (HasPaddingTextBox(static_cast<const Group*>(element)->elements)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// A singular group transform collapses prepared draws to empty coverage, but the authored element
+// still exists; the vector writer keeps the singular matrix and the authored paints.
+static bool HasSingularGroup(const std::vector<Element*>& elements) {
+  for (const auto* element : elements) {
+    if (element == nullptr) {
+      continue;
+    }
+    if (element->nodeType() == NodeType::Group || element->nodeType() == NodeType::TextBox) {
+      const auto* group = static_cast<const Group*>(element);
+      bool singular = group->scale.x == 0 || group->scale.y == 0;
+      if (singular || HasSingularGroup(group->elements)) {
         return true;
       }
     }
@@ -6765,12 +6782,11 @@ bool SVGWriter::canEmitPreparedContents(const Layer* layer) const {
   // shaping, line layout, modifiers, paths and the authored-string text forms, while prepared draws
   // exist to carry shaped glyph verbs.
   bool contentAnimated = HasContentAnimation(_animWriter, layer);
-  if (HasPaddingTextBox(layer->contents)) {
+  if (HasSingularGroup(layer->contents) || HasPaddingTextBox(layer->contents)) {
     return false;
   }
-  if (!contentAnimated &&
-      (HasUnshapedText(layer->contents) ||
-       (_nativeText && HasShapedTextInTextBox(layer->contents, false)))) {
+  if (!contentAnimated && (HasUnshapedText(layer->contents) ||
+                           (_nativeText && HasShapedTextInTextBox(layer->contents, false)))) {
     return false;
   }
   if (!contentAnimated) {
