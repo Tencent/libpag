@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- Tests: a RoundCorner radius sharing one <path> with the box's width, height and position. Every
-     channel feeds the same per-frame `d`, so none of them may be dropped by the corner route.
-     Target: Composite  Channel: radius,size.width,size.height,position.x  Type: float
+     channel feeds the same per-frame `d`, so none of them may be dropped by the corner route. The
+     co-driven box channels are declared by composite/05_geometry; this case claims the radius.
+     Target: RoundCorner  Channel: radius  Type: float
      Ref: - -->
 <pagx width="320" height="240">
   <Layer left="0" right="0" top="0" bottom="0">

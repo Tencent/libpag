@@ -1,3 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Tests: a hold key on one channel beside a linear one on the same target. One stop carries one
+     timing function, so the hold is pinned a frame before its end instead of stepping the rule.
+     Target: Layer  Channel: x,alpha  Type: mixed
+     Ref: - -->
 <pagx width="320" height="200">
   <Layer left="0" right="0" top="0" bottom="0">
     <Rectangle left="0" right="0" top="0" bottom="0"/>

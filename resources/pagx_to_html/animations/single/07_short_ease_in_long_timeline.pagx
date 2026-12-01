@@ -1,3 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Tests: an eased segment that occupies a small part of a much longer timeline. The curve
+     belongs to its own segment, so the stops outside it must not inherit its easing.
+     Target: Layer  Channel: x,y  Type: float
+     Ref: - -->
 <pagx width="320" height="200">
   <Layer left="0" right="0" top="0" bottom="0">
     <Rectangle left="0" right="0" top="0" bottom="0"/>

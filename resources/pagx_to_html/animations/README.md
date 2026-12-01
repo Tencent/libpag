@@ -2,16 +2,17 @@
 
 本目录是导出器动画能力的**验收基线**：每条可动画通道都要有对应用例，用例通过逐帧比对 PAGX 参考渲染来判定。
 
-当前状态：**189 条用例（supported 126 / exempt 59，通道全集 185），整体平均 SSIM 0.9915**。
+当前状态：**236 条用例，覆盖 185 条可动画通道（31 个节点类型），全量平均 SSIM 0.9875**。（数字由 `python3 tools/anim_coverage.py --check` 与一次全量评测给出，改动语料后需同步。）
 
 ## 1. 判定标准
 
 - **一条可动画通道 ⇒ 至少一条用例**；用例不需要声明期望，**存在即代表导出器承诺实现它**。
-- **判定分档**：`≥ 0.999` 完全还原、`≥ 0.99` 略有差异、其余差异较大（以 `min` 与 `mean` 中更严的一档为准）。
+- **判定分档**：`≥ 0.999` 完全还原、`≥ 0.99` 略有差异、其余差异较大（逐帧 SSIM 取 `mean`）。
 - **含文本节点的用例按另一条曲线**：`≥ 0.99` 完全还原、`≥ 0.96` 略有差异、其余差异较大。原因是两套渲染器
   的字形轮廓本就不同——PAGX 填充带 hint 的轮廓、fauxBold 时再并上一个描边，浏览器用自己的字面栅格化、
   fauxBold 时用 `-webkit-text-stroke` 描边——文本用例的静态天花板通常落在 0.95–0.99，用非文本的 0.999
-  曲线判定会把渲染策略差异记成导出缺陷。同理，含文本用例若"动画路线与静态路线在同一状态的得分差
+  曲线判定会把渲染策略差异记成导出缺陷。同理，含文本用例若「动画路线与静态路线在同一状态的得分差」
+  超出同档阈值，按导出缺陷处理。
 - **`composite/` 用例**只验证多个通道能否共存（必须导出关键帧），分数仅记录、不设阈值。
 - **每个通道至少出现在一条 composite 用例里**，否则视为覆盖缺口。
 - **豁免**：CSS 这一期做不了的通道不进用例，改为登记在 `tools/anim_coverage.py`，并打四类标签之一——
@@ -93,7 +94,7 @@ node tools/html-snapshot/eval-animation/run.js --source pagx -r \
 node tools/html-snapshot/eval-animation/run.js --source pagx -r \
      --corpus resources/pagx_to_html/animations --only text/07 --out <输出目录>
 
-# 覆盖校验：通道是否都有用例、Expect 是否与导出一致、fixture 是否是合法 XML
+# 覆盖校验：通道是否都有用例、用例头部声明的通道是否真的在注册表里、fixture 是否是合法 XML
 python3 tools/anim_coverage.py --check
 ```
 
@@ -239,11 +240,20 @@ python3 tools/anim_coverage.py --check
 
 **评测口径**：`run.js` 只在 `[0, duration)` 内取 8 个样本，因此上表右侧的分歧不会被采样到；这条不变式是它的替代守卫。
 
-## single/ · 单缺陷最小构造
+## 10. single/ · 单缺陷最小构造
 
 `single/` 目录存放只含一个缺陷形状的最小构造，与 `composite/`（多个缺陷相互作用）相对；两者都并入正式覆盖统计与全量评测：
 
 | 用例 | 固定什么 |
 | --- | --- |
 | `01_filter_inner_then_blur` | 残差阶段（内阴影）在可动画阶段（模糊）**之前**时的链序 |
-| `02_filter_blur_then_inner` | 残影阶段在**之后**时的链序 |
+| `02_filter_blur_then_inner` | 残差阶段在**之后**时的链序 |
+| `03_star_fractional_point_count` | Polystar 的 `pointCount` 取整（5.1 与 5.9 画同一形状） |
+| `04_repeater_from_zero` | Repeater 的 `copies` 从 0 起步：副本要先存在，行才能长出来 |
+| `05_text_own_stroke_width` | Text 自带 Stroke 的宽度动画（不是 TextModifier 的描边） |
+| `06_group_opacity_false_alpha` | `groupOpacity="false"` 时 alpha 逐 paint 相乘，而不是整组合成一次 |
+| `07_short_ease_in_long_timeline` | 长时间线里一小段带缓动的位移，缓动不外溢到其它段 |
+| `08_hold_next_to_linear` | 同一目标上 hold 与 linear 相邻时的 stop 钉定 |
+| `09_mask_hold_point` | 遮罩点上的 hold 键：顶点跳到下一键而不是慢慢爬过去 |
+| `10_two_animations_one_target` | 两个 `<Animation>` 分别驱动同一图层：都要进同一条规则 |
+| `11_group_alpha_from_zero` | Group 的 alpha 从 0 渐入，与 per-paint alpha 的乘算一致 |

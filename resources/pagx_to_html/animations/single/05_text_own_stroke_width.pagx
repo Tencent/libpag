@@ -1,3 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Tests: a Text's own Stroke width animating. The glyph outline is the text's stroke, not a
+     modifier's, so the frame has to rewrite `stroke-width` on the glyph instead of inventing one.
+     Target: Stroke  Channel: width  Type: float
+     Ref: - -->
 <pagx width="320" height="200">
   <Layer left="0" right="0" top="0" bottom="0">
     <Rectangle left="0" right="0" top="0" bottom="0"/>
