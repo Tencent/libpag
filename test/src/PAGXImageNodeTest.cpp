@@ -19,6 +19,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "pagx/PAGComposition.h"
 #include "pagx/PAGImage.h"
 #include "pagx/PAGScene.h"
 #include "pagx/PAGXDocument.h"
@@ -324,6 +325,57 @@ PAGX_TEST(PAGXImageNodeTest, LoadImageByIdUsesThisDocumentIndexOnly) {
   EXPECT_FALSE(doc->loadImageById("childImg", hostImage));
   EXPECT_FALSE(doc->loadImageById("missing", hostImage));
   EXPECT_FALSE(doc->loadImageById("slot", hostImage));
+}
+
+/**
+ * Test case: injecting into a node owned by an external composition document refreshes the runtime
+ * image inside the parent scene, which requires the image cache of the sub-document to be
+ * invalidated as well.
+ */
+PAGX_TEST(PAGXImageNodeTest, ExternalDocumentInjectionRefreshesScene) {
+  std::string childXML =
+      "<pagx width=\"100\" height=\"100\">\n"
+      "  <Layer id=\"childLayer\" width=\"100\" height=\"100\">\n"
+      "    <Rectangle width=\"100\" height=\"100\"/>\n"
+      "    <Fill>\n"
+      "      <ImagePattern id=\"childPat\" image=\"child.png\"/>\n"
+      "    </Fill>\n"
+      "  </Layer>\n"
+      "</pagx>\n";
+  auto doc = pagx::PAGXImporter::FromXML(MakeHostXML());
+  ASSERT_TRUE(doc != nullptr);
+  ASSERT_TRUE(doc->loadFileData("child.pagx", MakePAGXData(childXML)));
+  auto* slot = doc->findNode<pagx::Layer>("slot");
+  ASSERT_TRUE(slot != nullptr);
+  ASSERT_TRUE(slot->externalDoc != nullptr);
+  auto* childDoc = slot->externalDoc.get();
+  auto* pattern = childDoc->findNode<pagx::ImagePattern>("childPat");
+  ASSERT_TRUE(pattern != nullptr);
+  ASSERT_TRUE(pattern->image != nullptr);
+
+  auto scene = pagx::PAGScene::Make(doc);
+  ASSERT_TRUE(scene != nullptr);
+  auto* slotComposition =
+      static_cast<pagx::PAGComposition*>(scene->rootComposition()->children[0].get());
+  ASSERT_TRUE(slotComposition != nullptr);
+  ASSERT_TRUE(slotComposition->binding != nullptr);
+
+  auto hostImage =
+      pagx::PAGImage::MakeFromPath(ProjectPath::Absolute("resources/apitest/rotation.jpg"));
+  ASSERT_TRUE(hostImage != nullptr);
+  auto expectedTgfx = pagx::LayerBuilder::GetTGFXImage(hostImage);
+  ASSERT_TRUE(expectedTgfx != nullptr);
+  EXPECT_TRUE(doc->loadImage(pattern->image, hostImage));
+
+  auto* refreshedComposition =
+      static_cast<pagx::PAGComposition*>(scene->rootComposition()->children[0].get());
+  ASSERT_TRUE(refreshedComposition != nullptr);
+  ASSERT_TRUE(refreshedComposition->binding != nullptr);
+  auto tgfxPattern = refreshedComposition->binding->get<tgfx::ImagePattern>(pattern);
+  ASSERT_TRUE(tgfxPattern != nullptr);
+  ASSERT_TRUE(tgfxPattern->image() != nullptr);
+  EXPECT_EQ(tgfxPattern->image()->width(), expectedTgfx->width());
+  EXPECT_EQ(tgfxPattern->image()->height(), expectedTgfx->height());
 }
 
 /**

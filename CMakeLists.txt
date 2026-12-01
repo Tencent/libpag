@@ -1338,10 +1338,16 @@ if (PAG_BUILD_TESTS)
         list(APPEND PAG_TEST_FILES ${WOFF2_DIR}/src/woff2_dec.cc ${BROTLI_DEC_SOURCES})
         set_source_files_properties(${WOFF2_DIR}/src/woff2_dec.cc ${BROTLI_DEC_SOURCES}
                 PROPERTIES COMPILE_OPTIONS "-w")
+        # Renderer-side application helpers (image color correction) are compiled by the wechat and
+        # pagx-viewer targets separately; building the same sources here is what makes their unit
+        # tests possible in the native test binary.
+        file(GLOB PAGX_APP_SUPPORT_SOURCES CONFIGURE_DEPENDS pagx/app-support/image-correction/*.cpp)
+        list(APPEND PAG_TEST_FILES ${PAGX_APP_SUPPORT_SOURCES})
     endif ()
     list(APPEND PAG_TEST_LIBS pag ${PAG_SHARED_LIBS})
     set(GOOGLE_TEST_DIR ${TGFX_DIR}/third_party/googletest/googletest)
     list(APPEND PAG_TEST_INCLUDES ${PAG_INCLUDES} test/src
+            ${CMAKE_CURRENT_SOURCE_DIR}/pagx/app-support
             ${GOOGLE_TEST_DIR} ${GOOGLE_TEST_DIR}/include
             ${TGFX_DIR}/third_party/json/include
             ${CMAKE_CURRENT_BINARY_DIR}/generated)

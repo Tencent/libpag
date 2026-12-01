@@ -1136,15 +1136,13 @@ class LayerBuilderContext {
     if (filePath.empty()) {
       return;
     }
-    for (auto& node : document.nodes) {
-      if (!node || node->nodeType() != NodeType::Image) {
-        continue;
+    // The cache is keyed by Image node, and nodes of resolved external documents are part of the
+    // same layer tree, so the invalidation has to cover the whole chain: a node owned by a
+    // sub-document would otherwise keep rendering the image it was first built with.
+    for (const auto& ref : document.getImageNodes()) {
+      if (ref.image != nullptr && ref.image->filePath == filePath) {
+        _imageCache.erase(ref.image);
       }
-      auto* imageNode = static_cast<const Image*>(node.get());
-      if (imageNode->filePath != filePath) {
-        continue;
-      }
-      _imageCache.erase(imageNode);
     }
   }
 

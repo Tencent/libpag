@@ -1,0 +1,114 @@
+/////////////////////////////////////////////////////////////////////////////////////////////////
+//
+//  Tencent is pleased to support the open source community by making libpag available.
+//
+//  Copyright (C) 2026 Tencent. All rights reserved.
+//
+//  Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file
+//  except in compliance with the License. You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+//  unless required by applicable law or agreed to in writing, software distributed under the
+//  license is distributed on an "as is" basis, without warranties or conditions of any kind,
+//  either express or implied. see the license for the specific language governing permissions
+//  and limitations under the license.
+//
+/////////////////////////////////////////////////////////////////////////////////////////////////
+
+#pragma once
+
+#include <cstddef>
+#include <string>
+#include <vector>
+#include "pagx/PAGXDocument.h"
+#include "pagx/nodes/Image.h"
+
+namespace pagx {
+
+/**
+ * Per-node color correction parameters live in an Image node's customData, so the format stays
+ * neutral: the core neither parses nor validates them. See ImageColorCorrectionParser.cpp for the
+ * encoding rules.
+ */
+constexpr char COLOR_CORRECTION_DATA_KEY[] = "color-correction";
+
+/**
+ * Historical marker for parameters encoded into the resource path ("<path>#cc=<key>"). Only read
+ * when customData has no key; never written.
+ */
+constexpr char COLOR_CORRECTION_PATH_MARKER[] = "#cc=";
+
+/**
+ * Number of parameters in one color correction value, in declaration order: exposure, contrast,
+ * saturation, temperature, tint, highlights, shadows.
+ */
+constexpr int COLOR_CORRECTION_VALUE_COUNT = 7;
+
+/**
+ * Largest magnitude accepted by the reader and the writer. Values beyond it are rejected rather
+ * than clamped, so an out-of-range parameter never renders as something the author did not ask
+ * for. Only the [-1, 1] range is guaranteed to look right.
+ */
+constexpr float COLOR_CORRECTION_MAX_VALUE = 8.0f;
+
+/**
+ * Result of reading the color correction parameters of one Image node. Inactive and Absent render
+ * identically; they are kept apart so a writer that emits empty parameters can be spotted.
+ */
+enum class ColorCorrectionState {
+  Absent,
+  Inactive,
+  Active,
+  Invalid,
+  UnsupportedVersion,
+};
+
+/**
+ * The seven parameters applied to one image.
+ */
+struct ColorCorrection {
+  float exposure = 0;
+  float contrast = 0;
+  float saturation = 0;
+  float temperature = 0;
+  float tint = 0;
+  float highlights = 0;
+  float shadows = 0;
+
+  /**
+   * Returns true when at least one parameter is non-zero.
+   */
+  bool isActive() const;
+
+  /**
+   * Returns a locale independent identifier of the parameter set, used as the key of the corrected
+   * image of one node. Negative zero is normalized away, so parameter sets that render identically
+   * share a key.
+   */
+  std::string canonical() const;
+};
+
+/**
+ * Reads the color correction parameters of an Image node. customData is authoritative: when the key
+ * is present the historical path suffix is ignored even if the customData value is unusable. The
+ * suffix is only consulted when the key is missing.
+ * @param image the Image node to read.
+ * @param correction receives the parsed parameters when the result is Active or Inactive.
+ * @return the parse state; Invalid and UnsupportedVersion mean "render the original image".
+ */
+ColorCorrectionState ParseColorCorrection(const Image& image, ColorCorrection* correction);
+
+/**
+ * Returns true when at least one of the nodes carries active parameters, i.e. whether decoding the
+ * source image is needed at all.
+ */
+bool HasActiveColorCorrection(const std::vector<ImageNodeRef>& refs);
+
+/**
+ * Returns the number of distinct active parameter sets among the nodes. Nodes that share parameters
+ * share one corrected image, so this is the number of corrected textures the injection will add.
+ */
+size_t CountActiveColorCorrections(const std::vector<ImageNodeRef>& refs);
+
+}  // namespace pagx

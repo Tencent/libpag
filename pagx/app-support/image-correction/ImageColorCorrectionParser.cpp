@@ -1,0 +1,290 @@
+/////////////////////////////////////////////////////////////////////////////////////////////////
+//
+//  Tencent is pleased to support the open source community by making libpag available.
+//
+//  Copyright (C) 2026 Tencent. All rights reserved.
+//
+//  Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file
+//  except in compliance with the License. You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+//  unless required by applicable law or agreed to in writing, software distributed under the
+//  license is distributed on an "as is" basis, without warranties or conditions of any kind,
+//  either express or implied. see the license for the specific language governing permissions
+//  and limitations under the license.
+//
+/////////////////////////////////////////////////////////////////////////////////////////////////
+
+#include "image-correction/ImageColorCorrectionParser.h"
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <unordered_set>
+#include <utility>
+
+namespace pagx {
+namespace {
+
+// customData value format: "<version>:<v0>,<v1>,..."; only version 1 is understood.
+constexpr char VALUE_SEPARATOR = ':';
+constexpr char FIELD_SEPARATOR = ',';
+constexpr char VALUE_VERSION[] = "1";
+constexpr char HEX_DIGITS[] = "0123456789abcdef";
+// Historical path suffix: seven parameters, each an 8 character hex string of its float bits.
+constexpr size_t LEGACY_KEY_LENGTH = COLOR_CORRECTION_VALUE_COUNT * 8;
+
+// Parses one decimal float without going through the locale dependent std::strtof. Non-numeric
+// spellings such as "nan" or "inf" are rejected here, which is what turns them into Invalid.
+bool ParseFloatToken(const std::string& text, float* result) {
+  if (text.empty() || result == nullptr) {
+    return false;
+  }
+  size_t index = 0;
+  bool negative = false;
+  if (text[index] == '+' || text[index] == '-') {
+    negative = text[index] == '-';
+    ++index;
+  }
+  double value = 0;
+  bool hasDigits = false;
+  while (index < text.size() && text[index] >= '0' && text[index] <= '9') {
+    value = value * 10 + static_cast<double>(text[index] - '0');
+    hasDigits = true;
+    ++index;
+  }
+  if (index < text.size() && text[index] == '.') {
+    ++index;
+    double scale = 0.1;
+    while (index < text.size() && text[index] >= '0' && text[index] <= '9') {
+      value += static_cast<double>(text[index] - '0') * scale;
+      scale *= 0.1;
+      hasDigits = true;
+      ++index;
+    }
+  }
+  if (!hasDigits) {
+    return false;
+  }
+  if (index < text.size() && (text[index] == 'e' || text[index] == 'E')) {
+    ++index;
+    bool expNegative = false;
+    if (index < text.size() && (text[index] == '+' || text[index] == '-')) {
+      expNegative = text[index] == '-';
+      ++index;
+    }
+    int exponent = 0;
+    bool hasExpDigits = false;
+    while (index < text.size() && text[index] >= '0' && text[index] <= '9') {
+      exponent = exponent * 10 + (text[index] - '0');
+      // Cap the exponent before it can overflow: any value that far out is rejected by the
+      // magnitude check below anyway.
+      if (exponent > 40) {
+        return false;
+      }
+      hasExpDigits = true;
+      ++index;
+    }
+    if (!hasExpDigits) {
+      return false;
+    }
+    value *= std::pow(10.0, expNegative ? -exponent : exponent);
+  }
+  if (index != text.size()) {
+    return false;
+  }
+  if (negative) {
+    value = -value;
+  }
+  // Reject NaN and Inf from the start: both are unrepresentable as a legal parameter.
+  if (!std::isfinite(value)) {
+    return false;
+  }
+  auto floatValue = static_cast<float>(value);
+  if (!std::isfinite(floatValue)) {
+    return false;
+  }
+  *result = floatValue;
+  return true;
+}
+
+bool IsAcceptedValue(float value) {
+  return std::fabs(value) <= COLOR_CORRECTION_MAX_VALUE;
+}
+
+// Negative zero renders the same as zero but would produce a different cache key, so it is folded
+// into zero on read.
+float NormalizeZero(float value) {
+  return value == 0.0f ? 0.0f : value;
+}
+
+void AssignValues(const std::array<float, COLOR_CORRECTION_VALUE_COUNT>& values,
+                  ColorCorrection* correction) {
+  correction->exposure = values[0];
+  correction->contrast = values[1];
+  correction->saturation = values[2];
+  correction->temperature = values[3];
+  correction->tint = values[4];
+  correction->highlights = values[5];
+  correction->shadows = values[6];
+}
+
+ColorCorrectionState ClassifyValues(const std::array<float, COLOR_CORRECTION_VALUE_COUNT>& values) {
+  for (auto value : values) {
+    if (!IsAcceptedValue(value)) {
+      return ColorCorrectionState::Invalid;
+    }
+  }
+  auto correction = ColorCorrection();
+  AssignValues(values, &correction);
+  return correction.isActive() ? ColorCorrectionState::Active : ColorCorrectionState::Inactive;
+}
+
+ColorCorrectionState ParseCustomDataValue(const std::string& text, ColorCorrection* correction) {
+  auto separator = text.find(VALUE_SEPARATOR);
+  if (separator == std::string::npos) {
+    return ColorCorrectionState::Invalid;
+  }
+  if (text.compare(0, separator, VALUE_VERSION) != 0) {
+    return ColorCorrectionState::UnsupportedVersion;
+  }
+  std::array<float, COLOR_CORRECTION_VALUE_COUNT> values = {};
+  size_t fieldIndex = 0;
+  size_t fieldStart = separator + 1;
+  while (fieldStart <= text.size()) {
+    if (fieldIndex == COLOR_CORRECTION_VALUE_COUNT) {
+      // More fields than the format defines: the value cannot be interpreted.
+      return ColorCorrectionState::Invalid;
+    }
+    auto fieldEnd = text.find(FIELD_SEPARATOR, fieldStart);
+    if (fieldEnd == std::string::npos) {
+      fieldEnd = text.size();
+    }
+    if (!ParseFloatToken(text.substr(fieldStart, fieldEnd - fieldStart), &values[fieldIndex])) {
+      return ColorCorrectionState::Invalid;
+    }
+    values[fieldIndex] = NormalizeZero(values[fieldIndex]);
+    ++fieldIndex;
+    fieldStart = fieldEnd + 1;
+  }
+  if (fieldIndex != COLOR_CORRECTION_VALUE_COUNT) {
+    return ColorCorrectionState::Invalid;
+  }
+  auto state = ClassifyValues(values);
+  if (state == ColorCorrectionState::Active || state == ColorCorrectionState::Inactive) {
+    AssignValues(values, correction);
+  }
+  return state;
+}
+
+bool DecodeHexFloat(const std::string& text, float* result) {
+  if (text.size() != 8) {
+    return false;
+  }
+  uint32_t encoded = 0;
+  for (auto character : text) {
+    const char* digit = std::strchr(HEX_DIGITS, character >= 'A' && character <= 'F'
+                                                    ? static_cast<char>(character - 'A' + 'a')
+                                                    : character);
+    if (digit == nullptr) {
+      return false;
+    }
+    encoded = (encoded << 4) | static_cast<uint32_t>(digit - HEX_DIGITS);
+  }
+  std::memcpy(result, &encoded, sizeof(*result));
+  return true;
+}
+
+ColorCorrectionState ParseLegacyPath(const std::string& filePath, ColorCorrection* correction) {
+  auto marker = filePath.rfind(COLOR_CORRECTION_PATH_MARKER);
+  if (marker == std::string::npos) {
+    return ColorCorrectionState::Absent;
+  }
+  auto key = filePath.substr(marker + std::strlen(COLOR_CORRECTION_PATH_MARKER));
+  if (key.size() != LEGACY_KEY_LENGTH) {
+    return ColorCorrectionState::Invalid;
+  }
+  std::array<float, COLOR_CORRECTION_VALUE_COUNT> values = {};
+  for (size_t index = 0; index < COLOR_CORRECTION_VALUE_COUNT; ++index) {
+    if (!DecodeHexFloat(key.substr(index * 8, 8), &values[index])) {
+      return ColorCorrectionState::Invalid;
+    }
+    values[index] = NormalizeZero(values[index]);
+  }
+  auto state = ClassifyValues(values);
+  if (state == ColorCorrectionState::Active || state == ColorCorrectionState::Inactive) {
+    AssignValues(values, correction);
+  }
+  return state;
+}
+
+}  // namespace
+
+bool ColorCorrection::isActive() const {
+  return exposure != 0.0f || contrast != 0.0f || saturation != 0.0f || temperature != 0.0f ||
+         tint != 0.0f || highlights != 0.0f || shadows != 0.0f;
+}
+
+std::string ColorCorrection::canonical() const {
+  const std::array<float, COLOR_CORRECTION_VALUE_COUNT> values = {
+      exposure, contrast, saturation, temperature, tint, highlights, shadows};
+  std::string key = {};
+  key.reserve(COLOR_CORRECTION_VALUE_COUNT * 8);
+  for (auto value : values) {
+    uint32_t encoded = 0;
+    std::memcpy(&encoded, &value, sizeof(encoded));
+    for (int shift = 28; shift >= 0; shift -= 4) {
+      key.push_back(HEX_DIGITS[(encoded >> shift) & 0xF]);
+    }
+  }
+  return key;
+}
+
+ColorCorrectionState ParseColorCorrection(const Image& image, ColorCorrection* correction) {
+  auto correctionValue = ColorCorrection();
+  auto iterator = image.customData.find(COLOR_CORRECTION_DATA_KEY);
+  if (iterator != image.customData.end()) {
+    auto state = ParseCustomDataValue(iterator->second, &correctionValue);
+    if (correction != nullptr) {
+      *correction = correctionValue;
+    }
+    return state;
+  }
+  auto state = ParseLegacyPath(image.filePath, &correctionValue);
+  if (correction != nullptr) {
+    *correction = correctionValue;
+  }
+  return state;
+}
+
+bool HasActiveColorCorrection(const std::vector<ImageNodeRef>& refs) {
+  for (const auto& ref : refs) {
+    if (ref.image == nullptr) {
+      continue;
+    }
+    auto correction = ColorCorrection();
+    if (ParseColorCorrection(*ref.image, &correction) == ColorCorrectionState::Active) {
+      return true;
+    }
+  }
+  return false;
+}
+
+size_t CountActiveColorCorrections(const std::vector<ImageNodeRef>& refs) {
+  std::unordered_set<std::string> keys = {};
+  for (const auto& ref : refs) {
+    if (ref.image == nullptr) {
+      continue;
+    }
+    auto correction = ColorCorrection();
+    if (ParseColorCorrection(*ref.image, &correction) != ColorCorrectionState::Active) {
+      continue;
+    }
+    keys.insert(correction.canonical());
+  }
+  return keys.size();
+}
+
+}  // namespace pagx
