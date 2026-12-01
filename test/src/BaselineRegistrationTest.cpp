@@ -166,6 +166,22 @@ CLI_PIXEL_TEST(BaselineCliRegistrationTest, RegisteredCommandIsRecognizedBeforeC
 #endif
 
 #if !defined(UPDATE_BASELINE) && defined(PAG_TEST_ACCESS_PRIVATE)
+PAG_TEST(BaselineRegistrationTest, ReadsJSONWithoutChangingMetadata) {
+  BaselineCacheDirectory directory("ReadsJSONWithoutChangingMetadata");
+  ASSERT_TRUE(directory.prepare());
+  Baseline instance(directory.baselinePath, directory.cachePath, directory.outputPath);
+  const nlohmann::json metadata = {{"suite", {{"image", "v1"}, {"invalid", 1}}}};
+  auto previous = metadata;
+  EXPECT_EQ(instance.getJSONValue(metadata, "suite/image"), "v1");
+  EXPECT_EQ(instance.getJSONValue(metadata, "/suite//image/"), "v1");
+  EXPECT_TRUE(instance.getJSONValue(metadata, "suite/missing").empty());
+  EXPECT_TRUE(instance.getJSONValue(metadata, "missing/image").empty());
+  EXPECT_TRUE(instance.getJSONValue(metadata, "suite/image/nested").empty());
+  EXPECT_TRUE(instance.getJSONValue(metadata, "suite/invalid").empty());
+  EXPECT_TRUE(instance.getJSONValue(metadata, "").empty());
+  EXPECT_EQ(metadata, previous);
+}
+
 PAG_TEST(BaselineRegistrationTest, CountsComparisonsWithoutChangingExpectedValues) {
   BaselineCacheDirectory directory("CountsComparisonsWithoutChangingExpectedValues");
   ASSERT_TRUE(directory.prepare());
@@ -197,6 +213,56 @@ PAG_TEST(BaselineRegistrationTest, CountsAcceptedVersionChangesSeparately) {
   EXPECT_EQ(stats.missingBaseline, 0u);
 }
 
+PAG_TEST(BaselineRegistrationTest, CountsNewRegisteredKeysSeparately) {
+  BaselineCacheDirectory directory("CountsNewRegisteredKeysSeparately");
+  ASSERT_TRUE(directory.prepare());
+  Baseline instance(directory.baselinePath, directory.cachePath, directory.outputPath);
+  instance.baselineVersions = {{"suite", {{"image", "v1"}, {"new", "v2"}}}};
+  instance.cacheVersions = {{"suite", {{"image", "v1"}}}};
+  instance.cacheMD5 = {{"suite", {{"image", "expected"}}}};
+  auto versions = instance.cacheVersions;
+  auto md5 = instance.cacheMD5;
+#if defined(__EMSCRIPTEN__)
+  EXPECT_FALSE(instance.compareMd5("suite/new", "actual"));
+  EXPECT_EQ(instance.comparisonStats().versionSkipped, 0u);
+  EXPECT_EQ(instance.comparisonStats().missingBaseline, 1u);
+#else
+  EXPECT_TRUE(instance.compareMd5("suite/new", "actual"));
+  EXPECT_EQ(instance.comparisonStats().versionSkipped, 1u);
+  EXPECT_EQ(instance.comparisonStats().missingBaseline, 0u);
+#endif
+  EXPECT_EQ(instance.comparisonStats().compared, 0u);
+  EXPECT_EQ(instance.cacheVersions, versions);
+  EXPECT_EQ(instance.cacheMD5, md5);
+  EXPECT_TRUE(instance.compareMd5("suite/image", "expected"));
+  EXPECT_EQ(instance.comparisonStats().compared, 1u);
+}
+
+PAG_TEST(BaselineRegistrationTest, EmptyCacheIsNotAnAcceptedNewKey) {
+  BaselineCacheDirectory directory("EmptyCacheIsNotAnAcceptedNewKey");
+  ASSERT_TRUE(directory.prepare());
+  Baseline instance(directory.baselinePath, directory.cachePath, directory.outputPath);
+  instance.baselineVersions = {{"suite", {{"new", "v2"}}}};
+  EXPECT_FALSE(instance.compareMd5("suite/new", "actual"));
+  EXPECT_TRUE(instance.cacheVersions.empty());
+  EXPECT_TRUE(instance.cacheMD5.empty());
+  EXPECT_FALSE(instance.compareMd5("suite/new", "actual"));
+  EXPECT_EQ(instance.comparisonStats().versionSkipped, 0u);
+  EXPECT_EQ(instance.comparisonStats().missingBaseline, 2u);
+}
+
+PAG_TEST(BaselineRegistrationTest, MissingCachedVersionIsNotANewKey) {
+  BaselineCacheDirectory directory("MissingCachedVersionIsNotANewKey");
+  ASSERT_TRUE(directory.prepare());
+  Baseline instance(directory.baselinePath, directory.cachePath, directory.outputPath);
+  instance.baselineVersions = {{"suite", {{"image", "v2"}}}};
+  instance.cacheVersions = {{"suite", {{"existing", "v1"}}}};
+  instance.cacheMD5 = {{"suite", {{"existing", "expected"}, {"image", "orphaned"}}}};
+  EXPECT_FALSE(instance.compareMd5("suite/image", "actual"));
+  EXPECT_EQ(instance.comparisonStats().versionSkipped, 0u);
+  EXPECT_EQ(instance.comparisonStats().missingBaseline, 1u);
+}
+
 PAG_TEST(BaselineRegistrationTest, RejectsMissingRegisteredBaseline) {
   Baseline instance("/missing/baseline", "/missing/cache", "/missing/output");
   EXPECT_FALSE(instance.compareMd5("suite/image", "actual"));
@@ -207,14 +273,32 @@ PAG_TEST(BaselineRegistrationTest, MissingCacheIsNotAnAcceptedVersionChange) {
   BaselineCacheDirectory directory("MissingCacheIsNotAnAcceptedVersionChange");
   ASSERT_TRUE(directory.prepare());
   Baseline instance(directory.baselinePath, directory.cachePath, directory.outputPath);
-  instance.baselineVersions = {{"suite", {{"image", "v2"}}}};
-  instance.cacheVersions = {{"suite", {{"image", "v1"}}}};
+  instance.baselineVersions = {{"suite", {{"image", "v2"}, {"existing", "v1"}}}};
+  instance.cacheVersions = {{"suite", {{"image", "v1"}, {"existing", "v1"}}}};
+  instance.cacheMD5 = {{"suite", {{"existing", "expected"}}}};
   EXPECT_FALSE(instance.compareMd5("suite/image", "actual"));
   EXPECT_EQ(instance.comparisonStats().missingBaseline, 1u);
   EXPECT_EQ(instance.comparisonStats().versionSkipped, 0u);
   instance.cacheVersions = instance.baselineVersions;
   EXPECT_FALSE(instance.compareMd5("suite/image", "actual"));
   EXPECT_EQ(instance.comparisonStats().compared, 0u);
+}
+
+PAG_TEST(BaselineRegistrationTest, TruncatedCacheVersionIsNotANewKey) {
+  BaselineCacheDirectory directory("TruncatedCacheVersionIsNotANewKey");
+  ASSERT_TRUE(directory.prepare());
+  ASSERT_TRUE(WriteBaselineTestFile(directory.baselinePath + "/version.json",
+                                    "{\"suite\":{\"new\":\"v2\"}}\n"));
+  ASSERT_TRUE(WriteBaselineTestFile(directory.cachePath + "/version.json",
+                                    "{\"suite\":{\"existing\":\"v1\""));
+  ASSERT_TRUE(WriteBaselineTestFile(directory.cachePath + "/md5.json",
+                                    "{\"suite\":{\"existing\":\"expected\"}}\n"));
+  Baseline instance(directory.baselinePath, directory.cachePath, directory.outputPath);
+  EXPECT_FALSE(instance.cacheToolchainMismatch);
+  EXPECT_TRUE(instance.cacheVersions.empty());
+  EXPECT_FALSE(instance.compareMd5("suite/new", "actual"));
+  EXPECT_EQ(instance.comparisonStats().versionSkipped, 0u);
+  EXPECT_EQ(instance.comparisonStats().missingBaseline, 1u);
 }
 
 PAG_TEST(BaselineRegistrationTest, TruncatedCacheMD5IsNotAnAcceptedVersionChange) {
@@ -231,10 +315,12 @@ PAG_TEST(BaselineRegistrationTest, TruncatedCacheMD5IsNotAnAcceptedVersionChange
   EXPECT_FALSE(reader.cacheToolchainMismatch);
   EXPECT_TRUE(reader.cacheMD5.empty());
   EXPECT_FALSE(reader.compareMd5("suite/image", "old-digest"));
+  reader.baselineVersions["suite"]["new"] = "v2";
+  EXPECT_FALSE(reader.compareMd5("suite/new", "actual"));
   auto stats = reader.comparisonStats();
   EXPECT_EQ(stats.compared, 0u);
   EXPECT_EQ(stats.versionSkipped, 0u);
-  EXPECT_EQ(stats.missingBaseline, 1u);
+  EXPECT_EQ(stats.missingBaseline, 2u);
 }
 
 PAG_TEST(BaselineRegistrationTest, CachePublicationRecordsActualToolchain) {
@@ -255,6 +341,19 @@ PAG_TEST(BaselineRegistrationTest, CachePublicationRecordsActualToolchain) {
 }
 
 #if !defined(__EMSCRIPTEN__)
+PAG_TEST(BaselineRegistrationTest, NewKeysRejectMismatchedToolchain) {
+  BaselineCacheDirectory directory("NewKeysRejectMismatchedToolchain");
+  ASSERT_TRUE(directory.prepare());
+  ASSERT_TRUE(WriteVersionChangeCache(directory));
+  ASSERT_TRUE(WriteBaselineTestFile(directory.cachePath + "/toolchain.txt",
+                                    "previous-toolchain Release\n"));
+  Baseline instance(directory.baselinePath, directory.cachePath, directory.outputPath);
+  instance.baselineVersions["suite"]["new"] = "v2";
+  EXPECT_FALSE(instance.compareMd5("suite/new", "actual"));
+  EXPECT_EQ(instance.comparisonStats().versionSkipped, 0u);
+  EXPECT_EQ(instance.comparisonStats().missingBaseline, 1u);
+}
+
 PAG_TEST(BaselineRegistrationTest, CachePublishedByAnotherToolchainIsRejected) {
   BaselineCacheDirectory directory("CachePublishedByAnotherToolchainIsRejected");
   ASSERT_TRUE(directory.prepare());
