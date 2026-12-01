@@ -348,6 +348,8 @@ class SVGPreparedEmitter {
 
   bool report(const std::string& code, const std::string& message, bool fatal,
               const std::string& outputClass = "none");
+  void addWarning(std::string message, const char* reasonCode, SVGDiagnosticAction action,
+                  const Node* source);
   bool open(XMLBuilder& out, const char* tag);
   bool checkOutput(const XMLBuilder& out);
   bool serialize(const tgfx::Path& path, std::string* result);
@@ -451,6 +453,7 @@ class SVGPreparedEmitter {
   bool currentSourceIsRectangle = false;
   bool currentSourceIsEllipse = false;
   std::string instancePath = "root";
+  std::unordered_set<const void*> nativeFallbackTexts = {};
   std::string layerPath = {};
   tgfx::Rect coverageBounds = tgfx::Rect::MakeEmpty();
   std::vector<SVGPreparedLeaf> leaves = {};

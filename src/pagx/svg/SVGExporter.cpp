@@ -6655,26 +6655,6 @@ static bool HasTopLevelPreparedGeometry(const std::vector<Element*>& elements) {
 }
 
 // A vertical box without justify keeps the prepared glyph placement; justified vertical columns
-// stretch their glyphs with textLength, which only the vector text writer derives.
-static bool HasVerticalJustifyTextBox(const std::vector<Element*>& elements) {
-  for (const auto* element : elements) {
-    if (element == nullptr) {
-      continue;
-    }
-    if (element->nodeType() == NodeType::TextBox) {
-      const auto* box = static_cast<const TextBox*>(element);
-      if ((box->writingMode == WritingMode::Vertical && box->textAlign == TextAlign::Justify) ||
-          HasVerticalJustifyTextBox(box->elements)) {
-        return true;
-      }
-    } else if (element->nodeType() == NodeType::Group) {
-      if (HasVerticalJustifyTextBox(static_cast<const Group*>(element)->elements)) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
 
 // A modifier-only TextBox contributes padding and writing-mode that the layout pass applies to the
 // authored string; prepared glyphs do not carry them, so the prepared text emission applies both.
@@ -6715,83 +6695,14 @@ static void CollectModifierTextScopes(
 
 // Fidelity must consume the final shaped glyphs; only Native keeps the readable string, and only
 // when the viewer can reproduce the layout. A Text without authored glyphRuns still has runtime
-// glyphs, so the split follows the export mode rather than the presence of glyphRuns.
-static bool HasUnshapedText(const std::vector<Element*>& elements) {
-  for (const auto* element : elements) {
-    if (element == nullptr) {
-      continue;
-    }
-    switch (element->nodeType()) {
-      case NodeType::Text:
-        if (static_cast<const Text*>(element)->glyphRuns.empty()) {
-          return true;
-        }
-        break;
-      case NodeType::TextPath:
-      case NodeType::TextModifier:
-        return true;
-      case NodeType::TextBox:
-        if (HasUnshapedText(static_cast<const TextBox*>(element)->elements)) {
-          return true;
-        }
-        break;
-      case NodeType::Group:
-        if (HasUnshapedText(static_cast<const Group*>(element)->elements)) {
-          return true;
-        }
-        break;
-      default:
-        break;
-    }
-  }
-  return false;
-}
 
 // Native text keeps the readable string and the run's enclosing transforms; prepared draws bake
-// both into positioned glyphs, so a TextBox scope stays with the vector text writer.
-static bool HasShapedTextInTextBox(const std::vector<Element*>& elements, bool inTextBox) {
-  for (const auto* element : elements) {
-    if (element == nullptr) {
-      continue;
-    }
-    switch (element->nodeType()) {
-      case NodeType::TextBox:
-        if (HasShapedTextInTextBox(static_cast<const TextBox*>(element)->elements, true)) {
-          return true;
-        }
-        break;
-      case NodeType::Text:
-        if (inTextBox && !static_cast<const Text*>(element)->glyphRuns.empty()) {
-          return true;
-        }
-        break;
-      case NodeType::Group:
-        if (HasShapedTextInTextBox(static_cast<const Group*>(element)->elements, inTextBox)) {
-          return true;
-        }
-        break;
-      default:
-        break;
-    }
-  }
-  return false;
-}
 
 bool SVGWriter::canEmitPreparedContents(const Layer* layer) const {
   if (layer == nullptr || layer->composition != nullptr || _doc == nullptr) {
     return false;
   }
-  if (HasVerticalJustifyTextBox(layer->contents)) {
-    return false;
-  }
-  // Static text without authored glyph runs is re-typeset from its string; the vector writer owns
-  // shaping, line layout, modifiers, paths and the authored-string text forms, while prepared draws
-  // exist to carry shaped glyph verbs.
   bool contentAnimated = HasContentAnimation(_animWriter, layer);
-  if (!contentAnimated && _nativeText &&
-      (HasUnshapedText(layer->contents) || HasShapedTextInTextBox(layer->contents, false))) {
-    return false;
-  }
   if (!contentAnimated) {
     return preparedSnapshot(layer) != nullptr;
   }

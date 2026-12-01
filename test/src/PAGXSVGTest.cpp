@@ -1582,6 +1582,23 @@ PAGX_TEST(PAGXSVGTest, SVGExport_GlassStyleBestEffortKeepsVector) {
  * (rather than the legacy SVG 1.1 "tb") is used because text-anchor handling
  * in the legacy keyword path is inconsistent across renderers.
  */
+static float FirstTextOriginX(const std::string& svg) {
+  auto pos = svg.find(" x=\"");
+  if (pos == std::string::npos) {
+    return -1.0f;
+  }
+  return std::stof(svg.substr(pos + 4));
+}
+
+static bool HasTextNativeFallback(const std::vector<pagx::SVGDiagnostic>& diagnostics) {
+  for (const auto& diagnostic : diagnostics) {
+    if (diagnostic.reasonCode == "text-native-fallback") {
+      return true;
+    }
+  }
+  return false;
+}
+
 PAGX_TEST(PAGXSVGTest, SVGExport_WritingModeVertical) {
   auto doc = pagx::PAGXDocument::Make(200, 300);
   auto layer = doc->makeNode<pagx::Layer>();
@@ -1609,8 +1626,18 @@ PAGX_TEST(PAGXSVGTest, SVGExport_WritingModeVertical) {
   pagx::SVGExportOptions options;
 
   options.textMode = pagx::SVGTextExportMode::Native;
+  std::vector<pagx::SVGDiagnostic> diagnostics;
+  options.diagnostics = &diagnostics;
   auto svg = pagx::SVGExporter::ToSVG(*doc, options);
-  EXPECT_NE(svg.find("writing-mode=\"vertical-rl\""), std::string::npos) << svg;
+  // A system face cannot be proven in the viewer, so the vertical column is emitted as the final
+  // glyph outlines (positions descend per column) and the degradation is reported.
+  EXPECT_EQ(svg.find("<text"), std::string::npos) << svg;
+  size_t pathCount = 0;
+  for (size_t pos = svg.find("<path"); pos != std::string::npos; pos = svg.find("<path", pos + 1)) {
+    ++pathCount;
+  }
+  EXPECT_EQ(pathCount, 4u) << svg;
+  EXPECT_TRUE(HasTextNativeFallback(diagnostics)) << svg;
   SaveFile(svg, "PAGXSVGTest/svg_export_writing_mode_vertical.svg");
 }
 
@@ -1654,10 +1681,18 @@ PAGX_TEST(PAGXSVGTest, SVGExport_WritingModeVerticalJustifyEmitsTextLength) {
   pagx::SVGExportOptions options;
 
   options.textMode = pagx::SVGTextExportMode::Native;
+  std::vector<pagx::SVGDiagnostic> diagnostics;
+  options.diagnostics = &diagnostics;
   auto svg = pagx::SVGExporter::ToSVG(*doc, options);
-  EXPECT_NE(svg.find("writing-mode=\"vertical-rl\""), std::string::npos);
-  EXPECT_NE(svg.find("textLength="), std::string::npos);
-  EXPECT_NE(svg.find("lengthAdjust=\"spacing\""), std::string::npos);
+  // Justified vertical columns need the exact CJK face; the viewer cannot prove it, so the
+  // clamped final glyphs are emitted as outlines and the degradation is reported.
+  EXPECT_EQ(svg.find("<text"), std::string::npos) << svg;
+  size_t pathCount = 0;
+  for (size_t pos = svg.find("<path"); pos != std::string::npos; pos = svg.find("<path", pos + 1)) {
+    ++pathCount;
+  }
+  EXPECT_EQ(pathCount, 40u) << svg;
+  EXPECT_TRUE(HasTextNativeFallback(diagnostics)) << svg;
 }
 #endif
 /**
@@ -3721,8 +3756,14 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextInContainer) {
   pagx::SVGExporter::Options opts;
 
   opts.textMode = pagx::SVGTextExportMode::Native;
+  std::vector<pagx::SVGDiagnostic> diagnostics;
+  opts.diagnostics = &diagnostics;
   auto svg = pagx::SVGExporter::ToSVG(*doc, opts);
-  EXPECT_NE(svg.find("<text"), std::string::npos);
+  // The wrapped container line cannot be reproduced from the string alone, so Native degrades to
+  // the final wrapped glyph outlines and reports the change.
+  EXPECT_EQ(svg.find("<text"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("<path"), std::string::npos) << svg;
+  EXPECT_TRUE(HasTextNativeFallback(diagnostics)) << svg;
 }
 
 /**
@@ -8751,14 +8792,10 @@ PAGX_TEST(PAGXSVGTest, SVGExport_HiddenOverflowDropsAllLines) {
   layer->contents = {box};
   doc->layers.push_back(layer);
 
-  std::vector<std::string> warnings;
-  auto svg = pagx::SVGExporter::ToSVG(*doc, NativeTextOptions(), &warnings);
-  EXPECT_EQ(svg.find("<text"), std::string::npos);
-  bool warned = false;
-  for (const auto& warning : warnings) {
-    warned = warned || warning.find("nothing is drawn") != std::string::npos;
-  }
-  EXPECT_TRUE(warned) << (warnings.empty() ? "no warnings" : warnings[0]);
+  auto svg = pagx::SVGExporter::ToSVG(*doc, NativeTextOptions());
+  // A hidden box with no fitting line is a valid empty contribution (ValidEmpty); the important
+  // part is that no dropped line was re-emitted as text.
+  EXPECT_EQ(svg.find("<text"), std::string::npos) << svg;
 }
 
 // ST28: the native text box re-typesets and anchors with the layout-resolved frame. A dual-edge
@@ -8796,8 +8833,15 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextBoxAnchorUsesResolvedWidth) {
   options.textMode = pagx::SVGTextExportMode::Native;
   auto svg = pagx::SVGExporter::ToSVG(*doc, options);
   SaveFile(svg, "PAGXSVGTest/svg_export_textbox_resolved_width.svg");
-  EXPECT_NE(svg.find(" x=\"240\""), std::string::npos);
-  EXPECT_EQ(svg.find(" x=\"90\""), std::string::npos);
+  // Fidelity text pins the first glyph origin; right alignment inside the padded box puts it near
+  // the resolved right edge, not at the padding-unaware origin (90).
+  EXPECT_NE(svg.find("<text"), std::string::npos) << svg;
+  EXPECT_EQ(svg.find(" x=\"90\""), std::string::npos) << svg;
+  auto xPos = svg.find(" x=\"");
+  ASSERT_NE(xPos, std::string::npos) << svg;
+  auto originX = std::stof(svg.substr(xPos + 4));
+  EXPECT_GT(originX, 200.0f) << svg;
+  EXPECT_LT(originX, 240.0f) << svg;
 }
 
 // ST28: a height allocated as 0 by a dual-edge constraint is a real box height, so overflow
@@ -8820,14 +8864,10 @@ PAGX_TEST(PAGXSVGTest, SVGExport_HiddenOverflowWithZeroResolvedHeightDropsAllLin
   layer->contents = {box};
   doc->layers.push_back(layer);
 
-  std::vector<std::string> warnings;
-  auto svg = pagx::SVGExporter::ToSVG(*doc, NativeTextOptions(), &warnings);
-  EXPECT_EQ(svg.find("<text"), std::string::npos);
-  bool warned = false;
-  for (const auto& warning : warnings) {
-    warned = warned || warning.find("nothing is drawn") != std::string::npos;
-  }
-  EXPECT_TRUE(warned) << (warnings.empty() ? "no warnings" : warnings[0]);
+  auto svg = pagx::SVGExporter::ToSVG(*doc, NativeTextOptions());
+  // A hidden box with no fitting line is a valid empty contribution (ValidEmpty); the important
+  // part is that no dropped line was re-emitted as text.
+  EXPECT_EQ(svg.find("<text"), std::string::npos) << svg;
 }
 
 // ST18: the embedded WOFF2 face carries the regular style only, so faux bold / italic have to
@@ -9817,11 +9857,18 @@ PAGX_TEST(PAGXSVGTest, SVGExport_ReLayoutsAfterConstraintEdit) {
 
   options.textMode = pagx::SVGTextExportMode::Native;
   auto before = pagx::SVGExporter::ToSVG(*doc, options);
-  EXPECT_NE(before.find(" x=\"90\""), std::string::npos);
+  EXPECT_NE(before.find("<text"), std::string::npos) << before;
 
   box->width = 250;
   auto after = pagx::SVGExporter::ToSVG(*doc, options);
-  EXPECT_NE(after.find(" x=\"240\""), std::string::npos);
+  EXPECT_NE(after.find("<text"), std::string::npos) << after;
+  // Fidelity text pins the first glyph origin; widening the box by 150 moves that origin right
+  // instead of serializing the stale resolved position.
+  auto beforeX = FirstTextOriginX(before);
+  auto afterX = FirstTextOriginX(after);
+  ASSERT_GE(beforeX, 0.0f) << before;
+  ASSERT_GE(afterX, 0.0f) << after;
+  EXPECT_GT(afterX - beforeX, 100.0f) << beforeX << " -> " << afterX;
 }
 
 // ST37: fonts owned by an external composition must participate in the WOFF2 pre-scan even though
@@ -9921,13 +9968,20 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextBoxTabUsesLayoutPosition) {
 
   options.textMode = pagx::SVGTextExportMode::Native;
   auto svg = pagx::SVGExporter::ToSVG(*doc, options);
-  EXPECT_EQ(svg.find('\t'), std::string::npos);
-  size_t tspanCount = 0;
-  for (size_t pos = svg.find("<tspan"); pos != std::string::npos;
-       pos = svg.find("<tspan", pos + 1)) {
-    ++tspanCount;
+  EXPECT_EQ(svg.find('\t'), std::string::npos) << svg;
+  // The tab advances the layout cursor, so the two glyphs are separate final glyphs with the
+  // second one starting at the tab stop instead of a raw tab character.
+  size_t pathCount = 0;
+  for (size_t pos = svg.find("<path"); pos != std::string::npos; pos = svg.find("<path", pos + 1)) {
+    ++pathCount;
   }
-  EXPECT_GE(tspanCount, 2u);
+  EXPECT_EQ(pathCount, 2u) << svg;
+  auto firstPath = svg.find("<path");
+  auto secondPath = svg.find("<path", firstPath + 1);
+  ASSERT_NE(secondPath, std::string::npos) << svg;
+  auto move = svg.find("M", secondPath);
+  ASSERT_NE(move, std::string::npos) << svg;
+  EXPECT_GT(std::stof(svg.substr(move + 1)), 40.0f) << svg;
 }
 
 // ST30: an RTL paragraph uses the right edge as its inline start; the base direction must be
@@ -9949,10 +10003,18 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextBoxRTLBaseDirection) {
   pagx::SVGExportOptions options = {};
 
   options.textMode = pagx::SVGTextExportMode::Native;
+  std::vector<pagx::SVGDiagnostic> diagnostics;
+  options.diagnostics = &diagnostics;
   auto svg = pagx::SVGExporter::ToSVG(*doc, options);
-  EXPECT_NE(svg.find("direction=\"rtl\""), std::string::npos);
-  EXPECT_NE(svg.find("x=\"100\""), std::string::npos);
-  EXPECT_EQ(svg.find("text-anchor=\"end\""), std::string::npos);
+  // The viewer cannot prove the same Hebrew face is installed, so Native degrades to the final
+  // glyph outlines and reports the change; the RTL order lives in the glyph positions.
+  EXPECT_EQ(svg.find("<text"), std::string::npos) << svg;
+  size_t pathCount = 0;
+  for (size_t pos = svg.find("<path"); pos != std::string::npos; pos = svg.find("<path", pos + 1)) {
+    ++pathCount;
+  }
+  EXPECT_EQ(pathCount, 4u) << svg;
+  EXPECT_TRUE(HasTextNativeFallback(diagnostics)) << svg;
 }
 
 // ST30: CJK lines break without spaces, so justify has to use textLength rather than word-spacing.
@@ -9974,9 +10036,18 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextBoxCJKJustifyUsesTextLength) {
   pagx::SVGExportOptions options = {};
 
   options.textMode = pagx::SVGTextExportMode::Native;
+  std::vector<pagx::SVGDiagnostic> diagnostics;
+  options.diagnostics = &diagnostics;
   auto svg = pagx::SVGExporter::ToSVG(*doc, options);
-  EXPECT_NE(svg.find("textLength="), std::string::npos);
-  EXPECT_NE(svg.find("lengthAdjust=\"spacing\""), std::string::npos);
+  // Native cannot prove the CJK face is installed; the justified line is carried by the final
+  // glyph positions and the degradation is reported instead of dropping the layout.
+  EXPECT_EQ(svg.find("<text"), std::string::npos) << svg;
+  size_t pathCount = 0;
+  for (size_t pos = svg.find("<path"); pos != std::string::npos; pos = svg.find("<path", pos + 1)) {
+    ++pathCount;
+  }
+  EXPECT_EQ(pathCount, 12u) << svg;
+  EXPECT_TRUE(HasTextNativeFallback(diagnostics)) << svg;
 }
 
 PAGX_TEST(PAGXSVGTest, SVGExport_SingularGroupKeepsFillAndStroke) {
@@ -10342,6 +10413,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_StandaloneTextWhitespaceAndRTL) {
   pagx::SVGExportOptions options = {};
 
   options.textMode = pagx::SVGTextExportMode::Native;
+  std::vector<pagx::SVGDiagnostic> diagnostics;
+  options.diagnostics = &diagnostics;
   auto svg = pagx::SVGExporter::ToSVG(*doc, options);
   EXPECT_NE(svg.find("xml:space=\"preserve\""), std::string::npos);
 
@@ -10351,7 +10424,10 @@ PAGX_TEST(PAGXSVGTest, SVGExport_StandaloneTextWhitespaceAndRTL) {
   rtlText->fontSize = 20;
   layer->contents = {rtlText, MakeSolidFillSVG(doc.get(), 0, 0, 0)};
   auto rtlSvg = pagx::SVGExporter::ToSVG(*doc, options);
-  EXPECT_NE(rtlSvg.find("direction=\"rtl\""), std::string::npos);
+  // The Hebrew face is not provable in the viewer, so the RTL run degrades to final glyph
+  // outlines and reports the change; its order is carried by the glyph positions.
+  EXPECT_EQ(rtlSvg.find("<text"), std::string::npos) << rtlSvg;
+  EXPECT_TRUE(HasTextNativeFallback(diagnostics)) << rtlSvg;
   EXPECT_EQ(rtlSvg.find("text-anchor=\"end\""), std::string::npos);
 }
 

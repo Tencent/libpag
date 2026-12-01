@@ -292,6 +292,27 @@ bool SVGPreparedEmitter::failed() const {
   return failure || budget->failed() || (defs && defs->failed());
 }
 
+void SVGPreparedEmitter::addWarning(std::string message, const char* reasonCode,
+                                    SVGDiagnosticAction action, const Node* source) {
+  if (warnings != nullptr) {
+    warnings->push_back(message);
+  }
+  if (options.diagnostics == nullptr) {
+    return;
+  }
+  SVGDiagnostic diagnostic = {};
+  diagnostic.reasonCode = reasonCode;
+  diagnostic.instancePath = instancePath;
+  diagnostic.nodeId = source == nullptr ? std::string{} : source->id;
+  diagnostic.sourceLine = source == nullptr ? -1 : source->sourceLine;
+  diagnostic.channelOrOutput = "text";
+  diagnostic.outputClass = action == SVGDiagnosticAction::Rejected ? "none" : "native";
+  diagnostic.stateSource = "owned-prepared-draw";
+  diagnostic.message = std::move(message);
+  diagnostic.action = action;
+  options.diagnostics->push_back(std::move(diagnostic));
+}
+
 bool SVGPreparedEmitter::report(const std::string& code, const std::string& message, bool fatal,
                                 const std::string& outputClass) {
   if (warnings) {
@@ -2783,6 +2804,13 @@ bool SVGPreparedEmitter::emitGlyphs(XMLBuilder& out, const tgfx::VectorDrawOp& o
       continue;
     }
     bool nativeText = !mixedFace && canEmitNativeText(op, paintIndex, glyphIndex, run);
+    if (options.textMode == SVGTextExportMode::Native && !nativeText &&
+        nativeFallbackTexts.insert(op.sourceTag).second) {
+      addWarning(
+          "Native text cannot guarantee the authored layout without the exact face; "
+          "Fidelity glyphs are emitted.",
+          "text-native-fallback", SVGDiagnosticAction::Approximated, authoredElement(op.sourceTag));
+    }
     if (nativeText || canEmitTextRun(op, paintIndex, glyphIndex, run)) {
       tgfx::Path firstPath = {};
       if (run.font.getPath(run.glyphs[0], &firstPath) && !firstPath.isEmpty()) {
