@@ -1469,8 +1469,8 @@ bool HTMLWriter::canCSS(const std::vector<GeoInfo>& geos, const Fill* fill, cons
     return false;
   }
   // A gradient the animation pass drives needs its SVG definition: the CSS `background` shorthand is
-  // one opaque string, so an animated centre / radius / stop colour has nowhere to land (the radial
-  // half of composite/07 silently lost both its position and its colour animation that way).
+  // one opaque string, so an animated centre / radius / stop colour has nowhere to land (a radial
+  // gradient silently lost both its position and its colour animation that way).
   if (fill != nullptr && fill->color != nullptr) {
     if (_ctx->animation.gradientIds.count(fill->color) > 0) {
       return false;

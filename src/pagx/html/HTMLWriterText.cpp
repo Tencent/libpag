@@ -1689,7 +1689,7 @@ void HTMLWriter::writeTextModifier(HTMLBuilder& out, const std::vector<GeoInfo>&
         std::string fontSizeStr = CssFloatToString(renderFont) + "px";
         // PAGX lays the glyphs out itself. Flatten the runs so each span sits at the pen position
         // PAGX measured: inline-block flow picks its own advances, which drift ~2px per glyph and
-        // added up to 8px over four glyphs on composite/18.
+        // added up to 8px over four glyphs.
         std::vector<tgfx::Point> glyphPositions;
         if (text->glyphData != nullptr) {
           for (auto& run : text->glyphData->layoutRuns) {

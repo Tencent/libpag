@@ -393,7 +393,7 @@ void CollectKeyframeTimesAndEasing(const std::vector<Keyframe<T>>& keys, std::se
         const auto& nextK = keys[i + 1];
         // The segment's handles are the left key's `out` and the right key's `in`, exactly as the
         // runtime reads them. Borrowing the left key's `in` (which belongs to the previous segment)
-        // replaced a legitimately zero handle and bent the second half of a split curve (R15).
+        // replaced a legitimately zero handle and bent the second half of a split curve.
         Point outPt = k.bezierOut;
         Point inPt = nextK.bezierIn;
         if (FloatNearlyZero(outPt.x) && FloatNearlyZero(outPt.y) && FloatNearlyZero(inPt.x) &&
@@ -868,7 +868,7 @@ size_t FindEnclosingSvgStart(const std::string& html, size_t pos) {
 
 // Authored width of the span's **real** text stroke. A span can carry two `-webkit-text-stroke`
 // declarations (the authored outline and the faux-bold emulation), so the first one is not
-// necessarily the outline: only the declaration whose colour is not `currentColor` counts (R20).
+// necessarily the outline: only the declaration whose colour is not `currentColor` counts.
 // Returns -1 when the tag has no real declaration.
 float ReadRealTextStrokeWidth(const std::string& tag) {
   static const std::string strokeProp = "-webkit-text-stroke:";
@@ -1080,13 +1080,11 @@ enum class TargetChannelRole {
   StrokeDashOffset,
   StrokeMiterLimit,
   SolidColorValue,
-  SolidColorAlpha,
   FilterBlurX,
   FilterBlurY,
   FilterOffsetX,
   FilterOffsetY,
   FilterColor,
-  FilterAlpha,
   // Colour of the <feFlood> inside an SVG filter pipeline (inner shadow, blend).
   FilterFloodColor,
   // Polystar outline channels: every one of them changes the path, so the frame rebuilds it.
@@ -1347,7 +1345,6 @@ constexpr ChannelBindingRule kChannelBindingTable[] = {
     {NodeType::Stroke, "dashOffset", TargetChannelRole::StrokeDashOffset},
     {NodeType::Stroke, "miterLimit", TargetChannelRole::StrokeMiterLimit},
     {NodeType::SolidColor, "color", TargetChannelRole::SolidColorValue},
-    {NodeType::SolidColor, "alpha", TargetChannelRole::SolidColorAlpha},
 
     // LayerFilter channels
     {NodeType::BlurFilter, "blurX", TargetChannelRole::FilterBlurX},
@@ -1357,7 +1354,6 @@ constexpr ChannelBindingRule kChannelBindingTable[] = {
     {NodeType::DropShadowFilter, "offsetX", TargetChannelRole::FilterOffsetX},
     {NodeType::DropShadowFilter, "offsetY", TargetChannelRole::FilterOffsetY},
     {NodeType::DropShadowFilter, "color", TargetChannelRole::FilterColor},
-    {NodeType::DropShadowFilter, "alpha", TargetChannelRole::FilterAlpha},
     {NodeType::InnerShadowFilter, "color", TargetChannelRole::FilterFloodColor},
     {NodeType::BlendFilter, "color", TargetChannelRole::FilterFloodColor},
 };
@@ -1419,7 +1415,6 @@ struct FilterChannelSlot {
   const Channel* offsetX = nullptr;
   const Channel* offsetY = nullptr;
   const Channel* color = nullptr;
-  const Channel* alpha = nullptr;
 };
 
 struct BundleChannelSet {
@@ -1574,7 +1569,7 @@ struct BundleChannelSet {
   std::unordered_map<Frame, std::set<Frame>> holdEndsByStart = {};
   // Frames that need an extra stop because a hold shares its rule with an interpolating channel.
   // Such a hold cannot use `steps(1, end)`: one stop's timing function covers every property in the
-  // rule, so a held translation would freeze a rotating one (composite/25). Pinning the held value
+  // rule, so a held translation would freeze a rotating one. Pinning the held value
   // one frame before its end confines the jump to that frame and leaves the other channel's curve.
   // The merged set feeds the single-rule path, the transform one the split paths.
   std::set<Frame> holdPinTimes = {};
@@ -1587,7 +1582,7 @@ struct BundleChannelSet {
   std::set<Frame> opacityGroupTimes = {};
   // A hold channel (fauxBold, visibility) needs `steps(1, end)`, and a stop's timing function covers
   // every property in its rule - so it has to ride a rule of its own or it freezes the linear
-  // channels beside it (composite/17 froze a growing font that way).
+  // channels beside it (a growing font used to freeze that way).
   std::set<Frame> steppedGroupTimes = {};
   std::unordered_map<Frame, SegmentEasing> steppedGroupEasings = {};
   std::set<Frame> steppedGroupMixed = {};
@@ -1600,15 +1595,15 @@ struct BundleChannelSet {
   bool crossGroupConflict = false;
   // Stop time -> end of the owning channel's own segment, for the curve that became the
   // representative easing at that time. A curve has to be sampled across its whole segment even
-  // when another channel adds keys inside it (composite/26: a linear `y` key at frame 10 must not
-  // cut the `x` Bezier that runs to frame 60).
+  // when another channel adds keys inside it (a linear `y` key at frame 10 must not cut the `x` Bezier
+  // that runs to frame 60).
   std::unordered_map<Frame, Frame> easingSegmentEnds = {};
   std::unordered_map<Frame, Frame> steppedGroupEasingEnds = {};
   std::unordered_map<Frame, Frame> opacityGroupEasingEnds = {};
   std::unordered_map<Frame, Frame> transformGroupEasingEnds = {};
   // This rule drives a distributing layer's alpha. The stops write that layer's registered variable
   // (a ratio) instead of `opacity`, because the paints consume it themselves. Each layer has its own
-  // name so nested fades multiply instead of overwriting each other (R16).
+  // name so nested fades multiply instead of overwriting each other.
   std::string fadeVarName = {};
   // The residual filter stage has no wrapper to live in (the host is not an absolutely positioned
   // div), so the frame has to carry it inside its own `filter` list.
@@ -1617,11 +1612,11 @@ struct BundleChannelSet {
   // the exporter does not support drives nothing and must not produce a rule at all.
   int boundChannels = 0;
   // Set for a paused mount: every stop evaluates this frame, so the rule holds the pose the runtime
-  // shows at frame 0 instead of advancing or falling back to the authored value (R47).
+  // shows at frame 0 instead of advancing or falling back to the authored value.
   Frame pausedFrame = -1;
   // Authored width of a real Stroke on the same span. The faux-bold emulation writes the same width
   // variable, so its stops add to this base instead of replacing it: writing `0px` while not bold
-  // erased the authored outline (R20).
+  // erased the authored outline.
   float fauxBoldBaseWidth = 0.0f;
   bool hasFauxBoldBaseWidth = false;
   // The layer's authored alpha: the ratio in the stops is relative to it, since the paints' static
@@ -2000,19 +1995,14 @@ bool BindChannelToBundleSet(
     case TargetChannelRole::StrokeDashOffset:
       out.dashOffsetCh = ch;
       return true;
-    case TargetChannelRole::SolidColorValue:
-    case TargetChannelRole::SolidColorAlpha: {
+    case TargetChannelRole::SolidColorValue: {
       auto sIt = solidToPainter.find(static_cast<const SolidColor*>(objTarget));
       if (sIt == solidToPainter.end() || sIt->second == nullptr) {
         return false;
       }
       if (sIt->second->nodeType() == NodeType::Fill) {
         out.fillPainter = static_cast<const Fill*>(sIt->second);
-        if (role == TargetChannelRole::SolidColorValue) {
-          out.fillColorCh = ch;
-        } else {
-          out.fillAlphaCh = ch;
-        }
+        out.fillColorCh = ch;
         return true;
       }
       if (sIt->second->nodeType() == NodeType::Stroke) {
@@ -2073,8 +2063,7 @@ bool BindChannelToBundleSet(
     case TargetChannelRole::FilterBlurY:
     case TargetChannelRole::FilterOffsetX:
     case TargetChannelRole::FilterOffsetY:
-    case TargetChannelRole::FilterColor:
-    case TargetChannelRole::FilterAlpha: {
+    case TargetChannelRole::FilterColor: {
       auto* flt = static_cast<const LayerFilter*>(objTarget);
       auto& fc = out.filterChMap[flt];
       fc.filter = flt;
@@ -2087,10 +2076,8 @@ bool BindChannelToBundleSet(
         fc.offsetX = ch;
       } else if (role == TargetChannelRole::FilterOffsetY) {
         fc.offsetY = ch;
-      } else if (role == TargetChannelRole::FilterColor) {
-        fc.color = ch;
       } else {
-        fc.alpha = ch;
+        fc.color = ch;
       }
       return true;
     }
@@ -2104,6 +2091,13 @@ bool BindChannelToBundleSet(
 // legal but unreachable tail key (frame 1e9) used to walk every sampling loop across the whole
 // authored range, which allocated hundreds of millions of times before the window was ever applied.
 constexpr Frame kMaxBundleStops = 4096;
+// Ceilings for the budgets that guard the expensive paths: a channel longer than this is not treated
+// as a hand-authored curve, and a mixed text pose beyond these bounds is refused with an error rather
+// than ground through per glyph.
+constexpr size_t kMaxKeysPerChannel = 4096;
+constexpr int kMaxMixedGlyphs = 1024;
+constexpr Frame kMaxMixedDurationFrames = 4096;
+constexpr double kMaxMixedGlyphFrames = 262144.0;
 
 // Inserts a sampled frame when it is inside the window and the bundle still has budget.
 static void AddBoundedSample(std::set<Frame>& times, Frame t, Frame limit) {
@@ -2117,7 +2111,7 @@ static void AddBoundedSample(std::set<Frame>& times, Frame t, Frame limit) {
 // The enumeration runs over value boundaries, and those crossings are NOT ordered in time when the
 // value descends: iterating 4,5,…,9 on a 10->3 segment yields 102,85,68,51,34,17, so treating the
 // first out-of-window crossing as "every later one is out too" dropped all the reachable switches
-// (R41). The band is clipped to the values the segment actually reaches inside the window, and a
+//. The band is clipped to the values the segment actually reaches inside the window, and a
 // probe budget keeps an absurd range from guessing.
 std::vector<Frame> ValueCrossingFrames(double v0, double v1, Frame t0, Frame t1, Frame limit) {
   std::vector<Frame> frames = {};
@@ -2169,7 +2163,7 @@ double EvalFrameForAt(const BundleChannelSet& chSet, double t) {
 
 // True when a channel of the animation keeps keys beyond the animation's own duration. Such a
 // timeline cannot share a rule with a longer one: the merged window would evaluate those keys
-// instead of freezing at the timeline's end, which is what the runtime does (R14).
+// instead of freezing at the timeline's end, which is what the runtime does.
 bool AnimationHasKeysPastEnd(const Animation* anim) {
   for (auto* obj : anim->objects) {
     if (obj == nullptr) {
@@ -2197,10 +2191,10 @@ bool AnimationHasKeysPastEnd(const Animation* anim) {
 // The runtime filters a target's channels once per animation: `matrix3D` overrides `matrix`, both
 // override `x` / `y` and every transform component (PAGAnimation::FilterLayerChannels). Channels a
 // matrix covers must not reach the bundle, or the frame rebuilds the pose from them instead and the
-// matrix disappears (R9(b): `matrix` I->T(100,0) beside `rotation.z` 0->90 exported a pure spin).
+// matrix disappears (`matrix` I->T(100,0) beside `rotation.z` 0->90 exported a pure spin).
 // The transform components the runtime treats as matrix-covered. `Matrix3DComponentFromChannel`
 // lists exactly these names; the role table is broader (it also carries Group poses and the anchor),
-// and filtering a channel the runtime still applies changes the pose (R45).
+// and filtering a channel the runtime still applies changes the pose.
 bool IsMatrixCoveredComponentName(const std::string& name) {
   return name == "rotation.x" || name == "rotation.y" || name == "rotation.z" ||
          name == "scale.x" || name == "scale.y" || name == "scale.z" || name == "skew.x" ||
@@ -2264,7 +2258,7 @@ BundleChannelSet CollectBundleChannels(
     const std::unordered_map<const Path*, Layer*>& maskPathToLayer, Frame samplingLimit,
     const std::unordered_map<const AnimationObject*, const Animation*>& objectOwner) {
   BundleChannelSet result = {};
-  // Channels a matrix covers inside their own animation never reach the bundle (R9(b)).
+  // Channels a matrix covers inside their own animation never reach the bundle.
   std::unordered_set<const Channel*> matrixCovered = {};
   CollectMatrixCoveredChannels(bundle, objectOwner, matrixCovered);
   for (auto* obj : bundle.objects) {
@@ -2273,8 +2267,8 @@ BundleChannelSet CollectBundleChannels(
       continue;
     }
     // A `matrix` replaces the whole transform, but only inside the animation that writes it: a later
-    // animation posing the same layer overrides that matrix with its own components (composite/24,
-    // where a matrix3D timeline is followed by an independent position timeline).
+    // animation posing the same layer overrides that matrix with its own components (a matrix3D timeline
+    // followed by an independent position timeline, say).
     bool poseComponentInObject = false;
     const bool matrixFromEarlierObject =
         result.matrixCh != nullptr || result.layerMatrix3DCh != nullptr;
@@ -2316,7 +2310,7 @@ BundleChannelSet CollectBundleChannels(
           // The point count decides how many vertices the outline has, which CSS cannot interpolate;
           // the crossing stops and the floored `d` already express its jump. Letting its `hold` keys
           // into the bundle's shared easings made every linear channel beside it step as well
-          // (composite/05: the star froze in 4-frame jumps). Only its times are needed.
+          // (a star froze in 4-frame jumps that way). Only its times are needed.
           std::set<Frame> countTimes = {};
           std::unordered_map<Frame, SegmentEasing> ignoredEasings = {};
           std::set<Frame> ignoredMixed = {};
@@ -2455,7 +2449,7 @@ BundleChannelSet CollectBundleChannels(
     // Every key sits past the window, and the channel still holds its first key's value there: the
     // runtime does not fall back to the authored value (measured on a probe whose only key is at
     // frame 100 of a 60-frame timeline - the reference shows that key's 0.3 from frame 0). One stop
-    // inside the window makes the rule exist and evaluate that held value (R42).
+    // inside the window makes the rule exist and evaluate that held value.
     result.keyTimes.insert(0);
   }
   if (result.pointPath != nullptr) {
@@ -2561,7 +2555,10 @@ void EmitTransformCssAtFrame(const DomTargetBundle& bundle, const BundleChannelS
     values.scaleY = EvalFloatChannel(chSet.repeaterScaleYCh, t, rep->scale.y);
     values.anchorX = EvalFloatChannel(chSet.repeaterAnchorXCh, t, rep->anchor.x);
     values.anchorY = EvalFloatChannel(chSet.repeaterAnchorYCh, t, rep->anchor.y);
-    float copiesValue = std::max(EvalFloatChannel(chSet.repeaterCopiesCh, t, rep->copies), 0.0f);
+    float copiesValue = EvalFloatChannel(chSet.repeaterCopiesCh, t, rep->copies);
+    // A non-finite key would make the copy count meaningless (and the cast undefined); the static
+    // path already treats such an authored value as "no copies", so the frame does the same.
+    copiesValue = std::isfinite(copiesValue) ? std::max(copiesValue, 0.0f) : 0.0f;
     int n = static_cast<int>(std::ceil(copiesValue));
     float frac = copiesValue - std::floor(copiesValue);
     int i = chSet.repeaterIndex;
@@ -2651,8 +2648,8 @@ void EmitTransformCssAtFrame(const DomTargetBundle& bundle, const BundleChannelS
     // already overwritten with the value at the sampling frame; the authored `left`/`top` still hold
     // the box's origin, so prefer them and fall back to the live position.
     // A flex item is already placed by its container: folding the slot position into the transform
-    // put a second copy of the slot on screen, so `composite/33` showed the red box one slot to the
-    // right of where it belongs. Only a driven x/y channel may translate such a layer.
+    // put a second copy of the slot on screen, so the box showed up one slot to the right of where it
+    // belongs. Only a driven x/y channel may translate such a layer.
     bool placedByFlex = bundle.primaryHostPlacedByFlex;
     auto livePos = hostLayer->renderPosition();
     float baseX = placedByFlex ? 0.0f : (std::isnan(hostLayer->left) ? livePos.x : hostLayer->left);
@@ -2680,8 +2677,8 @@ void EmitTransformCssAtFrame(const DomTargetBundle& bundle, const BundleChannelS
     // (or skew / scale) used to keep the authored value here, so the spin simply vanished from the
     // transform - a 13.5 degree rotation was rendered as none.
     float rz = EvalFloatChannel(chSet.rotCh, t, hostLayer->rotationZ);
-    // Composition order matters: the runtime builds Rz * Ry * Rx (measured: rotateZ, rotateY,
-    // rotateX scores 0.9993 on composite/02 while every other order lands at 0.92-0.97).
+    // Composition order matters: the runtime builds Rz * Ry * Rx (measured: that order reproduces the
+    // reference while every other one drifts by several percent).
     if (chSet.rotCh != nullptr || !FloatNearlyZero(rz)) {
       append("rotateZ(" + CssFloatToString(rz) + "deg)");
     }
@@ -2744,8 +2741,8 @@ void EmitTransformCssAtFrame(const DomTargetBundle& bundle, const BundleChannelS
     // channel when present and otherwise the layer's static transform as written inline.
     std::string tf = {};
     // A matrix channel is the layer's whole transform, translation included (its keys carry tx/ty and
-    // they follow x/y in the authoring). Adding the x/y delta on top double-counts the move: on
-    // composite/03 the card ended 40px right and 35px down of the reference.
+    // they follow x/y in the authoring). Adding the x/y delta on top double-counts the move: a card ended
+    // 40px right and 35px down of the reference that way.
     if (chSet.matrixCh == nullptr && (chSet.xCh != nullptr || chSet.yCh != nullptr)) {
       Point basePos = hostLayer != nullptr ? hostLayer->renderPosition() : Point{0.0f, 0.0f};
       if (hostLayer != nullptr && chSet.matrixCh == nullptr && hostLayer->matrix.isIdentity() &&
@@ -2829,7 +2826,7 @@ void EmitTransformCssAtFrame(const DomTargetBundle& bundle, const BundleChannelS
       if (bundle.primaryHostPositionZeroed) {
         // A pose channel zeroed the tag's left/top so the frame owns the position, and the runtime
         // composes the layout slot outside the local pose - so the constraint slot has to come back
-        // through the translate (composite/34 sat at the origin without it).
+        // through the translate (a constrained layer sat at the origin without it).
         // Only the slot: an authored x/y already rides in `LayerTransformCSS` below, and adding it
         // here as well shifted every layer/scale or layer/skew case by its own position. The slot is
         // the resolved layout position, which is what left/top carry for a constrained layer - a
@@ -2900,7 +2897,7 @@ void EmitTransformCssAtFrame(const DomTargetBundle& bundle, const BundleChannelS
       appendFunction("rotate(" + CssFloatToString(rot) + "deg)");
     }
     // The keyframes replace the tag's static transform, so a skew that is not animated still has to
-    // be re-emitted; otherwise a pose on a skewed layer loses the skew (R30).
+    // be re-emitted; otherwise a pose on a skewed layer loses the skew.
     if (chSet.layerSkewXCh != nullptr || chSet.layerSkewYCh != nullptr ||
         !FloatNearlyZero(baseSkewX) || !FloatNearlyZero(baseSkewY)) {
       // Layer skew.x / skew.y already are the CSS skew angles (the 2D shear is [[1, tan(x)],
@@ -2909,7 +2906,7 @@ void EmitTransformCssAtFrame(const DomTargetBundle& bundle, const BundleChannelS
       float skewY = EvalFloatChannel(chSet.layerSkewYCh, t, baseSkewY);
       // One shear matrix carries both axes in the runtime: [[1, tan(x)], [tan(y), 1]]. Chaining
       // `skewX(a) skewY(b)` multiplies two matrices instead, which adds a tan(x)*tan(y) term to the
-      // first element and overshoots whenever both angles are non-zero (R31).
+      // first element and overshoots whenever both angles are non-zero.
       if (!FloatNearlyZero(skewX) && !FloatNearlyZero(skewY)) {
         constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
         appendFunction("matrix(1, " + CssFloatToString(std::tan(skewY * kDegToRad)) + ", " +
@@ -3059,7 +3056,7 @@ void EmitTextCssAtFrame(const DomTargetBundle& bundle, const BundleChannelSet& c
     float size = EvalFloatChannel(chSet.fontSizeCh, t, text != nullptr ? text->fontSize : 0.0f);
     AppendCssDecl(decls, "font-size", CssFloatToString(size) + "px");
     // The line box is what puts the glyphs on PAGX's baseline, and it scales with the font: leaving
-    // it at the authored size makes a growing font drift off its row (0.92 -> 0.39 on text/04).
+    // it at the authored size makes a growing font drift off its row.
     if (text != nullptr) {
       bool singleLine = text->text.find('\n') == std::string::npos;
       float lineHeight = TextLineHeightForCSS(text->fontFamily, text->fontStyle, size, singleLine);
@@ -3249,7 +3246,7 @@ void EmitFilterCssAtFrame(const DomTargetBundle& bundle, const BundleChannelSet&
     // Only an absolutely positioned div host can take the wrapper that carries the residual stage
     // (see ApplyElementEdits). An SVG shape, and an in-flow / flex div, cannot: both would gain a
     // new parent box or lose the stage entirely, so it goes back inside the frame's own list and the
-    // interpolation degrades to steps for this host, which is better than losing the effect (R17(b)).
+    // interpolation degrades to steps for this host, which is better than losing the effect.
     filterVal += " " + bundle.residualFilterId;
   }
   if (!filterVal.empty()) {
@@ -3563,7 +3560,7 @@ std::string EvaluateKeyframeCssDecls(const DomTargetBundle& bundle, const Bundle
     if (chSet.hasFauxBoldBaseWidth) {
       // The span also paints a real Stroke: the emulation thickens that outline instead of owning
       // the width, so no stop can erase it. An animated stroke width still wins, because this
-      // stepped rule is emitted before the continuous one in the animation list (R20).
+      // stepped rule is emitted before the continuous one in the animation list.
       width += chSet.fauxBoldBaseWidth;
     }
     // The emulated width rides the same registered variable as a real Stroke's width: both paint the
@@ -3712,7 +3709,7 @@ void MergeBundlesByDomId(std::vector<DomTargetBundle>& bundles) {
 template <typename T>
 bool MixedKeysOrdered(const Channel* channel) {
   const auto& keys = static_cast<const TypedChannel<T>*>(channel)->keyframes;
-  if (keys.empty() || keys.size() > 4096) {
+  if (keys.empty() || keys.size() > kMaxKeysPerChannel) {
     return false;
   }
   for (size_t index = 1; index < keys.size(); ++index) {
@@ -3889,7 +3886,7 @@ std::vector<DomTargetBundle> GroupObjectsIntoDomBundles(
     if (nType == NodeType::Repeater) {
       for (const auto& copy : ctx.animation.repeaterCopies) {
         // Only the copies this mount rendered: the same source Repeater paints one set per mount,
-        // and a copy id is unique per mount, so a foreign one would drive another instance (R27).
+        // and a copy id is unique per mount, so a foreign one would drive another instance.
         if (copy.repeater != targetNode || copy.scope != mountScope) {
           continue;
         }
@@ -4401,8 +4398,8 @@ std::string RangeGlyphDecls(const RangeSelectorGlyph& glyph, double factor) {
     if (hasSkew) {
       // Both rotations are always emitted, even at axis 0: a keyframe list whose functions differ
       // between stops cannot be interpolated per function, so Chromium decomposes the matrices and
-      // blends the axis rotation linearly instead of the authored R(-a)*K*R(a) - text/20 measured
-      // 0.856 mid-ramp that way. An identity rotation costs nothing when the axis is 0.
+      // blends the axis rotation linearly instead of the authored R(-a)*K*R(a), which drifts mid-ramp. An
+      // identity rotation costs nothing when the axis is 0.
       transform += " rotate(" + CssFloatToString(-modifier->skewAxis) + "deg)";
       transform += " skewX(" + CssFloatToString(-modifier->skew * f) + "deg)";
       transform += " rotate(" + CssFloatToString(modifier->skewAxis) + "deg)";
@@ -4511,15 +4508,15 @@ std::string ModifierGlyphDecls(const RangeSelectorGlyph& glyph, const BundleChan
   }
   if (glyph.htmlSpan) {
     // A modifier only modulates a stroke the text already has: without a Stroke painter the runtime
-    // draws nothing, so emitting one here would invent an outline (composite/15 was authored
-    // without one and the reference has zero stroke pixels).
+    // draws nothing, so emitting one here would invent an outline (the reference has zero stroke
+    // pixels for a text authored without one).
     // Width and colour are independent channels: a modifier that only animates the width still has
     // to reach the span, and one that only animates the colour keeps the glyph's own width.
     if ((chSet.modStrokeColorCh != nullptr || chSet.modStrokeWidthCh != nullptr) &&
         glyph.hasBaseStrokeWidth) {
       // Mirror the SVG outlet: the modifier is mixed in by the selector factor, so a glyph the
       // selector no longer reaches keeps its own outline instead of inheriting the modifier's
-      // colour or a zero width (R33).
+      // colour or a zero width.
       Color strokeColor = glyph.baseStrokeColor;
       if (chSet.modStrokeColorCh != nullptr) {
         Color tint = EvalColorChannel(chSet.modStrokeColorCh, t,
@@ -4557,7 +4554,7 @@ std::string ModifierGlyphDecls(const RangeSelectorGlyph& glyph, const BundleChan
     }
   }
   // An animated modifier alpha owns the glyph's opacity for the whole rule, so the stop has to say
-  // `1` as well: omitting it at 1 left the attribute's authored base showing through (R32).
+  // `1` as well: omitting it at 1 left the attribute's authored base showing through.
   if (glyph.composed || chSet.modAlphaCh != nullptr || alpha < 1.0f) {
     // The runtime scales the glyph's alpha by |factor|: a mirrored glyph keeps its opacity, and a
     // weight above 1 cannot push the value past the alpha it started from.
@@ -4626,8 +4623,9 @@ bool BuildMixedLayoutFrames(PAGXDocument& doc, const BundleChannelSet& channels,
                             const HTMLWriterContext& ctx, std::string& error) {
   const auto& glyph = *channels.rangeGlyph;
   const auto* owner = glyph.ownerText;
-  if (glyph.totalGlyphs > 1024 || timing.effectiveDuration > 4096 ||
-      static_cast<double>(glyph.totalGlyphs) * (timing.effectiveDuration + 1) > 262144) {
+  if (glyph.totalGlyphs > kMaxMixedGlyphs || timing.effectiveDuration > kMaxMixedDurationFrames ||
+      static_cast<double>(glyph.totalGlyphs) * (timing.effectiveDuration + 1) >
+          kMaxMixedGlyphFrames) {
     error = "Mixed text animation exceeds the glyph/frame budget: " + owner->id;
     return false;
   }
@@ -4980,8 +4978,8 @@ std::string EmitBundleKeyframeStops(const DomTargetBundle& bundle, const BundleC
         }
       }
       // Sample the curve across its own segment. Another channel's key inside that segment only
-      // adds a stop; it does not end the curve (composite/26: a linear `y` key at frame 10 used to
-      // cut the `x` Bezier that runs to frame 60, leaving the rest of the move linear).
+      // adds a stop; it does not end the curve (a linear `y` key at frame 10 used to cut the `x` Bezier
+      // that runs to frame 60, leaving the rest of the move linear).
       auto endIt = chSet.easingSegmentEnds.find(mixed);
       Frame ownerEnd = endIt != chSet.easingSegmentEnds.end() ? endIt->second : windowEnd;
       Frame segmentEnd = std::min(ownerEnd, windowEnd);
@@ -5212,7 +5210,7 @@ std::vector<BundleElement> FindBundleElementsForNode(
   if (bundle.repeaterIndex >= 0) {
     // A copy bundle names exactly one copy, and copy ids are unique in the document (they carry the
     // mount scope). Matching by node and scope would return every copy of the repeater at once, and
-    // inside a Composition the copies are not registered under that key at all (R27).
+    // inside a Composition the copies are not registered under that key at all.
     return FindBundleElements(tagIndex, bundle.domId);
   }
   auto it = tagIndexByNode.find(bundle.primaryHost);
@@ -5279,8 +5277,12 @@ bool CollectShapesBeforeRoundCorner(const std::vector<Element*>& elements,
 }
 
 bool FindRoundCornerShapesInElements(const std::vector<Element*>& elements,
-                                     const RoundCorner* target,
-                                     std::vector<const Element*>& shapes) {
+                                     const RoundCorner* target, std::vector<const Element*>& shapes,
+                                     int depth) {
+  // Same ceiling the writers use, so a pathological group tree cannot recurse without bound.
+  if (depth >= HTMLWriterContext::MAX_RECURSION_DEPTH) {
+    return false;
+  }
   for (auto* element : elements) {
     if (element == nullptr || element->nodeType() != NodeType::Group) {
       continue;
@@ -5293,7 +5295,7 @@ bool FindRoundCornerShapesInElements(const std::vector<Element*>& elements,
       shapes.insert(shapes.end(), groupShapes.begin(), groupShapes.end());
       return true;
     }
-    if (FindRoundCornerShapesInElements(group->elements, target, shapes)) {
+    if (FindRoundCornerShapesInElements(group->elements, target, shapes, depth + 1)) {
       return true;
     }
   }
@@ -5311,7 +5313,7 @@ bool FindRoundCornerShapes(const std::vector<Layer*>& layers, const RoundCorner*
       shapes.insert(shapes.end(), layerShapes.begin(), layerShapes.end());
       return true;
     }
-    if (FindRoundCornerShapesInElements(layer->contents, target, shapes)) {
+    if (FindRoundCornerShapesInElements(layer->contents, target, shapes, 1)) {
       return true;
     }
     if (layer->composition != nullptr &&
@@ -5325,16 +5327,19 @@ bool FindRoundCornerShapes(const std::vector<Layer*>& layers, const RoundCorner*
   return false;
 }
 
-std::string HTMLAnimationSession::ensureNodeId(Node* node, const char* prefix) {
+std::string HTMLAnimationSession::ensureNodeId(const Node* node, const char* prefix) {
   if (node == nullptr) {
     return {};
   }
   if (!node->id.empty()) {
     return node->id;
   }
-  _restoredNodeIds.emplace_back(node, node->id);
-  node->id = GenerateUnusedNodeId(_doc, _ctx, prefix);
-  return node->id;
+  // The session writes the id and restores it on destruction, so it needs the mutable node the
+  // document owns; the index only ever hands out const pointers to those same objects.
+  auto* mutableNode = const_cast<Node*>(node);
+  _restoredNodeIds.emplace_back(mutableNode, mutableNode->id);
+  mutableNode->id = GenerateUnusedNodeId(_doc, _ctx, prefix);
+  return mutableNode->id;
 }
 
 void HTMLAnimationSession::ResolveAnimationTargets(
@@ -5404,7 +5409,7 @@ void HTMLAnimationSession::ResolveAnimationTargets(
             // into one layer-wide opacity, which composites overlapping children differently from
             // the runtime (0.5 over 0.5 instead of 0.75 in the overlap). The alpha animation is
             // written to the layer's own box either way; distributing it to the paint hosts is the
-            // follow-up this flag records (R16 in the review).
+            // follow-up this flag records.
             _ctx.animation.groupedAlphaLayers.insert(layer);
           }
         }
@@ -5447,21 +5452,23 @@ void HTMLAnimationSession::ResolveAnimationTargets(
             ensureNodeId(repeater, "animRep");
             if (repeaterRole == TargetChannelRole::RepeaterCopies &&
                 ch->valueType() == ChannelValueType::Float) {
-              float maxCopies = repeater->copies;
+              float maxCopies = std::isfinite(repeater->copies) ? repeater->copies : 0.0f;
               const auto& copiesKeys = static_cast<const TypedChannel<float>*>(ch)->keyframes;
               for (const auto& key : copiesKeys) {
-                maxCopies = std::max(maxCopies, key.value);
+                if (std::isfinite(key.value)) {
+                  maxCopies = std::max(maxCopies, key.value);
+                }
               }
               // A Bezier easing may overshoot past both endpoints, so the peak copy count can sit
               // inside a segment: sample the curve instead of trusting only the keys, or the DOM
-              // runs out of copies mid-playback (R29).
+              // runs out of copies mid-playback.
               constexpr int kCopiesSamples = 32;
               for (size_t k = 0; k + 1 < copiesKeys.size(); ++k) {
                 if (copiesKeys[k].interpolation != KeyframeInterpolationType::Bezier) {
                   continue;
                 }
                 // Same rule as the stop emitter: a segment reads its own two keys' handles. The
-                // borrowed-fallback this used to copy was removed as R15, and duplicating it here
+                // borrowed-fallback this used to copy was removed, and duplicating it here
                 // would bound the copies with a different curve than the one that plays.
                 Point out = copiesKeys[k].bezierOut;
                 Point in = copiesKeys[k + 1].bezierIn;
@@ -5474,7 +5481,10 @@ void HTMLAnimationSession::ResolveAnimationTargets(
                 for (int sample = 1; sample < kCopiesSamples; ++sample) {
                   double u = static_cast<double>(sample) / kCopiesSamples;
                   double eased = CubicBezierEase(out.x, out.y, in.x, in.y, u);
-                  maxCopies = std::max(maxCopies, static_cast<float>(v0 + (v1 - v0) * eased));
+                  auto sampled = static_cast<float>(v0 + (v1 - v0) * eased);
+                  if (std::isfinite(sampled)) {
+                    maxCopies = std::max(maxCopies, sampled);
+                  }
                 }
               }
               int emitted = static_cast<int>(std::ceil(std::max(maxCopies, 0.0f)));
@@ -5608,7 +5618,7 @@ void HTMLAnimationSession::ResolveAnimationTargets(
         auto* filter = static_cast<const LayerFilter*>(targetNode);
         auto it = _filterToLayer.find(filter);
         if (it != _filterToLayer.end() && it->second != nullptr) {
-          ensureNodeId(const_cast<Layer*>(it->second), "animF");
+          ensureNodeId(it->second, "animF");
         }
       } else if (nType == NodeType::Text) {
         auto* text = static_cast<Text*>(targetNode);
@@ -5694,7 +5704,7 @@ std::vector<HTMLAnimationSession::AnimationMount> HTMLAnimationSession::CollectA
     }
   }
   // Every mounted animation owns its objects, including the ones declared inside a Composition: the
-  // transform precedence is per animation, and a bundle can mix objects from several of them (R45).
+  // transform precedence is per animation, and a bundle can mix objects from several of them.
   for (const auto& mount : mounts) {
     if (mount.animation == nullptr) {
       continue;
@@ -5740,7 +5750,7 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
     std::unordered_set<const AnimationObject*> seen = {};
     // Index of the last authored mount that joined this group. Rules have to be emitted in this
     // order: a group created early can still own the later writer, and CSS applies the claim of the
-    // last `animation` in the list (composite/23 interleaves 60/120/60 frame mounts).
+    // last `animation` in the list (mounts of 60, 120 and 60 frames can interleave).
     size_t lastMountIndex = 0;
   };
   std::vector<MountGroup> groups = {};
@@ -5760,11 +5770,11 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
     int64_t mergeKey = 0;
     // Only a Once timeline can share a longer window: it freezes on its last key when its own
     // duration ends. A Loop / PingPong timeline has a period, and stretching it to another
-    // timeline's window would change that period (R46), so its duration stays part of the key —
+    // timeline's window would change that period, so its duration stays part of the key —
     // identical loops still share one rule, different ones do not.
     if (AnimationHasKeysPastEnd(anim)) {
       // The serial and the loop period below are different meanings and must not collide in the
-      // same integer: a serial of 60 would look like a 60-frame loop (R46). Serial stays negative.
+      // same integer: a serial of 60 would look like a 60-frame loop. Serial stays negative.
       mergeKey = -++unmergeableSerial;
     } else if (anim->loop != LoopMode::Once) {
       mergeKey = std::max<int64_t>(static_cast<int64_t>(anim->duration), 1);
@@ -5823,7 +5833,7 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
       }
       // A paused mount still has to publish the pose it holds: omitting the rule fell back to the
       // authored static value, which differs from the paused frame whenever the first key does
-      // (R47). Every rule below collapses onto that frame.
+      //. Every rule below collapses onto that frame.
       const bool pausedMount = !mount.playing;
       BundleChannelSet chSet =
           CollectBundleChannels(_doc, bundle, _solidToPainter, _maskPathToLayer, anim->duration,
@@ -6046,7 +6056,7 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
           if (ruleSet.fauxBoldCh != nullptr) {
             // The emulation and a real Stroke write the same width variable. When the span has a
             // real outline the emulation adds to its width instead of replacing it; when that width
-            // is animated the stroke owns the variable and the emulation stands down (R20).
+            // is animated the stroke owns the variable and the emulation stands down.
             auto rangeIt = tagIndex.rangeById.find(element.id);
             if (rangeIt != tagIndex.rangeById.end()) {
               std::string tag = bodyHtml.substr(rangeIt->second.first,
@@ -6073,7 +6083,7 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
             }
           }
           // A filter makes the runtime composite the layer offscreen first, so its alpha lands on
-          // that single surface instead of on each paint (composite/28).
+          // that single surface instead of on each paint.
           const bool fadeOnPaints = ruleSet.alphaCh != nullptr && alphaHost != nullptr &&
                                     !alphaHost->groupOpacity && alphaHost->filters.empty();
           if (fadeOnPaints) {

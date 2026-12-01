@@ -123,6 +123,11 @@ class HTMLExporter {
    * visible content, or when `resourceDir` is empty. If `errorMsg` is not null, a human-readable
    * description of the failure is written to `*errorMsg`.
    *
+   * An animation the exporter cannot express fails the whole call instead of dropping that channel:
+   * a text whose layout channels animate while its glyphs are posed per glyph is the current case.
+   * The channel is named in `*errorMsg`, so a caller can tell "this document cannot be animated" from
+   * "this document is empty". No output file is written in that case.
+   *
    * Ownership: `document` is passed by non-const reference so the exporter can call applyLayout
    * if needed, but the exporter does not retain any pointer or reference to the document or its
    * internal nodes beyond the duration of this call.
@@ -146,8 +151,10 @@ class HTMLExporter {
    * `parent_path(filePath) / stem(filePath)` — i.e. a sibling directory of the HTML file whose
    * name matches the HTML file's stem. For example, `filePath = "/tmp/abc.html"` writes
    * auxiliary assets to `/tmp/abc/` and the HTML references them via `<img src="abc/...">`.
-   * Internally this method calls ToHTML with the derived resource directory and writes the
-   * resulting string to disk.
+   *
+   * The assets are staged in `<stem>.tmp/` while the document renders and only moved next to the
+   * html once it succeeded, so a failed export neither leaves a half-written resource folder nor
+   * touches the one the previous export produced.
    *
    * File handling: the output file is opened with std::ios::binary and truncated; if a file
    * already exists at `filePath` it is overwritten without prompting. `filePath` is used

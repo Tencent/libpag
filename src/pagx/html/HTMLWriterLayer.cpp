@@ -2610,8 +2610,8 @@ void HTMLWriter::writeLayer(HTMLBuilder& out, const Layer* layer, float parentAl
     }
     // The frame rewrites `filter` every stop with CSS functions, which only cover blur and
     // drop-shadow. Whatever else the chain holds (a blend, an inner shadow, a colour matrix) gets its
-    // own def so the frame can append it as `url(#id)` instead of dropping it - composite/08 lost its
-    // multiply blend that way. Emitted unconditionally: the animation pass resolves after the body is
+    // own def so the frame can append it as `url(#id)` instead of dropping it - a multiply blend was
+    // lost that way. Emitted unconditionally: the animation pass resolves after the body is
     // written, so "is anything animated?" is not answerable here; a static document simply carries an
     // unreferenced def.
     std::vector<LayerFilter*> residual = {};
@@ -3309,7 +3309,7 @@ void HTMLWriter::writeLayerInner(HTMLBuilder& out, const Layer* layer, float con
     bool childIsFlexItem = isFlexContainer && child->includeInLayout;
     if (childIsFlexItem) {
       // The flex container already places this child in its slot. The animated transform has to
-      // know, or it folds the slot position into `translate` a second time (composite/33).
+      // know, or it folds the slot position into `translate` a second time.
       _ctx->animation.flexItems.insert(child);
     }
     _ctx->childLayerOffsetX = childOffX;
