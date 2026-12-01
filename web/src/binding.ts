@@ -23,7 +23,7 @@ import { TGFXBind } from '@tgfx/binding';
  * Binding pag js module on pag webassembly module.
  */
 export const PAGBind = (module: PAG) => {
-  TGFXBind(module);
+  TGFXBind(module as unknown as Parameters<typeof TGFXBind>[0]);
   setPAGModule(module);
   module.module = module;
   module.PAGFile = PAGFile;

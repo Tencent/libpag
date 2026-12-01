@@ -24,7 +24,7 @@ import { TGFXBind } from '@tgfx/wechat/binding';
  * Binding pag js module on pag webassembly module.
  */
 export const binding = (module: PAG) => {
-  TGFXBind(module);
+  TGFXBind(module as unknown as Parameters<typeof TGFXBind>[0]);
   setPAGModule(module);
   module.module = module;
   module.PAGFile = PAGFile;
