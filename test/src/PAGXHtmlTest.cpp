@@ -4306,16 +4306,6 @@ static std::string KeyframeStopOf(const std::string& html, const std::string& id
   return end == std::string::npos ? "" : rule.substr(start + 1, end - start - 1);
 }
 
-// A Layer rotation.z channel is the 2D spin around the layer's own origin; the runtime applies it
-// per frame and CSS expresses it as a plain rotate(). PAGX names the channel "rotation.z", so the
-// binding has to accept that spelling instead of only "rotation".
-// RoundCorner radius rounds the geometry in place, so a CSS equivalent has to rebuild the path:
-// every stop carries a `d` with that frame's radius applied.
-// 3D channels (rotation.x/y, z, perspective) cannot be expressed with 2D transform functions, so each
-// frame is emitted as a matrix3d. The static path already builds one from the same components.
-// A Layer's anchor is the pivot of its own pose: the runtime composes
-// T(x, y) * T(anchor) * R * S * T(-anchor), so an animated anchor has to be part of the per-frame
-// transform list instead of being read once from the authored value.
 // miterLimit only affects the outline of a sharp join, and CSS exposes it as an animatable
 // presentation property, so the frame can carry it directly.
 CLI_TEST(PAGXHtmlTest, AnimationStrokeMiterLimitIsEmitted) {
@@ -4348,17 +4338,6 @@ CLI_TEST(PAGXHtmlTest, AnimationStrokeMiterLimitIsEmitted) {
   EXPECT_NE(rule.find("stroke-miterlimit: 20;"), std::string::npos) << rule;
 }
 
-// A Repeater paints one copy per repetition, so its rotation channel cannot ride on a single tag:
-// each copy recomposes the per-copy matrix (rotation * copy index) and needs its own rule.
-// `copies` changes how many copies exist, so the export emits every copy the channel can reach and
-// lets each one decide per frame whether it is visible; the index shift at each integer crossing is
-// kept as a step instead of a slide.
-// A RangeSelector `start` channel moves which glyphs the TextModifier reaches, so every glyph gets
-// its own rule. With linear keys the rampUp factor of a glyph is a rational function of time, so
-// each monotonic piece is one stop pair with a fitted cubic-bezier instead of per-frame stops.
-// One CSS stop carries one timing function for every property in its rule, so a bezier-eased
-// opacity and a linear translation cannot share a rule. They are emitted as two rules with disjoint
-// properties and one comma-separated animation list, which keeps both curves exact - no sampling.
 // A DropShadowStyle on a box shape is painted by its own blurred div, so offsetX/offsetY/spread/color
 // are plain CSS on that div; an InnerShadowStyle is an SVG filter, where only the feFlood colour can
 // animate.
@@ -4508,6 +4487,9 @@ CLI_TEST(PAGXHtmlTest, AnimationTextModifierStrokeNeedsTheTextStroke) {
   EXPECT_NE(first.find("stroke-width: 1.875px"), std::string::npos) << first;
 }
 
+// One CSS stop carries one timing function for every property in its rule, so a bezier-eased
+// opacity and a linear translation cannot share a rule. They are emitted as two rules with disjoint
+// properties and one comma-separated animation list, which keeps both curves exact - no sampling.
 CLI_TEST(PAGXHtmlTest, AnimationMixedEasingSplitsTheRule) {
   const char* xml = R"(<pagx width="320" height="200">
     <Layer id="splitBox" x="40" y="60" width="80" height="80">
@@ -4554,6 +4536,9 @@ CLI_TEST(PAGXHtmlTest, AnimationMixedEasingSplitsTheRule) {
   EXPECT_EQ(CountOccurrences(html, "translate(120px, 0px)"), 1u) << html;
 }
 
+// A RangeSelector `start` channel moves which glyphs the TextModifier reaches, so every glyph gets
+// its own rule. With linear keys the rampUp factor of a glyph is a rational function of time, so
+// each monotonic piece is one stop pair with a fitted cubic-bezier instead of per-frame stops.
 CLI_TEST(PAGXHtmlTest, AnimationRangeSelectorStartFansOutToGlyphs) {
   const char* xml = R"(<pagx width="320" height="200">
     <Layer left="0" right="0" top="0" bottom="0">
@@ -4608,13 +4593,6 @@ CLI_TEST(PAGXHtmlTest, AnimationRangeSelectorStartFansOutToGlyphs) {
   EXPECT_LE(CountOccurrences(rule, "transform:"), 5u) << rule;
 }
 
-// A Layer position channel and a pose channel share one transform list: the frame folds the authored
-// x/y into the chain and drops left/top, so emitting only the position delta would lose both the base
-// position and the rotation.
-// A Polystar's channels all rewrite the outline, and the runtime floors pointCount (5.1 and 5.9 draw
-// the same polygon). The frame rebuilds `d` from the evaluated values instead of animating a
-// transform, and the bundle is sampled every few frames because CSS walks the two path() strings
-// point by point rather than rotating them.
 CLI_TEST(PAGXHtmlTest, AnimatedFontFamilyIsEscapedLikeTheStaticPath) {
   // A font name may contain a quote, and an untrusted one may try to close the CSS string or the
   // `<style>` raw-text element. The static path escapes both; the animated path used to splice the
@@ -4761,6 +4739,10 @@ CLI_TEST(PAGXHtmlTest, UnreachableTailKeyDoesNotDriveTheSampling) {
   EXPECT_LT(stopCount, 32u) << html;
 }
 
+// A Polystar's channels all rewrite the outline, and the runtime floors pointCount (5.1 and 5.9 draw
+// the same polygon). The frame rebuilds `d` from the evaluated values instead of animating a
+// transform, and the bundle is sampled every few frames because CSS walks the two path() strings
+// point by point rather than rotating them.
 CLI_TEST(PAGXHtmlTest, AnimationPolystarRebuildsOutlinePerFrame) {
   const char* xml = R"(<pagx width="320" height="200">
     <Layer left="0" right="0" top="0" bottom="0">
@@ -4804,6 +4786,9 @@ CLI_TEST(PAGXHtmlTest, AnimationPolystarRebuildsOutlinePerFrame) {
   EXPECT_LT(firstSegments, lastSegments) << first << last;
 }
 
+// A Layer position channel and a pose channel share one transform list: the frame folds the authored
+// x/y into the chain and drops left/top, so emitting only the position delta would lose both the base
+// position and the rotation.
 CLI_TEST(PAGXHtmlTest, AnimationLayerPositionAndPoseShareOneTransform) {
   const char* xml = R"(<pagx width="320" height="200">
     <Layer id="bar" x="120" y="80" width="90" height="40" anchor="45,20">
@@ -5405,6 +5390,9 @@ CLI_TEST(PAGXHtmlTest, AnimationAllResidualFilterEmitsNoEmptyKeyframes) {
   EXPECT_NE(html.find("filter:url(#"), std::string::npos) << html;
 }
 
+// `copies` changes how many copies exist, so the export emits every copy the channel can reach and
+// lets each one decide per frame whether it is visible; the index shift at each integer crossing is
+// kept as a step instead of a slide.
 CLI_TEST(PAGXHtmlTest, AnimationRepeaterCopiesGrowsTheRow) {
   const char* xml = R"(<pagx width="320" height="200">
     <Layer left="0" right="0" top="0" bottom="0">
@@ -5446,6 +5434,8 @@ CLI_TEST(PAGXHtmlTest, AnimationRepeaterCopiesGrowsTheRow) {
   EXPECT_NE(lastRule.find("25%"), std::string::npos) << lastRule;
 }
 
+// A Repeater paints one copy per repetition, so its rotation channel cannot ride on a single tag:
+// each copy recomposes the per-copy matrix (rotation * copy index) and needs its own rule.
 CLI_TEST(PAGXHtmlTest, AnimationRepeaterRotationFansOutToCopies) {
   const char* xml = R"(<pagx width="320" height="200">
     <Layer left="0" right="0" top="0" bottom="0">
@@ -5489,6 +5479,9 @@ CLI_TEST(PAGXHtmlTest, AnimationRepeaterRotationFansOutToCopies) {
   EXPECT_NE(rule2.find("transform: none"), std::string::npos) << rule2;
 }
 
+// A Layer's anchor is the pivot of its own pose: the runtime composes
+// T(x, y) * T(anchor) * R * S * T(-anchor), so an animated anchor has to be part of the per-frame
+// transform list instead of being read once from the authored value.
 CLI_TEST(PAGXHtmlTest, AnimationLayerAnchorXSlidesPivot) {
   const char* xml = R"(<pagx width="320" height="200">
     <Layer id="handSlide" x="150" y="100" width="120" height="16" anchor="0,8" rotationZ="20">
@@ -5674,6 +5667,8 @@ CLI_TEST(PAGXHtmlTest, AnimationLayerMatrix3DChannelValue) {
   EXPECT_NE(first, last);
 }
 
+// RoundCorner radius rounds the geometry in place, so a CSS equivalent has to rebuild the path:
+// every stop carries a `d` with that frame's radius applied.
 CLI_TEST(PAGXHtmlTest, AnimationRoundCornerRadiusRebuildsPath) {
   const char* xml = R"(<pagx width="320" height="200">
     <Layer left="0" right="0" top="0" bottom="0">
@@ -5713,6 +5708,9 @@ CLI_TEST(PAGXHtmlTest, AnimationRoundCornerRadiusRebuildsPath) {
   EXPECT_NE(first, last);
 }
 
+// A Layer rotation.z channel is the 2D spin around the layer's own origin; the runtime applies it
+// per frame and CSS expresses it as a plain rotate(). PAGX names the channel "rotation.z", so the
+// binding has to accept that spelling instead of only "rotation".
 CLI_TEST(PAGXHtmlTest, AnimationLayerRotationZChannel) {
   const char* xml = R"(<pagx width="320" height="200">
     <Layer id="spinBoxZ" x="120" y="60" width="80" height="80">
@@ -7147,8 +7145,8 @@ CLI_TEST(PAGXHtmlTest, AnimationOnlyUnsupportedChannelsEmitsNoKeyframes) {
   </pagx>)";
   auto depthHtml = LoadXMLAndConvert(depthXml, opts);
   ASSERT_FALSE(depthHtml.empty());
-  EXPECT_EQ(std::string(depthHtml).find("@keyframes"), std::string::npos) << depthHtml;
-  EXPECT_EQ(std::string(depthHtml).find("animation:"), std::string::npos) << depthHtml;
+  EXPECT_EQ(depthHtml.find("@keyframes"), std::string::npos) << depthHtml;
+  EXPECT_EQ(depthHtml.find("animation:"), std::string::npos) << depthHtml;
   // NoiseStyle has no static export at all (the writer never references it), so its channels have no
   // CSS mapping and stay unexported. Built inline so the test does not depend on a corpus case.
   const char* noiseXml = R"(<pagx width="320" height="200">
@@ -7170,10 +7168,8 @@ CLI_TEST(PAGXHtmlTest, AnimationOnlyUnsupportedChannelsEmitsNoKeyframes) {
   </pagx>)";
   auto noiseHtml = LoadXMLAndConvert(noiseXml, opts);
   ASSERT_FALSE(noiseHtml.empty());
-  for (const auto& html : {std::string(noiseHtml)}) {
-    EXPECT_EQ(html.find("@keyframes"), std::string::npos) << html;
-    EXPECT_EQ(html.find("animation:"), std::string::npos) << html;
-  }
+  EXPECT_EQ(noiseHtml.find("@keyframes"), std::string::npos) << noiseHtml;
+  EXPECT_EQ(noiseHtml.find("animation:"), std::string::npos) << noiseHtml;
 }
 
 // Returns the `animation:` declaration value on the tag containing `idMarker`.
@@ -7707,13 +7703,6 @@ CLI_TEST(PAGXHtmlTest, AnimatedRepeaterStrokeStaysInsideEachCopy) {
   }
 }
 
-// The exported box of an un-authored Layer has to follow the ink, and the ink extension depends on
-// the stroke alignment: a centered stroke paints width/2 beyond the geometry, an outside stroke
-// paints width, and an inside stroke stays within the geometry. Padding every alignment by the same
-// amount inflates the Layer box (and the round-trip Layer size) without changing any pixel.
-// Animation CSS and @font-face rules are independent outputs. Emitting them from one buffer makes
-// the animation depend on the font path staying intact: any change that skips or moves the font
-// rules silently drops every keyframe.
 // Weaving used to look each target up by rescanning the whole body and rewriting it in place, so a
 // document with many animated elements degraded badly. Every target must still receive its own
 // declaration once the edits are batched into a single rebuild.
@@ -7753,9 +7742,6 @@ CLI_TEST(PAGXHtmlTest, ManyAnimationTargetsEachGetTheirDeclaration) {
   }
 }
 
-// An animated Group that holds only geometry is forced into its own DOM wrapper, so its geometry no
-// longer propagates to the painter its parent would have used. That painter has to be forwarded,
-// including when the Group sits inside a flattened Group rather than directly in the Layer.
 // A MergePath draw collapses its shapes into one <path>. That path is the only tag that can carry
 // the painter's animation, so it needs the animated id or the keyframes have nowhere to attach.
 CLI_TEST(PAGXHtmlTest, AnimationPainterOnMergedPathKeepsKeyframes) {
@@ -7792,6 +7778,9 @@ CLI_TEST(PAGXHtmlTest, AnimationPainterOnMergedPathKeepsKeyframes) {
   EXPECT_NE(html.find("animation:pagx_mergeFill_0"), std::string::npos) << html;
 }
 
+// An animated Group that holds only geometry is forced into its own DOM wrapper, so its geometry no
+// longer propagates to the painter its parent would have used. That painter has to be forwarded,
+// including when the Group sits inside a flattened Group rather than directly in the Layer.
 CLI_TEST(PAGXHtmlTest, AnimationGroupNestedInGroupKeepsParentPainters) {
   const char* xml = R"(<pagx width="200" height="200">
     <Layer id="host" width="200" height="200">
@@ -7825,6 +7814,9 @@ CLI_TEST(PAGXHtmlTest, AnimationGroupNestedInGroupKeepsParentPainters) {
   EXPECT_NE(html.find("#DC2626"), std::string::npos) << html;
 }
 
+// Animation CSS and @font-face rules are independent outputs. Emitting them from one buffer makes
+// the animation depend on the font path staying intact: any change that skips or moves the font
+// rules silently drops every keyframe.
 CLI_TEST(PAGXHtmlTest, AnimationCssIsEmittedSeparatelyFromFontFace) {
   pagx::HTMLExportOptions options;
   options.extractStyleSheet = false;

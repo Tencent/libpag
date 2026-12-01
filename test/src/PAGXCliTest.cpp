@@ -120,11 +120,6 @@ static std::string CopyResourceToTemp(const std::string& resourceRelPath,
   return dst;
 }
 
-static std::string ReadFile(const std::string& path) {
-  std::ifstream in(path);
-  return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
-}
-
 static bool CompareRenderedImage(const std::string& imagePath, const std::string& key) {
   auto codec = ImageCodec::MakeFrom(imagePath);
   if (codec == nullptr) {
@@ -2409,8 +2404,8 @@ CLI_TEST(PAGXCliTest, Export_HtmlNoAnimationsFlagIsPrefixed) {
       CallRun(pagx::cli::RunExport, {"export", "--input", inputPath, "--output", withAnimations}),
       0);
 
-  EXPECT_EQ(ReadFile(prefixedOutput).find("@keyframes"), std::string::npos);
-  EXPECT_NE(ReadFile(withAnimations).find("@keyframes"), std::string::npos);
+  EXPECT_EQ(ReadTextFile(prefixedOutput).find("@keyframes"), std::string::npos);
+  EXPECT_NE(ReadTextFile(withAnimations).find("@keyframes"), std::string::npos);
   EXPECT_NE(CallRun(pagx::cli::RunExport, {"export", "--no-animations", "--input", inputPath,
                                            "--output", prefixedOutput}),
             0);
