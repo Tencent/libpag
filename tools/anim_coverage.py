@@ -284,6 +284,9 @@ def load_cases():
                 "targets": list(dict.fromkeys(node for node, _ in pairs)),
                 "channels": list(dict.fromkeys(channel for _, channel in pairs)),
                 "pairs": pairs,
+                # The whole file: check_case_pairs() reads the <Object target> blocks to see what the
+                # case really drives, which the header alone cannot show for a composite case.
+                "body": text,
             }
         )
     return cases
@@ -505,29 +508,58 @@ def check_registry(anim, audit):
     return failures
 
 
+# An `<Object target="id">` block and the `<Channel name="...">` rows inside it. Used to check what a
+# case actually drives, one target at a time, instead of trusting the header.
+OBJECT_BLOCK = re.compile(r'<Object\s+target="([^"]+)"\s*>(.*?)</Object>', re.S)
+CHANNEL_ROW = re.compile(r'<Channel\s+name="([^"]+)"')
+ELEMENT_ID = re.compile(r'<(\w+)\b[^>]*?\bid="([^"]+)"')
+
+
 def check_case_pairs(anim, cases):
-    """Every channel a single-node case drives must exist in the registry.
+    """Every channel a case drives must exist in the registry.
 
     This is the other half of "no registry row is lost": deleting a row leaves its case driving a
     channel nothing declares any more, and the universe would shrink without any count changing.
-    Composite cases list several nodes' channels under one header and are skipped. `Path.point{N}.x/y`
-    is the one documented exception: the writer parses it before its table lookup, so no FIELD_* row
-    exists for it.
+    `Path.point{N}.x/y` is the one documented exception: the writer parses it before its table lookup,
+    so no FIELD_* row exists for it.
+
+    Two passes, because the header alone is not enough:
+      - the header pair (`Target: X  Channel: a,b`) is checked for every non-composite case;
+      - every `<Object target>` block is checked against the node type its target declares in the
+        same file. A header may only name the channels it drives, and a composite header names
+        several nodes' channels at once, so a block whose target has no such channel is invisible to
+        the header check - that is how `color` came to be "covered" by an animation on a Polystar.
+        Targets that stay unresolved (defined inside a Composition) are skipped, not guessed.
     """
     failures = []
     parsed = universe(anim)
     for case in cases:
-        if case["family"] == "composite":
-            continue
-        for node, channel in case["pairs"]:
-            if (node, channel) in parsed or (node, channel) in CROSS_NODE_PAIRS:
+        if case["family"] != "composite":
+            for node, channel in case["pairs"]:
+                if (node, channel) in parsed or (node, channel) in CROSS_NODE_PAIRS:
+                    continue
+                if node == "Path" and re.match(r"point\d+\.[xy]$", channel):
+                    continue
+                failures.append(
+                    "case drives a channel the registry does not declare: %s.%s (%s)"
+                    % (node, channel, case["file"])
+                )
+
+        body = case["body"]
+        id_to_node = {ident: tag for tag, ident in ELEMENT_ID.findall(body)}
+        for target, block in OBJECT_BLOCK.findall(body):
+            node = id_to_node.get(target)
+            if node is None or node not in anim:
                 continue
-            if node == "Path" and re.match(r"point\d+\.[xy]$", channel):
-                continue
-            failures.append(
-                "case drives a channel the registry does not declare: %s.%s (%s)"
-                % (node, channel, case["file"])
-            )
+            for channel in CHANNEL_ROW.findall(block):
+                if channel in anim[node] or (node, channel) in CROSS_NODE_PAIRS:
+                    continue
+                if node == "Path" and re.match(r"point\d+\.[xy]$", channel):
+                    continue
+                failures.append(
+                    "case animates %s.%s on a target that does not declare it (%s)"
+                    % (node, channel, case["file"])
+                )
     return failures
 
 

@@ -17,11 +17,11 @@
   <Layer left="0" right="0" top="0" bottom="0">
     <Polystar id="paintStar" position="245,100" type="polygon" pointCount="6" outerRadius="55" rotation="-90"/>
     <RoundCorner id="paintCorner" radius="0"/>
-    <Fill color="#0284C7" alpha="1"/>
+    <Fill id="paintFill" color="#0284C7" alpha="1"/>
   </Layer>
   <Animations>
     <Animation id="composite" duration="60" frameRate="60" loop="once">
-      <Object target="paintStar">
+      <Object target="paintFill">
         <Channel name="color" type="color">
           <Key time="0" value="#DB2777" interpolation="linear"/>
           <Key time="60" value="#F59E0B"/>
@@ -65,7 +65,7 @@
           <Key time="60" value="40"/>
         </Channel>
       </Object>
-      <Object target="paintStar">
+      <Object target="paintCorner">
         <Channel name="radius" type="float">
           <Key time="0" value="0" interpolation="linear"/>
           <Key time="60" value="22"/>
