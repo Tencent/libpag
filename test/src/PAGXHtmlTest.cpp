@@ -789,10 +789,6 @@ CLI_TEST(PAGXHtmlTest, ReversedDashedEllipseIsExportedAsTopStartedPath) {
   EXPECT_NEAR(path.points()[3].y, 100.0f, 0.01f);
 }
 
-// A reversed rounded rectangle starts at the right edge's upper tangent and rounds the top-right
-// corner counter-clockwise before walking the top edge towards the left. Reordering the edges
-// without reordering the corners would keep the sweep flag of a clockwise traversal, which turns
-// every corner inwards and offsets the dash pattern along the wrong contour.
 // The parameterization comes from the native oval: top midpoint, then 3, 6 and 9 o'clock clockwise,
 // closing back onto the start point. The semi-axes differ (40 against 30), so swapping the x and y
 // control offsets moves the checked control points even though the four anchors stay put.
@@ -903,6 +899,10 @@ CLI_TEST(PAGXHtmlTest, PlainStrokedEllipseKeepsTheEllipseElement) {
   EXPECT_NEAR(std::stof(ry), 30.0f, 0.01f);
 }
 
+// A reversed rounded rectangle starts at the right edge's upper tangent and rounds the top-right
+// corner counter-clockwise before walking the top edge towards the left. Reordering the edges
+// without reordering the corners would keep the sweep flag of a clockwise traversal, which turns
+// every corner inwards and offsets the dash pattern along the wrong contour.
 CLI_TEST(PAGXHtmlTest, ReversedDashedRoundedRectKeepsTheNativeContour) {
   auto html = LoadXMLAndConvert(R"(
     <pagx width="240" height="200">
