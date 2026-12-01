@@ -80,3 +80,5 @@ mac/PAG
 linux/vendor/
 /PAG
 .cache
+viewer/
+exporter/
