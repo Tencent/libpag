@@ -40,6 +40,8 @@ enum class PAGExportWarning {
   SubDocumentExpansionLimit,
   UnresolvedMaskReference,
   UnresolvedDisplacementMapReference,
+  LegacyMaskClipped,
+  ApproximateRoundCorners,
 };
 
 struct PAGExportIssue {

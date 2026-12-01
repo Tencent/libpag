@@ -60,6 +60,10 @@ static std::string WarningCodeName(PAGExportWarning code) {
       return "UnresolvedMaskReference";
     case PAGExportWarning::UnresolvedDisplacementMapReference:
       return "UnresolvedDisplacementMapReference";
+    case PAGExportWarning::LegacyMaskClipped:
+      return "LegacyMaskClipped";
+    case PAGExportWarning::ApproximateRoundCorners:
+      return "ApproximateRoundCorners";
   }
   return "Unknown";
 }

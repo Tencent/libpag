@@ -285,12 +285,22 @@ Animation/StateMachine/时间线 Tag 写出（规范 §9.6/§9.7 已定稿）→
 | P3-15 typesetting model round (the legacy renderer typesets box text with a fixed line pitch, per-pixel shrink to fit and greedy per-glyph breaking, which the PAGX line-box model does not reproduce, so a migrated box loses its authored look. New TextBox attribute typesetting with standard/legacy: the legacy value selects the legacy algorithm and stays inert until the layout lands in the next round. Wired through spec en/zh (section 6.5 plus the enum index), pagx.xsd, XML read/write, the v4 binary (TextBoxAttributes flag 20) and the legacy importer, which now marks every migrated box text as legacy. TextBoxRoundTrip covers both round trips and the 62 emitted box texts across 16 samples; full suite 2747 passed and 1 skipped) | 99debf088 |
 | P3-15 legacy typesetting round (the typesetting=legacy boxes still laid out with the line-box model, so migrated box text kept the wrong vertical position and never shrank. Legacy sizing pass: fontTop/fontBottom from the glyph ascent and descent, pitch = lineHeight or round(1.2 fontSize), slots = floor((boxH - firstBaseLine) / pitch) + 1, per-pixel shrink down to 5 re-typeset at the shrunk size with the legacy first-baseline formula, slot centering when the block needs fewer lines than the box holds, surplus spread over every adjacent glyph pair for justify, no punctuation squash and no BiDi reorder, and lines whose baseline passes the box bottom are dropped. editableTextLayer and test 2.63 -> 0.00, test_font 17.92 -> 9.54, test_VerticalText 12.42 -> 9.96, scale/repeat/repeatInverted 0.82 -> 0.13, TextPathFull 5.95 -> 5.98, clean samples 95 -> 97, visible frames 329 -> 326. Tests LegacyTypesettingCentersByLineSlots and LegacyTypesettingShrinksToFit; full suite 2749 passed and 1 skipped. Remaining for this mode: legacy per-glyph breaking, vertical, and exporting the computed result to HTML/SVG) | 1f423019a |
 | P3-15 legacy breaking round (legacy typesetting still used the UAX#14 line breaker, so a migrated box wrapped at word boundaries instead of the legacy greedy per-glyph rule. The legacy path now appends each glyph and ends the line as soon as adding the next glyph plus its tracking would pass the box width, with no word-boundary or punctuation handling; test_font 9.54 -> 7.37 and every other sample is unchanged, full suite 2749 passed and 1 skipped) | 40a36d45b |
+| P3-15 known-difference warnings round (#9 and #10 are the two legacy behaviours the migration deliberately does not reproduce: the feather mask clipped at the layer origin and round corners under a non-uniform group scale. The migration report now raises LegacyMaskClipped and ApproximateRoundCorners exactly on the two corpus samples that hit them (dropshadow, shape_transform_round_corner) with no false positives across the 282 samples, and the plan doc lists both under a new known-differences section. Test LegacyKnownDifferenceWarnings; full suite 2750 passed and 1 skipped) | PENDING |
 - **验收记录（P3-6）**：LayerStyleExtensionsRoundTrip 4 样式全字段往返一致（含
   GradientOverlay 内联渐变子 Tag）；PAGFullTest 2724 tests，2723 通过 / 0 失败 / 1 skip
   （性能基线加载）。
 - tgfx 渲染（三个新样式着色器、反相遮罩 ColorMatrix、baselineShift/firstBaseLine/文本
   背景）与 P3-7 特效滤镜一起落地；P3-5 遗留的旧素材迁移渲染空白问题在 P3-15 验收时
   逐帧对比收敛。
+
+### P3-15 已知差异与旧版缺陷（不复刻）
+
+迁移以「观感一致」为目标，以下旧版行为不复刻；命中素材时迁移报告给出告警，便于业务侧核对。
+
+| 类别 | 说明 | 告警码 | 语料 |
+|---|---|---|---|
+| 旧版缺陷：羽化遮罩负坐标裁剪 | 旧版只要任一遮罩带羽化或非不透明不透明度就整层切到 pag::FeatherMask，而该遮罩边界从 (0,0) 起算，伸到负坐标的部分被裁掉；迁移后完整可见 | LegacyMaskClipped | dropshadow.pag（5.85%） |
+| 已知差异：非等比缩放下的圆角 | 旧版对变换后的路径按「半径 × 最大缩放」取圆角，PAGX 在局部空间取圆角后再拉伸，非等比缩放或斜切时圆角形状略有差异 | ApproximateRoundCorners | shape_transform_round_corner.pag（1.21%） |
 
 ## 四期预告（平台接入，最后一期）
 平台接口设计（§8.2 一次覆盖一至三期全部能力）→ Android/iOS/macOS/OHOS/Web/C API 接入

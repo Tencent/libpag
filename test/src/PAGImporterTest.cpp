@@ -3177,6 +3177,36 @@ PAGX_TEST(PAGImporterTest, SequenceFrameBoundarySnapTest) {
   EXPECT_NE(memcmp(shifted.data(), previousFrame.data(), shifted.size()), 0);
 }
 
+PAGX_TEST(PAGImporterTest, LegacyKnownDifferenceWarnings) {
+  // Two legacy behaviours are deliberately not reproduced (plan doc P3-15 known differences):
+  // the feather mask clipped at the layer origin and round corners under a non-uniform group
+  // scale. Both report a warning so the affected assets can be reviewed.
+  struct WarningCase {
+    const char* path;
+    PAGExportWarning code;
+  };
+  const WarningCase cases[] = {{"resources/dropshadow.pag", PAGExportWarning::LegacyMaskClipped},
+                               {"resources/apitest/shape_transform_round_corner.pag",
+                                PAGExportWarning::ApproximateRoundCorners}};
+  for (const auto& item : cases) {
+    auto file = pag::File::Load(pag::ProjectPath::Absolute(item.path));
+    if (file == nullptr) {
+      GTEST_SKIP() << "legacy sample missing: " << item.path;
+    }
+    std::vector<PAGExportIssue> issues = {};
+    auto doc = LegacyPAGImporter::Convert(file, &issues);
+    ASSERT_TRUE(doc != nullptr) << item.path;
+    bool found = false;
+    for (const auto& issue : issues) {
+      if (issue.code == item.code) {
+        found = true;
+        break;
+      }
+    }
+    EXPECT_TRUE(found) << item.path;
+  }
+}
+
 PAGX_TEST(PAGImporterTest, LegacyImporterKeyframeSmoke) {
   // P3-5 keyframe migration smoke: a legacy animated file (blend sample carries animated
   // transforms) converts with its keyframes migrated into composition-scoped animation

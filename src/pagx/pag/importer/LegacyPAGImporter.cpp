@@ -922,6 +922,8 @@ static void ConvertShapeElementList(ConvertState* state,
                                     std::vector<Element*>* contents, pag::Frame startFrame,
                                     bool orderSensitiveAfter);
 
+static bool HasRoundCorner(const std::vector<Element*>& elements);
+
 // Converts one legacy shape element. orderSensitiveAfter tells a group whether a trim or merge
 // later in an enclosing list consumes its geometry in order (see ConvertShapeElementList).
 void ConvertShapeElement(ConvertState* state, pag::ShapeElement* element,
@@ -1156,6 +1158,16 @@ void ConvertShapeElement(ConvertState* state, pag::ShapeElement* element,
           }
         }
       }
+      // The legacy renderer rounds a transformed path with radius * maxScale, while PAGX rounds in
+      // the group's local space and stretches the result, so a non-uniform scale (or a skew) over
+      // round corners is only approximated.
+      if ((!pag::FloatNearlyEqual(group->scale.x, group->scale.y) ||
+           !pag::FloatNearlyEqual(group->skew, 0.0f)) &&
+          HasRoundCorner(group->elements)) {
+        state->warn(PAGExportWarning::ApproximateRoundCorners,
+                    "round corners under a non-uniform group scale are approximated: the legacy "
+                    "renderer applies the radius after scaling, PAGX rounds before stretching");
+      }
       contents->push_back(group);
       break;
     }
@@ -1290,6 +1302,23 @@ void ConvertShapeElement(ConvertState* state, pag::ShapeElement* element,
 // geometry here, and no trim or merge consumes it in order further up). Other mixes would need a
 // paint to sit below a group while still painting its geometry, which document order cannot
 // express; they keep document order and are reported.
+// True when the element list contains a RoundCorner, looking through nested shape groups.
+static bool HasRoundCorner(const std::vector<Element*>& elements) {
+  for (auto* element : elements) {
+    if (element == nullptr) {
+      continue;
+    }
+    if (element->nodeType() == NodeType::RoundCorner) {
+      return true;
+    }
+    if (element->nodeType() == NodeType::Group &&
+        HasRoundCorner(static_cast<Group*>(element)->elements)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static void ConvertShapeElementList(ConvertState* state,
                                     const std::vector<pag::ShapeElement*>& elements,
                                     std::vector<Element*>* contents, pag::Frame startFrame,
@@ -2347,6 +2376,32 @@ void ConvertLayerMasks(ConvertState* state, pag::Layer* legacyLayer, Layer* laye
       MigratePathDataChannel(legacyMask->maskPath, "path", targetId, state->document, object);
       if (!object->channels.empty()) {
         state->currentAnimation->objects.push_back(object);
+      }
+    }
+  }
+  // The legacy renderer switches the whole layer to pag::FeatherMask as soon as one mask carries a
+  // feather or a non-opaque opacity, and that mask's bounds start at the layer origin, so mask
+  // parts at negative coordinates were clipped (a legacy defect the migration does not
+  // reproduce).
+  bool featherMode = false;
+  for (auto* mask : layer->maskPaths) {
+    if (!pag::FloatNearlyEqual(mask->feather.x, 0.0f) ||
+        !pag::FloatNearlyEqual(mask->feather.y, 0.0f) || mask->opacity < 1.0f) {
+      featherMode = true;
+      break;
+    }
+  }
+  if (featherMode) {
+    for (auto* mask : layer->maskPaths) {
+      if (mask->path == nullptr) {
+        continue;
+      }
+      auto bounds = mask->path->getBounds();
+      if (bounds.x < 0.0f || bounds.y < 0.0f) {
+        state->warn(PAGExportWarning::LegacyMaskClipped,
+                    "the legacy feather mask clipped the part of this mask that reaches beyond "
+                    "the layer origin; the migrated mask keeps it visible");
+        break;
       }
     }
   }
