@@ -208,6 +208,10 @@ DEFINE_ENUM_CONVERSION(TextAlign, TextAlign::Start, {TextAlign::Start, "start"},
                        {TextAlign::Center, "center"}, {TextAlign::End, "end"},
                        {TextAlign::Justify, "justify"})
 
+DEFINE_ENUM_CONVERSION(TextAlignLast, TextAlignLast::Auto, {TextAlignLast::Auto, "auto"},
+                       {TextAlignLast::Start, "start"}, {TextAlignLast::Center, "center"},
+                       {TextAlignLast::End, "end"}, {TextAlignLast::Justify, "justify"})
+
 DEFINE_ENUM_CONVERSION(ParagraphAlign, ParagraphAlign::Near, {ParagraphAlign::Near, "near"},
                        {ParagraphAlign::Middle, "middle"}, {ParagraphAlign::Far, "far"})
 

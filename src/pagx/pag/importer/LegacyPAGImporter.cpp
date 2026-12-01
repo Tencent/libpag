@@ -223,9 +223,6 @@ Color ConvertColor(const pag::Color& color) {
 // Converts a legacy layer blend mode to the PAGX equivalent. The first sixteen values share
 // the legacy order; the legacy Add mode maps to PlusLighter (linear dodge, matching
 // TGFXCast.cpp).
-// Maps the legacy paragraph justification onto the box's inline alignment. A NaN-width point
-// box reproduces the legacy centered/right drawX offsets; the FullJustify last-line variants
-// beyond Left have no PAGX equivalent and approximate as Justify (whose last line is Start).
 SelectorUnit ConvertSelectorUnit(pag::TextRangeSelectorUnits units) {
   return units == pag::TextRangeSelectorUnits::Index ? SelectorUnit::Index
                                                      : SelectorUnit::Percentage;
@@ -269,6 +266,7 @@ SelectorMode ConvertSelectorMode(pag::TextSelectorMode mode) {
 }
 
 TextAlign ConvertJustification(pag::ParagraphJustification justification);
+TextAlignLast ConvertJustificationLast(pag::ParagraphJustification justification);
 
 using SourceTextDocuments = std::vector<std::pair<pag::Frame, const pag::TextDocument*>>;
 
@@ -628,6 +626,27 @@ static void MigrateTextPathOptions(ConvertState* state, pag::TextLayer* legacyTe
                 "animated text path options not migrated");
   }
   textBox->elements.push_back(textPath);
+}
+
+// Maps the legacy paragraph justification onto the box's inline alignment plus the last-line
+// alignment. The four FullJustify variants differ only in how the last line is aligned, which is
+// exactly what textAlignLast carries; point text treats all four as start alignment, so only box
+// text reaches the last-line values.
+TextAlignLast ConvertJustificationLast(pag::ParagraphJustification justification) {
+  switch (justification) {
+    case pag::ParagraphJustification::FullJustifyLastLineCenter:
+      return TextAlignLast::Center;
+    case pag::ParagraphJustification::FullJustifyLastLineRight:
+      return TextAlignLast::End;
+    case pag::ParagraphJustification::FullJustifyLastLineFull:
+      return TextAlignLast::Justify;
+    case pag::ParagraphJustification::FullJustifyLastLineLeft:
+      return TextAlignLast::Start;
+    default:
+      // Every other justification aligns all lines the same way, so the PAGX last-line override
+      // stays at its auto value.
+      return TextAlignLast::Auto;
+  }
 }
 
 TextAlign ConvertJustification(pag::ParagraphJustification justification) {
@@ -2505,6 +2524,9 @@ Layer* ConvertLayer(ConvertState* state, pag::Layer* legacyLayer, float parentFr
         // PAGX auto mode uses font metrics instead, so the spacing is always mapped explicitly.
         textBox->lineHeight = LegacyLineHeight(textDocument.get());
         textBox->textAlign = ConvertJustification(textDocument->justification);
+        if (textDocument->boxText) {
+          textBox->textAlignLast = ConvertJustificationLast(textDocument->justification);
+        }
         if (textDocument->direction == pag::TextDirection::Vertical) {
           textBox->writingMode = WritingMode::Vertical;
         }

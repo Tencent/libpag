@@ -1703,7 +1703,7 @@ Element* ReadTextBoxTag(pag::DecodeStream* tagStream, DecodeContext* context) {
     if (header.code == TagCode::End) break;
     auto tagBytes = tagStream->readBytes(header.length);
     if (header.code == TagCode::TextBoxAttributes) {
-      PAGAttributeBlockReader reader(&tagBytes, 19);
+      PAGAttributeBlockReader reader(&tagBytes, 20);
       bool hasAnchorX = reader.flag(0);
       bool hasAnchorY = reader.flag(1);
       bool hasPosX = reader.flag(2);
@@ -1723,6 +1723,7 @@ Element* ReadTextBoxTag(pag::DecodeStream* tagStream, DecodeContext* context) {
       bool hasLineHeight = reader.flag(16);
       bool notWordWrap = reader.flag(17);
       bool hasOverflow = reader.flag(18);
+      bool hasTextAlignLast = reader.flag(19);
       tagBytes.alignWithBytes();
       if (hasAnchorX) textBox->anchor.x = tagBytes.readFloat();
       if (hasAnchorY) textBox->anchor.y = tagBytes.readFloat();
@@ -1757,6 +1758,9 @@ Element* ReadTextBoxTag(pag::DecodeStream* tagStream, DecodeContext* context) {
       if (notWordWrap) textBox->wordWrap = tagBytes.readBoolean();
       if (hasOverflow) {
         textBox->overflow = static_cast<Overflow>(tagBytes.readUint8());
+      }
+      if (hasTextAlignLast) {
+        textBox->textAlignLast = static_cast<TextAlignLast>(tagBytes.readUint8());
       }
     } else {
       auto* element = ReadElementTag(&tagBytes, header.code, context);

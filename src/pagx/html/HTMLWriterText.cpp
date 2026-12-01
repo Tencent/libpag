@@ -708,13 +708,7 @@ void HTMLWriter::writeText(HTMLBuilder& out, const Text* text, const Fill* fill,
       style += ";padding:" + PaddingToCSS(tb->padding);
       style += ";box-sizing:border-box";
     }
-    if (tb->textAlign == TextAlign::Center) {
-      style += ";text-align:center";
-    } else if (tb->textAlign == TextAlign::End) {
-      style += ";text-align:end";
-    } else if (tb->textAlign == TextAlign::Justify) {
-      style += ";text-align:justify";
-    }
+    style += TextBoxAlignCSS(tb);
     if (tb->paragraphAlign != ParagraphAlign::Near) {
       style += ";display:flex;flex-direction:column";
       if (tb->paragraphAlign == ParagraphAlign::Middle) {

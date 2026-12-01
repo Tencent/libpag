@@ -1398,6 +1398,7 @@ static TextBox* ParseTextBox(const DOMNode* node, PAGXDocument* doc) {
   textBox->padding = GetPaddingAttribute(node, doc);
   // TextBox typography properties
   textBox->textAlign = GET_ENUM(node, "textAlign", "start", doc, TextAlign);
+  textBox->textAlignLast = GET_ENUM(node, "textAlignLast", "auto", doc, TextAlignLast);
   textBox->paragraphAlign = GET_ENUM(node, "paragraphAlign", "near", doc, ParagraphAlign);
   textBox->writingMode = GET_ENUM(node, "writingMode", "horizontal", doc, WritingMode);
   textBox->lineHeight = GetFloatAttribute(node, "lineHeight", Default<TextBox>().lineHeight, doc);

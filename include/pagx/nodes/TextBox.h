@@ -22,6 +22,7 @@
 #include "pagx/types/Overflow.h"
 #include "pagx/types/ParagraphAlign.h"
 #include "pagx/types/TextAlign.h"
+#include "pagx/types/TextAlignLast.h"
 #include "pagx/types/WritingMode.h"
 
 namespace pagx {
@@ -48,6 +49,14 @@ class TextBox : public Group {
    * column. The default value is Start.
    */
   TextAlign textAlign = TextAlign::Start;
+
+  /**
+   * The alignment of a paragraph's last line (horizontal mode) or last column (vertical mode). A
+   * forced line break starts a new paragraph. Justify stretches every line except a paragraph's
+   * last line, and this attribute decides how those last lines are aligned instead; the default
+   * Auto keeps only the final line of the whole text as a last line. The default value is Auto.
+   */
+  TextAlignLast textAlignLast = TextAlignLast::Auto;
 
   /**
    * The paragraph alignment along the block-flow direction. In horizontal mode, this controls

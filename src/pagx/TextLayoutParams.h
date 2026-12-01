@@ -24,6 +24,7 @@
 #include "pagx/types/Overflow.h"
 #include "pagx/types/ParagraphAlign.h"
 #include "pagx/types/TextAlign.h"
+#include "pagx/types/TextAlignLast.h"
 #include "pagx/types/TextBaseline.h"
 #include "pagx/types/WritingMode.h"
 
@@ -58,6 +59,7 @@ struct TextLayoutParams {
   float boxWidth = NAN;
   float boxHeight = NAN;
   TextAlign textAlign = TextAlign::Start;
+  TextAlignLast textAlignLast = TextAlignLast::Auto;
   ParagraphAlign paragraphAlign = ParagraphAlign::Near;
   WritingMode writingMode = WritingMode::Horizontal;
   float lineHeight = 0.0f;

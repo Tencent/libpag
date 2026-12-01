@@ -1429,6 +1429,7 @@ void WriteTextBoxTag(pag::EncodeStream* stream, TextBox* textBox, EncodeState* s
     auto hasLineHeight = textBox->lineHeight != 0.0f;
     auto notWordWrap = !textBox->wordWrap;
     auto hasOverflow = textBox->overflow != Overflow::Visible;
+    auto hasTextAlignLast = textBox->textAlignLast != TextAlignLast::Auto;
     writer.writeFlag(hasAnchorX);
     writer.writeFlag(hasAnchorY);
     writer.writeFlag(hasPosX);
@@ -1448,6 +1449,7 @@ void WriteTextBoxTag(pag::EncodeStream* stream, TextBox* textBox, EncodeState* s
     writer.writeFlag(hasLineHeight);
     writer.writeFlag(notWordWrap);
     writer.writeFlag(hasOverflow);
+    writer.writeFlag(hasTextAlignLast);
     auto* v = writer.valueStream();
     if (hasAnchorX) v->writeFloat(textBox->anchor.x);
     if (hasAnchorY) v->writeFloat(textBox->anchor.y);
@@ -1477,6 +1479,7 @@ void WriteTextBoxTag(pag::EncodeStream* stream, TextBox* textBox, EncodeState* s
     if (hasLineHeight) v->writeFloat(textBox->lineHeight);
     if (notWordWrap) v->writeBoolean(textBox->wordWrap);
     if (hasOverflow) v->writeUint8(static_cast<uint8_t>(textBox->overflow));
+    if (hasTextAlignLast) v->writeUint8(static_cast<uint8_t>(textBox->textAlignLast));
     auto block = writer.release();
     WritePAGTagHeader(&content, TagCode::TextBoxAttributes, static_cast<uint32_t>(block->length()));
     content.writeBytes(const_cast<uint8_t*>(block->data()), static_cast<uint32_t>(block->length()));

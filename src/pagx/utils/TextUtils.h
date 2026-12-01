@@ -293,6 +293,20 @@ inline TextAlign ResolveLogicalAlign(TextAlign logical, bool rtl) {
 std::string StripQuotes(const std::string& s);
 
 /**
+ * Resolves the inline alignment of one laid-out line in horizontal mode or one column in vertical
+ * mode. Justify stretches every line except a paragraph's last line; textAlignLast selects how
+ * those last lines are aligned instead, and its Auto value keeps the pre-existing rule where only
+ * the final line of the whole text is a last line.
+ * @param textAlign the TextBox inline alignment.
+ * @param textAlignLast the TextBox last-line alignment.
+ * @param isLastOfParagraph true when the line ends a paragraph: it is the final line or it ends
+ * with a forced break.
+ * @param isLastOfText true when the line is the final line of the whole text.
+ */
+TextAlign ResolveLineAlign(TextAlign textAlign, TextAlignLast textAlignLast, bool isLastOfParagraph,
+                           bool isLastOfText);
+
+/**
  * Builds the styled typeface name shared by SVG (`font-family` attribute) and
  * PPT (`<a:latin>` typeface) — strips quotes and appends " Bold", " Italic", or
  * " Bold Italic" when `fontStyle` declares a real Bold / Italic face. Returns

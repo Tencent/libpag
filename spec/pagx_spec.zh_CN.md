@@ -1987,6 +1987,7 @@ TextBox 是**仅参与预排版**的节点：它在渲染前的排版阶段被�
 | 属性 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
 | `textAlign` | TextAlign | start | 文本对齐——沿行内方向对齐文本（见下方） |
+| `textAlignLast` | TextAlignLast | auto | 段落末行（横排）或末列（竖排）的对齐；强制换行视为新的段落 |
 | `paragraphAlign` | ParagraphAlign | near | 段落对齐——沿块流方向对齐文本行/列（见下方） |
 | `writingMode` | WritingMode | horizontal | 排版方向（见下方） |
 | `lineHeight` | float | 0 | 行高（像素值）。0 表示自动（根据字体 metrics 计算：ascent + descent + leading）。遵循 CSS Writing Modes 的逻辑属性惯例，竖排模式下控制列宽 |
@@ -2002,7 +2003,19 @@ TextBox 继承 Group 的所有属性（`position`、`anchor`、`rotation`、`sca
 | `start` | 起始对齐 |
 | `center` | 居中对齐 |
 | `end` | 结束对齐 |
-| `justify` | 两端对齐（最后一行起始对齐） |
+| `justify` | 两端对齐，在字符之间平均分配多余空间。段落末行不拉伸，改由 `textAlignLast` 决定 |
+
+**TextAlignLast（末行对齐）**：
+
+在 `textAlign` 为 `justify` 时，决定段落末行（横排）或末列（竖排）如何对齐。强制换行符（`\n`）开始一个新段落；文本区域的最后一行同样是段落的末行。
+
+| 值 | 说明 |
+|------|------|
+| `auto` | 只把全文最后一行当作末行：它不拉伸、按起始边缘对齐；以强制换行结尾的行仍与其他行一样参与拉伸（默认值） |
+| `start` | 每个段落的末行按行内方向起点对齐 |
+| `center` | 每个段落的末行居中 |
+| `end` | 每个段落的末行按行内方向终点对齐 |
+| `justify` | 每个段落的末行与其他行一样拉伸 |
 
 **ParagraphAlign（段落对齐）**：
 
@@ -3002,6 +3015,7 @@ Layer / Group
 | **SelectorShape** | `square`, `rampUp`, `rampDown`, `triangle`, `round`, `smooth` |
 | **SelectorMode** | `add`, `subtract`, `intersect`, `min`, `max`, `difference` |
 | **TextAlign** | `start`, `center`, `end`, `justify` |
+| **TextAlignLast** | `auto`, `start`, `center`, `end`, `justify` |
 | **TextAnchor** | `start`, `center`, `end` |
 | **TextBaseline** | `lineBox`, `alphabetic` |
 | **ParagraphAlign** | `near`, `middle`, `far` |

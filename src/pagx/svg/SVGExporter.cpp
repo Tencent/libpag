@@ -2537,7 +2537,8 @@ static void ResolveVerticalAnchoring(const Text* text, const TextBox* box,
   }
 }
 
-static void ResolveHorizontalAnchoring(const TextBox* box, bool rtl, TextAnchoring* out) {
+static void ResolveHorizontalAnchoring(const TextBox* box, TextAlign align, bool rtl,
+                                       TextAnchoring* out) {
   float paddingLeft = box->padding.left;
   float paddingTop = box->padding.top;
   float paddingRight = box->padding.right;
@@ -2545,7 +2546,7 @@ static void ResolveHorizontalAnchoring(const TextBox* box, bool rtl, TextAnchori
   // Resolve logical Start/End to a physical edge based on paragraph base
   // direction so an RTL paragraph aligns to the right edge for Start (the
   // default) and to the left for End.
-  switch (ResolveLogicalAlign(box->textAlign, rtl)) {
+  switch (ResolveLogicalAlign(align, rtl)) {
     case TextAlign::Center:
       out->anchor = TextAnchor::Center;
       out->anchorX = paddingLeft + (effectiveWidth - paddingLeft - paddingRight) / 2;
@@ -2586,23 +2587,9 @@ static TextAnchoring ResolveTextAnchorAndOffset(const Text* text, const TextBox*
   if (box->writingMode == WritingMode::Vertical) {
     ResolveVerticalAnchoring(text, box, layoutResult, &out);
   } else {
-    ResolveHorizontalAnchoring(box, rtl, &out);
+    ResolveHorizontalAnchoring(box, box->textAlign, rtl, &out);
   }
   return out;
-}
-
-// Last non-empty line index for justify last-line detection.
-static size_t FindLastNonEmptyLineIndex(const std::string& text,
-                                        const std::vector<TextLayoutLineInfo>& lines) {
-  size_t lastLineIndex = 0;
-  for (size_t li = 0; li < lines.size(); ++li) {
-    const auto& info = lines[li];
-    if (info.byteStart < info.byteEnd &&
-        info.byteEnd - info.byteStart <= text.size() - info.byteStart) {
-      lastLineIndex = li;
-    }
-  }
-  return lastLineIndex;
 }
 
 void SVGWriter::writeTextWithLayout(SVGBuilder& out, const Text* text, const FillStrokeInfo& fs,
@@ -2648,15 +2635,15 @@ void SVGWriter::writeTextWithLayout(SVGBuilder& out, const Text* text, const Fil
                                                  (fs.textBox ? fs.textBox->padding.bottom : 0.0f))
                             : 0.0f;
     TextAlign textAlign = fs.textBox ? fs.textBox->textAlign : TextAlign::Start;
-    // For Justify, mirror the renderer's per-column behaviour: every column
-    // except the last visible (non-empty) one is stretched to fill the box
-    // along the inline axis; the last column degrades to Start. Pre-compute
-    // that index so the per-column emission can branch on it without an extra
-    // pass.
-    size_t lastJustifyColumnIdx =
-        (textAlign == TextAlign::Justify) ? FindLastNonEmptyLineIndex(text->text, *lines) : 0;
     for (size_t lineIdx = 0; lineIdx < lines->size(); ++lineIdx) {
       const auto& info = (*lines)[lineIdx];
+      // A paragraph's last column follows textAlignLast, so justify stretches only the columns
+      // that resolve to Justify.
+      TextAlignLast textAlignLast =
+          fs.textBox != nullptr ? fs.textBox->textAlignLast : TextAlignLast::Auto;
+      auto columnAlign = ResolveLineAlign(textAlign, textAlignLast,
+                                          info.endsWithForcedBreak || lineIdx + 1 == lines->size(),
+                                          lineIdx + 1 == lines->size());
       if (info.byteStart >= info.byteEnd ||
           info.byteEnd - info.byteStart > text->text.size() - info.byteStart) {
         continue;
@@ -2674,7 +2661,7 @@ void SVGWriter::writeTextWithLayout(SVGBuilder& out, const Text* text, const Fil
       float columnY = paddingTop;
       bool justifyStretch = false;
       if (innerHeight > 0 && columnHeight > 0) {
-        switch (textAlign) {
+        switch (columnAlign) {
           case TextAlign::Center:
             columnY = paddingTop + (innerHeight - columnHeight) / 2.0f;
             break;
@@ -2691,7 +2678,7 @@ void SVGWriter::writeTextWithLayout(SVGBuilder& out, const Text* text, const Fil
             // CJK + Latin mixes vertical justify is used for, and the only
             // portable approximation available without per-glyph <tspan>s.
             columnY = paddingTop;
-            if (lineIdx != lastJustifyColumnIdx && innerHeight > columnHeight) {
+            if (innerHeight > columnHeight) {
               justifyStretch = true;
             }
             break;
@@ -2744,9 +2731,6 @@ void SVGWriter::writeTextWithLayout(SVGBuilder& out, const Text* text, const Fil
     return;
   }
 
-  size_t lastLineIndex =
-      anchoring.justifyWidth > 0 ? FindLastNonEmptyLineIndex(text->text, *lines) : 0;
-
   for (size_t lineIdx = 0; lineIdx < lines->size(); ++lineIdx) {
     auto& lineInfo = (*lines)[lineIdx];
     if (lineInfo.byteStart >= lineInfo.byteEnd) {
@@ -2757,19 +2741,30 @@ void SVGWriter::writeTextWithLayout(SVGBuilder& out, const Text* text, const Fil
     if (lineText.empty()) {
       continue;
     }
+    // A paragraph's last line follows textAlignLast, so it may need its own anchor: an explicit
+    // center/end override, or the justify width that stretches it like the other lines.
+    TextAnchoring lineAnchoring = anchoring;
+    if (fs.textBox != nullptr) {
+      auto align = ResolveLineAlign(fs.textBox->textAlign, fs.textBox->textAlignLast,
+                                    lineInfo.endsWithForcedBreak || lineIdx + 1 == lines->size(),
+                                    lineIdx + 1 == lines->size());
+      if (align != fs.textBox->textAlign) {
+        ResolveHorizontalAnchoring(fs.textBox, align, rtl, &lineAnchoring);
+      }
+    }
     out.openElement("text");
     if (!transform.empty()) {
       out.addAttribute("transform", transform);
     }
-    WriteSharedTextAttrs(out, text, anchoring.anchor);
+    WriteSharedTextAttrs(out, text, lineAnchoring.anchor);
     ApplyTextBoxBodyAttrs(out, fs.textBox);
     applyPainters(out, fs, {}, alpha);
-    out.addRequiredAttribute("x", anchoring.anchorX);
-    out.addRequiredAttribute("y", anchoring.offsetY + lineInfo.baselineY);
-    if (anchoring.justifyWidth > 0 && lineIdx != lastLineIndex) {
+    out.addRequiredAttribute("x", lineAnchoring.anchorX);
+    out.addRequiredAttribute("y", lineAnchoring.offsetY + lineInfo.baselineY);
+    if (lineAnchoring.justifyWidth > 0) {
       int spaceCount = CountWordSpaces(lineText);
       if (spaceCount > 0) {
-        float extraSpace = anchoring.justifyWidth - lineInfo.lineWidth;
+        float extraSpace = lineAnchoring.justifyWidth - lineInfo.lineWidth;
         float wordSpacing = extraSpace / static_cast<float>(spaceCount);
         out.addAttribute("word-spacing", FloatToString(wordSpacing));
       }
@@ -2796,6 +2791,7 @@ struct SVGLineEntry {
   float lineWidth = 0;
   uint32_t byteStart = 0;
   uint32_t byteEnd = 0;
+  bool endsWithForcedBreak = false;
 };
 
 }  // namespace
@@ -2838,7 +2834,8 @@ void SVGWriter::writeTextBoxGroup(SVGBuilder& out, const TextBox* textBox,
         if (li.byteStart >= li.byteEnd) {
           continue;
         }
-        lineEntries.push_back({i, li.baselineY, li.lineWidth, li.byteStart, li.byteEnd});
+        lineEntries.push_back(
+            {i, li.baselineY, li.lineWidth, li.byteStart, li.byteEnd, li.endsWithForcedBreak});
       }
     }
     if (useLineLayout && lineEntries.empty()) {
@@ -2874,7 +2871,7 @@ void SVGWriter::writeTextBoxGroup(SVGBuilder& out, const TextBox* textBox,
   }
   bool rtl = HasRTLParagraphBase(combinedText);
   TextAnchoring anchoring;
-  ResolveHorizontalAnchoring(textBox, rtl, &anchoring);
+  ResolveHorizontalAnchoring(textBox, textBox->textAlign, rtl, &anchoring);
   std::string svgTransform = MatrixToSVGTransform(transform);
 
   // Stable-sort entries by baselineY so that runs from different Text
@@ -2882,25 +2879,32 @@ void SVGWriter::writeTextBoxGroup(SVGBuilder& out, const TextBox* textBox,
   std::stable_sort(lineEntries.begin(), lineEntries.end(), LineEntryBaselineYLess<SVGLineEntry>);
   constexpr float baselineEpsilon = 0.5f;
 
-  // Find the last visual line's baseline for justify last-line detection.
-  float lastBaseline = 0;
-  if (anchoring.justifyWidth > 0 && !lineEntries.empty()) {
-    lastBaseline = lineEntries.back().baselineY;
-  }
-
   // Group entries by visual line (matching baselineY) and emit one <text>
   // per line with <tspan> children for each run fragment.
   size_t i = 0;
   while (i < lineEntries.size()) {
     float baseline = lineEntries[i].baselineY;
     float lineWidth = lineEntries[i].lineWidth;
-    bool isLastLine = std::fabs(baseline - lastBaseline) < baselineEpsilon;
+    size_t groupEnd = i;
+    bool groupForcedBreak = false;
+    while (groupEnd < lineEntries.size() &&
+           std::fabs(lineEntries[groupEnd].baselineY - baseline) < baselineEpsilon) {
+      groupForcedBreak = groupForcedBreak || lineEntries[groupEnd].endsWithForcedBreak;
+      ++groupEnd;
+    }
+    // A paragraph's last line follows textAlignLast: it may keep justify (stretched like the
+    // other lines) or take an explicit center/end anchor of its own.
+    bool isLastOfText = groupEnd == lineEntries.size();
+    TextAnchoring lineAnchoring = anchoring;
+    auto align = ResolveLineAlign(textBox->textAlign, textBox->textAlignLast,
+                                  groupForcedBreak || isLastOfText, isLastOfText);
+    if (align != textBox->textAlign) {
+      ResolveHorizontalAnchoring(textBox, align, rtl, &lineAnchoring);
+    }
     // Count word spaces across all runs on this visual line for word-spacing.
     int totalSpaces = 0;
-    if (anchoring.justifyWidth > 0 && !isLastLine) {
-      for (size_t j = i; j < lineEntries.size() &&
-                         std::fabs(lineEntries[j].baselineY - baseline) < baselineEpsilon;
-           ++j) {
+    if (lineAnchoring.justifyWidth > 0) {
+      for (size_t j = i; j < groupEnd; ++j) {
         const auto& e = lineEntries[j];
         std::string t = runs[e.runIndex].text->text.substr(e.byteStart, e.byteEnd - e.byteStart);
         totalSpaces += CountWordSpaces(t);
@@ -2910,16 +2914,17 @@ void SVGWriter::writeTextBoxGroup(SVGBuilder& out, const TextBox* textBox,
     if (!svgTransform.empty()) {
       out.addAttribute("transform", svgTransform);
     }
-    if (anchoring.anchor == TextAnchor::Center) {
+    if (lineAnchoring.anchor == TextAnchor::Center) {
       out.addAttribute("text-anchor", "middle");
-    } else if (anchoring.anchor == TextAnchor::End) {
+    } else if (lineAnchoring.anchor == TextAnchor::End) {
       out.addAttribute("text-anchor", "end");
     }
     ApplyTextBoxBodyAttrs(out, textBox);
-    out.addRequiredAttribute("x", anchoring.anchorX);
-    out.addRequiredAttribute("y", anchoring.offsetY + baseline);
-    if (anchoring.justifyWidth > 0 && !isLastLine && totalSpaces > 0) {
-      float wordSpacing = (anchoring.justifyWidth - lineWidth) / static_cast<float>(totalSpaces);
+    out.addRequiredAttribute("x", lineAnchoring.anchorX);
+    out.addRequiredAttribute("y", lineAnchoring.offsetY + baseline);
+    if (lineAnchoring.justifyWidth > 0 && totalSpaces > 0) {
+      float wordSpacing =
+          (lineAnchoring.justifyWidth - lineWidth) / static_cast<float>(totalSpaces);
       out.addAttribute("word-spacing", FloatToString(wordSpacing));
     }
     out.closeElementStart();

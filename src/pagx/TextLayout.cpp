@@ -137,6 +137,8 @@ class TextLayoutContext {
     float maxLineHeight = 0;
     float metricsHeight = 0;
     float roundingRatio = 1.0f;
+    // True when the line ends with a forced break, i.e. the next line starts a new paragraph.
+    bool endsWithForcedBreak = false;
   };
 
   // Vertical glyph group with layout metrics. Usually contains a single glyph, but consecutive
@@ -156,6 +158,8 @@ class TextLayoutContext {
     std::vector<VerticalGlyphInfo> glyphs = {};
     float height = 0;
     float maxColumnWidth = 0;
+    // True when the column ends with a forced break, i.e. the next column starts a new paragraph.
+    bool endsWithForcedBreak = false;
   };
 
   // Shaped text information for a single Text element.
@@ -533,6 +537,7 @@ class TextLayoutContext {
       auto& glyph = allGlyphs[i];
 
       if (glyph.unichar == '\n') {
+        currentLine->endsWithForcedBreak = true;
         FinishLine(currentLine, params.lineHeight, pendingNewlineFontLineHeight);
         lines.emplace_back();
         currentLine = &lines.back();
@@ -890,6 +895,7 @@ class TextLayoutContext {
       info.lineWidth = column.maxColumnWidth;
       info.byteStart = range.first;
       info.byteEnd = byteEnd;
+      info.endsWithForcedBreak = column.endsWithForcedBreak;
       result.textLines[text].push_back(info);
     }
   }
@@ -926,6 +932,7 @@ class TextLayoutContext {
       lineInfo.lineWidth = lineWidth;
       lineInfo.byteStart = range.first;
       lineInfo.byteEnd = byteEnd;
+      lineInfo.endsWithForcedBreak = line.endsWithForcedBreak;
       result.textLines[text].push_back(lineInfo);
     }
   }
@@ -1067,29 +1074,25 @@ class TextLayoutContext {
       }
 
       // Horizontal alignment. In RTL paragraphs, Start means right-aligned and End means
-      // left-aligned.
+      // left-aligned. Justify stretches every line except a paragraph's last line, which follows
+      // textAlignLast instead.
+      auto align = ResolveLineAlign(params.textAlign, params.textAlignLast,
+                                    line.endsWithForcedBreak || lineIdx + 1 == lines.size(),
+                                    lineIdx + 1 == lines.size());
+      bool justifyLine = align == TextAlign::Justify && !std::isnan(params.boxWidth);
       float xOffset = 0;
       float justifyExtraPerGap = 0;
-      bool isStartAligned = (params.textAlign == TextAlign::Start && !paragraphRTL) ||
-                            (params.textAlign == TextAlign::End && paragraphRTL);
-      bool isEndAligned = (params.textAlign == TextAlign::End && !paragraphRTL) ||
-                          (params.textAlign == TextAlign::Start && paragraphRTL);
+      bool isStartAligned =
+          (align == TextAlign::Start && !paragraphRTL) || (align == TextAlign::End && paragraphRTL);
+      bool isEndAligned =
+          (align == TextAlign::End && !paragraphRTL) || (align == TextAlign::Start && paragraphRTL);
       float effectiveBoxWidth = std::isnan(params.boxWidth) ? 0.0f : params.boxWidth;
       if (isStartAligned) {
         // Left-aligned (LTR Start or RTL End): no offset.
-      } else if (params.textAlign == TextAlign::Center) {
+      } else if (align == TextAlign::Center) {
         xOffset += (effectiveBoxWidth - line.width) / 2;
       } else if (isEndAligned) {
         xOffset += effectiveBoxWidth - line.width;
-      } else if (params.textAlign == TextAlign::Justify && !std::isnan(params.boxWidth)) {
-        // Justify: distribute extra space at word boundaries. Last line uses Start alignment.
-        // Gap counting is deferred until after L2 BiDi reorder so that it operates on the
-        // same visual glyph order used during gap application.
-        if (lineIdx < lines.size() - 1 && line.glyphs.size() > 1) {
-          // Handled after BiDi L2 reorder below.
-        } else if (paragraphRTL) {
-          xOffset += params.boxWidth - line.width;
-        }
       }
 
       float justifyOffset = 0;
@@ -1130,8 +1133,7 @@ class TextLayoutContext {
       }
       // Compute justify gap count on visual-order glyphs so that counting and application use
       // the same adjacency pairs. This avoids mismatch when BiDi L2 reorder changes neighbors.
-      if (params.textAlign == TextAlign::Justify && lineIdx < lines.size() - 1 &&
-          line.glyphs.size() > 1) {
+      if (justifyLine && visualGlyphs.size() > 1) {
         int gapCount = 0;
         for (size_t i = 0; i + 1 < visualGlyphs.size(); i++) {
           if (LineBreaker::CanBreakBetween(visualGlyphs[i].unichar, visualGlyphs[i + 1].unichar)) {
@@ -1382,6 +1384,7 @@ class TextLayoutContext {
       auto& vg = vgList[i];
 
       if (vg.glyphs.front().unichar == '\n') {
+        currentColumn->endsWithForcedBreak = true;
         RemoveTrailingLetterSpacing(currentColumn->glyphs);
         // Trim trailing whitespace from current column.
         while (!currentColumn->glyphs.empty() &&
@@ -1631,12 +1634,15 @@ class TextLayoutContext {
       // Center of this column for centering upright glyphs.
       float columnCenterX = columnX + allocatedWidth / 2;
 
-      // TextAlign controls the inline direction (vertical in vertical mode).
-      // Compute per-column vertical offset based on TextAlign.
+      // TextAlign controls the inline direction (vertical in vertical mode). A paragraph's last
+      // column follows textAlignLast instead of being justified.
+      auto align = ResolveLineAlign(params.textAlign, params.textAlignLast,
+                                    column.endsWithForcedBreak || colIdx + 1 == columns.size(),
+                                    colIdx + 1 == columns.size());
       float inlineOffset = 0;
       float justifyGap = 0;
       float effectiveBoxHeight = std::isnan(params.boxHeight) ? 0.0f : params.boxHeight;
-      switch (params.textAlign) {
+      switch (align) {
         case TextAlign::Start:
           break;
         case TextAlign::Center:
@@ -1646,8 +1652,8 @@ class TextLayoutContext {
           inlineOffset = effectiveBoxHeight - column.height;
           break;
         case TextAlign::Justify: {
-          // Justify: distribute extra space evenly at word boundaries. Last column uses Start.
-          if (!std::isnan(params.boxHeight) && colIdx < columns.size() - 1) {
+          // Justify: distribute extra space evenly at word boundaries.
+          if (!std::isnan(params.boxHeight)) {
             size_t breakCount = 0;
             for (size_t gi = 0; gi < column.glyphs.size(); gi++) {
               if (column.glyphs[gi].canBreakBefore) {

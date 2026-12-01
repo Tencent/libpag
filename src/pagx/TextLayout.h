@@ -103,6 +103,9 @@ struct TextLayoutLineInfo {
   float lineWidth = 0;
   uint32_t byteStart = 0;
   uint32_t byteEnd = 0;
+  // True when the line (horizontal) or column (vertical) ends with a forced break, i.e. the next
+  // one starts a new paragraph. Exporters resolving per-line alignment consume this.
+  bool endsWithForcedBreak = false;
 };
 
 class TextLayoutResult {

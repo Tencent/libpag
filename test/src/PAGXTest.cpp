@@ -2635,6 +2635,76 @@ PAGX_TEST(PAGXTest, TextLayoutCanReshapeReadableTextWhenGlyphRunsAreIgnored) {
   EXPECT_LT(reshapedLines->front().baselineY, reshapedBounds.y + reshapedBounds.height);
 }
 
+static pagx::TextLayoutResult LayoutTextWithAlignLast(pagx::Text* text,
+                                                      pagx::FontConfig* fontConfig,
+                                                      pagx::TextAlign align,
+                                                      pagx::TextAlignLast lastName) {
+  pagx::LayoutContext layoutContext(fontConfig);
+  pagx::TextLayoutParams params = {};
+  params.boxWidth = 200;
+  params.textAlign = align;
+  params.textAlignLast = lastName;
+  return pagx::TextLayout::Layout(pagx::TextLayout::MakeElements({text}), params, &layoutContext,
+                                  false);
+}
+
+// Right edge of the last glyph drawn on the given baseline, over all shaped runs.
+static float MaxGlyphRightOnLine(const std::vector<pagx::TextLayoutGlyphRun>& runs,
+                                 float baselineY) {
+  float right = 0.0f;
+  for (const auto& run : runs) {
+    for (size_t i = 0; i < run.positions.size(); i++) {
+      if (std::fabs(run.positions[i].y - baselineY) > 1.0f) {
+        continue;
+      }
+      auto bounds = run.font.getBounds(run.glyphs[i]);
+      right = std::max(right, run.positions[i].x + bounds.right);
+    }
+  }
+  return right;
+}
+
+PAGX_TEST(PAGXTest, TextAlignLastPerParagraphLine) {
+  // textAlignLast decides how a paragraph's last line is aligned. Auto keeps the pre-existing
+  // rule where only the final line of the whole text drops justify; an explicit value also
+  // addresses lines ended by a forced break, and justify stretches them like the other lines.
+  auto doc = pagx::PAGXDocument::Make(400, 200);
+  auto* text = doc->makeNode<pagx::Text>();
+  text->text = "alpha beta\ngamma delta";
+  text->fontSize = 20;
+  pagx::FontConfig fontConfig;
+
+  auto autoResult = LayoutTextWithAlignLast(text, &fontConfig, pagx::TextAlign::Justify,
+                                            pagx::TextAlignLast::Auto);
+  auto* autoLines = autoResult.getTextLines(text);
+  ASSERT_NE(autoLines, nullptr);
+  ASSERT_EQ(autoLines->size(), 2u);
+  EXPECT_NEAR((*autoLines)[0].startX, 0.0f, 0.01f);
+  EXPECT_NEAR((*autoLines)[1].startX, 0.0f, 0.01f);
+
+  auto endResult = LayoutTextWithAlignLast(text, &fontConfig, pagx::TextAlign::Justify,
+                                           pagx::TextAlignLast::End);
+  auto* endLines = endResult.getTextLines(text);
+  ASSERT_NE(endLines, nullptr);
+  ASSERT_EQ(endLines->size(), 2u);
+  // Both paragraph last lines sit at the end edge, including the one before the forced break.
+  EXPECT_NEAR((*endLines)[0].startX, 200.0f - (*autoLines)[0].lineWidth, 1.0f);
+  EXPECT_NEAR((*endLines)[1].startX, 200.0f - (*autoLines)[1].lineWidth, 1.0f);
+  EXPECT_GT((*endLines)[0].startX, 1.0f);
+
+  auto justifyResult = LayoutTextWithAlignLast(text, &fontConfig, pagx::TextAlign::Justify,
+                                               pagx::TextAlignLast::Justify);
+  auto* justifyLines = justifyResult.getTextLines(text);
+  ASSERT_NE(justifyLines, nullptr);
+  ASSERT_EQ(justifyLines->size(), 2u);
+  auto* justifyRuns = justifyResult.getGlyphRuns(text);
+  ASSERT_NE(justifyRuns, nullptr);
+  auto* autoRuns = autoResult.getGlyphRuns(text);
+  ASSERT_NE(autoRuns, nullptr);
+  EXPECT_GT(MaxGlyphRightOnLine(*justifyRuns, (*justifyLines)[1].baselineY), 190.0f);
+  EXPECT_LT(MaxGlyphRightOnLine(*autoRuns, (*autoLines)[1].baselineY), 190.0f);
+}
+
 PAGX_TEST(PAGXTest, LayoutConstraintScaleTextSingleAxis) {
   auto doc = pagx::PAGXDocument::Make(400, 200);
   auto layer = doc->makeNode<pagx::Layer>();

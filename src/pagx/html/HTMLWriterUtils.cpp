@@ -649,6 +649,46 @@ std::string PaddingToCSS(const Padding& padding) {
          CssFloatToString(padding.bottom) + "px " + CssFloatToString(padding.left) + "px";
 }
 
+std::string TextBoxAlignCSS(const TextBox* box) {
+  std::string css = {};
+  switch (box->textAlign) {
+    case TextAlign::Center:
+      css += ";text-align:center";
+      break;
+    case TextAlign::End:
+      css += ";text-align:end";
+      break;
+    case TextAlign::Justify:
+      css += ";text-align:justify";
+      break;
+    case TextAlign::Start:
+    default:
+      break;
+  }
+  // textAlignLast needs an explicit value when it overrides the last line, and under justify the
+  // default last line must stay start-aligned (the PAGX auto behaviour).
+  if (box->textAlignLast != TextAlignLast::Auto || box->textAlign == TextAlign::Justify) {
+    css += ";text-align-last:";
+    switch (box->textAlignLast) {
+      case TextAlignLast::Center:
+        css += "center";
+        break;
+      case TextAlignLast::End:
+        css += "end";
+        break;
+      case TextAlignLast::Justify:
+        css += "justify";
+        break;
+      case TextAlignLast::Start:
+      case TextAlignLast::Auto:
+      default:
+        css += "left";
+        break;
+    }
+  }
+  return css;
+}
+
 bool TextStartsWithRTL(const std::string& utf8Text) {
   // Walk the UTF-8 string and return true if the first Unicode codepoint with a strong BiDi
   // directional type is RTL (Hebrew, Arabic, or other RTL scripts). This matches the UAX#9

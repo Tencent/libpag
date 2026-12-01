@@ -508,6 +508,34 @@ float EffectiveTextBoxHeight(const TextBox* box) {
   return resolved > 0 ? resolved : NAN;
 }
 
+TextAlign ResolveLineAlign(TextAlign textAlign, TextAlignLast textAlignLast, bool isLastOfParagraph,
+                           bool isLastOfText) {
+  // Auto keeps the pre-existing rule: only the final line of the whole text is a last line, and it
+  // drops justify to the start edge. Explicit values address every paragraph's last line.
+  if (textAlignLast == TextAlignLast::Auto) {
+    if (!isLastOfText) {
+      return textAlign;
+    }
+    return textAlign == TextAlign::Justify ? TextAlign::Start : textAlign;
+  }
+  if (!isLastOfParagraph) {
+    return textAlign;
+  }
+  switch (textAlignLast) {
+    case TextAlignLast::Start:
+      return TextAlign::Start;
+    case TextAlignLast::Center:
+      return TextAlign::Center;
+    case TextAlignLast::End:
+      return TextAlign::End;
+    case TextAlignLast::Justify:
+      return TextAlign::Justify;
+    case TextAlignLast::Auto:
+      break;
+  }
+  return textAlign;
+}
+
 TextLayoutParams MakeTextBoxParams(const TextBox* box) {
   bool hasPadding = !box->padding.isZero();
   float boxW = EffectiveTextBoxWidth(box);
@@ -524,6 +552,7 @@ TextLayoutParams MakeTextBoxParams(const TextBox* box) {
   params.boxWidth = boxW;
   params.boxHeight = boxH;
   params.textAlign = box->textAlign;
+  params.textAlignLast = box->textAlignLast;
   params.paragraphAlign = box->paragraphAlign;
   params.writingMode = box->writingMode;
   params.lineHeight = box->lineHeight;
@@ -538,6 +567,7 @@ TextLayoutParams MakeTextBoxLayoutParams(const TextBox* box, float boxWidth, flo
   params.boxWidth = boxWidth;
   params.boxHeight = boxHeight;
   params.textAlign = box->textAlign;
+  params.textAlignLast = box->textAlignLast;
   params.paragraphAlign = box->paragraphAlign;
   params.writingMode = box->writingMode;
   params.lineHeight = box->lineHeight;

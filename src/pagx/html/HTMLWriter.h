@@ -40,6 +40,7 @@
 #include "pagx/nodes/Rectangle.h"
 #include "pagx/nodes/Repeater.h"
 #include "pagx/nodes/Stroke.h"
+#include "pagx/nodes/TextBox.h"
 #include "pagx/types/Alignment.h"
 #include "pagx/types/Arrangement.h"
 #include "pagx/types/MergePathMode.h"
@@ -88,6 +89,12 @@ std::string LayerTransformCSS(const Layer* layer);
 const char* AlignmentToCSS(Alignment alignment);
 const char* ArrangementToCSS(Arrangement arrangement);
 std::string PaddingToCSS(const Padding& padding);
+
+/**
+ * CSS declarations for a TextBox's inline alignment: `text-align` plus `text-align-last` when the
+ * last line needs an explicit value. Returns an empty string for plain start alignment.
+ */
+std::string TextBoxAlignCSS(const TextBox* box);
 
 /**
  * Returns true if the text content's first strong directional character is RTL (Hebrew, Arabic,

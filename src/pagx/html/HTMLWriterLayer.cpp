@@ -985,15 +985,7 @@ void HTMLWriter::renderTextBoxWithSpans(HTMLBuilder& out, const TextBox* tb) {
     style += ";padding:" + PaddingToCSS(tb->padding);
     style += ";box-sizing:border-box";
   }
-  if (tb->textAlign == TextAlign::Center) {
-    style += ";text-align:center";
-  } else if (tb->textAlign == TextAlign::End) {
-    style += ";text-align:end";
-  } else if (tb->textAlign == TextAlign::Justify) {
-    // text-align-last:left aligns the final paragraph line (after the last <br> or at end
-    // of content) to the start, matching tgfx where the last line is not justified.
-    style += ";text-align:justify;text-align-last:left";
-  }
+  style += TextBoxAlignCSS(tb);
   // Anchor mode: TextBox authored with width="0" / height="0" (explicit zero, not NaN)
   // uses the TextBox's origin as a single anchor point and relies on textAlign /
   // paragraphAlign to place the text relative to that point. tgfx collapses the box to
@@ -1163,9 +1155,12 @@ void HTMLWriter::renderTextBoxWithSpans(HTMLBuilder& out, const TextBox* tb) {
       // CSS justify semantic: lines before <br> are NOT justified (treated as last line).
       // When tgfx aligns with CSS justify semantics (not justifying lines before \n),
       // this paragraph-split logic should be removed.
+      // An explicit textAlignLast is expressible in CSS directly, so the per-segment rewrite is
+      // only needed for the auto rule.
       bool useJustifyParagraphSplit =
-          tb->textAlign == TextAlign::Justify && tb->writingMode != WritingMode::Vertical &&
-          tbSpans.size() == 1 && span.text && span.text->text.find('\n') != std::string::npos;
+          tb->textAlign == TextAlign::Justify && tb->textAlignLast == TextAlignLast::Auto &&
+          tb->writingMode != WritingMode::Vertical && tbSpans.size() == 1 && span.text &&
+          span.text->text.find('\n') != std::string::npos;
       if (useJustifyParagraphSplit) {
         const std::string& src = span.text->text;
         size_t pos = 0;
@@ -1263,13 +1258,7 @@ void HTMLWriter::renderTextBoxAsRichText(HTMLBuilder& out, const TextBox* tb,
       style += ";justify-content:flex-end";
     }
   }
-  if (tb->textAlign == TextAlign::Center) {
-    style += ";text-align:center";
-  } else if (tb->textAlign == TextAlign::End) {
-    style += ";text-align:end";
-  } else if (tb->textAlign == TextAlign::Justify) {
-    style += ";text-align:justify;text-align-last:left";
-  }
+  style += TextBoxAlignCSS(tb);
   if (tb->wordWrap) {
     style += ";word-wrap:break-word";
   }

@@ -318,6 +318,16 @@
     </xs:restriction>
   </xs:simpleType>
 
+  <xs:simpleType name="TextAlignLastType">
+    <xs:restriction base="xs:string">
+      <xs:enumeration value="auto"/>
+      <xs:enumeration value="start"/>
+      <xs:enumeration value="center"/>
+      <xs:enumeration value="end"/>
+      <xs:enumeration value="justify"/>
+    </xs:restriction>
+  </xs:simpleType>
+
   <xs:simpleType name="TextAnchorType">
     <xs:restriction base="xs:string">
       <xs:enumeration value="start"/>
@@ -739,6 +749,7 @@
     <xs:attributeGroup ref="ConstraintAttributes"/>
     <xs:attribute name="padding" type="PaddingType"/>
     <xs:attribute name="textAlign" type="TextAlignType" default="start"/>
+    <xs:attribute name="textAlignLast" type="TextAlignLastType" default="auto"/>
     <xs:attribute name="paragraphAlign" type="ParagraphAlignType" default="near"/>
     <xs:attribute name="writingMode" type="WritingModeType" default="horizontal"/>
     <xs:attribute name="lineHeight" type="xs:decimal" default="0"/>

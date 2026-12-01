@@ -1123,6 +1123,7 @@ PAGX_TEST(PAGImporterTest, TextBoxRoundTrip) {
   textBox->height = 100.0f;
   textBox->padding = {5.0f, 10.0f, 15.0f, 20.0f};
   textBox->textAlign = TextAlign::Center;
+  textBox->textAlignLast = TextAlignLast::End;
   textBox->paragraphAlign = ParagraphAlign::Middle;
   textBox->writingMode = WritingMode::Vertical;
   textBox->lineHeight = 24.0f;
@@ -1154,6 +1155,7 @@ PAGX_TEST(PAGImporterTest, TextBoxRoundTrip) {
   EXPECT_EQ(dTextBox->padding.top, 5.0f);
   EXPECT_EQ(dTextBox->padding.left, 20.0f);
   EXPECT_EQ(dTextBox->textAlign, TextAlign::Center);
+  EXPECT_EQ(dTextBox->textAlignLast, TextAlignLast::End);
   EXPECT_EQ(dTextBox->paragraphAlign, ParagraphAlign::Middle);
   EXPECT_EQ(dTextBox->writingMode, WritingMode::Vertical);
   EXPECT_EQ(dTextBox->lineHeight, 24.0f);
@@ -1166,6 +1168,24 @@ PAGX_TEST(PAGImporterTest, TextBoxRoundTrip) {
   EXPECT_EQ(dText->fontSize, 16.0f);
   auto* dFill = static_cast<Fill*>(dTextBox->elements[1]);
   ASSERT_TRUE(dFill->color != nullptr);
+
+  // The XML round trip carries the same attribute; textAlignLast is written only when set.
+  auto xml = PAGXExporter::ToXML(*doc);
+  ASSERT_FALSE(xml.empty());
+  EXPECT_NE(xml.find("textAlignLast=\"end\""), std::string::npos);
+  auto xmlDecoded = PAGXImporter::FromXML(xml);
+  ASSERT_TRUE(xmlDecoded != nullptr);
+  TextBox* xmlTextBox = nullptr;
+  for (auto& node : xmlDecoded->nodes) {
+    if (node->nodeType() == NodeType::TextBox) {
+      xmlTextBox = static_cast<TextBox*>(node.get());
+      break;
+    }
+  }
+  ASSERT_TRUE(xmlTextBox != nullptr);
+  EXPECT_EQ(xmlTextBox->textAlignLast, TextAlignLast::End);
+  auto plainXml = PAGXExporter::ToXML(*PAGXDocument::Make(100, 100));
+  EXPECT_EQ(plainXml.find("textAlignLast"), std::string::npos);
 
   // Render equivalence: same machine, same fonts.
   auto sceneA = PAGScene::Make(doc);

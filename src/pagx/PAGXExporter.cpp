@@ -1160,6 +1160,9 @@ static void WriteVectorElement(XMLBuilder& xml, const Element* node, const Optio
       if (textBox->textAlign != Default<TextBox>().textAlign) {
         xml.addAttribute("textAlign", TextAlignToString(textBox->textAlign));
       }
+      if (textBox->textAlignLast != Default<TextBox>().textAlignLast) {
+        xml.addAttribute("textAlignLast", TextAlignLastToString(textBox->textAlignLast));
+      }
       if (textBox->paragraphAlign != Default<TextBox>().paragraphAlign) {
         xml.addAttribute("paragraphAlign", ParagraphAlignToString(textBox->paragraphAlign));
       }

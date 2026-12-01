@@ -1992,6 +1992,7 @@ As a container, TextBox processes its child Text elements and text modifiers (Te
 | Attribute | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `textAlign` | TextAlign | start | Text alignment along the inline direction |
+| `textAlignLast` | TextAlignLast | auto | Alignment of a paragraph's last line (horizontal mode) or last column (vertical mode); a forced line break starts a new paragraph |
 | `paragraphAlign` | ParagraphAlign | near | Paragraph alignment along the block-flow direction |
 | `writingMode` | WritingMode | horizontal | Layout direction |
 | `lineHeight` | float | 0 | Line height in pixels. 0 means auto (calculated from font metrics: ascent + descent + leading). Following CSS Writing Modes conventions, this is a logical property: in vertical mode it controls column width |
@@ -2007,7 +2008,19 @@ TextBox inherits all Group attributes (`position`, `anchor`, `rotation`, `scale`
 | `start` | Start alignment |
 | `center` | Center alignment |
 | `end` | End alignment |
-| `justify` | Justified (last line start-aligned) |
+| `justify` | Justified by distributing extra space between characters. Lines that end a paragraph are not stretched; they follow `textAlignLast` instead |
+
+**TextAlignLast (Last-Line Alignment)**:
+
+Selects how a paragraph's last line (horizontal mode) or last column (vertical mode) is aligned when `textAlign` is `justify`. A forced line break (`\n`) starts a new paragraph; the final line of the text area is also a paragraph's last line.
+
+| Value | Description |
+|-------|-------------|
+| `auto` | Only the final line of the whole text is treated as a last line: it drops justify to the start edge, while lines ended by a forced break are justified like the other lines (default) |
+| `start` | Align every paragraph's last line to the start of the inline direction |
+| `center` | Center every paragraph's last line |
+| `end` | Align every paragraph's last line to the end of the inline direction |
+| `justify` | Stretch every paragraph's last line like the other lines |
 
 **ParagraphAlign (Paragraph Alignment)**:
 
@@ -3008,6 +3021,7 @@ Additionally, `Layer` (but not `Group`) may contain `<svg>` as an import directi
 | **SelectorShape** | `square`, `rampUp`, `rampDown`, `triangle`, `round`, `smooth` |
 | **SelectorMode** | `add`, `subtract`, `intersect`, `min`, `max`, `difference` |
 | **TextAlign** | `start`, `center`, `end`, `justify` |
+| **TextAlignLast** | `auto`, `start`, `center`, `end`, `justify` |
 | **TextAnchor** | `start`, `center`, `end` |
 | **TextBaseline** | `lineBox`, `alphabetic` |
 | **ParagraphAlign** | `near`, `middle`, `far` |
