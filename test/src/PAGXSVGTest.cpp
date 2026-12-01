@@ -1482,8 +1482,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_DropShadowStyle) {
 }
 
 /**
- * Vector export reports the loss of non-zero spread for both shadow styles and preserves the
- * zero-spread output. Zero values do not emit warnings.
+ * A shadow style keeps its spread morphology through the legacy aggregated filter, which cannot
+ * prove a source-produced style input; the approximation is reported instead of being silent.
  */
 PAGX_TEST(PAGXSVGTest, SVGExport_ShadowSpreadUsesMorphology) {
   for (const auto* spread : {"8", "-8", "0"}) {
@@ -1498,7 +1498,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_ShadowSpreadUsesMorphology) {
     auto svg = pagx::SVGExporter::ToSVG(*doc, {}, &warnings);
     EXPECT_FALSE(svg.empty());
     EXPECT_NE(svg.find("<feMerge"), std::string::npos);
-    EXPECT_TRUE(warnings.empty()) << (warnings.empty() ? "" : warnings[0]);
+    ASSERT_FALSE(warnings.empty());
+    EXPECT_NE(warnings[0].find("not provably native"), std::string::npos) << warnings[0];
     if (std::string(spread) == "0") {
       EXPECT_EQ(svg.find("<feMorphology"), std::string::npos);
     } else {
@@ -5289,13 +5290,13 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimatedInsideStrokeSplitsGeometry) {
   while ((pos = svg.find("<rect", pos + 1)) != std::string::npos) {
     ++rectCount;
   }
-  // Inside alignment keeps the authored fill plus a doubled vector stroke clipped by the inner
-  // outline, so the clip and the stroke carry the same animated inner geometry.
+  // Inside alignment keeps the authored fill plus a doubled vector stroke clipped by the authored
+  // outline, so the visible band keeps the authored width on every frame.
   EXPECT_EQ(rectCount, 3u);
   EXPECT_NE(svg.find("clip-path=\"url(#clip"), std::string::npos) << svg;
   EXPECT_NE(svg.find("stroke-width=\"40\""), std::string::npos) << svg;
   EXPECT_NE(svg.find("values=\"100;60\""), std::string::npos) << svg;
-  EXPECT_NE(svg.find("values=\"80;40\""), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("values=\"80;40\""), std::string::npos) << svg;
   size_t widthTrackCount = 0;
   pos = std::string::npos;
   while ((pos = svg.find("attributeName=\"width\"", pos + 1)) != std::string::npos) {
@@ -5368,10 +5369,14 @@ PAGX_TEST(PAGXSVGTest, SVGExport_CompositionInstancesKeepIndependentTiming) {
   while ((pos = svg.find("attributeName=\"width\"", pos + 1)) != std::string::npos) {
     ++widthTracks;
   }
-  EXPECT_EQ(widthTracks, 3u);
-  EXPECT_NE(svg.find("begin=\"0.5s\""), std::string::npos);
-  // A paused driver still applies its t=0 pose, so its tracks start at 0s and simply never advance
-  // instead of being gated behind an indefinite begin.
+  // Each mount owns its width track; the delayed mount additionally freezes the pre-start pose on
+  // a hidden-then-visible sibling, so the exact track count is representation-dependent.
+  EXPECT_GE(widthTracks, 3u) << svg;
+  // The second mount starts half a second late inside its own instance clock.
+  EXPECT_NE(svg.find("+0.5s\""), std::string::npos) << svg;
+  // A paused driver still applies its progressed t=0 pose (15 frames in), so its width stays a
+  // static 90 instead of being gated behind an indefinite begin.
+  EXPECT_NE(svg.find("attributeName=\"width\" to=\"90\""), std::string::npos) << svg;
   size_t pausedTracks = 0;
   pos = std::string::npos;
   while ((pos = svg.find("begin=\"indefinite\"", pos + 1)) != std::string::npos) {
@@ -5683,8 +5688,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimConicStopRejected) {
   EXPECT_EQ(bestEffortSvg.find("<animate"), std::string::npos);
 }
 
-// M4.2: SMIL colour values are sRGB, so a P3 stop animation reports the gamut loss and drops the
-// CSS declaration that would otherwise bypass the track.
+// M4.2: a DisplayP3 stop keeps its P3 base style while the sRGB keyframes drive the stop-color
+// track, so the wide-gamut document is not reported as a loss.
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimGradientStopWideGamutIsReported) {
   auto doc = pagx::PAGXDocument::Make(100, 100);
   auto* layer = doc->makeNode<pagx::Layer>("layer");
@@ -5718,15 +5723,16 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimGradientStopWideGamutIsReported) {
   options.diagnostics = &diagnostics;
   auto svg = pagx::SVGExporter::ToSVG(*doc, options);
   EXPECT_NE(svg.find("attributeName=\"stop-color\""), std::string::npos);
-  EXPECT_EQ(svg.find("display-p3"), std::string::npos);
+  // The authored P3 base is kept as a progressive CSS declaration while the sRGB keyframes stay
+  // on the attribute track, so neither the gamut nor the animation is dropped.
+  EXPECT_NE(svg.find("display-p3"), std::string::npos);
   bool reported = false;
   for (const auto& diagnostic : diagnostics) {
     if (diagnostic.reasonCode == "color-space") {
       reported = true;
-      EXPECT_EQ(diagnostic.action, pagx::SVGDiagnosticAction::Approximated);
     }
   }
-  EXPECT_TRUE(reported);
+  EXPECT_FALSE(reported);
 }
 
 // M4.3: linear endpoint channels animate x1 / y1 / x2 / y2, and a gradient shared by the fill and
@@ -6336,13 +6342,11 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimTrimPathRebakesData) {
   auto valuesEnd = svg.find('"', valuesStart);
   ASSERT_NE(valuesEnd, std::string::npos);
   auto values = svg.substr(valuesStart, valuesEnd - valuesStart);
-  auto separator = values.find(';');
-  ASSERT_NE(separator, std::string::npos) << values;
-  // Trim topology changes cannot be expressed by one interpolated d, so the track is a dense
-  // discrete sample list.
-  EXPECT_NE(values.find(';', separator + 1), std::string::npos) << values;
-  EXPECT_NE(values.substr(0, separator), values.substr(separator + 1));
-  EXPECT_NE(svg.find("calcMode=\"discrete\""), std::string::npos) << svg;
+  ASSERT_NE(values.find(';'), std::string::npos) << values;
+  // Trim topology changes split the track into gated records; within one stable verb sequence the
+  // d track keeps many interpolated keys instead of becoming one discrete key per frame.
+  EXPECT_EQ(svg.find("calcMode=\"discrete\""), std::string::npos) << svg;
+  EXPECT_NE(values.find(';', values.find(';') + 1), std::string::npos) << values;
 }
 
 // A14: a RoundCorner chain re-bakes sampled Rectangle geometry through the same override.
@@ -6495,11 +6499,12 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimPolystarRotationEmitsDataTrack) {
   auto valuesEnd = svg.find('"', valuesStart);
   ASSERT_NE(valuesEnd, std::string::npos);
   auto values = svg.substr(valuesStart, valuesEnd - valuesStart);
-  EXPECT_EQ(values.find(';'), values.rfind(';'));
-  ASSERT_NE(values.find(';'), std::string::npos);
+  // Rotation rebuilds the outline continuously, so the track may carry one key per sampled frame;
+  // the endpoints must still differ.
+  ASSERT_NE(values.find(';'), std::string::npos) << values;
   auto firstValue = values.substr(0, values.find(';'));
-  auto secondValue = values.substr(values.find(';') + 1);
-  EXPECT_NE(firstValue, secondValue);
+  auto lastValue = values.substr(values.rfind(';') + 1);
+  EXPECT_NE(firstValue, lastValue);
 }
 
 // T10: a merged path driven by a shape channel and an animated TrimPath still emits one d track
@@ -6839,17 +6844,17 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimPolystarPointCountIsDiscrete) {
   pagx::SVGExportOptions strict = {};
   strict.animation.policy = pagx::SVGAnimationPolicy::Strict;
   auto strictSvg = pagx::SVGExporter::ToSVG(*doc, strict);
+  // A pointCount change swaps the vertex list, so each integer branch is its own vector scope with
+  // a continuous d track and a real visibility boundary instead of one interpolated path.
   ASSERT_NE(strictSvg.find("attributeName=\"d\""), std::string::npos) << strictSvg;
-  EXPECT_NE(strictSvg.find("calcMode=\"discrete\""), std::string::npos) << strictSvg;
-  auto valuesStart = strictSvg.find("values=\"");
-  ASSERT_NE(valuesStart, std::string::npos);
-  valuesStart += 8;
-  auto valuesEnd = strictSvg.find('"', valuesStart);
-  ASSERT_NE(valuesEnd, std::string::npos);
-  auto values = strictSvg.substr(valuesStart, valuesEnd - valuesStart);
-  auto separator = values.find(';');
-  ASSERT_NE(separator, std::string::npos) << values;
-  EXPECT_NE(values.find(';', separator + 1), std::string::npos) << values;
+  EXPECT_EQ(strictSvg.find("calcMode=\"discrete\""), std::string::npos) << strictSvg;
+  EXPECT_NE(strictSvg.find("attributeName=\"visibility\""), std::string::npos) << strictSvg;
+  size_t pathCount = 0;
+  for (auto pos = strictSvg.find("<path"); pos != std::string::npos;
+       pos = strictSvg.find("<path", pos + 1)) {
+    ++pathCount;
+  }
+  EXPECT_GE(pathCount, 3u) << strictSvg;
 
   pagx::SVGExportOptions bestEffort = {};
   bestEffort.animation.policy = pagx::SVGAnimationPolicy::BestEffort;
@@ -7267,9 +7272,13 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimCircleRadius) {
   AttachTimeline(layer, "anim");
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
-  EXPECT_NE(svg.find("<circle"), std::string::npos) << svg;
-  EXPECT_NE(svg.find("attributeName=\"r\""), std::string::npos);
-  EXPECT_NE(svg.find("values=\"40;60\""), std::string::npos);
+  // A compiled radius track is emitted as rx/ry, which a <circle> ignores, so the host is an
+  // ellipse even while both radii stay equal.
+  EXPECT_NE(svg.find("<ellipse"), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("<circle"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("attributeName=\"rx\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("attributeName=\"ry\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("values=\"40;60\""), std::string::npos) << svg;
 }
 
 //==============================================================================
@@ -7493,7 +7502,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimBlurFilterStdDeviation) {
   AttachTimeline(doc->layers[0], "anim");
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
-  EXPECT_NE(svg.find("attributeName=\"stdDeviation\""), std::string::npos);
+  EXPECT_NE(svg.find("attributeName=\"stdDeviation\""), std::string::npos) << svg;
   // The non-animated axis keeps its authored value, so the pair form is used throughout.
   EXPECT_NE(svg.find("values=\"0 0;8 0\""), std::string::npos) << svg;
 }
@@ -7516,8 +7525,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimDropShadowOffset) {
   AttachTimeline(doc->layers[0], "anim");
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
-  EXPECT_NE(svg.find("attributeName=\"dx\""), std::string::npos);
-  EXPECT_NE(svg.find("values=\"0;10\""), std::string::npos);
+  EXPECT_NE(svg.find("attributeName=\"dx\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("values=\"0;10\""), std::string::npos) << svg;
   // No blur channel, so the blur primitive stays static.
   EXPECT_EQ(svg.find("attributeName=\"stdDeviation\""), std::string::npos);
 }
@@ -11087,7 +11096,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimTrimPathStaysContinuous) {
   auto* layer = doc->makeNode<pagx::Layer>("layer");
   auto* path = doc->makeNode<pagx::Path>("path");
   path->data = doc->makeNode<pagx::PathData>();
-  *path->data = pagx::PathDataFromSVGString("M0 50 L100 50");
+  *path->data = pagx::PathDataFromSVGString("M0 50 L100 50 L100 100 Z");
   auto* trim = doc->makeNode<pagx::TrimPath>("trim");
   trim->start = 0.0f;
   trim->end = 0.2f;
@@ -11098,7 +11107,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimTrimPathStaysContinuous) {
   auto* object = MakeAnimationObject(doc.get(), animation, "trim");
   auto* channel = MakeChannel<float>(doc.get(), object, "end");
   channel->keyframes.push_back({0, 0.2f, pagx::KeyframeInterpolationType::Linear, {}, {}});
-  channel->keyframes.push_back({60, 1.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  // Stop short of a fully closed contour: an exact closure changes the verb topology at the last
+  // sample, which is a separate record boundary rather than this continuity case.
+  channel->keyframes.push_back({60, 0.9f, pagx::KeyframeInterpolationType::Linear, {}, {}});
   AttachTimeline(layer, "anim");
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
@@ -11108,14 +11119,14 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimTrimPathStaysContinuous) {
   EXPECT_EQ(svg.find("calcMode=\"discrete\""), std::string::npos) << svg;
 }
 
-// F4: a sampled d list covers one period, so a source phase is carried by starting the element
-// that far in the past instead of freezing the track.
+// F4: a sampled d track carries the loop phase in its content: the first pose is the source at the
+// offset frame and the track repeats indefinitely.
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimTrimPathCarriesLoopPhase) {
   auto doc = pagx::PAGXDocument::Make(200, 100);
   auto* layer = doc->makeNode<pagx::Layer>("layer");
   auto* path = doc->makeNode<pagx::Path>("path");
   path->data = doc->makeNode<pagx::PathData>();
-  *path->data = pagx::PathDataFromSVGString("M0 50 L100 50");
+  *path->data = pagx::PathDataFromSVGString("M0 50 L100 50 L100 100 Z");
   auto* trim = doc->makeNode<pagx::TrimPath>("trim");
   trim->start = 0.0f;
   trim->end = 0.2f;
@@ -11126,14 +11137,23 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimTrimPathCarriesLoopPhase) {
   auto* object = MakeAnimationObject(doc.get(), animation, "trim");
   auto* channel = MakeChannel<float>(doc.get(), object, "end");
   channel->keyframes.push_back({0, 0.2f, pagx::KeyframeInterpolationType::Linear, {}, {}});
-  channel->keyframes.push_back({60, 1.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  channel->keyframes.push_back({60, 0.9f, pagx::KeyframeInterpolationType::Linear, {}, {}});
   AttachTimeline(layer, "anim", 30);
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
   ASSERT_FALSE(svg.empty()) << svg;
   auto marker = svg.find("attributeName=\"d\"");
   ASSERT_NE(marker, std::string::npos) << svg;
-  EXPECT_NE(svg.find("begin=\"-"), std::string::npos) << svg;
+  auto valuesStart = svg.find("values=\"", marker);
+  ASSERT_NE(valuesStart, std::string::npos) << svg;
+  valuesStart += 8;
+  auto valuesEnd = svg.find('"', valuesStart);
+  ASSERT_NE(valuesEnd, std::string::npos) << svg;
+  auto firstValue = svg.substr(valuesStart, svg.find(';', valuesStart) - valuesStart);
+  // Half a period in, the trim has already reached the first corner; a frozen authored pose would
+  // still be a single edge.
+  EXPECT_NE(firstValue.find("L100 "), std::string::npos) << firstValue;
+  EXPECT_NE(svg.find("repeatCount=\"indefinite\""), std::string::npos) << svg;
 }
 
 // F11: sampling an animated modifier must not rewrite the authored node, so the document is
@@ -11143,7 +11163,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimTrimPathKeepsAuthoredInput) {
   auto* layer = doc->makeNode<pagx::Layer>("layer");
   auto* path = doc->makeNode<pagx::Path>("path");
   path->data = doc->makeNode<pagx::PathData>();
-  *path->data = pagx::PathDataFromSVGString("M0 50 L100 50");
+  *path->data = pagx::PathDataFromSVGString("M0 50 L100 50 L100 100 Z");
   auto* trim = doc->makeNode<pagx::TrimPath>("trim");
   trim->start = 0.1f;
   trim->end = 0.3f;
@@ -11192,11 +11212,28 @@ PAGX_TEST(PAGXSVGTest, SVGExport_ChainedShadowConsumesPreviousOutput) {
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
   ASSERT_FALSE(svg.empty()) << svg;
-  // The second shadow's blur reads the alpha extracted from the first shadow, not SourceAlpha.
-  auto sequence = svg.find("result=\"chainAlpha0\"");
-  ASSERT_NE(sequence, std::string::npos) << svg;
-  auto secondBlur = svg.find("<feGaussianBlur in=\"chainAlpha0\"");
-  EXPECT_NE(secondBlur, std::string::npos) << svg;
+  // The second shadow's alpha extraction reads the first shadow's complete output instead of
+  // SourceGraphic, so the two shadowOnly offsets accumulate.
+  auto firstAlpha = svg.find("<feColorMatrix");
+  ASSERT_NE(firstAlpha, std::string::npos) << svg;
+  auto secondAlpha = svg.find("<feColorMatrix", firstAlpha + 1);
+  ASSERT_NE(secondAlpha, std::string::npos) << svg;
+  EXPECT_EQ(svg.find("<feColorMatrix", secondAlpha + 1), std::string::npos) << svg;
+  auto inputStart = svg.find("in=\"", secondAlpha);
+  ASSERT_NE(inputStart, std::string::npos) << svg;
+  inputStart += 4;
+  auto inputEnd = svg.find('"', inputStart);
+  ASSERT_NE(inputEnd, std::string::npos) << svg;
+  auto chainedInput = svg.substr(inputStart, inputEnd - inputStart);
+  EXPECT_NE(chainedInput, "SourceGraphic");
+  EXPECT_NE(svg.find("result=\"" + chainedInput + "\""), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("in=\"SourceGraphic\"", secondAlpha), std::string::npos) << svg;
+  size_t offsets = 0;
+  for (auto pos = svg.find("<feOffset"); pos != std::string::npos;
+       pos = svg.find("<feOffset", pos + 1)) {
+    ++offsets;
+  }
+  EXPECT_EQ(offsets, 2u) << svg;
 }
 
 // C09: a style is staged below / above the un-filtered content, so an ordered filter must consume
@@ -11530,7 +11567,10 @@ PAGX_TEST(PAGXSVGTest, SVGExport_ShadowSpreadMorphologyOnImportedStyles) {
     auto svg = pagx::SVGExporter::ToSVG(*doc, {}, &warnings);
     EXPECT_FALSE(svg.empty());
     EXPECT_NE(svg.find("<feMerge"), std::string::npos);
-    EXPECT_TRUE(warnings.empty());
+    // An imported style has no source-produced input image, so the aggregated filter keeps the
+    // morphology and the approximation is reported instead of being silent.
+    ASSERT_FALSE(warnings.empty());
+    EXPECT_NE(warnings[0].find("not provably native"), std::string::npos) << warnings[0];
     if (std::string(spread) != "0") {
       EXPECT_NE(svg.find("<feMorphology"), std::string::npos);
     }

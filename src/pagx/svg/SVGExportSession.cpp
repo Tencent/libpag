@@ -179,6 +179,19 @@ void RecordBindingEndpoint(const void* sourceTag, SVGExportInstance* instance) {
   }
 }
 
+// A filter/style is not part of any draw op, so its runtime object must be paired with the authored
+// node through the instance's actual effect-source map or its channel bindings never resolve.
+void RecordEffectEndpoint(const void* effect, SVGExportInstance* instance) {
+  if (effect == nullptr) {
+    return;
+  }
+  const auto& sources = instance->actors.effectSources;
+  auto found = sources.find(effect);
+  if (found != sources.end() && found->second != nullptr) {
+    instance->normalEndpoints[found->second] = effect;
+  }
+}
+
 void RecordDrawEndpoints(const tgfx::VectorDrawOp& op, SVGExportInstance* instance) {
   RecordBindingEndpoint(op.sourceTag, instance);
   RecordBindingEndpoint(op.painterTag, instance);
@@ -989,6 +1002,12 @@ bool SVGExportSession::captureLayers(SVGFrameSnapshot* frame) {
     layer.runtimeParent = runtime->parent();
     layer.filters = runtime->filters();
     layer.styles = runtime->layerStyles();
+    for (const auto& filter : layer.filters) {
+      RecordEffectEndpoint(filter.get(), instance);
+    }
+    for (const auto& style : layer.styles) {
+      RecordEffectEndpoint(style.get(), instance);
+    }
     layer.matrix = runtime->matrix();
     layer.matrix3D = runtime->matrix3D();
     layer.alpha = runtime->alpha();

@@ -2251,6 +2251,17 @@ bool BuildBasicRecord(const PreparedLeafSource& leaf, const PreparedActiveRange&
     record->geometryVerbs = geometry.verbs;
     return true;
   }
+  bool staticOutlineModifier = false;
+  for (const auto& dependency : leaf.op.dependencies) {
+    staticOutlineModifier = staticOutlineModifier ||
+                            dependency.kind == tgfx::VectorGeometryDependency::Kind::TrimPath ||
+                            dependency.kind == tgfx::VectorGeometryDependency::Kind::RoundCorner;
+  }
+  if (staticOutlineModifier && corner == nullptr && trim == nullptr) {
+    return FailPrepared(
+        shared, leaf.layerPath, source,
+        "an animated source outline under a static modifier needs per-frame geometry", warnings);
+  }
   if (trim != nullptr) {
     if (!trimSupported) {
       return FailPrepared(shared, leaf.layerPath, source,

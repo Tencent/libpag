@@ -410,6 +410,7 @@ bool SVGPreparedEmitter::prepareGeometry(const tgfx::Path& original, const tgfx:
     return report("budget-exceeded", "Prepared input geometry exceeds its finite quota.", true);
   }
   geometry->path = original;
+  alignmentStrokeScale = 1;
   if (paint.style == tgfx::PaintStyle::Stroke) {
     if (!std::isfinite(paint.stroke.width) || !std::isfinite(paint.stroke.miterLimit)) {
       return report("prepared-stroke-invalid", "Prepared stroke parameters must be finite.", true);
@@ -471,6 +472,9 @@ bool SVGPreparedEmitter::prepareGeometry(const tgfx::Path& original, const tgfx:
       }
     } else {
       geometry->svgStroke = true;
+    }
+    if (geometry->needsAlignmentClip) {
+      alignmentStrokeScale = 2;
     }
     if (!geometry->svgStroke) {
       geometry->path = geometry->coverage;
@@ -1077,6 +1081,30 @@ static bool SelectPreparedComponents(const SVGCompiledNumericTrack& source, size
   return true;
 }
 
+static void ScalePreparedNumericTrack(SVGCompiledNumericTrack* track, double factor) {
+  for (auto* values : {&track->initialValue, &track->finalValue}) {
+    for (auto& value : *values) {
+      value *= factor;
+    }
+  }
+  for (auto& segment : track->segments) {
+    for (auto& value : segment.startValue) {
+      value *= factor;
+    }
+    for (auto& value : segment.endValue) {
+      value *= factor;
+    }
+  }
+  for (auto& event : track->events) {
+    for (auto& value : event.value) {
+      value *= factor;
+    }
+    for (auto& value : event.leftValue) {
+      value *= factor;
+    }
+  }
+}
+
 static bool EmitPreparedNumeric(SVGAnimationWriter* writer, XMLBuilder& out,
                                 const SVGCompiledNumericTrack& track, const char* attribute,
                                 const std::string& target, SVGPreparedNumericSerializer serializer,
@@ -1125,13 +1153,17 @@ bool SVGPreparedEmitter::emitCompiledTracks(XMLBuilder& out, const std::string& 
       return false;
     }
   }
+  SVGCompiledNumericTrack strokeWidth = record.strokeWidth;
+  if (alignmentStrokeScale != 1) {
+    ScalePreparedNumericTrack(&strokeWidth, alignmentStrokeScale);
+  }
   if (!EmitPreparedNumeric(shapeAnimations, out, record.strokeDashOffset, "stroke-dashoffset",
                            targetId, SerializeSVGPreparedNumbers, ParseSVGPreparedNumbers, nullptr,
                            nullptr, true) ||
       !EmitPreparedNumeric(shapeAnimations, out, record.opacity, "opacity", targetId,
                            SerializeSVGPreparedNumbers, ParseSVGPreparedNumbers, nullptr, nullptr,
                            true) ||
-      !EmitPreparedNumeric(shapeAnimations, out, record.strokeWidth, "stroke-width", targetId,
+      !EmitPreparedNumeric(shapeAnimations, out, strokeWidth, "stroke-width", targetId,
                            SerializeSVGPreparedNumbers, ParseSVGPreparedNumbers, nullptr, nullptr,
                            true)) {
     return false;
@@ -1391,7 +1423,7 @@ void SVGPreparedEmitter::paintAttributes(XMLBuilder& out, const tgfx::LayerPaint
     auto width = compiledRecord != nullptr && !compiledRecord->strokeWidth.initialValue.empty()
                      ? static_cast<float>(compiledRecord->strokeWidth.initialValue.front())
                      : paint.stroke.width;
-    out.addRequiredAttribute("stroke-width", width);
+    out.addRequiredAttribute("stroke-width", static_cast<float>(width * alignmentStrokeScale));
     const auto* cap = paint.stroke.cap == tgfx::LineCap::Round    ? "round"
                       : paint.stroke.cap == tgfx::LineCap::Square ? "square"
                                                                   : "butt";
@@ -1492,13 +1524,11 @@ bool SVGPreparedEmitter::emitAlignmentShape(XMLBuilder& out, const Geometry& geo
       if (fill != nullptr) {
         out.addRequiredAttribute("fill", fill);
       }
-      const auto* stroke =
-          currentPainter != nullptr && currentPainter->nodeType() == NodeType::Stroke
-              ? static_cast<const Stroke*>(currentPainter)
-              : nullptr;
       if (shapeAnimations != nullptr && shapeAnimations->HasShapeGeometryAnimates(source)) {
         out.closeElementStart();
-        if (!shapeAnimations->WriteShapeGeometryAnimates(out, source, stroke)) {
+        // The clip/mask keeps the authored outline: the doubled stroke already carries the
+        // alignment, so insetting this outline again would shrink the visible band by half.
+        if (!shapeAnimations->WriteShapeGeometryAnimates(out, source, nullptr)) {
           return false;
         }
         out.closeElement();
@@ -1728,6 +1758,24 @@ bool SVGPreparedEmitter::KeepsDashPattern() const {
   return !stroke->dashAdaptive;
 }
 
+static bool CompiledAttributeVaries(const SVGPreparedCompiledRecord& record, const char* name) {
+  for (const auto& attribute : record.attributes) {
+    if (attribute.attributeName != name) {
+      continue;
+    }
+    const auto& track = attribute.track;
+    if (track.initialValue != track.finalValue || !track.events.empty()) {
+      return true;
+    }
+    for (const auto& segment : track.segments) {
+      if (segment.startValue != segment.endValue) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 bool SVGPreparedEmitter::emitPrimitive(XMLBuilder& out, const tgfx::VectorDrawOp& op,
                                        size_t paintIndex, size_t glyphIndex,
                                        const Geometry& geometry, const PaintValue& value,
@@ -1780,7 +1828,13 @@ bool SVGPreparedEmitter::emitPrimitive(XMLBuilder& out, const tgfx::VectorDrawOp
   if (geometry.needsAlignmentClip && !emitAlignmentClip(geometry, &clipId, &clipIsMask)) {
     return false;
   }
-  bool circle = type == NodeType::Ellipse && std::fabs(rect.width() - rect.height()) < 1e-6f;
+  // Compiled ellipse channels are emitted as rx/ry, which an ellipse host accepts and a circle
+  // silently ignores; keep the circle form only while both radii stay constant.
+  bool varyingRadii =
+      compiledRecord != nullptr && (CompiledAttributeVaries(*compiledRecord, "rx") ||
+                                    CompiledAttributeVaries(*compiledRecord, "ry"));
+  bool circle =
+      type == NodeType::Ellipse && !varyingRadii && std::fabs(rect.width() - rect.height()) < 1e-6f;
   const char* tag = circle ? "circle" : (type == NodeType::Ellipse ? "ellipse" : "rect");
   if (!open(out, tag)) {
     return false;
@@ -1809,9 +1863,6 @@ bool SVGPreparedEmitter::emitPrimitive(XMLBuilder& out, const tgfx::VectorDrawOp
     out.addRequiredAttribute(clipIsMask ? "mask" : "clip-path", "url(#" + clipId + ")");
   }
   auto emittedPaint = op.paints[paintIndex];
-  if (geometry.needsAlignmentClip) {
-    emittedPaint.stroke.width *= 2;
-  }
   paintAttributes(out, emittedPaint, value, geometry.svgStroke, alpha);
   const bool stroked = emittedPaint.style == tgfx::PaintStyle::Stroke;
   bool hasShapeAnimation = compiledRecord == nullptr && shapeAnimations != nullptr &&
@@ -1912,7 +1963,6 @@ bool SVGPreparedEmitter::emitPath(XMLBuilder& out, const tgfx::VectorDrawOp& op,
                                             : "nonzero");
   auto emittedPaint = op.paints[paintIndex];
   if (geometry.needsAlignmentClip) {
-    emittedPaint.stroke.width *= 2;
     out.addRequiredAttribute(clipIsMask ? "mask" : "clip-path", "url(#" + clipId + ")");
   }
   paintAttributes(out, emittedPaint, value, geometry.svgStroke, alpha);
