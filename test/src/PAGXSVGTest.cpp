@@ -8533,7 +8533,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_BackdropStylesAreReported) {
 // ST8: a TextBox run whose GlyphRun data yields no outline (here: no Font) is dropped, and the
 // loss has to be reported. The warning has to survive the no-line-info fallback, which returns
 // before the <tspan> path.
-PAGX_TEST(PAGXSVGTest, SVGExport_TextBoxGlyphRunWithoutOutlinesWarns) {
+PAGX_TEST(PAGXSVGTest, SVGExport_TextBoxGlyphRunWithoutOutlinesRejected) {
   auto doc = pagx::PAGXDocument::Make(200, 200);
   auto* layer = doc->makeNode<pagx::Layer>("layer");
   auto* box = doc->makeNode<pagx::TextBox>("box");
@@ -8549,14 +8549,16 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextBoxGlyphRunWithoutOutlinesWarns) {
   layer->contents = {box};
   doc->layers.push_back(layer);
 
+  // A run with no font and no outline cannot produce a complete layout; the failure must reach
+  // the caller instead of silently re-shaping a different string.
   std::vector<std::string> warnings;
   auto svg = pagx::SVGExporter::ToSVG(*doc, NativeTextOptions(), &warnings);
-  EXPECT_FALSE(svg.empty());
-  bool warned = false;
+  EXPECT_TRUE(svg.empty()) << svg;
+  bool reported = false;
   for (const auto& warning : warnings) {
-    warned = warned || warning.find("no usable glyph outline") != std::string::npos;
+    reported = reported || warning.find("text input failed") != std::string::npos;
   }
-  EXPECT_TRUE(warned) << (warnings.empty() ? "no warnings" : warnings[0]);
+  EXPECT_TRUE(reported) << (warnings.empty() ? "no warnings" : warnings[0]);
 }
 
 // ST8: a TextBox run with usable glyph outlines is emitted as a <g> of <path>s instead of being
