@@ -5092,6 +5092,23 @@ CLI_TEST(PAGXHtmlTest, AnimationMatrixPivotDoesNotSwallowATranslation) {
   EXPECT_EQ(html.find("translate(-100px, -100px)"), std::string::npos) << html;
 }
 
+// An anchor channel is the pivot of a matrix pose, not a second pose: keeping it beside the matrix
+// has to conjugate the matrix by the animated anchor instead of replacing the whole transform.
+CLI_TEST(PAGXHtmlTest, AnimationMatrixChannelKeepsItsAnimatedAnchor) {
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadAndConvert(ProjectPath::Absolute("resources/pagx_to_html/animations/layer/"
+                                                   "18_matrix_with_anchor_channel.pagx"),
+                             options);
+  ASSERT_FALSE(html.empty());
+  auto last = KeyframeStopOf(html, "id=\"anchorPivot\"", "100%");
+  ASSERT_FALSE(last.empty()) << html;
+  // Quarter turn about the box centre, which is where the anchor channel moved the pivot to.
+  EXPECT_NE(last.find("rotate(90deg)"), std::string::npos) << last;
+  EXPECT_NE(last.find("translate(45px, 30px)"), std::string::npos) << last;
+  EXPECT_NE(last.find("translate(-45px, -30px)"), std::string::npos) << last;
+}
+
 // The layer anchor is a conjugation of the interpolated matrix, so it has to stay outside the
 // body: baking it into the endpoint translations drags a rotation's centre along a chord.
 CLI_TEST(PAGXHtmlTest, AnimationMatrixAnchorStaysOutsideTheInterpolation) {

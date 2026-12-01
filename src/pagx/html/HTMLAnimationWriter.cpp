@@ -2722,7 +2722,20 @@ void EmitTransformCssAtFrame(const DomTargetBundle& bundle, const BundleChannelS
       chSet.posXCh != nullptr || chSet.posYCh != nullptr || chSet.anchorXCh != nullptr ||
       chSet.anchorYCh != nullptr || chSet.skewCh != nullptr || chSet.skewAxisCh != nullptr ||
       chSet.layerSkewXCh != nullptr || chSet.layerSkewYCh != nullptr;
-  if (!hasPoseChannel &&
+  // An anchor channel is the pivot of the pose rather than a pose of its own: beside a matrix channel
+  // it modulates that matrix's conjugation, so it must not divert the frame onto the component path.
+  // Doing so dropped the matrix entirely, and the layer only kept the anchor's own translate pair.
+  // Without a matrix the anchor stays a component like any other, so a translation channel beside it
+  // keeps composing the full pose.
+  bool hasPoseOutsideMatrix = hasPoseChannel;
+  if (chSet.matrixCh != nullptr) {
+    hasPoseOutsideMatrix = chSet.rotCh != nullptr || chSet.scaleXCh != nullptr ||
+                           chSet.scaleYCh != nullptr || chSet.posXCh != nullptr ||
+                           chSet.posYCh != nullptr || chSet.skewCh != nullptr ||
+                           chSet.skewAxisCh != nullptr || chSet.layerSkewXCh != nullptr ||
+                           chSet.layerSkewYCh != nullptr;
+  }
+  if (!hasPoseOutsideMatrix &&
       (chSet.matrixCh != nullptr || chSet.xCh != nullptr || chSet.yCh != nullptr)) {
     // The runtime composes the layer transform as Translate(x, y) * matrix (see
     // LayerRuntimeTarget::recompose). A keyframe `transform` replaces the element's inline transform
@@ -2761,8 +2774,8 @@ void EmitTransformCssAtFrame(const DomTargetBundle& bundle, const BundleChannelS
       // endpoint translations would drag a rotation's centre along a chord.
       Point anchor = {};
       if (hostLayer != nullptr) {
-        anchor.x = hostLayer->anchor.x;
-        anchor.y = hostLayer->anchor.y;
+        anchor.x = EvalFloatChannel(chSet.anchorXCh, t, hostLayer->anchor.x);
+        anchor.y = EvalFloatChannel(chSet.anchorYCh, t, hostLayer->anchor.y);
       }
       // A fixed-point segment carries its pivot the same way, as a conjugation around the body.
       Point pivot = {};
