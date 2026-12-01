@@ -12,8 +12,8 @@
         "dir": "third_party/vendor_tools"
       },
       {
-        "url": "git@github.com:Tencent/tgfx.git",
-        "commit": "1426a19afefee079fe065e445adc421ddea50d26",
+        "url": "${DESIGN_THIRD_PARTY}/tgfx.git",
+        "commit": "15bd55beb0af4d4f0797bb95f2199cd9ab729a64",
         "dir": "third_party/tgfx"
       },
       {
