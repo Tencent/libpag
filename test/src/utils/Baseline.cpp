@@ -444,8 +444,15 @@ bool Baseline::compareMd5(const std::string& key, const std::string& md5) {
   auto baselineVersion = getJSONValue(baselineVersions, key);
   auto cacheVersion = getJSONValue(cacheVersions, key);
   auto expectedMD5 = getJSONValue(cacheMD5, key);
-  auto missing = baselineVersion.empty() || cacheVersion.empty() || expectedMD5.empty() ||
+  auto missing = baselineVersion.empty() || cacheVersions.empty() || cacheMD5.empty() ||
                  cacheToolchainMismatch;
+#if defined(__EMSCRIPTEN__)
+  missing = missing || cacheVersion.empty() || expectedMD5.empty();
+#else
+  // Only keys absent from both files in a nonempty cache are new. A one-sided entry is incomplete,
+  // not an accepted version change, even when its version differs from the repository ledger.
+  missing = missing || (cacheVersion.empty() != expectedMD5.empty());
+#endif
   bool matches = false;
   if (missing) {
     ++missingBaseline;
