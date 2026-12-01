@@ -251,6 +251,11 @@ jobs:
         shell: bash
 
       - name: Update D3D12 WARP Baseline
+        # The scripts select clang-cl explicitly; vendor projects must inherit MSVC x64 instead
+        # of GNU-style clang, whose architecture is misidentified by vendor.cmake as x86.
+        env:
+          CC: cl.exe
+          CXX: cl.exe
         run: |
           if not exist third_party\tgfx\out\cache mkdir third_party\tgfx\out\cache
           call .\update_baseline.bat USE_D3D12_WARP --clang-cl --skip-images
@@ -258,6 +263,9 @@ jobs:
         shell: cmd
 
       - name: Run D3D12 WARP Autotest
+        env:
+          CC: cl.exe
+          CXX: cl.exe
         run: |
           call .\autotest.bat USE_D3D12_WARP --clang-cl
           if errorlevel 1 exit /b 1
