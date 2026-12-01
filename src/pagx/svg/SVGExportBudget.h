@@ -107,6 +107,12 @@ class SVGExportBudget : public AllocationBudget {
     counts[index] = amount > counts[index] ? 0 : counts[index] - amount;
   }
 
+  /** Returns the amount already charged to one quota. */
+  size_t used(SVGBudgetKind kind) const {
+    auto index = static_cast<size_t>(kind);
+    return index < counts.size() ? counts[index] : 0;
+  }
+
   /** Returns the unconsumed quota, or zero after a failure. */
   size_t remaining(SVGBudgetKind kind) const {
     auto index = static_cast<size_t>(kind);

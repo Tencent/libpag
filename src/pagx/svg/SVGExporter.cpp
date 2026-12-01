@@ -85,6 +85,7 @@
 #include "pagx/svg/SVGFeatureProbe.h"
 #include "pagx/svg/SVGPathParser.h"
 #include "pagx/svg/SVGPreparedEmitter.h"
+#include "pagx/svg/SVGPreparedTrackCompiler.h"
 #include "pagx/svg/SVGTrackCompiler.h"
 #include "pagx/types/Rect.h"
 #include "pagx/utils/Base64.h"
@@ -6698,6 +6699,67 @@ static void CollectModifierTextScopes(
 
 // Native text keeps the readable string and the run's enclosing transforms; prepared draws bake
 
+// The compiled record has no dash-offset track yet, so an animated offset keeps its layer on the
+// established path.
+static bool HasAnimatedDashOffset(const SVGAnimationWriter& writer, const std::string& instancePath,
+                                  const std::vector<Element*>& elements) {
+  for (const auto* element : elements) {
+    if (element == nullptr) {
+      continue;
+    }
+    if (element->nodeType() == NodeType::Stroke) {
+      if (writer.plan() != nullptr &&
+          writer.plan()->Find(instancePath, element, "dashOffset") != nullptr) {
+        return true;
+      }
+    } else if (element->nodeType() == NodeType::Group &&
+               HasAnimatedDashOffset(writer, instancePath,
+                                     static_cast<const Group*>(element)->elements)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// The compiled prepared pipeline currently covers primitive/path shapes without text or
+// structural modifiers; every other layer keeps the established emission path.
+static bool CanUseCompiledTracks(const std::vector<Element*>& elements) {
+  for (const auto* element : elements) {
+    if (element == nullptr) {
+      return false;
+    }
+    switch (element->nodeType()) {
+      case NodeType::Rectangle:
+      case NodeType::Path:
+      case NodeType::Fill:
+        break;
+      case NodeType::Stroke: {
+        const auto* stroke = static_cast<const Stroke*>(element);
+        // Dash offset tracks and aligned inside/outside stroke splitting are not produced by the
+        // compiled record yet; those layers keep the established emission path.
+        if (stroke->align != StrokeAlign::Center || !stroke->dashes.empty() ||
+            stroke->dashAdaptive) {
+          return false;
+        }
+        break;
+      }
+      case NodeType::Ellipse:
+      case NodeType::Polystar:
+        // Ellipse/Polystar primitive tracks still diverge from the compiled emitter; keep them on
+        // the established path until each is aligned.
+        return false;
+      case NodeType::Group:
+        if (!CanUseCompiledTracks(static_cast<const Group*>(element)->elements)) {
+          return false;
+        }
+        break;
+      default:
+        return false;
+    }
+  }
+  return true;
+}
+
 bool SVGWriter::canEmitPreparedContents(const Layer* layer) const {
   if (layer == nullptr || layer->composition != nullptr || _doc == nullptr) {
     return false;
@@ -9590,6 +9652,39 @@ SVGWriter::PreparedWriteResult SVGWriter::writePreparedSnapshot(
   }
   emitter.setPrimitiveExclusions(&_primitiveExclusions);
   bool emitted = false;
+  if (HasContentAnimation(_animWriter, layer) && CanUseCompiledTracks(layer->contents) &&
+      !HasAnimatedDashOffset(_animWriter, snapshot->instancePath, layer->contents) &&
+      snapshot->instancePath == "root" && _context->session != nullptr) {
+    auto probe = std::make_shared<SVGExportBudget>(_exportOptions.budget);
+    std::vector<std::string> trialWarnings = {};
+    SVGPreparedTrackPlan plan = {};
+    if (!CompileSVGPreparedTracks(_context->session.get(), snapshot->layerPath, _exportOptions,
+                                  probe, &plan, &trialWarnings)) {
+      return PreparedWriteResult::Unavailable;
+    }
+    if (_context->budget != nullptr) {
+      for (size_t index = 0; index < static_cast<size_t>(SVGBudgetKind::Count); index++) {
+        auto kind = static_cast<SVGBudgetKind>(index);
+        if (probe->used(kind) > 0 &&
+            !_context->budget->consume(kind, probe->used(kind), snapshot->layerPath, layer)) {
+          return PreparedWriteResult::Failed;
+        }
+      }
+    }
+    for (const auto& record : plan.records) {
+      auto result = emitter.emitCompiledDraw(out, record, alpha, placement);
+      if (result == SVGPreparedEmitResult::Failed) {
+        return PreparedWriteResult::Failed;
+      }
+      if (result == SVGPreparedEmitResult::Output) {
+        emitted = true;
+      }
+    }
+    if (emitter.failed()) {
+      return PreparedWriteResult::Failed;
+    }
+    return emitted ? PreparedWriteResult::Output : PreparedWriteResult::ValidEmpty;
+  }
   for (const auto& op : snapshot->draws) {
     // An own-geometry draw legitimately carries neither paints nor snapshots. Every painted draw
     // must reach EmitDraw so a missing snapshot fails the 1:1 contract instead of being silently

@@ -31,11 +31,6 @@
 #include "pagx/PAGXImporter.h"
 #include "pagx/PAGXNodeChannel.h"
 #include "pagx/PAGXOptimizer.h"
-#include "pagx/svg/SVGAnimationWriter.h"
-#include "pagx/xml/XMLBuilder.h"
-#include "pagx/svg/SVGExportSession.h"
-#include "pagx/svg/SVGPreparedEmitter.h"
-#include "pagx/svg/SVGPreparedTrackCompiler.h"
 #include "pagx/SVGExporter.h"
 #include "pagx/SVGImporter.h"
 #include "pagx/TextLayout.h"
@@ -83,10 +78,15 @@
 #include "pagx/nodes/TextPath.h"
 #include "pagx/nodes/TrimPath.h"
 #include "pagx/svg/SVGAnimationPlan.h"
+#include "pagx/svg/SVGAnimationWriter.h"
 #include "pagx/svg/SVGCoverageLedger.h"
+#include "pagx/svg/SVGExportSession.h"
 #include "pagx/svg/SVGPathParser.h"
+#include "pagx/svg/SVGPreparedEmitter.h"
+#include "pagx/svg/SVGPreparedTrackCompiler.h"
 #include "pagx/svg/SVGTransformParser.h"
 #include "pagx/utils/StringParser.h"
+#include "pagx/xml/XMLBuilder.h"
 #include "renderer/FontEmbedder.h"
 #include "renderer/LayerBuilder.h"
 #include "tgfx/core/Data.h"
@@ -7023,8 +7023,14 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimFillColor) {
   AttachTimeline(doc->layers[0], "anim");
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
-  EXPECT_NE(svg.find("attributeName=\"fill\""), std::string::npos);
-  EXPECT_NE(svg.find("values=\"#FF0000;#0000FF\""), std::string::npos);
+  // The compiled paint track certifies the whole interval and keeps exact component values
+  // instead of collapsing the color to two hex endpoints.
+  auto fill = svg.find("attributeName=\"fill\"");
+  ASSERT_NE(fill, std::string::npos) << svg;
+  auto values = svg.find("values=\"rgb(100%,0%,0%)", fill);
+  ASSERT_NE(values, std::string::npos) << svg;
+  EXPECT_NE(svg.find(";rgb(0%,0%,100%)\"", values), std::string::npos) << svg;
+  EXPECT_NE(svg.find("calcMode=\"linear\"", values), std::string::npos) << svg;
 }
 
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimStrokeWidthAndDashOffset) {
@@ -7261,7 +7267,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimCircleRadius) {
   AttachTimeline(layer, "anim");
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
-  EXPECT_NE(svg.find("<circle"), std::string::npos);
+  EXPECT_NE(svg.find("<circle"), std::string::npos) << svg;
   EXPECT_NE(svg.find("attributeName=\"r\""), std::string::npos);
   EXPECT_NE(svg.find("values=\"40;60\""), std::string::npos);
 }
@@ -7533,7 +7539,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimBlendFilterColor) {
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
   EXPECT_NE(svg.find("attributeName=\"flood-color\""), std::string::npos);
-  EXPECT_NE(svg.find("values=\"#FF0000;#0000FF\""), std::string::npos);
+  EXPECT_NE(svg.find("values=\"#FF0000;#0000FF\""), std::string::npos) << svg;
 }
 
 //==============================================================================
