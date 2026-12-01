@@ -20,10 +20,11 @@
 #include <array>
 #include <cctype>
 #include <memory>
+#include "pagx/utils/StringUtils.h"
 
 namespace pagx {
 
-std::shared_ptr<Data> Base64Decode(const std::string& encodedString) {
+std::shared_ptr<Data> Base64Decode(std::string_view encodedString) {
   static const std::array<unsigned char, 128> decodingTable = {
       64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
       64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 62,
@@ -86,7 +87,7 @@ std::shared_ptr<Data> Base64Decode(const std::string& encodedString) {
   return Data::MakeAdopt(output.release(), outputLength);
 }
 
-bool IsDataUri(const std::string& uri) {
+bool IsDataUri(std::string_view uri) {
   static constexpr const char* DATA_SCHEME = "data:";
   static constexpr size_t DATA_SCHEME_LENGTH = 5;
   if (uri.size() < DATA_SCHEME_LENGTH) {
@@ -100,26 +101,35 @@ bool IsDataUri(const std::string& uri) {
   return true;
 }
 
-// Returns the offset of the base64 payload inside a `data:` URI, or std::string::npos when the
-// URI is not a base64-encoded one.
-static size_t Base64PayloadOffset(const std::string& dataURI) {
+// Returns the offset of the base64 payload inside a `data:` URI, or std::string_view::npos when
+// the URI is not a base64-encoded one. The scheme is compared case-insensitively because RFC 3986
+// makes URI schemes case-insensitive, and a hand-authored `DATA:` reaches the same callers.
+// Only a complete ASCII-case-insensitive `base64` parameter before the first comma is a marker.
+static size_t Base64PayloadOffset(std::string_view dataURI) {
   if (!IsDataUri(dataURI)) {
-    return std::string::npos;
+    return std::string_view::npos;
   }
   auto commaPos = dataURI.find(',');
-  if (commaPos == std::string::npos) {
-    return std::string::npos;
+  if (commaPos == std::string_view::npos) {
+    return std::string_view::npos;
   }
-  auto base64Pos = dataURI.find(";base64");
-  if (base64Pos == std::string::npos || base64Pos > commaPos) {
-    return std::string::npos;
+  auto metadata = ToLowerAscii(std::string(dataURI.substr(5, commaPos - 5)));
+  auto parameterPos = metadata.find(';');
+  while (parameterPos != std::string::npos) {
+    auto parameterEnd = metadata.find(';', parameterPos + 1);
+    auto parameterLength =
+        parameterEnd == std::string::npos ? std::string::npos : parameterEnd - parameterPos - 1;
+    if (metadata.substr(parameterPos + 1, parameterLength) == "base64") {
+      return commaPos + 1;
+    }
+    parameterPos = parameterEnd;
   }
-  return commaPos + 1;
+  return std::string_view::npos;
 }
 
-std::shared_ptr<Data> DecodeBase64DataURI(const std::string& dataURI) {
+std::shared_ptr<Data> DecodeBase64DataURI(std::string_view dataURI) {
   auto payloadOffset = Base64PayloadOffset(dataURI);
-  if (payloadOffset == std::string::npos) {
+  if (payloadOffset == std::string_view::npos) {
     return nullptr;
   }
   return Base64Decode(dataURI.substr(payloadOffset));
@@ -132,7 +142,7 @@ std::shared_ptr<Data> DecodeBase64DataURIPrefix(const std::string& dataURI, size
     return nullptr;
   }
   auto payloadOffset = Base64PayloadOffset(dataURI);
-  if (payloadOffset == std::string::npos) {
+  if (payloadOffset == std::string_view::npos) {
     return nullptr;
   }
   auto payloadLength = dataURI.size() - payloadOffset;

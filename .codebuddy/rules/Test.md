@@ -13,6 +13,8 @@ cmake -G Ninja -DPAG_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Debug -B cmake-build-debu
 cmake --build cmake-build-debug --target PAGFullTest_OpenGL
 ```
 
+上述命令用于手工 Debug 开发验证。Windows 的 `autotest.bat`、`update_baseline.bat` 固定使用 Release；macOS/Linux 的 `.sh` 流程使用 Debug。Windows 手工构建的 Debug 二进制不能直接使用 `.bat` 生成的 Release 缓存，否则截图比较会失败；例如 `MSVC <版本> Release` 不能认证 `MSVC <同版本> Debug`。这不影响非截图用例或 Debug 编译验证。原生像素比较要求缓存的 `toolchain.txt` 与当前二进制的编译器类型、版本和构建类型一致，不绑定编译器安装路径；缺失、空标记或不完整 MD5/版本台账不能作为有效缓存。`PAG_SKIP_BASELINE_CHECK` 只控制 CMake 配置阶段提示，不会关闭运行期截图检查。需要接受或生成截图基线时仍只能由用户主动执行 `/accept-baseline`。
+
 ## 测试框架
 
 - 测试用例位于 `test/src/`，基于 Google Test 框架
@@ -50,6 +52,15 @@ cmake --build cmake-build-debug --target PAGFullTest_OpenGL
 正常运行到这些截图比较时，缺少基线 key 会使 `Baseline::Compare()` 返回失败，`PAGFullTest_Metal` 因此返回非零；这 7 例不是完整 Metal 测试中所有潜在失败的清单。现有 Metal CI 只做编译，不运行截图测试，CI 通过不代表这些基线已建立。
 
 当前保留测试及比较逻辑，不自动跳过缺失基线。后续独立 PR 将通过 `/accept-baseline` 流程审核并接受这 7 个截图基线，再运行 `PAGFullTest_Metal` 核验并移除本过渡说明。
+
+## D3D12 后端
+
+- 配置：Windows 上使用 `-DPAG_USE_D3D12=ON`；`-DPAG_D3D12_USE_WARP=ON` 固定 WARP，硬件优先时不加该选项。
+- 目标：`PAGFullTest_D3D12`、`PAGUnitTest_D3D12`、`UpdateBaseline_D3D12`。MSVC 可直接构建，但私有访问套件会被编译掉；完整覆盖使用 clang-cl。
+- 缓存：硬件优先为 `test/baseline/.cache/d3d12/`，固定 WARP 为 `test/baseline/.cache/d3d12-warp/`，由 `PAG_BACKEND_NAME` 决定。
+- 本机没有对应 `md5.json` 时，截图比较会按"版本变更"跳过，测试全绿不代表像素已校验。D3D12 的接受结果只能由用户执行 `/accept-baseline USE_D3D12` 或 `USE_D3D12_WARP` 生成。
+- `PAGBlendD3D12Test`、`D3D12Test` 的新 key 在未接受前应保持失败并在 `test/out` 输出截图，不要跳过。
+- `PAG_USE_C=ON` 时测试目标会编译并链接 `test/c/CApiCheck.c`，用于校验公共 C 头对真实 C 消费者的兼容性。
 
 ## HTML 测试集（浏览器保真度评测）
 
