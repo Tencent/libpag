@@ -21,9 +21,13 @@
 #include <emscripten/html5.h>
 #include <algorithm>
 #include <cstdint>
+#include "base/utils/Log.h"
+#include "image-correction/ImageColorCorrectionParser.h"
+#include "image-correction/ImageCorrectionInjector.h"
 #include "pagx/PAGXImporter.h"
 #include "pagx/tgfx.h"
 #include "pagx/types/Data.h"
+#include "renderer/ToTGFX.h"
 #include "tgfx/core/Data.h"
 #include "tgfx/core/Surface.h"
 #include "tgfx/core/Typeface.h"
@@ -136,7 +140,32 @@ bool PAGXView::loadFileData(const std::string& filePath, const val& fileData) {
   if (!data) {
     return false;
   }
-  return document->loadFileData(filePath, std::move(data));
+  // The core entry keeps its semantics: the original bytes land in the matching Image nodes, and
+  // the correction below overwrites the runtime image of those that carry parameters.
+  auto loaded = document->loadFileData(filePath, data);
+  auto refs = document->getImageNodesByFilePath(filePath);
+  if (refs.empty()) {
+    return loaded;
+  }
+  // At most one decode for the whole path: every node shares this source, and nothing is decoded
+  // when no node asks for a corrected image.
+  auto decoded = std::shared_ptr<tgfx::Image>();
+  if (HasActiveColorCorrection(refs)) {
+    decoded = tgfx::Image::MakeFromEncoded(ToTGFXData(data));
+  }
+  InjectSource source = {};
+  // An empty runtime image falls back to the bytes written by the core, so the original is not kept
+  // twice.
+  source.original = nullptr;
+  source.decoded = decoded;
+  auto result = InjectCorrectedImages(refs, source);
+  if (result.outcome() == InjectOutcome::NotApplied) {
+    LOGE("[PAGX] loadFileData: color correction batch rejected path=%s", filePath.c_str());
+  } else if (result.outcome() == InjectOutcome::AppliedWithFallback) {
+    LOGI("[PAGX] loadFileData: %zu color corrected node(s) fell back to the source path=%s",
+         result.degraded.size(), filePath.c_str());
+  }
+  return loaded;
 }
 
 void PAGXView::buildLayers() {

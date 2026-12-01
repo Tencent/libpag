@@ -203,6 +203,18 @@ export interface ImageMetadataEntry {
     origWidth: number;
     /** Original image height in source pixels (0 when the exporter omitted it). */
     origHeight: number;
+    /** Number of Image nodes referencing this filePath, including variants without parameters. */
+    variantCount: number;
+    /**
+     * Number of distinct color correction parameter sets among those nodes. Each one adds a
+     * corrected texture on top of the attached source texture.
+     */
+    activeVariantCount: number;
+    /**
+     * Estimated GPU bytes of the corrected textures at full quality, including the mipmap chain.
+     * Excludes the source texture itself and says nothing about the thumbnail tier.
+     */
+    estimatedExtraBytes: number;
     /** Every ImagePattern that references this filePath, one entry per usage. */
     usages: ImageUsage[];
 }

@@ -28,6 +28,8 @@
 #include <cstdlib>
 #include <limits>
 #include "base/utils/Log.h"
+#include "image-correction/ImageColorCorrectionParser.h"
+#include "image-correction/ImageCorrectionInjector.h"
 #include "pagx/PAGImage.h"
 #include "pagx/PAGLayer.h"
 #include "pagx/PAGXImporter.h"
@@ -41,8 +43,9 @@
 #include "pagx/nodes/Stroke.h"
 #include "pagx/tgfx.h"
 #include "pagx/types/Data.h"
-#include "tgfx/core/Data.h"
+#include "renderer/ToTGFX.h"
 #include "tgfx/core/Canvas.h"
+#include "tgfx/core/Data.h"
 #include "tgfx/core/Image.h"
 #include "tgfx/core/ImageCodec.h"
 #include "tgfx/core/Rect.h"
@@ -223,6 +226,24 @@ static std::shared_ptr<Data> GetPagxDataFromEmscripten(const val& emscriptenData
   return Data::MakeAdopt(buffer, length);
 }
 
+// Reports the terminal state of one injection. The three states carry different meanings for the
+// nodes, so they must not be collapsed into a single "failed" log.
+static void LogInjectOutcome(const char* stage, const std::string& filePath,
+                             const InjectResult& result) {
+  switch (result.outcome()) {
+    case InjectOutcome::Applied:
+      return;
+    case InjectOutcome::AppliedWithFallback:
+      LOGI("[PAGX] %s: %zu color corrected node(s) fell back to the source path=%s", stage,
+           result.degraded.size(), filePath.c_str());
+      return;
+    case InjectOutcome::NotApplied:
+      LOGE("[PAGX] %s: color correction batch rejected, nodes keep their previous image path=%s",
+           stage, filePath.c_str());
+      return;
+  }
+}
+
 PAGXView::PAGXView(std::shared_ptr<tgfx::Device> device, int width, int height)
     : device(device), canvasWidth(width), canvasHeight(height) {
   // Display-list configuration (render mode, tile budgets, subtree cache) now lives on the
@@ -373,7 +394,27 @@ bool PAGXView::loadFileData(const val& filePathVal, const val& fileData) {
   if (!data) {
     return false;
   }
-  return document->loadFileData(filePath, std::move(data));
+  // The core entry keeps its own semantics: it parses external compositions, embeds the original
+  // bytes into matching Image nodes and leaves an existing runtime image untouched.
+  auto loaded = document->loadFileData(filePath, data);
+  auto refs = document->getImageNodesByFilePath(filePath);
+  if (refs.empty()) {
+    return loaded;
+  }
+  // Decoding is the only one the correction chain performs, so it is skipped entirely when no node
+  // of this path asks for a corrected image.
+  auto decoded = std::shared_ptr<tgfx::Image>();
+  if (HasActiveColorCorrection(refs)) {
+    decoded = tgfx::Image::MakeFromEncoded(ToTGFXData(data));
+  }
+  InjectSource source = {};
+  // Falling back to an empty runtime image keeps a single copy of the original bytes: the node
+  // renders from Image::data written above.
+  source.original = nullptr;
+  source.decoded = decoded;
+  auto result = InjectCorrectedImages(refs, source);
+  LogInjectOutcome("loadFileData", filePath, result);
+  return loaded;
 }
 
 bool PAGXView::attachNativeImage(const val& filePathVal, const val& nativeImage, int qualityRaw) {
@@ -407,6 +448,11 @@ bool PAGXView::attachNativeImage(const val& filePathVal, const val& nativeImage,
   uint64_t bytes = static_cast<uint64_t>(width) * static_cast<uint64_t>(height) *
                    static_cast<uint64_t>(RGBA_BYTES_PER_PIXEL) * MIPMAP_FACTOR_NUM /
                    MIPMAP_FACTOR_DEN;
+  // Every distinct parameter set of this path adds one corrected texture on top of the source, and
+  // the flush creates them only after the upload is accepted. Reserving them here is what keeps the
+  // projection below from under-counting a multi-variant path by the whole correction footprint.
+  auto activeVariants = CountActiveColorCorrections(document->getImageNodesByFilePath(filePath));
+  uint64_t incomingBytes = bytes * (1 + static_cast<uint64_t>(activeVariants));
 
   // Thumbnail budget enforcement: estimate the upload's GPU footprint up front so we can run a
   // silent LRU eviction before queuing. The estimate must match flushPendingUploads' bytes
@@ -426,10 +472,10 @@ bool PAGXView::attachNativeImage(const val& filePathVal, const val& nativeImage,
     uint64_t replacingBytes = 0;
     auto existing = thumbnailTextures.find(filePath);
     if (existing != thumbnailTextures.end()) {
-      replacingBytes = existing->second.sizeBytes;
+      replacingBytes = existing->second.sizeBytes + existing->second.correctedBytes;
     }
     uint64_t projected =
-        thumbnailTexturesTotalBytes + pendingThumbnailBytes + bytes - replacingBytes;
+        thumbnailTexturesTotalBytes + pendingThumbnailBytes + incomingBytes - replacingBytes;
     if (projected > thumbnailBudget) {
       uint64_t over = projected - thumbnailBudget;
       evictOldestThumbnailsUntilFits(over);
@@ -439,9 +485,10 @@ bool PAGXView::attachNativeImage(const val& filePathVal, const val& nativeImage,
       replacingBytes = 0;
       existing = thumbnailTextures.find(filePath);
       if (existing != thumbnailTextures.end()) {
-        replacingBytes = existing->second.sizeBytes;
+        replacingBytes = existing->second.sizeBytes + existing->second.correctedBytes;
       }
-      projected = thumbnailTexturesTotalBytes + pendingThumbnailBytes + bytes - replacingBytes;
+      projected =
+          thumbnailTexturesTotalBytes + pendingThumbnailBytes + incomingBytes - replacingBytes;
     }
     if (projected > thumbnailBudget) {
       LOGI("[PAGX] thumbnailBudget exhausted, drop path=%s size=%dx%d", filePath.c_str(), width,
@@ -466,9 +513,10 @@ bool PAGXView::attachNativeImage(const val& filePathVal, const val& nativeImage,
     uint64_t replacingBytes = 0;
     auto existing = externalTextures.find(filePath);
     if (existing != externalTextures.end()) {
-      replacingBytes = existing->second.sizeBytes;
+      replacingBytes = existing->second.sizeBytes + existing->second.correctedBytes;
     }
-    uint64_t projected = externalTexturesTotalBytes + pendingFullBytes + bytes - replacingBytes;
+    uint64_t projected =
+        externalTexturesTotalBytes + pendingFullBytes + incomingBytes - replacingBytes;
     if (projected > fullBudget) {
       // enforceFullBudget evicts off-viewport paths until totalBytes <= fullBudget. Running
       // it before push_back means the upcoming upload sees an already-trimmed cache, so the
@@ -479,14 +527,28 @@ bool PAGXView::attachNativeImage(const val& filePathVal, const val& nativeImage,
       // sweep will log the overflow once per 60 frames and the host can react via
       // isFullBudgetSaturated() on the next evaluate.
       enforceFullBudget();
+      // The eviction may have dropped this very path, so the replacement bytes have to be read
+      // again instead of reusing the iterator from above.
+      existing = externalTextures.find(filePath);
+      replacingBytes = existing != externalTextures.end()
+                           ? existing->second.sizeBytes + existing->second.correctedBytes
+                           : 0;
+      projected = externalTexturesTotalBytes + pendingFullBytes + incomingBytes - replacingBytes;
+    }
+    // The hard cap is the line the host backs off at, so an upgrade that cannot fit underneath it is
+    // refused instead of overshooting: the thumbnail entry stays and keeps rendering the path.
+    if (projected > fullBudgetHardCap) {
+      LOGI("[PAGX] fullBudgetHardCap exceeded, keep the thumbnail path=%s needed=%lluMB",
+           filePath.c_str(), static_cast<unsigned long long>(projected / BYTES_PER_MB));
+      return false;
     }
   }
 
   pendingUploads.push_back({filePath, nativeImage, quality, width, height, bytes});
   if (quality == ImageQuality::Thumbnail) {
-    pendingThumbnailBytes += bytes;
+    pendingThumbnailBytes += incomingBytes;
   } else {
-    pendingFullBytes += bytes;
+    pendingFullBytes += incomingBytes;
   }
   // Mark the request closed at queue time so a scan running before the next flush does not
   // re-emit onTextureRequest for an asset the host has already handed back. If the eventual
@@ -518,21 +580,21 @@ uint64_t PAGXView::evictOldestThumbnailsUntilFits(uint64_t neededBytes) {
       break;
     }
     toEvict.push_back(path);
-    freed += entry.sizeBytes;
+    freed += entry.sizeBytes + entry.correctedBytes;
   }
   for (const auto& path : toEvict) {
     auto it = thumbnailTextures.find(path);
     if (it == thumbnailTextures.end()) {
       continue;
     }
-    thumbnailTexturesTotalBytes -= it->second.sizeBytes;
+    thumbnailTexturesTotalBytes -= it->second.sizeBytes + it->second.correctedBytes;
     retireTextureId(it->second.textureId);
     thumbnailTextures.erase(it);
     // Clear the runtime image on matching Image nodes so a subsequent draw does not keep
-    // referencing a tgfx::Image that no longer has a cache entry pinning its lifetime.
-    // loadFileData with an empty shared_ptr clears Image::runtimeImage and refreshes the
-    // affected layers in place.
-    document->loadFileData(path, std::shared_ptr<PAGImage>{});
+    // referencing a tgfx::Image that no longer has a cache entry pinning its lifetime. The unit of
+    // eviction is the entry, so every node of that path is cleared at once: one source texture can
+    // be shared by the variants of the resource, and it is gone as a whole.
+    ClearInjectedImages(document->getImageNodesByFilePath(path));
   }
   return freed;
 }
@@ -583,46 +645,59 @@ void PAGXView::flushPendingUploads(tgfx::Context* context) {
     // Wrap the uploaded tgfx::Image as a PAGImage without re-locking the context.
     auto pagImage = pagx::MakeFrom(tgfxImage);
 
-    if (p.quality == ImageQuality::Full) {
-      // Replace the previous full entry. The old entry's PAGImage drops here; retire the previous
-      // textureId so its GPU memory is reclaimed at the end of this same draw().
-      auto& entry = externalTextures[p.filePath];
-      if (entry.image) {
-        externalTexturesTotalBytes -= entry.sizeBytes;
-        retireTextureId(entry.textureId);
-      }
-      entry.image = pagImage;
-      entry.sizeBytes = p.sizeBytes;
-      entry.textureId = static_cast<unsigned>(textureId);
-      externalTexturesTotalBytes += p.sizeBytes;
-      // Refresh ImagePattern matrices against the newly attached image dimensions before
-      // installing the runtime image, so the in-place refresh picks up the updated matrix.
-      ResolveImagePatternMatricesByFilePath(document.get(), p.filePath, &imageOriginalSizes,
-                                            static_cast<float>(tgfxImage->width()),
-                                            static_cast<float>(tgfxImage->height()));
-      // Push the PAGImage onto matching Image nodes. loadFileData sets Image::runtimeImage and
-      // refreshes affected layers in place.
-      document->loadFileData(p.filePath, pagImage);
-    } else {
-      // Thumbnail: budget enforcement and silent LRU eviction happen up front in
-      // attachNativeImage() so flushPendingUploads only sees uploads that already fit.
-      auto& entry = thumbnailTextures[p.filePath];
-      if (entry.image) {
-        thumbnailTexturesTotalBytes -= entry.sizeBytes;
-        retireTextureId(entry.textureId);
-      }
-      entry.image = pagImage;
-      entry.sizeBytes = p.sizeBytes;
-      entry.textureId = static_cast<unsigned>(textureId);
-      thumbnailTexturesTotalBytes += p.sizeBytes;
-      // Refresh ImagePattern matrices against the freshly attached thumbnail's pixel dimensions.
-      ResolveImagePatternMatricesByFilePath(document.get(), p.filePath, &imageOriginalSizes,
-                                            static_cast<float>(tgfxImage->width()),
-                                            static_cast<float>(tgfxImage->height()));
-      // Install the thumbnail as the runtime image so the renderer picks it up.
-      document->loadFileData(p.filePath, pagImage);
+    if (!commitUploadedImage(p, static_cast<unsigned>(textureId), tgfxImage, pagImage)) {
+      // The batch was rejected, so no node references the freshly uploaded texture. Release it in
+      // the same three steps a replacement uses: retire the id, keep it out of pendingUploads (the
+      // queue was swapped out above), and let drainPendingTextureDeletes() free it later this draw.
+      retireTextureId(static_cast<unsigned>(textureId));
+      continue;
+    }
+    if (p.quality == ImageQuality::Full && externalTexturesTotalBytes > fullBudget) {
+      // Attach time reserved the correction footprint from the parameter count; the real corrected
+      // bytes are only known now, so the soft cap is enforced here as well. A no-op in the common
+      // case where the projection was already evicted down to the budget.
+      enforceFullBudget();
     }
   }
+}
+
+bool PAGXView::commitUploadedImage(const PendingUpload& upload, unsigned textureId,
+                                   const std::shared_ptr<tgfx::Image>& tgfxImage,
+                                   const std::shared_ptr<PAGImage>& pagImage) {
+  if (document == nullptr || tgfxImage == nullptr || pagImage == nullptr) {
+    return false;
+  }
+  // The pattern matrix depends on the pixel size of the image it samples, so it has to be refreshed
+  // before the runtime image is installed, not after: the in-place refresh triggered by the
+  // injection reads the matrix that is current at that moment.
+  ResolveImagePatternMatricesByFilePath(document.get(), upload.filePath, &imageOriginalSizes,
+                                        static_cast<float>(tgfxImage->width()),
+                                        static_cast<float>(tgfxImage->height()));
+  auto refs = document->getImageNodesByFilePath(upload.filePath);
+  InjectSource source = {};
+  source.original = pagImage;
+  source.decoded = tgfxImage;
+  auto result = InjectCorrectedImages(refs, source);
+  LogInjectOutcome("flushPendingUploads", upload.filePath, result);
+  if (result.outcome() == InjectOutcome::NotApplied) {
+    // Nothing was written, so the previous entry keeps both its payload and its accounting.
+    return false;
+  }
+  const bool isFull = upload.quality == ImageQuality::Full;
+  auto& textures = isFull ? externalTextures : thumbnailTextures;
+  auto& totalBytes = isFull ? externalTexturesTotalBytes : thumbnailTexturesTotalBytes;
+  auto& entry = textures[upload.filePath];
+  totalBytes -= entry.sizeBytes + entry.correctedBytes;
+  if (entry.image) {
+    retireTextureId(entry.textureId);
+  }
+  entry.image = pagImage;
+  entry.sizeBytes = upload.sizeBytes;
+  entry.corrected = std::move(result.corrected);
+  entry.correctedBytes = result.correctedBytes;
+  entry.textureId = textureId;
+  totalBytes += entry.sizeBytes + entry.correctedBytes;
+  return true;
 }
 
 void PAGXView::enforceFullBudget() {
@@ -687,19 +762,19 @@ void PAGXView::enforceFullBudget() {
     if (it == externalTextures.end()) {
       continue;
     }
-    externalTexturesTotalBytes -= it->second.sizeBytes;
+    externalTexturesTotalBytes -= it->second.sizeBytes + it->second.correctedBytes;
     // Reclaim the GL texture this draw, before flush+submit publishes the new RenderTask
     // graph. drainPendingTextureDeletes() runs after submit so any in-flight render that
     // sampled the texture has already been recorded into a command buffer; WebGL guarantees
     // those draws keep working until the buffer drains.
     retireTextureId(it->second.textureId);
     externalTextures.erase(it);
-    // Clear the runtime image on matching Image nodes so the renderer falls back to thumbnail
-    // (or blank) on the next draw. loadFileData with an empty shared_ptr clears
-    // Image::runtimeImage and refreshes the affected layers in place.
+    // Clear the runtime image of every node of that path so the renderer falls back to the
+    // thumbnail (or blank) on the next draw. The corrected images belong to the entry and are
+    // dropped above, so leaving them installed would keep drawing freed GPU work.
     // scanAndRequestMissingTextures() will pick the dropped paths up on the same frame and
     // emit onTextureRequest, so the host can start fetching a replacement immediately.
-    document->loadFileData(c.path, std::shared_ptr<PAGImage>{});
+    ClearInjectedImages(document->getImageNodesByFilePath(c.path));
     evictedPaths.push_back(c.path);
     // Mark the path as a candidate for the next scanAndRequestMissingTextures sweep so the
     // host receives onTextureRequest the same draw and can start re-fetching immediately.
@@ -1225,10 +1300,26 @@ val PAGXView::getImageMetadata() const {
 
   for (size_t i = 0; i < orderedPaths.size(); ++i) {
     const auto& filePath = orderedPaths[i];
+    auto refs = document->getImageNodesByFilePath(filePath);
+    const auto activeVariants = CountActiveColorCorrections(refs);
+    const float origWidth = originalDimensions[filePath].first;
+    const float origHeight = originalDimensions[filePath].second;
+    // Corrected textures are sized like the full-quality source and carry a full mip chain, so the
+    // estimate is one texture per distinct parameter set at 4/3 of the base RGBA8 size. The source
+    // texture itself is accounted by the cache entry, not here.
+    uint64_t estimatedExtraBytes = 0;
+    if (activeVariants > 0 && origWidth > 0.0f && origHeight > 0.0f) {
+      auto pixels = static_cast<uint64_t>(origWidth) * static_cast<uint64_t>(origHeight);
+      estimatedExtraBytes = pixels * RGBA_BYTES_PER_PIXEL * MIPMAP_FACTOR_NUM / MIPMAP_FACTOR_DEN *
+                            static_cast<uint64_t>(activeVariants);
+    }
     val entry = val::object();
     entry.set("filePath", filePath);
-    entry.set("origWidth", originalDimensions[filePath].first);
-    entry.set("origHeight", originalDimensions[filePath].second);
+    entry.set("origWidth", origWidth);
+    entry.set("origHeight", origHeight);
+    entry.set("variantCount", static_cast<unsigned>(refs.size()));
+    entry.set("activeVariantCount", static_cast<unsigned>(activeVariants));
+    entry.set("estimatedExtraBytes", static_cast<double>(estimatedExtraBytes));
     val usageArr = val::array();
     const auto& usages = usagesByPath[filePath];
     for (size_t j = 0; j < usages.size(); ++j) {

@@ -475,16 +475,17 @@ class PAGXView {
     uint64_t sizeBytes = 0;
   };
   std::vector<PendingUpload> pendingUploads = {};
-  // Running sum of sizeBytes for thumbnail-quality entries currently in pendingUploads. Lets
-  // attachNativeImage(Thumbnail) compare against thumbnailBudget in O(1) without re-walking
-  // the queue (and without bouncing into JS for width/height). Maintained alongside every
-  // push_back / clear / swap that touches pendingUploads.
+  // Running sum of the bytes reserved for thumbnail-quality uploads currently in pendingUploads,
+  // including the corrected images the flush will add, so attachNativeImage(Thumbnail) can compare
+  // against thumbnailBudget in O(1) without re-walking the queue (and without bouncing into JS for
+  // width/height). Maintained alongside every push_back / clear / swap that touches pendingUploads.
   uint64_t pendingThumbnailBytes = 0;
   // Mirror of pendingThumbnailBytes for full-quality entries. Used by attachNativeImage(Full)
   // to project the post-flush total before queuing so we can run a proactive
   // enforceFullBudget() pass and avoid the "attach 8 fulls → enforceFullBudget evicts in
   // bulk after flush" two-phase oscillation that wasted both upload bandwidth and triggered
   // visible thumbnail-fallback flicker on the freshly evicted paths.
+  // Includes the reserved corrected images, like pendingThumbnailBytes.
   uint64_t pendingFullBytes = 0;
 
   // Backing storage for backend-texture images uploaded by the host. Each entry pins one
@@ -501,7 +502,13 @@ class PAGXView {
   // LRU pressure entirely.
   struct ExternalTextureEntry {
     std::shared_ptr<PAGImage> image = nullptr;
+    // Color corrected images produced for this source, keyed by their parameters. The map is the
+    // holding and the accounting of what one upload produced, not a cache across uploads: a new
+    // source replaces it as a whole, because every corrected image was computed from the old one.
+    std::unordered_map<std::string, std::shared_ptr<PAGImage>> corrected = {};
     uint64_t sizeBytes = 0;
+    // Total estimated size of the corrected images, mipmap chain included.
+    uint64_t correctedBytes = 0;
     unsigned textureId = 0;
   };
   // Full-quality cache: subject to per-frame LRU eviction once externalTexturesTotalBytes
@@ -605,6 +612,15 @@ class PAGXView {
   // entry is later evicted or replaced. Called from draw() after lockContext() succeeds and
   // before any rendering happens.
   void flushPendingUploads(tgfx::Context* context);
+
+  // Commits one flushed upload: refreshes the ImagePattern matrices against the new pixel size,
+  // overwrites the runtime image of every Image node of that path with its corrected image, and
+  // only then replaces the cache entry of the matching quality. Returns false when the injection
+  // was rejected, in which case the entry and every node keep their previous payload and the
+  // caller owns the freshly uploaded texture.
+  bool commitUploadedImage(const PendingUpload& upload, unsigned textureId,
+                           const std::shared_ptr<tgfx::Image>& tgfxImage,
+                           const std::shared_ptr<PAGImage>& pagImage);
 
   // Evicts full-quality entries until externalTexturesTotalBytes drops at or below fullBudget.
   // Candidates are restricted to paths whose union bounds fall outside the (1.2x-expanded)
