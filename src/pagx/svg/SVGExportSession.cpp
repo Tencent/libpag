@@ -34,6 +34,7 @@
 #include "pagx/nodes/Text.h"
 #include "pagx/nodes/TextBox.h"
 #include "pagx/runtime/AnimationEvaluator.h"
+#include "pagx/svg/SVGEffectEmitter.h"
 #include "pagx/utils/ImageFormatUtils.h"
 #include "renderer/TextHolder.h"
 #include "tgfx/core/Path.h"
@@ -1089,6 +1090,9 @@ std::shared_ptr<const SVGFrameSnapshot> SVGExportSession::PrepareFrame(int64_t e
     return nullptr;
   }
   latest = frame;
+  if (!CaptureSVGEffectSnapshots(frame.get(), budget, warnings)) {
+    return nullptr;
+  }
   return frame;
 }
 

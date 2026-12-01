@@ -74,6 +74,7 @@ struct SVGPreparedCompiledRecord {
   SVGCompiledNumericTrack paint = {};
   SVGCompiledNumericTrack opacity = {};
   SVGCompiledNumericTrack strokeWidth = {};
+  SVGCompiledNumericTrack strokeDashOffset = {};
   std::vector<SVGPreparedAttributeTrack> gradientParams = {};
   std::vector<SVGPreparedAttributeTrack> attributes = {};
   SVGCompiledTrack visibilityGate = {};

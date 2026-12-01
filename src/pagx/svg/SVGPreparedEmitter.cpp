@@ -1125,7 +1125,10 @@ bool SVGPreparedEmitter::emitCompiledTracks(XMLBuilder& out, const std::string& 
       return false;
     }
   }
-  if (!EmitPreparedNumeric(shapeAnimations, out, record.opacity, "opacity", targetId,
+  if (!EmitPreparedNumeric(shapeAnimations, out, record.strokeDashOffset, "stroke-dashoffset",
+                           targetId, SerializeSVGPreparedNumbers, ParseSVGPreparedNumbers, nullptr,
+                           nullptr, true) ||
+      !EmitPreparedNumeric(shapeAnimations, out, record.opacity, "opacity", targetId,
                            SerializeSVGPreparedNumbers, ParseSVGPreparedNumbers, nullptr, nullptr,
                            true) ||
       !EmitPreparedNumeric(shapeAnimations, out, record.strokeWidth, "stroke-width", targetId,

@@ -1189,7 +1189,16 @@ bool CanonicalizeCornerPath(const std::vector<PathVerb>& topology,
   return true;
 }
 
-enum class PreparedOutput { Geometry, Transform, Paint, Opacity, StrokeWidth, Primitive, Gradient };
+enum class PreparedOutput {
+  Geometry,
+  Transform,
+  Paint,
+  Opacity,
+  StrokeWidth,
+  DashOffset,
+  Primitive,
+  Gradient
+};
 
 struct PreparedActiveRange {
   double start = 0;
@@ -1305,6 +1314,8 @@ class PreparedOutputEvaluator : public SVGNumericTrackEvaluator {
       case PreparedOutput::StrokeWidth:
         *values = {leaf->op.paints.front().stroke.width};
         return true;
+      case PreparedOutput::DashOffset:
+        return expression.evaluate(time, values);
       case PreparedOutput::Gradient: {
         const auto& color = paint.colorSource;
         if (gradientAttribute == "gradientTransform") {
@@ -1945,6 +1956,20 @@ bool BuildBasicRecord(const PreparedLeafSource& leaf, const PreparedActiveRange&
                          leaf.op.painterEndpoint, "width", leaf.op.paints.front().stroke.width);
     width.expression.Outputs({root});
     if (!CompilePreparedOutput(&width, clock, boundaries, options, shared, &record->strokeWidth)) {
+      return false;
+    }
+    PreparedOutputEvaluator dashOffset;
+    dashOffset.cache = cache;
+    dashOffset.reference = leaf;
+    dashOffset.active = active;
+    dashOffset.output = PreparedOutput::DashOffset;
+    dashOffset.metric = SVGErrorMetric::Position;
+
+    auto dashRoot = SourceExpression(&dashOffset.expression, *writer, *leaf.frame, *layer, painter,
+                                     leaf.op.painterEndpoint, "dashOffset", 0.0);
+    dashOffset.expression.Outputs({dashRoot});
+    if (!CompilePreparedOutput(&dashOffset, clock, boundaries, options, shared,
+                               &record->strokeDashOffset)) {
       return false;
     }
   }

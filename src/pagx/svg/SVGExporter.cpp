@@ -80,6 +80,7 @@
 #include "pagx/svg/SVGAnimationPlan.h"
 #include "pagx/svg/SVGAnimationWriter.h"
 #include "pagx/svg/SVGBlendMode.h"
+#include "pagx/svg/SVGEffectEmitter.h"
 #include "pagx/svg/SVGExportBudget.h"
 #include "pagx/svg/SVGExportSession.h"
 #include "pagx/svg/SVGFeatureProbe.h"
@@ -1441,6 +1442,13 @@ class SVGWriter {
   std::string writeFilterAndStyleDefs(const std::vector<LayerFilter*>& filters,
                                       const std::vector<LayerStyle*>& styles, const Layer* owner,
                                       const SVGShadowOverrides* overrides = nullptr);
+
+  // Unavailable keeps the legacy aggregated filter, Emitted means the actual stack was written
+  // natively (possibly as a proven no-op), Rejected means the policy refused the whole layer.
+  enum class EffectDefsResult { Unavailable, Emitted, Rejected };
+  EffectDefsResult writeNativeEffectDefs(const Layer* layer, std::string* filterId);
+  EffectDefsResult rejectNativeEffectDefs(const Layer* layer, const std::string& reason);
+  tgfx::Rect effectSourceBounds(const SVGInstanceLayerSnapshot& snapshot) const;
 
   // Mask / clip-path defs
   using ContentWriter = void (SVGWriter::*)(SVGBuilder&, const Layer*);
@@ -3016,6 +3024,165 @@ std::string SVGWriter::writeFilterAndStyleDefs(const std::vector<LayerFilter*>& 
 
   _defs->closeElement();  // </filter>
   return filterId;
+}
+
+//==============================================================================
+// SVGWriter – native effect defs
+//==============================================================================
+
+static bool EffectSourceAnimated(const SVGAnimationPlan* plan, const std::string& instancePath,
+                                 const Node* source) {
+  if (plan == nullptr || source == nullptr) {
+    return false;
+  }
+  const auto* bindings = plan->BindingsFor(instancePath, source);
+  return bindings != nullptr && !bindings->empty();
+}
+
+static bool EffectsAnimate(const SVGAnimationPlan* plan, const SVGInstanceLayerSnapshot& layer) {
+  for (const auto& snapshot : layer.filterSnapshots) {
+    if (EffectSourceAnimated(plan, layer.instancePath, snapshot.source)) {
+      return true;
+    }
+  }
+  for (const auto& snapshot : layer.styleSnapshots) {
+    if (EffectSourceAnimated(plan, layer.instancePath, snapshot.source)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool EffectPlanIsNative(const SVGNativeEffectPlan& plan) {
+  return plan.capability == SVGCapabilityClass::Native ||
+         plan.capability == SVGCapabilityClass::Generated;
+}
+
+tgfx::Rect SVGWriter::effectSourceBounds(const SVGInstanceLayerSnapshot& snapshot) const {
+  tgfx::Rect bounds = tgfx::Rect::MakeEmpty();
+  for (const auto& op : snapshot.draws) {
+    tgfx::Rect geometry = tgfx::Rect::MakeEmpty();
+    if (op.shape != nullptr) {
+      geometry = op.shape->getBounds();
+    } else if (op.textBlob != nullptr) {
+      geometry = op.textBlob->getBounds();
+    }
+    if (!geometry.isEmpty() && op.matrix.isFinite()) {
+      bounds.join(op.matrix.mapRect(geometry));
+    }
+  }
+  // Tight runtime bounds include child layers and painters that this layer's draws omit.
+  if (snapshot.runtimeLayer != nullptr) {
+    auto runtimeBounds = snapshot.runtimeLayer->getBounds(nullptr, true);
+    if (!runtimeBounds.isEmpty()) {
+      bounds.join(runtimeBounds);
+    }
+  }
+  if (!std::isfinite(bounds.left) || !std::isfinite(bounds.top) || !std::isfinite(bounds.right) ||
+      !std::isfinite(bounds.bottom)) {
+    return tgfx::Rect::MakeEmpty();
+  }
+  return bounds;
+}
+
+SVGWriter::EffectDefsResult SVGWriter::rejectNativeEffectDefs(const Layer* layer,
+                                                              const std::string& reason) {
+  auto name = layer->id.empty() ? std::string("(unnamed)") : layer->id;
+  auto message = "layer '" + name + "' effects are not provably native: " + reason;
+  if (_rejectUnsupported) {
+    addWarning(message + " The static policy rejects the layer.", "effect-plan-unsupported",
+               SVGDiagnosticAction::Rejected, layer);
+    _rejected = true;
+    return EffectDefsResult::Rejected;
+  }
+  addWarning(message + " The legacy aggregated filter is kept as an explicit approximation.",
+             "effect-plan-unsupported", SVGDiagnosticAction::Dropped, layer);
+  return EffectDefsResult::Unavailable;
+}
+
+SVGWriter::EffectDefsResult SVGWriter::writeNativeEffectDefs(const Layer* layer,
+                                                             std::string* filterId) {
+  filterId->clear();
+  const auto* snapshot = scopedSnapshot(layer);
+  if (snapshot == nullptr ||
+      (snapshot->filterSnapshots.empty() && snapshot->styleSnapshots.empty())) {
+    return EffectDefsResult::Unavailable;
+  }
+  const auto* animation =
+      _context->session == nullptr ? nullptr : _context->session->animationPlan();
+  // Only a time-invariant source and effect stack can prove one full-time bounds and static
+  // attribute values; animated effects stay on the legacy path until tracks are wired.
+  if (EffectsAnimate(animation, *snapshot) || HasNodeAnimation(_animWriter, layer)) {
+    return rejectNativeEffectDefs(
+        layer, "the effect or layer subtree animates and only static native effects are wired.");
+  }
+  auto bounds = effectSourceBounds(*snapshot);
+  if (bounds.isEmpty()) {
+    return rejectNativeEffectDefs(layer, "the layer has no finite source bounds.");
+  }
+  if (hasValidMask(layer)) {
+    // The filter sits on the outer <g> that has no transform, so its user-space region must be
+    // expressed in that parent space.
+    auto matrix = ToTGFX(BuildLayerMatrix(layer));
+    if (!matrix.isFinite()) {
+      return rejectNativeEffectDefs(layer, "the layer transform is not finite.");
+    }
+    bounds = matrix.mapRect(bounds);
+  }
+  auto documentMatrix = ToTGFX(accumulatedLayerMatrix(layer));
+  SVGEffectNativeContext context = {};
+  context.scope = snapshot->layerPath.empty() ? snapshot->instancePath : snapshot->layerPath;
+  context.sourceInputId = "SourceGraphic";
+  context.fullTimeBounds = bounds;
+  // SVG filter lengths are layer user units, so no device or raster pixel scale applies.
+  context.scale = 1;
+  context.maxDocumentScale = documentMatrix.isFinite() ? documentMatrix.getMaxScale() : 0;
+  context.frame = _context->initialFrame.get();
+  context.animation = animation;
+  context.inputs.fullTimeComplete = true;
+  context.inputs.channelResidual = 0;
+  // The prepared source is not an integer pixel grid and no source-owned viewport images exist,
+  // so kernel, sampling, style-input and spread proofs are deliberately left unavailable.
+  context.inputs.sourcePixelGrid = false;
+  context.inputs.noDownsampling = false;
+  context.inputs.viewportImages = false;
+  std::vector<SVGNativeEffectPlan> plans = {};
+  if (!snapshot->filters.empty()) {
+    auto plan = BuildSVGNativeFilterPlan(*snapshot, context, _context->budget);
+    if (!EffectPlanIsNative(plan)) {
+      return rejectNativeEffectDefs(layer, plan.reason);
+    }
+    if (!plan.noOp) {
+      plans.push_back(std::move(plan));
+    }
+  }
+  for (size_t index = 0; index < snapshot->styles.size(); index++) {
+    auto plan = BuildSVGNativeStylePlan(*snapshot, index, context, _context->budget);
+    if (!EffectPlanIsNative(plan)) {
+      return rejectNativeEffectDefs(layer, plan.reason);
+    }
+    if (!plan.noOp) {
+      plans.push_back(std::move(plan));
+    }
+  }
+  if (plans.empty()) {
+    return EffectDefsResult::Emitted;
+  }
+  // One layer <g> has a single filter attribute; plans are independent graphs rooted at
+  // SourceGraphic, so a second plan cannot consume the previous plan's output.
+  if (plans.size() > 1) {
+    return rejectNativeEffectDefs(
+        layer, "independent effect plans cannot compose into the single filter of one layer.");
+  }
+  if (!EmitSVGNativeEffectPlan(*_defs, plans.front(), {}, &_animWriter, _context->budget)) {
+    addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
+                   "' native effect defs failed their emission contract.",
+               "effect-plan-emit", SVGDiagnosticAction::Rejected, layer);
+    _rejected = true;
+    return EffectDefsResult::Rejected;
+  }
+  *filterId = plans.front().filterId;
+  return EffectDefsResult::Emitted;
 }
 
 //==============================================================================
@@ -6699,28 +6866,6 @@ static void CollectModifierTextScopes(
 
 // Native text keeps the readable string and the run's enclosing transforms; prepared draws bake
 
-// The compiled record has no dash-offset track yet, so an animated offset keeps its layer on the
-// established path.
-static bool HasAnimatedDashOffset(const SVGAnimationWriter& writer, const std::string& instancePath,
-                                  const std::vector<Element*>& elements) {
-  for (const auto* element : elements) {
-    if (element == nullptr) {
-      continue;
-    }
-    if (element->nodeType() == NodeType::Stroke) {
-      if (writer.plan() != nullptr &&
-          writer.plan()->Find(instancePath, element, "dashOffset") != nullptr) {
-        return true;
-      }
-    } else if (element->nodeType() == NodeType::Group &&
-               HasAnimatedDashOffset(writer, instancePath,
-                                     static_cast<const Group*>(element)->elements)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 // The compiled prepared pipeline currently covers primitive/path shapes without text or
 // structural modifiers; every other layer keeps the established emission path.
 static bool CanUseCompiledTracks(const std::vector<Element*>& elements) {
@@ -6733,21 +6878,11 @@ static bool CanUseCompiledTracks(const std::vector<Element*>& elements) {
       case NodeType::Path:
       case NodeType::Fill:
         break;
-      case NodeType::Stroke: {
-        const auto* stroke = static_cast<const Stroke*>(element);
-        // Dash offset tracks and aligned inside/outside stroke splitting are not produced by the
-        // compiled record yet; those layers keep the established emission path.
-        if (stroke->align != StrokeAlign::Center || !stroke->dashes.empty() ||
-            stroke->dashAdaptive) {
-          return false;
-        }
+      case NodeType::Stroke:
         break;
-      }
       case NodeType::Ellipse:
       case NodeType::Polystar:
-        // Ellipse/Polystar primitive tracks still diverge from the compiled emitter; keep them on
-        // the established path until each is aligned.
-        return false;
+        break;
       case NodeType::Group:
         if (!CanUseCompiledTracks(static_cast<const Group*>(element)->elements)) {
           return false;
@@ -9653,8 +9788,7 @@ SVGWriter::PreparedWriteResult SVGWriter::writePreparedSnapshot(
   emitter.setPrimitiveExclusions(&_primitiveExclusions);
   bool emitted = false;
   if (HasContentAnimation(_animWriter, layer) && CanUseCompiledTracks(layer->contents) &&
-      !HasAnimatedDashOffset(_animWriter, snapshot->instancePath, layer->contents) &&
-      snapshot->instancePath == "root" && _context->session != nullptr) {
+      _context->session != nullptr) {
     auto probe = std::make_shared<SVGExportBudget>(_exportOptions.budget);
     std::vector<std::string> trialWarnings = {};
     SVGPreparedTrackPlan plan = {};
@@ -10313,7 +10447,10 @@ void SVGWriter::writeLayerOuterAttributes(SVGBuilder& out, const Layer* layer) {
   if (!_filterVariants.empty()) {
     out.addAttribute("filter", "url(#" + _filterVariants.front().id + ")");
   } else if (!layer->filters.empty() || !layer->styles.empty()) {
-    auto filterId = writeFilterAndStyleDefs(layer->filters, layer->styles, layer);
+    std::string filterId = {};
+    if (writeNativeEffectDefs(layer, &filterId) == EffectDefsResult::Unavailable) {
+      filterId = writeFilterAndStyleDefs(layer->filters, layer->styles, layer);
+    }
     if (!filterId.empty()) {
       out.addAttribute("filter", "url(#" + filterId + ")");
     }
