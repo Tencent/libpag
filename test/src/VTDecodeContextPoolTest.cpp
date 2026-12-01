@@ -19,7 +19,7 @@
 #if defined(__APPLE__)
 
 #include <atomic>
-#include <condition_variable>
+#include <chrono>
 #include <cstddef>
 #include <mutex>
 #include <random>
@@ -30,96 +30,68 @@
 
 namespace pag {
 namespace {
-constexpr int DecodeCyclesPerPool = 40;
-
-struct DeliveryBatch {
-  std::vector<VTDecodeOutputContext*> contexts = {};
-  std::condition_variable completed = {};
-  bool delivered = false;
-};
-
 // Shared state between producer threads (standing in for decode threads of several decoders) and
-// the single delivery thread (standing in for VideoToolbox emitting a bounded late callback).
+// the single delivery thread (standing in for VideoToolbox emitting delayed callbacks).
 struct GraveyardStressState {
   std::mutex queueMutex = {};
-  std::condition_variable queueChanged = {};
-  std::vector<DeliveryBatch*> pendingDelivery = {};
-  bool producersDone = false;
-  std::atomic<size_t> peakGraveyard = {0};
+  std::vector<VTDecodeOutputContext*> pendingDelivery = {};
+  std::atomic<bool> producersDone = {false};
 };
 
-// Delivers every parked context's buffer and acknowledges the batch so its producer can move on.
+// Plays VideoToolbox: drains the queue and delivers each parked context's (empty) buffer, mimicking
+// a delayed callback. Exits only after observing, under the same lock, an empty queue and
+// producersDone, so no parked context is left undelivered.
 void RunDeliveryThread(GraveyardStressState* state) {
   while (true) {
-    std::vector<DeliveryBatch*> batches;
+    std::vector<VTDecodeOutputContext*> batch;
+    bool done = false;
     {
-      std::unique_lock<std::mutex> lock(state->queueMutex);
-      while (state->pendingDelivery.empty() && !state->producersDone) {
-        state->queueChanged.wait(lock);
-      }
-      if (state->pendingDelivery.empty()) {
-        return;
-      }
-      batches.swap(state->pendingDelivery);
-    }
-    for (auto* batch : batches) {
-      for (auto* context : batch->contexts) {
-        context->deliverBuffer(nullptr);
-      }
       std::lock_guard<std::mutex> lock(state->queueMutex);
-      batch->delivered = true;
-      batch->completed.notify_one();
+      batch.swap(state->pendingDelivery);
+      done = state->producersDone.load(std::memory_order_acquire);
+    }
+    for (auto* context : batch) {
+      context->deliverBuffer(nullptr);
+    }
+    if (batch.empty()) {
+      if (done) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::microseconds(20));
     }
   }
 }
 
-void WaitForDelivery(GraveyardStressState* state, DeliveryBatch* batch) {
-  std::unique_lock<std::mutex> lock(state->queueMutex);
-  state->pendingDelivery.push_back(batch);
-  state->queueChanged.notify_one();
-  while (!batch->delivered) {
-    batch->completed.wait(lock);
-  }
-}
-
-void RecordPeak(GraveyardStressState* state, size_t value) {
-  size_t previous = state->peakGraveyard.load(std::memory_order_relaxed);
-  while (value > previous &&
-         !state->peakGraveyard.compare_exchange_weak(previous, value, std::memory_order_relaxed)) {
-  }
-}
-
-// Park late callbacks by destroying the pool before publishing the batch. Each producer waits for
-// its own batch before starting another pool, while other producers may still sweep the graveyard
-// during delivery.
+// One decode thread: runs many short-lived pools through synchronous, late, and failed decodes,
+// reclaiming after each cycle (which also sweeps the shared graveyard) and draining on pool
+// destruction (which parks still-pending contexts in the shared graveyard).
 void RunProducerThread(GraveyardStressState* state, unsigned seed) {
   std::mt19937 rng(seed);
   for (int poolIndex = 0; poolIndex < 150; ++poolIndex) {
-    DeliveryBatch batch;
-    {
-      VTDecodeContextPool pool;
-      for (int cycle = 0; cycle < DecodeCyclesPerPool; ++cycle) {
-        auto* context = pool.create();
-        switch (rng() % 3) {
-          case 0:
-            context->deliverBuffer(nullptr);
-            context->takeBuffer();
-            break;
-          case 1:
-            context->takeBuffer();
-            batch.contexts.push_back(context);
-            break;
-          default:
-            context->takeBuffer();
-            context->abandon();
-            break;
-        }
-        pool.reclaimResolved();
+    VTDecodeContextPool pool;
+    for (int cycle = 0; cycle < 40; ++cycle) {
+      auto* context = pool.create();
+      switch (rng() % 3) {
+        case 0:
+          // Synchronous callback: delivered before the decode thread consumes it.
+          context->deliverBuffer(nullptr);
+          context->takeBuffer();
+          break;
+        case 1:
+          // Late callback: consumed now, delivered later by the delivery thread.
+          context->takeBuffer();
+          {
+            std::lock_guard<std::mutex> lock(state->queueMutex);
+            state->pendingDelivery.push_back(context);
+          }
+          break;
+        default:
+          // Failed decode: VideoToolbox will not call back, so the context is abandoned.
+          context->takeBuffer();
+          context->abandon();
+          break;
       }
-    }
-    RecordPeak(state, VTDecodeGraveyardSize());
-    if (!batch.contexts.empty()) {
-      WaitForDelivery(state, &batch);
+      pool.reclaimResolved();
     }
   }
 }
@@ -133,11 +105,10 @@ void SweepGraveyard() {
 
 /**
  * Hammers the process-wide graveyard from several concurrent decoders while one thread delivers the
- * late callbacks, then asserts it drains back to its baseline once every bounded callback has
- * landed. A use-after-free or double-free of a context under the concurrent deliver-vs-reclaim race
- * would crash this test; a leak would leave the graveyard above baseline. It verifies the premise
- * that the graveyard only ever parks pending bounded-delay frames and self-drains without unbounded
- * accumulation.
+ * late callbacks, then asserts it drains back to its baseline once every callback has landed. The
+ * concurrent deliver-vs-reclaim race exercises context lifetime safety. Producers can retire several
+ * pools before the delivery thread runs, so the instantaneous peak has no scheduler-independent
+ * bound derived from a single pool's size; retention and repeated reclamation are checked separately.
  */
 TEST(VTDecodeContextPoolTest, GraveyardSelfDrainsUnderStress) {
   SweepGraveyard();
@@ -154,22 +125,53 @@ TEST(VTDecodeContextPoolTest, GraveyardSelfDrainsUnderStress) {
   for (auto& producer : producers) {
     producer.join();
   }
-  {
-    std::lock_guard<std::mutex> lock(state.queueMutex);
-    state.producersDone = true;
-  }
-  state.queueChanged.notify_one();
+  state.producersDone.store(true, std::memory_order_release);
   deliveryThread.join();
 
   // Every late callback has now landed; a final sweep must return the graveyard to its baseline.
   SweepGraveyard();
   EXPECT_EQ(VTDecodeGraveyardSize(), baseline);
+}
 
-  // The producer's next pool sweeps the previous batch before parking a new one. The bound follows
-  // from the workload and holds even when the delivery thread is descheduled.
-  const auto peak = state.peakGraveyard.load();
-  EXPECT_GT(peak, baseline);
-  EXPECT_LE(peak, baseline + static_cast<size_t>(producerCount) * DecodeCyclesPerPool);
+/**
+ * Keeps delayed callbacks pending across successive pool retirements, checks that sweeps retain
+ * them, then delivers callbacks in fixed batches and verifies exact reclamation without accumulation
+ * across repeated rounds. The object counts follow explicit callback ordering, not thread timing.
+ */
+TEST(VTDecodeContextPoolTest, PendingContextsSurviveRetirementAndReclaimInBatches) {
+  SweepGraveyard();
+  const size_t baseline = VTDecodeGraveyardSize();
+  const size_t poolsPerRound = 8;
+  const size_t contextsPerPool = 40;
+  const size_t callbacksPerBatch = 10;
+
+  for (int round = 0; round < 150; ++round) {
+    SCOPED_TRACE(round);
+    std::vector<VTDecodeOutputContext*> pending;
+    pending.reserve(poolsPerRound * contextsPerPool);
+    for (size_t poolIndex = 0; poolIndex < poolsPerRound; ++poolIndex) {
+      {
+        VTDecodeContextPool pool;
+        for (size_t index = 0; index < contextsPerPool; ++index) {
+          auto* context = pool.create();
+          EXPECT_EQ(context->takeBuffer(), nullptr);
+          pending.push_back(context);
+        }
+        pool.reclaimResolved();
+      }
+      SweepGraveyard();
+      ASSERT_EQ(VTDecodeGraveyardSize(), baseline + pending.size());
+    }
+
+    for (size_t delivered = 0; delivered < pending.size();) {
+      for (size_t index = 0; index < callbacksPerBatch && delivered < pending.size(); ++index) {
+        pending[delivered++]->deliverBuffer(nullptr);
+      }
+      SweepGraveyard();
+      ASSERT_EQ(VTDecodeGraveyardSize(), baseline + pending.size() - delivered);
+    }
+    EXPECT_EQ(VTDecodeGraveyardSize(), baseline);
+  }
 }
 }  // namespace pag
 
