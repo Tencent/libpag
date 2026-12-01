@@ -258,7 +258,9 @@ jobs:
 
       - name: Typecheck PAGX Player
         working-directory: playground/pagx-player
-        run: npm run typecheck && npm run typecheck:conformance
+        run: |
+          npm install --no-package-lock
+          npm run typecheck && npm run typecheck:conformance
 
       - name: Cypress run:st
         uses: cypress-io/github-action@v7.4.9
