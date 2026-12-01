@@ -691,6 +691,29 @@ static std::shared_ptr<tgfx::Image> ImageFromDataURI(const std::string& dataURI)
   return tgfx::Image::MakeFromEncoded(ToTGFXData(data));
 }
 
+// TextBox is the layout frame that should anchor a texture filter even when its rendered glyph
+// bounds stay unchanged. For composite layers with multiple TextBoxes, use the Layer frame instead
+// of arbitrarily selecting one child.
+static tgfx::Rect TextureFilterAnchorBounds(const Layer* layer) {
+  const TextBox* textBox = nullptr;
+  for (const auto* element : layer->contents) {
+    if (element == nullptr || element->nodeType() != NodeType::TextBox) {
+      continue;
+    }
+    if (textBox != nullptr) {
+      textBox = nullptr;
+      break;
+    }
+    textBox = static_cast<const TextBox*>(element);
+  }
+  if (textBox != nullptr) {
+    auto bounds = textBox->layoutBounds();
+    return tgfx::Rect::MakeXYWH(bounds.x, bounds.y, bounds.width, bounds.height);
+  }
+  auto bounds = layer->layoutBounds();
+  return tgfx::Rect::MakeWH(bounds.width, bounds.height);
+}
+
 // Build context that maintains state during layer tree construction.
 class LayerBuilderContext {
  public:
@@ -2762,9 +2785,19 @@ class LayerBuilderContext {
 #if !PAG_DISABLE_LAYER_FILTERS
     std::vector<std::shared_ptr<tgfx::LayerFilter>> filters;
     filters.reserve(node->filters.size());
+    bool hasTextureAnchorBounds = false;
+    tgfx::Rect textureAnchorBounds = {};
     for (const auto& filter : node->filters) {
       auto tgfxFilter = convertLayerFilter(filter);
       if (tgfxFilter) {
+        if (filter->nodeType() == NodeType::TextureFilter) {
+          if (!hasTextureAnchorBounds) {
+            textureAnchorBounds = TextureFilterAnchorBounds(node);
+            hasTextureAnchorBounds = true;
+          }
+          std::static_pointer_cast<tgfx::TextureFilter>(tgfxFilter)
+              ->setAnchorBounds(textureAnchorBounds);
+        }
         filters.push_back(tgfxFilter);
       }
     }

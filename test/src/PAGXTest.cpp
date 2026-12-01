@@ -861,7 +861,7 @@ PAGX_TEST(PAGXTest, TextureFilterRoundTripAndRuntime) {
   EXPECT_FLOAT_EQ(runtimeTexture->sizeY(), 18.0f);
   EXPECT_FLOAT_EQ(runtimeTexture->radius(), 12.0f);
   EXPECT_EQ(runtimeTexture->seed(), 3599059538U);
-  EXPECT_FALSE(runtimeTexture->clipToShape());
+  EXPECT_FALSE(runtimeTexture->preserveInputAlpha());
 
   auto timeline = std::static_pointer_cast<pagx::PAGAnimation>(scene->getDefaultTimeline());
   ASSERT_TRUE(timeline != nullptr);
@@ -870,6 +870,101 @@ PAGX_TEST(PAGXTest, TextureFilterRoundTripAndRuntime) {
 
   auto pagxPath = SavePAGXFile(xml, "PAGXTest/texture_filter_roundtrip.pagx");
   VerifyFile(pagxPath, "texture_filter_roundtrip");
+}
+
+// A TextBox resize can leave the rendered glyph bounds unchanged. The texture phase must still
+// follow the layout frame so it matches design-tool behavior.
+PAGX_TEST(PAGXTest, TextureFilterFollowsTextBoxLayoutBounds) {
+  auto doc = pagx::PAGXDocument::Make(400, 180);
+  auto layer = doc->makeNode<pagx::Layer>();
+  layer->width = 400;
+  layer->height = 180;
+  doc->layers.push_back(layer);
+
+  auto typeface =
+      Typeface::MakeFromPath(ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf"));
+  ASSERT_TRUE(typeface != nullptr);
+  pagx::FontConfig fontConfig;
+  fontConfig.registerFont(ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf"), 0,
+                          typeface->fontFamily(), typeface->fontStyle());
+
+  auto textBox = doc->makeNode<pagx::TextBox>();
+  textBox->width = 200.0f;
+  textBox->height = 80.0f;
+  auto text = doc->makeNode<pagx::Text>();
+  text->text = "Texture";
+  text->fontFamily = typeface->fontFamily();
+  text->fontStyle = typeface->fontStyle();
+  text->fontSize = 52.0f;
+  auto fill = doc->makeNode<pagx::Fill>();
+  auto color = doc->makeNode<pagx::SolidColor>();
+  color->color = {0.0f, 0.0f, 1.0f, 1.0f};
+  fill->color = color;
+  textBox->elements = {text, fill};
+  layer->contents.push_back(textBox);
+
+  auto texture = doc->makeNode<pagx::TextureFilter>("texture");
+  texture->sizeX = 16.0f;
+  texture->sizeY = 12.0f;
+  texture->radius = 8.0f;
+  texture->seed = 3491;
+  texture->clipToShape = false;
+  layer->filters.push_back(texture);
+
+  doc->applyLayout(&fontConfig);
+  const auto textBoundsBefore = text->layoutBounds();
+  auto scene = pagx::PAGScene::Make(doc);
+  ASSERT_TRUE(scene != nullptr);
+
+  auto readScenePixels = [&] {
+    constexpr int Width = 400;
+    constexpr int Height = 180;
+    auto surface = pagx::PAGSurface::MakeOffscreen(Width, Height);
+    EXPECT_TRUE(surface != nullptr);
+    if (surface == nullptr || !scene->draw(surface)) {
+      return std::vector<uint8_t>{};
+    }
+    std::vector<uint8_t> pixels(static_cast<size_t>(Width) * Height * 4);
+    if (!surface->readPixels(pixels.data(), Width * 4)) {
+      pixels.clear();
+    }
+    return pixels;
+  };
+  auto checkAnchor = [&](float expectedWidth) {
+    auto runtimeTexture = scene->mutableBinding()->get<tgfx::TextureFilter>(texture);
+    EXPECT_TRUE(runtimeTexture != nullptr);
+    if (runtimeTexture == nullptr || !runtimeTexture->anchorBounds().has_value()) {
+      return;
+    }
+    const auto bounds = *runtimeTexture->anchorBounds();
+    EXPECT_FLOAT_EQ(bounds.left, 0.0f);
+    EXPECT_FLOAT_EQ(bounds.top, 0.0f);
+    EXPECT_FLOAT_EQ(bounds.width(), expectedWidth);
+    EXPECT_FLOAT_EQ(bounds.height(), 80.0f);
+  };
+
+  checkAnchor(200.0f);
+  auto compactPixels = readScenePixels();
+  ASSERT_FALSE(compactPixels.empty());
+
+  textBox->width = 400.0f;
+  doc->notifyChange({layer}, /*layoutChanged=*/true);
+  EXPECT_EQ(text->layoutBounds().width, textBoundsBefore.width);
+  EXPECT_EQ(text->layoutBounds().height, textBoundsBefore.height);
+  checkAnchor(400.0f);
+
+  auto widePixels = readScenePixels();
+  ASSERT_EQ(widePixels.size(), compactPixels.size());
+  int changedPixels = 0;
+  for (size_t offset = 0; offset < compactPixels.size(); offset += 4) {
+    if (compactPixels[offset] != widePixels[offset] ||
+        compactPixels[offset + 1] != widePixels[offset + 1] ||
+        compactPixels[offset + 2] != widePixels[offset + 2] ||
+        compactPixels[offset + 3] != widePixels[offset + 3]) {
+      changedPixels++;
+    }
+  }
+  EXPECT_GT(changedPixels, 100);
 }
 
 CLI_TEST(PAGXTextureFilterCliTest, ZeroSizeAndRangeClamp) {
