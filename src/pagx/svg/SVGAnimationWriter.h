@@ -190,6 +190,11 @@ class SVGAnimationWriter {
     return _budget.failed || (_budget.shared != nullptr && _budget.shared->failed());
   }
 
+  /** Returns the configured proof budget so effect attributes compile under the same limits. */
+  const SVGTrackBudget& TrackBudget() const {
+    return _budget;
+  }
+
   /**
    * Resolves the source clock of one binding into the timing a sampled leaf track must carry, so
    * offsets, loop repetition, ping-pong mirroring and paused state reach every output track.

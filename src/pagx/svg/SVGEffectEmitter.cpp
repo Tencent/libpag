@@ -1229,7 +1229,8 @@ bool CompileSVGEffectAttributes(const SVGNativeEffectPlan& plan, SVGTrackBudget*
   for (const auto& binding : plan.bindings) {
     if (!std::isfinite(binding.residualAllowance) || binding.residualAllowance <= 0 ||
         binding.componentCount == 0) {
-      budget->reject("Effect attribute lacks a positive full-output residual allowance.");
+      budget->reject("Effect attribute '" + binding.attribute +
+                     "' lacks a positive full-output residual allowance.");
       return false;
     }
     const auto remaining = 1.0 / 255 - plan.maxChannelResidual;
@@ -1256,8 +1257,8 @@ bool CompileSVGEffectAttributes(const SVGNativeEffectPlan& plan, SVGTrackBudget*
     budget->colorTolerance = colorTolerance;
     budget->alphaTolerance = alphaTolerance;
     if (!passed) {
-      budget->reject(
-          "Effect attribute failed its shared whole-interval or serialized reconstruction proof.");
+      budget->reject("Effect attribute '" + binding.attribute +
+                     "' failed its shared whole-interval or serialized reconstruction proof.");
       return false;
     }
     attributes.push_back(std::move(attribute));
@@ -1276,9 +1277,14 @@ static bool ValidEffectTrackTargets(const SVGNativeEffectPlan& plan,
       return false;
     bool matched = false;
     for (const auto& binding : plan.bindings) {
-      if (binding.targetId == track.outputIdentity && binding.attribute == track.attributeName &&
-          binding.componentCount == track.context->count) {
-        matched = true;
+      if (binding.targetId != track.outputIdentity || binding.attribute != track.attributeName ||
+          binding.componentCount != track.context->count)
+        continue;
+      for (const auto& primitive : plan.primitives) {
+        if (primitive.id != track.outputIdentity) continue;
+        for (const auto& attribute : primitive.attributes) {
+          if (attribute.first == track.attributeName) matched = true;
+        }
         break;
       }
     }

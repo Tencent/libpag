@@ -1448,6 +1448,9 @@ class SVGWriter {
   enum class EffectDefsResult { Unavailable, Emitted, Rejected };
   EffectDefsResult writeNativeEffectDefs(const Layer* layer, std::string* filterId);
   EffectDefsResult rejectNativeEffectDefs(const Layer* layer, const std::string& reason);
+  // Compiles every plan binding through the prepared writer's expression compiler.
+  bool compileEffectTracks(const SVGNativeEffectPlan& plan,
+                           std::vector<SVGEffectCompiledAttribute>* tracks, std::string* reason);
   tgfx::Rect effectSourceBounds(const SVGInstanceLayerSnapshot& snapshot) const;
 
   // Mask / clip-path defs
@@ -3030,27 +3033,49 @@ std::string SVGWriter::writeFilterAndStyleDefs(const std::vector<LayerFilter*>& 
 // SVGWriter – native effect defs
 //==============================================================================
 
-static bool EffectSourceAnimated(const SVGAnimationPlan* plan, const std::string& instancePath,
-                                 const Node* source) {
-  if (plan == nullptr || source == nullptr) {
-    return false;
+// A playing effect channel must land on an emitted primitive attribute; dropping it silently would
+// freeze the source animation without an equivalent SVG track.
+static bool EffectChannelsHaveTargets(const SVGNativeEffectPlan& plan,
+                                      const SVGInstanceLayerSnapshot& layer,
+                                      const SVGFrameSnapshot& frame,
+                                      const SVGAnimationPlan* animation) {
+  if (animation == nullptr) {
+    return true;
   }
-  const auto* bindings = plan->BindingsFor(instancePath, source);
-  return bindings != nullptr && !bindings->empty();
-}
-
-static bool EffectsAnimate(const SVGAnimationPlan* plan, const SVGInstanceLayerSnapshot& layer) {
-  for (const auto& snapshot : layer.filterSnapshots) {
-    if (EffectSourceAnimated(plan, layer.instancePath, snapshot.source)) {
-      return true;
+  const std::vector<SVGEffectSnapshot>* groups[] = {&layer.filterSnapshots, &layer.styleSnapshots};
+  for (const auto* group : groups) {
+    for (const auto& snapshot : *group) {
+      if (snapshot.source == nullptr ||
+          !frame.IsBindingEndpoint(layer.instancePath, snapshot.source, snapshot.runtimeEndpoint)) {
+        continue;
+      }
+      const auto* bindings = animation->BindingsFor(layer.instancePath, snapshot.source);
+      if (bindings == nullptr) {
+        continue;
+      }
+      for (const auto& binding : *bindings) {
+        if (!binding.playing || binding.channel == nullptr) {
+          continue;
+        }
+        bool covered = false;
+        for (const auto& attribute : plan.bindings) {
+          for (const auto& input : attribute.inputs) {
+            if (input.channel == binding.channel) {
+              covered = true;
+              break;
+            }
+          }
+          if (covered) {
+            break;
+          }
+        }
+        if (!covered) {
+          return false;
+        }
+      }
     }
   }
-  for (const auto& snapshot : layer.styleSnapshots) {
-    if (EffectSourceAnimated(plan, layer.instancePath, snapshot.source)) {
-      return true;
-    }
-  }
-  return false;
+  return true;
 }
 
 static bool EffectPlanIsNative(const SVGNativeEffectPlan& plan) {
@@ -3110,11 +3135,12 @@ SVGWriter::EffectDefsResult SVGWriter::writeNativeEffectDefs(const Layer* layer,
   }
   const auto* animation =
       _context->session == nullptr ? nullptr : _context->session->animationPlan();
-  // Only a time-invariant source and effect stack can prove one full-time bounds and static
-  // attribute values; animated effects stay on the legacy path until tracks are wired.
-  if (EffectsAnimate(animation, *snapshot) || HasNodeAnimation(_animWriter, layer)) {
+  // Only effect attributes are compiled into tracks; a moving layer changes its filter region over
+  // time, and the source bounds below are certified for the initial frame only.
+  const bool contentAnimated = HasNodeAnimation(_animWriter, layer);
+  if (contentAnimated) {
     return rejectNativeEffectDefs(
-        layer, "the effect or layer subtree animates and only static native effects are wired.");
+        layer, "the layer content animates so one full-time source bound is unproved.");
   }
   auto bounds = effectSourceBounds(*snapshot);
   if (bounds.isEmpty()) {
@@ -3139,13 +3165,17 @@ SVGWriter::EffectDefsResult SVGWriter::writeNativeEffectDefs(const Layer* layer,
   context.maxDocumentScale = documentMatrix.isFinite() ? documentMatrix.getMaxScale() : 0;
   context.frame = _context->initialFrame.get();
   context.animation = animation;
-  context.inputs.fullTimeComplete = true;
+  // The bounds proof above is the reason the source is complete for the whole time range.
+  context.inputs.fullTimeComplete = !contentAnimated;
+  // The filter input is the same vector replay the static policy already certifies, so the effect
+  // adds no further source channel error of its own.
   context.inputs.channelResidual = 0;
-  // The prepared source is not an integer pixel grid and no source-owned viewport images exist,
-  // so kernel, sampling, style-input and spread proofs are deliberately left unavailable.
+  // The layer <g> that carries the filter is itself the source, so its content/contour cannot also
+  // be referenced as a viewport image, and no integer pixel grid, downsampling or spread evidence
+  // exists. Kernel, sampling, style-input and spread proofs stay unavailable rather than assumed.
+  context.inputs.viewportImages = false;
   context.inputs.sourcePixelGrid = false;
   context.inputs.noDownsampling = false;
-  context.inputs.viewportImages = false;
   std::vector<SVGNativeEffectPlan> plans = {};
   if (!snapshot->filters.empty()) {
     auto plan = BuildSVGNativeFilterPlan(*snapshot, context, _context->budget);
@@ -3174,15 +3204,63 @@ SVGWriter::EffectDefsResult SVGWriter::writeNativeEffectDefs(const Layer* layer,
     return rejectNativeEffectDefs(
         layer, "independent effect plans cannot compose into the single filter of one layer.");
   }
-  if (!EmitSVGNativeEffectPlan(*_defs, plans.front(), {}, &_animWriter, _context->budget)) {
+  auto& plan = plans.front();
+  // Animated attributes are only native once every playing channel reached a primitive target.
+  if (!EffectChannelsHaveTargets(plan, *snapshot, *_context->initialFrame, animation)) {
+    return rejectNativeEffectDefs(
+        layer, "an animated effect channel has no proved primitive attribute target.");
+  }
+  std::vector<SVGEffectCompiledAttribute> tracks = {};
+  std::string compileReason = {};
+  if (!compileEffectTracks(plan, &tracks, &compileReason)) {
+    if (_context->budget != nullptr && _context->budget->failed()) {
+      // An exhausted sample quota is an atomic export failure, not an approximable layer.
+      addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
+                     "' effect tracks exceed the shared export quota.",
+                 "effect-plan-budget", SVGDiagnosticAction::Rejected, layer);
+      _rejected = true;
+      return EffectDefsResult::Rejected;
+    }
+    return rejectNativeEffectDefs(layer, compileReason);
+  }
+  if (!EmitSVGNativeEffectPlan(*_defs, plan, tracks, &_animWriter, _context->budget)) {
     addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
                    "' native effect defs failed their emission contract.",
                "effect-plan-emit", SVGDiagnosticAction::Rejected, layer);
     _rejected = true;
     return EffectDefsResult::Rejected;
   }
-  *filterId = plans.front().filterId;
+  *filterId = plan.filterId;
   return EffectDefsResult::Emitted;
+}
+
+bool SVGWriter::compileEffectTracks(const SVGNativeEffectPlan& plan,
+                                    std::vector<SVGEffectCompiledAttribute>* tracks,
+                                    std::string* reason) {
+  if (plan.bindings.empty()) {
+    return true;
+  }
+  // A local proof budget keeps an unprovable attribute a layer-level rejection instead of failing
+  // the whole export; the accepted samples are still charged to the shared export quota below.
+  SVGTrackBudget local = _animWriter.TrackBudget();
+  local.shared = nullptr;
+  local.failed = false;
+  local.failureReason.clear();
+  local.instancePath = currentScopePath();
+  const auto before = local.totalSamples;
+  if (!CompileSVGEffectAttributes(plan, &local, tracks)) {
+    *reason = local.failureReason.empty()
+                  ? "the effect attributes lack a continuous reconstruction proof."
+                  : local.failureReason;
+    return false;
+  }
+  const auto used = local.totalSamples - before;
+  if (used > 0 &&
+      (_context->budget == nullptr || !_context->budget->consume(SVGBudgetKind::Samples, used))) {
+    *reason = "the effect tracks exceed the shared export sample quota.";
+    return false;
+  }
+  return true;
 }
 
 //==============================================================================
