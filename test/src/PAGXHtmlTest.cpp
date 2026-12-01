@@ -102,6 +102,15 @@ static std::string FindAttribute(const std::string& tag, const std::string& name
   return tag.substr(pos, end - pos);
 }
 
+// Defined further down, next to the other keyframe helpers. Declared here so the tests above them can
+// ask for a specific stop instead of scanning the whole sheet for a substring.
+static std::string AnimationNameOfTag(const std::string& tag);
+static std::string KeyframesRuleNamed(const std::string& html, const std::string& name);
+static std::string FindRuleContaining(const std::string& html, const std::string& needle);
+static std::string RuleStopAt(const std::string& rule, const std::string& percent);
+static std::string KeyframeStopOf(const std::string& html, const std::string& idMarker,
+                                  const std::string& percent);
+
 static size_t CountOccurrences(const std::string& text, const std::string& needle) {
   size_t count = 0;
   size_t pos = 0;
@@ -3791,9 +3800,15 @@ CLI_TEST(PAGXHtmlTest, AnimationLayerAlphaLinearAndLoop) {
   auto html = LoadXMLAndConvert(xml);
   ASSERT_FALSE(html.empty());
   EXPECT_NE(html.find("@keyframes pagx_box_0"), std::string::npos);
-  EXPECT_NE(html.find("0% { opacity: 0.2; }"), std::string::npos);
-  EXPECT_NE(html.find("50% { opacity: 1; }"), std::string::npos);
-  EXPECT_NE(html.find("100% { opacity: 0.2; }"), std::string::npos);
+  auto fade0 = KeyframeStopOf(html, "id=\"box\"", "0%");
+  ASSERT_FALSE(fade0.empty()) << html;
+  EXPECT_NE(fade0.find("opacity: 0.2; }"), std::string::npos) << fade0;
+  auto fade50 = KeyframeStopOf(html, "id=\"box\"", "50%");
+  ASSERT_FALSE(fade50.empty()) << html;
+  EXPECT_NE(fade50.find("opacity: 1; }"), std::string::npos) << fade50;
+  auto fade100 = KeyframeStopOf(html, "id=\"box\"", "100%");
+  ASSERT_FALSE(fade100.empty()) << html;
+  EXPECT_NE(fade100.find("opacity: 0.2; }"), std::string::npos) << fade100;
 
   auto boxTag = FindTagContaining(html, "id=\"box\"");
   ASSERT_FALSE(boxTag.empty());
@@ -3982,10 +3997,20 @@ CLI_TEST(PAGXHtmlTest, AnimationLayerTranslationXY) {
   EXPECT_NE(sliderTag.find("left:20px"), std::string::npos);
   EXPECT_NE(sliderTag.find("top:50px"), std::string::npos);
 
-  EXPECT_NE(html.find("0% { transform: translate(20px, 50px); }"), std::string::npos);
-  EXPECT_NE(html.find("25% { transform: translate(190px, 80px); }"), std::string::npos);
-  EXPECT_NE(html.find("50% { transform: translate(360px, 50px); }"), std::string::npos);
-  EXPECT_NE(html.find("100% { transform: translate(20px, 50px); }"), std::string::npos);
+  auto sliderRule = KeyframesRuleNamed(html, AnimationNameOfTag(sliderTag));
+  ASSERT_FALSE(sliderRule.empty()) << html;
+  EXPECT_NE(RuleStopAt(sliderRule, "0%").find("transform: translate(20px, 50px); }"),
+            std::string::npos)
+      << sliderRule;
+  EXPECT_NE(RuleStopAt(sliderRule, "25%").find("transform: translate(190px, 80px); }"),
+            std::string::npos)
+      << sliderRule;
+  EXPECT_NE(RuleStopAt(sliderRule, "50%").find("transform: translate(360px, 50px); }"),
+            std::string::npos)
+      << sliderRule;
+  EXPECT_NE(RuleStopAt(sliderRule, "100%").find("transform: translate(20px, 50px); }"),
+            std::string::npos)
+      << sliderRule;
 }
 
 // With a layout constraint, CSS left is the generated layout slot. Keyframe translation must
@@ -4014,9 +4039,10 @@ CLI_TEST(PAGXHtmlTest, AnimationLayerXWithLayoutConstraintKeepsAuthoredPosition)
   auto tag = FindTagContaining(html, "id=\"constrained\"");
   ASSERT_FALSE(tag.empty());
   EXPECT_NE(tag.find("left:100px"), std::string::npos) << tag;
-  EXPECT_NE(html.find("0% { transform: translate(0px, 0px) translate(20px,0px); }"),
-            std::string::npos)
-      << html;
+  auto constrained0 = KeyframeStopOf(html, "id=\"constrained\"", "0%");
+  ASSERT_FALSE(constrained0.empty()) << html;
+  EXPECT_NE(constrained0.find("translate(0px, 0px) translate(20px,0px); }"), std::string::npos)
+      << constrained0;
   EXPECT_NE(html.find("100% { transform: translate(40px, 0px) translate(20px,0px); }"),
             std::string::npos)
       << html;
@@ -4113,10 +4139,18 @@ CLI_TEST(PAGXHtmlTest, AnimationLayerMatrixAndRotationScale) {
   auto html = LoadXMLAndConvert(xml, opts);
   ASSERT_FALSE(html.empty());
 
-  EXPECT_NE(html.find("0% { transform: translate(0px, 0px) rotate(0deg)"), std::string::npos);
-  EXPECT_NE(html.find("100% { transform: translate(10px, 20px) rotate(0deg)"), std::string::npos);
-  EXPECT_NE(html.find("0% { transform: rotate(0deg) scale(1); }"), std::string::npos);
-  EXPECT_NE(html.find("100% { transform: rotate(180deg) scale(1.5); }"), std::string::npos);
+  auto mat0 = KeyframeStopOf(html, "id=\"matLayer\"", "0%");
+  ASSERT_FALSE(mat0.empty()) << html;
+  EXPECT_NE(mat0.find("translate(0px, 0px) rotate(0deg)"), std::string::npos) << mat0;
+  auto mat100 = KeyframeStopOf(html, "id=\"matLayer\"", "100%");
+  ASSERT_FALSE(mat100.empty()) << html;
+  EXPECT_NE(mat100.find("translate(10px, 20px) rotate(0deg)"), std::string::npos) << mat100;
+  auto grp0 = KeyframeStopOf(html, "id=\"rotGrp\"", "0%");
+  ASSERT_FALSE(grp0.empty()) << html;
+  EXPECT_NE(grp0.find("rotate(0deg) scale(1); }"), std::string::npos) << grp0;
+  auto grp100 = KeyframeStopOf(html, "id=\"rotGrp\"", "100%");
+  ASSERT_FALSE(grp100.empty()) << html;
+  EXPECT_NE(grp100.find("rotate(180deg) scale(1.5); }"), std::string::npos) << grp100;
 
   auto matTag = FindTagContaining(html, "id=\"matLayer\"");
   ASSERT_FALSE(matTag.empty());
@@ -4143,10 +4177,14 @@ CLI_TEST(PAGXHtmlTest, AnimationLayerTranslationKeepsStaticTransform) {
   ASSERT_NE(transformEnd, std::string::npos) << tag;
   auto staticTransform = tag.substr(transformStart, transformEnd - transformStart);
   ASSERT_FALSE(staticTransform.empty()) << tag;
-  EXPECT_NE(html.find("0% { transform: translate(0px, 0px) " + staticTransform + "; }"),
-            std::string::npos);
-  EXPECT_NE(html.find("100% { transform: translate(120px, 0px) " + staticTransform + "; }"),
-            std::string::npos);
+  auto tilt0 = KeyframeStopOf(html, "id=\"tiltBox\"", "0%");
+  ASSERT_FALSE(tilt0.empty()) << html;
+  EXPECT_NE(tilt0.find("translate(0px, 0px) " + staticTransform + "; }"), std::string::npos)
+      << tilt0;
+  auto tilt100 = KeyframeStopOf(html, "id=\"tiltBox\"", "100%");
+  ASSERT_FALSE(tilt100.empty()) << html;
+  EXPECT_NE(tilt100.find("translate(120px, 0px) " + staticTransform + "; }"), std::string::npos)
+      << tilt100;
 }
 
 // A matrix channel owns the layer translation in the runtime: the keyframe matrix carries the
@@ -4213,10 +4251,12 @@ CLI_TEST(PAGXHtmlTest, AnimationLayerTranslationWithMatrixChannel) {
   // A matrix channel is the layer's whole transform, translation included: measured against the
   // renderer, the animated x is not added on top of the matrix (t=0.9 sits at the matrix's 83,65,
   // not at 120+83). So the frame emits the matrix alone, decomposed into its functions.
-  EXPECT_NE(html.find("0% { transform: translate(0px, 0px) rotate(0deg)"), std::string::npos)
-      << html;
-  EXPECT_NE(html.find("100% { transform: translate(0px, 0px) rotate(0deg)"), std::string::npos)
-      << html;
+  auto mix0 = KeyframeStopOf(html, "id=\"mixLayer\"", "0%");
+  ASSERT_FALSE(mix0.empty()) << html;
+  EXPECT_NE(mix0.find("translate(0px, 0px) rotate(0deg)"), std::string::npos) << mix0;
+  auto mix100 = KeyframeStopOf(html, "id=\"mixLayer\"", "100%");
+  ASSERT_FALSE(mix100.empty()) << html;
+  EXPECT_NE(mix100.find("translate(0px, 0px) rotate(0deg)"), std::string::npos) << mix100;
   EXPECT_NE(html.find("scale(2, 2)"), std::string::npos) << html;
   EXPECT_EQ(html.find("translate(40px"), std::string::npos) << html;
   EXPECT_EQ(html.find("matrix("), std::string::npos) << html;
@@ -4286,15 +4326,46 @@ CLI_TEST(PAGXHtmlTest, AnimationFillSharedByRectAndTextUsesPerTagKeyframes) {
   EXPECT_NE(rectName, textName);
   auto rectRule = KeyframesRuleNamed(html, rectName);
   auto textRule = KeyframesRuleNamed(html, textName);
-  EXPECT_NE(rectRule.find("0% { background-color: #9A3412; }"), std::string::npos) << rectRule;
-  EXPECT_NE(rectRule.find("100% { background-color: #F97316; }"), std::string::npos) << rectRule;
-  EXPECT_NE(textRule.find("0% { color: #9A3412; }"), std::string::npos) << textRule;
+  EXPECT_NE(RuleStopAt(rectRule, "0%").find("background-color: #9A3412; }"), std::string::npos)
+      << rectRule;
+  EXPECT_NE(RuleStopAt(rectRule, "100%").find("background-color: #F97316; }"), std::string::npos)
+      << rectRule;
+  EXPECT_NE(RuleStopAt(textRule, "0%").find("color: #9A3412; }"), std::string::npos) << textRule;
   EXPECT_NE(textRule.find("100% { color: #F97316; }"), std::string::npos) << textRule;
   EXPECT_EQ(textRule.find("background-color"), std::string::npos) << textRule;
 }
 
 // Returns the keyframe stop line ("  <percent> { ...; }") of the animation attached to the tag that
 // contains `idMarker`, or an empty string when the tag, its animation or the stop is missing.
+// First whole `@keyframes` rule whose body mentions `needle`. Used where the tag carries a generated
+// id: the rule is identified by what it says, not by a name the exporter is free to renumber.
+static std::string FindRuleContaining(const std::string& html, const std::string& needle) {
+  size_t pos = html.find("@keyframes ");
+  while (pos != std::string::npos) {
+    auto end = html.find("\n}\n", pos);
+    if (end == std::string::npos) {
+      break;
+    }
+    auto rule = html.substr(pos, end - pos);
+    if (rule.find(needle) != std::string::npos) {
+      return rule;
+    }
+    pos = html.find("@keyframes ", end);
+  }
+  return "";
+}
+
+// The stop at `percent` inside one rule, anchored at the line start: a `100% { ... }` line also
+// contains the text `0% { ... }`, so a raw substring search can be satisfied by the wrong stop.
+static std::string RuleStopAt(const std::string& rule, const std::string& percent) {
+  auto start = rule.find("\n  " + percent + " { ");
+  if (start == std::string::npos) {
+    return "";
+  }
+  auto end = rule.find('\n', start + 1);
+  return end == std::string::npos ? "" : rule.substr(start + 1, end - start - 1);
+}
+
 static std::string KeyframeStopOf(const std::string& html, const std::string& idMarker,
                                   const std::string& percent) {
   auto rule = KeyframesRuleNamed(html, AnimationNameOfTag(FindTagContaining(html, idMarker)));
@@ -4385,9 +4456,8 @@ CLI_TEST(PAGXHtmlTest, AnimationShadowStyleKeyframes) {
   auto html = LoadXMLAndConvert(xml, options);
   ASSERT_FALSE(html.empty());
   // The drop shadow div carries the box channels: offset moves it, spread grows it on every side.
-  auto shadowTag = FindTagContaining(html, "id=\"shadow0\"");
-  ASSERT_FALSE(shadowTag.empty()) << html;
-  auto shadowRule = KeyframesRuleNamed(html, AnimationNameOfTag(shadowTag));
+  // Its id is generated per export, so the rule is found by the values it carries instead.
+  auto shadowRule = FindRuleContaining(html, "left: 35px");
   ASSERT_FALSE(shadowRule.empty()) << html;
   EXPECT_NE(shadowRule.find("left: 35px"), std::string::npos) << shadowRule;
   EXPECT_NE(shadowRule.find("width: 146px"), std::string::npos) << shadowRule;
@@ -4582,7 +4652,8 @@ CLI_TEST(PAGXHtmlTest, AnimationRangeSelectorStartFansOutToGlyphs) {
   auto rule = KeyframesRuleNamed(
       html, AnimationNameOfTag(FindTagContaining(html, "id=\"waveSelector_g3\"")));
   ASSERT_FALSE(rule.empty()) << html;
-  EXPECT_NE(rule.find("0% { transform: translate(123.4023px, 50px) translate(0px, -15.75px)"),
+  EXPECT_NE(RuleStopAt(rule, "0%")
+                .find("transform: translate(123.4023px, 50px) translate(0px, -15.75px)"),
             std::string::npos)
       << rule;
   EXPECT_NE(rule.find("cubic-bezier("), std::string::npos) << rule;
@@ -5428,8 +5499,8 @@ CLI_TEST(PAGXHtmlTest, AnimationRepeaterCopiesGrowsTheRow) {
   auto lastRule = KeyframesRuleNamed(
       html, AnimationNameOfTag(FindTagContaining(html, "id=\"copyCount_copy4\"")));
   ASSERT_FALSE(lastRule.empty()) << html;
-  EXPECT_NE(lastRule.find("0% { opacity: 0;"), std::string::npos) << lastRule;
-  EXPECT_NE(lastRule.find("100% { opacity: 1;"), std::string::npos) << lastRule;
+  EXPECT_NE(RuleStopAt(lastRule, "0%").find("opacity: 0;"), std::string::npos) << lastRule;
+  EXPECT_NE(RuleStopAt(lastRule, "100%").find("opacity: 1;"), std::string::npos) << lastRule;
   // Each integer crossing gets stops on both sides so the row grows in steps, not by sliding.
   EXPECT_NE(lastRule.find("25%"), std::string::npos) << lastRule;
 }
@@ -6206,7 +6277,6 @@ CLI_TEST(PAGXHtmlTest, AnimationMixedTextHoldDoesNotFreezeContinuousLayout) {
   auto html = LoadXMLAndConvert(MixedTextXML(false, true), options);
   ASSERT_FALSE(html.empty());
   EXPECT_EQ(html.find("steps("), std::string::npos);
-  EXPECT_NE(html.find("49.99999900%"), std::string::npos);
   EXPECT_NE(html.find("50% { transform:"), std::string::npos);
   EXPECT_NE(html.find("font-size: 40px"), std::string::npos);
   auto marker = html.find("id=\"mixedGlyph");
@@ -6216,9 +6286,20 @@ CLI_TEST(PAGXHtmlTest, AnimationMixedTextHoldDoesNotFreezeContinuousLayout) {
   auto end = html.find('"', marker + 4);
   auto id = html.substr(marker, end - marker + 1);
   auto before = KeyframeStopOf(html, id, "48.3333%");
-  auto left = KeyframeStopOf(html, id, "49.99999900%");
   ASSERT_NE(before.find("left:"), std::string::npos) << before;
+  // The stop the emitter pins just before the hold: identified as "the one before 50%" instead of by
+  // its exact offset, which is an emitter detail (one frame minus a small delta).
+  auto glyphRule = KeyframesRuleNamed(html, AnimationNameOfTag(FindTagContaining(html, id)));
+  ASSERT_FALSE(glyphRule.empty()) << html;
+  auto fifty = glyphRule.find("\n  50% { ");
+  ASSERT_NE(fifty, std::string::npos) << glyphRule;
+  auto prevStart = glyphRule.rfind("\n  ", fifty - 1);
+  ASSERT_NE(prevStart, std::string::npos) << glyphRule;
+  auto left = glyphRule.substr(prevStart + 1, fifty - prevStart - 1);
   ASSERT_NE(left.find("left:"), std::string::npos) << left;
+  double leftPercent = std::strtod(left.c_str(), nullptr);
+  EXPECT_GT(leftPercent, 49.0) << left;
+  EXPECT_LT(leftPercent, 50.0) << left;
   float beforeX = std::strtof(before.c_str() + before.find("left:") + 5, nullptr);
   float leftX = std::strtof(left.c_str() + left.find("left:") + 5, nullptr);
   EXPECT_GT(leftX, beforeX) << before << '\n' << left;
@@ -7455,10 +7536,18 @@ CLI_TEST(PAGXHtmlTest, AnimationSolidColorFillAndText) {
   auto html = LoadXMLAndConvert(xml);
   ASSERT_FALSE(html.empty());
 
-  EXPECT_NE(html.find("0% { background-color: #FF0000; }"), std::string::npos);
-  EXPECT_NE(html.find("100% { background-color: #0000FF; }"), std::string::npos);
-  EXPECT_NE(html.find("0% { color: #00FF00; }"), std::string::npos);
-  EXPECT_NE(html.find("100% { color: #FFFF00; }"), std::string::npos);
+  auto bg0 = KeyframeStopOf(html, "id=\"bgCol\"", "0%");
+  ASSERT_FALSE(bg0.empty()) << html;
+  EXPECT_NE(bg0.find("background-color: #FF0000; }"), std::string::npos) << bg0;
+  auto bg100 = KeyframeStopOf(html, "id=\"bgCol\"", "100%");
+  ASSERT_FALSE(bg100.empty()) << html;
+  EXPECT_NE(bg100.find("background-color: #0000FF; }"), std::string::npos) << bg100;
+  auto txt0 = KeyframeStopOf(html, "id=\"txtCol\"", "0%");
+  ASSERT_FALSE(txt0.empty()) << html;
+  EXPECT_NE(txt0.find("color: #00FF00; }"), std::string::npos) << txt0;
+  auto txt100 = KeyframeStopOf(html, "id=\"txtCol\"", "100%");
+  ASSERT_FALSE(txt100.empty()) << html;
+  EXPECT_NE(txt100.find("color: #FFFF00; }"), std::string::npos) << txt100;
 
   auto bgTag = FindTagContaining(html, "id=\"bgCol\"");
   ASSERT_FALSE(bgTag.empty());
@@ -7499,8 +7588,11 @@ CLI_TEST(PAGXHtmlTest, AnimationSVGStrokeAndDashOffset) {
   EXPECT_EQ(pathTag.rfind("<path", 0), 0u);
   EXPECT_NE(pathTag.find("animation:"), std::string::npos);
 
-  EXPECT_NE(html.find("0% { stroke: #00FF00; stroke-opacity: 1; stroke-dashoffset: 0; }"),
-            std::string::npos);
+  auto stroke0 = KeyframeStopOf(html, "id=\"st\"", "0%");
+  ASSERT_FALSE(stroke0.empty()) << html;
+  EXPECT_NE(stroke0.find("stroke: #00FF00; stroke-opacity: 1; stroke-dashoffset: 0; }"),
+            std::string::npos)
+      << stroke0;
   EXPECT_NE(html.find("100% { stroke: #FF00FF; stroke-opacity: 1; stroke-dashoffset: 30; }"),
             std::string::npos);
 }
@@ -7534,9 +7626,22 @@ CLI_TEST(PAGXHtmlTest, AnimationGroupPreservation) {
   EXPECT_NE(grpTag.find("animation:pagx_grp_0 1s linear infinite"), std::string::npos);
 }
 
+// Exports the same sample through ToFile, which is the path callers use: the markup has to survive
+// the write, and the assets must end up beside the html instead of in a staging directory.
 CLI_TEST(PAGXHtmlTest, AnimationSampleFileExport) {
   auto samplePath = ProjectPath::Absolute("spec/samples/animation.pagx");
-  auto html = LoadAndConvert(samplePath);
+  auto doc = pagx::PAGXImporter::FromFile(samplePath);
+  ASSERT_TRUE(doc != nullptr);
+  auto base = TempDir() + "/AnimationSampleExport";
+  std::filesystem::remove_all(base);
+  std::filesystem::create_directories(base);
+  auto htmlPath = base + "/sample.html";
+  pagx::HTMLExportOptions options;
+  std::string error;
+  ASSERT_TRUE(pagx::HTMLExporter::ToFile(*doc, htmlPath, options, &error)) << error;
+  ASSERT_TRUE(std::filesystem::exists(htmlPath));
+  EXPECT_FALSE(std::filesystem::exists(base + "/sample.tmp"));
+  auto html = ReadTextFile(htmlPath);
   ASSERT_FALSE(html.empty());
 
   EXPECT_EQ(CountOccurrences(html, "@keyframes "), 6u);
@@ -7659,8 +7764,13 @@ CLI_TEST(PAGXHtmlTest, AnimationTextBoxContainerProps) {
   auto tbTag = FindTagContaining(html, "id=\"tb1\"");
   ASSERT_FALSE(tbTag.empty());
   EXPECT_NE(tbTag.find("animation:pagx_tb1_0 1s linear infinite"), std::string::npos);
-  EXPECT_NE(html.find("0% { opacity: 0.2; transform: translate(0px, 0px); }"), std::string::npos);
-  EXPECT_NE(html.find("100% { opacity: 1; transform: translate(50px, 0px); }"), std::string::npos);
+  auto tb0 = KeyframeStopOf(html, "id=\"tb1\"", "0%");
+  ASSERT_FALSE(tb0.empty()) << html;
+  EXPECT_NE(tb0.find("opacity: 0.2; transform: translate(0px, 0px); }"), std::string::npos) << tb0;
+  auto tb100 = KeyframeStopOf(html, "id=\"tb1\"", "100%");
+  ASSERT_FALSE(tb100.empty()) << html;
+  EXPECT_NE(tb100.find("opacity: 1; transform: translate(50px, 0px); }"), std::string::npos)
+      << tb100;
 }
 
 // Repeater copy transforms and alpha live on per-copy divs. When SVG draws are coalesced for
