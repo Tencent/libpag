@@ -6698,6 +6698,62 @@ static bool HasUnshapedText(const std::vector<Element*>& elements) {
   return false;
 }
 
+// A modifier-only TextBox contributes padding that the layout pass applies to the authored string
+// position; prepared draws do not carry it, so the vector text writer must own the box scope.
+static bool HasPaddingTextBox(const std::vector<Element*>& elements) {
+  for (const auto* element : elements) {
+    if (element == nullptr) {
+      continue;
+    }
+    if (element->nodeType() == NodeType::TextBox) {
+      const auto* box = static_cast<const TextBox*>(element);
+      if (box->elements.empty() &&
+          (box->padding.left != 0 || box->padding.top != 0 || box->padding.right != 0 ||
+           box->padding.bottom != 0)) {
+        return true;
+      }
+      if (HasPaddingTextBox(box->elements)) {
+        return true;
+      }
+    } else if (element->nodeType() == NodeType::Group) {
+      if (HasPaddingTextBox(static_cast<const Group*>(element)->elements)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Native text keeps the readable string and the run's enclosing transforms; prepared draws bake
+// both into positioned glyphs, so a TextBox scope stays with the vector text writer.
+static bool HasShapedTextInTextBox(const std::vector<Element*>& elements, bool inTextBox) {
+  for (const auto* element : elements) {
+    if (element == nullptr) {
+      continue;
+    }
+    switch (element->nodeType()) {
+      case NodeType::TextBox:
+        if (HasShapedTextInTextBox(static_cast<const TextBox*>(element)->elements, true)) {
+          return true;
+        }
+        break;
+      case NodeType::Text:
+        if (inTextBox && !static_cast<const Text*>(element)->glyphRuns.empty()) {
+          return true;
+        }
+        break;
+      case NodeType::Group:
+        if (HasShapedTextInTextBox(static_cast<const Group*>(element)->elements, inTextBox)) {
+          return true;
+        }
+        break;
+      default:
+        break;
+    }
+  }
+  return false;
+}
+
 bool SVGWriter::canEmitPreparedContents(const Layer* layer) const {
   if (layer == nullptr || layer->composition != nullptr || _doc == nullptr) {
     return false;
@@ -6709,7 +6765,12 @@ bool SVGWriter::canEmitPreparedContents(const Layer* layer) const {
   // shaping, line layout, modifiers, paths and the authored-string text forms, while prepared draws
   // exist to carry shaped glyph verbs.
   bool contentAnimated = HasContentAnimation(_animWriter, layer);
-  if (!contentAnimated && HasUnshapedText(layer->contents)) {
+  if (HasPaddingTextBox(layer->contents)) {
+    return false;
+  }
+  if (!contentAnimated &&
+      (HasUnshapedText(layer->contents) ||
+       (_nativeText && HasShapedTextInTextBox(layer->contents, false)))) {
     return false;
   }
   if (!contentAnimated) {

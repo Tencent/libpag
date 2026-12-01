@@ -58,6 +58,41 @@ namespace pagx {
 static std::vector<float> BuildDashPattern(const Stroke* stroke);
 static std::string DisplayP3ColorString(const tgfx::Color& color);
 
+// The runtime converts authored DisplayP3 colors to sRGB before preparing draws, so the prepared
+// snapshot cannot recover the authored space; consult the authored painter when writing a static
+// color value.
+static const ColorSource* AuthoredColorSource(const Node* painter) {
+  if (painter == nullptr) {
+    return nullptr;
+  }
+  if (painter->nodeType() == NodeType::Fill) {
+    return static_cast<const Fill*>(painter)->color;
+  }
+  if (painter->nodeType() == NodeType::Stroke) {
+    return static_cast<const Stroke*>(painter)->color;
+  }
+  return nullptr;
+}
+
+static bool IsGradientSource(const ColorSource* source) {
+  if (source == nullptr) {
+    return false;
+  }
+  switch (source->nodeType()) {
+    case NodeType::LinearGradient:
+    case NodeType::RadialGradient:
+    case NodeType::ConicGradient:
+    case NodeType::DiamondGradient:
+      return true;
+    default:
+      return false;
+  }
+}
+
+static tgfx::Color AuthoredP3Color(const Color& color) {
+  return {color.red, color.green, color.blue, color.alpha};
+}
+
 // A plain family name stays unquoted so the attribute reads like the authored value; anything with
 // CSS-significant characters is quoted and escaped so it cannot break out of the attribute.
 static std::string QuoteFontFamily(const std::string& family) {
@@ -487,13 +522,25 @@ bool SVGPreparedEmitter::emitStops(const tgfx::VectorColorSnapshot& source) {
     defs->addRequiredAttribute("offset", position);
     defs->addRequiredAttribute("stop-color", ColorString(color));
     defs->addRequiredAttribute("stop-opacity", std::clamp(color.alpha, 0.0f, 1.0f));
-    bool displayP3 = index < source.colorSpaces.size()
-                         ? source.colorSpaces[index] == tgfx::VectorColorSpace::DisplayP3
-                         : source.colorSpace == tgfx::VectorColorSpace::DisplayP3;
-    if (displayP3) {
-      std::string style =
-          "stop-color:" + ColorString(color) + ";stop-color:" + DisplayP3ColorString(color) +
-          ";stop-opacity:" + FloatToString(std::clamp(color.alpha, 0.0f, 1.0f)) + ";";
+    std::string p3Value = {};
+    if (index < source.colorSpaces.size() &&
+        source.colorSpaces[index] == tgfx::VectorColorSpace::DisplayP3) {
+      p3Value = DisplayP3ColorString(color);
+    } else {
+      const auto* authoredSource = AuthoredColorSource(currentPainter);
+      if (IsGradientSource(authoredSource)) {
+        const auto* gradient = static_cast<const Gradient*>(authoredSource);
+        if (gradient->colorStops.size() == source.colors.size() && index < gradient->colorStops.size() &&
+            gradient->colorStops[index] != nullptr &&
+            gradient->colorStops[index]->color.colorSpace == ColorSpace::DisplayP3) {
+          p3Value = DisplayP3ColorString(AuthoredP3Color(gradient->colorStops[index]->color));
+        }
+      }
+    }
+    if (!p3Value.empty()) {
+      std::string style = "stop-color:" + ColorString(color) + ";stop-color:" + p3Value +
+                          ";stop-opacity:" + FloatToString(std::clamp(color.alpha, 0.0f, 1.0f)) +
+                          ";";
       defs->addAttribute("style", style);
     }
     defs->closeElementSelfClosing();
@@ -601,6 +648,14 @@ bool SVGPreparedEmitter::preparePaint(const tgfx::VectorPaintSnapshot& snapshot,
     value->alpha *= std::clamp(color.alpha, 0.0f, 1.0f);
     if (source.colorSpace == tgfx::VectorColorSpace::DisplayP3) {
       value->p3Value = DisplayP3ColorString(color);
+    } else if (!hasPainterAnimates(currentPainter != nullptr &&
+                                   currentPainter->nodeType() == NodeType::Stroke)) {
+      const auto* authoredSource = AuthoredColorSource(currentPainter);
+      if (authoredSource != nullptr && authoredSource->nodeType() == NodeType::SolidColor &&
+          static_cast<const SolidColor*>(authoredSource)->color.colorSpace == ColorSpace::DisplayP3) {
+        value->p3Value =
+            DisplayP3ColorString(AuthoredP3Color(static_cast<const SolidColor*>(authoredSource)->color));
+      }
     }
     return true;
   }
