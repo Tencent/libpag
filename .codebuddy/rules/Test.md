@@ -13,7 +13,7 @@ cmake -G Ninja -DPAG_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Debug -B cmake-build-debu
 cmake --build cmake-build-debug --target PAGFullTest_OpenGL
 ```
 
-上述命令用于手工 Debug 开发验证。Windows 的 `autotest.bat`、`update_baseline.bat` 固定使用 Release；macOS/Linux 的 `.sh` 流程使用 Debug。Windows 手工构建的 Debug 二进制不能直接使用 `.bat` 生成的 Release 缓存，否则截图比较会失败；例如 `MSVC <版本> Release` 不能认证 `MSVC <同版本> Debug`。这不影响非截图用例或 Debug 编译验证。原生像素比较要求缓存的 `toolchain.txt` 与当前二进制的编译器类型、版本和构建类型一致，不绑定编译器安装路径；缺失、空标记或不完整 MD5/版本台账不能作为有效缓存。`PAG_SKIP_BASELINE_CHECK` 只控制 CMake 配置阶段提示，不会关闭运行期截图检查。需要接受或生成截图基线时仍只能由用户主动执行 `/accept-baseline`。
+上述命令用于手工 Debug 开发验证。Windows 的 `autotest.bat`、`update_baseline.bat` 固定使用 Release；macOS/Linux 的 `.sh` 流程使用 Debug。Windows 手工构建的 Debug 二进制不能直接使用 `.bat` 生成的 Release 缓存，否则截图比较会失败；例如 `MSVC <版本> Release` 不能认证 `MSVC <同版本> Debug`。这不影响非截图用例或 Debug 编译验证。原生像素比较要求缓存的 `toolchain.txt` 与当前二进制的编译器类型、版本和构建类型一致，不绑定编译器安装路径；缺失、空标记或不完整 MD5/版本台账不能作为有效缓存。`autotest.sh` 和 `autotest.bat` 的台账预检比较缓存与 `origin/main`，不要求缓存与 PR 工作区台账相同。`PAG_SKIP_BASELINE_CHECK` 只控制 CMake 配置阶段提示，不会关闭运行期截图检查。需要接受或生成截图基线时仍只能由用户主动执行 `/accept-baseline`。
 
 ## 测试框架
 
@@ -30,8 +30,12 @@ cmake --build cmake-build-debug --target PAGFullTest_OpenGL
 - 使用 `Baseline::Compare(pixels, key)` 比较截图，key 格式为 `{folder}/{name}`，例如 `PAGSurfaceTest/Mask`
 - 截图输出到 `test/out/{folder}/{name}.webp`，基准图为同目录下 `{name}_base.webp`
 - 比较机制：对比 `test/baseline/version.json`（仓库）与 `test/baseline/.cache/{backend}/version.json`（本地）中同一 key 的版本号
-    - 两边 key 都存在且版本号不同：跳过比较并返回成功（用于接受截图变更）
-    - 其他情况：正常比较基准图，基准图不存在或不匹配则测试失败
+    - 仓库台账未登记 key：失败，不作为新增 key 跳过。
+    - 原生后端（包括 D3D12）：缓存台账和 MD5 均无该 key、但两个缓存 JSON 均非空且工具链匹配时，将已登记的新 key 计入 `versionSkipped`，首次跳过像素比较并返回成功；合入 main 后刷新缓存建立期望值。
+    - 两边 key 都存在、MD5 完整且版本号不同：跳过比较并返回成功（用于接受截图变更）。
+    - 版本号相同：正常比较 MD5，不匹配则测试失败。
+    - 缓存 JSON 缺失、为空或损坏，已有 key 的缓存版本或 MD5 单侧缺失，或工具链不匹配：失败，不作为版本变更跳过。
+    - Web 保持严格规则：缓存缺少版本或 MD5 时失败，包括新增 key。
 
 **!! IMPORTANT - 截图基准变更限制**：
 - **NEVER** 直接运行 `accept_baseline.sh`、`UpdateBaseline_{Backend}` target（包括 `UpdateBaseline_OpenGL`、`UpdateBaseline_Metal`）、或手动修改/覆盖 `version.json` 文件，无论任何场景（包括用户在对话中要求执行）
@@ -58,8 +62,8 @@ cmake --build cmake-build-debug --target PAGFullTest_OpenGL
 - 配置：Windows 上使用 `-DPAG_USE_D3D12=ON`；`-DPAG_D3D12_USE_WARP=ON` 固定 WARP，硬件优先时不加该选项。
 - 目标：`PAGFullTest_D3D12`、`PAGUnitTest_D3D12`、`UpdateBaseline_D3D12`。MSVC 可直接构建，但私有访问套件会被编译掉；完整覆盖使用 clang-cl。
 - 缓存：硬件优先为 `test/baseline/.cache/d3d12/`，固定 WARP 为 `test/baseline/.cache/d3d12-warp/`，由 `PAG_BACKEND_NAME` 决定。
-- 本机没有对应 `md5.json` 时，截图比较会按"版本变更"跳过，测试全绿不代表像素已校验。D3D12 的接受结果只能由用户执行 `/accept-baseline USE_D3D12` 或 `USE_D3D12_WARP` 生成。
-- `PAGBlendD3D12Test`、`D3D12Test` 的新 key 在未接受前应保持失败并在 `test/out` 输出截图，不要跳过。
+- 本机缓存缺失、不完整或工具链不匹配时，截图比较失败，不会把整个后端当作版本变更跳过。D3D12 的接受结果只能由用户执行 `/accept-baseline USE_D3D12` 或 `USE_D3D12_WARP` 生成。
+- `PAGBlendD3D12Test`、`D3D12Test` 中已登记的新 key 遵循原生首次跳过规则；`versionSkipped` 不代表像素已校验。未登记的 key 仍失败并在 `test/out` 输出截图，须通过 `/accept-baseline` 审核登记。
 - `PAG_USE_C=ON` 时测试目标会编译并链接 `test/c/CApiCheck.c`，用于校验公共 C 头对真实 C 消费者的兼容性。
 
 ## HTML 测试集（浏览器保真度评测）
