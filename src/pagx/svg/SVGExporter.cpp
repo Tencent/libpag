@@ -193,6 +193,9 @@ struct SVGLayoutOwnership {
   // The document-level flag follows the layout products: a document whose nodes were never
   // written must stay "not laid out" so a later consumer re-measures instead of reading NaN.
   std::vector<std::pair<PAGXDocument*, bool>> claimedDocuments = {};
+  // Layout rewrites the document's font config from the export options; the authored document
+  // must keep its own config after this export scope ends.
+  std::vector<std::pair<PAGXDocument*, FontConfig>> claimedFontConfigs = {};
 
   ~SVGLayoutOwnership() {
     clear();
@@ -203,6 +206,7 @@ struct SVGLayoutOwnership {
       return;
     }
     claimedDocuments.emplace_back(document, document->isLayoutApplied());
+    claimedFontConfigs.emplace_back(document, document->fontConfig());
     for (auto& node : document->nodes) {
       if (node == nullptr) {
         continue;
@@ -245,6 +249,10 @@ struct SVGLayoutOwnership {
       entry.first->setLayoutApplied(entry.second);
     }
     claimedDocuments.clear();
+    for (auto& entry : claimedFontConfigs) {
+      entry.first->fontConfig() = entry.second;
+    }
+    claimedFontConfigs.clear();
   }
 
   static LayoutNode* layoutNodeOf(Node* node) {
@@ -992,6 +1000,14 @@ class SVGWriter {
     // output. A wrong picture is worse than a baked one.
     applyRepeaterCopiesOverrides(elements);
     std::vector<Element*> resolved = _resolver.resolve(elements);
+    if (_resolver.status() == ResolveStatus::Failed) {
+      // An empty result is indistinguishable from a valid empty scope; a failed resolution must
+      // stop the export instead of silently dropping the authored content.
+      addWarning("modifier resolution failed; the layer has no complete vector output.",
+                 "modifier-resolve-failed", SVGDiagnosticAction::Rejected);
+      _rejected = true;
+      return {};
+    }
     for (auto* element : resolved) {
       _elementScopes[element] = &elements;
     }

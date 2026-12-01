@@ -5183,12 +5183,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_BestEffortFreezesBakedChannel) {
 // must not claim a native SMIL output.
 PAGX_TEST(PAGXSVGTest, SVGExport_BakedChannelDescriptorsStayRejected) {
   const std::pair<pagx::NodeType, const char*> channels[] = {
-      {pagx::NodeType::ConicGradient, "center.x"},
-      {pagx::NodeType::DiamondGradient, "radius"},
-      {pagx::NodeType::BackgroundBlurStyle, "blurX"},
-      {pagx::NodeType::GlassStyle, "frost"},
-      {pagx::NodeType::NoiseStyle, "density"},
-      {pagx::NodeType::NoiseFilter, "opacity"},
+      {pagx::NodeType::ConicGradient, "center.x"},    {pagx::NodeType::DiamondGradient, "radius"},
+      {pagx::NodeType::BackgroundBlurStyle, "blurX"}, {pagx::NodeType::GlassStyle, "frost"},
+      {pagx::NodeType::NoiseStyle, "density"},        {pagx::NodeType::NoiseFilter, "opacity"},
   };
   for (const auto& entry : channels) {
     auto descriptor = pagx::DescribeSVGChannel(entry.first, entry.second);
@@ -5725,9 +5722,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimLinearGradientEndpointsSharedByPainters) {
   EXPECT_EQ(svg.find("attributeName=\"x1\""), std::string::npos);
 }
 
-// M4.3: radial centre and radius tracks animate cx / cy / r, and negative radius samples are
-// clamped because SVG rejects a negative r.
-PAGX_TEST(PAGXSVGTest, SVGExport_AnimRadialGradientCenterAndClampedRadius) {
+// A radial radius track that reaches a negative value is invalid input; SVG and the bake path
+// cannot represent it, so the export must reject instead of clamping to a different gradient.
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimNegativeRadialGradientRejected) {
   auto doc = pagx::PAGXDocument::Make(100, 100);
   auto* layer = doc->makeNode<pagx::Layer>("layer");
   auto* rect = doc->makeNode<pagx::Rectangle>("rect");
@@ -5758,12 +5755,14 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimRadialGradientCenterAndClampedRadius) {
   radius->keyframes.push_back({60, -0.5f, pagx::KeyframeInterpolationType::Linear, {}, {}});
   AttachTimeline(layer, "anim");
 
-  auto svg = pagx::SVGExporter::ToSVG(*doc);
-  EXPECT_NE(svg.find("attributeName=\"cx\""), std::string::npos);
-  EXPECT_NE(svg.find("values=\"0.25;0.75\""), std::string::npos);
-  EXPECT_NE(svg.find("attributeName=\"r\""), std::string::npos);
-  EXPECT_NE(svg.find("values=\"0.5;0;0\""), std::string::npos) << svg;
-  EXPECT_EQ(svg.find("values=\"0.5;-0.5\""), std::string::npos);
+  std::vector<std::string> warnings;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, {}, &warnings);
+  EXPECT_TRUE(svg.empty()) << svg;
+  bool reported = false;
+  for (const auto& warning : warnings) {
+    reported = reported || warning.find("negative") != std::string::npos;
+  }
+  EXPECT_TRUE(reported) << (warnings.empty() ? "no warnings" : warnings[0]);
 }
 
 // M4.3: a gradient that is already degenerate before the animation starts keeps the static
@@ -7630,8 +7629,21 @@ PAGX_TEST(PAGXSVGTest, SVGAnimationCapabilitiesDocIsCurrent) {
                            << expectedPath;
 }
 
-// feTurbulence seed animation: the primitive keeps its static seed as the base value and carries
-// a seed track inside the open element.
+// Plan 4.10: an active noise algorithm is class B; a feTurbulence tag does not prove the rendered
+// result matches the runtime algorithm, so Strict rejects instead of emitting a fake track.
+static void ExpectBakedNoiseChannelRejected(const std::shared_ptr<pagx::PAGXDocument>& doc,
+                                            const char* channel) {
+  std::vector<std::string> warnings;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, {}, &warnings);
+  EXPECT_TRUE(svg.empty()) << svg;
+  bool reported = false;
+  for (const auto& warning : warnings) {
+    reported = reported || (warning.find(std::string("'") + channel + "'") != std::string::npos &&
+                            warning.find("finite-scene bake") != std::string::npos);
+  }
+  EXPECT_TRUE(reported) << (warnings.empty() ? "no warnings" : warnings.front());
+}
+
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimNoiseFilterSeed) {
   auto doc = MakeRectDocument();
   auto* noise = doc->makeNode<pagx::NoiseFilter>("noise");
@@ -7648,10 +7660,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimNoiseFilterSeed) {
   channel->keyframes.push_back({60, 4.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
   AttachTimeline(doc->layers[0], "anim");
 
-  auto svg = pagx::SVGExporter::ToSVG(*doc);
-  EXPECT_NE(svg.find("attributeName=\"seed\""), std::string::npos) << svg;
-  EXPECT_NE(svg.find("values=\"1;4\""), std::string::npos) << svg;
-  EXPECT_NE(svg.find("</feTurbulence>"), std::string::npos) << svg;
+  ExpectBakedNoiseChannelRejected(doc, "seed");
 }
 
 // F3: a ping-pong visibility track mirrors its discrete values and doubles the duration.
@@ -7829,7 +7838,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimDropShadowStyleColor) {
   EXPECT_NE(svg.find("0 0 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 0 1 0"), std::string::npos) << svg;
 }
 
-// M4.E: a noise style animates the same feTurbulence seed track as the filter.
+// M4.E: a noise style seed is part of the active noise algorithm, so it stays class B.
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimNoiseStyleSeed) {
   auto doc = MakeRectDocument();
   auto* noise = doc->makeNode<pagx::NoiseStyle>("noise");
@@ -7846,12 +7855,10 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimNoiseStyleSeed) {
   channel->keyframes.push_back({60, 5.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
   AttachTimeline(doc->layers[0], "anim");
 
-  auto svg = pagx::SVGExporter::ToSVG(*doc);
-  EXPECT_NE(svg.find("attributeName=\"seed\""), std::string::npos) << svg;
-  EXPECT_NE(svg.find("values=\"2;5\""), std::string::npos) << svg;
+  ExpectBakedNoiseChannelRejected(doc, "seed");
 }
 
-// M4.E: noise colour channels animate the feFlood that tints the turbulence.
+// M4.E: a noise colour channel only tints the active noise algorithm, so it stays class B.
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimNoiseColor) {
   auto doc = MakeRectDocument();
   auto* noise = doc->makeNode<pagx::NoiseFilter>("noise");
@@ -7871,9 +7878,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimNoiseColor) {
       {60, pagx::Color{0, 1, 0, 1}, pagx::KeyframeInterpolationType::Linear, {}, {}});
   AttachTimeline(doc->layers[0], "anim");
 
-  auto svg = pagx::SVGExporter::ToSVG(*doc);
-  EXPECT_NE(svg.find("attributeName=\"flood-color\""), std::string::npos) << svg;
-  EXPECT_NE(svg.find("values=\"#FF0000;#00FF00\""), std::string::npos) << svg;
+  ExpectBakedNoiseChannelRejected(doc, "color");
 }
 
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimNoiseDuoFirstColor) {
@@ -7895,8 +7900,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimNoiseDuoFirstColor) {
       {60, pagx::Color{0, 1, 0, 1}, pagx::KeyframeInterpolationType::Linear, {}, {}});
   AttachTimeline(doc->layers[0], "anim");
 
-  auto svg = pagx::SVGExporter::ToSVG(*doc);
-  EXPECT_NE(svg.find("attributeName=\"flood-color\""), std::string::npos) << svg;
+  ExpectBakedNoiseChannelRejected(doc, "firstColor");
 }
 
 // M4.E: a shadow style spread animates the feMorphology radius.
@@ -7953,7 +7957,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimShadowSpreadCrossingZeroRejected) {
   EXPECT_TRUE(reported) << (warnings.empty() ? "no warnings" : warnings[0]);
 }
 
-// M4.E: a noise size animation drives feTurbulence baseFrequency as 1/size.
+// M4.E: a noise size animation changes the active noise algorithm, so it stays class B.
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimNoiseSize) {
   auto doc = MakeRectDocument();
   auto* noise = doc->makeNode<pagx::NoiseStyle>("noise");
@@ -7970,10 +7974,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimNoiseSize) {
   channel->keyframes.push_back({60, 8.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
   AttachTimeline(doc->layers[0], "anim");
 
-  auto svg = pagx::SVGExporter::ToSVG(*doc);
-  EXPECT_NE(svg.find("attributeName=\"baseFrequency\""), std::string::npos) << svg;
-  EXPECT_NE(svg.find("values=\"0.25;0.2"), std::string::npos) << svg;
-  EXPECT_NE(svg.find("0.125\""), std::string::npos) << svg;
+  ExpectBakedNoiseChannelRejected(doc, "size");
 }
 
 // F14: two animations driving the same attribute resolve by runtime order, so the later

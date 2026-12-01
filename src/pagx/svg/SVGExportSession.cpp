@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cmath>
 #include <unordered_set>
+#include "pagx/nodes/AnimationObject.h"
 #include "pagx/nodes/AnimationTimeline.h"
 #include "pagx/nodes/Fill.h"
 #include "pagx/nodes/Gradient.h"
@@ -31,6 +32,7 @@
 #include "pagx/nodes/StateMachineTimeline.h"
 #include "pagx/nodes/Stroke.h"
 #include "pagx/nodes/Text.h"
+#include "pagx/nodes/TextBox.h"
 #include "pagx/runtime/AnimationEvaluator.h"
 #include "pagx/utils/ImageFormatUtils.h"
 #include "renderer/TextHolder.h"
@@ -272,6 +274,33 @@ class SnapshotDrawCollector : public tgfx::VectorDrawSink {
   std::string path = {};
   const Layer* source = nullptr;
 };
+
+void CollectElementOwners(const Layer* owner, const std::vector<Element*>& elements,
+                          std::unordered_map<const Node*, const Layer*>* owners) {
+  for (const auto* element : elements) {
+    if (element == nullptr) {
+      continue;
+    }
+    (*owners)[element] = owner;
+    if (element->nodeType() == NodeType::Group) {
+      CollectElementOwners(owner, static_cast<const Group*>(element)->elements, owners);
+    } else if (element->nodeType() == NodeType::TextBox) {
+      CollectElementOwners(owner, static_cast<const TextBox*>(element)->elements, owners);
+    }
+  }
+}
+
+void CollectRootLayerOwners(const std::vector<Layer*>& layers,
+                            std::unordered_map<const Node*, const Layer*>* owners) {
+  for (const auto* layer : layers) {
+    if (layer == nullptr) {
+      continue;
+    }
+    (*owners)[layer] = layer;
+    CollectElementOwners(layer, layer->contents, owners);
+    CollectRootLayerOwners(layer->children, owners);
+  }
+}
 
 }  // namespace
 
@@ -641,9 +670,10 @@ std::shared_ptr<SVGFrameSnapshot> SVGExportSession::buildActors() {
       // build does not have; such documents keep the lazy decode path instead of a false failure.
       ScopedImageResourceCache scopedResources(useResourceCache ? imageResources : nullptr, nullptr,
                                                scope.contextDoc);
-      instance->actors = scope.composition == nullptr
-                             ? LayerBuilder::BuildForRuntime(scope.contextDoc, true, &repeaterCopies)
-                             : LayerBuilder::BuildCompositionSubtree(scope.composition, true);
+      instance->actors =
+          scope.composition == nullptr
+              ? LayerBuilder::BuildForRuntime(scope.contextDoc, true, &repeaterCopies)
+              : LayerBuilder::BuildCompositionSubtree(scope.composition, true);
     }
     if (useResourceCache && !instance->actors.resourceFailures.empty()) {
       const auto& failure = instance->actors.resourceFailures.front();
@@ -819,55 +849,51 @@ bool SVGExportSession::selectDrivers(SVGFrameSnapshot* frame) {
     return report("animation-selection-failed", "root", document,
                   "The requested root animation selection is missing or host-driven.");
   }
+  // A root animation is driven by the timeline attached to the Layer that owns its target. A
+  // timeline on an unrelated Layer must not leak into the root driver, and nested offsets stay
+  // with the mounted Composition drivers below.
   {
-    // Root-document layers carry their own timelines too. The runtime evaluates an animation
-    // through the timeline attached to its layer, so the plan must inherit that timeline's
-    // evaluation offset and playing state instead of assuming the authored start.
-    std::unordered_map<std::string, const AnimationTimeline*> layerTimelines = {};
-    std::vector<const Layer*> pending = {};
-    std::unordered_set<const Layer*> visited = {};
-    for (auto* layer : document->layers) {
-      pending.push_back(layer);
-    }
-    while (!pending.empty()) {
-      auto* layer = pending.back();
-      pending.pop_back();
-      if (layer == nullptr || !visited.insert(layer).second) {
-        continue;
-      }
-      for (auto* child : layer->children) {
-        pending.push_back(child);
-      }
-      if (layer->composition != nullptr) {
-        for (auto* compLayer : layer->composition->layers) {
-          pending.push_back(compLayer);
-        }
-      }
-      for (const auto& timeline : layer->timelines) {
-        if (timeline == nullptr || timeline->timelineType() != TimelineType::Animation) {
-          continue;
-        }
-        const auto* animationTimeline = static_cast<const AnimationTimeline*>(timeline.get());
-        layerTimelines.emplace(animationTimeline->animationId, animationTimeline);
-      }
-    }
+    std::unordered_map<const Node*, const Layer*> owners = {};
+    CollectRootLayerOwners(document->layers, &owners);
     for (auto& driver : root->drivers) {
       if (driver.animation == nullptr) {
         continue;
       }
-      auto found = layerTimelines.find(driver.animation->id);
-      if (found == layerTimelines.end()) {
+      const auto* animation = static_cast<const Animation*>(driver.animation);
+      const AnimationTimeline* found = nullptr;
+      for (const auto* object : animation->objects) {
+        if (object == nullptr) {
+          continue;
+        }
+        auto owner = owners.find(document->findNode(object->target));
+        if (owner == owners.end()) {
+          continue;
+        }
+        for (const auto& timeline : owner->second->timelines) {
+          if (timeline == nullptr || timeline->timelineType() != TimelineType::Animation) {
+            continue;
+          }
+          const auto* candidate = static_cast<const AnimationTimeline*>(timeline.get());
+          if (candidate->animationId == animation->id) {
+            found = candidate;
+            break;
+          }
+        }
+        if (found != nullptr) {
+          break;
+        }
+      }
+      if (found == nullptr) {
         continue;
       }
       int64_t offsetUs = 0;
-      if (!FramesToUsChecked(found->second->evaluationOffset, driver.animation->frameRate,
-                            &offsetUs)) {
-        return report("animation-time-invalid", "root", driver.animation,
+      if (!FramesToUsChecked(found->evaluationOffset, animation->frameRate, &offsetUs)) {
+        return report("animation-time-invalid", "root", animation,
                       "An actual root layer timeline offset is outside safe bounds.");
       }
-      driver.timeline = found->second;
+      driver.timeline = found;
       driver.offsetUs = offsetUs;
-      driver.playing = found->second->playing;
+      driver.playing = found->playing;
     }
   }
   for (size_t index = 1; index < frame->instances.size(); index++) {

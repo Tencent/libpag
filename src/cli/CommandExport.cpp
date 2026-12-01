@@ -657,7 +657,20 @@ static int ExportToSVG(const ExportOptions& options) {
   svgOptions.animation.animationId = options.svgAnimationId;
   svgOptions.animation.policy = options.svgAnimationPolicy;
 
-  if (!SVGExporter::ToFile(*document, options.outputFile, svgOptions)) {
+  std::vector<std::string> svgWarnings = {};
+  std::vector<pagx::SVGDiagnostic> svgDiagnostics = {};
+  svgOptions.diagnostics = &svgDiagnostics;
+  auto written = SVGExporter::ToFile(*document, options.outputFile, svgOptions, &svgWarnings);
+  for (const auto& warning : svgWarnings) {
+    std::cerr << "pagx export: warning: " << warning << "\n";
+  }
+  if (!written) {
+    if (svgWarnings.empty()) {
+      for (const auto& diagnostic : svgDiagnostics) {
+        std::cerr << "pagx export: warning: " << diagnostic.reasonCode << ": " << diagnostic.message
+                  << "\n";
+      }
+    }
     std::cerr << "pagx export: error: failed to write '" << options.outputFile << "'\n";
     return 1;
   }

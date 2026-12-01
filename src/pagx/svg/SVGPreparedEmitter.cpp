@@ -18,10 +18,11 @@
 
 #include "SVGPreparedEmitter.h"
 #include <algorithm>
-#include <cmath>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <limits>
+#include "pagx/SystemFonts.h"
 #include "pagx/nodes/ColorStop.h"
 #include "pagx/nodes/Ellipse.h"
 #include "pagx/nodes/Fill.h"
@@ -34,7 +35,6 @@
 #include "pagx/nodes/SolidColor.h"
 #include "pagx/nodes/Stroke.h"
 #include "pagx/nodes/Text.h"
-#include "pagx/SystemFonts.h"
 #include "pagx/runtime/MatrixDecompose.h"
 #include "pagx/svg/SVGAnimationWriter.h"
 #include "pagx/svg/SVGExportSession.h"
@@ -571,8 +571,8 @@ bool SVGPreparedEmitter::preparePaint(const tgfx::VectorPaintSnapshot& snapshot,
                       true);
       }
       if (source.radius < 0) {
-        value->empty = true;
-        return true;
+        return report("prepared-gradient-invalid", "Prepared gradient radius must be non-negative.",
+                      true);
       }
       if (source.colors.size() == 1) {
         color = source.colors.front();
@@ -2184,8 +2184,8 @@ bool SVGPreparedEmitter::canEmitNativeText(const tgfx::VectorDrawOp& op, size_t 
   if (const auto* authored = authoredText(op.sourceTag); authored != nullptr) {
     for (const auto* authoredRun : authored->glyphRuns) {
       authoredPositions = authoredPositions ||
-                          (authoredRun != nullptr && (!authoredRun->positions.empty() ||
-                                                      !authoredRun->xOffsets.empty()));
+                          (authoredRun != nullptr &&
+                           (!authoredRun->positions.empty() || !authoredRun->xOffsets.empty()));
     }
   }
   bool multiLine = covered.size() > 1;
@@ -2196,8 +2196,8 @@ bool SVGPreparedEmitter::canEmitNativeText(const tgfx::VectorDrawOp& op, size_t 
   for (const auto* line : covered) {
     size_t localStart = line->ordinal - glyphIndex;
     auto lineOrigin = GlyphMatrix(run, localStart);
-    if (lineOrigin.getScaleX() != 1 || lineOrigin.getScaleY() != 1 ||
-        lineOrigin.getSkewX() != 0 || lineOrigin.getSkewY() != 0) {
+    if (lineOrigin.getScaleX() != 1 || lineOrigin.getScaleY() != 1 || lineOrigin.getSkewX() != 0 ||
+        lineOrigin.getSkewY() != 0) {
       return false;
     }
     for (size_t local = localStart; local < localStart + line->count; local++) {
@@ -2254,9 +2254,9 @@ bool SVGPreparedEmitter::emitNativeText(XMLBuilder& out, const tgfx::VectorDrawO
   bool authoredPositions = false;
   if (const auto* authored = authoredText(op.sourceTag); authored != nullptr) {
     for (const auto* candidate : authored->glyphRuns) {
-      authoredPositions = authoredPositions ||
-                          (candidate != nullptr && (!candidate->positions.empty() ||
-                                                    !candidate->xOffsets.empty()));
+      authoredPositions =
+          authoredPositions ||
+          (candidate != nullptr && (!candidate->positions.empty() || !candidate->xOffsets.empty()));
     }
   }
   bool pinGlyphs = authoredPositions || covered.size() > 1;

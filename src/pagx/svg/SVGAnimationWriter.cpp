@@ -4195,11 +4195,22 @@ bool SVGAnimationWriter::WriteGradientGeometryAnimates(XMLBuilder& out, const No
   }
   bool wrote = WriteChannelAnimate(out, gradient, "center.x", "cx");
   wrote = WriteChannelAnimate(out, gradient, "center.y", "cy") || wrote;
-  // A negative radius is invalid in SVG; the sampled keyframes are clamped so the track never
-  // carries a value the browser would reject.
-  return WriteChannelAnimateClamped(out, gradient, "radius", "r", 0.0f,
-                                    std::numeric_limits<float>::max()) ||
-         wrote;
+  const auto* radius = FindBinding(gradient, "radius");
+  if (radius != nullptr) {
+    // A negative radius is invalid in SVG and cannot be baked either; rejecting the track is the
+    // only representation that does not invent a different gradient.
+    std::vector<SVGInterval> ranges = {};
+    if (!SVGTrackCompiler::Range(radius->channel, 0, radius->animation->duration, &ranges) ||
+        ranges.empty()) {
+      _budget.reject("radial gradient radius has no finite source range");
+      return false;
+    }
+    if (ranges.front().low < 0) {
+      _budget.reject("radial gradient radius reaches a negative value");
+      return false;
+    }
+  }
+  return WriteChannelAnimate(out, gradient, "radius", "r") || wrote;
 }
 
 bool SVGAnimationWriter::HasPathPointAnimates(const Node* path) const {

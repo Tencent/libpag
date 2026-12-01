@@ -142,6 +142,27 @@ PAGX_TEST(PAGXSVGSessionTest, AnonymousRepeatedLayerRetainsEachActualSlot) {
   EXPECT_EQ(second->runtimeLayer->parent(), frame->root.get());
 }
 
+// Plan 4.4: root selection does not inherit a timeline from an unrelated ordinary Layer; the
+// timeline that owns the animated target is still honored.
+PAGX_TEST(PAGXSVGSessionTest, RootAnimationIgnoresUnrelatedLayerTimeline) {
+  auto document = pagx::PAGXDocument::Make(100, 100);
+  auto* layer = MakeSessionLayer(document.get(), "layer");
+  auto* other = MakeSessionLayer(document.get(), "other");
+  document->layers = {layer, other};
+  auto* animation = MakeSessionAnimation(document.get(), "move", "layer", "x", 0, 100);
+  document->animations = {animation};
+  AddSessionTimeline(other, "move", 5, true);
+  document->applyLayout();
+  auto session = pagx::SVGExportSession::Make(document.get());
+  ASSERT_NE(session, nullptr);
+  auto frame = session->PrepareFrame(500000);
+  ASSERT_NE(frame, nullptr);
+  auto* snapshot = frame->LookupLayer("root/layer[0]");
+  ASSERT_NE(snapshot, nullptr);
+  // The authored start at 0.5s is frame 5; the unrelated layer's +5 frame offset would land on 100.
+  EXPECT_FLOAT_EQ(snapshot->runtimeLayer->position().x, 50);
+}
+
 PAGX_TEST(PAGXSVGSessionTest, RepeatedLayerAnimationOnlyDrivesSourceLastBinding) {
   auto document = pagx::PAGXDocument::Make(100, 100);
   auto* layer = MakeSessionLayer(document.get(), "layer");
