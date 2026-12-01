@@ -945,32 +945,14 @@ Matrix BuildRepeaterCopyMatrix(const Repeater* rep, int i) {
   return m;
 }
 
-// Single place for the "does this stroke carry a dash pattern" question, so the branches that
-// decide whether a geometry needs an explicit `<path>` cannot drift apart. It only answers the
-// predicate; whether a `<path>` is needed at all stays a decision of each branch.
 static bool StrokeHasDashes(const Stroke* stroke) {
   return stroke != nullptr && !stroke->dashes.empty();
 }
 
-// Fills `pathData` with a geometry contour in the coordinate space of the SVG output. This is the
-// emitter that carries the native parameterization: an Ellipse starts at 12 o'clock, a Rectangle
-// at its top-right corner, and `reversed` flips the travel direction. Use it wherever the contour
-// start is observable, such as a dash phase or a trim window.
-//
-// Curves are emitted as cubics, so ellipse quarters and rounded corners are a kappa approximation
-// of the native conic/arc. That is visually equivalent but not the same geometry; callers that
-// need the exact arc form use RectToPathData() or EllipseToPathData() below.
-//
-// The contour constraints every emitter in this file has to agree on are the start point, the
-// travel direction, the order in which edges and corners are visited, and where the contour
-// closes. Those are what a dash phase and a trim window measure, and the HTML tests in
-// test/src/PAGXHtmlTest.cpp pin them for the shapes they cover.
-//
-// They do not currently agree on everything. GeoToPathData() starts an Ellipse at 12 o'clock and
-// walks it as four cubics, while EllipseToPathData() below still starts at 9 o'clock with two
-// half-turn arcs; RectToPathData() keeps exact arcs where this emitter uses cubics. Those are
-// known, deliberate differences rather than an invariant. Changing a contour rule here therefore
-// means checking the two string emitters below by hand -- do not assume they move together.
+// Emits the contour with the native start point and direction: Ellipse at 12 o'clock, Rectangle at
+// its top-right corner, `reversed` flipping the direction. A dash phase and a trim window measure
+// from there. Corners are cubics, an approximation of the native conic. When a contour rule
+// changes here, check RectToPathData() and EllipseToPathData() below, which emit exact arcs.
 void GeoToPathData(const Element* element, NodeType type, PathData& pathData) {
   pathData = PathDataFromSVGString("");
   switch (type) {
@@ -1087,15 +1069,8 @@ void GeoToPathData(const Element* element, NodeType type, PathData& pathData) {
   }
 }
 
-// SVG `d` string for a rectangle that keeps rounded corners as exact `A` arcs. The start corner and
-// the travel direction follow the native renderer (top-right corner, `reversed` walks the contour
-// the other way), which is what lets a dashed rectangle be emitted without a phase shift. A
-// reversed contour has to round its corners in traversal order; flipping only the arc sweep leaves
-// the corners concave.
-//
-// Shared constraint with GeoToPathData(): for the same input both must produce the same start
-// point, direction, endpoint order and closing position. Keep them in sync and re-run the rounded
-// and square rectangle HTML tests.
+// Emits exact `A` arcs, unlike the cubics in GeoToPathData(), while following the native traversal
+// order: top-right start, `reversed` walking the other way, corners rounded in that same order.
 std::string RectToPathData(const Rectangle* r) {
   auto pos = r->renderPosition();
   auto size = r->renderSize();
@@ -1163,14 +1138,10 @@ std::string RectToPathData(const Rectangle* r) {
   return d;
 }
 
-// SVG `d` string for an ellipse built from two half-turn `A` arcs. Unlike GeoToPathData() it starts
-// at 9 o'clock, so it must not be used anywhere the contour start is observable: a dashed stroke
-// would land a quarter perimeter away from the native rendering. Its only consumer is
-// GeoToSVGPathData(), i.e. clip paths and the Merge intersect base path.
-//
-// This is a known gap for the intersect case, not a solved one: the native boolean op
-// re-parameterizes the resulting contour, so switching this emitter to the 12 o'clock form still
-// does not reproduce the native dash layout.
+// Emits exact half-turn `A` arcs but starts at 9 o'clock, not at the native 12 o'clock, so it is
+// only safe where the contour start is not observed. That start point is a known defect rather
+// than a precision choice: the Intersect base path built from it is stroked and stays misaligned
+// with the native boolean result.
 std::string EllipseToPathData(const Ellipse* e) {
   auto pos = e->renderPosition();
   auto size = e->renderSize();
@@ -1674,14 +1645,9 @@ void HTMLWriter::renderCSSDiv(HTMLBuilder& out, const GeoInfo& geo, const Fill* 
   out.closeTagSelfClosing();
 }
 
-// Returns the SVG `d` string for a geometry element by dispatching to the string emitters
-// (RectToPathData / EllipseToPathData / the Path and Polystar helpers). Its consumers are:
-//   - clip paths only: the outside-align stroke clip, and the Merge intersect clip for shapes 2..n;
-//   - the Merge intersect base path for shape 1, which is then filled and stroked, so its start
-//     point and travel direction are observable through the dash pattern.
-// Dashed rectangles do not come through here -- they call RectToPathData() directly.
-// The string emitters differ from GeoToPathData() (exact arcs against cubics, and the ellipse
-// start point), so swapping one for the other is a geometry change, not a refactor.
+// Returns the `d` string used for clip paths and for the Intersect base path, which is filled and
+// stroked. It dispatches to the string emitters, so for ellipses its start point differs from
+// GeoToPathData() and it is not expected to match the native boolean result.
 std::string HTMLWriter::GeoToSVGPathData(const GeoInfo& geo) {
   if (!geo.modifiedPathData.empty()) {
     return geo.modifiedPathData;
@@ -2097,16 +2063,10 @@ void HTMLWriter::renderSVG(HTMLBuilder& out, const std::vector<GeoInfo>& geos, c
         break;
       }
       case NodeType::Ellipse: {
-        // `<ellipse>` always begins its contour at 3 o'clock and can only draw the default
-        // direction, while a PAGX Ellipse begins at 12 o'clock and honours `reversed`. In this
-        // plain-stroke branch a dash pattern is measured from the contour start and wraps at the
-        // closing seam, so the two parameterizations cannot be reconciled with a constant offset:
-        // the seam would stay at a different point and the pattern would jump there by the
-        // perimeter modulo the dash period. Emitting the contour as `<path>` aligns the start
-        // point, the travel direction and the closing position; it is not a byte-exact copy of the
-        // native curve, because the cubics only approximate it. The Rectangle case above follows
-        // the same rule. Dashed conic-gradient strokes never reach here (see
-        // renderSVGConicStroke) and keep their existing output.
+        // In this plain-stroke branch a dashed oval is emitted as `<path>`: `<ellipse>` starts at
+        // 3 o'clock, draws only the default direction and cannot move its closing seam, so the
+        // native start point, direction and seam are unreachable. The cubics approximate the
+        // native curve. Conic-gradient strokes are handled in renderSVGConicStroke instead.
         if (trim || StrokeHasDashes(stroke)) {
           PathData pathData = PathDataFromSVGString("");
           GeoToPathData(g.element, g.type, pathData);
