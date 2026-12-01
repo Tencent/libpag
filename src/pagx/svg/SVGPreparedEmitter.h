@@ -377,6 +377,9 @@ class SVGPreparedEmitter {
   bool emitPath(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex, size_t glyphIndex,
                 const Geometry& geometry, const PaintValue& value, float alpha,
                 const tgfx::Matrix& placement);
+  bool emitSingularLeaf(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex,
+                        size_t glyphIndex, const Geometry& geometry, const PaintValue& value,
+                        float alpha, const tgfx::Matrix& placement);
   bool emitBake(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex, size_t glyphIndex,
                 const Geometry& geometry, float alpha);
   bool emitGlyphs(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex,

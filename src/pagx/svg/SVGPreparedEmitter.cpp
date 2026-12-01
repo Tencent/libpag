@@ -142,9 +142,9 @@ bool SVGPreparedEmitter::FiniteColor(const tgfx::Color& color) {
 }
 
 std::string SVGPreparedEmitter::MatrixString(const tgfx::Matrix& matrix) {
-  return "matrix(" + FloatToString(matrix.getScaleX()) + " " + FloatToString(matrix.getSkewY()) +
-         " " + FloatToString(matrix.getSkewX()) + " " + FloatToString(matrix.getScaleY()) + " " +
-         FloatToString(matrix.getTranslateX()) + " " + FloatToString(matrix.getTranslateY()) + ")";
+  return "matrix(" + FloatToString(matrix.getScaleX()) + "," + FloatToString(matrix.getSkewY()) +
+         "," + FloatToString(matrix.getSkewX()) + "," + FloatToString(matrix.getScaleY()) + "," +
+         FloatToString(matrix.getTranslateX()) + "," + FloatToString(matrix.getTranslateY()) + ")";
 }
 
 std::string SVGPreparedEmitter::ColorString(const tgfx::Color& color) {
@@ -1817,11 +1817,39 @@ bool SVGPreparedEmitter::emitPrimitive(XMLBuilder& out, const tgfx::VectorDrawOp
   return checkOutput(out);
 }
 
+static bool IsSingularMatrix(const tgfx::Matrix& matrix) {
+  return matrix.getScaleX() * matrix.getScaleY() - matrix.getSkewX() * matrix.getSkewY() == 0;
+}
+
+bool SVGPreparedEmitter::emitSingularLeaf(XMLBuilder& out, const tgfx::VectorDrawOp& op,
+                                          size_t paintIndex, size_t glyphIndex,
+                                          const Geometry& geometry, const PaintValue& value,
+                                          float alpha, const tgfx::Matrix& placement) {
+  // A singular placement collapses coverage to nothing, but the authored element still exists.
+  // Keep its paint and the singular transform so the output mirrors the source tree.
+  std::string path = {};
+  if (!serialize(geometry.path, &path) || path.empty() || !open(out, "path")) {
+    return true;
+  }
+  leafAttributes(out, op, paintIndex, glyphIndex, placement);
+  out.addRequiredAttribute("d", path);
+  out.addRequiredAttribute("fill-rule", geometry.path.getFillType() == tgfx::PathFillType::EvenOdd
+                                            ? "evenodd"
+                                            : "nonzero");
+  const bool stroked = op.paints[paintIndex].style == tgfx::PaintStyle::Stroke;
+  paintAttributes(out, op.paints[paintIndex], value, stroked, alpha);
+  out.closeElementSelfClosing();
+  return checkOutput(out);
+}
+
 bool SVGPreparedEmitter::emitPath(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex,
                                   size_t glyphIndex, const Geometry& geometry,
                                   const PaintValue& value, float alpha,
                                   const tgfx::Matrix& placement) {
   if (geometry.coverage.isEmpty() || value.empty) {
+    if (!value.empty && IsSingularMatrix(placement)) {
+      return emitSingularLeaf(out, op, paintIndex, glyphIndex, geometry, value, alpha, placement);
+    }
     return true;
   }
   if (value.bake) {
@@ -3010,7 +3038,7 @@ SVGPreparedEmitResult SVGPreparedEmitter::EmitDraw(XMLBuilder& out, const tgfx::
     if (!prepareGeometry(op.shape->getPath(), paint, &geometry)) {
       return SVGPreparedEmitResult::Failed;
     }
-    if (geometry.coverage.isEmpty()) {
+    if (geometry.coverage.isEmpty() && !IsSingularMatrix(op.matrix)) {
       continue;
     }
     PaintValue value = {};
