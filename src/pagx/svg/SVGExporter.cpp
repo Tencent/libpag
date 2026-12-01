@@ -3357,6 +3357,14 @@ bool SVGWriter::hasValidMask(const Layer* layer) const {
     return false;
   }
   auto mask = snapshot->runtimeLayer->mask();
+  if (mask == nullptr && layer->mask != nullptr) {
+    // tgfx allows one mask owner at a time, but the authored document may share one mask Layer
+    // between owners; the export keeps the shared def and references it from every owner.
+    const auto* maskSnapshot = scopedSnapshot(layer->mask);
+    if (maskSnapshot != nullptr) {
+      mask = maskSnapshot->runtimeLayer;
+    }
+  }
   bool valid = mask != nullptr && mask != snapshot->runtimeLayer && mask->visible() &&
                _context->initialFrame->root->contains(snapshot->runtimeLayer) &&
                _context->initialFrame->root->contains(mask);
