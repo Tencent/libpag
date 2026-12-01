@@ -166,6 +166,22 @@ CLI_PIXEL_TEST(BaselineCliRegistrationTest, RegisteredCommandIsRecognizedBeforeC
 #endif
 
 #if !defined(UPDATE_BASELINE) && defined(PAG_TEST_ACCESS_PRIVATE)
+PAG_TEST(BaselineRegistrationTest, ReadsJSONWithoutChangingMetadata) {
+  BaselineCacheDirectory directory("ReadsJSONWithoutChangingMetadata");
+  ASSERT_TRUE(directory.prepare());
+  Baseline instance(directory.baselinePath, directory.cachePath, directory.outputPath);
+  const nlohmann::json metadata = {{"suite", {{"image", "v1"}, {"invalid", 1}}}};
+  auto previous = metadata;
+  EXPECT_EQ(instance.getJSONValue(metadata, "suite/image"), "v1");
+  EXPECT_EQ(instance.getJSONValue(metadata, "/suite//image/"), "v1");
+  EXPECT_TRUE(instance.getJSONValue(metadata, "suite/missing").empty());
+  EXPECT_TRUE(instance.getJSONValue(metadata, "missing/image").empty());
+  EXPECT_TRUE(instance.getJSONValue(metadata, "suite/image/nested").empty());
+  EXPECT_TRUE(instance.getJSONValue(metadata, "suite/invalid").empty());
+  EXPECT_TRUE(instance.getJSONValue(metadata, "").empty());
+  EXPECT_EQ(metadata, previous);
+}
+
 PAG_TEST(BaselineRegistrationTest, CountsComparisonsWithoutChangingExpectedValues) {
   BaselineCacheDirectory directory("CountsComparisonsWithoutChangingExpectedValues");
   ASSERT_TRUE(directory.prepare());
@@ -228,8 +244,11 @@ PAG_TEST(BaselineRegistrationTest, EmptyCacheIsNotAnAcceptedNewKey) {
   Baseline instance(directory.baselinePath, directory.cachePath, directory.outputPath);
   instance.baselineVersions = {{"suite", {{"new", "v2"}}}};
   EXPECT_FALSE(instance.compareMd5("suite/new", "actual"));
+  EXPECT_TRUE(instance.cacheVersions.empty());
+  EXPECT_TRUE(instance.cacheMD5.empty());
+  EXPECT_FALSE(instance.compareMd5("suite/new", "actual"));
   EXPECT_EQ(instance.comparisonStats().versionSkipped, 0u);
-  EXPECT_EQ(instance.comparisonStats().missingBaseline, 1u);
+  EXPECT_EQ(instance.comparisonStats().missingBaseline, 2u);
 }
 
 PAG_TEST(BaselineRegistrationTest, MissingCachedVersionIsNotANewKey) {
