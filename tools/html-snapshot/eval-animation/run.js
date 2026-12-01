@@ -303,6 +303,16 @@ function countAnimationWarnings(stderrPath) {
 }
 
 // Mean of an array, ignoring non-finite entries.
+// Fixture headers and importer errors end up in the report page, so they are escaped: a bracket or a
+// quote in a corpus comment must not break the markup around it.
+function esc(value) {
+  return String(value == null ? '' : value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
 function mean(arr) {
   const vals = arr.filter((v) => isFinite(v));
   return vals.length ? vals.reduce((a, v) => a + v, 0) / vals.length : NaN;
@@ -1193,7 +1203,7 @@ function writePagxMarkdown(rows, outPath, label) {
   lines.push('SSIM is luma-only, so a wrong hue can still score ~1; `rgbΔ` (mean per-channel RGB delta, 0-255) catches color errors. `ref span` / `export span` are the largest RGB delta from the first frame on each timeline (0 = never changes).');
   lines.push('');
   lines.push('| case | expect | target.channel | frames | ssim mean | grade | attribution | rgbΔ mean | rgbΔ max | pixelDiff% | ref span | export span | flag | error |');
-  lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |');
+  lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |');
   for (const r of rows) {
     const tc = r.target || r.channel ? `${r.target}.${r.channel}` : '-';
     lines.push('| ' + [
@@ -1451,23 +1461,23 @@ function writeIndexHtml(rows, outDir, label) {
         ` <span class="ssim-tag ${ssimClass(r.roundtripVsPagxSsimMean)}">rtPagx/pagx ${fmt(r.roundtripVsPagxSsimMean, 4)}</span>`
       : '';
     const pagxTags = r.source === 'pagx'
-      ? ` <span class="ssim-tag na">${r.expect} · ${r.target}.${r.channel}</span>` +
-        (r.flag ? ` <span class="ssim-tag bad">${r.flag}</span>` : '')
+      ? ` <span class="ssim-tag na">${esc(r.expect)} · ${esc(r.target)}.${esc(r.channel)}</span>` +
+        (r.flag ? ` <span class="ssim-tag bad">${esc(r.flag)}</span>` : '')
       : '';
     // The grade and its attribution: the SSIM tag alone cannot say whether a low score is an export
     // defect, a renderer gap or a corpus limitation.
     const staticTags = r.source === 'pagx' && r.grade
-      ? ` <span class="ssim-tag ${gradeClass(r.grade)}">${r.grade}${r.attribution ? ` · ${r.attribution}` : ''}</span>`
+      ? ` <span class="ssim-tag ${gradeClass(r.grade)}">${esc(r.grade)}${r.attribution ? ` · ${esc(r.attribution)}` : ''}</span>`
       : '';
     const staticFigures = '';
     return `
 <section class="case">
-  <h2>${r.name} <span class="ssim-tag ${cls}">SSIM ${fmt(r.ssimMean, 4)}</span>${staticTags}${rtTags}${pagxTags}</h2>
+  <h2>${esc(r.name)} <span class="ssim-tag ${cls}">SSIM ${fmt(r.ssimMean, 4)}</span>${staticTags}${rtTags}${pagxTags}</h2>
   <p>
     frames <b>${r.frames}</b> &middot; pixel diff <b>${isFinite(r.pixelDiffMean) ? fmt(r.pixelDiffMean * 100, 2) + '%' : '-'}</b>
     &middot; motion <b>${fmt(r.motion, 3)}</b>
-    &middot; animations captured <b>${r.animCaptured}</b>
-    <span class="muted">(import warnings ${r.animWarnings}, dropped ${r.animDropped}${r.cameraSkips ? `, kept perspective() form ${r.cameraSkips}` : ''})</span>
+    ${r.source === 'pagx' ? '' : `&middot; animations captured <b>${r.animCaptured}</b>
+    <span class="muted">(import warnings ${r.animWarnings}, dropped ${r.animDropped}${r.cameraSkips ? `, kept perspective() form ${r.cameraSkips}` : ''})</span>`}
     ${status}
   </p>
   ${staticFigures ? `<div class="stage">${staticFigures}</div>` : ''}
@@ -1484,7 +1494,7 @@ function writeIndexHtml(rows, outDir, label) {
     const p = summarizePagx(rows);
     const row = (label, fam, thresholds) => `
       <tr>
-        <th>${label}<br/><span class="muted">${fam.cases} 例 &middot; 均值 ${fmt(fam.ssimMean, 4)}</span></th>
+        <th>${label}<br/><span class="muted">${fam.cases} 例 &middot; 均值 ${isFinite(fam.ssimMean) ? fmt(fam.ssimMean, 4) : 'n/a'}</span></th>
         <td class="good">SSIM ≥ <b>${thresholds[0]}</b><br/><b>${fam.grades[GRADE_COMPLETE]}</b> 例</td>
         <td class="mid">SSIM ≥ <b>${thresholds[1]}</b><br/><b>${fam.grades[GRADE_BASIC]}</b> 例</td>
         <td class="bad">SSIM &lt; <b>${thresholds[1]}</b><br/><b>${fam.grades[GRADE_DISTORTED]}</b> 例</td>
