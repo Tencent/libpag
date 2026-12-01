@@ -142,9 +142,9 @@ bool SVGPreparedEmitter::FiniteColor(const tgfx::Color& color) {
 }
 
 std::string SVGPreparedEmitter::MatrixString(const tgfx::Matrix& matrix) {
-  return "matrix(" + FloatToString(matrix.getScaleX()) + "," + FloatToString(matrix.getSkewY()) +
-         "," + FloatToString(matrix.getSkewX()) + "," + FloatToString(matrix.getScaleY()) + "," +
-         FloatToString(matrix.getTranslateX()) + "," + FloatToString(matrix.getTranslateY()) + ")";
+  return "matrix(" + FloatToString(matrix.getScaleX()) + " " + FloatToString(matrix.getSkewY()) +
+         " " + FloatToString(matrix.getSkewX()) + " " + FloatToString(matrix.getScaleY()) + " " +
+         FloatToString(matrix.getTranslateX()) + " " + FloatToString(matrix.getTranslateY()) + ")";
 }
 
 std::string SVGPreparedEmitter::ColorString(const tgfx::Color& color) {
@@ -643,8 +643,9 @@ bool SVGPreparedEmitter::preparePaint(const tgfx::VectorPaintSnapshot& snapshot,
                       true);
       }
       if (source.radius < 0) {
-        return report("prepared-gradient-invalid", "Prepared gradient radius must be non-negative.",
-                      true);
+        // A negative radius is a source predicate for "no contribution", not a fatal export.
+        value->empty = true;
+        return true;
       }
       if (source.colors.size() == 1) {
         color = source.colors.front();
@@ -2859,10 +2860,14 @@ bool SVGPreparedEmitter::emitGlyphs(XMLBuilder& out, const tgfx::VectorDrawOp& o
     bool nativeText = !mixedFace && canEmitNativeText(op, paintIndex, glyphIndex, run);
     if (options.textMode == SVGTextExportMode::Native && !nativeText &&
         nativeFallbackTexts.insert(op.sourceTag).second) {
-      addWarning(
-          "Native text cannot guarantee the authored layout without the exact face; "
-          "Fidelity glyphs are emitted.",
-          "text-native-fallback", SVGDiagnosticAction::Approximated, authoredElement(op.sourceTag));
+      tgfx::Path outline = {};
+      if (run.font.getPath(run.glyphs[0], &outline) && !outline.isEmpty()) {
+        addWarning(
+            "Native text cannot guarantee the authored layout without the exact face; "
+            "Fidelity glyphs are emitted.",
+            "text-native-fallback", SVGDiagnosticAction::Approximated,
+            authoredElement(op.sourceTag));
+      }
     }
     if (nativeText || canEmitTextRun(op, paintIndex, glyphIndex, run)) {
       tgfx::Path firstPath = {};
