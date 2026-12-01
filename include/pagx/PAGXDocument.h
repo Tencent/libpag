@@ -286,17 +286,18 @@ class PAGXDocument : public Node {
 
   /**
    * Returns a list of external file paths referenced by Image nodes or external composition layers
-   * that have no embedded data. Data URIs (paths starting with "data:") are excluded. The caller is
-   * responsible for skipping paths it has already supplied (e.g. via PAGXDocument::loadFileData).
+   * that have no embedded data. Data URIs (a `data:` scheme, case-insensitive) are excluded. The
+   * caller is responsible for skipping paths it has already supplied (e.g. via
+   * PAGXDocument::loadFileData).
    */
   std::vector<std::string> getExternalFilePaths() const;
 
   /**
    * Returns a list of local file paths referenced by Image nodes that have no embedded data and
-   * can be read via local I/O. Data URIs and URL-scheme paths (http/https/file/etc., containing
-   * "://") are excluded, as are external composition layer paths. Use this instead of
+   * can be read via local I/O. Data URIs and any other URI-scheme paths (http/https/file/ftp/etc.)
+   * are excluded, as are external composition layer paths. Use this instead of
    * getExternalFilePaths() when the consumer performs direct local file reads (e.g. ImageEmbedder);
-   * URL-form resources are left untouched for the host to resolve.
+   * URI-form resources are left untouched for the host to resolve.
    */
   std::vector<std::string> getExternalImagePaths() const;
 

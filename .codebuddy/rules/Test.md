@@ -13,6 +13,8 @@ cmake -G Ninja -DPAG_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Debug -B cmake-build-debu
 cmake --build cmake-build-debug --target PAGFullTest_OpenGL
 ```
 
+上述命令用于手工 Debug 开发验证。Windows 的 `autotest.bat`、`update_baseline.bat` 固定使用 Release；macOS/Linux 的 `.sh` 流程使用 Debug。Windows 手工构建的 Debug 二进制不能直接使用 `.bat` 生成的 Release 缓存，否则截图比较会失败；例如 `MSVC <版本> Release` 不能认证 `MSVC <同版本> Debug`。这不影响非截图用例或 Debug 编译验证。原生像素比较要求缓存的 `toolchain.txt` 与当前二进制的编译器类型、版本和构建类型一致，不绑定编译器安装路径；缺失、空标记或不完整 MD5/版本台账不能作为有效缓存。`PAG_SKIP_BASELINE_CHECK` 只控制 CMake 配置阶段提示，不会关闭运行期截图检查。需要接受或生成截图基线时仍只能由用户主动执行 `/accept-baseline`。
+
 ## 测试框架
 
 - 测试用例位于 `test/src/`，基于 Google Test 框架

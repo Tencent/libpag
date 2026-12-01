@@ -42,22 +42,20 @@
 #include "pagx/nodes/Text.h"
 #include "pagx/nodes/TextBox.h"
 #include "pagx/nodes/TextPath.h"
+#include "pagx/utils/Base64.h"
 #include "pagx/utils/ImportFormat.h"
 #include "pagx/utils/ImportResources.h"
+#include "pagx/utils/ResourcePath.h"
 #include "renderer/FontEmbedder.h"
 #include "renderer/LayerBuilder.h"
 
 namespace pagx {
 
-static bool IsExternalFilePath(const std::string& filePath) {
-  return !filePath.empty() && filePath.find("data:") != 0;
-}
-
-// A local file path is an external file path that can be opened via local I/O (ifstream). URL
-// schemes (http/https/file/etc.) contain "://" and are not directly readable; the host is
-// responsible for downloading them and supplying the data via loadFileData.
-static bool IsLocalFilePath(const std::string& filePath) {
-  return IsExternalFilePath(filePath) && filePath.find("://") == std::string::npos;
+// A reference that needs host-supplied bytes. This is broader than IsLocalFilePath(): a remote
+// URL is external here (the host may download it) but not locally readable, so the two predicates
+// must not be merged.
+static bool IsExternalResourceReference(const std::string& filePath) {
+  return !filePath.empty() && !IsDataUri(filePath);
 }
 
 static bool IsExpiredScene(const std::weak_ptr<PAGScene>& scene) {
@@ -80,7 +78,7 @@ void PAGXDocument::appendExternalFilePaths(std::vector<std::string>* paths,
       if (image->data != nullptr) {
         continue;
       }
-      if (!IsExternalFilePath(image->filePath)) {
+      if (!IsExternalResourceReference(image->filePath)) {
         continue;
       }
       paths->push_back(image->filePath);
@@ -91,7 +89,7 @@ void PAGXDocument::appendExternalFilePaths(std::vector<std::string>* paths,
           mounted != mountedCompositions.end() && mounted->second == MountType::InlineImport &&
           (!layer->compositionFilePath.empty() || !layer->importDirective.source.empty());
       if ((layer->composition == nullptr || supersededInline) &&
-          IsExternalFilePath(layer->compositionFilePath)) {
+          IsExternalResourceReference(layer->compositionFilePath)) {
         if (chain.find(layer->compositionFilePath) == chain.end()) {
           paths->push_back(layer->compositionFilePath);
         }
