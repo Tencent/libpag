@@ -196,6 +196,11 @@ class SVGPreparedEmitter {
     woff2Fonts = fonts;
   }
 
+  /** Offsets applied to a Text whose modifier-only TextBox padding is not part of prepared glyphs. */
+  void setTextOffsets(const std::unordered_map<const Text*, tgfx::Point>* offsets) {
+    textOffsets = offsets;
+  }
+
   /** Selects the frame that provides actual actor/font identities for this emission. */
   void setFrame(const SVGFrameSnapshot* value) {
     frame = value;
@@ -420,6 +425,7 @@ class SVGPreparedEmitter {
   GPUContext* gpu = nullptr;
   std::vector<std::string>* warnings = nullptr;
   const std::unordered_map<const Font*, Woff2FontResult>* woff2Fonts = nullptr;
+  const std::unordered_map<const Text*, tgfx::Point>* textOffsets = nullptr;
   const std::unordered_map<SVGPreparedLeafKey, SVGPreparedLeafOpacityTrack, SVGPreparedLeafKeyHash>*
       leafOpacityTracks = nullptr;
   const std::unordered_map<SVGPreparedLeafKey, SVGPreparedLeafTransformTrack,

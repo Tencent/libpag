@@ -2345,11 +2345,23 @@ bool SVGPreparedEmitter::emitNativeText(XMLBuilder& out, const tgfx::VectorDrawO
   }
   bool pinGlyphs = authoredPositions || covered.size() > 1;
   const auto style = typeface->fontStyle();
+  float offsetX = 0.0f;
+  float offsetY = 0.0f;
+  if (textOffsets != nullptr) {
+    const auto* authored = authoredText(op.sourceTag);
+    if (authored != nullptr) {
+      auto found = textOffsets->find(authored);
+      if (found != textOffsets->end()) {
+        offsetX = found->second.x;
+        offsetY = found->second.y;
+      }
+    }
+  }
   for (const auto* line : covered) {
     size_t localStart = line->ordinal - glyphIndex;
     auto matrix = GlyphMatrix(run, localStart);
-    auto x = matrix.getTranslateX();
-    auto y = matrix.getTranslateY();
+    auto x = matrix.getTranslateX() + offsetX;
+    auto y = matrix.getTranslateY() + offsetY;
     if (!std::isfinite(x) || !std::isfinite(y)) {
       return report("prepared-native-size", "Native text placement must be finite.", true);
     }
@@ -2359,7 +2371,7 @@ bool SVGPreparedEmitter::emitNativeText(XMLBuilder& out, const tgfx::VectorDrawO
         if (index > 0) {
           glyphX += ' ';
         }
-        glyphX += FloatToString(GlyphMatrix(run, localStart + index).getTranslateX());
+        glyphX += FloatToString(GlyphMatrix(run, localStart + index).getTranslateX() + offsetX);
       }
     }
     if (!open(out, "text")) {
@@ -2456,6 +2468,18 @@ bool SVGPreparedEmitter::emitTextRun(XMLBuilder& out, const tgfx::VectorDrawOp& 
   if (!std::isfinite(fontSize) || fontSize <= 0 || !std::isfinite(scale)) {
     return report("prepared-woff2-size", "Prepared font unit conversion is invalid.", true);
   }
+  float textOffsetX = 0.0f;
+  float textOffsetY = 0.0f;
+  if (textOffsets != nullptr) {
+    const auto* authored = authoredText(op.sourceTag);
+    if (authored != nullptr) {
+      auto found = textOffsets->find(authored);
+      if (found != textOffsets->end()) {
+        textOffsetX = found->second.x;
+        textOffsetY = found->second.y;
+      }
+    }
+  }
   std::string xList = {};
   std::string yList = {};
   std::string text = {};
@@ -2466,8 +2490,8 @@ bool SVGPreparedEmitter::emitTextRun(XMLBuilder& out, const tgfx::VectorDrawOp& 
     }
     const auto* glyph = author->glyphs[run.glyphs[index] - 1];
     pagx::Point offset = glyph != nullptr ? glyph->offset : pagx::Point{};
-    auto x = matrix.getTranslateX() + offset.x * scale;
-    auto y = matrix.getTranslateY() + offset.y * scale;
+    auto x = matrix.getTranslateX() + offset.x * scale + textOffsetX;
+    auto y = matrix.getTranslateY() + offset.y * scale + textOffsetY;
     if (!std::isfinite(x) || !std::isfinite(y)) {
       return report("prepared-glyph-transform", "Prepared glyph placement must be finite.", true);
     }
@@ -2523,8 +2547,20 @@ bool SVGPreparedEmitter::emitWoff2Glyph(XMLBuilder& out, const tgfx::VectorDrawO
   auto fontSize = scale * static_cast<float>(result->unitsPerEm) / result->designScale;
   const auto* author = authorFont(run.font);
   const auto offset = author->glyphs[run.glyphs[runIndex] - 1]->offset;
-  auto x = matrix.getTranslateX() + offset.x * scale;
-  auto y = matrix.getTranslateY() + offset.y * scale;
+  float textOffsetX = 0.0f;
+  float textOffsetY = 0.0f;
+  if (textOffsets != nullptr) {
+    const auto* authored = authoredText(op.sourceTag);
+    if (authored != nullptr) {
+      auto found = textOffsets->find(authored);
+      if (found != textOffsets->end()) {
+        textOffsetX = found->second.x;
+        textOffsetY = found->second.y;
+      }
+    }
+  }
+  auto x = matrix.getTranslateX() + offset.x * scale + textOffsetX;
+  auto y = matrix.getTranslateY() + offset.y * scale + textOffsetY;
   if (!std::isfinite(fontSize) || fontSize <= 0 || !std::isfinite(x) || !std::isfinite(y)) {
     return report("prepared-woff2-size", "Prepared font unit conversion is invalid.", true);
   }

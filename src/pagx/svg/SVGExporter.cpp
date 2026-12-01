@@ -6699,28 +6699,36 @@ static bool HasUnshapedText(const std::vector<Element*>& elements) {
 }
 
 // A modifier-only TextBox contributes padding that the layout pass applies to the authored string
-// position; prepared draws do not carry it, so the vector text writer must own the box scope.
-static bool HasPaddingTextBox(const std::vector<Element*>& elements) {
+// position; prepared glyphs do not carry it, so the prepared text emission shifts them explicitly.
+static void CollectModifierTextOffsets(const std::vector<Element*>& elements, tgfx::Point offset,
+                                       std::unordered_map<const Text*, tgfx::Point>* offsets) {
+  const TextBox* modifier = FindModifierTextBox(elements);
+  if (modifier != nullptr) {
+    offset.x += modifier->padding.left;
+    offset.y += modifier->padding.top;
+  }
   for (const auto* element : elements) {
     if (element == nullptr) {
       continue;
     }
-    if (element->nodeType() == NodeType::TextBox) {
-      const auto* box = static_cast<const TextBox*>(element);
-      if (box->elements.empty() && (box->padding.left != 0 || box->padding.top != 0 ||
-                                    box->padding.right != 0 || box->padding.bottom != 0)) {
-        return true;
+    switch (element->nodeType()) {
+      case NodeType::Text:
+        (*offsets)[static_cast<const Text*>(element)] = offset;
+        break;
+      case NodeType::TextBox: {
+        const auto* box = static_cast<const TextBox*>(element);
+        if (!box->elements.empty()) {
+          CollectModifierTextOffsets(box->elements, offset, offsets);
+        }
+        break;
       }
-      if (HasPaddingTextBox(box->elements)) {
-        return true;
-      }
-    } else if (element->nodeType() == NodeType::Group) {
-      if (HasPaddingTextBox(static_cast<const Group*>(element)->elements)) {
-        return true;
-      }
+      case NodeType::Group:
+        CollectModifierTextOffsets(static_cast<const Group*>(element)->elements, offset, offsets);
+        break;
+      default:
+        break;
     }
   }
-  return false;
 }
 
 // Native text keeps the readable string and the run's enclosing transforms; prepared draws bake
@@ -6764,9 +6772,6 @@ bool SVGWriter::canEmitPreparedContents(const Layer* layer) const {
   // shaping, line layout, modifiers, paths and the authored-string text forms, while prepared draws
   // exist to carry shaped glyph verbs.
   bool contentAnimated = HasContentAnimation(_animWriter, layer);
-  if (HasPaddingTextBox(layer->contents)) {
-    return false;
-  }
   if (!contentAnimated && (HasUnshapedText(layer->contents) ||
                            (_nativeText && HasShapedTextInTextBox(layer->contents, false)))) {
     return false;
@@ -9593,8 +9598,15 @@ SVGWriter::PreparedWriteResult SVGWriter::writePreparedContents(SVGBuilder& out,
   if (snapshot == nullptr) {
     return PreparedWriteResult::Unavailable;
   }
-  return writePreparedSnapshot(out, layer, alpha, _context->initialFrame.get(), &_leafOpacityTracks,
-                               &_leafTransformTracks, &_leafPaintTracks, placement);
+  std::unordered_map<const Text*, tgfx::Point> textOffsets = {};
+  CollectModifierTextOffsets(layer->contents, tgfx::Point::Make(0, 0), &textOffsets);
+  auto& emitter = ensurePreparedEmitter();
+  emitter.setTextOffsets(textOffsets.empty() ? nullptr : &textOffsets);
+  auto result = writePreparedSnapshot(out, layer, alpha, _context->initialFrame.get(),
+                                      &_leafOpacityTracks, &_leafTransformTracks, &_leafPaintTracks,
+                                      placement);
+  emitter.setTextOffsets(nullptr);
+  return result;
 }
 
 SVGWriter::PreparedWriteResult SVGWriter::writePreparedSnapshot(
