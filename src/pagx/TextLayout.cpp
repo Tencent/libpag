@@ -655,6 +655,23 @@ class TextLayoutContext {
       }
 
       float letterSpacing = glyph.letterSpacing;
+      // Legacy breaking is greedy per glyph: a line ends right after the glyph whose successor no
+      // longer fits, ignoring word boundaries and punctuation rules.
+      if (legacyTypesetting) {
+        GlyphInfo adjusted = glyph;
+        adjusted.xPosition = currentLineWidth;
+        currentLine->glyphs.push_back(adjusted);
+        currentLineWidth += glyph.advance + letterSpacing;
+        float nextAdvance = i + 1 < allGlyphs.size() ? allGlyphs[i + 1].advance : 0.0f;
+        if (doWrap && i + 1 < allGlyphs.size() &&
+            currentLineWidth + letterSpacing + nextAdvance > params.boxWidth) {
+          FinishLine(currentLine, params.lineHeight, 0.0f);
+          lines.emplace_back();
+          currentLine = &lines.back();
+          currentLineWidth = 0;
+        }
+        continue;
+      }
       float glyphEndX = currentLineWidth + glyph.advance;
 
       // CSS hanging whitespace rule: a trailing space/tab at end of line does NOT trigger wrap
