@@ -263,10 +263,12 @@ bool Baseline::compare(const std::shared_ptr<ByteData>& byteData, const std::str
   return compareMd5(key, md5);
 }
 
+#ifndef UPDATE_BASELINE
 static void CreateFolder(const std::string& path) {
   std::filesystem::path filePath = path;
   std::filesystem::create_directories(filePath.parent_path());
 }
+#endif
 
 static nlohmann::json ReadBaselineJSON(const std::string& path) {
   std::ifstream file(path);
