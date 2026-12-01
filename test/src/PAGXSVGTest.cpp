@@ -31,6 +31,11 @@
 #include "pagx/PAGXImporter.h"
 #include "pagx/PAGXNodeChannel.h"
 #include "pagx/PAGXOptimizer.h"
+#include "pagx/svg/SVGAnimationWriter.h"
+#include "pagx/xml/XMLBuilder.h"
+#include "pagx/svg/SVGExportSession.h"
+#include "pagx/svg/SVGPreparedEmitter.h"
+#include "pagx/svg/SVGPreparedTrackCompiler.h"
 #include "pagx/SVGExporter.h"
 #include "pagx/SVGImporter.h"
 #include "pagx/TextLayout.h"
@@ -6084,6 +6089,64 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimShapeGeometryWithModifierRebakesData) {
   ASSERT_NE(separator, std::string::npos) << values;
   EXPECT_EQ(separator, values.rfind(';'));
   EXPECT_NE(values.substr(0, separator), values.substr(separator + 1));
+}
+
+// T07/T10: the prepared track compiler and the compiled-record emitter must work as one
+// production pipeline: compile real source tracks for a layer, then emit those records.
+PAGX_TEST(PAGXSVGTest, SVGExport_CompiledPreparedTrackEmitsTransformTrack) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  auto* rect = doc->makeNode<pagx::Rectangle>("rect");
+  rect->position = {100, 100};
+  rect->size = {80, 80};
+  layer->contents = {rect, MakeSolidFillSVG(doc.get(), 0, 0, 0)};
+  doc->layers.push_back(layer);
+
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "rect");
+  auto* channel = MakeChannel<float>(doc.get(), object, "position.x");
+  channel->keyframes.push_back({0, 20.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  channel->keyframes.push_back({60, 120.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachTimeline(layer, "anim");
+  doc->applyLayout();
+
+  std::vector<std::string> warnings;
+  auto session = pagx::SVGExportSession::Make(doc.get(), {}, &warnings);
+  ASSERT_NE(session, nullptr);
+  pagx::SVGPreparedTrackPlan plan = {};
+  ASSERT_TRUE(CompileSVGPreparedTracks(session.get(), "root/layer[0]", {}, session->sharedBudget(),
+                                       &plan, &warnings));
+  ASSERT_FALSE(plan.records.empty());
+  bool hasTransformTrack = false;
+  for (const auto& record : plan.records) {
+    hasTransformTrack = hasTransformTrack || !record.transform.segments.empty();
+  }
+  ASSERT_TRUE(hasTransformTrack);
+
+  pagx::XMLBuilder defs;
+  pagx::XMLBuilder out;
+  pagx::SVGAnimationWriter writer(session->animationPlan(), &warnings);
+  writer.setFrameOracle(session.get());
+  pagx::SVGPreparedEmitter emitter(&defs, {}, session->sharedBudget(), plan.initialFrame.get(),
+                                   nullptr, &warnings);
+  std::unordered_set<const pagx::Node*> sources;
+  for (const auto& node : doc->nodes) {
+    sources.insert(node.get());
+  }
+  emitter.setAuthoredSources(&sources);
+  emitter.setShapeAnimations(&writer);
+  emitter.setInstancePath("root");
+  emitter.setLayerPath(plan.layerPath);
+  for (const auto& record : plan.records) {
+    auto result = emitter.emitCompiledDraw(out, record, 1.0f, pagx::LayerPlacement::Background);
+    ASSERT_NE(result, pagx::SVGPreparedEmitResult::Failed);
+  }
+  auto xml = out.release();
+  // The animated position decomposes into the primitive host's x track; the matrix stays the
+  // constant identity decomposition. Both are produced by the compiled record, not the writer.
+  EXPECT_NE(xml.find("<rect"), std::string::npos) << xml;
+  EXPECT_NE(xml.find("attributeName=\"x\" values=\"-20;80\""), std::string::npos) << xml;
+  EXPECT_NE(xml.find("animateTransform"), std::string::npos) << xml;
 }
 
 // T10: two authored shapes merged into one path share a single sampled d track, and either
