@@ -41,13 +41,25 @@ class Image;
 class ImagePattern;
 
 /**
+ * One structured parse diagnostic. `line` is the 1-based source line the error refers to, or -1
+ * when the error is document-wide (e.g. a duplicate id with no owning element).
+ */
+struct PAGXDiagnostic {
+  int line = -1;
+  std::string message = {};
+};
+
+/**
  * One entry of the document's source-node map: the runtime index and source span of a node, its
  * type, and the reflectable channel names available on it. Used by editor selection (line<->index
  * mapping) and by hosts deciding which attribute edits can go incremental.
  *
  * startLine / endLine may be -1 independently of index: a node returned in getNodeSourceMap()
  * always has index >= 0, but its source span can still be unknown when the node was created
- * programmatically or by an importer that did not carry line information.
+ * programmatically or by an importer that did not carry line information. The two lines are
+ * all-or-nothing: either both are -1 or both are valid with endLine >= startLine. Importer-synthesized
+ * nodes (e.g. PathData from an inline data attribute) inherit the enclosing element's full span.
+ * A half-populated span is tolerated at runtime by line lookups but is not part of this contract.
  */
 struct NodeSourceEntry {
   /**
@@ -73,7 +85,8 @@ struct NodeSourceEntry {
 
   /**
    * Reflectable channel names of the node, from ListChannels(nodeType). Empty for node types that
-   * expose no channels.
+   * expose no channels. The set may grow across releases; editors must treat an unknown channel as
+   * a full-reparse signal rather than a fixed schema.
    */
   std::vector<std::string> channels = {};
 };
@@ -227,6 +240,12 @@ class PAGXDocument : public Node {
    * incomplete where errors occurred.
    */
   std::vector<std::string> errors = {};
+
+  /**
+   * Structured parse diagnostics, parallel to errors. Each importer error is recorded here with
+   * its 1-based source line so editors can place markers without parsing the error strings.
+   */
+  std::vector<PAGXDiagnostic> diagnostics = {};
 
   /**
    * Returns true if any active import directive has not been resolved or mounted. This query does
@@ -400,6 +419,16 @@ class PAGXDocument : public Node {
    * nodes (O(N)).
    */
   void notifyChange(const std::vector<Node*>& dirtyNodes, bool layoutChanged);
+
+  /**
+   * Returns the Layers in this document that directly own or reference the given content node
+   * (Image, SolidColor, Gradient, Fill, Stroke, Group, Filter, Style, ...). A node can be shared by
+   * several Layers, so all matches are returned; the result is empty for Layer/Document/timeline
+   * nodes and for nodes not owned by this document. Callers can pass the returned Layers to
+   * notifyChange instead of the content node to avoid the O(N) resolution scan there.
+   * @param node the content node to resolve; null returns an empty vector.
+   */
+  std::vector<Layer*> findLayersForContentNode(const Node* node);
 
   /**
    * Returns true if the node belongs to this document. A node belongs to exactly one document;

@@ -256,6 +256,10 @@ jobs:
         working-directory: web
         run: npm run typecheck:cypress
 
+      - name: Typecheck PAGX Player
+        working-directory: playground/pagx-player
+        run: npm run typecheck && npm run typecheck:conformance
+
       - name: Cypress run:st
         uses: cypress-io/github-action@v7.4.9
         with:

@@ -22,15 +22,9 @@
 
 import type * as MonacoNS from 'monaco-editor';
 import { copyTextToClipboard, type Monaco } from './monaco-loader';
+import type { LineRange } from './types';
 
 export const EDITING_CONTEXT_KEY = 'pagxSourceEditing';
-
-/** A 1-based inclusive line range mirrored from a node's source span. Structural duplicate of the
- *  player's LineRange so this module has no dependency back on the editor that owns it. */
-interface LineRange {
-    startLine: number;
-    endLine: number;
-}
 
 /** Everything registerContextMenuActions needs from the owning editor. Grouping these in one named
  *  object keeps the call site readable and lets the actions stay independent of SourceEditor's

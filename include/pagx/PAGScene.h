@@ -107,7 +107,8 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
    * Returns true when any composition in this scene's runtime layer tree has spawned a timeline
    * through its owner layer's <Timelines>. The root composition spawns none itself, so checking only
    * the root is not enough; hosts use this instead of walking the tree on their own. This query does
-   * not include the scene's default timeline.
+   * not include the scene's default timeline. To check a single composition rather than the whole
+   * tree, use PAGComposition::hasTimelines().
    */
   bool hasSpawnedTimelines() const;
 
@@ -199,7 +200,8 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
    * the layer is null, belongs to another scene, or has a non-finite or extremely large extent that
    * the rasterized-bounds helper rejects. The membership check uses the scene recorded at layer
    * construction and cannot detect a layer detached by a later structural rebuild, so callers must
-   * re-resolve handles after buildLayers() or notifyChange() rebuilds the tree.
+   * re-resolve handles after buildLayers() or notifyChange() rebuilds the tree. This is an editor
+   * support query, experimental and tied to the host overlay use case.
    * @param pagLayer a layer handle obtained from this scene (e.g. via getLayersUnderPoint).
    */
   Rect getTightGlobalBounds(const std::shared_ptr<PAGLayer>& pagLayer) const;

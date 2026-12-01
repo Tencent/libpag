@@ -381,9 +381,9 @@ export class PAGXView {
   }
 
   /**
-   * Returns the source node under the surface point (index, source span, and on-screen
-   * bounds), or null when nothing is hit. Coordinates are surface (backing-store) pixels;
-   * convert from CSS pixels via canvas.width / rect.width so DPR is absorbed.
+   * Returns the source node under the surface point (index and start line), or null when nothing
+   * is hit. Coordinates are surface (backing-store) pixels; convert from CSS pixels via
+   * canvas.width / rect.width so DPR is absorbed.
    */
   public hitTest(surfaceX: number, surfaceY: number): HitTestResult | null {
     return this.nativeView._hitTest(surfaceX, surfaceY);

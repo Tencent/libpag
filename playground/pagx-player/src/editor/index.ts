@@ -495,7 +495,11 @@ export class EditorPanel {
         `;
         this.parent.appendChild(this.panel);
 
-        this.resizer = this.panel.querySelector('.editor-resizer') as HTMLElement;
+        const resizer = this.panel.querySelector<HTMLElement>('.editor-resizer');
+        if (resizer === null) {
+            throw new Error('Editor panel is missing .editor-resizer');
+        }
+        this.resizer = resizer;
         this.resizer.addEventListener('pointerdown', (e) => this.onResizeStart(e));
         this.resizer.addEventListener('pointermove', (e) => this.onResizeMove(e));
         this.resizer.addEventListener('pointerup', (e) => this.onResizeEnd(e));
@@ -509,13 +513,19 @@ export class EditorPanel {
             selectBtn.blur();
         });
 
-        this.discardBtn = this.panel.querySelector('.editor-btn.discard') as HTMLButtonElement;
+        const discardBtn = this.panel.querySelector<HTMLButtonElement>('.editor-btn.discard');
+        const applyBtn = this.panel.querySelector<HTMLButtonElement>('.editor-btn.apply');
+        const saveBtn = this.panel.querySelector<HTMLButtonElement>('.editor-btn.save');
+        if (discardBtn === null || applyBtn === null || saveBtn === null) {
+            throw new Error('Editor panel is missing an action button');
+        }
+        this.discardBtn = discardBtn;
+        this.applyBtn = applyBtn;
+        this.saveBtn = saveBtn;
         this.discardBtn.addEventListener('click', () => this.handleDiscard());
-        this.applyBtn = this.panel.querySelector('.editor-btn.apply') as HTMLButtonElement;
         this.applyBtn.addEventListener('click', () => {
             void this.handleApply();
         });
-        this.saveBtn = this.panel.querySelector('.editor-btn.save') as HTMLButtonElement;
         this.saveBtn.addEventListener('click', () => {
             void this.handleSave();
         });
@@ -783,10 +793,13 @@ export class EditorPanel {
             return;
         }
         // Same await-window protection as handleApply: an async validation provider lets a
-        // destroy or document swap land between getContent and the await's resolution.
+        // destroy, an edit or a document swap land between getContent and the await's resolution.
+        // Comparing the model version prevents validating new text but saving the old snapshot.
         const saveDocGen = this.documentGeneration;
+        const contentVersionAtSave = this.editor.getContentVersion();
         const validationError = await this.editor.getValidationError();
-        if (this.editor === null || this.documentGeneration !== saveDocGen) {
+        if (this.editor === null || this.editor.getContentVersion() !== contentVersionAtSave ||
+            this.documentGeneration !== saveDocGen) {
             return;
         }
         if (validationError !== '') {

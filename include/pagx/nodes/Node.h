@@ -310,9 +310,10 @@ class Node {
   int index = -1;
 
   /**
-   * The line number where this node's end tag appears in the source XML. Equals sourceLine for
-   * self-closing or single-line nodes. -1 means unavailable (e.g. programmatically created nodes
-   * without a source span). Set by PAGXImporter during parsing.
+   * The line number where this node's end tag appears in the source XML. Equals sourceLine for a
+   * single-line element (including a self-closing one written on that line); a self-closing tag
+   * split across lines may have endLine > sourceLine. -1 means unavailable (e.g. programmatically
+   * created nodes without a source span). Set by PAGXImporter during parsing.
    */
   int endLine = -1;
 

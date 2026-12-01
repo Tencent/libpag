@@ -81,7 +81,10 @@ export interface ToolbarSlot {
  *  discarded", etc.) are emitted by the editor itself into the same status slot on completion. */
 export interface EditorCallbacks {
     /** Called when the user clicks Apply. Should parse `xmlText` and rebuild the view. Return
-     *  '' (or a Promise resolving to '') for success, any other string signals an error. */
+     *  '' (or a Promise resolving to '') for success, any other string signals an error. Incremental
+     *  channel edits may already have been applied to the document before this callback runs; on
+     *  error the host MUST reload the document (`PAGXPlayer.load()`) to discard those writes, since
+     *  the player cannot roll them back without re-parsing and losing external resources. */
     onApply: (xmlText: string) => string | Promise<string>;
 
     /** Called when the user clicks Save. Same string convention as onApply. The component only
@@ -188,7 +191,9 @@ export interface LoadedEventDetail {
     duration: number;
     /** Animation frame rate; 0 when the document has no animation. */
     frameRate: number;
-    /** Convenience flag: duration > 0. */
+    /** True when the document has any animated content: a default timeline or a spawned
+     *  composition timeline. Duration-less timelines and nested-only animations count as animated
+     *  even though their duration is 0. */
     hasAnimation: boolean;
     /** XML source of the loaded pagx (only present when the editor is enabled or xmlText was
      *  provided; hosts can use this to feed the editor or dev tools). */
@@ -200,8 +205,8 @@ export interface LoadErrorEventDetail {
     error: Error;
 }
 
-/** Detail payload for the 'framechange' CustomEvent. Fires once per playback UI tick (~100ms)
- *  while playing, plus once on stop transition; not on every rAF. */
+/** Detail payload for the 'framechange' CustomEvent. Fires at most every 33ms while playing (the
+ *  UI itself refreshes on every rAF), plus once on stop transition. */
 export interface FrameChangeEventDetail {
     currentTimeMicros: number;
     currentFrame: number;

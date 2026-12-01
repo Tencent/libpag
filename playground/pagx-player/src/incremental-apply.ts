@@ -69,6 +69,13 @@ export function applyDraftLineChange(entries: NodeSourceEntry[], change: DraftLi
             entry.endLine = -1;
             continue;
         }
+        if (lineDelta > 0 && removedLineCount === 0 && entry.startLine === change.startLine) {
+            // A newline inserted at the node's start line could be before or after its opening tag;
+            // DraftLineChange has no column to disambiguate, so drop the span until Apply rebuilds.
+            entry.startLine = -1;
+            entry.endLine = -1;
+            continue;
+        }
         if (entry.startLine <= change.startLine && endLine >= change.endLine) {
             if (entry.endLine > 0) {
                 entry.endLine += lineDelta;
@@ -130,9 +137,50 @@ export function hasMatchingSpanBoundaries(span: string): boolean {
     if (beforeEnd.endsWith('/')) {
         return span.slice(openingEnd + 1).trim() === '';
     }
-    const escapedName = opening[1].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const closing = new RegExp(`</\\s*${escapedName}\\s*>\\s*$`);
-    return closing.test(span.slice(openingEnd + 1));
+    // Track nesting depth by scanning tags in order so an inner closing tag of the same name cannot
+    // satisfy the root's boundary (e.g. "<Layer><Layer></Layer>" must not look like a closed outer
+    // <Layer>). Attributes are skipped with a simple quote state; comments and CDATA are not
+    // expected in a node's own source span.
+    const rootName = opening[1];
+    const rest = span.slice(openingEnd + 1);
+    const tagPattern = /<\/?([A-Za-z_][\w:.-]*)(?=[\s/>])/g;
+    let depth = 0;
+    let scanFrom = 0;
+    let match: RegExpExecArray | null;
+    while ((match = tagPattern.exec(rest)) !== null) {
+        const tagStart = match.index;
+        // Skip quotes between the previous tag and this one so '>' in an attribute value is ignored.
+        for (let i = scanFrom; i < tagStart; i++) {
+            if (rest[i] === '"' || rest[i] === "'") {
+                const quote = rest[i];
+                i++;
+                while (i < tagStart && rest[i] !== quote) {
+                    i++;
+                }
+            }
+        }
+        scanFrom = tagPattern.lastIndex;
+        const isClosing = rest[tagStart + 1] === '/';
+        const tagEnd = rest.indexOf('>', scanFrom);
+        if (tagEnd < 0) {
+            return false;
+        }
+        if (!isClosing && rest.slice(scanFrom, tagEnd).trimEnd().endsWith('/')) {
+            continue;
+        }
+        if (match[1] !== rootName) {
+            continue;
+        }
+        if (isClosing) {
+            depth--;
+            if (depth === 0) {
+                return rest.slice(scanFrom).trim() === '';
+            }
+        } else {
+            depth++;
+        }
+    }
+    return false;
 }
 
 /** Returns an element's own attributes as a name->value map (values are XML-decoded, matching the
@@ -180,11 +228,17 @@ const COMPOSITE_ATTRIBUTES = new Map<string, 'point' | 'size' | 'padding'>([
     ['padding', 'padding'],
 ]);
 
+/** Splits an attribute value on whitespace and commas, dropping empty tokens. All composite
+ *  parsers share this so their token boundaries cannot drift apart. */
+function splitTokens(value: string): string[] {
+    return value.trim().split(/[\s,]+/).filter((token) => token.length > 0);
+}
+
 /** Splits a whitespace/comma-separated numeric string into floats, matching the importer's
  *  ParseFloatList (strtof over each token). Returns null when a token is not a leading-number, so a
  *  malformed composite value forces a full reparse instead of a wrong incremental write. */
 function parseFloatTokens(value: string): number[] | null {
-    const tokens = value.trim().split(/[\s,]+/).filter((token) => token.length > 0);
+    const tokens = splitTokens(value);
     const result: number[] = [];
     for (const token of tokens) {
         // parseFloat mirrors strtof's leading-number semantics (trailing junk after a valid number
@@ -205,7 +259,7 @@ function parseFloatTokens(value: string): number[] | null {
  *  original token strings (not reformatted numbers) so an unchanged component is byte-identical to
  *  what setNodeChannel would parse. */
 function expandPadding(value: string): { top: string; right: string; bottom: string; left: string } | null {
-    const tokens = value.trim().split(/[\s,]+/).filter((token) => token.length > 0);
+    const tokens = splitTokens(value);
     if (parseFloatTokens(value) === null) {
         return null;
     }
@@ -270,7 +324,7 @@ function splitCompositeChange(
  *  exactly two numbers (the importer's ParseTwoFloats requires both). Token strings (not reparsed
  *  numbers) are returned so an unchanged component round-trips byte-identically. */
 function pointTokens(value: string): [string, string] | null {
-    const tokens = value.trim().split(/[\s,]+/).filter((token) => token.length > 0);
+    const tokens = splitTokens(value);
     if (tokens.length !== 2 || parseFloatTokens(value) === null) {
         return null;
     }
@@ -431,10 +485,7 @@ export function classifyEdits(
     // Look up entries by their native index rather than the array position: getNodeSourceMap skips
     // mounted composition wrappers, so the array offset is not the node index and a positional
     // access would silently target the wrong node.
-    const entryByIndex = new Map<number, NodeSourceEntry>();
-    for (const entry of sourceMap) {
-        entryByIndex.set(entry.index, entry);
-    }
+    const index = new SourceMapIndex(sourceMap);
     const affected = new Set<number>();
     for (let i = 0; i < oldLines.length; i++) {
         if (oldLines[i] === newLines[i]) {
@@ -448,8 +499,8 @@ export function classifyEdits(
     }
     const edits: ChannelEdit[] = [];
     for (const idx of affected) {
-        const entry = entryByIndex.get(idx);
-        if (!entry) {
+        const entry = index.entryByIndex(idx);
+        if (entry === null) {
             return null;
         }
         const start = entry.startLine;
@@ -461,6 +512,7 @@ export function classifyEdits(
         const newSpan = newLines.slice(start - 1, end).join('\n');
         const result = classifyNodeSpan(oldSpan, newSpan, entry.channels);
         if ('reason' in result) {
+            console.warn('[pagx-player] Incremental apply fell back to full reparse:', result.reason);
             return null;
         }
         for (const nodeEdit of result.edits) {

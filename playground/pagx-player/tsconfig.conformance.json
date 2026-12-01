@@ -1,0 +1,14 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "declaration": false,
+    "experimentalDecorators": true,
+    "baseUrl": ".",
+    "paths": {
+      "@tgfx/*": ["../../third_party/tgfx/web/src/*"]
+    },
+    "types": []
+  },
+  "include": ["src/view-type-conformance.ts"]
+}

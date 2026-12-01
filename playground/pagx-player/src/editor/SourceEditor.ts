@@ -21,12 +21,9 @@ import type { DraftLineChange } from '../incremental-apply';
 import type { SourceDiagnostic, SourceDiagnosticProvider } from '../types';
 import { getMonaco, loadMonaco, type Monaco } from './monaco-loader';
 import { EDITING_CONTEXT_KEY, registerContextMenuActions } from './context-menu';
+import type { LineRange } from './types';
 
-// A 1-based inclusive line range mirrored from a node's source span, or null to clear.
-export interface LineRange {
-    startLine: number;
-    endLine: number;
-}
+export type { LineRange };
 
 // Decoration class names (must match styles.ts selectors).
 const HOVER_LINE_CLASS = 'pagx-hover-line';
@@ -230,9 +227,6 @@ export class SourceEditor {
             this.attachInteractions(m);
         }).catch((error: unknown) => {
             this.creating = false;
-            // Drop the rejected promise so a later setContent() retries the CDN fetch instead of
-            // re-attaching to the same failure.
-            monacoLoadPromise = null;
             if (this.destroyed) {
                 return;
             }
@@ -596,8 +590,12 @@ export class SourceEditor {
             this.createEditor(trimmed);
             return;
         }
+        const monaco = getMonaco();
+        if (monaco === null) {
+            return;
+        }
         const oldModel = this.model;
-        this.model = getMonaco()!.editor.createModel(trimmed, 'xml');
+        this.model = monaco.editor.createModel(trimmed, 'xml');
         this.editor.setModel(this.model);
         oldModel.dispose();
         this.attachContentListener();
@@ -813,14 +811,17 @@ export class SourceEditor {
         if (!undo && !redo) {
             return false;
         }
+        // Monaco's text model exposes undo/redo at runtime but not in its public ITextModel type.
+        // Shape-check instead of casting blindly so a Monaco upgrade degrades to a no-op, not a
+        // TypeError inside the keyboard handler.
+        const history = this.model as unknown as { undo?: unknown; redo?: unknown };
+        const action = undo ? history.undo : history.redo;
+        if (typeof action !== 'function') {
+            return false;
+        }
         event.preventDefault();
         event.stopPropagation();
-        const history = this.model as unknown as { undo(): void; redo(): void };
-        if (undo) {
-            history.undo();
-        } else {
-            history.redo();
-        }
+        action.call(this.model);
         return true;
     }
 
@@ -916,12 +917,16 @@ export class SourceEditor {
             return;
         }
         const targetLine = Math.min(line, this.model?.getLineCount() ?? 1);
+        const monaco = getMonaco();
+        if (monaco === null) {
+            return;
+        }
         if (align === 'center') {
-            this.editor.revealLineInCenter(targetLine, getMonaco()!.editor.ScrollType.Smooth);
+            this.editor.revealLineInCenter(targetLine, monaco.editor.ScrollType.Smooth);
         } else if (align === 'nearest') {
             this.editor.revealLineInCenterIfOutsideViewport(targetLine);
         } else {
-            this.editor.revealLine(targetLine, getMonaco()!.editor.ScrollType.Smooth);
+            this.editor.revealLine(targetLine, monaco.editor.ScrollType.Smooth);
         }
     }
 
@@ -1026,6 +1031,8 @@ export class SourceEditor {
             this.editor.dispose();
             this.editor = null;
         }
+        this.editingContextKey?.reset();
+        this.editingContextKey = null;
         this.clearLoadError();
     }
 }

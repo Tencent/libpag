@@ -386,6 +386,7 @@ void PAGXDocument::adoptNodes(PAGXDocument& other) {
     // so the check below is a defensive guard that never overwrites an existing HOST mapping.
     if (!node->id.empty() && nodeMap.find(node->id) != nodeMap.end()) {
       errors.push_back("Duplicate node id '" + node->id + "'.");
+      diagnostics.push_back({-1, "Duplicate node id '" + node->id + "'."});
     } else {
       registerNode(node.get(), node->id);
     }
@@ -446,6 +447,7 @@ void PAGXDocument::registerNode(Node* node, const std::string& id) {
   auto it = nodeMap.find(id);
   if (it != nodeMap.end()) {
     errors.push_back("Duplicate node id '" + id + "'.");
+    diagnostics.push_back({-1, "Duplicate node id '" + id + "'."});
   }
   node->id = id;
   nodeMap[id] = node;
@@ -703,6 +705,7 @@ bool PAGXDocument::loadFileData(const std::string& filePath, std::shared_ptr<Dat
   }
   if (DocumentHasConflictingImportSources(this)) {
     errors.push_back("Layer cannot declare both 'composition' and 'import' sources.");
+    diagnostics.push_back({-1, "Layer cannot declare both 'composition' and 'import' sources."});
     return false;
   }
   std::unordered_set<const PAGXDocument*> sourceVisited = {};
@@ -934,6 +937,17 @@ std::vector<const Layer*> findLayerForContentNode(
 }
 
 }  // namespace
+
+std::vector<Layer*> PAGXDocument::findLayersForContentNode(const Node* node) {
+  if (node == nullptr) {
+    return {};
+  }
+  std::vector<Layer*> result = {};
+  for (const auto* owner : findLayerForContentNode(nodes, node)) {
+    result.push_back(const_cast<Layer*>(owner));
+  }
+  return result;
+}
 
 void PAGXDocument::notifyChange(const std::vector<Node*>& dirtyNodes, bool layoutChanged) {
   if (dirtyNodes.empty()) {

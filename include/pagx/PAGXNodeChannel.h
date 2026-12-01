@@ -64,7 +64,9 @@ bool GetNodeChannel(const Node* node, const std::string& channel, KeyValue* out)
  * @param value  the value to write; its KeyValue alternative must match the field's type.
  * @return true on success; false if node is null, the channel is unknown for the node type, the
  * KeyValue type does not match the field, an enum string is invalid, a Matrix value is not finite,
- * or a Matrix3D value is not finite and invertible.
+ * a Matrix3D value is not finite and invertible, or the channel is backed by a shared named
+ * resource (a Fill/Stroke color resolved from a named SolidColor). The last case must fall back to
+ * a full reparse because mutating the shared resource would recolour every layer using that id.
  */
 bool SetNodeChannel(Node* node, const std::string& channel, const KeyValue& value);
 
@@ -76,7 +78,9 @@ bool SetNodeChannel(Node* node, const std::string& channel, const KeyValue& valu
  * but leaves y). Refresh any associated scene separately via PAGXDocument::notifyChange.
  * @param node  the node to reset; must not be null.
  * @param channel  the channel name (see the encoding notes above).
- * @return true on success; false if node is null or the channel is unknown for the node type.
+ * @return true on success; false if node is null, the channel is unknown for the node type, or the
+ * channel is backed by a shared named resource (a Fill/Stroke color resolved from a named
+ * SolidColor). The last case must fall back to a full reparse to avoid mutating the shared node.
  */
 bool ResetNodeChannel(Node* node, const std::string& channel);
 
@@ -143,6 +147,10 @@ std::vector<std::string> ListChannels(NodeType type);
  * string cannot be parsed into the channel's type, an enum string is invalid, or the channel is
  * backed by a named SolidColor resolved from an @id reference. The last case must fall back to a
  * full reparse because mutating a shared resource would recolour every other layer using that id.
+ *
+ * Stability: this editor support API is experimental. Channel names follow the PAGX source schema
+ * and may gain new entries in minor releases; callers must treat an unknown channel as a signal to
+ * reparse rather than assuming a fixed channel set.
  */
 bool SetNodeChannelFromString(Node* node, const std::string& channel, const std::string& raw);
 

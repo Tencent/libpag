@@ -21,6 +21,7 @@
 #include <emscripten/bind.h>
 #include <deque>
 #include <unordered_map>
+#include "PAGXPlaybackClock.h"
 #include "pag/gpu.h"
 #include "pagx/FontConfig.h"
 #include "pagx/PAGAnimation.h"
@@ -87,9 +88,10 @@ class PAGXView {
   int64_t currentTimeMicros() const;
   int64_t durationMicros() const;
   float frameRate() const;
-  // Returns true when the loaded document has a default timeline at all — even one without a
-  // queryable duration (e.g. a state machine). The playback bar uses this to stay visible in a
-  // greyed-out fallback mode instead of hiding entirely.
+  // Returns true when the document has any animated content: a default timeline (even one without
+  // a queryable duration, e.g. a state machine) or any spawned timeline on a composition in the
+  // runtime tree. The playback bar uses this to stay visible in a greyed-out fallback mode rather
+  // than hiding on documents whose animations are all nested.
   bool hasTimeline() const;
   void setCurrentTimeMicros(int64_t micros);
   void setLoop(bool loop);
@@ -98,10 +100,10 @@ class PAGXView {
   // --- Selection (phase 1, read-only canvas<->editor queries) ---
 
   // Returns the hit-test result for the top-most layer under the surface point, or a null val if
-  // none. The result carries the source span (1-based lines) of the *reference* node — i.e. when
-  // the click lands inside a <Layer composition="@X"> instance, the span points at that <Layer>
-  // reference rather than at the internal definition node inside <Composition id>. Bounds are
-  // deliberately omitted; getNodeBounds() is the dedicated call for on-screen rects.
+  // none. The result carries the index and 1-based start line of the *reference* node — i.e. when
+  // the click lands inside a <Layer composition="@X"> instance, they point at that <Layer>
+  // reference rather than at the internal definition node inside <Composition id>. On-screen bounds
+  // come from getNodeBounds() and the end line from getNodeSourceMap().
   emscripten::val hitTest(float surfaceX, float surfaceY);
 
   // One-shot export of every node's source span and incrementable channel list, for the editor
@@ -111,7 +113,9 @@ class PAGXView {
 
   // Returns the current-frame surface bounds {x,y,w,h} of every runtime layer instance built from
   // nodes[index] — one array entry per instance when the node is referenced by several composition
-  // layers — or null if index is out of range or has no runtime layer. For overlay box drawing.
+  // layers — plus textHeight (the layer's own text layout height in surface pixels, 0 without own
+  // text) so the host overlay can add selection slack without imposing it on every bounds caller.
+  // Returns null if index is out of range or has no runtime layer.
   emscripten::val getNodeBounds(int index);
 
   // --- Source-editor validation and incremental edit ---
@@ -139,11 +143,9 @@ class PAGXView {
   void updateContentTransform();
   void applyDisplayTransform();
   void applySceneDisplayOptions();
-  void advanceAnimationUnit(const std::shared_ptr<PAGAnimation>& animation, int64_t deltaUs);
+  void advanceTimelines(double frameStartMs);
   bool ensureWindow();
   void syncSurfaceSize(int canvasWidth, int canvasHeight);
-  void advanceTimelines(double frameStartMs);
-  void advanceFallbackTimeline(int64_t deltaUs);
   void invalidateLayerInstances();
   void onZoomEnd();
   void updatePerformanceState(double frameDurationMs);
@@ -155,25 +157,8 @@ class PAGXView {
   std::shared_ptr<tgfx::Surface> tgfxSurface = nullptr;
   std::shared_ptr<PAGSurface> pagSurface = nullptr;
   std::shared_ptr<PAGScene> scene = nullptr;
-  std::shared_ptr<PAGTimeline> defaultTimeline = nullptr;
-  // The default timeline downcast to PAGAnimation when it is an animation. The playback value
-  // methods (duration/frameRate/currentTime/setCurrentTime) live on PAGAnimation, not on the
-  // PAGTimeline base, so they are routed through this pointer. Null when there is no default
-  // timeline or it is not an animation.
-  std::shared_ptr<PAGAnimation> defaultAnimation = nullptr;
-  // Virtual clock for a default timeline without a queryable duration (e.g. a state machine):
-  // accumulated from frame deltas while playing and moved by seek-equivalent relative steps, so
-  // the playback bar can offer play/pause and frame stepping even though no total duration or
-  // absolute seek exists.
-  int64_t fallbackClockUs = 0;
-  // Playback state maintained by the view itself. The timeline API no longer carries play/pause
-  // state, and PAGComposition::pauseTimeline cannot gate the top-level timeline driven here, so the
-  // view gates advancement on this flag.
-  bool playing = true;
-  // Player-level loop switch that overrides the file's loop mode at cycle boundaries: the engine
-  // still drives in-cycle motion (including PingPong mirroring), but whether a completed cycle
-  // repeats or stops is decided here instead of by the file's LoopMode. Defaults to looping.
-  bool loopEnabled = true;
+  // All playback state (default timeline, fallback clock, play/pause, loop) lives in the clock.
+  PAGXPlaybackClock playbackClock = {};
   std::unique_ptr<tgfx::Recording> lastRecording = nullptr;
   double lastAnimationTimeMs = -1.0;
   int lastSurfaceWidth = 0;
@@ -195,7 +180,6 @@ class PAGXView {
   // and zoom remain live.
   std::unordered_map<const Node*, std::vector<std::shared_ptr<PAGLayer>>> layerInstances = {};
   bool layerInstancesCached = false;
-
   bool useCustomBackgroundColor = false;
   Color customBackgroundColor = {};
 

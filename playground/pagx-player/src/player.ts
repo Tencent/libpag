@@ -171,12 +171,10 @@ export class PAGXPlayer extends EventTarget {
     // --- Selection mode (phase 1: canvas<->editor highlighting) ---
     private selectMode = false;
     private hoverIndex = -1;
-    // Full hitTest result from the last canvas hover/select. Carries the reference node's span
-    // (so the editor highlights the <Layer composition="@X"> reference, not the internal
-    // definition) and the clicked instance's on-screen bounds (so the overlay outlines exactly
-    // what the user clicked, even when the same source node has multiple instances). Cleared by
-    // editor-direction selection (onEditorDblClick) sets selectedIndex via
-    // sourceMap line lookup and have no hitTest result to mirror.
+    // Last canvas hover/select hit. Carries the reference node index (so the editor highlights the
+    // <Layer composition="@X"> reference, not the internal definition); on-screen bounds are
+    // queried separately via getNodeBounds() so the overlay follows animation every frame.
+    // Editor-direction selection (onEditorDblClick) has no hitTest result to mirror.
     private hoverHit: HitTestResult | null = null;
     private selectHit: HitTestResult | null = null;
     // Node index the editor is hovering (editor->canvas direction). Independent of selectMode:
@@ -190,9 +188,8 @@ export class PAGXPlayer extends EventTarget {
     // while unsaved source edits insert or remove lines, then reset from runtime spans on Apply/Discard.
     private sourceMap: NodeSourceEntry[] = [];
     private draftSourceMap: NodeSourceEntry[] = [];
-    // Lazy index over draftSourceMap. applyDraftLineChange mutates entries in place, so any line
-    // change invalidates the sorted spans and the index must be rebuilt; hover/select/overlay lookups
-    // reuse it between edits instead of scanning the map linearly each time.
+    // Lazy index over draftSourceMap, keyed by native node index. It holds references to the same
+    // mutable entries, so line changes need no rebuild; only replacing the array requires one.
     private draftIndex: SourceMapIndex | null = null;
     // Selection boxes painted over the canvas, one per runtime layer instance built from the
     // bounds-bearing node — a source node referenced by N composition layers builds N instances,
@@ -651,8 +648,11 @@ export class PAGXPlayer extends EventTarget {
         if (!this.view || !this.selectMode) {
             return;
         }
-        const { surfaceX, surfaceY } = this.clientToSurface(clientX, clientY);
-        const hit = this.view.hitTest(surfaceX, surfaceY);
+        const point = this.clientToSurface(clientX, clientY);
+        if (point === null) {
+            return;
+        }
+        const hit = this.view.hitTest(point.surfaceX, point.surfaceY);
         const idx = hit !== null ? hit.index : -1;
         if (idx !== this.hoverIndex) {
             this.hoverIndex = idx;
@@ -669,8 +669,11 @@ export class PAGXPlayer extends EventTarget {
         if (!this.view) {
             return;
         }
-        const { surfaceX, surfaceY } = this.clientToSurface(clientX, clientY);
-        const hit = this.view.hitTest(surfaceX, surfaceY);
+        const point = this.clientToSurface(clientX, clientY);
+        if (point === null) {
+            return;
+        }
+        const hit = this.view.hitTest(point.surfaceX, point.surfaceY);
         // Missed the geometry (clicked empty canvas): keep the inspector armed so the user can
         // try again rather than silently dropping out of inspect mode.
         if (hit === null) {
@@ -744,7 +747,7 @@ export class PAGXPlayer extends EventTarget {
         return this.getDraftIndex().entryByIndex(index);
     }
 
-    /** Returns the current draft index, rebuilding it when a line change has invalidated it. */
+    /** Returns the draft index, rebuilding it only when the entry array has been replaced. */
     private getDraftIndex(): SourceMapIndex {
         if (this.draftIndex === null) {
             this.draftIndex = new SourceMapIndex(this.draftSourceMap);
@@ -766,8 +769,6 @@ export class PAGXPlayer extends EventTarget {
         for (const change of changes) {
             applyDraftLineChange(this.draftSourceMap, change);
         }
-        // applyDraftLineChange mutates entry spans in place, invalidating the sorted index.
-        this.draftIndex = null;
         // The pointer may now refer to a shifted source line; wait for the next mouse move instead
         // of leaving a stale editor-originated hover decoration behind.
         this.editorHoverLine = -1;
@@ -889,8 +890,16 @@ export class PAGXPlayer extends EventTarget {
         }
     }
 
-    private clientToSurface(clientX: number, clientY: number): { surfaceX: number; surfaceY: number } {
+    private clientToSurface(clientX: number, clientY: number): {
+        surfaceX: number;
+        surfaceY: number;
+    } | null {
         const rect = this.canvas.getBoundingClientRect();
+        // A zero-sized rect (display:none ancestor) would produce Infinity/NaN and feed wasm
+        // hitTest non-finite coordinates. updateSize() already guards this state.
+        if (rect.width === 0 || rect.height === 0) {
+            return null;
+        }
         // hitTest takes surface (backing-store) coordinates; canvas.width is the backing width so
         // this naturally absorbs DPR.
         const scaleX = this.canvas.width / rect.width;
@@ -1028,11 +1037,17 @@ export class PAGXPlayer extends EventTarget {
         this.setOverlayBoxCount(shown.length);
         for (let i = 0; i < shown.length; i++) {
             const overlay = this.overlayBoxes[i];
+            // Selection-outline slack is an editor policy, not a property of the bounds query.
+            // FreeType paints glyphs slightly below their tight bounds; expand only boxes whose
+            // layer has its own text, using that text's layout height rather than the whole layer
+            // so mixed-content layers are not over-expanded. textHeight is in surface pixels.
+            const slack = shown[i].textHeight > 0
+                ? Math.max(0.5, shown[i].textHeight * 0.05) : 0;
             overlay.style.display = 'block';
             overlay.style.left = shown[i].x * scaleX + 'px';
             overlay.style.top = shown[i].y * scaleY + 'px';
             overlay.style.width = shown[i].w * scaleX + 'px';
-            overlay.style.height = shown[i].h * scaleY + 'px';
+            overlay.style.height = (shown[i].h + slack) * scaleY + 'px';
             overlay.classList.toggle('is-selected', this.overlayKind === 'select');
             overlay.classList.toggle('is-hover', this.overlayKind === 'hover');
         }

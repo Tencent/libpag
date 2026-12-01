@@ -78,7 +78,7 @@ export function loadMonaco(): Promise<Monaco> {
                 }
                 pruneBuiltInContextMenuItems(amdRequire);
                 definePagxTheme(m);
-                installShadowMenuStyles();
+                scheduleShadowMenuStyles();
                 monacoInstance = m;
                 resolve(m);
             }, () => failLoad('Monaco modules failed to load from CDN'));
@@ -160,10 +160,22 @@ function pruneBuiltInContextMenuItems(
 // Monaco 0.47.0 renders its context menu inside a Shadow DOM (div.shadow-root-host attached to
 // <body>). Styles injected into document.head cannot cross that shadow boundary, so the plain
 // EDITOR_STYLES sheet has no effect on menu items like span.keybinding. To style the shortcut
-// column we watch for the shadow host to appear and adopt an extra sheet into its shadowRoot;
-// the observer stops itself once the sheet is installed. Idempotent — subsequent Monaco loads
-// (there is only ever one) short-circuit via the module-level flag.
+// column we adopt an extra sheet into the host's shadowRoot on the first contextmenu (when Monaco
+// creates the host), instead of watching document.body from load time. Idempotent — subsequent
+// Monaco loads (there is only ever one) short-circuit via the module-level flag.
 let shadowMenuStylesInstalled = false;
+let shadowMenuStylesScheduled = false;
+
+function scheduleShadowMenuStyles(): void {
+    if (shadowMenuStylesInstalled || shadowMenuStylesScheduled || typeof document === 'undefined') {
+        return;
+    }
+    shadowMenuStylesScheduled = true;
+    document.addEventListener('contextmenu', () => installShadowMenuStyles(), {
+        capture: true,
+        once: true,
+    });
+}
 
 function installShadowMenuStyles(): void {
     if (shadowMenuStylesInstalled || typeof document === 'undefined') {
@@ -194,17 +206,21 @@ function installShadowMenuStyles(): void {
             return;
         }
     }
-    // Otherwise wait for it to be appended to <body>. Monaco creates the host lazily the first
-    // time the context menu opens; the observer disconnects as soon as we succeed.
+    // The host may be appended slightly after the contextmenu event. Watch briefly, with a hard
+    // timeout so an editor whose context menu is never opened does not leave an observer alive.
     const observer = new MutationObserver(() => {
         for (const host of Array.from(document.querySelectorAll('.shadow-root-host'))) {
             if (tryInstall(host)) {
                 shadowMenuStylesInstalled = true;
                 observer.disconnect();
+                window.clearTimeout(timeoutId);
                 return;
             }
         }
     });
+    const timeoutId = window.setTimeout(() => {
+        observer.disconnect();
+    }, 1000);
     observer.observe(document.body, { childList: true, subtree: true });
 }
 

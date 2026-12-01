@@ -28,11 +28,13 @@ import type {
     NodeSourceEntry as ViewerNodeSourceEntry,
     PagxSchemaDiagnostic as ViewerPagxSchemaDiagnostic,
 } from '../../pagx-viewer/src/ts/types';
+import type { PAGXView as ViewerPAGXView } from '../../pagx-viewer/src/ts/pagx-view';
 import type {
     HitTestResult as PlayerHitTestResult,
     NodeBounds as PlayerNodeBounds,
     NodeSourceEntry as PlayerNodeSourceEntry,
     PagxSchemaDiagnostic as PlayerPagxSchemaDiagnostic,
+    PlayerView,
 } from './pagx-view-types';
 
 // Bidirectional assignment requires the same field set on both sides: a field added or removed on
@@ -47,6 +49,11 @@ type HitTestResultConformance =
     AssertConformance<PlayerHitTestResult, ViewerHitTestResult>;
 type PagxSchemaDiagnosticConformance =
     AssertConformance<PlayerPagxSchemaDiagnostic, ViewerPagxSchemaDiagnostic>;
+
+// The viewer's real class must structurally satisfy the entire PlayerView contract, so a missing
+// or renamed method on either side fails this gate even if the data shapes still match.
+type PlayerViewConformance = ViewerPAGXView extends PlayerView ? true : false;
+export const playerViewConforms: PlayerViewConformance = true;
 
 export type ViewTypeConformance = [
     NodeBoundsConformance,

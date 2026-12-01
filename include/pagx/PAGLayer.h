@@ -112,6 +112,8 @@ class PAGLayer : public std::enable_shared_from_this<PAGLayer> {
    * Returns the parent PAGLayer in the runtime tree, or nullptr for the root composition.
    * General tree navigation, symmetric to getChildren(): hosts walking the runtime layer tree
    * (e.g. from getLayersUnderPoint) climb with this instead of managing their own parent map.
+   * The link is a weak reference into the current runtime tree and is cleared when a structural
+   * rebuild detaches the layer, so callers must re-resolve handles after such rebuilds.
    */
   std::shared_ptr<PAGLayer> getParent() const {
     return parent.lock();

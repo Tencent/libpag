@@ -1308,6 +1308,10 @@ if (PAG_BUILD_TESTS)
     # woff2 decoder + brotli dec, test-only: lets font-export tests decompress the generated
     # WOFF2 data and validate the embedded CFF structure (the pag library only embeds the encoder).
     if (PAG_BUILD_PAGX)
+        # Selection resolution is host policy, but it is testable without emscripten. Link the
+        # production resolver into tests so the climb-to-reference-layer behavior cannot regress.
+        list(APPEND PAG_TEST_FILES playground/pagx-viewer/src/cpp/PAGXSelectionResolver.cpp
+                playground/pagx-viewer/src/cpp/PAGXPlaybackClock.cpp)
         file(GLOB BROTLI_DEC_SOURCES ${BROTLI_DIR}/c/dec/*.c)
         list(APPEND PAG_TEST_FILES ${WOFF2_DIR}/src/woff2_dec.cc ${BROTLI_DEC_SOURCES})
         set_source_files_properties(${WOFF2_DIR}/src/woff2_dec.cc ${BROTLI_DEC_SOURCES}

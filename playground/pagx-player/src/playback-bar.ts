@@ -80,6 +80,9 @@ export class PlaybackBar {
     private fallbackRate = 60;
     // Handle of the pending requestAnimationFrame callback; null when the tick loop is stopped.
     private tickHandle: number | null = null;
+    // Last onFrameChange emission time. rAF drives the DOM at ~60Hz; subscribers designed for the
+    // old ~10Hz tick receive at most ~30Hz here (33ms gate) except the terminal play->stop frame.
+    private lastFrameChangeMs = 0;
 
     constructor(opts: PlaybackBarOptions) {
         this.parent = opts.parent;
@@ -383,10 +386,14 @@ export class PlaybackBar {
                 const playing = view.isPlaying();
                 if (!this.isDraggingSlider && (playing || this.wasPlaying)) {
                     this.updateAll();
-                    // Emit onFrameChange on both playing frames and the play -> stop transition so
-                    // hosts can react to the final frame settling; skipping the transition case
-                    // would leave subscribers stuck on the last "playing" frame value.
-                    this.callbacks.onFrameChange?.(view.currentTimeMicros());
+                    // Emit onFrameChange at most every 33ms while playing, plus unconditionally on
+                    // the play -> stop transition so hosts see the terminal frame settle. The DOM
+                    // still updates every rAF; only the public event is throttled.
+                    const now = performance.now();
+                    if (!playing || now - this.lastFrameChangeMs >= 33) {
+                        this.lastFrameChangeMs = now;
+                        this.callbacks.onFrameChange?.(view.currentTimeMicros());
+                    }
                 }
                 this.wasPlaying = playing;
             }

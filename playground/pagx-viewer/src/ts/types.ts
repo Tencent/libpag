@@ -42,27 +42,28 @@ export interface StringVector {
 
 /**
  * Surface-space bounds of a layer, in backing-store pixels (canvas.width space, includes DPR).
+ * textHeight is the layer's own text element's laid-out height in the same space, or 0 when the
+ * layer has no own text; the host overlay uses it to decide selection-outline slack.
  */
 export interface NodeBounds {
   x: number;
   y: number;
   w: number;
   h: number;
+  textHeight: number;
 }
 
 /**
- * The result of a hit test: the source node under a surface point with its source span.
- * startLine/endLine point at the reference node: when the hit lands inside a <Layer
- * composition="@X"> instance they refer to that reference rather than the internal definition
- * node. Bounds are deliberately omitted; getNodeBounds() is the dedicated call for on-screen rects.
+ * The result of a hit test: the source node under a surface point with its start line.
+ * startLine points at the reference node: when the hit lands inside a <Layer composition="@X">
+ * instance it refers to that reference rather than the internal definition node. Bounds come from
+ * getNodeBounds() and the full source span from getNodeSourceMap().
  */
 export interface HitTestResult {
   /** Index of the source node in the main document's node list. */
   index: number;
   /** 1-based source line of the node's start tag; -1 when unavailable. */
   startLine: number;
-  /** 1-based source line of the node's end tag; -1 when unavailable. */
-  endLine: number;
 }
 
 /**

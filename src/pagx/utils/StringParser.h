@@ -233,9 +233,11 @@ std::string ColorToHexString(const Color& color, bool withAlpha = false);
  * strtoll overflow, floats must be finite, and bools accept only the XML spellings. Returns false
  * and leaves *outValue untouched on malformed input. Document import and incremental channel writes
  * share these functions so the two paths cannot accept different grammars.
+ * ParseStrictInt can optionally report a numeric-but-out-of-range value via outOfRange so callers
+ * can emit a specific diagnostic without parsing the string twice.
  */
 bool ParseStrictFloat(const std::string& text, float* outValue);
-bool ParseStrictInt(const std::string& text, int* outValue);
+bool ParseStrictInt(const std::string& text, int* outValue, bool* outOfRange = nullptr);
 bool ParseStrictBool(const std::string& text, bool* outValue);
 
 /**

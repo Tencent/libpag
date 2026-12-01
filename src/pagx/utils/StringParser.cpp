@@ -345,12 +345,16 @@ bool ParseStrictFloat(const std::string& text, float* outValue) {
   return true;
 }
 
-bool ParseStrictInt(const std::string& text, int* outValue) {
+bool ParseStrictInt(const std::string& text, int* outValue, bool* outOfRange) {
   const char* start = text.c_str();
   char* endPtr = nullptr;
   errno = 0;
   long long value = strtoll(start, &endPtr, 10);
-  if (endPtr == start || *endPtr != '\0' || errno == ERANGE || value < INT_MIN || value > INT_MAX) {
+  bool malformed = endPtr == start || *endPtr != '\0';
+  if (outOfRange != nullptr) {
+    *outOfRange = !malformed && (errno == ERANGE || value < INT_MIN || value > INT_MAX);
+  }
+  if (malformed || errno == ERANGE || value < INT_MIN || value > INT_MAX) {
     return false;
   }
   *outValue = static_cast<int>(value);

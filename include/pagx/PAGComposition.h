@@ -84,9 +84,9 @@ class PAGComposition : public PAGLayer {
    * Returns true when this composition has any spawned timeline (i.e. a referencing layer drives
    * at least one Animation or StateMachine through <Timelines>). Only meaningful for non-root
    * compositions: the root composition has no owner layer, so spawnTimelines() returns early and
-   * this is always false on it. To tell an animated document apart from a purely static one, walk
-   * the runtime tree and query each child composition (the playground's PAGXView does this with
-   * its own recursive helper).
+   * this is always false on it. To tell an animated document apart from a purely static one, use
+   * PAGScene::hasSpawnedTimelines(), which walks the whole runtime tree; this query only reports
+   * timelines spawned on this composition itself.
    */
   bool hasTimelines() const {
     return !timelines.empty();

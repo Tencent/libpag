@@ -78,22 +78,24 @@ export interface NodeSourceEntry {
 }
 
 /** Surface-space bounds of one runtime layer instance, returned by getNodeBounds. A source node
- *  referenced by multiple composition layers yields one array entry per instance. */
+ *  referenced by multiple composition layers yields one array entry per instance. textHeight is
+ *  the layer's own text element's laid-out height in the same space, or 0 without own text; the
+ *  overlay uses it for selection-outline slack instead of expanding every layer uniformly. */
 export interface NodeBounds {
     x: number;
     y: number;
     w: number;
     h: number;
+    textHeight: number;
 }
 
-/** Hit-test result returned by hitTest. The span points at the *reference* node — when the click
- *  lands inside a <Layer composition="@X"> instance, startLine/endLine refer to that <Layer>
- *  reference rather than the internal definition node. Bounds are omitted; getNodeBounds() is the
- *  dedicated call for on-screen rects. */
+/** Hit-test result returned by hitTest. startLine points at the *reference* node — when the click
+ *  lands inside a <Layer composition="@X"> instance it refers to that <Layer> reference rather
+ *  than the internal definition node. Bounds come from getNodeBounds() and the full span from
+ *  getNodeSourceMap(). */
 export interface HitTestResult {
     index: number;
     startLine: number;
-    endLine: number;
 }
 
 /** A schema-level PAGX diagnostic exported by the WASM importer. XML well-formedness diagnostics

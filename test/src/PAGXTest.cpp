@@ -21,6 +21,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include "../../playground/pagx-viewer/src/cpp/PAGXPlaybackClock.h"
+#include "../../playground/pagx-viewer/src/cpp/PAGXSelectionResolver.h"
 #include "cli/CommandResolve.h"
 #include "cli/CommandVerify.h"
 #include "pagx/FontConfig.h"
@@ -1941,7 +1943,11 @@ PAGX_TEST(PAGXTest, ConflictingExplicitSourcesAreRejected) {
         "<Resources><Composition id=\"inner\" width=\"20\" height=\"20\"/></Resources>"
         "<Layer composition=\"" +
         source + "\" import=\"file.svg\"/></pagx>";
-    EXPECT_EQ(pagx::PAGXImporter::FromXML(xml), nullptr);
+    auto doc = pagx::PAGXImporter::FromXML(xml);
+    ASSERT_NE(doc, nullptr);
+    ASSERT_EQ(doc->diagnostics.size(), 1u);
+    EXPECT_EQ(doc->diagnostics[0].line, 1);
+    EXPECT_NE(doc->diagnostics[0].message.find("cannot declare both"), std::string::npos);
   }
 
   auto doc = pagx::PAGXDocument::Make(100, 100);
@@ -2105,7 +2111,11 @@ PAGX_TEST(PAGXTest, InvalidCompositionReferenceDoesNotFallBackToInline) {
         source +
         "\"><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"20\"/>"
         "</Layer></pagx>";
-    EXPECT_EQ(pagx::PAGXImporter::FromXML(xml), nullptr);
+    auto doc = pagx::PAGXImporter::FromXML(xml);
+    ASSERT_NE(doc, nullptr);
+    ASSERT_EQ(doc->diagnostics.size(), 1u);
+    EXPECT_EQ(doc->diagnostics[0].line, 1);
+    EXPECT_NE(doc->diagnostics[0].message.find("not found for 'composition'"), std::string::npos);
   }
   auto valid = pagx::PAGXImporter::FromXML(R"(<pagx width="100" height="100">
   <Resources>
@@ -17357,22 +17367,14 @@ PAGX_TEST(PAGXTest, HitTestResolvesCompositionReference) {
   auto scene = pagx::PAGScene::Make(doc);
   ASSERT_NE(scene, nullptr);
 
-  // The top-most hit is the internal definition layer, so the host has to climb to reach the
-  // referencing layer.
+  // The top-most hit is the internal definition layer, so the resolver has to climb to reach the
+  // referencing layer. Test the production resolver directly, not a copy of its climb loop.
   auto hits = scene->getLayersUnderPoint(70, 70);
   ASSERT_FALSE(hits.empty());
   EXPECT_EQ(hits[0]->getNode(), innerLayer);
 
-  auto target = hits[0];
-  for (auto walker = target; walker != nullptr; walker = walker->getParent()) {
-    const auto* node = walker->getNode();
-    if (walker->layerType() == pagx::LayerType::Composition && node != nullptr &&
-        doc->ownsNode(node)) {
-      target = walker;
-      break;
-    }
-  }
-  // The climb lands on the referencing host layer, not the internal definition layer.
+  auto target = pagx::ResolveSelectionTarget(scene, doc.get(), 70, 70);
+  ASSERT_NE(target, nullptr);
   EXPECT_EQ(target->getNode(), host);
   EXPECT_NE(target->getNode(), innerLayer);
   EXPECT_FALSE(scene->getTightGlobalBounds(target).isEmpty());
@@ -17696,6 +17698,51 @@ PAGX_TEST(PAGXTest, SceneHasSpawnedTimelines) {
 }
 
 /**
+ * Test case: currentTimeMicros() is consistent with the clock's three states. A clock with no scene
+ * reports 0; a nested-only document (no top-level timeline) advances a fallback clock; a document
+ * with a default animation reports that animation's playback position.
+ */
+PAGX_TEST(PAGXTest, PlaybackClockCurrentTimeThreeStates) {
+  pagx::PAGXPlaybackClock clock;
+  clock.reset(nullptr);
+  EXPECT_EQ(clock.currentTimeMicros(), 0);
+
+  auto nestedDoc = pagx::PAGXImporter::FromXML(
+      R"(<pagx version="1.0" width="100" height="100">
+  <Resources><Composition id="inner" width="10" height="10">
+    <Layer width="10" height="10"><Rectangle width="10" height="10"/><Fill color="#FF0000"/></Layer>
+  </Composition></Resources>
+  <Layer composition="@inner"/>
+</pagx>)");
+  ASSERT_NE(nestedDoc, nullptr);
+  auto nestedScene = pagx::PAGScene::Make(nestedDoc);
+  ASSERT_NE(nestedScene, nullptr);
+  clock.reset(nestedScene);
+  EXPECT_FALSE(clock.hasTimeline());
+  clock.advance(1000);
+  EXPECT_EQ(clock.currentTimeMicros(), 1000);
+  clock.advance(500);
+  EXPECT_EQ(clock.currentTimeMicros(), 1500);
+
+  auto animatedDoc = pagx::PAGXImporter::FromXML(
+      R"(<pagx version="1.0" width="100" height="100">
+  <Layer width="10" height="10"><Rectangle width="10" height="10"/><Fill color="#FF0000"/></Layer>
+  <Animations><Animation id="anim" duration="60" frameRate="60">
+    <Object target="root"><Channel name="x" type="float">
+      <Key time="0" value="0"/><Key time="60" value="10"/>
+    </Channel></Object>
+  </Animation></Animations>
+  <Timelines><Animation ref="@anim" playing="true"/></Timelines>
+</pagx>)");
+  ASSERT_NE(animatedDoc, nullptr);
+  auto animatedScene = pagx::PAGScene::Make(animatedDoc);
+  ASSERT_NE(animatedScene, nullptr);
+  clock.reset(animatedScene);
+  ASSERT_TRUE(clock.hasDefaultTimeline());
+  EXPECT_GE(clock.currentTimeMicros(), 0);
+}
+
+/**
  * Test case: getNodeSourceMap() describes every node in document order — index, type, and
  * channel list align with the node vector, parsed nodes carry a 1-based source span, and the
  * line -> index lookup an editor selection needs resolves to the owning node. A composition
@@ -17735,6 +17782,8 @@ PAGX_TEST(PAGXTest, GetNodeSourceMapMultiInstanceComposition) {
   // channel list. Nodes with an XML element of their own carry a 1-based source span; nodes the
   // importer derives implicitly from an attribute (e.g. the SolidColor behind a Fill's
   // color="#..." shorthand) have no element, so their span stays -1 while their index is valid.
+  // Spans are all-or-nothing: the assertion below rejects a half-populated span even though the
+  // editor's line lookup would tolerate one, so synthesized nodes must set both lines or neither.
   for (size_t i = 0; i < map.size(); i++) {
     EXPECT_EQ(map[i].index, static_cast<int>(i));
     EXPECT_EQ(map[i].nodeType, doc->nodes[i]->nodeType());

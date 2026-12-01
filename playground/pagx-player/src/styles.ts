@@ -16,11 +16,10 @@
 //
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
-// Component-scoped styles injected once per document when the first PAGXPlayer mounts.
-// Source of truth: pagx-playground/static/index.css (canvas / toolbar / playback bar sections).
-// Anything visual in here MUST match the playground production styles byte-for-byte; the
-// component's design premise is that the official site's look does not change when it adopts
-// pagx-player. Ordering matches the original stylesheet so future edits can be diffed directly.
+// Component-scoped styles injected once per document when the first PAGXPlayer mounts. The canvas,
+// toolbar and playback-overlay rules were originally copied from pagx-playground/static/index.css,
+// but that stylesheet no longer carries those sections, so byte-for-byte parity is no longer a
+// live constraint. These rules are now owned here and must stay in sync with the player markup.
 
 const STYLE_ELEMENT_ID = 'pagx-player-styles';
 

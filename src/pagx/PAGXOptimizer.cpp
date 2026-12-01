@@ -1103,7 +1103,7 @@ bool MergeAdjacentShellLayersInList(PAGXDocument* doc, std::vector<Layer*>& laye
     // Build a new wrapper layer containing one Group per source.
     auto* wrapper = doc->makeNode<Layer>();
     wrapper->sourceLine = layers[i]->sourceLine;
-    wrapper->endLine = layers[i]->endLine;
+    wrapper->endLine = layers[j - 1]->endLine;
     for (size_t k = i; k < j; k++) {
       auto* src = layers[k];
       if (src->contents.empty() && src->customData.empty()) {

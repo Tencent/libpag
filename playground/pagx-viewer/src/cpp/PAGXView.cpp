@@ -27,6 +27,8 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include "PAGXDiagnostics.h"
+#include "PAGXSelectionResolver.h"
 #include "pagx/PAGComposition.h"
 #include "pagx/PAGLayer.h"
 #include "pagx/PAGXImporter.h"
@@ -127,31 +129,14 @@ void PAGXView::parsePAGX(const val& pagxData) {
   invalidateLayerInstances();
   document = nullptr;
   scene = nullptr;
-  defaultTimeline = nullptr;
-  defaultAnimation = nullptr;
+  playbackClock.reset(nullptr);
   lastRecording = nullptr;
   lastAnimationTimeMs = -1.0;
-  fallbackClockUs = 0;
   auto data = GetPagxDataFromEmscripten(pagxData);
   if (!data) {
     return;
   }
   document = PAGXImporter::FromXML(data->bytes(), data->size());
-}
-
-static int ParseDiagnosticLine(const std::string& error) {
-  constexpr char LinePrefix[] = "line ";
-  if (error.rfind(LinePrefix, 0) != 0) {
-    return 1;
-  }
-  auto cursor = error.data() + sizeof(LinePrefix) - 1;
-  auto line = std::strtol(cursor, nullptr, 10);
-  return line > 0 ? static_cast<int>(line) : 1;
-}
-
-static std::string ParseDiagnosticMessage(const std::string& error) {
-  auto separator = error.find(": ");
-  return separator == std::string::npos ? error : error.substr(separator + 2);
 }
 
 emscripten::val PAGXView::validatePAGX(const val& pagxData) const {
@@ -162,41 +147,19 @@ emscripten::val PAGXView::validatePAGX(const val& pagxData) const {
   }
   auto validationDocument = PAGXImporter::FromXML(data->bytes(), data->size());
   if (!validationDocument) {
-    // The importer returns null both for a DOM parse failure and for a non-pagx root. The browser
-    // DOMParser catches most well-formedness errors, but the two parsers do not accept identical
-    // inputs (entities, invalid code points), so the exact cause is not available here.
+    // Only a DOM parse failure or a non-pagx root reaches here; schema/reference errors now stay on
+    // the returned document as structured {line, message} diagnostics with their exact lines.
     auto diagnostic = val::object();
     diagnostic.set("message", "Unable to parse document.");
-    diagnostic.set("line", 1);
+    diagnostic.set("line", -1);
     diagnostics.call<void>("push", diagnostic);
     return diagnostics;
   }
-  // Collapse repeated messages: a single schema slip (e.g. one legacy element repeated on
-  // hundreds of lines) otherwise floods the editor with identical diagnostics. The first
-  // occurrence keeps its line and absorbs the rest into a trailing count.
-  std::vector<std::pair<size_t, std::string>> keptDiagnostics = {};
-  std::unordered_map<std::string, size_t> firstIndexByMessage = {};
-  std::unordered_map<size_t, size_t> suppressedCount = {};
-  for (const auto& error : validationDocument->errors) {
-    auto message = ParseDiagnosticMessage(error);
-    auto it = firstIndexByMessage.find(message);
-    if (it == firstIndexByMessage.end()) {
-      firstIndexByMessage[message] = keptDiagnostics.size();
-      keptDiagnostics.emplace_back(ParseDiagnosticLine(error), std::move(message));
-    } else {
-      ++suppressedCount[it->second];
-    }
-  }
-  for (size_t i = 0; i < keptDiagnostics.size(); ++i) {
-    auto message = keptDiagnostics[i].second;
-    auto it = suppressedCount.find(i);
-    if (it != suppressedCount.end()) {
-      message += " (and " + std::to_string(it->second) + " more)";
-    }
-    auto diagnostic = val::object();
-    diagnostic.set("message", message);
-    diagnostic.set("line", keptDiagnostics[i].first);
-    diagnostics.call<void>("push", diagnostic);
+  for (const auto& diagnostic : CollapseDiagnostics(validationDocument->diagnostics)) {
+    auto item = val::object();
+    item.set("message", diagnostic.message);
+    item.set("line", diagnostic.line);
+    diagnostics.call<void>("push", item);
   }
   return diagnostics;
 }
@@ -208,220 +171,18 @@ std::vector<std::string> PAGXView::getExternalFilePaths() const {
   return document->getExternalFilePaths();
 }
 
-static bool LayerHasOwnText(const Layer* layer) {
-  for (const auto* element : layer->contents) {
-    if (element != nullptr &&
-        (element->nodeType() == NodeType::Text || element->nodeType() == NodeType::TextBox)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-// Returns the laid-out box of the layer's own text element in the layer's local coordinates (the
-// space the text positions its glyphs in), or an empty rect when the layer has no text of its own
-// or has not been laid out yet.
-static Rect TextBoxOf(const Layer* layer) {
-  for (const auto* element : layer->contents) {
-    if (element == nullptr) {
-      continue;
-    }
-    if (element->nodeType() == NodeType::TextBox) {
-      return static_cast<const TextBox*>(element)->layoutBounds();
-    }
-    if (element->nodeType() == NodeType::Text) {
-      return static_cast<const Text*>(element)->layoutBounds();
-    }
-  }
-  return {};
-}
-
-static bool SurfaceToLayerLocal(const PAGLayer& layer, float surfaceX, float surfaceY,
-                                Point* localPoint) {
-  auto matrix = layer.getGlobalMatrix();
-  float determinant = matrix.a * matrix.d - matrix.b * matrix.c;
-  if (determinant == 0.0f) {
-    return false;
-  }
-  float dx = surfaceX - matrix.tx;
-  float dy = surfaceY - matrix.ty;
-  localPoint->x = (matrix.d * dx - matrix.c * dy) / determinant;
-  localPoint->y = (matrix.a * dy - matrix.b * dx) / determinant;
-  return true;
-}
-
-static bool RectContainsPoint(const Rect& rect, const Point& point) {
-  return point.x >= rect.x && point.x <= rect.x + rect.width && point.y >= rect.y &&
-         point.y <= rect.y + rect.height;
-}
-
-// Finds the runtime instance of node inside one composition instance, without descending into
-// nested composition instances (a mask always refers to a layer of the same composition).
-static std::shared_ptr<PAGLayer> FindLayerInComposition(const std::shared_ptr<PAGLayer>& layer,
-                                                        const Layer* node) {
-  for (const auto& child : layer->getChildren()) {
-    if (child == nullptr) {
-      continue;
-    }
-    if (child->getNode() == node) {
-      return child;
-    }
-    if (child->layerType() == LayerType::Composition) {
-      continue;
-    }
-    auto found = FindLayerInComposition(child, node);
-    if (found != nullptr) {
-      return found;
-    }
-  }
-  return nullptr;
-}
-
-// True when the authored visibility, scroll clip and mask of the layer and all of its ancestors
-// let the point through. The core already applies the runtime equivalents to its shape hits; this
-// check only gates the text boxes the host adds on top of them.
-static bool AuthoredChainAcceptsPoint(const std::shared_ptr<PAGLayer>& layer, float surfaceX,
-                                      float surfaceY) {
-  for (auto walker = layer; walker != nullptr; walker = walker->getParent()) {
-    const auto* node = walker->getNode();
-    if (node == nullptr) {
-      continue;
-    }
-    if (!node->visible) {
-      return false;
-    }
-    // Layout converts clipToBounds into scrollRect (Layer::updateScrollRect), so a single check
-    // covers both authored forms.
-    if (node->hasScrollRect) {
-      Point localPoint = {};
-      if (!SurfaceToLayerLocal(*walker, surfaceX, surfaceY, &localPoint) ||
-          !RectContainsPoint(node->scrollRect, localPoint)) {
-        return false;
-      }
-    }
-    if (node->mask != nullptr) {
-      // The masked layer's node lives in the composition that holds its parent, which is where
-      // the mask layer is searched for.
-      auto composition = walker->getParent();
-      while (composition != nullptr && composition->layerType() != LayerType::Composition) {
-        composition = composition->getParent();
-      }
-      auto maskLayer =
-          composition != nullptr ? FindLayerInComposition(composition, node->mask) : nullptr;
-      if (maskLayer != nullptr && !maskLayer->hitTestPoint(surfaceX, surfaceY, true)) {
-        return false;
-      }
-    }
-  }
-  return true;
-}
-
-static bool TextBoxContainsPoint(const PAGLayer& layer, float surfaceX, float surfaceY) {
-  const auto* node = layer.getNode();
-  if (node == nullptr) {
-    return false;
-  }
-  auto box = TextBoxOf(node);
-  if (box.isEmpty()) {
-    return false;
-  }
-  Point localPoint = {};
-  return SurfaceToLayerLocal(layer, surfaceX, surfaceY, &localPoint) &&
-         RectContainsPoint(box, localPoint);
-}
-
-// Walks the runtime tree in reverse paint order (later children first, a layer's children before
-// the layer itself) and returns the first layer that is either the core's top-most shape hit or a
-// text layer whose laid-out box contains the point. Selecting text by its box is an editor policy:
-// the core reports exact glyph outlines, which reject the gaps between glyphs and make a text
-// block feel unclickable, so the host widens text to its box here without changing what the core
-// reports to other callers.
-static std::shared_ptr<PAGLayer> FindTopMostSelectable(const std::shared_ptr<PAGLayer>& layer,
-                                                       const PAGLayer* shapeHit, float surfaceX,
-                                                       float surfaceY) {
-  const auto& children = layer->getChildren();
-  for (auto item = children.rbegin(); item != children.rend(); ++item) {
-    if (*item == nullptr) {
-      continue;
-    }
-    auto found = FindTopMostSelectable(*item, shapeHit, surfaceX, surfaceY);
-    if (found != nullptr) {
-      return found;
-    }
-  }
-  if (layer.get() == shapeHit) {
-    return layer;
-  }
-  if (TextBoxContainsPoint(*layer, surfaceX, surfaceY) &&
-      AuthoredChainAcceptsPoint(layer, surfaceX, surfaceY)) {
-    return layer;
-  }
-  return nullptr;
-}
-
-// Resolves a surface point to the runtime layer a host should select: the top-most layer under the
-// point (a text layer counts over its whole laid-out box), walked up to the first Composition whose
-// source node belongs to the given document, so a click inside a <Layer composition="@X"> instance
-// selects the reference layer instead of the internal definition. Compositions built from an
-// embedded external document are skipped (their nodes are numbered against a different document),
-// and a hit that lands entirely inside one selects nothing rather than reporting a node the host
-// cannot map. The core runtime keeps no source-node -> runtime-layer map, so this resolution
-// belongs to the host, which owns the source document. Returns nullptr when nothing should be
-// selected.
-static std::shared_ptr<PAGLayer> ResolveSelectionTarget(const std::shared_ptr<PAGScene>& scene,
-                                                        PAGXDocument* document, float surfaceX,
-                                                        float surfaceY) {
-  if (scene == nullptr || document == nullptr) {
-    return nullptr;
-  }
-  auto root = scene->rootComposition();
-  if (root == nullptr) {
-    return nullptr;
-  }
-  // Shape hit testing: the editor selects by what is actually painted, so a click in the gap
-  // between two glyphs, inside a stroke-only shape or on a fully transparent fill must fall
-  // through to whatever is behind it rather than grabbing the layer's bounding box. The scene query
-  // only tests bounding boxes, so each candidate (top-most first) is refined with a shape test.
-  auto layers = scene->getLayersUnderPoint(surfaceX, surfaceY);
-  const PAGLayer* shapeHit = nullptr;
-  for (const auto& layer : layers) {
-    if (layer != nullptr && layer->hitTestPoint(surfaceX, surfaceY, true)) {
-      shapeHit = layer.get();
-      break;
-    }
-  }
-  auto target = FindTopMostSelectable(root, shapeHit, surfaceX, surfaceY);
-  if (target == nullptr) {
-    return nullptr;
-  }
-  for (auto walker = target; walker != nullptr; walker = walker->getParent()) {
-    const auto* node = walker->getNode();
-    if (walker->layerType() == LayerType::Composition && node != nullptr &&
-        document->ownsNode(node)) {
-      target = walker;
-      break;
-    }
-  }
-  const auto* node = target->getNode();
-  if (node == nullptr || !document->ownsNode(node)) {
-    return nullptr;
-  }
-  return target;
-}
-
 emscripten::val PAGXView::hitTest(float surfaceX, float surfaceY) {
   auto target = ResolveSelectionTarget(scene, document.get(), surfaceX, surfaceY);
   if (target == nullptr) {
     return emscripten::val::null();
   }
   // The host owns the source document, so the source-side fields come from the node the runtime
-  // layer points at. Bounds are deliberately not included: getNodeBounds() is the dedicated call,
-  // and the hover path discards per-hover tight bounds computed here.
+  // layer points at. Only the reference node's index and start line are needed for editor
+  // highlighting; bounds come from getNodeBounds() and the end line from the source map.
   const auto* node = target->getNode();
   auto obj = emscripten::val::object();
   obj.set("index", node->index);
   obj.set("startLine", node->sourceLine);
-  obj.set("endLine", node->endLine);
   return obj;
 }
 
@@ -496,14 +257,13 @@ emscripten::val PAGXView::getNodeBounds(int index) {
   const std::vector<std::shared_ptr<PAGLayer>> emptyInstances = {};
   const auto& instances =
       layerInstances.count(layerNode) > 0 ? layerInstances.at(layerNode) : emptyInstances;
-  // Selection-outline slack for FreeType's anti-aliasing overshoot: per-glyph tight bounds stop
-  // at the geometric baseline while the rasterizer paints slightly below it, visually clipping
-  // the last row of ink. Extending the bottom by 5% of the layer height covers the overshoot,
-  // with a 0.5 root-space floor scaled by the current zoom. This is presentation-only slack,
-  // kept here so the bounds query itself stays tight. Only glyphs overshoot, so layers without
-  // their own text (shapes, images, containers) keep their exact bounds.
-  bool applyTextSlack = LayerHasOwnText(layerNode);
+  // Report the text element's own laid-out height (surface pixels) alongside the pure tight
+  // bounds. Selection-outline slack is an editor-overlay policy, so the host decides whether to
+  // expand the box; keeping it out of this generic bounds query avoids imposing the magic number on
+  // other callers and avoids over-expanding mixed-content layers.
+  auto textBox = TextBoxOf(layerNode);
   float zoom = contentScale * userZoom;
+  float textHeight = textBox.isEmpty() ? 0.0f : textBox.height * zoom;
   auto array = emscripten::val::array();
   size_t visibleCount = 0;
   for (const auto& layer : instances) {
@@ -511,14 +271,12 @@ emscripten::val PAGXView::getNodeBounds(int index) {
     if (rect.isEmpty()) {
       continue;
     }
-    if (applyTextSlack) {
-      rect.height += std::max(0.5f * zoom, rect.height * 0.05f);
-    }
     auto obj = emscripten::val::object();
     obj.set("x", rect.x);
     obj.set("y", rect.y);
     obj.set("w", rect.width);
     obj.set("h", rect.height);
+    obj.set("textHeight", textHeight);
     array.call<void>("push", obj);
     ++visibleCount;
   }
@@ -543,8 +301,22 @@ bool PAGXView::setNodeChannel(int index, const std::string& channel, const std::
   // RequiresLayout tells whether the edit only shows up after a layout pass; a render-only refresh
   // (layoutChanged=false) is the cheap path for edits that cannot move geometry (alpha/color/...).
   bool layoutChanged = RequiresLayout(node->nodeType(), channel);
-  document->notifyChange({node}, layoutChanged);
+  // Pass the owning Layer(s) so notifyChange skips its O(N) content-node resolution. Timeline and
+  // Layer nodes have no owner and are passed through as-is.
+  auto owners = document->findLayersForContentNode(node);
+  if (owners.empty()) {
+    document->notifyChange({node}, layoutChanged);
+  } else {
+    std::vector<Node*> dirty = {};
+    dirty.reserve(owners.size());
+    for (auto* owner : owners) {
+      dirty.push_back(owner);
+    }
+    document->notifyChange(dirty, layoutChanged);
+  }
   invalidateLayerInstances();
+  // A channel edit can add or remove timeline drivers, which rebuilds the runtime tree.
+  playbackClock.refreshSpawnedTimelines();
   presentImmediately = true;
   return true;
 }
@@ -557,7 +329,10 @@ bool PAGXView::loadFileData(const std::string& filePath, const val& fileData) {
   if (!data) {
     return false;
   }
-  return document->loadFileData(filePath, std::move(data));
+  bool loaded = document->loadFileData(filePath, std::move(data));
+  // A structural load mounts external compositions and rebuilds the runtime tree.
+  invalidateLayerInstances();
+  return loaded;
 }
 
 void PAGXView::buildLayers() {
@@ -570,14 +345,9 @@ void PAGXView::buildLayers() {
   if (scene == nullptr) {
     return;
   }
-  defaultTimeline = scene->getDefaultTimeline();
-  defaultAnimation = nullptr;
-  if (defaultTimeline != nullptr && defaultTimeline->type() == TimelineType::Animation) {
-    defaultAnimation = std::static_pointer_cast<PAGAnimation>(defaultTimeline);
-  }
-  playing = true;
+  playbackClock.reset(scene);
+  playbackClock.play();
   lastAnimationTimeMs = -1.0;
-  fallbackClockUs = 0;
   pagxWidth = scene->width();
   pagxHeight = scene->height();
   applySceneDisplayOptions();
@@ -591,68 +361,7 @@ void PAGXView::advanceTimelines(double frameStartMs) {
     deltaUs = static_cast<int64_t>(std::max(0.0, frameStartMs - lastAnimationTimeMs) * 1000.0);
   }
   lastAnimationTimeMs = frameStartMs;
-  if (deltaUs <= 0) {
-    return;
-  }
-  if (playing) {
-    if (defaultAnimation != nullptr) {
-      advanceAnimationUnit(defaultAnimation, deltaUs);
-    } else if (defaultTimeline != nullptr) {
-      // Non-animation timelines (state machines) have no queryable duration to gate; drive
-      // as-is and accumulate the fallback clock so the playback bar stays functional.
-      advanceFallbackTimeline(deltaUs);
-    }
-    // Drive the scene inside the playing gate so pausing freezes the whole picture: this advances
-    // the auto-playing nested compositions, which would otherwise keep animating (and keep
-    // hasContentChanged() true) even while the top-level animation is paused.
-    if (scene != nullptr) {
-      scene->advanceAndApply(deltaUs);
-      // Track the fallback clock for documents whose only animations are nested (no top-level
-      // timeline at all), so frame stepping has a position reference.
-      if (defaultTimeline == nullptr) {
-        fallbackClockUs += deltaUs;
-      }
-    }
-  }
-}
-
-// Drives one animation by delta with the player-level loop policy: the engine keeps the in-cycle
-// motion (including PingPong mirroring) and this method decides what happens at a cycle boundary
-// based on loopEnabled. The boundary is tracked on the linear playbackPosition rather than
-// currentTime. currentTime is the folded in-cycle phase, which for PingPong is a triangle wave
-// that turns around at the half point; that turn made a single pass stop after only the forward
-// half. playbackPosition rises across one full loop period (duration for Once/Loop, 2 * duration
-// for PingPong) and only wraps back down when a complete pass finishes, so it marks the true end
-// for every mode.
-void PAGXView::advanceAnimationUnit(const std::shared_ptr<PAGAnimation>& animation,
-                                    int64_t deltaUs) {
-  int64_t duration = animation->duration();
-  int64_t before = animation->playbackPosition();
-  bool changed = animation->advanceAndApply(deltaUs);
-  int64_t after = animation->playbackPosition();
-  if (!changed) {
-    // A Once file clamps at the last frame and stops changing. Rewind to the head either way;
-    // when looping keep playing for the next cycle, otherwise park on the first frame so a
-    // finished single pass resets to the start instead of freezing on the last frame.
-    if (duration > 0) {
-      animation->setCurrentTime(0);
-      animation->apply();
-    }
-    if (!loopEnabled) {
-      playing = false;
-    }
-  } else if (!loopEnabled && duration > 0 && after < before) {
-    // A Loop/PingPong file crossed its period boundary while the user wants a single pass. The
-    // linear position climbs monotonically to the period and then wraps back down, so the first
-    // backward step marks one completed pass: rewind to the first frame and stop there. For
-    // PingPong the period is 2 * duration, so this fires only after the full forward-and-back
-    // trip, not at the half-way turning point. Here duration > 0 is only a validity guard; the
-    // actual boundary is the playbackPosition period, which already accounts for PingPong's
-    // doubled span, so this condition does not need the period value itself.
-    animation->setCurrentTime(0);
-    animation->apply();
-    playing = false;
-  }
+  playbackClock.advance(deltaUs);
 }
 
 void PAGXView::updateSize() {
@@ -726,7 +435,7 @@ void PAGXView::applySceneDisplayOptions() {
     return;
   }
   auto options = scene->getDisplayOptions();
-  if (defaultTimeline != nullptr) {
+  if (playbackClock.hasDefaultTimeline()) {
     // Tiled caches are invalidated on every animated frame, so tiling only adds overhead during
     // playback. Partial mode redraws just the dirty regions and keeps animated frames smooth.
     options->setRenderMode(PAGRenderMode::Partial);
@@ -931,109 +640,50 @@ void PAGXView::updateAdaptiveTileRefinement() {
   }
 }
 
-void PAGXView::advanceFallbackTimeline(int64_t deltaUs) {
-  defaultTimeline->advanceAndApply(deltaUs);
-  fallbackClockUs += deltaUs;
-}
-
 void PAGXView::play() {
-  playing = true;
+  playbackClock.play();
 }
 
 void PAGXView::pause() {
-  playing = false;
+  playbackClock.pause();
 }
 
 bool PAGXView::isPlaying() const {
-  return playing;
+  return playbackClock.isPlaying();
 }
 
 int64_t PAGXView::currentTimeMicros() const {
-  if (defaultAnimation != nullptr) {
-    // Report the linear timeline position so the UI progress bar advances monotonically across one
-    // full loop period. For PingPong this treats a complete forward-and-back pass as one timeline
-    // (0 -> 2 * duration) instead of currentTime()'s folded triangle-wave phase, which would make
-    // the progress bar run backward on the return half.
-    return defaultAnimation->playbackPosition();
-  }
-  if (defaultTimeline != nullptr) {
-    // Duration-less timeline (e.g. a state machine): the fallback clock is the only position.
-    return fallbackClockUs;
-  }
-  return 0;
+  return playbackClock.currentTimeMicros();
 }
 
 int64_t PAGXView::durationMicros() const {
-  if (defaultAnimation != nullptr) {
-    // Match currentTimeMicros(): expose the full loop period so PingPong reports 2 * duration (one
-    // complete round trip) and the progress bar / time / frame readouts stay consistent.
-    return defaultAnimation->playbackPeriod();
-  }
-  return 0;
+  return playbackClock.durationMicros();
 }
 
 float PAGXView::frameRate() const {
-  if (defaultAnimation != nullptr) {
-    return defaultAnimation->frameRate();
-  }
-  if (hasTimeline()) {
-    // Duration-less timelines (state machines, nested-only animations) have no single frame
-    // rate. Return the PAGX default so frame stepping still has a sane step unit.
-    return 60.0f;
-  }
-  return 0.0f;
+  return playbackClock.frameRate();
 }
 
-// Returns true when any composition in the runtime subtree has spawned timelines, i.e. there is
-// animated content even without a top-level default timeline (all animations are
-// composition-scoped and driven purely through <Timelines> references).
 bool PAGXView::hasTimeline() const {
-  return defaultTimeline != nullptr || (scene != nullptr && scene->hasSpawnedTimelines());
+  return playbackClock.hasTimeline();
 }
 
 // Known limitation: seek only repositions the default (top-level) animation. Nested
-// auto-playing compositions rendered by `scene` are delta-driven via advanceAndApply() and have
-// no absolute-time entry point, so their frame lags behind the main timeline after a scrub:
-// the main animation jumps to `micros` while the nested compositions stay wherever their
-// accumulated delta left them. Acceptable for the MVP viewer; a future fix would need per-scene
-// seek support (or a full scene rebuild) rather than a workaround here.
+// auto-playing compositions are delta-driven and have no absolute-time entry point, so their frame
+// lags behind the main timeline after a scrub. A future fix needs per-scene seek support.
 void PAGXView::setCurrentTimeMicros(int64_t micros) {
-  if (defaultAnimation != nullptr) {
-    defaultAnimation->setCurrentTime(micros);
-    // setCurrentTime only moves the playhead; apply() is required to reflect it in the content.
-    // Force a present so a manual seek (e.g. dragging the progress bar while paused) updates the
-    // frame immediately instead of being skipped by the idle dirty gate in draw().
-    defaultAnimation->apply();
+  if (playbackClock.setCurrentTimeMicros(micros)) {
     lastAnimationTimeMs = -1.0;
     presentImmediately = true;
-  } else if (defaultTimeline != nullptr) {
-    // Fallback mode (duration-less timeline): the caller always sends current + signed delta
-    // because the slider is disabled in this mode and only relative frame steps come through.
-    int64_t delta = micros - fallbackClockUs;
-    if (delta != 0) {
-      advanceFallbackTimeline(delta);
-      lastAnimationTimeMs = -1.0;
-      presentImmediately = true;
-    }
-  } else if (scene != nullptr) {
-    // Nested-only animations: no top-level timeline to drive, so frame stepping advances the
-    // scene directly (same relative-delta convention as the fallback branch above).
-    int64_t delta = micros - fallbackClockUs;
-    if (delta != 0) {
-      scene->advanceAndApply(delta);
-      fallbackClockUs += delta;
-      lastAnimationTimeMs = -1.0;
-      presentImmediately = true;
-    }
   }
 }
 
 void PAGXView::setLoop(bool loop) {
-  loopEnabled = loop;
+  playbackClock.setLoop(loop);
 }
 
 bool PAGXView::isLoop() const {
-  return loopEnabled;
+  return playbackClock.isLoop();
 }
 
 }  // namespace pagx
