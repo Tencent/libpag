@@ -541,8 +541,10 @@ bool CompileColorCurve(const ParameterCurve& curve, const Color& sourceStart,
                        const Color& sourceEnd, double sourceFrame, double sourceSpan,
                        bool allowNative, size_t depth, SVGTrackBudget* budget,
                        SVGCompiledTrack* track) {
-  Color start = ConvertColorSpace(LerpColor(sourceStart, sourceEnd, curve.y[0]), ColorSpace::SRGB);
-  Color end = ConvertColorSpace(LerpColor(sourceStart, sourceEnd, curve.y[3]), ColorSpace::SRGB);
+  // Both endpoints share one authored color space (checked by CompileColor), so LerpColor stays in
+  // that space and the emitted values interpolate on the same components the browser receives.
+  Color start = LerpColor(sourceStart, sourceEnd, curve.y[0]);
+  Color end = LerpColor(sourceStart, sourceEnd, curve.y[3]);
   SVGCompiledSegment segment = {};
   segment.startFrame = sourceFrame + sourceSpan * curve.x[0];
   segment.endFrame = sourceFrame + sourceSpan * curve.x[3];
@@ -560,18 +562,6 @@ bool CompileColorCurve(const ParameterCurve& curve, const Color& sourceStart,
     native = native && range.low >= -1e-12 && range.high <= 1 + 1e-12;
     q = std::max(q, Quantization(curve, controls));
     error = std::max(error, Residual(curve, controls, 0, 1));
-  }
-  if (sourceStart.colorSpace != ColorSpace::SRGB) {
-    auto ranges = ColorRange(curve, sourceStart, sourceEnd);
-    auto startValues = ColorComponents(start);
-    auto endValues = ColorComponents(end);
-    error = 0;
-    for (size_t i = 0; i < 4; ++i) {
-      double minimum = std::min(startValues[i], endValues[i]);
-      double maximum = std::max(startValues[i], endValues[i]);
-      error = std::max(error, std::max(maximum - ranges[i].low, ranges[i].high - minimum));
-    }
-    q += 32 * std::numeric_limits<float>::epsilon();
   }
   SVGErrorCertificate certificate = {segment.startFrame, segment.endFrame,
                                      native ? 0 : Upper(error), Upper(q), depth};
@@ -797,22 +787,39 @@ bool CompileColor(const Channel* channel, const SVGTrackClock& clock, SVGTrackBu
     budget->reject("invalid color animation keyframe sequence");
     return false;
   }
+  if (typed->keyframes.empty()) {
+    budget->reject("color animation has no source keyframes");
+    return false;
+  }
+  const auto colorSpace = typed->keyframes.front().value.colorSpace;
+  if (colorSpace != ColorSpace::SRGB && colorSpace != ColorSpace::DisplayP3) {
+    budget->reject("color animation uses an unsupported color space");
+    return false;
+  }
+  for (const auto& keyframe : typed->keyframes) {
+    if (keyframe.value.colorSpace != ColorSpace::SRGB &&
+        keyframe.value.colorSpace != ColorSpace::DisplayP3) {
+      budget->reject("color animation uses an unsupported color space");
+      return false;
+    }
+    if (keyframe.value.colorSpace != colorSpace) {
+      // Each SMIL value carries one color space; a mixed track would need a per-segment switch.
+      budget->reject("color animation mixes sRGB and Display P3 keyframes");
+      return false;
+    }
+  }
   AppendClockOrigin(clock, &frames);
-  track->initialValue = ConvertColorSpace(
-      EvaluateKeyframeSequence(typed->keyframes, clock.contentFrame(0)), ColorSpace::SRGB);
+  track->initialValue = EvaluateKeyframeSequence(typed->keyframes, clock.contentFrame(0));
   for (size_t i = 0; i + 1 < frames.size(); ++i) {
     const Keyframe<Color>* right = nullptr;
     const auto* left = SegmentAt(typed, frames[i], &right);
-    Color value = ConvertColorSpace(
-        EvaluateKeyframeSequence(typed->keyframes, std::nextafter(frames[i], frames[i + 1])),
-        ColorSpace::SRGB);
+    Color value =
+        EvaluateKeyframeSequence(typed->keyframes, std::nextafter(frames[i], frames[i + 1]));
     track->events.push_back(
-        {frames[i],
-         ConvertColorSpace(EvaluateKeyframeSequence(typed->keyframes, frames[i]), ColorSpace::SRGB),
-         ConvertColorSpace(EvaluateKeyframeSequence(
-                               typed->keyframes,
-                               std::nextafter(frames[i], -std::numeric_limits<double>::infinity())),
-                           ColorSpace::SRGB)});
+        {frames[i], EvaluateKeyframeSequence(typed->keyframes, frames[i]),
+         EvaluateKeyframeSequence(
+             typed->keyframes,
+             std::nextafter(frames[i], -std::numeric_limits<double>::infinity()))});
     if (left == nullptr || IsHold(left->interpolation)) {
       SVGCompiledSegment segment = {
           frames[i], frames[i + 1], value, value, SVGCompiledSegmentKind::Hold, {0, 0, 1, 1}};
@@ -832,12 +839,8 @@ bool CompileColor(const Channel* channel, const SVGTrackClock& clock, SVGTrackBu
     KeepSourceInterval(track, first, frames[i], frames[i + 1]);
   }
   track->events.push_back(
-      {frames.back(),
-       ConvertColorSpace(EvaluateKeyframeSequence(typed->keyframes, frames.back()),
-                         ColorSpace::SRGB),
-       ConvertColorSpace(EvaluateKeyframeSequence(typed->keyframes,
-                                                  std::nextafter(frames.back(), frames.front())),
-                         ColorSpace::SRGB)});
+      {frames.back(), EvaluateKeyframeSequence(typed->keyframes, frames.back()),
+       EvaluateKeyframeSequence(typed->keyframes, std::nextafter(frames.back(), frames.front()))});
   return true;
 }
 
@@ -1357,7 +1360,6 @@ bool CompileHeldPose(const Channel* channel, const SVGTrackClock& clock, SVGTrac
       return false;
     }
   } else if (auto* color = std::get_if<Color>(&value)) {
-    *color = ConvertColorSpace(*color, ColorSpace::SRGB);
     if (!std::isfinite(color->red) || !std::isfinite(color->green) || !std::isfinite(color->blue) ||
         !std::isfinite(color->alpha)) {
       budget->reject("initial color pose is non-finite");

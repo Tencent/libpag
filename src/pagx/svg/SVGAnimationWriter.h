@@ -40,6 +40,8 @@ class Element;
 class Ellipse;
 class Fill;
 class Group;
+class Image;
+class ImagePattern;
 class Layer;
 class ModifierResolver;
 class Node;
@@ -128,6 +130,8 @@ class SVGAnimationWriter {
                                      void* context);
   using NumericParser = bool (*)(const std::string& value, std::vector<double>* result,
                                  void* context);
+  using ImageHrefResolver = bool (*)(const Image* image, std::string* href, std::string* reason,
+                                     void* context);
 
   /** Emits a validated typed track outside its already closed target leaf. */
   bool WriteCompiledTrack(XMLBuilder& out, const SVGCompiledTrack& track, const char* attributeName,
@@ -147,6 +151,16 @@ class SVGAnimationWriter {
   /** Uses the session's fresh ordered runtime actors for evaluation, never for interval proof. */
   void setFrameOracle(SVGExportSession* session) {
     _frameOracle = session;
+  }
+
+  /**
+   * Installs the exporter's static image encoder so ImageRef tracks resolve each referenced Image
+   * through the same decode / encode path as a static pattern. Without a resolver, ImageRef tracks
+   * are rejected instead of emitting an empty href.
+   */
+  void SetImageHrefResolver(ImageHrefResolver resolver, void* context) {
+    _imageHrefResolver = resolver;
+    _imageHrefContext = context;
   }
 
   /** Selects one actual layer slot so normal writes never animate other copies of the same node. */
@@ -268,6 +282,18 @@ class SVGAnimationWriter {
   bool HasPainterAnimates(const Fill* fill, const Stroke* stroke) const;
 
   /**
+   * Returns true when the ImagePattern's `image` channel selects between typed image resources.
+   */
+  bool HasImagePatternAnimates(const Node* pattern) const;
+
+  /**
+   * Emits the discrete href track inside the pattern's <image> element. Every reachable ImageRef is
+   * resolved to a real resource URI first; a missing or undecodable resource rejects the track
+   * instead of freezing the authored image.
+   */
+  bool WriteImagePatternAnimates(XMLBuilder& out, const ImagePattern* pattern);
+
+  /**
    * Returns true when the Group owns an animated transform channel.
    */
   bool HasGroupAnimates(const Group* group) const;
@@ -293,11 +319,10 @@ class SVGAnimationWriter {
   bool HasStopColorAnimates(const ColorStop* stop) const;
 
   /**
-   * Returns true when the stop colour track carries a Display P3 keyframe. SMIL values are sRGB,
-   * so the caller has to report the gamut loss instead of writing a P3 CSS declaration that the
-   * animation would bypass.
+   * Returns true when the stop colour track mixes sRGB and Display P3 keyframes. A single colour
+   * space keeps the static serialization, but SMIL has no per-segment colour space switch.
    */
-  bool StopColorTrackIsWideGamut(const ColorStop* stop) const;
+  bool StopColorTrackMixesColorSpaces(const ColorStop* stop) const;
 
   /**
    * Emits the SMIL children of a <stop> element: the `offset` track plus the `stop-color` /
@@ -582,6 +607,8 @@ class SVGAnimationWriter {
   std::vector<std::string> _instancePaths = {};
   std::vector<std::string>* _warnings = nullptr;
   std::vector<SVGDiagnostic>* _diagnostics = nullptr;
+  ImageHrefResolver _imageHrefResolver = nullptr;
+  void* _imageHrefContext = nullptr;
   size_t _maxSamplesPerTrack = 4096;
   SVGTrackBudget _budget = {};
   bool _strict = true;
@@ -622,6 +649,10 @@ class SVGAnimationWriter {
   bool WritePaintAnimates(XMLBuilder& out, const Node* painter, const char* paintAttribute,
                           float alphaMultiplier);
 
+  bool ResolveImageReference(const SVGAnimationBinding& binding, const ImageRef& reference,
+                             std::unordered_map<std::string, std::string>* dictionary,
+                             std::string* href);
+
   static float StaticColorAlpha(const ColorSource* source);
 
   static bool IsSolidColorPainter(const Node* painter);
@@ -631,6 +662,11 @@ class SVGAnimationWriter {
   // Latches a failure for an effective dependency that has no equivalent output, so a Strict
   // export cannot silently emit the static template instead of the animation.
   void RejectTrack(const std::string& message, const Node* source = nullptr);
+
+  // Fatal track failures are never a BestEffort loss: a track that cannot identify its actual
+  // resources or preserve its discrete boundaries must fail instead of emitting a wrong reference.
+  void RejectFatalTrack(const std::string& message, const char* reasonCode = "animation-rejected",
+                        const Node* source = nullptr);
 };
 
 }  // namespace pagx

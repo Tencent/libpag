@@ -34,6 +34,8 @@
 #include "pagx/nodes/ColorStop.h"
 #include "pagx/nodes/Ellipse.h"
 #include "pagx/nodes/Fill.h"
+#include "pagx/nodes/Image.h"
+#include "pagx/nodes/ImagePattern.h"
 #include "pagx/nodes/Layer.h"
 #include "pagx/nodes/Path.h"
 #include "pagx/nodes/PathData.h"
@@ -1140,6 +1142,15 @@ bool BuildFloatSequence(const Channel* channel, const SVGTrackClock& clock, floa
 }
 
 std::string FormatAnimatedColor(const Color& value) {
+  if (value.colorSpace == ColorSpace::DisplayP3) {
+    // Keep the authored P3 components: converting here would clamp out-of-gamut values before the
+    // browser interpolates them, which is exactly the gamut loss the static path avoids.
+    double red = std::clamp(static_cast<double>(value.red), 0.0, 1.0);
+    double green = std::clamp(static_cast<double>(value.green), 0.0, 1.0);
+    double blue = std::clamp(static_cast<double>(value.blue), 0.0, 1.0);
+    return "color(display-p3 " + FormatNumber(red) + " " + FormatNumber(green) + " " +
+           FormatNumber(blue) + ")";
+  }
   auto color = ConvertColorSpace(value, ColorSpace::SRGB);
   double red = color.red * 255.0;
   double green = color.green * 255.0;
@@ -1745,6 +1756,24 @@ void SVGAnimationWriter::RejectTrack(const std::string& message, const Node* sou
   }
 }
 
+void SVGAnimationWriter::RejectFatalTrack(const std::string& message, const char* reasonCode,
+                                          const Node* source) {
+  AddWarning(message);
+  if (_diagnostics != nullptr) {
+    SVGDiagnostic diagnostic = {};
+    diagnostic.reasonCode = reasonCode;
+    diagnostic.instancePath = _instancePaths.empty() ? "root" : _instancePaths.back();
+    diagnostic.nodeId = source == nullptr ? "" : source->id;
+    diagnostic.sourceLine = source == nullptr ? -1 : source->sourceLine;
+    diagnostic.message = message;
+    diagnostic.action = SVGDiagnosticAction::Rejected;
+    diagnostic.stateSource = "template-static";
+    diagnostic.outputClass = "none";
+    _diagnostics->push_back(std::move(diagnostic));
+  }
+  _budget.reject(message);
+}
+
 bool SVGAnimationWriter::HasLayerAnimates(const Layer* layer) const {
   return _plan != nullptr && BindingsFor(layer) != nullptr;
 }
@@ -1756,6 +1785,185 @@ bool SVGAnimationWriter::HasPainterAnimates(const Fill* fill, const Stroke* stro
   return BindingsFor(fill) != nullptr || BindingsFor(stroke) != nullptr ||
          (fill != nullptr && FindBinding(fill->color, "color") != nullptr) ||
          (stroke != nullptr && FindBinding(stroke->color, "color") != nullptr);
+}
+
+bool SVGAnimationWriter::HasImagePatternAnimates(const Node* pattern) const {
+  if (_plan == nullptr || pattern == nullptr || pattern->nodeType() != NodeType::ImagePattern) {
+    return false;
+  }
+  auto* binding = FindBinding(pattern, "image");
+  return binding != nullptr && binding->channel->valueType() == ChannelValueType::ImageRef;
+}
+
+bool SVGAnimationWriter::ResolveImageReference(
+    const SVGAnimationBinding& binding, const ImageRef& reference,
+    std::unordered_map<std::string, std::string>* dictionary, std::string* href) {
+  if (dictionary == nullptr || href == nullptr) {
+    return false;
+  }
+  if (reference.id.empty()) {
+    RejectFatalTrack("ImageRef keyframe has an empty resource id.", "resource-failed");
+    return false;
+  }
+  auto found = dictionary->find(reference.id);
+  if (found != dictionary->end()) {
+    *href = found->second;
+    return true;
+  }
+  const Node* resource =
+      binding.contextDoc == nullptr ? nullptr : binding.contextDoc->findNode(reference.id);
+  if (resource == nullptr || resource->nodeType() != NodeType::Image) {
+    RejectFatalTrack("ImageRef '" + reference.id + "' does not identify an Image resource.",
+                     "resource-failed");
+    return false;
+  }
+  if (_imageHrefResolver == nullptr) {
+    RejectFatalTrack("ImageRef dictionary has no image resource resolver.", "resource-failed");
+    return false;
+  }
+  std::string reason;
+  std::string resolved;
+  if (!_imageHrefResolver(static_cast<const Image*>(resource), &resolved, &reason,
+                          _imageHrefContext) ||
+      resolved.empty()) {
+    RejectFatalTrack("ImageRef '" + reference.id +
+                         "' cannot be encoded: " + (reason.empty() ? "no image bytes" : reason),
+                     "resource-failed");
+    return false;
+  }
+  dictionary->emplace(reference.id, resolved);
+  *href = std::move(resolved);
+  return true;
+}
+
+bool SVGAnimationWriter::WriteImagePatternAnimates(XMLBuilder& out, const ImagePattern* pattern) {
+  if (!HasImagePatternAnimates(pattern)) {
+    return false;
+  }
+  if (!ValidateOutput(pattern, "image", SVGChannelConsumer::ImageDictionary,
+                      SVGChannelRepresentation::SampledData)) {
+    return false;
+  }
+  auto* binding = FindBinding(pattern, "image");
+  SmilTiming timing;
+  if (!ResolveTiming(*binding, &timing)) {
+    RejectFatalTrack("ImageRef track has an invalid content clock.", "animation-rejected", pattern);
+    return false;
+  }
+  SVGCompiledTrack compiled = {};
+  if (!SVGTrackCompiler::Compile(binding->channel, SVGTrackCompiler::Clock(*binding), &_budget,
+                                 &compiled)) {
+    return false;
+  }
+  double endFrame = compiled.clock.endFrame();
+  if (compiled.segments.empty() || compiled.events.empty() || !std::isfinite(endFrame) ||
+      endFrame <= 0) {
+    RejectFatalTrack("ImageRef track has no finite typed event sequence.", "animation-rejected",
+                     pattern);
+    return false;
+  }
+  std::unordered_map<std::string, std::string> dictionary;
+  const auto* initialReference = std::get_if<ImageRef>(&compiled.initialValue);
+  std::string initialHref;
+  if (initialReference == nullptr ||
+      !ResolveImageReference(*binding, *initialReference, &dictionary, &initialHref)) {
+    if (initialReference == nullptr) {
+      RejectFatalTrack("ImageRef track has no initial image resource.", "animation-rejected",
+                       pattern);
+    }
+    return false;
+  }
+  for (const auto& segment : compiled.segments) {
+    if (segment.kind != SVGCompiledSegmentKind::Hold) {
+      RejectFatalTrack("ImageRef track is not a discrete resource sequence.", "animation-rejected",
+                       pattern);
+      return false;
+    }
+    const auto* startReference = std::get_if<ImageRef>(&segment.startValue);
+    const auto* endReference = std::get_if<ImageRef>(&segment.endValue);
+    std::string ignored;
+    if (startReference == nullptr || endReference == nullptr ||
+        !ResolveImageReference(*binding, *startReference, &dictionary, &ignored) ||
+        !ResolveImageReference(*binding, *endReference, &dictionary, &ignored)) {
+      if (startReference == nullptr || endReference == nullptr) {
+        RejectFatalTrack("ImageRef segment payload is not a typed image resource.",
+                         "animation-rejected", pattern);
+      }
+      return false;
+    }
+  }
+  SmilSequence sequence = {};
+  sequence.clockId = ClockIdentity({}, &_budget);
+  for (const auto& segment : compiled.segments) {
+    const auto* reference = std::get_if<ImageRef>(&segment.startValue);
+    if (reference == nullptr) {
+      RejectFatalTrack("ImageRef segment payload is not a typed image resource.",
+                       "animation-rejected", pattern);
+      return false;
+    }
+    std::string href;
+    if (!ResolveImageReference(*binding, *reference, &dictionary, &href)) {
+      return false;
+    }
+    SmilGate gate = {};
+    gate.start = segment.startFrame / endFrame;
+    gate.end = segment.endFrame / endFrame;
+    gate.startValue = href;
+    gate.endValue = std::move(href);
+    gate.kind = SVGCompiledSegmentKind::Hold;
+    gate.tickAligned = ReachableContentFrame(segment.startFrame, compiled.clock) &&
+                       ReachableContentFrame(segment.endFrame, compiled.clock);
+    sequence.gates.push_back(std::move(gate));
+  }
+  if (timing.mirror && !timing.paused) {
+    ApplyPingPong(&sequence);
+    timing.durationSeconds *= 2;
+  }
+  if (timing.paused) {
+    WriteGateSet(out, "href", initialHref, "0s", "", true);
+    return !out.failed();
+  }
+  if (timing.phase != 0 || timing.repeatStartSeconds > 0) {
+    RejectFatalTrack("ImageRef track clock cannot preserve its discrete resource boundaries.",
+                     "animation-rejected", pattern);
+    return false;
+  }
+  // Data URIs contain semicolons, so they cannot be joined into a SMIL values list. Each distinct
+  // resource is therefore applied by an explicit set at the same discrete event boundary.
+  if (!timing.repeatIndefinite) {
+    if (timing.beginSeconds > 0) {
+      WriteGateSet(out, "href", initialHref, "0s", FormatSeconds(timing.beginSeconds), true);
+    }
+    for (const auto& gate : sequence.gates) {
+      double start = timing.beginSeconds + gate.start * timing.durationSeconds;
+      double duration = (gate.end - gate.start) * timing.durationSeconds;
+      WriteGateSet(out, "href", gate.startValue, FormatSeconds(start), FormatSeconds(duration),
+                   true);
+    }
+    return !out.failed();
+  }
+  out.openElement("animate");
+  out.addAttribute("id", sequence.clockId);
+  out.addAttribute("attributeName", "opacity");
+  out.addAttribute("values", "1;1");
+  std::string clockBegin = timing.begin.empty() ? "0s" : timing.begin;
+  clockBegin += ";" + sequence.clockId + ".end";
+  out.addAttribute("begin", clockBegin);
+  out.addRequiredAttribute("dur", FormatSeconds(timing.durationSeconds).c_str());
+  out.addAttribute("repeatCount", "indefinite");
+  out.addAttribute("fill", "freeze");
+  out.closeElementSelfClosing();
+  for (const auto& gate : sequence.gates) {
+    double start = SequenceTime(gate.start, timing, gate.tickAligned);
+    double duration = gate.tickAligned && timing.durationUs > 0
+                          ? (std::round(gate.end * static_cast<double>(timing.durationUs)) -
+                             std::round(gate.start * static_cast<double>(timing.durationUs))) /
+                                1000000
+                          : (gate.end - gate.start) * timing.durationSeconds;
+    WriteGateSet(out, "href", gate.startValue, sequence.clockId + ".begin+" + FormatSeconds(start),
+                 FormatSeconds(duration), false);
+  }
+  return !out.failed();
 }
 
 bool SVGAnimationWriter::HasGroupAnimates(const Group* group) const {
@@ -4113,7 +4321,7 @@ bool SVGAnimationWriter::HasStopColorAnimates(const ColorStop* stop) const {
   return _plan != nullptr && stop != nullptr && FindBinding(stop, "color") != nullptr;
 }
 
-bool SVGAnimationWriter::StopColorTrackIsWideGamut(const ColorStop* stop) const {
+bool SVGAnimationWriter::StopColorTrackMixesColorSpaces(const ColorStop* stop) const {
   if (!HasStopColorAnimates(stop)) {
     return false;
   }
@@ -4122,12 +4330,13 @@ bool SVGAnimationWriter::StopColorTrackIsWideGamut(const ColorStop* stop) const 
     return false;
   }
   const auto* channel = static_cast<const TypedChannel<Color>*>(binding->channel);
+  bool srgb = false;
+  bool p3 = false;
   for (const auto& keyframe : channel->keyframes) {
-    if (keyframe.value.colorSpace != ColorSpace::SRGB) {
-      return true;
-    }
+    srgb = srgb || keyframe.value.colorSpace == ColorSpace::SRGB;
+    p3 = p3 || keyframe.value.colorSpace == ColorSpace::DisplayP3;
   }
-  return false;
+  return srgb && p3;
 }
 
 bool SVGAnimationWriter::WriteStopAnimates(XMLBuilder& out, const ColorStop* stop) {
@@ -5506,6 +5715,16 @@ bool SVGAnimationWriter::WriteShadowColorAnimates(XMLBuilder& out, const Node* o
   SVGCompiledTrack compiled = {};
   if (!SVGTrackCompiler::Compile(binding->channel, SVGTrackCompiler::Clock(*binding), &_budget,
                                  &compiled)) {
+    return false;
+  }
+  bool wideGamut = std::get<Color>(compiled.initialValue).colorSpace != ColorSpace::SRGB;
+  for (const auto& event : compiled.events) {
+    wideGamut = wideGamut || std::get<Color>(event.value).colorSpace != ColorSpace::SRGB;
+  }
+  if (wideGamut) {
+    // feColorMatrix constants are sRGB component rows; a P3 track has no equivalent matrix entry.
+    RejectTrack("shadow colour animation cannot represent a Display P3 source in feColorMatrix.",
+                owner);
     return false;
   }
   SmilSequence sequence;

@@ -555,6 +555,8 @@ static bool HasNodeAnimation(const SVGAnimationWriter& writer, const Node* node)
       return HasNodeAnimation(writer, static_cast<const Fill*>(node)->color);
     case NodeType::Stroke:
       return HasNodeAnimation(writer, static_cast<const Stroke*>(node)->color);
+    case NodeType::ImagePattern:
+      return writer.BindingsFor(node) != nullptr;
     case NodeType::LinearGradient:
     case NodeType::RadialGradient:
     case NodeType::ConicGradient:
@@ -863,6 +865,7 @@ class SVGWriter {
     _animWriter.setFrameOracle(_context->session.get());
     _animWriter.SetStrictPolicy(_animationStrict);
     _animWriter.SetDiagnostics(_diagnostics);
+    _animWriter.SetImageHrefResolver(&SVGWriter::ResolveImageHrefCallback, this);
   }
 
   bool rejected() const {
@@ -994,6 +997,45 @@ class SVGWriter {
       }
       _diagnostics->push_back(std::move(diagnostic));
     }
+  }
+
+  static bool ResolveImageHrefCallback(const Image* image, std::string* href, std::string* reason,
+                                       void* context) {
+    auto* writer = static_cast<SVGWriter*>(context);
+    return writer != nullptr && writer->resolveImageHref(image, href, reason);
+  }
+
+  bool resolveImageHref(const Image* image, std::string* href, std::string* reason) {
+    if (image == nullptr || href == nullptr) {
+      return false;
+    }
+    bool mimeRecognized = true;
+    std::string resolved;
+    if (image->getRuntimeImage() != nullptr) {
+      auto context = _gpu.lockContext();
+      if (context == nullptr) {
+        if (reason != nullptr) {
+          *reason = "runtime image requires a locked GPU context";
+        }
+        return false;
+      }
+      resolved = GetImageHref(image, _context->budget.get(), &mimeRecognized,
+                              ImageConsumer::ImagePattern, context);
+      _gpu.unlock();
+    } else {
+      resolved = GetImageHref(image, _context->budget.get(), &mimeRecognized,
+                              ImageConsumer::ImagePattern, nullptr);
+    }
+    if (resolved.empty()) {
+      if (reason != nullptr) {
+        *reason = _context->budget != nullptr && _context->budget->failed()
+                      ? _context->budget->failureReason()
+                      : "image bytes are unavailable";
+      }
+      return false;
+    }
+    *href = std::move(resolved);
+    return true;
   }
 
   std::vector<Element*> resolveIfEnabled(const std::vector<Element*>& elements) {
@@ -1551,15 +1593,13 @@ void SVGWriter::writeGradientStops(const std::vector<ColorStop*>& stops, bool an
       _defs->addAttribute("stop-opacity", FloatToString(alpha));
     }
     bool colorAnimated = animateStops && _animWriter.HasStopColorAnimates(stop);
-    bool wideGamut = stop->color.colorSpace == ColorSpace::DisplayP3 ||
-                     (animateStops && _animWriter.StopColorTrackIsWideGamut(stop));
-    if (colorAnimated && wideGamut) {
-      // SMIL colour values are sRGB and a CSS declaration would bypass the animation entirely, so
-      // the static P3 style is dropped and the gamut loss is reported.
+    bool mixedColorSpaces = animateStops && _animWriter.StopColorTrackMixesColorSpaces(stop);
+    if (colorAnimated && mixedColorSpaces) {
+      // One SMIL track carries one color space, so a mixed stop cannot be expressed without
+      // changing the authored interpolation domain.
       addWarning("ColorStop '" + stop->id +
-                     "' animates a Display P3 colour: SMIL tracks are sRGB, so the wide gamut is "
-                     "lost for this stop.",
-                 "color-space", SVGDiagnosticAction::Approximated);
+                     "' mixes sRGB and Display P3 keyframes; the stop colour track is rejected.",
+                 "color-space", SVGDiagnosticAction::Rejected, stop);
     } else if (stop->color.colorSpace == ColorSpace::DisplayP3) {
       std::string style;
       style.reserve(120);
@@ -1820,7 +1860,13 @@ static bool ComputePlacedImageRectSVG(const ImagePattern* pattern, int imgW, int
 }
 
 std::string SVGWriter::writeImagePatternDef(const ImagePattern* pattern, const Rect& shapeBounds) {
+  bool imageAnimated = _animWriter.HasImagePatternAnimates(pattern);
   if (!pattern->image) {
+    if (imageAnimated) {
+      addWarning("ImagePattern image animation has no base Image resource for its pattern bounds.",
+                 "image-resource-missing", SVGDiagnosticAction::Rejected, pattern);
+      _rejected = true;
+    }
     return {};
   }
   const char* imageRendering = pattern->filterMode == FilterMode::Nearest ? "pixelated" : nullptr;
@@ -1840,6 +1886,12 @@ std::string SVGWriter::writeImagePatternDef(const ImagePattern* pattern, const R
                         ImageConsumer::ImagePattern, nullptr, &resolvedWidth, &resolvedHeight);
   }
   if (href.empty()) {
+    if (imageAnimated) {
+      addWarning("ImagePattern image animation cannot resolve the base image bytes.",
+                 "image-resource-missing", SVGDiagnosticAction::Rejected, pattern);
+      _rejected = true;
+      return {};
+    }
     if (_context->budget != nullptr && _context->budget->failed()) {
       addWarning("ImagePattern dropped: the encoded byte budget was exhausted.", "budget-exceeded",
                  SVGDiagnosticAction::Rejected);
@@ -1874,6 +1926,13 @@ std::string SVGWriter::writeImagePatternDef(const ImagePattern* pattern, const R
   bool needsBaking =
       (pattern->tileModeX == TileMode::Mirror || pattern->tileModeY == TileMode::Mirror ||
        pattern->tileModeX == TileMode::Clamp || pattern->tileModeY == TileMode::Clamp);
+  if (imageAnimated && needsBaking) {
+    // A baked tile freezes one frame's pixels, so it cannot carry the ImageRef dictionary.
+    addWarning("ImagePattern image animation with Mirror/Clamp tiling requires a per-frame bake.",
+               "unsupported-feature", SVGDiagnosticAction::Rejected, pattern);
+    _rejected = true;
+    return {};
+  }
 
   // Mirror and Clamp have no portable SVG primitive, so they need a new effect bitmap. The static
   // policy decides what that means: VectorOnly forbids adding one, PreserveAppearance must produce
@@ -2045,7 +2104,15 @@ std::string SVGWriter::writeImagePatternDef(const ImagePattern* pattern, const R
     }
   }
 
-  _defs->closeElementSelfClosing();
+  if (imageAnimated) {
+    _defs->closeElementStart();
+    if (!_animWriter.WriteImagePatternAnimates(*_defs, pattern)) {
+      _rejected = true;
+    }
+    _defs->closeElement();
+  } else {
+    _defs->closeElementSelfClosing();
+  }
   _defs->closeElement();
   return "url(#" + defId + ")";
 }
