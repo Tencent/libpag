@@ -5,9 +5,9 @@
      emission can silently drop the animation.
      The text uses a system font so the preview stays readable; the embedded font only exists to
      make the exporter produce @font-face rules.
-     This lives in unit/ rather than animations/ on purpose: the coupling it guards is structural
-     and produces no visual difference, while every animations/ case is expected to show a visible
-     gap between the exported HTML and the PAGX render.
+     This lives in unit/ rather than animations/ on purpose: the coupling it guards is structural and
+     has no frames to compare, while an animations/ case is an acceptance baseline - most of them
+     score at or above 0.999, i.e. no visible gap against the PAGX render.
      Target: Layer / Fill  Channel: alpha / color  Type: float / color
      Expect: supported
      Ref: - -->

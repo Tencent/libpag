@@ -29,7 +29,9 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CHANNEL_SRC = os.path.join(REPO, "src/pagx/PAGXNodeChannel.cpp")
 WRITER_SRC = os.path.join(REPO, "src/pagx/html/HTMLAnimationWriter.cpp")
 CORPUS = os.path.join(REPO, "resources/pagx_to_html/animations")
-PAGX_BIN = os.path.join(REPO, "cmake-build-debug/pagx")
+# Same override as run.js: the two tools have to read one build, and the default debug path is
+# not where every checkout keeps it.
+PAGX_BIN = os.environ.get("PAGX_BIN") or os.path.join(REPO, "cmake-build-debug/pagx")
 
 NODE_ORDER = [
     "Layer", "Group", "TextBox", "Text", "TextPath", "Rectangle", "Ellipse", "Polystar", "Path",
@@ -682,9 +684,11 @@ def check(anim, exported, index, cases, audit):
     # failed export could still be read back and the case passed on stale output (R35).
     out_dir = tempfile.mkdtemp(prefix="anim_coverage_")
     try:
-        for case in cases:
-            if not os.path.exists(PAGX_BIN):
-                continue
+        if not os.path.exists(PAGX_BIN):
+            failures.append(
+                "cannot verify the exported keyframes: no pagx binary at %s (set PAGX_BIN)" % PAGX_BIN
+            )
+        for case in cases if os.path.exists(PAGX_BIN) else ():
             out = os.path.join(out_dir, case["short"].replace("/", "_") + ".html")
             result = subprocess.run(
                 [PAGX_BIN, "export", "--input", os.path.join(CORPUS, case["file"]), "--format", "html",
