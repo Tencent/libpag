@@ -6654,20 +6654,21 @@ static bool HasTopLevelPreparedGeometry(const std::vector<Element*>& elements) {
   return false;
 }
 
-// The prepared emitter positions glyphs from the horizontal layout it receives; a vertical TextBox
-// is authored as CSS writing-mode plus column advances by the vector text writer.
-static bool HasVerticalTextBox(const std::vector<Element*>& elements) {
+// A vertical box without justify keeps the prepared glyph placement; justified vertical columns
+// stretch their glyphs with textLength, which only the vector text writer derives.
+static bool HasVerticalJustifyTextBox(const std::vector<Element*>& elements) {
   for (const auto* element : elements) {
     if (element == nullptr) {
       continue;
     }
     if (element->nodeType() == NodeType::TextBox) {
       const auto* box = static_cast<const TextBox*>(element);
-      if (box->writingMode == WritingMode::Vertical || HasVerticalTextBox(box->elements)) {
+      if ((box->writingMode == WritingMode::Vertical && box->textAlign == TextAlign::Justify) ||
+          HasVerticalJustifyTextBox(box->elements)) {
         return true;
       }
     } else if (element->nodeType() == NodeType::Group) {
-      if (HasVerticalTextBox(static_cast<const Group*>(element)->elements)) {
+      if (HasVerticalJustifyTextBox(static_cast<const Group*>(element)->elements)) {
         return true;
       }
     }
@@ -6706,14 +6707,16 @@ static bool HasUnshapedText(const std::vector<Element*>& elements) {
   return false;
 }
 
-// A modifier-only TextBox contributes padding that the layout pass applies to the authored string
-// position; prepared glyphs do not carry it, so the prepared text emission shifts them explicitly.
-static void CollectModifierTextOffsets(const std::vector<Element*>& elements, tgfx::Point offset,
-                                       std::unordered_map<const Text*, tgfx::Point>* offsets) {
+// A modifier-only TextBox contributes padding and writing-mode that the layout pass applies to the
+// authored string; prepared glyphs do not carry them, so the prepared text emission applies both.
+static void CollectModifierTextScopes(
+    const std::vector<Element*>& elements, tgfx::Point offset, bool vertical,
+    std::unordered_map<const Text*, SVGPreparedTextScope>* scopes) {
   const TextBox* modifier = FindModifierTextBox(elements);
   if (modifier != nullptr) {
     offset.x += modifier->padding.left;
     offset.y += modifier->padding.top;
+    vertical = vertical || modifier->writingMode == WritingMode::Vertical;
   }
   for (const auto* element : elements) {
     if (element == nullptr) {
@@ -6721,17 +6724,19 @@ static void CollectModifierTextOffsets(const std::vector<Element*>& elements, tg
     }
     switch (element->nodeType()) {
       case NodeType::Text:
-        (*offsets)[static_cast<const Text*>(element)] = offset;
+        (*scopes)[static_cast<const Text*>(element)] = {offset, vertical};
         break;
       case NodeType::TextBox: {
         const auto* box = static_cast<const TextBox*>(element);
         if (!box->elements.empty()) {
-          CollectModifierTextOffsets(box->elements, offset, offsets);
+          CollectModifierTextScopes(box->elements, offset,
+                                    vertical || box->writingMode == WritingMode::Vertical, scopes);
         }
         break;
       }
       case NodeType::Group:
-        CollectModifierTextOffsets(static_cast<const Group*>(element)->elements, offset, offsets);
+        CollectModifierTextScopes(static_cast<const Group*>(element)->elements, offset, vertical,
+                                  scopes);
         break;
       default:
         break;
@@ -6773,7 +6778,7 @@ bool SVGWriter::canEmitPreparedContents(const Layer* layer) const {
   if (layer == nullptr || layer->composition != nullptr || _doc == nullptr) {
     return false;
   }
-  if (HasVerticalTextBox(layer->contents)) {
+  if (HasVerticalJustifyTextBox(layer->contents)) {
     return false;
   }
   // Static text without authored glyph runs is re-typeset from its string; the vector writer owns
@@ -9606,13 +9611,13 @@ SVGWriter::PreparedWriteResult SVGWriter::writePreparedContents(SVGBuilder& out,
   if (snapshot == nullptr) {
     return PreparedWriteResult::Unavailable;
   }
-  std::unordered_map<const Text*, tgfx::Point> textOffsets = {};
-  CollectModifierTextOffsets(layer->contents, tgfx::Point::Make(0, 0), &textOffsets);
+  std::unordered_map<const Text*, SVGPreparedTextScope> textOffsets = {};
+  CollectModifierTextScopes(layer->contents, tgfx::Point::Make(0, 0), false, &textOffsets);
   auto& emitter = ensurePreparedEmitter();
   emitter.setTextOffsets(textOffsets.empty() ? nullptr : &textOffsets);
-  auto result = writePreparedSnapshot(out, layer, alpha, _context->initialFrame.get(),
-                                      &_leafOpacityTracks, &_leafTransformTracks, &_leafPaintTracks,
-                                      placement);
+  auto result =
+      writePreparedSnapshot(out, layer, alpha, _context->initialFrame.get(), &_leafOpacityTracks,
+                            &_leafTransformTracks, &_leafPaintTracks, placement);
   emitter.setTextOffsets(nullptr);
   return result;
 }

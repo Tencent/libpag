@@ -149,6 +149,12 @@ struct SVGPreparedLeafPaintTrack {
 enum class SVGPreparedEmitResult { Output, ValidEmpty, Failed };
 
 /** Emits only frozen prepared geometry and paints; authored endpoint pointers remain identities. */
+/** Placement metadata carried from the authored TextBox into prepared text emission. */
+struct SVGPreparedTextScope {
+  tgfx::Point offset = {};
+  bool vertical = false;
+};
+
 class SVGPreparedEmitter {
  public:
   /** Shares definitions, actors, raster context, and quota across every actual export leaf. */
@@ -196,8 +202,8 @@ class SVGPreparedEmitter {
     woff2Fonts = fonts;
   }
 
-  /** Offsets applied to a Text whose modifier-only TextBox padding is not part of prepared glyphs. */
-  void setTextOffsets(const std::unordered_map<const Text*, tgfx::Point>* offsets) {
+  /** Placement metadata for a Text whose modifier-only TextBox is not part of prepared glyphs. */
+  void setTextOffsets(const std::unordered_map<const Text*, SVGPreparedTextScope>* offsets) {
     textOffsets = offsets;
   }
 
@@ -425,7 +431,7 @@ class SVGPreparedEmitter {
   GPUContext* gpu = nullptr;
   std::vector<std::string>* warnings = nullptr;
   const std::unordered_map<const Font*, Woff2FontResult>* woff2Fonts = nullptr;
-  const std::unordered_map<const Text*, tgfx::Point>* textOffsets = nullptr;
+  const std::unordered_map<const Text*, SVGPreparedTextScope>* textOffsets = nullptr;
   const std::unordered_map<SVGPreparedLeafKey, SVGPreparedLeafOpacityTrack, SVGPreparedLeafKeyHash>*
       leafOpacityTracks = nullptr;
   const std::unordered_map<SVGPreparedLeafKey, SVGPreparedLeafTransformTrack,

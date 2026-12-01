@@ -2347,13 +2347,15 @@ bool SVGPreparedEmitter::emitNativeText(XMLBuilder& out, const tgfx::VectorDrawO
   const auto style = typeface->fontStyle();
   float offsetX = 0.0f;
   float offsetY = 0.0f;
+  bool vertical = false;
   if (textOffsets != nullptr) {
     const auto* authored = authoredText(op.sourceTag);
     if (authored != nullptr) {
       auto found = textOffsets->find(authored);
       if (found != textOffsets->end()) {
-        offsetX = found->second.x;
-        offsetY = found->second.y;
+        offsetX = found->second.offset.x;
+        offsetY = found->second.offset.y;
+        vertical = found->second.vertical;
       }
     }
   }
@@ -2378,6 +2380,9 @@ bool SVGPreparedEmitter::emitNativeText(XMLBuilder& out, const tgfx::VectorDrawO
       return false;
     }
     leafAttributes(out, op, paintIndex, glyphIndex + localStart, op.matrix);
+    if (vertical) {
+      out.addAttribute("writing-mode", "vertical-rl");
+    }
     out.addRequiredAttribute("data-glyph-count", std::to_string(line->count));
     out.addRequiredAttribute("x", glyphX.empty() ? FloatToString(x) : glyphX);
     out.addRequiredAttribute("y", y);
@@ -2470,13 +2475,15 @@ bool SVGPreparedEmitter::emitTextRun(XMLBuilder& out, const tgfx::VectorDrawOp& 
   }
   float textOffsetX = 0.0f;
   float textOffsetY = 0.0f;
+  bool textVertical = false;
   if (textOffsets != nullptr) {
     const auto* authored = authoredText(op.sourceTag);
     if (authored != nullptr) {
       auto found = textOffsets->find(authored);
       if (found != textOffsets->end()) {
-        textOffsetX = found->second.x;
-        textOffsetY = found->second.y;
+        textOffsetX = found->second.offset.x;
+        textOffsetY = found->second.offset.y;
+        textVertical = found->second.vertical;
       }
     }
   }
@@ -2507,6 +2514,9 @@ bool SVGPreparedEmitter::emitTextRun(XMLBuilder& out, const tgfx::VectorDrawOp& 
     return false;
   }
   leafAttributes(out, op, paintIndex, glyphIndex, op.matrix);
+  if (textVertical) {
+    out.addAttribute("writing-mode", "vertical-rl");
+  }
   out.addRequiredAttribute("x", xList);
   out.addRequiredAttribute("y", yList);
   out.addRequiredAttribute("font-family", result->familyName);
@@ -2554,8 +2564,8 @@ bool SVGPreparedEmitter::emitWoff2Glyph(XMLBuilder& out, const tgfx::VectorDrawO
     if (authored != nullptr) {
       auto found = textOffsets->find(authored);
       if (found != textOffsets->end()) {
-        textOffsetX = found->second.x;
-        textOffsetY = found->second.y;
+        textOffsetX = found->second.offset.x;
+        textOffsetY = found->second.offset.y;
       }
     }
   }
