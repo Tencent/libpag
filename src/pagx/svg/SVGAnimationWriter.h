@@ -101,6 +101,10 @@ struct SVGShapeFrame {
 /** Immutable inputs shared by every frame of one baked shape track. */
 struct SVGShapeBakeContext {
   ModifierResolver* resolver = nullptr;
+  SVGExportSession* oracle = nullptr;
+  const Layer* layer = nullptr;
+  std::string instancePath = {};
+  float frameRate = 60;
   const std::vector<Element*>* scope = nullptr;
   const std::vector<const Element*>* sources = nullptr;
   const std::vector<SVGSampledShapeBinding>* sampled = nullptr;

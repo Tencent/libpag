@@ -4866,6 +4866,40 @@ bool SVGAnimationWriter::BakeShapeFrame(const SVGShapeBakeContext& context, doub
   }
   const auto& sources = *context.sources;
   const auto& sampled = *context.sampled;
+  if (context.oracle != nullptr && context.layer != nullptr && !context.instancePath.empty() &&
+      context.frameRate > 0) {
+    auto elapsedUs = static_cast<int64_t>(
+        std::llround(static_cast<double>(frame) * 1000000.0 / context.frameRate));
+    auto sourceFrame = context.oracle->PrepareFrame(elapsedUs);
+    if (sourceFrame != nullptr) {
+      const auto* layerSnapshot = sourceFrame->LookupLayer(context.instancePath, context.layer);
+      if (layerSnapshot != nullptr) {
+        for (const auto& op : layerSnapshot->draws) {
+          if (op.shape == nullptr) {
+            continue;
+          }
+          bool matched = false;
+          for (const auto* source : sources) {
+            if (op.sourceTag == source) {
+              matched = true;
+              break;
+            }
+          }
+          if (!matched) {
+            continue;
+          }
+          PathData data = PathDataFromSVGString("");
+          if (!TGFXPathToPathData(op.shape->getPath(), &data, 200000, 0.25f)) {
+            return false;
+          }
+          result->d = PathDataToSVGString(data);
+          result->points = data.points();
+          result->verbs = data.verbs();
+          return !result->d.empty();
+        }
+      }
+    }
+  }
   std::vector<ShapeGeometryOverride> overrides = {};
   overrides.reserve(sources.size());
   for (const auto* source : sources) {
@@ -5230,6 +5264,10 @@ bool SVGAnimationWriter::BuildBakedShapeDataTrack(const Path* baked, ModifierRes
 
   SVGShapeBakeContext context = {};
   context.resolver = resolver;
+  context.oracle = _frameOracle;
+  context.layer = _activeLayerSource;
+  context.instancePath = _activeLayerInstancePath;
+  context.frameRate = animation->frameRate > 0 ? animation->frameRate : 60.0f;
   context.scope = &scope;
   context.sources = &sources;
   context.sampled = &sampled;

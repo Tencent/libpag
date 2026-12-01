@@ -9804,6 +9804,9 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
     }
   }
   SVGLayerPathScope activePath(&_currentLayerPath, resolvedPath);
+  if (_context->initialFrame != nullptr) {
+    _animWriter.SetLayerContext(_context->initialFrame->LookupLayer(currentScopePath(), layer));
+  }
   // An animated visibility channel turns the layer into a lasting SMIL host, so the static invisible
   // state must not elide the element that carries the animation. A hidden layer is skipped
   // regardless of whether it owns a mask: the mask only describes what the owner clips, it does not
