@@ -212,7 +212,8 @@ class HTMLTextFragmentBuilder {
   /** Populates `contents` with either a bare `<Text>+<Fill>` pair (single-style
    *  run) or a `TextBox` carrying per-fragment `Group`s. `inherited` and `box` supply the
    *  TextBox-only attributes (text-align, line-height, word-wrap, overflow, writing-mode). */
-  void populateTextHostContents(std::vector<Element*>& contents, const std::vector<TextFragment>& fragments,
+  void populateTextHostContents(std::vector<Element*>& contents,
+                                const std::vector<TextFragment>& fragments,
                                 const HTMLInheritedStyle& inherited, const HTMLBoxAttributes& box,
                                 bool needsTextBox, bool isVertical, bool hasNoWrap,
                                 SolidColor*& textTarget);
@@ -220,7 +221,8 @@ class HTMLTextFragmentBuilder {
   /** Emits underline / line-through decoration lines onto `textHost` derived from the
    *  inherited `text-decoration` and `text-decoration-color`. `<overline>` is unsupported
    *  and produces a diagnostic. */
-  void emitTextDecorations(std::vector<Element*>& contents, const std::vector<TextFragment>& fragments,
+  void emitTextDecorations(std::vector<Element*>& contents,
+                           const std::vector<TextFragment>& fragments,
                            const HTMLInheritedStyle& inherited);
 
   HTMLDiagnosticSink& _diagnostics;

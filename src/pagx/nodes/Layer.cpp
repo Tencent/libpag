@@ -343,7 +343,7 @@ void Layer::updateLayout(LayoutContext* context) {
   // Decorations can use full bounds independently of a padded child layout.
   auto contentNodes = LayoutNode::CollectLayoutNodes(contents, false);
   LayoutNode::PerformConstraintLayout(contentNodes, layoutWidth, layoutHeight,
-                                     contentsPadding.value_or(padding), context);
+                                      contentsPadding.value_or(padding), context);
 
   // Child Layers not in flex flow: use padding-inset bounds.
   std::vector<LayoutNode*> childNodes;
@@ -351,7 +351,7 @@ void Layer::updateLayout(LayoutContext* context) {
     bool inFlexFlow = (layout != LayoutMode::None && child->includeInLayout);
     if (!inFlexFlow && child->referencePadding) {
       LayoutNode::PerformConstraintLayout({child}, layoutWidth, layoutHeight,
-                                         *child->referencePadding, context);
+                                          *child->referencePadding, context);
     } else if (!inFlexFlow) {
       childNodes.push_back(child);
     }

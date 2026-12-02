@@ -342,8 +342,8 @@ void PAGXDocument::layoutLayers(const std::vector<Layer*>& layers, float contain
   std::vector<LayoutNode*> nodes;
   for (auto* layer : layers) {
     if (layer->referencePadding) {
-      LayoutNode::PerformConstraintLayout({layer}, containerW, containerH,
-                                         *layer->referencePadding, context);
+      LayoutNode::PerformConstraintLayout({layer}, containerW, containerH, *layer->referencePadding,
+                                          context);
     } else {
       nodes.push_back(layer);
     }

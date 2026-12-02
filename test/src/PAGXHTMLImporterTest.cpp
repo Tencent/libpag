@@ -5341,10 +5341,13 @@ PAG_TEST(PAGXHTMLImporterTest, ImageWithAsymmetricBorderRadiusEmitsPath) {
 
 PAG_TEST(PAGXHTMLImporterTest, OffsetRasterImageUsesPatternAndContentGeometry) {
   auto path = ProjectPath::Absolute("resources/apitest/imageReplacement.png");
-  auto doc = ParseRaw("<html><body style='width:120px;height:100px'>"
-                     "<img src='" + path + "' data-pagx-image-width='80' data-pagx-image-height='40' "
-                     "style='width:100px;height:80px;padding:10px;object-fit:none;"
-                     "object-position:right bottom'/></body></html>");
+  auto doc = ParseRaw(
+      "<html><body style='width:120px;height:100px'>"
+      "<img src='" +
+      path +
+      "' data-pagx-image-width='80' data-pagx-image-height='40' "
+      "style='width:100px;height:80px;padding:10px;object-fit:none;"
+      "object-position:right bottom'/></body></html>");
   ASSERT_NE(doc, nullptr);
   auto* image = doc->layers.front()->children.front();
   ASSERT_EQ(image->children.size(), 1u);
@@ -8556,8 +8559,8 @@ PAG_TEST(PAGXHTMLImporterTest, TextAndBackgroundAnimationsBindIndependentPaints)
         ASSERT_NE(color, nullptr);
         const float t = step * .25f;
         const pagx::Color expected = isText
-                                        ? pagx::Color{1 - t, 0, t, 1, pagx::ColorSpace::SRGB}
-                                        : pagx::Color{1 - t, 1, 1 - t, 1, pagx::ColorSpace::SRGB};
+                                         ? pagx::Color{1 - t, 0, t, 1, pagx::ColorSpace::SRGB}
+                                         : pagx::Color{1 - t, 1, 1 - t, 1, pagx::ColorSpace::SRGB};
         EXPECT_TRUE(ColorNear(*color, expected));
       }
     }

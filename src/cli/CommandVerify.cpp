@@ -3031,8 +3031,8 @@ static void RunSpatialDetectionOnLayer(const Layer* layer, const Layer* parentLa
   DetectConstraintConflicts(layer, layer->sourceLine, diagnostics);
   DetectExplicitSizeShadowedByOppositeEdge(layer, layer->sourceLine, diagnostics);
   DetectRedundantZeroConstraints(layer, layer->sourceLine, diagnostics);
-  DetectStretchFillAffectedByPadding(layer->contents, layer->contentsPadding.value_or(layer->padding),
-                                     diagnostics);
+  DetectStretchFillAffectedByPadding(layer->contents,
+                                     layer->contentsPadding.value_or(layer->padding), diagnostics);
   if (checkVisibleBounds) {
     DetectChildExceedingParent(layer, parentLayer, maskLayers, diagnostics);
   }

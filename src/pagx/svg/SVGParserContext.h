@@ -126,8 +126,8 @@ class SVGParserContext {
                             const std::shared_ptr<DOMNode>& refElement,
                             const InheritedStyle& inheritedStyle, int depth);
   Layer* convertViewport(const std::shared_ptr<DOMNode>& element,
-                         const InheritedStyle& inheritedStyle, float width, float height,
-                         int depth, bool useInstance = false);
+                         const InheritedStyle& inheritedStyle, float width, float height, int depth,
+                         bool useInstance = false);
   void convertChildren(const std::shared_ptr<DOMNode>& element, std::vector<Element*>& contents,
                        const InheritedStyle& inheritedStyle,
                        ShadowOnlyType shadowOnlyType = ShadowOnlyType::None);

@@ -151,8 +151,9 @@ class HTMLLayerBuilder {
   Layer* wrapForMargin(Layer* inner, const HTMLBoxAttributes& box);
 
   /** Emits a single text-decoration line (underline or line-through) onto `host`. */
-  void emitTextDecorationLine(std::vector<Element*>& contents, const Color& textColor, const Color& decorationColor,
-                              bool decorationColorDiffers, float bottom, float centerY);
+  void emitTextDecorationLine(std::vector<Element*>& contents, const Color& textColor,
+                              const Color& decorationColor, bool decorationColorDiffers,
+                              float bottom, float centerY);
 
  private:
   bool applyBackgroundLayers(Layer* layer, const HTMLBoxAttributes& box);

@@ -1699,7 +1699,8 @@ bool HTMLAnimationBuilder::buildForElement(
 
   // Bind semantic paints directly. Moving or removing an implementation Layer cannot change
   // the target, and a background animation must never pick a descendant's text/image Fill.
-  auto emitColor = [&](std::vector<Keyframe<Color>>& keys, SolidColor* target, const char* property) {
+  auto emitColor = [&](std::vector<Keyframe<Color>>& keys, SolidColor* target,
+                       const char* property) {
     if (keys.empty()) return;
     if (target == nullptr) {
       _diagnostics.warn(std::string("html: '") + property +

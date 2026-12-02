@@ -661,14 +661,16 @@ static int ParseOptions(int argc, char* argv[], ImportOptions* options) {
       h.headers.push_back(value);
   }
   if (o.inputFile.empty() && h.batchDir.empty()) return ImportArgumentError("missing input");
-  const bool zipInput = !IsHttpUrl(o.inputFile) &&
-                        ResolveImportFormat({}, o.inputFile, {}) == "zip";
+  const bool zipInput =
+      !IsHttpUrl(o.inputFile) && ResolveImportFormat({}, o.inputFile, {}) == "zip";
   if (!zipInput && (!h.archiveRoot.empty() || !h.allowOrigins.empty()))
     return ImportArgumentError("--html-root and --html-allow-origin require ZIP input");
   if (zipInput && (h.noSnapshot || !h.scenario.empty() || !h.batchDir.empty()))
-    return ImportArgumentError("ZIP requires HTML snapshotting and cannot combine with batch or scenario");
+    return ImportArgumentError(
+        "ZIP requires HTML snapshotting and cannot combine with batch or scenario");
   if (zipInput && (!o.outputName.empty() || (o.outputDir.empty() && o.outputFile.empty())))
-    return ImportArgumentError("ZIP input requires --output-dir or --output; names derive from page paths");
+    return ImportArgumentError(
+        "ZIP input requires --output-dir or --output; names derive from page paths");
   if (!h.batchDir.empty() &&
       (!o.inputFile.empty() || !o.outputFile.empty() || !o.outputName.empty())) {
     return ImportArgumentError(

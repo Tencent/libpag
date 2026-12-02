@@ -1367,7 +1367,8 @@ Layer* HTMLLayerBuilder::wrapForMargin(Layer* inner, const HTMLBoxAttributes& bo
   return outer;
 }
 
-void HTMLLayerBuilder::emitTextDecorationLine(std::vector<Element*>& contents, const Color& /*textColor*/,
+void HTMLLayerBuilder::emitTextDecorationLine(std::vector<Element*>& contents,
+                                              const Color& /*textColor*/,
                                               const Color& decorationColor,
                                               bool decorationColorDiffers, float bottom,
                                               float centerY) {
