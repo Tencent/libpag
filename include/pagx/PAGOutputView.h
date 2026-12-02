@@ -18,14 +18,19 @@
 
 #pragma once
 
+#include <cstdint>
+#include <optional>
+#include <string>
+#include "pagx/types/Rect.h"
+
 namespace pagx {
 
 /**
  * Status of the output view declared by the paired `targetLayer` / `outputBounds`
- * root attributes. PAGScene::getOutputViewStatus() reports the status of a built scene; an invalid
+ * root attributes. PAGScene::getOutputViewInfo() reports the status of a built scene; an invalid
  * declaration makes PAGScene::Make() return nullptr instead of rendering the whole canvas.
  */
-enum class OutputViewStatus {
+enum class OutputViewStatus : uint8_t {
   /**
    * The document does not declare an output view; it renders the whole canvas.
    */
@@ -40,6 +45,28 @@ enum class OutputViewStatus {
    * The document declares invalid output view fields. PAGScene::Make() rejects the document.
    */
   Invalid,
+};
+
+/**
+ * Snapshot of a scene's output view state, returned by PAGScene::getOutputViewInfo().
+ */
+struct OutputViewInfo {
+  /**
+   * None when the document renders the whole canvas, Valid when draw() renders only the target
+   * layer into bounds, Invalid when the declaration cannot be honored.
+   */
+  OutputViewStatus status = OutputViewStatus::None;
+
+  /**
+   * The output view bounds in document-root coordinates. Always present when status is Valid
+   * and std::nullopt otherwise.
+   */
+  std::optional<Rect> bounds = std::nullopt;
+
+  /**
+   * Diagnostic for an invalid declaration; empty when status is None or Valid.
+   */
+  std::string error = {};
 };
 
 }  // namespace pagx

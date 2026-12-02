@@ -27,7 +27,6 @@
 #include <vector>
 #include "pagx/FontConfig.h"
 #include "pagx/PAGFont.h"
-#include "pagx/PAGOutputViewStatus.h"
 #include "pagx/nodes/Animation.h"
 #include "pagx/nodes/Layer.h"
 #include "pagx/nodes/Node.h"
@@ -81,14 +80,35 @@ class PAGXDocument : public Node {
    * The id (without the leading '@') of the Layer that the document renders as its default static
    * output, or empty when the document renders the whole canvas. Declared by the `targetLayer`
    * root attribute, which must be paired with `outputBounds`.
+   *
+   * This field is public for inspection. To change the declaration, prefer setOutputView(), which
+   * updates both fields and notifies live scenes. When assigning the field directly, update both
+   * fields as a pair and call notifyChange({this}, false) afterwards.
    */
   std::string targetLayerId = {};
 
   /**
    * The output rectangle in document-root coordinates used when `targetLayerId` is set. Declared by
    * the `outputBounds` root attribute. std::nullopt when the document renders the whole canvas.
+   *
+   * This field is public for inspection. To change the declaration, prefer setOutputView(), which
+   * updates both fields and notifies live scenes. When assigning the field directly, update both
+   * fields as a pair and call notifyChange({this}, false) afterwards.
    */
   std::optional<Rect> outputBounds = std::nullopt;
+
+  /**
+   * Replaces the document's output view declaration with the given target layer and bounds.
+   * The id is the Layer id itself, without the leading '@'. Both fields are written before live
+   * scenes are notified, so the update is atomic from a scene's perspective; repeated calls with
+   * unchanged values still notify.
+   * Invalid declarations are not rejected here. They keep the document in an Invalid output view
+   * state that live scenes report through PAGScene::getOutputViewInfo(), and PAGScene::Make()
+   * rejects newly created scenes until the declaration is fixed or cleared.
+   * @param layerId the id (without the leading '@') of the target Layer.
+   * @param bounds the output rectangle in document-root coordinates.
+   */
+  void setOutputView(const std::string& layerId, const Rect& bounds);
 
   /**
    * Removes the document's output view declaration, including authored attribute text that failed

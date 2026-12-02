@@ -557,6 +557,30 @@ PAGX_TEST(PAGXImporterValidationTest, OutputViewClearRemovesInvalidDeclaration) 
   EXPECT_EQ(exported.find("outputBounds="), std::string::npos);
 }
 
+PAGX_TEST(PAGXImporterValidationTest, OutputViewSetterReplacesInvalidDeclaration) {
+  auto doc = pagx::PAGXImporter::FromXML(
+      "<pagx width=\"100\" height=\"100\" targetLayer=\"\" outputBounds=\"\">"
+      "<Layer id=\"target\"/></pagx>");
+  ASSERT_NE(doc, nullptr);
+  EXPECT_EQ(pagx::ResolveOutputView(doc.get(), nullptr, nullptr), pagx::OutputViewStatus::Invalid);
+  ASSERT_TRUE(doc->declaredTargetLayer.has_value());
+  ASSERT_TRUE(doc->declaredOutputBounds.has_value());
+
+  doc->setOutputView("target", pagx::Rect::MakeXYWH(0, 0, 10, 10));
+  EXPECT_FALSE(doc->declaredTargetLayer.has_value());
+  EXPECT_FALSE(doc->declaredOutputBounds.has_value());
+  EXPECT_EQ(pagx::ResolveOutputView(doc.get(), nullptr, nullptr), pagx::OutputViewStatus::Valid);
+
+  auto exported = pagx::PAGXExporter::ToXML(*doc);
+  EXPECT_NE(exported.find("targetLayer=\"@target\""), std::string::npos);
+  EXPECT_NE(exported.find("outputBounds="), std::string::npos);
+  auto reloaded = pagx::PAGXImporter::FromXML(exported);
+  ASSERT_NE(reloaded, nullptr);
+  EXPECT_EQ(pagx::ResolveOutputView(reloaded.get(), nullptr, nullptr),
+            pagx::OutputViewStatus::Valid);
+  EXPECT_NE(pagx::PAGScene::Make(reloaded), nullptr);
+}
+
 PAGX_TEST(PAGXImporterValidationTest, AbsentOutputViewStaysAbsentAfterExport) {
   auto doc = pagx::PAGXImporter::FromXML(
       "<pagx width=\"100\" height=\"100\"><Layer id=\"target\"/></pagx>");

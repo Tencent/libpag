@@ -23,6 +23,7 @@
 #include <optional>
 #include <string>
 #include <vector>
+#include "pagx/PAGOutputView.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/utils/RasterLayerParent.h"
 

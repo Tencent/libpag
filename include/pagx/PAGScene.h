@@ -28,7 +28,7 @@
 #include "pagx/PAGAnimation.h"
 #include "pagx/PAGComposition.h"
 #include "pagx/PAGDisplayOptions.h"
-#include "pagx/PAGOutputViewStatus.h"
+#include "pagx/PAGOutputView.h"
 #include "pagx/PAGStateMachine.h"
 #include "pagx/PAGTimeline.h"
 #include "pagx/types/Point.h"
@@ -57,29 +57,6 @@ class OutputTargetState;
 struct Matrix;
 struct OutputViewValidationSnapshot;
 struct RuntimeBinding;
-
-/**
- * Snapshot of a scene's output view state, returned by
- * PAGScene::getOutputViewInfo().
- */
-struct OutputViewInfo {
-  /**
-   * None when the document renders the whole canvas, Valid when draw() renders only the target
-   * layer into bounds, Invalid when the declaration cannot be honored.
-   */
-  OutputViewStatus status = OutputViewStatus::None;
-
-  /**
-   * The output view bounds in document-root coordinates. Always present when status is Valid
-   * and std::nullopt otherwise.
-   */
-  std::optional<Rect> bounds = std::nullopt;
-
-  /**
-   * Diagnostic for an invalid declaration; empty when status is None or Valid.
-   */
-  std::string error = {};
-};
 
 /**
  * PAGScene is the runtime host for a PAGXDocument. It builds the runtime layer tree from the
@@ -171,7 +148,7 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
    *                   Set to false to overlay the scene content on top of the existing surface
    *                   content.
    * @return true if the surface was redrawn, false if surface is null, there is no content, or the
-   * document's output view declaration is invalid (see getOutputViewStatus()).
+   * document's output view declaration is invalid (see getOutputViewInfo()).
    */
   bool draw(const std::shared_ptr<PAGSurface>& surface, bool autoClear = true);
 
@@ -211,22 +188,6 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
    * it is invalid.
    */
   OutputViewInfo getOutputViewInfo() const;
-
-  /**
-   * Returns the state of the document's output view. None means the document renders
-   * the whole canvas; Valid means draw() renders only the target layer into getOutputBounds();
-   * Invalid means the declaration cannot be honored and draw() fails until the declaration is fixed
-   * or cleared. The state is refreshed when the document notifies the scene of a change. A
-   * previously valid view whose outputBounds were cleared directly is reported as Invalid until
-   * the declaration is restored or the scene is notified.
-   */
-  OutputViewStatus getOutputViewStatus() const;
-
-  /**
-   * Returns a copy of the diagnostic for an invalid output view, or an empty string
-   * when the view is absent or valid. The copy stays valid after the scene changes.
-   */
-  std::string getOutputViewError() const;
 
   /**
    * Returns the display options used when drawing this PAGScene. The returned object is owned by
@@ -306,6 +267,10 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
   // Resolves and caches the document's default output view state and target layer after a tree
   // build or edit. Cached so renderTo() does not walk the authored layer tree on every frame.
   void resolveOutputTarget();
+  // Computes the externally visible output view state from the cached resolution and the current
+  // document fields. A cached Valid resolution whose outputBounds were cleared directly is
+  // reported as Invalid, so Valid always carries bounds.
+  OutputViewInfo currentOutputViewInfo() const;
   // Captures the snapshot used by canReuseOutputViewValidation() from the currently cached status
   // and target. Counts as one full resolver run.
   void captureOutputViewValidation();

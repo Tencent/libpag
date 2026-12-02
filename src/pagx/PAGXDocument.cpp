@@ -530,6 +530,18 @@ void PAGXDocument::resetLayoutState() {
   invalidateImageFilePathIndex();
 }
 
+void PAGXDocument::setOutputView(const std::string& layerId, const Rect& bounds) {
+  targetLayerId = layerId;
+  outputBounds = bounds;
+  // The authored text from the last import describes the replaced declaration; keeping it would
+  // make the exporter replay stale attributes instead of the new values.
+  declaredTargetLayer = std::nullopt;
+  declaredOutputBounds = std::nullopt;
+  // Notify even when the values are unchanged: the caller may have assigned the fields directly
+  // earlier, leaving live scenes with a stale resolution.
+  notifyChange({this}, false);
+}
+
 void PAGXDocument::clearOutputView() {
   bool hadDeclaration = !targetLayerId.empty() || outputBounds.has_value() ||
                         declaredTargetLayer.has_value() || declaredOutputBounds.has_value();

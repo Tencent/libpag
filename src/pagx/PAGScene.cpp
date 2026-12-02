@@ -829,34 +829,32 @@ bool PAGScene::renderTo(const std::shared_ptr<PAGSurface>& surface, tgfx::Contex
 }
 
 std::optional<Rect> PAGScene::getOutputBounds() const {
-  return getOutputViewStatus() == OutputViewStatus::Valid ? document->outputBounds : std::nullopt;
+  if (outputViewStatus != OutputViewStatus::Valid || document == nullptr) {
+    return std::nullopt;
+  }
+  // A valid declaration always carries bounds. A host that cleared the field directly gets no
+  // bounds here, so draw() fails safely instead of rendering outside the declared window.
+  return document->outputBounds;
 }
 
 OutputViewInfo PAGScene::getOutputViewInfo() const {
+  return currentOutputViewInfo();
+}
+
+OutputViewInfo PAGScene::currentOutputViewInfo() const {
   OutputViewInfo info = {};
-  info.status = getOutputViewStatus();
-  if (info.status == OutputViewStatus::Valid) {
-    info.bounds = document->outputBounds;
-  } else if (info.status == OutputViewStatus::Invalid) {
-    info.error = getOutputViewError();
+  info.status = outputViewStatus;
+  if (outputViewStatus == OutputViewStatus::Valid) {
+    if (document == nullptr || !document->outputBounds.has_value()) {
+      info.status = OutputViewStatus::Invalid;
+      info.error = "The 'outputBounds' attribute was cleared without notifying the scene.";
+    } else {
+      info.bounds = document->outputBounds;
+    }
+  } else if (outputViewStatus == OutputViewStatus::Invalid) {
+    info.error = outputViewError;
   }
   return info;
-}
-
-OutputViewStatus PAGScene::getOutputViewStatus() const {
-  if (outputViewStatus == OutputViewStatus::Valid &&
-      (document == nullptr || !document->outputBounds.has_value())) {
-    return OutputViewStatus::Invalid;
-  }
-  return outputViewStatus;
-}
-
-std::string PAGScene::getOutputViewError() const {
-  if (outputViewStatus == OutputViewStatus::Valid &&
-      getOutputViewStatus() == OutputViewStatus::Invalid) {
-    return "The 'outputBounds' attribute was cleared without notifying the scene.";
-  }
-  return outputViewError;
 }
 
 float PAGScene::width() const {

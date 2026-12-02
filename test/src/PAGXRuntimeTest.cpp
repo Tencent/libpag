@@ -1265,8 +1265,6 @@ PAGX_TEST(PAGXRuntimeTest, TargetViewClearedBoundsWithoutNotifyFailsDraw) {
   EXPECT_EQ(info.status, pagx::OutputViewStatus::Invalid);
   EXPECT_FALSE(info.bounds.has_value());
   EXPECT_NE(info.error.find("outputBounds"), std::string::npos);
-  EXPECT_EQ(scene->getOutputViewStatus(), info.status);
-  EXPECT_EQ(scene->getOutputViewError(), info.error);
   EXPECT_FALSE(scene->getOutputBounds().has_value());
   EXPECT_FALSE(scene->draw(surface));
 
@@ -1275,6 +1273,69 @@ PAGX_TEST(PAGXRuntimeTest, TargetViewClearedBoundsWithoutNotifyFailsDraw) {
   EXPECT_EQ(info.status, pagx::OutputViewStatus::None);
   EXPECT_FALSE(info.bounds.has_value());
   EXPECT_TRUE(info.error.empty());
+  EXPECT_TRUE(scene->draw(surface));
+}
+
+/**
+ * Test case: setOutputView() updates the declaration of a live scene without a separate
+ * notifyChange(). The snapshot, draw target, hit testing and redraw flag all follow the new
+ * declaration, and an invalid declaration fails safely until the view is set again or cleared.
+ */
+PAGX_TEST(PAGXRuntimeTest, OutputViewSetterUpdatesLiveScene) {
+  auto doc = MakeTargetViewDocument();
+  auto* otherLayer = AddCenteredRectLayer(doc.get(), "other");
+  ASSERT_NE(otherLayer, nullptr);
+  doc->layers.push_back(otherLayer);
+  auto scene = pagx::PAGScene::Make(doc);
+  ASSERT_NE(scene, nullptr);
+  auto surface = pagx::PAGSurface::MakeOffscreen(40, 40);
+  ASSERT_NE(surface, nullptr);
+  ASSERT_TRUE(scene->draw(surface));
+  EXPECT_FALSE(scene->hasContentChanged());
+
+  doc->setOutputView("other", pagx::Rect::MakeXYWH(20, 20, 40, 40));
+  auto info = scene->getOutputViewInfo();
+  EXPECT_EQ(info.status, pagx::OutputViewStatus::Valid);
+  ASSERT_TRUE(info.bounds.has_value());
+  EXPECT_EQ(info.bounds->width, 40.0f);
+  EXPECT_TRUE(scene->hasContentChanged());
+
+  auto* otherNode = doc->findNode<pagx::Layer>("other");
+  ASSERT_NE(otherNode, nullptr);
+  auto other = LayerHandleFor(scene.get(), otherNode);
+  ASSERT_NE(other, nullptr);
+  auto target = LayerHandleFor(scene.get(), doc->findNode<pagx::Layer>("target"));
+  ASSERT_NE(target, nullptr);
+  auto hits = scene->getLayersUnderPoint(5, 5);
+  EXPECT_TRUE(ContainsLayer(hits, other));
+  EXPECT_FALSE(ContainsLayer(hits, target));
+
+  ASSERT_TRUE(scene->draw(surface));
+  EXPECT_FALSE(scene->hasContentChanged());
+  std::vector<uint8_t> pixels = {};
+  ASSERT_TRUE(ReadSurfacePixels(surface, &pixels));
+  auto offset = (5 * surface->width() + 5) * 4;
+  EXPECT_EQ(pixels[offset], 255u);
+  EXPECT_EQ(pixels[offset + 1], 255u);
+  EXPECT_EQ(pixels[offset + 2], 255u);
+  EXPECT_EQ(pixels[offset + 3], 255u);
+
+  doc->setOutputView("missing", pagx::Rect::MakeXYWH(20, 20, 40, 40));
+  info = scene->getOutputViewInfo();
+  EXPECT_EQ(info.status, pagx::OutputViewStatus::Invalid);
+  EXPECT_FALSE(info.error.empty());
+  EXPECT_FALSE(scene->getOutputBounds().has_value());
+  EXPECT_FALSE(scene->draw(surface));
+
+  doc->setOutputView("target", pagx::Rect::MakeXYWH(20, 20, 40, 40));
+  info = scene->getOutputViewInfo();
+  EXPECT_EQ(info.status, pagx::OutputViewStatus::Valid);
+  EXPECT_TRUE(scene->draw(surface));
+
+  doc->clearOutputView();
+  info = scene->getOutputViewInfo();
+  EXPECT_EQ(info.status, pagx::OutputViewStatus::None);
+  EXPECT_FALSE(info.bounds.has_value());
   EXPECT_TRUE(scene->draw(surface));
 }
 
@@ -1288,7 +1349,7 @@ PAGX_TEST(PAGXRuntimeTest, TargetViewHitTestOriginAndDisplayTransform) {
   auto doc = MakeTargetViewDocument();
   auto scene = pagx::PAGScene::Make(doc);
   ASSERT_TRUE(scene != nullptr);
-  EXPECT_EQ(scene->getOutputViewStatus(), pagx::OutputViewStatus::Valid);
+  EXPECT_EQ(scene->getOutputViewInfo().status, pagx::OutputViewStatus::Valid);
   auto* targetNode = doc->findNode<pagx::Layer>("target");
   ASSERT_NE(targetNode, nullptr);
   auto target = LayerHandleFor(scene.get(), targetNode);
@@ -1429,7 +1490,7 @@ PAGX_TEST(PAGXRuntimeTest, TargetViewHitTestRejectsInvalidView) {
   // An incomplete declaration makes draw() and both hit test entry points reject the scene.
   doc->targetLayerId.clear();
   doc->notifyChange({doc.get()}, true);
-  EXPECT_EQ(scene->getOutputViewStatus(), pagx::OutputViewStatus::Invalid);
+  EXPECT_EQ(scene->getOutputViewInfo().status, pagx::OutputViewStatus::Invalid);
   EXPECT_TRUE(scene->getLayersUnderPoint(5, 5).empty());
   target = LayerHandleFor(scene.get(), doc->findNode<pagx::Layer>("target"));
   ASSERT_NE(target, nullptr);
@@ -1437,7 +1498,7 @@ PAGX_TEST(PAGXRuntimeTest, TargetViewHitTestRejectsInvalidView) {
 
   doc->targetLayerId = "target";
   doc->notifyChange({doc.get()}, true);
-  EXPECT_EQ(scene->getOutputViewStatus(), pagx::OutputViewStatus::Valid);
+  EXPECT_EQ(scene->getOutputViewInfo().status, pagx::OutputViewStatus::Valid);
   target = LayerHandleFor(scene.get(), doc->findNode<pagx::Layer>("target"));
   ASSERT_NE(target, nullptr);
   EXPECT_TRUE(target->hitTestPoint(5, 5));
@@ -1725,7 +1786,7 @@ PAGX_TEST(PAGXRuntimeTest, TargetViewMaskOwnershipKeepsBoundsStable) {
   }
   doc->clearOutputView();
   // clearOutputView() notifies live scenes itself.
-  EXPECT_EQ(scene->getOutputViewStatus(), pagx::OutputViewStatus::None);
+  EXPECT_EQ(scene->getOutputViewInfo().status, pagx::OutputViewStatus::None);
   EXPECT_EQ(scene->rootComposition()->getBounds(), rootBounds);
 }
 
@@ -1905,38 +1966,34 @@ PAGX_TEST(PAGXRuntimeTest, InvalidOutputViewAfterEditRejectsDraw) {
 
   doc->targetLayerId.clear();
   doc->notifyChange({doc.get()}, true);
-  EXPECT_EQ(scene->getOutputViewStatus(), pagx::OutputViewStatus::Invalid);
-  EXPECT_FALSE(scene->getOutputViewError().empty());
-  EXPECT_FALSE(scene->getOutputBounds().has_value());
   auto info = scene->getOutputViewInfo();
   EXPECT_EQ(info.status, pagx::OutputViewStatus::Invalid);
   EXPECT_FALSE(info.error.empty());
   EXPECT_FALSE(info.bounds.has_value());
+  EXPECT_FALSE(scene->getOutputBounds().has_value());
   EXPECT_TRUE(scene->hasContentChanged());
   EXPECT_FALSE(scene->draw(surface));
   EXPECT_FALSE(scene->hasContentChanged());
 
   doc->outputBounds.reset();
   doc->notifyChange({doc.get()}, true);
-  EXPECT_EQ(scene->getOutputViewStatus(), pagx::OutputViewStatus::None);
-  EXPECT_FALSE(scene->getOutputBounds().has_value());
   info = scene->getOutputViewInfo();
   EXPECT_EQ(info.status, pagx::OutputViewStatus::None);
   EXPECT_TRUE(info.error.empty());
   EXPECT_FALSE(info.bounds.has_value());
+  EXPECT_FALSE(scene->getOutputBounds().has_value());
   EXPECT_TRUE(scene->draw(surface));
   EXPECT_FALSE(scene->hasContentChanged());
 
   doc->targetLayerId = "target";
   doc->outputBounds = pagx::Rect::MakeXYWH(20, 20, 20, 20);
   doc->notifyChange({doc.get()}, true);
-  EXPECT_EQ(scene->getOutputViewStatus(), pagx::OutputViewStatus::Valid);
-  ASSERT_TRUE(scene->getOutputBounds().has_value());
   info = scene->getOutputViewInfo();
   EXPECT_EQ(info.status, pagx::OutputViewStatus::Valid);
   EXPECT_TRUE(info.error.empty());
   ASSERT_TRUE(info.bounds.has_value());
   EXPECT_EQ(info.bounds->width, 20.0f);
+  ASSERT_TRUE(scene->getOutputBounds().has_value());
   EXPECT_TRUE(scene->draw(surface));
   EXPECT_FALSE(scene->hasContentChanged());
 }
@@ -1979,7 +2036,7 @@ PAGX_TEST(PAGXRuntimeTest, OutputViewValidationReusesForRenderOnlyLeafEdits) {
 
   solid->color = {0.0f, 1.0f, 0.0f, 1.0f};
   doc->notifyChange({solid}, false);
-  EXPECT_EQ(scene->getOutputViewStatus(), pagx::OutputViewStatus::Valid);
+  EXPECT_EQ(scene->getOutputViewInfo().status, pagx::OutputViewStatus::Valid);
   EXPECT_EQ(scene->outputViewValidationRuns, runs);
   EXPECT_EQ(scene->outputViewValidationReuses, reuses + 1);
   EXPECT_TRUE(scene->hasContentChanged());
@@ -2045,12 +2102,12 @@ PAGX_TEST(PAGXRuntimeTest, OutputViewValidationDetectsRenderLeafIdConflict) {
   solid->id = "target";
   doc->notifyChange({solid}, false);
   EXPECT_EQ(scene->outputViewValidationRuns, runs + 1);
-  EXPECT_EQ(scene->getOutputViewStatus(), pagx::OutputViewStatus::Invalid);
-  EXPECT_FALSE(scene->getOutputViewError().empty());
+  EXPECT_EQ(scene->getOutputViewInfo().status, pagx::OutputViewStatus::Invalid);
+  EXPECT_FALSE(scene->getOutputViewInfo().error.empty());
 
   solid->id.clear();
   doc->notifyChange({solid}, false);
-  EXPECT_EQ(scene->getOutputViewStatus(), pagx::OutputViewStatus::Valid);
+  EXPECT_EQ(scene->getOutputViewInfo().status, pagx::OutputViewStatus::Valid);
   EXPECT_TRUE(scene->draw(surface));
 }
 
@@ -2070,7 +2127,7 @@ PAGX_TEST(PAGXRuntimeTest, OutputViewValidationFallsBackForNewUnreferencedNode) 
   auto* orphan = doc->makeNode<pagx::SolidColor>();
   ASSERT_NE(orphan, nullptr);
   doc->notifyChange({orphan}, false);
-  EXPECT_EQ(scene->getOutputViewStatus(), pagx::OutputViewStatus::Valid);
+  EXPECT_EQ(scene->getOutputViewInfo().status, pagx::OutputViewStatus::Valid);
   EXPECT_EQ(scene->outputViewValidationRuns, runs + 1);
   EXPECT_TRUE(scene->hasContentChanged());
 }
