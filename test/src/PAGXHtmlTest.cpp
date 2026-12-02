@@ -35,6 +35,7 @@
 #include "pagx/nodes/Group.h"
 #include "pagx/nodes/Layer.h"
 #include "pagx/nodes/PathData.h"
+#include "pagx/nodes/Rectangle.h"
 #include "pagx/nodes/SolidColor.h"
 #include "pagx/nodes/Text.h"
 #include "pagx/nodes/TextBox.h"
@@ -317,6 +318,31 @@ CLI_TEST(PAGXHtmlTest, LayerTransformXY) {
   EXPECT_NE(html.find("left: 55px"), std::string::npos);
   EXPECT_NE(html.find("left: 145px"), std::string::npos);
   EXPECT_NE(html.find("top: 50px"), std::string::npos);
+}
+
+CLI_TEST(PAGXHtmlTest, LayerAnchorComposesIntoTransform) {
+  // Layer.anchor is part of the decomposed transform; the export must apply it or the content
+  // sits at the unanchored position (migrated documents rely on it heavily).
+  auto doc = pagx::PAGXDocument::Make(200, 120);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  layer->x = 100;
+  layer->y = 50;
+  layer->anchor = {10, 20};
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->size.width = 40;
+  rect->size.height = 30;
+  layer->contents.push_back(rect);
+  auto* fill = doc->makeNode<pagx::Fill>();
+  auto* solid = doc->makeNode<pagx::SolidColor>();
+  solid->color = {1.0f, 0.0f, 0.0f, 1.0f, pagx::ColorSpace::SRGB};
+  fill->color = solid;
+  layer->contents.push_back(fill);
+  doc->layers.push_back(layer);
+
+  auto html = ConvertToHTML(doc);
+  ASSERT_FALSE(html.empty());
+  EXPECT_NE(html.find("left:100px"), std::string::npos);
+  EXPECT_NE(html.find("translate(-10px,-20px)"), std::string::npos);
 }
 
 CLI_TEST(PAGXHtmlTest, LayerTransformMatrix) {

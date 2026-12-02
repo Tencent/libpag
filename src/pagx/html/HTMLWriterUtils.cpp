@@ -26,6 +26,7 @@
 #include "base/utils/MathUtil.h"
 #include "pagx/TextLayout.h"
 #include "pagx/html/HTMLWriter.h"
+#include "pagx/utils/ExporterUtils.h"
 #if defined(PAG_BUILD_HTML) || defined(PAG_BUILD_PPT)
 #include "pagx/html/HTMLZipWriter.h"
 #endif
@@ -562,7 +563,9 @@ std::string LayerTransformCSS(const Layer* layer) {
   }
   // Layer position (x/y) is emitted as left/top by the caller. The matrix is applied on top of
   // that position, following the tgfx rendering formula: Translate(renderPosition) * matrix.
-  Matrix m = layer->matrix;
+  // Composing the effective matrix keeps matrix > anchor/scale/skew/rotation priority, matching
+  // the renderer; reading layer->matrix alone dropped every decomposed field.
+  Matrix m = BuildLayerEffectiveMatrix(layer);
   if (m.isIdentity()) {
     return {};
   }

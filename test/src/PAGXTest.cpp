@@ -106,6 +106,7 @@
 #include "pagx/types/Arrangement.h"
 #include "pagx/types/LayoutMode.h"
 #include "pagx/types/Padding.h"
+#include "pagx/utils/ExporterUtils.h"
 #include "pagx/utils/StringParser.h"
 #include "renderer/FontEmbedder.h"
 #include "renderer/LayerBuilder.h"
@@ -2715,6 +2716,42 @@ static pagx::TextLayoutResult LayoutTypesetText(pagx::Text* text, pagx::FontConf
   params.typesetting = typesetting;
   return pagx::TextLayout::Layout(pagx::TextLayout::MakeElements({text}), params, &layoutContext,
                                   false);
+}
+
+PAGX_TEST(PAGXTest, BuildLayerMatrixComposesAnchorAndDecomposedTransform) {
+  // The exporters used to read Layer.matrix and silently dropped the decomposed anchor / scale /
+  // rotation; BuildLayerMatrix must compose them like the renderer before folding in the resolved
+  // layout position.
+  auto doc = pagx::PAGXDocument::Make(200, 120);
+
+  auto* anchored = doc->makeNode<pagx::Layer>();
+  anchored->x = 100;
+  anchored->y = 50;
+  anchored->anchor = {10, 20};
+  doc->layers.push_back(anchored);
+
+  auto* transformed = doc->makeNode<pagx::Layer>();
+  transformed->x = 100;
+  transformed->y = 50;
+  transformed->anchor = {10, 20};
+  transformed->scale = {2, 2};
+  transformed->rotation = 90;
+  doc->layers.push_back(transformed);
+  doc->applyLayout();
+
+  auto anchoredMatrix = pagx::BuildLayerMatrix(anchored);
+  EXPECT_FLOAT_EQ(anchoredMatrix.a, 1.0f);
+  EXPECT_FLOAT_EQ(anchoredMatrix.d, 1.0f);
+  EXPECT_FLOAT_EQ(anchoredMatrix.tx, 90.0f);
+  EXPECT_FLOAT_EQ(anchoredMatrix.ty, 30.0f);
+
+  auto transformedMatrix = pagx::BuildLayerMatrix(transformed);
+  EXPECT_NEAR(transformedMatrix.a, 0.0f, 1e-4f);
+  EXPECT_NEAR(transformedMatrix.b, 2.0f, 1e-4f);
+  EXPECT_NEAR(transformedMatrix.c, -2.0f, 1e-4f);
+  EXPECT_NEAR(transformedMatrix.d, 0.0f, 1e-4f);
+  EXPECT_NEAR(transformedMatrix.tx, 140.0f, 1e-4f);
+  EXPECT_NEAR(transformedMatrix.ty, 30.0f, 1e-4f);
 }
 
 PAGX_TEST(PAGXTest, LegacyTypesettingCentersByLineSlots) {

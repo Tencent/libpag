@@ -102,7 +102,10 @@ Matrix BuildLayerMatrix(const Layer* layer) {
     m.ty = v[13];
     return m;
   }
-  Matrix m = layer->matrix;
+  // Same composition the renderer uses: matrix > decomposed fields (anchor, scale, skew,
+  // rotation). Reading layer->matrix alone dropped every decomposed transform, including a bare
+  // anchor, so the 2D exporters placed the content at the unanchored position.
+  Matrix m = BuildLayerEffectiveMatrix(layer);
   // T(px,py) * m only shifts the translation column, so apply it directly to
   // avoid the full 6-multiply Matrix::operator* dance for the common case
   // where the layer's render position carries the translation. The authored
