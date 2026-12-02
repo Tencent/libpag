@@ -54,6 +54,7 @@ namespace pagx {
 class Group;
 class HTMLZipWriter;
 class HTMLWriterContext;
+class LayoutContext;
 class LinearGradient;
 class RadialGradient;
 class ConicGradient;
@@ -177,6 +178,11 @@ void SampleArcLengthLUT(const ArcLengthLUT& lut, float arcLength, Point* outPos,
 
 class HTMLWriterContext {
  public:
+  // Layout context owned by BuildHTML for the whole write pass. Legacy typesetting boxes are
+  // re-typeset through it so the export can emit one positioned block per laid-out line; null
+  // disables that path and falls back to plain CSS text flow.
+  LayoutContext* layoutContext = nullptr;
+
   float docWidth = 0;
   float docHeight = 0;
   std::unordered_set<const Composition*> visitedCompositions = {};
@@ -487,6 +493,11 @@ class HTMLWriter {
   // container with per-span CSS spans. The two TextBox emission paths are split out from
   // writeElements so the main dispatch loop stays focused on its state machine.
   void renderTextBoxWithSpans(HTMLBuilder& out, const TextBox* tb);
+  // Legacy typesetting boxes reproduce the legacy renderer's own layout, so the export emits one
+  // absolutely positioned block per laid-out line instead of letting Chromium re-break the text.
+  // Returns false without emitting when the layout produced no line metadata; the caller then
+  // falls back to CSS text flow.
+  bool renderLegacyTextBoxLines(HTMLBuilder& out, const TextBox* tb);
   // Renders a TextBox whose inline element list is empty but whose sibling Groups already
   // qualified as rich-text spans (collected during writeElements' pre-scan). The Group siblings
   // are emitted inside the TextBox container instead of as stand-alone DOM wrappers.

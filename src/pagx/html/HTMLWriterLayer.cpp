@@ -21,6 +21,7 @@
 #include <string>
 #include <vector>
 #include "base/utils/MathUtil.h"
+#include "pagx/TextLayout.h"
 #include "pagx/html/FontSignature.h"
 #include "pagx/html/HTMLWriter.h"
 #include "pagx/nodes/BackgroundBlurStyle.h"
@@ -45,6 +46,7 @@
 #include "pagx/types/MergePathMode.h"
 #include "pagx/utils/ExporterUtils.h"
 #include "pagx/utils/StringParser.h"
+#include "pagx/utils/TextUtils.h"
 
 namespace pagx {
 
@@ -169,6 +171,126 @@ static float LegacyTextBoxLineHeight(const TextBox* textBox, const Text* firstTe
       textBox->lineHeight > 0.0f ? textBox->lineHeight : roundf(firstText->fontSize * 1.2f);
   float scale = TextBoxSpanFontSize(textBox, firstText) / firstText->fontSize;
   return pitch * scale;
+}
+
+// Collects the Text spans of a TextBox with the Fill / Stroke painter in effect for each one,
+// looking through nested Group children. Shared by the CSS flow path and the legacy per-line path.
+static void CollectTextBoxSpans(const TextBox* textBox, std::vector<TBSpan>* spans) {
+  const Fill* topFill = nullptr;
+  const Stroke* topStroke = nullptr;
+  for (auto* childElem : textBox->elements) {
+    if (childElem->nodeType() == NodeType::Fill) {
+      auto fill = static_cast<const Fill*>(childElem);
+      topFill = fill;
+      for (auto& span : *spans) {
+        if (!span.fill) {
+          span.fill = fill;
+        }
+      }
+    } else if (childElem->nodeType() == NodeType::Stroke) {
+      auto stroke = static_cast<const Stroke*>(childElem);
+      topStroke = stroke;
+      for (auto& span : *spans) {
+        if (!span.stroke) {
+          span.stroke = stroke;
+        }
+      }
+    } else if (childElem->nodeType() == NodeType::Text) {
+      spans->push_back({static_cast<const Text*>(childElem), topFill, topStroke});
+    } else if (childElem->nodeType() == NodeType::Group) {
+      GroupSpanCollector::Collect(static_cast<const Group*>(childElem), topFill, topStroke, *spans);
+    }
+  }
+}
+
+// One Text's byte range on a visual line of a legacy typesetting box.
+struct LegacyLineSegment {
+  Text* text = nullptr;
+  uint32_t byteStart = 0;
+  uint32_t byteEnd = 0;
+};
+
+// One laid-out visual line of a legacy typesetting box. ascent / descent come from the font that
+// shaped the line's leftmost glyph and position the block so its CSS baseline lands on baselineY.
+struct LegacyVisualLine {
+  float baselineY = 0;
+  float startX = 0;
+  float ascent = 0;
+  float descent = 0;
+  bool endsWithForcedBreak = false;
+  std::vector<LegacyLineSegment> segments = {};
+};
+
+static bool LegacyVisualLineLess(const LegacyVisualLine& a, const LegacyVisualLine& b) {
+  return a.baselineY < b.baselineY;
+}
+
+// Ascent / descent of the glyph that starts the line. A CSS block with line-height equal to
+// ascent + descent puts its baseline at the ascent from the top, so the metrics must come from the
+// font that shaped the leftmost glyph.
+static bool CollectLineMetrics(const TextLayoutResult& result, Text* text, float baselineY,
+                               float* ascent, float* descent) {
+  auto* runs = result.getGlyphRuns(text);
+  if (runs == nullptr) {
+    return false;
+  }
+  const tgfx::Font* lineFont = nullptr;
+  float minX = 0;
+  for (auto& run : *runs) {
+    for (auto& pos : run.positions) {
+      if (std::fabs(pos.y - baselineY) > 0.5f) {
+        continue;
+      }
+      if (lineFont == nullptr || pos.x < minX) {
+        lineFont = &run.font;
+        minX = pos.x;
+      }
+    }
+  }
+  if (lineFont == nullptr) {
+    return false;
+  }
+  auto metrics = lineFont->getMetrics();
+  *ascent = std::max(0.0f, -metrics.ascent);
+  *descent = std::max(0.0f, metrics.descent);
+  return *ascent + *descent > 0.0f;
+}
+
+static float ResultFontSize(const TextLayoutResult& result, Text* text) {
+  auto* runs = result.getGlyphRuns(text);
+  if (runs != nullptr && !runs->empty()) {
+    return runs->front().font.getSize();
+  }
+  return text->renderFontSize();
+}
+
+// Number of characters a justified line can stretch between. A single character has no expansion
+// opportunity, so the caller enables justification only when the count exceeds one. Forced breaks
+// and tabs do not take part.
+static int CountJustifyCharacters(const std::string& slice) {
+  int count = 0;
+  for (size_t i = 0; i < slice.size(); i++) {
+    auto c = static_cast<unsigned char>(slice[i]);
+    if ((c & 0xC0) == 0x80 || c == '\n' || c == '\t') {
+      continue;
+    }
+    count++;
+  }
+  return count;
+}
+
+// Line text with the forced break that ended it removed; the div carries the break in its
+// position, not in the text.
+static std::string LineSliceOf(const LegacyLineSegment& segment) {
+  if (segment.byteStart >= segment.byteEnd || segment.byteEnd > segment.text->text.size()) {
+    return {};
+  }
+  std::string slice =
+      segment.text->text.substr(segment.byteStart, segment.byteEnd - segment.byteStart);
+  while (!slice.empty() && (slice.back() == '\n' || slice.back() == '\r')) {
+    slice.pop_back();
+  }
+  return slice;
 }
 
 static bool TextBoxHasAuthoredLayoutBoundary(const TextBox* textBox) {
@@ -964,6 +1086,138 @@ void HTMLWriter::flattenGroup(HTMLBuilder& out, const Group* group, float alpha,
   stateGuard.savedGeos.insert(stateGuard.savedGeos.end(), groupGeos.begin(), groupGeos.end());
 }
 
+// Emits a legacy typesetting box as one absolutely positioned block per laid-out line. The lines,
+// their baselines and their byte ranges come from a fresh layout pass through the document's font
+// config, so the export keeps the legacy greedy breaks and fixed pitch instead of letting
+// Chromium re-break the text. Returns false (without emitting anything) when the layout produced
+// no line metadata, so the caller can fall back to CSS text flow.
+bool HTMLWriter::renderLegacyTextBoxLines(HTMLBuilder& out, const TextBox* tb) {
+  std::vector<Text*> childText = {};
+  TextLayout::CollectTextElements(tb->elements, childText);
+  if (childText.empty()) {
+    return false;
+  }
+  auto params = MakeTextBoxParams(tb);
+  auto result =
+      TextLayout::Layout(TextLayout::MakeElements(childText), params, _ctx->layoutContext);
+
+  std::vector<LegacyVisualLine> lines = {};
+  for (auto* text : childText) {
+    auto* textLines = result.getTextLines(text);
+    if (textLines == nullptr) {
+      continue;
+    }
+    for (auto& info : *textLines) {
+      LegacyVisualLine* line = nullptr;
+      for (auto& candidate : lines) {
+        if (std::fabs(candidate.baselineY - info.baselineY) < 0.01f) {
+          line = &candidate;
+          break;
+        }
+      }
+      if (line == nullptr) {
+        lines.emplace_back();
+        line = &lines.back();
+        line->baselineY = info.baselineY;
+        line->startX = info.startX;
+        if (!CollectLineMetrics(result, text, info.baselineY, &line->ascent, &line->descent)) {
+          line->ascent = 0;
+          line->descent = 0;
+        }
+      }
+      line->segments.push_back({text, info.byteStart, info.byteEnd});
+      line->endsWithForcedBreak = line->endsWithForcedBreak || info.endsWithForcedBreak;
+    }
+  }
+  if (lines.empty()) {
+    return false;
+  }
+  std::sort(lines.begin(), lines.end(), LegacyVisualLineLess);
+
+  std::vector<TBSpan> spans = {};
+  CollectTextBoxSpans(tb, &spans);
+
+  // Each span carries its own font: the layer-level hoist holds the authored size, not the size
+  // this line layout used.
+  auto savedHoist = _ctx->fontHoistSignature;
+  _ctx->fontHoistSignature = {};
+  for (size_t lineIdx = 0; lineIdx < lines.size(); lineIdx++) {
+    auto& line = lines[lineIdx];
+    auto* firstText = line.segments.front().text;
+    float fontSize = ResultFontSize(result, firstText);
+    if (line.ascent + line.descent <= 0.0f) {
+      line.ascent = fontSize * 0.8f;
+      line.descent = fontSize * 0.2f;
+    }
+    bool isLastLine = lineIdx + 1 == lines.size();
+    // The block itself keeps normal white-space so the pretty-printer's indentation between the
+    // tags collapses away; each span preserves its own spaces instead.
+    std::string lineStyle =
+        "position:absolute;left:" + CssFloatToString(tb->padding.left + line.startX) +
+        "px;top:" + CssFloatToString(tb->padding.top + line.baselineY - line.ascent) + "px";
+    auto signature = SignatureOf(firstText);
+    signature.renderFontSize = fontSize;
+    signature.letterSpacing = 0.0f;
+    lineStyle += ";" + FontSignatureToCss(signature);
+    if (firstText->fauxBold) {
+      lineStyle += ";font-weight:bold";
+    }
+    if (firstText->fauxItalic) {
+      lineStyle += ";font-style:italic";
+    }
+    lineStyle += ";line-height:" + CssFloatToString(line.ascent + line.descent) + "px";
+
+    int charCount = 0;
+    bool hasTab = false;
+    for (auto& segment : line.segments) {
+      auto slice = LineSliceOf(segment);
+      charCount += CountJustifyCharacters(slice);
+      hasTab = hasTab || slice.find('\t') != std::string::npos;
+    }
+    auto align = ResolveLineAlign(params.textAlign, params.textAlignLast,
+                                  line.endsWithForcedBreak || isLastLine, isLastLine);
+    if (align == TextAlign::Justify && !std::isnan(params.boxWidth) && charCount > 1) {
+      // Justify to the box width with the browser's own expansion opportunities: the shaped
+      // advances already differ slightly between tgfx and Chromium, so distributing a surplus
+      // measured against tgfx's width would overshoot the box edge.
+      lineStyle += ";width:" + CssFloatToString(params.boxWidth) +
+                   "px;text-align:justify;text-align-last:justify";
+    }
+    if (hasTab) {
+      lineStyle += ";tab-size:" + CssFloatToString(fontSize * 4) + "px";
+    }
+
+    out.openTag("div");
+    out.addAttr("style", lineStyle);
+    out.closeTagStart();
+    for (auto& segment : line.segments) {
+      auto slice = LineSliceOf(segment);
+      if (slice.empty()) {
+        continue;
+      }
+      const TBSpan* span = nullptr;
+      for (auto& candidate : spans) {
+        if (candidate.text == segment.text) {
+          span = &candidate;
+          break;
+        }
+      }
+      float spanFontSize = ResultFontSize(result, segment.text);
+      std::string spanStyle = buildTextBoxSpanStyle(
+          segment.text, span != nullptr ? span->fill : nullptr,
+          span != nullptr ? span->stroke : nullptr, "white-space:pre", spanFontSize);
+      out.openTag("span");
+      if (!spanStyle.empty()) {
+        out.addAttr("style", spanStyle);
+      }
+      out.closeTagWithText(slice);
+    }
+    out.closeTag();
+  }
+  _ctx->fontHoistSignature = savedHoist;
+  return true;
+}
+
 void HTMLWriter::renderTextBoxWithSpans(HTMLBuilder& out, const TextBox* tb) {
   // TextBox with child elements: render as a positioned container with text styling.
   auto tbBounds = tb->layoutBounds();
@@ -1071,32 +1325,7 @@ void HTMLWriter::renderTextBoxWithSpans(HTMLBuilder& out, const TextBox* tb) {
   // closely than a raw `overflow:hidden` pixel clip (which otherwise renders a
   // partial line whose glyphs tgfx would have dropped entirely).
   std::vector<TBSpan> tbSpans;
-  const Fill* topFill = nullptr;
-  const Stroke* topStroke = nullptr;
-  for (auto* childElem : tb->elements) {
-    if (childElem->nodeType() == NodeType::Fill) {
-      auto fill = static_cast<const Fill*>(childElem);
-      topFill = fill;
-      for (auto& s : tbSpans) {
-        if (!s.fill) {
-          s.fill = fill;
-        }
-      }
-    } else if (childElem->nodeType() == NodeType::Stroke) {
-      auto stroke = static_cast<const Stroke*>(childElem);
-      topStroke = stroke;
-      for (auto& s : tbSpans) {
-        if (!s.stroke) {
-          s.stroke = stroke;
-        }
-      }
-    } else if (childElem->nodeType() == NodeType::Text) {
-      tbSpans.push_back({static_cast<const Text*>(childElem), topFill, topStroke});
-    } else if (childElem->nodeType() == NodeType::Group) {
-      GroupSpanCollector::Collect(static_cast<const Group*>(childElem), topFill, topStroke,
-                                  tbSpans);
-    }
-  }
+  CollectTextBoxSpans(tb, &tbSpans);
   if (!tbSpans.empty()) {
     // Legacy typesetting places the baselines on a fixed pitch, so the legacy box emits it
     // explicitly (scaled by the shrink factor). Standard boxes honour the authored
@@ -1141,6 +1370,11 @@ void HTMLWriter::renderTextBoxWithSpans(HTMLBuilder& out, const TextBox* tb) {
     out.openTag("div");
     out.addAttr("style", style);
     out.closeTagStart();
+    if (tb->typesetting == Typesetting::Legacy && tb->writingMode == WritingMode::Horizontal &&
+        layoutW && layoutH && _ctx->layoutContext != nullptr && renderLegacyTextBoxLines(out, tb)) {
+      out.closeTag();
+      return;
+    }
     bool needsInnerWrap = tb->paragraphAlign != ParagraphAlign::Near;
     if (needsInnerWrap) {
       out.openTag("div");

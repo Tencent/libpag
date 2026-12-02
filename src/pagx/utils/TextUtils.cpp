@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <limits>
 #include "base/utils/MathUtil.h"
+#include "pagx/TextLayout.h"
 #include "pagx/nodes/Font.h"
 #include "pagx/nodes/GlyphRun.h"
 #include "pagx/nodes/Image.h"
@@ -559,6 +560,19 @@ TextLayoutParams MakeTextBoxParams(const TextBox* box) {
   params.wordWrap = box->wordWrap;
   params.overflow = box->overflow;
   params.typesetting = box->typesetting;
+  // The box layout reads baseline anchoring from its first Text child (MakeTextBoxLayoutParams).
+  // Mirror it here, or a re-typeset of the box (SVG and HTML exports) drops firstBaseLine and
+  // places every line on the default baseline.
+  std::vector<Text*> childText = {};
+  TextLayout::CollectTextElements(box->elements, childText);
+  if (!childText.empty() && childText.front() != nullptr) {
+    auto* text = childText.front();
+    params.baseline = text->baseline;
+    params.firstBaseLine = text->firstBaseLine;
+    params.baselineShift = text->baselineShift;
+    params.backgroundColor = text->backgroundColor;
+    params.backgroundAlpha = text->backgroundAlpha;
+  }
   return params;
 }
 

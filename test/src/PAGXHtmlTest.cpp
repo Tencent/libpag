@@ -3044,6 +3044,11 @@ CLI_TEST(PAGXHtmlTest, LegacyTypesettingUsesShrunkFontSize) {
     EXPECT_GT(lineHeight, 0.0f);
     EXPECT_LT(lineHeight, 24.0f);
   }
+  // The legacy greedy breaking is emitted as one positioned block per line (6 / 6 / 4 W's); a
+  // CSS re-flow would keep one span and let Chromium split it (5 / 5 / 5 / 1).
+  EXPECT_EQ(CountOccurrences(legacyHtml, ">WWWWWW</span>"), 2u);
+  EXPECT_EQ(CountOccurrences(legacyHtml, ">WWWW</span>"), 1u);
+  EXPECT_EQ(legacyHtml.find(">WWWWWWWWWWWWWWWW<"), std::string::npos);
 
   // The standard mode keeps the authored font size: the fix only applies to legacy boxes.
   auto standardHtml = ConvertToHTML(MakeLegacyTextBoxDoc(pagx::Typesetting::Standard));

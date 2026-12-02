@@ -23,6 +23,7 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include "pagx/LayoutContext.h"
 #include "pagx/html/HTMLBuilder.h"
 #include "pagx/html/HTMLStyleExtractor.h"
 #include "pagx/html/HTMLWriter.h"
@@ -204,6 +205,11 @@ std::string BuildHTML(PAGXDocument& doc, HTMLOutputMode mode, const HTMLExporter
   if (!doc.isLayoutApplied()) {
     doc.applyLayout();
   }
+  // Legacy typesetting boxes are re-typeset through this context so the writer can emit one
+  // positioned block per laid-out line. It shares the document's font config, so the re-run
+  // resolves the same typefaces as the layout pass that produced the stored runs.
+  LayoutContext layoutContext(&doc.fontConfig());
+  ctx.layoutContext = &layoutContext;
 
   // Pre-pass: for every compatible PlusDarker Layer, render a cropped backdrop PNG with the layer
   // temporarily hidden. The resulting base64 data URLs are consumed by writeLayer below to emit an
