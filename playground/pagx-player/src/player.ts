@@ -186,7 +186,7 @@ export class PAGXPlayer extends EventTarget {
     private selectedIndex = -1;
     // Runtime spans are refreshed only by load(). Draft spans are a line-number projection used
     // while unsaved source edits insert or remove lines, then reset from runtime spans on Apply/Discard.
-    private sourceMap: NodeSourceEntry[] = [];
+    private sourceMap: readonly NodeSourceEntry[] = [];
     private draftSourceMap: NodeSourceEntry[] = [];
     // Lazy index over draftSourceMap, keyed by native node index. It holds references to the same
     // mutable entries, so line changes need no rebuild; only replacing the array requires one.
