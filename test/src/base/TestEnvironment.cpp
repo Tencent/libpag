@@ -17,16 +17,20 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "TestEnvironment.h"
+#ifdef PAG_HAS_EXTERNAL_FFAVC
 #include "ffavc.h"
+#endif
 #include "utils/Baseline.h"
 #include "utils/ProjectPath.h"
 
 namespace pag {
+#ifdef PAG_HAS_EXTERNAL_FFAVC
 static void RegisterSoftwareDecoder() {
   auto factory = ffavc::DecoderFactory::GetHandle();
   PAGVideoDecoder::RegisterSoftwareDecoderFactory(
       reinterpret_cast<pag::SoftwareDecoderFactory*>(factory));
 }
+#endif
 
 void TestEnvironment::SetUp() {
   std::vector<std::string> fontPaths = {
@@ -34,7 +38,9 @@ void TestEnvironment::SetUp() {
       ProjectPath::Absolute("resources/font/NotoColorEmoji.ttf")};
   std::vector<int> ttcIndices = {0, 0};
   PAGFont::SetFallbackFontPaths(fontPaths, ttcIndices);
+#ifdef PAG_HAS_EXTERNAL_FFAVC
   RegisterSoftwareDecoder();
+#endif
   Baseline::SetUp();
 }
 

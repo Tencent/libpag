@@ -27,7 +27,7 @@
 #include "pagx/TextLayout.h"
 #include "pagx/html/HTMLWriter.h"
 #if defined(PAG_BUILD_HTML) || defined(PAG_BUILD_PPT)
-#include "pagx/html/HTMLZipWriter.h"
+#include "pagx/utils/MemZipWriter.h"
 #endif
 #include "pagx/nodes/Group.h"
 #include "pagx/nodes/Image.h"
@@ -41,7 +41,9 @@
 #include "pagx/utils/Base64.h"
 #include "pagx/utils/ExporterUtils.h"
 #include "pagx/utils/ImageMime.h"
+#include "pagx/utils/ResourcePath.h"
 #include "pagx/utils/StringParser.h"
+#include "pagx/utils/StringUtils.h"
 #include "renderer/LineBreaker.h"
 #include "tgfx/core/Data.h"
 #include "tgfx/core/ImageCodec.h"
@@ -177,33 +179,10 @@ std::string EscapeCSSUrl(const std::string& url) {
 
 // Returns true when url has no scheme (relative path), or has a scheme on the safe allow-list
 // (http, https, data). Everything else (file://, javascript:, vbscript:, etc.) is rejected.
-// Scheme detection follows RFC 3986: a leading run of [a-zA-Z][a-zA-Z0-9+.-]* followed by ':'.
 static bool IsSafeImageUrl(const std::string& url) {
-  size_t colon = url.find(':');
-  if (colon == std::string::npos || colon == 0) {
+  auto scheme = ToLowerAscii(GetUriScheme(url));
+  if (scheme.empty()) {
     return true;
-  }
-  char first = url[0];
-  bool isAlpha = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z');
-  if (!isAlpha) {
-    return true;
-  }
-  for (size_t i = 1; i < colon; i++) {
-    char c = url[i];
-    bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-              c == '+' || c == '.' || c == '-';
-    if (!ok) {
-      return true;
-    }
-  }
-  std::string scheme;
-  scheme.reserve(colon);
-  for (size_t i = 0; i < colon; i++) {
-    char c = url[i];
-    if (c >= 'A' && c <= 'Z') {
-      c = static_cast<char>(c - 'A' + 'a');
-    }
-    scheme += c;
   }
   return scheme == "http" || scheme == "https" || scheme == "data";
 }
@@ -303,18 +282,6 @@ std::shared_ptr<tgfx::Data> GetImageBytes(const Image* image) {
   return nullptr;
 }
 
-// File extension for a MIME sniffed from the payload, so the asset written next to the HTML is
-// labelled with its actual bytes (an SVG stored as `.png` never renders in a browser `<img>`).
-const char* MimeToExt(const std::string& mime) {
-  if (mime == "image/jpeg") return "jpeg";
-  if (mime == "image/webp") return "webp";
-  if (mime == "image/gif") return "gif";
-  if (mime == "image/avif") return "avif";
-  if (mime == "image/heic") return "heic";
-  if (mime == "image/svg+xml") return "svg";
-  return "png";  // image/png and any unknown input
-}
-
 }  // namespace
 
 std::string GetImageSrc(const Image* image, HTMLWriterContext* ctx) {
@@ -327,7 +294,7 @@ std::string GetImageSrc(const Image* image, HTMLWriterContext* ctx) {
     if (bytes && bytes->size() > 0) {
       auto mime = DetectImageMime(bytes->bytes(), bytes->size());
       if (mime != nullptr) {
-        std::string filename = ctx->nextId("img") + "." + MimeToExt(mime);
+        std::string filename = ctx->nextId("img") + "." + ImageMimeToExtension(mime);
         std::string error;
         if (ctx->writeResource(filename, bytes->bytes(), bytes->size(), &error)) {
           ctx->externalImageAssets[image] = filename;
@@ -348,9 +315,7 @@ std::string GetImageSrc(const Image* image, HTMLWriterContext* ctx) {
   if (!IsSafeImageUrl(image->filePath)) {
     return {};
   }
-  size_t colon = image->filePath.find(':');
-  bool hasScheme = (colon != std::string::npos && colon > 0);
-  if (!hasScheme) {
+  if (IsLocalFilePath(image->filePath)) {
     auto codec = tgfx::ImageCodec::MakeFrom(image->filePath);
     if (codec) {
       // Preferred path: copy the file alongside the HTML output (under staticImgDir) and
@@ -376,6 +341,7 @@ std::string GetImageSrc(const Image* image, HTMLWriterContext* ctx) {
         }
       }
     }
+    return IsRelativeFilePath(image->filePath) ? EscapeCSSUrl(image->filePath) : std::string{};
   }
   return EscapeCSSUrl(image->filePath);
 }
@@ -571,16 +537,16 @@ const char* BlendModeToMixBlendMode(BlendMode mode) {
 }
 
 std::string LayerTransformCSS(const Layer* layer) {
-  // A non-finite matrix3D is ignored by the renderer, so it must not reach the CSS either;
-  // BuildLayerLocalMatrix3D below applies the same rule.
+  // Every branch applies the anchor pivot, so the exported CSS matches the renderer.
+  // A non-finite matrix3D is ignored by the renderer, so it must not reach the CSS either.
   if (!layer->matrix3D.isIdentity() && IsFiniteMatrix3D(layer->matrix3D)) {
-    return Matrix3DToCSS(layer->matrix3D);
+    return Matrix3DToCSS(ApplyAnchorToMatrix(layer->matrix3D, layer->anchor, layer->anchorZ));
   }
   bool hasMatrix = !layer->matrix.isIdentity() && IsFiniteMatrix(layer->matrix);
   // Transform components compose with the complete authored x / y / z (the perspective applies
   // outside the translation), so the caller emits only the generated layout slot as left / top.
   if (!hasMatrix && HasLayerTransformComponents(layer)) {
-    return Matrix3DToCSS(BuildLayerLocalMatrix3D(layer));
+    return Matrix3DToCSS(BuildLayerTransform3DWithAnchor(layer));
   }
   // Generated layout is emitted as the outer left/top slot. Keep authored x/y in the local
   // transform only on axes where layout supplied a separate position.
@@ -594,8 +560,15 @@ std::string LayerTransformCSS(const Layer* layer) {
     }
   }
   if (layer->z != 0) {
-    return Matrix3DToCSS(LiftMatrixToMatrix3D(m, layer->z));
+    const auto lifted = LiftMatrixToMatrix3D(m, layer->z);
+    return Matrix3DToCSS(ApplyAnchorToMatrix(lifted, layer->anchor, layer->anchorZ));
   }
+  // Lift to 3D so the pivot goes through the same code path as every other branch; a 2D layer has
+  // an identity projection row, so only the translation column changes and it can be folded back.
+  const auto anchored =
+      ApplyAnchorToMatrix(LiftMatrixToMatrix3D(m, 0.0f), layer->anchor, layer->anchorZ);
+  m.tx = anchored.values[12];
+  m.ty = anchored.values[13];
   if (m.isIdentity()) {
     return {};
   }

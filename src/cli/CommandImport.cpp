@@ -43,6 +43,7 @@
 #include "pagx/PAGXExporter.h"
 #include "pagx/PAGXOptimizer.h"
 #include "pagx/SVGImporter.h"
+#include "pagx/utils/ImportFormat.h"
 
 namespace pagx::cli {
 
@@ -61,41 +62,6 @@ void ParseFormatOptions(int argc, char* argv[], ImportFormatOptions* options) {
       options->svgPreserveUnknown = true;
     }
   }
-}
-
-//--------------------------------------------------------------------------------------------------
-// Format inference
-//--------------------------------------------------------------------------------------------------
-
-static std::string InferFormatFromContent(const std::string& content) {
-  auto pos = content.find('<');
-  while (pos != std::string::npos) {
-    if (pos + 1 < content.size() && content[pos + 1] != '/' && content[pos + 1] != '!' &&
-        content[pos + 1] != '?') {
-      auto tagEnd = content.find_first_of(" \t\n/>", pos + 1);
-      if (tagEnd != std::string::npos) {
-        auto tagName = content.substr(pos + 1, tagEnd - pos - 1);
-        for (auto& ch : tagName) {
-          ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-        }
-        if (tagName == "html" || tagName == "body") {
-          return "html";
-        }
-        return tagName;
-      }
-    }
-    pos = content.find('<', pos + 1);
-  }
-  return {};
-}
-
-static std::string NormalizeFormat(const std::string& format, const std::string& fallback) {
-  std::string f = format.empty() ? fallback : format;
-  for (auto& ch : f) {
-    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-  }
-  if (f == "htm" || f == "xhtml") f = "html";
-  return f;
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -122,6 +88,27 @@ static bool IsHttpUrl(const std::string& path) {
     return false;
   }
   return StartsWithLower(path, "http://", 7) || StartsWithLower(path, "https://", 8);
+}
+
+static std::string ResolveFileImportFormat(const std::string& filePath, const std::string& format,
+                                           std::string* error) {
+  if (IsHttpUrl(filePath)) {
+    return format.empty() ? "html" : ResolveImportFormat(format, {}, {});
+  }
+  auto inferred = ResolveImportFormat(format, filePath, {});
+  if (!inferred.empty()) return inferred;
+  std::ifstream input(filePath, std::ios::binary);
+  if (!input) {
+    *error = "Failed to read import source: " + filePath;
+    return {};
+  }
+  std::ostringstream content;
+  content << input.rdbuf();
+  if (input.bad()) {
+    *error = "Failed to read import source: " + filePath;
+    return {};
+  }
+  return ResolveImportFormat({}, filePath, content.str());
 }
 
 #ifndef _WIN32
@@ -323,8 +310,8 @@ ImportResult ImportFile(const std::string& filePath, const std::string& format,
   // format to html for URLs (the extension heuristic would otherwise pick up nonsense like
   // "com" from the hostname).
   bool isUrl = IsHttpUrl(filePath);
-  std::string effectiveFormat =
-      isUrl ? NormalizeFormat(format, "html") : NormalizeFormat(format, GetFileExtension(filePath));
+  std::string effectiveFormat = ResolveFileImportFormat(filePath, format, &result.error);
+  if (!result.error.empty()) return result;
   bool snapshotEnabled = htmlSource == HTMLSource::Page;
   if (isUrl && (!snapshotEnabled || effectiveFormat != "html")) {
     result.error = "URL inputs require HTML browser snapshotting";
@@ -366,7 +353,7 @@ ImportResult ImportString(const std::string& content, const std::string& format,
                           const ImportFormatOptions& formatOptions, float targetWidth,
                           float targetHeight) {
   ImportResult result = {};
-  std::string effectiveFormat = NormalizeFormat(format, InferFormatFromContent(content));
+  std::string effectiveFormat = ResolveImportFormat(format, {}, content);
   if (effectiveFormat == "svg") {
     result.document =
         SVGImporter::ParseString(content, ToSVGOptions(formatOptions, targetWidth, targetHeight));
@@ -675,7 +662,7 @@ static int ParseOptions(int argc, char* argv[], ImportOptions* options) {
   }
   if (o.inputFile.empty() && h.batchDir.empty()) return ImportArgumentError("missing input");
   const bool zipInput = !IsHttpUrl(o.inputFile) &&
-                        NormalizeFormat("", GetFileExtension(o.inputFile)) == "zip";
+                        ResolveImportFormat({}, o.inputFile, {}) == "zip";
   if (!zipInput && (!h.archiveRoot.empty() || !h.allowOrigins.empty()))
     return ImportArgumentError("--html-root and --html-allow-origin require ZIP input");
   if (zipInput && (h.noSnapshot || !h.scenario.empty() || !h.batchDir.empty()))
@@ -695,9 +682,10 @@ static int ParseOptions(int argc, char* argv[], ImportOptions* options) {
     return ImportArgumentError("--html-batch requires --output-dir");
   if (h.batchDir.empty() && !zipInput && (o.dryRun || o.skipExisting))
     return ImportArgumentError("--dry-run and --skip-existing require --html-batch or ZIP input");
-  o.format = NormalizeFormat(o.format, zipInput || !h.batchDir.empty() || IsHttpUrl(o.inputFile)
-                                           ? "html"
-                                           : GetFileExtension(o.inputFile));
+  if (o.format.empty() && (zipInput || !h.batchDir.empty())) o.format = "html";
+  std::string formatError;
+  o.format = ResolveFileImportFormat(o.inputFile, o.format, &formatError);
+  if (!formatError.empty()) return ImportArgumentError(formatError);
   if (!o.formatOptions.fontReplacements.empty() && o.format != "html")
     return ImportArgumentError("--font-replacement requires HTML input");
   if (o.format != "html" && o.format != "svg")

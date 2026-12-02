@@ -1,0 +1,14 @@
+<svg width="50" height="50" viewBox="0 0 50 50" xmlns="http://www.w3.org/2000/svg">
+  <g filter="url(#f)"><rect width="50" height="50" fill="#D9D9D9"/></g>
+  <defs>
+    <filter id="f">
+      <feTurbulence type="turbulence" baseFrequency="0.5" numOctaves="1" seed="3"/>
+      <feComponentTransfer>
+        <feFuncA type="discrete" tableValues="0 1 0 1"/>
+      </feComponentTransfer>
+      <feFlood flood-color="#FF0000" flood-opacity="0.5"/>
+      <feComposite operator="in" in2="SourceAlpha"/>
+      <feMerge><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+</svg>

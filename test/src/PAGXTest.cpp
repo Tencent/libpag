@@ -107,12 +107,16 @@
 #include "pagx/types/Arrangement.h"
 #include "pagx/types/LayoutMode.h"
 #include "pagx/types/Padding.h"
+#include "pagx/utils/ImportFormat.h"
+#include "pagx/utils/ImportResources.h"
 #include "pagx/utils/StringParser.h"
 #include "renderer/FontEmbedder.h"
+#include "renderer/ImageEmbedder.h"
 #include "renderer/LayerBuilder.h"
 #include "tgfx/core/Data.h"
 #include "tgfx/core/Font.h"
 #include "tgfx/core/Image.h"
+#include "tgfx/core/ImageInfo.h"
 #include "tgfx/core/Stream.h"
 #include "tgfx/core/Surface.h"
 #include "tgfx/core/TextBlob.h"
@@ -126,7 +130,9 @@
 #include "tgfx/layers/filters/NoiseFilter.h"
 #include "tgfx/layers/layerstyles/DropShadowStyle.h"
 #include "tgfx/layers/layerstyles/GlassStyle.h"
+#include "tgfx/layers/layerstyles/InnerShadowStyle.h"
 #include "tgfx/layers/layerstyles/NoiseStyle.h"
+#include "tgfx/layers/vectors/Ellipse.h"
 #include "tgfx/layers/vectors/FillStyle.h"
 #include "tgfx/layers/vectors/Gradient.h"
 #include "tgfx/layers/vectors/ImagePattern.h"
@@ -139,13 +145,22 @@
 #include "utils/TestUtils.h"
 
 namespace pag {
+#ifdef PAG_TEST_ACCESS_PRIVATE
 using namespace tgfx;
 
 static std::shared_ptr<pagx::PAGXDocument> LoadAndResolve(const std::string& filePath) {
   auto doc = pagx::PAGXImporter::FromFile(filePath);
-  if (doc && doc->hasUnresolvedImports()) {
-    CallRun(pagx::cli::RunResolve, {"resolve", filePath});
-    doc = pagx::PAGXImporter::FromFile(filePath);
+  if (doc != nullptr && doc->hasUnresolvedImports()) {
+    doc->applyLayout();
+    if (doc->hasUnresolvedImports()) {
+      pagx::cli::ImportFormatOptions options = {};
+      auto baseDir = std::filesystem::path(filePath).parent_path().string();
+      auto stats = pagx::cli::ResolveDocument(doc.get(), baseDir, options);
+      if (stats.errorCount != 0) {
+        return nullptr;
+      }
+      doc->applyLayout();
+    }
   }
   return doc;
 }
@@ -167,15 +182,6 @@ static pagx::Layer* MakeTextLayer(pagx::PAGXDocument* doc, const std::string& co
   return layer;
 }
 
-static const std::vector<std::string>& GetFallbackFontPaths() {
-  static const std::vector<std::string> paths = {
-      ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf"),
-      ProjectPath::Absolute("resources/font/NotoColorEmoji.ttf"),
-      ProjectPath::Absolute("resources/font/NotoSansHebrew-Regular.ttf"),
-  };
-  return paths;
-}
-
 static std::string SavePAGXFile(const std::string& xml, const std::string& key) {
   auto outPath = ProjectPath::Absolute("test/out/" + key);
   auto dirPath = std::filesystem::path(outPath).parent_path();
@@ -189,8 +195,7 @@ static std::string SavePAGXFile(const std::string& xml, const std::string& key) 
   return outPath;
 }
 
-static void VerifyLayerConsistency(const std::shared_ptr<pagx::PAGScene>& scene,
-                                   pagx::RuntimeBinding* binding,
+static void VerifyLayerConsistency(pagx::RuntimeBinding* binding,
                                    const std::shared_ptr<pagx::PAGLayer>& layer) {
   if (layer == nullptr) {
     return;
@@ -201,17 +206,8 @@ static void VerifyLayerConsistency(const std::shared_ptr<pagx::PAGScene>& scene,
     EXPECT_EQ(bound.get(), layer->runtimeLayer.get())
         << "binding mismatch: promotion sync may not have run for this layer";
   }
-  if (layer->runtimeLayer != nullptr) {
-    auto it = scene->layerRegistry.find(layer->runtimeLayer.get());
-    EXPECT_NE(it, scene->layerRegistry.end())
-        << "layerRegistry missing entry: hit-test will miss this layer";
-    if (it != scene->layerRegistry.end()) {
-      EXPECT_EQ(it->second, layer.get())
-          << "layerRegistry maps to wrong PAGLayer: hit-test returns incorrect layer";
-    }
-  }
   for (auto& child : layer->getChildren()) {
-    VerifyLayerConsistency(scene, binding, child);
+    VerifyLayerConsistency(binding, child);
   }
 }
 
@@ -223,7 +219,7 @@ static void AssertSceneConsistent(const std::shared_ptr<pagx::PAGScene>& scene) 
   if (binding == nullptr) {
     return;
   }
-  VerifyLayerConsistency(scene, binding, scene->rootComposition());
+  VerifyLayerConsistency(binding, scene->rootComposition());
 }
 
 /**
@@ -1455,6 +1451,834 @@ PAGX_TEST(PAGXTest, CustomDataSVGRootElement) {
   EXPECT_EQ(doc2->layers[0]->customData, doc->layers[0]->customData);
 }
 
+/**
+ * Test case: adoptNodes() fully integrates adopted ids into the document's id index — findNode()
+ * resolves them like any authored node — and an id that collides with the host's is renamed on the
+ * way in (adoptNodes() performs the rename itself), so the host's "@id" references keep resolving
+ * to the host node instead of being hijacked by the adopted one.
+ */
+PAGX_TEST(PAGXTest, AdoptNodesRegistersIdsAndRenamesCollisions) {
+  auto host = pagx::PAGXDocument::Make(100, 100);
+  host->layers.push_back(host->makeNode<pagx::Layer>("hostLayer"));
+
+  auto foreign = pagx::PAGXDocument::Make(50, 50);
+  auto foreignLayer = foreign->makeNode<pagx::Layer>("inner");
+  foreign->layers.push_back(foreignLayer);
+
+  host->adoptNodes(*foreign);
+  EXPECT_NE(host->findNode<pagx::Layer>("inner"), nullptr);
+  EXPECT_TRUE(host->ownsNode(foreignLayer));
+
+  auto second = pagx::PAGXDocument::Make(50, 50);
+  auto* foreignDuplicate = second->makeNode<pagx::Layer>("hostLayer");
+  second->layers.push_back(foreignDuplicate);
+  host->adoptNodes(*second);
+  // The colliding id was renamed while being adopted, so the document never carries two nodes
+  // under the same id (which would be illegal on export) and no duplicate error is reported: the
+  // host's "@id" references still resolve to the host node and the adopted one gets a fresh id.
+  EXPECT_EQ(foreignDuplicate->id, "hostLayer_2");
+  EXPECT_EQ(host->findNode<pagx::Layer>("hostLayer"), host->layers[0]);
+  EXPECT_NE(host->findNode<pagx::Layer>("hostLayer_2"), nullptr);
+}
+
+/**
+ * Test case: renameCollidingIds() renames the ids of the given document that collide with the
+ * host's used ids or repeat within the given document itself, so a subsequent adoptNodes()
+ * registers them without duplicate errors. This is the path importers take for auto-generated
+ * ids (image1, path1, ...), which collide as a matter of course across separately imported SVGs.
+ */
+PAGX_TEST(PAGXTest, RenameCollidingIdsAvoidsHostAndSelfCollisions) {
+  auto host = pagx::PAGXDocument::Make(100, 100);
+  host->layers.push_back(host->makeNode<pagx::Layer>("image1"));
+
+  auto foreign = pagx::PAGXDocument::Make(50, 50);
+  auto* first = foreign->makeNode<pagx::Layer>("image1");
+  auto* repeated = foreign->makeNode<pagx::Layer>("image1");
+  auto* unique = foreign->makeNode<pagx::Layer>("unique");
+  foreign->layers.push_back(first);
+  foreign->layers.push_back(repeated);
+  foreign->layers.push_back(unique);
+
+  host->renameCollidingIds(foreign.get());
+  EXPECT_EQ(first->id, "image1_2");
+  EXPECT_EQ(repeated->id, "image1_3");
+  EXPECT_EQ(unique->id, "unique");
+
+  host->adoptNodes(*foreign);
+  EXPECT_TRUE(host->errors.empty());
+  EXPECT_NE(host->findNode<pagx::Layer>("image1_2"), nullptr);
+  EXPECT_NE(host->findNode<pagx::Layer>("image1_3"), nullptr);
+  EXPECT_NE(host->findNode<pagx::Layer>("unique"), nullptr);
+}
+
+// Shared document for the inline-import mounting tests: a 20x20 inline SVG under a 40x40 layer,
+// so the mount must also apply the explicit-size scale the flattened resolve path would apply.
+static const char* InlineImportSvgDocument() {
+  return R"(<pagx version="1.0" width="100" height="100">
+  <Layer id="host" x="10" y="10" width="40" height="40" importFormat="svg">
+    <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">
+      <rect x="0" y="0" width="10" height="10" fill="#FF0000"/>
+    </svg>
+  </Layer>
+</pagx>)";
+}
+
+/**
+ * Test case: the first layout mounts a layer's inline import content as a sub-document — the SVG
+ * parses into its own document with its own id space, a wrapper Composition registers in the host,
+ * and the layer renders through the composition reference without a prior resolve. Content scales
+ * to an explicitly-sized layer (mirroring the flatten semantics), the host node list gains only the
+ * wrapper, and hasUnresolvedImports() stops reporting the mounted directive. A later applyLayout
+ * is idempotent (no duplicate mount).
+ */
+PAGX_TEST(PAGXTest, InlineImportMountsAsSubDocument) {
+  auto doc = pagx::PAGXImporter::FromXML(InlineImportSvgDocument());
+  ASSERT_NE(doc, nullptr);
+  EXPECT_TRUE(doc->errors.empty());
+  EXPECT_TRUE(doc->hasUnresolvedImports());
+
+  auto* host = doc->findNode<pagx::Layer>("host");
+  ASSERT_NE(host, nullptr);
+  EXPECT_EQ(host->composition, nullptr);
+  EXPECT_EQ(host->externalDoc, nullptr);
+  auto unmountedNodeCount = doc->nodes.size();
+  auto unmountedXML = pagx::PAGXExporter::ToXML(*doc);
+  EXPECT_NE(unmountedXML.find("<svg"), std::string::npos);
+  EXPECT_EQ(doc->nodes.size(), unmountedNodeCount);
+  EXPECT_EQ(host->externalDoc, nullptr);
+  doc->applyLayout();
+  EXPECT_FALSE(doc->hasUnresolvedImports());
+  EXPECT_EQ(doc->nodes.size(), unmountedNodeCount + 1);
+  ASSERT_NE(host->composition, nullptr);
+  EXPECT_TRUE(doc->isMountedComposition(host->composition));
+  ASSERT_NE(host->externalDoc, nullptr);
+  // The mount delegates scaling to the SVG importer's target-size path (the same semantics
+  // 'pagx resolve' applies), so the sub-document's size equals the layer's authored size and the
+  // wrapper keeps the wrapper-size == sub-document-size invariant of external compositions.
+  EXPECT_FLOAT_EQ(host->externalDoc->width, 40.0f);
+  EXPECT_FLOAT_EQ(host->externalDoc->height, 40.0f);
+  EXPECT_FLOAT_EQ(host->composition->width, host->externalDoc->width);
+  EXPECT_FLOAT_EQ(host->composition->height, host->externalDoc->height);
+  EXPECT_EQ(host->externalDoc->layers.size(), 1u);
+
+  // A later layout pass must not mount again (the mount is idempotent).
+  const auto nodeCountWhileMounted = doc->nodes.size();
+  doc->applyLayout();
+  EXPECT_EQ(doc->nodes.size(), nodeCountWhileMounted);
+  EXPECT_FALSE(doc->hasUnresolvedImports());
+
+  // Detaching removes exactly one host node (the wrapper); the SVG's content is never visible to
+  // the host's id index, so the sub-document keeps its own node list entirely.
+  EXPECT_TRUE(doc->detachInlineImport(host));
+  EXPECT_EQ(doc->nodes.size(), nodeCountWhileMounted - 1u);
+}
+
+/**
+ * Test case: mounting scales content uniformly to fit — never stretched — when the layer's aspect
+ * ratio differs from the SVG's. A 20x20 SVG in a 40x20 layer scales by min(2, 1) = 1 and centers
+ * horizontally; a non-uniform stretch would bake scale (2, 1) into the content matrix instead.
+ * This is the same aspect-fit semantics 'pagx resolve' applies, so the mounted reference and the
+ * flattened form render identically.
+ */
+PAGX_TEST(PAGXTest, InlineImportMountScalesUniformlyNotStretched) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx version="1.0" width="100" height="100">
+  <Layer id="host" x="10" y="10" width="40" height="20" importFormat="svg">
+    <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">
+      <rect x="0" y="0" width="10" height="10" fill="#FF0000"/>
+    </svg>
+  </Layer>
+</pagx>)");
+  ASSERT_NE(doc, nullptr);
+  EXPECT_TRUE(doc->errors.empty());
+
+  doc->applyLayout();
+  auto* host = doc->findNode<pagx::Layer>("host");
+  ASSERT_NE(host, nullptr);
+  ASSERT_NE(host->externalDoc, nullptr);
+  EXPECT_FLOAT_EQ(host->externalDoc->width, 40.0f);
+  EXPECT_FLOAT_EQ(host->externalDoc->height, 20.0f);
+  ASSERT_EQ(host->externalDoc->layers.size(), 1u);
+  // Uniform fit: scale 1 on both axes (a stretch would give a == 2), centered horizontally.
+  const auto& m = host->externalDoc->layers[0]->matrix;
+  EXPECT_FLOAT_EQ(m.a, 1.0f);
+  EXPECT_FLOAT_EQ(m.d, 1.0f);
+  EXPECT_FLOAT_EQ(m.tx, 10.0f);
+}
+
+/**
+ * Test case: an inline <svg> without an explicit importFormat is classified by sniffing the
+ * content's first tag — the same normalization 'pagx resolve' applies — so hand-written documents
+ * that omit the attribute still mount.
+ */
+PAGX_TEST(PAGXTest, InlineImportWithoutFormatSniffsSvg) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx version="1.0" width="100" height="100">
+  <Layer id="host" x="10" y="10" width="20" height="20">
+    <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">
+      <rect x="0" y="0" width="10" height="10" fill="#FF0000"/>
+    </svg>
+  </Layer>
+</pagx>)");
+  ASSERT_NE(doc, nullptr);
+  EXPECT_TRUE(doc->errors.empty());
+  EXPECT_TRUE(doc->hasUnresolvedImports());
+  doc->applyLayout();
+  EXPECT_FALSE(doc->hasUnresolvedImports());
+  auto* host = doc->findNode<pagx::Layer>("host");
+  ASSERT_NE(host, nullptr);
+  EXPECT_NE(host->composition, nullptr);
+}
+
+/**
+ * Test case: a mounted inline import round-trips through the exporter — the import directive and
+ * its content are written back while the explicitly marked wrapper is excluded from resources
+ * and references, even when it has an id. Re-importing keeps the same lazy mounting behavior.
+ */
+PAGX_TEST(PAGXTest, InlineImportExportRoundTrips) {
+  auto doc = pagx::PAGXImporter::FromXML(InlineImportSvgDocument());
+  ASSERT_NE(doc, nullptr);
+  doc->applyLayout();
+  auto* host = doc->findNode<pagx::Layer>("host");
+  ASSERT_NE(host, nullptr);
+  ASSERT_NE(host->composition, nullptr);
+  doc->setNodeId(host->composition, "mountedWrapper");
+  ASSERT_EQ(doc->findNode("mountedWrapper"), host->composition);
+
+  auto out = pagx::PAGXExporter::ToXML(*doc);
+  EXPECT_EQ(out.find("mountedWrapper"), std::string::npos);
+  EXPECT_NE(out.find("importFormat=\"svg\""), std::string::npos);
+  EXPECT_NE(out.find("<svg"), std::string::npos);
+  // The mount itself leaves no visible trace: no Composition resource is written.
+  EXPECT_EQ(out.find("<Composition "), std::string::npos);
+
+  auto doc2 = pagx::PAGXImporter::FromXML(out);
+  ASSERT_NE(doc2, nullptr);
+  EXPECT_TRUE(doc2->hasUnresolvedImports());
+  doc2->applyLayout();
+  EXPECT_FALSE(doc2->hasUnresolvedImports());
+  auto* host2 = doc2->findNode<pagx::Layer>("host");
+  ASSERT_NE(host2, nullptr);
+  ASSERT_NE(host2->composition, nullptr);
+}
+
+/**
+ * Test case: detachInlineImport() removes a lazy mount, so a
+ * later resolve flattens into the layer instead of leaving the composition reference shadowing
+ * the flattened contents. The import directive survives the detach.
+ */
+PAGX_TEST(PAGXTest, DetachInlineImportForResolve) {
+  auto doc = pagx::PAGXImporter::FromXML(InlineImportSvgDocument());
+  ASSERT_NE(doc, nullptr);
+  doc->applyLayout();
+
+  auto* host = doc->findNode<pagx::Layer>("host");
+  ASSERT_NE(host, nullptr);
+  ASSERT_NE(host->composition, nullptr);
+  const auto nodeCountWhileMounted = doc->nodes.size();
+
+  EXPECT_TRUE(doc->detachInlineImport(host));
+  EXPECT_EQ(host->composition, nullptr);
+  EXPECT_EQ(host->externalDoc, nullptr);
+  EXPECT_EQ(doc->nodes.size(), nodeCountWhileMounted - 1u);
+  // The directive is untouched, so the import counts as unresolved until it is flattened.
+  EXPECT_TRUE(doc->hasUnresolvedImports());
+
+  // Detaching a layer without a mounted inline import is a no-op.
+  EXPECT_FALSE(doc->detachInlineImport(host));
+}
+
+/**
+ * Test case: detachInlineImport() leaves a file-loaded external composition alone, even when the
+ * layer also carries leftover inline content. The explicit mount type prevents detaching the
+ * file wrapper, including when its origin field has been cleared.
+ */
+PAGX_TEST(PAGXTest, DetachInlineImportKeepsFileMountedWrapper) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* host = doc->makeNode<pagx::Layer>("host");
+  doc->layers.push_back(host);
+  host->compositionFilePath = "external.pagx";
+  std::string fileXML = "<pagx version=\"1.0\" width=\"20\" height=\"20\"/>";
+  auto fileContent = pagx::Data::MakeWithCopy(fileXML.data(), fileXML.size());
+  ASSERT_TRUE(doc->loadFileData("external.pagx", fileContent));
+  auto* wrapper = host->composition;
+  auto externalDoc = host->externalDoc;
+  ASSERT_NE(wrapper, nullptr);
+  EXPECT_TRUE(doc->isMountedComposition(wrapper));
+  host->importDirective.content =
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" "
+      "height=\"10\"/>";
+
+  EXPECT_FALSE(doc->detachInlineImport(host));
+  EXPECT_EQ(host->composition, wrapper);
+  EXPECT_EQ(host->externalDoc, externalDoc);
+  EXPECT_EQ(host->compositionFilePath, "external.pagx");
+  host->compositionFilePath.clear();
+  EXPECT_FALSE(doc->detachInlineImport(host));
+  EXPECT_EQ(host->composition, wrapper);
+  // The wrapper is still a live host node.
+  size_t wrapperCount = 0;
+  for (const auto& node : doc->nodes) {
+    if (node.get() == static_cast<pagx::Node*>(wrapper)) {
+      wrapperCount++;
+    }
+  }
+  EXPECT_EQ(wrapperCount, 1u);
+}
+
+/**
+ * Test case: inline content that cannot be parsed is remembered so repeated layouts neither retry
+ * nor re-append the same error, and detachInlineImport() is what clears that memory. It has to work
+ * even though a failed mount left nothing attached — otherwise a host that fixes the content and
+ * re-parses would stay skipped forever with hasUnresolvedImports() permanently true.
+ */
+PAGX_TEST(PAGXTest, InlineImportRetriesAfterContentFix) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  ASSERT_TRUE(doc != nullptr);
+  auto* host = doc->makeNode<pagx::Layer>("host");
+  host->width = 40;
+  host->height = 40;
+  host->importDirective.format = "svg";
+  // A root element other than <svg> is what "cannot be parsed at all" means to the SVG importer.
+  host->importDirective.content = "<g/>";
+  doc->layers.push_back(host);
+
+  doc->applyLayout();
+  EXPECT_EQ(host->composition, nullptr);
+  EXPECT_TRUE(doc->hasUnresolvedImports());
+  const auto errorCount = doc->errors.size();
+  EXPECT_GT(errorCount, 0u);
+
+  // The failure is remembered, so a repeated layout neither retries nor repeats the error.
+  doc->applyLayout();
+  EXPECT_EQ(doc->errors.size(), errorCount);
+
+  // Fixing the content alone still does not mount it: the remembered failure suppresses the retry.
+  host->importDirective.content =
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"20\"/>";
+  doc->applyLayout();
+  EXPECT_EQ(host->composition, nullptr);
+
+  // detachInlineImport() reports false (there is no mounted wrapper to remove) but still clears the
+  // failure, so the next layout mounts the fixed content.
+  EXPECT_FALSE(doc->detachInlineImport(host));
+  doc->applyLayout();
+  ASSERT_NE(host->composition, nullptr);
+  EXPECT_NE(host->externalDoc, nullptr);
+  EXPECT_FALSE(doc->hasUnresolvedImports());
+}
+
+/**
+ * Test case: resolving an inline <svg> that lives inside a Composition resource. Flattening it
+ * detaches the mounted sub-document, and PAGXDocument::detachInlineImport() then calls
+ * removeNodes(), which erases entries from the document's node list. ResolveDocument must walk a
+ * snapshot and re-check ownership, otherwise iterating nodes past that point hands back destroyed
+ * unique_ptrs and the very first virtual call crashes.
+ */
+PAGX_TEST(PAGXTest, ResolveCompositionInlineSvgSurvivesNodeRemoval) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  ASSERT_NE(doc, nullptr);
+
+  auto comp = doc->makeNode<pagx::Composition>("inner");
+  auto* host = doc->makeNode<pagx::Layer>("host");
+  host->width = 40;
+  host->height = 40;
+  host->importDirective.format = "svg";
+  host->importDirective.content =
+      R"(<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">)"
+      R"(<rect x="0" y="0" width="10" height="10" fill="#FF0000"/></svg>)";
+  comp->layers.push_back(host);
+  auto* slot = doc->makeNode<pagx::Layer>("slot");
+  slot->composition = comp;
+  doc->layers.push_back(slot);
+
+  // Layout mounts the inline import as a sub-document and appends its wrapper to doc->nodes — the
+  // state the resolve walk has to survive.
+  doc->applyLayout();
+  ASSERT_NE(host->composition, nullptr);
+  ASSERT_NE(host->externalDoc, nullptr);
+
+  pagx::cli::ImportFormatOptions options = {};
+  auto stats = pagx::cli::ResolveDocument(doc.get(), "", options);
+  EXPECT_EQ(stats.resolvedCount, 1);
+  EXPECT_EQ(stats.errorCount, 0);
+
+  // The directive is consumed and the SVG now lives under the layer as flattened content instead of
+  // behind a composition reference.
+  EXPECT_TRUE(host->importDirective.content.empty());
+  EXPECT_FALSE(host->children.empty());
+}
+
+/**
+ * Test case: detaching an inline import while a scene built from the document is still alive. The
+ * runtime tree holds nodes owned by the sub-document (PAGLayer::node, PAGComposition::document), so
+ * the document rebuilds every live scene before releasing the sub-document; afterwards the scene
+ * must still draw, hit test and traverse without reading freed memory.
+ */
+PAGX_TEST(PAGXTest, DetachInlineImportWithLiveScene) {
+  auto doc = pagx::PAGXImporter::FromXML(InlineImportSvgDocument());
+  ASSERT_NE(doc, nullptr);
+  auto* host = doc->findNode<pagx::Layer>("host");
+  ASSERT_NE(host, nullptr);
+  EXPECT_EQ(host->composition, nullptr);
+  EXPECT_EQ(host->externalDoc, nullptr);
+
+  auto scene = pagx::PAGScene::Make(doc);
+  ASSERT_NE(scene, nullptr);
+  ASSERT_NE(host->composition, nullptr);
+  ASSERT_NE(host->externalDoc, nullptr);
+  auto retiredDocument = host->externalDoc;
+  EXPECT_TRUE(retiredDocument->hasLiveScenes());
+  doc->findLayersByImageFilePath("unused.png");
+  EXPECT_TRUE(doc->layersByImageFilePathBuilt);
+  // Build the runtime tree so it references nodes owned by the sub-document.
+  scene->advanceAndApply(0);
+
+  EXPECT_TRUE(doc->detachInlineImport(host));
+  EXPECT_EQ(host->composition, nullptr);
+  EXPECT_EQ(host->externalDoc, nullptr);
+  EXPECT_FALSE(retiredDocument->hasLiveScenes());
+  EXPECT_TRUE(doc->hasLiveScenes());
+  EXPECT_FALSE(doc->layersByImageFilePathBuilt);
+  EXPECT_TRUE(doc->layersByImageFilePath.empty());
+
+  // The scene was rebuilt before the release, so it is still usable: every handle below dereferences
+  // a node that used to live in the sub-document.
+  scene->advanceAndApply(0);
+  auto surface = pagx::PAGSurface::MakeOffscreen(100, 100);
+  ASSERT_NE(surface, nullptr);
+  EXPECT_TRUE(scene->draw(surface));
+  EXPECT_TRUE(scene->getLayersUnderPoint(30, 30).empty());
+  ASSERT_FALSE(scene->rootComposition()->children.empty());
+  for (const auto& child : scene->rootComposition()->children) {
+    ASSERT_NE(child, nullptr);
+    ASSERT_NE(child->getNode(), nullptr);
+    // The handle must resolve back to the host document's own node, not to one the released
+    // sub-document used to own.
+    EXPECT_EQ(child->getNode()->id, "host");
+  }
+}
+
+PAGX_TEST(PAGXTest, ImportFormatUsesOnePrecedenceRule) {
+  EXPECT_EQ(pagx::ResolveImportFormat("SVG", "file.html", "<body/>"), "svg");
+  EXPECT_EQ(pagx::ResolveImportFormat("", "file.XHTML", "<svg/>"), "html");
+  EXPECT_EQ(pagx::ResolveImportFormat("htm", "file.svg", "<svg/>"), "html");
+  EXPECT_EQ(pagx::ResolveImportFormat("", "", "<?xml version=\"1.0\"?><!--root--><svg/>"), "svg");
+  EXPECT_EQ(pagx::ResolveImportFormat("", "", "<body/>"), "html");
+  EXPECT_EQ(pagx::ResolveImportFormat("", "", "<g/>"), "g");
+  EXPECT_EQ(pagx::ResolveImportFormat("", "", "<!-- <html> --><svg/>"), "svg");
+  EXPECT_EQ(pagx::ResolveImportFormat("", "", "<?probe <html> ?><svg/>"), "svg");
+  EXPECT_EQ(pagx::ResolveImportFormat("", "", "<![CDATA[<html/>]]><svg/>"), "svg");
+  EXPECT_EQ(pagx::ResolveImportFormat("", "", "<!DOCTYPE svg [<!ENTITY t '<html/>'>]><svg/>"),
+            "svg");
+  EXPECT_EQ(pagx::ResolveImportFormat("", "", "<svg\r\n width=\"20\"/>"), "svg");
+  EXPECT_TRUE(pagx::ResolveImportFormat("", "", "<!-- unfinished <svg/>").empty());
+  EXPECT_TRUE(pagx::ResolveImportFormat("", "", "<?unfinished <svg/>").empty());
+
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* host = doc->makeNode<pagx::Layer>("host");
+  host->importDirective.format = "xhtml";
+  host->importDirective.content = "<svg/>";
+  doc->layers.push_back(host);
+  doc->applyLayout();
+  EXPECT_EQ(host->composition, nullptr);
+  EXPECT_TRUE(pagx::LayerHasUnresolvedImport(host));
+  EXPECT_TRUE(doc->hasUnresolvedImports());
+}
+
+PAGX_TEST(PAGXTest, ImportResourceDirectoriesPreserveAuthoredKeys) {
+  EXPECT_TRUE(pagx::GetImportSourceDirectory("child.pagx").empty());
+  EXPECT_EQ(pagx::GetImportSourceDirectory("assets/child.pagx"), "assets/");
+  EXPECT_EQ(pagx::GetImportSourceDirectory("/assets/child.pagx"), "/assets/");
+  EXPECT_EQ(pagx::ResolveImportResourcePath("", "local.png"), "local.png");
+  EXPECT_EQ(pagx::ResolveImportResourcePath("assets", "local.png"), "assets/local.png");
+  EXPECT_EQ(pagx::ResolveImportResourcePath("assets/", "local.png"), "assets/local.png");
+  EXPECT_EQ(pagx::ResolveImportResourcePath("assets/", "/local.png"), "/local.png");
+  EXPECT_EQ(pagx::ResolveImportResourcePath("assets/", "data:image/png;base64,AA=="),
+            "data:image/png;base64,AA==");
+}
+
+PAGX_TEST(PAGXTest, UnresolvedImportsIncludeTheEntireExternalChain) {
+  auto doc = pagx::PAGXImporter::FromXML(
+      "<pagx width=\"100\" height=\"100\"><Layer id=\"outer\" composition=\"first.pagx\"/></pagx>");
+  ASSERT_NE(doc, nullptr);
+  std::string firstXML =
+      "<pagx width=\"100\" height=\"100\"><Layer id=\"middle\" "
+      "composition=\"second.pagx\"/></pagx>";
+  ASSERT_TRUE(
+      doc->loadFileData("first.pagx", pagx::Data::MakeWithCopy(firstXML.data(), firstXML.size())));
+  std::string secondXML = R"(<pagx width="100" height="100">
+  <Resources><Composition id="resource" width="20" height="20">
+    <Layer id="unresolved" import="missing.svg"/>
+  </Composition></Resources>
+  <Layer composition="@resource"/>
+</pagx>)";
+  ASSERT_TRUE(doc->loadFileData("second.pagx",
+                                pagx::Data::MakeWithCopy(secondXML.data(), secondXML.size())));
+  auto* outer = doc->findNode<pagx::Layer>("outer");
+  ASSERT_NE(outer, nullptr);
+  ASSERT_NE(outer->externalDoc, nullptr);
+  auto* middle = outer->externalDoc->findNode<pagx::Layer>("middle");
+  ASSERT_NE(middle, nullptr);
+  ASSERT_NE(middle->externalDoc, nullptr);
+  auto* unresolved = middle->externalDoc->findNode<pagx::Layer>("unresolved");
+  ASSERT_NE(unresolved, nullptr);
+  EXPECT_TRUE(pagx::LayerHasUnresolvedImport(unresolved));
+  EXPECT_TRUE(middle->externalDoc->hasUnresolvedImports());
+  EXPECT_TRUE(outer->externalDoc->hasUnresolvedImports());
+  EXPECT_TRUE(doc->hasUnresolvedImports());
+  EXPECT_EQ(pagx::PAGScene::Make(doc), nullptr);
+  unresolved->externalDoc = doc;
+  EXPECT_TRUE(doc->hasUnresolvedImports());
+  unresolved->importDirective.source.clear();
+  EXPECT_FALSE(doc->hasUnresolvedImports());
+  unresolved->externalDoc.reset();
+}
+
+PAGX_TEST(PAGXTest, ConflictingExplicitSourcesAreRejected) {
+  std::vector<std::string> sources = {"external.pagx", "@missing", "@inner"};
+  for (const auto& source : sources) {
+    auto xml =
+        "<pagx version=\"1.0\" width=\"100\" height=\"100\">"
+        "<Resources><Composition id=\"inner\" width=\"20\" height=\"20\"/></Resources>"
+        "<Layer composition=\"" +
+        source + "\" import=\"file.svg\"/></pagx>";
+    EXPECT_EQ(pagx::PAGXImporter::FromXML(xml), nullptr);
+  }
+
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* host = doc->makeNode<pagx::Layer>("host");
+  host->compositionFilePath = "external.pagx";
+  host->importDirective.source = "file.svg";
+  doc->layers.push_back(host);
+  doc->applyLayout();
+  EXPECT_FALSE(doc->isLayoutApplied());
+  EXPECT_FALSE(doc->errors.empty());
+  EXPECT_EQ(host->composition, nullptr);
+  EXPECT_TRUE(pagx::PAGXExporter::ToXML(*doc).empty());
+  EXPECT_EQ(pagx::PAGScene::Make(doc), nullptr);
+  EXPECT_FALSE(pagx::PAGXOptimizer::Optimize(doc.get()).converged);
+  pagx::cli::ImportFormatOptions options = {};
+  auto stats = pagx::cli::ResolveDocument(doc.get(), "", options);
+  EXPECT_EQ(stats.resolvedCount, 0);
+  EXPECT_EQ(stats.errorCount, 1);
+}
+
+PAGX_TEST(PAGXTest, DeclaredCompositionOverridesInlineContent) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx version="1.0" width="100" height="100">
+  <Layer id="host" composition="external.pagx">
+    <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"/>
+  </Layer>
+</pagx>)");
+  ASSERT_NE(doc, nullptr);
+  auto* host = doc->findNode<pagx::Layer>("host");
+  ASSERT_NE(host, nullptr);
+  doc->applyLayout();
+  EXPECT_EQ(host->composition, nullptr);
+  EXPECT_EQ(host->externalDoc, nullptr);
+  EXPECT_FALSE(doc->hasUnresolvedImports());
+  EXPECT_EQ(doc->getExternalFilePaths(), std::vector<std::string>({"external.pagx"}));
+  auto content = host->importDirective.content;
+  pagx::cli::ImportFormatOptions options = {};
+  auto stats = pagx::cli::ResolveDocument(doc.get(), "", options);
+  EXPECT_EQ(stats.resolvedCount, 0);
+  EXPECT_EQ(stats.errorCount, 0);
+  EXPECT_EQ(pagx::cli::DropUnresolvedDirectives(doc.get()), 0);
+  EXPECT_EQ(host->importDirective.content, content);
+
+  std::string fileXML = "<pagx version=\"1.0\" width=\"20\" height=\"20\"/>";
+  ASSERT_TRUE(
+      doc->loadFileData("external.pagx", pagx::Data::MakeWithCopy(fileXML.data(), fileXML.size())));
+  ASSERT_NE(host->composition, nullptr);
+  EXPECT_TRUE(doc->isMountedComposition(host->composition));
+  doc->setNodeId(host->composition, "fileWrapper");
+  EXPECT_EQ(doc->findNode("fileWrapper"), host->composition);
+  auto output = pagx::PAGXExporter::ToXML(*doc);
+  EXPECT_EQ(output.find("fileWrapper"), std::string::npos);
+  EXPECT_NE(output.find("composition=\"external.pagx\""), std::string::npos);
+  EXPECT_FALSE(doc->detachInlineImport(host));
+}
+
+PAGX_TEST(PAGXTest, AdoptNodesRefusesLiveSceneAndTransfersMountFailures) {
+  auto source = pagx::PAGXImporter::FromXML(InlineImportSvgDocument());
+  ASSERT_NE(source, nullptr);
+  auto scene = pagx::PAGScene::Make(source);
+  ASSERT_NE(scene, nullptr);
+  auto nodeCount = source->nodes.size();
+  auto owner = pagx::PAGXDocument::Make(100, 100);
+  owner->adoptNodes(*source);
+  EXPECT_EQ(source->nodes.size(), nodeCount);
+  EXPECT_TRUE(owner->nodes.empty());
+  EXPECT_FALSE(owner->errors.empty());
+  EXPECT_NE(source->findNode("host"), nullptr);
+  scene.reset();
+  owner->adoptNodes(*source);
+  EXPECT_TRUE(source->nodes.empty());
+  EXPECT_EQ(owner->nodes.size(), nodeCount);
+
+  auto failed = pagx::PAGXDocument::Make(100, 100);
+  auto* host = failed->makeNode<pagx::Layer>("failedHost");
+  host->importDirective.format = "svg";
+  host->importDirective.content = "<g/>";
+  failed->layers.push_back(host);
+  failed->applyLayout();
+  ASSERT_FALSE(failed->inlineImportMountFailures.empty());
+  owner->adoptNodes(*failed);
+  owner->layers.push_back(host);
+  EXPECT_TRUE(failed->inlineImportMountFailures.empty());
+  EXPECT_NE(owner->inlineImportMountFailures.find(host), owner->inlineImportMountFailures.end());
+  auto errorCount = owner->errors.size();
+  owner->applyLayout();
+  EXPECT_EQ(owner->errors.size(), errorCount);
+  EXPECT_FALSE(owner->detachInlineImport(host));
+  host->importDirective.content = "<svg xmlns=\"http://www.w3.org/2000/svg\"/>";
+  owner->applyLayout();
+  EXPECT_NE(host->composition, nullptr);
+}
+
+PAGX_TEST(PAGXTest, MountedCompositionOwnershipMovesAndClears) {
+  auto source = pagx::PAGXImporter::FromXML(InlineImportSvgDocument());
+  ASSERT_NE(source, nullptr);
+  source->applyLayout();
+  auto* host = source->findNode<pagx::Layer>("host");
+  ASSERT_NE(host, nullptr);
+  auto* wrapper = host->composition;
+  ASSERT_NE(wrapper, nullptr);
+
+  auto owner = pagx::PAGXDocument::Make(100, 100);
+  owner->adoptNodes(*source);
+  owner->layers.push_back(host);
+  EXPECT_TRUE(owner->isMountedComposition(wrapper));
+  EXPECT_FALSE(source->isMountedComposition(wrapper));
+  EXPECT_TRUE(source->mountedCompositions.empty());
+  EXPECT_FALSE(source->detachInlineImport(host));
+  owner->setNodeId(wrapper, "adoptedWrapper");
+  EXPECT_EQ(owner->findNode("adoptedWrapper"), wrapper);
+  EXPECT_EQ(pagx::PAGXExporter::ToXML(*owner).find("adoptedWrapper"), std::string::npos);
+
+  host->importDirective.content.clear();
+  EXPECT_TRUE(owner->detachInlineImport(host));
+  EXPECT_FALSE(owner->ownsNode(wrapper));
+  EXPECT_TRUE(owner->mountedCompositions.empty());
+  EXPECT_EQ(owner->findNode("adoptedWrapper"), nullptr);
+  EXPECT_EQ(host->composition, nullptr);
+  EXPECT_EQ(host->externalDoc, nullptr);
+}
+
+PAGX_TEST(PAGXTest, OptimizerDoesNotEnterMountedCompositionDomain) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx version="1.0" width="100" height="100">
+  <Layer id="host" composition="external.pagx"/>
+</pagx>)");
+  ASSERT_NE(doc, nullptr);
+  auto* orphan = doc->makeNode<pagx::PathData>("childOnly");
+  std::string externalXML = R"(<pagx version="1.0" width="20" height="20">
+  <Resources><PathData id="childOnly" data="M0 0 L10 0 L10 10 Z"/></Resources>
+  <Layer id="empty"/>
+  <Layer id="shape">
+    <Path data="@childOnly"/>
+    <Fill><SolidColor color="#FF0000"/></Fill>
+  </Layer>
+</pagx>)";
+  ASSERT_TRUE(doc->loadFileData("external.pagx",
+                                pagx::Data::MakeWithCopy(externalXML.data(), externalXML.size())));
+  auto* host = doc->findNode<pagx::Layer>("host");
+  ASSERT_NE(host, nullptr);
+  ASSERT_NE(host->composition, nullptr);
+  auto foreignDoc = host->externalDoc;
+  ASSERT_NE(foreignDoc, nullptr);
+  auto layers = host->composition->layers;
+  auto before = pagx::PAGXExporter::ToXML(*foreignDoc);
+  auto foreignNodeCount = foreignDoc->nodes.size();
+  EXPECT_TRUE(pagx::PAGXOptimizer::Optimize(doc.get()).converged);
+  EXPECT_EQ(host->composition->layers, layers);
+  EXPECT_EQ(foreignDoc->nodes.size(), foreignNodeCount);
+  EXPECT_EQ(pagx::PAGXExporter::ToXML(*foreignDoc), before);
+  EXPECT_TRUE(orphan->id.empty());
+  EXPECT_NE(foreignDoc->findNode("childOnly"), nullptr);
+}
+
+PAGX_TEST(PAGXTest, InvalidCompositionReferenceDoesNotFallBackToInline) {
+  std::vector<std::string> sources = {"@missing", "@path", "@"};
+  for (const auto& source : sources) {
+    auto xml =
+        "<pagx width=\"100\" height=\"100\">"
+        "<Resources><PathData id=\"path\" data=\"M0 0 L20 0 Z\"/></Resources>"
+        "<Layer composition=\"" +
+        source +
+        "\"><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"20\"/>"
+        "</Layer></pagx>";
+    EXPECT_EQ(pagx::PAGXImporter::FromXML(xml), nullptr);
+  }
+  auto valid = pagx::PAGXImporter::FromXML(R"(<pagx width="100" height="100">
+  <Resources>
+    <Composition id="first" width="20" height="20"><Layer composition="@second"/></Composition>
+    <Composition id="second" width="20" height="20"/>
+  </Resources>
+  <Layer composition="@first"><svg xmlns="http://www.w3.org/2000/svg"/></Layer>
+</pagx>)");
+  ASSERT_NE(valid, nullptr);
+  EXPECT_TRUE(valid->errors.empty());
+  valid->applyLayout();
+  EXPECT_TRUE(valid->mountedCompositions.empty());
+}
+
+PAGX_TEST(PAGXTest, MountedInlineSourceSwitchRebuildsLiveScene) {
+  auto doc = pagx::PAGXImporter::FromXML(InlineImportSvgDocument());
+  ASSERT_NE(doc, nullptr);
+  auto scene = pagx::PAGScene::Make(doc);
+  ASSERT_NE(scene, nullptr);
+  auto* host = doc->findNode<pagx::Layer>("host");
+  ASSERT_NE(host, nullptr);
+  auto retiredDocument = host->externalDoc;
+  auto root = scene->rootComposition();
+  ASSERT_NE(retiredDocument, nullptr);
+  host->compositionFilePath = "replacement.pagx";
+  EXPECT_EQ(doc->getExternalFilePaths(), std::vector<std::string>({"replacement.pagx"}));
+  std::string replacement = R"(<pagx width="40" height="40">
+  <Layer id="replacement"><Rectangle width="20" height="20"/><Fill color="#00FF00"/></Layer>
+</pagx>)";
+  EXPECT_TRUE(doc->loadFileData("replacement.pagx",
+                                pagx::Data::MakeWithCopy(replacement.data(), replacement.size())));
+  ASSERT_NE(host->externalDoc, nullptr);
+  EXPECT_NE(host->externalDoc, retiredDocument);
+  EXPECT_FALSE(retiredDocument->hasLiveScenes());
+  EXPECT_TRUE(host->externalDoc->hasLiveScenes());
+  EXPECT_NE(root, scene->rootComposition());
+  EXPECT_FALSE(scene->getLayersUnderPoint(15, 15).empty());
+  auto output = pagx::PAGXExporter::ToXML(*doc);
+  EXPECT_NE(output.find("composition=\"replacement.pagx\""), std::string::npos);
+  EXPECT_FALSE(doc->detachInlineImport(host));
+}
+
+PAGX_TEST(PAGXTest, MountedInlineSourceSwitchAfterFailedLayout) {
+  auto doc = pagx::PAGXImporter::FromXML(InlineImportSvgDocument());
+  ASSERT_NE(doc, nullptr);
+  auto scene = pagx::PAGScene::Make(doc);
+  ASSERT_NE(scene, nullptr);
+  auto* host = doc->findNode<pagx::Layer>("host");
+  ASSERT_NE(host, nullptr);
+  auto retiredDocument = host->externalDoc;
+  auto oldRoot = scene->rootComposition();
+  host->compositionFilePath = "replacement.pagx";
+  host->importDirective.source = "conflicting.svg";
+  doc->applyLayout();
+  EXPECT_FALSE(doc->isLayoutApplied());
+  EXPECT_FALSE(doc->detachInlineImport(host));
+  EXPECT_EQ(host->externalDoc, retiredDocument);
+  host->importDirective.source.clear();
+  doc->applyLayout();
+  EXPECT_TRUE(doc->isLayoutApplied());
+  EXPECT_EQ(host->externalDoc, nullptr);
+  EXPECT_FALSE(retiredDocument->hasLiveScenes());
+  EXPECT_NE(scene->rootComposition(), oldRoot);
+  EXPECT_TRUE(scene->getLayersUnderPoint(30, 30).empty());
+  std::string replacement = R"(<pagx width="40" height="40">
+  <Layer><Rectangle width="20" height="20"/><Fill color="#00FF00"/></Layer>
+</pagx>)";
+  EXPECT_TRUE(doc->loadFileData("replacement.pagx",
+                                pagx::Data::MakeWithCopy(replacement.data(), replacement.size())));
+  EXPECT_FALSE(scene->getLayersUnderPoint(15, 15).empty());
+}
+
+PAGX_TEST(PAGXTest, MountedInlineSwitchToImportRetiresOldDomain) {
+  auto doc = pagx::PAGXImporter::FromXML(InlineImportSvgDocument());
+  ASSERT_NE(doc, nullptr);
+  auto scene = pagx::PAGScene::Make(doc);
+  ASSERT_NE(scene, nullptr);
+  auto* host = doc->findNode<pagx::Layer>("host");
+  ASSERT_NE(host, nullptr);
+  auto retiredDocument = host->externalDoc;
+  host->importDirective.source = "replacement.svg";
+  doc->notifyChange({host}, true);
+  EXPECT_EQ(host->composition, nullptr);
+  EXPECT_EQ(host->externalDoc, nullptr);
+  EXPECT_TRUE(doc->hasUnresolvedImports());
+  EXPECT_FALSE(retiredDocument->hasLiveScenes());
+  EXPECT_TRUE(scene->getLayersUnderPoint(30, 30).empty());
+}
+
+PAGX_TEST(PAGXTest, AdoptNodesClearsBorrowedReferencesAndLayout) {
+  auto source = pagx::PAGXDocument::Make(100, 100);
+  auto* host = source->makeNode<pagx::Layer>("host");
+  host->percentWidth = 100;
+  host->height = 20;
+  source->layers.push_back(host);
+  auto* viewModel = source->makeNode<pagx::ViewModel>("model");
+  auto* bind = source->makeNode<pagx::DataBind>();
+  source->viewModel = viewModel;
+  source->dataBinds.push_back(bind);
+  source->applyLayout();
+  source->findLayersByImageFilePath("cached.png");
+  EXPECT_TRUE(source->layersByImageFilePathBuilt);
+  EXPECT_FLOAT_EQ(host->layoutBounds().width, 100);
+  auto owner = pagx::PAGXDocument::Make(200, 100);
+  owner->adoptNodes(*source);
+  owner->layers.push_back(host);
+  EXPECT_FALSE(source->isLayoutApplied());
+  EXPECT_EQ(source->viewModel, nullptr);
+  EXPECT_TRUE(source->dataBinds.empty());
+  EXPECT_FALSE(source->layersByImageFilePathBuilt);
+  EXPECT_TRUE(source->layersByImageFilePath.empty());
+  EXPECT_EQ(owner->findNode("model"), viewModel);
+  EXPECT_TRUE(owner->ownsNode(bind));
+  owner->applyLayout();
+  EXPECT_FLOAT_EQ(host->layoutBounds().width, 200);
+}
+
+PAGX_TEST(PAGXTest, EmbeddingDoesNotMutateMountedDomain) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* host = doc->makeNode<pagx::Layer>("host");
+  host->compositionFilePath = "text.pagx";
+  doc->layers.push_back(host);
+  std::string textDocument = R"(<pagx width="100" height="100">
+  <Layer id="textLayer"><Text id="text" text="Embed" fontSize="24"/><Fill color="#FF0000"/></Layer>
+</pagx>)";
+  ASSERT_TRUE(doc->loadFileData(
+      "text.pagx", pagx::Data::MakeWithCopy(textDocument.data(), textDocument.size())));
+  auto foreignDoc = host->externalDoc;
+  ASSERT_NE(foreignDoc, nullptr);
+  auto* text = foreignDoc->findNode<pagx::Text>("text");
+  ASSERT_NE(text, nullptr);
+  auto* run = foreignDoc->makeNode<pagx::GlyphRun>();
+  text->glyphRuns.push_back(run);
+  auto imagePath = ProjectPath::Absolute("resources/apitest/image_as_mask.png");
+  auto* image = doc->makeNode<pagx::Image>();
+  image->filePath = imagePath;
+  auto* foreignImage = foreignDoc->makeNode<pagx::Image>();
+  foreignImage->filePath = imagePath;
+  auto nodeCount = doc->nodes.size();
+  auto foreignNodeCount = foreignDoc->nodes.size();
+  EXPECT_TRUE(pagx::FontEmbedder().embed(doc.get()));
+  pagx::FontEmbedder::ClearEmbeddedGlyphRuns(doc.get());
+  EXPECT_EQ(doc->nodes.size(), nodeCount);
+  EXPECT_EQ(foreignDoc->nodes.size(), foreignNodeCount);
+  EXPECT_EQ(text->glyphRuns, std::vector<pagx::GlyphRun*>({run}));
+  EXPECT_FALSE(doc->ownsNode(run));
+  EXPECT_TRUE(foreignDoc->ownsNode(run));
+  EXPECT_TRUE(pagx::ImageEmbedder().embed(doc.get()));
+  EXPECT_TRUE(image->filePath.empty());
+  EXPECT_NE(image->data, nullptr);
+  EXPECT_EQ(foreignImage->filePath, imagePath);
+  EXPECT_EQ(foreignImage->data, nullptr);
+}
+
+PAGX_TEST(PAGXTest, DetachedImageDomainDoesNotLeavePathIndex) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* host = doc->makeNode<pagx::Layer>("host");
+  host->importDirective.content =
+      R"(<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">
+  <image href="inline.png" width="20" height="20"/>
+</svg>)";
+  doc->layers.push_back(host);
+  doc->applyLayout();
+  ASSERT_NE(host->externalDoc, nullptr);
+  EXPECT_FALSE(doc->findLayersByImageFilePath("inline.png").empty());
+  host->importDirective.content.clear();
+  EXPECT_TRUE(doc->detachInlineImport(host));
+  EXPECT_FALSE(doc->layersByImageFilePathBuilt);
+  EXPECT_TRUE(doc->findLayersByImageFilePath("inline.png").empty());
+  std::string data = "unused image data";
+  EXPECT_FALSE(doc->loadFileData("inline.png", pagx::Data::MakeWithCopy(data.data(), data.size())));
+}
+
 PAGX_TEST(PAGXTest, CustomDataKeyValidation) {
   // Valid keys.
   EXPECT_TRUE(pagx::IsValidCustomDataKey("role"));
@@ -2448,6 +3272,120 @@ PAGX_TEST(PAGXTest, LayoutConstraintStretchTextBox) {
   EXPECT_FLOAT_EQ(bounds.y, 20.0f);
 }
 
+/**
+ * Test case: the per-pass layout memo (LayoutContext::layoutTargets) must not change the resolved
+ * geometry. A second applyLayout() rebuilds the context with an empty memo, so a memo that wrongly
+ * skipped a subtree would surface as geometry differing between passes, and a freshly built
+ * document — which also starts from an empty memo — must agree with both.
+ */
+PAGX_TEST(PAGXTest, LayoutMemoDoesNotChangeResolvedGeometry) {
+  const int depth = 4;
+  auto doc = pagx::PAGXDocument::Make(400, 400);
+  ASSERT_TRUE(doc != nullptr);
+
+  // Nested content-measured layers: the outer ones defer their content-measured axes during pass 1
+  // and are re-descended in pass 2, which is what the memo exists to collapse.
+  pagx::Layer* chain[depth] = {};
+  for (int i = 0; i < depth; i++) {
+    chain[i] = doc->makeNode<pagx::Layer>();
+    if (i > 0) {
+      chain[i - 1]->children = {chain[i]};
+    }
+  }
+  chain[depth - 1]->width = 100;
+  chain[depth - 1]->height = 100;
+  doc->layers.push_back(chain[0]);
+
+  doc->applyLayout();
+  // The memo has to be hit, not merely harmless: deleting it leaves every geometry assertion below
+  // passing while the cost of a nested content-measured chain goes back to exponential, so the
+  // pass reports how many setLayoutSize calls it skipped.
+  EXPECT_GT(doc->lastLayoutMemoHits, 0);
+  pagx::Rect firstPass[depth] = {};
+  for (int i = 0; i < depth; i++) {
+    firstPass[i] = chain[i]->layoutBounds();
+    ASSERT_FALSE(std::isnan(firstPass[i].width)) << i;
+    ASSERT_FALSE(std::isnan(firstPass[i].height)) << i;
+  }
+
+  doc->applyLayout();
+  for (int i = 0; i < depth; i++) {
+    auto bounds = chain[i]->layoutBounds();
+    EXPECT_FLOAT_EQ(bounds.width, firstPass[i].width) << i;
+    EXPECT_FLOAT_EQ(bounds.height, firstPass[i].height) << i;
+  }
+
+  auto fresh = pagx::PAGXDocument::Make(400, 400);
+  pagx::Layer* freshChain[depth] = {};
+  for (int i = 0; i < depth; i++) {
+    freshChain[i] = fresh->makeNode<pagx::Layer>();
+    if (i > 0) {
+      freshChain[i - 1]->children = {freshChain[i]};
+    }
+  }
+  freshChain[depth - 1]->width = 100;
+  freshChain[depth - 1]->height = 100;
+  fresh->layers.push_back(freshChain[0]);
+  fresh->applyLayout();
+  for (int i = 0; i < depth; i++) {
+    EXPECT_FLOAT_EQ(freshChain[i]->layoutBounds().width, firstPass[i].width) << i;
+    EXPECT_FLOAT_EQ(freshChain[i]->layoutBounds().height, firstPass[i].height) << i;
+  }
+}
+
+/**
+ * Test case: StringParser::ParseDimension is the single dimension grammar behind the importer's
+ * attribute parsing, so an edit accepts exactly what a full reparse accepts. Accepted input writes
+ * one output and leaves the other NaN; rejected input leaves both NaN.
+ */
+PAGX_TEST(PAGXTest, ParseDimensionGrammar) {
+  struct Case {
+    const char* input;
+    bool percent;
+    float value;
+  };
+  const Case accepted[] = {
+      {"0", false, 0.0f}, {"100", false, 100.0f}, {"12.5", false, 12.5f},    {".5", false, 0.5f},
+      {"0%", true, 0.0f}, {"50%", true, 50.0f},   {"100.25%", true, 100.25f}};
+  for (const auto& item : accepted) {
+    float absolute = 0;
+    float percent = 0;
+    ASSERT_TRUE(pagx::ParseDimension(item.input, &absolute, &percent)) << item.input;
+    if (item.percent) {
+      EXPECT_FLOAT_EQ(percent, item.value) << item.input;
+      EXPECT_TRUE(std::isnan(absolute)) << item.input;
+    } else {
+      EXPECT_FLOAT_EQ(absolute, item.value) << item.input;
+      EXPECT_TRUE(std::isnan(percent)) << item.input;
+    }
+  }
+
+  // Rejected: empty, leading whitespace, a sign, a hex prefix, trailing junk, whitespace around the
+  // percent sign, and non-finite values.
+  const char* rejected[] = {"",     " 100", "\t100", "+1", "-1",  "0x10", "0X10",
+                            "10px", "50 %", "50% ",  "%",  "1,5", "inf",  "nan"};
+  for (const auto* input : rejected) {
+    float absolute = 0;
+    float percent = 0;
+    EXPECT_FALSE(pagx::ParseDimension(input, &absolute, &percent)) << input;
+    EXPECT_TRUE(std::isnan(absolute)) << input;
+    EXPECT_TRUE(std::isnan(percent)) << input;
+  }
+
+  // The importer runs the same grammar, so a string accepted above lands on the same member a full
+  // reparse writes: "50%" sets percentWidth and leaves width NaN, "120" sets height.
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx version="1.0" width="200" height="200">
+  <Layer id="d" width="50%" height="120"/>
+</pagx>)");
+  ASSERT_TRUE(doc != nullptr);
+  auto* layer = doc->findNode<pagx::Layer>("d");
+  ASSERT_TRUE(layer != nullptr);
+  EXPECT_TRUE(std::isnan(layer->width));
+  EXPECT_FLOAT_EQ(layer->percentWidth, 50.0f);
+  EXPECT_FLOAT_EQ(layer->height, 120.0f);
+  EXPECT_TRUE(std::isnan(layer->percentHeight));
+}
+
 // =====================================================================================
 // Auto Layout - Constraint Positioning - Proportional Scaling
 // =====================================================================================
@@ -2615,6 +3553,9 @@ PAGX_TEST(PAGXTest, TextLayoutCanReshapeReadableTextWhenGlyphRunsAreIgnored) {
   text->glyphRuns.push_back(embeddedRun);
 
   pagx::FontConfig fontConfig;
+  // The reshaped pass resolves the empty-family Text through fallback typefaces; web has no
+  // system fonts, so register the repo fixture to keep the shaping non-empty there.
+  fontConfig.addFallbackFont(ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf"), 0);
   pagx::LayoutContext layoutContext(&fontConfig);
   pagx::TextLayoutParams params = {};
   params.boxWidth = 440;
@@ -5936,6 +6877,228 @@ PAGX_TEST(PAGXTest, AnimationAllTypesRoundTrip) {
 }
 
 /**
+ * Test case: an edit a timeline cannot target does not replay that timeline. Replaying every
+ * timeline on every edit costs a full frame per keystroke on a large document, so the replay is
+ * filtered to the compositions whose binding covers a dirty node — a timeline resolves its targets
+ * against its own binding and drops everything outside it, so a composition covering none of the
+ * dirty nodes has no channel the refresh could have reset. targetsDirty is the observable: the
+ * refresh marks it stale and apply() clears it.
+ */
+PAGX_TEST(PAGXTest, EditOutsideTimelineTargetsSkipsTimelineApply) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  ASSERT_TRUE(doc != nullptr);
+
+  // One composition carrying an animation that drives its own layer...
+  auto animComp = doc->makeNode<pagx::Composition>("animComp");
+  auto* animated = doc->makeNode<pagx::Layer>("animated");
+  animated->width = 50;
+  animated->height = 50;
+  animComp->layers.push_back(animated);
+
+  auto animation = doc->makeNode<pagx::Animation>("drive");
+  animation->duration = 60;
+  animation->frameRate = 60;
+  auto object = doc->makeNode<pagx::AnimationObject>();
+  object->target = "animated";
+  animation->objects.push_back(object);
+  auto alphaChannel = doc->makeNode<pagx::TypedChannel<float>>();
+  alphaChannel->name = "alpha";
+  alphaChannel->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  alphaChannel->keyframes.push_back({60, 1.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  object->channels.push_back(alphaChannel);
+  animComp->animations.push_back(animation);
+
+  // ...and one composition with no animation at all.
+  auto plainComp = doc->makeNode<pagx::Composition>("plainComp");
+  auto* plain = doc->makeNode<pagx::Layer>("plain");
+  plain->width = 50;
+  plain->height = 50;
+  plainComp->layers.push_back(plain);
+
+  auto* animHost = doc->makeNode<pagx::Layer>("animHost");
+  animHost->composition = animComp;
+  // A composition's animations only reach the runtime through a driver on the referencing layer;
+  // Composition::animations alone spawns no timeline.
+  auto driver = std::make_unique<pagx::AnimationTimeline>();
+  driver->animationId = "drive";
+  animHost->timelines.push_back(std::move(driver));
+  auto* plainHost = doc->makeNode<pagx::Layer>("plainHost");
+  plainHost->composition = plainComp;
+  doc->layers.push_back(animHost);
+  doc->layers.push_back(plainHost);
+
+  auto scene = pagx::PAGScene::Make(doc);
+  ASSERT_TRUE(scene != nullptr);
+  ASSERT_EQ(scene->rootComposition()->children.size(), 2u);
+  auto* animRuntime =
+      static_cast<pagx::PAGComposition*>(scene->rootComposition()->children[0].get());
+  ASSERT_FALSE(animRuntime->timelines.empty());
+  ASSERT_EQ(animRuntime->timelines[0]->type(), pagx::TimelineType::Animation);
+  auto* driven = static_cast<pagx::PAGAnimation*>(animRuntime->timelines[0].get());
+
+  // Editing the unrelated composition must leave the timeline alone.
+  doc->notifyChange({plain}, false);
+  EXPECT_TRUE(driven->targetsDirty) << "an edit the timeline cannot target must not replay it";
+
+  // Editing the layer the animation drives must still replay it — restoring the channels the
+  // refresh reset to their node defaults is the whole reason the replay exists.
+  doc->notifyChange({animated}, false);
+  EXPECT_FALSE(driven->targetsDirty) << "an edit the timeline targets must still be replayed";
+}
+
+/**
+ * Test case: inside one composition an animation is replayed only when the edit touches one of its
+ * resolved targets. Two animations in the same composition drive different layers, so the
+ * composition-wide test would replay both; narrowing by resolved targets is what lets editing one
+ * layer skip the animation that does not drive it.
+ */
+PAGX_TEST(PAGXTest, EditSkipsAnimationsThatDoNotTargetIt) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  ASSERT_TRUE(doc != nullptr);
+
+  auto comp = doc->makeNode<pagx::Composition>("comp");
+  auto* layerA = doc->makeNode<pagx::Layer>("layerA");
+  layerA->width = 50;
+  layerA->height = 50;
+  auto* layerB = doc->makeNode<pagx::Layer>("layerB");
+  layerB->width = 50;
+  layerB->height = 50;
+  comp->layers.push_back(layerA);
+  comp->layers.push_back(layerB);
+
+  auto animationA = doc->makeNode<pagx::Animation>("driveA");
+  animationA->duration = 60;
+  animationA->frameRate = 60;
+  auto objectA = doc->makeNode<pagx::AnimationObject>();
+  objectA->target = "layerA";
+  animationA->objects.push_back(objectA);
+  auto chanA = doc->makeNode<pagx::TypedChannel<float>>();
+  chanA->name = "alpha";
+  chanA->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  chanA->keyframes.push_back({60, 1.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  objectA->channels.push_back(chanA);
+  comp->animations.push_back(animationA);
+
+  auto animationB = doc->makeNode<pagx::Animation>("driveB");
+  animationB->duration = 60;
+  animationB->frameRate = 60;
+  auto objectB = doc->makeNode<pagx::AnimationObject>();
+  objectB->target = "layerB";
+  animationB->objects.push_back(objectB);
+  auto chanB = doc->makeNode<pagx::TypedChannel<float>>();
+  chanB->name = "alpha";
+  chanB->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  chanB->keyframes.push_back({60, 1.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  objectB->channels.push_back(chanB);
+  comp->animations.push_back(animationB);
+
+  auto* host = doc->makeNode<pagx::Layer>("host");
+  host->composition = comp;
+  // A composition's animations only reach the runtime through a driver on the referencing layer;
+  // Composition::animations alone spawns no timeline.
+  auto driverA = std::make_unique<pagx::AnimationTimeline>();
+  driverA->animationId = "driveA";
+  host->timelines.push_back(std::move(driverA));
+  auto driverB = std::make_unique<pagx::AnimationTimeline>();
+  driverB->animationId = "driveB";
+  host->timelines.push_back(std::move(driverB));
+  doc->layers.push_back(host);
+
+  auto scene = pagx::PAGScene::Make(doc);
+  ASSERT_TRUE(scene != nullptr);
+  auto* runtime = static_cast<pagx::PAGComposition*>(scene->rootComposition()->children[0].get());
+  // Resolve the target lists first. An animation that has not resolved yet has no targets to narrow
+  // by and is replayed conservatively — that is the one-time cost of the first frame.
+  scene->advanceAndApply(0);
+
+  pagx::PAGAnimation* driveA = nullptr;
+  pagx::PAGAnimation* driveB = nullptr;
+  for (auto& timeline : runtime->timelines) {
+    if (timeline == nullptr || timeline->type() != pagx::TimelineType::Animation) {
+      continue;
+    }
+    auto* anim = static_cast<pagx::PAGAnimation*>(timeline.get());
+    if (anim->animation == nullptr) {
+      continue;
+    }
+    if (anim->animation->id == "driveA") {
+      driveA = anim;
+    } else if (anim->animation->id == "driveB") {
+      driveB = anim;
+    }
+  }
+  ASSERT_TRUE(driveA != nullptr);
+  ASSERT_TRUE(driveB != nullptr);
+
+  doc->notifyChange({layerA}, false);
+  EXPECT_FALSE(driveA->targetsDirty) << "the animation driving the edited layer must be replayed";
+  EXPECT_TRUE(driveB->targetsDirty) << "an animation that does not target it must not be replayed";
+}
+
+/**
+ * Test case: an animation driving a content node is replayed when the Layer owning it is edited.
+ * notifyChange collapses a content-node edit to the owning Layer, so the dirty set never holds the
+ * Fill itself, while a Layer refresh rebuilds the whole content subtree and resets every channel in
+ * it. Filtering that animation out would leave the rebuilt color at its static default while paused.
+ */
+PAGX_TEST(PAGXTest, EditReplaysAnimationDrivingAContentNode) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  ASSERT_TRUE(doc != nullptr);
+
+  auto comp = doc->makeNode<pagx::Composition>("comp");
+  auto* layer = doc->makeNode<pagx::Layer>("host");
+  layer->width = 100;
+  layer->height = 100;
+  auto rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {50, 50};
+  rect->size = {80, 80};
+  auto fill = doc->makeNode<pagx::Fill>("tintedFill");
+  auto solid = doc->makeNode<pagx::SolidColor>();
+  solid->color = {1.0f, 0.0f, 0.0f, 1.0f};
+  fill->color = solid;
+  layer->contents.push_back(rect);
+  layer->contents.push_back(fill);
+  comp->layers.push_back(layer);
+
+  auto animation = doc->makeNode<pagx::Animation>("tint");
+  animation->duration = 60;
+  animation->frameRate = 60;
+  auto object = doc->makeNode<pagx::AnimationObject>();
+  object->target = "tintedFill";
+  animation->objects.push_back(object);
+  auto colorChannel = doc->makeNode<pagx::TypedChannel<pagx::Color>>();
+  colorChannel->name = "color";
+  pagx::Color from{1.0f, 0.0f, 0.0f, 1.0f, pagx::ColorSpace::SRGB};
+  pagx::Color to{0.0f, 0.0f, 1.0f, 1.0f, pagx::ColorSpace::SRGB};
+  colorChannel->keyframes.push_back({0, from, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  colorChannel->keyframes.push_back({60, to, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  object->channels.push_back(colorChannel);
+  comp->animations.push_back(animation);
+
+  auto* host = doc->makeNode<pagx::Layer>("compHost");
+  host->composition = comp;
+  auto driver = std::make_unique<pagx::AnimationTimeline>();
+  driver->animationId = "tint";
+  host->timelines.push_back(std::move(driver));
+  doc->layers.push_back(host);
+
+  auto scene = pagx::PAGScene::Make(doc);
+  ASSERT_TRUE(scene != nullptr);
+  auto* runtime = static_cast<pagx::PAGComposition*>(scene->rootComposition()->children[0].get());
+  // Resolve the target list first so the filter has something to narrow by.
+  scene->advanceAndApply(0);
+  ASSERT_FALSE(runtime->timelines.empty());
+  auto* tinted = static_cast<pagx::PAGAnimation*>(runtime->timelines[0].get());
+  // The target is the Fill, not a Layer — the case the dirty set cannot represent.
+  ASSERT_FALSE(tinted->resolvedTargets.empty());
+  EXPECT_NE(tinted->resolvedTargets[0].first->nodeType(), pagx::NodeType::Layer);
+
+  doc->notifyChange({layer}, false);
+  EXPECT_FALSE(tinted->targetsDirty)
+      << "editing the owning Layer must replay an animation driving one of its content nodes";
+}
+
+/**
  * Test case: Keyframe interpolation modes (None / Linear / Bezier / Hold)
  * and bezierIn / bezierOut attributes round-trip.
  */
@@ -7767,18 +8930,29 @@ PAGX_TEST(PAGXTest, ExternalPAGXCompositionSelfReferenceCycle) {
   ASSERT_EQ(paths.size(), 1u);
   EXPECT_EQ(paths[0], "a.pagx");
 
-  // a.pagx references itself through its only layer.
-  auto selfXML = MakeCompositionRefXML("a.pagx");
-  doc->loadFileData("a.pagx", MakePAGXData(selfXML));
-
-  // First load resolves the root layer's externalDoc; the self-reference inside it is only reached
-  // on the next pass, so drive the host loop until it converges.
-  int guard = 0;
-  while (!doc->getExternalFilePaths().empty() && guard < 10) {
-    doc->loadFileData("a.pagx", MakePAGXData(selfXML));
-    guard++;
-  }
+  std::string selfXML = R"(<pagx width="40" height="40">
+  <Layer id="backReference" composition="a.pagx">
+    <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">
+      <rect width="20" height="20" fill="#FF0000"/>
+    </svg>
+  </Layer>
+</pagx>)";
+  EXPECT_TRUE(doc->loadFileData("a.pagx", MakePAGXData(selfXML)));
+  ASSERT_NE(doc->layers[0]->externalDoc, nullptr);
+  auto child = doc->layers[0]->externalDoc;
+  auto* backReference = child->findNode<pagx::Layer>("backReference");
+  ASSERT_NE(backReference, nullptr);
   EXPECT_TRUE(doc->getExternalFilePaths().empty());
+  auto errorCount = doc->errors.size();
+  EXPECT_FALSE(doc->loadFileData("a.pagx", MakePAGXData(selfXML)));
+  EXPECT_EQ(doc->errors.size(), errorCount);
+  doc->applyLayout();
+  EXPECT_EQ(backReference->compositionFilePath, "a.pagx");
+  EXPECT_EQ(backReference->composition, nullptr);
+  EXPECT_EQ(backReference->externalDoc, nullptr);
+  EXPECT_FALSE(child->hasUnresolvedImports());
+  EXPECT_TRUE(child->mountedCompositions.empty());
+  EXPECT_NE(pagx::PAGXExporter::ToXML(*child).find("composition=\"a.pagx\""), std::string::npos);
 
   bool hasCycleError = false;
   for (const auto& error : doc->errors) {
@@ -8114,6 +9288,251 @@ PAGX_TEST(PAGXTest, Int64AttributeRejectsMalformedAndOutOfRange) {
   EXPECT_TRUE(hasRangeError);
 }
 
+/**
+ * Test case: a sibling <TextLayout/> (legacy exporter descriptor) is converted into a TextBox
+ * wrapping the preceding <Text>, instead of being rejected as an unknown element.
+ */
+PAGX_TEST(PAGXTest, LegacyTextLayoutSiblingConvertsToTextBox) {
+  std::string xml = R"(<pagx version="1.0" width="100" height="100">
+  <Layer>
+    <Text text="Hello"><GlyphRun fontSize="15" glyphs="1" positions="0,0"/></Text>
+    <TextLayout width="267" textAlign="center" lineHeight="1.2"/>
+  </Layer>
+</pagx>)";
+  auto doc = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_TRUE(doc != nullptr);
+  EXPECT_TRUE(doc->errors.empty());
+  ASSERT_EQ(doc->layers.size(), 1u);
+  ASSERT_EQ(doc->layers[0]->contents.size(), 1u);
+  auto* textBox = static_cast<pagx::TextBox*>(doc->layers[0]->contents[0]);
+  EXPECT_EQ(textBox->nodeType(), pagx::NodeType::TextBox);
+  ASSERT_EQ(textBox->elements.size(), 1u);
+  EXPECT_EQ(textBox->elements[0]->nodeType(), pagx::NodeType::Text);
+  EXPECT_FLOAT_EQ(textBox->width, 267.0f);
+  EXPECT_EQ(textBox->textAlign, pagx::TextAlign::Center);
+  EXPECT_FLOAT_EQ(textBox->lineHeight, 1.2f);
+}
+
+/**
+ * Test case: a <TextLayout/> without a preceding <Text> sibling is reported as an error and
+ * produces no content element.
+ */
+PAGX_TEST(PAGXTest, LegacyTextLayoutWithoutTextReportsError) {
+  std::string xml = R"(<pagx version="1.0" width="100" height="100">
+  <Layer>
+    <TextLayout width="267"/>
+  </Layer>
+</pagx>)";
+  auto doc = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_TRUE(doc != nullptr);
+  EXPECT_FALSE(doc->errors.empty());
+  bool hasTextLayoutError = false;
+  for (const auto& error : doc->errors) {
+    if (error.find("TextLayout") != std::string::npos) {
+      hasTextLayoutError = true;
+    }
+  }
+  EXPECT_TRUE(hasTextLayoutError);
+  ASSERT_EQ(doc->layers.size(), 1u);
+  EXPECT_TRUE(doc->layers[0]->contents.empty());
+}
+
+/**
+ * Test case: an internal Composition reference whose host Layer carries a <Timelines> driver
+ * builds and advances without crashing, and the nested layer is animated by its own binding.
+ */
+PAGX_TEST(PAGXTest, NestedCompositionTimelinesDriveAnimations) {
+  // Same XML as the driving case below but parsed-and-destroyed immediately, to cover the
+  // doc-teardown path that differs between native and wexception wasm builds.
+  {
+    auto xml = R"(<pagx width="640" height="500">
+  <Resources>
+    <Composition id="orbit" width="640" height="400">
+      <Layer id="ball" x="80" y="20" width="40" height="40">
+        <Rectangle width="40" height="40" roundness="20"/>
+        <Fill color="#F59E0B"/>
+      </Layer>
+      <Layer id="loopB" x="240" y="20" width="40" height="40">
+        <Rectangle width="40" height="40" roundness="20"/>
+        <Fill id="fillLoopB" color="#3B82F6"/>
+      </Layer>
+      <Layer id="ppB" x="40" y="340" width="40" height="40">
+        <Rectangle width="40" height="40" roundness="8"/>
+        <Fill id="fillPpB" color="#10B981"/>
+      </Layer>
+    </Composition>
+  </Resources>
+  <Layer id="boxA" x="40" y="25" width="60" height="60">
+    <Rectangle width="60" height="60" roundness="10"/>
+    <Fill color="#3B82F6"/>
+  </Layer>
+  <Layer x="0" y="90" composition="@orbit">
+    <Timelines>
+      <Animation ref="@bobAnim" playing="true"/>
+      <Animation ref="@gradAnim" playing="true"/>
+      <Animation ref="@ppAnim" playing="true"/>
+    </Timelines>
+  </Layer>
+  <Animations>
+    <Animation id="slideAnim" duration="180" frameRate="60" loop="once">
+      <Object target="boxA">
+        <Channel name="x" type="float">
+          <Key time="0" value="40" interpolation="linear"/>
+          <Key time="180" value="352"/>
+        </Channel>
+      </Object>
+    </Animation>
+    <Animation id="bobAnim" duration="120" frameRate="60" loop="loop">
+      <Object target="ball">
+        <Channel name="y" type="float">
+          <Key time="0" value="20" interpolation="linear"/>
+          <Key time="60" value="100" interpolation="linear"/>
+          <Key time="120" value="20"/>
+        </Channel>
+      </Object>
+    </Animation>
+    <Animation id="gradAnim" duration="300" frameRate="60" loop="loop">
+      <Object target="loopB">
+        <Channel name="y" type="float">
+          <Key time="0" value="20" interpolation="linear"/>
+          <Key time="150" value="100" interpolation="linear"/>
+          <Key time="300" value="20"/>
+        </Channel>
+      </Object>
+      <Object target="fillLoopB">
+        <Channel name="color" type="color">
+          <Key time="0" value="#3B82F6" interpolation="linear"/>
+          <Key time="150" value="#EC4899" interpolation="linear"/>
+          <Key time="300" value="#3B82F6"/>
+        </Channel>
+      </Object>
+    </Animation>
+    <Animation id="ppAnim" duration="360" frameRate="60" loop="pingPong">
+      <Object target="ppB">
+        <Channel name="x" type="float">
+          <Key time="0" value="40" interpolation="linear"/>
+          <Key time="360" value="560"/>
+        </Channel>
+      </Object>
+      <Object target="fillPpB">
+        <Channel name="color" type="color">
+          <Key time="0" value="#10B981" interpolation="linear"/>
+          <Key time="360" value="#F59E0B"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+</pagx>)";
+    auto doc = pagx::PAGXImporter::FromXML(xml);
+    ASSERT_TRUE(doc != nullptr);
+    EXPECT_TRUE(doc->errors.empty());
+  }  // doc destroyed here while still holding nested-composition timelines.
+
+  auto xml = R"(<pagx width="640" height="500">
+  <Resources>
+    <Composition id="orbit" width="640" height="400">
+      <Layer id="ball" x="80" y="20" width="40" height="40">
+        <Rectangle width="40" height="40" roundness="20"/>
+        <Fill color="#F59E0B"/>
+      </Layer>
+      <Layer id="loopB" x="240" y="20" width="40" height="40">
+        <Rectangle width="40" height="40" roundness="20"/>
+        <Fill id="fillLoopB" color="#3B82F6"/>
+      </Layer>
+      <Layer id="ppB" x="40" y="340" width="40" height="40">
+        <Rectangle width="40" height="40" roundness="8"/>
+        <Fill id="fillPpB" color="#10B981"/>
+      </Layer>
+    </Composition>
+  </Resources>
+  <Layer id="boxA" x="40" y="25" width="60" height="60">
+    <Rectangle width="60" height="60" roundness="10"/>
+    <Fill color="#3B82F6"/>
+  </Layer>
+  <Layer x="0" y="90" composition="@orbit">
+    <Timelines>
+      <Animation ref="@bobAnim" playing="true"/>
+      <Animation ref="@gradAnim" playing="true"/>
+      <Animation ref="@ppAnim" playing="true"/>
+    </Timelines>
+  </Layer>
+  <Animations>
+    <Animation id="slideAnim" duration="180" frameRate="60" loop="once">
+      <Object target="boxA">
+        <Channel name="x" type="float">
+          <Key time="0" value="40" interpolation="linear"/>
+          <Key time="180" value="352"/>
+        </Channel>
+      </Object>
+    </Animation>
+    <Animation id="bobAnim" duration="120" frameRate="60" loop="loop">
+      <Object target="ball">
+        <Channel name="y" type="float">
+          <Key time="0" value="20" interpolation="linear"/>
+          <Key time="60" value="100" interpolation="linear"/>
+          <Key time="120" value="20"/>
+        </Channel>
+      </Object>
+    </Animation>
+    <Animation id="gradAnim" duration="300" frameRate="60" loop="loop">
+      <Object target="loopB">
+        <Channel name="y" type="float">
+          <Key time="0" value="20" interpolation="linear"/>
+          <Key time="150" value="100" interpolation="linear"/>
+          <Key time="300" value="20"/>
+        </Channel>
+      </Object>
+      <Object target="fillLoopB">
+        <Channel name="color" type="color">
+          <Key time="0" value="#3B82F6" interpolation="linear"/>
+          <Key time="150" value="#EC4899" interpolation="linear"/>
+          <Key time="300" value="#3B82F6"/>
+        </Channel>
+      </Object>
+    </Animation>
+    <Animation id="ppAnim" duration="360" frameRate="60" loop="pingPong">
+      <Object target="ppB">
+        <Channel name="x" type="float">
+          <Key time="0" value="40" interpolation="linear"/>
+          <Key time="360" value="560"/>
+        </Channel>
+      </Object>
+      <Object target="fillPpB">
+        <Channel name="color" type="color">
+          <Key time="0" value="#10B981" interpolation="linear"/>
+          <Key time="360" value="#F59E0B"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+</pagx>)";
+  auto doc = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_TRUE(doc != nullptr);
+  EXPECT_TRUE(doc->errors.empty());
+  doc->applyLayout();  // Mirror the viewer's load order: layout before scene construction.
+  auto scene = pagx::PAGScene::Make(doc);
+  ASSERT_TRUE(scene != nullptr);
+  // Mirror PAGXView::buildLayers: the default timeline comes from the scene and is driven by the
+  // view itself, while the scene tree advances the nested composition timelines.
+  auto defaultTimeline = scene->getDefaultTimeline();
+  ASSERT_TRUE(defaultTimeline != nullptr);
+  ASSERT_EQ(defaultTimeline->type(), pagx::TimelineType::Animation);
+  defaultTimeline->advanceAndApply(0);
+  scene->advanceAndApply(0);
+  defaultTimeline->advanceAndApply(500000);
+  scene->advanceAndApply(500000);  // 0.5s: ball should sit mid-bob at y=56.
+  auto& rootChildren = scene->rootComposition()->children;
+  ASSERT_EQ(rootChildren.size(), 2u);
+  ASSERT_EQ(rootChildren[1]->layerType(), pagx::LayerType::Composition);
+  ASSERT_EQ(rootChildren[1]->children.size(), 3u);
+  auto* ballRuntime = rootChildren[1]->children[0]->runtimeLayer.get();
+  ASSERT_TRUE(ballRuntime != nullptr);
+  EXPECT_FLOAT_EQ(ballRuntime->matrix().getTranslateY(), 60.0f);
+  auto surface = pagx::PAGSurface::MakeOffscreen(480, 160);
+  ASSERT_TRUE(surface != nullptr);
+  EXPECT_TRUE(scene->draw(surface));
+}
+
 PAGX_TEST(PAGXTest, HitTestSingleLayer) {
   auto doc = pagx::PAGXDocument::Make(200, 200);
   ASSERT_TRUE(doc != nullptr);
@@ -8285,6 +9704,140 @@ PAGX_TEST(PAGXTest, HitTestNestedPureContainer) {
 }
 
 /**
+ * Test case: the collection query always uses bounding boxes for quick selection, while shape
+ * accuracy is a per-layer test via PAGLayer::hitTestPoint(). The corner of an ellipse's bounding
+ * box is inside the box but outside the filled ellipse, so the two modes disagree there while
+ * agreeing at the centre.
+ */
+PAGX_TEST(PAGXTest, HitTestShapeVersusBounds) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  ASSERT_TRUE(doc != nullptr);
+
+  auto layer = doc->makeNode<pagx::Layer>("ellipseId");
+  layer->name = "Ellipse";
+  auto ellipse = doc->makeNode<pagx::Ellipse>();
+  ellipse->position = {50, 50};
+  ellipse->size = {100, 100};
+  auto fill = doc->makeNode<pagx::Fill>();
+  auto solid = doc->makeNode<pagx::SolidColor>();
+  solid->color = {1, 0, 0, 1};
+  fill->color = solid;
+  layer->contents.push_back(ellipse);
+  layer->contents.push_back(fill);
+  doc->layers.push_back(layer);
+
+  auto scene = pagx::PAGScene::Make(doc);
+  ASSERT_TRUE(scene != nullptr);
+
+  // (5, 5) is inside the 100x100 bounding box but outside the ellipse inscribed in it, so the
+  // collection query hits while the shape test on the returned handle misses.
+  auto boundsHits = scene->getLayersUnderPoint(5, 5);
+  ASSERT_FALSE(boundsHits.empty());
+  EXPECT_EQ(boundsHits[0]->name(), "Ellipse");
+  EXPECT_TRUE(boundsHits[0]->hitTestPoint(5, 5));
+  EXPECT_FALSE(boundsHits[0]->hitTestPoint(5, 5, true));
+
+  // The centre is inside the ellipse, so both modes hit the same layer.
+  auto centerHits = scene->getLayersUnderPoint(50, 50);
+  ASSERT_FALSE(centerHits.empty());
+  EXPECT_EQ(centerHits[0]->name(), "Ellipse");
+  EXPECT_TRUE(centerHits[0]->hitTestPoint(50, 50, true));
+}
+
+/**
+ * Test case: the result is ordered deepest hit first and every ancestor of the hit layer follows
+ * it, ending at the root composition. Callers such as editor selection rely on that order.
+ */
+PAGX_TEST(PAGXTest, HitTestAncestorChainOrder) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  ASSERT_TRUE(doc != nullptr);
+
+  auto container = doc->makeNode<pagx::Layer>("containerId");
+  container->name = "Container";
+  container->width = 200;
+  container->height = 200;
+
+  auto leaf = doc->makeNode<pagx::Layer>("leafId");
+  leaf->name = "Leaf";
+  auto rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {50, 50};
+  rect->size = {60, 60};
+  auto fill = doc->makeNode<pagx::Fill>();
+  auto solid = doc->makeNode<pagx::SolidColor>();
+  solid->color = {0, 1, 0, 1};
+  fill->color = solid;
+  leaf->contents.push_back(rect);
+  leaf->contents.push_back(fill);
+
+  container->children = {leaf};
+  doc->layers.push_back(container);
+
+  auto scene = pagx::PAGScene::Make(doc);
+  ASSERT_TRUE(scene != nullptr);
+
+  auto hits = scene->getLayersUnderPoint(70, 70);
+  ASSERT_EQ(hits.size(), 3u);
+  EXPECT_EQ(hits[0]->name(), "Leaf");
+  EXPECT_EQ(hits[1]->name(), "Container");
+  EXPECT_EQ(hits[2].get(), static_cast<pagx::PAGLayer*>(scene->rootComposition().get()));
+
+  // A container with no content of its own is not hit by itself, so a point outside the leaf's
+  // rect misses the whole tree even though it is inside the container's box.
+  EXPECT_TRUE(scene->getLayersUnderPoint(150, 150).empty());
+}
+
+/**
+ * Test case: a layer whose mask does not cover the point is skipped together with its subtree, so
+ * the point does not hit the layer's own content even though it falls inside its bounding box.
+ */
+PAGX_TEST(PAGXTest, HitTestMaskGating) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  ASSERT_TRUE(doc != nullptr);
+
+  // The mask is a normal layer in the document; it covers the left half only.
+  auto maskLayer = doc->makeNode<pagx::Layer>("maskId");
+  maskLayer->name = "Mask";
+  auto maskRect = doc->makeNode<pagx::Rectangle>();
+  maskRect->position = {50, 100};
+  maskRect->size = {100, 200};
+  auto maskFill = doc->makeNode<pagx::Fill>();
+  auto maskSolid = doc->makeNode<pagx::SolidColor>();
+  maskSolid->color = {1, 1, 1, 1};
+  maskFill->color = maskSolid;
+  maskLayer->contents.push_back(maskRect);
+  maskLayer->contents.push_back(maskFill);
+
+  auto target = doc->makeNode<pagx::Layer>("targetId");
+  target->name = "Target";
+  auto rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {100, 100};
+  rect->size = {200, 200};
+  auto fill = doc->makeNode<pagx::Fill>();
+  auto solid = doc->makeNode<pagx::SolidColor>();
+  solid->color = {0, 0, 1, 1};
+  fill->color = solid;
+  target->contents.push_back(rect);
+  target->contents.push_back(fill);
+  target->mask = maskLayer;
+
+  // The target is added last so it paints above the mask and is tested first.
+  doc->layers.push_back(maskLayer);
+  doc->layers.push_back(target);
+
+  auto scene = pagx::PAGScene::Make(doc);
+  ASSERT_TRUE(scene != nullptr);
+
+  // Inside the mask's left half the target is hit.
+  auto inside = scene->getLayersUnderPoint(25, 100);
+  ASSERT_FALSE(inside.empty());
+  EXPECT_EQ(inside[0]->name(), "Target");
+
+  // Outside the mask the target's own content is gated away, so nothing is hit: the mask layer's
+  // content does not cover that point either.
+  EXPECT_TRUE(scene->getLayersUnderPoint(175, 100).empty());
+}
+
+/**
  * Test case: when two layers reference the same Composition, each builds an independent runtime
  * composition instance with its own reverse map. Both instances are present and a hit resolves the
  * shared child through the composition subtree, confirming per-instance reverse maps are built and
@@ -8382,6 +9935,183 @@ PAGX_TEST(PAGXTest, HitTestGlobalMatrix) {
   EXPECT_FLOAT_EQ(matrix.d, 2.0f);
   EXPECT_FLOAT_EQ(matrix.tx, 70.0f);
   EXPECT_FLOAT_EQ(matrix.ty, 45.0f);
+}
+
+static void CollectRuntimeLayerMap(
+    const std::shared_ptr<pagx::PAGLayer>& layer,
+    std::unordered_map<const tgfx::Layer*, pagx::PAGLayer*>* registry) {
+  if (layer == nullptr) {
+    return;
+  }
+  if (layer->runtimeLayer != nullptr) {
+    (*registry)[layer->runtimeLayer.get()] = layer.get();
+  }
+  for (const auto& child : layer->getChildren()) {
+    CollectRuntimeLayerMap(child, registry);
+  }
+}
+
+static std::vector<pagx::PAGLayer*> BaseEquivalentHits(
+    const std::shared_ptr<pagx::PAGScene>& scene,
+    const std::unordered_map<const tgfx::Layer*, pagx::PAGLayer*>& registry, float surfaceX,
+    float surfaceY) {
+  // Probe the tgfx runtime tree directly and map hits back through an independent runtime-layer
+  // to PAGLayer table. The scene uses the same tgfx probe, so this locks the mapping and ordering
+  // rather than comparing two different traversal implementations.
+  std::vector<pagx::PAGLayer*> expected = {};
+  auto* rootRuntime = scene->rootComposition()->runtimeLayer.get();
+  if (rootRuntime == nullptr) {
+    return expected;
+  }
+  float rootX = 0;
+  float rootY = 0;
+  if (!scene->surfaceToRoot(surfaceX, surfaceY, &rootX, &rootY)) {
+    return expected;
+  }
+  for (const auto& runtimeHit : rootRuntime->getLayersUnderPoint(rootX, rootY)) {
+    auto it = registry.find(runtimeHit.get());
+    if (it != registry.end()) {
+      expected.push_back(it->second);
+    }
+  }
+  return expected;
+}
+
+static pagx::Layer* MakeHitEquivalenceRectLayer(pagx::PAGXDocument* doc, const std::string& name,
+                                                float x, float y, float width, float height,
+                                                pagx::Color color) {
+  auto layer = doc->makeNode<pagx::Layer>();
+  layer->name = name;
+  layer->matrix = pagx::Matrix::Translate(x, y);
+  auto rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {0, 0};
+  rect->size = {width, height};
+  auto fill = doc->makeNode<pagx::Fill>();
+  auto solid = doc->makeNode<pagx::SolidColor>();
+  solid->color = color;
+  fill->color = solid;
+  layer->contents.push_back(rect);
+  layer->contents.push_back(fill);
+  return layer;
+}
+
+static void ExpectTwoArgMatchesBase(const std::shared_ptr<pagx::PAGXDocument>& doc,
+                                    const char* scenario, pagx::FontConfig* fontConfig) {
+  SCOPED_TRACE(scenario);
+  doc->applyLayout(fontConfig);
+  auto scene = pagx::PAGScene::Make(doc);
+  ASSERT_TRUE(scene != nullptr);
+  std::unordered_map<const tgfx::Layer*, pagx::PAGLayer*> registry = {};
+  CollectRuntimeLayerMap(scene->rootComposition(), &registry);
+  ASSERT_FALSE(registry.empty());
+  size_t hitCount = 0;
+  for (int y = 10; y < 200; y += 20) {
+    for (int x = 10; x < 200; x += 20) {
+      auto pointX = static_cast<float>(x);
+      auto pointY = static_cast<float>(y);
+      auto expected = BaseEquivalentHits(scene, registry, pointX, pointY);
+      auto actual = scene->getLayersUnderPoint(pointX, pointY);
+      ASSERT_EQ(actual.size(), expected.size()) << "point (" << x << ", " << y << ")";
+      for (size_t index = 0; index < actual.size(); ++index) {
+        EXPECT_EQ(actual[index].get(), expected[index])
+            << "point (" << x << ", " << y << ") index " << index;
+        EXPECT_EQ(actual[index]->name(), expected[index]->name());
+        EXPECT_EQ(actual[index]->id(), expected[index]->id());
+      }
+      if (!actual.empty()) {
+        hitCount++;
+      }
+    }
+  }
+  EXPECT_TRUE(hitCount > 0);
+}
+
+/**
+ * Test case: getLayersUnderPoint maps the tgfx bounding-box probe back one-to-one, in order, for
+ * the content and layer states that affect hit testing: shaped text, stroke-only geometry,
+ * transparent fills, scrollRect clipping, masks and nested containers. Each scenario is sampled
+ * over a grid of hit and miss points, and every result is compared by handle, order, name and id
+ * against an independent probe of the runtime tree.
+ */
+PAGX_TEST(PAGXTest, HitTestTwoArgEquivalentToBase) {
+  pagx::FontConfig fontConfig;
+  for (const auto& fontPath : GetFallbackFontPaths()) {
+    fontConfig.addFallbackFont(fontPath, 0);
+  }
+
+  {
+    auto doc = pagx::PAGXDocument::Make(200, 200);
+    auto textLayer = MakeTextLayer(doc.get(), "Hello", 24, {0, 0, 0, 1});
+    textLayer->name = "Text";
+    textLayer->matrix = pagx::Matrix::Translate(20, 40);
+    doc->layers.push_back(textLayer);
+    ExpectTwoArgMatchesBase(doc, "text", &fontConfig);
+  }
+
+  {
+    auto doc = pagx::PAGXDocument::Make(200, 200);
+    auto strokeLayer = doc->makeNode<pagx::Layer>();
+    strokeLayer->name = "Stroke";
+    strokeLayer->matrix = pagx::Matrix::Translate(30, 30);
+    auto rect = doc->makeNode<pagx::Rectangle>();
+    rect->position = {0, 0};
+    rect->size = {100, 100};
+    auto stroke = doc->makeNode<pagx::Stroke>();
+    auto strokeColor = doc->makeNode<pagx::SolidColor>();
+    strokeColor->color = {0, 0, 1, 1};
+    stroke->color = strokeColor;
+    stroke->width = 8;
+    strokeLayer->contents.push_back(rect);
+    strokeLayer->contents.push_back(stroke);
+    doc->layers.push_back(strokeLayer);
+    ExpectTwoArgMatchesBase(doc, "stroke", &fontConfig);
+  }
+
+  {
+    auto doc = pagx::PAGXDocument::Make(200, 200);
+    doc->layers.push_back(
+        MakeHitEquivalenceRectLayer(doc.get(), "Transparent", 30, 30, 100, 100, {1, 0, 0, 0.25f}));
+    ExpectTwoArgMatchesBase(doc, "transparent fill", &fontConfig);
+  }
+
+  {
+    auto doc = pagx::PAGXDocument::Make(200, 200);
+    auto scrollLayer = doc->makeNode<pagx::Layer>();
+    scrollLayer->name = "Scroll";
+    scrollLayer->width = 200;
+    scrollLayer->height = 200;
+    scrollLayer->hasScrollRect = true;
+    scrollLayer->scrollRect = pagx::Rect::MakeXYWH(20, 20, 100, 100);
+    scrollLayer->children.push_back(
+        MakeHitEquivalenceRectLayer(doc.get(), "ScrollChild", 30, 30, 100, 100, {0, 1, 0, 1}));
+    doc->layers.push_back(scrollLayer);
+    ExpectTwoArgMatchesBase(doc, "scrollRect", &fontConfig);
+  }
+
+  {
+    auto doc = pagx::PAGXDocument::Make(200, 200);
+    auto maskLayer = MakeHitEquivalenceRectLayer(doc.get(), "Mask", 20, 20, 50, 100, {1, 1, 1, 1});
+    auto maskedLayer =
+        MakeHitEquivalenceRectLayer(doc.get(), "Masked", 20, 20, 100, 100, {0, 0, 1, 1});
+    maskedLayer->mask = maskLayer;
+    doc->layers.push_back(maskLayer);
+    doc->layers.push_back(maskedLayer);
+    ExpectTwoArgMatchesBase(doc, "mask", &fontConfig);
+  }
+
+  {
+    auto doc = pagx::PAGXDocument::Make(200, 200);
+    auto container = doc->makeNode<pagx::Layer>();
+    container->name = "Container";
+    container->width = 200;
+    container->height = 200;
+    container->children.push_back(
+        MakeHitEquivalenceRectLayer(doc.get(), "Leaf", 40, 40, 100, 100, {0, 1, 0, 1}));
+    doc->layers.push_back(container);
+    doc->layers.push_back(
+        MakeHitEquivalenceRectLayer(doc.get(), "Sibling", 100, 100, 100, 100, {1, 0, 1, 1}));
+    ExpectTwoArgMatchesBase(doc, "nested container", &fontConfig);
+  }
 }
 
 static pagx::Layer* MakeTestLayer(pagx::PAGXDocument* doc, float x, float y, float fillR,
@@ -15726,5 +17456,1404 @@ PAGX_TEST(PAGXTest, TextReshapeDemoAnimationAndViewModel) {
   EXPECT_GT(vmWidthAfterSize, vmWidthAfter) << "viewmodel did not reshape vmText fontSize to 60";
 }
 
+namespace {
+
+// Independent TGFX description of one shadow style used by the spread reference renders. The
+// reference path builds tgfx layers directly and never goes through LayerBuilder, so a PAGX
+// mapping bug cannot hide behind a shared conversion helper.
+struct ShadowSpreadReferenceStyle {
+  bool inner = false;
+  float offsetX = 0.0f;
+  float offsetY = 0.0f;
+  float blurX = 0.0f;
+  float blurY = 0.0f;
+  float spread = 0.0f;
+  tgfx::Color color = tgfx::Color::Black();
+  bool showBehindLayer = true;
+  bool excludeChildEffects = false;
+};
+
+struct ShadowSpreadReferenceShape {
+  bool ellipse = false;
+  float layerX = 0.0f;
+  float layerY = 0.0f;
+  float centerX = 0.0f;
+  float centerY = 0.0f;
+  float width = 0.0f;
+  float height = 0.0f;
+  float roundness = 0.0f;
+  tgfx::Color fill = tgfx::Color::White();
+};
+
+static std::shared_ptr<tgfx::LayerStyle> MakeReferenceShadowStyle(
+    const ShadowSpreadReferenceStyle& style) {
+  std::shared_ptr<tgfx::LayerStyle> result = nullptr;
+  if (style.inner) {
+    auto inner = tgfx::InnerShadowStyle::Make(style.offsetX, style.offsetY, style.blurX,
+                                              style.blurY, style.color);
+    inner->setSpread(style.spread);
+    result = inner;
+  } else {
+    auto drop = tgfx::DropShadowStyle::Make(style.offsetX, style.offsetY, style.blurX, style.blurY,
+                                            style.color, style.showBehindLayer);
+    drop->setSpread(style.spread);
+    result = drop;
+  }
+  if (style.excludeChildEffects) {
+    result->setExcludeChildEffects(true);
+  }
+  return result;
+}
+
+static std::shared_ptr<tgfx::VectorElement> MakeReferenceShadowGeometry(
+    const ShadowSpreadReferenceShape& shape) {
+  if (shape.ellipse) {
+    auto ellipse = tgfx::Ellipse::Make();
+    ellipse->setPosition(tgfx::Point::Make(shape.centerX, shape.centerY));
+    ellipse->setSize(tgfx::Size(shape.width, shape.height));
+    return ellipse;
+  }
+  auto rect = tgfx::Rectangle::Make();
+  rect->setPosition(tgfx::Point::Make(shape.centerX, shape.centerY));
+  rect->setSize(tgfx::Size(shape.width, shape.height));
+  rect->setRoundness(shape.roundness);
+  return rect;
+}
+
+static std::shared_ptr<tgfx::VectorLayer> MakeReferenceShadowLayer(
+    const ShadowSpreadReferenceShape& shape,
+    const std::vector<ShadowSpreadReferenceStyle>& styles) {
+  auto layer = tgfx::VectorLayer::Make();
+  auto fill = tgfx::FillStyle::Make(tgfx::SolidColor::Make(shape.fill));
+  layer->setContents({MakeReferenceShadowGeometry(shape), fill});
+  std::vector<std::shared_ptr<tgfx::LayerStyle>> tgfxStyles;
+  tgfxStyles.reserve(styles.size());
+  for (const auto& style : styles) {
+    tgfxStyles.push_back(MakeReferenceShadowStyle(style));
+  }
+  if (!tgfxStyles.empty()) {
+    layer->setLayerStyles(tgfxStyles);
+  }
+  if (shape.layerX != 0 || shape.layerY != 0) {
+    layer->setMatrix(tgfx::Matrix::MakeTrans(shape.layerX, shape.layerY));
+  }
+  return layer;
+}
+
+static std::shared_ptr<tgfx::Surface> RenderReferenceShadowScene(
+    tgfx::Context* context, int surfaceWidth, int surfaceHeight, float contentWidth,
+    float contentHeight, float zoomScale, const std::vector<std::shared_ptr<tgfx::Layer>>& layers) {
+  auto surface = tgfx::Surface::Make(context, surfaceWidth, surfaceHeight);
+  if (surface == nullptr) {
+    return nullptr;
+  }
+  auto root = tgfx::Layer::Make();
+  root->setScrollRect(tgfx::Rect::MakeWH(contentWidth, contentHeight));
+  for (const auto& layer : layers) {
+    root->addChild(layer);
+  }
+  tgfx::DisplayList displayList;
+  displayList.root()->addChild(root);
+  displayList.setZoomScale(zoomScale);
+  displayList.render(surface.get(), true);
+  return surface;
+}
+
+static std::vector<uint8_t> ReadReferenceSurfacePixels(
+    const std::shared_ptr<tgfx::Surface>& surface) {
+  std::vector<uint8_t> pixels = {};
+  if (surface == nullptr) {
+    return pixels;
+  }
+  const auto width = surface->width();
+  const auto height = surface->height();
+  const size_t rowBytes = static_cast<size_t>(width) * 4;
+  pixels.resize(rowBytes * static_cast<size_t>(height));
+  auto info = tgfx::ImageInfo::Make(width, height, tgfx::ColorType::RGBA_8888,
+                                    tgfx::AlphaType::Premultiplied, rowBytes);
+  if (!surface->readPixels(info, pixels.data())) {
+    pixels.clear();
+  }
+  return pixels;
+}
+
+static std::vector<uint8_t> ReadPAGXSurfacePixels(
+    const std::shared_ptr<pagx::PAGSurface>& surface) {
+  std::vector<uint8_t> pixels = {};
+  if (surface == nullptr) {
+    return pixels;
+  }
+  const size_t rowBytes = static_cast<size_t>(surface->width()) * 4;
+  pixels.resize(rowBytes * static_cast<size_t>(surface->height()));
+  if (!surface->readPixels(pixels.data(), rowBytes)) {
+    pixels.clear();
+  }
+  return pixels;
+}
+
+static int CountPixelDifferences(const std::vector<uint8_t>& first,
+                                 const std::vector<uint8_t>& second) {
+  if (first.empty() || first.size() != second.size()) {
+    return -1;
+  }
+  int count = 0;
+  for (size_t index = 0; index + 3 < first.size(); index += 4) {
+    if (first[index] != second[index] || first[index + 1] != second[index + 1] ||
+        first[index + 2] != second[index + 2] || first[index + 3] != second[index + 3]) {
+      count++;
+    }
+  }
+  return count;
+}
+
+static int CountOccurrences(const std::string& text, const std::string& token) {
+  int count = 0;
+  size_t position = text.find(token);
+  while (position != std::string::npos) {
+    count++;
+    position = text.find(token, position + token.size());
+  }
+  return count;
+}
+
+static std::shared_ptr<pagx::PAGXDocument> MakeShadowSpreadStyleDocument(float dropSpread,
+                                                                         float innerSpread) {
+  auto doc = pagx::PAGXDocument::Make(160, 160);
+  auto layer = doc->makeNode<pagx::Layer>("layer");
+  auto rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {80, 80};
+  rect->size = {80, 80};
+  rect->roundness = 12;
+  auto fill = doc->makeNode<pagx::Fill>();
+  auto solid = doc->makeNode<pagx::SolidColor>();
+  solid->color = {0.8f, 0.8f, 0.8f, 1.0f};
+  fill->color = solid;
+  layer->contents = {rect, fill};
+  auto drop = doc->makeNode<pagx::DropShadowStyle>("drop");
+  drop->offsetY = 8;
+  drop->blurX = 6;
+  drop->blurY = 6;
+  drop->spread = dropSpread;
+  drop->color = {0.0f, 0.0f, 0.0f, 0.6f};
+  auto inner = doc->makeNode<pagx::InnerShadowStyle>("inner");
+  inner->offsetY = 6;
+  inner->blurX = 5;
+  inner->blurY = 5;
+  inner->spread = innerSpread;
+  inner->color = {0.0f, 0.0f, 0.0f, 0.5f};
+  layer->styles = {drop, inner};
+  doc->layers.push_back(layer);
+  return doc;
+}
+
+static std::shared_ptr<tgfx::VectorLayer> MakeShadowSpreadStyleReferenceLayer(float dropSpread,
+                                                                              float innerSpread) {
+  ShadowSpreadReferenceShape shape;
+  shape.centerX = 80;
+  shape.centerY = 80;
+  shape.width = 80;
+  shape.height = 80;
+  shape.roundness = 12;
+  shape.fill = {0.8f, 0.8f, 0.8f, 1.0f};
+  ShadowSpreadReferenceStyle drop;
+  drop.offsetY = 8;
+  drop.blurX = 6;
+  drop.blurY = 6;
+  drop.spread = dropSpread;
+  drop.color = {0.0f, 0.0f, 0.0f, 0.6f};
+  ShadowSpreadReferenceStyle inner;
+  inner.inner = true;
+  inner.offsetY = 6;
+  inner.blurX = 5;
+  inner.blurY = 5;
+  inner.spread = innerSpread;
+  inner.color = {0.0f, 0.0f, 0.0f, 0.5f};
+  return MakeReferenceShadowLayer(shape, {drop, inner});
+}
+
+// Actual editor parameters for the three stacked inner shadows: light, upper dark, lower dark.
+static constexpr float THREE_SHADOW_SPREAD = -19.587f;
+static constexpr float THREE_SHADOW_OFFSET = 19.587f;
+static constexpr float THREE_SHADOW_LIGHT_BLUR = 7.34513f;
+static constexpr float THREE_SHADOW_DARK_BLUR = 2.44838f;
+static constexpr float THREE_SHADOW_PANEL_WIDTH = 23.5044f;
+static constexpr float THREE_SHADOW_PANEL_HEIGHT = 102.832f;
+static constexpr float THREE_SHADOW_PANEL_ROUNDNESS = 489.676f;
+static constexpr float THREE_SHADOW_LIGHT = 230.0f / 255.0f;
+static constexpr float THREE_SHADOW_DARK = 40.0f / 255.0f;
+
+static std::shared_ptr<pagx::PAGXDocument> MakeThreeInnerShadowDocument(bool withGlass,
+                                                                        bool zeroSpread) {
+  auto doc = pagx::PAGXDocument::Make(120, 160);
+
+  auto background = doc->makeNode<pagx::Layer>("background");
+  auto backgroundRect = doc->makeNode<pagx::Rectangle>();
+  backgroundRect->position = {60, 80};
+  backgroundRect->size = {120, 160};
+  auto backgroundFill = doc->makeNode<pagx::Fill>();
+  auto backgroundColor = doc->makeNode<pagx::SolidColor>();
+  backgroundColor->color = {1.0f, 1.0f, 1.0f, 1.0f};
+  backgroundFill->color = backgroundColor;
+  background->contents = {backgroundRect, backgroundFill};
+  doc->layers.push_back(background);
+
+  auto panel = doc->makeNode<pagx::Layer>("panel");
+  auto panelRect = doc->makeNode<pagx::Rectangle>();
+  panelRect->position = {60, 80};
+  panelRect->size = {THREE_SHADOW_PANEL_WIDTH, THREE_SHADOW_PANEL_HEIGHT};
+  panelRect->roundness = THREE_SHADOW_PANEL_ROUNDNESS;
+  auto panelFill = doc->makeNode<pagx::Fill>();
+  auto panelColor = doc->makeNode<pagx::SolidColor>();
+  panelColor->color = {0.0f, 0.0f, 0.0f, 0.004f};
+  panelFill->color = panelColor;
+  panel->contents = {panelRect, panelFill};
+
+  const float spread = zeroSpread ? 0.0f : THREE_SHADOW_SPREAD;
+  auto light = doc->makeNode<pagx::InnerShadowStyle>("lightShadow");
+  light->offsetY = THREE_SHADOW_OFFSET;
+  light->blurX = THREE_SHADOW_LIGHT_BLUR;
+  light->blurY = THREE_SHADOW_LIGHT_BLUR;
+  light->spread = spread;
+  light->color = {THREE_SHADOW_LIGHT, THREE_SHADOW_LIGHT, THREE_SHADOW_LIGHT, 1.0f};
+  light->excludeChildEffects = true;
+  panel->styles.push_back(light);
+
+  auto upperDark = doc->makeNode<pagx::InnerShadowStyle>("upperDarkShadow");
+  upperDark->offsetY = -THREE_SHADOW_OFFSET;
+  upperDark->blurX = THREE_SHADOW_DARK_BLUR;
+  upperDark->blurY = THREE_SHADOW_DARK_BLUR;
+  upperDark->spread = spread;
+  upperDark->color = {THREE_SHADOW_DARK, THREE_SHADOW_DARK, THREE_SHADOW_DARK, 1.0f};
+  upperDark->excludeChildEffects = true;
+  panel->styles.push_back(upperDark);
+
+  auto lowerDark = doc->makeNode<pagx::InnerShadowStyle>("lowerDarkShadow");
+  lowerDark->offsetY = THREE_SHADOW_OFFSET;
+  lowerDark->blurX = THREE_SHADOW_DARK_BLUR;
+  lowerDark->blurY = THREE_SHADOW_DARK_BLUR;
+  lowerDark->spread = spread;
+  lowerDark->color = {THREE_SHADOW_DARK, THREE_SHADOW_DARK, THREE_SHADOW_DARK, 1.0f};
+  lowerDark->excludeChildEffects = true;
+  panel->styles.push_back(lowerDark);
+
+  if (withGlass) {
+    auto glass = doc->makeNode<pagx::GlassStyle>("glass");
+    glass->refraction = 70;
+    glass->depth = 30;
+    glass->frost = 6;
+    glass->dispersion = 20;
+    glass->splay = 20;
+    glass->lightAngle = 0;
+    glass->lightIntensity = 25;
+    glass->excludeChildEffects = true;
+    panel->styles.push_back(glass);
+  }
+
+  doc->layers.push_back(panel);
+  return doc;
+}
+
+static std::vector<std::shared_ptr<tgfx::Layer>> MakeThreeInnerShadowReferenceLayers(
+    bool withGlass, bool zeroSpread) {
+  std::vector<std::shared_ptr<tgfx::Layer>> layers = {};
+
+  ShadowSpreadReferenceShape background;
+  background.centerX = 60;
+  background.centerY = 80;
+  background.width = 120;
+  background.height = 160;
+  background.fill = tgfx::Color::White();
+  layers.push_back(MakeReferenceShadowLayer(background, {}));
+
+  ShadowSpreadReferenceShape panel;
+  panel.centerX = 60;
+  panel.centerY = 80;
+  panel.width = THREE_SHADOW_PANEL_WIDTH;
+  panel.height = THREE_SHADOW_PANEL_HEIGHT;
+  panel.roundness = THREE_SHADOW_PANEL_ROUNDNESS;
+  panel.fill = {0.0f, 0.0f, 0.0f, 0.004f};
+
+  const float spread = zeroSpread ? 0.0f : THREE_SHADOW_SPREAD;
+  ShadowSpreadReferenceStyle light;
+  light.inner = true;
+  light.offsetY = THREE_SHADOW_OFFSET;
+  light.blurX = THREE_SHADOW_LIGHT_BLUR;
+  light.blurY = THREE_SHADOW_LIGHT_BLUR;
+  light.spread = spread;
+  light.color = {THREE_SHADOW_LIGHT, THREE_SHADOW_LIGHT, THREE_SHADOW_LIGHT, 1.0f};
+  light.excludeChildEffects = true;
+
+  ShadowSpreadReferenceStyle upperDark;
+  upperDark.inner = true;
+  upperDark.offsetY = -THREE_SHADOW_OFFSET;
+  upperDark.blurX = THREE_SHADOW_DARK_BLUR;
+  upperDark.blurY = THREE_SHADOW_DARK_BLUR;
+  upperDark.spread = spread;
+  upperDark.color = {THREE_SHADOW_DARK, THREE_SHADOW_DARK, THREE_SHADOW_DARK, 1.0f};
+  upperDark.excludeChildEffects = true;
+
+  ShadowSpreadReferenceStyle lowerDark = upperDark;
+  lowerDark.offsetY = THREE_SHADOW_OFFSET;
+
+  auto panelLayer = MakeReferenceShadowLayer(panel, {light, upperDark, lowerDark});
+  if (withGlass) {
+    auto styles = panelLayer->layerStyles();
+    auto glass = tgfx::GlassStyle::Make(70, 30, 6, 20, 20, 0, 25);
+    glass->setExcludeChildEffects(true);
+    styles.push_back(glass);
+    panelLayer->setLayerStyles(styles);
+  }
+  layers.push_back(panelLayer);
+  return layers;
+}
+
+// Closed-form region used by the spread oracle tests. Expected pixels come from geometry alone and
+// never from a TGFX render, so the checks hold the renderer to the spec instead of to itself. A zero
+// radius describes sharp corners measured with the Chebyshev distance, a positive radius describes a
+// rounded rect with Euclidean corners.
+struct SpreadOracleShape {
+  float left = 0.0f;
+  float top = 0.0f;
+  float right = 0.0f;
+  float bottom = 0.0f;
+  float radius = 0.0f;
+};
+
+struct SpreadOracleColor {
+  uint8_t red = 0;
+  uint8_t green = 0;
+  uint8_t blue = 0;
+  uint8_t alpha = 0;
+};
+
+struct SpreadImage {
+  int width = 0;
+  int height = 0;
+  std::vector<uint8_t> pixels = {};
+};
+
+// Pixel centers closer than SPREAD_ORACLE_MARGIN to an expected edge are left to anti-aliasing.
+static constexpr float SPREAD_ORACLE_MARGIN = 1.0f;
+static constexpr int SPREAD_ORACLE_TOLERANCE = 3;
+static constexpr SpreadOracleColor SPREAD_RED = {255, 0, 0, 255};
+static constexpr SpreadOracleColor SPREAD_BLUE = {0, 0, 255, 255};
+static constexpr SpreadOracleColor SPREAD_CLEAR = {0, 0, 0, 0};
+static constexpr SpreadOracleShape SPREAD_CANVAS = {0, 0, 200, 200, 0};
+
+// The 80x60 rounded rect (radius 10) centered in the 200x200 canvas, and the outline of its drop
+// shadow with offset (6, 10) and spread 12. The spread edges are exact. Corner rules are left to the
+// renderer, so the corners are only bounded between the concentric round outline (radius 10 + 12)
+// that must be covered and the sharp outline that must not be exceeded.
+static constexpr SpreadOracleShape SPREAD_CONTENT = {60, 70, 140, 130, 10};
+static constexpr SpreadOracleShape SPREAD_DROP_CORE = {54, 68, 158, 152, 22};
+static constexpr SpreadOracleShape SPREAD_DROP_HULL = {54, 68, 158, 152, 0};
+
+static SpreadOracleShape OutsetSpreadOracleShape(const SpreadOracleShape& shape, float distance,
+                                                 float radius) {
+  return {shape.left - distance, shape.top - distance, shape.right + distance,
+          shape.bottom + distance, radius};
+}
+
+static SpreadOracleShape ScaleSpreadOracleShape(const SpreadOracleShape& shape, float scale) {
+  return {shape.left * scale, shape.top * scale, shape.right * scale, shape.bottom * scale,
+          shape.radius * scale};
+}
+
+static float SpreadSignedDistance(const SpreadOracleShape& shape, float x, float y) {
+  auto halfWidth = (shape.right - shape.left) * 0.5f;
+  auto halfHeight = (shape.bottom - shape.top) * 0.5f;
+  auto distanceX = std::abs(x - shape.left - halfWidth) - halfWidth;
+  auto distanceY = std::abs(y - shape.top - halfHeight) - halfHeight;
+  if (shape.radius <= 0.0f) {
+    return std::max(distanceX, distanceY);
+  }
+  auto cornerX = distanceX + shape.radius;
+  auto cornerY = distanceY + shape.radius;
+  auto outside = std::hypot(std::max(cornerX, 0.0f), std::max(cornerY, 0.0f));
+  return outside + std::min(std::max(cornerX, cornerY), 0.0f) - shape.radius;
+}
+
+static size_t SpreadPixelOffset(const SpreadImage& image, int x, int y) {
+  return (static_cast<size_t>(y) * static_cast<size_t>(image.width) + static_cast<size_t>(x)) * 4;
+}
+
+static int SpreadPixelAlpha(const SpreadImage& image, int x, int y) {
+  return image.pixels[SpreadPixelOffset(image, x, y) + 3];
+}
+
+static std::string DescribeSpreadPixel(const SpreadImage& image, int x, int y) {
+  auto offset = SpreadPixelOffset(image, x, y);
+  return "(" + std::to_string(image.pixels[offset]) + ", " +
+         std::to_string(image.pixels[offset + 1]) + ", " +
+         std::to_string(image.pixels[offset + 2]) + ", " +
+         std::to_string(image.pixels[offset + 3]) + ")";
+}
+
+static bool SpreadPixelsMatch(const SpreadImage& actual, const SpreadImage& expected, int x,
+                              int y) {
+  auto offset = SpreadPixelOffset(actual, x, y);
+  for (size_t channel = 0; channel < 4; channel++) {
+    auto difference = static_cast<int>(actual.pixels[offset + channel]) -
+                      static_cast<int>(expected.pixels[offset + channel]);
+    if (std::abs(difference) > SPREAD_ORACLE_TOLERANCE) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static SpreadImage MakeSolidSpreadImage(int width, int height, const SpreadOracleColor& color) {
+  SpreadImage image = {width, height, {}};
+  image.pixels.resize(static_cast<size_t>(width) * static_cast<size_t>(height) * 4);
+  for (size_t index = 0; index < image.pixels.size(); index += 4) {
+    image.pixels[index] = color.red;
+    image.pixels[index + 1] = color.green;
+    image.pixels[index + 2] = color.blue;
+    image.pixels[index + 3] = color.alpha;
+  }
+  return image;
+}
+
+static std::string MakeSpreadXML(const std::string& layers) {
+  return R"(<pagx width="200" height="200">)" + layers + "</pagx>";
+}
+
+// Renders the XML with the test font registered as family "SpreadTest", so text never resolves to
+// a system font.
+static SpreadImage RenderSpreadImage(const std::string& xml, int width, int height,
+                                     float zoomScale) {
+  SpreadImage image = {};
+  auto doc = pagx::PAGXImporter::FromXML(xml);
+  if (doc == nullptr || !doc->errors.empty()) {
+    return image;
+  }
+  pagx::FontConfig fontConfig;
+  fontConfig.registerFont(ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf"), 0,
+                          "SpreadTest", "Regular");
+  doc->applyLayout(&fontConfig);
+  auto scene = pagx::PAGScene::Make(doc);
+  auto surface = pagx::PAGSurface::MakeOffscreen(width, height);
+  if (scene == nullptr || surface == nullptr) {
+    return image;
+  }
+  scene->getDisplayOptions()->setZoomScale(zoomScale);
+  if (!scene->draw(surface)) {
+    return image;
+  }
+  image.pixels = ReadPAGXSurfacePixels(surface);
+  image.width = width;
+  image.height = height;
+  return image;
+}
+
+// Returns the bounds of all pixels with non-zero alpha. The bounds are empty when nothing is drawn.
+static SpreadOracleShape FindSpreadInkBounds(const SpreadImage& image) {
+  auto left = image.width;
+  auto top = image.height;
+  auto right = 0;
+  auto bottom = 0;
+  for (int y = 0; y < image.height; y++) {
+    for (int x = 0; x < image.width; x++) {
+      if (SpreadPixelAlpha(image, x, y) == 0) {
+        continue;
+      }
+      left = std::min(left, x);
+      top = std::min(top, y);
+      right = std::max(right, x + 1);
+      bottom = std::max(bottom, y + 1);
+    }
+  }
+  return {static_cast<float>(left), static_cast<float>(top), static_cast<float>(right),
+          static_cast<float>(bottom), 0.0f};
+}
+
+// Expects every pixel whose center lies inside include and outside exclude by more than the
+// anti-aliasing margin to match the same pixel of expected. An empty region fails, so a check can
+// never pass vacuously.
+static void ExpectSpreadRegionMatches(const SpreadImage& actual, const SpreadImage& expected,
+                                      const SpreadOracleShape& include,
+                                      const SpreadOracleShape* exclude) {
+  ASSERT_EQ(actual.width, expected.width);
+  ASSERT_EQ(actual.height, expected.height);
+  ASSERT_EQ(actual.pixels.size(),
+            static_cast<size_t>(actual.width) * static_cast<size_t>(actual.height) * 4);
+  ASSERT_EQ(expected.pixels.size(), actual.pixels.size());
+  int checked = 0;
+  int mismatched = 0;
+  int firstX = -1;
+  int firstY = -1;
+  for (int y = 0; y < actual.height; y++) {
+    for (int x = 0; x < actual.width; x++) {
+      auto centerX = static_cast<float>(x) + 0.5f;
+      auto centerY = static_cast<float>(y) + 0.5f;
+      if (SpreadSignedDistance(include, centerX, centerY) >= -SPREAD_ORACLE_MARGIN) {
+        continue;
+      }
+      if (exclude != nullptr &&
+          SpreadSignedDistance(*exclude, centerX, centerY) <= SPREAD_ORACLE_MARGIN) {
+        continue;
+      }
+      checked++;
+      if (SpreadPixelsMatch(actual, expected, x, y)) {
+        continue;
+      }
+      if (mismatched == 0) {
+        firstX = x;
+        firstY = y;
+      }
+      mismatched++;
+    }
+  }
+  EXPECT_GT(checked, 0) << "the expected region is empty";
+  if (mismatched > 0) {
+    ADD_FAILURE() << mismatched << " of " << checked << " pixels mismatch, first at (" << firstX
+                  << ", " << firstY << "): actual " << DescribeSpreadPixel(actual, firstX, firstY)
+                  << ", expected " << DescribeSpreadPixel(expected, firstX, firstY);
+  }
+}
+
+static void ExpectSpreadRegionColor(const SpreadImage& actual, const SpreadOracleColor& color,
+                                    const SpreadOracleShape& include,
+                                    const SpreadOracleShape* exclude) {
+  auto expected = MakeSolidSpreadImage(actual.width, actual.height, color);
+  ExpectSpreadRegionMatches(actual, expected, include, exclude);
+}
+
+}  // namespace
+
+/**
+ * Test case: spread defaults to zero on both shadow style node types, stays zero for a missing or
+ * explicit zero XML attribute, is omitted from exported XML when zero, and a zero-spread render
+ * matches an independent TGFX reference.
+ */
+PAGX_TEST(PAGXTest, ShadowSpreadDefaults) {
+  auto doc = pagx::PAGXDocument::Make(160, 160);
+  auto drop = doc->makeNode<pagx::DropShadowStyle>("drop");
+  auto inner = doc->makeNode<pagx::InnerShadowStyle>("inner");
+  EXPECT_FLOAT_EQ(drop->spread, 0.0f);
+  EXPECT_FLOAT_EQ(inner->spread, 0.0f);
+  EXPECT_FLOAT_EQ(pagx::Default<pagx::DropShadowStyle>().spread, 0.0f);
+  EXPECT_FLOAT_EQ(pagx::Default<pagx::InnerShadowStyle>().spread, 0.0f);
+
+  const std::string xml =
+      R"(<pagx width="160" height="160">)"
+      R"(<Layer id="L"><Rectangle width="80" height="80" roundness="8"/><Fill color="#CCCCCC"/>)"
+      R"(<DropShadowStyle id="d" offsetY="8" blurX="6" blurY="6"/>)"
+      R"(<InnerShadowStyle id="i" offsetY="8" blurX="6" blurY="6" spread="0"/>)"
+      R"(</Layer></pagx>)";
+  auto reloaded = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_TRUE(reloaded != nullptr);
+  ASSERT_TRUE(reloaded->errors.empty());
+  auto* reloadedDrop = reloaded->findNode<pagx::DropShadowStyle>("d");
+  auto* reloadedInner = reloaded->findNode<pagx::InnerShadowStyle>("i");
+  ASSERT_TRUE(reloadedDrop != nullptr);
+  ASSERT_TRUE(reloadedInner != nullptr);
+  EXPECT_FLOAT_EQ(reloadedDrop->spread, 0.0f);
+  EXPECT_FLOAT_EQ(reloadedInner->spread, 0.0f);
+
+  auto exported = pagx::PAGXExporter::ToXML(*reloaded);
+  EXPECT_EQ(exported.find("spread="), std::string::npos);
+
+  auto scene = pagx::PAGScene::Make(reloaded);
+  ASSERT_TRUE(scene != nullptr);
+  auto surface = pagx::PAGSurface::MakeOffscreen(160, 160);
+  ASSERT_TRUE(surface != nullptr);
+  ASSERT_TRUE(scene->draw(surface));
+  auto pagxPixels = ReadPAGXSurfacePixels(surface);
+  ASSERT_FALSE(pagxPixels.empty());
+
+  ShadowSpreadReferenceShape shape;
+  shape.centerX = 40;
+  shape.centerY = 40;
+  shape.width = 80;
+  shape.height = 80;
+  shape.roundness = 8;
+  shape.fill = {0.8f, 0.8f, 0.8f, 1.0f};
+  ShadowSpreadReferenceStyle dropStyle;
+  dropStyle.offsetY = 8;
+  dropStyle.blurX = 6;
+  dropStyle.blurY = 6;
+  dropStyle.spread = 0.0f;
+  dropStyle.color = {0.0f, 0.0f, 0.0f, 1.0f};
+  ShadowSpreadReferenceStyle innerStyle = dropStyle;
+  innerStyle.inner = true;
+  auto referenceLayer = MakeReferenceShadowLayer(shape, {dropStyle, innerStyle});
+  std::vector<uint8_t> referencePixels;
+  {
+    pag::DeviceLockScope deviceLock;
+    ASSERT_TRUE(static_cast<bool>(deviceLock));
+    auto referenceSurface = RenderReferenceShadowScene(deviceLock.context(), 160, 160, 160, 160,
+                                                       1.0f, {referenceLayer});
+    ASSERT_TRUE(referenceSurface != nullptr);
+    referencePixels = ReadReferenceSurfacePixels(referenceSurface);
+  }
+  ASSERT_FALSE(referencePixels.empty());
+  EXPECT_EQ(CountPixelDifferences(pagxPixels, referencePixels), 0);
+}
+
+/**
+ * Test case: spread survives repeated XML export/import for positive, negative, fractional and
+ * default values on both shadow style types; non-zero values are written and zero is omitted.
+ */
+PAGX_TEST(PAGXTest, ShadowSpreadXMLRoundTrip) {
+  const float values[] = {8.0f, -8.0f, 2.25f, -19.587f, 0.0f};
+  for (float value : values) {
+    auto doc = pagx::PAGXDocument::Make(120, 80);
+    auto layer = doc->makeNode<pagx::Layer>("L");
+    auto rect = doc->makeNode<pagx::Rectangle>();
+    rect->position = {60, 40};
+    rect->size = {80, 60};
+    auto fill = doc->makeNode<pagx::Fill>();
+    auto solid = doc->makeNode<pagx::SolidColor>();
+    solid->color = {0.5f, 0.5f, 0.5f, 1.0f};
+    fill->color = solid;
+    layer->contents = {rect, fill};
+    auto drop = doc->makeNode<pagx::DropShadowStyle>("drop");
+    drop->offsetY = 4;
+    drop->spread = value;
+    auto inner = doc->makeNode<pagx::InnerShadowStyle>("inner");
+    inner->offsetY = 4;
+    inner->spread = value;
+    layer->styles = {drop, inner};
+    doc->layers.push_back(layer);
+
+    std::string xml = pagx::PAGXExporter::ToXML(*doc);
+    ASSERT_FALSE(xml.empty());
+    if (value == 0.0f) {
+      EXPECT_EQ(xml.find("spread="), std::string::npos);
+    } else {
+      EXPECT_EQ(CountOccurrences(xml, "spread="), 2);
+    }
+
+    for (int round = 0; round < 2; round++) {
+      auto reloaded = pagx::PAGXImporter::FromXML(xml);
+      ASSERT_TRUE(reloaded != nullptr) << "value " << value << " round " << round;
+      ASSERT_TRUE(reloaded->errors.empty()) << "value " << value << " round " << round;
+      auto* reloadedDrop = reloaded->findNode<pagx::DropShadowStyle>("drop");
+      auto* reloadedInner = reloaded->findNode<pagx::InnerShadowStyle>("inner");
+      ASSERT_TRUE(reloadedDrop != nullptr) << "round " << round;
+      ASSERT_TRUE(reloadedInner != nullptr) << "round " << round;
+      EXPECT_FLOAT_EQ(reloadedDrop->spread, value) << "round " << round;
+      EXPECT_FLOAT_EQ(reloadedInner->spread, value) << "round " << round;
+      xml = pagx::PAGXExporter::ToXML(*reloaded);
+      ASSERT_FALSE(xml.empty());
+    }
+  }
+}
+
+/**
+ * Test case: both shadow style types expose spread through the generic node channel API with the
+ * expected animatable flag, get/set/reset behavior, wrong-type rejection, and no layout flag;
+ * shadow filters and unrelated style types do not expose it.
+ */
+PAGX_TEST(PAGXTest, ShadowSpreadNodeChannels) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto drop = doc->makeNode<pagx::DropShadowStyle>("drop");
+  auto inner = doc->makeNode<pagx::InnerShadowStyle>("inner");
+
+  EXPECT_TRUE(pagx::ChannelExists(pagx::NodeType::DropShadowStyle, "spread"));
+  EXPECT_TRUE(pagx::ChannelExists(pagx::NodeType::InnerShadowStyle, "spread"));
+  EXPECT_TRUE(pagx::IsAnimatableChannel(pagx::NodeType::DropShadowStyle, "spread"));
+  EXPECT_TRUE(pagx::IsAnimatableChannel(pagx::NodeType::InnerShadowStyle, "spread"));
+  EXPECT_FALSE(pagx::RequiresLayout(pagx::NodeType::DropShadowStyle, "spread"));
+  EXPECT_FALSE(pagx::RequiresLayout(pagx::NodeType::InnerShadowStyle, "spread"));
+
+  const auto dropChannels = pagx::ListChannels(pagx::NodeType::DropShadowStyle);
+  EXPECT_NE(std::find(dropChannels.begin(), dropChannels.end(), "spread"), dropChannels.end());
+  const auto innerChannels = pagx::ListChannels(pagx::NodeType::InnerShadowStyle);
+  EXPECT_NE(std::find(innerChannels.begin(), innerChannels.end(), "spread"), innerChannels.end());
+
+  const auto& dropTable = pagx::ChannelsFor(pagx::NodeType::DropShadowStyle);
+  bool sawDropSpread = false;
+  for (const auto& channel : dropTable) {
+    if (std::strcmp(channel.channel, "spread") != 0) {
+      continue;
+    }
+    sawDropSpread = true;
+    EXPECT_TRUE(pagx::HasFlag(channel.flags, pagx::ChannelFlags::Animatable));
+    EXPECT_FALSE(pagx::HasFlag(channel.flags, pagx::ChannelFlags::RequiresLayout));
+  }
+  EXPECT_TRUE(sawDropSpread);
+
+  pagx::KeyValue out;
+  EXPECT_TRUE(pagx::GetNodeChannel(drop, "spread", &out));
+  EXPECT_FLOAT_EQ(std::get<float>(out), 0.0f);
+  EXPECT_TRUE(pagx::SetNodeChannel(drop, "spread", pagx::KeyValue(-19.587f)));
+  EXPECT_FLOAT_EQ(drop->spread, -19.587f);
+  EXPECT_TRUE(pagx::GetNodeChannel(drop, "spread", &out));
+  EXPECT_FLOAT_EQ(std::get<float>(out), -19.587f);
+  EXPECT_FALSE(pagx::SetNodeChannel(drop, "spread", pagx::KeyValue(std::string("x"))));
+  EXPECT_FLOAT_EQ(drop->spread, -19.587f);
+  EXPECT_TRUE(pagx::ResetNodeChannel(drop, "spread"));
+  EXPECT_FLOAT_EQ(drop->spread, 0.0f);
+
+  EXPECT_TRUE(pagx::SetNodeChannel(inner, "spread", pagx::KeyValue(2.25f)));
+  EXPECT_FLOAT_EQ(inner->spread, 2.25f);
+  EXPECT_TRUE(pagx::ResetNodeChannel(inner, "spread"));
+  EXPECT_FLOAT_EQ(inner->spread, 0.0f);
+
+  auto dropFilter = doc->makeNode<pagx::DropShadowFilter>("dropFilter");
+  auto innerFilter = doc->makeNode<pagx::InnerShadowFilter>("innerFilter");
+  auto glass = doc->makeNode<pagx::GlassStyle>("glass");
+  auto noise = doc->makeNode<pagx::NoiseStyle>("noise");
+  EXPECT_FALSE(pagx::ChannelExists(pagx::NodeType::DropShadowFilter, "spread"));
+  EXPECT_FALSE(pagx::ChannelExists(pagx::NodeType::InnerShadowFilter, "spread"));
+  EXPECT_FALSE(pagx::ChannelExists(pagx::NodeType::GlassStyle, "spread"));
+  EXPECT_FALSE(pagx::ChannelExists(pagx::NodeType::NoiseStyle, "spread"));
+  EXPECT_FALSE(pagx::SetNodeChannel(dropFilter, "spread", pagx::KeyValue(4.0f)));
+  EXPECT_FALSE(pagx::SetNodeChannel(innerFilter, "spread", pagx::KeyValue(4.0f)));
+  EXPECT_FALSE(pagx::SetNodeChannel(glass, "spread", pagx::KeyValue(4.0f)));
+  EXPECT_FALSE(pagx::SetNodeChannel(noise, "spread", pagx::KeyValue(4.0f)));
+  EXPECT_FALSE(pagx::GetNodeChannel(dropFilter, "spread", &out));
+  EXPECT_FALSE(pagx::IsAnimatableChannel(pagx::NodeType::DropShadowFilter, "spread"));
+}
+
+/**
+ * Test case: a directly built document, an XML reloaded document and the checked-in
+ * shadow_spread.pagx resource all pass the authored spread into the TGFX shadow styles.
+ */
+PAGX_TEST(PAGXTest, ShadowSpreadSceneBuild) {
+  auto doc = MakeShadowSpreadStyleDocument(8.0f, -6.0f);
+  auto scene = pagx::PAGScene::Make(doc);
+  ASSERT_TRUE(scene != nullptr);
+  auto* binding = scene->mutableBinding();
+  ASSERT_TRUE(binding != nullptr);
+  auto* dropNode = doc->findNode<pagx::DropShadowStyle>("drop");
+  auto* innerNode = doc->findNode<pagx::InnerShadowStyle>("inner");
+  ASSERT_TRUE(dropNode != nullptr);
+  ASSERT_TRUE(innerNode != nullptr);
+  auto tgfxDrop = binding->get<tgfx::DropShadowStyle>(dropNode);
+  auto tgfxInner = binding->get<tgfx::InnerShadowStyle>(innerNode);
+  ASSERT_TRUE(tgfxDrop != nullptr);
+  ASSERT_TRUE(tgfxInner != nullptr);
+  EXPECT_FLOAT_EQ(tgfxDrop->spread(), 8.0f);
+  EXPECT_FLOAT_EQ(tgfxInner->spread(), -6.0f);
+
+  auto xml = pagx::PAGXExporter::ToXML(*doc);
+  auto reloaded = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_TRUE(reloaded != nullptr);
+  ASSERT_TRUE(reloaded->errors.empty());
+  auto reloadedScene = pagx::PAGScene::Make(reloaded);
+  ASSERT_TRUE(reloadedScene != nullptr);
+  auto* reloadedBinding = reloadedScene->mutableBinding();
+  ASSERT_TRUE(reloadedBinding != nullptr);
+  auto* reloadedDrop = reloaded->findNode<pagx::DropShadowStyle>("drop");
+  auto* reloadedInner = reloaded->findNode<pagx::InnerShadowStyle>("inner");
+  ASSERT_TRUE(reloadedDrop != nullptr);
+  ASSERT_TRUE(reloadedInner != nullptr);
+  auto reloadedTgfxDrop = reloadedBinding->get<tgfx::DropShadowStyle>(reloadedDrop);
+  auto reloadedTgfxInner = reloadedBinding->get<tgfx::InnerShadowStyle>(reloadedInner);
+  ASSERT_TRUE(reloadedTgfxDrop != nullptr);
+  ASSERT_TRUE(reloadedTgfxInner != nullptr);
+  EXPECT_FLOAT_EQ(reloadedTgfxDrop->spread(), 8.0f);
+  EXPECT_FLOAT_EQ(reloadedTgfxInner->spread(), -6.0f);
+
+  auto resource =
+      pagx::PAGXImporter::FromFile(ProjectPath::Absolute("resources/apitest/shadow_spread.pagx"));
+  ASSERT_TRUE(resource != nullptr);
+  ASSERT_TRUE(resource->errors.empty());
+  auto* resourceDrop = resource->findNode<pagx::DropShadowStyle>("drop");
+  auto* resourceInner = resource->findNode<pagx::InnerShadowStyle>("inner");
+  ASSERT_TRUE(resourceDrop != nullptr);
+  ASSERT_TRUE(resourceInner != nullptr);
+  EXPECT_FLOAT_EQ(resourceDrop->spread, 8.0f);
+  EXPECT_FLOAT_EQ(resourceInner->spread, -6.0f);
+  auto resourceScene = pagx::PAGScene::Make(resource);
+  ASSERT_TRUE(resourceScene != nullptr);
+  auto* resourceBinding = resourceScene->mutableBinding();
+  ASSERT_TRUE(resourceBinding != nullptr);
+  auto resourceTgfxDrop = resourceBinding->get<tgfx::DropShadowStyle>(resourceDrop);
+  auto resourceTgfxInner = resourceBinding->get<tgfx::InnerShadowStyle>(resourceInner);
+  ASSERT_TRUE(resourceTgfxDrop != nullptr);
+  ASSERT_TRUE(resourceTgfxInner != nullptr);
+  EXPECT_FLOAT_EQ(resourceTgfxDrop->spread(), 8.0f);
+  EXPECT_FLOAT_EQ(resourceTgfxInner->spread(), -6.0f);
+}
+
+/**
+ * Test case: float spread channels targeting both style ids survive two XML export/import rounds
+ * with their key values and interpolation types, then evaluate to the authored values at the
+ * corresponding timeline times.
+ */
+PAGX_TEST(PAGXTest, ShadowSpreadAnimationRoundTrip) {
+  auto doc = MakeShadowSpreadStyleDocument(0.0f, 0.0f);
+  auto animation = doc->makeNode<pagx::Animation>("spread-animation");
+  animation->duration = 120;
+  animation->frameRate = 60;
+  animation->loop = pagx::LoopMode::Once;
+  doc->animations.push_back(animation);
+
+  auto dropObject = doc->makeNode<pagx::AnimationObject>();
+  dropObject->target = "drop";
+  auto dropChannel = doc->makeNode<pagx::TypedChannel<float>>();
+  dropChannel->name = "spread";
+  dropChannel->keyframes = {
+      {0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}},
+      {30, 8.0f, pagx::KeyframeInterpolationType::Linear, {}, {}},
+      {60, -8.0f, pagx::KeyframeInterpolationType::Hold, {}, {}},
+      {90, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}},
+  };
+  dropObject->channels.push_back(dropChannel);
+  animation->objects.push_back(dropObject);
+
+  auto innerObject = doc->makeNode<pagx::AnimationObject>();
+  innerObject->target = "inner";
+  auto innerChannel = doc->makeNode<pagx::TypedChannel<float>>();
+  innerChannel->name = "spread";
+  innerChannel->keyframes = {
+      {0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}},
+      {30, -6.0f, pagx::KeyframeInterpolationType::Linear, {}, {}},
+      {60, 6.0f, pagx::KeyframeInterpolationType::Hold, {}, {}},
+      {90, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}},
+  };
+  innerObject->channels.push_back(innerChannel);
+  animation->objects.push_back(innerObject);
+
+  std::string xml = pagx::PAGXExporter::ToXML(*doc);
+  ASSERT_FALSE(xml.empty());
+  EXPECT_EQ(CountOccurrences(xml, "name=\"spread\""), 2);
+
+  for (int round = 0; round < 2; round++) {
+    auto reloaded = pagx::PAGXImporter::FromXML(xml);
+    ASSERT_TRUE(reloaded != nullptr) << "round " << round;
+    ASSERT_TRUE(reloaded->errors.empty()) << "round " << round;
+    auto* reloadedAnimation = reloaded->findNode<pagx::Animation>("spread-animation");
+    ASSERT_TRUE(reloadedAnimation != nullptr) << "round " << round;
+    ASSERT_EQ(reloadedAnimation->objects.size(), 2u) << "round " << round;
+    const float expectedDrop[] = {0.0f, 8.0f, -8.0f, 0.0f};
+    const float expectedInner[] = {0.0f, -6.0f, 6.0f, 0.0f};
+    for (size_t objectIndex = 0; objectIndex < reloadedAnimation->objects.size(); objectIndex++) {
+      auto* object = reloadedAnimation->objects[objectIndex];
+      ASSERT_EQ(object->channels.size(), 1u) << "round " << round;
+      auto* channel = object->channels[0];
+      EXPECT_EQ(channel->name, "spread");
+      ASSERT_EQ(channel->valueType(), pagx::ChannelValueType::Float);
+      auto* typed = static_cast<pagx::TypedChannel<float>*>(channel);
+      ASSERT_EQ(typed->keyframes.size(), 4u) << "round " << round;
+      const float* expected = objectIndex == 0 ? expectedDrop : expectedInner;
+      for (size_t keyIndex = 0; keyIndex < typed->keyframes.size(); keyIndex++) {
+        EXPECT_FLOAT_EQ(typed->keyframes[keyIndex].value, expected[keyIndex])
+            << "round " << round << " object " << objectIndex << " key " << keyIndex;
+      }
+      EXPECT_EQ(typed->keyframes[0].interpolation, pagx::KeyframeInterpolationType::Linear);
+      EXPECT_EQ(typed->keyframes[1].interpolation, pagx::KeyframeInterpolationType::Linear);
+      EXPECT_EQ(typed->keyframes[2].interpolation, pagx::KeyframeInterpolationType::Hold);
+      EXPECT_EQ(typed->keyframes[3].interpolation, pagx::KeyframeInterpolationType::Linear);
+    }
+    xml = pagx::PAGXExporter::ToXML(*reloaded);
+  }
+
+  auto reloaded = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_TRUE(reloaded != nullptr);
+  auto scene = pagx::PAGScene::Make(reloaded);
+  ASSERT_TRUE(scene != nullptr);
+  auto* binding = scene->mutableBinding();
+  ASSERT_TRUE(binding != nullptr);
+  auto* dropNode = reloaded->findNode<pagx::DropShadowStyle>("drop");
+  auto* innerNode = reloaded->findNode<pagx::InnerShadowStyle>("inner");
+  ASSERT_TRUE(dropNode != nullptr);
+  ASSERT_TRUE(innerNode != nullptr);
+  auto tgfxDrop = binding->get<tgfx::DropShadowStyle>(dropNode);
+  auto tgfxInner = binding->get<tgfx::InnerShadowStyle>(innerNode);
+  ASSERT_TRUE(tgfxDrop != nullptr);
+  ASSERT_TRUE(tgfxInner != nullptr);
+
+  auto timeline = scene->getAnimation("spread-animation");
+  ASSERT_TRUE(timeline != nullptr);
+  timeline->setCurrentTime(500'000);
+  timeline->apply(1.0f);
+  EXPECT_FLOAT_EQ(tgfxDrop->spread(), 8.0f);
+  EXPECT_FLOAT_EQ(tgfxInner->spread(), -6.0f);
+  timeline->setCurrentTime(1'000'000);
+  timeline->apply(1.0f);
+  EXPECT_FLOAT_EQ(tgfxDrop->spread(), -8.0f);
+  EXPECT_FLOAT_EQ(tgfxInner->spread(), 6.0f);
+  timeline->setCurrentTime(1'500'000);
+  timeline->apply(1.0f);
+  EXPECT_FLOAT_EQ(tgfxDrop->spread(), 0.0f);
+  EXPECT_FLOAT_EQ(tgfxInner->spread(), 0.0f);
+}
+
+/**
+ * Test case: the runtime accessor pair reads and writes spread on both TGFX shadow styles; the
+ * reader reports the live runtime value instead of the document value, and mixing follows the
+ * existing float channel rules.
+ */
+PAGX_TEST(PAGXTest, ShadowSpreadRuntimeAccessors) {
+  auto doc = MakeShadowSpreadStyleDocument(2.0f, -3.0f);
+  auto scene = pagx::PAGScene::Make(doc);
+  ASSERT_TRUE(scene != nullptr);
+  auto* binding = scene->mutableBinding();
+  ASSERT_TRUE(binding != nullptr);
+  auto* dropNode = doc->findNode<pagx::DropShadowStyle>("drop");
+  auto* innerNode = doc->findNode<pagx::InnerShadowStyle>("inner");
+  ASSERT_TRUE(dropNode != nullptr);
+  ASSERT_TRUE(innerNode != nullptr);
+  auto tgfxDrop = binding->get<tgfx::DropShadowStyle>(dropNode);
+  auto tgfxInner = binding->get<tgfx::InnerShadowStyle>(innerNode);
+  ASSERT_TRUE(tgfxDrop != nullptr);
+  ASSERT_TRUE(tgfxInner != nullptr);
+
+  EXPECT_TRUE(binding->hasWriter(dropNode, "spread"));
+  EXPECT_TRUE(binding->hasWriter(innerNode, "spread"));
+
+  EXPECT_TRUE(binding->apply(dropNode, "spread", pagx::KeyValue(-8.0f), 1.0f));
+  EXPECT_FLOAT_EQ(tgfxDrop->spread(), -8.0f);
+  EXPECT_FLOAT_EQ(dropNode->spread, 2.0f);
+  pagx::KeyValue out;
+  EXPECT_TRUE(binding->read(dropNode, "spread", &out));
+  EXPECT_FLOAT_EQ(std::get<float>(out), -8.0f);
+
+  EXPECT_TRUE(binding->apply(dropNode, "spread", pagx::KeyValue(8.0f), 0.5f));
+  EXPECT_FLOAT_EQ(tgfxDrop->spread(), 0.0f);
+  EXPECT_TRUE(binding->apply(dropNode, "spread", pagx::KeyValue(20.0f), 0.0f));
+  EXPECT_FLOAT_EQ(tgfxDrop->spread(), 0.0f);
+
+  EXPECT_TRUE(binding->apply(innerNode, "spread", pagx::KeyValue(-12.0f), 1.0f));
+  EXPECT_FLOAT_EQ(tgfxInner->spread(), -12.0f);
+  EXPECT_FLOAT_EQ(innerNode->spread, -3.0f);
+  EXPECT_TRUE(binding->read(innerNode, "spread", &out));
+  EXPECT_FLOAT_EQ(std::get<float>(out), -12.0f);
+}
+
+/**
+ * Test case: the spread animation interpolates across zero with mix 1, 0.5 and 0, and a second
+ * timeline stacks on the live runtime value produced by the first one.
+ */
+PAGX_TEST(PAGXTest, ShadowSpreadAnimationMix) {
+  auto doc = MakeShadowSpreadStyleDocument(0.0f, 0.0f);
+
+  auto animationA = doc->makeNode<pagx::Animation>("spread-a");
+  animationA->duration = 120;
+  animationA->frameRate = 60;
+  animationA->loop = pagx::LoopMode::Once;
+  doc->animations.push_back(animationA);
+  auto objectA = doc->makeNode<pagx::AnimationObject>();
+  objectA->target = "drop";
+  auto channelA = doc->makeNode<pagx::TypedChannel<float>>();
+  channelA->name = "spread";
+  channelA->keyframes = {
+      {0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}},
+      {60, 8.0f, pagx::KeyframeInterpolationType::Linear, {}, {}},
+      {120, -8.0f, pagx::KeyframeInterpolationType::Linear, {}, {}},
+  };
+  objectA->channels.push_back(channelA);
+  animationA->objects.push_back(objectA);
+
+  auto animationB = doc->makeNode<pagx::Animation>("spread-b");
+  animationB->duration = 120;
+  animationB->frameRate = 60;
+  animationB->loop = pagx::LoopMode::Once;
+  doc->animations.push_back(animationB);
+  auto objectB = doc->makeNode<pagx::AnimationObject>();
+  objectB->target = "drop";
+  auto channelB = doc->makeNode<pagx::TypedChannel<float>>();
+  channelB->name = "spread";
+  channelB->keyframes = {{0, -4.0f, pagx::KeyframeInterpolationType::Hold, {}, {}}};
+  objectB->channels.push_back(channelB);
+  animationB->objects.push_back(objectB);
+
+  auto scene = pagx::PAGScene::Make(doc);
+  ASSERT_TRUE(scene != nullptr);
+  auto* dropNode = doc->findNode<pagx::DropShadowStyle>("drop");
+  ASSERT_TRUE(dropNode != nullptr);
+  auto tgfxDrop = scene->mutableBinding()->get<tgfx::DropShadowStyle>(dropNode);
+  ASSERT_TRUE(tgfxDrop != nullptr);
+  auto timelineA = scene->getAnimation("spread-a");
+  auto timelineB = scene->getAnimation("spread-b");
+  ASSERT_TRUE(timelineA != nullptr);
+  ASSERT_TRUE(timelineB != nullptr);
+
+  timelineA->setCurrentTime(1'000'000);
+  timelineA->apply(1.0f);
+  EXPECT_FLOAT_EQ(tgfxDrop->spread(), 8.0f);
+  timelineA->setCurrentTime(2'000'000);
+  timelineA->apply(1.0f);
+  EXPECT_FLOAT_EQ(tgfxDrop->spread(), -8.0f);
+
+  timelineA->setCurrentTime(1'000'000);
+  timelineA->apply(0.5f);
+  EXPECT_FLOAT_EQ(tgfxDrop->spread(), 0.0f);
+
+  timelineA->apply(1.0f);
+  EXPECT_FLOAT_EQ(tgfxDrop->spread(), 8.0f);
+  timelineB->setCurrentTime(0);
+  timelineB->apply(0.5f);
+  EXPECT_FLOAT_EQ(tgfxDrop->spread(), 2.0f);
+  timelineB->apply(0.0f);
+  EXPECT_FLOAT_EQ(tgfxDrop->spread(), 2.0f);
+}
+
+/**
+ * Test case: editing spread through SetNodeChannel and notifying the owning layer refreshes the
+ * live scene without a layout pass; the refreshed TGFX style carries the new value and matches the
+ * independent TGFX reference. Reset plus notify restores the default.
+ */
+PAGX_TEST(PAGXTest, ShadowSpreadNotifyChange) {
+  auto doc = MakeShadowSpreadStyleDocument(0.0f, 0.0f);
+  auto scene = pagx::PAGScene::Make(doc);
+  ASSERT_TRUE(scene != nullptr);
+  auto* binding = scene->mutableBinding();
+  ASSERT_TRUE(binding != nullptr);
+  auto* dropNode = doc->findNode<pagx::DropShadowStyle>("drop");
+  auto* layer = doc->findNode<pagx::Layer>("layer");
+  ASSERT_TRUE(dropNode != nullptr);
+  ASSERT_TRUE(layer != nullptr);
+  auto tgfxDrop = binding->get<tgfx::DropShadowStyle>(dropNode);
+  ASSERT_TRUE(tgfxDrop != nullptr);
+  EXPECT_FLOAT_EQ(tgfxDrop->spread(), 0.0f);
+
+  EXPECT_TRUE(pagx::SetNodeChannel(dropNode, "spread", pagx::KeyValue(-12.0f)));
+  bool layoutChanged = pagx::RequiresLayout(dropNode->nodeType(), "spread");
+  EXPECT_FALSE(layoutChanged);
+  doc->notifyChange({layer}, layoutChanged);
+  auto refreshedDrop = binding->get<tgfx::DropShadowStyle>(dropNode);
+  ASSERT_TRUE(refreshedDrop != nullptr);
+  EXPECT_FLOAT_EQ(refreshedDrop->spread(), -12.0f);
+
+  auto surface = pagx::PAGSurface::MakeOffscreen(160, 160);
+  ASSERT_TRUE(surface != nullptr);
+  ASSERT_TRUE(scene->draw(surface));
+  auto pagxPixels = ReadPAGXSurfacePixels(surface);
+  ASSERT_FALSE(pagxPixels.empty());
+  auto referenceLayer = MakeShadowSpreadStyleReferenceLayer(-12.0f, 0.0f);
+  std::vector<uint8_t> referencePixels;
+  {
+    pag::DeviceLockScope deviceLock;
+    ASSERT_TRUE(static_cast<bool>(deviceLock));
+    auto referenceSurface = RenderReferenceShadowScene(deviceLock.context(), 160, 160, 160, 160,
+                                                       1.0f, {referenceLayer});
+    ASSERT_TRUE(referenceSurface != nullptr);
+    referencePixels = ReadReferenceSurfacePixels(referenceSurface);
+  }
+  ASSERT_FALSE(referencePixels.empty());
+  EXPECT_EQ(CountPixelDifferences(pagxPixels, referencePixels), 0);
+
+  EXPECT_TRUE(pagx::ResetNodeChannel(dropNode, "spread"));
+  layoutChanged = pagx::RequiresLayout(dropNode->nodeType(), "spread");
+  EXPECT_FALSE(layoutChanged);
+  doc->notifyChange({layer}, layoutChanged);
+  auto resetDrop = binding->get<tgfx::DropShadowStyle>(dropNode);
+  ASSERT_TRUE(resetDrop != nullptr);
+  EXPECT_FLOAT_EQ(resetDrop->spread(), 0.0f);
+}
+
+/**
+ * Test case: the three inner shadows from the editor reproduce a direct TGFX scene with and
+ * without glass, and retaining their negative spread changes the zero-spread result.
+ */
+PAGX_TEST(PAGXTest, ShadowSpreadThreeInnerShadows) {
+  for (bool withGlass : {false, true}) {
+    SCOPED_TRACE(withGlass ? "with glass" : "without glass");
+    auto doc = MakeThreeInnerShadowDocument(withGlass, false);
+    auto scene = pagx::PAGScene::Make(doc);
+    ASSERT_TRUE(scene != nullptr);
+    auto surface = pagx::PAGSurface::MakeOffscreen(120, 160);
+    ASSERT_TRUE(surface != nullptr);
+    ASSERT_TRUE(scene->draw(surface));
+    auto pixels = ReadPAGXSurfacePixels(surface);
+    ASSERT_FALSE(pixels.empty());
+
+    std::vector<uint8_t> referencePixels;
+    {
+      pag::DeviceLockScope deviceLock;
+      ASSERT_TRUE(static_cast<bool>(deviceLock));
+      auto layers = MakeThreeInnerShadowReferenceLayers(withGlass, false);
+      auto referenceSurface =
+          RenderReferenceShadowScene(deviceLock.context(), 120, 160, 120, 160, 1.0f, layers);
+      ASSERT_TRUE(referenceSurface != nullptr);
+      referencePixels = ReadReferenceSurfacePixels(referenceSurface);
+    }
+    ASSERT_FALSE(referencePixels.empty());
+    EXPECT_EQ(CountPixelDifferences(pixels, referencePixels), 0);
+
+    auto zeroDoc = MakeThreeInnerShadowDocument(withGlass, true);
+    auto zeroScene = pagx::PAGScene::Make(zeroDoc);
+    ASSERT_TRUE(zeroScene != nullptr);
+    auto zeroSurface = pagx::PAGSurface::MakeOffscreen(120, 160);
+    ASSERT_TRUE(zeroSurface != nullptr);
+    ASSERT_TRUE(zeroScene->draw(zeroSurface));
+    auto zeroPixels = ReadPAGXSurfacePixels(zeroSurface);
+    ASSERT_FALSE(zeroPixels.empty());
+    EXPECT_GT(CountPixelDifferences(pixels, zeroPixels), 0);
+  }
+}
+
+/**
+ * Test case: a positive drop shadow spread grows the shadow outline of a rounded rect by exactly the
+ * spread on every side. Every pixel is checked against closed-form geometry instead of a TGFX
+ * reference, so a clipped or misplaced shadow cannot pass. The same expectation holds when the
+ * layer is placed by layout, scaled by its matrix with halved geometry and spread, or rendered with
+ * a zoom scale. With blur the half-coverage crossing stays on the spread outline and the blur tail
+ * beyond it is kept, and a negative spread that consumes the geometry leaves no shadow.
+ */
+PAGX_TEST(PAGXTest, ShadowSpreadDropGeometry) {
+  const std::string positioned =
+      MakeSpreadXML(R"(<Layer><Rectangle position="100,100" size="80,60" roundness="10"/>)"
+                    R"(<Fill color="#FF0000"/>)"
+                    R"(<DropShadowStyle offsetX="6" offsetY="10" spread="12" color="#0000FF"/>)"
+                    R"(</Layer>)");
+  const std::string laidOut =
+      MakeSpreadXML(R"(<Layer left="60" top="70" width="80" height="60">)"
+                    R"(<Rectangle width="80" height="60" roundness="10"/><Fill color="#FF0000"/>)"
+                    R"(<DropShadowStyle offsetX="6" offsetY="10" spread="12" color="#0000FF"/>)"
+                    R"(</Layer>)");
+  const std::string scaled =
+      MakeSpreadXML(R"(<Layer matrix="2,0,0,2,0,0">)"
+                    R"(<Rectangle position="50,50" size="40,30" roundness="5"/>)"
+                    R"(<Fill color="#FF0000"/>)"
+                    R"(<DropShadowStyle offsetX="3" offsetY="5" spread="6" color="#0000FF"/>)"
+                    R"(</Layer>)");
+  struct DropCase {
+    const char* name = nullptr;
+    std::string xml = "";
+    int surfaceSize = 0;
+    float zoomScale = 1.0f;
+  };
+  const DropCase cases[] = {{"position", positioned, 200, 1.0f},
+                            {"layout", laidOut, 200, 1.0f},
+                            {"layer matrix", scaled, 200, 1.0f},
+                            {"zoom", positioned, 400, 2.0f}};
+  for (const auto& dropCase : cases) {
+    SCOPED_TRACE(dropCase.name);
+    auto image = RenderSpreadImage(dropCase.xml, dropCase.surfaceSize, dropCase.surfaceSize,
+                                   dropCase.zoomScale);
+    ASSERT_FALSE(image.pixels.empty());
+    auto content = ScaleSpreadOracleShape(SPREAD_CONTENT, dropCase.zoomScale);
+    auto hull = ScaleSpreadOracleShape(SPREAD_DROP_HULL, dropCase.zoomScale);
+    ExpectSpreadRegionColor(image, SPREAD_RED, content, nullptr);
+    ExpectSpreadRegionColor(image, SPREAD_BLUE,
+                            ScaleSpreadOracleShape(SPREAD_DROP_CORE, dropCase.zoomScale), &content);
+    ExpectSpreadRegionColor(image, SPREAD_CLEAR,
+                            ScaleSpreadOracleShape(SPREAD_CANVAS, dropCase.zoomScale), &hull);
+  }
+
+  auto blurred = RenderSpreadImage(
+      MakeSpreadXML(R"(<Layer><Rectangle position="100,100" size="80,60"/>)"
+                    R"(<Fill color="#FF0000"/>)"
+                    R"(<DropShadowStyle blurX="4" blurY="4" spread="12" color="#0000FF"/>)"
+                    R"(</Layer>)"),
+      200, 200, 1.0f);
+  ASSERT_FALSE(blurred.pixels.empty());
+  // Each probe samples the middle of one side of the spread outline (48, 58, 152, 142) 1.5px inside,
+  // 1.5px outside and 4.5px outside. A straight blurred edge crosses half coverage exactly on the
+  // outline, and the tail beyond the outline must not be clipped.
+  struct EdgeProbe {
+    int insideX = 0;
+    int insideY = 0;
+    int outsideX = 0;
+    int outsideY = 0;
+    int tailX = 0;
+    int tailY = 0;
+  };
+  const EdgeProbe probes[] = {{150, 100, 153, 100, 156, 100},
+                              {49, 100, 46, 100, 43, 100},
+                              {100, 140, 100, 143, 100, 146},
+                              {100, 59, 100, 56, 100, 53}};
+  for (const auto& probe : probes) {
+    EXPECT_GT(SpreadPixelAlpha(blurred, probe.insideX, probe.insideY), 128);
+    EXPECT_LT(SpreadPixelAlpha(blurred, probe.outsideX, probe.outsideY), 128);
+    EXPECT_GT(SpreadPixelAlpha(blurred, probe.tailX, probe.tailY), 0);
+  }
+
+  auto collapsed = RenderSpreadImage(
+      MakeSpreadXML(R"(<Layer><Rectangle position="100,100" size="80,60" roundness="10"/>)"
+                    R"(<Fill color="#FF0000"/>)"
+                    R"(<DropShadowStyle offsetY="10" spread="-30" color="#0000FF"/></Layer>)"),
+      200, 200, 1.0f);
+  auto plain = RenderSpreadImage(
+      MakeSpreadXML(R"(<Layer><Rectangle position="100,100" size="80,60" roundness="10"/>)"
+                    R"(<Fill color="#FF0000"/></Layer>)"),
+      200, 200, 1.0f);
+  ASSERT_FALSE(collapsed.pixels.empty());
+  ASSERT_FALSE(plain.pixels.empty());
+  EXPECT_EQ(CountPixelDifferences(collapsed.pixels, plain.pixels), 0);
+}
+
+/**
+ * Test case: with showBehindLayer disabled the layer contour erases the spread shadow under the
+ * semi-transparent content, so the content area matches a render without styles while the spread
+ * ring outside the content keeps the shadow color. With showBehindLayer enabled the content area
+ * shows the content composited over the shadow instead.
+ */
+PAGX_TEST(PAGXTest, ShadowSpreadShowBehindLayer) {
+  const std::string content =
+      R"(<Rectangle position="100,100" size="80,60" roundness="10"/><Fill color="#FF000080"/>)";
+  auto hidden = RenderSpreadImage(
+      MakeSpreadXML("<Layer>" + content +
+                    R"(<DropShadowStyle offsetX="6" offsetY="10" spread="12" color="#0000FF")"
+                    R"( showBehindLayer="false"/></Layer>)"),
+      200, 200, 1.0f);
+  auto shown = RenderSpreadImage(
+      MakeSpreadXML("<Layer>" + content +
+                    R"(<DropShadowStyle offsetX="6" offsetY="10" spread="12" color="#0000FF"/>)"
+                    R"(</Layer>)"),
+      200, 200, 1.0f);
+  auto plain = RenderSpreadImage(MakeSpreadXML("<Layer>" + content + "</Layer>"), 200, 200, 1.0f);
+  ASSERT_FALSE(hidden.pixels.empty());
+  ASSERT_FALSE(shown.pixels.empty());
+  ASSERT_FALSE(plain.pixels.empty());
+  ExpectSpreadRegionMatches(hidden, plain, SPREAD_CONTENT, nullptr);
+  ExpectSpreadRegionColor(hidden, SPREAD_BLUE, SPREAD_DROP_CORE, &SPREAD_CONTENT);
+  ExpectSpreadRegionColor(hidden, SPREAD_CLEAR, SPREAD_CANVAS, &SPREAD_DROP_HULL);
+  const SpreadOracleColor contentOverShadow = {128, 0, 127, 255};
+  ExpectSpreadRegionColor(shown, contentOverShadow, SPREAD_CONTENT, nullptr);
+}
+
+/**
+ * Test case: a positive inner shadow spread contracts the occluder by the spread, so the shadow band
+ * inside a rounded rect is exactly the spread wide, moves with the offset and leaves an exact core
+ * of content color. Once the spread reaches half of the shorter side the occluder collapses and the
+ * shadow covers the whole content regardless of offset and blur, without leaking outside it.
+ */
+PAGX_TEST(PAGXTest, ShadowSpreadInnerGeometry) {
+  const std::string content =
+      R"(<Rectangle position="100,100" size="80,60" roundness="10"/><Fill color="#FF0000"/>)";
+  // Each occluder is the content inset by the spread with its corner radius reduced by the same
+  // amount and floored at zero, then moved by the offset.
+  struct BandCase {
+    const char* style = nullptr;
+    SpreadOracleShape occluder = {};
+  };
+  const BandCase bandCases[] = {
+      {R"(<InnerShadowStyle spread="8" color="#0000FF"/>)", {68, 78, 132, 122, 2}},
+      {R"(<InnerShadowStyle offsetY="6" spread="8" color="#0000FF"/>)", {68, 84, 132, 128, 2}},
+      {R"(<InnerShadowStyle spread="28" color="#0000FF"/>)", {88, 98, 112, 102, 0}},
+  };
+  for (const auto& bandCase : bandCases) {
+    SCOPED_TRACE(bandCase.style);
+    auto image = RenderSpreadImage(MakeSpreadXML("<Layer>" + content + bandCase.style + "</Layer>"),
+                                   200, 200, 1.0f);
+    ASSERT_FALSE(image.pixels.empty());
+    ExpectSpreadRegionColor(image, SPREAD_BLUE, SPREAD_CONTENT, &bandCase.occluder);
+    ExpectSpreadRegionColor(image, SPREAD_RED, bandCase.occluder, nullptr);
+    ExpectSpreadRegionColor(image, SPREAD_CLEAR, SPREAD_CANVAS, &SPREAD_CONTENT);
+  }
+
+  const char* collapsedStyles[] = {
+      R"(<InnerShadowStyle spread="30" color="#0000FF"/>)",
+      R"(<InnerShadowStyle offsetX="20" offsetY="20" blurX="4" blurY="4" spread="45")"
+      R"( color="#0000FF"/>)",
+  };
+  for (const auto* style : collapsedStyles) {
+    SCOPED_TRACE(style);
+    auto image =
+        RenderSpreadImage(MakeSpreadXML("<Layer>" + content + style + "</Layer>"), 200, 200, 1.0f);
+    ASSERT_FALSE(image.pixels.empty());
+    ExpectSpreadRegionColor(image, SPREAD_BLUE, SPREAD_CONTENT, nullptr);
+    ExpectSpreadRegionColor(image, SPREAD_CLEAR, SPREAD_CANVAS, &SPREAD_CONTENT);
+  }
+}
+
+/**
+ * Test case: the approximation paths documented for spread, checked against closed-form footprints.
+ * The content shares the shadow color, so each expected footprint is one uniform region. A
+ * stroke-only outline widens the stroke band by the spread on both sides for every alignment and
+ * keeps the inner hole clear, a fill with a stroke spreads the outer stroke edge, an irregular path
+ * spreads its bounding rect, multiple geometries spread their union bounds including the gap
+ * between them, and a single text element spreads the bounds of its glyphs. Several text elements
+ * must cover at least the spread glyph bounds.
+ */
+PAGX_TEST(PAGXTest, ShadowSpreadApproximations) {
+  const SpreadOracleShape outline = {60, 70, 140, 130, 0};
+  struct StrokeCase {
+    const char* align = nullptr;
+    float innerEdge = 0.0f;
+    float outerEdge = 0.0f;
+  };
+  const StrokeCase strokeCases[] = {{"center", -2, 2}, {"inside", -4, 0}, {"outside", 0, 4}};
+  for (const auto& strokeCase : strokeCases) {
+    SCOPED_TRACE(strokeCase.align);
+    auto image = RenderSpreadImage(
+        MakeSpreadXML(std::string(R"(<Layer><Rectangle position="100,100" size="80,60"/>)") +
+                      R"(<Stroke color="#0000FF" width="4" align=")" + strokeCase.align +
+                      R"("/><DropShadowStyle spread="6" color="#0000FF"/></Layer>)"),
+        200, 200, 1.0f);
+    ASSERT_FALSE(image.pixels.empty());
+    auto hole = OutsetSpreadOracleShape(outline, strokeCase.innerEdge - 6, 0);
+    auto hull = OutsetSpreadOracleShape(outline, strokeCase.outerEdge + 6, 0);
+    ExpectSpreadRegionColor(image, SPREAD_BLUE,
+                            OutsetSpreadOracleShape(outline, strokeCase.outerEdge + 6, 6), &hole);
+    ExpectSpreadRegionColor(image, SPREAD_CLEAR, hole, nullptr);
+    ExpectSpreadRegionColor(image, SPREAD_CLEAR, SPREAD_CANVAS, &hull);
+  }
+
+  struct FootprintCase {
+    const char* name = nullptr;
+    const char* contents = nullptr;
+    SpreadOracleShape bounds = {};
+    float spread = 0.0f;
+  };
+  const FootprintCase footprintCases[] = {
+      {"fill and stroke",
+       R"(<Rectangle position="100,100" size="80,60"/><Fill color="#0000FF"/>)"
+       R"(<Stroke color="#0000FF" width="4"/><DropShadowStyle spread="6" color="#0000FF"/>)",
+       {58, 68, 142, 132, 0},
+       6},
+      {"irregular path",
+       R"(<Path data="M 60 140 L 100 60 L 140 140 Z"/><Fill color="#0000FF"/>)"
+       R"(<DropShadowStyle spread="8" color="#0000FF"/>)",
+       {60, 60, 140, 140, 0},
+       8},
+      {"multiple geometries",
+       R"(<Rectangle position="70,100" size="40,40"/>)"
+       R"(<Rectangle position="130,100" size="40,40"/><Fill color="#0000FF"/>)"
+       R"(<DropShadowStyle spread="8" color="#0000FF"/>)",
+       {50, 80, 150, 120, 0},
+       8},
+  };
+  for (const auto& footprintCase : footprintCases) {
+    SCOPED_TRACE(footprintCase.name);
+    auto image = RenderSpreadImage(
+        MakeSpreadXML(std::string("<Layer>") + footprintCase.contents + "</Layer>"), 200, 200,
+        1.0f);
+    ASSERT_FALSE(image.pixels.empty());
+    auto hull = OutsetSpreadOracleShape(footprintCase.bounds, footprintCase.spread, 0);
+    ExpectSpreadRegionColor(
+        image, SPREAD_BLUE,
+        OutsetSpreadOracleShape(footprintCase.bounds, footprintCase.spread, footprintCase.spread),
+        nullptr);
+    ExpectSpreadRegionColor(image, SPREAD_CLEAR, SPREAD_CANVAS, &hull);
+  }
+
+  // Glyph bounds are measured from pixels, so the text footprints are checked one pixel inside and
+  // outside the spread of 8.
+  const std::string textShadow = R"(<DropShadowStyle spread="8" color="#0000FF"/>)";
+  const std::string singleText =
+      R"(<Text text="Hg" position="60,80" fontFamily="SpreadTest" fontStyle="Regular")"
+      R"( fontSize="48"/><Fill color="#0000FF"/>)";
+  auto singleGlyphs =
+      RenderSpreadImage(MakeSpreadXML("<Layer>" + singleText + "</Layer>"), 200, 200, 1.0f);
+  auto singleShadow = RenderSpreadImage(
+      MakeSpreadXML("<Layer>" + singleText + textShadow + "</Layer>"), 200, 200, 1.0f);
+  ASSERT_FALSE(singleGlyphs.pixels.empty());
+  ASSERT_FALSE(singleShadow.pixels.empty());
+  auto singleInk = FindSpreadInkBounds(singleGlyphs);
+  ASSERT_LT(singleInk.left, singleInk.right);
+  auto singleHull = OutsetSpreadOracleShape(singleInk, 9, 0);
+  ExpectSpreadRegionColor(singleShadow, SPREAD_BLUE, OutsetSpreadOracleShape(singleInk, 7, 7),
+                          nullptr);
+  ExpectSpreadRegionColor(singleShadow, SPREAD_CLEAR, SPREAD_CANVAS, &singleHull);
+
+  const std::string multipleTexts =
+      R"(<Text text="H" position="60,80" fontFamily="SpreadTest" fontStyle="Regular")"
+      R"( fontSize="48"/><Text text="g" position="110,80" fontFamily="SpreadTest")"
+      R"( fontStyle="Regular" fontSize="48"/><Fill color="#0000FF"/>)";
+  auto multipleGlyphs =
+      RenderSpreadImage(MakeSpreadXML("<Layer>" + multipleTexts + "</Layer>"), 200, 200, 1.0f);
+  auto multipleShadow = RenderSpreadImage(
+      MakeSpreadXML("<Layer>" + multipleTexts + textShadow + "</Layer>"), 200, 200, 1.0f);
+  ASSERT_FALSE(multipleGlyphs.pixels.empty());
+  ASSERT_FALSE(multipleShadow.pixels.empty());
+  auto multipleInk = FindSpreadInkBounds(multipleGlyphs);
+  ASSERT_LT(multipleInk.left, multipleInk.right);
+  // Several text elements have no single outline, so the spread falls back to the content image
+  // bounds. TGFX derives those bounds for text from the font bounding boxes, which reach far beyond
+  // the glyphs, so only the lower bound is checked until the fallback uses tight glyph bounds.
+  ExpectSpreadRegionColor(multipleShadow, SPREAD_BLUE, OutsetSpreadOracleShape(multipleInk, 7, 7),
+                          nullptr);
+}
+
 // Canonical scene render test: Composition-wrapped layer with animation via scene.
+#endif
 }  // namespace pag

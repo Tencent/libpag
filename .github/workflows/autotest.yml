@@ -8,9 +8,10 @@ on:
 
 jobs:
   mac:
-    # the macos-latest may randomly give us macos-12.6.9 or macos-12.7.0 which may break the autotest.
+    # macos-14 no longer resolves to a usable runner configuration for this org, so the mac lanes
+    # follow tgfx and pin the macOS 15 image.
     name: mac (opengl-swiftshader)
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - name: Check Out Repo
         uses: actions/checkout@v4
@@ -30,11 +31,11 @@ jobs:
 
       - uses: tecolicom/actions-use-homebrew-tools@v1
         with:
-          tools: ninja yasm gcovr
+          tools: ninja yasm gcovr ffmpeg
 
       - name: Run depsync
         run: |
-          npm install depsync -g
+          npm install depsync@1.4.6 -g
           depsync
         shell: bash
 
@@ -53,6 +54,24 @@ jobs:
           cd test
           npm ci
         shell: bash
+
+      - name: Install pagx test dependencies
+        working-directory: cli/npm
+        env:
+          PAGX_SKIP_FFMPEG_DOWNLOAD: '1'
+        run: npm install --include=dev
+
+      - name: Generate the pinned ffmpeg manifest
+        working-directory: cli/npm
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npm run generate:ffmpeg-manifest
+
+      - name: Test ffmpeg downloader
+        working-directory: cli/npm
+        env:
+          PAGX_FFMPEG_REAL_DOWNLOAD: '1'
+        run: npm run test:ffmpeg
 
       - name: Test PPT Evaluator
         run: |
@@ -108,7 +127,7 @@ jobs:
   mac_metal:
     name: mac(metal)
     # Run the full native Metal suite against its own baseline cache, including screenshot tests.
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - name: Check Out Repo
         uses: actions/checkout@v4
@@ -128,11 +147,11 @@ jobs:
 
       - uses: tecolicom/actions-use-homebrew-tools@v1
         with:
-          tools: ninja yasm
+          tools: ninja yasm ffmpeg
 
       - name: Run depsync
         run: |
-          npm install depsync -g
+          npm install depsync@1.4.6 -g
           depsync
         shell: bash
 
@@ -172,3 +191,39 @@ jobs:
           name: mac_metal_result
           path: result
           include-hidden-files: true
+
+  pagx_ffmpeg_downloader:
+    name: pagx ffmpeg downloader (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+    steps:
+      - name: Check Out Repo
+        uses: actions/checkout@v4
+
+      - name: Set Up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install pagx test dependencies
+        working-directory: cli/npm
+        env:
+          PAGX_SKIP_FFMPEG_DOWNLOAD: '1'
+        run: npm install --include=dev
+
+      - name: Generate the pinned ffmpeg manifest
+        working-directory: cli/npm
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npm run generate:ffmpeg-manifest
+
+      - name: Test ffmpeg downloader
+        working-directory: cli/npm
+        env:
+          PAGX_FFMPEG_REAL_DOWNLOAD: '1'
+        run: npm run test:ffmpeg

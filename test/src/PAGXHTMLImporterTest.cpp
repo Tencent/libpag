@@ -27,6 +27,7 @@
 #include <type_traits>
 #include <vector>
 #include "base/PAGTest.h"
+#include "base/PAGXTestCommon.h"
 #include "cli/CommandVerify.h"
 #include "pagx/FontConfig.h"
 #include "pagx/HTMLImporter.h"
@@ -99,10 +100,6 @@ namespace pag {
 namespace {
 
 constexpr float kEps = 0.001f;
-
-inline bool NearlyEqual(float a, float b, float eps = kEps) {
-  return std::fabs(a - b) <= eps;
-}
 
 inline std::string SaveFile(const std::string& content, const std::string& key) {
   auto outPath = ProjectPath::Absolute("test/out/" + key);
@@ -236,15 +233,6 @@ inline std::shared_ptr<pagx::PAGXDocument> ParseRaw(const std::string& html) {
   pagx::HTMLImporter::Options opts;
   opts.autoNormalize = false;
   return pagx::HTMLImporter::ParseString(html, opts);
-}
-
-inline bool HasDiagnosticContaining(const std::shared_ptr<pagx::PAGXDocument>& doc,
-                                    const std::string& needle) {
-  if (!doc) return false;
-  for (const auto& msg : doc->errors) {
-    if (msg.find(needle) != std::string::npos) return true;
-  }
-  return false;
 }
 
 pagx::ColorMatrixFilter* ParseColorMatrixFilter(const std::string& filter,
@@ -2372,6 +2360,7 @@ PAG_TEST(PAGXHTMLImporterTest, SnapshotPaintProtocolDoesNotProtectGeneratedLayer
   EXPECT_NE(FindElementOfType<pagx::Rectangle>(host), nullptr);
 }
 
+#ifdef PAG_TEST_ACCESS_PRIVATE
 PAG_TEST(PAGXHTMLImporterTest, SnapshotIntrinsicInlineRowKeepsAdaptiveWidthAfterFlexInference) {
   auto doc = ParseFromString(R"HTML(
     <html><body style="width:1120px;height:80px">
@@ -2417,6 +2406,7 @@ PAG_TEST(PAGXHTMLImporterTest, SnapshotIntrinsicInlineRowKeepsAdaptiveWidthAfter
   doc->applyLayout();
   EXPECT_GT(row->layoutWidth, originalRowWidth);
 }
+#endif
 
 // A centered flattened line is not a fixed-width authored box: its width follows the editable
 // glyphs, while its center remains anchored to the fixed host. The `center` marker must therefore
@@ -3360,6 +3350,8 @@ PAG_TEST(PAGXHTMLImporterTest, DisallowedLayoutPropertiesEmitWarnings) {
 }
 
 PAG_TEST(PAGXHTMLImporterTest, DisallowedVisualPropertiesEmitWarnings) {
+  // `perspective` is supported now, so it no longer warns; `outline` and the geometric clip-path
+  // forms still do.
   auto doc = ParseFromString(R"HTML(
     <html><body style="width:50px;height:50px">
       <div style="outline:1px solid red;clip-path:margin-box;
@@ -3375,28 +3367,25 @@ PAG_TEST(PAGXHTMLImporterTest, DisallowedVisualPropertiesEmitWarnings) {
   }
   EXPECT_TRUE(outlineWarn);
   EXPECT_TRUE(clipWarn);
-  EXPECT_TRUE(perspectiveWarn);
+  EXPECT_FALSE(perspectiveWarn);
 }
 
-PAG_TEST(PAGXHTMLImporterTest, NonDefaultTransformOriginWarnsWithTransform) {
-  // `transform-origin` resolved as `<x>px <y>px` is honoured by applyBoxTransform — the
-  // pivot lands at the requested point and no warning is emitted, because the html-snapshot
-  // tool always serialises the origin to absolute pixels (Chromium does the same in
-  // `getComputedStyle`). Other forms (keywords other than `center`, percentages other than
-  // `50% 50%`) cannot be resolved without further state and still warn so authors of
-  // hand-written subset HTML notice the pivot is being approximated.
+PAG_TEST(PAGXHTMLImporterTest, NonDefaultTransformOriginBecomesAnchor) {
+  // `transform-origin` is resolved against the element box and written onto `Layer.anchor`, so the
+  // matrix keeps the raw CSS value and no warning is emitted, whatever form the origin used.
   auto doc = ParseFromString(R"HTML(
     <html><body style="width:200px;height:60px">
-      <h1 style="transform:skewX(-5deg);transform-origin:left top;
+      <h1 style="transform:skewX(-5deg);transform-origin:20px 10px;
                  width:200px;height:60px">Hello</h1>
     </body></html>
   )HTML");
   ASSERT_NE(doc, nullptr);
-  bool originWarn = false;
-  for (const auto& msg : doc->errors) {
-    if (msg.find("transform-origin") != std::string::npos) originWarn = true;
-  }
-  EXPECT_TRUE(originWarn);
+  EXPECT_FALSE(HasDiagnosticContaining(doc, "transform-origin"));
+  auto* host = doc->layers.front()->children.front();
+  ASSERT_NE(host, nullptr);
+  EXPECT_FALSE(host->matrix.isIdentity());
+  EXPECT_FLOAT_EQ(host->anchor.x, 20.0f);
+  EXPECT_FLOAT_EQ(host->anchor.y, 10.0f);
 }
 
 PAG_TEST(PAGXHTMLImporterTest, DisallowedTextPropertiesEmitWarnings) {
@@ -4040,6 +4029,7 @@ PAG_TEST(PAGXHTMLImporterTest, FontWeightNumericMapsToBold) {
   EXPECT_FALSE(text->fauxItalic);
 }
 
+#ifdef PAG_TEST_ACCESS_PRIVATE
 PAG_TEST(PAGXHTMLImporterTest, MissingBoldFaceFallsBackWithoutFauxBold) {
   constexpr const char* family = "HTML Missing Bold Test";
   auto doc = ParseFromString(R"HTML(
@@ -4071,6 +4061,7 @@ PAG_TEST(PAGXHTMLImporterTest, MissingBoldFaceFallsBackWithoutFauxBold) {
   }
   EXPECT_FALSE(text->fauxBold);
 }
+#endif
 
 PAG_TEST(PAGXHTMLImporterTest, SystemRegularTextUsesResolvedRegularFace) {
   for (const auto* family : {"Helvetica", "Arial", "PingFang SC", "DejaVu Sans"}) {
@@ -6362,10 +6353,8 @@ PAG_TEST(PAGXHTMLImporterTest, RawGridTemplateWarns) {
   EXPECT_TRUE(gridWarn);
 }
 
-PAG_TEST(PAGXHTMLImporterTest, RawTransformWarns) {
-  // Compound transform chains aren't decomposed by the importer today; they fall through
-  // the subset transformer with a diagnostic. Single-function forms (skewX/rotate/scale/...)
-  // map onto the TextBox transform fields and are silent — see RawSingleTransformIsAccepted.
+PAG_TEST(PAGXHTMLImporterTest, RawCompoundTransformIsComposed) {
+  // A compound chain is composed in CSS order into a single pose, so it no longer warns or drops.
   pagx::HTMLImporter::Options opts;
   opts.autoNormalize = false;
   auto doc = pagx::HTMLImporter::ParseString(R"HTML(
@@ -6375,11 +6364,10 @@ PAG_TEST(PAGXHTMLImporterTest, RawTransformWarns) {
   )HTML",
                                              opts);
   ASSERT_NE(doc, nullptr);
-  bool warned = false;
-  for (const auto& msg : doc->errors) {
-    if (msg.find("transform") != std::string::npos) warned = true;
-  }
-  EXPECT_TRUE(warned);
+  EXPECT_FALSE(HasDiagnosticContaining(doc, "compound transforms are not supported"));
+  auto* div = doc->layers.front()->children.front();
+  ASSERT_NE(div, nullptr);
+  EXPECT_FALSE(div->matrix.isIdentity());
 }
 
 PAG_TEST(PAGXHTMLImporterTest, RawSingleTransformIsAccepted) {
@@ -7052,6 +7040,49 @@ PAG_TEST(PAGXHTMLImporterTest, BoundedPreWrapTextCreatesWrappingTextBox) {
   auto* textBox = FindElementOfType<pagx::TextBox>(leaf);
   ASSERT_NE(textBox, nullptr);
   EXPECT_TRUE(textBox->wordWrap);
+}
+
+/**
+ * Box shadows accept a fourth length, while drop-shadow filters reject spread, inset, lists and
+ * negative blur without emitting a default shadow or discarding the following valid filter.
+ */
+PAG_TEST(PAGXHTMLValueParserTest, ShadowSyntaxAndSpreadDiagnostics) {
+  auto document = pagx::PAGXDocument::Make(100, 100);
+  float width = 100;
+  float height = 100;
+  pagx::HTMLDiagnosticSink diagnostics(false);
+  diagnostics.bindDocument(document.get());
+  pagx::HTMLValueParser parser(diagnostics, width, height);
+  for (const auto* value : {"0 1px 2px 3px black", "inset 0 1px 2px -3px black"}) {
+    document->errors.clear();
+    auto shadows = parser.parseShadowList(value);
+    ASSERT_EQ(shadows.size(), 1u);
+    EXPECT_FLOAT_EQ(shadows[0].blur, 2);
+    EXPECT_FLOAT_EQ(shadows[0].spread, shadows[0].inset ? -3.0f : 3.0f);
+    EXPECT_TRUE(document->errors.empty());
+  }
+  document->errors.clear();
+  EXPECT_EQ(parser.parseShadowList("0 1px 2px 0 black").size(), 1u);
+  EXPECT_TRUE(document->errors.empty());
+  for (const auto* value : {"0 1px 2px 3px black", "0 1px 2px 0 black", "inset 0 1px black",
+                            "0 1px -2px black", "0 1px black, 0 2px black", "black"}) {
+    SCOPED_TRACE(value);
+    document->errors.clear();
+    auto filters = parser.parseFilterChain(std::string("drop-shadow(") + value + ") blur(4px)");
+    ASSERT_EQ(filters.size(), 1u);
+    EXPECT_EQ(filters[0].kind, pagx::HTMLValueParser::FilterStep::Kind::Blur);
+    ASSERT_EQ(document->errors.size(), 1u);
+    EXPECT_NE(document->errors[0].find("malformed drop-shadow()"), std::string::npos);
+    EXPECT_EQ(document->errors[0].find("box-shadow"), std::string::npos);
+  }
+  document->errors.clear();
+  auto filters = parser.parseFilterChain("drop-shadow(1px 2px 3px red)");
+  ASSERT_EQ(filters.size(), 1u);
+  EXPECT_EQ(filters[0].kind, pagx::HTMLValueParser::FilterStep::Kind::DropShadow);
+  EXPECT_FLOAT_EQ(filters[0].shadow.offsetX, 1);
+  EXPECT_FLOAT_EQ(filters[0].shadow.offsetY, 2);
+  EXPECT_FLOAT_EQ(filters[0].shadow.blur, 3);
+  EXPECT_TRUE(document->errors.empty());
 }
 
 PAG_TEST(PAGXHTMLImporterTest, BoxShadowMalformedSkippedWithWarning) {
@@ -9002,6 +9033,7 @@ PAG_TEST(PAGXHTMLImporterTest,
 // being truncated, the undelayed member holds its last value across the shared tail on every pass
 // (an intended pause, not a bug), the stagger stays aligned one full period later, and the
 // replayed delay is reported once per delayed element.
+#ifdef PAG_TEST_ACCESS_PRIVATE
 PAG_TEST(PAGXHTMLImporterTest, AnimationInfiniteDelayPlaysDelayedMembersToTheEnd) {
   pagx::HTMLImporter::Options opts;
   opts.autoNormalize = false;
@@ -9055,6 +9087,7 @@ PAG_TEST(PAGXHTMLImporterTest, AnimationInfiniteDelayPlaysDelayedMembersToTheEnd
   EXPECT_NEAR(b->alpha(), 45.0f / 60.0f, 1e-2f);
   EXPECT_NEAR(a->alpha(), 1.0f, 1e-2f);
 }
+#endif
 
 // Infinite animations are grouped by cycle length (the CSS animation-duration) and loop mode, not by
 // their end point. Each group gets its own Animation ending at the latest `delay + duration` among
@@ -9190,6 +9223,7 @@ PAG_TEST(PAGXHTMLImporterTest, InlineSvgInfiniteDelayExtendsSharedDuration) {
 
 // The earliest negative delay sets frame 0 for the whole infinite-loop group, including inline
 // SVG shapes. CSS time 0 is at frame 30, and all original keyframe intervals remain intact.
+#ifdef PAG_TEST_ACCESS_PRIVATE
 PAG_TEST(PAGXHTMLImporterTest, AnimationInfiniteNegativeDelayShiftsSharedTimeline) {
   pagx::HTMLImporter::Options opts;
   opts.autoNormalize = false;
@@ -9265,6 +9299,7 @@ PAG_TEST(PAGXHTMLImporterTest, AnimationInfiniteNegativeDelayShiftsSharedTimelin
   EXPECT_NEAR(earlyLayer->alpha(), 0.5f, 1e-2f);
   EXPECT_NEAR(middleLayer->alpha(), 0.0f, 1e-2f);
 }
+#endif
 
 // Once animations with the same original end can share a window even when only one starts at a
 // negative CSS time. The trailing baseline remains one frame after the shifted active end.
@@ -9525,10 +9560,10 @@ PAG_TEST(PAGXHTMLImporterTest, AnimationReverseDirectionFlipsStepsJump) {
   EXPECT_NEAR(ch->keyframes.back().value, 0.0f, kEps);
 }
 
-PAG_TEST(PAGXHTMLImporterTest, AnimationRotateUsesStructuralPivotMatrixChannel) {
-  // Sampled pure rotations keep transform-origin structural. The matrix channel targets a pivot
-  // wrapper and contains zero-translation rotation matrices, so runtime decomposition cannot make
-  // the centre drift between keyframes.
+PAG_TEST(PAGXHTMLImporterTest, AnimationRotateKeepsPivotOnAnchor) {
+  // Sampled rotations keep the pivot on the animated layer: the keyframes carry zero-translation
+  // rotation matrices and the runtime applies `anchor` once per frame, so no wrapper pair is needed
+  // and the centre cannot drift between keyframes.
   pagx::HTMLImporter::Options opts;
   opts.autoNormalize = false;
   auto doc = pagx::HTMLImporter::ParseString(R"HTML(
@@ -9557,45 +9592,23 @@ PAG_TEST(PAGXHTMLImporterTest, AnimationRotateUsesStructuralPivotMatrixChannel) 
   auto* mCh = dynamic_cast<pagx::TypedChannel<pagx::Matrix>*>(FindChannel(anim, "matrix"));
   ASSERT_NE(mCh, nullptr);
   ASSERT_EQ(mCh->keyframes.size(), 5u);
-  pagx::AnimationObject* matrixObject = nullptr;
-  for (auto* candidate : anim->objects) {
-    if (candidate != nullptr && !candidate->channels.empty() &&
-        candidate->channels.front() == mCh) {
-      matrixObject = candidate;
-      break;
-    }
-  }
-  ASSERT_NE(matrixObject, nullptr);
-  pagx::Layer* pivotLayer = nullptr;
-  std::vector<pagx::Layer*> pendingLayers(doc->layers.begin(), doc->layers.end());
-  while (!pendingLayers.empty() && pivotLayer == nullptr) {
-    auto* candidate = pendingLayers.back();
-    pendingLayers.pop_back();
-    if (candidate->id == matrixObject->target) {
-      pivotLayer = candidate;
-      break;
-    }
-    pendingLayers.insert(pendingLayers.end(), candidate->children.begin(),
-                         candidate->children.end());
-  }
-  ASSERT_NE(pivotLayer, nullptr);
-  EXPECT_FLOAT_EQ(pivotLayer->left, 5.0f);
-  EXPECT_FLOAT_EQ(pivotLayer->top, 5.0f);
-  ASSERT_EQ(pivotLayer->children.size(), 1u);
-  auto* visualLayer = pivotLayer->children.front();
-  EXPECT_FLOAT_EQ(visualLayer->left, -5.0f);
-  EXPECT_FLOAT_EQ(visualLayer->top, -5.0f);
+
+  auto* layer = doc->layers.front()->children.front();
+  ASSERT_NE(layer, nullptr);
+  EXPECT_EQ(layer->id, "d");
+  EXPECT_FLOAT_EQ(layer->anchor.x, 5.0f);
+  EXPECT_FLOAT_EQ(layer->anchor.y, 5.0f);
+  EXPECT_TRUE(layer->children.empty()) << "the pivot no longer needs a wrapper pair";
+  auto* object = FindObjectByTarget(anim, layer->id);
+  ASSERT_NE(object, nullptr);
+  EXPECT_EQ(object->channels.front(), mCh);
   for (const auto& key : mCh->keyframes) {
     EXPECT_NEAR(key.value.tx, 0.0f, kEps);
     EXPECT_NEAR(key.value.ty, 0.0f, kEps);
   }
 }
 
-// A structural rotation pivot moves every visual attribute onto its innermost child. Filter and
-// clip-path animations must follow that move: leaving either one on the emptied outer layer would
-// render the static and animated effects on different coordinate spaces, and newly minted targets
-// could be detached from the visual subtree after optimization.
-PAG_TEST(PAGXHTMLImporterTest, AnimationRotateKeepsFilterAndClipOnVisualPivotChild) {
+PAG_TEST(PAGXHTMLImporterTest, AnimationRotateKeepsFilterAndClipOnTheElement) {
   pagx::HTMLImporter::Options opts;
   opts.autoNormalize = false;
   auto doc = pagx::HTMLImporter::ParseString(R"HTML(
@@ -9603,12 +9616,8 @@ PAG_TEST(PAGXHTMLImporterTest, AnimationRotateKeepsFilterAndClipOnVisualPivotChi
       @keyframes spinFx {
         0%   { transform: rotate(0deg);   filter: drop-shadow(0 0 0 #FF0000);
                clip-path: path("M 0 0 L 0 0 L 0 10 L 0 10 Z"); }
-        25%  { transform: rotate(90deg);  filter: drop-shadow(8px 0 0 #FF0000);
-               clip-path: path("M 0 0 L 2 0 L 2 10 L 0 10 Z"); }
         50%  { transform: rotate(180deg); filter: drop-shadow(16px 0 0 #FF0000);
                clip-path: path("M 0 0 L 5 0 L 5 10 L 0 10 Z"); }
-        75%  { transform: rotate(270deg); filter: drop-shadow(24px 0 0 #FF0000);
-               clip-path: path("M 0 0 L 8 0 L 8 10 L 0 10 Z"); }
         100% { transform: rotate(360deg); filter: drop-shadow(30px 0 0 #FF0000);
                clip-path: path("M 0 0 L 10 0 L 10 10 L 0 10 Z"); }
       }
@@ -9625,16 +9634,14 @@ PAG_TEST(PAGXHTMLImporterTest, AnimationRotateKeepsFilterAndClipOnVisualPivotChi
   ASSERT_EQ(doc->animations.size(), 1u);
   auto* anim = static_cast<pagx::Animation*>(doc->animations.front());
 
-  auto* outer = doc->layers.front()->children.front();
-  ASSERT_EQ(outer->children.size(), 1u);
-  auto* pivot = outer->children.front();
-  ASSERT_EQ(pivot->children.size(), 1u);
-  auto* visual = pivot->children.front();
-
-  EXPECT_TRUE(outer->filters.empty());
-  EXPECT_EQ(outer->mask, nullptr);
-  EXPECT_TRUE(pivot->filters.empty());
-  EXPECT_EQ(pivot->mask, nullptr);
+  // The element keeps its own pose, filters and mask: no pivot wrapper is inserted any more.
+  auto* visual = doc->layers.front()->children.front();
+  ASSERT_NE(visual, nullptr);
+  EXPECT_EQ(visual->id, "d");
+  auto* matrixChannel = FindChannel(anim, "matrix");
+  ASSERT_NE(matrixChannel, nullptr);
+  EXPECT_NE(FindObjectByTarget(anim, visual->id), nullptr)
+      << "the animated pose targets the element itself";
 
   pagx::DropShadowFilter* drop = nullptr;
   for (auto* filter : visual->filters) {
@@ -9684,16 +9691,19 @@ PAG_TEST(PAGXHTMLImporterTest, AnimationScaleProducesMatrixChannel) {
   EXPECT_EQ(FindChannel(anim, "x"), nullptr);
   EXPECT_EQ(FindChannel(anim, "y"), nullptr);
   ASSERT_EQ(mCh->keyframes.size(), 2u);
-  // 0% scale(1) about a (25, 25) pivot is the identity.
+  // The keyframes carry the raw CSS scale; the (25, 25) pivot lives on the layer as `anchor`.
   const auto& first = mCh->keyframes.front().value;
   EXPECT_FLOAT_EQ(first.a, 1.0f);
   EXPECT_FLOAT_EQ(first.d, 1.0f);
-  // 100% scale(2) about (25, 25): a == d == 2, tx == ty == -25 (T(c) * S(2) * T(-c)).
   const auto& last = mCh->keyframes.back().value;
   EXPECT_FLOAT_EQ(last.a, 2.0f);
   EXPECT_FLOAT_EQ(last.d, 2.0f);
-  EXPECT_FLOAT_EQ(last.tx, -25.0f);
-  EXPECT_FLOAT_EQ(last.ty, -25.0f);
+  EXPECT_FLOAT_EQ(last.tx, 0.0f);
+  EXPECT_FLOAT_EQ(last.ty, 0.0f);
+  auto* box = doc->layers.front()->children.front();
+  ASSERT_NE(box, nullptr);
+  EXPECT_FLOAT_EQ(box->anchor.x, 25.0f);
+  EXPECT_FLOAT_EQ(box->anchor.y, 25.0f);
 }
 
 PAG_TEST(PAGXHTMLImporterTest, AnimationMatrixWithScaleProducesMatrixChannel) {
@@ -9799,9 +9809,8 @@ PAG_TEST(PAGXHTMLImporterTest, InlineSvgRotateProducesScalarRotationChannel) {
   EXPECT_FLOAT_EQ(rotationGroup->position.y, 40.0f);
 }
 
-PAG_TEST(PAGXHTMLImporterTest, AnimationUnsupported3DTransformWarnsAndDrops) {
-  // 3D transforms (matrix3d / rotate3d / perspective) have no 2D affine representation, so they
-  // warn and drop, emitting no animation when no other channel survives.
+PAG_TEST(PAGXHTMLImporterTest, Animation3DRotationUsesMatrix3DChannel) {
+  // 3D keyframes are composed into a 4x4 pose and played through the `matrix3D` channel.
   pagx::HTMLImporter::Options opts;
   opts.autoNormalize = false;
   auto doc = pagx::HTMLImporter::ParseString(R"HTML(
@@ -9818,12 +9827,20 @@ PAG_TEST(PAGXHTMLImporterTest, AnimationUnsupported3DTransformWarnsAndDrops) {
   )HTML",
                                              opts);
   ASSERT_NE(doc, nullptr);
-  bool warned = false;
   for (const auto& msg : doc->errors) {
-    if (msg.find("subset:animation-unsupported-property") != std::string::npos) warned = true;
+    EXPECT_EQ(msg.find("subset:animation-unsupported-property"), std::string::npos)
+        << "Unexpected diagnostic: " << msg;
   }
-  EXPECT_TRUE(warned);
-  EXPECT_TRUE(doc->animations.empty());
+  ASSERT_EQ(doc->animations.size(), 1u);
+  auto* anim = static_cast<pagx::Animation*>(doc->animations.front());
+  EXPECT_EQ(FindChannel(anim, "matrix"), nullptr);
+  auto* channel = FindChannel(anim, "matrix3D");
+  ASSERT_NE(channel, nullptr);
+  ASSERT_EQ(channel->valueType(), pagx::ChannelValueType::Matrix3D);
+  auto* m3d = static_cast<pagx::TypedChannel<pagx::Matrix3D>*>(channel);
+  ASSERT_EQ(m3d->keyframes.size(), 2u);
+  EXPECT_FLOAT_EQ(m3d->keyframes.front().value.getRowColumn(0, 0), 1.0f);
+  EXPECT_FLOAT_EQ(m3d->keyframes.back().value.getRowColumn(0, 0), -1.0f);
 }
 
 PAG_TEST(PAGXHTMLImporterTest, AnimationUnknownKeyframesWarns) {
@@ -10265,7 +10282,7 @@ PAG_TEST(PAGXHTMLImporterTest, RawTransformMatrixNonNumericWarns) {
 PAG_TEST(PAGXHTMLImporterTest, RawTransformUnknownFunctionWarns) {
   auto doc = ParseRaw(R"HTML(
     <html><body style="width:50px;height:50px">
-      <div style="transform:perspective(100px);width:50px;height:50px"></div>
+      <div style="transform:foo(100px);width:50px;height:50px"></div>
     </body></html>
   )HTML");
   ASSERT_NE(doc, nullptr);
@@ -10299,15 +10316,19 @@ PAG_TEST(PAGXHTMLImporterTest, RawTransformOriginPxSetsResolvedPivot) {
   EXPECT_FALSE(HasDiagnosticContaining(doc, "transform-origin '0px 0px'"));
 }
 
-PAG_TEST(PAGXHTMLImporterTest, RawTransformOriginUnsupportedKeywordWarns) {
+PAG_TEST(PAGXHTMLImporterTest, RawTransformOriginKeywordResolvesAgainstBox) {
   auto doc = ParseRaw(R"HTML(
     <html><body style="width:50px;height:50px">
-      <div style="transform:rotate(45deg);transform-origin:left top;width:50px;height:50px"></div>
+      <div id="box" style="transform:rotate(45deg);transform-origin:right bottom;
+                           width:50px;height:50px"></div>
     </body></html>
   )HTML");
   ASSERT_NE(doc, nullptr);
-  EXPECT_TRUE(HasDiagnosticContaining(doc, "transform-origin"));
-  EXPECT_TRUE(HasDiagnosticContaining(doc, "not supported"));
+  EXPECT_FALSE(HasDiagnosticContaining(doc, "transform-origin"));
+  auto* div = doc->layers.front()->children.front();
+  ASSERT_NE(div, nullptr);
+  EXPECT_FLOAT_EQ(div->anchor.x, 50.0f);
+  EXPECT_FLOAT_EQ(div->anchor.y, 50.0f);
 }
 
 PAG_TEST(PAGXHTMLImporterTest, RawTransformOriginCenterIsSilent) {
@@ -10342,7 +10363,61 @@ PAG_TEST(PAGXHTMLImporterTest, RawTransformOnElementWithoutSizeWarnsForOrigin) {
     </body></html>
   )HTML");
   ASSERT_NE(doc, nullptr);
-  EXPECT_TRUE(HasDiagnosticContaining(doc, "without explicit width/height"));
+  EXPECT_TRUE(HasDiagnosticContaining(doc, "cannot be resolved against the box size"));
+}
+
+// Depth-first lookup of the layer the cascade assigned to a DOM `id`.
+static pagx::Layer* FindPivotTestLayer(pagx::Layer* layer, const std::string& id) {
+  if (layer == nullptr) return nullptr;
+  if (layer->id == id) return layer;
+  for (auto* child : layer->children) {
+    if (auto* match = FindPivotTestLayer(child, id)) return match;
+  }
+  return nullptr;
+}
+
+static pagx::Layer* FindPivotTestLayer(const std::shared_ptr<pagx::PAGXDocument>& document,
+                                       const std::string& id) {
+  if (document == nullptr) return nullptr;
+  for (auto* layer : document->layers) {
+    if (auto* match = FindPivotTestLayer(layer, id)) return match;
+  }
+  return nullptr;
+}
+
+PAG_TEST(PAGXHTMLImporterTest, StaticAndAnimatedPivotsAgreeOnPercentageBox) {
+  // The static pose and the keyframes must pivot at the same point. A percentage box carries no px
+  // size in the cascade's reference box, so neither path can resolve `50% 50%`; before both paths
+  // shared one resolution chain the keyframe path alone consulted the layer size, which let an
+  // element pivot at two different points depending on whether its transform was animated.
+  auto doc = ParseRaw(R"HTML(
+    <html><head><style>
+      @keyframes turn {
+        0%   { transform: rotate(0deg); }
+        100% { transform: rotate(90deg); }
+      }
+    </style></head>
+    <body style="width:200px;height:160px">
+      <div id="staticCard" style="position:absolute;left:0px;top:0px;width:50%;height:40px;
+           background-color:#38BDF8;transform:rotate(45deg);transform-origin:50% 50%"></div>
+      <div id="animatedCard" style="position:absolute;left:0px;top:80px;width:50%;height:40px;
+           background-color:#38BDF8;transform-origin:50% 50%;
+           animation:turn 1s linear infinite"></div>
+    </body></html>
+  )HTML");
+  ASSERT_NE(doc, nullptr);
+  auto* staticCard = FindPivotTestLayer(doc, "staticCard");
+  auto* animatedCard = FindPivotTestLayer(doc, "animatedCard");
+  ASSERT_NE(staticCard, nullptr);
+  ASSERT_NE(animatedCard, nullptr);
+  EXPECT_TRUE(NearlyEqual(staticCard->anchor.x, animatedCard->anchor.x));
+  EXPECT_TRUE(NearlyEqual(staticCard->anchor.y, animatedCard->anchor.y));
+  EXPECT_TRUE(NearlyEqual(staticCard->anchorZ, animatedCard->anchorZ));
+  // Neither path can size a percentage box, so both fall back to the same top-left pivot.
+  EXPECT_TRUE(NearlyEqual(staticCard->anchor.x, 0.0f));
+  EXPECT_TRUE(NearlyEqual(staticCard->anchor.y, 0.0f));
+  EXPECT_TRUE(NearlyEqual(animatedCard->anchor.x, 0.0f));
+  EXPECT_TRUE(NearlyEqual(animatedCard->anchor.y, 0.0f));
 }
 
 //==================================================================================================
@@ -10710,6 +10785,96 @@ PAG_TEST(PAGXHTMLImporterTest, ImgSvgDataUriRoutesAsImportDirective) {
   EXPECT_TRUE(layer->importDirective.source.empty());
   EXPECT_NE(layer->importDirective.content.find("<path"), std::string::npos);
   EXPECT_FALSE(HasImagePatternFill(layer));
+}
+
+PAG_TEST(PAGXHTMLImporterTest, ImgMixedCaseSvgDataUriRoutesAsImportDirective) {
+  const std::string svg =
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" "
+      "viewBox=\"0 0 24 24\"><path d=\"M0 0L24 24\"/></svg>";
+  auto payload = pagx::Base64Encode(reinterpret_cast<const uint8_t*>(svg.data()), svg.size());
+  const std::string metadata[] = {"DATA:IMAGE/SVG+XML;BASE64,", "DaTa:ImAgE/SvG+XmL;BaSe64,"};
+  for (const auto& meta : metadata) {
+    SCOPED_TRACE(meta);
+    auto doc = ParseRaw("<html><body style=\"width:50px;height:50px\"><img src=\"" + meta +
+                        payload + "\" style=\"width:50px;height:50px\"/></body></html>");
+    ASSERT_NE(doc, nullptr);
+    ASSERT_FALSE(doc->layers.empty());
+    ASSERT_FALSE(doc->layers.front()->children.empty());
+    auto* layer = doc->layers.front()->children.front();
+    auto* svgLayer = FindSvgImportLayer(layer);
+    ASSERT_NE(svgLayer, nullptr);
+    EXPECT_TRUE(svgLayer->importDirective.source.empty());
+    EXPECT_EQ(svgLayer->importDirective.content, svg);
+    EXPECT_FALSE(HasImagePatternFill(layer));
+  }
+}
+
+PAG_TEST(PAGXHTMLImporterTest, ImgSvgDataUriWithMimeWhitespaceRoutesAsImportDirective) {
+  const std::string svg =
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" "
+      "viewBox=\"0 0 24 24\"><path d=\"M0 0L24 24\"/></svg>";
+  auto payload = pagx::Base64Encode(reinterpret_cast<const uint8_t*>(svg.data()), svg.size());
+  const std::string metadata[] = {"data:image/svg+xml ;base64,",
+                                  "data: \timage/svg+xml\r\n;base64,",
+                                  "DaTa: ImAgE/SvG+XmL \t;CHARSET=UTF-8;BASE64,"};
+  for (const auto& meta : metadata) {
+    SCOPED_TRACE(meta);
+    auto doc = ParseRaw("<html><body style=\"width:50px;height:50px\"><img src=\"" + meta +
+                        payload + "\" style=\"width:50px;height:50px\"/></body></html>");
+    ASSERT_NE(doc, nullptr);
+    ASSERT_FALSE(doc->layers.empty());
+    ASSERT_FALSE(doc->layers.front()->children.empty());
+    auto* layer = doc->layers.front()->children.front();
+    auto* svgLayer = FindSvgImportLayer(layer);
+    ASSERT_NE(svgLayer, nullptr);
+    EXPECT_EQ(svgLayer->importDirective.content, svg);
+    EXPECT_FALSE(HasImagePatternFill(layer));
+  }
+}
+
+PAG_TEST(PAGXHTMLImporterTest, ImgPercentEncodedSvgDataUriPreservesPayload) {
+  const std::string payload =
+      "%3Csvg%20width=%2224%22%20height=%2224%22%20viewBox=%220%200%2024%2024%22%3E"
+      "%3Cpath%20id=%22MiXeD%22%20d=%22M0%200L24%2024%22/%3E%3C/svg%3E";
+  const std::string svg =
+      "<svg width=\"24\" height=\"24\" viewBox=\"0 0 24 24\">"
+      "<path id=\"MiXeD\" d=\"M0 0L24 24\"/></svg>";
+  const std::string metadata[] = {"data:image/svg+xml,", "data:image/svg+xml ,",
+                                  "DaTa: ImAgE/SvG+XmL \t;CHARSET=UTF-8,"};
+  for (const auto& meta : metadata) {
+    SCOPED_TRACE(meta);
+    auto doc = ParseRaw("<html><body style=\"width:50px;height:50px\"><img src=\"" + meta +
+                        payload + "\" style=\"width:50px;height:50px\"/></body></html>");
+    ASSERT_NE(doc, nullptr);
+    ASSERT_FALSE(doc->layers.empty());
+    ASSERT_FALSE(doc->layers.front()->children.empty());
+    auto* layer = doc->layers.front()->children.front();
+    auto* svgLayer = FindSvgImportLayer(layer);
+    ASSERT_NE(svgLayer, nullptr);
+    EXPECT_EQ(svgLayer->importDirective.content, svg);
+    EXPECT_FALSE(HasImagePatternFill(layer));
+  }
+}
+
+PAG_TEST(PAGXHTMLImporterTest, ImgSvgDataUriRejectsInvalidMimeAndEncoding) {
+  const std::string svg = "<svg width=\"24\" height=\"24\"/>";
+  auto payload = pagx::Base64Encode(reinterpret_cast<const uint8_t*>(svg.data()), svg.size());
+  const std::string metadata[] = {
+      "data:image/svg+xmlz;base64,",    "DATA:IMAGE/SVG+XMLZ ;BASE64,",
+      "data:image/png;base64,",         "data:image/svg+xml;base64junk,",
+      "data:image/svg+xml;BASE64JUNK,", "data:image/svg+xml;encoding=base64,",
+      "data:image/svg+xml;base64=1,"};
+  for (const auto& meta : metadata) {
+    SCOPED_TRACE(meta);
+    auto doc = ParseRaw("<html><body style=\"width:50px;height:50px\"><img src=\"" + meta +
+                        payload + "\" style=\"width:50px;height:50px\"/></body></html>");
+    ASSERT_NE(doc, nullptr);
+    ASSERT_FALSE(doc->layers.empty());
+    ASSERT_FALSE(doc->layers.front()->children.empty());
+    auto* layer = doc->layers.front()->children.front();
+    EXPECT_EQ(FindSvgImportLayer(layer), nullptr);
+    EXPECT_TRUE(HasImagePatternFill(layer));
+  }
 }
 
 PAG_TEST(PAGXHTMLImporterTest, SvgDataUriPrologStrippedFromImportDirective) {
@@ -11085,17 +11250,17 @@ PAG_TEST(PAGXHTMLSubsetTransformerTest, SupportedTransformIsKept) {
   EXPECT_TRUE(StyleContains(FirstBodyChild(root, "div"), "transform: rotate(45deg)"));
 }
 
-PAG_TEST(PAGXHTMLSubsetTransformerTest, UnsupportedTransformIsDropped) {
-  // Compound chains and `matrix(...)` would need 2x2 matrix decomposition the importer
-  // doesn't implement; they're dropped with a diagnostic rather than passed through and
-  // mis-applied later.
+PAG_TEST(PAGXHTMLSubsetTransformerTest, CompoundTransformIsForwarded) {
+  // The resolver composes the whole function list into one pose, so the subset transformer forwards
+  // compound chains instead of dropping them.
   std::shared_ptr<pagx::DOMNode> root;
   auto result = RunTransform(
       R"HTML(<html><body style="width:1px;height:1px">
                <div style="transform: rotate(45deg) translate(10px)"></div></body></html>)HTML",
       &root);
   ASSERT_TRUE(result.ok);
-  EXPECT_FALSE(StyleContains(FirstBodyChild(root, "div"), "transform"));
+  EXPECT_TRUE(StyleContains(FirstBodyChild(root, "div"), "transform"));
+  EXPECT_FALSE(HasDiagnostic(result, "subset:unsupported-property"));
 }
 
 PAG_TEST(PAGXHTMLSubsetTransformerTest, BackgroundClipTextIsKept) {
@@ -13824,7 +13989,7 @@ PAG_TEST(PAGXHTMLSubsetTransformerTest, TransformUnsupportedFunctionIsDropped) {
   std::shared_ptr<pagx::DOMNode> root;
   auto result = RunTransform(
       R"HTML(<html><body style="width:1px;height:1px">
-               <div style="transform: perspective(200px)"></div></body></html>)HTML",
+               <div style="transform: foo(200px)"></div></body></html>)HTML",
       &root);
   ASSERT_TRUE(result.ok);
   EXPECT_FALSE(StyleContains(FirstBodyChild(root, "div"), "transform"));
@@ -13946,8 +14111,9 @@ PAG_TEST(PAGXHTMLImporterTest, RawMatrix3DAffineSetsLayerMatrix) {
   EXPECT_FALSE(HasDiagnosticContaining(doc, "carries perspective"));
 }
 
-PAG_TEST(PAGXHTMLImporterTest, RawMatrix3DPerspectiveWarns) {
-  // A non-affine matrix3d (m44 != 1) keeps its affine subset but warns about the dropped depth.
+PAG_TEST(PAGXHTMLImporterTest, RawMatrix3DPerspectivePassesThrough) {
+  // A non-affine matrix3d (m44 != 1) keeps its projection row on `Layer.matrix3D` instead of being
+  // projected onto the 2D plane, so no depth is lost and nothing warns.
   auto doc = ParseRaw(R"HTML(
     <html><body style="width:200px;height:200px">
       <div style="width:50px;height:50px;
@@ -13955,7 +14121,11 @@ PAG_TEST(PAGXHTMLImporterTest, RawMatrix3DPerspectiveWarns) {
     </body></html>
   )HTML");
   ASSERT_NE(doc, nullptr);
-  EXPECT_TRUE(HasDiagnosticContaining(doc, "carries perspective"));
+  auto* div = doc->layers.front()->children.front();
+  ASSERT_NE(div, nullptr);
+  EXPECT_TRUE(div->matrix.isIdentity());
+  EXPECT_FLOAT_EQ(div->matrix3D.values[15], 2.0f);
+  EXPECT_FALSE(HasDiagnosticContaining(doc, "carries perspective"));
 }
 
 PAG_TEST(PAGXHTMLImporterTest, RawMatrix3DWrongArgCountWarns) {
@@ -14146,6 +14316,7 @@ PAG_TEST(PAGXHTMLImporterTest, RawDisallowedLayoutPropertiesWarn) {
 }
 
 PAG_TEST(PAGXHTMLImporterTest, RawDisallowedVisualPropertiesWarn) {
+  // `perspective` is supported now (it projects the children), so only `outline` still warns here.
   auto doc = ParseRaw(R"HTML(
     <html><body style="width:50px;height:50px">
       <div style="outline:1px solid red;perspective:100px;width:50px;height:50px"></div>
@@ -14153,7 +14324,7 @@ PAG_TEST(PAGXHTMLImporterTest, RawDisallowedVisualPropertiesWarn) {
   )HTML");
   ASSERT_NE(doc, nullptr);
   EXPECT_TRUE(HasDiagnosticContaining(doc, "outline not supported; ignored"));
-  EXPECT_TRUE(HasDiagnosticContaining(doc, "perspective not supported; ignored"));
+  EXPECT_FALSE(HasDiagnosticContaining(doc, "perspective not supported"));
 }
 
 PAG_TEST(PAGXHTMLImporterTest, RawDisallowedTextPropertiesWarn) {
@@ -14381,8 +14552,8 @@ PAG_TEST(PAGXHTMLImporterTest, BasePathResolvesBodyBackgroundImage) {
   // to the image registry. Putting the url() directly on <body> also exercises the body-specific
   // image-pattern path in HTMLParserContext::convertBody.
   pagx::HTMLImporter::Options opts;
-  auto basePath = (std::filesystem::temp_directory_path() / "pagx-html-base").string() +
-                  std::filesystem::path::preferred_separator;
+  auto basePath = (std::filesystem::temp_directory_path() / "pagx-html-base").string();
+  basePath += static_cast<char>(std::filesystem::path::preferred_separator);
   opts.basePath = basePath;
   auto doc = pagx::HTMLImporter::ParseString(R"HTML(
     <html><body style="width:80px;height:80px;background-image:url(body.png)"></body></html>

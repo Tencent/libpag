@@ -222,7 +222,7 @@ void HTMLParserContext::finishImageLayouts() {
     emitImageContent(paint, box, pending.intrinsic, pending.image, pending.svgSource,
                      pending.svgContent);
     pending.layer->children.push_back(_layerBuilder->maybeSplitBoxShadowFromClip(paint));
-    _layerBuilder->applyBoxTransform(pending.layer, box, pending.element);
+    _layerBuilder->applyBoxTransform(pending.layer, box, pending.element->name);
     applyMaskOrClip(pending.layer, box);
   }
   _pendingImageLayouts.clear();

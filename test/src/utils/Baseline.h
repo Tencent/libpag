@@ -23,6 +23,7 @@
 #pragma clang diagnostic ignored "-Wdeprecated-literal-operator"
 #include "nlohmann/json.hpp"
 #pragma clang diagnostic pop
+#include <atomic>
 #include "pag/pag.h"
 #include "pagx/PAGSurface.h"
 #include "tgfx/core/Pixmap.h"
@@ -62,7 +63,20 @@ class Baseline {
 
   void saveData();
 
+  struct ComparisonStats {
+    size_t compared = 0;
+    size_t versionSkipped = 0;
+    size_t missingBaseline = 0;
+  };
+
+  /** Returns comparison counts for the current or most recently completed test run. */
+  static ComparisonStats GetComparisonStats();
+
  private:
+  std::atomic<size_t> compared = 0;
+  std::atomic<size_t> versionSkipped = 0;
+  std::atomic<size_t> missingBaseline = 0;
+  ComparisonStats comparisonStats() const;
   std::mutex locker = {};
   std::string currentVersion;
   nlohmann::json baselineVersions = {};
@@ -74,14 +88,18 @@ class Baseline {
   std::string cacheVersionPath;
   std::string outVersionPath;
   std::string cacheMD5Path;
+  std::string cacheToolchainPath;
   std::string outMD5Path;
+  std::string cacheError;
+  bool cacheToolchainMismatch = true;
 
   static bool IsNonGpuPixelComparison(const std::string& testSuite, const std::string& testName,
                                       const std::string& key);
   static bool CheckPixelComparison(const std::string& key, bool allowNonGpu = false);
 
+  bool writeCacheData();
   bool compareMd5(const std::string& key, const std::string& md5);
-  std::string getJSONValue(nlohmann::json& target, const std::string& key);
+  std::string getJSONValue(const nlohmann::json& target, const std::string& key);
   void setJSONValue(nlohmann::json& target, const std::string& key, const std::string& value);
 #ifdef GENERATE_BASELINE_IMAGES
   bool tryCopyExistingBaseline(const std::string& key, const std::string& md5);

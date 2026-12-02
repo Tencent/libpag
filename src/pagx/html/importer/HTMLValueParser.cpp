@@ -328,7 +328,15 @@ Color HTMLValueParser::parseColor(const std::string& valueRaw) {
   return {0, 0, 0, 1, ColorSpace::SRGB};
 }
 
-float HTMLValueParser::parseAbsoluteLengthPx(const std::string& valueRaw) {
+float HTMLValueParser::parseQuietLengthPx(const std::string& valueRaw) {
+  const bool previous = _suppressEmNote;
+  _suppressEmNote = true;
+  const float px = parseAbsoluteLengthPx(valueRaw, /*warn=*/false);
+  _suppressEmNote = previous;
+  return px;
+}
+
+float HTMLValueParser::parseAbsoluteLengthPx(const std::string& valueRaw, bool warn) {
   std::string value = Trim(valueRaw);
   if (value.empty()) return NAN;
   char* end = nullptr;
@@ -346,12 +354,17 @@ float HTMLValueParser::parseAbsoluteLengthPx(const std::string& valueRaw) {
   float px = ConvertCssLengthToPx(num, suffix, /*fontSizePx=*/NAN, _canvasWidth, _canvasHeight,
                                   recognized);
   if (recognized) {
-    if (suffix == "em" || suffix == "rem") {
+    // The approximation is reported even when the caller suppresses the generic unit diagnostic:
+    // `warn` only covers the "value ignored" case below, and silently treating `1em` as 16px is worse
+    // than one extra line.
+    if (!_suppressEmNote && (suffix == "em" || suffix == "rem")) {
       _diagnostics.warn("html: em/rem unit not supported here; treated as 16px");
     }
     return px;
   }
-  _diagnostics.warn("html: length unit '" + suffix + "' not supported; value ignored");
+  if (warn) {
+    _diagnostics.warn("html: length unit '" + suffix + "' not supported; value ignored");
+  }
   return NAN;
 }
 
@@ -386,9 +399,19 @@ float HTMLValueParser::resolveLineHeightPx(const std::string& valueRaw, float fo
 
 std::vector<HTMLValueParser::ShadowSpec> HTMLValueParser::parseShadowList(
     const std::string& value) {
+  return parseShadowList(value, true);
+}
+
+std::vector<HTMLValueParser::ShadowSpec> HTMLValueParser::parseShadowList(const std::string& value,
+                                                                          bool boxShadow) {
+  const std::string shadowName = boxShadow ? "box-shadow" : "drop-shadow()";
   std::vector<ShadowSpec> out;
   if (value.empty()) return out;
   auto items = SplitTopLevelCommas(value);
+  if (!boxShadow && items.size() != 1) {
+    _diagnostics.warn("html: malformed drop-shadow() '" + value + "'");
+    return out;
+  }
   for (auto& item : items) {
     auto tokens = SplitTopLevelWhitespace(item);
     if (tokens.empty()) continue;
@@ -413,15 +436,15 @@ std::vector<HTMLValueParser::ShadowSpec> HTMLValueParser::parseShadowList(
       }
       nonLengths.push_back(t);
     }
-    if (lengths.size() >= 2) {
-      s.offsetX = lengths[0];
-      s.offsetY = lengths[1];
-      if (lengths.size() >= 3) s.blur = lengths[2];
-      if (lengths.size() >= 4) s.spread = lengths[3];
-    } else {
-      _diagnostics.warn("html: malformed box-shadow '" + item + "'");
+    if (lengths.size() < 2 || lengths.size() > (boxShadow ? 4u : 3u) || (!boxShadow && s.inset) ||
+        (lengths.size() >= 3 && lengths[2] < 0)) {
+      _diagnostics.warn("html: malformed " + shadowName + " '" + item + "'");
       continue;
     }
+    s.offsetX = lengths[0];
+    s.offsetY = lengths[1];
+    if (lengths.size() >= 3) s.blur = lengths[2];
+    if (lengths.size() == 4) s.spread = lengths[3];
     if (!nonLengths.empty()) {
       // Join color tokens back (handles rgb(...) etc.).
       std::string colorStr;
@@ -474,10 +497,12 @@ std::vector<HTMLValueParser::FilterStep> HTMLValueParser::parseFilterChain(
       step.blurY = step.blurX;
     } else if (name == "drop-shadow") {
       step.kind = FilterStep::Kind::DropShadow;
-      auto shadows = parseShadowList(args);
-      if (!shadows.empty()) {
-        step.shadow = shadows.front();
+      auto shadows = parseShadowList(args, false);
+      if (shadows.empty()) {
+        pos = end + 1;
+        continue;
       }
+      step.shadow = shadows.front();
     } else if (name == "url") {
       // `filter: url(#id)` references an SVG `<filter>` def. Strip optional quotes and the
       // leading '#'; the caller resolves the id through the shared-defs table.

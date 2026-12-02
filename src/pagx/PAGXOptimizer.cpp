@@ -42,6 +42,7 @@
 #include "pagx/nodes/Stroke.h"
 #include "pagx/nodes/Text.h"
 #include "pagx/types/PathVerb.h"
+#include "pagx/utils/ImportFormat.h"
 #include "pagx/utils/LayerTransformUtils.h"
 #include "pagx/utils/VerifyUtils.h"
 
@@ -63,7 +64,6 @@ namespace {
 
 struct PainterSignature;
 
-bool HasUnresolvedImport(const Layer* layer);
 bool LayerNeedsKeeping(const Layer* layer, const std::unordered_set<const Layer*>& maskRefs);
 bool LayoutNodeHasConstraints(const LayoutNode* node);
 bool ElementHasConstraints(Element* element);
@@ -160,10 +160,6 @@ int OptimizeLayerList(PAGXDocument* doc, std::vector<Layer*>& layers,
 // ----------------------------------------------------------------------------
 // Helper definitions start here.
 // ----------------------------------------------------------------------------
-
-bool HasUnresolvedImport(const Layer* layer) {
-  return !layer->importDirective.source.empty() || !layer->importDirective.content.empty();
-}
 
 // A painter paints every geometry that precedes it in the same element list; every non-painter
 // element acts as geometry for that purpose.
@@ -560,9 +556,9 @@ bool TryConvertRectMaskToScrollRect(Layer* layer, const Layer* parent,
     return false;
   }
   // `id` / `name` on the mask layer come from SVG <clipPath>'s identifier and don't carry
-  // user-meaningful state — the mask layer itself stays in doc->layers (hidden) after we
-  // detach the mask reference, so any other consumer can still resolve it. Only customData
-  // truly blocks the rewrite.
+  // user-meaningful state — the mask layer itself stays in doc->layers after we detach the mask
+  // reference, so any other consumer can still resolve it. Only customData truly blocks the
+  // rewrite.
   if (!m->customData.empty()) {
     return false;
   }
@@ -890,7 +886,7 @@ bool IsLayerStructurallyEmpty(const Layer* layer) {
   if (!layer->customData.empty()) {
     return false;
   }
-  if (HasUnresolvedImport(layer)) {
+  if (LayerHasUnresolvedImport(layer)) {
     return false;
   }
   return true;
@@ -1000,6 +996,9 @@ bool DowngradeShellChildrenInLayer(PAGXDocument* doc, Layer* layer,
   if (!layer->contents.empty()) {
     return changed;  // mixed: paint order would change
   }
+  if (UsesOwnGeometryMask(layer)) {
+    return changed;  // the layer falls back to the subtree contour; moving children changes it
+  }
 
   for (auto* child : layer->children) {
     if (!child->children.empty()) {
@@ -1011,7 +1010,7 @@ bool DowngradeShellChildrenInLayer(PAGXDocument* doc, Layer* layer,
     if (LayerNeedsKeeping(child, maskRefs)) {
       return changed;
     }
-    if (HasUnresolvedImport(child)) {
+    if (LayerHasUnresolvedImport(child)) {
       return changed;
     }
   }
@@ -1052,7 +1051,8 @@ bool IsMergeableShellLayer(const Layer* layer, const std::unordered_set<const La
   if (!layer->children.empty()) {
     return false;
   }
-  return IsLayerShell(layer) && !LayerNeedsKeeping(layer, maskRefs) && !HasUnresolvedImport(layer);
+  return IsLayerShell(layer) && !LayerNeedsKeeping(layer, maskRefs) &&
+         !LayerHasUnresolvedImport(layer);
 }
 
 // Backfills `result` with the first `upTo` entries of `source` the first time a mutation happens.
@@ -1157,6 +1157,12 @@ bool UnwrapRedundantFirstGroupInElements(std::vector<Element*>& elements) {
   }
   auto* group = static_cast<Group*>(first);
   if (!IsDefaultTransformGroup(group)) {
+    return false;
+  }
+  // A Group with a non-empty id may be referenced by an AnimationObject target (e.g. Groups
+  // created by SVG SMIL import to host animateTransform/animateMotion channels). Unwrapping
+  // such a Group would orphan the animation target, so skip it.
+  if (!group->id.empty()) {
     return false;
   }
   if (!group->customData.empty()) {
@@ -1411,6 +1417,9 @@ bool ChildHasNoPaintAffectingEffect(const Layer* child) {
 
 bool CanAbsorbFillingChild(const Layer* parent, const Layer* child,
                            const std::unordered_set<const Layer*>& maskRefs) {
+  if (UsesOwnGeometryMask(parent)) {
+    return false;  // glass masks with the parent's own geometry, which absorbing would grow
+  }
   if (!child->children.empty()) {
     return false;  // only leaf payload wrappers; child layers would need layout re-parenting
   }
@@ -1437,8 +1446,8 @@ bool CanAbsorbFillingChild(const Layer* parent, const Layer* child,
   }
   // An import directive resolves into `contents`, so mixing it with pre-existing content on either
   // layer is unsafe (it can reorder paints), and two imports cannot share one layer.
-  bool parentImport = HasUnresolvedImport(parent);
-  bool childImport = HasUnresolvedImport(child);
+  bool parentImport = LayerHasUnresolvedImport(parent);
+  bool childImport = LayerHasUnresolvedImport(child);
   if (parentImport && childImport) {
     return false;
   }
@@ -1468,7 +1477,7 @@ void AbsorbFillingChild(Layer* parent, Layer* child) {
     parent->contents.push_back(element);
   }
   child->contents.clear();
-  if (HasUnresolvedImport(child)) {
+  if (LayerHasUnresolvedImport(child)) {
     parent->importDirective = child->importDirective;
   }
   parent->children.clear();
@@ -1498,7 +1507,7 @@ bool CanDropShellParent(const Layer* parent, const Layer* child,
   if (LayerNeedsKeeping(parent, maskRefs)) {
     return false;
   }
-  if (HasUnresolvedImport(parent)) {
+  if (LayerHasUnresolvedImport(parent)) {
     return false;
   }
   if (child->flex != 0.0f || !child->includeInLayout || child->referencePadding) {
@@ -1546,7 +1555,7 @@ void RecomputeMaskRefs(PAGXDocument* doc, std::unordered_set<const Layer*>& refs
   refs.clear();
   CollectMaskRefs(doc->layers, refs);
   for (auto& node : doc->nodes) {
-    if (node->nodeType() == NodeType::Composition) {
+    if (node->nodeType() == NodeType::Composition && !doc->isMountedComposition(node.get())) {
       auto* comp = static_cast<Composition*>(node.get());
       CollectMaskRefs(comp->layers, refs);
     }
@@ -1646,7 +1655,7 @@ bool DedupPathDataResources(PAGXDocument* doc) {
     RewritePathDataInLayer(layer, redirect);
   }
   for (auto& nodePtr : doc->nodes) {
-    if (nodePtr->nodeType() == NodeType::Composition) {
+    if (nodePtr->nodeType() == NodeType::Composition && !doc->isMountedComposition(nodePtr.get())) {
       auto* comp = static_cast<Composition*>(nodePtr.get());
       for (auto* layer : comp->layers) {
         RewritePathDataInLayer(layer, redirect);
@@ -1743,7 +1752,7 @@ void CollectReferencedIds(const PAGXDocument* doc, std::unordered_set<std::strin
   }
   for (auto& nodePtr : doc->nodes) {
     auto type = nodePtr->nodeType();
-    if (type == NodeType::Composition) {
+    if (type == NodeType::Composition && !doc->isMountedComposition(nodePtr.get())) {
       auto* comp = static_cast<const Composition*>(nodePtr.get());
       for (auto* layer : comp->layers) {
         CollectRefsFromLayer(layer, refs);
@@ -1882,7 +1891,7 @@ void CollectAnimatedTargets(PAGXDocument* doc, std::unordered_set<std::string>& 
   };
   collectFrom(doc->animations);
   for (auto& node : doc->nodes) {
-    if (node->nodeType() == NodeType::Composition) {
+    if (node->nodeType() == NodeType::Composition && !doc->isMountedComposition(node.get())) {
       collectFrom(static_cast<Composition*>(node.get())->animations);
     }
   }
@@ -1895,6 +1904,11 @@ PAGXOptimizer::Result OptimizeWithOptions(PAGXDocument* doc, const PAGXOptimizer
   if (doc == nullptr) {
     return result;
   }
+  if (DocumentHasConflictingImportSources(doc)) {
+    doc->errors.push_back("Layer cannot declare both 'composition' and 'import' sources.");
+    result.converged = false;
+    return result;
+  }
 
   std::unordered_set<const Layer*> maskRefs;
   RecomputeMaskRefs(doc, maskRefs);
@@ -1902,14 +1916,17 @@ PAGXOptimizer::Result OptimizeWithOptions(PAGXDocument* doc, const PAGXOptimizer
   std::unordered_set<std::string> animatedTargets;
   CollectAnimatedTargets(doc, animatedTargets);
 
+  std::vector<Composition*> compositions = {};
+  for (const auto& node : doc->nodes) {
+    if (node->nodeType() == NodeType::Composition && !doc->isMountedComposition(node.get())) {
+      compositions.push_back(static_cast<Composition*>(node.get()));
+    }
+  }
   result.iterationsUsed +=
       OptimizeLayerList(doc, doc->layers, maskRefs, animatedTargets, options, &result.converged);
-  for (auto& node : doc->nodes) {
-    if (node->nodeType() == NodeType::Composition) {
-      auto* comp = static_cast<Composition*>(node.get());
-      result.iterationsUsed += OptimizeLayerList(doc, comp->layers, maskRefs, animatedTargets,
-                                                 options, &result.converged);
-    }
+  for (auto* comp : compositions) {
+    result.iterationsUsed +=
+        OptimizeLayerList(doc, comp->layers, maskRefs, animatedTargets, options, &result.converged);
   }
 
   // Resource-level cleanup: deduplicate identical PathData resources first (so the prune pass

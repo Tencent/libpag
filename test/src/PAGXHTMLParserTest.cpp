@@ -296,7 +296,7 @@ PAG_TEST(PAGXHTMLParserTest, InvalidTextMetadataPreservesCSSValuesAndOriginalTex
     ASSERT_NE(node, nullptr);
     pagx::HTMLInheritedStyle inherited;
     inherited.letterSpacing = "3px";
-    auto* host = input.text.convertPAGXTextHost(node, inherited);
+    auto* host = input.text.convertPAGXTextHost(node, inherited, {});
     ASSERT_NE(host, nullptr);
     ASSERT_FALSE(host->contents.empty());
     ASSERT_EQ(host->contents.front()->nodeType(), pagx::NodeType::Text);
@@ -318,9 +318,9 @@ PAG_TEST(PAGXHTMLParserTest, EmptySemanticTextAndUnsupportedInlineNodesAreHandle
   auto empty = ParseNode("<span data-pagx-text=\"\">ignored</span>");
   ASSERT_NE(empty, nullptr);
   EXPECT_EQ(input.text.convertTextLeaf(empty, box, inherited), nullptr);
-  EXPECT_EQ(input.text.convertPAGXTextHost(empty, inherited), nullptr);
+  EXPECT_EQ(input.text.convertPAGXTextHost(empty, inherited, box), nullptr);
   auto missing = ParseNode("<div/>");
-  EXPECT_EQ(input.text.convertPAGXTextHost(missing, inherited), nullptr);
+  EXPECT_EQ(input.text.convertPAGXTextHost(missing, inherited, box), nullptr);
   auto inlineNode = ParseNode("<p>A<unknown>discarded</unknown>B</p>");
   ASSERT_NE(input.text.convertTextLeaf(inlineNode, box, inherited), nullptr);
   EXPECT_EQ(TextContent(input.document), "AB");

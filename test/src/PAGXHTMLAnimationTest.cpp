@@ -308,7 +308,9 @@ PAG_TEST(PAGXHTMLAnimationTest, AffineTransformsPreserveExplicitOrigins) {
     input.setStops({{0, "transform:none"}, {100, "transform:scale(2)"}});
     ASSERT_TRUE(input.builder.buildForElement(
         {{"animation", "pulse 1s both"}, {"transform-origin", test.origin}}, input.layer));
-    ExpectMatrix(Sample<pagx::Matrix>(input.channel("matrix"), 60), {2, 0, 0, 2, -test.x, -test.y});
+    ExpectMatrix(Sample<pagx::Matrix>(input.channel("matrix"), 60), pagx::Matrix::Scale(2, 2));
+    EXPECT_FLOAT_EQ(input.layer->anchor.x, test.x);
+    EXPECT_FLOAT_EQ(input.layer->anchor.y, test.y);
   }
 }
 
@@ -316,7 +318,7 @@ PAG_TEST(PAGXHTMLAnimationTest, InvalidTransformStopsPreserveSupportedChannels) 
   for (const auto& transform :
        {"broken", "translate(50%)", "translate(1px, bad)", "translateX(20%)", "translateY(auto)",
         "scale(nan)", "scale(1, inf)", "scaleX(inf)", "scaleY(no)", "matrix(1, 0, 0, 1, nan, 0)",
-        "rotateX(30deg)"}) {
+        "rotateX(bad)"}) {
     SCOPED_TRACE(transform);
     AnimationInput input;
     input.setStops({{0, "opacity:0"}, {100, std::string("opacity:1;transform:") + transform}});

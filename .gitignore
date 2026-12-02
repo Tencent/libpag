@@ -118,6 +118,7 @@ cli/npm/bin/win32
 cli/npm/node_modules
 cli/npm/package-lock.json
 cli/npm/*.tgz
+cli/npm/ffmpeg-manifest.json
 cli/npm/preview
 
 # PAGX verify artifacts
@@ -125,3 +126,15 @@ cli/npm/preview
 
 # Local-only helper scripts (not part of the project)
 pagx/wechat/script/copy-to-cocraft.js
+
+# libpag web test (Emscripten harness) build artifacts
+web/test/node_modules/
+web/test/build-webgl/
+web/test/build-webgpu/
+web/test/.downloads/
+web/test/pag-test.js
+web/test/pag-test.wasm
+web/test/pag-test.data
+/build-autotest
+/build-update-baseline
+/build-update-baseline-recovery.txt

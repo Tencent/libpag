@@ -68,6 +68,7 @@
 #include "pagx/nodes/TextPath.h"
 #include "pagx/svg/SVGBlendMode.h"
 #include "pagx/svg/SVGFeatureProbe.h"
+#include "pagx/svg/SVGNoiseUtils.h"
 #include "pagx/svg/SVGPathParser.h"
 #include "pagx/types/Rect.h"
 #include "pagx/utils/Base64.h"
@@ -330,6 +331,16 @@ class SVGWriterContext {
   std::unordered_map<const Layer*, const Layer*> layerParentMap = {};
   bool layerParentMapReady = false;
 
+  // Layers referenced by another layer's Layer::mask pointer. Populated lazily by
+  // SVGWriter::isMaskReferenceLayer on first use. writeLayer skips these: their content is
+  // emitted through writeMaskDef into <defs>, so emitting them as regular content would
+  // duplicate the mask geometry. The runtime treats them the same way — LayerBuilder attaches
+  // them through setMask and tgfx does not draw a layer that owns a maskOwner — so they are mask
+  // definitions, never content. Imported documents keep them visible=true, so the visibility
+  // check in writeLayer cannot identify them.
+  std::unordered_set<const Layer*> maskReferenceLayers = {};
+  bool maskReferencesReady = false;
+
   // (mask layer, MaskType) → def-id cache. A single mask Layer can be referenced by many owners
   // (PAGX allows it explicitly), and without this cache `<mask>` / `<clipPath>` definitions get
   // re-emitted into <defs> on every reference, producing duplicate `id` values with undefined
@@ -534,6 +545,7 @@ class SVGWriter {
   // space and would silently misplace the mask otherwise, so a warning is surfaced via
   // addWarning when a cross-parent reference is detected.
   const Layer* findLayerParent(const Layer* layer);
+  bool isMaskReferenceLayer(const Layer* layer);
   // Emits a <clipPath> in _defs for layer->scrollRect and returns the generated id.
   // Caller wires the id onto the group as clip-path="url(#...)".
   std::string writeScrollRectClipDef(const Layer* layer);
@@ -1116,21 +1128,10 @@ std::string SVGWriter::writeNoiseBand(float size, float density, float seed, boo
   _defs->addAttribute("result", "luma" + label);
   _defs->closeElementSelfClosing();
 
-  auto d = std::clamp(density, 0.0f, 1.0f);
-  int lower = 0;
-  int upper = 0;
-  // Maps density to a percentile band [lower, upper] in the luminance histogram:
-  //   dark  (isDark=true ): d=0→[25,25], d=1→[ 0,49]
-  //   bright (isDark=false): d=0→[74,74], d=1→[50,99]
-  // The band narrows at d=0 and widens toward the extremes as density increases,
-  // producing a continuous noise density gradient.
-  if (isDark) {
-    lower = std::clamp(static_cast<int>(std::lround(-25.0f * d + 25.0f)), 0, 99);
-    upper = std::clamp(static_cast<int>(std::lround(24.0f * d + 25.0f)), 0, 99);
-  } else {
-    lower = std::clamp(static_cast<int>(std::lround(-24.0f * d + 74.0f)), 0, 99);
-    upper = std::clamp(static_cast<int>(std::lround(25.0f * d + 74.0f)), 0, 99);
-  }
+  // The band geometry is shared with the importer so density survives a round trip.
+  const auto band = isDark ? MakeDarkNoiseBand(density) : MakeBrightNoiseBand(density);
+  const int lower = band.lower;
+  const int upper = band.upper;
   std::string table;
   table.reserve(300);
   for (int i = 0; i < 100; i++) {
@@ -1175,9 +1176,9 @@ std::string SVGWriter::writeNoiseMultiCore(float size, float density, float seed
   _defs->closeElementSelfClosing();
   _defs->closeElement();
 
-  auto d = std::clamp(density, 0.0f, 1.0f);
-  int lower = std::clamp(static_cast<int>(std::lround(-25.0f * d + 25.0f)), 0, 99);
-  int upper = std::clamp(static_cast<int>(std::lround(24.0f * d + 25.0f)), 0, 99);
+  const auto band = MakeDarkNoiseBand(density);
+  const int lower = band.lower;
+  const int upper = band.upper;
   std::string table;
   table.reserve(300);
   for (int i = 0; i < 100; i++) {
@@ -1491,6 +1492,11 @@ void SVGWriter::writeStyleList(const std::vector<LayerStyle*>& styles, int& shad
     switch (style->nodeType()) {
       case NodeType::DropShadowStyle: {
         auto shadow = static_cast<const DropShadowStyle*>(style);
+        if (shadow->spread != 0) {
+          addWarning(
+              "DropShadowStyle spread is not supported by SVG export and was ignored for style '" +
+              shadow->id + "'.");
+        }
         agg.dropShadowResults.push_back(writeDropShadowFragment(shadow->blurX, shadow->blurY,
                                                                 shadow->offsetX, shadow->offsetY,
                                                                 shadow->color, shadowIndex++));
@@ -1501,6 +1507,11 @@ void SVGWriter::writeStyleList(const std::vector<LayerStyle*>& styles, int& shad
       }
       case NodeType::InnerShadowStyle: {
         auto shadow = static_cast<const InnerShadowStyle*>(style);
+        if (shadow->spread != 0) {
+          addWarning(
+              "InnerShadowStyle spread is not supported by SVG export and was ignored for style '" +
+              shadow->id + "'.");
+        }
         agg.innerShadowResults.push_back(writeInnerShadowFragment(shadow->blurX, shadow->blurY,
                                                                   shadow->offsetX, shadow->offsetY,
                                                                   shadow->color, shadowIndex++));
@@ -1843,6 +1854,30 @@ std::string SVGWriter::writeClipPathDef(const Layer* maskLayer, const Layer* own
   return writeMaskOrClipDef(maskLayer, MaskType::Contour);
 }
 
+// Walks one layer subtree and records the parent edge of every reachable layer. `visited` keeps
+// the walk idempotent for shared-resource references and guards against composition cycles.
+static void CollectLayerParents(const Layer* parent,
+                                std::unordered_map<const Layer*, const Layer*>* map,
+                                std::unordered_set<const Layer*>* visited) {
+  if (parent == nullptr || !visited->insert(parent).second) {
+    return;
+  }
+  for (const auto* child : parent->children) {
+    if (map->find(child) == map->end()) {
+      (*map)[child] = parent;
+    }
+    CollectLayerParents(child, map, visited);
+  }
+  if (parent->composition != nullptr) {
+    for (const auto* compLayer : parent->composition->layers) {
+      if (map->find(compLayer) == map->end()) {
+        (*map)[compLayer] = parent;
+      }
+      CollectLayerParents(compLayer, map, visited);
+    }
+  }
+}
+
 const Layer* SVGWriter::findLayerParent(const Layer* layer) {
   if (layer == nullptr || _doc == nullptr) {
     return nullptr;
@@ -1858,36 +1893,27 @@ const Layer* SVGWriter::findLayerParent(const Layer* layer) {
     // that produced a `composition -> layer -> composition` self-reference cannot blow the
     // stack.
     std::unordered_set<const Layer*> visited;
-    std::function<void(const Layer*)> visit = [&](const Layer* parent) {
-      if (!visited.insert(parent).second) {
-        return;
-      }
-      for (const auto* child : parent->children) {
-        if (map.find(child) == map.end()) {
-          map[child] = parent;
-        }
-        visit(child);
-      }
-      if (parent->composition != nullptr) {
-        for (const auto* compLayer : parent->composition->layers) {
-          if (map.find(compLayer) == map.end()) {
-            map[compLayer] = parent;
-          }
-          visit(compLayer);
-        }
-      }
-    };
     for (const auto& nodePtr : _doc->nodes) {
       if (nodePtr->nodeType() != NodeType::Layer) {
         continue;
       }
-      auto* topLayer = static_cast<Layer*>(nodePtr.get());
-      visit(topLayer);
+      CollectLayerParents(static_cast<Layer*>(nodePtr.get()), &map, &visited);
     }
     _context->layerParentMapReady = true;
   }
   auto it = _context->layerParentMap.find(layer);
   return it == _context->layerParentMap.end() ? nullptr : it->second;
+}
+
+bool SVGWriter::isMaskReferenceLayer(const Layer* layer) {
+  if (layer == nullptr || _doc == nullptr) {
+    return false;
+  }
+  if (!_context->maskReferencesReady) {
+    CollectMaskReferenceLayers(*_doc, &_context->maskReferenceLayers);
+    _context->maskReferencesReady = true;
+  }
+  return _context->maskReferenceLayers.count(layer) > 0;
 }
 
 //==============================================================================
@@ -3244,6 +3270,10 @@ void SVGWriter::writeLayerContents(SVGBuilder& out, const Layer* layer, const Ma
 }
 
 void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer) {
+  // See maskReferenceLayers: a mask target is emitted into <defs>, not as content.
+  if (isMaskReferenceLayer(layer)) {
+    return;
+  }
   if (!layer->visible && layer->mask == nullptr) {
     return;
   }
@@ -3493,6 +3523,9 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
   // BuildGroupMatrix reads each Group's renderPosition().
   if (!doc.isLayoutApplied()) {
     doc.applyLayout(options.fontConfig);
+  }
+  if (!doc.isLayoutApplied() || doc.hasUnresolvedImports()) {
+    return {};
   }
   // Clamp rasterScale to a sane range. 0 / negative would silently produce a zero-pixel surface
   // (the bake then fails and the exporter falls through to the vector path, contradicting

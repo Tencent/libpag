@@ -18,6 +18,7 @@
 
 #ifndef SKIP_FRAME_COMPARE
 
+#include <filesystem>
 #include <map>
 #include <thread>
 #include <vector>
@@ -30,17 +31,15 @@
 #include "rendering/caches/RenderCache.h"
 #include "tgfx/core/Clock.h"
 #include "tgfx/core/Task.h"
+#include "utils/DevicePool.h"
 #include "utils/TestUtils.h"
-#if defined(TGFX_USE_METAL)
-#include "utils/MetalTestSupport.h"
-#endif
 
 namespace pag {
 using namespace tgfx;
 using nlohmann::json;
 
 static constexpr float MAX_FRAME_SIZE = 360.0f;
-#if !defined(TGFX_USE_METAL)
+#if !defined(TGFX_USE_METAL) && !defined(__EMSCRIPTEN__)
 static constexpr int MAX_THREADS = 6;
 #endif
 static constexpr bool PrintPerformance = false;
@@ -54,7 +53,7 @@ struct RenderCost {
 
 static void CompareFileFrames(const std::string& pagPath) {
   Clock fileClock = {};
-  auto fileName = pagPath.substr(pagPath.rfind('/') + 1, pagPath.size());
+  auto fileName = std::filesystem::path(pagPath).filename().string();
   auto pagFile = PAGFile::Load(pagPath);
   ASSERT_NE(pagFile, nullptr);
   auto width = static_cast<float>(pagFile->width());
@@ -111,9 +110,13 @@ static void CompareFileFrames(const std::string& pagPath) {
       Clock clock = {};
       currentSnapshot = MakeSnapshot(pagSurface);
       cost.readPixelsCost = clock.measure();
-      auto cache = pagPlayer->renderCache;
-      cost.totalTime = cache->totalTime + cost.readPixelsCost;
-      cost.performance = cache->getPerformanceString();
+      // clang-format off
+      PAG_PRIVATE_ACCESS(
+        auto cache = pagPlayer->renderCache;
+        cost.totalTime = cache->totalTime + cost.readPixelsCost;
+        cost.performance = cache->getPerformanceString();
+      )
+      // clang-format on
       performanceMap[currentFrame] = cost;
     }
     CompareFrame(currentFrame - 1);
@@ -158,11 +161,17 @@ static void CompareFileFrames(const std::string& pagPath) {
  */
 PAG_PIXEL_TEST(PAGFrameCompareTest, RenderFiles) {
   auto files = GetAllPAGFiles("resources/compare");
-#if defined(TGFX_USE_METAL)
+#if defined(__EMSCRIPTEN__)
+  // The single-threaded web build has no pthreads: run the corpus serially like the Metal path
+  // below, so pixel comparisons stay independent of interleaving.
+  for (const auto& file : files) {
+    CompareFileFrames(file);
+  }
+#elif defined(TGFX_USE_METAL)
   // Metal workers share one glyph atlas; interleaving can change Linear-sampled text pixels.
   // Keep independent baseline files serial and clear atlas history before each file.
   for (const auto& file : files) {
-    ASSERT_TRUE(ResetMetalAtlasForComparison());
+    ASSERT_TRUE(DevicePool::ResetAtlasForComparison());
     CompareFileFrames(file);
   }
 #else

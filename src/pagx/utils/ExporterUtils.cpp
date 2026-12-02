@@ -19,6 +19,7 @@
 #include "pagx/utils/ExporterUtils.h"
 #include <cmath>
 #include "base/utils/MathUtil.h"
+#include "pagx/PAGXDocument.h"
 #include "pagx/runtime/Matrix3DDecompose.h"
 
 namespace pagx {
@@ -100,13 +101,16 @@ Matrix BuildLayerMatrix(const Layer* layer) {
   auto layoutPosition = layer->layoutPosition();
   float layoutX = std::isnan(layoutPosition.x) ? 0 : layoutPosition.x;
   float layoutY = std::isnan(layoutPosition.y) ? 0 : layoutPosition.y;
-  // A non-finite matrix is ignored by the renderer (see BuildLayerLocalMatrix3D), so it is treated
+  // A non-finite matrix is ignored by the renderer (see BuildLayerTransform3DWithAnchor), so it is treated
   // as if it were not set here as well; the same flags also skip an identity matrix.
   bool hasMatrix3D = !layer->matrix3D.isIdentity() && IsFiniteMatrix3D(layer->matrix3D);
   bool hasMatrix = !layer->matrix.isIdentity() && IsFiniteMatrix(layer->matrix);
+  // An anchor makes the plain 2D matrix branch wrong: the pivot must still be folded in, so route
+  // it through BuildLayerTransform3DWithAnchor as well.
+  bool hasAnchor = layer->anchor.x != 0 || layer->anchor.y != 0 || layer->anchorZ != 0;
   Matrix m = hasMatrix ? layer->matrix : Matrix::Identity();
-  if (hasMatrix3D || (!hasMatrix && HasLayerTransformComponents(layer))) {
-    auto local = BuildLayerLocalMatrix3D(layer);
+  if (hasMatrix3D || hasAnchor || (!hasMatrix && HasLayerTransformComponents(layer))) {
+    auto local = BuildLayerTransform3DWithAnchor(layer);
     const float* v = local.values;
     float w = 1.0f;
     if (v[3] == 0 && v[7] == 0 && std::isfinite(v[15]) && v[15] != 0) {
@@ -192,6 +196,43 @@ void DecomposeScale(const Matrix& m, float* sx, float* sy) {
   *sx = std::sqrt(m.a * m.a + m.b * m.b);
   float det = m.a * m.d - m.b * m.c;
   *sy = (*sx > 0) ? std::abs(det) / *sx : 0;
+}
+
+namespace {
+
+void CollectMaskReferences(const Layer* node, std::unordered_set<const Layer*>* layers,
+                           std::unordered_set<const Layer*>* visited) {
+  if (node == nullptr || !visited->insert(node).second) {
+    return;
+  }
+  if (node->mask != nullptr) {
+    layers->insert(node->mask);
+    CollectMaskReferences(node->mask, layers, visited);
+  }
+  for (const auto* child : node->children) {
+    CollectMaskReferences(child, layers, visited);
+  }
+  if (node->composition != nullptr) {
+    for (const auto* compLayer : node->composition->layers) {
+      CollectMaskReferences(compLayer, layers, visited);
+    }
+  }
+}
+
+}  // namespace
+
+void CollectMaskReferenceLayers(const PAGXDocument& document,
+                                std::unordered_set<const Layer*>* layers) {
+  if (layers == nullptr) {
+    return;
+  }
+  std::unordered_set<const Layer*> visited = {};
+  for (const auto& node : document.nodes) {
+    if (node->nodeType() != NodeType::Layer) {
+      continue;
+    }
+    CollectMaskReferences(static_cast<const Layer*>(node.get()), layers, &visited);
+  }
 }
 
 }  // namespace pagx
