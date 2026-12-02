@@ -38,8 +38,28 @@ FontSignature SignatureOf(const Text* text) {
   return sig;
 }
 
+// Font size the last layout pass actually used for a Text. Legacy typesetting shrinks the box
+// text to fit, so hoisting the authored size from Text::renderFontSize() would make every span in
+// the layer inherit a size the layout never used.
+static float LayoutFontSizeOfBoxText(const TextBox* textBox, const Text* text) {
+  if (textBox->typesetting != Typesetting::Legacy) {
+    return 0.0f;
+  }
+  return text->layoutFontSize();
+}
+
+static FontSignature SignatureOfText(const Text* text, float layoutFontSize) {
+  auto sig = SignatureOf(text);
+  if (layoutFontSize > 0.0f) {
+    sig.renderFontSize = layoutFontSize;
+  }
+  return sig;
+}
+
 FontSignature CollectUniformSignature(const std::vector<Element*>& contents) {
   std::vector<const Text*> texts = {};
+  // Parallel to texts: the laid-out font size for legacy box text, 0 for every other Text.
+  std::vector<float> layoutFontSizes = {};
   for (auto* element : contents) {
     auto type = element->nodeType();
     if (type == NodeType::Text) {
@@ -49,6 +69,7 @@ FontSignature CollectUniformSignature(const std::vector<Element*>& contents) {
         return {};
       }
       texts.push_back(text);
+      layoutFontSizes.push_back(0.0f);
     } else if (type == NodeType::Group) {
       // Group is not a Layer — it renders inside the same Layer <div>, so its Text
       // nodes participate in the same CSS inheritance scope and must be included.
@@ -60,6 +81,7 @@ FontSignature CollectUniformSignature(const std::vector<Element*>& contents) {
             return {};
           }
           texts.push_back(text);
+          layoutFontSizes.push_back(0.0f);
         }
       }
     } else if (type == NodeType::TextBox) {
@@ -75,6 +97,7 @@ FontSignature CollectUniformSignature(const std::vector<Element*>& contents) {
             return {};
           }
           texts.push_back(text);
+          layoutFontSizes.push_back(LayoutFontSizeOfBoxText(tb, text));
         } else if (ct == NodeType::Group) {
           auto grp = static_cast<const Group*>(child);
           for (auto* ge : grp->elements) {
@@ -84,6 +107,7 @@ FontSignature CollectUniformSignature(const std::vector<Element*>& contents) {
                 return {};
               }
               texts.push_back(text);
+              layoutFontSizes.push_back(LayoutFontSizeOfBoxText(tb, text));
             }
           }
         }
@@ -96,9 +120,9 @@ FontSignature CollectUniformSignature(const std::vector<Element*>& contents) {
     return {};
   }
 
-  auto sig = SignatureOf(texts[0]);
+  auto sig = SignatureOfText(texts[0], layoutFontSizes[0]);
   for (size_t i = 1; i < texts.size(); i++) {
-    if (!sig.equals(SignatureOf(texts[i]))) {
+    if (!sig.equals(SignatureOfText(texts[i], layoutFontSizes[i]))) {
       return {};
     }
   }

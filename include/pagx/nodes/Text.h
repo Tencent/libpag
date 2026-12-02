@@ -141,6 +141,13 @@ class Text : public Element, public LayoutNode {
   /** Returns the effective font size after layout scaling. */
   float renderFontSize() const;
 
+  /**
+   * Returns the font size the last layout pass used for this Text. It differs from
+   * renderFontSize() when legacy typesetting shrunk the box text to fit its TextBox.
+   * Returns 0 when the text has not been laid out yet or carries pre-shaped glyph runs.
+   */
+  float layoutFontSize() const;
+
   NodeType nodeType() const override {
     return NodeType::Text;
   }

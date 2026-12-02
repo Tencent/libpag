@@ -437,8 +437,10 @@ class HTMLWriter {
   // `prefix` parameter supplies any inline CSS that should precede the span-specific styles
   // (typically box-level properties like display/line-height inherited from the container).
   // The returned string is never empty — at minimum the font-family is emitted.
+  // fontSize is the size the layout used for this span: legacy typesetting shrinks the box text
+  // to fit, so the span must carry the shrunk size instead of Text::renderFontSize().
   std::string buildTextBoxSpanStyle(const Text* text, const Fill* fill, const Stroke* stroke,
-                                    const std::string& prefix);
+                                    const std::string& prefix, float fontSize);
 
   // CSS linear-gradient's geometry is defined relative to the element's own box rather than
   // absolute coordinates. Pass zero/NaN sizes when the box is irrelevant (e.g. SVG fills).

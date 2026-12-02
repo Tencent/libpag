@@ -16,6 +16,7 @@
 //
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -2979,6 +2980,77 @@ CLI_TEST(PAGXHtmlTest, Woff2HostWinsWhenBothMarkersPresent) {
   ASSERT_EQ(texts.size(), 1u);
   EXPECT_EQ(texts[0]->text, "Both");
   EXPECT_EQ(texts[0]->fontFamily, "CustomFont");
+}
+
+// A 60x40 box holding sixteen 20px W's: the legacy typesetting pass has to shrink the font to
+// fit, the standard pass keeps the authored size and overflows.
+static std::shared_ptr<pagx::PAGXDocument> MakeLegacyTextBoxDoc(pagx::Typesetting typesetting) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  layer->width = 200;
+  layer->height = 200;
+  doc->layers.push_back(layer);
+  auto* textBox = doc->makeNode<pagx::TextBox>();
+  textBox->width = 60;
+  textBox->height = 40;
+  textBox->typesetting = typesetting;
+  auto* text = doc->makeNode<pagx::Text>();
+  text->text = "WWWWWWWWWWWWWWWW";
+  text->fontFamily = "Arial";
+  text->fontSize = 20;
+  auto* fill = doc->makeNode<pagx::Fill>();
+  auto* solid = doc->makeNode<pagx::SolidColor>();
+  solid->color = {0.0f, 0.0f, 0.0f, 1.0f, pagx::ColorSpace::SRGB};
+  fill->color = solid;
+  textBox->elements.push_back(text);
+  textBox->elements.push_back(fill);
+  layer->contents.push_back(textBox);
+  return doc;
+}
+
+// Every numeric value of a CSS property in the exported HTML, in document order.
+static std::vector<float> ParseCSSNumbers(const std::string& html, const std::string& property) {
+  std::vector<float> values = {};
+  auto prefix = property + ":";
+  size_t at = 0;
+  while ((at = html.find(prefix, at)) != std::string::npos) {
+    at += prefix.size();
+    const char* begin = html.c_str() + at;
+    char* end = nullptr;
+    auto value = std::strtof(begin, &end);
+    if (end != begin) {
+      values.push_back(value);
+    }
+  }
+  return values;
+}
+
+CLI_TEST(PAGXHtmlTest, LegacyTypesettingUsesShrunkFontSize) {
+  // Legacy typesetting shrinks the box text to fit; the HTML export must carry the size the
+  // layout used, both on the box spans and on the hoisted layer font, or a browser renders the
+  // migrated text at the authored size.
+  auto legacyHtml = ConvertToHTML(MakeLegacyTextBoxDoc(pagx::Typesetting::Legacy));
+  ASSERT_FALSE(legacyHtml.empty());
+  auto legacySizes = ParseCSSNumbers(legacyHtml, "font-size");
+  ASSERT_FALSE(legacySizes.empty());
+  for (auto size : legacySizes) {
+    EXPECT_LT(size, 20.0f);
+    EXPECT_GE(size, 5.0f);
+  }
+  auto lineHeights = ParseCSSNumbers(legacyHtml, "line-height");
+  ASSERT_FALSE(lineHeights.empty());
+  // The legacy pitch is round(1.2 * 20) = 24 at the authored size and scales with the shrink.
+  for (auto lineHeight : lineHeights) {
+    EXPECT_GT(lineHeight, 0.0f);
+    EXPECT_LT(lineHeight, 24.0f);
+  }
+
+  // The standard mode keeps the authored font size: the fix only applies to legacy boxes.
+  auto standardHtml = ConvertToHTML(MakeLegacyTextBoxDoc(pagx::Typesetting::Standard));
+  ASSERT_FALSE(standardHtml.empty());
+  auto standardSizes = ParseCSSNumbers(standardHtml, "font-size");
+  ASSERT_FALSE(standardSizes.empty());
+  EXPECT_EQ(standardSizes.front(), 20.0f);
 }
 
 }  // namespace pag

@@ -144,6 +144,33 @@ struct GroupSpanCollector {
   }
 };
 
+// Effective font size of one Text inside a TextBox. Legacy typesetting re-shapes the box text at
+// a shrunk size to fit the box, and the runs stored by the last layout pass carry that final
+// size, while Text::renderFontSize() still reports the authored one.
+static float TextBoxSpanFontSize(const TextBox* textBox, const Text* text) {
+  float layoutFontSize = text->layoutFontSize();
+  if (textBox->typesetting == Typesetting::Legacy && layoutFontSize > 0.0f) {
+    return layoutFontSize;
+  }
+  return text->renderFontSize();
+}
+
+// Legacy typesetting places the baselines on a fixed pitch, lineHeight or round(1.2 * fontSize),
+// scaled by the shrink factor. Returns 0 when the box is not laid out by the legacy algorithm, so
+// the caller keeps the standard line-height handling.
+static float LegacyTextBoxLineHeight(const TextBox* textBox, const Text* firstText, bool layoutW,
+                                     bool layoutH) {
+  if (textBox->typesetting != Typesetting::Legacy ||
+      textBox->writingMode != WritingMode::Horizontal || !layoutW || !layoutH ||
+      firstText == nullptr || firstText->fontSize <= 0.0f) {
+    return 0.0f;
+  }
+  float pitch =
+      textBox->lineHeight > 0.0f ? textBox->lineHeight : roundf(firstText->fontSize * 1.2f);
+  float scale = TextBoxSpanFontSize(textBox, firstText) / firstText->fontSize;
+  return pitch * scale;
+}
+
 static bool TextBoxHasAuthoredLayoutBoundary(const TextBox* textBox) {
   if (!textBox) {
     return false;
@@ -238,7 +265,8 @@ static std::vector<bool> ComputeFillStrokePairing(const std::vector<Element*>& e
 // renderTextBoxAsRichText). The caller passes the existing spanStyle prefix (which may already
 // contain white-space/tab-size from the tab detection in renderTextBoxWithSpans).
 std::string HTMLWriter::buildTextBoxSpanStyle(const Text* text, const Fill* fill,
-                                              const Stroke* stroke, const std::string& prefix) {
+                                              const Stroke* stroke, const std::string& prefix,
+                                              float fontSize) {
   std::string style = prefix;
   bool fontHoisted =
       !_ctx->fontHoistSignature.fontFamily.empty() || _ctx->fontHoistSignature.renderFontSize > 0;
@@ -248,7 +276,7 @@ std::string HTMLWriter::buildTextBoxSpanStyle(const Text* text, const Fill* fill
       style += "font-family:'" + EscapeCssFontFamily(text->fontFamily) + "'";
     }
     if (!style.empty()) style += ';';
-    style += "font-size:" + CssFloatToString(text->renderFontSize()) + "px";
+    style += "font-size:" + CssFloatToString(fontSize) + "px";
     if (!text->fontStyle.empty()) {
       auto fontProps = ParseFontStyleToCSS(text->fontStyle);
       if (fontProps.weight != 400) {
@@ -1070,11 +1098,21 @@ void HTMLWriter::renderTextBoxWithSpans(HTMLBuilder& out, const TextBox* tb) {
     }
   }
   if (!tbSpans.empty()) {
-    // Honour the authored TextBox.lineHeight only. The previous fallback derived a
-    // container line-height from per-glyph fontLineHeight metrics; that path was removed
-    // along with Text::fontLineHeight(), so when no lineHeight is authored Chromium falls
-    // back to its own line-height:normal (read from the font's OS/2 metrics).
-    float lineH = tb->lineHeight > 0 ? tb->lineHeight : 0.0f;
+    // Legacy typesetting places the baselines on a fixed pitch, so the legacy box emits it
+    // explicitly (scaled by the shrink factor). Standard boxes honour the authored
+    // TextBox.lineHeight only; without one Chromium falls back to its own line-height:normal
+    // (read from the font's OS/2 metrics).
+    const Text* firstSpanText = nullptr;
+    for (auto& s : tbSpans) {
+      if (s.text != nullptr && !s.text->text.empty()) {
+        firstSpanText = s.text;
+        break;
+      }
+    }
+    float lineH = LegacyTextBoxLineHeight(tb, firstSpanText, layoutW, layoutH);
+    if (lineH <= 0 && tb->lineHeight > 0) {
+      lineH = tb->lineHeight;
+    }
     if (lineH > 0) {
       style += ";line-height:" + CssFloatToString(lineH) + "px";
     }
@@ -1119,16 +1157,16 @@ void HTMLWriter::renderTextBoxWithSpans(HTMLBuilder& out, const TextBox* tb) {
     bool isFirstSpan = true;
     for (auto& span : tbSpans) {
       // Detect TAB characters for pre-wrap handling.
+      float spanFontSize = TextBoxSpanFontSize(tb, span.text);
       std::string spanPrefix;
       if (span.text && span.text->text.find('\t') != std::string::npos) {
-        float spanSize = span.text->renderFontSize();
         spanPrefix += "white-space:pre-wrap";
-        if (spanSize > 0) {
-          spanPrefix += ";tab-size:" + CssFloatToString(spanSize * 4) + "px";
+        if (spanFontSize > 0) {
+          spanPrefix += ";tab-size:" + CssFloatToString(spanFontSize * 4) + "px";
         }
       }
-      std::string spanStyle = buildTextBoxSpanStyle(span.text, span.fill, span.stroke, spanPrefix);
-      float spanFontSize = span.text->renderFontSize();
+      std::string spanStyle =
+          buildTextBoxSpanStyle(span.text, span.fill, span.stroke, spanPrefix, spanFontSize);
       size_t leadingBreaks = HTMLBuilder::CountLeadingBreaks(span.text->text);
       EmitBetweenSpanBreaks(out, prevTrailingBreaks, leadingBreaks, prevFontSize, spanFontSize,
                             isFirstSpan);
@@ -1235,6 +1273,12 @@ void HTMLWriter::renderTextBoxWithSpans(HTMLBuilder& out, const TextBox* tb) {
 
 void HTMLWriter::renderTextBoxAsRichText(HTMLBuilder& out, const TextBox* tb,
                                          const std::vector<RichTextSpan>& richTextSpans) {
+  // Same axis resolution as renderTextBoxWithSpans: an axis counts as laid out when an authored
+  // size, an opposite-edge constraint or a percentage fixes it.
+  bool layoutW = !std::isnan(tb->width) || (!std::isnan(tb->left) && !std::isnan(tb->right)) ||
+                 !std::isnan(tb->percentWidth);
+  bool layoutH = !std::isnan(tb->height) || (!std::isnan(tb->top) && !std::isnan(tb->bottom)) ||
+                 !std::isnan(tb->percentHeight);
   auto tbPos = tb->renderPosition();
   std::string style = "position:absolute;left:" + CssFloatToString(tbPos.x) +
                       "px;top:" + CssFloatToString(tbPos.y) + "px";
@@ -1264,10 +1308,19 @@ void HTMLWriter::renderTextBoxAsRichText(HTMLBuilder& out, const TextBox* tb,
   }
   // Defer Overflow::Hidden until after line-height is known so we can apply
   // `-webkit-line-clamp` (matching tgfx's whole-line drop) whenever eligible.
-  // Honour the authored TextBox.lineHeight only. The previous fallback derived a
-  // container line-height from per-glyph fontLineHeight metrics; that path was removed
-  // along with Text::fontLineHeight().
-  float rtLineH = tb->lineHeight > 0 ? tb->lineHeight : 0.0f;
+  // Legacy typesetting uses a fixed pitch; standard boxes honour the authored TextBox.lineHeight
+  // only and otherwise leave Chromium on its own line-height:normal.
+  const Text* firstRichText = nullptr;
+  for (auto& s : richTextSpans) {
+    if (s.text != nullptr && !s.text->text.empty()) {
+      firstRichText = s.text;
+      break;
+    }
+  }
+  float rtLineH = LegacyTextBoxLineHeight(tb, firstRichText, layoutW, layoutH);
+  if (rtLineH <= 0 && tb->lineHeight > 0) {
+    rtLineH = tb->lineHeight;
+  }
   if (rtLineH > 0) {
     style += ";line-height:" + CssFloatToString(rtLineH) + "px";
   }
@@ -1288,17 +1341,17 @@ void HTMLWriter::renderTextBoxAsRichText(HTMLBuilder& out, const TextBox* tb,
   size_t rtPrevTrailingBreaks = 0;
   float rtPrevFontSize = 0;
   for (auto& span : richTextSpans) {
+    float rtSpanFontSize = TextBoxSpanFontSize(tb, span.text);
     std::string spanPrefix = tb->wordWrap ? "" : "white-space:nowrap";
     if (span.text && span.text->text.find('\t') != std::string::npos) {
-      float spanSize = span.text->renderFontSize();
       if (!spanPrefix.empty()) spanPrefix += ';';
       spanPrefix += "white-space:pre-wrap";
-      if (spanSize > 0) {
-        spanPrefix += ";tab-size:" + CssFloatToString(spanSize * 4) + "px";
+      if (rtSpanFontSize > 0) {
+        spanPrefix += ";tab-size:" + CssFloatToString(rtSpanFontSize * 4) + "px";
       }
     }
-    std::string spanStyle = buildTextBoxSpanStyle(span.text, span.fill, span.stroke, spanPrefix);
-    float rtSpanFontSize = span.text->renderFontSize();
+    std::string spanStyle =
+        buildTextBoxSpanStyle(span.text, span.fill, span.stroke, spanPrefix, rtSpanFontSize);
     size_t rtLeadingBreaks = HTMLBuilder::CountLeadingBreaks(span.text->text);
     EmitBetweenSpanBreaks(out, rtPrevTrailingBreaks, rtLeadingBreaks, rtPrevFontSize,
                           rtSpanFontSize, false);

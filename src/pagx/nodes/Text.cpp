@@ -90,4 +90,11 @@ float Text::renderFontSize() const {
   return fontSize * textScale;
 }
 
+float Text::layoutFontSize() const {
+  if (glyphData == nullptr || glyphData->layoutRuns.empty()) {
+    return 0.0f;
+  }
+  return glyphData->layoutRuns.front().font.getSize();
+}
+
 }  // namespace pagx
