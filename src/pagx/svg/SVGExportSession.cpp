@@ -648,7 +648,7 @@ bool SVGExportSession::checkTemplateQuota(SVGBudgetKind kind, size_t amount, siz
   return true;
 }
 
-std::shared_ptr<SVGFrameSnapshot> SVGExportSession::buildActors() {
+std::shared_ptr<SVGFrameSnapshot> SVGExportSession::buildActors(bool pinRepeaterCopies) {
   if (templateGeometryPoints > budget->remaining(SVGBudgetKind::GeometryPoints) ||
       templateGlyphs > budget->remaining(SVGBudgetKind::Glyphs)) {
     report("budget-exceeded", "root", document,
@@ -684,10 +684,10 @@ std::shared_ptr<SVGFrameSnapshot> SVGExportSession::buildActors() {
       // build does not have; such documents keep the lazy decode path instead of a false failure.
       ScopedImageResourceCache scopedResources(useResourceCache ? imageResources : nullptr, nullptr,
                                                scope.contextDoc);
-      instance->actors =
-          scope.composition == nullptr
-              ? LayerBuilder::BuildForRuntime(scope.contextDoc, true, &repeaterCopies)
-              : LayerBuilder::BuildCompositionSubtree(scope.composition, true);
+      instance->actors = scope.composition == nullptr
+                             ? LayerBuilder::BuildForRuntime(scope.contextDoc, true,
+                                                             &repeaterCopies, pinRepeaterCopies)
+                             : LayerBuilder::BuildCompositionSubtree(scope.composition, true);
     }
     if (useResourceCache && !instance->actors.resourceFailures.empty()) {
       const auto& failure = instance->actors.resourceFailures.front();
@@ -1068,13 +1068,13 @@ bool SVGExportSession::captureLayers(SVGFrameSnapshot* frame) {
   return true;
 }
 
-std::shared_ptr<const SVGFrameSnapshot> SVGExportSession::PrepareFrame(int64_t elapsedUs,
-                                                                       float mix) {
+std::shared_ptr<const SVGFrameSnapshot> SVGExportSession::PrepareFrame(int64_t elapsedUs, float mix,
+                                                                       bool pinRepeaterCopies) {
   if (budget->failed() || !std::isfinite(mix)) {
     return nullptr;
   }
   ScopedAllocationBudget sourceBudget(budget);
-  auto frame = buildActors();
+  auto frame = buildActors(pinRepeaterCopies);
   if (frame == nullptr || !selectDrivers(frame.get())) {
     return nullptr;
   }
@@ -1112,6 +1112,15 @@ std::shared_ptr<const SVGFrameSnapshot> SVGExportSession::PrepareFrame(int64_t e
   if (!CaptureSVGEffectSnapshots(frame.get(), budget, warnings)) {
     return nullptr;
   }
+  return frame;
+}
+
+std::shared_ptr<const SVGFrameSnapshot> SVGExportSession::PrepareProbeFrame(
+    int64_t elapsedUs, bool pinRepeaterCopies) {
+  auto mainBudget = budget;
+  budget = std::make_shared<SVGExportBudget>(mainBudget->limits);
+  auto frame = PrepareFrame(elapsedUs, 1, pinRepeaterCopies);
+  budget = mainBudget;
   return frame;
 }
 

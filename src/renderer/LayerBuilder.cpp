@@ -990,6 +990,8 @@ class LayerBuilderContext {
 
   // A caller that pre-builds repeater copies for animation overrides the authored count here.
   const std::unordered_map<const Repeater*, float>* repeaterCopies = nullptr;
+  // Structure snapshots keep the pre-built count while regular frames expose the evaluated count.
+  bool pinRepeaterCopies = false;
 
   void setDocument(const PAGXDocument* document) {
     _document = document;
@@ -2726,13 +2728,19 @@ class LayerBuilderContext {
     return merge;
   }
 
+  static void IgnoreAnimatedRepeaterCopies(void*, const KeyValue&, float) {
+    // The SVG exporter pre-builds the maximum copy count so inactive copies stay addressable.
+  }
+
   std::shared_ptr<tgfx::Repeater> convertRepeater(const Repeater* node) {
     auto repeater = tgfx::Repeater::Make();
     float copies = node->copies;
+    bool prebuilt = false;
     if (repeaterCopies != nullptr) {
       auto iter = repeaterCopies->find(node);
       if (iter != repeaterCopies->end()) {
         copies = iter->second;
+        prebuilt = true;
       }
     }
     repeater->setCopies(copies);
@@ -2745,10 +2753,15 @@ class LayerBuilderContext {
     repeater->setStartAlpha(node->startAlpha);
     repeater->setEndAlpha(node->endAlpha);
     _result.binding.set(node, repeater);
-    _result.binding.setAccessor(
-        node, "copies",
-        WriteMixedFloat<tgfx::Repeater, &tgfx::Repeater::copies, &tgfx::Repeater::setCopies>,
-        ReadScalar<tgfx::Repeater, &tgfx::Repeater::copies>);
+    if (prebuilt && pinRepeaterCopies) {
+      _result.binding.setAccessor(node, "copies", IgnoreAnimatedRepeaterCopies,
+                                  ReadScalar<tgfx::Repeater, &tgfx::Repeater::copies>);
+    } else {
+      _result.binding.setAccessor(
+          node, "copies",
+          WriteMixedFloat<tgfx::Repeater, &tgfx::Repeater::copies, &tgfx::Repeater::setCopies>,
+          ReadScalar<tgfx::Repeater, &tgfx::Repeater::copies>);
+    }
     _result.binding.setAccessor(
         node, "offset",
         WriteMixedFloat<tgfx::Repeater, &tgfx::Repeater::offset, &tgfx::Repeater::setOffset>,
@@ -4006,9 +4019,10 @@ class RuntimeLayerBuilderContext : public LayerBuilderContext {
  public:
   explicit RuntimeLayerBuilderContext(
       bool exportSession = false,
-      const std::unordered_map<const Repeater*, float>* copies = nullptr)
+      const std::unordered_map<const Repeater*, float>* copies = nullptr, bool pinCopies = false)
       : LayerBuilderContext(exportSession) {
     repeaterCopies = copies;
+    pinRepeaterCopies = pinCopies;
   }
 
  protected:
@@ -4257,7 +4271,7 @@ LayerBuildResult LayerBuilder::BuildForRuntime(PAGXDocument* document, bool expo
 
 LayerBuildResult LayerBuilder::BuildForRuntime(
     PAGXDocument* document, bool exportSession,
-    const std::unordered_map<const Repeater*, float>* repeaterCopies) {
+    const std::unordered_map<const Repeater*, float>* repeaterCopies, bool pinRepeaterCopies) {
   if (document == nullptr) {
     return {};
   }
@@ -4268,7 +4282,7 @@ LayerBuildResult LayerBuilder::BuildForRuntime(
     DEBUG_ASSERT(false);
     return {};
   }
-  RuntimeLayerBuilderContext context(exportSession, repeaterCopies);
+  RuntimeLayerBuilderContext context(exportSession, repeaterCopies, pinRepeaterCopies);
   return context.buildWithMap(*document);
 }
 

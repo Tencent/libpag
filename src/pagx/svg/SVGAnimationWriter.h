@@ -455,6 +455,10 @@ class SVGAnimationWriter {
   bool BuildBakedShapeDataTrack(const Path* baked, ModifierResolver* resolver,
                                 const std::vector<Element*>& scope, SVGSampledDataTrack* track);
 
+  /** Samples the final prepared shape through its source modifiers for a prepared leaf host. */
+  bool BuildPreparedShapeDataTrack(const Element* source, const std::vector<Element*>& scope,
+                                   ModifierResolver* resolver, SVGSampledDataTrack* track);
+
   /**
    * Emits transform tracks for a wrapper <g> around content that already bakes `staticMatrix`
    * (the TextBox native path). The tracks carry `animated * inverse(static)` so the wrapped
@@ -625,6 +629,13 @@ class SVGAnimationWriter {
     return _instancePaths.empty() ? std::string("root") : _instancePaths.back();
   }
 
+  bool BuildSampledShapeDataTrack(const std::vector<const Element*>& sources,
+                                  const std::vector<SVGSampledShapeBinding>& sampled,
+                                  const std::vector<Element*>& scope,
+                                  const std::vector<TrimPath*>& animatedTrims,
+                                  const std::vector<RoundCorner*>& animatedCorners,
+                                  ModifierResolver* resolver, const Path* baked,
+                                  SVGSampledDataTrack* track);
   bool BakeShapeFrame(const SVGShapeBakeContext& context, double frame, SVGShapeFrame* result);
 
   bool AppendRefinedShapeInterval(const SVGShapeBakeContext& context, double startFrame,

@@ -138,7 +138,12 @@ class SVGExportSession {
                                                 std::shared_ptr<SVGExportBudget> budget = nullptr);
 
   /** Rebuilds actors from the initial template, applies ordered clocks, flushes text and owns draws. */
-  std::shared_ptr<const SVGFrameSnapshot> PrepareFrame(int64_t elapsedUs, float mix = 1);
+  std::shared_ptr<const SVGFrameSnapshot> PrepareFrame(int64_t elapsedUs, float mix = 1,
+                                                       bool pinRepeaterCopies = false);
+
+  /** Prepares a sampling frame against a fresh quota so repeated probes cannot starve output. */
+  std::shared_ptr<const SVGFrameSnapshot> PrepareProbeFrame(int64_t elapsedUs,
+                                                            bool pinRepeaterCopies = false);
 
   /** Looks up a layer in the most recently prepared frame, or the initial actor graph. */
   const SVGInstanceLayerSnapshot* LookupLayer(const std::string& instancePath,
@@ -198,7 +203,7 @@ class SVGExportSession {
                     const AnimationTimeline* timeline, size_t ordinal);
   bool report(const std::string& code, const std::string& path, const Node* source,
               const std::string& message, bool fatal = true);
-  std::shared_ptr<SVGFrameSnapshot> buildActors();
+  std::shared_ptr<SVGFrameSnapshot> buildActors(bool pinRepeaterCopies = false);
   bool resolveMasks(SVGFrameSnapshot* frame);
   bool captureLayers(SVGFrameSnapshot* frame);
 

@@ -5068,9 +5068,9 @@ bool SVGAnimationWriter::BakeShapeFrame(const SVGShapeBakeContext& context, doub
     RoundCorner* corner = nullptr;
     float radius = 0;
   };
-  if (context.resolver == nullptr || context.scope == nullptr || context.sources == nullptr ||
-      context.sampled == nullptr || context.trims == nullptr || context.corners == nullptr ||
-      result == nullptr) {
+  if (context.scope == nullptr || context.sources == nullptr || context.sampled == nullptr ||
+      context.trims == nullptr || context.corners == nullptr || result == nullptr ||
+      (context.oracle == nullptr && context.resolver == nullptr)) {
     return false;
   }
   const auto& sources = *context.sources;
@@ -5079,7 +5079,9 @@ bool SVGAnimationWriter::BakeShapeFrame(const SVGShapeBakeContext& context, doub
       context.frameRate > 0) {
     auto elapsedUs = static_cast<int64_t>(
         std::llround(static_cast<double>(frame) * 1000000.0 / context.frameRate));
-    auto sourceFrame = context.oracle->PrepareFrame(elapsedUs);
+    auto sourceFrame = context.oracle->PrepareProbeFrame(elapsedUs);
+    if (sourceFrame == nullptr) {
+    }
     if (sourceFrame != nullptr) {
       const auto* layerSnapshot = sourceFrame->LookupLayer(context.instancePath, context.layer);
       if (layerSnapshot != nullptr) {
@@ -5108,6 +5110,9 @@ bool SVGAnimationWriter::BakeShapeFrame(const SVGShapeBakeContext& context, doub
         }
       }
     }
+  }
+  if (context.resolver == nullptr) {
+    return false;
   }
   std::vector<ShapeGeometryOverride> overrides = {};
   overrides.reserve(sources.size());
@@ -5311,6 +5316,100 @@ bool SVGAnimationWriter::AppendRefinedShapeInterval(const SVGShapeBakeContext& c
                                     shapes);
 }
 
+bool SVGAnimationWriter::BuildPreparedShapeDataTrack(const Element* source,
+                                                     const std::vector<Element*>& scope,
+                                                     ModifierResolver* resolver,
+                                                     SVGSampledDataTrack* track) {
+  if (_plan == nullptr || source == nullptr || track == nullptr) {
+    return false;
+  }
+  std::vector<const Element*> sources = {};
+  for (auto* element : scope) {
+    if (element == nullptr) {
+      continue;
+    }
+    auto type = element->nodeType();
+    if (type == NodeType::Rectangle || type == NodeType::Ellipse || type == NodeType::Path ||
+        type == NodeType::Polystar) {
+      sources.push_back(element);
+    }
+  }
+  if (std::find(sources.begin(), sources.end(), source) == sources.end()) {
+    sources.push_back(source);
+  }
+  std::vector<SVGSampledShapeBinding> sampled = {};
+  std::vector<TrimPath*> animatedTrims = {};
+  std::vector<RoundCorner*> animatedCorners = {};
+  auto* sourceBindings = BindingsFor(source);
+  bool sourceIsGeometry =
+      source->nodeType() == NodeType::Rectangle || source->nodeType() == NodeType::Ellipse ||
+      source->nodeType() == NodeType::Path || source->nodeType() == NodeType::Polystar;
+  if (sourceIsGeometry && sourceBindings != nullptr && HasBakedShapeAnimates(source)) {
+    for (const auto& binding : *sourceBindings) {
+      sampled.push_back({source, &binding});
+    }
+  }
+  if (!sourceIsGeometry) {
+    for (auto* element : scope) {
+      if (element == nullptr) {
+        continue;
+      }
+      auto type = element->nodeType();
+      if (type != NodeType::Rectangle && type != NodeType::Ellipse && type != NodeType::Path &&
+          type != NodeType::Polystar) {
+        continue;
+      }
+      auto* list = BindingsFor(element);
+      if (list == nullptr || !HasBakedShapeAnimates(element)) {
+        continue;
+      }
+      for (const auto& binding : *list) {
+        sampled.push_back({element, &binding});
+      }
+    }
+  }
+  for (auto* element : scope) {
+    if (element == nullptr) {
+      continue;
+    }
+    auto type = element->nodeType();
+    auto* list = BindingsFor(element);
+    if (list == nullptr || list->empty()) {
+      continue;
+    }
+    bool bakeable = true;
+    for (const auto& binding : *list) {
+      const auto& name = binding.channel->name;
+      if (type == NodeType::TrimPath) {
+        bakeable = name == "start" || name == "end" || name == "offset";
+      } else if (type == NodeType::RoundCorner) {
+        bakeable = name == "radius";
+      } else {
+        bakeable = false;
+      }
+      if (!bakeable) {
+        break;
+      }
+    }
+    if (!bakeable) {
+      continue;
+    }
+    for (const auto& binding : *list) {
+      sampled.push_back({element, &binding});
+    }
+    if (type == NodeType::TrimPath) {
+      animatedTrims.push_back(static_cast<TrimPath*>(element));
+    } else {
+      animatedCorners.push_back(static_cast<RoundCorner*>(element));
+    }
+  }
+  if (sampled.empty()) {
+    return false;
+  }
+  return BuildSampledShapeDataTrack(sources, sampled, scope, animatedTrims, animatedCorners,
+                                    resolver, nullptr, track);
+}
+
 bool SVGAnimationWriter::BuildBakedShapeDataTrack(const Path* baked, ModifierResolver* resolver,
                                                   const std::vector<Element*>& scope,
                                                   SVGSampledDataTrack* track) {
@@ -5378,6 +5477,15 @@ bool SVGAnimationWriter::BuildBakedShapeDataTrack(const Path* baked, ModifierRes
       animatedCorners.push_back(static_cast<RoundCorner*>(element));
     }
   }
+  return BuildSampledShapeDataTrack(sources, sampled, scope, animatedTrims, animatedCorners,
+                                    resolver, baked, track);
+}
+
+bool SVGAnimationWriter::BuildSampledShapeDataTrack(
+    const std::vector<const Element*>& sources, const std::vector<SVGSampledShapeBinding>& sampled,
+    const std::vector<Element*>& scope, const std::vector<TrimPath*>& animatedTrims,
+    const std::vector<RoundCorner*>& animatedCorners, ModifierResolver* resolver, const Path* baked,
+    SVGSampledDataTrack* track) {
   if (sampled.empty()) {
     return false;
   }

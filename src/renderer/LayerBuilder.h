@@ -474,7 +474,8 @@ class LayerBuilder {
    */
   static LayerBuildResult BuildForRuntime(
       PAGXDocument* document, bool exportSession,
-      const std::unordered_map<const Repeater*, float>* repeaterCopies);
+      const std::unordered_map<const Repeater*, float>* repeaterCopies,
+      bool pinRepeaterCopies = false);
 
   /**
    * Builds a Composition's child layer subtree into a fresh LayerBuildResult. Used by the runtime

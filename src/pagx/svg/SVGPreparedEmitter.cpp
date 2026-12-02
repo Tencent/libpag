@@ -28,8 +28,10 @@
 #include "pagx/nodes/Fill.h"
 #include "pagx/nodes/Font.h"
 #include "pagx/nodes/Gradient.h"
+#include "pagx/nodes/LinearGradient.h"
 #include "pagx/nodes/Path.h"
 #include "pagx/nodes/Polystar.h"
+#include "pagx/nodes/RadialGradient.h"
 #include "pagx/nodes/Rectangle.h"
 #include "pagx/nodes/Repeater.h"
 #include "pagx/nodes/SolidColor.h"
@@ -89,8 +91,64 @@ static bool IsGradientSource(const ColorSource* source) {
   }
 }
 
+static pagx::Matrix ToPAGXMatrix(const tgfx::Matrix& matrix) {
+  return {matrix.getScaleX(), matrix.getSkewY(),      matrix.getSkewX(),
+          matrix.getScaleY(), matrix.getTranslateX(), matrix.getTranslateY()};
+}
+
 static tgfx::Color AuthoredP3Color(const Color& color) {
   return {color.red, color.green, color.blue, color.alpha};
+}
+
+static bool AuthoredGradientDegenerate(const Gradient* gradient) {
+  if (gradient == nullptr) {
+    return false;
+  }
+  if (gradient->nodeType() == NodeType::LinearGradient) {
+    const auto* linear = static_cast<const LinearGradient*>(gradient);
+    auto dx = linear->endPoint.x - linear->startPoint.x;
+    auto dy = linear->endPoint.y - linear->startPoint.y;
+    return dx * dx + dy * dy < 1e-8f;
+  }
+  if (gradient->nodeType() == NodeType::RadialGradient) {
+    const auto* radial = static_cast<const RadialGradient*>(gradient);
+    return radial->radius >= 0 && radial->radius < 1e-4f;
+  }
+  return false;
+}
+
+static void BuildAuthoredGradientSnapshot(const Gradient* gradient,
+                                          tgfx::VectorColorSnapshot* snapshot,
+                                          bool collapseToSingleStop) {
+  snapshot->colors.clear();
+  snapshot->positions.clear();
+  snapshot->colorSpaces.clear();
+  for (const auto* stop : gradient->colorStops) {
+    if (stop == nullptr) {
+      continue;
+    }
+    snapshot->colors.push_back(
+        {stop->color.red, stop->color.green, stop->color.blue, stop->color.alpha});
+    snapshot->positions.push_back(stop->offset);
+    snapshot->colorSpaces.push_back(stop->color.colorSpace == ColorSpace::DisplayP3
+                                        ? tgfx::VectorColorSpace::DisplayP3
+                                        : tgfx::VectorColorSpace::SRGB);
+  }
+  if (collapseToSingleStop && !snapshot->colors.empty()) {
+    bool radial = gradient->nodeType() == NodeType::RadialGradient;
+    snapshot->colors = {radial ? snapshot->colors.back() : snapshot->colors.front()};
+    snapshot->positions = {radial ? 1.0f : 0.0f};
+    snapshot->colorSpaces = {snapshot->colorSpaces.back()};
+  }
+  if (gradient->nodeType() == NodeType::LinearGradient) {
+    const auto* linear = static_cast<const LinearGradient*>(gradient);
+    snapshot->start = {linear->startPoint.x, linear->startPoint.y};
+    snapshot->end = {linear->endPoint.x, linear->endPoint.y};
+  } else if (gradient->nodeType() == NodeType::RadialGradient) {
+    const auto* radial = static_cast<const RadialGradient*>(gradient);
+    snapshot->center = {radial->center.x, radial->center.y};
+    snapshot->radius = radial->radius;
+  }
 }
 
 // A plain family name stays unquoted so the attribute reads like the authored value; anything with
@@ -516,7 +574,47 @@ bool SVGPreparedEmitter::prepareGeometry(const tgfx::Path& original, const tgfx:
   return true;
 }
 
-bool SVGPreparedEmitter::emitStops(const tgfx::VectorColorSnapshot& source) {
+const Gradient* SVGPreparedEmitter::authoredGradient() const {
+  const auto* source = AuthoredColorSource(currentPainter);
+  if (!IsGradientSource(source)) {
+    return nullptr;
+  }
+  return static_cast<const Gradient*>(source);
+}
+
+bool SVGPreparedEmitter::hasGradientAnimates() const {
+  if (compiledRecord != nullptr || shapeAnimations == nullptr) {
+    return false;
+  }
+  const auto* gradient = authoredGradient();
+  if (gradient == nullptr) {
+    return false;
+  }
+  if (shapeAnimations->HasGradientGeometryAnimates(gradient)) {
+    return true;
+  }
+  for (const auto* stop : gradient->colorStops) {
+    if (stop != nullptr && shapeAnimations->HasStopAnimates(stop)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool SVGPreparedEmitter::writeGradientAnimates(const Gradient* gradient) {
+  if (shapeAnimations == nullptr || gradient == nullptr || AuthoredGradientDegenerate(gradient) ||
+      !shapeAnimations->HasGradientGeometryAnimates(gradient)) {
+    return true;
+  }
+  if (!shapeAnimations->WriteGradientGeometryAnimates(*defs, gradient)) {
+    return report("gradient-animation-rejected",
+                  "A gradient geometry track has no native SVG host.", true);
+  }
+  return true;
+}
+
+bool SVGPreparedEmitter::emitStops(const tgfx::VectorColorSnapshot& source,
+                                   const Gradient* gradient) {
   if (!source.positions.empty() && source.positions.size() != source.colors.size()) {
     return report("prepared-gradient-stops", "Prepared gradient colors and positions must match.",
                   true);
@@ -568,7 +666,20 @@ bool SVGPreparedEmitter::emitStops(const tgfx::VectorColorSnapshot& source) {
                           ";";
       defs->addAttribute("style", style);
     }
-    defs->closeElementSelfClosing();
+    const ColorStop* authoredStop = gradient != nullptr && index < gradient->colorStops.size()
+                                        ? gradient->colorStops[index]
+                                        : nullptr;
+    if (compiledRecord == nullptr && authoredStop != nullptr && shapeAnimations != nullptr &&
+        shapeAnimations->HasStopAnimates(authoredStop)) {
+      defs->closeElementStart();
+      if (!shapeAnimations->WriteStopAnimates(*defs, authoredStop)) {
+        return report("gradient-animation-rejected",
+                      "A gradient stop track has no native SVG host.", true);
+      }
+      defs->closeElement();
+    } else {
+      defs->closeElementSelfClosing();
+    }
   }
   return !failed();
 }
@@ -599,69 +710,108 @@ bool SVGPreparedEmitter::preparePaint(const tgfx::VectorPaintSnapshot& snapshot,
   }
   auto color = snapshot.shaderIsSolid ? snapshot.shaderSolidColor : source.color;
   bool solid = snapshot.shaderIsSolid || source.kind == tgfx::VectorColorSnapshot::Kind::Solid;
+  const auto* gradient = authoredGradient();
+  tgfx::VectorColorSnapshot authoredSnapshot = source;
+  const tgfx::VectorColorSnapshot* effective = &source;
+  bool animatedCollapse = solid && gradient != nullptr && hasGradientAnimates() &&
+                          !AuthoredGradientDegenerate(gradient);
+  if (animatedCollapse) {
+    BuildAuthoredGradientSnapshot(gradient, &authoredSnapshot, false);
+    effective = &authoredSnapshot;
+    solid = false;
+  }
+  bool degenerateGradientHost = false;
+  if (solid && gradient != nullptr && hasGradientAnimates() &&
+      AuthoredGradientDegenerate(gradient)) {
+    if (options.animation.policy == SVGAnimationPolicy::Strict) {
+      return report("animation-rejected",
+                    "gradient is degenerate before the animation starts; Strict rejects it.", true);
+    }
+    BuildAuthoredGradientSnapshot(gradient, &authoredSnapshot, true);
+    effective = &authoredSnapshot;
+    degenerateGradientHost = true;
+    solid = false;
+  }
   if (!solid) {
-    if (source.colors.empty()) {
+    if (effective->colors.empty()) {
       value->empty = true;
       return true;
     }
-    if (!source.positions.empty() && source.positions.size() != source.colors.size()) {
+    if (!effective->positions.empty() && effective->positions.size() != effective->colors.size()) {
       return report("prepared-gradient-stops", "Prepared gradient colors and positions must match.",
                     true);
     }
-    if (!std::isfinite(source.start.x) || !std::isfinite(source.start.y) ||
-        !std::isfinite(source.end.x) || !std::isfinite(source.end.y) ||
-        !std::isfinite(source.center.x) || !std::isfinite(source.center.y)) {
+    if (!std::isfinite(effective->start.x) || !std::isfinite(effective->start.y) ||
+        !std::isfinite(effective->end.x) || !std::isfinite(effective->end.y) ||
+        !std::isfinite(effective->center.x) || !std::isfinite(effective->center.y)) {
       return report("prepared-gradient-invalid", "Prepared gradient coordinates must be finite.",
                     true);
     }
-    for (const auto& stopColor : source.colors) {
+    for (const auto& stopColor : effective->colors) {
       if (!FiniteColor(stopColor)) {
         return report("prepared-gradient-color", "Prepared gradient colors must be finite.", true);
       }
     }
-    for (auto position : source.positions) {
+    for (auto position : effective->positions) {
       if (!std::isfinite(position)) {
         return report("prepared-gradient-position", "Prepared gradient positions must be finite.",
                       true);
       }
     }
     constexpr float DegenerateThreshold = 1.0f / 32768.0f;
-    if (source.kind == tgfx::VectorColorSnapshot::Kind::Linear) {
-      auto length = tgfx::Point::Distance(source.start, source.end);
+    bool keepGradient = hasGradientAnimates();
+    for (auto space : effective->colorSpaces) {
+      keepGradient = keepGradient || space == tgfx::VectorColorSpace::DisplayP3;
+    }
+    if (effective->kind == tgfx::VectorColorSnapshot::Kind::Linear) {
+      auto length = tgfx::Point::Distance(effective->start, effective->end);
       if (!std::isfinite(length)) {
         return report("prepared-gradient-invalid",
                       "Prepared linear gradient length must be finite.", true);
       }
-      if (source.colors.size() == 1 || std::fabs(length) <= DegenerateThreshold) {
-        color = source.colors.front();
+      if ((effective->colors.size() == 1 && !keepGradient) ||
+          (!degenerateGradientHost && std::fabs(length) <= DegenerateThreshold)) {
+        if (hasGradientAnimates() && options.animation.policy == SVGAnimationPolicy::Strict) {
+          return report("animation-rejected",
+                        "linear gradient is degenerate before the animation starts; Strict "
+                        "rejects it.",
+                        true);
+        }
+        color = effective->colors.front();
         solid = true;
       }
-    } else if (source.kind == tgfx::VectorColorSnapshot::Kind::Radial ||
-               source.kind == tgfx::VectorColorSnapshot::Kind::Diamond) {
-      if (!std::isfinite(source.radius)) {
+    } else if (effective->kind == tgfx::VectorColorSnapshot::Kind::Radial ||
+               effective->kind == tgfx::VectorColorSnapshot::Kind::Diamond) {
+      if (!std::isfinite(effective->radius)) {
         return report("prepared-gradient-invalid", "Prepared gradient radius must be finite.",
                       true);
       }
-      if (source.radius < 0) {
+      if (effective->radius < 0) {
         // A negative radius is a source predicate for "no contribution", not a fatal export.
         value->empty = true;
         return true;
       }
-      if (source.colors.size() == 1) {
-        color = source.colors.front();
+      if (effective->colors.size() == 1 && !keepGradient) {
+        color = effective->colors.front();
         solid = true;
-      } else if (std::fabs(source.radius) <= DegenerateThreshold) {
-        color = source.colors.back();
+      } else if (!degenerateGradientHost && std::fabs(effective->radius) <= DegenerateThreshold) {
+        if (hasGradientAnimates() && options.animation.policy == SVGAnimationPolicy::Strict) {
+          return report("animation-rejected",
+                        "radial gradient is degenerate before the animation starts; Strict "
+                        "rejects it.",
+                        true);
+        }
+        color = effective->colors.back();
         solid = true;
       }
-    } else if (source.kind == tgfx::VectorColorSnapshot::Kind::Conic) {
-      if (!std::isfinite(source.startAngle) || !std::isfinite(source.endAngle) ||
-          !std::isfinite(source.endAngle - source.startAngle)) {
+    } else if (effective->kind == tgfx::VectorColorSnapshot::Kind::Conic) {
+      if (!std::isfinite(effective->startAngle) || !std::isfinite(effective->endAngle) ||
+          !std::isfinite(effective->endAngle - effective->startAngle)) {
         return report("prepared-gradient-invalid", "Prepared conic angles must be finite.", true);
       }
-      if (source.colors.size() == 1 ||
-          std::fabs(source.endAngle - source.startAngle) <= DegenerateThreshold) {
-        color = source.colors.front();
+      if (effective->colors.size() == 1 ||
+          std::fabs(effective->endAngle - effective->startAngle) <= DegenerateThreshold) {
+        color = effective->colors.front();
         solid = true;
       }
     }
@@ -672,7 +822,7 @@ bool SVGPreparedEmitter::preparePaint(const tgfx::VectorPaintSnapshot& snapshot,
     }
     value->value = ColorString(color);
     value->alpha *= std::clamp(color.alpha, 0.0f, 1.0f);
-    if (source.colorSpace == tgfx::VectorColorSpace::DisplayP3) {
+    if (effective->colorSpace == tgfx::VectorColorSpace::DisplayP3) {
       value->p3Value = DisplayP3ColorString(color);
     } else if (!hasPainterAnimates(currentPainter != nullptr &&
                                    currentPainter->nodeType() == NodeType::Stroke)) {
@@ -686,8 +836,8 @@ bool SVGPreparedEmitter::preparePaint(const tgfx::VectorPaintSnapshot& snapshot,
     }
     return true;
   }
-  if (source.kind == tgfx::VectorColorSnapshot::Kind::Conic ||
-      source.kind == tgfx::VectorColorSnapshot::Kind::Diamond) {
+  if (effective->kind == tgfx::VectorColorSnapshot::Kind::Conic ||
+      effective->kind == tgfx::VectorColorSnapshot::Kind::Diamond) {
     // The snapshot kind already identifies the source, so the policy is the only input left.
     bool degrade = options.staticPolicy == SVGStaticExportPolicy::BestEffort;
     if (!degrade) {
@@ -695,7 +845,7 @@ bool SVGPreparedEmitter::preparePaint(const tgfx::VectorPaintSnapshot& snapshot,
       return true;
     }
     defs->addRawContent(std::string("    ") +
-                        (source.kind == tgfx::VectorColorSnapshot::Kind::Conic
+                        (effective->kind == tgfx::VectorColorSnapshot::Kind::Conic
                              ? "<!-- conic gradient degraded to radial -->\n"
                              : "<!-- diamond gradient degraded to radial -->\n"));
     auto id = nextDefinition("grad");
@@ -706,26 +856,26 @@ bool SVGPreparedEmitter::preparePaint(const tgfx::VectorPaintSnapshot& snapshot,
     defs->addRequiredAttribute("gradientUnits", "userSpaceOnUse");
     defs->addRequiredAttribute("spreadMethod", "pad");
     defs->addRequiredAttribute("color-interpolation", "sRGB");
-    defs->addRequiredAttribute("cx", source.center.x);
-    defs->addRequiredAttribute("cy", source.center.y);
-    float radius = source.radius;
-    if (source.kind == tgfx::VectorColorSnapshot::Kind::Conic) {
-      radius = source.fitsToGeometry ? 0.5f : 100.0f;
+    defs->addRequiredAttribute("cx", effective->center.x);
+    defs->addRequiredAttribute("cy", effective->center.y);
+    float radius = effective->radius;
+    if (effective->kind == tgfx::VectorColorSnapshot::Kind::Conic) {
+      radius = effective->fitsToGeometry ? 0.5f : 100.0f;
     }
     defs->addRequiredAttribute("r", radius);
     defs->closeElementStart();
-    if (!emitStops(source)) {
+    if (!emitStops(*effective, nullptr)) {
       return false;
     }
     defs->closeElement();
     value->value = "url(#" + id + ")";
     return !failed();
   }
-  if (source.matrix.hasPerspective() || snapshot.fitMatrix.hasPerspective()) {
+  if (effective->matrix.hasPerspective() || snapshot.fitMatrix.hasPerspective()) {
     value->bake = true;
     return true;
   }
-  auto matrix = source.matrix;
+  auto matrix = effective->matrix;
   matrix.postConcat(snapshot.fitMatrix);
   if (!FiniteMatrix(matrix)) {
     return report("prepared-gradient-matrix", "Prepared gradient transform overflowed.", true);
@@ -736,7 +886,7 @@ bool SVGPreparedEmitter::preparePaint(const tgfx::VectorPaintSnapshot& snapshot,
     return true;
   }
   auto id = nextDefinition("grad");
-  const bool linear = source.kind == tgfx::VectorColorSnapshot::Kind::Linear;
+  const bool linear = effective->kind == tgfx::VectorColorSnapshot::Kind::Linear;
   if (!open(*defs, linear ? "linearGradient" : "radialGradient")) {
     return false;
   }
@@ -748,17 +898,20 @@ bool SVGPreparedEmitter::preparePaint(const tgfx::VectorPaintSnapshot& snapshot,
     defs->addRequiredAttribute("gradientTransform", MatrixString(matrix));
   }
   if (linear) {
-    defs->addRequiredAttribute("x1", source.start.x);
-    defs->addRequiredAttribute("y1", source.start.y);
-    defs->addRequiredAttribute("x2", source.end.x);
-    defs->addRequiredAttribute("y2", source.end.y);
+    defs->addRequiredAttribute("x1", effective->start.x);
+    defs->addRequiredAttribute("y1", effective->start.y);
+    defs->addRequiredAttribute("x2", effective->end.x);
+    defs->addRequiredAttribute("y2", effective->end.y);
   } else {
-    defs->addRequiredAttribute("cx", source.center.x);
-    defs->addRequiredAttribute("cy", source.center.y);
-    defs->addRequiredAttribute("r", source.radius);
+    defs->addRequiredAttribute("cx", effective->center.x);
+    defs->addRequiredAttribute("cy", effective->center.y);
+    defs->addRequiredAttribute("r", effective->radius);
   }
   defs->closeElementStart();
-  if (!emitStops(source)) {
+  if (!writeGradientAnimates(gradient)) {
+    return false;
+  }
+  if (!emitStops(*effective, gradient)) {
     return false;
   }
   defs->closeElement();
@@ -894,7 +1047,7 @@ bool SVGPreparedEmitter::emitPattern(const tgfx::VectorPaintSnapshot& snapshot,
 
 void SVGPreparedEmitter::leafAttributes(XMLBuilder& out, const tgfx::VectorDrawOp& op,
                                         size_t paintIndex, size_t glyphIndex,
-                                        const tgfx::Matrix& matrix) {
+                                        const tgfx::Matrix& matrix, bool transformFirst) {
   SVGPreparedLeaf leaf = {};
   auto suffix = "_d" + std::to_string(op.drawOrdinal) + "_g" + std::to_string(op.geometryOrdinal) +
                 "_r" + std::to_string(op.runOrdinal) + "_p" + std::to_string(paintIndex) + "_c" +
@@ -926,6 +1079,10 @@ void SVGPreparedEmitter::leafAttributes(XMLBuilder& out, const tgfx::VectorDrawO
   const auto* layer = currentLayer();
   lastLeafKey =
       compiledRecord == nullptr ? LeafKey(op, glyphIndex, leaf.role, layer) : compiledRecord->key;
+  bool leadingTransform = transformFirst && compiledRecord == nullptr;
+  if (leadingTransform) {
+    out.addRequiredAttribute("transform", MatrixString(matrix));
+  }
   out.addRequiredAttribute("id", leaf.id);
   if (compiledRecord != nullptr && !lastLeafKey.renderIdentity.empty()) {
     out.addRequiredAttribute(
@@ -955,6 +1112,9 @@ void SVGPreparedEmitter::leafAttributes(XMLBuilder& out, const tgfx::VectorDrawO
       copies += std::to_string(copy.copyIndex);
     }
     out.addRequiredAttribute("data-copies", copies);
+  }
+  if (leadingTransform) {
+    return;
   }
   std::string transform = MatrixString(matrix);
   if (compiledRecord != nullptr && !compiledRecord->transform.segments.empty()) {
@@ -1714,6 +1874,86 @@ bool SVGPreparedEmitter::writeCopyAlphaAnimates(XMLBuilder& out, const tgfx::Vec
   return false;
 }
 
+static bool HasShapeModifierScope(const std::vector<Element*>& elements) {
+  for (const auto* element : elements) {
+    if (element == nullptr) {
+      continue;
+    }
+    auto type = element->nodeType();
+    if (type == NodeType::TrimPath || type == NodeType::RoundCorner ||
+        type == NodeType::MergePath) {
+      return true;
+    }
+    if (type == NodeType::Group &&
+        HasShapeModifierScope(static_cast<const Group*>(element)->elements)) {
+      return true;
+    }
+    if (type == NodeType::TextBox &&
+        HasShapeModifierScope(static_cast<const TextBox*>(element)->elements)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool SVGPreparedEmitter::needsModifierRebake(const Element* source) const {
+  if (shapeAnimations == nullptr || source == nullptr) {
+    return false;
+  }
+  const auto* layer = currentLayer();
+  if (layer == nullptr || layer->source == nullptr) {
+    return false;
+  }
+  const auto& scope = layer->source->contents;
+  if (!HasShapeModifierScope(scope)) {
+    return false;
+  }
+  if (shapeAnimations->HasAnimatedModifierScope(scope)) {
+    return true;
+  }
+  if (source->nodeType() == NodeType::MergePath) {
+    for (const auto* element : scope) {
+      if (element == nullptr) {
+        continue;
+      }
+      auto type = element->nodeType();
+      if ((type == NodeType::Rectangle || type == NodeType::Ellipse) &&
+          shapeAnimations->HasShapeGeometryAnimates(element)) {
+        return true;
+      }
+      if (type == NodeType::Path && shapeAnimations->HasPathPointAnimates(element)) {
+        return true;
+      }
+      if (type == NodeType::Polystar && shapeAnimations->HasPolystarDataAnimates(element)) {
+        return true;
+      }
+    }
+  }
+  switch (source->nodeType()) {
+    case NodeType::Rectangle:
+    case NodeType::Ellipse:
+      return shapeAnimations->HasShapeGeometryAnimates(source);
+    case NodeType::Path:
+      return shapeAnimations->HasPathPointAnimates(source);
+    case NodeType::Polystar:
+      return shapeAnimations->HasPolystarDataAnimates(source);
+    default:
+      return false;
+  }
+}
+
+bool SVGPreparedEmitter::hasBakedDataAnimates(const Element* source,
+                                              SVGSampledDataTrack* track) const {
+  if (!needsModifierRebake(source)) {
+    return false;
+  }
+  const auto* layer = currentLayer();
+  bool built = layer != nullptr && layer->source != nullptr &&
+               shapeAnimations->BuildPreparedShapeDataTrack(source, layer->source->contents,
+                                                            modifierResolver, track);
+  return built;
+}
+
 bool SVGPreparedEmitter::hasDataAnimates(const Element* source) const {
   if (compiledRecord != nullptr || shapeAnimations == nullptr || source == nullptr) {
     return false;
@@ -1780,26 +2020,33 @@ static bool CompiledAttributeVaries(const SVGPreparedCompiledRecord& record, con
 bool SVGPreparedEmitter::emitPrimitive(XMLBuilder& out, const tgfx::VectorDrawOp& op,
                                        size_t paintIndex, size_t glyphIndex,
                                        const Geometry& geometry, const PaintValue& value,
-                                       float alpha, bool* emitted) {
+                                       float alpha, const tgfx::Matrix& placement, bool* emitted) {
   *emitted = false;
   if (compiledRecord != nullptr && !compiledRecord->geometry.segments.empty()) {
     return true;
   }
-  if (primitiveExclusions != nullptr && primitiveExclusions->count(op.sourceTag) != 0) {
+  const auto* source = authoredElement(op.sourceTag);
+  if (source == nullptr) {
+    return true;
+  }
+  if (primitiveExclusions != nullptr && primitiveExclusions->count(op.sourceTag) != 0 &&
+      (shapeAnimations == nullptr || !shapeAnimations->HasShapeGeometryAnimates(source))) {
+    return true;
+  }
+  if (needsModifierRebake(source)) {
     return true;
   }
   for (const auto& dependency : op.dependencies) {
+    bool implicitRound =
+        dependency.kind == tgfx::VectorGeometryDependency::Kind::RoundCorner &&
+        (source->nodeType() == NodeType::Rectangle || source->nodeType() == NodeType::Ellipse);
     if (dependency.kind != tgfx::VectorGeometryDependency::Kind::GroupTransform &&
-        dependency.kind != tgfx::VectorGeometryDependency::Kind::Repeater) {
+        dependency.kind != tgfx::VectorGeometryDependency::Kind::Repeater && !implicitRound) {
       return true;
     }
   }
   // A repeater copy keeps its primitive host: the prepared matrix already carries the copy
   // transform, and copyProvenance preserves the authored copyOrder for the emitted element.
-  auto* source = authoredElement(op.sourceTag);
-  if (source == nullptr) {
-    return true;
-  }
   auto type = source->nodeType();
   if (type != NodeType::Rectangle && type != NodeType::Ellipse) {
     return true;
@@ -1865,17 +2112,32 @@ bool SVGPreparedEmitter::emitPrimitive(XMLBuilder& out, const tgfx::VectorDrawOp
   }
   auto emittedPaint = op.paints[paintIndex];
   paintAttributes(out, emittedPaint, value, geometry.svgStroke, alpha);
+  if (clipPathContent && geometry.path.getFillType() == tgfx::PathFillType::EvenOdd) {
+    out.addRequiredAttribute("clip-rule", "evenodd");
+  }
   const bool stroked = emittedPaint.style == tgfx::PaintStyle::Stroke;
   bool hasShapeAnimation = compiledRecord == nullptr && shapeAnimations != nullptr &&
                            shapeAnimations->HasShapeGeometryAnimates(source);
   bool hasPainterAnimation = hasPainterAnimates(stroked);
   const bool hasCopyAnimation = hasCopyAlphaAnimates(op);
+  if (hasCopyAnimation && hasPainterAnimation) {
+    return report("repeater-copies",
+                  "animated painters inside an animated Repeater copy are not supported.", true);
+  }
+  const bool hasGroupAnimation =
+      groupTransformSteps != nullptr && !groupTransformSteps->empty() && shapeAnimations != nullptr;
   if (compiledRecord != nullptr) {
     attachLeafAnimations(out, lastLeafKey);
-  } else if (!hasShapeAnimation && !hasPainterAnimation && !hasCopyAnimation) {
+  } else if (!hasShapeAnimation && !hasPainterAnimation && !hasCopyAnimation &&
+             !hasGroupAnimation) {
     out.closeElementSelfClosing();
   } else {
     out.closeElementStart();
+    if (hasGroupAnimation && !shapeAnimations->WriteElementTransformAnimates(
+                                 out, groupTransformSteps->data(), groupTransformSteps->size(),
+                                 ToPAGXMatrix(placement))) {
+      return false;
+    }
     if (hasShapeAnimation &&
         !shapeAnimations->WriteShapeGeometryAnimates(
             out, source, stroked ? static_cast<const Stroke*>(currentPainter) : nullptr)) {
@@ -1932,7 +2194,8 @@ bool SVGPreparedEmitter::emitPath(XMLBuilder& out, const tgfx::VectorDrawOp& op,
     return emitBake(out, op, paintIndex, glyphIndex, geometry, alpha);
   }
   bool primitive = false;
-  if (!emitPrimitive(out, op, paintIndex, glyphIndex, geometry, value, alpha, &primitive)) {
+  if (!emitPrimitive(out, op, paintIndex, glyphIndex, geometry, value, alpha, placement,
+                     &primitive)) {
     return false;
   }
   if (primitive) {
@@ -1962,6 +2225,11 @@ bool SVGPreparedEmitter::emitPath(XMLBuilder& out, const tgfx::VectorDrawOp& op,
   out.addRequiredAttribute("fill-rule", geometry.path.getFillType() == tgfx::PathFillType::EvenOdd
                                             ? "evenodd"
                                             : "nonzero");
+  if (clipPathContent) {
+    out.addRequiredAttribute("clip-rule", geometry.path.getFillType() == tgfx::PathFillType::EvenOdd
+                                              ? "evenodd"
+                                              : "nonzero");
+  }
   auto emittedPaint = op.paints[paintIndex];
   if (geometry.needsAlignmentClip) {
     out.addRequiredAttribute(clipIsMask ? "mask" : "clip-path", "url(#" + clipId + ")");
@@ -1969,13 +2237,30 @@ bool SVGPreparedEmitter::emitPath(XMLBuilder& out, const tgfx::VectorDrawOp& op,
   paintAttributes(out, emittedPaint, value, geometry.svgStroke, alpha);
   const bool stroked = emittedPaint.style == tgfx::PaintStyle::Stroke;
   const auto* source = authoredElement(op.sourceTag);
-  const bool dataAnimated = hasDataAnimates(source);
+  SVGSampledDataTrack bakedTrack = {};
+  const bool bakedAnimated = hasBakedDataAnimates(source, &bakedTrack);
+  const bool dataAnimated = !bakedAnimated && hasDataAnimates(source);
   const bool copyAnimated = hasCopyAlphaAnimates(op);
-  if (!attachLeafAnimations(out, lastLeafKey)) {
-    if (!hasPainterAnimates(stroked) && !dataAnimated && !copyAnimated) {
+  if (copyAnimated && hasPainterAnimates(stroked)) {
+    return report("repeater-copies",
+                  "animated painters inside an animated Repeater copy are not supported.", true);
+  }
+  const bool groupAnimated =
+      groupTransformSteps != nullptr && !groupTransformSteps->empty() && shapeAnimations != nullptr;
+  if (groupAnimated || !attachLeafAnimations(out, lastLeafKey)) {
+    if (!hasPainterAnimates(stroked) && !bakedAnimated && !dataAnimated && !copyAnimated &&
+        !groupAnimated) {
       out.closeElementSelfClosing();
     } else {
       out.closeElementStart();
+      if (groupAnimated && !shapeAnimations->WriteElementTransformAnimates(
+                               out, groupTransformSteps->data(), groupTransformSteps->size(),
+                               ToPAGXMatrix(placement))) {
+        return false;
+      }
+      if (bakedAnimated && !shapeAnimations->WriteSampledDataAnimates(out, bakedTrack)) {
+        return false;
+      }
       if (dataAnimated && !writeDataAnimates(out, source)) {
         return false;
       }
@@ -2299,8 +2584,12 @@ static bool NativeTypefaceMatches(const tgfx::GlyphRun& run, const std::string& 
 bool SVGPreparedEmitter::canEmitNativeText(const tgfx::VectorDrawOp& op, size_t paintIndex,
                                            size_t glyphIndex, const tgfx::GlyphRun& run) const {
   TextGlyphParams state = {};
-  bool ok = options.textMode != SVGTextExportMode::Native || run.glyphCount == 0 ||
-            !effectiveText(op, &state) || state.text.empty();
+  const auto* authored = authoredText(op.sourceTag);
+  bool positionAnimated = authored != nullptr && authored->glyphRuns.empty() &&
+                          shapeAnimations != nullptr &&
+                          shapeAnimations->HasTextPositionAnimates(authored);
+  bool ok = (options.textMode != SVGTextExportMode::Native && !positionAnimated) ||
+            run.glyphCount == 0 || !effectiveText(op, &state) || state.text.empty();
   if (ok) {
     return false;
   }
@@ -2463,7 +2752,8 @@ bool SVGPreparedEmitter::emitNativeText(XMLBuilder& out, const tgfx::VectorDrawO
     if (!open(out, "text")) {
       return false;
     }
-    leafAttributes(out, op, paintIndex, glyphIndex + localStart, op.matrix);
+    leafAttributes(out, op, paintIndex, glyphIndex + localStart, op.matrix,
+                   /*transformFirst=*/true);
     if (vertical) {
       out.addAttribute("writing-mode", "vertical-rl");
     }

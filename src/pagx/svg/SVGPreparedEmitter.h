@@ -35,6 +35,8 @@ namespace pagx {
 
 class ColorSource;
 class Element;
+class Gradient;
+class ModifierResolver;
 class SVGAnimationWriter;
 class Text;
 class GPUContext;
@@ -44,6 +46,8 @@ class XMLBuilder;
 struct SVGFrameSnapshot;
 struct SVGInstanceLayerSnapshot;
 struct SVGPreparedCompiledRecord;
+struct SVGGroupTransformStep;
+struct SVGSampledDataTrack;
 struct TextGlyphParams;
 
 /** Identifies one actual output leaf without collapsing glyph runs or repeated geometry copies. */
@@ -192,6 +196,11 @@ class SVGPreparedEmitter {
     contourMode = value;
   }
 
+  /** Writes clip-rule on geometry emitted into a <clipPath> body. */
+  void setClipPathContent(bool value) {
+    clipPathContent = value;
+  }
+
   /** Supplies finite visible paint coverage without changing fitting bounds or native path topology. */
   void setCoverageBounds(const tgfx::Rect& bounds) {
     coverageBounds = bounds;
@@ -258,6 +267,16 @@ class SVGPreparedEmitter {
    */
   void setShapeAnimations(SVGAnimationWriter* writer) {
     shapeAnimations = writer;
+  }
+
+  /** Decorates every prepared leaf with one animated container pose in prepared coordinates. */
+  void setGroupTransformSteps(const std::vector<SVGGroupTransformStep>* steps) {
+    groupTransformSteps = steps;
+  }
+
+  /** Shares the export-owned modifier resolver for sampled shape fallbacks. */
+  void setModifierResolver(ModifierResolver* resolver) {
+    modifierResolver = resolver;
   }
 
   /**
@@ -357,7 +376,13 @@ class SVGPreparedEmitter {
                        Geometry* geometry);
   bool preparePaint(const tgfx::VectorPaintSnapshot& snapshot, const Geometry& geometry,
                     PaintValue* value, bool excludeGlyphAlpha = false);
-  bool emitStops(const tgfx::VectorColorSnapshot& source);
+  bool emitStops(const tgfx::VectorColorSnapshot& source, const Gradient* gradient);
+  /** Returns the authored gradient behind the current painter, if any. */
+  const Gradient* authoredGradient() const;
+  /** True when an authored gradient or stop track decorates the current prepared paint. */
+  bool hasGradientAnimates() const;
+  /** Writes gradient endpoint tracks on the def element just opened. */
+  bool writeGradientAnimates(const Gradient* gradient);
   bool emitPattern(const tgfx::VectorPaintSnapshot& snapshot, const Geometry& geometry,
                    PaintValue* value);
   bool reserveImage(int width, int height, ImageResourceLimits* limits);
@@ -383,10 +408,14 @@ class SVGPreparedEmitter {
   bool hasDataAnimates(const Element* source) const;
   /** Writes the authored `d` track on the prepared path element just opened. */
   bool writeDataAnimates(XMLBuilder& out, const Element* source);
+  /** True when source geometry must be re-baked through a Trim/Round/Merge chain. */
+  bool needsModifierRebake(const Element* source) const;
+  /** Samples final prepared shapes into one certified `d` track for the current leaf. */
+  bool hasBakedDataAnimates(const Element* source, SVGSampledDataTrack* track) const;
   bool KeepsDashPattern() const;
   bool emitPrimitive(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex,
                      size_t glyphIndex, const Geometry& geometry, const PaintValue& value,
-                     float alpha, bool* emitted);
+                     float alpha, const tgfx::Matrix& placement, bool* emitted);
   bool emitPath(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex, size_t glyphIndex,
                 const Geometry& geometry, const PaintValue& value, float alpha,
                 const tgfx::Matrix& placement);
@@ -417,7 +446,7 @@ class SVGPreparedEmitter {
   const Font* authorFont(const tgfx::Font& font) const;
   const Woff2FontResult* matchedFont(const tgfx::Font& font, tgfx::GlyphID glyph) const;
   void leafAttributes(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex,
-                      size_t glyphIndex, const tgfx::Matrix& matrix);
+                      size_t glyphIndex, const tgfx::Matrix& matrix, bool transformFirst = false);
   bool attachLeafAnimations(XMLBuilder& out, const SVGPreparedLeafKey& key,
                             const char* textContent = nullptr);
   bool emitCompiledTracks(XMLBuilder& out, const std::string& targetId);
@@ -444,6 +473,8 @@ class SVGPreparedEmitter {
   SVGPreparedGlyphCursors glyphCursors = {};
   const std::unordered_set<const Node*>* authoredSources = nullptr;
   SVGAnimationWriter* shapeAnimations = nullptr;
+  const std::vector<SVGGroupTransformStep>* groupTransformSteps = nullptr;
+  ModifierResolver* modifierResolver = nullptr;
   bool alignmentPrimitiveHost = false;
   const std::unordered_set<const void*>* primitiveExclusions = nullptr;
   const std::unordered_set<std::string>* reservedIds = nullptr;
@@ -465,6 +496,7 @@ class SVGPreparedEmitter {
   bool empty = true;
   bool nativeFallbackReported = false;
   bool contourMode = false;
+  bool clipPathContent = false;
   const SVGPreparedCompiledRecord* compiledRecord = nullptr;
   std::unordered_map<std::string, std::string> compiledOutputIds = {};
   // The clip/mask representation of a non-centered stroke needs a doubled vector width so the

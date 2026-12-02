@@ -28,6 +28,7 @@
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <random>
 #include <string>
@@ -668,6 +669,8 @@ class SVGWriterContext {
   std::shared_ptr<SVGBuilder::Budget> xmlBudget = nullptr;
   std::unique_ptr<SVGExportSession> session = nullptr;
   std::shared_ptr<const SVGFrameSnapshot> initialFrame = nullptr;
+  // Structure snapshot keeps pre-built Repeater copies while other channels stay at t=0.
+  std::shared_ptr<const SVGFrameSnapshot> preparedFrame = nullptr;
   std::string instancePath = "root";
 
   // A generated id must never shadow an id the document itself uses, otherwise a later reference
@@ -962,6 +965,8 @@ class SVGWriter {
   // emitGeometryWithFs around the dispatch. Animated Group transforms are pushed down to the
   // element because the deferred painter scope cannot host a wrapper <g>.
   const std::vector<SVGGroupTransformStep>* _pendingGroupSteps = nullptr;
+  // Group pose steps consumed by prepared leaves instead of a second authored walk.
+  const std::vector<SVGGroupTransformStep>* _preparedGroupSteps = nullptr;
   Matrix _pendingStaticTransform = {};
   const Element* _pendingGeometry = nullptr;
 
@@ -1222,8 +1227,19 @@ class SVGWriter {
 
   // Emits the layer contents by pairing every prepared draw in placement with its authored
   // geometry and painter. ValidEmpty is a successful no-contribution; only Failed rejects.
-  PreparedWriteResult writePreparedContents(SVGBuilder& out, const Layer* layer, float alpha,
-                                            LayerPlacement placement);
+  PreparedWriteResult writePreparedContents(
+      SVGBuilder& out, const Layer* layer, float alpha, LayerPlacement placement,
+      const std::vector<SVGGroupTransformStep>* groupSteps = nullptr);
+
+  // Returns the text container whose animation the prepared draws must be wrapped in, if any.
+  const Node* preparedWrapperNode(const Layer* layer) const;
+
+  // Returns the single animated Group whose pose must decorate every prepared leaf, if any.
+  const Group* preparedGroupTransform(const Layer* layer) const;
+
+  // Emits one prepared placement inside the wrapper emitted for its container animation.
+  PreparedWriteResult writeWrappedPreparedContents(SVGBuilder& out, const Layer* layer, float alpha,
+                                                   LayerPlacement placement);
 
   /** Returns the prepared leaf emitter shared by every static layer in this export. */
   SVGPreparedEmitter& ensurePreparedEmitter();
@@ -1553,6 +1569,7 @@ class SVGWriter {
   Matrix accumulatedLayerMatrix(const Layer* layer);
   void writeMaskContent(SVGBuilder& out, const Layer* layer);
   void writeClipPathContent(SVGBuilder& out, const Layer* layer);
+  void writePreparedClipPathContent(SVGBuilder& out, const Layer* layer, const Matrix& transform);
   void writeClipPathContentRecursive(SVGBuilder& out, const Layer* layer,
                                      const Matrix& parentMatrix = {});
   std::string writeMaskDef(const Layer* maskLayer, const Layer* owner,
@@ -3682,8 +3699,7 @@ void SVGWriter::writeClipPathContent(SVGBuilder& out, const Layer* layer) {
   // <mask> instead, because a clip region cannot include it.
   // _maskContentTransform already includes the mask layer's own matrix, so the root layer is
   // emitted with it directly and children keep accumulating their own transforms.
-  writeLayerContents(out, layer, _maskContentTransform, 1.0f, LayerPlacement::Background,
-                     /*acceptAnyPlacement=*/true);
+  writePreparedClipPathContent(out, layer, _maskContentTransform);
   for (const auto* child : layer->children) {
     writeClipPathContentRecursive(out, child, _maskContentTransform);
   }
@@ -3694,12 +3710,7 @@ void SVGWriter::writeClipPathContentRecursive(SVGBuilder& out, const Layer* laye
   Matrix layerMatrix = BuildLayerMatrix(layer);
   Matrix combined = parentMatrix * layerMatrix;
 
-  // ClipPaths only sample path geometry for inside/outside testing, but downstream code
-  // walks every painter to surface its accumulated shapes. Emit ONCE with acceptAnyPlacement
-  // so foreground painters still contribute, matching the prior unfiltered behavior without
-  // emitting the geometry twice.
-  writeLayerContents(out, layer, combined, 1.0f, LayerPlacement::Background,
-                     /*acceptAnyPlacement=*/true);
+  writePreparedClipPathContent(out, layer, combined);
   // The contour root keeps its own alpha, but a hidden or fully transparent descendant covers
   // nothing and must not enlarge the clip region.
   for (const auto* child : layer->children) {
@@ -3707,6 +3718,78 @@ void SVGWriter::writeClipPathContentRecursive(SVGBuilder& out, const Layer* laye
       continue;
     }
     writeClipPathContentRecursive(out, child, combined);
+  }
+}
+
+void SVGWriter::writePreparedClipPathContent(SVGBuilder& out, const Layer* layer,
+                                             const Matrix& transform) {
+  const bool allowAuthoredFallback = !_rejectUnsupported && !_bakeUnsupported;
+  const SVGInstanceLayerSnapshot* snapshot = _maskBodySnapshot;
+  if (snapshot == nullptr || snapshot->source != layer ||
+      snapshot->instancePath != currentScopePath()) {
+    snapshot = scopedSnapshot(layer);
+  }
+  if (snapshot == nullptr) {
+    if (!allowAuthoredFallback) {
+      addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
+                     "' clip content has no prepared draws under the selected policy.",
+                 "clip-prepared-unavailable", SVGDiagnosticAction::Rejected, layer);
+      _rejected = true;
+      return;
+    }
+    writeLayerContents(out, layer, transform, 1.0f, LayerPlacement::Background,
+                       /*acceptAnyPlacement=*/true);
+    return;
+  }
+  std::string transformString = MatrixToSVGTransform(transform);
+  bool wrapped = !transformString.empty();
+  if (wrapped) {
+    out.openElement("g");
+    out.addAttribute("transform", transformString);
+    out.closeElementStart();
+  }
+  SVGLayerPathScope activePath(&_currentLayerPath, snapshot->layerPath);
+  _animWriter.SetLayerContext(snapshot);
+  bool hasBackgroundPaint = false;
+  bool hasForegroundPaint = false;
+  for (const auto& op : snapshot->draws) {
+    for (const auto& paint : op.paints) {
+      if (paint.placement == tgfx::LayerPlacement::Foreground) {
+        hasForegroundPaint = true;
+      } else {
+        hasBackgroundPaint = true;
+      }
+    }
+  }
+  auto background = hasBackgroundPaint
+                        ? writeWrappedPreparedContents(out, layer, 1.0f, LayerPlacement::Background)
+                        : PreparedWriteResult::ValidEmpty;
+  auto foreground = PreparedWriteResult::ValidEmpty;
+  if (hasForegroundPaint && (background == PreparedWriteResult::Output ||
+                             background == PreparedWriteResult::ValidEmpty)) {
+    foreground = writeWrappedPreparedContents(out, layer, 1.0f, LayerPlacement::Foreground);
+  }
+  if (wrapped) {
+    out.closeElement();
+  }
+  if (background == PreparedWriteResult::Failed || foreground == PreparedWriteResult::Failed) {
+    addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
+                   "' clip content failed its prepared draw contract.",
+               "clip-prepared-failed", SVGDiagnosticAction::Rejected, layer);
+    _rejected = true;
+    return;
+  }
+  if (background == PreparedWriteResult::Unavailable ||
+      foreground == PreparedWriteResult::Unavailable) {
+    if (!allowAuthoredFallback) {
+      addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
+                     "' clip content cannot be served by its prepared snapshot.",
+                 "clip-prepared-unavailable", SVGDiagnosticAction::Rejected, layer);
+      _rejected = true;
+      return;
+    }
+    writeLayerContents(out, layer, transform, 1.0f, LayerPlacement::Background,
+                       /*acceptAnyPlacement=*/true);
   }
 }
 
@@ -6339,7 +6422,8 @@ static bool CommitCompositePlanBudget(const std::shared_ptr<SVGExportBudget>& sh
                                       const SVGExportBudget& local) {
   return shared->consume(SVGBudgetKind::GeneratedElements,
                          local.used(SVGBudgetKind::GeneratedElements)) &&
-         shared->consume(SVGBudgetKind::GeometryPoints, local.used(SVGBudgetKind::GeometryPoints)) &&
+         shared->consume(SVGBudgetKind::GeometryPoints,
+                         local.used(SVGBudgetKind::GeometryPoints)) &&
          shared->consume(SVGBudgetKind::Glyphs, local.used(SVGBudgetKind::Glyphs)) &&
          shared->consume(SVGBudgetKind::RasterPixels, local.used(SVGBudgetKind::RasterPixels)) &&
          shared->consume(SVGBudgetKind::EncodedBytes, local.used(SVGBudgetKind::EncodedBytes));
@@ -6385,8 +6469,8 @@ bool SVGWriter::writeCompositeImage(SVGBuilder& out, const std::string& href,
     matrix = coordinateSpace->getRelativeMatrix(targetSpace);
   }
   if (!matrix.isFinite()) {
-    addWarning("closed composite patch has a non-finite placement transform.",
-               "backdrop-composite", SVGDiagnosticAction::Rejected);
+    addWarning("closed composite patch has a non-finite placement transform.", "backdrop-composite",
+               SVGDiagnosticAction::Rejected);
     _rejected = true;
     return false;
   }
@@ -6564,9 +6648,8 @@ bool SVGWriter::tryClosedLayerConsumption(SVGBuilder& out, const Layer* layer) {
   }
   auto href = "data:image/png;base64," + Base64Encode(raster.resource.encodedData->bytes(),
                                                       raster.resource.encodedData->size());
-  const tgfx::Layer* targetSpace = snapshot->runtimeLayer == nullptr
-                                       ? nullptr
-                                       : snapshot->runtimeLayer->parent();
+  const tgfx::Layer* targetSpace =
+      snapshot->runtimeLayer == nullptr ? nullptr : snapshot->runtimeLayer->parent();
   return writeCompositeImage(out, href, raster.replacementRegion,
                              plan.scopes[consumption.coordinateScope].runtimeLayer.get(),
                              targetSpace);
@@ -7097,16 +7180,6 @@ static bool HasContentAnimation(const SVGAnimationWriter& writer, const Layer* l
   return false;
 }
 
-static bool IsSolidColorPainter(const Element* element) {
-  const ColorSource* source = nullptr;
-  if (element->nodeType() == NodeType::Fill) {
-    source = static_cast<const Fill*>(element)->color;
-  } else if (element->nodeType() == NodeType::Stroke) {
-    source = static_cast<const Stroke*>(element)->color;
-  }
-  return source == nullptr || source->nodeType() == NodeType::SolidColor;
-}
-
 static bool IsPreparedHostAnimation(const SVGAnimationWriter& writer, const Element* element) {
   auto* bindings = writer.BindingsFor(element);
   if (bindings == nullptr) {
@@ -7121,39 +7194,67 @@ static bool IsPreparedHostAnimation(const SVGAnimationWriter& writer, const Elem
     case NodeType::Polystar:
       return writer.HasPolystarDataAnimates(element);
     case NodeType::Fill:
-      return IsSolidColorPainter(element) &&
-             writer.HasPainterAnimates(static_cast<const Fill*>(element), nullptr);
+      return writer.HasPainterAnimates(static_cast<const Fill*>(element), nullptr);
     case NodeType::Stroke:
-      return IsSolidColorPainter(element) &&
-             writer.HasPainterAnimates(nullptr, static_cast<const Stroke*>(element));
+      return writer.HasPainterAnimates(nullptr, static_cast<const Stroke*>(element));
+    case NodeType::Group:
+      return true;
+    case NodeType::TextBox:
+      return writer.HasGroupAnimates(static_cast<const TextBox*>(element));
+    case NodeType::Text:
+      return writer.HasTextPositionAnimates(element);
+    case NodeType::Repeater:
+      return writer.HasRepeaterCopiesAnimates(static_cast<const Repeater*>(element));
     default:
       return false;
   }
 }
 
-// Gradient stops and endpoints are hosted by <defs>, so an animated color source keeps the authored
-// scope; only a solid painter animates on the prepared element itself.
-static bool HasHostedColorSource(const SVGAnimationWriter& writer, const Element* element) {
-  const ColorSource* source = nullptr;
-  if (element->nodeType() == NodeType::Fill) {
-    source = static_cast<const Fill*>(element)->color;
-  } else if (element->nodeType() == NodeType::Stroke) {
-    source = static_cast<const Stroke*>(element)->color;
-  }
-  if (source == nullptr) {
-    return false;
-  }
-  if (writer.BindingsFor(source) != nullptr) {
-    return true;
-  }
-  auto type = source->nodeType();
-  if (type != NodeType::LinearGradient && type != NodeType::RadialGradient &&
-      type != NodeType::ConicGradient && type != NodeType::DiamondGradient) {
-    return false;
-  }
-  for (const auto* stop : static_cast<const Gradient*>(source)->colorStops) {
-    if (stop != nullptr && writer.BindingsFor(stop) != nullptr) {
+static bool HasHostedColorAnimation(const SVGAnimationWriter& writer,
+                                    const std::vector<Element*>& elements) {
+  for (const auto* element : elements) {
+    if (element == nullptr) {
+      continue;
+    }
+    if (element->nodeType() == NodeType::Group) {
+      if (HasHostedColorAnimation(writer, static_cast<const Group*>(element)->elements)) {
+        return true;
+      }
+      continue;
+    }
+    if (element->nodeType() == NodeType::TextBox) {
+      if (HasHostedColorAnimation(writer, static_cast<const TextBox*>(element)->elements)) {
+        return true;
+      }
+      continue;
+    }
+    const ColorSource* source = nullptr;
+    if (element->nodeType() == NodeType::Fill) {
+      source = static_cast<const Fill*>(element)->color;
+    } else if (element->nodeType() == NodeType::Stroke) {
+      source = static_cast<const Stroke*>(element)->color;
+    }
+    if (source == nullptr) {
+      continue;
+    }
+    if (source->nodeType() == NodeType::SolidColor) {
+      if (writer.BindingsFor(source) != nullptr) {
+        return true;
+      }
+      continue;
+    }
+    auto type = source->nodeType();
+    if (type != NodeType::LinearGradient && type != NodeType::RadialGradient &&
+        type != NodeType::ConicGradient && type != NodeType::DiamondGradient) {
+      continue;
+    }
+    if (writer.BindingsFor(source) != nullptr) {
       return true;
+    }
+    for (const auto* stop : static_cast<const Gradient*>(source)->colorStops) {
+      if (stop != nullptr && writer.BindingsFor(stop) != nullptr) {
+        return true;
+      }
     }
   }
   return false;
@@ -7165,11 +7266,15 @@ static bool CanHostPreparedAnimation(const SVGAnimationWriter& writer,
     if (element == nullptr) {
       return false;
     }
-    if (!IsPreparedHostAnimation(writer, element) || HasHostedColorSource(writer, element)) {
+    if (!IsPreparedHostAnimation(writer, element)) {
       return false;
     }
     if (element->nodeType() == NodeType::Group &&
         !CanHostPreparedAnimation(writer, static_cast<const Group*>(element)->elements)) {
+      return false;
+    }
+    if (element->nodeType() == NodeType::TextBox &&
+        !CanHostPreparedAnimation(writer, static_cast<const TextBox*>(element)->elements)) {
       return false;
     }
   }
@@ -7212,14 +7317,15 @@ static bool CanEmitPreparedPathElements(const std::vector<Element*>& elements) {
       case NodeType::Path:
         break;
       case NodeType::Text:
-        // Text without authored glyph runs is re-typeset from its original string and the source
-        // prepare has no glyphs for it, so only shaped runs belong to the prepared glyph path.
-        if (static_cast<const Text*>(element)->glyphRuns.empty()) {
-          return false;
-        }
         break;
       case NodeType::Group:
         if (!CanEmitPreparedPathElements(static_cast<const Group*>(element)->elements)) {
+          return false;
+        }
+        break;
+      case NodeType::TextBox:
+        if (!static_cast<const TextBox*>(element)->elements.empty() &&
+            !CanEmitPreparedPathElements(static_cast<const TextBox*>(element)->elements)) {
           return false;
         }
         break;
@@ -7254,6 +7360,16 @@ static bool HasTopLevelPreparedGeometry(const std::vector<Element*>& elements) {
       case NodeType::Polystar:
       case NodeType::Text:
         return true;
+      case NodeType::Group:
+        if (HasTopLevelPreparedGeometry(static_cast<const Group*>(element)->elements)) {
+          return true;
+        }
+        break;
+      case NodeType::TextBox:
+        if (HasTopLevelPreparedGeometry(static_cast<const TextBox*>(element)->elements)) {
+          return true;
+        }
+        break;
       default:
         break;
     }
@@ -7338,9 +7454,9 @@ bool SVGWriter::canEmitPreparedContents(const Layer* layer) const {
     return false;
   }
   if (HasStructureModifier(layer->contents)) {
-    // Trim / RoundCorner / Merge recompute the contour per frame, so only a modifier the compiled
-    // prepared plan can rebake may leave the authored vector path.
-    return CanUseCompiledTracks(layer->contents);
+    // Trim / RoundCorner / Merge can rebake from the final prepared scope even when the compiled
+    // numeric plan cannot enclose the contour.
+    return true;
   }
   return CanHostPreparedAnimation(_animWriter, layer->contents);
 }
@@ -7359,6 +7475,7 @@ SVGPreparedEmitter& SVGWriter::ensurePreparedEmitter() {
         _defs, _exportOptions, _context->budget, _context->initialFrame.get(), &_gpu, _warnings);
     _preparedEmitter->setAuthoredSources(&_authoredSources);
     _preparedEmitter->setShapeAnimations(&_animWriter);
+    _preparedEmitter->setModifierResolver(&_resolver);
     _preparedEmitter->setWoff2Fonts(&_context->woff2Fonts);
     _preparedEmitter->setIdPools(&_context->reservedIds, &_context->usedIds);
   }
@@ -10104,14 +10221,16 @@ const SVGInstanceLayerSnapshot* SVGWriter::preparedSnapshot(const Layer* layer) 
   if (layer == nullptr || _context->initialFrame == nullptr) {
     return nullptr;
   }
+  const auto& frame =
+      _context->preparedFrame != nullptr ? _context->preparedFrame : _context->initialFrame;
   if (!_currentLayerPath.empty()) {
-    const auto* snapshot = _context->initialFrame->LookupLayer(_currentLayerPath);
+    const auto* snapshot = frame->LookupLayer(_currentLayerPath);
     return snapshot != nullptr && snapshot->source == layer &&
                    snapshot->instancePath == currentScopePath()
                ? snapshot
                : nullptr;
   }
-  return _context->initialFrame->LookupLayer(currentScopePath(), layer);
+  return frame->LookupLayer(currentScopePath(), layer);
 }
 
 double SVGWriter::layerTransformExtent(const Layer* layer) const {
@@ -10147,9 +10266,9 @@ void SVGWriter::writeLayerTransformTracks(SVGBuilder& out, const Layer* layer) {
   _animWriter.WriteLayerTransformAnimates(out, layer);
 }
 
-SVGWriter::PreparedWriteResult SVGWriter::writePreparedContents(SVGBuilder& out, const Layer* layer,
-                                                                float alpha,
-                                                                LayerPlacement placement) {
+SVGWriter::PreparedWriteResult SVGWriter::writePreparedContents(
+    SVGBuilder& out, const Layer* layer, float alpha, LayerPlacement placement,
+    const std::vector<SVGGroupTransformStep>* groupSteps) {
   auto* snapshot = preparedSnapshot(layer);
   if (snapshot == nullptr) {
     return PreparedWriteResult::Unavailable;
@@ -10158,9 +10277,17 @@ SVGWriter::PreparedWriteResult SVGWriter::writePreparedContents(SVGBuilder& out,
   CollectModifierTextScopes(layer->contents, tgfx::Point::Make(0, 0), false, &textOffsets);
   auto& emitter = ensurePreparedEmitter();
   emitter.setTextOffsets(textOffsets.empty() ? nullptr : &textOffsets);
-  auto result =
-      writePreparedSnapshot(out, layer, alpha, _context->initialFrame.get(), &_leafOpacityTracks,
-                            &_leafTransformTracks, &_leafPaintTracks, placement);
+  emitter.setClipPathContent(_clipPathContent);
+  const auto* previousSteps = _preparedGroupSteps;
+  _preparedGroupSteps = groupSteps;
+  emitter.setGroupTransformSteps(groupSteps);
+  const auto& preparedFrame =
+      _context->preparedFrame != nullptr ? _context->preparedFrame : _context->initialFrame;
+  auto result = writePreparedSnapshot(out, layer, alpha, preparedFrame.get(), &_leafOpacityTracks,
+                                      &_leafTransformTracks, &_leafPaintTracks, placement);
+  emitter.setGroupTransformSteps(nullptr);
+  _preparedGroupSteps = previousSteps;
+  emitter.setClipPathContent(false);
   emitter.setTextOffsets(nullptr);
   return result;
 }
@@ -10208,48 +10335,102 @@ SVGWriter::PreparedWriteResult SVGWriter::writePreparedSnapshot(
   emitter.setLeafTransformTracks(transform != nullptr && !transform->empty() ? transform : nullptr);
   emitter.setLeafPaintTracks(paint != nullptr && !paint->empty() ? paint : nullptr);
   _primitiveExclusions.clear();
-  std::unordered_map<const void*, size_t> paintCounts = {};
+  std::map<std::pair<const void*, size_t>, size_t> geometryDrawCounts = {};
   for (const auto& op : snapshot->draws) {
-    paintCounts[op.sourceTag] += op.paints.size();
+    if (!op.paints.empty()) {
+      geometryDrawCounts[{op.sourceTag, op.geometryOrdinal}]++;
+    }
+    bool animatedCopies = false;
+    for (const auto& copy : op.copyProvenance) {
+      if (copy.sourceTag == nullptr ||
+          _authoredSources.count(static_cast<const Node*>(copy.sourceTag)) == 0) {
+        continue;
+      }
+      const auto* node = static_cast<const Node*>(copy.sourceTag);
+      if (node->nodeType() == NodeType::Repeater &&
+          _animWriter.HasRepeaterCopyAnimates(static_cast<const Repeater*>(node))) {
+        animatedCopies = true;
+      }
+    }
+    if (!op.copyProvenance.empty() && !animatedCopies) {
+      _primitiveExclusions.insert(op.sourceTag);
+    }
   }
-  for (const auto& entry : paintCounts) {
+  for (const auto& entry : geometryDrawCounts) {
     if (entry.second > 2) {
-      _primitiveExclusions.insert(entry.first);
+      _primitiveExclusions.insert(entry.first.first);
     }
   }
   emitter.setPrimitiveExclusions(&_primitiveExclusions);
   bool emitted = false;
-  if (HasContentAnimation(_animWriter, layer) && CanUseCompiledTracks(layer->contents) &&
-      _context->session != nullptr) {
+  if (_preparedGroupSteps == nullptr && HasContentAnimation(_animWriter, layer) &&
+      CanUseCompiledTracks(layer->contents) &&
+      !HasHostedColorAnimation(_animWriter, layer->contents) && _context->session != nullptr) {
     auto probe = std::make_shared<SVGExportBudget>(_exportOptions.budget);
     std::vector<std::string> trialWarnings = {};
     SVGPreparedTrackPlan plan = {};
-    if (!CompileSVGPreparedTracks(_context->session.get(), snapshot->layerPath, _exportOptions,
-                                  probe, &plan, &trialWarnings)) {
-      return PreparedWriteResult::Unavailable;
-    }
-    if (_context->budget != nullptr) {
-      for (size_t index = 0; index < static_cast<size_t>(SVGBudgetKind::Count); index++) {
-        auto kind = static_cast<SVGBudgetKind>(index);
-        if (probe->used(kind) > 0 &&
-            !_context->budget->consume(kind, probe->used(kind), snapshot->layerPath, layer)) {
-          return PreparedWriteResult::Failed;
+    if (CompileSVGPreparedTracks(_context->session.get(), snapshot->layerPath, _exportOptions,
+                                 probe, &plan, &trialWarnings)) {
+      if (_context->budget != nullptr) {
+        for (size_t index = 0; index < static_cast<size_t>(SVGBudgetKind::Count); index++) {
+          auto kind = static_cast<SVGBudgetKind>(index);
+          if (probe->used(kind) > 0 &&
+              !_context->budget->consume(kind, probe->used(kind), snapshot->layerPath, layer)) {
+            return PreparedWriteResult::Failed;
+          }
         }
       }
-    }
-    for (const auto& record : plan.records) {
-      auto result = emitter.emitCompiledDraw(out, record, alpha, placement);
-      if (result == SVGPreparedEmitResult::Failed) {
+      for (const auto& record : plan.records) {
+        auto result = emitter.emitCompiledDraw(out, record, alpha, placement);
+        if (result == SVGPreparedEmitResult::Failed) {
+          return PreparedWriteResult::Failed;
+        }
+        if (result == SVGPreparedEmitResult::Output) {
+          emitted = true;
+        }
+      }
+      if (emitter.failed()) {
         return PreparedWriteResult::Failed;
       }
-      if (result == SVGPreparedEmitResult::Output) {
-        emitted = true;
+      return emitted ? PreparedWriteResult::Output : PreparedWriteResult::ValidEmpty;
+    }
+  }
+  if (snapshot->draws.empty() && _context->session != nullptr &&
+      HasStructureModifier(layer->contents) && HasContentAnimation(_animWriter, layer)) {
+    const int64_t probeTimes[] = {1000000, 500000, 100000, 16667};
+    for (auto probeTime : probeTimes) {
+      auto probeFrame = _context->session->PrepareProbeFrame(probeTime);
+      auto* probeLayer =
+          probeFrame == nullptr ? nullptr : probeFrame->LookupLayer(snapshot->layerPath);
+      if (probeLayer == nullptr || probeLayer->draws.empty()) {
+        continue;
       }
+      emitter.setFrame(probeFrame.get());
+      emitter.setInstancePath(probeLayer->instancePath);
+      emitter.setLayerPath(probeLayer->layerPath);
+      _animWriter.SetLayerContext(probeLayer);
+      for (const auto& op : probeLayer->draws) {
+        if (op.paints.empty() && op.paintSnapshots.empty()) {
+          continue;
+        }
+        auto result = emitter.EmitDraw(out, op, alpha, placement);
+        if (result == SVGPreparedEmitResult::Failed) {
+          emitter.setFrame(frame);
+          emitter.setInstancePath(currentScopePath());
+          emitter.setLayerPath(snapshot->layerPath);
+          _animWriter.SetLayerContext(snapshot);
+          return PreparedWriteResult::Failed;
+        }
+        if (result == SVGPreparedEmitResult::Output) {
+          emitted = true;
+        }
+      }
+      emitter.setFrame(frame);
+      emitter.setInstancePath(currentScopePath());
+      emitter.setLayerPath(snapshot->layerPath);
+      _animWriter.SetLayerContext(snapshot);
+      break;
     }
-    if (emitter.failed()) {
-      return PreparedWriteResult::Failed;
-    }
-    return emitted ? PreparedWriteResult::Output : PreparedWriteResult::ValidEmpty;
   }
   for (const auto& op : snapshot->draws) {
     // An own-geometry draw legitimately carries neither paints nor snapshots. Every painted draw
@@ -10270,6 +10451,91 @@ SVGWriter::PreparedWriteResult SVGWriter::writePreparedSnapshot(
     return PreparedWriteResult::Failed;
   }
   return emitted ? PreparedWriteResult::Output : PreparedWriteResult::ValidEmpty;
+}
+
+const Node* SVGWriter::preparedWrapperNode(const Layer* layer) const {
+  if (layer == nullptr) {
+    return nullptr;
+  }
+  const Element* container = nullptr;
+  for (const auto* element : layer->contents) {
+    if (element == nullptr) {
+      continue;
+    }
+    if (element->nodeType() == NodeType::Fill || element->nodeType() == NodeType::Stroke) {
+      continue;
+    }
+    if (container != nullptr) {
+      return nullptr;
+    }
+    container = element;
+  }
+  if (container == nullptr) {
+    return nullptr;
+  }
+  if (container->nodeType() == NodeType::Text) {
+    return _animWriter.HasTextPositionAnimates(container) ? container : nullptr;
+  }
+  if (container->nodeType() != NodeType::TextBox) {
+    return nullptr;
+  }
+  if (!_animWriter.HasGroupAnimates(static_cast<const Group*>(container))) {
+    return nullptr;
+  }
+  // The prepared draw already carries the static group alpha; only a transform wrapper can
+  // normalize that static factor without multiplying it twice.
+  return _animWriter.FindBinding(container, "alpha") == nullptr ? container : nullptr;
+}
+
+const Group* SVGWriter::preparedGroupTransform(const Layer* layer) const {
+  if (layer == nullptr) {
+    return nullptr;
+  }
+  const Group* group = nullptr;
+  for (const auto* element : layer->contents) {
+    if (element == nullptr) {
+      continue;
+    }
+    if (element->nodeType() == NodeType::Fill || element->nodeType() == NodeType::Stroke) {
+      continue;
+    }
+    if (element->nodeType() != NodeType::Group || group != nullptr) {
+      return nullptr;
+    }
+    group = static_cast<const Group*>(element);
+  }
+  if (group == nullptr || !_animWriter.HasGroupAnimates(group)) {
+    return nullptr;
+  }
+  // Only transform channels are hosted per leaf; alpha keeps the compiled leaf track.
+  return _animWriter.FindBinding(group, "alpha") == nullptr ? group : nullptr;
+}
+
+SVGWriter::PreparedWriteResult SVGWriter::writeWrappedPreparedContents(SVGBuilder& out,
+                                                                       const Layer* layer,
+                                                                       float alpha,
+                                                                       LayerPlacement placement) {
+  if (const auto* group = preparedGroupTransform(layer)) {
+    _animWriter.SetTransformExtent(layerTransformExtent(layer));
+    std::vector<SVGGroupTransformStep> steps = {{group, Matrix{}}};
+    return writePreparedContents(out, layer, alpha, placement, &steps);
+  }
+  const auto* wrapper = preparedWrapperNode(layer);
+  if (wrapper == nullptr) {
+    return writePreparedContents(out, layer, alpha, placement);
+  }
+  out.openElement("g");
+  out.closeElementStart();
+  if (wrapper->nodeType() == NodeType::Text) {
+    _animWriter.WriteTextPositionAnimates(out, wrapper);
+  } else {
+    _animWriter.SetTransformExtent(layerTransformExtent(layer));
+    Matrix staticMatrix = BuildGroupMatrix(static_cast<const Group*>(wrapper));
+    _animWriter.WriteWrapTransformAnimates(out, wrapper, Matrix{}, staticMatrix);
+  }
+  auto result = writePreparedContents(out, layer, alpha, placement);
+  out.closeElement();
+  return result;
 }
 
 void SVGWriter::writeLayerContents(SVGBuilder& out, const Layer* layer, const Matrix& transform,
@@ -10711,6 +10977,8 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
 
 void SVGWriter::writeLayerBody(SVGBuilder& out, const Layer* layer, const std::string& layerPath,
                                float perChildAlpha, bool suppressOwnBackground) {
+  // The authored element walk is a second interpreter, so only BestEffort may keep it.
+  const bool allowAuthoredFallback = !_rejectUnsupported && !_bakeUnsupported;
   // PAGX placement: Fill/Stroke with placement="foreground" paint AFTER child layers and
   // composition layers, so they overlay child content. Mirror HTMLWriter::writeLayerInner's
   // two-pass dispatch (Background → children → Foreground) so the SVG output matches the
@@ -10759,7 +11027,7 @@ void SVGWriter::writeLayerBody(SVGBuilder& out, const Layer* layer, const std::s
       contentWritten = true;
     } else if (canEmitPreparedContents(layer)) {
       auto preparedResult =
-          writePreparedContents(out, layer, perChildAlpha, LayerPlacement::Background);
+          writeWrappedPreparedContents(out, layer, perChildAlpha, LayerPlacement::Background);
       if (preparedResult == PreparedWriteResult::Failed) {
         addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
                        "' failed its prepared draw contract.",
@@ -10770,6 +11038,13 @@ void SVGWriter::writeLayerBody(SVGBuilder& out, const Layer* layer, const std::s
       preparedContent = preparedResult != PreparedWriteResult::Unavailable;
       contentWritten = preparedContent;
       if (preparedResult == PreparedWriteResult::Unavailable) {
+        if (!allowAuthoredFallback) {
+          addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
+                         "' cannot be expressed by its prepared draws under the selected policy.",
+                     "prepared-draw-unavailable", SVGDiagnosticAction::Rejected, layer);
+          _rejected = true;
+          return;
+        }
         addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
                        "' cannot be expressed by its prepared draws; falling back to authored "
                        "vector emission.",
@@ -10777,6 +11052,13 @@ void SVGWriter::writeLayerBody(SVGBuilder& out, const Layer* layer, const std::s
       }
     }
     if (!contentWritten) {
+      if (!allowAuthoredFallback) {
+        addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
+                       "' has no prepared content under the selected policy.",
+                   "prepared-draw-unavailable", SVGDiagnosticAction::Rejected, layer);
+        _rejected = true;
+        return;
+      }
       writeLayerContents(out, layer, {}, perChildAlpha, LayerPlacement::Background);
     }
   }
@@ -10835,7 +11117,7 @@ void SVGWriter::writeLayerBody(SVGBuilder& out, const Layer* layer, const std::s
     bool foregroundWritten = false;
     if (preparedContent) {
       auto foregroundResult =
-          writePreparedContents(out, layer, perChildAlpha, LayerPlacement::Foreground);
+          writeWrappedPreparedContents(out, layer, perChildAlpha, LayerPlacement::Foreground);
       if (foregroundResult == PreparedWriteResult::Failed) {
         addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
                        "' failed its prepared foreground draw contract.",
@@ -10846,6 +11128,13 @@ void SVGWriter::writeLayerBody(SVGBuilder& out, const Layer* layer, const std::s
       foregroundWritten = foregroundResult != PreparedWriteResult::Unavailable;
     }
     if (!foregroundWritten) {
+      if (!allowAuthoredFallback) {
+        addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
+                       "' has no prepared foreground under the selected policy.",
+                   "prepared-draw-unavailable", SVGDiagnosticAction::Rejected, layer);
+        _rejected = true;
+        return;
+      }
       writeLayerContents(out, layer, {}, perChildAlpha, LayerPlacement::Foreground);
     }
   }
@@ -11099,6 +11388,24 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
     return {};
   }
   const auto* animationPlan = context.session->animationPlan();
+  context.preparedFrame = context.initialFrame;
+  if (animationPlan != nullptr) {
+    bool animatedCopies = false;
+    for (const auto& node : doc.nodes) {
+      if (node == nullptr || node->nodeType() != NodeType::Repeater) {
+        continue;
+      }
+      const auto* repeater = static_cast<const Repeater*>(node.get());
+      animatedCopies =
+          animatedCopies || animationPlan->MaxRepeaterCopies("root", repeater) > repeater->copies;
+    }
+    if (animatedCopies) {
+      auto structure = context.session->PrepareFrame(0, 1, true);
+      if (structure != nullptr) {
+        context.preparedFrame = structure;
+      }
+    }
+  }
   if (options.exportAnimation) {
     if (animationPlan != nullptr && animationPlan->rejected()) {
       if (options.diagnostics != nullptr) {
