@@ -3457,7 +3457,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_CustomData) {
 }
 
 PAGX_TEST(PAGXSVGTest, SVGExport_GradientColorStopAlpha) {
-  // Exercises stop-opacity emission in writeGradientStops.
+  // Exercises stop-opacity emission in the prepared gradient defs.
   auto doc = pagx::PAGXDocument::Make(200, 200);
   auto* layer = doc->makeNode<pagx::Layer>();
   auto* rect = doc->makeNode<pagx::Rectangle>();
@@ -3516,7 +3516,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_GradientFitsToGeometry) {
 /**
  * ImagePattern with a rotated matrix that has skew/rotation triggers the
  * fallback path that emits transform on the inner <image>. This exercises
- * the !ComputePlacedImageRectSVG branch in writeImagePatternDef.
+ * the prepared pattern placement fallback for skewed matrices.
  */
 PAGX_TEST(PAGXSVGTest, SVGExport_ImagePatternRotatedMatrix) {
   auto doc = pagx::PAGXDocument::Make(400, 300);
@@ -3739,8 +3739,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextMultiLine) {
 }
 
 /**
- * Text with explicit textBox container exercises the writeTextWithLayout
- * code path that emits container-aware <tspan> positioning.
+ * Text with an explicit textBox container exercises the prepared text path
+ * that emits container-aware <tspan> positioning.
  */
 PAGX_TEST(PAGXSVGTest, SVGExport_TextInContainer) {
   auto doc = pagx::PAGXDocument::Make(400, 200);
@@ -3879,7 +3879,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_EmbedFontsAsWoff2_Default) {
 
 /**
  * Disabling embedFontsAsWoff2 should suppress the @font-face emission entirely and route the
- * GlyphRun through writeTextAsPath, producing a <path> with the glyph outline geometry.
+ * GlyphRun to prepared glyph outlines, producing a <path> with the glyph geometry.
  */
 PAGX_TEST(PAGXSVGTest, SVGExport_EmbedFontsAsWoff2_Disabled) {
   auto doc = MakeVectorGlyphRunDocSVG();
@@ -3924,7 +3924,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_GlyphStrokeAlignmentBakesBand) {
 /**
  * Bitmap (CBDT) fonts must be skipped by the WOFF2 pre-pass because plain SVG <text> cannot
  * express the per-glyph image transforms a bitmap glyph carries. The Text should fall back to
- * the writeTextAsPath / <image> rendering path and no @font-face declaration should appear.
+ * the prepared glyph-outline / <image> rendering path and no @font-face declaration should
+ * appear.
  *
  * The test avoids relying on a real PNG decoder — Image.data is left empty, which is enough for
  * SVGExporter's pre-pass to inspect Glyph.image vs Glyph.path and choose its branch.
@@ -3962,8 +3963,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_EmbedFontsAsWoff2_BitmapFontFallback) {
 
 /**
  * GlyphRuns carrying per-glyph scales (or skews) cannot be rendered through plain SVG <text>
- * because <text> has no per-character scale/skew attribute. writeTextAsFont returns false and
- * the writer falls back to writeTextAsPath. The @font-face declaration is still emitted (a
+ * because <text> has no per-character scale/skew attribute. The prepared emitter cannot use
+ * <text> and emits glyph outlines. The @font-face declaration is still emitted (a
  * different Text in the same document might still use it), but this run renders as <path>.
  */
 PAGX_TEST(PAGXSVGTest, SVGExport_EmbedFontsAsWoff2_PerGlyphScaleFallback) {
@@ -3981,14 +3982,14 @@ PAGX_TEST(PAGXSVGTest, SVGExport_EmbedFontsAsWoff2_PerGlyphScaleFallback) {
   EXPECT_NE(svg.find("@font-face"), std::string::npos);
   EXPECT_NE(svg.find("<path"), std::string::npos);
   // The fallback's defining contract is "no <text> element". Without this, a regression where
-  // writeTextAsFont starts ignoring `scales` and emits a (visually wrong) <text> would still
+  // the prepared font-text path ignores `scales` and emits a wrong <text> would still
   // pass the @font-face + <path> assertions above because both can appear via other paths.
   EXPECT_EQ(svg.find("<text"), std::string::npos);
   SaveFile(svg, "PAGXSVGTest/svg_export_embed_fonts_woff2_per_glyph_scale_fallback.svg");
 }
 
 /**
- * Gradient fills must fall back to writeTextAsPath because SVG <text> cannot losslessly clip a
+ * Gradient fills must be emitted as glyph outlines because SVG <text> cannot losslessly clip a
  * gradient to glyph silhouettes — only individual <path> glyph elements can carry their own
  * userSpaceOnUse gradient transform. The @font-face is still emitted, but the GlyphRun renders
  * as <path>.
@@ -4128,14 +4129,13 @@ PAGX_TEST(PAGXSVGTest, SVGExport_EmbedFontsAsWoff2_MultipleFontsUnique) {
 }
 
 /**
- * writeTextAsFont must apply TextBox.padding to renderPosition before computing absolute glyph
- * x/y. The padding offset reaches the run via `fs.textBox->padding.left/.top`. A regression that
+ * The prepared font-text path must apply TextBox.padding to the render position before
+ * computing absolute glyph x/y. The padding offset reaches the run via `fs.textBox->padding.left/.top`. A regression that
  * dropped that branch would emit the <text x="..." y="..."> at the un-padded origin, putting
  * the glyphs on top of the box edge instead of inside the padded content area.
  *
  * The TextBox here participates as a *modifier* (empty `elements`) sharing the parent group's
- * scope. processVectorScope's `FindModifierTextBox` picks it up and threads it onto the
- * accumulated geometry so the padding reaches writeTextAsFont via FillStrokeInfo.textBox.
+ * scope. The prepared text scope resolves it and threads its padding onto the glyph origin.
  */
 PAGX_TEST(PAGXSVGTest, SVGExport_EmbedFontsAsWoff2_TextBoxPaddingOffset) {
   auto doc = pagx::PAGXDocument::Make(300, 200);
@@ -4163,8 +4163,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_EmbedFontsAsWoff2_TextBoxPaddingOffset) {
 
   // Modifier-only TextBox: empty `elements`, lives next to the Text in the same container scope.
   auto* textBox = doc->makeNode<pagx::TextBox>();
-  // Non-zero padding on every side. Only `left` and `top` participate in writeTextAsFont's
-  // renderPos translation (the right/bottom edges only constrain layout, not paint position).
+  // Non-zero padding on every side. Only `left` and `top` shift the prepared glyph origin
+  // (the right/bottom edges only constrain layout, not paint position).
   textBox->padding.left = 12;
   textBox->padding.top = 17;
   textBox->padding.right = 5;
@@ -4541,9 +4541,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TrimPathOnEllipse) {
  * (the alpha in effect when the geometry was collected) to each emit, so a Painter sitting
  * OUTSIDE a 50%-alpha Group would multiply 0.5 onto the geometry that bubbled up from inside —
  * making the outer red Fill render at half opacity even though the Painter's own scope has
- * alpha=1. The fix: emitGeometryWithFs receives the Painter's scope alpha as an explicit
- * argument, and applies that. Regression: if entry.alpha sneaks back in, the outer fill would
- * be emitted with `fill-opacity="0.5"` or equivalent.
+ * alpha=1. The fix: the prepared leaf emitter receives the Painter's scope alpha explicitly
+ * and applies that. Regression: if the collected geometry alpha sneaks back in, the outer fill
+ * would be emitted with `fill-opacity="0.5"` or equivalent.
  */
 PAGX_TEST(PAGXSVGTest, SVGExport_PaintersOutsideGroupIgnoreGroupAlpha) {
   auto doc = pagx::PAGXDocument::Make(200, 200);
@@ -9686,6 +9686,44 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextPathEmitsPlacedGlyphs) {
   EXPECT_NE(svg.find("font-family=\"pagx-font-"), std::string::npos) << svg;
 }
 
+// BestEffort has no authored fallback: an animated scope whose prepared chain cannot host TextPath
+// is dropped with a diagnostic instead of re-interpreting the authored elements.
+PAGX_TEST(PAGXSVGTest, SVGExport_BestEffortDropsUnhostedAnimatedTextPath) {
+  auto doc = pagx::PAGXDocument::Make(200, 100);
+  auto* font = MakeSquareGlyphFont(doc.get());
+  auto* text = MakeSquareGlyphText(doc.get(), font, {0, 40});
+  auto* textPath = doc->makeNode<pagx::TextPath>("path");
+  textPath->path = doc->makeNode<pagx::PathData>();
+  *textPath->path = pagx::PathDataFromSVGString("M0 0 L100 0");
+  auto* group = doc->makeNode<pagx::Group>("group");
+  group->elements = {text, textPath, MakeSolidFillSVG(doc.get(), 0, 0, 1)};
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  layer->contents = {group};
+  doc->layers.push_back(layer);
+
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "group");
+  auto* channel = MakeChannel<float>(doc.get(), object, "position.x");
+  channel->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  channel->keyframes.push_back({60, 50.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachTimeline(layer, "anim");
+
+  pagx::SVGExportOptions options = {};
+  options.staticPolicy = pagx::SVGStaticExportPolicy::BestEffort;
+  std::vector<pagx::SVGDiagnostic> diagnostics;
+  options.diagnostics = &diagnostics;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  EXPECT_FALSE(svg.empty());
+  EXPECT_EQ(svg.find("<text"), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("<path"), std::string::npos) << svg;
+  bool dropped = false;
+  for (const auto& diagnostic : diagnostics) {
+    dropped = dropped || (diagnostic.reasonCode == "prepared-draw-dropped" &&
+                          diagnostic.action == pagx::SVGDiagnosticAction::Dropped);
+  }
+  EXPECT_TRUE(dropped);
+}
+
 // ST27: tgfx clamps zero / negative axes to a 5e-3 micro contour for stroke, while a fill on that
 // contour has no visible area.
 PAGX_TEST(PAGXSVGTest, SVGExport_ZeroAxisRectangleKeepsStrokeMicroContour) {
@@ -11647,7 +11685,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_EmbedFontsAsWoff2_DisabledUsesOutlines) {
 /**
  * Bitmap (CBDT) fonts must be skipped by the WOFF2 pre-pass because plain SVG <text> cannot
  * express the per-glyph image transforms a bitmap glyph carries. The Text should fall back to
- * the writeTextAsPath / <image> rendering path and no @font-face declaration should appear.
+ * the prepared glyph-outline / <image> rendering path and no @font-face declaration should
+ * appear.
  *
  * The test avoids relying on a real PNG decoder — Image.data is left empty, which is enough for
  * SVGExporter's pre-pass to inspect Glyph.image vs Glyph.path and choose its branch.
