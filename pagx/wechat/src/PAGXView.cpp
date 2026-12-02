@@ -27,6 +27,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <limits>
+#include <unordered_set>
 #include "base/utils/Log.h"
 #include "image-correction/ImageColorCorrectionParser.h"
 #include "image-correction/ImageCorrectionInjector.h"
@@ -402,11 +403,13 @@ bool PAGXView::loadFileData(const val& filePathVal, const val& fileData) {
     return loaded;
   }
   // Decoding is the only one the correction chain performs, so it is skipped entirely when no node
-  // of this path asks for a corrected image.
-  auto decoded = std::shared_ptr<tgfx::Image>();
-  if (HasActiveColorCorrection(refs)) {
-    decoded = tgfx::Image::MakeFromEncoded(ToTGFXData(data));
+  // of this path asks for a corrected image. Such a path must not go through the injector at all:
+  // the batch carries a null original and would clear runtime images the host already attached,
+  // which contradicts the "leaves an existing runtime image untouched" contract of loadFileData().
+  if (!HasActiveColorCorrection(refs)) {
+    return loaded;
   }
+  auto decoded = tgfx::Image::MakeFromEncoded(ToTGFXData(data));
   InjectSource source = {};
   // Falling back to an empty runtime image keeps a single copy of the original bytes: the node
   // renders from Image::data written above.
@@ -540,6 +543,10 @@ bool PAGXView::attachNativeImage(const val& filePathVal, const val& nativeImage,
     if (projected > fullBudgetHardCap) {
       LOGI("[PAGX] fullBudgetHardCap exceeded, keep the thumbnail path=%s needed=%lluMB",
            filePath.c_str(), static_cast<unsigned long long>(projected / BYTES_PER_MB));
+      // Close the request here as well. Leaving the path in inFlightFullRequests would make
+      // scanAndRequestMissingTextures() skip it until the next parsePAGX, pinning the image to its
+      // thumbnail forever. evictedFullPaths keeps the path so the next sweep can re-emit a request.
+      inFlightFullRequests.erase(filePath);
       return false;
     }
   }
@@ -1331,19 +1338,25 @@ val PAGXView::getImageMetadata() const {
   for (size_t i = 0; i < orderedPaths.size(); ++i) {
     const auto& filePath = orderedPaths[i];
     auto refs = document->getImageNodesByFilePath(filePath);
-    const auto activeVariants = CountActiveColorCorrections(refs);
-    // Worst state among every Image node of this path, including nodes that no ImagePattern
-    // references. The parser ranks them Absent < Inactive < Active < Invalid < UnsupportedVersion,
-    // so the maximum is the one the host needs to know about.
+    // One pass over every Image node of this path, including nodes no ImagePattern references,
+    // yields both the number of distinct parameter sets (the corrected textures the path will
+    // allocate) and the worst state among them. The parser ranks the states
+    // Absent < Inactive < Active < Invalid < UnsupportedVersion, so the maximum is the one the host
+    // needs to know about.
+    std::unordered_set<std::string> activeKeys = {};
     int worstCorrectionState = static_cast<int>(ColorCorrectionState::Absent);
     ColorCorrection parsedCorrection = {};
     for (const auto& ref : refs) {
       if (ref.image == nullptr) {
         continue;
       }
-      const auto state = static_cast<int>(ParseColorCorrection(*ref.image, &parsedCorrection));
-      worstCorrectionState = std::max(worstCorrectionState, state);
+      const auto state = ParseColorCorrection(*ref.image, &parsedCorrection);
+      worstCorrectionState = std::max(worstCorrectionState, static_cast<int>(state));
+      if (state == ColorCorrectionState::Active) {
+        activeKeys.insert(parsedCorrection.canonical());
+      }
     }
+    const auto activeVariants = activeKeys.size();
     const float origWidth = originalDimensions[filePath].first;
     const float origHeight = originalDimensions[filePath].second;
     const auto estimatedExtraBytes = EstimateCorrectedBytes(origWidth, origHeight, activeVariants);

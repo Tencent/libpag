@@ -248,15 +248,14 @@ std::string ColorCorrection::canonical() const {
 ColorCorrectionState ParseColorCorrection(const Image& image, ColorCorrection* correction) {
   auto correctionValue = ColorCorrection();
   auto iterator = image.customData.find(COLOR_CORRECTION_DATA_KEY);
-  if (iterator != image.customData.end()) {
-    auto state = ParseCustomDataValue(iterator->second, &correctionValue);
-    if (correction != nullptr) {
-      *correction = correctionValue;
-    }
-    return state;
-  }
-  auto state = ParseLegacyPath(image.filePath, &correctionValue);
-  if (correction != nullptr) {
+  auto state = iterator != image.customData.end()
+                   ? ParseCustomDataValue(iterator->second, &correctionValue)
+                   : ParseLegacyPath(image.filePath, &correctionValue);
+  // The header documents `correction` as carrying parameters only for Active/Inactive. Leaving it
+  // untouched for Invalid/UnsupportedVersion keeps a caller's previous value instead of silently
+  // zeroing it, and both states are rendered from the original image anyway.
+  if (correction != nullptr &&
+      (state == ColorCorrectionState::Active || state == ColorCorrectionState::Inactive)) {
     *correction = correctionValue;
   }
   return state;

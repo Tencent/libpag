@@ -31,7 +31,7 @@ add_subdirectory(${LIBPAG_ROOT} ${CMAKE_CURRENT_BINARY_DIR}/libpag)
 file(GLOB_RECURSE VIEWER_FILES src/cpp/*.cpp)
 # Image color correction is renderer-side application code shared with the wechat target, which
 # compiles the same sources: keep the two globs in sync.
-file(GLOB PAGX_IMAGE_CORRECTION_FILES ${LIBPAG_ROOT}/pagx/app-support/image-correction/*.cpp)
+file(GLOB PAGX_IMAGE_CORRECTION_FILES CONFIGURE_DEPENDS ${LIBPAG_ROOT}/pagx/app-support/image-correction/*.cpp)
 list(APPEND VIEWER_FILES ${PAGX_IMAGE_CORRECTION_FILES})
 
 if (DEFINED EMSCRIPTEN)

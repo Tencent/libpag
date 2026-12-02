@@ -205,7 +205,10 @@ export type ColorCorrectionState = 0 | 1 | 2 | 3 | 4;
 export const ColorCorrectionState = {
     /** No color correction parameters at all. */
     Absent: 0,
-    /** A legacy parameter suffix that carries no active value; renders like Absent. */
+    /**
+     * Parameters are present but carry no active value: either a legacy suffix with all-zero
+     * values, or a customData block whose seven parameters are all zero. Renders like Absent.
+     */
     Inactive: 1,
     /** Parameters are in use, so the renderer produces corrected textures for these nodes. */
     Active: 2,

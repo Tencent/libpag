@@ -55,14 +55,24 @@ constexpr float COLOR_CORRECTION_MAX_VALUE = 8.0f;
 /**
  * Result of reading the color correction parameters of one Image node. Inactive and Absent render
  * identically; they are kept apart so a writer that emits empty parameters can be spotted.
+ *
+ * The values are part of the JS contract (types.ts ColorCorrectionState) and the ranking used to
+ * pick the worst state of one path, so they are pinned here and checked below.
  */
 enum class ColorCorrectionState {
-  Absent,
-  Inactive,
-  Active,
-  Invalid,
-  UnsupportedVersion,
+  Absent = 0,
+  Inactive = 1,
+  Active = 2,
+  Invalid = 3,
+  UnsupportedVersion = 4,
 };
+
+static_assert(static_cast<int>(ColorCorrectionState::Absent) == 0 &&
+                  static_cast<int>(ColorCorrectionState::Inactive) == 1 &&
+                  static_cast<int>(ColorCorrectionState::Active) == 2 &&
+                  static_cast<int>(ColorCorrectionState::Invalid) == 3 &&
+                  static_cast<int>(ColorCorrectionState::UnsupportedVersion) == 4,
+              "types.ts ColorCorrectionState and the worst-state ranking depend on these values.");
 
 /**
  * The seven parameters applied to one image.
