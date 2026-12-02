@@ -194,6 +194,28 @@ export interface ImageUsage {
 }
 
 /**
+ * Color correction state of the Image nodes behind one filePath, mirroring
+ * pagx::ColorCorrectionState. The integers are what the native side returns.
+ */
+export type ColorCorrectionState = 0 | 1 | 2 | 3 | 4;
+
+/**
+ * Named members of {@link ColorCorrectionState}, so callers do not depend on bare literals.
+ */
+export const ColorCorrectionState = {
+    /** No color correction parameters at all. */
+    Absent: 0,
+    /** A legacy parameter suffix that carries no active value; renders like Absent. */
+    Inactive: 1,
+    /** Parameters are in use, so the renderer produces corrected textures for these nodes. */
+    Active: 2,
+    /** Parameters exist but are malformed; the original image is rendered instead. */
+    Invalid: 3,
+    /** Parameters were written by a newer exporter; the original image is rendered instead. */
+    UnsupportedVersion: 4,
+} as const;
+
+/**
  * Metadata entry returned for each externally referenced image by View.getImageMetadata().
  */
 export interface ImageMetadataEntry {
@@ -215,6 +237,13 @@ export interface ImageMetadataEntry {
      * Excludes the source texture itself and says nothing about the thumbnail tier.
      */
     estimatedExtraBytes: number;
+    /**
+     * Worst {@link ColorCorrectionState} among every Image node sharing this filePath, including
+     * nodes no ImagePattern references. Exposed because release builds strip the native LOG* calls,
+     * so this field is the only signal a host can use to report an export whose parameters are
+     * invalid or were written by an unsupported version.
+     */
+    correctionState: ColorCorrectionState;
     /** Every ImagePattern that references this filePath, one entry per usage. */
     usages: ImageUsage[];
 }

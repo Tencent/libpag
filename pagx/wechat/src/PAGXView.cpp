@@ -1254,7 +1254,6 @@ val PAGXView::getImageMetadata() const {
   std::unordered_map<std::string, int> pathIndex;
   std::unordered_map<std::string, std::pair<float, float>> originalDimensions;
   std::unordered_map<std::string, std::vector<val>> usagesByPath;
-  std::unordered_map<std::string, int> stateByPath;
 
   for (const auto& node : document->nodes) {
     if (!node || node->nodeType() != NodeType::ImagePattern) {
@@ -1271,13 +1270,6 @@ val PAGXView::getImageMetadata() const {
       continue;
     }
 
-    ColorCorrection parsedCorrection = {};
-    const auto correctionState =
-        static_cast<int>(ParseColorCorrection(*pattern->image, &parsedCorrection));
-    // Several patterns share one Image node, so keep the worst state seen for the path
-    // (Absent < Inactive < Active < Invalid < UnsupportedVersion).
-    auto& worstState = stateByPath[filePath];
-    worstState = std::max(worstState, correctionState);
 
     const auto& data = pattern->customData;
     float origWidth = ParseFloatAttr(data, "orig-image-width", 0.0f);
@@ -1340,6 +1332,18 @@ val PAGXView::getImageMetadata() const {
     const auto& filePath = orderedPaths[i];
     auto refs = document->getImageNodesByFilePath(filePath);
     const auto activeVariants = CountActiveColorCorrections(refs);
+    // Worst state among every Image node of this path, including nodes that no ImagePattern
+    // references. The parser ranks them Absent < Inactive < Active < Invalid < UnsupportedVersion,
+    // so the maximum is the one the host needs to know about.
+    int worstCorrectionState = static_cast<int>(ColorCorrectionState::Absent);
+    ColorCorrection parsedCorrection = {};
+    for (const auto& ref : refs) {
+      if (ref.image == nullptr) {
+        continue;
+      }
+      const auto state = static_cast<int>(ParseColorCorrection(*ref.image, &parsedCorrection));
+      worstCorrectionState = std::max(worstCorrectionState, state);
+    }
     const float origWidth = originalDimensions[filePath].first;
     const float origHeight = originalDimensions[filePath].second;
     const auto estimatedExtraBytes = EstimateCorrectedBytes(origWidth, origHeight, activeVariants);
@@ -1353,7 +1357,7 @@ val PAGXView::getImageMetadata() const {
     // Absent / Inactive / Active / Invalid / UnsupportedVersion, taking the worst state of the nodes
     // sharing this path. Release builds strip LOG*, so surfacing it here is the only way the host
     // can report a broken parameter set.
-    entry.set("correctionState", stateByPath[filePath]);
+    entry.set("correctionState", worstCorrectionState);
     val usageArr = val::array();
     const auto& usages = usagesByPath[filePath];
     for (size_t j = 0; j < usages.size(); ++j) {
