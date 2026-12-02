@@ -24,7 +24,9 @@
 #include <unordered_set>
 #include "pagx/PAGXDocument.h"
 #include "pagx/svg/SVGAnimationWriter.h"
+#include "pagx/svg/SVGBlendMode.h"
 #include "pagx/xml/XMLBuilder.h"
+#include "renderer/ToTGFX.h"
 #include "tgfx/layers/filters/BlendFilter.h"
 #include "tgfx/layers/filters/BlurFilter.h"
 #include "tgfx/layers/filters/ColorMatrixFilter.h"
@@ -998,6 +1000,28 @@ static bool AddEffectShadow(SVGNativeEffectPlan* plan, const SVGInstanceLayerSna
   return plan->maxChannelResidual <= context.maxChannelResidual;
 }
 
+// BlendFilter is a constant-color ColorFilter over the current input. feBlend supplies the
+// per-pixel source/destination operation, and the source-alpha mask keeps transparent holes
+// transparent exactly like ColorImageFilter's SrcIn gate.
+static bool AddEffectBlend(SVGNativeEffectPlan* plan, const SVGInstanceLayerSnapshot& layer,
+                           const SVGEffectSnapshot& snapshot, const SVGEffectNativeContext& context,
+                           const std::string& input, const tgfx::Rect& bounds,
+                           const std::shared_ptr<SVGExportBudget>& budget) {
+  const auto* mode = BlendModeToFEBlendString(FromTGFX(snapshot.blendMode));
+  if (mode == nullptr) return false;
+  if (!AddEffectFlood(plan, layer, snapshot, context, bounds, budget)) return false;
+  auto flood = plan->outputId;
+  if (AddEffectPrimitive(plan, "feBlend", bounds, {{"in", flood}, {"in2", input}, {"mode", mode}},
+                         budget) == std::numeric_limits<size_t>::max())
+    return false;
+  auto blended = plan->outputId;
+  if (!AddEffectAlpha(plan, input, bounds, budget)) return false;
+  auto sourceAlpha = plan->outputId;
+  if (!AddEffectComposite(plan, blended, sourceAlpha, "in", bounds, budget)) return false;
+  plan->maxChannelResidual += context.targetCaps.arithmeticResidual * 8;
+  return plan->maxChannelResidual <= context.maxChannelResidual;
+}
+
 static bool EffectFloatNoOp(const SVGInstanceLayerSnapshot& layer,
                             const SVGEffectSnapshot& snapshot,
                             const SVGEffectNativeContext& context, const char* name) {
@@ -1060,11 +1084,20 @@ SVGNativeEffectPlan BuildSVGNativeFilterPlan(const SVGInstanceLayerSnapshot& lay
               std::move(plan),
               "Shadow ordered input, sampling or complete kernel proof is unavailable.");
         break;
-      case NodeType::ColorMatrixFilter:
       case NodeType::BlendFilter:
+        if (BlendModeToFEBlendString(FromTGFX(snapshot.blendMode)) == nullptr)
+          return EffectFallback(
+              std::move(plan),
+              "BlendFilter mode has no equivalent feBlend operation; Plus is kept B.");
+        if (!AddEffectBlend(&plan, layer, snapshot, context, input, plan.outputBounds, budget))
+          return EffectFallback(
+              std::move(plan),
+              "BlendFilter constant color, source alpha or fixed mode is not source-equivalent.");
+        break;
+      case NodeType::ColorMatrixFilter:
         return EffectFallback(
             std::move(plan),
-            "Color operator awaits its actual transparent-black source condition.");
+            "ColorMatrix operator awaits its actual transparent-black source condition.");
       case NodeType::NoiseFilter:
         if (!EffectFloatNoOp(layer, snapshot, context, "density"))
           return EffectFallback(std::move(plan),

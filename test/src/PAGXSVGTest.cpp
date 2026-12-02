@@ -7544,8 +7544,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimDropShadowOffset) {
   EXPECT_EQ(svg.find("attributeName=\"stdDeviation\""), std::string::npos);
 }
 
-// A BlendFilter colour needs a transparent-black source the writer cannot produce, so the channel
-// has no SMIL equivalent and Strict rejects it with the blocking note.
+// A BlendFilter colour is a constant source blended per pixel with the current input; the
+// feBlend graph carries the colour track and the input alpha gate keeps transparent holes.
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimBlendFilterColor) {
   auto doc = MakeRectDocument();
   auto* blend = doc->makeNode<pagx::BlendFilter>("blend");
@@ -7561,7 +7561,29 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimBlendFilterColor) {
       {60, pagx::Color{0.0f, 0.0f, 1.0f, 1.0f}, pagx::KeyframeInterpolationType::Linear, {}, {}});
   AttachTimeline(doc->layers[0], "anim");
 
-  ExpectStrictChannelRejected(doc, "color", "transparent-black input");
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  EXPECT_NE(svg.find("<feBlend"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("attributeName=\"flood-color\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("operator=\"in\""), std::string::npos) << svg;
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimBlendFilterPlusIsRejected) {
+  auto doc = MakeRectDocument();
+  auto* blend = doc->makeNode<pagx::BlendFilter>("blend");
+  blend->color = {1.0f, 0.0f, 0.0f, 1.0f};
+  blend->blendMode = pagx::BlendMode::PlusLighter;
+  doc->layers[0]->filters.push_back(blend);
+
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "blend");
+  auto* channel = MakeChannel<pagx::Color>(doc.get(), object, "color");
+  channel->keyframes.push_back(
+      {0, pagx::Color{1.0f, 0.0f, 0.0f, 1.0f}, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  channel->keyframes.push_back(
+      {60, pagx::Color{0.0f, 0.0f, 1.0f, 1.0f}, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachTimeline(doc->layers[0], "anim");
+
+  ExpectStrictChannelRejected(doc, "color", "class B");
 }
 
 //==============================================================================

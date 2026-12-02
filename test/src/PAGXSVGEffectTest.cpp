@@ -18,6 +18,7 @@
 
 #include <limits>
 #include "pagx/PAGXDocument.h"
+#include "pagx/nodes/BlendFilter.h"
 #include "pagx/nodes/BlurFilter.h"
 #include "pagx/nodes/DropShadowFilter.h"
 #include "pagx/nodes/DropShadowStyle.h"
@@ -28,6 +29,7 @@
 #include "pagx/svg/SVGEffectEmitter.h"
 #include "pagx/xml/XMLBuilder.h"
 #include "tgfx/layers/Layer.h"
+#include "tgfx/layers/filters/BlendFilter.h"
 #include "tgfx/layers/filters/BlurFilter.h"
 #include "tgfx/layers/filters/DropShadowFilter.h"
 #include "tgfx/layers/filters/InnerShadowFilter.h"
@@ -247,6 +249,42 @@ PAG_TEST(PAGXSVGEffectTest, NonzeroSpreadUsesOnlyCertifiedSourceCoverage) {
   context.inputs.spreadEndpoint = nullptr;
   EXPECT_EQ(pagx::BuildSVGNativeStylePlan(frame->layers.front(), 0, context, budget).capability,
             pagx::SVGCapabilityClass::Baked);
+}
+
+PAG_TEST(PAGXSVGEffectTest, BlendFilterKeepsConstantSourceAndMasksByInputAlpha) {
+  auto document = pagx::PAGXDocument::Make(40, 30);
+  auto frame = MakeEffectTestFrame(document.get());
+  AddEffectTestFilter(frame.get(), document->makeNode<pagx::BlendFilter>(),
+                      tgfx::BlendFilter::Make({1, 0, 0, 1}, tgfx::BlendMode::Multiply));
+  auto budget = std::make_shared<pagx::SVGExportBudget>(pagx::SVGBudget{});
+  ASSERT_TRUE(pagx::CaptureSVGEffectSnapshots(frame.get(), budget, nullptr));
+  auto context = EffectTestContext();
+  auto plan = pagx::BuildSVGNativeFilterPlan(frame->layers.front(), context, budget);
+  EXPECT_EQ(plan.capability, pagx::SVGCapabilityClass::Native);
+  ASSERT_EQ(plan.primitives.size(), 4u);
+  EXPECT_EQ(plan.primitives[0].tag, "feFlood");
+  EXPECT_EQ(plan.primitives[1].tag, "feBlend");
+  EXPECT_EQ(plan.primitives[2].tag, "feColorMatrix");
+  EXPECT_EQ(plan.primitives[3].tag, "feComposite");
+  pagx::XMLBuilder defs;
+  ASSERT_TRUE(pagx::EmitSVGNativeEffectPlan(defs, plan, {}, nullptr, budget));
+  auto xml = defs.release();
+  EXPECT_NE(xml.find("mode=\"multiply\""), std::string::npos);
+  EXPECT_NE(xml.find("operator=\"in\""), std::string::npos);
+  EXPECT_LE(plan.maxChannelResidual, 1.0 / 255);
+}
+
+PAG_TEST(PAGXSVGEffectTest, PlusBlendFilterNeverFallsBackToNormal) {
+  auto document = pagx::PAGXDocument::Make(40, 30);
+  auto frame = MakeEffectTestFrame(document.get());
+  AddEffectTestFilter(frame.get(), document->makeNode<pagx::BlendFilter>(),
+                      tgfx::BlendFilter::Make({1, 1, 1, 1}, tgfx::BlendMode::PlusLighter));
+  auto budget = std::make_shared<pagx::SVGExportBudget>(pagx::SVGBudget{});
+  ASSERT_TRUE(pagx::CaptureSVGEffectSnapshots(frame.get(), budget, nullptr));
+  auto plan = pagx::BuildSVGNativeFilterPlan(frame->layers.front(), EffectTestContext(), budget);
+  EXPECT_EQ(plan.capability, pagx::SVGCapabilityClass::Baked);
+  EXPECT_TRUE(plan.primitives.empty());
+  EXPECT_NE(plan.reason.find("feBlend"), std::string::npos);
 }
 
 PAG_TEST(PAGXSVGEffectTest, InvalidCoverageAndMissingTracksNeverEmitNativeSuccess) {

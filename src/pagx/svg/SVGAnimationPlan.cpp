@@ -24,6 +24,7 @@
 #include "pagx/nodes/Animation.h"
 #include "pagx/nodes/AnimationObject.h"
 #include "pagx/nodes/AnimationTimeline.h"
+#include "pagx/nodes/BlendFilter.h"
 #include "pagx/nodes/ColorStop.h"
 #include "pagx/nodes/Fill.h"
 #include "pagx/nodes/Gradient.h"
@@ -38,6 +39,7 @@
 #include "pagx/nodes/TextModifier.h"
 #include "pagx/runtime/AnimationEvaluator.h"
 #include "pagx/runtime/Matrix3DDecompose.h"
+#include "pagx/svg/SVGBlendMode.h"
 #include "pagx/svg/SVGCoverageLedger.h"
 #include "pagx/svg/SVGTrackCompiler.h"
 #include "pagx/utils/LayerTransformUtils.h"
@@ -553,6 +555,20 @@ std::unique_ptr<SVGAnimationPlan> SVGAnimationPlan::Build(
           continue;
         }
         auto descriptor = DescribeSVGChannel(target.first->nodeType(), channel->name);
+        if (target.first->nodeType() == NodeType::BlendFilter && channel->name == "color" &&
+            BlendModeToFEBlendString(static_cast<const BlendFilter*>(target.first)->blendMode) ==
+                nullptr) {
+          plan->_rejected = plan->_rejected || strict;
+          auto message = "channel 'color' on '" + target.first->id +
+                         "' has no feBlend equivalent for its Plus blend mode; that composition "
+                         "is class B.";
+          AddWarning(warnings, driver, message);
+          AddPlanDiagnostic(diagnostics, driver, strict ? "animation-rejected" : "animation-frozen",
+                            channel->name, message,
+                            strict ? SVGDiagnosticAction::Rejected : SVGDiagnosticAction::Frozen,
+                            target.first);
+          continue;
+        }
         std::string reason;
         if (!ValidateSVGChannelOutput(descriptor, descriptor.consumer, descriptor.representation,
                                       channel->valueType(), &reason)) {

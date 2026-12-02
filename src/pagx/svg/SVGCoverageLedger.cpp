@@ -286,8 +286,9 @@ std::vector<SVGChannelEntry> BuildLedger() {
                      "feFlood in AddEffectShadow's full-time zero-blur graph"});
   entries.push_back({NodeType::InnerShadowFilter, "shadowOnly", S,
                      "feComposite gate in AddEffectShadow's full-time zero-blur graph"});
-  entries.push_back({NodeType::BlendFilter, "color", P,
-                     "BlendFilter awaits a source-produced transparent-black input"});
+  entries.push_back({NodeType::BlendFilter, "color", S,
+                     "constant source via feFlood/feBlend, masked by the current input alpha; "
+                     "Plus modes stay B"});
   entries.push_back(
       {NodeType::NoiseFilter, "size", P, "active noise needs a closed composite bake"});
   entries.push_back(
