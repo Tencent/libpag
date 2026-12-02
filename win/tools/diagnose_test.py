@@ -40,6 +40,10 @@ def CaptureTimeout(procdump, processId, directory, log):
 
 
 def Main():
+    # Test output is UTF-8 while CI consoles use a legacy code page; force UTF-8 on both streams.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dump-dir", required=True)
     parser.add_argument("--timeout", type=int, default=900)
