@@ -52,9 +52,11 @@ class ImageColorCorrectionEffect : public tgfx::RuntimeEffect {
 };
 
 /**
- * Bakes the parameters into a new image, so later draws reuse the result instead of running the
- * shader again. The returned image keeps a strong reference to the source, which must therefore
- * stay alive for as long as the corrected image can be drawn.
+ * Wraps the image in a lazily evaluated filter: nothing is rendered until the corrected image is
+ * actually drawn, at which point the shader runs once and the texture it produces is cached, so
+ * later draws reuse that texture instead of running the shader again. The returned image keeps a
+ * strong reference to the source, which must therefore stay alive for as long as the corrected
+ * image can be drawn.
  *
  * A null result means the correction could not be constructed and the caller must fall back to the
  * unmodified image; the image itself is never modified.

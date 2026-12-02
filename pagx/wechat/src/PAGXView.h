@@ -233,6 +233,11 @@ class PAGXView {
    *
    * @return A JavaScript Array of entries:
    *         [ { filePath, origWidth, origHeight,
+   *             variantCount,        number of Image nodes referencing this path
+   *             activeVariantCount,  how many of them request color correction
+   *             estimatedExtraBytes, GPU bytes the corrected textures of this path will add
+   *             correctionState,     worst ColorCorrectionState of its nodes, so a release build
+   *                                  (which strips LOG*) can still report invalid parameters
    *             usages: [ { nodeWidth, nodeHeight, scaleMode, scaleFactor }, ... ] }, ... ]
    */
   emscripten::val getImageMetadata() const;

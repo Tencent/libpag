@@ -40,6 +40,7 @@ uint64_t EstimateTextureBytes(int width, int height) {
 struct RefState {
   ImageNodeRef ref = {};
   ColorCorrection correction = {};
+  ColorCorrectionState state = ColorCorrectionState::Absent;
   bool active = false;
 };
 
@@ -51,8 +52,8 @@ bool BuildRefStates(const std::vector<ImageNodeRef>& refs, std::vector<RefState>
     }
     RefState state = {};
     state.ref = ref;
-    state.active =
-        ParseColorCorrection(*ref.image, &state.correction) == ColorCorrectionState::Active;
+    state.state = ParseColorCorrection(*ref.image, &state.correction);
+    state.active = state.state == ColorCorrectionState::Active;
     states->push_back(state);
   }
   return true;
@@ -92,6 +93,25 @@ InjectResult InjectCorrectedImages(const std::vector<ImageNodeRef>& refs,
   if (!BuildRefStates(refs, &states)) {
     LOGE("InjectCorrectedImages: rejected a batch with a null owner or image node.");
     return result;
+  }
+  // Invalid and UnsupportedVersion both render the original image, but they mean different things:
+  // a broken parameter set versus one written by a newer exporter. Report them in one aggregate
+  // line per injection so a malformed document stays visible without logging every frame.
+  size_t rejectedCorrections = 0;
+  const Image* firstRejectedImage = nullptr;
+  for (const auto& state : states) {
+    if (state.state == ColorCorrectionState::Invalid ||
+        state.state == ColorCorrectionState::UnsupportedVersion) {
+      ++rejectedCorrections;
+      if (firstRejectedImage == nullptr) {
+        firstRejectedImage = state.ref.image;
+      }
+    }
+  }
+  if (rejectedCorrections > 0) {
+    LOGE("InjectCorrectedImages: %zu image node(s) have invalid or unsupported color correction "
+         "parameters and render the original. firstPath=%s",
+         rejectedCorrections, firstRejectedImage->filePath.c_str());
   }
 
   bool reportedMissingSource = false;

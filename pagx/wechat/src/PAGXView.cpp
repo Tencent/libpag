@@ -1188,10 +1188,39 @@ static float ParseFloatAttr(const std::unordered_map<std::string, std::string>& 
   }
   char* end = nullptr;
   float value = std::strtof(it->second.c_str(), &end);
-  if (end == it->second.c_str()) {
+  // Reject anything that is not a complete finite number. A value like "1e40" parses as +Inf and
+  // would trap the wasm float-to-integer conversion the budget estimate performs later, and "12abc"
+  // silently keeps only the prefix.
+  if (end == it->second.c_str() || !std::isfinite(value)) {
+    return fallback;
+  }
+  while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') {
+    ++end;
+  }
+  if (*end != '\0') {
     return fallback;
   }
   return value;
+}
+
+// Real exports never come close to this bound. Clamping it keeps the float-to-integer conversions
+// below well defined: a non-finite or absurd attribute value would otherwise trap the wasm
+// trunc instruction instead of merely producing a wrong estimate.
+static constexpr float MAX_IMAGE_DIMENSION = 65536.0f;
+
+static uint64_t EstimateCorrectedBytes(float width, float height, size_t variants) {
+  if (!std::isfinite(width) || !std::isfinite(height) || width <= 0.0f || height <= 0.0f ||
+      variants == 0) {
+    return 0;
+  }
+  width = std::min(width, MAX_IMAGE_DIMENSION);
+  height = std::min(height, MAX_IMAGE_DIMENSION);
+  // Corrected textures are sized like the full-quality source, so the estimate is one texture per
+  // distinct parameter set at RGBA8 plus the mipmap multiplier. The source texture itself is
+  // accounted by the cache entry, not here.
+  auto pixels = static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
+  return pixels * RGBA_BYTES_PER_PIXEL * MIPMAP_FACTOR_NUM / MIPMAP_FACTOR_DEN *
+         static_cast<uint64_t>(variants);
 }
 
 // Parses an int-valued customData attribute, returning `fallback` when the key is absent or
@@ -1225,6 +1254,7 @@ val PAGXView::getImageMetadata() const {
   std::unordered_map<std::string, int> pathIndex;
   std::unordered_map<std::string, std::pair<float, float>> originalDimensions;
   std::unordered_map<std::string, std::vector<val>> usagesByPath;
+  std::unordered_map<std::string, int> stateByPath;
 
   for (const auto& node : document->nodes) {
     if (!node || node->nodeType() != NodeType::ImagePattern) {
@@ -1240,6 +1270,14 @@ val PAGXView::getImageMetadata() const {
     if (filePath.compare(0, 5, "data:") == 0) {
       continue;
     }
+
+    ColorCorrection parsedCorrection = {};
+    const auto correctionState =
+        static_cast<int>(ParseColorCorrection(*pattern->image, &parsedCorrection));
+    // Several patterns share one Image node, so keep the worst state seen for the path
+    // (Absent < Inactive < Active < Invalid < UnsupportedVersion).
+    auto& worstState = stateByPath[filePath];
+    worstState = std::max(worstState, correctionState);
 
     const auto& data = pattern->customData;
     float origWidth = ParseFloatAttr(data, "orig-image-width", 0.0f);
@@ -1304,15 +1342,7 @@ val PAGXView::getImageMetadata() const {
     const auto activeVariants = CountActiveColorCorrections(refs);
     const float origWidth = originalDimensions[filePath].first;
     const float origHeight = originalDimensions[filePath].second;
-    // Corrected textures are sized like the full-quality source and carry a full mip chain, so the
-    // estimate is one texture per distinct parameter set at 4/3 of the base RGBA8 size. The source
-    // texture itself is accounted by the cache entry, not here.
-    uint64_t estimatedExtraBytes = 0;
-    if (activeVariants > 0 && origWidth > 0.0f && origHeight > 0.0f) {
-      auto pixels = static_cast<uint64_t>(origWidth) * static_cast<uint64_t>(origHeight);
-      estimatedExtraBytes = pixels * RGBA_BYTES_PER_PIXEL * MIPMAP_FACTOR_NUM / MIPMAP_FACTOR_DEN *
-                            static_cast<uint64_t>(activeVariants);
-    }
+    const auto estimatedExtraBytes = EstimateCorrectedBytes(origWidth, origHeight, activeVariants);
     val entry = val::object();
     entry.set("filePath", filePath);
     entry.set("origWidth", origWidth);
@@ -1320,6 +1350,10 @@ val PAGXView::getImageMetadata() const {
     entry.set("variantCount", static_cast<unsigned>(refs.size()));
     entry.set("activeVariantCount", static_cast<unsigned>(activeVariants));
     entry.set("estimatedExtraBytes", static_cast<double>(estimatedExtraBytes));
+    // Absent / Inactive / Active / Invalid / UnsupportedVersion, taking the worst state of the nodes
+    // sharing this path. Release builds strip LOG*, so surfacing it here is the only way the host
+    // can report a broken parameter set.
+    entry.set("correctionState", stateByPath[filePath]);
     val usageArr = val::array();
     const auto& usages = usagesByPath[filePath];
     for (size_t j = 0; j < usages.size(); ++j) {
