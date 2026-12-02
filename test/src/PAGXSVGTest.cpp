@@ -28,7 +28,6 @@
 #include "pagx/PAGXOptimizer.h"
 #include "pagx/SVGExporter.h"
 #include "pagx/SVGImporter.h"
-#include "pagx/TextLayout.h"
 #include "pagx/nodes/BlendFilter.h"
 #include "pagx/nodes/BlurFilter.h"
 #include "pagx/nodes/ColorMatrixFilter.h"
@@ -125,6 +124,41 @@ PAGX_TEST(PAGXSVGTest, SVGExport_Rectangle) {
 /**
  * Test SVG export of ellipse and circle elements.
  */
+PAGX_TEST(PAGXSVGTest, SVGExport_LegacyTypesettingUsesShrunkFontSize) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto layer = doc->makeNode<pagx::Layer>();
+  layer->width = 200;
+  layer->height = 200;
+  doc->layers.push_back(layer);
+  auto* textBox = doc->makeNode<pagx::TextBox>();
+  textBox->width = 60;
+  textBox->height = 40;
+  textBox->typesetting = pagx::Typesetting::Legacy;
+  auto* text = doc->makeNode<pagx::Text>();
+  text->text = "WWWWWWWWWWWWWWWW";
+  text->fontSize = 20;
+  auto* fill = doc->makeNode<pagx::Fill>();
+  auto* solid = doc->makeNode<pagx::SolidColor>();
+  solid->color = {0.0f, 0.0f, 0.0f, 1.0f, pagx::ColorSpace::SRGB};
+  fill->color = solid;
+  textBox->elements.push_back(text);
+  textBox->elements.push_back(fill);
+  layer->contents.push_back(textBox);
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty());
+  EXPECT_EQ(svg.find("font-size=\"20\""), std::string::npos);
+  // Every emitted font size is the shrunk one: at least 5 and below the authored 20.
+  auto pos = svg.find("font-size=\"");
+  ASSERT_NE(pos, std::string::npos);
+  auto valueStart = pos + std::string("font-size=\"").size();
+  auto valueEnd = svg.find('\"', valueStart);
+  ASSERT_NE(valueEnd, std::string::npos);
+  auto fontSize = std::stof(svg.substr(valueStart, valueEnd - valueStart));
+  EXPECT_LT(fontSize, 20.0f);
+  EXPECT_GE(fontSize, 5.0f);
+}
+
 PAGX_TEST(PAGXSVGTest, SVGExport_Ellipse) {
   auto doc = pagx::PAGXDocument::Make(300, 200);
 

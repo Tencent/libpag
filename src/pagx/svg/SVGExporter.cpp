@@ -2388,7 +2388,8 @@ bool SVGWriter::writeTextAsFont(SVGBuilder& out, const Text* text, const FillStr
 
 // ── writeText ───────────────────────────────────────────────────────────────
 
-static void WriteSharedTextAttrs(SVGBuilder& out, const Text* text, TextAnchor anchor) {
+static void WriteSharedTextAttrs(SVGBuilder& out, const Text* text, TextAnchor anchor,
+                                 float layoutFontSize = 0.0f) {
   // Browser-first bold/italic mapping. A real Bold / Italic face (the PAGX
   // Text carries fontStyle="Bold" / "Italic" / "Bold Italic") is encoded by
   // appending the style to the family name (e.g. "Arial Bold"), and the
@@ -2424,7 +2425,9 @@ static void WriteSharedTextAttrs(SVGBuilder& out, const Text* text, TextAnchor a
   // the authored pre-scale value. Emitting the raw size here causes constrained text
   // to overflow its container in viewers. Recover the same scale to apply it to
   // letterSpacing, which the renderer also multiplies by textScale during shaping.
-  float effectiveFontSize = text->renderFontSize();
+  // The shaped run carries the final size: legacy typesetting shrinks the font to fit the box
+  // without touching the document's textScale.
+  float effectiveFontSize = layoutFontSize > 0.0f ? layoutFontSize : text->renderFontSize();
   float textScale = (text->fontSize > 0.0f) ? effectiveFontSize / text->fontSize : 1.0f;
   out.addAttribute("font-size", FloatToString(effectiveFontSize));
   if (text->letterSpacing != 0.0f) {
@@ -2597,6 +2600,11 @@ void SVGWriter::writeTextWithLayout(SVGBuilder& out, const Text* text, const Fil
                                     float alpha) {
   auto* mutableText = const_cast<Text*>(text);
   auto* lines = layoutResult.getTextLines(mutableText);
+  float layoutFontSize = 0.0f;
+  auto* layoutRuns = layoutResult.getGlyphRuns(mutableText);
+  if (layoutRuns != nullptr && !layoutRuns->empty()) {
+    layoutFontSize = layoutRuns->front().font.getSize();
+  }
 
   bool isVertical = fs.textBox && fs.textBox->writingMode == WritingMode::Vertical;
   // Paragraph base direction (UBA P2/P3). Vertical writing flows top-to-bottom
@@ -2696,7 +2704,7 @@ void SVGWriter::writeTextWithLayout(SVGBuilder& out, const Text* text, const Fil
       // into columnY above, and emitting text-anchor on a vertical <text>
       // either has no effect (Chrome) or shifts glyphs the wrong way
       // (older WebKit), depending on the renderer.
-      WriteSharedTextAttrs(out, text, TextAnchor::Start);
+      WriteSharedTextAttrs(out, text, TextAnchor::Start, layoutFontSize);
       ApplyTextBoxBodyAttrs(out, fs.textBox);
       applyPainters(out, fs, {}, alpha);
       out.addRequiredAttribute("x", columnCenterX);
@@ -2721,7 +2729,7 @@ void SVGWriter::writeTextWithLayout(SVGBuilder& out, const Text* text, const Fil
     if (!transform.empty()) {
       out.addAttribute("transform", transform);
     }
-    WriteSharedTextAttrs(out, text, anchoring.anchor);
+    WriteSharedTextAttrs(out, text, anchoring.anchor, layoutFontSize);
     ApplyTextBoxBodyAttrs(out, fs.textBox);
     applyPainters(out, fs, {}, alpha);
     out.addRequiredAttribute("x", anchoring.anchorX);
@@ -2756,7 +2764,7 @@ void SVGWriter::writeTextWithLayout(SVGBuilder& out, const Text* text, const Fil
     if (!transform.empty()) {
       out.addAttribute("transform", transform);
     }
-    WriteSharedTextAttrs(out, text, lineAnchoring.anchor);
+    WriteSharedTextAttrs(out, text, lineAnchoring.anchor, layoutFontSize);
     ApplyTextBoxBodyAttrs(out, fs.textBox);
     applyPainters(out, fs, {}, alpha);
     out.addRequiredAttribute("x", lineAnchoring.anchorX);
@@ -2942,7 +2950,12 @@ void SVGWriter::writeTextBoxGroup(SVGBuilder& out, const TextBox* textBox,
         continue;
       }
       out.openElement("tspan");
-      WriteSharedTextAttrs(out, run.text, TextAnchor::Start);
+      float runFontSize = 0.0f;
+      auto* runLayoutRuns = layoutResult.getGlyphRuns(const_cast<Text*>(run.text));
+      if (runLayoutRuns != nullptr && !runLayoutRuns->empty()) {
+        runFontSize = runLayoutRuns->front().font.getSize();
+      }
+      WriteSharedTextAttrs(out, run.text, TextAnchor::Start, runFontSize);
       FillStrokeInfo runFs = {};
       runFs.fill = effectiveFill;
       runFs.stroke = effectiveStroke;
