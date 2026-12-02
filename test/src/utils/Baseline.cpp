@@ -336,6 +336,30 @@ Baseline::Baseline(const std::string& baselinePath, const std::string& cachePath
   }
 }
 
+static nlohmann::json FilterRegisteredMD5(const nlohmann::json& md5,
+                                          const nlohmann::json& versions) {
+  auto filtered = nlohmann::json::object();
+  if (!md5.is_object() || !versions.is_object()) {
+    return filtered;
+  }
+  for (auto entry = md5.begin(); entry != md5.end(); ++entry) {
+    auto version = versions.find(entry.key());
+    if (version == versions.end()) {
+      continue;
+    }
+    if (entry.value().is_object()) {
+      auto child = FilterRegisteredMD5(entry.value(), version.value());
+      if (!child.empty()) {
+        filtered[entry.key()] = std::move(child);
+      }
+    } else if (entry.value().is_string() && version.value().is_string() &&
+               !version.value().get<std::string>().empty()) {
+      filtered[entry.key()] = entry.value();
+    }
+  }
+  return filtered;
+}
+
 bool Baseline::writeCacheData() {
   cacheError.clear();
   std::error_code error;
@@ -362,6 +386,19 @@ bool Baseline::writeCacheData() {
     cacheError = "cannot stage " + cacheVersionPath + ": " + error.message();
     return false;
   }
+  // Use the exact staged ledger so unregistered digests cannot form one-sided cache entries.
+  auto stagedVersions = ReadBaselineJSON(versionTempPath);
+  if (stagedVersions.empty()) {
+    cacheError = "missing or invalid staged version ledger";
+    std::filesystem::remove(versionTempPath, error);
+    return false;
+  }
+  auto registeredMD5 = FilterRegisteredMD5(outputMD5, stagedVersions);
+  if (registeredMD5.empty()) {
+    cacheError = "no registered MD5 values to publish";
+    std::filesystem::remove(versionTempPath, error);
+    return false;
+  }
   std::filesystem::rename(versionTempPath, cacheVersionPath, error);
   if (error) {
     auto message = error.message();
@@ -371,7 +408,7 @@ bool Baseline::writeCacheData() {
   }
   auto md5TempPath = cacheMD5Path + ".tmp";
   std::ofstream md5File(md5TempPath);
-  md5File << std::setw(4) << outputMD5 << std::endl;
+  md5File << std::setw(4) << registeredMD5 << std::endl;
   md5File.close();
   if (md5File.fail()) {
     cacheError = "cannot stage " + cacheMD5Path;
