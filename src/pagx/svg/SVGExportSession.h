@@ -25,6 +25,7 @@
 #include <vector>
 #include "pagx/svg/SVGAnimationPlan.h"
 #include "pagx/svg/SVGExportBudget.h"
+#include "pagx/utils/ImageFormatUtils.h"
 #include "renderer/LayerBuilder.h"
 #include "tgfx/layers/VectorDraw.h"
 
@@ -125,8 +126,6 @@ struct SVGFrameSnapshot {
 };
 
 /** Owns export-only actors and evaluates random-access frames without touching authored fields. */
-class ImageResourceCache;
-
 class SVGExportSession {
  public:
   /** Builds the actual instance graph using an already laid-out template and a shared export quota.
@@ -169,6 +168,17 @@ class SVGExportSession {
   const std::shared_ptr<SVGExportBudget>& sharedBudget() const {
     return budget;
   }
+
+  /** Returns the one per-source cache that owns href bytes, dimensions and paint pixels. */
+  const std::shared_ptr<ImageResourceCache>& imageResourceCache() const {
+    return imageResources;
+  }
+
+  /** Resolves one actual image consumer and fails the export when its runtime source is unusable. */
+  std::shared_ptr<const ResourceResult> resolveImage(const Image* image, ImageConsumer consumer,
+                                                     const ImageResourceLimits& limits,
+                                                     tgfx::Context* context,
+                                                     const std::string& instancePath);
 
  private:
   struct ScopeDefinition {
@@ -214,7 +224,6 @@ class SVGExportSession {
   // Owns one resolve per image source so missing, invalid and failed resources cannot collapse into
   // a valid empty paint.
   std::shared_ptr<ImageResourceCache> imageResources = nullptr;
-  bool useResourceCache = true;
   std::vector<ScopeDefinition> scopes = {};
   std::vector<LayerDefinition> layerDefinitions = {};
   std::vector<SVGAnimationDriver> drivers = {};

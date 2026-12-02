@@ -395,6 +395,9 @@ struct LayerBuildResult {
   std::vector<RuntimeResourceFailure> resourceFailures = {};
   std::string allocationFailure = {};
   std::unordered_map<const void*, std::shared_ptr<const ResourceResult>> resourceResults = {};
+  // Maps each actual sampled image back to its authored Image node so output consumers reuse the
+  // same resolved resource instead of selecting a source by a different priority.
+  std::unordered_map<const void*, const Image*> imageSources = {};
   // Every actual style/filter copy retains its source even when binding lookup selects another copy.
   std::unordered_map<const void*, const Node*> effectSources = {};
   // Noise kind records the constructor branch, not an authored mode read back after conversion.

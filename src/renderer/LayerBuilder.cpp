@@ -1070,6 +1070,7 @@ class LayerBuilderContext {
     result.textFailures = std::move(_result.textFailures);
     result.resourceFailures = std::move(_result.resourceFailures);
     result.resourceResults = std::move(_result.resourceResults);
+    result.imageSources = std::move(_result.imageSources);
     result.effectSources = std::move(_result.effectSources);
     result.noiseKinds = std::move(_result.noiseKinds);
     _result = {};
@@ -2598,9 +2599,10 @@ class LayerBuilderContext {
 
   std::shared_ptr<tgfx::Image> getOrCreateImage(const Image* imageNode) {
     auto resourceCache = ScopedImageResourceCache::Current();
-    if (_exportSession && resourceCache != nullptr) {
+    if (_exportSession && resourceCache != nullptr && imageNode->getRuntimeImage() == nullptr) {
       ImageResourceLimits limits = {};
-      auto* owner = _document != nullptr ? _document : ScopedImageResourceCache::CurrentDocument();
+      auto* scopedOwner = ScopedImageResourceCache::CurrentDocument();
+      auto* owner = scopedOwner != nullptr ? scopedOwner : _document;
       auto resource = resourceCache->resolve(imageNode, ImageConsumer::ImagePattern, limits,
                                              ScopedImageResourceCache::CurrentContext(), owner);
       if (resource->state != ResourceState::Ready) {
@@ -2619,6 +2621,7 @@ class LayerBuilderContext {
         return nullptr;
       }
       _result.resourceResults[image.get()] = resource;
+      _result.imageSources[image.get()] = imageNode;
       return image;
     }
     auto it = _imageCache.find(imageNode);
@@ -2661,6 +2664,9 @@ class LayerBuilderContext {
     // Only memoize successful results. A null entry would cache the absence of a host-provided
     // image forever, so a later loadFileData() update would never take effect after invalidation.
     if (image) {
+      if (_exportSession) {
+        _result.imageSources[image.get()] = imageNode;
+      }
       _imageCache[imageNode] = image;
     }
     return image;

@@ -168,9 +168,10 @@ static std::string QuoteFontFamily(const std::string& family) {
 SVGPreparedEmitter::SVGPreparedEmitter(XMLBuilder* defs, const SVGExportOptions& options,
                                        std::shared_ptr<SVGExportBudget> budget,
                                        const SVGFrameSnapshot* frame, GPUContext* gpu,
+                                       SVGExportSession* session,
                                        std::vector<std::string>* warnings)
     : defs(defs), options(options), budget(std::move(budget)), frame(frame), gpu(gpu),
-      warnings(warnings) {
+      session(session), warnings(warnings) {
   if (this->budget == nullptr) {
     this->budget = std::make_shared<SVGExportBudget>(options.budget);
   }
@@ -934,6 +935,22 @@ bool SVGPreparedEmitter::reserveImage(int width, int height, ImageResourceLimits
                          static_cast<size_t>(width) * static_cast<size_t>(height));
 }
 
+const Image* SVGPreparedEmitter::sourceImage(const std::shared_ptr<tgfx::Image>& image) const {
+  if (frame == nullptr || image == nullptr) {
+    return nullptr;
+  }
+  for (const auto& instance : frame->instances) {
+    if (instance->instancePath != instancePath) {
+      continue;
+    }
+    auto found = instance->actors.imageSources.find(image.get());
+    if (found != instance->actors.imageSources.end()) {
+      return found->second;
+    }
+  }
+  return nullptr;
+}
+
 SVGPreparedEmitter::ImageEntry* SVGPreparedEmitter::imageResource(
     const std::shared_ptr<tgfx::Image>& image) {
   if (image == nullptr) {
@@ -949,8 +966,19 @@ SVGPreparedEmitter::ImageEntry* SVGPreparedEmitter::imageResource(
     return nullptr;
   }
   auto* context = gpu ? gpu->lockContext() : nullptr;
-  auto resource = SnapshotImageResource(image, limits, context);
-  if (context) {
+  const auto* source = sourceImage(image);
+  std::shared_ptr<const ResourceResult> resolved = nullptr;
+  if (session != nullptr && source != nullptr) {
+    resolved =
+        session->resolveImage(source, ImageConsumer::ImagePattern, limits, context, instancePath);
+  }
+  ResourceResult resource = {};
+  if (resolved != nullptr) {
+    resource = *resolved;
+  } else {
+    resource = SnapshotImageResource(image, limits, context);
+  }
+  if (context != nullptr) {
     gpu->unlock();
   }
   if (resource.state != ResourceState::Ready || resource.encodedData == nullptr) {

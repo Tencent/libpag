@@ -458,11 +458,12 @@ static std::string QuoteFontFamilyIfNeeded(const std::string& family) {
   return "'" + EscapeCssFontFamily(family) + "'";
 }
 
-static std::string GetImageHref(const Image* image, SVGExportBudget* budget = nullptr,
+static std::string GetImageHref(const Image* image, SVGExportSession* session,
+                                const std::string& instancePath, SVGExportBudget* budget = nullptr,
                                 bool* mimeRecognized = nullptr,
                                 ImageConsumer consumer = ImageConsumer::ImagePattern,
                                 tgfx::Context* context = nullptr, int* outWidth = nullptr,
-                                int* outHeight = nullptr) {
+                                int* outHeight = nullptr, std::string* failureReason = nullptr) {
   if (image == nullptr) {
     return {};
   }
@@ -476,28 +477,37 @@ static std::string GetImageHref(const Image* image, SVGExportBudget* budget = nu
   }
   // Every consumer selects, decodes and measures the image once here, so the emitted href and the
   // dimensions that drive the placement always describe the same bytes.
-  auto result = ResolveImageResource(image, consumer, limits, context);
-  if (mimeRecognized != nullptr) {
-    *mimeRecognized = IsSupportedImageMime(result.mimeType.c_str());
+  std::shared_ptr<const ResourceResult> result = nullptr;
+  if (session != nullptr) {
+    result = session->resolveImage(image, consumer, limits, context, instancePath);
+  } else {
+    result =
+        std::make_shared<ResourceResult>(ResolveImageResource(image, consumer, limits, context));
   }
-  if (result.state != ResourceState::Ready || result.encodedData == nullptr ||
-      result.encodedData->size() == 0) {
+  if (failureReason != nullptr) {
+    *failureReason = result->reason;
+  }
+  if (mimeRecognized != nullptr) {
+    *mimeRecognized = IsSupportedImageMime(result->mimeType.c_str());
+  }
+  if (result->state != ResourceState::Ready || result->encodedData == nullptr ||
+      result->encodedData->size() == 0) {
     return {};
   }
   if (budget != nullptr &&
-      !budget->consume(SVGBudgetKind::EncodedBytes, result.encodedData->size())) {
+      !budget->consume(SVGBudgetKind::EncodedBytes, result->encodedData->size())) {
     return {};
   }
   if (outWidth != nullptr) {
-    *outWidth = result.width;
+    *outWidth = result->width;
   }
   if (outHeight != nullptr) {
-    *outHeight = result.height;
+    *outHeight = result->height;
   }
   std::string href = "data:";
-  href += result.mimeType.empty() ? "application/octet-stream" : result.mimeType;
+  href += result->mimeType.empty() ? "application/octet-stream" : result->mimeType;
   href += ";base64,";
-  href += Base64Encode(result.encodedData->bytes(), result.encodedData->size());
+  href += Base64Encode(result->encodedData->bytes(), result->encodedData->size());
   return href;
 }
 
@@ -1038,27 +1048,23 @@ class SVGWriter {
       return false;
     }
     bool mimeRecognized = true;
+    std::string failureReason;
     std::string resolved;
-    if (image->getRuntimeImage() != nullptr) {
-      auto context = _gpu.lockContext();
-      if (context == nullptr) {
-        if (reason != nullptr) {
-          *reason = "runtime image requires a locked GPU context";
-        }
-        return false;
-      }
-      resolved = GetImageHref(image, _context->budget.get(), &mimeRecognized,
-                              ImageConsumer::ImagePattern, context);
+    const bool runtimeImage = image->getRuntimeImage() != nullptr;
+    auto* context = runtimeImage ? _gpu.lockContext() : nullptr;
+    resolved = GetImageHref(image, _context->session.get(), currentScopePath(),
+                            _context->budget.get(), &mimeRecognized, ImageConsumer::ImagePattern,
+                            context, nullptr, nullptr, &failureReason);
+    if (runtimeImage) {
       _gpu.unlock();
-    } else {
-      resolved = GetImageHref(image, _context->budget.get(), &mimeRecognized,
-                              ImageConsumer::ImagePattern, nullptr);
     }
     if (resolved.empty()) {
       if (reason != nullptr) {
-        *reason = _context->budget != nullptr && _context->budget->failed()
-                      ? _context->budget->failureReason()
-                      : "image bytes are unavailable";
+        *reason = !failureReason.empty()
+                      ? failureReason
+                      : (_context->budget != nullptr && _context->budget->failed()
+                             ? _context->budget->failureReason()
+                             : "image bytes are unavailable");
       }
       return false;
     }
@@ -1930,22 +1936,22 @@ std::string SVGWriter::writeImagePatternDef(const ImagePattern* pattern, const R
   bool mimeRecognized = true;
   int resolvedWidth = 0;
   int resolvedHeight = 0;
+  std::string failureReason = {};
   std::string href = {};
-  if (pattern->image->getRuntimeImage() != nullptr) {
-    auto context = _gpu.lockContext();
-    if (context != nullptr) {
-      href = GetImageHref(pattern->image, _context->budget.get(), &mimeRecognized,
-                          ImageConsumer::ImagePattern, context, &resolvedWidth, &resolvedHeight);
-      _gpu.unlock();
-    }
-  } else {
-    href = GetImageHref(pattern->image, _context->budget.get(), &mimeRecognized,
-                        ImageConsumer::ImagePattern, nullptr, &resolvedWidth, &resolvedHeight);
+  const bool runtimeImage = pattern->image->getRuntimeImage() != nullptr;
+  auto* context = runtimeImage ? _gpu.lockContext() : nullptr;
+  href = GetImageHref(pattern->image, _context->session.get(), currentScopePath(),
+                      _context->budget.get(), &mimeRecognized, ImageConsumer::ImagePattern, context,
+                      &resolvedWidth, &resolvedHeight, &failureReason);
+  if (runtimeImage) {
+    _gpu.unlock();
   }
   if (href.empty()) {
-    if (imageAnimated) {
-      addWarning("ImagePattern image animation cannot resolve the base image bytes.",
-                 "image-resource-missing", SVGDiagnosticAction::Rejected, pattern);
+    if (imageAnimated || runtimeImage) {
+      addWarning(
+          "ImagePattern cannot resolve its base image bytes: " +
+              (failureReason.empty() ? std::string("image bytes are unavailable") : failureReason),
+          "image-resource-missing", SVGDiagnosticAction::Rejected, pattern);
       _rejected = true;
       return {};
     }
@@ -2019,10 +2025,10 @@ std::string SVGWriter::writeImagePatternDef(const ImagePattern* pattern, const R
     ResourceResult tiled = {};
     auto context = _gpu.lockContext();
     if (context != nullptr) {
-      auto resource =
-          ResolveImageResource(pattern->image, ImageConsumer::ImagePattern, limits, context);
-      tiled = RenderTiledPattern(context, pattern, resource, outputBounds, outputBounds, pixelScale,
-                                 limits);
+      auto resource = _context->session->resolveImage(pattern->image, ImageConsumer::ImagePattern,
+                                                      limits, context, currentScopePath());
+      tiled = RenderTiledPattern(context, pattern, *resource, outputBounds, outputBounds,
+                                 pixelScale, limits);
       _gpu.unlock();
     }
     if (tiled.state == ResourceState::Ready && tiled.encodedData != nullptr &&
@@ -4911,8 +4917,9 @@ bool SVGWriter::WriteGlyphGeometry(SVGBuilder& out, const Text* text, float orig
       continue;
     }
     bool mimeRecognized = true;
-    std::string href = GetImageHref(item.image, _context->budget.get(), &mimeRecognized,
-                                    ImageConsumer::BitmapGlyph);
+    std::string href =
+        GetImageHref(item.image, _context->session.get(), currentScopePath(),
+                     _context->budget.get(), &mimeRecognized, ImageConsumer::BitmapGlyph);
     if (href.empty()) {
       continue;
     }
@@ -5007,15 +5014,16 @@ static void EmitGlyphItemPaths(SVGBuilder& out, const std::vector<GlyphDrawItem>
 }
 
 static void EmitGlyphItemImages(SVGBuilder& out, const std::vector<GlyphDrawItem>& items,
-                                size_t start, size_t end, float alpha, SVGExportBudget* budget) {
+                                size_t start, size_t end, float alpha, SVGExportBudget* budget,
+                                SVGExportSession* session, const std::string& instancePath) {
   for (size_t i = start; i < end; i++) {
     const auto& item = items[i];
     if (item.image == nullptr) {
       continue;
     }
     bool mimeRecognized = true;
-    std::string href =
-        GetImageHref(item.image, budget, &mimeRecognized, ImageConsumer::BitmapGlyph);
+    std::string href = GetImageHref(item.image, session, instancePath, budget, &mimeRecognized,
+                                    ImageConsumer::BitmapGlyph);
     if (href.empty()) {
       continue;
     }
@@ -5100,7 +5108,8 @@ void SVGWriter::writeStyledGlyphRun(SVGBuilder& out, const std::vector<GlyphDraw
     out.addAttribute("fill", "none");
     out.addAttribute("stroke", "none");
     out.closeElementStart();
-    EmitGlyphItemImages(out, items, start, end, runAlpha, _context->budget.get());
+    EmitGlyphItemImages(out, items, start, end, runAlpha, _context->budget.get(),
+                        _context->session.get(), currentScopePath());
     out.closeElement();
   }
 
@@ -7471,8 +7480,9 @@ SVGPreparedEmitter& SVGWriter::ensurePreparedEmitter() {
         }
       }
     }
-    _preparedEmitter = std::make_unique<SVGPreparedEmitter>(
-        _defs, _exportOptions, _context->budget, _context->initialFrame.get(), &_gpu, _warnings);
+    _preparedEmitter = std::make_unique<SVGPreparedEmitter>(_defs, _exportOptions, _context->budget,
+                                                            _context->initialFrame.get(), &_gpu,
+                                                            _context->session.get(), _warnings);
     _preparedEmitter->setAuthoredSources(&_authoredSources);
     _preparedEmitter->setShapeAnimations(&_animWriter);
     _preparedEmitter->setModifierResolver(&_resolver);
@@ -11452,6 +11462,8 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
   // is consumed by writeText / writeTextAsFont below to decide whether to emit <text> with
   // PUA Unicode characters (WOFF2 path) or the SVG <path> outline path.
   if (options.embedFontsAsWoff2 && !convertTextToPath && !nativeText) {
+    // The font encoder consumes image resources through the same session cache as body emission.
+    ScopedImageResourceCache woff2Resources(context.session->imageResourceCache(), nullptr, &doc);
     std::vector<Font*> fonts = {};
     std::unordered_set<const PAGXDocument*> visitedDocs = {};
     std::unordered_set<const Layer*> visitedLayers = {};

@@ -38,6 +38,7 @@ class Element;
 class Gradient;
 class ModifierResolver;
 class SVGAnimationWriter;
+class SVGExportSession;
 class Text;
 class GPUContext;
 class Node;
@@ -164,7 +165,15 @@ class SVGPreparedEmitter {
   /** Shares definitions, actors, raster context, and quota across every actual export leaf. */
   SVGPreparedEmitter(XMLBuilder* defs, const SVGExportOptions& options,
                      std::shared_ptr<SVGExportBudget> budget, const SVGFrameSnapshot* frame,
-                     GPUContext* gpu, std::vector<std::string>* warnings);
+                     GPUContext* gpu, SVGExportSession* session,
+                     std::vector<std::string>* warnings);
+
+  /** Keeps source-free emitter construction available to focused emission tests. */
+  SVGPreparedEmitter(XMLBuilder* defs, const SVGExportOptions& options,
+                     std::shared_ptr<SVGExportBudget> budget, const SVGFrameSnapshot* frame,
+                     GPUContext* gpu, std::vector<std::string>* warnings)
+      : SVGPreparedEmitter(defs, options, budget, frame, gpu, nullptr, warnings) {
+  }
 
   /** Emits matching paints in their original order; valid empty output succeeds without a leaf. */
   SVGPreparedEmitResult EmitDraw(XMLBuilder& out, const tgfx::VectorDrawOp& op,
@@ -387,6 +396,7 @@ class SVGPreparedEmitter {
                    PaintValue* value);
   bool reserveImage(int width, int height, ImageResourceLimits* limits);
   ImageEntry* imageResource(const std::shared_ptr<tgfx::Image>& image);
+  const Image* sourceImage(const std::shared_ptr<tgfx::Image>& image) const;
   bool emitAlignmentClip(const Geometry& geometry, std::string* id, bool* isMask);
   bool emitAlignmentShape(XMLBuilder& out, const Geometry& geometry, const char* fill);
   const Element* authoredElement(const void* tag) const;
@@ -460,6 +470,7 @@ class SVGPreparedEmitter {
   std::shared_ptr<SVGExportBudget> budget = nullptr;
   const SVGFrameSnapshot* frame = nullptr;
   GPUContext* gpu = nullptr;
+  SVGExportSession* session = nullptr;
   std::vector<std::string>* warnings = nullptr;
   const std::unordered_map<const Font*, Woff2FontResult>* woff2Fonts = nullptr;
   const std::unordered_map<const Text*, SVGPreparedTextScope>* textOffsets = nullptr;

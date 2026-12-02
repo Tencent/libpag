@@ -43,9 +43,6 @@
 
 namespace pagx {
 
-static bool HasRuntimeImage(const PAGXDocument* document,
-                            std::unordered_set<const PAGXDocument*>* visited);
-
 namespace {
 
 constexpr size_t NoIndex = std::numeric_limits<size_t>::max();
@@ -411,6 +408,24 @@ SVGExportSession::SVGExportSession(PAGXDocument* document, const SVGExportOption
   imageResources = std::make_shared<ImageResourceCache>(this->budget);
 }
 
+std::shared_ptr<const ResourceResult> SVGExportSession::resolveImage(
+    const Image* image, ImageConsumer consumer, const ImageResourceLimits& limits,
+    tgfx::Context* context, const std::string& instancePath) {
+  auto result = imageResources->resolve(image, consumer, limits, context, document);
+  if (image == nullptr || image->getRuntimeImage() == nullptr ||
+      result->state == ResourceState::Ready || result->state == ResourceState::ValidEmpty) {
+    return result;
+  }
+  // A runtime image is authoritative for image patterns; silently falling back to authored bytes
+  // would let href and paint describe different sources.
+  const char* code =
+      result->state == ResourceState::Missing ? "resource-missing" : "resource-failed";
+  std::string message =
+      result->reason.empty() ? "The runtime image could not be resolved." : result->reason;
+  report(code, instancePath.empty() ? "root" : instancePath, image, message);
+  return result;
+}
+
 std::unique_ptr<SVGExportSession> SVGExportSession::Make(PAGXDocument* document,
                                                          const SVGExportOptions& options,
                                                          std::vector<std::string>* warnings,
@@ -451,10 +466,6 @@ bool SVGExportSession::report(const std::string& code, const std::string& path, 
 }
 
 bool SVGExportSession::initialize() {
-  {
-    std::unordered_set<const PAGXDocument*> visited = {};
-    useResourceCache = !HasRuntimeImage(document, &visited);
-  }
   if (document == nullptr || !document->isLayoutApplied()) {
     return report("session-template-invalid", "root", document,
                   "SVG export requires an already laid-out template document.");
@@ -680,16 +691,15 @@ std::shared_ptr<SVGFrameSnapshot> SVGExportSession::buildActors(bool pinRepeater
       }
     }
     {
-      // A host-supplied runtime image needs the export GPU context to snapshot, which the actor
-      // build does not have; such documents keep the lazy decode path instead of a false failure.
-      ScopedImageResourceCache scopedResources(useResourceCache ? imageResources : nullptr, nullptr,
-                                               scope.contextDoc);
+      // Authored images resolve once here; runtime images stay lazy until an output consumer has a
+      // locked context, but the shared cache still keys them by their source node.
+      ScopedImageResourceCache scopedResources(imageResources, nullptr, document);
       instance->actors = scope.composition == nullptr
                              ? LayerBuilder::BuildForRuntime(scope.contextDoc, true,
                                                              &repeaterCopies, pinRepeaterCopies)
                              : LayerBuilder::BuildCompositionSubtree(scope.composition, true);
     }
-    if (useResourceCache && !instance->actors.resourceFailures.empty()) {
+    if (!instance->actors.resourceFailures.empty()) {
       const auto& failure = instance->actors.resourceFailures.front();
       const char* code = "resource-failed";
       if (failure.state == ResourceState::Missing) {
@@ -962,33 +972,6 @@ bool SVGExportSession::selectDrivers(SVGFrameSnapshot* frame) {
     drivers.insert(drivers.end(), instance->drivers.begin(), instance->drivers.end());
   }
   return true;
-}
-
-static bool HasRuntimeImage(const PAGXDocument* document,
-                            std::unordered_set<const PAGXDocument*>* visited) {
-  if (document == nullptr || visited == nullptr || !visited->insert(document).second) {
-    return false;
-  }
-  for (const auto& node : document->nodes) {
-    if (node == nullptr) {
-      continue;
-    }
-    if (node->nodeType() == NodeType::Image) {
-      const auto* image = static_cast<const Image*>(node.get());
-      if (image->getRuntimeImage() != nullptr) {
-        return true;
-      }
-      continue;
-    }
-    if (node->nodeType() != NodeType::Layer) {
-      continue;
-    }
-    const auto* layer = static_cast<const Layer*>(node.get());
-    if (HasRuntimeImage(layer->externalDoc.get(), visited)) {
-      return true;
-    }
-  }
-  return false;
 }
 
 bool SVGExportSession::captureLayers(SVGFrameSnapshot* frame) {
