@@ -192,10 +192,11 @@ jobs:
           path: result
           include-hidden-files: true
 
-  win_d3d12_warp_clang_cl:
-    name: win (d3d12-warp, clang-cl)
+  win_d3d12_warp:
+    name: win (d3d12-warp)
     runs-on: windows-latest
     timeout-minutes: 60
+    # MSVC-only for now; private-access tests are compiled out until the clang-cl lane returns.
     # Temporary diagnostics preserve Release optimization and keep symbol builds out of normal caches.
     env:
       CL: /Z7
@@ -215,8 +216,8 @@ jobs:
           path: |
             third_party
             test/baseline/.cache/d3d12-warp
-          key: third-party-autotest-d3d12-warp-clang-cl-symbols-v1-${{ hashFiles('DEPS') }}-${{ hashFiles('vendor.json') }}-${{ hashFiles('test/baseline/version.json') }}
-          restore-keys: third-party-autotest-d3d12-warp-clang-cl-symbols-v1-
+          key: third-party-autotest-d3d12-warp-msvc-symbols-v1-${{ hashFiles('DEPS') }}-${{ hashFiles('vendor.json') }}-${{ hashFiles('test/baseline/version.json') }}
+          restore-keys: third-party-autotest-d3d12-warp-msvc-symbols-v1-
 
       - name: Set Up Node
         uses: actions/setup-node@v4
@@ -264,7 +265,7 @@ jobs:
           CXX: cl.exe
         run: |
           if not exist third_party\tgfx\out\cache mkdir third_party\tgfx\out\cache
-          call .\update_baseline.bat USE_D3D12_WARP --clang-cl --skip-images --no-checkout
+          call .\update_baseline.bat USE_D3D12_WARP --skip-images --no-checkout
           if errorlevel 1 exit /b 1
         shell: cmd
 
@@ -273,7 +274,7 @@ jobs:
           CC: cl.exe
           CXX: cl.exe
         run: |
-          call .\autotest.bat USE_D3D12_WARP --clang-cl
+          call .\autotest.bat USE_D3D12_WARP
           if errorlevel 1 exit /b 1
         shell: cmd
 
@@ -284,13 +285,13 @@ jobs:
           path: |
             third_party
             test/baseline/.cache/d3d12-warp
-          key: third-party-autotest-d3d12-warp-clang-cl-symbols-v1-${{ hashFiles('DEPS') }}-${{ hashFiles('vendor.json') }}-${{ hashFiles('test/baseline/version.json') }}
+          key: third-party-autotest-d3d12-warp-msvc-symbols-v1-${{ hashFiles('DEPS') }}-${{ hashFiles('vendor.json') }}-${{ hashFiles('test/baseline/version.json') }}
 
       - name: Upload D3D12 WARP Test Results
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
-          name: win_d3d12_warp_clang_cl_result
+          name: win_d3d12_warp_result
           path: result
           include-hidden-files: true
 
