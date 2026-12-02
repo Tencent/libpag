@@ -487,6 +487,8 @@ endif ()
 if (MSVC)
     list(APPEND PAG_COMPILE_OPTIONS "/utf-8")
     list(APPEND PAG_COMPILE_OPTIONS /w44251 /w44275)
+    # Large aggregated test sources exceed the default section limit once Release builds carry symbols.
+    list(APPEND PAG_COMPILE_OPTIONS /bigobj)
 endif ()
 
 # Sets flags
