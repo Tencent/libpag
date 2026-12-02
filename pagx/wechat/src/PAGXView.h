@@ -579,6 +579,40 @@ class PAGXView {
   // pre-attach window. Cleared on parsePAGX() and on each successful attachNativeImage(Full).
   std::unordered_set<std::string> evictedFullPaths = {};
 
+  // Corrected textures produced by the byte-loading path (loadFileData) belong to no host texture
+  // entry: they derive from Image::data and live only as long as a node references them. They
+  // therefore need their own accounting and cap, because neither the thumbnail/full budgets nor the
+  // tgfx resource cache can reclaim them (the runtime pass allocates its target with an empty
+  // UniqueKey, which keeps it out of the purgeable cache).
+  //
+  // Over the cap, the largest off-viewport paths lose their correction first. The path keeps its
+  // source bytes and parameters, so RestoreVisibleCorrections() rebuilds the corrected image the
+  // next time it is on screen. Releasing a correction is a quality downgrade, never a blank frame:
+  // the node falls back to Image::data.
+  struct ByteCorrectionEntry {
+    uint64_t bytes = 0;
+    uint32_t variants = 0;
+  };
+  std::unordered_map<std::string, ByteCorrectionEntry> byteCorrections = {};
+  uint64_t byteCorrectionsTotalBytes = 0;
+  std::unordered_set<std::string> evictedCorrections = {};
+  // Frame of the last restore sweep. The sweep needs the viewport and the per-path bounds, so it is
+  // throttled to keep a permanently over-budget document from walking the tree every draw.
+  uint64_t lastCorrectionRestoreFrame = 0;
+  // Corrected textures are an enhancement rather than content that must stay resident, so they back
+  // off well below the 256MB soft full budget that holds the images themselves.
+  size_t correctionBudget = 128ULL * 1024 * 1024;
+
+  // Decodes the source bytes of `filePath`, installs the corrected images under correctionBudget
+  // and records the accounting. Returns false when the path has nothing to correct, the bytes cannot
+  // be decoded, or the correction does not fit even after eviction; the caller keeps the original.
+  bool ApplyCorrectionForPath(const std::string& filePath, const char* stage);
+  // Releases corrections of other paths until `neededBytes` is covered. `protectedPath` is never
+  // released: it is the path the caller is about to install.
+  uint64_t EvictCorrectionsUntilFits(uint64_t neededBytes, const std::string& protectedPath);
+  // Rebuilds evicted corrections that are back on screen, a few paths per draw.
+  void RestoreVisibleCorrections();
+
   // Original (authoring-time) pixel dimensions for external images, populated by the host
   // through setImageOriginalSize(). New PAGX exports bake ImagePattern.matrix in the
   // original-image pixel coordinate system; when the host attaches a downscaled CDN variant
