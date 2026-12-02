@@ -106,17 +106,6 @@ std::wstring UTF8ToWide(const std::string& value) {
   return wide;
 }
 
-std::string WideToUTF8(const std::wstring& value) {
-  if (value.empty()) return {};
-  int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(),
-                                 static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
-  if (size <= 0) return {};
-  std::string result(static_cast<size_t>(size), '\0');
-  WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()),
-                      result.data(), size, nullptr, nullptr);
-  return result;
-}
-
 std::wstring QuoteWindowsArg(const std::wstring& value) {
   std::wstring out = L"\"";
   size_t backslashes = 0;

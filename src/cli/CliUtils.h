@@ -259,9 +259,6 @@ inline std::string EscapeJson(const std::string& input) {
 /** Converts a UTF-8 string to UTF-16; returns an empty string when the input is not valid UTF-8. */
 std::wstring UTF8ToWide(const std::string& value);
 
-/** Converts UTF-16 to UTF-8, returning an empty string for invalid input. */
-std::string WideToUTF8(const std::wstring& value);
-
 /**
  * Quotes one argv item using the CommandLineToArgvW / Microsoft C runtime rules. CreateProcessW
  * receives the command line directly, so cmd.exe metacharacters never get a chance to execute.

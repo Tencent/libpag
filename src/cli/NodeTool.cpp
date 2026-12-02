@@ -19,7 +19,6 @@
 #include "cli/NodeTool.h"
 #ifdef _WIN32
 #include <windows.h>
-#include "cli/CliUtils.h"
 #else
 #include <unistd.h>
 #ifdef __APPLE__
@@ -34,6 +33,54 @@
 
 namespace pagx::cli {
 namespace fs = std::filesystem;
+
+#ifdef _WIN32
+std::wstring UTF8ToWide(const std::string& value) {
+  if (value.empty()) return {};
+  int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(),
+                                 static_cast<int>(value.size()), nullptr, 0);
+  if (size <= 0) return {};
+  std::wstring wide(static_cast<size_t>(size), L'\0');
+  MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()),
+                      wide.data(), size);
+  return wide;
+}
+
+// Quotes one argv item using the CommandLineToArgvW / Microsoft C runtime rules. CreateProcessW
+// receives this command line directly, so cmd.exe metacharacters never get a chance to execute.
+std::wstring QuoteWindowsArg(const std::wstring& value) {
+  std::wstring out = L"\"";
+  size_t backslashes = 0;
+  for (wchar_t ch : value) {
+    if (ch == L'\\') {
+      backslashes++;
+      continue;
+    }
+    if (ch == L'\"') {
+      out.append(backslashes * 2 + 1, L'\\');
+      out.push_back(L'\"');
+    } else {
+      out.append(backslashes, L'\\');
+      out.push_back(ch);
+    }
+    backslashes = 0;
+  }
+  out.append(backslashes * 2, L'\\');
+  out.push_back(L'\"');
+  return out;
+}
+
+std::string WideToUTF8(const std::wstring& value) {
+  if (value.empty()) return {};
+  int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(),
+                                 static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
+  if (size <= 0) return {};
+  std::string result(static_cast<size_t>(size), '\0');
+  WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()),
+                      result.data(), size, nullptr, nullptr);
+  return result;
+}
+#endif
 
 static std::string EnvironmentValue(const char* name) {
 #ifdef _WIN32

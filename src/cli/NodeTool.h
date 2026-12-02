@@ -31,4 +31,10 @@ std::string ResolveHTMLTool(const char* environment, const char* bundledEntry,
 // Inherits stdio. POSIX replaces the process so signals/exit codes are preserved.
 int RunNodeTool(const std::string& script, const std::vector<std::string>& arguments);
 
+#ifdef _WIN32
+std::wstring UTF8ToWide(const std::string& value);
+std::string WideToUTF8(const std::wstring& value);
+std::wstring QuoteWindowsArg(const std::wstring& value);
+#endif
+
 }  // namespace pagx::cli
