@@ -38,26 +38,22 @@ import type {
 } from './pagx-view-types';
 
 // Bidirectional assignment requires the same field set on both sides: a field added or removed on
-// either side fails one of the two assertions. These declarations are erased at build time.
-type AssertConformance<T extends U, U extends T> = [T, U];
+// either side fails one of the two assertions. Assigning `true` to a `false`-typed const makes the
+// mismatch a compile error. These declarations are erased at build time.
+type IsAssignable<From, To> = From extends To ? true : false;
+type AssertConformance<T, U> = IsAssignable<T, U> extends true
+    ? (IsAssignable<U, T> extends true ? true : false)
+    : false;
 
-type NodeBoundsConformance =
-    AssertConformance<PlayerNodeBounds, ViewerNodeBounds>;
-type NodeSourceEntryConformance =
-    AssertConformance<PlayerNodeSourceEntry, ViewerNodeSourceEntry>;
-type HitTestResultConformance =
-    AssertConformance<PlayerHitTestResult, ViewerHitTestResult>;
-type PagxSchemaDiagnosticConformance =
-    AssertConformance<PlayerPagxSchemaDiagnostic, ViewerPagxSchemaDiagnostic>;
+export const nodeBoundsConform: AssertConformance<PlayerNodeBounds, ViewerNodeBounds> = true;
+export const nodeSourceEntryConform: AssertConformance<PlayerNodeSourceEntry,
+    ViewerNodeSourceEntry> = true;
+export const hitTestResultConform: AssertConformance<PlayerHitTestResult,
+    ViewerHitTestResult> = true;
+export const pagxSchemaDiagnosticConform: AssertConformance<PlayerPagxSchemaDiagnostic,
+    ViewerPagxSchemaDiagnostic> = true;
 
 // The viewer's real class must structurally satisfy the entire PlayerView contract, so a missing
 // or renamed method on either side fails this gate even if the data shapes still match.
 type PlayerViewConformance = ViewerPAGXView extends PlayerView ? true : false;
 export const playerViewConforms: PlayerViewConformance = true;
-
-export type ViewTypeConformance = [
-    NodeBoundsConformance,
-    NodeSourceEntryConformance,
-    HitTestResultConformance,
-    PagxSchemaDiagnosticConformance,
-];

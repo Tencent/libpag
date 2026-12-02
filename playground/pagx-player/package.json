@@ -22,9 +22,11 @@
     "build": "rollup -c ./scripts/rollup.config.mjs",
     "build:release": "BUILD_MODE=release rollup -c ./scripts/rollup.config.mjs",
     "typecheck": "tsc --noEmit",
-    "typecheck:conformance": "tsc --noEmit -p tsconfig.conformance.json"
+    "typecheck:conformance": "tsc --noEmit -p tsconfig.conformance.json",
+    "test": "node --experimental-strip-types test/incremental-apply.test.ts"
   },
   "devDependencies": {
+    "@types/emscripten": "~1.39.6",
     "@rollup/plugin-commonjs": "~28.0.3",
     "@rollup/plugin-node-resolve": "~16.0.1",
     "esbuild": "~0.25.0",

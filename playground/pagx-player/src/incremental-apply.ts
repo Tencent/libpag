@@ -172,10 +172,10 @@ export function hasMatchingSpanBoundaries(span: string): boolean {
             continue;
         }
         if (isClosing) {
-            depth--;
             if (depth === 0) {
-                return rest.slice(scanFrom).trim() === '';
+                return rest.slice(tagEnd + 1).trim() === '';
             }
+            depth--;
         } else {
             depth++;
         }
