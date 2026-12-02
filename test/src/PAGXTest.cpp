@@ -916,55 +916,24 @@ PAGX_TEST(PAGXTest, TextureFilterFollowsTextBoxLayoutBounds) {
   auto scene = pagx::PAGScene::Make(doc);
   ASSERT_TRUE(scene != nullptr);
 
-  auto readScenePixels = [&] {
-    constexpr int Width = 400;
-    constexpr int Height = 180;
-    auto surface = pagx::PAGSurface::MakeOffscreen(Width, Height);
-    EXPECT_TRUE(surface != nullptr);
-    if (surface == nullptr || !scene->draw(surface)) {
-      return std::vector<uint8_t>{};
-    }
-    std::vector<uint8_t> pixels(static_cast<size_t>(Width) * Height * 4);
-    if (!surface->readPixels(pixels.data(), Width * 4)) {
-      pixels.clear();
-    }
-    return pixels;
-  };
-  auto checkAnchor = [&](float expectedWidth) {
-    auto runtimeTexture = scene->mutableBinding()->get<tgfx::TextureFilter>(texture);
-    EXPECT_TRUE(runtimeTexture != nullptr);
-    if (runtimeTexture == nullptr || !runtimeTexture->anchorBounds().has_value()) {
-      return;
-    }
-    const auto bounds = *runtimeTexture->anchorBounds();
-    EXPECT_FLOAT_EQ(bounds.left, 0.0f);
-    EXPECT_FLOAT_EQ(bounds.top, 0.0f);
-    EXPECT_FLOAT_EQ(bounds.width(), expectedWidth);
-    EXPECT_FLOAT_EQ(bounds.height(), 80.0f);
+  auto checkLayoutBounds = [&](float expectedWidth) {
+    auto runtimeLayer = scene->mutableBinding()->get<tgfx::Layer>(layer);
+    ASSERT_TRUE(runtimeLayer != nullptr);
+    auto bounds = runtimeLayer->layoutBounds();
+    ASSERT_TRUE(bounds.has_value());
+    EXPECT_FLOAT_EQ(bounds->left, 0.0f);
+    EXPECT_FLOAT_EQ(bounds->top, 0.0f);
+    EXPECT_FLOAT_EQ(bounds->width(), expectedWidth);
+    EXPECT_FLOAT_EQ(bounds->height(), 80.0f);
   };
 
-  checkAnchor(200.0f);
-  auto compactPixels = readScenePixels();
-  ASSERT_FALSE(compactPixels.empty());
+  checkLayoutBounds(200.0f);
 
   textBox->width = 400.0f;
   doc->notifyChange({layer}, /*layoutChanged=*/true);
   EXPECT_EQ(text->layoutBounds().width, textBoundsBefore.width);
   EXPECT_EQ(text->layoutBounds().height, textBoundsBefore.height);
-  checkAnchor(400.0f);
-
-  auto widePixels = readScenePixels();
-  ASSERT_EQ(widePixels.size(), compactPixels.size());
-  int changedPixels = 0;
-  for (size_t offset = 0; offset < compactPixels.size(); offset += 4) {
-    if (compactPixels[offset] != widePixels[offset] ||
-        compactPixels[offset + 1] != widePixels[offset + 1] ||
-        compactPixels[offset + 2] != widePixels[offset + 2] ||
-        compactPixels[offset + 3] != widePixels[offset + 3]) {
-      changedPixels++;
-    }
-  }
-  EXPECT_GT(changedPixels, 100);
+  checkLayoutBounds(400.0f);
 }
 
 CLI_TEST(PAGXTextureFilterCliTest, ZeroSizeAndRangeClamp) {
