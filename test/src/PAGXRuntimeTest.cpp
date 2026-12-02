@@ -22,6 +22,8 @@
 #include "pagx/PAGAnimation.h"
 #include "pagx/PAGScene.h"
 #include "pagx/PAGSurface.h"
+#include "pagx/PAGViewModel.h"
+#include "pagx/PAGViewModelValueNumber.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/PAGXImporter.h"
 #include "pagx/nodes/Animation.h"
@@ -36,6 +38,8 @@
 #include "pagx/nodes/Layer.h"
 #include "pagx/nodes/Rectangle.h"
 #include "pagx/nodes/SolidColor.h"
+#include "pagx/nodes/ViewModel.h"
+#include "pagx/nodes/ViewModelProperty.h"
 #include "pagx/runtime/Drawable.h"
 #include "pagx/runtime/KeyframeEvaluator.h"
 #include "pagx/runtime/KeyframeEvaluatorImpl.h"
@@ -1283,17 +1287,22 @@ PAGX_TEST(PAGXRuntimeTest, TargetViewClearedBoundsWithoutNotifyFailsDraw) {
  */
 PAGX_TEST(PAGXRuntimeTest, OutputViewSetterUpdatesLiveScene) {
   auto doc = MakeTargetViewDocument();
+  doc->clearOutputView();
   auto* otherLayer = AddCenteredRectLayer(doc.get(), "other");
   ASSERT_NE(otherLayer, nullptr);
   doc->layers.push_back(otherLayer);
   auto scene = pagx::PAGScene::Make(doc);
   ASSERT_NE(scene, nullptr);
+  auto root = scene->rootComposition();
   auto surface = pagx::PAGSurface::MakeOffscreen(40, 40);
   ASSERT_NE(surface, nullptr);
   ASSERT_TRUE(scene->draw(surface));
   EXPECT_FALSE(scene->hasContentChanged());
+  std::vector<uint8_t> wholeCanvasPixels = {};
+  ASSERT_TRUE(ReadSurfacePixels(surface, &wholeCanvasPixels));
 
   doc->setOutputView("other", pagx::Rect::MakeXYWH(20, 20, 40, 40));
+  EXPECT_EQ(scene->rootComposition(), root);
   auto info = scene->getOutputViewInfo();
   EXPECT_EQ(info.status, pagx::OutputViewStatus::Valid);
   ASSERT_TRUE(info.bounds.has_value());
@@ -1336,7 +1345,84 @@ PAGX_TEST(PAGXRuntimeTest, OutputViewSetterUpdatesLiveScene) {
   info = scene->getOutputViewInfo();
   EXPECT_EQ(info.status, pagx::OutputViewStatus::None);
   EXPECT_FALSE(info.bounds.has_value());
+  EXPECT_EQ(scene->rootComposition(), root);
+  EXPECT_TRUE(scene->hasContentChanged());
   EXPECT_TRUE(scene->draw(surface));
+  EXPECT_FALSE(scene->hasContentChanged());
+  ASSERT_TRUE(ReadSurfacePixels(surface, &pixels));
+  EXPECT_EQ(pixels, wholeCanvasPixels);
+}
+
+PAGX_TEST(PAGXRuntimeTest, ClearingInvalidOutputViewSchedulesFullCanvasDraw) {
+  auto doc = MakeTargetViewDocument();
+  doc->clearOutputView();
+  auto scene = pagx::PAGScene::Make(doc);
+  ASSERT_NE(scene, nullptr);
+  auto surface = pagx::PAGSurface::MakeOffscreen(40, 40);
+  ASSERT_NE(surface, nullptr);
+  ASSERT_TRUE(scene->draw(surface));
+  EXPECT_FALSE(scene->hasContentChanged());
+
+  doc->setOutputView("missing", pagx::Rect::MakeXYWH(20, 20, 20, 20));
+  EXPECT_FALSE(scene->draw(surface));
+  EXPECT_FALSE(scene->hasContentChanged());
+
+  doc->targetLayerId.clear();
+  doc->outputBounds.reset();
+  doc->clearOutputView();
+  EXPECT_EQ(scene->getOutputViewInfo().status, pagx::OutputViewStatus::None);
+  EXPECT_TRUE(scene->hasContentChanged());
+  EXPECT_FALSE(scene->draw(nullptr));
+  EXPECT_TRUE(scene->hasContentChanged());
+  ASSERT_TRUE(scene->draw(surface));
+  EXPECT_FALSE(scene->hasContentChanged());
+}
+
+PAGX_TEST(PAGXRuntimeTest, OutputViewEditsPreserveEmbeddingSceneState) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* host = doc->makeNode<pagx::Layer>("host");
+  host->compositionFilePath = "external.pagx";
+  doc->layers.push_back(host);
+  auto* schema = doc->makeNode<pagx::ViewModel>("root");
+  auto* counter = doc->makeNode<pagx::ViewModelProperty>();
+  counter->name = "counter";
+  counter->propertyType = pagx::ViewModelPropertyType::Number;
+  counter->defaultNumber = 7;
+  schema->properties.push_back(counter);
+  doc->viewModel = schema;
+
+  const std::string xml = "<pagx width=\"20\" height=\"20\"><Layer id=\"target\"/></pagx>";
+  auto data = pagx::Data::MakeWithCopy(xml.data(), xml.size());
+  ASSERT_TRUE(doc->loadFileData("external.pagx", data));
+  auto child = host->externalDoc;
+  ASSERT_NE(child, nullptr);
+  auto parentScene = pagx::PAGScene::Make(doc);
+  auto firstChildScene = pagx::PAGScene::Make(child);
+  auto secondChildScene = pagx::PAGScene::Make(child);
+  ASSERT_NE(parentScene, nullptr);
+  ASSERT_NE(firstChildScene, nullptr);
+  ASSERT_NE(secondChildScene, nullptr);
+  auto parentRoot = parentScene->rootComposition();
+  auto viewModel = parentScene->viewModel();
+  ASSERT_NE(viewModel, nullptr);
+  auto value = viewModel->propertyNumber("counter");
+  ASSERT_NE(value, nullptr);
+  value->value(42);
+
+  const auto bounds = pagx::Rect::MakeXYWH(0, 0, 10, 10);
+  child->setOutputView("target", bounds);
+  EXPECT_EQ(parentScene->rootComposition(), parentRoot);
+  ASSERT_EQ(parentScene->viewModel(), viewModel);
+  EXPECT_EQ(value->value(), 42);
+  EXPECT_EQ(parentScene->getOutputViewInfo().status, pagx::OutputViewStatus::None);
+  EXPECT_EQ(firstChildScene->getOutputBounds(), bounds);
+  EXPECT_EQ(secondChildScene->getOutputBounds(), bounds);
+
+  child->clearOutputView();
+  EXPECT_EQ(parentScene->rootComposition(), parentRoot);
+  EXPECT_EQ(parentScene->viewModel(), viewModel);
+  EXPECT_EQ(firstChildScene->getOutputViewInfo().status, pagx::OutputViewStatus::None);
+  EXPECT_EQ(secondChildScene->getOutputViewInfo().status, pagx::OutputViewStatus::None);
 }
 
 /**

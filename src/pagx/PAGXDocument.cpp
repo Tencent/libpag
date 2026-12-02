@@ -539,18 +539,26 @@ void PAGXDocument::setOutputView(const std::string& layerId, const Rect& bounds)
   declaredOutputBounds = std::nullopt;
   // Notify even when the values are unchanged: the caller may have assigned the fields directly
   // earlier, leaving live scenes with a stale resolution.
-  notifyChange({this}, false);
+  notifyOutputViewChanged();
 }
 
 void PAGXDocument::clearOutputView() {
-  bool hadDeclaration = !targetLayerId.empty() || outputBounds.has_value() ||
-                        declaredTargetLayer.has_value() || declaredOutputBounds.has_value();
   targetLayerId.clear();
   outputBounds = std::nullopt;
   declaredTargetLayer = std::nullopt;
   declaredOutputBounds = std::nullopt;
-  if (hadDeclaration) {
-    notifyChange({this}, false);
+  notifyOutputViewChanged();
+}
+
+void PAGXDocument::notifyOutputViewChanged() {
+  PruneExpiredScenes(&liveScenes);
+  const auto scenes = liveScenes;
+  for (const auto& weakScene : scenes) {
+    auto scene = weakScene.lock();
+    // Embedded compositions use this document's layers without its standalone output view.
+    if (scene != nullptr && scene->document.get() == this) {
+      scene->onOutputViewChanged();
+    }
   }
 }
 

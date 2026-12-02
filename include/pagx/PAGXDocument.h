@@ -82,8 +82,8 @@ class PAGXDocument : public Node {
    * root attribute, which must be paired with `outputBounds`.
    *
    * This field is public for inspection. To change the declaration, prefer setOutputView(), which
-   * updates both fields and notifies live scenes. When assigning the field directly, update both
-   * fields as a pair and call notifyChange({this}, false) afterwards.
+   * updates both fields and notifies scenes rooted in this document. When assigning the field
+   * directly, update both fields as a pair and call notifyChange({this}, false) afterwards.
    */
   std::string targetLayerId = {};
 
@@ -92,16 +92,15 @@ class PAGXDocument : public Node {
    * the `outputBounds` root attribute. std::nullopt when the document renders the whole canvas.
    *
    * This field is public for inspection. To change the declaration, prefer setOutputView(), which
-   * updates both fields and notifies live scenes. When assigning the field directly, update both
-   * fields as a pair and call notifyChange({this}, false) afterwards.
+   * updates both fields and notifies scenes rooted in this document. When assigning the field
+   * directly, update both fields as a pair and call notifyChange({this}, false) afterwards.
    */
   std::optional<Rect> outputBounds = std::nullopt;
 
   /**
    * Replaces the document's output view declaration with the given target layer and bounds.
-   * The id is the Layer id itself, without the leading '@'. Both fields are written before live
-   * scenes are notified, so the update is atomic from a scene's perspective; repeated calls with
-   * unchanged values still notify.
+   * The id is the Layer id itself, without the leading '@'. Both fields are written before scenes
+   * rooted in this document are notified. Repeated calls with unchanged values still notify.
    * Invalid declarations are not rejected here. They keep the document in an Invalid output view
    * state that live scenes report through PAGScene::getOutputViewInfo(), and PAGScene::Make()
    * rejects newly created scenes until the declaration is fixed or cleared.
@@ -112,8 +111,8 @@ class PAGXDocument : public Node {
 
   /**
    * Removes the document's output view declaration, including authored attribute text that failed
-   * to parse. After this call the document renders the whole canvas again. Live scenes are notified
-   * automatically; no separate notifyChange() call is required.
+   * to parse. Scenes rooted in this document are notified automatically and render the whole canvas
+   * again.
    */
   void clearOutputView();
 
@@ -460,6 +459,7 @@ class PAGXDocument : public Node {
   // that remove nodes an existing runtime tree may still reference: the tree is regenerated from
   // the node list while those nodes are still alive, so nothing reads freed memory on the way out.
   void rebuildLiveScenes();
+  void notifyOutputViewChanged();
 
   FontConfig _fontConfig;
   std::string sourceDirectory = {};

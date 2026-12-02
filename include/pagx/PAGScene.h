@@ -250,6 +250,8 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
   void onNodesChanged(const std::vector<Node*>& dirtyNodes, const std::vector<Node*>& reportedDirty,
                       bool layoutChanged);
 
+  void onOutputViewChanged();
+
   // Dispatch target for PAGXDocument::notifyChange when <Image> resource nodes change (e.g. host
   // loadFileData). Re-decodes any ViewModel image value built from a changed Image node, unless the
   // business side has overridden it. Keyed off the Image nodes themselves because a ViewModel
@@ -356,6 +358,9 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
   // Consume this flag after a successful draw or when the view cannot render until its declaration
   // or zoom changes.
   bool outputViewDirty = true;
+
+  // Returning to the whole canvas needs a redraw even when the display list's content is unchanged.
+  bool wholeCanvasRedrawPending = false;
 
   // Snapshot captured by the last successful full validation. Compared against each notification
   // to skip repeated resolver scans for render-only leaf edits.

@@ -563,12 +563,12 @@ PAGX_TEST(PAGXImporterValidationTest, OutputViewSetterReplacesInvalidDeclaration
       "<Layer id=\"target\"/></pagx>");
   ASSERT_NE(doc, nullptr);
   EXPECT_EQ(pagx::ResolveOutputView(doc.get(), nullptr, nullptr), pagx::OutputViewStatus::Invalid);
-  ASSERT_TRUE(doc->declaredTargetLayer.has_value());
-  ASSERT_TRUE(doc->declaredOutputBounds.has_value());
+  ASSERT_TRUE(pagx::OutputViewDeclarationAccess::DeclaredTargetLayer(*doc).has_value());
+  ASSERT_TRUE(pagx::OutputViewDeclarationAccess::DeclaredBounds(*doc).has_value());
 
   doc->setOutputView("target", pagx::Rect::MakeXYWH(0, 0, 10, 10));
-  EXPECT_FALSE(doc->declaredTargetLayer.has_value());
-  EXPECT_FALSE(doc->declaredOutputBounds.has_value());
+  EXPECT_FALSE(pagx::OutputViewDeclarationAccess::DeclaredTargetLayer(*doc).has_value());
+  EXPECT_FALSE(pagx::OutputViewDeclarationAccess::DeclaredBounds(*doc).has_value());
   EXPECT_EQ(pagx::ResolveOutputView(doc.get(), nullptr, nullptr), pagx::OutputViewStatus::Valid);
 
   auto exported = pagx::PAGXExporter::ToXML(*doc);

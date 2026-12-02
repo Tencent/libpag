@@ -305,9 +305,13 @@ void PAGScene::buildRuntimeTree(bool preResolvedOutputView) {
 }
 
 void PAGScene::resolveOutputTarget() {
+  const auto previousStatus = outputViewStatus;
   outputTargetNode = nullptr;
   outputViewError.clear();
   outputViewStatus = ResolveOutputView(document.get(), &outputTargetNode, &outputViewError);
+  if (previousStatus != OutputViewStatus::None && outputViewStatus == OutputViewStatus::None) {
+    wholeCanvasRedrawPending = true;
+  }
   captureOutputViewValidation();
 }
 
@@ -825,6 +829,7 @@ bool PAGScene::renderTo(const std::shared_ptr<PAGSurface>& surface, tgfx::Contex
   outputTargetState.reset();
   displayList->render(tgfxSurface.get(), autoClear);
   clearAllViewModelsDirty();
+  wholeCanvasRedrawPending = false;
   return true;
 }
 
@@ -1167,6 +1172,12 @@ bool PAGScene::rootToSurfaceMatrix(Matrix* out) const {
   return true;
 }
 
+void PAGScene::onOutputViewChanged() {
+  outputTargetState.reset();
+  outputViewDirty = true;
+  resolveOutputTarget();
+}
+
 void PAGScene::onNodesChanged(const std::vector<Node*>& dirtyNodes,
                               const std::vector<Node*>& reportedDirty, bool layoutChanged) {
   // Restore and drop the wrapper before any tree edit. refreshNodes() and buildRuntimeTree() can
@@ -1327,7 +1338,7 @@ bool PAGScene::hasContentChanged() const {
   if (outputViewStatus != OutputViewStatus::None) {
     return outputViewDirty;
   }
-  return displayList->hasContentChanged();
+  return wholeCanvasRedrawPending || displayList->hasContentChanged();
 }
 
 std::unique_ptr<tgfx::Recording> Record(tgfx::Context* context,
