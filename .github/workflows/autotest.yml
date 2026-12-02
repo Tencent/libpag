@@ -197,11 +197,6 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 60
     # MSVC-only for now; private-access tests are compiled out until the clang-cl lane returns.
-    # Temporary diagnostics preserve Release optimization and keep symbol builds out of normal caches.
-    env:
-      CL: /Z7
-      LDFLAGS: /DEBUG /OPT:REF /OPT:ICF /INCREMENTAL:NO
-      PAG_TEST_DIAGNOSTIC_DIR: ${{ github.workspace }}/warp-diagnostics
     steps:
       - name: Check Out Repo
         uses: actions/checkout@v4
@@ -216,8 +211,8 @@ jobs:
           path: |
             third_party
             test/baseline/.cache/d3d12-warp
-          key: third-party-autotest-d3d12-warp-msvc-symbols-v1-${{ hashFiles('DEPS') }}-${{ hashFiles('vendor.json') }}-${{ hashFiles('test/baseline/version.json') }}
-          restore-keys: third-party-autotest-d3d12-warp-msvc-symbols-v1-
+          key: third-party-autotest-d3d12-warp-msvc-${{ hashFiles('DEPS') }}-${{ hashFiles('vendor.json') }}-${{ hashFiles('test/baseline/version.json') }}
+          restore-keys: third-party-autotest-d3d12-warp-msvc-
 
       - name: Set Up Node
         uses: actions/setup-node@v4
@@ -230,7 +225,7 @@ jobs:
           python-version: '3.12'
 
       - name: Install Build Tools
-        run: choco install yasm ffmpeg procdump --yes --no-progress
+        run: choco install yasm ffmpeg --yes --no-progress
         shell: cmd
 
       - name: Run depsync
@@ -285,7 +280,7 @@ jobs:
           path: |
             third_party
             test/baseline/.cache/d3d12-warp
-          key: third-party-autotest-d3d12-warp-msvc-symbols-v1-${{ hashFiles('DEPS') }}-${{ hashFiles('vendor.json') }}-${{ hashFiles('test/baseline/version.json') }}
+          key: third-party-autotest-d3d12-warp-msvc-${{ hashFiles('DEPS') }}-${{ hashFiles('vendor.json') }}-${{ hashFiles('test/baseline/version.json') }}
 
       - name: Upload D3D12 WARP Test Results
         if: ${{ always() }}
@@ -294,15 +289,6 @@ jobs:
           name: win_d3d12_warp_result
           path: result
           include-hidden-files: true
-
-      - name: Upload WARP Diagnostics
-        if: ${{ always() }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: win_d3d12_warp_diagnostics
-          path: warp-diagnostics
-          retention-days: 3
-          if-no-files-found: warn
 
   pagx_ffmpeg_downloader:
     name: pagx ffmpeg downloader (${{ matrix.os }})
