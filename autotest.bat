@@ -11,8 +11,8 @@ rem Run update_baseline.bat as a separate step first. It must not be called from
 rem git branches, and cmd.exe reads batch files from disk line by line, so the running script would
 rem be corrupted or deleted mid-run. The same restriction applies to tgfx/autotest.bat.
 rem
-rem The script fails fast when the md5 cache for the selected backend is missing or does not match
-rem test\baseline\version.json, because the tests would otherwise skip every pixel comparison.
+rem The script fails fast when the selected backend's cache is missing or does not match the
+rem origin/main version ledger. Changes in the working tree ledger are checked per key by the tests.
 rem Both Windows scripts build Release by default. The cache is keyed by backend only, so its
 rem toolchain.txt records the compiler and build type; refresh it with update_baseline.bat using
 rem the same compiler and build type.
@@ -76,13 +76,12 @@ if errorlevel 1 (
   exit /b 1
 )
 
-rem Fail before building when the cache cannot drive pixel comparisons. A missing cache makes
-rem Baseline::Compare() treat every key as a version change and skip the comparison silently.
+rem Validate the main cache independently of version changes and new keys in the working tree.
 if not exist "%CACHE_DIR%\md5.json" (
   echo Error: no baseline cache for '%BACKEND_NAME%'. Run "%REFRESH_COMMAND%" first.
   exit /b 1
 )
-git diff --no-index --quiet --ignore-cr-at-eol -- "%WORKSPACE%\test\baseline\version.json" "%CACHE_DIR%\version.json" >nul 2>nul
+git diff --quiet --ignore-cr-at-eol origin/main:test/baseline/version.json "%CACHE_DIR%\version.json" >nul 2>nul
 if errorlevel 1 (
   echo Error: the baseline cache for '%BACKEND_NAME%' is out of date. Run "%REFRESH_COMMAND%" first.
   exit /b 1

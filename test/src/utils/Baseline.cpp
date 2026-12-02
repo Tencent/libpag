@@ -444,8 +444,15 @@ bool Baseline::compareMd5(const std::string& key, const std::string& md5) {
   auto baselineVersion = getJSONValue(baselineVersions, key);
   auto cacheVersion = getJSONValue(cacheVersions, key);
   auto expectedMD5 = getJSONValue(cacheMD5, key);
-  auto missing = baselineVersion.empty() || cacheVersion.empty() || expectedMD5.empty() ||
+  auto missing = baselineVersion.empty() || cacheVersions.empty() || cacheMD5.empty() ||
                  cacheToolchainMismatch;
+#if defined(__EMSCRIPTEN__)
+  missing = missing || cacheVersion.empty() || expectedMD5.empty();
+#else
+  // Only keys absent from both files in a nonempty cache are new. A one-sided entry is incomplete,
+  // not an accepted version change, even when its version differs from the repository ledger.
+  missing = missing || (cacheVersion.empty() != expectedMD5.empty());
+#endif
   bool matches = false;
   if (missing) {
     ++missingBaseline;
@@ -465,8 +472,7 @@ bool Baseline::compareMd5(const std::string& key, const std::string& md5) {
   return true;
 }
 
-static nlohmann::json* FindJSON(nlohmann::json& md5JSON, const std::string& key,
-                                std::string* lastKey) {
+static std::vector<std::string> SplitJSONKey(const std::string& key) {
   std::vector<std::string> keys = {};
   size_t start;
   size_t end = 0;
@@ -474,6 +480,12 @@ static nlohmann::json* FindJSON(nlohmann::json& md5JSON, const std::string& key,
     end = key.find('/', start);
     keys.push_back(key.substr(start, end - start));
   }
+  return keys;
+}
+
+static nlohmann::json* FindJSON(nlohmann::json& md5JSON, const std::string& key,
+                                std::string* lastKey) {
+  auto keys = SplitJSONKey(key);
   *lastKey = keys.back();
   keys.pop_back();
   auto json = &md5JSON;
@@ -486,12 +498,24 @@ static nlohmann::json* FindJSON(nlohmann::json& md5JSON, const std::string& key,
   return json;
 }
 
-std::string Baseline::getJSONValue(nlohmann::json& target, const std::string& key) {
+std::string Baseline::getJSONValue(const nlohmann::json& target, const std::string& key) {
   std::lock_guard<std::mutex> autoLock(locker);
-  std::string jsonKey;
-  auto json = FindJSON(target, key, &jsonKey);
-  auto value = (*json)[jsonKey];
-  return value != nullptr ? value.get<std::string>() : "";
+  auto keys = SplitJSONKey(key);
+  if (keys.empty()) {
+    return "";
+  }
+  auto json = &target;
+  for (const auto& jsonKey : keys) {
+    if (!json->is_object()) {
+      return "";
+    }
+    auto value = json->find(jsonKey);
+    if (value == json->end()) {
+      return "";
+    }
+    json = &value.value();
+  }
+  return json->is_string() ? json->get<std::string>() : "";
 }
 
 void Baseline::setJSONValue(nlohmann::json& target, const std::string& key,
