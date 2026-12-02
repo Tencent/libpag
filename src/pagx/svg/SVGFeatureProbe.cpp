@@ -243,7 +243,8 @@ class SVGInputValidator {
           budget->reject("invalid reachable animation channel", scopes[scopeIndex].path, target);
           return false;
         }
-        const auto* definition = FindChannelDef(target->nodeType(), channel->name);
+        // The animation schema also covers reference channels such as ImagePattern.image.
+        const auto* definition = FindAnimationChannelDef(target->nodeType(), channel->name);
         if (definition == nullptr || !HasFlag(definition->flags, ChannelFlags::Animatable)) {
           continue;
         }
