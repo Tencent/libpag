@@ -438,7 +438,6 @@ void Baseline::saveData() {
 
 bool Baseline::compareMd5(const std::string& key, const std::string& md5) {
 #ifdef UPDATE_BASELINE
-  setJSONValue(outputVersions, key, currentVersion);
   setJSONValue(outputMD5, key, md5);
   return true;
 #endif
