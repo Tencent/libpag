@@ -50,7 +50,9 @@ constexpr char VERTEX_SHADER[] = R"(
 //   3. Exposure plus the delta is compressed with Reinhard tone mapping.
 //   4. Saturation is applied last, scaling towards the gamut limit.
 constexpr char FRAGMENT_SHADER[] = R"(
-        precision mediump float;
+        // highp is required: the Lab/XYZ stages below lose far too much precision in the fp16 that
+        // mediump maps to on mobile GPUs, which shows up as dark speckles on low-alpha pixels.
+        precision highp float;
         in vec2 vTexCoord;
         uniform sampler2D sTexture;
         layout(std140) uniform Params {

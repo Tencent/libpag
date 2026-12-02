@@ -1,5 +1,6 @@
 CMakeLists.txt
 src/
+../app-support/
 ../../src/pagx/
 ../../src/renderer/
 ../../include/pagx/

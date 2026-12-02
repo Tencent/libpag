@@ -2322,7 +2322,13 @@ class LayerBuilderContext {
       }
     }
     if (image && !image->isTextureBacked()) {
-      image = image->makeMipmapped(true);
+      // A null result means the image cannot provide a mip chain (for example a rasterized image
+      // whose source is a host texture). Keep the unmipmapped image instead of dropping the whole
+      // fill, which is what assigning the null back would do.
+      auto mipmapped = image->makeMipmapped(true);
+      if (mipmapped != nullptr) {
+        image = mipmapped;
+      }
     }
     // Only memoize successful results. A null entry would cache the absence of a host-provided
     // image forever, so a later loadFileData() update would never take effect after invalidation.
