@@ -260,7 +260,7 @@ jobs:
           CXX: cl.exe
         run: |
           if not exist third_party\tgfx\out\cache mkdir third_party\tgfx\out\cache
-          call .\update_baseline.bat USE_D3D12_WARP --skip-images --no-checkout
+          call .\update_baseline.bat USE_D3D12_WARP --skip-images
           if errorlevel 1 exit /b 1
         shell: cmd
 

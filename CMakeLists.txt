@@ -475,13 +475,7 @@ file(GLOB COMMON_FILES src/platform/*.*)
 list(APPEND PAG_FILES ${COMMON_FILES})
 
 if (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-    # clang-cl interprets bare -Wall as /Wall, which enables -Weverything.
-    if (MSVC)
-        list(APPEND PAG_COMPILE_OPTIONS /clang:-Wall)
-    else ()
-        list(APPEND PAG_COMPILE_OPTIONS -Wall)
-    endif ()
-    list(APPEND PAG_COMPILE_OPTIONS -Werror -Wextra -Weffc++ -pedantic -Werror=return-type -Wno-unused-command-line-argument)
+    list(APPEND PAG_COMPILE_OPTIONS -Werror -Wall -Wextra -Weffc++ -pedantic -Werror=return-type -Wno-unused-command-line-argument)
 endif ()
 
 if (MSVC)
