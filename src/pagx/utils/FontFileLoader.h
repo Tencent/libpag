@@ -19,7 +19,6 @@
 #pragma once
 
 #include <cstddef>
-#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -58,7 +57,7 @@ int CountFontFaces(const void* bytes, size_t length);
 
 /** Loads shared font bytes without copying their buffer into each face's typeface. */
 std::shared_ptr<tgfx::Typeface> MakeTypefaceFromSharedBytes(
-    std::shared_ptr<const std::vector<std::uint8_t>> bytes, int ttcIndex);
+    std::shared_ptr<const std::vector<uint8_t>> bytes, int ttcIndex);
 
 /**
  * Loads every face of a font file path or base64 data URI in face-index order: a single entry for a plain font, one per
