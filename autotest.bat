@@ -194,7 +194,11 @@ mkdir "%RESULT_DIR%"
 pushd "%BUILD_DIR%"
 set "TEST_FILTER_ARGS="
 if defined FILTER_ARG set TEST_FILTER_ARGS="%FILTER_ARG%"
-PAGFullTest_%TARGET_SUFFIX%.exe --gtest_output=json:PAGFullTest.json %TEST_FILTER_ARGS%
+if defined PAG_TEST_DIAGNOSTIC_DIR (
+  python "%WORKSPACE%\win\tools\diagnose_test.py" --dump-dir "%PAG_TEST_DIAGNOSTIC_DIR%" "%BUILD_DIR%\PAGFullTest_%TARGET_SUFFIX%.exe" --gtest_output=json:PAGFullTest.json %TEST_FILTER_ARGS%
+) else (
+  PAGFullTest_%TARGET_SUFFIX%.exe --gtest_output=json:PAGFullTest.json %TEST_FILTER_ARGS%
+)
 set "TEST_RESULT=%errorlevel%"
 copy /y *.json "%RESULT_DIR%\" >nul 2>nul
 popd

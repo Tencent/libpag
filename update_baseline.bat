@@ -332,7 +332,11 @@ if exist "%WORKSPACE%\test\baseline-out" (
   call :Fail "Cannot clear test\baseline-out. Close any program holding its files before retrying."
   goto :cleanup
 )
-"%BUILD_DIR%\%BASELINE_TARGET%.exe"
+if defined PAG_TEST_DIAGNOSTIC_DIR (
+  python "%WORKSPACE%\win\tools\diagnose_test.py" --dump-dir "%PAG_TEST_DIAGNOSTIC_DIR%" "%BUILD_DIR%\%BASELINE_TARGET%.exe"
+) else (
+  "%BUILD_DIR%\%BASELINE_TARGET%.exe"
+)
 set "BASELINE_EXIT=%ERRORLEVEL%"
 rem A crashed test binary returns a negative exit code, which `if errorlevel 1` misses because cmd
 rem compares it as a signed value. Compare the captured code so abnormal termination is reported
