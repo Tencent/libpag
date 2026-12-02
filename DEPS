@@ -13,7 +13,7 @@
       },
       {
         "url": "${DESIGN_THIRD_PARTY}/tgfx.git",
-        "commit": "e3a787e816682dc207a0c0182406e7f74b5388b7",
+        "commit": "55b39053ac7f2a27d99e8b3d1793e16c01b7b9c7",
         "dir": "third_party/tgfx"
       },
       {
