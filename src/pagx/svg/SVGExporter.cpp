@@ -988,6 +988,10 @@ class SVGWriter {
   // written. Set by writeMaskOrClipDef so the content writers do not have to recompute it.
   Matrix _maskContentTransform = {};
 
+  // Actual mask layer copy selected through the owner's runtime mask link. Using it keeps a shared
+  // or cross-parent mask bound to the exact prepared draws the renderer consumes.
+  const SVGInstanceLayerSnapshot* _maskBodySnapshot = nullptr;
+
   // True while emitting a <clipPath> body. Inside <clipPath> the inside/outside test is driven by
   // clip-rule, not fill-rule, so the even-odd flag has to be written under a different name.
   bool _clipPathContent = false;
@@ -3489,6 +3493,11 @@ std::string SVGWriter::writeMaskOrClipDef(const Layer* maskLayer, const Layer* o
                          _doc, _bakeUnsupported, _rasterScale, _warnings, _animWriter.plan(),
                          _rejectUnsupported, _animationStrict, _diagnostics, _budget, _nativeText);
   nestedWriter._maskContentTransform = maskRelativeMatrix(maskLayer, owner);
+  nestedWriter._maskBodySnapshot = actualMask(owner);
+  if (nestedWriter._maskBodySnapshot == nullptr ||
+      nestedWriter._maskBodySnapshot->source != maskLayer) {
+    nestedWriter._maskBodySnapshot = scopedSnapshot(maskLayer);
+  }
   nestedWriter._nestedMaskRef = nestedMaskId;
   nestedWriter._clipPathContent = isClipPath;
   nestedWriter.BeginLayerInstance(currentScopePath());
@@ -3516,6 +3525,22 @@ void SVGWriter::writeMaskContent(SVGBuilder& out, const Layer* layer) {
   // The mask body is placed in the owner's parent space. _maskContentTransform carries the full
   // relative matrix (mask -> common ancestor -> owner parent), which is exactly what
   // Layer::getRelativeMatrix3D(owner) computes, so a cross-parent mask no longer drifts.
+  const SVGInstanceLayerSnapshot* snapshot = _maskBodySnapshot;
+  if (snapshot == nullptr || snapshot->source != layer ||
+      snapshot->instancePath != currentScopePath()) {
+    snapshot = scopedSnapshot(layer);
+  }
+  // The authored element walk is a second interpreter, so only BestEffort may keep it.
+  const bool allowAuthoredFallback = !_rejectUnsupported && !_bakeUnsupported;
+  const bool preparedBody = snapshot != nullptr && layer->composition == nullptr &&
+                            (layer->contents.empty() || !snapshot->draws.empty());
+  if (!preparedBody && !allowAuthoredFallback) {
+    addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
+                   "' mask content has no prepared draws under the selected static policy.",
+               "mask-prepared-unavailable", SVGDiagnosticAction::Rejected, layer);
+    _rejected = true;
+    return;
+  }
   std::string transform = MatrixToSVGTransform(_maskContentTransform);
   std::string filterId;
   if (!layer->filters.empty() || !layer->styles.empty()) {
@@ -3544,20 +3569,62 @@ void SVGWriter::writeMaskContent(SVGBuilder& out, const Layer* layer) {
     }
     out.closeElementStart();
   }
-  // Masks/clipPaths consume the alpha union of every painter on the layer, regardless of
-  // placement (placement only affects on-canvas paint order, not which shapes participate
-  // in the mask). Emit ONCE with acceptAnyPlacement=true so foreground painters still
-  // contribute their geometry without producing duplicate <path>/<text> output (the prior
-  // approach emitted both passes back-to-back, which doubled the mask body and could
-  // diverge from "max alpha" semantics when background and foreground painters carried
-  // different alpha values).
-  if (layer->composition != nullptr) {
-    for (const auto* compLayer : layer->composition->layers) {
-      writeLayer(out, compLayer);
+  bool bodyWritten = false;
+  if (preparedBody) {
+    // Prepared draws stay in layer space; the wrapper above supplies the mask placement matrix.
+    SVGLayerPathScope activePath(&_currentLayerPath, snapshot->layerPath);
+    _animWriter.SetLayerContext(snapshot);
+    bool hasBackgroundPaint = false;
+    bool hasForegroundPaint = false;
+    for (const auto& op : snapshot->draws) {
+      for (const auto& paint : op.paints) {
+        if (paint.placement == tgfx::LayerPlacement::Foreground) {
+          hasForegroundPaint = true;
+        } else {
+          hasBackgroundPaint = true;
+        }
+      }
     }
-  } else {
-    writeLayerContents(out, layer, {}, 1.0f, LayerPlacement::Background,
-                       /*acceptAnyPlacement=*/true);
+    auto background = hasBackgroundPaint
+                          ? writePreparedContents(out, layer, 1.0f, LayerPlacement::Background)
+                          : PreparedWriteResult::ValidEmpty;
+    auto foreground = PreparedWriteResult::ValidEmpty;
+    if (hasForegroundPaint && (background == PreparedWriteResult::Output ||
+                               background == PreparedWriteResult::ValidEmpty)) {
+      foreground = writePreparedContents(out, layer, 1.0f, LayerPlacement::Foreground);
+    }
+    if (background == PreparedWriteResult::Failed || foreground == PreparedWriteResult::Failed) {
+      addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
+                     "' mask content failed its prepared draw contract.",
+                 "mask-prepared-failed", SVGDiagnosticAction::Rejected, layer);
+      _rejected = true;
+      bodyWritten = true;
+    } else if (background == PreparedWriteResult::Unavailable ||
+               foreground == PreparedWriteResult::Unavailable) {
+      if (!allowAuthoredFallback) {
+        addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
+                       "' mask content cannot be served by its prepared snapshot.",
+                   "mask-prepared-unavailable", SVGDiagnosticAction::Rejected, layer);
+        _rejected = true;
+        bodyWritten = true;
+      }
+    } else {
+      bodyWritten = true;
+    }
+  }
+  if (!bodyWritten) {
+    // Masks consume the alpha union of every painter, so the fallback walks both placements once.
+    addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
+                   "' mask content falls back to authored vector emission.",
+               "mask-prepared-fallback", SVGDiagnosticAction::Dropped, layer);
+    if (layer->composition != nullptr) {
+      for (const auto* compLayer : layer->composition->layers) {
+        writeLayer(out, compLayer);
+      }
+    } else {
+      writeLayerContents(out, layer, {}, 1.0f, LayerPlacement::Background,
+                         /*acceptAnyPlacement=*/true);
+    }
   }
   for (const auto* child : layer->children) {
     writeLayer(out, child);
