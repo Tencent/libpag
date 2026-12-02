@@ -2763,6 +2763,67 @@ PAGX_TEST(PAGXTest, LegacyTypesettingShrinksToFit) {
   EXPECT_LE(bounds.width, 60.5f);
 }
 
+PAGX_TEST(PAGXTest, LegacyTypesettingVerticalUsesFixedColumnPitch) {
+  // Vertical legacy lays the text out in the frame rotated by 90 degrees: the columns advance
+  // leftward one fixed pitch apart and the first column's center line sits firstBaseLine from
+  // the box's right edge, exactly like the legacy renderer's rotated box.
+  auto doc = pagx::PAGXDocument::Make(300, 400);
+  auto* text = doc->makeNode<pagx::Text>();
+  text->text = "天地玄黄宇宙洪荒日月盈昃辰宿列张寒来暑往秋收冬藏";
+  text->fontFamily = "PingFang SC";
+  text->fontSize = 48;
+  pagx::FontConfig fontConfig;
+  pagx::LayoutContext layoutContext(&fontConfig);
+  pagx::TextLayoutParams params = {};
+  params.boxWidth = 250;
+  params.boxHeight = 346;
+  params.writingMode = pagx::WritingMode::Vertical;
+  params.typesetting = pagx::Typesetting::Legacy;
+  params.lineHeight = 50;
+  params.firstBaseLine = 20;
+  auto result = pagx::TextLayout::Layout(pagx::TextLayout::MakeElements({text}), params,
+                                         &layoutContext, false);
+  auto* runs = result.getGlyphRuns(text);
+  ASSERT_TRUE(runs != nullptr);
+  ASSERT_FALSE(runs->empty());
+  std::vector<float> columns = {};
+  for (auto& run : *runs) {
+    for (auto& pos : run.positions) {
+      bool known = false;
+      for (auto x : columns) {
+        if (std::fabs(x - pos.x) < 5.0f) {
+          known = true;
+          break;
+        }
+      }
+      if (!known) {
+        columns.push_back(pos.x);
+      }
+    }
+  }
+  std::sort(columns.begin(), columns.end());
+  ASSERT_GE(columns.size(), 2u);
+  for (size_t i = 1; i < columns.size(); i++) {
+    EXPECT_NEAR(columns[i] - columns[i - 1], 50.0f, 1.5f);
+  }
+  // Upright vertical glyphs place their origin at the column center plus the font's vertical
+  // offset; subtract it to recover the first column's center line. The block centers across the
+  // box's five 50px slots, so the first column sits half of the free slots closer to the middle.
+  constexpr int Slots = 5;
+  ASSERT_LT(columns.size(), static_cast<size_t>(Slots));
+  float firstCenter = columns.back();
+  for (auto& run : *runs) {
+    for (size_t i = 0; i < run.positions.size(); i++) {
+      if (std::fabs(run.positions[i].x - columns.back()) < 5.0f) {
+        firstCenter = run.positions[i].x - run.font.getVerticalOffset(run.glyphs[i]).x;
+      }
+    }
+  }
+  float firstBaseline =
+      20.0f + static_cast<float>(Slots - static_cast<int>(columns.size())) * 25.0f;
+  EXPECT_NEAR(firstCenter, 250.0f - firstBaseline, 1.5f);
+}
+
 PAGX_TEST(PAGXTest, LayoutConstraintScaleTextSingleAxis) {
   auto doc = pagx::PAGXDocument::Make(400, 200);
   auto layer = doc->makeNode<pagx::Layer>();

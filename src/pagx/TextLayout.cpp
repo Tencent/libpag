@@ -317,7 +317,10 @@ class TextLayoutContext {
 
   // Runs the legacy sizing pass: derives the fixed pitch and font box from the glyph metrics,
   // shrinks the font one pixel at a time until every line fits, then positions the first baseline
-  // (or centers the block by line slots). Re-shapes allGlyphs when the font shrinks.
+  // (or centers the block by line slots). Vertical mode lays the text out in the legacy frame
+  // rotated by 90 degrees: the inline extent is the box height, the block extent is the box width,
+  // and firstBaseLine is the distance from the box's right edge. Re-shapes allGlyphs when the font
+  // shrinks.
   void PrepareLegacyBox(const std::vector<TextElement>& textElements, TextLayoutParams* params,
                         std::vector<GlyphInfo>* allGlyphs, bool* paragraphRTL,
                         LegacyBoxMetrics* metrics) {
@@ -347,14 +350,16 @@ class TextLayoutContext {
     if (pitch <= 0.0f) {
       return;
     }
+    auto vertical = params->writingMode == WritingMode::Vertical;
+    float blockExtent = vertical ? params->boxWidth : params->boxHeight;
     auto firstBaseline = std::isnan(params->firstBaseLine) ? 0.0f : params->firstBaseLine;
-    auto slots = static_cast<int>(floorf((params->boxHeight - firstBaseline) / pitch)) + 1;
+    auto slots = static_cast<int>(floorf((blockExtent - firstBaseline) / pitch)) + 1;
     if (slots < 1) {
       slots = 1;
     }
     auto visibleTop = firstBaseline + fontTop;
     auto visibleBottom = firstBaseline + pitch * static_cast<float>(slots - 1) + fontBottom;
-    // Every advance scales uniformly, so probing with the box width divided by the candidate
+    // Every advance scales uniformly, so probing with the inline extent divided by the candidate
     // scale yields the same breaks as laying out the shrunk text.
     auto scale = 1.0f;
     int totalLines = 0;
@@ -362,19 +367,24 @@ class TextLayoutContext {
     while (size > 5.0f) {
       scale = size / fontSize;
       auto probe = *params;
-      probe.boxWidth = params->boxWidth / scale;
-      auto probeLines = layoutLines(*allGlyphs, probe, true);
+      if (vertical) {
+        probe.boxHeight = params->boxHeight / scale;
+      } else {
+        probe.boxWidth = params->boxWidth / scale;
+      }
+      auto probeLineCount = vertical ? layoutColumns(*allGlyphs, probe, true).size()
+                                     : layoutLines(*allGlyphs, probe, true).size();
       auto baseline = visibleTop - fontTop * scale;
       bool canFit = true;
-      for (size_t i = 0; i < probeLines.size(); i++) {
-        if (baseline + fontBottom * scale > visibleBottom) {
+      for (size_t i = 0; i < probeLineCount; i++) {
+        if (baseline + fontBottom * scale > visibleBottom || baseline > blockExtent) {
           canFit = false;
           break;
         }
         baseline += pitch * scale;
       }
       if (canFit) {
-        totalLines = static_cast<int>(probeLines.size());
+        totalLines = static_cast<int>(probeLineCount);
         break;
       }
       size -= 1.0f;
@@ -395,6 +405,11 @@ class TextLayoutContext {
       if (totalLines < slots) {
         metrics->firstBaseline += static_cast<float>(slots - totalLines) * pitch * 0.5f;
       }
+    }
+    if (vertical) {
+      // The vertical builder positions the first column from this distance to the box's right
+      // edge; horizontal baselines are consumed straight from the metrics.
+      params->firstBaseLine = metrics->firstBaseline;
     }
     metrics->active = true;
   }
@@ -447,13 +462,19 @@ class TextLayoutContext {
     TextLayoutParams layoutParams = params;
     LegacyBoxMetrics legacy = {};
     if (params.typesetting == Typesetting::Legacy && !std::isnan(params.boxWidth) &&
-        !std::isnan(params.boxHeight) && params.writingMode == WritingMode::Horizontal) {
+        !std::isnan(params.boxHeight)) {
       PrepareLegacyBox(textElements, &layoutParams, &allGlyphs, &paragraphRTL, &legacy);
     }
     const auto& layout = layoutParams;
     if (layout.writingMode == WritingMode::Vertical) {
-      auto columns = layoutColumns(allGlyphs, layout);
-      buildTextBlobVertical(layout, columns, result);
+      auto columns = layoutColumns(allGlyphs, layout, legacy.active);
+      if (legacy.active) {
+        // Legacy column spacing is the fixed line pitch, not the natural column width.
+        for (auto& column : columns) {
+          column.maxColumnWidth = legacy.pitch;
+        }
+      }
+      buildTextBlobVertical(layout, columns, result, legacy);
       float totalColumnWidth = 0;
       float maxColumnHeight = 0;
       for (auto& col : columns) {
@@ -1481,7 +1502,7 @@ class TextLayoutContext {
   }
 
   std::vector<ColumnInfo> layoutColumns(const std::vector<GlyphInfo>& allGlyphs,
-                                        const TextLayoutParams& params) {
+                                        const TextLayoutParams& params, bool legacyTypesetting) {
     // Phase 1: Build VerticalGlyphInfo list with orientation, metrics, and break marks.
     // Consecutive rotated-group characters are collected into a single VerticalGlyphInfo.
     std::vector<VerticalGlyphInfo> vgList = {};
@@ -1556,6 +1577,22 @@ class TextLayoutContext {
         continue;
       }
 
+      // Legacy breaking is greedy per glyph: a column ends right after the glyph whose successor
+      // no longer fits, ignoring word boundaries and punctuation rules.
+      if (legacyTypesetting) {
+        currentColumnHeight += vg.height;
+        currentColumn->glyphs.push_back(std::move(vg));
+        bool nextIsBreak = i + 1 < vgList.size() && vgList[i + 1].glyphs.front().unichar != '\n';
+        if (doWrap && i + 1 < vgList.size() && nextIsBreak &&
+            currentColumnHeight + vgList[i + 1].height > params.boxHeight) {
+          FinishColumn(currentColumn, params.lineHeight, 0.0f);
+          columns.emplace_back();
+          currentColumn = &columns.back();
+          currentColumnHeight = 0;
+        }
+        continue;
+      }
+
       if (vg.canBreakBefore) {
         lastBreakIndex = static_cast<int>(currentColumn->glyphs.size());
       }
@@ -1619,8 +1656,11 @@ class TextLayoutContext {
 
     FinishColumn(currentColumn, params.lineHeight, pendingNewlineFontLineHeight);
 
-    // Apply punctuation squash to all columns.
-    ApplyPunctuationSquashToColumns(columns);
+    // Legacy typesetting packs punctuation with its own per-glyph metrics; the box's squash rules
+    // do not apply there.
+    if (!legacyTypesetting) {
+      ApplyPunctuationSquashToColumns(columns);
+    }
 
     return columns;
   }
@@ -1704,7 +1744,7 @@ class TextLayoutContext {
   }
 
   void buildTextBlobVertical(const TextLayoutParams& params, const std::vector<ColumnInfo>& columns,
-                             TextLayoutResult& result) {
+                             TextLayoutResult& result, const LegacyBoxMetrics& legacy) {
     if (columns.empty()) {
       return;
     }
@@ -1790,6 +1830,13 @@ class TextLayoutContext {
       // Center of this column for centering upright glyphs.
       float columnCenterX = columnX + allocatedWidth / 2;
 
+      // The legacy renderer stops at the first column whose baseline (its center line) passes the
+      // box's far edge, regardless of the overflow mode. The baseline shift moves the drawn
+      // columns without taking part in that check.
+      if (legacy.active && columnCenterX - params.baselineShift < 0.0f) {
+        break;
+      }
+
       // TextAlign controls the inline direction (vertical in vertical mode). A paragraph's last
       // column follows textAlignLast instead of being justified.
       auto align = ResolveLineAlign(params.textAlign, params.textAlignLast,
@@ -1808,17 +1855,25 @@ class TextLayoutContext {
           inlineOffset = effectiveBoxHeight - column.height;
           break;
         case TextAlign::Justify: {
-          // Justify: distribute extra space evenly at word boundaries.
           if (!std::isnan(params.boxHeight)) {
-            size_t breakCount = 0;
-            for (size_t gi = 0; gi < column.glyphs.size(); gi++) {
-              if (column.glyphs[gi].canBreakBefore) {
-                breakCount++;
+            if (legacy.active) {
+              // Legacy spreads the surplus over every adjacent glyph pair.
+              if (column.glyphs.size() > 1) {
+                justifyGap = (params.boxHeight - column.height) /
+                             static_cast<float>(column.glyphs.size() - 1);
               }
-            }
-            if (breakCount > 0) {
-              float extraSpace = params.boxHeight - column.height;
-              justifyGap = extraSpace / static_cast<float>(breakCount);
+            } else {
+              // Justify: distribute extra space evenly at word boundaries.
+              size_t breakCount = 0;
+              for (size_t gi = 0; gi < column.glyphs.size(); gi++) {
+                if (column.glyphs[gi].canBreakBefore) {
+                  breakCount++;
+                }
+              }
+              if (breakCount > 0) {
+                float extraSpace = params.boxHeight - column.height;
+                justifyGap = extraSpace / static_cast<float>(breakCount);
+              }
             }
           }
           break;
@@ -1895,7 +1950,7 @@ class TextLayoutContext {
           }
         }
         if (justifyGap != 0 && glyphIdx + 1 < column.glyphs.size() &&
-            column.glyphs[glyphIdx + 1].canBreakBefore) {
+            (legacy.active || column.glyphs[glyphIdx + 1].canBreakBefore)) {
           currentY += justifyGap;
         }
       }
