@@ -160,8 +160,19 @@ int PAGXViewModel::getHeight() const {
   return pagxHeight;
 }
 
+QSizeF PAGXViewModel::getLogicalContentSize() const {
+  std::lock_guard<std::mutex> lock(renderMutex);
+  return logicalContentSize;
+}
+
 bool PAGXViewModel::hasAnimation() const {
-  return totalFrames > 1;
+  return (isSeekable() && totalFrames > 1) ||
+         (defaultTimeline != nullptr &&
+          defaultTimeline->type() == pagx::TimelineType::StateMachine);
+}
+
+bool PAGXViewModel::isSeekable() const {
+  return defaultAnimation != nullptr && defaultAnimation->playbackPeriod() > 0;
 }
 
 bool PAGXViewModel::isPlaying() const {
@@ -177,11 +188,7 @@ QString PAGXViewModel::getTotalFrame() const {
 }
 
 QString PAGXViewModel::getCurrentFrame() const {
-  auto currentFrame = static_cast<int64_t>(std::floor(progress * static_cast<double>(totalFrames)));
-  if (currentFrame >= totalFrames) {
-    currentFrame = totalFrames - 1;
-  }
-  return QString::number(currentFrame);
+  return QString::number(ComputeFrameIndex(progress, totalFrames));
 }
 
 QString PAGXViewModel::getDuration() const {
@@ -311,6 +318,7 @@ void PAGXViewModel::handlePlaybackFinished(quint64 generation) {
 PAGXViewModel::RenderState PAGXViewModel::getRenderState() {
   std::lock_guard<std::mutex> lock(renderMutex);
   return {scene,
+          defaultTimeline,
           defaultAnimation,
           defaultLoopMode,
           logicalContentSize.width(),
@@ -319,7 +327,8 @@ PAGXViewModel::RenderState PAGXViewModel::getRenderState() {
           progress,
           pendingSeek.exchange(false),
           playbackGeneration.load(),
-          getViewTransform()};
+          getViewTransform(),
+          totalFrames};
 }
 
 bool PAGXViewModel::hasContent() {
@@ -346,6 +355,9 @@ void PAGXViewModel::setIsPlaying(bool isPlaying) {
 }
 
 void PAGXViewModel::setProgress(double newProgress) {
+  if (!isSeekable()) {
+    return;
+  }
   if (std::abs(progress - newProgress) < 1e-9) {
     return;
   }
@@ -477,41 +489,25 @@ bool PAGXViewModel::loadFile(const QString& filePath) {
   document->applyLayout();
 
   auto newScene = pagx::PAGScene::Make(document);
-  QSizeF logicalSize;
-  QSize displaySize;
-  if (!GetContentSize(newScene, &logicalSize, &displaySize)) {
+  bool installed = false;
+  {
+    std::lock_guard<std::mutex> lock(renderMutex);
+    installed = installDocument(document, newScene);
+    if (installed) {
+      currentFilePath = strPath;
+    }
+  }
+  if (!installed) {
     clearContentOnLoadFailure();
     return false;
   }
 
   auto xmlString = QString::fromUtf8(reinterpret_cast<const char*>(byteData->data()),
                                      static_cast<qsizetype>(byteData->length()));
-
-  {
-    std::lock_guard<std::mutex> lock(renderMutex);
-    clearContent();
-    currentFilePath = strPath;
-    pagxDocument = document;
-    scene = newScene;
-    resolveDefaultAnimation(document);
-    logicalContentSize = logicalSize;
-    pagxWidth = displaySize.width();
-    pagxHeight = displaySize.height();
-    updateAnimationState();
-    needsRender = true;
-  }
   Q_EMIT filePathChanged(QString::fromLocal8Bit(strPath.data()));
-  Q_EMIT widthChanged(pagxWidth);
-  Q_EMIT heightChanged(pagxHeight);
-  emitContentStateReset();
-  Q_EMIT preferredSizeChanged();
+  notifyDocumentReplaced();
   Q_EMIT editableTextLayerCountChanged(0);
   Q_EMIT editableImageLayerCountChanged(0);
-  Q_EMIT contentSizeChanged();
-
-  // pagxDocumentChanged is connected with Qt::QueuedConnection, so tree building
-  // happens asynchronously and won't block the render.
-  Q_EMIT pagxDocumentChanged(pagxDocument);
 
   // Save XML content for deferred update. The actual documentXmlText assignment happens in
   // onRenderCompleted() after the first render finishes, avoiding races between editor updates
@@ -524,16 +520,25 @@ bool PAGXViewModel::loadFile(const QString& filePath) {
 }
 
 void PAGXViewModel::firstFrame() {
+  if (!isSeekable()) {
+    return;
+  }
   setIsPlaying(false);
   setProgress(0);
 }
 
 void PAGXViewModel::lastFrame() {
+  if (!isSeekable()) {
+    return;
+  }
   setIsPlaying(false);
   setProgress(1.0);
 }
 
 void PAGXViewModel::nextFrame() {
+  if (!isSeekable()) {
+    return;
+  }
   setIsPlaying(false);
   auto newProgress = progress + progressPerFrame;
   if (newProgress > 1.0) {
@@ -543,6 +548,9 @@ void PAGXViewModel::nextFrame() {
 }
 
 void PAGXViewModel::previousFrame() {
+  if (!isSeekable()) {
+    return;
+  }
   setIsPlaying(false);
   auto newProgress = progress - progressPerFrame;
   if (newProgress < 0.0) {
@@ -554,6 +562,7 @@ void PAGXViewModel::previousFrame() {
 void PAGXViewModel::clearContent() {
   pagxDocument = nullptr;
   scene = nullptr;
+  defaultTimeline = nullptr;
   defaultAnimation = nullptr;
   defaultLoopMode = pagx::LoopMode::Once;
   pagxWidth = 0;
@@ -570,23 +579,58 @@ void PAGXViewModel::clearContentOnLoadFailure() {
   }
   clearDocumentXml();
   Q_EMIT filePathChanged("");
-  Q_EMIT widthChanged(0);
-  Q_EMIT heightChanged(0);
-  Q_EMIT contentSizeChanged();
-  Q_EMIT preferredSizeChanged();
-  Q_EMIT pagxDocumentChanged(nullptr);
-  emitContentStateReset();
+  notifyDocumentReplaced();
 }
 
-void PAGXViewModel::resolveDefaultAnimation(const std::shared_ptr<pagx::PAGXDocument>& document) {
+bool PAGXViewModel::installDocument(const std::shared_ptr<pagx::PAGXDocument>& document,
+                                    const std::shared_ptr<pagx::PAGScene>& newScene) {
+  QSizeF logicalSize;
+  QSize displaySize;
+  if (!GetContentSize(newScene, &logicalSize, &displaySize)) {
+    return false;
+  }
+  clearContent();
+  pagxDocument = document;
+  scene = newScene;
+  resolveDefaultTimeline(document);
+  logicalContentSize = logicalSize;
+  pagxWidth = displaySize.width();
+  pagxHeight = displaySize.height();
+  updateAnimationState();
+  needsRender = true;
+  return true;
+}
+
+void PAGXViewModel::notifyDocumentReplaced() {
+  Q_EMIT widthChanged(pagxWidth);
+  Q_EMIT heightChanged(pagxHeight);
+  emitContentStateReset();
+  // The size change must reach the view before the flush request so the window is fitted to the new
+  // preferred size before the first frame of the new content is rendered. pagxDocumentChanged is
+  // connected with Qt::QueuedConnection, so tree building happens asynchronously and never blocks
+  // the render.
+  Q_EMIT preferredSizeChanged();
+  Q_EMIT contentSizeChanged();
+  Q_EMIT pagxDocumentChanged(pagxDocument, pagxDocument == nullptr ? 0 : totalFrames, isSeekable());
+}
+
+void PAGXViewModel::resolveDefaultTimeline(const std::shared_ptr<pagx::PAGXDocument>& document) {
+  defaultTimeline = scene == nullptr ? nullptr : scene->getDefaultTimeline();
   defaultAnimation = nullptr;
   defaultLoopMode = pagx::LoopMode::Once;
-  if (!document->animations.empty()) {
-    auto* firstAnim = document->animations[0];
-    if (firstAnim != nullptr && firstAnim->nodeType() == pagx::NodeType::Animation) {
-      auto* anim = static_cast<pagx::Animation*>(firstAnim);
-      defaultAnimation = scene->getAnimation(anim->id);
-      defaultLoopMode = anim->loop;
+  if (defaultTimeline == nullptr || defaultTimeline->type() != pagx::TimelineType::Animation) {
+    return;
+  }
+  defaultAnimation = std::static_pointer_cast<pagx::PAGAnimation>(defaultTimeline);
+  // The loop mode lives on the Animation node, not on the runtime timeline.
+  for (auto* node : document->animations) {
+    if (node == nullptr || node->nodeType() != pagx::NodeType::Animation) {
+      continue;
+    }
+    auto* animation = static_cast<pagx::Animation*>(node);
+    if (animation->id == defaultAnimation->getId()) {
+      defaultLoopMode = animation->loop;
+      break;
     }
   }
 }
@@ -596,14 +640,16 @@ void PAGXViewModel::emitContentStateReset() {
   Q_EMIT isPlayingChanged(hasAnimation());
   Q_EMIT totalFrameChanged();
   Q_EMIT hasAnimationChanged(hasAnimation());
+  Q_EMIT isSeekableChanged();
 }
 
 void PAGXViewModel::updateAnimationState() {
-  if (defaultAnimation != nullptr && defaultAnimation->duration() > 0) {
-    auto durationUs = defaultAnimation->duration();
+  // The frame count follows the full playback period, not the cycle duration: a PingPong animation
+  // spans a forward and a backward pass, matching the linear progress range the renderer reports.
+  auto periodUs = defaultAnimation == nullptr ? 0 : defaultAnimation->playbackPeriod();
+  if (periodUs > 0) {
     auto rate = defaultAnimation->frameRate();
-    totalFrames =
-        static_cast<int64_t>(std::round(static_cast<double>(durationUs) * rate / 1000000.0));
+    totalFrames = ComputeFrameCount(periodUs, rate);
     if (totalFrames < 1) {
       totalFrames = 1;
     }
@@ -640,33 +686,15 @@ QString PAGXViewModel::applyXmlChanges(const QString& newXml) {
   document->applyLayout();
 
   auto newScene = pagx::PAGScene::Make(document);
-  QSizeF logicalSize;
-  QSize displaySize;
-  if (!GetContentSize(newScene, &logicalSize, &displaySize)) {
-    return tr("Failed to build PAGScene from XML document");
-  }
-
   {
     std::lock_guard<std::mutex> lock(renderMutex);
-    pagxDocument = document;
-    logicalContentSize = logicalSize;
-    pagxWidth = displaySize.width();
-    pagxHeight = displaySize.height();
-    scene = newScene;
-    resolveDefaultAnimation(document);
-    updateAnimationState();
-    needsRender = true;
+    if (!installDocument(document, newScene)) {
+      return tr("Failed to build PAGScene from XML document");
+    }
   }
 
-  Q_EMIT widthChanged(pagxWidth);
-  Q_EMIT heightChanged(pagxHeight);
-  emitContentStateReset();
-  Q_EMIT contentSizeChanged();
-  // Match loadFile: a changed document size must drive the window geometry adjustment that
-  // PAGXView performs on preferredSizeChanged, otherwise Apply that resizes the document leaves
-  // the window sized to the old preferred size.
-  Q_EMIT preferredSizeChanged();
-  Q_EMIT pagxDocumentChanged(pagxDocument);
+  notifyDocumentReplaced();
+  // loadFile relies on resetView() for this; Apply keeps the current view transform.
   Q_EMIT requestFlush();
 
   // A successful Apply establishes a new discard baseline: clear the editor document's undo
