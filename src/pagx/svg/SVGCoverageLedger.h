@@ -171,6 +171,8 @@ struct SVGChannelDescriptor {
   SVGChannelReject rejects = SVGChannelReject::None;
   ChannelValueType authorType = ChannelValueType::Float;
   ChannelValueType runtimeType = ChannelValueType::Float;
+  /** True only when the prepared compiler can express this channel from an owned prototype. */
+  bool preparedTrack = false;
   std::string note = {};
 };
 
@@ -184,6 +186,19 @@ bool ValidateSVGChannelOutput(const SVGChannelDescriptor& descriptor, SVGChannel
 
 /** Returns whether the Plan may bind this channel; both Plan and descriptor share this decision. */
 bool IsSVGChannelSupported(NodeType type, const std::string& channel);
+
+/**
+ * Returns whether prepared compiled tracks can express this element's geometry and channels. The
+ * decision comes from the channel descriptors; a type without a proved prepared representation is
+ * rejected rather than guessed.
+ */
+bool IsSVGPreparedTrackNode(NodeType type);
+
+/**
+ * Returns whether any animatable channel of this effect type has a supported native output.
+ * When none does, `reason` receives the first blocking descriptor note.
+ */
+bool SVGEffectHasDescriptorOutput(NodeType type, std::string* reason);
 
 /**
  * Every animatable channel the PAGX reflection table knows about, in the order of

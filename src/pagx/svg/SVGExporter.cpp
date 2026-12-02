@@ -80,6 +80,7 @@
 #include "pagx/svg/SVGAnimationPlan.h"
 #include "pagx/svg/SVGAnimationWriter.h"
 #include "pagx/svg/SVGBlendMode.h"
+#include "pagx/svg/SVGCoverageLedger.h"
 #include "pagx/svg/SVGEffectEmitter.h"
 #include "pagx/svg/SVGExportBudget.h"
 #include "pagx/svg/SVGExportSession.h"
@@ -3150,6 +3151,16 @@ static bool EffectPlanIsNative(const SVGNativeEffectPlan& plan) {
          plan.capability == SVGCapabilityClass::Generated;
 }
 
+static std::string DescriptorEffectRejection(const std::vector<SVGEffectSnapshot>& snapshots) {
+  for (const auto& snapshot : snapshots) {
+    std::string reason = {};
+    if (!SVGEffectHasDescriptorOutput(snapshot.type, &reason) && !reason.empty()) {
+      return reason;
+    }
+  }
+  return {};
+}
+
 tgfx::Rect SVGWriter::effectSourceBounds(const SVGInstanceLayerSnapshot& snapshot) const {
   tgfx::Rect bounds = tgfx::Rect::MakeEmpty();
   for (const auto& op : snapshot.draws) {
@@ -3247,6 +3258,10 @@ SVGWriter::EffectDefsResult SVGWriter::writeNativeEffectDefs(const Layer* layer,
   if (!snapshot->filters.empty()) {
     auto plan = BuildSVGNativeFilterPlan(*snapshot, context, _context->budget);
     if (!EffectPlanIsNative(plan)) {
+      auto descriptorReason = DescriptorEffectRejection(snapshot->filterSnapshots);
+      if (!descriptorReason.empty()) {
+        return rejectNativeEffectDefs(layer, descriptorReason);
+      }
       return rejectNativeEffectDefs(layer, plan.reason);
     }
     if (!plan.noOp) {
@@ -3256,6 +3271,10 @@ SVGWriter::EffectDefsResult SVGWriter::writeNativeEffectDefs(const Layer* layer,
   for (size_t index = 0; index < snapshot->styles.size(); index++) {
     auto plan = BuildSVGNativeStylePlan(*snapshot, index, context, _context->budget);
     if (!EffectPlanIsNative(plan)) {
+      auto descriptorReason = DescriptorEffectRejection(snapshot->styleSnapshots);
+      if (!descriptorReason.empty()) {
+        return rejectNativeEffectDefs(layer, descriptorReason);
+      }
       return rejectNativeEffectDefs(layer, plan.reason);
     }
     if (!plan.noOp) {
@@ -7016,32 +7035,21 @@ static void CollectModifierTextScopes(
 
 // Native text keeps the readable string and the run's enclosing transforms; prepared draws bake
 
-// The compiled prepared pipeline currently covers primitive/path shapes without text or
-// structural modifiers; every other layer keeps the established emission path.
+// The compiled prepared pipeline covers only element types whose descriptor certifies prepared
+// geometry or painter channels. Groups are containers, so their children are checked recursively.
 static bool CanUseCompiledTracks(const std::vector<Element*>& elements) {
   for (const auto* element : elements) {
     if (element == nullptr) {
       return false;
     }
-    switch (element->nodeType()) {
-      case NodeType::Rectangle:
-      case NodeType::Path:
-      case NodeType::Fill:
-        break;
-      case NodeType::Stroke:
-      case NodeType::TrimPath:
-      case NodeType::RoundCorner:
-        break;
-      case NodeType::Ellipse:
-      case NodeType::Polystar:
-        break;
-      case NodeType::Group:
-        if (!CanUseCompiledTracks(static_cast<const Group*>(element)->elements)) {
-          return false;
-        }
-        break;
-      default:
+    if (element->nodeType() == NodeType::Group) {
+      if (!CanUseCompiledTracks(static_cast<const Group*>(element)->elements)) {
         return false;
+      }
+      continue;
+    }
+    if (!IsSVGPreparedTrackNode(element->nodeType())) {
+      return false;
     }
   }
   return true;

@@ -4980,6 +4980,21 @@ static std::shared_ptr<pagx::PAGXDocument> MakeRectDocument(pagx::Rectangle** ou
   return doc;
 }
 
+// Strict rejects a channel the ledger cannot prove instead of emitting an approximate track; the
+// warning must name the channel and the blocking capability.
+static void ExpectStrictChannelRejected(const std::shared_ptr<pagx::PAGXDocument>& doc,
+                                        const char* channel, const char* reason) {
+  std::vector<std::string> warnings;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, {}, &warnings);
+  EXPECT_TRUE(svg.empty()) << svg;
+  bool reported = false;
+  for (const auto& warning : warnings) {
+    reported = reported || (warning.find(std::string("'") + channel + "'") != std::string::npos &&
+                            warning.find(reason) != std::string::npos);
+  }
+  EXPECT_TRUE(reported) << (warnings.empty() ? "no warnings" : warnings.front());
+}
+
 // The prepared chain owns both placements: a foreground painter is emitted after the layer's
 // children, so it overlays nested content exactly like the renderer's two-pass paint order.
 PAGX_TEST(PAGXSVGTest, SVGExport_PreparedForegroundPaintsAfterChildren) {
@@ -5167,8 +5182,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimShadowOnlySwitchesFilterDefs) {
   EXPECT_NE(svg.find("calcMode=\"discrete\""), std::string::npos);
 }
 
-// showBehindLayer follows the same discrete filter-variant path.
-PAGX_TEST(PAGXSVGTest, SVGExport_AnimShowBehindLayerSwitchesFilterDefs) {
+// A style graph always needs a source-produced viewport image, so an animated style channel is
+// class B and Strict rejects it instead of emitting a filter switch.
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimShowBehindLayerRejectedByStyleBake) {
   auto doc = MakeRectDocument();
   auto* shadow = doc->makeNode<pagx::DropShadowStyle>("style");
   shadow->offsetX = 5;
@@ -5186,9 +5202,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimShowBehindLayerSwitchesFilterDefs) {
   channel->keyframes.push_back({30, true, pagx::KeyframeInterpolationType::Hold, {}, {}});
   AttachTimeline(doc->layers[0], "anim");
 
-  auto svg = pagx::SVGExporter::ToSVG(*doc);
-  EXPECT_NE(svg.find("attributeName=\"filter\""), std::string::npos);
-  EXPECT_NE(svg.find("operator=\"out\""), std::string::npos);
+  ExpectStrictChannelRejected(doc, "showBehindLayer", "class B");
 }
 
 // A B-class channel under BestEffort must freeze at the template-static pose, report the
@@ -7487,6 +7501,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimRepeaterCopiesCoversOvershoot) {
 // P1: filter parameter animation
 //==============================================================================
 
+// P1: a non-zero blur needs a source pixel grid the writer cannot certify, so an animated blur
+// radius is class B and Strict rejects it instead of emitting a stdDeviation track.
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimBlurFilterStdDeviation) {
   auto doc = MakeRectDocument();
   auto* blur = doc->makeNode<pagx::BlurFilter>("blur");
@@ -7501,10 +7517,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimBlurFilterStdDeviation) {
   channel->keyframes.push_back({60, 8.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
   AttachTimeline(doc->layers[0], "anim");
 
-  auto svg = pagx::SVGExporter::ToSVG(*doc);
-  EXPECT_NE(svg.find("attributeName=\"stdDeviation\""), std::string::npos) << svg;
-  // The non-animated axis keeps its authored value, so the pair form is used throughout.
-  EXPECT_NE(svg.find("values=\"0 0;8 0\""), std::string::npos) << svg;
+  ExpectStrictChannelRejected(doc, "blurX", "class B");
 }
 
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimDropShadowOffset) {
@@ -7531,6 +7544,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimDropShadowOffset) {
   EXPECT_EQ(svg.find("attributeName=\"stdDeviation\""), std::string::npos);
 }
 
+// A BlendFilter colour needs a transparent-black source the writer cannot produce, so the channel
+// has no SMIL equivalent and Strict rejects it with the blocking note.
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimBlendFilterColor) {
   auto doc = MakeRectDocument();
   auto* blend = doc->makeNode<pagx::BlendFilter>("blend");
@@ -7546,9 +7561,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimBlendFilterColor) {
       {60, pagx::Color{0.0f, 0.0f, 1.0f, 1.0f}, pagx::KeyframeInterpolationType::Linear, {}, {}});
   AttachTimeline(doc->layers[0], "anim");
 
-  auto svg = pagx::SVGExporter::ToSVG(*doc);
-  EXPECT_NE(svg.find("attributeName=\"flood-color\""), std::string::npos);
-  EXPECT_NE(svg.find("values=\"#FF0000;#0000FF\""), std::string::npos) << svg;
+  ExpectStrictChannelRejected(doc, "color", "transparent-black input");
 }
 
 //==============================================================================
@@ -7762,15 +7775,7 @@ PAGX_TEST(PAGXSVGTest, SVGAnimationCapabilitiesDocIsCurrent) {
 // result matches the runtime algorithm, so Strict rejects instead of emitting a fake track.
 static void ExpectBakedNoiseChannelRejected(const std::shared_ptr<pagx::PAGXDocument>& doc,
                                             const char* channel) {
-  std::vector<std::string> warnings;
-  auto svg = pagx::SVGExporter::ToSVG(*doc, {}, &warnings);
-  EXPECT_TRUE(svg.empty()) << svg;
-  bool reported = false;
-  for (const auto& warning : warnings) {
-    reported = reported || (warning.find(std::string("'") + channel + "'") != std::string::npos &&
-                            warning.find("finite-scene bake") != std::string::npos);
-  }
-  EXPECT_TRUE(reported) << (warnings.empty() ? "no warnings" : warnings.front());
+  ExpectStrictChannelRejected(doc, channel, "class B");
 }
 
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimNoiseFilterSeed) {
@@ -7942,7 +7947,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimDropShadowFilterColor) {
   EXPECT_NE(svg.find("0 0 0 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0"), std::string::npos) << svg;
 }
 
-// M4.E: a shadow style colour animates the same feColorMatrix track.
+// M4.E: a shadow style graph needs a source-produced viewport image, so an animated style colour
+// is class B and Strict rejects it.
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimDropShadowStyleColor) {
   auto doc = MakeRectDocument();
   auto* style = doc->makeNode<pagx::DropShadowStyle>("shadowStyle");
@@ -7962,9 +7968,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimDropShadowStyleColor) {
       {60, pagx::Color{1, 0, 0, 1}, pagx::KeyframeInterpolationType::Linear, {}, {}});
   AttachTimeline(doc->layers[0], "anim");
 
-  auto svg = pagx::SVGExporter::ToSVG(*doc);
-  EXPECT_NE(svg.find("attributeName=\"values\""), std::string::npos) << svg;
-  EXPECT_NE(svg.find("0 0 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 0 1 0"), std::string::npos) << svg;
+  ExpectStrictChannelRejected(doc, "color", "class B");
 }
 
 // M4.E: a noise style seed is part of the active noise algorithm, so it stays class B.
@@ -8032,7 +8036,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimNoiseDuoFirstColor) {
   ExpectBakedNoiseChannelRejected(doc, "firstColor");
 }
 
-// M4.E: a shadow style spread animates the feMorphology radius.
+// M4.E: an analytic spread needs a source-produced viewport image, so an animated style spread is
+// class B and Strict rejects it.
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimShadowSpread) {
   auto doc = MakeRectDocument();
   auto* style = doc->makeNode<pagx::DropShadowStyle>("shadowStyle");
@@ -8050,15 +8055,12 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimShadowSpread) {
   channel->keyframes.push_back({60, 10.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
   AttachTimeline(doc->layers[0], "anim");
 
-  auto svg = pagx::SVGExporter::ToSVG(*doc);
-  EXPECT_NE(svg.find("<feMorphology"), std::string::npos) << svg;
-  EXPECT_NE(svg.find("attributeName=\"radius\""), std::string::npos) << svg;
-  EXPECT_NE(svg.find("values=\"4;10\""), std::string::npos) << svg;
+  ExpectStrictChannelRejected(doc, "spread", "class B");
 }
 
-// A spread track that crosses zero cannot animate feMorphology's discrete operator; Strict
-// rejects instead of freezing it.
-PAGX_TEST(PAGXSVGTest, SVGExport_AnimShadowSpreadCrossingZeroRejected) {
+// The whole inner shadow style graph is class B, so a spread track is rejected under Strict even
+// before the zero-crossing morph operator would need a discrete switch.
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimInnerShadowSpreadRejectedByStyleBake) {
   auto doc = MakeRectDocument();
   auto* style = doc->makeNode<pagx::InnerShadowStyle>("shadowStyle");
   style->offsetX = 4;
@@ -8074,16 +8076,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimShadowSpreadCrossingZeroRejected) {
   channel->keyframes.push_back({60, 4.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
   AttachTimeline(doc->layers[0], "anim");
 
-  std::vector<std::string> warnings;
-  pagx::SVGExportOptions strict = {};
-  strict.animation.policy = pagx::SVGAnimationPolicy::Strict;
-  auto strictSvg = pagx::SVGExporter::ToSVG(*doc, strict, &warnings);
-  EXPECT_TRUE(strictSvg.empty());
-  bool reported = false;
-  for (const auto& warning : warnings) {
-    reported = reported || warning.find("changes sign") != std::string::npos;
-  }
-  EXPECT_TRUE(reported) << (warnings.empty() ? "no warnings" : warnings[0]);
+  ExpectStrictChannelRejected(doc, "spread", "class B");
 }
 
 // M4.E: a noise size animation changes the active noise algorithm, so it stays class B.

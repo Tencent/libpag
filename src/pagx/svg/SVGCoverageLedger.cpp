@@ -21,6 +21,7 @@
 #include <string>
 #include <unordered_map>
 #include "pagx/PAGXChannelTable.h"
+#include "pagx/PAGXNodeChannel.h"
 
 namespace pagx {
 
@@ -121,13 +122,18 @@ std::vector<SVGChannelEntry> BuildLedger() {
   entries.push_back({NodeType::Stroke, "dashOffset", S, "animate stroke-dashoffset"});
 
   // Path modifiers
-  entries.push_back({NodeType::TrimPath, "start", S, "baked into the sibling shape d track"});
-  entries.push_back({NodeType::TrimPath, "end", S, "baked into the sibling shape d track"});
-  entries.push_back({NodeType::TrimPath, "offset", S, "baked into the sibling shape d track"});
-  entries.push_back({NodeType::RoundCorner, "radius", S, "baked into the sibling shape d track"});
+  // MergePath.mode is not animatable; boolean geometry remains Baked and never becomes a track.
   entries.push_back(
-      {NodeType::Repeater, "copies", S, "pre-built copies with per-copy opacity steps"});
-  entries.push_back({NodeType::Repeater, "offset", S, "per-copy transform and alpha ramp"});
+      {NodeType::TrimPath, "start", S, "sampled into sibling d by BuildBakedShapeDataTrack"});
+  entries.push_back(
+      {NodeType::TrimPath, "end", S, "sampled into sibling d by BuildBakedShapeDataTrack"});
+  entries.push_back(
+      {NodeType::TrimPath, "offset", S, "sampled into sibling d by BuildBakedShapeDataTrack"});
+  entries.push_back(
+      {NodeType::RoundCorner, "radius", S, "sampled into sibling d by BuildBakedShapeDataTrack"});
+  entries.push_back(
+      {NodeType::Repeater, "copies", S, "pre-built copies with per-copy opacity tracks"});
+  entries.push_back({NodeType::Repeater, "offset", S, "pre-built copy transform and alpha ramp"});
   entries.push_back({NodeType::Repeater, "anchor.x", S, "per-copy transform"});
   entries.push_back({NodeType::Repeater, "anchor.y", S, "per-copy transform"});
   entries.push_back({NodeType::Repeater, "position.x", S, "per-copy transform"});
@@ -191,83 +197,111 @@ std::vector<SVGChannelEntry> BuildLedger() {
                      "consumers are rejected"});
 
   // Layer styles
-  entries.push_back({NodeType::DropShadowStyle, "offsetX", S, "animate feOffset dx"});
-  entries.push_back({NodeType::DropShadowStyle, "offsetY", S, "animate feOffset dy"});
-  entries.push_back({NodeType::DropShadowStyle, "blurX", S, "animate feGaussianBlur stdDeviation"});
-  entries.push_back({NodeType::DropShadowStyle, "blurY", S, "animate feGaussianBlur stdDeviation"});
-  entries.push_back({NodeType::DropShadowStyle, "spread", S, "animate feMorphology radius"});
-  entries.push_back({NodeType::DropShadowStyle, "color", S, "animate feColorMatrix values"});
-  entries.push_back({NodeType::DropShadowStyle, "showBehindLayer", S, "discrete filter variant"});
-  entries.push_back({NodeType::InnerShadowStyle, "offsetX", S, "animate feOffset dx"});
-  entries.push_back({NodeType::InnerShadowStyle, "offsetY", S, "animate feOffset dy"});
+  // A style graph always needs a source-produced viewport image, which the writer cannot certify.
   entries.push_back(
-      {NodeType::InnerShadowStyle, "blurX", S, "animate feGaussianBlur stdDeviation"});
+      {NodeType::DropShadowStyle, "offsetX", P, "feOffset needs a source-produced viewport image"});
   entries.push_back(
-      {NodeType::InnerShadowStyle, "blurY", S, "animate feGaussianBlur stdDeviation"});
-  entries.push_back({NodeType::InnerShadowStyle, "spread", S, "animate feMorphology radius"});
-  entries.push_back({NodeType::InnerShadowStyle, "color", S, "animate feColorMatrix values"});
+      {NodeType::DropShadowStyle, "offsetY", P, "feOffset needs a source-produced viewport image"});
+  entries.push_back({NodeType::DropShadowStyle, "blurX", P,
+                     "non-zero blur needs a source-produced viewport image and pixel grid"});
+  entries.push_back({NodeType::DropShadowStyle, "blurY", P,
+                     "non-zero blur needs a source-produced viewport image and pixel grid"});
+  entries.push_back({NodeType::DropShadowStyle, "spread", P,
+                     "analytic spread needs a source-produced viewport image"});
   entries.push_back(
-      {NodeType::BackgroundBlurStyle, "blurX", P, "requires a finite-scene backdrop bake"});
+      {NodeType::DropShadowStyle, "color", P, "feFlood needs a source-produced viewport image"});
+  entries.push_back({NodeType::DropShadowStyle, "showBehindLayer", P,
+                     "contour knock-out needs a source-produced viewport image"});
+  entries.push_back({NodeType::InnerShadowStyle, "offsetX", P,
+                     "feOffset needs a source-produced viewport image"});
+  entries.push_back({NodeType::InnerShadowStyle, "offsetY", P,
+                     "feOffset needs a source-produced viewport image"});
+  entries.push_back({NodeType::InnerShadowStyle, "blurX", P,
+                     "non-zero blur needs a source-produced viewport image and pixel grid"});
+  entries.push_back({NodeType::InnerShadowStyle, "blurY", P,
+                     "non-zero blur needs a source-produced viewport image and pixel grid"});
+  entries.push_back({NodeType::InnerShadowStyle, "spread", P,
+                     "analytic spread needs a source-produced viewport image"});
   entries.push_back(
-      {NodeType::BackgroundBlurStyle, "blurY", P, "requires a finite-scene backdrop bake"});
+      {NodeType::InnerShadowStyle, "color", P, "feFlood needs a source-produced viewport image"});
+  entries.push_back({NodeType::BackgroundBlurStyle, "blurX", P,
+                     "active blur needs a source-produced backdrop composite"});
+  entries.push_back({NodeType::BackgroundBlurStyle, "blurY", P,
+                     "active blur needs a source-produced backdrop composite"});
+  entries.push_back({NodeType::GlassStyle, "refraction", P,
+                     "active glass needs a complete background composite"});
   entries.push_back(
-      {NodeType::GlassStyle, "refraction", P, "requires a finite-scene background bake"});
-  entries.push_back({NodeType::GlassStyle, "depth", P, "requires a finite-scene background bake"});
-  entries.push_back({NodeType::GlassStyle, "frost", P, "requires a finite-scene background bake"});
+      {NodeType::GlassStyle, "depth", P, "active glass needs a complete background composite"});
   entries.push_back(
-      {NodeType::GlassStyle, "dispersion", P, "requires a finite-scene background bake"});
-  entries.push_back({NodeType::GlassStyle, "splay", P, "requires a finite-scene background bake"});
+      {NodeType::GlassStyle, "frost", P, "active glass needs a complete background composite"});
+  entries.push_back({NodeType::GlassStyle, "dispersion", P,
+                     "active glass needs a complete background composite"});
   entries.push_back(
-      {NodeType::GlassStyle, "lightAngle", P, "requires a finite-scene background bake"});
+      {NodeType::GlassStyle, "splay", P, "active glass needs a complete background composite"});
+  entries.push_back({NodeType::GlassStyle, "lightAngle", P,
+                     "active glass needs a complete background composite"});
+  entries.push_back({NodeType::GlassStyle, "lightIntensity", P,
+                     "active glass needs a complete background composite"});
   entries.push_back(
-      {NodeType::GlassStyle, "lightIntensity", P, "requires a finite-scene background bake"});
-  entries.push_back({NodeType::NoiseStyle, "size", P, "active noise requires a finite-scene bake"});
+      {NodeType::NoiseStyle, "size", P, "active noise needs a closed composite bake"});
   entries.push_back(
-      {NodeType::NoiseStyle, "density", P, "active noise requires a finite-scene bake"});
-  entries.push_back({NodeType::NoiseStyle, "seed", P, "active noise requires a finite-scene bake"});
+      {NodeType::NoiseStyle, "density", P, "active noise needs a closed composite bake"});
   entries.push_back(
-      {NodeType::NoiseStyle, "color", P, "active noise requires a finite-scene bake"});
+      {NodeType::NoiseStyle, "seed", P, "active noise needs a closed composite bake"});
   entries.push_back(
-      {NodeType::NoiseStyle, "firstColor", P, "active noise requires a finite-scene bake"});
+      {NodeType::NoiseStyle, "color", P, "active noise needs a closed composite bake"});
   entries.push_back(
-      {NodeType::NoiseStyle, "secondColor", P, "active noise requires a finite-scene bake"});
+      {NodeType::NoiseStyle, "firstColor", P, "active noise needs a closed composite bake"});
   entries.push_back(
-      {NodeType::NoiseStyle, "opacity", P, "per-mode compositing requires a finite-scene bake"});
+      {NodeType::NoiseStyle, "secondColor", P, "active noise needs a closed composite bake"});
+  entries.push_back(
+      {NodeType::NoiseStyle, "opacity", P, "per-mode compositing needs a closed composite bake"});
 
   // Layer filters
-  entries.push_back({NodeType::BlurFilter, "blurX", S, "animate feGaussianBlur stdDeviation"});
-  entries.push_back({NodeType::BlurFilter, "blurY", S, "animate feGaussianBlur stdDeviation"});
-  entries.push_back({NodeType::DropShadowFilter, "offsetX", S, "animate feOffset dx"});
-  entries.push_back({NodeType::DropShadowFilter, "offsetY", S, "animate feOffset dy"});
+  entries.push_back({NodeType::BlurFilter, "blurX", P,
+                     "non-zero blur requires a source pixel grid and no downsampling"});
+  entries.push_back({NodeType::BlurFilter, "blurY", P,
+                     "non-zero blur requires a source pixel grid and no downsampling"});
+  entries.push_back({NodeType::DropShadowFilter, "offsetX", S,
+                     "feOffset dx in AddEffectShadow's full-time zero-blur graph"});
+  entries.push_back({NodeType::DropShadowFilter, "offsetY", S,
+                     "feOffset dy in AddEffectShadow's full-time zero-blur graph"});
+  entries.push_back({NodeType::DropShadowFilter, "blurX", P,
+                     "non-zero shadow blur requires a source pixel grid and no downsampling"});
+  entries.push_back({NodeType::DropShadowFilter, "blurY", P,
+                     "non-zero shadow blur requires a source pixel grid and no downsampling"});
+  entries.push_back({NodeType::DropShadowFilter, "color", S,
+                     "feFlood in AddEffectShadow's full-time zero-blur graph"});
+  entries.push_back({NodeType::DropShadowFilter, "shadowOnly", S,
+                     "feComposite gate in AddEffectShadow's full-time zero-blur graph"});
+  entries.push_back({NodeType::InnerShadowFilter, "offsetX", S,
+                     "feOffset dx in AddEffectShadow's full-time zero-blur graph"});
+  entries.push_back({NodeType::InnerShadowFilter, "offsetY", S,
+                     "feOffset dy in AddEffectShadow's full-time zero-blur graph"});
+  entries.push_back({NodeType::InnerShadowFilter, "blurX", P,
+                     "non-zero shadow blur requires a source pixel grid and no downsampling"});
+  entries.push_back({NodeType::InnerShadowFilter, "blurY", P,
+                     "non-zero shadow blur requires a source pixel grid and no downsampling"});
+  entries.push_back({NodeType::InnerShadowFilter, "color", S,
+                     "feFlood in AddEffectShadow's full-time zero-blur graph"});
+  entries.push_back({NodeType::InnerShadowFilter, "shadowOnly", S,
+                     "feComposite gate in AddEffectShadow's full-time zero-blur graph"});
+  entries.push_back({NodeType::BlendFilter, "color", P,
+                     "BlendFilter awaits a source-produced transparent-black input"});
   entries.push_back(
-      {NodeType::DropShadowFilter, "blurX", S, "animate feGaussianBlur stdDeviation"});
+      {NodeType::NoiseFilter, "size", P, "active noise needs a closed composite bake"});
   entries.push_back(
-      {NodeType::DropShadowFilter, "blurY", S, "animate feGaussianBlur stdDeviation"});
-  entries.push_back({NodeType::DropShadowFilter, "color", S, "animate feColorMatrix values"});
-  entries.push_back({NodeType::DropShadowFilter, "shadowOnly", S, "discrete filter variant"});
-  entries.push_back({NodeType::InnerShadowFilter, "offsetX", S, "animate feOffset dx"});
-  entries.push_back({NodeType::InnerShadowFilter, "offsetY", S, "animate feOffset dy"});
+      {NodeType::NoiseFilter, "density", P, "active noise needs a closed composite bake"});
   entries.push_back(
-      {NodeType::InnerShadowFilter, "blurX", S, "animate feGaussianBlur stdDeviation"});
+      {NodeType::NoiseFilter, "seed", P, "active noise needs a closed composite bake"});
   entries.push_back(
-      {NodeType::InnerShadowFilter, "blurY", S, "animate feGaussianBlur stdDeviation"});
-  entries.push_back({NodeType::InnerShadowFilter, "color", S, "animate feColorMatrix values"});
-  entries.push_back({NodeType::InnerShadowFilter, "shadowOnly", S, "discrete filter variant"});
-  entries.push_back({NodeType::BlendFilter, "color", S, "animate feFlood flood-color"});
+      {NodeType::NoiseFilter, "color", P, "active noise needs a closed composite bake"});
   entries.push_back(
-      {NodeType::NoiseFilter, "size", P, "active noise requires a finite-scene bake"});
+      {NodeType::NoiseFilter, "firstColor", P, "active noise needs a closed composite bake"});
   entries.push_back(
-      {NodeType::NoiseFilter, "density", P, "active noise requires a finite-scene bake"});
+      {NodeType::NoiseFilter, "secondColor", P, "active noise needs a closed composite bake"});
   entries.push_back(
-      {NodeType::NoiseFilter, "seed", P, "active noise requires a finite-scene bake"});
-  entries.push_back(
-      {NodeType::NoiseFilter, "color", P, "active noise requires a finite-scene bake"});
-  entries.push_back(
-      {NodeType::NoiseFilter, "firstColor", P, "active noise requires a finite-scene bake"});
-  entries.push_back(
-      {NodeType::NoiseFilter, "secondColor", P, "active noise requires a finite-scene bake"});
-  entries.push_back(
-      {NodeType::NoiseFilter, "opacity", P, "per-mode compositing requires a finite-scene bake"});
+      {NodeType::NoiseFilter, "opacity", P, "per-mode compositing needs a closed composite bake"});
 
   return entries;
 }
@@ -393,6 +427,24 @@ SVGChannelConsumer ConsumerOf(NodeType type, const std::string& channel) {
   }
 }
 
+// The prepared compiler owns primitive/modifier d output and leaf painter attributes. Text
+// shaping, Repeater copies and MergePath booleans keep their authored scopes.
+bool PreparedTrackOf(NodeType type) {
+  switch (type) {
+    case NodeType::Rectangle:
+    case NodeType::Ellipse:
+    case NodeType::Polystar:
+    case NodeType::Path:
+    case NodeType::TrimPath:
+    case NodeType::RoundCorner:
+    case NodeType::Fill:
+    case NodeType::Stroke:
+      return true;
+    default:
+      return false;
+  }
+}
+
 void CompleteDescriptor(SVGChannelDescriptor* descriptor) {
   descriptor->consumer = ConsumerOf(descriptor->type, descriptor->channel);
   descriptor->conditions = SVGChannelCondition::SerializedReconstruction;
@@ -425,6 +477,10 @@ void CompleteDescriptor(SVGChannelDescriptor* descriptor) {
   if (descriptor->type == NodeType::NoiseStyle || descriptor->type == NodeType::NoiseFilter) {
     descriptor->conditions = descriptor->conditions | SVGChannelCondition::FullTimeNoOp;
   }
+  descriptor->preparedTrack = descriptor->status == SVGChannelStatus::Supported &&
+                              descriptor->capability != SVGCapabilityClass::Baked &&
+                              descriptor->capability != SVGCapabilityClass::Unsupported &&
+                              PreparedTrackOf(descriptor->type);
 }
 
 // Channels that need a finite-scene bake, listed explicitly so capability never depends on the
@@ -438,6 +494,9 @@ bool IsBakeOnlyChannel(NodeType type, const std::string& channel) {
     case NodeType::ConicGradient:
     case NodeType::DiamondGradient:
       return true;
+    case NodeType::DropShadowStyle:
+    case NodeType::InnerShadowStyle:
+      return true;
     case NodeType::BackgroundBlurStyle:
       return channel == "blurX" || channel == "blurY";
     case NodeType::GlassStyle:
@@ -445,6 +504,11 @@ bool IsBakeOnlyChannel(NodeType type, const std::string& channel) {
     case NodeType::NoiseStyle:
     case NodeType::NoiseFilter:
       return true;
+    case NodeType::BlurFilter:
+      return channel == "blurX" || channel == "blurY";
+    case NodeType::DropShadowFilter:
+    case NodeType::InnerShadowFilter:
+      return channel == "blurX" || channel == "blurY";
     default:
       return false;
   }
@@ -545,7 +609,7 @@ SVGChannelDescriptor DescribeSVGChannel(NodeType type, const std::string& channe
     descriptor.representation = SVGChannelRepresentation::SampledData;
     descriptor.authorType = ChannelValueType::ImageRef;
     descriptor.runtimeType = ChannelValueType::PAGImage;
-    descriptor.note = "finite typed ImageRef resource dictionary";
+    descriptor.note = "finite typed ImageRef dictionary emitted by WriteImagePatternAnimates";
     descriptor.rejects = RejectsOf(descriptor.capability);
     CompleteDescriptor(&descriptor);
     return descriptor;
@@ -604,6 +668,50 @@ bool IsSVGChannelSupported(NodeType type, const std::string& channel) {
          descriptor.capability != SVGCapabilityClass::Baked &&
          descriptor.capability != SVGCapabilityClass::Unsupported &&
          descriptor.consumer != SVGChannelConsumer::None;
+}
+
+bool IsSVGPreparedTrackNode(NodeType type) {
+  bool hasAnimatableChannel = false;
+  for (const auto& channel : ListChannels(type)) {
+    if (!IsAnimatableChannel(type, channel)) {
+      continue;
+    }
+    hasAnimatableChannel = true;
+    auto descriptor = DescribeSVGChannel(type, channel);
+    if (!descriptor.preparedTrack || (descriptor.consumer != SVGChannelConsumer::Geometry &&
+                                      descriptor.consumer != SVGChannelConsumer::Painter)) {
+      return false;
+    }
+  }
+  if (hasAnimatableChannel) {
+    return true;
+  }
+  return type == NodeType::Path && DescribeSVGChannel(type, "point0.x").preparedTrack;
+}
+
+bool SVGEffectHasDescriptorOutput(NodeType type, std::string* reason) {
+  bool supported = false;
+  std::string blocked = {};
+  for (const auto& channel : ListChannels(type)) {
+    if (!IsAnimatableChannel(type, channel)) {
+      continue;
+    }
+    auto descriptor = DescribeSVGChannel(type, channel);
+    if (descriptor.status == SVGChannelStatus::Supported &&
+        descriptor.capability != SVGCapabilityClass::Baked &&
+        descriptor.capability != SVGCapabilityClass::Unsupported &&
+        descriptor.consumer == SVGChannelConsumer::Filter) {
+      supported = true;
+      continue;
+    }
+    if (blocked.empty()) {
+      blocked = descriptor.note;
+    }
+  }
+  if (!supported && reason != nullptr) {
+    *reason = blocked;
+  }
+  return supported;
 }
 
 }  // namespace pagx
