@@ -8624,9 +8624,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_StrokeOnlyContourMaskUsesMask) {
   EXPECT_FALSE(warned);
 }
 
-// ST7 remainder: backdrop effects have no SVG equivalent under D8=off. They must be reported as
-// dropped rather than silently skipped while the base content still renders.
-PAGX_TEST(PAGXSVGTest, SVGExport_BackdropStylesAreReported) {
+// ST7 remainder: backdrop effects cannot be expressed as plain SVG, so PreserveAppearance bakes
+// the closed scope into a patch instead of silently skipping them.
+PAGX_TEST(PAGXSVGTest, SVGExport_BackdropStylesAreBaked) {
   auto doc = MakeRectDocument();
   auto* glass = doc->makeNode<pagx::GlassStyle>("glass");
   doc->layers[0]->styles.push_back(glass);
@@ -8641,7 +8641,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_BackdropStylesAreReported) {
   for (const auto& warning : warnings) {
     reported = reported || warning.find("backdrop-dependent layer styles") != std::string::npos;
   }
-  EXPECT_TRUE(reported);
+  // The closed-scope bake preserves the effect, so it must not be reported as dropped.
+  EXPECT_FALSE(reported);
 }
 
 // ST8: a TextBox run whose GlyphRun data yields no outline (here: no Font) is dropped, and the

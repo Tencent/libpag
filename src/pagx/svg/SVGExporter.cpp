@@ -31,6 +31,7 @@
 #include <memory>
 #include <random>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 #include "base/utils/MathUtil.h"
@@ -80,6 +81,7 @@
 #include "pagx/svg/SVGAnimationPlan.h"
 #include "pagx/svg/SVGAnimationWriter.h"
 #include "pagx/svg/SVGBlendMode.h"
+#include "pagx/svg/SVGCompositePlan.h"
 #include "pagx/svg/SVGCoverageLedger.h"
 #include "pagx/svg/SVGEffectEmitter.h"
 #include "pagx/svg/SVGExportBudget.h"
@@ -938,6 +940,22 @@ class SVGWriter {
   GPUContext _gpu;
   LayerBuildResult _buildResult = {};
 
+  // Closed composite replacements, keyed by every layer path the patch consumes. A layer is either
+  // fully replaced by the patch or partially consumed as an open ancestor whose own content is
+  // already baked while its remaining children stay vector.
+  struct CompositePatch {
+    std::string href = {};
+    tgfx::Rect region = tgfx::Rect::MakeEmpty();
+    const tgfx::Layer* coordinateSpace = nullptr;
+    bool emitted = false;
+  };
+  struct CompositeLayerUse {
+    size_t patch = 0;
+    bool fullyConsumed = false;
+  };
+  std::vector<CompositePatch> _compositePatches = {};
+  std::unordered_map<std::string, CompositeLayerUse> _compositeLayerUses = {};
+
   Rect _gradientUserSpaceBounds = {};
 
   // Animated Group chain for the geometry element currently being emitted, set by
@@ -1171,8 +1189,23 @@ class SVGWriter {
 
   RasterizeResult rasterizeLayerAsImage(SVGBuilder& out, const Layer* layer);
 
-  // Bakes the full scene when backdrop-dependent layer styles make a local vector patch unsafe.
-  bool writeDocumentBackdropBake(SVGBuilder& out, float scale);
+  // Tries one layer's closed source scope before the isolated masked-layer raster. Returns false
+  // when the plan cannot splice this layer at the current output position.
+  bool tryClosedLayerConsumption(SVGBuilder& out, const Layer* layer);
+
+  // Plans and renders every closed composite consumption needed by backdrop-dependent styles.
+  // PreserveAppearance rejects and only BestEffort keeps the explicitly degraded vector output.
+  bool prepareClosedCompositeBakes();
+
+  // Emits the raster patch for one consumption at the anchor layer's document position.
+  void writeCompositePatch(SVGBuilder& out, size_t patchIndex, const std::string& layerPath);
+
+  // Emits one replacement image, mapped from the consumption's coordinate space to `targetSpace`.
+  bool writeCompositeImage(SVGBuilder& out, const std::string& href, const tgfx::Rect& region,
+                           const tgfx::Layer* coordinateSpace, const tgfx::Layer* targetSpace);
+
+  // Strict policies reject a missing closed bake; only BestEffort reports the dropped backdrop.
+  void reportClosedCompositeFailure(const std::string& reason);
 
   // Result of the prepared-content path. Output and ValidEmpty mirror SVGPreparedEmitResult;
   // Unavailable means the prepared snapshot or resource cannot serve this layer and the caller may
@@ -1553,8 +1586,10 @@ class SVGWriter {
   void writeLayerInnerAttributes(SVGBuilder& out, const Layer* layer);
   // Emits contents + composition layers + child layers. Used both for the
   // needs-group path (inside the <g>) and for the bare-through path.
+  // suppressOwnBackground skips this layer's background draws because a closed
+  // composite patch replaced them; its foreground and remaining children stay vector.
   void writeLayerBody(SVGBuilder& out, const Layer* layer, const std::string& layerPath,
-                      float perChildAlpha = 1.0f);
+                      float perChildAlpha = 1.0f, bool suppressOwnBackground = false);
 
   // Writes flood-color (and optional flood-opacity) on the current feFlood element, with Display
   // P3 override when the color's colorSpace is DisplayP3.
@@ -6096,6 +6131,11 @@ const LayerBuildResult& SVGWriter::ensureBuildResult() {
 }
 
 SVGWriter::RasterizeResult SVGWriter::rasterizeLayerAsImage(SVGBuilder& out, const Layer* layer) {
+  // A closed consumption keeps the layer's real mask/alpha/effect closure; the isolated masked
+  // bake below remains for positions the plan cannot close at this output point.
+  if (tryClosedLayerConsumption(out, layer)) {
+    return RasterizeResult::Baked;
+  }
   auto& buildResult = ensureBuildResult();
   auto layerIt = buildResult.layerMap.find(layer);
   if (layerIt == buildResult.layerMap.end() || layerIt->second == nullptr) {
@@ -6216,90 +6256,253 @@ SVGWriter::RasterizeResult SVGWriter::rasterizeLayerAsImage(SVGBuilder& out, con
   return RasterizeResult::Baked;
 }
 
-bool SVGWriter::writeDocumentBackdropBake(SVGBuilder& out, float scale) {
-  auto& buildResult = ensureBuildResult();
-  if (buildResult.root == nullptr) {
-    addWarning("backdrop bake failed: the document produced no render tree.", "backdrop-baked",
-               SVGDiagnosticAction::Rejected);
+// Closed composite planning reserves only what the shared export still owns, so a BestEffort
+// attempt cannot poison the document budget when the plan is abandoned.
+static SVGBudget CompositePlanBudgetLimits(const std::shared_ptr<SVGExportBudget>& shared) {
+  SVGBudget limits = shared->limits;
+  limits.maxGeneratedElements = shared->remaining(SVGBudgetKind::GeneratedElements);
+  limits.maxGeometryPoints = shared->remaining(SVGBudgetKind::GeometryPoints);
+  limits.maxGlyphs = shared->remaining(SVGBudgetKind::Glyphs);
+  limits.maxRasterPixels = shared->remaining(SVGBudgetKind::RasterPixels);
+  limits.maxEncodedBytes = shared->remaining(SVGBudgetKind::EncodedBytes);
+  return limits;
+}
+
+static bool CommitCompositePlanBudget(const std::shared_ptr<SVGExportBudget>& shared,
+                                      const SVGExportBudget& local) {
+  return shared->consume(SVGBudgetKind::GeneratedElements,
+                         local.used(SVGBudgetKind::GeneratedElements)) &&
+         shared->consume(SVGBudgetKind::GeometryPoints, local.used(SVGBudgetKind::GeometryPoints)) &&
+         shared->consume(SVGBudgetKind::Glyphs, local.used(SVGBudgetKind::Glyphs)) &&
+         shared->consume(SVGBudgetKind::RasterPixels, local.used(SVGBudgetKind::RasterPixels)) &&
+         shared->consume(SVGBudgetKind::EncodedBytes, local.used(SVGBudgetKind::EncodedBytes));
+}
+
+// A scope that starts inside the range but closes after it stays half-vector. Its own group effects
+// would then apply to the unconsumed remainder a second time, so only plain containers are legal.
+static bool CompositeConsumptionHasOpenAncestorEffects(const SVGCompositePlan& plan,
+                                                       const SVGCompositeConsumption& consumption) {
+  for (const auto& scope : plan.scopes) {
+    if (scope.firstEvent < consumption.firstEvent || scope.firstEvent >= consumption.endEvent ||
+        scope.endEvent <= consumption.endEvent) {
+      continue;
+    }
+    if (!scope.runtimeLayer->layerStyles().empty() || !scope.runtimeLayer->filters().empty()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void SVGWriter::reportClosedCompositeFailure(const std::string& reason) {
+  if (_bakeUnsupported || _rejectUnsupported) {
+    addWarning("closed composite bake failed: " + reason +
+                   " The static policy rejects the document instead of freezing it.",
+               "backdrop-composite", SVGDiagnosticAction::Rejected);
+    _rejected = true;
+    return;
+  }
+  addWarning("closed composite bake was not produced: " + reason +
+                 " The backdrop effect is dropped instead of baking the whole document.",
+             "backdrop-composite", SVGDiagnosticAction::Dropped);
+}
+
+bool SVGWriter::writeCompositeImage(SVGBuilder& out, const std::string& href,
+                                    const tgfx::Rect& region, const tgfx::Layer* coordinateSpace,
+                                    const tgfx::Layer* targetSpace) {
+  if (href.empty() || region.isEmpty()) {
+    return true;
+  }
+  tgfx::Matrix matrix = tgfx::Matrix::I();
+  if (coordinateSpace != nullptr && targetSpace != nullptr && coordinateSpace != targetSpace) {
+    matrix = coordinateSpace->getRelativeMatrix(targetSpace);
+  }
+  if (!matrix.isFinite()) {
+    addWarning("closed composite patch has a non-finite placement transform.",
+               "backdrop-composite", SVGDiagnosticAction::Rejected);
     _rejected = true;
     return false;
   }
-  auto bounds = buildResult.root->getBounds();
-  if (bounds.isEmpty()) {
-    addWarning("backdrop bake failed: the rendered scene has empty bounds.", "backdrop-baked",
-               SVGDiagnosticAction::Rejected);
-    _rejected = true;
-    return false;
+  out.openElement("g");
+  auto transform = MatrixToSVGTransform(FromTGFX(matrix));
+  if (!transform.empty()) {
+    out.addAttribute("transform", transform);
   }
-  double pixelWidth = std::ceil(static_cast<double>(bounds.width()) * scale);
-  double pixelHeight = std::ceil(static_cast<double>(bounds.height()) * scale);
-  if (!std::isfinite(pixelWidth) || !std::isfinite(pixelHeight) || pixelWidth < 1 ||
-      pixelHeight < 1 || pixelWidth > static_cast<double>(_budget.maxRasterEdge) ||
-      pixelHeight > static_cast<double>(_budget.maxRasterEdge) ||
-      pixelWidth > static_cast<double>(std::numeric_limits<int>::max()) ||
-      pixelHeight > static_cast<double>(std::numeric_limits<int>::max())) {
-    addWarning("backdrop bake failed: the scene has non-finite or oversized raster dimensions.",
-               "budget-exceeded", SVGDiagnosticAction::Rejected);
-    _rejected = true;
-    return false;
-  }
-  auto width = static_cast<int>(pixelWidth);
-  auto height = static_cast<int>(pixelHeight);
-  ImageResourceLimits limits = {};
-  limits.maxPixels = _context->budget != nullptr
-                         ? _context->budget->remaining(SVGBudgetKind::RasterPixels)
-                         : _budget.maxRasterPixels;
-  limits.maxEncodedBytes = _context->budget != nullptr
-                               ? _context->budget->remaining(SVGBudgetKind::EncodedBytes)
-                               : _budget.maxEncodedBytes;
-  limits.maxPixelBytes = limits.maxPixels > std::numeric_limits<size_t>::max() / 4
-                             ? std::numeric_limits<size_t>::max()
-                             : limits.maxPixels * 4;
-  if (!CheckImageResourceBudget(width, height, limits, true)) {
-    addWarning("backdrop bake failed: the scene exceeds the raster budget.", "budget-exceeded",
-               SVGDiagnosticAction::Rejected);
-    _rejected = true;
-    return false;
-  }
-  size_t encodedBound = 0;
-  if (!GetImagePNGEncodingBound(width, height, &encodedBound)) {
-    addWarning("backdrop bake failed: the scene has an unrepresentable PNG encoding bound.",
-               "budget-exceeded", SVGDiagnosticAction::Rejected);
-    _rejected = true;
-    return false;
-  }
-  if (_context->budget != nullptr &&
-      (!_context->budget->consume(SVGBudgetKind::RasterPixels,
-                                  static_cast<size_t>(width) * static_cast<size_t>(height)) ||
-       !_context->budget->consume(SVGBudgetKind::EncodedBytes, encodedBound))) {
-    addWarning("backdrop bake failed: the shared raster budget was exhausted.", "budget-exceeded",
-               SVGDiagnosticAction::Rejected);
-    _rejected = true;
-    return false;
-  }
-  auto pngData = RenderLayerCompositeWithBackdrop(&_gpu, buildResult.root, buildResult.root, scale);
-  if (!pngData || pngData->size() == 0) {
-    addWarning("backdrop bake failed: the renderer produced no pixel data.", "backdrop-baked",
-               SVGDiagnosticAction::Rejected);
-    _rejected = true;
-    return false;
-  }
-  if (_context->budget != nullptr && encodedBound > pngData->size()) {
-    _context->budget->release(SVGBudgetKind::EncodedBytes, encodedBound - pngData->size());
-  }
+  out.closeElementStart();
   out.openElement("image");
-  out.addAttribute("href",
-                   "data:image/png;base64," + Base64Encode(pngData->bytes(), pngData->size()));
-  out.addRequiredAttribute("x", bounds.left);
-  out.addRequiredAttribute("y", bounds.top);
-  out.addRequiredAttribute("width", bounds.width());
-  out.addRequiredAttribute("height", bounds.height());
+  out.addAttribute("href", href);
+  out.addRequiredAttribute("x", region.left);
+  out.addRequiredAttribute("y", region.top);
+  out.addRequiredAttribute("width", region.width());
+  out.addRequiredAttribute("height", region.height());
   out.closeElementSelfClosing();
-  addWarning(
-      "document contains backdrop-dependent layer styles; the full scene was baked into "
-      "one image and the vector prefix was replaced.",
-      "backdrop-baked", SVGDiagnosticAction::Approximated);
+  out.closeElement();
   return true;
+}
+
+void SVGWriter::writeCompositePatch(SVGBuilder& out, size_t patchIndex,
+                                    const std::string& layerPath) {
+  if (patchIndex >= _compositePatches.size()) {
+    return;
+  }
+  auto& patch = _compositePatches[patchIndex];
+  if (patch.emitted) {
+    return;
+  }
+  patch.emitted = true;
+  const tgfx::Layer* targetSpace = nullptr;
+  if (_context->initialFrame != nullptr) {
+    const auto* snapshot = _context->initialFrame->LookupLayer(layerPath);
+    if (snapshot != nullptr && snapshot->runtimeLayer != nullptr) {
+      targetSpace = snapshot->runtimeLayer->parent();
+    }
+    if (targetSpace == nullptr) {
+      targetSpace = _context->initialFrame->root.get();
+    }
+  }
+  writeCompositeImage(out, patch.href, patch.region, patch.coordinateSpace, targetSpace);
+}
+
+bool SVGWriter::prepareClosedCompositeBakes() {
+  // BestEffort and VectorOnly never add effect bitmaps; only PreserveAppearance may bake a
+  // complete closed region, and it must reject instead of silently degrading.
+  if (!_bakeUnsupported) {
+    return true;
+  }
+  auto frame = _context->initialFrame;
+  if (frame == nullptr || _context->session == nullptr || _context->budget == nullptr) {
+    reportClosedCompositeFailure("the export session owns no source frame.");
+    return false;
+  }
+  std::vector<SVGCompositeRequest> requests = {};
+  for (const auto& layer : frame->layers) {
+    for (const auto& style : layer.styleSnapshots) {
+      if (style.type != NodeType::BackgroundBlurStyle && style.type != NodeType::GlassStyle) {
+        continue;
+      }
+      SVGCompositeRequest request = {};
+      request.layerPath = layer.layerPath;
+      request.requiresBackdrop = true;
+      request.allowExternalTransformAlpha = false;
+      request.purpose = SVGCompositePurpose::StaticReplacement;
+      requests.push_back(std::move(request));
+      break;
+    }
+  }
+  if (requests.empty()) {
+    return true;
+  }
+  auto budget = std::make_shared<SVGExportBudget>(CompositePlanBudgetLimits(_context->budget));
+  SVGCompositePlan plan = {};
+  std::vector<std::string> planWarnings = {};
+  if (!BuildSVGCompositePlan(frame, requests, _context->session->animationPlan(), _exportOptions,
+                             budget, &plan, &planWarnings)) {
+    reportClosedCompositeFailure(planWarnings.empty() ? budget->failureReason()
+                                                      : planWarnings.front());
+    return false;
+  }
+  for (const auto& consumption : plan.consumptions) {
+    if (consumption.needsAnimationCompilation || consumption.needsExternalAnimationCompilation) {
+      reportClosedCompositeFailure("the closed range owns unproved dynamic dependencies.");
+      return false;
+    }
+    if (CompositeConsumptionHasOpenAncestorEffects(plan, consumption)) {
+      reportClosedCompositeFailure("an open ancestor would apply its group effects twice.");
+      return false;
+    }
+  }
+  std::vector<CompositePatch> patches = {};
+  std::unordered_map<std::string, CompositeLayerUse> uses = {};
+  for (size_t index = 0; index < plan.consumptions.size(); index++) {
+    const auto& consumption = plan.consumptions[index];
+    auto raster =
+        RenderSVGCompositeConsumption(&_gpu, _context->session.get(), plan, index, 0, _rasterScale);
+    auto state = raster.resource.state;
+    if (state != ResourceState::Ready && state != ResourceState::ValidEmpty) {
+      reportClosedCompositeFailure(raster.resource.reason.empty()
+                                       ? "the closed raster produced no replacement patch."
+                                       : raster.resource.reason);
+      return false;
+    }
+    CompositePatch patch = {};
+    patch.region = raster.replacementRegion;
+    patch.coordinateSpace = plan.scopes[consumption.coordinateScope].runtimeLayer.get();
+    if (state == ResourceState::Ready && raster.resource.encodedData != nullptr) {
+      patch.href = "data:image/png;base64," + Base64Encode(raster.resource.encodedData->bytes(),
+                                                           raster.resource.encodedData->size());
+    }
+    patches.push_back(std::move(patch));
+    for (size_t scopeIndex = 0; scopeIndex < plan.scopes.size(); scopeIndex++) {
+      const auto& scope = plan.scopes[scopeIndex];
+      if (scope.frameLayer == std::numeric_limits<size_t>::max() || scope.inputOnly ||
+          scope.firstEvent >= consumption.endEvent || scope.firstEvent < consumption.firstEvent) {
+        continue;
+      }
+      const bool fullyConsumed = scope.endEvent <= consumption.endEvent;
+      CompositeLayerUse use = {};
+      use.patch = index;
+      use.fullyConsumed = fullyConsumed;
+      uses[plan.ownedFrame->layers[scope.frameLayer].layerPath] = use;
+    }
+  }
+  if (!CommitCompositePlanBudget(_context->budget, *budget)) {
+    reportClosedCompositeFailure(_context->budget->failureReason());
+    return false;
+  }
+  _compositePatches = std::move(patches);
+  _compositeLayerUses = std::move(uses);
+  addWarning("backdrop-dependent layers were replaced by " +
+                 std::to_string(_compositePatches.size()) +
+                 " closed composite patch(es); consumed source content is not emitted twice.",
+             "backdrop-composite", SVGDiagnosticAction::Approximated);
+  return true;
+}
+
+bool SVGWriter::tryClosedLayerConsumption(SVGBuilder& out, const Layer* layer) {
+  const auto* snapshot = scopedSnapshot(layer);
+  if (snapshot == nullptr || snapshot->layerPath.empty() || _context->session == nullptr ||
+      _context->initialFrame == nullptr || _context->budget == nullptr ||
+      _context->budget->failed()) {
+    return false;
+  }
+  SVGCompositeRequest request = {};
+  request.layerPath = snapshot->layerPath;
+  request.requiresBackdrop = false;
+  request.allowExternalTransformAlpha = false;
+  request.purpose = SVGCompositePurpose::StaticReplacement;
+  auto budget = std::make_shared<SVGExportBudget>(CompositePlanBudgetLimits(_context->budget));
+  SVGCompositePlan plan = {};
+  if (!BuildSVGCompositePlan(_context->initialFrame, {request}, _context->session->animationPlan(),
+                             _exportOptions, budget, &plan, nullptr) ||
+      plan.consumptions.size() != 1) {
+    return false;
+  }
+  const auto& consumption = plan.consumptions.front();
+  if (consumption.prefix || consumption.needsAnimationCompilation ||
+      consumption.needsExternalAnimationCompilation ||
+      CompositeConsumptionHasOpenAncestorEffects(plan, consumption)) {
+    return false;
+  }
+  auto raster =
+      RenderSVGCompositeConsumption(&_gpu, _context->session.get(), plan, 0, 0, _rasterScale);
+  if (raster.resource.state == ResourceState::ValidEmpty) {
+    return true;
+  }
+  if (raster.resource.state != ResourceState::Ready || raster.resource.encodedData == nullptr) {
+    return false;
+  }
+  if (!CommitCompositePlanBudget(_context->budget, *budget)) {
+    _rejected = true;
+    return false;
+  }
+  auto href = "data:image/png;base64," + Base64Encode(raster.resource.encodedData->bytes(),
+                                                      raster.resource.encodedData->size());
+  const tgfx::Layer* targetSpace = snapshot->runtimeLayer == nullptr
+                                       ? nullptr
+                                       : snapshot->runtimeLayer->parent();
+  return writeCompositeImage(out, href, raster.replacementRegion,
+                             plan.scopes[consumption.coordinateScope].runtimeLayer.get(),
+                             targetSpace);
 }
 
 //==============================================================================
@@ -10198,6 +10401,19 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
   if (_context->initialFrame != nullptr) {
     _animWriter.SetLayerContext(_context->initialFrame->LookupLayer(currentScopePath(), layer));
   }
+  // A closed composite patch replaces the source prefix at this exact document position, so the
+  // anchor layer and every fully consumed layer must not emit their source content again.
+  bool compositePartial = false;
+  if (!resolvedPath.empty()) {
+    auto use = _compositeLayerUses.find(resolvedPath);
+    if (use != _compositeLayerUses.end()) {
+      writeCompositePatch(out, use->second.patch, resolvedPath);
+      if (use->second.fullyConsumed) {
+        return;
+      }
+      compositePartial = true;
+    }
+  }
   // An animated visibility channel turns the layer into a lasting SMIL host, so the static invisible
   // state must not elide the element that carries the animation. A hidden layer is skipped
   // regardless of whether it owns a mask: the mask only describes what the owner clips, it does not
@@ -10225,7 +10441,7 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
   // Note: the SVG feature probe only covers layer->contents; layer styles (including
   // BackgroundBlurStyle and GlassStyle, which SVG has no portable primitive for) are handled
   // separately by the explicit skip in writeStyleList / writeFilterAndStyleDefs.
-  auto features = ProbeLayerFeaturesForSVG(layer);
+  auto features = compositePartial ? SVGFeatureFlags{} : ProbeLayerFeaturesForSVG(layer);
   // TextModifier is resolvable when every target Text carries full GlyphRun channels: the resolver
   // bakes the per-character transform into the glyphs, so the layer can stay vector.
   if (features.hasTextModifier && _resolver.CanBakeTextModifiers(layer->contents)) {
@@ -10239,7 +10455,7 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
   // excludeChildEffects selects a style input that excludes the children's own effects. Building
   // that independent input in SVG would require re-recording a partial subtree, so the layer is
   // baked with the renderer tree, which already applies the flag exactly.
-  bool exactStyleBake = LayerHasExcludeChildEffectsStyle(layer);
+  bool exactStyleBake = !compositePartial && LayerHasExcludeChildEffectsStyle(layer);
   if (exactStyleBake) {
     if (_rejectUnsupported || animated) {
       addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
@@ -10335,7 +10551,7 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
   float perChildAlpha = (!useGroupAlpha && layer->alpha < 1.0f) ? layer->alpha : 1.0f;
 
   if (!needsGroup) {
-    writeLayerBody(out, layer, layerPath, perChildAlpha);
+    writeLayerBody(out, layer, layerPath, perChildAlpha, compositePartial);
     return;
   }
 
@@ -10413,7 +10629,7 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
     out.closeElementStart();
   }
 
-  writeLayerBody(out, layer, layerPath, perChildAlpha);
+  writeLayerBody(out, layer, layerPath, perChildAlpha, compositePartial);
 
   if (hasScrollOffset) {
     out.closeElement();
@@ -10427,7 +10643,7 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
 }
 
 void SVGWriter::writeLayerBody(SVGBuilder& out, const Layer* layer, const std::string& layerPath,
-                               float perChildAlpha) {
+                               float perChildAlpha, bool suppressOwnBackground) {
   // PAGX placement: Fill/Stroke with placement="foreground" paint AFTER child layers and
   // composition layers, so they overlay child content. Mirror HTMLWriter::writeLayerInner's
   // two-pass dispatch (Background → children → Foreground) so the SVG output matches the
@@ -10441,7 +10657,7 @@ void SVGWriter::writeLayerBody(SVGBuilder& out, const Layer* layer, const std::s
 
   bool preparedContent = false;
   bool contentWritten = false;
-  if (!hasComposition) {
+  if (!hasComposition && !suppressOwnBackground) {
     if (!hasForeground && hasDiscreteTextAnimation(layer)) {
       if (!buildTextVariants(layer)) {
         addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
@@ -10834,29 +11050,23 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
   }
 
   // Backdrop-dependent styles (BackgroundBlurStyle / GlassStyle) sample pixels drawn before the
-  // layer. A local vector patch would consume the prefix twice, so PreserveAppearance bakes the
-  // complete closed scene instead; VectorOnly rejects and an animated scene cannot be frozen.
-  bool bakeBackdropDocument = false;
-  if (DocumentHasBackdropStyle(&doc)) {
-    if (options.staticPolicy == SVGStaticExportPolicy::VectorOnly ||
-        (options.staticPolicy == SVGStaticExportPolicy::PreserveAppearance &&
-         animationPlan != nullptr && !animationPlan->empty())) {
-      if (options.diagnostics != nullptr) {
-        SVGDiagnostic diagnostic = {};
-        diagnostic.reasonCode = "backdrop-requires-bake";
-        diagnostic.channelOrOutput = "layerStyles";
-        diagnostic.outputClass = "none";
-        diagnostic.stateSource = "template-static";
-        diagnostic.message =
-            "backdrop-dependent layer styles require a full-scene bake; the policy rejected it.";
-        diagnostic.action = SVGDiagnosticAction::Rejected;
-        options.diagnostics->push_back(std::move(diagnostic));
-      }
-      return {};
+  // layer. VectorOnly cannot add a replacement bitmap; PreserveAppearance plans closed composite
+  // ranges instead of freezing the whole document, while BestEffort keeps the reported vector drop.
+  const bool hasBackdropStyles = DocumentHasBackdropStyle(&doc);
+  if (hasBackdropStyles && options.staticPolicy == SVGStaticExportPolicy::VectorOnly) {
+    if (options.diagnostics != nullptr) {
+      SVGDiagnostic diagnostic = {};
+      diagnostic.reasonCode = "backdrop-requires-bake";
+      diagnostic.channelOrOutput = "layerStyles";
+      diagnostic.outputClass = "none";
+      diagnostic.stateSource = "template-static";
+      diagnostic.message =
+          "backdrop-dependent layer styles need a closed replacement bitmap; the policy "
+          "rejected it.";
+      diagnostic.action = SVGDiagnosticAction::Rejected;
+      options.diagnostics->push_back(std::move(diagnostic));
     }
-    if (options.staticPolicy == SVGStaticExportPolicy::PreserveAppearance) {
-      bakeBackdropDocument = true;
-    }
+    return {};
   }
 
   // Pre-pass: build WOFF2 fonts for embedded vector fonts. Only Font resources whose first glyph
@@ -10910,6 +11120,13 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
       options.exportAnimation && options.animation.policy == SVGAnimationPolicy::Strict,
       options.diagnostics, budget, nativeText, options);
 
+  // Every replacement is rendered before body output, so a failed plan never leaves a
+  // half-consumed layer in the emitted document.
+  if (hasBackdropStyles && options.staticPolicy == SVGStaticExportPolicy::PreserveAppearance &&
+      !writer.prepareClosedCompositeBakes() && writer.rejected()) {
+    return {};
+  }
+
   if (options.xmlDeclaration) {
     svg.appendDeclaration();
   }
@@ -10923,28 +11140,22 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
   svg.closeElementStart();
 
   SVGBuilder bodyContent(true, options.indent, 1, 4096, xmlBudget);
-  if (bakeBackdropDocument) {
-    if (!writer.writeDocumentBackdropBake(bodyContent, safeRasterScale)) {
-      return {};
+  for (size_t index = 0; index < doc.layers.size(); index++) {
+    const auto* layer = doc.layers[index];
+    if (layer == nullptr) {
+      continue;
     }
-  } else {
-    for (size_t index = 0; index < doc.layers.size(); index++) {
-      const auto* layer = doc.layers[index];
-      if (layer == nullptr) {
-        continue;
-      }
-      // A root-level layer that only defines another layer's mask is not visible content.
-      if (writer.isMaskOwner(layer)) {
-        continue;
-      }
-      auto layerPath = "root/layer[" + std::to_string(index) + "]";
-      if (!layer->timelines.empty()) {
-        writer.BeginLayerInstance("root");
-        writer.writeLayer(bodyContent, layer, layerPath);
-        writer.EndLayerInstance();
-      } else {
-        writer.writeLayer(bodyContent, layer, layerPath);
-      }
+    // A root-level layer that only defines another layer's mask is not visible content.
+    if (writer.isMaskOwner(layer)) {
+      continue;
+    }
+    auto layerPath = "root/layer[" + std::to_string(index) + "]";
+    if (!layer->timelines.empty()) {
+      writer.BeginLayerInstance("root");
+      writer.writeLayer(bodyContent, layer, layerPath);
+      writer.EndLayerInstance();
+    } else {
+      writer.writeLayer(bodyContent, layer, layerPath);
     }
   }
   if (writer.rejected()) {
