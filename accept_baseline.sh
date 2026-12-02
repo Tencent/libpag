@@ -56,16 +56,20 @@ if ! command -v "$PYTHON" >/dev/null 2>&1; then
 fi
 
 EXE_SUFFIX=
-case "$(uname -s)" in
-  MINGW*|MSYS*|CYGWIN*) EXE_SUFFIX=.exe ;;
-esac
-
+BUILD_TYPE=Debug
 BUILD_DIR=cmake-build-debug
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*)
+    EXE_SUFFIX=.exe
+    BUILD_TYPE=Release
+    BUILD_DIR=cmake-build-accept-baseline
+    ;;
+esac
 TEST_ARGS=(--gtest_filter='*' --gtest_repeat=1 --gtest_fail_fast=0
            --gtest_break_on_failure=0 --gtest_throw_on_failure=0)
 
 echo "Step 1: Building PAGFullTest_$TARGET_SUFFIX..."
-cmake -G Ninja "${CMAKE_BACKEND_ARGS[@]}" -DPAG_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Debug -B "$BUILD_DIR"
+cmake -G Ninja "${CMAKE_BACKEND_ARGS[@]}" -DPAG_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE="$BUILD_TYPE" -B "$BUILD_DIR"
 cmake --build "$BUILD_DIR" --target "PAGFullTest_$TARGET_SUFFIX"
 
 TEMP_DIR=$(mktemp -d "$BUILD_DIR/accept-baseline.XXXXXX")
