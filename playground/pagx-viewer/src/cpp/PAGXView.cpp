@@ -147,12 +147,14 @@ bool PAGXView::loadFileData(const std::string& filePath, const val& fileData) {
   if (refs.empty()) {
     return loaded;
   }
-  // At most one decode for the whole path: every node shares this source, and nothing is decoded
-  // when no node asks for a corrected image.
-  auto decoded = std::shared_ptr<tgfx::Image>();
-  if (HasActiveColorCorrection(refs)) {
-    decoded = tgfx::Image::MakeFromEncoded(ToTGFXData(data));
+  // Nothing to correct on this path means the batch must not reach the injector at all: it carries
+  // a null original, which would clear runtime images the host already attached and contradict the
+  // "leaves an existing runtime image untouched" contract of loadFileData().
+  if (!HasActiveColorCorrection(refs)) {
+    return loaded;
   }
+  // At most one decode for the whole path: every node of it shares this source.
+  auto decoded = tgfx::Image::MakeFromEncoded(ToTGFXData(data));
   InjectSource source = {};
   // An empty runtime image falls back to the bytes written by the core, so the original is not kept
   // twice.
