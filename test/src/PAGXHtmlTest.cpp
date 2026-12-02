@@ -3058,4 +3058,41 @@ CLI_TEST(PAGXHtmlTest, LegacyTypesettingUsesShrunkFontSize) {
   EXPECT_EQ(standardSizes.front(), 20.0f);
 }
 
+CLI_TEST(PAGXHtmlTest, LegacyTypesettingVerticalColumns) {
+  // A legacy vertical box emits one absolutely positioned column per laid-out column, running
+  // from the right edge leftward at the fixed pitch, so the browser cannot re-wrap the text.
+  auto doc = pagx::PAGXDocument::Make(200, 260);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  layer->width = 200;
+  layer->height = 260;
+  doc->layers.push_back(layer);
+  auto* textBox = doc->makeNode<pagx::TextBox>();
+  textBox->width = 120;
+  textBox->height = 200;
+  textBox->writingMode = pagx::WritingMode::Vertical;
+  textBox->typesetting = pagx::Typesetting::Legacy;
+  textBox->lineHeight = 40;
+  auto* text = doc->makeNode<pagx::Text>();
+  text->text = "天地玄黄宇宙洪荒日月盈昃辰宿列张";
+  text->fontFamily = "PingFang SC";
+  text->fontSize = 30;
+  auto* fill = doc->makeNode<pagx::Fill>();
+  auto* solid = doc->makeNode<pagx::SolidColor>();
+  solid->color = {0.0f, 0.0f, 0.0f, 1.0f, pagx::ColorSpace::SRGB};
+  fill->color = solid;
+  textBox->elements.push_back(text);
+  textBox->elements.push_back(fill);
+  layer->contents.push_back(textBox);
+
+  auto html = ConvertToHTML(doc);
+  ASSERT_FALSE(html.empty());
+  EXPECT_NE(html.find("writing-mode:vertical-rl"), std::string::npos);
+  // Six characters per column, like the legacy greedy column breaker; a CSS re-wrap would emit a
+  // single span holding the whole string.
+  EXPECT_NE(html.find(">天地玄黄宇宙</span>"), std::string::npos);
+  EXPECT_NE(html.find(">洪荒日月盈昃</span>"), std::string::npos);
+  EXPECT_NE(html.find(">辰宿列张</span>"), std::string::npos);
+  EXPECT_EQ(html.find(">天地玄黄宇宙洪荒日月盈昃辰宿列张</span>"), std::string::npos);
+}
+
 }  // namespace pag

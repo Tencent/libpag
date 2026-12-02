@@ -494,10 +494,10 @@ class HTMLWriter {
   // writeElements so the main dispatch loop stays focused on its state machine.
   void renderTextBoxWithSpans(HTMLBuilder& out, const TextBox* tb);
   // Legacy typesetting boxes reproduce the legacy renderer's own layout, so the export emits one
-  // absolutely positioned block per laid-out line instead of letting Chromium re-break the text.
-  // Returns false without emitting when the layout produced no line metadata; the caller then
-  // falls back to CSS text flow.
-  bool renderLegacyTextBoxLines(HTMLBuilder& out, const TextBox* tb);
+  // absolutely positioned block per laid-out line (horizontal) or column (vertical) instead of
+  // letting Chromium re-break the text. Returns false without emitting when the layout produced
+  // no line metadata; the caller then falls back to CSS text flow.
+  bool renderLegacyTextBoxLines(HTMLBuilder& out, const TextBox* tb, bool layoutW, bool layoutH);
   // Renders a TextBox whose inline element list is empty but whose sibling Groups already
   // qualified as rich-text spans (collected during writeElements' pre-scan). The Group siblings
   // are emitted inside the TextBox container instead of as stand-alone DOM wrappers.

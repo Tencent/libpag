@@ -157,14 +157,14 @@ static float TextBoxSpanFontSize(const TextBox* textBox, const Text* text) {
   return text->renderFontSize();
 }
 
-// Legacy typesetting places the baselines on a fixed pitch, lineHeight or round(1.2 * fontSize),
-// scaled by the shrink factor. Returns 0 when the box is not laid out by the legacy algorithm, so
-// the caller keeps the standard line-height handling.
+// Legacy typesetting places the lines on a fixed pitch, lineHeight or round(1.2 * fontSize),
+// scaled by the shrink factor. In vertical writing mode the same pitch is the column spacing (the
+// line box width). Returns 0 when the box is not laid out by the legacy algorithm, so the caller
+// keeps the standard line-height handling.
 static float LegacyTextBoxLineHeight(const TextBox* textBox, const Text* firstText, bool layoutW,
                                      bool layoutH) {
-  if (textBox->typesetting != Typesetting::Legacy ||
-      textBox->writingMode != WritingMode::Horizontal || !layoutW || !layoutH ||
-      firstText == nullptr || firstText->fontSize <= 0.0f) {
+  if (textBox->typesetting != Typesetting::Legacy || !layoutW || !layoutH || firstText == nullptr ||
+      firstText->fontSize <= 0.0f) {
     return 0.0f;
   }
   float pitch =
@@ -215,6 +215,7 @@ struct LegacyLineSegment {
 struct LegacyVisualLine {
   float baselineY = 0;
   float startX = 0;
+  float lineWidth = 0;
   float ascent = 0;
   float descent = 0;
   bool endsWithForcedBreak = false;
@@ -1091,7 +1092,8 @@ void HTMLWriter::flattenGroup(HTMLBuilder& out, const Group* group, float alpha,
 // config, so the export keeps the legacy greedy breaks and fixed pitch instead of letting
 // Chromium re-break the text. Returns false (without emitting anything) when the layout produced
 // no line metadata, so the caller can fall back to CSS text flow.
-bool HTMLWriter::renderLegacyTextBoxLines(HTMLBuilder& out, const TextBox* tb) {
+bool HTMLWriter::renderLegacyTextBoxLines(HTMLBuilder& out, const TextBox* tb, bool layoutW,
+                                          bool layoutH) {
   std::vector<Text*> childText = {};
   TextLayout::CollectTextElements(tb->elements, childText);
   if (childText.empty()) {
@@ -1100,6 +1102,7 @@ bool HTMLWriter::renderLegacyTextBoxLines(HTMLBuilder& out, const TextBox* tb) {
   auto params = MakeTextBoxParams(tb);
   auto result =
       TextLayout::Layout(TextLayout::MakeElements(childText), params, _ctx->layoutContext);
+  bool vertical = tb->writingMode == WritingMode::Vertical;
 
   std::vector<LegacyVisualLine> lines = {};
   for (auto* text : childText) {
@@ -1120,7 +1123,11 @@ bool HTMLWriter::renderLegacyTextBoxLines(HTMLBuilder& out, const TextBox* tb) {
         line = &lines.back();
         line->baselineY = info.baselineY;
         line->startX = info.startX;
-        if (!CollectLineMetrics(result, text, info.baselineY, &line->ascent, &line->descent)) {
+        line->lineWidth = info.lineWidth;
+        // Vertical columns record -columnX in baselineY; only horizontal lines need the glyph
+        // metrics that place a CSS baseline.
+        if (!vertical &&
+            !CollectLineMetrics(result, text, info.baselineY, &line->ascent, &line->descent)) {
           line->ascent = 0;
           line->descent = 0;
         }
@@ -1137,6 +1144,10 @@ bool HTMLWriter::renderLegacyTextBoxLines(HTMLBuilder& out, const TextBox* tb) {
   std::vector<TBSpan> spans = {};
   CollectTextBoxSpans(tb, &spans);
 
+  // Legacy columns advance by the fixed pitch, which is also the CSS line box width in vertical
+  // writing mode (the column's cross-axis extent).
+  float pitch = LegacyTextBoxLineHeight(tb, lines.front().segments.front().text, layoutW, layoutH);
+
   // Each span carries its own font: the layer-level hoist holds the authored size, not the size
   // this line layout used.
   auto savedHoist = _ctx->fontHoistSignature;
@@ -1145,16 +1156,30 @@ bool HTMLWriter::renderLegacyTextBoxLines(HTMLBuilder& out, const TextBox* tb) {
     auto& line = lines[lineIdx];
     auto* firstText = line.segments.front().text;
     float fontSize = ResultFontSize(result, firstText);
-    if (line.ascent + line.descent <= 0.0f) {
-      line.ascent = fontSize * 0.8f;
-      line.descent = fontSize * 0.2f;
-    }
     bool isLastLine = lineIdx + 1 == lines.size();
-    // The block itself keeps normal white-space so the pretty-printer's indentation between the
-    // tags collapses away; each span preserves its own spaces instead.
-    std::string lineStyle =
-        "position:absolute;left:" + CssFloatToString(tb->padding.left + line.startX) +
-        "px;top:" + CssFloatToString(tb->padding.top + line.baselineY - line.ascent) + "px";
+    auto align = ResolveLineAlign(params.textAlign, params.textAlignLast,
+                                  line.endsWithForcedBreak || isLastLine, isLastLine);
+    std::string lineStyle;
+    if (vertical) {
+      float columnWidth = line.lineWidth > 0.0f ? line.lineWidth : pitch;
+      // baselineY stores -columnX, so columns run from the right edge leftward. The line box takes
+      // the pitch as its width (the glyphs center on the column's center line) and text-align
+      // places the column along the inline axis.
+      lineStyle = "position:absolute;left:" + CssFloatToString(tb->padding.left - line.baselineY) +
+                  "px;top:" + CssFloatToString(tb->padding.top) +
+                  "px;width:" + CssFloatToString(columnWidth) +
+                  "px;height:" + CssFloatToString(params.boxHeight) + "px;writing-mode:vertical-rl";
+    } else {
+      if (line.ascent + line.descent <= 0.0f) {
+        line.ascent = fontSize * 0.8f;
+        line.descent = fontSize * 0.2f;
+      }
+      // The block itself keeps normal white-space so the pretty-printer's indentation between the
+      // tags collapses away; each span preserves its own spaces instead.
+      lineStyle = "position:absolute;left:" + CssFloatToString(tb->padding.left + line.startX) +
+                  "px;top:" + CssFloatToString(tb->padding.top + line.baselineY - line.ascent) +
+                  "px";
+    }
     auto signature = SignatureOf(firstText);
     signature.renderFontSize = fontSize;
     signature.letterSpacing = 0.0f;
@@ -1165,7 +1190,8 @@ bool HTMLWriter::renderLegacyTextBoxLines(HTMLBuilder& out, const TextBox* tb) {
     if (firstText->fauxItalic) {
       lineStyle += ";font-style:italic";
     }
-    lineStyle += ";line-height:" + CssFloatToString(line.ascent + line.descent) + "px";
+    lineStyle +=
+        ";line-height:" + CssFloatToString(vertical ? pitch : line.ascent + line.descent) + "px";
 
     int charCount = 0;
     bool hasTab = false;
@@ -1174,9 +1200,21 @@ bool HTMLWriter::renderLegacyTextBoxLines(HTMLBuilder& out, const TextBox* tb) {
       charCount += CountJustifyCharacters(slice);
       hasTab = hasTab || slice.find('\t') != std::string::npos;
     }
-    auto align = ResolveLineAlign(params.textAlign, params.textAlignLast,
-                                  line.endsWithForcedBreak || isLastLine, isLastLine);
-    if (align == TextAlign::Justify && !std::isnan(params.boxWidth) && charCount > 1) {
+    if (vertical) {
+      switch (align) {
+        case TextAlign::Center:
+          lineStyle += ";text-align:center";
+          break;
+        case TextAlign::End:
+          lineStyle += ";text-align:end";
+          break;
+        case TextAlign::Justify:
+          lineStyle += ";text-align:justify;text-align-last:justify";
+          break;
+        default:
+          break;
+      }
+    } else if (align == TextAlign::Justify && !std::isnan(params.boxWidth) && charCount > 1) {
       // Justify to the box width with the browser's own expansion opportunities: the shaped
       // advances already differ slightly between tgfx and Chromium, so distributing a surplus
       // measured against tgfx's width would overshoot the box edge.
@@ -1370,8 +1408,8 @@ void HTMLWriter::renderTextBoxWithSpans(HTMLBuilder& out, const TextBox* tb) {
     out.openTag("div");
     out.addAttr("style", style);
     out.closeTagStart();
-    if (tb->typesetting == Typesetting::Legacy && tb->writingMode == WritingMode::Horizontal &&
-        layoutW && layoutH && _ctx->layoutContext != nullptr && renderLegacyTextBoxLines(out, tb)) {
+    if (tb->typesetting == Typesetting::Legacy && layoutW && layoutH &&
+        _ctx->layoutContext != nullptr && renderLegacyTextBoxLines(out, tb, layoutW, layoutH)) {
       out.closeTag();
       return;
     }
