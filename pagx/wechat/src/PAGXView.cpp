@@ -1057,6 +1057,12 @@ void PAGXView::scanAndRequestMissingTextures() {
   if (!document || !textureEventHandler.as<bool>() || evictedFullPaths.empty()) {
     return;
   }
+  // Keep evicted paths retryable after a hard-cap rejection, but do not re-request while the cache
+  // is still saturated: each response would be rejected again on the next attach. Once eviction
+  // brings the total back below the cap, the next draw resumes the scan automatically.
+  if (isFullBudgetSaturated()) {
+    return;
+  }
   // We deliberately scan only paths that have been evicted by a previous LRU sweep. The
   // initial-attach window — where externalTextures has no full image because the host has not
   // yet downloaded and called attachNativeImage(Full) for the first time — is owned by the
