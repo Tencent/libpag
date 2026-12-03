@@ -6064,12 +6064,10 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
       // A paused mount shows its first frame and never advances. Encoding that as a paused CSS
       // animation only holds in a browser: a capture that drives every animation's currentTime
       // advances it anyway, so the rule is left out and the authored state shows through.
-      std::unordered_map<std::string, std::string> keyframesNameByTag = {};
       for (const auto& element : elements) {
         for (size_t ruleIndex = 0; ruleIndex < ruleSets.size(); ++ruleIndex) {
           const BundleChannelSet& ruleSet = ruleSets[ruleIndex];
           const BundleTimingInfo& ruleTiming = ruleTimings[ruleIndex];
-          std::string ruleKey = element.tagName + "#" + std::to_string(ruleIndex);
           // `groupOpacity=false` means the runtime multiplies the alpha into every child, not into
           // one group surface: two overlapping children at 0.5 composite to 0.75 that way and to
           // 0.5 through a container opacity. The opacity half of the rule therefore reaches the
@@ -6115,8 +6113,11 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
               edits.fadeVariableNames.insert(fadeNameIt->second);
             }
           }
-          auto nameIt = keyframesNameByTag.find(ruleKey);
-          if (nameIt == keyframesNameByTag.end()) {
+          // The rule is identified by the stops it carries, never by a tag-level guess. Two elements
+          // with the same tag name and rule index can still produce different stops - their own
+          // anchor, their own easing - and reusing the first name for them animated the wrong one.
+          std::string kfName = {};
+          {
             std::string stops = mixedLayout != nullptr
                                     ? MixedGlyphStops(stopSet, ruleTiming, *mixedLayout)
                                     : EmitBundleKeyframeStops(bundle, stopSet, ruleTiming,
@@ -6124,7 +6125,6 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
             if (!StopsDeclareSomething(stops)) {
               continue;
             }
-            std::string kfName = {};
             for (const auto& rule : emittedRules) {
               if (rule.first == stops) {
                 kfName = rule.second;
@@ -6136,10 +6136,9 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
               keyframesCss += "@keyframes " + kfName + " {\n" + stops + "}\n";
               emittedRules.emplace_back(stops, kfName);
             }
-            nameIt = keyframesNameByTag.emplace(ruleKey, kfName).first;
           }
-          const std::string shorthand = BuildAnimationShorthand(anim, nameIt->second, ruleTiming,
-                                                                mount.offset, mount.scope != 0);
+          const std::string shorthand =
+              BuildAnimationShorthand(anim, kfName, ruleTiming, mount.offset, mount.scope != 0);
 
           if (edits.animDecls.find(element.id) == edits.animDecls.end()) {
             edits.idOrder.push_back(element.id);
