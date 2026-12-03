@@ -117,13 +117,55 @@ class Text : public Element, public LayoutNode {
   void onMeasure(LayoutContext* context) override;
   void setLayoutSize(LayoutContext* context, float targetWidth, float targetHeight) override;
 
+ public:
+  struct GlyphData;
+
+  /**
+   * Text products owned by one consumer. A consumer such as the export session installs a block
+   * before running layout so the authored node keeps its own shaped output; clearing it restores
+   * the document's values.
+   */
+  struct TextOutputs {
+    GlyphData* glyphData = nullptr;
+    Rect textBounds = {};
+    float textScale = 1.0f;
+  };
+
+  /** Installs or clears the per-consumer text output block. The block is borrowed. */
+  void setTextOutputs(TextOutputs* outputs) {
+    if (outputs != nullptr && _textOutputs == nullptr) {
+      outputs->textBounds = _textBounds;
+      outputs->textScale = _textScale;
+    }
+    _textOutputs = outputs;
+  }
+
  private:
   Text();
 
-  struct GlyphData;
-  GlyphData* glyphData;
-  Rect textBounds = {};
-  float textScale = 1.0f;
+  GlyphData*& glyphData() {
+    return _textOutputs != nullptr ? _textOutputs->glyphData : _glyphData;
+  }
+  GlyphData* glyphData() const {
+    return _textOutputs != nullptr ? _textOutputs->glyphData : _glyphData;
+  }
+  Rect& textBounds() {
+    return _textOutputs != nullptr ? _textOutputs->textBounds : _textBounds;
+  }
+  const Rect& textBounds() const {
+    return _textOutputs != nullptr ? _textOutputs->textBounds : _textBounds;
+  }
+  float& textScale() {
+    return _textOutputs != nullptr ? _textOutputs->textScale : _textScale;
+  }
+  float textScale() const {
+    return _textOutputs != nullptr ? _textOutputs->textScale : _textScale;
+  }
+
+  GlyphData* _glyphData;
+  Rect _textBounds = {};
+  float _textScale = 1.0f;
+  TextOutputs* _textOutputs = nullptr;
 
   friend class FontEmbedder;
   friend class GlyphRunRenderer;
@@ -132,6 +174,7 @@ class Text : public Element, public LayoutNode {
   friend class PAGXDocument;
   friend class TextBox;
   friend class TextLayout;
+  friend class ModifierResolver;
 };
 
 }  // namespace pagx

@@ -1216,10 +1216,10 @@ void HTMLWriter::writeTextModifier(HTMLBuilder& out, const std::vector<GeoInfo>&
       // render via SVG <text> elements so all characters share a single <linearGradient
       // gradientUnits="userSpaceOnUse"> definition. CSS background-clip:text cannot span
       // multiple independently-transformed inline-block spans, but SVG fill="url(#...)" can.
-      bool usesSVGTextGradient = fill && fill->color &&
-                                 fill->color->nodeType() != NodeType::SolidColor &&
-                                 !(modifier->fillColor.has_value()) && text->glyphData != nullptr &&
-                                 !text->glyphData->layoutRuns.empty();
+      bool usesSVGTextGradient =
+          fill && fill->color && fill->color->nodeType() != NodeType::SolidColor &&
+          !(modifier->fillColor.has_value()) && text->glyphData() != nullptr &&
+          !text->glyphData()->layoutRuns.empty();
 
       if (usesSVGTextGradient) {
         // --- SVG <text> path for gradient fills ---
@@ -1258,7 +1258,7 @@ void HTMLWriter::writeTextModifier(HTMLBuilder& out, const std::vector<GeoInfo>&
         // position list indexed by glyph order within this Text element.
         std::vector<tgfx::Point> glyphPositions;
         std::vector<float> glyphAdvances;
-        for (auto& run : text->glyphData->layoutRuns) {
+        for (auto& run : text->glyphData()->layoutRuns) {
           for (size_t gi = 0; gi < run.positions.size(); gi++) {
             glyphPositions.push_back(run.positions[gi]);
             float adv = 0;

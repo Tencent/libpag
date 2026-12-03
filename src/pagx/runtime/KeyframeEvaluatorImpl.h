@@ -41,7 +41,8 @@ T LerpKeyframeValue(const T& a, const T& b, double t) = delete;
 
 template <>
 inline float LerpKeyframeValue<float>(const float& a, const float& b, double t) {
-  return static_cast<float>(a + (b - a) * t);
+  // Subtract in double: opposite finite extremes otherwise overflow in float before the mix.
+  return static_cast<float>(static_cast<double>(a) + (static_cast<double>(b) - a) * t);
 }
 
 template <>

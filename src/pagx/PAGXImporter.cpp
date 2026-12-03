@@ -26,8 +26,10 @@
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <type_traits>
 #include <vector>
 #include "base/utils/Log.h"
+#include "pagx/PAGXChannelTable.h"
 #include "pagx/PAGXDefaults.h"
 #include "pagx/nodes/Animation.h"
 #include "pagx/nodes/AnimationObject.h"
@@ -153,8 +155,14 @@ static EnumType GetEnumAttribute(const DOMNode* node, const char* name,
                              IsValid##EnumType##String)
 
 // Forward declarations for parse functions
+struct PendingAnimations {
+  const DOMNode* node = nullptr;
+  std::vector<Node*>* animations = nullptr;
+};
+
 static void ParseDocument(const DOMNode* root, PAGXDocument* doc);
-static void ParseResources(const DOMNode* node, PAGXDocument* doc);
+static void ParseResources(const DOMNode* node, PAGXDocument* doc,
+                           std::vector<PendingAnimations>* pendingAnimations);
 static void ParseAnimations(const DOMNode* node, std::vector<Node*>* animations, PAGXDocument* doc);
 static Layer* ParseLayer(const DOMNode* node, PAGXDocument* doc);
 static void ParseContents(const DOMNode* node, Layer* layer, PAGXDocument* doc);
@@ -195,7 +203,8 @@ static ImagePattern* ParseImagePattern(const DOMNode* node, PAGXDocument* doc);
 static ColorStop* ParseColorStop(const DOMNode* node, PAGXDocument* doc);
 static Image* ParseImage(const DOMNode* node, PAGXDocument* doc);
 static PathData* ParsePathData(const DOMNode* node, PAGXDocument* doc);
-static Composition* ParseComposition(const DOMNode* node, PAGXDocument* doc);
+static Composition* ParseComposition(const DOMNode* node, PAGXDocument* doc,
+                                     std::vector<PendingAnimations>* pendingAnimations);
 static Font* ParseFont(const DOMNode* node, PAGXDocument* doc);
 static Glyph* ParseGlyph(const DOMNode* node, PAGXDocument* doc);
 static GlyphRun* ParseGlyphRun(const DOMNode* node, PAGXDocument* doc);
@@ -293,11 +302,23 @@ static void ParseCustomData(const DOMNode* xmlNode, Node* node) {
 }
 
 template <typename T>
+static constexpr bool ReusesExistingNode() {
+  return std::is_same<T, Image>::value || std::is_same<T, PathData>::value ||
+         std::is_same<T, Font>::value || std::is_same<T, Composition>::value ||
+         std::is_same<T, SolidColor>::value || std::is_same<T, LinearGradient>::value ||
+         std::is_same<T, RadialGradient>::value || std::is_same<T, ConicGradient>::value ||
+         std::is_same<T, DiamondGradient>::value || std::is_same<T, ImagePattern>::value ||
+         std::is_same<T, ViewModel>::value || std::is_same<T, DataConverter>::value ||
+         std::is_same<T, Animation>::value || std::is_same<T, StateMachine>::value;
+}
+
+template <typename T>
 static T* makeNodeFromXML(const DOMNode* xmlNode, PAGXDocument* doc) {
   auto id = GetAttribute(xmlNode, "id");
-  // If a node with this ID was pre-registered, reuse it instead of creating a duplicate.
-  auto* existing = id.empty() ? nullptr : doc->findNode(id);
-  if (existing) {
+  // Only resources and shared animations are registered by id for forward references. Reusing any
+  // same-id node would turn a duplicated id in an imported SVG into an alias of its own ancestor.
+  auto* existing = id.empty() || !ReusesExistingNode<T>() ? nullptr : doc->findNode(id);
+  if (existing != nullptr) {
     ParseCustomData(xmlNode, existing);
     existing->sourceLine = xmlNode->line;
     return static_cast<T*>(existing);
@@ -357,7 +378,8 @@ static bool PreRegisterResource(const DOMNode* node, PAGXDocument* doc) {
 // Returns true if the tag name is a known resource type.
 // NOTE: When adding a new resource type to PAGX, add a corresponding branch here and in
 // PreRegisterResource() above.
-static bool ParseResource(const DOMNode* node, PAGXDocument* doc) {
+static bool ParseResource(const DOMNode* node, PAGXDocument* doc,
+                          std::vector<PendingAnimations>* pendingAnimations) {
   if (node->name == "Image") {
     ParseImage(node, doc);
   } else if (node->name == "PathData") {
@@ -365,7 +387,7 @@ static bool ParseResource(const DOMNode* node, PAGXDocument* doc) {
   } else if (node->name == "Font") {
     ParseFont(node, doc);
   } else if (node->name == "Composition") {
-    ParseComposition(node, doc);
+    ParseComposition(node, doc, pendingAnimations);
   } else if (node->name == "ViewModel") {
     ParseViewModel(node, doc);
   } else if (node->name == "DataConverter") {
@@ -376,7 +398,8 @@ static bool ParseResource(const DOMNode* node, PAGXDocument* doc) {
   return true;
 }
 
-static void ParseResources(const DOMNode* node, PAGXDocument* doc) {
+static void ParseResources(const DOMNode* node, PAGXDocument* doc,
+                           std::vector<PendingAnimations>* pendingAnimations) {
   // First pass: pre-register all resource IDs so that cross-references via '@id' resolve
   // regardless of XML declaration order.
   auto child = node->firstChild;
@@ -395,7 +418,7 @@ static void ParseResources(const DOMNode* node, PAGXDocument* doc) {
     if (current->type != DOMNodeType::Element) {
       continue;
     }
-    if (!ParseResource(current.get(), doc)) {
+    if (!ParseResource(current.get(), doc, pendingAnimations)) {
       ReportError(doc, current.get(),
                   "Element '" + current->name +
                       "' is not allowed in 'Resources'."
@@ -1623,7 +1646,8 @@ static PathData* ParsePathData(const DOMNode* node, PAGXDocument* doc) {
   return pathData;
 }
 
-static Composition* ParseComposition(const DOMNode* node, PAGXDocument* doc) {
+static Composition* ParseComposition(const DOMNode* node, PAGXDocument* doc,
+                                     std::vector<PendingAnimations>* pendingAnimations) {
   auto comp = makeNodeFromXML<Composition>(node, doc);
   if (!comp) {
     return nullptr;
@@ -1646,7 +1670,7 @@ static Composition* ParseComposition(const DOMNode* node, PAGXDocument* doc) {
           comp->layers.push_back(layer);
         }
       } else if (child->name == "Animations") {
-        ParseAnimations(child.get(), &comp->animations, doc);
+        pendingAnimations->push_back({child.get(), &comp->animations});
       } else if (child->name == "DataBind") {
         auto bind = ParseDataBind(child.get(), doc);
         if (bind) comp->dataBinds.push_back(bind);
@@ -1822,9 +1846,12 @@ Color ParseTypedValue<Color>(const std::string& value, PAGXDocument* doc, const 
 }
 
 template <>
-Matrix ParseTypedValue<Matrix>(const std::string& value, PAGXDocument*, const DOMNode*) {
-  // MatrixFromString accepts the same "a,b,c,d,tx,ty" form used for the matrix attribute; an
-  // unparseable value yields the identity matrix.
+Matrix ParseTypedValue<Matrix>(const std::string& value, PAGXDocument* doc, const DOMNode* node) {
+  std::vector<float> values = {};
+  if (!ParseFiniteFloatList(value, &values) || values.size() != 6) {
+    ReportError(doc, node, "Invalid matrix keyframe value (expected 6 finite numbers).");
+    return {};
+  }
   return MatrixFromString(value);
 }
 
@@ -1891,8 +1918,74 @@ static void ParseKeyframes(const DOMNode* channelNode, TypedChannel<T>* channel,
   }
 }
 
-static Channel* ParseChannel(const DOMNode* node, PAGXDocument* doc) {
-  auto type = GetAttribute(node, "type");
+static std::string ChannelTypeName(ChannelValueType type) {
+  switch (type) {
+    case ChannelValueType::Float:
+      return "float";
+    case ChannelValueType::Bool:
+      return "bool";
+    case ChannelValueType::Int:
+      return "int";
+    case ChannelValueType::String:
+      return "string";
+    case ChannelValueType::ImageRef:
+      return "image";
+    case ChannelValueType::Color:
+      return "color";
+    case ChannelValueType::Matrix:
+      return "matrix";
+    case ChannelValueType::Matrix3D:
+      return "matrix3D";
+    case ChannelValueType::PAGImage:
+      return "PAGImage";
+  }
+  return {};
+}
+
+static std::string NormalizeChannelType(const std::string& type) {
+  if (type == "number") {
+    return "float";
+  }
+  if (type == "enum" || type == "text") {
+    return "string";
+  }
+  if (type == "imageRef") {
+    return "image";
+  }
+  return type;
+}
+
+static std::string AnimationChannelContext(const DOMNode* node, const std::string& target) {
+  return "Object target '" + target + "' Channel '" + GetAttribute(node, "name") + "': ";
+}
+
+static Channel* ParseChannel(const DOMNode* node, PAGXDocument* doc, const Node* targetNode,
+                             const std::string& target) {
+  auto type = NormalizeChannelType(GetAttribute(node, "type"));
+  auto errorCount = doc->errors.size();
+  auto context = AnimationChannelContext(node, target);
+  const ChannelDef* field =
+      targetNode == nullptr
+          ? nullptr
+          : FindAnimationChannelDef(targetNode->nodeType(), GetAttribute(node, "name"));
+  bool pathPoint = targetNode != nullptr && targetNode->nodeType() == NodeType::Path &&
+                   GetAttribute(node, "name").rfind("point", 0) == 0;
+  if (pathPoint && !IsValidPathPointChannel(targetNode, GetAttribute(node, "name"))) {
+    ReportError(doc, node, context + "Invalid path point coordinate or inconsistent path data.");
+    return nullptr;
+  }
+  if (field != nullptr || pathPoint) {
+    auto expected = ChannelTypeName(pathPoint ? ChannelValueType::Float : field->authorType);
+    bool invalidEnumType = GetAttribute(node, "type") == "enum" &&
+                           (field == nullptr || field->convertToRuntime == nullptr);
+    if ((!type.empty() && type != expected) || invalidEnumType) {
+      ReportError(doc, node,
+                  context + "Channel type '" + GetAttribute(node, "type") +
+                      "' does not match target type '" + expected + "'.");
+      return nullptr;
+    }
+    type = expected;
+  }
   auto firstValue = EmptyString();
   auto child = node->firstChild;
   while (child) {
@@ -1903,13 +1996,6 @@ static Channel* ParseChannel(const DOMNode* node, PAGXDocument* doc) {
     child = child->nextSibling;
   }
   if (type.empty()) {
-    // Infer the channel type from the first keyframe value when no explicit type is given. Probes
-    // run most-specific to least-specific so a value that is valid for several types resolves to
-    // the narrowest interpretation: color (#RGB / named) is checked before bool/int because some
-    // color tokens could otherwise be misread; bool ("true"/"false") before image; image ("@id")
-    // before the numeric probes; a list of exactly 16 finite numbers as matrix3D before the scalar
-    // probes; integer before float (every integer also parses as a float); and string is the final
-    // catch-all that always succeeds.
     bool colorValid = false;
     if (!firstValue.empty()) {
       ParseColor(firstValue, &colorValid);
@@ -1935,7 +2021,7 @@ static Channel* ParseChannel(const DOMNode* node, PAGXDocument* doc) {
   }
 
   Channel* result = nullptr;
-  if (type == "float" || type == "number") {
+  if (type == "float") {
     auto ch = makeNodeFromXML<TypedChannel<float>>(node, doc);
     ParseKeyframes(node, ch, doc);
     result = ch;
@@ -1943,15 +2029,15 @@ static Channel* ParseChannel(const DOMNode* node, PAGXDocument* doc) {
     auto ch = makeNodeFromXML<TypedChannel<bool>>(node, doc);
     ParseKeyframes(node, ch, doc);
     result = ch;
-  } else if (type == "int" || type == "enum") {
+  } else if (type == "int") {
     auto ch = makeNodeFromXML<TypedChannel<int>>(node, doc);
     ParseKeyframes(node, ch, doc);
     result = ch;
-  } else if (type == "string" || type == "text") {
+  } else if (type == "string") {
     auto ch = makeNodeFromXML<TypedChannel<std::string>>(node, doc);
     ParseKeyframes(node, ch, doc);
     result = ch;
-  } else if (type == "image" || type == "imageRef") {
+  } else if (type == "image") {
     auto ch = makeNodeFromXML<TypedChannel<ImageRef>>(node, doc);
     ParseKeyframes(node, ch, doc);
     result = ch;
@@ -1977,6 +2063,21 @@ static Channel* ParseChannel(const DOMNode* node, PAGXDocument* doc) {
     if (result->name.empty()) {
       ReportError(doc, node, "Channel requires a non-empty 'name' attribute.");
     }
+    if (field != nullptr && field->convertToRuntime != nullptr) {
+      const auto* strings = static_cast<const TypedChannel<std::string>*>(result);
+      for (const auto& key : strings->keyframes) {
+        KeyValue runtimeValue = {};
+        if (!field->convertToRuntime(key.value, &runtimeValue)) {
+          ReportError(doc, node, "Invalid enum keyframe value '" + key.value + "'.");
+        }
+      }
+    }
+  }
+  for (size_t i = errorCount; i < doc->errors.size(); ++i) {
+    auto colon = doc->errors[i].find(": ");
+    if (colon != std::string::npos) {
+      doc->errors[i].insert(colon + 2, context);
+    }
   }
   return result;
 }
@@ -1999,11 +2100,12 @@ static AnimationObject* ParseAnimationObject(const DOMNode* node, PAGXDocument* 
                   "Animating a ColorMatrixFilter is not supported; it has no animatable channel.");
     }
   }
+  const auto* targetNode = doc->findNode(object->target);
   auto child = node->firstChild;
   while (child) {
     if (child->type == DOMNodeType::Element) {
       if (child->name == "Channel") {
-        auto ch = ParseChannel(child.get(), doc);
+        auto ch = ParseChannel(child.get(), doc, targetNode, object->target);
         if (ch != nullptr) {
           object->channels.push_back(ch);
         }
@@ -3014,11 +3116,12 @@ static void ParseDocument(const DOMNode* root, PAGXDocument* doc) {
   doc->height = GetFloatAttribute(root, "height", 0, doc);
   ParseCustomData(root, doc);
   gPendingMaskRefs.clear();
+  std::vector<PendingAnimations> pendingAnimations = {};
 
   // First pass: Parse Resources.
   auto child = root->getFirstChild("Resources");
   if (child) {
-    ParseResources(child.get(), doc);
+    ParseResources(child.get(), doc, &pendingAnimations);
   }
 
   auto viewModelAttr = GetAttribute(root, "viewModel");
@@ -3039,7 +3142,7 @@ static void ParseDocument(const DOMNode* root, PAGXDocument* doc) {
           doc->layers.push_back(layer);
         }
       } else if (child->name == "Animations") {
-        ParseAnimations(child.get(), &doc->animations, doc);
+        pendingAnimations.push_back({child.get(), &doc->animations});
       } else if (child->name == "DataBind") {
         auto bind = ParseDataBind(child.get(), doc);
         if (bind) doc->dataBinds.push_back(bind);
@@ -3064,6 +3167,9 @@ static void ParseDocument(const DOMNode* root, PAGXDocument* doc) {
     }
   }
   gPendingMaskRefs.clear();
+  for (const auto& pending : pendingAnimations) {
+    ParseAnimations(pending.node, pending.animations, doc);
+  }
 }
 
 // Splits a comma-joined enum "options" attribute, honoring backslash escapes produced on export:

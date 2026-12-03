@@ -218,7 +218,7 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
       ViewModel* schema, const std::shared_ptr<PAGScene>& scene,
       std::unordered_set<const ViewModel*>& visited);
   void flushDataBinds();
-  void flushTextHolders();
+  bool flushTextHolders();
   // Rebuilds the flat `textHolders` list from the current runtime tree. Called at the end of
   // buildRuntimeTree and after refreshNodes so the list stays in sync with the binding state.
   void collectTextHolders();

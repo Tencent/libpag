@@ -18,6 +18,7 @@
 
 #include "pagx/PAGXNodeChannel.h"
 #include <cmath>
+#include <limits>
 #include <optional>
 #include <string_view>
 #include <unordered_map>
@@ -48,6 +49,7 @@
 #include "pagx/nodes/NoiseFilter.h"
 #include "pagx/nodes/NoiseStyle.h"
 #include "pagx/nodes/Path.h"
+#include "pagx/nodes/PathData.h"
 #include "pagx/nodes/Polystar.h"
 #include "pagx/nodes/RadialGradient.h"
 #include "pagx/nodes/RangeSelector.h"
@@ -456,55 +458,75 @@ static bool AccessEnum(Node* node, KeyValue* getOut, const KeyValue* setIn) {
   return true;
 }
 
-// Convenience macros that turn a (channel, member) pair into a ChannelDef row. They only build the
-// table entries; all access logic lives in the templated generators above.
+template <typename E, E (*FromString)(const std::string&), bool (*IsValid)(const std::string&)>
+static bool ConvertEnumToRuntime(const KeyValue& value, KeyValue* out) {
+  const auto* text = std::get_if<std::string>(&value);
+  if (text == nullptr || !IsValid(*text) || out == nullptr) {
+    return false;
+  }
+  *out = static_cast<int>(FromString(*text));
+  return true;
+}
+
+template <typename E, std::string (*ToString)(E)>
+static bool IsRuntimeEnumValueValid(const KeyValue& value) {
+  const auto* number = std::get_if<int>(&value);
+  return number != nullptr && !ToString(static_cast<E>(*number)).empty();
+}
+
+// These generators keep author and runtime types alongside the existing member accessors.
+#define FIELD_TYPED(name, cls, access, valueType) \
+  { name, cls, access, ChannelValueType::valueType, ChannelValueType::valueType }
 #define FIELD_FLOAT(T, name, member, cls) \
-  { name, cls, &AccessFloat<T, &T::member> }
+  FIELD_TYPED(name, cls, (&AccessFloat<T, &T::member>), Float)
 #define FIELD_SKEW(T, name, member, cls) \
-  { name, cls, &AccessSkewAngle<T, &T::member> }
+  FIELD_TYPED(name, cls, (&AccessSkewAngle<T, &T::member>), Float)
 #define FIELD_PERSPECTIVE(T, name, member, cls) \
-  { name, cls, &AccessPerspectiveDistance<T, &T::member> }
-#define FIELD_BOOL(T, name, member, cls) \
-  { name, cls, &AccessBool<T, &T::member> }
-#define FIELD_INT(T, name, member, cls) \
-  { name, cls, &AccessInt<T, &T::member> }
+  FIELD_TYPED(name, cls, (&AccessPerspectiveDistance<T, &T::member>), Float)
+#define FIELD_BOOL(T, name, member, cls) FIELD_TYPED(name, cls, (&AccessBool<T, &T::member>), Bool)
+#define FIELD_INT(T, name, member, cls) FIELD_TYPED(name, cls, (&AccessInt<T, &T::member>), Int)
 #define FIELD_STRING(T, name, member, cls) \
-  { name, cls, &AccessString<T, &T::member> }
+  FIELD_TYPED(name, cls, (&AccessString<T, &T::member>), String)
 #define FIELD_COLOR(T, name, member, cls) \
-  { name, cls, &AccessColor<T, &T::member> }
+  FIELD_TYPED(name, cls, (&AccessColor<T, &T::member>), Color)
 #define FIELD_MATRIX(T, name, member, cls) \
-  { name, cls, &AccessMatrix<T, &T::member> }
+  FIELD_TYPED(name, cls, (&AccessMatrix<T, &T::member>), Matrix)
 #define FIELD_MATRIX3D(T, name, member, cls) \
-  { name, cls, &AccessMatrix3D<T, &T::member> }
+  FIELD_TYPED(name, cls, (&AccessMatrix3D<T, &T::member>), Matrix3D)
 #define FIELD_POINT_X(T, name, member, cls) \
-  { name, cls, &AccessPointAxis<T, &T::member, true> }
+  FIELD_TYPED(name, cls, (&AccessPointAxis<T, &T::member, true>), Float)
 #define FIELD_POINT_Y(T, name, member, cls) \
-  { name, cls, &AccessPointAxis<T, &T::member, false> }
+  FIELD_TYPED(name, cls, (&AccessPointAxis<T, &T::member, false>), Float)
 #define FIELD_SIZE_W(T, name, member, cls) \
-  { name, cls, &AccessSizeAxis<T, &T::member, true> }
+  FIELD_TYPED(name, cls, (&AccessSizeAxis<T, &T::member, true>), Float)
 #define FIELD_SIZE_H(T, name, member, cls) \
-  { name, cls, &AccessSizeAxis<T, &T::member, false> }
+  FIELD_TYPED(name, cls, (&AccessSizeAxis<T, &T::member, false>), Float)
 #define FIELD_PADDING_L(T, name, member, cls) \
-  { name, cls, &AccessPaddingComp<T, &T::member, 0> }
+  FIELD_TYPED(name, cls, (&AccessPaddingComp<T, &T::member, 0>), Float)
 #define FIELD_PADDING_T(T, name, member, cls) \
-  { name, cls, &AccessPaddingComp<T, &T::member, 1> }
+  FIELD_TYPED(name, cls, (&AccessPaddingComp<T, &T::member, 1>), Float)
 #define FIELD_PADDING_R(T, name, member, cls) \
-  { name, cls, &AccessPaddingComp<T, &T::member, 2> }
+  FIELD_TYPED(name, cls, (&AccessPaddingComp<T, &T::member, 2>), Float)
 #define FIELD_PADDING_B(T, name, member, cls) \
-  { name, cls, &AccessPaddingComp<T, &T::member, 3> }
+  FIELD_TYPED(name, cls, (&AccessPaddingComp<T, &T::member, 3>), Float)
 #define FIELD_OPT_FLOAT(T, name, member, cls) \
-  { name, cls, &AccessOptionalFloat<T, &T::member> }
+  FIELD_TYPED(name, cls, (&AccessOptionalFloat<T, &T::member>), Float)
 #define FIELD_OPT_COLOR(T, name, member, cls) \
-  { name, cls, &AccessOptionalColor<T, &T::member> }
+  FIELD_TYPED(name, cls, (&AccessOptionalColor<T, &T::member>), Color)
 // The width/height dimension channels and their percent siblings. Both accessors cross-clear the
 // two members (see AccessDimensionAxis), so writing one clears the other: a stale percent would
 // keep overriding a freshly written absolute value, and vice versa.
 #define FIELD_DIMENSION(T, name, cls, WidthAxis) \
-  { name, cls, &AccessDimensionAxis<T, WidthAxis, false> }
+  FIELD_TYPED(name, cls, (&AccessDimensionAxis<T, WidthAxis, false>), Float)
 #define FIELD_PERCENT(T, name, cls, WidthAxis) \
-  { name, cls, &AccessDimensionAxis<T, WidthAxis, true> }
-#define FIELD_ENUM(T, name, member, cls, E) \
-  { name, cls, &AccessEnum<T, E, &T::member, E##ToString, E##FromString, IsValid##E##String> }
+  FIELD_TYPED(name, cls, (&AccessDimensionAxis<T, WidthAxis, true>), Float)
+#define FIELD_ENUM(T, name, member, cls, E)                                                   \
+  {                                                                                           \
+    name, cls, &AccessEnum<T, E, &T::member, E##ToString, E##FromString, IsValid##E##String>, \
+        ChannelValueType::String, ChannelValueType::Int,                                      \
+        &ConvertEnumToRuntime<E, E##FromString, IsValid##E##String>,                          \
+        &IsRuntimeEnumValueValid<E, E##ToString>                                              \
+  }
 
 // The shared LayoutNode constraint fields (layout inputs) appended to every LayoutNode-derived type.
 // T must derive from LayoutNode so the member pointers resolve through the base subobject.
@@ -645,7 +667,7 @@ static std::vector<ChannelDef> BuildTextFields() {
 
 static std::vector<ChannelDef> BuildFillFields() {
   return {
-      {"color", Anim, &AccessFillStrokeColor},
+      FIELD_TYPED("color", Anim, &AccessFillStrokeColor, Color),
       FIELD_FLOAT(Fill, "alpha", alpha, Anim),
       FIELD_ENUM(Fill, "blendMode", blendMode, NoFlags, BlendMode),
       FIELD_ENUM(Fill, "fillRule", fillRule, NoFlags, FillRule),
@@ -655,7 +677,7 @@ static std::vector<ChannelDef> BuildFillFields() {
 
 static std::vector<ChannelDef> BuildStrokeFields() {
   return {
-      {"color", Anim, &AccessFillStrokeColor},
+      FIELD_TYPED("color", Anim, &AccessFillStrokeColor, Color),
       FIELD_FLOAT(Stroke, "width", width, Anim),
       FIELD_FLOAT(Stroke, "alpha", alpha, Anim),
       FIELD_ENUM(Stroke, "blendMode", blendMode, NoFlags, BlendMode),
@@ -1165,17 +1187,213 @@ static const std::unordered_map<std::string_view, const ChannelDef*>& ChannelInd
   return *it->second;
 }
 
-static const ChannelDef* FindChannel(NodeType type, const std::string& channel) {
+const ChannelDef* FindChannelDef(NodeType type, const std::string& channel) {
   const auto& index = ChannelIndexFor(type);
   auto found = index.find(std::string_view(channel));
   return found != index.end() ? found->second : nullptr;
+}
+
+const ChannelDef* FindAnimationChannelDef(NodeType type, const std::string& channel) {
+  const auto* field = FindChannelDef(type, channel);
+  if (field != nullptr) {
+    return field;
+  }
+  if (type == NodeType::ImagePattern && channel == "image") {
+    static const ChannelDef image = {"image", Anim, nullptr, ChannelValueType::ImageRef,
+                                     ChannelValueType::PAGImage};
+    return &image;
+  }
+  return nullptr;
+}
+
+bool ParsePathPointChannel(const std::string& channel, size_t* index, bool* isX) {
+  if (index == nullptr || isX == nullptr || channel.rfind("point", 0) != 0) {
+    return false;
+  }
+  auto dot = channel.rfind('.');
+  if (dot == std::string::npos || dot <= 5 || channel.size() - dot != 2) {
+    return false;
+  }
+  char axis = channel[dot + 1];
+  if (axis != 'x' && axis != 'y') {
+    return false;
+  }
+  size_t value = 0;
+  for (size_t i = 5; i < dot; ++i) {
+    char c = channel[i];
+    if (c < '0' || c > '9') {
+      return false;
+    }
+    auto digit = static_cast<size_t>(c - '0');
+    if (value > (std::numeric_limits<size_t>::max() - digit) / 10) {
+      return false;
+    }
+    value = value * 10 + digit;
+  }
+  *index = value;
+  *isX = axis == 'x';
+  return true;
+}
+
+bool IsValidPathPointChannel(const Node* node, const std::string& channel) {
+  size_t index = 0;
+  bool isX = false;
+  if (node == nullptr || node->nodeType() != NodeType::Path ||
+      !ParsePathPointChannel(channel, &index, &isX)) {
+    return false;
+  }
+  const auto* data = static_cast<const Path*>(node)->data;
+  if (data == nullptr || index >= data->countPoints()) {
+    return false;
+  }
+  size_t pointCount = 0;
+  for (auto verb : data->verbs()) {
+    switch (verb) {
+      case PathVerb::Move:
+      case PathVerb::Line:
+      case PathVerb::Quad:
+      case PathVerb::Cubic:
+      case PathVerb::Close:
+        break;
+      default:
+        return false;
+    }
+    auto count = static_cast<size_t>(PathData::PointsPerVerb(verb));
+    if (count > data->countPoints() - pointCount) {
+      return false;
+    }
+    pointCount += count;
+  }
+  return pointCount == data->countPoints();
+}
+
+static bool AnimationChannelFailure(std::string* reason, const std::string& message) {
+  if (reason != nullptr) {
+    *reason = message;
+  }
+  return false;
+}
+
+static bool IsValidNumericAnimationValue(const KeyValue& value) {
+  if (const auto* number = std::get_if<float>(&value)) {
+    return std::isfinite(*number);
+  }
+  if (const auto* color = std::get_if<Color>(&value)) {
+    return std::isfinite(color->red) && std::isfinite(color->green) && std::isfinite(color->blue) &&
+           std::isfinite(color->alpha);
+  }
+  if (const auto* matrix = std::get_if<Matrix>(&value)) {
+    return IsFiniteMatrix(*matrix);
+  }
+  if (const auto* matrix = std::get_if<Matrix3D>(&value)) {
+    return IsFiniteMatrix3D(*matrix);
+  }
+  return true;
+}
+
+static bool IsValidAnimationValue(const KeyValue& value, const ChannelDef* field) {
+  if (!IsValidNumericAnimationValue(value)) {
+    return false;
+  }
+  if (field == nullptr) {
+    return true;
+  }
+  if (value.index() == static_cast<size_t>(field->runtimeType)) {
+    return field->isRuntimeValueValid == nullptr || field->isRuntimeValueValid(value);
+  }
+  if (field->convertToRuntime == nullptr) {
+    return true;
+  }
+  KeyValue runtimeValue = {};
+  if (!field->convertToRuntime(value, &runtimeValue)) {
+    return false;
+  }
+  return field->isRuntimeValueValid == nullptr || field->isRuntimeValueValid(runtimeValue);
+}
+
+static bool IsFiniteAnimationPoint(const Point& point) {
+  return std::isfinite(point.x) && std::isfinite(point.y);
+}
+
+template <typename T>
+static bool ValidateAnimationKeys(const Channel* channel, const ChannelDef* field,
+                                  std::string* reason) {
+  const auto* typed = static_cast<const TypedChannel<T>*>(channel);
+  const auto& keys = typed->keyframes;
+  for (size_t i = 0; i < keys.size(); ++i) {
+    const auto& key = keys[i];
+    auto prefix = "Key " + std::to_string(i) + ": ";
+    if (i > 0 && key.time < keys[i - 1].time) {
+      return AnimationChannelFailure(reason, prefix + "Key times must be nondecreasing.");
+    }
+    if (!IsValidAnimationValue(KeyValue{key.value}, field)) {
+      return AnimationChannelFailure(reason,
+                                     prefix + "Invalid typed value or non-finite numeric payload.");
+    }
+    if (!IsFiniteAnimationPoint(key.bezierOut) || !IsFiniteAnimationPoint(key.bezierIn)) {
+      return AnimationChannelFailure(reason, prefix + "Bezier control points must be finite.");
+    }
+    switch (key.interpolation) {
+      case KeyframeInterpolationType::None:
+      case KeyframeInterpolationType::Linear:
+      case KeyframeInterpolationType::Bezier:
+      case KeyframeInterpolationType::Hold:
+        break;
+      default:
+        return AnimationChannelFailure(reason, prefix + "Invalid interpolation type.");
+    }
+  }
+  return true;
+}
+
+bool ValidateAnimationChannel(const Node* target, const Channel* channel, std::string* reason) {
+  if (reason != nullptr) {
+    reason->clear();
+  }
+  if (channel == nullptr || channel->name.empty()) {
+    return AnimationChannelFailure(reason, "Animation channel requires a non-empty name.");
+  }
+  const auto* field =
+      target == nullptr ? nullptr : FindAnimationChannelDef(target->nodeType(), channel->name);
+  bool pointChannel = target != nullptr && target->nodeType() == NodeType::Path &&
+                      channel->name.rfind("point", 0) == 0;
+  if (pointChannel && !IsValidPathPointChannel(target, channel->name)) {
+    return AnimationChannelFailure(reason,
+                                   "Invalid path point coordinate or inconsistent path data.");
+  }
+  auto type = channel->valueType();
+  if ((pointChannel && type != ChannelValueType::Float) ||
+      (field != nullptr && type != field->authorType && type != field->runtimeType)) {
+    return AnimationChannelFailure(reason, "Channel value type does not match its target schema.");
+  }
+  switch (type) {
+    case ChannelValueType::Float:
+      return ValidateAnimationKeys<float>(channel, field, reason);
+    case ChannelValueType::Bool:
+      return ValidateAnimationKeys<bool>(channel, field, reason);
+    case ChannelValueType::Int:
+      return ValidateAnimationKeys<int>(channel, field, reason);
+    case ChannelValueType::String:
+      return ValidateAnimationKeys<std::string>(channel, field, reason);
+    case ChannelValueType::ImageRef:
+      return ValidateAnimationKeys<ImageRef>(channel, field, reason);
+    case ChannelValueType::Color:
+      return ValidateAnimationKeys<Color>(channel, field, reason);
+    case ChannelValueType::Matrix:
+      return ValidateAnimationKeys<Matrix>(channel, field, reason);
+    case ChannelValueType::Matrix3D:
+      return ValidateAnimationKeys<Matrix3D>(channel, field, reason);
+    case ChannelValueType::PAGImage:
+      return AnimationChannelFailure(reason, "PAGImage is a runtime payload, not a keyframe type.");
+  }
+  return AnimationChannelFailure(reason, "Invalid channel value type.");
 }
 
 bool GetNodeChannel(const Node* node, const std::string& channel, KeyValue* out) {
   if (node == nullptr || out == nullptr) {
     return false;
   }
-  const auto* field = FindChannel(node->nodeType(), channel);
+  const auto* field = FindChannelDef(node->nodeType(), channel);
   if (field == nullptr) {
     LOGE("GetNodeChannel: unhandled channel '%s' for node type %d.", channel.c_str(),
          static_cast<int>(node->nodeType()));
@@ -1195,7 +1413,7 @@ bool SetNodeChannel(Node* node, const std::string& channel, const KeyValue& valu
   if (node == nullptr) {
     return false;
   }
-  const auto* field = FindChannel(node->nodeType(), channel);
+  const auto* field = FindChannelDef(node->nodeType(), channel);
   if (field == nullptr || !field->access(node, nullptr, &value)) {
     LOGE("SetNodeChannel: unhandled channel '%s' or value type mismatch for node type %d.",
          channel.c_str(), static_cast<int>(node->nodeType()));
@@ -1208,7 +1426,7 @@ bool ResetNodeChannel(Node* node, const std::string& channel) {
   if (node == nullptr) {
     return false;
   }
-  const auto* field = FindChannel(node->nodeType(), channel);
+  const auto* field = FindChannelDef(node->nodeType(), channel);
   if (field == nullptr || !field->access(node, nullptr, nullptr)) {
     LOGE("ResetNodeChannel: unhandled channel '%s' for node type %d.", channel.c_str(),
          static_cast<int>(node->nodeType()));
@@ -1218,17 +1436,17 @@ bool ResetNodeChannel(Node* node, const std::string& channel) {
 }
 
 bool IsAnimatableChannel(NodeType type, const std::string& channel) {
-  const auto* field = FindChannel(type, channel);
+  const auto* field = FindChannelDef(type, channel);
   return field != nullptr && HasFlag(field->flags, ChannelFlags::Animatable);
 }
 
 bool RequiresLayout(NodeType type, const std::string& channel) {
-  const auto* field = FindChannel(type, channel);
+  const auto* field = FindChannelDef(type, channel);
   return field != nullptr && HasFlag(field->flags, ChannelFlags::RequiresLayout);
 }
 
 bool ChannelExists(NodeType type, const std::string& channel) {
-  return FindChannel(type, channel) != nullptr;
+  return FindChannelDef(type, channel) != nullptr;
 }
 
 std::vector<std::string> ListChannels(NodeType type) {

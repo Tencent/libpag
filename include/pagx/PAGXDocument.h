@@ -295,6 +295,15 @@ class PAGXDocument : public Node {
   void applyLayout(const FontConfig* fontConfig = nullptr);
 
   /**
+   * Lays out only the layers an actual instance can reach: root layers, their children, mask
+   * owners and the compositions those layers reference. Definitions that nothing mounted is not
+   * measured, so an unmounted composition cannot activate its own cyclic content during export.
+   * Local external documents are laid out with the host font config like applyLayout.
+   * @param fontConfig optional font config for text measurement; nullptr keeps the current one.
+   */
+  void applyReachableLayout(const FontConfig* fontConfig = nullptr);
+
+  /**
    * Returns true if applyLayout() has been called at least once.
    */
   bool isLayoutApplied() const {
@@ -302,8 +311,18 @@ class PAGXDocument : public Node {
   }
 
   /**
-   * Embeds font data from Text nodes owned by this document after applyLayout(). Mounted composition
-   * domains are left unchanged; flatten imports with `pagx resolve` before embedding their fonts.
+   * Marks whether this document's own nodes carry layout products. A consumer that keeps the
+   * products in its own storage clears the flag so a later consumer re-measures instead of reading
+   * unset values.
+   */
+  void setLayoutApplied(bool value) {
+    layoutApplied = value;
+  }
+
+  /**
+   * Embeds font data from Text nodes owned by this document after applyLayout(). Mounted
+   * composition domains are left unchanged; flatten imports with `pagx resolve` before embedding
+   * their fonts.
    * @return true if embedding succeeded, false if layout has not been applied.
    */
   bool embed();
@@ -391,7 +410,8 @@ class PAGXDocument : public Node {
   // the re-layout is appended to it, so notifyChange can auto-refresh siblings that auto layout
   // repositioned without the caller having to list them.
   void applyLayout(const FontConfig* config, std::unordered_set<const PAGXDocument*>& visited,
-                   std::vector<Layer*>* changedOut, bool mountImports);
+                   std::vector<Layer*>* changedOut, bool mountImports,
+                   bool reachableOnly = false);
   static void layoutLayers(const std::vector<Layer*>& layers, float containerW, float containerH,
                            LayoutContext* context);
 
@@ -450,6 +470,7 @@ class PAGXDocument : public Node {
   std::vector<std::weak_ptr<PAGScene>> liveScenes = {};
 
   friend class FontEmbedder;
+  friend class ModifierResolver;
 
   // Lazily built index of Image node filePath -> pagx Layer list, used by
   // findLayersByImageFilePath(). Built on first query; invalidated by notifyChange() since edits

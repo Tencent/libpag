@@ -22,6 +22,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -113,8 +114,8 @@ static size_t CountOccurrences(const std::string& text, const std::string& needl
 
 struct DecodedCharStringBounds {
   bool valid = false;
-  float minX = 0;
-  float maxX = 0;
+  float minX = std::numeric_limits<float>::max();
+  float maxX = std::numeric_limits<float>::lowest();
   // Number of rmoveto operators, i.e. how many contours the program starts. The encoder may emit
   // several rmoveto for one source contour when a single movement is split, so this equals the
   // contour count only for outlines whose deltas fit the operand range.
@@ -1709,11 +1710,12 @@ CLI_TEST(PAGXHtmlTest, EmbeddedVectorFontRemovesOverlappingContours) {
   font->glyphs.push_back(glyph);
 
   auto resolvedPath = pagx::ResolveWoff2GlyphPath(*glyph->path);
-  ASSERT_FALSE(resolvedPath.isEmpty());
-  auto bounds = resolvedPath.getBounds();
-  resolvedPath.setFillType(tgfx::PathFillType::EvenOdd);
-  EXPECT_TRUE(resolvedPath.contains(bounds.x() + bounds.width() * 0.5f,
-                                    bounds.y() + bounds.height() * 0.5f));
+  ASSERT_TRUE(resolvedPath.has_value());
+  ASSERT_FALSE(resolvedPath->isEmpty());
+  auto bounds = resolvedPath->getBounds();
+  resolvedPath->setFillType(tgfx::PathFillType::EvenOdd);
+  EXPECT_TRUE(resolvedPath->contains(bounds.x() + bounds.width() * 0.5f,
+                                     bounds.y() + bounds.height() * 0.5f));
 
   // The encoded program must consume the normalized outline: the two source contours merge into
   // one, so a single rmoveto starts the glyph. Asserting only on the intermediate tgfx path would
@@ -1726,6 +1728,84 @@ CLI_TEST(PAGXHtmlTest, EmbeddedVectorFontRemovesOverlappingContours) {
 
   auto fontResult = pagx::BuildWoff2FromFont(font, "overlap");
   ASSERT_FALSE(fontResult.woff2Data.empty());
+}
+
+CLI_TEST(PAGXHtmlTest, Woff2NormalizationPreservesHolesAndCanceledEmptyFill) {
+  auto hole = pagx::PathDataFromSVGString("M0 0L100 0L100 100L0 100Z M25 25L25 75L75 75L75 25Z");
+  auto normalized = pagx::ResolveWoff2GlyphPath(hole);
+  ASSERT_TRUE(normalized.has_value());
+  normalized->setFillType(tgfx::PathFillType::EvenOdd);
+  EXPECT_TRUE(normalized->contains(10, 10));
+  EXPECT_FALSE(normalized->contains(50, 50));
+  auto holeProgram = pagx::BuildWoff2GlyphCharString(hole);
+  auto holeBounds = DecodeCharStringXBounds(holeProgram);
+  ASSERT_TRUE(holeBounds.valid);
+  EXPECT_EQ(holeBounds.moveToCount, 2);
+  auto canceled =
+      pagx::PathDataFromSVGString("M0 0L100 0L100 100L0 100Z M0 0L0 100L100 100L100 0Z");
+  auto empty = pagx::ResolveWoff2GlyphPath(canceled);
+  ASSERT_TRUE(empty.has_value());
+  EXPECT_TRUE(empty->isEmpty());
+  auto emptyProgram = pagx::BuildWoff2GlyphCharString(canceled);
+  ASSERT_EQ(emptyProgram.size(), 1u);
+  EXPECT_EQ(emptyProgram[0], 14);
+  auto duplicate =
+      pagx::PathDataFromSVGString("M0 0L100 0L100 100L0 100Z M0 0L100 0L100 100L0 100Z");
+  auto duplicateProgram = pagx::BuildWoff2GlyphCharString(duplicate);
+  auto duplicateBounds = DecodeCharStringXBounds(duplicateProgram);
+  ASSERT_TRUE(duplicateBounds.valid);
+  EXPECT_EQ(duplicateBounds.moveToCount, 1);
+}
+
+CLI_TEST(PAGXHtmlTest, Woff2VectorGlyphOffsetMatchesEncodedOutlineAndBounds) {
+  auto document = pagx::PAGXDocument::Make(100, 100);
+  auto* font = document->makeNode<pagx::Font>();
+  font->unitsPerEm = 1000;
+  auto* glyph = document->makeNode<pagx::Glyph>();
+  glyph->path = document->makeNode<pagx::PathData>();
+  *glyph->path = pagx::PathDataFromSVGString("M0 0L20 0L20 20L0 20Z");
+  glyph->offset = {7, -30};
+  glyph->advance = 20;
+  font->glyphs = {glyph};
+  auto result = pagx::BuildWoff2FromFont(font, "offset");
+  ASSERT_FALSE(result.woff2Data.empty());
+  std::vector<uint8_t> cff = {};
+  std::vector<std::pair<size_t, size_t>> programs = {};
+  ASSERT_TRUE(ExtractWoff2CharStrings(result.woff2Data, &cff, &programs));
+  ASSERT_EQ(programs.size(), 2u);
+  auto glyphProgram =
+      std::vector<uint8_t>(cff.begin() + static_cast<std::ptrdiff_t>(programs[1].first),
+                           cff.begin() + static_cast<std::ptrdiff_t>(programs[1].second));
+  auto bounds = DecodeCharStringXBounds(glyphProgram);
+  ASSERT_TRUE(bounds.valid);
+  EXPECT_FLOAT_EQ(bounds.minX, 7);
+  EXPECT_FLOAT_EQ(bounds.maxX, 27);
+  auto sfntSize = woff2::ComputeWOFF2FinalSize(result.woff2Data.data(), result.woff2Data.size());
+  ASSERT_GT(sfntSize, 0u);
+  std::vector<uint8_t> sfnt(sfntSize);
+  ASSERT_TRUE(woff2::ConvertWOFF2ToTTF(sfnt.data(), sfnt.size(), result.woff2Data.data(),
+                                       result.woff2Data.size()));
+  size_t headOffset = 0;
+  size_t headLength = 0;
+  ASSERT_TRUE(FindTestTable(sfnt, "head", &headOffset, &headLength));
+  ASSERT_GE(headLength, 44u);
+  EXPECT_EQ(ReadTestU16(sfnt, headOffset + 36), 7);
+  EXPECT_EQ(ReadTestU16(sfnt, headOffset + 38), 10);
+  EXPECT_EQ(ReadTestU16(sfnt, headOffset + 40), 27);
+  EXPECT_EQ(ReadTestU16(sfnt, headOffset + 42), 30);
+  EXPECT_EQ(glyph->offset, (pagx::Point{7, -30}));
+  EXPECT_EQ(glyph->path->points().front(), (pagx::Point{0, 0}));
+}
+
+CLI_TEST(PAGXHtmlTest, Woff2AllocationQuotaRejectsBeforeCharstringGrowth) {
+  pagx::AllocationLimits limits = {};
+  limits.maxEncodedBytes = 2;
+  auto budget = std::make_shared<pagx::SourceAllocationBudget>(limits);
+  pagx::ScopedAllocationBudget scope(budget);
+  auto path = pagx::PathDataFromSVGString("M0 0L100 0L100 100L0 100Z");
+  auto program = pagx::BuildWoff2GlyphCharString(path);
+  EXPECT_TRUE(program.empty());
+  EXPECT_TRUE(budget->failed());
 }
 
 CLI_TEST(PAGXHtmlTest, EmbeddedVectorFontSubdividesOversizedCurves) {

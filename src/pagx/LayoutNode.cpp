@@ -42,28 +42,32 @@ void LayoutNode::resetLayout() {
   // Reset only the layout-computed outputs so a subsequent updateSize() re-measures and re-resolves
   // from the current authored fields. The authored inputs (width/height, constraints, percent*) are
   // left untouched.
-  preferredX = 0;
-  preferredY = 0;
-  preferredWidth = NAN;
-  preferredHeight = NAN;
-  layoutX = NAN;
-  layoutY = NAN;
-  layoutWidth = NAN;
-  layoutHeight = NAN;
+  preferredX() = 0;
+  preferredY() = 0;
+  preferredWidth() = NAN;
+  preferredHeight() = NAN;
+  layoutX() = NAN;
+  layoutY() = NAN;
+  layoutWidth() = NAN;
+  layoutHeight() = NAN;
 }
 
 Rect LayoutNode::layoutBounds() const {
-  float x = std::isnan(layoutX) ? preferredX : layoutX;
-  float y = std::isnan(layoutY) ? preferredY : layoutY;
-  float w =
-      std::isnan(layoutWidth) ? (std::isnan(preferredWidth) ? 0 : preferredWidth) : layoutWidth;
-  float h =
-      std::isnan(layoutHeight) ? (std::isnan(preferredHeight) ? 0 : preferredHeight) : layoutHeight;
+  float x = std::isnan(layoutX()) ? preferredX() : layoutX();
+  float y = std::isnan(layoutY()) ? preferredY() : layoutY();
+  float w = std::isnan(layoutWidth()) ? (std::isnan(preferredWidth()) ? 0 : preferredWidth())
+                                      : layoutWidth();
+  float h = std::isnan(layoutHeight()) ? (std::isnan(preferredHeight()) ? 0 : preferredHeight())
+                                       : layoutHeight();
   return Rect::MakeXYWH(x, y, w, h);
 }
 
 Point LayoutNode::layoutPosition() const {
-  return {layoutX, layoutY};
+  return {layoutX(), layoutY()};
+}
+
+Size LayoutNode::resolvedLayoutSize() const {
+  return {layoutWidth(), layoutHeight()};
 }
 
 float LayoutNode::constraintExtentX() const {
@@ -96,7 +100,7 @@ float LayoutNode::constraintExtentY() const {
 
 void LayoutNode::updateSize(LayoutContext* context) {
   // If both preferred dimensions are already set, skip onMeasure.
-  if (!std::isnan(preferredWidth) && !std::isnan(preferredHeight)) {
+  if (!std::isnan(preferredWidth()) && !std::isnan(preferredHeight())) {
     return;
   }
   onMeasure(context);
@@ -109,10 +113,10 @@ void LayoutNode::setLayoutSize(LayoutContext*, float, float) {
 
 void LayoutNode::setLayoutPosition(LayoutContext*, float x, float y) {
   if (!std::isnan(x)) {
-    layoutX = x;
+    layoutX() = x;
   }
   if (!std::isnan(y)) {
-    layoutY = y;
+    layoutY() = y;
   }
 }
 
@@ -173,7 +177,7 @@ void LayoutNode::PerformConstraintLayout(const std::vector<LayoutNode*>& nodes, 
     // constraint defaults to 0 relative to the padding origin, so padding always applies.
     if (child->hasConstraints() || hasPadding) {
       auto pos =
-          CalculateConstrainedPosition(cw, ch, child->layoutWidth, child->layoutHeight, *child);
+          CalculateConstrainedPosition(cw, ch, child->layoutWidth(), child->layoutHeight(), *child);
       float relX = std::isnan(pos.x) ? 0.0f : pos.x;
       float relY = std::isnan(pos.y) ? 0.0f : pos.y;
       float finalX = hasPadding ? std::round(relX + padding.left) : std::round(relX);
@@ -268,9 +272,14 @@ std::vector<LayoutNode*> LayoutNode::CollectLayoutNodes(const std::vector<Elemen
                                                         bool skipTextLayout) {
   std::vector<LayoutNode*> result = {};
   for (auto* element : elements) {
-    if (skipTextLayout &&
-        (element->nodeType() == NodeType::Text || element->nodeType() == NodeType::TextBox)) {
-      continue;
+    if (skipTextLayout) {
+      auto type = element->nodeType();
+      if (type == NodeType::Text) {
+        continue;
+      }
+      if (type == NodeType::TextBox && !static_cast<TextBox*>(element)->elements.empty()) {
+        continue;
+      }
     }
     auto* node = AsLayoutNode(element);
     if (node) {
@@ -292,13 +301,14 @@ void LayoutNode::MeasureChildNodes(const std::vector<Element*>& elements, float 
   float maxY = 0;
   for (auto* element : elements) {
     auto* node = AsLayoutNode(element);
-    if (node == nullptr || std::isnan(node->preferredWidth) || std::isnan(node->preferredHeight)) {
+    if (node == nullptr || std::isnan(node->preferredWidth()) ||
+        std::isnan(node->preferredHeight())) {
       continue;
     }
-    float extX = node->hasConstraints() ? node->constraintExtentX() : node->preferredX;
-    float extY = node->hasConstraints() ? node->constraintExtentY() : node->preferredY;
-    extX += node->preferredWidth;
-    extY += node->preferredHeight;
+    float extX = node->hasConstraints() ? node->constraintExtentX() : node->preferredX();
+    float extY = node->hasConstraints() ? node->constraintExtentY() : node->preferredY();
+    extX += node->preferredWidth();
+    extY += node->preferredHeight();
     maxX = std::max(maxX, extX);
     maxY = std::max(maxY, extY);
   }

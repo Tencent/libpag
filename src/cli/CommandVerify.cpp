@@ -1024,6 +1024,11 @@ static void DetectPathToPrimitives(const Path* path, std::vector<VerifyDiagnosti
   if (path->data == nullptr || path->data->isEmpty()) {
     return;
   }
+  // A glyph outline is generated from text and its shape is not an authoring choice; an "F" or a
+  // square glyph can look like a rectangle without being a primitive candidate.
+  if (path->customData.count("glyph") != 0) {
+    return;
+  }
   if (!std::isnan(path->left) || !std::isnan(path->right) || !std::isnan(path->top) ||
       !std::isnan(path->bottom) || !std::isnan(path->centerX) || !std::isnan(path->centerY)) {
     return;
@@ -1195,12 +1200,43 @@ static bool IsSubtreeCandidate(const Layer* layer) {
   return true;
 }
 
-static void CollectSubtreeCandidates(const Layer* layer, std::vector<const Layer*>& candidates) {
-  if (IsSubtreeCandidate(layer)) {
+static bool HasExporterMarker(xmlNodePtr node) {
+  return xmlHasProp(node, BAD_CAST "data-draw") != nullptr ||
+         xmlHasProp(node, BAD_CAST "data-origins") != nullptr ||
+         xmlHasProp(node, BAD_CAST "data-role") != nullptr;
+}
+
+// Prepared-export wrappers repeat by construction; suggesting Composition extraction for them is
+// noise, so both the wrapper and a parent whose only children are generated are excluded.
+static bool IsGeneratedOnlyLayer(xmlNodePtr node) {
+  if (node == nullptr || node->type != XML_ELEMENT_NODE ||
+      xmlStrcmp(node->name, BAD_CAST "Layer") != 0) {
+    return false;
+  }
+  if (HasExporterMarker(node)) {
+    return true;
+  }
+  bool hasLayerChild = false;
+  for (auto* child = node->children; child != nullptr; child = child->next) {
+    if (child->type != XML_ELEMENT_NODE) {
+      continue;
+    }
+    if (xmlStrcmp(child->name, BAD_CAST "Layer") != 0 || !IsGeneratedOnlyLayer(child)) {
+      return false;
+    }
+    hasLayerChild = true;
+  }
+  return hasLayerChild;
+}
+
+static void CollectSubtreeCandidates(const Layer* layer, const LineNodeMap& lineNodeMap,
+                                     std::vector<const Layer*>& candidates) {
+  if (IsSubtreeCandidate(layer) &&
+      !IsGeneratedOnlyLayer(FindXmlNode(lineNodeMap, layer->sourceLine, "Layer"))) {
     candidates.push_back(layer);
   }
   for (auto* child : layer->children) {
-    CollectSubtreeCandidates(child, candidates);
+    CollectSubtreeCandidates(child, lineNodeMap, candidates);
   }
 }
 
@@ -1216,6 +1252,9 @@ static void CollectParent(const std::vector<Layer*>& children, const LineNodeMap
   }
   ParentInfo info;
   for (auto* child : children) {
+    if (IsGeneratedOnlyLayer(FindXmlNode(lineNodeMap, child->sourceLine, "Layer"))) {
+      continue;
+    }
     info.children.push_back(child);
     info.sigs.push_back(GenerateLayerSignature(lineNodeMap, child->sourceLine));
   }
@@ -1352,7 +1391,7 @@ static void DetectStructurallyIdenticalLayers(const PAGXDocument* doc,
   // Pattern B: single Layer with child subtree that repeats (not already covered by Pattern A).
   std::vector<const Layer*> subtreeCandidates;
   for (auto* layer : doc->layers) {
-    CollectSubtreeCandidates(layer, subtreeCandidates);
+    CollectSubtreeCandidates(layer, lineNodeMap, subtreeCandidates);
   }
   // Filter out candidates already covered by Pattern A.
   std::vector<const Layer*> filteredCandidates;

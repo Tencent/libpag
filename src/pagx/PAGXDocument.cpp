@@ -245,14 +245,41 @@ static bool LoadFileDataInChain(
   return found;
 }
 
+// Walks the layers an actual instance can reach: children, mask owners and composition content.
+// Definitions that no mounted layer references are not part of the exported scene.
+static void CollectReachableLayers(const std::vector<Layer*>& roots,
+                                   std::unordered_set<const Layer*>* visited,
+                                   std::vector<Layer*>* out) {
+  for (auto* layer : roots) {
+    if (layer == nullptr || !visited->insert(layer).second) {
+      continue;
+    }
+    out->push_back(layer);
+    if (layer->mask != nullptr) {
+      std::vector<Layer*> mask = {layer->mask};
+      CollectReachableLayers(mask, visited, out);
+    }
+    CollectReachableLayers(layer->children, visited, out);
+    if (layer->composition != nullptr) {
+      CollectReachableLayers(layer->composition->layers, visited, out);
+    }
+  }
+}
+
 void PAGXDocument::applyLayout(const FontConfig* config) {
   std::unordered_set<const PAGXDocument*> visited = {};
   applyLayout(config, visited, nullptr, true);
 }
 
+void PAGXDocument::applyReachableLayout(const FontConfig* config) {
+  std::unordered_set<const PAGXDocument*> visited = {};
+  applyLayout(config, visited, nullptr, true, true);
+}
+
 void PAGXDocument::applyLayout(const FontConfig* config,
                                std::unordered_set<const PAGXDocument*>& visited,
-                               std::vector<Layer*>* changedOut, bool mountImports) {
+                               std::vector<Layer*>* changedOut, bool mountImports,
+                               bool reachableOnly) {
   if (DocumentHasConflictingImportSources(this)) {
     errors.push_back("Layer cannot declare both 'composition' and 'import' sources.");
     layoutApplied = false;
@@ -292,20 +319,46 @@ void PAGXDocument::applyLayout(const FontConfig* config,
   }
   resetLayoutState();
   LayoutContext context(&_fontConfig);
-  // Composition layers are laid out first since they may be referenced by document layers.
-  for (auto& node : nodes) {
-    if (node->nodeType() == NodeType::Composition && !isMountedComposition(node.get())) {
-      auto* comp = static_cast<Composition*>(node.get());
+  std::vector<Layer*> reachable = {};
+  if (reachableOnly) {
+    std::unordered_set<const Layer*> seen = {};
+    CollectReachableLayers(layers, &seen, &reachable);
+  }
+  // Composition layers are laid out first since they may be referenced by document layers. In
+  // reachable mode only the compositions an actual instance points to participate.
+  if (reachableOnly) {
+    std::unordered_set<const Composition*> laidOut = {};
+    for (auto* layer : reachable) {
+      auto* comp = layer->composition;
+      if (comp == nullptr || isMountedComposition(comp) || !laidOut.insert(comp).second) {
+        continue;
+      }
       layoutLayers(comp->layers, comp->width, comp->height, &context);
+    }
+  } else {
+    for (auto& node : nodes) {
+      if (node->nodeType() == NodeType::Composition && !isMountedComposition(node.get())) {
+        auto* comp = static_cast<Composition*>(node.get());
+        layoutLayers(comp->layers, comp->width, comp->height, &context);
+      }
     }
   }
   layoutLayers(layers, width, height, &context);
   // Bookkeeping for tests only (see LayoutContext::layoutMemoHits): the memo has to be observable,
   // otherwise a regression that skips fewer subtrees still passes every geometry assertion.
   lastLayoutMemoHits = context.layoutMemoHits;
-  for (auto& node : nodes) {
-    if (node->nodeType() == NodeType::Layer) {
-      auto* layer = static_cast<Layer*>(node.get());
+  std::vector<Layer*> externalSources = {};
+  if (reachableOnly) {
+    externalSources = reachable;
+  } else {
+    for (auto& node : nodes) {
+      if (node->nodeType() == NodeType::Layer) {
+        externalSources.push_back(static_cast<Layer*>(node.get()));
+      }
+    }
+  }
+  for (auto* layer : externalSources) {
+    if (layer != nullptr) {
       if (layer->externalDoc != nullptr) {
         // Recurse so the externalDoc lays out its own layers (and any deeper externalDocs); it sets
         // its own layoutApplied flag internally. The host's fontConfig is passed down intentionally
@@ -313,7 +366,8 @@ void PAGXDocument::applyLayout(const FontConfig* config,
         // consistent across the embedded boundary rather than using the external doc's own config.
         // changedOut is intentionally not forwarded: an external document has its own notifyChange
         // chain, and runtime layers inside it are rebuilt by that document's scenes.
-        layer->externalDoc->applyLayout(&_fontConfig, visited, nullptr, mountImports);
+        layer->externalDoc->applyLayout(&_fontConfig, visited, nullptr, mountImports,
+                                        reachableOnly);
       }
     }
   }

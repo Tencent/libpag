@@ -312,8 +312,14 @@ static bool ResolveOneLayer(Layer* layer, const std::string& baseDir,
 
 static void ResolveLayers(const std::vector<Layer*>& layers, const std::string& baseDir,
                           const ImportFormatOptions& formatOptions, PAGXDocument* doc,
-                          int& resolvedCount, int& errorCount) {
+                          int& resolvedCount, int& errorCount,
+                          std::unordered_set<const Layer*>* visited) {
   for (auto* layer : layers) {
+    // Imported content can reference a layer that already contains the import, so track visited
+    // nodes instead of relying on the authored tree alone.
+    if (layer == nullptr || !visited->insert(layer).second) {
+      continue;
+    }
     bool hasImport =
         !LayerHasDeclaredComposition(layer, doc) &&
         (!layer->importDirective.source.empty() || !layer->importDirective.content.empty());
@@ -328,7 +334,7 @@ static void ResolveLayers(const std::vector<Layer*>& layers, const std::string& 
       }
     }
     // Recurse into child layers.
-    ResolveLayers(layer->children, baseDir, formatOptions, doc, resolvedCount, errorCount);
+    ResolveLayers(layer->children, baseDir, formatOptions, doc, resolvedCount, errorCount, visited);
   }
 }
 
@@ -349,7 +355,9 @@ ResolveStats ResolveDocument(PAGXDocument* doc, const std::string& baseDir,
     stats.errorCount++;
     return stats;
   }
-  ResolveLayers(doc->layers, baseDir, formatOptions, doc, stats.resolvedCount, stats.errorCount);
+  std::unordered_set<const Layer*> visited = {};
+  ResolveLayers(doc->layers, baseDir, formatOptions, doc, stats.resolvedCount, stats.errorCount,
+                &visited);
 
   // Also resolve in Composition layers.
   // Snapshot the compositions before resolving: ResolveLayers() can detach an inline import, and
@@ -367,7 +375,8 @@ ResolveStats ResolveDocument(PAGXDocument* doc, const std::string& baseDir,
     if (!doc->ownsNode(comp)) {
       continue;
     }
-    ResolveLayers(comp->layers, baseDir, formatOptions, doc, stats.resolvedCount, stats.errorCount);
+    ResolveLayers(comp->layers, baseDir, formatOptions, doc, stats.resolvedCount, stats.errorCount,
+                  &visited);
   }
 
   return stats;
@@ -377,8 +386,12 @@ ResolveStats ResolveDocument(PAGXDocument* doc, const std::string& baseDir,
 // Dropping unresolvable directives
 //--------------------------------------------------------------------------------------------------
 
-static void DropUnresolvedInLayers(const std::vector<Layer*>& layers, int& droppedCount) {
+static void DropUnresolvedInLayers(const std::vector<Layer*>& layers, int& droppedCount,
+                                   std::unordered_set<const Layer*>* visited) {
   for (auto* layer : layers) {
+    if (layer == nullptr || !visited->insert(layer).second) {
+      continue;
+    }
     if (LayerHasUnresolvedImport(layer)) {
       // The directive could not be expanded (e.g. an unreachable external SVG). Clear it so the
       // Layer is a plain, directive-free box instead of a dangling reference that `pagx render`
@@ -388,7 +401,7 @@ static void DropUnresolvedInLayers(const std::vector<Layer*>& layers, int& dropp
       layer->importDirective.format.clear();
       droppedCount++;
     }
-    DropUnresolvedInLayers(layer->children, droppedCount);
+    DropUnresolvedInLayers(layer->children, droppedCount, visited);
   }
 }
 
@@ -397,11 +410,12 @@ int DropUnresolvedDirectives(PAGXDocument* doc) {
     return 0;
   }
   int droppedCount = 0;
-  DropUnresolvedInLayers(doc->layers, droppedCount);
+  std::unordered_set<const Layer*> visited = {};
+  DropUnresolvedInLayers(doc->layers, droppedCount, &visited);
   for (auto& node : doc->nodes) {
     if (node->nodeType() == NodeType::Composition && !doc->isMountedComposition(node.get())) {
       auto* comp = static_cast<Composition*>(node.get());
-      DropUnresolvedInLayers(comp->layers, droppedCount);
+      DropUnresolvedInLayers(comp->layers, droppedCount, &visited);
     }
   }
   return droppedCount;

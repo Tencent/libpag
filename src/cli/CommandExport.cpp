@@ -50,6 +50,14 @@ struct ExportOptions {
   std::string format = {};
   int svgIndent = 2;
   bool svgNoXmlDeclaration = false;
+  std::optional<pagx::SVGStaticExportPolicy> svgStaticPolicy = std::nullopt;
+  std::optional<pagx::SVGTextExportMode> svgTextMode = std::nullopt;
+  bool svgNoAnimation = false;
+  pagx::SVGAnimationSelection svgAnimationSelection = pagx::SVGAnimationSelection::Default;
+  std::string svgAnimationId = {};
+  pagx::SVGAnimationPolicy svgAnimationPolicy = pagx::SVGAnimationPolicy::Strict;
+  bool svgAnimationSelected = false;
+  bool svgProvenance = false;
   bool textToPath = false;
   bool pptBakeUnsupported = true;
   bool pptIgnoreGlyphRuns = false;
@@ -100,6 +108,13 @@ Options:
 constexpr const char* kSVGUsage = R"(SVG options:
   --svg-indent <n>            Indentation spaces (default: 2, valid range: 0-16)
   --svg-no-xml-declaration    Omit the <?xml ...?> declaration
+  --svg-static-policy <p>     vector-only | preserve-appearance | best-effort
+  --svg-text-mode <m>         native | fidelity
+  --svg-no-animation          Do not export SMIL animations
+  --svg-animation <id>        Export only the named Animation
+  --svg-all-animations        Export every top-level Animation
+  --svg-animation-policy <p>  strict | best-effort (default: strict)
+  --svg-provenance            Write internal source-identity attributes for the browser gates
 
 )";
 
@@ -165,6 +180,10 @@ constexpr const char* kExampleUsage = R"(Examples:
   pagx export --input a.pagx --input b.pagx --output deck.pptx
                                                    # multi-slide deck (one slide per input)
   pagx export --input icon.pagx --svg-indent 4     # 4-space indent
+  pagx export --input icon.pagx --svg-text-mode native
+                                                   # SVG: keep authored text
+  pagx export --input motion.pagx --svg-all-animations
+                                                   # SVG: export every animation
   pagx export --input icon.pagx --text-to-path     # convert text to paths
   pagx export --input icon.pagx --output out.pptx --ppt-no-bake-unsupported
                                                    # keep unsupported features editable
@@ -271,6 +290,15 @@ static int ParseVideoOption(int argc, char* argv[], int* index, ExportOptions* o
 }
 
 static int ResolveExportOptions(ExportOptions* options) {
+  if (options->svgNoAnimation && options->svgAnimationSelected) {
+    std::cerr << "pagx export: error: --svg-no-animation conflicts with the animation selection\n";
+    return 1;
+  }
+  if (options->textToPath && options->format == "svg") {
+    std::cerr << "pagx export: error: --text-to-path is not applicable to SVG output; use "
+                 "--svg-text-mode instead\n";
+    return 1;
+  }
   if (options->inputFiles.empty()) {
     std::cerr << "pagx export: error: missing --input file\n";
     return 1;
@@ -288,6 +316,10 @@ static int ResolveExportOptions(ExportOptions* options) {
     return 1;
   }
   auto* videoFormat = FindVideoFormat(options->format);
+  if (!options->fontFiles.empty() && videoFormat == nullptr && options->format != "svg") {
+    std::cerr << "pagx export: error: --font requires SVG output\n";
+    return 1;
+  }
   if (videoFormat == nullptr && !options->firstVideoOnlyOption.empty()) {
     std::cerr << "pagx export: error: " << options->firstVideoOnlyOption
               << " is only supported for video formats (mp4)\n";
@@ -340,6 +372,66 @@ static int ParseOptions(int argc, char* argv[], ExportOptions* options) {
     } else if (arg == "--svg-no-xml-declaration") {
       options->svgNoXmlDeclaration = true;
       MarkNonVideoOption(options, "--svg-no-xml-declaration");
+    } else if (arg == "--svg-static-policy" && i + 1 < argc) {
+      std::string value = argv[++i];
+      if (value == "vector-only") {
+        options->svgStaticPolicy = pagx::SVGStaticExportPolicy::VectorOnly;
+      } else if (value == "preserve-appearance") {
+        options->svgStaticPolicy = pagx::SVGStaticExportPolicy::PreserveAppearance;
+      } else if (value == "best-effort") {
+        options->svgStaticPolicy = pagx::SVGStaticExportPolicy::BestEffort;
+      } else {
+        std::cerr << "pagx export: error: invalid --svg-static-policy '" << value << "'\n";
+        return 1;
+      }
+      MarkNonVideoOption(options, "--svg-static-policy");
+    } else if (arg == "--svg-text-mode" && i + 1 < argc) {
+      std::string value = argv[++i];
+      if (value == "native") {
+        options->svgTextMode = pagx::SVGTextExportMode::Native;
+      } else if (value == "fidelity") {
+        options->svgTextMode = pagx::SVGTextExportMode::Fidelity;
+      } else {
+        std::cerr << "pagx export: error: invalid --svg-text-mode '" << value << "'\n";
+        return 1;
+      }
+      MarkNonVideoOption(options, "--svg-text-mode");
+    } else if (arg == "--svg-no-animation") {
+      options->svgNoAnimation = true;
+      MarkNonVideoOption(options, "--svg-no-animation");
+    } else if (arg == "--svg-animation" && i + 1 < argc) {
+      if (options->svgAnimationSelected) {
+        std::cerr << "pagx export: error: --svg-animation and --svg-all-animations are "
+                     "mutually exclusive\n";
+        return 1;
+      }
+      options->svgAnimationSelection = pagx::SVGAnimationSelection::Named;
+      options->svgAnimationId = argv[++i];
+      options->svgAnimationSelected = true;
+      MarkNonVideoOption(options, "--svg-animation");
+    } else if (arg == "--svg-animation-policy" && i + 1 < argc) {
+      std::string value = argv[++i];
+      if (value == "strict") {
+        options->svgAnimationPolicy = pagx::SVGAnimationPolicy::Strict;
+      } else if (value == "best-effort") {
+        options->svgAnimationPolicy = pagx::SVGAnimationPolicy::BestEffort;
+      } else {
+        std::cerr << "pagx export: error: invalid --svg-animation-policy '" << value << "'\n";
+        return 1;
+      }
+      MarkNonVideoOption(options, "--svg-animation-policy");
+    } else if (arg == "--svg-provenance") {
+      options->svgProvenance = true;
+      MarkNonVideoOption(options, "--svg-provenance");
+    } else if (arg == "--svg-all-animations") {
+      if (options->svgAnimationSelected) {
+        std::cerr << "pagx export: error: --svg-animation and --svg-all-animations are "
+                     "mutually exclusive\n";
+        return 1;
+      }
+      options->svgAnimationSelection = pagx::SVGAnimationSelection::All;
+      options->svgAnimationSelected = true;
+      MarkNonVideoOption(options, "--svg-all-animations");
     } else if (arg == "--text-to-path") {
       options->textToPath = true;
       MarkNonVideoOption(options, "--text-to-path");
@@ -351,7 +443,6 @@ static int ParseOptions(int argc, char* argv[], ExportOptions* options) {
       MarkNonVideoOption(options, "--ppt-ignore-glyphruns");
     } else if (arg == "--font" && i + 1 < argc) {
       options->fontFiles.emplace_back(argv[++i]);
-      MarkVideoOnlyOption(options, "--font");
     } else if (arg == "--fallback" && i + 1 < argc) {
       options->fallbacks.emplace_back(argv[++i]);
       MarkVideoOnlyOption(options, "--fallback");
@@ -555,16 +646,41 @@ static int ExportToSVG(const ExportOptions& options) {
   if (document == nullptr) {
     return 1;
   }
-  if (!PrepareDocumentForRendering(document.get(), nullptr, "pagx export")) {
+  FontConfig fontConfig = document->fontConfig();
+  if (!LoadFontConfig(&fontConfig, options.fontFiles, {}, "pagx export")) {
+    return 1;
+  }
+  if (!PrepareDocumentForRendering(document.get(), &fontConfig, "pagx export")) {
     return 1;
   }
 
   SVGExporter::Options svgOptions = {};
+  svgOptions.fontConfig = &fontConfig;
   svgOptions.indent = options.svgIndent;
   svgOptions.xmlDeclaration = !options.svgNoXmlDeclaration;
-  svgOptions.convertTextToPath = options.textToPath;
+  svgOptions.staticPolicy =
+      options.svgStaticPolicy.value_or(pagx::SVGStaticExportPolicy::PreserveAppearance);
+  svgOptions.textMode = options.svgTextMode.value_or(pagx::SVGTextExportMode::Fidelity);
+  svgOptions.exportAnimation = !options.svgNoAnimation;
+  svgOptions.animation.selection = options.svgAnimationSelection;
+  svgOptions.animation.animationId = options.svgAnimationId;
+  svgOptions.animation.policy = options.svgAnimationPolicy;
+  svgOptions.includeProvenance = options.svgProvenance;
 
-  if (!SVGExporter::ToFile(*document, options.outputFile, svgOptions)) {
+  std::vector<std::string> svgWarnings = {};
+  std::vector<pagx::SVGDiagnostic> svgDiagnostics = {};
+  svgOptions.diagnostics = &svgDiagnostics;
+  auto written = SVGExporter::ToFile(*document, options.outputFile, svgOptions, &svgWarnings);
+  for (const auto& warning : svgWarnings) {
+    std::cerr << "pagx export: warning: " << warning << "\n";
+  }
+  if (!written) {
+    if (svgWarnings.empty()) {
+      for (const auto& diagnostic : svgDiagnostics) {
+        std::cerr << "pagx export: warning: " << diagnostic.reasonCode << ": " << diagnostic.message
+                  << "\n";
+      }
+    }
     std::cerr << "pagx export: error: failed to write '" << options.outputFile << "'\n";
     return 1;
   }

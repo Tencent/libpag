@@ -16,10 +16,14 @@
 //
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
+#include <limits>
+#include "pagx/LayoutContext.h"
 #include "pagx/PAGAnimation.h"
+#include "pagx/PAGComposition.h"
 #include "pagx/PAGScene.h"
 #include "pagx/PAGSurface.h"
 #include "pagx/PAGXDocument.h"
+#include "pagx/TextLayout.h"
 #include "pagx/PAGXImporter.h"
 #include "pagx/nodes/Animation.h"
 #include "pagx/nodes/AnimationObject.h"
@@ -27,17 +31,54 @@
 #include "pagx/nodes/Channel.h"
 #include "pagx/nodes/Composition.h"
 #include "pagx/nodes/Fill.h"
+#include "pagx/nodes/Font.h"
+#include "pagx/nodes/GlyphRun.h"
+#include "pagx/nodes/Image.h"
+#include "pagx/nodes/ImagePattern.h"
 #include "pagx/nodes/Layer.h"
+#include "pagx/nodes/LinearGradient.h"
+#include "pagx/nodes/NoiseFilter.h"
+#include "pagx/nodes/NoiseStyle.h"
+#include "pagx/nodes/Path.h"
+#include "pagx/nodes/PathData.h"
+#include "pagx/nodes/RangeSelector.h"
 #include "pagx/nodes/Rectangle.h"
 #include "pagx/nodes/SolidColor.h"
+#include "pagx/nodes/Text.h"
+#include "pagx/nodes/TextBox.h"
+#include "pagx/nodes/TextModifier.h"
+#include "pagx/runtime/AnimationEvaluator.h"
 #include "pagx/runtime/Drawable.h"
 #include "pagx/runtime/KeyframeEvaluator.h"
 #include "pagx/runtime/KeyframeEvaluatorImpl.h"
+#include "pagx/svg/SVGExportBudget.h"
+#include "pagx/svg/SVGFeatureProbe.h"
+#include "pagx/svg/SVGPathParser.h"
+#include "pagx/tgfx.h"
+#include "pagx/utils/Base64.h"
+#include "pagx/utils/TextUtils.h"
+#include "renderer/GlyphRunRenderer.h"
+#include "renderer/LayerBuilder.h"
+#include "renderer/TextHolder.h"
+#include "renderer/TextShaper.h"
+#include "renderer/ToTGFX.h"
+#include "tgfx/core/Bitmap.h"
+#include "tgfx/core/Image.h"
+#include "tgfx/core/ImageCodec.h"
+#include "tgfx/core/Pixmap.h"
 #include "pagx/runtime/MixUtils.h"
 #include "pagx/tgfx.h"
 #include "renderer/LayerBuilder.h"
 #include "tgfx/gpu/Context.h"
+#include "tgfx/layers/vectors/FillStyle.h"
+#include "tgfx/layers/vectors/Gradient.h"
+#include "tgfx/layers/vectors/ImagePattern.h"
+#include "tgfx/layers/vectors/ShapePath.h"
+#include "tgfx/layers/vectors/SolidColor.h"
+#include "tgfx/layers/vectors/Text.h"
+#include "tgfx/layers/vectors/TextSelector.h"
 #include "utils/Baseline.h"
+#include "utils/PAGXTestUtils.h"
 #include "utils/TestUtils.h"
 
 #ifdef TGFX_USE_OPENGL
@@ -1246,6 +1287,1644 @@ PAGX_TEST(PAGXRuntimeTest, PlaybackPositionSeekEndConsistency) {
   // while the progress bar sits at period.
   EXPECT_EQ(pingPong.animation->playbackPosition(), 2 * D);
   EXPECT_EQ(pingPong.animation->currentTime(), 0);
+}
+
+struct ResourceFanoutFixture {
+  std::shared_ptr<pagx::PAGXDocument> document;
+  pagx::Layer* firstLayer = nullptr;
+  pagx::Layer* secondLayer = nullptr;
+  pagx::Fill* firstFill = nullptr;
+  pagx::Fill* secondFill = nullptr;
+};
+
+static ResourceFanoutFixture MakeResourceFanoutFixture() {
+  ResourceFanoutFixture fixture;
+  fixture.document = pagx::PAGXDocument::Make(100, 100);
+  fixture.firstLayer = fixture.document->makeNode<pagx::Layer>("first-layer");
+  fixture.secondLayer = fixture.document->makeNode<pagx::Layer>("second-layer");
+  fixture.firstFill = fixture.document->makeNode<pagx::Fill>("first-fill");
+  fixture.secondFill = fixture.document->makeNode<pagx::Fill>("second-fill");
+  auto* firstRectangle = fixture.document->makeNode<pagx::Rectangle>();
+  auto* secondRectangle = fixture.document->makeNode<pagx::Rectangle>();
+  firstRectangle->size = {40, 40};
+  secondRectangle->size = {40, 40};
+  fixture.firstLayer->contents = {firstRectangle, fixture.firstFill};
+  fixture.secondLayer->contents = {secondRectangle, fixture.secondFill};
+  fixture.document->layers = {fixture.firstLayer, fixture.secondLayer};
+  return fixture;
+}
+
+/**
+ * Shared resource writes reach independent painter colors once, while painter-local writes do not
+ * affect siblings and make resource readback unavailable until all endpoints agree again.
+ */
+PAGX_TEST(PAGXRuntimeTest, SharedSolidColorResourceFanout) {
+  auto fixture = MakeResourceFanoutFixture();
+  auto* solid = fixture.document->makeNode<pagx::SolidColor>("shared-color");
+  solid->color = {0, 0, 0, 1};
+  fixture.firstFill->color = solid;
+  fixture.secondFill->color = solid;
+  fixture.document->applyLayout();
+  auto build = pagx::LayerBuilder::BuildForRuntime(fixture.document.get(), true);
+  auto first = build.binding.get<tgfx::FillStyle>(fixture.firstFill);
+  auto second = build.binding.get<tgfx::FillStyle>(fixture.secondFill);
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(second, nullptr);
+  auto firstColor = std::static_pointer_cast<tgfx::SolidColor>(first->colorSource());
+  auto secondColor = std::static_pointer_cast<tgfx::SolidColor>(second->colorSource());
+  ASSERT_NE(firstColor, secondColor);
+  build.binding.addResourceEndpoint(solid, fixture.firstFill, firstColor, firstColor.get());
+  EXPECT_TRUE(build.binding.isResourceEndpoint(solid, firstColor.get()));
+  EXPECT_TRUE(build.binding.isResourceEndpoint(solid, secondColor.get()));
+  EXPECT_FALSE(build.binding.isResourceEndpoint(solid, firstColor.get(), 1));
+  EXPECT_FALSE(build.binding.isResourceEndpoint(fixture.firstFill, first.get()));
+  std::vector<pagx::RuntimeResourceEndpoint> endpoints;
+  build.binding.collectResourceEndpoints(endpoints);
+  ASSERT_EQ(endpoints.size(), 2u);
+  for (const auto& endpoint : endpoints) {
+    EXPECT_EQ(endpoint.node, solid);
+    EXPECT_TRUE(endpoint.identity == firstColor.get() || endpoint.identity == secondColor.get());
+    EXPECT_EQ(endpoint.index, 0u);
+  }
+
+  ASSERT_TRUE(build.binding.apply(solid, "color", pagx::Color{0, 1, 0, 1}, 0.5f));
+  EXPECT_FLOAT_EQ(firstColor->color().green, 0.5f);
+  EXPECT_FLOAT_EQ(secondColor->color().green, 0.5f);
+  pagx::KeyValue readback;
+  ASSERT_TRUE(build.binding.read(solid, "color", &readback));
+  EXPECT_FLOAT_EQ(std::get<pagx::Color>(readback).green, 0.5f);
+
+  ASSERT_TRUE(build.binding.apply(solid, "color", pagx::Color{1, 0, 0, 1}, 1));
+  EXPECT_EQ(firstColor->color(), tgfx::Color::Red());
+  EXPECT_EQ(secondColor->color(), tgfx::Color::Red());
+  ASSERT_TRUE(build.binding.apply(fixture.firstFill, "color", pagx::Color{0, 0, 1, 1}, 1));
+  EXPECT_EQ(firstColor->color(), tgfx::Color::Blue());
+  EXPECT_EQ(secondColor->color(), tgfx::Color::Red());
+  readback = 42.0f;
+  EXPECT_FALSE(build.binding.read(solid, "color", &readback));
+  EXPECT_EQ(std::get<float>(readback), 42);
+  ASSERT_TRUE(build.binding.read(fixture.firstFill, "color", &readback));
+  EXPECT_EQ(std::get<pagx::Color>(readback), (pagx::Color{0, 0, 1, 1}));
+  ASSERT_TRUE(build.binding.apply(solid, "color", pagx::Color{0, 0, 0, 1}, 1));
+  EXPECT_TRUE(build.binding.read(solid, "color", &readback));
+  EXPECT_EQ(solid->color, (pagx::Color{0, 0, 0, 1}));
+}
+
+/**
+ * Gradient and ColorStop channels address every painter instance and deduplicate a repeated
+ * gradient/index registration without applying fractional mix twice.
+ */
+PAGX_TEST(PAGXRuntimeTest, SharedGradientAndColorStopFanout) {
+  auto fixture = MakeResourceFanoutFixture();
+  auto* gradient = fixture.document->makeNode<pagx::LinearGradient>();
+  gradient->startPoint = {0, 0};
+  gradient->endPoint = {40, 0};
+  auto* stop = fixture.document->makeNode<pagx::ColorStop>();
+  auto* endStop = fixture.document->makeNode<pagx::ColorStop>();
+  stop->color = {0, 0, 0, 1};
+  stop->offset = 0;
+  endStop->color = {1, 1, 1, 1};
+  endStop->offset = 1;
+  gradient->colorStops = {stop, endStop, endStop};
+  fixture.firstFill->color = gradient;
+  fixture.secondFill->color = gradient;
+  fixture.document->applyLayout();
+  auto build = pagx::LayerBuilder::BuildForRuntime(fixture.document.get(), true);
+  auto first = build.binding.get<tgfx::FillStyle>(fixture.firstFill);
+  auto second = build.binding.get<tgfx::FillStyle>(fixture.secondFill);
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(second, nullptr);
+  auto firstGradient = std::static_pointer_cast<tgfx::LinearGradient>(first->colorSource());
+  auto secondGradient = std::static_pointer_cast<tgfx::LinearGradient>(second->colorSource());
+  ASSERT_NE(firstGradient, secondGradient);
+  auto duplicate = std::make_shared<pagx::RuntimeColorStop>();
+  duplicate->gradient = firstGradient;
+  duplicate->index = 0;
+  build.binding.addResourceEndpoint(stop, fixture.firstFill, duplicate, firstGradient.get(), 0);
+  EXPECT_TRUE(build.binding.isResourceEndpoint(stop, firstGradient.get(), 0));
+  EXPECT_TRUE(build.binding.isResourceEndpoint(stop, secondGradient.get(), 0));
+  EXPECT_FALSE(build.binding.isResourceEndpoint(stop, duplicate.get(), 0));
+  EXPECT_FALSE(build.binding.isResourceEndpoint(stop, firstGradient.get(), 1));
+  EXPECT_TRUE(build.binding.isResourceEndpoint(endStop, firstGradient.get(), 1));
+  EXPECT_TRUE(build.binding.isResourceEndpoint(endStop, firstGradient.get(), 2));
+
+  ASSERT_TRUE(build.binding.apply(gradient, "startPoint.x", 20.0f, 0.5f));
+  EXPECT_FLOAT_EQ(firstGradient->startPoint().x, 10);
+  EXPECT_FLOAT_EQ(secondGradient->startPoint().x, 10);
+  ASSERT_TRUE(build.binding.apply(stop, "offset", 1.0f, 0.5f));
+  EXPECT_FLOAT_EQ(firstGradient->positions()[0], 0.5f);
+  EXPECT_FLOAT_EQ(secondGradient->positions()[0], 0.5f);
+  ASSERT_TRUE(build.binding.apply(stop, "color", pagx::Color{0, 1, 0, 1}, 0.5f));
+  EXPECT_FLOAT_EQ(firstGradient->colors()[0].green, 0.5f);
+  EXPECT_FLOAT_EQ(secondGradient->colors()[0].green, 0.5f);
+  pagx::KeyValue readback;
+  EXPECT_TRUE(build.binding.read(stop, "offset", &readback));
+  EXPECT_TRUE(build.binding.read(stop, "color", &readback));
+
+  firstGradient->setPositions({0, 1, 1});
+  readback = 42.0f;
+  EXPECT_FALSE(build.binding.read(stop, "offset", &readback));
+  EXPECT_EQ(std::get<float>(readback), 42);
+  ASSERT_TRUE(build.binding.apply(stop, "offset", 1.0f, 1));
+  EXPECT_FLOAT_EQ(firstGradient->positions()[0], 1);
+  EXPECT_FLOAT_EQ(secondGradient->positions()[0], 1);
+  EXPECT_TRUE(build.binding.read(stop, "offset", &readback));
+  ASSERT_TRUE(build.binding.apply(stop, "color", pagx::Color{1, 0, 0, 1}, 1));
+  EXPECT_EQ(firstGradient->colors()[0], tgfx::Color::Red());
+  EXPECT_EQ(secondGradient->colors()[0], tgfx::Color::Red());
+  ASSERT_TRUE(build.binding.apply(stop, "offset", 0.0f, 1));
+  ASSERT_TRUE(build.binding.apply(endStop, "offset", 0.0f, 0.5f));
+  EXPECT_FLOAT_EQ(firstGradient->positions()[1], 0.5f);
+  EXPECT_FLOAT_EQ(firstGradient->positions()[2], 0.5f);
+  EXPECT_FLOAT_EQ(secondGradient->positions()[1], 0.5f);
+  EXPECT_FLOAT_EQ(secondGradient->positions()[2], 0.5f);
+  EXPECT_TRUE(build.binding.read(endStop, "offset", &readback));
+}
+
+/**
+ * Refresh removes only the replaced painter's resource endpoints and rebuilds reverse indices
+ * from runtime ownership rather than the painter's already changed authored color reference.
+ */
+PAGX_TEST(PAGXRuntimeTest, ResourceFanoutRefreshAndRemove) {
+  auto fixture = MakeResourceFanoutFixture();
+  auto* original = fixture.document->makeNode<pagx::SolidColor>();
+  original->color = {0, 0, 0, 1};
+  auto* replacement = fixture.document->makeNode<pagx::SolidColor>();
+  replacement->color = {0, 0, 1, 1};
+  fixture.firstFill->color = original;
+  fixture.secondFill->color = original;
+  fixture.document->applyLayout();
+  auto build = pagx::LayerBuilder::BuildForRuntime(fixture.document.get());
+  auto firstLayer = build.binding.get<tgfx::Layer>(fixture.firstLayer);
+  auto oldFirst = build.binding.get<tgfx::FillStyle>(fixture.firstFill);
+  auto second = build.binding.get<tgfx::FillStyle>(fixture.secondFill);
+  ASSERT_NE(oldFirst, nullptr);
+  ASSERT_NE(second, nullptr);
+  auto oldColor = std::static_pointer_cast<tgfx::SolidColor>(oldFirst->colorSource());
+  auto secondColor = std::static_pointer_cast<tgfx::SolidColor>(second->colorSource());
+  fixture.firstFill->color = replacement;
+  ASSERT_TRUE(pagx::LayerBuilder::RefreshLayerInPlace(fixture.firstLayer, &build.binding,
+                                                      fixture.document.get()));
+  EXPECT_EQ(build.binding.get<tgfx::Layer>(fixture.firstLayer), firstLayer);
+  EXPECT_FALSE(build.binding.isColorSourceShared(original, fixture.secondFill));
+  EXPECT_FALSE(build.binding.isResourceEndpoint(original, oldColor.get()));
+  EXPECT_TRUE(build.binding.isResourceEndpoint(original, secondColor.get()));
+  ASSERT_TRUE(build.binding.apply(original, "color", pagx::Color{1, 0, 0, 1}, 0.5f));
+  EXPECT_EQ(oldColor->color(), tgfx::Color::Black());
+  EXPECT_FLOAT_EQ(secondColor->color().red, 0.5f);
+
+  ASSERT_TRUE(pagx::LayerBuilder::RefreshLayerInPlace(fixture.firstLayer, &build.binding,
+                                                      fixture.document.get()));
+  auto refreshed = build.binding.get<tgfx::FillStyle>(fixture.firstFill);
+  ASSERT_NE(refreshed, nullptr);
+  auto refreshedColor = std::static_pointer_cast<tgfx::SolidColor>(refreshed->colorSource());
+  ASSERT_TRUE(build.binding.apply(replacement, "color", pagx::Color{1, 0, 0, 1}, 0.5f));
+  EXPECT_FLOAT_EQ(refreshedColor->color().red, 0.5f);
+  EXPECT_FLOAT_EQ(refreshedColor->color().blue, 0.5f);
+  fixture.secondLayer->contents.pop_back();
+  ASSERT_TRUE(pagx::LayerBuilder::RefreshLayerInPlace(fixture.secondLayer, &build.binding,
+                                                      fixture.document.get()));
+  EXPECT_FALSE(build.binding.contains(fixture.secondFill));
+  EXPECT_FALSE(build.binding.contains(original));
+  EXPECT_TRUE(build.binding.contains(replacement));
+  EXPECT_FALSE(build.binding.apply(original, "color", pagx::Color{0, 1, 0, 1}, 1));
+  build.binding.remove(fixture.firstFill);
+  EXPECT_FALSE(build.binding.contains(replacement));
+}
+
+/**
+ * Shared image patterns update independent painters and compare the underlying image rather than
+ * fresh PAGImage wrapper identities, retaining resources only while a painter still owns them.
+ */
+PAGX_TEST(PAGXRuntimeTest, SharedImagePatternFanoutAndReadback) {
+  auto fixture = MakeResourceFanoutFixture();
+  tgfx::Bitmap firstBitmap(1, 1, false, false);
+  tgfx::Bitmap secondBitmap(2, 2, false, false);
+  firstBitmap.clear();
+  secondBitmap.clear();
+  auto firstImage = tgfx::Image::MakeFrom(firstBitmap);
+  auto secondImage = tgfx::Image::MakeFrom(secondBitmap);
+  ASSERT_NE(firstImage, nullptr);
+  ASSERT_NE(secondImage, nullptr);
+  auto* image = fixture.document->makeNode<pagx::Image>();
+  image->runtimeImage = pagx::MakeFrom(firstImage);
+  auto* pattern = fixture.document->makeNode<pagx::ImagePattern>();
+  pattern->image = image;
+  fixture.firstFill->color = pattern;
+  fixture.secondFill->color = pattern;
+  fixture.document->applyLayout();
+  auto build = pagx::LayerBuilder::BuildForRuntime(fixture.document.get(), true);
+  auto firstFill = build.binding.get<tgfx::FillStyle>(fixture.firstFill);
+  auto secondFill = build.binding.get<tgfx::FillStyle>(fixture.secondFill);
+  ASSERT_NE(firstFill, nullptr);
+  ASSERT_NE(secondFill, nullptr);
+  auto firstPattern = std::static_pointer_cast<tgfx::ImagePattern>(firstFill->colorSource());
+  auto secondPattern = std::static_pointer_cast<tgfx::ImagePattern>(secondFill->colorSource());
+  ASSERT_NE(firstPattern, secondPattern);
+  pagx::KeyValue readback;
+  EXPECT_TRUE(build.binding.read(pattern, "image", &readback));
+  auto replacement = pagx::MakeFrom(secondImage);
+  ASSERT_TRUE(build.binding.apply(pattern, "image", replacement, 0.5f));
+  EXPECT_EQ(firstPattern->image(), secondImage);
+  EXPECT_EQ(secondPattern->image(), secondImage);
+  EXPECT_TRUE(build.binding.read(pattern, "image", &readback));
+  firstPattern->setImage(firstImage);
+  readback = 42.0f;
+  EXPECT_FALSE(build.binding.read(pattern, "image", &readback));
+  EXPECT_EQ(std::get<float>(readback), 42);
+  ASSERT_TRUE(build.binding.apply(pattern, "image", replacement, 1));
+  EXPECT_TRUE(build.binding.read(pattern, "image", &readback));
+  build.binding.remove(fixture.firstFill);
+  EXPECT_TRUE(build.binding.contains(pattern));
+  EXPECT_TRUE(build.binding.contains(image));
+  build.binding.remove(fixture.secondFill);
+  EXPECT_FALSE(build.binding.contains(pattern));
+  EXPECT_FALSE(build.binding.contains(image));
+  EXPECT_FALSE(build.binding.isImageShared(image, nullptr));
+}
+
+/**
+ * Session-local runtime builders leave authored text/font nodes unchanged, while ordinary runtime
+ * builds preserve the node-cache contract required by live scene refresh.
+ */
+PAGX_TEST(PAGXRuntimeTest, RuntimeExportBuildKeepsTextProductsLocal) {
+  auto document = pagx::PAGXDocument::Make(100, 100);
+  auto* font = document->makeNode<pagx::Font>();
+  font->unitsPerEm = 100;
+  auto* glyph = document->makeNode<pagx::Glyph>();
+  glyph->path = document->makeNode<pagx::PathData>();
+  *glyph->path = pagx::PathDataFromSVGString("M0 0 L20 0 L20 20 L0 20 Z");
+  glyph->advance = 20;
+  font->glyphs = {glyph};
+  auto* text = document->makeNode<pagx::Text>();
+  auto* run = document->makeNode<pagx::GlyphRun>();
+  run->font = font;
+  run->fontSize = 100;
+  run->glyphs = {1};
+  run->anchors = {{0, 0}};
+  text->glyphRuns = {run};
+  auto* layer = document->makeNode<pagx::Layer>();
+  layer->contents = {text};
+  document->layers = {layer};
+  auto* composition = document->makeNode<pagx::Composition>();
+  composition->layers = {layer};
+  document->applyLayout();
+  ASSERT_NE(text->glyphData(), nullptr);
+  ASSERT_EQ(text->glyphData()->textBlob, nullptr);
+  ASSERT_EQ(font->renderCache, nullptr);
+  size_t glyphCount = 0;
+  ASSERT_TRUE(pagx::LayerBuilder::GetLayoutGlyphCount(text, &glyphCount));
+  EXPECT_EQ(glyphCount, 1u);
+  auto topLevel = pagx::LayerBuilder::BuildForRuntime(document.get(), true);
+  auto subtree = pagx::LayerBuilder::BuildCompositionSubtree(composition, true);
+  auto secondText = subtree.binding.get<tgfx::Text>(text);
+  auto firstText = topLevel.binding.get<tgfx::Text>(text);
+  ASSERT_NE(firstText, nullptr);
+  ASSERT_NE(secondText, nullptr);
+  EXPECT_NE(firstText, secondText);
+  ASSERT_EQ(topLevel.layerMap.count(layer), 1u);
+  ASSERT_EQ(subtree.layerMap.count(layer), 1u);
+  EXPECT_EQ(topLevel.layerMap.find(layer)->second, topLevel.binding.get<tgfx::Layer>(layer));
+  EXPECT_EQ(subtree.layerMap.find(layer)->second, subtree.binding.get<tgfx::Layer>(layer));
+  EXPECT_NE(firstText->textBlob(), nullptr);
+  EXPECT_NE(secondText->textBlob(), nullptr);
+  ASSERT_EQ(topLevel.authorFonts.size(), 1u);
+  ASSERT_EQ(subtree.authorFonts.size(), 1u);
+  EXPECT_EQ(topLevel.authorFonts.begin()->second, font);
+  EXPECT_EQ(subtree.authorFonts.begin()->second, font);
+  ASSERT_EQ(topLevel.authorTypefaces.size(), 1u);
+  EXPECT_EQ(topLevel.authorFonts.begin()->first, topLevel.authorTypefaces[0].get());
+  EXPECT_EQ(text->glyphData()->textBlob, nullptr);
+  EXPECT_TRUE(text->glyphData()->anchors.empty());
+  EXPECT_EQ(font->renderCache, nullptr);
+  auto ordinary = pagx::LayerBuilder::BuildForRuntime(document.get());
+  ASSERT_NE(ordinary.root, nullptr);
+  EXPECT_NE(text->glyphData()->textBlob, nullptr);
+  EXPECT_NE(font->renderCache, nullptr);
+  EXPECT_TRUE(ordinary.authorFonts.empty());
+  EXPECT_TRUE(ordinary.authorTypefaces.empty());
+}
+
+template <typename T>
+static pagx::TypedChannel<T>* AddRuntimeChannel(pagx::PAGXDocument* document,
+                                                pagx::Animation* animation,
+                                                const std::string& target,
+                                                const std::string& channelName, const T& value) {
+  auto* object = document->makeNode<pagx::AnimationObject>();
+  object->target = target;
+  auto* channel = document->makeNode<pagx::TypedChannel<T>>();
+  channel->name = channelName;
+  channel->keyframes = {{0, value, pagx::KeyframeInterpolationType::Hold, {}, {}}};
+  object->channels = {channel};
+  animation->objects.push_back(object);
+  return channel;
+}
+
+/**
+ * Content clocks preserve offset and loop semantics at extreme signed values without producing
+ * unrepresentable periods or touching the output when a clock is invalid.
+ */
+PAGX_TEST(PAGXRuntimeTest, SharedContentClockSignedBoundaries) {
+  struct ClockCase {
+    int64_t elapsed;
+    int64_t offset;
+    pagx::LoopMode loop;
+    int64_t expected;
+  };
+  const ClockCase cases[] = {
+      {0, 5, pagx::LoopMode::Once, 0},
+      {12, 5, pagx::LoopMode::Once, 7},
+      {20, 5, pagx::LoopMode::Once, 10},
+      {0, -5, pagx::LoopMode::Once, 5},
+      {10, 0, pagx::LoopMode::Loop, 0},
+      {0, 5, pagx::LoopMode::Loop, 5},
+      {15, 0, pagx::LoopMode::PingPong, 5},
+      {20, 0, pagx::LoopMode::PingPong, 0},
+      {INT64_MAX, INT64_MIN, pagx::LoopMode::Once, 10},
+      {INT64_MIN, INT64_MAX, pagx::LoopMode::Once, 0},
+      {INT64_MAX, INT64_MAX - 5, pagx::LoopMode::Once, 5},
+      {INT64_MAX, INT64_MIN, pagx::LoopMode::Loop, 5},
+      {INT64_MAX, INT64_MIN, pagx::LoopMode::PingPong, 5},
+  };
+  for (const auto& clock : cases) {
+    int64_t content = -1;
+    ASSERT_TRUE(pagx::ResolveContentTime(clock.elapsed, clock.offset, 10, clock.loop, &content));
+    EXPECT_EQ(content, clock.expected);
+  }
+  int64_t unchanged = 42;
+  EXPECT_FALSE(pagx::ResolveContentTime(0, 0, 0, pagx::LoopMode::Once, &unchanged));
+  EXPECT_FALSE(pagx::ResolveContentTime(0, 0, INT64_MAX, pagx::LoopMode::PingPong, &unchanged));
+  EXPECT_EQ(unchanged, 42);
+  auto document = pagx::PAGXDocument::Make(100, 100);
+  auto* animation = document->makeNode<pagx::Animation>();
+  animation->duration = 60;
+  animation->frameRate = 60;
+  ASSERT_TRUE(pagx::AnimationDurationUs(animation, &unchanged));
+  EXPECT_EQ(unchanged, 1000000);
+  animation->frameRate = std::numeric_limits<float>::infinity();
+  EXPECT_FALSE(pagx::AnimationDurationUs(animation, &unchanged));
+  animation->frameRate = std::numeric_limits<float>::quiet_NaN();
+  EXPECT_FALSE(pagx::AnimationDurationUs(animation, &unchanged));
+  animation->frameRate = std::numeric_limits<float>::min();
+  EXPECT_FALSE(pagx::AnimationDurationUs(animation, &unchanged));
+  EXPECT_EQ(unchanged, 1000000);
+  ASSERT_TRUE(pagx::FramesToUsChecked(-60, 60, &unchanged));
+  EXPECT_EQ(unchanged, -1000000);
+  EXPECT_FALSE(pagx::FramesToUsChecked(INT64_MAX, 1, &unchanged));
+  EXPECT_FALSE(pagx::FramesToUsChecked(INT64_MIN, 1, &unchanged));
+  EXPECT_FALSE(pagx::FramesToUsChecked(0, std::numeric_limits<float>::quiet_NaN(), &unchanged));
+  EXPECT_FALSE(pagx::FramesToUsChecked(0, std::numeric_limits<float>::infinity(), &unchanged));
+  EXPECT_EQ(unchanged, -1000000);
+  animation->frameRate = 60;
+  animation->loop = static_cast<pagx::LoopMode>(255);
+  EXPECT_FALSE(pagx::AnimationDurationUs(animation, &unchanged));
+  EXPECT_FALSE(pagx::ResolveAnimationContentTime(animation, 0, 0, &unchanged));
+  EXPECT_EQ(unchanged, -1000000);
+}
+
+/**
+ * Both live playback and private binding evaluation use the same merged layer priority, content
+ * clock and writer payload conversion instead of maintaining an export-only animation evaluator.
+ */
+PAGX_TEST(PAGXRuntimeTest, PrivateAnimationEvaluationMatchesLivePlayback) {
+  auto fixture = MakeResourceFanoutFixture();
+  auto* solid = fixture.document->makeNode<pagx::SolidColor>("shared");
+  solid->color = {0, 0, 0, 1};
+  fixture.firstFill->color = solid;
+  fixture.secondFill->color = solid;
+  auto* animation = fixture.document->makeNode<pagx::Animation>("main");
+  animation->duration = 60;
+  animation->frameRate = 60;
+  animation->loop = pagx::LoopMode::Once;
+  fixture.document->animations = {animation};
+  animation->objects.push_back(nullptr);
+  AddRuntimeChannel(fixture.document.get(), animation, "first-layer", "x", 50.0f);
+  auto matrix = pagx::Matrix{};
+  matrix.tx = 20;
+  AddRuntimeChannel(fixture.document.get(), animation, "first-layer", "matrix", matrix);
+  AddRuntimeChannel(fixture.document.get(), animation, "first-layer", "blendMode",
+                    std::string("multiply"));
+  auto* color = AddRuntimeChannel(fixture.document.get(), animation, "shared", "color",
+                                  pagx::Color{0, 0, 0, 1});
+  color->keyframes = {{0, pagx::Color{0, 0, 0, 1}}, {60, pagx::Color{0, 1, 0, 1}}};
+  fixture.document->applyLayout();
+  auto privateBuild = pagx::LayerBuilder::BuildForRuntime(fixture.document.get(), true);
+  auto targets =
+      pagx::ResolveAnimationTargets(animation, &privateBuild.binding, fixture.document.get());
+  ASSERT_EQ(targets.size(), 2u);
+  ASSERT_EQ(targets[0].second.size(), 2u);
+  EXPECT_EQ(targets[0].second[0]->name, "matrix");
+  EXPECT_EQ(targets[0].second[1]->name, "blendMode");
+  ASSERT_TRUE(pagx::ApplyAnimationToBinding(animation, &privateBuild.binding,
+                                            fixture.document.get(), 500000, 0, 0.5f));
+  auto scene = pagx::PAGScene::Make(fixture.document);
+  ASSERT_NE(scene, nullptr);
+  auto liveAnimation = scene->getAnimation("main");
+  ASSERT_NE(liveAnimation, nullptr);
+  liveAnimation->setCurrentTime(500000);
+  liveAnimation->apply(0.5f);
+  auto* liveBinding = scene->mutableBinding();
+  ASSERT_NE(liveBinding, nullptr);
+  const pagx::Node* nodes[] = {fixture.firstLayer, solid};
+  for (const auto* node : nodes) {
+    const auto* channel = node == fixture.firstLayer ? "x" : "color";
+    pagx::KeyValue privateValue;
+    pagx::KeyValue liveValue;
+    ASSERT_TRUE(privateBuild.binding.read(node, channel, &privateValue));
+    ASSERT_TRUE(liveBinding->read(node, channel, &liveValue));
+    EXPECT_EQ(privateValue, liveValue);
+  }
+  auto privateLayer = privateBuild.binding.get<tgfx::Layer>(fixture.firstLayer);
+  EXPECT_FLOAT_EQ(privateLayer->matrix().getTranslateX(), 10);
+  EXPECT_EQ(privateLayer->blendMode(), tgfx::BlendMode::Multiply);
+  auto* invalid = AddRuntimeChannel(fixture.document.get(), animation, "first-layer", "alpha", 2);
+  EXPECT_FALSE(pagx::ApplyAnimationToBinding(animation, &privateBuild.binding,
+                                             fixture.document.get(), 500000, 0, 1));
+  invalid->name = "unknown-channel";
+  EXPECT_FALSE(pagx::ApplyAnimationToBinding(animation, &privateBuild.binding,
+                                             fixture.document.get(), 500000, 0, 1));
+  animation->objects.pop_back();
+  auto* runtimeEnum = AddRuntimeChannel(fixture.document.get(), animation, "first-layer",
+                                        "blendMode", static_cast<int>(pagx::BlendMode::Screen));
+  EXPECT_TRUE(pagx::ApplyAnimationToBinding(animation, &privateBuild.binding,
+                                            fixture.document.get(), 500000, 0, 1));
+  EXPECT_EQ(privateLayer->blendMode(), tgfx::BlendMode::Screen);
+  runtimeEnum->keyframes[0].value = INT32_MAX;
+  EXPECT_FALSE(pagx::ApplyAnimationToBinding(animation, &privateBuild.binding,
+                                             fixture.document.get(), 500000, 0, 1));
+  EXPECT_EQ(privateLayer->blendMode(), tgfx::BlendMode::Multiply);
+}
+
+/**
+ * ImageRef values resolve against the owning document, consume supplied runtime images and update
+ * all real pattern instances without writing decoded products back into template resources.
+ */
+PAGX_TEST(PAGXRuntimeTest, AnimationImageRefMaterializesRuntimePayload) {
+  auto fixture = MakeResourceFanoutFixture();
+  tgfx::Bitmap originalBitmap(1, 1, false, false);
+  tgfx::Bitmap replacementBitmap(2, 2, false, false);
+  originalBitmap.clear();
+  replacementBitmap.clear();
+  auto originalImage = tgfx::Image::MakeFrom(originalBitmap);
+  auto replacementImage = tgfx::Image::MakeFrom(replacementBitmap);
+  ASSERT_NE(originalImage, nullptr);
+  ASSERT_NE(replacementImage, nullptr);
+  auto* original = fixture.document->makeNode<pagx::Image>("original");
+  auto* replacement = fixture.document->makeNode<pagx::Image>("replacement");
+  original->runtimeImage = pagx::MakeFrom(originalImage);
+  replacement->runtimeImage = pagx::MakeFrom(replacementImage);
+  auto* pattern = fixture.document->makeNode<pagx::ImagePattern>("pattern");
+  pattern->image = original;
+  fixture.firstFill->color = pattern;
+  fixture.secondFill->color = pattern;
+  auto* animation = fixture.document->makeNode<pagx::Animation>();
+  animation->duration = 60;
+  animation->frameRate = 60;
+  auto* channel = AddRuntimeChannel(fixture.document.get(), animation, "pattern", "image",
+                                    pagx::ImageRef{"replacement"});
+  fixture.document->applyLayout();
+  auto build = pagx::LayerBuilder::BuildForRuntime(fixture.document.get(), true);
+  ASSERT_TRUE(
+      pagx::ApplyAnimationToBinding(animation, &build.binding, fixture.document.get(), 0, 0, 1));
+  for (const auto* fill : {fixture.firstFill, fixture.secondFill}) {
+    auto runtimeFill = build.binding.get<tgfx::FillStyle>(fill);
+    ASSERT_NE(runtimeFill, nullptr);
+    auto runtimePattern = std::static_pointer_cast<tgfx::ImagePattern>(runtimeFill->colorSource());
+    EXPECT_EQ(runtimePattern->image(), replacementImage);
+  }
+  channel->keyframes[0].value.id = "missing";
+  EXPECT_FALSE(
+      pagx::ApplyAnimationToBinding(animation, &build.binding, fixture.document.get(), 0, 0, 1));
+  channel->keyframes[0].value.id = "pattern";
+  EXPECT_FALSE(
+      pagx::ApplyAnimationToBinding(animation, &build.binding, fixture.document.get(), 0, 0, 1));
+  EXPECT_EQ(pattern->image, original);
+  EXPECT_EQ(pagx::LayerBuilder::GetTGFXImage(replacement->runtimeImage), replacementImage);
+  auto encoded =
+      tgfx::ImageCodec::Encode(tgfx::Pixmap(replacementBitmap), tgfx::EncodedFormat::PNG, 100);
+  ASSERT_NE(encoded, nullptr);
+  replacement->runtimeImage = nullptr;
+  replacement->data = pagx::Data::MakeWithCopy(encoded->data(), encoded->size());
+  channel->keyframes[0].value.id = "replacement";
+  ASSERT_TRUE(
+      pagx::ApplyAnimationToBinding(animation, &build.binding, fixture.document.get(), 0, 0, 1));
+  pagx::KeyValue readback;
+  ASSERT_TRUE(build.binding.read(pattern, "image", &readback));
+  EXPECT_EQ(pagx::LayerBuilder::GetTGFXImage(std::get<std::shared_ptr<pagx::PAGImage>>(readback))
+                ->width(),
+            2);
+  EXPECT_EQ(replacement->runtimeImage, nullptr);
+  replacement->data = nullptr;
+  replacement->filePath =
+      "data:image/png;base64," + pagx::Base64Encode(encoded->bytes(), encoded->size());
+  ASSERT_TRUE(
+      pagx::ApplyAnimationToBinding(animation, &build.binding, fixture.document.get(), 0, 0, 1));
+  ASSERT_TRUE(build.binding.read(pattern, "image", &readback));
+  EXPECT_EQ(pagx::LayerBuilder::GetTGFXImage(std::get<std::shared_ptr<pagx::PAGImage>>(readback))
+                ->width(),
+            2);
+  replacement->filePath = ProjectPath::Absolute("resources/apitest/imageReplacement.png");
+  EXPECT_TRUE(
+      pagx::ApplyAnimationToBinding(animation, &build.binding, fixture.document.get(), 0, 0, 1));
+  EXPECT_EQ(replacement->runtimeImage, nullptr);
+}
+
+/**
+ * Dynamic point targets reject overflowing indices, inconsistent verb arrays and incorrect value
+ * types before changing the actual runtime geometry.
+ */
+PAGX_TEST(PAGXRuntimeTest, RuntimePathPointWriterChecksPayloadAndStructure) {
+  auto document = pagx::PAGXDocument::Make(100, 100);
+  auto* layer = document->makeNode<pagx::Layer>();
+  auto* path = document->makeNode<pagx::Path>("path");
+  path->data = document->makeNode<pagx::PathData>();
+  *path->data = pagx::PathDataFromSVGString("M0 0 L20 20");
+  layer->contents = {path};
+  document->layers = {layer};
+  document->applyLayout();
+  auto build = pagx::LayerBuilder::BuildForRuntime(document.get(), true);
+  auto runtimePath = build.binding.get<tgfx::ShapePath>(path);
+  ASSERT_NE(runtimePath, nullptr);
+  EXPECT_TRUE(build.binding.hasWriter(path, "point1.x"));
+  EXPECT_FALSE(build.binding.hasWriter(path, "point2.x"));
+  EXPECT_FALSE(build.binding.hasWriter(path, "point184467440737095516160.x"));
+  auto before = runtimePath->path();
+  EXPECT_FALSE(build.binding.apply(path, "point1.x", 10, 1));
+  EXPECT_FALSE(build.binding.apply(path, "point1.x", std::numeric_limits<float>::infinity(), 1));
+  EXPECT_EQ(runtimePath->path(), before);
+  EXPECT_TRUE(build.binding.apply(path, "point1.x", 40.0f, 0.5f));
+  EXPECT_FLOAT_EQ(runtimePath->path().getBounds().right, 30);
+  path->data->_verbs.push_back(pagx::PathVerb::Cubic);
+  auto invalid = pagx::LayerBuilder::BuildForRuntime(document.get(), true);
+  EXPECT_FALSE(invalid.binding.hasWriter(path, "point1.x"));
+  EXPECT_FALSE(invalid.binding.apply(path, "point1.x", 40.0f, 1));
+}
+
+/**
+ * Invalid nested clocks are reported and never spawned with a fabricated zero evaluation offset.
+ * Valid negative offsets retain the same signed conversion used by the shared animation oracle.
+ */
+PAGX_TEST(PAGXRuntimeTest, NestedAnimationSpawnRejectsInvalidClock) {
+  auto document = pagx::PAGXDocument::Make(100, 100);
+  auto* animation = document->makeNode<pagx::Animation>("nested");
+  animation->duration = 60;
+  animation->frameRate = 60;
+  auto* slot = document->makeNode<pagx::Layer>();
+  auto driver = std::make_unique<pagx::AnimationTimeline>();
+  driver->animationId = "nested";
+  driver->evaluationOffset = INT64_MAX;
+  auto* authorDriver = driver.get();
+  slot->timelines.push_back(std::move(driver));
+  auto scene = pagx::PAGScene::Make(document);
+  ASSERT_NE(scene, nullptr);
+  auto composition = std::shared_ptr<pagx::PAGComposition>(
+      new pagx::PAGComposition(slot, tgfx::Layer::Make(), scene));
+  composition->document = document.get();
+  composition->spawnTimelines(scene);
+  EXPECT_TRUE(composition->timelines.empty());
+  ASSERT_FALSE(document->errors.empty());
+  EXPECT_NE(document->errors.back().find("Invalid animation clock or evaluation offset"),
+            std::string::npos);
+  authorDriver->evaluationOffset = -30;
+  composition->spawnTimelines(scene);
+  ASSERT_EQ(composition->timelines.size(), 1u);
+  auto runtime = std::static_pointer_cast<pagx::PAGAnimation>(composition->timelines[0]);
+  EXPECT_EQ(runtime->evaluationOffsetUs, -500000);
+  animation->frameRate = std::numeric_limits<float>::infinity();
+  composition->spawnTimelines(scene);
+  EXPECT_TRUE(composition->timelines.empty());
+}
+
+/**
+ * All actual layer copies are exposed in construction order while ordinary runtime lookup keeps
+ * its last-target identity and the historical first-copy layer map remains unchanged.
+ */
+PAGX_TEST(PAGXRuntimeTest, RuntimeBuildExportsActualLayerCopies) {
+  auto document = pagx::PAGXDocument::Make(100, 100);
+  auto* layer = document->makeNode<pagx::Layer>();
+  document->layers = {layer, layer};
+  auto* composition = document->makeNode<pagx::Composition>();
+  composition->layers = {layer, layer};
+  document->applyLayout();
+  auto top = pagx::LayerBuilder::BuildForRuntime(document.get(), true);
+  auto subtree = pagx::LayerBuilder::BuildCompositionSubtree(composition, true);
+  for (const auto* build : {&top, &subtree}) {
+    auto copies = build->layerCopies.find(layer);
+    ASSERT_NE(copies, build->layerCopies.end());
+    ASSERT_EQ(copies->second.size(), 2u);
+    EXPECT_NE(copies->second[0], copies->second[1]);
+    ASSERT_EQ(build->root->children().size(), 2u);
+    EXPECT_EQ(copies->second[0], build->root->children()[0]);
+    EXPECT_EQ(copies->second[1], build->root->children()[1]);
+    auto first = build->layerMap.find(layer);
+    ASSERT_NE(first, build->layerMap.end());
+    EXPECT_EQ(first->second, copies->second[0]);
+    EXPECT_EQ(build->binding.get<tgfx::Layer>(layer), copies->second[1]);
+  }
+}
+
+/**
+ * Glyph budgeting uses the real pre-layout run count once, never source UTF-8 byte length or both
+ * embedded and runtime runs, and does not create text/font render products while counting.
+ */
+PAGX_TEST(PAGXRuntimeTest, LayoutGlyphBudgetUsesActualRuns) {
+  auto document = pagx::PAGXDocument::Make(100, 100);
+  auto* text = document->makeNode<pagx::Text>();
+  text->text = "not a glyph count";
+  auto* font = document->makeNode<pagx::Font>();
+  auto* glyph = document->makeNode<pagx::Glyph>();
+  glyph->path = document->makeNode<pagx::PathData>();
+  *glyph->path = pagx::PathDataFromSVGString("M0 0 L20 20");
+  font->glyphs = {glyph};
+  auto* run = document->makeNode<pagx::GlyphRun>();
+  run->font = font;
+  run->glyphs = {1, 1, 1};
+  auto* invalidRun = document->makeNode<pagx::GlyphRun>();
+  invalidRun->glyphs = {1, 1};
+  text->glyphRuns = {run, invalidRun};
+  ASSERT_NE(text->glyphData(), nullptr);
+  size_t count = 0;
+  ASSERT_TRUE(pagx::LayerBuilder::GetLayoutGlyphCount(text, &count));
+  EXPECT_EQ(count, 3u);
+  pagx::TextLayoutGlyphRun layoutRun;
+  layoutRun.glyphs = {1, 1};
+  text->glyphData()->layoutRuns = {layoutRun};
+  ASSERT_TRUE(pagx::LayerBuilder::GetLayoutGlyphCount(text, &count));
+  EXPECT_EQ(count, 2u);
+  EXPECT_EQ(text->glyphData()->textBlob, nullptr);
+  EXPECT_EQ(font->renderCache, nullptr);
+  count = 42;
+  EXPECT_FALSE(pagx::LayerBuilder::GetLayoutGlyphCount(nullptr, &count));
+  EXPECT_EQ(count, 42u);
+}
+
+/**
+ * Prepared selector dependencies retain the authored selector identity instead of an incidental
+ * runtime pointer, including when the owning layer is rebuilt in place.
+ */
+PAGX_TEST(PAGXRuntimeTest, TextSelectorKeepsAuthoredSourceTag) {
+  auto document = pagx::PAGXDocument::Make(100, 100);
+  auto* layer = document->makeNode<pagx::Layer>();
+  auto* modifier = document->makeNode<pagx::TextModifier>();
+  auto* selector = document->makeNode<pagx::RangeSelector>();
+  modifier->selectors = {selector};
+  layer->contents = {modifier};
+  document->layers = {layer};
+  document->applyLayout();
+  auto build = pagx::LayerBuilder::BuildForRuntime(document.get(), true);
+  auto runtime = build.binding.get<tgfx::RangeSelector>(selector);
+  ASSERT_NE(runtime, nullptr);
+  EXPECT_EQ(runtime->sourceTag(), selector);
+  ASSERT_TRUE(pagx::LayerBuilder::RefreshLayerInPlace(layer, &build.binding, document.get()));
+  auto refreshed = build.binding.get<tgfx::RangeSelector>(selector);
+  ASSERT_NE(refreshed, nullptr);
+  EXPECT_NE(refreshed, runtime);
+  EXPECT_EQ(refreshed->sourceTag(), selector);
+}
+
+/**
+ * Changing a painter's source type rebuilds its accessor table, and a missing image removes its
+ * runtime target instead of retaining an unsafe solid-color writer or an invisible stale painter.
+ */
+PAGX_TEST(PAGXRuntimeTest, PainterRefreshRebuildsTypedAccessors) {
+  auto fixture = MakeResourceFanoutFixture();
+  auto* solid = fixture.document->makeNode<pagx::SolidColor>();
+  fixture.firstFill->color = solid;
+  fixture.secondFill->color = solid;
+  fixture.document->applyLayout();
+  auto build = pagx::LayerBuilder::BuildForRuntime(fixture.document.get());
+  auto* layerTarget = build.binding.getTarget(fixture.firstLayer);
+  ASSERT_TRUE(build.binding.hasWriter(fixture.firstFill, "color"));
+  auto* gradient = fixture.document->makeNode<pagx::LinearGradient>();
+  auto* start = fixture.document->makeNode<pagx::ColorStop>();
+  auto* end = fixture.document->makeNode<pagx::ColorStop>();
+  end->offset = 1;
+  gradient->colorStops = {start, end};
+  fixture.firstFill->color = gradient;
+  ASSERT_TRUE(pagx::LayerBuilder::RefreshLayerInPlace(fixture.firstLayer, &build.binding,
+                                                      fixture.document.get()));
+  EXPECT_EQ(build.binding.getTarget(fixture.firstLayer), layerTarget);
+  EXPECT_FALSE(build.binding.hasWriter(fixture.firstFill, "color"));
+  EXPECT_FALSE(build.binding.apply(fixture.firstFill, "color", pagx::Color{1, 0, 0, 1}, 1));
+  EXPECT_TRUE(build.binding.hasWriter(fixture.firstFill, "alpha"));
+  EXPECT_TRUE(build.binding.hasWriter(start, "color"));
+  auto* image = fixture.document->makeNode<pagx::Image>();
+  auto* pattern = fixture.document->makeNode<pagx::ImagePattern>();
+  pattern->image = image;
+  fixture.firstFill->color = pattern;
+  ASSERT_TRUE(pagx::LayerBuilder::RefreshLayerInPlace(fixture.firstLayer, &build.binding,
+                                                      fixture.document.get()));
+  EXPECT_EQ(build.binding.getTarget(fixture.firstLayer), layerTarget);
+  EXPECT_FALSE(build.binding.contains(fixture.firstFill));
+  EXPECT_FALSE(build.binding.contains(gradient));
+  EXPECT_FALSE(build.binding.contains(start));
+  EXPECT_FALSE(build.binding.contains(end));
+  EXPECT_TRUE(build.binding.contains(fixture.secondFill));
+  EXPECT_TRUE(build.binding.contains(solid));
+}
+
+PAGX_TEST(PAGXRuntimeTest, RuntimeColorsKeepConvertedSRGBValuesAndTags) {
+  const pagx::Color p3Red = {1, 0, 0, 1, pagx::ColorSpace::DisplayP3};
+  const pagx::Color p3Blue = {0, 0, 1, 1, pagx::ColorSpace::DisplayP3};
+  auto fixture = MakeResourceFanoutFixture();
+  auto* solid = fixture.document->makeNode<pagx::SolidColor>();
+  solid->color = p3Red;
+  fixture.firstFill->color = solid;
+  fixture.secondFill->color = solid;
+  fixture.document->applyLayout();
+  auto build = pagx::LayerBuilder::BuildForRuntime(fixture.document.get(), true);
+  auto first = std::static_pointer_cast<tgfx::SolidColor>(
+      build.binding.get<tgfx::FillStyle>(fixture.firstFill)->colorSource());
+  auto second = std::static_pointer_cast<tgfx::SolidColor>(
+      build.binding.get<tgfx::FillStyle>(fixture.secondFill)->colorSource());
+  auto converted = pagx::ToTGFX(p3Red);
+  EXPECT_EQ(first->color(), converted);
+  EXPECT_EQ(second->color(), converted);
+  EXPECT_EQ(first->colorSpace(), tgfx::VectorColorSpace::SRGB);
+  EXPECT_EQ(second->colorSpace(), tgfx::VectorColorSpace::SRGB);
+  pagx::KeyValue readback = {};
+  ASSERT_TRUE(build.binding.read(solid, "color", &readback));
+  EXPECT_EQ(std::get<pagx::Color>(readback).colorSpace, pagx::ColorSpace::SRGB);
+  ASSERT_TRUE(build.binding.apply(solid, "color", p3Blue, 1));
+  EXPECT_EQ(first->color(), pagx::ToTGFX(p3Blue));
+  EXPECT_EQ(second->color(), pagx::ToTGFX(p3Blue));
+  first->setColorSpace(tgfx::VectorColorSpace::DisplayP3);
+  ASSERT_TRUE(build.binding.apply(fixture.firstFill, "color", p3Red, 1));
+  EXPECT_EQ(first->color(), pagx::ToTGFX(p3Red));
+  EXPECT_EQ(first->colorSpace(), tgfx::VectorColorSpace::SRGB);
+  EXPECT_EQ(solid->color, p3Red);
+
+  auto gradientFixture = MakeResourceFanoutFixture();
+  auto* gradient = gradientFixture.document->makeNode<pagx::LinearGradient>();
+  auto* start = gradientFixture.document->makeNode<pagx::ColorStop>();
+  auto* end = gradientFixture.document->makeNode<pagx::ColorStop>();
+  start->color = p3Red;
+  end->color = {0, 0, 1, 1};
+  end->offset = 1;
+  gradient->colorStops = {start, end};
+  gradientFixture.firstFill->color = gradient;
+  gradientFixture.secondFill->color = gradient;
+  gradientFixture.document->applyLayout();
+  auto gradientBuild = pagx::LayerBuilder::BuildForRuntime(gradientFixture.document.get(), true);
+  auto firstGradient = std::static_pointer_cast<tgfx::Gradient>(
+      gradientBuild.binding.get<tgfx::FillStyle>(gradientFixture.firstFill)->colorSource());
+  auto secondGradient = std::static_pointer_cast<tgfx::Gradient>(
+      gradientBuild.binding.get<tgfx::FillStyle>(gradientFixture.secondFill)->colorSource());
+  for (const auto& runtime : {firstGradient, secondGradient}) {
+    EXPECT_EQ(runtime->colors()[0], pagx::ToTGFX(p3Red));
+    EXPECT_EQ(runtime->colors()[1], tgfx::Color::Blue());
+    ASSERT_EQ(runtime->colorSpaces().size(), 2u);
+    EXPECT_EQ(runtime->colorSpaces()[0], tgfx::VectorColorSpace::SRGB);
+    EXPECT_EQ(runtime->colorSpaces()[1], tgfx::VectorColorSpace::SRGB);
+  }
+  ASSERT_TRUE(gradientBuild.binding.apply(start, "color", p3Blue, 1));
+  ASSERT_TRUE(gradientBuild.binding.read(start, "color", &readback));
+  EXPECT_EQ(std::get<pagx::Color>(readback).colorSpace, pagx::ColorSpace::SRGB);
+  for (const auto& runtime : {firstGradient, secondGradient}) {
+    EXPECT_EQ(runtime->colors()[0], pagx::ToTGFX(p3Blue));
+    EXPECT_EQ(runtime->colorSpaces()[0], tgfx::VectorColorSpace::SRGB);
+  }
+  EXPECT_EQ(start->color, p3Red);
+}
+
+static std::shared_ptr<pagx::Data> MakeCachedResourcePNG(int width, int height) {
+  tgfx::Bitmap bitmap(width, height, false, false);
+  bitmap.clear();
+  auto encoded = bitmap.encode(tgfx::EncodedFormat::PNG, 100);
+  return encoded != nullptr ? pagx::Data::MakeWithCopy(encoded->bytes(), encoded->size()) : nullptr;
+}
+
+PAGX_TEST(PAGXRuntimeTest, SourceAllocationCommitKeepsLogicalQuotaAndReleasesStorage) {
+  pagx::AllocationLimits limits = {};
+  limits.maxGlyphs = 3;
+  limits.maxWorkingBytes = 16;
+  auto budget = std::make_shared<pagx::SourceAllocationBudget>(limits);
+  {
+    pagx::AllocationReservation glyphs(budget, pagx::AllocationKind::Glyphs);
+    ASSERT_TRUE(glyphs.resize(3));
+    ASSERT_TRUE(glyphs.resize(2));
+    glyphs.commit();
+    pagx::AllocationReservation storage(budget, pagx::AllocationKind::WorkingBytes);
+    ASSERT_TRUE(storage.resize(8));
+    storage.commit();
+  }
+  EXPECT_EQ(budget->remaining(pagx::AllocationKind::Glyphs), 1u);
+  EXPECT_EQ(budget->remaining(pagx::AllocationKind::WorkingBytes), 16u);
+  EXPECT_FALSE(budget->reserve(pagx::AllocationKind::Glyphs, 2));
+  EXPECT_TRUE(budget->failed());
+  size_t result = 42;
+  EXPECT_FALSE(pagx::CheckedAllocationSize(std::numeric_limits<size_t>::max(), 2, &result));
+  EXPECT_EQ(result, 42u);
+}
+
+PAGX_TEST(PAGXRuntimeTest, Base64AllocationIsCheckedBeforeExpansionAndRemainsCommitted) {
+  pagx::AllocationLimits limits = {};
+  limits.maxEncodedBytes = 1;
+  limits.maxOutputBytes = 4;
+  limits.maxWorkingBytes = 16;
+  auto budget = std::make_shared<pagx::SourceAllocationBudget>(limits);
+  {
+    pagx::ScopedAllocationBudget scope(budget);
+    auto decoded = pagx::Base64Decode("TQ==");
+    ASSERT_NE(decoded, nullptr);
+    EXPECT_EQ(decoded->size(), 1u);
+    EXPECT_EQ(budget->remaining(pagx::AllocationKind::EncodedBytes), 0u);
+    const uint8_t bytes[] = {'M'};
+    EXPECT_EQ(pagx::Base64Encode(bytes, 1), "TQ==");
+    EXPECT_EQ(budget->remaining(pagx::AllocationKind::OutputBytes), 0u);
+    decoded = nullptr;
+    EXPECT_EQ(budget->remaining(pagx::AllocationKind::WorkingBytes), 16u);
+    EXPECT_TRUE(pagx::Base64Encode(bytes, 1).empty());
+    EXPECT_TRUE(budget->failed());
+  }
+  auto prefix = pagx::DecodeBase64DataURIPrefix("data:application/octet-stream;base64,TWFu", 1);
+  ASSERT_NE(prefix, nullptr);
+  EXPECT_EQ(prefix->size(), 1u);
+  EXPECT_EQ(prefix->bytes()[0], 'M');
+}
+
+PAGX_TEST(PAGXRuntimeTest, ImageResourceCacheOwnsFiveStatesAndReusesPixelsAndURI) {
+  auto document = pagx::PAGXDocument::Make(20, 20);
+  auto* image = document->makeNode<pagx::Image>();
+  image->data = MakeCachedResourcePNG(2, 2);
+  ASSERT_NE(image->data, nullptr);
+  auto budget = std::make_shared<pagx::SourceAllocationBudget>();
+  auto cache = std::make_shared<pagx::ImageResourceCache>(budget);
+  pagx::ImageResourceLimits limits = {};
+  auto first = cache->resolve(image, pagx::ImageConsumer::ImagePattern, limits, nullptr);
+  ASSERT_EQ(first->state, pagx::ResourceState::Ready);
+  ASSERT_NE(first->decodedCodec, nullptr);
+  EXPECT_EQ(first->actualImage, first->decodedImage);
+  auto remaining = budget->remaining(pagx::AllocationKind::Pixels);
+  auto second = cache->resolve(image, pagx::ImageConsumer::ImagePattern, limits, nullptr);
+  EXPECT_EQ(second, first);
+  EXPECT_EQ(budget->remaining(pagx::AllocationKind::Pixels), remaining);
+  auto uri = cache->dataURI(first);
+  ASSERT_NE(uri, nullptr);
+  EXPECT_EQ(uri->find("data:image/png;base64,"), 0u);
+  auto outputRemaining = budget->remaining(pagx::AllocationKind::OutputBytes);
+  EXPECT_EQ(cache->dataURI(first), uri);
+  EXPECT_EQ(budget->remaining(pagx::AllocationKind::OutputBytes), outputRemaining);
+  image->data = MakeCachedResourcePNG(3, 2);
+  auto replacement = cache->resolve(image, pagx::ImageConsumer::ImagePattern, limits, nullptr);
+  ASSERT_EQ(replacement->state, pagx::ResourceState::Ready);
+  EXPECT_NE(replacement, first);
+  EXPECT_EQ(replacement->width, 3);
+  EXPECT_EQ(first->width, 2);
+  auto* missing = document->makeNode<pagx::Image>();
+  auto missingResult = cache->resolve(missing, pagx::ImageConsumer::BitmapGlyph, limits, nullptr);
+  EXPECT_EQ(missingResult->state, pagx::ResourceState::Missing);
+  EXPECT_EQ(cache->resolve(missing, pagx::ImageConsumer::BitmapGlyph, limits, nullptr),
+            missingResult);
+  auto* invalid = document->makeNode<pagx::Image>();
+  invalid->data = pagx::Data::MakeWithCopy("bad", 3);
+  auto invalidResult = cache->resolve(invalid, pagx::ImageConsumer::BitmapGlyph, limits, nullptr);
+  EXPECT_EQ(invalidResult->state, pagx::ResourceState::Invalid);
+  EXPECT_EQ(cache->resolve(invalid, pagx::ImageConsumer::BitmapGlyph, limits, nullptr),
+            invalidResult);
+  EXPECT_EQ(cache->resolve(nullptr, pagx::ImageConsumer::BitmapGlyph, limits, nullptr)->state,
+            pagx::ResourceState::ValidEmpty);
+  image->runtimeImage = pagx::MakeFrom(first->actualImage);
+  EXPECT_EQ(cache->resolve(image, pagx::ImageConsumer::ImagePattern, limits, nullptr)->state,
+            pagx::ResourceState::Failed);
+  EXPECT_EQ(cache->resolve(image, pagx::ImageConsumer::BitmapGlyph, limits, nullptr)->state,
+            pagx::ResourceState::Ready);
+}
+
+PAGX_TEST(PAGXRuntimeTest, SourceGlyphBudgetRejectsBeforeOwnedBlobOrLayoutAllocation) {
+  auto document = pagx::PAGXDocument::Make(20, 20);
+  auto* font = document->makeNode<pagx::Font>();
+  auto* glyph = document->makeNode<pagx::Glyph>();
+  glyph->advance = 10;
+  font->glyphs = {glyph};
+  auto* text = document->makeNode<pagx::Text>();
+  auto* run = document->makeNode<pagx::GlyphRun>();
+  run->font = font;
+  run->glyphs = {1, 1};
+  text->glyphRuns = {run};
+  pagx::AllocationLimits limits = {};
+  limits.maxGlyphs = 1;
+  auto budget = std::make_shared<pagx::SourceAllocationBudget>(limits);
+  {
+    pagx::ScopedAllocationBudget scope(budget);
+    pagx::GlyphRunRenderer::TypefaceCache fonts = {};
+    auto result = pagx::GlyphRunRenderer::BuildTextBlob(text, tgfx::Matrix::I(), &fonts);
+    EXPECT_EQ(result.status, pagx::TextLayoutStatus::Failed);
+    EXPECT_EQ(result.textBlob, nullptr);
+    EXPECT_TRUE(fonts.empty());
+    EXPECT_TRUE(budget->failed());
+  }
+  auto layoutBudget = std::make_shared<pagx::SourceAllocationBudget>(limits);
+  pagx::ScopedAllocationBudget scope(layoutBudget);
+  document->fontConfig().registerFont(GetFallbackFontPaths().front(), 0, "BudgetFont", "Regular");
+  pagx::LayoutContext context(&document->fontConfig());
+  pagx::TextGlyphParams params = {};
+  params.text = "AB";
+  params.fontFamily = "BudgetFont";
+  auto result = pagx::TextLayout::Layout({{text, params}}, {}, &context, false);
+  EXPECT_EQ(result.status, pagx::TextLayoutStatus::Failed);
+  EXPECT_TRUE(result.extractLayoutRuns(text).empty());
+  EXPECT_TRUE(layoutBudget->failed());
+}
+
+PAGX_TEST(PAGXRuntimeTest, EffectSourcesRetainEveryActualNoiseCopyAndOmitMissingModes) {
+  auto fixture = MakeResourceFanoutFixture();
+  std::vector<pagx::NoiseStyle*> styles = {};
+  std::vector<pagx::NoiseFilter*> filters = {};
+  const pagx::NoiseMode modes[] = {pagx::NoiseMode::Mono, pagx::NoiseMode::Duo,
+                                   pagx::NoiseMode::Multi};
+  const pagx::RuntimeNoiseKind kinds[] = {pagx::RuntimeNoiseKind::Mono, pagx::RuntimeNoiseKind::Duo,
+                                          pagx::RuntimeNoiseKind::Multi};
+  for (size_t index = 0; index < 3; ++index) {
+    auto* style = fixture.document->makeNode<pagx::NoiseStyle>();
+    auto* filter = fixture.document->makeNode<pagx::NoiseFilter>();
+    style->mode = modes[index];
+    filter->mode = modes[index];
+    style->size = 2;
+    filter->size = 2;
+    styles.push_back(style);
+    filters.push_back(filter);
+  }
+  auto* omittedStyle = fixture.document->makeNode<pagx::NoiseStyle>();
+  auto* omittedFilter = fixture.document->makeNode<pagx::NoiseFilter>();
+  omittedStyle->size = 0;
+  omittedFilter->size = 0;
+  for (auto* layer : {fixture.firstLayer, fixture.secondLayer}) {
+    layer->styles = {styles[0], omittedStyle, styles[1], styles[2]};
+    layer->filters = {filters[0], omittedFilter, filters[1], filters[2]};
+  }
+  fixture.document->applyLayout();
+  auto result = pagx::LayerBuilder::BuildForRuntime(fixture.document.get(), true);
+  ASSERT_EQ(result.effectSources.size(), 12u);
+  ASSERT_EQ(result.noiseKinds.size(), 12u);
+  for (auto* layer : {fixture.firstLayer, fixture.secondLayer}) {
+    auto runtime = result.binding.get<tgfx::Layer>(layer);
+    ASSERT_NE(runtime, nullptr);
+    ASSERT_EQ(runtime->layerStyles().size(), 3u);
+    ASSERT_EQ(runtime->filters().size(), 3u);
+    for (size_t index = 0; index < 3; ++index) {
+      EXPECT_EQ(result.effectSources.at(runtime->layerStyles()[index].get()), styles[index]);
+      EXPECT_EQ(result.effectSources.at(runtime->filters()[index].get()), filters[index]);
+      EXPECT_EQ(result.noiseKinds.at(runtime->layerStyles()[index].get()), kinds[index]);
+      EXPECT_EQ(result.noiseKinds.at(runtime->filters()[index].get()), kinds[index]);
+    }
+  }
+  for (auto* style : styles) {
+    style->mode = pagx::NoiseMode::Multi;
+  }
+  for (auto* filter : filters) {
+    filter->mode = pagx::NoiseMode::Mono;
+  }
+  auto first = result.binding.get<tgfx::Layer>(fixture.firstLayer);
+  EXPECT_EQ(result.noiseKinds.at(first->layerStyles()[0].get()), pagx::RuntimeNoiseKind::Mono);
+  EXPECT_EQ(result.noiseKinds.at(first->filters()[2].get()), pagx::RuntimeNoiseKind::Multi);
+}
+
+PAGX_TEST(PAGXRuntimeTest, ReachableInputIgnoresUnmountedExternalDefinitionsAndDetachedMasks) {
+  auto document = pagx::PAGXDocument::Make(20, 20);
+  auto unused = pagx::PAGXDocument::Make(20, 20);
+  unused->errors.push_back("unused error");
+  auto* definition = document->makeNode<pagx::Layer>();
+  definition->externalDoc = unused;
+  definition->compositionFilePath = "unused.pagx";
+  auto* layer = document->makeNode<pagx::Layer>();
+  auto* detached = document->makeNode<pagx::Layer>();
+  auto* bad = document->makeNode<pagx::Path>();
+  bad->data = document->makeNode<pagx::PathData>();
+  bad->data->moveTo(std::numeric_limits<float>::infinity(), 0);
+  detached->contents = {bad};
+  layer->mask = detached;
+  document->layers = {layer};
+  pagx::SVGExportOptions options = {};
+  options.exportAnimation = false;
+  auto budget = std::make_shared<pagx::SVGExportBudget>(options.budget);
+  EXPECT_TRUE(pagx::ValidateReachableInput(document.get(), options, budget));
+  EXPECT_FALSE(budget->failed());
+  layer->children = {definition};
+  auto mounted = std::make_shared<pagx::SVGExportBudget>(options.budget);
+  EXPECT_FALSE(pagx::ValidateReachableInput(document.get(), options, mounted));
+  EXPECT_TRUE(mounted->failed());
+}
+
+PAGX_TEST(PAGXRuntimeTest, ReachableInputIndexesMountedExternalContextAndRejectsAncestorCycle) {
+  auto document = pagx::PAGXDocument::Make(20, 20);
+  auto external = pagx::PAGXDocument::Make(20, 20);
+  auto* content = external->makeNode<pagx::Layer>();
+  external->layers = {content};
+  auto* wrapper = document->makeNode<pagx::Composition>();
+  wrapper->width = 20;
+  wrapper->height = 20;
+  wrapper->layers = external->layers;
+  auto* slot = document->makeNode<pagx::Layer>();
+  slot->composition = wrapper;
+  slot->externalDoc = external;
+  document->layers = {slot};
+  pagx::SVGExportOptions options = {};
+  options.exportAnimation = false;
+  auto budget = std::make_shared<pagx::SVGExportBudget>(options.budget);
+  EXPECT_TRUE(pagx::ValidateReachableInput(document.get(), options, budget));
+  content->children = {content};
+  auto cycle = std::make_shared<pagx::SVGExportBudget>(options.budget);
+  EXPECT_FALSE(pagx::ValidateReachableInput(document.get(), options, cycle));
+  EXPECT_TRUE(cycle->failed());
+}
+
+PAGX_TEST(PAGXRuntimeTest, ReachableImageEventsUseSelectedScopesAndActualContentTicks) {
+  struct ClockCase {
+    bool slot;
+    bool playing;
+    pagx::Frame offset;
+    pagx::LoopMode loop;
+    const char* first;
+    const char* last;
+    bool success;
+  };
+  const ClockCase cases[] = {
+      {false, false, -2, pagx::LoopMode::Loop, "first", "missing", true},
+      {false, false, -2, pagx::LoopMode::Once, "first", "missing", false},
+      {true, false, 0, pagx::LoopMode::Once, "first", "missing", true},
+      {true, true, -1, pagx::LoopMode::Once, "missing", "last", true},
+      {true, true, -2, pagx::LoopMode::Once, "first", "missing", false},
+      {true, true, 0, pagx::LoopMode::Loop, "first", "missing", true},
+      {true, true, 0, pagx::LoopMode::PingPong, "first", "missing", false},
+  };
+  for (const auto& item : cases) {
+    auto document = pagx::PAGXDocument::Make(20, 20);
+    auto* first = document->makeNode<pagx::Image>("first");
+    auto* last = document->makeNode<pagx::Image>("last");
+    first->data = MakeCachedResourcePNG(1, 1);
+    last->data = MakeCachedResourcePNG(2, 1);
+    auto* pattern = document->makeNode<pagx::ImagePattern>("pattern");
+    pattern->image = first;
+    auto* fill = document->makeNode<pagx::Fill>();
+    fill->color = pattern;
+    auto* content = document->makeNode<pagx::Layer>();
+    content->contents = {fill};
+    auto* animation = document->makeNode<pagx::Animation>("main");
+    animation->duration = 2;
+    animation->frameRate = 1;
+    animation->loop = item.loop;
+    auto* channel = AddRuntimeChannel(document.get(), animation, "pattern", "image",
+                                      pagx::ImageRef{item.first});
+    channel->keyframes.push_back({1, {"last"}, pagx::KeyframeInterpolationType::Hold, {}, {}});
+    channel->keyframes.push_back({2, {item.last}, pagx::KeyframeInterpolationType::Hold, {}, {}});
+    auto timeline = std::make_unique<pagx::AnimationTimeline>();
+    timeline->animationId = "main";
+    timeline->playing = item.playing;
+    timeline->evaluationOffset = item.offset;
+    if (item.slot) {
+      auto* composition = document->makeNode<pagx::Composition>();
+      composition->layers = {content};
+      composition->animations = {animation};
+      auto* slot = document->makeNode<pagx::Layer>();
+      slot->composition = composition;
+      slot->timelines.push_back(std::move(timeline));
+      document->layers = {slot};
+    } else {
+      content->timelines.push_back(std::move(timeline));
+      document->animations = {animation};
+      document->layers = {content};
+    }
+    pagx::SVGExportOptions options = {};
+    auto budget = std::make_shared<pagx::SVGExportBudget>(options.budget);
+    auto resources = std::make_shared<pagx::ImageResourceCache>(
+        std::make_shared<pagx::SourceAllocationBudget>());
+    pagx::ScopedImageResourceCache resourceScope(resources, nullptr, document.get());
+    EXPECT_EQ(pagx::ValidateReachableInput(document.get(), options, budget), item.success);
+  }
+  auto document = pagx::PAGXDocument::Make(20, 20);
+  auto* layer = document->makeNode<pagx::Layer>();
+  document->layers = {layer};
+  auto* unused = document->makeNode<pagx::ImagePattern>("unmounted");
+  unused->image = document->makeNode<pagx::Image>();
+  auto* animation = document->makeNode<pagx::Animation>();
+  animation->duration = 2;
+  animation->frameRate = 1;
+  AddRuntimeChannel(document.get(), animation, "unmounted", "image", pagx::ImageRef{"missing"});
+  document->animations = {animation};
+  pagx::SVGExportOptions options = {};
+  auto budget = std::make_shared<pagx::SVGExportBudget>(options.budget);
+  EXPECT_TRUE(pagx::ValidateReachableInput(document.get(), options, budget));
+}
+
+PAGX_TEST(PAGXRuntimeTest, GlyphAttributeCopyIsRejectedBeforeStringAllocation) {
+  auto document = pagx::PAGXDocument::Make(20, 20);
+  auto* text = document->makeNode<pagx::Text>();
+  text->text = "AB";
+  pagx::AllocationLimits limits = {};
+  limits.maxGlyphs = 1;
+  auto budget = std::make_shared<pagx::SourceAllocationBudget>(limits);
+  pagx::ScopedAllocationBudget scope(budget);
+  auto params = pagx::MakeGlyphParams(text);
+  EXPECT_FALSE(params.valid);
+  EXPECT_TRUE(params.text.empty());
+  EXPECT_EQ(params.storage, nullptr);
+  EXPECT_TRUE(budget->failed());
+  EXPECT_EQ(text->text, "AB");
+}
+
+struct RuntimeTextFixture {
+  std::shared_ptr<pagx::PAGXDocument> document = nullptr;
+  pagx::Layer* layer = nullptr;
+  pagx::TextBox* box = nullptr;
+  std::vector<pagx::Text*> texts = {};
+  std::vector<pagx::Fill*> fills = {};
+};
+
+static RuntimeTextFixture MakeRuntimeTextFixture(bool boxed, bool empty) {
+  RuntimeTextFixture fixture = {};
+  fixture.document = pagx::PAGXDocument::Make(240, 100);
+  fixture.document->fontConfig().registerFont(GetFallbackFontPaths().front(), 0, "RuntimeTextFont",
+                                              "Regular");
+  fixture.layer = fixture.document->makeNode<pagx::Layer>();
+  std::vector<pagx::Element*> elements = {};
+  for (size_t index = 0; index < 3; ++index) {
+    auto* text = fixture.document->makeNode<pagx::Text>();
+    text->fontFamily = "RuntimeTextFont";
+    text->fontStyle = "Regular";
+    text->fontSize = 20;
+    text->position = {8, 16};
+    text->text = empty ? "" : "Text";
+    auto* fill = fixture.document->makeNode<pagx::Fill>();
+    auto* color = fixture.document->makeNode<pagx::SolidColor>();
+    color->color = {1, 0, 0, 1};
+    fill->color = color;
+    fixture.texts.push_back(text);
+    fixture.fills.push_back(fill);
+    elements.push_back(text);
+    elements.push_back(fill);
+  }
+  if (boxed) {
+    fixture.box = fixture.document->makeNode<pagx::TextBox>();
+    fixture.box->width = 240;
+    fixture.box->height = 100;
+    fixture.box->elements = std::move(elements);
+    fixture.layer->contents = {fixture.box};
+  } else {
+    fixture.layer->contents = std::move(elements);
+  }
+  fixture.document->layers = {fixture.layer};
+  fixture.document->applyLayout();
+  return fixture;
+}
+
+static std::vector<std::shared_ptr<tgfx::VectorElement>> RuntimeTextContents(
+    const RuntimeTextFixture& fixture, const pagx::LayerBuildResult& build) {
+  if (fixture.box != nullptr) {
+    auto box = build.binding.get<tgfx::VectorGroup>(fixture.box);
+    return box != nullptr ? box->elements() : std::vector<std::shared_ptr<tgfx::VectorElement>>{};
+  }
+  auto layer = build.binding.get<tgfx::VectorLayer>(fixture.layer);
+  return layer != nullptr ? layer->contents() : std::vector<std::shared_ptr<tgfx::VectorElement>>{};
+}
+
+PAGX_TEST(PAGXRuntimeTest, RepeatedLayerTextTargetsDropOnlyStaleHolderEntries) {
+  for (bool boxed : {false, true}) {
+    for (bool empty : {false, true}) {
+      auto fixture = MakeRuntimeTextFixture(boxed, empty);
+      fixture.document->layers = {fixture.layer, fixture.layer};
+      fixture.document->applyLayout();
+      auto build = pagx::LayerBuilder::BuildForRuntime(fixture.document.get(), true);
+      ASSERT_TRUE(build.textFailures.empty());
+      ASSERT_EQ(build.root->children().size(), 2u);
+      std::vector<std::shared_ptr<pagx::TextHolder>> holders = {};
+      build.binding.collectTextHolders(holders);
+      ASSERT_EQ(holders.size(), boxed ? 1u : 3u);
+      std::shared_ptr<tgfx::Text> firstCopy = nullptr;
+      if (!empty) {
+        auto firstLayer = std::static_pointer_cast<tgfx::VectorLayer>(build.root->children()[0]);
+        ASSERT_FALSE(firstLayer->contents().empty());
+        if (boxed) {
+          auto group = std::static_pointer_cast<tgfx::VectorGroup>(firstLayer->contents()[0]);
+          ASSERT_FALSE(group->elements().empty());
+          firstCopy = std::static_pointer_cast<tgfx::Text>(group->elements()[0]);
+        } else {
+          firstCopy = std::static_pointer_cast<tgfx::Text>(firstLayer->contents()[0]);
+        }
+        EXPECT_NE(firstCopy, build.binding.get<tgfx::Text>(fixture.texts[0]));
+      }
+      ASSERT_TRUE(build.binding.apply(fixture.texts[0], "text", std::string("Changed"), 1));
+      for (const auto& holder : holders) {
+        ASSERT_TRUE(holder->flush(&fixture.document->fontConfig()));
+      }
+      auto lastCopy = build.binding.get<tgfx::Text>(fixture.texts[0]);
+      ASSERT_NE(lastCopy, nullptr);
+      ASSERT_NE(lastCopy->textBlob(), nullptr);
+      size_t glyphCount = 0;
+      for (const auto& run : *lastCopy->textBlob()) {
+        glyphCount += run.glyphCount;
+      }
+      EXPECT_EQ(glyphCount, 7u);
+      if (firstCopy != nullptr) {
+        glyphCount = 0;
+        for (const auto& run : *firstCopy->textBlob()) {
+          glyphCount += run.glyphCount;
+        }
+        EXPECT_EQ(glyphCount, 4u);
+      }
+      std::vector<pagx::RuntimeResourceEndpoint> endpoints = {};
+      build.binding.collectResourceEndpoints(endpoints);
+      ASSERT_FALSE(endpoints.empty());
+      auto fill = build.binding.get<tgfx::FillStyle>(fixture.fills[0]);
+      ASSERT_NE(fill, nullptr);
+      auto replacement = std::make_unique<pagx::RuntimeTarget>();
+      replacement->setObject(fill);
+      ASSERT_NE(build.binding.setTarget(fixture.fills[0], std::move(replacement)), nullptr);
+      for (const auto& endpoint : endpoints) {
+        EXPECT_TRUE(
+            build.binding.isResourceEndpoint(endpoint.node, endpoint.identity, endpoint.index));
+      }
+      std::vector<pagx::RuntimeResourceEndpoint> surviving = {};
+      build.binding.collectResourceEndpoints(surviving);
+      EXPECT_EQ(surviving.size(), endpoints.size());
+      build.binding.remove(fixture.texts[0]);
+      holders.clear();
+      build.binding.collectTextHolders(holders);
+      ASSERT_EQ(holders.size(), boxed ? 1u : 2u);
+      for (const auto& holder : holders) {
+        EXPECT_TRUE(holder->flush(&fixture.document->fontConfig()));
+      }
+    }
+  }
+}
+
+PAGX_TEST(PAGXRuntimeTest, InitiallyEmptyTextsKeepPositionAndSourceOrder) {
+  for (bool boxed : {false, true}) {
+    auto fixture = MakeRuntimeTextFixture(boxed, true);
+    auto build = pagx::LayerBuilder::BuildForRuntime(fixture.document.get(), true);
+    ASSERT_TRUE(build.textFailures.empty());
+    auto* first = fixture.texts[0];
+    auto* target = build.binding.getTarget(first);
+    ASSERT_NE(target, nullptr);
+    ASSERT_EQ(target->rawObject(), nullptr);
+    pagx::KeyValue readback = {};
+    ASSERT_TRUE(build.binding.read(first, "x", &readback));
+    EXPECT_FLOAT_EQ(std::get<float>(readback), first->renderPosition().x);
+    ASSERT_TRUE(build.binding.apply(first, "x", 80.0f, 1));
+    ASSERT_TRUE(build.binding.apply(first, "y", 60.0f, 1));
+    ASSERT_TRUE(build.binding.apply(fixture.texts[2], "text", std::string("C"), 1));
+    ASSERT_TRUE(build.binding.apply(fixture.texts[1], "text", std::string("B"), 1));
+    std::vector<std::shared_ptr<pagx::TextHolder>> holders = {};
+    build.binding.collectTextHolders(holders);
+    ASSERT_EQ(holders.size(), boxed ? 1u : 3u);
+    for (const auto& holder : holders) {
+      ASSERT_TRUE(holder->flush(&fixture.document->fontConfig()));
+    }
+    ASSERT_EQ(build.binding.get<tgfx::Text>(first), nullptr);
+    ASSERT_TRUE(build.binding.apply(first, "text", std::string("A"), 1));
+    ASSERT_TRUE(build.binding.apply(first, "x", 120.0f, 0.5f));
+    ASSERT_TRUE(build.binding.apply(first, "y", 100.0f, 0.5f));
+    ASSERT_TRUE(build.binding.read(first, "x", &readback));
+    EXPECT_FLOAT_EQ(std::get<float>(readback), 100);
+    for (const auto& holder : holders) {
+      ASSERT_TRUE(holder->flush(&fixture.document->fontConfig()));
+    }
+    auto firstText = build.binding.get<tgfx::Text>(first);
+    ASSERT_NE(firstText, nullptr);
+    EXPECT_EQ(build.binding.getTarget(first), target);
+    EXPECT_EQ(firstText->position(), (tgfx::Point{100, 80}));
+    auto contents = RuntimeTextContents(fixture, build);
+    ASSERT_EQ(contents.size(), 6u);
+    for (size_t index = 0; index < fixture.texts.size(); ++index) {
+      EXPECT_EQ(contents[index * 2]->sourceTag(), fixture.texts[index]);
+      EXPECT_EQ(contents[index * 2 + 1]->sourceTag(), fixture.fills[index]);
+      ASSERT_TRUE(build.binding.apply(fixture.texts[index], "text", std::string(""), 1));
+    }
+    for (const auto& holder : holders) {
+      ASSERT_TRUE(holder->flush(&fixture.document->fontConfig()));
+      EXPECT_EQ(holder->status(), pagx::TextLayoutStatus::ValidEmpty);
+    }
+    for (const auto* text : fixture.texts) {
+      EXPECT_EQ(build.binding.get<tgfx::Text>(text)->textBlob(), nullptr);
+      EXPECT_TRUE(text->text.empty());
+      EXPECT_EQ(text->position, (pagx::Point{8, 16}));
+    }
+    ASSERT_TRUE(build.binding.apply(first, "text", std::string("Restored"), 1));
+    for (const auto& holder : holders) {
+      ASSERT_TRUE(holder->flush(&fixture.document->fontConfig()));
+    }
+    EXPECT_EQ(build.binding.get<tgfx::Text>(first), firstText);
+    EXPECT_EQ(firstText->position(), (tgfx::Point{100, 80}));
+    EXPECT_NE(firstText->textBlob(), nullptr);
+    EXPECT_EQ(RuntimeTextContents(fixture, build), contents);
+    EXPECT_FALSE(build.binding.apply(first, "x", std::string("bad"), 1));
+    EXPECT_FALSE(build.binding.apply(first, "fontSize", std::numeric_limits<float>::infinity(), 1));
+  }
+}
+
+PAGX_TEST(PAGXRuntimeTest, RefreshRemovesEmptyTextTargetsAndRebuildsInsertionOrder) {
+  for (bool boxed : {false, true}) {
+    auto fixture = MakeRuntimeTextFixture(boxed, true);
+    auto build = pagx::LayerBuilder::BuildForRuntime(fixture.document.get(), true);
+    std::vector<std::shared_ptr<pagx::TextHolder>> oldHolders = {};
+    build.binding.collectTextHolders(oldHolders);
+    auto* removed = fixture.texts[0];
+    auto* elements = fixture.box != nullptr ? &fixture.box->elements : &fixture.layer->contents;
+    *elements = {fixture.texts[1], fixture.fills[1], fixture.texts[2], fixture.fills[2]};
+    fixture.document->applyLayout();
+    ASSERT_TRUE(pagx::LayerBuilder::RefreshLayerInPlace(fixture.layer, &build.binding,
+                                                        fixture.document.get()));
+    EXPECT_FALSE(build.binding.contains(removed));
+    EXPECT_FALSE(build.binding.apply(removed, "text", std::string("Removed"), 1));
+    for (const auto& holder : oldHolders) {
+      EXPECT_TRUE(holder->flush(&fixture.document->fontConfig()));
+    }
+    ASSERT_TRUE(build.binding.apply(fixture.texts[2], "text", std::string("C"), 1));
+    ASSERT_TRUE(build.binding.apply(fixture.texts[1], "text", std::string("B"), 1));
+    std::vector<std::shared_ptr<pagx::TextHolder>> holders = {};
+    build.binding.collectTextHolders(holders);
+    ASSERT_EQ(holders.size(), boxed ? 1u : 2u);
+    for (const auto& holder : holders) {
+      ASSERT_TRUE(holder->flush(&fixture.document->fontConfig()));
+    }
+    auto contents = RuntimeTextContents(fixture, build);
+    ASSERT_EQ(contents.size(), 4u);
+    EXPECT_EQ(contents[0]->sourceTag(), fixture.texts[1]);
+    EXPECT_EQ(contents[1]->sourceTag(), fixture.fills[1]);
+    EXPECT_EQ(contents[2]->sourceTag(), fixture.texts[2]);
+    EXPECT_EQ(contents[3]->sourceTag(), fixture.fills[2]);
+    build.binding.remove(fixture.layer);
+    EXPECT_FALSE(build.binding.contains(fixture.texts[1]));
+    EXPECT_FALSE(build.binding.contains(fixture.texts[2]));
+  }
+}
+
+PAGX_TEST(PAGXRuntimeTest, TextHolderFailureIsAtomicPersistentAndRecoverable) {
+  auto fixture = MakeRuntimeTextFixture(true, false);
+  auto scene = pagx::PAGScene::Make(fixture.document);
+  ASSERT_NE(scene, nullptr);
+  auto* binding = scene->mutableBinding();
+  ASSERT_NE(binding, nullptr);
+  std::vector<std::shared_ptr<pagx::TextHolder>> holders = {};
+  binding->collectTextHolders(holders);
+  ASSERT_EQ(holders.size(), 1u);
+  auto holder = holders[0];
+  std::vector<std::shared_ptr<tgfx::Text>> texts = {};
+  for (const auto* node : fixture.texts) {
+    auto text = binding->get<tgfx::Text>(node);
+    ASSERT_NE(text, nullptr);
+    ASSERT_NE(text->textBlob(), nullptr);
+    texts.push_back(text);
+  }
+  ASSERT_TRUE(binding->apply(fixture.texts[0], "x", 55.0f, 1));
+  ASSERT_TRUE(binding->apply(fixture.texts[0], "y", 65.0f, 1));
+  ASSERT_TRUE(binding->apply(fixture.texts[0], "fontSize", 24.0f, 1));
+  auto savedInverse = holder->entries.back().inverseMatrix;
+  holder->entries.back().inverseMatrix.setScaleX(std::numeric_limits<float>::infinity());
+  EXPECT_FALSE(scene->flushTextHolders());
+  EXPECT_EQ(holder->status(), pagx::TextLayoutStatus::Failed);
+  EXPECT_EQ(holder->failedNode(), fixture.texts.back());
+  ASSERT_NE(holder->failureReason(), nullptr);
+  EXPECT_STREQ(holder->failureReason(), "text-blob-failed");
+  for (const auto& text : texts) {
+    EXPECT_EQ(text->textBlob(), nullptr);
+  }
+  EXPECT_FALSE(holder->isDirty());
+  EXPECT_TRUE(scene->hasContentChanged());
+  EXPECT_FALSE(scene->flushTextHolders());
+  auto surface = pagx::PAGSurface::MakeOffscreen(240, 100);
+  ASSERT_NE(surface, nullptr);
+  EXPECT_FALSE(scene->draw(surface));
+  holder->entries.back().inverseMatrix = savedInverse;
+  ASSERT_TRUE(binding->apply(fixture.texts[0], "fontSize", 25.0f, 1));
+  ASSERT_TRUE(scene->flushTextHolders());
+  EXPECT_EQ(holder->status(), pagx::TextLayoutStatus::Ready);
+  EXPECT_EQ(holder->failureReason(), nullptr);
+  for (size_t index = 0; index < texts.size(); ++index) {
+    EXPECT_EQ(binding->get<tgfx::Text>(fixture.texts[index]), texts[index]);
+    EXPECT_NE(texts[index]->textBlob(), nullptr);
+  }
+  EXPECT_EQ(texts[0]->position(), (tgfx::Point{55, 65}));
+  EXPECT_FLOAT_EQ(fixture.texts[0]->fontSize, 20);
+  holder->params.textScale = std::numeric_limits<float>::infinity();
+  ASSERT_TRUE(binding->apply(fixture.texts[0], "fontSize", 26.0f, 1));
+  EXPECT_FALSE(scene->flushTextHolders());
+  EXPECT_STREQ(holder->failureReason(), "text-layout-failed");
+  holder->params.textScale = 1;
+  ASSERT_TRUE(binding->apply(fixture.texts[0], "fontSize", 27.0f, 1));
+  EXPECT_TRUE(scene->flushTextHolders());
+}
+
+static size_t RuntimeTextGlyphCount(const std::shared_ptr<tgfx::Text>& text) {
+  size_t count = 0;
+  if (text != nullptr && text->textBlob() != nullptr) {
+    for (const auto& run : *text->textBlob()) {
+      count += run.glyphCount;
+    }
+  }
+  return count;
+}
+
+PAGX_TEST(PAGXRuntimeTest, ModifierTextBoxSharesResolvedLayoutAndHiddenState) {
+  for (bool grouped : {false, true}) {
+    auto document = pagx::PAGXDocument::Make(300, 200);
+    document->fontConfig().registerFont(GetFallbackFontPaths().front(), 0, "RuntimeTextFont",
+                                        "Regular");
+    auto* layer = document->makeNode<pagx::Layer>();
+    layer->width = 300;
+    layer->height = 200;
+    auto* box = document->makeNode<pagx::TextBox>();
+    box->width = 100;
+    box->height = 60;
+    box->left = 20;
+    box->right = 30;
+    box->top = 10;
+    box->bottom = 20;
+    box->padding = {10, 10, 10, 10};
+    box->lineHeight = 20;
+    box->overflow = pagx::Overflow::Hidden;
+    auto* first = document->makeNode<pagx::Text>();
+    auto* second = document->makeNode<pagx::Text>();
+    first->text = "A\n";
+    second->text = "B\nC";
+    for (auto* text : {first, second}) {
+      text->fontFamily = "RuntimeTextFont";
+      text->fontStyle = "Regular";
+      text->fontSize = 20;
+    }
+    auto* fill = document->makeNode<pagx::Fill>();
+    std::vector<pagx::Element*> elements = {first, second, fill, box};
+    if (grouped) {
+      auto* group = document->makeNode<pagx::Group>();
+      group->width = 300;
+      group->height = 200;
+      group->elements = elements;
+      layer->contents = {group};
+    } else {
+      layer->contents = elements;
+    }
+    document->layers = {layer};
+    document->applyLayout();
+    auto params = pagx::MakeTextBoxParams(box);
+    EXPECT_FLOAT_EQ(params.boxWidth, 230);
+    EXPECT_FLOAT_EQ(params.boxHeight, 150);
+    EXPECT_FLOAT_EQ(box->width, 100);
+    EXPECT_FLOAT_EQ(box->height, 60);
+    auto build = pagx::LayerBuilder::BuildForRuntime(document.get(), true);
+    ASSERT_TRUE(build.textFailures.empty());
+    std::vector<std::shared_ptr<pagx::TextHolder>> holders = {};
+    build.binding.collectTextHolders(holders);
+    ASSERT_EQ(holders.size(), 1u);
+    EXPECT_FLOAT_EQ(holders[0]->params.boxWidth, 230);
+    EXPECT_FLOAT_EQ(holders[0]->params.boxHeight, 150);
+    EXPECT_EQ(RuntimeTextGlyphCount(build.binding.get<tgfx::Text>(first)), 1u);
+    EXPECT_EQ(RuntimeTextGlyphCount(build.binding.get<tgfx::Text>(second)), 2u);
+    ASSERT_TRUE(build.binding.apply(first, "text", std::string("A\nB\nC\nD\n"), 1));
+    ASSERT_TRUE(build.binding.apply(second, "text", std::string("E"), 1));
+    ASSERT_TRUE(holders[0]->flush(&document->fontConfig()));
+    EXPECT_EQ(RuntimeTextGlyphCount(build.binding.get<tgfx::Text>(first)), 4u);
+    EXPECT_EQ(RuntimeTextGlyphCount(build.binding.get<tgfx::Text>(second)), 1u);
+    EXPECT_EQ(first->text, "A\n");
+    box->top = 170;
+    box->bottom = 30;
+    document->applyLayout();
+    auto hiddenBuild = pagx::LayerBuilder::BuildForRuntime(document.get(), true);
+    ASSERT_TRUE(hiddenBuild.textFailures.empty());
+    EXPECT_EQ(first->glyphData()->layoutStatus, pagx::TextLayoutStatus::ValidEmpty);
+    EXPECT_EQ(second->glyphData()->layoutStatus, pagx::TextLayoutStatus::ValidEmpty);
+    EXPECT_EQ(RuntimeTextGlyphCount(hiddenBuild.binding.get<tgfx::Text>(first)), 0u);
+    EXPECT_EQ(RuntimeTextGlyphCount(hiddenBuild.binding.get<tgfx::Text>(second)), 0u);
+    holders.clear();
+    hiddenBuild.binding.collectTextHolders(holders);
+    ASSERT_EQ(holders.size(), 1u);
+    EXPECT_FLOAT_EQ(holders[0]->params.boxHeight, 0);
+    ASSERT_TRUE(hiddenBuild.binding.apply(first, "text", std::string("Cannot reappear"), 1));
+    ASSERT_TRUE(holders[0]->flush(&document->fontConfig()));
+    EXPECT_EQ(holders[0]->status(), pagx::TextLayoutStatus::ValidEmpty);
+    EXPECT_EQ(RuntimeTextGlyphCount(hiddenBuild.binding.get<tgfx::Text>(first)), 0u);
+  }
+}
+
+PAGX_TEST(PAGXRuntimeTest, ModifierTextBoxDoesNotCaptureNestedLayoutScopes) {
+  auto document = pagx::PAGXDocument::Make(300, 100);
+  document->fontConfig().registerFont(GetFallbackFontPaths().front(), 0, "RuntimeTextFont",
+                                      "Regular");
+  auto* layer = document->makeNode<pagx::Layer>();
+  layer->width = 300;
+  layer->height = 100;
+  auto* outer = document->makeNode<pagx::Text>();
+  auto* inner = document->makeNode<pagx::Text>();
+  auto* contained = document->makeNode<pagx::Text>();
+  outer->text = "Outer";
+  inner->text = "Inner";
+  contained->text = "Box";
+  for (auto* text : {outer, inner, contained}) {
+    text->fontFamily = "RuntimeTextFont";
+    text->fontStyle = "Regular";
+    text->fontSize = 20;
+  }
+  auto* hidden = document->makeNode<pagx::TextBox>();
+  hidden->width = 100;
+  hidden->height = 0;
+  hidden->overflow = pagx::Overflow::Hidden;
+  auto* local = document->makeNode<pagx::TextBox>();
+  local->width = 100;
+  local->height = 40;
+  local->lineHeight = 20;
+  auto* group = document->makeNode<pagx::Group>();
+  group->width = 100;
+  group->height = 40;
+  group->elements = {inner, local};
+  auto* container = document->makeNode<pagx::TextBox>();
+  container->width = 100;
+  container->height = 40;
+  container->lineHeight = 20;
+  container->elements = {contained};
+  layer->contents = {outer, hidden, group, container};
+  document->layers = {layer};
+  document->applyLayout();
+  auto build = pagx::LayerBuilder::BuildForRuntime(document.get(), true);
+  ASSERT_TRUE(build.textFailures.empty());
+  EXPECT_EQ(outer->glyphData()->layoutStatus, pagx::TextLayoutStatus::ValidEmpty);
+  EXPECT_EQ(RuntimeTextGlyphCount(build.binding.get<tgfx::Text>(outer)), 0u);
+  EXPECT_EQ(RuntimeTextGlyphCount(build.binding.get<tgfx::Text>(inner)), 5u);
+  EXPECT_EQ(RuntimeTextGlyphCount(build.binding.get<tgfx::Text>(contained)), 3u);
+  std::vector<std::shared_ptr<pagx::TextHolder>> holders = {};
+  build.binding.collectTextHolders(holders);
+  ASSERT_EQ(holders.size(), 3u);
+  ASSERT_TRUE(build.binding.apply(inner, "text", std::string("Local"), 1));
+  for (const auto& holder : holders) {
+    EXPECT_TRUE(holder->flush(&document->fontConfig()));
+  }
+  EXPECT_EQ(RuntimeTextGlyphCount(build.binding.get<tgfx::Text>(outer)), 0u);
+  EXPECT_EQ(RuntimeTextGlyphCount(build.binding.get<tgfx::Text>(inner)), 5u);
+  EXPECT_EQ(RuntimeTextGlyphCount(build.binding.get<tgfx::Text>(contained)), 3u);
+}
+
+PAGX_TEST(PAGXRuntimeTest, ShapingRejectsFailedFallbackRunWithoutPartialGlyphs) {
+  pagx::FontConfig config = {};
+  config.addFallbackFont(GetFallbackFontPaths().front(), 0);
+  pagx::LayoutContext context(&config);
+  context.systemFallbacksLoaded = true;
+  tgfx::Font primary(nullptr, 20);
+  auto good = pagx::TextShaper::Shape("A", primary, context);
+  ASSERT_TRUE(good.success);
+  ASSERT_FALSE(good.glyphs.empty());
+  auto failed = pagx::TextShaper::Shape(std::string("A") + "\xCD\xB8", primary, context);
+  EXPECT_FALSE(failed.success);
+  EXPECT_TRUE(failed.glyphs.empty());
+  auto empty = pagx::TextShaper::Shape("", primary, context);
+  EXPECT_TRUE(empty.success);
+  EXPECT_TRUE(empty.glyphs.empty());
+}
+
+PAGX_TEST(PAGXRuntimeTest, TextLayoutDistinguishesHiddenEmptyMissingAndFailed) {
+  auto fixture = MakeRuntimeTextFixture(false, false);
+  auto* text = fixture.texts[0];
+  auto* other = fixture.document->makeNode<pagx::Text>();
+  pagx::LayoutContext context(&fixture.document->fontConfig());
+  pagx::TextLayoutParams params = {};
+  params.boxWidth = 240;
+  params.boxHeight = 0;
+  params.lineHeight = 20;
+  params.overflow = pagx::Overflow::Hidden;
+  auto glyph = pagx::MakeGlyphParams(text);
+  auto hidden = pagx::TextLayout::Layout({{text, glyph}}, params, &context, false);
+  EXPECT_EQ(hidden.status, pagx::TextLayoutStatus::ValidEmpty);
+  EXPECT_EQ(hidden.getTextStatus(text), pagx::TextLayoutStatus::ValidEmpty);
+  EXPECT_EQ(hidden.getTextStatus(other), pagx::TextLayoutStatus::Uninitialized);
+  EXPECT_TRUE(hidden.extractLayoutRuns(text).empty());
+  auto missing = pagx::TextLayout::Layout({{text, glyph}}, params, nullptr, false);
+  EXPECT_EQ(missing.status, pagx::TextLayoutStatus::Failed);
+  EXPECT_EQ(missing.failedText, text);
+  glyph.fontSize = std::numeric_limits<float>::infinity();
+  auto failed = pagx::TextLayout::Layout({{text, glyph}}, params, &context, false);
+  EXPECT_EQ(failed.status, pagx::TextLayoutStatus::Failed);
+  EXPECT_EQ(failed.failedText, text);
+  EXPECT_FLOAT_EQ(text->fontSize, 20);
+}
+
+PAGX_TEST(PAGXRuntimeTest, InitialBlobFailureCannotBecomeValidEmptyOrUseOldCache) {
+  auto document = pagx::PAGXDocument::Make(100, 100);
+  auto* font = document->makeNode<pagx::Font>();
+  auto* glyph = document->makeNode<pagx::Glyph>();
+  glyph->path = document->makeNode<pagx::PathData>();
+  *glyph->path = pagx::PathDataFromSVGString("M0 0 L20 0 L20 20 Z");
+  font->glyphs = {glyph, nullptr};
+  auto* text = document->makeNode<pagx::Text>();
+  auto* run = document->makeNode<pagx::GlyphRun>();
+  run->font = font;
+  run->glyphs = {1};
+  text->glyphRuns = {run};
+  auto* layer = document->makeNode<pagx::Layer>();
+  layer->contents = {text};
+  document->layers = {layer};
+  document->applyLayout();
+  for (bool exportSession : {false, true}) {
+    auto build = pagx::LayerBuilder::BuildForRuntime(document.get(), exportSession);
+    ASSERT_EQ(build.textFailures.size(), 1u);
+    EXPECT_EQ(build.textFailures[0].node, text);
+    EXPECT_STREQ(build.textFailures[0].reason, "text-blob-failed");
+    EXPECT_EQ(build.binding.get<tgfx::Text>(text), nullptr);
+    std::vector<std::shared_ptr<pagx::TextHolder>> holders = {};
+    build.binding.collectTextHolders(holders);
+    ASSERT_EQ(holders.size(), 1u);
+    EXPECT_FALSE(holders[0]->flush(&document->fontConfig()));
+    EXPECT_EQ(holders[0]->status(), pagx::TextLayoutStatus::Failed);
+    EXPECT_EQ(pagx::LayerBuilder::Build(document.get(), exportSession), nullptr);
+    EXPECT_EQ(pagx::LayerBuilder::BuildWithMap(document.get(), exportSession).root, nullptr);
+  }
+  EXPECT_EQ(text->glyphData()->textBlob, nullptr);
 }
 
 }  // namespace pag

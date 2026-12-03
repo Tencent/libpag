@@ -26,6 +26,7 @@
 #include <vector>
 #include "TypefaceHolder.h"
 #include "pagx/FontConfig.h"
+#include "pagx/utils/AllocationBudget.h"
 
 namespace tgfx {
 class Typeface;
@@ -41,7 +42,7 @@ class LayoutNode;
  */
 class LayoutContext {
  public:
-  explicit LayoutContext(FontConfig* fontConfig);
+  explicit LayoutContext(const FontConfig* fontConfig);
 
   // Finds a typeface for the given family/style. Searches user-registered fonts first,
   // then falls back to system font lookup via MakeFromName.
@@ -53,8 +54,27 @@ class LayoutContext {
   std::shared_ptr<tgfx::Typeface> fallbackTypeface(int32_t codepoint,
                                                    const tgfx::Typeface* primaryTypeface);
 
-  FontConfig* getFontConfig() const {
+  const FontConfig* getFontConfig() const {
     return fontConfig;
+  }
+
+  // Carries the caller's source allocation quota through font lookup and shaping.
+  const std::shared_ptr<AllocationBudget>& getAllocationBudget() const {
+    return allocationBudget;
+  }
+
+  // Guards recursive size passes against a source cycle such as a group that contains itself.
+  bool enterLayoutNode() {
+    if (layoutDepth >= MaxLayoutDepth) {
+      return false;
+    }
+    ++layoutDepth;
+    return true;
+  }
+  void leaveLayoutNode() {
+    if (layoutDepth > 0) {
+      --layoutDepth;
+    }
   }
 
   // Per-pass memo for Layer::setLayoutSize: maps each Layer that already received a setLayoutSize
@@ -72,7 +92,10 @@ class LayoutContext {
  private:
   void ensureSystemFallbacks();
 
-  FontConfig* fontConfig = nullptr;
+  static constexpr size_t MaxLayoutDepth = 256;
+  size_t layoutDepth = 0;
+  const FontConfig* fontConfig = nullptr;
+  std::shared_ptr<AllocationBudget> allocationBudget = nullptr;
   std::vector<TypefaceHolder> systemFallbacks = {};
   bool systemFallbacksLoaded = false;
   // System lookups are cached so that every text that asks for the same family and style shares
