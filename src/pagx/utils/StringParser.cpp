@@ -800,12 +800,12 @@ std::string FloatToString(float value) {
   // FLT_DECIMAL_DIG significant digits: every distinct float round-trips through the text form.
   snprintf(buf, sizeof(buf), "%.9g", value);
   std::string s(buf);
-  // %g may pick scientific notation for very large or very small magnitudes. Re-emit those in
-  // fixed form so the result always matches the schema's decimal patterns. Small magnitudes are
-  // deliberately not snapped to zero: turning even a sub-pixel residual into zero would alter
-  // rendered output for baseline-sensitive callers.
+  // %g may pick scientific notation for very large or very small magnitudes. Re-emit those
+  // in fixed form so the result always matches the schema's decimal patterns. Small magnitudes
+  // are deliberately not snapped to zero because that would alter rendered output for
+  // baseline-sensitive callers, even for sub-pixel residuals.
   if (s.find('e') != std::string::npos || s.find('E') != std::string::npos) {
-    // Nine fractional digits keep typical values short. Magnitudes below 1 do not always keep
+    // Fixed form uses nine fractional digits. Magnitudes below 1 do not always keep
     // FLT_DECIMAL_DIG significant digits in this form, so their text is deterministic and
     // schema-valid but not an exact round-trip. Values that collapse to zero are re-emitted below.
     snprintf(buf, sizeof(buf), "%.9f", value);
@@ -822,6 +822,7 @@ std::string FloatToString(float value) {
       snprintf(buf, sizeof(buf), "%.*f", exponent < 0 ? 8 - exponent : 0, value);
       s = buf;
     }
+    // Trailing zeros are stripped below so typical values stay short.
     auto dot = s.find('.');
     if (dot != std::string::npos) {
       auto last = s.find_last_not_of('0');

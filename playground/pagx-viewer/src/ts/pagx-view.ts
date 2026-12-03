@@ -99,14 +99,14 @@ export class PAGXView {
   }
 
   /**
-   * The output window width when a default output view is present, or the document width.
+   * The original width of the PAGX content.
    */
   public get contentWidth(): number {
     return this.nativeView._contentWidth();
   }
 
   /**
-   * The output window height when a default output view is present, or the document height.
+   * The original height of the PAGX content.
    */
   public get contentHeight(): number {
     return this.nativeView._contentHeight();

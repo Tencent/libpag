@@ -137,12 +137,12 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
 
   /**
    * Renders the current content of this scene into the given surface. Does not advance animations;
-   * callers must advance the scene (or its timelines) beforehand. When the document declares a
-   * default output view, only the target layer is rendered into the outputBounds rectangle. Use
-   * getOutputBounds() together with the effective display zoom and content offset to size and
-   * position the output on the surface. Output view rendering applies the zoom scale, content
-   * offset, and background color. Render mode, tile options, and subtree caching apply to
-   * whole-canvas rendering.
+   * callers must advance the scene (or its timelines) beforehand.
+   * When the document declares a default output view, only the target layer is rendered into the
+   * outputBounds rectangle. Use getOutputBounds() with the effective display zoom and content
+   * offset to size and position the output on the surface. Output view rendering applies the zoom
+   * scale, content offset, and background color. Render mode, tile options, and subtree caching
+   * apply to whole-canvas rendering.
    * This method manages the surface device's context lock internally. Callers must not already
    * hold that lock; use pagx::Record() from pagx/tgfx.h to render with an explicitly locked context.
    * @param surface    the destination surface.
@@ -203,9 +203,9 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
    * produce different pixels. Hosts driving their own render loop can consult this to skip
    * redundant full renders on idle frames. Returns true when either the underlying display list
    * has changed or a pending TextHolder reshape (driven by a ViewModel data bind or animation
-   * text-shaping channel) has not yet been flushed — flush runs inside Record(). Static output
-   * views track document/resource notifications and effective display transform/background changes
-   * independently of the temporary layer-tree changes used while drawing the target.
+   * text-shaping channel) has not yet been flushed — flush runs inside Record().
+   * Static output views track document/resource notifications and effective display transform or
+   * background changes independently of the temporary layer-tree changes used to draw the target.
    */
   bool hasContentChanged() const;
 
@@ -245,9 +245,10 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
 
   // Dispatch target for PAGXDocument::notifyChange. Refreshes the runtime tree in place for edits to
   // this document's own nodes; rebuilds the whole tree when the edit comes from an embedded external
-  // document (its nodes are not owned by this scene's document). `dirtyNodes` is the collapsed
-  // Layer set used for the runtime refresh; `reportedDirty` is the pre-collapse owned set used to
-  // decide whether the output view declaration still has to be re-validated.
+  // document (its nodes are not owned by this scene's document).
+  // `dirtyNodes` is the collapsed Layer set used for the runtime refresh. `reportedDirty` is the
+  // pre-collapse owned set used to decide whether the output view declaration must be validated
+  // again.
   void onNodesChanged(const std::vector<Node*>& dirtyNodes, const std::vector<Node*>& reportedDirty,
                       bool layoutChanged);
 
@@ -263,9 +264,9 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
 
   // Builds or rebuilds the runtime layer tree and binding from the document, detaching any previous
   // tree first. Used at creation and when an embedded external document changes (an external
-  // composition is built into the tree once and cannot be patched in place). preResolvedOutputView
-  // is set when the caller already stored the resolution in the output view fields, so the tree
-  // build only captures the validation snapshot instead of resolving the declaration again.
+  // composition is built into the tree once and cannot be patched in place).
+  // When preResolvedOutputView is set, the caller has already resolved the declaration. The tree
+  // build captures only the validation snapshot.
   void buildRuntimeTree(bool preResolvedOutputView);
   // Resolves and caches the document's default output view state and target layer after a tree
   // build or edit. Cached so renderTo() does not walk the authored layer tree on every frame.

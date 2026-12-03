@@ -88,15 +88,15 @@ tgfx::Bitmap MakeSnapshot(std::shared_ptr<tgfx::Surface> surface);
 tgfx::Bitmap MakeSnapshot(std::shared_ptr<pagx::PAGSurface> surface);
 
 /**
- * Counts pixels whose channels differ by more than 8 levels inside the given rect, returning -1
- * when the bitmaps cannot be compared.
+ * Counts pixels differing by more than 8 levels in any channel inside the given rect.
+ * Returns -1 when the bitmaps cannot be compared.
  */
 int CountDifferentPixelsInRect(const tgfx::Bitmap& first, const tgfx::Bitmap& second, int left,
                                int top, int right, int bottom);
 
 /**
- * Counts pixels whose channels differ by more than 8 levels, returning -1 when the bitmaps cannot
- * be compared.
+ * Counts pixels differing by more than 8 levels in any channel.
+ * Returns -1 when the bitmaps cannot be compared.
  */
 int CountDifferentPixels(const tgfx::Bitmap& first, const tgfx::Bitmap& second);
 

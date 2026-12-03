@@ -201,12 +201,13 @@ class PAGXView {
 
   /**
    * Returns bounds mapped into canvas pixel space by the contain-mode fit transform (fitScale +
-   * centerOffset, WITHOUT the user pan/zoom folded in) for every filePath in the input list. A
-   * declared output window's origin is subtracted before fitting. Each returned entry has both a
-   * unionBounds (axis-aligned union of every referencing layer, used
+   * centerOffset, WITHOUT the user pan/zoom folded in) for every filePath in the input list. Each
+   * returned entry has both a unionBounds (axis-aligned union of every referencing layer, used
    * for viewport-intersection tests) and a largestBounds (the single referencing layer with the
    * biggest area, used for focus-distance scoring). filePaths with no matching layer map to
    * null so callers can tell apart "off-canvas" from "no such filePath".
+   *
+   * A declared output window's origin is subtracted before applying the fit transform.
    *
    * Must be called after buildLayers() so the scene's runtime layer tree exists; otherwise the
    * result is an empty object. The first call triggers the tgfx layer tree to lazily compute and
@@ -349,7 +350,7 @@ class PAGXView {
   /**
    * Returns the content transform parameters needed for mapping cocraft canvas coordinates to
    * canvas pixel positions. The returned JavaScript object contains:
-   * - boundsOriginX/Y: custom/overridden content origin plus the output window's root origin.
+   * - boundsOriginX/Y: PAGX content origin in cocraft canvas coordinates.
    * - fitScale: scale factor applied to fit PAGX content into the canvas (contain mode).
    * - centerOffsetX/Y: pixel offset for centering the scaled content in the canvas.
    *

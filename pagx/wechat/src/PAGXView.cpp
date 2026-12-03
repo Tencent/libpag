@@ -1048,7 +1048,7 @@ val PAGXView::getImageBounds(const val& filePathList) const {
   if (fitScale <= 0.0f) {
     return result;
   }
-  // Map document-space bounds into canvas pixel space using only the contain-mode fit transform
+  // Subtract the output window origin before applying the contain-mode fit transform
   // (fitScale + centering offset), WITHOUT the user pan/zoom. This matches the JS contract
   // (types.ts): callers apply their own zoom/offset on top of these base positions.
   float centerOffsetX = (static_cast<float>(canvasWidth) - pagxWidth * fitScale) * 0.5f;
