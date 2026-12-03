@@ -109,6 +109,10 @@ class HTMLAnimationSession {
     // treats a filter list containing a `url()` as non-interpolable and steps the whole list, so the
     // reference is emitted on one extra wrapper div around the element instead.
     std::unordered_map<std::string, std::string> residualFilterWrappers = {};
+    // Same reference, but the residual stage comes *first* in the authored chain. An outer wrapper
+    // can only apply a stage after the host's own filter, so this group rides on an inner wrapper
+    // around the element's content instead.
+    std::unordered_map<std::string, std::string> residualInnerWrappers = {};
   };
 
   // `tagRanges` maps an element id to the byte range of its opening tag in `bodyHtml`.

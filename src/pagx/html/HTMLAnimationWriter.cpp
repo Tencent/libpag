@@ -6163,7 +6163,14 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
             // Only the wrapper route produces a wrap request: the inline route already carries the
             // stage in the element's own filter list, and re-testing that decision here is how the
             // two sides drifted apart.
-            edits.residualFilterWrappers[element.id] = bundle.residualFilterId;
+            const auto factIt2 = _ctx.animation.tagFacts.find(element.id);
+            const bool residualFirst = factIt2 != _ctx.animation.tagFacts.end() &&
+                                       factIt2->second.residualPrecedesAnimated;
+            if (residualFirst) {
+              edits.residualInnerWrappers[element.id] = bundle.residualFilterId;
+            } else {
+              edits.residualFilterWrappers[element.id] = bundle.residualFilterId;
+            }
           }
         }
       }
@@ -6394,6 +6401,31 @@ bool HTMLAnimationSession::ApplyElementEdits(
         {lineStart, lineStart,
          indent + "<div style=\"position:absolute;inset:0;filter:" + entry.second + "\">\n"});
     textEdits.push_back({elementEnd, elementEnd, "\n" + indent + "</div>"});
+  }
+
+  for (const auto& entry : edits.residualInnerWrappers) {
+    auto rangeIt = tagRanges.find(entry.first);
+    if (rangeIt == tagRanges.end()) {
+      if (errorMsg != nullptr) {
+        *errorMsg = "residual filter wrapper (inner): no tag for id '" + entry.first + "'";
+      }
+      return false;
+    }
+    // `rangeById` stores the index of the tag's closing '>', so the content starts after it.
+    size_t openEnd = rangeIt->second.second + 1;
+    std::string tagName = ReadTagName(bodyHtml, rangeIt->second.first);
+    size_t elementEnd = FindElementEnd(bodyHtml, rangeIt->second.first, tagName);
+    if (elementEnd == std::string::npos) {
+      if (errorMsg != nullptr) {
+        *errorMsg = "residual filter wrapper (inner): unterminated <" + tagName + "> for id '" +
+                    entry.first + "'";
+      }
+      return false;
+    }
+    textEdits.push_back(
+        {openEnd, openEnd,
+         "\n<div style=\"position:absolute;inset:0;filter:" + entry.second + "\">"});
+    textEdits.push_back({elementEnd, elementEnd, "</div>"});
   }
 
   if (!textEdits.empty()) {
