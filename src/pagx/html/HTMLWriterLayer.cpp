@@ -2973,6 +2973,19 @@ void HTMLWriter::writeLayer(HTMLBuilder& out, const Layer* layer, float parentAl
     auto& facts = _ctx->animation.tagFacts[animatedId];
     facts.tagName = "div";
     facts.inlineAbsolute = style.find("position:absolute") != std::string::npos;
+    // Where the residual group sits in the authored chain, so the frame can keep that order.
+    bool sawAnimated = false;
+    for (auto* filter : layer->filters) {
+      if (filter == nullptr) {
+        continue;
+      }
+      if (IsCssAnimatableFilter(filter)) {
+        sawAnimated = true;
+      } else if (!sawAnimated) {
+        facts.residualPrecedesAnimated = true;
+        break;
+      }
+    }
   } else {
     // A plain document layer keeps its authored id: it is still a host the residual wrapper may need,
     // so it gets the same record. Registration must not depend on the id having been claimed.
@@ -2985,6 +2998,18 @@ void HTMLWriter::writeLayer(HTMLBuilder& out, const Layer* layer, float parentAl
       auto& facts = _ctx->animation.tagFacts[tagId];
       facts.tagName = "div";
       facts.inlineAbsolute = style.find("position:absolute") != std::string::npos;
+      bool sawAnimated = false;
+      for (auto* filter : layer->filters) {
+        if (filter == nullptr) {
+          continue;
+        }
+        if (IsCssAnimatableFilter(filter)) {
+          sawAnimated = true;
+        } else if (!sawAnimated) {
+          facts.residualPrecedesAnimated = true;
+          break;
+        }
+      }
     }
   }
   if (!layer->name.empty()) {

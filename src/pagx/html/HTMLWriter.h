@@ -471,6 +471,10 @@ class HTMLWriterContext {
       // faux-bold emulation writes a `currentColor` stroke, which is not the authored outline and is
       // deliberately not recorded here.
       float textStrokeWidth = -1.0f;
+      // True when the first stage of the authored filter chain that CSS cannot animate appears before
+      // any stage that can. The frame needs that order: the residual stage has to be applied first,
+      // which only an inner wrapper can express.
+      bool residualPrecedesAnimated = false;
     };
     std::unordered_map<std::string, TagInfo> tagFacts = {};
 
