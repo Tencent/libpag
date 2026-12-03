@@ -27,6 +27,7 @@
 #include "tgfx/core/Color.h"
 #include "tgfx/core/Data.h"
 #include "tgfx/core/Image.h"
+#include "tgfx/core/ImageFilter.h"
 #include "tgfx/core/ImageInfo.h"
 #include "tgfx/core/Pixmap.h"
 #include "tgfx/core/Surface.h"
@@ -55,6 +56,16 @@ pagx::ColorCorrection MakeCorrection(float exposure, float contrast, float satur
   correction.saturation = saturation;
   return correction;
 }
+
+class FailingColorCorrectionEffect final : public tgfx::RuntimeEffect {
+ public:
+  bool onDraw(tgfx::CommandEncoder* encoder,
+              const std::vector<std::shared_ptr<tgfx::Texture>>& inputTextures,
+              std::shared_ptr<tgfx::Texture> outputTexture, const tgfx::Point&) const override {
+    return pagx::ImageColorCorrectionEffect::DrawOriginal(encoder, inputTextures,
+                                                          std::move(outputTexture));
+  }
+};
 
 std::shared_ptr<tgfx::Image> MakeImage(const std::vector<RGB>& pixels, uint8_t alpha = 255) {
   std::vector<uint8_t> bytes(PIXEL_COUNT * 4);
@@ -288,6 +299,38 @@ PAG_TEST(PAGXImageCorrectionRenderTest, PositiveExposureBrightens) {
   const int correctedValue = ChannelAt(brightened, IMAGE_SIZE, IMAGE_SIZE / 2, IMAGE_SIZE / 2, 0);
   EXPECT_GT(correctedValue, baseValue + 40)
       << "exposure +0.5 must brighten mid gray, got " << baseValue << " -> " << correctedValue;
+}
+
+/**
+ * Test case: a failed correction draw records the original image as its output. The test effect
+ * forces the failure path while using the exact fallback used by ImageColorCorrectionEffect.
+ */
+PAG_TEST(PAGXImageCorrectionRenderTest, FailedDrawFallsBackToOriginal) {
+  pag::DeviceLockScope deviceLock;
+  if (!static_cast<bool>(deviceLock)) {
+    GTEST_SKIP() << "no GPU device available on this platform";
+  }
+  auto* context = deviceLock.context();
+
+  auto source = MakeImage(MakeQuadrants());
+  ASSERT_TRUE(source != nullptr);
+  auto effect = std::make_shared<FailingColorCorrectionEffect>();
+  auto filtered = source->makeWithFilter(tgfx::ImageFilter::Runtime(effect));
+  ASSERT_TRUE(filtered != nullptr);
+  auto rasterized = filtered->makeRasterized();
+  ASSERT_TRUE(rasterized != nullptr);
+
+  auto original = Render(source, context);
+  auto fallback = Render(rasterized, context);
+  ASSERT_FALSE(original.empty());
+  ASSERT_EQ(fallback.size(), original.size());
+  for (size_t offset = 0; offset < original.size(); offset += 4) {
+    ASSERT_EQ(fallback[offset + 3], original[offset + 3]);
+    for (size_t channel = 0; channel < 3; ++channel) {
+      EXPECT_NEAR(fallback[offset + channel], original[offset + channel], 2)
+          << "fallback differs at pixel " << offset / 4 << " channel " << channel;
+    }
+  }
 }
 
 /**

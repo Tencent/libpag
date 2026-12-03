@@ -233,6 +233,25 @@ std::shared_ptr<tgfx::RenderPipeline> ImageColorCorrectionEffect::createPipeline
   return gpu->createRenderPipeline(descriptor);
 }
 
+bool ImageColorCorrectionEffect::DrawOriginal(
+    tgfx::CommandEncoder* encoder, const std::vector<std::shared_ptr<tgfx::Texture>>& inputTextures,
+    std::shared_ptr<tgfx::Texture> outputTexture) {
+  if (encoder == nullptr || inputTextures.empty() || outputTexture == nullptr) {
+    return false;
+  }
+  const auto& inputTexture = inputTextures.front();
+  if (inputTexture == nullptr || inputTexture->width() != outputTexture->width() ||
+      inputTexture->height() != outputTexture->height()) {
+    return false;
+  }
+  // The copy API records a command without reporting submission errors. A true result means the
+  // original-image fallback was recorded, not that the GPU has completed it.
+  encoder->copyTextureToTexture(inputTexture,
+                                tgfx::Rect::MakeWH(inputTexture->width(), inputTexture->height()),
+                                std::move(outputTexture), {0, 0});
+  return true;
+}
+
 bool ImageColorCorrectionEffect::onDraw(
     tgfx::CommandEncoder* encoder, const std::vector<std::shared_ptr<tgfx::Texture>>& inputTextures,
     std::shared_ptr<tgfx::Texture> outputTexture, const tgfx::Point&) const {
@@ -252,29 +271,18 @@ bool ImageColorCorrectionEffect::onDraw(
 
   auto pipeline = createPipeline(gpu);
   if (pipeline == nullptr) {
-    return false;
+    return DrawOriginal(encoder, inputTextures, std::move(outputTexture));
   }
-
-  tgfx::RenderPassDescriptor renderPassDesc(outputTexture, tgfx::LoadAction::Clear,
-                                            tgfx::StoreAction::Store, tgfx::PMColor::Transparent());
-  auto renderPass = encoder->beginRenderPass(renderPassDesc);
-  if (renderPass == nullptr) {
-    LOGE("ImageColorCorrectionEffect: failed to begin the render pass.");
-    return false;
-  }
-  renderPass->setPipeline(pipeline);
 
   auto uniformBuffer = gpu->createBuffer(sizeof(ParamsUBO), tgfx::GPUBufferUsage::UNIFORM);
   if (uniformBuffer == nullptr) {
     LOGE("ImageColorCorrectionEffect: failed to create the uniform buffer.");
-    renderPass->end();
-    return false;
+    return DrawOriginal(encoder, inputTextures, std::move(outputTexture));
   }
   auto* rawParams = static_cast<ParamsUBO*>(uniformBuffer->map());
   if (rawParams == nullptr) {
     LOGE("ImageColorCorrectionEffect: failed to map the uniform buffer.");
-    renderPass->end();
-    return false;
+    return DrawOriginal(encoder, inputTextures, std::move(outputTexture));
   }
   rawParams->exposure = params.exposure;
   rawParams->contrast = params.contrast;
@@ -305,14 +313,12 @@ bool ImageColorCorrectionEffect::onDraw(
   auto vertexBuffer = gpu->createBuffer(sizeof(VERTICES), tgfx::GPUBufferUsage::VERTEX);
   if (vertexBuffer == nullptr) {
     LOGE("ImageColorCorrectionEffect: failed to create the vertex buffer.");
-    renderPass->end();
-    return false;
+    return DrawOriginal(encoder, inputTextures, std::move(outputTexture));
   }
   auto* vertexData = vertexBuffer->map();
   if (vertexData == nullptr) {
     LOGE("ImageColorCorrectionEffect: failed to map the vertex buffer.");
-    renderPass->end();
-    return false;
+    return DrawOriginal(encoder, inputTextures, std::move(outputTexture));
   }
   std::memcpy(vertexData, VERTICES, sizeof(VERTICES));
   vertexBuffer->unmap();
@@ -323,10 +329,17 @@ bool ImageColorCorrectionEffect::onDraw(
   auto sampler = gpu->createSampler(samplerDesc);
   if (sampler == nullptr) {
     LOGE("ImageColorCorrectionEffect: failed to create the sampler.");
-    renderPass->end();
-    return false;
+    return DrawOriginal(encoder, inputTextures, std::move(outputTexture));
   }
 
+  tgfx::RenderPassDescriptor renderPassDesc(outputTexture, tgfx::LoadAction::Clear,
+                                            tgfx::StoreAction::Store, tgfx::PMColor::Transparent());
+  auto renderPass = encoder->beginRenderPass(renderPassDesc);
+  if (renderPass == nullptr) {
+    LOGE("ImageColorCorrectionEffect: failed to begin the render pass.");
+    return DrawOriginal(encoder, inputTextures, std::move(outputTexture));
+  }
+  renderPass->setPipeline(pipeline);
   renderPass->setVertexBuffer(0, vertexBuffer);
   renderPass->setUniformBuffer(0, uniformBuffer, 0, uniformBuffer->size());
   renderPass->setTexture(0, inputTexture, sampler);

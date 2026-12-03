@@ -48,6 +48,10 @@ class ImageColorCorrectionEffect : public tgfx::RuntimeEffect {
 
   std::shared_ptr<tgfx::RenderPipeline> createPipeline(tgfx::GPU* gpu) const;
 
+  static bool DrawOriginal(tgfx::CommandEncoder* encoder,
+                           const std::vector<std::shared_ptr<tgfx::Texture>>& inputTextures,
+                           std::shared_ptr<tgfx::Texture> outputTexture);
+
   ColorCorrection params = {};
 };
 
@@ -56,7 +60,8 @@ class ImageColorCorrectionEffect : public tgfx::RuntimeEffect {
  * actually drawn, at which point the shader runs once and the texture it produces is cached, so
  * later draws reuse that texture instead of running the shader again. The returned image keeps a
  * strong reference to the source, which must therefore stay alive for as long as the corrected
- * image can be drawn.
+ * image can be drawn. If GPU correction resources cannot be created during drawing, the original
+ * input is copied to the output whenever its dimensions match.
  *
  * A null result means the correction could not be constructed and the caller must fall back to the
  * unmodified image; the image itself is never modified.
