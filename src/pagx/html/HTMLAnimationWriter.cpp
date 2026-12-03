@@ -576,6 +576,17 @@ Matrix3D EvalMatrix3DChannel(const Channel* ch, Frame frame, const Matrix3D& fal
   return v != nullptr ? *v : fallback;
 }
 
+// Whether the residual filter stage can ride on a wrapper around `id`'s own tag. The wrapper is an
+// extra absolutely positioned box, so it only reproduces the host's layout when the host is itself
+// pinned absolutely. The writer records that fact on the tag it emits; both the frame that has to
+// inline the stage and the weaver that builds the wrapper ask this single question.
+bool ResidualWrapperAvailable(
+    const std::unordered_map<std::string, HTMLWriterContext::AnimationState::TagInfo>& facts,
+    const std::string& id) {
+  auto it = facts.find(id);
+  return it != facts.end() && it->second.tagName == "div" && it->second.inlineAbsolute;
+}
+
 // Mirrors LerpKeyframeValueWithMode<Matrix>: one segment is spelled from a fixed point only when
 // both of its keys share one, or when one of them is the identity pose and the other supplies one.
 // A key that merely fails to produce a fixed point is not identity - a pure translation has none -
@@ -6087,18 +6098,10 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
             }
           }
           if (!bundle.residualFilterId.empty()) {
-            // Mirror the wrapper decision in ApplyElementEdits: only `position:absolute` divs can
-            // hold a residual wrapper without changing their layout role.
-            stopSet.residualInline = true;
-            if (element.tagName == "div") {
-              auto rangeIt = tagIndex.rangeById.find(element.id);
-              if (rangeIt != tagIndex.rangeById.end()) {
-                auto positionAt = bodyHtml.find("position:absolute", rangeIt->second.first);
-                if (positionAt != std::string::npos && positionAt < rangeIt->second.second) {
-                  stopSet.residualInline = false;
-                }
-              }
-            }
+            // Exactly one of the two routes carries the stage: the wrapper, or this element's own
+            // filter list. A host with no record is not a candidate for the wrapper, so the stage
+            // stays inline rather than being applied twice.
+            stopSet.residualInline = !ResidualWrapperAvailable(_ctx.animation.tagFacts, element.id);
           }
           // A filter makes the runtime composite the layer offscreen first, so its alpha lands on
           // that single surface instead of on each paint.
@@ -6178,7 +6181,14 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
     }
   }
 
-  ApplyElementEdits(bodyHtml, tagIndex.rangeById, edits);
+  // The hosts that can take the wrapper, answered once for the weaver.
+  std::unordered_set<std::string> absoluteDivIds = {};
+  for (const auto& [id, facts] : _ctx.animation.tagFacts) {
+    if (facts.tagName == "div" && facts.inlineAbsolute) {
+      absoluteDivIds.insert(id);
+    }
+  }
+  ApplyElementEdits(absoluteDivIds, bodyHtml, tagIndex.rangeById, edits);
 
   for (const auto& name : edits.fadeVariableNames) {
     keyframesCss = std::string("@property ") + name +
@@ -6300,7 +6310,7 @@ size_t FindElementEnd(const std::string& html, size_t tagStart, const std::strin
 // Applies every recorded declaration and rebuilds the body once. Applying one declaration at a time
 // and letting std::string::replace shift the tail costs O(targets x bodyLength).
 void HTMLAnimationSession::ApplyElementEdits(
-    std::string& bodyHtml,
+    const std::unordered_set<std::string>& absoluteDivIds, std::string& bodyHtml,
     const std::unordered_map<std::string, std::pair<size_t, size_t>>& tagRanges,
     const ElementEdits& edits) {
   std::vector<TextEdit> textEdits = {};
@@ -6361,12 +6371,10 @@ void HTMLAnimationSession::ApplyElementEdits(
       continue;
     }
     size_t tagStart = rangeIt->second.first;
-    size_t tagEnd = rangeIt->second.second;
     // `inset:0` reproduces the containing block exactly, which is only layout-neutral for an
     // absolutely positioned host: an in-flow or flex-item host would gain a new parent box and lose
     // its own layout role, so those keep the reference inside the animated list.
-    auto positionAt = bodyHtml.find("position:absolute", tagStart);
-    if (positionAt == std::string::npos || positionAt >= tagEnd) {
+    if (absoluteDivIds.count(entry.first) == 0) {
       continue;
     }
     std::string tagName = ReadTagName(bodyHtml, tagStart);

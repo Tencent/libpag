@@ -1418,7 +1418,7 @@ void HTMLWriter::renderTextBoxWithSpans(HTMLBuilder& out, const TextBox* tb) {
           // the animation pass never has to read it back out of the markup.
           auto& facts = _ctx->animation.tagFacts[animId];
           facts.tagName = "span";
-          facts.inlineAbsolute = style.find("position:absolute") != std::string::npos;
+          facts.inlineAbsolute = spanStyle.find("position:absolute") != std::string::npos;
         }
       }
       out.addAttr("style", spanStyle);
@@ -1568,7 +1568,7 @@ void HTMLWriter::renderTextBoxAsRichText(HTMLBuilder& out, const TextBox* tb,
         // the animation pass never has to read it back out of the markup.
         auto& facts = _ctx->animation.tagFacts[animId];
         facts.tagName = "span";
-        facts.inlineAbsolute = style.find("position:absolute") != std::string::npos;
+        facts.inlineAbsolute = spanStyle.find("position:absolute") != std::string::npos;
       }
     }
     out.addAttr("style", spanStyle);
@@ -2963,8 +2963,19 @@ void HTMLWriter::writeLayer(HTMLBuilder& out, const Layer* layer, float parentAl
     auto& facts = _ctx->animation.tagFacts[animatedId];
     facts.tagName = "div";
     facts.inlineAbsolute = style.find("position:absolute") != std::string::npos;
-  } else if (!layer->id.empty()) {
-    out.addAttr("id", layer->id);
+  } else {
+    // A plain document layer keeps its authored id: it is still a host the residual wrapper may need,
+    // so it gets the same record. Registration must not depend on the id having been claimed.
+    std::string tagId = animatedId;
+    if (tagId.empty() && !layer->id.empty()) {
+      out.addAttr("id", layer->id);
+      tagId = layer->id;
+    }
+    if (!tagId.empty()) {
+      auto& facts = _ctx->animation.tagFacts[tagId];
+      facts.tagName = "div";
+      facts.inlineAbsolute = style.find("position:absolute") != std::string::npos;
+    }
   }
   if (!layer->name.empty()) {
     out.addAttr("data-name", layer->name);
