@@ -191,6 +191,27 @@ PAGX_TEST(PAGXImageCorrectionTest, LegacyPathIsReadWithoutCustomData) {
 }
 
 /**
+ * Test case: an embedded NUL in a legacy key is not treated as a hex digit and leaves the caller's
+ * parameters untouched.
+ */
+PAGX_TEST(PAGXImageCorrectionTest, LegacyPathRejectsEmbeddedNul) {
+  auto doc = MakeDocumentWithImages({"img"});
+  ASSERT_TRUE(doc != nullptr);
+  auto* image = doc->findNode<pagx::Image>("img");
+  ASSERT_TRUE(image != nullptr);
+  std::string key = "1234";
+  key.push_back('\0');
+  key += "abc";
+  ASSERT_EQ(key.size(), 8u);
+  image->filePath = "hash:abc" + std::string(pagx::COLOR_CORRECTION_PATH_MARKER) + key;
+
+  auto correction = pagx::ColorCorrection();
+  correction.exposure = 0.5f;
+  EXPECT_EQ(pagx::ParseColorCorrection(*image, &correction), pagx::ColorCorrectionState::Invalid);
+  EXPECT_FLOAT_EQ(correction.exposure, 0.5f);
+}
+
+/**
  * Test case: canonical() identifies a parameter set, folding negative zero into zero so the cache
  * key matches what is rendered.
  */

@@ -19,6 +19,7 @@
 #include "image-correction/ImageColorCorrectionEffect.h"
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 #include "base/utils/Log.h"
 #include "tgfx/core/ImageFilter.h"
@@ -177,6 +178,71 @@ struct ParamsUBO {
   float padding = 0;
 };
 
+struct DrawResources {
+  std::shared_ptr<tgfx::RenderPipeline> pipeline = nullptr;
+  std::shared_ptr<tgfx::GPUBuffer> uniformBuffer = nullptr;
+  std::shared_ptr<tgfx::GPUBuffer> vertexBuffer = nullptr;
+  std::shared_ptr<tgfx::Sampler> sampler = nullptr;
+};
+
+bool CreateDrawResources(tgfx::GPU* gpu, const std::shared_ptr<tgfx::RenderPipeline>& pipeline,
+                         const ColorCorrection& params, DrawResources* resources) {
+  static constexpr float VERTICES[16] = {
+      -1.0f, -1.0f, 0.0f, 0.0f,  // (-1, -1) -> uv (0, 0)
+      1.0f,  -1.0f, 1.0f, 0.0f,  // ( 1, -1) -> uv (1, 0)
+      -1.0f, 1.0f,  0.0f, 1.0f,  // (-1,  1) -> uv (0, 1)
+      1.0f,  1.0f,  1.0f, 1.0f,  // ( 1,  1) -> uv (1, 1)
+  };
+
+  auto uniformBuffer = gpu->createBuffer(sizeof(ParamsUBO), tgfx::GPUBufferUsage::UNIFORM);
+  if (uniformBuffer == nullptr) {
+    LOGE("ImageColorCorrectionEffect: failed to create the uniform buffer.");
+    return false;
+  }
+  auto* rawParams = static_cast<ParamsUBO*>(uniformBuffer->map());
+  if (rawParams == nullptr) {
+    LOGE("ImageColorCorrectionEffect: failed to map the uniform buffer.");
+    return false;
+  }
+  rawParams->exposure = params.exposure;
+  rawParams->contrast = params.contrast;
+  rawParams->saturation = params.saturation;
+  rawParams->temperature = params.temperature;
+  rawParams->tint = params.tint;
+  rawParams->highlights = params.highlights;
+  rawParams->shadows = params.shadows;
+  rawParams->padding = 0;
+  uniformBuffer->unmap();
+
+  auto vertexBuffer = gpu->createBuffer(sizeof(VERTICES), tgfx::GPUBufferUsage::VERTEX);
+  if (vertexBuffer == nullptr) {
+    LOGE("ImageColorCorrectionEffect: failed to create the vertex buffer.");
+    return false;
+  }
+  auto* vertexData = vertexBuffer->map();
+  if (vertexData == nullptr) {
+    LOGE("ImageColorCorrectionEffect: failed to map the vertex buffer.");
+    return false;
+  }
+  std::memcpy(vertexData, VERTICES, sizeof(VERTICES));
+  vertexBuffer->unmap();
+
+  tgfx::SamplerDescriptor samplerDesc(tgfx::AddressMode::ClampToEdge,
+                                      tgfx::AddressMode::ClampToEdge, tgfx::FilterMode::Linear,
+                                      tgfx::FilterMode::Linear, tgfx::MipmapMode::None);
+  auto sampler = gpu->createSampler(samplerDesc);
+  if (sampler == nullptr) {
+    LOGE("ImageColorCorrectionEffect: failed to create the sampler.");
+    return false;
+  }
+
+  resources->pipeline = pipeline;
+  resources->uniformBuffer = std::move(uniformBuffer);
+  resources->vertexBuffer = std::move(vertexBuffer);
+  resources->sampler = std::move(sampler);
+  return true;
+}
+
 std::string BuildShaderCode(const char* code, bool isDesktop) {
   return std::string(isDesktop ? "#version 150\n\n" : "#version 300 es\n\n") + code;
 }
@@ -274,62 +340,16 @@ bool ImageColorCorrectionEffect::onDraw(
     return DrawOriginal(encoder, inputTextures, std::move(outputTexture));
   }
 
-  auto uniformBuffer = gpu->createBuffer(sizeof(ParamsUBO), tgfx::GPUBufferUsage::UNIFORM);
-  if (uniformBuffer == nullptr) {
-    LOGE("ImageColorCorrectionEffect: failed to create the uniform buffer.");
+  DrawResources resources = {};
+  if (!CreateDrawResources(gpu, pipeline, params, &resources)) {
     return DrawOriginal(encoder, inputTextures, std::move(outputTexture));
   }
-  auto* rawParams = static_cast<ParamsUBO*>(uniformBuffer->map());
-  if (rawParams == nullptr) {
-    LOGE("ImageColorCorrectionEffect: failed to map the uniform buffer.");
-    return DrawOriginal(encoder, inputTextures, std::move(outputTexture));
-  }
-  rawParams->exposure = params.exposure;
-  rawParams->contrast = params.contrast;
-  rawParams->saturation = params.saturation;
-  rawParams->temperature = params.temperature;
-  rawParams->tint = params.tint;
-  rawParams->highlights = params.highlights;
-  rawParams->shadows = params.shadows;
-  rawParams->padding = 0;
-  uniformBuffer->unmap();
 
   if (inputTexture->width() != outputTexture->width() ||
       inputTexture->height() != outputTexture->height()) {
     LOGE("ImageColorCorrectionEffect: size mismatch between input (%dx%d) and output (%dx%d).",
          inputTexture->width(), inputTexture->height(), outputTexture->width(),
          outputTexture->height());
-  }
-
-  // Full screen quad as a triangle strip: bottom-left, bottom-right, top-left, top-right. Both
-  // NDC and texture coordinates use the OpenGL convention (origin at the bottom left); tgfx flips
-  // the output texture on its own, so no extra flip belongs here.
-  static constexpr float VERTICES[16] = {
-      -1.0f, -1.0f, 0.0f, 0.0f,  // bottom-left
-      1.0f,  -1.0f, 1.0f, 0.0f,  // bottom-right
-      -1.0f, 1.0f,  0.0f, 1.0f,  // top-left
-      1.0f,  1.0f,  1.0f, 1.0f,  // top-right
-  };
-  auto vertexBuffer = gpu->createBuffer(sizeof(VERTICES), tgfx::GPUBufferUsage::VERTEX);
-  if (vertexBuffer == nullptr) {
-    LOGE("ImageColorCorrectionEffect: failed to create the vertex buffer.");
-    return DrawOriginal(encoder, inputTextures, std::move(outputTexture));
-  }
-  auto* vertexData = vertexBuffer->map();
-  if (vertexData == nullptr) {
-    LOGE("ImageColorCorrectionEffect: failed to map the vertex buffer.");
-    return DrawOriginal(encoder, inputTextures, std::move(outputTexture));
-  }
-  std::memcpy(vertexData, VERTICES, sizeof(VERTICES));
-  vertexBuffer->unmap();
-
-  tgfx::SamplerDescriptor samplerDesc(tgfx::AddressMode::ClampToEdge,
-                                      tgfx::AddressMode::ClampToEdge, tgfx::FilterMode::Linear,
-                                      tgfx::FilterMode::Linear, tgfx::MipmapMode::None);
-  auto sampler = gpu->createSampler(samplerDesc);
-  if (sampler == nullptr) {
-    LOGE("ImageColorCorrectionEffect: failed to create the sampler.");
-    return DrawOriginal(encoder, inputTextures, std::move(outputTexture));
   }
 
   tgfx::RenderPassDescriptor renderPassDesc(outputTexture, tgfx::LoadAction::Clear,
@@ -339,10 +359,10 @@ bool ImageColorCorrectionEffect::onDraw(
     LOGE("ImageColorCorrectionEffect: failed to begin the render pass.");
     return DrawOriginal(encoder, inputTextures, std::move(outputTexture));
   }
-  renderPass->setPipeline(pipeline);
-  renderPass->setVertexBuffer(0, vertexBuffer);
-  renderPass->setUniformBuffer(0, uniformBuffer, 0, uniformBuffer->size());
-  renderPass->setTexture(0, inputTexture, sampler);
+  renderPass->setPipeline(resources.pipeline);
+  renderPass->setVertexBuffer(0, resources.vertexBuffer);
+  renderPass->setUniformBuffer(0, resources.uniformBuffer, 0, resources.uniformBuffer->size());
+  renderPass->setTexture(0, inputTexture, resources.sampler);
   renderPass->draw(tgfx::PrimitiveType::TriangleStrip, 4);
   renderPass->end();
   return true;

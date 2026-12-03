@@ -37,6 +37,22 @@ constexpr char HEX_DIGITS[] = "0123456789abcdef";
 // Historical path suffix: seven parameters, each an 8 character hex string of its float bits.
 constexpr size_t LEGACY_KEY_LENGTH = COLOR_CORRECTION_VALUE_COUNT * 8;
 
+bool HexDigitValue(char character, uint32_t* value) {
+  if (character >= '0' && character <= '9') {
+    *value = static_cast<uint32_t>(character - '0');
+    return true;
+  }
+  if (character >= 'a' && character <= 'f') {
+    *value = static_cast<uint32_t>(character - 'a' + 10);
+    return true;
+  }
+  if (character >= 'A' && character <= 'F') {
+    *value = static_cast<uint32_t>(character - 'A' + 10);
+    return true;
+  }
+  return false;
+}
+
 // Parses one decimal float without going through the locale dependent std::strtof. Non-numeric
 // spellings such as "nan" or "inf" are rejected here, which is what turns them into Invalid.
 bool ParseFloatToken(const std::string& text, float* result) {
@@ -186,13 +202,11 @@ bool DecodeHexFloat(const std::string& text, float* result) {
   }
   uint32_t encoded = 0;
   for (auto character : text) {
-    const char* digit = std::strchr(HEX_DIGITS, character >= 'A' && character <= 'F'
-                                                    ? static_cast<char>(character - 'A' + 'a')
-                                                    : character);
-    if (digit == nullptr) {
+    uint32_t value = 0;
+    if (!HexDigitValue(character, &value)) {
       return false;
     }
-    encoded = (encoded << 4) | static_cast<uint32_t>(digit - HEX_DIGITS);
+    encoded = (encoded << 4) | value;
   }
   std::memcpy(result, &encoded, sizeof(*result));
   return true;

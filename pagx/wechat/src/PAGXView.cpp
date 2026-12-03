@@ -662,9 +662,9 @@ bool PAGXView::commitUploadedImage(const PendingUpload& upload, unsigned texture
   // The pattern matrix depends on the pixel size of the image it samples, so it has to be refreshed
   // before the runtime image is installed, not after: the in-place refresh triggered by the
   // injection reads the matrix that is current at that moment.
-  ResolveImagePatternMatricesByFilePath(document.get(), upload.filePath, &imageOriginalSizes,
-                                        static_cast<float>(tgfxImage->width()),
-                                        static_cast<float>(tgfxImage->height()));
+  auto matrixUpdate = ResolveImagePatternMatricesByFilePath(
+      document.get(), upload.filePath, &imageOriginalSizes, static_cast<float>(tgfxImage->width()),
+      static_cast<float>(tgfxImage->height()));
   auto refs = document->getImageNodesByFilePath(upload.filePath);
   InjectSource source = {};
   source.original = pagImage;
@@ -672,7 +672,9 @@ bool PAGXView::commitUploadedImage(const PendingUpload& upload, unsigned texture
   auto result = InjectCorrectedImages(refs, source);
   LogInjectOutcome("flushPendingUploads", upload.filePath, result);
   if (result.outcome() == InjectOutcome::NotApplied) {
-    // Nothing was written, so the previous entry keeps both its payload and its accounting.
+    // Nothing was installed, so restore the matrices refreshed for the rejected upload and keep the
+    // previous entry's payload and accounting.
+    matrixUpdate.rollback();
     return false;
   }
   const bool isFull = upload.quality == ImageQuality::Full;
