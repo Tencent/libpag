@@ -419,23 +419,26 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
     std::string clipId = resolveUrl(clipPathAttr);
     auto clipIt = _defs.find(clipId);
     if (clipIt != _defs.end()) {
-      // Check if the clipPath is a single full-canvas rect, which has no visual effect.
-      bool isFullCanvasClip = false;
       auto clipElement = clipIt->second;
       auto firstChild = clipElement->getFirstChild();
-      if (firstChild && !firstChild->getNextSibling() && firstChild->name == "rect") {
-        std::string rectTransform = getAttribute(firstChild, "transform");
-        if (rectTransform.empty()) {
-          float cx = parseLength(getAttribute(firstChild, "x"), _viewBoxWidth);
-          float cy = parseLength(getAttribute(firstChild, "y"), _viewBoxHeight);
-          float cw = parseLength(getAttribute(firstChild, "width"), _viewBoxWidth);
-          float ch = parseLength(getAttribute(firstChild, "height"), _viewBoxHeight);
-          if (cx <= 0 && cy <= 0 && cw >= _viewBoxWidth && ch >= _viewBoxHeight) {
-            isFullCanvasClip = true;
-          }
+      // A single plain rect keeps clipping as scrollRect: it round-trips as frame clipping, while
+      // turning it into a mask would either be dropped when visually a no-op or lose editability.
+      bool mappedToScrollRect = false;
+      if (firstChild && !firstChild->getNextSibling() && firstChild->name == "rect" &&
+          getAttribute(firstChild, "transform").empty() && getAttribute(firstChild, "rx").empty() &&
+          getAttribute(firstChild, "ry").empty() &&
+          getAttribute(clipElement, "clipPathUnits") != "objectBoundingBox") {
+        float cx = parseLength(getAttribute(firstChild, "x"), _viewBoxWidth);
+        float cy = parseLength(getAttribute(firstChild, "y"), _viewBoxHeight);
+        float cw = parseLength(getAttribute(firstChild, "width"), _viewBoxWidth);
+        float ch = parseLength(getAttribute(firstChild, "height"), _viewBoxHeight);
+        if (cw > 0 && ch > 0) {
+          layer->hasScrollRect = true;
+          layer->scrollRect = Rect::MakeXYWH(cx, cy, cw, ch);
+          mappedToScrollRect = true;
         }
       }
-      if (!isFullCanvasClip) {
+      if (!mappedToScrollRect) {
         // Convert clipPath element to a mask layer.
         auto clipLayer = convertMaskElement(clipElement, inheritedStyle);
         if (clipLayer) {

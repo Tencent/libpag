@@ -1007,6 +1007,39 @@ PAGX_TEST(PAGXSVGTest, SVGImport_MaskAndClipPathWrapsLayer) {
 }
 
 /**
+ * Test SVG import: a clipPath that is a single plain rect maps to the layer's scrollRect, keeping
+ * frame clipping semantics across import/export instead of dropping it as a visual no-op.
+ */
+PAGX_TEST(PAGXSVGTest, SVGImport_RectClipPathMapsToScrollRect) {
+  std::string svg =
+      "<svg width=\"120\" height=\"90\" viewBox=\"0 0 120 90\">"
+      "<defs><clipPath id=\"c0\"><rect width=\"120\" height=\"90\"/></clipPath></defs>"
+      "<g clip-path=\"url(#c0)\">"
+      "<rect width=\"40\" height=\"30\" fill=\"#EF4444\"/>"
+      "</g></svg>";
+  auto doc = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(doc, nullptr);
+  pagx::Layer* clipped = nullptr;
+  for (auto* layer : doc->layers) {
+    if (layer->hasScrollRect) {
+      clipped = layer;
+      break;
+    }
+    for (auto* child : layer->children) {
+      if (child->hasScrollRect) {
+        clipped = child;
+        break;
+      }
+    }
+    if (clipped != nullptr) break;
+  }
+  ASSERT_NE(clipped, nullptr);
+  EXPECT_FLOAT_EQ(clipped->scrollRect.width, 120.0f);
+  EXPECT_FLOAT_EQ(clipped->scrollRect.height, 90.0f);
+  EXPECT_EQ(clipped->mask, nullptr);
+}
+
+/**
  * Test SVG import: a clipPath may instantiate geometry through <use>, and the referenced element
  * may live in a nested <defs> rather than a root-level one. SVG href resolution is document-wide;
  * limiting shape lookup to the root defs table produces an empty mask that clips everything out.
