@@ -2142,7 +2142,8 @@ static void AddBoundedSample(std::set<Frame>& times, Frame t, Frame limit) {
 // first out-of-window crossing as "every later one is out too" dropped all the reachable switches
 //. The band is clipped to the values the segment actually reaches inside the window, and a
 // probe budget keeps an absurd range from guessing.
-std::vector<Frame> ValueCrossingFrames(double v0, double v1, Frame t0, Frame t1, Frame limit) {
+std::vector<Frame> ValueCrossingFrames(const Channel* channel, double v0, double v1, Frame t0,
+                                       Frame t1, Frame limit) {
   std::vector<Frame> frames = {};
   if (v0 == v1) {
     return frames;
@@ -2156,16 +2157,44 @@ std::vector<Frame> ValueCrossingFrames(double v0, double v1, Frame t0, Frame t1,
   const double reachableValue = v0 + (v1 - v0) * reachable;
   const double lo = std::min(v0, reachableValue);
   const double hi = std::max(v0, reachableValue);
+  const bool ascending = reachableValue >= v0;
   constexpr int kMaxCrossingProbes = 512;
   int probes = 0;
   for (double boundary = std::floor(lo) + 1.0; boundary < hi && probes < kMaxCrossingProbes;
        boundary += 1.0, ++probes) {
-    const double ratio = (boundary - v0) / (v1 - v0);
-    const Frame crossing = t0 + static_cast<Frame>(ratio * span);
-    if (crossing < 0 || crossing > limit) {
+    // Solve on the channel's own evaluator instead of assuming the value is linear in time: an eased
+    // segment reaches the same integer at a different frame, and pinning the step at the linear
+    // estimate switched the outline early or late. Bisection over whole frames costs log2(span)
+    // evaluations per boundary and adds no stop of its own.
+    if (channel == nullptr) {
+      // No bound channel to ask (the caller only has the key values): keep the linear estimate.
+      const double ratio = (boundary - v0) / (v1 - v0);
+      const Frame crossing = t0 + static_cast<Frame>(ratio * span);
+      if (crossing >= 0 && crossing <= limit) {
+        frames.push_back(crossing);
+      }
       continue;
     }
-    frames.push_back(crossing);
+    auto passes = [&](Frame frame) {
+      const double value = EvalFloatChannel(channel, frame, static_cast<float>(v0));
+      return ascending ? value >= boundary : value <= boundary;
+    };
+    Frame low = t0;
+    Frame high = std::min(limit, t1);
+    if (high < low || !passes(high)) {
+      continue;
+    }
+    while (low < high) {
+      const Frame mid = low + (high - low) / 2;
+      if (passes(mid)) {
+        high = mid;
+      } else {
+        low = mid + 1;
+      }
+    }
+    if (low >= 0 && low <= limit) {
+      frames.push_back(low);
+    }
   }
   return frames;
 }
@@ -2406,8 +2435,8 @@ BundleChannelSet CollectBundleChannels(
       if (v1 == v0) {
         continue;
       }
-      for (Frame crossing :
-           ValueCrossingFrames(v0, v1, keys[k].time, keys[k + 1].time, samplingLimit)) {
+      for (Frame crossing : ValueCrossingFrames(result.starPointCountCh, v0, v1, keys[k].time,
+                                                keys[k + 1].time, samplingLimit)) {
         // Hold the old point count up to the crossing, then switch: CSS would otherwise morph the
         // two outlines into each other across the whole interval.
         AddBoundedSample(result.keyTimes, crossing - kCrossingEpsilon, samplingLimit);
@@ -2463,7 +2492,7 @@ BundleChannelSet CollectBundleChannels(
       // frame right after the key already shows the shifted layout.
       AddBoundedSample(result.keyTimes, keys[k].time + kCrossingEpsilon, samplingLimit);
       for (Frame crossing :
-           ValueCrossingFrames(v0, v1, keys[k].time, keys[k + 1].time, samplingLimit)) {
+           ValueCrossingFrames(nullptr, v0, v1, keys[k].time, keys[k + 1].time, samplingLimit)) {
         AddBoundedSample(result.keyTimes, crossing, samplingLimit);
         AddBoundedSample(result.keyTimes, crossing + kCrossingEpsilon, samplingLimit);
       }

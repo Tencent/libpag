@@ -5229,6 +5229,51 @@ CLI_TEST(PAGXHtmlTest, AnimationMatrixMixedPivotSegmentsFallBackToLinear) {
   EXPECT_NE(html.find("translate(320px, -120px)"), std::string::npos) << html;
 }
 
+// A point-count step lands where the channel's own evaluator passes the integer, not where a linear
+// reading of the segment would put it: with an ease-in the outline has to switch later than the
+// midpoint of the segment, and pinning it at the linear estimate switched it too early.
+CLI_TEST(PAGXHtmlTest, AnimationPointCountStepFollowsTheEasedValue) {
+  auto exportWithEase = [](bool eased) {
+    std::string keys = eased ? R"(<Key time="0" value="3" interpolation="bezier" bezierOut="0.9,0"/>
+            <Key time="60" value="9" bezierIn="0.1,1"/>)"
+                             : R"(<Key time="0" value="3" interpolation="linear"/>
+            <Key time="60" value="9"/>)";
+    std::string xml = R"(<pagx width="320" height="200">
+    <Layer left="0" right="0" top="0" bottom="0">
+      <Rectangle left="0" right="0" top="0" bottom="0"/>
+      <Fill color="#F8FAFC"/>
+    </Layer>
+    <Layer left="0" right="0" top="0" bottom="0">
+      <Polystar id="star" position="160,100" type="star" pointCount="3" outerRadius="70"
+                innerRadius="30" rotation="-90"/>
+      <Fill color="#B91C1C"/>
+    </Layer>
+    <Animations>
+      <Animation id="grow" duration="60" frameRate="60" loop="once">
+        <Object target="star">
+          <Channel name="pointCount" type="float">)" +
+                      keys + R"(
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+    pagx::HTMLExportOptions options;
+    options.extractStyleSheet = false;
+    return LoadXMLAndConvert(xml, options);
+  };
+
+  auto linear = exportWithEase(false);
+  auto eased = exportWithEase(true);
+  ASSERT_FALSE(linear.empty());
+  ASSERT_FALSE(eased.empty());
+  // 3 -> 9 over 60 frames: the first integer sits at one sixth of the segment, so the step pair is
+  // pinned around frame 10 (15% and 18.33%).
+  EXPECT_NE(linear.find("15%"), std::string::npos) << linear;
+  // The ease-in keeps the value near 3 for most of the segment, so that pair must be gone.
+  EXPECT_EQ(eased.find("15%"), std::string::npos) << eased;
+}
+
 // A mask path can sit inside a Group, and a Group bakes its own matrix into everything it paints.
 // The lookup used to scan only the mask layer's own contents, so such a path came back as "not
 // found" and its rebuilt `d` was emitted without the Group's offset.
