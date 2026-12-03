@@ -16,6 +16,7 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "pagx/html/FontSignature.h"
+#include "pagx/LayoutContext.h"
 #include "pagx/html/HTMLWriter.h"
 #include "pagx/nodes/Element.h"
 #include "pagx/nodes/Group.h"
@@ -48,15 +49,33 @@ static float LayoutFontSizeOfBoxText(const TextBox* textBox, const Text* text) {
   return text->layoutFontSize();
 }
 
-static FontSignature SignatureOfText(const Text* text, float layoutFontSize) {
+static FontSignature SignatureOfText(const Text* text, float layoutFontSize,
+                                     LayoutContext* layoutContext) {
   auto sig = SignatureOf(text);
   if (layoutFontSize > 0.0f) {
     sig.renderFontSize = layoutFontSize;
   }
+  sig.fontFamily = ResolvedFontFamily(text, layoutContext);
   return sig;
 }
 
+std::string ResolvedFontFamily(const Text* text, LayoutContext* layoutContext) {
+  if (layoutContext == nullptr) {
+    return text->fontFamily;
+  }
+  // Name the typeface the shaper starts with. When the authored family resolved it is the same
+  // name; when it did not, the browser would otherwise substitute a different face than the
+  // native renderer, and this family lets its per-character fallback start from the same place.
+  auto resolved = text->layoutFontFamily();
+  return resolved.empty() ? text->fontFamily : resolved;
+}
+
 FontSignature CollectUniformSignature(const std::vector<Element*>& contents) {
+  return CollectUniformSignature(contents, nullptr);
+}
+
+FontSignature CollectUniformSignature(const std::vector<Element*>& contents,
+                                      LayoutContext* layoutContext) {
   std::vector<const Text*> texts = {};
   // Parallel to texts: the laid-out font size for legacy box text, 0 for every other Text.
   std::vector<float> layoutFontSizes = {};
@@ -120,9 +139,9 @@ FontSignature CollectUniformSignature(const std::vector<Element*>& contents) {
     return {};
   }
 
-  auto sig = SignatureOfText(texts[0], layoutFontSizes[0]);
+  auto sig = SignatureOfText(texts[0], layoutFontSizes[0], layoutContext);
   for (size_t i = 1; i < texts.size(); i++) {
-    if (!sig.equals(SignatureOfText(texts[i], layoutFontSizes[i]))) {
+    if (!sig.equals(SignatureOfText(texts[i], layoutFontSizes[i], layoutContext))) {
       return {};
     }
   }

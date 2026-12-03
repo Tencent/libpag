@@ -394,9 +394,12 @@ std::string HTMLWriter::buildTextBoxSpanStyle(const Text* text, const Fill* fill
   bool fontHoisted =
       !_ctx->fontHoistSignature.fontFamily.empty() || _ctx->fontHoistSignature.renderFontSize > 0;
   if (!fontHoisted) {
-    if (!text->fontFamily.empty()) {
+    // Name the family the native renderer actually used: a missing authored family would
+    // otherwise let Chromium substitute a different face than tgfx's fallback.
+    auto family = ResolvedFontFamily(text, _ctx->layoutContext);
+    if (!family.empty()) {
       if (!style.empty()) style += ';';
-      style += "font-family:'" + EscapeCssFontFamily(text->fontFamily) + "'";
+      style += "font-family:'" + EscapeCssFontFamily(family) + "'";
     }
     if (!style.empty()) style += ';';
     style += "font-size:" + CssFloatToString(fontSize) + "px";
@@ -1183,6 +1186,7 @@ bool HTMLWriter::renderLegacyTextBoxLines(HTMLBuilder& out, const TextBox* tb, b
     auto signature = SignatureOf(firstText);
     signature.renderFontSize = fontSize;
     signature.letterSpacing = 0.0f;
+    signature.fontFamily = ResolvedFontFamily(firstText, _ctx->layoutContext);
     lineStyle += ";" + FontSignatureToCss(signature);
     if (firstText->fauxBold) {
       lineStyle += ";font-weight:bold";
@@ -1315,18 +1319,55 @@ void HTMLWriter::renderTextBoxWithSpans(HTMLBuilder& out, const TextBox* tb) {
   // reproduce the vertical case because the box height is also `max-content`. Shift the
   // entire box with `transform:translate(-X%, -Y%)` so the anchor lands on the correct
   // glyph edge — -50% for Center/Middle, -100% for End/Far.
-  bool widthAnchor =
-      !std::isnan(tb->width) && tb->width == 0.0f && tb->textAlign != TextAlign::Start;
-  bool heightAnchor =
-      !std::isnan(tb->height) && tb->height == 0.0f && tb->paragraphAlign != ParagraphAlign::Near;
-  if (widthAnchor || heightAnchor) {
+  // A zero or auto-sized axis anchors the text at the box origin: the layout centers or
+  // right-aligns the glyphs around position, while the emitted box grows from the origin
+  // (max-content). Shift the whole box by its own size to reproduce that anchor.
+  bool widthAnchor = ((!std::isnan(tb->width) && tb->width == 0.0f) || !layoutW) &&
+                     tb->textAlign != TextAlign::Start;
+  bool heightAnchor = ((!std::isnan(tb->height) && tb->height == 0.0f) || !layoutH) &&
+                      tb->paragraphAlign != ParagraphAlign::Near;
+  // An alphabetic baseline anchors position.y on the first line's baseline, while the CSS line
+  // box puts that baseline halfLeading + ascent below the box top. Lift the content by the
+  // difference so the first baseline lands on the origin.
+  float alphabeticOffset = 0.0f;
+  const Text* anchorText = nullptr;
+  {
+    std::vector<TBSpan> anchorSpans = {};
+    CollectTextBoxSpans(tb, &anchorSpans);
+    if (!anchorSpans.empty()) {
+      anchorText = anchorSpans.front().text;
+    }
+  }
+  if (anchorText != nullptr && anchorText->baseline == TextBaseline::Alphabetic) {
+    auto* firstText = anchorText;
+    float ascent = 0.0f;
+    float descent = 0.0f;
+    if (firstText->glyphData != nullptr && !firstText->glyphData->layoutRuns.empty()) {
+      auto metrics = firstText->glyphData->layoutRuns.front().font.getMetrics();
+      ascent = -metrics.ascent;
+      descent = metrics.descent;
+    }
+    if (ascent > 0.0f) {
+      float anchorLineHeight = tb->lineHeight > 0.0f ? tb->lineHeight : ascent + descent;
+      alphabeticOffset = (anchorLineHeight - (ascent + descent)) / 2.0f + ascent;
+    }
+  }
+  if (widthAnchor || heightAnchor || alphabeticOffset != 0.0f) {
     std::string tx = "0";
     std::string ty = "0";
     if (widthAnchor) {
       tx = (tb->textAlign == TextAlign::Center) ? "-50%" : "-100%";
     }
+    std::string tyPart;
     if (heightAnchor) {
-      ty = (tb->paragraphAlign == ParagraphAlign::Middle) ? "-50%" : "-100%";
+      tyPart = (tb->paragraphAlign == ParagraphAlign::Middle) ? "-50%" : "-100%";
+    }
+    if (alphabeticOffset != 0.0f) {
+      auto px = CssFloatToString(-alphabeticOffset) + "px";
+      tyPart = tyPart.empty() ? px : "calc(" + tyPart + " + " + px + ")";
+    }
+    if (!tyPart.empty()) {
+      ty = tyPart;
     }
     style += ";transform:translate(" + tx + "," + ty + ")";
   }
@@ -2816,7 +2857,7 @@ void HTMLWriter::writeLayer(HTMLBuilder& out, const Layer* layer, float parentAl
   FontSignature fontSig = {};
   bool fontHoisted = false;
   if (style.find("font-") == std::string::npos) {
-    fontSig = CollectUniformSignature(layer->contents);
+    fontSig = CollectUniformSignature(layer->contents, _ctx->layoutContext);
     if (!fontSig.fontFamily.empty() || fontSig.renderFontSize > 0) {
       std::string fontCss = FontSignatureToCss(fontSig);
       if (!fontCss.empty()) {

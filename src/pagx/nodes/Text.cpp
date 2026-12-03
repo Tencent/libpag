@@ -97,4 +97,14 @@ float Text::layoutFontSize() const {
   return glyphData->layoutRuns.front().font.getSize();
 }
 
+std::string Text::layoutFontFamily() const {
+  if (glyphData == nullptr || glyphData->layoutRuns.empty()) {
+    return {};
+  }
+  // The first run names the face the shaper starts with; the browser then applies its own
+  // per-character fallback from there, which mirrors how tgfx fell back for the rest.
+  auto typeface = glyphData->layoutRuns.front().font.getTypeface();
+  return typeface != nullptr ? typeface->fontFamily() : std::string();
+}
+
 }  // namespace pagx

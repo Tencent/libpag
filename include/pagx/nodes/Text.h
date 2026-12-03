@@ -148,6 +148,14 @@ class Text : public Element, public LayoutNode {
    */
   float layoutFontSize() const;
 
+  /**
+   * Returns the font family of the first shaped run from the last layout pass. It differs from
+   * fontFamily when the authored family could not be resolved and the shaper fell back to another
+   * face; the browser then applies its own per-character fallback from that family.
+   * Returns an empty string when the text has not been laid out yet or no typeface is recorded.
+   */
+  std::string layoutFontFamily() const;
+
   NodeType nodeType() const override {
     return NodeType::Text;
   }

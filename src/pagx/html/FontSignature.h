@@ -27,6 +27,7 @@ namespace pagx {
 class Text;
 class TextBox;
 class Element;
+class LayoutContext;
 
 /**
  * Captures the font-related attributes of a Text node that are safe to hoist to a parent Layer
@@ -66,6 +67,17 @@ struct FontSignature {
 FontSignature SignatureOf(const Text* text);
 
 /**
+ * Returns the font family the export should name for a Text. When the authored family resolves in
+ * the document's font config the authored name is kept; otherwise it returns the family the shaper
+ * actually fell back to, so the browser does not substitute a different face than the native
+ * renderer (on macOS a missing CJK family falls back to Noto Sans SC in tgfx while Chromium would
+ * pick Songti or PingFang for the same CSS).
+ * @param text the Text node to resolve.
+ * @param layoutContext the export's layout context; null keeps the authored family.
+ */
+std::string ResolvedFontFamily(const Text* text, LayoutContext* layoutContext);
+
+/**
  * Scans a Layer's direct children for Text nodes that render as HTML <span> elements and
  * returns their uniform FontSignature if all of them share the same signature. Returns an
  * empty (default-constructed) FontSignature when the children have no Text nodes, when the
@@ -75,6 +87,13 @@ FontSignature SignatureOf(const Text* text);
  * children are penetrated — their inner Text elements participate in the signature comparison.
  */
 FontSignature CollectUniformSignature(const std::vector<Element*>& contents);
+
+/**
+ * Same as above, resolving each Text's emitted family through the layout context so a hoisted
+ * layer font names the family the native renderer actually used.
+ */
+FontSignature CollectUniformSignature(const std::vector<Element*>& contents,
+                                      LayoutContext* layoutContext);
 
 /**
  * Converts a FontSignature into a CSS declaration string (e.g. "font-family:'Arial';font-size:16px").

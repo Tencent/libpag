@@ -320,6 +320,30 @@ CLI_TEST(PAGXHtmlTest, LayerTransformXY) {
   EXPECT_NE(html.find("top: 50px"), std::string::npos);
 }
 
+CLI_TEST(PAGXHtmlTest, AutoSizedAlphabeticTextBoxAnchorsAtOrigin) {
+  // A text box without a declared size anchors its text at the origin: a centered box shifts
+  // left by half its content width, and an alphabetic baseline lifts the first line so the
+  // baseline lands on the box origin instead of the CSS first baseline.
+  std::string xml =
+      "<pagx width=\"400\" height=\"200\">"
+      "  <Layer width=\"400\" height=\"200\">"
+      "    <Layer x=\"200\" y=\"100\">"
+      "      <TextBox textAlign=\"center\" lineHeight=\"125\">"
+      "        <Text text=\"Alpha\" fontFamily=\"Arial\" fontSize=\"36\" baseline=\"alphabetic\"/>"
+      "        <Fill color=\"#FFFFFF\"/>"
+      "      </TextBox>"
+      "    </Layer>"
+      "  </Layer>"
+      "</pagx>";
+  auto html = LoadXMLAndConvert(xml);
+  ASSERT_FALSE(html.empty());
+  auto shift = html.find("transform:translate(-50%,");
+  ASSERT_NE(shift, std::string::npos);
+  auto px = html.find("px)", shift);
+  ASSERT_NE(px, std::string::npos);
+  EXPECT_NE(html.find(",-", shift), std::string::npos);
+}
+
 CLI_TEST(PAGXHtmlTest, LayerAnchorComposesIntoTransform) {
   // Layer.anchor is part of the decomposed transform; the export must apply it or the content
   // sits at the unanchored position (migrated documents rely on it heavily).
