@@ -30,6 +30,7 @@
 #include "tgfx/core/ImageInfo.h"
 #include "tgfx/core/Pixmap.h"
 #include "tgfx/core/Surface.h"
+#include "utils/TestUtils.h"
 
 namespace pag {
 namespace {
@@ -55,13 +56,13 @@ pagx::ColorCorrection MakeCorrection(float exposure, float contrast, float satur
   return correction;
 }
 
-std::shared_ptr<tgfx::Image> MakeImage(const std::vector<RGB>& pixels) {
+std::shared_ptr<tgfx::Image> MakeImage(const std::vector<RGB>& pixels, uint8_t alpha = 255) {
   std::vector<uint8_t> bytes(PIXEL_COUNT * 4);
   for (size_t i = 0; i < pixels.size(); ++i) {
-    bytes[i * 4 + 0] = pixels[i].r;
-    bytes[i * 4 + 1] = pixels[i].g;
-    bytes[i * 4 + 2] = pixels[i].b;
-    bytes[i * 4 + 3] = 255;
+    bytes[i * 4 + 0] = static_cast<uint8_t>((pixels[i].r * alpha + 127) / 255);
+    bytes[i * 4 + 1] = static_cast<uint8_t>((pixels[i].g * alpha + 127) / 255);
+    bytes[i * 4 + 2] = static_cast<uint8_t>((pixels[i].b * alpha + 127) / 255);
+    bytes[i * 4 + 3] = alpha;
   }
   auto info = tgfx::ImageInfo::Make(IMAGE_SIZE, IMAGE_SIZE, tgfx::ColorType::RGBA_8888,
                                     tgfx::AlphaType::Premultiplied);
@@ -98,7 +99,6 @@ std::vector<RGB> MakeQuadrants() {
   return pixels;
 }
 
-
 /**
  * Draws the image 1:1 onto a fresh surface and reads the result back as RGBA8888. Returns an empty
  * vector when the surface or the readback is unavailable, which the callers treat as a hard error
@@ -108,28 +108,30 @@ std::vector<uint8_t> Render(const std::shared_ptr<tgfx::Image>& image, tgfx::Con
   if (image == nullptr || context == nullptr) {
     return {};
   }
-  auto surface = tgfx::Surface::Make(context, IMAGE_SIZE, IMAGE_SIZE);
+  const int width = image->width();
+  const int height = image->height();
+  auto surface = tgfx::Surface::Make(context, width, height);
   if (surface == nullptr) {
     return {};
   }
   surface->getCanvas()->clear(tgfx::Color::Transparent());
   surface->getCanvas()->drawImage(image, 0.0f, 0.0f);
-  auto bitmap = tgfx::Bitmap(IMAGE_SIZE, IMAGE_SIZE, false, false);
+  auto bitmap = tgfx::Bitmap(width, height, false, false);
   tgfx::Pixmap pixmap(bitmap);
   if (!surface->readPixels(pixmap.info(), pixmap.writablePixels())) {
     return {};
   }
-  auto info = tgfx::ImageInfo::Make(IMAGE_SIZE, IMAGE_SIZE, tgfx::ColorType::RGBA_8888,
+  auto info = tgfx::ImageInfo::Make(width, height, tgfx::ColorType::RGBA_8888,
                                     tgfx::AlphaType::Premultiplied);
-  std::vector<uint8_t> bytes(PIXEL_COUNT * 4);
+  std::vector<uint8_t> bytes(static_cast<size_t>(width * height) * 4);
   if (!pixmap.readPixels(info, bytes.data())) {
     return {};
   }
   return bytes;
 }
 
-int ChannelAt(const std::vector<uint8_t>& pixels, int x, int y, int channel) {
-  return pixels[static_cast<size_t>((y * IMAGE_SIZE + x) * 4 + channel)];
+int ChannelAt(const std::vector<uint8_t>& pixels, int width, int x, int y, int channel) {
+  return pixels[static_cast<size_t>((y * width + x) * 4 + channel)];
 }
 
 /// Index of the closest quadrant colour, so callers can compare corners between two renders.
@@ -163,16 +165,18 @@ PAG_TEST(PAGXImageCorrectionRenderTest, TextureBackedSourceStaysUsable) {
   }
   auto* context = deviceLock.context();
 
+  auto source = MakeImage(MakeSolid(128, 128, 128));
+  ASSERT_TRUE(source != nullptr);
   auto surface = tgfx::Surface::Make(context, IMAGE_SIZE, IMAGE_SIZE);
   ASSERT_TRUE(surface != nullptr);
-  surface->getCanvas()->clear(tgfx::Color::Red());
+  surface->getCanvas()->drawImage(source, 0.0f, 0.0f);
   auto textureBacked = surface->makeImageSnapshot();
   ASSERT_TRUE(textureBacked != nullptr);
   if (!textureBacked->isTextureBacked()) {
     GTEST_SKIP() << "the backend did not hand back a texture backed snapshot";
   }
 
-  auto corrected = pagx::ApplyColorCorrection(textureBacked, MakeCorrection(0.2f, 0, 0));
+  auto corrected = pagx::ApplyColorCorrection(textureBacked, MakeCorrection(0.5f, 0, 0));
   ASSERT_TRUE(corrected != nullptr);
   // This is what LayerBuilder asks for. A texture backed chain cannot build a mip chain, so the
   // call has to report that instead of returning a broken image.
@@ -180,6 +184,15 @@ PAG_TEST(PAGXImageCorrectionRenderTest, TextureBackedSourceStaysUsable) {
   // The pre-fix bug surfaced exactly here: an empty source crashed on the first width() dispatch.
   EXPECT_EQ(corrected->width(), IMAGE_SIZE);
   EXPECT_EQ(corrected->height(), IMAGE_SIZE);
+
+  auto base = Render(textureBacked, context);
+  auto brightened = Render(corrected, context);
+  ASSERT_FALSE(base.empty());
+  ASSERT_FALSE(brightened.empty());
+  const int x = IMAGE_SIZE / 2;
+  const int y = IMAGE_SIZE / 2;
+  EXPECT_EQ(ChannelAt(brightened, IMAGE_SIZE, x, y, 3), 255);
+  EXPECT_GT(ChannelAt(brightened, IMAGE_SIZE, x, y, 0), ChannelAt(base, IMAGE_SIZE, x, y, 0) + 40);
 }
 
 /**
@@ -212,10 +225,12 @@ PAG_TEST(PAGXImageCorrectionRenderTest, CorrectionKeepsOrientation) {
   for (const auto& center : centers) {
     const int x = center[0];
     const int y = center[1];
-    EXPECT_EQ(NearestQuadrantColor(ChannelAt(original, x, y, 0), ChannelAt(original, x, y, 1),
-                                   ChannelAt(original, x, y, 2)),
-              NearestQuadrantColor(ChannelAt(rendered, x, y, 0), ChannelAt(rendered, x, y, 1),
-                                   ChannelAt(rendered, x, y, 2)))
+    EXPECT_EQ(NearestQuadrantColor(ChannelAt(original, IMAGE_SIZE, x, y, 0),
+                                   ChannelAt(original, IMAGE_SIZE, x, y, 1),
+                                   ChannelAt(original, IMAGE_SIZE, x, y, 2)),
+              NearestQuadrantColor(ChannelAt(rendered, IMAGE_SIZE, x, y, 0),
+                                   ChannelAt(rendered, IMAGE_SIZE, x, y, 1),
+                                   ChannelAt(rendered, IMAGE_SIZE, x, y, 2)))
         << "quadrant centred at " << x << "," << y << " landed on a different source colour";
   }
 }
@@ -239,9 +254,9 @@ PAG_TEST(PAGXImageCorrectionRenderTest, SaturationMinusOneProducesGray) {
   auto rendered = Render(corrected, context);
   ASSERT_FALSE(rendered.empty());
 
-  const int r = ChannelAt(rendered, IMAGE_SIZE / 2, IMAGE_SIZE / 2, 0);
-  const int g = ChannelAt(rendered, IMAGE_SIZE / 2, IMAGE_SIZE / 2, 1);
-  const int b = ChannelAt(rendered, IMAGE_SIZE / 2, IMAGE_SIZE / 2, 2);
+  const int r = ChannelAt(rendered, IMAGE_SIZE, IMAGE_SIZE / 2, IMAGE_SIZE / 2, 0);
+  const int g = ChannelAt(rendered, IMAGE_SIZE, IMAGE_SIZE / 2, IMAGE_SIZE / 2, 1);
+  const int b = ChannelAt(rendered, IMAGE_SIZE, IMAGE_SIZE / 2, IMAGE_SIZE / 2, 2);
   const int lowest = std::min(r, std::min(g, b));
   const int highest = std::max(r, std::max(g, b));
   EXPECT_LE(highest - lowest, 3) << "expected a neutral gray, got r=" << r << " g=" << g
@@ -269,10 +284,98 @@ PAG_TEST(PAGXImageCorrectionRenderTest, PositiveExposureBrightens) {
   ASSERT_FALSE(brightened.empty());
 
   // Opaque mid gray, so every channel carries the same value and either can be compared.
-  const int baseValue = ChannelAt(base, IMAGE_SIZE / 2, IMAGE_SIZE / 2, 0);
-  const int correctedValue = ChannelAt(brightened, IMAGE_SIZE / 2, IMAGE_SIZE / 2, 0);
+  const int baseValue = ChannelAt(base, IMAGE_SIZE, IMAGE_SIZE / 2, IMAGE_SIZE / 2, 0);
+  const int correctedValue = ChannelAt(brightened, IMAGE_SIZE, IMAGE_SIZE / 2, IMAGE_SIZE / 2, 0);
   EXPECT_GT(correctedValue, baseValue + 40)
       << "exposure +0.5 must brighten mid gray, got " << baseValue << " -> " << correctedValue;
+}
+
+/**
+ * Test case: an encoded source executes the same saturation math without losing alpha. The source
+ * must contain chromatic pixels, otherwise an already-gray fixture could pass without running the
+ * shader. Alpha checks also reject a transparent output, whose zero RGB channels look gray.
+ */
+PAG_TEST(PAGXImageCorrectionRenderTest, EncodedSourceRunsCorrection) {
+  pag::DeviceLockScope deviceLock;
+  if (!static_cast<bool>(deviceLock)) {
+    GTEST_SKIP() << "no GPU device available on this platform";
+  }
+  auto* context = deviceLock.context();
+
+  auto data = ReadFile("resources/apitest/imageReplacement.png");
+  ASSERT_TRUE(data != nullptr);
+  auto source = tgfx::Image::MakeFromEncoded(data);
+  ASSERT_TRUE(source != nullptr);
+  auto corrected = pagx::ApplyColorCorrection(source, MakeCorrection(0, 0, -1.0f));
+  ASSERT_TRUE(corrected != nullptr);
+  auto original = Render(source, context);
+  auto rendered = Render(corrected, context);
+  ASSERT_FALSE(original.empty());
+  ASSERT_EQ(rendered.size(), original.size());
+
+  bool hasChromaticPixel = false;
+  for (size_t offset = 0; offset < original.size(); offset += 4) {
+    if (original[offset + 3] == 0) {
+      continue;
+    }
+    const int r = original[offset];
+    const int g = original[offset + 1];
+    const int b = original[offset + 2];
+    if (std::max(r, std::max(g, b)) - std::min(r, std::min(g, b)) > 16) {
+      hasChromaticPixel = true;
+      break;
+    }
+  }
+  ASSERT_TRUE(hasChromaticPixel);
+
+  for (size_t offset = 0; offset < rendered.size(); offset += 4) {
+    ASSERT_EQ(rendered[offset + 3], original[offset + 3]);
+    if (original[offset + 3] == 0) {
+      continue;
+    }
+    const int r = rendered[offset];
+    const int g = rendered[offset + 1];
+    const int b = rendered[offset + 2];
+    ASSERT_LE(std::max(r, std::max(g, b)) - std::min(r, std::min(g, b)), 3)
+        << "encoded source did not become gray at pixel " << offset / 4;
+  }
+}
+
+/**
+ * Test case: positive exposure remains monotonic on premultiplied low-alpha inputs. This catches
+ * unpremultiply precision failures that turn quantized color channels into dark speckles.
+ */
+PAG_TEST(PAGXImageCorrectionRenderTest, LowAlphaPremultipliedInputStaysStable) {
+  pag::DeviceLockScope deviceLock;
+  if (!static_cast<bool>(deviceLock)) {
+    GTEST_SKIP() << "no GPU device available on this platform";
+  }
+  auto* context = deviceLock.context();
+
+  constexpr uint8_t alphas[] = {16, 32, 64};
+  for (auto alpha : alphas) {
+    SCOPED_TRACE(static_cast<int>(alpha));
+    auto source = MakeImage(MakeQuadrants(), alpha);
+    ASSERT_TRUE(source != nullptr);
+    auto corrected = pagx::ApplyColorCorrection(source, MakeCorrection(0.5f, 0, 0));
+    ASSERT_TRUE(corrected != nullptr);
+    auto original = Render(source, context);
+    auto rendered = Render(corrected, context);
+    ASSERT_FALSE(original.empty());
+    ASSERT_EQ(rendered.size(), original.size());
+
+    bool hasBrightenedChannel = false;
+    for (size_t offset = 0; offset < rendered.size(); offset += 4) {
+      ASSERT_EQ(rendered[offset + 3], alpha);
+      for (size_t channel = 0; channel < 3; ++channel) {
+        const int before = original[offset + channel];
+        const int after = rendered[offset + channel];
+        EXPECT_GE(after + 2, before) << "a positive exposure darkened channel " << channel;
+        hasBrightenedChannel = hasBrightenedChannel || after > before + 1;
+      }
+    }
+    EXPECT_TRUE(hasBrightenedChannel);
+  }
 }
 
 }  // namespace pag
