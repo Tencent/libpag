@@ -468,8 +468,20 @@ std::string HTMLWriter::writeMaskCSS(const Layer* mask, MaskType type) {
   svg.addAttr("viewBox", "0 0 " + CssFloatToString(svgW) + " " + CssFloatToString(svgH));
   svg.closeTagStart();
 
+  // Inverted masks need the opposite coverage. The geometry keeps its base type (an inverted
+  // alpha mask still paints alpha-style white fills), and the CSS adds an opaque backing layer the
+  // geometry is subtracted from.
+  bool inverted = type == MaskType::AlphaInverted || type == MaskType::LuminanceInverted ||
+                  type == MaskType::ContourInverted;
+  MaskType geometryType = type;
+  if (type == MaskType::AlphaInverted) {
+    geometryType = MaskType::Alpha;
+  } else if (type == MaskType::LuminanceInverted) {
+    geometryType = MaskType::Luminance;
+  }
+
   int gradientIndex = 0;
-  writeMaskGeometry(svg, mask, Matrix::Translate(-minX, -minY), type, 1.0f, gradientIndex);
+  writeMaskGeometry(svg, mask, Matrix::Translate(-minX, -minY), geometryType, 1.0f, gradientIndex);
   svg.closeTag();  // </svg>
 
   std::string svgContent = svg.release();
@@ -505,25 +517,14 @@ std::string HTMLWriter::writeMaskCSS(const Layer* mask, MaskType type) {
     }
   }
   std::string dataURI = "url('data:image/svg+xml," + encoded + "')";
-  std::string css = ";-webkit-mask-image:" + dataURI;
-  css += ";mask-image:" + dataURI;
-  if (type == MaskType::Luminance) {
-    css += ";-webkit-mask-mode:luminance;mask-mode:luminance";
-  } else {
-    css += ";-webkit-mask-mode:alpha;mask-mode:alpha";
-  }
   // The mask SVG covers the geometry bounds starting at (minX, minY), which `collectMaskBounds`
   // resolves in the masked layer's own coordinate space — the same space CSS measures
   // `mask-position` in, because the mask layer shares the masked layer's origin. The bounds origin
   // is therefore the position verbatim, and a mask anchored at that origin emits nothing.
   float posX = minX;
   float posY = minY;
-  if (!FloatNearlyZero(posX) || !FloatNearlyZero(posY)) {
-    std::string px = CssFloatToString(posX) + "px";
-    std::string py = CssFloatToString(posY) + "px";
-    css += ";-webkit-mask-position:" + px + " " + py;
-    css += ";mask-position:" + px + " " + py;
-  }
+  std::string px = CssFloatToString(posX) + "px";
+  std::string py = CssFloatToString(posY) + "px";
   // mask-size and mask-repeat must always be pinned, not just when mask-position is used.
   // CSS defaults to `mask-size:auto` which resolves to `cover` in some browsers and to the
   // SVG's intrinsic size in others, and `mask-repeat:repeat` which would tile the mask SVG
@@ -532,6 +533,34 @@ std::string HTMLWriter::writeMaskCSS(const Layer* mask, MaskType type) {
   // optimizer_all_rules) or tiles into a checkerboard. The value must match the SVG's own
   // width/height so the importer resolves a scale of exactly 1 on the way back.
   std::string sizeValue = CssFloatToString(svgW) + "px " + CssFloatToString(svgH) + "px";
+  const char* mode = geometryType == MaskType::Luminance ? "luminance" : "alpha";
+  std::string css;
+  if (inverted) {
+    // Two mask layers: an opaque full-size backing and the mask geometry subtracted from it, so
+    // the result is visible exactly where the mask is transparent.
+    css += ";-webkit-mask-image:linear-gradient(#fff,#fff)," + dataURI;
+    css += ";mask-image:linear-gradient(#fff,#fff)," + dataURI;
+    css +=
+        std::string(";-webkit-mask-mode:") + mode + "," + mode + ";mask-mode:" + mode + "," + mode;
+    css += ";-webkit-mask-position:0 0," + px + " " + py;
+    css += ";mask-position:0 0," + px + " " + py;
+    css += ";-webkit-mask-size:100% 100%," + sizeValue;
+    css += ";mask-size:100% 100%," + sizeValue;
+    css += ";-webkit-mask-repeat:no-repeat,no-repeat;mask-repeat:no-repeat,no-repeat";
+    css += ";mask-composite:subtract,add;-webkit-mask-composite:source-out,source-over";
+    return css;
+  }
+  css += ";-webkit-mask-image:" + dataURI;
+  css += ";mask-image:" + dataURI;
+  if (geometryType == MaskType::Luminance) {
+    css += ";-webkit-mask-mode:luminance;mask-mode:luminance";
+  } else {
+    css += ";-webkit-mask-mode:alpha;mask-mode:alpha";
+  }
+  if (!FloatNearlyZero(posX) || !FloatNearlyZero(posY)) {
+    css += ";-webkit-mask-position:" + px + " " + py;
+    css += ";mask-position:" + px + " " + py;
+  }
   css += ";-webkit-mask-size:" + sizeValue;
   css += ";mask-size:" + sizeValue;
   css += ";-webkit-mask-repeat:no-repeat;mask-repeat:no-repeat";
@@ -626,11 +655,12 @@ void HTMLWriter::collectMaskBounds(const Layer* layer, const Matrix& parent, flo
   if (guard.overflowed()) {
     return;
   }
-  Matrix lm = layer->matrix;
+  // Match the transform the renderer gives the mask layer: matrix over the decomposed fields,
+  // then the resolved layout position.
+  Matrix lm = BuildLayerEffectiveMatrix(layer);
   auto position = layer->renderPosition();
-  if (!FloatNearlyZero(position.x) || !FloatNearlyZero(position.y)) {
-    lm = Matrix::Translate(position.x, position.y) * lm;
-  }
+  lm.tx += position.x;
+  lm.ty += position.y;
   Matrix combined = parent * lm;
   for (auto* e : layer->contents) {
     ExpandElementBounds(e, combined, minX, minY, maxX, maxY, 0);
@@ -834,11 +864,12 @@ void HTMLWriter::writeMaskGeometry(HTMLBuilder& out, const Layer* layer, const M
   if (guard.overflowed()) {
     return;
   }
-  Matrix lm = layer->matrix;
+  // Match the transform the renderer gives the mask layer: matrix over the decomposed fields,
+  // then the resolved layout position.
+  Matrix lm = BuildLayerEffectiveMatrix(layer);
   auto position = layer->renderPosition();
-  if (!FloatNearlyZero(position.x) || !FloatNearlyZero(position.y)) {
-    lm = Matrix::Translate(position.x, position.y) * lm;
-  }
+  lm.tx += position.x;
+  lm.ty += position.y;
   Matrix combined = parent * lm;
   float layerAlpha = inheritedAlpha * layer->alpha;
   writeMaskElements(out, layer->contents, combined, type, layerAlpha, layerAlpha, "", gradientIndex,

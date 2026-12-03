@@ -2676,6 +2676,43 @@ PAGX_TEST(PAGXSVGTest, SVGExport_MaskContour) {
 // (the "white cover layer" seen in exported website decks). The def still uses
 // the mask layer's id, so we assert the clip def references it while no visible
 // group carries it.
+PAGX_TEST(PAGXSVGTest, SVGExport_MaskAlphaInverted) {
+  // An inverted mask cannot be a single <mask> body: the export backs it with an opaque rect and
+  // blackens the mask content over it, so the mask reads 1 - coverage with mask-type:luminance.
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* maskLayer = doc->makeNode<pagx::Layer>();
+  maskLayer->id = "coverMask";
+  maskLayer->visible = false;
+  auto* maskRect = doc->makeNode<pagx::Rectangle>();
+  maskRect->position = {100, 100};
+  maskRect->size = {40, 40};
+  maskLayer->contents.push_back(maskRect);
+  maskLayer->contents.push_back(MakeSolidFillSVG(doc.get(), 1, 1, 1));
+
+  auto* user = doc->makeNode<pagx::Layer>();
+  user->mask = maskLayer;
+  user->maskType = pagx::MaskType::AlphaInverted;
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {100, 100};
+  rect->size = {200, 200};
+  user->contents.push_back(rect);
+  user->contents.push_back(MakeSolidFillSVG(doc.get(), 0.2f, 0.6f, 0.9f));
+  doc->layers.push_back(user);
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  EXPECT_NE(svg.find("<mask id=\"coverMask_ai\""), std::string::npos);
+  EXPECT_NE(svg.find("mask-type:luminance"), std::string::npos);
+  EXPECT_NE(svg.find("<feColorMatrix"), std::string::npos);
+  // The opaque backing must span well past any owner bounds.
+  EXPECT_NE(svg.find("width=\"20000\""), std::string::npos);
+
+  // Luminance inversion keeps the luminance but flips the colour channels instead of blackening.
+  user->maskType = pagx::MaskType::LuminanceInverted;
+  auto luminanceSvg = pagx::SVGExporter::ToSVG(*doc);
+  EXPECT_NE(luminanceSvg.find("coverMask_li"), std::string::npos);
+  EXPECT_NE(luminanceSvg.find("-1 0 0 0 1"), std::string::npos);
+}
+
 PAGX_TEST(PAGXSVGTest, SVGExport_MaskAsChildNotEmittedAsContent) {
   auto doc = pagx::PAGXDocument::Make(200, 200);
 

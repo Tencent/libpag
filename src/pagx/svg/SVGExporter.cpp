@@ -1714,6 +1714,10 @@ std::string SVGWriter::writeMaskOrClipDef(const Layer* maskLayer, MaskType maskT
   // test). Without keying on MaskType, the second reference for a layer used in two roles
   // would silently inherit the first role's def — a luminance owner would render an alpha
   // mask, or a contour owner would receive a path mask — with no warning.
+  bool inverted = maskType == MaskType::AlphaInverted || maskType == MaskType::LuminanceInverted ||
+                  maskType == MaskType::ContourInverted;
+  // An inverted contour has no <clipPath> equivalent (there is no outside test), so it and the
+  // other inverted types all emit a <mask>.
   bool isClipPath = (maskType == MaskType::Contour);
   const char* tag = isClipPath ? "clipPath" : "mask";
   const char* idPrefix = isClipPath ? "clip" : "mask";
@@ -1756,16 +1760,57 @@ std::string SVGWriter::writeMaskOrClipDef(const Layer* maskLayer, MaskType maskT
         break;
     }
   }
+  std::string invertFilterId;
+  if (inverted) {
+    invertFilterId = generateId("maskinv");
+    _defs->openElement("filter");
+    _defs->addAttribute("id", invertFilterId);
+    _defs->addAttribute("x", "-10%");
+    _defs->addAttribute("y", "-10%");
+    _defs->addAttribute("width", "120%");
+    _defs->addAttribute("height", "120%");
+    _defs->closeElementStart();
+    _defs->openElement("feColorMatrix");
+    _defs->addAttribute("type", "matrix");
+    // Alpha and contour inversion only care about coverage, so the body turns black while keeping
+    // its alpha; luminance inversion also flips the colour channels. Painted over the opaque
+    // backing below, the mask then reads 1 - coverage for alpha/contour and 1 - alpha * luminance
+    // for luminance.
+    _defs->addAttribute("values", maskType == MaskType::LuminanceInverted
+                                      ? "-1 0 0 0 1 0 -1 0 0 1 0 0 -1 0 1 0 0 0 1 0"
+                                      : "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0");
+    _defs->closeElementSelfClosing();
+    _defs->closeElement();
+  }
   SVGBuilder paintDefs(true, _indentSpaces);
   _defs->openElement(tag);
   _defs->addAttribute("id", defId);
-  if (maskType == MaskType::Alpha) {
+  if (inverted) {
+    _defs->addAttribute("style", "mask-type:luminance");
+  } else if (maskType == MaskType::Alpha) {
     _defs->addAttribute("style", "mask-type:alpha");
   }
   _defs->closeElementStart();
+  if (inverted) {
+    // Opaque backing covering the owner's mask region. The region clips this rect, so its size
+    // only has to exceed any owner bounds.
+    _defs->openElement("rect");
+    _defs->addAttribute("x", "-10000");
+    _defs->addAttribute("y", "-10000");
+    _defs->addAttribute("width", "20000");
+    _defs->addAttribute("height", "20000");
+    _defs->addAttribute("fill", "#ffffff");
+    _defs->closeElementSelfClosing();
+    _defs->openElement("g");
+    _defs->addAttribute("filter", "url(#" + invertFilterId + ")");
+    _defs->closeElementStart();
+  }
   SVGWriter nestedWriter(&paintDefs, _context, _indentSpaces, _convertTextToPath, _layoutContext,
                          _doc);
   (nestedWriter.*writer)(*_defs, maskLayer);
+  if (inverted) {
+    _defs->closeElement();
+  }
   _defs->closeElement();
   std::string paintDefsStr = paintDefs.release();
   if (!paintDefsStr.empty()) {

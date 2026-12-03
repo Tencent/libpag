@@ -1383,6 +1383,42 @@ CLI_TEST(PAGXHtmlTest, ClipAndMask) {
 // never be emitted again as a visible child div. Otherwise the mask's own fill
 // (here a solid white rect) paints over the masked content as an opaque patch —
 // the "white cover layer" seen in exported website decks.
+// A full-size green layer masked by an invisible 20x20 red layer; maskType decides the polarity.
+static std::string InvertedMaskXML(const std::string& maskType) {
+  return "<pagx width=\"200\" height=\"200\">"
+         "  <Layer mask=\"@m\" maskType=\"" +
+         maskType +
+         "\">"
+         "    <Rectangle position=\"100,100\" size=\"200,200\"/>"
+         "    <Fill color=\"#00FF00\"/>"
+         "  </Layer>"
+         "  <Layer id=\"m\" visible=\"false\">"
+         "    <Rectangle position=\"100,100\" size=\"20,20\"/>"
+         "    <Fill color=\"#FF0000\"/>"
+         "  </Layer>"
+         "</pagx>";
+}
+
+CLI_TEST(PAGXHtmlTest, InvertedMasksUseSubtractComposition) {
+  // An inverted mask must be visible where the mask geometry is transparent. CSS cannot invert a
+  // single mask layer, so the export backs the element with an opaque layer and subtracts the
+  // mask geometry from it.
+  auto inverted = LoadXMLAndConvert(InvertedMaskXML("alphaInverted"));
+  ASSERT_FALSE(inverted.empty());
+  EXPECT_NE(inverted.find("linear-gradient(#fff,#fff)"), std::string::npos);
+  EXPECT_NE(inverted.find("mask-composite:subtract,add"), std::string::npos);
+
+  auto luminance = LoadXMLAndConvert(InvertedMaskXML("luminanceInverted"));
+  ASSERT_FALSE(luminance.empty());
+  EXPECT_NE(luminance.find("mask-mode:luminance,luminance"), std::string::npos);
+  EXPECT_NE(luminance.find("mask-composite:subtract,add"), std::string::npos);
+
+  // A plain alpha mask keeps the single-layer output untouched.
+  auto plain = LoadXMLAndConvert(InvertedMaskXML("alpha"));
+  ASSERT_FALSE(plain.empty());
+  EXPECT_EQ(plain.find("mask-composite"), std::string::npos);
+}
+
 CLI_TEST(PAGXHtmlTest, MaskAsChildNotEmittedAsContent) {
   // The masked layer references @coverMask; coverMask is its own child Layer with a
   // full-size white fill. Only its clip/mask def should reach the output.
