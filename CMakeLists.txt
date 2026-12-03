@@ -1310,7 +1310,7 @@ if (PAG_BUILD_TESTS)
     endif ()
 
     file(GLOB_RECURSE SRC_FILES test/src/*.*)
-    list(FILTER SRC_FILES EXCLUDE REGEX "/AtlasTestSupport\\.(cpp|h)$")
+    list(FILTER SRC_FILES EXCLUDE REGEX "/AtlasTestSupport\\.cpp$")
     if (NOT PAG_USE_METAL AND NOT PAG_USE_D3D12)
         list(FILTER SRC_FILES EXCLUDE REGEX "PAGAtlasTest\\.cpp$")
     endif ()

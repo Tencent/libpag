@@ -111,7 +111,7 @@ static void ExpectRegistrationFailure(const std::function<bool()>& compare) {
   ASSERT_EQ(failures.size(), 1);
   EXPECT_EQ(failures.GetTestPartResult(0).type(), testing::TestPartResult::kNonFatalFailure);
   EXPECT_NE(std::string(failures.GetTestPartResult(0).message())
-                .find("Metal pixel comparison requires a pixel-test declaration"),
+                .find("Shared-atlas pixel comparison requires a pixel-test declaration"),
             std::string::npos);
 }
 #endif

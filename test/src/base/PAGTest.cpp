@@ -21,8 +21,6 @@
 #include <string>
 #include <utility>
 #include "utils/DevicePool.h"
-#if defined(TGFX_USE_METAL)
-#endif
 
 namespace pag {
 static bool hasFailure = false;
@@ -46,14 +44,14 @@ bool PAGTest::IsPixelComparison() {
 }
 
 void PAGTest::SetUp() {
-#if defined(TGFX_USE_METAL)
+#if PAG_TEST_HAS_SHARED_GLYPH_ATLAS
   if (!IsPixelComparison()) {
     return;
   }
   // Pixel tests opt into tgfx's atlas-isolation workaround before rendering. This intentionally
   // excludes cross-test atlas reuse from baseline coverage; unmarked behavior tests retain it.
   ASSERT_TRUE(DevicePool::ResetAtlasForComparison())
-      << "Cannot prepare pixel comparison: failed to create or lock the Metal device.";
+      << "Cannot prepare pixel comparison: failed to create or lock the default device.";
 #endif
 }
 

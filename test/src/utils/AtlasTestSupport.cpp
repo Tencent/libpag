@@ -16,26 +16,34 @@
 //
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
-#include "AtlasTestSupport.h"
+#include "DevicePool.h"
+
+#if PAG_TEST_HAS_SHARED_GLYPH_ATLAS
+
 #include "base/utils/Log.h"
 #include "core/AtlasManager.h"
+#include "core/AtlasStrikeCache.h"
 #include "rendering/gpu/Devices.h"
 #include "tgfx/gpu/Context.h"
 
 namespace pag {
-bool ResetSharedAtlasForComparison() {
-  DeviceLockScope scope(Devices::MakeDefault());
+bool DevicePool::ResetAtlasForComparison() {
+  DeviceLockScope scope(Make());
   if (!scope) {
-    LOGE("ResetSharedAtlasForComparison: failed to create or lock the default device.");
+    LOGE("DevicePool::ResetAtlasForComparison: failed to create or lock the default device.");
     return false;
   }
   auto context = scope.context();
   context->flushAndSubmit(true);
   // Test-only workaround matching tgfx's ContextScope: Linear glyph sampling can change pixels
   // with atlas placement. Clear history for independent baselines, not for reuse behavior tests.
-  // This does not fix production sampling. Replace the private AtlasManager dependency when tgfx
+  // Reset strike locators and LRU state too, so earlier workloads do not affect purge timing.
+  // This does not fix production sampling. Replace the private atlas dependencies when tgfx
   // provides a supported test-reset API with equivalent isolation semantics.
   context->atlasManager()->releaseAll();
+  context->atlasStrikeCache()->releaseAll();
   return true;
 }
 }  // namespace pag
+
+#endif

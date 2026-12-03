@@ -17,8 +17,9 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "base/PAGTest.h"
+#include "utils/DevicePool.h"
 
-#if defined(TGFX_USE_METAL) || defined(TGFX_USE_D3D12)
+#if PAG_TEST_HAS_SHARED_GLYPH_ATLAS
 
 #include <vector>
 #include "rendering/gpu/Devices.h"
@@ -29,7 +30,6 @@
 #include "tgfx/core/Surface.h"
 #include "tgfx/core/Typeface.h"
 #include "tgfx/gpu/Context.h"
-#include "utils/DevicePool.h"
 #include "utils/ProjectPath.h"
 
 namespace pag {
@@ -42,7 +42,7 @@ PAG_TEST(PAGAtlasTest, ResetRemovesPreviousTextHistory) {
   auto typeface =
       tgfx::Typeface::MakeFromPath(ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf"));
   ASSERT_TRUE(typeface != nullptr);
-  auto device = Devices::MakeDefault();
+  auto device = DevicePool::Make();
   ASSERT_TRUE(device != nullptr);
   tgfx::Paint paint;
   paint.setColor(tgfx::Color::White());
@@ -100,7 +100,7 @@ PAG_TEST(PAGAtlasTest, CachedTextReuseSmokeTest) {
   auto typeface =
       tgfx::Typeface::MakeFromPath(ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf"));
   ASSERT_TRUE(typeface != nullptr);
-  auto device = Devices::MakeDefault();
+  auto device = DevicePool::Make();
   ASSERT_TRUE(device != nullptr);
   tgfx::Paint paint;
   paint.setColor(tgfx::Color::White());
