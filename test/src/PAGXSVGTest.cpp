@@ -3016,6 +3016,24 @@ PAGX_TEST(PAGXSVGTest, SVGExport_ScrollRect) {
   EXPECT_NE(svg.find("clip-path=\"url(#scrollClip"), std::string::npos);
 }
 
+PAGX_TEST(PAGXSVGTest, SVGExport_ScrollRectElidedWhenContentFits) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  layer->hasScrollRect = true;
+  layer->scrollRect = {0, 0, 100, 100};
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {50, 50};
+  rect->size = {80, 80};
+  layer->contents.push_back(rect);
+  layer->contents.push_back(MakeSolidFillSVG(doc.get(), 0.5f, 0.5f, 0.5f));
+  doc->layers.push_back(layer);
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty());
+  EXPECT_EQ(svg.find("<clipPath"), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("clip-path="), std::string::npos) << svg;
+}
+
 PAGX_TEST(PAGXSVGTest, SVGExport_MaskContour) {
   auto doc = pagx::PAGXDocument::Make(200, 200);
   auto* maskLayer = doc->makeNode<pagx::Layer>();

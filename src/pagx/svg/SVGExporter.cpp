@@ -1109,12 +1109,14 @@ class SVGWriter {
   // Emits a <clipPath> in _defs for layer->scrollRect and returns the generated id.
   // Caller wires the id onto the group as clip-path="url(#...)".
   std::string writeScrollRectClipDef(const Layer* layer);
+  // Returns true when the layer's actual content extends outside scrollRect.
+  bool scrollRectNeedsClip(const Layer* layer) const;
   // Writes the non-content attributes of a layer's <g> (id, data-*, transform,
   // opacity, style, filter, mask/clipPath, scrollRect clip). Geometry and child
   // layers are emitted separately after closeElementStart() in writeLayer.
   // Used for the no-mask path that emits a single <g>; with a mask the writer
   // splits attributes across an outer/inner pair via the helpers below.
-  void writeLayerGroupAttributes(SVGBuilder& out, const Layer* layer);
+  void writeLayerGroupAttributes(SVGBuilder& out, const Layer* layer, bool scrollRectClip);
   // Outer-<g> attributes (no transform). These are interpreted in the layer's
   // *parent* coordinate space — crucial for mask/clip-path so the mask
   // userSpaceOnUse coordinates land in the same space tgfx evaluates the
@@ -1123,7 +1125,7 @@ class SVGWriter {
   void writeLayerOuterAttributes(SVGBuilder& out, const Layer* layer);
   // Inner-<g> attributes (transform + scrollRect clip). Applied below the
   // outer <g> so the layer's own transform never reinterprets the mask.
-  void writeLayerInnerAttributes(SVGBuilder& out, const Layer* layer);
+  void writeLayerInnerAttributes(SVGBuilder& out, const Layer* layer, bool scrollRectClip);
   // Emits contents + composition layers + child layers. Used both for the
   // needs-group path (inside the <g>) and for the bare-through path.
   // suppressOwnBackground skips this layer's background draws because a closed
@@ -2158,6 +2160,31 @@ tgfx::Rect SVGWriter::effectSourceBounds(const SVGInstanceLayerSnapshot& snapsho
     return tgfx::Rect::MakeEmpty();
   }
   return bounds;
+}
+
+bool SVGWriter::scrollRectNeedsClip(const Layer* layer) const {
+  if (layer == nullptr || !layer->hasScrollRect) {
+    return false;
+  }
+  // A content envelope that changes over time is not proved by one prepared frame.
+  if (_animWriter.plan() != nullptr) {
+    return true;
+  }
+  const auto* snapshot = preparedSnapshot(layer);
+  if (snapshot == nullptr) {
+    return true;
+  }
+  auto bounds = effectSourceBounds(*snapshot);
+  const auto& scroll = layer->scrollRect;
+  if (bounds.isEmpty() || !std::isfinite(scroll.x) || !std::isfinite(scroll.y) ||
+      !std::isfinite(scroll.width) || !std::isfinite(scroll.height) || scroll.width < 0 ||
+      scroll.height < 0) {
+    return true;
+  }
+  constexpr float tolerance = 1e-3f;
+  return bounds.left < scroll.x - tolerance || bounds.top < scroll.y - tolerance ||
+         bounds.right > scroll.x + scroll.width + tolerance ||
+         bounds.bottom > scroll.y + scroll.height + tolerance;
 }
 
 SVGWriter::EffectDefsResult SVGWriter::rejectNativeEffectDefs(const Layer* layer,
@@ -7027,11 +7054,18 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
     return;
   }
 
+  // A scrollRect only needs a clip when the prepared content actually extends past it. An
+  // in-bounds envelope is a no-op clip and is omitted, matching the appearance-only output of
+  // design tools. The offset still needs a wrapper when the scroll origin is not zero.
+  const bool scrollRectClip = scrollRectNeedsClip(layer);
+  const bool hasScrollOffset =
+      layer->hasScrollRect && (layer->scrollRect.x != 0.0f || layer->scrollRect.y != 0.0f);
+
   bool needsGroup = !BuildLayerMatrix(layer).isIdentity() || layer->alpha < 1.0f ||
                     !layer->id.empty() || !layer->filters.empty() || !layer->styles.empty() ||
                     hasValidMask(layer) || !layer->customData.empty() ||
-                    layer->blendMode != BlendMode::Normal || layer->hasScrollRect || animated ||
-                    !layer->antiAlias;
+                    layer->blendMode != BlendMode::Normal || scrollRectClip || hasScrollOffset ||
+                    animated || !layer->antiAlias;
 
   // Only an animated alpha forces the group form; a transform-only animation must keep the static
   // per-child distribution so overlapping children keep compositing exactly as before. A layer that
@@ -7079,7 +7113,7 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
   if (hasMask) {
     writeLayerOuterAttributes(out, layer);
   } else {
-    writeLayerGroupAttributes(out, layer);
+    writeLayerGroupAttributes(out, layer, scrollRectClip);
   }
 
   if (!hasContent) {
@@ -7107,10 +7141,10 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
   // emitted when the outer <g> took the mask attribute; otherwise everything
   // already lives on the outer <g>.
   bool needsInnerWrapper =
-      hasMask && (!BuildLayerTransform(layer).empty() || layer->hasScrollRect || transformAnimated);
+      hasMask && (!BuildLayerTransform(layer).empty() || scrollRectClip || transformAnimated);
   if (needsInnerWrapper) {
     out.openElement("g");
-    writeLayerInnerAttributes(out, layer);
+    writeLayerInnerAttributes(out, layer, scrollRectClip);
     out.closeElementStart();
     if (transformAnimated) {
       writeLayerTransformTracks(out, layer);
@@ -7122,8 +7156,6 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
   // When scrollRect is active, wrap all content in an inner <g> that shifts
   // the content by (-scrollRect.x, -scrollRect.y) so that the scroll origin
   // aligns with the viewport's (0,0).
-  bool hasScrollOffset =
-      layer->hasScrollRect && (layer->scrollRect.x != 0.0f || layer->scrollRect.y != 0.0f);
   if (hasScrollOffset) {
     out.openElement("g");
     out.addAttribute("transform", "translate(" + FloatToString(-layer->scrollRect.x) + "," +
@@ -7366,7 +7398,7 @@ void SVGWriter::writeLayerOuterAttributes(SVGBuilder& out, const Layer* layer) {
   }
 }
 
-void SVGWriter::writeLayerInnerAttributes(SVGBuilder& out, const Layer* layer) {
+void SVGWriter::writeLayerInnerAttributes(SVGBuilder& out, const Layer* layer, bool scrollRectClip) {
   // An animated transform is emitted as additive <animateTransform> children, so the static
   // attribute becomes the frame-0 baseline that applies before the timeline starts.
   bool transformAnimated = _animWriter.HasTransformAnimation(layer);
@@ -7381,19 +7413,21 @@ void SVGWriter::writeLayerInnerAttributes(SVGBuilder& out, const Layer* layer) {
   // the content by the scroll origin. SVG natively supports <clipPath> so we
   // emit a vector clip rooted in the layer's own (post-transform) coordinate
   // space — same as the renderer, where ClipScrollRect runs after concat'ing
-  // the layer matrix.
-  if (layer->hasScrollRect) {
+  // the layer matrix. The clip is omitted when the prepared content is already
+  // inside the viewport, because a no-op clip cannot change any pixel.
+  if (scrollRectClip) {
     auto scrollClipId = writeScrollRectClipDef(layer);
     out.addAttribute("clip-path", "url(#" + scrollClipId + ")");
   }
 }
 
-void SVGWriter::writeLayerGroupAttributes(SVGBuilder& out, const Layer* layer) {
+void SVGWriter::writeLayerGroupAttributes(SVGBuilder& out, const Layer* layer,
+                                          bool scrollRectClip) {
   // No mask path: outer and inner attributes collapse onto the same <g>. The
   // contour-clip and scrollRect both want `clip-path`, but a no-mask layer
   // never produces a contour clip, so there's no collision here.
   writeLayerOuterAttributes(out, layer);
-  writeLayerInnerAttributes(out, layer);
+  writeLayerInnerAttributes(out, layer, scrollRectClip);
 }
 
 std::string SVGWriter::writeScrollRectClipDef(const Layer* layer) {
