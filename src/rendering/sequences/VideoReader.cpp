@@ -123,7 +123,14 @@ std::shared_ptr<tgfx::ImageBuffer> VideoReader::onMakeBuffer(
     if (lastBuffer) {
       currentRenderedTime = currentDecodedTime;
     } else {
+#ifdef PAG_BUILD_FOR_WEB
+      // Web 硬解码的空 buffer 表示 JS 帧尚未就绪，保留解码器以便同帧重试。
+      if (!videoDecoder->isHardwareBacked()) {
+        fallbackPending = true;
+      }
+#else
       fallbackPending = true;
+#endif
       return keepFallbackBuffer(std::move(fallbackBuffer), result);
     }
   }
