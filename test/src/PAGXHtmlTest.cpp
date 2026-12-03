@@ -5287,15 +5287,7 @@ CLI_TEST(PAGXHtmlTest, ResidualStageStaysInlineOnAFlexItem) {
   // The host really is a flex item, so the wrapper must not appear.
   EXPECT_NE(html.find("display:flex"), std::string::npos) << html;
   EXPECT_EQ(html.find("inset:0;filter:url(#"), std::string::npos) << html;
-  auto countOf = [&html](const std::string& needle) {
-    size_t count = 0;
-    for (size_t pos = html.find(needle); pos != std::string::npos;
-         pos = html.find(needle, pos + needle.size())) {
-      ++count;
-    }
-    return count;
-  };
-  EXPECT_EQ(countOf("url(#"), 1u) << html;
+  EXPECT_EQ(CountOccurrences(html, "url(#"), 1u) << html;
 }
 
 // When the host cannot take a wrapper the reference must still reach it: an SVG shape gains no parent
@@ -5310,15 +5302,7 @@ CLI_TEST(PAGXHtmlTest, ResidualStageStaysInlineOnAShapeHost) {
   // No wrapper: a shape host never gets one.
   EXPECT_EQ(html.find("inset:0;filter:url(#"), std::string::npos) << html;
   // The reference is still applied, exactly once.
-  auto countOf = [&html](const std::string& needle) {
-    size_t count = 0;
-    for (size_t pos = html.find(needle); pos != std::string::npos;
-         pos = html.find(needle, pos + needle.size())) {
-      ++count;
-    }
-    return count;
-  };
-  EXPECT_EQ(countOf("url(#"), 1u) << html;
+  EXPECT_EQ(CountOccurrences(html, "url(#"), 1u) << html;
 }
 
 // A faux-bold key that stands down must restore the span's own outline, not zero it: the base width
@@ -5359,6 +5343,44 @@ CLI_TEST(PAGXHtmlTest, FauxBoldStandsDownOntoTheAuthoredStroke) {
   EXPECT_EQ(html.find("stroke-width: 0px"), std::string::npos) << html;
 }
 
+// A TextBox renders its own CSS spans, which emit the outline themselves. Those spans need the same
+// base-width record as a plain Text, or a faux-bold key that stands down zeroes the authored outline.
+CLI_TEST(PAGXHtmlTest, FauxBoldStandsDownOntoATextBoxSpanStroke) {
+  const char* xml = R"(<pagx width="320" height="200">
+    <Layer left="0" right="0" top="0" bottom="0">
+      <Rectangle left="0" right="0" top="0" bottom="0"/>
+      <Fill color="#F8FAFC"/>
+    </Layer>
+    <Layer left="0" right="0" top="0" bottom="0">
+      <TextBox id="box" left="40" top="40" width="220" height="80">
+        <Text id="label" text="AB" fontFamily="Arial" fontSize="40"/>
+        <Fill color="#0F172A"/>
+        <Stroke id="outline" color="#BE123C" width="3" align="center"/>
+      </TextBox>
+    </Layer>
+    <Animations>
+      <Animation id="boldPulse" duration="60" frameRate="60" loop="once">
+        <Object target="label">
+          <Channel name="fauxBold" type="bool">
+            <Key time="0" value="false" interpolation="hold"/>
+            <Key time="30" value="true" interpolation="hold"/>
+            <Key time="60" value="false"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadXMLAndConvert(xml, options);
+  ASSERT_FALSE(html.empty());
+  ASSERT_NE(html.find("@keyframes"), std::string::npos) << html;
+  // The authored outline is 3px and must survive the stood-down key.
+  EXPECT_NE(html.find("stroke-width: 3px"), std::string::npos) << html;
+  EXPECT_EQ(html.find("stroke-width: 0px"), std::string::npos) << html;
+}
+
 // A Composition mounted twice gives each instance its own host tag, so each carries the residual stage
 // exactly once - not two references on one instance, and not a shared one.
 CLI_TEST(PAGXHtmlTest, ResidualStageIsPerInstanceInsideAComposition) {
@@ -5368,18 +5390,10 @@ CLI_TEST(PAGXHtmlTest, ResidualStageIsPerInstanceInsideAComposition) {
                                                    "40_residual_inside_composition.pagx"),
                              options);
   ASSERT_FALSE(html.empty());
-  auto countOf = [&html](const std::string& needle) {
-    size_t count = 0;
-    for (size_t pos = html.find(needle); pos != std::string::npos;
-         pos = html.find(needle, pos + needle.size())) {
-      ++count;
-    }
-    return count;
-  };
   // One rule per mount: the two instances keep their own timing.
-  EXPECT_EQ(countOf("@keyframes "), 2u) << html;
+  EXPECT_EQ(CountOccurrences(html, "@keyframes "), 2u) << html;
   // One wrapper per mount, so each instance carries the stage exactly once.
-  EXPECT_EQ(countOf("inset:0;filter:url(#"), 2u) << html;
+  EXPECT_EQ(CountOccurrences(html, "inset:0;filter:url(#"), 2u) << html;
   // ... and no keyframe stop repeats it: the stage lives on the wrapper only.
   for (size_t pos = html.find("@keyframes "); pos != std::string::npos;
        pos = html.find("@keyframes ", pos + 1)) {
@@ -5422,16 +5436,8 @@ CLI_TEST(PAGXHtmlTest, TwoTextStrokesKeepTheirOwnStops) {
   options.extractStyleSheet = false;
   auto html = LoadXMLAndConvert(xml, options);
   ASSERT_FALSE(html.empty());
-  auto countOf = [&html](const std::string& needle) {
-    size_t count = 0;
-    for (size_t pos = html.find(needle); pos != std::string::npos;
-         pos = html.find(needle, pos + needle.size())) {
-      ++count;
-    }
-    return count;
-  };
   // Both spans animate, and each keeps its own base: 2px and 5px plus the emulation width.
-  EXPECT_EQ(countOf("@keyframes"), 2u) << html;
+  EXPECT_EQ(CountOccurrences(html, "@keyframes"), 2u) << html;
   EXPECT_NE(html.find("stroke-width: 2px"), std::string::npos) << html;
   EXPECT_NE(html.find("stroke-width: 5px"), std::string::npos) << html;
   // One shared rule would have left every stop on the first span's width.
@@ -5448,16 +5454,8 @@ CLI_TEST(PAGXHtmlTest, ResidualStageIsAppliedExactlyOnce) {
       ProjectPath::Absolute("resources/pagx_to_html/animations/composite/08_filter_chain.pagx"),
       options);
   ASSERT_FALSE(html.empty());
-  auto countOf = [&html](const std::string& needle) {
-    size_t count = 0;
-    for (size_t pos = html.find(needle); pos != std::string::npos;
-         pos = html.find(needle, pos + needle.size())) {
-      ++count;
-    }
-    return count;
-  };
   // One residual stage in the whole document: the wrapper carries `inset:0` and the reference.
-  EXPECT_EQ(countOf("inset:0;filter:url(#"), 1u) << html;
+  EXPECT_EQ(CountOccurrences(html, "inset:0;filter:url(#"), 1u) << html;
   // The host itself is absolutely positioned, so the wrapper is the route that is taken.
   auto host = FindTagContaining(html, "id=\"animF0\"");
   ASSERT_FALSE(host.empty()) << html;

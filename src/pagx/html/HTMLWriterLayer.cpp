@@ -312,7 +312,8 @@ static std::vector<bool> ComputeFillStrokePairing(const std::vector<Element*>& e
 // renderTextBoxAsRichText). The caller passes the existing spanStyle prefix (which may already
 // contain white-space/tab-size from the tab detection in renderTextBoxWithSpans).
 std::string HTMLWriter::buildTextBoxSpanStyle(const Text* text, const Fill* fill,
-                                              const Stroke* stroke, const std::string& prefix) {
+                                              const Stroke* stroke, const std::string& prefix,
+                                              float* strokeWidth) {
   std::string style = prefix;
   bool fontHoisted =
       !_ctx->fontHoistSignature.fontFamily.empty() || _ctx->fontHoistSignature.renderFontSize > 0;
@@ -364,6 +365,9 @@ std::string HTMLWriter::buildTextBoxSpanStyle(const Text* text, const Fill* fill
     bool hasFill = fill && fill->color;
     auto strokeCss = ResolveTextStrokeCss(stroke->width, stroke->align, hasFill);
     if (strokeCss.width > 0.0f) {
+      if (strokeWidth != nullptr) {
+        *strokeWidth = strokeCss.width;
+      }
       if (!style.empty()) style += ';';
       style += "-webkit-text-stroke:" + CssFloatToString(strokeCss.width) + "px " +
                ColorToRGBA(sc->color, stroke->alpha);
@@ -1347,7 +1351,9 @@ void HTMLWriter::renderTextBoxWithSpans(HTMLBuilder& out, const TextBox* tb) {
           spanPrefix += ";tab-size:" + CssFloatToString(spanSize * 4) + "px";
         }
       }
-      std::string spanStyle = buildTextBoxSpanStyle(span.text, span.fill, span.stroke, spanPrefix);
+      float spanStrokeWidth = -1.0f;
+      std::string spanStyle =
+          buildTextBoxSpanStyle(span.text, span.fill, span.stroke, spanPrefix, &spanStrokeWidth);
       float spanFontSize = span.text->renderFontSize();
       size_t leadingBreaks = HTMLBuilder::CountLeadingBreaks(span.text->text);
       EmitBetweenSpanBreaks(out, prevTrailingBreaks, leadingBreaks, prevFontSize, spanFontSize,
@@ -1419,6 +1425,7 @@ void HTMLWriter::renderTextBoxWithSpans(HTMLBuilder& out, const TextBox* tb) {
           auto& facts = _ctx->animation.tagFacts[animId];
           facts.tagName = "span";
           facts.inlineAbsolute = spanStyle.find("position:absolute") != std::string::npos;
+          facts.textStrokeWidth = spanStrokeWidth;
         }
       }
       out.addAttr("style", spanStyle);
@@ -1543,7 +1550,9 @@ void HTMLWriter::renderTextBoxAsRichText(HTMLBuilder& out, const TextBox* tb,
         spanPrefix += ";tab-size:" + CssFloatToString(spanSize * 4) + "px";
       }
     }
-    std::string spanStyle = buildTextBoxSpanStyle(span.text, span.fill, span.stroke, spanPrefix);
+    float spanStrokeWidth = -1.0f;
+    std::string spanStyle =
+        buildTextBoxSpanStyle(span.text, span.fill, span.stroke, spanPrefix, &spanStrokeWidth);
     float rtSpanFontSize = span.text->renderFontSize();
     size_t rtLeadingBreaks = HTMLBuilder::CountLeadingBreaks(span.text->text);
     EmitBetweenSpanBreaks(out, rtPrevTrailingBreaks, rtLeadingBreaks, rtPrevFontSize,
@@ -1569,6 +1578,7 @@ void HTMLWriter::renderTextBoxAsRichText(HTMLBuilder& out, const TextBox* tb,
         auto& facts = _ctx->animation.tagFacts[animId];
         facts.tagName = "span";
         facts.inlineAbsolute = spanStyle.find("position:absolute") != std::string::npos;
+        facts.textStrokeWidth = spanStrokeWidth;
       }
     }
     out.addAttr("style", spanStyle);
