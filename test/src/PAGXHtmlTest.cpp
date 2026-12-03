@@ -88,6 +88,19 @@ static std::string FindTagContaining(const std::string& html, const std::string&
   return html.substr(tagStart, tagEnd - tagStart + 1);
 }
 
+static std::string FindAttribute(const std::string& tag, const std::string& name) {
+  auto pos = tag.find(name + "=\"");
+  if (pos == std::string::npos) {
+    return "";
+  }
+  pos += name.size() + 2;
+  auto end = tag.find('"', pos);
+  if (end == std::string::npos) {
+    return "";
+  }
+  return tag.substr(pos, end - pos);
+}
+
 static size_t CountOccurrences(const std::string& text, const std::string& needle) {
   size_t count = 0;
   size_t pos = 0;
@@ -739,6 +752,289 @@ CLI_TEST(PAGXHtmlTest, GeometryEllipse) {
   // Accept both class-rule and inlined forms.
   EXPECT_TRUE(html.find("border-radius: 50%") != std::string::npos ||
               html.find("border-radius:50%") != std::string::npos);
+}
+
+CLI_TEST(PAGXHtmlTest, DashedEllipseIsExportedAsTopStartedPath) {
+  auto html = LoadXMLAndConvert(R"(
+    <pagx width="200" height="200">
+      <Layer width="200" height="200">
+        <Ellipse position="100,100" size="80,80"/>
+        <Stroke color="#000000" width="4" dashes="10,6"/>
+      </Layer>
+    </pagx>)");
+  ASSERT_FALSE(html.empty());
+  auto tag = FindTagContaining(html, "stroke-dasharray");
+  ASSERT_FALSE(tag.empty());
+  // `<ellipse>` always begins its contour at 3 o'clock and can only draw the default direction,
+  // while a PAGX Ellipse begins at 12 o'clock and honours `reversed`. A dash pattern is measured
+  // from the contour start and wraps at the closing seam, so a constant offset on `<ellipse>`
+  // cannot align it around the whole contour: the seam stays at a different point and the pattern
+  // jumps there by the perimeter modulo the dash period. The 80x80 oval with a "10,6" pattern is
+  // deliberately non-integral (80*pi mod 16 = 11.33), so the seam cannot hide the mismatch.
+  EXPECT_EQ(tag.find("<ellipse"), std::string::npos);
+  ASSERT_NE(tag.find("<path"), std::string::npos);
+  auto d = FindAttribute(tag, "d");
+  ASSERT_FALSE(d.empty());
+  auto path = pagx::PathDataFromSVGString(d);
+  ASSERT_GE(path.verbs().size(), 4u);
+  ASSERT_GE(path.points().size(), 4u);
+  EXPECT_EQ(path.verbs()[0], pagx::PathVerb::Move);
+  EXPECT_EQ(path.verbs()[1], pagx::PathVerb::Cubic);
+  // Top centre, then the first segment heads right towards 3 o'clock.
+  EXPECT_NEAR(path.points()[0].x, 100.0f, 0.01f);
+  EXPECT_NEAR(path.points()[0].y, 60.0f, 0.01f);
+  EXPECT_GT(path.points()[1].x, path.points()[0].x);
+  EXPECT_NEAR(path.points()[3].x, 140.0f, 0.01f);
+  EXPECT_NEAR(path.points()[3].y, 100.0f, 0.01f);
+}
+
+CLI_TEST(PAGXHtmlTest, ReversedDashedEllipseIsExportedAsTopStartedPath) {
+  auto html = LoadXMLAndConvert(R"(
+    <pagx width="200" height="200">
+      <Layer width="200" height="200">
+        <Ellipse position="100,100" size="80,80" reversed="true"/>
+        <Stroke color="#000000" width="4" dashes="10,6"/>
+      </Layer>
+    </pagx>)");
+  ASSERT_FALSE(html.empty());
+  auto tag = FindTagContaining(html, "stroke-dasharray");
+  ASSERT_FALSE(tag.empty());
+  EXPECT_EQ(tag.find("<ellipse"), std::string::npos);
+  ASSERT_NE(tag.find("<path"), std::string::npos);
+  auto d = FindAttribute(tag, "d");
+  ASSERT_FALSE(d.empty());
+  auto path = pagx::PathDataFromSVGString(d);
+  ASSERT_GE(path.verbs().size(), 4u);
+  ASSERT_GE(path.points().size(), 4u);
+  EXPECT_EQ(path.verbs()[0], pagx::PathVerb::Move);
+  EXPECT_EQ(path.verbs()[1], pagx::PathVerb::Cubic);
+  // The same top centre start, but the first segment heads left towards 9 o'clock.
+  EXPECT_NEAR(path.points()[0].x, 100.0f, 0.01f);
+  EXPECT_NEAR(path.points()[0].y, 60.0f, 0.01f);
+  EXPECT_LT(path.points()[1].x, path.points()[0].x);
+  EXPECT_NEAR(path.points()[3].x, 60.0f, 0.01f);
+  EXPECT_NEAR(path.points()[3].y, 100.0f, 0.01f);
+}
+
+// The parameterization comes from the native oval: top midpoint, then 3, 6 and 9 o'clock clockwise,
+// closing back onto the start point. The semi-axes differ (40 against 30), so swapping the x and y
+// control offsets moves the checked control points even though the four anchors stay put.
+CLI_TEST(PAGXHtmlTest, DashedEllipseFollowsTheNativeContourOrder) {
+  auto html = LoadXMLAndConvert(R"(
+    <pagx width="240" height="200">
+      <Layer width="240" height="200">
+        <Ellipse position="120,100" size="80,60"/>
+        <Stroke color="#000000" width="4" dashes="10,6"/>
+      </Layer>
+    </pagx>)");
+  ASSERT_FALSE(html.empty());
+  auto tag = FindTagContaining(html, "stroke-dasharray");
+  ASSERT_FALSE(tag.empty());
+  auto d = FindAttribute(tag, "d");
+  ASSERT_FALSE(d.empty());
+  auto path = pagx::PathDataFromSVGString(d);
+  ASSERT_EQ(path.verbs().size(), 6u);
+  ASSERT_EQ(path.points().size(), 13u);
+  EXPECT_EQ(path.verbs()[0], pagx::PathVerb::Move);
+  for (size_t i = 1; i <= 4; i++) {
+    EXPECT_EQ(path.verbs()[i], pagx::PathVerb::Cubic);
+  }
+  EXPECT_EQ(path.verbs().back(), pagx::PathVerb::Close);
+  // Anchors: top midpoint, 3, 6, 9 o'clock, then back onto the start point.
+  EXPECT_NEAR(path.points()[0].x, 120.0f, 0.01f);
+  EXPECT_NEAR(path.points()[0].y, 70.0f, 0.01f);
+  EXPECT_NEAR(path.points()[3].x, 160.0f, 0.01f);
+  EXPECT_NEAR(path.points()[3].y, 100.0f, 0.01f);
+  EXPECT_NEAR(path.points()[6].x, 120.0f, 0.01f);
+  EXPECT_NEAR(path.points()[6].y, 130.0f, 0.01f);
+  EXPECT_NEAR(path.points()[9].x, 80.0f, 0.01f);
+  EXPECT_NEAR(path.points()[9].y, 100.0f, 0.01f);
+  EXPECT_NEAR(path.points()[12].x, 120.0f, 0.01f);
+  EXPECT_NEAR(path.points()[12].y, 70.0f, 0.01f);
+  // Quarter-oval control offsets use 4/3*(sqrt(2)-1) scaled by the matching semi-axis: the first
+  // control leaves along the top by rx, the second arrives on the 3 o'clock anchor by ry.
+  EXPECT_NEAR(path.points()[1].x, 142.0914f, 0.01f);
+  EXPECT_NEAR(path.points()[1].y, 70.0f, 0.01f);
+  EXPECT_NEAR(path.points()[2].x, 160.0f, 0.01f);
+  EXPECT_NEAR(path.points()[2].y, 83.4315f, 0.01f);
+}
+
+CLI_TEST(PAGXHtmlTest, ReversedDashedEllipseFollowsTheNativeContourOrder) {
+  auto html = LoadXMLAndConvert(R"(
+    <pagx width="240" height="200">
+      <Layer width="240" height="200">
+        <Ellipse position="120,100" size="80,60" reversed="true"/>
+        <Stroke color="#000000" width="4" dashes="10,6"/>
+      </Layer>
+    </pagx>)");
+  ASSERT_FALSE(html.empty());
+  auto tag = FindTagContaining(html, "stroke-dasharray");
+  ASSERT_FALSE(tag.empty());
+  auto d = FindAttribute(tag, "d");
+  ASSERT_FALSE(d.empty());
+  auto path = pagx::PathDataFromSVGString(d);
+  ASSERT_EQ(path.verbs().size(), 6u);
+  ASSERT_EQ(path.points().size(), 13u);
+  EXPECT_EQ(path.verbs()[0], pagx::PathVerb::Move);
+  for (size_t i = 1; i <= 4; i++) {
+    EXPECT_EQ(path.verbs()[i], pagx::PathVerb::Cubic);
+  }
+  EXPECT_EQ(path.verbs().back(), pagx::PathVerb::Close);
+  // Same anchors in reverse order: top midpoint, 9, 6, 3 o'clock, back onto the start point.
+  EXPECT_NEAR(path.points()[0].x, 120.0f, 0.01f);
+  EXPECT_NEAR(path.points()[0].y, 70.0f, 0.01f);
+  EXPECT_NEAR(path.points()[3].x, 80.0f, 0.01f);
+  EXPECT_NEAR(path.points()[3].y, 100.0f, 0.01f);
+  EXPECT_NEAR(path.points()[6].x, 120.0f, 0.01f);
+  EXPECT_NEAR(path.points()[6].y, 130.0f, 0.01f);
+  EXPECT_NEAR(path.points()[9].x, 160.0f, 0.01f);
+  EXPECT_NEAR(path.points()[9].y, 100.0f, 0.01f);
+  EXPECT_NEAR(path.points()[12].x, 120.0f, 0.01f);
+  EXPECT_NEAR(path.points()[12].y, 70.0f, 0.01f);
+  EXPECT_NEAR(path.points()[1].x, 97.9086f, 0.01f);
+  EXPECT_NEAR(path.points()[1].y, 70.0f, 0.01f);
+  EXPECT_NEAR(path.points()[2].x, 80.0f, 0.01f);
+  EXPECT_NEAR(path.points()[2].y, 83.4315f, 0.01f);
+}
+
+// A stroke without a dash pattern has no arc-length consumer, so the semantic element is kept.
+CLI_TEST(PAGXHtmlTest, PlainStrokedEllipseKeepsTheEllipseElement) {
+  auto html = LoadXMLAndConvert(R"(
+    <pagx width="240" height="200">
+      <Layer width="240" height="200">
+        <Ellipse position="120,100" size="80,60"/>
+        <Stroke color="#000000" width="4"/>
+      </Layer>
+    </pagx>)");
+  ASSERT_FALSE(html.empty());
+  auto tag = FindTagContaining(html, "stroke-width");
+  ASSERT_FALSE(tag.empty());
+  EXPECT_NE(tag.find("<ellipse"), std::string::npos);
+  EXPECT_EQ(tag.find("<path"), std::string::npos);
+  EXPECT_EQ(tag.find("stroke-dasharray"), std::string::npos);
+  auto cx = FindAttribute(tag, "cx");
+  auto cy = FindAttribute(tag, "cy");
+  auto rx = FindAttribute(tag, "rx");
+  auto ry = FindAttribute(tag, "ry");
+  ASSERT_FALSE(cx.empty());
+  ASSERT_FALSE(cy.empty());
+  ASSERT_FALSE(rx.empty());
+  ASSERT_FALSE(ry.empty());
+  EXPECT_NEAR(std::stof(cx), 120.0f, 0.01f);
+  EXPECT_NEAR(std::stof(cy), 100.0f, 0.01f);
+  EXPECT_NEAR(std::stof(rx), 40.0f, 0.01f);
+  EXPECT_NEAR(std::stof(ry), 30.0f, 0.01f);
+}
+
+// A reversed rounded rectangle starts at the right edge's upper tangent and rounds the top-right
+// corner counter-clockwise before walking the top edge towards the left. Reordering the edges
+// without reordering the corners would keep the sweep flag of a clockwise traversal, which turns
+// every corner inwards and offsets the dash pattern along the wrong contour.
+CLI_TEST(PAGXHtmlTest, ReversedDashedRoundedRectKeepsTheNativeContour) {
+  auto html = LoadXMLAndConvert(R"(
+    <pagx width="240" height="200">
+      <Layer width="240" height="200">
+        <Rectangle position="120,100" size="200,140" roundness="30" reversed="true"/>
+        <Stroke color="#000000" width="4" dashes="10,6"/>
+      </Layer>
+    </pagx>)");
+  ASSERT_FALSE(html.empty());
+  auto tag = FindTagContaining(html, "stroke-dasharray");
+  ASSERT_FALSE(tag.empty());
+  auto d = FindAttribute(tag, "d");
+  ASSERT_FALSE(d.empty());
+  auto path = pagx::PathDataFromSVGString(d);
+  ASSERT_GE(path.verbs().size(), 9u);
+  ASSERT_GE(path.points().size(), 16u);
+  EXPECT_EQ(path.verbs()[0], pagx::PathVerb::Move);
+  EXPECT_EQ(path.verbs().back(), pagx::PathVerb::Close);
+  // Start on the right edge's upper tangent: (x + w, y + roundness).
+  EXPECT_NEAR(path.points()[0].x, 220.0f, 0.01f);
+  EXPECT_NEAR(path.points()[0].y, 60.0f, 0.01f);
+  // The first segment rounds the top-right corner up to the top tangent, so its control point
+  // stays on the right edge and moves upwards; an inverted corner would move leftwards instead.
+  ASSERT_EQ(path.verbs()[1], pagx::PathVerb::Cubic);
+  EXPECT_NEAR(path.points()[1].x, 220.0f, 0.1f);
+  EXPECT_LT(path.points()[1].y, 60.0f);
+  EXPECT_NEAR(path.points()[3].x, 190.0f, 0.01f);
+  EXPECT_NEAR(path.points()[3].y, 30.0f, 0.01f);
+  // Then the top edge is walked towards the left.
+  ASSERT_EQ(path.verbs()[2], pagx::PathVerb::Line);
+  EXPECT_NEAR(path.points()[4].x, 50.0f, 0.01f);
+  EXPECT_NEAR(path.points()[4].y, 30.0f, 0.01f);
+  // Remaining corners, straight edges and the closing edge, in traversal order.
+  ASSERT_EQ(path.verbs()[3], pagx::PathVerb::Cubic);
+  EXPECT_NEAR(path.points()[7].x, 20.0f, 0.01f);
+  EXPECT_NEAR(path.points()[7].y, 60.0f, 0.01f);
+  ASSERT_EQ(path.verbs()[4], pagx::PathVerb::Line);
+  EXPECT_NEAR(path.points()[8].x, 20.0f, 0.01f);
+  EXPECT_NEAR(path.points()[8].y, 140.0f, 0.01f);
+  ASSERT_EQ(path.verbs()[5], pagx::PathVerb::Cubic);
+  EXPECT_NEAR(path.points()[11].x, 50.0f, 0.01f);
+  EXPECT_NEAR(path.points()[11].y, 170.0f, 0.01f);
+  ASSERT_EQ(path.verbs()[6], pagx::PathVerb::Line);
+  EXPECT_NEAR(path.points()[12].x, 190.0f, 0.01f);
+  EXPECT_NEAR(path.points()[12].y, 170.0f, 0.01f);
+  ASSERT_EQ(path.verbs()[7], pagx::PathVerb::Cubic);
+  EXPECT_NEAR(path.points()[15].x, 220.0f, 0.01f);
+  EXPECT_NEAR(path.points()[15].y, 140.0f, 0.01f);
+  EXPECT_EQ(path.verbs().back(), pagx::PathVerb::Close);
+}
+
+// The clockwise contour is unchanged: it leaves the same tangent downwards along the right edge.
+CLI_TEST(PAGXHtmlTest, DashedRoundedRectKeepsTheClockwiseContour) {
+  auto html = LoadXMLAndConvert(R"(
+    <pagx width="240" height="200">
+      <Layer width="240" height="200">
+        <Rectangle position="120,100" size="200,140" roundness="30"/>
+        <Stroke color="#000000" width="4" dashes="10,6"/>
+      </Layer>
+    </pagx>)");
+  ASSERT_FALSE(html.empty());
+  auto tag = FindTagContaining(html, "stroke-dasharray");
+  ASSERT_FALSE(tag.empty());
+  auto d = FindAttribute(tag, "d");
+  ASSERT_FALSE(d.empty());
+  auto path = pagx::PathDataFromSVGString(d);
+  ASSERT_GE(path.verbs().size(), 9u);
+  EXPECT_EQ(path.verbs()[0], pagx::PathVerb::Move);
+  EXPECT_NEAR(path.points()[0].x, 220.0f, 0.01f);
+  EXPECT_NEAR(path.points()[0].y, 60.0f, 0.01f);
+  ASSERT_EQ(path.verbs()[1], pagx::PathVerb::Line);
+  EXPECT_NEAR(path.points()[1].x, 220.0f, 0.01f);
+  EXPECT_NEAR(path.points()[1].y, 140.0f, 0.01f);
+  ASSERT_EQ(path.verbs()[2], pagx::PathVerb::Cubic);
+  EXPECT_NEAR(path.points()[4].x, 190.0f, 0.01f);
+  EXPECT_NEAR(path.points()[4].y, 170.0f, 0.01f);
+}
+
+// A zero-roundness reversed rectangle keeps its top-right start and its plain edge order.
+CLI_TEST(PAGXHtmlTest, ReversedDashedSquareRectKeepsTheTopRightStart) {
+  auto html = LoadXMLAndConvert(R"(
+    <pagx width="240" height="200">
+      <Layer width="240" height="200">
+        <Rectangle position="120,100" size="200,140" reversed="true"/>
+        <Stroke color="#000000" width="4" dashes="10,6"/>
+      </Layer>
+    </pagx>)");
+  ASSERT_FALSE(html.empty());
+  auto tag = FindTagContaining(html, "stroke-dasharray");
+  ASSERT_FALSE(tag.empty());
+  auto d = FindAttribute(tag, "d");
+  ASSERT_FALSE(d.empty());
+  auto path = pagx::PathDataFromSVGString(d);
+  ASSERT_GE(path.verbs().size(), 5u);
+  ASSERT_GE(path.points().size(), 4u);
+  EXPECT_EQ(path.verbs()[0], pagx::PathVerb::Move);
+  EXPECT_EQ(path.verbs().back(), pagx::PathVerb::Close);
+  EXPECT_NEAR(path.points()[0].x, 220.0f, 0.01f);
+  EXPECT_NEAR(path.points()[0].y, 30.0f, 0.01f);
+  EXPECT_NEAR(path.points()[1].x, 20.0f, 0.01f);
+  EXPECT_NEAR(path.points()[1].y, 30.0f, 0.01f);
+  EXPECT_NEAR(path.points()[2].x, 20.0f, 0.01f);
+  EXPECT_NEAR(path.points()[2].y, 170.0f, 0.01f);
+  EXPECT_NEAR(path.points()[3].x, 220.0f, 0.01f);
+  EXPECT_NEAR(path.points()[3].y, 170.0f, 0.01f);
 }
 
 CLI_TEST(PAGXHtmlTest, GeometryPolystar) {

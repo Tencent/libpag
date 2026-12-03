@@ -1476,7 +1476,7 @@ boundingRect.right  = position.x + size.width / 2
 boundingRect.bottom = position.y + size.height / 2
 ```
 
-**Path Start Point**: Ellipse path starts from the **right midpoint** (3 o'clock position).
+**Path Start Point**: Ellipse path starts from the **top midpoint** (12 o'clock position). The default direction is clockwise; `reversed="true"` walks the contour counter-clockwise from the same start point.
 
 **Example**:
 

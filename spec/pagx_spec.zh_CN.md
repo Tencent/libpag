@@ -1477,7 +1477,7 @@ boundingRect.bottom = position.y + size.height / 2
 
 > [Sample](samples/ellipse.pagx)
 
-**路径起点**：椭圆路径从**右侧中点**（3 点钟方向）开始。
+**路径起点**：椭圆路径从**顶部中点**（12 点钟方向）开始。默认方向为顺时针；`reversed="true"` 时，从同一起点沿逆时针方向绘制。
 
 #### 6.2.3 多边形/星形（Polystar）
 
