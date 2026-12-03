@@ -3199,8 +3199,8 @@ void EmitFloodColorCssAtFrame(const BundleChannelSet& chSet, const std::string& 
   }
 }
 
-void EmitFilterCssAtFrame(const DomTargetBundle& bundle, const BundleChannelSet& chSet,
-                          const std::string& tagName, Frame t, std::string& decls) {
+void EmitFilterCssAtFrame(const DomTargetBundle& bundle, const BundleChannelSet& chSet, Frame t,
+                          std::string& decls) {
   if (!chSet.hasFilterAnim || bundle.primaryHost == nullptr ||
       bundle.primaryHost->nodeType() != NodeType::Layer) {
     return;
@@ -3252,12 +3252,13 @@ void EmitFilterCssAtFrame(const DomTargetBundle& bundle, const BundleChannelSet&
   // reference therefore rides on a wrapper div around this element instead (see
   // residualFilterWrappers and ApplyElementEdits), which keeps the authored chain order because the
   // wrapper's own filter runs on the already-filtered subtree.
-  if (!filterVal.empty() && !bundle.residualFilterId.empty() &&
-      (tagName != "div" || chSet.residualInline)) {
+  if (!filterVal.empty() && !bundle.residualFilterId.empty() && chSet.residualInline) {
     // Only an absolutely positioned div host can take the wrapper that carries the residual stage
-    // (see ApplyElementEdits). An SVG shape, and an in-flow / flex div, cannot: both would gain a
-    // new parent box or lose the stage entirely, so it goes back inside the frame's own list and the
-    // interpolation degrades to steps for this host, which is better than losing the effect.
+    // (see ApplyElementEdits again). An SVG shape, and an in-flow / flex div, cannot: both would gain
+    // a new parent box or lose the stage entirely, so it goes back inside the frame's own list and
+    // the interpolation degrades to steps for this host, which is better than losing the effect.
+    // `residualInline` is the one answer to that question - deciding it again here (with a slightly
+    // different condition) is how the two sides drifted apart.
     filterVal += " " + bundle.residualFilterId;
   }
   if (!filterVal.empty()) {
@@ -3607,7 +3608,7 @@ std::string EvaluateKeyframeCssDecls(const DomTargetBundle& bundle, const Bundle
   }
   EmitPaintCssAtFrame(chSet, tagName, t, decls);
   EmitTextCssAtFrame(bundle, chSet, t, decls);
-  EmitFilterCssAtFrame(bundle, chSet, tagName, t, decls);
+  EmitFilterCssAtFrame(bundle, chSet, t, decls);
   EmitFloodColorCssAtFrame(chSet, tagName, t, decls);
   EmitGradientCssAtFrame(chSet, tagName, t, decls);
 
