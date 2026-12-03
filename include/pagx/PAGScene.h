@@ -174,6 +174,7 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
    * draw() clips content to the output view bounds; uncovered surface pixels retain the configured
    * background when clearing, so they are transparent only when that background is transparent.
    * Render mode, tile options, and subtree caching apply only when rendering the whole canvas.
+   * Hit testing is limited to the target layer subtree and the output view bounds.
    * @return the output rectangle, or std::nullopt when the document has no output view and draw()
    *         renders the whole canvas, or when the declaration is invalid. Use getOutputViewInfo()
    *         to read the status, bounds and diagnostic in one call.
@@ -196,11 +197,10 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
   /**
    * Returns true if the scene's content has changed since the last render, i.e. a redraw would
    * produce different pixels. Hosts driving their own render loop can consult this to skip
-   * redundant full renders on idle frames. Returns true when either the underlying display list
-   * has changed or a pending TextHolder reshape (driven by a ViewModel data bind or animation
-   * text-shaping channel) has not yet been flushed — flush runs inside Record().
-   * Static output views track document/resource notifications and effective display transform or
-   * background changes independently of the temporary layer-tree changes used to draw the target.
+   * redundant full renders on idle frames. For whole-canvas rendering, returns true when either
+   * the underlying display list has changed or a pending TextHolder reshape (driven by a
+   * ViewModel data bind or animation text-shaping channel) has not yet been flushed. Record()
+   * flushes pending reshapes.
    */
   bool hasContentChanged() const;
 
@@ -217,10 +217,6 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
    * under the point, the last is the bottom-most. Returns an empty array if nothing is hit. Hit
    * testing does not require a prior draw(). Accepts surface coordinates (with zoom and content
    * offset applied) instead of the composition's local coordinates.
-   * When the document declares an output view, only the target layer and its descendants are
-   * searched, and the point must map inside the declared output view bounds. A declaration that
-   * cannot be honored returns an empty array. The same output view restrictions apply to
-   * PAGLayer::hitTestPoint().
    * @param surfaceX the x coordinate in surface (device) space.
    * @param surfaceY the y coordinate in surface (device) space.
    */
@@ -241,9 +237,6 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
   // Dispatch target for PAGXDocument::notifyChange. Refreshes the runtime tree in place for edits to
   // this document's own nodes; rebuilds the whole tree when the edit comes from an embedded external
   // document (its nodes are not owned by this scene's document).
-  // `dirtyNodes` is the collapsed Layer set used for the runtime refresh. `reportedDirty` is the
-  // pre-collapse owned set used to decide whether the output view declaration must be validated
-  // again.
   void onNodesChanged(const std::vector<Node*>& dirtyNodes, const std::vector<Node*>& reportedDirty,
                       bool layoutChanged);
 
@@ -260,8 +253,6 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
   // Builds or rebuilds the runtime layer tree and binding from the document, detaching any previous
   // tree first. Used at creation and when an embedded external document changes (an external
   // composition is built into the tree once and cannot be patched in place).
-  // When preResolvedOutputView is set, the caller has already resolved the declaration. The tree
-  // build captures only the validation snapshot.
   void buildRuntimeTree(bool preResolvedOutputView);
   // Resolves and caches the document's default output view state and target layer after a tree
   // build or edit. Cached so renderTo() does not walk the authored layer tree on every frame.
@@ -305,15 +296,13 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
   bool renderTo(const std::shared_ptr<PAGSurface>& surface, tgfx::Context* context, bool autoClear);
 
   // Converts a surface-space point to the layer tree's root coordinate space using the display
-  // list's zoomScale and contentOffset, plus the output view bounds origin when an output view is
-  // active. Returns false if the surface point cannot be mapped (zoom scale is zero). Used by
-  // PAGLayer::hitTestPoint so handles can hit-test in surface coordinates.
+  // list's zoomScale and contentOffset. Returns false if the surface point cannot be mapped (zoom
+  // scale is zero). Used by PAGLayer::hitTestPoint so handles can hit-test in surface coordinates.
   bool surfaceToRoot(float surfaceX, float surfaceY, float* rootX, float* rootY) const;
 
-  // Writes the root-to-surface transform (zoomScale then contentOffset, shifted by the output
-  // window origin when an output view is active) into out and returns true. Returns false if out is
-  // null. Used by PAGLayer::getGlobalMatrix to build the local-to-surface matrix. Returned as a
-  // pagx Matrix to keep tgfx out of this header.
+  // Writes the root-to-surface transform into out and returns true.
+  // Returns false if out is null. Used by PAGLayer::getGlobalMatrix to build the local-to-surface
+  // matrix. Returned as a pagx Matrix to keep tgfx out of this header.
   bool rootToSurfaceMatrix(Matrix* out) const;
 
   // Returns the root-space origin of the output view bounds that draw() subtracts for an output

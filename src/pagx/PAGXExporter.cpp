@@ -1981,9 +1981,8 @@ std::string PAGXSerializer::serialize(const PAGXDocument& doc) {
   xml.addAttribute("width", doc.width);
   xml.addAttribute("height", doc.height);
   if (doc.viewModel != nullptr) xml.addAttribute("viewModel", "@" + doc.viewModel->id);
-  // Write the target view fields exactly as authored. A pair that failed to parse is written back
-  // from its raw declaration instead of being silently dropped, so the resulting file keeps failing
-  // validation on reload instead of quietly turning into a whole-canvas document.
+  // Replay attributes that failed to parse so an invalid declaration still fails validation on
+  // reload instead of becoming a whole-canvas document.
   auto declaredTargetLayer = OutputViewDeclarationAccess::DeclaredTargetLayer(doc);
   auto declaredOutputBounds = OutputViewDeclarationAccess::DeclaredBounds(doc);
   if (!doc.targetLayerId.empty()) {

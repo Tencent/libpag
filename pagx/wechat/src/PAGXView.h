@@ -207,8 +207,6 @@ class PAGXView {
    * biggest area, used for focus-distance scoring). filePaths with no matching layer map to
    * null so callers can tell apart "off-canvas" from "no such filePath".
    *
-   * A declared output window's origin is subtracted before applying the fit transform.
-   *
    * Must be called after buildLayers() so the scene's runtime layer tree exists; otherwise the
    * result is an empty object. The first call triggers the tgfx layer tree to lazily compute and
    * cache each layer's localBounds (estimated at 50-250ms total for a ~50-image document), so it
@@ -654,10 +652,8 @@ class PAGXView {
   std::unordered_map<std::string, std::vector<tgfx::Rect>> collectRootLocalImageBounds() const;
 
   // Returns the given runtime layer's bounds in the root composition's local coordinate space.
-  // PAGScene exposes getGlobalBounds in surface space, with output origin, zoom and offset applied.
-  // This inverts that transform to recover the root-local rect. Returns an
-  // empty rect when the scene is missing, the layer is null, the effective zoom is non-positive, or
-  // the surface bounds are empty.
+  // Returns an empty rect when the scene is missing, the layer is null, the effective zoom is
+  // non-positive, or the surface bounds are empty.
   tgfx::Rect rootLocalBounds(const std::shared_ptr<PAGLayer>& layer) const;
 
   // Attempts to free at least neededBytes from the thumbnail cache by evicting entries in

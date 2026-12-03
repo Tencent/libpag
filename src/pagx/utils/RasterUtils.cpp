@@ -61,9 +61,8 @@ static std::shared_ptr<tgfx::Data> EncodeSurfaceToPNG(const std::shared_ptr<tgfx
 // encodes the surface as PNG. The encoded PNG is the scaled pixel size — the
 // caller is responsible for placing it at the original logical extent so that
 // the consumer stretches the higher-density bitmap back over the same visible
-// area. `Drawer` must be callable as `bool drawer(tgfx::Canvas*)`, returning false when its
-// preparation failed so this helper reports failure instead of encoding a transparent PNG; named
-// functors defined below supply the actual draw logic (the project forbids lambdas).
+// area. `Drawer` must be callable as `bool drawer(tgfx::Canvas*)` and return false on failure.
+// Named functors defined below supply the actual draw logic (the project forbids lambdas).
 template <typename Drawer>
 static std::shared_ptr<tgfx::Data> RenderToPNG(tgfx::Context* context, int width, int height,
                                                float pixelScale, Drawer drawer) {
@@ -106,8 +105,6 @@ struct MaskedLayerDrawer {
   const tgfx::Layer* coordinateSpace;
   const tgfx::Rect& bounds;
 
-  // Returns false when the temporary parent could not be prepared, so RenderToPNG can report a
-  // failure instead of encoding a valid-looking transparent PNG.
   bool operator()(tgfx::Canvas* canvas) const {
     canvas->translate(-bounds.left, -bounds.top);
     if (targetLayer == root) {

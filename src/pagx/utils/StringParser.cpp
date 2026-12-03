@@ -801,13 +801,11 @@ std::string FloatToString(float value) {
   snprintf(buf, sizeof(buf), "%.9g", value);
   std::string s(buf);
   // %g may pick scientific notation for very large or very small magnitudes. Re-emit those
-  // in fixed form so the result always matches the schema's decimal patterns. Small magnitudes
-  // are deliberately not snapped to zero because that would alter rendered output for
-  // baseline-sensitive callers, even for sub-pixel residuals.
+  // in fixed form so the result always matches the schema's decimal patterns. We deliberately
+  // do NOT snap small magnitudes to zero here: even sub-pixel residuals can affect rendered
+  // output for baseline-sensitive callers.
   if (s.find('e') != std::string::npos || s.find('E') != std::string::npos) {
-    // Fixed form uses nine fractional digits. Magnitudes below 1 do not always keep
-    // FLT_DECIMAL_DIG significant digits in this form, so their text is deterministic and
-    // schema-valid but not an exact round-trip. Values that collapse to zero are re-emitted below.
+    // Use 9 fractional digits for the initial fixed form, which can lose significant digits.
     snprintf(buf, sizeof(buf), "%.9f", value);
     s = buf;
     if (s.find_first_not_of("-0.") == std::string::npos) {
