@@ -5229,6 +5229,61 @@ CLI_TEST(PAGXHtmlTest, AnimationMatrixMixedPivotSegmentsFallBackToLinear) {
   EXPECT_NE(html.find("translate(320px, -120px)"), std::string::npos) << html;
 }
 
+// A mask path can sit inside a Group, and a Group bakes its own matrix into everything it paints.
+// The lookup used to scan only the mask layer's own contents, so such a path came back as "not
+// found" and its rebuilt `d` was emitted without the Group's offset.
+CLI_TEST(PAGXHtmlTest, AnimationMaskPathInsideGroupKeepsTheGroupMatrix) {
+  auto exportWithGroupOffset = [](int offset) {
+    std::string xml = R"(<pagx width="320" height="200">
+    <Layer left="0" right="0" top="0" bottom="0">
+      <Rectangle left="0" right="0" top="0" bottom="0"/>
+      <Fill color="#F8FAFC"/>
+    </Layer>
+    <Layer left="0" right="0" top="0" bottom="0">
+      <Layer id="maskSrc" visible="false">
+        <Group position=")" +
+                      std::to_string(offset) + R"(,0">)";
+    xml += R"(
+          <Path id="maskPath" data="M 40 20 L 280 20 L 280 180 L 40 180 Z"/>
+          <Fill>
+            <LinearGradient startPoint="0.6,0.5" endPoint="1,0.5">
+              <ColorStop offset="0" color="#FFFFFFFF"/>
+              <ColorStop offset="1" color="#FFFFFF00"/>
+            </LinearGradient>
+          </Fill>
+        </Group>
+      </Layer>
+      <Layer mask="@maskSrc" maskType="alpha">
+        <Rectangle position="160,100" size="240,160"/>
+        <Fill color="#2563EB"/>
+      </Layer>
+    </Layer>
+    <Animations>
+      <Animation id="slideMask" duration="60" frameRate="60" loop="once">
+        <Object target="maskPath">
+          <Channel name="point1.x" type="float">
+            <Key time="0" value="40" interpolation="linear"/>
+            <Key time="60" value="280"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+    pagx::HTMLExportOptions options;
+    options.extractStyleSheet = false;
+    return LoadXMLAndConvert(xml, options);
+  };
+
+  auto atOrigin = exportWithGroupOffset(0);
+  auto shifted = exportWithGroupOffset(40);
+  ASSERT_FALSE(atOrigin.empty());
+  ASSERT_FALSE(shifted.empty());
+  // The stop carries the authored corner (40, 20) when the Group sits at the origin.
+  EXPECT_NE(atOrigin.find("d: path(\"M40 20"), std::string::npos) << atOrigin;
+  // With the Group at x=40 the same corner lands at 80: the Group matrix has to reach the frame.
+  EXPECT_NE(shifted.find("d: path(\"M80 20"), std::string::npos) << shifted;
+}
+
 // A painted Path's point channels move the shape itself, so the frame rewrites `d`. Clipping the
 // static outline to the new geometry would leave only their intersection painted.
 CLI_TEST(PAGXHtmlTest, AnimationPathPointsRewriteDInsteadOfClipping) {

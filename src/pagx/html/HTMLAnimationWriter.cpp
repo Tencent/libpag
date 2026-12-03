@@ -739,25 +739,54 @@ bool ParsePointChannelName(const std::string& name, size_t& outIndex, bool& outI
 // Returns the matrix that maps the mask path's own coordinates into the masked element's space.
 // A Path used by a mask lives in the mask layer's subtree, so the chain from the mask root down to
 // its parent layer has to be accumulated the same way writeMaskGeometry does.
-bool FindMaskPathMatrix(const Layer* layer, const Path* target, const Matrix& parent, Matrix& out) {
-  if (layer == nullptr) {
+// Element-level half of the mask-path lookup. The target can sit directly in a layer's contents or
+// inside a Group, and a Group bakes its own matrix into everything it paints, so a path nested in one
+// carries that factor too. Only `contents` used to be scanned, so a mask path inside a Group came
+// back as "not found" and its rebuilt `d` was emitted untransformed.
+bool FindMaskPathMatrixInElements(const std::vector<Element*>& elements, const Path* target,
+                                  const Matrix& parent, int depth, Matrix& out) {
+  // Same ceiling the writers use: a pathological group tree must not recurse without bound.
+  if (depth >= HTMLWriterContext::MAX_RECURSION_DEPTH) {
     return false;
   }
-  Matrix combined = parent * BuildLayerMatrix(layer);
-  for (auto* element : layer->contents) {
+  for (auto* element : elements) {
+    if (element == nullptr) {
+      continue;
+    }
     if (element == target) {
-      out = combined;
+      out = parent;
+      return true;
+    }
+    if (element->nodeType() != NodeType::Group) {
+      continue;
+    }
+    auto* group = static_cast<const Group*>(element);
+    if (FindMaskPathMatrixInElements(group->elements, target, parent * BuildGroupMatrix(group),
+                                     depth + 1, out)) {
       return true;
     }
   }
+  return false;
+}
+
+bool FindMaskPathMatrix(const Layer* layer, const Path* target, const Matrix& parent, int depth,
+                        Matrix& out) {
+  if (layer == nullptr || depth >= HTMLWriterContext::MAX_RECURSION_DEPTH) {
+    return false;
+  }
+  Matrix combined = parent * BuildLayerMatrix(layer);
+  if (FindMaskPathMatrixInElements(layer->contents, target, combined, depth, out)) {
+    return true;
+  }
   for (auto* child : layer->children) {
-    if (FindMaskPathMatrix(child, target, combined, out)) {
+    if (FindMaskPathMatrix(child, target, combined, depth + 1, out)) {
       return true;
     }
   }
   if (layer->composition != nullptr) {
+    // A composition mount renders the same tree again, starting from this layer's matrix.
     for (auto* compLayer : layer->composition->layers) {
-      if (FindMaskPathMatrix(compLayer, target, combined, out)) {
+      if (FindMaskPathMatrix(compLayer, target, combined, depth + 1, out)) {
         return true;
       }
     }
@@ -2457,7 +2486,7 @@ BundleChannelSet CollectBundleChannels(
     if (maskIt != maskPathToLayer.end() && maskIt->second != nullptr &&
         maskIt->second->mask != nullptr) {
       Matrix maskMatrix = {};
-      if (FindMaskPathMatrix(maskIt->second->mask, result.pointPath, {}, maskMatrix)) {
+      if (FindMaskPathMatrix(maskIt->second->mask, result.pointPath, {}, 0, maskMatrix)) {
         result.maskMatrix = maskMatrix;
       }
     }
@@ -5921,8 +5950,12 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
         stopTimes.insert(windowEnd);
         std::string stops = {};
         for (Frame t : stopTimes) {
-          std::string d = RebuildAnimatedPathSVGString(bundle.maskPath, chSet.maskPtX,
-                                                       chSet.maskPtY, EvalFrameFor(chSet, t));
+          // A coverage mask path lives inside an inline <mask>, and anything between the mask layer
+          // and the path (a Group, or the layer chain itself) contributes a matrix the authored
+          // coordinates do not carry.
+          std::string d =
+              RebuildAnimatedPathSVGString(bundle.maskPath, chSet.maskPtX, chSet.maskPtY,
+                                           EvalFrameFor(chSet, t), chSet.maskMatrix);
           Frame relTime = (t >= windowStart) ? (t - windowStart) : 0;
           // The mask writes `d` directly instead of going through the CSS emitters, so it has to
           // carry its own timing: a hold key on a mask point used to be sampled like any other and
