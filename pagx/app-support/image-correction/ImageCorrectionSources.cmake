@@ -18,5 +18,5 @@
 
 set(PAGX_IMAGE_CORRECTION_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/ImageColorCorrectionEffect.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/ImageColorCorrectionInjector.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ImageCorrectionInjector.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ImageColorCorrectionParser.cpp)
