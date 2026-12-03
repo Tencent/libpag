@@ -1836,6 +1836,7 @@ void HTMLWriter::writeTextModifier(HTMLBuilder& out, const std::vector<GeoInfo>&
           } else if (!fill && stroke) {
             charStyle += ";color:transparent";
           }
+          float realTextStrokeWidth = -1.0f;
           if (stroke) {
             Color strokeColor = {};
             float strokeWidth = stroke->width;
@@ -1859,6 +1860,7 @@ void HTMLWriter::writeTextModifier(HTMLBuilder& out, const std::vector<GeoInfo>&
               bool hasFill = fill && fill->color;
               auto strokeCss = ResolveTextStrokeCss(strokeWidth, stroke->align, hasFill);
               if (strokeCss.width > 0.0f) {
+                realTextStrokeWidth = strokeCss.width;
                 charStyle += ";-webkit-text-stroke:" + CssFloatToString(strokeCss.width) + "px " +
                              ColorToRGBA(strokeColor, stroke->alpha);
                 if (strokeCss.paintOrderStrokeFill) {
@@ -1882,6 +1884,8 @@ void HTMLWriter::writeTextModifier(HTMLBuilder& out, const std::vector<GeoInfo>&
             std::string spanId = composed ? _ctx->nextId("mixedGlyph")
                                           : spanModifier->id + "_g" + std::to_string(charIdx);
             out.addAttr("id", spanId);
+            _ctx->animation.tagFacts[spanId].tagName = "span";
+            _ctx->animation.tagFacts[spanId].textStrokeWidth = realTextStrokeWidth;
             HTMLWriterContext::AnimationState::RangeSelectorGlyph record = {};
             record.modifier = modifier;
             record.ownerText = text;

@@ -460,6 +460,20 @@ class HTMLWriterContext {
 
     // A RangeSelector channel moves which glyphs its TextModifier reaches, so it is fanned out to
     // one rule per glyph. Each glyph records what the emitter needs to rebuild its modifier pose.
+    // Facts about the tag a writer actually emitted, recorded at write time. The animation pass used
+    // to recover them by scanning the generated markup again (a text search for a stroke declaration,
+    // for `position:absolute`); recording them here keeps one source of truth and removes the scan.
+    struct TagInfo {
+      std::string tagName = {};
+      // The tag's style already carries `position:absolute`.
+      bool inlineAbsolute = false;
+      // Authored width of the glyph's real `-webkit-text-stroke`; -1 when the tag has none. The
+      // faux-bold emulation writes a `currentColor` stroke, which is not the authored outline and is
+      // deliberately not recorded here.
+      float textStrokeWidth = -1.0f;
+    };
+    std::unordered_map<std::string, TagInfo> tagFacts = {};
+
     struct RangeSelectorGlyph {
       const RangeSelector* selector = nullptr;
       const TextModifier* modifier = nullptr;

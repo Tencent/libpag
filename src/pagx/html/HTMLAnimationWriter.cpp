@@ -895,53 +895,6 @@ size_t FindEnclosingSvgStart(const std::string& html, size_t pos) {
   return std::string::npos;
 }
 
-// Authored width of the span's **real** text stroke. A span can carry two `-webkit-text-stroke`
-// declarations (the authored outline and the faux-bold emulation), so the first one is not
-// necessarily the outline: only the declaration whose colour is not `currentColor` counts.
-// Returns -1 when the tag has no real declaration.
-float ReadRealTextStrokeWidth(const std::string& tag) {
-  static const std::string strokeProp = "-webkit-text-stroke:";
-  static const std::string varMarker = "var(--pagx-text-stroke-width,";
-  static const std::string currentColor = "currentColor";
-  size_t pos = tag.find(strokeProp);
-  while (pos != std::string::npos) {
-    size_t valueStart = pos + strokeProp.size();
-    size_t valueEnd = tag.find(';', valueStart);
-    size_t quoteEnd = tag.find('"', valueStart);
-    if (valueEnd == std::string::npos || (quoteEnd != std::string::npos && quoteEnd < valueEnd)) {
-      valueEnd = quoteEnd == std::string::npos ? tag.size() : quoteEnd;
-    }
-    std::string value = tag.substr(valueStart, valueEnd - valueStart);
-    while (!value.empty() && value.back() == ' ') {
-      value.pop_back();
-    }
-    const bool real =
-        value.size() < currentColor.size() ||
-        value.compare(value.size() - currentColor.size(), currentColor.size(), currentColor) != 0;
-    if (real) {
-      size_t numberStart = valueStart;
-      size_t marker = value.find(varMarker);
-      if (marker != std::string::npos) {
-        numberStart = valueStart + marker + varMarker.size();
-      }
-      while (numberStart < valueEnd && tag[numberStart] == ' ') {
-        ++numberStart;
-      }
-      size_t numberEnd = numberStart;
-      while (numberEnd < valueEnd &&
-             (std::isdigit(static_cast<unsigned char>(tag[numberEnd])) || tag[numberEnd] == '.')) {
-        ++numberEnd;
-      }
-      if (numberEnd > numberStart) {
-        return std::strtof(tag.substr(numberStart, numberEnd - numberStart).c_str(), nullptr);
-      }
-      return 0.0f;
-    }
-    pos = tag.find(strokeProp, valueEnd);
-  }
-  return -1.0f;
-}
-
 // Rewrites the width of a span's text stroke declarations so they read the animated variable, keeping
 // the authored width as its fallback. The width cannot ride on the `-webkit-text-stroke` shorthand's
 // own animation: Chromium treats `-webkit-text-stroke-width` as non-interpolable and steps it at the
@@ -6124,15 +6077,12 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
             // The emulation and a real Stroke write the same width variable. When the span has a
             // real outline the emulation adds to its width instead of replacing it; when that width
             // is animated the stroke owns the variable and the emulation stands down.
-            auto rangeIt = tagIndex.rangeById.find(element.id);
-            if (rangeIt != tagIndex.rangeById.end()) {
-              std::string tag = bodyHtml.substr(rangeIt->second.first,
-                                                rangeIt->second.second - rangeIt->second.first);
-              float realWidth = ReadRealTextStrokeWidth(tag);
-              if (realWidth >= 0.0f) {
-                stopSet.hasFauxBoldBaseWidth = true;
-                stopSet.fauxBoldBaseWidth = realWidth;
-              }
+            // The width is the one the span recorded when it wrote the outline, not a value read
+            // back from the markup.
+            auto factIt = _ctx.animation.tagFacts.find(element.id);
+            if (factIt != _ctx.animation.tagFacts.end() && factIt->second.textStrokeWidth >= 0.0f) {
+              stopSet.hasFauxBoldBaseWidth = true;
+              stopSet.fauxBoldBaseWidth = factIt->second.textStrokeWidth;
             }
           }
           if (!bundle.residualFilterId.empty()) {
