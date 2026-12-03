@@ -35,6 +35,7 @@
 #include "cli/CommandRender.h"
 #include "cli/CommandResolve.h"
 #include "cli/CommandVerify.h"
+#include "nlohmann/json.hpp"
 #include "pagx/PAGImporter.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/PAGXExporter.h"
@@ -2803,6 +2804,141 @@ CLI_TEST(PAGXCliTest, Layout_PaddingStretchNested) {
   auto output = oss.str();
   EXPECT_EQ(ret, 0);
   EXPECT_TRUE(output.find("stretch-fill element affected by padding") == std::string::npos);
+}
+
+//==============================================================================
+// Layout JSON tests
+//==============================================================================
+
+static std::string CaptureLayoutJson(const std::string& resourceName,
+                                     std::vector<std::string> extraArgs = {}) {
+  auto path = TestResourcePath(resourceName);
+  std::vector<std::string> args = {"layout", "--json"};
+  for (auto& arg : extraArgs) {
+    args.push_back(std::move(arg));
+  }
+  args.push_back(path);
+  auto old = std::cout.rdbuf();
+  std::ostringstream oss;
+  std::cout.rdbuf(oss.rdbuf());
+  auto ret = CallRun(pagx::cli::RunLayout, std::move(args));
+  std::cout.rdbuf(old);
+  EXPECT_EQ(ret, 0);
+  return oss.str();
+}
+
+CLI_TEST(PAGXCliTest, Layout_JsonFloatBounds) {
+  auto output = CaptureLayoutJson("layout_json.pagx");
+  auto json = nlohmann::json::parse(output, nullptr, false);
+  ASSERT_FALSE(json.is_discarded());
+  ASSERT_TRUE(json.contains("document"));
+  EXPECT_EQ(json["document"]["width"], 400);
+  EXPECT_EQ(json["document"]["height"], 300);
+  ASSERT_TRUE(json["nodes"].is_array());
+  EXPECT_FALSE(json["nodes"].empty());
+
+  const nlohmann::json* card = nullptr;
+  for (const auto& node : json["nodes"]) {
+    if (node.value("id", "") == "card") {
+      card = &node;
+      break;
+    }
+  }
+  ASSERT_NE(card, nullptr);
+  ASSERT_TRUE((*card)["layoutBounds"].is_array());
+  EXPECT_EQ((*card)["layoutBounds"].size(), 4u);
+  EXPECT_FLOAT_EQ((*card)["layoutBounds"][3].get<float>(), 133.5f);
+  // The Layer starts on line 3 of the sample file.
+  EXPECT_EQ((*card)["line"], 3);
+}
+
+CLI_TEST(PAGXCliTest, Layout_JsonRenderBounds) {
+  auto withRender = CaptureLayoutJson("layout_json.pagx", {"--render-bounds"});
+  auto withJson = nlohmann::json::parse(withRender, nullptr, false);
+  ASSERT_FALSE(withJson.is_discarded());
+
+  bool foundLayer = false;
+  for (const auto& node : withJson["nodes"]) {
+    if (node.value("tag", "") == "Layer") {
+      foundLayer = true;
+      ASSERT_TRUE(node.contains("renderBounds")) << node.dump();
+    } else {
+      EXPECT_FALSE(node.contains("renderBounds")) << node.dump();
+    }
+  }
+  EXPECT_TRUE(foundLayer);
+
+  // The first Layer carries a drop shadow, so its rendered bounds exceed its layout bounds.
+  const nlohmann::json* card = nullptr;
+  for (const auto& node : withJson["nodes"]) {
+    if (node.value("id", "") == "card") {
+      card = &node;
+      break;
+    }
+  }
+  ASSERT_NE(card, nullptr);
+  auto layoutBounds = (*card)["layoutBounds"];
+  auto renderBounds = (*card)["renderBounds"];
+  EXPECT_LT(renderBounds[0].get<float>(), layoutBounds[0].get<float>());
+  EXPECT_GT(renderBounds[2].get<float>(), layoutBounds[2].get<float>());
+  EXPECT_GT(renderBounds[3].get<float>(), layoutBounds[3].get<float>());
+
+  auto withoutRender = CaptureLayoutJson("layout_json.pagx");
+  auto withoutJson = nlohmann::json::parse(withoutRender, nullptr, false);
+  ASSERT_FALSE(withoutJson.is_discarded());
+  for (const auto& node : withoutJson["nodes"]) {
+    EXPECT_FALSE(node.contains("renderBounds")) << node.dump();
+  }
+}
+
+CLI_TEST(PAGXCliTest, Layout_JsonInvisibleAndComposition) {
+  auto output = CaptureLayoutJson("layout_json_hidden.pagx");
+  auto json = nlohmann::json::parse(output, nullptr, false);
+  ASSERT_FALSE(json.is_discarded());
+
+  const nlohmann::json* hidden = nullptr;
+  const nlohmann::json* badge = nullptr;
+  size_t layerCount = 0;
+  for (const auto& node : json["nodes"]) {
+    if (node.value("tag", "") == "Layer") {
+      layerCount++;
+    }
+    if (node.value("id", "") == "hidden") {
+      hidden = &node;
+    } else if (node.value("id", "") == "badge") {
+      badge = &node;
+    }
+  }
+  ASSERT_NE(hidden, nullptr);
+  EXPECT_EQ((*hidden)["visible"], false);
+  EXPECT_TRUE((*hidden)["layoutBounds"].is_array());
+  EXPECT_FLOAT_EQ((*hidden)["layoutBounds"][2].get<float>(), 100.0f);
+
+  // A Layer referencing a Composition is a leaf: its internal Layers are not expanded.
+  ASSERT_NE(badge, nullptr);
+  EXPECT_EQ((*badge)["line"], 6);
+  EXPECT_FALSE((*badge).contains("children"));
+  EXPECT_EQ(layerCount, 2u);
+  for (const auto& node : json["nodes"]) {
+    auto id = node.value("id", "");
+    EXPECT_NE(id, "badgeBackground");
+    EXPECT_NE(id, "badgeDot");
+  }
+}
+
+CLI_TEST(PAGXCliTest, Layout_XmlFloat) {
+  auto inputPath = TestResourcePath("layout_json.pagx");
+  std::streambuf* old = std::cout.rdbuf();
+  std::ostringstream oss;
+  std::cout.rdbuf(oss.rdbuf());
+  auto ret = CallRun(pagx::cli::RunLayout, {"layout", inputPath});
+  std::cout.rdbuf(old);
+  EXPECT_EQ(ret, 0);
+  auto output = oss.str();
+  EXPECT_NE(output.find("bounds=\"10,20,200,183.5\""), std::string::npos) << output;
+  EXPECT_NE(output.find("bounds=\"10,20,200,133.5\""), std::string::npos) << output;
+  EXPECT_EQ(output.find("133.500"), std::string::npos) << output;
+  EXPECT_EQ(output.find("183.500"), std::string::npos) << output;
 }
 
 // Layers at different positions but identical structure should be detected as extractable.

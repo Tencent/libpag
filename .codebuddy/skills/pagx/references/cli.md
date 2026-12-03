@@ -185,8 +185,14 @@ pagx layout --depth 1 input.pagx                             # only one level of
 | `--id <id>` | Limit scope to the Layer with the specified `id` attribute |
 | `--xpath <expr>` | Limit scope to Layers matched by XPath expression |
 | `--depth <n>` | Limit Layer nesting depth (0 or negative = unlimited, default: unlimited) |
+| `--json` | Emit a flat JSON node list instead of XML (see below) |
+| `--render-bounds` | With `--json`, also emit each Layer's rendered pixel bounds |
 
-`--id` and `--xpath` are mutually exclusive.
+`--id` and `--xpath` are mutually exclusive. `--json` cannot be combined with `--id`,
+`--xpath` or `--depth`; `--render-bounds` requires `--json`.
+
+Bounds keep up to 3 decimals and drop trailing zeros (`133.5`, `8`), so fractional layout
+sizes survive; the XML `bounds` attribute uses the same format.
 
 ```xml
 <layout>
@@ -217,6 +223,36 @@ Layout attributes output when non-default: `layout`, `gap`, `flex`, `padding`, `
 
 `pagx verify` outputs the same format to `input.layout.xml` (or `input.{id}.layout.xml`
 when scoped with `--id`), with bounds in canvas coordinates matching `pagx layout` format.
+
+### JSON output
+
+`--json` prints one object with a flat `nodes` array in document order (depth-first,
+pre-order), covering both Layers and their inline elements (Rectangle, Text, Group…). Bounds
+are always in document coordinates:
+
+```json
+{
+  "version": 1,
+  "document": {"width": 400, "height": 300},
+  "nodes": [
+    {"line": 2, "tag": "Layer", "id": "column", "name": "Column", "depth": 0, "layoutBounds": [10, 20, 200, 183.5]},
+    {"line": 3, "tag": "Layer", "id": "card", "name": "Card", "depth": 1, "layoutBounds": [10, 20, 200, 133.5]},
+    {"line": 4, "tag": "Rectangle", "depth": 2, "layoutBounds": [10, 20, 200, 134]}
+  ]
+}
+```
+
+| Field | Description |
+|-------|-------------|
+| `line` | Line of the element's start tag in the source file (omitted when unknown) |
+| `tag` | Element name; `Layer` for Layers |
+| `id` / `name` | Layer attributes, present on Layers only |
+| `depth` | Nesting depth, 0 for top-level nodes |
+| `visible` | Present only as `false` for `visible="false"` Layers |
+| `layoutBounds` | Layout bounds `[x, y, width, height]` in document coordinates |
+| `renderBounds` | Rendered pixel bounds including stroke, shadows and blur; Layers only, and only with `--render-bounds` |
+
+A Layer referencing a Composition is a leaf: the Composition's inner Layers are not expanded.
 
 ---
 

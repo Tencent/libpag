@@ -19,6 +19,7 @@
 #include "cli/FormatUtils.h"
 #include <libxml/parser.h>
 #include <algorithm>
+#include <cstdio>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -497,9 +498,24 @@ void WriteLayoutAttrs(std::ostream& os, LayoutMode layout, float gap, float flex
   }
 }
 
+std::string FormatFloat(float value, int maxDecimals) {
+  char buffer[64] = {};
+  snprintf(buffer, sizeof(buffer), "%.*f", maxDecimals, static_cast<double>(value));
+  std::string result = buffer;
+  auto dot = result.find('.');
+  if (dot != std::string::npos) {
+    auto last = result.find_last_not_of('0');
+    result.erase(last == dot ? dot : last + 1);
+  }
+  if (result == "-0") {
+    result = "0";
+  }
+  return result;
+}
+
 void WriteBoundsAttr(std::ostream& os, float x, float y, float width, float height) {
-  os << " bounds=\"" << static_cast<int>(x) << "," << static_cast<int>(y) << ","
-     << static_cast<int>(width) << "," << static_cast<int>(height) << "\"";
+  os << " bounds=\"" << FormatFloat(x) << "," << FormatFloat(y) << "," << FormatFloat(width) << ","
+     << FormatFloat(height) << "\"";
 }
 
 }  // namespace pagx::cli

@@ -31,6 +31,8 @@
 #include "pagx/nodes/Layer.h"
 #include "pagx/nodes/LayoutNode.h"
 #include "pagx/nodes/TextBox.h"
+#include "renderer/LayerBuilder.h"
+#include "tgfx/layers/Layer.h"
 
 namespace pagx::cli {
 
@@ -61,6 +63,7 @@ struct CheckNode {
   std::string id;
   int index = -1;
   int line = 0;
+  const Layer* layer = nullptr;
   CheckRect bounds;
   LayoutAttrs attrs;
   std::vector<std::shared_ptr<CheckNode>> children;
@@ -71,6 +74,8 @@ struct LayoutOptions {
   std::string id;
   std::string xpath;
   int depth = 0;
+  bool jsonOutput = false;
+  bool renderBounds = false;
 };
 
 // ============================================================================
@@ -114,6 +119,32 @@ static void BuildElementNodes(const std::vector<Element*>& elements,
 // Layer Tree Building
 // ============================================================================
 
+// A Layer may interleave its elements and child Layers in the source file, while the document
+// model keeps them in two separate lists. Merge both lists back into source order by line number.
+// Nodes without line information (e.g. loaded from a .pag file) keep elements before child Layers.
+static std::vector<std::shared_ptr<CheckNode>> MergeInSourceOrder(
+    const std::vector<std::shared_ptr<CheckNode>>& elementNodes,
+    const std::vector<std::shared_ptr<CheckNode>>& childLayerNodes) {
+  std::vector<std::shared_ptr<CheckNode>> result;
+  result.reserve(elementNodes.size() + childLayerNodes.size());
+  size_t elementIndex = 0;
+  size_t layerIndex = 0;
+  while (elementIndex < elementNodes.size() && layerIndex < childLayerNodes.size()) {
+    int elementLine = elementNodes[elementIndex]->line;
+    int layerLine = childLayerNodes[layerIndex]->line;
+    if (elementLine >= 0 && layerLine >= 0 && layerLine < elementLine) {
+      result.push_back(childLayerNodes[layerIndex++]);
+    } else {
+      result.push_back(elementNodes[elementIndex++]);
+    }
+  }
+  result.insert(result.end(), elementNodes.begin() + static_cast<std::ptrdiff_t>(elementIndex),
+                elementNodes.end());
+  result.insert(result.end(), childLayerNodes.begin() + static_cast<std::ptrdiff_t>(layerIndex),
+                childLayerNodes.end());
+  return result;
+}
+
 static std::shared_ptr<CheckNode> BuildLayoutTree(const Layer* layer, float parentX, float parentY,
                                                   int indexInParent, int maxDepth,
                                                   int currentDepth = 0) {
@@ -126,6 +157,7 @@ static std::shared_ptr<CheckNode> BuildLayoutTree(const Layer* layer, float pare
   node->id = layer->id;
   node->index = indexInParent;
   node->line = layer->sourceLine;
+  node->layer = layer;
 
   auto lb = layer->layoutBounds();
   node->bounds = {parentX + lb.x, parentY + lb.y, lb.width, lb.height};
@@ -156,10 +188,7 @@ static std::shared_ptr<CheckNode> BuildLayoutTree(const Layer* layer, float pare
     }
   }
 
-  std::vector<std::shared_ptr<CheckNode>> allChildren;
-  allChildren.reserve(elementNodes.size() + childLayerNodes.size());
-  allChildren.insert(allChildren.end(), elementNodes.begin(), elementNodes.end());
-  allChildren.insert(allChildren.end(), childLayerNodes.begin(), childLayerNodes.end());
+  auto allChildren = MergeInSourceOrder(elementNodes, childLayerNodes);
   if (!allChildren.empty()) {
     node->children = std::move(allChildren);
   }
@@ -211,6 +240,83 @@ static void PrintNodeXml(std::ostream& os, const CheckNode& node, int indent) {
 }
 
 // ============================================================================
+// JSON Output
+// ============================================================================
+
+static void WriteJsonRect(std::ostream& os, const char* key, float x, float y, float width,
+                          float height) {
+  os << ", \"" << key << "\": [" << FormatFloat(x) << ", " << FormatFloat(y) << ", "
+     << FormatFloat(width) << ", " << FormatFloat(height) << "]";
+}
+
+static void CollectNodeJson(const CheckNode& node, int depth, const LayerBuildResult* renderResult,
+                            std::vector<std::string>& out) {
+  std::ostringstream os;
+  os << "{";
+  if (node.line >= 0) {
+    os << "\"line\": " << node.line << ", ";
+  }
+  os << "\"tag\": \"" << node.tagName << "\"";
+  if (node.layer != nullptr) {
+    os << ", \"id\": \"" << EscapeJson(node.layer->id) << "\", \"name\": \""
+       << EscapeJson(node.layer->name) << "\"";
+  }
+  os << ", \"depth\": " << depth;
+  if (node.layer != nullptr && !node.layer->visible) {
+    os << ", \"visible\": false";
+  }
+  WriteJsonRect(os, "layoutBounds", node.bounds.x, node.bounds.y, node.bounds.width,
+                node.bounds.height);
+  if (node.layer != nullptr && renderResult != nullptr) {
+    auto tgfxLayer = renderResult->getLayer(node.layer);
+    if (tgfxLayer != nullptr) {
+      auto bounds = tgfxLayer->getBounds(renderResult->root.get(), true);
+      WriteJsonRect(os, "renderBounds", bounds.left, bounds.top, bounds.width(), bounds.height());
+    }
+  }
+  os << "}";
+  out.push_back(os.str());
+  for (const auto& child : node.children) {
+    CollectNodeJson(*child, depth + 1, renderResult, out);
+  }
+}
+
+static int PrintLayoutJson(PAGXDocument* document, bool includeRenderBounds) {
+  std::vector<std::shared_ptr<CheckNode>> roots = {};
+  for (int i = 0; i < static_cast<int>(document->layers.size()); ++i) {
+    auto node = BuildLayoutTree(document->layers[i], 0, 0, i, 0);
+    if (node) {
+      roots.push_back(node);
+    }
+  }
+
+  LayerBuildResult buildResult = {};
+  if (includeRenderBounds) {
+    buildResult = LayerBuilder::BuildWithMap(document);
+    if (buildResult.root == nullptr) {
+      std::cerr << "pagx layout: failed to build layer tree\n";
+      return 1;
+    }
+  }
+
+  std::vector<std::string> nodes = {};
+  for (const auto& root : roots) {
+    CollectNodeJson(*root, 0, includeRenderBounds ? &buildResult : nullptr, nodes);
+  }
+
+  std::cout << "{\n"
+            << "  \"version\": 1,\n"
+            << "  \"document\": {\"width\": " << FormatFloat(document->width)
+            << ", \"height\": " << FormatFloat(document->height) << "},\n"
+            << "  \"nodes\": [";
+  for (size_t i = 0; i < nodes.size(); ++i) {
+    std::cout << (i == 0 ? "\n    " : ",\n    ") << nodes[i];
+  }
+  std::cout << (nodes.empty() ? "]\n" : "\n  ]\n") << "}\n";
+  return 0;
+}
+
+// ============================================================================
 // Public API
 // ============================================================================
 
@@ -247,11 +353,17 @@ static void PrintUsage() {
             << "\n"
             << "Display layout structure of a PAGX file in XML format. Outputs the full\n"
             << "layout tree with bounds (x,y,width,height) for all Layers and elements.\n"
+            << "Bounds keep up to 3 decimals.\n"
             << "\n"
             << "Options:\n"
             << "  --id <id>             Limit scope to the Layer with the specified id\n"
             << "  --xpath <expr>        Limit scope to Layers matched by XPath expression\n"
             << "  --depth <n>           Limit Layer nesting depth (0 or negative = unlimited)\n"
+            << "  --json                Output all Layers and elements as a JSON node list in\n"
+            << "                        document order, with bounds in document coordinates.\n"
+            << "                        Cannot be combined with --id, --xpath or --depth\n"
+            << "  --render-bounds       With --json, also output the rendered pixel bounds of\n"
+            << "                        each Layer (including stroke, shadows, and blur)\n"
             << "  -h, --help            Show this help message\n";
 }
 
@@ -275,6 +387,10 @@ static int ParseOptions(int argc, char* argv[], LayoutOptions* opts) {
         return 1;
       }
       opts->depth = atoi(argv[++i]);
+    } else if (strcmp(argv[i], "--json") == 0) {
+      opts->jsonOutput = true;
+    } else if (strcmp(argv[i], "--render-bounds") == 0) {
+      opts->renderBounds = true;
     } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
       PrintUsage();
       return -1;
@@ -291,6 +407,14 @@ static int ParseOptions(int argc, char* argv[], LayoutOptions* opts) {
   }
   if (!opts->id.empty() && !opts->xpath.empty()) {
     std::cerr << "pagx layout: --id and --xpath are mutually exclusive\n";
+    return 1;
+  }
+  if (opts->jsonOutput && (!opts->id.empty() || !opts->xpath.empty() || opts->depth > 0)) {
+    std::cerr << "pagx layout: --json cannot be combined with --id, --xpath or --depth\n";
+    return 1;
+  }
+  if (opts->renderBounds && !opts->jsonOutput) {
+    std::cerr << "pagx layout: --render-bounds requires --json\n";
     return 1;
   }
   return 0;
@@ -313,6 +437,10 @@ int RunLayout(int argc, char* argv[]) {
   }
 
   document->applyLayout();
+
+  if (opts.jsonOutput) {
+    return PrintLayoutJson(document.get(), opts.renderBounds);
+  }
 
   // Resolve target layers.
   std::vector<const Layer*> targetLayers;

@@ -1,0 +1,19 @@
+<pagx width="400" height="300">
+  <Layer id="hidden" name="Hidden" left="10" top="10" width="100" height="50" visible="false">
+    <Rectangle width="100%" height="100%"/>
+    <Fill color="#FF0000"/>
+  </Layer>
+  <Layer id="badge" name="Badge" left="150" top="40" width="120" height="60" composition="@badgeComp"/>
+  <Resources>
+    <Composition id="badgeComp" width="120" height="60">
+      <Layer id="badgeBackground">
+        <Rectangle width="120" height="60" roundness="8"/>
+        <Fill color="#3B82F6"/>
+      </Layer>
+      <Layer id="badgeDot" left="10" top="10" width="20" height="20">
+        <Ellipse width="100%" height="100%"/>
+        <Fill color="#FFFFFF"/>
+      </Layer>
+    </Composition>
+  </Resources>
+</pagx>

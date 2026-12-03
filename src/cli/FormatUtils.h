@@ -81,7 +81,12 @@ void WriteLayoutAttrs(std::ostream& os, LayoutMode layout, float gap, float flex
                       const Padding& padding, Alignment alignment, Arrangement arrangement,
                       bool includeInLayout, bool clipToBounds);
 
-/// Writes a bounds attribute in "x,y,w,h" integer format to the output stream.
+/// Formats a number with at most maxDecimals decimals, stripping trailing zeros and the trailing
+/// decimal point. Negative zero is written as "0".
+std::string FormatFloat(float value, int maxDecimals = 3);
+
+/// Writes a bounds attribute in "x,y,w,h" format to the output stream, keeping up to 3 decimals and
+/// dropping trailing zeros.
 void WriteBoundsAttr(std::ostream& os, float x, float y, float width, float height);
 
 }  // namespace pagx::cli
