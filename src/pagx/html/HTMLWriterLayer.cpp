@@ -1314,6 +1314,11 @@ void HTMLWriter::renderTextBoxWithSpans(HTMLBuilder& out, const TextBox* tb) {
       auto animId = _ctx->claimAnimatedDomId({tb});
       if (!animId.empty()) {
         out.addAttr("id", animId);
+        // The residual wrapper needs the positioning this tag actually emitted; record it here so
+        // the animation pass never has to read it back out of the markup.
+        auto& facts = _ctx->animation.tagFacts[animId];
+        facts.tagName = "div";
+        facts.inlineAbsolute = style.find("position:absolute") != std::string::npos;
       }
     }
     out.addAttr("style", style);
@@ -1409,6 +1414,11 @@ void HTMLWriter::renderTextBoxWithSpans(HTMLBuilder& out, const TextBox* tb) {
         auto animId = _ctx->claimAnimatedDomId({span.fill, span.stroke, span.text});
         if (!animId.empty()) {
           out.addAttr("id", animId);
+          // The residual wrapper needs the positioning this tag actually emitted; record it here so
+          // the animation pass never has to read it back out of the markup.
+          auto& facts = _ctx->animation.tagFacts[animId];
+          facts.tagName = "span";
+          facts.inlineAbsolute = style.find("position:absolute") != std::string::npos;
         }
       }
       out.addAttr("style", spanStyle);
@@ -1504,6 +1514,11 @@ void HTMLWriter::renderTextBoxAsRichText(HTMLBuilder& out, const TextBox* tb,
     auto animId = _ctx->claimAnimatedDomId({tb});
     if (!animId.empty()) {
       out.addAttr("id", animId);
+      // The residual wrapper needs the positioning this tag actually emitted; record it here so
+      // the animation pass never has to read it back out of the markup.
+      auto& facts = _ctx->animation.tagFacts[animId];
+      facts.tagName = "div";
+      facts.inlineAbsolute = style.find("position:absolute") != std::string::npos;
     }
   }
   out.addAttr("style", style);
@@ -1549,6 +1564,11 @@ void HTMLWriter::renderTextBoxAsRichText(HTMLBuilder& out, const TextBox* tb,
       auto animId = _ctx->claimAnimatedDomId({span.fill, span.stroke, span.text});
       if (!animId.empty()) {
         out.addAttr("id", animId);
+        // The residual wrapper needs the positioning this tag actually emitted; record it here so
+        // the animation pass never has to read it back out of the markup.
+        auto& facts = _ctx->animation.tagFacts[animId];
+        facts.tagName = "span";
+        facts.inlineAbsolute = style.find("position:absolute") != std::string::npos;
       }
     }
     out.addAttr("style", spanStyle);
