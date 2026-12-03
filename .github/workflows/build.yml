@@ -261,6 +261,7 @@ jobs:
         run: |
           npm install --no-package-lock
           npm run typecheck && npm run typecheck:conformance
+          npm test
 
       - name: Cypress run:st
         uses: cypress-io/github-action@v7.4.9
