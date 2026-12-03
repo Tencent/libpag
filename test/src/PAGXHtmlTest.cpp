@@ -5274,6 +5274,36 @@ CLI_TEST(PAGXHtmlTest, AnimationPointCountStepFollowsTheEasedValue) {
   EXPECT_EQ(eased.find("15%"), std::string::npos) << eased;
 }
 
+// The residual stage has exactly one route: either a wrapper around the host or the host's own filter
+// list. Emitting it in both places doubled the effect, and emitting it in neither lost it.
+CLI_TEST(PAGXHtmlTest, ResidualStageIsAppliedExactlyOnce) {
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadAndConvert(
+      ProjectPath::Absolute("resources/pagx_to_html/animations/composite/08_filter_chain.pagx"),
+      options);
+  ASSERT_FALSE(html.empty());
+  auto countOf = [&html](const std::string& needle) {
+    size_t count = 0;
+    for (size_t pos = html.find(needle); pos != std::string::npos;
+         pos = html.find(needle, pos + needle.size())) {
+      ++count;
+    }
+    return count;
+  };
+  // One residual stage in the whole document: the wrapper carries `inset:0` and the reference.
+  EXPECT_EQ(countOf("inset:0;filter:url(#"), 1u) << html;
+  // The host itself is absolutely positioned, so the wrapper is the route that is taken.
+  auto host = FindTagContaining(html, "id=\"animF0\"");
+  ASSERT_FALSE(host.empty()) << html;
+  EXPECT_NE(host.find("position:absolute"), std::string::npos) << host;
+  // ... and the frame that rewrites the host's own filter must not carry the same reference again.
+  auto rule = KeyframesRuleNamed(html, AnimationNameOfTag(host));
+  if (!rule.empty()) {
+    EXPECT_EQ(rule.find("url(#"), std::string::npos) << rule;
+  }
+}
+
 // A mask path can sit inside a Group, and a Group bakes its own matrix into everything it paints.
 // The lookup used to scan only the mask layer's own contents, so such a path came back as "not
 // found" and its rebuilt `d` was emitted without the Group's offset.
