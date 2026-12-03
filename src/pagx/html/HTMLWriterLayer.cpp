@@ -2938,6 +2938,11 @@ void HTMLWriter::writeLayer(HTMLBuilder& out, const Layer* layer, float parentAl
   auto animatedId = _ctx->animation.scope != 0 ? _ctx->claimAnimatedDomId({layer}) : std::string{};
   if (!animatedId.empty()) {
     out.addAttr("id", animatedId);
+    // Whatever this tag's style says about its positioning is the fact the residual wrapper needs;
+    // record it here rather than letting the animation pass read it back out of the markup.
+    auto& facts = _ctx->animation.tagFacts[animatedId];
+    facts.tagName = "div";
+    facts.inlineAbsolute = style.find("position:absolute") != std::string::npos;
   } else if (!layer->id.empty()) {
     out.addAttr("id", layer->id);
   }
