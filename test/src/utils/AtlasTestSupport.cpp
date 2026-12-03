@@ -16,17 +16,17 @@
 //
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
-#include "MetalTestSupport.h"
+#include "AtlasTestSupport.h"
 #include "base/utils/Log.h"
 #include "core/AtlasManager.h"
 #include "rendering/gpu/Devices.h"
 #include "tgfx/gpu/Context.h"
 
 namespace pag {
-bool ResetMetalAtlasForComparison() {
+bool ResetSharedAtlasForComparison() {
   DeviceLockScope scope(Devices::MakeDefault());
   if (!scope) {
-    LOGE("ResetMetalAtlasForComparison: failed to create or lock the Metal device.");
+    LOGE("ResetSharedAtlasForComparison: failed to create or lock the default device.");
     return false;
   }
   auto context = scope.context();

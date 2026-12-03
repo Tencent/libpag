@@ -39,7 +39,7 @@ using namespace tgfx;
 using nlohmann::json;
 
 static constexpr float MAX_FRAME_SIZE = 360.0f;
-#if !defined(TGFX_USE_METAL) && !defined(__EMSCRIPTEN__)
+#if !defined(TGFX_USE_METAL) && !defined(TGFX_USE_D3D12) && !defined(__EMSCRIPTEN__)
 static constexpr int MAX_THREADS = 6;
 #endif
 static constexpr bool PrintPerformance = false;
@@ -167,8 +167,8 @@ PAG_PIXEL_TEST(PAGFrameCompareTest, RenderFiles) {
   for (const auto& file : files) {
     CompareFileFrames(file);
   }
-#elif defined(TGFX_USE_METAL)
-  // Metal workers share one glyph atlas; interleaving can change Linear-sampled text pixels.
+#elif defined(TGFX_USE_METAL) || defined(TGFX_USE_D3D12)
+  // Metal and D3D12 workers share a glyph atlas; interleaving can change sampled text pixels.
   // Keep independent baseline files serial and clear atlas history before each file.
   for (const auto& file : files) {
     ASSERT_TRUE(DevicePool::ResetAtlasForComparison());

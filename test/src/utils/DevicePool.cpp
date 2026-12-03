@@ -18,8 +18,8 @@
 
 #include "DevicePool.h"
 #include "rendering/gpu/Devices.h"
-#if defined(TGFX_USE_METAL)
-#include "utils/MetalTestSupport.h"
+#if defined(TGFX_USE_METAL) || defined(TGFX_USE_D3D12)
+#include "utils/AtlasTestSupport.h"
 #endif
 
 namespace pag {
@@ -35,8 +35,8 @@ std::shared_ptr<tgfx::Device> DevicePool::Make() {
 }
 
 bool DevicePool::ResetAtlasForComparison() {
-#if defined(TGFX_USE_METAL)
-  return ResetMetalAtlasForComparison();
+#if defined(TGFX_USE_METAL) || defined(TGFX_USE_D3D12)
+  return ResetSharedAtlasForComparison();
 #else
   return false;
 #endif

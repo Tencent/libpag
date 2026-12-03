@@ -20,10 +20,10 @@
 
 namespace pag {
 /**
- * Clears the shared Metal glyph atlas before independent pixel comparisons. Call after previous
- * CPU rendering tasks finish and before drawing, without holding a device lock. The lock is
- * released before returning. Returns false if the default Metal device cannot be created or locked.
- * This test-only helper is compiled only for the Metal backend.
+ * Clears the shared Metal or D3D12 glyph atlas before independent pixel comparisons. Call after
+ * previous CPU rendering tasks finish and before drawing, without holding a device lock. The lock
+ * is released before returning. Returns false if the default device cannot be created or locked.
+ * This test-only helper is compiled only for the Metal and D3D12 backends.
  */
-bool ResetMetalAtlasForComparison();
+bool ResetSharedAtlasForComparison();
 }  // namespace pag
