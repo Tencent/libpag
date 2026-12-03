@@ -138,19 +138,13 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
   /**
    * Renders the current content of this scene into the given surface. Does not advance animations;
    * callers must advance the scene (or its timelines) beforehand.
-   * When the document declares a default output view, only the target layer is rendered into the
-   * outputBounds rectangle. Use getOutputBounds() with the effective display zoom and content
-   * offset to size and position the output on the surface. Output view rendering applies the zoom
-   * scale, content offset, and background color. Render mode, tile options, and subtree caching
-   * apply to whole-canvas rendering.
    * This method manages the surface device's context lock internally. Callers must not already
    * hold that lock; use pagx::Record() from pagx/tgfx.h to render with an explicitly locked context.
    * @param surface    the destination surface.
    * @param autoClear  if true (the default), the surface is cleared to transparent before drawing.
    *                   Set to false to overlay the scene content on top of the existing surface
    *                   content.
-   * @return true if the surface was redrawn, false if surface is null, there is no content, or the
-   * document's output view declaration is invalid (see getOutputViewInfo()).
+   * @return true if the surface was redrawn, false if surface is null or there is no content.
    */
   bool draw(const std::shared_ptr<PAGSurface>& surface, bool autoClear = true);
 
@@ -179,6 +173,7 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
    * still report the original document canvas.
    * draw() clips content to the output view bounds; uncovered surface pixels retain the configured
    * background when clearing, so they are transparent only when that background is transparent.
+   * Render mode, tile options, and subtree caching apply only when rendering the whole canvas.
    * @return the output rectangle, or std::nullopt when the document has no output view and draw()
    *         renders the whole canvas, or when the declaration is invalid. Use getOutputViewInfo()
    *         to read the status, bounds and diagnostic in one call.
