@@ -945,6 +945,14 @@ Matrix BuildRepeaterCopyMatrix(const Repeater* rep, int i) {
   return m;
 }
 
+static bool StrokeHasDashes(const Stroke* stroke) {
+  return stroke != nullptr && !stroke->dashes.empty();
+}
+
+// Emits the contour with the native start point and direction: Ellipse at 12 o'clock, Rectangle at
+// its top-right corner, `reversed` flipping the direction. A dash phase and a trim window measure
+// from there. Corners are cubics, an approximation of the native conic. When a contour rule
+// changes here, check RectToPathData() and EllipseToPathData() below, which emit exact arcs.
 void GeoToPathData(const Element* element, NodeType type, PathData& pathData) {
   pathData = PathDataFromSVGString("");
   switch (type) {
@@ -1061,6 +1069,8 @@ void GeoToPathData(const Element* element, NodeType type, PathData& pathData) {
   }
 }
 
+// Emits exact `A` arcs, unlike the cubics in GeoToPathData(), while following the native traversal
+// order: top-right start, `reversed` walking the other way, corners rounded in that same order.
 std::string RectToPathData(const Rectangle* r) {
   auto pos = r->renderPosition();
   auto size = r->renderSize();
@@ -1089,20 +1099,22 @@ std::string RectToPathData(const Rectangle* r) {
   float rn = std::min(r->roundness, std::min(w / 2, h / 2));
   std::string d;
   if (r->reversed) {
-    // Counter-clockwise from top-right, starting just past the top-right round corner.
+    // Counter-clockwise from the right edge's upper tangent: round the top-right corner first and
+    // then walk the top edge leftwards, which is the order the native contour uses. Keeping the
+    // sweep flag at 0 while walking the edges in the clockwise order instead would turn every
+    // corner inwards, so the whole traversal order has to follow the direction.
     d += "M" + CssFloatToString(x + w) + "," + CssFloatToString(y + rn);
-    d += "V" + CssFloatToString(y + h - rn);
     d += "A" + CssFloatToString(rn) + "," + CssFloatToString(rn) + " 0 0 0 " +
-         CssFloatToString(x + w - rn) + "," + CssFloatToString(y + h);
+         CssFloatToString(x + w - rn) + "," + CssFloatToString(y);
     d += "H" + CssFloatToString(x + rn);
     d += "A" + CssFloatToString(rn) + "," + CssFloatToString(rn) + " 0 0 0 " + CssFloatToString(x) +
-         "," + CssFloatToString(y + h - rn);
-    d += "V" + CssFloatToString(y + rn);
+         "," + CssFloatToString(y + rn);
+    d += "V" + CssFloatToString(y + h - rn);
     d += "A" + CssFloatToString(rn) + "," + CssFloatToString(rn) + " 0 0 0 " +
-         CssFloatToString(x + rn) + "," + CssFloatToString(y);
+         CssFloatToString(x + rn) + "," + CssFloatToString(y + h);
     d += "H" + CssFloatToString(x + w - rn);
     d += "A" + CssFloatToString(rn) + "," + CssFloatToString(rn) + " 0 0 0 " +
-         CssFloatToString(x + w) + "," + CssFloatToString(y + rn);
+         CssFloatToString(x + w) + "," + CssFloatToString(y + h - rn);
     d += "Z";
   } else {
     // Clockwise from top-right, starting just past the top-right round corner (SkRRect
@@ -1126,6 +1138,10 @@ std::string RectToPathData(const Rectangle* r) {
   return d;
 }
 
+// Emits exact half-turn `A` arcs but starts at 9 o'clock, not at the native 12 o'clock, so it is
+// only safe where the contour start is not observed. That start point is a known defect rather
+// than a precision choice: the Intersect base path built from it is stroked and stays misaligned
+// with the native boolean result.
 std::string EllipseToPathData(const Ellipse* e) {
   auto pos = e->renderPosition();
   auto size = e->renderSize();
@@ -1629,8 +1645,9 @@ void HTMLWriter::renderCSSDiv(HTMLBuilder& out, const GeoInfo& geo, const Fill* 
   out.closeTagSelfClosing();
 }
 
-// Returns the SVG path-data string for a geometry element. Handles the common dispatch over
-// Rectangle/Ellipse/Path/Polystar that appears in multiple functions.
+// Returns the `d` string used for clip paths and for the Intersect base path, which is filled and
+// stroked. It dispatches to the string emitters, so for ellipses its start point differs from
+// GeoToPathData() and it is not expected to match the native boolean result.
 std::string HTMLWriter::GeoToSVGPathData(const GeoInfo& geo) {
   if (!geo.modifiedPathData.empty()) {
     return geo.modifiedPathData;
@@ -2002,7 +2019,7 @@ void HTMLWriter::renderSVG(HTMLBuilder& out, const std::vector<GeoInfo>& geos, c
         // phase depends on where the path begins. tgfx uses top-right as the start corner
         // (via SkRRect startIndex=2), so emit a `<path>` whenever a dashed stroke exists
         // and let RectToPathData produce the matching start.
-        bool needsPathForDash = stroke && !stroke->dashes.empty();
+        bool needsPathForDash = StrokeHasDashes(stroke);
         if (trim || needsPathForDash) {
           std::string d;
           if (needsPathForDash && !trim) {
@@ -2046,7 +2063,11 @@ void HTMLWriter::renderSVG(HTMLBuilder& out, const std::vector<GeoInfo>& geos, c
         break;
       }
       case NodeType::Ellipse: {
-        if (trim) {
+        // In this plain-stroke branch a dashed oval is emitted as `<path>`: `<ellipse>` starts at
+        // 3 o'clock, draws only the default direction and cannot move its closing seam, so the
+        // native start point, direction and seam are unreachable. The cubics approximate the
+        // native curve. Conic-gradient strokes are handled in renderSVGConicStroke instead.
+        if (trim || StrokeHasDashes(stroke)) {
           PathData pathData = PathDataFromSVGString("");
           GeoToPathData(g.element, g.type, pathData);
           std::string d = PathDataToSVGString(pathData);
