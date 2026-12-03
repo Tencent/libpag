@@ -120,7 +120,7 @@ class ImageResourceCache {
 
  private:
   struct Impl;
-  std::unique_ptr<Impl> impl = nullptr;
+  std::unique_ptr<Impl> impl{nullptr};
 };
 
 /** Borrows a session-owned resource cache through nested source builders and exporters. */
