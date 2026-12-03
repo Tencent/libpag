@@ -40,7 +40,10 @@ class PAGXView {
 
   void registerFonts(const emscripten::val& fontVal, const emscripten::val& emojiFontVal);
 
-  void loadPAGX(const emscripten::val& pagxData);
+  /**
+   * Returns false if parsing or scene creation fails.
+   */
+  bool loadPAGX(const emscripten::val& pagxData);
 
   void parsePAGX(const emscripten::val& pagxData);
 
@@ -48,7 +51,10 @@ class PAGXView {
 
   bool loadFileData(const std::string& filePath, const emscripten::val& fileData);
 
-  void buildLayers();
+  /**
+   * Returns false if no document is loaded or the scene cannot be created.
+   */
+  bool buildLayers();
 
   void updateSize();
 
@@ -95,6 +101,12 @@ class PAGXView {
   void applyDisplayTransform();
   void applySceneDisplayOptions();
   bool ensureWindow();
+  void resetScene();
+  // Draws the static paths: a cleared canvas before any scene exists, or the default output view
+  // through its intermediate surface.
+  void drawStaticFrame();
+  bool drawOutputView(tgfx::Context* context);
+  void updateFrameScheduling(double frameStartMs);
   void syncSurfaceSize(int canvasWidth, int canvasHeight);
   void advanceTimelines(double frameStartMs);
   void onZoomEnd();
@@ -105,6 +117,7 @@ class PAGXView {
   std::string canvasID = {};
   std::shared_ptr<tgfx::WebGLWindow> window = nullptr;
   std::shared_ptr<tgfx::Surface> tgfxSurface = nullptr;
+  std::shared_ptr<tgfx::Surface> outputSurface = nullptr;
   std::shared_ptr<PAGSurface> pagSurface = nullptr;
   std::shared_ptr<PAGScene> scene = nullptr;
   std::shared_ptr<PAGTimeline> defaultTimeline = nullptr;
@@ -128,6 +141,9 @@ class PAGXView {
   bool presentImmediately = true;
   float pagxWidth = 0.0f;
   float pagxHeight = 0.0f;
+  // Enabled only after PAGScene validates the paired fields. Documents without them use the full
+  // document for framing and rendering.
+  bool hasOutputView = false;
   float contentScale = 1.0f;
   float contentOffsetX = 0.0f;
   float contentOffsetY = 0.0f;

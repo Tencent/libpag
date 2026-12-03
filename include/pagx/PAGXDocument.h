@@ -18,7 +18,9 @@
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -29,6 +31,7 @@
 #include "pagx/nodes/Layer.h"
 #include "pagx/nodes/Node.h"
 #include "pagx/types/Data.h"
+#include "pagx/types/Rect.h"
 
 namespace pagx {
 
@@ -111,6 +114,46 @@ class PAGXDocument : public Node {
    * Canvas height.
    */
   float height = 0;
+
+  /**
+   * The id (without the leading '@') of the Layer that the document renders as its default static
+   * output, or empty when the document renders the whole canvas. Declared by the `targetLayer`
+   * root attribute, which must be paired with `outputBounds`.
+   *
+   * This field is public for inspection. To change the declaration, prefer setOutputView(), which
+   * updates both fields and notifies scenes rooted in this document. When assigning the field
+   * directly, update both fields as a pair and call notifyChange({this}, false) afterwards.
+   */
+  std::string targetLayerId = {};
+
+  /**
+   * The output rectangle in document-root coordinates used when `targetLayerId` is set. Declared by
+   * the `outputBounds` root attribute. std::nullopt when the document renders the whole canvas.
+   *
+   * This field is public for inspection. To change the declaration, prefer setOutputView(), which
+   * updates both fields and notifies scenes rooted in this document. When assigning the field
+   * directly, update both fields as a pair and call notifyChange({this}, false) afterwards.
+   */
+  std::optional<Rect> outputBounds = std::nullopt;
+
+  /**
+   * Replaces the document's output view declaration with the given target layer and bounds.
+   * The id is the Layer id itself, without the leading '@'. Both fields are written before scenes
+   * rooted in this document are notified. Repeated calls with unchanged values still notify.
+   * Invalid declarations are not rejected here. They keep the document in an Invalid output view
+   * state that live scenes report through PAGScene::getOutputViewInfo(), and PAGScene::Make()
+   * rejects newly created scenes until the declaration is fixed or cleared.
+   * @param layerId the id (without the leading '@') of the target Layer.
+   * @param bounds the output rectangle in document-root coordinates.
+   */
+  void setOutputView(const std::string& layerId, const Rect& bounds);
+
+  /**
+   * Removes the document's output view declaration, including authored attribute text that failed
+   * to parse. Scenes rooted in this document are notified automatically and render the whole canvas
+   * again.
+   */
+  void clearOutputView();
 
   /**
    * Top-level layers (raw pointers, owned by nodes).
@@ -495,6 +538,7 @@ class PAGXDocument : public Node {
   // that remove nodes an existing runtime tree may still reference: the tree is regenerated from
   // the node list while those nodes are still alive, so nothing reads freed memory on the way out.
   void rebuildLiveScenes();
+  void notifyOutputViewChanged();
 
   FontConfig _fontConfig;
   std::string sourceDirectory = {};
@@ -537,6 +581,20 @@ class PAGXDocument : public Node {
   std::unordered_map<std::string, std::vector<const Layer*>> layersByImageFilePath = {};
   bool layersByImageFilePathBuilt = false;
 
+  // Raw text of the `targetLayer`/`outputBounds` root attributes that could not be parsed into
+  // targetLayerId/outputBounds. The exporter replays them verbatim so an invalid declaration keeps
+  // failing on reload instead of degrading into a whole-canvas document. std::nullopt means the
+  // attribute was absent or parsed successfully; an empty string means it was present but empty.
+  std::optional<std::string> declaredTargetLayer = std::nullopt;
+  std::optional<std::string> declaredOutputBounds = std::nullopt;
+
+  // Incremented whenever the node registry changes shape: a node is created, actually removed, or
+  // re-indexed under a new id. PAGScene compares it with its output view validation snapshot to
+  // prove that a notification cannot have changed which ids exist in this document.
+  uint64_t nodeRegistryVersion = 0;
+
+  friend class OutputViewDeclarationAccess;
+  friend class OutputViewValidationAccess;
   friend class PAGXImporter;
   friend class PAGXExporter;
   friend class TextLayoutContext;

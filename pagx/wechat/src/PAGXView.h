@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -403,6 +404,8 @@ class PAGXView {
   void captureFitSnapshot(tgfx::Context* context);
 
   void applyDocumentCustomData();
+  bool updateOutputBounds();
+  Point outputOrigin() const;
 
   // Shared contain-mode fit scale used by both the content matrix and the JS-facing content
   // transform. Keeping a single source of truth prevents comment pins from drifting relative to
@@ -704,10 +707,8 @@ class PAGXView {
   std::unordered_map<std::string, std::vector<tgfx::Rect>> collectRootLocalImageBounds() const;
 
   // Returns the given runtime layer's bounds in the root composition's local coordinate space.
-  // PAGScene only exposes getGlobalBounds (surface space = root-local * zoom + offset), so this
-  // inverts that uniform-scale-plus-translate transform to recover the root-local rect. Returns an
-  // empty rect when the scene is missing, the layer is null, the effective zoom is non-positive, or
-  // the surface bounds are empty.
+  // Returns an empty rect when the scene is missing, the layer is null, the effective zoom is
+  // non-positive, or the surface bounds are empty.
   tgfx::Rect rootLocalBounds(const std::shared_ptr<PAGLayer>& layer) const;
 
   // Attempts to free at least neededBytes from the thumbnail cache by evicting entries in
@@ -739,6 +740,7 @@ class PAGXView {
   void emitTextureEvict(const std::vector<std::string>& filePaths);
   float pagxWidth = 0.0f;
   float pagxHeight = 0.0f;
+  std::optional<Rect> outputBounds = std::nullopt;
   int canvasWidth = 0;
   int canvasHeight = 0;
   FontConfig fontConfig = {};
