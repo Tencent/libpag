@@ -312,10 +312,17 @@ struct LayerTransformState {
 struct LayerRuntimeTarget : RuntimeTarget {
   LayerTransformState current;
   // Motion-blur shadow: the same transform evaluated at frame N-1, plus the authored seed it is
-  // restored to at the start of every frame.
+  // restored to whenever the previous-frame index changes.
   LayerTransformState previous;
   LayerTransformState baseline;
+  // Motion-blur filter plus the layer's filter list with and without it. The filter is inserted
+  // only on frames where the sampled transforms differ, keeping no-op frames on the direct draw
+  // path: any layer filter forces an offscreen pass, which changes edge coverage and color
+  // rounding even when the shader would sample a zero velocity.
   std::shared_ptr<MotionBlurLayerFilter> motionBlurFilter = nullptr;
+  std::vector<std::shared_ptr<tgfx::LayerFilter>> motionBlurActiveFilters = {};
+  std::vector<std::shared_ptr<tgfx::LayerFilter>> motionBlurInactiveFilters = {};
+  bool motionBlurActive = false;
   int64_t lastPreviousFrame = -1;
   bool apply(const std::string& channel, const KeyValue& value, float mix) override {
     if (channel == "matrix3D") {
@@ -357,6 +364,7 @@ struct LayerRuntimeTarget : RuntimeTarget {
       return false;
     }
     motionBlurFilter->setMatrices(previous.compose(), current.compose());
+    setMotionBlurActive(!motionBlurFilter->shouldSkip());
     return true;
   }
 
@@ -364,21 +372,35 @@ struct LayerRuntimeTarget : RuntimeTarget {
     if (motionBlurFilter == nullptr) {
       return;
     }
-    if (previousFrame >= 0 && previousFrame == lastPreviousFrame) {
+    if (previousFrame < 0) {
+      // Frame 0 (or a seek back to it) has no predecessor, so the effect is a no-op this frame.
+      lastPreviousFrame = previousFrame;
+      previous = baseline;
+      setMotionBlurActive(false);
+      return;
+    }
+    if (previousFrame == lastPreviousFrame) {
       // A second animation writing the same frame accumulates into the existing shadow.
       return;
     }
     lastPreviousFrame = previousFrame;
     previous = baseline;
-    // Collapse to the current transform: unless this frame writes a previous-frame transform the
-    // pair stays equal and the effect is skipped, so a layer whose transform animation stopped
-    // does not keep a stale streak.
-    auto matrix = current.compose();
-    motionBlurFilter->setMatrices(matrix, matrix);
   }
 
-  void setMotionBlurFilter(std::shared_ptr<MotionBlurLayerFilter> filter) {
+  void setMotionBlurFilter(std::shared_ptr<MotionBlurLayerFilter> filter,
+                           std::vector<std::shared_ptr<tgfx::LayerFilter>> activeFilters,
+                           std::vector<std::shared_ptr<tgfx::LayerFilter>> inactiveFilters) {
     motionBlurFilter = std::move(filter);
+    motionBlurActiveFilters = std::move(activeFilters);
+    motionBlurInactiveFilters = std::move(inactiveFilters);
+    motionBlurActive = false;
+  }
+
+  void clearMotionBlurFilter() {
+    motionBlurFilter = nullptr;
+    motionBlurActiveFilters.clear();
+    motionBlurInactiveFilters.clear();
+    motionBlurActive = false;
   }
 
   bool hasWriter(const std::string& channel) const override {
@@ -434,6 +456,21 @@ struct LayerRuntimeTarget : RuntimeTarget {
   }
 
  private:
+  // Adds or removes the motion blur filter from the live tgfx layer. The layer identity and its
+  // other filters are preserved, and the toggle only happens when the sampled transforms switch
+  // between equal and different.
+  void setMotionBlurActive(bool active) {
+    if (motionBlurActive == active) {
+      return;
+    }
+    auto* layer = static_cast<tgfx::Layer*>(const_cast<void*>(rawObject()));
+    if (layer == nullptr) {
+      return;
+    }
+    layer->setFilters(active ? motionBlurActiveFilters : motionBlurInactiveFilters);
+    motionBlurActive = active;
+  }
+
   void recompose() {
     auto* layer = static_cast<tgfx::Layer*>(const_cast<void*>(rawObject()));
     if (layer == nullptr) {
@@ -3265,6 +3302,8 @@ class LayerBuilderContext {
 #if !PAG_DISABLE_LAYER_FILTERS
     std::vector<std::shared_ptr<tgfx::LayerFilter>> filters;
     filters.reserve(node->filters.size());
+    std::shared_ptr<MotionBlurLayerFilter> motionBlurFilter = nullptr;
+    LayerRuntimeTarget* motionBlurTarget = nullptr;
     for (const auto& filter : node->filters) {
       auto tgfxFilter = convertLayerFilter(filter);
       if (tgfxFilter) {
@@ -3284,15 +3323,17 @@ class LayerBuilderContext {
     // feeds the filter the layer transform sampled at frame N-1 and N; a 3D layer skips the
     // effect entirely, as the legacy renderer does.
     if (node->motionBlur && node->matrix3D.isIdentity()) {
-      auto motionBlurFilter = MotionBlurLayerFilter::Make();
+      motionBlurFilter = MotionBlurLayerFilter::Make();
       filters.push_back(motionBlurFilter);
-      auto* target = _result.binding.getTarget(node);
-      if (target != nullptr) {
-        static_cast<LayerRuntimeTarget*>(target)->setMotionBlurFilter(motionBlurFilter);
-        _result.binding.setMotionBlurTarget(node, target);
+      motionBlurTarget = static_cast<LayerRuntimeTarget*>(_result.binding.getTarget(node));
+      if (motionBlurTarget != nullptr) {
+        _result.binding.setMotionBlurTarget(node, motionBlurTarget);
       }
     } else {
       _result.binding.setMotionBlurTarget(node, nullptr);
+      if (auto* target = static_cast<LayerRuntimeTarget*>(_result.binding.getTarget(node))) {
+        target->clearMotionBlurFilter();
+      }
     }
     // Spread drop shadows ride the filter chain like the blow-position styles below: the tgfx
     // native DropShadowStyle derives the spread from the layer's vector contour, which text and
@@ -3400,7 +3441,19 @@ class LayerBuilderContext {
       bindGradientOverlayStyleChannels(overlayNode);
     }
     if (!filters.empty()) {
-      layer->setFilters(filters);
+      if (motionBlurFilter != nullptr && motionBlurTarget != nullptr) {
+        // Start on the direct draw path: a filter, even one whose shader samples a zero velocity,
+        // forces an offscreen pass that changes edge coverage and color rounding. The target swaps
+        // the filter in only when a frame actually moves the layer.
+        auto inactiveFilters = filters;
+        inactiveFilters.erase(
+            std::remove(inactiveFilters.begin(), inactiveFilters.end(), motionBlurFilter),
+            inactiveFilters.end());
+        motionBlurTarget->setMotionBlurFilter(motionBlurFilter, filters, inactiveFilters);
+        layer->setFilters(std::move(inactiveFilters));
+      } else {
+        layer->setFilters(filters);
+      }
     }
 #endif  // !PAG_DISABLE_LAYER_FILTERS
   }

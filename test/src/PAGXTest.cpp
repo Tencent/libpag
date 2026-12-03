@@ -6677,16 +6677,21 @@ PAGX_TEST(PAGXTest, MotionBlurSamplesPreviousFrameTransform) {
     return surface->readPixels(pixels->data(), 200 * 4);
   };
 
-  auto blurScene = pagx::PAGScene::Make(makeDocument(true));
+  auto blurDocument = makeDocument(true);
+  auto blurScene = pagx::PAGScene::Make(blurDocument);
   auto sharpScene = pagx::PAGScene::Make(makeDocument(false));
   ASSERT_TRUE(blurScene != nullptr);
   ASSERT_TRUE(sharpScene != nullptr);
+  auto tgfxLayer = blurScene->mutableBinding()->get<tgfx::Layer>(blurDocument->layers[0]);
+  ASSERT_TRUE(tgfxLayer != nullptr);
 
   std::vector<uint8_t> blurFrame0;
   std::vector<uint8_t> sharpFrame0;
   ASSERT_TRUE(render(blurScene, 0, &blurFrame0));
   ASSERT_TRUE(render(sharpScene, 0, &sharpFrame0));
   EXPECT_EQ(memcmp(blurFrame0.data(), sharpFrame0.data(), blurFrame0.size()), 0);
+  // No predecessor: the filter is absent so the layer stays on the direct draw path.
+  EXPECT_TRUE(tgfxLayer->filters().empty());
 
   // 5 frames at 60 fps: x = 5, the previous frame sampled at x = 4 leaves a one-pixel streak.
   constexpr int64_t kFiveFrames = 5 * 16667;
@@ -6706,10 +6711,13 @@ PAGX_TEST(PAGXTest, MotionBlurSamplesPreviousFrameTransform) {
     }
   }
   EXPECT_GT(changed, 20);
+  // The moving frame activates the filter.
+  EXPECT_FALSE(tgfxLayer->filters().empty());
 
   std::vector<uint8_t> blurSeekBack;
   ASSERT_TRUE(render(blurScene, -kFiveFrames, &blurSeekBack));
   EXPECT_EQ(memcmp(blurSeekBack.data(), blurFrame0.data(), blurSeekBack.size()), 0);
+  EXPECT_TRUE(tgfxLayer->filters().empty());
 }
 
 /**
