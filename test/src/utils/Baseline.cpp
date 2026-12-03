@@ -336,6 +336,50 @@ Baseline::Baseline(const std::string& baselinePath, const std::string& cachePath
   }
 }
 
+static bool IsValidVersionLedger(const nlohmann::json& versions) {
+  if (!versions.is_object()) {
+    return false;
+  }
+  for (auto entry = versions.begin(); entry != versions.end(); ++entry) {
+    auto& key = entry.key();
+    if (key.empty() || key == "__proto__" || key == "constructor" || key == "prototype") {
+      return false;
+    }
+    if (entry.value().is_object()) {
+      if (!IsValidVersionLedger(entry.value())) {
+        return false;
+      }
+    } else if (!entry.value().is_string() || entry.value().get<std::string>().empty()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static nlohmann::json FilterRegisteredMD5(const nlohmann::json& md5,
+                                          const nlohmann::json& versions) {
+  auto filtered = nlohmann::json::object();
+  if (!md5.is_object() || !versions.is_object()) {
+    return filtered;
+  }
+  for (auto entry = md5.begin(); entry != md5.end(); ++entry) {
+    auto version = versions.find(entry.key());
+    if (version == versions.end()) {
+      continue;
+    }
+    if (entry.value().is_object()) {
+      auto child = FilterRegisteredMD5(entry.value(), version.value());
+      if (!child.empty()) {
+        filtered[entry.key()] = std::move(child);
+      }
+    } else if (entry.value().is_string() && version.value().is_string() &&
+               !version.value().get<std::string>().empty()) {
+      filtered[entry.key()] = entry.value();
+    }
+  }
+  return filtered;
+}
+
 bool Baseline::writeCacheData() {
   cacheError.clear();
   std::error_code error;
@@ -362,6 +406,19 @@ bool Baseline::writeCacheData() {
     cacheError = "cannot stage " + cacheVersionPath + ": " + error.message();
     return false;
   }
+  // Use the exact staged ledger so unregistered digests cannot form one-sided cache entries.
+  auto stagedVersions = ReadBaselineJSON(versionTempPath);
+  if (stagedVersions.empty() || !IsValidVersionLedger(stagedVersions)) {
+    cacheError = "missing or invalid staged version ledger";
+    std::filesystem::remove(versionTempPath, error);
+    return false;
+  }
+  auto registeredMD5 = FilterRegisteredMD5(outputMD5, stagedVersions);
+  if (registeredMD5.empty()) {
+    cacheError = "no registered MD5 values to publish";
+    std::filesystem::remove(versionTempPath, error);
+    return false;
+  }
   std::filesystem::rename(versionTempPath, cacheVersionPath, error);
   if (error) {
     auto message = error.message();
@@ -371,7 +428,7 @@ bool Baseline::writeCacheData() {
   }
   auto md5TempPath = cacheMD5Path + ".tmp";
   std::ofstream md5File(md5TempPath);
-  md5File << std::setw(4) << outputMD5 << std::endl;
+  md5File << std::setw(4) << registeredMD5 << std::endl;
   md5File.close();
   if (md5File.fail()) {
     cacheError = "cannot stage " + cacheMD5Path;
@@ -444,8 +501,15 @@ bool Baseline::compareMd5(const std::string& key, const std::string& md5) {
   auto baselineVersion = getJSONValue(baselineVersions, key);
   auto cacheVersion = getJSONValue(cacheVersions, key);
   auto expectedMD5 = getJSONValue(cacheMD5, key);
-  auto missing = baselineVersion.empty() || cacheVersion.empty() || expectedMD5.empty() ||
+  auto missing = baselineVersion.empty() || cacheVersions.empty() || cacheMD5.empty() ||
                  cacheToolchainMismatch;
+#if defined(__EMSCRIPTEN__)
+  missing = missing || cacheVersion.empty() || expectedMD5.empty();
+#else
+  // Only keys absent from both files in a nonempty cache are new. A one-sided entry is incomplete,
+  // not an accepted version change, even when its version differs from the repository ledger.
+  missing = missing || (cacheVersion.empty() != expectedMD5.empty());
+#endif
   bool matches = false;
   if (missing) {
     ++missingBaseline;
@@ -465,8 +529,7 @@ bool Baseline::compareMd5(const std::string& key, const std::string& md5) {
   return true;
 }
 
-static nlohmann::json* FindJSON(nlohmann::json& md5JSON, const std::string& key,
-                                std::string* lastKey) {
+static std::vector<std::string> SplitJSONKey(const std::string& key) {
   std::vector<std::string> keys = {};
   size_t start;
   size_t end = 0;
@@ -474,6 +537,12 @@ static nlohmann::json* FindJSON(nlohmann::json& md5JSON, const std::string& key,
     end = key.find('/', start);
     keys.push_back(key.substr(start, end - start));
   }
+  return keys;
+}
+
+static nlohmann::json* FindJSON(nlohmann::json& md5JSON, const std::string& key,
+                                std::string* lastKey) {
+  auto keys = SplitJSONKey(key);
   *lastKey = keys.back();
   keys.pop_back();
   auto json = &md5JSON;
@@ -486,12 +555,24 @@ static nlohmann::json* FindJSON(nlohmann::json& md5JSON, const std::string& key,
   return json;
 }
 
-std::string Baseline::getJSONValue(nlohmann::json& target, const std::string& key) {
+std::string Baseline::getJSONValue(const nlohmann::json& target, const std::string& key) {
   std::lock_guard<std::mutex> autoLock(locker);
-  std::string jsonKey;
-  auto json = FindJSON(target, key, &jsonKey);
-  auto value = (*json)[jsonKey];
-  return value != nullptr ? value.get<std::string>() : "";
+  auto keys = SplitJSONKey(key);
+  if (keys.empty()) {
+    return "";
+  }
+  auto json = &target;
+  for (const auto& jsonKey : keys) {
+    if (!json->is_object()) {
+      return "";
+    }
+    auto value = json->find(jsonKey);
+    if (value == json->end()) {
+      return "";
+    }
+    json = &value.value();
+  }
+  return json->is_string() ? json->get<std::string>() : "";
 }
 
 void Baseline::setJSONValue(nlohmann::json& target, const std::string& key,

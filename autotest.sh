@@ -66,6 +66,10 @@ case "$BACKEND_ARG" in
 esac
 
 ./install_tools.sh
+if ! command -v node >/dev/null 2>&1; then
+  echo "Error: Node.js was not found." >&2
+  exit 1
+fi
 ./update_baseline.sh "$@"
 rm -rf "$WORKSPACE/result" "$WORKSPACE/build"
 mkdir -p "$WORKSPACE/result" "$WORKSPACE/build"
@@ -75,8 +79,10 @@ cmake -S "$WORKSPACE" -B "$WORKSPACE/build" "${CMAKE_BACKEND_ARGS[@]}" \
       -DPAG_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Debug
 CACHE_DIR="$WORKSPACE/test/baseline/.cache/$BACKEND_NAME"
 EXPECTED_TOOLCHAIN=$(cat "$WORKSPACE/build/baseline-toolchain-Debug.txt")
-if [ ! -s "$CACHE_DIR/md5.json" ] || [ ! -s "$CACHE_DIR/toolchain.txt" ] ||
-   ! cmp -s "$WORKSPACE/test/baseline/version.json" "$CACHE_DIR/version.json" ||
+if [ ! -s "$CACHE_DIR/version.json" ] || [ ! -s "$CACHE_DIR/md5.json" ] ||
+   [ ! -s "$CACHE_DIR/toolchain.txt" ] ||
+   ! node "$WORKSPACE/test/baseline-cache.js" "$CACHE_DIR" ||
+   ! git diff --quiet --ignore-cr-at-eol origin/main:test/baseline/version.json "$CACHE_DIR/version.json" ||
    ! awk -v expected="$EXPECTED_TOOLCHAIN" \
      '{ sub(/\r$/, ""); if ($0 != expected) bad = 1 } END { exit (NR != 1 || bad) }' \
      "$CACHE_DIR/toolchain.txt"; then
