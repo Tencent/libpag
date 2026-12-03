@@ -22,6 +22,7 @@
 #include <iterator>
 #include <string>
 #include <system_error>
+#include <vector>
 #include "base/PAGTest.h"
 #include "gtest/gtest-spi.h"
 #include "tgfx/core/Bitmap.h"
@@ -344,7 +345,8 @@ PAG_TEST(BaselineRegistrationTest, CachePublicationDropsUnregisteredKeys) {
   BaselineCacheDirectory directory("CachePublicationDropsUnregisteredKeys");
   ASSERT_TRUE(directory.prepare());
   const std::string versions =
-      "{\"suite\":{\"image\":\"v1\",\"otherBackend\":\"v2\",\"nested\":{\"data\":\"v3\"}}}\n";
+      "{\"suite\":{\"image\":\"v1\",\"otherBackend\":\"v2\",\"nested\":{\"data\":\"v3\"},"
+      "\"unused\":{}}}\n";
   ASSERT_TRUE(WriteBaselineTestFile(directory.baselinePath + "/version.json", versions));
   Baseline instance(directory.baselinePath, directory.cachePath, directory.outputPath);
   instance.outputMD5 = {{"suite",
@@ -420,6 +422,51 @@ PAG_TEST(BaselineRegistrationTest, CachePublicationRejectsInvalidStagedLedger) {
   EXPECT_FALSE(std::filesystem::exists(instance.cacheVersionPath + ".tmp"));
   EXPECT_FALSE(std::filesystem::exists(instance.cacheMD5Path));
   EXPECT_FALSE(std::filesystem::exists(instance.cacheToolchainPath));
+}
+
+PAG_TEST(BaselineRegistrationTest, CachePublicationRejectsMixedInvalidLedgerContent) {
+  BaselineCacheDirectory directory("CachePublicationRejectsMixedInvalidLedgerContent");
+  ASSERT_TRUE(directory.prepare());
+  const std::string versions = "{\"suite\":{\"image\":\"v1\"}}\n";
+  const std::string oldMD5 = "{\"suite\":{\"image\":\"old-digest\"}}\n";
+  const std::vector<nlohmann::json> invalidValues = {"", 42, nullptr, false,
+                                                     nlohmann::json::array({"v1"})};
+  for (const auto& value : invalidValues) {
+    const nlohmann::json invalidLedger = {
+        {"suite", {{"image", "v2"}, {"nested", {{"invalid", value}}}}}};
+    ASSERT_TRUE(WriteBaselineTestFile(directory.baselinePath + "/version.json",
+                                      invalidLedger.dump() + "\n"));
+    ASSERT_TRUE(WriteBaselineTestFile(directory.cachePath + "/version.json", versions));
+    ASSERT_TRUE(WriteBaselineTestFile(directory.cachePath + "/md5.json", oldMD5));
+    Baseline instance(directory.baselinePath, directory.cachePath, directory.outputPath);
+    instance.outputMD5 = {{"suite", {{"image", "new-digest"}}}};
+
+    EXPECT_FALSE(instance.writeCacheData());
+    EXPECT_EQ(instance.cacheError, "missing or invalid staged version ledger");
+    EXPECT_EQ(ReadBaselineTestFile(instance.cacheVersionPath), versions);
+    EXPECT_EQ(ReadBaselineTestFile(instance.cacheMD5Path), oldMD5);
+    EXPECT_FALSE(std::filesystem::exists(instance.cacheVersionPath + ".tmp"));
+    EXPECT_FALSE(std::filesystem::exists(instance.cacheToolchainPath));
+  }
+}
+
+PAG_TEST(BaselineRegistrationTest, CachePublicationRejectsInvalidLedgerKeys) {
+  BaselineCacheDirectory directory("CachePublicationRejectsInvalidLedgerKeys");
+  ASSERT_TRUE(directory.prepare());
+  const std::vector<std::string> invalidKeys = {"", "__proto__", "constructor", "prototype"};
+  for (const auto& key : invalidKeys) {
+    const nlohmann::json versions = {{"suite", {{"image", "v1"}, {key, "v2"}}}};
+    ASSERT_TRUE(
+        WriteBaselineTestFile(directory.baselinePath + "/version.json", versions.dump() + "\n"));
+    Baseline instance(directory.baselinePath, directory.cachePath, directory.outputPath);
+    instance.outputMD5 = {{"suite", {{"image", "image-digest"}}}};
+
+    EXPECT_FALSE(instance.writeCacheData());
+    EXPECT_EQ(instance.cacheError, "missing or invalid staged version ledger");
+    EXPECT_FALSE(std::filesystem::exists(instance.cacheVersionPath + ".tmp"));
+    EXPECT_FALSE(std::filesystem::exists(instance.cacheMD5Path));
+    EXPECT_FALSE(std::filesystem::exists(instance.cacheToolchainPath));
+  }
 }
 
 #if !defined(__EMSCRIPTEN__)

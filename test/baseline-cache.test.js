@@ -57,6 +57,23 @@ test('native cache rejects empty malformed and invalid metadata', function () {
   }
 });
 
+test('native cache rejects invalid ledger siblings despite a registered digest', function () {
+  const md5 = { suite: { image: 'a'.repeat(32) } };
+  for (const value of ['', 42, null, false, ['v1']]) {
+    const versions = { suite: { image: 'v1', nested: { invalid: value } } };
+    assert.throws(ValidateInvalid(Cache(versions, md5)), /Invalid baseline object/);
+  }
+  for (const key of ['', '__proto__', 'constructor', 'prototype']) {
+    const versions = { suite: { image: 'v1', [key]: 'v2' } };
+    assert.throws(ValidateInvalid(Cache(versions, md5)), /Invalid baseline key/);
+  }
+});
+
+test('native cache permits empty object branches without requiring their digests', function () {
+  ValidateCache(Cache({ suite: { image: 'v1', unused: {} } },
+    { suite: { image: 'a'.repeat(32) } }));
+});
+
 test('native CLI rejects a historical orphan cache and accepts its repaired subset', function (t) {
   const directory = TempDirectory(t);
   const versions = { suite: { image: 'v1', otherBackend: 'v2' } };

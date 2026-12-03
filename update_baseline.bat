@@ -626,8 +626,7 @@ if "!RESTORE_NEEDED!"=="1" (
 if defined TEMP_CACHE_VALIDATOR (
   if exist "!TEMP_CACHE_VALIDATOR!" del /q "!TEMP_CACHE_VALIDATOR!"
   if exist "!TEMP_CACHE_VALIDATOR!" (
-    echo Error: cannot remove the temporary baseline cache validator at "!TEMP_CACHE_VALIDATOR!". 1>&2
-    set "STATUS=1"
+    echo Warning: cannot remove the temporary baseline cache validator at "!TEMP_CACHE_VALIDATOR!". 1>&2
   )
 )
 if "!STATUS!"=="0" (

@@ -336,6 +336,26 @@ Baseline::Baseline(const std::string& baselinePath, const std::string& cachePath
   }
 }
 
+static bool IsValidVersionLedger(const nlohmann::json& versions) {
+  if (!versions.is_object()) {
+    return false;
+  }
+  for (auto entry = versions.begin(); entry != versions.end(); ++entry) {
+    auto& key = entry.key();
+    if (key.empty() || key == "__proto__" || key == "constructor" || key == "prototype") {
+      return false;
+    }
+    if (entry.value().is_object()) {
+      if (!IsValidVersionLedger(entry.value())) {
+        return false;
+      }
+    } else if (!entry.value().is_string() || entry.value().get<std::string>().empty()) {
+      return false;
+    }
+  }
+  return true;
+}
+
 static nlohmann::json FilterRegisteredMD5(const nlohmann::json& md5,
                                           const nlohmann::json& versions) {
   auto filtered = nlohmann::json::object();
@@ -388,7 +408,7 @@ bool Baseline::writeCacheData() {
   }
   // Use the exact staged ledger so unregistered digests cannot form one-sided cache entries.
   auto stagedVersions = ReadBaselineJSON(versionTempPath);
-  if (stagedVersions.empty()) {
+  if (stagedVersions.empty() || !IsValidVersionLedger(stagedVersions)) {
     cacheError = "missing or invalid staged version ledger";
     std::filesystem::remove(versionTempPath, error);
     return false;
