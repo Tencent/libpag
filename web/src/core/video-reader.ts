@@ -12,6 +12,7 @@ import { isInstanceOf } from '../utils/type-utils';
 
 const UHD_RESOLUTION = 3840;
 const VIDEO_WAIT_TIMEOUT = 1000;
+const VIDEO_FRAME_TOLERANCE = 1e-6;
 
 type RegisterVideoWait = (complete: () => void, fail: (error: any) => void) => () => void;
 
@@ -375,7 +376,7 @@ export class VideoReader {
   }
 
   private presentedFrame(): number {
-    return this.presentedTime < 0 ? -1 : Math.floor(this.presentedTime * this.frameRate);
+    return this.presentedTime < 0 ? -1 : Math.floor(this.presentedTime * this.frameRate + VIDEO_FRAME_TOLERANCE);
   }
 
   private trackPresentation() {
@@ -584,9 +585,11 @@ export class VideoReader {
     const frameRate = this.frameRate;
     function onSeeked() {
       const landedFrame = tailSeek
-        ? Math.floor(video.currentTime * frameRate)
+        ? Math.floor(video.currentTime * frameRate + VIDEO_FRAME_TOLERANCE)
         : Math.round(video.currentTime * frameRate);
-      const targetFrame = tailSeek ? Math.floor(targetTime * frameRate) : Math.round(targetTime * frameRate);
+      const targetFrame = tailSeek
+        ? Math.floor(targetTime * frameRate + VIDEO_FRAME_TOLERANCE)
+        : Math.round(targetTime * frameRate);
       if (!video.seeking && landedFrame === targetFrame) {
         complete();
       }

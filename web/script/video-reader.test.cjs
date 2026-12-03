@@ -1023,3 +1023,83 @@ test('an existing media error cannot take the already presented tail fast path',
   assert.equal(video.seekCalls, 0);
   assertClean(environment, video);
 });
+
+test('tail seek accepts frame 123 at its rounded boundary and midpoint', async function () {
+  const targetFrame = 123;
+  assert.ok((targetFrame / frameRate) * frameRate < targetFrame);
+  for (const landingFrame of [targetFrame, targetFrame + 0.5]) {
+    const environment = createEnvironment();
+    const video = new Video();
+    video.duration = (targetFrame + 1) / frameRate;
+    const reader = makeReader(environment, video);
+    const pending = reader.prepare(targetFrame, 1);
+    await drainMicrotasks();
+    video.currentTimeValue = landingFrame / frameRate;
+    video.finishSeek();
+    await drainMicrotasks();
+    environment.clock.renderFrame();
+    environment.clock.advance(seekTimeoutMs + 1);
+    assert.equal(await pending, true);
+    assert.equal(reader.getCurrentFrame(), targetFrame);
+    assert.equal(reader.presentedFrame(), targetFrame);
+    assert.equal(reader.getError(), null);
+    assertClean(environment, video);
+  }
+});
+
+test('an already presented frame 123 takes the tail fast path despite boundary rounding', async function () {
+  const targetFrame = 123;
+  const environment = createEnvironment();
+  const video = new Video();
+  video.duration = (targetFrame + 1) / frameRate;
+  video.currentTimeValue = targetFrame / frameRate;
+  const reader = makeReader(environment, video);
+  video.presentFrame(targetFrame / frameRate);
+  assert.equal(reader.presentedFrame(), targetFrame);
+  assert.equal(await reader.prepare(targetFrame, 1), true);
+  assert.equal(video.seekCalls, 0);
+  assert.equal(reader.isSought, false);
+  assertClean(environment, video);
+});
+
+test('frame 123 presentation completes the pending tail wait despite boundary rounding', async function () {
+  const targetFrame = 123;
+  const environment = createEnvironment();
+  const video = new Video();
+  video.duration = (targetFrame + 1) / frameRate;
+  video.currentTimeValue = targetFrame / frameRate;
+  video.paused = false;
+  const reader = makeReader(environment, video, new Owner(true));
+  const pending = reader.prepare(targetFrame, 1);
+  await drainMicrotasks();
+  video.presentFrame((targetFrame - 1) / frameRate);
+  await drainMicrotasks();
+  assert.equal(reader.getCurrentFrame(), -1);
+  video.presentFrame(targetFrame / frameRate);
+  await drainMicrotasks();
+  assert.equal(reader.getCurrentFrame(), targetFrame);
+  assert.equal(await pending, true);
+  assert.equal(video.seekCalls, 0);
+  assertClean(environment, video);
+});
+
+test('frame 123 tail seek still rejects neighboring frames beyond rounding tolerance', async function () {
+  const targetFrame = 123;
+  for (const landingFrame of [122, 122.5, 123 - 0.0001, 124, 124.5]) {
+    const environment = createEnvironment();
+    const video = new Video();
+    video.duration = (targetFrame + 1) / frameRate;
+    const reader = makeReader(environment, video);
+    const pending = reader.prepare(targetFrame, 1);
+    await drainMicrotasks();
+    video.currentTimeValue = landingFrame / frameRate;
+    video.finishSeek();
+    await drainMicrotasks();
+    assert.equal(environment.clock.frames.size, 0);
+    assert.equal(reader.getCurrentFrame(), -1);
+    environment.clock.advance(seekTimeoutMs + 1);
+    assert.equal(await pending, false);
+    assert.match(String(reader.getError()), /timed out/);
+    assertClean(environment, video);
+  }
+});
