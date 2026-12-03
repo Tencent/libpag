@@ -5274,6 +5274,29 @@ CLI_TEST(PAGXHtmlTest, AnimationPointCountStepFollowsTheEasedValue) {
   EXPECT_EQ(eased.find("15%"), std::string::npos) << eased;
 }
 
+// When the host cannot take a wrapper the reference must still reach it: an SVG shape gains no parent
+// box, so the stage stays in the shape's own filter list - and only there.
+CLI_TEST(PAGXHtmlTest, ResidualStageStaysInlineOnAShapeHost) {
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadAndConvert(
+      ProjectPath::Absolute("resources/pagx_to_html/animations/filter/09_blend_filter_color.pagx"),
+      options);
+  ASSERT_FALSE(html.empty());
+  // No wrapper: a shape host never gets one.
+  EXPECT_EQ(html.find("inset:0;filter:url(#"), std::string::npos) << html;
+  // The reference is still applied, exactly once.
+  auto countOf = [&html](const std::string& needle) {
+    size_t count = 0;
+    for (size_t pos = html.find(needle); pos != std::string::npos;
+         pos = html.find(needle, pos + needle.size())) {
+      ++count;
+    }
+    return count;
+  };
+  EXPECT_EQ(countOf("url(#"), 1u) << html;
+}
+
 // The residual stage has exactly one route: either a wrapper around the host or the host's own filter
 // list. Emitting it in both places doubled the effect, and emitting it in neither lost it.
 CLI_TEST(PAGXHtmlTest, ResidualStageIsAppliedExactlyOnce) {
