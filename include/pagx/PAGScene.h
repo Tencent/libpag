@@ -82,8 +82,7 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
    * notifyChange() calls can reach it.
    * @param document the source document. Must be non-null. Make() applies layout automatically if
    * it has not already been applied.
-   * @return a shared_ptr to the new PAGScene, or nullptr if the document is null or declares an
-   * invalid output view (the paired `targetLayer` / `outputBounds` attributes).
+   * @return a shared_ptr to the new PAGScene, or nullptr if the document is null.
    */
   static std::shared_ptr<PAGScene> Make(std::shared_ptr<PAGXDocument> document);
 
@@ -197,10 +196,9 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
   /**
    * Returns true if the scene's content has changed since the last render, i.e. a redraw would
    * produce different pixels. Hosts driving their own render loop can consult this to skip
-   * redundant full renders on idle frames. For whole-canvas rendering, returns true when either
-   * the underlying display list has changed or a pending TextHolder reshape (driven by a
-   * ViewModel data bind or animation text-shaping channel) has not yet been flushed. Record()
-   * flushes pending reshapes.
+   * redundant full renders on idle frames. Returns true when either the underlying display list
+   * has changed in whole-canvas mode or a pending TextHolder reshape (driven by a ViewModel data
+   * bind or animation text-shaping channel) has not yet been flushed — flush runs inside Record().
    */
   bool hasContentChanged() const;
 
@@ -293,7 +291,8 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
 
   // Renders the scene into the surface without locking or managing the GPU context. The caller
   // must hold a valid context lock. Internal method used by draw() and pagx::Record().
-  bool renderTo(const std::shared_ptr<PAGSurface>& surface, tgfx::Context* context, bool autoClear);
+  bool renderTo(const std::shared_ptr<PAGSurface>& surface, tgfx::Context* context,
+                bool autoClear);
 
   // Converts a surface-space point to the layer tree's root coordinate space using the display
   // list's zoomScale and contentOffset. Returns false if the surface point cannot be mapped (zoom
@@ -382,9 +381,9 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
   friend class PAGViewModelValue;
   friend class SuppressDelegation;
   friend std::unique_ptr<tgfx::Recording> Record(tgfx::Context* context,
-                                                 const std::shared_ptr<PAGScene>& scene,
-                                                 const std::shared_ptr<PAGSurface>& surface,
-                                                 bool autoClear);
+                                                  const std::shared_ptr<PAGScene>& scene,
+                                                  const std::shared_ptr<PAGSurface>& surface,
+                                                  bool autoClear);
 };
 
 }  // namespace pagx

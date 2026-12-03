@@ -300,7 +300,7 @@ PAGX uses a standard 2D Cartesian coordinate system:
 | `targetLayer` | idref | — | Default static output target Layer reference `"@id"`; must be paired with `outputBounds` |
 | `outputBounds` | rect | — | Default static output window `x,y,width,height` in document-root coordinates; must be paired with `targetLayer` |
 
-**Canvas Clipping**: When rendering the whole canvas without a default static output view, the canvas defined by `width` and `height` acts as the rendering boundary. Any content extending beyond the canvas area is clipped and not rendered. A default static output view uses the output window described below instead.
+**Canvas Clipping**: For whole-canvas rendering, the canvas defined by `width` and `height` acts as the rendering boundary. Any content extending beyond the canvas area is clipped and not rendered.
 
 **Layer Rendering Order**: Layers are rendered sequentially in document order; layers earlier in the document render first (below); later layers render last (above).
 

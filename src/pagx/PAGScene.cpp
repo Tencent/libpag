@@ -821,8 +821,6 @@ bool PAGScene::renderTo(const std::shared_ptr<PAGSurface>& surface, tgfx::Contex
     outputViewDirty = false;
     return true;
   }
-  // A declaration that transitioned to None renders the whole canvas; the wrapper from a previous
-  // Valid state must have been released by onNodesChanged() or the declaration change path.
   outputTargetState.reset();
   displayList->render(tgfxSurface.get(), autoClear);
   clearAllViewModelsDirty();
@@ -1018,8 +1016,6 @@ bool PAGScene::prepareHitTest(float surfaceX, float surfaceY, Point* rootPoint,
   }
   std::optional<Rect> bounds = std::nullopt;
   if (outputViewStatus == OutputViewStatus::Valid) {
-    // getOutputBounds() re-checks the cached state and the authored field, so a host that cleared
-    // outputBounds without notifyChange() is rejected here as well.
     bounds = getOutputBounds();
     if (!bounds.has_value() || displayList->zoomScale() <= 0.0f) {
       return false;

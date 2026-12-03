@@ -551,8 +551,7 @@ CLI_TEST(PAGXCliTest, Export_OutputBoundsRoundTripPassesVerify) {
   auto valueEnd = xml.find('"', valueStart);
   ASSERT_NE(valueEnd, std::string::npos);
   auto value = xml.substr(valueStart, valueEnd - valueStart);
-  // The exported text must stay inside the schema's decimal grammar; scientific notation would
-  // fail `pagx verify` even though it imported fine.
+  // The schema requires decimal notation for outputBounds.
   EXPECT_EQ(value.find_first_of("eE"), std::string::npos) << value;
 
   auto path = WriteTempRenderFile("export_output_bounds_roundtrip.pagx", xml);

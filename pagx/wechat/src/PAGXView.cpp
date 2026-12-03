@@ -348,11 +348,10 @@ void PAGXView::parsePAGX(const val& pagxData) {
   size_t xmlSize = data->size();
   document = PAGXImporter::FromXML(data->bytes(), data->size());
   if (document) {
-    // Surface document dimensions and document-level custom data (background, bounds origin)
+    // Surface content dimensions and document-level custom data (background, bounds origin)
     // immediately after parse so contentWidth()/contentHeight()/getContentTransform() are usable
     // before buildLayers(). The progressive loader reads getContentTransform().fitScale right
-    // after parsePAGX() to decide first-frame image quality. Resolve the declaration without
-    // building a scene so invalid views cannot masquerade as whole-canvas content.
+    // after parsePAGX() to decide first-frame image quality.
     updateOutputBounds();
     applyDocumentCustomData();
     auto paths = document->getExternalFilePaths();

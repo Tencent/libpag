@@ -41,7 +41,7 @@ class PAGXView {
   void registerFonts(const emscripten::val& fontVal, const emscripten::val& emojiFontVal);
 
   /**
-   * Loads a PAGX document. Returns false if parsing or scene validation fails.
+   * Returns false if parsing or scene creation fails.
    */
   bool loadPAGX(const emscripten::val& pagxData);
 
@@ -52,8 +52,7 @@ class PAGXView {
   bool loadFileData(const std::string& filePath, const emscripten::val& fileData);
 
   /**
-   * Creates a scene from the parsed document. Returns false if no document is loaded or its
-   * default output view is invalid or unsupported.
+   * Returns false if no document is loaded or the scene cannot be created.
    */
   bool buildLayers();
 
@@ -104,12 +103,9 @@ class PAGXView {
   bool ensureWindow();
   void resetScene();
   // Draws the static paths: a cleared canvas before any scene exists, or the default output view
-  // through its intermediate surface. Participates in the scene's dirty gate so document resource
-  // updates repaint without the host setting presentImmediately.
+  // through its intermediate surface.
   void drawStaticFrame();
   bool drawOutputView(tgfx::Context* context);
-  // Applies per-frame performance tracking and zoom/tile-refinement scheduling for the animated
-  // path, which the static paths must not run.
   void updateFrameScheduling(double frameStartMs);
   void syncSurfaceSize(int canvasWidth, int canvasHeight);
   void advanceTimelines(double frameStartMs);

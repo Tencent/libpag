@@ -575,6 +575,7 @@ void PAGXViewModel::clearContentOnLoadFailure() {
     std::lock_guard<std::mutex> lock(renderMutex);
     clearContent();
     currentFilePath.clear();
+    // Reset playback state so a prior playing session does not leave the controls stuck.
     updateAnimationState();
   }
   clearDocumentXml();

@@ -533,8 +533,7 @@ void PAGXDocument::resetLayoutState() {
 void PAGXDocument::setOutputView(const std::string& layerId, const Rect& bounds) {
   targetLayerId = layerId;
   outputBounds = bounds;
-  // The authored text from the last import describes the replaced declaration; keeping it would
-  // make the exporter replay stale attributes instead of the new values.
+  // Clear imported text so it cannot be exported as a fallback for the replacement declaration.
   declaredTargetLayer = std::nullopt;
   declaredOutputBounds = std::nullopt;
   // Notify even when the values are unchanged: the caller may have assigned the fields directly
