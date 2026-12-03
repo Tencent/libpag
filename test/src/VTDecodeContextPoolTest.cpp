@@ -31,16 +31,15 @@
 namespace pag {
 namespace {
 // Shared state between producer threads (standing in for decode threads of several decoders) and
-// the single delivery thread (standing in for VideoToolbox emitting a bounded late callback).
+// the single delivery thread (standing in for VideoToolbox emitting delayed callbacks).
 struct GraveyardStressState {
   std::mutex queueMutex = {};
   std::vector<VTDecodeOutputContext*> pendingDelivery = {};
   std::atomic<bool> producersDone = {false};
-  std::atomic<size_t> peakGraveyard = {0};
 };
 
 // Plays VideoToolbox: drains the queue and delivers each parked context's (empty) buffer, mimicking
-// a late-but-bounded callback. Exits only after observing, under the same lock, an empty queue and
+// a delayed callback. Exits only after observing, under the same lock, an empty queue and
 // producersDone, so no parked context is left undelivered.
 void RunDeliveryThread(GraveyardStressState* state) {
   while (true) {
@@ -60,13 +59,6 @@ void RunDeliveryThread(GraveyardStressState* state) {
       }
       std::this_thread::sleep_for(std::chrono::microseconds(20));
     }
-  }
-}
-
-void RecordPeak(GraveyardStressState* state, size_t value) {
-  size_t previous = state->peakGraveyard.load(std::memory_order_relaxed);
-  while (value > previous &&
-         !state->peakGraveyard.compare_exchange_weak(previous, value, std::memory_order_relaxed)) {
   }
 }
 
@@ -100,7 +92,6 @@ void RunProducerThread(GraveyardStressState* state, unsigned seed) {
           break;
       }
       pool.reclaimResolved();
-      RecordPeak(state, VTDecodeGraveyardSize());
     }
   }
 }
@@ -114,11 +105,10 @@ void SweepGraveyard() {
 
 /**
  * Hammers the process-wide graveyard from several concurrent decoders while one thread delivers the
- * late callbacks, then asserts it drains back to its baseline once every bounded callback has
- * landed. A use-after-free or double-free of a context under the concurrent deliver-vs-reclaim race
- * would crash this test; a leak would leave the graveyard above baseline. It verifies the premise
- * that the graveyard only ever parks pending bounded-delay frames and self-drains without unbounded
- * accumulation.
+ * late callbacks, then asserts it drains back to its baseline once every callback has landed. The
+ * concurrent deliver-vs-reclaim race exercises context lifetime safety. Producers can retire several
+ * pools before the delivery thread runs, so the instantaneous peak has no scheduler-independent
+ * bound derived from a single pool's size; retention and repeated reclamation are checked separately.
  */
 TEST(VTDecodeContextPoolTest, GraveyardSelfDrainsUnderStress) {
   SweepGraveyard();
@@ -141,11 +131,47 @@ TEST(VTDecodeContextPoolTest, GraveyardSelfDrainsUnderStress) {
   // Every late callback has now landed; a final sweep must return the graveyard to its baseline.
   SweepGraveyard();
   EXPECT_EQ(VTDecodeGraveyardSize(), baseline);
+}
 
-  // At any instant a producer can park at most one pool's worth (40) of still-pending late
-  // contexts before the delivery thread sweeps them, so across producerCount producers the peak
-  // stays well under producerCount * 40; a graveyard that stopped reclaiming would blow past it.
-  EXPECT_LT(state.peakGraveyard.load(), baseline + static_cast<size_t>(producerCount) * 40);
+/**
+ * Keeps delayed callbacks pending across successive pool retirements, checks that sweeps retain
+ * them, then delivers callbacks in fixed batches and verifies exact reclamation without accumulation
+ * across repeated rounds. The object counts follow explicit callback ordering, not thread timing.
+ */
+TEST(VTDecodeContextPoolTest, PendingContextsSurviveRetirementAndReclaimInBatches) {
+  SweepGraveyard();
+  const size_t baseline = VTDecodeGraveyardSize();
+  const size_t poolsPerRound = 8;
+  const size_t contextsPerPool = 40;
+  const size_t callbacksPerBatch = 10;
+
+  for (int round = 0; round < 150; ++round) {
+    SCOPED_TRACE(round);
+    std::vector<VTDecodeOutputContext*> pending;
+    pending.reserve(poolsPerRound * contextsPerPool);
+    for (size_t poolIndex = 0; poolIndex < poolsPerRound; ++poolIndex) {
+      {
+        VTDecodeContextPool pool;
+        for (size_t index = 0; index < contextsPerPool; ++index) {
+          auto* context = pool.create();
+          EXPECT_EQ(context->takeBuffer(), nullptr);
+          pending.push_back(context);
+        }
+        pool.reclaimResolved();
+      }
+      SweepGraveyard();
+      ASSERT_EQ(VTDecodeGraveyardSize(), baseline + pending.size());
+    }
+
+    for (size_t delivered = 0; delivered < pending.size();) {
+      for (size_t index = 0; index < callbacksPerBatch && delivered < pending.size(); ++index) {
+        pending[delivered++]->deliverBuffer(nullptr);
+      }
+      SweepGraveyard();
+      ASSERT_EQ(VTDecodeGraveyardSize(), baseline + pending.size() - delivered);
+    }
+    EXPECT_EQ(VTDecodeGraveyardSize(), baseline);
+  }
 }
 }  // namespace pag
 
