@@ -688,10 +688,7 @@ static std::shared_ptr<tgfx::Image> ImageFromDataURI(const std::string& dataURI)
   return tgfx::Image::MakeFromEncoded(ToTGFXData(data));
 }
 
-// Build context that maintains state during layer tree construction. Designed so the same
-// instance can be reused: the session-based flow keeps the context alive after build() so that
-// later rebuildForFilePath() calls can find the already-created tgfx layers and regenerate
-// their contents in place.
+// Build context that maintains state during layer tree construction.
 class LayerBuilderContext {
  public:
   LayerBuilderContext() = default;
@@ -734,8 +731,8 @@ class LayerBuilderContext {
     _result = {};
     // LayerBuildResult exposes a 1:1 pagx Layer -> tgfx Layer map for historical reasons. When
     // a Composition is referenced by multiple Layers a single pagx Layer node actually produces
-    // several tgfx Layers; we only surface the first one here to keep the public contract
-    // stable. Session users that need every copy go through getTgfxLayers() instead.
+    // several tgfx Layers; we only surface the first one here to keep the public contract stable.
+    // Runtime code that needs every copy uses RuntimeBinding.
     result.layerMap.reserve(_tgfxLayersByPagxLayer.size());
     for (const auto& [pagxLayer, tgfxLayers] : _tgfxLayersByPagxLayer) {
       if (!tgfxLayers.empty()) {
@@ -1120,42 +1117,8 @@ class LayerBuilderContext {
     _pendingMasks.clear();
   }
 
-  // Returns every tgfx layer produced for the given pagx Layer. Order matches convertLayer()
-  // invocation order; an empty vector means the pagx Layer was never visited.
-  std::vector<std::shared_ptr<tgfx::Layer>> getTgfxLayers(const Layer* pagxLayer) const {
-    auto it = _tgfxLayersByPagxLayer.find(pagxLayer);
-    if (it == _tgfxLayersByPagxLayer.end()) {
-      return {};
-    }
-    return it->second;
-  }
-
-  // Evicts any cached tgfx::Image whose backing Image node has the given filePath so the next
-  // conversion goes through getOrCreateImage() again and re-reads the node's runtimeImage.
-  void invalidateImagesByFilePath(PAGXDocument& document, const std::string& filePath) {
-    if (filePath.empty()) {
-      return;
-    }
-    // The cache is keyed by Image node, and nodes of resolved external documents are part of the
-    // same layer tree, so the invalidation has to cover the whole chain: a node owned by a
-    // sub-document would otherwise keep rendering the image it was first built with.
-    for (const auto& ref : document.getImageNodes()) {
-      if (ref.image != nullptr && ref.image->filePath == filePath) {
-        _imageCache.erase(ref.image);
-      }
-    }
-  }
-
-  // Drops the entire image cache. Must be called when the document's node tree undergoes
-  // structural changes (e.g. notifyChange with node additions/removals) because the raw Image*
-  // keys may become dangling after such edits.
-  void invalidateAllImages() {
-    _imageCache.clear();
-  }
-
   // Builds the tgfx VectorElement list for a pagx Layer's contents, skipping elements that
-  // convert to null. Shared by convertVectorLayer() (initial build) and rebuildVectorContents()
-  // (progressive image refresh) so the two paths cannot drift.
+  // convert to null.
   std::vector<std::shared_ptr<tgfx::VectorElement>> buildVectorContents(const Layer* node) {
     std::vector<std::shared_ptr<tgfx::VectorElement>> contents;
     contents.reserve(node->contents.size());
@@ -1166,18 +1129,6 @@ class LayerBuilderContext {
       }
     }
     return contents;
-  }
-
-  // Regenerates the contents of a VectorLayer by walking the original pagx Layer's contents
-  // list through convertVectorElement(). Non-VectorLayer targets are skipped because they do
-  // not own a setContents()-style slot (Composition container layers etc).
-  bool rebuildVectorContents(const Layer* pagxLayer, tgfx::Layer* tgfxLayer) {
-    if (!pagxLayer || !tgfxLayer || tgfxLayer->type() != tgfx::LayerType::Vector) {
-      return false;
-    }
-    auto* vectorLayer = static_cast<tgfx::VectorLayer*>(tgfxLayer);
-    vectorLayer->setContents(buildVectorContents(pagxLayer));
-    return true;
   }
 
  protected:
@@ -1203,9 +1154,9 @@ class LayerBuilderContext {
       auto target = std::unique_ptr<RuntimeTarget>(new LayerRuntimeTarget());
       auto* layerTarget =
           static_cast<LayerRuntimeTarget*>(_result.binding.setTarget(node, std::move(target)));
-      // Register layer for mask lookups and later rebuildForFilePath(). A single pagx Layer
-      // may appear here multiple times when its owning Composition is instanced more than
-      // once, so we append rather than overwrite.
+      // Register the layer for mask lookups and the 1:1 layerMap result. A single pagx Layer may
+      // appear here multiple times when its owning Composition is instanced more than once, so we
+      // append rather than overwrite.
       _tgfxLayersByPagxLayer[node].push_back(layer);
       _result.binding.set(node, layer);
       bindLayerChannels(node);
@@ -3602,10 +3553,8 @@ class LayerBuilderContext {
   LayerBuildResult _result = {};
   std::vector<std::tuple<std::shared_ptr<tgfx::Layer>, const Layer*, tgfx::LayerMaskType>>
       _pendingMasks = {};
-  // Maps pagx Image node pointers to their tgfx::Image wrappers. The raw pointer keys are stable
-  // as long as the document's node vector is not structurally modified. If the document undergoes
-  // structural changes (node additions/removals via notifyChange), callers must call
-  // invalidateAllImages() to prevent dangling-pointer lookups.
+  // Maps pagx Image node pointers to their tgfx::Image wrappers. The cache only lives for one
+  // build, so its raw pointer keys are valid for that build's document snapshot.
   const PAGXDocument* _document = nullptr;
   std::unordered_map<const Image*, std::shared_ptr<tgfx::Image>> _imageCache = {};
   // TextBlob fingerprint cache. Keyed by FNV-1a 64-bit hash over every BuildTextBlob input.
@@ -3728,85 +3677,6 @@ LayerBuildResult LayerBuilder::BuildWithMap(PAGXDocument* document) {
 
   LayerBuilderContext context;
   return context.buildWithMap(*document);
-}
-
-// LayerBuilderSession PImpl: owns the LayerBuilderContext and a non-owning pointer back to the
-// PAGXDocument so rebuildForFilePath() can re-enumerate Image nodes and affected layers.
-// Lifetime guarantee: PAGXView always destroys builderSession before document (both in
-// parsePAGX() and in the destructor's member destruction order), so this pointer never dangles.
-struct LayerBuilderSession::Impl {
-  LayerBuilderContext context;
-  PAGXDocument* document = nullptr;
-};
-
-LayerBuilderSession::LayerBuilderSession() : impl(std::make_unique<Impl>()) {
-}
-
-LayerBuilderSession::~LayerBuilderSession() = default;
-
-LayerBuildResult LayerBuilderSession::build(PAGXDocument* document) {
-  if (document == nullptr) {
-    return {};
-  }
-  if (!document->isLayoutApplied()) {
-    LOGE(
-        "LayerBuilderSession::build() called before applyLayout(). Call "
-        "document->applyLayout() first.");
-    DEBUG_ASSERT(false);
-    return {};
-  }
-  impl->document = document;
-  return impl->context.buildWithMap(*document);
-}
-
-void LayerBuilderSession::invalidateAllImages() {
-  impl->context.invalidateAllImages();
-}
-
-size_t LayerBuilderSession::rebuildForFilePath(const std::string& filePath) {
-  if (!impl->document || filePath.empty()) {
-    return 0;
-  }
-  // Evict the cached tgfx::Image for every Image node backing this filePath so the next call
-  // into convertImagePattern() re-reads the node's runtimeImage for the updated image.
-  impl->context.invalidateImagesByFilePath(*impl->document, filePath);
-
-  const auto& affectedLayers = impl->document->findLayersByImageFilePath(filePath);
-  if (affectedLayers.empty()) {
-    return 0;
-  }
-  size_t rebuiltCount = 0;
-  for (const auto* pagxLayer : affectedLayers) {
-    auto tgfxLayers = impl->context.getTgfxLayers(pagxLayer);
-    for (const auto& tgfxLayer : tgfxLayers) {
-      if (impl->context.rebuildVectorContents(pagxLayer, tgfxLayer.get())) {
-        ++rebuiltCount;
-      }
-    }
-  }
-  return rebuiltCount;
-}
-
-std::vector<std::shared_ptr<tgfx::Layer>> LayerBuilderSession::getTgfxLayersByImageFilePath(
-    const std::string& filePath) const {
-  if (!impl->document || filePath.empty()) {
-    return {};
-  }
-  const auto& affectedLayers = impl->document->findLayersByImageFilePath(filePath);
-  if (affectedLayers.empty()) {
-    return {};
-  }
-  std::vector<std::shared_ptr<tgfx::Layer>> result;
-  for (const auto* pagxLayer : affectedLayers) {
-    auto tgfxLayers = impl->context.getTgfxLayers(pagxLayer);
-    result.insert(result.end(), tgfxLayers.begin(), tgfxLayers.end());
-  }
-  return result;
-}
-
-std::vector<std::shared_ptr<tgfx::Layer>> LayerBuilderSession::getTgfxLayers(
-    const Layer* pagxLayer) const {
-  return impl->context.getTgfxLayers(pagxLayer);
 }
 
 LayerBuildResult LayerBuilder::BuildForRuntime(PAGXDocument* document) {
