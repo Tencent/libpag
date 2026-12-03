@@ -5274,6 +5274,30 @@ CLI_TEST(PAGXHtmlTest, AnimationPointCountStepFollowsTheEasedValue) {
   EXPECT_EQ(eased.find("15%"), std::string::npos) << eased;
 }
 
+// A flex item is laid out by its parent, so wrapping it would add a box the layout did not ask for.
+// The residual stage therefore stays inline - and still arrives exactly once.
+CLI_TEST(PAGXHtmlTest, ResidualStageStaysInlineOnAFlexItem) {
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html =
+      LoadAndConvert(ProjectPath::Absolute(
+                         "resources/pagx_to_html/animations/filter/12_blend_on_a_flex_item.pagx"),
+                     options);
+  ASSERT_FALSE(html.empty());
+  // The host really is a flex item, so the wrapper must not appear.
+  EXPECT_NE(html.find("display:flex"), std::string::npos) << html;
+  EXPECT_EQ(html.find("inset:0;filter:url(#"), std::string::npos) << html;
+  auto countOf = [&html](const std::string& needle) {
+    size_t count = 0;
+    for (size_t pos = html.find(needle); pos != std::string::npos;
+         pos = html.find(needle, pos + needle.size())) {
+      ++count;
+    }
+    return count;
+  };
+  EXPECT_EQ(countOf("url(#"), 1u) << html;
+}
+
 // When the host cannot take a wrapper the reference must still reach it: an SVG shape gains no parent
 // box, so the stage stays in the shape's own filter list - and only there.
 CLI_TEST(PAGXHtmlTest, ResidualStageStaysInlineOnAShapeHost) {
