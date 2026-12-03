@@ -5359,6 +5359,37 @@ CLI_TEST(PAGXHtmlTest, FauxBoldStandsDownOntoTheAuthoredStroke) {
   EXPECT_EQ(html.find("stroke-width: 0px"), std::string::npos) << html;
 }
 
+// A Composition mounted twice gives each instance its own host tag, so each carries the residual stage
+// exactly once - not two references on one instance, and not a shared one.
+CLI_TEST(PAGXHtmlTest, ResidualStageIsPerInstanceInsideAComposition) {
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadAndConvert(ProjectPath::Absolute("resources/pagx_to_html/animations/composite/"
+                                                   "40_residual_inside_composition.pagx"),
+                             options);
+  ASSERT_FALSE(html.empty());
+  auto countOf = [&html](const std::string& needle) {
+    size_t count = 0;
+    for (size_t pos = html.find(needle); pos != std::string::npos;
+         pos = html.find(needle, pos + needle.size())) {
+      ++count;
+    }
+    return count;
+  };
+  // One rule per mount: the two instances keep their own timing.
+  EXPECT_EQ(countOf("@keyframes "), 2u) << html;
+  // One wrapper per mount, so each instance carries the stage exactly once.
+  EXPECT_EQ(countOf("inset:0;filter:url(#"), 2u) << html;
+  // ... and no keyframe stop repeats it: the stage lives on the wrapper only.
+  for (size_t pos = html.find("@keyframes "); pos != std::string::npos;
+       pos = html.find("@keyframes ", pos + 1)) {
+    auto end = html.find("\n}\n", pos);
+    ASSERT_NE(end, std::string::npos) << html;
+    EXPECT_EQ(html.substr(pos, end - pos).find("url(#"), std::string::npos)
+        << html.substr(pos, end - pos);
+  }
+}
+
 // Two spans of one Text carry different authored outlines, so their stops differ even though the tag
 // name and rule index match. The rule name has to come from the stops, or the second span would reuse
 // the first one's keyframes and paint the wrong width.
