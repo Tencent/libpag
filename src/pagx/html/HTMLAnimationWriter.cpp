@@ -6159,7 +6159,10 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
           // Only an element whose own filter is animated gets the wrapper: the reference must leave
           // the animated declaration, and without an animated declaration the static filter already
           // holds the full chain (wrapping then would blend twice).
-          if (chSet.hasFilterAnim && !bundle.residualFilterId.empty()) {
+          if (chSet.hasFilterAnim && !bundle.residualFilterId.empty() && !stopSet.residualInline) {
+            // Only the wrapper route produces a wrap request: the inline route already carries the
+            // stage in the element's own filter list, and re-testing that decision here is how the
+            // two sides drifted apart.
             edits.residualFilterWrappers[element.id] = bundle.residualFilterId;
           }
         }
@@ -6180,14 +6183,9 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
     }
   }
 
-  // The hosts that can take the wrapper, answered once for the weaver.
-  std::unordered_set<std::string> absoluteDivIds = {};
-  for (const auto& [id, facts] : _ctx.animation.tagFacts) {
-    if (facts.tagName == "div" && facts.inlineAbsolute) {
-      absoluteDivIds.insert(id);
-    }
+  if (!ApplyElementEdits(bodyHtml, tagIndex.rangeById, edits, &_ctx.animationError)) {
+    return {};
   }
-  ApplyElementEdits(absoluteDivIds, bodyHtml, tagIndex.rangeById, edits);
 
   for (const auto& name : edits.fadeVariableNames) {
     keyframesCss = std::string("@property ") + name +
@@ -6308,10 +6306,10 @@ size_t FindElementEnd(const std::string& html, size_t tagStart, const std::strin
 
 // Applies every recorded declaration and rebuilds the body once. Applying one declaration at a time
 // and letting std::string::replace shift the tail costs O(targets x bodyLength).
-void HTMLAnimationSession::ApplyElementEdits(
-    const std::unordered_set<std::string>& absoluteDivIds, std::string& bodyHtml,
+bool HTMLAnimationSession::ApplyElementEdits(
+    std::string& bodyHtml,
     const std::unordered_map<std::string, std::pair<size_t, size_t>>& tagRanges,
-    const ElementEdits& edits) {
+    const ElementEdits& edits, std::string* errorMsg) {
   std::vector<TextEdit> textEdits = {};
   std::unordered_set<size_t> liftedSvgStarts = {};
   for (const auto& elementId : edits.idOrder) {
@@ -6367,19 +6365,25 @@ void HTMLAnimationSession::ApplyElementEdits(
   for (const auto& entry : edits.residualFilterWrappers) {
     auto rangeIt = tagRanges.find(entry.first);
     if (rangeIt == tagRanges.end()) {
-      continue;
+      // The route was already chosen; dropping the request here would leave the element with neither
+      // a wrapper nor an inline stage. Fail the export instead, so the caller sees it.
+      if (errorMsg != nullptr) {
+        *errorMsg = "residual filter wrapper: no tag for id '" + entry.first + "'";
+      }
+      return false;
     }
     size_t tagStart = rangeIt->second.first;
-    // `inset:0` reproduces the containing block exactly, which is only layout-neutral for an
-    // absolutely positioned host: an in-flow or flex-item host would gain a new parent box and lose
-    // its own layout role, so those keep the reference inside the animated list.
-    if (absoluteDivIds.count(entry.first) == 0) {
-      continue;
-    }
+    // Every entry here was routed to the wrapper when the frame was decided; the applier only builds
+    // it. `inset:0` reproduces the containing block exactly, which is layout-neutral because the
+    // writer only routes absolutely positioned hosts here.
     std::string tagName = ReadTagName(bodyHtml, tagStart);
     size_t elementEnd = FindElementEnd(bodyHtml, tagStart, tagName);
     if (elementEnd == std::string::npos) {
-      continue;
+      if (errorMsg != nullptr) {
+        *errorMsg =
+            "residual filter wrapper: unterminated <" + tagName + "> for id '" + entry.first + "'";
+      }
+      return false;
     }
     size_t lineStart = tagStart;
     while (lineStart > 0 && (bodyHtml[lineStart - 1] == ' ' || bodyHtml[lineStart - 1] == '\t')) {
@@ -6408,6 +6412,7 @@ void HTMLAnimationSession::ApplyElementEdits(
     rebuilt.append(bodyHtml, cursor, std::string::npos);
     bodyHtml = std::move(rebuilt);
   }
+  return true;
 }
 
 }  // namespace pagx

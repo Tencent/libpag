@@ -112,10 +112,10 @@ class HTMLAnimationSession {
   };
 
   // `tagRanges` maps an element id to the byte range of its opening tag in `bodyHtml`.
-  static void ApplyElementEdits(
-      const std::unordered_set<std::string>& absoluteDivIds, std::string& bodyHtml,
+  static bool ApplyElementEdits(
+      std::string& bodyHtml,
       const std::unordered_map<std::string, std::pair<size_t, size_t>>& tagRanges,
-      const ElementEdits& edits);
+      const ElementEdits& edits, std::string* errorMsg);
 
   PAGXDocument& _doc;
   HTMLWriterContext& _ctx;
