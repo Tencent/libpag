@@ -73,6 +73,25 @@ std::shared_ptr<PAGImage> CorrectImage(const InjectSource& source,
   return MakeFrom(result);
 }
 
+bool ClearImages(const std::vector<ImageNodeRef>& refs, bool activeOnly) {
+  std::vector<ImageRuntimePayload> payloads = {};
+  payloads.reserve(refs.size());
+  for (const auto& ref : refs) {
+    if (ref.owner == nullptr || ref.image == nullptr) {
+      return false;
+    }
+    if (activeOnly &&
+        ParseColorCorrection(*ref.image, nullptr) != ColorCorrectionState::Active) {
+      continue;
+    }
+    payloads.push_back({ref.owner, ref.image, nullptr});
+  }
+  if (payloads.empty()) {
+    return true;
+  }
+  return payloads.front().owner->loadImages(payloads);
+}
+
 }  // namespace
 
 InjectOutcome InjectResult::outcome() const {
@@ -149,6 +168,11 @@ InjectResult InjectCorrectedImages(const std::vector<ImageNodeRef>& refs,
   std::vector<ImageRuntimePayload> payloads = {};
   payloads.reserve(states.size());
   for (const auto& state : states) {
+    // A null original denotes the byte-loading channel. Failed active nodes clear their payload to
+    // render Image::data, while non-active nodes keep any image previously attached by the host.
+    if (!state.active && source.original == nullptr) {
+      continue;
+    }
     auto payload = source.original;
     if (state.active) {
       auto iterator = result.corrected.find(state.correction.canonical());
@@ -170,18 +194,11 @@ InjectResult InjectCorrectedImages(const std::vector<ImageNodeRef>& refs,
 }
 
 bool ClearInjectedImages(const std::vector<ImageNodeRef>& refs) {
-  if (refs.empty()) {
-    return true;
-  }
-  std::vector<ImageRuntimePayload> payloads = {};
-  payloads.reserve(refs.size());
-  for (const auto& ref : refs) {
-    if (ref.owner == nullptr || ref.image == nullptr) {
-      return false;
-    }
-    payloads.push_back({ref.owner, ref.image, nullptr});
-  }
-  return refs.front().owner->loadImages(payloads);
+  return ClearImages(refs, false);
+}
+
+bool ClearActiveInjectedImages(const std::vector<ImageNodeRef>& refs) {
+  return ClearImages(refs, true);
 }
 
 }  // namespace pagx

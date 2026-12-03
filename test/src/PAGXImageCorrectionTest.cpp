@@ -301,8 +301,62 @@ PAGX_TEST(PAGXImageCorrectionTest, InjectWithoutSourceDegradesActiveNodes) {
 }
 
 /**
- * Test case: clearing removes the runtime image from every node of the batch, and an injection with
- * an empty original payload clears them as well.
+ * Test case: a byte-loaded batch with an empty original preserves every non-active node's existing
+ * runtime image, including mixed invalid states. Active nodes still clear to Image::data when their
+ * correction cannot be produced.
+ */
+PAGX_TEST(PAGXImageCorrectionTest, ByteInjectionPreservesNonActiveRuntimeImages) {
+  auto doc = MakeDocumentWithImages({"active", "absent", "inactive", "invalid", "unsupported"});
+  ASSERT_TRUE(doc != nullptr);
+  auto refs = doc->getImageNodes();
+  ASSERT_EQ(refs.size(), 5u);
+  refs[0].image->customData[pagx::COLOR_CORRECTION_DATA_KEY] = "1:0.5,0,0,0,0,0,0";
+  refs[2].image->customData[pagx::COLOR_CORRECTION_DATA_KEY] = "1:0,0,0,0,0,0,0";
+  refs[3].image->customData[pagx::COLOR_CORRECTION_DATA_KEY] = "1:0.5,0,0";
+  refs[4].image->customData[pagx::COLOR_CORRECTION_DATA_KEY] = "2:0.5,0,0,0,0,0,0";
+
+  auto original =
+      pagx::PAGImage::MakeFromPath(ProjectPath::Absolute("resources/apitest/rotation.jpg"));
+  ASSERT_TRUE(original != nullptr);
+  std::vector<pagx::ImageRuntimePayload> initialPayloads = {};
+  initialPayloads.reserve(refs.size());
+  for (const auto& ref : refs) {
+    initialPayloads.push_back({ref.owner, ref.image, original});
+  }
+  ASSERT_TRUE(doc->loadImages(initialPayloads));
+
+  pagx::InjectSource source = {};
+  source.decoded = MakeDecodedImage();
+  ASSERT_TRUE(source.decoded != nullptr);
+  auto result = pagx::InjectCorrectedImages(refs, source);
+  EXPECT_EQ(result.outcome(), pagx::InjectOutcome::Applied);
+  auto corrected = pagx::LayerBuilder::GetNodeRuntimeImage(refs[0].image);
+  ASSERT_TRUE(corrected != nullptr);
+  EXPECT_NE(corrected, original);
+  for (size_t index = 1; index < refs.size(); ++index) {
+    EXPECT_EQ(pagx::LayerBuilder::GetNodeRuntimeImage(refs[index].image), original);
+  }
+
+  EXPECT_TRUE(pagx::ClearActiveInjectedImages(refs));
+  EXPECT_EQ(pagx::LayerBuilder::GetNodeRuntimeImage(refs[0].image), nullptr);
+  for (size_t index = 1; index < refs.size(); ++index) {
+    EXPECT_EQ(pagx::LayerBuilder::GetNodeRuntimeImage(refs[index].image), original);
+  }
+
+  ASSERT_TRUE(doc->loadImages(initialPayloads));
+  source.decoded = nullptr;
+  result = pagx::InjectCorrectedImages(refs, source);
+  EXPECT_EQ(result.outcome(), pagx::InjectOutcome::AppliedWithFallback);
+  ASSERT_EQ(result.degraded.size(), 1u);
+  EXPECT_EQ(result.degraded[0], refs[0].image);
+  EXPECT_EQ(pagx::LayerBuilder::GetNodeRuntimeImage(refs[0].image), nullptr);
+  for (size_t index = 1; index < refs.size(); ++index) {
+    EXPECT_EQ(pagx::LayerBuilder::GetNodeRuntimeImage(refs[index].image), original);
+  }
+}
+
+/**
+ * Test case: clearing removes the runtime image from every node of the batch.
  */
 PAGX_TEST(PAGXImageCorrectionTest, ClearInjectedImagesDropsEveryPayload) {
   auto doc = MakeDocumentWithImages({"img1", "img2"});

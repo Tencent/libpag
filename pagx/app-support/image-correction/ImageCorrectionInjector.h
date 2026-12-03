@@ -36,9 +36,9 @@ namespace pagx {
  */
 struct InjectSource {
   /**
-   * Payload of nodes that are not corrected. An empty pointer clears the runtime image so the node
-   * falls back to its own data; a texture channel without embedded data has to pass the source
-   * image here instead.
+   * Fallback payload for active nodes whose correction fails, and the payload assigned to
+   * non-active nodes when non-empty. An empty pointer makes failed active nodes render their own
+   * data and leaves non-active nodes untouched. Texture channels pass the source image here.
    */
   std::shared_ptr<PAGImage> original = nullptr;
 
@@ -50,8 +50,8 @@ struct InjectSource {
 };
 
 /**
- * Terminal state of one injection. Applied and AppliedWithFallback both overwrite every node;
- * NotApplied leaves every node as it was before the call.
+ * Terminal state of one injection. Applied and AppliedWithFallback both commit every required
+ * change; NotApplied leaves every node as it was before the call.
  */
 enum class InjectOutcome {
   Applied,
@@ -86,10 +86,11 @@ struct InjectResult {
 };
 
 /**
- * Overwrites the runtime image of every node in refs in one batch: nodes with active parameters get
- * their corrected image, every other node gets source.original, and nodes sharing one parameter set
- * share one corrected image. Nodes outside refs are untouched, and neither the resource path nor
- * customData is modified.
+ * Updates the runtime images of refs in one batch: active nodes get their corrected image or the
+ * fallback payload, and non-active nodes get source.original when it is non-empty. With an empty
+ * original, non-active nodes keep their existing image. Nodes sharing one parameter set share one
+ * corrected image. Nodes outside refs are untouched, and neither the resource path nor customData
+ * is modified.
  *
  * The corrected images are computed for this call only: no cached product of a previous call is
  * reused, so a replaced source image can never be paired with a stale correction.
@@ -104,5 +105,11 @@ InjectResult InjectCorrectedImages(const std::vector<ImageNodeRef>& refs,
  * a texture is evicted; switching quality tiers overwrites the nodes instead of clearing first.
  */
 bool ClearInjectedImages(const std::vector<ImageNodeRef>& refs);
+
+/**
+ * Clears only nodes with active correction parameters, preserving runtime images on all other
+ * nodes. Used when evicting byte-loaded corrections from a path with mixed node states.
+ */
+bool ClearActiveInjectedImages(const std::vector<ImageNodeRef>& refs);
 
 }  // namespace pagx

@@ -1499,7 +1499,7 @@ uint64_t PAGXView::EvictCorrectionsUntilFits(uint64_t neededBytes,
     byteCorrections.erase(it);
     // Clearing the runtime image drops only the corrected texture: the node falls back to
     // Image::data, so the original keeps rendering and the correction can be rebuilt later.
-    ClearInjectedImages(document->getImageNodesByFilePath(candidate.path));
+    ClearActiveInjectedImages(document->getImageNodesByFilePath(candidate.path));
     evictedCorrections.insert(candidate.path);
     freed += candidate.bytes;
   }
