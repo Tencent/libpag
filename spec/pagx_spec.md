@@ -1031,6 +1031,7 @@ Layer child elements are automatically categorized into five collections by type
 | `vmContext` | string | "" | ViewModel binding context path for resolving DataBind sources |
 | `import` | string | - | External file path to import (see §7) |
 | `importFormat` | string | - | Force import format (see §7) |
+| `useSVGViewport` | bool | false | Use the Layer's explicit width and height as the viewport of an inline or external SVG (see §7). |
 
 **Layout and constraint attributes**: `width`, `height`, `layout`, `gap`, `padding`, `alignment`, `arrangement`, `flex`, `includeInLayout`, `left`, `right`, `top`, `bottom`, `centerX`, `centerY` — see §4 for definitions, defaults, and usage.
 
@@ -2304,9 +2305,9 @@ Since painters do not clear the geometry list, the same geometry can have multip
 
 ## 7. Import Directives
 
-Import directives embed external content (currently SVG) into a PAGX file. They are **not
-rendered directly** — they must be resolved into native PAGX nodes by `pagx resolve`
-before the file can be rendered or validated.
+Import directives embed external content (currently SVG) into a PAGX file. Layout mounts an
+inline SVG as a read-only sub-document. `pagx resolve` converts inline or external SVG content
+into editable native PAGX nodes.
 
 ### 7.1 Inline SVG
 
@@ -2340,6 +2341,7 @@ attribute can be used to explicitly specify the format.
 |-----------|------|---------|----------|-------------|
 | `import` | string | — | No | Path to an external file, relative to the PAGX file. |
 | `importFormat` | string | — | No | Force input format (e.g., `svg`). When omitted, inferred from the `import` file extension. |
+| `useSVGViewport` | bool | false | No | Use the Layer's explicit width and height as the SVG viewport. Applies to inline and external SVG. |
 
 ```xml
 <Layer id="logoIcon" centerX="0" centerY="0" import="assets/logo.svg"/>
@@ -2356,12 +2358,12 @@ The `pagx resolve` command processes all import directives in a PAGX file:
    content (inline element or external file)
 2. Converts the SVG content into native PAGX nodes (e.g., SVG elements become Rectangle,
    Ellipse, Path, Fill, Stroke, Group nodes)
-3. Replaces the `<svg>` element or removes the `import`/`importFormat` attributes, and
-   inserts the converted nodes as children of the Layer
-4. If the Layer has explicit `width` and `height`, content is uniformly scaled to fit
-   within those dimensions (centered, preserving aspect ratio). If the Layer has no explicit
-   size, sets `width` and `height` from the source dimensions (e.g., SVG `viewBox`
-   or `width`/`height` attributes)
+3. Removes the import directive and its attributes and inserts the converted nodes into the Layer.
+4. If the Layer declares both `width` and `height`, the default behavior scales the SVG
+   uniformly and centers it within those dimensions. With `useSVGViewport="true"`, the same
+   dimensions establish the SVG viewport. A `viewBox` maps into that viewport according to
+   `preserveAspectRatio`. Without a `viewBox`, user units retain their size and percentages
+   use the viewport. When the Layer has no explicit size, the source supplies its dimensions.
 5. Inserts a comment in the Layer's children indicating the original source:
     - Inline SVG: `<!-- Resolved from: inline svg -->`
     - External file: `<!-- Resolved from: assets/logo.svg -->`

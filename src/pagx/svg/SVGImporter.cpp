@@ -145,69 +145,49 @@ std::shared_ptr<PAGXDocument> SVGParserContext::parseDOM(const std::shared_ptr<X
     return nullptr;
   }
 
-  // Parse viewBox and dimensions.
-  // viewBox defines the content coordinate space (sourceW × sourceH). The final document
-  // size (targetW × targetH) is determined by: external target > SVG width/height > viewBox.
-  // When targetW × targetH differs from sourceW × sourceH, a uniform scale + center offset
-  // matrix is applied to map content into the target area.
+  // Resolve the SVG viewport before fitting the resulting image into a PAGX target.
+  // HTML supplies its CSS concrete object size as the viewport itself.
   auto viewBox = parseViewBox(getAttribute(root, "viewBox"));
-  float sourceW = 0;
-  float sourceH = 0;
-
-  if (viewBox.size() >= 4) {
-    _viewBoxWidth = viewBox[2];
-    _viewBoxHeight = viewBox[3];
-    sourceW = _viewBoxWidth;
-    sourceH = _viewBoxHeight;
-  } else {
-    auto width = getAttribute(root, "width");
-    auto height = getAttribute(root, "height");
-    sourceW = parseLength(width, 0);
-    sourceH = parseLength(height, 0);
-    // An externally sized image supplies the viewport even when the SVG has no intrinsic
-    // dimensions/viewBox. Without a viewBox, percentages use this viewport and user units
-    // remain unscaled. Preserve an explicitly zero-sized source as non-rendering.
-    if (std::isfinite(_options.targetWidth) &&
-        (sourceW > 0 || width.empty() || width == "auto" || width.find('%') != std::string::npos))
-      sourceW = _options.targetWidth;
-    if (std::isfinite(_options.targetHeight) &&
-        (sourceH > 0 || height.empty() || height == "auto" ||
-         height.find('%') != std::string::npos))
-      sourceH = _options.targetHeight;
-    _viewBoxWidth = sourceW;
-    _viewBoxHeight = sourceH;
-  }
-
-  // A zero-size SVG (e.g. a hidden `<svg width="0" height="0">` that only hosts
-  // <defs>, a common pattern in snapshotted HTML) is legal but paints nothing.
-  // Return an empty document rather than failing the whole import: the caller
-  // gets a valid result with no layers, and any visible siblings still resolve.
-  if (sourceW <= 0 || sourceH <= 0) {
+  bool hasViewBox = viewBox.size() >= 4;
+  bool hasTarget = std::isfinite(_options.targetWidth) && std::isfinite(_options.targetHeight);
+  if ((hasViewBox && (viewBox[2] <= 0 || viewBox[3] <= 0)) ||
+      (hasTarget && (_options.targetWidth <= 0 || _options.targetHeight <= 0))) {
     return PAGXDocument::Make(0, 0);
   }
-
-  // Determine target dimensions: external target > SVG explicit size > viewBox size.
-  float targetW = sourceW;
-  float targetH = sourceH;
-  bool hasExternalTarget = !std::isnan(_options.targetWidth) && !std::isnan(_options.targetHeight);
-  if (hasExternalTarget) {
-    targetW = _options.targetWidth;
-    targetH = _options.targetHeight;
-  } else if (viewBox.size() >= 4) {
-    auto width = getAttribute(root, "width");
-    auto height = getAttribute(root, "height");
-    bool hasWidth = !width.empty() && width != "auto";
-    bool hasHeight = !height.empty() && height != "auto";
-    if (hasWidth) targetW = parseLength(width, sourceW);
-    if (hasHeight) targetH = parseLength(height, sourceH);
-    if (hasWidth && !hasHeight) targetH = targetW * sourceH / sourceW;
-    if (hasHeight && !hasWidth) targetW = targetH * sourceW / sourceH;
+  auto width = getAttribute(root, "width");
+  auto height = getAttribute(root, "height");
+  bool hasWidth = !width.empty() && width != "auto";
+  bool hasHeight = !height.empty() && height != "auto";
+  float referenceW = hasTarget ? _options.targetWidth : (hasViewBox ? viewBox[2] : 0);
+  float referenceH = hasTarget ? _options.targetHeight : (hasViewBox ? viewBox[3] : 0);
+  float viewportW = hasWidth ? parseLength(width, referenceW) : referenceW;
+  float viewportH = hasHeight ? parseLength(height, referenceH) : referenceH;
+  if (hasTarget && _options.useTargetAsViewport) {
+    // CSS supplies the concrete viewport. A viewBox-less, explicitly zero-sized source
+    // remains empty (for example a hidden SVG containing shared definitions).
+    if (!hasViewBox && (viewportW <= 0 || viewportH <= 0)) {
+      return PAGXDocument::Make(0, 0);
+    }
+    viewportW = _options.targetWidth;
+    viewportH = _options.targetHeight;
+  } else if (hasViewBox) {
+    // A viewBox supplies an aspect ratio when one or both authored dimensions are absent.
+    if (!hasWidth && !hasHeight) {
+      viewportW = viewBox[2];
+      viewportH = viewBox[3];
+    } else if (!hasWidth) {
+      viewportW = viewportH * viewBox[2] / viewBox[3];
+    } else if (!hasHeight) {
+      viewportH = viewportW * viewBox[3] / viewBox[2];
+    }
   }
-
-  if (targetW <= 0 || targetH <= 0) {
+  if (viewportW <= 0 || viewportH <= 0) {
     return PAGXDocument::Make(0, 0);
   }
-
+  _viewBoxWidth = hasViewBox ? viewBox[2] : viewportW;
+  _viewBoxHeight = hasViewBox ? viewBox[3] : viewportH;
+  float targetW = hasTarget ? _options.targetWidth : viewportW;
+  float targetH = hasTarget ? _options.targetHeight : viewportH;
   _document = PAGXDocument::Make(targetW, targetH);
   parseCustomData(root, _document.get());
 
@@ -235,12 +215,16 @@ std::shared_ptr<PAGXDocument> SVGParserContext::parseDOM(const std::shared_ptr<X
   // create Groups accordingly.
   collectSMILAnimations(root);
 
-  // Compute content transform matrix for viewBox mapping.
-  // This handles viewBox origin offset, uniform scaling, and centering in one matrix.
+  // preserveAspectRatio maps SVG user space into its own viewport. The outer fit
+  // maps the complete viewport into the PAGX layer, including any alignment offset.
   Matrix contentMatrix = Matrix::Identity();
-  if (viewBox.size() >= 4) {
-    contentMatrix =
-        ComputeViewBoxMatrix(viewBox, targetW, targetH, getAttribute(root, "preserveAspectRatio"));
+  if (hasViewBox) {
+    contentMatrix = ComputeViewBoxMatrix(viewBox, viewportW, viewportH,
+                                         getAttribute(root, "preserveAspectRatio"));
+  }
+  if (targetW != viewportW || targetH != viewportH) {
+    auto fit = ComputeViewBoxMatrix({0, 0, viewportW, viewportH}, targetW, targetH, "");
+    contentMatrix = fit * contentMatrix;
   }
   bool needsContentTransform = !contentMatrix.isIdentity();
 

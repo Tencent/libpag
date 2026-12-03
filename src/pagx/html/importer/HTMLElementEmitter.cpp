@@ -851,6 +851,7 @@ Layer* HTMLParserContext::convertInlineSvg(const std::shared_ptr<DOMNode>& eleme
   }
   importHost->importDirective.content = _svgEmitter->serialize(element);
   importHost->importDirective.format = "svg";
+  importHost->importDirective.useSVGViewport = true;
   auto* wrapper = _layerBuilder->maybeSplitBoxShadowFromClip(layer);
   assignElementId(wrapper, element);
   return wrapper;
@@ -1308,6 +1309,7 @@ HTMLBackgroundImage HTMLParserContext::resolveBackgroundImage(const std::string&
       else
         svg->importDirective.content = svgContent;
       svg->importDirective.format = "svg";
+      svg->importDirective.useSVGViewport = true;
       host->children.push_back(svg);
       return host;
     };
@@ -1651,6 +1653,7 @@ bool HTMLParserContext::applyVectorBackgroundImageFill(const HTMLBoxAttributes& 
     host->importDirective.content = svgContent;
   }
   host->importDirective.format = "svg";
+  host->importDirective.useSVGViewport = true;
 
   Layer* backgroundHost = host;
   if (onScreenW > boxW + TILE_SLACK || onScreenH > boxH + TILE_SLACK) {

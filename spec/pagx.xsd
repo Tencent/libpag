@@ -943,7 +943,7 @@
   <!-- ========================= Import Directives ========================= -->
 
   <!-- Import is handled via inline <svg> child elements in Layer (parsed opaquely)
-       and the "import"/"importFormat" attributes on LayerType. No separate complex type needed. -->
+       and the import directive attributes on LayerType. No separate complex type needed. -->
 
   <!-- ========================= Layer ========================= -->
 
@@ -1021,6 +1021,7 @@
     <xs:attribute name="passThroughBackground" type="BoolType" default="true"/>
     <xs:attribute name="import" type="xs:string"/>
     <xs:attribute name="importFormat" type="xs:string"/>
+    <xs:attribute name="useSVGViewport" type="BoolType" default="false"/>
   </xs:complexType>
 
   <xs:complexType name="CompositionType">

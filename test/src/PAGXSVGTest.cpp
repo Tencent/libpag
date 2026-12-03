@@ -1220,6 +1220,69 @@ PAGX_TEST(PAGXSVGTest, SVGImport_RootViewportAspectRatioAndZeroSize) {
   EXPECT_FLOAT_EQ(doc->height, 100);
 }
 
+PAGX_TEST(PAGXSVGTest, SVGImport_TargetFitsAuthoredViewportAfterViewBoxMapping) {
+  const std::string svg =
+      R"(<svg width="80" height="40" viewBox="10 20 20 20" preserveAspectRatio="none">
+           <rect width="20" height="20"/></svg>)";
+  pagx::SVGImporter::Options options;
+  options.targetWidth = 200;
+  options.targetHeight = 200;
+  auto doc = pagx::SVGImporter::ParseString(svg, options);
+  ASSERT_NE(doc, nullptr);
+  ASSERT_EQ(doc->layers.size(), 1u);
+  // The viewBox fills 80 x 40, then the outer fit scales it to 200 x 100 at y = 50.
+  const pagx::Matrix fit = {10, 0, 0, 5, -100, -50};
+  EXPECT_EQ(doc->layers[0]->matrix, fit);
+
+  options.useTargetAsViewport = true;
+  doc = pagx::SVGImporter::ParseString(svg, options);
+  ASSERT_NE(doc, nullptr);
+  ASSERT_EQ(doc->layers.size(), 1u);
+  const pagx::Matrix viewport = {10, 0, 0, 10, -100, -200};
+  EXPECT_EQ(doc->layers[0]->matrix, viewport);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_IgnoresSingleTargetDimension) {
+  for (bool useViewport : {false, true}) {
+    for (pagx::Size target : {pagx::Size{200, NAN}, pagx::Size{NAN, 200}}) {
+      pagx::SVGImporter::Options options;
+      options.useTargetAsViewport = useViewport;
+      options.targetWidth = target.width;
+      options.targetHeight = target.height;
+      auto doc = pagx::SVGImporter::ParseString(
+          R"(<svg width="80" height="40"><rect width="10" height="10"/></svg>)", options);
+      ASSERT_NE(doc, nullptr);
+      EXPECT_FLOAT_EQ(doc->width, 80);
+      EXPECT_FLOAT_EQ(doc->height, 40);
+      ASSERT_EQ(doc->layers.size(), 1u);
+      EXPECT_TRUE(doc->layers[0]->matrix.isIdentity());
+    }
+  }
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_TargetWithoutViewBoxResolvesPercentagesAndZeroSize) {
+  pagx::SVGImporter::Options options;
+  options.targetWidth = 200;
+  options.targetHeight = 80;
+  for (bool useViewport : {false, true}) {
+    options.useTargetAsViewport = useViewport;
+    auto doc = pagx::SVGImporter::ParseString(
+        R"(<svg width="50%" height="50%"><rect width="50%" height="25%"/></svg>)", options);
+    ASSERT_NE(doc, nullptr);
+    ASSERT_EQ(doc->layers.size(), 1u);
+    std::vector<pagx::Element*> rectangles;
+    CollectElementsByType(doc->layers[0], pagx::NodeType::Rectangle, rectangles);
+    ASSERT_EQ(rectangles.size(), 1u);
+    auto* rect = static_cast<pagx::Rectangle*>(rectangles[0]);
+    EXPECT_FLOAT_EQ(rect->size.width, useViewport ? 100 : 50);
+    EXPECT_FLOAT_EQ(rect->size.height, useViewport ? 20 : 10);
+    doc = pagx::SVGImporter::ParseString(
+        R"(<svg width="0" height="40"><rect width="10" height="10"/></svg>)", options);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_TRUE(doc->layers.empty());
+  }
+}
+
 PAGX_TEST(PAGXSVGTest, SVGImport_NestedViewportResolvesPercentagesLocally) {
   auto doc = pagx::SVGImporter::ParseString(
       R"(<svg width="300" height="200">

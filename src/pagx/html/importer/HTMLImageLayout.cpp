@@ -185,6 +185,7 @@ void HTMLParserContext::emitImageContent(Layer* layer, const HTMLBoxAttributes& 
   } else {
     // This is an SVG viewport, not a transform of already-imported vector coordinates.
     objectLayer->importDirective.format = "svg";
+    objectLayer->importDirective.useSVGViewport = true;
     objectLayer->importDirective.source = svgSource;
     objectLayer->importDirective.content = svgContent;
   }

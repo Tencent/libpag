@@ -602,6 +602,8 @@ static Layer* ParseLayer(const DOMNode* node, PAGXDocument* doc) {
   // Build directive attributes.
   layer->importDirective.source = GetAttribute(node, "import");
   layer->importDirective.format = GetAttribute(node, "importFormat");
+  layer->importDirective.useSVGViewport = GetBoolAttribute(
+      node, "useSVGViewport", Default<Layer>().importDirective.useSVGViewport, doc);
 
   auto child = node->firstChild;
   while (child) {

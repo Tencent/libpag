@@ -275,6 +275,7 @@ static SVGImporter::Options ToSVGOptions(const ImportFormatOptions& formatOption
   svgOptions.expandUseReferences = formatOptions.svgExpandUse;
   svgOptions.flattenTransforms = formatOptions.svgFlattenTransforms;
   svgOptions.preserveUnknownElements = formatOptions.svgPreserveUnknown;
+  svgOptions.useTargetAsViewport = formatOptions.svgUseTargetAsViewport;
   svgOptions.targetWidth = targetWidth;
   svgOptions.targetHeight = targetHeight;
   return svgOptions;

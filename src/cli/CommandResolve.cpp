@@ -141,7 +141,7 @@ static bool CanDowngradeMatrixToGroup(const Matrix& matrix) {
 }
 
 static bool ResolveOneLayer(Layer* layer, const std::string& baseDir,
-                            const ImportFormatOptions& formatOptions, PAGXDocument* doc) {
+                            ImportFormatOptions formatOptions, PAGXDocument* doc) {
   bool hasImportSource = !layer->importDirective.source.empty();
   bool hasImportContent = !layer->importDirective.content.empty();
 
@@ -170,6 +170,7 @@ static bool ResolveOneLayer(Layer* layer, const std::string& baseDir,
 
   ImportResult result;
   std::string resolvedFromDesc;
+  formatOptions.svgUseTargetAsViewport = layer->importDirective.useSVGViewport;
 
   if (hasImportSource) {
     auto filePath = JoinPath(baseDir, layer->importDirective.source);
@@ -295,9 +296,7 @@ static bool ResolveOneLayer(Layer* layer, const std::string& baseDir,
   doc->adoptNodes(*svgDoc);
 
   // Clear import fields and set resolved marker.
-  layer->importDirective.source.clear();
-  layer->importDirective.format.clear();
-  layer->importDirective.content.clear();
+  layer->importDirective = {};
   layer->importDirective.resolvedFrom = resolvedFromDesc;
 
   return true;
@@ -386,6 +385,7 @@ static void DropUnresolvedInLayers(const std::vector<Layer*>& layers, int& dropp
       layer->importDirective.source.clear();
       layer->importDirective.content.clear();
       layer->importDirective.format.clear();
+      layer->importDirective.useSVGViewport = false;
       droppedCount++;
     }
     DropUnresolvedInLayers(layer->children, droppedCount);

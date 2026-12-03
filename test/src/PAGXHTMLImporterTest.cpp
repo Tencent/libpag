@@ -28,6 +28,7 @@
 #include <vector>
 #include "base/PAGTest.h"
 #include "base/PAGXTestCommon.h"
+#include "cli/CommandResolve.h"
 #include "cli/CommandVerify.h"
 #include "pagx/FontConfig.h"
 #include "pagx/HTMLImporter.h"
@@ -2647,6 +2648,7 @@ PAG_TEST(PAGXHTMLImporterTest, InlineSvgViewportSizesDecoratedHost) {
   ASSERT_EQ(host->children.size(), 1u);
   auto* content = host->children.front();
   EXPECT_EQ(content->importDirective.format, "svg");
+  EXPECT_TRUE(content->importDirective.useSVGViewport);
   EXPECT_FLOAT_EQ(content->width, 180);
   EXPECT_FLOAT_EQ(content->height, 90);
 }
@@ -15473,6 +15475,41 @@ PAG_TEST(PAGXHTMLImporterTest, SvgViewBoxSuppliesRatioWithoutNaturalDimensions) 
   EXPECT_FLOAT_EQ(object->height, 70);
   EXPECT_FLOAT_EQ(object->left, 0);
   EXPECT_FLOAT_EQ(object->top, 110);
+}
+
+PAG_TEST(PAGXHTMLImporterTest, SvgImageViewportSurvivesRoundTripAndResolve) {
+  const std::string svg = R"(<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">
+    <rect width="50%" height="10"/></svg>)";
+  auto embedded = "data:image/svg+xml;base64," +
+                  pagx::Base64Encode(reinterpret_cast<const uint8_t*>(svg.data()), svg.size());
+  auto file = SaveFile(svg, "html-image-viewport.svg");
+  for (const auto& src : {embedded, file}) {
+    SCOPED_TRACE(src);
+    auto doc = ParseRaw("<html><body style=\"width:40px;height:20px\"><img src=\"" + src +
+                        "\" style=\"width:40px;height:20px\"/></body></html>");
+    ASSERT_NE(doc, nullptr);
+    doc = pagx::PAGXImporter::FromXML(pagx::PAGXExporter::ToXML(*doc));
+    ASSERT_NE(doc, nullptr);
+    ASSERT_FALSE(doc->layers.empty());
+    auto* object = FindSvgImportLayer(doc->layers.front());
+    ASSERT_NE(object, nullptr);
+    doc->applyLayout();
+    if (src == embedded) {
+      ASSERT_NE(object->externalDoc, nullptr);
+      ASSERT_EQ(object->externalDoc->layers.size(), 1u);
+      auto* layer = object->externalDoc->layers.front();
+      EXPECT_TRUE(layer->matrix.isIdentity());
+      auto* rect = FindElementOfType<pagx::Rectangle>(layer);
+      ASSERT_NE(rect, nullptr);
+      EXPECT_FLOAT_EQ(rect->size.width, 20);
+    }
+    auto stats = pagx::cli::ResolveDocument(doc.get(), "", {});
+    ASSERT_EQ(stats.resolvedCount, 1);
+    EXPECT_EQ(stats.errorCount, 0);
+    auto* rect = FindBackgroundElement<pagx::Rectangle>(object);
+    ASSERT_NE(rect, nullptr);
+    EXPECT_FLOAT_EQ(rect->size.width, 20);
+  }
 }
 
 PAG_TEST(PAGXHTMLObjectLayoutTest, PositionGrammarAndAffineLengths) {

@@ -1858,6 +1858,8 @@ void PAGXSerializer::writeLayer(const Layer* node) {
   // Build directive attributes.
   xml.addAttribute("import", node->importDirective.source);
   xml.addAttribute("importFormat", node->importDirective.format);
+  xml.addAttribute("useSVGViewport", node->importDirective.useSVGViewport,
+                   Default<Layer>().importDirective.useSVGViewport);
 
   // Write custom data as data-* attributes.
   WriteCustomData(xml, node);

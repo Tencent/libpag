@@ -400,6 +400,12 @@ class Layer : public Node, public LayoutNode {
      * "assets/logo.svg"). Set by `pagx resolve`; used by the exporter to emit an XML comment.
      */
     std::string resolvedFrom = {};
+
+    /**
+     * Use the Layer's explicit width and height as the imported SVG's viewport. When false,
+     * uniformly fit the SVG document into the Layer.
+     */
+    bool useSVGViewport = false;
   };
 
   ImportDirective importDirective = {};
