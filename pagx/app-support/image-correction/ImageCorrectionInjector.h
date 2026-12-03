@@ -101,6 +101,26 @@ InjectResult InjectCorrectedImages(const std::vector<ImageNodeRef>& refs,
                                    const InjectSource& source);
 
 /**
+ * Injects corrections decoded from a byte-loaded source and logs the terminal outcome. Non-active
+ * nodes keep their existing runtime images and failed active nodes fall back to Image::data.
+ * @param refs all Image nodes of one resource.
+ * @param decoded the shared decoded source image.
+ * @param stage the caller operation used in logs.
+ * @param filePath the resource path used in logs.
+ */
+InjectResult InjectDecodedCorrection(const std::vector<ImageNodeRef>& refs,
+                                     const std::shared_ptr<tgfx::Image>& decoded, const char* stage,
+                                     const std::string& filePath);
+
+/**
+ * Logs the terminal outcome of one injection.
+ * @param stage the caller operation used in logs.
+ * @param filePath the resource path used in logs.
+ * @param result the injection result to report.
+ */
+void LogInjectOutcome(const char* stage, const std::string& filePath, const InjectResult& result);
+
+/**
  * Clears the runtime image of every node in refs so they render from their own data again. Used when
  * a texture is evicted; switching quality tiers overwrites the nodes instead of clearing first.
  */

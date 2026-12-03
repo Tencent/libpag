@@ -26,17 +26,6 @@
 namespace pagx {
 namespace {
 
-/**
- * Estimated GPU footprint of a corrected texture: RGBA8 with a full mip chain, i.e. 4/3 of the base
- * level. Matches the accounting the texture channels use for their own entries.
- */
-uint64_t EstimateTextureBytes(int width, int height) {
-  if (width <= 0 || height <= 0) {
-    return 0;
-  }
-  return static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 4 * 4 / 3;
-}
-
 struct RefState {
   ImageNodeRef ref = {};
   ColorCorrection correction = {};
@@ -161,7 +150,7 @@ InjectResult InjectCorrectedImages(const std::vector<ImageNodeRef>& refs,
       continue;
     }
     result.correctedBytes +=
-        EstimateTextureBytes(correctedImage->width(), correctedImage->height());
+        EstimateCorrectedTextureBytes(correctedImage->width(), correctedImage->height());
     result.corrected[key] = std::move(corrected);
   }
 
@@ -191,6 +180,31 @@ InjectResult InjectCorrectedImages(const std::vector<ImageNodeRef>& refs,
         "payload.");
   }
   return result;
+}
+
+InjectResult InjectDecodedCorrection(const std::vector<ImageNodeRef>& refs,
+                                     const std::shared_ptr<tgfx::Image>& decoded, const char* stage,
+                                     const std::string& filePath) {
+  InjectSource source = {};
+  source.decoded = decoded;
+  auto result = InjectCorrectedImages(refs, source);
+  LogInjectOutcome(stage, filePath, result);
+  return result;
+}
+
+void LogInjectOutcome(const char* stage, const std::string& filePath, const InjectResult& result) {
+  switch (result.outcome()) {
+    case InjectOutcome::Applied:
+      return;
+    case InjectOutcome::AppliedWithFallback:
+      LOGI("[PAGX] %s: %zu color corrected node(s) fell back to the source path=%s", stage,
+           result.degraded.size(), filePath.c_str());
+      return;
+    case InjectOutcome::NotApplied:
+      LOGE("[PAGX] %s: color correction batch rejected, nodes keep their previous image path=%s",
+           stage, filePath.c_str());
+      return;
+  }
 }
 
 bool ClearInjectedImages(const std::vector<ImageNodeRef>& refs) {

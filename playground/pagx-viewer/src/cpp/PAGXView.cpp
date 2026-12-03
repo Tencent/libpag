@@ -155,18 +155,7 @@ bool PAGXView::loadFileData(const std::string& filePath, const val& fileData) {
   }
   // At most one decode for the whole path: every node of it shares this source.
   auto decoded = tgfx::Image::MakeFromEncoded(ToTGFXData(data));
-  InjectSource source = {};
-  // An empty runtime image falls back to the bytes written by the core, so the original is not kept
-  // twice.
-  source.original = nullptr;
-  source.decoded = decoded;
-  auto result = InjectCorrectedImages(refs, source);
-  if (result.outcome() == InjectOutcome::NotApplied) {
-    LOGE("[PAGX] loadFileData: color correction batch rejected path=%s", filePath.c_str());
-  } else if (result.outcome() == InjectOutcome::AppliedWithFallback) {
-    LOGI("[PAGX] loadFileData: %zu color corrected node(s) fell back to the source path=%s",
-         result.degraded.size(), filePath.c_str());
-  }
+  InjectDecodedCorrection(refs, decoded, "loadFileData", filePath);
   return loaded;
 }
 

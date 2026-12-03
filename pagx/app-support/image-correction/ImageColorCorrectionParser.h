@@ -19,6 +19,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 #include "pagx/PAGXDocument.h"
@@ -110,6 +111,28 @@ struct ColorCorrection {
 ColorCorrectionState ParseColorCorrection(const Image& image, ColorCorrection* correction);
 
 /**
+ * Aggregated correction state of a group of Image nodes.
+ */
+struct ImageCorrectionSummary {
+  /**
+   * Number of distinct active parameter sets, i.e. corrected textures an injection would add.
+   */
+  size_t activeVariants = 0;
+
+  /**
+   * Worst state among the nodes, using the enum's rendering-priority order. The host reports this
+   * so invalid or unsupported parameters remain visible in release builds without LOG output.
+   */
+  ColorCorrectionState worstState = ColorCorrectionState::Absent;
+};
+
+/**
+ * Parses every node once and aggregates the active variant count and worst state.
+ * @param refs the Image nodes to inspect.
+ */
+ImageCorrectionSummary SummarizeImageCorrections(const std::vector<ImageNodeRef>& refs);
+
+/**
  * Returns true when at least one of the nodes carries active parameters, i.e. whether decoding the
  * source image is needed at all.
  */
@@ -120,5 +143,20 @@ bool HasActiveColorCorrection(const std::vector<ImageNodeRef>& refs);
  * share one corrected image, so this is the number of corrected textures the injection will add.
  */
 size_t CountActiveColorCorrections(const std::vector<ImageNodeRef>& refs);
+
+/**
+ * Estimates the RGBA8 texture footprint of one corrected image, including its full mip chain.
+ * @param width the base-level width in pixels.
+ * @param height the base-level height in pixels.
+ */
+uint64_t EstimateCorrectedTextureBytes(int width, int height);
+
+/**
+ * Estimates the combined footprint of all corrected textures of one resource.
+ * @param width the source width in pixels; non-finite or non-positive values return zero.
+ * @param height the source height in pixels; non-finite or non-positive values return zero.
+ * @param variants the number of distinct active parameter sets.
+ */
+uint64_t EstimateCorrectedBytes(float width, float height, size_t variants);
 
 }  // namespace pagx

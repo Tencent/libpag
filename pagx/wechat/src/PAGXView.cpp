@@ -238,24 +238,6 @@ static std::shared_ptr<Data> GetPagxDataFromEmscripten(const val& emscriptenData
   return Data::MakeAdopt(buffer, length);
 }
 
-// Reports the terminal state of one injection. The three states carry different meanings for the
-// nodes, so they must not be collapsed into a single "failed" log.
-static void LogInjectOutcome(const char* stage, const std::string& filePath,
-                             const InjectResult& result) {
-  switch (result.outcome()) {
-    case InjectOutcome::Applied:
-      return;
-    case InjectOutcome::AppliedWithFallback:
-      LOGI("[PAGX] %s: %zu color corrected node(s) fell back to the source path=%s", stage,
-           result.degraded.size(), filePath.c_str());
-      return;
-    case InjectOutcome::NotApplied:
-      LOGE("[PAGX] %s: color correction batch rejected, nodes keep their previous image path=%s",
-           stage, filePath.c_str());
-      return;
-  }
-}
-
 PAGXView::PAGXView(std::shared_ptr<tgfx::Device> device, int width, int height)
     : device(device), canvasWidth(width), canvasHeight(height) {
   // Display-list configuration (render mode, tile budgets, subtree cache) now lives on the
@@ -1213,26 +1195,6 @@ static float ParseFloatAttr(const std::unordered_map<std::string, std::string>& 
   return value;
 }
 
-// Real exports never come close to this bound. Clamping it keeps the float-to-integer conversions
-// below well defined: a non-finite or absurd attribute value would otherwise trap the wasm
-// trunc instruction instead of merely producing a wrong estimate.
-static constexpr float MAX_IMAGE_DIMENSION = 65536.0f;
-
-static uint64_t EstimateCorrectedBytes(float width, float height, size_t variants) {
-  if (!std::isfinite(width) || !std::isfinite(height) || width <= 0.0f || height <= 0.0f ||
-      variants == 0) {
-    return 0;
-  }
-  width = std::min(width, MAX_IMAGE_DIMENSION);
-  height = std::min(height, MAX_IMAGE_DIMENSION);
-  // Corrected textures are sized like the full-quality source, so the estimate is one texture per
-  // distinct parameter set at RGBA8 plus the mipmap multiplier. The source texture itself is
-  // accounted by the cache entry, not here.
-  auto pixels = static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
-  return pixels * RGBA_BYTES_PER_PIXEL * MIPMAP_FACTOR_NUM / MIPMAP_FACTOR_DEN *
-         static_cast<uint64_t>(variants);
-}
-
 // Parses an int-valued customData attribute, returning `fallback` when the key is absent or
 // the value is not numeric.
 static int ParseIntAttr(const std::unordered_map<std::string, std::string>& data, const char* key,
@@ -1264,6 +1226,12 @@ val PAGXView::getImageMetadata() const {
   std::unordered_map<std::string, int> pathIndex;
   std::unordered_map<std::string, std::pair<float, float>> originalDimensions;
   std::unordered_map<std::string, std::vector<val>> usagesByPath;
+  std::unordered_map<std::string, std::vector<ImageNodeRef>> refsByPath;
+  for (const auto& ref : document->getImageNodes()) {
+    if (ref.image != nullptr && !ref.image->filePath.empty()) {
+      refsByPath[ref.image->filePath].push_back(ref);
+    }
+  }
 
   for (const auto& node : document->nodes) {
     if (!node || node->nodeType() != NodeType::ImagePattern) {
@@ -1340,26 +1308,13 @@ val PAGXView::getImageMetadata() const {
 
   for (size_t i = 0; i < orderedPaths.size(); ++i) {
     const auto& filePath = orderedPaths[i];
-    auto refs = document->getImageNodesByFilePath(filePath);
-    // One pass over every Image node of this path, including nodes no ImagePattern references,
-    // yields both the number of distinct parameter sets (the corrected textures the path will
-    // allocate) and the worst state among them. The parser ranks the states
-    // Absent < Inactive < Active < Invalid < UnsupportedVersion, so the maximum is the one the host
-    // needs to know about.
-    std::unordered_set<std::string> activeKeys = {};
-    int worstCorrectionState = static_cast<int>(ColorCorrectionState::Absent);
-    ColorCorrection parsedCorrection = {};
-    for (const auto& ref : refs) {
-      if (ref.image == nullptr) {
-        continue;
-      }
-      const auto state = ParseColorCorrection(*ref.image, &parsedCorrection);
-      worstCorrectionState = std::max(worstCorrectionState, static_cast<int>(state));
-      if (state == ColorCorrectionState::Active) {
-        activeKeys.insert(parsedCorrection.canonical());
-      }
-    }
-    const auto activeVariants = activeKeys.size();
+    const auto refsIterator = refsByPath.find(filePath);
+    const auto summary = refsIterator != refsByPath.end()
+                             ? SummarizeImageCorrections(refsIterator->second)
+                             : ImageCorrectionSummary();
+    const auto refCount = refsIterator != refsByPath.end() ? refsIterator->second.size() : 0;
+    const auto activeVariants = summary.activeVariants;
+    const auto worstCorrectionState = static_cast<int>(summary.worstState);
     const float origWidth = originalDimensions[filePath].first;
     const float origHeight = originalDimensions[filePath].second;
     const auto estimatedExtraBytes = EstimateCorrectedBytes(origWidth, origHeight, activeVariants);
@@ -1367,7 +1322,7 @@ val PAGXView::getImageMetadata() const {
     entry.set("filePath", filePath);
     entry.set("origWidth", origWidth);
     entry.set("origHeight", origHeight);
-    entry.set("variantCount", static_cast<unsigned>(refs.size()));
+    entry.set("variantCount", static_cast<unsigned>(refCount));
     entry.set("activeVariantCount", static_cast<unsigned>(activeVariants));
     entry.set("estimatedExtraBytes", static_cast<double>(estimatedExtraBytes));
     // Absent / Inactive / Active / Invalid / UnsupportedVersion, taking the worst state of the nodes
@@ -1390,7 +1345,8 @@ bool PAGXView::ApplyCorrectionForPath(const std::string& filePath, const char* s
     return false;
   }
   auto refs = document->getImageNodesByFilePath(filePath);
-  if (refs.empty() || !HasActiveColorCorrection(refs)) {
+  const auto summary = SummarizeImageCorrections(refs);
+  if (refs.empty() || summary.activeVariants == 0) {
     return false;
   }
   // The byte-loading path keeps the source as encoded bytes on the node, so one decode serves every
@@ -1409,7 +1365,7 @@ bool PAGXView::ApplyCorrectionForPath(const std::string& filePath, const char* s
   if (decoded == nullptr) {
     return false;
   }
-  const auto variants = CountActiveColorCorrections(refs);
+  const auto variants = summary.activeVariants;
   const auto incoming = EstimateCorrectedBytes(static_cast<float>(decoded->width()),
                                                static_cast<float>(decoded->height()), variants);
   auto existing = byteCorrections.find(filePath);
@@ -1429,13 +1385,7 @@ bool PAGXView::ApplyCorrectionForPath(const std::string& filePath, const char* s
     }
     return false;
   }
-  InjectSource source = {};
-  // An empty runtime image lets the node fall back to Image::data, so the original bytes are kept
-  // once instead of twice.
-  source.original = nullptr;
-  source.decoded = decoded;
-  auto result = InjectCorrectedImages(refs, source);
-  LogInjectOutcome(stage, filePath, result);
+  auto result = InjectDecodedCorrection(refs, decoded, stage, filePath);
   if (!result.injected) {
     return false;
   }

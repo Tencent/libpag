@@ -17,6 +17,7 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "image-correction/ImageColorCorrectionParser.h"
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -261,32 +262,54 @@ ColorCorrectionState ParseColorCorrection(const Image& image, ColorCorrection* c
   return state;
 }
 
-bool HasActiveColorCorrection(const std::vector<ImageNodeRef>& refs) {
+ImageCorrectionSummary SummarizeImageCorrections(const std::vector<ImageNodeRef>& refs) {
+  ImageCorrectionSummary summary = {};
+  std::unordered_set<std::string> activeKeys = {};
   for (const auto& ref : refs) {
     if (ref.image == nullptr) {
       continue;
     }
     auto correction = ColorCorrection();
-    if (ParseColorCorrection(*ref.image, &correction) == ColorCorrectionState::Active) {
-      return true;
+    const auto state = ParseColorCorrection(*ref.image, &correction);
+    if (static_cast<int>(state) > static_cast<int>(summary.worstState)) {
+      summary.worstState = state;
+    }
+    if (state == ColorCorrectionState::Active) {
+      activeKeys.insert(correction.canonical());
     }
   }
-  return false;
+  summary.activeVariants = activeKeys.size();
+  return summary;
+}
+
+bool HasActiveColorCorrection(const std::vector<ImageNodeRef>& refs) {
+  return SummarizeImageCorrections(refs).activeVariants > 0;
 }
 
 size_t CountActiveColorCorrections(const std::vector<ImageNodeRef>& refs) {
-  std::unordered_set<std::string> keys = {};
-  for (const auto& ref : refs) {
-    if (ref.image == nullptr) {
-      continue;
-    }
-    auto correction = ColorCorrection();
-    if (ParseColorCorrection(*ref.image, &correction) != ColorCorrectionState::Active) {
-      continue;
-    }
-    keys.insert(correction.canonical());
+  return SummarizeImageCorrections(refs).activeVariants;
+}
+
+uint64_t EstimateCorrectedTextureBytes(int width, int height) {
+  if (width <= 0 || height <= 0) {
+    return 0;
   }
-  return keys.size();
+  return static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 4 * 4 / 3;
+}
+
+uint64_t EstimateCorrectedBytes(float width, float height, size_t variants) {
+  // Real exports never come close to this bound. Clamping it keeps the float-to-integer conversions
+  // well defined: a non-finite or absurd attribute value would otherwise trap the wasm trunc
+  // instruction instead of merely producing a wrong estimate.
+  constexpr float MAX_IMAGE_DIMENSION = 65536.0f;
+  if (!std::isfinite(width) || !std::isfinite(height) || width <= 0.0f || height <= 0.0f ||
+      variants == 0) {
+    return 0;
+  }
+  width = std::min(width, MAX_IMAGE_DIMENSION);
+  height = std::min(height, MAX_IMAGE_DIMENSION);
+  return EstimateCorrectedTextureBytes(static_cast<int>(width), static_cast<int>(height)) *
+         static_cast<uint64_t>(variants);
 }
 
 }  // namespace pagx

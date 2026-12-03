@@ -236,6 +236,24 @@ PAGX_TEST(PAGXImageCorrectionTest, ActiveParametersAreCountedAfterDeduplication)
   auto all = doc->getImageNodes();
   EXPECT_TRUE(pagx::HasActiveColorCorrection(all));
   EXPECT_EQ(pagx::CountActiveColorCorrections(all), 2u);
+  const auto summary = pagx::SummarizeImageCorrections(all);
+  EXPECT_EQ(summary.activeVariants, 2u);
+  EXPECT_EQ(summary.worstState, pagx::ColorCorrectionState::Active);
+}
+
+/**
+ * Test case: the shared footprint estimate applies the mipmap multiplier for each active variant
+ * and rejects unusable dimensions without overflowing.
+ */
+PAGX_TEST(PAGXImageCorrectionTest, CorrectedTextureEstimateHandlesInvalidDimensions) {
+  EXPECT_EQ(pagx::EstimateCorrectedTextureBytes(0, 10), 0u);
+  EXPECT_EQ(pagx::EstimateCorrectedTextureBytes(10, -1), 0u);
+  EXPECT_EQ(pagx::EstimateCorrectedBytes(10.0f, 10.0f, 0), 0u);
+  EXPECT_EQ(pagx::EstimateCorrectedBytes(0.0f, 10.0f, 2), 0u);
+
+  const uint64_t oneTexture = static_cast<uint64_t>(10 * 10 * 4 * 4 / 3);
+  EXPECT_EQ(pagx::EstimateCorrectedTextureBytes(10, 10), oneTexture);
+  EXPECT_EQ(pagx::EstimateCorrectedBytes(10.0f, 10.0f, 3), oneTexture * 3);
 }
 
 /**
