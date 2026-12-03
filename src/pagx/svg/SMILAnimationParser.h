@@ -101,6 +101,8 @@ struct ResolvedTiming {
  */
 struct AnimatedNodeInfo {
   Layer* targetLayer = nullptr;
+  // Masks and markers can wrap the original shape layer that owns the paint and geometry.
+  Layer* contentLayer = nullptr;
   std::string targetId = {};
 
   // Filter node targeted by <animate> on fe* primitives inside an SVG <filter>. Populated by

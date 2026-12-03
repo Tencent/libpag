@@ -684,21 +684,34 @@ Cross-axis: Uses explicit `width`/`height` if set; when the parent has `alignmen
 
 Content area is `width × height` minus `padding` on each side.
 
+Layers can independently select the reference insets for drawing and constraint layout:
+
+| Attribute | Default | Meaning |
+|-----------|---------|---------|
+| `contentsPadding` | inherit this Layer's `padding` | Insets used for its vector contents. Explicit `0` lets a background fill the Layer while child Layers use a padded layout. |
+| `referencePadding` | inherit the parent Layer's `padding` | Insets of the parent's bounds used for this Layer's constraints and percentage sizes. Ignored in flex flow. |
+
+Both accept the same one-, two-, or four-value syntax as `padding`. They select a
+reference rectangle, not an additional translation. Measurement includes each
+reference frame's inset once; changing the parent dimensions recomputes percentage
+sizes and far-edge anchors against that frame.
+
 #### Background with Padding
 
-Since `padding` insets the constraint reference frame for all contents, a background Rectangle with `width="100%" height="100%"` inside a padded Layer will only fill the inset area, not the full Layer bounds. When a background needs to fill the entire Layer, use a two-layer structure: the outer Layer holds the background, and the inner layer carries `padding`:
+Set `contentsPadding="0"` to let a background fill the entire Layer independently
+of its padded child layout:
 
 ```xml
-<Layer width="300" height="200">
+<Layer width="300" height="200" layout="horizontal" gap="8"
+       padding="16" contentsPadding="0">
   <Rectangle width="100%" height="100%" roundness="12"/>
   <Fill color="#FFF"/>
-  <Layer width="100%" height="100%" layout="horizontal" gap="8" padding="16">
-    <!-- content here -->
-  </Layer>
+  <!-- child Layers participate directly in the padded layout -->
 </Layer>
 ```
 
-Choose the inner container type based on need: use `Layer` when container layout (`layout`, `gap`, `alignment`, `arrangement`) is required; use `Group` for a lighter-weight container that only needs `padding` to inset VectorElements.
+Use a `Group` with its own padding when vector content inside that same Layer
+needs an inset reference frame and separate painter scope.
 
 For content-measured containers (no explicit `width`/`height`), padding is added to the measured size, so a Group wrapping a 100×50 Rectangle with `padding="20"` measures as 140×90.
 
@@ -1018,6 +1031,7 @@ Layer child elements are automatically categorized into five collections by type
 | `vmContext` | string | "" | ViewModel binding context path for resolving DataBind sources |
 | `import` | string | - | External file path to import (see §7) |
 | `importFormat` | string | - | Force import format (see §7) |
+| `useSVGViewport` | bool | false | Use the Layer's explicit width and height as the viewport of an inline or external SVG (see §7). |
 
 **Layout and constraint attributes**: `width`, `height`, `layout`, `gap`, `padding`, `alignment`, `arrangement`, `flex`, `includeInLayout`, `left`, `right`, `top`, `bottom`, `centerX`, `centerY` — see §4 for definitions, defaults, and usage.
 
@@ -2291,9 +2305,9 @@ Since painters do not clear the geometry list, the same geometry can have multip
 
 ## 7. Import Directives
 
-Import directives embed external content (currently SVG) into a PAGX file. They are **not
-rendered directly** — they must be resolved into native PAGX nodes by `pagx resolve`
-before the file can be rendered or validated.
+Import directives embed external content (currently SVG) into a PAGX file. Layout mounts an
+inline SVG as a read-only sub-document. `pagx resolve` converts inline or external SVG content
+into editable native PAGX nodes.
 
 ### 7.1 Inline SVG
 
@@ -2327,6 +2341,7 @@ attribute can be used to explicitly specify the format.
 |-----------|------|---------|----------|-------------|
 | `import` | string | — | No | Path to an external file, relative to the PAGX file. |
 | `importFormat` | string | — | No | Force input format (e.g., `svg`). When omitted, inferred from the `import` file extension. |
+| `useSVGViewport` | bool | false | No | Use the Layer's explicit width and height as the SVG viewport. Applies to inline and external SVG. |
 
 ```xml
 <Layer id="logoIcon" centerX="0" centerY="0" import="assets/logo.svg"/>
@@ -2343,12 +2358,12 @@ The `pagx resolve` command processes all import directives in a PAGX file:
    content (inline element or external file)
 2. Converts the SVG content into native PAGX nodes (e.g., SVG elements become Rectangle,
    Ellipse, Path, Fill, Stroke, Group nodes)
-3. Replaces the `<svg>` element or removes the `import`/`importFormat` attributes, and
-   inserts the converted nodes as children of the Layer
-4. If the Layer has explicit `width` and `height`, content is uniformly scaled to fit
-   within those dimensions (centered, preserving aspect ratio). If the Layer has no explicit
-   size, sets `width` and `height` from the source dimensions (e.g., SVG `viewBox`
-   or `width`/`height` attributes)
+3. Removes the import directive and its attributes and inserts the converted nodes into the Layer.
+4. If the Layer declares both `width` and `height`, the default behavior scales the SVG
+   uniformly and centers it within those dimensions. With `useSVGViewport="true"`, the same
+   dimensions establish the SVG viewport. A `viewBox` maps into that viewport according to
+   `preserveAspectRatio`. Without a `viewBox`, user units retain their size and percentages
+   use the viewport. When the Layer has no explicit size, the source supplies its dimensions.
 5. Inserts a comment in the Layer's children indicating the original source:
     - Inline SVG: `<!-- Resolved from: inline svg -->`
     - External file: `<!-- Resolved from: assets/logo.svg -->`

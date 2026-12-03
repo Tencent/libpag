@@ -12,6 +12,7 @@
 import {
   unwrap,
   newPage,
+  closePage,
   emulateReducedMotion,
   mapWaitUntil,
   addCookies,
@@ -25,6 +26,8 @@ import {
   type Page,
 } from './browser-engine';
 import { MAX_CAPTURE_HEIGHT_PX } from './common';
+import type { ConversionTask } from './conversion-task';
+import { RESOURCE_POLICY_INIT_SCRIPT } from './resource-policy';
 
 // Default React-CDN apps mount under <div id="root">. If the page has such a
 // root, wait until it has at least one child; otherwise resolve immediately.
@@ -102,21 +105,61 @@ const AUTO_SCROLL_SWEEP_SCRIPT = `(async (cfg) => {
   );
   const viewportH = window.innerHeight || 900;
   const step = Math.max(1, Math.floor(viewportH * cfg.stepFraction));
-  let y = window.scrollY || 0;
-  for (let pass = 0; pass < cfg.maxStepsPerSweep; pass++) {
-    const height = docHeight();
-    y = Math.min(y + step, height);
-    try { window.scrollTo(0, y); } catch (_) { /* ignore */ }
+  let stopped = false;
+  const timer = st(() => { stopped = true; }, cfg.maxDurationMs);
+  try {
+  for (let pass = 0; pass < cfg.maxStepsPerSweep && !stopped; pass++) {
+    window.__pagxScrollImages.refresh();
+    const previous = window.scrollY || 0;
+    const end = Math.max(0, Math.min(docHeight(), cfg.maxHeightPx) - viewportH);
+    try { window.scrollTo(0, Math.min(previous + step, end)); } catch (_) { /* ignore */ }
     // Nudge legacy scroll-listener lazy loaders; IntersectionObserver fires on
     // its own once the element enters view, so this is only a belt-and-braces
     // signal for older libraries.
     try { window.dispatchEvent(new Event('scroll')); } catch (_) { /* ignore */ }
     await sleep(cfg.stepDelayMs);
-    if ((y + viewportH) >= docHeight() - 2) break;
-    if (docHeight() >= cfg.maxHeightPx) break;
+    if (window.scrollY <= previous || window.scrollY + viewportH >= Math.min(docHeight(), cfg.maxHeightPx) - 1) break;
   }
-  return docHeight();
+  return { height: docHeight(), top: window.scrollY, atLimit: window.scrollY + viewportH >= cfg.maxHeightPx - 1 };
+  } finally { (window.__pagxRealClearTimeout || clearTimeout)(timer); }
 })`;
+
+// IntersectionObserver includes clipping by ancestors. A transparent image still
+// qualifies, and a replacement src must acquire its own observation.
+function observeScrollImages() {
+  const states = new WeakMap<HTMLImageElement, { source: string; known: boolean; seen: boolean }>();
+  const source = (img: HTMLImageElement) => [img.currentSrc, img.getAttribute('src'), img.srcset, img.sizes].join('\u0000');
+  const observer = new IntersectionObserver(entries => {
+    for (const entry of entries) {
+      const image = entry.target as HTMLImageElement;
+      const state = states.get(image);
+      if (state && state.source === source(image)) {
+        state.known = true;
+        state.seen ||= entry.isIntersecting;
+      }
+    }
+  });
+  const refresh = () => {
+    for (const image of document.images) {
+      if (image.complete || image.loading !== 'lazy') continue;
+      const version = source(image);
+      if (states.get(image)?.source === version) continue;
+      states.set(image, { source: version, known: false, seen: false });
+      observer.unobserve(image);
+      observer.observe(image);
+    }
+  };
+  (window as any).__pagxScrollImages = {
+    refresh,
+    pending(image: HTMLImageElement) {
+      if (image.complete) return false;
+      const state = states.get(image);
+      return image.loading !== 'lazy' || !state?.known || state.seen;
+    },
+    close() { observer.disconnect(); delete (window as any).__pagxScrollImages; },
+  };
+  refresh();
+}
 
 // Wait (bounded) for any in-flight images to finish decoding so they actually
 // paint, then return to the origin so downstream rect measurement / screenshot
@@ -128,14 +171,15 @@ const AUTO_SCROLL_FINALIZE_SCRIPT = `(async (cfg) => {
   // timer or it would never time out.
   const st = window.__pagxRealSetTimeout || setTimeout;
   const sleep = (ms) => new Promise((r) => st(r, ms));
+  let expired = cfg.imageWaitMs <= 0;
+  const timer = st(() => { expired = true; }, cfg.imageWaitMs);
   try {
-    const imgs = Array.prototype.slice.call(document.images || [])
-      .filter((im) => im && !im.complete);
-    await Promise.race([
-      Promise.all(imgs.map((im) => (im.decode ? im.decode().catch(() => {}) : Promise.resolve()))),
-      sleep(cfg.imageWaitMs),
-    ]);
-  } catch (_) { /* non-fatal */ }
+    while (!expired) {
+      window.__pagxScrollImages.refresh();
+      if (!Array.from(document.images).some(im => window.__pagxScrollImages.pending(im))) break;
+      await sleep(Math.min(50, cfg.imageWaitMs));
+    }
+  } finally { (window.__pagxRealClearTimeout || clearTimeout)(timer); }
   pagxResetRootScroll();
   if (document.body) { void document.body.offsetHeight; }
   // A layout flush can engage scroll anchoring; pin the root once more immediately
@@ -179,6 +223,7 @@ export type PageErrorListener = (err: Error) => void;
 export type ResponseListener = (resp: BrowserResponse) => void | Promise<void>;
 
 export interface OpenAndSettlePageOptions {
+  task?: ConversionTask;
   viewportWidth?: number;
   viewportHeight?: number;
   waitMs?: number;
@@ -189,6 +234,7 @@ export interface OpenAndSettlePageOptions {
   onConsole?: ConsoleListener | null;
   onPageError?: PageErrorListener | null;
   onResponse?: ResponseListener | null;
+  beforeNavigate?: (page: Page) => Promise<void>;
   initScripts?: string[];
   // Prefer the page's static/reduced-motion presentation. Defaults to true:
   // PAGX is a static snapshot, so entrance-animation start states (commonly
@@ -235,11 +281,11 @@ const AUTO_SCROLL_CONFIG = {
 // Node-side `networkidle` wait, repeating until the document stops growing (or
 // a bound trips). Non-fatal: a page that throws mid-scroll (or an engine that
 // rejects the evaluate) falls through to whatever is already rendered.
-async function settleLazyContent(page: Page, engine: EngineName): Promise<void> {
+async function settleLazyContent(page: Page, engine: EngineName, task?: ConversionTask, discoverOnly = false): Promise<void> {
   const cfg = AUTO_SCROLL_CONFIG;
-  const cfgJson = JSON.stringify(cfg);
-  const startedAt = Date.now();
+  const startedAt = performance.now();
   let lastHeight = -1;
+  let lastTop = -1;
   let stable = 0;
   try {
     // Neutralise `html { scroll-behavior: smooth }` for the duration of the
@@ -250,30 +296,41 @@ async function settleLazyContent(page: Page, engine: EngineName): Promise<void> 
     // would leave the page mid-animation away from the origin. Forcing
     // `auto !important` on <html>/<body> makes every scroll here synchronous.
     await page.evaluate(ROOT_SCROLL_RESET_EXPR);
+    await page.evaluate(observeScrollImages);
     for (let round = 0; round < cfg.maxRounds; round++) {
-      if (Date.now() - startedAt >= cfg.maxTotalMs) break;
-      const height: number = await page.evaluate(
-        `${AUTO_SCROLL_SWEEP_SCRIPT}(${cfgJson})`,
+      const localRemaining = cfg.maxTotalMs - (performance.now() - startedAt);
+      if (localRemaining <= 0) break;
+      const maxDurationMs = task?.settleRemaining(localRemaining) ?? localRemaining;
+      if (!maxDurationMs) { task?.markPreparationTimeout('lazy-scroll'); break; }
+      const position = await page.evaluate(
+        `${AUTO_SCROLL_SWEEP_SCRIPT}(${JSON.stringify({ ...cfg, maxDurationMs })})`,
       );
+      if (discoverOnly) break;
       // Let this round's freshly-triggered data/image fetches land before we
       // judge whether the page has stopped growing.
-      await waitForNetworkIdle(page, engine, cfg.networkIdleMs);
-      if (typeof height === 'number' && Math.abs(height - lastHeight) < 4) {
+      if (task) await task.prepare('lazy-network', cfg.networkIdleMs, ms => waitForNetworkIdle(page, engine, ms));
+      else await waitForNetworkIdle(page, engine, cfg.networkIdleMs);
+      if (!position || position.atLimit) break;
+      if (Math.abs(position.height - lastHeight) < 4 && position.top === lastTop) {
         stable += 1;
       } else {
         stable = 0;
-        lastHeight = typeof height === 'number' ? height : lastHeight;
+        lastHeight = position.height;
+        lastTop = position.top;
       }
       if (stable >= cfg.stableRounds) break;
-      if (typeof height === 'number' && height >= cfg.maxHeightPx) break;
     }
-    await page.evaluate(`${AUTO_SCROLL_FINALIZE_SCRIPT}(${cfgJson})`);
+    const imageWaitMs = discoverOnly ? 0 : (task?.settleRemaining(cfg.imageWaitMs) ?? cfg.imageWaitMs);
+    if (!discoverOnly && !imageWaitMs) task?.markPreparationTimeout('lazy-images');
+    await page.evaluate(`${AUTO_SCROLL_FINALIZE_SCRIPT}(${JSON.stringify({ imageWaitMs })})`);
   } catch (_) {
     // Best-effort: still try to return the page to the origin so later framing
     // isn't thrown off by a mid-scroll failure.
     try {
       await page.evaluate(ROOT_SCROLL_RESET_EXPR);
     } catch (_e) { /* ignore */ }
+  } finally {
+    await page.evaluate('window.__pagxScrollImages?.close()').catch(() => {});
   }
 }
 
@@ -306,128 +363,164 @@ export async function openAndSettlePage(
   } = opts || {};
 
   const { engine } = unwrap(browserOrWrapper);
-  const page = await newPage(browserOrWrapper, {
+  const task = opts?.task;
+  task?.checkpoint('prepare');
+  const create = () => newPage(browserOrWrapper, {
     viewport: { width: viewportWidth, height: viewportHeight, deviceScaleFactor: 1 },
   });
-  // Set the media preference before navigation so inline boot scripts and
-  // `@media (prefers-reduced-motion: reduce)` rules see it on first paint.
-  // Presentation/deck pages commonly use this branch to reveal every slide's
-  // content instead of leaving inactive slides at their entrance opacity.
-  await emulateReducedMotion(page, engine, reducedMotion);
-  if (onConsole) page.on('console', onConsole);
-  if (onPageError) page.on('pageerror', onPageError);
-  // Register onResponse before any navigation so the listener captures the
-  // very first request's bytes (favicon, document, …). Used by snapshot.js
-  // to cache image responses for later in-page inlining without paying the
-  // CORS round-trip a second time.
-  if (onResponse) page.on('response', onResponse);
-  // Init scripts must be registered before `page.goto` so the page's own
-  // inline scripts see the helper bundles already on `window`. Each entry
-  // is a self-contained source string (callers prepare it with
-  // `windowAttachScript` from lib/browser-snapshot.ts / lib/icon-font.ts).
-  // Always register the Babel classic-runtime shim first so it is in place
-  // before any caller-supplied init scripts and before the page's own scripts.
-  await addInitScript(page, engine, BABEL_CLASSIC_RUNTIME_SHIM);
-  for (const script of initScripts) {
-    if (script) await addInitScript(page, engine, script);
-  }
-
-  if (headers.length > 0) {
-    const headerMap: Record<string, string> = {};
-    for (const [key, value] of headers) headerMap[key] = value;
-    await page.setExtraHTTPHeaders(headerMap);
-  }
-  if (cookies.length > 0) {
-    // Scope cookies to the navigation target so they travel on the very first
-    // request. Both engines accept `{ name, value, url }` here.
-    const scoped = cookies.map((c) => ({ ...c, url }));
-    await addCookies(page, engine, scoped);
-  }
-
-  // Navigate gating on `load` (document + all subresources fetched), not
-  // `networkidle`. `networkidle` is fragile: it resolves only after the
-  // network stays quiet for ~500ms, which is easily defeated by pages that
-  // keep connections open or stream a long tail of external requests (CDN
-  // keep-alive, Google Fonts, icon webfonts, the Tailwind Play CDN, image
-  // hosts). Worse, when many pages load concurrently the shared CDNs saturate
-  // and even reaching `<body>` can blow past the 30s deadline — a
-  // parser-blocking `<script src="cdn…">` placed after slow stylesheets stalls
-  // the parser, so the timeout fallback would see no body and fail the whole
-  // render. `load` is reliable under that contention and guarantees a body.
+  const owned = task ? await task.own(async () => {
+    const page = await create();
+    return { page, close: page.close.bind(page) };
+  }, resource => closePage(resource.page, resource.close)) : undefined;
+  const page = owned ? owned.value.page : await create();
+  if (owned) page.close = owned.close;
   try {
-    await page.goto(url, { waitUntil: mapWaitUntil(engine, 'load'), timeout: 30000 });
-  } catch (err) {
-    // A navigation *timeout* should still not fail the whole render: the
-    // document is usually parsed and painted well before every last subresource
-    // resolves, so fall back to whatever is rendered as long as a body exists
-    // and let the waitForRoot + waitMs steps below give async apps time to
-    // mount. Anything that is not a timeout (a genuinely broken navigation) is
-    // re-thrown.
-    const msg = err && (err as Error).message ? (err as Error).message : String(err);
-    if (!/timeout/i.test(msg)) throw err;
-    let hasBody = await page.evaluate(() => !!document.body).catch(() => false);
-    if (!hasBody) {
-      // No `<body>` yet usually means a parser-blocking `<script src="cdn…">`
-      // queued behind slow external stylesheets stalled the HTML parser before
-      // it reached `<body>` (common under high concurrency when shared CDNs are
-      // saturated). The document is still live — give the parser a bounded
-      // extra window to finish rather than failing the whole render, then
-      // re-check. Only if the body never materialises is this a genuine dead
-      // navigation worth re-throwing.
-      hasBody = await page
-        .waitForSelector('body', { timeout: 15000 })
-        .then(() => true)
-        .catch(() => false);
-      if (!hasBody) throw err;
+    // Set the media preference before navigation so inline boot scripts and
+    // `@media (prefers-reduced-motion: reduce)` rules see it on first paint.
+    // Presentation/deck pages commonly use this branch to reveal every slide's
+    // content instead of leaving inactive slides at their entrance opacity.
+    await emulateReducedMotion(page, engine, reducedMotion);
+    if (onConsole) page.on('console', onConsole);
+    if (onPageError) page.on('pageerror', onPageError);
+    // Register onResponse before any navigation so the listener captures the
+    // very first request's bytes (favicon, document, …). Used by snapshot.js
+    // to cache image responses for later in-page inlining without paying the
+    // CORS round-trip a second time.
+    if (onResponse) page.on('response', onResponse);
+    if (opts?.beforeNavigate) await opts.beforeNavigate(page);
+    // Init scripts must be registered before `page.goto` so the page's own
+    // inline scripts see the helper bundles already on `window`. Each entry
+    // is a self-contained source string (callers prepare it with
+    // `windowAttachScript` from lib/browser-snapshot.ts / lib/icon-font.ts).
+    // Always register the Babel classic-runtime shim first so it is in place
+    // before any caller-supplied init scripts and before the page's own scripts.
+    await addInitScript(page, engine, RESOURCE_POLICY_INIT_SCRIPT);
+    await addInitScript(page, engine, BABEL_CLASSIC_RUNTIME_SHIM);
+    for (const script of initScripts) {
+      if (script) await addInitScript(page, engine, script);
     }
-  }
 
-  // Best-effort settle: give the network a short, bounded chance to go quiet so
-  // late `@font-face` fetches and SPA XHRs land before we screenshot. This is
-  // non-fatal — `waitForNetworkIdle` resolves either way — so a chatty CDN only
-  // costs the settle budget instead of failing navigation the way a
-  // `networkidle`-gated `goto` would.
-  await waitForNetworkIdle(page, engine, 5000);
+    if (headers.length > 0) {
+      const headerMap: Record<string, string> = {};
+      for (const [key, value] of headers) headerMap[key] = value;
+      await page.setExtraHTTPHeaders(headerMap);
+    }
+    if (cookies.length > 0) {
+      // Scope cookies to the navigation target so they travel on the very first
+      // request. Both engines accept `{ name, value, url }` here.
+      const scoped = cookies.map((c) => ({ ...c, url }));
+      await addCookies(page, engine, scoped);
+    }
 
-  // A quiet network does not guarantee Chromium has re-laid-out text with the
-  // real webfaces yet: when the idle window opens mid-download, every subsequent
-  // rect measurement runs on fallback metrics, whose narrower glyphs shift wrap
-  // points (getflect.app's clamp()-scaled, NBSP-glued hero copy wraps "But
-  // nowhere" onto line 1 under fallback metrics but onto line 2 once the
-  // webfont lands — both fill the same ~708px line, so the divergence is
-  // invisible until the snapshot's own fonts re-typeset the text).
-  // `document.fonts.ready` resolves once all pending font loads finish — or
-  // fail, which settles too — matching what a visitor's browser shows after
-  // first paint. Bounded by a real-clock timeout (the virtual-clock init script
-  // may have frozen the page's own setTimeout) so a stalled font request
-  // degrades to the pre-fix behaviour instead of hanging the snapshot.
-  try {
-    await page.evaluate(
-      `Promise.race([document.fonts.ready, ` +
-        `new Promise((r) => (window.__pagxRealSetTimeout || setTimeout)(r, 10000))])`,
-    );
-  } catch (_) { /* best-effort: proceed with whatever fonts are loaded */ }
-
-  if (selector) {
-    await page.waitForSelector(selector, { timeout: 15000 });
-  } else {
+    // Discover lazy resources while unrelated subresources are still loading.
+    // A scenario owns the scroll position and waits for load before its first action.
+    const waitUntil = mapWaitUntil(engine, autoScroll ? 'domcontentloaded' : 'load');
     try {
-      await page.waitForFunction(ROOT_HAS_CHILDREN_SCRIPT, { timeout: 10000 });
-    } catch (_) { /* not fatal — pages without #root simply skip this wait */ }
-  }
+      if (task) {
+        const ready = await task.prepare('navigation', 30000, async timeout => {
+          await page.goto(url, { waitUntil, timeout });
+          return true;
+        });
+        if (!ready) throw new Error('Navigation timeout');
+      } else await page.goto(url, { waitUntil, timeout: 30000 });
+    } catch (err) {
+      // A navigation *timeout* should still not fail the whole render: the
+      // document is usually parsed and painted well before every last subresource
+      // resolves, so fall back to whatever is rendered as long as a body exists
+      // and let the waitForRoot + waitMs steps below give async apps time to
+      // mount. Anything that is not a timeout (a genuinely broken navigation) is
+      // re-thrown.
+      task?.checkpoint();
+      const msg = err && (err as Error).message ? (err as Error).message : String(err);
+      if (!/timeout/i.test(msg)) throw err;
+      if (task?.settleExpired) task.markPreparationTimeout('navigation');
+      if (typeof page.url === 'function' && /^(about:blank|chrome-error:)/.test(page.url())) throw err;
+      let hasBody = await page.evaluate(() => !!document.body).catch(() => false);
+      if (!hasBody) {
+        // No `<body>` yet usually means a parser-blocking `<script src="cdn…">`
+        // queued behind slow external stylesheets stalled the HTML parser before
+        // it reached `<body>` (common under high concurrency when shared CDNs are
+        // saturated). The document is still live — give the parser a bounded
+        // extra window to finish rather than failing the whole render, then
+        // re-check. Only if the body never materialises is this a genuine dead
+        // navigation worth re-throwing.
+        hasBody = await page
+          .waitForSelector('body', { timeout: task?.remaining(15000) ?? 15000 })
+          .then(() => true)
+          .catch(() => false);
+        if (!hasBody) throw err;
+      }
+    }
 
-  if (waitMs > 0) {
-    await new Promise((r) => setTimeout(r, waitMs));
-  }
+    if (autoScroll && await page.evaluate('document.readyState !== "complete"')) {
+      await settleLazyContent(page, engine, task, true);
+      const load = (timeout: number) => engine === 'playwright'
+        ? page.waitForLoadState('load', { timeout }).then(() => true, () => false)
+        : page.waitForFunction('document.readyState === "complete"', { timeout, polling: 100 }).then(
+          async (handle: any) => { await handle.dispose(); return true; }, () => false);
+      if (task) await task.prepare('document-load', 30000, load);
+      else await load(30000);
+    }
 
-  // Realise lazy-loaded content by walking the viewport top-to-bottom. Done
-  // after the initial settle (app mounted, first paint done) so observers are
-  // registered, and before returning so the caller screenshots/measures the
-  // fully-populated page. Runs for baseline, snapshot, and the flex counter
-  // alike, keeping every measurement on the same page state.
-  if (autoScroll) {
-    await settleLazyContent(page, engine);
-  }
+    // Best-effort settle: give the network a short, bounded chance to go quiet so
+    // late `@font-face` fetches and SPA XHRs land before we screenshot. This is
+    // non-fatal — `waitForNetworkIdle` resolves either way — so a chatty CDN only
+    // costs the settle budget instead of failing navigation the way a
+    // `networkidle`-gated `goto` would.
+    if (task) await task.prepare('network-idle', 5000, ms => waitForNetworkIdle(page, engine, ms));
+    else await waitForNetworkIdle(page, engine, 5000);
 
-  return page;
+    // A quiet network does not guarantee Chromium has re-laid-out text with the
+    // real webfaces yet: when the idle window opens mid-download, every subsequent
+    // rect measurement runs on fallback metrics, whose narrower glyphs shift wrap
+    // points (getflect.app's clamp()-scaled, NBSP-glued hero copy wraps "But
+    // nowhere" onto line 1 under fallback metrics but onto line 2 once the
+    // webfont lands — both fill the same ~708px line, so the divergence is
+    // invisible until the snapshot's own fonts re-typeset the text).
+    // `document.fonts.ready` resolves once all pending font loads finish — or
+    // fail, which settles too — matching what a visitor's browser shows after
+    // first paint. Bounded by a real-clock timeout (the virtual-clock init script
+    // may have frozen the page's own setTimeout) so a stalled font request
+    // degrades to the pre-fix behaviour instead of hanging the snapshot.
+    try {
+      const waitFonts = (ms: number) => page.evaluate(
+        `Promise.race([document.fonts.ready.then(() => true), ` +
+          `new Promise((r) => (window.__pagxRealSetTimeout || setTimeout)(() => r(false), ${ms}))])`,
+      );
+      if (task) await task.prepare('fonts-ready', 10000, waitFonts);
+      else await waitFonts(10000);
+    } catch (_) { /* best-effort: proceed with whatever fonts are loaded */ }
+
+    if (selector) {
+      await page.waitForSelector(selector, { timeout: task?.remaining(15000) ?? 15000 });
+    } else {
+      try {
+        const waitRoot = (timeout: number) => page.waitForFunction(ROOT_HAS_CHILDREN_SCRIPT, { timeout })
+          .then(() => true, () => false);
+        if (task) await task.prepare('app-root', 10000, waitRoot);
+        else await waitRoot(10000);
+      } catch (_) { /* not fatal — pages without #root simply skip this wait */ }
+    }
+
+    if (waitMs > 0) {
+      if (task) await task.wait(waitMs);
+      else await new Promise((r) => setTimeout(r, waitMs));
+    }
+
+    // Realise lazy-loaded content by walking the viewport top-to-bottom. Done
+    // after the initial settle (app mounted, first paint done) so observers are
+    // registered, and before returning so the caller screenshots/measures the
+    // fully-populated page. Runs for baseline, snapshot, and the flex counter
+    // alike, keeping every measurement on the same page state.
+    if (autoScroll) {
+      await settleLazyContent(page, engine, task);
+    }
+
+    task?.checkpoint();
+    return page;
+  } catch (error) {
+    await page.close().catch(() => {});
+    task?.checkpoint();
+    throw error;
+  }
 }

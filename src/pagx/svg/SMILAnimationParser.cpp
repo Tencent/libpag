@@ -1896,8 +1896,8 @@ Element* FindElementOfType(Element* element, NodeType type) {
 }  // namespace
 
 Element* SMILAnimationParser::findContentNode(const AnimatedNodeInfo& nodeInfo, NodeType type) {
-  if (nodeInfo.targetLayer != nullptr) {
-    for (auto* el : nodeInfo.targetLayer->contents) {
+  if (nodeInfo.contentLayer != nullptr) {
+    for (auto* el : nodeInfo.contentLayer->contents) {
       if (auto* found = FindElementOfType(el, type)) {
         return found;
       }

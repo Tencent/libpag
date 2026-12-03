@@ -35,6 +35,8 @@
 #include "pagx/nodes/Stroke.h"
 #include "pagx/nodes/Text.h"
 #include "pagx/nodes/TextBox.h"
+#include "pagx/types/Data.h"
+#include "pagx/utils/FontFileLoader.h"
 #include "pagx/xml/XMLDOM.h"
 
 namespace pagx {
@@ -68,6 +70,24 @@ HTMLTextFragmentBuilder::HTMLTextFragmentBuilder(HTMLDiagnosticSink& sink,
 
 void HTMLTextFragmentBuilder::bindDocument(PAGXDocument* document) {
   _document = document;
+}
+
+// Every face also joins the fallback chain: a family split across several @font-face rules
+// (unicode-range subsets) registers each file under the same (family, style) key, which holds only
+// the last one, and the chain is what keeps the earlier subsets reachable.
+bool HTMLTextFragmentBuilder::registerFontFile(const std::string& family, const std::string& path,
+                                               std::string* internalFamily) {
+  if (RegisterFontFileFaces(&_document->fontConfig(), path, true, family, internalFamily) == 0) {
+    return false;
+  }
+  return true;
+}
+
+bool HTMLTextFragmentBuilder::registerFontData(const std::string& family, const Data& fontData) {
+  if (RegisterFontDataFaces(&_document->fontConfig(), fontData.bytes(), fontData.size(), true,
+                            family) == 0)
+    return false;
+  return true;
 }
 
 Text* HTMLTextFragmentBuilder::buildTextElement(const TextFragment& fragment) {
@@ -174,8 +194,9 @@ Layer* HTMLTextFragmentBuilder::buildPAGXTextHost(const std::shared_ptr<DOMNode>
   // Force the bare <Text>+<Fill> path. The WOFF2 span's `line-height:1` is a visual-layer
   // implementation detail of the glyph positioning; letting it drive needsTextBox would wrap
   // every restored text in a TextBox the original PAGX never had.
-  populateTextHostContents(textHost, fragments, inherited, box,
-                           /*needsTextBox=*/false, /*isVertical=*/false, /*hasNoWrap=*/false);
+  populateTextHostContents(textHost->contents, fragments, inherited, box,
+                           /*needsTextBox=*/false, /*isVertical=*/false, /*hasNoWrap=*/false,
+                           _layerBuilder.paintTargets(wrapper).text);
   _idAllocator.assign(wrapper, element);
   return wrapper;
 }
@@ -466,8 +487,15 @@ Layer* HTMLTextFragmentBuilder::convertTextLeaf(const std::shared_ptr<DOMNode>& 
       _valueParser.resolveLineHeightPx(inherited.lineHeight, inherited.fontSizePx);
   bool hasRealLineHeight =
       (!std::isnan(leafLineHeightPx) && leafLineHeightPx > 0) || fragmentHasExplicitLineHeight;
+  const bool constrainedInlineSize =
+      isVertical ? (!std::isnan(box.heightPx) || !std::isnan(box.heightPct) ||
+                    (!std::isnan(box.topPx) && !std::isnan(box.bottomPx)))
+                 : (!std::isnan(box.widthPx) || !std::isnan(box.widthPct) ||
+                    (!std::isnan(box.leftPx) && !std::isnan(box.rightPx)));
+  const bool needsWrapping =
+      !hasNoWrap && (constrainedInlineSize || (box.flexGrowSet && box.flexGrow > 0));
   bool needsTextBox = hasMultipleFragments || !inherited.textAlign.empty() || box.clipOverflow ||
-                      isVertical || hasRealLineHeight;
+                      isVertical || hasRealLineHeight || needsWrapping;
 
   // CSS shrink-to-fit for inline text. The html-snapshot pipeline bakes the *browser's*
   // measured px width/height onto every text `<span>` (it flattens each run into an
@@ -496,9 +524,42 @@ Layer* HTMLTextFragmentBuilder::convertTextLeaf(const std::shared_ptr<DOMNode>& 
   Layer* textHost = nullptr;
   Layer* wrapper =
       buildTextHostLayers(element, box, hasBgVisuals, shrinkWidth, shrinkHeight, textHost);
-  populateTextHostContents(textHost, fragments, inherited, box, needsTextBox, isVertical,
-                           hasNoWrap);
-  emitTextDecorations(textHost, fragments, inherited);
+  std::vector<Element*> contents;
+  populateTextHostContents(contents, fragments, inherited, box, needsTextBox, isVertical, hasNoWrap,
+                           _layerBuilder.paintTargets(wrapper).text);
+  emitTextDecorations(contents, fragments, inherited);
+  if (hasBgVisuals) {
+    // A TextBox already provides a painter scope. Reuse it instead of nesting a text host;
+    // bare text and decoration runs need one Group to isolate their Fill from the background.
+    Group* scope = contents.size() == 1 && contents.front()->nodeType() == NodeType::TextBox
+                       ? static_cast<Group*>(contents.front())
+                       : nullptr;
+    if (scope == nullptr) {
+      scope = _document->makeNode<Group>();
+      scope->percentWidth = scope->percentHeight = 100;
+      scope->elements = std::move(contents);
+    }
+    scope->padding = box.padding;
+    if (!textHost->children.empty()) {
+      // Tiled backgrounds are child layers. Text must paint above that background stack.
+      auto foreground = [&](auto&& self, const std::vector<Element*>& elements) -> void {
+        for (auto* element : elements) {
+          auto type = element->nodeType();
+          if (type == NodeType::Fill) {
+            static_cast<Fill*>(element)->placement = LayerPlacement::Foreground;
+          } else if (type == NodeType::Stroke) {
+            static_cast<Stroke*>(element)->placement = LayerPlacement::Foreground;
+          } else if (type == NodeType::Group || type == NodeType::TextBox) {
+            self(self, static_cast<Group*>(element)->elements);
+          }
+        }
+      };
+      foreground(foreground, scope->elements);
+    }
+    textHost->contents.push_back(scope);
+  } else {
+    textHost->contents = std::move(contents);
+  }
 
   _idAllocator.assign(wrapper, element);
   return wrapper;
@@ -574,12 +635,6 @@ Layer* HTMLTextFragmentBuilder::buildTextHostLayers(const std::shared_ptr<DOMNod
   Layer* textHost = outer;
   if (hasBgVisuals) {
     _layerBuilder.applyBackgroundVisuals(outer, box);
-    auto inner = _document->makeNode<Layer>();
-    inner->percentWidth = 100.0f;
-    inner->percentHeight = 100.0f;
-    if (box.paddingSet) inner->padding = box.padding;
-    outer->children.push_back(inner);
-    textHost = inner;
   } else if (box.paddingSet) {
     outer->padding = box.padding;
   }
@@ -592,18 +647,25 @@ Layer* HTMLTextFragmentBuilder::buildTextHostLayers(const std::shared_ptr<DOMNod
   return wrapper;
 }
 
-void HTMLTextFragmentBuilder::populateTextHostContents(Layer* textHost,
+void HTMLTextFragmentBuilder::populateTextHostContents(std::vector<Element*>& contents,
                                                        const std::vector<TextFragment>& fragments,
                                                        const HTMLInheritedStyle& inherited,
                                                        const HTMLBoxAttributes& box,
                                                        bool needsTextBox, bool isVertical,
-                                                       bool hasNoWrap) {
+                                                       bool hasNoWrap, SolidColor*& textTarget) {
+  auto primaryFill = [&](const TextFragment& fragment) {
+    auto* fill = buildTextFill(fragment);
+    if (fill->color && fill->color->nodeType() == NodeType::SolidColor) {
+      textTarget = static_cast<SolidColor*>(fill->color);
+    }
+    return fill;
+  };
   if (!needsTextBox) {
     const auto& f = fragments.front();
-    textHost->contents.push_back(buildTextElement(f));
-    textHost->contents.push_back(buildTextFill(f));
+    contents.push_back(buildTextElement(f));
+    contents.push_back(primaryFill(f));
     if (auto* stroke = buildTextStroke(f)) {
-      textHost->contents.push_back(stroke);
+      contents.push_back(stroke);
     }
     return;
   }
@@ -673,7 +735,7 @@ void HTMLTextFragmentBuilder::populateTextHostContents(Layer* textHost,
     const auto& f = fragments[i];
     if (i == 0) {
       textBox->elements.push_back(buildTextElement(f));
-      textBox->elements.push_back(buildTextFill(f));
+      textBox->elements.push_back(primaryFill(f));
       if (auto* stroke = buildTextStroke(f)) {
         textBox->elements.push_back(stroke);
       }
@@ -687,10 +749,10 @@ void HTMLTextFragmentBuilder::populateTextHostContents(Layer* textHost,
       textBox->elements.push_back(group);
     }
   }
-  textHost->contents.push_back(textBox);
+  contents.push_back(textBox);
 }
 
-void HTMLTextFragmentBuilder::emitTextDecorations(Layer* textHost,
+void HTMLTextFragmentBuilder::emitTextDecorations(std::vector<Element*>& contents,
                                                   const std::vector<TextFragment>& fragments,
                                                   const HTMLInheritedStyle& inherited) {
   std::string deco = ToLower(Trim(inherited.textDecoration));
@@ -706,12 +768,12 @@ void HTMLTextFragmentBuilder::emitTextDecorations(Layer* textHost,
     }
   }
   if (deco.find("underline") != std::string::npos) {
-    _layerBuilder.emitTextDecorationLine(textHost, textColor, decorationColor,
+    _layerBuilder.emitTextDecorationLine(contents, textColor, decorationColor,
                                          decorationColorDiffers,
                                          /*bottom=*/0.0f, /*centerY=*/NAN);
   }
   if (deco.find("line-through") != std::string::npos) {
-    _layerBuilder.emitTextDecorationLine(textHost, textColor, decorationColor,
+    _layerBuilder.emitTextDecorationLine(contents, textColor, decorationColor,
                                          decorationColorDiffers,
                                          /*bottom=*/NAN, /*centerY=*/0.0f);
   }

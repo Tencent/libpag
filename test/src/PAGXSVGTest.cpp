@@ -746,6 +746,33 @@ static void CollectElementsByType(pagx::Layer* layer, pagx::NodeType type,
   }
 }
 
+PAGX_TEST(PAGXSVGTest, SVGImport_CSSFontWidthAndWeight) {
+#ifdef __APPLE__
+  auto doc = pagx::SVGImporter::ParseString(R"SVG(
+    <svg width="600" height="100"><g font-family="Helvetica Neue" font-weight="800"
+      font-stretch="75%"><text y="50">Narrow</text>
+      <text y="50" font-stretch="normal">Wide</text>
+      <text y="50">Again</text></g></svg>)SVG");
+  ASSERT_NE(doc, nullptr);
+  std::vector<pagx::Element*> texts;
+  for (auto layer : doc->layers) CollectElementsByType(layer, pagx::NodeType::Text, texts);
+  ASSERT_EQ(texts.size(), 3u);
+  EXPECT_EQ(static_cast<pagx::Text*>(texts[0])->fontStyle, "Condensed Black");
+  EXPECT_EQ(static_cast<pagx::Text*>(texts[1])->fontStyle, "Bold");
+  EXPECT_EQ(static_cast<pagx::Text*>(texts[2])->fontStyle, "Condensed Black");
+#endif
+  auto missing = pagx::SVGImporter::ParseString(R"SVG(
+    <svg width="300" height="100"><g font-family="Missing CSS Fixture" font-stretch="87.5%">
+      <text y="50" font-weight="550.5" font-style="oblique">Unrounded</text></g></svg>)SVG");
+  ASSERT_NE(missing, nullptr);
+  std::vector<pagx::Element*> unresolved;
+  for (auto layer : missing->layers) CollectElementsByType(layer, pagx::NodeType::Text, unresolved);
+  ASSERT_EQ(unresolved.size(), 1u);
+  auto text = static_cast<pagx::Text*>(unresolved[0]);
+  EXPECT_EQ(text->fontStyle, "87.5% 550.5 Oblique");
+  EXPECT_TRUE(text->fauxItalic);
+}
+
 static pagx::Layer* FindFirstMaskedLayer(pagx::Layer* layer) {
   if (layer == nullptr) {
     return nullptr;
@@ -1060,6 +1087,60 @@ PAGX_TEST(PAGXSVGTest, SVGImport_MarkerCubicEndUserSpaceUnits) {
   ASSERT_FALSE(doc->layers.empty());
 }
 
+PAGX_TEST(PAGXSVGTest, SVGImport_ArcMarkerUsesAuthoredVertices) {
+  auto doc = pagx::SVGImporter::ParseString(R"SVG(
+    <svg width="200" height="100"><defs>
+      <marker id="m" markerWidth="4" markerHeight="4"><path d="M0 0H4V4H0Z"/></marker>
+    </defs><g marker-mid="url(#m)">
+      <path d="M10 50A40 40 0 1 1 90 50L150 50" fill="none" stroke="black"/>
+    </g></svg>)SVG");
+  std::vector<pagx::Element*> paths;
+  for (auto layer : doc->layers) CollectElementsByType(layer, pagx::NodeType::Path, paths);
+  // One source path and one marker at the arc-to-line join, regardless of arc subdivision.
+  EXPECT_EQ(paths.size(), 2u);
+  std::vector<size_t> commands;
+  auto path = pagx::PathDataFromSVGString("M10 50A40 40 0 1 1 90 50L150 50", &commands);
+  ASSERT_EQ(commands.size(), 3u);
+  EXPECT_GT(commands[1], 2u);
+  EXPECT_EQ(commands.back(), path.verbs().size());
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_VectorPatternSharesOnlyImmutableGeometry) {
+  auto doc = pagx::SVGImporter::ParseString(R"SVG(
+    <svg width="200" height="100"><defs>
+      <pattern id="p" width="20" height="20" patternUnits="userSpaceOnUse">
+        <path id="tile" d="M2 2H12V12H2Z" fill="red"/>
+      </pattern>
+    </defs><rect width="200" height="100" fill="url(#p)"/></svg>)SVG");
+  ASSERT_NE(doc, nullptr);
+  EXPECT_TRUE(doc->errors.empty());
+  std::vector<pagx::Element*> paths;
+  for (auto layer : doc->layers) CollectElementsByType(layer, pagx::NodeType::Path, paths);
+  ASSERT_EQ(paths.size(), 50u);
+  auto data = static_cast<pagx::Path*>(paths.front())->data;
+  std::set<std::string> ids;
+  for (auto& node : doc->nodes) {
+    if (!node->id.empty()) EXPECT_TRUE(ids.insert(node->id).second) << node->id;
+    EXPECT_NE(node->nodeType(), pagx::NodeType::ImagePattern);
+  }
+  for (auto path : paths) EXPECT_EQ(static_cast<pagx::Path*>(path)->data, data);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_PatternCyclesAndExpansionAreBounded) {
+  for (const auto& definition : {"<pattern id=\"p\" href=\"#q\"/><pattern id=\"q\" href=\"#p\"/>",
+                                 "<pattern id=\"p\" width=\".00001\" height=\".00001\"><rect "
+                                 "width=\"1\" height=\"1\"/></pattern>",
+                                 "<pattern id=\"p\" width=\"1\" height=\"1\"><rect width=\"100\" "
+                                 "height=\"100\" fill=\"url(#p)\"/></pattern>"}) {
+    auto doc = pagx::SVGImporter::ParseString(
+        std::string("<svg width=\"100\" height=\"100\"><defs>") + definition +
+        "</defs><rect width=\"100\" height=\"100\" fill=\"url(#p)\"/></svg>");
+    ASSERT_NE(doc, nullptr);
+    EXPECT_FALSE(doc->errors.empty());
+    EXPECT_LT(doc->nodes.size(), 100u);
+  }
+}
+
 /**
  * Test SVG import: `stroke-dasharray` combined with `pathLength` normalises the dash values back
  * into user units using the real measured length. Exercising it across a polyline, line, circle,
@@ -1111,6 +1192,120 @@ PAGX_TEST(PAGXSVGTest, SVGImport_ViewBoxScaleFoldsIntoLayerMatrix) {
   auto* layer = doc->layers[0];
   EXPECT_FLOAT_EQ(layer->matrix.a, 2.0f);
   EXPECT_FLOAT_EQ(layer->matrix.d, 2.0f);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_RootViewportAspectRatioAndZeroSize) {
+  auto doc = pagx::SVGImporter::ParseString(
+      R"(<svg width="200" height="100" viewBox="10 20 100 100" preserveAspectRatio="none">
+           <rect width="100" height="100"/></svg>)");
+  ASSERT_NE(doc, nullptr);
+  ASSERT_EQ(doc->layers.size(), 1u);
+  EXPECT_FLOAT_EQ(doc->layers[0]->matrix.a, 2);
+  EXPECT_FLOAT_EQ(doc->layers[0]->matrix.d, 1);
+  EXPECT_FLOAT_EQ(doc->layers[0]->matrix.tx, -20);
+  EXPECT_FLOAT_EQ(doc->layers[0]->matrix.ty, -20);
+  doc = pagx::SVGImporter::ParseString(
+      R"(<svg width="200" height="100" viewBox="0 0 100 100" preserveAspectRatio="xMaxYMax slice">
+           <rect width="100" height="100"/></svg>)");
+  ASSERT_EQ(doc->layers.size(), 1u);
+  EXPECT_FLOAT_EQ(doc->layers[0]->matrix.d, 2);
+  EXPECT_FLOAT_EQ(doc->layers[0]->matrix.ty, -100);
+  doc = pagx::SVGImporter::ParseString(
+      R"(<svg width="0" viewBox="0 0 100 100"><rect width="100" height="100"/></svg>)");
+  ASSERT_NE(doc, nullptr);
+  EXPECT_TRUE(doc->layers.empty());
+  doc = pagx::SVGImporter::ParseString(
+      R"(<svg width="200" viewBox="0 0 100 50"><rect width="100" height="50"/></svg>)");
+  EXPECT_FLOAT_EQ(doc->width, 200);
+  EXPECT_FLOAT_EQ(doc->height, 100);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_TargetFitsAuthoredViewportAfterViewBoxMapping) {
+  const std::string svg =
+      R"(<svg width="80" height="40" viewBox="10 20 20 20" preserveAspectRatio="none">
+           <rect width="20" height="20"/></svg>)";
+  pagx::SVGImporter::Options options;
+  options.targetWidth = 200;
+  options.targetHeight = 200;
+  auto doc = pagx::SVGImporter::ParseString(svg, options);
+  ASSERT_NE(doc, nullptr);
+  ASSERT_EQ(doc->layers.size(), 1u);
+  // The viewBox fills 80 x 40, then the outer fit scales it to 200 x 100 at y = 50.
+  const pagx::Matrix fit = {10, 0, 0, 5, -100, -50};
+  EXPECT_EQ(doc->layers[0]->matrix, fit);
+
+  options.useTargetAsViewport = true;
+  doc = pagx::SVGImporter::ParseString(svg, options);
+  ASSERT_NE(doc, nullptr);
+  ASSERT_EQ(doc->layers.size(), 1u);
+  const pagx::Matrix viewport = {10, 0, 0, 10, -100, -200};
+  EXPECT_EQ(doc->layers[0]->matrix, viewport);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_IgnoresSingleTargetDimension) {
+  for (bool useViewport : {false, true}) {
+    for (pagx::Size target : {pagx::Size{200, NAN}, pagx::Size{NAN, 200}}) {
+      pagx::SVGImporter::Options options;
+      options.useTargetAsViewport = useViewport;
+      options.targetWidth = target.width;
+      options.targetHeight = target.height;
+      auto doc = pagx::SVGImporter::ParseString(
+          R"(<svg width="80" height="40"><rect width="10" height="10"/></svg>)", options);
+      ASSERT_NE(doc, nullptr);
+      EXPECT_FLOAT_EQ(doc->width, 80);
+      EXPECT_FLOAT_EQ(doc->height, 40);
+      ASSERT_EQ(doc->layers.size(), 1u);
+      EXPECT_TRUE(doc->layers[0]->matrix.isIdentity());
+    }
+  }
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_TargetWithoutViewBoxResolvesPercentagesAndZeroSize) {
+  pagx::SVGImporter::Options options;
+  options.targetWidth = 200;
+  options.targetHeight = 80;
+  for (bool useViewport : {false, true}) {
+    options.useTargetAsViewport = useViewport;
+    auto doc = pagx::SVGImporter::ParseString(
+        R"(<svg width="50%" height="50%"><rect width="50%" height="25%"/></svg>)", options);
+    ASSERT_NE(doc, nullptr);
+    ASSERT_EQ(doc->layers.size(), 1u);
+    std::vector<pagx::Element*> rectangles;
+    CollectElementsByType(doc->layers[0], pagx::NodeType::Rectangle, rectangles);
+    ASSERT_EQ(rectangles.size(), 1u);
+    auto* rect = static_cast<pagx::Rectangle*>(rectangles[0]);
+    EXPECT_FLOAT_EQ(rect->size.width, useViewport ? 100 : 50);
+    EXPECT_FLOAT_EQ(rect->size.height, useViewport ? 20 : 10);
+    doc = pagx::SVGImporter::ParseString(
+        R"(<svg width="0" height="40"><rect width="10" height="10"/></svg>)", options);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_TRUE(doc->layers.empty());
+  }
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_NestedViewportResolvesPercentagesLocally) {
+  auto doc = pagx::SVGImporter::ParseString(
+      R"(<svg width="300" height="200">
+           <svg x="30" y="20" width="120" height="60" viewBox="0 0 40 40"
+                preserveAspectRatio="none"><rect width="50%" height="100%"/></svg>
+         </svg>)");
+  ASSERT_NE(doc, nullptr);
+  ASSERT_EQ(doc->layers.size(), 1u);
+  auto* viewport = doc->layers.front()->children.front();
+  EXPECT_TRUE(viewport->clipToBounds);
+  EXPECT_FLOAT_EQ(viewport->width, 120);
+  EXPECT_FLOAT_EQ(viewport->height, 60);
+  EXPECT_FLOAT_EQ(viewport->matrix.tx, 30);
+  EXPECT_FLOAT_EQ(viewport->matrix.ty, 20);
+  auto* content = viewport->children.front();
+  EXPECT_FLOAT_EQ(content->matrix.a, 3);
+  EXPECT_FLOAT_EQ(content->matrix.d, 1.5);
+  std::vector<pagx::Element*> rectangles;
+  CollectElementsByType(content, pagx::NodeType::Rectangle, rectangles);
+  ASSERT_EQ(rectangles.size(), 1u);
+  auto* rectangle = static_cast<pagx::Rectangle*>(rectangles.front());
+  EXPECT_FLOAT_EQ(rectangle->size.width, 20);
+  EXPECT_FLOAT_EQ(rectangle->size.height, 40);
 }
 
 /**
@@ -1170,6 +1365,34 @@ PAGX_TEST(PAGXSVGTest, SVGImport_ClipPathUseResolvesNestedDefinition) {
   auto* path = static_cast<pagx::Path*>(paths.front());
   ASSERT_NE(path->data, nullptr);
   EXPECT_FALSE(path->data->isEmpty());
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_MasksAreLocalIndependentInstances) {
+  auto doc = pagx::SVGImporter::ParseString(R"SVG(
+    <svg width="200" height="200"><defs>
+      <mask id="m" maskContentUnits="objectBoundingBox"><rect width=".5" height="1" fill="white"/></mask>
+    </defs>
+    <rect width="80" height="40" transform="translate(10 20)" mask="url(#m)"/>
+    <rect width="40" height="80" transform="translate(150 160) scale(-1)" mask="url(#m)"/>
+    </svg>)SVG");
+  ASSERT_NE(doc, nullptr);
+  ASSERT_EQ(doc->layers.size(), 2u);
+  auto* first = FindFirstMaskedLayer(doc->layers[0]);
+  auto* second = FindFirstMaskedLayer(doc->layers[1]);
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(second, nullptr);
+  EXPECT_NE(first->mask, second->mask);
+  EXPECT_NE(first->mask->id, second->mask->id);
+  EXPECT_FALSE(first->mask->includeInLayout);
+  EXPECT_TRUE(first->matrix.isIdentity());
+  EXPECT_TRUE(second->matrix.isIdentity());
+  EXPECT_FLOAT_EQ(doc->layers[0]->matrix.tx, 10);
+  EXPECT_FLOAT_EQ(doc->layers[1]->matrix.d, -1);
+  auto* region = first->mask->children.front();
+  EXPECT_FLOAT_EQ(region->width, 96);
+  EXPECT_FLOAT_EQ(region->height, 48);
+  EXPECT_FLOAT_EQ(region->children.front()->matrix.a, 80);
+  EXPECT_FLOAT_EQ(second->mask->children.front()->children.front()->matrix.a, 40);
 }
 
 /**
@@ -5915,15 +6138,12 @@ PAGX_TEST(PAGXSVGTest, SVGImport_RectMaskIsNotFoldedIntoScrollRect) {
   ASSERT_NE(doc, nullptr);
 
   pagx::Layer* masked = nullptr;
-  pagx::Layer* maskLayer = nullptr;
   for (auto* layer : doc->layers) {
-    if (layer->mask != nullptr) {
-      masked = layer;
-      maskLayer = layer->mask;
-      break;
-    }
+    masked = FindFirstMaskedLayer(layer);
+    if (masked) break;
   }
   ASSERT_NE(masked, nullptr);
+  auto* maskLayer = masked->mask;
   ASSERT_NE(maskLayer, nullptr);
   EXPECT_TRUE(maskLayer->visible);
 
@@ -5932,6 +6152,37 @@ PAGX_TEST(PAGXSVGTest, SVGImport_RectMaskIsNotFoldedIntoScrollRect) {
   ASSERT_NE(masked->mask, nullptr);
   EXPECT_EQ(masked->mask, maskLayer);
   EXPECT_FALSE(masked->hasScrollRect);
+}
+
+PAGX_TEST(PAGXSVGTest, MaskedShapeAnimatesWrapperAndGeometry) {
+  auto doc = pagx::SVGImporter::ParseString(R"SVG(
+    <svg width="100" height="100"><defs>
+      <mask id="m"><circle cx="25" cy="25" r="20" fill="white"/></mask>
+    </defs><rect id="box" width="40" height="40" mask="url(#m)">
+      <animate attributeName="width" from="40" to="60" dur="1s"/>
+      <animateTransform attributeName="transform" type="translate" from="0 0" to="10 0" dur="1s"/>
+    </rect></svg>)SVG");
+  ASSERT_NE(doc, nullptr);
+  ASSERT_EQ(doc->layers.size(), 1u);
+  ASSERT_EQ(doc->findNode("box"), doc->layers.front());
+  auto* shape = FindFirstMaskedLayer(doc->layers.front());
+  ASSERT_NE(shape, nullptr);
+  ASSERT_FALSE(shape->contents.empty());
+  ASSERT_EQ(shape->contents.front()->nodeType(), pagx::NodeType::Rectangle);
+  ASSERT_EQ(doc->animations.size(), 1u);
+  auto* animation = static_cast<pagx::Animation*>(doc->animations.front());
+  bool foundTransform = false;
+  bool foundWidth = false;
+  for (auto* object : animation->objects) {
+    for (auto* channel : object->channels) {
+      if (channel->name == "matrix")
+        foundTransform = doc->findNode(object->target) == doc->layers.front();
+      if (channel->name == "size.width")
+        foundWidth = doc->findNode(object->target) == shape->contents.front();
+    }
+  }
+  EXPECT_TRUE(foundTransform);
+  EXPECT_TRUE(foundWidth);
 }
 
 /**
@@ -6990,14 +7241,9 @@ PAGX_TEST(PAGXSVGTest, SVGImport_MaskReferenceLayerVisibleRestored) {
   ASSERT_NE(doc, nullptr);
   ASSERT_FALSE(doc->layers.empty());
   // The masked content layer's mask reference must report visible=true.
-  bool foundMasked = false;
-  for (auto* layer : doc->layers) {
-    if (layer->mask != nullptr) {
-      foundMasked = true;
-      EXPECT_TRUE(layer->mask->visible) << "mask reference layer must be visible in output";
-    }
-  }
-  EXPECT_TRUE(foundMasked);
+  auto* masked = FindFirstMaskedLayer(doc->layers.front());
+  ASSERT_NE(masked, nullptr);
+  EXPECT_TRUE(masked->mask->visible) << "mask reference layer must be visible in output";
 }
 
 /**
@@ -7244,10 +7490,10 @@ PAGX_TEST(PAGXSVGTest, SVGImport_TspanOnlyGradientKeepsReference) {
   ASSERT_NE(gradient, nullptr) << "tspan-only gradient must survive as a LinearGradient fill";
   // The gradient resolves against the <text> box estimate; a zero-size box would put both points on
   // top of each other and render as a single colour.
-  const float span = std::abs(gradient->endPoint.x - gradient->startPoint.x) +
-                     std::abs(gradient->endPoint.y - gradient->startPoint.y);
-  EXPECT_GT(span, 1.0f);
-  EXPECT_NEAR(gradient->startPoint.x, 10.0f, 1.0f);
+  const auto start = gradient->matrix.mapPoint(gradient->startPoint);
+  const auto end = gradient->matrix.mapPoint(gradient->endPoint);
+  EXPECT_GT(std::abs(end.x - start.x) + std::abs(end.y - start.y), 1.0f);
+  EXPECT_NEAR(start.x, 10.0f, 1.0f);
 }
 
 /**
@@ -7555,8 +7801,10 @@ PAGX_TEST(PAGXSVGTest, SVGImport_TextBoundsCountsCodePointsAndAnchor) {
   }
   ASSERT_NE(gradient, nullptr);
   // Four full-width glyphs at 20px = 80 wide, centred on x=100 → the box starts at 60.
-  EXPECT_NEAR(gradient->startPoint.x, 60.0f, 2.0f);
-  EXPECT_NEAR(gradient->endPoint.x - gradient->startPoint.x, 80.0f, 3.0f);
+  const auto start = gradient->matrix.mapPoint(gradient->startPoint);
+  const auto end = gradient->matrix.mapPoint(gradient->endPoint);
+  EXPECT_NEAR(start.x, 60.0f, 2.0f);
+  EXPECT_NEAR(end.x - start.x, 80.0f, 3.0f);
 }
 
 /**

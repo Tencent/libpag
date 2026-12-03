@@ -1015,6 +1015,7 @@ Layer 的子元素按类型自动归类为五个集合：
 | `vmContext` | string | "" | ViewModel 绑定上下文路径，用于解析 DataBind 源路径 |
 | `import` | string | - | 待导入的外部文件路径（见 §7） |
 | `importFormat` | string | - | 强制指定导入格式（见 §7） |
+| `useSVGViewport` | bool | false | 将 Layer 显式指定的宽高用作内联或外部 SVG 的视口（见 §7） |
 
 **布局和约束属性**：`width`、`height`、`layout`、`gap`、`padding`、`alignment`、`arrangement`、`flex`、`includeInLayout`、`left`、`right`、`top`、`bottom`、`centerX`、`centerY` —— 定义、默认值和用法见 §4。
 
@@ -2283,8 +2284,8 @@ Group 创建独立的作用域，用于隔离几何累积和渲染：
 
 ## 7. 导入指令（Import Directives）
 
-导入指令用于将外部内容（目前支持 SVG）嵌入到 PAGX 文件中。它们**不会被直接渲染** —— 必须通过
-`pagx resolve` 解析为原生 PAGX 节点后，文件才能被渲染或验证。
+导入指令用于将外部内容（目前支持 SVG）嵌入到 PAGX 文件中。布局时，内联 SVG 会挂载为只读子文档。
+`pagx resolve` 可将内联或外部 SVG 转换为可编辑的原生 PAGX 节点。
 
 ### 7.1 内联 SVG（Inline SVG）
 
@@ -2316,6 +2317,7 @@ Layer 的 `import` 属性引用要导入的外部文件。格式从文件扩展�
 |------|------|--------|------|------|
 | `import` | string | — | 否 | 外部文件路径，相对于 PAGX 文件所在位置。 |
 | `importFormat` | string | — | 否 | 强制指定输入格式（如 `svg`）。省略时从 `import` 文件扩展名推断。 |
+| `useSVGViewport` | bool | false | 否 | 将 Layer 显式指定的宽高用作 SVG 视口，适用于内联或外部 SVG。 |
 
 ```xml
 <Layer id="logoIcon" centerX="0" centerY="0" import="assets/logo.svg"/>
@@ -2331,10 +2333,11 @@ Layer 的 `import` 属性引用要导入的外部文件。格式从文件扩展�
 1. 对于每个包含内联 `<svg>` 子节点或 `import` 属性的 Layer，读取内容（内联元素或外部文件）
 2. 将 SVG 内容转换为原生 PAGX 节点（如 SVG 元素转为 Rectangle、Ellipse、Path、Fill、Stroke、
    Group 节点）
-3. 替换 `<svg>` 元素或移除 `import`/`importFormat` 属性，并将转换后的节点插入 Layer 的子节点
-4. 如果 Layer 已显式设置了 `width` 和 `height`，内容将等比缩放以适应这些尺寸（居中，保持宽高比）。
-   如果 Layer 未设置显式尺寸，则从源文件尺寸设置 `width` 和 `height`（如 SVG 的 `viewBox` 或
-   `width`/`height` 属性）
+3. 移除导入指令及其属性，将转换后的节点插入 Layer。
+4. 当 Layer 同时显式指定 `width` 和 `height` 时，默认将 SVG 等比缩放并居中放入该区域。
+   设置 `useSVGViewport="true"` 后，Layer 的宽高决定 SVG 视口。有 `viewBox` 时按
+   `preserveAspectRatio` 将其映射到视口；无 `viewBox` 时，用户单位保持原大小，百分比相对于视口计算。
+   如果 Layer 未指定尺寸，则使用源文件的尺寸。
 5. 在 Layer 的子节点中插入注释以标注原始来源：
     - 内联 SVG：`<!-- Resolved from: inline svg -->`
     - 外部文件：`<!-- Resolved from: assets/logo.svg -->`

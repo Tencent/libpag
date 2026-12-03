@@ -25,6 +25,7 @@
 #include <sstream>
 #include "pagx/DocumentAccess.h"
 #include "pagx/PAGXDocument.h"
+#include "pagx/SystemFonts.h"
 #include "pagx/nodes/AnimationObject.h"
 #include "pagx/nodes/Channel.h"
 #include "pagx/nodes/Image.h"
@@ -37,15 +38,35 @@
 #include "pagx/svg/SVGTransformParser.h"
 #include "pagx/types/TextBaseline.h"
 #include "pagx/utils/CSSFontStyle.h"
+#include "pagx/utils/ImageFormatUtils.h"
 #include "pagx/utils/ResourcePath.h"
 #include "pagx/utils/StringParser.h"
 #include "pagx/xml/XMLDOM.h"
 #include "renderer/ToTGFX.h"
 #include "tgfx/core/PathMeasure.h"
+#include "tgfx/core/Stroke.h"
+#include "tgfx/core/Typeface.h"
 
 namespace pagx {
 
 static constexpr float DEFAULT_FONT_SIZE = 16.0f;
+
+template <typename T>
+class SVGValueScope {
+ public:
+  explicit SVGValueScope(T& value) : value(value), saved(value) {
+  }
+  ~SVGValueScope() {
+    value = saved;
+  }
+
+ private:
+  T& value;
+  T saved;
+};
+
+static Matrix ComputeViewBoxMatrix(const std::vector<float>& viewBox, float vpW, float vpH,
+                                   const std::string& preserveAspectRatio);
 
 static bool ParseInternalFloat(const std::string& value, float* result) {
   if (value.empty() || result == nullptr) return false;
@@ -118,69 +139,55 @@ std::shared_ptr<PAGXDocument> SVGParserContext::parseFile(const std::string& fil
   return parseDOM(dom);
 }
 
-// Mask/clip reference layers are converted with visible=false so mergeAdjacentLayers keeps them
-// separate. Restore visible afterwards: consumers that read the mask node's visible flag (e.g.
-// CoCraft) need true to enable masking; the mask reference itself is what keeps the layer from
-// being rendered as regular content (the renderer sets tgfx maskOwner via setMask, mirroring
-// LayerBuilder::resolvePendingMasks' own setVisible(true)).
-static void RestoreMaskLayerVisibility(Layer* layer);
-
 std::shared_ptr<PAGXDocument> SVGParserContext::parseDOM(const std::shared_ptr<XMLDOM>& dom) {
   auto root = dom->getRootNode();
   if (!root || root->name != "svg") {
     return nullptr;
   }
 
-  // Parse viewBox and dimensions.
-  // viewBox defines the content coordinate space (sourceW × sourceH). The final document
-  // size (targetW × targetH) is determined by: external target > SVG width/height > viewBox.
-  // When targetW × targetH differs from sourceW × sourceH, a uniform scale + center offset
-  // matrix is applied to map content into the target area.
+  // Resolve the SVG viewport before fitting the resulting image into a PAGX target.
+  // HTML supplies its CSS concrete object size as the viewport itself.
   auto viewBox = parseViewBox(getAttribute(root, "viewBox"));
-  float sourceW = 0;
-  float sourceH = 0;
-
-  if (viewBox.size() >= 4) {
-    _viewBoxWidth = viewBox[2];
-    _viewBoxHeight = viewBox[3];
-    sourceW = _viewBoxWidth;
-    sourceH = _viewBoxHeight;
-  } else {
-    sourceW = parseLength(getAttribute(root, "width"), 0);
-    sourceH = parseLength(getAttribute(root, "height"), 0);
-    _viewBoxWidth = sourceW;
-    _viewBoxHeight = sourceH;
-  }
-
-  // A zero-size SVG (e.g. a hidden `<svg width="0" height="0">` that only hosts
-  // <defs>, a common pattern in snapshotted HTML) is legal but paints nothing.
-  // Return an empty document rather than failing the whole import: the caller
-  // gets a valid result with no layers, and any visible siblings still resolve.
-  if (sourceW <= 0 || sourceH <= 0) {
+  bool hasViewBox = viewBox.size() >= 4;
+  bool hasTarget = std::isfinite(_options.targetWidth) && std::isfinite(_options.targetHeight);
+  if ((hasViewBox && (viewBox[2] <= 0 || viewBox[3] <= 0)) ||
+      (hasTarget && (_options.targetWidth <= 0 || _options.targetHeight <= 0))) {
     return PAGXDocument::Make(0, 0);
   }
-
-  // Determine target dimensions: external target > SVG explicit size > viewBox size.
-  float targetW = sourceW;
-  float targetH = sourceH;
-  bool hasExternalTarget = !std::isnan(_options.targetWidth) && !std::isnan(_options.targetHeight);
-  if (hasExternalTarget) {
-    targetW = _options.targetWidth;
-    targetH = _options.targetHeight;
-  } else if (viewBox.size() >= 4) {
-    // When viewBox is present, check if SVG has explicit width/height that differ.
-    float svgW = parseLength(getAttribute(root, "width"), 0);
-    float svgH = parseLength(getAttribute(root, "height"), 0);
-    if (svgW > 0 && svgH > 0) {
-      targetW = svgW;
-      targetH = svgH;
+  auto width = getAttribute(root, "width");
+  auto height = getAttribute(root, "height");
+  bool hasWidth = !width.empty() && width != "auto";
+  bool hasHeight = !height.empty() && height != "auto";
+  float referenceW = hasTarget ? _options.targetWidth : (hasViewBox ? viewBox[2] : 0);
+  float referenceH = hasTarget ? _options.targetHeight : (hasViewBox ? viewBox[3] : 0);
+  float viewportW = hasWidth ? parseLength(width, referenceW) : referenceW;
+  float viewportH = hasHeight ? parseLength(height, referenceH) : referenceH;
+  if (hasTarget && _options.useTargetAsViewport) {
+    // CSS supplies the concrete viewport. A viewBox-less, explicitly zero-sized source
+    // remains empty (for example a hidden SVG containing shared definitions).
+    if (!hasViewBox && (viewportW <= 0 || viewportH <= 0)) {
+      return PAGXDocument::Make(0, 0);
+    }
+    viewportW = _options.targetWidth;
+    viewportH = _options.targetHeight;
+  } else if (hasViewBox) {
+    // A viewBox supplies an aspect ratio when one or both authored dimensions are absent.
+    if (!hasWidth && !hasHeight) {
+      viewportW = viewBox[2];
+      viewportH = viewBox[3];
+    } else if (!hasWidth) {
+      viewportW = viewportH * viewBox[2] / viewBox[3];
+    } else if (!hasHeight) {
+      viewportH = viewportW * viewBox[3] / viewBox[2];
     }
   }
-
-  if (targetW <= 0 || targetH <= 0) {
+  if (viewportW <= 0 || viewportH <= 0) {
     return PAGXDocument::Make(0, 0);
   }
-
+  _viewBoxWidth = hasViewBox ? viewBox[2] : viewportW;
+  _viewBoxHeight = hasViewBox ? viewBox[3] : viewportH;
+  float targetW = hasTarget ? _options.targetWidth : viewportW;
+  float targetH = hasTarget ? _options.targetHeight : viewportH;
   _document = PAGXDocument::Make(targetW, targetH);
   parseCustomData(root, _document.get());
 
@@ -208,22 +215,18 @@ std::shared_ptr<PAGXDocument> SVGParserContext::parseDOM(const std::shared_ptr<X
   // create Groups accordingly.
   collectSMILAnimations(root);
 
-  // Compute content transform matrix for viewBox mapping.
-  // This handles viewBox origin offset, uniform scaling, and centering in one matrix.
-  float viewBoxX = (viewBox.size() >= 4) ? viewBox[0] : 0;
-  float viewBoxY = (viewBox.size() >= 4) ? viewBox[1] : 0;
-  bool needsContentTransform = false;
+  // preserveAspectRatio maps SVG user space into its own viewport. The outer fit
+  // maps the complete viewport into the PAGX layer, including any alignment offset.
   Matrix contentMatrix = Matrix::Identity();
-
-  if (targetW != sourceW || targetH != sourceH || viewBoxX != 0 || viewBoxY != 0) {
-    float scaleX = targetW / sourceW;
-    float scaleY = targetH / sourceH;
-    float scale = std::min(scaleX, scaleY);
-    float offsetX = (targetW - sourceW * scale) / 2.0f - viewBoxX * scale;
-    float offsetY = (targetH - sourceH * scale) / 2.0f - viewBoxY * scale;
-    contentMatrix = {scale, 0, 0, scale, offsetX, offsetY};
-    needsContentTransform = !contentMatrix.isIdentity();
+  if (hasViewBox) {
+    contentMatrix = ComputeViewBoxMatrix(viewBox, viewportW, viewportH,
+                                         getAttribute(root, "preserveAspectRatio"));
   }
+  if (targetW != viewportW || targetH != viewportH) {
+    auto fit = ComputeViewBoxMatrix({0, 0, viewportW, viewportH}, targetW, targetH, "");
+    contentMatrix = fit * contentMatrix;
+  }
+  bool needsContentTransform = !contentMatrix.isIdentity();
 
   // Compute initial inherited style from the root <svg> element.
   InheritedStyle rootStyle = {};
@@ -242,24 +245,8 @@ std::shared_ptr<PAGXDocument> SVGParserContext::parseDOM(const std::shared_ptr<X
     child = child->getNextSibling();
   }
 
-  // Add collected mask layers (invisible, used as mask references) before other layers.
-  if (!_maskLayers.empty()) {
-    std::vector<Layer*> allLayers;
-    allLayers.reserve(_maskLayers.size() + convertedLayers.size());
-    allLayers.insert(allLayers.end(), _maskLayers.begin(), _maskLayers.end());
-    allLayers.insert(allLayers.end(), convertedLayers.begin(), convertedLayers.end());
-    convertedLayers = std::move(allLayers);
-    _maskLayers.clear();
-  }
-
   // Merge adjacent layers with the same geometry (optimize Fill + Stroke into one Layer).
   mergeAdjacentLayers(convertedLayers);
-
-  // Mask reference layers were kept invisible for the merge pass above; restore visible for
-  // downstream consumers once merging is done.
-  for (auto* layer : convertedLayers) {
-    RestoreMaskLayerVisibility(layer);
-  }
 
   // Apply content transform if needed. The viewBox -> target mapping must affect both the
   // converted layer's own contents AND any child layers (e.g. nested <g>) it owns. When there
@@ -320,8 +307,6 @@ void SVGParserContext::parseDefs(const std::shared_ptr<DOMNode>& defsNode) {
     child = child->getNextSibling();
   }
 }
-static void EnsureOpaqueClipMaskFill(const std::shared_ptr<PAGXDocument>& document, Layer* layer);
-
 // Splits "angle cx cy" style transform parameters into numbers.
 static std::vector<float> ParseTransformParams(const std::string& value) {
   std::vector<float> params = {};
@@ -351,7 +336,7 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
 
   if (tag == "defs" || tag == "linearGradient" || tag == "radialGradient" || tag == "pattern" ||
       tag == "mask" || tag == "clipPath" || tag == "filter" || tag == "marker" || tag == "style" ||
-      tag == "title" || tag == "desc" || tag == "metadata" || tag == "animate" ||
+      tag == "title" || tag == "desc" || tag == "metadata" || tag == "symbol" || tag == "animate" ||
       tag == "animateTransform" || tag == "animateMotion" || tag == "set" || tag == "mpath") {
     return nullptr;
   }
@@ -374,6 +359,9 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
 
   // Parse common layer attributes.
   layer->id = getAttribute(element, "id");
+  if ((!_effectStack.empty() || !_useStack.empty()) && !layer->id.empty()) {
+    layer->id = generateUniqueId(layer->id + "_");
+  }
 
   // Parse data-* custom attributes.
   parseCustomData(element, layer);
@@ -382,9 +370,11 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
   if (!transform.empty()) {
     layer->matrix = MatrixFromSVGTransform(transform);
   }
+  SVGValueScope<Matrix> contextScope(_contextPaintTransform);
+  _contextPaintTransform = _contextPaintTransform * layer->matrix;
 
   std::string opacity = getAttribute(element, "opacity");
-  if (!opacity.empty()) {
+  if (!opacity.empty() && !_convertingClipPath) {
     layer->alpha = strtof(opacity.c_str(), nullptr);
   }
 
@@ -393,85 +383,10 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
     layer->blendMode = SVGBlendModeFromString(mixBlendMode);
   }
 
-  // Handle mask attribute.
-  std::string maskAttr = getAttribute(element, "mask");
-  if (!maskAttr.empty() && maskAttr != "none") {
-    std::string maskId = resolveUrl(maskAttr);
-    auto maskIt = _defs.find(maskId);
-    if (maskIt != _defs.end()) {
-      // Convert mask element to a mask layer.
-      auto maskLayer = convertMaskElement(maskIt->second, inheritedStyle);
-      if (maskLayer) {
-        layer->mask = maskLayer;
-        // SVG mask-type property determines how the mask is computed.
-        // Default is "luminance" (uses luminance of mask content); "alpha" uses alpha channel.
-        std::string maskTypeStr = getAttribute(maskIt->second, "mask-type");
-        layer->maskType = (maskTypeStr == "alpha") ? MaskType::Alpha : MaskType::Luminance;
-        // Add mask layer as invisible layer to the document.
-        _maskLayers.push_back(maskLayer);
-      }
-    }
-  }
-
-  // Handle clip-path attribute (similar to mask but uses contour/alpha).
-  std::string clipPathAttr = getAttribute(element, "clip-path");
-  if (!clipPathAttr.empty() && clipPathAttr != "none") {
-    std::string clipId = resolveUrl(clipPathAttr);
-    auto clipIt = _defs.find(clipId);
-    if (clipIt != _defs.end()) {
-      // Check if the clipPath is a single full-canvas rect, which has no visual effect.
-      bool isFullCanvasClip = false;
-      auto clipElement = clipIt->second;
-      auto firstChild = clipElement->getFirstChild();
-      if (firstChild && !firstChild->getNextSibling() && firstChild->name == "rect") {
-        std::string rectTransform = getAttribute(firstChild, "transform");
-        if (rectTransform.empty()) {
-          float cx = parseLength(getAttribute(firstChild, "x"), _viewBoxWidth);
-          float cy = parseLength(getAttribute(firstChild, "y"), _viewBoxHeight);
-          float cw = parseLength(getAttribute(firstChild, "width"), _viewBoxWidth);
-          float ch = parseLength(getAttribute(firstChild, "height"), _viewBoxHeight);
-          if (cx <= 0 && cy <= 0 && cw >= _viewBoxWidth && ch >= _viewBoxHeight) {
-            isFullCanvasClip = true;
-          }
-        }
-      }
-      if (!isFullCanvasClip) {
-        // Convert clipPath element to a mask layer.
-        auto clipLayer = convertMaskElement(clipElement, inheritedStyle);
-        if (clipLayer) {
-          EnsureOpaqueClipMaskFill(_document, clipLayer);
-          if (layer->mask != nullptr) {
-            // Both mask and clip-path are present. Wrap the current layer in a parent layer
-            // so that the mask stays on the inner layer and clip-path goes on the outer layer.
-            auto wrapperLayer = _document->makeNode<Layer>();
-            wrapperLayer->mask = clipLayer;
-            wrapperLayer->maskType = MaskType::Alpha;
-            // Move properties from layer to wrapper.
-            wrapperLayer->id = std::move(layer->id);
-            wrapperLayer->matrix = layer->matrix;
-            wrapperLayer->alpha = layer->alpha;
-            layer->id.clear();
-            layer->matrix = Matrix::Identity();
-            layer->alpha = 1.0f;
-            wrapperLayer->children.push_back(layer);
-            _maskLayers.push_back(clipLayer);
-            layer = wrapperLayer;
-          } else {
-            layer->mask = clipLayer;
-            // SVG clip-path uses alpha (shape outline) for clipping.
-            layer->maskType = MaskType::Alpha;
-            // Add clip layer as invisible layer to the document.
-            _maskLayers.push_back(clipLayer);
-          }
-        }
-      }
-    }
-  }
-
   // Handle filter attribute.
   std::string filterAttr = getAttribute(element, "filter");
   ShadowOnlyType shadowOnlyType = ShadowOnlyType::None;
-  if (!filterAttr.empty() && filterAttr != "none") {
+  if (!_convertingClipPath && !filterAttr.empty() && filterAttr != "none") {
     std::string filterId = resolveUrl(filterAttr);
     auto filterIt = _defs.find(filterId);
     if (filterIt != _defs.end()) {
@@ -493,7 +408,18 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
   }
 
   // Convert contents.
-  if (tag == "g" || tag == "svg") {
+  if (tag == "svg") {
+    float width = parseLength(getAttribute(element, "width", "100%"), _viewBoxWidth);
+    float height = parseLength(getAttribute(element, "height", "100%"), _viewBoxHeight);
+    auto origin = Matrix::Translate(parseLength(getAttribute(element, "x"), _viewBoxWidth),
+                                    parseLength(getAttribute(element, "y"), _viewBoxHeight));
+    SVGValueScope<Matrix> viewportContextScope(_contextPaintTransform);
+    _contextPaintTransform = _contextPaintTransform * origin;
+    auto viewport = convertViewport(element, inheritedStyle, width, height, depth);
+    if (viewport == nullptr) return nullptr;
+    viewport->matrix = origin;
+    layer->children.push_back(viewport);
+  } else if (tag == "g") {
     // Group: convert children as child layers.
     auto child = element->getFirstChild();
     while (child) {
@@ -537,19 +463,15 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
         if (hasPivot && (pivotX != 0.0f || pivotY != 0.0f)) {
           // Registration normally happens after the content branch; the early return below skips
           // it, so the animated layer must be registered here.
+          layer = applyMaskReferences(layer, element, depth);
           registerAnimatedElement(element, layer);
           // The compensation has to sit on a wrapper instead of the child's own matrix: a child
           // with a replace transform animation overwrites its matrix channel, which would drop the
           // T(-pivot) and shift the child to the pivot's origin.
-          std::vector<Layer*> compensatedChildren = {};
-          compensatedChildren.reserve(layer->children.size());
-          for (auto* childLayer : layer->children) {
-            auto* compensation = _document->makeNode<Layer>();
-            compensation->matrix = Matrix::Translate(-pivotX, -pivotY);
-            compensation->children.push_back(childLayer);
-            compensatedChildren.push_back(compensation);
-          }
-          layer->children = std::move(compensatedChildren);
+          auto* compensation = _document->makeNode<Layer>();
+          compensation->matrix = Matrix::Translate(-pivotX, -pivotY);
+          compensation->children = std::move(layer->children);
+          layer->children = {compensation};
           auto* pivotLayer = _document->makeNode<Layer>();
           pivotLayer->matrix = Matrix::Translate(pivotX, pivotY);
           pivotLayer->children.push_back(layer);
@@ -560,20 +482,29 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
       }
     }
   } else if (tag == "use") {
-    // A <use> may reference a container (<symbol>/<g>/<svg>) or a leaf (<image>/shape). Container
-    // references must be instantiated as child layers: convertElement (used by the leaf path below)
-    // only handles leaf shapes and returns null for containers, which would drop the referenced
-    // sub-tree entirely (e.g. glyph <symbol>s referenced by digit slots).
+    // Instantiate the complete referenced element so its own styles, effects and paint servers
+    // survive. Symbols and SVG roots additionally establish the use's viewport.
     std::string refId = resolveUrl(getHrefAttribute(element));
     auto refIt = refId.empty() ? _elementsById.end() : _elementsById.find(refId);
     bool handledAsContainer = false;
     if (_options.expandUseReferences && refIt != _elementsById.end() &&
-        _useStack.count(refId) == 0 &&
-        (refIt->second->name == "symbol" || refIt->second->name == "g" ||
-         refIt->second->name == "svg")) {
-      auto* useGroup = convertUseContainer(element, refIt->second, inheritedStyle, depth);
-      if (useGroup) {
-        layer->children.push_back(useGroup);
+        _useStack.count(refId) == 0) {
+      if (refIt->second->name == "symbol" || refIt->second->name == "svg") {
+        auto* useGroup = convertUseViewport(element, refIt->second, inheritedStyle, depth);
+        if (useGroup) layer->children.push_back(useGroup);
+      } else {
+        _useStack.insert(refId);
+        auto offset = _document->makeNode<Layer>();
+        offset->matrix = Matrix::Translate(parseLength(getAttribute(element, "x"), _viewBoxWidth),
+                                           parseLength(getAttribute(element, "y"), _viewBoxHeight));
+        SVGValueScope<Matrix> useContextScope(_contextPaintTransform);
+        _contextPaintTransform = _contextPaintTransform * offset->matrix;
+        auto referenced = convertToLayer(refIt->second, inheritedStyle, depth + 1);
+        if (referenced) {
+          offset->children.push_back(referenced);
+          layer->children.push_back(offset);
+        }
+        _useStack.erase(refId);
       }
       handledAsContainer = true;
     }
@@ -589,7 +520,31 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
   } else {
     // Shape element: convert to vector contents.
     // Pass the shadow-only type to determine how to handle fill.
-    convertChildren(element, layer->contents, inheritedStyle, shadowOnlyType);
+    auto fillPattern = _convertingClipPath ? nullptr : patternForPaint(inheritedStyle.fill);
+    auto strokePattern = _convertingClipPath ? nullptr : patternForPaint(inheritedStyle.stroke);
+    bool shape = tag == "path" || tag == "rect" || tag == "circle" || tag == "ellipse" ||
+                 tag == "line" || tag == "polygon" || tag == "polyline";
+    if (shape && shadowOnlyType == ShadowOnlyType::None && (fillPattern || strokePattern)) {
+      // Fill and stroke are independent paints. Their opacity applies after compositing the tile
+      // content; the element's transform, opacity and effects stay on the common outer layer.
+      for (bool stroke : {false, true}) {
+        auto pattern = stroke ? strokePattern : fillPattern;
+        if (pattern) {
+          auto paint = convertPatternPaint(element, pattern, inheritedStyle, stroke, depth + 1);
+          if (paint) layer->children.push_back(paint);
+        } else {
+          auto style = inheritedStyle;
+          if (stroke) style.fill = "none";
+          else
+            style.stroke = "none";
+          auto paint = _document->makeNode<Layer>();
+          convertChildren(element, paint->contents, style);
+          layer->children.push_back(paint);
+        }
+      }
+    } else {
+      convertChildren(element, layer->contents, inheritedStyle, shadowOnlyType);
+    }
 
     // HTMLImporter marks transform-animated inline-SVG leaf shapes with a private Group id and a
     // resolved pixel pivot. Wrapping the vector elements here lets the HTML animation builder emit
@@ -610,16 +565,11 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
     }
   }
 
-  // Register the element with SMIL animations: assign an id, create a Group to host transform
-  // channels when animateTransform/animateMotion targets a shape, and record the mapping for
-  // buildAnimation to consume. Done after contents are populated so the Group can wrap them.
-  registerAnimatedElement(element, layer);
-
+  auto* contentLayer = layer;
   // Expand SVG marker references into additional child layers.
-  std::string markerStart = getAttribute(element, "marker-start");
-  std::string markerMid = getAttribute(element, "marker-mid");
-  std::string markerEnd = getAttribute(element, "marker-end");
-  if (!markerStart.empty() || !markerMid.empty() || !markerEnd.empty()) {
+  if (!_convertingClipPath &&
+      (!inheritedStyle.markerStart.empty() || !inheritedStyle.markerMid.empty() ||
+       !inheritedStyle.markerEnd.empty())) {
     auto markerLayers = expandMarkers(element, inheritedStyle);
     if (!markerLayers.empty()) {
       // Wrap the shape layer and marker layers in a group layer.
@@ -647,244 +597,209 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
     }
   }
 
+  layer = applyMaskReferences(layer, element, depth);
+  registerAnimatedElement(element, layer, contentLayer);
   return layer;
 }
-// Extract the start point and tangent angle from a path.
-static MarkerPoint GetPathStartPoint(const PathData* pathData) {
-  MarkerPoint result = {};
-  if (!pathData || pathData->verbs().empty()) {
-    return result;
-  }
-  const auto& verbs = pathData->verbs();
-  const auto& points = pathData->points();
-  if (points.empty()) {
-    return result;
-  }
-  result.x = points[0].x;
-  result.y = points[0].y;
-  // Compute tangent at start: direction from first point to next point.
-  if (verbs.size() >= 2 && points.size() >= 2) {
-    float dx = points[1].x - points[0].x;
-    float dy = points[1].y - points[0].y;
-    result.angle = std::atan2(dy, dx);
-  }
-  return result;
+struct SVGMarkerVertex {
+  Point point = {};
+  Point incoming = {};
+  Point outgoing = {};
+  size_t subpath = 0;
+};
+
+static Point Direction(const Point& from, const Point& to) {
+  float x = to.x - from.x;
+  float y = to.y - from.y;
+  float length = std::hypot(x, y);
+  return length == 0 ? Point{} : Point{x / length, y / length};
 }
 
-// Extract the end point and tangent angle from a path.
-static MarkerPoint GetPathEndPoint(const PathData* pathData) {
-  MarkerPoint result = {};
-  if (!pathData || pathData->verbs().empty()) {
-    return result;
-  }
-  const auto& verbs = pathData->verbs();
-  const auto& points = pathData->points();
-  if (points.empty()) {
-    return result;
-  }
-  // The end point is the last point in the path.
-  result.x = points.back().x;
-  result.y = points.back().y;
-  // Compute tangent at end: direction into the last point.
-  size_t lastVerb = verbs.size() - 1;
-  // Skip trailing Close verb.
-  if (verbs[lastVerb] == PathVerb::Close && lastVerb > 0) {
-    lastVerb--;
-  }
-  size_t pointCount = points.size();
-  if (pointCount >= 2) {
-    // For the tangent at end, use the direction from the second-to-last relevant point.
-    size_t endIdx = pointCount - 1;
-    size_t prevIdx = endIdx - 1;
-    // For cubic, the tangent comes from the last control point to the endpoint.
-    if (verbs[lastVerb] == PathVerb::Cubic && pointCount >= 4) {
-      prevIdx = endIdx - 1;  // Last control point of cubic.
-    } else if (verbs[lastVerb] == PathVerb::Quad && pointCount >= 3) {
-      prevIdx = endIdx - 1;  // Control point of quad.
-    }
-    float dx = points[endIdx].x - points[prevIdx].x;
-    float dy = points[endIdx].y - points[prevIdx].y;
-    result.angle = std::atan2(dy, dx);
-  }
-  return result;
+static bool NoDirection(const Point& direction) {
+  return direction.x == 0 && direction.y == 0;
 }
 
-// Extract mid points and tangent angles from a path (vertices between start and end).
-static std::vector<MarkerPoint> GetPathMidPoints(const PathData* pathData) {
-  std::vector<MarkerPoint> midPoints = {};
-  if (!pathData || pathData->verbs().size() < 3) {
-    return midPoints;
-  }
-  const auto& verbs = pathData->verbs();
-  const auto& points = pathData->points();
+static std::vector<MarkerPoint> MarkerVertices(const PathData& path,
+                                               const std::vector<size_t>& commandEnds) {
+  std::vector<SVGMarkerVertex> vertices;
+  const auto& verbs = path.verbs();
+  const auto& points = path.points();
+  size_t verbIndex = 0;
   size_t pointIndex = 0;
-  size_t verbCount = verbs.size();
-  for (size_t i = 0; i < verbCount; i++) {
-    auto verb = verbs[i];
-    if (verb == PathVerb::Move) {
-      pointIndex += 1;
-    } else if (verb == PathVerb::Line) {
-      // Mid points are all line endpoints except the first move and the last segment.
-      if (i > 0 && i < verbCount - 1 && verbs[i + 1] != PathVerb::Close) {
-        MarkerPoint mp = {};
-        mp.x = points[pointIndex].x;
-        mp.y = points[pointIndex].y;
-        // Tangent: average of incoming and outgoing directions.
-        float inDx = points[pointIndex].x - points[pointIndex - 1].x;
-        float inDy = points[pointIndex].y - points[pointIndex - 1].y;
-        if (i + 1 < verbCount && pointIndex + 1 < points.size()) {
-          float outDx = points[pointIndex + 1].x - points[pointIndex].x;
-          float outDy = points[pointIndex + 1].y - points[pointIndex].y;
-          mp.angle = std::atan2(inDy + outDy, inDx + outDx);
-        } else {
-          mp.angle = std::atan2(inDy, inDx);
-        }
-        midPoints.push_back(mp);
+  size_t subpath = 0;
+  for (size_t end : commandEnds) {
+    if (verbIndex >= verbs.size() || end > verbs.size()) break;
+    if (verbs[verbIndex] == PathVerb::Move) {
+      subpath = vertices.size();
+      vertices.push_back({points[pointIndex], {}, {}, subpath});
+      ++pointIndex;
+      ++verbIndex;
+      continue;
+    }
+    if (vertices.empty()) break;
+    Point start = vertices.back().point;
+    std::vector<Point> segmentPoints = {start};
+    while (verbIndex < end) {
+      auto verb = verbs[verbIndex++];
+      if (verb == PathVerb::Close) {
+        segmentPoints.push_back(vertices[subpath].point);
+      } else {
+        int count = PathData::PointsPerVerb(verb);
+        for (int i = 0; i < count; ++i) segmentPoints.push_back(points[pointIndex++]);
       }
-      pointIndex += 1;
-    } else if (verb == PathVerb::Quad) {
-      pointIndex += 2;
-    } else if (verb == PathVerb::Cubic) {
-      pointIndex += 3;
-    } else if (verb == PathVerb::Close) {
-      // No points consumed.
+    }
+    Point finish = segmentPoints.back();
+    Point outgoing = {};
+    Point incoming = {};
+    for (size_t i = 1; i < segmentPoints.size() && NoDirection(outgoing); ++i) {
+      outgoing = Direction(start, segmentPoints[i]);
+    }
+    for (size_t i = segmentPoints.size() - 1; i > 0 && NoDirection(incoming); --i) {
+      incoming = Direction(segmentPoints[i - 1], finish);
+    }
+    vertices.back().outgoing = outgoing;
+    vertices.push_back({finish, incoming, {}, subpath});
+    if (verbs[end - 1] == PathVerb::Close) {
+      vertices[subpath].incoming = incoming;
+      vertices.back().outgoing = vertices[subpath].outgoing;
     }
   }
-  return midPoints;
+  std::vector<MarkerPoint> result;
+  for (size_t i = 0; i < vertices.size(); ++i) {
+    auto in = vertices[i].incoming;
+    auto out = vertices[i].outgoing;
+    // SVG borrows directionality from adjacent non-zero segments in the same subpath.
+    for (size_t j = i; NoDirection(in) && j > vertices[i].subpath; --j) {
+      in = vertices[j - 1].incoming;
+    }
+    for (size_t j = i + 1;
+         NoDirection(out) && j < vertices.size() && vertices[j].subpath == vertices[i].subpath;
+         ++j) {
+      out = vertices[j].outgoing;
+    }
+    if (NoDirection(in)) in = out;
+    if (NoDirection(out)) out = in;
+    float a = std::atan2(in.y, in.x);
+    float b = std::atan2(out.y, out.x);
+    if (std::abs(a - b) > static_cast<float>(M_PI)) {
+      if (a < b) a += 2 * static_cast<float>(M_PI);
+      else
+        b += 2 * static_cast<float>(M_PI);
+    }
+    result.push_back({vertices[i].point.x, vertices[i].point.y, (a + b) * .5f});
+  }
+  return result;
 }
 
 std::vector<Layer*> SVGParserContext::expandMarkers(const std::shared_ptr<DOMNode>& element,
                                                     const InheritedStyle& inheritedStyle) {
-  std::vector<Layer*> markerLayers = {};
-
-  // Resolve marker references.
-  std::string markerStartRef = resolveUrl(getAttribute(element, "marker-start"));
-  std::string markerMidRef = resolveUrl(getAttribute(element, "marker-mid"));
-  std::string markerEndRef = resolveUrl(getAttribute(element, "marker-end"));
-
-  // Get the path data from the element to extract endpoint positions.
-  auto shapeElement = convertElement(element);
-  PathData* pathData = nullptr;
-  if (shapeElement && shapeElement->nodeType() == NodeType::Path) {
-    pathData = static_cast<Path*>(shapeElement)->data;
+  std::vector<Layer*> layers;
+  std::vector<size_t> commands;
+  PathData data;
+  if (element->name == "path") {
+    data = PathDataFromSVGString(getAttribute(element, "d"), &commands);
+  } else if (element->name == "polyline" || element->name == "polygon") {
+    data = parsePoints(getAttribute(element, "points"), element->name == "polygon");
+  } else if (element->name == "line") {
+    data.moveTo(parseLength(getAttribute(element, "x1"), _viewBoxWidth),
+                parseLength(getAttribute(element, "y1"), _viewBoxHeight));
+    data.lineTo(parseLength(getAttribute(element, "x2"), _viewBoxWidth),
+                parseLength(getAttribute(element, "y2"), _viewBoxHeight));
+  } else {
+    return layers;
   }
-  if (!pathData) {
-    return markerLayers;
+  if (commands.empty()) {
+    for (size_t i = 0; i < data.verbs().size(); ++i) commands.push_back(i + 1);
   }
-
-  // Get the stroke width from the referencing element for markerUnits="strokeWidth".
-  std::string strokeWidthStr = getAttribute(element, "stroke-width");
-  if (strokeWidthStr.empty()) {
-    strokeWidthStr = inheritedStyle.strokeWidth;
+  auto vertices = MarkerVertices(data, commands);
+  if (vertices.empty()) return layers;
+  float strokeWidth =
+      inheritedStyle.strokeWidth.empty()
+          ? 1
+          : parseLength(inheritedStyle.strokeWidth,
+                        std::hypot(_viewBoxWidth, _viewBoxHeight) / std::sqrt(2.0f));
+  auto start = resolveUrl(inheritedStyle.markerStart);
+  auto mid = resolveUrl(inheritedStyle.markerMid);
+  auto end = resolveUrl(inheritedStyle.markerEnd);
+  auto bounds = getShapeBounds(element);
+  if (!start.empty()) {
+    auto marker =
+        createMarkerLayer(start, vertices.front(), strokeWidth, inheritedStyle, bounds, true);
+    if (marker != nullptr) layers.push_back(marker);
   }
-  float strokeWidth = strokeWidthStr.empty() ? 1.0f : parseLength(strokeWidthStr, _viewBoxWidth);
-
-  // Create marker-start layer.
-  if (!markerStartRef.empty()) {
-    auto startPoint = GetPathStartPoint(pathData);
-    auto* markerLayer = createMarkerLayer(markerStartRef, startPoint, strokeWidth, inheritedStyle);
-    if (markerLayer) {
-      markerLayers.push_back(markerLayer);
+  if (!mid.empty()) {
+    for (size_t i = 1; i + 1 < vertices.size(); ++i) {
+      auto marker = createMarkerLayer(mid, vertices[i], strokeWidth, inheritedStyle, bounds, false);
+      if (marker != nullptr) layers.push_back(marker);
     }
   }
-
-  // Create marker-mid layers.
-  if (!markerMidRef.empty()) {
-    auto midPoints = GetPathMidPoints(pathData);
-    for (const auto& mp : midPoints) {
-      auto* markerLayer = createMarkerLayer(markerMidRef, mp, strokeWidth, inheritedStyle);
-      if (markerLayer) {
-        markerLayers.push_back(markerLayer);
-      }
-    }
+  if (!end.empty()) {
+    auto marker =
+        createMarkerLayer(end, vertices.back(), strokeWidth, inheritedStyle, bounds, false);
+    if (marker != nullptr) layers.push_back(marker);
   }
-
-  // Create marker-end layer.
-  if (!markerEndRef.empty()) {
-    auto endPoint = GetPathEndPoint(pathData);
-    auto* markerLayer = createMarkerLayer(markerEndRef, endPoint, strokeWidth, inheritedStyle);
-    if (markerLayer) {
-      markerLayers.push_back(markerLayer);
-    }
-  }
-
-  return markerLayers;
+  return layers;
 }
 
 Layer* SVGParserContext::createMarkerLayer(const std::string& markerId, const MarkerPoint& point,
-                                           float strokeWidth,
-                                           const InheritedStyle& inheritedStyle) {
-  auto markerIt = _defs.find(markerId);
-  if (markerIt == _defs.end()) {
+                                           float strokeWidth, const InheritedStyle& inheritedStyle,
+                                           const Rect& bounds, bool isStart) {
+  auto it = _defs.find(markerId);
+  if (it == _defs.end() || it->second->name != "marker") return nullptr;
+  auto def = it->second;
+  if (_effectStack.count(def.get()) || _effectStack.size() >= MAX_SVG_RECURSION_DEPTH) {
+    _document->errors.push_back("svg: cyclic or excessively nested marker reference");
     return nullptr;
   }
-  auto markerDef = markerIt->second;
-  if (markerDef->name != "marker") {
-    return nullptr;
+  float width = parseLength(getAttribute(def, "markerWidth", "3"), _viewBoxWidth);
+  float height = parseLength(getAttribute(def, "markerHeight", "3"), _viewBoxHeight);
+  auto viewBox = parseViewBox(getAttribute(def, "viewBox"));
+  auto mapping = Matrix::Identity();
+  if (viewBox.size() == 4 && viewBox[2] > 0 && viewBox[3] > 0) {
+    mapping =
+        ComputeViewBoxMatrix(viewBox, width, height, getAttribute(def, "preserveAspectRatio"));
   }
-
-  float markerWidth = parseLength(getAttribute(markerDef, "markerWidth", "3"), _viewBoxWidth);
-  float markerHeight = parseLength(getAttribute(markerDef, "markerHeight", "3"), _viewBoxHeight);
-  float refX = parseLength(getAttribute(markerDef, "refX", "0"), markerWidth);
-  float refY = parseLength(getAttribute(markerDef, "refY", "0"), markerHeight);
-  std::string orientStr = getAttribute(markerDef, "orient", "0");
-  std::string markerUnitsStr = getAttribute(markerDef, "markerUnits", "strokeWidth");
-
-  float angle = 0;
-  if (orientStr == "auto" || orientStr == "auto-start-reverse") {
-    angle = point.angle;
-  } else {
-    angle = strtof(orientStr.c_str(), nullptr) * 3.14159265358979323846f / 180.0f;
+  Point ref = {parseLength(getAttribute(def, "refX"), viewBox.size() == 4 ? viewBox[2] : width),
+               parseLength(getAttribute(def, "refY"), viewBox.size() == 4 ? viewBox[3] : height)};
+  ref = mapping.mapPoint(ref);
+  auto orient = getAttribute(def, "orient", "0");
+  float angle = parseLength(orient, 1);
+  if (orient == "auto" || orient == "auto-start-reverse") {
+    angle = point.angle * 180 / static_cast<float>(M_PI);
+    if (isStart && orient == "auto-start-reverse") angle += 180;
+  } else if (orient.find("rad") != std::string::npos && orient.find("grad") == std::string::npos) {
+    angle *= 180 / static_cast<float>(M_PI);
+  } else if (orient.find("grad") != std::string::npos) {
+    angle *= .9f;
+  } else if (orient.find("turn") != std::string::npos) {
+    angle *= 360;
   }
-
-  float cosA = std::cos(angle);
-  float sinA = std::sin(angle);
-
-  // Build marker transform: translate(point) * rotate(angle) * scale * translate(-refX, -refY)
-  // For markerUnits="strokeWidth" (default), scale by strokeWidth.
-  float scale = (markerUnitsStr != "userSpaceOnUse") ? strokeWidth : 1.0f;
-
-  Matrix markerMatrix = {};
-  markerMatrix.a = cosA * scale;
-  markerMatrix.b = sinA * scale;
-  markerMatrix.c = -sinA * scale;
-  markerMatrix.d = cosA * scale;
-  markerMatrix.tx = point.x - (cosA * scale * refX - sinA * scale * refY);
-  markerMatrix.ty = point.y - (sinA * scale * refX + cosA * scale * refY);
-
-  auto markerLayer = _document->makeNode<Layer>();
-  markerLayer->matrix = markerMatrix;
-
-  // Clear stroke-related inherited styles so marker children don't inherit the referencing
-  // element's stroke properties (e.g., dashed stroke would cause visual artifacts on marker
-  // triangles).
-  InheritedStyle markerStyle = inheritedStyle;
-  markerStyle.stroke = "none";
-  markerStyle.strokeWidth = {};
-  markerStyle.strokeDasharray = {};
-  markerStyle.strokeDashoffset = {};
-  markerStyle.strokeLinecap = {};
-  markerStyle.strokeLinejoin = {};
-  markerStyle.strokeMiterlimit = {};
-  markerStyle.strokeOpacity = {};
-
-  // Convert the marker's children as layers.
-  auto child = markerDef->getFirstChild();
-  while (child) {
-    if (child->type == DOMNodeType::Element) {
-      auto childLayer = convertToLayer(child, markerStyle);
-      if (childLayer) {
-        markerLayer->children.push_back(childLayer);
-      }
-    }
-    child = child->getNextSibling();
-  }
-
-  if (markerLayer->children.empty() && markerLayer->contents.empty()) {
-    return nullptr;
-  }
-
-  return markerLayer;
+  float scale =
+      getAttribute(def, "markerUnits", "strokeWidth") == "userSpaceOnUse" ? 1 : strokeWidth;
+  if (scale <= 0 || width <= 0 || height <= 0) return nullptr;
+  auto savedFill = _contextFill;
+  auto savedStroke = _contextStroke;
+  SVGValueScope<Rect> boundsScope(_contextBounds);
+  SVGValueScope<Point> viewportScope(_contextViewport);
+  SVGValueScope<Matrix> contextScope(_contextPaintTransform);
+  _contextBounds = bounds;
+  _contextViewport = {_viewBoxWidth, _viewBoxHeight};
+  auto markerMatrix = Matrix::Translate(point.x, point.y) * Matrix::Rotate(angle) *
+                      Matrix::Scale(scale, scale) * Matrix::Translate(-ref.x, -ref.y);
+  _contextPaintTransform = markerMatrix;
+  _contextFill = inheritedStyle.fill.empty() ? "black" : inheritedStyle.fill;
+  _contextStroke = inheritedStyle.stroke.empty() ? "none" : inheritedStyle.stroke;
+  if (_contextFill == "currentColor") _contextFill = inheritedStyle.color;
+  if (_contextStroke == "currentColor") _contextStroke = inheritedStyle.color;
+  _effectStack.insert(def.get());
+  auto viewport = convertViewport(def, definitionStyle(def), width, height,
+                                  static_cast<int>(_effectStack.size()));
+  _effectStack.erase(def.get());
+  _contextFill = savedFill;
+  _contextStroke = savedStroke;
+  if (viewport == nullptr) return nullptr;
+  viewport->matrix = markerMatrix;
+  return viewport;
 }
 
 void SVGParserContext::convertChildren(const std::shared_ptr<DOMNode>& element,
@@ -1080,11 +995,17 @@ Element* SVGParserContext::convertPath(const std::shared_ptr<DOMNode>& element) 
   auto path = _document->makeNode<Path>();
   std::string d = getAttribute(element, "d");
   if (!d.empty()) {
+    auto cached = _pathDataCache.find(d);
+    if (cached != _pathDataCache.end()) {
+      path->data = cached->second;
+      return path;
+    }
     auto pathDataNode = _document->makeNode<PathData>();
     *pathDataNode = PathDataFromSVGString(d);
     if (!pathDataNode->isEmpty()) {
       registerPathDataResource(pathDataNode);
       path->data = pathDataNode;
+      _pathDataCache[d] = pathDataNode;
     }
   }
   return path;
@@ -1227,11 +1148,17 @@ Group* SVGParserContext::convertText(const std::shared_ptr<DOMNode>& element,
     if (fontStyleAttr.empty()) {
       fontStyleAttr = inheritedStyle.fontStyle;
     }
-    // Combine font-weight and font-style into the PAGX fontStyle attribute. Numeric
-    // weights are rounded to the nearest 100 and mapped to OpenType keywords (Thin,
-    // Light, Medium, SemiBold, Bold, ExtraBold, Black) so that 900 does not collapse
-    // to 700.
-    auto fontStyleName = ResolveFontStyleName(fontWeight, fontStyleAttr);
+    std::string fontStretch = getAttribute(element, "font-stretch");
+    if (fontStretch.empty()) {
+      fontStretch = inheritedStyle.fontStretch;
+    }
+    auto request = ParseCSSFontStyle(fontWeight, fontStyleAttr, fontStretch);
+    auto fontStyleName = FontStyleRequestName(request);
+    auto typeface = SystemFonts::MatchTypeface(fontFamily, request);
+    if (typeface != nullptr) {
+      fontFamily = typeface->fontFamily();
+      fontStyleName = typeface->fontStyle();
+    }
 
     // Letter spacing: element attribute > inherited style.
     std::string letterSpacing = getAttribute(element, "letter-spacing");
@@ -1300,6 +1227,7 @@ Group* SVGParserContext::convertText(const std::shared_ptr<DOMNode>& element,
       // SVG <text> y attribute specifies the alphabetic baseline position.
       text->baseline = TextBaseline::Alphabetic;
       text->fontStyle = fontStyleName;
+      text->fauxItalic = request.slant != CSSFontSlant::Normal;
       if (!letterSpacing.empty()) {
         text->letterSpacing = letterSpacingValue;
       }
@@ -1541,7 +1469,10 @@ Element* SVGParserContext::convertUse(const std::shared_ptr<DOMNode>& element) {
     // image dimensions without applying the transform again.
     float imageWidth = parseLength(getAttribute(it->second, "width"), _viewBoxWidth);
     float imageHeight = parseLength(getAttribute(it->second, "height"), _viewBoxHeight);
-    return buildImageGroup(imageHref, x, y, imageWidth, imageHeight);
+    x += parseLength(getAttribute(it->second, "x"), _viewBoxWidth);
+    y += parseLength(getAttribute(it->second, "y"), _viewBoxHeight);
+    return buildImageGroup(imageHref, x, y, imageWidth, imageHeight,
+                           getAttribute(it->second, "preserveAspectRatio"));
   }
 
   if (_options.expandUseReferences) {
@@ -1618,118 +1549,77 @@ static Matrix ComputeViewBoxMatrix(const std::vector<float>& viewBox, float vpW,
   }
   return Matrix::Translate(tx, ty) * Matrix::Scale(scaleX, scaleY);
 }
-Layer* SVGParserContext::convertUseContainer(const std::shared_ptr<DOMNode>& useElement,
-                                             const std::shared_ptr<DOMNode>& refElement,
-                                             const InheritedStyle& inheritedStyle, int depth) {
+
+Layer* SVGParserContext::convertViewport(const std::shared_ptr<DOMNode>& element,
+                                         const InheritedStyle& inheritedStyle, float width,
+                                         float height, int depth, bool useInstance) {
+  auto viewBox = parseViewBox(getAttribute(element, "viewBox"));
+  if (width <= 0 || height <= 0 || (viewBox.size() == 4 && (viewBox[2] <= 0 || viewBox[3] <= 0))) {
+    return nullptr;
+  }
+  auto viewport = _document->makeNode<Layer>();
+  viewport->width = width;
+  viewport->height = height;
+  viewport->clipToBounds = getAttribute(element, "overflow") != "visible";
+  auto content = _document->makeNode<Layer>();
+  if (viewBox.size() == 4) {
+    content->matrix =
+        ComputeViewBoxMatrix(viewBox, width, height, getAttribute(element, "preserveAspectRatio"));
+  }
+  SVGValueScope<Matrix> contextScope(_contextPaintTransform);
+  _contextPaintTransform = _contextPaintTransform * content->matrix;
+  float savedWidth = _viewBoxWidth;
+  float savedHeight = _viewBoxHeight;
+  _viewBoxWidth = viewBox.size() == 4 ? viewBox[2] : width;
+  _viewBoxHeight = viewBox.size() == 4 ? viewBox[3] : height;
+  for (auto child = element->getFirstChild(); child; child = child->getNextSibling()) {
+    auto converted = convertToLayer(child, inheritedStyle, depth + 1);
+    if (converted != nullptr) content->children.push_back(converted);
+  }
+  if (useInstance &&
+      (_smilAnimations.count(element.get()) || !getAttribute(element, "mask").empty() ||
+       !getAttribute(element, "clip-path").empty())) {
+    auto* instance = _document->makeNode<Layer>();
+    instance->children = std::move(content->children);
+    instance = applyMaskReferences(instance, element, depth);
+    registerAnimatedElement(element, instance);
+    content->children.push_back(instance);
+  }
+  _viewBoxWidth = savedWidth;
+  _viewBoxHeight = savedHeight;
+  viewport->children.push_back(content);
+  return viewport;
+}
+
+Layer* SVGParserContext::convertUseViewport(const std::shared_ptr<DOMNode>& useElement,
+                                            const std::shared_ptr<DOMNode>& refElement,
+                                            const InheritedStyle& inheritedStyle, int depth) {
   std::string refId = resolveUrl(getHrefAttribute(useElement));
   float x = parseLength(getAttribute(useElement, "x"), _viewBoxWidth);
   float y = parseLength(getAttribute(useElement, "y"), _viewBoxHeight);
-
-  // The use's x/y establishes the referenced content's origin. For <symbol>/<svg> the use's
-  // width/height define a viewport that the referenced viewBox is fitted into (per
-  // preserveAspectRatio); a plain <g> has no viewport of its own.
-  Matrix contentMatrix = Matrix::Translate(x, y);
-  if (refElement->name == "symbol" || refElement->name == "svg") {
-    auto viewBox = parseViewBox(getAttribute(refElement, "viewBox"));
-    float useWidth = parseLength(getAttribute(useElement, "width"), _viewBoxWidth);
-    float useHeight = parseLength(getAttribute(useElement, "height"), _viewBoxHeight);
-    if (viewBox.size() >= 4 && viewBox[2] > 0 && viewBox[3] > 0 && useWidth > 0 && useHeight > 0) {
-      contentMatrix =
-          contentMatrix * ComputeViewBoxMatrix(viewBox, useWidth, useHeight,
-                                               getAttribute(refElement, "preserveAspectRatio"));
-    }
-  }
-
-  auto group = _document->makeNode<Layer>();
-  group->matrix = contentMatrix;
-  // The instance positioning and the referenced element's own transform animation must stay on
-  // separate layers: a replace animation on the container writes the whole matrix channel, which
-  // would otherwise erase the use's x/y and the symbol viewport mapping.
-  auto content = _document->makeNode<Layer>();
-  group->children.push_back(content);
+  auto placement =
+      Matrix::Translate(x, y) * MatrixFromSVGTransform(getAttribute(refElement, "transform"));
+  SVGValueScope<Matrix> contextScope(_contextPaintTransform);
+  _contextPaintTransform = _contextPaintTransform * placement;
 
   InheritedStyle refStyle = computeInheritedStyle(refElement, inheritedStyle);
   _useStack.insert(refId);
-  auto child = refElement->getFirstChild();
-  while (child) {
-    auto childLayer = convertToLayer(child, refStyle, depth + 1);
-    if (childLayer) {
-      content->children.push_back(childLayer);
-    }
-    child = child->getNextSibling();
-  }
+  float width = parseLength(
+      getAttribute(useElement, "width", getAttribute(refElement, "width", "100%")), _viewBoxWidth);
+  float height =
+      parseLength(getAttribute(useElement, "height", getAttribute(refElement, "height", "100%")),
+                  _viewBoxHeight);
+  auto viewport = convertViewport(refElement, refStyle, width, height, depth, true);
+  if (viewport != nullptr) viewport->matrix = placement;
   _useStack.erase(refId);
-
-  if (content->children.empty()) {
-    return nullptr;
-  }
-
-  // A referenced <g>/<symbol>/<svg> may carry its own mask or clip-path.
-  // Expanding a <use> copies only the referenced subtree children, so the referenced
-  // element's own mask attributes are applied here; otherwise the mask is silently dropped.
-  std::string refMaskAttr = getAttribute(refElement, "mask");
-  if (!refMaskAttr.empty() && refMaskAttr != "none") {
-    auto maskIt = _defs.find(resolveUrl(refMaskAttr));
-    if (maskIt != _defs.end()) {
-      auto* maskLayer = convertMaskElement(maskIt->second, refStyle);
-      if (maskLayer) {
-        // One mask definition expands into one instance per <use> reference; ids must stay
-        // unique across instances, otherwise mask="@..." can resolve to the wrong one.
-        maskLayer->id = maskLayer->id + "_" + std::to_string(++_maskInstanceSeq);
-        maskLayer->name = maskLayer->id;
-        // The mask geometry is authored in the referenced element's space, so it has to carry the
-        // instance mapping too; otherwise the clip stays at the defs origin while the content moves.
-        maskLayer->matrix = contentMatrix * maskLayer->matrix;
-        group->mask = maskLayer;
-        group->maskType = (getAttribute(maskIt->second, "mask-type") == "alpha")
-                              ? MaskType::Alpha
-                              : MaskType::Luminance;
-        _maskLayers.push_back(maskLayer);
-      }
-    }
-  }
-
-  std::string refClipAttr = getAttribute(refElement, "clip-path");
-  if (!refClipAttr.empty() && refClipAttr != "none") {
-    auto clipIt = _defs.find(resolveUrl(refClipAttr));
-    if (clipIt != _defs.end()) {
-      auto* clipLayer = convertMaskElement(clipIt->second, refStyle);
-      if (clipLayer) {
-        EnsureOpaqueClipMaskFill(_document, clipLayer);
-        clipLayer->matrix = contentMatrix * clipLayer->matrix;
-        if (group->mask != nullptr) {
-          // Both mask and clip-path are present: clip-path goes on the outer layer and the
-          // mask stays on the inner one.
-          auto* wrapper = _document->makeNode<Layer>();
-          wrapper->mask = clipLayer;
-          wrapper->maskType = MaskType::Alpha;
-          wrapper->matrix = group->matrix;
-          wrapper->alpha = group->alpha;
-          group->matrix = Matrix::Identity();
-          group->alpha = 1.0f;
-          wrapper->children.push_back(group);
-          _maskLayers.push_back(clipLayer);
-          group = wrapper;
-        } else {
-          group->mask = clipLayer;
-          group->maskType = MaskType::Alpha;
-          _maskLayers.push_back(clipLayer);
-        }
-      }
-    }
-  }
-
-  // The referenced container may carry its own animate / animateTransform children; the copy above
-  // only converts the subtree, so register the container itself against the instantiated group.
-  registerAnimatedElement(refElement, content);
-
-  return group;
+  return viewport;
 }
 // Builds a Rectangle + ImagePattern fill group rendering an image at the given box. Shared by the
 // direct <image> element and <use> references to an image. The box (x, y, width, height) is in the
 // element's own coordinate space; any transform on the host element is applied by the parent Layer.
 Group* SVGParserContext::buildImageGroup(const std::string& imageHref, float x, float y,
-                                         float width, float height) {
+                                         float width, float height,
+                                         const std::string& preserveAspectRatio) {
   if (imageHref.empty() || width <= 0 || height <= 0) {
     return nullptr;
   }
@@ -1747,8 +1637,24 @@ Group* SVGParserContext::buildImageGroup(const std::string& imageHref, float x, 
 
   auto pattern = _document->makeNode<ImagePattern>();
   pattern->image = imageNode;
-  // Position the pattern at the rectangle's origin so the image covers the box.
-  pattern->matrix = Matrix::Translate(x, y);
+  int imageWidth = 0;
+  int imageHeight = 0;
+  if (GetImageDimensions(imageNode, &imageWidth, &imageHeight)) {
+    pattern->scaleMode = ScaleMode::None;
+    pattern->matrix = Matrix::Translate(x, y) *
+                      ComputeViewBoxMatrix(
+                          {0, 0, static_cast<float>(imageWidth), static_cast<float>(imageHeight)},
+                          width, height, preserveAspectRatio);
+    auto imageBounds = ToTGFX(pattern->matrix).mapRect(tgfx::Rect::MakeWH(imageWidth, imageHeight));
+    imageBounds.intersect(tgfx::Rect::MakeXYWH(x, y, width, height));
+    rect->position = {imageBounds.centerX(), imageBounds.centerY()};
+    rect->size = {imageBounds.width(), imageBounds.height()};
+    // The geometry clips to the image viewport; sampling at image edges must clamp so that
+    // enlarging a small bitmap does not introduce a transparent fringe inside the viewport.
+    pattern->tileModeX = pattern->tileModeY = TileMode::Clamp;
+  } else if (preserveAspectRatio == "none") {
+    pattern->scaleMode = ScaleMode::Stretch;
+  }
 
   auto fill = _document->makeNode<Fill>();
   fill->color = pattern;
@@ -1769,7 +1675,8 @@ Element* SVGParserContext::convertImage(const std::shared_ptr<DOMNode>& element)
   float y = parseLength(getAttribute(element, "y"), _viewBoxHeight);
   float width = parseLength(getAttribute(element, "width"), _viewBoxWidth);
   float height = parseLength(getAttribute(element, "height"), _viewBoxHeight);
-  return buildImageGroup(imageHref, x, y, width, height);
+  return buildImageGroup(imageHref, x, y, width, height,
+                         getAttribute(element, "preserveAspectRatio"));
 }
 LinearGradient* SVGParserContext::convertLinearGradient(const std::shared_ptr<DOMNode>& element,
                                                         const Rect& shapeBounds) {
@@ -1783,27 +1690,28 @@ LinearGradient* SVGParserContext::convertLinearGradient(const std::shared_ptr<DO
   bool useObjectBoundingBox = (gradientUnits == "objectBoundingBox");
 
   // Parse gradient coordinates.
-  float x1 = parseLength(getAttribute(element, "x1", "0%"), 1.0f);
-  float y1 = parseLength(getAttribute(element, "y1", "0%"), 1.0f);
-  float x2 = parseLength(getAttribute(element, "x2", "100%"), 1.0f);
-  float y2 = parseLength(getAttribute(element, "y2", "0%"), 1.0f);
+  float x1 =
+      parseLength(getAttribute(element, "x1", "0%"), useObjectBoundingBox ? 1 : _viewBoxWidth);
+  float y1 =
+      parseLength(getAttribute(element, "y1", "0%"), useObjectBoundingBox ? 1 : _viewBoxHeight);
+  float x2 =
+      parseLength(getAttribute(element, "x2", "100%"), useObjectBoundingBox ? 1 : _viewBoxWidth);
+  float y2 =
+      parseLength(getAttribute(element, "y2", "0%"), useObjectBoundingBox ? 1 : _viewBoxHeight);
 
   // Parse gradientTransform.
   std::string gradientTransform = getAttribute(element, "gradientTransform");
   Matrix transformMatrix = MatrixFromSVGTransform(gradientTransform);
 
-  Point start = useObjectBoundingBox ? Point{shapeBounds.x + x1 * shapeBounds.width,
-                                             shapeBounds.y + y1 * shapeBounds.height}
-                                     : Point{x1, y1};
-  Point end = useObjectBoundingBox ? Point{shapeBounds.x + x2 * shapeBounds.width,
-                                           shapeBounds.y + y2 * shapeBounds.height}
-                                   : Point{x2, y2};
-  gradient->startPoint = transformMatrix.mapPoint(start);
-  gradient->endPoint = transformMatrix.mapPoint(end);
-
-  // SVG gradients are already resolved into absolute coordinates above (the parent container's
-  // (Layer or Group) coordinate space in PAGX), so disable per-geometry fitting instead of
-  // using the default normalized 0-1 space.
+  gradient->startPoint = {x1, y1};
+  gradient->endPoint = {x2, y2};
+  // Preserve the complete paint-space mapping. Transforming only the endpoints changes the
+  // gradient's perpendicular lines under non-uniform scale and skew.
+  gradient->matrix = useObjectBoundingBox
+                         ? Matrix::Translate(shapeBounds.x, shapeBounds.y) *
+                               Matrix::Scale(shapeBounds.width, shapeBounds.height) *
+                               transformMatrix
+                         : transformMatrix;
   gradient->fitsToGeometry = false;
 
   // Parse stops.
@@ -1822,33 +1730,25 @@ RadialGradient* SVGParserContext::convertRadialGradient(const std::shared_ptr<DO
   bool useObjectBoundingBox = (gradientUnits == "objectBoundingBox");
 
   // Parse gradient coordinates.
-  float cx = parseLength(getAttribute(element, "cx", "50%"), 1.0f);
-  float cy = parseLength(getAttribute(element, "cy", "50%"), 1.0f);
-  float r = parseLength(getAttribute(element, "r", "50%"), 1.0f);
+  float cx =
+      parseLength(getAttribute(element, "cx", "50%"), useObjectBoundingBox ? 1 : _viewBoxWidth);
+  float cy =
+      parseLength(getAttribute(element, "cy", "50%"), useObjectBoundingBox ? 1 : _viewBoxHeight);
+  float r = parseLength(
+      getAttribute(element, "r", "50%"),
+      useObjectBoundingBox ? 1 : std::hypot(_viewBoxWidth, _viewBoxHeight) / std::sqrt(2.0f));
 
   // Parse gradientTransform.
   std::string gradientTransform = getAttribute(element, "gradientTransform");
   Matrix transformMatrix = MatrixFromSVGTransform(gradientTransform);
 
-  if (useObjectBoundingBox) {
-    // For objectBoundingBox, convert normalized coordinates to actual coordinates.
-    gradient->center = {shapeBounds.x + cx * shapeBounds.width,
-                        shapeBounds.y + cy * shapeBounds.height};
-    // Radius is scaled by the average of width and height.
-    gradient->radius = r * (shapeBounds.width + shapeBounds.height) / 2.0f;
-  } else {
-    // For userSpaceOnUse, coordinates are in user space.
-    gradient->center = {cx, cy};
-    gradient->radius = r;
-  }
-
-  if (!transformMatrix.isIdentity()) {
-    gradient->matrix = transformMatrix;
-  }
-
-  // SVG gradients are already resolved into absolute coordinates above (the parent container's
-  // (Layer or Group) coordinate space in PAGX), so disable per-geometry fitting instead of
-  // using the default normalized 0-1 space.
+  gradient->center = {cx, cy};
+  gradient->radius = r;
+  gradient->matrix = useObjectBoundingBox
+                         ? Matrix::Translate(shapeBounds.x, shapeBounds.y) *
+                               Matrix::Scale(shapeBounds.width, shapeBounds.height) *
+                               transformMatrix
+                         : transformMatrix;
   gradient->fitsToGeometry = false;
 
   // Parse stops.
@@ -1856,234 +1756,327 @@ RadialGradient* SVGParserContext::convertRadialGradient(const std::shared_ptr<DO
 
   return gradient;
 }
-ImagePattern* SVGParserContext::convertPattern(const std::shared_ptr<DOMNode>& element,
-                                               const Rect& shapeBounds) {
-  auto pattern = _document->makeNode<ImagePattern>();
+std::shared_ptr<DOMNode> SVGParserContext::patternForPaint(const std::string& paint) {
+  auto value = paint == "context-fill"     ? _contextFill
+               : paint == "context-stroke" ? _contextStroke
+                                           : paint;
+  auto found = _defs.find(resolveUrl(value));
+  return found != _defs.end() && found->second->name == "pattern" ? found->second : nullptr;
+}
 
-  pattern->id = getAttribute(element, "id");
-
-  // SVG patterns are already resolved into absolute coordinates via the matrix below (the
-  // parent container's (Layer or Group) coordinate space in PAGX), so skip per-geometry fitting
-  // instead of using the default LetterBox scale mode.
-  pattern->scaleMode = ScaleMode::None;
-
-  // Parse pattern dimensions from SVG attributes.
-  float patternWidth = parseLength(getAttribute(element, "width"), 1.0f);
-  float patternHeight = parseLength(getAttribute(element, "height"), 1.0f);
-
-  // Check patternUnits - determines how pattern x/y/width/height are interpreted.
-  // Default is objectBoundingBox, meaning values are relative to the shape bounds.
-  std::string patternUnitsStr = getAttribute(element, "patternUnits", "objectBoundingBox");
-  bool patternUnitsIsObjectBoundingBox = (patternUnitsStr == "objectBoundingBox");
-
-  // Determine tile mode based on whether pattern covers the full shape.
-  // When patternUnits is objectBoundingBox and width/height are 1.0 (100%),
-  // the pattern covers the entire shape and should not repeat.
-  if (patternUnitsIsObjectBoundingBox && patternWidth >= 1.0f && patternHeight >= 1.0f) {
-    pattern->tileModeX = TileMode::Clamp;
-    pattern->tileModeY = TileMode::Clamp;
-  } else {
-    // Pattern tile is smaller than shape - use repeat mode.
-    pattern->tileModeX = TileMode::Repeat;
-    pattern->tileModeY = TileMode::Repeat;
+Layer* SVGParserContext::convertPatternPaint(const std::shared_ptr<DOMNode>& element,
+                                             const std::shared_ptr<DOMNode>& pattern,
+                                             const InheritedStyle& style, bool stroke, int depth) {
+  constexpr size_t MaxTiles = 16384;
+  if (depth >= MAX_SVG_RECURSION_DEPTH || _effectStack.count(pattern.get())) {
+    _document->errors.push_back("svg: cyclic or excessively nested pattern reference");
+    return nullptr;
   }
-
-  // Check patternContentUnits - determines how pattern content coordinates are interpreted.
-  // Default is userSpaceOnUse, meaning content uses absolute coordinates.
-  std::string contentUnitsStr = getAttribute(element, "patternContentUnits", "userSpaceOnUse");
-  bool contentUnitsIsObjectBoundingBox = (contentUnitsStr == "objectBoundingBox");
-
-  // Look for image reference inside the pattern.
-  auto child = element->getFirstChild();
-  while (child) {
-    if (child->name == "use") {
-      std::string imageId = resolveUrl(getHrefAttribute(child));
-
-      // Find the referenced image in defs.
-      auto imgIt = _elementsById.find(imageId);
-      if (imgIt != _elementsById.end() && imgIt->second->name == "image") {
-        std::string imageHref = getHrefAttribute(imgIt->second);
-
-        // Register the image resource and use the reference pointer.
-        auto imageNode = registerImageResource(imageHref);
-        pattern->image = imageNode;
-
-        // Parse transform on the use element.
-        std::string useTransform = getAttribute(child, "transform");
-        Matrix useMatrix = MatrixFromSVGTransform(useTransform);
-
-        // Construct the complete transformation matrix for the ImagePattern.
-        // In SVG with patternContentUnits="objectBoundingBox", the transformation chain is:
-        //   image pixels → useMatrix → pattern space (0-1) → shapeBounds → screen space
-        //
-        // tgfx ImagePattern matrix maps from screen coordinates to image coordinates.
-        // The tgfx shader internally inverts the matrix we provide, so we should provide
-        // the forward transformation (image pixels to screen pixels).
-        //
-        // Forward transform = T(shapeBounds.origin) * S(shapeBounds.size) * useMatrix
-        //
-        // This means:
-        // 1. useMatrix transforms image pixels to pattern space (0-1 coordinates)
-        // 2. Scale by shapeBounds.size transforms to user space dimensions
-        // 3. Translate by shapeBounds.origin positions the pattern at the shape location
-
-        Matrix forwardMatrix = Matrix::Identity();
-        if (contentUnitsIsObjectBoundingBox) {
-          // Pattern content is in objectBoundingBox coordinates (0-1).
-          // Build the complete forward transform: image pixels → screen pixels
-          forwardMatrix = Matrix::Translate(shapeBounds.x, shapeBounds.y) *
-                          Matrix::Scale(shapeBounds.width, shapeBounds.height) * useMatrix;
-        } else {
-          // Pattern content is in userSpaceOnUse coordinates.
-          // useMatrix transforms image directly to user space, then translate to shape bounds.
-          forwardMatrix = Matrix::Translate(shapeBounds.x, shapeBounds.y) * useMatrix;
+  // Resolve each templated attribute independently. The first non-descriptive child list supplies
+  // the content, including its original computed styles (the browser's paint-server template model).
+  std::vector<std::shared_ptr<DOMNode>> chain;
+  std::unordered_set<const DOMNode*> visited;
+  auto current = pattern;
+  std::shared_ptr<DOMNode> content;
+  while (current) {
+    if (!visited.insert(current.get()).second || chain.size() >= MAX_SVG_RECURSION_DEPTH) {
+      _document->errors.push_back("svg: cyclic or excessively nested pattern template");
+      return nullptr;
+    }
+    chain.push_back(current);
+    if (!content) {
+      for (auto child = current->getFirstChild(); child; child = child->getNextSibling()) {
+        if (child->type == DOMNodeType::Element && child->name != "title" &&
+            child->name != "desc" && child->name != "metadata") {
+          content = current;
+          break;
         }
-
-        pattern->matrix = forwardMatrix;
-      }
-    } else if (child->name == "image") {
-      // Direct image element inside pattern.
-      std::string imageHref = getHrefAttribute(child);
-
-      // Register the image resource and use the reference pointer.
-      auto imageNode = registerImageResource(imageHref);
-      pattern->image = imageNode;
-
-      std::string imageTransform = getAttribute(child, "transform");
-      Matrix imageMatrix = MatrixFromSVGTransform(imageTransform);
-
-      if (contentUnitsIsObjectBoundingBox) {
-        // Image dimensions are 0-1 ratios, scale by shape bounds.
-        pattern->matrix = Matrix::Translate(shapeBounds.x, shapeBounds.y) *
-                          Matrix::Scale(shapeBounds.width, shapeBounds.height) * imageMatrix;
-      } else {
-        // Image dimensions are absolute, translate to shape bounds origin.
-        pattern->matrix = Matrix::Translate(shapeBounds.x, shapeBounds.y) * imageMatrix;
       }
     }
-    child = child->getNextSibling();
+    auto ref = _defs.find(resolveUrl(getHrefAttribute(current)));
+    current = ref != _defs.end() && ref->second->name == "pattern" ? ref->second : nullptr;
+  }
+  if (!content) return nullptr;
+  auto attribute = [&](const std::string& name, const std::string& fallback = "") {
+    for (const auto& item : chain) {
+      auto value = getAttribute(item, name);
+      if (!value.empty()) return value;
+    }
+    return fallback;
+  };
+  const auto& paintValue = stroke ? style.stroke : style.fill;
+  bool contextPaint = paintValue == "context-fill" || paintValue == "context-stroke";
+  auto bounds = contextPaint ? _contextBounds : getShapeBounds(element);
+  float viewportWidth = contextPaint ? _contextViewport.x : _viewBoxWidth;
+  float viewportHeight = contextPaint ? _contextViewport.y : _viewBoxHeight;
+  bool objectUnits = attribute("patternUnits", "objectBoundingBox") == "objectBoundingBox";
+  bool objectContent = attribute("patternContentUnits", "userSpaceOnUse") == "objectBoundingBox";
+  if ((objectUnits || objectContent) && bounds.isEmpty()) return nullptr;
+  float unitW = objectUnits ? 1 : viewportWidth;
+  float unitH = objectUnits ? 1 : viewportHeight;
+  float x = parseLength(attribute("x", "0"), unitW);
+  float y = parseLength(attribute("y", "0"), unitH);
+  float width = parseLength(attribute("width"), unitW);
+  float height = parseLength(attribute("height"), unitH);
+  if (!(width > 0 && height > 0) || !std::isfinite(width) || !std::isfinite(height)) return nullptr;
+  // Resolve tile metrics to user units before applying patternTransform. Unlike gradient vectors,
+  // tiles establish real viewports whose aspect ratio must survive objectBoundingBox conversion.
+  if (objectUnits) {
+    x = bounds.x + x * bounds.width;
+    y = bounds.y + y * bounds.height;
+    width *= bounds.width;
+    height *= bounds.height;
+  }
+  auto tileMatrix = MatrixFromSVGTransform(attribute("patternTransform"));
+  if (contextPaint) {
+    tgfx::Matrix inverse;
+    if (!ToTGFX(_contextPaintTransform).invert(&inverse)) return nullptr;
+    Matrix mapping = {inverse.getScaleX(), inverse.getSkewY(),      inverse.getSkewX(),
+                      inverse.getScaleY(), inverse.getTranslateX(), inverse.getTranslateY()};
+    tileMatrix = mapping * tileMatrix;
+  }
+  auto viewBox = parseViewBox(attribute("viewBox"));
+  Matrix contentMatrix = Matrix::Identity();
+  if (viewBox.size() == 4) {
+    if (viewBox[2] <= 0 || viewBox[3] <= 0) return nullptr;
+    contentMatrix = ComputeViewBoxMatrix(viewBox, width, height, attribute("preserveAspectRatio"));
+  } else {
+    contentMatrix =
+        Matrix::Scale(objectContent ? bounds.width : 1, objectContent ? bounds.height : 1);
   }
 
-  return pattern;
-}
-static bool IsPaintNode(NodeType type) {
-  return type == NodeType::Fill || type == NodeType::Stroke;
+  // The mask retains the original fill-rule or the full stroke geometry, including caps, joins
+  // and calibrated dashes. Its opacity is one; paint opacity belongs on the composited tiles.
+  auto mask = _document->makeNode<Layer>();
+  mask->id = generateUniqueId("patternClip");
+  mask->visible = false;
+  mask->includeInLayout = false;
+  auto maskStyle = style;
+  maskStyle.fill = stroke ? "none" : "white";
+  maskStyle.stroke = stroke ? "white" : "none";
+  convertChildren(element, mask->contents, maskStyle);
+  auto coverage = geometryPath(element);
+  bool hasPainter = false;
+  for (auto item : mask->contents) {
+    if (item->nodeType() == NodeType::Fill) {
+      auto painter = static_cast<Fill*>(item);
+      painter->id.clear();
+      painter->alpha = 1;
+      hasPainter = true;
+    } else if (item->nodeType() == NodeType::Stroke) {
+      auto painter = static_cast<Stroke*>(item);
+      painter->id.clear();
+      painter->alpha = 1;
+      tgfx::Stroke outline(painter->width, ToTGFX(painter->cap), ToTGFX(painter->join),
+                           painter->miterLimit);
+      outline.applyToPath(&coverage);
+      hasPainter = true;
+    }
+  }
+  if (!hasPainter || coverage.isEmpty()) return nullptr;
+  tgfx::Matrix inverse;
+  if (!ToTGFX(tileMatrix).invert(&inverse)) return nullptr;
+  auto area = inverse.mapRect(coverage.computeTightBounds());
+  double firstX = std::floor((static_cast<double>(area.left) - x) / width);
+  double firstY = std::floor((static_cast<double>(area.top) - y) / height);
+  double columns = std::ceil((static_cast<double>(area.right) - x) / width) - firstX;
+  double rows = std::ceil((static_cast<double>(area.bottom) - y) / height) - firstY;
+  if (!std::isfinite(firstX) || !std::isfinite(firstY) || !std::isfinite(columns * rows) ||
+      columns < 0 || rows < 0 || columns * rows > MaxTiles - _patternTileCount) {
+    _document->errors.push_back("svg: pattern tile expansion limit exceeded");
+    return nullptr;
+  }
+  _patternTileCount += static_cast<size_t>(columns * rows);
+  auto result = _document->makeNode<Layer>();
+  auto tiles = _document->makeNode<Layer>();
+  tiles->mask = mask;
+  tiles->maskType = MaskType::Alpha;
+  const auto& opacity = stroke ? style.strokeOpacity : style.fillOpacity;
+  tiles->alpha = opacity.empty() ? 1 : parseLength(opacity, 1);
+  result->children = {mask, tiles};
+  SVGValueScope<float> widthScope(_viewBoxWidth);
+  SVGValueScope<float> heightScope(_viewBoxHeight);
+  _viewBoxWidth = viewBox.size() == 4 ? viewBox[2] : objectContent ? 1 : viewportWidth;
+  _viewBoxHeight = viewBox.size() == 4 ? viewBox[3] : objectContent ? 1 : viewportHeight;
+  _effectStack.insert(pattern.get());
+  auto patternStyle = definitionStyle(content);
+  if (getAttribute(pattern, "overflow") == "visible") {
+    // SVG 2 leaves overflow outside pattern tiles undefined. Use deterministic clipped tiles
+    // instead of an unbounded expansion, and surface the limitation to the importer caller.
+    _document->errors.push_back("svg: visible pattern overflow is clipped to the tile viewport");
+  }
+  for (size_t row = 0; row < static_cast<size_t>(rows); ++row) {
+    for (size_t column = 0; column < static_cast<size_t>(columns); ++column) {
+      if (_document->nodes.size() > 200000) {
+        _document->errors.push_back("svg: pattern node expansion limit exceeded");
+        _effectStack.erase(pattern.get());
+        _patternTileCount = MaxTiles;
+        return nullptr;
+      }
+      auto tile = _document->makeNode<Layer>();
+      tile->matrix =
+          tileMatrix * Matrix::Translate(static_cast<float>(x + (firstX + column) * width),
+                                         static_cast<float>(y + (firstY + row) * height));
+      tile->width = width;
+      tile->height = height;
+      tile->hasScrollRect = true;
+      tile->scrollRect = Rect::MakeXYWH(0, 0, width, height);
+      auto tileContent = _document->makeNode<Layer>();
+      tileContent->matrix = contentMatrix;
+      SVGValueScope<Matrix> contextScope(_contextPaintTransform);
+      _contextPaintTransform = _contextPaintTransform * tile->matrix * contentMatrix;
+      for (auto child = content->getFirstChild(); child; child = child->getNextSibling()) {
+        auto converted = convertToLayer(child, patternStyle, depth + 1);
+        if (converted) tileContent->children.push_back(converted);
+      }
+      tile->children.push_back(tileContent);
+      tiles->children.push_back(tile);
+    }
+  }
+  _effectStack.erase(pattern.get());
+  return result;
 }
 
-// A clipPath only contributes geometry; SVG ignores the paint declared inside it. PAGX masks are
-// alpha based, so a clip shape with "fill: none" would render nothing and hide the whole masked
-// layer. Give every geometry set an opaque fill before it becomes a mask.
-static void EnsureOpaqueClipFill(const std::shared_ptr<PAGXDocument>& document,
-                                 std::vector<Element*>& elements) {
-  bool hasPaint = false;
-  bool hasGeometry = false;
-  for (auto* element : elements) {
-    if (element == nullptr) {
+InheritedStyle SVGParserContext::definitionStyle(const std::shared_ptr<DOMNode>& element,
+                                                 int depth) {
+  if (depth >= MAX_SVG_RECURSION_DEPTH) return {};
+  auto parent = _parents.find(element.get());
+  auto inherited =
+      parent == _parents.end() ? InheritedStyle{} : definitionStyle(parent->second, depth + 1);
+  return computeInheritedStyle(element, inherited);
+}
+
+// An origin-aligned rectangular clip can use a scrollRect without shifting the content.
+Rect SVGParserContext::getOriginClipRect(const std::shared_ptr<DOMNode>& clip) {
+  auto shape = clip->getFirstChild();
+  if (!shape || shape->name != "rect" || shape->getNextSibling() || shape->getFirstChild() ||
+      getAttribute(clip, "clipPathUnits", "userSpaceOnUse") != "userSpaceOnUse") {
+    return {};
+  }
+  for (const auto& node : {clip, shape}) {
+    if (!getAttribute(node, "transform").empty() ||
+        getAttribute(node, "clip-path", "none") != "none" ||
+        getAttribute(node, "display") == "none" || getAttribute(node, "visibility") == "hidden" ||
+        _smilAnimations.count(node.get())) {
+      return {};
+    }
+  }
+  tgfx::Rect bounds = {};
+  if (!geometryPath(shape).isRect(&bounds) || bounds.left != 0 || bounds.top != 0) return {};
+  return FromTGFX(bounds);
+}
+
+Layer* SVGParserContext::applyMaskReferences(Layer* layer, const std::shared_ptr<DOMNode>& element,
+                                             int depth) {
+  // Filter the source first, then clip, then mask, and finally apply group opacity. Each effect
+  // instance and its owner share a parent coordinate system, including singular/reflected CTMs.
+  // A definition is a template: sharing its Layer would give it multiple owners in tgfx.
+  for (const char* property : {"clip-path", "mask"}) {
+    if (_convertingClipPath && std::strcmp(property, "mask") == 0) continue;
+    auto ref = _defs.find(resolveUrl(getAttribute(element, property)));
+    if (ref == _defs.end()) continue;
+    bool isClip = std::strcmp(property, "clip-path") == 0;
+    if (ref->second->name != (isClip ? "clipPath" : "mask")) continue;
+    if (_effectStack.count(ref->second.get()) || depth >= MAX_SVG_RECURSION_DEPTH) {
+      _document->errors.push_back("svg: cyclic or excessively nested " + std::string(property));
+      layer->visible = false;
       continue;
     }
-    if (IsPaintNode(element->nodeType())) {
-      hasPaint = true;
-    } else if (element->nodeType() == NodeType::Group) {
-      auto* group = static_cast<Group*>(element);
-      EnsureOpaqueClipFill(document, group->elements);
-    } else {
-      hasGeometry = true;
+    if (isClip && !layer->hasScrollRect && layer->filters.empty() && layer->styles.empty()) {
+      const auto rect = getOriginClipRect(ref->second);
+      if (!rect.isEmpty()) {
+        layer->hasScrollRect = true;
+        layer->scrollRect = rect;
+        if (std::isnan(layer->width)) layer->width = rect.width;
+        if (std::isnan(layer->height)) layer->height = rect.height;
+        continue;
+      }
     }
+    auto mask = convertMaskElement(ref->second, getShapeBounds(element), depth + 1);
+    auto wrapper = _document->makeNode<Layer>();
+    wrapper->id = std::move(layer->id);
+    wrapper->matrix = layer->matrix;
+    wrapper->alpha = layer->alpha;
+    wrapper->blendMode = layer->blendMode;
+    layer->matrix = Matrix::Identity();
+    layer->alpha = 1;
+    layer->blendMode = BlendMode::Normal;
+    layer->mask = mask;
+    layer->maskType = isClip || getAttribute(ref->second, "mask-type") == "alpha"
+                          ? MaskType::Alpha
+                          : MaskType::Luminance;
+    wrapper->children = {mask, layer};
+    layer = wrapper;
   }
-  if (!hasGeometry || hasPaint) {
-    return;
-  }
-  auto* fill = document->makeNode<Fill>();
-  auto* color = document->makeNode<SolidColor>();
-  color->color = {1, 1, 1, 1, ColorSpace::SRGB};
-  fill->color = color;
-  elements.push_back(fill);
-}
-
-static void EnsureOpaqueClipMaskFill(const std::shared_ptr<PAGXDocument>& document, Layer* layer) {
-  if (layer == nullptr) {
-    return;
-  }
-  for (auto* child : layer->children) {
-    EnsureOpaqueClipMaskFill(document, child);
-  }
-  EnsureOpaqueClipFill(document, layer->contents);
+  return layer;
 }
 
 Layer* SVGParserContext::convertMaskElement(const std::shared_ptr<DOMNode>& maskElement,
-                                            const InheritedStyle& parentStyle) {
+                                            const Rect& bounds, int depth) {
+  bool isClip = maskElement->name == "clipPath";
   auto maskLayer = _document->makeNode<Layer>();
-  maskLayer->id = getAttribute(maskElement, "id");
-  maskLayer->name = maskLayer->id;
-  maskLayer->visible = false;
-
-  // Compute inherited style from the mask element itself (it may have fill="white" etc.).
-  InheritedStyle maskStyle = computeInheritedStyle(maskElement, parentStyle);
-
-  // Parse mask contents recursively.
-  parseMaskChildren(maskElement, maskLayer, maskStyle, Matrix::Identity());
-
-  parseCustomData(maskElement, maskLayer);
-
-  return maskLayer;
-}
-void SVGParserContext::parseMaskChildren(const std::shared_ptr<DOMNode>& parent, Layer* maskLayer,
-                                         const InheritedStyle& parentStyle,
-                                         const Matrix& parentMatrix) {
-  auto child = parent->getFirstChild();
-  while (child) {
-    if (child->name == "rect" || child->name == "circle" || child->name == "ellipse" ||
-        child->name == "path" || child->name == "polygon" || child->name == "polyline" ||
-        child->name == "use" || child->name == "image") {
-      InheritedStyle inheritedStyle = computeInheritedStyle(child, parentStyle);
-      std::string transformStr = getAttribute(child, "transform");
-      Matrix combinedMatrix = parentMatrix;
-      if (!transformStr.empty()) {
-        combinedMatrix = combinedMatrix * MatrixFromSVGTransform(transformStr);
-      }
-      bool hasTransform = !combinedMatrix.isIdentity();
-      if (hasTransform) {
-        auto subLayer = _document->makeNode<Layer>();
-        subLayer->matrix = combinedMatrix;
-        convertChildren(child, subLayer->contents, inheritedStyle);
-        maskLayer->children.push_back(subLayer);
-        // Mask content can carry SMIL animations; registering the host layer is required for
-        // those animations to bind.
-        registerAnimatedElement(child, subLayer);
-      } else {
-        // Each SVG shape carries its own paint, so wrap it in a Group to isolate the fill/stroke.
-        // Otherwise multiple shapes sharing the mask layer's flat contents list would let a later
-        // shape's Fill paint all preceding geometry (e.g. a white rect followed by black holes
-        // would collapse into an all-black mask, blanking a luminance mask).
-        auto group = _document->makeNode<Group>();
-        convertChildren(child, group->elements, inheritedStyle);
-        if (!group->elements.empty()) {
-          // Every mask shape goes through a child layer, animated or not. The runtime draws the
-          // layer's own contents before its children, so mixing the two paths for one mask reverses
-          // the SVG paint order (a later black rect would cover an earlier white circle).
-          auto subLayer = _document->makeNode<Layer>();
-          if (_smilAnimations.count(child.get()) > 0) {
-            // Path/Stroke are put directly into the layer: an intermediate Group prevents stroke
-            // channels from resolving their host element.
-            convertChildren(child, subLayer->contents, inheritedStyle);
-            registerAnimatedElement(child, subLayer);
-          } else {
-            subLayer->contents.push_back(group);
-          }
-          maskLayer->children.push_back(subLayer);
-        }
-      }
-    } else if (child->name == "g") {
-      InheritedStyle inheritedStyle = computeInheritedStyle(child, parentStyle);
-      std::string groupTransform = getAttribute(child, "transform");
-      Matrix combinedMatrix = parentMatrix;
-      if (!groupTransform.empty()) {
-        combinedMatrix = combinedMatrix * MatrixFromSVGTransform(groupTransform);
-      }
-      parseMaskChildren(child, maskLayer, inheritedStyle, combinedMatrix);
-    }
-    child = child->getNextSibling();
+  maskLayer->id = generateUniqueId(isClip ? "clip" : "mask");
+  maskLayer->name = getAttribute(maskElement, "id");
+  // The mask and owner share a dedicated parent. The reference prevents the mask from
+  // painting on its own, and consumers can use its visible flag to enable masking.
+  maskLayer->includeInLayout = false;
+  bool objectContent = getAttribute(maskElement, isClip ? "clipPathUnits" : "maskContentUnits",
+                                    "userSpaceOnUse") == "objectBoundingBox";
+  auto content = _document->makeNode<Layer>();
+  if (objectContent) {
+    if (bounds.isEmpty()) return maskLayer;
+    content->matrix =
+        Matrix::Translate(bounds.x, bounds.y) * Matrix::Scale(bounds.width, bounds.height);
   }
+  content->matrix =
+      content->matrix * MatrixFromSVGTransform(getAttribute(maskElement, "transform"));
+  Layer* contentParent = maskLayer;
+  if (!isClip) {
+    bool objectRegion =
+        getAttribute(maskElement, "maskUnits", "objectBoundingBox") == "objectBoundingBox";
+    float unitW = objectRegion ? 1 : _viewBoxWidth;
+    float unitH = objectRegion ? 1 : _viewBoxHeight;
+    float x = parseLength(getAttribute(maskElement, "x", "-10%"), unitW);
+    float y = parseLength(getAttribute(maskElement, "y", "-10%"), unitH);
+    float width = parseLength(getAttribute(maskElement, "width", "120%"), unitW);
+    float height = parseLength(getAttribute(maskElement, "height", "120%"), unitH);
+    if (objectRegion) {
+      x = bounds.x + x * bounds.width;
+      y = bounds.y + y * bounds.height;
+      width *= bounds.width;
+      height *= bounds.height;
+    }
+    if (width <= 0 || height <= 0) return maskLayer;
+    // scrollRect changes the local origin as well as clipping. Use a zero-origin viewport
+    // translated to the mask region, and counter-translate its content.
+    // tgfx draws a mask root directly, bypassing drawChild's scroll-rect clip. Keep the region
+    // on a child, with an explicit rect because the mask subtree is excluded from layout.
+    contentParent = _document->makeNode<Layer>();
+    contentParent->matrix = Matrix::Translate(x, y);
+    contentParent->width = width;
+    contentParent->height = height;
+    contentParent->hasScrollRect = true;
+    contentParent->scrollRect = Rect::MakeXYWH(0, 0, width, height);
+    maskLayer->children.push_back(contentParent);
+    content->matrix = Matrix::Translate(-x, -y) * content->matrix;
+  }
+  float savedWidth = _viewBoxWidth;
+  float savedHeight = _viewBoxHeight;
+  bool savedClip = _convertingClipPath;
+  if (objectContent) _viewBoxWidth = _viewBoxHeight = 1;
+  _convertingClipPath = isClip;
+  _effectStack.insert(maskElement.get());
+  auto style = definitionStyle(maskElement);
+  for (auto child = maskElement->getFirstChild(); child; child = child->getNextSibling()) {
+    auto converted = convertToLayer(child, style, depth + 1);
+    if (converted != nullptr) content->children.push_back(converted);
+  }
+  _effectStack.erase(maskElement.get());
+  _viewBoxWidth = savedWidth;
+  _viewBoxHeight = savedHeight;
+  _convertingClipPath = savedClip;
+  contentParent->children.push_back(content);
+  return maskLayer;
 }
 bool SVGParserContext::convertFilterElement(const std::shared_ptr<DOMNode>& filterElement,
                                             std::vector<LayerFilter*>& filters,
@@ -2096,15 +2089,24 @@ bool SVGParserContext::convertFilterElement(const std::shared_ptr<DOMNode>& filt
 void SVGParserContext::addFillStroke(const std::shared_ptr<DOMNode>& element,
                                      std::vector<Element*>& contents,
                                      const InheritedStyle& inheritedStyle, bool includeFill) {
+  if (_convertingClipPath) {
+    auto fill = _document->makeNode<Fill>();
+    auto color = _document->makeNode<SolidColor>();
+    color->color = {1, 1, 1, 1};
+    fill->color = color;
+    fill->fillRule = inheritedStyle.clipRule == "evenodd" ? FillRule::EvenOdd : FillRule::Winding;
+    contents.push_back(fill);
+    return;
+  }
   // Lazily compute shape bounds only when needed (for gradient/pattern references).
   bool boundsComputed = false;
   Rect shapeBounds = {};
 
-  // Determine effective fill value (element attribute overrides inherited).
-  std::string fill = getAttribute(element, "fill");
-  if (fill.empty()) {
-    fill = inheritedStyle.fill;
-  }
+  // Use the resolved paint so pattern masks can override the element's authored fill.
+  std::string fill = inheritedStyle.fill;
+  bool contextFill = fill == "context-fill" || fill == "context-stroke";
+  if (fill == "context-fill") fill = _contextFill;
+  if (fill == "context-stroke") fill = _contextStroke;
 
   // Determine the effective fill-rule once so it applies to every fill branch below. Inside a
   // <clipPath> the winding rule is carried by `clip-rule` rather than `fill-rule`, and a clip
@@ -2123,6 +2125,9 @@ void SVGParserContext::addFillStroke(const std::shared_ptr<DOMNode>& element,
   // deterministic painter ids so the pre-resolve animation objects can target its Fill / Stroke by
   // string. Empty when the shape has no id (the common static case), which leaves the node id blank.
   std::string elementId = getAttribute(element, "id");
+  if ((!_effectStack.empty() || !_useStack.empty()) && !elementId.empty()) {
+    elementId = generateUniqueId(elementId + "_");
+  }
   std::string fillId = elementId.empty() ? std::string() : elementId + "__fill";
   std::string strokeId = elementId.empty() ? std::string() : elementId + "__stroke";
 
@@ -2148,7 +2153,7 @@ void SVGParserContext::addFillStroke(const std::shared_ptr<DOMNode>& element,
         shapeBounds = getShapeBounds(element);
         boundsComputed = true;
       }
-      fillNode->color = getColorSourceForRef(refId, shapeBounds);
+      fillNode->color = getColorSourceForRef(refId, shapeBounds, contextFill);
       // Apply fill-opacity even for url() fills.
       std::string fillOpacity = getAttribute(element, "fill-opacity");
       if (fillOpacity.empty()) {
@@ -2158,7 +2163,7 @@ void SVGParserContext::addFillStroke(const std::shared_ptr<DOMNode>& element,
         fillNode->alpha = strtof(fillOpacity.c_str(), nullptr);
       }
       fillNode->fillRule = effectiveFillRule;
-      contents.push_back(fillNode);
+      if (fillNode->color != nullptr) contents.push_back(fillNode);
     } else {
       auto fillNode = _document->makeNode<Fill>();
       fillNode->id = fillId;
@@ -2184,11 +2189,11 @@ void SVGParserContext::addFillStroke(const std::shared_ptr<DOMNode>& element,
     }
   }
 
-  // Determine effective stroke value (element attribute overrides inherited).
-  std::string stroke = getAttribute(element, "stroke");
-  if (stroke.empty()) {
-    stroke = inheritedStyle.stroke;
-  }
+  // Pattern masks and separate fill/stroke layers can override the resolved stroke.
+  std::string stroke = inheritedStyle.stroke;
+  bool contextStroke = stroke == "context-fill" || stroke == "context-stroke";
+  if (stroke == "context-fill") stroke = _contextFill;
+  if (stroke == "context-stroke") stroke = _contextStroke;
 
   if (!stroke.empty() && stroke != "none") {
     // Check stroke width first. A zero-width stroke is invisible and should be skipped.
@@ -2224,7 +2229,7 @@ void SVGParserContext::addFillStroke(const std::shared_ptr<DOMNode>& element,
         shapeBounds = getShapeBounds(element);
         boundsComputed = true;
       }
-      strokeNode->color = getColorSourceForRef(refId, shapeBounds);
+      strokeNode->color = getColorSourceForRef(refId, shapeBounds, contextStroke);
     } else {
       // Convert color to SolidColor for PAGX compatibility.
       // SolidColor is always inlined (no id).
@@ -2352,7 +2357,7 @@ void SVGParserContext::addFillStroke(const std::shared_ptr<DOMNode>& element,
       }
     }
 
-    contents.push_back(strokeNode);
+    if (strokeNode->color != nullptr) contents.push_back(strokeNode);
   }
 }
 // Text box estimation for objectBoundingBox paints: no font metrics are available at import time,
@@ -2409,80 +2414,9 @@ static float CollectTextAdvanceEm(const std::shared_ptr<DOMNode>& node) {
 }
 
 Rect SVGParserContext::getShapeBounds(const std::shared_ptr<DOMNode>& element) {
-  const auto& tag = element->name;
-
-  if (tag == "rect") {
-    float x = parseLength(getAttribute(element, "x"), _viewBoxWidth);
-    float y = parseLength(getAttribute(element, "y"), _viewBoxHeight);
-    float width = parseLength(getAttribute(element, "width"), _viewBoxWidth);
-    float height = parseLength(getAttribute(element, "height"), _viewBoxHeight);
-    return Rect::MakeXYWH(x, y, width, height);
-  }
-
-  if (tag == "circle") {
-    float cx = parseLength(getAttribute(element, "cx"), _viewBoxWidth);
-    float cy = parseLength(getAttribute(element, "cy"), _viewBoxHeight);
-    float r = parseLength(getAttribute(element, "r"), _viewBoxWidth);
-    return Rect::MakeXYWH(cx - r, cy - r, r * 2, r * 2);
-  }
-
-  if (tag == "ellipse") {
-    float cx = parseLength(getAttribute(element, "cx"), _viewBoxWidth);
-    float cy = parseLength(getAttribute(element, "cy"), _viewBoxHeight);
-    float rx = parseLength(getAttribute(element, "rx"), _viewBoxWidth);
-    float ry = parseLength(getAttribute(element, "ry"), _viewBoxHeight);
-    return Rect::MakeXYWH(cx - rx, cy - ry, rx * 2, ry * 2);
-  }
-
-  if (tag == "line") {
-    float x1 = parseLength(getAttribute(element, "x1"), _viewBoxWidth);
-    float y1 = parseLength(getAttribute(element, "y1"), _viewBoxHeight);
-    float x2 = parseLength(getAttribute(element, "x2"), _viewBoxWidth);
-    float y2 = parseLength(getAttribute(element, "y2"), _viewBoxHeight);
-    float minX = std::min(x1, x2);
-    float minY = std::min(y1, y2);
-    float maxX = std::max(x1, x2);
-    float maxY = std::max(y1, y2);
-    return Rect::MakeXYWH(minX, minY, maxX - minX, maxY - minY);
-  }
-
-  if (tag == "path") {
-    std::string d = getAttribute(element, "d");
-    if (!d.empty()) {
-      auto pathData = PathDataFromSVGString(d);
-      return pathData.getBounds();
-    }
-  }
-
-  // For polyline and polygon, parse points and compute bounds.
-  if (tag == "polyline" || tag == "polygon") {
-    std::string pointsStr = getAttribute(element, "points");
-    if (!pointsStr.empty()) {
-      auto pathData = parsePoints(pointsStr, tag == "polygon");
-      return pathData.getBounds();
-    }
-  }
-
-  // For use element, get bounds of the referenced element and apply x/y offset.
-  if (tag == "use") {
-    std::string refId = resolveUrl(getHrefAttribute(element));
-    if (refId.empty() || _useStack.count(refId) > 0) {
-      return Rect::MakeXYWH(0, 0, 0, 0);
-    }
-    auto it = _elementsById.find(refId);
-    if (it != _elementsById.end()) {
-      _useStack.insert(refId);
-      Rect refBounds = getShapeBounds(it->second);
-      _useStack.erase(refId);
-      float x = parseLength(getAttribute(element, "x"), _viewBoxWidth);
-      float y = parseLength(getAttribute(element, "y"), _viewBoxHeight);
-      return Rect::MakeXYWH(refBounds.x + x, refBounds.y + y, refBounds.width, refBounds.height);
-    }
-  }
-
   // Text has no geometry branch of its own: without an estimate the box stays empty and an
   // objectBoundingBox gradient or pattern collapses onto a single point.
-  if (tag == "text") {
+  if (element->name == "text") {
     float x = parseLength(getAttribute(element, "x"), _viewBoxWidth);
     const float y = parseLength(getAttribute(element, "y"), _viewBoxHeight);
     std::string fontSizeStr = getAttribute(element, "font-size");
@@ -2501,13 +2435,45 @@ Rect SVGParserContext::getShapeBounds(const std::shared_ptr<DOMNode>& element) {
     return Rect::MakeXYWH(x, y - fontSize, width, fontSize * 1.2f);
   }
 
-  return Rect::MakeXYWH(0, 0, 0, 0);
+  // SVG objectBoundingBox excludes stroke, filters and clipping. Evaluate curve extrema in the
+  // owner's local coordinates; PathData::getBounds() intentionally remains a control-point box.
+  return FromTGFX(geometryPath(element).computeTightBounds());
 }
-float SVGParserContext::computePathTotalLength(const std::shared_ptr<DOMNode>& element) {
+tgfx::Path SVGParserContext::geometryPath(const std::shared_ptr<DOMNode>& element, int depth) {
   const auto& tag = element->name;
   tgfx::Path path = {};
-
-  if (tag == "path") {
+  if (depth >= MAX_SVG_RECURSION_DEPTH || getAttribute(element, "display") == "none") return path;
+  if (tag == "g" || tag == "symbol" || tag == "svg") {
+    for (auto child = element->getFirstChild(); child; child = child->getNextSibling()) {
+      auto childPath = geometryPath(child, depth + 1);
+      childPath.transform(ToTGFX(MatrixFromSVGTransform(getAttribute(child, "transform"))));
+      path.addPath(childPath);
+    }
+  } else if (tag == "use") {
+    auto refId = resolveUrl(getHrefAttribute(element));
+    auto ref = _elementsById.find(refId);
+    if (ref != _elementsById.end() && _useStack.count(refId) == 0) {
+      _useStack.insert(refId);
+      auto matrix = Matrix::Translate(parseLength(getAttribute(element, "x"), _viewBoxWidth),
+                                      parseLength(getAttribute(element, "y"), _viewBoxHeight));
+      auto viewBox = parseViewBox(getAttribute(ref->second, "viewBox"));
+      if ((ref->second->name == "symbol" || ref->second->name == "svg") && viewBox.size() == 4 &&
+          viewBox[2] > 0 && viewBox[3] > 0) {
+        auto width =
+            parseLength(getAttribute(element, "width", getAttribute(ref->second, "width", "100%")),
+                        _viewBoxWidth);
+        auto height = parseLength(
+            getAttribute(element, "height", getAttribute(ref->second, "height", "100%")),
+            _viewBoxHeight);
+        matrix = matrix * ComputeViewBoxMatrix(viewBox, width, height,
+                                               getAttribute(ref->second, "preserveAspectRatio"));
+      }
+      path = geometryPath(ref->second, depth + 1);
+      matrix = matrix * MatrixFromSVGTransform(getAttribute(ref->second, "transform"));
+      path.transform(ToTGFX(matrix));
+      _useStack.erase(refId);
+    }
+  } else if (tag == "path") {
     std::string d = getAttribute(element, "d");
     if (!d.empty()) {
       path = ToTGFX(PathDataFromSVGString(d));
@@ -2550,7 +2516,11 @@ float SVGParserContext::computePathTotalLength(const std::shared_ptr<DOMNode>& e
     }
     path.addRoundRect(tgfx::Rect::MakeXYWH(x, y, width, height), rx, ry);
   }
+  return path;
+}
 
+float SVGParserContext::computePathTotalLength(const std::shared_ptr<DOMNode>& element) {
+  auto path = geometryPath(element);
   if (path.isEmpty()) {
     return 0.0f;
   }
@@ -2567,13 +2537,22 @@ float SVGParserContext::computePathTotalLength(const std::shared_ptr<DOMNode>& e
 InheritedStyle SVGParserContext::computeInheritedStyle(const std::shared_ptr<DOMNode>& element,
                                                        const InheritedStyle& parentStyle) {
   InheritedStyle style = parentStyle;
+  auto marker = getAttribute(element, "marker");
+  if (!marker.empty() && marker != "inherit" && marker != "unset") {
+    style.markerStart = style.markerMid = style.markerEnd = marker;
+  }
 
   static const std::pair<const char*, std::string InheritedStyle::*> StyleProperties[] = {
+      {"color", &InheritedStyle::color},
       {"fill", &InheritedStyle::fill},
       {"stroke", &InheritedStyle::stroke},
       {"fill-opacity", &InheritedStyle::fillOpacity},
       {"stroke-opacity", &InheritedStyle::strokeOpacity},
       {"fill-rule", &InheritedStyle::fillRule},
+      {"clip-rule", &InheritedStyle::clipRule},
+      {"marker-start", &InheritedStyle::markerStart},
+      {"marker-mid", &InheritedStyle::markerMid},
+      {"marker-end", &InheritedStyle::markerEnd},
       {"stroke-dasharray", &InheritedStyle::strokeDasharray},
       {"stroke-dashoffset", &InheritedStyle::strokeDashoffset},
       {"stroke-width", &InheritedStyle::strokeWidth},
@@ -2584,6 +2563,7 @@ InheritedStyle SVGParserContext::computeInheritedStyle(const std::shared_ptr<DOM
       {"font-size", &InheritedStyle::fontSize},
       {"font-weight", &InheritedStyle::fontWeight},
       {"font-style", &InheritedStyle::fontStyle},
+      {"font-stretch", &InheritedStyle::fontStretch},
       {"letter-spacing", &InheritedStyle::letterSpacing},
       {"text-anchor", &InheritedStyle::textAnchor},
   };
@@ -2596,19 +2576,6 @@ InheritedStyle SVGParserContext::computeInheritedStyle(const std::shared_ptr<DOM
   }
 
   return style;
-}
-
-static void RestoreMaskLayerVisibility(Layer* layer) {
-  if (layer == nullptr) {
-    return;
-  }
-  if (layer->mask != nullptr) {
-    layer->mask->visible = true;
-    RestoreMaskLayerVisibility(layer->mask);
-  }
-  for (auto* child : layer->children) {
-    RestoreMaskLayerVisibility(child);
-  }
 }
 
 // Parse CSS Color Level 4 color() function: color(display-p3 r g b) or color(display-p3 r g b / a).
@@ -3480,6 +3447,7 @@ void SVGParserContext::collectAllIds(const std::shared_ptr<DOMNode>& node) {
   // Recursively collect from children.
   auto child = node->getFirstChild();
   while (child) {
+    _parents[child.get()] = node;
     collectAllIds(child);
     child = child->getNextSibling();
   }
@@ -3550,7 +3518,7 @@ void SVGParserContext::parseCustomData(const std::shared_ptr<DOMNode>& element, 
   }
 }
 ColorSource* SVGParserContext::getColorSourceForRef(const std::string& refId,
-                                                    const Rect& shapeBounds) {
+                                                    const Rect& shapeBounds, bool contextPaint) {
   auto defIt = _defs.find(refId);
   if (defIt == _defs.end()) {
     return nullptr;
@@ -3558,6 +3526,13 @@ ColorSource* SVGParserContext::getColorSourceForRef(const std::string& refId,
 
   const auto& defNode = defIt->second;
   const auto& defName = defNode->name;
+  SVGValueScope<float> widthScope(_viewBoxWidth);
+  SVGValueScope<float> heightScope(_viewBoxHeight);
+  if (contextPaint) {
+    _viewBoxWidth = _contextViewport.x;
+    _viewBoxHeight = _contextViewport.y;
+  }
+  const auto& bounds = contextPaint ? _contextBounds : shapeBounds;
 
   // Check if this reference is used multiple times.
   int refCount = 0;
@@ -3565,6 +3540,7 @@ ColorSource* SVGParserContext::getColorSourceForRef(const std::string& refId,
   if (countIt != _colorSourceRefCount.end()) {
     refCount = countIt->second;
   }
+  if (contextPaint) refCount = 1;
 
   // Don't cache gradients/patterns that use objectBoundingBox units, because their coordinates
   // depend on the referencing shape's bounds and differ for each usage.
@@ -3580,9 +3556,12 @@ ColorSource* SVGParserContext::getColorSourceForRef(const std::string& refId,
     }
   }
 
-  // If refCount > 1, check if we already created a resource for this ref.
+  // User-space percentages are relative to the current viewport, which may differ between uses.
+  auto cacheKey =
+      refId + ":" + std::to_string(_viewBoxWidth) + ":" + std::to_string(_viewBoxHeight);
+  // If refCount > 1, check if we already created a resource for this ref and viewport.
   if (refCount > 1) {
-    auto cacheIt = _colorSourceCache.find(refId);
+    auto cacheIt = _colorSourceCache.find(cacheKey);
     if (cacheIt != _colorSourceCache.end()) {
       return cacheIt->second;
     }
@@ -3591,22 +3570,36 @@ ColorSource* SVGParserContext::getColorSourceForRef(const std::string& refId,
   // Convert the SVG def to a ColorSource.
   ColorSource* colorSource = nullptr;
   if (defName == "linearGradient") {
-    colorSource = convertLinearGradient(defNode, shapeBounds);
+    colorSource = convertLinearGradient(defNode, bounds);
   } else if (defName == "radialGradient") {
-    colorSource = convertRadialGradient(defNode, shapeBounds);
+    colorSource = convertRadialGradient(defNode, bounds);
   } else if (defName == "pattern") {
-    colorSource = convertPattern(defNode, shapeBounds);
+    _document->errors.push_back("svg: pattern paint on this geometry requires vector expansion");
+    return nullptr;
   }
 
   if (!colorSource) {
     return nullptr;
+  }
+  if (contextPaint) {
+    tgfx::Matrix inverse;
+    if (!ToTGFX(_contextPaintTransform).invert(&inverse)) return nullptr;
+    Matrix matrix = {inverse.getScaleX(), inverse.getSkewY(),      inverse.getSkewX(),
+                     inverse.getScaleY(), inverse.getTranslateX(), inverse.getTranslateY()};
+    if (defName == "linearGradient" || defName == "radialGradient") {
+      auto gradient = static_cast<Gradient*>(colorSource);
+      gradient->matrix = matrix * gradient->matrix;
+    } else if (defName == "pattern") {
+      auto pattern = static_cast<ImagePattern*>(colorSource);
+      pattern->matrix = matrix * pattern->matrix;
+    }
   }
 
   parseCustomData(defNode, colorSource);
 
   if (refCount > 1) {
     colorSource->id = generateColorSourceId();
-    _colorSourceCache[refId] = colorSource;
+    _colorSourceCache[cacheKey] = colorSource;
   } else {
     colorSource->id.clear();
   }
@@ -3671,7 +3664,7 @@ void SVGParserContext::collectSMILAnimations(const std::shared_ptr<DOMNode>& nod
 }
 
 std::string SVGParserContext::registerAnimatedElement(const std::shared_ptr<DOMNode>& element,
-                                                      Layer* layer) {
+                                                      Layer* layer, Layer* contentLayer) {
   if (!element || !layer) {
     return {};
   }
@@ -3691,6 +3684,7 @@ std::string SVGParserContext::registerAnimatedElement(const std::shared_ptr<DOMN
 
   AnimatedNodeInfo info = {};
   info.targetLayer = layer;
+  info.contentLayer = contentLayer ? contentLayer : layer;
   info.targetId = layer->id;
   info.domElement = element;
   // animateTransform/animateMotion bake their keyframes into Matrix values on the Layer's

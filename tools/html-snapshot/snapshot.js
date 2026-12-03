@@ -27,6 +27,7 @@
 'use strict';
 
 const fs = require('fs');
+const { pathToFileURL } = require('url');
 
 // Fail fast with a copy-pasteable `npm install` / `npm run build` hint if `dist/` (the
 // compiled TypeScript this script loads below) hasn't been built yet. Must run before the
@@ -37,10 +38,15 @@ const { parseArgs } = require('./dist/lib/cli');
 const { LOG_PREFIX } = require('./dist/lib/common');
 const { PAGX_CAMERA_SKIP_BLOCK_LEVEL_REASONS } = require('./dist/lib/browser-snapshot');
 const { launchBrowser, formatLaunchHint } = require('./dist/lib/browser-engine');
+const { writeFileAtomic } = require('./dist/lib/atomic-write');
+const { ConversionTask } = require('./dist/lib/conversion-task');
 const { runSnapshot } = require('./dist/lib/snapshot-runner');
+const { parseScenario, selectCheckpoint, runScenario } = require('./dist/lib/interaction');
 
-async function main() {
+async function main(task) {
   const opts = parseArgs(process.argv);
+  const scenario = opts.scenario ? parseScenario(JSON.parse(fs.readFileSync(opts.scenario, 'utf8'))) : null;
+  const checkpoint = scenario ? selectCheckpoint(scenario, opts.checkpoint) : '';
 
   if (!opts.isUrl && !fs.existsSync(opts.input)) {
     console.error(`${LOG_PREFIX}input not found: ${opts.input}`);
@@ -49,11 +55,12 @@ async function main() {
 
   // The runner expects a fully-qualified URL. Local paths become file:// URLs
   // here so the runner stays scheme-agnostic.
-  const targetUrl = opts.isUrl ? opts.input : `file://${opts.input}`;
+  const targetUrl = opts.isUrl ? opts.input : pathToFileURL(opts.input).href;
 
-  let engineHandle;
+  let engineHandle, ownedEngine;
   try {
-    engineHandle = await launchBrowser({ engine: opts.browserEngine });
+    ownedEngine = await task.own(() => launchBrowser({ engine: opts.browserEngine }), handle => handle.browser.close());
+    engineHandle = ownedEngine.value;
   } catch (err) {
     // Most launch failures are missing-browser errors after a sandboxed
     // `npm install` redirected the engine's download cache. Surface a one-line
@@ -67,7 +74,8 @@ async function main() {
   }
 
   try {
-    const result = await runSnapshot(engineHandle, targetUrl, {
+    const runOpts = {
+      task,
       viewportWidth: opts.viewportWidth,
       viewportHeight: opts.viewportHeight,
       waitMs: opts.waitMs,
@@ -83,8 +91,19 @@ async function main() {
       downloadImages: opts.downloadImages,
       imageDir: opts.imageDir,
       log: (msg) => console.error(`${LOG_PREFIX}${msg}`),
-    });
+    };
+    const result = scenario
+      ? (await runScenario(engineHandle, targetUrl, scenario, { ...runOpts, checkpoint }))[0]
+      : await runSnapshot(engineHandle, targetUrl, runOpts);
+    for (const warning of result.warnings || []) console.error(`${LOG_PREFIX}${warning}`);
 
+    task.checkpoint('publish');
+    if (process.env.PAGX_TASK_REPORT_FILE) {
+      fs.writeFileSync(process.env.PAGX_TASK_REPORT_FILE, JSON.stringify(task.readiness));
+    }
+    if (task.readiness.status === 'partial') {
+      console.error(`${LOG_PREFIX}partial: prepare-timeout (${task.readiness.stages.join(', ')})`);
+    }
     if (opts.outputToStdout) {
       // Stdout mode (triggered by `-o -`, used by pagx's html-snapshot
       // bridge for HTML import): the HTML is the sole stdout payload, and the
@@ -93,7 +112,7 @@ async function main() {
       process.stdout.write(result.html);
       console.error(`${LOG_PREFIX}wrote stdout (${result.width}x${result.height})`);
     } else {
-      fs.writeFileSync(opts.output, result.html, 'utf8');
+      await writeFileAtomic(opts.output, result.html, { reuseExisting: false, task });
       console.log(`${LOG_PREFIX}wrote ${opts.output} (${result.width}x${result.height})`);
     }
 
@@ -125,11 +144,17 @@ async function main() {
       fs.writeFileSync(opts.fontManifest, lines.length ? lines.join('\n') + '\n' : '', 'utf8');
     }
   } finally {
-    await engineHandle.browser.close();
+    await ownedEngine.close();
   }
 }
 
-main().catch((err) => {
+const { withCliLifecycle } = require('./dist/lib/cli-lifecycle');
+withCliLifecycle(async () => {
+  const task = ConversionTask.fromEnvironment();
+  try { return await task.run(() => main(task)); }
+  catch (error) { task.abort(error); throw error; }
+  finally { if (!(await task.finish())) console.error(`${LOG_PREFIX}conversion cleanup did not complete`); }
+}).catch((err) => {
   console.error(err && err.stack ? err.stack : err);
-  process.exit(1);
+  process.exitCode = err.exitCode || 1;
 });

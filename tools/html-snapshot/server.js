@@ -58,6 +58,10 @@
  *     200 { status: "ok", engine, pagxBin, pagxBinExists, activeRequests }
  *     once the browser is up.
  *
+ *   POST /snapshot-archive?root=site&format=pagx|both&render=true
+ *     application/zip upload -> application/zip containing the per-page artifacts
+ *     and import-manifest.json. See README for limits, options and partial results.
+ *
  * Usage:
  *   node server.js [--port 8787] [--host 127.0.0.1]
  *                  [--browser-engine puppeteer|playwright]
@@ -78,7 +82,13 @@ const path = require('path');
 require('./ensure-built').ensureBuilt();
 
 const { launchBrowser, resolveEngine, SUPPORTED_ENGINES } = require('./dist/lib/browser-engine');
+const { SharedBrowser } = require('./dist/lib/shared-browser');
+const { ConversionTask, ConversionTimeoutError } = require('./dist/lib/conversion-task');
+const { CaptureLimitError } = require('./dist/lib/capture-budget');
+const { handleArchiveHttp } = require('./dist/lib/archive-http');
+const { ZipSourceError } = require('./dist/lib/zip-source');
 const { runSnapshot } = require('./dist/lib/snapshot-runner');
+const { parseScenario, selectCheckpoint, runScenario } = require('./dist/lib/interaction');
 const { runPagxImport, defaultPagxBin, PagxImportError } = require('./dist/lib/pagx-runner');
 const { errMessage, isHttpUrl, makeFail, parseNumber, SNAPSHOT_DEFAULTS } = require('./dist/lib/common');
 const {
@@ -454,6 +464,17 @@ function parseGetSource(req) {
 function resolveOptions(reqOptions, forUrl) {
   const out = {};
   const r = reqOptions || {};
+  if (r.checkpoint !== undefined && r.scenario === undefined) throw new HttpError(400, 'checkpoint requires scenario');
+  if (r.scenario !== undefined) {
+    try {
+      for (const key of ['viewportWidth', 'viewportHeight', 'waitMs', 'selector', 'captureAnimations', 'scrollReveal']) {
+        if (r[key] !== undefined) throw new Error(`${key} cannot be combined with scenario; configure the scenario instead`);
+      }
+      if (r.checkpoint !== undefined && (typeof r.checkpoint !== 'string' || !r.checkpoint)) throw new Error('checkpoint must be a non-empty string');
+      out.scenario = parseScenario(r.scenario);
+      out.checkpoint = selectCheckpoint(out.scenario, r.checkpoint);
+    } catch (err) { throw new HttpError(400, errMessage(err)); }
+  }
   if (Number.isFinite(r.viewportWidth) && r.viewportWidth > 0) out.viewportWidth = r.viewportWidth;
   if (Number.isFinite(r.viewportHeight) && r.viewportHeight > 0) out.viewportHeight = r.viewportHeight;
   if (Number.isFinite(r.waitMs) && r.waitMs >= 0) out.waitMs = r.waitMs;
@@ -481,10 +502,23 @@ function resolveOptions(reqOptions, forUrl) {
 // `pagx import`, and shape the response — all wrapped in a single
 // try/finally so the temp dir always gets cleaned up.
 async function handleSnapshot(req, res, ctx, source) {
+  const task = new ConversionTask();
+  const disconnect = () => { if (!res.writableEnded) task.abort(new Error('Snapshot client disconnected')); };
+  req.once('aborted', disconnect);
+  res.once('close', disconnect);
+  try { return await task.run(() => convertSnapshot(req, res, ctx, source, task)); }
+  catch (error) { task.abort(error); throw error; }
+  finally {
+    req.off('aborted', disconnect); res.off('close', disconnect);
+    if (!(await task.finish())) log('conversion cleanup did not complete');
+  }
+}
+
+async function convertSnapshot(req, res, ctx, source, task) {
   let tmp = null;
   try {
     const isUrlSource = typeof source.url === 'string';
-    const runOpts = resolveOptions(source.options, isUrlSource);
+    const runOpts = { ...resolveOptions(source.options, isUrlSource), task };
     const format = source.format || DEFAULT_FORMAT;
     const wantsPagx = format === 'pagx' || format === 'both';
     const wantsHtml = format === 'html' || format === 'both';
@@ -510,13 +544,26 @@ async function handleSnapshot(req, res, ctx, source) {
       targetUrl = `file://${tmp.file}`;
       inputDesc = `in=${source.html.length}B`;
     }
-    const result = await runSnapshot(ctx.engineHandle, targetUrl, runOpts);
+    let result;
+    if (runOpts.scenario) {
+      // Browser contexts isolate storage but share window focus. Give an
+      // interactive request its own process so another request opening a tab
+      // cannot blur its controls or close focus-dependent menus.
+      const owned = await task.own(() => launchBrowser({ engine: ctx.opts.browserEngine }), handle => handle.browser.close());
+      const session = owned.value;
+      try { result = (await runScenario(session, targetUrl, runOpts.scenario, runOpts))[0]; }
+      finally { await owned.close(); }
+    } else {
+      const scope = await ctx.browsers.context(task);
+      try { result = await runSnapshot(scope.value, targetUrl, runOpts); }
+      finally { await scope.close(); }
+    }
 
     let pagx = null;
     if (wantsPagx) {
       try {
         pagx = await runPagxImport({
-          pagxBin: ctx.opts.pagxBin,
+          task, pagxBin: ctx.opts.pagxBin,
           html: result.html,
           log: (msg) => log(`pagx: ${msg}`),
         });
@@ -525,6 +572,7 @@ async function handleSnapshot(req, res, ctx, source) {
         // (bad gateway) is the closest fit — pagx is the upstream that
         // misbehaved, and the caller can tell snapshot-vs-pagx failures
         // apart by the status code without parsing the message body.
+        task.checkpoint();
         const detail = err instanceof PagxImportError && err.stderr
           ? `${err.message}: ${err.stderr.trim().split('\n').slice(-3).join(' / ')}`
           : errMessage(err);
@@ -538,15 +586,28 @@ async function handleSnapshot(req, res, ctx, source) {
       + `pagx=${pagx ? pagx.length : 0}B ${Date.now() - source.startedAt}ms`,
     );
 
+    // Serialize before the final deadline check; a large body must not publish after expiry.
+    let json;
+    if (acceptsJson) {
+      const body = { width: result.width, height: result.height, readiness: task.readiness };
+      if (result.name) body.checkpoint = result.name;
+      if (result.name || result.warnings?.length) body.warnings = result.warnings;
+      if (wantsHtml) body.html = result.html;
+      if (wantsPagx) body.pagx = pagx;
+      json = JSON.stringify(body);
+    }
+    task.checkpoint('publish');
     res.setHeader('X-Snapshot-Width', String(result.width));
     res.setHeader('X-Snapshot-Height', String(result.height));
     res.setHeader('X-Snapshot-Format', format);
+    res.setHeader('X-Snapshot-Readiness', task.readiness.status);
+    if (result.name) res.setHeader('X-Snapshot-Checkpoint', result.name);
+    if (result.warnings?.length) res.setHeader('X-Snapshot-Warnings', String(result.warnings.length));
 
     if (acceptsJson) {
-      const body = { width: result.width, height: result.height };
-      if (wantsHtml) body.html = result.html;
-      if (wantsPagx) body.pagx = pagx;
-      jsonResponse(res, 200, body);
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.end(json);
       return;
     }
 
@@ -565,7 +626,7 @@ async function handleSnapshot(req, res, ctx, source) {
       res.end(result.html);
     }
   } finally {
-    if (tmp) tmp.cleanup();
+    if (tmp) task.deferCleanup(async () => tmp.cleanup());
   }
 }
 
@@ -579,7 +640,7 @@ async function runRoute(req, res, ctx, sourceFactory) {
     source.startedAt = startedAt;
     await handleSnapshot(req, res, ctx, source);
   } catch (err) {
-    const status = err instanceof HttpError ? err.status : 500;
+    const status = err instanceof HttpError || err instanceof ConversionTimeoutError || err instanceof CaptureLimitError ? err.status : 500;
     const message = errMessage(err);
     log(`${req.method} ${(req.url || '').split('?')[0]} ${status} ${message}`);
     if (!res.headersSent) {
@@ -629,7 +690,7 @@ function makeUnexpectedHandler(res) {
 function handleHealth(req, res, ctx) {
   jsonResponse(res, 200, {
     status: 'ok',
-    engine: ctx.engineHandle.engine,
+    engine: ctx.engine,
     pagxBin: ctx.opts.pagxBin,
     pagxBinExists: ctx.pagxBinExists,
     activeRequests: ctx.activeRequests,
@@ -652,6 +713,24 @@ function handleGetSnapshot(req, res, ctx) {
   runRoute(req, res, ctx, async () => parseGetSource(req)).catch(makeUnexpectedHandler(res));
 }
 
+function handlePostArchive(req, res, ctx) {
+  if (ctx.archiveControllers.size >= ctx.archiveConcurrency) {
+    jsonError(res, 429, 'Too many active archive imports'); return;
+  }
+  const controller = new AbortController();
+  ctx.archiveControllers.add(controller);
+  ctx.activeRequests += 1;
+  handleArchiveHttp(req, res, { pagxBin: ctx.opts.pagxBin, browserEngine: ctx.opts.browserEngine,
+    scriptDir: __dirname, maxBodyBytes: ctx.opts.maxBodyBytes, readBody, log, signal: controller.signal })
+    .catch(error => {
+      const status = error instanceof HttpError || error instanceof ConversionTimeoutError || error instanceof CaptureLimitError || error instanceof ZipSourceError
+        ? error.status : 500;
+      log(`POST /snapshot-archive ${status} ${errMessage(error)}`);
+      if (!res.headersSent && !res.destroyed) jsonError(res, status, errMessage(error));
+      else res.destroy();
+    }).finally(() => { ctx.activeRequests -= 1; ctx.archiveControllers.delete(controller); });
+}
+
 // Declarative route table. Adding a new endpoint is a one-line append here
 // instead of an extra `if` branch in the request callback. Three entries is
 // small enough that a linear scan is fine; the cost is dwarfed by the
@@ -659,6 +738,7 @@ function handleGetSnapshot(req, res, ctx) {
 const ROUTES = [
   { method: 'GET', path: '/health', handle: handleHealth },
   { method: 'POST', path: '/snapshot', handle: handlePostSnapshot },
+  { method: 'POST', path: '/snapshot-archive', handle: handlePostArchive },
   { method: 'GET', path: '/snapshot', handle: handleGetSnapshot },
 ];
 
@@ -676,9 +756,12 @@ function dispatch(req, res, ctx) {
 }
 
 async function startServer(opts) {
+  const archiveConcurrency = Number(process.env.HTML_SNAPSHOT_ARCHIVE_MAX_CONCURRENT || 2);
+  if (!Number.isSafeInteger(archiveConcurrency) || archiveConcurrency <= 0) throw new Error('Invalid archive concurrency limit');
   log(`launching ${opts.browserEngine}…`);
-  const engineHandle = await launchBrowser({ engine: opts.browserEngine });
-  log(`browser ready (engine=${engineHandle.engine})`);
+  const browsers = new SharedBrowser(() => launchBrowser({ engine: opts.browserEngine }));
+  const { engine } = await browsers.get();
+  log(`browser ready (engine=${engine})`);
 
   // Probe the pagx binary up front so the operator gets one boot-time log
   // line instead of discovering on the first PAGX request that the binary
@@ -696,12 +779,12 @@ async function startServer(opts) {
     );
   }
 
-  const ctx = { engineHandle, opts, activeRequests: 0, pagxBinExists };
+  const ctx = { browsers, engine, opts, activeRequests: 0, pagxBinExists, archiveConcurrency, archiveControllers: new Set() };
 
   const server = http.createServer((req, res) => dispatch(req, res, ctx));
 
   server.listen(opts.port, opts.host, () => {
-    log(`listening on http://${opts.host}:${opts.port}`);
+    log(`listening on http://${opts.host}:${server.address().port}`);
   });
 
   // Coordinated shutdown: stop accepting new connections, drain in-flight
@@ -719,6 +802,7 @@ async function startServer(opts) {
   const shutdown = async (signal) => {
     if (shuttingDown) return;
     shuttingDown = true;
+    for (const controller of ctx.archiveControllers) controller.abort(new Error('Server shutting down'));
     log(`received ${signal}, shutting down…`);
     const forceExitTimer = setTimeout(() => {
       log('forced exit after 10s shutdown timeout');
@@ -730,7 +814,7 @@ async function startServer(opts) {
     // its end of the connection.
     await closeServer();
     try {
-      await engineHandle.browser.close();
+      await browsers.close();
       log('browser closed');
     } catch (closeErr) {
       log(`browser close error: ${errMessage(closeErr)}`);

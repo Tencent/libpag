@@ -1344,12 +1344,9 @@ PAG_TEST(PAGXHTML3DTest, Preserve3DWithoutOwnTransformCarriesTheParentCamera) {
 }
 
 /**
- * Test case: a pure XY animation on a `preserve-3d` layer splits it into a layout outer plus an
- * animated inner. The camera lives on a wrapper above the outer, so neither surface may drop
- * `preserve3D`: flattening anywhere on the way down loses the projection of a `translateZ` grandchild
- * (`perspective: 100px` + `translateZ(50px)` must still scale it up by 2).
+ * A translating preserve-3d layer must keep projecting its child through the parent camera.
  */
-PAG_TEST(PAGXHTML3DTest, SplitForTranslateAnimationKeepsThe3DSpace) {
+PAG_TEST(PAGXHTML3DTest, TranslateAnimationKeepsThe3DSpace) {
   auto doc = ParseHtml(R"HTML(
     <html><head><style>
       @keyframes slide { 0% { transform: translateX(0px); } 100% { transform: translateX(20px); } }
@@ -1370,16 +1367,15 @@ PAG_TEST(PAGXHTML3DTest, SplitForTranslateAnimationKeepsThe3DSpace) {
   auto* deep = FindLayerById(doc, "deep");
   ASSERT_NE(deep, nullptr);
   auto* wrapper = CameraWrapperOf(doc, mid);
-  ASSERT_NE(wrapper, nullptr) << "the parent camera must wrap the split outer layer";
+  ASSERT_NE(wrapper, nullptr);
   EXPECT_TRUE(NearlyEqual(wrapper->perspective, 100.0f, 0.01f));
   EXPECT_TRUE(wrapper->preserve3D);
-  // The layout outer no longer owns a pose, but it still sits between the camera and the animated
-  // inner, so it has to keep the 3D space open instead of flattening the subtree into its plane.
-  EXPECT_TRUE(mid->preserve3D) << "the split outer must keep the camera's 3D space";
-  EXPECT_TRUE(mid->matrix3D.isIdentity()) << "the pose stays on the animated inner layer";
+  EXPECT_TRUE(mid->preserve3D);
+  auto* animation = FirstAnimation(doc);
+  ASSERT_NE(animation, nullptr);
+  EXPECT_EQ(ChannelTarget(animation, "x"), mid->id);
   ASSERT_EQ(mid->children.size(), 1u);
-  auto* inner = mid->children.front();
-  EXPECT_TRUE(inner->preserve3D) << "the animated inner keeps the space down to its children";
+  EXPECT_EQ(mid->children.front(), deep);
   EXPECT_TRUE(NearlyEqual(deep->matrix3D.getRowColumn(2, 3), 50.0f, 0.001f));
   EXPECT_FALSE(HasProjectionRow(deep)) << "the projection belongs to the wrapper, not the child";
 }
@@ -2965,10 +2961,9 @@ PAG_TEST(PAGXHTML3DTest, SingleKeywordOriginMapsToTheVerticalAxis) {
 }
 
 /**
- * Test case: an `<svg>` sized by attributes keeps its CSS-derived (unset) layer size — the attribute
- * values only feed the pivot reference box.
+ * An inline SVG viewport supplies its layer size and the reference box for its transform origin.
  */
-PAG_TEST(PAGXHTML3DTest, InlineSvgAttributeSizeOnlyFeedsThePivot) {
+PAG_TEST(PAGXHTML3DTest, InlineSvgAttributeSizeFeedsLayoutAndPivot) {
   auto doc = ParseHtml(R"HTML(
     <html><body style="width:200px;height:120px">
       <svg id="icon" width="80" height="60" viewBox="0 0 80 60"
@@ -2981,8 +2976,8 @@ PAG_TEST(PAGXHTML3DTest, InlineSvgAttributeSizeOnlyFeedsThePivot) {
   auto layers = LayersWithNonIdentityMatrix3D(doc);
   ASSERT_EQ(layers.size(), 1u);
   auto* host = layers.front();
-  EXPECT_TRUE(std::isnan(host->width)) << "the attribute size must not resize the layer";
-  EXPECT_TRUE(std::isnan(host->height));
+  EXPECT_FLOAT_EQ(host->width, 80.0f);
+  EXPECT_FLOAT_EQ(host->height, 60.0f);
   EXPECT_TRUE(NearlyEqual(host->anchor.x, 40.0f));
   EXPECT_TRUE(NearlyEqual(host->anchor.y, 30.0f));
 }
@@ -3440,11 +3435,9 @@ PAG_TEST(PAGXHTML3DTest, EmOriginWarnsOnce) {
   EXPECT_TRUE(NearlyEqual(box->anchor.x, 16.0f, 0.001f));
 }
 /**
- * Test case: a `preserve-3d` element with a background and padding gets an inner host, and the
- * children hang from that host. The outer layer keeps `preserve-3d`, but if the host drops it the
- * subtree is flattened there and the parent camera silently stops at the host.
+ * Background and padding on a preserve-3d element must preserve the camera's projection of its child.
  */
-PAG_TEST(PAGXHTML3DTest, Preserve3DSurvivesTheInnerHost) {
+PAG_TEST(PAGXHTML3DTest, Preserve3DSurvivesBackgroundAndPadding) {
   auto doc = ParseHtml(R"HTML(
     <html><body style="width:200px;height:120px">
       <div style="position:absolute;left:0;top:0;width:200px;height:120px;perspective:100px;
@@ -3460,21 +3453,15 @@ PAG_TEST(PAGXHTML3DTest, Preserve3DSurvivesTheInnerHost) {
   ASSERT_NE(doc, nullptr);
   auto* stage = FindLayerById(doc, "stage");
   ASSERT_NE(stage, nullptr);
-  pagx::Layer* host = nullptr;
-  for (auto* candidate : stage->children) {
-    if (NearlyEqual(candidate->percentWidth, 100.0f, 1e-4f) &&
-        NearlyEqual(candidate->percentHeight, 100.0f, 1e-4f)) {
-      host = candidate;
-    }
-  }
-  ASSERT_NE(host, nullptr)
-      << "a background + padding element hangs its children from an inner host";
-  EXPECT_TRUE(host->preserve3D)
-      << "the host is the layer the children hang from, so it has to keep the 3D context too";
-  // Rendering is what the flag is for: at `perspective: 100` and `translateZ(50)` the 20x10 block
-  // has to be painted twice its size. A flattened host would paint it at 20x10.
+  EXPECT_TRUE(stage->preserve3D);
+  EXPECT_FLOAT_EQ(stage->padding.left, 4.0f);
+  auto* card = FindLayerById(doc, "card");
+  ASSERT_NE(card, nullptr);
+  ASSERT_EQ(stage->children.size(), 1u);
+  EXPECT_EQ(stage->children.front(), card);
+  // At perspective 100 and depth 50 the projected 20x10 card is twice its layout size.
   const auto bounds = RedBoundsOf(RenderFrame(RoundTripForRender(doc)));
-  EXPECT_NEAR(bounds.width, 40, 1) << "the parent camera has to reach through the inner host";
+  EXPECT_NEAR(bounds.width, 40, 1);
   EXPECT_NEAR(bounds.height, 20, 1);
 }
 

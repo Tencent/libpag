@@ -19,6 +19,9 @@
 // (declared in `optionalDependencies`), so the default install footprint and
 // the existing puppeteer-only workflow are unchanged.
 
+import * as fs from 'fs';
+import { throwIfCancelled, trackCliResource } from './cli-lifecycle';
+
 export const SUPPORTED_ENGINES = ['puppeteer', 'playwright'] as const;
 export type EngineName = (typeof SUPPORTED_ENGINES)[number];
 export const DEFAULT_ENGINE: EngineName = 'puppeteer';
@@ -45,6 +48,7 @@ export type BrowserResponse = any;
 export interface EngineWrapper {
   browser: Browser;
   engine: EngineName;
+  openPage?: (options?: NewPageOptions) => Promise<Page>;
 }
 
 // Normalise `name` to one of SUPPORTED_ENGINES, falling back to the env var
@@ -61,8 +65,22 @@ export function resolveEngine(name?: string | null): EngineName {
 }
 
 interface EngineLauncher {
+  executablePath(): string;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   launch(opts: Record<string, any>): Promise<Browser>;
+}
+
+// Resolve the actual installed module and executable, including NODE_PATH caches
+// used by the npm bundle. Do not assume a repository node_modules/cache layout.
+export function checkBrowserRuntime(name?: string): void {
+  const engine = resolveEngine(name);
+  const launcher = loadEngine(engine);
+  const executable = (engine === 'playwright' ? process.env.PLAYWRIGHT_EXECUTABLE_PATH
+    : process.env.PUPPETEER_EXECUTABLE_PATH) || launcher.executablePath();
+  if (!executable || !fs.existsSync(executable)) {
+    throw new Error(`${engine} browser executable not found: ${executable || '(unset)'}. `
+      + `Install the browser with ${engine === 'playwright' ? 'playwright install chromium' : 'puppeteer browsers install chrome'}.`);
+  }
 }
 
 // Lazy-require the engine package and return its launcher. We unify the two
@@ -110,6 +128,7 @@ export interface LaunchOptions {
 // directly so callers don't have to remember to thread the engine name
 // alongside the browser handle.
 export async function launchBrowser(opts?: LaunchOptions): Promise<EngineWrapper> {
+  throwIfCancelled();
   const engine = resolveEngine(opts && opts.engine);
   const launcher = loadEngine(engine);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -152,6 +171,9 @@ export async function launchBrowser(opts?: LaunchOptions): Promise<EngineWrapper
     if (exe) launchOpts.executablePath = exe;
   }
   const browser = await launcher.launch(launchOpts);
+  const release = trackCliResource(() => browser.close());
+  browser.once?.('disconnected', release);
+  throwIfCancelled();
   return { browser, engine };
 }
 
@@ -184,6 +206,14 @@ export interface NewPageOptions {
   viewport?: ViewportSpec | null;
 }
 
+// Closing a context/browser also closes its pages. That is successful teardown,
+// including when it races an explicit page close during task cancellation.
+export async function closePage(page: Page, close = page.close.bind(page)): Promise<void> {
+  if (page.isClosed?.()) return;
+  try { await close(); }
+  catch (error) { if (!page.isClosed?.()) throw error; }
+}
+
 // Map our generic options to the engine-specific page constructor calls.
 //
 // Both engines expose `browser.newPage()`. The semantic difference is that
@@ -204,6 +234,7 @@ export async function newPage(
   wrapperOrBrowser: EngineWrapper | Browser,
   opts?: NewPageOptions,
 ): Promise<Page> {
+  if (isWrapper(wrapperOrBrowser) && wrapperOrBrowser.openPage) return wrapperOrBrowser.openPage(opts);
   const { browser, engine } = unwrap(wrapperOrBrowser);
   const viewport = (opts && opts.viewport) || null;
   if (engine === 'playwright') {
@@ -215,20 +246,22 @@ export async function newPage(
       );
     }
     const page = await browser.newPage();
-    if (viewport) {
-      await page.setViewportSize({ width: viewport.width, height: viewport.height });
-    }
+    try {
+      if (viewport) await page.setViewportSize({ width: viewport.width, height: viewport.height });
+    } catch (error) { await page.close().catch(() => {}); throw error; }
     return page;
   }
   const page = await browser.newPage();
-  if (viewport) {
-    await page.setViewport({
-      width: viewport.width,
-      height: viewport.height,
-      deviceScaleFactor: typeof viewport.deviceScaleFactor === 'number'
-        ? viewport.deviceScaleFactor : 1,
-    });
-  }
+  try {
+    if (viewport) {
+      await page.setViewport({
+        width: viewport.width,
+        height: viewport.height,
+        deviceScaleFactor: typeof viewport.deviceScaleFactor === 'number'
+          ? viewport.deviceScaleFactor : 1,
+      });
+    }
+  } catch (error) { await page.close().catch(() => {}); throw error; }
   return page;
 }
 

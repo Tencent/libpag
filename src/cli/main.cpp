@@ -16,9 +16,15 @@
 //
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
-#include <cstring>
 #include <iostream>
 #include <string>
+#include <vector>
+#ifdef _WIN32
+#include <windows.h>
+// shellapi.h uses Win32 types declared by windows.h.
+#include <shellapi.h>
+#include "cli/CliUtils.h"
+#endif
 #include "cli/CommandBounds.h"
 #include "cli/CommandEmbed.h"
 #include "cli/CommandExport.h"
@@ -59,7 +65,7 @@ static void PrintUsage() {
             << "Run 'pagx <command> --help' for detailed options and usage of each command.\n";
 }
 
-int main(int argc, char* argv[]) {
+static int RunCommand(int argc, char* argv[]) {
   pagx::cli::InitializeVideoEncoderProcess();
   if (argc < 2) {
     PrintUsage();
@@ -113,3 +119,23 @@ int main(int argc, char* argv[]) {
   std::cerr << "Run 'pagx --help' for usage.\n";
   return 1;
 }
+
+#ifdef _WIN32
+int main() {
+  // The narrow CRT argv uses the local codepage. Preserve Unicode paths from npm/PowerShell.
+  int count = 0;
+  auto wideArgs = CommandLineToArgvW(GetCommandLineW(), &count);
+  if (!wideArgs) return 1;
+  std::vector<std::string> utf8;
+  for (int i = 0; i < count; ++i) utf8.push_back(pagx::cli::WideToUTF8(wideArgs[i]));
+  LocalFree(wideArgs);
+  std::vector<char*> args;
+  for (auto& arg : utf8) args.push_back(arg.data());
+  args.push_back(nullptr);
+  return RunCommand(count, args.data());
+}
+#else
+int main(int argc, char* argv[]) {
+  return RunCommand(argc, argv);
+}
+#endif

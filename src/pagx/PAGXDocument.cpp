@@ -339,7 +339,15 @@ void PAGXDocument::layoutLayers(const std::vector<Layer*>& layers, float contain
   for (auto* layer : layers) {
     layer->updateSize(context);
   }
-  std::vector<LayoutNode*> nodes(layers.begin(), layers.end());
+  std::vector<LayoutNode*> nodes;
+  for (auto* layer : layers) {
+    if (layer->referencePadding) {
+      LayoutNode::PerformConstraintLayout({layer}, containerW, containerH, *layer->referencePadding,
+                                          context);
+    } else {
+      nodes.push_back(layer);
+    }
+  }
   LayoutNode::PerformConstraintLayout(nodes, containerW, containerH, {}, context);
 }
 
@@ -567,16 +575,16 @@ static void CollectLayersWithInlineImports(const std::vector<Layer*>& layers,
 // records it in mountedCompositions so the exporter writes back the import directive instead of
 // expanding the sub-document into the host's Resources. The import directive is kept — it is the
 // serialization anchor the exporter writes back, and 'pagx resolve' still flattens it on demand.
-// When the layer authors both dimensions, they are passed as the importer's target size so the
-// content is uniformly scaled to fit — the same semantics 'pagx resolve' applies — and the
-// sub-document's size equals the target, keeping the wrapper-size == sub-document-size invariant
-// of external compositions. Content that parses but has no drawable layers (e.g. a defs-only SVG
+// When the layer authors both dimensions, the importer uses them as the target size and applies
+// the directive's SVG sizing mode, as 'pagx resolve' does. The wrapper and sub-document share
+// the resulting size. Content that parses but has no drawable layers (e.g. a defs-only SVG
 // kept as a shared-resource carrier) mounts an empty wrapper, which renders as nothing — exactly
 // what that content should produce. Returns the wrapper, or nullptr when the content cannot be
 // parsed at all (leaving the directive unresolved).
 static Composition* AttachInlineImport(PAGXDocument* host, Layer* layer,
                                        const std::string& directory) {
   SVGImporter::Options options = {};
+  options.useTargetAsViewport = layer->importDirective.useSVGViewport;
   if (!std::isnan(layer->width) && !std::isnan(layer->height)) {
     options.targetWidth = layer->width;
     options.targetHeight = layer->height;

@@ -943,7 +943,7 @@
   <!-- ========================= Import Directives ========================= -->
 
   <!-- Import is handled via inline <svg> child elements in Layer (parsed opaquely)
-       and the "import"/"importFormat" attributes on LayerType. No separate complex type needed. -->
+       and the import directive attributes on LayerType. No separate complex type needed. -->
 
   <!-- ========================= Layer ========================= -->
 
@@ -999,6 +999,8 @@
     <xs:attribute name="layout" type="LayoutModeType" default="none"/>
     <xs:attribute name="gap" type="xs:decimal" default="0"/>
     <xs:attribute name="padding" type="PaddingType"/>
+    <xs:attribute name="contentsPadding" type="PaddingType"/>
+    <xs:attribute name="referencePadding" type="PaddingType"/>
     <xs:attribute name="alignment" type="AlignmentType" default="stretch"/>
     <xs:attribute name="arrangement" type="ArrangementType" default="start"/>
     <xs:attribute name="includeInLayout" type="BoolType" default="true"/>
@@ -1019,6 +1021,7 @@
     <xs:attribute name="passThroughBackground" type="BoolType" default="true"/>
     <xs:attribute name="import" type="xs:string"/>
     <xs:attribute name="importFormat" type="xs:string"/>
+    <xs:attribute name="useSVGViewport" type="BoolType" default="false"/>
   </xs:complexType>
 
   <xs:complexType name="CompositionType">

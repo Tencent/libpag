@@ -1798,6 +1798,12 @@ void PAGXSerializer::writeLayer(const Layer* node) {
   if (!node->padding.isZero()) {
     xml.addAttribute("padding", PaddingToString(node->padding));
   }
+  if (node->contentsPadding) {
+    xml.addAttribute("contentsPadding", PaddingToString(*node->contentsPadding));
+  }
+  if (node->referencePadding) {
+    xml.addAttribute("referencePadding", PaddingToString(*node->referencePadding));
+  }
   if (node->alignment != Default<Layer>().alignment) {
     xml.addAttribute("alignment", AlignmentToString(node->alignment));
   }
@@ -1852,6 +1858,8 @@ void PAGXSerializer::writeLayer(const Layer* node) {
   // Build directive attributes.
   xml.addAttribute("import", node->importDirective.source);
   xml.addAttribute("importFormat", node->importDirective.format);
+  xml.addAttribute("useSVGViewport", node->importDirective.useSVGViewport,
+                   Default<Layer>().importDirective.useSVGViewport);
 
   // Write custom data as data-* attributes.
   WriteCustomData(xml, node);
