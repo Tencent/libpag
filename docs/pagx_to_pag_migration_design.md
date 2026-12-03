@@ -139,18 +139,30 @@ PAGComposition::apply():
 的"前一帧变换"是`layerCache->getTransform(contentFrame − 1)`——**纯函数式按帧号查询，
 无跨帧运行时状态**。
 
-新实现直接复用通道求值：
+新实现（2026-12-03 落地）：
+
+- `Layer.motionBlur`（BitFlag）经 XML 属性与 v4 `LayerAttributes` 标志承载；迁移器只在旧版
+  `transform3D == nullptr` 时置位（旧版 FilterRenderer 对 3D 图层直接跳过）。
+- 渲染侧 `MotionBlurLayerFilter` 包装旧的 37 抽样 `pag::MotionBlurFilter`，挂在效果滤镜之后、
+  图层样式之前；矩阵按滤镜**输入图像**的尺寸归一化（前置 MotionTile 等会放大输入，旧版按效果
+  扩展后的 bounds 归一化，否则速度会被放大数倍）。
+- 动画驱动在写完当前帧通道后，对带运动模糊的图层把同一批变换通道在 `frame − 1` 再求值一次
+  （`Channel::evaluateAt(Frame)`，帧 0 钳到 0），写入该图层的"上一帧变换影子"；影子以作者
+  基线为起点、按上一帧帧号逐帧准备，因此同一图层上的多条动画可以累加，变换动画停止时自动
+  收敛为无效果。
 
 ```
 MotionBlurApply(layer, frame):
-  cur  = evaluateTransformChannels(layer, frame)
-  prev = evaluateTransformChannels(layer, frame > 0 ? frame − 1 : 0)
-  if cur == prev: skip
-  return MotionBlurFilter(cur, prev).apply(layerContent)
+  curr = evaluateTransformChannels(layer, frame)
+  prev = frame > 0 ? evaluateTransformChannels(layer, frame − 1) : curr
+  beginPreviousFrame(layer, frame − 1)   // 换帧则从作者基线重置影子
+  applyPreviousChannels(prev)            // 多条动画按同一帧号累加
+  filter.setMatrices(shadow, curr)
+  if shadow == curr: skip
 ```
 
-tgfx 侧 MotionBlurFilter 着色器直接移植（顶点插值两个矩阵）。
-**不引入任何运行时缓存**，保证迁移对比的逐帧确定性。
+跳帧定位（seek）只依赖帧号求值，不读取上一帧的渲染状态。已知限制：同一运动模糊图层被
+不同帧率的动画驱动时，影子只在上一帧帧号一致时合并。
 
 ### 3.2 3D 与相机（P3-9）——逐帧矩阵采样
 

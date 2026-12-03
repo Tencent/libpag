@@ -1753,6 +1753,10 @@ Composition* ConvertComposition(ConvertState* state, pag::VectorComposition* leg
     auto* child = ConvertLayer(state, legacyLayer, legacy->frameRate);
     if (child != nullptr) {
       ApplyParentedStaticMatrix(legacyLayer, child);
+      // Motion blur samples the layer's own transform between frame N-1 and N. The legacy
+      // renderer ignores the flag entirely on 3D layers (FilterRenderer only applies it when
+      // transform3D is null), so carry that condition into the migrated flag.
+      child->motionBlur = legacyLayer->motionBlur && legacyLayer->transform3D == nullptr;
       composition->layers.push_back(child);
       // P3-5: migrate this layer's animated channels into the composition animation. Shape
       // groups converted inside the layer append their channels to the same animation.

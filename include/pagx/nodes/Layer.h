@@ -139,6 +139,14 @@ class Layer : public Node, public LayoutNode {
   bool passThroughBackground = true;
 
   /**
+   * Whether to apply per-frame motion blur to the layer content. The blur samples the content
+   * along the movement between the previous frame and the current frame, using the layer's own
+   * transform at those two frames. Ignored when the layer has a 3D matrix. The default value is
+   * false.
+   */
+  bool motionBlur = false;
+
+  /**
    * The scroll rectangle for clipping the layer content.
    */
   Rect scrollRect = {};

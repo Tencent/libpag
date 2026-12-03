@@ -100,6 +100,7 @@
 #include "renderer/HueSaturationLayerFilter.h"
 #include "renderer/LevelsIndividualLayerFilter.h"
 #include "renderer/MosaicLayerFilter.h"
+#include "renderer/MotionBlurLayerFilter.h"
 #include "renderer/MotionTileLayerFilter.h"
 #include "renderer/OuterGlowLayerFilter.h"
 #include "renderer/RadialBlurLayerFilter.h"
@@ -158,6 +159,7 @@ namespace pagx {
 
 void RuntimeBinding::remove(const Node* node) {
   targets.erase(node);
+  motionBlurTargets.erase(node);
   std::vector<std::shared_ptr<TextHolder>> stillAlive;
   for (auto& holder : textHolders) {
     if (holder != nullptr && !holder->removeNode(node)) {
@@ -193,26 +195,27 @@ void RuntimeBinding::remove(const Node* node) {
 // Translate(x, y) * matrix, mirroring applyLayerAttributes so x/y and matrix animations stack
 // correctly instead of overwriting each other's setMatrix. Channels other than the transform fall
 // through to the base RuntimeTarget writer table.
-struct LayerRuntimeTarget : RuntimeTarget {
-  float animX = 0;
-  float animY = 0;
-  tgfx::Matrix animMatrix = tgfx::Matrix::I();
-  // Decomposed transform state (spec 6.2): written by the anchor/scale/skew/skewAxis/rotation
-  // channels. When any of them is animated the effective matrix is recomposed from this state
-  // (the authored matrix seed still applies until the first decomposed-channel write).
-  tgfx::Point animAnchor = {0, 0};
-  tgfx::Point animScale = {1, 1};
-  float animSkew = 0;
-  float animSkewAxis = 0;
-  float animRotation = 0;
-  bool apply(const std::string& channel, const KeyValue& value, float mix) override {
+// Composed 2D transform of a layer: the authored baseline plus every transform channel applied so
+// far. The layer target keeps the current state; its motion-blur shadow keeps the same state
+// evaluated at the previous frame, so both compose with identical rules.
+struct LayerTransformState {
+  float x = 0;
+  float y = 0;
+  tgfx::Matrix matrix = tgfx::Matrix::I();
+  tgfx::Point anchor = {0, 0};
+  tgfx::Point scale = {1, 1};
+  float skew = 0;
+  float skewAxis = 0;
+  float rotation = 0;
+  bool useDecomposed = false;
+
+  bool apply(const std::string& channel, const KeyValue& value, float mix) {
     if (channel == "x") {
       const auto* v = std::get_if<float>(&value);
       if (v == nullptr) {
         return false;
       }
-      animX = MixFloat(animX, *v, mix);
-      recompose();
+      x = MixFloat(x, *v, mix);
       return true;
     }
     if (channel == "y") {
@@ -220,8 +223,7 @@ struct LayerRuntimeTarget : RuntimeTarget {
       if (v == nullptr) {
         return false;
       }
-      animY = MixFloat(animY, *v, mix);
-      recompose();
+      y = MixFloat(y, *v, mix);
       return true;
     }
     if (channel == "matrix") {
@@ -229,36 +231,11 @@ struct LayerRuntimeTarget : RuntimeTarget {
       if (v == nullptr) {
         return false;
       }
-      auto target = ToTGFX(*v);
-      animMatrix = MixTGFXMatrix(animMatrix, target, mix);
-      recompose();
+      matrix = MixTGFXMatrix(matrix, ToTGFX(*v), mix);
       return true;
     }
-    if (channel == "matrix3D") {
-      const auto* v = std::get_if<Matrix3D>(&value);
-      if (v == nullptr) {
-        return false;
-      }
-      // 3D matrices mix element-wise (the sampled-per-frame migration keeps gaps dense, spec
-      // 6.2); matrix3D bypasses the recomposed 2D pipeline and writes the tgfx layer directly.
-      auto* layer = static_cast<tgfx::Layer*>(const_cast<void*>(rawObject()));
-      if (layer == nullptr) {
-        return false;
-      }
-      auto current = layer->matrix3D();
-      auto target = ToTGFX3D(*v);
-      for (int r = 0; r < 4; r++) {
-        for (int c = 0; c < 4; c++) {
-          auto a = current.getRowColumn(r, c);
-          auto b = target.getRowColumn(r, c);
-          target.setRowColumn(r, c, MixFloat(a, b, mix));
-        }
-      }
-      layer->setMatrix3D(target);
-      return true;
-    }
-    // Decomposed channels (spec 6.2): each write updates the decomposed state and recomposes
-    // the effective matrix from it, so mixing anchor/scale/skew/rotation against the static
+    // Decomposed channels (spec 6.2): each write updates the decomposed state; the effective
+    // matrix is recomposed from it, so mixing anchor/scale/skew/rotation against the static
     // baseline works the same way x/y do.
     if (channel == "anchor.x" || channel == "anchor.y" || channel == "scale.x" ||
         channel == "scale.y") {
@@ -270,18 +247,17 @@ struct LayerRuntimeTarget : RuntimeTarget {
       bool isX = channel == "anchor.x" || channel == "scale.x";
       if (channel[0] == 'a') {
         if (isX) {
-          animAnchor.x = MixFloat(animAnchor.x, *v, mix);
+          anchor.x = MixFloat(anchor.x, *v, mix);
         } else {
-          animAnchor.y = MixFloat(animAnchor.y, *v, mix);
+          anchor.y = MixFloat(anchor.y, *v, mix);
         }
       } else {
         if (isX) {
-          animScale.x = MixFloat(animScale.x, *v, mix);
+          scale.x = MixFloat(scale.x, *v, mix);
         } else {
-          animScale.y = MixFloat(animScale.y, *v, mix);
+          scale.y = MixFloat(scale.y, *v, mix);
         }
       }
-      recompose();
       return true;
     }
     if (channel == "skew" || channel == "skewAxis" || channel == "rotation") {
@@ -291,16 +267,118 @@ struct LayerRuntimeTarget : RuntimeTarget {
       }
       useDecomposed = true;
       if (channel == "skew") {
-        animSkew = MixFloat(animSkew, *v, mix);
+        skew = MixFloat(skew, *v, mix);
       } else if (channel == "skewAxis") {
-        animSkewAxis = MixFloat(animSkewAxis, *v, mix);
+        skewAxis = MixFloat(skewAxis, *v, mix);
       } else {
-        animRotation = MixFloat(animRotation, *v, mix);
+        rotation = MixFloat(rotation, *v, mix);
       }
+      return true;
+    }
+    return false;
+  }
+
+  tgfx::Matrix compose() const {
+    tgfx::Matrix result = {};
+    if (useDecomposed) {
+      // Same composition order as BuildGroupMatrix minus the position translation.
+      result = tgfx::Matrix::I();
+      if (anchor.x != 0 || anchor.y != 0) {
+        result = tgfx::Matrix::MakeTrans(-anchor.x, -anchor.y);
+      }
+      if (scale.x != 1 || scale.y != 1) {
+        result = tgfx::Matrix::MakeScale(scale.x, scale.y) * result;
+      }
+      if (skew != 0) {
+        result = tgfx::Matrix::MakeRotate(skewAxis) * result;
+        tgfx::Matrix shear = tgfx::Matrix::I();
+        shear.setSkewX(std::tan(-skew * 3.14159265f / 180.0f));
+        result = shear * result;
+        result = tgfx::Matrix::MakeRotate(-skewAxis) * result;
+      }
+      if (rotation != 0) {
+        result = tgfx::Matrix::MakeRotate(rotation) * result;
+      }
+    } else {
+      result = matrix;
+    }
+    if (x != 0 || y != 0) {
+      result = tgfx::Matrix::MakeTrans(x, y) * result;
+    }
+    return result;
+  }
+};
+
+struct LayerRuntimeTarget : RuntimeTarget {
+  LayerTransformState current;
+  // Motion-blur shadow: the same transform evaluated at frame N-1, plus the authored seed it is
+  // restored to at the start of every frame.
+  LayerTransformState previous;
+  LayerTransformState baseline;
+  std::shared_ptr<MotionBlurLayerFilter> motionBlurFilter = nullptr;
+  int64_t lastPreviousFrame = -1;
+  bool apply(const std::string& channel, const KeyValue& value, float mix) override {
+    if (channel == "matrix3D") {
+      const auto* v = std::get_if<Matrix3D>(&value);
+      if (v == nullptr) {
+        return false;
+      }
+      // 3D matrices mix element-wise (the sampled-per-frame migration keeps gaps dense, spec
+      // 6.2); matrix3D bypasses the recomposed 2D pipeline and writes the tgfx layer directly.
+      auto* layer = static_cast<tgfx::Layer*>(const_cast<void*>(rawObject()));
+      if (layer == nullptr) {
+        return false;
+      }
+      auto current3D = layer->matrix3D();
+      auto target = ToTGFX3D(*v);
+      for (int r = 0; r < 4; r++) {
+        for (int c = 0; c < 4; c++) {
+          auto a = current3D.getRowColumn(r, c);
+          auto b = target.getRowColumn(r, c);
+          target.setRowColumn(r, c, MixFloat(a, b, mix));
+        }
+      }
+      layer->setMatrix3D(target);
+      return true;
+    }
+    if (current.apply(channel, value, mix)) {
       recompose();
       return true;
     }
     return RuntimeTarget::apply(channel, value, mix);
+  }
+
+  // Feeds a transform channel evaluated at frame N-1 into the motion-blur shadow. The shadow is
+  // restored to the authored baseline whenever the previous-frame index changes, so all animations
+  // targeting the layer accumulate in the same order as the current-state writes.
+  bool applyPreviousTransform(const std::string& channel, const KeyValue& value,
+                              float mix) override {
+    if (motionBlurFilter == nullptr || !previous.apply(channel, value, mix)) {
+      return false;
+    }
+    motionBlurFilter->setMatrices(previous.compose(), current.compose());
+    return true;
+  }
+
+  void beginPreviousTransform(int64_t previousFrame) override {
+    if (motionBlurFilter == nullptr) {
+      return;
+    }
+    if (previousFrame >= 0 && previousFrame == lastPreviousFrame) {
+      // A second animation writing the same frame accumulates into the existing shadow.
+      return;
+    }
+    lastPreviousFrame = previousFrame;
+    previous = baseline;
+    // Collapse to the current transform: unless this frame writes a previous-frame transform the
+    // pair stays equal and the effect is skipped, so a layer whose transform animation stopped
+    // does not keep a stale streak.
+    auto matrix = current.compose();
+    motionBlurFilter->setMatrices(matrix, matrix);
+  }
+
+  void setMotionBlurFilter(std::shared_ptr<MotionBlurLayerFilter> filter) {
+    motionBlurFilter = std::move(filter);
   }
 
   bool hasWriter(const std::string& channel) const override {
@@ -313,79 +391,55 @@ struct LayerRuntimeTarget : RuntimeTarget {
     return RuntimeTarget::hasWriter(channel);
   }
 
-  // Reads x / y back from the decomposed animated translation (animX / animY), not the final
-  // composed layer matrix. The forward transform composes Translate(animX, animY) * animMatrix, so
-  // the composed matrix translate also folds in animMatrix's own translation; returning animX /
-  // animY gives the true x / y channel value the two-way binding should observe. Other channels
-  // fall through to the base reader table.
+  // Reads x / y back from the animated translation (current.x / current.y), not the final
+  // composed layer matrix. The forward transform composes Translate(x, y) * matrix, so the
+  // composed matrix translate also folds in the matrix's own translation; returning x / y gives
+  // the true channel value the two-way binding should observe. Other channels fall through to the
+  // base reader table.
   bool read(const std::string& channel, KeyValue* out) const override {
     if (channel == "x" || channel == "y") {
       if (out == nullptr) {
         return false;
       }
-      *out = KeyValue{channel == "x" ? animX : animY};
+      *out = KeyValue{channel == "x" ? current.x : current.y};
       return true;
     }
     return RuntimeTarget::read(channel, out);
   }
 
-  // Seeds the decomposed transform from the node's authored values so the first animated frame
-  // mixes against the static baseline rather than an identity.
+  // Seeds the transform state from the node's authored values so the first animated frame mixes
+  // against the static baseline rather than an identity, and stores it as the previous-frame seed.
   void initTransform(float x, float y, const tgfx::Matrix& matrix) {
-    animX = x;
-    animY = y;
-    animMatrix = matrix;
-    useDecomposed = false;
+    current.x = x;
+    current.y = y;
+    current.matrix = matrix;
+    current.useDecomposed = false;
+    previous = current;
+    baseline = current;
   }
 
-  // Seeds the decomposed state from the node's authored decomposed fields (spec 6.2); the
-  // first decomposed-channel write switches the target over to recomposing from this state.
+  // Seeds the decomposed state from the node's authored decomposed fields (spec 6.2); the first
+  // decomposed-channel write switches the target over to recomposing from this state.
   void initDecomposed(const Layer* node) {
     if (node == nullptr) {
       return;
     }
-    animAnchor = {node->anchor.x, node->anchor.y};
-    animScale = {node->scale.x, node->scale.y};
-    animSkew = node->skew;
-    animSkewAxis = node->skewAxis;
-    animRotation = node->rotation;
+    current.anchor = {node->anchor.x, node->anchor.y};
+    current.scale = {node->scale.x, node->scale.y};
+    current.skew = node->skew;
+    current.skewAxis = node->skewAxis;
+    current.rotation = node->rotation;
+    previous = current;
+    baseline = current;
   }
 
  private:
-  bool useDecomposed = false;
-
   void recompose() {
     auto* layer = static_cast<tgfx::Layer*>(const_cast<void*>(rawObject()));
     if (layer == nullptr) {
       return;
     }
-    tgfx::Matrix result = {};
-    if (useDecomposed) {
-      // Same composition order as BuildGroupMatrix minus the position translation.
-      result = tgfx::Matrix::I();
-      if (animAnchor.x != 0 || animAnchor.y != 0) {
-        result = tgfx::Matrix::MakeTrans(-animAnchor.x, -animAnchor.y);
-      }
-      if (animScale.x != 1 || animScale.y != 1) {
-        result = tgfx::Matrix::MakeScale(animScale.x, animScale.y) * result;
-      }
-      if (animSkew != 0) {
-        result = tgfx::Matrix::MakeRotate(animSkewAxis) * result;
-        tgfx::Matrix shear = tgfx::Matrix::I();
-        shear.setSkewX(std::tan(-animSkew * 3.14159265f / 180.0f));
-        result = shear * result;
-        result = tgfx::Matrix::MakeRotate(-animSkewAxis) * result;
-      }
-      if (animRotation != 0) {
-        result = tgfx::Matrix::MakeRotate(animRotation) * result;
-      }
-    } else {
-      result = animMatrix;
-    }
-    if (animX != 0 || animY != 0) {
-      result = tgfx::Matrix::MakeTrans(animX, animY) * result;
-    }
-    layer->setMatrix(result);
+    layer->setMatrix(current.compose());
   }
 };
 
@@ -3224,6 +3278,21 @@ class LayerBuilderContext {
         }
         filters.push_back(tgfxFilter);
       }
+    }
+    // Motion blur (spec 6.2) rides the filter chain between effects and styles, matching the
+    // legacy FilterRenderer order (Effects -> motionBlur -> LayerStyles). The animation driver
+    // feeds the filter the layer transform sampled at frame N-1 and N; a 3D layer skips the
+    // effect entirely, as the legacy renderer does.
+    if (node->motionBlur && node->matrix3D.isIdentity()) {
+      auto motionBlurFilter = MotionBlurLayerFilter::Make();
+      filters.push_back(motionBlurFilter);
+      auto* target = _result.binding.getTarget(node);
+      if (target != nullptr) {
+        static_cast<LayerRuntimeTarget*>(target)->setMotionBlurFilter(motionBlurFilter);
+        _result.binding.setMotionBlurTarget(node, target);
+      }
+    } else {
+      _result.binding.setMotionBlurTarget(node, nullptr);
     }
     // Spread drop shadows ride the filter chain like the blow-position styles below: the tgfx
     // native DropShadowStyle derives the spread from the layer's vector contour, which text and

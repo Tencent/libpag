@@ -3163,6 +3163,7 @@ void WriteLayerTag(pag::EncodeStream* stream, Layer* layer, EncodeState* state) 
     auto hasSubDocument = subDocIt != state->layerSubDocRefs.end();
     writer.writeFlag(hasSubDocument);
     writer.writeFlag(hasVmContext);
+    writer.writeFlag(layer->motionBlur);  // BoolFlag (default false): the bit is the value.
     auto* v = writer.valueStream();
     if (hasName) v->writeEncodedUint32(state->intern(layer->name));
     if (hasX) v->writeFloat(layer->x);

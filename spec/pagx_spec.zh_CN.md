@@ -967,6 +967,7 @@ Layer 的子元素按类型自动归类为五个集合：
 | `antiAlias` | bool | true | 边缘抗锯齿 |
 | `groupOpacity` | bool | true | 组透明度 |
 | `passThroughBackground` | bool | true | 是否允许背景透传给子图层 |
+| `motionBlur` | bool | false | 是否对图层内容应用逐帧运动模糊 |
 | `scrollRect` | Rect | - | 滚动裁剪区域 "x,y,w,h" |
 | `clipToBounds` | bool | false | 将内容裁剪到图层边界（见 §5.5.2） |
 | `mask` | idref | - | 遮罩图层引用 "@id" |
@@ -981,6 +982,8 @@ Layer 的子元素按类型自动归类为五个集合：
 **布局和约束属性**：`width`、`height`、`layout`、`gap`、`padding`、`alignment`、`arrangement`、`flex`、`includeInLayout`、`left`、`right`、`top`、`bottom`、`centerX`、`centerY` —— 定义、默认值和用法见 §4。
 
 **groupOpacity**：当值为 `true`（默认）时，所有图层内容先合成到离屏缓冲区，再将 `alpha` 整体应用到缓冲区，使整个图层呈现均匀的透明效果。当值为 `false` 时，图层的 `alpha` 独立应用到每个子元素，重叠的半透明子元素在交叉处可能显得更深。
+
+**motionBlur**：当值为 `true` 时，图层内容沿「前一帧到当前帧」的位移方向做运动模糊，位移取图层自身变换在第 N-1 帧与第 N 帧的采样结果。该效果是逐帧计算的采样效果，不引入跨帧状态，任意帧定位（seek）的结果与顺序播放一致。两帧变换相同时跳过（包括第 0 帧），图层带有 3D 矩阵时忽略该属性。
 
 **preserve3D**：当值为 `false`（默认）时，具有 3D 变换的子图层在合成前会被压平到父级的 2D 平面。当值为 `true` 时，子图层保留其 3D 位置，在共享的 3D 空间中渲染，实现基于深度的交叉和正确的兄弟层 Z 排序。类似于 CSS 的 `transform-style: preserve-3d`。
 

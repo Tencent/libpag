@@ -49,6 +49,9 @@ bool HasLayerOnlyFeatures(const Layer* layer) {
   if (!layer->passThroughBackground) {
     return true;
   }
+  if (layer->motionBlur) {
+    return true;
+  }
   if (layer->hasScrollRect) {
     return true;
   }

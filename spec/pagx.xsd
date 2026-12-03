@@ -1031,6 +1031,7 @@
     <xs:attribute name="antiAlias" type="BoolType" default="true"/>
     <xs:attribute name="groupOpacity" type="BoolType" default="true"/>
     <xs:attribute name="passThroughBackground" type="BoolType" default="true"/>
+    <xs:attribute name="motionBlur" type="BoolType" default="false"/>
     <xs:attribute name="import" type="xs:string"/>
     <xs:attribute name="importFormat" type="xs:string"/>
   </xs:complexType>

@@ -2300,7 +2300,7 @@ void ReadLayerBlockContent(
     if (header.code == TagCode::End) break;
     auto tagBytes = tagStream->readBytes(header.length);
     if (header.code == TagCode::LayerAttributes) {
-      PAGAttributeBlockReader reader(&tagBytes, 20);
+      PAGAttributeBlockReader reader(&tagBytes, 21);
       bool hasName = reader.flag(0);
       bool hasX = reader.flag(1);
       bool hasY = reader.flag(2);
@@ -2321,6 +2321,7 @@ void ReadLayerBlockContent(
       bool hasComposition = reader.flag(17);
       bool hasSubDocument = reader.flag(18);
       bool hasVmContext = reader.flag(19);
+      layer->motionBlur = reader.flag(20);  // BitFlag (default false): the bit is the value.
       tagBytes.alignWithBytes();
       if (hasName) layer->name = context->getString(tagBytes.readEncodedUint32());
       if (hasX) layer->x = tagBytes.readFloat();

@@ -523,6 +523,7 @@ Tag 内容在字节边界结束。
 | 20 | hasSubDocument | BitFlag | false | 外部子文档 |
 | 21 | subDocRef | varuint（hasSubDocument 时） | — | SubDocumentTable 序号，0 基 |
 | 22 | vmContext | StringRef | "" | |
+| 23 | motionBlur | BitFlag | false | 位即值（与 preserve3D 同语义） |
 
 Layer 的 id 不在 Tag 中，见 RetainedIdTable（§9.0）。
 

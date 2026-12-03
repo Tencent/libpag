@@ -569,6 +569,7 @@ static Layer* ParseLayer(const DOMNode* node, PAGXDocument* doc) {
   layer->groupOpacity = GetBoolAttribute(node, "groupOpacity", Default<Layer>().groupOpacity, doc);
   layer->passThroughBackground =
       GetBoolAttribute(node, "passThroughBackground", Default<Layer>().passThroughBackground, doc);
+  layer->motionBlur = GetBoolAttribute(node, "motionBlur", Default<Layer>().motionBlur, doc);
   auto scrollRectStr = GetAttribute(node, "scrollRect");
   if (!scrollRectStr.empty()) {
     layer->scrollRect = GetRectAttribute(node, "scrollRect", {}, doc);

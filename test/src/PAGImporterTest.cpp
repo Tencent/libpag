@@ -2170,6 +2170,41 @@ PAGX_TEST(PAGImporterTest, LayerTransformRoundTrip) {
   EXPECT_TRUE(AssertSteadyStateIdempotency(decoded, "layer-transform", &byteCount));
 }
 
+PAGX_TEST(PAGImporterTest, MotionBlurRoundTrip) {
+  // LayerAttributes motionBlur (spec 9.2 #353 field 23, BitFlag) survives the binary and XML
+  // hops, and the default stays off in both encodings.
+  auto doc = PAGXDocument::Make(200, 200);
+  auto* layer = doc->makeNode<Layer>();
+  layer->motionBlur = true;
+  doc->layers.push_back(layer);
+
+  ASSERT_TRUE(PAGExporter::ExportToPAG(doc, "/tmp/motion_blur_rt.pag").success);
+  auto decoded = PAGImporter::LoadFromPAG("/tmp/motion_blur_rt.pag");
+  ASSERT_TRUE(decoded != nullptr);
+  ASSERT_EQ(decoded->layers.size(), 1u);
+  EXPECT_TRUE(decoded->layers[0]->motionBlur);
+
+  auto xml = PAGXExporter::ToXML(*doc);
+  EXPECT_NE(xml.find("motionBlur=\"true\""), std::string::npos);
+  auto fromXml = PAGXImporter::FromXML(xml);
+  ASSERT_TRUE(fromXml != nullptr);
+  ASSERT_EQ(fromXml->layers.size(), 1u);
+  EXPECT_TRUE(fromXml->layers[0]->motionBlur);
+
+  auto plain = PAGXDocument::Make(200, 200);
+  auto* plainLayer = plain->makeNode<Layer>();
+  plain->layers.push_back(plainLayer);
+  ASSERT_TRUE(PAGExporter::ExportToPAG(plain, "/tmp/motion_blur_def.pag").success);
+  auto plainDecoded = PAGImporter::LoadFromPAG("/tmp/motion_blur_def.pag");
+  ASSERT_TRUE(plainDecoded != nullptr);
+  ASSERT_EQ(plainDecoded->layers.size(), 1u);
+  EXPECT_FALSE(plainDecoded->layers[0]->motionBlur);
+  EXPECT_EQ(PAGXExporter::ToXML(*plain).find("motionBlur"), std::string::npos);
+
+  int byteCount = 0;
+  EXPECT_TRUE(AssertSteadyStateIdempotency(decoded, "motion-blur", &byteCount));
+}
+
 PAGX_TEST(PAGImporterTest, InvertedMaskTypeRoundTrip) {
   // MaskType 3-5 (spec 9.10 reservation, 6.4 inverted masks) survive the XML and binary
   // round trips at the format layer; the renderer-side inversion lands with P3-8's

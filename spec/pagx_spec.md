@@ -967,6 +967,7 @@ Layer child elements are automatically categorized into five collections by type
 | `antiAlias` | bool | true | Edge anti-aliasing |
 | `groupOpacity` | bool | true | Group opacity |
 | `passThroughBackground` | bool | true | Whether to pass background through to child layers |
+| `motionBlur` | bool | false | Whether to apply per-frame motion blur to the layer content |
 | `scrollRect` | Rect | - | Scroll clipping region "x,y,w,h" |
 | `clipToBounds` | bool | false | Clip content to layer bounds (see §5.5.2) |
 | `mask` | idref | - | Mask layer reference "@id" |
@@ -981,6 +982,8 @@ Layer child elements are automatically categorized into five collections by type
 **Layout and constraint attributes**: `width`, `height`, `layout`, `gap`, `padding`, `alignment`, `arrangement`, `flex`, `includeInLayout`, `left`, `right`, `top`, `bottom`, `centerX`, `centerY` — see §4 for definitions, defaults, and usage.
 
 **groupOpacity**: When `true` (default), all layer content is first composited into an offscreen buffer, then `alpha` is applied to the buffer as a whole, producing uniform transparency across the entire layer. When `false`, the layer's `alpha` is applied independently to each child element, which may cause overlapping semi-transparent children to appear darker at intersections.
+
+**motionBlur**: When `true`, the layer content is blurred along the movement between the previous frame and the current frame, using the layer's own transform sampled at those two frames (frame N-1 and N). The blur is a sampling effect computed per frame with no cross-frame state, so seeking to any frame produces the same result as playing to it. The effect is skipped when the two transforms are identical (including frame 0) and is ignored when the layer carries a 3D matrix.
 
 **preserve3D**: When `false` (default), child layers with 3D transforms are flattened into the parent's 2D plane before compositing. When `true`, child layers retain their 3D positions and are rendered in a shared 3D space, enabling depth-based intersections and correct z-ordering among siblings. Similar to CSS `transform-style: preserve-3d`.
 

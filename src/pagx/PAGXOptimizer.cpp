@@ -1325,12 +1325,12 @@ bool ChildFillsParent(const Layer* parent, const Layer* child) {
 bool ChildHasNoPaintAffectingEffect(const Layer* child) {
   return child->visible && child->alpha == 1.0f && child->blendMode == BlendMode::Normal &&
          child->matrix3D.isIdentity() && !child->preserve3D && child->antiAlias &&
-         child->groupOpacity && child->passThroughBackground && !child->hasScrollRect &&
-         !child->clipToBounds && child->mask == nullptr && child->composition == nullptr &&
-         child->compositionFilePath.empty() && child->externalDoc == nullptr &&
-         child->timelines.empty() && child->styles.empty() && child->filters.empty() &&
-         child->customData.empty() && child->vmContext.empty() && child->padding.isZero() &&
-         child->layout == LayoutMode::None;
+         child->groupOpacity && child->passThroughBackground && !child->motionBlur &&
+         !child->hasScrollRect && !child->clipToBounds && child->mask == nullptr &&
+         child->composition == nullptr && child->compositionFilePath.empty() &&
+         child->externalDoc == nullptr && child->timelines.empty() && child->styles.empty() &&
+         child->filters.empty() && child->customData.empty() && child->vmContext.empty() &&
+         child->padding.isZero() && child->layout == LayoutMode::None;
 }
 
 bool CanAbsorbFillingChild(const Layer* parent, const Layer* child,

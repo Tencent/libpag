@@ -18,6 +18,7 @@
 
 #include "pagx/PAGAnimation.h"
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include "base/utils/Log.h"
 #include "pagx/PAGScene.h"
@@ -37,6 +38,14 @@ static int64_t DurationMicros(const Animation* animation) {
   return FramesToUs(animation->duration, animation->frameRate);
 }
 
+// Returns true for the channels that make up a layer's 2D transform. These are the channels a
+// motion-blurred layer must also sample at the previous frame.
+static bool IsLayerTransformChannel(const std::string& name) {
+  return name == "x" || name == "y" || name == "matrix" || name == "anchor.x" ||
+         name == "anchor.y" || name == "scale.x" || name == "scale.y" || name == "skew" ||
+         name == "skewAxis" || name == "rotation";
+}
+
 // Evaluates the given animation at the given microsecond time and writes the results into the
 // supplied runtime binding, using the pre-resolved (target node, channels) pairs to avoid a
 // per-frame node lookup. Stateless: depends only on its arguments.
@@ -46,11 +55,48 @@ static void ApplyResolved(
   if (animation == nullptr || binding == nullptr) {
     return;
   }
+  // Motion blur samples the layer transform at frame N-1. Derive the integer frame from the
+  // evaluation clock (frame-aligned seeks land exactly on it) and skip frame 0, which has no
+  // predecessor - the same clamp the legacy LayerCache applies.
+  Frame previousFrame = 0;
+  bool hasPreviousFrame = false;
+  if (animation->frameRate > 0.0f) {
+    double framePosition = static_cast<double>(microseconds) * animation->frameRate / 1.0e6;
+    auto currentFrame = static_cast<Frame>(std::floor(framePosition + 1.0e-6));
+    if (currentFrame > 0) {
+      previousFrame = currentFrame - 1;
+      hasPreviousFrame = true;
+    }
+  }
   for (const auto& entry : resolvedTargets) {
     auto* targetNode = entry.first;
     for (auto* channel : entry.second) {
       binding->apply(targetNode, channel->name,
                      channel->evaluateAt(microseconds, animation->frameRate), mix);
+    }
+    if (!binding->hasMotionBlur(targetNode)) {
+      continue;
+    }
+    bool hasTransform = false;
+    for (auto* channel : entry.second) {
+      if (IsLayerTransformChannel(channel->name)) {
+        hasTransform = true;
+        break;
+      }
+    }
+    if (!hasTransform) {
+      continue;
+    }
+    binding->beginMotionBlurFrame(targetNode, hasPreviousFrame ? previousFrame : -1);
+    if (!hasPreviousFrame) {
+      continue;
+    }
+    for (auto* channel : entry.second) {
+      if (!IsLayerTransformChannel(channel->name)) {
+        continue;
+      }
+      binding->applyPreviousTransform(targetNode, channel->name, channel->evaluateAt(previousFrame),
+                                      mix);
     }
   }
 }

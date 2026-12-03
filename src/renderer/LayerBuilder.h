@@ -19,6 +19,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -108,6 +109,19 @@ struct RuntimeTarget {
     }
     it->second(object.get(), value, mix);
     return true;
+  }
+
+  // Applies a transform channel evaluated at the previous frame (frame N-1) to the target's
+  // motion-blur state. Returns false when the target is not a motion-blurred layer or the channel
+  // does not participate in the transform, so the caller can skip the previous-frame pass.
+  virtual bool applyPreviousTransform(const std::string&, const KeyValue&, float) {
+    return false;
+  }
+
+  // Prepares the previous-frame transform shadow for the frame about to be applied. A negative
+  // frame clears it (frame 0 has no predecessor). The target resets only when the frame changes,
+  // so several animations targeting the layer accumulate into the same shadow.
+  virtual void beginPreviousTransform(int64_t) {
   }
 
   // Reads the current value of a channel back from the bound object. Virtual so a subclass
@@ -309,6 +323,7 @@ struct RuntimeBinding {
     }
     auto* raw = target.get();
     targets[node] = std::move(target);
+    motionBlurTargets.erase(node);
     return raw;
   }
 
@@ -317,6 +332,42 @@ struct RuntimeBinding {
   RuntimeTarget* getTarget(const Node* node) const {
     auto it = targets.find(node);
     return it != targets.end() ? it->second.get() : nullptr;
+  }
+
+  // Registers a motion-blurred layer target (nullptr clears the entry). Only layers that carry a
+  // MotionBlurLayerFilter are registered, so the per-frame reset iterates that small subset.
+  void setMotionBlurTarget(const Node* node, RuntimeTarget* target) {
+    if (node == nullptr || target == nullptr) {
+      if (node != nullptr) {
+        motionBlurTargets.erase(node);
+      }
+      return;
+    }
+    motionBlurTargets[node] = target;
+  }
+
+  // Returns true when the node is bound to a motion-blurred layer in this binding.
+  bool hasMotionBlur(const Node* node) const {
+    return motionBlurTargets.find(node) != motionBlurTargets.end();
+  }
+
+  // Feeds a previous-frame transform channel to the node's motion-blur state.
+  bool applyPreviousTransform(const Node* node, const std::string& channel, const KeyValue& value,
+                              float mix) const {
+    auto it = motionBlurTargets.find(node);
+    if (it == motionBlurTargets.end()) {
+      return false;
+    }
+    return it->second->applyPreviousTransform(channel, value, mix);
+  }
+
+  // Prepares a motion-blurred layer's previous-frame shadow before its transform writes. A
+  // negative frame clears the shadow (frame 0 has no predecessor).
+  void beginMotionBlurFrame(const Node* node, int64_t previousFrame) const {
+    auto it = motionBlurTargets.find(node);
+    if (it != motionBlurTargets.end()) {
+      it->second->beginPreviousTransform(previousFrame);
+    }
   }
 
   // Registers a TextHolder that owns the runtime text objects for a text layout source. Holders
@@ -370,6 +421,11 @@ struct RuntimeBinding {
   // up when their RuntimeTargets are removed via remove(node) to prevent use-after-free on
   // subsequent flush.
   std::vector<std::shared_ptr<TextHolder>> textHolders = {};
+
+  // Motion-blurred layer targets in this binding, keyed by their source Layer node. Populated when
+  // the builder attaches a MotionBlurLayerFilter so the animation driver can reset and feed the
+  // previous-frame transform without scanning every target.
+  std::unordered_map<const Node*, RuntimeTarget*> motionBlurTargets = {};
 };
 
 /**

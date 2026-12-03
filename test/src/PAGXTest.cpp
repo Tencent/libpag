@@ -6622,6 +6622,97 @@ PAGX_TEST(PAGXTest, ChannelLayerX) {
 }
 
 /**
+ * Test case: motionBlur=true streaks a layer along its frame N-1 to N movement. Frame 0 has no
+ * predecessor (the same clamp the legacy LayerCache applies), so the first frame stays sharp, and
+ * seeking back to it must reproduce the unblurred pixels exactly (the effect carries no
+ * cross-frame state).
+ */
+PAGX_TEST(PAGXTest, MotionBlurSamplesPreviousFrameTransform) {
+  auto makeDocument = [](bool motionBlur) {
+    auto doc = pagx::PAGXDocument::Make(200, 200);
+    auto* layer = doc->makeNode<pagx::Layer>("L");
+    layer->width = 40;
+    layer->height = 40;
+    layer->motionBlur = motionBlur;
+    auto* rect = doc->makeNode<pagx::Rectangle>();
+    rect->size.width = 40;
+    rect->size.height = 40;
+    layer->contents.push_back(rect);
+    auto* solid = doc->makeNode<pagx::SolidColor>();
+    solid->color = {1.0f, 0.0f, 0.0f, 1.0f};
+    auto* fill = doc->makeNode<pagx::Fill>();
+    fill->color = solid;
+    layer->contents.push_back(fill);
+    doc->layers.push_back(layer);
+
+    auto* anim = doc->makeNode<pagx::Animation>("anim");
+    anim->duration = 60;
+    anim->frameRate = 60;
+    doc->animations.push_back(anim);
+    auto* object = doc->makeNode<pagx::AnimationObject>();
+    object->target = "L";
+    anim->objects.push_back(object);
+    auto* x = doc->makeNode<pagx::TypedChannel<float>>();
+    x->name = "x";
+    x->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    x->keyframes.push_back({60, 60.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    object->channels.push_back(x);
+    return doc;
+  };
+
+  auto render = [](const std::shared_ptr<pagx::PAGScene>& scene, int64_t deltaUs,
+                   std::vector<uint8_t>* pixels) {
+    // Document-level animations are top-level timelines: the scene's apply pass skips them, so the
+    // caller drives the default timeline explicitly (same as the migration harness).
+    auto timeline = std::static_pointer_cast<pagx::PAGAnimation>(scene->getDefaultTimeline());
+    if (timeline != nullptr) {
+      timeline->advanceAndApply(deltaUs);
+    }
+    scene->advanceAndApply(deltaUs);
+    auto surface = pagx::PAGSurface::MakeOffscreen(200, 200);
+    if (surface == nullptr || !scene->draw(surface)) {
+      return false;
+    }
+    pixels->assign(200 * 200 * 4, 0);
+    return surface->readPixels(pixels->data(), 200 * 4);
+  };
+
+  auto blurScene = pagx::PAGScene::Make(makeDocument(true));
+  auto sharpScene = pagx::PAGScene::Make(makeDocument(false));
+  ASSERT_TRUE(blurScene != nullptr);
+  ASSERT_TRUE(sharpScene != nullptr);
+
+  std::vector<uint8_t> blurFrame0;
+  std::vector<uint8_t> sharpFrame0;
+  ASSERT_TRUE(render(blurScene, 0, &blurFrame0));
+  ASSERT_TRUE(render(sharpScene, 0, &sharpFrame0));
+  EXPECT_EQ(memcmp(blurFrame0.data(), sharpFrame0.data(), blurFrame0.size()), 0);
+
+  // 5 frames at 60 fps: x = 5, the previous frame sampled at x = 4 leaves a one-pixel streak.
+  constexpr int64_t kFiveFrames = 5 * 16667;
+  std::vector<uint8_t> blurFrame5;
+  std::vector<uint8_t> sharpFrame5;
+  ASSERT_TRUE(render(blurScene, kFiveFrames, &blurFrame5));
+  ASSERT_TRUE(render(sharpScene, kFiveFrames, &sharpFrame5));
+  int changed = 0;
+  for (size_t i = 0; i + 3 < blurFrame5.size(); i += 4) {
+    int delta = 0;
+    for (size_t c = 0; c < 4; c++) {
+      delta = std::max(delta, std::abs(static_cast<int>(blurFrame5[i + c]) -
+                                       static_cast<int>(sharpFrame5[i + c])));
+    }
+    if (delta > 8) {
+      changed++;
+    }
+  }
+  EXPECT_GT(changed, 20);
+
+  std::vector<uint8_t> blurSeekBack;
+  ASSERT_TRUE(render(blurScene, -kFiveFrames, &blurSeekBack));
+  EXPECT_EQ(memcmp(blurSeekBack.data(), blurFrame0.data(), blurSeekBack.size()), 0);
+}
+
+/**
  * Test case: Text.x and Text.y channels write the tgfx Text position, blending with mix.
  */
 PAGX_TEST(PAGXTest, ChannelTextPosition) {
