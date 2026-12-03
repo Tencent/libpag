@@ -5333,13 +5333,10 @@ CLI_TEST(PAGXHtmlTest, FauxBoldStandsDownOntoTheAuthoredStroke) {
       <Text id="label" text="AB" fontFamily="Arial" fontSize="64" position="60,120"/>
       <Fill color="#0F172A"/>
       <Stroke id="outline" color="#BE123C" width="2"/>
-      <TextModifier id="weight" fauxBold="true">
-        <RangeSelector start="0" end="1" offset="0" unit="percentage" shape="rampUp"/>
-      </TextModifier>
     </Layer>
     <Animations>
       <Animation id="boldPulse" duration="60" frameRate="60" loop="once">
-        <Object target="weight">
+        <Object target="label">
           <Channel name="fauxBold" type="bool">
             <Key time="0" value="false" interpolation="hold"/>
             <Key time="30" value="true" interpolation="hold"/>
@@ -5354,10 +5351,61 @@ CLI_TEST(PAGXHtmlTest, FauxBoldStandsDownOntoTheAuthoredStroke) {
   options.extractStyleSheet = false;
   auto html = LoadXMLAndConvert(xml, options);
   ASSERT_FALSE(html.empty());
+  // The rule has to exist: without keyframes the width assertions below would hold vacuously.
+  ASSERT_NE(html.find("@keyframes"), std::string::npos) << html;
   // The authored outline is 2px; the stood-down key must keep it and never write 0.
-  EXPECT_NE(html.find("2px"), std::string::npos) << html;
+  EXPECT_NE(html.find("stroke-width: 2px"), std::string::npos) << html;
   EXPECT_EQ(html.find("text-stroke:0px"), std::string::npos) << html;
   EXPECT_EQ(html.find("stroke-width: 0px"), std::string::npos) << html;
+}
+
+// Two spans of one Text carry different authored outlines, so their stops differ even though the tag
+// name and rule index match. The rule name has to come from the stops, or the second span would reuse
+// the first one's keyframes and paint the wrong width.
+CLI_TEST(PAGXHtmlTest, TwoTextStrokesKeepTheirOwnStops) {
+  const char* xml = R"(<pagx width="320" height="200">
+    <Layer left="0" right="0" top="0" bottom="0">
+      <Rectangle left="0" right="0" top="0" bottom="0"/>
+      <Fill color="#F8FAFC"/>
+    </Layer>
+    <Layer left="0" right="0" top="0" bottom="0">
+      <Text id="label" text="AB" fontFamily="Arial" fontSize="64" position="60,120"/>
+      <Fill color="#0F172A"/>
+      <Stroke id="thin" color="#BE123C" width="2" align="center"/>
+      <Stroke id="thick" color="#1D4ED8" width="5" align="center"/>
+    </Layer>
+    <Animations>
+      <Animation id="boldPulse" duration="60" frameRate="60" loop="once">
+        <Object target="label">
+          <Channel name="fauxBold" type="bool">
+            <Key time="0" value="false" interpolation="hold"/>
+            <Key time="30" value="true" interpolation="hold"/>
+            <Key time="60" value="false"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadXMLAndConvert(xml, options);
+  ASSERT_FALSE(html.empty());
+  auto countOf = [&html](const std::string& needle) {
+    size_t count = 0;
+    for (size_t pos = html.find(needle); pos != std::string::npos;
+         pos = html.find(needle, pos + needle.size())) {
+      ++count;
+    }
+    return count;
+  };
+  // Both spans animate, and each keeps its own base: 2px and 5px plus the emulation width.
+  EXPECT_EQ(countOf("@keyframes"), 2u) << html;
+  EXPECT_NE(html.find("stroke-width: 2px"), std::string::npos) << html;
+  EXPECT_NE(html.find("stroke-width: 5px"), std::string::npos) << html;
+  // One shared rule would have left every stop on the first span's width.
+  EXPECT_NE(html.find("stroke-width: 6."), std::string::npos) << html;
+  EXPECT_NE(html.find("stroke-width: 9."), std::string::npos) << html;
 }
 
 // The residual stage has exactly one route: either a wrapper around the host or the host's own filter
