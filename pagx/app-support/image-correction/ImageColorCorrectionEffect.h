@@ -30,6 +30,11 @@ namespace pagx {
  * temperature and tint in CIE Lab, exposure with highlights and shadows through Reinhard tone
  * mapping, then saturation. Per pixel only, no neighborhood operations. The shader mirrors the
  * editor's implementation and the two must be kept in sync.
+ *
+ * Inputs must be sRGB encoded using the sRGB primaries and transfer function. The effect does not
+ * read or apply image ICC profiles, and it does not convert Display P3, Adobe RGB, or other color
+ * spaces. Callers holding a non-sRGB image must convert it to sRGB before applying the correction.
+ * The corrected image keeps the source image's color space tag.
  */
 class ImageColorCorrectionEffect : public tgfx::RuntimeEffect {
  public:
@@ -65,8 +70,10 @@ class ImageColorCorrectionEffect : public tgfx::RuntimeEffect {
  *
  * A null result means the correction could not be constructed and the caller must fall back to the
  * unmodified image; the image itself is never modified.
- * @param image the decoded source image.
+ * @param image the decoded source image; it must be sRGB encoded because ICC and non-sRGB color
+ * spaces are not converted.
  * @param correction the parameters to apply; an inactive set returns the source unchanged.
+ * @return the corrected image with the source color space tag, or null when correction setup fails.
  */
 std::shared_ptr<tgfx::Image> ApplyColorCorrection(const std::shared_ptr<tgfx::Image>& image,
                                                   const ColorCorrection& correction);

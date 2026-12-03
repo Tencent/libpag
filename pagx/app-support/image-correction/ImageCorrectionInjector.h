@@ -43,8 +43,10 @@ struct InjectSource {
   std::shared_ptr<PAGImage> original = nullptr;
 
   /**
-   * Decoded source image the correction is computed from. A null pointer means this channel cannot
-   * correct anything: every active node is reported as degraded rather than rendered uncolorized.
+   * Decoded source image the correction is computed from. It must be sRGB encoded; ICC, Display P3,
+   * and other color spaces are not converted by the correction effect. A null pointer means this
+   * channel cannot correct anything: every active node is reported as degraded rather than rendered
+   * uncolorized.
    */
   std::shared_ptr<tgfx::Image> decoded = nullptr;
 };
