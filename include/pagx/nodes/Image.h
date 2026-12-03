@@ -30,8 +30,8 @@ class PAGImage;
 /**
  * Image represents an image resource that can be referenced by other nodes. The image source can
  * be a file path, a URL, or a base64-encoded data URI. A host-supplied ready-to-render image
- * (provided at runtime via PAGXDocument::loadFileData, loadImages, or loadImage) is cached on the
- * node but never serialized.
+ * (provided at runtime via PAGXDocument::loadFileData or loadImages) is cached on the node but
+ * never serialized.
  */
 class Image : public Node {
  public:
@@ -56,9 +56,8 @@ class Image : public Node {
  private:
   Image() = default;
 
-  // Host-supplied ready-to-render image for this resource (set via loadFileData, loadImages, or
-  // loadImage). Runtime-only state; never serialized. Takes priority over decoding from data /
-  // filePath.
+  // Host-supplied ready-to-render image for this resource (set via loadFileData or loadImages).
+  // Runtime-only state; never serialized. Takes priority over decoding from data / filePath.
   std::shared_ptr<PAGImage> runtimeImage = nullptr;
 
   friend class PAGXDocument;

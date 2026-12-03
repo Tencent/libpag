@@ -115,11 +115,8 @@ if (DEFINED EMSCRIPTEN)
 endif ()
 
 file(GLOB_RECURSE PAGX_VIEWER_FILES src/*.cpp)
-# Image color correction lives outside this directory because it is renderer-side application code
-# shared with the pagx-viewer target, which compiles the same sources. Renaming or moving a file
-# here therefore has to be mirrored in playground/pagx-viewer/CMakeLists.txt.
-file(GLOB PAGX_IMAGE_CORRECTION_FILES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/../app-support/image-correction/*.cpp)
-list(APPEND PAGX_VIEWER_FILES ${PAGX_IMAGE_CORRECTION_FILES})
+include(${CMAKE_CURRENT_SOURCE_DIR}/../app-support/image-correction/ImageCorrectionSources.cmake)
+list(APPEND PAGX_VIEWER_FILES ${PAGX_IMAGE_CORRECTION_SOURCES})
 
 if (DEFINED EMSCRIPTEN)
     add_executable(pagx-viewer ${PAGX_VIEWER_FILES})

@@ -105,8 +105,7 @@ endif ()
 
 # Image correction helpers live outside the pag library because the WeChat and playground viewers
 # compile them as application sources. The web tests exercise the same implementation directly.
-file(GLOB PAGX_IMAGE_CORRECTION_SOURCES CONFIGURE_DEPENDS
-     ${ROOT}/pagx/app-support/image-correction/*.cpp)
+include(${ROOT}/pagx/app-support/image-correction/ImageCorrectionSources.cmake)
 list(APPEND TEST_SOURCES ${PAGX_IMAGE_CORRECTION_SOURCES})
 
 # Web test adapter sources.

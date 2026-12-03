@@ -55,9 +55,11 @@ struct DocumentAccess;
 }  // namespace detail
 
 /**
- * A reference to an Image node together with the document that owns it. Enumerations that span
- * external composition documents carry the owner because every edit and every notification must be
- * routed to the owning document.
+ * A non-owning view of an Image node and its owning document. Keep the root document and its
+ * resolved external document chain alive, and do not mutate the document concurrently while using
+ * this view. Destroying the owner, removing or transferring the Image node, or detaching or
+ * replacing an external document invalidates the view; re-enumerate after any such operation.
+ * Calling loadImages() does not invalidate the view.
  */
 struct ImageNodeRef {
   /**
@@ -273,7 +275,7 @@ class PAGXDocument : public Node {
    * through several layers is enumerated once. Nodes synthesized for mounted imports are not Image
    * nodes themselves; the images they reference are owned by the sub-document that is enumerated.
    */
-  std::vector<ImageNodeRef> getImageNodes() const;
+  std::vector<ImageNodeRef> getImageNodes();
 
   /**
    * Same as getImageNodes(), restricted to Image nodes whose filePath equals the given path
@@ -281,7 +283,7 @@ class PAGXDocument : public Node {
    * one entry; they all share the same bytes but may differ in other fields.
    * @param filePath the exact file path to match against Image nodes.
    */
-  std::vector<ImageNodeRef> getImageNodesByFilePath(const std::string& filePath) const;
+  std::vector<ImageNodeRef> getImageNodesByFilePath(const std::string& filePath);
 
   /**
    * Loads external file data matching the given file path. Image data is embedded into matching
@@ -357,25 +359,6 @@ class PAGXDocument : public Node {
    * @return true if every payload was applied.
    */
   bool loadImages(const std::vector<ImageRuntimePayload>& payloads);
-
-  /**
-   * Convenience version of loadImages() for one node. The owning document is resolved by walking
-   * this document and its resolved external composition documents, so a node that belongs to an
-   * external document is not silently skipped.
-   * @param image the Image node to update.
-   * @param runtimeImage the image the node renders with, or an empty pointer to clear it.
-   * @return true if the node was found and the payload was applied.
-   */
-  bool loadImage(Image* image, std::shared_ptr<PAGImage> runtimeImage);
-
-  /**
-   * Sets the runtime image of the Image node with the given id. The lookup only covers this
-   * document's own node index, which is what cross-language bindings need.
-   * @param imageId the id of the Image node.
-   * @param runtimeImage the image the node renders with, or an empty pointer to clear it.
-   * @return true if an Image node with that id exists in this document and the payload was applied.
-   */
-  bool loadImageById(const std::string& imageId, std::shared_ptr<PAGImage> runtimeImage);
 
   /**
    * Executes auto layout on the document, positioning layers according to their layout

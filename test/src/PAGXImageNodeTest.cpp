@@ -208,7 +208,7 @@ PAGX_TEST(PAGXImageNodeTest, LoadImagesRejectsInvalidPayloadWithoutSideEffects) 
       pagx::PAGImage::MakeFromPath(ProjectPath::Absolute("resources/apitest/rotation.jpg"));
   ASSERT_TRUE(baseline != nullptr);
   ASSERT_TRUE(replacement != nullptr);
-  ASSERT_TRUE(doc->loadImage(img1, baseline));
+  ASSERT_TRUE(doc->loadImages({{doc.get(), img1, baseline}}));
   ASSERT_EQ(pagx::LayerBuilder::GetNodeRuntimeImage(img1), baseline);
 
   std::vector<pagx::ImageRuntimePayload> noOwner = {};
@@ -278,56 +278,6 @@ PAGX_TEST(PAGXImageNodeTest, LoadImagesClearsRuntimeImageWithEmptyPayload) {
 }
 
 /**
- * Test case: loadImage() walks the external composition chain to find the owning document, so a
- * caller holding only the root document can still inject into a child document's node.
- */
-PAGX_TEST(PAGXImageNodeTest, LoadImageResolvesOwnerAcrossExternalChain) {
-  auto doc = MakeHostWithChild();
-  ASSERT_TRUE(doc != nullptr);
-  auto refs = doc->getImageNodes();
-  auto childRef = FindRefById(refs, "childImg");
-  ASSERT_TRUE(childRef.image != nullptr);
-  ASSERT_TRUE(childRef.owner != nullptr);
-
-  auto firstImage =
-      pagx::PAGImage::MakeFromPath(ProjectPath::Absolute("resources/apitest/imageReplacement.png"));
-  auto secondImage =
-      pagx::PAGImage::MakeFromPath(ProjectPath::Absolute("resources/apitest/rotation.jpg"));
-  ASSERT_TRUE(firstImage != nullptr);
-  ASSERT_TRUE(secondImage != nullptr);
-
-  EXPECT_TRUE(doc->loadImage(childRef.image, firstImage));
-  EXPECT_EQ(pagx::LayerBuilder::GetNodeRuntimeImage(childRef.image), firstImage);
-
-  auto other = pagx::PAGXDocument::Make(10, 10);
-  EXPECT_FALSE(other->loadImage(childRef.image, secondImage));
-  EXPECT_EQ(pagx::LayerBuilder::GetNodeRuntimeImage(childRef.image), firstImage);
-
-  EXPECT_FALSE(doc->loadImage(nullptr, secondImage));
-}
-
-/**
- * Test case: loadImageById() only searches this document's own id index, not the external chain.
- */
-PAGX_TEST(PAGXImageNodeTest, LoadImageByIdUsesThisDocumentIndexOnly) {
-  auto doc = MakeHostWithChild();
-  ASSERT_TRUE(doc != nullptr);
-
-  auto hostImage =
-      pagx::PAGImage::MakeFromPath(ProjectPath::Absolute("resources/apitest/imageReplacement.png"));
-  ASSERT_TRUE(hostImage != nullptr);
-
-  EXPECT_TRUE(doc->loadImageById("own", hostImage));
-  auto* own = doc->findNode<pagx::Image>("own");
-  ASSERT_TRUE(own != nullptr);
-  EXPECT_EQ(pagx::LayerBuilder::GetNodeRuntimeImage(own), hostImage);
-
-  EXPECT_FALSE(doc->loadImageById("childImg", hostImage));
-  EXPECT_FALSE(doc->loadImageById("missing", hostImage));
-  EXPECT_FALSE(doc->loadImageById("slot", hostImage));
-}
-
-/**
  * Test case: injecting into a node owned by an external composition document refreshes the runtime
  * image inside the parent scene, which requires the image cache of the sub-document to be
  * invalidated as well.
@@ -365,7 +315,7 @@ PAGX_TEST(PAGXImageNodeTest, ExternalDocumentInjectionRefreshesScene) {
   ASSERT_TRUE(hostImage != nullptr);
   auto expectedTgfx = pagx::LayerBuilder::GetTGFXImage(hostImage);
   ASSERT_TRUE(expectedTgfx != nullptr);
-  EXPECT_TRUE(doc->loadImage(pattern->image, hostImage));
+  EXPECT_TRUE(childDoc->loadImages({{childDoc, pattern->image, hostImage}}));
 
   auto* refreshedComposition =
       static_cast<pagx::PAGComposition*>(scene->rootComposition()->children[0].get());
