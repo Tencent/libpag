@@ -2652,7 +2652,7 @@ class LayerBuilderContext {
     if (!image) {
       if (imageNode->data) {
         image = tgfx::Image::MakeFromEncoded(ToTGFXData(imageNode->data));
-      } else if (imageNode->filePath.find("data:") == 0) {
+      } else if (IsDataUri(imageNode->filePath)) {
         image = ImageFromDataURI(imageNode->filePath);
       } else if (!imageNode->filePath.empty()) {
         image = tgfx::Image::MakeFromFile(imageNode->filePath);

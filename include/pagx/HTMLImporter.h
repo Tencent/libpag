@@ -41,6 +41,16 @@ class FontConfig;
  * Input that uses constructs outside the subset is accepted on a best-effort basis: the
  * offending elements/properties are skipped or downgraded and a diagnostic is emitted via
  * `PAGXDocument::errors` (CLI surfaces these as warnings).
+ *
+ * Traversal is bounded to 128 nested elements. Because document-wide ID collection visits the
+ * whole tree before conversion, an over-deep document always reports at least one diagnostic via
+ * `PAGXDocument::errors`, but a specific internal pass may be cut off without its own message and
+ * can drop content (for example an inline SVG subtree, a cloned reference, or tag-name
+ * normalization). The limit bounds recursion depth, not stack bytes: the per-level frame size
+ * depends on the compiler and build configuration, so there is no portable stack-size guarantee
+ * for this call. Callers that must accept arbitrary nesting should invoke Parse on a thread with
+ * an explicitly large stack or restrict the input; the shipped CLI and test binaries reserve 8 MB
+ * on Windows, where the default is 1 MB.
  */
 class HTMLImporter {
  public:

@@ -1011,7 +1011,7 @@ bool GetPNGDimensions(const uint8_t* data, size_t size, int* width, int* height)
 }
 
 bool GetPNGDimensionsFromPath(const std::string& path, int* width, int* height) {
-  if (path.rfind("data:", 0) == 0) {
+  if (IsDataUri(path)) {
     auto decoded = DecodeBase64DataURI(path);
     if (!decoded) {
       return false;

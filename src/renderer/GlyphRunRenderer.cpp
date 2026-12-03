@@ -229,7 +229,7 @@ std::shared_ptr<tgfx::Typeface> GlyphRunRenderer::BuildTypefaceUncached(Font* fo
         codec = resource->decodedCodec;
       } else if (imageNode->data != nullptr) {
         codec = tgfx::ImageCodec::MakeFrom(ToTGFXData(imageNode->data));
-      } else if (imageNode->filePath.find("data:") == 0) {
+      } else if (IsDataUri(imageNode->filePath)) {
         auto data = DecodeBase64DataURI(imageNode->filePath);
         if (data) {
           codec = tgfx::ImageCodec::MakeFrom(ToTGFXData(data));

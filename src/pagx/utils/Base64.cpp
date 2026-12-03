@@ -24,6 +24,7 @@
 #include <memory>
 #include <new>
 #include "pagx/utils/AllocationBudget.h"
+#include "pagx/utils/StringUtils.h"
 
 namespace pagx {
 
@@ -134,6 +135,7 @@ bool IsDataUri(std::string_view uri) {
 // Returns the offset of the base64 payload inside a `data:` URI, or std::string::npos when the
 // URI is not a base64-encoded one. The scheme is compared case-insensitively because RFC 3986
 // makes URI schemes case-insensitive, and a hand-authored `DATA:` reaches the same callers.
+// Only a complete ASCII-case-insensitive `base64` parameter before the first comma is a marker.
 static size_t Base64PayloadOffset(std::string_view dataURI) {
   static constexpr const char* DATA_SCHEME = "data:";
   static constexpr size_t DATA_SCHEME_LENGTH = 5;
@@ -149,11 +151,18 @@ static size_t Base64PayloadOffset(std::string_view dataURI) {
   if (commaPos == std::string::npos) {
     return std::string::npos;
   }
-  auto base64Pos = dataURI.find(";base64");
-  if (base64Pos == std::string::npos || base64Pos > commaPos) {
-    return std::string::npos;
+  auto metadata = ToLowerAscii(std::string(dataURI.substr(5, commaPos - 5)));
+  auto parameterPos = metadata.find(';');
+  while (parameterPos != std::string::npos) {
+    auto parameterEnd = metadata.find(';', parameterPos + 1);
+    auto parameterLength =
+        parameterEnd == std::string::npos ? std::string::npos : parameterEnd - parameterPos - 1;
+    if (metadata.substr(parameterPos + 1, parameterLength) == "base64") {
+      return commaPos + 1;
+    }
+    parameterPos = parameterEnd;
   }
-  return commaPos + 1;
+  return std::string_view::npos;
 }
 
 std::shared_ptr<Data> DecodeBase64DataURI(std::string_view dataURI) {
