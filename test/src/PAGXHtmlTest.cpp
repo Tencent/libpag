@@ -5436,13 +5436,24 @@ CLI_TEST(PAGXHtmlTest, TwoTextStrokesKeepTheirOwnStops) {
   options.extractStyleSheet = false;
   auto html = LoadXMLAndConvert(xml, options);
   ASSERT_FALSE(html.empty());
-  // Both spans animate, and each keeps its own base: 2px and 5px plus the emulation width.
+  // Both spans animate, and each keeps its own base - checked per rule, not just per document: one
+  // rule has to carry the 2px outline and the other the 5px one, never both.
   EXPECT_EQ(CountOccurrences(html, "@keyframes"), 2u) << html;
-  EXPECT_NE(html.find("stroke-width: 2px"), std::string::npos) << html;
-  EXPECT_NE(html.find("stroke-width: 5px"), std::string::npos) << html;
-  // One shared rule would have left every stop on the first span's width.
-  EXPECT_NE(html.find("stroke-width: 6."), std::string::npos) << html;
-  EXPECT_NE(html.find("stroke-width: 9."), std::string::npos) << html;
+  int thinRules = 0;
+  int thickRules = 0;
+  for (size_t pos = html.find("@keyframes "); pos != std::string::npos;
+       pos = html.find("@keyframes ", pos + 1)) {
+    auto end = html.find("\n}\n", pos);
+    ASSERT_NE(end, std::string::npos) << html;
+    auto rule = html.substr(pos, end - pos);
+    const bool thin = rule.find("stroke-width: 2px") != std::string::npos;
+    const bool thick = rule.find("stroke-width: 5px") != std::string::npos;
+    EXPECT_FALSE(thin && thick) << rule;
+    thinRules += thin ? 1 : 0;
+    thickRules += thick ? 1 : 0;
+  }
+  EXPECT_EQ(thinRules, 1) << html;
+  EXPECT_EQ(thickRules, 1) << html;
 }
 
 // The residual stage has exactly one route: either a wrapper around the host or the host's own filter
