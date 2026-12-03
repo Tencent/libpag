@@ -5321,6 +5321,45 @@ CLI_TEST(PAGXHtmlTest, ResidualStageStaysInlineOnAShapeHost) {
   EXPECT_EQ(countOf("url(#"), 1u) << html;
 }
 
+// A faux-bold key that stands down must restore the span's own outline, not zero it: the base width
+// comes from the tag's record, so a Text whose Stroke is static keeps it through the animation.
+CLI_TEST(PAGXHtmlTest, FauxBoldStandsDownOntoTheAuthoredStroke) {
+  const char* xml = R"(<pagx width="320" height="200">
+    <Layer left="0" right="0" top="0" bottom="0">
+      <Rectangle left="0" right="0" top="0" bottom="0"/>
+      <Fill color="#F8FAFC"/>
+    </Layer>
+    <Layer left="0" right="0" top="0" bottom="0">
+      <Text id="label" text="AB" fontFamily="Arial" fontSize="64" position="60,120"/>
+      <Fill color="#0F172A"/>
+      <Stroke id="outline" color="#BE123C" width="2"/>
+      <TextModifier id="weight" fauxBold="true">
+        <RangeSelector start="0" end="1" offset="0" unit="percentage" shape="rampUp"/>
+      </TextModifier>
+    </Layer>
+    <Animations>
+      <Animation id="boldPulse" duration="60" frameRate="60" loop="once">
+        <Object target="weight">
+          <Channel name="fauxBold" type="bool">
+            <Key time="0" value="false" interpolation="hold"/>
+            <Key time="30" value="true" interpolation="hold"/>
+            <Key time="60" value="false"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadXMLAndConvert(xml, options);
+  ASSERT_FALSE(html.empty());
+  // The authored outline is 2px; the stood-down key must keep it and never write 0.
+  EXPECT_NE(html.find("2px"), std::string::npos) << html;
+  EXPECT_EQ(html.find("text-stroke:0px"), std::string::npos) << html;
+  EXPECT_EQ(html.find("stroke-width: 0px"), std::string::npos) << html;
+}
+
 // The residual stage has exactly one route: either a wrapper around the host or the host's own filter
 // list. Emitting it in both places doubled the effect, and emitting it in neither lost it.
 CLI_TEST(PAGXHtmlTest, ResidualStageIsAppliedExactlyOnce) {

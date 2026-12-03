@@ -1099,11 +1099,15 @@ void HTMLWriter::writeText(HTMLBuilder& out, const Text* text, const Fill* fill,
       }
     }
   }
+  // Width of the outline this span really emits, recorded for the animation pass: a faux-bold key
+  // that stands down must keep this base instead of writing zero.
+  float realTextStrokeWidth = -1.0f;
   if (stroke && stroke->color && stroke->color->nodeType() == NodeType::SolidColor) {
     auto sc = static_cast<const SolidColor*>(stroke->color);
     bool hasFill = fill && fill->color;
     auto strokeCss = ResolveTextStrokeCss(stroke->width, stroke->align, hasFill);
     if (strokeCss.width > 0.0f) {
+      realTextStrokeWidth = strokeCss.width;
       style += ";-webkit-text-stroke:" + CssFloatToString(strokeCss.width) + "px " +
                ColorToRGBA(sc->color, stroke->alpha);
       if (strokeCss.paintOrderStrokeFill) {
@@ -1135,6 +1139,10 @@ void HTMLWriter::writeText(HTMLBuilder& out, const Text* text, const Fill* fill,
   auto animId = _ctx->claimAnimatedDomId({tb, fill, stroke, text});
   if (!animId.empty()) {
     out.addAttr("id", animId);
+    auto& facts = _ctx->animation.tagFacts[animId];
+    facts.tagName = "span";
+    facts.inlineAbsolute = style.find("position:absolute") != std::string::npos;
+    facts.textStrokeWidth = realTextStrokeWidth;
   }
   out.addAttr("style", style);
   // Inside a TextBox the container uses word-wrap not white-space:pre, so U+000A
