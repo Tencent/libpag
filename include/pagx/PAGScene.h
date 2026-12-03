@@ -140,7 +140,9 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
    * callers must advance the scene (or its timelines) beforehand. When the document declares a
    * default output view, only the target layer is rendered into the outputBounds rectangle. Use
    * getOutputBounds() together with the effective display zoom and content offset to size and
-   * position the output on the surface.
+   * position the output on the surface. Output view rendering applies the zoom scale, content
+   * offset, and background color. Render mode, tile options, and subtree caching apply to
+   * whole-canvas rendering.
    * This method manages the surface device's context lock internally. Callers must not already
    * hold that lock; use pagx::Record() from pagx/tgfx.h to render with an explicitly locked context.
    * @param surface    the destination surface.
@@ -191,10 +193,7 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
 
   /**
    * Returns the display options used when drawing this PAGScene. The returned object is owned by
-   * this PAGScene and remains valid until the PAGScene is destroyed. When the document renders a
-   * output view, only the zoom scale, content offset and background color affect the
-   * output; the render mode, tile options and subtree cache do not, because the target layer is
-   * drawn directly instead of through the display list.
+   * this PAGScene and remains valid until the PAGScene is destroyed.
    */
   PAGDisplayOptions* getDisplayOptions() const;
 
