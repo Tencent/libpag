@@ -137,6 +137,7 @@ SVGExportOptions:
   textMode = Fidelity
     Fidelity | Native
   embedFontsAsWoff2, fontConfig
+  includeProvenance = false
   animation:
     selection = Default
       Default | All | Named
@@ -161,6 +162,7 @@ SVGExportOptions:
 | `--svg-animation-policy strict\|best-effort` | 动效失败策略 |
 | `--svg-static-policy vector-only\|preserve-appearance\|best-effort` | 静态表示策略 |
 | `--svg-text-mode fidelity\|native` | 文字表示模式 |
+| `--svg-provenance` | 输出内部 source identity，仅用于固定 browser gate 与诊断 |
 
 Named / All 互斥，关闭动画与选择参数互斥；未知 ID、非法值及冲突失败，不 fallback。SVG 不使用 `--text-to-path`。SDK / CLI 使用相同有效选项、资源、状态来源和失败结果；warnings 输出到 stderr，不以成功提示遮蔽损失。
 

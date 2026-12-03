@@ -57,6 +57,7 @@ struct ExportOptions {
   std::string svgAnimationId = {};
   pagx::SVGAnimationPolicy svgAnimationPolicy = pagx::SVGAnimationPolicy::Strict;
   bool svgAnimationSelected = false;
+  bool svgProvenance = false;
   bool textToPath = false;
   bool pptBakeUnsupported = true;
   bool pptIgnoreGlyphRuns = false;
@@ -113,6 +114,7 @@ constexpr const char* kSVGUsage = R"(SVG options:
   --svg-animation <id>        Export only the named Animation
   --svg-all-animations        Export every top-level Animation
   --svg-animation-policy <p>  strict | best-effort (default: strict)
+  --svg-provenance            Write internal source-identity attributes for the browser gates
 
 )";
 
@@ -418,6 +420,9 @@ static int ParseOptions(int argc, char* argv[], ExportOptions* options) {
         return 1;
       }
       MarkNonVideoOption(options, "--svg-animation-policy");
+    } else if (arg == "--svg-provenance") {
+      options->svgProvenance = true;
+      MarkNonVideoOption(options, "--svg-provenance");
     } else if (arg == "--svg-all-animations") {
       if (options->svgAnimationSelected) {
         std::cerr << "pagx export: error: --svg-animation and --svg-all-animations are "
@@ -660,6 +665,7 @@ static int ExportToSVG(const ExportOptions& options) {
   svgOptions.animation.selection = options.svgAnimationSelection;
   svgOptions.animation.animationId = options.svgAnimationId;
   svgOptions.animation.policy = options.svgAnimationPolicy;
+  svgOptions.includeProvenance = options.svgProvenance;
 
   std::vector<std::string> svgWarnings = {};
   std::vector<pagx::SVGDiagnostic> svgDiagnostics = {};

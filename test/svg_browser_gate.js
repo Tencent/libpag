@@ -618,7 +618,7 @@ function buildCommands(item, time, svgPath, refPath, witnessPath) {
   else if (item.rootSelection === 'named') selection.push('--svg-animation', item.animationId);
   else if (item.rootSelection === 'all') selection.push('--svg-all-animations');
   const exportArgs = ['export', '--input', item.pagx, '--format', 'svg', '--output', svgPath,
-    '--svg-text-mode', item.textMode, ...selection];
+    '--svg-text-mode', item.textMode, '--svg-provenance', ...selection];
   const renderArgs = ['render', item.pagx, '--svg-reference', '--output', refPath,
     '--svg-source-witness', witnessPath,
     '--background', item.canvas.background, '--scale', String(item.canvas.scale), ...selection];

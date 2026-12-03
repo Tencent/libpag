@@ -330,6 +330,16 @@ struct SVGExportOptions {
    * Animation selection options. Ignored when exportAnimation is false.
    */
   SVGAnimationOptions animation = {};
+
+  /**
+   * Whether to write internal provenance attributes (data-pagx-draw-id, data-draw, data-geometry,
+   * data-run, data-paint, data-glyph, data-role, data-origins, data-copies) and the generated
+   * prepared-leaf id. They identify the runtime draw behind each emitted element for the fixed
+   * browser fidelity gates and for diagnostics, and do not affect rendering. The default value is
+   * false so a regular export contains only SVG content; animated leaves still receive a generated
+   * id when an SMIL track targets them.
+   */
+  bool includeProvenance = false;
 };
 
 /**

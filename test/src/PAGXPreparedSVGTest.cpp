@@ -131,6 +131,7 @@ PAGX_TEST(PAGXPreparedSVGTest, OwnedSolidPaintsKeepBaseAndOverlayAlphaIndependen
   op.paintSnapshots.push_back(overlay);
   pagx::SVGExportOptions options = {};
   options.staticPolicy = pagx::SVGStaticExportPolicy::VectorOnly;
+  options.includeProvenance = true;
   pagx::XMLBuilder defs;
   pagx::XMLBuilder out;
   pagx::SVGPreparedEmitter emitter(&defs, options, nullptr, nullptr, nullptr, nullptr);
@@ -304,7 +305,9 @@ PAGX_TEST(PAGXPreparedSVGTest, GlyphPositioningUsesActualPathsForEveryOwnedPosit
   op.textBlob = builder.build();
   pagx::XMLBuilder defs;
   pagx::XMLBuilder out;
-  pagx::SVGPreparedEmitter emitter(&defs, {}, nullptr, nullptr, nullptr, nullptr);
+  pagx::SVGExportOptions options = {};
+  options.includeProvenance = true;
+  pagx::SVGPreparedEmitter emitter(&defs, options, nullptr, nullptr, nullptr, nullptr);
   ASSERT_TRUE(emitter.Emit(out, op, 1, pagx::LayerPlacement::Background));
   ASSERT_EQ(emitter.emittedLeaves().size(), 4u);
   auto xml = out.release();
@@ -385,6 +388,7 @@ PAGX_TEST(PAGXPreparedSVGTest, PainterBeforeTextModifierConsumesFinalGlyphState)
   pagx::SVGExportOptions options = {};
   options.exportAnimation = false;
   options.embedFontsAsWoff2 = false;
+  options.includeProvenance = true;
   auto session = pagx::SVGExportSession::Make(document.get(), options);
   ASSERT_NE(session, nullptr);
   auto frame = session->PrepareFrame(0);
@@ -479,6 +483,7 @@ PAGX_TEST(PAGXPreparedSVGTest, OuterPainterDoesNotInheritInnerGroupAlphaAndCopie
   document->applyLayout();
   pagx::SVGExportOptions options = {};
   options.exportAnimation = false;
+  options.includeProvenance = true;
   auto session = pagx::SVGExportSession::Make(document.get(), options);
   ASSERT_NE(session, nullptr);
   auto frame = session->PrepareFrame(0);
@@ -886,7 +891,9 @@ PAGX_TEST(PAGXPreparedSVGTest, GlyphRangesBelongToTheActualPainterAndNotItsPaint
   EXPECT_EQ(pagx::SVGPreparedEmitter::TakeGlyphOrdinal(op, &cursors), 2u);
   pagx::XMLBuilder defs;
   pagx::XMLBuilder output;
-  pagx::SVGPreparedEmitter emitter(&defs, {}, nullptr, nullptr, nullptr, nullptr);
+  pagx::SVGExportOptions options = {};
+  options.includeProvenance = true;
+  pagx::SVGPreparedEmitter emitter(&defs, options, nullptr, nullptr, nullptr, nullptr);
   EXPECT_NE(emitter.EmitDraw(output, op, 1, pagx::LayerPlacement::Background),
             pagx::SVGPreparedEmitResult::Failed);
   const auto xml = output.release();

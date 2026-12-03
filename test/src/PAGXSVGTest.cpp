@@ -154,6 +154,32 @@ PAGX_TEST(PAGXSVGTest, SVGExport_Rectangle) {
   SaveFile(svg, "PAGXSVGTest/svg_export_rectangle.svg");
 }
 
+PAGX_TEST(PAGXSVGTest, SVGExport_InternalProvenanceIsOptIn) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  auto* rect = doc->makeNode<pagx::Rectangle>("rect");
+  rect->position = {50, 50};
+  rect->size = {80, 80};
+  auto* fill = doc->makeNode<pagx::Fill>("fill");
+  auto* solid = doc->makeNode<pagx::SolidColor>();
+  solid->color = {1, 0, 0, 1};
+  fill->color = solid;
+  layer->contents = {rect, fill};
+  doc->layers.push_back(layer);
+
+  auto plain = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(plain.empty());
+  EXPECT_EQ(plain.find("data-pagx-draw-id"), std::string::npos) << plain;
+  EXPECT_EQ(plain.find("prepared_leaf_"), std::string::npos) << plain;
+
+  pagx::SVGExportOptions options = {};
+  options.includeProvenance = true;
+  auto verbose = pagx::SVGExporter::ToSVG(*doc, options);
+  ASSERT_FALSE(verbose.empty());
+  EXPECT_NE(verbose.find("data-pagx-draw-id"), std::string::npos) << verbose;
+  EXPECT_NE(verbose.find("prepared_leaf_"), std::string::npos) << verbose;
+}
+
 /**
  * Test SVG export of ellipse and circle elements.
  */
@@ -5026,7 +5052,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_PreparedForegroundPaintsAfterChildren) {
   layer->children.push_back(child);
   doc->layers.push_back(layer);
 
-  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  pagx::SVGExportOptions options = {};
+  options.includeProvenance = true;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
   auto backgroundPos = svg.find("fill=\"#FF0000\"");
   auto childPos = svg.find("fill=\"#00FF00\"");
   auto foregroundPos = svg.find("fill=\"#0000FF\"");
@@ -5061,7 +5089,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_StaticLayerStaysPreparedBesideAnimatedLayer) {
   AttachTimeline(doc->layers[0], "anim");
 
   std::vector<std::string> warnings;
-  auto svg = pagx::SVGExporter::ToSVG(*doc, {}, &warnings);
+  pagx::SVGExportOptions options = {};
+  options.includeProvenance = true;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options, &warnings);
   EXPECT_FALSE(svg.empty());
   EXPECT_NE(svg.find("<animate"), std::string::npos) << svg;
   size_t leafCount = 0;
@@ -10748,7 +10778,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_RepeaterOuterGradientFitsEachCopy) {
   layer->contents = {rect, repeater, fill};
   doc->layers.push_back(layer);
 
-  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  pagx::SVGExportOptions options = {};
+  options.includeProvenance = true;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
   ASSERT_FALSE(svg.empty());
   EXPECT_NE(svg.find("data-copies=\"0\""), std::string::npos) << svg;
   EXPECT_NE(svg.find("data-copies=\"1\""), std::string::npos) << svg;

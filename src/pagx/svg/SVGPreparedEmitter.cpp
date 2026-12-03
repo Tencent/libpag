@@ -1111,35 +1111,41 @@ void SVGPreparedEmitter::leafAttributes(XMLBuilder& out, const tgfx::VectorDrawO
   if (leadingTransform) {
     out.addRequiredAttribute("transform", MatrixString(matrix));
   }
-  out.addRequiredAttribute("id", leaf.id);
-  if (compiledRecord != nullptr && !lastLeafKey.renderIdentity.empty()) {
-    out.addRequiredAttribute(
-        "data-pagx-draw-id",
-        lastLeafKey.renderIdentity +
-            (lastLeafKey.role == tgfx::VectorPaintSnapshot::Role::Base ? "/base" : "/overlay"));
-  } else if (layer != nullptr) {
-    out.addRequiredAttribute("data-pagx-draw-id",
-                             SVGPreparedDrawIdentity(*layer, op, glyphIndex, leaf.role));
+  // Compiled SMIL tracks target this element by id, so animated leaves always need one. Other
+  // leaves expose the generated identity only through the diagnostic provenance option.
+  if (compiledRecord != nullptr || options.includeProvenance) {
+    out.addRequiredAttribute("id", leaf.id);
   }
-  out.addRequiredAttribute("data-draw", std::to_string(op.drawOrdinal));
-  out.addRequiredAttribute("data-geometry", std::to_string(op.geometryOrdinal));
-  out.addRequiredAttribute("data-run", std::to_string(op.runOrdinal));
-  out.addRequiredAttribute("data-paint", std::to_string(paintIndex));
-  out.addRequiredAttribute("data-glyph", std::to_string(glyphIndex));
-  out.addRequiredAttribute(
-      "data-role", op.paintSnapshots[paintIndex].role == tgfx::VectorPaintSnapshot::Role::Base
-                       ? "base"
-                       : "overlay");
-  out.addRequiredAttribute("data-origins", std::to_string(op.sourceProvenance.size()));
-  if (!op.copyProvenance.empty()) {
-    std::string copies = {};
-    for (const auto& copy : op.copyProvenance) {
-      if (!copies.empty()) {
-        copies += '/';
-      }
-      copies += std::to_string(copy.copyIndex);
+  if (options.includeProvenance) {
+    if (compiledRecord != nullptr && !lastLeafKey.renderIdentity.empty()) {
+      out.addRequiredAttribute(
+          "data-pagx-draw-id",
+          lastLeafKey.renderIdentity +
+              (lastLeafKey.role == tgfx::VectorPaintSnapshot::Role::Base ? "/base" : "/overlay"));
+    } else if (layer != nullptr) {
+      out.addRequiredAttribute("data-pagx-draw-id",
+                               SVGPreparedDrawIdentity(*layer, op, glyphIndex, leaf.role));
     }
-    out.addRequiredAttribute("data-copies", copies);
+    out.addRequiredAttribute("data-draw", std::to_string(op.drawOrdinal));
+    out.addRequiredAttribute("data-geometry", std::to_string(op.geometryOrdinal));
+    out.addRequiredAttribute("data-run", std::to_string(op.runOrdinal));
+    out.addRequiredAttribute("data-paint", std::to_string(paintIndex));
+    out.addRequiredAttribute("data-glyph", std::to_string(glyphIndex));
+    out.addRequiredAttribute(
+        "data-role", op.paintSnapshots[paintIndex].role == tgfx::VectorPaintSnapshot::Role::Base
+                         ? "base"
+                         : "overlay");
+    out.addRequiredAttribute("data-origins", std::to_string(op.sourceProvenance.size()));
+    if (!op.copyProvenance.empty()) {
+      std::string copies = {};
+      for (const auto& copy : op.copyProvenance) {
+        if (!copies.empty()) {
+          copies += '/';
+        }
+        copies += std::to_string(copy.copyIndex);
+      }
+      out.addRequiredAttribute("data-copies", copies);
+    }
   }
   if (leadingTransform) {
     return;
@@ -2785,7 +2791,9 @@ bool SVGPreparedEmitter::emitNativeText(XMLBuilder& out, const tgfx::VectorDrawO
     if (vertical) {
       out.addAttribute("writing-mode", "vertical-rl");
     }
-    out.addRequiredAttribute("data-glyph-count", std::to_string(line->count));
+    if (options.includeProvenance) {
+      out.addRequiredAttribute("data-glyph-count", std::to_string(line->count));
+    }
     out.addRequiredAttribute("x", glyphX.empty() ? FloatToString(x) : glyphX);
     out.addRequiredAttribute("y", y);
     if (glyphX.empty()) {
