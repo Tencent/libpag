@@ -809,11 +809,8 @@ bool PAGScene::renderTo(const std::shared_ptr<PAGSurface>& surface, tgfx::Contex
     const auto& contentOffset = displayList->contentOffset();
     const auto& bounds = *outputBounds;
     ApplyOutputViewTransform(canvas, bounds, zoomScale, contentOffset);
-    // The output window is the only visible area. A host that keeps sizing its surface from
-    // width()/height() must not see target content painted outside the declared rectangle, and
-    // the extra pixel that ceil(bounds * scale) adds for fractional bounds must stay transparent.
-    // The clip is expressed in root coordinates, which is the space the current canvas matrix
-    // maps to the surface.
+    // Clip target content in root coordinates. Pixels outside the output window retain the
+    // background if the surface was cleared.
     canvas->clipRect(tgfx::Rect::MakeXYWH(bounds.x, bounds.y, bounds.width, bounds.height));
     // Prepare the reusable wrapper just before drawing. A failure here or in draw() must not
     // consume the pending redraw: the host has to retry once the tree is repaired.
@@ -1070,6 +1067,10 @@ bool PAGScene::hitTestLayer(const PAGLayer* layer, float surfaceX, float surface
   return layer->runtimeLayer->hitTestPoint(rootPoint.x, rootPoint.y, pixelHitTest);
 }
 
+// Maps the tgfx probe results back to PAGLayer handles without a persistent registry. The runtime
+// tree can contain helper layers (mask owners, composition slots) that have no PAGLayer, so only
+// hits present in the order map are kept. A single walk keeps the mapping in sync with the current
+// tree without register/unregister bookkeeping.
 std::vector<std::shared_ptr<PAGLayer>> PAGScene::getLayersUnderPoint(float surfaceX,
                                                                      float surfaceY) {
   Point rootPoint = {};

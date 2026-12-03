@@ -306,16 +306,14 @@ class PAGXView {
   void resetForFreshCapture();
 
   /**
-   * Returns the logical output width: the declared output window width, or the document canvas
-   * width when no output view is declared. Available after parsing; zero for an invalid view.
+   * Returns the width of the PAGX content in content pixels.
    */
   float contentWidth() const {
     return pagxWidth;
   }
 
   /**
-   * Returns the logical output height: the declared output window height, or the document canvas
-   * height when no output view is declared. Available after parsing; zero for an invalid view.
+   * Returns the height of the PAGX content in content pixels.
    */
   float contentHeight() const {
     return pagxHeight;
@@ -355,7 +353,6 @@ class PAGXView {
    * - fitScale: scale factor applied to fit PAGX content into the canvas (contain mode).
    * - centerOffsetX/Y: pixel offset for centering the scaled content in the canvas.
    *
-   * These are the static base fit parameters, without user pan/zoom.
    * Usage: baseX = (cocraftX - boundsOriginX) * fitScale + centerOffsetX
    */
   emscripten::val getContentTransform() const;

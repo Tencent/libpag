@@ -78,16 +78,10 @@ class PAGXView {
 
   void draw();
 
-  /**
-   * Returns the output window width when a default output view is present, or the document width.
-   */
   float contentWidth() const {
     return pagxWidth;
   }
 
-  /**
-   * Returns the output window height when a default output view is present, or the document height.
-   */
   float contentHeight() const {
     return pagxHeight;
   }

@@ -130,14 +130,12 @@ export interface StringVector {
 
 /**
  * Content transform parameters for mapping cocraft canvas coordinates to canvas pixel positions.
- * Returned by View.getContentTransform(). These values are static per file load and canvas size,
- * without user pan/zoom. A declared output window contributes its root origin to boundsOriginX/Y;
- * the custom or explicitly overridden origin remains the coordinate base.
+ * Returned by View.getContentTransform(). These values are static per file load and canvas size.
  */
 export interface ContentTransform {
-    /** Custom/overridden content origin X plus the declared output window origin X. */
+    /** X coordinate of the PAGX content bounds origin in cocraft canvas coordinates. */
     boundsOriginX: number;
-    /** Custom/overridden content origin Y plus the declared output window origin Y. */
+    /** Y coordinate of the PAGX content bounds origin in cocraft canvas coordinates. */
     boundsOriginY: number;
     /** Scale factor applied to fit PAGX content into the canvas (contain mode). */
     fitScale: number;
@@ -161,8 +159,8 @@ export interface NodePosition {
 }
 
 /**
- * Axis-aligned rectangle in base canvas pixels, accounting for the output window origin, content
- * fit scale and centering offset. User pan/zoom is applied separately by the caller.
+ * Root-space axis-aligned rectangle. Coordinates are in canvas pixels, already accounting for
+ * the content fit scale and centering offset applied to contentLayer.
  */
 export interface ImageRect {
     x: number;

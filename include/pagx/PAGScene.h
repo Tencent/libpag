@@ -172,10 +172,11 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
    * After setting zoom and precision, read getDisplayOptions()->getZoomScale() for the effective
    * drawing scale, which may differ from the requested value because of quantization. When that
    * scale is positive and the content offset is zero, the natural output pixel size is
-   * ceil(bounds.width * effectiveScale) by ceil(bounds.height * effectiveScale). A non-positive
-   * scale cannot produce a drawable output. For a panned or centered viewport, also account for
-   * getDisplayOptions()->getContentOffset(): surfacePoint = offset + effectiveScale *
-   * (rootPoint - bounds.origin). width() and height() still report the original document canvas.
+   * ceil(bounds.width * effectiveScale) by ceil(bounds.height * effectiveScale). Non-finite zoom
+   * requests are treated as zero, and only positive scales can produce a drawable output. For a
+   * panned or centered viewport, also account for getDisplayOptions()->getContentOffset():
+   * surfacePoint = offset + effectiveScale * (rootPoint - bounds.origin). width() and height()
+   * still report the original document canvas.
    * draw() clips content to the output view bounds; uncovered surface pixels retain the configured
    * background when clearing, so they are transparent only when that background is transparent.
    * @return the output rectangle, or std::nullopt when the document has no output view and draw()
@@ -223,7 +224,8 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
    * offset applied) instead of the composition's local coordinates.
    * When the document declares an output view, only the target layer and its descendants are
    * searched, and the point must map inside the declared output view bounds. A declaration that
-   * cannot be honored returns an empty array.
+   * cannot be honored returns an empty array. The same output view restrictions apply to
+   * PAGLayer::hitTestPoint().
    * @param surfaceX the x coordinate in surface (device) space.
    * @param surfaceY the y coordinate in surface (device) space.
    */

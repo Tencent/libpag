@@ -98,7 +98,7 @@ class PAGDisplayOptions {
   /**
    * Sets the scale factor applied to the runtime layer tree during drawing. Adjusting this value is
    * more cache-friendly than modifying layer transforms for viewport zooming.
-   * @param zoomScale the requested scale factor. A non-finite value is treated as zero.
+   * @param zoomScale the scale factor to apply.
    */
   void setZoomScale(float zoomScale);
 

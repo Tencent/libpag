@@ -121,12 +121,12 @@ export interface _PAGXView {
   _draw(): void;
 
   /**
-   * Returns the output window width when a default output view is present, or the document width.
+   * Returns the original width of the PAGX content.
    */
   _contentWidth(): number;
 
   /**
-   * Returns the output window height when a default output view is present, or the document height.
+   * Returns the original height of the PAGX content.
    */
   _contentHeight(): number;
 
