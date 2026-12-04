@@ -2991,6 +2991,7 @@ void HTMLWriter::writeLayer(HTMLBuilder& out, const Layer* layer, float parentAl
     }
     facts.residualPrecedesAnimated = residualBeforeAnimated;
     facts.hasPadding = style.find("padding") != std::string::npos;
+    facts.isLayoutContainer = isFlexContainer;
   } else {
     // A plain document layer keeps its authored id: it is still a host the residual wrapper may need,
     // so it gets the same record. Registration must not depend on the id having been claimed.
@@ -3019,6 +3020,7 @@ void HTMLWriter::writeLayer(HTMLBuilder& out, const Layer* layer, float parentAl
       }
       facts.residualPrecedesAnimated = residualBeforeAnimated;
       facts.hasPadding = style.find("padding") != std::string::npos;
+      facts.isLayoutContainer = isFlexContainer;
     }
   }
   if (!layer->name.empty()) {

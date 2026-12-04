@@ -482,6 +482,10 @@ class HTMLWriterContext {
       // The tag's own style carries padding, so an `inset:0` child box would sit inside it and move
       // the content by the padding amount. Those hosts keep the outer route.
       bool hasPadding = false;
+      // The tag lays out its own children (a flex container) or its content takes part in that flow,
+      // so an extra `inset:0` box would become their parent and replace that layout. Such hosts keep
+      // the outer route.
+      bool isLayoutContainer = false;
     };
     std::unordered_map<std::string, TagInfo> tagFacts = {};
 

@@ -7930,6 +7930,43 @@ CLI_TEST(PAGXHtmlTest, AnimationGroupPreservation) {
   EXPECT_NE(grpTag.find("animation:pagx_grp_0 1s linear infinite"), std::string::npos);
 }
 
+// A host that lays out its own children cannot take the inner wrapper: the extra box would become the
+// children's parent and replace the flex layout with normal flow. It keeps the outer route.
+CLI_TEST(PAGXHtmlTest, InnerResidualWrapperAvoidsAFlexContainerHost) {
+  const char* xml = R"(<pagx width="320" height="200">
+    <Layer left="0" right="0" top="0" bottom="0">
+      <Rectangle left="0" right="0" top="0" bottom="0"/><Fill color="#FFFFFF"/>
+    </Layer>
+    <Layer id="row" left="0" right="0" top="0" bottom="0" layout="horizontal">
+      <InnerShadowFilter id="ring" offsetX="0" offsetY="0" blurX="0" blurY="0" color="#FF4D00"/>
+      <BlurFilter id="soft" blurX="4" blurY="4"/>
+      <Layer id="a" width="20" height="20"><Rectangle position="10,10" size="20,20"/><Fill color="#111827"/></Layer>
+      <Layer id="b" width="20" height="20"><Rectangle position="10,10" size="20,20"/><Fill color="#1D4ED8"/></Layer>
+    </Layer>
+    <Animations>
+      <Animation id="soften" duration="60" frameRate="60" loop="once">
+        <Object target="soft">
+          <Channel name="blurX" type="float">
+            <Key time="0" value="4" interpolation="linear"/><Key time="60" value="10"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadXMLAndConvert(xml, options);
+  ASSERT_FALSE(html.empty());
+  ASSERT_NE(html.find("display:flex"), std::string::npos) << html;
+  auto wrapperAt = html.find("inset:0;filter:url(#");
+  ASSERT_NE(wrapperAt, std::string::npos) << html;
+  // Outer route: the wrapper opens before the flex container, never inside it.
+  EXPECT_LT(wrapperAt, html.find("display:flex")) << html;
+  // The two children stay siblings of the container, so no extra box sits between them.
+  EXPECT_EQ(CountOccurrences(html, "inset:0;filter:url(#"), static_cast<size_t>(1)) << html;
+}
+
 // The staging names belong to the export only while it runs. A file that happens to sit there was not
 // produced by it, so the export refuses instead of deleting it - and leaves the previous html alone.
 CLI_TEST(PAGXHtmlTest, ExportToFileNeverDeletesAForeignStagingPath) {
