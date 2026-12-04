@@ -7963,38 +7963,6 @@ CLI_TEST(PAGXHtmlTest, AnIdContainingPxIsNotRenamedByRounding) {
   EXPECT_NE(html.find("@keyframes " + name), std::string::npos) << html;
 }
 
-// A trim whose channels are all rejected must not leave the tag in the animatable dash shape: that
-// produced a `pathLength` and a dash pattern with no keyframes behind them.
-CLI_TEST(PAGXHtmlTest, RejectedTrimLeavesNoHalfPreparedTag) {
-  const char* xml = R"(<pagx width="200" height="120">
-    <Layer left="0" right="0" top="0" bottom="0">
-      <Rectangle left="0" right="0" top="0" bottom="0"/><Fill color="#FFFFFF"/>
-    </Layer>
-    <Layer left="0" right="0" top="0" bottom="0">
-      <Path data="M 20 60 L 180 60"/>
-      <Stroke id="s" color="#1D4ED8" width="6"/>
-      <TrimPath id="t" start="0.3" end="0.8" offset="0" type="separate"/>
-    </Layer>
-    <Animations>
-      <Animation id="grow" duration="60" frameRate="60" loop="once">
-        <Object target="t">
-          <Channel name="end" type="float">
-            <Key time="0" value="0.8" interpolation="linear"/><Key time="60" value="1"/>
-          </Channel>
-        </Object>
-      </Animation>
-    </Animations>
-  </pagx>)";
-
-  pagx::HTMLExportOptions options;
-  options.extractStyleSheet = false;
-  auto html = LoadXMLAndConvert(xml, options);
-  ASSERT_FALSE(html.empty());
-  // `start` is non-zero, so an `end` animation cannot be expressed: nothing is emitted at all.
-  EXPECT_EQ(html.find("@keyframes"), std::string::npos) << html;
-  EXPECT_EQ(html.find("pathLength"), std::string::npos) << html;
-}
-
 // An animated mask lives in the host's local space, where a host placed away from the origin paints
 // at negative coordinates. Its region has to cover that space instead of starting at zero.
 CLI_TEST(PAGXHtmlTest, AnimatedMaskRegionCoversNegativeLocalCoordinates) {

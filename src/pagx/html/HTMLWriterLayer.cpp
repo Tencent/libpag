@@ -491,16 +491,8 @@ void HTMLWriter::writeElements(HTMLBuilder& out, const std::vector<Element*>& el
     }
   }
   if (leadingTrim != nullptr) {
-    // Writing the tag in the dash shape is what lets a frame rewrite `stroke-dashoffset`, so it is
-    // only correct when this trim really binds a channel. A trim whose channels were all rejected
-    // used to flip the tag into that shape anyway, leaving a `pathLength` and a dash pattern with no
-    // animation behind them.
-    const bool trimBinds =
-        _ctx->animation.elementIds.find(leadingTrim) != _ctx->animation.elementIds.end();
-    if (!_ctx->animationsActive || trimBinds) {
-      state.hasTrim = true;
-      state.curTrim = leadingTrim;
-    }
+    state.hasTrim = true;
+    state.curTrim = leadingTrim;
   }
 
   for (size_t elemIndex = 0; elemIndex < elements.size(); elemIndex++) {
