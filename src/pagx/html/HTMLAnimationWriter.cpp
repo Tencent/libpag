@@ -2118,7 +2118,15 @@ std::vector<Frame> ValueCrossingFrames(const Channel* channel, double v0, double
     reachable = static_cast<double>(limit - t0) / static_cast<double>(span);
   }
   reachable = std::clamp(reachable, 0.0, 1.0);
-  const double reachableValue = v0 + (v1 - v0) * reachable;
+  // The window can end inside the segment, and an eased segment is not linear there: the linear
+  // reading said 6 where the channel has already reached 8.25, so the integers in between were never
+  // enumerated and no amount of bisection could find them. Ask the channel for its value at the last
+  // frame of the window instead.
+  const Frame windowEnd = std::min(limit, t1);
+  double reachableValue = v0 + (v1 - v0) * reachable;
+  if (channel != nullptr && windowEnd >= t0) {
+    reachableValue = EvalFloatChannel(channel, windowEnd, static_cast<float>(v0));
+  }
   const double lo = std::min(v0, reachableValue);
   const double hi = std::max(v0, reachableValue);
   const bool ascending = reachableValue >= v0;
@@ -2144,7 +2152,7 @@ std::vector<Frame> ValueCrossingFrames(const Channel* channel, double v0, double
       return ascending ? value >= boundary : value <= boundary;
     };
     Frame low = t0;
-    Frame high = std::min(limit, t1);
+    Frame high = windowEnd;
     if (high < low || !passes(high)) {
       continue;
     }

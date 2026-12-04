@@ -7963,6 +7963,55 @@ CLI_TEST(PAGXHtmlTest, AnIdContainingPxIsNotRenamedByRounding) {
   EXPECT_NE(html.find("@keyframes " + name), std::string::npos) << html;
 }
 
+// A segment can run past the window, and an eased one has already passed integers the linear
+// reading of the window never reaches. Those crossings are real events and must be enumerated.
+CLI_TEST(PAGXHtmlTest, PointCountCrossingsUseTheEasedValueAtTheWindowEnd) {
+  auto exportWithEase = [](bool eased) {
+    std::string keys = eased ? R"(<Key time="0" value="3" interpolation="bezier" bezierOut="0,1"/>
+            <Key time="120" value="9" bezierIn="1,1"/>)"
+                             : R"(<Key time="0" value="3" interpolation="linear"/>
+            <Key time="120" value="9"/>)";
+    std::string xml = R"(<pagx width="200" height="120">
+      <Layer left="0" right="0" top="0" bottom="0">
+        <Rectangle left="0" right="0" top="0" bottom="0"/><Fill color="#FFFFFF"/>
+      </Layer>
+      <Layer left="0" right="0" top="0" bottom="0">
+        <Polystar id="st" type="star" pointCount="3" outerRadius="50" innerRadius="25"
+                  position="100,60"/>
+        <Fill color="#B91C1C"/>
+      </Layer>
+      <Animations>
+        <Animation id="grow" duration="60" frameRate="60" loop="once">
+          <Object target="st">
+            <Channel name="pointCount" type="float">)" +
+                      keys + R"(
+            </Channel>
+          </Object>
+        </Animation>
+      </Animations>
+    </pagx>)";
+    pagx::HTMLExportOptions options;
+    options.extractStyleSheet = false;
+    return LoadXMLAndConvert(xml, options);
+  };
+
+  auto linear = exportWithEase(false);
+  auto eased = exportWithEase(true);
+  ASSERT_FALSE(linear.empty());
+  ASSERT_FALSE(eased.empty());
+  auto ruleStops = [](const std::string& html) {
+    auto rule = KeyframesRuleNamed(html, AnimationNameOfTag(FindTagContaining(html, "id=\"st\"")));
+    size_t count = 0;
+    for (size_t pos = rule.find("% {"); pos != std::string::npos; pos = rule.find("% {", pos + 1)) {
+      ++count;
+    }
+    return count;
+  };
+  // The window ends at frame 60 of a 0..120 segment: linear reaches 6, the ease-out reaches ~8.25, so
+  // the eased rule has to pin the extra steps instead of stopping at 6.
+  EXPECT_GT(ruleStops(eased), ruleStops(linear)) << eased;
+}
+
 // A layer pinned by `left` keeps that slot in the transform once a 3D channel drives it, and its own
 // x rides on top: 100 + 20 at the start, 100 + 120 at the end.
 CLI_TEST(PAGXHtmlTest, Animation3DPoseKeepsTheLayoutSlot) {
