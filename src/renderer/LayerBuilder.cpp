@@ -132,6 +132,31 @@
 
 namespace pagx {
 
+std::shared_ptr<PAGXVectorLayer> PAGXVectorLayer::Make() {
+  return std::shared_ptr<PAGXVectorLayer>(new PAGXVectorLayer());
+}
+
+void PAGXVectorLayer::setFilterContentSize(const std::optional<tgfx::Size>& value) {
+  if (value && (!std::isfinite(value->width) || !std::isfinite(value->height) ||
+                value->width <= 0.0f || value->height <= 0.0f)) {
+    if (!_filterContentSize) {
+      return;
+    }
+    _filterContentSize = std::nullopt;
+    invalidateContent();
+    return;
+  }
+  if (_filterContentSize == value) {
+    return;
+  }
+  _filterContentSize = value;
+  invalidateContent();
+}
+
+std::optional<tgfx::Size> PAGXVectorLayer::onGetFilterContentSize() const {
+  return _filterContentSize;
+}
+
 void RuntimeBinding::remove(const Node* node) {
   targets.erase(node);
   std::vector<std::shared_ptr<TextHolder>> stillAlive;
@@ -695,7 +720,7 @@ static std::shared_ptr<tgfx::Image> ImageFromDataURI(const std::string& dataURI)
 // TextBox is the layout frame that should anchor procedural filters even when its rendered glyph
 // bounds stay unchanged. For composite layers with multiple TextBoxes, use the Layer frame instead
 // of arbitrarily selecting one child.
-static std::optional<tgfx::Rect> LayerLayoutBounds(const Layer* layer) {
+static std::optional<tgfx::Size> LayerFilterContentSize(const Layer* layer) {
   const TextBox* textBox = nullptr;
   for (const auto* element : layer->contents) {
     if (element == nullptr || element->nodeType() != NodeType::TextBox) {
@@ -707,21 +732,18 @@ static std::optional<tgfx::Rect> LayerLayoutBounds(const Layer* layer) {
     }
     textBox = static_cast<const TextBox*>(element);
   }
-  tgfx::Rect bounds = {};
+  tgfx::Size size = {};
   if (textBox != nullptr) {
     auto textBoxBounds = textBox->layoutBounds();
-    bounds = tgfx::Rect::MakeXYWH(textBoxBounds.x, textBoxBounds.y, textBoxBounds.width,
-                                  textBoxBounds.height);
+    size = tgfx::Size::Make(textBoxBounds.width, textBoxBounds.height);
   } else {
     auto layerBounds = layer->layoutBounds();
-    bounds =
-        tgfx::Rect::MakeXYWH(layerBounds.x, layerBounds.y, layerBounds.width, layerBounds.height);
+    size = tgfx::Size::Make(layerBounds.width, layerBounds.height);
   }
-  if (!std::isfinite(bounds.left) || !std::isfinite(bounds.top) || !std::isfinite(bounds.right) ||
-      !std::isfinite(bounds.bottom) || bounds.isEmpty()) {
+  if (!std::isfinite(size.width) || !std::isfinite(size.height) || size.isEmpty()) {
     return std::nullopt;
   }
-  return bounds;
+  return size;
 }
 
 // Build context that maintains state during layer tree construction. Designed so the same
@@ -1207,10 +1229,11 @@ class LayerBuilderContext {
   }
 
   // Regenerates the contents of a VectorLayer by walking the original pagx Layer's contents
-  // list through convertVectorElement(). Non-VectorLayer targets are skipped because they do
-  // not own a setContents()-style slot (Composition container layers etc).
+  // list through convertVectorElement(). Composition slots also use PAGXVectorLayer for filter
+  // metadata, but their children are runtime-populated and must remain untouched.
   bool rebuildVectorContents(const Layer* pagxLayer, tgfx::Layer* tgfxLayer) {
-    if (!pagxLayer || !tgfxLayer || tgfxLayer->type() != tgfx::LayerType::Vector) {
+    if (!pagxLayer || !tgfxLayer || pagxLayer->composition != nullptr ||
+        tgfxLayer->type() != tgfx::LayerType::Vector) {
       return false;
     }
     auto* vectorLayer = static_cast<tgfx::VectorLayer*>(tgfxLayer);
@@ -1232,7 +1255,7 @@ class LayerBuilderContext {
     } else if (!node->contents.empty()) {
       layer = convertVectorLayer(node);
     } else {
-      layer = tgfx::VectorLayer::Make();
+      layer = PAGXVectorLayer::Make();
     }
 
     if (layer) {
@@ -1335,7 +1358,7 @@ class LayerBuilderContext {
     if (!comp) {
       return nullptr;
     }
-    auto containerLayer = tgfx::Layer::Make();
+    auto containerLayer = PAGXVectorLayer::Make();
     for (const auto& compLayer : comp->layers) {
       auto childLayer = convertLayer(compLayer);
       if (childLayer) {
@@ -1346,7 +1369,7 @@ class LayerBuilderContext {
   }
 
   std::shared_ptr<tgfx::Layer> convertVectorLayer(const Layer* node) {
-    auto layer = tgfx::VectorLayer::Make();
+    auto layer = PAGXVectorLayer::Make();
     layer->setContents(buildVectorContents(node));
     return layer;
   }
@@ -2815,7 +2838,9 @@ class LayerBuilderContext {
     if (node->hasScrollRect) {
       layer->setScrollRect(ToTGFX(node->scrollRect));
     }
-    layer->setLayoutBounds(LayerLayoutBounds(node));
+    if (layer->type() == tgfx::LayerType::Vector) {
+      static_cast<PAGXVectorLayer*>(layer)->setFilterContentSize(LayerFilterContentSize(node));
+    }
 
     // Layer styles
     std::vector<std::shared_ptr<tgfx::LayerStyle>> styles;
@@ -3547,7 +3572,7 @@ class LayerBuilderContext {
       return;
     }
     auto* filter = static_cast<tgfx::TextureFilter*>(object);
-    filter->setSizeX(MixFloat(filter->sizeX(), *v, mix));
+    filter->setSizeX(std::clamp(MixFloat(filter->sizeX(), *v, mix), 0.0f, 100.0f));
   }
 
   static void WriteTextureFilterSizeY(void* object, const KeyValue& value, float mix) {
@@ -3556,7 +3581,7 @@ class LayerBuilderContext {
       return;
     }
     auto* filter = static_cast<tgfx::TextureFilter*>(object);
-    filter->setSizeY(MixFloat(filter->sizeY(), *v, mix));
+    filter->setSizeY(std::clamp(MixFloat(filter->sizeY(), *v, mix), 0.0f, 100.0f));
   }
 
   static void WriteTextureFilterRadius(void* object, const KeyValue& value, float mix) {
@@ -3565,7 +3590,7 @@ class LayerBuilderContext {
       return;
     }
     auto* filter = static_cast<tgfx::TextureFilter*>(object);
-    filter->setRadius(MixFloat(filter->radius(), *v, mix));
+    filter->setRadius(std::clamp(MixFloat(filter->radius(), *v, mix), 0.0f, 100.0f));
   }
 
   void bindTextureFilterChannels(const pagx::TextureFilter* node) {
@@ -3714,7 +3739,7 @@ class RuntimeLayerBuilderContext : public LayerBuilderContext {
     }
     // Empty slot: the runtime PAGComposition fills it with its own per-slot subtree so multiple
     // Layers referencing the same Composition keep independent playback state.
-    return tgfx::Layer::Make();
+    return PAGXVectorLayer::Make();
   }
 
   std::shared_ptr<tgfx::VectorGroup> convertTextBox(const TextBox* node) override {

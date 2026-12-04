@@ -90,6 +90,7 @@
 #include "pagx/svg/SVGPathParser.h"
 #include "pagx/types/Color.h"
 #include "pagx/utils/Base64.h"
+#include "pagx/utils/ExporterUtils.h"
 #include "pagx/utils/ImportFormat.h"
 #include "pagx/utils/ImportResources.h"
 #include "pagx/utils/LayerTransformUtils.h"
@@ -2662,16 +2663,16 @@ static TextureFilter* ParseTextureFilter(const DOMNode* node, PAGXDocument* doc)
   filter->sizeX = GetFloatAttribute(node, "sizeX", Default<TextureFilter>().sizeX, doc);
   filter->sizeY = GetFloatAttribute(node, "sizeY", Default<TextureFilter>().sizeY, doc);
   filter->radius = GetFloatAttribute(node, "radius", Default<TextureFilter>().radius, doc);
-  const auto normalize = [](float value, float fallback) {
-    if (!std::isfinite(value)) return fallback;
-    return std::clamp(value, 0.0f, 100.0f);
-  };
-  filter->sizeX = normalize(filter->sizeX, Default<TextureFilter>().sizeX);
-  filter->sizeY = normalize(filter->sizeY, Default<TextureFilter>().sizeY);
-  filter->radius = normalize(filter->radius, Default<TextureFilter>().radius);
+  auto normalized = NormalizeTextureFilterParams(filter->sizeX, filter->sizeY, filter->radius);
+  filter->sizeX = normalized.sizeX;
+  filter->sizeY = normalized.sizeY;
+  filter->radius = normalized.radius;
   auto seed = GetInt64Attribute(node, "seed", Default<TextureFilter>().seed, doc);
-  filter->seed =
-      static_cast<uint32_t>(std::clamp<int64_t>(seed, 0, std::numeric_limits<uint32_t>::max()));
+  if (seed < 0 || seed > std::numeric_limits<uint32_t>::max()) {
+    doc->errors.push_back("TextureFilter seed must be an unsigned 32-bit integer; using 0.");
+    seed = Default<TextureFilter>().seed;
+  }
+  filter->seed = static_cast<uint32_t>(seed);
   filter->clipToShape =
       GetBoolAttribute(node, "clipToShape", Default<TextureFilter>().clipToShape, doc);
   return filter;

@@ -108,6 +108,7 @@
 #include "pagx/types/Arrangement.h"
 #include "pagx/types/LayoutMode.h"
 #include "pagx/types/Padding.h"
+#include "pagx/utils/ExporterUtils.h"
 #include "pagx/utils/ImportFormat.h"
 #include "pagx/utils/ImportResources.h"
 #include "pagx/utils/StringParser.h"
@@ -789,6 +790,127 @@ PAGX_TEST(PAGXTest, GlassStyleRoundTripAndRuntime) {
 /**
  * Test case: TextureFilter survives PAGX round-trip and maps to the TGFX runtime filter.
  */
+PAGX_TEST(PAGXTest, TextureFilterDefaults) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  auto* texture = doc->makeNode<pagx::TextureFilter>("texture-defaults");
+  layer->filters = {texture};
+  doc->layers = {layer};
+
+  EXPECT_FLOAT_EQ(texture->sizeX, 0.5f);
+  EXPECT_FLOAT_EQ(texture->sizeY, 0.5f);
+  EXPECT_FLOAT_EQ(texture->radius, 4.0f);
+  EXPECT_FALSE(texture->clipToShape);
+
+  auto xml = pagx::PAGXExporter::ToXML(*doc);
+  EXPECT_EQ(xml.find("sizeX="), std::string::npos);
+  EXPECT_EQ(xml.find("sizeY="), std::string::npos);
+  EXPECT_EQ(xml.find("radius="), std::string::npos);
+  EXPECT_EQ(xml.find("clipToShape="), std::string::npos);
+
+  auto reloaded = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_TRUE(reloaded != nullptr);
+  ASSERT_TRUE(reloaded->errors.empty());
+  auto* reloadedTexture = reloaded->findNode<pagx::TextureFilter>("texture-defaults");
+  ASSERT_NE(reloadedTexture, nullptr);
+  EXPECT_FLOAT_EQ(reloadedTexture->sizeX, 0.5f);
+  EXPECT_FLOAT_EQ(reloadedTexture->sizeY, 0.5f);
+  EXPECT_FLOAT_EQ(reloadedTexture->radius, 4.0f);
+  EXPECT_FALSE(reloadedTexture->clipToShape);
+}
+
+PAGX_TEST(PAGXTest, TextureFilterOutsetMatchesFilterBounds) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* texture = doc->makeNode<pagx::TextureFilter>();
+  texture->radius = 20;
+  texture->clipToShape = false;
+  EXPECT_FLOAT_EQ(pagx::TextureFilterOutset(texture), 53.0f);
+
+  texture->clipToShape = true;
+  EXPECT_FLOAT_EQ(pagx::TextureFilterOutset(texture), 0.0f);
+
+  texture->clipToShape = false;
+  texture->radius = 0;
+  EXPECT_FLOAT_EQ(pagx::TextureFilterOutset(texture), 0.0f);
+  texture->radius = 20;
+  texture->sizeX = 0;
+  EXPECT_FLOAT_EQ(pagx::TextureFilterOutset(texture), 0.0f);
+}
+
+PAGX_TEST(PAGXTest, TextureFilterRejectsOutOfRangeSeed) {
+  auto doc = pagx::PAGXImporter::FromXML(
+      "<pagx width=\"100\" height=\"100\"><Layer><TextureFilter id=\"texture\" "
+      "seed=\"4294967296\"/></Layer></pagx>");
+  ASSERT_TRUE(doc != nullptr);
+  EXPECT_FALSE(doc->errors.empty());
+  auto* texture = doc->findNode<pagx::TextureFilter>("texture");
+  ASSERT_NE(texture, nullptr);
+  EXPECT_EQ(texture->seed, 0U);
+}
+
+static std::vector<uint8_t> RenderTextureOrderScene(bool blurFirst) {
+  constexpr int Width = 240;
+  constexpr int Height = 180;
+  auto doc = pagx::PAGXDocument::Make(Width, Height);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  layer->width = Width;
+  layer->height = Height;
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {Width / 2.0f, Height / 2.0f};
+  rect->size = {150, 90};
+  auto* fill = doc->makeNode<pagx::Fill>();
+  auto* color = doc->makeNode<pagx::SolidColor>();
+  color->color = {0.2f, 0.4f, 0.8f, 1.0f};
+  fill->color = color;
+  auto* blur = doc->makeNode<pagx::BlurFilter>();
+  blur->blurX = 10;
+  blur->blurY = 10;
+  auto* texture = doc->makeNode<pagx::TextureFilter>();
+  texture->sizeX = 24;
+  texture->sizeY = 18;
+  texture->radius = 12;
+  layer->contents = {rect, fill};
+  layer->filters = blurFirst ? std::vector<pagx::LayerFilter*>{blur, texture}
+                             : std::vector<pagx::LayerFilter*>{texture, blur};
+  doc->layers = {layer};
+  doc->applyLayout();
+  auto scene = pagx::PAGScene::Make(doc);
+  if (scene == nullptr) {
+    return {};
+  }
+  auto surface = pagx::PAGSurface::MakeOffscreen(Width, Height);
+  if (surface == nullptr || !scene->draw(surface)) {
+    return {};
+  }
+  std::vector<uint8_t> pixels(static_cast<size_t>(Width) * Height * 4);
+  if (!surface->readPixels(pixels.data(), Width * 4)) {
+    return {};
+  }
+  return pixels;
+}
+
+PAGX_TEST(PAGXTest, TextureFilterOrderAffectsRuntime) {
+  auto blurFirst = RenderTextureOrderScene(true);
+  auto textureFirst = RenderTextureOrderScene(false);
+  ASSERT_EQ(blurFirst.size(), textureFirst.size());
+  ASSERT_FALSE(blurFirst.empty());
+  int changedPixels = 0;
+  int visiblePixels = 0;
+  for (size_t offset = 0; offset < blurFirst.size(); offset += 4) {
+    if (blurFirst[offset + 3] > 8) {
+      visiblePixels++;
+    }
+    if (blurFirst[offset] != textureFirst[offset] ||
+        blurFirst[offset + 1] != textureFirst[offset + 1] ||
+        blurFirst[offset + 2] != textureFirst[offset + 2] ||
+        blurFirst[offset + 3] != textureFirst[offset + 3]) {
+      changedPixels++;
+    }
+  }
+  EXPECT_GT(visiblePixels, 100);
+  EXPECT_GT(changedPixels, 100);
+}
+
 PAGX_TEST(PAGXTest, TextureFilterRoundTripAndRuntime) {
   auto doc = pagx::PAGXDocument::Make(200, 150);
   ASSERT_TRUE(doc != nullptr);
@@ -826,6 +948,14 @@ PAGX_TEST(PAGXTest, TextureFilterRoundTripAndRuntime) {
   radius->name = "radius";
   radius->keyframes.push_back({0, 7.0f, pagx::KeyframeInterpolationType::Hold, {}, {}});
   object->channels.push_back(radius);
+  auto sizeX = doc->makeNode<pagx::TypedChannel<float>>();
+  sizeX->name = "sizeX";
+  sizeX->keyframes.push_back({0, -50.0f, pagx::KeyframeInterpolationType::Hold, {}, {}});
+  object->channels.push_back(sizeX);
+  auto sizeY = doc->makeNode<pagx::TypedChannel<float>>();
+  sizeY->name = "sizeY";
+  sizeY->keyframes.push_back({0, 150.0f, pagx::KeyframeInterpolationType::Hold, {}, {}});
+  object->channels.push_back(sizeY);
 
   auto xml = pagx::PAGXExporter::ToXML(*doc);
   ASSERT_FALSE(xml.empty());
@@ -834,7 +964,7 @@ PAGX_TEST(PAGXTest, TextureFilterRoundTripAndRuntime) {
   EXPECT_NE(xml.find("sizeY=\"18\""), std::string::npos);
   EXPECT_NE(xml.find("radius=\"12\""), std::string::npos);
   EXPECT_NE(xml.find("seed=\"3599059538\""), std::string::npos);
-  EXPECT_NE(xml.find("clipToShape=\"false\""), std::string::npos);
+  EXPECT_EQ(xml.find("clipToShape=\"false\""), std::string::npos);
 
   auto reloaded = pagx::PAGXImporter::FromXML(xml);
   ASSERT_TRUE(reloaded != nullptr);
@@ -857,6 +987,12 @@ PAGX_TEST(PAGXTest, TextureFilterRoundTripAndRuntime) {
   ASSERT_TRUE(binding != nullptr);
   auto runtimeTexture = binding->get<tgfx::TextureFilter>(reloadedTexture);
   ASSERT_TRUE(runtimeTexture != nullptr);
+  auto runtimeLayer = binding->get<pagx::PAGXVectorLayer>(reloaded->layers.front());
+  ASSERT_TRUE(runtimeLayer != nullptr);
+  auto filterContentSize = runtimeLayer->filterContentSize();
+  ASSERT_TRUE(filterContentSize.has_value());
+  EXPECT_FLOAT_EQ(filterContentSize->width, 200.0f);
+  EXPECT_FLOAT_EQ(filterContentSize->height, 150.0f);
   EXPECT_FLOAT_EQ(runtimeTexture->sizeX(), 36.0f);
   EXPECT_FLOAT_EQ(runtimeTexture->sizeY(), 18.0f);
   EXPECT_FLOAT_EQ(runtimeTexture->radius(), 12.0f);
@@ -867,6 +1003,8 @@ PAGX_TEST(PAGXTest, TextureFilterRoundTripAndRuntime) {
   ASSERT_TRUE(timeline != nullptr);
   timeline->apply(1.0f);
   EXPECT_FLOAT_EQ(runtimeTexture->radius(), 7.0f);
+  EXPECT_FLOAT_EQ(runtimeTexture->sizeX(), 0.0f);
+  EXPECT_FLOAT_EQ(runtimeTexture->sizeY(), 100.0f);
 
   auto pagxPath = SavePAGXFile(xml, "PAGXTest/texture_filter_roundtrip.pagx");
   VerifyFile(pagxPath, "texture_filter_roundtrip");
@@ -874,7 +1012,7 @@ PAGX_TEST(PAGXTest, TextureFilterRoundTripAndRuntime) {
 
 // A TextBox resize can leave the rendered glyph bounds unchanged. The texture phase must still
 // follow the layout frame so it matches design-tool behavior.
-PAGX_TEST(PAGXTest, TextureFilterFollowsTextBoxLayoutBounds) {
+PAGX_TEST(PAGXTest, TextureFilterFollowsTextBoxFilterContentSize) {
   auto doc = pagx::PAGXDocument::Make(400, 180);
   auto layer = doc->makeNode<pagx::Layer>();
   layer->width = 400;
@@ -916,24 +1054,56 @@ PAGX_TEST(PAGXTest, TextureFilterFollowsTextBoxLayoutBounds) {
   auto scene = pagx::PAGScene::Make(doc);
   ASSERT_TRUE(scene != nullptr);
 
-  auto checkLayoutBounds = [&](float expectedWidth) {
-    auto runtimeLayer = scene->mutableBinding()->get<tgfx::Layer>(layer);
+  auto readScenePixels = [&] {
+    constexpr int Width = 400;
+    constexpr int Height = 180;
+    auto surface = pagx::PAGSurface::MakeOffscreen(Width, Height);
+    EXPECT_TRUE(surface != nullptr);
+    if (surface == nullptr || !scene->draw(surface)) {
+      return std::vector<uint8_t>{};
+    }
+    std::vector<uint8_t> pixels(static_cast<size_t>(Width) * Height * 4);
+    if (!surface->readPixels(pixels.data(), Width * 4)) {
+      pixels.clear();
+    }
+    return pixels;
+  };
+  auto checkFilterContentSize = [&](float expectedWidth) {
+    auto runtimeLayer = scene->mutableBinding()->get<pagx::PAGXVectorLayer>(layer);
     ASSERT_TRUE(runtimeLayer != nullptr);
-    auto bounds = runtimeLayer->layoutBounds();
-    ASSERT_TRUE(bounds.has_value());
-    EXPECT_FLOAT_EQ(bounds->left, 0.0f);
-    EXPECT_FLOAT_EQ(bounds->top, 0.0f);
-    EXPECT_FLOAT_EQ(bounds->width(), expectedWidth);
-    EXPECT_FLOAT_EQ(bounds->height(), 80.0f);
+    auto size = runtimeLayer->filterContentSize();
+    ASSERT_TRUE(size.has_value());
+    EXPECT_FLOAT_EQ(size->width, expectedWidth);
+    EXPECT_FLOAT_EQ(size->height, 80.0f);
   };
 
-  checkLayoutBounds(200.0f);
+  checkFilterContentSize(200.0f);
+  auto compactPixels = readScenePixels();
+  ASSERT_FALSE(compactPixels.empty());
 
   textBox->width = 400.0f;
   doc->notifyChange({layer}, /*layoutChanged=*/true);
   EXPECT_EQ(text->layoutBounds().width, textBoundsBefore.width);
   EXPECT_EQ(text->layoutBounds().height, textBoundsBefore.height);
-  checkLayoutBounds(400.0f);
+  checkFilterContentSize(400.0f);
+
+  auto widePixels = readScenePixels();
+  ASSERT_EQ(widePixels.size(), compactPixels.size());
+  int changedPixels = 0;
+  for (size_t offset = 0; offset < compactPixels.size(); offset += 4) {
+    if (compactPixels[offset] != widePixels[offset] ||
+        compactPixels[offset + 1] != widePixels[offset + 1] ||
+        compactPixels[offset + 2] != widePixels[offset + 2] ||
+        compactPixels[offset + 3] != widePixels[offset + 3]) {
+      changedPixels++;
+    }
+  }
+  EXPECT_GT(changedPixels, 100);
+
+  auto runtimeLayer = scene->mutableBinding()->get<pagx::PAGXVectorLayer>(layer);
+  ASSERT_TRUE(runtimeLayer != nullptr);
+  runtimeLayer->setFilterContentSize(tgfx::Size::Make(0.0f, 0.0f));
+  EXPECT_FALSE(runtimeLayer->filterContentSize().has_value());
 }
 
 CLI_TEST(PAGXTextureFilterCliTest, ZeroSizeAndRangeClamp) {
@@ -963,7 +1133,7 @@ CLI_TEST(PAGXTextureFilterCliTest, ZeroSizeAndRangeClamp) {
   EXPECT_FLOAT_EQ(reloadedTexture->sizeX, 0.0f);
   EXPECT_FLOAT_EQ(reloadedTexture->sizeY, 100.0f);
   EXPECT_FLOAT_EQ(reloadedTexture->radius, 0.0f);
-  EXPECT_TRUE(reloadedTexture->clipToShape);
+  EXPECT_FALSE(reloadedTexture->clipToShape);
 }
 
 /**

@@ -32,18 +32,18 @@ class TextureFilter : public LayerFilter {
    * Horizontal texture cell size in layer-local units, in [0, 100].
    * Zero makes the filter an identity operation.
    */
-  float sizeX = 25.0f;
+  float sizeX = 0.5f;
 
   /**
    * Vertical texture cell size in layer-local units, in [0, 100].
    * Zero makes the filter an identity operation.
    */
-  float sizeY = 25.0f;
+  float sizeY = 0.5f;
 
   /**
    * Displacement radius in layer-local units, in [0, 100].
    */
-  float radius = 20.0f;
+  float radius = 4.0f;
 
   /**
    * Deterministic pattern selector.
@@ -51,9 +51,10 @@ class TextureFilter : public LayerFilter {
   uint32_t seed = 0;
 
   /**
-   * Preserve the input alpha. Transparent displaced samples reveal the undisplaced input.
+   * Clip the displaced output to the input shape. Forward output bounds stay inside the input
+   * silhouette, and transparent displaced samples reveal the undisplaced input.
    */
-  bool clipToShape = true;
+  bool clipToShape = false;
 
   NodeType nodeType() const override {
     return NodeType::TextureFilter;

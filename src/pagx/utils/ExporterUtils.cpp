@@ -18,8 +18,11 @@
 
 #include "pagx/utils/ExporterUtils.h"
 #include <algorithm>
+#include <charconv>
 #include <cmath>
+#include <system_error>
 #include "base/utils/MathUtil.h"
+#include "pagx/PAGXDefaults.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/nodes/TextureFilter.h"
 #include "pagx/runtime/Matrix3DDecompose.h"
@@ -29,6 +32,18 @@ namespace pagx {
 
 using pag::DegreesToRadians;
 using pag::FloatNearlyZero;
+
+NormalizedTextureFilterParams NormalizeTextureFilterParams(float sizeX, float sizeY, float radius) {
+  const auto& defaults = Default<TextureFilter>();
+  auto normalize = [](float value, float fallback) {
+    if (!std::isfinite(value)) {
+      return fallback;
+    }
+    return std::clamp(value, 0.0f, 100.0f);
+  };
+  return {normalize(sizeX, defaults.sizeX), normalize(sizeY, defaults.sizeY),
+          normalize(radius, defaults.radius)};
+}
 
 FillStrokeInfo CollectFillStroke(const std::vector<Element*>& contents) {
   FillStrokeInfo info = {};
@@ -99,6 +114,16 @@ uint32_t TextureSVGSeed(uint32_t seed) {
   seed *= 0x846ca68bU;
   seed ^= seed >> 16;
   return 1U + seed % 16777215U;
+}
+
+bool ParseTextureSeed(const std::string& text, uint32_t* seed) {
+  if (seed == nullptr || text.empty()) {
+    return false;
+  }
+  const auto* begin = text.data();
+  const auto* end = begin + text.size();
+  auto result = std::from_chars(begin, end, *seed, 10);
+  return result.ec == std::errc() && result.ptr == end;
 }
 
 float TextureFilterOutset(const TextureFilter* filter) {

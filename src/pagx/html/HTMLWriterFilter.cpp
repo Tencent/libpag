@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iostream>
 #include <string>
 #include <vector>
 #include "base/utils/MathUtil.h"
@@ -38,6 +39,7 @@
 #include "pagx/nodes/TextureFilter.h"
 #include "pagx/utils/ExporterUtils.h"
 #include "pagx/utils/StringParser.h"
+#include "renderer/LayerBuilder.h"
 
 namespace pagx {
 
@@ -94,10 +96,39 @@ bool HTMLWriter::NeedsMirrorTiling(const Layer* layer) {
 // HTMLWriter – filter defs
 //==============================================================================
 
+const LayerBuildResult& HTMLWriter::ensureBuildResult() {
+  if (_buildResult == nullptr) {
+    _buildResult = std::make_shared<LayerBuildResult>(LayerBuilder::BuildWithMap(_document));
+  }
+  return *_buildResult;
+}
+
+void HTMLWriterContext::addWarning(std::string message) {
+  if (warnings != nullptr) {
+    warnings->push_back(std::move(message));
+  } else {
+    std::cerr << message << std::endl;
+  }
+}
+
 std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters,
                                         const Layer* layer) {
   if (filters.empty()) {
     return {};
+  }
+  bool containsTexture = false;
+  for (const auto* filter : filters) {
+    if (filter != nullptr && filter->nodeType() == NodeType::TextureFilter) {
+      containsTexture = true;
+      if (_ctx->textureFallbackLayers.insert(layer).second) {
+        _ctx->addWarning(
+            "HTMLExporter: TextureFilter on layer '" +
+            (layer != nullptr && !layer->id.empty() ? layer->id : std::string("(unnamed)")) +
+            "' uses an feTurbulence approximation; rendered pixels may differ from the native "
+            "PAGX output.");
+      }
+      break;
+    }
   }
   bool needSVG = false;
   for (auto* f : filters) {
@@ -187,15 +218,31 @@ std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters
     }
     signature += "|";
   }
+  tgfx::Rect filterBounds = {};
+  const auto layoutBounds = layer->layoutBounds();
+  if (containsTexture) {
+    auto runtimeLayer = ensureBuildResult().getLayer(layer);
+    if (runtimeLayer != nullptr) {
+      filterBounds = runtimeLayer->getBounds(runtimeLayer.get());
+    }
+    // Reusing a Texture filter definition across layers is valid only when its user-space region
+    // is also identical.
+    if (!filterBounds.isEmpty()) {
+      signature += "bounds:" + FloatToString(filterBounds.left) + "," +
+                   FloatToString(filterBounds.top) + "," + FloatToString(filterBounds.width()) +
+                   "," + FloatToString(filterBounds.height());
+    } else {
+      signature += "layout:" + FloatToString(layoutBounds.x) + "," + FloatToString(layoutBounds.y) +
+                   "," + FloatToString(layoutBounds.width) + "," +
+                   FloatToString(layoutBounds.height);
+    }
+  }
+
   float textureMargin = 0.0f;
   for (const auto* filter : filters) {
     if (filter->nodeType() == NodeType::TextureFilter) {
       textureMargin += TextureFilterOutset(static_cast<const TextureFilter*>(filter));
     }
-  }
-  auto bounds = layer->layoutBounds();
-  if (textureMargin > 0.0f) {
-    signature += FloatToString(bounds.width) + "," + FloatToString(bounds.height);
   }
   auto cachedId = lookupFilterId(signature);
   if (!cachedId.empty()) {
@@ -204,20 +251,30 @@ std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters
   std::string fid = _ctx->nextId("filter");
   _defs->openTag("filter");
   _defs->addAttr("id", fid);
-  auto extentX = 50.0f;
-  auto extentY = 50.0f;
-  if (textureMargin > 0.0f) {
-    if (bounds.width > 0.0f) {
-      extentX += std::ceil(textureMargin * 100.0f / bounds.width);
+  if (containsTexture && !filterBounds.isEmpty()) {
+    // The runtime layer owns the complete filter-chain bounds. Percent regions sized from the
+    // layer box can clip Blur and DropShadow when their outset dominates a small Texture margin.
+    _defs->addAttr("filterUnits", "userSpaceOnUse");
+    _defs->addAttr("x", FloatToString(filterBounds.left));
+    _defs->addAttr("y", FloatToString(filterBounds.top));
+    _defs->addAttr("width", FloatToString(filterBounds.width()));
+    _defs->addAttr("height", FloatToString(filterBounds.height()));
+  } else {
+    auto extentX = 50.0f;
+    auto extentY = 50.0f;
+    if (textureMargin > 0.0f) {
+      if (layoutBounds.width > 0.0f) {
+        extentX += std::ceil(textureMargin * 100.0f / layoutBounds.width);
+      }
+      if (layoutBounds.height > 0.0f) {
+        extentY += std::ceil(textureMargin * 100.0f / layoutBounds.height);
+      }
     }
-    if (bounds.height > 0.0f) {
-      extentY += std::ceil(textureMargin * 100.0f / bounds.height);
-    }
+    _defs->addAttr("x", "-" + CssFloatToString(extentX) + "%");
+    _defs->addAttr("y", "-" + CssFloatToString(extentY) + "%");
+    _defs->addAttr("width", CssFloatToString(100.0f + 2.0f * extentX) + "%");
+    _defs->addAttr("height", CssFloatToString(100.0f + 2.0f * extentY) + "%");
   }
-  _defs->addAttr("x", "-" + CssFloatToString(extentX) + "%");
-  _defs->addAttr("y", "-" + CssFloatToString(extentY) + "%");
-  _defs->addAttr("width", CssFloatToString(100.0f + 2.0f * extentX) + "%");
-  _defs->addAttr("height", CssFloatToString(100.0f + 2.0f * extentY) + "%");
   _defs->addAttr("color-interpolation-filters", "sRGB");
   _defs->closeTagStart();
 
@@ -447,17 +504,17 @@ std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters
       }
       case NodeType::TextureFilter: {
         auto texture = static_cast<const TextureFilter*>(f);
-        if (!std::isfinite(texture->sizeX) || !std::isfinite(texture->sizeY) ||
-            !std::isfinite(texture->radius)) {
-          break;
-        }
-        const auto sizeX = std::clamp(texture->sizeX, 0.0f, 100.0f);
-        const auto sizeY = std::clamp(texture->sizeY, 0.0f, 100.0f);
-        const auto radius = std::clamp(texture->radius, 0.0f, 100.0f);
-        const auto fallbackSize = 25.0f;
+        auto normalized =
+            NormalizeTextureFilterParams(texture->sizeX, texture->sizeY, texture->radius);
+        const auto sizeX = normalized.sizeX;
+        const auto sizeY = normalized.sizeY;
+        const auto radius = normalized.radius;
+        const auto fallbackSize = 0.5f;
         const auto frequencyX = 1.0f / (sizeX > 0.0f ? sizeX : fallbackSize);
         const auto frequencyY = 1.0f / (sizeY > 0.0f ? sizeY : fallbackSize);
         const auto effectiveRadius = sizeX > 0.0f && sizeY > 0.0f ? radius : 0.0f;
+        // Preserve an identity Texture primitive so the HTML round-trip retains the filter type
+        // and editable parameters.
         std::string i = std::to_string(si++);
         std::string noiseId = "textureNoise" + i;
         _defs->openTag("feTurbulence");

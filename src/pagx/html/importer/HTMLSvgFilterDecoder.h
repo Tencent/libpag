@@ -34,22 +34,21 @@ class PAGXDocument;
 /**
  * Decodes an SVG `<filter>` definition (referenced by `filter: url(#id)`) back into the PAGX
  * `LayerFilter` chain that produced it. This is the inverse of `HTMLWriter::writeFilterDefs`,
- * which serialises each of the five layer filters — Blur, DropShadow, InnerShadow, Blend,
- * ColorMatrix — into a fixed sequence of `fe*` primitives chained through `result` / `in`.
+ * which serialises the supported layer filters into fixed sequences of `fe*` primitives chained
+ * through `result` / `in`.
  *
  * Rather than assuming the primitives sit in a fixed physical order, the decoder models the
  * `<filter>` as the data-flow graph it actually is: every primitive names its output via
  * `result` and references upstream outputs (or the `SourceGraphic` / `SourceAlpha` built-ins) via
- * `in` / `in2`. Decoding starts from `SourceGraphic` and repeatedly matches one of the five filter
- * sub-graphs against the current pipeline input, consuming its primitives and advancing the input
+ * `in` / `in2`. Decoding starts from `SourceGraphic` and repeatedly matches a supported filter
+ * sub-graph against the current pipeline input, consuming its primitives and advancing the input
  * to that sub-graph's output, until every primitive has been consumed. Connecting by name rather
  * than by adjacency tolerates reordered attributes, alternate `result` spellings, an omitted
  * `result` on the final primitive, and alpha pre-passes that differ only by a scalar multiplier.
  *
- * It deliberately recognises only the five exporter templates: a `<filter>` whose primitives do
- * not all fold into those sub-graphs (e.g. `feImage`, `feTurbulence`) is reported via the
- * diagnostic sink and dropped whole, so the caller never emits a partial chain that would not
- * match the author's intent.
+ * It deliberately recognises only exporter templates: a `<filter>` whose primitives do not all
+ * fold into those sub-graphs is reported via the diagnostic sink and dropped whole, so the caller
+ * never emits a partial chain that would not match the author's intent.
  */
 class HTMLSvgFilterDecoder {
  public:

@@ -25,6 +25,7 @@
 #include <string>
 #include "pagx/html/HTMLBuilder.h"
 #include "pagx/html/HTMLStyleExtractor.h"
+#include "pagx/html/HTMLTextureFilterRenderer.h"
 #include "pagx/html/HTMLWriter.h"
 #if defined(PAG_BUILD_HTML) || defined(PAG_BUILD_PPT)
 #include "pagx/utils/MemZipWriter.h"
@@ -252,9 +253,13 @@ std::string BuildHTML(PAGXDocument& doc, HTMLOutputMode mode, const HTMLExporter
     ctx.woff2Fonts[font] = std::move(result);
   }
 
+  if (options.bakeUnsupported) {
+    HTMLTextureFilterRenderer::RenderAll(doc, &ctx, ctx.rasterScale, &ctx.bakedTextureLayers);
+  }
+
   HTMLBuilder html(0, 4096);
   HTMLBuilder defs(2, 4096);
-  HTMLWriter writer(&defs, &ctx);
+  HTMLWriter writer(&defs, &ctx, &doc);
 
   // Root div
   std::string rootStyle = "position:relative;width:" + CssFloatToString(doc.width) +
@@ -321,6 +326,12 @@ std::string BuildHTML(PAGXDocument& doc, HTMLOutputMode mode, const HTMLExporter
 std::string HTMLExporter::ToHTML(PAGXDocument& doc, const std::string& resourceDir,
                                  HTMLOutputMode mode, const Options& options,
                                  std::string* errorMsg) {
+  return ToHTML(doc, resourceDir, mode, options, errorMsg, nullptr);
+}
+
+std::string HTMLExporter::ToHTML(PAGXDocument& doc, const std::string& resourceDir,
+                                 HTMLOutputMode mode, const Options& options, std::string* errorMsg,
+                                 std::vector<std::string>* warnings) {
   if (!CheckOutputViewExportSupport(doc, "HTML", errorMsg)) {
     return {};
   }
@@ -365,12 +376,19 @@ std::string HTMLExporter::ToHTML(PAGXDocument& doc, const std::string& resourceD
   ctx.staticImgDir = resourceDir;
   ctx.staticImgUrlPrefix = urlPrefix;
   ctx.rasterScale = std::clamp(options.rasterScale, 0.01f, 4.0f);
+  ctx.warnings = warnings;
 
   return BuildHTML(doc, mode, options, ctx);
 }
 
 bool HTMLExporter::ToFile(PAGXDocument& document, const std::string& filePath,
                           const Options& options, std::string* errorMsg) {
+  return ToFile(document, filePath, options, errorMsg, nullptr);
+}
+
+bool HTMLExporter::ToFile(PAGXDocument& document, const std::string& filePath,
+                          const Options& options, std::string* errorMsg,
+                          std::vector<std::string>* warnings) {
   // Derive the resource directory as a sibling of the HTML file named after its stem:
   // "/tmp/abc.html" → resourceDir = "/tmp/abc".
   auto htmlPath = std::filesystem::absolute(std::filesystem::path(filePath));
@@ -387,8 +405,8 @@ bool HTMLExporter::ToFile(PAGXDocument& document, const std::string& filePath,
   auto resourceDir = parentDir / stem;
 
   // ToFile always produces a full HTML document (standalone file needs DOCTYPE).
-  auto html =
-      ToHTML(document, resourceDir.string(), HTMLOutputMode::FullDocument, options, errorMsg);
+  auto html = ToHTML(document, resourceDir.string(), HTMLOutputMode::FullDocument, options,
+                     errorMsg, warnings);
   if (html.empty()) {
     if (errorMsg && errorMsg->empty()) {
       *errorMsg = "document produced no HTML output.";
@@ -424,6 +442,12 @@ bool HTMLExporter::ToFile(PAGXDocument& document, const std::string& filePath,
 
 std::shared_ptr<Data> HTMLExporter::ToData(PAGXDocument& document, const Options& options,
                                            std::string* errorMsg) {
+  return ToData(document, options, errorMsg, nullptr);
+}
+
+std::shared_ptr<Data> HTMLExporter::ToData(PAGXDocument& document, const Options& options,
+                                           std::string* errorMsg,
+                                           std::vector<std::string>* warnings) {
   if (!CheckOutputViewExportSupport(document, "HTML", errorMsg)) {
     return nullptr;
   }
@@ -435,6 +459,7 @@ std::shared_ptr<Data> HTMLExporter::ToData(PAGXDocument& document, const Options
   ctx.zipWriter = &zipWriter;
   ctx.staticImgUrlPrefix = "assets/";
   ctx.rasterScale = std::clamp(options.rasterScale, 0.01f, 4.0f);
+  ctx.warnings = warnings;
 
   auto html = BuildHTML(document, HTMLOutputMode::FullDocument, options, ctx);
   if (html.empty()) {
@@ -456,6 +481,7 @@ std::shared_ptr<Data> HTMLExporter::ToData(PAGXDocument& document, const Options
 #else
   (void)document;
   (void)options;
+  (void)warnings;
   if (errorMsg) {
     *errorMsg = "HTML ZIP export requires PAG_BUILD_HTML or PAG_BUILD_PPT.";
   }

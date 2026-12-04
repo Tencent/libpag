@@ -1973,8 +1973,11 @@ void HTMLWriter::writeLayer(HTMLBuilder& out, const Layer* layer, float parentAl
     return;
   }
 
+  const auto bakedIterator = _ctx->bakedTextureLayers.find(layer);
+  const BakedTextureLayer* bakedTexture =
+      bakedIterator != _ctx->bakedTextureLayers.end() ? &bakedIterator->second : nullptr;
   bool isFlexContainer = (layer->layout != LayoutMode::None);
-  bool needScrollRectWrapper = layer->hasScrollRect;
+  bool needScrollRectWrapper = layer->hasScrollRect && bakedTexture == nullptr;
 
   std::string style;
   style.reserve(300);
@@ -2275,7 +2278,7 @@ void HTMLWriter::writeLayer(HTMLBuilder& out, const Layer* layer, float parentAl
     }
   }
 
-  if (!layer->filters.empty() && !useMirrorTile) {
+  if (bakedTexture == nullptr && !layer->filters.empty() && !useMirrorTile) {
     std::string filterCSS = writeFilterDefs(layer->filters, layer);
     if (!filterCSS.empty()) {
       filterValues += filterCSS;
@@ -2310,168 +2313,171 @@ void HTMLWriter::writeLayer(HTMLBuilder& out, const Layer* layer, float parentAl
   std::string boxShadowValue;  // non-empty when the drop-shadow branch is redirected here
   std::string
       boxShadowBorderRadius;  // border-radius to apply on the layer div when using box-shadow
-  // DropShadowStyle emissions that avoid the `filter:url(...)` path. Each entry is the full
-  // `style=""` value for a sibling <div> placed below the layer's children in z-order. Using a
-  // sibling div (instead of the layer's own `filter`) keeps the shadow source confined to the
-  // layer's primary fill shape — critical for parity with tgfx when the layer has descendants
-  // that paint their own filters (otherwise those descendants leak into the shadow's alpha
-  // source and darken/widen the shadow beyond the layer silhouette).
   std::vector<std::string> pendingSiblingShadows;
-  std::vector<const DropShadowStyle*> pendingFilterDropShadows;
-  bool hasNestedDomContent = !layer->children.empty() || layer->composition != nullptr;
-  auto appendBoxShadow = [&boxShadowValue](const DropShadowStyle* ds) {
-    if (!boxShadowValue.empty()) {
-      boxShadowValue += ", ";
-    }
-    boxShadowValue += CssFloatToString(ds->offsetX) + "px " + CssFloatToString(ds->offsetY) +
-                      "px " + CssFloatToString(ds->blurX) + "px " + ColorToRGBA(ds->color);
-  };
-
-  for (auto* ls : layer->styles) {
-    bool hasBlendMode = ls->blendMode != BlendMode::Normal;
-
-    if (ls->nodeType() == NodeType::DropShadowStyle) {
-      auto ds = static_cast<const DropShadowStyle*>(ls);
-      if (ds->spread != 0) {
-        std::cerr
-            << "HTMLExporter: DropShadowStyle spread is not supported and was ignored on layer '"
-            << layer->id << "'.\n";
+  if (bakedTexture == nullptr) {
+    // DropShadowStyle emissions that avoid the `filter:url(...)` path. Each entry is the full
+    // `style=""` value for a sibling <div> placed below the layer's children in z-order. Using a
+    // sibling div (instead of the layer's own `filter`) keeps the shadow source confined to the
+    // layer's primary fill shape — critical for parity with tgfx when the layer has descendants
+    // that paint their own filters (otherwise those descendants leak into the shadow's alpha
+    // source and darken/widen the shadow beyond the layer silhouette).
+    std::vector<const DropShadowStyle*> pendingFilterDropShadows;
+    bool hasNestedDomContent = !layer->children.empty() || layer->composition != nullptr;
+    auto appendBoxShadow = [&boxShadowValue](const DropShadowStyle* ds) {
+      if (!boxShadowValue.empty()) {
+        boxShadowValue += ", ";
       }
-      if (hasBlendMode) {
+      boxShadowValue += CssFloatToString(ds->offsetX) + "px " + CssFloatToString(ds->offsetY) +
+                        "px " + CssFloatToString(ds->blurX) + "px " + ColorToRGBA(ds->color);
+    };
+
+    for (auto* ls : layer->styles) {
+      bool hasBlendMode = ls->blendMode != BlendMode::Normal;
+
+      if (ls->nodeType() == NodeType::DropShadowStyle) {
+        auto ds = static_cast<const DropShadowStyle*>(ls);
+        if (ds->spread != 0) {
+          std::cerr
+              << "HTMLExporter: DropShadowStyle spread is not supported and was ignored on layer '"
+              << layer->id << "'.\n";
+        }
+        if (hasBlendMode) {
+          if (!pendingFilterDropShadows.empty()) {
+            std::string filterRef = emitDropShadowFilterDef(pendingFilterDropShadows);
+            if (!filterValues.empty()) filterValues += ' ';
+            filterValues += filterRef;
+            pendingFilterDropShadows.clear();
+          }
+          belowStyles.push_back({NodeType::DropShadowStyle, ls});
+        } else if (ds->blurX == ds->blurY && ds->showBehindLayer && hasBackdropBlurFill &&
+                   boxShadowValue.empty()) {
+          std::string radius = LayerBoxShadowBorderRadius(layer);
+          if (!radius.empty()) {
+            if (!pendingFilterDropShadows.empty()) {
+              std::string filterRef = emitDropShadowFilterDef(pendingFilterDropShadows);
+              if (!filterValues.empty()) filterValues += ' ';
+              filterValues += filterRef;
+              pendingFilterDropShadows.clear();
+            }
+            // box-shadow fallback: preserves the sibling backdrop-filter sampling path. Also
+            // propagate group opacity down to children, because `opacity < 1` on the layer div
+            // would re-introduce the stacking context we just eliminated.
+            appendBoxShadow(ds);
+            boxShadowBorderRadius = radius;
+            suppressGroupOpacity = true;
+            continue;
+          }
+          // Fall through to the SVG filter path below; CSS `filter: drop-shadow()` is avoided
+          // because it reads source alpha as-is, so semi-transparent fills produce proportionally
+          // weaker shadows while PAGX's shadow shape comes from a saturated opaque silhouette.
+        }
+        if (!hasBlendMode && !ds->showBehindLayer && ds->blurX == ds->blurY &&
+            hasNestedDomContent) {
+          std::string radius = LayerBoxShadowBorderRadius(layer);
+          if (!radius.empty() && FindLayerShadowShape(layer).valid) {
+            if (!pendingFilterDropShadows.empty()) {
+              std::string filterRef = emitDropShadowFilterDef(pendingFilterDropShadows);
+              if (!filterValues.empty()) filterValues += ' ';
+              filterValues += filterRef;
+              pendingFilterDropShadows.clear();
+            }
+            appendBoxShadow(ds);
+            if (boxShadowBorderRadius.empty()) {
+              boxShadowBorderRadius = radius;
+            }
+            continue;
+          }
+        }
+        // Sibling-div shadow path: emit one <div> that reproduces the layer's primary fill shape
+        // (Rectangle/Ellipse), tinted with the shadow color and CSS-blurred. Avoids the
+        // filter-cascade darkening that a `filter:url(...)` on the layer div suffers when the
+        // layer has children painting their own filters. For showBehindLayer=false, a simple
+        // full-cover Rectangle/Ellipse can use CSS box-shadow on the layer box; non-box shapes
+        // still fall through to the SVG filter path.
+        if (!hasBlendMode && ds->showBehindLayer) {
+          ShadowShape shape = FindLayerShadowShape(layer);
+          if (shape.valid) {
+            if (!pendingFilterDropShadows.empty()) {
+              std::string filterRef = emitDropShadowFilterDef(pendingFilterDropShadows);
+              if (!filterValues.empty()) filterValues += ' ';
+              filterValues += filterRef;
+              pendingFilterDropShadows.clear();
+            }
+            std::string style =
+                "position:absolute;left:" + CssFloatToString(shape.left + ds->offsetX) +
+                "px;top:" + CssFloatToString(shape.top + ds->offsetY) +
+                "px;width:" + CssFloatToString(shape.width) +
+                "px;height:" + CssFloatToString(shape.height) +
+                "px;background-color:" + ColorToRGBA(ds->color);
+            if (!shape.radius.empty()) {
+              style += ";border-radius:" + shape.radius;
+            }
+            // CSS filter:blur is Gaussian with the given radius; matches feGaussianBlur
+            // stdDeviation numerically when the values are equal.
+            float blurAvg = (ds->blurX + ds->blurY) * 0.5f;
+            if (blurAvg > 0) {
+              style += ";filter:blur(" + CssFloatToString(blurAvg) + "px)";
+            }
+            pendingSiblingShadows.push_back(style);
+            continue;
+          }
+        }
+        pendingFilterDropShadows.push_back(ds);
+      } else if (ls->nodeType() == NodeType::InnerShadowStyle) {
         if (!pendingFilterDropShadows.empty()) {
           std::string filterRef = emitDropShadowFilterDef(pendingFilterDropShadows);
           if (!filterValues.empty()) filterValues += ' ';
           filterValues += filterRef;
           pendingFilterDropShadows.clear();
         }
-        belowStyles.push_back({NodeType::DropShadowStyle, ls});
-      } else if (ds->blurX == ds->blurY && ds->showBehindLayer && hasBackdropBlurFill &&
-                 boxShadowValue.empty()) {
-        std::string radius = LayerBoxShadowBorderRadius(layer);
-        if (!radius.empty()) {
-          if (!pendingFilterDropShadows.empty()) {
-            std::string filterRef = emitDropShadowFilterDef(pendingFilterDropShadows);
-            if (!filterValues.empty()) filterValues += ' ';
-            filterValues += filterRef;
-            pendingFilterDropShadows.clear();
-          }
-          // box-shadow fallback: preserves the sibling backdrop-filter sampling path. Also
-          // propagate group opacity down to children, because `opacity < 1` on the layer div
-          // would re-introduce the stacking context we just eliminated.
-          appendBoxShadow(ds);
-          boxShadowBorderRadius = radius;
-          suppressGroupOpacity = true;
-          continue;
+        auto is = static_cast<const InnerShadowStyle*>(ls);
+        if (is->spread != 0) {
+          std::cerr
+              << "HTMLExporter: InnerShadowStyle spread is not supported and was ignored on layer '"
+              << layer->id << "'.\n";
         }
-        // Fall through to the SVG filter path below; CSS `filter: drop-shadow()` is avoided
-        // because it reads source alpha as-is, so semi-transparent fills produce proportionally
-        // weaker shadows while PAGX's shadow shape comes from a saturated opaque silhouette.
-      }
-      if (!hasBlendMode && !ds->showBehindLayer && ds->blurX == ds->blurY && hasNestedDomContent) {
-        std::string radius = LayerBoxShadowBorderRadius(layer);
-        if (!radius.empty() && FindLayerShadowShape(layer).valid) {
-          if (!pendingFilterDropShadows.empty()) {
-            std::string filterRef = emitDropShadowFilterDef(pendingFilterDropShadows);
-            if (!filterValues.empty()) filterValues += ' ';
-            filterValues += filterRef;
-            pendingFilterDropShadows.clear();
-          }
-          appendBoxShadow(ds);
-          if (boxShadowBorderRadius.empty()) {
-            boxShadowBorderRadius = radius;
-          }
-          continue;
+        if (hasBlendMode) {
+          aboveStyles.push_back({NodeType::InnerShadowStyle, ls});
+        } else {
+          std::string filterRef = emitInnerShadowFilterDef(is);
+          if (!filterValues.empty()) filterValues += ' ';
+          filterValues += filterRef;
         }
-      }
-      // Sibling-div shadow path: emit one <div> that reproduces the layer's primary fill shape
-      // (Rectangle/Ellipse), tinted with the shadow color and CSS-blurred. Avoids the
-      // filter-cascade darkening that a `filter:url(...)` on the layer div suffers when the
-      // layer has children painting their own filters. For showBehindLayer=false, a simple
-      // full-cover Rectangle/Ellipse can use CSS box-shadow on the layer box; non-box shapes
-      // still fall through to the SVG filter path.
-      if (!hasBlendMode && ds->showBehindLayer) {
-        ShadowShape shape = FindLayerShadowShape(layer);
-        if (shape.valid) {
-          if (!pendingFilterDropShadows.empty()) {
-            std::string filterRef = emitDropShadowFilterDef(pendingFilterDropShadows);
-            if (!filterValues.empty()) filterValues += ' ';
-            filterValues += filterRef;
-            pendingFilterDropShadows.clear();
-          }
-          std::string style =
-              "position:absolute;left:" + CssFloatToString(shape.left + ds->offsetX) +
-              "px;top:" + CssFloatToString(shape.top + ds->offsetY) +
-              "px;width:" + CssFloatToString(shape.width) +
-              "px;height:" + CssFloatToString(shape.height) +
-              "px;background-color:" + ColorToRGBA(ds->color);
-          if (!shape.radius.empty()) {
-            style += ";border-radius:" + shape.radius;
-          }
-          // CSS filter:blur is Gaussian with the given radius; matches feGaussianBlur
-          // stdDeviation numerically when the values are equal.
-          float blurAvg = (ds->blurX + ds->blurY) * 0.5f;
-          if (blurAvg > 0) {
-            style += ";filter:blur(" + CssFloatToString(blurAvg) + "px)";
-          }
-          pendingSiblingShadows.push_back(style);
-          continue;
+      } else if (ls->nodeType() == NodeType::BackgroundBlurStyle) {
+        if (!pendingFilterDropShadows.empty()) {
+          std::string filterRef = emitDropShadowFilterDef(pendingFilterDropShadows);
+          if (!filterValues.empty()) filterValues += ' ';
+          filterValues += filterRef;
+          pendingFilterDropShadows.clear();
         }
+        if (hasBlendMode) {
+          belowStyles.push_back({NodeType::BackgroundBlurStyle, ls});
+        }
+      } else if (ls->nodeType() == NodeType::GlassStyle) {
+        // GlassStyle (frost / refraction / chromatic dispersion / edge lighting) is a GPU-shader
+        // backdrop effect that CSS cannot reproduce faithfully — a bare `backdrop-filter: blur()`
+        // would only capture the frost component and misrepresent the rest. Intentionally skipped
+        // so the layer's base content still renders and no wrong approximation is emitted.
       }
-      pendingFilterDropShadows.push_back(ds);
-    } else if (ls->nodeType() == NodeType::InnerShadowStyle) {
-      if (!pendingFilterDropShadows.empty()) {
-        std::string filterRef = emitDropShadowFilterDef(pendingFilterDropShadows);
-        if (!filterValues.empty()) filterValues += ' ';
-        filterValues += filterRef;
-        pendingFilterDropShadows.clear();
-      }
-      auto is = static_cast<const InnerShadowStyle*>(ls);
-      if (is->spread != 0) {
-        std::cerr
-            << "HTMLExporter: InnerShadowStyle spread is not supported and was ignored on layer '"
-            << layer->id << "'.\n";
-      }
-      if (hasBlendMode) {
-        aboveStyles.push_back({NodeType::InnerShadowStyle, ls});
-      } else {
-        std::string filterRef = emitInnerShadowFilterDef(is);
-        if (!filterValues.empty()) filterValues += ' ';
-        filterValues += filterRef;
-      }
-    } else if (ls->nodeType() == NodeType::BackgroundBlurStyle) {
-      if (!pendingFilterDropShadows.empty()) {
-        std::string filterRef = emitDropShadowFilterDef(pendingFilterDropShadows);
-        if (!filterValues.empty()) filterValues += ' ';
-        filterValues += filterRef;
-        pendingFilterDropShadows.clear();
-      }
-      if (hasBlendMode) {
-        belowStyles.push_back({NodeType::BackgroundBlurStyle, ls});
-      }
-    } else if (ls->nodeType() == NodeType::GlassStyle) {
-      // GlassStyle (frost / refraction / chromatic dispersion / edge lighting) is a GPU-shader
-      // backdrop effect that CSS cannot reproduce faithfully — a bare `backdrop-filter: blur()`
-      // would only capture the frost component and misrepresent the rest. Intentionally skipped
-      // so the layer's base content still renders and no wrong approximation is emitted.
     }
-  }
-  if (!pendingFilterDropShadows.empty()) {
-    std::string filterRef = emitDropShadowFilterDef(pendingFilterDropShadows);
-    if (!filterValues.empty()) filterValues += ' ';
-    filterValues += filterRef;
-  }
+    if (!pendingFilterDropShadows.empty()) {
+      std::string filterRef = emitDropShadowFilterDef(pendingFilterDropShadows);
+      if (!filterValues.empty()) filterValues += ' ';
+      filterValues += filterRef;
+    }
 
-  if (!filterValues.empty()) {
-    style += ";filter:" + filterValues;
-  }
-  // Note: for useMirrorTile we intentionally do NOT add `overflow:hidden` on this outer layer
-  // div. The clip is instead applied on an inner wrapper whose bounds are expanded outward by
-  // `2 * blur-radius` on each side, so the mirror blur halo can extend beyond the layer's
-  // original rect (matching tgfx's BlurFilter output bounds = layer rect outset by 2*sigma),
-  // while the flex/layout-relevant outer div keeps its original W x H.
-  if (!boxShadowValue.empty()) {
-    style += ";border-radius:" + boxShadowBorderRadius;
-    style += ";box-shadow:" + boxShadowValue;
+    if (!filterValues.empty()) {
+      style += ";filter:" + filterValues;
+    }
+    // Note: for useMirrorTile we intentionally do NOT add `overflow:hidden` on this outer layer
+    // div. The clip is instead applied on an inner wrapper whose bounds are expanded outward by
+    // `2 * blur-radius` on each side, so the mirror blur halo can extend beyond the layer's
+    // original rect (matching tgfx's BlurFilter output bounds = layer rect outset by 2*sigma),
+    // while the flex/layout-relevant outer div keeps its original W x H.
+    if (!boxShadowValue.empty()) {
+      style += ";border-radius:" + boxShadowBorderRadius;
+      style += ";box-shadow:" + boxShadowValue;
+    }
   }
   // Now that we know whether the box-shadow fallback fired, apply group opacity. Under the
   // fallback path we switch to child alpha distribution so the layer div itself stays opaque,
@@ -2484,7 +2490,7 @@ void HTMLWriter::writeLayer(HTMLBuilder& out, const Layer* layer, float parentAl
     }
   }
 
-  if (layer->mask != nullptr) {
+  if (bakedTexture == nullptr && layer->mask != nullptr) {
     if (layer->maskType == MaskType::Contour) {
       // Prefer `overflow:hidden` over `clip-path` whenever a BackgroundBlurStyle lives below this
       // layer: `clip-path` would make the layer a Backdrop Root and starve that blur's backdrop.
@@ -2527,7 +2533,7 @@ void HTMLWriter::writeLayer(HTMLBuilder& out, const Layer* layer, float parentAl
   // style already contains font-* properties (defensive guard against future extensions).
   FontSignature fontSig = {};
   bool fontHoisted = false;
-  if (style.find("font-") == std::string::npos) {
+  if (bakedTexture == nullptr && style.find("font-") == std::string::npos) {
     fontSig = CollectUniformSignature(layer->contents);
     if (!fontSig.fontFamily.empty() || fontSig.renderFontSize > 0) {
       std::string fontCss = FontSignatureToCss(fontSig);
@@ -2557,7 +2563,7 @@ void HTMLWriter::writeLayer(HTMLBuilder& out, const Layer* layer, float parentAl
   }
   out.addAttr("style", style);
 
-  bool hasContent = !layer->contents.empty() || !layer->children.empty();
+  bool hasContent = bakedTexture != nullptr || !layer->contents.empty() || !layer->children.empty();
   if (layer->composition) {
     hasContent = true;
   }
@@ -2567,6 +2573,23 @@ void HTMLWriter::writeLayer(HTMLBuilder& out, const Layer* layer, float parentAl
   }
 
   out.closeTagStart();
+
+  if (bakedTexture != nullptr) {
+    std::string imageStyle = "position:absolute;left:" + CssFloatToString(bakedTexture->bounds.x) +
+                             "px;top:" + CssFloatToString(bakedTexture->bounds.y) +
+                             "px;width:" + CssFloatToString(bakedTexture->bounds.width) +
+                             "px;height:" + CssFloatToString(bakedTexture->bounds.height) + "px";
+    float imageAlpha = childDistribute ? layerAlpha : 1.0f;
+    if (imageAlpha < 1.0f) {
+      imageStyle += ";opacity:" + CssFloatToString(imageAlpha);
+    }
+    out.openTag("img");
+    out.addAttr("src", bakedTexture->imageSrc);
+    out.addAttr("style", imageStyle);
+    out.closeTagSelfClosing();
+    out.closeTag();
+    return;
+  }
 
   // Emit sibling-div DropShadow shadows first so they sit beneath both belowStyles-driven
   // elements and the layer's own contents/children in painter's order.

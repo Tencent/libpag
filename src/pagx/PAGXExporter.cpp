@@ -81,6 +81,7 @@
 #include "pagx/nodes/ViewModelProperty.h"
 #include "pagx/svg/SVGPathParser.h"
 #include "pagx/types/Data.h"
+#include "pagx/utils/ExporterUtils.h"
 #include "pagx/utils/ImageMime.h"
 #include "pagx/utils/ImportFormat.h"
 #include "pagx/utils/OutputView.h"
@@ -1503,17 +1504,12 @@ static void WriteLayerFilter(XMLBuilder& xml, const LayerFilter* node) {
     }
     case NodeType::TextureFilter: {
       auto filter = static_cast<const TextureFilter*>(node);
-      const auto normalizedSizeX =
-          std::isfinite(filter->sizeX) ? std::clamp(filter->sizeX, 0.0f, 100.0f) : 25.0f;
-      const auto normalizedSizeY =
-          std::isfinite(filter->sizeY) ? std::clamp(filter->sizeY, 0.0f, 100.0f) : 25.0f;
-      const auto normalizedRadius =
-          std::isfinite(filter->radius) ? std::clamp(filter->radius, 0.0f, 100.0f) : 20.0f;
+      auto normalized = NormalizeTextureFilterParams(filter->sizeX, filter->sizeY, filter->radius);
       xml.openElement("TextureFilter");
       xml.addAttribute("id", filter->id);
-      xml.addAttribute("sizeX", normalizedSizeX, Default<TextureFilter>().sizeX);
-      xml.addAttribute("sizeY", normalizedSizeY, Default<TextureFilter>().sizeY);
-      xml.addAttribute("radius", normalizedRadius, Default<TextureFilter>().radius);
+      xml.addAttribute("sizeX", normalized.sizeX, Default<TextureFilter>().sizeX);
+      xml.addAttribute("sizeY", normalized.sizeY, Default<TextureFilter>().sizeY);
+      xml.addAttribute("radius", normalized.radius, Default<TextureFilter>().radius);
       xml.addAttribute("seed", static_cast<int64_t>(filter->seed),
                        static_cast<int64_t>(Default<TextureFilter>().seed));
       xml.addAttribute("clipToShape", filter->clipToShape, Default<TextureFilter>().clipToShape);
