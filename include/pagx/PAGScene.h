@@ -18,7 +18,9 @@
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -26,8 +28,10 @@
 #include "pagx/PAGAnimation.h"
 #include "pagx/PAGComposition.h"
 #include "pagx/PAGDisplayOptions.h"
+#include "pagx/PAGOutputView.h"
 #include "pagx/PAGStateMachine.h"
 #include "pagx/PAGTimeline.h"
+#include "pagx/types/Point.h"
 #include "pagx/types/Rect.h"
 
 namespace tgfx {
@@ -40,6 +44,7 @@ namespace pagx {
 
 class Animation;
 class Node;
+class PAGLayer;
 class PAGSurface;
 class PAGViewModel;
 class PAGXDocument;
@@ -48,7 +53,9 @@ class PAGViewModelValue;
 class TextHolder;
 class ViewModel;
 class Image;
+class OutputTargetState;
 struct Matrix;
+struct OutputViewValidationSnapshot;
 struct RuntimeBinding;
 
 /**
@@ -160,6 +167,36 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
   float height() const;
 
   /**
+   * Returns the output rectangle, in document-root coordinates, that draw() renders when the
+   * document declares a valid output view (the paired `targetLayer` / `outputBounds`
+   * root attributes). The scene subtracts this window's origin exactly once; hosts use its width
+   * and height for fitting and must not subtract the origin again in their content offset.
+   * After setting zoom and precision, read getDisplayOptions()->getZoomScale() for the effective
+   * drawing scale, which may differ from the requested value because of quantization. When that
+   * scale is positive and the content offset is zero, the natural output pixel size is
+   * ceil(bounds.width * effectiveScale) by ceil(bounds.height * effectiveScale). Non-finite zoom
+   * requests are treated as zero, and only positive scales can produce a drawable output. For a
+   * panned or centered viewport, also account for getDisplayOptions()->getContentOffset():
+   * surfacePoint = offset + effectiveScale * (rootPoint - bounds.origin). width() and height()
+   * still report the original document canvas.
+   * draw() clips content to the output view bounds; uncovered surface pixels retain the configured
+   * background when clearing, so they are transparent only when that background is transparent.
+   * Render mode, tile options, and subtree caching apply only when rendering the whole canvas.
+   * Hit testing is limited to the target layer subtree and the output view bounds.
+   * @return the output rectangle, or std::nullopt when the document has no output view and draw()
+   *         renders the whole canvas, or when the declaration is invalid. Use getOutputViewInfo()
+   *         to read the status, bounds and diagnostic in one call.
+   */
+  std::optional<Rect> getOutputBounds() const;
+
+  /**
+   * Returns the scene's output view state in a single query. The status tells None
+   * from Valid and Invalid, bounds is set only when the view is valid, and error is set only when
+   * it is invalid.
+   */
+  OutputViewInfo getOutputViewInfo() const;
+
+  /**
    * Returns the display options used when drawing this PAGScene. The returned object is owned by
    * this PAGScene and remains valid until the PAGScene is destroyed.
    */
@@ -169,8 +206,8 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
    * Returns true if the scene's content has changed since the last render, i.e. a redraw would
    * produce different pixels. Hosts driving their own render loop can consult this to skip
    * redundant full renders on idle frames. Returns true when either the underlying display list
-   * has changed or a pending TextHolder reshape (driven by a ViewModel data bind or animation
-   * text-shaping channel) has not yet been flushed — flush runs inside Record().
+   * has changed in whole-canvas mode or a pending TextHolder reshape (driven by a ViewModel data
+   * bind or animation text-shaping channel) has not yet been flushed — flush runs inside Record().
    */
   bool hasContentChanged() const;
 
@@ -223,7 +260,10 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
   // Dispatch target for PAGXDocument::notifyChange. Refreshes the runtime tree in place for edits to
   // this document's own nodes; rebuilds the whole tree when the edit comes from an embedded external
   // document (its nodes are not owned by this scene's document).
-  void onNodesChanged(const std::vector<Node*>& dirtyNodes);
+  void onNodesChanged(const std::vector<Node*>& dirtyNodes, const std::vector<Node*>& reportedDirty,
+                      bool layoutChanged);
+
+  void onOutputViewChanged();
 
   // Dispatch target for PAGXDocument::notifyChange when <Image> resource nodes change (e.g. host
   // loadFileData). Re-decodes any ViewModel image value built from a changed Image node, unless the
@@ -236,7 +276,25 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
   // Builds or rebuilds the runtime layer tree and binding from the document, detaching any previous
   // tree first. Used at creation and when an embedded external document changes (an external
   // composition is built into the tree once and cannot be patched in place).
-  void buildRuntimeTree();
+  void buildRuntimeTree(bool preResolvedOutputView);
+  // Resolves and caches the document's default output view state and target layer after a tree
+  // build or edit. Cached so renderTo() does not walk the authored layer tree on every frame.
+  void resolveOutputTarget();
+  // Computes the externally visible output view state from the cached resolution and the current
+  // document fields. A cached Valid resolution whose outputBounds were cleared directly is
+  // reported as Invalid, so Valid always carries bounds.
+  OutputViewInfo currentOutputViewInfo() const;
+  // Captures the snapshot used by canReuseOutputViewValidation() from the currently cached status
+  // and target. Counts as one full resolver run.
+  void captureOutputViewValidation();
+  // Returns true when the notification cannot change the output view declaration, so the cached
+  // Valid status and target are reused instead of running ResolveOutputView() again.
+  bool canReuseOutputViewValidation(const std::vector<Node*>& reportedDirty,
+                                    bool layoutChanged) const;
+  // Lazily prepares and validates the reusable target-view wrapper for this scene. Returns false
+  // when no target is bound, a stored preparation no longer matches the binding, or the wrapper
+  // could not be prepared. A failed preparation is never left cached as a successful one.
+  bool ensureOutputTargetState();
   void buildViewModels();
   void buildNestedViewModels(PAGComposition* parentComp);
   static std::shared_ptr<PAGViewModel> CreateViewModelFromSchema(
@@ -266,7 +324,7 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
   // scale is zero). Used by PAGLayer::hitTestPoint so handles can hit-test in surface coordinates.
   bool surfaceToRoot(float surfaceX, float surfaceY, float* rootX, float* rootY) const;
 
-  // Writes the root-to-surface transform (zoomScale then contentOffset) into out and returns true.
+  // Writes the root-to-surface transform into out and returns true.
   // Returns false if out is null. Used by PAGLayer::getGlobalMatrix to build the local-to-surface
   // matrix. Returned as a pagx Matrix to keep tgfx out of this header.
   bool rootToSurfaceMatrix(Matrix* out) const;
@@ -277,6 +335,22 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
   // tight path rejects a non-finite or oversized extent.
   Rect boundsInSurface(const std::shared_ptr<PAGLayer>& pagLayer, bool tight) const;
 
+  // Returns the root-space origin of the output view bounds that draw() subtracts for an output
+  // view, or (0, 0) when the scene renders the whole canvas. Query helpers apply the same shift so
+  // bounds, matrices and hit testing stay in the surface space the caller actually sees.
+  Point outputViewOrigin() const;
+
+  // Resolves the runtime search root and the root-space point for a hit test. Returns false when
+  // the scene cannot answer: an invalid output view, a point outside the declared output view
+  // bounds, a zero zoom scale, or a missing runtime tree. A valid output view searches only the
+  // target layer, so hits outside the rendered subtree are never reached.
+  bool prepareHitTest(float surfaceX, float surfaceY, Point* rootPoint,
+                      std::shared_ptr<tgfx::Layer>* hitRoot) const;
+
+  // Hit tests one layer handle against a surface point. Honors the output view bounds and target
+  // subtree when the document declares one.
+  bool hitTestLayer(const PAGLayer* layer, float surfaceX, float surfaceY, bool pixelHitTest) const;
+
   std::shared_ptr<PAGXDocument> document = nullptr;
   std::shared_ptr<PAGComposition> _rootComposition = nullptr;
   std::shared_ptr<PAGViewModel> rootViewModel = nullptr;
@@ -285,6 +359,39 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
   std::unordered_map<const Node*, std::shared_ptr<PAGTimeline>> instantiatedTimelines = {};
 
   std::unique_ptr<tgfx::DisplayList> displayList;
+
+  // Authored layer that the document declares as its default static output target, or nullptr.
+  const Layer* outputTargetNode = nullptr;
+
+  // Cached state of the document's default output view. An edit can turn a valid declaration into
+  // an invalid one (for example clearing targetLayerId while keeping outputBounds); renderTo() must
+  // reject that state instead of falling back to a whole-canvas render.
+  OutputViewStatus outputViewStatus = OutputViewStatus::None;
+  std::string outputViewError = {};
+
+  // Tracks document, resource and display changes that require a target-view redraw. The reusable
+  // wrapper is kept separately in outputTargetState; repreparing it is not itself a content change.
+  // Consume this flag after a successful draw or when the view cannot render until its declaration
+  // or zoom changes.
+  bool outputViewDirty = true;
+
+  // Returning to the whole canvas needs a redraw even when the display list's content is unchanged.
+  bool wholeCanvasRedrawPending = false;
+
+  // Snapshot captured by the last successful full validation. Compared against each notification
+  // to skip repeated resolver scans for render-only leaf edits.
+  std::unique_ptr<OutputViewValidationSnapshot> outputViewValidation;
+
+  // Number of full resolver runs and fast-path reuses since construction. Tests read these to
+  // assert that a notification took the intended path without relying on machine-dependent timing.
+  uint64_t outputViewValidationRuns = 0;
+  uint64_t outputViewValidationReuses = 0;
+
+  // Reusable identity wrapper for the output view. Prepared on the first successful draw and
+  // released before any tree rebuild, node edit or image refresh. Ordinary targets keep the
+  // wrapper across frames; external mask targets restore their hookup after every draw so public
+  // aggregate bounds queries keep their original semantics.
+  std::unique_ptr<OutputTargetState> outputTargetState;
 
   std::unique_ptr<PAGDisplayOptions> displayOptions = nullptr;
 

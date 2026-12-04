@@ -107,7 +107,7 @@ export interface _PAGXView {
    * This is a convenience method that calls parsePAGX() and buildLayers().
    * @param data PAGX file binary data
    */
-  _loadPAGX(data: Uint8Array): void;
+  _loadPAGX(data: Uint8Array): boolean;
 
   /**
    * Parses PAGX data without building layers.
@@ -135,7 +135,7 @@ export interface _PAGXView {
    * Builds the layer tree after parsing and loading external files.
    * Must be called after parsePAGX() and any loadFileData() calls.
    */
-  _buildLayers(): void;
+  _buildLayers(): boolean;
 
   /**
    * Updates the view size to match the canvas dimensions.
