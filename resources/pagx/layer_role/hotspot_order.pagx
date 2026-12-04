@@ -1,0 +1,8 @@
+<pagx width="200" height="160">
+  <Layer id="background" width="200" height="160">
+    <Rectangle width="100%" height="100%"/>
+    <Fill color="#F4F4F4"/>
+  </Layer>
+  <Layer id="hs_back" role="hotspot" left="40" top="30" width="60" height="50"/>
+  <Layer id="hs_front" role="hotspot" left="60" top="50" width="60" height="50"/>
+</pagx>

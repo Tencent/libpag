@@ -229,6 +229,7 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
   /**
    * Returns all layers with the given role in this scene, in drawing order (bottom-most first),
    * including layers inside nested compositions and external sub-documents.
+   * @param role the role to look for. LayerRole::None returns an empty array.
    */
   std::vector<std::shared_ptr<PAGLayer>> getLayersByRole(LayerRole role);
 
@@ -237,8 +238,19 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
    * transform including animation and display zoom/offset). When the transform is not axis-aligned,
    * returns the axis-aligned bounding box of the mapped rectangle. Returns an empty rectangle if the
    * layer is null, does not belong to this scene, or has no resolved layout size.
+   * @param layer a layer handle obtained from this scene (e.g. via getLayersByRole).
    */
   Rect getGlobalLayoutBounds(const std::shared_ptr<PAGLayer>& layer) const;
+
+  /**
+   * Returns the top-most visible hotspot layer whose layout rectangle contains the given surface
+   * point, or nullptr if none. The test maps the point into each hotspot's local space, so rotated
+   * or skewed hotspots are tested exactly. A hotspot is visible only if it and all its ancestors are
+   * visible.
+   * @param surfaceX the x coordinate in surface (device) space.
+   * @param surfaceY the y coordinate in surface (device) space.
+   */
+  std::shared_ptr<PAGLayer> hitTestHotspot(float surfaceX, float surfaceY);
 
  private:
   PAGScene();

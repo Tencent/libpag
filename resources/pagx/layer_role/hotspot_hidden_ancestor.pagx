@@ -1,0 +1,7 @@
+<pagx width="200" height="160">
+  <Layer id="hiddenGroup" visible="false" width="200" height="60">
+    <Layer id="hs_inHidden" role="hotspot" left="20" top="10" width="80" height="40"/>
+  </Layer>
+  <Layer id="hs_selfHidden" role="hotspot" visible="false" left="20" top="60" width="80" height="40"/>
+  <Layer id="hs_visible" role="hotspot" left="20" top="110" width="80" height="40"/>
+</pagx>

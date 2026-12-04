@@ -1,0 +1,13 @@
+<pagx width="300" height="100">
+  <Layer id="hs_moving" role="hotspot" x="20" y="30" width="60" height="40"/>
+  <Animations>
+    <Animation id="slide" duration="60" frameRate="60">
+      <Object target="hs_moving">
+        <Channel name="x" type="float">
+          <Key time="0" value="20" interpolation="linear"/>
+          <Key time="60" value="200"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+</pagx>

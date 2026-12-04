@@ -1,0 +1,4 @@
+<pagx width="200" height="120">
+  <Layer id="slot_banner" role="slot" left="10" top="10" width="180" height="40"/>
+  <Layer id="hs_button" role="hotspot" left="40" top="70" width="80" height="30"/>
+</pagx>

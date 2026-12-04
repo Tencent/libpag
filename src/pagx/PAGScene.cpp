@@ -883,6 +883,52 @@ Rect PAGScene::getGlobalLayoutBounds(const std::shared_ptr<PAGLayer>& pagLayer) 
   return mapLayoutBoundsToSurface(*pagLayer);
 }
 
+// A layer that is not attached under the scene root is never drawn, so it counts as hidden.
+static bool IsVisibleUpToRoot(const tgfx::Layer* layer, const tgfx::Layer* root) {
+  for (auto* current = layer; current != nullptr; current = current->parent()) {
+    if (!current->visible()) {
+      return false;
+    }
+    if (current == root) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::shared_ptr<PAGLayer> PAGScene::hitTestHotspot(float surfaceX, float surfaceY) {
+  float rootX = 0;
+  float rootY = 0;
+  if (!surfaceToRoot(surfaceX, surfaceY, &rootX, &rootY)) {
+    return nullptr;
+  }
+  auto* rootLayer = _rootComposition != nullptr ? _rootComposition->runtimeLayer.get() : nullptr;
+  if (rootLayer == nullptr) {
+    return nullptr;
+  }
+  auto hotspots = getLayersByRole(LayerRole::Hotspot);
+  for (auto it = hotspots.rbegin(); it != hotspots.rend(); ++it) {
+    auto* runtimeLayer = (*it)->runtimeLayer.get();
+    if (runtimeLayer == nullptr || !IsVisibleUpToRoot(runtimeLayer, rootLayer)) {
+      continue;
+    }
+    auto bounds = (*it)->getLayoutBounds();
+    if (bounds.isEmpty()) {
+      continue;
+    }
+    tgfx::Matrix rootToLocal = {};
+    if (!runtimeLayer->getRelativeMatrix(rootLayer).invert(&rootToLocal)) {
+      continue;
+    }
+    auto local = rootToLocal.mapXY(rootX, rootY);
+    if (local.x >= bounds.x && local.x <= bounds.x + bounds.width && local.y >= bounds.y &&
+        local.y <= bounds.y + bounds.height) {
+      return *it;
+    }
+  }
+  return nullptr;
+}
+
 bool PAGScene::surfaceToRoot(float surfaceX, float surfaceY, float* rootX, float* rootY) const {
   if (rootX == nullptr || rootY == nullptr) {
     return false;

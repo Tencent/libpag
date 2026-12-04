@@ -1,0 +1,7 @@
+<pagx width="240" height="120">
+  <Layer id="label" left="20" top="40" width="180" height="40">
+    <Text left="8" centerY="0" text="Tap" fontFamily="Arial" fontSize="16"/>
+    <Fill color="#333333"/>
+  </Layer>
+  <Layer id="hs_label" role="hotspot" left="20" top="40" width="180" height="40"/>
+</pagx>
