@@ -2886,6 +2886,57 @@ PAGX_TEST(PAGXTest, FirstBaseLineChannelRelayoutsTextBox) {
   EXPECT_GT(after, before + 50);
 }
 
+/**
+ * Test case: a legacy box keeps the lines whose authored baseline fits the box even when
+ * baselineShift pushes them past its bottom edge. The legacy renderer tests the baseline before
+ * the shift, so the shifted block can overflow; the line-box overflow rule must not drop those
+ * lines.
+ */
+PAGX_TEST(PAGXTest, LegacyBaselineShiftKeepsLinesPastBoxBottom) {
+  auto doc = pagx::PAGXDocument::Make(100, 160);
+  auto* layer = doc->makeNode<pagx::Layer>("L");
+  layer->width = 100;
+  layer->height = 160;
+  doc->layers.push_back(layer);
+  auto* box = doc->makeNode<pagx::TextBox>("box");
+  box->width = 100;
+  box->height = 70;
+  box->typesetting = pagx::Typesetting::Legacy;
+  box->lineHeight = 30;
+  auto* text = doc->makeNode<pagx::Text>("t");
+  text->text = "A\nA\nA";
+  text->fontSize = 20;
+  text->firstBaseLine = 10;
+  text->baselineShift = -10;
+  auto* fill = doc->makeNode<pagx::Fill>();
+  auto* solid = doc->makeNode<pagx::SolidColor>();
+  solid->color = {0.0f, 0.0f, 0.0f, 1.0f};
+  fill->color = solid;
+  box->elements.push_back(text);
+  box->elements.push_back(fill);
+  layer->contents.push_back(box);
+
+  auto scene = pagx::PAGScene::Make(doc);
+  ASSERT_TRUE(scene != nullptr);
+  auto surface = pagx::PAGSurface::MakeOffscreen(100, 160);
+  ASSERT_TRUE(surface != nullptr);
+  ASSERT_TRUE(scene->draw(surface));
+  std::vector<uint8_t> pixels(100 * 160 * 4, 0);
+  ASSERT_TRUE(surface->readPixels(pixels.data(), 100 * 4));
+  int inkBottom = -1;
+  for (int y = 0; y < 160; y++) {
+    for (int x = 0; x < 100; x++) {
+      if (pixels[(static_cast<size_t>(y) * 100 + x) * 4 + 3] > 0) {
+        inkBottom = y;
+        break;
+      }
+    }
+  }
+  // Baselines sit at 20, 50 and 80 after the shift; the box bottom is 70, so the last line is
+  // drawn past the box edge and must reach the canvas bottom area.
+  EXPECT_GT(inkBottom, 70);
+}
+
 PAGX_TEST(PAGXTest, LegacyTypesettingShrinksToFit) {
   // Legacy box typesetting shrinks the font one pixel at a time until the text fits the box; the
   // standard mode keeps the authored size and lets the text overflow.

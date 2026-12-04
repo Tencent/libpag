@@ -1247,9 +1247,11 @@ class TextLayoutContext {
       relativeTop += line.maxLineHeight;
 
       // Skip lines that overflow below the box bottom. Legacy box text stops at the first
-      // baseline below the box edge; the line-box model keeps a line whose descender fits.
+      // baseline below the box edge and tests the baseline before baselineShift moves it, so a
+      // shifted block can still draw lines past the box; the line-box model keeps a line whose
+      // descender fits.
       if (legacy.active) {
-        if (baselineY > params.boxHeight) {
+        if (baselineY + params.baselineShift > params.boxHeight) {
           break;
         }
       } else if (overflowHidden && !std::isnan(params.boxHeight)) {
