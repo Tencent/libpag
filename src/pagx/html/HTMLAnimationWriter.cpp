@@ -57,6 +57,7 @@
 #include "pagx/nodes/TextBox.h"
 #include "pagx/nodes/TextModifier.h"
 #include "pagx/nodes/TrimPath.h"
+#include "pagx/runtime/BezierEasing.h"
 #include "pagx/runtime/KeyframeEvaluatorImpl.h"
 #include "pagx/runtime/Matrix3DDecompose.h"
 #include "pagx/runtime/MatrixDecompose.h"
@@ -344,11 +345,40 @@ struct SegmentEasing {
   Point p1 = {0.0f, 0.0f};
   Point p2 = {1.0f, 1.0f};
 
+  // CSS accepts a cubic-bezier only while both x handles stay inside [0, 1]; the runtime solves any
+  // curve. Such a segment keeps its two keys and puts the curve into a `linear()` timing function
+  // instead of being baked into extra stops.
+  bool CssExpressible() const {
+    if (type != KeyframeInterpolationType::Bezier) {
+      return true;
+    }
+    return p1.x >= 0.0f && p1.x <= 1.0f && p2.x >= 0.0f && p2.x <= 1.0f;
+  }
+
+  // Piecewise-linear progress of a curve CSS cannot express as-is. The samples come from the
+  // runtime's own solver, so the shape followed is the one the renderer plays; the keys and their
+  // times stay untouched, and the approximation lives in the timing function.
+  std::string LinearApproximationCss() const {
+    constexpr int kSamples = 16;
+    std::string css = "linear(0";
+    for (int i = 1; i <= kSamples; ++i) {
+      double input = static_cast<double>(i) / kSamples;
+      double eased = SolveBezierEasing(p1.x, p1.y, p2.x, p2.y, input);
+      css += ", " + CssFloatToString(static_cast<float>(eased)) + " " +
+             CssFloatToString(static_cast<float>(input * 100.0)) + "%";
+    }
+    css += ")";
+    return css;
+  }
+
   std::string toCss() const {
     if (type == KeyframeInterpolationType::Hold) {
       return "steps(1, end)";
     }
     if (type == KeyframeInterpolationType::Bezier) {
+      if (!CssExpressible()) {
+        return LinearApproximationCss();
+      }
       return "cubic-bezier(" + CssFloatToString(p1.x) + ", " + CssFloatToString(p1.y) + ", " +
              CssFloatToString(p2.x) + ", " + CssFloatToString(p2.y) + ")";
     }
@@ -371,6 +401,35 @@ struct SegmentEasing {
   }
 };
 
+// The curve of the segment that starts at `key`, read the way the runtime reads it: the left key's
+// `out` handle and the right key's `in` handle. Shared by the per-stop rule builder and the
+// per-channel track builder, so both describe one segment identically.
+template <typename T>
+SegmentEasing SegmentEasingBetween(const Keyframe<T>& key, const Keyframe<T>& next) {
+  SegmentEasing seg = {};
+  // Normalize once here, so a `None` segment cannot share a stop with a linear channel as
+  // `steps(1, end)` and freeze it.
+  seg.type =
+      IsHoldInterpolation(key.interpolation) ? KeyframeInterpolationType::Hold : key.interpolation;
+  if (seg.type == KeyframeInterpolationType::Bezier) {
+    // The segment's handles are the left key's `out` and the right key's `in`, exactly as the
+    // runtime reads them. Borrowing the left key's `in` (which belongs to the previous segment)
+    // replaced a legitimately zero handle and bent the second half of a split curve (R15).
+    Point outPt = key.bezierOut;
+    Point inPt = next.bezierIn;
+    if (FloatNearlyZero(outPt.x) && FloatNearlyZero(outPt.y) && FloatNearlyZero(inPt.x) &&
+        FloatNearlyZero(inPt.y)) {
+      // All-zero handles mean "no curve was authored": tgfx shortcuts that to a straight line
+      // between the keys, so the CSS equivalent is the identity bezier, not an ease-in-out.
+      outPt = {0.0f, 0.0f};
+      inPt = {1.0f, 1.0f};
+    }
+    seg.p1 = outPt;
+    seg.p2 = inPt;
+  }
+  return seg;
+}
+
 template <typename T>
 void CollectKeyframeTimesAndEasing(const std::vector<Keyframe<T>>& keys, std::set<Frame>& timesOut,
                                    std::unordered_map<Frame, SegmentEasing>& easingOut,
@@ -381,41 +440,11 @@ void CollectKeyframeTimesAndEasing(const std::vector<Keyframe<T>>& keys, std::se
     const auto& k = keys[i];
     timesOut.insert(k.time);
     if (i + 1 < keys.size()) {
-      SegmentEasing seg = {};
-      // Normalize once here, so a `None` segment cannot share a stop with a linear channel as
-      // `steps(1, end)` and freeze it.
-      seg.type =
-          IsHoldInterpolation(k.interpolation) ? KeyframeInterpolationType::Hold : k.interpolation;
+      SegmentEasing seg = SegmentEasingBetween(k, keys[i + 1]);
       if (seg.type == KeyframeInterpolationType::Hold) {
         holdEndsByStart[k.time].insert(keys[i + 1].time);
       }
-      if (seg.type == KeyframeInterpolationType::Bezier) {
-        const auto& nextK = keys[i + 1];
-        // The segment's handles are the left key's `out` and the right key's `in`, exactly as the
-        // runtime reads them. Borrowing the left key's `in` (which belongs to the previous segment)
-        // replaced a legitimately zero handle and bent the second half of a split curve.
-        Point outPt = k.bezierOut;
-        Point inPt = nextK.bezierIn;
-        if (FloatNearlyZero(outPt.x) && FloatNearlyZero(outPt.y) && FloatNearlyZero(inPt.x) &&
-            FloatNearlyZero(inPt.y)) {
-          // All-zero handles mean "no curve was authored": tgfx shortcuts that to a straight line
-          // between the keys, so the CSS equivalent is the identity bezier, not an ease-in-out.
-          outPt = {0.0f, 0.0f};
-          inPt = {1.0f, 1.0f};
-        }
-        seg.p1 = outPt;
-        seg.p2 = inPt;
-        if (outPt.x < 0.0f || outPt.x > 1.0f || inPt.x < 0.0f || inPt.x > 1.0f) {
-          // CSS requires both x handles inside [0, 1] and rejects the whole `animation` declaration
-          // otherwise, while the runtime accepts the curve.
-          //
-          // Sampling here is a stop gap and must not be extended: it inflates a two-key channel into
-          // dozens of stops, which loses the authored keyframes. The replacement has to keep the keys
-          // (see the review's non-baking decision); until then this stays the only thing that keeps
-          // such a document animating at all.
-          mixedOut.insert(k.time);
-        }
-      }
+
       // A CSS stop's timing function drives every property in the rule, so two channels with
       // different curves on the same segment cannot share one stop: remember the time and split the
       // segment into linear sub-stops instead (see EmitBundleKeyframeStops).
@@ -937,8 +966,8 @@ bool BindTextStrokeWidthVars(std::string& style) {
 // without a style attribute gets one after its last attribute. `tagStr` is the opening tag without
 // its closing '>', so the new attribute goes at the end, or before the '/' of a self-closing tag.
 std::string BuildWovenTag(const std::string& tagStr, const std::string& animDecl,
-                          bool needsZeroTransformOrigin, bool consumesTextStrokeWidthVar,
-                          bool fauxBoldStrokeWidth) {
+                          const std::string& baseDecl, bool needsZeroTransformOrigin,
+                          bool consumesTextStrokeWidthVar, bool fauxBoldStrokeWidth) {
   std::string woven = tagStr;
   size_t stylePos = woven.find(" style=\"");
   if (stylePos != std::string::npos) {
@@ -966,6 +995,12 @@ std::string BuildWovenTag(const std::string& tagStr, const std::string& animDecl
           styleVal += std::string("-webkit-text-stroke-width:var(") + kTextStrokeWidthVar + ")";
         }
       }
+      if (!baseDecl.empty()) {
+        if (!styleVal.empty() && styleVal.back() != ';') {
+          styleVal += ';';
+        }
+        styleVal += baseDecl;
+      }
       if (!styleVal.empty() && styleVal.back() != ';') {
         styleVal += ';';
       }
@@ -977,6 +1012,9 @@ std::string BuildWovenTag(const std::string& tagStr, const std::string& animDecl
   std::string newStyle = " style=\"";
   if (needsZeroTransformOrigin) {
     newStyle += "transform-origin:0 0;";
+  }
+  if (!baseDecl.empty()) {
+    newStyle += baseDecl + ";";
   }
   newStyle += "animation:" + animDecl + "\"";
   size_t insertPos = woven.size();
@@ -1496,12 +1534,31 @@ struct BundleChannelSet {
   const Channel* rangeEaseOutCh = nullptr;
   const Channel* rangeWeightCh = nullptr;
   const HTMLWriterContext::AnimationState::RangeSelectorGlyph* rangeGlyph = nullptr;
-  // A flattened Group bakes its matrix into the rounded shape's static path data, so the frame has
-  // to reapply it: the tag keeps no `transform` of its own.
-  bool hasRoundCornerShapeMatrix = false;
-  Matrix roundCornerShapeMatrix = {};
+  // A flattened Group bakes its matrix into the static path data of every shape it holds, so any
+  // route that rebuilds `d` has to reapply it: the tag keeps no `transform` of its own.
+  bool hasShapeMatrix = false;
+  Matrix shapeMatrix = {};
   const Repeater* repeaterTarget = nullptr;
   int repeaterIndex = -1;
+  // When a copy's scale is expressed through a registered variable raised to this copy's constant
+  // exponent (`pow()`), these carry the variable names and the exponent. Empty means the numeric
+  // matrix path.
+  std::string repeaterScaleVarX = {};
+  std::string repeaterScaleVarY = {};
+  float repeaterScaleExponent = 0.0f;
+  // Set when the offset itself animates: the copy's exponent becomes `calc(var(--off) + index)` and
+  // its translation follows the same variable instead of a constant per-frame number.
+  std::string repeaterOffsetVar = {};
+  // Set when the rule's stops come from a sampling grid rather than from source events. The output
+  // carries a comment for it: an approximation has to be visible, not inferred from a stop count.
+  bool sampledStops = false;
+  // Set when the repeater's rotation animates: the copy's angle is `rotation(t) * index`, written as
+  // a `calc()` over this variable so a full turn stays a real rotation instead of collapsing through
+  // an `atan2` decomposition of the matrix.
+  std::string repeaterRotationVar = {};
+  // The copy's anchor, published as `transform-origin`: the browser then conjugates the pose
+  // natively, which is what keeps the matrix linear once the scale is a variable.
+  Point repeaterOrigin = {};
   // RoundCorner rounds the geometry declared before it, so the frame rebuilds that shape's `d`.
   const Channel* roundCornerCh = nullptr;
   const RoundCorner* roundCornerTarget = nullptr;
@@ -1545,8 +1602,9 @@ struct BundleChannelSet {
   // A Path whose point channels animate. The runtime moves the geometry itself, so the frame
   // rewrites `d`; only a contour mask turns that into a clip outline instead.
   const Path* pointPath = nullptr;
-  std::unordered_map<size_t, const Channel*> maskPtX = {};
-  std::unordered_map<size_t, const Channel*> maskPtY = {};
+  // The point channels, keyed by point index. A coverage mask's path animates through the same maps.
+  std::unordered_map<size_t, const Channel*> pointX = {};
+  std::unordered_map<size_t, const Channel*> pointY = {};
   // Mask layer transform. A clip-path carries no matrix of its own, so the mask geometry has to be
   // baked into the generated coordinates.
   Matrix maskMatrix = {};
@@ -1612,15 +1670,17 @@ struct BundleChannelSet {
   // erased the authored outline.
   float fauxBoldBaseWidth = 0.0f;
   bool hasFauxBoldBaseWidth = false;
-  // The layer's authored alpha: the ratio in the stops is relative to it, since the paints' static
-  // `calc(var(--pagx-fade,1) * <product>)` already contains it.
 };
+
+// The transform a rebuilt path carries: the mask's own matrix, then the flattened Group's. A
+// clip-path has no matrix of its own, so both have to be baked into the generated coordinates.
+Matrix PathRebuildMatrix(const BundleChannelSet& chSet) {
+  return chSet.hasShapeMatrix ? chSet.maskMatrix * chSet.shapeMatrix : chSet.maskMatrix;
+}
 
 struct BundleTimingInfo {
   Frame bundleShiftFrames = 0;
   Frame effectiveDuration = 0;
-  bool uniformEasing = true;
-  SegmentEasing commonEasing = {};
 };
 
 // Binds `ch` to the CSS-mapped slot it drives and returns true, or returns false when the exporter
@@ -1639,9 +1699,9 @@ bool BindChannelToBundleSet(
     }
     out.pointPath = static_cast<const Path*>(objTarget);
     if (isX) {
-      out.maskPtX[ptIdx] = ch;
+      out.pointX[ptIdx] = ch;
     } else {
-      out.maskPtY[ptIdx] = ch;
+      out.pointY[ptIdx] = ch;
     }
     return true;
   }
@@ -2058,6 +2118,12 @@ bool BindChannelToBundleSet(
     case TargetChannelRole::FilterOffsetY:
     case TargetChannelRole::FilterColor: {
       auto* flt = static_cast<const LayerFilter*>(objTarget);
+      if (!IsCssAnimatableFilter(flt)) {
+        // No CSS function expresses this stage, so the frame cannot rewrite it: binding it would
+        // count a channel that writes nothing, attach an animation with no declarations and, beside
+        // a residual def, wrap the element for a filter that never moves.
+        return false;
+      }
       auto& fc = out.filterChMap[flt];
       fc.filter = flt;
       out.hasFilterAnim = true;
@@ -2282,6 +2348,8 @@ void CollectMatrixCoveredChannels(
   }
 }
 
+std::string MakeSafeVarFragment(const std::string& text);
+
 BundleChannelSet CollectBundleChannels(
     PAGXDocument& doc, const DomTargetBundle& bundle,
     const std::unordered_map<const SolidColor*, const Node*>& solidToPainter,
@@ -2417,25 +2485,169 @@ BundleChannelSet CollectBundleChannels(
     }
   }
   if ((result.starOuterRoundnessCh != nullptr || result.starInnerRoundnessCh != nullptr) &&
-      !result.keyTimes.empty()) {
-    // Roundness bends the outline through bezier handles, so the path coordinates are not linear in
-    // it; sampling every few frames keeps each segment straight enough to interpolate.
+      result.starPointCountCh != nullptr && !result.keyTimes.empty()) {
+    // Roundness only moves the bezier handles, and each handle is affine in it: with a fixed point
+    // count the whole outline interpolates straight between two keys. A changing point count is the
+    // one thing that alters the command structure (a vertex appears or disappears), so only that
+    // case keeps the grid; sampling the fixed-count case baked a 2-key animation into 16 stops.
     // The emptiness check matters: a roundness channel with no keys is a legal document, and the
     // grid would otherwise be dereferenced while empty.
     constexpr Frame kRoundnessStep = 4;
+    result.sampledStops = true;
     Frame first = *result.keyTimes.begin();
     Frame last = std::min(*result.keyTimes.rbegin(), samplingLimit);
     for (Frame t = first; t <= last; t += kRoundnessStep) {
       AddBoundedSample(result.keyTimes, t, samplingLimit);
     }
   }
-  if ((result.repeaterScaleXCh != nullptr || result.repeaterScaleYCh != nullptr ||
-       result.repeaterOffsetCh != nullptr) &&
-      !result.keyTimes.empty()) {
-    // A copy's scale is `pow(scale, index)` and its index is `copy + offset`, so neither the matrix
-    // nor the position moves linearly in the channel value. Sample every few frames so each
-    // interpolated segment stays short.
+  // A copy's pose composes several factors of `prog = index + offset`: a translation, a rotation and
+  // a `pow(scale, prog)` scale, all conjugated by the anchor. Linear interpolation of the emitted
+  // matrix is exact only for a narrow shape, so the grid is dropped only where that shape holds; any
+  // other combination keeps it. "Unit scale" alone is not the test: two animated factors multiply
+  // into one emitted number, an atan2-decomposed rotation can lose a full turn, and the alpha decay
+  // clamps at the ends.
+  // Only a copy bundle has copies to place; every other bundle takes the plain route.
+  bool repeaterNeedsGrid = false;
+  if (!result.keyTimes.empty() && bundle.repeaterIndex >= 0) {
+    repeaterNeedsGrid = true;
+    const Repeater* rep = result.repeaterTarget;
+    if (rep != nullptr) {
+      const bool anchorIsZero = FloatNearlyZero(rep->anchor.x) && FloatNearlyZero(rep->anchor.y);
+      // A rotation that is zero at both ends can still describe motion (`0 -> 360`): the decomposed
+      // output would carry no `rotate()` at all, so a rotating repeater always keeps the grid.
+      const bool rotationIsFixed =
+          FloatNearlyZero(rep->rotation) && result.repeaterRotationCh == nullptr;
+      const bool copiesIsFixed = result.repeaterCopiesCh == nullptr;
+      const bool scaleIsOne =
+          FloatNearlyZero(rep->scale.x - 1.0f) && FloatNearlyZero(rep->scale.y - 1.0f) &&
+          result.repeaterScaleXCh == nullptr && result.repeaterScaleYCh == nullptr;
+      const bool offsetMoves = result.repeaterOffsetCh != nullptr;
+      const bool positionMoves =
+          result.repeaterPositionXCh != nullptr || result.repeaterPositionYCh != nullptr;
+      const bool alphaMoves =
+          result.repeaterStartAlphaCh != nullptr || result.repeaterEndAlphaCh != nullptr;
+      // `position * prog`, `alpha * normalized index`: two animated factors bend the product.
+      const int movingFactors =
+          (offsetMoves ? 1 : 0) + (positionMoves ? 1 : 0) + (alphaMoves ? 1 : 0);
+      bool alphaUnclamped = true;
+      if (bundle.repeaterApplyDecay) {
+        // The decay clamps its normalized index to [0, 1]; once the window can leave that range the
+        // curve bends, and CSS would interpolate straight through the bend.
+        const float copies = std::max(std::ceil(rep->copies), 1.0f);
+        const int count = static_cast<int>(copies);
+        const int index = bundle.repeaterIndex;
+        const float idx = static_cast<float>(
+            rep->order == RepeaterOrder::AboveOriginal ? index : (count - 1 - index));
+        float offsetLow = rep->offset;
+        float offsetHigh = rep->offset;
+        if (offsetMoves) {
+          const auto& keys =
+              static_cast<const TypedChannel<float>*>(result.repeaterOffsetCh)->keyframes;
+          for (const auto& key : keys) {
+            offsetLow = std::min(offsetLow, key.value);
+            offsetHigh = std::max(offsetHigh, key.value);
+          }
+        }
+        alphaUnclamped = (idx + offsetLow) / copies >= 0.0f && (idx + offsetHigh) / copies <= 1.0f;
+      }
+      repeaterNeedsGrid = !(anchorIsZero && rotationIsFixed && copiesIsFixed && scaleIsOne &&
+                            movingFactors <= 1 && alphaUnclamped);
+      // The scale compounds as `pow(scale, prog)`. A registered variable carries the authored keys
+      // and each copy raises it to a constant exponent, which a browser evaluates exactly - so the
+      // grid is not needed for a scale animation either. Conditions: a positive base (a fractional
+      // exponent of a non-positive base is not a real number), no anchor conjugation, no rotation,
+      // and a constant exponent (offset / copies must not move).
+      // An animated offset turns the exponent into `index + offset(t)`, which `pow()` takes as a
+      // `calc()` expression. Two side effects have to stay out of the way first: the alpha decay
+      // clamps its normalized index (a kink a pair of stops cannot express) and a copy-count change
+      // moves the index itself. A constant alpha has no clamp to bend, so that case is trackable.
+      // The decay clamps its normalized index, and CSS has the same `clamp()`: with constant alpha
+      // ends the whole curve is one expression over the offset variable, so an animated offset no
+      // longer needs the grid. An alpha channel that animates would multiply two variables, which a
+      // `calc()` cannot express.
+      const bool alphaIsConstant =
+          result.repeaterStartAlphaCh == nullptr && result.repeaterEndAlphaCh == nullptr;
+      const bool offsetTrackable = result.repeaterOffsetCh == nullptr || alphaIsConstant;
+      // Two animated factors multiply into one emitted number (`rotation(t) * offset(t)`), which a
+      // `calc()` cannot express, so that pair keeps the grid. The anchor is no such product: it is
+      // applied as `transform-origin`, which the browser conjugates natively.
+      const bool rotationTrackable =
+          result.repeaterRotationCh == nullptr || result.repeaterOffsetCh == nullptr;
+      const bool poseTrackable =
+          (result.repeaterScaleXCh != nullptr || result.repeaterScaleYCh != nullptr ||
+           result.repeaterOffsetCh != nullptr || result.repeaterRotationCh != nullptr) &&
+          rep->scale.x > 0.0f && rep->scale.y > 0.0f && offsetTrackable && rotationTrackable &&
+          result.repeaterCopiesCh == nullptr;
+      const bool scaleTrackable = poseTrackable;
+      if (scaleTrackable) {
+        const int count = static_cast<int>(std::max(std::ceil(rep->copies), 1.0f));
+        const int index = bundle.repeaterIndex;
+        const float exponent =
+            static_cast<float>(rep->order == RepeaterOrder::AboveOriginal ? index
+                                                                          : (count - 1 - index)) +
+            rep->offset;
+        // One variable per repeater, not per copy: every copy raises the same authored scale, so
+        // duplicating the rule and its keys per copy would only bloat the output. The repeater's own
+        // id names it; a copy's id is the fallback when the node is anonymous.
+        const std::string owner = rep->id.empty() ? bundle.domId : rep->id;
+        const std::string fragment = "pagx_rep_" + MakeSafeVarFragment(owner);
+        result.repeaterScaleExponent = exponent;
+        if (result.repeaterScaleXCh != nullptr) {
+          result.repeaterScaleVarX = "--" + fragment + "-sx";
+        }
+        if (result.repeaterScaleYCh != nullptr) {
+          result.repeaterScaleVarY = "--" + fragment + "-sy";
+        }
+        if (result.repeaterOffsetCh != nullptr) {
+          result.repeaterOffsetVar = "--" + fragment + "-off";
+        }
+        if (result.repeaterRotationCh != nullptr) {
+          result.repeaterRotationVar = "--" + fragment + "-rot";
+        }
+        result.repeaterOrigin = Point{rep->anchor.x, rep->anchor.y};
+        repeaterNeedsGrid = false;
+        // The copy's own rule now carries no per-frame numbers: the scale and the offset come from
+        // their own variables, so a sample inserted to reconcile two channels' curves has nothing
+        // left to express.
+        result.mixedEasingTimes.clear();
+        // A curve on a stop that repeats the same declarations would only be noise.
+        result.stopEasings.clear();
+      }
+      // A bundle whose only animated repeater channel is `copies` needs no grid: `n = ceil(copies)`
+      // only changes where the count crosses an integer, and the stops already inserted for those
+      // crossings pin every value in between. Sampling the pose every few frames added nothing.
+      const bool copiesOnly =
+          result.repeaterCopiesCh != nullptr && result.repeaterScaleXCh == nullptr &&
+          result.repeaterScaleYCh == nullptr && result.repeaterOffsetCh == nullptr &&
+          result.repeaterRotationCh == nullptr && result.repeaterStartAlphaCh == nullptr &&
+          result.repeaterEndAlphaCh == nullptr && result.repeaterAnchorXCh == nullptr &&
+          result.repeaterAnchorYCh == nullptr && result.repeaterPositionXCh == nullptr &&
+          result.repeaterPositionYCh == nullptr;
+      if (copiesOnly) {
+        repeaterNeedsGrid = false;
+      }
+      // An animated anchor is affine in the pose as long as the rotation is static: the runtime's
+      // `T(-a) R(rot*prog) T(pos*prog) T(a)` gives `pos*prog + (I - R(rot*prog)) * a`, and with one
+      // copy `R` is a constant matrix. Two keys then interpolate exactly - the grid only existed
+      // because the anchor used to be folded into a matrix computed per frame.
+      const bool anchorOnly =
+          (result.repeaterAnchorXCh != nullptr) != (result.repeaterAnchorYCh != nullptr) &&
+          result.repeaterCopiesCh == nullptr && result.repeaterOffsetCh == nullptr &&
+          result.repeaterScaleXCh == nullptr && result.repeaterScaleYCh == nullptr &&
+          result.repeaterRotationCh == nullptr && result.repeaterStartAlphaCh == nullptr &&
+          result.repeaterEndAlphaCh == nullptr && result.repeaterPositionXCh == nullptr &&
+          result.repeaterPositionYCh == nullptr && FloatNearlyZero(rep->scale.x - 1.0f) &&
+          FloatNearlyZero(rep->scale.y - 1.0f);
+      if (anchorOnly) {
+        repeaterNeedsGrid = false;
+        result.mixedEasingTimes.clear();
+        result.stopEasings.clear();
+      }
+    }
+  }
+  if (repeaterNeedsGrid && !result.keyTimes.empty()) {
     constexpr Frame kRepeaterStep = 4;
+    result.sampledStops = true;
     Frame first = *result.keyTimes.begin();
     Frame last = std::min(*result.keyTimes.rbegin(), samplingLimit);
     for (Frame t = first; t <= last; t += kRepeaterStep) {
@@ -2529,22 +2741,26 @@ BundleTimingInfo ComputeBundleTiming(const Animation* anim, int64_t evalOffsetFr
   // Extending the CSS duration to reach such a key would both slow the animation down and change
   // the loop period, so the window stays anim->duration long and the key itself is dropped.
 
-  bool sawFirstEasing = false;
-  for (const auto& kv : chSet.stopEasings) {
-    if (!sawFirstEasing) {
-      timing.commonEasing = kv.second;
-      sawFirstEasing = true;
-    } else if (timing.commonEasing != kv.second) {
-      timing.uniformEasing = false;
+  return timing;
+}
+
+// The slot an animated translation is measured from: the layer's resolved position, or the authored
+// x/y when the layer owns a layout slot (with layout constraints left/top is the slot while the
+// static transform already carries the authored x/y, so subtracting the resolved position would
+// subtract that slot twice). The per-stop rule and the per-axis tracks share this one definition,
+// or the same animation would land in two different places.
+Point TranslationBase(const Layer* hostLayer) {
+  Point basePos = hostLayer != nullptr ? hostLayer->renderPosition() : Point{0.0f, 0.0f};
+  if (hostLayer != nullptr && hostLayer->matrix.isIdentity() && hostLayer->matrix3D.isIdentity()) {
+    auto layoutPos = hostLayer->layoutPosition();
+    if (!std::isnan(layoutPos.x)) {
+      basePos.x = hostLayer->x;
+    }
+    if (!std::isnan(layoutPos.y)) {
+      basePos.y = hostLayer->y;
     }
   }
-  // A rule that was sampled between keys - a mixed curve, or a selector channel that bends the
-  // factor every frame - has no single easing: those stops are linear and the curve lives on the
-  // sub-stops. Leaving the shorthand on the common curve would ease every sample a second time.
-  if (!chSet.mixedEasingTimes.empty() || IsSelectorDriven(chSet)) {
-    timing.uniformEasing = false;
-  }
-  return timing;
+  return basePos;
 }
 
 void EmitTransformCssAtFrame(const DomTargetBundle& bundle, const BundleChannelSet& chSet, Frame t,
@@ -2594,6 +2810,7 @@ void EmitTransformCssAtFrame(const DomTargetBundle& bundle, const BundleChannelS
     int i = chSet.repeaterIndex;
     int idx = (rep->order == RepeaterOrder::AboveOriginal) ? i : (n - 1 - i);
     float alpha = 0.0f;
+    std::string alphaCss = {};
     if (i < n) {
       alpha = 1.0f;
       if (bundle.repeaterApplyDecay) {
@@ -2606,9 +2823,128 @@ void EmitTransformCssAtFrame(const DomTargetBundle& bundle, const BundleChannelS
         alpha *= frac;
       }
     }
-    AppendCssDecl(decls, "opacity", CssFloatToString(alpha));
-    Matrix m = BuildRepeaterCopyMatrixAtProg(rep, static_cast<float>(idx) + values.offset, values);
-    std::string css = MatrixTransformToCSS(m);
+    if (!chSet.repeaterOffsetVar.empty() && chSet.pausedFrame < 0 && bundle.repeaterApplyDecay &&
+        i < n) {
+      // The offset moves, so the normalized index - and its clamp - have to follow it. CSS evaluates
+      // the same `clamp()`, so the bend stays where the runtime puts it instead of being smoothed
+      // over by two interpolated endpoints.
+      const float denom = std::max(static_cast<float>(n), 1.0f);
+      std::string curve = "calc((var(" + chSet.repeaterOffsetVar + ") + " +
+                          CssFloatToString(static_cast<float>(idx)) + ") / " +
+                          CssFloatToString(denom) + ")";
+      // `start + (end - start) * t` with a negative slope reads as a subtraction: printing
+      // `1 + (-0.7) * t` keeps the same value but hides which number is the start and which the
+      // step, which is the part a reader has to check by hand.
+      const float slope = values.endAlpha - values.startAlpha;
+      std::string expr = CssFloatToString(values.startAlpha) + (slope < 0.0f ? " - " : " + ") +
+                         CssFloatToString(std::fabs(slope)) + " * clamp(0, " + curve + ", 1)";
+      if (idx == n - 1 && frac > 0.0f && frac < 1.0f) {
+        expr = "(" + expr + ") * " + CssFloatToString(frac);
+      }
+      alphaCss = "calc(" + expr + ")";
+    }
+    AppendCssDecl(decls, "opacity", alphaCss.empty() ? CssFloatToString(alpha) : alphaCss);
+    // A paused mount evaluates every stop at the frame it holds, so the numeric form is the frozen
+    // one; a variable would keep advancing with the document clock.
+    const bool variablePose = chSet.pausedFrame < 0;
+    const bool scaleFromVar =
+        variablePose && (!chSet.repeaterScaleVarX.empty() || !chSet.repeaterScaleVarY.empty());
+    const bool offsetFromVar = variablePose && !chSet.repeaterOffsetVar.empty();
+    const bool rotationFromVar = variablePose && !chSet.repeaterRotationVar.empty();
+    if (scaleFromVar || offsetFromVar || rotationFromVar) {
+      // The anchor leaves the matrix: `transform-origin` applies the same conjugation, and the
+      // emitted functions stay linear in the variables.
+      values.anchorX = 0.0f;
+      values.anchorY = 0.0f;
+      if (!FloatNearlyZero(chSet.repeaterOrigin.x) || !FloatNearlyZero(chSet.repeaterOrigin.y)) {
+        AppendCssDecl(decls, "transform-origin",
+                      CssFloatToString(chSet.repeaterOrigin.x) + "px " +
+                          CssFloatToString(chSet.repeaterOrigin.y) + "px");
+      }
+    }
+    const std::string offsetVar =
+        offsetFromVar ? "var(" + chSet.repeaterOffsetVar + ")" : std::string();
+    std::string css = {};
+    if (scaleFromVar || offsetFromVar || rotationFromVar) {
+      // `prog = index + offset(t)`: the rigid part is linear in the same variable the exponent uses,
+      // so it is written as a `calc()` over it instead of a per-frame number.
+      const float indexValue = static_cast<float>(idx);
+      const auto linear = [&](float per) {
+        std::string expr = CssFloatToString(per * indexValue) + "px";
+        if (!FloatNearlyZero(per)) {
+          expr += " + " + offsetVar + " * " + CssFloatToString(per) + "px";
+        }
+        return expr;
+      };
+      if (!FloatNearlyZero(values.positionX) || !FloatNearlyZero(values.positionY)) {
+        const auto axis = [&](float per) {
+          if (offsetFromVar) {
+            return "calc(" + linear(per) + ")";
+          }
+          return CssFloatToString(per * (static_cast<float>(idx) + values.offset)) + "px";
+        };
+        css = "translate(" + axis(values.positionX) + ", " + axis(values.positionY) + ")";
+      }
+      // A copy whose angle is identically zero needs no `rotate()` at all: `rotate(var * 0deg)` would
+      // only add an identity function to every stop.
+      const bool rotationMatters =
+          rotationFromVar
+              ? (static_cast<float>(idx) != 0.0f || offsetFromVar)
+              : !FloatNearlyZero(values.rotation * (static_cast<float>(idx) + values.offset));
+      if (rotationMatters) {
+        // `rotation(t) * (index + offset)`: with one of the two moving this stays linear, and the
+        // other is folded in as a constant factor. Emitting the angle as a `calc()` also keeps a full
+        // turn continuous - a decomposed matrix would report 0 degrees at both ends.
+        const std::string angle =
+            rotationFromVar
+                ? "calc(var(" + chSet.repeaterRotationVar + ") * " +
+                      CssFloatToString(static_cast<float>(idx)) + "deg)"
+                : "calc(" + CssFloatToString(values.rotation * static_cast<float>(idx)) + "deg" +
+                      (FloatNearlyZero(values.rotation)
+                           ? std::string()
+                           : " + " + offsetVar + " * " + CssFloatToString(values.rotation) +
+                                 "deg") +
+                      ")";
+        css += (css.empty() ? std::string() : " ") + "rotate(" + angle + ")";
+      }
+    } else {
+      if (scaleFromVar) {
+        // The scale is a registered variable raised to this copy's constant exponent, so the numeric
+        // matrix carries the rigid part only and the browser computes `pow(scale, index)` itself.
+        values.scaleX = 1.0f;
+        values.scaleY = 1.0f;
+      }
+      Matrix m =
+          BuildRepeaterCopyMatrixAtProg(rep, static_cast<float>(idx) + values.offset, values);
+      css = MatrixTransformToCSS(m);
+    }
+    if (scaleFromVar) {
+      const std::string exponent =
+          offsetFromVar
+              ? "calc(" + offsetVar + " + " + CssFloatToString(static_cast<float>(idx)) + ")"
+              : CssFloatToString(chSet.repeaterScaleExponent);
+      std::string expr = "scale(";
+      expr += chSet.repeaterScaleVarX.empty()
+                  ? "1"
+                  : "pow(var(" + chSet.repeaterScaleVarX + "), " + exponent + ")";
+      expr += ", ";
+      expr += chSet.repeaterScaleVarY.empty()
+                  ? "1"
+                  : "pow(var(" + chSet.repeaterScaleVarY + "), " + exponent + ")";
+      expr += ")";
+      css = css.empty() ? expr : css + " " + expr;
+    } else if (!css.empty() && (offsetFromVar || rotationFromVar)) {
+      // The scale does not animate, but the exponential still applies: `pow(authored, prog)` is a
+      // constant here because the exponent is constant.
+      const std::string sx =
+          CssFloatToString(std::pow(values.scaleX, static_cast<float>(idx) + values.offset));
+      const std::string sy =
+          CssFloatToString(std::pow(values.scaleY, static_cast<float>(idx) + values.offset));
+      // A unit scale is the identity: printing it would only add noise.
+      if (!FloatNearlyZero(values.scaleX - 1.0f) || !FloatNearlyZero(values.scaleY - 1.0f)) {
+        css += " scale(" + sx + ", " + sy + ")";
+      }
+    }
     // An identity copy has no matrix to print; `none` keeps the stop valid instead of emitting an
     // empty declaration the browser would drop.
     AppendCssDecl(decls, "transform", css.empty() ? "none" : css);
@@ -2779,20 +3115,7 @@ void EmitTransformCssAtFrame(const DomTargetBundle& bundle, const BundleChannelS
     // they follow x/y in the authoring). Adding the x/y delta on top double-counts the move: a card ended
     // 40px right and 35px down of the reference that way.
     if (chSet.matrixCh == nullptr && (chSet.xCh != nullptr || chSet.yCh != nullptr)) {
-      Point basePos = hostLayer != nullptr ? hostLayer->renderPosition() : Point{0.0f, 0.0f};
-      if (hostLayer != nullptr && chSet.matrixCh == nullptr && hostLayer->matrix.isIdentity() &&
-          hostLayer->matrix3D.isIdentity()) {
-        // With layout constraints left/top are the layout slot, while LayerTransformCSS already
-        // contains the authored x/y. Subtracting renderPosition here would subtract that slot a
-        // second time; only the change relative to the authored value belongs in this translate.
-        auto layoutPos = hostLayer->layoutPosition();
-        if (!std::isnan(layoutPos.x)) {
-          basePos.x = hostLayer->x;
-        }
-        if (!std::isnan(layoutPos.y)) {
-          basePos.y = hostLayer->y;
-        }
-      }
+      Point basePos = TranslationBase(hostLayer);
       float dx = EvalFloatChannel(chSet.xCh, t, basePos.x) - basePos.x;
       float dy = EvalFloatChannel(chSet.yCh, t, basePos.y) - basePos.y;
       tf = "translate(" + CssFloatToString(dx) + "px, " + CssFloatToString(dy) + "px)";
@@ -3290,9 +3613,12 @@ void EmitFilterCssAtFrame(const DomTargetBundle& bundle, const BundleChannelSet&
   }
 }
 
+// Emits the outline / box declarations of one frame. `movesExtent` reports whether a declaration can
+// push the painted geometry past the static bounding box: the hosting <svg> is sized for the static
+// paint, so the weaving pass has to lift its clipping (see ElementEdits::liftsSvgClip).
 void EmitGeometryCssAtFrame(const DomTargetBundle& bundle, const BundleChannelSet& chSet,
                             const std::string& tagName, Frame t, std::string& decls,
-                            bool& needsZeroOrigin) {
+                            bool& needsZeroOrigin, bool& movesExtent) {
   if (bundle.primaryHost == nullptr) {
     return;
   }
@@ -3322,13 +3648,18 @@ void EmitGeometryCssAtFrame(const DomTargetBundle& bundle, const BundleChannelSe
     PathData raw = PathDataFromSVGString("");
     GeoToPathData(chSet.roundCornerShape, shapeType, raw, &overrides);
     float radius = EvalFloatChannel(chSet.roundCornerCh, t, chSet.roundCornerTarget->radius);
+    // A zero radius keeps the sharp outline - all line segments - while a rounded one emits cubics,
+    // and CSS only interpolates `d` between paths of the same segment structure. A radius animation
+    // starting at 0 therefore stepped from sharp to fully rounded instead of easing; a sub-pixel
+    // radius is the same outline to the eye and keeps the structure.
+    constexpr float kMinInterpolableRadius = 0.01f;
     PathData rounded = PathDataFromSVGString("");
-    ApplyRoundCorner(raw, radius, rounded);
+    ApplyRoundCorner(raw, std::max(radius, kMinInterpolableRadius), rounded);
     // A flattened Group leaves its matrix in the static path data instead of on the tag.
-    std::string d = chSet.hasRoundCornerShapeMatrix
-                        ? TransformPathDataToSVG(rounded, chSet.roundCornerShapeMatrix)
-                        : PathDataToSVGString(rounded);
+    std::string d = chSet.hasShapeMatrix ? TransformPathDataToSVG(rounded, chSet.shapeMatrix)
+                                         : PathDataToSVGString(rounded);
     AppendCssDecl(decls, "d", "path(\"" + d + "\")");
+    movesExtent = true;
     return;
   }
   auto type = bundle.primaryHost->nodeType();
@@ -3357,44 +3688,57 @@ void EmitGeometryCssAtFrame(const DomTargetBundle& bundle, const BundleChannelSe
       values.centerY += EvalFloatChannel(chSet.starPosYCh, t, star->position.y) - star->position.y;
       // Position and rotation are a rigid move of the whole outline, so they ride on `transform`
       // and leave `d` untouched: two stops then describe a linear slide exactly, instead of the
-      // sampled per-point path rewrite a baked outline would need.
-      double centerX = values.centerX;
-      double centerY = values.centerY;
-      double rotation = values.rotation;
-      values.centerX = 0.0f;
-      values.centerY = 0.0f;
-      values.rotation = 0.0f;
+      // sampled per-point path rewrite a baked outline would need. A flattened Group's matrix is
+      // baked into the static `d`, so there the outline has to be rebuilt in that space instead: a
+      // group-local translate would no longer land the shape where the static outline put it.
       std::string transform;
-      if (!FloatNearlyZero(static_cast<float>(centerX)) ||
-          !FloatNearlyZero(static_cast<float>(centerY))) {
-        transform = "translate(" + CssFloatToString(static_cast<float>(centerX)) + "px, " +
-                    CssFloatToString(static_cast<float>(centerY)) + "px)";
-      }
-      if (!FloatNearlyZero(static_cast<float>(rotation))) {
-        if (!transform.empty()) {
-          transform += ' ';
+      if (!chSet.hasShapeMatrix) {
+        double centerX = values.centerX;
+        double centerY = values.centerY;
+        double rotation = values.rotation;
+        values.centerX = 0.0f;
+        values.centerY = 0.0f;
+        values.rotation = 0.0f;
+        if (!FloatNearlyZero(static_cast<float>(centerX)) ||
+            !FloatNearlyZero(static_cast<float>(centerY))) {
+          transform = "translate(" + CssFloatToString(static_cast<float>(centerX)) + "px, " +
+                      CssFloatToString(static_cast<float>(centerY)) + "px)";
         }
-        transform += "rotate(" + CssFloatToString(static_cast<float>(rotation)) + "deg)";
+        if (!FloatNearlyZero(static_cast<float>(rotation))) {
+          if (!transform.empty()) {
+            transform += ' ';
+          }
+          transform += "rotate(" + CssFloatToString(static_cast<float>(rotation)) + "deg)";
+        }
+        if (!transform.empty()) {
+          AppendCssDecl(decls, "transform", transform);
+          needsZeroOrigin = true;
+        }
       }
-      if (!transform.empty()) {
-        AppendCssDecl(decls, "transform", transform);
-        needsZeroOrigin = true;
+      // An animated roundness keeps the curve structure at every stop, so two keys describe the
+      // whole bend: the handles are affine in the roundness, and a zero-roundness cubic collapses
+      // onto the straight edge it would draw otherwise.
+      const bool forceCurves =
+          chSet.starOuterRoundnessCh != nullptr || chSet.starInnerRoundnessCh != nullptr;
+      std::string d = BuildPolystarPath(star, values, forceCurves);
+      if (!d.empty() && chSet.hasShapeMatrix) {
+        // The flattened Group's matrix sits in the static `d`, so the rebuilt outline carries it too.
+        d = TransformPathDataToSVG(PathDataFromSVGString(d), chSet.shapeMatrix);
       }
-      std::string d = BuildPolystarPath(star, values);
       if (!d.empty()) {
         AppendCssDecl(decls, "d", "path(\"" + d + "\")");
+        movesExtent = true;
       }
     }
     return;
   }
-  // A RoundCorner on a Rectangle that still paints as a box costs one CSS length, so it runs on the
-  // same div/rect as the box's own geometry channels. A baked roundness turns the shape into a
-  // <path>, where `border-radius` does nothing: that case is handled by the `d` route above, which
-  // is selected by the emitted tag rather than by the shape type.
+  // A RoundCorner on a Rectangle that still paints as a div costs one CSS length, so it runs on the
+  // same div as the box's own geometry channels. An animated corner always emits the shape as a
+  // <path> - `d` and `rx` are not interchangeable once the corner geometry moves - so that case is
+  // handled by the `d` route above, and a div is the only tag left here.
   if (chSet.roundCornerCh != nullptr && chSet.roundCornerTarget != nullptr &&
       chSet.roundCornerShape != nullptr &&
-      chSet.roundCornerShape->nodeType() == NodeType::Rectangle &&
-      (tagName == "div" || tagName == "rect")) {
+      chSet.roundCornerShape->nodeType() == NodeType::Rectangle && tagName == "div") {
     auto* rect = static_cast<const Rectangle*>(chSet.roundCornerShape);
     auto size = rect->renderSize();
     float width = EvalFloatChannel(chSet.geometryWidthCh, t, size.width);
@@ -3405,22 +3749,17 @@ void EmitGeometryCssAtFrame(const DomTargetBundle& bundle, const BundleChannelSe
     // the box already carries an authored roundness: the two lengths never add up.
     float corner = roundness > 0.0f ? roundness : radius;
     corner = std::min(corner, std::min(width, height) * 0.5f);
-    AppendCssDecl(decls, tagName == "rect" ? "rx" : "border-radius",
-                  CssFloatToString(corner) + "px");
-    if (tagName == "rect") {
-      AppendCssDecl(decls, "ry", CssFloatToString(corner) + "px");
-    }
+    AppendCssDecl(decls, "border-radius", CssFloatToString(corner) + "px");
     if (chSet.geometryWidthCh != nullptr || chSet.geometryHeightCh != nullptr ||
         chSet.geometryPosXCh != nullptr || chSet.geometryPosYCh != nullptr) {
       auto pos = rect->renderPosition();
       pos.x += EvalFloatChannel(chSet.geometryPosXCh, t, rect->position.x) - rect->position.x;
       pos.y += EvalFloatChannel(chSet.geometryPosYCh, t, rect->position.y) - rect->position.y;
-      AppendCssDecl(decls, tagName == "rect" ? "x" : "left",
-                    CssFloatToString(pos.x - width * 0.5f) + "px");
-      AppendCssDecl(decls, tagName == "rect" ? "y" : "top",
-                    CssFloatToString(pos.y - height * 0.5f) + "px");
+      AppendCssDecl(decls, "left", CssFloatToString(pos.x - width * 0.5f) + "px");
+      AppendCssDecl(decls, "top", CssFloatToString(pos.y - height * 0.5f) + "px");
       AppendCssDecl(decls, "width", CssFloatToString(width) + "px");
       AppendCssDecl(decls, "height", CssFloatToString(height) + "px");
+      movesExtent = true;
     }
     return;
   }
@@ -3471,6 +3810,7 @@ void EmitGeometryCssAtFrame(const DomTargetBundle& bundle, const BundleChannelSe
     AppendCssDecl(decls, "cy", CssFloatToString(center.y) + "px");
     AppendCssDecl(decls, "rx", CssFloatToString(width * 0.5f) + "px");
     AppendCssDecl(decls, "ry", CssFloatToString(height * 0.5f) + "px");
+    movesExtent = true;
     return;
   }
   // PAGX sizes shapes around their center. The CSS div/rect has a top-left origin, so the left/x
@@ -3481,28 +3821,28 @@ void EmitGeometryCssAtFrame(const DomTargetBundle& bundle, const BundleChannelSe
                 CssFloatToString(center.y - height * 0.5f) + "px");
   AppendCssDecl(decls, "width", CssFloatToString(width) + "px");
   AppendCssDecl(decls, "height", CssFloatToString(height) + "px");
+  movesExtent = true;
 }
 
-// A stop's timing function drives every property in its rule. Attached from one place so the
-// opacity-only rule (which returns before the transform/paint half) gets it too - it used to return
-// early and lose the hold, so a held value played as a ramp.
-void AppendStopTimingFunction(const BundleChannelSet& chSet, const BundleTimingInfo& timing,
-                              Frame t, std::string& decls) {
+// A stop's timing function drives every property in its rule, so the segment that starts there
+// declares its own curve. The shorthand is always linear: a rule that mixes a sampled segment with
+// an eased one then neither eases a stop twice nor drops the curve of the segment it did not sample.
+// Attached from one place so the opacity-only rule (which returns before the transform/paint half)
+// gets it too - it used to return early and lose the hold, so a held value played as a ramp.
+void AppendStopTimingFunction(const BundleChannelSet& chSet, Frame t, std::string& decls) {
   auto easeIt = chSet.stopEasings.find(t);
-  // A hold keeps `steps(1, end)` even when another channel forced the linear fallback: sampling
-  // approximates curves, but a hold is a discontinuity.
-  const bool holdStop =
-      easeIt != chSet.stopEasings.end() && easeIt->second.type == KeyframeInterpolationType::Hold;
-  if (easeIt != chSet.stopEasings.end() && (chSet.mixedEasingTimes.empty() || holdStop) &&
-      (easeIt->second.type != KeyframeInterpolationType::Linear || !timing.uniformEasing)) {
-    AppendCssDecl(decls, "animation-timing-function", easeIt->second.toCss());
+  if (easeIt == chSet.stopEasings.end() ||
+      easeIt->second.type == KeyframeInterpolationType::Linear ||
+      chSet.mixedEasingTimes.count(t) > 0) {
+    return;
   }
+  // A hold is a discontinuity, and it is never sampled: `steps(1, end)` stays on the stop itself.
+  AppendCssDecl(decls, "animation-timing-function", easeIt->second.toCss());
 }
 
 std::string EvaluateKeyframeCssDecls(const DomTargetBundle& bundle, const BundleChannelSet& chSet,
-                                     const BundleTimingInfo& timing, const std::string& tagName,
-                                     Frame t, bool& needsZeroOrigin,
-                                     const float* alphaOverride = nullptr,
+                                     const std::string& tagName, Frame t, bool& needsZeroOrigin,
+                                     bool& movesExtent, const float* alphaOverride = nullptr,
                                      MatrixAngleState* matrixAngle = nullptr) {
   std::string decls;
   // A paused mount holds its first frame; every stop evaluates it, so a capture that drives
@@ -3515,7 +3855,11 @@ std::string EvaluateKeyframeCssDecls(const DomTargetBundle& bundle, const Bundle
   const bool wantsRest = (chSet.propertyGroups & 2) != 0;
   const bool wantsStepped = (chSet.propertyGroups & 4) != 0;
   if (wantsOpacity && chSet.alphaCh != nullptr) {
-    float a = alphaOverride != nullptr ? *alphaOverride : EvalFloatChannel(chSet.alphaCh, t, 1.0f);
+    // `alphaOverride` carries a value from the original timeline (the left limit of a duplicate
+    // key); a paused mount holds its frame, so that override must not outrank it.
+    float a = (alphaOverride != nullptr && chSet.pausedFrame < 0)
+                  ? *alphaOverride
+                  : EvalFloatChannel(chSet.alphaCh, t, 1.0f);
     if (!chSet.fadeVarName.empty()) {
       // The paints read only the fading layers' variables, so the stop publishes this frame's
       // absolute alpha. A ratio against the authored value would divide by zero on a layer that
@@ -3604,12 +3948,12 @@ std::string EvaluateKeyframeCssDecls(const DomTargetBundle& bundle, const Bundle
     AppendCssDecl(decls, kTextStrokeWidthVar, CssFloatToString(width) + "px");
   }
   if (!wantsRest) {
-    AppendStopTimingFunction(chSet, timing, t, decls);
+    AppendStopTimingFunction(chSet, t, decls);
     // A stepped rule carries only its discrete property; pose and paint belong to the continuous one.
     return decls;
   }
   EmitTransformCssAtFrame(bundle, chSet, t, decls, needsZeroOrigin, matrixAngle);
-  EmitGeometryCssAtFrame(bundle, chSet, tagName, t, decls, needsZeroOrigin);
+  EmitGeometryCssAtFrame(bundle, chSet, tagName, t, decls, needsZeroOrigin, movesExtent);
   if ((chSet.trimEndCh != nullptr || chSet.trimStartCh != nullptr ||
        chSet.trimOffsetCh != nullptr) &&
       chSet.trimTarget != nullptr) {
@@ -3637,8 +3981,8 @@ std::string EvaluateKeyframeCssDecls(const DomTargetBundle& bundle, const Bundle
   EmitGradientCssAtFrame(chSet, tagName, t, decls);
 
   if (chSet.pointPath != nullptr) {
-    std::string dStr = RebuildAnimatedPathSVGString(chSet.pointPath, chSet.maskPtX, chSet.maskPtY,
-                                                    t, chSet.maskMatrix);
+    std::string dStr = RebuildAnimatedPathSVGString(chSet.pointPath, chSet.pointX, chSet.pointY, t,
+                                                    PathRebuildMatrix(chSet));
     // A contour mask is an outline the host clips to, so its moving geometry becomes a clip path.
     // Any other Path is painted geometry: the runtime moves the shape itself, so the frame rewrites
     // `d` and leaves the element's own clip alone.
@@ -3646,28 +3990,28 @@ std::string EvaluateKeyframeCssDecls(const DomTargetBundle& bundle, const Bundle
       AppendCssDecl(decls, "clip-path", "path(\"" + dStr + "\")");
     } else {
       AppendCssDecl(decls, "d", "path(\"" + dStr + "\")");
+      movesExtent = true;
     }
   }
 
   // A stop's timing function drives every property in its rule. When the channels behind this rule
   // disagree on the curve the stop is split into linear pieces instead (see the mixedEasingTimes
   // handling in EmitBundleKeyframeStops), so no easing goes here.
-  AppendStopTimingFunction(chSet, timing, t, decls);
+  AppendStopTimingFunction(chSet, t, decls);
   return decls;
 }
 
-// True when at least one stop declares a property. A rule whose stops are all empty - a channel with
-// no CSS outlet, such as the offset of a shadow-only drop shadow - would only attach a no-op
-// animation to the element.
-bool StopsDeclareSomething(const std::string& stops) {
-  size_t pos = 0;
-  while ((pos = stops.find("{ ", pos)) != std::string::npos) {
-    pos += 2;
-    if (pos < stops.size() && stops[pos] != ';') {
-      return true;
+// A CSS identifier fragment for a registered variable: same sanitising as a keyframes name, without
+// the per-rule counter (one repeater owns one scale animation per axis).
+std::string MakeSafeVarFragment(const std::string& text) {
+  std::string out = text;
+  for (char& c : out) {
+    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' ||
+          c == '-')) {
+      c = '_';
     }
   }
-  return false;
+  return out;
 }
 
 std::string MakeSafeKeyframesName(const std::string& domId, int animIndex) {
@@ -3685,8 +4029,10 @@ std::string BuildAnimationShorthand(const Animation* anim, const std::string& kf
                                     const BundleTimingInfo& timing, int64_t evalOffsetFrames,
                                     bool compositionMount = false) {
   float durationSec = static_cast<float>(timing.effectiveDuration) / anim->frameRate;
-  std::string timingStr = timing.uniformEasing ? timing.commonEasing.toCss() : "linear";
-  std::string shorthand = kfName + " " + CssFloatToString(durationSec) + "s " + timingStr;
+  // The shorthand stays linear and every stop declares its own curve, so a rule mixing an eased
+  // segment with a sampled one cannot ease a stop twice or lose the curve of the segment it did not
+  // sample.
+  std::string shorthand = kfName + " " + CssFloatToString(durationSec) + "s linear";
 
   int64_t totalDelayFrames = evalOffsetFrames + static_cast<int64_t>(timing.bundleShiftFrames);
   if (compositionMount && anim->loop != LoopMode::Once) {
@@ -3719,6 +4065,272 @@ std::string BuildAnimationShorthand(const Animation* anim, const std::string& kf
   return shorthand;
 }
 
+// A duplicated key time is a jump: one registered property cannot express it through the stops this
+// step writes, so such a channel keeps the per-stop path (which pins the held value separately).
+bool HasStrictlyIncreasingKeys(const Channel* channel) {
+  if (channel == nullptr) {
+    return true;
+  }
+  if (channel->valueType() != ChannelValueType::Float) {
+    return false;
+  }
+  const auto& keys = static_cast<const TypedChannel<float>*>(channel)->keyframes;
+  for (size_t i = 1; i < keys.size(); ++i) {
+    if (keys[i].time <= keys[i - 1].time) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// One registered custom property per scalar pose channel, composed by a single `transform`: each
+// axis keeps its own keys and its own per-segment easing, which one `transform` keyframe cannot
+// express (a stop's timing function covers every property in its rule, so two axes with different
+// curves had to be sampled onto shared stops). This is step one of the per-channel model and covers
+// a layer's own translation only.
+struct PoseTrackOutput {
+  std::string css = {};
+  std::vector<std::string> shorthands = {};
+  std::map<std::string, std::string> vars = {};
+};
+
+// True when every channel the bundle drives is one of a layer's two translation axes. The route is
+// chosen from the source objects, before any stop text exists, so a rule that also drives a
+// rotation, a paint or a geometry channel keeps the per-stop builder.
+bool IsPureTranslationBundle(const DomTargetBundle& bundle) {
+  if (bundle.repeaterIndex >= 0 || bundle.hasTextOrigin || bundle.maskPath != nullptr ||
+      bundle.composedGlyph || bundle.hasShadowBox) {
+    return false;
+  }
+  const Node* host = bundle.primaryHost;
+  if (host == nullptr) {
+    return false;
+  }
+  const NodeType hostType = host->nodeType();
+  bool sawAxis = false;
+  for (const auto* object : bundle.objects) {
+    for (const auto* channel : object->channels) {
+      if (channel == nullptr) {
+        continue;
+      }
+      // A channel with no role never reaches the output (a z-plane scale, a cap style), so it must
+      // not decide the route: the same document without it has to export the same way.
+      const auto role = LookupChannelRole(hostType, channel->name);
+      if (role == TargetChannelRole::Unknown) {
+        continue;
+      }
+      if (role == TargetChannelRole::LayerX || role == TargetChannelRole::LayerY) {
+        sawAxis = true;
+        continue;
+      }
+      return false;
+    }
+  }
+  return sawAxis;
+}
+
+// One axis track's CSS: the registered property's keyframes plus the shorthand that plays it. Keys
+// that do not cover the window hold their first and last value outside the key range, so the edges
+// get an explicit stop; without one the browser falls back to the element's static `transform`.
+void EmitOnePoseTrack(PoseTrackOutput& out, const std::string& kfName, const std::string& varName,
+                      const Channel* channel, float baseValue, const BundleTimingInfo& timing,
+                      const Animation* anim, int64_t evalOffset, bool compositionScoped) {
+  const auto& keys = static_cast<const TypedChannel<float>*>(channel)->keyframes;
+  std::string trackStops = {};
+  if (keys.front().time > timing.bundleShiftFrames) {
+    trackStops +=
+        "  0% { " + varName + ": " + CssFloatToString(keys.front().value - baseValue) + "px; }\n";
+  }
+  for (size_t i = 0; i < keys.size(); ++i) {
+    Frame relTime =
+        (keys[i].time >= timing.bundleShiftFrames) ? (keys[i].time - timing.bundleShiftFrames) : 0;
+    std::string decl = varName + ": " + CssFloatToString(keys[i].value - baseValue) + "px";
+    if (i + 1 < keys.size()) {
+      SegmentEasing seg = SegmentEasingBetween(keys[i], keys[i + 1]);
+      if (seg.type != KeyframeInterpolationType::Linear) {
+        decl += "; animation-timing-function: " + seg.toCss();
+      }
+    }
+    trackStops += "  " + FormatPercent(relTime, timing.effectiveDuration) + " { " + decl + "; }\n";
+  }
+  if (keys.back().time < timing.bundleShiftFrames + timing.effectiveDuration) {
+    trackStops +=
+        "  100% { " + varName + ": " + CssFloatToString(keys.back().value - baseValue) + "px; }\n";
+  }
+  out.css += "@keyframes " + kfName + " {\n" + trackStops + "}\n";
+  out.vars[varName] = "<length>";
+  out.shorthands.push_back(
+      BuildAnimationShorthand(anim, kfName, timing, evalOffset, compositionScoped));
+}
+
+// Emits the per-axis tracks for a pure translation. The caller has already accepted the rule through
+// IsPureTranslationBundle, so no other property can be lost by building tracks instead of stops.
+// Emits the registered variables a repeater copy raises to its own exponent. The variable carries the
+// authored scale keys and their per-segment curves, so the copy's `pow(var(...), <exponent>)` needs
+// no stops of its own beyond the keys the animation already has.
+bool EmitRepeaterScaleTracks(const BundleChannelSet& chSet, const BundleTimingInfo& timing,
+                             int64_t evalOffset, bool compositionScoped, const Animation* anim,
+                             bool emitDefinitions, std::string& keyframesCss,
+                             std::vector<std::string>& animDeclsOut,
+                             std::map<std::string, std::string>& registeredVars,
+                             std::map<std::string, std::string>& registeredVarInitials) {
+  if (chSet.repeaterScaleVarX.empty() && chSet.repeaterScaleVarY.empty() &&
+      chSet.repeaterOffsetVar.empty() && chSet.repeaterRotationVar.empty()) {
+    return false;
+  }
+  // A paused mount holds one pose. A registered variable keeps advancing with the document clock, so
+  // the frozen path is the numeric one.
+  if (chSet.pausedFrame >= 0) {
+    return false;
+  }
+  const Repeater* rep = chSet.repeaterTarget;
+  const float repScaleX = rep != nullptr ? rep->scale.x : 1.0f;
+  const float repScaleY = rep != nullptr ? rep->scale.y : 1.0f;
+  const float repOffset = rep != nullptr ? rep->offset : 0.0f;
+  const float repRotation = rep != nullptr ? rep->rotation : 0.0f;
+  const Channel* axes[] = {chSet.repeaterScaleXCh, chSet.repeaterScaleYCh, chSet.repeaterOffsetCh,
+                           chSet.repeaterRotationCh};
+  const std::string names[] = {chSet.repeaterScaleVarX, chSet.repeaterScaleVarY,
+                               chSet.repeaterOffsetVar, chSet.repeaterRotationVar};
+  bool emitted = false;
+  std::string css = {};
+  for (int axis = 0; axis < 4; ++axis) {
+    const Channel* channel = axes[axis];
+    if (channel == nullptr || names[axis].empty()) {
+      continue;
+    }
+    const auto& keys = static_cast<const TypedChannel<float>*>(channel)->keyframes;
+    if (keys.empty()) {
+      continue;
+    }
+    const std::string kfName = names[axis].substr(2) + "_kf";
+    std::string stops = {};
+    if (keys.front().time > timing.bundleShiftFrames) {
+      stops += "  0% { " + names[axis] + ": " + CssFloatToString(keys.front().value) + "; }\n";
+    }
+    for (size_t i = 0; i < keys.size(); ++i) {
+      Frame relTime = (keys[i].time >= timing.bundleShiftFrames)
+                          ? (keys[i].time - timing.bundleShiftFrames)
+                          : 0;
+      std::string decl = names[axis] + ": " + CssFloatToString(keys[i].value);
+      if (i + 1 < keys.size()) {
+        SegmentEasing seg = SegmentEasingBetween(keys[i], keys[i + 1]);
+        if (seg.type != KeyframeInterpolationType::Linear) {
+          decl += "; animation-timing-function: " + seg.toCss();
+        }
+      }
+      stops += "  " + FormatPercent(relTime, timing.effectiveDuration) + " { " + decl + "; }\n";
+    }
+    if (keys.back().time < timing.bundleShiftFrames + timing.effectiveDuration) {
+      stops += "  100% { " + names[axis] + ": " + CssFloatToString(keys.back().value) + "; }\n";
+    }
+    if (emitDefinitions) {
+      css += "@keyframes " + kfName + " {\n" + stops + "}\n";
+      registeredVars[names[axis]] = "<number>";
+      // The authored value is what the element shows outside the animated window.
+      const float authored = axis == 0   ? repScaleX
+                             : axis == 1 ? repScaleY
+                             : axis == 2 ? repOffset
+                                         : repRotation;
+      registeredVarInitials[names[axis]] = CssFloatToString(authored);
+    }
+    // Every copy runs the same variable animation; only its definition is emitted once.
+    animDeclsOut.push_back(
+        BuildAnimationShorthand(anim, kfName, timing, evalOffset, compositionScoped));
+    emitted = true;
+  }
+  if (emitted) {
+    keyframesCss += css;
+  }
+  return emitted;
+}
+
+bool EmitPoseTrackRules(const DomTargetBundle& bundle, const BundleChannelSet& chSet,
+                        const BundleTimingInfo& timing, const std::string& tagName, bool singleRule,
+                        int64_t evalOffset, bool compositionScoped, const Animation* anim,
+                        int& animCounter, std::string& keyframesCss,
+                        std::vector<std::string>& animDeclsOut, std::string& baseDeclOut,
+                        std::map<std::string, std::string>& registeredVars) {
+  // One element owns one `transform`: a second rule writing it would need the two composed, which
+  // this step does not model yet.
+  if (tagName != "div" || !singleRule) {
+    return false;
+  }
+  // A paused mount holds one frame; a track would keep advancing, so the per-stop rule (which emits
+  // that frame's values on every stop) keeps it.
+  if (chSet.pausedFrame >= 0) {
+    return false;
+  }
+  const Layer* hostLayer =
+      bundle.primaryHost != nullptr && bundle.primaryHost->nodeType() == NodeType::Layer
+          ? static_cast<const Layer*>(bundle.primaryHost)
+          : nullptr;
+  if (hostLayer == nullptr || bundle.primaryHostPlacedByFlex || !hostLayer->matrix.isIdentity() ||
+      !hostLayer->matrix3D.isIdentity()) {
+    return false;
+  }
+  // A static pose of its own (rotation, scale, skew) is part of the element's `transform`: this step
+  // does not compose the two yet, so such a layer keeps the per-stop rule instead of losing it.
+  if (!LayerTransformCSS(hostLayer).empty()) {
+    return false;
+  }
+  const Channel* xCh = chSet.xCh;
+  const Channel* yCh = chSet.yCh;
+  if (xCh == nullptr && yCh == nullptr) {
+    return false;
+  }
+  if (!HasStrictlyIncreasingKeys(xCh) || !HasStrictlyIncreasingKeys(yCh)) {
+    return false;
+  }
+  // The track spans the mount window; a key reaching past either edge would collapse onto the same
+  // percentage and silently move the whole curve, so those channels keep the per-stop rule (which
+  // pins the edge value separately).
+  const Frame windowEnd = timing.bundleShiftFrames + timing.effectiveDuration;
+  const Channel* axes[] = {xCh, yCh};
+  for (const Channel* channel : axes) {
+    if (channel == nullptr) {
+      continue;
+    }
+    const auto& keys = static_cast<const TypedChannel<float>*>(channel)->keyframes;
+    if (keys.size() < 2 || keys.front().time < timing.bundleShiftFrames ||
+        keys.back().time > windowEnd) {
+      return false;
+    }
+  }
+  const Point base = TranslationBase(hostLayer);
+  // Built aside and only appended on success, so a rejected shape leaves no half-written track.
+  PoseTrackOutput out = {};
+  std::string xVar = {};
+  std::string yVar = {};
+  if (xCh != nullptr) {
+    const std::string kfName = MakeSafeKeyframesName(bundle.domId, animCounter++);
+    xVar = "--" + kfName + "-x";
+    EmitOnePoseTrack(out, kfName, xVar, xCh, base.x, timing, anim, evalOffset, compositionScoped);
+  }
+  if (yCh != nullptr) {
+    const std::string kfName = MakeSafeKeyframesName(bundle.domId, animCounter++);
+    yVar = "--" + kfName + "-y";
+    EmitOnePoseTrack(out, kfName, yVar, yCh, base.y, timing, anim, evalOffset, compositionScoped);
+  }
+  // The element composes the axes it has; a missing axis keeps its authored slot.
+  const std::string xValue = xVar.empty() ? "0px" : "var(" + xVar + ", 0px)";
+  const std::string yValue = yVar.empty() ? "0px" : "var(" + yVar + ", 0px)";
+  baseDeclOut = "transform:translate(" + xValue + ", " + yValue + ")";
+  keyframesCss += out.css;
+  animDeclsOut.insert(animDeclsOut.end(), out.shorthands.begin(), out.shorthands.end());
+  registeredVars.insert(out.vars.begin(), out.vars.end());
+  return true;
+}
+
+// The geometry node owns the tag its rule rewrites. A RoundCorner only points at that tag and renders
+// none of its own, so it must never become the bundle's host - not even when its object is authored
+// first, which used to leave the rule driven by a modifier.
+void PreferGeometryPrimaryHost(DomTargetBundle& bundle, const Node* host) {
+  if (bundle.primaryHost == nullptr || bundle.primaryHost->nodeType() == NodeType::RoundCorner) {
+    bundle.primaryHost = host;
+  }
+}
+
 // Two targets can share one DOM tag: a RoundCorner points its animation at the shape it rounds, so
 // the shape's own geometry channels arrive as a second bundle with the same id. Merging them keeps
 // one channel set per tag, which is what lets the geometry emitter rebuild `d` from both the shape
@@ -3734,10 +4346,7 @@ void MergeBundlesByDomId(std::vector<DomTargetBundle>& bundles) {
       continue;
     }
     same->objects.insert(same->objects.end(), bundle.objects.begin(), bundle.objects.end());
-    if (same->primaryHost == nullptr || same->primaryHost->nodeType() == NodeType::RoundCorner) {
-      // The geometry node is the one whose tag is being rewritten.
-      same->primaryHost = bundle.primaryHost;
-    }
+    PreferGeometryPrimaryHost(*same, bundle.primaryHost);
   }
   bundles = std::move(merged);
 }
@@ -4014,8 +4623,9 @@ std::vector<DomTargetBundle> GroupObjectsIntoDomBundles(
       b.objects.push_back(obj);
       bundles.push_back(std::move(b));
     } else {
-      bundles[bIt->second].objects.push_back(obj);
       DomTargetBundle& existing = bundles[bIt->second];
+      existing.objects.push_back(obj);
+      PreferGeometryPrimaryHost(existing, primaryHost);
       if (existing.residualFilterId.empty() && primaryHost != nullptr &&
           primaryHost->nodeType() == NodeType::Layer) {
         auto residualIt = ctx.animation.residualFilterIds.find(primaryHost);
@@ -4702,6 +5312,12 @@ bool BuildMixedLayoutFrames(PAGXDocument& doc, const BundleChannelSet& channels,
     }
     sides.insert({time, true});
   }
+  if (channels.pausedFrame >= 0) {
+    // A paused mount holds one layout: the font size, the letter spacing, every glyph position and
+    // the anchor come from that frame, so a capture that drives the timeline cannot reflow the text.
+    sides.clear();
+    sides.insert({channels.pausedFrame, true});
+  }
   LayoutContext context(&doc.fontConfig());
   std::vector<tgfx::GlyphID> identity;
   for (const auto& side : sides) {
@@ -4781,21 +5397,32 @@ std::string MixedGlyphStops(const BundleChannelSet& channels, const BundleTiming
                             const MixedLayoutCache& layout) {
   const auto& glyph = *channels.rangeGlyph;
   std::string stops;
+  const bool paused = channels.pausedFrame >= 0;
   for (const auto& sample : layout.frames) {
+    // A paused mount's single layout is evaluated at the paused frame; its stops below repeat that
+    // one state across the window instead of following the output time.
+    const Frame sampleTime = paused ? channels.pausedFrame : sample.time;
     std::vector<std::unique_ptr<Channel>> storage;
-    auto state = sample.leftLimit ? MixedLeftState(channels, sample.time, storage) : channels;
-    std::string decls = ModifierGlyphDecls(glyph, state, sample.time);
+    auto state = sample.leftLimit ? MixedLeftState(channels, sampleTime, storage) : channels;
+    std::string decls = ModifierGlyphDecls(glyph, state, sampleTime);
     AppendCssDecl(decls, "font-size", CssFloatToString(sample.fontSize) + "px");
     const auto position = sample.positions[glyph.glyphIndex];
-    float originX =
-        EvalFloatChannel(state.textAnchorXCh, sample.time, glyph.ownerText->position.x) -
-        glyph.ownerText->position.x;
-    float originY =
-        EvalFloatChannel(state.textAnchorYCh, sample.time, glyph.ownerText->position.y) -
-        glyph.ownerText->position.y;
+    float originX = EvalFloatChannel(state.textAnchorXCh, sampleTime, glyph.ownerText->position.x) -
+                    glyph.ownerText->position.x;
+    float originY = EvalFloatChannel(state.textAnchorYCh, sampleTime, glyph.ownerText->position.y) -
+                    glyph.ownerText->position.y;
     AppendCssDecl(decls, "left", CssFloatToString(position.x + originX) + "px");
     AppendCssDecl(decls, "top",
                   CssFloatToString(position.y - sample.positions.front().y + originY) + "px");
+    if (paused) {
+      // Two stops on the held frame keep every visible property constant for the rest of the
+      // window; the timeline no longer has a second layout to move to.
+      for (Frame held : {channels.pausedFrame, channels.pausedFrame + 1}) {
+        stops += "  " + FormatPercent(held - timing.bundleShiftFrames, timing.effectiveDuration) +
+                 " { " + decls + "; }\n";
+      }
+      continue;
+    }
     auto percent = FormatPercent(sample.time - timing.bundleShiftFrames, timing.effectiveDuration);
     if (sample.leftLimit) {
       std::ostringstream boundary;
@@ -4812,7 +5439,8 @@ std::string MixedGlyphStops(const BundleChannelSet& channels, const BundleTiming
 // Stops for one glyph whose TextModifier channel animates. The pose is linear in every modifier
 // channel, so the keys alone describe it; a bundle whose channels disagree on easing falls back to
 // evenly spaced linear stops.
-std::string EmitModifierGlyphStops(const BundleChannelSet& chSet, const BundleTimingInfo& timing) {
+std::string EmitModifierGlyphStops(const BundleChannelSet& chSet, const BundleTimingInfo& timing,
+                                   bool* outSampled = nullptr) {
   if (timing.effectiveDuration <= 0 || chSet.rangeGlyph == nullptr) {
     return {};
   }
@@ -4852,8 +5480,12 @@ std::string EmitModifierGlyphStops(const BundleChannelSet& chSet, const BundleTi
       }
     }
   }
-  bool mixed = !chSet.mixedEasingTimes.empty();
-  if (mixed || selectorDriven) {
+  if (!chSet.mixedEasingTimes.empty() || selectorDriven) {
+    // A glyph whose channels disagree on easing is spread over a fixed three-frame grid; the caller
+    // has to say so in the output.
+    if (outSampled != nullptr) {
+      *outSampled = true;
+    }
     constexpr Frame kStep = 3;
     std::vector<Frame> cuts(times.begin(), times.end());
     for (size_t k = 0; k + 1 < cuts.size(); ++k) {
@@ -4865,13 +5497,7 @@ std::string EmitModifierGlyphStops(const BundleChannelSet& chSet, const BundleTi
   std::string stops = {};
   for (Frame t : times) {
     std::string decls = ModifierGlyphDecls(glyph, chSet, t);
-    if (!mixed) {
-      auto easeIt = chSet.stopEasings.find(t);
-      if (easeIt != chSet.stopEasings.end() &&
-          (easeIt->second.type != KeyframeInterpolationType::Linear || !timing.uniformEasing)) {
-        AppendCssDecl(decls, "animation-timing-function", easeIt->second.toCss());
-      }
-    }
+    AppendStopTimingFunction(chSet, t, decls);
     Frame relTime = (t >= windowStart) ? (t - windowStart) : 0;
     stops += "  " + FormatPercent(relTime, timing.effectiveDuration) + " { " + decls + "; }\n";
   }
@@ -4952,10 +5578,11 @@ std::string EmitRangeSelectorGlyphStops(const BundleChannelSet& chSet,
 
 std::string EmitBundleKeyframeStops(const DomTargetBundle& bundle, const BundleChannelSet& chSet,
                                     const BundleTimingInfo& timing, const std::string& tagName,
-                                    bool& outNeedsZeroOrigin) {
+                                    bool& outNeedsZeroOrigin, bool& outMovesExtent,
+                                    bool* outSampled = nullptr) {
   if (chSet.rangeGlyph != nullptr) {
     if (chSet.rangeGlyph->fromModifier) {
-      return EmitModifierGlyphStops(chSet, timing);
+      return EmitModifierGlyphStops(chSet, timing, outSampled);
     }
     return EmitRangeSelectorGlyphStops(chSet, timing);
   }
@@ -5038,8 +5665,11 @@ std::string EmitBundleKeyframeStops(const DomTargetBundle& bundle, const BundleC
   // across them (see FormatDecomposedMatrixCss).
   MatrixAngleState matrixAngle = {};
   for (Frame t : stopTimes) {
-    if (chSet.alphaCh != nullptr && chSet.alphaCh->valueType() == ChannelValueType::Float &&
-        t > timing.bundleShiftFrames && timing.effectiveDuration > 0) {
+    // A paused mount holds one pose: the boundary a future duplicate key would introduce is a jump
+    // on the original timeline, and emitting it would let a seek to that instant change the alpha.
+    if (chSet.pausedFrame < 0 && chSet.alphaCh != nullptr &&
+        chSet.alphaCh->valueType() == ChannelValueType::Float && t > timing.bundleShiftFrames &&
+        timing.effectiveDuration > 0) {
       const auto& keys = static_cast<const TypedChannel<float>*>(chSet.alphaCh)->keyframes;
       auto first =
           std::find_if(keys.begin(), keys.end(), [t](const auto& key) { return key.time == t; });
@@ -5059,19 +5689,17 @@ std::string EmitBundleKeyframeStops(const DomTargetBundle& bundle, const BundleC
           std::ostringstream offset;
           offset << std::fixed << std::setprecision(8) << percent << '%';
           float beforeJump = first->value;
-          // The extra stop sits a hair before t, so it sees the same previous angle: restore the
-          // state afterwards and the next stop continues from the same place.
           MatrixAngleState angleBefore = matrixAngle;
           auto beforeDecls = EvaluateKeyframeCssDecls(
-              bundle, chSet, timing, tagName, t, outNeedsZeroOrigin, &beforeJump, &matrixAngle);
+              bundle, chSet, tagName, t, outNeedsZeroOrigin, outMovesExtent, &beforeJump, &matrixAngle);
           matrixAngle = angleBefore;
           AppendCssDecl(beforeDecls, "animation-timing-function", "steps(1, end)");
           stops += "  " + offset.str() + " { " + beforeDecls + "; }\n";
         }
       }
     }
-    std::string decls = EvaluateKeyframeCssDecls(bundle, chSet, timing, tagName, t,
-                                                 outNeedsZeroOrigin, nullptr, &matrixAngle);
+    std::string decls = EvaluateKeyframeCssDecls(bundle, chSet, tagName, t, outNeedsZeroOrigin,
+                                                 outMovesExtent, nullptr, &matrixAngle);
     Frame relTime = (t >= timing.bundleShiftFrames) ? (t - timing.bundleShiftFrames) : 0;
     stops += "  " + FormatPercent(relTime, timing.effectiveDuration) + " { " + decls + "; }\n";
   }
@@ -5395,9 +6023,12 @@ void HTMLAnimationSession::ResolveAnimationTargets(
         continue;
       }
       for (auto* ch : obj->channels) {
-        if (ch != nullptr && ch->name == "alpha") {
-          // A layer that fades its children one by one cannot share one opacity for the draws of a
-          // single paint: the overlap would lose the extra opacity the second paint adds.
+        // A layer that fades its children one by one cannot share one opacity for the draws of a
+        // single paint: the overlap would lose the extra opacity the second paint adds. Only a
+        // channel that actually binds as `opacity` reaches the paints, though: registering an
+        // unbound one would drop the layer's authored alpha instead of animating it.
+        if (ch != nullptr && ch->valueType() == ChannelValueType::Float &&
+            LookupChannelRole(targetNode->nodeType(), ch->name) == TargetChannelRole::Opacity) {
           _ctx.animation.alphaAnimatedNodes.insert(targetNode);
           break;
         }
@@ -5605,8 +6236,10 @@ void HTMLAnimationSession::ResolveAnimationTargets(
           }
         }
         if (hasGeometryChannel) {
-          _ctx.animation.elementIds[targetNode] =
-              TargetDomId(targetNode, obj->target, _doc, _ctx, "animGeo");
+          if (_ctx.animation.elementIds.find(targetNode) == _ctx.animation.elementIds.end()) {
+            _ctx.animation.elementIds[targetNode] =
+                TargetDomId(targetNode, obj->target, _doc, _ctx, "animGeo");
+          }
         }
       } else if (nType == NodeType::TrimPath) {
         auto* trim = static_cast<const TrimPath*>(targetNode);
@@ -5636,14 +6269,22 @@ void HTMLAnimationSession::ResolveAnimationTargets(
           // The rounded geometry has to be emitted as an inline <path> the keyframes can rewrite,
           // so it claims an id like an animated geometry node.
           const Element* shape = shapes.front();
-          // Prefer the modifier's own id so the rewritten <path> is recognisable in the output.
-          std::string id = !roundCorner->id.empty()
-                               ? roundCorner->id
-                               : TargetDomId(shape, obj->target, _doc, _ctx, "animRC");
+
           _ctx.animation.roundCornerShapes[roundCorner] = shape;
+          // The modifier renders no tag of its own: it rewrites the shape's tag, so both have to
+          // carry one id. The modifier's own id names the tag when it has one, otherwise the id the
+          // shape already claimed (its own, or one generated for its geometry) stays. Deciding here
+          // and never in the geometry branch keeps the object order from picking a different tag.
+          std::string id = roundCorner->id;
+          if (id.empty()) {
+            auto shapeId = _ctx.animation.elementIds.find(shape);
+            if (shapeId != _ctx.animation.elementIds.end()) {
+              id = shapeId->second;
+            } else {
+              id = !shape->id.empty() ? shape->id : GenerateUnusedNodeId(_doc, _ctx, "animGeo");
+            }
+          }
           _ctx.animation.elementIds[shape] = id;
-          // The bundle is keyed by the modifier, which renders no tag of its own: route it to the
-          // shape's tag through the same id.
           _ctx.animation.elementIds[roundCorner] = id;
         }
       } else if (nType == NodeType::Group || nType == NodeType::TextBox) {
@@ -5869,10 +6510,8 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
     // Identical stops share one rule, even across bundles: a per-glyph fan-out where every glyph
     // ends up with the same keyframes (a uniform modifier colour, say) must not emit N copies.
     std::vector<std::pair<std::string, std::string>> emittedRules = {};
-    // How many times an element's `stroke-dashoffset` is driven. A trim window and a stroke dash
-    // offset both write it, and one declaration cannot carry both: the later one would silently drop
-    // the earlier, so the second source is refused instead of producing a half-true animation.
     std::unordered_map<std::string, int> dashOffsetSources = {};
+    std::set<std::string> emittedRepeaterScale = {};
     std::unordered_map<const Text*, MixedLayoutCache> mixedLayouts;
     for (const auto& bundle : bundles) {
       auto elements = FindBundleElementsForNode(tagIndex.nameById, tagIndexByNode, bundle,
@@ -5896,21 +6535,31 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
           // Record the rounded box either way: the CSS route needs its size, the `d` route needs
           // its geometry.
           chSet.roundCornerShape = shapeIt->second;
-          auto matrixIt = _ctx.animation.bakedShapeMatrices.find(shapeIt->second);
-          if (matrixIt != _ctx.animation.bakedShapeMatrices.end()) {
-            chSet.hasRoundCornerShapeMatrix = true;
-            chSet.roundCornerShapeMatrix = matrixIt->second;
-          }
         }
+      }
+      // Every route that rebuilds `d` needs the matrix a flattened Group baked into the static path:
+      // the modifier's shape, a Polystar outline, or a Path whose own points move.
+      const Element* rebuiltShape = chSet.roundCornerShape;
+      if (rebuiltShape == nullptr && bundle.primaryHost != nullptr &&
+          bundle.primaryHost->nodeType() == NodeType::Polystar) {
+        rebuiltShape = static_cast<const Element*>(bundle.primaryHost);
+      }
+      if (rebuiltShape == nullptr && chSet.pointPath != nullptr) {
+        rebuiltShape = chSet.pointPath;
+      }
+      auto matrixIt = rebuiltShape != nullptr ? _ctx.animation.bakedShapeMatrices.find(rebuiltShape)
+                                              : _ctx.animation.bakedShapeMatrices.end();
+      if (matrixIt != _ctx.animation.bakedShapeMatrices.end()) {
+        chSet.hasShapeMatrix = true;
+        chSet.shapeMatrix = matrixIt->second;
       }
       if (chSet.keyTimes.empty()) {
         continue;
       }
       BundleTimingInfo timing = ComputeBundleTiming(anim, mount.offset, chSet);
       if (pausedMount) {
-        // A paused mount shows a single pose. Recording the held frame on the channel set lets every
-        // path below - keyed stops, glyph stops and mask geometry - evaluate it, while the stops
-        // themselves keep the rule's own span.
+        // Layout and every keyed output must evaluate the same held frame.
+
         chSet.pausedFrame = PausedPoseFrame(timing);
       }
       const MixedLayoutCache* mixedLayout = nullptr;
@@ -5938,8 +6587,6 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
           return {};
         }
         mixedLayout = &found->second;
-        timing.uniformEasing = true;
-        timing.commonEasing = {};
         chSet.crossGroupConflict = false;
         chSet.steppedConflict = false;
       }
@@ -5965,18 +6612,15 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
         stopTimes.insert(windowEnd);
         std::string stops = {};
         for (Frame t : stopTimes) {
-          // The coverage mask path keeps its authored frame: its own tag carries the accumulated
-          // Group/layer matrix in a `transform`, and the animation only replaces `d`. Baking that
-          // matrix in as well drew the mask twice as far. The contour route needs the matrix, because
-          // there the reference is a clip-path on the host and the path's own tag has no transform.
-          std::string d = RebuildAnimatedPathSVGString(bundle.maskPath, chSet.maskPtX,
-                                                       chSet.maskPtY, EvalFrameFor(chSet, t));
+          // The tag already carries the mask's ancestor transform; d stays in its own frame.
+          std::string d = RebuildAnimatedPathSVGString(bundle.maskPath, chSet.pointX, chSet.pointY,
+                                                       EvalFrameFor(chSet, t));
           Frame relTime = (t >= windowStart) ? (t - windowStart) : 0;
           // The mask writes `d` directly instead of going through the CSS emitters, so it has to
           // carry its own timing: a hold key on a mask point used to be sampled like any other and
           // the vertex crept toward the next key instead of jumping at the key after the hold.
           std::string timingDecl = {};
-          AppendStopTimingFunction(chSet, timing, t, timingDecl);
+          AppendStopTimingFunction(chSet, t, timingDecl);
           std::string body = "d: path(\"" + d + "\");";
           if (!timingDecl.empty()) {
             body += " " + timingDecl + ";";
@@ -5999,6 +6643,9 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
       // a text span), and paint channels map to a different CSS property per kind. Keyframes are
       // therefore generated per tag name, and kinds that produce identical stops share one rule.
       bool needsZeroOrigin = false;
+      // Set while the stops are generated when any of them rewrites the outline or the box, which
+      // can paint outside the static bounding box the hosting <svg> is sized for.
+      bool movesExtent = false;
       // One rule normally. Two when the opacity group and the transform/paint group want different
       // timing functions: a stop's timing function covers every property in its rule, so each group
       // gets its own rule (and its own entry in the element's comma-separated animation list).
@@ -6147,10 +6794,7 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
             // stays inline rather than being applied twice.
             stopSet.residualInline = !ResidualWrapperAvailable(_ctx.animation.tagFacts, element.id);
           }
-          // A filter makes the runtime composite the layer offscreen first, so its alpha lands on
-          // that single surface instead of on each paint.
-          const bool fadeOnPaints = ruleSet.alphaCh != nullptr && alphaHost != nullptr &&
-                                    !alphaHost->groupOpacity && alphaHost->filters.empty();
+          const bool fadeOnPaints = ruleSet.alphaCh != nullptr && LayerFadesOnPaints(alphaHost);
           if (fadeOnPaints) {
             auto fadeNameIt = _ctx.fadeVarNames.find(alphaHost);
             if (fadeNameIt != _ctx.fadeVarNames.end()) {
@@ -6159,18 +6803,53 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
               edits.fadeVariableNames.insert(fadeNameIt->second);
             }
           }
-          // The rule is identified by the stops it carries, never by a tag-level guess. Two elements
-          // with the same tag name and rule index can still produce different stops - their own
-          // anchor, their own easing - and reusing the first name for them animated the wrong one.
+          std::string poseBaseDecl = {};
+          std::vector<std::string> poseTrackDecls = {};
+          if (IsPureTranslationBundle(bundle) &&
+              EmitPoseTrackRules(bundle, stopSet, ruleTiming, element.tagName, ruleSets.size() == 1,
+                                 mount.offset, mount.scope != 0, anim, animCounter, keyframesCss,
+                                 poseTrackDecls, poseBaseDecl, edits.registeredVars)) {
+            if (edits.animDecls.find(element.id) == edits.animDecls.end()) {
+              edits.idOrder.push_back(element.id);
+            }
+            for (const auto& decl : poseTrackDecls) {
+              edits.animDecls[element.id].push_back(decl);
+            }
+            if (!poseBaseDecl.empty()) {
+              edits.baseDecls[element.id] = poseBaseDecl;
+            }
+            continue;
+          }
+          bool glyphSampled = false;
+          std::string stops =
+              mixedLayout != nullptr
+                  ? MixedGlyphStops(stopSet, ruleTiming, *mixedLayout)
+                  : EmitBundleKeyframeStops(bundle, stopSet, ruleTiming, element.tagName,
+                                            needsZeroOrigin, movesExtent, &glyphSampled);
+          if (!StopsDeclareSomething(stops)) {
+            continue;
+          }
+          if (glyphSampled || mixedLayout != nullptr) {
+            stopSet.sampledStops = true;
+          }
+          const std::string scaleKey = stopSet.repeaterScaleVarX + stopSet.repeaterScaleVarY +
+                                       stopSet.repeaterOffsetVar + stopSet.repeaterRotationVar;
+          if (!scaleKey.empty()) {
+            const bool firstCopy = emittedRepeaterScale.insert(scaleKey).second;
+            std::vector<std::string> scaleDecls = {};
+            if (EmitRepeaterScaleTracks(stopSet, ruleTiming, mount.offset, mount.scope != 0, anim,
+                                        firstCopy, keyframesCss, scaleDecls, edits.registeredVars,
+                                        edits.registeredVarInitials)) {
+              if (edits.animDecls.find(element.id) == edits.animDecls.end()) {
+                edits.idOrder.push_back(element.id);
+              }
+              for (const auto& decl : scaleDecls) {
+                edits.animDecls[element.id].push_back(decl);
+              }
+            }
+          }
           std::string kfName = {};
           {
-            std::string stops = mixedLayout != nullptr
-                                    ? MixedGlyphStops(stopSet, ruleTiming, *mixedLayout)
-                                    : EmitBundleKeyframeStops(bundle, stopSet, ruleTiming,
-                                                              element.tagName, needsZeroOrigin);
-            if (!StopsDeclareSomething(stops)) {
-              continue;
-            }
             for (const auto& rule : emittedRules) {
               if (rule.first == stops) {
                 kfName = rule.second;
@@ -6179,6 +6858,17 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
             }
             if (kfName.empty()) {
               kfName = MakeSafeKeyframesName(bundle.domId, animCounter++);
+              // The other two sampling routes: a rule that rewrites the outline per stop (the `d`
+              // string changes with every frame) and one that lays out mixed text per stop. Both
+              // recompute the whole geometry each frame, so both are declared approximations.
+              if (movesExtent || mixedLayout != nullptr) {
+                stopSet.sampledStops = true;
+              }
+              if (stopSet.sampledStops) {
+                // Declared approximation: the stops below are a 4-frame grid, not source events.
+                keyframesCss +=
+                    "/* approximated: sampled every 4 frames (step=4), not a source event */\n";
+              }
               keyframesCss += "@keyframes " + kfName + " {\n" + stops + "}\n";
               emittedRules.emplace_back(stops, kfName);
             }
@@ -6230,10 +6920,10 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
           edits.needsZeroOrigin[element.id] = true;
         }
       }
-      // Stroke width and shape width can expand SVG paint beyond its static viewBox. Other paint
-      // channels (color, opacity, dash offset) do not change the viewport-sized extent.
-      if (chSet.strokeWidthCh != nullptr || chSet.geometryWidthCh != nullptr ||
-          chSet.hasPolystarGeometry) {
+      // Two things can expand SVG paint beyond its static viewBox: a wider stroke, and a geometry
+      // rewrite the emitter reported (`d`, size or position). Other paint channels (color, opacity,
+      // dash offset) do not change the viewport-sized extent.
+      if (chSet.strokeWidthCh != nullptr || movesExtent) {
         for (const auto& element : elements) {
           edits.liftsSvgClip[element.id] = true;
         }
@@ -6245,6 +6935,16 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
     return {};
   }
 
+  for (const auto& entry : edits.registeredVars) {
+    // A `<length>` track starts at 0px, a `<number>` scale at 1 (the identity factor). One copy of
+    // the declaration serves both, so the initial value follows the syntax it registers.
+    auto initialIt = edits.registeredVarInitials.find(entry.first);
+    const std::string initial = initialIt != edits.registeredVarInitials.end()
+                                    ? initialIt->second
+                                    : (entry.second == "<number>" ? "1" : "0px");
+    keyframesCss = std::string("@property ") + entry.first + " {\n  syntax: '" + entry.second +
+                   "';\n  inherits: false;\n  initial-value: " + initial + ";\n}\n" + keyframesCss;
+  }
   for (const auto& name : edits.fadeVariableNames) {
     keyframesCss = std::string("@property ") + name +
                    " {\n  syntax: '<number>';\n  inherits: true;\n  initial-value: 1;\n}\n" +
@@ -6393,13 +7093,15 @@ bool HTMLAnimationSession::ApplyElementEdits(
     bool liftsSvgClip = liftIt != edits.liftsSvgClip.end() && liftIt->second;
     size_t tagStart = rangeIt->second.first;
     size_t tagEnd = rangeIt->second.second;
+    auto baseDeclIt = edits.baseDecls.find(elementId);
+    const std::string baseDecl = baseDeclIt != edits.baseDecls.end() ? baseDeclIt->second : "";
     auto strokeVarIt = edits.textStrokeWidthVars.find(elementId);
     unsigned strokeDrivers =
         strokeVarIt != edits.textStrokeWidthVars.end() ? strokeVarIt->second : 0u;
-    textEdits.push_back(
-        {tagStart, tagEnd,
-         BuildWovenTag(bodyHtml.substr(tagStart, tagEnd - tagStart), combined, needsZeroOrigin,
-                       strokeDrivers != 0, (strokeDrivers & ElementEdits::FauxBoldWidth) != 0)});
+    textEdits.push_back({tagStart, tagEnd,
+                         BuildWovenTag(bodyHtml.substr(tagStart, tagEnd - tagStart), combined,
+                                       baseDecl, needsZeroOrigin, strokeDrivers != 0,
+                                       (strokeDrivers & ElementEdits::FauxBoldWidth) != 0)});
     // The SVG viewport is sized for the static paint, so a shape whose animation widens its painted
     // extent would be clipped; lift the clipping on the hosting <svg> while keeping its viewport.
     if (liftsSvgClip) {

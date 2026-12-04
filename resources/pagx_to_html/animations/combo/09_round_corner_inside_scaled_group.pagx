@@ -9,7 +9,7 @@
     <Fill color="#F8FAFC"/>
   </Layer>
   <Layer left="0" right="0" top="0" bottom="0">
-    <Group matrix="1.2,0,0,1.2,40,20">
+    <Group scale="1.2,1.2" position="40,20">
       <Rectangle position="100,60" size="120,80"/>
       <RoundCorner id="groupCorner" radius="8"/>
       <Fill color="#0E7490"/>

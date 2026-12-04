@@ -209,6 +209,10 @@ std::string BuildPolystarPath(const Polystar* ps) {
 }
 
 std::string BuildPolystarPath(const Polystar* ps, const PolystarValues& values) {
+  return BuildPolystarPath(ps, values, false);
+}
+
+std::string BuildPolystarPath(const Polystar* ps, const PolystarValues& values, bool forceCurves) {
   if (!(values.pointCount > 0.0f) || !std::isfinite(values.pointCount)) {
     return {};
   }
@@ -257,7 +261,7 @@ std::string BuildPolystarPath(const Polystar* ps, const PolystarValues& values) 
         dx = radius * std::cos(currentAngle);
         dy = radius * std::sin(currentAngle);
       }
-      if (values.innerRoundness != 0.0f || values.outerRoundness != 0.0f) {
+      if (forceCurves || values.innerRoundness != 0.0f || values.outerRoundness != 0.0f) {
         float lastRoundness = outerFlag ? values.innerRoundness : values.outerRoundness;
         float roundness = outerFlag ? values.outerRoundness : values.innerRoundness;
         AppendPolystarCurve(d, centerX, centerY, angleDelta * 0.5f, lastDx, lastDy, lastRoundness,
@@ -2083,7 +2087,7 @@ void HTMLWriter::renderSVG(HTMLBuilder& out, const std::vector<GeoInfo>& geos, c
 
   OpenSvgViewport(out, svgStyle, x0, y0, sw, sh);
 
-  emitSVGContent(out, geos, fill, stroke, 1.0f, trim, x0, y0, sw, sh);
+  emitSVGContent(out, geos, fill, stroke, 1.0f, trim, x0, y0, sw, sh, false);
 
   out.closeTag();  // </svg>
 }
@@ -2128,11 +2132,6 @@ void HTMLWriter::flushPendingSVGDraws(HTMLBuilder& out) {
   std::string svgStyle =
       "position:absolute;left:" + CssFloatToString(x0 + _ctx->savedChildLayerOffsetX) +
       "px;top:" + CssFloatToString(y0 + _ctx->savedChildLayerOffsetY) + "px";
-  if (!_ctx->fadeVars.empty()) {
-    // The draws below share this viewport, so a fading ancestor multiplies in once here instead of
-    // once per draw. An `opacity` attribute cannot hold the calc(), hence the style declaration.
-    svgStyle += PaintOpacityCss(_ctx->fadeVars, 1.0f);
-  }
   OpenSvgViewport(out, svgStyle, x0, y0, sw, sh);
   for (const auto& draw : draws) {
     float dx0 = x0, dy0 = y0, dsw = sw, dsh = sh;
@@ -2140,18 +2139,28 @@ void HTMLWriter::flushPendingSVGDraws(HTMLBuilder& out) {
     // this box has to carry the same stroke padding the single-draw path uses.
     ComputeGeosBoundingBox(draw.geos, StrokeExtentPad(draw.stroke), true, dx0, dy0, dsw, dsh);
     emitSVGContent(out, draw.geos, draw.fill, draw.stroke, draw.alpha, draw.trim, dx0, dy0, dsw,
-                   dsh);
+                   dsh, true);
   }
   out.closeTag();  // </svg>
 }
 
 void HTMLWriter::emitSVGContent(HTMLBuilder& out, const std::vector<GeoInfo>& geos,
                                 const Fill* fill, const Stroke* stroke, float alpha,
-                                const TrimPath* trim, float x0, float y0, float sw, float sh) {
-  bool needOpacityGroup = (alpha < 1.0f);
+                                const TrimPath* trim, float x0, float y0, float sw, float sh,
+                                bool fadePerDraw) {
+  // A draw of a shared viewport fades on its own: `groupOpacity=false` multiplies the alpha into
+  // every paint, so fading the viewport instead would first composite the draws and an overlap
+  // would lose the extra opacity the second one adds.
+  const bool fadeOnDraw = fadePerDraw && !_ctx->fadeVars.empty();
+  const bool needOpacityGroup = fadeOnDraw || (alpha < 1.0f);
   if (needOpacityGroup) {
     out.openTag("g");
-    out.addAttr("opacity", CssFloatToString(alpha));
+    if (fadeOnDraw) {
+      // An `opacity` attribute cannot hold the calc(), hence the style declaration.
+      out.addAttr("style", PaintOpacityDeclaration(_ctx->fadeVars, alpha));
+    } else {
+      out.addAttr("opacity", CssFloatToString(alpha));
+    }
     out.closeTagStart();
   }
   bool needStrokeClip = stroke && stroke->align != StrokeAlign::Center;

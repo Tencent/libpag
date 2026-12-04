@@ -965,40 +965,36 @@ void HTMLWriter::writeClipContent(HTMLBuilder& out, const Layer* layer, const Ma
       }
     } else if (e->nodeType() == NodeType::Rectangle) {
       auto r = static_cast<const Rectangle*>(e);
-      // The animation frames read the animated size / position off this clip box, so they need the
-      // resolved geometry; the static picture keeps the authored attributes it always emitted.
-      auto pos = _ctx->animationsActive ? r->renderPosition() : r->position;
-      auto sz = _ctx->animationsActive ? r->renderSize() : r->size;
+
       out.openTag("rect");
       if (!tr.empty()) {
         out.addAttr("transform", tr);
       }
-      float x = pos.x - sz.width / 2;
-      float y = pos.y - sz.height / 2;
+      float x = r->position.x - r->size.width / 2;
+      float y = r->position.y - r->size.height / 2;
       if (!FloatNearlyZero(x)) {
         out.addAttr("x", CssFloatToString(x));
       }
       if (!FloatNearlyZero(y)) {
         out.addAttr("y", CssFloatToString(y));
       }
-      out.addAttr("width", CssFloatToString(sz.width));
-      out.addAttr("height", CssFloatToString(sz.height));
+      out.addAttr("width", CssFloatToString(r->size.width));
+      out.addAttr("height", CssFloatToString(r->size.height));
       if (r->roundness > 0) {
         out.addAttr("rx", CssFloatToString(r->roundness));
       }
       out.closeTagSelfClosing();
     } else if (e->nodeType() == NodeType::Ellipse) {
       auto el = static_cast<const Ellipse*>(e);
-      auto pos = _ctx->animationsActive ? el->renderPosition() : el->position;
-      auto sz = _ctx->animationsActive ? el->renderSize() : el->size;
+
       out.openTag("ellipse");
       if (!tr.empty()) {
         out.addAttr("transform", tr);
       }
-      out.addAttr("cx", CssFloatToString(pos.x));
-      out.addAttr("cy", CssFloatToString(pos.y));
-      out.addAttr("rx", CssFloatToString(sz.width / 2));
-      out.addAttr("ry", CssFloatToString(sz.height / 2));
+      out.addAttr("cx", CssFloatToString(el->position.x));
+      out.addAttr("cy", CssFloatToString(el->position.y));
+      out.addAttr("rx", CssFloatToString(el->size.width / 2));
+      out.addAttr("ry", CssFloatToString(el->size.height / 2));
       out.closeTagSelfClosing();
     } else if (e->nodeType() == NodeType::Polystar) {
       auto ps = static_cast<const Polystar*>(e);

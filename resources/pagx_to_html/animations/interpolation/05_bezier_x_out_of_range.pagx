@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- Tests: a bezier segment whose control points sit outside [0, 1] on the x axis. CSS rejects such
      a cubic-bezier and drops the whole animation declaration, while the runtime plays it, so the
-     exporter has to sample the segment instead.
+     exporter keeps the two keys and puts the curve into a `linear()` timing function instead.
      Target: Layer  Channel: x  Type: float
      Ref: - -->
 <pagx width="320" height="200">

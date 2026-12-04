@@ -149,6 +149,11 @@ struct PolystarValues {
 PolystarValues PolystarValuesFrom(const Polystar* ps);
 std::string BuildPolystarPath(const Polystar* ps);
 std::string BuildPolystarPath(const Polystar* ps, const PolystarValues& values);
+// `forceCurves` emits cubic segments even at roundness 0. A zero roundness draws straight `L`
+// segments, a different command structure from the curved outline beside it, and CSS only
+// interpolates `d` between paths of the same structure. The collapsed cubic is the same line to the
+// eye, so an animated roundness can then describe its whole bend with the authored keys alone.
+std::string BuildPolystarPath(const Polystar* ps, const PolystarValues& values, bool forceCurves);
 
 void GeoToPathData(const Element* element, NodeType type, PathData& output);
 void GeoToPathData(const Element* element, NodeType type, PathData& output,
@@ -161,6 +166,13 @@ std::string TransformPathDataToSVG(const PathData& pathData, const Matrix& m);
 // which stages have to go into a residual def, and the animation pass decides from the same answer
 // which stages it may rewrite per frame, so the two can never disagree.
 bool IsCssAnimatableFilter(const LayerFilter* filter);
+
+// True when a layer's alpha multiplies into every paint instead of into one group surface: with
+// `groupOpacity=false` two overlapping paints at 0.5 composite to 0.75, not 0.5. A filter makes the
+// runtime composite the layer offscreen first, so its alpha lands on that one surface instead.
+// The static writer decides from it which layer hands its alpha down, and the animation pass from
+// the same answer whether the layer can fade through a variable.
+bool LayerFadesOnPaints(const Layer* layer);
 
 // Returns the transform matrix of the i-th copy produced by a Repeater, using the same formula
 // writeRepeater applies per copy: anchor recenter + scale^prog + rotate*prog + position*prog.
@@ -253,6 +265,8 @@ inline constexpr const char* kFadeVariableName = "--pagx-fade";
 // of them: a single shared name made an inner layer's rule replace the outer layer's value instead
 // of compounding with it (R16).
 std::string PaintOpacityCss(const std::vector<std::string>& fadeVars, float value);
+// The same declaration without the leading separator, for a `style` attribute of its own.
+std::string PaintOpacityDeclaration(const std::vector<std::string>& fadeVars, float value);
 
 class HTMLWriterContext {
  public:
@@ -803,7 +817,7 @@ class HTMLWriter {
   void flushPendingSVGDraws(HTMLBuilder& out);
   void emitSVGContent(HTMLBuilder& out, const std::vector<GeoInfo>& geos, const Fill* fill,
                       const Stroke* stroke, float alpha, const TrimPath* trim, float x0, float y0,
-                      float sw, float sh);
+                      float sw, float sh, bool fadePerDraw);
 
   struct ElementDispatchState {
     std::vector<GeoInfo> geos = {};

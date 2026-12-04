@@ -49,10 +49,14 @@ void HTMLWriter::writeGroup(HTMLBuilder& out, const Group* group, float alpha, b
     style += ";transform:" + MatrixTransformToCSS(gm);
     style += ";transform-origin:0 0";
   }
+  // A layer fading its paints hands the alpha down to them: with `groupOpacity=false` every paint
+  // multiplies it, so an overlap keeps the extra opacity its second paint adds. Any other group -
+  // including a static one inside an animated document - keeps the whole alpha on the container,
+  // which is the only place a static export has ever put it.
+  const bool fadesPaints = !_ctx->fadeVars.empty();
   if (group->alpha < 1.0f) {
-    // A distributing layer hands its alpha to the paints themselves, so the wrapper keeps only the
-    // group's own alpha instead of multiplying it twice.
-    style += ";opacity:" + CssFloatToString(group->alpha);
+    float effectiveAlpha = (distribute && !fadesPaints) ? (group->alpha * alpha) : group->alpha;
+    style += ";opacity:" + CssFloatToString(effectiveAlpha);
   }
   out.openTag("div");
   auto animId = _ctx->claimAnimatedDomId({group});
@@ -73,16 +77,17 @@ void HTMLWriter::writeGroup(HTMLBuilder& out, const Group* group, float alpha, b
                            propagatedPainters->end());
     elements = &paintedElements;
   }
-  // The layer's alpha has to reach the paints inside a retained group: with `groupOpacity=false`
-  // each paint carries that share itself, and every draw keeps its own opacity group, so the draws
-  // may still share one viewport.
-  writeElements(out, *elements, alpha, distribute, false, LayerPlacement::Background, groupPadding);
+  // Inside a fade scope each paint carries the layer's share itself, and every draw keeps its own
+  // opacity group - the fade included - so the draws may still share one viewport.
+  const float childAlpha = fadesPaints ? alpha : 1.0f;
+  writeElements(out, *elements, childAlpha, fadesPaints, false, LayerPlacement::Background,
+                groupPadding);
   // Recurse through nested Group / TextBox containers so a foreground painter inside a child
   // Group still triggers the second pass — the shallow flat-list scan would otherwise leave it
   // suppressed by both passes' filters.
   bool hasForegroundPainter = HasForegroundPainter(*elements);
   if (hasForegroundPainter) {
-    writeElements(out, *elements, alpha, distribute, false, LayerPlacement::Foreground,
+    writeElements(out, *elements, childAlpha, fadesPaints, false, LayerPlacement::Foreground,
                   groupPadding);
   }
   out.closeTag();

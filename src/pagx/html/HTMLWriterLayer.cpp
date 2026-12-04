@@ -470,13 +470,8 @@ void HTMLWriter::writeElements(HTMLBuilder& out, const std::vector<Element*>& el
 
   auto fillWillBePairedWithStroke = ComputeFillStrokePairing(elements, targetPlacement);
 
-  // The runtime applies a modifier wherever it sits in the list, so a TrimPath written after the
-  // painter still trims the shape that painter flushes. Collect a lone one up front; two or more
-  // keep the positional rule, where "which shape owns it" is ambiguous.
-  //
-  // Only the animation export takes this route: the frames build their dashed outline on top of the
-  // trimmed base, while the static picture keeps the positional rule it has always used. Correcting
-  // the static side is a separate change with its own baseline.
+  // An animated TrimPath written after its painter still has to trim the shape that painter
+  // flushes. Static trims keep the existing positional rule, even if another target is animated.
   const TrimPath* leadingTrim = nullptr;
   if (_ctx->animationsActive) {
     int trimCount = 0;
@@ -486,7 +481,7 @@ void HTMLWriter::writeElements(HTMLBuilder& out, const std::vector<Element*>& el
         ++trimCount;
       }
     }
-    if (trimCount != 1) {
+    if (trimCount != 1 || _ctx->animation.elementIds.count(leadingTrim) == 0) {
       leadingTrim = nullptr;
     }
   }
@@ -854,6 +849,11 @@ void HTMLWriter::flattenGroup(HTMLBuilder& out, const Group* group, float alpha,
       if (!pathData.isEmpty()) {
         std::string svgPath =
             gm.isIdentity() ? PathDataToSVGString(pathData) : TransformPathDataToSVG(pathData, gm);
+        if (!gm.isIdentity()) {
+          // The path data carries the flattened Group's matrix, so every route that rebuilds `d`
+          // has to reapply the same transform: the tag has no `transform` of its own left.
+          _ctx->animation.bakedShapeMatrices[ge] = gm;
+        }
         GeoInfo info = {gt, ge, svgPath, groupPadding};
         state.geos.push_back(info);
         groupGeos.push_back(info);
@@ -1052,11 +1052,6 @@ void HTMLWriter::flattenGroup(HTMLBuilder& out, const Group* group, float alpha,
             std::string svgPath = gm.isIdentity() ? PathDataToSVGString(rounded)
                                                   : TransformPathDataToSVG(rounded, gm);
             g.modifiedPathData = svgPath;
-            if (!gm.isIdentity()) {
-              // The path data carries the flattened Group's matrix, so a frame that rebuilds it has
-              // to reapply the same transform: the tag has no `transform` of its own left.
-              _ctx->animation.bakedShapeMatrices[g.element] = gm;
-            }
           }
         }
         // `geos` mirrors groupGeos — keep them in sync so the later paintGeos sees
@@ -1910,15 +1905,26 @@ static ShadowShape FindLayerShadowShape(const Layer* layer) {
   return s;
 }
 
-std::string PaintOpacityCss(const std::vector<std::string>& fadeVars, float value) {
+bool LayerFadesOnPaints(const Layer* layer) {
+  if (layer == nullptr) {
+    return false;
+  }
+  return !layer->groupOpacity && layer->filters.empty();
+}
+
+std::string PaintOpacityDeclaration(const std::vector<std::string>& fadeVars, float value) {
   if (fadeVars.empty()) {
-    return ";opacity:" + CssFloatToString(value);
+    return "opacity:" + CssFloatToString(value);
   }
   std::string product = {};
   for (const auto& name : fadeVars) {
     product += "var(" + name + ", 1) * ";
   }
-  return ";opacity:calc(" + product + CssFloatToString(value) + ")";
+  return "opacity:calc(" + product + CssFloatToString(value) + ")";
+}
+
+std::string PaintOpacityCss(const std::vector<std::string>& fadeVars, float value) {
+  return ";" + PaintOpacityDeclaration(fadeVars, value);
 }
 
 void HTMLWriter::writeLayerContents(HTMLBuilder& out, const Layer* layer, float alpha,
@@ -1930,8 +1936,8 @@ void HTMLWriter::writeLayerContents(HTMLBuilder& out, const Layer* layer, float 
   // would give the whole paint a single opacity, so an overlap would lose the extra opacity its
   // second paint adds. `distribute` already says the children carry the alpha; an animated alpha
   // does the same through the `> *` rule while the authored value is still 1.
-  bool fadesChildren =
-      distribute || (!layer->groupOpacity && _ctx->animation.alphaAnimatedNodes.count(layer) > 0);
+  bool fadesChildren = distribute || (LayerFadesOnPaints(layer) &&
+                                      _ctx->animation.alphaAnimatedNodes.count(layer) > 0);
   // The paints of an alpha-animated distributing layer read that layer's animated variable (pushed
   // by writeLayer, which also covers child layers) and fade on their own instead of through one
   // container opacity.
@@ -2283,8 +2289,7 @@ void HTMLWriter::writeLayer(HTMLBuilder& out, const Layer* layer, float parentAl
       }
     }
   } fadeScope(_ctx);
-  if (!layer->groupOpacity && layer->filters.empty() &&
-      _ctx->animation.alphaAnimatedNodes.count(layer) > 0) {
+  if (LayerFadesOnPaints(layer) && _ctx->animation.alphaAnimatedNodes.count(layer) > 0) {
     auto nameIt = _ctx->fadeVarNames.find(layer);
     if (nameIt == _ctx->fadeVarNames.end()) {
       nameIt = _ctx->fadeVarNames

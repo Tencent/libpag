@@ -19,6 +19,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -99,6 +100,14 @@ class HTMLAnimationSession {
       FauxBoldWidth = 2,
     };
     std::unordered_map<std::string, unsigned> textStrokeWidthVars = {};
+    // Declarations the element needs for a per-channel track model — the `transform` that composes
+    // its registered variables. Applied before `animation:` so the shorthand stays the last word.
+    std::unordered_map<std::string, std::string> baseDecls = {};
+    // Registered custom properties the track keyframes animate: name -> syntax, emitted in order.
+    std::map<std::string, std::string> registeredVars = {};
+    // Initial value per registered property, when the syntax default (0px / 1) is not the authored
+    // one - an offset or a rotation starts at its own value, not at the identity.
+    std::map<std::string, std::string> registeredVarInitials = {};
     // Set once any distributing layer publishes its alpha through the registered `--pagx-fade`
     // property, so the rule is emitted only when something reads it.
     bool fadeVariable = false;
