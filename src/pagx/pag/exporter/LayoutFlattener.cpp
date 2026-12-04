@@ -124,12 +124,8 @@ static void PreserveExplicitSize(LayoutNode* node, bool flexAllocated) {
 // resolved size is always written out, whatever the layout derived it from.
 static void PreserveLayoutSize(Layer* layer) {
   auto bounds = layer->layoutBounds();
-  if (!std::isnan(bounds.width)) {
-    layer->width = bounds.width;
-  }
-  if (!std::isnan(bounds.height)) {
-    layer->height = bounds.height;
-  }
+  layer->width = bounds.width;
+  layer->height = bounds.height;
 }
 
 void FlattenLayer(Layer* layer, FlattenState* state) {
