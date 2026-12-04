@@ -376,6 +376,7 @@ void PAGXDocument::adoptNodes(PAGXDocument& other) {
   renameCollidingIds(&other);
   nodes.reserve(nodes.size() + other.nodes.size());
   for (auto& node : other.nodes) {
+    node->index = static_cast<int>(nodes.size());
     nodeSet.insert(node.get());
     // Adopted content is part of this document after the transfer, so its ids join the id index
     // exactly like import-time registration: findNode(), data-bind "@id" targets, and deferred
@@ -383,6 +384,7 @@ void PAGXDocument::adoptNodes(PAGXDocument& other) {
     // so the check below is a defensive guard that never overwrites an existing HOST mapping.
     if (!node->id.empty() && nodeMap.find(node->id) != nodeMap.end()) {
       errors.push_back("Duplicate node id '" + node->id + "'.");
+      diagnostics.push_back({-1, "Duplicate node id '" + node->id + "'."});
     } else {
       registerNode(node.get(), node->id);
     }
@@ -446,6 +448,7 @@ void PAGXDocument::registerNode(Node* node, const std::string& id) {
   auto it = nodeMap.find(id);
   if (it != nodeMap.end()) {
     errors.push_back("Duplicate node id '" + id + "'.");
+    diagnostics.push_back({-1, "Duplicate node id '" + id + "'."});
   }
   node->id = id;
   nodeMap[id] = node;
@@ -477,6 +480,9 @@ void PAGXDocument::removeNodes(const std::unordered_set<Node*>& toRemove) {
     }
   }
   nodes.resize(writeIdx);
+  for (size_t i = 0; i < nodes.size(); i++) {
+    nodes[i]->index = static_cast<int>(i);
+  }
   if (removed) {
     ++nodeRegistryVersion;
   }
@@ -737,6 +743,7 @@ bool PAGXDocument::loadFileData(const std::string& filePath, std::shared_ptr<Dat
   }
   if (DocumentHasConflictingImportSources(this)) {
     errors.push_back("Layer cannot declare both 'composition' and 'import' sources.");
+    diagnostics.push_back({-1, "Layer cannot declare both 'composition' and 'import' sources."});
     return false;
   }
   std::unordered_set<const PAGXDocument*> sourceVisited = {};
@@ -968,6 +975,17 @@ std::vector<const Layer*> findLayerForContentNode(
 }
 
 }  // namespace
+
+std::vector<Layer*> PAGXDocument::findLayersForContentNode(const Node* node) {
+  if (node == nullptr) {
+    return {};
+  }
+  std::vector<Layer*> result = {};
+  for (const auto* owner : findLayerForContentNode(nodes, node)) {
+    result.push_back(const_cast<Layer*>(owner));
+  }
+  return result;
+}
 
 void PAGXDocument::notifyChange(const std::vector<Node*>& dirtyNodes, bool layoutChanged) {
   if (dirtyNodes.empty()) {
@@ -1309,6 +1327,27 @@ const std::vector<const Layer*>& PAGXDocument::findLayersByImageFilePath(
 void detail::DocumentAccess::RegisterNode(PAGXDocument& document, Node* node,
                                           const std::string& id) {
   document.registerNode(node, id);
+}
+
+std::vector<NodeSourceEntry> PAGXDocument::getNodeSourceMap() const {
+  std::vector<NodeSourceEntry> result = {};
+  result.reserve(nodes.size());
+  for (size_t i = 0; i < nodes.size(); i++) {
+    const auto& node = nodes[i];
+    if (isMountedComposition(node.get())) {
+      continue;
+    }
+    NodeSourceEntry entry = {};
+    // Derive the index from the authoritative node position: skipping mounted wrappers means the
+    // result's own offset is not the node index.
+    entry.index = static_cast<int>(i);
+    entry.startLine = node->sourceLine;
+    entry.endLine = node->endLine;
+    entry.nodeType = node->nodeType();
+    entry.channels = ListChannels(node->nodeType());
+    result.push_back(std::move(entry));
+  }
+  return result;
 }
 
 }  // namespace pagx
