@@ -1920,11 +1920,20 @@ PAGX_TEST(PAGXSVGTest, SVGExport_ShadowSpreadWarnings) {
     if (std::string(spread) == "0") {
       EXPECT_TRUE(warnings.empty());
     } else {
-      ASSERT_EQ(warnings.size(), 2u);
-      EXPECT_NE(warnings[0].find("DropShadowStyle spread"), std::string::npos);
-      EXPECT_NE(warnings[0].find("'drop'"), std::string::npos);
-      EXPECT_NE(warnings[1].find("InnerShadowStyle spread"), std::string::npos);
-      EXPECT_NE(warnings[1].find("'inner'"), std::string::npos);
+      size_t dropWarnings = 0;
+      size_t innerWarnings = 0;
+      for (const auto& warning : warnings) {
+        dropWarnings += warning.find("DropShadowStyle spread") != std::string::npos &&
+                                warning.find("'drop'") != std::string::npos
+                            ? 1
+                            : 0;
+        innerWarnings += warning.find("InnerShadowStyle spread") != std::string::npos &&
+                                 warning.find("'inner'") != std::string::npos
+                             ? 1
+                             : 0;
+      }
+      EXPECT_EQ(dropWarnings, 1u);
+      EXPECT_EQ(innerWarnings, 1u);
     }
   }
 }

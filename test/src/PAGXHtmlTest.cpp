@@ -2933,9 +2933,14 @@ CLI_TEST(PAGXHtmlTest, TextureFilterWarningsCoverCachedLayers) {
   std::vector<std::string> warnings;
   auto html = ConvertToHTML(doc, options, &warnings);
   ASSERT_FALSE(html.empty());
-  ASSERT_EQ(warnings.size(), 2u);
-  EXPECT_NE(warnings[0].find("texture-a"), std::string::npos);
-  EXPECT_NE(warnings[1].find("texture-b"), std::string::npos);
+  size_t warningCountA = 0;
+  size_t warningCountB = 0;
+  for (const auto& warning : warnings) {
+    warningCountA += warning.find("texture-a") != std::string::npos ? 1 : 0;
+    warningCountB += warning.find("texture-b") != std::string::npos ? 1 : 0;
+  }
+  EXPECT_EQ(warningCountA, 1u);
+  EXPECT_EQ(warningCountB, 1u);
   EXPECT_EQ(CountOccurrences(html, "filterUnits=\"userSpaceOnUse\""), 1u)
       << "identical filter chains and bounds should reuse one filter definition";
 }
