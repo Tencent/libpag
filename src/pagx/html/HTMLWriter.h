@@ -475,6 +475,13 @@ class HTMLWriterContext {
       // any stage that can. The frame needs that order: the residual stage has to be applied first,
       // which only an inner wrapper can express.
       bool residualPrecedesAnimated = false;
+      // True when the residual stages are split by an animatable one (residual before *and* after).
+      // One inner or outer box can only put the whole group on one side, so such a chain is not
+      // expressible; it stays on the outer route and is reported rather than silently reordered.
+      bool residualChainSplit = false;
+      // The tag's own style carries padding, so an `inset:0` child box would sit inside it and move
+      // the content by the padding amount. Those hosts keep the outer route.
+      bool hasPadding = false;
     };
     std::unordered_map<std::string, TagInfo> tagFacts = {};
 

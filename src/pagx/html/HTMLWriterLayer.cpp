@@ -2975,6 +2975,7 @@ void HTMLWriter::writeLayer(HTMLBuilder& out, const Layer* layer, float parentAl
     facts.inlineAbsolute = style.find("position:absolute") != std::string::npos;
     // Where the residual group sits in the authored chain, so the frame can keep that order.
     bool sawAnimated = false;
+    bool residualBeforeAnimated = false;
     for (auto* filter : layer->filters) {
       if (filter == nullptr) {
         continue;
@@ -2982,10 +2983,14 @@ void HTMLWriter::writeLayer(HTMLBuilder& out, const Layer* layer, float parentAl
       if (IsCssAnimatableFilter(filter)) {
         sawAnimated = true;
       } else if (!sawAnimated) {
-        facts.residualPrecedesAnimated = true;
-        break;
+        residualBeforeAnimated = true;
+      } else {
+        // A residual stage after an animatable one: if another one came before, the group is split.
+        facts.residualChainSplit = residualBeforeAnimated;
       }
     }
+    facts.residualPrecedesAnimated = residualBeforeAnimated;
+    facts.hasPadding = style.find("padding") != std::string::npos;
   } else {
     // A plain document layer keeps its authored id: it is still a host the residual wrapper may need,
     // so it gets the same record. Registration must not depend on the id having been claimed.
@@ -2999,6 +3004,7 @@ void HTMLWriter::writeLayer(HTMLBuilder& out, const Layer* layer, float parentAl
       facts.tagName = "div";
       facts.inlineAbsolute = style.find("position:absolute") != std::string::npos;
       bool sawAnimated = false;
+      bool residualBeforeAnimated = false;
       for (auto* filter : layer->filters) {
         if (filter == nullptr) {
           continue;
@@ -3006,10 +3012,13 @@ void HTMLWriter::writeLayer(HTMLBuilder& out, const Layer* layer, float parentAl
         if (IsCssAnimatableFilter(filter)) {
           sawAnimated = true;
         } else if (!sawAnimated) {
-          facts.residualPrecedesAnimated = true;
-          break;
+          residualBeforeAnimated = true;
+        } else {
+          facts.residualChainSplit = residualBeforeAnimated;
         }
       }
+      facts.residualPrecedesAnimated = residualBeforeAnimated;
+      facts.hasPadding = style.find("padding") != std::string::npos;
     }
   }
   if (!layer->name.empty()) {

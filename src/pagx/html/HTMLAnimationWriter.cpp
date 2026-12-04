@@ -6164,8 +6164,13 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
             // stage in the element's own filter list, and re-testing that decision here is how the
             // two sides drifted apart.
             const auto factIt2 = _ctx.animation.tagFacts.find(element.id);
+            // An inner box can only move the whole residual group to the front, and only when it sits
+            // exactly on the host's box. A split chain, or a host whose own padding would offset the
+            // box, keeps the outer route instead of silently reordering the authored chain.
             const bool residualFirst = factIt2 != _ctx.animation.tagFacts.end() &&
-                                       factIt2->second.residualPrecedesAnimated;
+                                       factIt2->second.residualPrecedesAnimated &&
+                                       !factIt2->second.residualChainSplit &&
+                                       !factIt2->second.hasPadding;
             if (residualFirst) {
               edits.residualInnerWrappers[element.id] = bundle.residualFilterId;
             } else {
