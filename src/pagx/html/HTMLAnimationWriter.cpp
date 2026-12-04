@@ -5949,12 +5949,12 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
         stopTimes.insert(windowEnd);
         std::string stops = {};
         for (Frame t : stopTimes) {
-          // A coverage mask path lives inside an inline <mask>, and anything between the mask layer
-          // and the path (a Group, or the layer chain itself) contributes a matrix the authored
-          // coordinates do not carry.
-          std::string d =
-              RebuildAnimatedPathSVGString(bundle.maskPath, chSet.maskPtX, chSet.maskPtY,
-                                           EvalFrameFor(chSet, t), chSet.maskMatrix);
+          // The coverage mask path keeps its authored frame: its own tag carries the accumulated
+          // Group/layer matrix in a `transform`, and the animation only replaces `d`. Baking that
+          // matrix in as well drew the mask twice as far. The contour route needs the matrix, because
+          // there the reference is a clip-path on the host and the path's own tag has no transform.
+          std::string d = RebuildAnimatedPathSVGString(bundle.maskPath, chSet.maskPtX,
+                                                       chSet.maskPtY, EvalFrameFor(chSet, t));
           Frame relTime = (t >= windowStart) ? (t - windowStart) : 0;
           // The mask writes `d` directly instead of going through the CSS emitters, so it has to
           // carry its own timing: a hold key on a mask point used to be sampled like any other and

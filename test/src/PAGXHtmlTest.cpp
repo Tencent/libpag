@@ -5527,10 +5527,13 @@ CLI_TEST(PAGXHtmlTest, AnimationMaskPathInsideGroupKeepsTheGroupMatrix) {
   auto shifted = exportWithGroupOffset(40);
   ASSERT_FALSE(atOrigin.empty());
   ASSERT_FALSE(shifted.empty());
-  // The stop carries the authored corner (40, 20) when the Group sits at the origin.
+  // The animated `d` stays in the path's own frame in both cases. The Group's offset is on the tag's
+  // `transform`, so a `d` that carried it too would draw the mask twice as far: 40 (d) + 40
+  // (transform) = 120 instead of the intended 80.
   EXPECT_NE(atOrigin.find("d: path(\"M40 20"), std::string::npos) << atOrigin;
-  // With the Group at x=40 the same corner lands at 80: the Group matrix has to reach the frame.
-  EXPECT_NE(shifted.find("d: path(\"M80 20"), std::string::npos) << shifted;
+  EXPECT_NE(shifted.find("d: path(\"M40 20"), std::string::npos) << shifted;
+  // ... and the Group still takes effect, which is what the tag's own transform carries.
+  EXPECT_NE(shifted.find("transform=\"matrix(1,0,0,1,40,0)\""), std::string::npos) << shifted;
 }
 
 // A painted Path's point channels move the shape itself, so the frame rewrites `d`. Clipping the
