@@ -8085,6 +8085,30 @@ CLI_TEST(PAGXHtmlTest, InnerResidualWrapperAvoidsAFlexContainerHost) {
   EXPECT_EQ(CountOccurrences(html, "inset:0;filter:url(#"), static_cast<size_t>(1)) << html;
 }
 
+// The resource directory outlives one export: files the caller keeps beside the assets are not this
+// export's to delete, so only the entries it regenerates are replaced.
+CLI_TEST(PAGXHtmlTest, ExportToFileKeepsForeignFilesInTheResourceDirectory) {
+  auto doc = pagx::PAGXImporter::FromFile(
+      ProjectPath::Absolute("resources/pagx_to_html/unit/embedded_font_with_animation.pagx"));
+  ASSERT_TRUE(doc != nullptr);
+  auto base = TempDir() + "/ResourceMerge";
+  std::filesystem::remove_all(base);
+  std::filesystem::create_directories(base);
+  auto htmlPath = base + "/card.html";
+  pagx::HTMLExportOptions options;
+  std::string error;
+  ASSERT_TRUE(pagx::HTMLExporter::ToFile(*doc, htmlPath, options, &error)) << error;
+  ASSERT_TRUE(std::filesystem::exists(base + "/card"));
+
+  {
+    std::ofstream keep(base + "/card/keep.txt", std::ios::binary);
+    keep << "keep";
+  }
+  ASSERT_TRUE(pagx::HTMLExporter::ToFile(*doc, htmlPath, options, &error)) << error;
+  EXPECT_TRUE(std::filesystem::exists(base + "/card/keep.txt"));
+  EXPECT_EQ(ReadTextFile(base + "/card/keep.txt"), std::string("keep"));
+}
+
 // The staging names belong to the export only while it runs. A file that happens to sit there was not
 // produced by it, so the export refuses instead of deleting it - and leaves the previous html alone.
 CLI_TEST(PAGXHtmlTest, ExportToFileNeverDeletesAForeignStagingPath) {

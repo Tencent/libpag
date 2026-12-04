@@ -525,6 +525,25 @@ bool HTMLExporter::ToFile(PAGXDocument& document, const std::string& filePath,
   // Move the staged assets into place, keeping the previous folder until the new one is there.
   const bool hadResources = std::filesystem::exists(resourceDir);
   if (hadResources) {
+    // The directory is shared with whatever else the caller keeps there: this export only owns the
+    // files it just staged. Carrying the rest over keeps a `keep.txt` the user put beside the assets
+    // from disappearing because a new export happened.
+    std::error_code mergeEc = {};
+    for (const auto& entry : std::filesystem::directory_iterator(resourceDir, mergeEc)) {
+      const auto name = entry.path().filename();
+      const auto staged = stagingDir / name;
+      if (std::filesystem::exists(staged)) {
+        continue;
+      }
+      std::error_code moveEc = {};
+      std::filesystem::rename(entry.path(), staged, moveEc);
+      if (moveEc) {
+        std::filesystem::copy(entry.path(), staged,
+                              std::filesystem::copy_options::recursive |
+                                  std::filesystem::copy_options::overwrite_existing,
+                              moveEc);
+      }
+    }
     std::filesystem::rename(resourceDir, backupDir, ec);
     if (ec) {
       std::error_code cleanupEc = {};
