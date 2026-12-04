@@ -5602,19 +5602,23 @@ void HTMLAnimationSession::ResolveAnimationTargets(
         }
       } else if (nType == NodeType::TrimPath) {
         auto* trim = static_cast<const TrimPath*>(targetNode);
-        // A CSS dash animation models a separate trim on a single path; `start` and `end` keep the
-        // authored constraints, while an animated `offset` is exactly what makes the shift move, so
-        // it may be non-zero here.
-        if (trim->type == TrimType::Separate && (trim->offset == 0.0f || trim->start == 0.0f)) {
+        // The host is claimed for exactly the channels the binder accepts, so a trim that binds can
+        // never end up without a DOM target. An animated `offset` only needs a separate trim: the
+        // authored start/end become the dash window it shifts.
+        if (trim->type == TrimType::Separate) {
           for (auto* channel : obj->channels) {
             auto role = channel != nullptr ? LookupChannelRole(nType, channel->name)
                                            : TargetChannelRole::Unknown;
-            if (role == TargetChannelRole::TrimEnd || role == TargetChannelRole::TrimStart ||
-                role == TargetChannelRole::TrimOffset) {
-              _ctx.animation.elementIds[trim] =
-                  TargetDomId(trim, obj->target, _doc, _ctx, "animTrim");
-              break;
+            const bool binds =
+                role == TargetChannelRole::TrimOffset ||
+                (role == TargetChannelRole::TrimStart && trim->offset == 0.0f) ||
+                (role == TargetChannelRole::TrimEnd && trim->start == 0.0f && trim->offset == 0.0f);
+            if (!binds) {
+              continue;
             }
+            _ctx.animation.elementIds[trim] =
+                TargetDomId(trim, obj->target, _doc, _ctx, "animTrim");
+            break;
           }
         }
       } else if (nType == NodeType::RoundCorner) {
