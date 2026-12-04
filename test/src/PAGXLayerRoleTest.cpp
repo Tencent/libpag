@@ -16,19 +16,27 @@
 //
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
+#include <algorithm>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include "base/PAGTest.h"
 #include "pagx/PAGAnimation.h"
 #include "pagx/PAGDisplayOptions.h"
+#include "pagx/PAGExporter.h"
+#include "pagx/PAGImporter.h"
 #include "pagx/PAGLayer.h"
 #include "pagx/PAGScene.h"
 #include "pagx/PAGXDocument.h"
+#include "pagx/PAGXExporter.h"
 #include "pagx/PAGXImporter.h"
 #include "pagx/nodes/Layer.h"
 #include "pagx/types/Data.h"
 #include "pagx/types/LayerRole.h"
 #include "tgfx/core/Data.h"
 #include "utils/ProjectPath.h"
+#include "utils/TestDir.h"
 
 namespace pag {
 
@@ -36,6 +44,21 @@ static constexpr float RECT_TOLERANCE = 0.001f;
 
 static std::shared_ptr<pagx::PAGXDocument> LoadLayerRoleSample(const std::string& name) {
   return pagx::PAGXImporter::FromFile(ProjectPath::Absolute("resources/pagx/layer_role/" + name));
+}
+
+static std::string OutputPath(const std::string& name) {
+  auto dir = TestDir::GetRoot() + "/out/PAGXLayerRoleTest";
+  std::filesystem::create_directories(dir);
+  return dir + "/" + name;
+}
+
+static std::vector<uint8_t> ReadFileBytes(const std::string& path) {
+  std::ifstream stream(path, std::ios::binary);
+  return {std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
+}
+
+static bool ContainsBytes(const std::vector<uint8_t>& bytes, const std::vector<uint8_t>& pattern) {
+  return std::search(bytes.begin(), bytes.end(), pattern.begin(), pattern.end()) != bytes.end();
 }
 
 static std::shared_ptr<pagx::PAGLayer> FindPAGLayer(const std::shared_ptr<pagx::PAGLayer>& parent,
@@ -85,6 +108,53 @@ static const pagx::Layer* FindLayer(const pagx::PAGXDocument* document, const st
     }
   }
   return nullptr;
+}
+
+static testing::AssertionResult SameRoleLayers(const std::shared_ptr<pagx::PAGScene>& expected,
+                                               const std::shared_ptr<pagx::PAGScene>& actual,
+                                               pagx::LayerRole role) {
+  auto expectedLayers = expected->getLayersByRole(role);
+  auto actualLayers = actual->getLayersByRole(role);
+  if (actualLayers.size() != expectedLayers.size()) {
+    return testing::AssertionFailure()
+           << actualLayers.size() << " role layers instead of " << expectedLayers.size();
+  }
+  for (size_t i = 0; i < expectedLayers.size(); i++) {
+    auto id = expectedLayers[i]->id();
+    if (actualLayers[i]->id() != id) {
+      return testing::AssertionFailure()
+             << "role layer " << i << " is " << actualLayers[i]->id() << " instead of " << id;
+    }
+    auto bounds = expected->getGlobalLayoutBounds(expectedLayers[i]);
+    auto result = RectNear(actual->getGlobalLayoutBounds(actualLayers[i]), bounds.x, bounds.y,
+                           bounds.width, bounds.height);
+    if (!result) {
+      return result << " for " << id;
+    }
+  }
+  return testing::AssertionSuccess();
+}
+
+static testing::AssertionResult HasRoleLayer(const pagx::PAGXDocument* document,
+                                             const std::string& id, pagx::LayerRole role, float x,
+                                             float y, float width, float height) {
+  auto* layer = document->findNode<pagx::Layer>(id);
+  if (layer == nullptr) {
+    return testing::AssertionFailure() << id << " is missing";
+  }
+  if (layer->role != role) {
+    return testing::AssertionFailure() << id << " has role " << static_cast<int>(layer->role);
+  }
+  // The size must be explicit because a role layer has no content to measure it from.
+  if (layer->width != width || layer->height != height) {
+    return testing::AssertionFailure()
+           << id << " is authored as " << layer->width << "x" << layer->height;
+  }
+  auto result = RectNear(layer->layoutBounds(), x, y, width, height);
+  if (!result) {
+    return result << " for " << id;
+  }
+  return testing::AssertionSuccess();
 }
 
 /**
@@ -460,6 +530,189 @@ PAGX_TEST(PAGXLayerRoleTest, nested_composition) {
   EXPECT_EQ(HitHotspotId(scene, 200, 135), "hs_child");
   // Inside the composition instance but outside its hotspot.
   EXPECT_EQ(HitHotspotId(scene, 55, 25), "");
+}
+
+/**
+ * Test case: exporting to .pag keeps a hidden slot and a slot under a hidden ancestor, each with
+ * its layout size written out, while hidden layers without any role below them are still
+ * stripped.
+ */
+PAGX_TEST(PAGXLayerRoleTest, slot_hidden_export) {
+  auto document = LoadLayerRoleSample("slot_hidden_export.pagx");
+  ASSERT_TRUE(document != nullptr);
+  ASSERT_TRUE(document->errors.empty()) << document->errors.front();
+  auto path = OutputPath("slot_hidden_export.pag");
+  ASSERT_TRUE(pagx::PAGExporter::ExportToPAG(document, path).success);
+  pagx::PAGImportResult importResult = {};
+  auto decoded = pagx::PAGImporter::LoadFromPAG(path, &importResult);
+  ASSERT_TRUE(decoded != nullptr) << importResult.error;
+
+  // The width comes from the stretch of the vertical layout, the height is authored.
+  auto* slotHidden = decoded->findNode<pagx::Layer>("slot_hidden");
+  ASSERT_TRUE(slotHidden != nullptr);
+  EXPECT_TRUE(slotHidden->role == pagx::LayerRole::Slot);
+  EXPECT_FALSE(slotHidden->visible);
+  EXPECT_FLOAT_EQ(slotHidden->x, 10);
+  EXPECT_FLOAT_EQ(slotHidden->y, 46);
+  EXPECT_FLOAT_EQ(slotHidden->width, 280);
+  EXPECT_FLOAT_EQ(slotHidden->height, 40);
+
+  // A visible slot under a hidden ordinary layer keeps that ancestor alive too.
+  auto* group = decoded->findNode<pagx::Layer>("hiddenGroup");
+  ASSERT_TRUE(group != nullptr);
+  EXPECT_FALSE(group->visible);
+  auto* slotInHidden = decoded->findNode<pagx::Layer>("slot_inHidden");
+  ASSERT_TRUE(slotInHidden != nullptr);
+  EXPECT_TRUE(slotInHidden->role == pagx::LayerRole::Slot);
+  EXPECT_TRUE(slotInHidden->visible);
+  EXPECT_FLOAT_EQ(slotInHidden->width, 100);
+  EXPECT_FLOAT_EQ(slotInHidden->height, 60);
+
+  EXPECT_TRUE(decoded->findNode("hiddenPlain") == nullptr);
+  EXPECT_EQ(decoded->layers.size(), 2u);
+
+  auto scene = pagx::PAGScene::Make(decoded);
+  ASSERT_TRUE(scene != nullptr);
+  auto slots = scene->getLayersByRole(pagx::LayerRole::Slot);
+  ASSERT_EQ(slots.size(), 2u);
+  EXPECT_EQ(slots[0]->id(), "slot_hidden");
+  EXPECT_EQ(slots[1]->id(), "slot_inHidden");
+  EXPECT_FALSE(slots[0]->visible());
+  EXPECT_TRUE(RectNear(scene->getGlobalLayoutBounds(slots[0]), 20, 56, 280, 40));
+  EXPECT_TRUE(RectNear(scene->getGlobalLayoutBounds(slots[1]), 10, 150, 100, 60));
+}
+
+/**
+ * Test case: role layers survive XML -> .pag -> decode -> XML with the same id, role, size and
+ * position, whether they are positioned by constraints, sized by a flex layout or by opposite edges
+ * that override an authored width, rotated, or placed inside a composition. The role is stored in
+ * its own LayerRole tag that only role layers write.
+ */
+PAGX_TEST(PAGXLayerRoleTest, binary_roundtrip) {
+  auto document = LoadLayerRoleSample("binary_roundtrip.pagx");
+  ASSERT_TRUE(document != nullptr);
+  ASSERT_TRUE(document->errors.empty()) << document->errors.front();
+  auto path = OutputPath("binary_roundtrip.pag");
+  ASSERT_TRUE(pagx::PAGExporter::ExportToPAG(document, path).success);
+  pagx::PAGImportResult importResult = {};
+  auto decoded = pagx::PAGImporter::LoadFromPAG(path, &importResult);
+  ASSERT_TRUE(decoded != nullptr) << importResult.error;
+
+  auto originalScene = pagx::PAGScene::Make(document);
+  auto decodedScene = pagx::PAGScene::Make(decoded);
+  ASSERT_TRUE(originalScene != nullptr);
+  ASSERT_TRUE(decodedScene != nullptr);
+  EXPECT_TRUE(SameRoleLayers(originalScene, decodedScene, pagx::LayerRole::Slot));
+  EXPECT_TRUE(SameRoleLayers(originalScene, decodedScene, pagx::LayerRole::Hotspot));
+  auto slots = decodedScene->getLayersByRole(pagx::LayerRole::Slot);
+  ASSERT_EQ(slots.size(), 3u);
+  EXPECT_EQ(slots[0]->id(), "slot_search");
+  EXPECT_EQ(slots[1]->id(), "slot_footer");
+  EXPECT_EQ(slots[2]->id(), "slot_badge");
+  // The toolbar content width 344 minus two 32-wide items and two gaps of 8 leaves 264.
+  EXPECT_TRUE(RectNear(decodedScene->getGlobalLayoutBounds(slots[0]), 48, 68, 264, 32));
+  // Opposite edges override the authored width of 100, so the slot spans 360 - 2 * 16.
+  EXPECT_TRUE(RectNear(decodedScene->getGlobalLayoutBounds(slots[1]), 16, 192, 328, 40));
+  EXPECT_TRUE(RectNear(decodedScene->getGlobalLayoutBounds(slots[2]), 108, 138, 24, 24));
+  auto hotspots = decodedScene->getLayersByRole(pagx::LayerRole::Hotspot);
+  ASSERT_EQ(hotspots.size(), 3u);
+  EXPECT_EQ(hotspots[0]->id(), "hs_close");
+  EXPECT_EQ(hotspots[1]->id(), "hs_more");
+  EXPECT_EQ(hotspots[2]->id(), "hs_rotated");
+
+  // The hotspot's LayerBlock: LayerAttributes with x = 16, y = 8, width = 44 and height = 44, then
+  // the LayerRole tag (code 368, one byte, Hotspot = 2) and End.
+  auto bytes = ReadFileBytes(path);
+  const std::vector<uint8_t> hotspotBlock = {
+      0x1A, 0x58, 0x53, 0x58, 0x06, 0x30, 0x00, 0x00, 0x00, 0x80, 0x41, 0x00, 0x00, 0x00,
+      0x41, 0x00, 0x00, 0x30, 0x42, 0x00, 0x00, 0x30, 0x42, 0x01, 0x5C, 0x02, 0x00, 0x00};
+  EXPECT_TRUE(ContainsBytes(bytes, hotspotBlock));
+  // The ordinary layer with the same box has no LayerRole tag.
+  const std::vector<uint8_t> plainBlock = {0x17, 0x58, 0x53, 0x58, 0x06, 0x30, 0x00, 0x00, 0x00,
+                                           0x80, 0x41, 0x00, 0x00, 0x00, 0x41, 0x00, 0x00, 0x30,
+                                           0x42, 0x00, 0x00, 0x30, 0x42, 0x00, 0x00};
+  EXPECT_TRUE(ContainsBytes(bytes, plainBlock));
+
+  // Encoding the decoded document again reproduces the file byte for byte.
+  auto reexportPath = OutputPath("binary_roundtrip_reexport.pag");
+  ASSERT_TRUE(pagx::PAGExporter::ExportToPAG(decoded, reexportPath).success);
+  EXPECT_TRUE(ReadFileBytes(reexportPath) == bytes);
+
+  // The binary links a composition by reference and keeps no id for it, so name it the way the
+  // exporter names id-less compositions before its own XML hop, letting the XML reference it.
+  auto* cardInstance = decoded->findNode<pagx::Layer>("cardInstance");
+  ASSERT_TRUE(cardInstance != nullptr && cardInstance->composition != nullptr);
+  EXPECT_TRUE(cardInstance->composition->id.empty());
+  cardInstance->composition->id = "card";
+  auto reloaded = pagx::PAGXImporter::FromXML(pagx::PAGXExporter::ToXML(*decoded));
+  ASSERT_TRUE(reloaded != nullptr);
+  ASSERT_TRUE(reloaded->errors.empty()) << reloaded->errors.front();
+  reloaded->applyLayout();
+  auto* reloadedDocument = reloaded.get();
+  EXPECT_TRUE(HasRoleLayer(reloadedDocument, "hs_close", pagx::LayerRole::Hotspot, 16, 8, 44, 44));
+  EXPECT_TRUE(HasRoleLayer(reloadedDocument, "slot_search", pagx::LayerRole::Slot, 48, 8, 264, 32));
+  EXPECT_TRUE(HasRoleLayer(reloadedDocument, "hs_more", pagx::LayerRole::Hotspot, 320, 8, 32, 32));
+  EXPECT_TRUE(
+      HasRoleLayer(reloadedDocument, "hs_rotated", pagx::LayerRole::Hotspot, 200, 130, 80, 30));
+  EXPECT_TRUE(
+      HasRoleLayer(reloadedDocument, "slot_footer", pagx::LayerRole::Slot, 16, 192, 328, 40));
+  EXPECT_TRUE(HasRoleLayer(reloadedDocument, "slot_badge", pagx::LayerRole::Slot, 88, 8, 24, 24));
+  auto* closeFrame = reloaded->findNode<pagx::Layer>("closeFrame");
+  ASSERT_TRUE(closeFrame != nullptr);
+  EXPECT_TRUE(closeFrame->role == pagx::LayerRole::None);
+  auto reloadedScene = pagx::PAGScene::Make(reloaded);
+  ASSERT_TRUE(reloadedScene != nullptr);
+  EXPECT_TRUE(SameRoleLayers(originalScene, reloadedScene, pagx::LayerRole::Slot));
+  EXPECT_TRUE(SameRoleLayers(originalScene, reloadedScene, pagx::LayerRole::Hotspot));
+}
+
+/**
+ * Test case: a decoder that does not know the LayerRole tag skips it by its length like any
+ * unknown tag. The file loads without errors, and every role layer comes back as an ordinary empty
+ * layer with its id, size and transform; only the role is lost.
+ */
+PAGX_TEST(PAGXLayerRoleTest, old_decoder_skip) {
+  auto document = LoadLayerRoleSample("binary_roundtrip.pagx");
+  ASSERT_TRUE(document != nullptr);
+  auto path = OutputPath("old_decoder_skip.pag");
+  ASSERT_TRUE(pagx::PAGExporter::ExportToPAG(document, path).success);
+
+  pagx::PAGImporter::SkipLayerRoleTag = true;
+  pagx::PAGImportResult oldResult = {};
+  auto oldDecoded = pagx::PAGImporter::LoadFromPAG(path, &oldResult);
+  pagx::PAGImporter::SkipLayerRoleTag = false;
+  ASSERT_TRUE(oldDecoded != nullptr) << oldResult.error;
+  EXPECT_TRUE(oldResult.success);
+  EXPECT_TRUE(oldResult.error.empty());
+
+  auto decoded = pagx::PAGImporter::LoadFromPAG(path);
+  ASSERT_TRUE(decoded != nullptr);
+  ASSERT_EQ(oldDecoded->layers.size(), decoded->layers.size());
+  for (size_t i = 0; i < decoded->layers.size(); i++) {
+    EXPECT_EQ(oldDecoded->layers[i]->id, decoded->layers[i]->id);
+  }
+
+  std::vector<std::string> roleIds = {"hs_close",   "slot_search", "hs_more",
+                                      "hs_rotated", "slot_footer", "slot_badge"};
+  for (const auto& id : roleIds) {
+    auto* layer = decoded->findNode<pagx::Layer>(id);
+    auto* oldLayer = oldDecoded->findNode<pagx::Layer>(id);
+    ASSERT_TRUE(layer != nullptr && oldLayer != nullptr) << id;
+    EXPECT_TRUE(layer->role != pagx::LayerRole::None) << id;
+    EXPECT_TRUE(oldLayer->role == pagx::LayerRole::None) << id;
+    EXPECT_EQ(oldLayer->x, layer->x) << id;
+    EXPECT_EQ(oldLayer->y, layer->y) << id;
+    EXPECT_EQ(oldLayer->width, layer->width) << id;
+    EXPECT_EQ(oldLayer->height, layer->height) << id;
+  }
+  // LayerTransform precedes the skipped tag, and the inline composition follows its layer.
+  EXPECT_FLOAT_EQ(oldDecoded->findNode<pagx::Layer>("hs_rotated")->rotation, 30);
+  EXPECT_TRUE(oldDecoded->findNode("cardBackground") != nullptr);
+
+  auto scene = pagx::PAGScene::Make(oldDecoded);
+  ASSERT_TRUE(scene != nullptr);
+  EXPECT_TRUE(scene->getLayersByRole(pagx::LayerRole::Slot).empty());
+  EXPECT_TRUE(scene->getLayersByRole(pagx::LayerRole::Hotspot).empty());
 }
 
 }  // namespace pag

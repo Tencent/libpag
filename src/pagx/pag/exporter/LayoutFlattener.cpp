@@ -120,6 +120,18 @@ static void PreserveExplicitSize(LayoutNode* node, bool flexAllocated) {
   }
 }
 
+// A role layer has no content to re-measure, so its layout box is the only geometry it keeps: the
+// resolved size is always written out, whatever the layout derived it from.
+static void PreserveLayoutSize(Layer* layer) {
+  auto bounds = layer->layoutBounds();
+  if (!std::isnan(bounds.width)) {
+    layer->width = bounds.width;
+  }
+  if (!std::isnan(bounds.height)) {
+    layer->height = bounds.height;
+  }
+}
+
 void FlattenLayer(Layer* layer, FlattenState* state) {
   // Flex containers allocate both axes of included children; capture the mode before it
   // is cleared so the children can pin their resolved sizes.
@@ -131,7 +143,11 @@ void FlattenLayer(Layer* layer, FlattenState* state) {
   auto position = layer->renderPosition();
   layer->x = position.x;
   layer->y = position.y;
-  PreserveExplicitSize(layer, parentIsFlex && layer->includeInLayout);
+  if (layer->role != LayerRole::None) {
+    PreserveLayoutSize(layer);
+  } else {
+    PreserveExplicitSize(layer, parentIsFlex && layer->includeInLayout);
+  }
   ClearConstraints(layer);
   layer->layout = LayoutMode::None;
   layer->gap = 0;

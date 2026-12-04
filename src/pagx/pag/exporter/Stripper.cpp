@@ -264,6 +264,41 @@ std::unordered_set<std::string> CollectLivenessTargets(const PAGXDocument* docum
   return targets;
 }
 
+// Role layers are liveness roots: they reserve a rectangle for the host even while hidden, so
+// neither they nor a hidden layer holding one (as a descendant or inside the composition it
+// instantiates) may be stripped. The composition path guards against reference cycles, which the
+// importer does not reject.
+bool ContainsRoleLayer(const Layer* layer, std::vector<const Composition*>* compositionPath) {
+  if (layer->role != LayerRole::None) {
+    return true;
+  }
+  for (auto* child : layer->children) {
+    if (ContainsRoleLayer(child, compositionPath)) {
+      return true;
+    }
+  }
+  auto* composition = layer->composition;
+  if (composition == nullptr || std::find(compositionPath->begin(), compositionPath->end(),
+                                          composition) != compositionPath->end()) {
+    return false;
+  }
+  compositionPath->push_back(composition);
+  auto found = false;
+  for (auto* compositionLayer : composition->layers) {
+    if (ContainsRoleLayer(compositionLayer, compositionPath)) {
+      found = true;
+      break;
+    }
+  }
+  compositionPath->pop_back();
+  return found;
+}
+
+bool ContainsRoleLayer(const Layer* layer) {
+  std::vector<const Composition*> compositionPath = {};
+  return ContainsRoleLayer(layer, &compositionPath);
+}
+
 void RemoveDeadLayers(std::vector<Layer*>* layers,
                       const std::unordered_set<std::string>& livenessTargets,
                       const PAGXDocument* document) {
@@ -272,7 +307,8 @@ void RemoveDeadLayers(std::vector<Layer*>* layers,
                                  if (!layer->visible) {
                                    auto isTarget =
                                        !layer->id.empty() && livenessTargets.count(layer->id) > 0;
-                                   if (!isTarget && !IsUsedAsMaskAnywhere(document, layer) &&
+                                   if (!isTarget && !ContainsRoleLayer(layer) &&
+                                       !IsUsedAsMaskAnywhere(document, layer) &&
                                        !IsUsedAsDisplacementMapAnywhere(document, layer)) {
                                      return true;
                                    }

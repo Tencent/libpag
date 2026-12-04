@@ -3259,6 +3259,12 @@ void WriteLayerTag(pag::EncodeStream* stream, Layer* layer, EncodeState* state) 
                          static_cast<uint32_t>(transformBlock->length()));
     }
   }
+  // LayerRole (spec 9.2 #368): a single Fixed u8, written only for role layers.
+  if (layer->role != LayerRole::None) {
+    pag::EncodeStream roleContent(&state->streamContext);
+    roleContent.writeUint8(static_cast<uint8_t>(layer->role));
+    WriteTag(&content, TagCode::LayerRole, &roleContent);
+  }
   if (layer->composition != nullptr && state->compositionResourceSlots.find(layer->composition) ==
                                            state->compositionResourceSlots.end()) {
     WriteCompositionBlock(&content, layer->composition, state);

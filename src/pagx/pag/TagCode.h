@@ -69,6 +69,7 @@ enum class TagCode : uint16_t {
   NoiseFilter = 365,
   AnimationTimeline = 366,
   StateMachineTimeline = 367,
+  LayerRole = 368,
   // 416-479 vector elements and text.
   Rectangle = 416,
   Ellipse = 417,

@@ -1,0 +1,24 @@
+<pagx width="360" height="240">
+  <Layer id="hs_close" role="hotspot" left="16" top="8" width="44" height="44"/>
+  <Layer id="closeFrame" left="16" top="8" width="44" height="44"/>
+  <Layer id="toolbar" left="0" top="60" width="360" height="48" padding="8" layout="horizontal" gap="8">
+    <Layer id="icon" width="32">
+      <Rectangle width="100%" height="100%"/>
+      <Fill color="#DDEEFF"/>
+    </Layer>
+    <Layer id="slot_search" role="slot" flex="1"/>
+    <Layer id="hs_more" role="hotspot" width="32"/>
+  </Layer>
+  <Layer id="hs_rotated" role="hotspot" x="200" y="130" width="80" height="30" rotation="30"/>
+  <Layer id="slot_footer" role="slot" left="16" right="16" bottom="8" width="100" height="40"/>
+  <Layer id="cardInstance" x="20" y="130" composition="@card"/>
+  <Resources>
+    <Composition id="card" width="120" height="80">
+      <Layer id="cardBackground" width="120" height="80">
+        <Rectangle width="100%" height="100%"/>
+        <Fill color="#EEEEEE"/>
+      </Layer>
+      <Layer id="slot_badge" role="slot" right="8" top="8" width="24" height="24"/>
+    </Composition>
+  </Resources>
+</pagx>

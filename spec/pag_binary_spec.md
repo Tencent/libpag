@@ -531,7 +531,12 @@ anchor（2×f32，{0,0}）、rotation（f32，0）、scale（2×f32，{1,1}）�
 startTime（f32，0；§6.3 时间锁定，三期才写）、timeScale（f32，1；同前）。
 优先级 matrix3D > matrix > 本 Tag（§6.2）。
 
-352 内容：`[353] [354?] [内联 CompositionBlock?] [contents…] [styles…] [filters…] [children…] [timelines…（二期）] End`。
+368 LayerRole（可选属性子 Tag，`role ≠ None` 才写）：role（u8，Fixed，取值见 §9.10）。
+角色图层（槽位、热区）不绘制内容，几何只取布局矩形，所以写出 368 的图层同时在 353 写出 width/height
+（布局结果）。导出时角色图层即使不可见也不被剥离，包含它的不可见祖先图层（含实例化其所在 Composition
+的图层）同样保留。不认识 368 的解码器按长度跳过（§4.2），图层作为普通空图层加载，只丢失角色。
+
+352 内容：`[353] [354?] [368?] [内联 CompositionBlock?] [contents…] [styles…] [filters…] [children…] [timelines…（二期）] End`。
 同类内按声明顺序，解码器按 TagCode 归类。
 
 **433 GroupBlock + 434 GroupAttributes**
@@ -664,12 +669,15 @@ M0 规范新增（附录 A 以本规范为准，设计文档附录 A 在 M0 收�
 263 DocumentAttributes、264 RetainedIdTable、436 TextModifierAttributes、489 AnimationAttributes、
 490 StateRegionAttributes、491 StateTransitionAttributes、492 AnimationObjectAttributes。
 
+图层角色（Layer `role`）新增：368 LayerRole（§9.2），图层区间 352–415 中 367 之后的第一个空闲编号。
+
 ### 9.10 枚举取值表（u8 编码，二进制固定映射）
 
 | 枚举 | 取值 |
 |---|---|
 | BlendMode | Normal=0, Multiply=1, Screen=2, Overlay=3, Darken=4, Lighten=5, ColorDodge=6, ColorBurn=7, HardLight=8, SoftLight=9, Difference=10, Exclusion=11, Hue=12, Saturation=13, Color=14, Luminosity=15, PlusLighter=16, PlusDarker=17 |
 | MaskType | Alpha=0, Luminance=1, Contour=2（反相扩展 §6.4 三期：3–5 预留 alphaInverted/luminanceInverted/contourInverted） |
+| LayerRole | None=0, Slot=1, Hotspot=2（None 不写 368，§9.2） |
 | TileMode | Clamp=0, Repeat=1, Mirror=2, Decal=3 |
 | FilterMode / MipmapMode | Nearest=0, Linear=1 / None=0, Nearest=1, Linear=2 |
 | ScaleMode | None=0, Stretch=1, LetterBox=2, Zoom=3 |
@@ -764,6 +772,22 @@ Channel(482)：name = "alpha"（StringRef 5），Float，2 个关键帧：t=0 �
 `03`（diagnosticName）｜`C9 41 03 00 00 C8 42 00 00 70 42`（DocumentAttributes：flags=03 存在位
 width/height，100.0f、60.0f；头 = 263<<6|9 = 0x41C9）｜`01 42 00`（RetainedIdTable：头 = 264<<6|1 =
 0x4201，count=0）｜图层 Tag…｜`00 00`（End）
+
+### 10.8 图层角色 —— LayerBlock 中的 LayerRole
+
+热区图层 `role="hotspot" left="16" top="8" width="44" height="44"`，扁平化后 x = 16、y = 8，宽高写回 44 × 44：
+
+- LayerAttributes(353)：20 个存在位（从 0 计）中 x 为第 1 位、y 为第 2 位、width 为第 12 位、height 为第 13 位
+  → `06 30 00`；值区 16.0f=`00 00 80 41`，8.0f=`00 00 00 41`，44.0f=`00 00 30 42` 两次；
+  内容 19 字节，头 = 353<<6|19 = 0x5853 → `53 58`
+- LayerRole(368)：内容 1 字节 `02`（Hotspot）；头 = 368<<6|1 = 0x5C01 → `01 5C`
+- End：`00 00`
+- LayerBlock(352) 内容 26 字节，头 = 352<<6|26 = 0x581A → `1A 58`：
+
+`1A 58  53 58 06 30 00 00 00 80 41 00 00 00 41 00 00 30 42 00 00 30 42  01 5C 02  00 00`
+
+同一矩形的普通图层不写 368：LayerBlock 内容 23 字节，头 `17 58`，其余字节相同、没有 `01 5C 02`。
+以上字节由 `PAGXLayerRoleTest.binary_roundtrip` 的编码器输出固化。
 
 ## 11. 资源上限
 

@@ -52,6 +52,11 @@ class PAGImporter {
   // list and registers each id so findNode resolves it.
   static void RestoreRetainedIds(PAGXDocument* document,
                                  const std::vector<std::pair<uint32_t, std::string>>& retainedIds);
+
+ private:
+  // Test-only switch: decodes as a runtime that predates the LayerRole tag, skipping it like any
+  // unknown tag.
+  static bool SkipLayerRoleTag;
 };
 
 }  // namespace pagx

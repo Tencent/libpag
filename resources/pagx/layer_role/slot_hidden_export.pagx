@@ -1,0 +1,20 @@
+<pagx width="320" height="240">
+  <Layer id="panel" left="10" top="10" width="300" padding="10" layout="vertical" gap="6">
+    <Layer id="header" height="30">
+      <Rectangle width="100%" height="100%"/>
+      <Fill color="#FFEEDD"/>
+    </Layer>
+    <Layer id="slot_hidden" role="slot" visible="false" height="40"/>
+    <Layer id="footer" height="20">
+      <Rectangle width="100%" height="100%"/>
+      <Fill color="#DDEEFF"/>
+    </Layer>
+  </Layer>
+  <Layer id="hiddenGroup" visible="false" left="10" top="150" width="200" height="60">
+    <Layer id="slot_inHidden" role="slot" width="50%" height="100%"/>
+  </Layer>
+  <Layer id="hiddenPlain" visible="false" left="220" top="150" width="80" height="60">
+    <Rectangle width="100%" height="100%"/>
+    <Fill color="#CCCCCC"/>
+  </Layer>
+</pagx>

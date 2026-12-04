@@ -162,6 +162,7 @@ struct DecodeContext {
   std::vector<std::pair<Composition*, uint32_t>> pendingCompositionAudioRefs = {};
   PAGXDocument* document = nullptr;
   uint16_t tagLevel = 0;
+  bool skipLayerRoleTag = false;
 
   const std::string& getString(uint32_t index) const {
     static const std::string empty = {};
@@ -2282,6 +2283,19 @@ MaskPath* ReadMaskPathTag(pag::DecodeStream* tagStream, DecodeContext* context) 
   return maskPath;
 }
 
+// LayerRole tag (spec 9.2 #368): one Fixed u8 with the fixed mapping of spec 9.10. An unknown
+// value decodes as None, the default (spec 3.6).
+LayerRole ReadLayerRoleTag(pag::DecodeStream* tagStream) {
+  switch (tagStream->readUint8()) {
+    case 1:
+      return LayerRole::Slot;
+    case 2:
+      return LayerRole::Hotspot;
+    default:
+      return LayerRole::None;
+  }
+}
+
 void ReadLayerBlockContent(
     pag::DecodeStream* tagStream, Layer* layer, DecodeContext* context,
     std::vector<std::pair<Layer*, uint32_t>>* subDocRefs,
@@ -2381,6 +2395,8 @@ void ReadLayerBlockContent(
       if (hasTimeScale) {
         layer->timeScale = tagBytes.readFloat();
       }
+    } else if (header.code == TagCode::LayerRole && !context->skipLayerRoleTag) {
+      layer->role = ReadLayerRoleTag(&tagBytes);
     } else if (header.code == TagCode::CompositionBlock) {
       layer->composition = ReadCompositionBlock(&tagBytes, context);
     } else if (header.code == TagCode::DropShadowStyle ||
@@ -2784,6 +2800,8 @@ PAGFormat PAGImporter::DetectFormat(const std::string& filePath) {
   return DetectPAGFormatBytes(header, length);
 }
 
+bool PAGImporter::SkipLayerRoleTag = false;
+
 std::shared_ptr<PAGXDocument> PAGImporter::LoadFromPAG(const std::string& filePath,
                                                        PAGImportResult* result) {
   if (result != nullptr) result->format = PAGFormat::PAGv4;
@@ -2819,6 +2837,7 @@ std::shared_ptr<PAGXDocument> PAGImporter::LoadFromPAG(const std::string& filePa
   DecodeContext context = {};
   context.document = doc.get();
   context.fileData = fileData;
+  context.skipLayerRoleTag = SkipLayerRoleTag;
 
   pag::StreamContext streamContext;
   pag::DecodeStream bodyStream(&streamContext, fileData->bytes() + 16, header.bodyLength);
