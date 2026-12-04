@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -33,6 +34,19 @@
 namespace pagx {
 
 class PAGXDocument;
+class TextureFilter;
+
+struct NormalizedTextureFilterParams {
+  float sizeX = 0;
+  float sizeY = 0;
+  float radius = 0;
+};
+
+/**
+ * Clamps finite TextureFilter values to [0, 100] and replaces non-finite values with the PAGX
+ * defaults.
+ */
+NormalizedTextureFilterParams NormalizeTextureFilterParams(float sizeX, float sizeY, float radius);
 
 struct FillStrokeInfo {
   const Fill* fill = nullptr;
@@ -64,6 +78,26 @@ bool HasForegroundPainter(const std::vector<Element*>& contents);
  * spelling on every <text>/<span> reference, otherwise the browser cannot resolve the font.
  */
 std::string EscapeCssFontFamily(const std::string& family);
+
+/**
+ * Maps the full uint32 texture seed to a positive integer that is exactly representable by
+ * SVG's float seed attribute.
+ */
+uint32_t TextureSVGSeed(uint32_t seed);
+
+/**
+ * Returns the SVG turbulence frequency used to represent a normalized texture cell size.
+ */
+float TextureSVGFrequency(float size);
+
+/**
+ * Parses an unsigned decimal Texture seed without accepting signs, prefixes, whitespace, overflow,
+ * or trailing characters.
+ */
+bool ParseTextureSeed(const std::string& text, uint32_t* seed);
+
+// Returns the symmetric texture displacement margin in layer-local units.
+float TextureFilterOutset(const TextureFilter* filter);
 
 /**
  * Escapes a font-family value for safe emission inside a CSS declaration wrapped in single

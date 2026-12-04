@@ -66,6 +66,7 @@
 #include "pagx/nodes/Text.h"
 #include "pagx/nodes/TextBox.h"
 #include "pagx/nodes/TextPath.h"
+#include "pagx/nodes/TextureFilter.h"
 #include "pagx/svg/SVGBlendMode.h"
 #include "pagx/svg/SVGFeatureProbe.h"
 #include "pagx/svg/SVGNoiseUtils.h"
@@ -84,6 +85,7 @@
 #include "pagx/utils/Woff2FontGenerator.h"
 #include "pagx/xml/XMLBuilder.h"
 #include "renderer/LayerBuilder.h"
+#include "tgfx/layers/Layer.h"
 
 namespace pagx {
 
@@ -492,6 +494,8 @@ class SVGWriter {
   // DropShadowStyle which differ only in source node type.
   std::string writeDropShadowFragment(float blurX, float blurY, float offsetX, float offsetY,
                                       const Color& color, int shadowIndex);
+  void writeDropShadowFilter(const DropShadowFilter* shadow, int& shadowIndex,
+                             std::string& currentSource);
   // Emits an inner-shadow fragment (blur + offset + invert composite + color matrix)
   // and returns the result name of the final colored inner shadow. Shared between
   // InnerShadowFilter and InnerShadowStyle.
@@ -510,6 +514,8 @@ class SVGWriter {
   std::string writeNoiseMultiCore(float size, float density, float seed, float opacity,
                                   const std::string& id);
   void writeNoiseFilter(const NoiseFilter* noise, int& noiseIndex, std::string& currentSource);
+  void writeTextureFilter(const TextureFilter* texture, int& textureIndex,
+                          std::string& currentSource);
   void writeNoiseResultBlend(const std::string& clippedResult, const std::string& filterId,
                              BlendMode blendMode, std::string& currentSource);
   void writeNoiseStyleClip(const std::string& noiseResult, const std::string& styleId);
@@ -527,7 +533,7 @@ class SVGWriter {
                       ShadowAggregate& agg);
   void writeShadowMerge(const ShadowAggregate& agg, const std::string& currentSource);
   std::string writeFilterAndStyleDefs(const std::vector<LayerFilter*>& filters,
-                                      const std::vector<LayerStyle*>& styles);
+                                      const std::vector<LayerStyle*>& styles, const Layer* layer);
 
   // Mask / clip-path defs
   using ContentWriter = void (SVGWriter::*)(SVGBuilder&, const Layer*);
@@ -1020,6 +1026,53 @@ std::string SVGWriter::writeDropShadowFragment(float blurX, float blurY, float o
   return shadowResult;
 }
 
+void SVGWriter::writeDropShadowFilter(const DropShadowFilter* shadow, int& shadowIndex,
+                                      std::string& currentSource) {
+  auto idx = std::to_string(shadowIndex++);
+  auto alphaResult = "filterShadowAlpha" + idx;
+  _defs->openElement("feColorMatrix");
+  _defs->addAttribute("in", currentSource);
+  _defs->addAttribute("type", "matrix");
+  _defs->addAttribute("values", "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0");
+  _defs->addAttribute("result", alphaResult);
+  _defs->closeElementSelfClosing();
+
+  auto blurResult = "filterShadowBlur" + idx;
+  _defs->openElement("feGaussianBlur");
+  _defs->addAttribute("in", alphaResult);
+  _defs->addAttribute("stdDeviation", FormatBlurStdDev(shadow->blurX, shadow->blurY));
+  _defs->addAttribute("result", blurResult);
+  _defs->closeElementSelfClosing();
+
+  auto offsetResult = "filterShadowOffset" + idx;
+  _defs->openElement("feOffset");
+  _defs->addAttribute("in", blurResult);
+  _defs->addAttributeIfNonZero("dx", shadow->offsetX);
+  _defs->addAttributeIfNonZero("dy", shadow->offsetY);
+  _defs->addAttribute("result", offsetResult);
+  _defs->closeElementSelfClosing();
+
+  auto shadowResult = "filterShadow" + idx;
+  writeShadowColorMatrix(shadow->color, offsetResult, shadowResult);
+  if (shadow->shadowOnly) {
+    currentSource = shadowResult;
+    return;
+  }
+
+  auto mergedResult = "filterShadowMerged" + idx;
+  _defs->openElement("feMerge");
+  _defs->addAttribute("result", mergedResult);
+  _defs->closeElementStart();
+  _defs->openElement("feMergeNode");
+  _defs->addAttribute("in", shadowResult);
+  _defs->closeElementSelfClosing();
+  _defs->openElement("feMergeNode");
+  _defs->addAttribute("in", currentSource);
+  _defs->closeElementSelfClosing();
+  _defs->closeElement();
+  currentSource = mergedResult;
+}
+
 std::string SVGWriter::writeInnerShadowFragment(float blurX, float blurY, float offsetX,
                                                 float offsetY, const Color& color,
                                                 int shadowIndex) {
@@ -1425,11 +1478,66 @@ void SVGWriter::writeNoiseStyleClip(const std::string& noiseResult, const std::s
   _defs->closeElementSelfClosing();
 }
 
+void SVGWriter::writeTextureFilter(const TextureFilter* texture, int& textureIndex,
+                                   std::string& currentSource) {
+  auto normalized = NormalizeTextureFilterParams(texture->sizeX, texture->sizeY, texture->radius);
+  const auto sizeX = normalized.sizeX;
+  const auto sizeY = normalized.sizeY;
+  const auto radius = normalized.radius;
+  const auto frequencyX = TextureSVGFrequency(sizeX);
+  const auto frequencyY = TextureSVGFrequency(sizeY);
+  const auto effectiveRadius = sizeX > 0.0f && sizeY > 0.0f ? radius : 0.0f;
+
+  // Keep the primitive for identity parameters. Removing it would preserve the pixels but lose the
+  // TextureFilter type and editable parameters during SVG round-trip.
+  auto filterId = std::to_string(textureIndex++);
+  auto noiseResult = "textureNoise" + filterId;
+  _defs->openElement("feTurbulence");
+  _defs->addAttribute("baseFrequency", FloatToString(frequencyX) + " " + FloatToString(frequencyY));
+  _defs->addAttribute("type", "fractalNoise");
+  _defs->addAttribute("numOctaves", "3");
+  _defs->addAttribute("seed", std::to_string(TextureSVGSeed(texture->seed)));
+  _defs->addAttribute("data-pagx-seed", std::to_string(texture->seed));
+  _defs->addAttribute("data-pagx-size-x", FloatToString(sizeX));
+  _defs->addAttribute("data-pagx-size-y", FloatToString(sizeY));
+  _defs->addAttribute("data-pagx-clip-to-shape", texture->clipToShape ? "true" : "false");
+  _defs->addAttribute("result", noiseResult);
+  _defs->closeElementSelfClosing();
+
+  auto displacedResult = "textureDisplaced" + filterId;
+  _defs->openElement("feDisplacementMap");
+  _defs->addAttribute("in", currentSource);
+  _defs->addAttribute("in2", noiseResult);
+  _defs->addAttribute("scale", FloatToString(2.0f * effectiveRadius));
+  _defs->addAttribute("xChannelSelector", "R");
+  _defs->addAttribute("yChannelSelector", "G");
+  _defs->addAttribute("result", displacedResult);
+  _defs->closeElementSelfClosing();
+  if (!texture->clipToShape) {
+    currentSource = displacedResult;
+    return;
+  }
+
+  auto atopResult = "textureAtop" + filterId;
+  _defs->openElement("feComposite");
+  _defs->addAttribute("in", displacedResult);
+  _defs->addAttribute("in2", currentSource);
+  _defs->addAttribute("operator", "atop");
+  _defs->addAttribute("result", atopResult);
+  _defs->closeElementSelfClosing();
+  currentSource = atopResult;
+}
+
 void SVGWriter::writeFilterList(const std::vector<LayerFilter*>& filters, int& shadowIndex,
                                 ShadowAggregate& agg, std::string& currentSource) {
   int colorMatrixIndex = 0;
   int blurIndex = 0;
   int noiseIndex = 0;
+  int textureIndex = 0;
+  const bool hasTextureFilter =
+      std::any_of(filters.begin(), filters.end(), [](const LayerFilter* filter) {
+        return filter != nullptr && filter->nodeType() == NodeType::TextureFilter;
+      });
   for (const auto* filter : filters) {
     switch (filter->nodeType()) {
       case NodeType::BlurFilter: {
@@ -1445,11 +1553,17 @@ void SVGWriter::writeFilterList(const std::vector<LayerFilter*>& filters, int& s
       }
       case NodeType::DropShadowFilter: {
         auto shadow = static_cast<const DropShadowFilter*>(filter);
-        agg.dropShadowResults.push_back(writeDropShadowFragment(shadow->blurX, shadow->blurY,
-                                                                shadow->offsetX, shadow->offsetY,
-                                                                shadow->color, shadowIndex++));
-        if (!shadow->shadowOnly) {
-          agg.needSourceGraphic = true;
+        if (hasTextureFilter) {
+          // Texture makes filter order observable because DropShadow must consume the displaced
+          // source. Preserve the established aggregate output for non-texture chains.
+          writeDropShadowFilter(shadow, shadowIndex, currentSource);
+        } else {
+          agg.dropShadowResults.push_back(writeDropShadowFragment(shadow->blurX, shadow->blurY,
+                                                                  shadow->offsetX, shadow->offsetY,
+                                                                  shadow->color, shadowIndex++));
+          if (!shadow->shadowOnly) {
+            agg.needSourceGraphic = true;
+          }
         }
         break;
       }
@@ -1472,6 +1586,9 @@ void SVGWriter::writeFilterList(const std::vector<LayerFilter*>& filters, int& s
         break;
       case NodeType::NoiseFilter:
         writeNoiseFilter(static_cast<const NoiseFilter*>(filter), noiseIndex, currentSource);
+        break;
+      case NodeType::TextureFilter:
+        writeTextureFilter(static_cast<const TextureFilter*>(filter), textureIndex, currentSource);
         break;
       default:
         break;
@@ -1607,7 +1724,8 @@ void SVGWriter::writeShadowMerge(const ShadowAggregate& agg, const std::string& 
 }
 
 std::string SVGWriter::writeFilterAndStyleDefs(const std::vector<LayerFilter*>& filters,
-                                               const std::vector<LayerStyle*>& styles) {
+                                               const std::vector<LayerStyle*>& styles,
+                                               const Layer* layer) {
   if (filters.empty() && styles.empty()) {
     return {};
   }
@@ -1633,16 +1751,15 @@ std::string SVGWriter::writeFilterAndStyleDefs(const std::vector<LayerFilter*>& 
   // outward by ~3*stdDeviation + offset in each direction; blur filters
   // expand symmetrically by ~3*stdDeviation. Inner shadows and background
   // blur are clipped to the source and need no extra room.
-  // The SVG filter region is specified as a percentage of the source bbox,
-  // so we use a fixed baseline of 50% and bump it up when any effect needs
-  // more. Using percentages (rather than absolute pixels) keeps the region
-  // correct regardless of the element's actual size.
+  // Existing filters use percentage regions. Texture chains instead use the runtime's local
+  // output bounds so displacement margins remain correct for small artwork.
   float marginLeft = 0;
   float marginRight = 0;
   float marginTop = 0;
   float marginBottom = 0;
   constexpr float BLUR_MULTIPLIER = 3.0f;
 
+  float textureMargin = 0.0f;
   for (const auto* filter : filters) {
     switch (filter->nodeType()) {
       case NodeType::BlurFilter: {
@@ -1663,6 +1780,11 @@ std::string SVGWriter::writeFilterAndStyleDefs(const std::vector<LayerFilter*>& 
         marginRight = std::max(marginRight, ex + std::max(0.0f, shadow->offsetX));
         marginTop = std::max(marginTop, ey + std::max(0.0f, -shadow->offsetY));
         marginBottom = std::max(marginBottom, ey + std::max(0.0f, shadow->offsetY));
+        break;
+      }
+      case NodeType::TextureFilter: {
+        auto texture = static_cast<const TextureFilter*>(filter);
+        textureMargin += TextureFilterOutset(texture);
         break;
       }
       default:
@@ -1691,10 +1813,26 @@ std::string SVGWriter::writeFilterAndStyleDefs(const std::vector<LayerFilter*>& 
   std::string filterId = generateId("filter");
   _defs->openElement("filter");
   _defs->addAttribute("id", filterId);
-  _defs->addAttribute("x", "-" + FloatToString(pctLeft) + "%");
-  _defs->addAttribute("y", "-" + FloatToString(pctTop) + "%");
-  _defs->addAttribute("width", FloatToString(100.0f + pctLeft + pctRight) + "%");
-  _defs->addAttribute("height", FloatToString(100.0f + pctTop + pctBottom) + "%");
+  tgfx::Rect textureBounds = {};
+  if (textureMargin > 0.0f) {
+    auto runtimeLayer = ensureBuildResult().getLayer(layer);
+    if (runtimeLayer != nullptr) {
+      textureBounds = runtimeLayer->getBounds(runtimeLayer.get());
+    }
+  }
+  if (!textureBounds.isEmpty()) {
+    // Absolute bounds keep displacement in local units even when layout and artwork sizes differ.
+    _defs->addAttribute("filterUnits", "userSpaceOnUse");
+    _defs->addAttribute("x", textureBounds.left);
+    _defs->addAttribute("y", textureBounds.top);
+    _defs->addAttribute("width", textureBounds.width());
+    _defs->addAttribute("height", textureBounds.height());
+  } else {
+    _defs->addAttribute("x", "-" + FloatToString(pctLeft) + "%");
+    _defs->addAttribute("y", "-" + FloatToString(pctTop) + "%");
+    _defs->addAttribute("width", FloatToString(100.0f + pctLeft + pctRight) + "%");
+    _defs->addAttribute("height", FloatToString(100.0f + pctTop + pctBottom) + "%");
+  }
   _defs->addAttribute("color-interpolation-filters", "sRGB");
   _defs->closeElementStart();
 
@@ -3455,7 +3593,7 @@ void SVGWriter::writeLayerOuterAttributes(SVGBuilder& out, const Layer* layer) {
   }
 
   if (!layer->filters.empty() || !layer->styles.empty()) {
-    auto filterId = writeFilterAndStyleDefs(layer->filters, layer->styles);
+    auto filterId = writeFilterAndStyleDefs(layer->filters, layer->styles, layer);
     if (!filterId.empty()) {
       out.addAttribute("filter", "url(#" + filterId + ")");
     }

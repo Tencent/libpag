@@ -24,7 +24,7 @@ namespace pagx {
 
 /**
  * Base class for layer filters (BlurFilter, DropShadowFilter, InnerShadowFilter, BlendFilter,
- * ColorMatrixFilter, NoiseFilter).
+ * ColorMatrixFilter, NoiseFilter, TextureFilter).
  */
 class LayerFilter : public Node {
  public:

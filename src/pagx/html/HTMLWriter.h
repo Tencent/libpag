@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -26,6 +27,7 @@
 #include "pagx/html/FontSignature.h"
 #include "pagx/html/HTMLBuilder.h"
 #include "pagx/html/HTMLPlusDarkerRenderer.h"
+#include "pagx/html/HTMLTextureFilterRenderer.h"
 #include "pagx/nodes/ColorSource.h"
 #include "pagx/nodes/ColorStop.h"
 #include "pagx/nodes/Composition.h"
@@ -51,6 +53,7 @@
 namespace pagx {
 
 class Group;
+struct LayerBuildResult;
 class MemZipWriter;
 class HTMLWriterContext;
 class LinearGradient;
@@ -228,6 +231,10 @@ class HTMLWriterContext {
   // composites the backdrop via feImage + feComposite arithmetic instead of the mix-blend-mode
   // approximation.
   std::unordered_map<const Layer*, PlusDarkerBackdrop> plusDarkerBackdrops = {};
+  std::unordered_map<const Layer*, BakedTextureLayer> bakedTextureLayers = {};
+
+  // Shared PAGX -> tgfx build used by Texture rasterization and filter-region calculation.
+  std::shared_ptr<LayerBuildResult> layerBuildResult = nullptr;
 
   // Set by writeLayer before calling writeRepeater, when the layer div was shifted into
   // negative quadrants to cover every Repeater copy's union bounds. Each copy's transform
@@ -278,6 +285,10 @@ class HTMLWriterContext {
   // chain). Signature is a string concatenation of filter parameters, prefixed with the
   // emission-site tag ("chain:", "dss:", "iss:", "issb:") so different sites never collide.
   std::unordered_map<std::string, std::string> filterDefIds = {};
+  std::vector<std::string>* warnings = nullptr;
+  std::unordered_set<const Layer*> textureFallbackLayers = {};
+
+  void addWarning(std::string message);
 
   std::string nextId(const std::string& prefix) {
     return prefix + std::to_string(_id++);
@@ -359,7 +370,8 @@ struct RichTextSpan {
 
 class HTMLWriter {
  public:
-  HTMLWriter(HTMLBuilder* defs, HTMLWriterContext* ctx) : _defs(defs), _ctx(ctx) {
+  HTMLWriter(HTMLBuilder* defs, HTMLWriterContext* ctx, PAGXDocument* document)
+      : _defs(defs), _ctx(ctx), _document(document) {
   }
 
   // `parentLayout` is the flex layout mode of the layer's immediate PAGX parent. It is used to
@@ -380,6 +392,8 @@ class HTMLWriter {
   friend struct ElementDispatchStateGuard;
   HTMLBuilder* _defs = nullptr;
   HTMLWriterContext* _ctx = nullptr;
+  PAGXDocument* _document = nullptr;
+  std::shared_ptr<LayerBuildResult> _buildResult = nullptr;
 
   struct GeoInfo {
     NodeType type = NodeType::Rectangle;
@@ -571,7 +585,9 @@ class HTMLWriter {
   float computeGeoPathLength(const GeoInfo& geo);
 
   // Filter defs
-  std::string writeFilterDefs(const std::vector<LayerFilter*>& filters);
+  std::string writeFilterDefs(const std::vector<LayerFilter*>& filters, const Layer* layer);
+  // Lazily builds the tgfx layer tree used to obtain authoritative filter-chain output bounds.
+  const LayerBuildResult& ensureBuildResult();
 
   // Returns true when the layer is a candidate for the 3x3 mirror-tile DOM emission path used
   // to approximate BlurFilter.tileMode=Mirror in HTML. The path requires a single BlurFilter

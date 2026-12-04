@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iostream>
 #include <string>
 #include <vector>
 #include "base/utils/MathUtil.h"
@@ -35,8 +36,10 @@
 #include "pagx/nodes/RadialGradient.h"
 #include "pagx/nodes/Rectangle.h"
 #include "pagx/nodes/SolidColor.h"
+#include "pagx/nodes/TextureFilter.h"
 #include "pagx/utils/ExporterUtils.h"
 #include "pagx/utils/StringParser.h"
+#include "renderer/LayerBuilder.h"
 
 namespace pagx {
 
@@ -93,9 +96,43 @@ bool HTMLWriter::NeedsMirrorTiling(const Layer* layer) {
 // HTMLWriter – filter defs
 //==============================================================================
 
-std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters) {
+const LayerBuildResult& HTMLWriter::ensureBuildResult() {
+  if (_buildResult == nullptr) {
+    if (_ctx->layerBuildResult == nullptr) {
+      _ctx->layerBuildResult =
+          std::make_shared<LayerBuildResult>(LayerBuilder::BuildWithMap(_document));
+    }
+    _buildResult = _ctx->layerBuildResult;
+  }
+  return *_buildResult;
+}
+
+void HTMLWriterContext::addWarning(std::string message) {
+  if (warnings != nullptr) {
+    warnings->push_back(std::move(message));
+  } else {
+    std::cerr << message << std::endl;
+  }
+}
+
+std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters,
+                                        const Layer* layer) {
   if (filters.empty()) {
     return {};
+  }
+  bool containsTexture = false;
+  for (const auto* filter : filters) {
+    if (filter != nullptr && filter->nodeType() == NodeType::TextureFilter) {
+      containsTexture = true;
+      if (_ctx->textureFallbackLayers.insert(layer).second) {
+        _ctx->addWarning(
+            "HTMLExporter: TextureFilter on layer '" +
+            (layer != nullptr && !layer->id.empty() ? layer->id : std::string("(unnamed)")) +
+            "' uses an feTurbulence approximation; rendered pixels may differ from the native "
+            "PAGX output.");
+      }
+      break;
+    }
   }
   bool needSVG = false;
   for (auto* f : filters) {
@@ -111,7 +148,7 @@ std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters
         needSVG = true;
       }
     } else if (t == NodeType::InnerShadowFilter || t == NodeType::ColorMatrixFilter ||
-               t == NodeType::BlendFilter) {
+               t == NodeType::BlendFilter || t == NodeType::TextureFilter) {
       needSVG = true;
     }
   }
@@ -173,11 +210,46 @@ std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters
         signature += std::to_string(static_cast<int>(b->blendMode)) + "," + ColorToRGBA(b->color);
         break;
       }
+      case NodeType::TextureFilter: {
+        auto t = static_cast<const TextureFilter*>(f);
+        signature += FloatToString(t->sizeX) + "," + FloatToString(t->sizeY) + "," +
+                     FloatToString(t->radius) + "," + std::to_string(t->seed) + "," +
+                     (t->clipToShape ? "1" : "0");
+        break;
+      }
       default:
         break;
     }
     signature += "|";
   }
+  const auto layoutBounds = layer->layoutBounds();
+  float textureMargin = 0.0f;
+  for (const auto* filter : filters) {
+    if (filter->nodeType() == NodeType::TextureFilter) {
+      textureMargin += TextureFilterOutset(static_cast<const TextureFilter*>(filter));
+    }
+  }
+  const bool useRuntimeBounds = containsTexture && textureMargin > 0.0f;
+
+  tgfx::Rect filterBounds = {};
+  if (useRuntimeBounds) {
+    auto runtimeLayer = ensureBuildResult().getLayer(layer);
+    if (runtimeLayer != nullptr) {
+      filterBounds = runtimeLayer->getBounds(runtimeLayer.get());
+    }
+    // Reusing a Texture filter definition across layers is valid only when its user-space region
+    // is also identical.
+    if (!filterBounds.isEmpty()) {
+      signature += "bounds:" + FloatToString(filterBounds.left) + "," +
+                   FloatToString(filterBounds.top) + "," + FloatToString(filterBounds.width()) +
+                   "," + FloatToString(filterBounds.height());
+    } else {
+      signature += "layout:" + FloatToString(layoutBounds.x) + "," + FloatToString(layoutBounds.y) +
+                   "," + FloatToString(layoutBounds.width) + "," +
+                   FloatToString(layoutBounds.height);
+    }
+  }
+
   auto cachedId = lookupFilterId(signature);
   if (!cachedId.empty()) {
     return "url(#" + cachedId + ")";
@@ -185,10 +257,30 @@ std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters
   std::string fid = _ctx->nextId("filter");
   _defs->openTag("filter");
   _defs->addAttr("id", fid);
-  _defs->addAttr("x", "-50%");
-  _defs->addAttr("y", "-50%");
-  _defs->addAttr("width", "200%");
-  _defs->addAttr("height", "200%");
+  if (useRuntimeBounds && !filterBounds.isEmpty()) {
+    // The runtime layer owns the complete filter-chain bounds. Percent regions sized from the
+    // layer box can clip Blur and DropShadow when their outset dominates a small Texture margin.
+    _defs->addAttr("filterUnits", "userSpaceOnUse");
+    _defs->addAttr("x", FloatToString(filterBounds.left));
+    _defs->addAttr("y", FloatToString(filterBounds.top));
+    _defs->addAttr("width", FloatToString(filterBounds.width()));
+    _defs->addAttr("height", FloatToString(filterBounds.height()));
+  } else {
+    auto extentX = 50.0f;
+    auto extentY = 50.0f;
+    if (textureMargin > 0.0f) {
+      if (layoutBounds.width > 0.0f) {
+        extentX += std::ceil(textureMargin * 100.0f / layoutBounds.width);
+      }
+      if (layoutBounds.height > 0.0f) {
+        extentY += std::ceil(textureMargin * 100.0f / layoutBounds.height);
+      }
+    }
+    _defs->addAttr("x", "-" + CssFloatToString(extentX) + "%");
+    _defs->addAttr("y", "-" + CssFloatToString(extentY) + "%");
+    _defs->addAttr("width", CssFloatToString(100.0f + 2.0f * extentX) + "%");
+    _defs->addAttr("height", CssFloatToString(100.0f + 2.0f * extentY) + "%");
+  }
   _defs->addAttr("color-interpolation-filters", "sRGB");
   _defs->closeTagStart();
 
@@ -414,6 +506,57 @@ std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters
         // Blend preserves the alpha shape it was clipped against.
         alphaResult = alphaIn;
         alphaDirty = false;
+        break;
+      }
+      case NodeType::TextureFilter: {
+        auto texture = static_cast<const TextureFilter*>(f);
+        auto normalized =
+            NormalizeTextureFilterParams(texture->sizeX, texture->sizeY, texture->radius);
+        const auto sizeX = normalized.sizeX;
+        const auto sizeY = normalized.sizeY;
+        const auto radius = normalized.radius;
+        const auto frequencyX = TextureSVGFrequency(sizeX);
+        const auto frequencyY = TextureSVGFrequency(sizeY);
+        const auto effectiveRadius = sizeX > 0.0f && sizeY > 0.0f ? radius : 0.0f;
+        // Preserve an identity Texture primitive so the HTML round-trip retains the filter type
+        // and editable parameters.
+        std::string i = std::to_string(si++);
+        std::string noiseId = "textureNoise" + i;
+        _defs->openTag("feTurbulence");
+        _defs->addAttr("baseFrequency",
+                       FloatToString(frequencyX) + " " + FloatToString(frequencyY));
+        _defs->addAttr("type", "fractalNoise");
+        _defs->addAttr("numOctaves", "3");
+        _defs->addAttr("seed", std::to_string(TextureSVGSeed(texture->seed)));
+        _defs->addAttr("data-pagx-seed", std::to_string(texture->seed));
+        _defs->addAttr("data-pagx-size-x", FloatToString(sizeX));
+        _defs->addAttr("data-pagx-size-y", FloatToString(sizeY));
+        _defs->addAttr("data-pagx-clip-to-shape", texture->clipToShape ? "true" : "false");
+        _defs->addAttr("result", noiseId);
+        _defs->closeTagSelfClosing();
+
+        std::string displacedId = "textureDisplaced" + i;
+        _defs->openTag("feDisplacementMap");
+        _defs->addAttr("in", currentInput);
+        _defs->addAttr("in2", noiseId);
+        _defs->addAttr("scale", FloatToString(2.0f * effectiveRadius));
+        _defs->addAttr("xChannelSelector", "R");
+        _defs->addAttr("yChannelSelector", "G");
+        _defs->addAttr("result", displacedId);
+        _defs->closeTagSelfClosing();
+        if (texture->clipToShape) {
+          std::string clippedId = "textureClipped" + i;
+          _defs->openTag("feComposite");
+          _defs->addAttr("in", displacedId);
+          _defs->addAttr("in2", currentInput);
+          _defs->addAttr("operator", "atop");
+          _defs->addAttr("result", clippedId);
+          _defs->closeTagSelfClosing();
+          currentInput = clippedId;
+        } else {
+          currentInput = displacedId;
+        }
+        alphaDirty = true;
         break;
       }
       default:
