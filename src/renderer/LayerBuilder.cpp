@@ -812,7 +812,8 @@ struct TextRuntimeTarget : RuntimeTarget {
   static bool IsShapingChannel(const std::string& channel) {
     return channel == "text" || channel == "fontFamily" || channel == "fontStyle" ||
            channel == "fontSize" || channel == "letterSpacing" || channel == "tracking" ||
-           channel == "baselineShift" || channel == "fauxBold" || channel == "fauxItalic";
+           channel == "baselineShift" || channel == "firstBaseLine" || channel == "fauxBold" ||
+           channel == "fauxItalic";
   }
 
   bool apply(const std::string& channel, const KeyValue& value, float mix) override {

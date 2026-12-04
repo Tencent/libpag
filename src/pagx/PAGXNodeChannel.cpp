@@ -572,6 +572,7 @@ static std::vector<ChannelDef> BuildTextFields() {
       FIELD_FLOAT(Text, "letterSpacing", letterSpacing, AnimLayout),
       FIELD_FLOAT(Text, "tracking", tracking, AnimLayout),
       FIELD_FLOAT(Text, "baselineShift", baselineShift, AnimLayout),
+      FIELD_FLOAT(Text, "firstBaseLine", firstBaseLine, AnimLayout),
       FIELD_BOOL(Text, "fauxBold", fauxBold, AnimLayout),
       FIELD_BOOL(Text, "fauxItalic", fauxItalic, AnimLayout),
       FIELD_ENUM(Text, "textAnchor", textAnchor, Layout, TextAnchor),

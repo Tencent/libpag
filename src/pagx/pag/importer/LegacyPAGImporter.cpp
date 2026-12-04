@@ -353,6 +353,23 @@ static void MigrateSourceTextAnimation(ConvertState* state, pag::TextLayer* lega
                             &pag::TextDocument::fauxBold);
   AddSourceTextFieldChannel(document, textObject, "fauxItalic", documents,
                             &pag::TextDocument::fauxItalic);
+  // The first baseline is stored box-relative in PAGX (the legacy document keeps it in layer
+  // space), so convert it per keyframe; the box size can change between documents.
+  if (!documents.empty() && documents.front().second->boxText) {
+    std::vector<pag::Frame> baselineTimes = {};
+    std::vector<float> firstBaseLines = {};
+    for (const auto& entry : documents) {
+      auto* entryDocument = entry.second;
+      baselineTimes.push_back(entry.first);
+      if (entryDocument->direction == pag::TextDirection::Vertical) {
+        firstBaseLines.push_back(entryDocument->boxTextPos.x + entryDocument->boxTextSize.x -
+                                 entryDocument->firstBaseLine);
+      } else {
+        firstBaseLines.push_back(entryDocument->firstBaseLine - entryDocument->boxTextPos.y);
+      }
+    }
+    AddSourceTextHoldChannel(document, textObject, "firstBaseLine", baselineTimes, firstBaseLines);
+  }
   if (!textObject->channels.empty()) {
     state->currentAnimation->objects.push_back(textObject);
   }

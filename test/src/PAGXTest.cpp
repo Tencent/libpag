@@ -2810,6 +2810,82 @@ PAGX_TEST(PAGXTest, LegacyPointTextKeepsPunctuationAdvance) {
   EXPECT_LT(sr.positions[4].x, lr.positions[4].x - 20.0f);
 }
 
+/**
+ * Test case: animating the Text firstBaseLine channel moves the box layout. Legacy source-text
+ * animation can change only the document baseline (font size and leading stay put), which migrates
+ * as this channel; the shared TextHolder must feed the new value into the next re-layout.
+ */
+PAGX_TEST(PAGXTest, FirstBaseLineChannelRelayoutsTextBox) {
+  auto doc = pagx::PAGXDocument::Make(100, 200);
+  auto* layer = doc->makeNode<pagx::Layer>("L");
+  layer->width = 100;
+  layer->height = 200;
+  doc->layers.push_back(layer);
+  auto* box = doc->makeNode<pagx::TextBox>("box");
+  box->width = 100;
+  box->height = 200;
+  box->typesetting = pagx::Typesetting::Legacy;
+  box->lineHeight = 30;
+  auto* text = doc->makeNode<pagx::Text>("t");
+  text->text = "A";
+  text->fontSize = 20;
+  text->firstBaseLine = 30;
+  auto* fill = doc->makeNode<pagx::Fill>();
+  auto* solid = doc->makeNode<pagx::SolidColor>();
+  solid->color = {0.0f, 0.0f, 0.0f, 1.0f};
+  fill->color = solid;
+  box->elements.push_back(text);
+  box->elements.push_back(fill);
+  layer->contents.push_back(box);
+
+  auto* anim = doc->makeNode<pagx::Animation>("a");
+  anim->duration = 10;
+  anim->frameRate = 10;
+  doc->animations.push_back(anim);
+  auto* object = doc->makeNode<pagx::AnimationObject>();
+  object->target = "t";
+  anim->objects.push_back(object);
+  auto* channel = doc->makeNode<pagx::TypedChannel<float>>();
+  channel->name = "firstBaseLine";
+  channel->keyframes.push_back({0, 30.0f, pagx::KeyframeInterpolationType::Hold, {}, {}});
+  channel->keyframes.push_back({5, 130.0f, pagx::KeyframeInterpolationType::Hold, {}, {}});
+  object->channels.push_back(channel);
+
+  auto scene = pagx::PAGScene::Make(doc);
+  ASSERT_TRUE(scene != nullptr);
+  auto surface = pagx::PAGSurface::MakeOffscreen(100, 200);
+  ASSERT_TRUE(surface != nullptr);
+  auto timeline = std::static_pointer_cast<pagx::PAGAnimation>(scene->getDefaultTimeline());
+  ASSERT_TRUE(timeline != nullptr);
+
+  auto inkTop = [&](int64_t deltaUs) {
+    timeline->advanceAndApply(deltaUs);
+    scene->advanceAndApply(deltaUs);
+    if (!scene->draw(surface)) {
+      return -1;
+    }
+    std::vector<uint8_t> pixels(100 * 200 * 4, 0);
+    if (!surface->readPixels(pixels.data(), 100 * 4)) {
+      return -1;
+    }
+    for (int y = 0; y < 200; y++) {
+      for (int x = 0; x < 100; x++) {
+        if (pixels[(static_cast<size_t>(y) * 100 + x) * 4 + 3] > 0) {
+          return y;
+        }
+      }
+    }
+    return 200;
+  };
+
+  auto before = inkTop(0);
+  ASSERT_GE(before, 0);
+  // Frame 5 at 10 fps holds firstBaseLine 130, so the single line moves down about 100 pixels.
+  auto after = inkTop(5 * 100000);
+  ASSERT_GE(after, 0);
+  EXPECT_GT(after, before + 50);
+}
+
 PAGX_TEST(PAGXTest, LegacyTypesettingShrinksToFit) {
   // Legacy box typesetting shrinks the font one pixel at a time until the text fits the box; the
   // standard mode keeps the authored size and lets the text overflow.

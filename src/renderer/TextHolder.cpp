@@ -114,6 +114,19 @@ void TextHolder::apply(Text* node, const std::string& channel, const KeyValue& v
       return;
     }
     params.baselineShift = mixed;
+  } else if (channel == "firstBaseLine") {
+    // Like baselineShift, the first baseline is a container-level layout parameter taken from the
+    // first Text, so it updates the holder's params.
+    const auto* v = std::get_if<float>(&value);
+    if (v == nullptr) {
+      return;
+    }
+    // firstBaseLine is unset (NaN) for point text, so take the first written value as-is.
+    auto mixed = std::isnan(params.firstBaseLine) ? *v : MixFloat(params.firstBaseLine, *v, mix);
+    if (mixed == params.firstBaseLine) {
+      return;
+    }
+    params.firstBaseLine = mixed;
   } else if (channel == "text") {
     const auto* v = std::get_if<std::string>(&value);
     if (v == nullptr || *v == glyph.text) {
