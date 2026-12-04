@@ -242,6 +242,24 @@ python3 tools/anim_coverage.py --check
 
 **评测口径**：`run.js` 只在 `[0, duration)` 内取 8 个样本，因此上表右侧的分歧不会被采样到；这条不变式是它的替代守卫。
 
+## 9b. 支持限制：残余滤镜阶段与动画阶段的先后
+
+CSS 只有两种位置能承载"某一帧不重写"的滤镜阶段（blend、内阴影这类，记为 residual）：
+
+- **外层包装**（宿主父级）：阶段作用在"已过宿主 filter"的子树之上，效果等同 autohor 顺序的**最后**；
+- **内层包装**（宿主内容外层，`inset:0`）：阶段先于宿主的 `filter` 应用，等同 authored 顺序的**最前**。
+
+因此能精确表达的只有两种 authored 链：
+
+| authored 链 | 路由 | 用例 |
+|---|---|---|
+| residual → 动画阶段 | 内层包装 | `single/01`、`filter/13` |
+| 动画阶段 → residual | 外层包装 | `single/02`、`composite/08` |
+
+**已知限制（不可表达）**：residual 与动画阶段**交错**（如 Blend → Blur → InnerShadow）时，一组盒子只能把整组放在链首或链尾，任一种都会改变 authored 顺序。当前实现退回外层包装，即链尾，**不宣称与运行时等价**；这条不是靠加密 stop 或补偿层规避的对象。
+
+另有两条形态限制（满足才走内层）：宿主必须是**绝对定位的 div**，且自身 style **不含 padding**（`inset:0` 相对 padding box 解析，带 padding 会整体偏移内容）。不满足时同样退回外层。
+
 ## 10. single/ · 单缺陷最小构造
 
 `single/` 目录存放只含一个缺陷形状的最小构造，与 `composite/`（多个缺陷相互作用）相对；两者都并入正式覆盖统计与全量评测：
