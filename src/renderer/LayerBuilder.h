@@ -142,6 +142,18 @@ struct RuntimeTarget {
   std::unordered_map<std::string, RuntimeReader> readers = {};
 };
 
+// A layer masked by an inverted mask whose source may render empty (for example an empty
+// editable text). An empty inverted matte is fully transparent, so the host must render unclipped;
+// tgfx's empty-inverse clip path can instead hide it, so the runtime clears the mask while the
+// source has empty bounds and restores it once content appears.
+struct InvertedMaskEntry {
+  const Node* hostNode = nullptr;
+  const Node* maskNode = nullptr;
+  std::shared_ptr<tgfx::Layer> host = nullptr;
+  std::shared_ptr<tgfx::Layer> mask = nullptr;
+  bool applied = true;
+};
+
 struct RuntimeBinding {
   // Sequence frame scheduling (spec 6.6.1): each entry pairs a sequence-driven pattern with its
   // player. The scene refreshes the pattern image from the player before every draw, using the
@@ -370,6 +382,52 @@ struct RuntimeBinding {
     }
   }
 
+  // Registers a host layer whose inverted mask must be dropped while the mask source renders
+  // empty. Replaces any existing entry for the host so in-place refreshes stay 1:1.
+  void setInvertedMask(const Node* hostNode, const Node* maskNode,
+                       std::shared_ptr<tgfx::Layer> host, std::shared_ptr<tgfx::Layer> mask) {
+    if (hostNode == nullptr || host == nullptr || mask == nullptr) {
+      return;
+    }
+    for (auto& entry : invertedMasks) {
+      if (entry.hostNode == hostNode) {
+        entry.maskNode = maskNode;
+        entry.host = std::move(host);
+        entry.mask = std::move(mask);
+        entry.applied = true;
+        return;
+      }
+    }
+    invertedMasks.push_back({hostNode, maskNode, std::move(host), std::move(mask), true});
+  }
+
+  // Removes the inverted-mask registration for a host whose mask was cleared.
+  void clearInvertedMask(const Node* hostNode) {
+    for (auto it = invertedMasks.begin(); it != invertedMasks.end();) {
+      if (it->hostNode == hostNode) {
+        it = invertedMasks.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
+  // Drops or restores inverted masks based on the mask source's current bounds. An empty source
+  // means the inverse matte covers nothing, so the host must render without a clip.
+  void updateInvertedMasks() {
+    for (auto& entry : invertedMasks) {
+      if (entry.host == nullptr || entry.mask == nullptr) {
+        continue;
+      }
+      bool shouldApply = !entry.mask->getBounds().isEmpty();
+      if (shouldApply == entry.applied) {
+        continue;
+      }
+      entry.host->setMask(shouldApply ? entry.mask : nullptr);
+      entry.applied = shouldApply;
+    }
+  }
+
   // Registers a TextHolder that owns the runtime text objects for a text layout source. Holders
   // are flushed once per draw so ViewModel/Animation-driven text-shaping changes reshape at most
   // once per frame instead of on every channel write.
@@ -426,6 +484,9 @@ struct RuntimeBinding {
   // the builder attaches a MotionBlurLayerFilter so the animation driver can reset and feed the
   // previous-frame transform without scanning every target.
   std::unordered_map<const Node*, RuntimeTarget*> motionBlurTargets = {};
+
+  // Inverted-mask hosts in this binding whose mask source can render empty at runtime.
+  std::vector<InvertedMaskEntry> invertedMasks = {};
 };
 
 /**

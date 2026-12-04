@@ -260,6 +260,9 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
   // Rebuilds the flat `textHolders` list from the current runtime tree. Called at the end of
   // buildRuntimeTree and after refreshNodes so the list stays in sync with the binding state.
   void collectTextHolders();
+  // Drops or restores inverted masks whose source currently renders empty (an empty inverse
+  // matte leaves the host fully visible). Runs after the per-frame text/sequence flushes.
+  void updateInvertedMasks();
   void clearAllViewModelsDirty();
   static void ClearCompositionTreeDirty(PAGComposition* comp);
 

@@ -6721,6 +6721,111 @@ PAGX_TEST(PAGXTest, MotionBlurSamplesPreviousFrameTransform) {
 }
 
 /**
+ * Test case: an inverted mask whose source renders empty leaves the host fully visible. tgfx's
+ * empty-inverse clip can hide the host instead, so the scene drops the mask while the source
+ * bounds are empty and restores it once animated content fills the source.
+ */
+PAGX_TEST(PAGXTest, EmptyInvertedMaskLeavesHostVisible) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+
+  auto* solid = doc->makeNode<pagx::Layer>("solid");
+  solid->width = 100;
+  solid->height = 100;
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->size = {100, 100};
+  solid->contents.push_back(rect);
+  auto* solidFill = doc->makeNode<pagx::Fill>();
+  auto* solidColor = doc->makeNode<pagx::SolidColor>();
+  solidColor->color = {1.0f, 0.0f, 0.0f, 1.0f};
+  solidFill->color = solidColor;
+  solid->contents.push_back(solidFill);
+
+  // Zero-sized mask rectangle: the mask layer starts with empty bounds.
+  auto* mask = doc->makeNode<pagx::Layer>("mask");
+  auto* maskRect = doc->makeNode<pagx::Rectangle>("maskRect");
+  maskRect->position = {25, 25};
+  maskRect->size = {0, 0};
+  mask->contents.push_back(maskRect);
+  auto* maskFill = doc->makeNode<pagx::Fill>();
+  auto* maskColor = doc->makeNode<pagx::SolidColor>();
+  maskColor->color = {0.0f, 0.0f, 0.0f, 1.0f};
+  maskFill->color = maskColor;
+  mask->contents.push_back(maskFill);
+
+  doc->layers.push_back(solid);
+  doc->layers.push_back(mask);
+  solid->mask = mask;
+  solid->maskType = pagx::MaskType::AlphaInverted;
+
+  // Grow the mask rectangle from 0 to 50 across the first 10 frames.
+  auto* anim = doc->makeNode<pagx::Animation>("anim");
+  anim->duration = 60;
+  anim->frameRate = 60;
+  doc->animations.push_back(anim);
+  auto* object = doc->makeNode<pagx::AnimationObject>();
+  object->target = "maskRect";
+  anim->objects.push_back(object);
+  auto* width = doc->makeNode<pagx::TypedChannel<float>>();
+  width->name = "size.width";
+  width->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  width->keyframes.push_back({10, 50.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  width->keyframes.push_back({20, 50.0f, pagx::KeyframeInterpolationType::Hold, {}, {}});
+  object->channels.push_back(width);
+  auto* height = doc->makeNode<pagx::TypedChannel<float>>();
+  height->name = "size.height";
+  height->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  height->keyframes.push_back({10, 50.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  height->keyframes.push_back({20, 50.0f, pagx::KeyframeInterpolationType::Hold, {}, {}});
+  object->channels.push_back(height);
+
+  doc->applyLayout();
+  auto scene = pagx::PAGScene::Make(doc);
+  ASSERT_TRUE(scene != nullptr);
+  auto surface = pagx::PAGSurface::MakeOffscreen(100, 100);
+  ASSERT_TRUE(surface != nullptr);
+  auto solidLayer = scene->mutableBinding()->get<tgfx::Layer>(solid);
+  ASSERT_TRUE(solidLayer != nullptr);
+  auto timeline = std::static_pointer_cast<pagx::PAGAnimation>(scene->getDefaultTimeline());
+  ASSERT_TRUE(timeline != nullptr);
+
+  auto advanceAndDraw = [&](int64_t deltaUs) {
+    timeline->advanceAndApply(deltaUs);
+    scene->advanceAndApply(deltaUs);
+    return scene->draw(surface);
+  };
+  auto countVisible = [&surface]() {
+    std::vector<uint8_t> pixels(100 * 100 * 4, 0);
+    if (!surface->readPixels(pixels.data(), 100 * 4)) {
+      return -1;
+    }
+    int visible = 0;
+    for (size_t i = 3; i < pixels.size(); i += 4) {
+      if (pixels[i] > 0) {
+        visible++;
+      }
+    }
+    return visible;
+  };
+
+  // Empty inverted matte: the host renders unclipped.
+  ASSERT_TRUE(advanceAndDraw(0));
+  EXPECT_EQ(solidLayer->mask(), nullptr);
+  EXPECT_EQ(countVisible(), 100 * 100);
+
+  // Content grows into the mask source: the matte applies again and punches a hole in the host.
+  ASSERT_TRUE(advanceAndDraw(10 * 16667));
+  EXPECT_NE(solidLayer->mask(), nullptr);
+  auto withMask = countVisible();
+  EXPECT_GT(withMask, 5000);
+  EXPECT_LT(withMask, 100 * 100);
+
+  // Shrinking back to empty restores the fully visible state.
+  ASSERT_TRUE(advanceAndDraw(-10 * 16667));
+  EXPECT_EQ(solidLayer->mask(), nullptr);
+  EXPECT_EQ(countVisible(), 100 * 100);
+}
+
+/**
  * Test case: Text.x and Text.y channels write the tgfx Text position, blending with mix.
  */
 PAGX_TEST(PAGXTest, ChannelTextPosition) {

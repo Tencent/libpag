@@ -255,6 +255,10 @@ class PAGComposition : public PAGLayer {
   // composition tree every frame.
   void collectTextHolders(std::vector<std::shared_ptr<TextHolder>>& out) const;
 
+  // Drops or restores inverted masks in this composition and its descendants according to the
+  // mask source's current bounds: an empty inverse matte leaves the host fully visible.
+  void updateInvertedMasks();
+
   friend class PAGScene;
 };
 

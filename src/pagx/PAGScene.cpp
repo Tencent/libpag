@@ -523,6 +523,7 @@ bool PAGScene::draw(const std::shared_ptr<PAGSurface>& surface, bool autoClear) 
   flushDataBinds();
   flushTextHolders();
   flushSequenceFrames();
+  updateInvertedMasks();
   auto& drawable = surface->drawable;
   auto device = drawable->getDevice();
   if (device == nullptr) {
@@ -720,6 +721,12 @@ void PAGScene::collectTextHolders() {
   textHolders.clear();
   if (_rootComposition != nullptr) {
     _rootComposition->collectTextHolders(textHolders);
+  }
+}
+
+void PAGScene::updateInvertedMasks() {
+  if (_rootComposition != nullptr) {
+    _rootComposition->updateInvertedMasks();
   }
 }
 

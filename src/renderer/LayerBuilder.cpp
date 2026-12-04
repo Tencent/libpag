@@ -160,6 +160,13 @@ namespace pagx {
 void RuntimeBinding::remove(const Node* node) {
   targets.erase(node);
   motionBlurTargets.erase(node);
+  for (auto it = invertedMasks.begin(); it != invertedMasks.end();) {
+    if (it->hostNode == node || it->maskNode == node) {
+      it = invertedMasks.erase(it);
+    } else {
+      ++it;
+    }
+  }
   std::vector<std::shared_ptr<TextHolder>> stillAlive;
   for (auto& holder : textHolders) {
     if (holder != nullptr && !holder->removeNode(node)) {
@@ -1069,7 +1076,7 @@ class LayerBuilderContext {
       layerTarget->initTransform(layerPos.x, layerPos.y, ToTGFX(BuildLayerEffectiveMatrix(node)));
     }
     if (node->mask != nullptr) {
-      _pendingMasks.emplace_back(layer, node->mask, ToTGFXMaskType(node->maskType));
+      _pendingMasks.emplace_back(layer, node, node->mask, ToTGFXMaskType(node->maskType));
       resolvePendingMasks();
       resolvePendingDisplacementMaps();
     }
@@ -1313,7 +1320,7 @@ class LayerBuilderContext {
   }
 
   void resolvePendingMasks() {
-    for (const auto& [layer, maskPagx, maskType] : _pendingMasks) {
+    for (const auto& [layer, hostPagx, maskPagx, maskType] : _pendingMasks) {
       auto it = _tgfxLayersByPagxLayer.find(maskPagx);
       if (it != _tgfxLayersByPagxLayer.end() && !it->second.empty()) {
         auto maskLayer = it->second.front();
@@ -1330,6 +1337,13 @@ class LayerBuilderContext {
         }
         host->setMask(maskLayer);
         host->setMaskType(maskType);
+        if (maskType == tgfx::LayerMaskType::AlphaInverted ||
+            maskType == tgfx::LayerMaskType::LuminanceInverted ||
+            maskType == tgfx::LayerMaskType::ContourInverted) {
+          // An empty inverse matte must leave the host fully visible; tgfx's empty-inverse clip
+          // can hide it instead, so the scene drops the mask while the source renders empty.
+          _result.binding.setInvertedMask(hostPagx, maskPagx, host, maskLayer);
+        }
       }
     }
     _pendingMasks.clear();
@@ -1486,7 +1500,7 @@ class LayerBuilderContext {
 
       // Queue mask to be applied in second pass.
       if (node->mask != nullptr) {
-        _pendingMasks.emplace_back(layer, node->mask, ToTGFXMaskType(node->maskType));
+        _pendingMasks.emplace_back(layer, node, node->mask, ToTGFXMaskType(node->maskType));
       }
       // Whole-path layer masks (spec 7.6) attach directly: the combined clip path is
       // self-contained (no cross-layer references), so unlike track mattes it needs no second
@@ -3244,6 +3258,11 @@ class LayerBuilderContext {
   }
 
   void applyLayerAttributes(const Layer* node, tgfx::Layer* layer) {
+    // A refresh that cleared the mask must drop any inverted-mask registration for this host;
+    // otherwise the per-frame pass could restore the stale mask when the old source has content.
+    if (node->mask == nullptr) {
+      _result.binding.clearInvertedMask(node);
+    }
     layer->setVisible(node->visible);
     layer->setAlpha(node->alpha);
     if (node->blendMode != BlendMode::Normal) {
@@ -5485,7 +5504,8 @@ class LayerBuilderContext {
   };
   std::unordered_map<PathCacheKey, tgfx::Path, PathCacheHash> _scaledPathCache = {};
   LayerBuildResult _result = {};
-  std::vector<std::tuple<std::shared_ptr<tgfx::Layer>, const Layer*, tgfx::LayerMaskType>>
+  std::vector<
+      std::tuple<std::shared_ptr<tgfx::Layer>, const Layer*, const Layer*, tgfx::LayerMaskType>>
       _pendingMasks = {};
   // The mask-path layer attached to each target that carries Layer.maskPaths, so a track matte
   // on the same target can chain onto it (see resolvePendingMasks).

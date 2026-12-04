@@ -128,6 +128,17 @@ void PAGComposition::apply(float mix) {
   PAGLayer::apply(mix);
 }
 
+void PAGComposition::updateInvertedMasks() {
+  if (binding != nullptr) {
+    binding->updateInvertedMasks();
+  }
+  for (auto& child : children) {
+    if (child != nullptr && child->layerType() == LayerType::Composition) {
+      static_cast<PAGComposition*>(child.get())->updateInvertedMasks();
+    }
+  }
+}
+
 void PAGComposition::propagateTimeLock(double parentClockSeconds, bool insideLockedInstance) {
   // Time-lock propagation (spec 6.3): a locked instance derives its child time from the
   // parent clock and positions every animation timeline it owns (state-machine timelines keep
