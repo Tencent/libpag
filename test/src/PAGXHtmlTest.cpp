@@ -3955,10 +3955,10 @@ CLI_TEST(PAGXHtmlTest, AnimationKeyframeBoundaryHold) {
   // extend the first/last key values; they do not subtract the layout slot from either value.
   EXPECT_NE(sliderTag.find("left:20px"), std::string::npos) << sliderTag;
   EXPECT_NE(html.find("@keyframes pagx_slider_1 {\n"
-                      "  0% { transform: translate(100px, 0px); }\n"
-                      "  25% { transform: translate(100px, 0px); }\n"
-                      "  75% { transform: translate(300px, 0px); }\n"
-                      "  100% { transform: translate(300px, 0px); }\n"
+                      "  0% { --pagx_slider_1-x: 100px; }\n"
+                      "  25% { --pagx_slider_1-x: 100px; }\n"
+                      "  75% { --pagx_slider_1-x: 300px; }\n"
+                      "  100% { --pagx_slider_1-x: 300px; }\n"
                       "}"),
             std::string::npos);
   EXPECT_NE(sliderTag.find("2s linear infinite"), std::string::npos);
@@ -3997,20 +3997,32 @@ CLI_TEST(PAGXHtmlTest, AnimationLayerTranslationXY) {
   EXPECT_NE(sliderTag.find("left:20px"), std::string::npos);
   EXPECT_NE(sliderTag.find("top:50px"), std::string::npos);
 
-  auto sliderRule = KeyframesRuleNamed(html, AnimationNameOfTag(sliderTag));
-  ASSERT_FALSE(sliderRule.empty()) << html;
-  EXPECT_NE(RuleStopAt(sliderRule, "0%").find("transform: translate(20px, 50px); }"),
+  // Each axis keeps its own keys: x turns at 50%, y bumps at 25%, and the element's one transform
+  // composes the two registered properties.
+  EXPECT_NE(html.find("@keyframes pagx_slider_0 {\n"
+                      "  0% { --pagx_slider_0-x: 20px; }\n"
+                      "  50% { --pagx_slider_0-x: 360px; }\n"
+                      "  100% { --pagx_slider_0-x: 20px; }\n"
+                      "}"),
             std::string::npos)
-      << sliderRule;
-  EXPECT_NE(RuleStopAt(sliderRule, "25%").find("transform: translate(190px, 80px); }"),
+      << html;
+  EXPECT_NE(html.find("@keyframes pagx_slider_1 {\n"
+                      "  0% { --pagx_slider_1-y: 50px; }\n"
+                      "  25% { --pagx_slider_1-y: 80px; }\n"
+                      "  50% { --pagx_slider_1-y: 50px; }\n"
+                      "  100% { --pagx_slider_1-y: 50px; }\n"
+                      "}"),
             std::string::npos)
-      << sliderRule;
-  EXPECT_NE(RuleStopAt(sliderRule, "50%").find("transform: translate(360px, 50px); }"),
+      << html;
+  EXPECT_NE(sliderTag.find("transform:translate(var(--pagx_slider_0-x, 0), "
+                           "var(--pagx_slider_1-y, 0))"),
             std::string::npos)
-      << sliderRule;
-  EXPECT_NE(RuleStopAt(sliderRule, "100%").find("transform: translate(20px, 50px); }"),
+      << sliderTag;
+  EXPECT_NE(sliderTag.find("animation:pagx_slider_0 2s linear infinite, "
+                           "pagx_slider_1 2s linear infinite"),
             std::string::npos)
-      << sliderRule;
+      << sliderTag;
+
 }
 
 // With a layout constraint, CSS left is the generated layout slot. Keyframe translation must
@@ -4596,10 +4608,17 @@ CLI_TEST(PAGXHtmlTest, AnimationMixedEasingSplitsTheRule) {
   auto declEnd = tag.find_first_of(";\"", declPos);
   std::string decl =
       tag.substr(declPos, declEnd == std::string::npos ? std::string::npos : declEnd - declPos);
-  // One comma-separated list, each entry with its own curve (the bezier's own commas do not count).
+  // One comma-separated list of linear shorthands: each rule declares the curve of its own segments
+  // on the stops, so the two groups need not agree on one rule-wide easing.
   EXPECT_EQ(CountOccurrences(decl, ", pagx_"), 1u) << decl;
-  EXPECT_NE(decl.find("cubic-bezier(0.42, 0, 0.58, 1)"), std::string::npos) << decl;
-  EXPECT_NE(decl.find("linear"), std::string::npos) << decl;
+  EXPECT_EQ(decl.find("cubic-bezier"), std::string::npos) << decl;
+  EXPECT_EQ(CountOccurrences(decl, "linear"), 2u) << decl;
+  // The alpha rule keeps its curve on the stop that starts the eased segment.
+  auto alphaStop = KeyframeStopOf(html, "id=\"splitBox\"", "0%");
+  ASSERT_FALSE(alphaStop.empty()) << html;
+  EXPECT_NE(alphaStop.find("animation-timing-function: cubic-bezier(0.42, 0, 0.58, 1)"),
+            std::string::npos)
+      << alphaStop;
   // The opacity rule needs only the alpha keys, and the transform rule keeps x's own three keys:
   // nothing is sampled.
   EXPECT_EQ(CountOccurrences(html, "opacity:"), 2u) << html;
@@ -5536,6 +5555,56 @@ CLI_TEST(PAGXHtmlTest, AnimationMaskPathInsideGroupKeepsTheGroupMatrix) {
   EXPECT_NE(shifted.find("transform=\"matrix(1,0,0,1,40,0)\""), std::string::npos) << shifted;
 }
 
+// A RoundCorner rewrites the tag of the shape it rounds, so its object and the shape's own geometry
+// object have to land in one bundle whichever of them is authored first. Keyed by two ids the tag
+// keeps only one of them, and the other rule drives an element that does not exist.
+static std::string RoundCornerAndShapeOrderXml(bool modifierFirst) {
+  std::string modifierObject = R"(<Object target="corner">
+          <Channel name="radius" type="float">
+            <Key time="0" value="8" interpolation="linear"/>
+            <Key time="60" value="30"/>
+          </Channel>
+        </Object>)";
+  std::string shapeObject = R"(<Object target="card">
+          <Channel name="size.width" type="float">
+            <Key time="0" value="120" interpolation="linear"/>
+            <Key time="60" value="160"/>
+          </Channel>
+        </Object>)";
+  return std::string(R"(<pagx width="320" height="200">
+    <Layer left="0" right="0" top="0" bottom="0">
+      <Rectangle id="card" position="160,100" size="120,80"/>
+      <RoundCorner id="corner" radius="8"/>
+      <Fill color="#9333EA"/>
+    </Layer>
+    <Animations>
+      <Animation id="a" duration="60" frameRate="60" loop="once">)") +
+         (modifierFirst ? modifierObject + shapeObject : shapeObject + modifierObject) + R"(
+      </Animation>
+    </Animations>
+  </pagx>)";
+}
+
+CLI_TEST(PAGXHtmlTest, AnimationRoundCornerSharesOneRuleWhateverTheObjectOrder) {
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  std::string stops[2];
+  for (int order = 0; order < 2; ++order) {
+    auto html = LoadXMLAndConvert(RoundCornerAndShapeOrderXml(order == 0), options);
+    ASSERT_FALSE(html.empty());
+    EXPECT_EQ(CountOccurrences(html, "@keyframes "), static_cast<size_t>(1)) << html;
+    auto tag = FindTagContaining(html, "id=\"corner\"");
+    ASSERT_FALSE(tag.empty()) << html;
+    auto rule = KeyframesRuleNamed(html, AnimationNameOfTag(tag));
+    ASSERT_FALSE(rule.empty()) << html;
+    // The rule name follows the id the tag ended up with, so only the stops are comparable.
+    stops[order] = rule.substr(rule.find('\n'));
+    EXPECT_NE(stops[order].find("d: path("), std::string::npos) << stops[order];
+  }
+  EXPECT_EQ(stops[0], stops[1]);
+
+}
+
 // A painted Path's point channels move the shape itself, so the frame rewrites `d`. Clipping the
 // static outline to the new geometry would leave only their intersection painted.
 CLI_TEST(PAGXHtmlTest, AnimationPathPointsRewriteDInsteadOfClipping) {
@@ -5660,8 +5729,189 @@ CLI_TEST(PAGXHtmlTest, SampledRuleKeepsALinearShorthand) {
   ASSERT_NE(declStart, std::string::npos) << tag;
   auto decl = tag.substr(declStart);
   EXPECT_NE(decl.find("linear"), std::string::npos) << decl;
-  // The sampled stops carry no curve of their own, so nothing may be left of the authored beziers.
-  EXPECT_EQ(html.find("cubic-bezier"), std::string::npos) << html;
+  // The sampled stops carry no curve of their own, so nothing may be left of the authored beziers in
+  // this rule. Asserting it per rule keeps an eased segment that is *not* sampled legal.
+  auto rule = KeyframesRuleNamed(html, AnimationNameOfTag(tag));
+  ASSERT_FALSE(rule.empty()) << html;
+  EXPECT_EQ(rule.find("cubic-bezier"), std::string::npos) << rule;
+  EXPECT_EQ(rule.find("animation-timing-function"), std::string::npos) << rule;
+}
+
+// Sampling one segment of a rule must not flatten the segment beside it: only the stops inside a
+// sampled span fall back to linear, every other stop declares its own curve. The two channels are a
+// pose and a skew, which stay on the shared `transform` rule (the per-axis tracks cover x/y only).
+CLI_TEST(PAGXHtmlTest, SampledSegmentKeepsTheCurveOfItsNeighbour) {
+  const char* xml = R"(<pagx width="320" height="200">
+    <Layer id="twoLegs" x="120" y="100" width="80" height="60" anchor="40,30">
+      <Rectangle position="40,30" size="80,60"/>
+      <Fill color="#1D4ED8"/>
+    </Layer>
+    <Animations>
+      <Animation id="legs" duration="60" frameRate="60" loop="once">
+        <Object target="twoLegs">
+          <Channel name="rotation.z" type="float">
+            <Key time="0" value="0" interpolation="bezier" bezierOut="0.42,0"/>
+            <Key time="30" value="60" interpolation="bezier" bezierIn="0.58,1" bezierOut="0.42,0"/>
+            <Key time="60" value="120" bezierIn="0.58,1"/>
+          </Channel>
+          <Channel name="skew.x" type="float">
+            <Key time="0" value="0" interpolation="linear"/>
+            <Key time="30" value="10"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadXMLAndConvert(xml, options);
+  ASSERT_FALSE(html.empty());
+  auto start = KeyframeStopOf(html, "id=\"twoLegs\"", "0%");
+  auto middle = KeyframeStopOf(html, "id=\"twoLegs\"", "50%");
+  ASSERT_FALSE(start.empty()) << html;
+  ASSERT_FALSE(middle.empty()) << html;
+  // The first segment is sampled (y is linear there), so its stop stays linear.
+  EXPECT_EQ(start.find("animation-timing-function"), std::string::npos) << start;
+  // Nothing samples the second segment, so it keeps the authored curve.
+  EXPECT_NE(middle.find("animation-timing-function: cubic-bezier(0.42, 0, 0.58, 1)"),
+            std::string::npos)
+      << middle;
+}
+
+// Two axes of one translation may ease differently: a single `transform` stop cannot carry both
+// curves, so each axis gets its own registered property and the element composes them. The keys and
+// the per-segment easing stay the authored ones - nothing is sampled onto shared stops.
+CLI_TEST(PAGXHtmlTest, AnimationPoseAxesKeepTheirOwnEasing) {
+  const char* xml = R"(<pagx width="380" height="240">
+    <Layer id="asyncBox" x="30" y="50" width="50" height="40">
+      <Rectangle position="25,20" size="50,40"/>
+      <Fill color="#1D4ED8"/>
+    </Layer>
+    <Animations>
+      <Animation id="asyncPose" duration="60" frameRate="60" loop="once">
+        <Object target="asyncBox">
+          <Channel name="x" type="float">
+            <Key time="0" value="0" interpolation="bezier" bezierOut="0.42,0"/>
+            <Key time="60" value="250" bezierIn="0.58,1"/>
+          </Channel>
+          <Channel name="y" type="float">
+            <Key time="0" value="0" interpolation="linear"/>
+            <Key time="10" value="10" interpolation="linear"/>
+            <Key time="60" value="60"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadXMLAndConvert(xml, options);
+  ASSERT_FALSE(html.empty());
+  // x keeps its two keys and its bezier; y keeps its three keys and stays linear.
+  auto xRule = KeyframesRuleNamed(html, "pagx_asyncBox_0");
+  auto yRule = KeyframesRuleNamed(html, "pagx_asyncBox_1");
+  ASSERT_FALSE(xRule.empty()) << html;
+  ASSERT_FALSE(yRule.empty()) << html;
+  EXPECT_EQ(CountOccurrences(xRule, "-x:"), 2u) << xRule;
+  EXPECT_NE(xRule.find("animation-timing-function: cubic-bezier(0.42, 0, 0.58, 1)"),
+            std::string::npos)
+      << xRule;
+  EXPECT_EQ(CountOccurrences(yRule, "-y:"), 3u) << yRule;
+  EXPECT_EQ(yRule.find("animation-timing-function"), std::string::npos) << yRule;
+  // Nothing is written per stop: the transform only composes the two properties.
+  EXPECT_EQ(html.find("transform: translate("), std::string::npos) << html;
+  auto tag = FindTagContaining(html, "id=\"asyncBox\"");
+  ASSERT_FALSE(tag.empty()) << html;
+  EXPECT_NE(tag.find("transform:translate(var(--pagx_asyncBox_0-x, 0), "
+                     "var(--pagx_asyncBox_1-y, 0))"),
+            std::string::npos)
+      << tag;
+  EXPECT_NE(tag.find("animation:pagx_asyncBox_0 1s linear 1 both, "
+                     "pagx_asyncBox_1 1s linear 1 both"),
+            std::string::npos)
+      << tag;
+}
+
+// A paused mount holds one pose: the track model would keep advancing, so the frozen per-stop rule
+// stays and every stop carries the same value.
+CLI_TEST(PAGXHtmlTest, AnimationPausedMountKeepsOneFrozenPose) {
+  const char* xml = R"(<pagx width="200" height="200">
+    <Resources><Composition id="card" width="60" height="40">
+      <Layer id="slide" x="20" y="20" width="30" height="20">
+        <Rectangle position="15,10" size="30,20"/>
+        <Fill color="#1D4ED8"/>
+      </Layer>
+      <Animations>
+        <Animation id="slideX" duration="60" frameRate="60" loop="once">
+          <Object target="slide">
+            <Channel name="x" type="float">
+              <Key time="0" value="20" interpolation="linear"/>
+              <Key time="60" value="120"/>
+            </Channel>
+          </Object>
+        </Animation>
+      </Animations>
+    </Composition></Resources>
+    <Layer x="0" y="0" width="60" height="40" composition="@card">
+      <Timelines><Animation ref="@slideX" playing="false"/></Timelines>
+    </Layer>
+  </pagx>)";
+
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadXMLAndConvert(xml, options);
+  ASSERT_FALSE(html.empty());
+  // Frozen: no axis track, and the single rule repeats the held pose.
+  EXPECT_EQ(html.find("-x:"), std::string::npos) << html;
+  auto rule = html.find("@keyframes pagx_slide_0 {");
+  ASSERT_NE(rule, std::string::npos) << html;
+  auto ruleEnd = html.find("\n}\n", rule);
+  auto body = html.substr(rule, ruleEnd - rule);
+  // Both stops carry the held pose, so nothing advances when an editor seeks the timeline.
+  EXPECT_EQ(CountOccurrences(body, "translate(0px, 0px)"), 2u) << body;
+}
+
+// CSS rejects a cubic-bezier whose x handle leaves [0, 1], so that segment approximates its curve
+// with `linear()`. The legal segment next to it still declares its own bezier.
+CLI_TEST(PAGXHtmlTest, OutOfRangeBezierKeepsTheLegalSegmentEasing) {
+  const char* xml = R"(<pagx width="320" height="200">
+    <Layer id="bentBox" left="40" top="70" width="80" height="60">
+      <Rectangle position="40,30" size="80,60"/>
+      <Fill color="#1D4ED8"/>
+    </Layer>
+    <Animations>
+      <Animation id="bent" duration="60" frameRate="60" loop="once">
+        <Object target="bentBox">
+          <Channel name="x" type="float">
+            <Key time="0" value="0" interpolation="bezier" bezierOut="1.6,0"/>
+            <Key time="30" value="60" interpolation="bezier" bezierIn="0.2,1" bezierOut="0.42,0"/>
+            <Key time="60" value="120" bezierIn="0.58,1"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadXMLAndConvert(xml, options);
+  ASSERT_FALSE(html.empty());
+  auto start = KeyframeStopOf(html, "id=\"bentBox\"", "0%");
+  auto middle = KeyframeStopOf(html, "id=\"bentBox\"", "50%");
+  ASSERT_FALSE(start.empty()) << html;
+  ASSERT_FALSE(middle.empty()) << html;
+  // The out-of-range segment approximates its curve; the legal one declares its own bezier, and the
+  // track keeps the authored three keys.
+  EXPECT_NE(start.find("animation-timing-function: linear("), std::string::npos) << start;
+  EXPECT_NE(middle.find("animation-timing-function: cubic-bezier(0.42, 0, 0.58, 1)"),
+            std::string::npos)
+      << middle;
+  auto rule =
+      KeyframesRuleNamed(html, AnimationNameOfTag(FindTagContaining(html, "id=\"bentBox\"")));
+  ASSERT_FALSE(rule.empty()) << html;
+  EXPECT_EQ(CountOccurrences(rule, "-x:"), 3u) << rule;
 }
 
 // A 2D matrix channel is the layer's whole transform and its anchor conjugates the affine part, so
@@ -5686,7 +5936,10 @@ CLI_TEST(PAGXHtmlTest, AnimationMatrixChannelMathsTheAnchor) {
 
 // CSS rejects a cubic-bezier whose x handle leaves [0, 1] and drops the whole declaration with it,
 // while the runtime plays the curve: such a segment has to be sampled rather than emitted as-is.
-CLI_TEST(PAGXHtmlTest, OutOfRangeBezierIsSampledInsteadOfEmitted) {
+// CSS rejects a cubic-bezier whose x handles leave [0, 1] and drops the whole animation, while the
+// runtime plays the curve. The segment keeps its two keys and the curve moves into a `linear()`
+// timing function, so the stop count no longer grows with the sampling.
+CLI_TEST(PAGXHtmlTest, OutOfRangeBezierKeepsItsTwoKeys) {
   const char* xml = R"(<pagx width="320" height="200">
     <Layer id="overshoot" left="40" top="70" width="80" height="60">
       <Rectangle position="40,30" size="80,60"/>
@@ -5714,8 +5967,12 @@ CLI_TEST(PAGXHtmlTest, OutOfRangeBezierIsSampledInsteadOfEmitted) {
   ASSERT_NE(declStart, std::string::npos) << tag;
   auto decl = tag.substr(declStart);
   EXPECT_EQ(decl.find("cubic-bezier"), std::string::npos) << decl;
-  // The curve is still played: the stops between the keys carry the interpolated positions.
-  EXPECT_NE(html.find("translate("), std::string::npos) << html;
+  auto rule = KeyframesRuleNamed(html, AnimationNameOfTag(tag));
+  ASSERT_FALSE(rule.empty()) << html;
+  // The curve is played through the timing function, not through sampled stops: the track keeps the
+  // authored two keys.
+  EXPECT_NE(rule.find("animation-timing-function: linear("), std::string::npos) << rule;
+  EXPECT_EQ(CountOccurrences(rule, "-x:"), 2u) << rule;
 }
 
 // Two draws of one layer share a single viewport when the layer does not fade per paint, and an
@@ -5724,16 +5981,66 @@ CLI_TEST(PAGXHtmlTest, OutOfRangeBezierIsSampledInsteadOfEmitted) {
 CLI_TEST(PAGXHtmlTest, AnimationCoalescedOutsideStrokeKeepsItsPaddedClip) {
   pagx::HTMLExportOptions options;
   options.extractStyleSheet = false;
-  auto html =
-      LoadAndConvert(ProjectPath::Absolute("resources/pagx_to_html/animations/composite/"
-                                           "38_coalesced_draws_fade_and_outside_stroke.pagx"),
-                     options);
+  auto html = LoadAndConvert(ProjectPath::Absolute("resources/pagx_to_html/animations/composite/"
+                                                   "38_coalesced_draws_with_outside_stroke.pagx"),
+                             options);
   ASSERT_FALSE(html.empty());
   // One content viewport for both draws (the hidden <defs> holder is not a draw).
   EXPECT_EQ(CountOccurrences(html, "<svg"), 2u) << html;
   // The stroke is 12 wide and outside-aligned, so the clip's outer rect is the bbox grown by 24.
   EXPECT_NE(html.find("M21,21H289V179H21Z"), std::string::npos) << html;
   EXPECT_NE(html.find(R"(clip-rule="evenodd")"), std::string::npos) << html;
+}
+
+// A coalesced viewport holds several draws, and `groupOpacity=false` multiplies the layer's alpha
+// into each of them. Fading the shared viewport instead would composite the draws first, so their
+// overlap would lose the extra opacity the second paint adds.
+CLI_TEST(PAGXHtmlTest, AnimationCoalescedDrawsFadeOneByOne) {
+  const char* xml = R"(<pagx width="320" height="200">
+    <Layer id="fadeHost" left="0" right="0" top="0" bottom="0" groupOpacity="false" alpha="0.5">
+      <Group id="halo" position="160,100">
+        <Path data="M -70 -40 L -10 -40 L -10 40 L -70 40 Z"/>
+        <Fill color="#FDE68A"/>
+        <Polystar position="40,0" type="polygon" pointCount="6" outerRadius="50"/>
+        <Fill color="#0E7490"/>
+      </Group>
+    </Layer>
+    <Animations>
+      <Animation id="spinFade" duration="60" frameRate="60" loop="once">
+        <Object target="halo">
+          <Channel name="rotation" type="float">
+            <Key time="0" value="0" interpolation="linear"/>
+            <Key time="60" value="30"/>
+          </Channel>
+        </Object>
+        <Object target="fadeHost">
+          <Channel name="alpha" type="float">
+            <Key time="0" value="0.5" interpolation="linear"/>
+            <Key time="60" value="1"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadXMLAndConvert(xml, options);
+  ASSERT_FALSE(html.empty());
+  // One hidden defs holder plus the viewport both draws share.
+  ASSERT_EQ(CountOccurrences(html, "<svg"), static_cast<size_t>(2)) << html;
+  // Each draw carries the fade itself, so the overlap keeps the opacity its second paint adds.
+  EXPECT_EQ(CountOccurrences(html, "<g style=\"opacity:calc(var(--pagx-fade1, 1) * 1)\">"),
+            static_cast<size_t>(2))
+      << html;
+  size_t svgPos = 0;
+  while ((svgPos = html.find("<svg", svgPos)) != std::string::npos) {
+    auto tagEnd = html.find('>', svgPos);
+    ASSERT_NE(tagEnd, std::string::npos) << html;
+    auto svgTag = html.substr(svgPos, tagEnd - svgPos);
+    EXPECT_EQ(svgTag.find("--pagx-fade"), std::string::npos) << svgTag;
+    svgPos = tagEnd;
+  }
 }
 
 // When every stage of the chain is residual there is no CSS property left to animate, so no
@@ -5838,21 +6145,25 @@ CLI_TEST(PAGXHtmlTest, AnimationRepeaterRotationFansOutToCopies) {
   options.extractStyleSheet = false;
   auto html = LoadXMLAndConvert(xml, options);
   ASSERT_FALSE(html.empty());
-  EXPECT_EQ(CountOccurrences(html, "@keyframes "), 3u) << html;
+  // Three copy rules plus the registered rotation track they all raise to their own index.
+  EXPECT_EQ(CountOccurrences(html, "@keyframes "), 4u) << html;
   for (int i = 0; i < 3; ++i) {
     auto tag = FindTagContaining(html, "id=\"copyFan_copy" + std::to_string(i) + "\"");
     ASSERT_FALSE(tag.empty()) << i << html;
     EXPECT_NE(tag.find("animation:"), std::string::npos) << tag;
   }
   // Copy i carries the repeater rotation multiplied by its own index, so the fan opens for real.
-  auto rule0 =
-      KeyframesRuleNamed(html, AnimationNameOfTag(FindTagContaining(html, "id=\"copyFan_copy0\"")));
-  auto rule1 =
-      KeyframesRuleNamed(html, AnimationNameOfTag(FindTagContaining(html, "id=\"copyFan_copy1\"")));
-  auto rule2 =
-      KeyframesRuleNamed(html, AnimationNameOfTag(FindTagContaining(html, "id=\"copyFan_copy2\"")));
-  EXPECT_NE(rule0.find("rotate(40deg)"), std::string::npos) << rule0;
-  EXPECT_NE(rule1.find("rotate(20deg)"), std::string::npos) << rule1;
+  // The tag now lists the rotation track first and the copy's own rule second, so the copy rule is
+  // addressed by name instead of by "the tag's first animation".
+  auto rule0 = KeyframesRuleNamed(html, "pagx_copyFan_copy0_0");
+  auto rule1 = KeyframesRuleNamed(html, "pagx_copyFan_copy1_1");
+  auto rule2 = KeyframesRuleNamed(html, "pagx_copyFan_copy2_2");
+  // The angle is `rotation(t) * index`, so a full turn stays a real rotation instead of collapsing
+  // through a matrix decomposition that reads 0 degrees at both ends.
+  EXPECT_NE(rule0.find("rotate(calc(var(--pagx_rep_copyFan-rot) * 2deg))"), std::string::npos)
+      << rule0;
+  EXPECT_NE(rule1.find("rotate(calc(var(--pagx_rep_copyFan-rot) * 1deg))"), std::string::npos)
+      << rule1;
   // The outer copy takes index 0, so its matrix stays identity and the stop prints `none`.
   EXPECT_NE(rule2.find("transform: none"), std::string::npos) << rule2;
 }
@@ -7251,10 +7562,12 @@ CLI_TEST(PAGXHtmlTest, AnimationCompositionMountedTimelines) {
     const char* tagId;
     const char* shorthand;  // duration, easing, delay, iteration count, fill mode
   };
+  // The easing column is always `linear`: a held channel declares `steps(1, end)` on its stops, so
+  // the shorthand no longer has to carry one rule-wide curve.
   const TimingCase cases[] = {
-      {"timing/04_offset_positive_once.pagx", "cardColor", "0.3333s steps(1, end) 0.0833s 1 both"},
+      {"timing/04_offset_positive_once.pagx", "cardColor", "0.3333s linear 0.0833s 1 both"},
       {"timing/05_offset_positive_loop.pagx", "cardChild", "1s linear -0.75s infinite"},
-      {"timing/06_offset_negative_once.pagx", "cardColor", "0.3333s steps(1, end) -0.1667s 1 both"},
+      {"timing/06_offset_negative_once.pagx", "cardColor", "0.3333s linear -0.1667s 1 both"},
       {"timing/07_offset_ping_pong.pagx", "cardChild", "1s linear -1.75s infinite alternate"},
   };
   pagx::HTMLExportOptions opts;
@@ -7278,6 +7591,9 @@ CLI_TEST(PAGXHtmlTest, AnimationCompositionMountedTimelines) {
   auto negativeRule = KeyframesRuleNamed(
       negative, AnimationNameOfTag(FindTagContaining(negative, "id=\"cardColor\"")));
   EXPECT_NE(negativeRule.find("75% { background-color: #0000FF;"), std::string::npos)
+      << negativeRule;
+  // The hold still steps: it is declared on the stops the shorthand no longer covers.
+  EXPECT_NE(negativeRule.find("animation-timing-function: steps(1, end)"), std::string::npos)
       << negativeRule;
 }
 
@@ -8597,8 +8913,13 @@ CLI_TEST(PAGXHtmlTest, AnimationMatrix3DOnAnchoredLayerIsExported) {
   auto rule = KeyframesRuleNamed(html, name);
   ASSERT_FALSE(rule.empty()) << html;
   EXPECT_NE(rule.find("matrix3d("), std::string::npos) << rule;
-  // The anchor conjugates the affine part, so the start pose is not the identity translation.
-  EXPECT_NE(rule.find("120,60,0"), std::string::npos) << rule;
+  // At 100% the affine part is a 60 degree turn about Y, and the anchor conjugates its translation:
+  // the authored (120,60,0) becomes (140,60,34.641). Asserting the authored value instead would pass
+  // with or without the anchor, since the identity linear part leaves the translation untouched.
+  auto endStop = rule.find("100% {");
+  ASSERT_NE(endStop, std::string::npos) << rule;
+  auto endStopDecls = rule.substr(endStop, rule.find('}', endStop) - endStop);
+  EXPECT_NE(endStopDecls.find("140,60"), std::string::npos) << endStopDecls;
 }
 
 // `none` means "hold", exactly like `hold`, so a `none` key must not force its own stepped rule onto
@@ -8679,6 +9000,559 @@ CLI_TEST(PAGXHtmlTest, ExportToFileKeepsPreviousResourcesWhenItFails) {
   EXPECT_FALSE(std::filesystem::exists(base + "/card.tmp"));
   EXPECT_FALSE(std::filesystem::exists(base + "/card.bak"));
   EXPECT_TRUE(std::filesystem::exists(resourceDir + "/fonts/marker.txt"));
+}
+
+// The declaration body of every stop in a `@keyframes` rule, in document order.
+static std::vector<std::string> KeyframeStopBodies(const std::string& rule) {
+  std::vector<std::string> bodies = {};
+  size_t pos = 0;
+  while ((pos = rule.find("{ ", pos)) != std::string::npos) {
+    size_t end = rule.find(" }", pos);
+    if (end == std::string::npos) {
+      break;
+    }
+    bodies.push_back(rule.substr(pos + 2, end - pos - 2));
+    pos = end + 2;
+  }
+  return bodies;
+}
+
+// A paused mount holds every visible property, not just the play state: a capture that drives the
+// timeline must not reflow the line, retint a glyph or shift a position.
+CLI_TEST(PAGXHtmlTest, AnimationPausedCompositionKeepsMixedTextStill) {
+  const char* xml = R"(<pagx width="320" height="200">
+    <Resources>
+      <Composition id="card" width="320" height="200">
+        <Layer left="0" right="0" top="0" bottom="0">
+          <Text id="mixedBody" text="MIXED" fontFamily="Arial" fontStyle="Bold" fontSize="34"
+                letterSpacing="0" position="40,110"/>
+          <TextModifier id="mixedMod" position="0,-12" fillColor="#9333EA">
+            <RangeSelector id="mixedSel" start="0" end="1" offset="0" unit="percentage"
+                           shape="rampUp"/>
+          </TextModifier>
+          <Fill color="#BE123C"/>
+        </Layer>
+        <Animations>
+          <Animation id="mixedText" duration="60" frameRate="60" loop="once">
+            <Object target="mixedBody">
+              <Channel name="fontSize" type="float">
+                <Key time="0" value="34" interpolation="linear"/>
+                <Key time="60" value="46"/>
+              </Channel>
+            </Object>
+            <Object target="mixedSel">
+              <Channel name="start" type="float">
+                <Key time="0" value="0" interpolation="linear"/>
+                <Key time="60" value="0.3"/>
+              </Channel>
+              <Channel name="end" type="float">
+                <Key time="0" value="1" interpolation="linear"/>
+                <Key time="60" value="0.85"/>
+              </Channel>
+            </Object>
+            <Object target="mixedMod">
+              <Channel name="fillColor" type="color">
+                <Key time="0" value="#9333EA" interpolation="linear"/>
+                <Key time="60" value="#0891B2"/>
+              </Channel>
+            </Object>
+          </Animation>
+        </Animations>
+      </Composition>
+    </Resources>
+    <Layer x="0" y="0" width="320" height="200" composition="@card">
+      <Timelines><Animation ref="@mixedText" playing="false"/></Timelines>
+    </Layer>
+  </pagx>)";
+
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadXMLAndConvert(xml, options);
+  ASSERT_FALSE(html.empty());
+  // The per-glyph rule is the one that rewrites `font-size` and the glyph's offset.
+  size_t ruleStart = html.find("@keyframes");
+  ASSERT_NE(ruleStart, std::string::npos) << html;
+  std::string glyphRule = {};
+  while (ruleStart != std::string::npos) {
+    size_t ruleEnd = html.find("\n}\n", ruleStart);
+    if (ruleEnd == std::string::npos) {
+      break;
+    }
+    auto body = html.substr(ruleStart, ruleEnd - ruleStart);
+    if (body.find("font-size") != std::string::npos) {
+      glyphRule = body;
+      break;
+    }
+    ruleStart = html.find("@keyframes", ruleStart + 1);
+  }
+  ASSERT_FALSE(glyphRule.empty()) << html;
+  auto bodies = KeyframeStopBodies(glyphRule);
+  ASSERT_GE(bodies.size(), static_cast<size_t>(2)) << glyphRule;
+  // Every stop is the same state: font size, glyph offset and colour all come from the held frame.
+  for (const auto& body : bodies) {
+    EXPECT_EQ(body, bodies.front()) << glyphRule;
+  }
+}
+
+// A paused mount holds one alpha even where the original timeline had duplicate keys: the boundary
+// jump those keys describe must not be published, or a seek to it changes the held pose.
+CLI_TEST(PAGXHtmlTest, AnimationPausedMountIgnoresDuplicateAlphaKeys) {
+  const char* xml = R"(<pagx width="200" height="200">
+    <Resources>
+      <Composition id="card" width="80" height="80">
+        <Layer id="held" left="0" right="0" top="0" bottom="0" groupOpacity="false">
+          <Rectangle position="40,40" size="80,80"/>
+          <Fill color="#1D4ED8"/>
+        </Layer>
+        <Animations>
+          <Animation id="jump" duration="60" frameRate="60" loop="once">
+            <Object target="held">
+              <Channel name="alpha" type="float">
+                <Key time="0" value="0.2" interpolation="linear"/>
+                <Key time="30" value="0.5" interpolation="linear"/>
+                <Key time="30" value="1" interpolation="linear"/>
+                <Key time="60" value="1"/>
+              </Channel>
+            </Object>
+          </Animation>
+        </Animations>
+      </Composition>
+    </Resources>
+    <Layer x="0" y="0" width="80" height="80" composition="@card">
+      <Timelines><Animation ref="@jump" playing="false"/></Timelines>
+    </Layer>
+  </pagx>)";
+
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadXMLAndConvert(xml, options);
+  ASSERT_FALSE(html.empty());
+  auto ruleStart = html.find("@keyframes");
+  ASSERT_NE(ruleStart, std::string::npos) << html;
+  auto ruleEnd = html.find("\n}\n", ruleStart);
+  ASSERT_NE(ruleEnd, std::string::npos) << html;
+  auto rule = html.substr(ruleStart, ruleEnd - ruleStart);
+  // No boundary jump: a duplicate key on the original timeline has nothing to jump to here.
+  EXPECT_EQ(rule.find("steps(1, end)"), std::string::npos) << rule;
+  auto bodies = KeyframeStopBodies(rule);
+  ASSERT_GE(bodies.size(), static_cast<size_t>(2)) << rule;
+  for (const auto& body : bodies) {
+    EXPECT_EQ(body, bodies.front()) << rule;
+  }
+}
+
+// Roundness only moves a polystar's bezier handles, and every handle is affine in it: with a fixed
+// point count the outline interpolates straight between two keys. The exporter used to sample a
+// 4-frame grid here (a 2-key animation became 16 stops); a count change is the only thing that
+// alters the command structure and still needs those stops.
+CLI_TEST(PAGXHtmlTest, AnimationPolystarRoundnessKeepsItsTwoKeys) {
+  const char* xml = R"(<pagx width="320" height="200">
+    <Layer left="0" right="0" top="0" bottom="0">
+      <Polystar id="starRound" position="160,100" type="star" pointCount="5" outerRadius="85"
+                innerRadius="22" rotation="-90"/>
+      <Fill color="#B45309"/>
+    </Layer>
+    <Animations>
+      <Animation id="geoAnim" duration="60" frameRate="60" loop="once">
+        <Object target="starRound">
+          <Channel name="innerRoundness" type="float">
+            <Key time="0" value="0" interpolation="linear"/>
+            <Key time="60" value="1"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadXMLAndConvert(xml, options);
+  ASSERT_FALSE(html.empty());
+  auto rule =
+      KeyframesRuleNamed(html, AnimationNameOfTag(FindTagContaining(html, "id=\"starRound\"")));
+  ASSERT_FALSE(rule.empty()) << html;
+  // Two keys, no grid between them.
+  EXPECT_EQ(CountOccurrences(rule, "d: path("), 2u) << rule;
+  auto bodies = KeyframeStopBodies(rule);
+  ASSERT_EQ(bodies.size(), 2u) << rule;
+  // Both stops are curves: a zero roundness collapsing to straight `L` segments would be a
+  // different command structure, which CSS cannot interpolate.
+  EXPECT_NE(bodies.front().find("C"), std::string::npos) << bodies.front();
+  EXPECT_EQ(bodies.front().find("L"), std::string::npos) << bodies.front();
+  EXPECT_NE(bodies.back().find("C"), std::string::npos) << bodies.back();
+}
+
+// The alpha decay clamps its normalized index. With the offset animating, that bend moves with it, so
+// the expression has to carry the clamp instead of letting two stops interpolate across it: at
+// offset 0 the first copy is still fully opaque, while a straight interpolation of the endpoints
+// would have reduced it to 5/6.
+CLI_TEST(PAGXHtmlTest, AnimationRepeaterAlphaClampFollowsTheOffset) {
+  const char* xml = R"(<pagx width="320" height="200">
+    <Layer left="0" right="0" top="0" bottom="0">
+      <Rectangle id="repShape" position="40,100" size="40,40"/>
+      <Fill color="#1D4ED8"/>
+      <Repeater id="repFade" copies="3" offset="-1" anchor="0,0" position="56,0"
+                rotation="0" scale="1,1" startAlpha="1" endAlpha="0"/>
+    </Layer>
+    <Animations>
+      <Animation id="fadeAnim" duration="60" frameRate="60" loop="once">
+        <Object target="repFade">
+          <Channel name="offset" type="float">
+            <Key time="0" value="-1" interpolation="linear"/>
+            <Key time="60" value="1"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadXMLAndConvert(xml, options);
+  ASSERT_FALSE(html.empty());
+  // The lowest copy has index 0, so its normalized position is `offset / 3` and it is the one the
+  // clamp protects.
+  auto firstCopy = KeyframesRuleNamed(html, "pagx_repFade_copy2_2");
+  ASSERT_FALSE(firstCopy.empty()) << html;
+  EXPECT_NE(firstCopy.find("clamp(0, calc((var(--pagx_rep_repFade-off) + 0) / 3), 1)"),
+            std::string::npos)
+      << firstCopy;
+  // No stop carries a baked opacity: the whole curve is the expression.
+  EXPECT_EQ(firstCopy.find("opacity: 0."), std::string::npos) << firstCopy;
+  // The slope prints as a subtraction, so the start value and the step stay distinguishable
+  // (`1 - 1 * clamp(...)` rather than `1 + (-1) * clamp(...)`); both evaluate to the same number.
+  EXPECT_EQ(firstCopy.find("+ (-"), std::string::npos) << firstCopy;
+  EXPECT_NE(firstCopy.find("1 - 1 * clamp(0,"), std::string::npos) << firstCopy;
+  // What the browser computes across the window: clamped at 0 below the edge, then a ramp.
+  const auto alphaAt = [](float offset) {
+    const float normalized = std::clamp((0.0f + offset) / 3.0f, 0.0f, 1.0f);
+    return 1.0f + (0.0f - 1.0f) * normalized;
+  };
+  EXPECT_NEAR(alphaAt(-1.0f), 1.0f, 1e-6f);
+  EXPECT_NEAR(alphaAt(0.0f), 1.0f, 1e-6f);
+  EXPECT_NEAR(alphaAt(1.0f), 2.0f / 3.0f, 1e-6f);
+}
+
+// `n = ceil(copies)` only changes where the count crosses an integer, and the runtime keeps drawing
+// the same copies between two crossings. Every stop therefore has to sit on a real crossing: the
+// eight-frame grid this rule used to carry added stops no source event ever pointed at, and only a
+// structural assertion can catch that - the rendered frames are identical either way.
+CLI_TEST(PAGXHtmlTest, AnimationRepeaterCopiesKeepOnlyTheirCrossings) {
+  const char* xml = R"(<pagx width="320" height="200">
+    <Layer left="0" right="0" top="0" bottom="0">
+      <Rectangle id="repShape" position="40,100" size="40,40"/>
+      <Fill color="#1D4ED8"/>
+      <Repeater id="copyCount" copies="1" offset="0" anchor="0,0" position="60,0"
+                rotation="0" scale="1,1" startAlpha="1" endAlpha="1"/>
+    </Layer>
+    <Animations>
+      <Animation id="countAnim" duration="60" frameRate="60" loop="once">
+        <Object target="copyCount">
+          <Channel name="copies" type="float">
+            <Key time="0" value="1" interpolation="linear"/>
+            <Key time="60" value="5"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadXMLAndConvert(xml, options);
+  ASSERT_FALSE(html.empty());
+  auto firstCopy = FindTagContaining(html, "id=\"copyCount_copy0\"");
+  ASSERT_FALSE(firstCopy.empty()) << html;
+  auto rule = KeyframesRuleNamed(html, AnimationNameOfTag(firstCopy));
+  ASSERT_FALSE(rule.empty()) << html;
+  // The authored two keys plus one stop before and after each integer crossing (2 -> 5 at frames
+  // 15/30/45): nine stops, and nothing between them.
+  EXPECT_EQ(KeyframeStopBodies(rule).size(), static_cast<size_t>(9)) << rule;
+  // A leading newline and two spaces pin the whole stop, so `100%` cannot satisfy `0%` and
+  // `26.6667%` cannot satisfy `6.6667%`.
+  for (const char* percent :
+       {"0%", "1.6667%", "25%", "26.6667%", "50%", "51.6667%", "75%", "76.6667%", "100%"}) {
+    EXPECT_NE(rule.find(std::string("\n  ") + percent + " {"), std::string::npos)
+        << percent << rule;
+  }
+  // A four-frame grid would land here, and no crossing is at those times.
+  for (const char* grid : {"6.6667%", "13.3333%", "40%", "90%"}) {
+    EXPECT_EQ(rule.find(std::string("\n  ") + grid + " {"), std::string::npos) << grid << rule;
+  }
+}
+
+// A sliding offset moves each copy's exponent with it: `prog = index + offset(t)`, so the exponent
+// is `calc(var(--off) + index)` and the rigid part is a `calc()` over the same variable. Both
+// variables keep their own authored keys and their own curves - the offset eases, the scale does not.
+CLI_TEST(PAGXHtmlTest, AnimationRepeaterOffsetMovesTheExponent) {
+  const char* xml = R"(<pagx width="320" height="200">
+    <Layer left="0" right="0" top="0" bottom="0">
+      <Rectangle id="repShape" position="40,100" size="40,40"/>
+      <Fill color="#1D4ED8"/>
+      <Repeater id="rep" copies="4" offset="0" anchor="0,0" position="56,0"
+                rotation="0" scale="1,1" startAlpha="1" endAlpha="1"/>
+    </Layer>
+    <Animations>
+      <Animation id="repAnim" duration="60" frameRate="60" loop="once">
+        <Object target="rep">
+          <Channel name="offset" type="float">
+            <Key time="0" value="0" interpolation="bezier" bezierOut="0.42,0"/>
+            <Key time="60" value="1" bezierIn="0.58,1"/>
+          </Channel>
+          <Channel name="scale.x" type="float">
+            <Key time="0" value="1" interpolation="linear"/>
+            <Key time="60" value="1.5"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadXMLAndConvert(xml, options);
+  ASSERT_FALSE(html.empty());
+  // Both variables are registered numbers, and each keeps its own curve.
+  EXPECT_NE(html.find("@property --pagx_rep_rep-off {\n  syntax: '<number>';"), std::string::npos)
+      << html;
+  auto offsetRule = KeyframesRuleNamed(html, "pagx_rep_rep-off_kf");
+  auto scaleRule = KeyframesRuleNamed(html, "pagx_rep_rep-sx_kf");
+  ASSERT_FALSE(offsetRule.empty()) << html;
+  ASSERT_FALSE(scaleRule.empty()) << html;
+  EXPECT_NE(offsetRule.find("animation-timing-function: cubic-bezier(0.42, 0, 0.58, 1)"),
+            std::string::npos)
+      << offsetRule;
+  EXPECT_EQ(scaleRule.find("animation-timing-function"), std::string::npos) << scaleRule;
+  // The copy raises the scale to a moving exponent and slides along the same variable.
+  auto copyRule = KeyframesRuleNamed(html, "pagx_rep_copy0_0");
+  ASSERT_FALSE(copyRule.empty()) << html;
+  EXPECT_NE(copyRule.find("translate(calc(168px + var(--pagx_rep_rep-off) * 56px)"),
+            std::string::npos)
+      << copyRule;
+  EXPECT_NE(
+      copyRule.find("scale(pow(var(--pagx_rep_rep-sx), calc(var(--pagx_rep_rep-off) + 3)), 1)"),
+      std::string::npos)
+      << copyRule;
+  // Nothing varies inside the copy rule, so it needs no curve of its own.
+  EXPECT_EQ(copyRule.find("animation-timing-function"), std::string::npos) << copyRule;
+  EXPECT_EQ(KeyframeStopBodies(copyRule).size(), static_cast<size_t>(2)) << copyRule;
+  // Midpoint: the offset eases to 0.5, so the exponent is 3.5 and the scale reaches 1.25^3.5.
+  constexpr float kMidScale = 1.25f;
+  constexpr float kMidExponent = 3.5f;
+  EXPECT_NEAR(std::pow(kMidScale, kMidExponent), 2.1837f, 1e-3f);
+  // A frozen exponent would give 1.9531 and a linear scale 1.875; neither is what the shape does.
+  EXPECT_NEAR(std::pow(kMidScale, 3.0f), 1.953125f, 1e-5f);
+}
+
+// A copy's scale compounds as `pow(scale, index)`, which linear interpolation cannot express - but a
+// browser can: a registered `<number>` carries the authored keys and the copy raises it to its own
+// constant exponent. Keys 1 -> 2 with exponent 2 therefore reach 2.25 at the midpoint (a linear
+// interpolation of the endpoints would give 2.5) while the exported stops stay the authored two.
+CLI_TEST(PAGXHtmlTest, AnimationRepeaterScaleKeepsItsTwoKeys) {
+  const char* xml = R"(<pagx width="320" height="200">
+    <Layer left="0" right="0" top="0" bottom="0">
+      <Rectangle id="repShape" position="40,100" size="40,40"/>
+      <Fill color="#1D4ED8"/>
+      <Repeater id="rep" copies="3" offset="0" anchor="0,0" position="56,0"
+                rotation="0" scale="1,1" startAlpha="1" endAlpha="1"/>
+    </Layer>
+    <Animations>
+      <Animation id="repAnim" duration="60" frameRate="60" loop="once">
+        <Object target="rep">
+          <Channel name="scale.x" type="float">
+            <Key time="0" value="1" interpolation="linear"/>
+            <Key time="60" value="2"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadXMLAndConvert(xml, options);
+  ASSERT_FALSE(html.empty());
+  // The variable is a registered number, so `pow()` has a real base to work with.
+  EXPECT_NE(html.find("@property --pagx_rep_rep-sx {\n  syntax: '<number>';"), std::string::npos)
+      << html;
+  // The authored two keys drive it; nothing is sampled onto a grid.
+  auto varRule = KeyframesRuleNamed(html, "pagx_rep_rep-sx_kf");
+  ASSERT_FALSE(varRule.empty()) << html;
+  auto varStops = KeyframeStopBodies(varRule);
+  ASSERT_EQ(varStops.size(), static_cast<size_t>(2)) << varRule;
+  EXPECT_NE(varStops.front().find("1"), std::string::npos) << varStops.front();
+  EXPECT_NE(varStops.back().find("2"), std::string::npos) << varStops.back();
+  // Every copy raises that one variable to its own constant exponent.
+  auto firstCopy = KeyframesRuleNamed(html, "pagx_rep_copy0_0");
+  ASSERT_FALSE(firstCopy.empty()) << html;
+  EXPECT_NE(firstCopy.find("scale(pow(var(--pagx_rep_rep-sx), 2), 1)"), std::string::npos)
+      << firstCopy;
+  // No numeric scale survives in the copy rule: a baked factor would be the sampling this replaces.
+  EXPECT_EQ(firstCopy.find("scale(1.5"), std::string::npos) << firstCopy;
+  // What the browser evaluates at the midpoint, and what a two-endpoint interpolation would give.
+  constexpr float kMidScale = 1.5f;
+  EXPECT_NEAR(std::pow(kMidScale, 2.0f), 2.25f, 1e-5f);
+  EXPECT_NEAR(1.0f + 0.5f * (2.0f - 1.0f), 1.5f, 1e-6f);
+}
+
+// A repeater copy's pose is a translate / rotate / scale of `index + offset`. With unit scale every
+// emitted number is affine in the offset, so the authored keys describe the slide exactly and the
+// per-copy sampled grid is pure waste. A copy that compounds a scale still needs its grid: the
+// outline follows `pow(scale, index)`, which linear interpolation cannot express.
+CLI_TEST(PAGXHtmlTest, AnimationRepeaterOffsetKeepsItsTwoKeys) {
+  const char* xml = R"(<pagx width="320" height="200">
+    <Layer left="0" right="0" top="0" bottom="0">
+      <Rectangle id="repShape" position="40,100" size="40,40"/>
+      <Fill color="#1D4ED8"/>
+      <Repeater id="rep" copies="3.4" offset="0" anchor="0,0" position="56,0"
+                rotation="0" scale="1,1" startAlpha="1" endAlpha="0.3"/>
+    </Layer>
+    <Animations>
+      <Animation id="repAnim" duration="60" frameRate="60" loop="once">
+        <Object target="rep">
+          <Channel name="offset" type="float">
+            <Key time="0" value="0" interpolation="linear"/>
+            <Key time="60" value="1"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadXMLAndConvert(xml, options);
+  ASSERT_FALSE(html.empty());
+  // One rule per copy, each with the two authored keys and nothing in between.
+  size_t rules = 0;
+  size_t pos = 0;
+  while ((pos = html.find("@keyframes", pos)) != std::string::npos) {
+    auto end = html.find("\n}\n", pos);
+    if (end == std::string::npos) {
+      break;
+    }
+    auto rule = html.substr(pos, end - pos);
+    if (rule.find("opacity") != std::string::npos && rule.find("transform") != std::string::npos) {
+      EXPECT_EQ(KeyframeStopBodies(rule).size(), static_cast<size_t>(2)) << rule;
+      ++rules;
+    }
+    pos = end;
+  }
+  EXPECT_EQ(rules, static_cast<size_t>(4)) << html;
+}
+
+// An approximation has to be visible. When two parameters multiply inside one emitted value
+// (`rotation(t) * offset(t)`), the stops come from a sampling grid; the output says so instead of
+// leaving a reader to infer it from a stop count.
+CLI_TEST(PAGXHtmlTest, AnimationSampledRepeaterDeclaresItsApproximation) {
+  const char* xml = R"(<pagx width="320" height="200">
+    <Layer left="0" right="0" top="0" bottom="0">
+      <Rectangle id="repShape" position="40,100" size="40,40"/>
+      <Fill color="#1D4ED8"/>
+      <Repeater id="repMix" copies="3" offset="0" anchor="0,0" position="56,0"
+                rotation="0" scale="1,1" startAlpha="1" endAlpha="1"/>
+    </Layer>
+    <Animations>
+      <Animation id="mixAnim" duration="60" frameRate="60" loop="once">
+        <Object target="repMix">
+          <Channel name="rotation" type="float">
+            <Key time="0" value="0" interpolation="linear"/>
+            <Key time="60" value="90"/>
+          </Channel>
+          <Channel name="offset" type="float">
+            <Key time="0" value="0" interpolation="linear"/>
+            <Key time="60" value="1"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadXMLAndConvert(xml, options);
+  ASSERT_FALSE(html.empty());
+  EXPECT_NE(html.find("/* approximated: sampled every 4 frames (step=4), not a source event */"),
+            std::string::npos)
+      << html;
+  // And the grid really is there: more than the two authored keys.
+  auto copy = FindTagContaining(html, "id=\"repMix_copy0\"");
+  ASSERT_FALSE(copy.empty()) << html;
+  auto rule = KeyframesRuleNamed(html, AnimationNameOfTag(copy));
+  ASSERT_FALSE(rule.empty()) << html;
+  EXPECT_GT(KeyframeStopBodies(rule).size(), static_cast<size_t>(4)) << rule;
+}
+
+// =============================================================================
+// Static export boundary
+// The animation export needed three changes that also reach documents without animation: a fading
+// layer's per-paint alpha, a TrimPath written after its painter, and a mask shape's layout box. Each
+// is limited to its animated case, so a static export keeps the output it has always had. The static
+// fixes themselves are separate work; when they land, these three cases flip with them.
+// =============================================================================
+
+CLI_TEST(PAGXHtmlTest, StaticGroupKeepsTheContainerAlpha) {
+  const char* xml = R"(<pagx width="320" height="200">
+    <Layer left="0" right="0" top="0" bottom="0" groupOpacity="false" alpha="0.5">
+      <Group rotation="10" alpha="0.8" position="160,100">
+        <Rectangle position="0,0" size="120,80"/>
+        <Fill color="#1D4ED8"/>
+        <Text text="AC" position="0,0" fontSize="24"/>
+        <Fill color="#FFFFFF"/>
+      </Group>
+    </Layer>
+  </pagx>)";
+
+  pagx::HTMLExportOptions options;
+  options.exportAnimations = false;
+  auto html = LoadXMLAndConvert(xml, options);
+  ASSERT_FALSE(html.empty());
+  auto wrapper = FindTagContaining(html, "class=\"pagx-group\"");
+  ASSERT_FALSE(wrapper.empty()) << html;
+  // The whole alpha stays on the container: the group's 0.8 times the layer's 0.5.
+  EXPECT_NE(wrapper.find("opacity:0.4"), std::string::npos) << wrapper;
+  // Nothing inside reads a fade variable: distributing is for an animated layer only.
+  EXPECT_EQ(CountOccurrences(html, "opacity:calc("), 0u) << html;
+}
+
+CLI_TEST(PAGXHtmlTest, StaticTrimPathAfterThePainterKeepsItsPosition) {
+  const char* xml = R"(<pagx width="320" height="200">
+    <Layer left="0" right="0" top="0" bottom="0">
+      <Rectangle position="160,100" size="120,80"/>
+      <Stroke color="#0F172A" width="8"/>
+      <TrimPath start="0" end="0.5"/>
+    </Layer>
+  </pagx>)";
+
+  pagx::HTMLExportOptions options;
+  options.exportAnimations = false;
+  auto html = LoadXMLAndConvert(xml, options);
+  ASSERT_FALSE(html.empty());
+  // The painter flushed before the modifier reached it, so this draw is not trimmed. An animated
+  // TrimPath is the exception the exporter resolves up front.
+  EXPECT_EQ(html.find("stroke-dasharray"), std::string::npos) << html;
+}
+
+CLI_TEST(PAGXHtmlTest, StaticContourMaskKeepsTheAuthoredBox) {
+  const char* xml = R"(<pagx width="320" height="200">
+    <Layer id="maskSrc" visible="false">
+      <Rectangle position="160,100" size="40,40" left="20" right="20" top="20" bottom="20"/>
+      <Fill color="#FFFFFF"/>
+    </Layer>
+    <Layer id="host" left="0" right="0" top="0" bottom="0" mask="@maskSrc" maskType="contour">
+      <Rectangle left="0" right="0" top="0" bottom="0"/>
+      <Fill color="#1D4ED8"/>
+    </Layer>
+  </pagx>)";
+
+  pagx::HTMLExportOptions options;
+  options.exportAnimations = false;
+  auto html = LoadXMLAndConvert(xml, options);
+  ASSERT_FALSE(html.empty());
+  // The clip traces the authored box, not the layout-resolved one the constraints would give it.
+  EXPECT_NE(html.find("<rect x=\"140\" y=\"80\" width=\"40\" height=\"40\"/>"), std::string::npos)
+      << html;
+
 }
 
 }  // namespace pag
