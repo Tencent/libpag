@@ -1326,11 +1326,20 @@ Displaces the layer content with a procedural GPU noise texture.
 
 | Attribute | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `sizeX` | float | 25 | Horizontal texture cell size in layer-local units in [0, 100]; zero is identity |
-| `sizeY` | float | 25 | Vertical texture cell size in layer-local units in [0, 100]; zero is identity |
-| `radius` | float | 20 | Displacement radius in layer-local units in [0, 100] |
+| `sizeX` | float | 0.5 | Horizontal texture cell size in layer-local units in [0, 100]; zero is identity |
+| `sizeY` | float | 0.5 | Vertical texture cell size in layer-local units in [0, 100]; zero is identity |
+| `radius` | float | 4 | Displacement radius in layer-local units in [0, 100] |
 | `seed` | uint32 | 0 | Deterministic texture pattern selector |
-| `clipToShape` | boolean | true | Preserve the input alpha; transparent displaced samples reveal the undisplaced input |
+| `clipToShape` | boolean | false | Clip displaced output to the input silhouette; transparent displaced samples reveal the undisplaced input |
+
+Texture parameters use the same layer-local units as Figma and are serialized 1:1. Animated
+`sizeX`, `sizeY`, and `radius` values are resolved before serialization; PAGX does not apply an
+additional density or scale conversion. `seed` is a static unsigned 32-bit integer so every
+platform selects the same pattern. Only `sizeX`, `sizeY`, and `radius` are animatable.
+
+Within a layer, the `filters` array order is the filter application order. Layer styles are
+applied before layer filters; Texture keeps its authored position and is not reordered relative to
+other filters.
 
 ### 5.5 Clipping and Masking
 

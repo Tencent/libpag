@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -29,6 +30,7 @@
 #include "pagx/PAGXDocument.h"
 #include "pagx/nodes/Channel.h"
 #include "tgfx/layers/Layer.h"
+#include "tgfx/layers/VectorLayer.h"
 
 namespace tgfx {
 class Gradient;
@@ -39,6 +41,29 @@ namespace pagx {
 class ColorSource;
 class ImagePattern;
 class TextHolder;
+
+/**
+ * Internal VectorLayer used by the PAGX runtime to provide its layout-derived filter content size
+ * through TGFX's protected override, without adding a public setter to the Layer API.
+ */
+class PAGXVectorLayer : public tgfx::VectorLayer {
+ public:
+  static std::shared_ptr<PAGXVectorLayer> Make();
+
+  std::optional<tgfx::Size> filterContentSize() const {
+    return _filterContentSize;
+  }
+
+  void setFilterContentSize(const std::optional<tgfx::Size>& value);
+
+ protected:
+  PAGXVectorLayer() = default;
+
+  std::optional<tgfx::Size> onGetFilterContentSize() const override;
+
+ private:
+  std::optional<tgfx::Size> _filterContentSize = std::nullopt;
+};
 
 /**
  * Runtime color stop binding keeps the parent gradient and stop index for a ColorStop node.

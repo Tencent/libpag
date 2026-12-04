@@ -33,6 +33,7 @@
 #include "pagx/nodes/InnerShadowFilter.h"
 #include "pagx/nodes/TextureFilter.h"
 #include "pagx/svg/SVGBlendMode.h"
+#include "pagx/utils/ExporterUtils.h"
 #include "pagx/utils/StringParser.h"
 #include "pagx/xml/XMLDOM.h"
 
@@ -246,8 +247,9 @@ class FilterGraph {
 // as plain methods rather than threading the graph / document through every call.
 class FilterMatcher {
  public:
-  FilterMatcher(FilterGraph& graph, PAGXDocument* document, HTMLValueParser& valueParser)
-      : _graph(graph), _document(document), _valueParser(valueParser) {
+  FilterMatcher(FilterGraph& graph, PAGXDocument* document, HTMLValueParser& valueParser,
+                HTMLDiagnosticSink* diagnostics)
+      : _graph(graph), _document(document), _valueParser(valueParser), _diagnostics(diagnostics) {
   }
 
   // Decodes the whole graph into a filter chain by matching forwards from SourceGraphic, each
@@ -279,6 +281,7 @@ class FilterMatcher {
   FilterGraph& _graph;
   PAGXDocument* _document;
   HTMLValueParser& _valueParser;
+  HTMLDiagnosticSink* _diagnostics;
 
   // Tries each filter sub-graph anchored on the current pipeline input. On a match, writes the
   // PAGX filter to `filter`, marks the consumed primitives, and returns the matched sub-graph's
@@ -447,7 +450,13 @@ class FilterMatcher {
       texture->radius = std::clamp(texture->radius, 0.0f, 100.0f);
       auto originalSeed = Trim(Attr(noise.node, "data-pagx-seed"));
       auto seedText = originalSeed.empty() ? Trim(Attr(noise.node, "seed")) : originalSeed;
-      texture->seed = static_cast<uint32_t>(std::strtoull(seedText.c_str(), nullptr, 10));
+      uint32_t seed = 0;
+      if (!seedText.empty() && ParseTextureSeed(seedText, &seed)) {
+        texture->seed = seed;
+      } else if (!seedText.empty()) {
+        _diagnostics->warn("html: invalid Texture seed '" + seedText + "'");
+        texture->seed = 0;
+      }
       texture->clipToShape = Trim(Attr(noise.node, "data-pagx-clip-to-shape")) == "true";
 
       noise.consumed = true;
@@ -703,7 +712,7 @@ std::vector<LayerFilter*> HTMLSvgFilterDecoder::decode(const std::string& filter
     return {};
   }
 
-  FilterMatcher matcher(graph, _document, _valueParser);
+  FilterMatcher matcher(graph, _document, _valueParser, &_diagnostics);
   auto result = matcher.run();
   // Success requires that every primitive folded into some matched sub-graph; a leftover primitive
   // means the filter does something outside the five supported templates, so drop it whole rather

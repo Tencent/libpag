@@ -494,6 +494,8 @@ class SVGWriter {
   // DropShadowStyle which differ only in source node type.
   std::string writeDropShadowFragment(float blurX, float blurY, float offsetX, float offsetY,
                                       const Color& color, int shadowIndex);
+  void writeDropShadowFilter(const DropShadowFilter* shadow, int& shadowIndex,
+                             std::string& currentSource);
   // Emits an inner-shadow fragment (blur + offset + invert composite + color matrix)
   // and returns the result name of the final colored inner shadow. Shared between
   // InnerShadowFilter and InnerShadowStyle.
@@ -1024,6 +1026,53 @@ std::string SVGWriter::writeDropShadowFragment(float blurX, float blurY, float o
   return shadowResult;
 }
 
+void SVGWriter::writeDropShadowFilter(const DropShadowFilter* shadow, int& shadowIndex,
+                                      std::string& currentSource) {
+  auto idx = std::to_string(shadowIndex++);
+  auto alphaResult = "filterShadowAlpha" + idx;
+  _defs->openElement("feColorMatrix");
+  _defs->addAttribute("in", currentSource);
+  _defs->addAttribute("type", "matrix");
+  _defs->addAttribute("values", "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0");
+  _defs->addAttribute("result", alphaResult);
+  _defs->closeElementSelfClosing();
+
+  auto blurResult = "filterShadowBlur" + idx;
+  _defs->openElement("feGaussianBlur");
+  _defs->addAttribute("in", alphaResult);
+  _defs->addAttribute("stdDeviation", FormatBlurStdDev(shadow->blurX, shadow->blurY));
+  _defs->addAttribute("result", blurResult);
+  _defs->closeElementSelfClosing();
+
+  auto offsetResult = "filterShadowOffset" + idx;
+  _defs->openElement("feOffset");
+  _defs->addAttribute("in", blurResult);
+  _defs->addAttributeIfNonZero("dx", shadow->offsetX);
+  _defs->addAttributeIfNonZero("dy", shadow->offsetY);
+  _defs->addAttribute("result", offsetResult);
+  _defs->closeElementSelfClosing();
+
+  auto shadowResult = "filterShadow" + idx;
+  writeShadowColorMatrix(shadow->color, offsetResult, shadowResult);
+  if (shadow->shadowOnly) {
+    currentSource = shadowResult;
+    return;
+  }
+
+  auto mergedResult = "filterShadowMerged" + idx;
+  _defs->openElement("feMerge");
+  _defs->addAttribute("result", mergedResult);
+  _defs->closeElementStart();
+  _defs->openElement("feMergeNode");
+  _defs->addAttribute("in", shadowResult);
+  _defs->closeElementSelfClosing();
+  _defs->openElement("feMergeNode");
+  _defs->addAttribute("in", currentSource);
+  _defs->closeElementSelfClosing();
+  _defs->closeElement();
+  currentSource = mergedResult;
+}
+
 std::string SVGWriter::writeInnerShadowFragment(float blurX, float blurY, float offsetX,
                                                 float offsetY, const Color& color,
                                                 int shadowIndex) {
@@ -1431,18 +1480,17 @@ void SVGWriter::writeNoiseStyleClip(const std::string& noiseResult, const std::s
 
 void SVGWriter::writeTextureFilter(const TextureFilter* texture, int& textureIndex,
                                    std::string& currentSource) {
-  if (!std::isfinite(texture->sizeX) || !std::isfinite(texture->sizeY) ||
-      !std::isfinite(texture->radius)) {
-    return;
-  }
-  const auto sizeX = std::clamp(texture->sizeX, 0.0f, 100.0f);
-  const auto sizeY = std::clamp(texture->sizeY, 0.0f, 100.0f);
-  const auto radius = std::clamp(texture->radius, 0.0f, 100.0f);
-  const auto fallbackSize = 25.0f;
+  auto normalized = NormalizeTextureFilterParams(texture->sizeX, texture->sizeY, texture->radius);
+  const auto sizeX = normalized.sizeX;
+  const auto sizeY = normalized.sizeY;
+  const auto radius = normalized.radius;
+  const auto fallbackSize = 0.5f;
   const auto frequencyX = 1.0f / (sizeX > 0.0f ? sizeX : fallbackSize);
   const auto frequencyY = 1.0f / (sizeY > 0.0f ? sizeY : fallbackSize);
   const auto effectiveRadius = sizeX > 0.0f && sizeY > 0.0f ? radius : 0.0f;
 
+  // Keep the primitive for identity parameters. Removing it would preserve the pixels but lose the
+  // TextureFilter type and editable parameters during SVG round-trip.
   auto filterId = std::to_string(textureIndex++);
   auto noiseResult = "textureNoise" + filterId;
   _defs->openElement("feTurbulence");
@@ -1502,12 +1550,7 @@ void SVGWriter::writeFilterList(const std::vector<LayerFilter*>& filters, int& s
       }
       case NodeType::DropShadowFilter: {
         auto shadow = static_cast<const DropShadowFilter*>(filter);
-        agg.dropShadowResults.push_back(writeDropShadowFragment(shadow->blurX, shadow->blurY,
-                                                                shadow->offsetX, shadow->offsetY,
-                                                                shadow->color, shadowIndex++));
-        if (!shadow->shadowOnly) {
-          agg.needSourceGraphic = true;
-        }
+        writeDropShadowFilter(shadow, shadowIndex, currentSource);
         break;
       }
       case NodeType::InnerShadowFilter: {

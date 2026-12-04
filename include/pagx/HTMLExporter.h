@@ -20,6 +20,7 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 #include "pagx/PAGXDocument.h"
 #include "pagx/types/Data.h"
 
@@ -69,13 +70,25 @@ struct HTMLExportOptions {
    * The default is true.
    */
   bool extractStyleSheet = true;
+
+  /**
+   * When true, layers carrying TextureFilter are rasterized through the native tgfx renderer and
+   * embedded as PNG assets. This preserves PAGX pixels at the cost of turning the affected layer
+   * subtree into an image. When false, TextureFilter is emitted as an feTurbulence approximation
+   * and a warning is returned. If rasterization is unavailable, the exporter falls back to the
+   * approximation and reports why.
+   *
+   * The default is true, matching SVGExporter and PPTExporter fidelity-first behavior.
+   */
+  bool bakeUnsupported = true;
 };
 
 /**
  * HTMLExporter converts a PAGXDocument into HTML/CSS/SVG format.
- * The output is a standalone HTML fragment that renders the PAGX content visually
- * equivalent to the native PAGX renderer in modern browsers.
- * Non-zero shadow-style spread is currently omitted with a warning on stderr.
+ * The output is a standalone HTML fragment intended to reproduce PAGX content in modern browsers,
+ * except for the declared fallbacks below. Non-zero shadow-style spread is omitted with a warning.
+ * TextureFilter is rasterized by default; setting bakeUnsupported=false selects the documented
+ * feTurbulence approximation and reports a warning.
  * GPU locking: callers must not hold the same GPU device's context lock while calling export
  * methods. The exporter acquires and releases device locks internally when rasterizing assets.
  */
@@ -91,7 +104,8 @@ class HTMLExporter {
    * exporter writes auxiliary image files. Two kinds of files land there:
    *   1. PNGs rasterized from shapes whose color sources CSS cannot express natively
    *      (DiamondGradient, tiled ImagePattern, PlusDarker backdrops).
-   *   2. Copies of external image files referenced by Image resources via `filePath`.
+   *   2. PNGs rasterized for layers whose TextureFilter requires exact native pixels.
+   *   3. Copies of external image files referenced by Image resources via `filePath`.
    * The exporter creates the directory if it does not exist. The generated HTML references these
    * assets via a relative URL whose prefix is the basename of `resourceDir` followed by `/`
    * (e.g. `resourceDir = "/tmp/abc"` produces `<img src="abc/dgc0.png">`). Callers must write
@@ -133,6 +147,14 @@ class HTMLExporter {
                             const Options& options = {}, std::string* errorMsg = nullptr);
 
   /**
+   * Overload that additionally receives recoverable export warnings. Existing callers keep using
+   * the original signature above.
+   */
+  static std::string ToHTML(PAGXDocument& document, const std::string& resourceDir,
+                            HTMLOutputMode mode, const Options& options, std::string* errorMsg,
+                            std::vector<std::string>* warnings);
+
+  /**
    * Exports a PAGXDocument to an HTML file. Creates parent directories if they do not exist.
    *
    * Implementation note: this method derives the resource directory automatically as
@@ -162,6 +184,13 @@ class HTMLExporter {
                      const Options& options = {}, std::string* errorMsg = nullptr);
 
   /**
+   * Overload that additionally receives recoverable export warnings. Existing callers keep using
+   * the original signature above.
+   */
+  static bool ToFile(PAGXDocument& document, const std::string& filePath, const Options& options,
+                     std::string* errorMsg, std::vector<std::string>* warnings);
+
+  /**
    * Exports a PAGXDocument to an in-memory ZIP archive containing a full HTML
    * document at index.html and all auxiliary resources under assets/. The
    * archive is returned as a single buffer without writing any output file;
@@ -185,6 +214,13 @@ class HTMLExporter {
    */
   static std::shared_ptr<Data> ToData(PAGXDocument& document, const Options& options = {},
                                       std::string* errorMsg = nullptr);
+
+  /**
+   * Overload that additionally receives recoverable export warnings. Existing callers keep using
+   * the original signature above.
+   */
+  static std::shared_ptr<Data> ToData(PAGXDocument& document, const Options& options,
+                                      std::string* errorMsg, std::vector<std::string>* warnings);
 };
 
 }  // namespace pagx

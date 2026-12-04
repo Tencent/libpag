@@ -481,8 +481,87 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextureFilter) {
   EXPECT_FLOAT_EQ(imported->radius, 80.0f);
   EXPECT_EQ(imported->seed, 3491U);
   EXPECT_TRUE(imported->clipToShape);
+  ASSERT_FALSE(reloaded->layers.empty());
+  ASSERT_EQ(reloaded->layers.front()->filters.size(), 2u);
+  EXPECT_EQ(reloaded->layers.front()->filters[0]->nodeType(), pagx::NodeType::BlurFilter);
+  EXPECT_EQ(reloaded->layers.front()->filters[1]->nodeType(), pagx::NodeType::TextureFilter);
 
   SaveFile(svg, "PAGXSVGTest/svg_export_texture.svg");
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_TextureBeforeBlurRoundTrip) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {100, 100};
+  rect->size = {120, 120};
+  auto* fill = doc->makeNode<pagx::Fill>();
+  auto* color = doc->makeNode<pagx::SolidColor>();
+  color->color = {0.2f, 0.4f, 0.8f, 1.0f};
+  fill->color = color;
+  auto* texture = doc->makeNode<pagx::TextureFilter>();
+  texture->sizeX = 32;
+  texture->sizeY = 16;
+  texture->radius = 12;
+  texture->seed = 3491;
+  texture->clipToShape = false;
+  auto* blur = doc->makeNode<pagx::BlurFilter>();
+  blur->blurX = 7;
+  blur->blurY = 5;
+  layer->contents = {rect, fill};
+  layer->filters = {texture, blur};
+  doc->layers = {layer};
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_TRUE(svg.find("in=\"textureDisplaced") != std::string::npos) << svg;
+
+  auto reloaded = pagx::SVGImporter::ParseString(svg);
+  ASSERT_TRUE(reloaded != nullptr);
+  ASSERT_FALSE(reloaded->layers.empty());
+  const auto& filters = reloaded->layers.front()->filters;
+  ASSERT_EQ(filters.size(), 2u);
+  EXPECT_EQ(filters[0]->nodeType(), pagx::NodeType::TextureFilter);
+  EXPECT_EQ(filters[1]->nodeType(), pagx::NodeType::BlurFilter);
+  auto* importedBlur = static_cast<const pagx::BlurFilter*>(filters[1]);
+  EXPECT_FLOAT_EQ(importedBlur->blurX, 7.0f);
+  EXPECT_FLOAT_EQ(importedBlur->blurY, 5.0f);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_TextureShadowBlurRoundTrip) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {100, 100};
+  rect->size = {120, 120};
+  auto* fill = doc->makeNode<pagx::Fill>();
+  auto* color = doc->makeNode<pagx::SolidColor>();
+  color->color = {0.2f, 0.4f, 0.8f, 1.0f};
+  fill->color = color;
+  auto* texture = doc->makeNode<pagx::TextureFilter>();
+  texture->sizeX = 24;
+  texture->sizeY = 24;
+  texture->radius = 8;
+  auto* shadow = doc->makeNode<pagx::DropShadowFilter>();
+  shadow->offsetX = 16;
+  shadow->offsetY = 12;
+  shadow->blurX = 6;
+  shadow->blurY = 6;
+  auto* blur = doc->makeNode<pagx::BlurFilter>();
+  blur->blurX = 3;
+  blur->blurY = 3;
+  layer->contents = {rect, fill};
+  layer->filters = {texture, shadow, blur};
+  doc->layers = {layer};
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  auto reloaded = pagx::SVGImporter::ParseString(svg);
+  ASSERT_TRUE(reloaded != nullptr);
+  ASSERT_FALSE(reloaded->layers.empty());
+  const auto& filters = reloaded->layers.front()->filters;
+  ASSERT_EQ(filters.size(), 3u);
+  EXPECT_EQ(filters[0]->nodeType(), pagx::NodeType::TextureFilter);
+  EXPECT_EQ(filters[1]->nodeType(), pagx::NodeType::DropShadowFilter);
+  EXPECT_EQ(filters[2]->nodeType(), pagx::NodeType::BlurFilter);
 }
 
 PAGX_TEST(PAGXSVGTest, SVGExport_TextureFilterClipOff) {
@@ -511,7 +590,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextureFilterClipOff) {
   EXPECT_EQ(svg.find("<feComponentTransfer"), std::string::npos);
   EXPECT_EQ(svg.find("operator=\"atop\""), std::string::npos);
   EXPECT_NE(svg.find("filterUnits=\"userSpaceOnUse\""), std::string::npos);
-  EXPECT_NE(svg.find("width=\"524\""), std::string::npos);
+  // 120px square centered in 200px plus the 203px texture sampling outset.
+  EXPECT_NE(svg.find("width=\"526\""), std::string::npos) << svg;
 
   auto reloaded = pagx::SVGImporter::ParseString(svg);
   ASSERT_TRUE(reloaded != nullptr);
@@ -524,6 +604,33 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextureFilterClipOff) {
   }
   ASSERT_NE(imported, nullptr);
   EXPECT_FALSE(imported->clipToShape);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_InvalidTextureSeedFallsBackToZero) {
+  const std::string svg = R"SVG(
+    <svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+      <defs>
+        <filter id="texture">
+          <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3"
+                        seed="-1" data-pagx-seed="-1" result="noise"/>
+          <feDisplacementMap in="SourceGraphic" in2="noise" scale="8"
+                             xChannelSelector="R" yChannelSelector="G"/>
+        </filter>
+      </defs>
+      <rect x="20" y="20" width="60" height="60" filter="url(#texture)"/>
+    </svg>
+  )SVG";
+  auto doc = pagx::SVGImporter::ParseString(svg);
+  ASSERT_TRUE(doc != nullptr);
+  const pagx::TextureFilter* texture = nullptr;
+  for (const auto& node : doc->nodes) {
+    if (node->nodeType() == pagx::NodeType::TextureFilter) {
+      texture = static_cast<const pagx::TextureFilter*>(node.get());
+      break;
+    }
+  }
+  ASSERT_NE(texture, nullptr);
+  EXPECT_EQ(texture->seed, 0U);
 }
 
 CLI_TEST(PAGXSVGTextureFilterCliTest, SmallArtworkUsesLocalOutputBounds) {
@@ -547,9 +654,10 @@ CLI_TEST(PAGXSVGTextureFilterCliTest, SmallArtworkUsesLocalOutputBounds) {
   layer->filters = {texture};
   doc->layers = {layer};
   auto svg = pagx::SVGExporter::ToSVG(*doc);
-  EXPECT_NE(svg.find("filterUnits=\"userSpaceOnUse\""), std::string::npos);
-  EXPECT_NE(svg.find("x=\"-52\""), std::string::npos);
-  EXPECT_NE(svg.find("width=\"124\""), std::string::npos);
+  EXPECT_NE(svg.find("filterUnits=\"userSpaceOnUse\""), std::string::npos) << svg;
+  // 20px artwork expanded by radius * 2.5 + 3 = 53px on each side.
+  EXPECT_NE(svg.find("x=\"-53\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("width=\"126\""), std::string::npos) << svg;
 }
 
 CLI_TEST(PAGXSVGTextureFilterCliTest, ZeroSizeIsIdentity) {

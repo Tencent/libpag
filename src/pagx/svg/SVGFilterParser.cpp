@@ -27,6 +27,7 @@
 #include "pagx/nodes/NoiseFilter.h"
 #include "pagx/nodes/TextureFilter.h"
 #include "pagx/svg/SVGNoiseUtils.h"
+#include "pagx/utils/ExporterUtils.h"
 #include "pagx/utils/StringParser.h"
 
 namespace pagx {
@@ -122,8 +123,7 @@ bool SVGFilterParser::parse(const std::shared_ptr<DOMNode>& filterElement,
     } else if (node->name == "feColorMatrix" &&
                context_->getAttribute(node, "in") == currentFilterResult &&
                isAlphaExtractMatrix(node)) {
-      consumed =
-          parseCurrentResultShadow(primitives, index, currentFilterResult, filters);
+      consumed = parseCurrentResultShadow(primitives, index, currentFilterResult, filters);
     } else if (node->name == "feColorMatrix" &&
                context_->getAttribute(node, "in") == "SourceAlpha") {
       consumed = parseColorMatrixShadow(primitives, index, shadowOnly, filters);
@@ -339,8 +339,7 @@ size_t SVGFilterParser::parseCurrentResultShadow(
     const std::string& currentFilterResult, std::vector<LayerFilter*>& filters) {
   const size_t size = primitives.size();
   if (index + 4 >= size || primitives[index + 1]->name != "feGaussianBlur" ||
-      primitives[index + 2]->name != "feOffset" ||
-      primitives[index + 3]->name != "feColorMatrix" ||
+      primitives[index + 2]->name != "feOffset" || primitives[index + 3]->name != "feColorMatrix" ||
       primitives[index + 4]->name != "feMerge" ||
       context_->getAttribute(primitives[index + 1], "in") !=
           context_->getAttribute(primitives[index], "result") ||
@@ -463,10 +462,9 @@ size_t SVGFilterParser::parseForegroundBlur(const std::vector<std::shared_ptr<DO
                                             std::vector<LayerFilter*>& filters) {
   const auto& node = primitives[index];
   const std::string in = context_->getAttribute(node, "in");
-  bool sourceGraphic =
-      in == "SourceGraphic" || (in.empty() && index == 0) ||
-      (!currentFilterResult.empty() && in == currentFilterResult) ||
-      (in.empty() && currentFilterPrimitiveIndex == static_cast<int>(index) - 1);
+  bool sourceGraphic = in == "SourceGraphic" || (in.empty() && index == 0) ||
+                       (!currentFilterResult.empty() && in == currentFilterResult) ||
+                       (in.empty() && currentFilterPrimitiveIndex == static_cast<int>(index) - 1);
   if (!sourceGraphic && index > 0 && primitives[index - 1]->name == "feBlend") {
     sourceGraphic = isBlendOfSourceGraphic(primitives, index - 1);
   }
@@ -483,9 +481,9 @@ size_t SVGFilterParser::parseForegroundBlur(const std::vector<std::shared_ptr<DO
   return 1;
 }
 
-size_t SVGFilterParser::parseTexture(
-    const std::vector<std::shared_ptr<DOMNode>>& primitives, size_t index,
-    const std::string& currentFilterResult, std::vector<LayerFilter*>& filters) {
+size_t SVGFilterParser::parseTexture(const std::vector<std::shared_ptr<DOMNode>>& primitives,
+                                     size_t index, const std::string& currentFilterResult,
+                                     std::vector<LayerFilter*>& filters) {
   const auto& displacement = primitives[index];
   const auto input = context_->getAttribute(displacement, "in", "SourceGraphic");
   if (!currentFilterResult.empty() && input != currentFilterResult) {
@@ -518,10 +516,10 @@ size_t SVGFilterParser::parseTexture(
   auto* texture = context_->_document->makeNode<TextureFilter>();
   texture->sizeX = 1.0f / frequency[0];
   texture->sizeY = frequency.size() > 1 ? 1.0f / frequency[1] : texture->sizeX;
-  texture->sizeX = ParseFloatOr(context_->getAttribute(turbulence, "data-pagx-size-x"),
-                                texture->sizeX);
-  texture->sizeY = ParseFloatOr(context_->getAttribute(turbulence, "data-pagx-size-y"),
-                                texture->sizeY);
+  texture->sizeX =
+      ParseFloatOr(context_->getAttribute(turbulence, "data-pagx-size-x"), texture->sizeX);
+  texture->sizeY =
+      ParseFloatOr(context_->getAttribute(turbulence, "data-pagx-size-y"), texture->sizeY);
   texture->sizeX = std::clamp(texture->sizeX, 0.0f, 100.0f);
   texture->sizeY = std::clamp(texture->sizeY, 0.0f, 100.0f);
   const float scale = ParseFloatOr(context_->getAttribute(displacement, "scale"), 0.0f);
@@ -529,7 +527,8 @@ size_t SVGFilterParser::parseTexture(
   const auto originalSeed = context_->getAttribute(turbulence, "data-pagx-seed");
   const auto seedText =
       originalSeed.empty() ? context_->getAttribute(turbulence, "seed", "0") : originalSeed;
-  texture->seed = static_cast<uint32_t>(std::strtoull(seedText.c_str(), nullptr, 10));
+  uint32_t seed = 0;
+  texture->seed = ParseTextureSeed(seedText, &seed) ? seed : 0;
   texture->clipToShape =
       context_->getAttribute(turbulence, "data-pagx-clip-to-shape", "false") == "true";
 
@@ -541,8 +540,7 @@ size_t SVGFilterParser::parseTexture(
     displacedResult = context_->getAttribute(primitives[index + consumed], "result");
     ++consumed;
   }
-  if (index + consumed < primitives.size() &&
-      primitives[index + consumed]->name == "feComposite" &&
+  if (index + consumed < primitives.size() && primitives[index + consumed]->name == "feComposite" &&
       context_->getAttribute(primitives[index + consumed], "in") == displacedResult &&
       context_->getAttribute(primitives[index + consumed], "in2") == input &&
       context_->getAttribute(primitives[index + consumed], "operator") == "atop") {

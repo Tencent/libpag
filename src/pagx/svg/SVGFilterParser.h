@@ -20,6 +20,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <string>
 #include <vector>
 #include "pagx/svg/SVGParserContext.h"
 
@@ -49,11 +50,9 @@ class SVGFilterParser {
                            std::vector<LayerStyle*>& styles);
   size_t parseForegroundBlur(const std::vector<std::shared_ptr<DOMNode>>& primitives, size_t index,
                              bool blurMergesWithSource, const std::string& currentFilterResult,
-                             int currentFilterPrimitiveIndex,
-                             std::vector<LayerFilter*>& filters);
+                             int currentFilterPrimitiveIndex, std::vector<LayerFilter*>& filters);
   size_t parseTexture(const std::vector<std::shared_ptr<DOMNode>>& primitives, size_t index,
-                      const std::string& currentFilterResult,
-                      std::vector<LayerFilter*>& filters);
+                      const std::string& currentFilterResult, std::vector<LayerFilter*>& filters);
   size_t parseCurrentResultShadow(const std::vector<std::shared_ptr<DOMNode>>& primitives,
                                   size_t index, const std::string& currentFilterResult,
                                   std::vector<LayerFilter*>& filters);

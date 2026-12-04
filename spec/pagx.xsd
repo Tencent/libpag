@@ -896,7 +896,7 @@
   <!-- TextureFilter -->
   <xs:complexType name="TextureFilterType">
     <xs:attributeGroup ref="CommonAttributes"/>
-    <xs:attribute name="sizeX" default="25">
+    <xs:attribute name="sizeX" default="0.5">
       <xs:simpleType>
         <xs:restriction base="xs:decimal">
           <xs:minInclusive value="0"/>
@@ -904,7 +904,7 @@
         </xs:restriction>
       </xs:simpleType>
     </xs:attribute>
-    <xs:attribute name="sizeY" default="25">
+    <xs:attribute name="sizeY" default="0.5">
       <xs:simpleType>
         <xs:restriction base="xs:decimal">
           <xs:minInclusive value="0"/>
@@ -912,7 +912,7 @@
         </xs:restriction>
       </xs:simpleType>
     </xs:attribute>
-    <xs:attribute name="radius" default="20">
+    <xs:attribute name="radius" default="4">
       <xs:simpleType>
         <xs:restriction base="xs:decimal">
           <xs:minInclusive value="0"/>
@@ -921,7 +921,7 @@
       </xs:simpleType>
     </xs:attribute>
     <xs:attribute name="seed" type="xs:unsignedInt" default="0"/>
-    <xs:attribute name="clipToShape" type="xs:boolean" default="true"/>
+    <xs:attribute name="clipToShape" type="xs:boolean" default="false"/>
   </xs:complexType>
 
   <!-- ========================= VectorElement Group ========================= -->
