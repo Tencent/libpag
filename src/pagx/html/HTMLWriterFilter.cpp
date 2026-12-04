@@ -576,11 +576,15 @@ std::string HTMLWriter::writeAnimatedMaskDef(const Layer* mask, MaskType type) {
   _defs->addAttr("id", id);
   // userSpaceOnUse on both axes keeps the mask content in the masked element's own coordinate
   // space, which is the same space its children paint in, so no extra positioning is needed.
+  // The region has to cover that whole space, not just [0, docWidth]: a host placed away from the
+  // origin paints its mask content at local coordinates that are partly negative, and a region
+  // anchored at 0 clipped exactly that part away. Extending it symmetrically keeps every local
+  // coordinate visible; the static route keeps its own tight bounds.
   _defs->addAttr("maskUnits", "userSpaceOnUse");
-  _defs->addAttr("x", "0");
-  _defs->addAttr("y", "0");
-  _defs->addAttr("width", CssFloatToString(_ctx->docWidth));
-  _defs->addAttr("height", CssFloatToString(_ctx->docHeight));
+  _defs->addAttr("x", CssFloatToString(-_ctx->docWidth));
+  _defs->addAttr("y", CssFloatToString(-_ctx->docHeight));
+  _defs->addAttr("width", CssFloatToString(_ctx->docWidth * 3.0f));
+  _defs->addAttr("height", CssFloatToString(_ctx->docHeight * 3.0f));
   _defs->addAttr("maskContentUnits", "userSpaceOnUse");
   _defs->addAttr("style", type == MaskType::Luminance ? "mask-type:luminance" : "mask-type:alpha");
   _defs->closeTagStart();

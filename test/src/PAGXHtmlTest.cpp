@@ -7963,6 +7963,25 @@ CLI_TEST(PAGXHtmlTest, AnIdContainingPxIsNotRenamedByRounding) {
   EXPECT_NE(html.find("@keyframes " + name), std::string::npos) << html;
 }
 
+// An animated mask lives in the host's local space, where a host placed away from the origin paints
+// at negative coordinates. Its region has to cover that space instead of starting at zero.
+CLI_TEST(PAGXHtmlTest, AnimatedMaskRegionCoversNegativeLocalCoordinates) {
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadAndConvert(
+      ProjectPath::Absolute("resources/pagx_to_html/animations/composite/19_mask_group_path.pagx"),
+      options);
+  ASSERT_FALSE(html.empty());
+  auto maskAt = html.find("maskContentUnits=\"userSpaceOnUse\"");
+  ASSERT_NE(maskAt, std::string::npos) << html;
+  auto tagStart = html.rfind("<mask", maskAt);
+  ASSERT_NE(tagStart, std::string::npos) << html;
+  auto tag = html.substr(tagStart, maskAt - tagStart);
+  // A region anchored at 0 would clip everything the host paints at a negative local coordinate.
+  EXPECT_NE(tag.find("x=\"-"), std::string::npos) << tag;
+  EXPECT_EQ(tag.find("x=\"0\""), std::string::npos) << tag;
+}
+
 // A segment can run past the window, and an eased one has already passed integers the linear
 // reading of the window never reaches. Those crossings are real events and must be enumerated.
 CLI_TEST(PAGXHtmlTest, PointCountCrossingsUseTheEasedValueAtTheWindowEnd) {
