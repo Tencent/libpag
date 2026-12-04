@@ -554,6 +554,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextureShadowBlurRoundTrip) {
   doc->layers = {layer};
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
+  EXPECT_NE(svg.find("in=\"textureDisplaced"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("in=\"filterShadowMerged"), std::string::npos) << svg;
   auto reloaded = pagx::SVGImporter::ParseString(svg);
   ASSERT_TRUE(reloaded != nullptr);
   ASSERT_FALSE(reloaded->layers.empty());
@@ -631,6 +633,30 @@ PAGX_TEST(PAGXSVGTest, SVGImport_InvalidTextureSeedFallsBackToZero) {
   }
   ASSERT_NE(texture, nullptr);
   EXPECT_EQ(texture->seed, 0U);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_TextureUsesImplicitPrecedingInput) {
+  const std::string svg = R"SVG(
+    <svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+      <defs>
+        <filter id="texture">
+          <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3"
+                        seed="7" result="noise"/>
+          <feGaussianBlur in="SourceGraphic" stdDeviation="2" result="blurred"/>
+          <feDisplacementMap in2="noise" scale="8"
+                             xChannelSelector="R" yChannelSelector="G"/>
+        </filter>
+      </defs>
+      <rect x="20" y="20" width="60" height="60" filter="url(#texture)"/>
+    </svg>
+  )SVG";
+  auto doc = pagx::SVGImporter::ParseString(svg);
+  ASSERT_TRUE(doc != nullptr);
+  ASSERT_FALSE(doc->layers.empty());
+  const auto& filters = doc->layers.front()->filters;
+  ASSERT_EQ(filters.size(), 2u);
+  EXPECT_EQ(filters[0]->nodeType(), pagx::NodeType::BlurFilter);
+  EXPECT_EQ(filters[1]->nodeType(), pagx::NodeType::TextureFilter);
 }
 
 CLI_TEST(PAGXSVGTextureFilterCliTest, SmallArtworkUsesLocalOutputBounds) {
@@ -3468,6 +3494,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_FilterCombinationDropShadowPlusBlur) {
   EXPECT_NE(svg.find("<feGaussianBlur"), std::string::npos);
   // Non-square blur emits "x y" stdDeviation.
   EXPECT_NE(svg.find("stdDeviation=\"4 8\""), std::string::npos);
+  EXPECT_NE(svg.find("in=\"SourceAlpha\""), std::string::npos);
+  EXPECT_EQ(svg.find("filterShadowAlpha"), std::string::npos);
 }
 
 PAGX_TEST(PAGXSVGTest, SVGExport_ConvertTextToPathDisabled) {

@@ -2996,6 +2996,22 @@ CLI_TEST(PAGXHtmlTest, TextureFilterRasterizesByDefault) {
   EXPECT_NE(warnings[0].find("was rasterized"), std::string::npos);
 }
 
+CLI_TEST(PAGXHtmlTest, InvisibleTextureLayerIsNotRasterized) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* layer = doc->makeNode<pagx::Layer>("hidden-texture");
+  layer->visible = false;
+  auto* texture = doc->makeNode<pagx::TextureFilter>();
+  layer->filters = {texture};
+  doc->layers = {layer};
+
+  std::vector<std::string> warnings;
+  auto html = ConvertToHTML(doc, pagx::HTMLExportOptions(), &warnings);
+  ASSERT_FALSE(html.empty());
+  EXPECT_EQ(html.find("texture_0.png"), std::string::npos) << html;
+  EXPECT_NE(html.find("id=\"hidden-texture\""), std::string::npos) << html;
+  EXPECT_TRUE(warnings.empty());
+}
+
 CLI_TEST(PAGXHtmlTest, TextureFilterZeroSizeIsIdentity) {
   auto doc = pagx::PAGXDocument::Make(100, 100);
   auto* layer = doc->makeNode<pagx::Layer>();
@@ -3025,6 +3041,8 @@ CLI_TEST(PAGXHtmlTest, TextureFilterZeroSizeIsIdentity) {
   EXPECT_EQ(html.find("inf"), std::string::npos);
   EXPECT_NE(html.find("data-pagx-size-x=\"0\""), std::string::npos);
   EXPECT_NE(html.find("scale=\"0\""), std::string::npos);
+  EXPECT_EQ(html.find("filterUnits=\"userSpaceOnUse\""), std::string::npos) << html;
+  EXPECT_NE(html.find("x=\"-50%\""), std::string::npos) << html;
 
   auto wrapped = "<html><body style=\"width:100px;height:100px\">" + html + "</body></html>";
   auto reimported = pagx::HTMLImporter::ParseString(wrapped);

@@ -119,7 +119,8 @@ bool SVGFilterParser::parse(const std::shared_ptr<DOMNode>& filterElement,
 
     size_t consumed = 0;
     if (node->name == "feDisplacementMap") {
-      consumed = parseTexture(primitives, index, currentFilterResult, filters);
+      consumed = parseTexture(primitives, index, currentFilterResult, currentFilterPrimitiveIndex,
+                              filters);
     } else if (node->name == "feColorMatrix" &&
                context_->getAttribute(node, "in") == currentFilterResult &&
                isAlphaExtractMatrix(node)) {
@@ -483,10 +484,15 @@ size_t SVGFilterParser::parseForegroundBlur(const std::vector<std::shared_ptr<DO
 
 size_t SVGFilterParser::parseTexture(const std::vector<std::shared_ptr<DOMNode>>& primitives,
                                      size_t index, const std::string& currentFilterResult,
+                                     int currentFilterPrimitiveIndex,
                                      std::vector<LayerFilter*>& filters) {
   const auto& displacement = primitives[index];
-  const auto input = context_->getAttribute(displacement, "in", "SourceGraphic");
-  if (!currentFilterResult.empty() && input != currentFilterResult) {
+  auto input = context_->getAttribute(displacement, "in");
+  const bool implicitInput =
+      input.empty() && (index == 0 || currentFilterPrimitiveIndex == static_cast<int>(index) - 1);
+  if (implicitInput) {
+    input = currentFilterResult.empty() ? "SourceGraphic" : currentFilterResult;
+  } else if (!currentFilterResult.empty() && input != currentFilterResult) {
     return 0;
   }
 

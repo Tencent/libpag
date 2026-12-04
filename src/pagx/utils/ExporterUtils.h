@@ -86,6 +86,11 @@ std::string EscapeCssFontFamily(const std::string& family);
 uint32_t TextureSVGSeed(uint32_t seed);
 
 /**
+ * Returns the SVG turbulence frequency used to represent a normalized texture cell size.
+ */
+float TextureSVGFrequency(float size);
+
+/**
  * Parses an unsigned decimal Texture seed without accepting signs, prefixes, whitespace, overflow,
  * or trailing characters.
  */

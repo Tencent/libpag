@@ -1484,9 +1484,8 @@ void SVGWriter::writeTextureFilter(const TextureFilter* texture, int& textureInd
   const auto sizeX = normalized.sizeX;
   const auto sizeY = normalized.sizeY;
   const auto radius = normalized.radius;
-  const auto fallbackSize = 0.5f;
-  const auto frequencyX = 1.0f / (sizeX > 0.0f ? sizeX : fallbackSize);
-  const auto frequencyY = 1.0f / (sizeY > 0.0f ? sizeY : fallbackSize);
+  const auto frequencyX = TextureSVGFrequency(sizeX);
+  const auto frequencyY = TextureSVGFrequency(sizeY);
   const auto effectiveRadius = sizeX > 0.0f && sizeY > 0.0f ? radius : 0.0f;
 
   // Keep the primitive for identity parameters. Removing it would preserve the pixels but lose the
@@ -1535,6 +1534,10 @@ void SVGWriter::writeFilterList(const std::vector<LayerFilter*>& filters, int& s
   int blurIndex = 0;
   int noiseIndex = 0;
   int textureIndex = 0;
+  const bool hasTextureFilter =
+      std::any_of(filters.begin(), filters.end(), [](const LayerFilter* filter) {
+        return filter != nullptr && filter->nodeType() == NodeType::TextureFilter;
+      });
   for (const auto* filter : filters) {
     switch (filter->nodeType()) {
       case NodeType::BlurFilter: {
@@ -1550,7 +1553,18 @@ void SVGWriter::writeFilterList(const std::vector<LayerFilter*>& filters, int& s
       }
       case NodeType::DropShadowFilter: {
         auto shadow = static_cast<const DropShadowFilter*>(filter);
-        writeDropShadowFilter(shadow, shadowIndex, currentSource);
+        if (hasTextureFilter) {
+          // Texture makes filter order observable because DropShadow must consume the displaced
+          // source. Preserve the established aggregate output for non-texture chains.
+          writeDropShadowFilter(shadow, shadowIndex, currentSource);
+        } else {
+          agg.dropShadowResults.push_back(writeDropShadowFragment(shadow->blurX, shadow->blurY,
+                                                                  shadow->offsetX, shadow->offsetY,
+                                                                  shadow->color, shadowIndex++));
+          if (!shadow->shadowOnly) {
+            agg.needSourceGraphic = true;
+          }
+        }
         break;
       }
       case NodeType::InnerShadowFilter: {

@@ -13,6 +13,7 @@
 
 #include "pagx/html/HTMLTextureFilterRenderer.h"
 #include <algorithm>
+#include <memory>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -33,7 +34,7 @@ void CollectTextureLayers(const std::vector<Layer*>& layers,
                           std::unordered_set<const Composition*>* visitedCompositions,
                           std::vector<Layer*>* out) {
   for (auto* layer : layers) {
-    if (layer == nullptr) {
+    if (layer == nullptr || !layer->visible) {
       continue;
     }
     for (const auto* filter : layer->filters) {
@@ -94,7 +95,11 @@ void HTMLTextureFilterRenderer::RenderAll(
     return;
   }
 
-  auto buildResult = LayerBuilder::BuildWithMap(&document);
+  if (context->layerBuildResult == nullptr) {
+    context->layerBuildResult =
+        std::make_shared<LayerBuildResult>(LayerBuilder::BuildWithMap(&document));
+  }
+  auto& buildResult = *context->layerBuildResult;
   if (buildResult.root == nullptr) {
     context->addWarning(
         "HTMLExporter: failed to build the tgfx layer tree for TextureFilter "

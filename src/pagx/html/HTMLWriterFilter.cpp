@@ -98,7 +98,11 @@ bool HTMLWriter::NeedsMirrorTiling(const Layer* layer) {
 
 const LayerBuildResult& HTMLWriter::ensureBuildResult() {
   if (_buildResult == nullptr) {
-    _buildResult = std::make_shared<LayerBuildResult>(LayerBuilder::BuildWithMap(_document));
+    if (_ctx->layerBuildResult == nullptr) {
+      _ctx->layerBuildResult =
+          std::make_shared<LayerBuildResult>(LayerBuilder::BuildWithMap(_document));
+    }
+    _buildResult = _ctx->layerBuildResult;
   }
   return *_buildResult;
 }
@@ -218,9 +222,17 @@ std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters
     }
     signature += "|";
   }
-  tgfx::Rect filterBounds = {};
   const auto layoutBounds = layer->layoutBounds();
-  if (containsTexture) {
+  float textureMargin = 0.0f;
+  for (const auto* filter : filters) {
+    if (filter->nodeType() == NodeType::TextureFilter) {
+      textureMargin += TextureFilterOutset(static_cast<const TextureFilter*>(filter));
+    }
+  }
+  const bool useRuntimeBounds = containsTexture && textureMargin > 0.0f;
+
+  tgfx::Rect filterBounds = {};
+  if (useRuntimeBounds) {
     auto runtimeLayer = ensureBuildResult().getLayer(layer);
     if (runtimeLayer != nullptr) {
       filterBounds = runtimeLayer->getBounds(runtimeLayer.get());
@@ -238,12 +250,6 @@ std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters
     }
   }
 
-  float textureMargin = 0.0f;
-  for (const auto* filter : filters) {
-    if (filter->nodeType() == NodeType::TextureFilter) {
-      textureMargin += TextureFilterOutset(static_cast<const TextureFilter*>(filter));
-    }
-  }
   auto cachedId = lookupFilterId(signature);
   if (!cachedId.empty()) {
     return "url(#" + cachedId + ")";
@@ -251,7 +257,7 @@ std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters
   std::string fid = _ctx->nextId("filter");
   _defs->openTag("filter");
   _defs->addAttr("id", fid);
-  if (containsTexture && !filterBounds.isEmpty()) {
+  if (useRuntimeBounds && !filterBounds.isEmpty()) {
     // The runtime layer owns the complete filter-chain bounds. Percent regions sized from the
     // layer box can clip Blur and DropShadow when their outset dominates a small Texture margin.
     _defs->addAttr("filterUnits", "userSpaceOnUse");
@@ -509,9 +515,8 @@ std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters
         const auto sizeX = normalized.sizeX;
         const auto sizeY = normalized.sizeY;
         const auto radius = normalized.radius;
-        const auto fallbackSize = 0.5f;
-        const auto frequencyX = 1.0f / (sizeX > 0.0f ? sizeX : fallbackSize);
-        const auto frequencyY = 1.0f / (sizeY > 0.0f ? sizeY : fallbackSize);
+        const auto frequencyX = TextureSVGFrequency(sizeX);
+        const auto frequencyY = TextureSVGFrequency(sizeY);
         const auto effectiveRadius = sizeX > 0.0f && sizeY > 0.0f ? radius : 0.0f;
         // Preserve an identity Texture primitive so the HTML round-trip retains the filter type
         // and editable parameters.

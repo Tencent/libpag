@@ -116,6 +116,12 @@ uint32_t TextureSVGSeed(uint32_t seed) {
   return 1U + seed % 16777215U;
 }
 
+float TextureSVGFrequency(float size) {
+  const float effectiveSize =
+      std::isfinite(size) && size > 0.0f ? size : Default<TextureFilter>().sizeX;
+  return 1.0f / effectiveSize;
+}
+
 bool ParseTextureSeed(const std::string& text, uint32_t* seed) {
   if (seed == nullptr || text.empty()) {
     return false;
@@ -127,7 +133,8 @@ bool ParseTextureSeed(const std::string& text, uint32_t* seed) {
 }
 
 float TextureFilterOutset(const TextureFilter* filter) {
-  auto runtime = tgfx::TextureFilter::Make(filter->sizeX, filter->sizeY, filter->radius,
+  auto normalized = NormalizeTextureFilterParams(filter->sizeX, filter->sizeY, filter->radius);
+  auto runtime = tgfx::TextureFilter::Make(normalized.sizeX, normalized.sizeY, normalized.radius,
                                            filter->seed, filter->clipToShape);
   if (runtime == nullptr) {
     return 0.0f;

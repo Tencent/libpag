@@ -1337,6 +1337,9 @@ Texture parameters use the same layer-local units as Figma and are serialized 1:
 additional density or scale conversion. `seed` is a static unsigned 32-bit integer so every
 platform selects the same pattern. Only `sizeX`, `sizeY`, and `radius` are animatable.
 
+SVG and HTML approximations retain an explicit identity Texture primitive when a size is zero or
+`radius` is zero, so the filter type and editable parameters survive a round trip.
+
 Within a layer, the `filters` array order is the filter application order. Layer styles are
 applied before layer filters; Texture keeps its authored position and is not reordered relative to
 other filters.
