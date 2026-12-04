@@ -500,15 +500,10 @@ class HTMLWriterContext {
       // so an extra `inset:0` box would become their parent and replace that layout. Such hosts keep
       // the outer route.
       bool isLayoutContainer = false;
+      bool hasDashes = false;
+      bool hasTrimWindow = false;
     };
     std::unordered_map<std::string, TagInfo> tagFacts = {};
-    // Whether a shape's own tag carries an authored dash pattern. A trim window is expressed through
-    // the same `stroke-dashoffset`/`dasharray` pair, so the two cannot share a tag; recording it at
-    // write time lets the animation pass refuse the combination without walking the document.
-    std::unordered_map<const Node*, bool> pathHasDashes = {};
-    // The shape a trim window applies to, so the frame pass can reach the tag those dash attributes
-    // end up on. Recorded where both are in hand instead of searching for the owner later.
-    std::unordered_map<const Node*, const Node*> trimShapes = {};
 
     struct RangeSelectorGlyph {
       const RangeSelector* selector = nullptr;

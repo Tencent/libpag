@@ -38,6 +38,47 @@
 
 namespace pagx {
 
+static bool PreserveResourceEntries(const std::filesystem::path& previous,
+                                    const std::filesystem::path& staged, std::error_code& error) {
+  std::filesystem::directory_iterator entries(previous, error);
+  if (error) {
+    return false;
+  }
+  const std::filesystem::directory_iterator end = {};
+  while (entries != end) {
+    const auto source = entries->path();
+    const auto destination = staged / source.filename();
+    const auto sourceStatus = entries->symlink_status(error);
+    if (error) {
+      return false;
+    }
+    const auto destinationStatus = std::filesystem::symlink_status(destination, error);
+    if (error == std::errc::no_such_file_or_directory) {
+      error.clear();
+    } else if (error) {
+      return false;
+    }
+    if (!std::filesystem::exists(destinationStatus)) {
+      std::filesystem::copy(source, destination,
+                            std::filesystem::copy_options::recursive |
+                                std::filesystem::copy_options::copy_symlinks,
+                            error);
+      if (error) {
+        return false;
+      }
+    } else if (std::filesystem::is_directory(sourceStatus) &&
+               std::filesystem::is_directory(destinationStatus) &&
+               !PreserveResourceEntries(source, destination, error)) {
+      return false;
+    }
+    entries.increment(error);
+    if (error) {
+      return false;
+    }
+  }
+  return true;
+}
+
 //==============================================================================
 // Coordinate rounding
 //==============================================================================
@@ -529,20 +570,14 @@ bool HTMLExporter::ToFile(PAGXDocument& document, const std::string& filePath,
     // files it just staged. Carrying the rest over keeps a `keep.txt` the user put beside the assets
     // from disappearing because a new export happened.
     std::error_code mergeEc = {};
-    for (const auto& entry : std::filesystem::directory_iterator(resourceDir, mergeEc)) {
-      const auto name = entry.path().filename();
-      const auto staged = stagingDir / name;
-      if (std::filesystem::exists(staged)) {
-        continue;
+    if (!PreserveResourceEntries(resourceDir, stagingDir, mergeEc)) {
+      std::error_code cleanupEc = {};
+      std::filesystem::remove_all(stagingDir, cleanupEc);
+      std::filesystem::remove(htmlStaging, cleanupEc);
+      if (errorMsg) {
+        *errorMsg = "failed to preserve existing resources: " + mergeEc.message();
       }
-      std::error_code moveEc = {};
-      std::filesystem::rename(entry.path(), staged, moveEc);
-      if (moveEc) {
-        std::filesystem::copy(entry.path(), staged,
-                              std::filesystem::copy_options::recursive |
-                                  std::filesystem::copy_options::overwrite_existing,
-                              moveEc);
-      }
+      return false;
     }
     std::filesystem::rename(resourceDir, backupDir, ec);
     if (ec) {

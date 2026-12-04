@@ -2676,7 +2676,8 @@ BundleChannelSet CollectBundleChannels(
       // frame right after the key already shows the shifted layout.
       AddBoundedSample(result.keyTimes, keys[k].time + kCrossingEpsilon, samplingLimit);
       for (Frame crossing :
-           ValueCrossingFrames(nullptr, v0, v1, keys[k].time, keys[k + 1].time, samplingLimit)) {
+           ValueCrossingFrames(result.repeaterCopiesCh, v0, v1, keys[k].time,
+                               keys[k + 1].time, samplingLimit)) {
         AddBoundedSample(result.keyTimes, crossing, samplingLimit);
         AddBoundedSample(result.keyTimes, crossing + kCrossingEpsilon, samplingLimit);
       }
@@ -4001,6 +4002,17 @@ std::string EvaluateKeyframeCssDecls(const DomTargetBundle& bundle, const Bundle
   return decls;
 }
 
+bool StopsDeclareSomething(const std::string& stops) {
+  size_t pos = 0;
+  while ((pos = stops.find("{ ", pos)) != std::string::npos) {
+    pos += 2;
+    if (pos < stops.size() && stops[pos] != ';') {
+      return true;
+    }
+  }
+  return false;
+}
+
 // A CSS identifier fragment for a registered variable: same sanitising as a keyframes name, without
 // the per-rule counter (one repeater owns one scale animation per axis).
 std::string MakeSafeVarFragment(const std::string& text) {
@@ -4097,7 +4109,7 @@ struct PoseTrackOutput {
 // True when every channel the bundle drives is one of a layer's two translation axes. The route is
 // chosen from the source objects, before any stop text exists, so a rule that also drives a
 // rotation, a paint or a geometry channel keeps the per-stop builder.
-bool IsPureTranslationBundle(const DomTargetBundle& bundle) {
+bool IsPureTranslationBundle(PAGXDocument& doc, const DomTargetBundle& bundle) {
   if (bundle.repeaterIndex >= 0 || bundle.hasTextOrigin || bundle.maskPath != nullptr ||
       bundle.composedGlyph || bundle.hasShadowBox) {
     return false;
@@ -4106,16 +4118,20 @@ bool IsPureTranslationBundle(const DomTargetBundle& bundle) {
   if (host == nullptr) {
     return false;
   }
-  const NodeType hostType = host->nodeType();
   bool sawAxis = false;
   for (const auto* object : bundle.objects) {
+    const auto* target = ResolveTargetNode(doc, object->target);
+    if (target == nullptr) {
+      return false;
+    }
+    const NodeType targetType = target->nodeType();
     for (const auto* channel : object->channels) {
       if (channel == nullptr) {
         continue;
       }
       // A channel with no role never reaches the output (a z-plane scale, a cap style), so it must
       // not decide the route: the same document without it has to export the same way.
-      const auto role = LookupChannelRole(hostType, channel->name);
+      const auto role = LookupChannelRole(targetType, channel->name);
       if (role == TargetChannelRole::Unknown) {
         continue;
       }
@@ -5625,6 +5641,9 @@ std::string EmitBundleKeyframeStops(const DomTargetBundle& bundle, const BundleC
         continue;
       }
       const SegmentEasing& easing = easeIt->second;
+      if (outSampled != nullptr) {
+        *outSampled = true;
+      }
       int count = 2;
       for (int candidate = 2; candidate <= 32; candidate *= 2) {
         count = candidate;
@@ -6493,6 +6512,7 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
     return a.lastMountIndex < b.lastMountIndex;
   });
 
+  std::unordered_map<std::string, unsigned> dashOffsetSources = {};
   for (const auto& mount : groups) {
     const auto* anim = mount.animation;
     auto bundles = GroupObjectsIntoDomBundles(_doc, anim, _ctx, _solidToPainter, _filterToLayer,
@@ -6510,7 +6530,6 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
     // Identical stops share one rule, even across bundles: a per-glyph fan-out where every glyph
     // ends up with the same keyframes (a uniform modifier colour, say) must not emit N copies.
     std::vector<std::pair<std::string, std::string>> emittedRules = {};
-    std::unordered_map<std::string, int> dashOffsetSources = {};
     std::set<std::string> emittedRepeaterScale = {};
     std::unordered_map<const Text*, MixedLayoutCache> mixedLayouts;
     for (const auto& bundle : bundles) {
@@ -6751,30 +6770,28 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
           // container opacity. The rule therefore publishes the registered variable the paints read,
           // which keeps one rule for the layer and needs no selector to find them.
           BundleChannelSet stopSet = ruleSet;
-          const bool drivesDashOffset =
-              stopSet.dashOffsetCh != nullptr || stopSet.trimStartCh != nullptr ||
-              stopSet.trimEndCh != nullptr || stopSet.trimOffsetCh != nullptr;
-          if (drivesDashOffset && ++dashOffsetSources[element.id] > 1) {
+          const bool emitsPaint = (stopSet.propertyGroups & 2) != 0;
+          const bool drivesTrim =
+              emitsPaint && (stopSet.trimStartCh != nullptr || stopSet.trimEndCh != nullptr ||
+                             stopSet.trimOffsetCh != nullptr);
+          const bool drivesDash = emitsPaint && stopSet.dashOffsetCh != nullptr;
+          auto& dashSources = dashOffsetSources[element.id];
+          if (drivesTrim) {
+            dashSources |= 1u;
+          }
+          if (drivesDash) {
+            dashSources |= 2u;
+          }
+          if (dashSources == 3u) {
             _ctx.animationError =
                 "a trim path and a stroke dash offset both drive stroke-dashoffset on one element";
             return {};
           }
-          const bool drivesTrim = stopSet.trimStartCh != nullptr || stopSet.trimEndCh != nullptr ||
-                                  stopSet.trimOffsetCh != nullptr;
-          if (drivesTrim && bundle.primaryHost != nullptr) {
-            // An authored dash pattern on the same painted shape shares the very declaration the trim
-            // window writes; there is no CSS form that carries both. The fact comes from the tag the
-            // writer emitted, not from walking the document.
-            const Node* painted = bundle.primaryHost;
-            auto shapeIt = _ctx.animation.trimShapes.find(painted);
-            if (shapeIt != _ctx.animation.trimShapes.end()) {
-              painted = shapeIt->second;
-            }
-            auto dashIt = _ctx.animation.pathHasDashes.find(painted);
-            if (dashIt != _ctx.animation.pathHasDashes.end() && dashIt->second) {
-              _ctx.animationError = "a trim path and a dashed stroke share stroke-dashoffset";
-              return {};
-            }
+          const auto paintFacts = _ctx.animation.tagFacts.find(element.id);
+          if (paintFacts != _ctx.animation.tagFacts.end() && paintFacts->second.hasDashes &&
+              (drivesTrim || (drivesDash && paintFacts->second.hasTrimWindow))) {
+            _ctx.animationError = "a trim path and a dashed stroke share stroke-dashoffset";
+            return {};
           }
           if (ruleSet.fauxBoldCh != nullptr) {
             // The emulation and a real Stroke write the same width variable. When the span has a
@@ -6805,7 +6822,7 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
           }
           std::string poseBaseDecl = {};
           std::vector<std::string> poseTrackDecls = {};
-          if (IsPureTranslationBundle(bundle) &&
+          if (IsPureTranslationBundle(_doc, bundle) &&
               EmitPoseTrackRules(bundle, stopSet, ruleTiming, element.tagName, ruleSets.size() == 1,
                                  mount.offset, mount.scope != 0, anim, animCounter, keyframesCss,
                                  poseTrackDecls, poseBaseDecl, edits.registeredVars)) {
@@ -6858,12 +6875,6 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
             }
             if (kfName.empty()) {
               kfName = MakeSafeKeyframesName(bundle.domId, animCounter++);
-              // The other two sampling routes: a rule that rewrites the outline per stop (the `d`
-              // string changes with every frame) and one that lays out mixed text per stop. Both
-              // recompute the whole geometry each frame, so both are declared approximations.
-              if (movesExtent || mixedLayout != nullptr) {
-                stopSet.sampledStops = true;
-              }
               if (stopSet.sampledStops) {
                 // Declared approximation: the stops below are a 4-frame grid, not source events.
                 keyframesCss +=

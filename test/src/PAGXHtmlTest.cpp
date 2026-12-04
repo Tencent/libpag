@@ -5012,7 +5012,7 @@ CLI_TEST(PAGXHtmlTest, StaticFormsStayFrozenWhileTheAnimationGateIsOpen) {
   ASSERT_FALSE(animatedTag.empty()) << animatedHtml;
   EXPECT_NE(animatedTag.find("rotate(20deg)"), std::string::npos) << animatedTag;
 
-  // The same gate decides whether a lone TrimPath placed after the painter trims the stroke.
+  // A static trim keeps its positional rule when only the stroke color is animated.
   auto trimXml = [](bool animated) {
     return std::string(R"(<pagx width="320" height="200">
     <Layer left="0" right="0" top="0" bottom="0">
@@ -5039,7 +5039,7 @@ CLI_TEST(PAGXHtmlTest, StaticFormsStayFrozenWhileTheAnimationGateIsOpen) {
   EXPECT_EQ(staticTrim.find("stroke-dasharray"), std::string::npos) << staticTrim;
   auto animatedTrim = LoadXMLAndConvert(trimXml(true), animatedOptions);
   ASSERT_FALSE(animatedTrim.empty());
-  EXPECT_NE(animatedTrim.find("stroke-dasharray"), std::string::npos) << animatedTrim;
+  EXPECT_EQ(animatedTrim.find("stroke-dasharray"), std::string::npos) << animatedTrim;
 }
 
 // A non-zero authored radius bakes a rounded outline into the static path, so the tag is a <path>
@@ -8313,6 +8313,67 @@ CLI_TEST(PAGXHtmlTest, TrimOnADashedStrokeIsRefused) {
   EXPECT_NE(error.find("dashed stroke"), std::string::npos) << error;
 }
 
+static std::string TrimPaintInput(const std::string& contents) {
+  return std::string(R"(<pagx width="200" height="120">
+    <Layer left="0" right="0" top="0" bottom="0">)") +
+         contents + R"(
+    </Layer>
+    <Animations>
+      <Animation id="trimMotion" duration="60" frameRate="60" loop="once">
+        <Object target="trim">
+          <Channel name="end" type="float">
+            <Key time="0" value="1" interpolation="linear"/>
+            <Key time="60" value="0.5"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+}
+
+CLI_TEST(PAGXHtmlTest, TrimDashFactsStayWithEachPaint) {
+  const std::vector<std::string> paints = {
+      R"(<Path data="M20 60L180 60"/>
+        <Stroke color="#2563EB" width="6" dashes="6 4"/>
+        <Stroke color="#BE123C" width="3"/>
+        <TrimPath id="trim" start="0" end="1" type="separate"/>)",
+      R"(<Path data="M20 60L180 60"/>
+        <Stroke color="#2563EB" width="6" dashes="6 4"/>
+        <Rectangle position="100,60" size="100,50"/>
+        <Stroke color="#BE123C" width="3"/>
+        <TrimPath id="trim" start="0" end="1" type="separate"/>)"};
+  for (const auto& paint : paints) {
+    auto doc = pagx::PAGXImporter::FromXML(TrimPaintInput(paint));
+    ASSERT_TRUE(doc != nullptr);
+    std::string error = {};
+    const auto html = pagx::HTMLExporter::ToHTML(
+        *doc, TempDir(), pagx::HTMLOutputMode::Fragment, {}, &error);
+    EXPECT_TRUE(html.empty());
+    EXPECT_NE(error.find("dashed stroke"), std::string::npos) << error;
+  }
+}
+
+CLI_TEST(PAGXHtmlTest, TrimDoesNotRejectAnUnrelatedDashedPaint) {
+  const auto xml = TrimPaintInput(R"(
+    <Group>
+      <Path data="M20 20L180 20"/>
+      <Stroke color="#2563EB" width="6" dashes="6 4"/>
+    </Group>
+    <Group>
+      <Path data="M20 60L180 60"/>
+      <TrimPath id="trim" start="0" end="1" type="separate"/>
+      <Stroke color="#BE123C" width="3"/>
+    </Group>)");
+  auto doc = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_TRUE(doc != nullptr);
+  std::string error = {};
+  const auto html = pagx::HTMLExporter::ToHTML(
+      *doc, TempDir(), pagx::HTMLOutputMode::Fragment, {}, &error);
+  EXPECT_FALSE(html.empty()) << error;
+  EXPECT_TRUE(error.empty()) << error;
+  EXPECT_NE(html.find("@keyframes"), std::string::npos);
+}
+
 // An animated mask lives in the host's local space, where a host placed away from the origin paints
 // at negative coordinates. Its region has to cover that space instead of starting at zero.
 CLI_TEST(PAGXHtmlTest, AnimatedMaskRegionCoversNegativeLocalCoordinates) {
@@ -8454,10 +8515,40 @@ CLI_TEST(PAGXHtmlTest, ExportToFileKeepsForeignFilesInTheResourceDirectory) {
   {
     std::ofstream keep(base + "/card/keep.txt", std::ios::binary);
     keep << "keep";
+    std::ofstream nested(base + "/card/fonts/keep.txt", std::ios::binary);
+    nested << "nested";
   }
   ASSERT_TRUE(pagx::HTMLExporter::ToFile(*doc, htmlPath, options, &error)) << error;
   EXPECT_TRUE(std::filesystem::exists(base + "/card/keep.txt"));
   EXPECT_EQ(ReadTextFile(base + "/card/keep.txt"), std::string("keep"));
+  EXPECT_EQ(ReadTextFile(base + "/card/fonts/keep.txt"), std::string("nested"));
+}
+
+CLI_TEST(PAGXHtmlTest, FailedPublishKeepsForeignResourceEntries) {
+  auto doc = pagx::PAGXImporter::FromFile(
+      ProjectPath::Absolute("resources/pagx_to_html/unit/embedded_font_with_animation.pagx"));
+  ASSERT_TRUE(doc != nullptr);
+  const auto base = TempDir() + "/ForeignResourcesPublishFailure";
+  std::filesystem::remove_all(base);
+  std::filesystem::create_directories(base + "/card/fonts");
+  std::filesystem::create_directories(base + "/card.html");
+  {
+    std::ofstream keep(base + "/card/keep.txt", std::ios::binary);
+    keep << "previous";
+    std::ofstream nested(base + "/card/fonts/keep.txt", std::ios::binary);
+    nested << "nested";
+    std::ofstream htmlMarker(base + "/card.html/keep.txt", std::ios::binary);
+    htmlMarker << "html";
+  }
+  std::string error = {};
+  EXPECT_FALSE(pagx::HTMLExporter::ToFile(*doc, base + "/card.html", {}, &error));
+  EXPECT_NE(error.find("html into place"), std::string::npos) << error;
+  EXPECT_EQ(ReadTextFile(base + "/card/keep.txt"), std::string("previous"));
+  EXPECT_EQ(ReadTextFile(base + "/card/fonts/keep.txt"), std::string("nested"));
+  EXPECT_EQ(ReadTextFile(base + "/card.html/keep.txt"), std::string("html"));
+  EXPECT_FALSE(std::filesystem::exists(base + "/card.tmp"));
+  EXPECT_FALSE(std::filesystem::exists(base + "/card.bak"));
+  EXPECT_FALSE(std::filesystem::exists(base + "/card.html.tmp"));
 }
 
 // The staging names belong to the export only while it runs. A file that happens to sit there was not
