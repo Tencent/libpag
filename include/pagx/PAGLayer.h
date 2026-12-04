@@ -22,6 +22,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "pagx/types/LayerRole.h"
 #include "pagx/types/Matrix.h"
 #include "pagx/types/Matrix3D.h"
 #include "pagx/types/Rect.h"
@@ -86,6 +87,19 @@ class PAGLayer : public std::enable_shared_from_this<PAGLayer> {
    * coordinates, use PAGScene::getGlobalBounds.
    */
   Rect getBounds() const;
+
+  /**
+   * Returns the interaction role of this layer (slot, hotspot, or none).
+   */
+  LayerRole role() const;
+
+  /**
+   * Returns the layer's layout rectangle in its own local coordinate space: (0, 0, layoutWidth,
+   * layoutHeight). Unlike getBounds(), which measures rendered content, this is the box the layout
+   * resolved for the layer, so it is meaningful for empty layers. Returns an empty rectangle if the
+   * layout size is unresolved.
+   */
+  Rect getLayoutBounds() const;
 
   /**
    * Returns whether this layer overlaps the given surface point. pixelHitTest selects the actual

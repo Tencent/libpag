@@ -223,6 +223,50 @@ DEFINE_ENUM_CONVERSION(WritingMode, WritingMode::Horizontal,
 DEFINE_ENUM_CONVERSION(Overflow, Overflow::Visible, {Overflow::Visible, "visible"},
                        {Overflow::Hidden, "hidden"})
 
+// LayerRole is matched case-insensitively: role names are short identifiers that authors and
+// generators spell in either case ('slot' / 'Slot'), and the value is not referenced by id
+// anywhere, so normalizing it cannot introduce ambiguity. The other enums above keep the exact
+// spelling the specification documents because their values are also used as channel strings.
+static std::string ToLowerASCII(const std::string& value) {
+  std::string result = value;
+  for (auto& character : result) {
+    character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
+  }
+  return result;
+}
+
+std::string LayerRoleToString(LayerRole role) {
+  switch (role) {
+    case LayerRole::Slot:
+      return "slot";
+    case LayerRole::Hotspot:
+      return "hotspot";
+    case LayerRole::None:
+    default:
+      return "none";
+  }
+}
+
+LayerRole LayerRoleFromString(const std::string& str) {
+  auto lowered = ToLowerASCII(str);
+  if (lowered == "slot") {
+    return LayerRole::Slot;
+  }
+  if (lowered == "hotspot") {
+    return LayerRole::Hotspot;
+  }
+  if (lowered == "none") {
+    return LayerRole::None;
+  }
+  LOGE("Invalid LayerRole value: \"%s\"", str.c_str());
+  return LayerRole::None;
+}
+
+bool IsValidLayerRoleString(const std::string& str) {
+  auto lowered = ToLowerASCII(str);
+  return lowered == "none" || lowered == "slot" || lowered == "hotspot";
+}
+
 DEFINE_ENUM_CONVERSION(SelectorUnit, SelectorUnit::Percentage, {SelectorUnit::Index, "index"},
                        {SelectorUnit::Percentage, "percentage"})
 

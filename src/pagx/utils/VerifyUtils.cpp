@@ -88,6 +88,9 @@ bool HasLayerOnlyFeatures(const Layer* layer) {
   if (!layer->includeInLayout) {
     return true;
   }
+  if (layer->role != LayerRole::None) {
+    return true;
+  }
   return false;
 }
 

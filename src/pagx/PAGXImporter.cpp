@@ -600,6 +600,17 @@ static Layer* ParseLayer(const DOMNode* node, PAGXDocument* doc) {
   }
   layer->timelines.clear();
   layer->vmContext = GetAttribute(node, "vmContext");
+  auto roleStr = GetAttribute(node, "role");
+  if (!roleStr.empty()) {
+    if (!IsValidLayerRoleString(roleStr)) {
+      ReportError(doc, node,
+                  "Invalid value '" + roleStr +
+                      "' for 'role' attribute. Expected: none, slot or "
+                      "hotspot.");
+    } else {
+      layer->role = LayerRoleFromString(roleStr);
+    }
+  }
 
   // Build directive attributes.
   layer->importDirective.source = GetAttribute(node, "import");

@@ -972,6 +972,7 @@ Layer 的子元素按类型自动归类为五个集合：
 | `mask` | idref | - | 遮罩图层引用 "@id" |
 | `maskType` | MaskType | alpha | 遮罩类型 |
 | `composition` | idref | - | Composition 引用 "@id" |
+| `role` | LayerRole | none | 图层的交互角色：`slot`（原生内容占位）或 `hotspot`（点击区域）。角色图层不绘制任何内容，几何取布局矩形，见 §5.6 |
 | `vmContext` | string | "" | ViewModel 绑定上下文路径，用于解析 DataBind 源路径 |
 | `startTime` | float | 0 | 时间锁定挂载的起始偏移（秒），仅对引用 Composition 的 Layer 生效（见 §8.3.3） |
 | `timeScale` | float | 1 | 时间锁定挂载的倍速，见 §8.3.3 |
@@ -1222,6 +1223,42 @@ Layer 的子元素按类型自动归类为五个集合：
 **遮罩规则**：
 - 遮罩图层自身不渲染（`visible` 属性被忽略）
 - 遮罩图层的变换不影响被遮罩图层
+
+### 5.6 图层角色（Layer Role）
+
+`role` 属性给图层声明一个交互角色，供宿主（播放器、编辑器）把图层矩形与原生界面元素对应起来。角色图层只是矩形占位，本身不绘制。
+
+**LayerRole**：
+
+| 值 | 说明 |
+|------|------|
+| `none` | 普通绘制图层（默认） |
+| `slot` | 原生内容占位：宿主在该矩形上放置原生视图，渲染器不在该处绘制任何内容，下层内容照常显示 |
+| `hotspot` | 点击区域：命中时按绘制顺序从上到下取第一个可见且矩形包含点击点的热区 |
+
+**共同规则**：
+
+- **必须有 `id`**。同一文档内（含嵌套 Composition、外部子文档实例）角色图层的 `id` 唯一，宿主按 id 回调和摆放。
+- **不得有内容**：不能有几何、绘制器、文本、样式、滤镜、遮罩、子图层，也不能引用 Composition。需要可见内容时，把内容放在相邻的普通图层里。
+- **参与布局与普通图层相同**。角色图层没有内容可供测量，所以宽高必须能由 `width` / `height`、百分比或约束确定，否则解析为 0 并在校验时报错。
+- **几何**：布局矩形 `(0, 0, w, h)`，`w`、`h` 为布局结果；经图层的全局变换映射到场景。与渲染边界（`getBounds`）不同，空图层同样有确定的矩形。
+- `visible="false"` 时角色失效：槽位表示宿主应隐藏对应的原生内容，热区不响应点击。
+- `alpha`、`blendMode` 与图层样式对角色图层无意义，忽略。
+- 角色图层可以被动画和 DataBind 驱动（如 `visible`、`x`、`y`）；`role` 本身不可动画、不可绑定。
+- 热区之间可以重叠（规范不禁止）。命中按绘制顺序从上到下进行，因此上层热区优先。
+
+**示例**：
+
+```xml
+<Layer id="card" left="16" top="100" width="343" height="160" layout="vertical" padding="12" gap="8">
+  <Layer id="title" height="24">
+    <Text text="可用权益" fontSize="14"/>
+    <Fill color="#333333"/>
+  </Layer>
+  <Layer id="slot_redeemInput" role="slot" width="100%" height="44"/>
+</Layer>
+<Layer id="hs_claimCoupon" role="hotspot" left="285" top="212" width="76" height="44"/>
+```
 
 ---
 

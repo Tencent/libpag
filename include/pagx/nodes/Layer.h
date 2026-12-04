@@ -32,6 +32,7 @@
 #include "pagx/types/Alignment.h"
 #include "pagx/types/Arrangement.h"
 #include "pagx/types/BlendMode.h"
+#include "pagx/types/LayerRole.h"
 #include "pagx/types/LayoutMode.h"
 #include "pagx/types/MaskType.h"
 #include "pagx/types/Matrix.h"
@@ -197,6 +198,12 @@ class Layer : public Node, public LayoutNode {
    * The ViewModel binding context path used to resolve DataBind sources (e.g. "$vm.propertyName").
    */
   std::string vmContext = {};
+
+  /**
+   * The interaction role of the layer. A role layer carries no content and is not drawn; its
+   * geometry is the layout rectangle (see LayerRole). The default value is None.
+   */
+  LayerRole role = LayerRole::None;
 
   /**
    * Time-lock start time in seconds (spec 6.3): declaring startTime or timeScale puts the

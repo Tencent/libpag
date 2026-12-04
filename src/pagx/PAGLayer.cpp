@@ -96,6 +96,18 @@ Rect PAGLayer::getBounds() const {
   return FromTGFX(bounds);
 }
 
+LayerRole PAGLayer::role() const {
+  return node != nullptr ? node->role : LayerRole::None;
+}
+
+Rect PAGLayer::getLayoutBounds() const {
+  if (node == nullptr) {
+    return {};
+  }
+  auto bounds = node->layoutBounds();
+  return Rect::MakeXYWH(0, 0, bounds.width, bounds.height);
+}
+
 bool PAGLayer::visible() const {
   return runtimeLayer != nullptr ? runtimeLayer->visible() : true;
 }

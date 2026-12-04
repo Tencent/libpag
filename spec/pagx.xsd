@@ -362,6 +362,14 @@
     </xs:restriction>
   </xs:simpleType>
 
+  <xs:simpleType name="LayerRoleType">
+    <xs:restriction base="xs:string">
+      <xs:enumeration value="none"/>
+      <xs:enumeration value="slot"/>
+      <xs:enumeration value="hotspot"/>
+    </xs:restriction>
+  </xs:simpleType>
+
   <xs:simpleType name="LayoutModeType">
     <xs:restriction base="xs:string">
       <xs:enumeration value="none"/>
@@ -999,6 +1007,7 @@
     <xs:attribute name="mask" type="IdRefType"/>
     <xs:attribute name="maskType" type="MaskTypeType" default="alpha"/>
     <xs:attribute name="composition" type="CompositionRefType"/>
+    <xs:attribute name="role" type="LayerRoleType" default="none"/>
     <xs:attribute name="matrix" type="MatrixType"/>
     <xs:attribute name="matrix3D" type="Matrix3DType"/>
     <xs:attribute name="anchor" type="PointType" default="0,0"/>

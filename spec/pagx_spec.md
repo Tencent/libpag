@@ -973,6 +973,7 @@ Layer child elements are automatically categorized into five collections by type
 | `maskType` | MaskType | alpha | Mask type |
 | `composition` | idref | - | Composition reference "@id" |
 | `vmContext` | string | "" | ViewModel binding context path for resolving DataBind sources |
+| `role` | LayerRole | none | Interaction role of the layer: `slot` (native content placeholder) or `hotspot` (tap target). A role layer draws nothing and takes its geometry from the layout rectangle, see §5.6 |
 | `startTime` | float | 0 | Time-locked mounting start offset (seconds); only effective on Layers referencing a Composition (see §8.3.3) |
 | `timeScale` | float | 1 | Time-locked mounting rate; see §8.3.3 |
 | `import` | string | - | External file path to import (see §7) |
@@ -1222,6 +1223,42 @@ Reference another layer as a mask using the `mask` attribute.
 **Masking Rules**:
 - The mask layer itself is not rendered (the `visible` attribute is ignored)
 - The mask layer's transforms do not affect the masked layer
+
+### 5.6 Layer Role
+
+The `role` attribute declares an interaction role on a layer so hosts (players, editors) can map its rectangle onto native UI elements. A role layer reserves a rectangle only; it draws nothing itself.
+
+**LayerRole**:
+
+| Value | Description |
+|------|-------------|
+| `none` | An ordinary drawing layer (default) |
+| `slot` | Native content placeholder: the host places a native view on the rectangle. The renderer draws nothing there, and content underneath shows through |
+| `hotspot` | Tap target: hit testing walks the hotspots from top to bottom in drawing order and returns the first visible one whose rectangle contains the point |
+
+**Common Rules**:
+
+- **An `id` is required.** Role layer ids are unique within a document, including nested Compositions and external sub-document instances, because the host looks layers up and places views by id.
+- **No content is allowed**: no geometry, painters, text, styles, filters, masks, or child layers, and no Composition reference. Put visible content in an adjacent ordinary layer instead.
+- **Layout participation is the same as for ordinary layers.** A role layer has no content to measure, so its size must be determined by `width` / `height`, a percentage, or constraints; otherwise it resolves to 0 and verification reports an error.
+- **Geometry**: the layout rectangle `(0, 0, w, h)` where `w` and `h` are the layout results, mapped into the scene by the layer's global transform. Unlike the rendered bounds (`getBounds`), it is well defined for an empty layer.
+- `visible="false"` disables the role: a slot tells the host to hide the corresponding native content, and a hotspot stops responding to taps.
+- `alpha`, `blendMode` and layer styles have no meaning on a role layer and are ignored.
+- Role layers can be driven by animations and DataBind (for example `visible`, `x`, `y`); `role` itself is neither animatable nor bindable.
+- Hotspots may overlap (the specification does not forbid it). Hit testing goes top-down in drawing order, so the upper hotspot wins.
+
+**Example**:
+
+```xml
+<Layer id="card" left="16" top="100" width="343" height="160" layout="vertical" padding="12" gap="8">
+  <Layer id="title" height="24">
+    <Text text="Benefits" fontSize="14"/>
+    <Fill color="#333333"/>
+  </Layer>
+  <Layer id="slot_redeemInput" role="slot" width="100%" height="44"/>
+</Layer>
+<Layer id="hs_claimCoupon" role="hotspot" left="285" top="212" width="76" height="44"/>
+```
 
 ---
 

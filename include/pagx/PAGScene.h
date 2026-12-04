@@ -226,6 +226,20 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
    */
   Rect getGlobalBounds(const std::shared_ptr<PAGLayer>& pagLayer) const;
 
+  /**
+   * Returns all layers with the given role in this scene, in drawing order (bottom-most first),
+   * including layers inside nested compositions and external sub-documents.
+   */
+  std::vector<std::shared_ptr<PAGLayer>> getLayersByRole(LayerRole role);
+
+  /**
+   * Returns the layout rectangle of the given layer mapped into surface coordinates (full on-screen
+   * transform including animation and display zoom/offset). When the transform is not axis-aligned,
+   * returns the axis-aligned bounding box of the mapped rectangle. Returns an empty rectangle if the
+   * layer is null, does not belong to this scene, or has no resolved layout size.
+   */
+  Rect getGlobalLayoutBounds(const std::shared_ptr<PAGLayer>& layer) const;
+
  private:
   PAGScene();
 
@@ -247,6 +261,17 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
   // composition is built into the tree once and cannot be patched in place).
   void buildRuntimeTree();
   void buildViewModels();
+
+  // Recursively collects the role layers under the given runtime layer in drawing order (a child
+  // before its own descendants) and appends their handles to out. Walks the runtime tree rather
+  // than the document so layers built from nested compositions and external sub-documents are
+  // covered. Called by getLayersByRole while filling roleLayerCache.
+  static void CollectLayersByRole(const PAGLayer* layer, LayerRole role,
+                                  std::vector<std::shared_ptr<PAGLayer>>& out);
+
+  // Resolves the layer's layout rectangle into surface coordinates through the same transform chain
+  // as getGlobalBounds; returns an empty rectangle when the size is unresolved.
+  Rect mapLayoutBoundsToSurface(const PAGLayer& layer) const;
   void buildNestedViewModels(PAGComposition* parentComp);
   static std::shared_ptr<PAGViewModel> CreateViewModelFromSchema(
       ViewModel* schema, const std::shared_ptr<PAGScene>& scene,
@@ -312,6 +337,13 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
 
   // Maps tgfx layers in the runtime tree to their PAGLayer nodes for hit-test resolution.
   std::unordered_map<const tgfx::Layer*, PAGLayer*> layerRegistry = {};
+
+  // Role layer handles collected by getLayersByRole, keyed by the numeric LayerRole value and
+  // filled lazily on the first query per role. Both are dropped whenever the runtime tree changes,
+  // so the result always reflects the current document structure. Animation-driven position or
+  // visibility does not invalidate them.
+  std::vector<std::vector<std::shared_ptr<PAGLayer>>> roleLayerCache = {};
+  std::vector<bool> roleLayerCacheFilled = {};
 
   friend class PAGXDocument;
   friend class PAGTimeline;

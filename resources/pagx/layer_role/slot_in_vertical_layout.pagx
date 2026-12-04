@@ -1,0 +1,19 @@
+<pagx width="300" height="240">
+  <Layer id="page" width="300" padding="10" layout="vertical" gap="6">
+    <Layer id="header" height="24">
+      <Rectangle width="100%" height="100%"/>
+      <Fill color="#FFEEDD"/>
+    </Layer>
+    <Layer id="slotA" role="slot" height="36"/>
+    <Layer id="plainB" height="36">
+      <Rectangle width="100%" height="100%"/>
+      <Fill color="#DDEEFF"/>
+    </Layer>
+    <Layer id="slotC" role="slot" height="20"/>
+    <Layer id="plainD" height="20">
+      <Rectangle width="100%" height="100%"/>
+      <Fill color="#DDEEFF"/>
+    </Layer>
+    <Layer id="slotE" role="slot" width="120" height="24"/>
+  </Layer>
+</pagx>

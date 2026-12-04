@@ -40,6 +40,7 @@
 #include "pagx/types/ColorSpace.h"
 #include "pagx/types/FilterMode.h"
 #include "pagx/types/LayerPlacement.h"
+#include "pagx/types/LayerRole.h"
 #include "pagx/types/LayoutMode.h"
 #include "pagx/types/Matrix.h"
 #include "pagx/types/Matrix3D.h"
@@ -172,6 +173,13 @@ bool IsValidWritingModeString(const std::string& str);
 std::string OverflowToString(Overflow value);
 Overflow OverflowFromString(const std::string& str);
 bool IsValidOverflowString(const std::string& str);
+
+//==============================================================================
+// LayerRole (case-insensitive)
+//==============================================================================
+std::string LayerRoleToString(LayerRole role);
+LayerRole LayerRoleFromString(const std::string& str);
+bool IsValidLayerRoleString(const std::string& str);
 
 //==============================================================================
 // RepeaterOrder

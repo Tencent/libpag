@@ -2141,6 +2141,9 @@ static void WriteLayer(XMLBuilder& xml, const Layer* node, const Options& option
     xml.addAttribute("composition", node->compositionFilePath);
   }
   xml.addAttribute("vmContext", node->vmContext);
+  if (node->role != Default<Layer>().role) {
+    xml.addAttribute("role", LayerRoleToString(node->role));
+  }
 
   // Build directive attributes.
   xml.addAttribute("import", node->importDirective.source);

@@ -1,0 +1,10 @@
+<pagx width="240" height="160">
+  <Layer id="slotPage" width="240" padding="12" layout="vertical" gap="6">
+    <Layer id="slotFull" role="slot" width="100%" height="24"/>
+    <Layer id="slotHalf" role="slot" width="50%" height="18"/>
+    <Layer id="tail" height="10">
+      <Rectangle width="100%" height="100%"/>
+      <Fill color="#DDEEFF"/>
+    </Layer>
+  </Layer>
+</pagx>

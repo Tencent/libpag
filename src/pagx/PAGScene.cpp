@@ -112,6 +112,8 @@ void PAGScene::buildRuntimeTree() {
   pendingNotifications.clear();
   suppressNotify = false;
   instantiatedTimelines.clear();
+  roleLayerCache.clear();
+  roleLayerCacheFilled.clear();
   auto buildResult = LayerBuilder::BuildForRuntime(document.get());
   auto rootComp = std::shared_ptr<PAGComposition>(
       new PAGComposition(nullptr, std::move(buildResult.root), shared_from_this()));
@@ -820,6 +822,67 @@ Rect PAGScene::getGlobalBounds(const std::shared_ptr<PAGLayer>& pagLayer) const 
   return FromTGFX(surfaceBounds);
 }
 
+void PAGScene::CollectLayersByRole(const PAGLayer* layer, LayerRole role,
+                                   std::vector<std::shared_ptr<PAGLayer>>& out) {
+  if (layer == nullptr) {
+    return;
+  }
+  for (const auto& child : layer->getChildren()) {
+    if (child == nullptr) {
+      continue;
+    }
+    if (child->node != nullptr && child->node->role == role) {
+      out.push_back(child);
+    }
+    CollectLayersByRole(child.get(), role, out);
+  }
+}
+
+std::vector<std::shared_ptr<PAGLayer>> PAGScene::getLayersByRole(LayerRole role) {
+  auto slot = static_cast<size_t>(role);
+  if (slot == static_cast<size_t>(LayerRole::None)) {
+    return {};
+  }
+  if (roleLayerCache.size() <= slot) {
+    roleLayerCache.resize(slot + 1);
+    roleLayerCacheFilled.resize(slot + 1, false);
+  }
+  if (!roleLayerCacheFilled[slot]) {
+    roleLayerCache[slot].clear();
+    CollectLayersByRole(_rootComposition.get(), role, roleLayerCache[slot]);
+    roleLayerCacheFilled[slot] = true;
+  }
+  return roleLayerCache[slot];
+}
+
+Rect PAGScene::mapLayoutBoundsToSurface(const PAGLayer& layer) const {
+  if (layer.runtimeLayer == nullptr) {
+    return {};
+  }
+  auto localBounds = layer.getLayoutBounds();
+  if (localBounds.isEmpty()) {
+    return {};
+  }
+  auto* rootLayer = _rootComposition != nullptr ? _rootComposition->runtimeLayer.get() : nullptr;
+  auto localToRoot = layer.runtimeLayer->getRelativeMatrix(rootLayer);
+  Matrix rootToSurface = {};
+  rootToSurfaceMatrix(&rootToSurface);
+  auto localToSurface = ToTGFX(rootToSurface) * localToRoot;
+  auto surfaceBounds = localToSurface.mapRect(ToTGFX(localBounds));
+  return FromTGFX(surfaceBounds);
+}
+
+Rect PAGScene::getGlobalLayoutBounds(const std::shared_ptr<PAGLayer>& pagLayer) const {
+  if (pagLayer == nullptr) {
+    return {};
+  }
+  auto scene = pagLayer->rootScene.lock();
+  if (scene.get() != this) {
+    return {};
+  }
+  return mapLayoutBoundsToSurface(*pagLayer);
+}
+
 bool PAGScene::surfaceToRoot(float surfaceX, float surfaceY, float* rootX, float* rootY) const {
   if (rootX == nullptr || rootY == nullptr) {
     return false;
@@ -877,6 +940,10 @@ void PAGScene::onNodesChanged(const std::vector<Node*>& dirtyNodes) {
     std::unordered_set<const Node*> dirtySet(dirtyNodes.begin(), dirtyNodes.end());
     std::unordered_set<const Composition*> visited = {};
     _rootComposition->refreshNodes(dirtyNodes, dirtySet, visited);
+    // refreshNodes can add or remove runtime layers, so cached role handles may point at layers
+    // that are no longer attached; rebuild them on the next query.
+    roleLayerCache.clear();
+    roleLayerCacheFilled.clear();
     // refreshNodes may have replaced a binding's textHolders (RefreshLayerInPlace moves a fresh
     // binding in and back out, rebuilding its holder vector), and syncChildren /
     // refreshPlainContainerChildren can add or remove child compositions. Re-collect the flat list

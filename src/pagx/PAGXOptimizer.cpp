@@ -802,6 +802,11 @@ bool IsLayerStructurallyEmpty(const Layer* layer) {
   if (!layer->contents.empty() || !layer->children.empty() || layer->composition != nullptr) {
     return false;
   }
+  // A role layer reserves a rectangle for the host even with no content at all, so it is never
+  // dropped as a structurally empty layer.
+  if (layer->role != LayerRole::None) {
+    return false;
+  }
   if (!std::isnan(layer->width) || !std::isnan(layer->height)) {
     return false;
   }
@@ -1420,6 +1425,11 @@ bool CanDropShellParent(const Layer* parent, const Layer* child,
     return false;
   }
   if (LayerNeedsKeeping(parent, maskRefs)) {
+    return false;
+  }
+  // A role layer is never a pure structural wrapper: dropping it would discard the interaction
+  // rectangle the host looks up by id.
+  if (parent->role != LayerRole::None) {
     return false;
   }
   if (HasUnresolvedImport(parent)) {
