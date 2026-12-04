@@ -7930,6 +7930,23 @@ CLI_TEST(PAGXHtmlTest, AnimationGroupPreservation) {
   EXPECT_NE(grpTag.find("animation:pagx_grp_0 1s linear infinite"), std::string::npos);
 }
 
+// A layer pinned by `left` keeps that slot in the transform once a 3D channel drives it, and its own
+// x rides on top: 100 + 20 at the start, 100 + 120 at the end.
+CLI_TEST(PAGXHtmlTest, Animation3DPoseKeepsTheLayoutSlot) {
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadAndConvert(ProjectPath::Absolute("resources/pagx_to_html/animations/layer/"
+                                                   "19_3d_pose_with_layout_slot.pagx"),
+                             options);
+  ASSERT_FALSE(html.empty());
+  auto first = KeyframeStopOf(html, "id=\"slotBox\"", "0%");
+  ASSERT_FALSE(first.empty()) << html;
+  EXPECT_NE(first.find("translate3d(120px, 40px"), std::string::npos) << first;
+  auto last = KeyframeStopOf(html, "id=\"slotBox\"", "100%");
+  ASSERT_FALSE(last.empty()) << html;
+  EXPECT_NE(last.find("translate3d(220px, 40px"), std::string::npos) << last;
+}
+
 // A host that lays out its own children cannot take the inner wrapper: the extra box would become the
 // children's parent and replace the flex layout with normal flow. It keeps the outer route.
 CLI_TEST(PAGXHtmlTest, InnerResidualWrapperAvoidsAFlexContainerHost) {

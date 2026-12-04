@@ -2672,12 +2672,17 @@ void EmitTransformCssAtFrame(const DomTargetBundle& bundle, const BundleChannelS
     // A flex item is already placed by its container: folding the slot position into the transform
     // put a second copy of the slot on screen, so the box showed up one slot to the right of where it
     // belongs. Only a driven x/y channel may translate such a layer.
+    // The transform carries two things the tag does not: the layout slot (what `left`/`right`/centre
+    // resolved to) and the layer's own local `x`/`y`. Using `left` as the base of the animated value
+    // dropped the local part, so a layer at left 100 with x 20 rendered at 100 instead of 120; a flex
+    // item is already placed by its container, so its slot stays out. Same split the 2D pose route
+    // makes.
     bool placedByFlex = bundle.primaryHostPlacedByFlex;
-    auto livePos = hostLayer->renderPosition();
-    float baseX = placedByFlex ? 0.0f : (std::isnan(hostLayer->left) ? livePos.x : hostLayer->left);
-    float baseY = placedByFlex ? 0.0f : (std::isnan(hostLayer->top) ? livePos.y : hostLayer->top);
-    float px = EvalFloatChannel(xCh, t, baseX);
-    float py = EvalFloatChannel(yCh, t, baseY);
+    auto layoutPos = hostLayer->layoutPosition();
+    float slotX = placedByFlex || std::isnan(layoutPos.x) ? 0.0f : layoutPos.x;
+    float slotY = placedByFlex || std::isnan(layoutPos.y) ? 0.0f : layoutPos.y;
+    float px = slotX + EvalFloatChannel(xCh, t, hostLayer->x);
+    float py = slotY + EvalFloatChannel(yCh, t, hostLayer->y);
     if (!FloatNearlyZero(px) || !FloatNearlyZero(py) || !FloatNearlyZero(z) ||
         chSet.layerZCh != nullptr || xCh != nullptr || yCh != nullptr) {
       append("translate3d(" + CssFloatToString(px) + "px, " + CssFloatToString(py) + "px, " +
