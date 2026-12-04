@@ -43,6 +43,7 @@
 #include "pagx/nodes/Gradient.h"
 #include "pagx/nodes/Group.h"
 #include "pagx/nodes/HueSaturationFilter.h"
+#include "pagx/nodes/Image.h"
 #include "pagx/nodes/ImagePattern.h"
 #include "pagx/nodes/InnerShadowFilter.h"
 #include "pagx/nodes/InnerShadowStyle.h"
@@ -275,6 +276,24 @@ static bool AccessPathData(Node* node, KeyValue* getOut, const KeyValue* setIn) 
     return false;
   }
   self->*Field = *value;
+  return true;
+}
+
+// ImagePattern image access (spec D.7). The channel is driven at runtime by a DataBind from an
+// image ViewModel property and is never keyframed. On the document it is the referenced Image
+// resource, read back as an ImageRef carrying the resource id. Writes are rejected because an
+// ImageRef can only be resolved against the owning document's id table, which a node cannot reach;
+// the reset pass clears the reference.
+static bool AccessImagePatternImage(Node* node, KeyValue* getOut, const KeyValue* setIn) {
+  auto* pattern = static_cast<ImagePattern*>(node);
+  if (getOut == nullptr && setIn == nullptr) {
+    pattern->image = nullptr;
+    return true;
+  }
+  if (getOut == nullptr || pattern->image == nullptr || pattern->image->id.empty()) {
+    return false;
+  }
+  *getOut = ImageRef{pattern->image->id};
   return true;
 }
 
@@ -790,6 +809,7 @@ static std::vector<ChannelDef> BuildColorStopFields() {
 
 static std::vector<ChannelDef> BuildImagePatternFields() {
   return {
+      {"image", NoFlags, &AccessImagePatternImage},
       FIELD_ENUM(ImagePattern, "tileModeX", tileModeX, NoFlags, TileMode),
       FIELD_ENUM(ImagePattern, "tileModeY", tileModeY, NoFlags, TileMode),
       FIELD_ENUM(ImagePattern, "filterMode", filterMode, NoFlags, FilterMode),

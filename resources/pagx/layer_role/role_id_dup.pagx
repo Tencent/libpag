@@ -1,0 +1,18 @@
+<pagx width="300" height="200">
+  <Layer id="hs_dup" role="hotspot" left="10" top="10" width="40" height="40"/>
+  <Layer id="hs_dup" role="hotspot" left="60" top="10" width="40" height="40"/>
+  <Layer id="itemA" left="10" top="60" composition="@item"/>
+  <Layer id="itemB" left="100" top="60" composition="@item"/>
+  <Layer id="hs_shared" role="hotspot" left="210" top="10" width="40" height="40"/>
+  <Layer id="childInstance" left="200" top="60" composition="role_id_dup_child.pagx"/>
+  <Layer id="hs_unique" role="hotspot" left="10" top="150" width="40" height="40"/>
+  <Resources>
+    <Composition id="item" width="80" height="40">
+      <Layer id="itemBackground" width="80" height="40">
+        <Rectangle width="100%" height="100%"/>
+        <Fill color="#EEEEEE"/>
+      </Layer>
+      <Layer id="hs_item" role="hotspot" width="80" height="40"/>
+    </Composition>
+  </Resources>
+</pagx>

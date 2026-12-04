@@ -1,0 +1,15 @@
+<pagx width="100" height="100" viewModel="@vm">
+  <Layer id="photo" width="100" height="100">
+    <Rectangle width="100%" height="100%"/>
+    <Fill color="@photoPattern"/>
+  </Layer>
+  <DataBind source="$vm.photo" target="@photoPattern" channel="image"/>
+  <Resources>
+    <Image id="redImage" source="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAAEklEQVR42mP4z8DwHxkzkC4AADxAH+Ea86VIAAAAAElFTkSuQmCC"/>
+    <Image id="blueImage" source="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAAEUlEQVR42mNgYPj/HxWTLAAAHGAf4ct/c/kAAAAASUVORK5CYII="/>
+    <ImagePattern id="photoPattern" image="@redImage"/>
+    <ViewModel id="vm">
+      <Property name="photo" type="image" default="@blueImage"/>
+    </ViewModel>
+  </Resources>
+</pagx>

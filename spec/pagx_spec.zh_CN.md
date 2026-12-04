@@ -1239,11 +1239,11 @@ Layer 的子元素按类型自动归类为五个集合：
 **共同规则**：
 
 - **必须有 `id`**。同一文档内（含嵌套 Composition、外部子文档实例）角色图层的 `id` 唯一，宿主按 id 回调和摆放。
-- **不得有内容**：不能有几何、绘制器、文本、样式、滤镜、遮罩、子图层，也不能引用 Composition。需要可见内容时，把内容放在相邻的普通图层里。
+- **不得有内容**：不能有几何、绘制器、文本、图层样式、滤镜、遮罩、子图层，也不能引用 Composition。需要可见内容时，把内容放在相邻的普通图层里。渲染器会忽略角色图层上出现的这些内容。
 - **参与布局与普通图层相同**。角色图层没有内容可供测量，所以宽高必须能由 `width` / `height`、百分比或约束确定，否则解析为 0 并在校验时报错。
 - **几何**：布局矩形 `(0, 0, w, h)`，`w`、`h` 为布局结果；经图层的全局变换映射到场景。与渲染边界（`getBounds`）不同，空图层同样有确定的矩形。
 - `visible="false"` 时角色失效：槽位表示宿主应隐藏对应的原生内容，热区不响应点击。
-- `alpha`、`blendMode` 与图层样式对角色图层无意义，忽略。
+- 只影响绘制的属性（`alpha`、`blendMode`、`antiAlias`、`groupOpacity`、`passThroughBackground`、`clipToBounds`、`scrollRect`）对角色图层无意义，忽略。
 - 角色图层可以被动画和 DataBind 驱动（如 `visible`、`x`、`y`）；`role` 本身不可动画、不可绑定。
 - 热区之间可以重叠（规范不禁止）。命中按绘制顺序从上到下进行，因此上层热区优先。
 
@@ -3269,6 +3269,7 @@ Group 和 TextBox 共享以下变换通道，可对内部元素整体施加动�
 | `radius` | float | RadialGradient, DiamondGradient | 渐变半径 |
 | `startAngle` | float | ConicGradient | 起始角度 |
 | `endAngle` | float | ConicGradient | 结束角度 |
+| `image` | image | ImagePattern | 图片；通过 ViewModel `image` 属性绑定（DataBind），不支持关键帧动画 |
 
 ### D.8 图层样式（DropShadow / InnerShadow / BackgroundBlur）
 

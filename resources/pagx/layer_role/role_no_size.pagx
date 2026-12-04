@@ -1,0 +1,9 @@
+<pagx width="300" height="200">
+  <Layer id="hs_noSize" role="hotspot" left="10" top="10"/>
+  <Layer id="panel" left="10" top="60" width="200" layout="vertical" gap="4">
+    <Layer id="slot_noHeight" role="slot"/>
+    <Layer id="slot_sized" role="slot" height="24"/>
+  </Layer>
+  <Layer id="hs_zeroWidth" role="hotspot" left="220" top="10" width="0" height="40"/>
+  <Layer id="hs_stretched" role="hotspot" left="220" right="10" top="60" bottom="100"/>
+</pagx>

@@ -31,6 +31,7 @@
 #include "pagx/nodes/Layer.h"
 #include "pagx/nodes/LayoutNode.h"
 #include "pagx/nodes/TextBox.h"
+#include "pagx/utils/StringParser.h"
 #include "renderer/LayerBuilder.h"
 #include "tgfx/layers/Layer.h"
 
@@ -94,7 +95,7 @@ static void BuildElementNodes(const std::vector<Element*>& elements,
     auto bounds = layoutNode->layoutBounds();
 
     auto node = std::make_shared<CheckNode>();
-    node->tagName = NodeTypeName(element->nodeType());
+    node->tagName = cli::NodeTypeName(element->nodeType());
     node->id = element->id;
     node->index = i;
     node->line = element->sourceLine;
@@ -209,6 +210,10 @@ static void PrintNodeXml(std::ostream& os, const CheckNode& node, int indent) {
     os << " id=\"" << EscapeXmlAttr(node.id) << "\"";
   }
 
+  if (node.layer != nullptr && node.layer->role != LayerRole::None) {
+    os << " role=\"" << LayerRoleToString(node.layer->role) << "\"";
+  }
+
   // line attribute
   if (node.line >= 0) {
     os << " line=\"" << node.line << "\"";
@@ -264,6 +269,9 @@ static void CollectNodeJson(const CheckNode& node, int depth, const LayerBuildRe
   os << ", \"depth\": " << depth;
   if (node.layer != nullptr && !node.layer->visible) {
     os << ", \"visible\": false";
+  }
+  if (node.layer != nullptr && node.layer->role != LayerRole::None) {
+    os << ", \"role\": \"" << LayerRoleToString(node.layer->role) << "\"";
   }
   WriteJsonRect(os, "layoutBounds", node.bounds.x, node.bounds.y, node.bounds.width,
                 node.bounds.height);

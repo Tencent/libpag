@@ -1,0 +1,16 @@
+<pagx width="300" height="300">
+  <Layer id="slot_rotated" role="slot" x="10" y="10" width="80" height="40" rotation="15"/>
+  <Layer id="stretched" x="110" y="10" scale="2,1">
+    <Layer id="slot_inStretched" role="slot" width="40" height="40"/>
+  </Layer>
+  <Layer id="zoomed" x="10" y="100" scale="2,2">
+    <Layer id="slot_inZoomed" role="slot" width="40" height="40"/>
+  </Layer>
+  <Layer id="skewedInstance" x="150" y="150" skew="10" composition="@card"/>
+  <Layer id="hs_rotated" role="hotspot" x="200" y="10" width="60" height="30" rotation="30"/>
+  <Resources>
+    <Composition id="card" width="100" height="60">
+      <Layer id="slot_inCard" role="slot" width="100" height="60"/>
+    </Composition>
+  </Resources>
+</pagx>

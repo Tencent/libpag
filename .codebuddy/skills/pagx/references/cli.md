@@ -45,12 +45,31 @@ pagx verify --skip-render --skip-layout input.pagx     # checks only, no file ou
 
 1. **Resolve** — expands all inline `<svg>` and `import` attributes in the file
    (full file, idempotent). See `pagx resolve`.
-2. **Parse + layout** — loads the document and computes layout bounds.
-3. **Check** — runs all detection rules (schema, semantic, structural, spatial, performance).
+2. **Parse + layout** — loads the document and the external `.pagx` files its Layers
+   reference as compositions, then computes layout bounds.
+3. **Check** — runs all detection rules (schema, semantic, structural, spatial, performance,
+   role layers).
 4. **Diagnostics** — writes problems to stderr, sorted by line number.
 5. **Files** (unless skipped) — writes layout XML (see `pagx layout` §Output format)
    and renders screenshot (see `pagx render`). Use `--skip-render` / `--skip-layout` to
    skip individual outputs.
+
+### Role layer checks
+
+Slot and hotspot layers (`role`) are checked across the whole scene, including every
+Composition instance and external sub-document. Messages start with the code:
+
+| Code | Kind | Condition |
+|------|------|-----------|
+| `ROLE_ID_MISSING` | problem | The role layer has no `id` |
+| `ROLE_ID_DUPLICATE` | problem | Several role layers in the scene share an `id` (a Composition referenced twice counts twice) |
+| `ROLE_HAS_CONTENT` | problem | The role layer has VectorElements, child Layers, a composition, styles, filters or a mask |
+| `ROLE_NO_SIZE` | problem | The layout leaves its width or height at 0 |
+| `ROLE_IGNORED_ATTR` | warning | It sets `alpha`, `blendMode`, `antiAlias`, `groupOpacity`, `passThroughBackground`, `clipToBounds` or `scrollRect` |
+| `SLOT_TRANSFORMED` | warning | A slot, or one of its ancestors, is rotated, skewed or scaled non-uniformly |
+
+Warnings are printed to stderr as `pagx verify: warning: line N: CODE: …`. They do not
+change the exit code and are not part of the `--json` output.
 
 ### Diagnostics format
 
@@ -129,6 +148,7 @@ pagx render --xpath "/pagx/Layer[2]" input.pagx   # render only the matched Laye
 | `--background <color>` | Background color (#RRGGBB or #RRGGBBAA) |
 | `--font <path>` | Register a font file (can be specified multiple times) |
 | `--fallback <path\|name>` | Fallback font file or system font name (can be specified multiple times) |
+| `--show-roles` | Overlay the layout rectangles of visible slot layers (translucent blue) and hotspot layers (red outline); not with `--time` or `--legacy` |
 
 `--id` and `--xpath` are mutually exclusive. When either is specified, only the target Layer
 is rendered, cropped to that Layer's bounds.
@@ -216,6 +236,7 @@ sizes survive; the XML `bounds` attribute uses the same format.
 **Node attributes:**
 
 - `line` — source file line number.
+- `role` — `slot` or `hotspot`, on role Layers only.
 - `bounds` — resolved position and size as `x,y,width,height` in canvas coordinates.
 
 Layout attributes output when non-default: `layout`, `gap`, `flex`, `padding`, `alignment`,
@@ -249,6 +270,7 @@ are always in document coordinates:
 | `id` / `name` | Layer attributes, present on Layers only |
 | `depth` | Nesting depth, 0 for top-level nodes |
 | `visible` | Present only as `false` for `visible="false"` Layers |
+| `role` | Present only on role Layers: `slot` or `hotspot` |
 | `layoutBounds` | Layout bounds `[x, y, width, height]` in document coordinates |
 | `renderBounds` | Rendered pixel bounds including stroke, shadows and blur; Layers only, and only with `--render-bounds` |
 

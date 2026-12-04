@@ -1,0 +1,6 @@
+<pagx width="300" height="100">
+  <Layer id="hs_faded" role="hotspot" left="10" top="10" width="80" height="40" alpha="0.5" blendMode="multiply"/>
+  <Layer id="slot_clipped" role="slot" left="110" top="10" width="80" height="40" clipToBounds="true" antiAlias="false"/>
+  <Layer id="hs_plain" role="hotspot" left="210" top="10" width="80" height="40"/>
+  <Layer id="slot_scrolled" role="slot" left="10" top="60" width="80" height="30" scrollRect="0,0,80,30"/>
+</pagx>

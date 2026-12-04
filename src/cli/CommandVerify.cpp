@@ -31,6 +31,7 @@
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
+#include "base/utils/MathUtil.h"
 #include "cli/CliUtils.h"
 #include "cli/CommandLayout.h"
 #include "cli/CommandRender.h"
@@ -38,7 +39,9 @@
 #include "cli/FormatUtils.h"
 #include "cli/LayoutUtils.h"
 #include "pagx/PAGImporter.h"
+#include "pagx/PAGXDefaults.h"
 #include "pagx/PAGXDocument.h"
+#include "pagx/PAGXExternalFiles.h"
 #include "pagx/nodes/Animation.h"
 #include "pagx/nodes/AnimationObject.h"
 #include "pagx/nodes/AnimationTimeline.h"
@@ -80,12 +83,17 @@
 #include "pagx/nodes/ViewModel.h"
 #include "pagx/nodes/ViewModelProperty.h"
 #include "pagx/utils/Base64.h"
+#include "pagx/utils/ExporterUtils.h"
 #include "pagx/utils/ImageMime.h"
+#include "pagx/utils/StringParser.h"
 #include "pagx_xsd.h"
 #include "tgfx/core/ImageCodec.h"
 #include "tgfx/core/Pixmap.h"
 
 namespace pagx::cli {
+
+using pag::FloatNearlyEqual;
+using pag::FloatNearlyZero;
 
 // ============================================================================
 // Data Structures
@@ -143,6 +151,10 @@ static std::string FormatBounds(float x, float y, float w, float h) {
 
 static void DetectEmptyLayer(const Layer* layer, bool parentHasLayout,
                              std::vector<VerifyDiagnostic>& diagnostics) {
+  // Role layers are empty by definition; ROLE_NO_SIZE covers the ones without a size.
+  if (layer->role != LayerRole::None) {
+    return;
+  }
   if (!layer->contents.empty() || !layer->children.empty() || layer->composition != nullptr) {
     return;
   }
@@ -561,7 +573,7 @@ static void DetectUnreferencedResources(const PAGXDocument* doc,
     }
     if (refs.find(node->id) == refs.end()) {
       AddDiagnostic(diagnostics, node->sourceLine,
-                    std::string("unreferenced resource <") + NodeTypeName(type) + "> id=\"" +
+                    std::string("unreferenced resource <") + cli::NodeTypeName(type) + "> id=\"" +
                         node->id +
                         "\". Fix: check if this resource should be "
                         "referenced or removed");
@@ -731,7 +743,7 @@ static void DetectDuplicateGradients(const PAGXDocument* doc, const LineNodeMap&
     if (!IsGradient(nodePtr->nodeType())) {
       continue;
     }
-    std::string typeName = NodeTypeName(nodePtr->nodeType());
+    std::string typeName = cli::NodeTypeName(nodePtr->nodeType());
     auto* xmlNode = FindXmlNode(lineNodeMap, nodePtr->sourceLine, typeName.c_str());
     if (xmlNode == nullptr) {
       continue;
@@ -1831,6 +1843,10 @@ static void WarnUnsupportedImageFormats(const PAGXDocument* doc) {
       continue;
     }
     auto* image = static_cast<const Image*>(node);
+    // RunVerify loads referenced files for the scene-wide checks; only inline payloads count here.
+    if (!image->filePath.empty() && image->filePath.compare(0, 5, "data:") != 0) {
+      continue;
+    }
     std::shared_ptr<Data> inlineData = image->data;
     if (inlineData == nullptr) {
       inlineData = DecodeBase64DataURIPrefix(image->filePath, MIME_SNIFF_BYTES);
@@ -1892,6 +1908,226 @@ static void RunStaticDetection(const PAGXDocument* doc, const LineNodeMap& lineN
       diag.lines.push_back(0);
     }
     diagnostics.push_back(std::move(diag));
+  }
+}
+
+// ============================================================================
+// Role Detection
+// ============================================================================
+
+// One appearance of a slot or hotspot layer in the scene: a Composition referenced several times
+// yields one per instance. The line is the role layer's own line in the verified file, or, inside
+// an external sub-document, the line of the layer that instantiates the sub-document.
+struct RoleOccurrence {
+  const Layer* layer = nullptr;
+  int line = 0;
+  bool aligned = true;
+};
+
+struct RoleWarning {
+  int line = 0;
+  std::string message;
+};
+
+static bool CompareRoleWarningsByLine(const RoleWarning& a, const RoleWarning& b) {
+  return a.line < b.line;
+}
+
+// A native view laid over a slot is an axis-aligned box, so the transform of the slot and of each
+// ancestor may only translate and scale uniformly.
+static bool IsAxisAlignedUniform(const Layer* layer) {
+  auto matrix = BuildLayerEffectiveMatrix(layer);
+  if (!FloatNearlyZero(matrix.b) || !FloatNearlyZero(matrix.c) || matrix.a <= 0.0f ||
+      !FloatNearlyEqual(matrix.a, matrix.d)) {
+    return false;
+  }
+  if (layer->matrix3D.isIdentity()) {
+    return true;
+  }
+  const float* v = layer->matrix3D.values;
+  return FloatNearlyZero(v[2]) && FloatNearlyZero(v[3]) && FloatNearlyZero(v[6]) &&
+         FloatNearlyZero(v[7]) && FloatNearlyZero(v[8]) && FloatNearlyZero(v[9]) &&
+         FloatNearlyZero(v[11]) && FloatNearlyEqual(v[15], 1.0f);
+}
+
+static void CollectRoleOccurrences(const Layer* layer, int hostLine, bool alignedPath,
+                                   std::vector<const Composition*>& compositionPath,
+                                   std::vector<RoleOccurrence>& occurrences) {
+  bool aligned = alignedPath && IsAxisAlignedUniform(layer);
+  if (layer->role != LayerRole::None) {
+    // Builders ignore everything under a role layer, so nothing below it joins the scene.
+    occurrences.push_back({layer, hostLine >= 0 ? hostLine : layer->sourceLine, aligned});
+    return;
+  }
+  for (auto* child : layer->children) {
+    CollectRoleOccurrences(child, hostLine, aligned, compositionPath, occurrences);
+  }
+  auto* composition = layer->composition;
+  if (composition == nullptr || std::find(compositionPath.begin(), compositionPath.end(),
+                                          composition) != compositionPath.end()) {
+    return;
+  }
+  int childHostLine = hostLine;
+  if (childHostLine < 0 && layer->externalDoc != nullptr) {
+    childHostLine = layer->sourceLine;
+  }
+  compositionPath.push_back(composition);
+  for (auto* child : composition->layers) {
+    CollectRoleOccurrences(child, childHostLine, aligned, compositionPath, occurrences);
+  }
+  compositionPath.pop_back();
+}
+
+static std::string DescribeRoleLayer(const Layer* layer) {
+  auto text = LayerRoleToString(layer->role) + " layer";
+  if (!layer->id.empty()) {
+    text += " \"" + layer->id + "\"";
+  }
+  return text;
+}
+
+static std::string JoinWords(const std::vector<std::string>& words) {
+  std::string text;
+  for (size_t i = 0; i < words.size(); i++) {
+    if (i > 0) {
+      text += ", ";
+    }
+    text += words[i];
+  }
+  return text;
+}
+
+static std::vector<std::string> GetIgnoredRoleAttributes(const Layer* layer) {
+  const auto& defaults = Default<Layer>();
+  std::vector<std::string> names = {};
+  if (layer->alpha != defaults.alpha) {
+    names.emplace_back("alpha");
+  }
+  if (layer->blendMode != defaults.blendMode) {
+    names.emplace_back("blendMode");
+  }
+  if (layer->antiAlias != defaults.antiAlias) {
+    names.emplace_back("antiAlias");
+  }
+  if (layer->groupOpacity != defaults.groupOpacity) {
+    names.emplace_back("groupOpacity");
+  }
+  if (layer->passThroughBackground != defaults.passThroughBackground) {
+    names.emplace_back("passThroughBackground");
+  }
+  if (layer->clipToBounds != defaults.clipToBounds) {
+    names.emplace_back("clipToBounds");
+  } else if (layer->hasScrollRect) {
+    // Layout turns clipToBounds into a scrollRect, so only report one the author wrote.
+    names.emplace_back("scrollRect");
+  }
+  return names;
+}
+
+static void DetectRoleLayerProblems(const Layer* layer, int line, bool aligned,
+                                    std::vector<VerifyDiagnostic>& diagnostics,
+                                    std::vector<RoleWarning>& warnings) {
+  auto description = DescribeRoleLayer(layer);
+  if (layer->id.empty()) {
+    AddDiagnostic(diagnostics, line,
+                  "ROLE_ID_MISSING: " + description +
+                      " has no id. Fix: add an id, hosts look slots and hotspots up by id");
+  }
+  auto contentKinds = GetRoleLayerContentKinds(layer);
+  if (!contentKinds.empty()) {
+    AddDiagnostic(diagnostics, line,
+                  "ROLE_HAS_CONTENT: " + description + " has " + JoinWords(contentKinds) +
+                      ", which a role layer never draws. Fix: move the visible content to an "
+                      "ordinary Layer next to it");
+  }
+  auto bounds = layer->layoutBounds();
+  if (!(bounds.width > 0.0f) || !(bounds.height > 0.0f)) {
+    AddDiagnostic(diagnostics, line,
+                  "ROLE_NO_SIZE: " + description + " resolves to " + FormatFloat(bounds.width) +
+                      "x" + FormatFloat(bounds.height) +
+                      ". Fix: size it through width/height, a percentage or constraints");
+  }
+  auto ignoredAttributes = GetIgnoredRoleAttributes(layer);
+  if (!ignoredAttributes.empty()) {
+    warnings.push_back({line, "ROLE_IGNORED_ATTR: " + description + " sets " +
+                                  JoinWords(ignoredAttributes) +
+                                  "; drawing attributes have no effect on a role layer. Fix: "
+                                  "remove them"});
+  }
+  if (layer->role == LayerRole::Slot && !aligned) {
+    warnings.push_back(
+        {line, "SLOT_TRANSFORMED: " + description +
+                   " is rotated, skewed or non-uniformly scaled by itself or an ancestor, so a "
+                   "native view cannot cover it exactly. Fix: keep slots axis-aligned"});
+  }
+}
+
+static void DetectDuplicateRoleIds(const std::vector<RoleOccurrence>& occurrences,
+                                   std::vector<VerifyDiagnostic>& diagnostics) {
+  std::vector<std::string> order = {};
+  std::unordered_map<std::string, std::vector<const RoleOccurrence*>> occurrencesById = {};
+  for (const auto& occurrence : occurrences) {
+    const auto& id = occurrence.layer->id;
+    if (id.empty()) {
+      continue;
+    }
+    auto& group = occurrencesById[id];
+    if (group.empty()) {
+      order.push_back(id);
+    }
+    group.push_back(&occurrence);
+  }
+  for (const auto& id : order) {
+    const auto& group = occurrencesById[id];
+    if (group.size() < 2) {
+      continue;
+    }
+    std::vector<int> lines = {};
+    for (auto* occurrence : group) {
+      lines.push_back(occurrence->line);
+    }
+    std::sort(lines.begin(), lines.end());
+    lines.erase(std::unique(lines.begin(), lines.end()), lines.end());
+    AddDiagnostic(diagnostics, lines,
+                  "ROLE_ID_DUPLICATE: " + DescribeRoleLayer(group.front()->layer) + " has " +
+                      std::to_string(group.size()) +
+                      " uses in the scene, counting every Composition instance and external "
+                      "sub-document. Fix: give each slot and hotspot a unique id");
+  }
+}
+
+static void RunRoleDetection(const PAGXDocument* doc, std::vector<VerifyDiagnostic>& diagnostics,
+                             const Layer* targetLayer = nullptr) {
+  std::vector<RoleOccurrence> occurrences = {};
+  std::vector<const Composition*> compositionPath = {};
+  if (targetLayer != nullptr) {
+    CollectRoleOccurrences(targetLayer, -1, true, compositionPath, occurrences);
+  } else {
+    for (auto* layer : doc->layers) {
+      CollectRoleOccurrences(layer, -1, true, compositionPath, occurrences);
+    }
+  }
+  // A layer shared by several instances is checked once, at its first occurrence, and counts as
+  // transformed when any of its instances is.
+  std::vector<const Layer*> layers = {};
+  std::unordered_map<const Layer*, RoleOccurrence> firstOccurrences = {};
+  for (const auto& occurrence : occurrences) {
+    auto result = firstOccurrences.emplace(occurrence.layer, occurrence);
+    if (result.second) {
+      layers.push_back(occurrence.layer);
+    } else {
+      result.first->second.aligned = result.first->second.aligned && occurrence.aligned;
+    }
+  }
+  std::vector<RoleWarning> warnings = {};
+  for (auto* layer : layers) {
+    const auto& occurrence = firstOccurrences[layer];
+    DetectRoleLayerProblems(layer, occurrence.line, occurrence.aligned, diagnostics, warnings);
+  }
+  DetectDuplicateRoleIds(occurrences, diagnostics);
+  std::stable_sort(warnings.begin(), warnings.end(), CompareRoleWarningsByLine);
+  for (const auto& warning : warnings) {
+    std::cerr << "pagx verify: warning: line " << warning.line << ": " << warning.message << "\n";
   }
 }
 
@@ -3055,11 +3291,13 @@ int RunVerify(int argc, char* argv[]) {
     }
   }
 
-  // Step 2: Load document and compute layout.
+  // Step 2: Load document and compute layout. External sub-documents are loaded the way render
+  // loads them, so checks that span the whole scene (such as role layer ids) see their layers.
   auto doc = LoadDocument(opts.inputFile, "pagx verify");
   if (doc == nullptr) {
     return 1;
   }
+  PAGXExternalFiles::Load(doc.get(), GetDirectory(opts.inputFile));
 
   doc->applyLayout();
 
@@ -3090,6 +3328,7 @@ int RunVerify(int argc, char* argv[]) {
     RunXsdValidation(xmlDoc, diagnostics);
   }
   RunStaticDetection(doc.get(), lineNodeMap, diagnostics, targetLayer);
+  RunRoleDetection(doc.get(), diagnostics, targetLayer);
   RunSpatialDetection(doc.get(), diagnostics, targetLayer);
 
   if (xmlDoc != nullptr) {

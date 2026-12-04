@@ -120,6 +120,52 @@ bool IsLayerShell(const Layer* layer) {
   return true;
 }
 
+std::vector<std::string> GetRoleLayerContentKinds(const Layer* layer) {
+  std::vector<std::string> kinds = {};
+  if (layer == nullptr || layer->role == LayerRole::None) {
+    return kinds;
+  }
+  if (!layer->contents.empty()) {
+    kinds.emplace_back("vector contents");
+  }
+  if (!layer->children.empty()) {
+    kinds.emplace_back("child layers");
+  }
+  if (layer->composition != nullptr || !layer->compositionFilePath.empty()) {
+    kinds.emplace_back("a composition reference");
+  }
+  if (!layer->styles.empty()) {
+    kinds.emplace_back("layer styles");
+  }
+  if (!layer->filters.empty()) {
+    kinds.emplace_back("filters");
+  }
+  if (layer->mask != nullptr || !layer->maskPaths.empty()) {
+    kinds.emplace_back("a mask");
+  }
+  return kinds;
+}
+
+void CollectRoleLayers(const Layer* layer,
+                       std::unordered_set<const Composition*>* visitedCompositions,
+                       std::vector<const Layer*>* roleLayers) {
+  if (layer == nullptr) {
+    return;
+  }
+  if (layer->role != LayerRole::None) {
+    roleLayers->push_back(layer);
+    return;
+  }
+  for (auto* child : layer->children) {
+    CollectRoleLayers(child, visitedCompositions, roleLayers);
+  }
+  if (layer->composition != nullptr && visitedCompositions->insert(layer->composition).second) {
+    for (auto* child : layer->composition->layers) {
+      CollectRoleLayers(child, visitedCompositions, roleLayers);
+    }
+  }
+}
+
 bool HasPainter(const std::vector<Element*>& elements) {
   for (auto* el : elements) {
     if (IsPainter(el->nodeType())) {

@@ -28,6 +28,8 @@
 #include <filesystem>
 #include <iostream>
 #include <string>
+#include <unordered_set>
+#include <vector>
 #include "cli/CliUtils.h"
 #include "cli/XPathQuery.h"
 #include "pag/pag.h"
@@ -40,12 +42,18 @@
 #include "pagx/PAGTimeline.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/PAGXExternalFiles.h"
+#include "pagx/nodes/Composition.h"
+#include "pagx/nodes/Layer.h"
 #include "pagx/nodes/Node.h"
 #include "pagx/types/Color.h"
+#include "pagx/utils/VerifyUtils.h"
 #include "renderer/LayerBuilder.h"
 #include "rendering/gpu/Devices.h"
 #include "tgfx/core/Bitmap.h"
+#include "tgfx/core/Canvas.h"
 #include "tgfx/core/ImageCodec.h"
+#include "tgfx/core/Paint.h"
+#include "tgfx/core/Path.h"
 #include "tgfx/core/Pixmap.h"
 #include "tgfx/layers/DisplayList.h"
 
@@ -80,6 +88,8 @@ struct RenderOptions {
   // than the static layer-tree path. Negative means "no time requested" (static render).
   bool hasTime = false;
   float timeSeconds = 0.0f;
+  // Overlays the layout rectangles of slot and hotspot layers on the static render for inspection.
+  bool showRoles = false;
 };
 
 static void PrintRenderUsage() {
@@ -102,7 +112,10 @@ static void PrintRenderUsage() {
       << "  --fallback <path|name>    Add a fallback font file or system font name (can be\n"
          "                            specified multiple times)\n"
       << "  --legacy                  Render a legacy PAG file through the PAGPlayer pipeline\n"
-         "                            (incompatible with --crop, --id, --xpath and --background)\n";
+         "                            (incompatible with --crop, --id, --xpath and --background)\n"
+      << "  --show-roles              Overlay the layout rectangles of slot layers (translucent\n"
+         "                            blue) and hotspot layers (red outline); incompatible with\n"
+         "                            --time and --legacy\n";
 }
 
 static bool ParseHexColor(const std::string& hex, float* red, float* green, float* blue,
@@ -219,6 +232,8 @@ static int ParseRenderOptions(int argc, char* argv[], RenderOptions* options) {
       options->xpath = argv[++i];
     } else if (arg == "--legacy") {
       options->legacy = true;
+    } else if (arg == "--show-roles") {
+      options->showRoles = true;
     } else if (arg == "--font" && i + 1 < argc) {
       options->fontFiles.push_back(argv[++i]);
     } else if (arg == "--fallback" && i + 1 < argc) {
@@ -254,6 +269,12 @@ static int ParseRenderOptions(int argc, char* argv[], RenderOptions* options) {
     // crop region. Reject the combination so the user notices instead of getting a full-frame
     // output.
     std::cerr << "pagx render: --time cannot be combined with --crop\n";
+    return 1;
+  }
+  if (options->showRoles && (options->hasTime || options->legacy)) {
+    // The role rectangles come from the static layer tree, which the animated and legacy paths
+    // do not build.
+    std::cerr << "pagx render: --show-roles cannot be combined with --time or --legacy\n";
     return 1;
   }
   if (options->inputFile.empty()) {
@@ -433,6 +454,68 @@ static tgfx::Bitmap RenderLegacyFrame(const RenderOptions& options) {
   return bitmap;
 }
 
+static constexpr float ROLE_OUTLINE_WIDTH = 2.0f;
+
+// True if the layer and every ancestor up to and including drawnLayer are visible. A layer outside
+// the drawnLayer subtree is not part of the output.
+static bool IsDrawnUnder(const tgfx::Layer* layer, const tgfx::Layer* drawnLayer) {
+  for (auto* current = layer; current != nullptr; current = current->parent()) {
+    if (!current->visible()) {
+      return false;
+    }
+    if (current == drawnLayer) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static void DrawRoleRectangles(tgfx::Canvas* canvas, const std::vector<const Layer*>& roleLayers,
+                               LayerRole role, const LayerBuilderSession& session,
+                               const tgfx::Layer* rootLayer, const tgfx::Layer* drawnLayer,
+                               const tgfx::Matrix& rootToSurface, const tgfx::Paint& paint) {
+  for (auto* roleLayer : roleLayers) {
+    auto size = roleLayer->layoutBounds();
+    if (roleLayer->role != role || !(size.width > 0.0f) || !(size.height > 0.0f)) {
+      continue;
+    }
+    for (const auto& tgfxLayer : session.getTgfxLayers(roleLayer)) {
+      if (!IsDrawnUnder(tgfxLayer.get(), drawnLayer)) {
+        continue;
+      }
+      tgfx::Path path = {};
+      path.addRect(tgfx::Rect::MakeWH(size.width, size.height));
+      path.transform(rootToSurface * tgfxLayer->getRelativeMatrix(rootLayer));
+      canvas->drawPath(path, paint);
+    }
+  }
+}
+
+// Draws the layout rectangle of every visible slot and hotspot layer drawn under drawnLayer, one
+// per Composition instance. The rectangles are mapped to surface pixels before drawing, so the
+// hotspot outline keeps the same width at any scale. Slots are filled first and hotspot outlines
+// go on top.
+static void DrawRoleOverlay(tgfx::Canvas* canvas, const PAGXDocument* document,
+                            const LayerBuilderSession& session, const tgfx::Layer* rootLayer,
+                            const tgfx::Layer* drawnLayer, const tgfx::Matrix& rootToSurface) {
+  std::vector<const Layer*> roleLayers = {};
+  std::unordered_set<const Composition*> visitedCompositions = {};
+  for (auto* layer : document->layers) {
+    CollectRoleLayers(layer, &visitedCompositions, &roleLayers);
+  }
+  canvas->resetMatrix();
+  tgfx::Paint slotPaint = {};
+  slotPaint.setColor(tgfx::Color(0.0f, 0.47f, 1.0f, 0.35f));
+  DrawRoleRectangles(canvas, roleLayers, LayerRole::Slot, session, rootLayer, drawnLayer,
+                     rootToSurface, slotPaint);
+  tgfx::Paint hotspotPaint = {};
+  hotspotPaint.setColor(tgfx::Color::Red());
+  hotspotPaint.setStyle(tgfx::PaintStyle::Stroke);
+  hotspotPaint.setStrokeWidth(ROLE_OUTLINE_WIDTH);
+  DrawRoleRectangles(canvas, roleLayers, LayerRole::Hotspot, session, rootLayer, drawnLayer,
+                     rootToSurface, hotspotPaint);
+}
+
 static tgfx::Bitmap RenderCore(const RenderOptions& options) {
   if (options.legacy) {
     return RenderLegacyFrame(options);
@@ -467,9 +550,12 @@ static tgfx::Bitmap RenderCore(const RenderOptions& options) {
   std::shared_ptr<tgfx::Layer> rootLayer = nullptr;
   std::shared_ptr<tgfx::Layer> targetTgfxLayer = nullptr;
   LayerBuildResult buildResult = {};
+  // The session keeps every tgfx copy of a layer that sits in a Composition referenced more than
+  // once, which the role overlay needs.
+  LayerBuilderSession session = {};
 
-  if (hasTarget) {
-    buildResult = LayerBuilder::BuildWithMap(document.get());
+  if (hasTarget || options.showRoles) {
+    buildResult = session.build(document.get());
     rootLayer = buildResult.root;
   } else {
     rootLayer = LayerBuilder::Build(document.get());
@@ -574,18 +660,26 @@ static tgfx::Bitmap RenderCore(const RenderOptions& options) {
     return {};
   }
 
+  tgfx::Matrix rootToSurface = tgfx::Matrix::MakeScale(options.scale);
   if (targetTgfxLayer != nullptr) {
     auto canvas = surface->getCanvas();
     canvas->scale(options.scale, options.scale);
     canvas->translate(-offsetX, -offsetY);
     canvas->concat(targetTgfxLayer->getRelativeMatrix(rootLayer.get()));
     targetTgfxLayer->draw(canvas);
+    rootToSurface.preTranslate(-offsetX, -offsetY);
   } else {
     displayList.setZoomScale(options.scale);
     if (offsetX != 0.0f || offsetY != 0.0f) {
       displayList.setContentOffset(offsetX * options.scale, offsetY * options.scale);
     }
     displayList.render(surface.get());
+    rootToSurface.preTranslate(offsetX, offsetY);
+  }
+  if (options.showRoles) {
+    auto* drawnLayer = targetTgfxLayer != nullptr ? targetTgfxLayer.get() : rootLayer.get();
+    DrawRoleOverlay(surface->getCanvas(), document.get(), session, rootLayer.get(), drawnLayer,
+                    rootToSurface);
   }
 
   tgfx::Bitmap bitmap(outputWidth, outputHeight, false, false);

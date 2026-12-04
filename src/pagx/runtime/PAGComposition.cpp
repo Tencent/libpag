@@ -417,7 +417,10 @@ void PAGComposition::refreshNodes(const std::vector<Node*>& dirtyNodes,
 std::shared_ptr<PAGLayer> PAGComposition::BuildChildLayer(
     const Layer* layer, RuntimeBinding* binding, const std::shared_ptr<PAGScene>& scene,
     std::unordered_set<const Composition*>& visited) {
-  if (layer->composition != nullptr || !layer->compositionFilePath.empty()) {
+  // A slot or hotspot layer draws nothing (spec 5.6): it never instantiates a composition or child
+  // layers, even when a non-conforming file gives it some. LayerBuilder reports the content.
+  bool roleLayer = layer->role != LayerRole::None;
+  if (!roleLayer && (layer->composition != nullptr || !layer->compositionFilePath.empty())) {
     auto childComposition = PAGComposition::MakeChild(layer, scene, visited);
     if (childComposition == nullptr) {
       return nullptr;
@@ -440,7 +443,7 @@ std::shared_ptr<PAGLayer> PAGComposition::BuildChildLayer(
     return nullptr;
   }
   auto child = std::shared_ptr<PAGLayer>(new PAGLayer(layer, layerRuntime, scene));
-  if (!layer->children.empty()) {
+  if (!roleLayer && !layer->children.empty()) {
     BuildChildren(binding, layer->children, child->children, scene, visited);
     for (auto& nestedChild : child->children) {
       auto nestedSlot = binding->get<tgfx::Layer>(nestedChild->node);

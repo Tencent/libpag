@@ -1,0 +1,4 @@
+<pagx width="200" height="100">
+  <Layer role="hotspot" left="10" top="10" width="80" height="40"/>
+  <Layer id="hs_named" role="hotspot" left="110" top="10" width="80" height="40"/>
+</pagx>

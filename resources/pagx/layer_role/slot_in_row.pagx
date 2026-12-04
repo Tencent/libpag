@@ -1,0 +1,13 @@
+<pagx width="375" height="64">
+  <Layer id="row" width="375" height="64" layout="horizontal" padding="12" gap="8" alignment="center">
+    <Layer id="avatar" width="40" height="40">
+      <Ellipse width="100%" height="100%"/>
+      <Fill color="#90CAF9"/>
+    </Layer>
+    <Layer id="slot_nickname" role="slot" width="160" height="24"/>
+    <Layer id="badge" width="48" height="20">
+      <Rectangle width="100%" height="100%" roundness="10"/>
+      <Fill color="#FF7043"/>
+    </Layer>
+  </Layer>
+</pagx>

@@ -1,0 +1,37 @@
+<pagx width="300" height="200">
+  <Layer id="hs_shape" role="hotspot" left="10" top="10" width="80" height="40">
+    <Rectangle width="100%" height="100%"/>
+    <Fill color="#FF0000"/>
+  </Layer>
+  <Layer id="slot_child" role="slot" left="110" top="10" width="80" height="40">
+    <Layer id="slotChildContent" width="80" height="40">
+      <Rectangle width="100%" height="100%"/>
+      <Fill color="#00FF00"/>
+    </Layer>
+  </Layer>
+  <Layer id="hs_composition" role="hotspot" left="210" top="10" width="80" height="40" composition="@badge"/>
+  <Layer id="slot_styled" role="slot" left="10" top="70" width="80" height="40">
+    <DropShadowStyle offsetY="2" blurX="4" blurY="4" color="#00000040"/>
+  </Layer>
+  <Layer id="hs_filtered" role="hotspot" left="110" top="70" width="80" height="40">
+    <BlurFilter blurX="2" blurY="2"/>
+  </Layer>
+  <Layer id="slotMask" visible="false" left="210" top="70" width="80" height="40">
+    <Ellipse width="100%" height="100%"/>
+    <Fill color="#FFFFFF"/>
+  </Layer>
+  <Layer id="slot_masked" role="slot" left="210" top="70" width="80" height="40" mask="@slotMask"/>
+  <Layer id="hs_clean" role="hotspot" left="10" top="130" width="80" height="40"/>
+  <Layer id="reference" left="110" top="130" width="80" height="40">
+    <Rectangle width="100%" height="100%"/>
+    <Fill color="#0000FF"/>
+  </Layer>
+  <Resources>
+    <Composition id="badge" width="80" height="40">
+      <Layer id="badgeBackground" width="80" height="40">
+        <Rectangle width="100%" height="100%"/>
+        <Fill color="#0000FF"/>
+      </Layer>
+    </Composition>
+  </Resources>
+</pagx>

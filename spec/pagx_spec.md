@@ -1239,11 +1239,11 @@ The `role` attribute declares an interaction role on a layer so hosts (players, 
 **Common Rules**:
 
 - **An `id` is required.** Role layer ids are unique within a document, including nested Compositions and external sub-document instances, because the host looks layers up and places views by id.
-- **No content is allowed**: no geometry, painters, text, styles, filters, masks, or child layers, and no Composition reference. Put visible content in an adjacent ordinary layer instead.
+- **No content is allowed**: no geometry, painters, text, layer styles, filters, masks, or child layers, and no Composition reference. Put visible content in an adjacent ordinary layer instead. Renderers ignore any such content found on a role layer.
 - **Layout participation is the same as for ordinary layers.** A role layer has no content to measure, so its size must be determined by `width` / `height`, a percentage, or constraints; otherwise it resolves to 0 and verification reports an error.
 - **Geometry**: the layout rectangle `(0, 0, w, h)` where `w` and `h` are the layout results, mapped into the scene by the layer's global transform. Unlike the rendered bounds (`getBounds`), it is well defined for an empty layer.
 - `visible="false"` disables the role: a slot tells the host to hide the corresponding native content, and a hotspot stops responding to taps.
-- `alpha`, `blendMode` and layer styles have no meaning on a role layer and are ignored.
+- Attributes that only affect drawing (`alpha`, `blendMode`, `antiAlias`, `groupOpacity`, `passThroughBackground`, `clipToBounds`, `scrollRect`) have no meaning on a role layer and are ignored.
 - Role layers can be driven by animations and DataBind (for example `visible`, `x`, `y`); `role` itself is neither animatable nor bindable.
 - Hotspots may overlap (the specification does not forbid it). Hit testing goes top-down in drawing order, so the upper hotspot wins.
 
@@ -3275,6 +3275,7 @@ Group and TextBox share the following transform channels for applying animated t
 | `radius` | float | RadialGradient, DiamondGradient | Radius |
 | `startAngle` | float | ConicGradient | Start angle |
 | `endAngle` | float | ConicGradient | End angle |
+| `image` | image | ImagePattern | Image; bound through a ViewModel `image` property (DataBind), keyframe animation is not supported |
 
 ### D.8 Layer Styles (DropShadow / InnerShadow / BackgroundBlur)
 

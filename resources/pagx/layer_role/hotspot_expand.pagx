@@ -1,0 +1,13 @@
+<pagx width="375" height="120">
+  <Layer id="island" width="375" height="120" layout="horizontal" padding="16" gap="12" alignment="center">
+    <Layer id="icon" width="40" height="40">
+      <Ellipse width="100%" height="100%"/>
+      <Fill color="#FFB300"/>
+    </Layer>
+    <Layer id="title" width="120" height="20">
+      <Rectangle width="100%" height="100%"/>
+      <Fill color="#333333"/>
+    </Layer>
+    <Layer id="hs_openDetail_coupon" role="hotspot" left="0" top="17" width="172" height="44" includeInLayout="false"/>
+  </Layer>
+</pagx>

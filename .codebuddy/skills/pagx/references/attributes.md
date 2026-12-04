@@ -67,7 +67,7 @@ Basic container for content, child layers, styles, and filters.
 | `import` | string | — | Path to external file to import (relative to the PAGX file); format inferred from extension |
 | `importFormat` | string | — | Force import format (e.g., `svg`); inferred from file extension when omitted |
 | `maskType` | MaskType | alpha | Mask type (alpha, luminance, or contour) |
-| `role` | LayerRole | none | Interaction role. `slot` reserves a rectangle for a native view, `hotspot` marks a tap target. A role layer must have an `id` and must not have any content (no VectorElements, styles, filters, or child Layers); it draws nothing, is not stripped on export even when `visible="false"`, and its geometry is the layout rectangle rather than the rendered bounds |
+| `role` | LayerRole | none | Interaction role. `slot` reserves a rectangle for a native view, `hotspot` marks a tap target. A role layer must have an `id` that is unique in the scene and must not have any content (no VectorElements, styles, filters, masks, child Layers or composition); renderers ignore such content and `pagx verify` reports it. It draws nothing, is not stripped on export even when `visible="false"`, and its geometry is the layout rectangle rather than the rendered bounds |
 
 > **Role layers** are the supported way to reserve an interaction rectangle. Write them as an
 > empty Layer with `role` and an explicit size (or a percentage / constraint), next to the layer

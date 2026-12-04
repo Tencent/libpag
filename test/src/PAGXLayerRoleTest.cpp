@@ -18,23 +18,37 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <iterator>
+#include <sstream>
 #include "base/PAGTest.h"
+#include "cli/CommandLayout.h"
+#include "cli/CommandRender.h"
+#include "cli/CommandVerify.h"
+#include "nlohmann/json.hpp"
 #include "pagx/PAGAnimation.h"
 #include "pagx/PAGDisplayOptions.h"
 #include "pagx/PAGExporter.h"
 #include "pagx/PAGImporter.h"
 #include "pagx/PAGLayer.h"
 #include "pagx/PAGScene.h"
+#include "pagx/PAGSurface.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/PAGXExporter.h"
 #include "pagx/PAGXImporter.h"
+#include "pagx/PAGXNodeChannel.h"
+#include "pagx/nodes/ImagePattern.h"
 #include "pagx/nodes/Layer.h"
 #include "pagx/types/Data.h"
 #include "pagx/types/LayerRole.h"
+#include "tgfx/core/Bitmap.h"
 #include "tgfx/core/Data.h"
+#include "tgfx/core/Pixmap.h"
+#include "utils/Baseline.h"
+#include "utils/PAGXTestUtils.h"
 #include "utils/ProjectPath.h"
 #include "utils/TestDir.h"
 
@@ -42,8 +56,90 @@ namespace pag {
 
 static constexpr float RECT_TOLERANCE = 0.001f;
 
+static std::string SamplePath(const std::string& name) {
+  return ProjectPath::Absolute("resources/pagx/layer_role/" + name);
+}
+
 static std::shared_ptr<pagx::PAGXDocument> LoadLayerRoleSample(const std::string& name) {
-  return pagx::PAGXImporter::FromFile(ProjectPath::Absolute("resources/pagx/layer_role/" + name));
+  return pagx::PAGXImporter::FromFile(SamplePath(name));
+}
+
+struct VerifyOutput {
+  int exitCode = 0;
+  std::string text = {};
+};
+
+static VerifyOutput VerifySample(const std::string& name) {
+  std::streambuf* oldBuffer = std::cerr.rdbuf();
+  std::ostringstream captured;
+  std::cerr.rdbuf(captured.rdbuf());
+  VerifyOutput output = {};
+  output.exitCode =
+      CallRun(pagx::cli::RunVerify, {"verify", "--skip-render", "--skip-layout", SamplePath(name)});
+  std::cerr.rdbuf(oldBuffer);
+  output.text = captured.str();
+  return output;
+}
+
+static size_t CountOccurrences(const std::string& text, const std::string& pattern) {
+  size_t count = 0;
+  for (auto pos = text.find(pattern); pos != std::string::npos;
+       pos = text.find(pattern, pos + pattern.size())) {
+    count++;
+  }
+  return count;
+}
+
+// Returns the output line that contains the given prefix, or an empty string.
+static std::string FindLine(const std::string& text, const std::string& prefix) {
+  auto start = text.find(prefix);
+  if (start == std::string::npos) {
+    return {};
+  }
+  auto end = text.find('\n', start);
+  return text.substr(start, end == std::string::npos ? std::string::npos : end - start);
+}
+
+// Finds the output line that contains the given prefix and checks that it mentions every word.
+static testing::AssertionResult ReportsLine(const std::string& text, const std::string& prefix,
+                                            const std::vector<std::string>& words) {
+  auto line = FindLine(text, prefix);
+  if (line.empty()) {
+    return testing::AssertionFailure() << "no \"" << prefix << "\" in:\n" << text;
+  }
+  for (const auto& word : words) {
+    if (line.find(word) == std::string::npos) {
+      return testing::AssertionFailure() << "\"" << line << "\" does not mention " << word;
+    }
+  }
+  return testing::AssertionSuccess();
+}
+
+static std::string LayoutText(std::vector<std::string> args) {
+  std::streambuf* oldBuffer = std::cout.rdbuf();
+  std::ostringstream captured;
+  std::cout.rdbuf(captured.rdbuf());
+  auto exitCode = CallRun(pagx::cli::RunLayout, std::move(args));
+  std::cout.rdbuf(oldBuffer);
+  return exitCode == 0 ? captured.str() : "";
+}
+
+static nlohmann::json LayoutJsonNodes(const std::string& path) {
+  auto text = LayoutText({"layout", "--json", path});
+  auto json = nlohmann::json::parse(text, nullptr, false);
+  if (json.is_discarded() || !json.contains("nodes")) {
+    return nlohmann::json::array();
+  }
+  return json["nodes"];
+}
+
+static const nlohmann::json* FindJsonNode(const nlohmann::json& nodes, const std::string& id) {
+  for (const auto& node : nodes) {
+    if (node.value("id", "") == id) {
+      return &node;
+    }
+  }
+  return nullptr;
 }
 
 static std::string OutputPath(const std::string& name) {
@@ -94,6 +190,17 @@ static testing::AssertionResult RectNear(const pagx::Rect& rect, float x, float 
   return testing::AssertionFailure()
          << "rect (" << rect.x << ", " << rect.y << ", " << rect.width << ", " << rect.height
          << ") is not (" << x << ", " << y << ", " << width << ", " << height << ")";
+}
+
+static testing::AssertionResult JsonBoundsNear(const nlohmann::json& node, float x, float y,
+                                               float width, float height) {
+  if (!node.contains("layoutBounds") || node["layoutBounds"].size() != 4) {
+    return testing::AssertionFailure() << "no layoutBounds in " << node.dump();
+  }
+  const auto& bounds = node["layoutBounds"];
+  auto rect = pagx::Rect::MakeXYWH(bounds[0].get<float>(), bounds[1].get<float>(),
+                                   bounds[2].get<float>(), bounds[3].get<float>());
+  return RectNear(rect, x, y, width, height);
 }
 
 static const pagx::Layer* FindLayer(const pagx::PAGXDocument* document, const std::string& id) {
@@ -155,6 +262,62 @@ static testing::AssertionResult HasRoleLayer(const pagx::PAGXDocument* document,
     return result << " for " << id;
   }
   return testing::AssertionSuccess();
+}
+
+static std::vector<uint8_t> DrawScene(const std::shared_ptr<pagx::PAGScene>& scene, int width,
+                                      int height) {
+  auto surface = pagx::PAGSurface::MakeOffscreen(width, height);
+  if (surface == nullptr || !scene->draw(surface)) {
+    return {};
+  }
+  std::vector<uint8_t> pixels(static_cast<size_t>(width) * static_cast<size_t>(height) * 4);
+  if (!surface->readPixels(pixels.data(), static_cast<size_t>(width) * 4)) {
+    return {};
+  }
+  return pixels;
+}
+
+// Compares one RGBA pixel of a premultiplied buffer, allowing one step of rounding per channel.
+static testing::AssertionResult PixelIs(const std::vector<uint8_t>& pixels, int width, int x, int y,
+                                        int red, int green, int blue, int alpha) {
+  auto offset = (static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)) * 4;
+  const int expected[4] = {red, green, blue, alpha};
+  for (int channel = 0; channel < 4; channel++) {
+    if (std::abs(static_cast<int>(pixels[offset + channel]) - expected[channel]) > 1) {
+      return testing::AssertionFailure()
+             << "pixel (" << x << ", " << y << ") is (" << static_cast<int>(pixels[offset]) << ", "
+             << static_cast<int>(pixels[offset + 1]) << ", " << static_cast<int>(pixels[offset + 2])
+             << ", " << static_cast<int>(pixels[offset + 3]) << ")";
+    }
+  }
+  return testing::AssertionSuccess();
+}
+
+static tgfx::Bitmap RenderBitmap(std::vector<std::string> args) {
+  std::vector<char*> argv = {};
+  argv.reserve(args.size());
+  for (auto& arg : args) {
+    argv.push_back(arg.data());
+  }
+  return pagx::cli::RenderToBitmap(static_cast<int>(argv.size()), argv.data());
+}
+
+static bool IsRed(const tgfx::Color& color) {
+  return color.red > 0.9f && color.green < 0.1f && color.blue < 0.1f && color.alpha > 0.9f;
+}
+
+static testing::AssertionResult SameColor(const tgfx::Color& actual, const tgfx::Color& expected) {
+  const float tolerance = 1.0f / 255.0f;
+  if (std::fabs(actual.red - expected.red) <= tolerance &&
+      std::fabs(actual.green - expected.green) <= tolerance &&
+      std::fabs(actual.blue - expected.blue) <= tolerance &&
+      std::fabs(actual.alpha - expected.alpha) <= tolerance) {
+    return testing::AssertionSuccess();
+  }
+  return testing::AssertionFailure()
+         << "color (" << actual.red << ", " << actual.green << ", " << actual.blue << ", "
+         << actual.alpha << ") is not (" << expected.red << ", " << expected.green << ", "
+         << expected.blue << ", " << expected.alpha << ")";
 }
 
 /**
@@ -713,6 +876,320 @@ PAGX_TEST(PAGXLayerRoleTest, old_decoder_skip) {
   ASSERT_TRUE(scene != nullptr);
   EXPECT_TRUE(scene->getLayersByRole(pagx::LayerRole::Slot).empty());
   EXPECT_TRUE(scene->getLayersByRole(pagx::LayerRole::Hotspot).empty());
+}
+
+/**
+ * Test case: verify reports every kind of content on a role layer as an error on that layer's line:
+ * vector contents, child layers, a composition reference, layer styles, filters and a mask. An
+ * empty role layer next to them is not reported.
+ */
+PAGX_TEST(PAGXLayerRoleTest, role_has_content) {
+  auto result = VerifySample("role_has_content.pagx");
+  EXPECT_NE(result.exitCode, 0);
+  EXPECT_TRUE(ReportsLine(result.text, ".pagx:2: ROLE_HAS_CONTENT: hotspot layer \"hs_shape\"",
+                          {"vector contents"}));
+  EXPECT_TRUE(ReportsLine(result.text, ".pagx:6: ROLE_HAS_CONTENT: slot layer \"slot_child\"",
+                          {"child layers"}));
+  EXPECT_TRUE(ReportsLine(result.text,
+                          ".pagx:12: ROLE_HAS_CONTENT: hotspot layer \"hs_composition\"",
+                          {"composition"}));
+  EXPECT_TRUE(ReportsLine(result.text, ".pagx:13: ROLE_HAS_CONTENT: slot layer \"slot_styled\"",
+                          {"layer styles"}));
+  EXPECT_TRUE(ReportsLine(result.text, ".pagx:16: ROLE_HAS_CONTENT: hotspot layer \"hs_filtered\"",
+                          {"filters"}));
+  EXPECT_TRUE(
+      ReportsLine(result.text, ".pagx:23: ROLE_HAS_CONTENT: slot layer \"slot_masked\"", {"mask"}));
+  EXPECT_EQ(CountOccurrences(result.text, "ROLE_HAS_CONTENT"), 6u) << result.text;
+  EXPECT_EQ(result.text.find("hs_clean"), std::string::npos) << result.text;
+}
+
+/**
+ * Test case: the builders ignore whatever a non-conforming role layer carries, in the static build
+ * used by `pagx render` and in the runtime scene: the shape, the child layer and the composition
+ * on role layers are not drawn, while an ordinary layer next to them is. At runtime the role layer
+ * instantiates neither its child layers nor its composition, and still answers role queries.
+ */
+PAGX_TEST(PAGXLayerRoleTest, role_content_ignored) {
+  auto bitmap = RenderBitmap({"render", SamplePath("role_has_content.pagx")});
+  ASSERT_FALSE(bitmap.isEmpty());
+  EXPECT_EQ(bitmap.getColor(50, 30).alpha, 0.0f);
+  EXPECT_EQ(bitmap.getColor(150, 30).alpha, 0.0f);
+  EXPECT_EQ(bitmap.getColor(250, 30).alpha, 0.0f);
+  auto reference = bitmap.getColor(150, 150);
+  EXPECT_EQ(reference.alpha, 1.0f);
+  EXPECT_EQ(reference.blue, 1.0f);
+
+  auto document = LoadLayerRoleSample("role_has_content.pagx");
+  ASSERT_TRUE(document != nullptr);
+  auto scene = pagx::PAGScene::Make(document);
+  ASSERT_TRUE(scene != nullptr);
+  auto pixels = DrawScene(scene, 300, 200);
+  ASSERT_FALSE(pixels.empty());
+  EXPECT_TRUE(PixelIs(pixels, 300, 50, 30, 0, 0, 0, 0));
+  EXPECT_TRUE(PixelIs(pixels, 300, 150, 30, 0, 0, 0, 0));
+  EXPECT_TRUE(PixelIs(pixels, 300, 250, 30, 0, 0, 0, 0));
+  EXPECT_TRUE(PixelIs(pixels, 300, 150, 150, 0, 0, 255, 255));
+
+  auto root = scene->rootComposition();
+  EXPECT_TRUE(FindPAGLayer(root, "slotChildContent") == nullptr);
+  EXPECT_TRUE(FindPAGLayer(root, "badgeBackground") == nullptr);
+  auto compositionHotspot = FindPAGLayer(root, "hs_composition");
+  ASSERT_TRUE(compositionHotspot != nullptr);
+  EXPECT_TRUE(compositionHotspot->layerType() == pagx::LayerType::Layer);
+  EXPECT_TRUE(compositionHotspot->getChildren().empty());
+  EXPECT_TRUE(scene->getLayersUnderPoint(50, 30).empty());
+
+  auto hotspots = scene->getLayersByRole(pagx::LayerRole::Hotspot);
+  ASSERT_EQ(hotspots.size(), 4u);
+  EXPECT_EQ(hotspots[0]->id(), "hs_shape");
+  EXPECT_EQ(hotspots[1]->id(), "hs_composition");
+  EXPECT_EQ(hotspots[2]->id(), "hs_filtered");
+  EXPECT_EQ(hotspots[3]->id(), "hs_clean");
+  EXPECT_EQ(scene->getLayersByRole(pagx::LayerRole::Slot).size(), 3u);
+  EXPECT_EQ(HitHotspotId(scene, 250, 30), "hs_composition");
+}
+
+/**
+ * Test case: a role layer whose layout leaves its width or height at zero is an error, whether no
+ * size input was given at all, a vertical layout stretches only its width, or a zero width is
+ * authored. Sizes from a percentage, an authored height or opposite edges pass, and the generic
+ * empty-layer hint is not raised for role layers, which are empty by definition.
+ */
+PAGX_TEST(PAGXLayerRoleTest, role_no_size) {
+  auto result = VerifySample("role_no_size.pagx");
+  EXPECT_NE(result.exitCode, 0);
+  EXPECT_TRUE(
+      ReportsLine(result.text, ".pagx:2: ROLE_NO_SIZE: hotspot layer \"hs_noSize\"", {"0x0"}));
+  EXPECT_TRUE(
+      ReportsLine(result.text, ".pagx:4: ROLE_NO_SIZE: slot layer \"slot_noHeight\"", {"200x0"}));
+  EXPECT_TRUE(
+      ReportsLine(result.text, ".pagx:7: ROLE_NO_SIZE: hotspot layer \"hs_zeroWidth\"", {"0x40"}));
+  EXPECT_EQ(CountOccurrences(result.text, "ROLE_NO_SIZE"), 3u) << result.text;
+  EXPECT_EQ(result.text.find("empty Layer"), std::string::npos) << result.text;
+}
+
+/**
+ * Test case: role layer ids must be unique across the whole scene. Two root layers sharing an id,
+ * one composition instanced twice, and an id reused inside an external sub-document are each
+ * reported once; ids that occur once, including inside the sub-document, are not.
+ */
+PAGX_TEST(PAGXLayerRoleTest, role_id_dup) {
+  auto result = VerifySample("role_id_dup.pagx");
+  EXPECT_NE(result.exitCode, 0);
+  EXPECT_TRUE(ReportsLine(result.text, "ROLE_ID_DUPLICATE: hotspot layer \"hs_dup\"", {"2 uses"}));
+  EXPECT_TRUE(ReportsLine(result.text, ".pagx:15: ROLE_ID_DUPLICATE: hotspot layer \"hs_item\"",
+                          {"2 uses"}));
+  EXPECT_TRUE(ReportsLine(result.text, ".pagx:6,7: ROLE_ID_DUPLICATE: hotspot layer \"hs_shared\"",
+                          {"2 uses"}));
+  EXPECT_EQ(CountOccurrences(result.text, "ROLE_ID_DUPLICATE"), 3u) << result.text;
+  EXPECT_EQ(result.text.find("hs_unique"), std::string::npos) << result.text;
+  EXPECT_EQ(result.text.find("hs_childOnly"), std::string::npos) << result.text;
+  // The external sub-document is loaded, so the layer instantiating it is not empty.
+  EXPECT_EQ(result.text.find("empty Layer"), std::string::npos) << result.text;
+}
+
+/**
+ * Test case: a role layer without an id is an error, because hosts look role layers up by id.
+ */
+PAGX_TEST(PAGXLayerRoleTest, role_id_missing) {
+  auto result = VerifySample("role_id_missing.pagx");
+  EXPECT_NE(result.exitCode, 0);
+  EXPECT_TRUE(ReportsLine(result.text, ".pagx:2: ROLE_ID_MISSING: hotspot layer has no id", {}));
+  EXPECT_EQ(CountOccurrences(result.text, "ROLE_ID_MISSING"), 1u) << result.text;
+}
+
+/**
+ * Test case: drawing attributes on a role layer have no effect and are reported as a warning that
+ * names them, without failing verification.
+ */
+PAGX_TEST(PAGXLayerRoleTest, role_ignored_attr) {
+  auto result = VerifySample("role_ignored_attr.pagx");
+  EXPECT_EQ(result.exitCode, 0) << result.text;
+  EXPECT_TRUE(ReportsLine(result.text,
+                          "pagx verify: warning: line 2: ROLE_IGNORED_ATTR: hotspot layer "
+                          "\"hs_faded\"",
+                          {"alpha", "blendMode"}));
+  EXPECT_TRUE(ReportsLine(result.text,
+                          "pagx verify: warning: line 3: ROLE_IGNORED_ATTR: slot layer "
+                          "\"slot_clipped\"",
+                          {"clipToBounds", "antiAlias"}));
+  // Layout derives a scrollRect from clipToBounds; only an authored one is named.
+  EXPECT_EQ(FindLine(result.text, "\"slot_clipped\"").find("scrollRect"), std::string::npos);
+  EXPECT_TRUE(ReportsLine(result.text,
+                          "pagx verify: warning: line 5: ROLE_IGNORED_ATTR: slot layer "
+                          "\"slot_scrolled\"",
+                          {"scrollRect"}));
+  EXPECT_EQ(CountOccurrences(result.text, "ROLE_IGNORED_ATTR"), 3u) << result.text;
+}
+
+/**
+ * Test case: a slot rotated by itself, under a non-uniformly scaled ancestor, or inside a skewed
+ * composition instance is reported as a warning. A uniformly scaled slot and a rotated hotspot are
+ * not, since a native view can still be laid over them.
+ */
+PAGX_TEST(PAGXLayerRoleTest, slot_transformed) {
+  auto result = VerifySample("slot_transformed.pagx");
+  EXPECT_EQ(result.exitCode, 0) << result.text;
+  EXPECT_TRUE(ReportsLine(
+      result.text, "pagx verify: warning: line 2: SLOT_TRANSFORMED: slot layer \"slot_rotated\"",
+      {}));
+  EXPECT_TRUE(ReportsLine(
+      result.text,
+      "pagx verify: warning: line 4: SLOT_TRANSFORMED: slot layer \"slot_inStretched\"", {}));
+  EXPECT_TRUE(ReportsLine(
+      result.text, "pagx verify: warning: line 13: SLOT_TRANSFORMED: slot layer \"slot_inCard\"",
+      {}));
+  EXPECT_EQ(CountOccurrences(result.text, "SLOT_TRANSFORMED"), 3u) << result.text;
+}
+
+/**
+ * Test case: documents that use slots and hotspots as specified pass verify without any role
+ * diagnostic or warning.
+ */
+PAGX_TEST(PAGXLayerRoleTest, role_verify_clean) {
+  const std::vector<std::string> samples = {
+      "slot_in_vertical_layout.pagx", "slot_percent_width.pagx", "slot_hidden_export.pagx",
+      "hotspot_over_text.pagx",       "hotspot_order.pagx",      "hotspot_hidden_ancestor.pagx",
+      "hotspot_rotated.pagx",         "hotspot_animated.pagx",   "zoom_offset.pagx"};
+  for (const auto& sample : samples) {
+    auto result = VerifySample(sample);
+    EXPECT_EQ(result.exitCode, 0) << sample << ":\n" << result.text;
+    EXPECT_EQ(result.text.find("ROLE_"), std::string::npos) << sample << ":\n" << result.text;
+    EXPECT_EQ(result.text.find("SLOT_"), std::string::npos) << sample << ":\n" << result.text;
+  }
+}
+
+/**
+ * Test case: a DataBind from an image ViewModel property to an ImagePattern's image channel passes
+ * verify and drives the pattern at runtime. The channel table lists the channel as bindable only:
+ * keyframes cannot drive it and it needs no layout pass. On the document it reads back the
+ * referenced Image resource by id.
+ */
+PAGX_TEST(PAGXLayerRoleTest, image_channel_verify) {
+  auto result = VerifySample("image_channel_verify.pagx");
+  EXPECT_EQ(result.exitCode, 0) << result.text;
+  EXPECT_TRUE(result.text.empty()) << result.text;
+
+  EXPECT_TRUE(pagx::ChannelExists(pagx::NodeType::ImagePattern, "image"));
+  EXPECT_FALSE(pagx::IsAnimatableChannel(pagx::NodeType::ImagePattern, "image"));
+  EXPECT_FALSE(pagx::RequiresLayout(pagx::NodeType::ImagePattern, "image"));
+
+  auto document = LoadLayerRoleSample("image_channel_verify.pagx");
+  ASSERT_TRUE(document != nullptr);
+  ASSERT_TRUE(document->errors.empty()) << document->errors.front();
+  auto* pattern = document->findNode<pagx::ImagePattern>("photoPattern");
+  ASSERT_TRUE(pattern != nullptr);
+  pagx::KeyValue value = {};
+  ASSERT_TRUE(pagx::GetNodeChannel(pattern, "image", &value));
+  auto* imageRef = std::get_if<pagx::ImageRef>(&value);
+  ASSERT_TRUE(imageRef != nullptr);
+  EXPECT_EQ(imageRef->id, "redImage");
+
+  // The authored pattern image is red; the bound ViewModel default replaces it with blue.
+  auto scene = pagx::PAGScene::Make(document);
+  ASSERT_TRUE(scene != nullptr);
+  auto pixels = DrawScene(scene, 100, 100);
+  ASSERT_FALSE(pixels.empty());
+  EXPECT_TRUE(PixelIs(pixels, 100, 50, 50, 0, 0, 255, 255));
+}
+
+/**
+ * Test case: a hotspot appended at the end of an auto-layout root outside the layout flow keeps its
+ * role and rectangle through export to .pag, and `pagx layout` reports both, as JSON and as XML.
+ * The hotspot covers the icon and the title, grown to 44 high. Its constraints resolve inside the
+ * root's padded content box, so left 0 and top 17 put it at (16, 33). Layers without a role carry
+ * no role field.
+ */
+PAGX_TEST(PAGXLayerRoleTest, hotspot_expand_pag_layout) {
+  auto sourcePath = SamplePath("hotspot_expand.pagx");
+  auto sourceNodes = LayoutJsonNodes(sourcePath);
+  auto* sourceHotspot = FindJsonNode(sourceNodes, "hs_openDetail_coupon");
+  ASSERT_TRUE(sourceHotspot != nullptr);
+  EXPECT_EQ(sourceHotspot->value("role", ""), "hotspot");
+  EXPECT_TRUE(JsonBoundsNear(*sourceHotspot, 16, 33, 172, 44));
+
+  auto document = LoadLayerRoleSample("hotspot_expand.pagx");
+  ASSERT_TRUE(document != nullptr);
+  auto pagPath = OutputPath("hotspot_expand.pag");
+  ASSERT_TRUE(pagx::PAGExporter::ExportToPAG(document, pagPath).success);
+  auto nodes = LayoutJsonNodes(pagPath);
+  auto* hotspot = FindJsonNode(nodes, "hs_openDetail_coupon");
+  ASSERT_TRUE(hotspot != nullptr);
+  EXPECT_EQ(hotspot->value("role", ""), "hotspot");
+  EXPECT_TRUE(JsonBoundsNear(*hotspot, 16, 33, 172, 44));
+  auto* title = FindJsonNode(nodes, "title");
+  ASSERT_TRUE(title != nullptr);
+  EXPECT_FALSE(title->contains("role"));
+  EXPECT_TRUE(JsonBoundsNear(*title, 68, 50, 120, 20));
+
+  auto xml = LayoutText({"layout", pagPath});
+  EXPECT_NE(xml.find("id=\"hs_openDetail_coupon\" role=\"hotspot\""), std::string::npos) << xml;
+  EXPECT_EQ(CountOccurrences(xml, "role="), 1u) << xml;
+}
+
+/**
+ * Test case: a slot rewritten in place in the middle of a horizontal row keeps the row's flow: the
+ * next sibling stays where a same-sized content layer would put it, and after export to .pag the
+ * slot still reports its role and rectangle through `pagx layout --json`.
+ */
+PAGX_TEST(PAGXLayerRoleTest, slot_in_row_pag_layout) {
+  auto document = LoadLayerRoleSample("slot_in_row.pagx");
+  ASSERT_TRUE(document != nullptr);
+  auto pagPath = OutputPath("slot_in_row.pag");
+  ASSERT_TRUE(pagx::PAGExporter::ExportToPAG(document, pagPath).success);
+  auto nodes = LayoutJsonNodes(pagPath);
+  auto* slot = FindJsonNode(nodes, "slot_nickname");
+  ASSERT_TRUE(slot != nullptr);
+  EXPECT_EQ(slot->value("role", ""), "slot");
+  // Padding 12, a 40-wide avatar and a gap of 8 put the slot at x = 60, centered in the 64 row.
+  EXPECT_TRUE(JsonBoundsNear(*slot, 60, 20, 160, 24));
+  auto* badge = FindJsonNode(nodes, "badge");
+  ASSERT_TRUE(badge != nullptr);
+  EXPECT_TRUE(JsonBoundsNear(*badge, 228, 22, 48, 20));
+}
+
+/**
+ * Test case: `pagx render --show-roles` fills slot rectangles in translucent blue and outlines every
+ * visible hotspot in red, including a rotated one and one inside a composition instance, while a
+ * hotspot under a hidden ancestor is left out. Scoped to a layer with --id, it keeps the overlay of
+ * the role layers under that layer.
+ */
+PAGX_TEST(PAGXLayerRoleTest, show_roles) {
+  auto path = SamplePath("show_roles.pagx");
+  auto overlay = RenderBitmap({"render", "--show-roles", "--scale", "2", path});
+  ASSERT_FALSE(overlay.isEmpty());
+  tgfx::Pixmap overlayPixels(overlay);
+  EXPECT_TRUE(Baseline::Compare(overlayPixels, "PAGXLayerRoleTest/show_roles"));
+
+  auto plain = RenderBitmap({"render", path});
+  auto marked = RenderBitmap({"render", "--show-roles", path});
+  ASSERT_FALSE(plain.isEmpty());
+  ASSERT_FALSE(marked.isEmpty());
+  EXPECT_EQ(marked.width(), plain.width());
+  EXPECT_EQ(marked.height(), plain.height());
+  // Inside the slot the white card turns blue.
+  auto slotPlain = plain.getColor(146, 52);
+  auto slotMarked = marked.getColor(146, 52);
+  EXPECT_EQ(slotPlain.blue, slotPlain.red);
+  EXPECT_GT(slotMarked.blue, slotMarked.red + 0.2f);
+  // The outlines of the card hotspot and of the hotspot inside the composition instance are red.
+  EXPECT_TRUE(IsRed(marked.getColor(20, 60)));
+  EXPECT_TRUE(IsRed(marked.getColor(174, 120)));
+  EXPECT_FALSE(IsRed(plain.getColor(174, 120)));
+  // The hotspot under the hidden group is not outlined.
+  EXPECT_TRUE(SameColor(marked.getColor(110, 120), plain.getColor(110, 120)));
+  EXPECT_TRUE(SameColor(marked.getColor(130, 100), plain.getColor(130, 100)));
+
+  auto card = RenderBitmap({"render", "--show-roles", "--id", "card", path});
+  ASSERT_FALSE(card.isEmpty());
+  EXPECT_EQ(card.width(), 200);
+  EXPECT_EQ(card.height(), 64);
+  auto cardSlot = card.getColor(126, 32);
+  EXPECT_GT(cardSlot.blue, cardSlot.red + 0.2f);
+  EXPECT_TRUE(IsRed(card.getColor(0, 40)));
+
+  EXPECT_NE(CallRun(pagx::cli::RunRender, {"render", "--show-roles", "--time", "0", path}), 0);
+  EXPECT_NE(CallRun(pagx::cli::RunRender, {"render", "--show-roles", "--legacy", path}), 0);
 }
 
 }  // namespace pag

@@ -18,7 +18,10 @@
 
 #pragma once
 
+#include <string>
+#include <unordered_set>
 #include <vector>
+#include "pagx/nodes/Composition.h"
 #include "pagx/nodes/Element.h"
 #include "pagx/nodes/Layer.h"
 #include "pagx/nodes/Node.h"
@@ -48,6 +51,25 @@ bool HasLayerOnlyFeatures(const Layer* layer);
  * at their defaults.
  */
 bool IsLayerShell(const Layer* layer);
+
+/**
+ * Lists what a slot or hotspot layer carries although a role layer must stay empty, in a fixed
+ * order: "vector contents", "child layers", "a composition reference", "layer styles", "filters"
+ * and "a mask". Returns an empty list for a conforming role layer and for an ordinary layer.
+ * Builders ignore this content, and verification reports it.
+ */
+std::vector<std::string> GetRoleLayerContentKinds(const Layer* layer);
+
+/**
+ * Appends the slot and hotspot layers in the subtree of the given layer to roleLayers, in drawing
+ * order. A referenced Composition, including an external sub-document, is entered only the first
+ * time visitedCompositions sees it, so callers walking several subtrees of one document share the
+ * set to list every role layer once. Nothing under a role layer is visited, since builders ignore
+ * it.
+ */
+void CollectRoleLayers(const Layer* layer,
+                       std::unordered_set<const Composition*>* visitedCompositions,
+                       std::vector<const Layer*>* roleLayers);
 
 // ============================================================================
 // Element / painter classification

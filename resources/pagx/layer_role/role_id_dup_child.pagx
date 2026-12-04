@@ -1,0 +1,4 @@
+<pagx width="80" height="80">
+  <Layer id="hs_shared" role="hotspot" width="40" height="40"/>
+  <Layer id="hs_childOnly" role="hotspot" top="40" width="40" height="40"/>
+</pagx>

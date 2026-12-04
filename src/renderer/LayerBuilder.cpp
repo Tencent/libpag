@@ -88,7 +88,9 @@
 #include "pagx/types/SelectorTypes.h"
 #include "pagx/types/TileMode.h"
 #include "pagx/utils/Base64.h"
+#include "pagx/utils/StringParser.h"
 #include "pagx/utils/TextUtils.h"
+#include "pagx/utils/VerifyUtils.h"
 #include "renderer/BrightnessContrastLayerFilter.h"
 #include "renderer/BulgeLayerFilter.h"
 #include "renderer/CornerPinLayerFilter.h"
@@ -791,6 +793,34 @@ static std::shared_ptr<tgfx::Image> ImageFromDataURI(const std::string& dataURI)
   return tgfx::Image::MakeFromEncoded(ToTGFXData(data));
 }
 
+// A slot or hotspot layer draws nothing (spec 5.6). The builders ignore whatever such a layer
+// carries in a non-conforming file: vector contents, child layers, a composition reference, layer
+// styles, filters and masks.
+static bool IgnoresLayerContent(const Layer* node) {
+  return node->role != LayerRole::None;
+}
+
+// Logs one error for every role layer in the subtree that carries content, which the build ignores.
+// Sharing visitedCompositions across the subtrees of one build reports a role layer inside a
+// Composition referenced several times only once.
+static void ReportIgnoredRoleContent(const Layer* layer,
+                                     std::unordered_set<const Composition*>* visitedCompositions) {
+  std::vector<const Layer*> roleLayers = {};
+  CollectRoleLayers(layer, visitedCompositions, &roleLayers);
+  for (auto* roleLayer : roleLayers) {
+    auto kinds = GetRoleLayerContentKinds(roleLayer);
+    if (kinds.empty()) {
+      continue;
+    }
+    std::string joined;
+    for (const auto& kind : kinds) {
+      joined += joined.empty() ? kind : ", " + kind;
+    }
+    LOGE("LayerBuilder: ignoring the content of %s layer '%s' (%s); role layers draw nothing.",
+         LayerRoleToString(roleLayer->role).c_str(), roleLayer->id.c_str(), joined.c_str());
+  }
+}
+
 // Build context that maintains state during layer tree construction. Designed so the same
 // instance can be reused: the session-based flow keeps the context alive after build() so that
 // later rebuildForFilePath() calls can find the already-created tgfx layers and regenerate
@@ -929,7 +959,14 @@ class LayerBuilderContext {
         _result.binding.remove(element);
       }
     }
-    if (node->composition == nullptr && layer->type() == tgfx::LayerType::Vector) {
+    // A role layer never gets content (see convertLayer), so a refresh leaves it empty as well.
+    bool ignoresContent = IgnoresLayerContent(node);
+    if (ignoresContent) {
+      std::unordered_set<const Composition*> visitedCompositions = {};
+      ReportIgnoredRoleContent(node, &visitedCompositions);
+    }
+    if (node->composition == nullptr && !ignoresContent &&
+        layer->type() == tgfx::LayerType::Vector) {
       auto* vectorLayer = static_cast<tgfx::VectorLayer*>(layer.get());
       std::vector<std::shared_ptr<tgfx::VectorElement>> contents = {};
       contents.reserve(node->contents.size());
@@ -977,7 +1014,7 @@ class LayerBuilderContext {
       auto layerPos = node->renderPosition();
       layerTarget->initTransform(layerPos.x, layerPos.y, ToTGFX(BuildLayerEffectiveMatrix(node)));
     }
-    if (node->mask != nullptr) {
+    if (!ignoresContent && node->mask != nullptr) {
       _pendingMasks.emplace_back(layer, node->mask, ToTGFXMaskType(node->maskType));
       resolvePendingMasks();
       resolvePendingDisplacementMaps();
@@ -985,7 +1022,7 @@ class LayerBuilderContext {
     // Reconcile nested child layers (Layer.children) so additions and removals are reflected.
     // Composition slot layers are skipped: their children come from the runtime composition slot,
     // not from convertLayer's child recursion.
-    if (node->composition == nullptr) {
+    if (node->composition == nullptr && !ignoresContent) {
       reconcileChildLayers(node, layer.get());
     }
     *binding = std::move(_result.binding);
@@ -1006,6 +1043,8 @@ class LayerBuilderContext {
       auto childLayer = _result.binding.get<tgfx::Layer>(child);
       if (childLayer == nullptr) {
         // Newly added: build its full subtree (and bindings) via the normal convertLayer path.
+        std::unordered_set<const Composition*> visitedCompositions = {};
+        ReportIgnoredRoleContent(child, &visitedCompositions);
         childLayer = convertLayer(child);
       }
       if (childLayer != nullptr) {
@@ -1195,6 +1234,8 @@ class LayerBuilderContext {
   // the runtime convertLayer path (composition slots stay empty containers) so the produced layer
   // matches one created during the initial build, then hands the populated binding back.
   std::shared_ptr<tgfx::Layer> buildLayerInto(const Layer* node, RuntimeBinding* binding) {
+    std::unordered_set<const Composition*> visitedCompositions = {};
+    ReportIgnoredRoleContent(node, &visitedCompositions);
     _result.binding = std::move(*binding);
     auto layer = convertLayer(node);
     resolvePendingMasks();
@@ -1205,6 +1246,12 @@ class LayerBuilderContext {
 
   std::shared_ptr<tgfx::Layer> build(const PAGXDocument& document) {
     _document = &document;
+    // The runtime variant builds composition instances in separate passes, so role layer content
+    // is reported here once for the whole document, compositions included.
+    std::unordered_set<const Composition*> visitedCompositions = {};
+    for (auto* layer : document.layers) {
+      ReportIgnoredRoleContent(layer, &visitedCompositions);
+    }
     // Build layer tree.
     auto rootLayer = tgfx::Layer::Make();
     // Apply canvas clipping: the root layer clips to the canvas dimensions.
@@ -1346,7 +1393,8 @@ class LayerBuilderContext {
   // list through convertVectorElement(). Non-VectorLayer targets are skipped because they do
   // not own a setContents()-style slot (Composition container layers etc).
   bool rebuildVectorContents(const Layer* pagxLayer, tgfx::Layer* tgfxLayer) {
-    if (!pagxLayer || !tgfxLayer || tgfxLayer->type() != tgfx::LayerType::Vector) {
+    if (!pagxLayer || !tgfxLayer || tgfxLayer->type() != tgfx::LayerType::Vector ||
+        IgnoresLayerContent(pagxLayer)) {
       return false;
     }
     auto* vectorLayer = static_cast<tgfx::VectorLayer*>(tgfxLayer);
@@ -1361,8 +1409,11 @@ class LayerBuilderContext {
     }
 
     std::shared_ptr<tgfx::Layer> layer = nullptr;
+    bool ignoresContent = IgnoresLayerContent(node);
 
-    if (node->composition != nullptr) {
+    if (ignoresContent) {
+      layer = tgfx::VectorLayer::Make();
+    } else if (node->composition != nullptr) {
       // Layer references a composition - render composition content
       layer = convertComposition(node->composition);
     } else if (!node->contents.empty()) {
@@ -1391,6 +1442,10 @@ class LayerBuilderContext {
         auto layerPos = node->renderPosition();
         layerTarget->initTransform(layerPos.x, layerPos.y, ToTGFX(BuildLayerEffectiveMatrix(node)));
         layerTarget->initDecomposed(node);
+      }
+
+      if (ignoresContent) {
+        return layer;
       }
 
       // Queue mask to be applied in second pass.
@@ -3189,6 +3244,10 @@ class LayerBuilderContext {
     }
     if (node->hasScrollRect) {
       layer->setScrollRect(ToTGFX(node->scrollRect));
+    }
+
+    if (IgnoresLayerContent(node)) {
+      return;
     }
 
     // Layer styles
