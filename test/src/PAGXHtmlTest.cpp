@@ -7930,6 +7930,34 @@ CLI_TEST(PAGXHtmlTest, AnimationGroupPreservation) {
   EXPECT_NE(grpTag.find("animation:pagx_grp_0 1s linear infinite"), std::string::npos);
 }
 
+// The staging names belong to the export only while it runs. A file that happens to sit there was not
+// produced by it, so the export refuses instead of deleting it - and leaves the previous html alone.
+CLI_TEST(PAGXHtmlTest, ExportToFileNeverDeletesAForeignStagingPath) {
+  auto samplePath = ProjectPath::Absolute("spec/samples/animation.pagx");
+  auto doc = pagx::PAGXImporter::FromFile(samplePath);
+  ASSERT_TRUE(doc != nullptr);
+  auto base = TempDir() + "/ForeignStaging";
+  std::filesystem::remove_all(base);
+  std::filesystem::create_directories(base);
+  auto htmlPath = base + "/card.html";
+  pagx::HTMLExportOptions options;
+  std::string error;
+  ASSERT_TRUE(pagx::HTMLExporter::ToFile(*doc, htmlPath, options, &error)) << error;
+  const auto firstHtml = ReadTextFile(htmlPath);
+
+  // Someone else's directory under the staging name.
+  ASSERT_TRUE(std::filesystem::create_directories(base + "/card.tmp"));
+  {
+    std::ofstream keep(base + "/card.tmp/keep.txt", std::ios::binary);
+    keep << "keep";
+  }
+  error.clear();
+  EXPECT_FALSE(pagx::HTMLExporter::ToFile(*doc, htmlPath, options, &error));
+  EXPECT_NE(error.find("refusing"), std::string::npos) << error;
+  EXPECT_TRUE(std::filesystem::exists(base + "/card.tmp/keep.txt"));
+  EXPECT_EQ(ReadTextFile(htmlPath), firstHtml);
+}
+
 // Exports the same sample through ToFile, which is the path callers use: the markup has to survive
 // the write, and the assets must end up beside the html instead of in a staging directory.
 CLI_TEST(PAGXHtmlTest, AnimationSampleFileExport) {

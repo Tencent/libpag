@@ -444,8 +444,18 @@ bool HTMLExporter::ToFile(PAGXDocument& document, const std::string& filePath,
   // sibling of the final one, so moving it into place never crosses a filesystem.
   auto stagingDir = parentDir / (stem + ".tmp");
   auto backupDir = parentDir / (stem + ".bak");
+  auto htmlStaging = parentDir / (stem + ".html.tmp");
   std::error_code ec = {};
-  std::filesystem::remove_all(stagingDir, ec);
+  // These three names belong to this export only while it runs. Something already sitting there was
+  // not produced by us, so removing it would delete a stranger's file; refusing is the safe answer.
+  for (const auto& reserved : {stagingDir, backupDir, htmlStaging}) {
+    if (std::filesystem::exists(reserved)) {
+      if (errorMsg) {
+        *errorMsg = "refusing to overwrite an existing path: " + reserved.string();
+      }
+      return false;
+    }
+  }
 
   // ToFile always produces a full HTML document (standalone file needs DOCTYPE). The markup has to
   // reference the final directory name, not the staging one.
@@ -459,21 +469,26 @@ bool HTMLExporter::ToFile(PAGXDocument& document, const std::string& filePath,
     return false;
   }
   {
-    std::ofstream file(filePath, std::ios::binary);
+    // The previous html stays untouched until this one is complete: writing straight to `filePath`
+    // truncated it first, so a failure in the middle left the caller with neither version.
+    std::ofstream file(htmlStaging, std::ios::binary);
     if (!file) {
-      std::filesystem::remove_all(stagingDir, ec);
+      std::error_code cleanupEc = {};
+      std::filesystem::remove_all(stagingDir, cleanupEc);
       if (errorMsg) {
-        *errorMsg = "failed to write file: " + filePath;
+        *errorMsg = "failed to write file: " + htmlStaging.string();
       }
       return false;
     }
     file.write(html.data(), static_cast<std::streamsize>(html.size()));
+    file.flush();
     if (!file.good()) {
       file.close();
-      std::filesystem::remove(filePath, ec);
-      std::filesystem::remove_all(stagingDir, ec);
+      std::error_code cleanupEc = {};
+      std::filesystem::remove(htmlStaging, cleanupEc);
+      std::filesystem::remove_all(stagingDir, cleanupEc);
       if (errorMsg) {
-        *errorMsg = "write error after opening file: " + filePath;
+        *errorMsg = "write error after opening file: " + htmlStaging.string();
       }
       return false;
     }
@@ -482,15 +497,26 @@ bool HTMLExporter::ToFile(PAGXDocument& document, const std::string& filePath,
   // A document that wrote no assets leaves no staging directory: keep whatever the previous export
   // produced rather than creating an empty folder or deleting a folder this export never filled.
   if (!std::filesystem::exists(stagingDir)) {
+    std::error_code publishEc = {};
+    std::filesystem::rename(htmlStaging, filePath, publishEc);
+    if (publishEc) {
+      std::error_code cleanupEc = {};
+      std::filesystem::remove(htmlStaging, cleanupEc);
+      if (errorMsg) {
+        *errorMsg = "failed to move the html into place: " + publishEc.message();
+      }
+      return false;
+    }
     return true;
   }
   // Move the staged assets into place, keeping the previous folder until the new one is there.
-  std::filesystem::remove_all(backupDir, ec);
   const bool hadResources = std::filesystem::exists(resourceDir);
   if (hadResources) {
     std::filesystem::rename(resourceDir, backupDir, ec);
     if (ec) {
-      std::filesystem::remove_all(stagingDir, ec);
+      std::error_code cleanupEc = {};
+      std::filesystem::remove_all(stagingDir, cleanupEc);
+      std::filesystem::remove(htmlStaging, cleanupEc);
       if (errorMsg) {
         *errorMsg = "failed to replace the resource directory: " + ec.message();
       }
@@ -505,13 +531,34 @@ bool HTMLExporter::ToFile(PAGXDocument& document, const std::string& filePath,
     }
     std::error_code cleanupEc = {};
     std::filesystem::remove_all(stagingDir, cleanupEc);
+    std::filesystem::remove(htmlStaging, cleanupEc);
     if (errorMsg) {
       *errorMsg = "failed to move the resource directory into place: " + ec.message();
     }
     return false;
   }
+  // The markup is published last: until this point the previous html and its assets were both intact,
+  // so a failure here can put that pair back instead of leaving a new html next to old resources.
+  {
+    std::error_code publishEc = {};
+    std::filesystem::rename(htmlStaging, filePath, publishEc);
+    if (publishEc) {
+      std::error_code restoreEc = {};
+      std::filesystem::remove_all(resourceDir, restoreEc);
+      if (hadResources) {
+        std::filesystem::rename(backupDir, resourceDir, restoreEc);
+      }
+      std::error_code cleanupEc = {};
+      std::filesystem::remove(htmlStaging, cleanupEc);
+      if (errorMsg) {
+        *errorMsg = "failed to move the html into place: " + publishEc.message();
+      }
+      return false;
+    }
+  }
   if (hadResources) {
-    std::filesystem::remove_all(backupDir, ec);
+    std::error_code backupEc = {};
+    std::filesystem::remove_all(backupDir, backupEc);
   }
   return true;
 }
