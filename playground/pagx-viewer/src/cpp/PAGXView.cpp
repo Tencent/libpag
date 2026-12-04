@@ -21,6 +21,9 @@
 #include <emscripten/html5.h>
 #include <algorithm>
 #include <cstdint>
+#include "base/utils/Log.h"
+#include "image-correction/ImageColorCorrectionParser.h"
+#include "image-correction/ImageCorrectionInjector.h"
 #include "pagx/PAGXImporter.h"
 #include "pagx/tgfx.h"
 #include "pagx/types/Data.h"
@@ -147,7 +150,23 @@ bool PAGXView::loadFileData(const std::string& filePath, const val& fileData) {
   if (!data) {
     return false;
   }
-  return document->loadFileData(filePath, std::move(data));
+  // The core entry keeps its semantics: the original bytes land in the matching Image nodes, and
+  // the correction below overwrites the runtime image of those that carry parameters.
+  auto loaded = document->loadFileData(filePath, data);
+  auto refs = document->getImageNodesByFilePath(filePath);
+  if (refs.empty()) {
+    return loaded;
+  }
+  // Nothing to correct on this path means the batch must not reach the injector at all: it carries
+  // a null original, which would clear runtime images the host already attached and contradict the
+  // "leaves an existing runtime image untouched" contract of loadFileData().
+  if (!HasActiveColorCorrection(refs)) {
+    return loaded;
+  }
+  // At most one decode for the whole path: every node of it shares this source.
+  auto decoded = tgfx::Image::MakeFromEncoded(ToTGFXData(data));
+  InjectDecodedCorrection(refs, decoded, "loadFileData", filePath);
+  return loaded;
 }
 
 bool PAGXView::buildLayers() {
