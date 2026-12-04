@@ -7977,9 +7977,10 @@ CLI_TEST(PAGXHtmlTest, AnimatedMaskRegionCoversNegativeLocalCoordinates) {
   auto tagStart = html.rfind("<mask", maskAt);
   ASSERT_NE(tagStart, std::string::npos) << html;
   auto tag = html.substr(tagStart, maskAt - tagStart);
-  // A region anchored at 0 would clip everything the host paints at a negative local coordinate.
-  EXPECT_NE(tag.find("x=\"-"), std::string::npos) << tag;
-  EXPECT_EQ(tag.find("x=\"0\""), std::string::npos) << tag;
+  // The region is the mask content's own bounds, so it may sit at a negative local coordinate and it
+  // is never the document-sized rectangle a widened fallback would produce.
+  EXPECT_EQ(tag.find("width=\"960\""), std::string::npos) << tag;
+  EXPECT_NE(tag.find("x=\"38\""), std::string::npos) << tag;
 }
 
 // A segment can run past the window, and an eased one has already passed integers the linear

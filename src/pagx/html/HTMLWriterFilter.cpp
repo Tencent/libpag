@@ -575,16 +575,28 @@ std::string HTMLWriter::writeAnimatedMaskDef(const Layer* mask, MaskType type) {
   _defs->openTag("mask");
   _defs->addAttr("id", id);
   // userSpaceOnUse on both axes keeps the mask content in the masked element's own coordinate
-  // space, which is the same space its children paint in, so no extra positioning is needed.
-  // The region has to cover that whole space, not just [0, docWidth]: a host placed away from the
-  // origin paints its mask content at local coordinates that are partly negative, and a region
-  // anchored at 0 clipped exactly that part away. Extending it symmetrically keeps every local
-  // coordinate visible; the static route keeps its own tight bounds.
+  // space, which is the same space its children paint in. The region is that content's own bounds:
+  // a host placed away from the origin paints at local coordinates that can be entirely negative,
+  // so a region anchored on the document rect (or merely widened by a factor) still clips it.
   _defs->addAttr("maskUnits", "userSpaceOnUse");
-  _defs->addAttr("x", CssFloatToString(-_ctx->docWidth));
-  _defs->addAttr("y", CssFloatToString(-_ctx->docHeight));
-  _defs->addAttr("width", CssFloatToString(_ctx->docWidth * 3.0f));
-  _defs->addAttr("height", CssFloatToString(_ctx->docHeight * 3.0f));
+  float minX = std::numeric_limits<float>::max();
+  float minY = std::numeric_limits<float>::max();
+  float maxX = std::numeric_limits<float>::lowest();
+  float maxY = std::numeric_limits<float>::lowest();
+  collectMaskBounds(mask, Matrix::Identity(), minX, minY, maxX, maxY);
+  if (!(minX <= maxX) || !(minY <= maxY)) {
+    // Nothing measurable: fall back to the document rect rather than emitting an empty region.
+    minX = 0.0f;
+    minY = 0.0f;
+    maxX = _ctx->docWidth;
+    maxY = _ctx->docHeight;
+  }
+  // Strokes and soft edges paint slightly outside the geometry bounds.
+  constexpr float kMaskRegionPadding = 2.0f;
+  _defs->addAttr("x", CssFloatToString(minX - kMaskRegionPadding));
+  _defs->addAttr("y", CssFloatToString(minY - kMaskRegionPadding));
+  _defs->addAttr("width", CssFloatToString(maxX - minX + kMaskRegionPadding * 2.0f));
+  _defs->addAttr("height", CssFloatToString(maxY - minY + kMaskRegionPadding * 2.0f));
   _defs->addAttr("maskContentUnits", "userSpaceOnUse");
   _defs->addAttr("style", type == MaskType::Luminance ? "mask-type:luminance" : "mask-type:alpha");
   _defs->closeTagStart();
