@@ -431,8 +431,14 @@ class TextLayoutContext {
       ShapedInfo info = {};
       info.text = text;
       if (!element.glyph.text.empty()) {
-        shapeText(text, element.glyph, info, params.writingMode == WritingMode::Vertical,
-                  textScale);
+        // Box text keeps the HarfBuzz advances: the legacy box renderer's shrink-to-fit already
+        // matches through the TextBox runtime path, and swapping in hinted advances shifts the
+        // rendered line by a pixel there. Point text has no box pass, so hinted advances (what
+        // the legacy layout and renderer use) are needed to match it.
+        bool legacyAdvance =
+            params.typesetting == Typesetting::Legacy && std::isnan(params.boxWidth);
+        shapeText(text, element.glyph, info, params.writingMode == WritingMode::Vertical, textScale,
+                  legacyAdvance);
         if (!directionResolved) {
           *paragraphRTL = info.paragraphRTL;
           directionResolved = true;
@@ -461,13 +467,16 @@ class TextLayoutContext {
     // the scale it finds re-shapes the glyphs and the metrics it derives place the baselines.
     TextLayoutParams layoutParams = params;
     LegacyBoxMetrics legacy = {};
-    if (params.typesetting == Typesetting::Legacy && !std::isnan(params.boxWidth) &&
-        !std::isnan(params.boxHeight)) {
+    // Legacy typesetting also applies to point text: the legacy renderer never compresses CJK
+    // punctuation and always lays glyphs out in logical order, while the box-only behaviors
+    // (fixed pitch, shrink-to-fit, slot centering) need a concrete box size.
+    bool legacyTypesetting = params.typesetting == Typesetting::Legacy;
+    if (legacyTypesetting && !std::isnan(params.boxWidth) && !std::isnan(params.boxHeight)) {
       PrepareLegacyBox(textElements, &layoutParams, &allGlyphs, &paragraphRTL, &legacy);
     }
     const auto& layout = layoutParams;
     if (layout.writingMode == WritingMode::Vertical) {
-      auto columns = layoutColumns(allGlyphs, layout, legacy.active);
+      auto columns = layoutColumns(allGlyphs, layout, legacyTypesetting);
       if (legacy.active) {
         // Legacy column spacing is the fixed line pitch, not the natural column width.
         for (auto& column : columns) {
@@ -499,7 +508,7 @@ class TextLayoutContext {
       }
       result.bounds = Rect::MakeXYWH(0, anchorY, totalColumnWidth, maxColumnHeight);
     } else {
-      auto lines = layoutLines(allGlyphs, layout, legacy.active);
+      auto lines = layoutLines(allGlyphs, layout, legacyTypesetting);
       buildTextBlobWithLayout(layout, lines, result, paragraphRTL, legacy);
       float maxLineWidth = 0;
       float totalHeight = 0;
@@ -532,7 +541,7 @@ class TextLayoutContext {
   }
 
   void shapeText(Text* text, const TextGlyphParams& glyph, ShapedInfo& info, bool vertical = false,
-                 float textScale = 1.0f) {
+                 float textScale = 1.0f, bool legacyAdvance = false) {
     auto primaryTypeface = findTypeface(glyph.fontFamily, glyph.fontStyle);
 
     // When the primary typeface is not found, find a fallback typeface for font metrics used by
@@ -552,8 +561,14 @@ class TextLayoutContext {
     metricsFont.setFauxItalic(glyph.fauxItalic && !typefaceIsItalic);
     float currentX = 0;
     const std::string& content = glyph.text;
-    float effectiveLetterSpacing =
-        (glyph.letterSpacing + glyph.tracking * glyph.fontSize / 1000.0f) * textScale;
+    // Legacy point text mirrors the legacy text renderer: tracking rounds to whole pixels and is
+    // scaled afterwards, and per-glyph advances come from the hinted font rather than HarfBuzz,
+    // so fractional advances do not accumulate along a line.
+    float tracking = glyph.tracking * glyph.fontSize / 1000.0f;
+    if (legacyAdvance) {
+      tracking = roundf(tracking);
+    }
+    float effectiveLetterSpacing = (glyph.letterSpacing + tracking) * textScale;
     bool hasLetterSpacing = !FloatNearlyEqual(effectiveLetterSpacing, 0.0f);
 
     // Collect newline and tab positions, then shape non-special segments.
@@ -618,10 +633,21 @@ class TextLayoutContext {
                          &unichar);
         }
 
+        // Legacy glyphs are shaped at the authored font size and their advances scaled by the
+        // typesetting factor afterwards, so the hinted advance must come from a full-size font;
+        // measuring at the already-scaled size would pick a different shrink step.
+        auto advance = sg.xAdvance;
+        if (legacyAdvance && !vertical) {
+          tgfx::Font legacyFont(sg.font.getTypeface(), glyph.fontSize);
+          legacyFont.setFauxBold(glyph.fauxBold);
+          legacyFont.setFauxItalic(glyph.fauxItalic);
+          advance = legacyFont.getAdvance(sg.glyphID) * textScale;
+        }
         GlyphInfo gi = {};
         gi.glyphID = sg.glyphID;
         gi.font = sg.font;
-        gi.advance = sg.xAdvance;
+        gi.advance = advance;
+        gi.squashedAdvance = advance;
         gi.xPosition = currentX;
         gi.unichar = unichar;
         gi.fontSize = effectiveFontSize;
@@ -637,7 +663,7 @@ class TextLayoutContext {
         gi.bidiLevel = seg.bidiLevel;
         info.allGlyphs.push_back(gi);
 
-        currentX += sg.xAdvance + effectiveLetterSpacing;
+        currentX += advance + effectiveLetterSpacing;
       }
     }
 

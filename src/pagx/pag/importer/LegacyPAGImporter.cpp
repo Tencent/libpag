@@ -2537,12 +2537,14 @@ Layer* ConvertLayer(ConvertState* state, pag::Layer* legacyLayer, float parentFr
             sourceTextAnimated ? LegacyLayerTargetId(legacyLayer) + "-textbox" : "");
         textBox->position.x = textDocument->boxTextPos.x;
         textBox->position.y = textDocument->boxTextPos.y;
+        // The legacy renderer never compresses CJK punctuation and always lays glyphs out in
+        // logical order, so point text needs the legacy typesetting mode too; the box-only
+        // behaviors (fixed pitch, shrink-to-fit, greedy breaking, slot centering) kick in when a
+        // box size is present.
+        textBox->typesetting = Typesetting::Legacy;
         if (textDocument->boxText) {
           textBox->width = textDocument->boxTextSize.x;
           textBox->height = textDocument->boxTextSize.y;
-          // The legacy renderer typesets boxes with a fixed pitch, shrink-to-fit and greedy
-          // per-glyph breaking; the legacy mode keeps that look after editing.
-          textBox->typesetting = Typesetting::Legacy;
         }
         auto* text = state->document->makeNode<Text>("pag-editable-text-" +
                                                      std::to_string(state->textIdCounter++));

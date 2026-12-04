@@ -2775,6 +2775,41 @@ PAGX_TEST(PAGXTest, LegacyTypesettingCentersByLineSlots) {
   EXPECT_LT((*standardLines)[0].baselineY, (*legacyLines)[0].baselineY);
 }
 
+PAGX_TEST(PAGXTest, LegacyPointTextKeepsPunctuationAdvance) {
+  // Standard typesetting compresses CJK punctuation (JLREQ) and keeps fractional tracking, while
+  // the legacy renderer never squashes punctuation and rounds tracking to whole pixels. Point
+  // text (no box) with typesetting=legacy must keep the legacy behavior.
+  auto doc = pagx::PAGXDocument::Make(400, 200);
+  auto* text = doc->makeNode<pagx::Text>();
+  text->text = "上青天。（正方）";
+  text->fontSize = 48;
+  text->tracking = 83;  // 83 / 1000 em = 3.984px, legacy rounds to 4px.
+  pagx::FontConfig fontConfig;
+
+  auto standard = LayoutTypesetText(text, &fontConfig, pagx::Typesetting::Standard, NAN, NAN);
+  auto legacy = LayoutTypesetText(text, &fontConfig, pagx::Typesetting::Legacy, NAN, NAN);
+  auto* standardRuns = standard.getGlyphRuns(text);
+  auto* legacyRuns = legacy.getGlyphRuns(text);
+  ASSERT_NE(standardRuns, nullptr);
+  ASSERT_NE(legacyRuns, nullptr);
+  ASSERT_FALSE(standardRuns->empty());
+  ASSERT_FALSE(legacyRuns->empty());
+  auto& sr = standardRuns->front();
+  auto& lr = legacyRuns->front();
+  ASSERT_GE(sr.positions.size(), 6u);
+  ASSERT_GE(lr.positions.size(), 6u);
+
+  // Consecutive CJK glyphs advance by the hinted font advance plus the tracking step; the legacy
+  // step is the rounded 4px, the standard step the authored 3.984px.
+  float hintedAdvance = lr.font.getAdvance(lr.glyphs[0]);
+  EXPECT_NEAR(lr.positions[1].x - lr.positions[0].x, hintedAdvance + 4.0f, 0.01f);
+  EXPECT_NEAR(sr.positions[1].x - sr.positions[0].x, hintedAdvance + 3.984f, 0.01f);
+
+  // "上青天。（正方）": the opening parenthesis sits at index 4. The standard layout trims its
+  // leading whitespace and the preceding period's trailing whitespace; legacy keeps both.
+  EXPECT_LT(sr.positions[4].x, lr.positions[4].x - 20.0f);
+}
+
 PAGX_TEST(PAGXTest, LegacyTypesettingShrinksToFit) {
   // Legacy box typesetting shrinks the font one pixel at a time until the text fits the box; the
   // standard mode keeps the authored size and lets the text overflow.
