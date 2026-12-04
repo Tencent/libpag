@@ -5869,6 +5869,10 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
     // Identical stops share one rule, even across bundles: a per-glyph fan-out where every glyph
     // ends up with the same keyframes (a uniform modifier colour, say) must not emit N copies.
     std::vector<std::pair<std::string, std::string>> emittedRules = {};
+    // How many times an element's `stroke-dashoffset` is driven. A trim window and a stroke dash
+    // offset both write it, and one declaration cannot carry both: the later one would silently drop
+    // the earlier, so the second source is refused instead of producing a half-true animation.
+    std::unordered_map<std::string, int> dashOffsetSources = {};
     std::unordered_map<const Text*, MixedLayoutCache> mixedLayouts;
     for (const auto& bundle : bundles) {
       auto elements = FindBundleElementsForNode(tagIndex.nameById, tagIndexByNode, bundle,
@@ -6100,6 +6104,28 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
           // container opacity. The rule therefore publishes the registered variable the paints read,
           // which keeps one rule for the layer and needs no selector to find them.
           BundleChannelSet stopSet = ruleSet;
+          const bool drivesDashOffset =
+              stopSet.dashOffsetCh != nullptr || stopSet.trimStartCh != nullptr ||
+              stopSet.trimEndCh != nullptr || stopSet.trimOffsetCh != nullptr;
+          if (drivesDashOffset && ++dashOffsetSources[element.id] > 1) {
+            _ctx.animationError =
+                "a trim path and a stroke dash offset both drive stroke-dashoffset on one element";
+            return {};
+          }
+          const bool drivesTrim = stopSet.trimStartCh != nullptr || stopSet.trimEndCh != nullptr ||
+                                  stopSet.trimOffsetCh != nullptr;
+          if (drivesTrim && bundle.primaryHost != nullptr &&
+              bundle.primaryHost->nodeType() == NodeType::Layer) {
+            // An authored dash pattern on the same painted path shares the very declaration the trim
+            // window writes; there is no CSS form that carries both.
+            for (const auto* element : static_cast<const Layer*>(bundle.primaryHost)->contents) {
+              if (element != nullptr && element->nodeType() == NodeType::Stroke &&
+                  !static_cast<const Stroke*>(element)->dashes.empty()) {
+                _ctx.animationError = "a trim path and a dashed stroke share stroke-dashoffset";
+                return {};
+              }
+            }
+          }
           if (ruleSet.fauxBoldCh != nullptr) {
             // The emulation and a real Stroke write the same width variable. When the span has a
             // real outline the emulation adds to its width instead of replacing it; when that width
