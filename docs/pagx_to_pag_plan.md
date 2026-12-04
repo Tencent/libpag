@@ -313,6 +313,8 @@ Animation/StateMachine/时间线 Tag 写出（规范 §9.6/§9.7 已定稿）→
 |---|---|---|---|
 | 旧版缺陷：羽化遮罩负坐标裁剪 | 旧版只要任一遮罩带羽化或非不透明不透明度就整层切到 pag::FeatherMask，而该遮罩边界从 (0,0) 起算，伸到负坐标的部分被裁掉；迁移后完整可见 | LegacyMaskClipped | dropshadow.pag（5.85%） |
 | 已知差异：非等比缩放下的圆角 | 旧版对变换后的路径按「半径 × 最大缩放」取圆角，PAGX 在局部空间取圆角后再拉伸，非等比缩放或斜切时圆角形状略有差异 | ApproximateRoundCorners | shape_transform_round_corner.pag（1.21%） |
+| 已知限制：文字背景不跟随文字动画 | 旧版每帧用动画变换后的字形 bounds 重建文字背景面板（`RenderTextBackground` 在 `ApplyToGlyphs` 之后）；PAGX 的 `Text.backgroundColor` 背景路径在布局期生成（TextModifier 之前），面板保持静态 | —（无告警） | TextAnimators_ScaleRotationOpacity.pag（该样本 9.31% 残差中约 7.7pp） |
+| 已知限制：竖排文本的 TextModifier 变换空间 | 竖排里的横排字（如「—」）字形矩阵带 90° 朝向，tgfx 在字形自身空间应用 position/rotation/scale，旧版在排版坐标系应用；同样是 rotation=30/scale=1.5 的修饰器，横排样本几乎逐像素吻合（22px），竖排散差约 2pp。已尝试按列应用 tracking、按排版坐标系应用变换两种修法，均无改善或破坏横排，已回退 | —（无告警） | TextAnimators_ScaleRotationOpacity.pag（约 2pp） |
 
 ### HTML 文本渲染已知残差（2026-12-03）
 
