@@ -1348,6 +1348,10 @@ class TextLayoutContext {
           }
         }
       }
+      // The legacy background band spans the laid-out glyph run (start pen to the last glyph's
+      // right edge), which includes the justification gaps, not the natural line width.
+      float backgroundLeft = std::numeric_limits<float>::max();
+      float backgroundRight = std::numeric_limits<float>::lowest();
       for (size_t gi = 0; gi < visualGlyphs.size(); gi++) {
         auto& g = visualGlyphs[gi];
         // Skip newline and tab glyphs: they only participate in metrics/spacing, not rendering.
@@ -1367,6 +1371,8 @@ class TextLayoutContext {
         // Update per-Text linebox bounds in layout coordinate system. Uses the squashed advance
         // so the bounds agree with the line width the TextBox was measured with.
         float glyphRight = pg.x + g.squashedAdvance;
+        backgroundLeft = std::min(backgroundLeft, pg.x);
+        backgroundRight = std::max(backgroundRight, glyphRight);
         float lineTop = relativeTop - line.maxLineHeight + yOffset;
         float lineBottom = relativeTop + yOffset;
         auto it = result.perTextBounds.find(g.sourceText);
@@ -1386,9 +1392,10 @@ class TextLayoutContext {
       RecordPerTextLineMetadata(line, baselineY, xOffset, line.width, result);
       if (!line.glyphs.empty()) {
         auto bgLine = BackgroundLine();
-        bgLine.left = xOffset;
+        bgLine.left = backgroundLeft < backgroundRight ? backgroundLeft : xOffset;
         bgLine.baseline = baselineY;
-        bgLine.width = line.width;
+        bgLine.width =
+            backgroundLeft < backgroundRight ? backgroundRight - backgroundLeft : line.width;
         bgLine.fontSize = line.glyphs.front().fontSize;
         // The legacy background band uses the glyphs' INK bounds (min top / max bottom), not the
         // font metrics ascent/descent, which are taller than the actual ink for most fonts.
@@ -1771,6 +1778,42 @@ class TextLayoutContext {
     }
   }
 
+  // The legacy vertical background (TextRenderer::RenderBackgroundPath) mirrors the glyph's
+  // vertical bounds around the column pen: the band across a column is shared by every glyph and
+  // comes from the extents of the whole text (-bounds.right / -bounds.left), not from per-column
+  // ink. Vertical bounds cover the glyph ink shifted by the vertical offset; a rotated single
+  // character additionally rotates the ink and shifts it left by a quarter of cap plus x height.
+  static void AccumulateVerticalBackgroundBand(const VerticalGlyphInfo& vg, float* bandTop,
+                                               float* bandBottom) {
+    auto& g = vg.glyphs.front();
+    if (g.unichar == '\n' || g.unichar == '\t') {
+      return;
+    }
+    auto ink = g.font.getBounds(g.glyphID);
+    if (ink.isEmpty()) {
+      auto metrics = g.font.getMetrics();
+      ink.setLTRB(0, metrics.ascent, g.font.getAdvance(g.glyphID), metrics.descent);
+    }
+    if (g.unichar == ' ') {
+      auto aGlyphID = g.font.getGlyphID("A");
+      if (aGlyphID > 0) {
+        auto aBounds = g.font.getBounds(aGlyphID);
+        ink.top = aBounds.top;
+        ink.bottom = aBounds.bottom;
+      }
+    }
+    if (vg.orientation == VerticalOrientation::Rotated) {
+      auto metrics = g.font.getMetrics();
+      float capOffset = (metrics.capHeight + metrics.xHeight) * 0.25f;
+      *bandTop = std::min(*bandTop, ink.top + capOffset);
+      *bandBottom = std::max(*bandBottom, ink.bottom + capOffset);
+    } else {
+      auto offset = g.font.getVerticalOffset(g.glyphID);
+      *bandTop = std::min(*bandTop, -(offset.x + ink.right));
+      *bandBottom = std::max(*bandBottom, -(offset.x + ink.left));
+    }
+  }
+
   void buildTextBlobVertical(const TextLayoutParams& params, const std::vector<ColumnInfo>& columns,
                              TextLayoutResult& result, const LegacyBoxMetrics& legacy) {
     if (columns.empty()) {
@@ -1832,11 +1875,18 @@ class TextLayoutContext {
     bool overflowHidden = params.overflow == Overflow::Hidden;
     float boxLeft = 0;
     float columnX = xStart;
-    // Text background inputs (see BuildBackgroundPathFromRects): each column's center and glyph
-    // run extent, plus the ink extent across all glyphs relative to the column center.
+    // Text background inputs (see BuildBackgroundPathFromRects): each column's mirrored glyph
+    // extent, built like the legacy per-line rectangles (see AccumulateVerticalBackgroundBand).
     std::vector<tgfx::Rect> backgroundColumns = {};
-    float inkLeft = std::numeric_limits<float>::max();
-    float inkRight = std::numeric_limits<float>::lowest();
+    float bandTop = 0.0f;
+    float bandBottom = 0.0f;
+    for (auto& column : columns) {
+      for (auto& vg : column.glyphs) {
+        if (!vg.glyphs.empty()) {
+          AccumulateVerticalBackgroundBand(vg, &bandTop, &bandBottom);
+        }
+      }
+    }
     float backgroundFontSize = 0.0f;
 
     for (size_t colIdx = 0; colIdx < columns.size(); colIdx++) {
@@ -1909,8 +1959,7 @@ class TextLayoutContext {
       }
 
       float currentY = inlineOffset;
-      float columnTop = NAN;
-      float columnBottom = NAN;
+      tgfx::Rect columnRect = tgfx::Rect::MakeEmpty();
 
       for (size_t glyphIdx = 0; glyphIdx < column.glyphs.size(); glyphIdx++) {
         auto& vg = column.glyphs[glyphIdx];
@@ -1928,13 +1977,19 @@ class TextLayoutContext {
           vpg.glyphID = g.glyphID;
           vpg.font = g.font;
           vpg.useRSXform = true;
-          float absAscent = fabsf(g.ascent);
-          float tx = columnCenterX - (absAscent - g.descent) / 2;
+          // The legacy vertical glyph shifts a rotated single character left by a quarter of the
+          // cap plus x height (Glyph's extraMatrix), which also positions it across the column.
+          auto metrics = g.font.getMetrics();
+          float capOffset = (metrics.capHeight + metrics.xHeight) * 0.25f;
+          float tx = columnCenterX - capOffset;
           float ty = currentY - vg.leadingSquash;
           vpg.xform = tgfx::RSXform::Make(0, 1, tx, ty);
-          auto ink = g.font.getBounds(g.glyphID);
-          inkLeft = std::min(inkLeft, tx - ink.bottom - columnCenterX);
-          inkRight = std::max(inkRight, tx - ink.top - columnCenterX);
+          // The legacy rect wraps the unrotated glyph (the advance along the inline axis and the
+          // shared band across it) and maps that rect through the 90 degree glyph matrix, so the
+          // advance ends up along x and the band along y.
+          float advance = g.font.getAdvance(g.glyphID);
+          columnRect.join(tgfx::Rect::MakeLTRB(columnCenterX - capOffset - advance, ty - bandBottom,
+                                               columnCenterX - capOffset, ty - bandTop));
           result.verticalGlyphs[g.sourceText].push_back(vpg);
         } else {
           // With HarfBuzz vert shaping, use getVerticalOffset() for all upright glyphs.
@@ -1947,17 +2002,16 @@ class TextLayoutContext {
           auto offset = g.font.getVerticalOffset(g.glyphID);
           float glyphX = columnCenterX + offset.x;
           float glyphY = currentY - vg.leadingSquash + offset.y;
-          auto ink = g.font.getBounds(g.glyphID);
-          inkLeft = std::min(inkLeft, offset.x + ink.left);
-          inkRight = std::max(inkRight, offset.x + ink.right);
+          float advance = g.font.getAdvance(g.glyphID, true);
+          if (advance == 0) {
+            advance = g.font.getAdvance(g.glyphID);
+          }
+          columnRect.join(tgfx::Rect::MakeLTRB(glyphX - bandBottom, glyphY, glyphX - bandTop,
+                                               glyphY + advance));
           vpg.position = tgfx::Point::Make(glyphX, glyphY);
           result.verticalGlyphs[g.sourceText].push_back(vpg);
         }
 
-        if (std::isnan(columnTop)) {
-          columnTop = currentY - vg.leadingSquash;
-        }
-        columnBottom = currentY - vg.leadingSquash + vg.height;
         backgroundFontSize = std::max(backgroundFontSize, vg.glyphs.front().fontSize);
         currentY += vg.height;
         // Update per-Text linebox bounds in layout coordinate system for vertical layout.
@@ -1982,16 +2036,11 @@ class TextLayoutContext {
           currentY += justifyGap;
         }
       }
-      if (!std::isnan(columnTop)) {
-        backgroundColumns.push_back(
-            tgfx::Rect::MakeLTRB(columnCenterX, columnTop, columnCenterX, columnBottom));
+      if (!columnRect.isEmpty()) {
+        backgroundColumns.push_back(columnRect);
       }
     }
     if (params.backgroundAlpha > 0.0f && !backgroundColumns.empty()) {
-      for (auto& rect : backgroundColumns) {
-        rect.left += inkLeft;
-        rect.right += inkRight;
-      }
       BuildBackgroundPathFromRects(std::move(backgroundColumns), true, backgroundFontSize * 0.4f,
                                    &result);
     }

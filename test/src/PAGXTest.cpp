@@ -2937,6 +2937,90 @@ PAGX_TEST(PAGXTest, LegacyBaselineShiftKeepsLinesPastBoxBottom) {
   EXPECT_GT(inkBottom, 70);
 }
 
+/**
+ * Test case: a legacy horizontal text background spans each justified line's laid-out glyph run.
+ * The legacy renderer unions the glyph boxes after the justification spacing has been applied, so
+ * the band reaches the box edge instead of stopping at the natural line width.
+ */
+PAGX_TEST(PAGXTest, LegacyHorizontalTextBackgroundCoversJustifiedLine) {
+  auto doc = pagx::PAGXDocument::Make(300, 200);
+  auto* text = doc->makeNode<pagx::Text>();
+  text->text = "这是横文\n这是横文";
+  text->fontFamily = "PingFang SC";
+  text->fontSize = 48;
+  pagx::FontConfig fontConfig;
+  pagx::LayoutContext layoutContext(&fontConfig);
+  pagx::TextLayoutParams params = {};
+  params.boxWidth = 250;
+  params.boxHeight = 200;
+  params.typesetting = pagx::Typesetting::Legacy;
+  params.textAlign = pagx::TextAlign::Justify;
+  params.textAlignLast = pagx::TextAlignLast::Justify;
+  params.backgroundAlpha = 1.0f;
+  auto result = pagx::TextLayout::Layout(pagx::TextLayout::MakeElements({text}), params,
+                                         &layoutContext, false);
+  ASSERT_TRUE(result.backgroundPath != nullptr);
+  auto bounds = result.backgroundPath->getBounds();
+  float margin = text->fontSize * 0.4f;
+  EXPECT_NEAR(bounds.left, -margin, 0.6f);
+  EXPECT_NEAR(bounds.right, params.boxWidth + margin, 0.6f);
+}
+
+/**
+ * Test case: a legacy vertical text background mirrors each glyph's vertical bounds around the
+ * column pen (TextRenderer::RenderBackgroundPath). The band therefore sits one vertical offset to
+ * the left of the glyph ink instead of centering on it, and the column runs from the first glyph's
+ * shifted origin to the last glyph's advance.
+ */
+PAGX_TEST(PAGXTest, LegacyVerticalTextBackgroundMirrorsColumnPen) {
+  auto doc = pagx::PAGXDocument::Make(300, 400);
+  auto* text = doc->makeNode<pagx::Text>();
+  text->text = "天地";
+  text->fontFamily = "PingFang SC";
+  text->fontSize = 48;
+  pagx::FontConfig fontConfig;
+  pagx::LayoutContext layoutContext(&fontConfig);
+  pagx::TextLayoutParams params = {};
+  params.boxWidth = 200;
+  params.boxHeight = 300;
+  params.lineHeight = 50;
+  params.writingMode = pagx::WritingMode::Vertical;
+  params.typesetting = pagx::Typesetting::Legacy;
+  params.textAlign = pagx::TextAlign::Justify;
+  params.textAlignLast = pagx::TextAlignLast::Justify;
+  params.backgroundAlpha = 1.0f;
+  auto result = pagx::TextLayout::Layout(pagx::TextLayout::MakeElements({text}), params,
+                                         &layoutContext, false);
+  ASSERT_TRUE(result.backgroundPath != nullptr);
+  auto& glyphs = result.verticalGlyphs[text];
+  ASSERT_EQ(glyphs.size(), 2u);
+  float bandLeft = std::numeric_limits<float>::max();
+  float bandRight = std::numeric_limits<float>::lowest();
+  float bandTop = std::numeric_limits<float>::max();
+  float bandBottom = std::numeric_limits<float>::lowest();
+  for (auto& glyph : glyphs) {
+    auto ink = glyph.font.getBounds(glyph.glyphID);
+    auto offset = glyph.font.getVerticalOffset(glyph.glyphID);
+    float advance = glyph.font.getAdvance(glyph.glyphID, true);
+    if (advance == 0) {
+      advance = glyph.font.getAdvance(glyph.glyphID);
+    }
+    bandLeft = std::min(bandLeft, glyph.position.x + ink.left + offset.x);
+    bandRight = std::max(bandRight, glyph.position.x + ink.right + offset.x);
+    bandTop = std::min(bandTop, glyph.position.y);
+    bandBottom = std::max(bandBottom, glyph.position.y + advance);
+  }
+  auto bounds = result.backgroundPath->getBounds();
+  float margin = text->fontSize * 0.4f;
+  // The path rounds every rectangle edge to whole pixels, so each side can land half a pixel off.
+  EXPECT_NEAR(bounds.left, bandLeft - margin, 1.2f);
+  EXPECT_NEAR(bounds.right, bandRight + margin, 1.2f);
+  EXPECT_NEAR(bounds.top, bandTop - margin, 1.2f);
+  EXPECT_NEAR(bounds.bottom, bandBottom + margin, 1.2f);
+  // The justified column spans the box height.
+  EXPECT_NEAR(bounds.height(), params.boxHeight + 2 * margin, 1.2f);
+}
+
 PAGX_TEST(PAGXTest, LegacyTypesettingShrinksToFit) {
   // Legacy box typesetting shrinks the font one pixel at a time until the text fits the box; the
   // standard mode keeps the authored size and lets the text overflow.
