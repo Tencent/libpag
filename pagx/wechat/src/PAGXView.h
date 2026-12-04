@@ -610,8 +610,9 @@ class PAGXView {
   // and records the accounting. Returns false when the path has nothing to correct, the bytes cannot
   // be decoded, or the correction does not fit even after eviction; the caller keeps the original.
   bool ApplyCorrectionForPath(const std::string& filePath, const char* stage);
-  // Releases corrections of other paths until `neededBytes` is covered. `protectedPath` is never
-  // released: it is the path the caller is about to install.
+  // Releases off-viewport corrections until `neededBytes` is covered. `protectedPath` is never
+  // released, and visible corrections are retained even when that means the new correction cannot
+  // be installed.
   uint64_t EvictCorrectionsUntilFits(uint64_t neededBytes, const std::string& protectedPath);
   // Rebuilds evicted corrections that are back on screen, a few paths per draw.
   void RestoreVisibleCorrections();

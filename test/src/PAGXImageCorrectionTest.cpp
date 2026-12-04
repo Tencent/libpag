@@ -24,6 +24,7 @@
 #include <string>
 #include <vector>
 #include "image-correction/ImageColorCorrectionParser.h"
+#include "image-correction/ImageCorrectionBudget.h"
 #include "image-correction/ImageCorrectionInjector.h"
 #include "pagx/PAGImage.h"
 #include "pagx/PAGXDocument.h"
@@ -275,6 +276,80 @@ PAGX_TEST(PAGXImageCorrectionTest, CorrectedTextureEstimateHandlesInvalidDimensi
   const uint64_t oneTexture = static_cast<uint64_t>(10 * 10 * 4 * 4 / 3);
   EXPECT_EQ(pagx::EstimateCorrectedTextureBytes(10, 10), oneTexture);
   EXPECT_EQ(pagx::EstimateCorrectedBytes(10.0f, 10.0f, 3), oneTexture * 3);
+}
+
+/**
+ * Test case: eviction ignores visible and protected paths, and releases the largest off-viewport
+ * entries first until the requested byte deficit is covered.
+ */
+PAGX_TEST(PAGXImageCorrectionTest, CorrectionEvictionPrefersLargeOffscreenEntries) {
+  const std::vector<pagx::CorrectionBudgetEntry> entries = {
+      {"visible", 1000, true},
+      {"offscreen-small", 50, false},
+      {"protected", 500, false},
+      {"offscreen-large", 100, false},
+  };
+  const auto plan = pagx::PlanCorrectionEvictions(entries, 120, "protected");
+  EXPECT_TRUE(plan.satisfiesNeed);
+  EXPECT_EQ(plan.freedBytes, 150u);
+  ASSERT_EQ(plan.paths.size(), 2u);
+  EXPECT_EQ(plan.paths[0], "offscreen-large");
+  EXPECT_EQ(plan.paths[1], "offscreen-small");
+}
+
+/**
+ * Test case: when every resident correction is visible, the new correction is rejected instead of
+ * degrading a visible path.
+ */
+PAGX_TEST(PAGXImageCorrectionTest, CorrectionEvictionRejectsWhenAllCandidatesAreVisible) {
+  const std::vector<pagx::CorrectionBudgetEntry> entries = {
+      {"visible-a", 100, true},
+      {"visible-b", 200, true},
+  };
+  const auto plan = pagx::PlanCorrectionEvictions(entries, 100, "new-path");
+  EXPECT_FALSE(plan.satisfiesNeed);
+  EXPECT_EQ(plan.freedBytes, 0u);
+  EXPECT_TRUE(plan.paths.empty());
+}
+
+/**
+ * Test case: only evicted paths that are visible again are selected for restoration, up to the
+ * per-frame limit.
+ */
+PAGX_TEST(PAGXImageCorrectionTest, CorrectionRestoreSelectsVisiblePathsWithinLimit) {
+  const std::vector<pagx::CorrectionBudgetEntry> entries = {
+      {"offscreen", 100, false},
+      {"visible-a", 100, true},
+      {"visible-b", 100, true},
+      {"visible-c", 100, true},
+  };
+  const auto selected = pagx::SelectCorrectionsToRestore(entries, 2);
+  ASSERT_EQ(selected.size(), 2u);
+  EXPECT_EQ(selected[0], "visible-a");
+  EXPECT_EQ(selected[1], "visible-b");
+}
+
+/**
+ * Test case: a path mixing one Active and one Inactive node allocates one corrected variant, and
+ * the Active state is reported as the worst state.
+ */
+PAGX_TEST(PAGXImageCorrectionTest, MixedActiveAndInactiveNodesShareOneVariant) {
+  auto doc = MakeDocumentWithImages({"active", "inactive"});
+  ASSERT_TRUE(doc != nullptr);
+  auto* active = doc->findNode<pagx::Image>("active");
+  auto* inactive = doc->findNode<pagx::Image>("inactive");
+  ASSERT_TRUE(active != nullptr && inactive != nullptr);
+  active->filePath = "hash:shared";
+  inactive->filePath = "hash:shared";
+  active->customData[pagx::COLOR_CORRECTION_DATA_KEY] = "1:0.5,0,0,0,0,0,0";
+  inactive->customData[pagx::COLOR_CORRECTION_DATA_KEY] = "1:0,0,0,0,0,0,0";
+
+  const auto refs = doc->getImageNodesByFilePath("hash:shared");
+  ASSERT_EQ(refs.size(), 2u);
+  const auto summary = pagx::SummarizeImageCorrections(refs);
+  EXPECT_EQ(summary.activeVariants, 1u);
+  EXPECT_EQ(summary.worstState, pagx::ColorCorrectionState::Active);
+  EXPECT_EQ(pagx::CountActiveColorCorrections(refs), 1u);
 }
 
 /**

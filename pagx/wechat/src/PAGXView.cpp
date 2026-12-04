@@ -30,6 +30,7 @@
 #include <unordered_set>
 #include "base/utils/Log.h"
 #include "image-correction/ImageColorCorrectionParser.h"
+#include "image-correction/ImageCorrectionBudget.h"
 #include "image-correction/ImageCorrectionInjector.h"
 #include "pagx/PAGImage.h"
 #include "pagx/PAGLayer.h"
@@ -44,8 +45,8 @@
 #include "pagx/nodes/Stroke.h"
 #include "pagx/tgfx.h"
 #include "pagx/types/Data.h"
-#include "renderer/ToTGFX.h"
 #include "pagx/utils/OutputView.h"
+#include "renderer/ToTGFX.h"
 #include "tgfx/core/Canvas.h"
 #include "tgfx/core/Data.h"
 #include "tgfx/core/Image.h"
@@ -79,8 +80,8 @@ constexpr size_t MAX_CACHE_LIMIT = 512U * BYTES_PER_MB;
 // remains the primary cap.
 constexpr size_t EXPIRATION_FRAMES = 120;
 // Corrected images rebuilt per draw. A viewport change can bring several evicted paths back at
-// once, and each rebuild compiles nothing new (the pipeline is cached per effect) but does run a
-// render pass, so the work is spread over frames instead of landing in one.
+// once, and each rebuild creates the correction pipeline and draw resources again, so the work is
+// spread over frames instead of landing in one.
 constexpr size_t MAX_CORRECTION_RESTORES_PER_DRAW = 2;
 
 // Read-only rect overlap test. tgfx::Rect::intersect() is a mutating method, and this code only
@@ -1265,7 +1266,6 @@ val PAGXView::getImageMetadata() const {
       continue;
     }
 
-
     const auto& data = pattern->customData;
     float origWidth = ParseFloatAttr(data, "orig-image-width", 0.0f);
     float origHeight = ParseFloatAttr(data, "orig-image-height", 0.0f);
@@ -1416,23 +1416,15 @@ bool PAGXView::ApplyCorrectionForPath(const std::string& filePath, const char* s
 }
 
 uint64_t PAGXView::EvictCorrectionsUntilFits(uint64_t neededBytes,
-                                            const std::string& protectedPath) {
+                                             const std::string& protectedPath) {
   if (neededBytes == 0 || byteCorrections.empty() || !document) {
     return 0;
   }
   auto bounds = collectRootLocalImageBounds();
   auto viewport = computeViewportInRootCoords();
-  struct Candidate {
-    std::string path;
-    uint64_t bytes;
-    bool visible;
-  };
-  std::vector<Candidate> candidates = {};
-  candidates.reserve(byteCorrections.size());
+  std::vector<CorrectionBudgetEntry> entries = {};
+  entries.reserve(byteCorrections.size());
   for (const auto& kv : byteCorrections) {
-    if (kv.first == protectedPath) {
-      continue;
-    }
     bool visible = false;
     auto it = bounds.find(kv.first);
     if (it != bounds.end()) {
@@ -1443,32 +1435,28 @@ uint64_t PAGXView::EvictCorrectionsUntilFits(uint64_t neededBytes,
         }
       }
     }
-    candidates.push_back({kv.first, kv.second.bytes, visible});
+    entries.push_back({kv.first, kv.second.bytes, visible});
   }
-  // Off-viewport first, and among equals the largest so fewer paths lose their correction.
-  std::stable_sort(candidates.begin(), candidates.end(),
-                   [](const Candidate& lhs, const Candidate& rhs) {
-                     if (lhs.visible != rhs.visible) {
-                       return !lhs.visible;
-                     }
-                     return lhs.bytes > rhs.bytes;
-                   });
+  // Only off-viewport corrections are eligible. When they cannot cover the need, keep every
+  // correction intact and let the caller reject the new one instead of causing eviction churn.
+  const auto plan = PlanCorrectionEvictions(entries, neededBytes, protectedPath);
+  if (!plan.satisfiesNeed) {
+    return 0;
+  }
   uint64_t freed = 0;
-  for (const auto& candidate : candidates) {
-    if (freed >= neededBytes) {
-      break;
-    }
-    auto it = byteCorrections.find(candidate.path);
+  for (const auto& path : plan.paths) {
+    auto it = byteCorrections.find(path);
     if (it == byteCorrections.end()) {
       continue;
     }
-    byteCorrectionsTotalBytes -= it->second.bytes;
+    const auto bytes = it->second.bytes;
+    byteCorrectionsTotalBytes -= bytes;
     byteCorrections.erase(it);
     // Clearing the runtime image drops only the corrected texture: the node falls back to
     // Image::data, so the original keeps rendering and the correction can be rebuilt later.
-    ClearActiveInjectedImages(document->getImageNodesByFilePath(candidate.path));
-    evictedCorrections.insert(candidate.path);
-    freed += candidate.bytes;
+    ClearActiveInjectedImages(document->getImageNodesByFilePath(path));
+    evictedCorrections.insert(path);
+    freed += bytes;
   }
   return freed;
 }
@@ -1485,17 +1473,11 @@ void PAGXView::RestoreVisibleCorrections() {
     return;
   }
   lastCorrectionRestoreFrame = currentFrameIndex;
-  // Snapshot first: ApplyCorrectionForPath() can evict other paths and insert into the set while
-  // this loop runs.
-  std::vector<std::string> pending(evictedCorrections.begin(), evictedCorrections.end());
   auto bounds = collectRootLocalImageBounds();
   auto viewport = computeViewportInRootCoords();
-  size_t restored = 0;
-  for (const auto& path : pending) {
-    if (restored >= MAX_CORRECTION_RESTORES_PER_DRAW ||
-        byteCorrectionsTotalBytes >= correctionBudget) {
-      break;
-    }
+  std::vector<CorrectionBudgetEntry> entries = {};
+  entries.reserve(evictedCorrections.size());
+  for (const auto& path : evictedCorrections) {
     bool visible = false;
     auto it = bounds.find(path);
     if (it != bounds.end()) {
@@ -1506,8 +1488,16 @@ void PAGXView::RestoreVisibleCorrections() {
         }
       }
     }
-    if (!visible) {
-      continue;
+    // Byte size is not needed to choose restore order; it is re-estimated by
+    // ApplyCorrectionForPath() before the texture is installed.
+    entries.push_back({path, 0, visible});
+  }
+  const auto restorable = SelectCorrectionsToRestore(entries, entries.size());
+  size_t restored = 0;
+  for (const auto& path : restorable) {
+    if (restored >= MAX_CORRECTION_RESTORES_PER_DRAW ||
+        byteCorrectionsTotalBytes >= correctionBudget) {
+      break;
     }
     if (ApplyCorrectionForPath(path, "restore")) {
       ++restored;

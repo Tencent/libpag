@@ -81,7 +81,9 @@ struct ImageNodeRef {
  */
 struct ImageRuntimePayload {
   /**
-   * The document that owns `image`.
+   * The document that owns `image`. It must be this document or a document in the resolved
+   * external composition chain; do not pass an unrelated document. loadImages() validates only
+   * that this owner actually owns `image`.
    */
   PAGXDocument* owner = nullptr;
 
@@ -391,12 +393,18 @@ class PAGXDocument : public Node {
    * Sets the runtime image of several Image nodes in a single call, which is the only entry that
    * can give nodes sharing one filePath different images. Payloads are grouped by owning document
    * and each document is notified once; a document may belong to this document's resolved external
-   * composition chain. The image is runtime-only state and is not serialized.
+   * composition chain.
    *
-   * The call is atomic: if any payload has a null owner or image, an owner that does not own the
-   * node, or a node that is not an Image, nothing is modified and false is returned, so a caller
-   * never has to reason about a partially applied batch. An empty list returns true without
-   * notifying anything, which distinguishes "nothing to do" from "rejected".
+   * Each owner must own its image and must be this document or one from its resolved external
+   * composition chain. The caller is responsible for that chain relationship; this method
+   * validates only ownership and the Image node type, not chain membership. Passing an unrelated
+   * document is an API misuse.
+   *
+   * The image is runtime-only state and is not serialized. The call is atomic: if any payload has
+   * a null owner or image, an owner that does not own the node, or a node that is not an Image,
+   * nothing is modified and false is returned, so a caller never has to reason about a partially
+   * applied batch. An empty list returns true without notifying anything, which distinguishes
+   * "nothing to do" from "rejected".
    * @param payloads the nodes to update and the image each one renders with; an empty image
    * pointer clears that node's runtime image.
    * @return true if every payload was applied.

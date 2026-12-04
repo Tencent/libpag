@@ -859,7 +859,8 @@ bool PAGXDocument::loadImages(const std::vector<ImageRuntimePayload>& payloads) 
     return true;
   }
   // Validate the whole batch before writing: a rejected call must leave every node as it was, so
-  // callers never have to reason about a partially applied batch.
+  // callers never have to reason about a partially applied batch. External-chain membership is the
+  // caller's responsibility; this method only verifies that each owner owns its node.
   for (const auto& payload : payloads) {
     if (payload.owner == nullptr || payload.image == nullptr ||
         payload.image->nodeType() != NodeType::Image || !payload.owner->ownsNode(payload.image)) {
