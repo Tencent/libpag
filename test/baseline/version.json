@@ -8589,12 +8589,12 @@
     "PAGXTest": {
         "GetRequiredFontsCrossDocument": "d4a6fd2e9",
         "LayerBuilderAPIConsistency": "60a88e548",
-        "NoiseFilterAllElements": "3b3694731",
+        "NoiseFilterAllElements": "8ca001d44",
         "NoiseFilterAnimation": {
             "frame_0": "3b3694731",
             "frame_1": "3b3694731",
-            "frame_10": "a1366ed1f",
-            "frame_11": "a1366ed1f",
+            "frame_10": "8ca001d44",
+            "frame_11": "8ca001d44",
             "frame_2": "3b3694731",
             "frame_3": "3b3694731",
             "frame_4": "3b3694731",
@@ -8602,7 +8602,7 @@
             "frame_6": "3b3694731",
             "frame_7": "3b3694731",
             "frame_8": "3b3694731",
-            "frame_9": "a1366ed1f"
+            "frame_9": "8ca001d44"
         },
         "NoiseFilterModes": "3b3694731",
         "NoiseStyleBlendModeOnImage": "3b3694731",
