@@ -18,7 +18,7 @@ export interface VideoReader {
   isPlaying: boolean;
   prepare: (targetFrame: number, playbackRate: number) => Promise<boolean>;
   cancelPrepare: () => void;
-  getError: () => Promise<any>;
+  getError: () => any;
   onDestroy: () => void;
   play: () => Promise<void>;
   pause: () => void;
