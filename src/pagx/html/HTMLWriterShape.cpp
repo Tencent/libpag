@@ -2194,6 +2194,12 @@ void HTMLWriter::emitSVGContent(HTMLBuilder& out, const std::vector<GeoInfo>& ge
       }
     }
     std::string geoAnimId = _ctx->claimAnimatedDomId(geoIdCandidates);
+    // A trim window writes the same dash attributes this stroke would carry, so the shape records
+    // whether it already has an authored pattern and the frame pass can refuse the combination.
+    _ctx->animation.pathHasDashes[g.element] = stroke != nullptr && !stroke->dashes.empty();
+    if (trim != nullptr) {
+      _ctx->animation.trimShapes[trim] = g.element;
+    }
     if (!g.modifiedPathData.empty()) {
       out.openTag("path");
       if (!geoAnimId.empty()) {

@@ -7963,6 +7963,40 @@ CLI_TEST(PAGXHtmlTest, AnIdContainingPxIsNotRenamedByRounding) {
   EXPECT_NE(html.find("@keyframes " + name), std::string::npos) << html;
 }
 
+// A trim window and an authored dash pattern are two drivers of one `stroke-dashoffset`, so an
+// export that cannot carry both has to say so instead of letting the later writer win.
+CLI_TEST(PAGXHtmlTest, TrimOnADashedStrokeIsRefused) {
+  const char* xml = R"(<pagx width="200" height="120">
+    <Layer left="0" right="0" top="0" bottom="0">
+      <Rectangle left="0" right="0" top="0" bottom="0"/><Fill color="#FFFFFF"/>
+    </Layer>
+    <Layer left="0" right="0" top="0" bottom="0">
+      <Path data="M 20 60 L 180 60"/>
+      <Stroke id="s" color="#1D4ED8" width="6" dashes="6 4"/>
+      <TrimPath id="t" start="0" end="0.6" offset="0" type="separate"/>
+    </Layer>
+    <Animations>
+      <Animation id="grow" duration="60" frameRate="60" loop="once">
+        <Object target="t">
+          <Channel name="offset" type="float">
+            <Key time="0" value="0" interpolation="linear"/><Key time="60" value="90"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto doc = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_TRUE(doc != nullptr);
+  std::string error;
+  auto html =
+      pagx::HTMLExporter::ToHTML(*doc, TempDir(), pagx::HTMLOutputMode::Fragment, options, &error);
+  EXPECT_TRUE(html.empty());
+  EXPECT_NE(error.find("dashed stroke"), std::string::npos) << error;
+}
+
 // An animated mask lives in the host's local space, where a host placed away from the origin paints
 // at negative coordinates. Its region has to cover that space instead of starting at zero.
 CLI_TEST(PAGXHtmlTest, AnimatedMaskRegionCoversNegativeLocalCoordinates) {

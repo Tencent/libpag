@@ -6114,16 +6114,19 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
           }
           const bool drivesTrim = stopSet.trimStartCh != nullptr || stopSet.trimEndCh != nullptr ||
                                   stopSet.trimOffsetCh != nullptr;
-          if (drivesTrim && bundle.primaryHost != nullptr &&
-              bundle.primaryHost->nodeType() == NodeType::Layer) {
-            // An authored dash pattern on the same painted path shares the very declaration the trim
-            // window writes; there is no CSS form that carries both.
-            for (const auto* element : static_cast<const Layer*>(bundle.primaryHost)->contents) {
-              if (element != nullptr && element->nodeType() == NodeType::Stroke &&
-                  !static_cast<const Stroke*>(element)->dashes.empty()) {
-                _ctx.animationError = "a trim path and a dashed stroke share stroke-dashoffset";
-                return {};
-              }
+          if (drivesTrim && bundle.primaryHost != nullptr) {
+            // An authored dash pattern on the same painted shape shares the very declaration the trim
+            // window writes; there is no CSS form that carries both. The fact comes from the tag the
+            // writer emitted, not from walking the document.
+            const Node* painted = bundle.primaryHost;
+            auto shapeIt = _ctx.animation.trimShapes.find(painted);
+            if (shapeIt != _ctx.animation.trimShapes.end()) {
+              painted = shapeIt->second;
+            }
+            auto dashIt = _ctx.animation.pathHasDashes.find(painted);
+            if (dashIt != _ctx.animation.pathHasDashes.end() && dashIt->second) {
+              _ctx.animationError = "a trim path and a dashed stroke share stroke-dashoffset";
+              return {};
             }
           }
           if (ruleSet.fauxBoldCh != nullptr) {
