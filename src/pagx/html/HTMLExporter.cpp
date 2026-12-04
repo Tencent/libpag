@@ -132,6 +132,19 @@ static std::string RoundPxInStyle(const std::string& style) {
       i = j;
       continue;
     }
+    // A number that is really part of an identifier - `pagx_border0px_0` in an animation name, say -
+    // is not a length. Rounding it renamed the rule and the declaration stopped matching the
+    // keyframes it was written for.
+    if (numStart > 0) {
+      const char prev = style[numStart - 1];
+      const bool identifierChar = (prev >= '0' && prev <= '9') || (prev >= 'a' && prev <= 'z') ||
+                                  (prev >= 'A' && prev <= 'Z') || prev == '_';
+      if (identifierChar) {
+        result += style.substr(numStart, j + 2 - numStart);
+        i = j + 2;
+        continue;
+      }
+    }
 
     std::string numStr = style.substr(numStart, j - numStart);
     float value = static_cast<float>(std::atof(numStr.c_str()));

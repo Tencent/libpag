@@ -7930,6 +7930,36 @@ CLI_TEST(PAGXHtmlTest, AnimationGroupPreservation) {
   EXPECT_NE(grpTag.find("animation:pagx_grp_0 1s linear infinite"), std::string::npos);
 }
 
+// An id may contain `0px`; the coordinate rounding must not touch it, or the inline `animation` name
+// stops matching the `@keyframes` rule it refers to and nothing animates.
+CLI_TEST(PAGXHtmlTest, AnIdContainingPxIsNotRenamedByRounding) {
+  const char* xml = R"(<pagx width="200" height="120">
+    <Layer id="border0px" left="20" top="20" width="80" height="60">
+      <Rectangle position="40,30" size="80,60"/><Fill color="#1D4ED8"/>
+    </Layer>
+    <Animations>
+      <Animation id="slide" duration="60" frameRate="60" loop="once">
+        <Object target="border0px">
+          <Channel name="x" type="float">
+            <Key time="0" value="0" interpolation="linear"/><Key time="60" value="40"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadXMLAndConvert(xml, options);
+  ASSERT_FALSE(html.empty());
+  auto tag = FindTagContaining(html, "id=\"border0px\"");
+  ASSERT_FALSE(tag.empty()) << html;
+  const auto name = AnimationNameOfTag(tag);
+  ASSERT_FALSE(name.empty()) << tag;
+  // The rule and the declaration have to agree, whatever the id spells.
+  EXPECT_NE(html.find("@keyframes " + name), std::string::npos) << html;
+}
+
 // A layer pinned by `left` keeps that slot in the transform once a 3D channel drives it, and its own
 // x rides on top: 100 + 20 at the start, 100 + 120 at the end.
 CLI_TEST(PAGXHtmlTest, Animation3DPoseKeepsTheLayoutSlot) {
