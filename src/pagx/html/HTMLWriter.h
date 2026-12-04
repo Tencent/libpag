@@ -233,6 +233,9 @@ class HTMLWriterContext {
   std::unordered_map<const Layer*, PlusDarkerBackdrop> plusDarkerBackdrops = {};
   std::unordered_map<const Layer*, BakedTextureLayer> bakedTextureLayers = {};
 
+  // Shared PAGX -> tgfx build used by Texture rasterization and filter-region calculation.
+  std::shared_ptr<LayerBuildResult> layerBuildResult = nullptr;
+
   // Set by writeLayer before calling writeRepeater, when the layer div was shifted into
   // negative quadrants to cover every Repeater copy's union bounds. Each copy's transform
   // must be prepended with `translate(-repeaterOriginOffset)` so its in-content origin still

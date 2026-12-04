@@ -837,6 +837,26 @@ PAGX_TEST(PAGXTest, TextureFilterOutsetMatchesFilterBounds) {
   EXPECT_FLOAT_EQ(pagx::TextureFilterOutset(texture), 0.0f);
 }
 
+PAGX_TEST(PAGXTest, TextureFilterOutsetUsesNormalizedParameters) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* texture = doc->makeNode<pagx::TextureFilter>();
+  texture->clipToShape = false;
+  const auto defaultOutset = pagx::TextureFilterOutset(texture);
+
+  texture->radius = NAN;
+  EXPECT_FLOAT_EQ(pagx::TextureFilterOutset(texture), defaultOutset);
+  texture->radius = 4;
+  texture->sizeX = NAN;
+  EXPECT_FLOAT_EQ(pagx::TextureFilterOutset(texture), defaultOutset);
+
+  texture->sizeX = 0.5f;
+  texture->radius = -10.0f;
+  EXPECT_FLOAT_EQ(pagx::TextureFilterOutset(texture), 0.0f);
+  texture->radius = 20.0f;
+  texture->sizeY = -1.0f;
+  EXPECT_FLOAT_EQ(pagx::TextureFilterOutset(texture), 0.0f);
+}
+
 PAGX_TEST(PAGXTest, TextureFilterRejectsOutOfRangeSeed) {
   auto doc = pagx::PAGXImporter::FromXML(
       "<pagx width=\"100\" height=\"100\"><Layer><TextureFilter id=\"texture\" "

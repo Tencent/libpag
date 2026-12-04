@@ -52,7 +52,8 @@ class SVGFilterParser {
                              bool blurMergesWithSource, const std::string& currentFilterResult,
                              int currentFilterPrimitiveIndex, std::vector<LayerFilter*>& filters);
   size_t parseTexture(const std::vector<std::shared_ptr<DOMNode>>& primitives, size_t index,
-                      const std::string& currentFilterResult, std::vector<LayerFilter*>& filters);
+                      const std::string& currentFilterResult, int currentFilterPrimitiveIndex,
+                      std::vector<LayerFilter*>& filters);
   size_t parseCurrentResultShadow(const std::vector<std::shared_ptr<DOMNode>>& primitives,
                                   size_t index, const std::string& currentFilterResult,
                                   std::vector<LayerFilter*>& filters);
