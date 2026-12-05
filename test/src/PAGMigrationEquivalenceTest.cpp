@@ -28,9 +28,11 @@
 #include "pag/pag.h"
 #include "pagx/LegacyPAGImporter.h"
 #include "pagx/PAGAnimation.h"
+#include "pagx/PAGImage.h"
 #include "pagx/PAGImporter.h"
 #include "pagx/PAGScene.h"
 #include "pagx/PAGSurface.h"
+#include "pagx/PAGViewModel.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/PAGXExporter.h"
 #include "utils/ProjectPath.h"
@@ -647,6 +649,267 @@ void CompareSample(const std::string& path, SampleResult* result) {
 }
 
 }  // namespace
+
+namespace {
+
+constexpr const char* kEditableReplacementText = "替换文字甲";
+constexpr const char* kEditableReplacementImage = "resources/apitest/imageReplacement.png";
+
+bool RenderLegacyAtFrame(PAGPlayer* player, const std::shared_ptr<PAGSurface>& surface,
+                         int64_t durationUs, float frameRate, int frame, int width, int height,
+                         std::vector<uint8_t>* pixels) {
+  player->setProgress(durationUs > 0
+                          ? ((static_cast<double>(frame) + 0.5) * 1000000.0 / frameRate) /
+                                static_cast<double>(durationUs)
+                          : 0.0);
+  return RenderLegacyFrame(player, surface, width, height, pixels);
+}
+
+bool RenderMigratedAtFrame(pagx::PAGScene* scene, const std::shared_ptr<pagx::PAGSurface>& surface,
+                           pagx::PAGAnimation* animation, int frame, float frameRate,
+                           int64_t* clockUs, int width, int height, std::vector<uint8_t>* pixels) {
+  auto frameUs = static_cast<int64_t>(ceil(static_cast<double>(frame) / frameRate * 1000000.0));
+  auto deltaUs = frameUs - *clockUs;
+  *clockUs = frameUs;
+  return RenderMigratedFrame(scene, surface, animation, deltaUs, width, height, pixels);
+}
+
+void WriteRawFile(const char* dir, const std::string& name, const std::vector<uint8_t>& pixels) {
+  auto outPath = std::string(dir) + "/" + name;
+  auto* file = fopen(outPath.c_str(), "wb");
+  if (file != nullptr) {
+    fwrite(pixels.data(), 1, pixels.size(), file);
+    fclose(file);
+  }
+}
+
+int MaxChannelDeltaAt(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, size_t i) {
+  auto delta = 0;
+  for (size_t c = i; c < i + 4; c++) {
+    auto channelDelta = a[c] > b[c] ? a[c] - b[c] : b[c] - a[c];
+    delta = std::max(delta, channelDelta);
+  }
+  return delta;
+}
+
+// The edit must touch the same pixels in both pipelines: counts the per-pipeline change sets and
+// how many pixels disagree about having changed.
+void CompareEditFootprints(const std::vector<uint8_t>& legacyBefore,
+                           const std::vector<uint8_t>& legacyAfter,
+                           const std::vector<uint8_t>& migratedBefore,
+                           const std::vector<uint8_t>& migratedAfter, size_t* changedLegacy,
+                           size_t* changedMigrated, size_t* footprintMismatch) {
+  *changedLegacy = 0;
+  *changedMigrated = 0;
+  *footprintMismatch = 0;
+  if (legacyBefore.size() != migratedBefore.size() || legacyBefore.size() != legacyAfter.size() ||
+      legacyBefore.size() != migratedAfter.size()) {
+    return;
+  }
+  for (size_t i = 0; i + 3 < legacyBefore.size(); i += 4) {
+    auto legacyChanged = MaxChannelDeltaAt(legacyBefore, legacyAfter, i) > VISIBLE_CHANNEL_DELTA;
+    auto migratedChanged =
+        MaxChannelDeltaAt(migratedBefore, migratedAfter, i) > VISIBLE_CHANNEL_DELTA;
+    if (legacyChanged) {
+      (*changedLegacy)++;
+    }
+    if (migratedChanged) {
+      (*changedMigrated)++;
+    }
+    if (legacyChanged != migratedChanged) {
+      (*footprintMismatch)++;
+    }
+  }
+}
+
+void CompareEditableSample(const std::string& path) {
+  auto pagFile = PAGFile::Load(path);
+  if (pagFile == nullptr) {
+    GTEST_SKIP() << "legacy load failed: " << path;
+  }
+  auto rawFile = pag::File::Load(path);
+  if (rawFile == nullptr) {
+    GTEST_SKIP() << "raw load failed: " << path;
+  }
+  auto width = pagFile->width();
+  auto height = pagFile->height();
+  auto frameRate = pagFile->frameRate() > 0 ? pagFile->frameRate() : 30.0f;
+  auto durationUs = pagFile->duration();
+  auto totalFrames =
+      static_cast<int>(llround(static_cast<double>(durationUs) * frameRate / 1000000.0));
+  // Editable content can be visible only inside a sub-range (layers have in/out points), so
+  // sample across the whole duration and keep the frames where the legacy edit actually shows.
+  std::vector<int> frames = {};
+  auto step = std::max(1, totalFrames / 12);
+  for (int frame = 0; frame < totalFrames; frame += step) {
+    frames.push_back(frame);
+  }
+  if (frames.empty()) {
+    frames.push_back(0);
+  }
+
+  auto legacySurface = PAGSurface::MakeOffscreen(width, height);
+  ASSERT_TRUE(legacySurface != nullptr) << path;
+  auto player = std::make_shared<PAGPlayer>();
+  player->setSurface(legacySurface);
+  player->setComposition(pagFile);
+  player->setMatrix(pag::Matrix::I());
+
+  std::vector<pagx::PAGExportIssue> baselineIssues = {};
+  auto baselineDoc = pagx::LegacyPAGImporter::Convert(rawFile, &baselineIssues);
+  ASSERT_TRUE(baselineDoc != nullptr) << path;
+  auto baselineScene = pagx::PAGScene::Make(baselineDoc);
+  ASSERT_TRUE(baselineScene != nullptr) << path;
+  auto migratedSurface = pagx::PAGSurface::MakeOffscreen(width, height);
+  ASSERT_TRUE(migratedSurface != nullptr) << path;
+  auto baselineTimeline =
+      std::dynamic_pointer_cast<pagx::PAGAnimation>(baselineScene->getDefaultTimeline());
+  ASSERT_TRUE(baselineTimeline != nullptr) << path;
+
+  auto vm = baselineScene->viewModel();
+  ASSERT_TRUE(vm != nullptr) << path;
+  // The property name carries the legacy index (text3 / image2), so the same number can be fed
+  // to replaceText / replaceImage. Files list their editable indices explicitly, so the first
+  // property is not always text0 / image0.
+  int textIndex = -1;
+  int imageIndex = -1;
+  for (auto& value : vm->properties()) {
+    auto& name = value->name();
+    if (textIndex < 0 && name.rfind("text", 0) == 0 && name.size() > 4) {
+      textIndex = atoi(name.c_str() + 4);
+    }
+    if (imageIndex < 0 && name.rfind("image", 0) == 0 && name.size() > 5) {
+      imageIndex = atoi(name.c_str() + 5);
+    }
+  }
+  auto hasText = textIndex >= 0;
+  auto hasImage = imageIndex >= 0;
+  if (!hasText && !hasImage) {
+    GTEST_SKIP() << "no editable content: " << path;
+  }
+  auto textPropertyName = "text" + std::to_string(textIndex);
+  auto imagePropertyName = "image" + std::to_string(imageIndex);
+
+  std::vector<std::vector<uint8_t>> baselineLegacy(frames.size());
+  std::vector<std::vector<uint8_t>> baselineMigrated(frames.size());
+  int64_t baselineClockUs = 0;
+  for (size_t i = 0; i < frames.size(); i++) {
+    ASSERT_TRUE(RenderLegacyAtFrame(player.get(), legacySurface, durationUs, frameRate, frames[i],
+                                    width, height, &baselineLegacy[i]))
+        << path;
+    ASSERT_TRUE(RenderMigratedAtFrame(baselineScene.get(), migratedSurface, baselineTimeline.get(),
+                                      frames[i], frameRate, &baselineClockUs, width, height,
+                                      &baselineMigrated[i]))
+        << path;
+  }
+
+  if (hasText) {
+    auto textData = pagFile->getTextData(textIndex);
+    ASSERT_TRUE(textData != nullptr) << path;
+    textData->text = kEditableReplacementText;
+    pagFile->replaceText(textIndex, textData);
+  }
+  if (hasImage) {
+    auto image = pag::PAGImage::FromPath(pag::ProjectPath::Absolute(kEditableReplacementImage));
+    ASSERT_TRUE(image != nullptr) << path;
+    pagFile->replaceImage(imageIndex, image);
+  }
+
+  std::vector<pagx::PAGExportIssue> editedIssues = {};
+  auto editedDoc = pagx::LegacyPAGImporter::Convert(rawFile, &editedIssues);
+  ASSERT_TRUE(editedDoc != nullptr) << path;
+  auto editedScene = pagx::PAGScene::Make(editedDoc);
+  ASSERT_TRUE(editedScene != nullptr) << path;
+  auto editedSurface = pagx::PAGSurface::MakeOffscreen(width, height);
+  ASSERT_TRUE(editedSurface != nullptr) << path;
+  auto editedTimeline =
+      std::dynamic_pointer_cast<pagx::PAGAnimation>(editedScene->getDefaultTimeline());
+  ASSERT_TRUE(editedTimeline != nullptr) << path;
+  auto editedVm = editedScene->viewModel();
+  ASSERT_TRUE(editedVm != nullptr) << path;
+  if (hasText) {
+    auto textProperty = editedVm->propertyString(textPropertyName);
+    ASSERT_TRUE(textProperty != nullptr) << path;
+    textProperty->value(kEditableReplacementText);
+  }
+  if (hasImage) {
+    auto imageProperty = editedVm->propertyImage(imagePropertyName);
+    ASSERT_TRUE(imageProperty != nullptr) << path;
+    imageProperty->value(
+        pagx::PAGImage::MakeFromPath(pag::ProjectPath::Absolute(kEditableReplacementImage)));
+  }
+
+  int64_t editedClockUs = 0;
+  int framesWithVisibleEdit = 0;
+  int framesWithMatchingEdit = 0;
+  std::vector<uint8_t> editedLegacy;
+  std::vector<uint8_t> editedMigrated;
+  for (size_t i = 0; i < frames.size(); i++) {
+    ASSERT_TRUE(RenderLegacyAtFrame(player.get(), legacySurface, durationUs, frameRate, frames[i],
+                                    width, height, &editedLegacy))
+        << path;
+    ASSERT_TRUE(RenderMigratedAtFrame(editedScene.get(), editedSurface, editedTimeline.get(),
+                                      frames[i], frameRate, &editedClockUs, width, height,
+                                      &editedMigrated))
+        << path;
+    auto baselineDiff = CompareFrames(baselineLegacy[i], baselineMigrated[i]);
+    auto editedDiff = CompareFrames(editedLegacy, editedMigrated);
+    size_t changedLegacy = 0;
+    size_t changedMigrated = 0;
+    size_t footprintMismatch = 0;
+    CompareEditFootprints(baselineLegacy[i], editedLegacy, baselineMigrated[i], editedMigrated,
+                          &changedLegacy, &changedMigrated, &footprintMismatch);
+    printf(
+        "[editable-eq] %s frame=%d text=%d image=%d baselineVisible=%.3f%% editedVisible=%.3f%% "
+        "editedMaxDelta=%d changedLegacy=%zu changedMigrated=%zu mismatch=%zu\n",
+        path.c_str(), frames[i], hasText ? 1 : 0, hasImage ? 1 : 0, baselineDiff.visiblePercent,
+        editedDiff.visiblePercent, editedDiff.maxDelta, changedLegacy, changedMigrated,
+        footprintMismatch);
+    auto dumpDir = getenv("PAG_DUMP_EDITABLE");
+    if (dumpDir != nullptr) {
+      auto baseName = path.substr(path.rfind('/') + 1) + "_f" + std::to_string(frames[i]);
+      WriteRawFile(dumpDir, baseName + "_legacy_edited.raw", editedLegacy);
+      WriteRawFile(dumpDir, baseName + "_migrated_edited.raw", editedMigrated);
+      WriteRawFile(dumpDir, baseName + "_legacy_baseline.raw", baselineLegacy[i]);
+      WriteRawFile(dumpDir, baseName + "_migrated_baseline.raw", baselineMigrated[i]);
+    }
+    fflush(stdout);
+    if (changedLegacy > 0 || changedMigrated > 0) {
+      framesWithVisibleEdit++;
+    }
+    EXPECT_EQ(changedLegacy > 0, changedMigrated > 0)
+        << path << " frame=" << frames[i] << " edit visibility differs between pipelines";
+    if (changedLegacy > 0 && changedMigrated > 0) {
+      framesWithMatchingEdit++;
+      EXPECT_LE(editedDiff.visiblePercent, baselineDiff.visiblePercent + 0.1)
+          << path << " frame=" << frames[i] << " editing introduced new visible differences";
+      EXPECT_LE(static_cast<double>(footprintMismatch),
+                static_cast<double>(std::max(changedLegacy, changedMigrated)) * 0.25 + 500.0)
+          << path << " frame=" << frames[i] << " edited region does not match the legacy footprint";
+    }
+  }
+  EXPECT_GT(framesWithVisibleEdit, 0) << path << " the edit never became visible";
+  EXPECT_GT(framesWithMatchingEdit, 0)
+      << path << " no frame had the edit visible in both pipelines";
+}
+
+}  // namespace
+
+PAG_TEST(PAGMigrationEquivalenceTest, EditableContentSameOperation) {
+  // P3-15 editable-content acceptance: applying the SAME edit through the legacy API
+  // (replaceText / replaceImage) and through the migrated ViewModel must produce the same
+  // picture. The comparison is relative to each sample's unedited residual, so intrinsic
+  // migration gaps do not mask an editing-specific divergence.
+  const char* samples[] = {
+      "resources/apitest/editableTextLayer.pag",
+      "resources/apitest/editImageLayers.pag",
+      "resources/apitest/replace.pag",
+      "resources/apitest/replace2.pag",
+  };
+  for (auto* sample : samples) {
+    CompareEditableSample(pag::ProjectPath::Absolute(sample));
+  }
+}
 
 PAG_TEST(PAGMigrationEquivalenceTest, AllSamples) {
   // P3-15 (spec C34): every decodable legacy sample renders identically through the migrated

@@ -340,10 +340,13 @@ void PAGScene::buildNestedViewModels(PAGComposition* parentComp) {
     // referenceInstance must be linked before any bind() runs.
     if (compSchema->viewModel != nullptr || !compSchema->dataBinds.empty()) {
       childComp->dataBindRuntime = std::make_unique<DataBindRuntime>();
-      auto dataCtx = std::make_shared<DataContext>(childVM);
-      if (parentComp->dataContext != nullptr) dataCtx->parent(parentComp->dataContext);
-      childComp->dataContext = dataCtx;
     }
+    // Every composition joins the context chain, even without a ViewModel or binds of its own:
+    // a deeper composition's "$vm.x" must walk up through intermediate compositions to reach the
+    // ViewModel that owns the property.
+    auto dataCtx = std::make_shared<DataContext>(childVM);
+    if (parentComp->dataContext != nullptr) dataCtx->parent(parentComp->dataContext);
+    childComp->dataContext = dataCtx;
     buildNestedViewModels(childComp);
   }
 }
@@ -352,9 +355,12 @@ void PAGScene::buildViewModels() {
   auto self = shared_from_this();
   std::unordered_set<const ViewModel*> visited = {};
   rootViewModel = PAGScene::CreateViewModelFromSchema(document->viewModel, self, visited);
-  if (rootViewModel != nullptr && _rootComposition != nullptr) {
+  if (_rootComposition != nullptr) {
     _rootComposition->compositionViewModel = rootViewModel;
     _rootComposition->dataBindRuntime = std::make_unique<DataBindRuntime>();
+    // Always create the root context (even without a document ViewModel): nested compositions
+    // link their contexts to this one, and a missing link would break $vm resolution for binds
+    // several compositions deep.
     _rootComposition->dataContext = std::make_shared<DataContext>(rootViewModel);
   }
   if (_rootComposition == nullptr) {
@@ -384,6 +390,15 @@ void PAGScene::buildViewModels() {
       }
       if (binds != nullptr && !binds->empty()) {
         comp->dataBindRuntime->bind(*binds, comp->dataContext.get(), bindDoc, comp->binding.get());
+      }
+      // The root composition's own schema may carry binds too (authored on the mounted
+      // composition, e.g. the legacy importer attaches each editable bind to the composition
+      // owning its target). The root is bound against the document above, but those binds must
+      // still register; nested compositions go through the branch above already.
+      if (comp == _rootComposition.get() && comp->node != nullptr &&
+          comp->node->composition != nullptr && !comp->node->composition->dataBinds.empty()) {
+        comp->dataBindRuntime->bind(comp->node->composition->dataBinds, comp->dataContext.get(),
+                                    document.get(), comp->binding.get());
       }
     }
     std::vector<PAGComposition*> childComps = {};

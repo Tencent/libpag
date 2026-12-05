@@ -73,6 +73,7 @@
 #include "pagx/utils/ExporterUtils.h"
 #include "pagx/utils/ModifierResolver.h"
 #include "renderer/ToTGFX.h"
+#include "tgfx/core/Image.h"
 #include "tgfx/core/PathEffect.h"
 #include "tgfx/core/PathMeasure.h"
 
@@ -147,6 +148,7 @@ std::string LegacyCompositionAnimationId(pag::VectorComposition* legacy) {
 // Conversion state shared across the tree walk.
 struct ConvertState {
   PAGXDocument* document = nullptr;
+  pag::File* file = nullptr;
   std::vector<PAGExportIssue>* issues = nullptr;
   // Every legacy composition gets exactly one converted Composition node; layers reference it
   // through this map so shared compositions convert once.
@@ -2460,6 +2462,38 @@ static void ClipCompositionContent(ConvertState* state, Layer* layer) {
   layer->children.push_back(mount);
 }
 
+// Legacy image layers are replaced with the image's own scale mode: the layer fill rule first,
+// then the file's per-editable-index table, then LetterBox (PAGImageLayer::getDefaultScaleMode).
+// The migrated pattern must carry that mode, otherwise a replaced image would be drawn with the
+// authored bitmap's crop mapping instead of the legacy fit.
+static ScaleMode LegacyImageScaleMode(pag::File* file, pag::ImageLayer* imageLayer) {
+  auto mode = pag::PAGScaleMode::LetterBox;
+  if (imageLayer->imageFillRule != nullptr) {
+    mode = imageLayer->imageFillRule->scaleMode;
+  } else if (file != nullptr && file->editableImages != nullptr &&
+             file->imageScaleModes != nullptr) {
+    auto index = file->getEditableIndex(imageLayer);
+    auto iter = std::find(file->editableImages->begin(), file->editableImages->end(), index);
+    if (iter != file->editableImages->end()) {
+      auto distance = static_cast<size_t>(std::distance(file->editableImages->begin(), iter));
+      if (distance < file->imageScaleModes->size()) {
+        mode = file->imageScaleModes->at(distance);
+      }
+    }
+  }
+  switch (mode) {
+    case pag::PAGScaleMode::None:
+      return ScaleMode::None;
+    case pag::PAGScaleMode::Stretch:
+      return ScaleMode::Stretch;
+    case pag::PAGScaleMode::Zoom:
+      return ScaleMode::Zoom;
+    case pag::PAGScaleMode::LetterBox:
+      break;
+  }
+  return ScaleMode::LetterBox;
+}
+
 Layer* ConvertLayer(ConvertState* state, pag::Layer* legacyLayer, float parentFrameRate) {
   if (legacyLayer == nullptr) {
     return nullptr;
@@ -2709,11 +2743,31 @@ Layer* ConvertLayer(ConvertState* state, pag::Layer* legacyLayer, float parentFr
         // (width == 0, V1) keep stretching the bitmap over the bounds.
         if (imageBytes->width > 0 && imageBytes->height > 0) {
           auto scaleFactor = imageBytes->scaleFactor > 0.0f ? imageBytes->scaleFactor : 1.0f;
-          pattern->scaleMode = ScaleMode::None;
-          pattern->matrix.a = 1.0f / scaleFactor;
-          pattern->matrix.d = 1.0f / scaleFactor;
-          pattern->matrix.tx = -static_cast<float>(imageBytes->anchorX) / scaleFactor;
-          pattern->matrix.ty = -static_cast<float>(imageBytes->anchorY) / scaleFactor;
+          auto defaultScaleMode = LegacyImageScaleMode(state->file, legacyImage);
+          // The metadata sizes describe the logical layer, not the encoded bitmap (a square
+          // asset can sit in a tall layer), so read the real bitmap dimensions from the header
+          // before deciding that the authored image spans the whole rect.
+          auto encoded = tgfx::Image::MakeFromEncoded(ToTGFXData(image->data));
+          auto spansBounds = encoded != nullptr &&
+                             pag::FloatNearlyEqual(static_cast<float>(encoded->width()),
+                                                   bounds.right - bounds.left) &&
+                             pag::FloatNearlyEqual(static_cast<float>(encoded->height()),
+                                                   bounds.bottom - bounds.top);
+          if (!image->isSequence && spansBounds && pag::FloatNearlyEqual(scaleFactor, 1.0f) &&
+              imageBytes->anchorX == 0 && imageBytes->anchorY == 0 &&
+              defaultScaleMode != ScaleMode::None) {
+            // The authored bitmap spans the whole layer rect, so the legacy fit mode reproduces
+            // the original placement exactly (the fit factor is 1) and a later ViewModel image
+            // replacement refits the new image the same way PAGFile::replaceImage does. With a
+            // cropped or downscaled bitmap the stored mapping above is needed instead.
+            pattern->scaleMode = defaultScaleMode;
+          } else {
+            pattern->scaleMode = ScaleMode::None;
+            pattern->matrix.a = 1.0f / scaleFactor;
+            pattern->matrix.d = 1.0f / scaleFactor;
+            pattern->matrix.tx = -static_cast<float>(imageBytes->anchorX) / scaleFactor;
+            pattern->matrix.ty = -static_cast<float>(imageBytes->anchorY) / scaleFactor;
+          }
         } else {
           pattern->scaleMode = ScaleMode::Stretch;
         }
@@ -2730,26 +2784,6 @@ Layer* ConvertLayer(ConvertState* state, pag::Layer* legacyLayer, float parentFr
       state->warn(PAGExportWarning::UnsupportedColorSource,
                   "unsupported legacy layer type: " + legacyLayer->name);
       return nullptr;
-  }
-}
-
-// Collects the file's text layers in File::updateEditables order (main composition first,
-// recursing into pre-composes, de-duplicated), so the editableTexts indices resolve onto the
-// same layers the legacy accessor used.
-void CollectLegacyTextLayers(pag::Composition* composition,
-                             std::vector<pag::TextLayer*>* outLayers) {
-  if (composition == nullptr || composition->type() != pag::CompositionType::Vector) {
-    return;
-  }
-  for (auto* layer : static_cast<pag::VectorComposition*>(composition)->layers) {
-    if (layer->type() == pag::LayerType::Text) {
-      auto* textLayer = static_cast<pag::TextLayer*>(layer);
-      if (std::find(outLayers->begin(), outLayers->end(), textLayer) == outLayers->end()) {
-        outLayers->push_back(textLayer);
-      }
-    } else if (layer->type() == pag::LayerType::PreCompose) {
-      CollectLegacyTextLayers(static_cast<pag::PreComposeLayer*>(layer)->composition, outLayers);
-    }
   }
 }
 
@@ -3117,6 +3151,7 @@ std::shared_ptr<PAGXDocument> LegacyPAGImporter::Convert(const std::shared_ptr<p
   auto document = PAGXDocument::Make(file->width(), file->height());
   ConvertState state = {};
   state.document = document.get();
+  state.file = file.get();
   state.issues = issues;
 
   auto* rootLayer = file->getRootLayer();
@@ -3169,11 +3204,13 @@ std::shared_ptr<PAGXDocument> LegacyPAGImporter::Convert(const std::shared_ptr<p
   return document;
 }
 
-// Builds the editable ViewModel (spec 7.2). The legacy editableImages indices address groups
-// of image layers sharing one resource, so every converted pattern of a group binds to the
-// same image<i> property. The schema attaches at the document level (every nested data context
-// reaches $vm.* through its parent chain), while each DataBind attaches to the composition
-// owning its target so the runtime scope check resolves inside the same binding.
+// Builds the editable ViewModel (spec 7.2). Both legacy APIs address their target by the index
+// in File::numTexts / File::numImages order (PAGFile::replaceText/replaceImage resolve that
+// index directly), so each ViewModel property keeps the same number: text<i> edits the layer
+// replaceText(i) edits, image<i> the image group replaceImage(i) edits. The schema attaches at
+// the document level (every nested data context reaches $vm.* through its parent chain), while
+// each DataBind attaches to the composition owning its target so the runtime scope check
+// resolves inside the same binding.
 void BuildEditableViewModel(ConvertState* state, pag::File* file, Composition* composition) {
   if (composition == nullptr) {
     return;
@@ -3181,73 +3218,76 @@ void BuildEditableViewModel(ConvertState* state, pag::File* file, Composition* c
   auto* viewModel = state->document->makeNode<ViewModel>("pag-editable-vm");
   std::unordered_map<Composition*, std::vector<DataBind*>> bindsByComposition = {};
 
-  // Text: the editable set is the index list, or every converted text when the list is null.
-  std::vector<ConvertState::ConvertedTextEntry> editableTexts = {};
+  std::vector<std::pair<int, ConvertState::ConvertedTextEntry>> editableTexts = {};
   if (file->editableTexts != nullptr) {
-    std::vector<pag::TextLayer*> legacyTextLayers = {};
-    CollectLegacyTextLayers(file->getRootLayer()->composition, &legacyTextLayers);
     for (auto index : *file->editableTexts) {
-      if (index < 0 || index >= static_cast<int>(legacyTextLayers.size())) {
+      auto* legacyText = file->getTextAt(index);
+      if (legacyText == nullptr) {
         continue;
       }
       for (auto& entry : state->convertedTexts) {
-        if (entry.legacy == legacyTextLayers[index]) {
-          editableTexts.push_back(entry);
+        if (entry.legacy == legacyText) {
+          editableTexts.emplace_back(index, entry);
           break;
         }
       }
     }
   } else {
-    editableTexts = state->convertedTexts;
-  }
-  for (size_t i = 0; i < editableTexts.size(); i++) {
-    auto* property = state->document->makeNode<ViewModelProperty>();
-    property->name = "text" + std::to_string(i);
-    property->propertyType = ViewModelPropertyType::String;
-    property->defaultString = editableTexts[i].node->text;
-    viewModel->properties.push_back(property);
-    auto* bind = state->document->makeNode<DataBind>();
-    bind->source = "$vm.text" + std::to_string(i);
-    bind->target = "@" + editableTexts[i].node->id;
-    bind->channel = "text";
-    bindsByComposition[editableTexts[i].composition].push_back(bind);
-  }
-
-  // Images: editableImages indices address resource groups; every converted pattern sharing
-  // the group's resource binds to the same property.
-  std::vector<std::vector<ConvertState::ConvertedImageEntry>> editableImages = {};
-  if (file->editableImages != nullptr) {
-    for (auto index : *file->editableImages) {
-      if (index < 0 || index >= file->numImages()) {
+    for (int index = 0; index < file->numTexts(); index++) {
+      auto* legacyText = file->getTextAt(index);
+      if (legacyText == nullptr) {
         continue;
       }
-      std::vector<ConvertState::ConvertedImageEntry> entries = {};
-      for (auto* legacyImage : file->getImageAt(index)) {
-        for (auto& entry : state->convertedImages) {
-          if (entry.legacy == legacyImage) {
-            entries.push_back(entry);
-            break;
-          }
+      for (auto& entry : state->convertedTexts) {
+        if (entry.legacy == legacyText) {
+          editableTexts.emplace_back(index, entry);
+          break;
         }
       }
-      if (!entries.empty()) {
-        editableImages.push_back(std::move(entries));
-      }
-    }
-  } else {
-    for (auto& entry : state->convertedImages) {
-      editableImages.push_back({entry});
     }
   }
-  for (size_t i = 0; i < editableImages.size(); i++) {
+  for (auto& slot : editableTexts) {
     auto* property = state->document->makeNode<ViewModelProperty>();
-    property->name = "image" + std::to_string(i);
-    property->propertyType = ViewModelPropertyType::Image;
-    property->defaultImage = editableImages[i][0].node->image;
+    property->name = "text" + std::to_string(slot.first);
+    property->propertyType = ViewModelPropertyType::String;
+    property->defaultString = slot.second.node->text;
     viewModel->properties.push_back(property);
-    for (auto& entry : editableImages[i]) {
+    auto* bind = state->document->makeNode<DataBind>();
+    bind->source = "$vm." + property->name;
+    bind->target = "@" + slot.second.node->id;
+    bind->channel = "text";
+    bindsByComposition[slot.second.composition].push_back(bind);
+  }
+
+  std::vector<std::pair<int, std::vector<ConvertState::ConvertedImageEntry>>> editableImages = {};
+  for (int group = 0; group < file->numImages(); group++) {
+    if (file->editableImages != nullptr &&
+        std::find(file->editableImages->begin(), file->editableImages->end(), group) ==
+            file->editableImages->end()) {
+      continue;
+    }
+    std::vector<ConvertState::ConvertedImageEntry> entries = {};
+    for (auto* legacyImage : file->getImageAt(group)) {
+      for (auto& entry : state->convertedImages) {
+        if (entry.legacy == legacyImage) {
+          entries.push_back(entry);
+          break;
+        }
+      }
+    }
+    if (!entries.empty()) {
+      editableImages.emplace_back(group, std::move(entries));
+    }
+  }
+  for (auto& slot : editableImages) {
+    auto* property = state->document->makeNode<ViewModelProperty>();
+    property->name = "image" + std::to_string(slot.first);
+    property->propertyType = ViewModelPropertyType::Image;
+    property->defaultImage = slot.second.front().node->image;
+    viewModel->properties.push_back(property);
+    for (auto& entry : slot.second) {
       auto* bind = state->document->makeNode<DataBind>();
-      bind->source = "$vm.image" + std::to_string(i);
+      bind->source = "$vm." + property->name;
       bind->target = "@" + entry.node->id;
       bind->channel = "image";
       bindsByComposition[entry.composition].push_back(bind);

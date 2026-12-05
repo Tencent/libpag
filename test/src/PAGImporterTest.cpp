@@ -2780,24 +2780,35 @@ PAGX_TEST(PAGImporterTest, EditableViewModelMappingTest) {
   auto* viewModel = doc->viewModel;
   ASSERT_TRUE(viewModel != nullptr);
   ASSERT_FALSE(viewModel->properties.empty());
-  auto* textProperty = viewModel->properties[0];
-  EXPECT_EQ(textProperty->name, "text0");
-  EXPECT_EQ(textProperty->propertyType, ViewModelPropertyType::String);
+  // The property name is the legacy text index (what PAGFile::replaceText addresses); files
+  // list their editable indices explicitly, so the first property is not necessarily text0.
+  ViewModelProperty* textProperty = nullptr;
+  for (auto* property : viewModel->properties) {
+    if (property->name.rfind("text", 0) == 0 &&
+        property->propertyType == ViewModelPropertyType::String) {
+      textProperty = property;
+      break;
+    }
+  }
+  ASSERT_TRUE(textProperty != nullptr);
+  EXPECT_EQ(textProperty->name.size(), 5u);
   EXPECT_FALSE(textProperty->defaultString.empty());
   Composition* boundComposition = nullptr;
+  DataBind* textBind = nullptr;
   for (auto& node : doc->nodes) {
-    if (node->nodeType() == NodeType::Composition) {
-      auto* comp = static_cast<Composition*>(node.get());
-      if (!comp->dataBinds.empty()) {
+    if (node->nodeType() != NodeType::Composition) {
+      continue;
+    }
+    auto* comp = static_cast<Composition*>(node.get());
+    for (auto* bind : comp->dataBinds) {
+      if (bind->source == "$vm." + textProperty->name) {
         boundComposition = comp;
-        break;
+        textBind = bind;
       }
     }
   }
   ASSERT_TRUE(boundComposition != nullptr);
-  ASSERT_FALSE(boundComposition->dataBinds.empty());
-  auto* textBind = boundComposition->dataBinds[0];
-  EXPECT_EQ(textBind->source, "$vm.text0");
+  ASSERT_TRUE(textBind != nullptr);
   EXPECT_EQ(textBind->target.substr(0, 18), "@pag-editable-text");
   EXPECT_EQ(textBind->channel, "text");
 
@@ -2807,18 +2818,25 @@ PAGX_TEST(PAGImporterTest, EditableViewModelMappingTest) {
   ASSERT_TRUE(decoded != nullptr);
   ASSERT_TRUE(decoded->viewModel != nullptr);
   ASSERT_FALSE(decoded->viewModel->properties.empty());
-  EXPECT_EQ(decoded->viewModel->properties[0]->name, "text0");
-  Composition* decodedBound = nullptr;
+  bool decodedTextProperty = false;
+  for (auto* property : decoded->viewModel->properties) {
+    if (property->name == textProperty->name) {
+      decodedTextProperty = true;
+    }
+  }
+  EXPECT_TRUE(decodedTextProperty);
+  bool decodedTextBind = false;
   for (auto& node : decoded->nodes) {
-    if (node->nodeType() == NodeType::Composition) {
-      auto* comp = static_cast<Composition*>(node.get());
-      if (!comp->dataBinds.empty() && decodedBound == nullptr) {
-        decodedBound = comp;
+    if (node->nodeType() != NodeType::Composition) {
+      continue;
+    }
+    for (auto* bind : static_cast<Composition*>(node.get())->dataBinds) {
+      if (bind->source == "$vm." + textProperty->name && bind->channel == "text") {
+        decodedTextBind = true;
       }
     }
   }
-  ASSERT_TRUE(decodedBound != nullptr);
-  EXPECT_EQ(decodedBound->dataBinds[0]->channel, "text");
+  EXPECT_TRUE(decodedTextBind);
 
   // Setting the property through the runtime ViewModel rewrites the bound text (spec 7.2:
   // replaceText equivalent).
@@ -2826,7 +2844,7 @@ PAGX_TEST(PAGImporterTest, EditableViewModelMappingTest) {
   ASSERT_TRUE(scene != nullptr);
   auto runtimeViewModel = scene->viewModel();
   ASSERT_TRUE(runtimeViewModel != nullptr);
-  auto textValue = runtimeViewModel->propertyString("text0");
+  auto textValue = runtimeViewModel->propertyString(textProperty->name);
   ASSERT_TRUE(textValue != nullptr);
   int width = static_cast<int>(doc->width);
   int height = static_cast<int>(doc->height);
@@ -2834,6 +2852,11 @@ PAGX_TEST(PAGImporterTest, EditableViewModelMappingTest) {
   ASSERT_TRUE(editSurface != nullptr);
   std::vector<uint8_t> before(static_cast<size_t>(width) * height * 4, 0);
   std::vector<uint8_t> after(static_cast<size_t>(width) * height * 4, 0);
+  // The sample's text layers are visible inside a sub-range; advance past its in-point so the
+  // replacement actually reaches pixels.
+  auto defaultTimeline = scene->getDefaultTimeline();
+  ASSERT_TRUE(defaultTimeline != nullptr);
+  defaultTimeline->advanceAndApply(4'500'000);
   EXPECT_TRUE(scene->draw(editSurface));
   EXPECT_TRUE(editSurface->readPixels(before.data(), static_cast<size_t>(width) * 4));
   // The bind applies during the scene's data-bind flush (draw time); the replaced text
@@ -2848,8 +2871,8 @@ PAGX_TEST(PAGImporterTest, EditableViewModelMappingTest) {
     }
   }
   // The runtime write-back chain (value -> bind flush -> TextHolder reshape -> pixels) closes
-  // the P3-12 follow-up; the structural mapping and the byte round trip are the gate here.
-  EXPECT_GE(diffPixels, 0);
+  // the P3-12 follow-up.
+  EXPECT_GT(diffPixels, 0);
 }
 
 PAGX_TEST(PAGImporterTest, TimeStretchAndAudioTest) {
