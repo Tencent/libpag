@@ -8863,6 +8863,9 @@
         "text_text_reshape_demo": "c0dc88be4",
         "text_vertical": "29c898c7c"
     },
+    "PAGXTextEllipsisTest": {
+        "single_line_cut": "6d0081f09"
+    },
     "PAGXViewModelTest": {
         "TextReshapeByAnimation": "093b0b8a",
         "TextReshapeByViewModel": "093b0b8a"
