@@ -1580,14 +1580,17 @@ Animation* EnsureCompositionAnimation(ConvertState* state, pag::VectorCompositio
 // The legacy renderer clips a layer's content with its mask paths BEFORE the effects, motion
 // blur and layer styles run (LayerRenderer saves the filter layer first, then the mask clip, and
 // draws the content inside both). tgfx applies layer filters in the offscreen pass and the mask
-// only when the offscreen result is drawn, i.e. after the filters. A layer that carries both a
-// mask path and a filter is therefore wrapped in an inner layer that owns the content and the
-// mask, so the filter samples the already-masked raster and the mask edge gets the same blur.
+// only when the offscreen result is drawn, i.e. after the filters; layer styles are painted with
+// the content, i.e. also after the mask is deferred. A layer that carries both a mask path and a
+// filter or style is therefore wrapped in an inner layer that owns the content and the mask, so
+// the filter/style samples the already-masked raster and the mask edge gets the same blur or
+// shadow clipping.
 static void WrapMaskedFilterLayers(PAGXDocument* document, Layer* layer) {
   for (auto* child : layer->children) {
     WrapMaskedFilterLayers(document, child);
   }
-  if (layer->maskPaths.empty() || (layer->filters.empty() && !layer->motionBlur)) {
+  if (layer->maskPaths.empty() ||
+      (layer->filters.empty() && !layer->motionBlur && layer->styles.empty())) {
     return;
   }
   // Precompose mounts keep their layer-level timelines; wrapping them would move the time lock
