@@ -261,6 +261,13 @@ void MigrateAnimatedPoint(pag::Property<pag::Point>* legacy, const std::string& 
 
 }  // namespace
 
+// Mask expansion keyframes (spec 7.6): a scalar channel. The renderer rebuilds the combined mask
+// geometry on every write, the same way the path channel does.
+void MigrateMaskExpansionAnimation(pag::Property<float>* expansion, PAGXDocument* document,
+                                   AnimationObject* object) {
+  MigrateAnimatedFloat(expansion, "expansion", document, object);
+}
+
 // Copies a legacy PathData (verbs + points) into a PAGX PathData document node. Shared by the
 // importer's static path conversion and the path channel keyframe migration below.
 PathData* ConvertLegacyPathData(PAGXDocument* document, const pag::PathData& legacyData,

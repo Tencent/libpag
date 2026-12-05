@@ -21,6 +21,7 @@
 #include <vector>
 #include "pagx/PAGXDocument.h"
 #include "pagx/nodes/Element.h"
+#include "tgfx/core/Path.h"
 
 namespace pagx {
 
@@ -58,6 +59,26 @@ class ModifierResolver {
    * not recursed (the caller invokes the resolver again when descending).
    */
   std::vector<Element*> resolve(const std::vector<Element*>& elements);
+
+  /**
+   * Builds the renderer-equivalent tgfx path of one primitive geometry element (Rectangle,
+   * Ellipse, Polystar, or Path) using the element's resolved render position, size, and scale.
+   * The document layout must have been applied so those values are final. Returns an empty path
+   * for other element types.
+   */
+  static tgfx::Path BuildPrimitivePath(const Element* element);
+
+  /**
+   * Serializes a tgfx path into a fresh Path element (with its PathData) owned by the document.
+   * Position is zero because the path is already in the surrounding element space.
+   */
+  Element* makePathElement(const tgfx::Path& path) const;
+
+  /**
+   * Serializes a tgfx path into a fresh PathData node with the given id (empty for an inline
+   * resource). Used when baking keyframe path values.
+   */
+  PathData* makePathData(const tgfx::Path& path, const std::string& id) const;
 
  private:
   PAGXDocument* _doc;

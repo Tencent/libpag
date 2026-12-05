@@ -139,6 +139,21 @@ void PAGComposition::updateInvertedMasks() {
   }
 }
 
+// A time-locked instance stores its start time as float seconds while the parent clock is an
+// integer microsecond count, so the subtraction can land a hair below a frame boundary (frame
+// 9.99998 instead of 10). Frame-indexed channels read that as the previous frame and shift the
+// whole instance one frame back; snap clocks within a thousandth of a frame onto the boundary.
+static int64_t LockedClockMicros(double clockSeconds, float frameRate) {
+  if (frameRate > 0.0f) {
+    auto framePosition = clockSeconds * static_cast<double>(frameRate);
+    auto nearest = std::round(framePosition);
+    if (std::fabs(framePosition - nearest) < 1.0e-3) {
+      clockSeconds = nearest / static_cast<double>(frameRate);
+    }
+  }
+  return static_cast<int64_t>(llround(clockSeconds * 1.0e6));
+}
+
 void PAGComposition::propagateTimeLock(double parentClockSeconds, bool insideLockedInstance) {
   // Time-lock propagation (spec 6.3): a locked instance derives its child time from the
   // parent clock and positions every animation timeline it owns (state-machine timelines keep
@@ -156,7 +171,7 @@ void PAGComposition::propagateTimeLock(double parentClockSeconds, bool insideLoc
     for (auto& timeline : timelines) {
       auto animation = std::dynamic_pointer_cast<PAGAnimation>(timeline);
       if (animation != nullptr) {
-        animation->setCurrentTime(static_cast<int64_t>(llround(effectiveClock * 1e6)));
+        animation->setCurrentTime(LockedClockMicros(effectiveClock, animation->frameRate()));
       }
     }
   }

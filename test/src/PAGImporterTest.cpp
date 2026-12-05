@@ -3213,16 +3213,15 @@ PAGX_TEST(PAGImporterTest, SequenceFrameBoundarySnapTest) {
 }
 
 PAGX_TEST(PAGImporterTest, LegacyKnownDifferenceWarnings) {
-  // Two legacy behaviours are deliberately not reproduced (plan doc P3-15 known differences):
-  // the feather mask clipped at the layer origin and round corners under a non-uniform group
-  // scale. Both report a warning so the affected assets can be reviewed.
+  // Legacy behaviours that are deliberately not reproduced report a warning so the affected
+  // assets can be reviewed: the feather mask is clipped at the layer origin in the legacy
+  // renderer. (Round corners under a non-uniform scale are no longer a known difference: the
+  // importer bakes the corner into the geometry, see LegacyStrokeRoundCornersAreBaked.)
   struct WarningCase {
     const char* path;
     PAGExportWarning code;
   };
-  const WarningCase cases[] = {{"resources/dropshadow.pag", PAGExportWarning::LegacyMaskClipped},
-                               {"resources/apitest/shape_transform_round_corner.pag",
-                                PAGExportWarning::ApproximateRoundCorners}};
+  const WarningCase cases[] = {{"resources/dropshadow.pag", PAGExportWarning::LegacyMaskClipped}};
   for (const auto& item : cases) {
     auto file = pag::File::Load(pag::ProjectPath::Absolute(item.path));
     if (file == nullptr) {
@@ -3239,6 +3238,68 @@ PAGX_TEST(PAGImporterTest, LegacyKnownDifferenceWarnings) {
       }
     }
     EXPECT_TRUE(found) << item.path;
+  }
+}
+
+static void InspectStrokeRoundCornerElements(const std::vector<Element*>& elements, bool* hasCorner,
+                                             bool* hasStroke, bool* hasCurvedPath) {
+  for (auto* element : elements) {
+    if (element == nullptr) {
+      continue;
+    }
+    if (element->nodeType() == NodeType::RoundCorner) {
+      *hasCorner = true;
+    } else if (element->nodeType() == NodeType::Stroke) {
+      *hasStroke = true;
+    } else if (element->nodeType() == NodeType::Path) {
+      auto* data = static_cast<Path*>(element)->data;
+      if (data != nullptr) {
+        for (auto verb : data->verbs()) {
+          if (verb == PathVerb::Cubic || verb == PathVerb::Quad) {
+            *hasCurvedPath = true;
+            break;
+          }
+        }
+      }
+    } else if (element->nodeType() == NodeType::Group) {
+      InspectStrokeRoundCornerElements(static_cast<Group*>(element)->elements, hasCorner, hasStroke,
+                                       hasCurvedPath);
+    }
+  }
+}
+
+PAGX_TEST(PAGImporterTest, LegacyStrokeRoundCornersAreBaked) {
+  // The PAGX vector renderer applies a RoundCorner as a path effect around the painted shape, but
+  // its stroke style strokes the shape's raw path, so a stroke would ignore the corner. The legacy
+  // renderer rounds the path itself (with the radius scaled by the enclosing matrix) and strokes
+  // the rounded outline, so the importer bakes the corner into the geometry ahead of a stroke.
+  auto file = pag::File::Load(
+      pag::ProjectPath::Absolute("resources/apitest/shape_transform_round_corner.pag"));
+  if (file == nullptr) {
+    GTEST_SKIP() << "legacy sample missing: shape_transform_round_corner.pag";
+  }
+  std::vector<PAGExportIssue> issues = {};
+  auto doc = LegacyPAGImporter::Convert(file, &issues);
+  ASSERT_TRUE(doc != nullptr);
+  bool hasCorner = false;
+  bool hasStroke = false;
+  bool hasCurvedPath = false;
+  for (auto& node : doc->nodes) {
+    if (node->nodeType() != NodeType::Composition) {
+      continue;
+    }
+    for (auto* layer : static_cast<Composition*>(node.get())->layers) {
+      if (layer != nullptr) {
+        InspectStrokeRoundCornerElements(layer->contents, &hasCorner, &hasStroke, &hasCurvedPath);
+      }
+    }
+  }
+  EXPECT_FALSE(hasCorner);
+  EXPECT_TRUE(hasStroke);
+  EXPECT_TRUE(hasCurvedPath);
+  // The corner is reproduced exactly now, so the approximation warning must not be reported.
+  for (const auto& issue : issues) {
+    EXPECT_NE(issue.code, PAGExportWarning::ApproximateRoundCorners);
   }
 }
 

@@ -70,6 +70,10 @@
 #include "pagx/nodes/ViewModelProperty.h"
 #include "pagx/pag/SequenceCodec.h"
 #include "pagx/types/ColorSpace.h"
+#include "pagx/utils/ExporterUtils.h"
+#include "pagx/utils/ModifierResolver.h"
+#include "renderer/ToTGFX.h"
+#include "tgfx/core/PathEffect.h"
 #include "tgfx/core/PathMeasure.h"
 
 namespace pagx {
@@ -123,6 +127,8 @@ PathData* ConvertLegacyPathData(PAGXDocument* document, const pag::PathData& leg
 void MigratePathDataChannel(pag::Property<pag::PathHandle>* legacy, const std::string& channelName,
                             const std::string& idPrefix, PAGXDocument* document,
                             AnimationObject* object);
+void MigrateMaskExpansionAnimation(pag::Property<float>* expansion, PAGXDocument* document,
+                                   AnimationObject* object);
 
 namespace {
 
@@ -1174,16 +1180,6 @@ void ConvertShapeElement(ConvertState* state, pag::ShapeElement* element,
               break;
           }
         }
-      }
-      // The legacy renderer rounds a transformed path with radius * maxScale, while PAGX rounds in
-      // the group's local space and stretches the result, so a non-uniform scale (or a skew) over
-      // round corners is only approximated.
-      if ((!pag::FloatNearlyEqual(group->scale.x, group->scale.y) ||
-           !pag::FloatNearlyEqual(group->skew, 0.0f)) &&
-          HasRoundCorner(group->elements)) {
-        state->warn(PAGExportWarning::ApproximateRoundCorners,
-                    "round corners under a non-uniform group scale are approximated: the legacy "
-                    "renderer applies the radius after scaling, PAGX rounds before stretching");
       }
       contents->push_back(group);
       break;
@@ -2388,13 +2384,21 @@ void ConvertLayerMasks(ConvertState* state, pag::Layer* legacyLayer, Layer* laye
     maskPath->feather = {feather.x, feather.y};
     auto opacity = PropertyValueAtStart(legacyMask->maskOpacity, legacyLayer->startTime, nullptr);
     maskPath->opacity = opacity / 255.0f;
+    bool expansionAnimated = false;
     maskPath->expansion =
-        PropertyValueAtStart(legacyMask->maskExpansion, legacyLayer->startTime, nullptr);
+        PropertyValueAtStart(legacyMask->maskExpansion, legacyLayer->startTime, &expansionAnimated);
     layer->maskPaths.push_back(maskPath);
-    if (pathAnimated && state->currentAnimation != nullptr) {
+    if (state->currentAnimation != nullptr && (pathAnimated || expansionAnimated)) {
       auto* object = state->document->makeNode<AnimationObject>();
       object->target = targetId;
-      MigratePathDataChannel(legacyMask->maskPath, "path", targetId, state->document, object);
+      if (pathAnimated) {
+        MigratePathDataChannel(legacyMask->maskPath, "path", targetId, state->document, object);
+      }
+      // The renderer rebuilds the combined mask geometry on every expansion write (see
+      // PathMaskRuntimeTarget), the same way a path channel does.
+      if (expansionAnimated) {
+        MigrateMaskExpansionAnimation(legacyMask->maskExpansion, state->document, object);
+      }
       if (!object->channels.empty()) {
         state->currentAnimation->objects.push_back(object);
       }
@@ -2764,6 +2768,343 @@ void EnsureRootAnimation(ConvertState* state, pag::File* file) {
 
 void BuildEditableViewModel(ConvertState* state, pag::File* file, Composition* composition);
 
+// The tgfx vector renderer wraps a RoundCorner path effect around the shape it paints, but a
+// StrokeStyle strokes the shape's raw path, so a stroke ignores the corner. The legacy renderer
+// rounds the path itself (in the flattened shape space, with the authored radius pre-scaled by the
+// enclosing matrix), so its stroke follows the rounded outline. Bake the corner into the geometry
+// whenever a following stroke consumes it and the element list is simple enough to flatten
+// exactly; otherwise the RoundCorner node stays and the approximation is reported.
+static bool IsPrimitiveGeometry(const Element* element) {
+  if (element == nullptr) {
+    return false;
+  }
+  switch (element->nodeType()) {
+    case NodeType::Rectangle:
+    case NodeType::Ellipse:
+    case NodeType::Polystar:
+    case NodeType::Path:
+      return true;
+    default:
+      return false;
+  }
+}
+
+static bool IsPaintElement(const Element* element) {
+  return element != nullptr &&
+         (element->nodeType() == NodeType::Fill || element->nodeType() == NodeType::Stroke);
+}
+
+// Matches the renderer's group matrix (BuildGroupMatrix) but reads the authored position: the
+// importer runs before the document layout pass, so renderPosition() is not resolved yet.
+static tgfx::Matrix BuildShapeGroupMatrix(const Group* group) {
+  auto matrix = tgfx::Matrix::I();
+  if (!pag::FloatNearlyZero(group->anchor.x) || !pag::FloatNearlyZero(group->anchor.y)) {
+    matrix = tgfx::Matrix::MakeTrans(-group->anchor.x, -group->anchor.y);
+  }
+  if (!pag::FloatNearlyZero(group->scale.x - 1.0f) ||
+      !pag::FloatNearlyZero(group->scale.y - 1.0f)) {
+    matrix = tgfx::Matrix::MakeScale(group->scale.x, group->scale.y) * matrix;
+  }
+  if (!pag::FloatNearlyZero(group->skew)) {
+    matrix = tgfx::Matrix::MakeRotate(group->skewAxis) * matrix;
+    tgfx::Matrix shear = {};
+    shear.setSkewX(std::tan(pag::DegreesToRadians(-group->skew)));
+    matrix = shear * matrix;
+    matrix = tgfx::Matrix::MakeRotate(-group->skewAxis) * matrix;
+  }
+  if (!pag::FloatNearlyZero(group->rotation)) {
+    matrix = tgfx::Matrix::MakeRotate(group->rotation) * matrix;
+  }
+  if (!pag::FloatNearlyZero(group->position.x) || !pag::FloatNearlyZero(group->position.y)) {
+    matrix = tgfx::Matrix::MakeTrans(group->position.x, group->position.y) * matrix;
+  }
+  return matrix;
+}
+
+// A bakeable list has only static geometry before the corner and paints after it; animated Path
+// nodes are allowed because their data channel is baked key by key, while an animated radius, an
+// animated non-Path primitive, or any modifier in between keeps the RoundCorner node.
+static bool FindBakeableRoundCorner(const std::vector<Element*>& elements, size_t* cornerIndex) {
+  size_t corner = elements.size();
+  size_t geometryCount = 0;
+  for (size_t i = 0; i < elements.size(); i++) {
+    auto* element = elements[i];
+    if (element == nullptr) {
+      continue;
+    }
+    if (element->nodeType() == NodeType::RoundCorner) {
+      if (corner != elements.size()) {
+        return false;
+      }
+      corner = i;
+      continue;
+    }
+    if (corner == elements.size()) {
+      if (!IsPrimitiveGeometry(element) ||
+          (!element->id.empty() && element->nodeType() != NodeType::Path)) {
+        return false;
+      }
+      geometryCount++;
+      continue;
+    }
+    if (!IsPaintElement(element)) {
+      return false;
+    }
+  }
+  if (corner == elements.size() || geometryCount == 0 || !elements[corner]->id.empty()) {
+    return false;
+  }
+  for (size_t i = corner + 1; i < elements.size(); i++) {
+    if (elements[i] != nullptr && elements[i]->nodeType() == NodeType::Stroke) {
+      *cornerIndex = corner;
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool BakePathValue(const tgfx::Path& source, const tgfx::Matrix& shapeMatrix,
+                          const tgfx::Matrix& inverse, const tgfx::PathEffect& effect,
+                          tgfx::Path* result) {
+  auto path = source;
+  path.transform(shapeMatrix);
+  if (!effect.filterPath(&path)) {
+    return false;
+  }
+  path.transform(inverse);
+  *result = std::move(path);
+  return true;
+}
+
+// Rewrites an animated Path's data channel (and its static fallback value) with the baked path so
+// every keyframe outline carries the rounded corners in the flattened shape space.
+static bool BakeAnimatedPath(ConvertState* state, Composition* composition, Path* path,
+                             const tgfx::Matrix& shapeMatrix, const tgfx::Matrix& inverse,
+                             const tgfx::PathEffect& effect) {
+  if (composition == nullptr || path->id.empty()) {
+    return false;
+  }
+  std::vector<TypedChannel<PathData*>*> dataChannels = {};
+  for (auto* node : composition->animations) {
+    if (node == nullptr || node->nodeType() != NodeType::Animation) {
+      continue;
+    }
+    auto* animation = static_cast<Animation*>(node);
+    for (auto* object : animation->objects) {
+      if (object == nullptr || object->target != path->id) {
+        continue;
+      }
+      for (auto* channel : object->channels) {
+        if (channel == nullptr || channel->name != "data") {
+          return false;
+        }
+        dataChannels.push_back(static_cast<TypedChannel<PathData*>*>(channel));
+      }
+    }
+  }
+  if (dataChannels.empty()) {
+    return false;
+  }
+  ModifierResolver resolver(state->document);
+  if (path->data != nullptr) {
+    tgfx::Path baked = {};
+    if (!BakePathValue(ToTGFX(*path->data), shapeMatrix, inverse, effect, &baked)) {
+      return false;
+    }
+    path->data = resolver.makePathData(baked, "");
+  }
+  for (auto* channel : dataChannels) {
+    int index = 0;
+    for (auto& keyframe : channel->keyframes) {
+      if (keyframe.value == nullptr) {
+        continue;
+      }
+      tgfx::Path baked = {};
+      if (!BakePathValue(ToTGFX(*keyframe.value), shapeMatrix, inverse, effect, &baked)) {
+        return false;
+      }
+      auto id = path->id + "-baked-" + std::to_string(index++);
+      keyframe.value = resolver.makePathData(baked, id);
+    }
+  }
+  return true;
+}
+
+static bool BakeStrokeRoundCorners(ConvertState* state, Composition* composition,
+                                   std::vector<Element*>* elements, const tgfx::Matrix& shapeMatrix,
+                                   bool animatedTransform) {
+  size_t cornerIndex = 0;
+  if (animatedTransform || !FindBakeableRoundCorner(*elements, &cornerIndex)) {
+    return false;
+  }
+  auto* corner = static_cast<RoundCorner*>((*elements)[cornerIndex]);
+  auto effect = tgfx::PathEffect::MakeCorner(corner->radius * shapeMatrix.getMaxScale());
+  if (effect == nullptr) {
+    return false;
+  }
+  auto inverse = shapeMatrix;
+  if (!inverse.invert(&inverse)) {
+    return false;
+  }
+  ModifierResolver resolver(state->document);
+  std::vector<Element*> baked = {};
+  baked.reserve(cornerIndex);
+  for (size_t i = 0; i < cornerIndex; i++) {
+    auto* element = (*elements)[i];
+    if (element == nullptr) {
+      continue;
+    }
+    if (!element->id.empty()) {
+      auto* path = static_cast<Path*>(element);
+      if (!BakeAnimatedPath(state, composition, path, shapeMatrix, inverse, *effect)) {
+        return false;
+      }
+      baked.push_back(path);
+      continue;
+    }
+    auto path = ModifierResolver::BuildPrimitivePath(element);
+    if (path.isEmpty()) {
+      return false;
+    }
+    tgfx::Path rounded = {};
+    if (!BakePathValue(path, shapeMatrix, inverse, *effect, &rounded)) {
+      return false;
+    }
+    baked.push_back(resolver.makePathElement(rounded));
+  }
+  std::vector<Element*> result = {};
+  result.reserve(elements->size() - 1);
+  for (auto* element : baked) {
+    result.push_back(element);
+  }
+  for (size_t i = cornerIndex + 1; i < elements->size(); i++) {
+    result.push_back((*elements)[i]);
+  }
+  *elements = std::move(result);
+  return true;
+}
+
+// Reports round corners that could not be baked: PAGX rounds the geometry before the group
+// stretch while the legacy renderer scales the radius first, so a non-uniform matrix distorts
+// them differently.
+static void WarnUnbakedRoundCorners(ConvertState* state, const std::vector<Element*>& elements,
+                                    const tgfx::Matrix& shapeMatrix) {
+  if (!HasRoundCorner(elements)) {
+    return;
+  }
+  auto scales = shapeMatrix.getAxisScales();
+  if (pag::FloatNearlyEqual(scales.x, scales.y)) {
+    return;
+  }
+  state->warn(PAGExportWarning::ApproximateRoundCorners,
+              "round corners under a non-uniform group scale are approximated: the legacy "
+              "renderer applies the radius after scaling, PAGX rounds before stretching");
+}
+
+static void CollectAnimatedTargets(const Composition* composition,
+                                   std::unordered_set<std::string>* targets) {
+  for (auto* node : composition->animations) {
+    if (node == nullptr || node->nodeType() != NodeType::Animation) {
+      continue;
+    }
+    for (auto* object : static_cast<Animation*>(node)->objects) {
+      if (object != nullptr) {
+        targets->insert(object->target);
+      }
+    }
+  }
+}
+
+static void BakeStrokeRoundCornersInElements(ConvertState* state, Composition* composition,
+                                             const std::unordered_set<std::string>& animatedTargets,
+                                             std::vector<Element*>* elements,
+                                             const tgfx::Matrix& shapeMatrix,
+                                             bool animatedTransform) {
+  if (BakeStrokeRoundCorners(state, composition, elements, shapeMatrix, animatedTransform)) {
+    return;
+  }
+  WarnUnbakedRoundCorners(state, *elements, shapeMatrix);
+  for (auto* element : *elements) {
+    if (element == nullptr || element->nodeType() != NodeType::Group) {
+      continue;
+    }
+    auto* group = static_cast<Group*>(element);
+    bool childAnimated = animatedTransform || animatedTargets.count(group->id) != 0;
+    BakeStrokeRoundCornersInElements(state, composition, animatedTargets, &group->elements,
+                                     shapeMatrix * BuildShapeGroupMatrix(group), childAnimated);
+  }
+}
+
+static bool HasRoundCornerWithStroke(const std::vector<Element*>& elements) {
+  bool hasCorner = false;
+  bool hasStroke = false;
+  for (auto* element : elements) {
+    if (element == nullptr) {
+      continue;
+    }
+    if (element->nodeType() == NodeType::RoundCorner) {
+      hasCorner = true;
+    } else if (element->nodeType() == NodeType::Stroke) {
+      hasStroke = true;
+    } else if (element->nodeType() == NodeType::Group &&
+               HasRoundCornerWithStroke(static_cast<Group*>(element)->elements)) {
+      return true;
+    }
+  }
+  return hasCorner && hasStroke;
+}
+
+// The bake needs resolved layout values; skip the extra layout pass when no list mixes a round
+// corner with a stroke (the common case for text/image-heavy documents).
+static bool NeedsStrokeRoundCornerBaking(const Composition* composition,
+                                         std::unordered_set<const Composition*>* visited) {
+  if (composition == nullptr || !visited->insert(composition).second) {
+    return false;
+  }
+  for (auto* layer : composition->layers) {
+    if (layer == nullptr) {
+      continue;
+    }
+    if (HasRoundCornerWithStroke(layer->contents)) {
+      return true;
+    }
+    for (auto* child : layer->children) {
+      if (child != nullptr && HasRoundCornerWithStroke(child->contents)) {
+        return true;
+      }
+    }
+    if (NeedsStrokeRoundCornerBaking(layer->composition, visited)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static void BakeStrokeRoundCornersInComposition(ConvertState* state, Composition* composition,
+                                                std::unordered_set<Composition*>* visited) {
+  if (composition == nullptr || !visited->insert(composition).second) {
+    return;
+  }
+  std::unordered_set<std::string> animatedTargets = {};
+  CollectAnimatedTargets(composition, &animatedTargets);
+  for (auto* layer : composition->layers) {
+    if (layer == nullptr) {
+      continue;
+    }
+    BakeStrokeRoundCornersInElements(state, composition, animatedTargets, &layer->contents,
+                                     tgfx::Matrix::I(), false);
+    for (auto* child : layer->children) {
+      if (child != nullptr) {
+        BakeStrokeRoundCornersInElements(state, composition, animatedTargets, &child->contents,
+                                         tgfx::Matrix::I(), false);
+      }
+    }
+    if (layer->composition != nullptr) {
+      BakeStrokeRoundCornersInComposition(state, layer->composition, visited);
+    }
+  }
+}
+
 std::shared_ptr<PAGXDocument> LegacyPAGImporter::Convert(const std::shared_ptr<pag::File>& file,
                                                          std::vector<PAGExportIssue>* issues) {
   if (file == nullptr) {
@@ -2805,6 +3146,17 @@ std::shared_ptr<PAGXDocument> LegacyPAGImporter::Convert(const std::shared_ptr<p
   // becoming the default timeline. Migrated composition-scoped animations auto-play on top of
   // it, and time-locked children read this timeline as the parent clock.
   EnsureRootAnimation(&state, file.get());
+
+  // Stroke-and-round-corner groups are baked before the document is handed out (see
+  // BakeStrokeRoundCornersInComposition), so the migrated stroke follows the rounded path like
+  // the legacy renderer. The bake reads resolved render positions and sizes, so run the layout
+  // pass first (the scene re-runs it after load; applyLayout is idempotent).
+  std::unordered_set<const Composition*> scannedCompositions = {};
+  if (NeedsStrokeRoundCornerBaking(composition, &scannedCompositions)) {
+    document->applyLayout();
+    std::unordered_set<Composition*> bakedCompositions = {};
+    BakeStrokeRoundCornersInComposition(&state, composition, &bakedCompositions);
+  }
 
   // Editable mapping (spec 7.2): the legacy editable index lists resolve onto the converted
   // nodes; each entry becomes a ViewModel property (text<i> / image<i>) bound to the migrated

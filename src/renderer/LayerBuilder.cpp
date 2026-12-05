@@ -209,12 +209,19 @@ struct LayerTransformState {
   float x = 0;
   float y = 0;
   tgfx::Matrix matrix = tgfx::Matrix::I();
+  tgfx::Matrix3D matrix3D = {};
   tgfx::Point anchor = {0, 0};
   tgfx::Point scale = {1, 1};
   float skew = 0;
   float skewAxis = 0;
   float rotation = 0;
   bool useDecomposed = false;
+  bool useMatrix3D = false;
+
+  void setMatrix3D(const tgfx::Matrix3D& value) {
+    matrix3D = value;
+    useMatrix3D = true;
+  }
 
   bool apply(const std::string& channel, const KeyValue& value, float mix) {
     if (channel == "x") {
@@ -239,6 +246,24 @@ struct LayerTransformState {
         return false;
       }
       matrix = MixTGFXMatrix(matrix, ToTGFX(*v), mix);
+      return true;
+    }
+    if (channel == "matrix3D") {
+      const auto* v = std::get_if<Matrix3D>(&value);
+      if (v == nullptr) {
+        return false;
+      }
+      // 3D matrices mix element-wise (spec 6.2); the previous-frame shadow needs the same mixing
+      // the live layer performs so the motion blur velocity matches the authored keyframes.
+      auto target = ToTGFX3D(*v);
+      for (int row = 0; row < 4; row++) {
+        for (int column = 0; column < 4; column++) {
+          auto from = matrix3D.getRowColumn(row, column);
+          auto to = target.getRowColumn(row, column);
+          target.setRowColumn(row, column, MixFloat(from, to, mix));
+        }
+      }
+      setMatrix3D(target);
       return true;
     }
     // Decomposed channels (spec 6.2): each write updates the decomposed state; the effective
@@ -287,7 +312,13 @@ struct LayerTransformState {
 
   tgfx::Matrix compose() const {
     tgfx::Matrix result = {};
-    if (useDecomposed) {
+    if (useMatrix3D) {
+      // The 2D projection tgfx uses for an affine matrix3D (Layer::matrix): the first two rows
+      // with the translation column. The motion blur only needs this much of the transform.
+      result.setAll(matrix3D.getRowColumn(0, 0), matrix3D.getRowColumn(0, 1),
+                    matrix3D.getRowColumn(0, 3), matrix3D.getRowColumn(1, 0),
+                    matrix3D.getRowColumn(1, 1), matrix3D.getRowColumn(1, 3));
+    } else if (useDecomposed) {
       // Same composition order as BuildGroupMatrix minus the position translation.
       result = tgfx::Matrix::I();
       if (anchor.x != 0 || anchor.y != 0) {
@@ -353,6 +384,9 @@ struct LayerRuntimeTarget : RuntimeTarget {
         }
       }
       layer->setMatrix3D(target);
+      // Keep the shadow state in step: the motion blur composes both its current and previous
+      // transforms from these states.
+      current.setMatrix3D(target);
       return true;
     }
     if (current.apply(channel, value, mix)) {
@@ -443,6 +477,8 @@ struct LayerRuntimeTarget : RuntimeTarget {
     current.y = y;
     current.matrix = matrix;
     current.useDecomposed = false;
+    current.matrix3D = tgfx::Matrix3D(matrix);
+    current.useMatrix3D = false;
     previous = current;
     baseline = current;
   }
@@ -777,7 +813,10 @@ struct PathMaskRuntimeTarget : RuntimeTarget {
   size_t slot = 0;
 
   bool apply(const std::string& channel, const KeyValue& value, float mix) override {
-    if (channel == "path" && state != nullptr && slot < state->entries.size()) {
+    if (state == nullptr || slot >= state->entries.size()) {
+      return RuntimeTarget::apply(channel, value, mix);
+    }
+    if (channel == "path") {
       // Whole-path values may be the evaluator's thread-local interpolation scratch; converting
       // to tgfx here copies the data out before the next evaluation reuses the scratch.
       (void)mix;
@@ -789,11 +828,23 @@ struct PathMaskRuntimeTarget : RuntimeTarget {
       state->rebuild();
       return true;
     }
+    if (channel == "expansion") {
+      const auto* v = std::get_if<float>(&value);
+      auto* maskPath = state->entries[slot].node;
+      if (v == nullptr || maskPath == nullptr) {
+        return false;
+      }
+      // Expansion only scales the cached geometry, so the combined mask must be rebuilt exactly
+      // like a path write.
+      maskPath->expansion = MixFloat(maskPath->expansion, *v, mix);
+      state->rebuild();
+      return true;
+    }
     return RuntimeTarget::apply(channel, value, mix);
   }
 
   bool hasWriter(const std::string& channel) const override {
-    if (channel == "path") {
+    if (channel == "path" || channel == "expansion") {
       return true;
     }
     return RuntimeTarget::hasWriter(channel);

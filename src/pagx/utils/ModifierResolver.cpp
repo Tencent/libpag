@@ -562,6 +562,23 @@ static Group* MakeCopyGroup(PAGXDocument* doc, const std::vector<Element*>& body
 // resolve()
 //==============================================================================
 
+tgfx::Path ModifierResolver::BuildPrimitivePath(const Element* element) {
+  if (element == nullptr) {
+    return {};
+  }
+  return PrimitiveToTGFXPath(element);
+}
+
+Element* ModifierResolver::makePathElement(const tgfx::Path& path) const {
+  return makePathFromData(MakePathDataFromTGFX(_doc, path));
+}
+
+PathData* ModifierResolver::makePathData(const tgfx::Path& path, const std::string& id) const {
+  auto* data = _doc->makeNode<PathData>(id);
+  AppendPathDataFromTGFX(data, path);
+  return data;
+}
+
 std::vector<Element*> ModifierResolver::resolve(const std::vector<Element*>& elements) {
   std::vector<Element*> output;
   output.reserve(elements.size());

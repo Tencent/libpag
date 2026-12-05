@@ -41,9 +41,9 @@ static int64_t DurationMicros(const Animation* animation) {
 // Returns true for the channels that make up a layer's 2D transform. These are the channels a
 // motion-blurred layer must also sample at the previous frame.
 static bool IsLayerTransformChannel(const std::string& name) {
-  return name == "x" || name == "y" || name == "matrix" || name == "anchor.x" ||
-         name == "anchor.y" || name == "scale.x" || name == "scale.y" || name == "skew" ||
-         name == "skewAxis" || name == "rotation";
+  return name == "x" || name == "y" || name == "matrix" || name == "matrix3D" ||
+         name == "anchor.x" || name == "anchor.y" || name == "scale.x" || name == "scale.y" ||
+         name == "skew" || name == "skewAxis" || name == "rotation";
 }
 
 // Evaluates the given animation at the given microsecond time and writes the results into the
