@@ -970,6 +970,19 @@ void MigrateDisplacementMapEffectAnimation(pag::DisplacementMapEffect* effect, f
   }
 }
 
+// The layer opacity does not take part in the geometric transform, so parented layers (whose
+// geometry is baked into a matrix3D channel) still emit it as its own alpha channel.
+void MigrateLayerOpacityAnimation(pag::Transform2D* transform, float frameRate,
+                                  PAGXDocument* document, AnimationObject* object) {
+  if (transform == nullptr || transform->opacity == nullptr || !transform->opacity->animatable()) {
+    return;
+  }
+  auto* channel = document->makeNode<TypedChannel<float>>();
+  channel->name = "alpha";
+  ConvertOpacityChannel(transform->opacity, frameRate, channel);
+  object->channels.push_back(channel);
+}
+
 // Public entry used by LegacyPAGImporter: migrates one legacy layer's Transform2D animation
 // into channels on the given object (target = the layer's converted id).
 void MigrateTransform2DAnimation(pag::Transform2D* transform, float frameRate,
@@ -1005,12 +1018,7 @@ void MigrateTransform2DAnimation(pag::Transform2D* transform, float frameRate,
     ConvertFloatChannel(transform->rotation, frameRate, channel);
     object->channels.push_back(channel);
   }
-  if (transform->opacity != nullptr && transform->opacity->animatable()) {
-    auto* channel = document->makeNode<TypedChannel<float>>();
-    channel->name = "alpha";
-    ConvertOpacityChannel(transform->opacity, frameRate, channel);
-    object->channels.push_back(channel);
-  }
+  MigrateLayerOpacityAnimation(transform, frameRate, document, object);
 }
 
 // Returns true when any sibling in the containing composition uses this layer as its track

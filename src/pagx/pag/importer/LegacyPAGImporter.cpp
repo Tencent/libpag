@@ -84,6 +84,8 @@ void MigrateRangeSelectorAnimation(pag::TextRangeSelector* legacy, float frameRa
                                    PAGXDocument* document, AnimationObject* object);
 void MigrateTransform2DAnimation(pag::Transform2D* transform, float frameRate,
                                  PAGXDocument* document, AnimationObject* object);
+void MigrateLayerOpacityAnimation(pag::Transform2D* transform, float frameRate,
+                                  PAGXDocument* document, AnimationObject* object);
 void MigrateLayerVisibility(pag::Layer* legacyLayer, PAGXDocument* document,
                             AnimationObject* object);
 void MigrateGroupTransformAnimation(pag::ShapeTransform* transform, float frameRate,
@@ -1542,8 +1544,10 @@ AnimationObject* MigrateLayerAnimation(ConvertState* state, pag::Layer* legacyLa
   object->target = LegacyLayerTargetId(legacyLayer);
   if (legacyLayer->parent != nullptr) {
     // Parented layers bake the whole transform chain into matrix3D (the decomposed channels
-    // would animate in the wrong space after flattening); alpha/visible stay decomposed.
+    // would animate in the wrong space after flattening); opacity is not geometric, so it stays
+    // its own alpha channel, and visibility stays decomposed as well.
     BakeParentedMatrixAnimation(state, legacyLayer, frameRate, object);
+    MigrateLayerOpacityAnimation(legacyLayer->transform, frameRate, state->document, object);
   } else {
     MigrateTransform2DAnimation(legacyLayer->transform, frameRate, state->document, object);
   }

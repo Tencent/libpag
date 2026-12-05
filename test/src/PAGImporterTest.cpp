@@ -3303,6 +3303,76 @@ PAGX_TEST(PAGImporterTest, LegacyStrokeRoundCornersAreBaked) {
   }
 }
 
+static void CollectParentedOpacityLayers(pag::Composition* composition, std::vector<int>* ids) {
+  if (composition == nullptr || composition->type() != pag::CompositionType::Vector) {
+    return;
+  }
+  for (auto* layer : static_cast<pag::VectorComposition*>(composition)->layers) {
+    if (layer == nullptr) {
+      continue;
+    }
+    if (layer->parent != nullptr && layer->transform != nullptr &&
+        layer->transform->opacity != nullptr && layer->transform->opacity->animatable()) {
+      ids->push_back(layer->uniqueID);
+    }
+    if (layer->type() == pag::LayerType::PreCompose) {
+      CollectParentedOpacityLayers(static_cast<pag::PreComposeLayer*>(layer)->composition, ids);
+    }
+  }
+}
+
+PAGX_TEST(PAGImporterTest, ParentedLayersKeepAnimatedOpacity) {
+  // A parented layer folds its whole transform chain into a matrix3D channel. Opacity is not part
+  // of that geometry, so it must still be migrated as its own alpha channel; dropping it froze
+  // track matte sources at their authored alpha (LogoMipmap's matte stayed fully transparent and
+  // hid the white ring its owner draws through it).
+  const std::string legacyPath = pag::ProjectPath::Absolute("resources/filter/LogoMipmap.pag");
+  auto file = pag::File::Load(legacyPath);
+  if (file == nullptr) {
+    GTEST_SKIP() << "legacy sample missing: " << legacyPath;
+  }
+  auto* rootLayer = file->getRootLayer();
+  ASSERT_TRUE(rootLayer != nullptr);
+  std::vector<int> ids = {};
+  CollectParentedOpacityLayers(rootLayer->composition, &ids);
+  if (ids.empty()) {
+    GTEST_SKIP() << "sample has no parented layer with animated opacity";
+  }
+  std::vector<PAGExportIssue> issues = {};
+  auto doc = LegacyPAGImporter::Convert(file, &issues);
+  ASSERT_TRUE(doc != nullptr);
+  int checked = 0;
+  for (auto id : ids) {
+    auto target = std::string("pag-legacy-") + std::to_string(id);
+    AnimationObject* matched = nullptr;
+    for (auto& node : doc->nodes) {
+      if (node->nodeType() != NodeType::Animation) {
+        continue;
+      }
+      for (auto* object : static_cast<Animation*>(node.get())->objects) {
+        if (object != nullptr && object->target == target) {
+          matched = object;
+        }
+      }
+    }
+    // Some layers (guides, inactive sources) are not migrated at all; only the migrated ones must
+    // keep both channels.
+    if (matched == nullptr) {
+      continue;
+    }
+    checked++;
+    bool hasMatrix = false;
+    bool hasAlpha = false;
+    for (auto* channel : matched->channels) {
+      hasMatrix = hasMatrix || channel->name == "matrix3D";
+      hasAlpha = hasAlpha || channel->name == "alpha";
+    }
+    EXPECT_TRUE(hasMatrix) << target << " lost its baked matrix3D";
+    EXPECT_TRUE(hasAlpha) << target << " lost its animated opacity";
+  }
+  EXPECT_GT(checked, 0);
+}
+
 PAGX_TEST(PAGImporterTest, LegacyImporterKeyframeSmoke) {
   // P3-5 keyframe migration smoke: a legacy animated file (blend sample carries animated
   // transforms) converts with its keyframes migrated into composition-scoped animation
