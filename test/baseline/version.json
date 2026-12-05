@@ -8547,6 +8547,9 @@
         "RenderWebpFormat": "60a88e548",
         "RenderXPathLayer": "60a88e548"
     },
+    "PAGXLayerRoleTest": {
+        "show_roles": "1543f27c4"
+    },
     "PAGXRuntimeTest": {
         "AdvanceRendersDistinctFrames_0": "60a88e548",
         "AdvanceRendersDistinctFrames_1": "60a88e548",
