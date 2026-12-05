@@ -67,8 +67,17 @@ static tgfx::Matrix ComputeGroupMatrix(const Group* group) {
   return matrix;
 }
 
+static constexpr int32_t ELLIPSIS_CHAR = 0x2026;
+
 static bool CompareByCluster(const ShapedGlyph& a, const ShapedGlyph& b) {
   return a.cluster < b.cluster;
+}
+
+// CSS hanging white space: a space or tab at the end of a line never pushes the line past the box.
+// U+3000 (CJK IDEOGRAPHIC SPACE) is excluded because CSS treats it as a regular glyph that does
+// contribute to overflow.
+static bool IsHangableWhitespace(int32_t unichar) {
+  return unichar == ' ' || unichar == '\t';
 }
 
 // Returns true when the typeface's own style already provides an italic/oblique slant. fauxItalic
@@ -127,6 +136,15 @@ class TextLayoutContext {
     float xOffset = 0;
     float yOffset = 0;
     uint8_t bidiLevel = 0;
+    // Set on the glyphs overflow="ellipsis" appends to a cut line. They stand for no source text.
+    bool isEllipsis = false;
+  };
+
+  // The primary font and the letter spacing a Text was shaped with, used to shape an ellipsis in
+  // the same style.
+  struct ShapingStyle {
+    tgfx::Font font = {};
+    float letterSpacing = 0;
   };
 
   struct LineInfo {
@@ -369,6 +387,9 @@ class TextLayoutContext {
       result.bounds = Rect::MakeXYWH(0, anchorY, totalColumnWidth, maxColumnHeight);
     } else {
       auto lines = layoutLines(allGlyphs, params);
+      if (params.overflow == Overflow::Ellipsis) {
+        truncateOverflowingLines(lines, params, paragraphRTL);
+      }
       buildTextBlobWithLayout(params, lines, result, paragraphRTL);
       float maxLineWidth = 0;
       float totalHeight = 0;
@@ -424,6 +445,7 @@ class TextLayoutContext {
     float effectiveLetterSpacing =
         (glyph.letterSpacing + glyph.tracking * glyph.fontSize / 1000.0f) * textScale;
     bool hasLetterSpacing = !FloatNearlyEqual(effectiveLetterSpacing, 0.0f);
+    shapingStyles_[text] = {primaryFont, effectiveLetterSpacing};
 
     // Collect newline and tab positions, then shape non-special segments.
     std::vector<TextSegment> segments = {};
@@ -549,9 +571,8 @@ class TextLayoutContext {
       // even when it exceeds boxWidth. The wrap only fires when the next non-whitespace glyph
       // pushes the line past boxWidth. Matches Chromium / WebKit / Gecko behaviour so HTML
       // exporter output aligns with PAGX native rendering without any browser-specific
-      // workarounds. U+3000 (CJK IDEOGRAPHIC SPACE) is excluded because CSS treats it as a
-      // regular glyph that *does* contribute to overflow.
-      bool currentIsHangableWhitespace = (glyph.unichar == ' ' || glyph.unichar == '\t');
+      // workarounds.
+      bool currentIsHangableWhitespace = IsHangableWhitespace(glyph.unichar);
 
       // Auto-wrap check
       if (doWrap && !currentLine->glyphs.empty() && glyphEndX > params.boxWidth &&
@@ -773,6 +794,148 @@ class TextLayoutContext {
     }
   }
 
+  // Text that does not wrap is cut line by line; wrapped text only when it typesets to one line,
+  // since a wrapped line only overflows when a single cluster is wider than the box.
+  void truncateOverflowingLines(std::vector<LineInfo>& lines, const TextLayoutParams& params,
+                                bool paragraphRTL) {
+    if (std::isnan(params.boxWidth)) {
+      return;
+    }
+    bool wraps = params.wordWrap && params.boxWidth > 0;
+    if (wraps && lines.size() > 1) {
+      return;
+    }
+    uint8_t ellipsisLevel = paragraphRTL ? 1 : 0;
+    for (auto& line : lines) {
+      if (!line.glyphs.empty() && ContentWidth(line) > params.boxWidth) {
+        truncateLine(line, params.boxWidth, ellipsisLevel);
+      }
+    }
+  }
+
+  // Trailing spaces and tabs hang outside the box as they do when lines wrap, so they never make a
+  // line overflow.
+  static float ContentWidth(const LineInfo& line) {
+    const auto& glyphs = line.glyphs;
+    size_t end = glyphs.size();
+    while (end > 0 && IsHangableWhitespace(glyphs[end - 1].unichar)) {
+      end--;
+    }
+    if (end == glyphs.size()) {
+      return line.width;
+    }
+    if (end == 0) {
+      return 0.0f;
+    }
+    float pen = 0;
+    for (size_t i = 0; i + 1 < end; i++) {
+      pen += glyphs[i].squashedAdvance + glyphs[i].letterSpacing;
+    }
+    return pen + glyphs[end - 1].squashedAdvance;
+  }
+
+  // Tab glyphs carry no cluster of their own, so they never join the cluster of a neighbor.
+  static bool InSameCluster(const GlyphInfo& a, const GlyphInfo& b) {
+    return a.sourceText == b.sourceText && a.cluster == b.cluster && a.unichar != '\t' &&
+           b.unichar != '\t';
+  }
+
+  static size_t PreviousClusterStart(const std::vector<GlyphInfo>& glyphs, size_t end) {
+    size_t start = end - 1;
+    while (start > 0 && InSameCluster(glyphs[start - 1], glyphs[start])) {
+      start--;
+    }
+    return start;
+  }
+
+  // Returns the right edge of glyphs laid out one after another from the pen position x, adding
+  // the same increments as the final layout so that a fit test agrees with it bit for bit.
+  static float AppendedWidth(float x, const std::vector<GlyphInfo>& glyphs) {
+    float right = x;
+    for (const auto& glyph : glyphs) {
+      right = x + glyph.squashedAdvance;
+      x += glyph.squashedAdvance + glyph.letterSpacing;
+    }
+    return right;
+  }
+
+  // Keeps the longest run of whole clusters that leaves room for the ellipsis, without white space
+  // at its end, and appends the ellipsis in the style of the last kept glyph's Text, or of the
+  // first glyph's Text when nothing fits. The kept glyphs stay where they were laid out.
+  void truncateLine(LineInfo& line, float boxWidth, uint8_t ellipsisLevel) {
+    auto& glyphs = line.glyphs;
+    std::vector<float> pens(glyphs.size() + 1, 0.0f);
+    for (size_t i = 0; i < glyphs.size(); i++) {
+      pens[i + 1] = pens[i] + (glyphs[i].squashedAdvance + glyphs[i].letterSpacing);
+    }
+    size_t kept = glyphs.size();
+    const std::vector<GlyphInfo>* ellipsis = nullptr;
+    do {
+      kept = PreviousClusterStart(glyphs, kept);
+      while (kept > 0 && LineBreaker::IsWhitespace(glyphs[kept - 1].unichar)) {
+        kept--;
+      }
+      auto* styleText = kept > 0 ? glyphs[kept - 1].sourceText : glyphs.front().sourceText;
+      ellipsis = &ellipsisGlyphs(styleText, ellipsisLevel);
+    } while (kept > 0 && AppendedWidth(pens[kept], *ellipsis) > boxWidth);
+    glyphs.resize(kept);
+    float x = pens[kept];
+    for (auto glyph : *ellipsis) {
+      glyph.xPosition = x;
+      x += glyph.squashedAdvance + glyph.letterSpacing;
+      glyphs.push_back(glyph);
+    }
+    line.width = AppendedWidth(pens[kept], *ellipsis);
+  }
+
+  // The ellipsis is U+2026 in the Text's own font, or three full stops when that font lacks it,
+  // shaped through the same font fallback as the text itself.
+  const std::vector<GlyphInfo>& ellipsisGlyphs(Text* text, uint8_t bidiLevel) {
+    auto cached = ellipsisGlyphs_.find(text);
+    if (cached != ellipsisGlyphs_.end()) {
+      return cached->second;
+    }
+    auto& glyphs = ellipsisGlyphs_[text];
+    auto style = shapingStyles_.find(text);
+    if (style == shapingStyles_.end()) {
+      return glyphs;
+    }
+    const auto& font = style->second.font;
+    bool hasEllipsis = font.getGlyphID(ELLIPSIS_CHAR) != 0;
+    int32_t unichar = hasEllipsis ? ELLIPSIS_CHAR : '.';
+    auto content = hasEllipsis ? tgfx::UTF::ToUTF8(ELLIPSIS_CHAR) : std::string("...");
+    bool rtl = (bidiLevel & 1) != 0;
+    auto shapedGlyphs = TextShaper::Shape(content, font, *layoutContext_, false, rtl);
+    if (rtl) {
+      std::sort(shapedGlyphs.begin(), shapedGlyphs.end(), CompareByCluster);
+    }
+    for (auto& shaped : shapedGlyphs) {
+      if (shaped.glyphID == 0) {
+        continue;
+      }
+      auto metrics = GetFontMetrics(shaped.font);
+      GlyphInfo info = {};
+      info.glyphID = shaped.glyphID;
+      info.font = shaped.font;
+      info.advance = shaped.xAdvance;
+      info.squashedAdvance = shaped.xAdvance;
+      info.unichar = unichar;
+      info.fontSize = font.getSize();
+      info.ascent = metrics.ascent;
+      info.descent = metrics.descent;
+      info.fontLineHeight =
+          std::max(0.0f, fabsf(metrics.ascent) + metrics.descent + metrics.leading);
+      info.letterSpacing = style->second.letterSpacing;
+      info.sourceText = text;
+      info.xOffset = shaped.xOffset;
+      info.yOffset = shaped.yOffset;
+      info.bidiLevel = bidiLevel;
+      info.isEllipsis = true;
+      glyphs.push_back(info);
+    }
+    return glyphs;
+  }
+
   // Build TextLayoutGlyphRun lists from positioned glyph data, grouping consecutive same-font
   // glyphs into runs. This produces the canonical layout output format used by FontEmbedder and
   // GlyphRunRenderer.
@@ -901,7 +1064,7 @@ class TextLayoutContext {
                                  float lineWidth, TextLayoutResult& result) {
     std::unordered_map<Text*, std::pair<uint32_t, uint32_t>> perTextClusterRange;
     for (auto& g : line.glyphs) {
-      if (g.unichar == '\n' || g.unichar == '\t' || g.sourceText == nullptr) {
+      if (g.unichar == '\n' || g.unichar == '\t' || g.sourceText == nullptr || g.isEllipsis) {
         continue;
       }
       auto rangeIt = perTextClusterRange.find(g.sourceText);
@@ -1763,6 +1926,8 @@ class TextLayoutContext {
 
   LayoutContext* layoutContext_ = nullptr;
   std::unordered_map<Text*, std::string> glyphContent_ = {};
+  std::unordered_map<Text*, ShapingStyle> shapingStyles_ = {};
+  std::unordered_map<Text*, std::vector<GlyphInfo>> ellipsisGlyphs_ = {};
 };
 
 Rect TextLayoutResult::getTextBounds(Text* text) const {

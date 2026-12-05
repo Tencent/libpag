@@ -221,7 +221,7 @@ DEFINE_ENUM_CONVERSION(WritingMode, WritingMode::Horizontal,
                        {WritingMode::Horizontal, "horizontal"}, {WritingMode::Vertical, "vertical"})
 
 DEFINE_ENUM_CONVERSION(Overflow, Overflow::Visible, {Overflow::Visible, "visible"},
-                       {Overflow::Hidden, "hidden"})
+                       {Overflow::Hidden, "hidden"}, {Overflow::Ellipsis, "ellipsis"})
 
 // LayerRole is matched case-insensitively: role names are short identifiers that authors and
 // generators spell in either case ('slot' / 'Slot'), and the value is not referenced by id

@@ -1,0 +1,50 @@
+<pagx width="320" height="360">
+  <Layer id="cutLayer" width="320" height="40">
+    <Rectangle left="10" top="4" width="130" height="32"/>
+    <Fill color="#E5E7EB"/>
+    <TextBox id="cutBox" left="10" top="6" width="130" wordWrap="false" overflow="ellipsis">
+      <Text id="cut" text="The quick brown fox jumps over the lazy dog" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="visibleLayer" top="40" width="320" height="40">
+    <Rectangle left="10" top="4" width="130" height="32"/>
+    <Fill color="#E5E7EB"/>
+    <TextBox id="visibleBox" left="10" top="6" width="130" wordWrap="false">
+      <Text id="visible" text="The quick brown fox jumps over the lazy dog" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="narrowLayer" top="80" width="320" height="40">
+    <Rectangle left="10" top="4" width="10" height="32"/>
+    <Fill color="#E5E7EB"/>
+    <TextBox id="narrowBox" left="10" top="6" width="10" wordWrap="false" overflow="ellipsis">
+      <Text id="narrow" text="The quick brown fox jumps over the lazy dog" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="cjkLayer" top="120" width="320" height="40">
+    <Rectangle left="10" top="4" width="130" height="32"/>
+    <Fill color="#E5E7EB"/>
+    <TextBox id="cjkBox" left="10" top="6" width="130" wordWrap="false" overflow="ellipsis">
+      <Text id="cjk" text="敏捷的棕色狐狸跳过了懒狗" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="linesLayer" top="160" width="320" height="100">
+    <Rectangle left="10" top="4" width="130" height="92"/>
+    <Fill color="#E5E7EB"/>
+    <TextBox id="linesBox" left="10" top="6" width="130" wordWrap="false" overflow="ellipsis">
+      <Text id="lines" text="The quick brown fox&#10;lazy dog&#10;jumps over the lazy dog" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="wrappedLayer" top="260" width="320" height="100">
+    <Rectangle left="10" top="4" width="10" height="92"/>
+    <Fill color="#E5E7EB"/>
+    <TextBox id="wrappedBox" left="10" top="6" width="10" overflow="ellipsis">
+      <Text id="wrapped" text="敏捷的" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+</pagx>

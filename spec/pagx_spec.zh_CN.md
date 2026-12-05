@@ -2026,7 +2026,7 @@ TextBox 是**仅参与预排版**的节点：它在渲染前的排版阶段被�
 | `writingMode` | WritingMode | horizontal | 排版方向（见下方） |
 | `lineHeight` | float | 0 | 行高（像素值）。0 表示自动（根据字体 metrics 计算：ascent + descent + leading）。遵循 CSS Writing Modes 的逻辑属性惯例，竖排模式下控制列宽 |
 | `wordWrap` | bool | true | 是否启用自动换行，在盒子宽度边界（横排）或高度边界（竖排）处换行。当该维度为 NaN 时无效果 |
-| `overflow` | Overflow | visible | 文本超出盒子高度（横排）或宽度（竖排）时的溢出行为。当该维度为 NaN 时无效果 |
+| `overflow` | Overflow | visible | 文本超出盒子边界时的溢出行为（见下方 Overflow 表） |
 
 TextBox 继承 Group 的所有属性（`position`、`anchor`、`rotation`、`scale`、`skew`、`skewAxis`、`alpha`、`padding`）和约束属性（见 §4.3）。TextBox 的 `width`/`height` 默认为 NaN（无边界，自动尺寸）；NaN 表示该维度上无边界，可能导致 `wordWrap` 或 `overflow` 无效果。`padding` 属性内缩文本排版区域和非 Text 子元素的约束参考系。`position` 属性指定文本区域左上角在父坐标系中的坐标。推荐使用约束属性（`left`/`top`）进行定位——设置约束属性时，`position` 由约束系统自动计算。
 
@@ -2062,6 +2062,16 @@ TextBox 继承 Group 的所有属性（`position`、`anchor`、`rotation`、`sca
 |------|------|
 | `visible` | 超出盒子边界的文本仍然渲染（默认） |
 | `hidden` | 超出盒子高度（横排）或宽度（竖排）的整行/整列被丢弃，不会显示被截断的半行/半列。当该维度为 NaN 时无效果 |
+| `ellipsis` | 横排时：(1) 不换行或单行文本宽度超过盒子宽度，截断并在行尾显示省略号"…"；(2) 换行且盒子高度确定时，丢弃超出高度的行（同 `hidden`），若有行被丢弃，最后一个可见行截断并在行尾显示省略号。盒子宽度为 NaN 时无效果。竖排时等同 `hidden` |
+
+`ellipsis` 的截断规则：
+
+1. **截断点**：不换行的文本逐行判断，换行的文本只有一行时判断这一行，宽度超过盒子宽度就截断；行尾的空格与制表符悬挂在盒子之外，不计入行宽。截断时从行尾向前逐个字素簇移除，直到"保留内容宽度 + 省略号宽度 ≤ 盒子宽度"；保留内容末尾的空白一并移除。盒子宽度连一个省略号都放不下时，只显示省略号（可能超出盒子，不再截断）。
+2. **省略号字形**：U+2026，按最后一个保留字形所在 Text 的字体、字号、字距、填充/描边绘制；该字体没有 U+2026 时，用三个 U+002E。保留内容为空时，用该行第一个字形所在 Text 的样式。
+3. **对齐**：截断后的行按 `textAlign` 对齐；`justify` 对截断行按 `start` 处理。
+4. **RTL**：省略号放在行的逻辑末尾（视觉左侧），截断从逻辑末尾开始。
+5. **与绑定的关系**：文本通道被 ViewModel 或动画修改后，排版重新执行，截断随之重新计算。
+6. **嵌入字形**：`pagx embed` 生成 GlyphRun 时按当时的文本计算截断结果写入；之后修改文本会回退到运行时排版。
 
 #### 6.5.7 富文本
 
@@ -3041,7 +3051,7 @@ Layer / Group
 | **ParagraphAlign** | `near`, `middle`, `far` |
 | **WritingMode** | `horizontal`, `vertical` |
 | **RepeaterOrder** | `belowOriginal`, `aboveOriginal` |
-| **Overflow** | `visible`, `hidden` |
+| **Overflow** | `visible`, `hidden`, `ellipsis` |
 
 ### 动画相关
 

@@ -549,7 +549,7 @@ TextBox inherits all constraint attributes from Group. For TextBox, `width`/`hei
 | `writingMode` | WritingMode | horizontal | Layout direction (horizontal or vertical CJK) |
 | `lineHeight` | float | 0 | Line height in pixels (0 = auto from font metrics; in vertical mode controls column width) |
 | `wordWrap` | bool | true | Auto word wrapping at box boundary (no effect when dimension is NaN) |
-| `overflow` | Overflow | visible | Overflow behavior for lines/columns exceeding box bounds |
+| `overflow` | Overflow | visible | Overflow behavior for text exceeding box bounds: `hidden` drops lines/columns past the box; `ellipsis` (horizontal, needs a box width) cuts a line wider than the box, or the last line kept when lines are dropped, and ends it with "…" |
 
 ---
 
@@ -621,7 +621,7 @@ Path `data` uses SVG `<path d="...">` syntax exactly. Uppercase = absolute, lowe
 | **TextAnchor** | `start`, `center`, `end` |
 | **TextBaseline** | `lineBox`, `alphabetic` |
 | **ParagraphAlign** | `near`, `middle`, `far` |
-| **Overflow** | `visible`, `hidden` |
+| **Overflow** | `visible`, `hidden`, `ellipsis` |
 | **WritingMode** | `horizontal`, `vertical` |
 | **RepeaterOrder** | `belowOriginal`, `aboveOriginal` |
 

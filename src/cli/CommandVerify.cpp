@@ -104,6 +104,13 @@ struct VerifyDiagnostic {
   std::string message;
 };
 
+// A finding that does not fail verification: printed to stderr ordered by line, and kept out of
+// the exit code and the JSON diagnostics.
+struct VerifyWarning {
+  int line = 0;
+  std::string message;
+};
+
 struct VerifyOptions {
   std::string inputFile;
   std::string id;
@@ -1738,9 +1745,32 @@ static void DetectSizeIgnoredForRectOrEllipse(const LayoutNode* node, const Size
   }
 }
 
+// A TextBox typesets without a width bound unless its width is authored, a percentage, or set by
+// opposite-edge constraints (see TextBox::updateLayout), so overflow="ellipsis" never cuts it.
+static void DetectEllipsisWithoutWidth(const TextBox* textBox,
+                                       std::vector<VerifyWarning>& warnings) {
+  if (textBox->overflow != Overflow::Ellipsis) {
+    return;
+  }
+  bool hasWidth = !std::isnan(textBox->width) || !std::isnan(textBox->percentWidth) ||
+                  (!std::isnan(textBox->left) && !std::isnan(textBox->right));
+  if (hasWidth) {
+    return;
+  }
+  std::string description = "TextBox";
+  if (!textBox->id.empty()) {
+    description += " \"" + textBox->id + "\"";
+  }
+  warnings.push_back({textBox->sourceLine,
+                      "ELLIPSIS_NO_WIDTH: " + description +
+                          " has overflow=\"ellipsis\" but no width, so its text is never cut. Fix: "
+                          "give it a width, a percentage width or left and right constraints"});
+}
+
 static void RunStaticDetectionOnElements(const std::vector<Element*>& elements,
                                          const LineNodeMap& lineNodeMap,
-                                         std::vector<VerifyDiagnostic>& diagnostics) {
+                                         std::vector<VerifyDiagnostic>& diagnostics,
+                                         std::vector<VerifyWarning>& warnings) {
   DetectMergeableGroups(elements, lineNodeMap, diagnostics);
   DetectPainterLeak(elements, diagnostics);
   DetectRedundantFirstChildGroup(elements, diagnostics);
@@ -1761,11 +1791,12 @@ static void RunStaticDetectionOnElements(const std::vector<Element*>& elements,
     if (type == NodeType::Group) {
       auto* group = static_cast<const Group*>(element);
       DetectEmptyGroup(group, diagnostics);
-      RunStaticDetectionOnElements(group->elements, lineNodeMap, diagnostics);
+      RunStaticDetectionOnElements(group->elements, lineNodeMap, diagnostics, warnings);
     } else if (type == NodeType::TextBox) {
       auto* textBox = static_cast<const TextBox*>(element);
       DetectEmptyGroup(textBox, diagnostics);
-      RunStaticDetectionOnElements(textBox->elements, lineNodeMap, diagnostics);
+      DetectEllipsisWithoutWidth(textBox, warnings);
+      RunStaticDetectionOnElements(textBox->elements, lineNodeMap, diagnostics, warnings);
     } else if (type == NodeType::Stroke) {
       auto* stroke = static_cast<const Stroke*>(element);
       DetectZeroStrokeWidth(stroke, diagnostics);
@@ -1780,6 +1811,7 @@ static void RunStaticDetectionOnElements(const std::vector<Element*>& elements,
 static void RunStaticDetectionOnLayer(const Layer* layer, float canvasWidth, float canvasHeight,
                                       bool parentHasLayout, const LineNodeMap& lineNodeMap,
                                       std::vector<VerifyDiagnostic>& diagnostics,
+                                      std::vector<VerifyWarning>& warnings,
                                       bool isMaskLayer = false) {
   DetectEmptyLayer(layer, parentHasLayout, diagnostics);
   DetectFullCanvasClipMask(layer, canvasWidth, canvasHeight, diagnostics);
@@ -1813,12 +1845,12 @@ static void RunStaticDetectionOnLayer(const Layer* layer, float canvasWidth, flo
     }
   }
 
-  RunStaticDetectionOnElements(layer->contents, lineNodeMap, diagnostics);
+  RunStaticDetectionOnElements(layer->contents, lineNodeMap, diagnostics, warnings);
 
   bool thisHasLayout = layer->layout != LayoutMode::None;
   for (auto* child : layer->children) {
     RunStaticDetectionOnLayer(child, canvasWidth, canvasHeight, thisHasLayout, lineNodeMap,
-                              diagnostics, /*isMaskLayer=*/child == layer->mask);
+                              diagnostics, warnings, /*isMaskLayer=*/child == layer->mask);
   }
 }
 
@@ -1868,6 +1900,7 @@ static void WarnUnsupportedImageFormats(const PAGXDocument* doc) {
 
 static void RunStaticDetection(const PAGXDocument* doc, const LineNodeMap& lineNodeMap,
                                std::vector<VerifyDiagnostic>& diagnostics,
+                               std::vector<VerifyWarning>& warnings,
                                const Layer* targetLayer = nullptr) {
   if (targetLayer == nullptr) {
     DetectUnreferencedResources(doc, diagnostics);
@@ -1879,11 +1912,12 @@ static void RunStaticDetection(const PAGXDocument* doc, const LineNodeMap& lineN
     // does not run at root level.
     DetectMergeableAdjacentLayers(doc->layers, false, false, diagnostics);
     for (auto* layer : doc->layers) {
-      RunStaticDetectionOnLayer(layer, doc->width, doc->height, false, lineNodeMap, diagnostics);
+      RunStaticDetectionOnLayer(layer, doc->width, doc->height, false, lineNodeMap, diagnostics,
+                                warnings);
     }
   } else {
-    RunStaticDetectionOnLayer(targetLayer, doc->width, doc->height, false, lineNodeMap,
-                              diagnostics);
+    RunStaticDetectionOnLayer(targetLayer, doc->width, doc->height, false, lineNodeMap, diagnostics,
+                              warnings);
   }
 
   for (const auto& err : doc->errors) {
@@ -1923,15 +1957,6 @@ struct RoleOccurrence {
   int line = 0;
   bool aligned = true;
 };
-
-struct RoleWarning {
-  int line = 0;
-  std::string message;
-};
-
-static bool CompareRoleWarningsByLine(const RoleWarning& a, const RoleWarning& b) {
-  return a.line < b.line;
-}
 
 // A native view laid over a slot is an axis-aligned box, so the transform of the slot and of each
 // ancestor may only translate and scale uniformly.
@@ -2026,7 +2051,7 @@ static std::vector<std::string> GetIgnoredRoleAttributes(const Layer* layer) {
 
 static void DetectRoleLayerProblems(const Layer* layer, int line, bool aligned,
                                     std::vector<VerifyDiagnostic>& diagnostics,
-                                    std::vector<RoleWarning>& warnings) {
+                                    std::vector<VerifyWarning>& warnings) {
   auto description = DescribeRoleLayer(layer);
   if (layer->id.empty()) {
     AddDiagnostic(diagnostics, line,
@@ -2097,6 +2122,7 @@ static void DetectDuplicateRoleIds(const std::vector<RoleOccurrence>& occurrence
 }
 
 static void RunRoleDetection(const PAGXDocument* doc, std::vector<VerifyDiagnostic>& diagnostics,
+                             std::vector<VerifyWarning>& warnings,
                              const Layer* targetLayer = nullptr) {
   std::vector<RoleOccurrence> occurrences = {};
   std::vector<const Composition*> compositionPath = {};
@@ -2119,16 +2145,11 @@ static void RunRoleDetection(const PAGXDocument* doc, std::vector<VerifyDiagnost
       result.first->second.aligned = result.first->second.aligned && occurrence.aligned;
     }
   }
-  std::vector<RoleWarning> warnings = {};
   for (auto* layer : layers) {
     const auto& occurrence = firstOccurrences[layer];
     DetectRoleLayerProblems(layer, occurrence.line, occurrence.aligned, diagnostics, warnings);
   }
   DetectDuplicateRoleIds(occurrences, diagnostics);
-  std::stable_sort(warnings.begin(), warnings.end(), CompareRoleWarningsByLine);
-  for (const auto& warning : warnings) {
-    std::cerr << "pagx verify: warning: line " << warning.line << ": " << warning.message << "\n";
-  }
 }
 
 // ============================================================================
@@ -3174,6 +3195,17 @@ static void SortDiagnostics(std::vector<VerifyDiagnostic>& diagnostics) {
   std::sort(diagnostics.begin(), diagnostics.end(), CompareDiagnosticsByLine);
 }
 
+static bool CompareWarningsByLine(const VerifyWarning& a, const VerifyWarning& b) {
+  return a.line < b.line;
+}
+
+static void PrintWarnings(std::vector<VerifyWarning>& warnings) {
+  std::stable_sort(warnings.begin(), warnings.end(), CompareWarningsByLine);
+  for (const auto& warning : warnings) {
+    std::cerr << "pagx verify: warning: line " << warning.line << ": " << warning.message << "\n";
+  }
+}
+
 static void PrintDiagnosticsText(const std::vector<VerifyDiagnostic>& diagnostics,
                                  const std::string& file) {
   for (const auto& diag : diagnostics) {
@@ -3324,17 +3356,19 @@ int RunVerify(int argc, char* argv[]) {
   }
 
   std::vector<VerifyDiagnostic> diagnostics;
+  std::vector<VerifyWarning> warnings;
   if (xmlDoc != nullptr) {
     RunXsdValidation(xmlDoc, diagnostics);
   }
-  RunStaticDetection(doc.get(), lineNodeMap, diagnostics, targetLayer);
-  RunRoleDetection(doc.get(), diagnostics, targetLayer);
+  RunStaticDetection(doc.get(), lineNodeMap, diagnostics, warnings, targetLayer);
+  RunRoleDetection(doc.get(), diagnostics, warnings, targetLayer);
   RunSpatialDetection(doc.get(), diagnostics, targetLayer);
 
   if (xmlDoc != nullptr) {
     xmlFreeDoc(xmlDoc);
   }
 
+  PrintWarnings(warnings);
   SortDiagnostics(diagnostics);
 
   if (opts.jsonOutput) {

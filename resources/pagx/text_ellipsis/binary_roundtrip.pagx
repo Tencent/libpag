@@ -1,0 +1,8 @@
+<pagx width="240" height="40">
+  <Layer id="cutLayer" width="240" height="40">
+    <TextBox id="cutBox" left="10" top="6" width="130" wordWrap="false" overflow="ellipsis">
+      <Text id="cut" text="The quick brown fox jumps over the lazy dog" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+</pagx>

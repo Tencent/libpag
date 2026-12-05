@@ -2031,7 +2031,7 @@ As a container, TextBox processes its child Text elements and text modifiers (Te
 | `writingMode` | WritingMode | horizontal | Layout direction |
 | `lineHeight` | float | 0 | Line height in pixels. 0 means auto (calculated from font metrics: ascent + descent + leading). Following CSS Writing Modes conventions, this is a logical property: in vertical mode it controls column width |
 | `wordWrap` | bool | true | Enable automatic word wrapping at the box width boundary (horizontal mode) or height boundary (vertical mode). Has no effect when that dimension is NaN |
-| `overflow` | Overflow | visible | Overflow behavior when text exceeds the box height (horizontal mode) or width (vertical mode). Has no effect when that dimension is NaN |
+| `overflow` | Overflow | visible | Overflow behavior when text exceeds the box bounds (see the Overflow table below) |
 
 TextBox inherits all Group attributes (`position`, `anchor`, `rotation`, `scale`, `skew`, `skewAxis`, `alpha`, `padding`) and constraint attributes (see §4.3). For TextBox, `width`/`height` default to NaN (no boundary, auto-sizing); NaN means no boundary in that dimension, which may cause `wordWrap` or `overflow` to have no effect. The `padding` attribute insets the text layout area and the constraint reference frame for non-Text child elements. The `position` attribute specifies the top-left corner of the text area in the parent coordinate system. Prefer constraint attributes (`left`/`top`) for positioning — when constraints are set, `position` is computed automatically.
 
@@ -2067,6 +2067,16 @@ Aligns text lines or columns along the block-flow direction. Uses direction-neut
 |-------|-------------|
 | `visible` | Text exceeding box boundaries is still rendered (default) |
 | `hidden` | Lines that exceed the box height (horizontal mode) or columns that exceed the box width (vertical mode) are discarded entirely. Partial lines/columns are never shown. Has no effect when that dimension is NaN |
+| `ellipsis` | Horizontal mode: (1) when text does not wrap or is a single line and is wider than the box, it is cut and the line ends with an ellipsis "…"; (2) when text wraps and the box height is definite, lines exceeding the height are discarded (as with `hidden`), and if any line was discarded, the last visible line is cut and ends with an ellipsis. Has no effect when the box width is NaN. Vertical mode: same as `hidden` |
+
+Truncation rules of `ellipsis`:
+
+1. **Cut point**: text that does not wrap is checked line by line, and wrapped text is checked when it has a single line; a line wider than the box is cut. Spaces and tabs at the end of a line hang outside the box and do not count toward its width. Grapheme clusters are removed from the end of the line one by one until "kept content width + ellipsis width ≤ box width"; white space left at the end of the kept content is removed as well. When the box cannot fit even the ellipsis, only the ellipsis is shown (it may overflow the box; no further truncation).
+2. **Ellipsis glyph**: U+2026, drawn with the font, font size, letter spacing and fill/stroke of the Text that holds the last kept glyph; when that font has no U+2026, three U+002E are used instead. When no content is kept, the style of the Text that holds the first glyph of the line is used.
+3. **Alignment**: a cut line is aligned by `textAlign`; `justify` treats a cut line as `start`.
+4. **RTL**: the ellipsis goes at the logical end of the line (the visual left), and cutting starts from the logical end.
+5. **Bindings**: when a ViewModel or an animation changes a text channel, layout runs again and the truncation is recomputed.
+6. **Embedded glyphs**: `pagx embed` writes the truncation computed for the text at that time into the GlyphRuns; changing the text later falls back to runtime layout.
 
 #### 6.5.7 Rich Text
 
@@ -3047,7 +3057,7 @@ Additionally, `Layer` (but not `Group`) may contain `<svg>` as an import directi
 | **ParagraphAlign** | `near`, `middle`, `far` |
 | **WritingMode** | `horizontal`, `vertical` |
 | **RepeaterOrder** | `belowOriginal`, `aboveOriginal` |
-| **Overflow** | `visible`, `hidden` |
+| **Overflow** | `visible`, `hidden`, `ellipsis` |
 
 ### Animation Related
 

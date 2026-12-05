@@ -359,6 +359,7 @@
     <xs:restriction base="xs:string">
       <xs:enumeration value="visible"/>
       <xs:enumeration value="hidden"/>
+      <xs:enumeration value="ellipsis"/>
     </xs:restriction>
   </xs:simpleType>
 

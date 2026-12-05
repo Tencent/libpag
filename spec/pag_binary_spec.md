@@ -687,7 +687,7 @@ M0 规范新增（附录 A 以本规范为准，设计文档附录 A 在 M0 收�
 | TrimType / MergePathMode | Separate=0, Continuous=1 / Append=0, Union=1, Intersect=2, Xor=3, Difference=4 |
 | RepeaterOrder / PolystarType | BelowOriginal=0, AboveOriginal=1 / Polygon=0, Star=1 |
 | TextAlign / TextAnchor / TextBaseline | Start=0, Center=1, End=2, Justify=3 / Start=0, Center=1, End=2 / LineBox=0, Alphabetic=1 |
-| WritingMode / ParagraphAlign / Overflow | Horizontal=0, Vertical=1 / Near=0, Middle=1, Far=2 / Visible=0, Hidden=1 |
+| WritingMode / ParagraphAlign / Overflow | Horizontal=0, Vertical=1 / Near=0, Middle=1, Far=2 / Visible=0, Hidden=1, Ellipsis=2 |
 | SelectorUnit / SelectorShape / SelectorMode | Index=0, Percentage=1 / Square=0, RampUp=1, RampDown=2, Triangle=3, Round=4, Smooth=5 / Add=0, Subtract=1, Intersect=2, Min=3, Max=4, Difference=5 |
 | ColorSpace | SRGB=0, DisplayP3=1（§3.7 type 1 的颜色空间字节） |
 | LoopMode / KeyframeInterpolationType | Once=0, Loop=1, PingPong=2 / None=0, Linear=1, Bezier=2, Hold=3 |

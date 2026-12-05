@@ -521,9 +521,9 @@ TextBox alignment:
 | `end` | Prices, numbers | `far` | Bottom |
 | `justify` | Long paragraphs | | |
 
-Key attributes: `lineHeight` (0 = auto), `wordWrap` (true), `overflow` (visible/hidden —
-discards **entire lines**, not pixels). TextBox overrides child Text's `position` and
-`textAnchor` — do not set these.
+Key attributes: `lineHeight` (0 = auto), `wordWrap` (true), `overflow` (visible/hidden/ellipsis —
+hidden discards **entire lines**, not pixels; ellipsis ends a cut line with "…"). TextBox
+overrides child Text's `position` and `textAnchor` — do not set these.
 
 **Region-filling**: `<TextBox width="200" height="40" textAlign="center" paragraphAlign="middle">`
 

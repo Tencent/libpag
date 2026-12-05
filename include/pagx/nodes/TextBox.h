@@ -32,7 +32,7 @@ namespace pagx {
  * including:
  * - Automatic word wrapping when wordWrap is enabled
  * - Horizontal/vertical writing mode
- * - Overflow control (visible or hidden)
+ * - Overflow control (visible, hidden or ellipsis)
  *
  * The inherited width and height define the text area dimensions. When width or height is NaN, the
  * TextBox has no boundary in that dimension (auto-sizing). In vertical mode, the first column is
@@ -82,7 +82,9 @@ class TextBox : public Group {
    * The overflow behavior when text exceeds the box boundaries. When set to Hidden, entire lines
    * that exceed the box height (horizontal mode) or columns that exceed the box width (vertical
    * mode) are discarded during typesetting. Has no effect when that dimension is NaN (auto-sizing).
-   * The default value is Visible.
+   * When set to Ellipsis, a horizontal line that is too wide, or the last line kept when lines are
+   * discarded, is cut and ends with an ellipsis (see Overflow::Ellipsis). The default value is
+   * Visible.
    */
   Overflow overflow = Overflow::Visible;
 

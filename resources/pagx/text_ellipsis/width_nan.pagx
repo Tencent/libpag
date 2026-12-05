@@ -1,0 +1,32 @@
+<pagx width="320" height="200">
+  <Layer id="autoLayer" width="320" height="40">
+    <TextBox id="autoBox" left="10" top="6" wordWrap="false" overflow="ellipsis">
+      <Text id="auto" text="The quick brown fox" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="autoVisibleLayer" top="40" width="320" height="40">
+    <TextBox id="autoVisibleBox" left="10" top="6" wordWrap="false">
+      <Text id="autoVisible" text="The quick brown fox" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="fixedLayer" top="80" width="320" height="40">
+    <TextBox id="fixedBox" left="10" top="6" width="120" wordWrap="false" overflow="ellipsis">
+      <Text id="fixed" text="The quick brown fox" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="edgesLayer" top="120" width="320" height="40">
+    <TextBox id="edgesBox" left="10" right="190" top="6" wordWrap="false" overflow="ellipsis">
+      <Text id="edges" text="The quick brown fox" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="percentLayer" top="160" width="320" height="40">
+    <TextBox id="percentBox" left="10" top="6" width="40%" wordWrap="false" overflow="ellipsis">
+      <Text id="percent" text="The quick brown fox" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+</pagx>

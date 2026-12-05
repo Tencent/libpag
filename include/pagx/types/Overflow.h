@@ -31,7 +31,15 @@ enum class Overflow {
   /**
    * Text that exceeds the box boundaries is discarded and not rendered.
    */
-  Hidden
+  Hidden,
+  /**
+   * In horizontal mode, text that does not wrap or fits on a single line has every line that is
+   * wider than the box cut at a grapheme cluster boundary and ended with an ellipsis ("…"). When
+   * wrapped text has a definite box height, lines exceeding the height are discarded as with
+   * Hidden, and if any line was discarded, the last visible line is cut and ended with an ellipsis.
+   * Has no effect when the box width is NaN. In vertical mode it behaves as Hidden.
+   */
+  Ellipsis
 };
 
 }  // namespace pagx

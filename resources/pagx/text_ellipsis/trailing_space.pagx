@@ -1,0 +1,44 @@
+<pagx width="240" height="280">
+  <Layer id="oneSpaceLayer" width="240" height="40">
+    <TextBox id="oneSpaceBox" left="10" top="6" width="80" wordWrap="false" overflow="ellipsis">
+      <Text id="oneSpace" text="Hello world" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="oneSpaceVisibleLayer" top="40" width="240" height="40">
+    <TextBox id="oneSpaceVisibleBox" left="10" top="6" width="80" wordWrap="false">
+      <Text id="oneSpaceVisible" text="Hello world" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="threeSpacesLayer" top="80" width="240" height="40">
+    <TextBox id="threeSpacesBox" left="10" top="6" width="80" wordWrap="false" overflow="ellipsis">
+      <Text id="threeSpaces" text="Hello   world" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="threeSpacesVisibleLayer" top="120" width="240" height="40">
+    <TextBox id="threeSpacesVisibleBox" left="10" top="6" width="80" wordWrap="false">
+      <Text id="threeSpacesVisible" text="Hello   world" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="ideographicLayer" top="160" width="240" height="40">
+    <TextBox id="ideographicBox" left="10" top="6" width="90" wordWrap="false" overflow="ellipsis">
+      <Text id="ideographic" text="你好　世界" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="hangingLayer" top="200" width="240" height="40">
+    <TextBox id="hangingBox" left="10" top="6" width="60" wordWrap="false" overflow="ellipsis">
+      <Text id="hanging" text="Hello   " fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="hangingVisibleLayer" top="240" width="240" height="40">
+    <TextBox id="hangingVisibleBox" left="10" top="6" width="60" wordWrap="false">
+      <Text id="hangingVisible" text="Hello   " fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+</pagx>

@@ -21,6 +21,7 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#include "base/utils/Log.h"
 #include "pagx/PAGXExporter.h"
 #include "pagx/PAGXImporter.h"
 #include "pagx/nodes/Animation.h"
@@ -1696,6 +1697,25 @@ LayerFilter* ReadLayerFilterTag(
 
 Element* ReadElementTag(pag::DecodeStream* tagStream, TagCode code, DecodeContext* context);
 
+// Overflow with the fixed mapping of spec 9.10. An unknown value decodes as Visible, the default,
+// with a warning (spec 3.6), so text from a newer encoder is drawn uncut rather than in an
+// undefined mode.
+Overflow ReadOverflow(pag::DecodeStream* tagStream) {
+  auto value = tagStream->readUint8();
+  switch (value) {
+    case 0:
+      return Overflow::Visible;
+    case 1:
+      return Overflow::Hidden;
+    case 2:
+      return Overflow::Ellipsis;
+    default:
+      LOGE("PAGImporter: unknown TextBox overflow value %d, decoded as visible.",
+           static_cast<int>(value));
+      return Overflow::Visible;
+  }
+}
+
 // TextBoxBlock tag (spec §9.2 #431/#432): 19 exist bits, then child elements, End.
 Element* ReadTextBoxTag(pag::DecodeStream* tagStream, DecodeContext* context) {
   auto* textBox = context->document->makeNode<TextBox>();
@@ -1757,7 +1777,7 @@ Element* ReadTextBoxTag(pag::DecodeStream* tagStream, DecodeContext* context) {
       if (hasLineHeight) textBox->lineHeight = tagBytes.readFloat();
       if (notWordWrap) textBox->wordWrap = tagBytes.readBoolean();
       if (hasOverflow) {
-        textBox->overflow = static_cast<Overflow>(tagBytes.readUint8());
+        textBox->overflow = ReadOverflow(&tagBytes);
       }
     } else {
       auto* element = ReadElementTag(&tagBytes, header.code, context);

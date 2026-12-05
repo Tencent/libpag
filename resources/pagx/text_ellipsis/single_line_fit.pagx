@@ -1,0 +1,26 @@
+<pagx width="240" height="160">
+  <Layer id="fitLayer" width="240" height="40">
+    <TextBox id="fitBox" left="10" top="6" width="200" wordWrap="false" overflow="ellipsis">
+      <Text id="fit" text="Hello world" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="wrapLayer" top="40" width="240" height="40">
+    <TextBox id="wrapBox" left="10" top="6" width="200" overflow="ellipsis">
+      <Text id="wrap" text="Hello world" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="visibleLayer" top="80" width="240" height="40">
+    <TextBox id="visibleBox" left="10" top="6" width="200" wordWrap="false">
+      <Text id="visible" text="Hello world" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="autoLayer" top="120" width="240" height="40">
+    <TextBox id="autoBox" left="10" top="6" wordWrap="false">
+      <Text id="auto" text="Hello world" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+</pagx>
