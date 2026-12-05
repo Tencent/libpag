@@ -3126,10 +3126,11 @@ PAGX_TEST(PAGImporterTest, SequenceFrameSchedulingTest) {
 }
 
 PAGX_TEST(PAGImporterTest, SequenceFrameBoundarySnapTest) {
-  // frameAt() snaps the composition time to the microsecond grid before flooring
-  // (floor(time * frameRate)). A migrated legacy sequence sits in a time-locked mount whose float
-  // start time (-7/24 here) shifts the composition time: at the parent time that should land on
-  // frame 420 the subtraction leaves 17.49999965s, which floors to 419 without the snap.
+  // frameAt() snaps the composition time to the microsecond grid before selecting the nearest
+  // sequence frame (round(time * frameRate)). A migrated legacy sequence sits in a time-locked
+  // mount whose float start time (-7/24 here) shifts the composition time: at the parent time
+  // that should land on frame 420 the subtraction leaves 17.49999965s, which selects 419
+  // without the snap.
   constexpr int FrameCount = 421;
   constexpr float FrameRate = 24.0f;
   BitmapSequenceContainer container = {};
@@ -3227,8 +3228,8 @@ PAGX_TEST(PAGImporterTest, SequenceFrameBoundarySnapTest) {
   seqAnim->setCurrentTime(17208334);
   ASSERT_TRUE(scene->draw(surface));
   ASSERT_TRUE(surface->readPixels(atBoundary.data(), 200 * 4));
-  // Parent clock 17.208300s: child time 17.49996566s, unambiguously frame 419.
-  seqAnim->setCurrentTime(17208300);
+  // Parent clock 17.158333s: child time 17.44999966s, unambiguously frame 419.
+  seqAnim->setCurrentTime(17158333);
   ASSERT_TRUE(scene->draw(surface));
   ASSERT_TRUE(surface->readPixels(previousFrame.data(), 200 * 4));
   EXPECT_EQ(memcmp(shifted.data(), atBoundary.data(), shifted.size()), 0);

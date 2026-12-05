@@ -570,13 +570,14 @@ void CompareSample(const std::string& path, SampleResult* result) {
   std::vector<uint8_t> migratedPixels;
   int64_t migratedClockUs = 0;
   for (int frame = 0; frame < totalFrames; frame += step) {
-    // Aim the legacy player at the CENTER of the frame's time span: the legacy player floors
-    // sub-frame times, so a time landing an epsilon below the boundary renders the previous
-    // frame, while the migrated pipeline evaluates channels continuously. The progress is
-    // derived from the true duration (not the rounded totalFrames) so the centering stays
-    // inside the frame period regardless of duration rounding.
+    // Aim the legacy player just ABOVE the frame boundary. The legacy player floors sub-frame
+    // times, so an exact boundary can render the previous frame, but the center of the frame
+    // stretches the sub-frame time far enough that a low-frame-rate sequence layer floors onto
+    // the NEXT sequence frame (1.9167s x 24fps floors to 46 while the migrated 1.9s floors to
+    // 45). A tiny offset keeps the whole pipeline on frame N. The progress is derived from the
+    // true duration (not the rounded totalFrames) so the offset stays inside the frame.
     player->setProgress(pagFile->duration() > 0
-                            ? ((static_cast<double>(frame) + 0.5) * 1000000.0 / frameRate) /
+                            ? ((static_cast<double>(frame) + 0.001) * 1000000.0 / frameRate) /
                                   static_cast<double>(pagFile->duration())
                             : 0.0);
     if (!RenderLegacyFrame(player.get(), legacySurface, width, height, &legacyPixels)) {
@@ -586,7 +587,7 @@ void CompareSample(const std::string& path, SampleResult* result) {
     // Ceil the migrated time ABOVE the frame boundary: frame-quantized subsystems (sequence
     // players) floor sub-frame times, so a time an epsilon below the boundary lands on the
     // previous frame, while continuous channel evaluation at boundary+tiny is still the frame's
-    // value. Together with the centered legacy progress both pipelines render frame N.
+    // value. Together with the aligned legacy progress both pipelines render frame N.
     auto frameUs = static_cast<int64_t>(ceil(frameSeconds * 1000000.0));
     auto deltaUs = frameUs - migratedClockUs;
     migratedClockUs = frameUs;

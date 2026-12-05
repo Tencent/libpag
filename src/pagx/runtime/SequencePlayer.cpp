@@ -173,13 +173,15 @@ std::shared_ptr<tgfx::Image> SequencePlayer::frameAt(double compositionTime) {
   if (reader == nullptr || _frameCount == 0 || _frameRate <= 0.0f) {
     return nullptr;
   }
-  // Legacy TimeToFrame rounding: floor(time * frameRate), clamped to the sequence range.
-  // Time reaches this player as an int64 microsecond tick (animation channels round to the same
-  // grid), so snap to it before flooring: a float start time such as -7/24 leaves the composition
-  // time an epsilon below the frame boundary and the floor then drops a frame.
+  // The legacy bitmap/video sequence reader picks the NEAREST sequence frame
+  // (round(time * sequenceFrameRate)), not the floor: data_bmp at 1.9s on a 24fps sequence
+  // shows frame 46 (45.6 rounded) while a floor selects 45. Time reaches this player as an
+  // int64 microsecond tick (animation channels round to the same grid), so snap to it first:
+  // a float start time such as -7/24 leaves the composition time an epsilon below the frame
+  // boundary and the rounding then drops a frame.
   auto seconds = compositionTime < 0.0 ? 0.0 : compositionTime;
   seconds = static_cast<double>(llround(seconds * 1e6)) / 1e6;
-  auto rawFrame = static_cast<int64_t>(floor(seconds * static_cast<double>(_frameRate)));
+  auto rawFrame = static_cast<int64_t>(floor(seconds * static_cast<double>(_frameRate) + 0.5));
   auto targetFrame =
       static_cast<pag::Frame>(std::min<int64_t>(rawFrame, static_cast<int64_t>(_frameCount) - 1));
   for (auto& range : staticRanges) {
