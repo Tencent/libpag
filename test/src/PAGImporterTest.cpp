@@ -3327,6 +3327,42 @@ PAGX_TEST(PAGImporterTest, LegacyStrokeRoundCornersAreBaked) {
   }
 }
 
+PAGX_TEST(PAGImporterTest, MaskPathsApplyBeforeLayerFilters) {
+  // The legacy renderer clips the layer content with its mask paths before the effects and motion
+  // blur run, while tgfx applies the mask after the layer filters. The importer wraps a layer
+  // carrying both in an inner layer that owns the content and the mask, so the filter samples the
+  // already-masked raster (editImageLayers' motion-blurred 3.png layers).
+  auto file = pag::File::Load(pag::ProjectPath::Absolute("resources/apitest/editImageLayers.pag"));
+  if (file == nullptr) {
+    GTEST_SKIP() << "legacy sample missing";
+  }
+  std::vector<PAGExportIssue> issues = {};
+  auto doc = LegacyPAGImporter::Convert(file, &issues);
+  ASSERT_TRUE(doc != nullptr);
+  int wrapped = 0;
+  for (auto& node : doc->nodes) {
+    if (node->nodeType() != NodeType::Layer) {
+      continue;
+    }
+    auto* layer = static_cast<Layer*>(node.get());
+    if (!layer->motionBlur || layer->children.size() != 1) {
+      continue;
+    }
+    auto* inner = layer->children.front();
+    if (inner == nullptr || inner->maskPaths.empty()) {
+      continue;
+    }
+    // The outer layer keeps the filter and the id (animation targets), the inner layer owns the
+    // content and the mask path.
+    EXPECT_TRUE(layer->maskPaths.empty());
+    EXPECT_TRUE(layer->contents.empty());
+    EXPECT_EQ(inner->id, layer->id + "-masked");
+    EXPECT_TRUE(inner->filters.empty());
+    wrapped++;
+  }
+  EXPECT_GT(wrapped, 0);
+}
+
 static void CollectParentedOpacityLayers(pag::Composition* composition, std::vector<int>* ids) {
   if (composition == nullptr || composition->type() != pag::CompositionType::Vector) {
     return;

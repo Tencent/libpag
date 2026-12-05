@@ -1577,6 +1577,39 @@ Animation* EnsureCompositionAnimation(ConvertState* state, pag::VectorCompositio
   return animation;
 }
 
+// The legacy renderer clips a layer's content with its mask paths BEFORE the effects, motion
+// blur and layer styles run (LayerRenderer saves the filter layer first, then the mask clip, and
+// draws the content inside both). tgfx applies layer filters in the offscreen pass and the mask
+// only when the offscreen result is drawn, i.e. after the filters. A layer that carries both a
+// mask path and a filter is therefore wrapped in an inner layer that owns the content and the
+// mask, so the filter samples the already-masked raster and the mask edge gets the same blur.
+static void WrapMaskedFilterLayers(PAGXDocument* document, Layer* layer) {
+  for (auto* child : layer->children) {
+    WrapMaskedFilterLayers(document, child);
+  }
+  if (layer->maskPaths.empty() || (layer->filters.empty() && !layer->motionBlur)) {
+    return;
+  }
+  // Precompose mounts keep their layer-level timelines; wrapping them would move the time lock
+  // away from the composition reference.
+  if (layer->composition != nullptr) {
+    return;
+  }
+  auto* inner = document->makeNode<Layer>(layer->id + "-masked");
+  inner->width = layer->width;
+  inner->height = layer->height;
+  inner->contents = std::move(layer->contents);
+  inner->children = std::move(layer->children);
+  inner->maskPaths = std::move(layer->maskPaths);
+  inner->mask = layer->mask;
+  inner->maskType = layer->maskType;
+  layer->contents.clear();
+  layer->children.clear();
+  layer->maskPaths.clear();
+  layer->mask = nullptr;
+  layer->children.push_back(inner);
+}
+
 // Forward declaration for the precompose conversion.
 Layer* ConvertLayer(ConvertState* state, pag::Layer* legacyLayer, float parentFrameRate);
 Composition* ConvertComposition(ConvertState* state, pag::VectorComposition* legacy,
@@ -1784,6 +1817,11 @@ Composition* ConvertComposition(ConvertState* state, pag::VectorComposition* leg
   }
   state->currentAnimation = previousAnimation;
   state->currentFrameRate = previousFrameRate;
+  // Mask paths must run before the layer filters to match the legacy draw order; the wrapper
+  // adds an inner layer for every layer that carries both (see WrapMaskedFilterLayers).
+  for (auto* layer : composition->layers) {
+    WrapMaskedFilterLayers(state->document, layer);
+  }
   // Legacy track mattes (spec 6.4): the matted layer consumes its trackMatteLayer as an
   // alpha/luminance mask. The matte source converts as a regular layer - keeping it in the
   // composition's layer list preserves the legacy sibling coordinate space, and the renderer
