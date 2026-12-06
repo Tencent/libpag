@@ -458,8 +458,8 @@ DataConverter* ReadDataConverterTag(pag::DecodeStream* tagStream, DecodeContext*
   return converter;
 }
 
-// ViewModelProperty (300). The inline defaultImage sub-tag (ResourceRef 0) follows the value
-// area.
+// ViewModelProperty (300). The default image is either the (k-1)-th ResourceBlock Image or, when
+// its ref is 0, an inline Image sub-tag at the value-area end.
 ViewModelProperty* ReadViewModelPropertyTag(pag::DecodeStream* tagStream, DecodeContext* context) {
   auto* property = context->document->makeNode<ViewModelProperty>();
   PAGAttributeBlockReader reader(tagStream, 12);
@@ -532,11 +532,15 @@ ViewModelProperty* ReadViewModelPropertyTag(pag::DecodeStream* tagStream, Decode
       tagStream->readEncodedUint32();
     }
   }
-  if (hasDefaultImage && imageRef == 0) {
-    auto imageHeader = ReadPAGTagHeader(tagStream);
-    auto imageBytes = tagStream->readBytes(imageHeader.length);
-    if (imageHeader.code == TagCode::Image) {
-      property->defaultImage = ReadImageTag(&imageBytes, context);
+  if (hasDefaultImage) {
+    if (imageRef == 0) {
+      auto imageHeader = ReadPAGTagHeader(tagStream);
+      auto imageBytes = tagStream->readBytes(imageHeader.length);
+      if (imageHeader.code == TagCode::Image) {
+        property->defaultImage = ReadImageTag(&imageBytes, context);
+      }
+    } else if (imageRef <= context->resourceImages.size()) {
+      property->defaultImage = context->resourceImages[imageRef - 1];
     }
   }
   return property;

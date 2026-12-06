@@ -1048,6 +1048,40 @@ PAGX_TEST(PAGXTextEllipsisTest, multi_line_clamp) {
   EXPECT_TRUE(HasInk(bitmap, 0, 537, 219, 609));
 }
 
+/**
+ * Test case: a single line keeps its line whatever the box height, since the ellipsis cuts a line
+ * that does not wrap on its width only; the line is placed exactly as in a box one pixel taller.
+ * An overflow="hidden" box at the same height still drops the line that reaches past it.
+ */
+PAGX_TEST(PAGXTextEllipsisTest, short_box_single_line) {
+  auto document = LoadSample("short_box.pagx");
+  ASSERT_TRUE(document != nullptr);
+  ASSERT_TRUE(document->errors.empty()) << document->errors.front();
+  auto ellipsisID = EllipsisGlyphID();
+  ASSERT_NE(ellipsisID, 0);
+
+  // Fourteen pixel text has a line height of about 20.27, so the 20 high box is lower than one
+  // line while the 21 high one is not.
+  auto tall = PlacedGlyphs(document.get(), "tall");
+  ASSERT_EQ(tall.size(), 5u);
+  EXPECT_TRUE(SameGlyphs(PlacedGlyphs(document.get(), "ellipsis"), tall));
+  auto* ellipsisText = document->findNode<pagx::Text>("ellipsis");
+  ASSERT_TRUE(ellipsisText != nullptr);
+  EXPECT_LE(RightEdge(ellipsisText), 200.0f);
+
+  // The short box still cuts a line that is wider than the box.
+  auto cut = PlacedGlyphs(document.get(), "cut");
+  ASSERT_FALSE(cut.empty());
+  EXPECT_EQ(cut.back().glyphID, ellipsisID);
+  EXPECT_EQ(CountGlyph(cut, ellipsisID), 1u);
+  auto* cutText = document->findNode<pagx::Text>("cut");
+  ASSERT_TRUE(cutText != nullptr);
+  EXPECT_LE(RightEdge(cutText), 40.0f);
+
+  // overflow="hidden" keeps its own rule: a line that reaches past the box is dropped whole.
+  EXPECT_TRUE(PlacedGlyphs(document.get(), "hidden").empty());
+}
+
 // Compares glyphs placed by two layouts of the same right-aligned text, whose pen positions add
 // up from different line starts and so may differ by rounding.
 static testing::AssertionResult SameRightAlignedGlyphs(const std::vector<PlacedGlyph>& actual,

@@ -1,3 +1,4 @@
+#include <filesystem>
 #include "base/PAGTest.h"
 #include "pagx/DataBindRuntime.h"
 #include "pagx/DataContext.h"
@@ -5,7 +6,9 @@
 #include "pagx/FontConfig.h"
 #include "pagx/ObserverHandle.h"
 #include "pagx/PAGAnimation.h"
+#include "pagx/PAGExporter.h"
 #include "pagx/PAGImage.h"
+#include "pagx/PAGImporter.h"
 #include "pagx/PAGScene.h"
 #include "pagx/PAGSurface.h"
 #include "pagx/PAGViewModel.h"
@@ -46,6 +49,7 @@
 #include "tgfx/layers/vectors/Text.h"
 #include "utils/Baseline.h"
 #include "utils/ProjectPath.h"
+#include "utils/TestDir.h"
 
 namespace pag {
 
@@ -371,6 +375,57 @@ PAGX_TEST(PAGXViewModelTest, ImageDefaultResourceRefRoundTrip) {
   ASSERT_NE(prop2->defaultImage, nullptr);
   EXPECT_EQ(prop2->defaultImage->id, "avatarRes");
   EXPECT_EQ(prop2->defaultImage->filePath, "assets/avatar.png");
+}
+
+// Regression: a ViewModel Image property sharing its default <Image> with an ImagePattern is
+// written to a .pag as a resource reference. The reader has to resolve that reference like an
+// ImagePattern's; an unresolved property reaches the bound pattern through DataBind as an empty
+// image and clears it on the first draw.
+PAGX_TEST(PAGXViewModelTest, ImageDefaultSurvivesBinaryRoundTrip) {
+  const std::string redPNG =
+      "data:image/png;base64,"
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQ"
+      "mCC";
+  std::string xml = VMXml(
+      "    <ViewModel id=\"MainVM\">\n      <Property name=\"avatar\" type=\"Image\" "
+      "default=\"@avatarRes\"/>\n    </ViewModel>\n    <Image id=\"avatarRes\" source=\"" +
+          redPNG + "\"/>\n    <ImagePattern id=\"avatarPattern\" image=\"@avatarRes\"/>\n",
+      "  <Layer id=\"avatarLayer\" width=\"40\" height=\"40\">\n    <Rectangle width=\"40\" "
+      "height=\"40\"/>\n    <Fill color=\"@avatarPattern\"/>\n  </Layer>\n  <DataBind "
+      "source=\"$vm.avatar\" target=\"@avatarPattern\" channel=\"image\"/>\n");
+  auto doc = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_NE(doc, nullptr);
+  ASSERT_TRUE(doc->errors.empty()) << doc->errors.front();
+  auto dir = TestDir::GetRoot() + "/out/PAGXViewModelTest";
+  std::filesystem::create_directories(dir);
+  auto path = dir + "/image_default_roundtrip.pag";
+  ASSERT_TRUE(pagx::PAGExporter::ExportToPAG(doc, path).success);
+
+  pagx::PAGImportResult importResult = {};
+  auto imported = pagx::PAGImporter::LoadFromPAG(path, &importResult);
+  ASSERT_NE(imported, nullptr) << importResult.error;
+  ASSERT_NE(imported->viewModel, nullptr);
+  ASSERT_EQ(imported->viewModel->properties.size(), 1u);
+  auto* prop = imported->viewModel->properties[0];
+  ASSERT_NE(prop->defaultImage, nullptr);
+  EXPECT_NE(prop->defaultImage->data, nullptr);
+  auto* pattern = imported->findNode<pagx::ImagePattern>("avatarPattern");
+  ASSERT_NE(pattern, nullptr);
+  EXPECT_EQ(prop->defaultImage, pattern->image);
+
+  // The first draw applies the default image through DataBind; the red pixel proves the pattern
+  // was not cleared.
+  auto scene = pagx::PAGScene::Make(imported);
+  ASSERT_NE(scene, nullptr);
+  auto surface = pagx::PAGSurface::MakeOffscreen(40, 40);
+  ASSERT_NE(surface, nullptr);
+  ASSERT_TRUE(scene->draw(surface));
+  std::array<uint8_t, 40 * 40 * 4> pixels = {};
+  ASSERT_TRUE(surface->readPixels(pixels.data(), 40 * 4));
+  auto& px = *reinterpret_cast<uint32_t*>(pixels.data() + (20 * 40 + 20) * 4);
+  EXPECT_GT(px >> 24, 200u);
+  EXPECT_GT(px & 0xFF, 200u);
+  EXPECT_LT((px >> 8) & 0xFF, 20u);
 }
 
 PAGX_TEST(PAGXViewModelTest, HasChangedFlag) {

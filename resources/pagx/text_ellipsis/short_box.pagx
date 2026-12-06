@@ -1,0 +1,26 @@
+<pagx width="260" height="160">
+  <Layer id="ellipsisLayer" width="260" height="40">
+    <TextBox id="ellipsisBox" left="10" top="6" width="200" height="20" wordWrap="false" overflow="ellipsis">
+      <Text id="ellipsis" text="Hello" fontFamily="Noto Sans SC" fontSize="14"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="tallLayer" top="40" width="260" height="40">
+    <TextBox id="tallBox" left="10" top="6" width="200" height="21" wordWrap="false" overflow="ellipsis">
+      <Text id="tall" text="Hello" fontFamily="Noto Sans SC" fontSize="14"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="cutLayer" top="80" width="260" height="40">
+    <TextBox id="cutBox" left="10" top="6" width="40" height="20" wordWrap="false" overflow="ellipsis">
+      <Text id="cut" text="Hello ellipsis" fontFamily="Noto Sans SC" fontSize="14"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="hiddenLayer" top="120" width="260" height="40">
+    <TextBox id="hiddenBox" left="10" top="6" width="200" height="20" wordWrap="false" overflow="hidden">
+      <Text id="hidden" text="Hello" fontFamily="Noto Sans SC" fontSize="14"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+</pagx>

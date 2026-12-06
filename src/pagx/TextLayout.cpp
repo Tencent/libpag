@@ -1269,14 +1269,19 @@ class TextLayoutContext {
   }
 
   // Returns how many lines are shown. Overflow "hidden" drops the first line whose descent ends
-  // below the box and every line after it, and so does "ellipsis", which has no effect at all
-  // without a box width.
+  // below the box and every line after it. "ellipsis" does the same for a multi-line layout, but
+  // keeps its only line whatever the box height: that line is cut on its width only, and dropping
+  // it would hide text that fits the box horizontally. "ellipsis" has no effect at all without a
+  // box width.
   static size_t VisibleLineCount(const TextLayoutParams& params,
                                  const std::vector<LineInfo>& lines) {
     bool dropsLines = params.overflow == Overflow::Hidden ||
                       (params.overflow == Overflow::Ellipsis && !std::isnan(params.boxWidth));
     if (!dropsLines || std::isnan(params.boxHeight)) {
       return lines.size();
+    }
+    if (params.overflow == Overflow::Ellipsis && lines.size() == 1) {
+      return 1;
     }
     auto baselines = LineBaselines(params, lines, LinesYOffset(params, lines));
     for (size_t i = 0; i < lines.size(); i++) {
