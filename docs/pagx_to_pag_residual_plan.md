@@ -11,6 +11,24 @@
 
 ## 二、任务清单
 
+### P0 TextPathFull 路径布局复刻（5.25%）—— 逐 glyph 数值对齐结果（2026-12-06）
+
+- **两端放置公式其实一致**：探针显示 tgfx 的最终平移正好等于 legacy 公式
+  `(curvePoint - tangent.y × normalOffset - halfWidth, curvePoint.y + tangent.x × normalOffset)`；
+  差别只在 `normalOffset`（tgfx 73.80 vs legacy 28.00），而该差值等于 TextPath 节点自身的
+  renderPosition（路径同时被平移），因此两者在元素空间互相抵消，不是真实位移差。
+- **真实残差是步进漂移**：7 个字形上 tgfx 的路径偏移 14 / 25 / 86.15 / 147.30 / 208.45 /
+  269.60 / 319.75 / 358.65，legacy 是 14 / 25 / 86 / 147 / 208 / 269 / 319 / 358——每字多
+  0.15px，累加到 0.65px。来源是 PAGX 盒文本用 HarfBuzz 步进（61.15 vs legacy 提示步进 61），
+  而 `TextLayout` 的 `legacyAdvance` 只在"legacy typesetting 且 boxWidth 为 NaN（点文本）"时开启，
+  路径文本多为盒文本，因此拿不到提示步进。
+- **第二项差异是旋转模型**：perpendicular=true 的路径层，tgfx 逐字按切线旋转，legacy 渲染时
+  整个 run 用首字旋转（`Text::MakeTextRun` 只取平移）。本样本首个文本层的 perpendicular 为
+  false（rot 全 0），说明 5.25% 里既有步进漂移也有旋转模型层。
+- **下一步**：给路径文本单独开启提示步进（需要能识别"文本属于 TextPath"，目前 TextLayout 无此
+  信息），以及为 perpendicular 层复刻 run 旋转模型；两者都要跨层改动，且此前两次"直接换公式"
+  分别恶化到 6.03% / 6.47%，必须逐项小步验证。
+
 ### P0 TextPathFull 路径布局复刻（5.25%）
 
 - **根因**：legacy 的路径文本是 PAG 自有布局（TextPathRender 为每字算 T_i + R_i），渲染时
@@ -115,9 +133,15 @@
   轻微回退 3 个（≤0.02pp）：DropShadow 0.06→0.07（max 92→170，浮点 ε 吸附暴露的 1px 网格差）、
   LogoMipmap 0.30→0.32、cornerpin-bulge 0.35→0.36。全量单测 2771 passed / 1 skipped。
 
-  未覆盖的两条 legacy 规则：LayerStyle 反向排除图层 scale、Shape/Text 的 useParentSizeInput
-  （前者影响"带缩放图层的样式"，后者改变离屏 bounds 而非尺度）；CornerPin 倍数取构图时的
-  静态角点，角点有动画时 legacy 取关键帧最大值，两者可能不同。
+  **未复刻规则核查（2026-12-06，A 项）**：
+
+  | 规则 | 语料影响 | 结论 |
+  |---|---|---|
+  | LayerStyle 反向排除图层 scale | 样式样本的残差（DropShadow 0.07%、LogoMipmap 0.32%）都是 spread/ring 类，不是尺度类 | 不复刻，无收益 |
+  | Shape/Text 的 useParentSizeInput | 语料 115 个带滤镜图层里 13 个是"几何滤镜 + 形状层"；其中 12 个图层尺寸等于画布（规则退化为 no-op），唯一尺寸不同的 grad_15_radial（564x1002）已经 **visibleFrames=0**（maxDelta 54） | 不复刻，无收益 |
+  | CornerPin 倍数取关键帧最大值 | 3 个 cornerpin 样本的角点都是静态，运行时值 = 关键帧最大值 | 无差异 |
+
+  即 A 项（补齐滤镜尺度相关 legacy 规则）经证据核查为**零收益**，不实施，避免引入全滤镜路径回归。
 
 ### P4 feature_all 3.89%（合成模型）
 
