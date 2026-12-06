@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Exercises the runtime binding surface: one ViewModel property of each supported type, a
+     hotspot and a slot layer, and a small set of shapes whose colors can be checked pixel by
+     pixel after rendering offscreen. -->
+<pagx width="160" height="160" viewModel="@vm">
+  <Resources>
+    <Image id="redPhoto" source="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAAEklEQVR42mP4z8DwHxkzkC4AADxAH+Ea86VIAAAAAElFTkSuQmCC"/>
+    <Image id="bluePhoto" source="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAAEUlEQVR42mNgYPj/HxWTLAAAHGAf4ct/c/kAAAAASUVORK5CYII="/>
+    <ImagePattern id="photoPattern" image="@bluePhoto"/>
+    <ViewModel id="vm">
+      <Property name="tint" type="color" default="#FF0000"/>
+      <Property name="opacity" type="number" default="1" min="0" max="1"/>
+      <Property name="visible" type="boolean" default="true"/>
+      <Property name="fired" type="trigger"/>
+      <Property name="photo" type="image" default="@bluePhoto"/>
+      <Property name="title" type="string" default="Hi"/>
+    </ViewModel>
+  </Resources>
+  <Layer id="colorLayer" width="40" height="40">
+    <Rectangle width="40" height="40"/>
+    <Fill id="colorFill" color="#FF0000"/>
+  </Layer>
+  <Layer id="alphaLayer" left="40" width="40" height="40">
+    <Rectangle width="40" height="40"/>
+    <Fill id="alphaFill" color="#00FF00"/>
+  </Layer>
+  <Layer id="visibleLayer" left="80" width="40" height="40">
+    <Rectangle width="40" height="40"/>
+    <Fill color="#0000FF"/>
+  </Layer>
+  <Layer id="triggerLayer" left="120" width="40" height="40" visible="false">
+    <Rectangle width="40" height="40"/>
+    <Fill color="#FFFF00"/>
+  </Layer>
+  <Layer id="imageLayer" top="40" width="40" height="40">
+    <Rectangle width="40" height="40"/>
+    <Fill color="@photoPattern"/>
+  </Layer>
+  <Layer id="titleLayer" top="80" width="160" height="40">
+    <TextBox width="160" height="40">
+      <Text id="titleText" text="Hi" fontFamily="Noto Sans CJK SC" fontSize="20"/>
+      <Fill color="#000000"/>
+    </TextBox>
+  </Layer>
+  <Layer id="buttonLayer" top="120" width="40" height="40">
+    <Rectangle width="40" height="40"/>
+    <Fill color="#808080"/>
+  </Layer>
+  <Layer id="buttonHotspot" role="hotspot" top="120" width="40" height="40"/>
+  <Layer id="slotLayer" role="slot" left="40" top="120" width="40" height="40"/>
+  <DataBind source="$vm.tint" target="@colorFill" channel="color"/>
+  <DataBind source="$vm.opacity" target="@alphaFill" channel="alpha"/>
+  <DataBind source="$vm.visible" target="@visibleLayer" channel="visible"/>
+  <DataBind source="$vm.fired" target="@triggerLayer" channel="visible"/>
+  <DataBind source="$vm.photo" target="@photoPattern" channel="image"/>
+  <DataBind source="$vm.title" target="@titleText" channel="text"/>
+</pagx>

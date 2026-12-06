@@ -139,7 +139,9 @@ void PAGComposition::propagateTimeLock(double parentClockSeconds) {
     effectiveClock = (parentClockSeconds - static_cast<double>(timeLockStartValue)) *
                      static_cast<double>(timeLockScaleValue);
     for (auto& timeline : timelines) {
-      auto animation = std::dynamic_pointer_cast<PAGAnimation>(timeline);
+      auto animation = timeline != nullptr && timeline->type() == TimelineType::Animation
+                           ? std::static_pointer_cast<PAGAnimation>(timeline)
+                           : nullptr;
       if (animation != nullptr) {
         animation->setCurrentTime(static_cast<int64_t>(llround(effectiveClock * 1e6)));
       }

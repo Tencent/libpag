@@ -675,6 +675,326 @@ FontLocation SystemFonts::FindFont(const std::string& family, const std::string&
 
 }  // namespace pagx
 
+#elif defined(__ANDROID__)
+
+#include <unistd.h>
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+#include "pagx/xml/XMLParser.h"
+#include "tgfx/core/Typeface.h"
+
+namespace pagx {
+
+namespace {
+
+// Android exposes installed fonts through /system/etc/fonts.xml (and, since Android 12, through
+// /system/etc/font_fallback.xml for the locale fallback chains). Both list every face with its
+// weight and slant but not its style name, so the style is derived from the two attributes.
+constexpr const char* FontsXmlPath = "/system/etc/fonts.xml";
+constexpr const char* FontFallbackXmlPath = "/system/etc/font_fallback.xml";
+constexpr const char* SystemFontsDir = "/system/fonts/";
+
+struct AndroidFontFace {
+  std::string path = {};
+  std::string family = {};
+  std::string style = {};
+  std::string lang = {};
+  int ttcIndex = 0;
+};
+
+std::string WeightToStyleName(int weight, bool italic) {
+  const char* name = "Regular";
+  if (weight < 150) {
+    name = "Thin";
+  } else if (weight < 250) {
+    name = "ExtraLight";
+  } else if (weight < 350) {
+    name = "Light";
+  } else if (weight < 450) {
+    name = "Regular";
+  } else if (weight < 550) {
+    name = "Medium";
+  } else if (weight < 650) {
+    name = "SemiBold";
+  } else if (weight < 750) {
+    name = "Bold";
+  } else if (weight < 850) {
+    name = "ExtraBold";
+  } else {
+    name = "Black";
+  }
+  return italic ? std::string(name) + " Italic" : std::string(name);
+}
+
+std::string ResolveFontPath(const std::string& file) {
+  if (file.empty() || file[0] == '/') {
+    return file;
+  }
+  return std::string(SystemFontsDir) + file;
+}
+
+class FontsXmlParser : public XMLParser {
+ public:
+  std::vector<AndroidFontFace> faces = {};
+
+ protected:
+  bool onStartElement(const char* element) override {
+    if (std::strcmp(element, "family") == 0) {
+      familyName.clear();
+      familyLang.clear();
+    } else if (std::strcmp(element, "font") == 0) {
+      inFont = true;
+      fileName.clear();
+      weight = 400;
+      italic = false;
+      ttcIndex = 0;
+    }
+    return false;
+  }
+
+  bool onAddAttribute(const char* name, const char* value) override {
+    if (inFont) {
+      if (std::strcmp(name, "weight") == 0) {
+        weight = std::atoi(value);
+      } else if (std::strcmp(name, "style") == 0) {
+        italic = std::strcmp(value, "italic") == 0;
+      } else if (std::strcmp(name, "index") == 0) {
+        ttcIndex = std::atoi(value);
+      }
+    } else if (std::strcmp(name, "name") == 0) {
+      familyName = value;
+    } else if (std::strcmp(name, "lang") == 0) {
+      familyLang = value;
+    }
+    return false;
+  }
+
+  bool onText(const std::string& text) override {
+    if (inFont) {
+      auto start = text.find_first_not_of(" \t\r\n");
+      if (start != std::string::npos) {
+        auto end = text.find_last_not_of(" \t\r\n");
+        fileName = text.substr(start, end - start + 1);
+      }
+    }
+    return false;
+  }
+
+  bool onEndElement(const char* element) override {
+    if (std::strcmp(element, "font") == 0) {
+      if (inFont && !fileName.empty()) {
+        AndroidFontFace face = {};
+        face.path = ResolveFontPath(fileName);
+        face.family = familyName;
+        face.style = WeightToStyleName(weight, italic);
+        face.lang = familyLang;
+        face.ttcIndex = ttcIndex;
+        faces.push_back(std::move(face));
+      }
+      inFont = false;
+    } else if (std::strcmp(element, "family") == 0) {
+      familyName.clear();
+      familyLang.clear();
+    }
+    return false;
+  }
+
+ private:
+  bool inFont = false;
+  std::string familyName = {};
+  std::string familyLang = {};
+  std::string fileName = {};
+  int weight = 400;
+  bool italic = false;
+  int ttcIndex = 0;
+};
+
+void ParseFontsXml(const char* path, std::vector<AndroidFontFace>* faces) {
+  if (path == nullptr || access(path, R_OK) != 0) {
+    return;
+  }
+  FontsXmlParser parser = {};
+  if (!parser.parseFile(path)) {
+    return;
+  }
+  for (const auto& face : parser.faces) {
+    if (access(face.path.c_str(), R_OK) != 0) {
+      continue;
+    }
+    faces->push_back(face);
+  }
+}
+
+std::vector<AndroidFontFace> BuildSystemFaces() {
+  std::vector<AndroidFontFace> faces = {};
+  ParseFontsXml(FontsXmlPath, &faces);
+  ParseFontsXml(FontFallbackXmlPath, &faces);
+  return faces;
+}
+
+const std::vector<AndroidFontFace>& SystemFaces() {
+  static const std::vector<AndroidFontFace> faces = BuildSystemFaces();
+  return faces;
+}
+
+// The family and style names exposed by Android's own font APIs are the ones recorded inside the
+// font files, so the name table is built by opening each face listed in fonts.xml. Only the
+// families a document actually asks for are looked up through this table (or through
+// AllFontFamilies), because opening every face is expensive.
+struct NamedFace {
+  std::string path = {};
+  std::string family = {};
+  std::string style = {};
+  int ttcIndex = 0;
+};
+
+std::vector<NamedFace> BuildNamedFaces() {
+  std::vector<NamedFace> result = {};
+  std::set<std::string> seen = {};
+  for (const auto& face : SystemFaces()) {
+    auto key = face.path + "#" + std::to_string(face.ttcIndex);
+    if (!seen.insert(key).second) {
+      continue;
+    }
+    auto typeface = tgfx::Typeface::MakeFromPath(face.path, face.ttcIndex);
+    if (typeface == nullptr || typeface->fontFamily().empty()) {
+      continue;
+    }
+    NamedFace named = {};
+    named.path = face.path;
+    named.family = typeface->fontFamily();
+    named.style = typeface->fontStyle();
+    named.ttcIndex = face.ttcIndex;
+    result.push_back(named);
+    if (!face.family.empty() && SystemFonts::NormalizeFontName(face.family) !=
+                                    SystemFonts::NormalizeFontName(named.family)) {
+      NamedFace alias = named;
+      alias.family = face.family;
+      alias.style = face.style;
+      result.push_back(std::move(alias));
+    }
+  }
+  return result;
+}
+
+const std::vector<NamedFace>& NamedFaces() {
+  static const std::vector<NamedFace> faces = BuildNamedFaces();
+  return faces;
+}
+
+}  // namespace
+
+std::vector<FontLocation> SystemFonts::FallbackTypefaces() {
+  std::vector<FontLocation> fallbacks = {};
+  std::set<std::string> seen = {};
+  for (const auto& face : SystemFaces()) {
+    auto key = face.path + "#" + std::to_string(face.ttcIndex);
+    if (!seen.insert(key).second) {
+      continue;
+    }
+    FontLocation location = {};
+    location.path = face.path;
+    location.fontFamily = face.family;
+    location.fontStyle = face.style;
+    location.ttcIndex = face.ttcIndex;
+    fallbacks.push_back(std::move(location));
+  }
+  return fallbacks;
+}
+
+std::vector<FontFamilyEntry> SystemFonts::AllFontFamilies() {
+  std::vector<FontFamilyEntry> entries = {};
+  std::map<std::string, size_t> familyIndex = {};
+  std::vector<std::set<std::string> > seenStyles = {};
+  for (const auto& face : NamedFaces()) {
+    if (face.family.empty()) {
+      continue;
+    }
+    auto [it, inserted] = familyIndex.try_emplace(face.family, entries.size());
+    if (inserted) {
+      FontFamilyEntry entry = {};
+      entry.family = face.family;
+      entries.push_back(std::move(entry));
+      seenStyles.emplace_back();
+      it->second = entries.size() - 1;
+    }
+    auto index = it->second;
+    if (seenStyles[index].insert(face.style).second) {
+      entries[index].styles.push_back(face.style);
+    }
+  }
+  return entries;
+}
+
+FontLocation SystemFonts::FindFont(const std::string& family, const std::string& style) {
+  if (family.empty()) {
+    return {};
+  }
+  auto normalizedFamily = SystemFonts::NormalizeFontName(family);
+  auto normalizedStyle = SystemFonts::NormalizeFontName(style);
+  // fonts.xml also names a few generic families (sans-serif, serif...). Resolve those first; they
+  // point at the family Google installs as the default for that generic name.
+  const AndroidFontFace* regular = nullptr;
+  const AndroidFontFace* exact = nullptr;
+  for (const auto& face : SystemFaces()) {
+    if (face.family.empty() || SystemFonts::NormalizeFontName(face.family) != normalizedFamily) {
+      continue;
+    }
+    if (regular == nullptr &&
+        SystemFonts::NormalizeFontName(face.style) == SystemFonts::NormalizeFontName("Regular")) {
+      regular = &face;
+    }
+    if (!normalizedStyle.empty() && SystemFonts::NormalizeFontName(face.style) == normalizedStyle) {
+      exact = &face;
+      break;
+    }
+  }
+  const AndroidFontFace* alias = exact != nullptr ? exact : (style.empty() ? regular : nullptr);
+  if (alias != nullptr) {
+    FontLocation location = {};
+    location.path = alias->path;
+    location.fontFamily = alias->family;
+    location.fontStyle = alias->style;
+    location.ttcIndex = alias->ttcIndex;
+    return location;
+  }
+  // The family and style names recorded inside the font files are the ones documents use; the
+  // XML names resolved above are only aliases.
+  FontLocation location = {};
+  const NamedFace* namedRegular = nullptr;
+  const NamedFace* namedExact = nullptr;
+  for (const auto& face : NamedFaces()) {
+    if (SystemFonts::NormalizeFontName(face.family) != normalizedFamily) {
+      continue;
+    }
+    if (namedRegular == nullptr &&
+        SystemFonts::NormalizeFontName(face.style) == SystemFonts::NormalizeFontName("Regular")) {
+      namedRegular = &face;
+    }
+    if (!normalizedStyle.empty() && SystemFonts::NormalizeFontName(face.style) == normalizedStyle) {
+      namedExact = &face;
+      break;
+    }
+  }
+  const NamedFace* matched =
+      namedExact != nullptr ? namedExact : (style.empty() ? namedRegular : nullptr);
+  if (matched == nullptr) {
+    return {};
+  }
+  location.path = matched->path;
+  location.fontFamily = matched->family;
+  location.fontStyle = matched->style;
+  location.ttcIndex = matched->ttcIndex;
+  return location;
+}
+
+}  // namespace pagx
+
 #elif defined(__linux__)
 
 #include <fontconfig/fontconfig.h>

@@ -47,6 +47,13 @@ class PAGViewModelValueImage : public PAGViewModelValue {
    */
   void value(std::shared_ptr<PAGImage> v);
 
+  /**
+   * Restores the document's default image for this property, or null when the property has none.
+   * Any value assigned through value() is discarded, so later reloads of the underlying image
+   * resource are applied again.
+   */
+  void resetToDefault();
+
  protected:
   /**
    * Internal write entry point. When fromVM is true, behaves exactly like value(v). When fromVM

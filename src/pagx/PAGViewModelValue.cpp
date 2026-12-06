@@ -30,6 +30,7 @@
 #include "pagx/PAGViewModelValueTrigger.h"
 #include "pagx/PropertyData.h"
 #include "pagx/SuppressDelegation.h"
+#include "pagx/utils/ImageDecodeUtils.h"
 
 namespace pagx {
 
@@ -195,6 +196,14 @@ void PAGViewModelValueImage::setValueInternal(std::shared_ptr<PAGImage> v, bool 
   }
   propertyValue = std::move(v);
   notifyChanged(fromVM);
+}
+
+void PAGViewModelValueImage::resetToDefault() {
+  // An explicit value() call claims the value so resource reloads no longer overwrite it;
+  // resetting releases that claim and re-decodes the document's default image (null when the
+  // property declares none).
+  userAssigned = false;
+  setValueInternal(DecodeImageNode(sourceImage), true);
 }
 
 void PAGViewModelValueTrigger::fire() {

@@ -41,6 +41,7 @@
 #include "pagx/runtime/SequencePlayer.h"
 #include "pagx/tgfx.h"
 #include "pagx/types/Matrix.h"
+#include "pagx/utils/ImageDecodeUtils.h"
 #include "renderer/LayerBuilder.h"
 #include "renderer/TextHolder.h"
 #include "renderer/ToTGFX.h"
@@ -48,25 +49,6 @@
 #include "tgfx/layers/vectors/ImagePattern.h"
 
 namespace pagx {
-
-// Decodes an <Image> resource node into a PAGImage using the same precedence as the renderer's
-// ImagePattern path: host-injected data first, then an inline data URI, then an external file path.
-// Returns nullptr for a null node or one with no usable source.
-static std::shared_ptr<PAGImage> DecodeImageNode(const Image* imageNode) {
-  if (imageNode == nullptr) {
-    return nullptr;
-  }
-  if (imageNode->data) {
-    return PAGImage::MakeFromData(imageNode->data);
-  }
-  if (imageNode->filePath.find("data:") == 0) {
-    return PAGImage::MakeFromDataURI(imageNode->filePath);
-  }
-  if (!imageNode->filePath.empty()) {
-    return PAGImage::MakeFromPath(imageNode->filePath);
-  }
-  return nullptr;
-}
 
 PAGScene::PAGScene() = default;
 
@@ -578,7 +560,10 @@ void PAGScene::advanceAndApply(int64_t deltaMicroseconds) {
     // Time-lock pass (spec 6.3): locked composition instances derive their position from the
     // default timeline's current time (the parent clock), not from their own advancement.
     auto defaultTimeline = getDefaultTimeline();
-    auto animation = std::dynamic_pointer_cast<PAGAnimation>(defaultTimeline);
+    auto animation =
+        defaultTimeline != nullptr && defaultTimeline->type() == TimelineType::Animation
+            ? std::static_pointer_cast<PAGAnimation>(defaultTimeline)
+            : nullptr;
     if (animation != nullptr) {
       _rootComposition->propagateTimeLock(static_cast<double>(animation->currentTime()) /
                                           1000000.0);
@@ -628,7 +613,9 @@ void PAGScene::applyTimeStretch() {
   // Loop mapping: Repeat / RepeatInverted map onto Loop / PingPong; None and Scale hold the
   // last frame instead of looping.
   auto timeline = getDefaultTimeline();
-  auto animation = std::dynamic_pointer_cast<PAGAnimation>(timeline);
+  auto animation = timeline != nullptr && timeline->type() == TimelineType::Animation
+                       ? std::static_pointer_cast<PAGAnimation>(timeline)
+                       : nullptr;
   if (animation != nullptr) {
     switch (_stretchMode) {
       case TimeStretchMode::Repeat:
@@ -668,7 +655,9 @@ void PAGScene::flushSequenceFrames() {
   // local clock from it (see FlushCompositionSequenceFrames).
   double currentTime = 0.0;
   auto defaultTimeline = getDefaultTimeline();
-  auto animation = std::dynamic_pointer_cast<PAGAnimation>(defaultTimeline);
+  auto animation = defaultTimeline != nullptr && defaultTimeline->type() == TimelineType::Animation
+                       ? std::static_pointer_cast<PAGAnimation>(defaultTimeline)
+                       : nullptr;
   if (animation != nullptr) {
     currentTime = static_cast<double>(animation->currentTime()) / 1000000.0;
   }

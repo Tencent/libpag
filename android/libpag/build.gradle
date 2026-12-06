@@ -18,12 +18,19 @@ android {
     defaultConfig {
         minSdkVersion rootProject.minSdkVersion
         targetSdkVersion rootProject.targetSdkVersion
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
 
         externalNativeBuild {
             cmake {
                 arguments "-DANDROID_STL=c++_static",
                         "-DPAG_USE_LIBAVC=OFF",
-                        "-DPAG_USE_FFAVC=ON"
+                        "-DPAG_USE_FFAVC=ON",
+                        "-DPAG_BUILD_PAGX=ON"
+                // Links the local tgfx checkout for development builds that need unreleased tgfx
+                // APIs. Without the property the bundled third_party/tgfx is used.
+                if (project.hasProperty("tgfxDir")) {
+                    arguments "-DTGFX_DIR=${project.property("tgfxDir")}"
+                }
             }
         }
 
@@ -42,6 +49,9 @@ android {
     sourceSets {
         main {
             jniLibs.srcDirs = ["libs"]
+        }
+        androidTest {
+            assets.srcDirs = ["../../resources/pagx/mobile_runtime"]
         }
     }
     buildTypes {
@@ -64,6 +74,10 @@ android {
 dependencies {
     implementation fileTree(dir: 'libs', include: ['*.jar'])
     implementation("androidx.exifinterface:exifinterface:1.3.3")
+    implementation("androidx.annotation:annotation:1.7.1")
+    androidTestImplementation("junit:junit:4.13.2")
+    androidTestImplementation("androidx.test.ext:junit:1.1.5")
+    androidTestImplementation("androidx.test:runner:1.5.2")
 }
 
 task androidSourcesJar(type: Jar) {

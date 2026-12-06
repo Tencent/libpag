@@ -1,0 +1,60 @@
+/////////////////////////////////////////////////////////////////////////////////////////////////
+//
+//  Tencent is pleased to support the open source community by making libpag available.
+//
+//  Copyright (C) 2026 Tencent. All rights reserved.
+//
+//  Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file
+//  except in compliance with the License. You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+//  unless required by applicable law or agreed to in writing, software distributed under the
+//  license is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND,
+//  either express or implied. see the license for the specific language governing permissions
+//  and limitations under the license.
+//
+/////////////////////////////////////////////////////////////////////////////////////////////////
+
+#pragma once
+
+#include <jni.h>
+#include <memory>
+#include "pagx/PAGImage.h"
+#include "pagx/PAGLayer.h"
+#include "pagx/PAGScene.h"
+#include "pagx/PAGSurface.h"
+#include "pagx/PAGViewModel.h"
+#include "pagx/PAGXDocument.h"
+
+namespace pagx {
+
+struct PAGXSceneHandle {
+  std::shared_ptr<PAGXDocument> document = nullptr;
+  std::shared_ptr<PAGScene> scene = nullptr;
+};
+
+struct PAGXViewModelHandle {
+  std::shared_ptr<PAGViewModel> viewModel = nullptr;
+};
+
+struct PAGXImageHandle {
+  std::shared_ptr<PAGImage> image = nullptr;
+};
+
+struct PAGXRoleLayerHandle {
+  std::shared_ptr<PAGLayer> layer = nullptr;
+};
+
+struct PAGXRenderTargetHandle {
+  std::shared_ptr<PAGScene> scene = nullptr;
+  bool playing = false;
+};
+
+/**
+ * Builds an org.libpag.pagx.PAGXRoleLayer wrapping the given layer. The Java object takes ownership
+ * of the native handle.
+ */
+jobject MakePAGXRoleLayerObject(JNIEnv* env, const std::shared_ptr<PAGLayer>& layer);
+
+}  // namespace pagx

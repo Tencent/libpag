@@ -318,6 +318,10 @@ if (PAG_BUILD_PAGX)
     list(APPEND PAGX_CORE_SOURCES src/pagx/svg/SVGPathParser.cpp)
     list(APPEND PAG_FILES ${PAGX_CORE_SOURCES} ${PAGX_UTILS_SOURCES} ${PAGX_XML_SOURCES})
     list(APPEND PAG_FILES ${PAGX_PAG_SOURCES})
+    # The legacy PAG importer downcasts pag::Property<T> subclasses, which needs RTTI even in
+    # builds that disable it globally (Android).
+    set_source_files_properties(src/pagx/pag/importer/KeyframeConverter.cpp
+            PROPERTIES COMPILE_OPTIONS "-frtti")
     # renderer module (text layout, font embedding, etc.)
     file(GLOB_RECURSE RENDERER_FILES CONFIGURE_DEPENDS src/renderer/*.*)
     list(APPEND PAG_FILES ${RENDERER_FILES})
