@@ -1,0 +1,32 @@
+<pagx width="240" height="200">
+  <Layer id="familyLayer" width="240" height="40">
+    <TextBox id="familyBox" left="10" top="6" width="72" wordWrap="false" overflow="ellipsis">
+      <Text id="family" text="AB&#x1F468;&#x200D;&#x1F469;&#x200D;&#x1F467;&#x200D;&#x1F466;CD" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="familyCutLayer" top="40" width="240" height="40">
+    <TextBox id="familyCutBox" left="10" top="6" width="60" wordWrap="false" overflow="ellipsis">
+      <Text id="familyCut" text="AB&#x1F468;&#x200D;&#x1F469;&#x200D;&#x1F467;&#x200D;&#x1F466;CD" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="familyVisibleLayer" top="80" width="240" height="40">
+    <TextBox id="familyVisibleBox" left="10" top="6" width="72" wordWrap="false">
+      <Text id="familyVisible" text="AB&#x1F468;&#x200D;&#x1F469;&#x200D;&#x1F467;&#x200D;&#x1F466;CD" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="pairLayer" top="120" width="240" height="40">
+    <TextBox id="pairBox" left="10" top="6" width="80" wordWrap="false" overflow="ellipsis">
+      <Text id="pair" text="AB&#x1F436;&#x200D;&#x1F355;CD" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="pairVisibleLayer" top="160" width="240" height="40">
+    <TextBox id="pairVisibleBox" left="10" top="6" width="80" wordWrap="false">
+      <Text id="pairVisible" text="AB&#x1F436;&#x200D;&#x1F355;CD" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+</pagx>

@@ -1,0 +1,14 @@
+<pagx width="240" height="80">
+  <Layer id="emojiLayer" width="240" height="40">
+    <TextBox id="emojiBox" left="10" top="6" width="70" wordWrap="false" overflow="ellipsis">
+      <Text id="emoji" text="&#x1F436;&#x1F431;&#x1F42D;&#x1F439;&#x1F430;" fontFamily="Noto Color Emoji" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="emojiVisibleLayer" top="40" width="240" height="40">
+    <TextBox id="emojiVisibleBox" left="10" top="6" width="70" wordWrap="false">
+      <Text id="emojiVisible" text="&#x1F436;&#x1F431;&#x1F42D;&#x1F439;&#x1F430;" fontFamily="Noto Color Emoji" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+</pagx>

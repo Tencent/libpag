@@ -1,0 +1,26 @@
+<pagx width="240" height="160">
+  <Layer id="mixLayer" width="240" height="40">
+    <TextBox id="mixBox" left="10" top="6" width="100" wordWrap="false" overflow="ellipsis">
+      <Text id="mix" text="升级Premium会员" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="mixVisibleLayer" top="40" width="240" height="40">
+    <TextBox id="mixVisibleBox" left="10" top="6" width="100" wordWrap="false">
+      <Text id="mixVisible" text="升级Premium会员" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="latinLayer" top="80" width="240" height="40">
+    <TextBox id="latinBox" left="10" top="6" width="130" wordWrap="false" overflow="ellipsis">
+      <Text id="latin" text="会员 Premium plan" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="latinVisibleLayer" top="120" width="240" height="40">
+    <TextBox id="latinVisibleBox" left="10" top="6" width="130" wordWrap="false">
+      <Text id="latinVisible" text="会员 Premium plan" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+</pagx>

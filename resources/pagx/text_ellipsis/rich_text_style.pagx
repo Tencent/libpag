@@ -1,0 +1,38 @@
+<pagx width="240" height="200">
+  <Layer id="valueLayer" width="240" height="56">
+    <TextBox id="valueBox" left="10" top="6" width="150" wordWrap="false" overflow="ellipsis">
+      <Group>
+        <Text id="valueLabel" text="Total " fontFamily="Noto Sans SC" fontSize="16"/>
+        <Fill color="#6B7280"/>
+      </Group>
+      <Group>
+        <Text id="value" text="1234567890" fontFamily="Noto Sans SC" fontSize="28"/>
+        <Fill color="#DC2626"/>
+      </Group>
+    </TextBox>
+  </Layer>
+  <Layer id="labelLayer" top="56" width="240" height="56">
+    <TextBox id="labelBox" left="10" top="6" width="60" wordWrap="false" overflow="ellipsis">
+      <Group>
+        <Text id="labelLabel" text="Total " fontFamily="Noto Sans SC" fontSize="16"/>
+        <Fill color="#6B7280"/>
+      </Group>
+      <Group>
+        <Text id="labelValue" text="1234567890" fontFamily="Noto Sans SC" fontSize="28"/>
+        <Fill color="#DC2626"/>
+      </Group>
+    </TextBox>
+  </Layer>
+  <Layer id="tinyLayer" top="112" width="240" height="88">
+    <TextBox id="tinyBox" left="10" top="6" width="4" wordWrap="false" overflow="ellipsis">
+      <Group>
+        <Text id="tinyLabel" text="Total&#10;" fontFamily="Noto Sans SC" fontSize="16"/>
+        <Fill color="#6B7280"/>
+      </Group>
+      <Group>
+        <Text id="tinyValue" text="1234567890" fontFamily="Noto Sans SC" fontSize="28"/>
+        <Fill color="#DC2626"/>
+      </Group>
+    </TextBox>
+  </Layer>
+</pagx>

@@ -155,6 +155,11 @@ class TextLayoutContext {
     float maxLineHeight = 0;
     float metricsHeight = 0;
     float roundingRatio = 1.0f;
+    // The line break that starts the line; an empty first line has none and keeps the one that
+    // ends it. An empty line is as high as its font, and an ellipsis set on it takes its style.
+    GlyphInfo lineBreak = {};
+    // Set when the line ends with an ellipsis appended by overflow="ellipsis".
+    bool truncated = false;
   };
 
   // Vertical glyph group with layout metrics. Usually contains a single glyph, but consecutive
@@ -387,10 +392,11 @@ class TextLayoutContext {
       result.bounds = Rect::MakeXYWH(0, anchorY, totalColumnWidth, maxColumnHeight);
     } else {
       auto lines = layoutLines(allGlyphs, params);
+      auto visibleLineCount = VisibleLineCount(params, lines);
       if (params.overflow == Overflow::Ellipsis) {
-        truncateOverflowingLines(lines, params, paragraphRTL);
+        truncateOverflowingLines(lines, visibleLineCount, params, paragraphRTL);
       }
-      buildTextBlobWithLayout(params, lines, result, paragraphRTL);
+      buildTextBlobWithLayout(params, lines, visibleLineCount, result, paragraphRTL);
       float maxLineWidth = 0;
       float totalHeight = 0;
       for (auto& line : lines) {
@@ -555,9 +561,13 @@ class TextLayoutContext {
       auto& glyph = allGlyphs[i];
 
       if (glyph.unichar == '\n') {
+        if (lines.size() == 1 && currentLine->glyphs.empty()) {
+          currentLine->lineBreak = glyph;
+        }
         FinishLine(currentLine, params.lineHeight, pendingNewlineFontLineHeight);
         lines.emplace_back();
         currentLine = &lines.back();
+        currentLine->lineBreak = glyph;
         currentLineWidth = 0;
         lastBreakIndex = -1;
         pendingNewlineFontLineHeight = glyph.fontLineHeight;
@@ -794,21 +804,29 @@ class TextLayoutContext {
     }
   }
 
-  // Text that does not wrap is cut line by line; wrapped text only when it typesets to one line,
-  // since a wrapped line only overflows when a single cluster is wider than the box.
-  void truncateOverflowingLines(std::vector<LineInfo>& lines, const TextLayoutParams& params,
-                                bool paragraphRTL) {
+  // A line wider than the box is cut: every line of text that does not wrap, and wrapped text only
+  // when it typesets to one line, since a wrapped line only overflows when a single cluster is
+  // wider than the box. When lines below the box are dropped, the last line kept ends with an
+  // ellipsis as well, unless it was cut already. Lines that are dropped are left alone.
+  void truncateOverflowingLines(std::vector<LineInfo>& lines, size_t visibleLineCount,
+                                const TextLayoutParams& params, bool paragraphRTL) {
     if (std::isnan(params.boxWidth)) {
       return;
     }
-    bool wraps = params.wordWrap && params.boxWidth > 0;
-    if (wraps && lines.size() > 1) {
-      return;
-    }
     uint8_t ellipsisLevel = paragraphRTL ? 1 : 0;
-    for (auto& line : lines) {
-      if (!line.glyphs.empty() && ContentWidth(line) > params.boxWidth) {
-        truncateLine(line, params.boxWidth, ellipsisLevel);
+    bool wraps = params.wordWrap && params.boxWidth > 0;
+    if (!wraps || lines.size() == 1) {
+      for (size_t i = 0; i < visibleLineCount; i++) {
+        auto& line = lines[i];
+        if (!line.glyphs.empty() && ContentWidth(line) > params.boxWidth) {
+          endWithEllipsis(line, params.boxWidth, ellipsisLevel, true);
+        }
+      }
+    }
+    if (visibleLineCount > 0 && visibleLineCount < lines.size()) {
+      auto& lastLine = lines[visibleLineCount - 1];
+      if (!lastLine.truncated) {
+        endWithEllipsis(lastLine, params.boxWidth, ellipsisLevel, false);
       }
     }
   }
@@ -859,25 +877,48 @@ class TextLayoutContext {
     return right;
   }
 
-  // Keeps the longest run of whole clusters that leaves room for the ellipsis, without white space
-  // at its end, and appends the ellipsis in the style of the last kept glyph's Text, or of the
-  // first glyph's Text when nothing fits. The kept glyphs stay where they were laid out.
-  void truncateLine(LineInfo& line, float boxWidth, uint8_t ellipsisLevel) {
+  // Ends the line with an ellipsis after the longest run of whole clusters that leaves room for it,
+  // without white space at its end. A line cut for being too wide loses at least one cluster; the
+  // last line kept above dropped lines keeps all of them when they leave room. The ellipsis takes
+  // the style of the last kept glyph's Text, or of the first glyph's Text when nothing fits. The
+  // kept glyphs stay where they were laid out.
+  void endWithEllipsis(LineInfo& line, float boxWidth, uint8_t ellipsisLevel, bool cut) {
     auto& glyphs = line.glyphs;
+    line.truncated = true;
+    if (glyphs.empty()) {
+      // An empty line is as high as the font of its line break. The ellipsis takes the style of
+      // that line break and the line its font metrics, as for a line holding just the ellipsis.
+      const auto& lineBreak = line.lineBreak;
+      const auto& ellipsis = ellipsisGlyphs(lineBreak.sourceText, ellipsisLevel);
+      float x = 0;
+      for (auto glyph : ellipsis) {
+        glyph.xPosition = x;
+        x += glyph.squashedAdvance + glyph.letterSpacing;
+        glyphs.push_back(glyph);
+      }
+      line.width = AppendedWidth(0, ellipsis);
+      line.maxAscent = fabsf(lineBreak.ascent);
+      line.maxDescent = lineBreak.descent;
+      line.metricsHeight = lineBreak.fontLineHeight;
+      return;
+    }
     std::vector<float> pens(glyphs.size() + 1, 0.0f);
     for (size_t i = 0; i < glyphs.size(); i++) {
       pens[i + 1] = pens[i] + (glyphs[i].squashedAdvance + glyphs[i].letterSpacing);
     }
-    size_t kept = glyphs.size();
+    size_t kept = cut ? PreviousClusterStart(glyphs, glyphs.size()) : glyphs.size();
     const std::vector<GlyphInfo>* ellipsis = nullptr;
-    do {
-      kept = PreviousClusterStart(glyphs, kept);
+    while (true) {
       while (kept > 0 && LineBreaker::IsWhitespace(glyphs[kept - 1].unichar)) {
         kept--;
       }
       auto* styleText = kept > 0 ? glyphs[kept - 1].sourceText : glyphs.front().sourceText;
       ellipsis = &ellipsisGlyphs(styleText, ellipsisLevel);
-    } while (kept > 0 && AppendedWidth(pens[kept], *ellipsis) > boxWidth);
+      if (kept == 0 || AppendedWidth(pens[kept], *ellipsis) <= boxWidth) {
+        break;
+      }
+      kept = PreviousClusterStart(glyphs, kept);
+    }
     glyphs.resize(kept);
     float x = pens[kept];
     for (auto glyph : *ellipsis) {
@@ -1093,12 +1134,7 @@ class TextLayoutContext {
     }
   }
 
-  void buildTextBlobWithLayout(const TextLayoutParams& params, const std::vector<LineInfo>& lines,
-                               TextLayoutResult& result, bool paragraphRTL = false) {
-    if (lines.empty()) {
-      return;
-    }
-
+  static float LinesYOffset(const TextLayoutParams& params, const std::vector<LineInfo>& lines) {
     // Calculate total height using line-box model: each line contributes its full lineHeight.
     float totalHeight = 0;
     for (size_t i = 0; i < lines.size(); i++) {
@@ -1145,11 +1181,15 @@ class TextLayoutContext {
     }
     // The legacy baselineShift lifts every line's baseline (drawY = baseline - shift).
     yOffset -= params.baselineShift;
+    return yOffset;
+  }
 
-    // Use result.horizontalGlyphs to collect positioned glyphs grouped by source Text element.
-
-    bool overflowHidden = params.overflow == Overflow::Hidden;
-    float boxBottom = params.boxHeight;
+  static std::vector<float> LineBaselines(const TextLayoutParams& params,
+                                          const std::vector<LineInfo>& lines, float yOffset) {
+    float totalHeight = 0;
+    for (size_t i = 0; i < lines.size(); i++) {
+      totalHeight += lines[i].maxLineHeight;
+    }
     // Use relative coordinates for baseline calculation, then add params position at the end.
     float relativeTop = 0;
     float baselineY = 0;
@@ -1185,7 +1225,7 @@ class TextLayoutContext {
       }
     }
 
-    std::vector<BackgroundLine> backgroundLines = {};
+    std::vector<float> baselines(lines.size(), 0.0f);
     for (size_t lineIdx = 0; lineIdx < lines.size(); lineIdx++) {
       auto& line = lines[lineIdx];
       float relativeBaseline = 0;
@@ -1217,17 +1257,52 @@ class TextLayoutContext {
           baselineY = roundf(relativeBaseline + yOffset);
         }
       }
+      baselines[lineIdx] = baselineY;
       prevRelativeBaseline = relativeBaseline;
       hasPrevBaseline = !line.glyphs.empty();
       relativeTop += line.maxLineHeight;
+    }
+    return baselines;
+  }
 
-      // Skip lines that overflow below the box bottom.
-      if (overflowHidden && !std::isnan(params.boxHeight)) {
-        float lineBottom = baselineY + line.maxDescent;
-        if (lineBottom > boxBottom) {
-          break;
-        }
+  // Returns how many lines are shown. Overflow "hidden" drops the first line whose descent ends
+  // below the box and every line after it, and so does "ellipsis", which has no effect at all
+  // without a box width.
+  static size_t VisibleLineCount(const TextLayoutParams& params,
+                                 const std::vector<LineInfo>& lines) {
+    bool dropsLines = params.overflow == Overflow::Hidden ||
+                      (params.overflow == Overflow::Ellipsis && !std::isnan(params.boxWidth));
+    if (!dropsLines || std::isnan(params.boxHeight)) {
+      return lines.size();
+    }
+    auto baselines = LineBaselines(params, lines, LinesYOffset(params, lines));
+    for (size_t i = 0; i < lines.size(); i++) {
+      if (baselines[i] + lines[i].maxDescent > params.boxHeight) {
+        return i;
       }
+    }
+    return lines.size();
+  }
+
+  void buildTextBlobWithLayout(const TextLayoutParams& params, const std::vector<LineInfo>& lines,
+                               size_t visibleLineCount, TextLayoutResult& result,
+                               bool paragraphRTL) {
+    if (lines.empty()) {
+      return;
+    }
+    // An ellipsis set on an empty line gives it a baseline of its own, so the baselines are taken
+    // after the lines have been cut.
+    float yOffset = LinesYOffset(params, lines);
+    auto baselines = LineBaselines(params, lines, yOffset);
+
+    // Use result.horizontalGlyphs to collect positioned glyphs grouped by source Text element.
+    float relativeTop = 0;
+    std::vector<BackgroundLine> backgroundLines = {};
+    for (size_t lineIdx = 0; lineIdx < visibleLineCount; lineIdx++) {
+      auto& line = lines[lineIdx];
+      float baselineY = baselines[lineIdx];
+      relativeTop += line.maxLineHeight;
+      bool justifiable = !line.truncated && lineIdx < lines.size() - 1 && line.glyphs.size() > 1;
 
       // Horizontal alignment. In RTL paragraphs, Start means right-aligned and End means
       // left-aligned.
@@ -1245,10 +1320,11 @@ class TextLayoutContext {
       } else if (isEndAligned) {
         xOffset += effectiveBoxWidth - line.width;
       } else if (params.textAlign == TextAlign::Justify && !std::isnan(params.boxWidth)) {
-        // Justify: distribute extra space at word boundaries. Last line uses Start alignment.
+        // Justify: distribute extra space at word boundaries. The last line and a line ending
+        // with an ellipsis use Start alignment.
         // Gap counting is deferred until after L2 BiDi reorder so that it operates on the
         // same visual glyph order used during gap application.
-        if (lineIdx < lines.size() - 1 && line.glyphs.size() > 1) {
+        if (justifiable) {
           // Handled after BiDi L2 reorder below.
         } else if (paragraphRTL) {
           xOffset += params.boxWidth - line.width;
@@ -1293,8 +1369,7 @@ class TextLayoutContext {
       }
       // Compute justify gap count on visual-order glyphs so that counting and application use
       // the same adjacency pairs. This avoids mismatch when BiDi L2 reorder changes neighbors.
-      if (params.textAlign == TextAlign::Justify && lineIdx < lines.size() - 1 &&
-          line.glyphs.size() > 1) {
+      if (params.textAlign == TextAlign::Justify && justifiable) {
         int gapCount = 0;
         for (size_t i = 0; i + 1 < visualGlyphs.size(); i++) {
           if (LineBreaker::CanBreakBetween(visualGlyphs[i].unichar, visualGlyphs[i + 1].unichar)) {

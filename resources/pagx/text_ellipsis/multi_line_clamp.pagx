@@ -1,0 +1,128 @@
+<pagx width="440" height="670">
+  <Layer id="fiveLinesLayer" width="220" height="110">
+    <Rectangle left="10" top="6" width="200" height="90"/>
+    <Fill color="#E5E7EB"/>
+    <TextBox id="fiveLinesBox" left="10" top="6" width="200" height="90" lineHeight="30" overflow="ellipsis">
+      <Text id="fiveLines" text="春眠不觉晓处处闻啼鸟夜来风雨声花落知多少床前明月光疑是地上霜举头望明月低头思故乡白日依山尽黄河入海流" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="twoLinesLayer" left="220" width="220" height="110">
+    <Rectangle left="10" top="6" width="200" height="90"/>
+    <Fill color="#E5E7EB"/>
+    <TextBox id="twoLinesBox" left="10" top="6" width="200" height="90" lineHeight="30" overflow="ellipsis">
+      <Text id="twoLines" text="春眠不觉晓处处闻啼鸟夜来风雨声花落知多少" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="threeLinesLayer" top="110" width="220" height="110">
+    <Rectangle left="10" top="6" width="200" height="90"/>
+    <Fill color="#E5E7EB"/>
+    <TextBox id="threeLinesBox" left="10" top="6" width="200" height="90" lineHeight="30" overflow="ellipsis">
+      <Text id="threeLines" text="春眠不觉晓处处闻啼鸟夜来风雨声花落知多少床前明月光疑是地上霜" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="noWrapLayer" left="220" top="110" width="220" height="110">
+    <Rectangle left="10" top="6" width="200" height="90"/>
+    <Fill color="#E5E7EB"/>
+    <TextBox id="noWrapBox" left="10" top="6" width="200" height="90" lineHeight="30" wordWrap="false" overflow="ellipsis">
+      <Text id="noWrap" text="第一行&#10;第二行&#10;第三行&#10;第四行&#10;第五行" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="noWrapCutLayer" top="220" width="220" height="110">
+    <Rectangle left="10" top="6" width="200" height="90"/>
+    <Fill color="#E5E7EB"/>
+    <TextBox id="noWrapCutBox" left="10" top="6" width="200" height="90" lineHeight="30" wordWrap="false" overflow="ellipsis">
+      <Text id="noWrapCut" text="第一行&#10;第二行&#10;第三行很长很长很长很长很长&#10;第四行" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="emptyLineLayer" left="220" top="220" width="220" height="110">
+    <Rectangle left="10" top="6" width="200" height="52"/>
+    <Fill color="#E5E7EB"/>
+    <TextBox id="emptyLineBox" left="10" top="6" width="200" height="52" overflow="ellipsis">
+      <Group>
+        <Text id="emptyLineFirst" text="第一行" fontFamily="Noto Sans SC" fontSize="20"/>
+        <Fill color="#6B7280"/>
+      </Group>
+      <Group>
+        <Text id="emptyLineRest" text="&#10;&#10;第三行&#10;第四行" fontFamily="Noto Sans SC" fontSize="16"/>
+        <Fill color="#DC2626"/>
+      </Group>
+    </TextBox>
+  </Layer>
+  <Layer id="emptyLineSplitLayer" top="330" width="220" height="110">
+    <Rectangle left="10" top="6" width="200" height="60"/>
+    <Fill color="#E5E7EB"/>
+    <TextBox id="emptyLineSplitBox" left="10" top="6" width="200" height="60" lineHeight="30" overflow="ellipsis">
+      <Group>
+        <Text id="emptyLineSplitFirst" text="第一行&#10;" fontFamily="Noto Sans SC" fontSize="20"/>
+        <Fill color="#6B7280"/>
+      </Group>
+      <Group>
+        <Text id="emptyLineSplitRest" text="&#10;第三行&#10;第四行" fontFamily="Noto Sans SC" fontSize="16"/>
+        <Fill color="#DC2626"/>
+      </Group>
+    </TextBox>
+  </Layer>
+  <Layer id="tooShortLayer" left="220" top="330" width="220" height="110">
+    <Rectangle left="10" top="6" width="200" height="26"/>
+    <Fill color="#E5E7EB"/>
+    <TextBox id="tooShortBox" left="10" top="6" width="200" height="26" lineHeight="30" overflow="ellipsis">
+      <Text id="tooShort" text="春眠不觉晓处处闻啼鸟夜来风雨声花落知多少床前明月光疑是地上霜举头望明月低头思故乡白日依山尽黄河入海流" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="noWidthLayer" top="440" width="220" height="170">
+    <Rectangle left="10" top="6" width="200" height="90"/>
+    <Fill color="#E5E7EB"/>
+    <TextBox id="noWidthBox" left="10" top="6" height="90" lineHeight="30" wordWrap="false" overflow="ellipsis">
+      <Text id="noWidth" text="第一行&#10;第二行&#10;第三行&#10;第四行&#10;第五行" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="emptyLineReferenceLayer" left="220" top="440" width="220" height="110">
+    <Rectangle left="10" top="6" width="200" height="52"/>
+    <Fill color="#E5E7EB"/>
+    <TextBox id="emptyLineReferenceBox" left="10" top="6" width="200" height="52">
+      <Group>
+        <Text id="emptyLineReferenceFirst" text="第一行" fontFamily="Noto Sans SC" fontSize="20"/>
+        <Fill color="#6B7280"/>
+      </Group>
+      <Group>
+        <Text id="emptyLineReferenceRest" text="&#10;…" fontFamily="Noto Sans SC" fontSize="16"/>
+        <Fill color="#DC2626"/>
+      </Group>
+    </TextBox>
+  </Layer>
+  <Layer id="cutWithRoomLayer" left="220" top="550" width="220" height="60">
+    <Rectangle left="10" top="6" width="84" height="48"/>
+    <Fill color="#E5E7EB"/>
+    <TextBox id="cutWithRoomBox" left="10" top="6" width="84" height="48" wordWrap="false" overflow="ellipsis">
+      <Group>
+        <Text id="cutWithRoomLabel" text="Total " fontFamily="Noto Sans SC" fontSize="16"/>
+        <Fill color="#6B7280"/>
+      </Group>
+      <Group>
+        <Text id="cutWithRoomValue" text="1234567890&#10;more" fontFamily="Noto Sans SC" fontSize="28"/>
+        <Fill color="#DC2626"/>
+      </Group>
+    </TextBox>
+  </Layer>
+  <Layer id="leadingBreakLayer" top="610" width="220" height="60">
+    <Rectangle left="10" top="6" width="200" height="40"/>
+    <Fill color="#E5E7EB"/>
+    <TextBox id="leadingBreakBox" left="10" top="6" width="200" height="40" lineHeight="30" overflow="ellipsis">
+      <Group>
+        <Text id="leadingBreakFirst" text="&#10;" fontFamily="Noto Sans SC" fontSize="20"/>
+        <Fill color="#6B7280"/>
+      </Group>
+      <Group>
+        <Text id="leadingBreakRest" text="第二行" fontFamily="Noto Sans SC" fontSize="16"/>
+        <Fill color="#DC2626"/>
+      </Group>
+    </TextBox>
+  </Layer>
+</pagx>

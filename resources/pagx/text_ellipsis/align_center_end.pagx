@@ -1,0 +1,50 @@
+<pagx width="160" height="470">
+  <Layer id="startLayer" width="160" height="40">
+    <TextBox id="startBox" left="10" top="6" width="130" wordWrap="false" overflow="ellipsis">
+      <Text id="start" text="The quick brown fox jumps" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="centerLayer" top="40" width="160" height="40">
+    <TextBox id="centerBox" left="10" top="6" width="130" textAlign="center" wordWrap="false" overflow="ellipsis">
+      <Text id="center" text="The quick brown fox jumps" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="endLayer" top="80" width="160" height="40">
+    <TextBox id="endBox" left="10" top="6" width="130" textAlign="end" wordWrap="false" overflow="ellipsis">
+      <Text id="end" text="The quick brown fox jumps" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="justifyLayer" top="120" width="160" height="70">
+    <TextBox id="justifyBox" left="10" top="6" width="130" textAlign="justify" wordWrap="false" overflow="ellipsis">
+      <Text id="justify" text="The quick brown fox jumps&#10;lazy dog" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="clampStartLayer" top="190" width="160" height="70">
+    <TextBox id="clampStartBox" left="10" top="6" width="130" height="60" lineHeight="30" overflow="ellipsis">
+      <Text id="clampStart" text="The quick brown fox jumps over the lazy dog and runs away" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="clampCenterLayer" top="260" width="160" height="70">
+    <TextBox id="clampCenterBox" left="10" top="6" width="130" height="60" lineHeight="30" textAlign="center" overflow="ellipsis">
+      <Text id="clampCenter" text="The quick brown fox jumps over the lazy dog and runs away" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="clampEndLayer" top="330" width="160" height="70">
+    <TextBox id="clampEndBox" left="10" top="6" width="130" height="60" lineHeight="30" textAlign="end" overflow="ellipsis">
+      <Text id="clampEnd" text="The quick brown fox jumps over the lazy dog and runs away" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="clampJustifyLayer" top="400" width="160" height="70">
+    <TextBox id="clampJustifyBox" left="10" top="6" width="130" height="60" lineHeight="30" textAlign="justify" overflow="ellipsis">
+      <Text id="clampJustify" text="The quick brown fox jumps over the lazy dog and runs away" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+</pagx>

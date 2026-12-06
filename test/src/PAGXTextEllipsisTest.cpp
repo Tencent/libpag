@@ -16,6 +16,7 @@
 //
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -36,6 +37,7 @@
 #include "pagx/nodes/TextBox.h"
 #include "pagx/types/Overflow.h"
 #include "tgfx/core/Bitmap.h"
+#include "tgfx/core/Font.h"
 #include "tgfx/core/Typeface.h"
 #include "utils/Baseline.h"
 #include "utils/PAGXTestUtils.h"
@@ -54,8 +56,17 @@ static std::string FontPath() {
   return ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf");
 }
 
+static std::string EmojiFontPath() {
+  return ProjectPath::Absolute("resources/font/NotoColorEmoji.ttf");
+}
+
 static std::shared_ptr<tgfx::Typeface> SampleTypeface() {
   static auto typeface = tgfx::Typeface::MakeFromPath(FontPath());
+  return typeface;
+}
+
+static std::shared_ptr<tgfx::Typeface> EmojiTypeface() {
+  static auto typeface = tgfx::Typeface::MakeFromPath(EmojiFontPath());
   return typeface;
 }
 
@@ -78,6 +89,21 @@ static std::shared_ptr<pagx::PAGXDocument> LoadSample(const std::string& name) {
   return document;
 }
 
+// Registers the font at fontPath under its own name and makes the font at fallbackPath the first
+// fallback of the document, so the glyphs it covers never depend on the fonts of the machine.
+static std::shared_ptr<pagx::PAGXDocument> LoadSampleWithFallback(const std::string& name,
+                                                                  const std::string& fontPath,
+                                                                  const std::string& fallbackPath) {
+  auto document = pagx::PAGXImporter::FromFile(SamplePath(name));
+  if (document != nullptr) {
+    pagx::FontConfig fontConfig = {};
+    fontConfig.registerFont(fontPath, 0);
+    fontConfig.addFallbackFont(fallbackPath, 0);
+    document->applyLayout(&fontConfig);
+  }
+  return document;
+}
+
 static std::string TypefaceName(const std::shared_ptr<tgfx::Typeface>& typeface) {
   return typeface != nullptr ? typeface->fontFamily() + " " + typeface->fontStyle() : "";
 }
@@ -87,6 +113,7 @@ static std::string TypefaceName(const std::shared_ptr<tgfx::Typeface>& typeface)
 struct PlacedGlyph {
   tgfx::GlyphID glyphID = 0;
   std::string typeface = {};
+  float fontSize = 0;
   float x = 0;
   float y = 0;
 };
@@ -98,8 +125,9 @@ static std::vector<PlacedGlyph> PlacedGlyphs(const pagx::Text* text) {
   }
   for (const auto& run : text->glyphData->layoutRuns) {
     auto typeface = TypefaceName(run.font.getTypeface());
+    auto fontSize = run.font.getSize();
     for (size_t i = 0; i < run.glyphs.size(); i++) {
-      glyphs.push_back({run.glyphs[i], typeface, run.positions[i].x, run.positions[i].y});
+      glyphs.push_back({run.glyphs[i], typeface, fontSize, run.positions[i].x, run.positions[i].y});
     }
   }
   return glyphs;
@@ -132,9 +160,12 @@ static size_t CountGlyph(const std::vector<PlacedGlyph>& glyphs, tgfx::GlyphID g
   return count;
 }
 
-// Compares the first count glyphs exactly: the same glyph of the same typeface at the same place.
+// Compares the first count glyphs: the same glyph of the same typeface and size, at the place of
+// the expected one moved right by shift. Without a shift the positions must agree exactly; a
+// shift is added by the layout in a different order, so it is allowed a rounding difference.
 static testing::AssertionResult SameGlyphs(const std::vector<PlacedGlyph>& actual,
-                                           const std::vector<PlacedGlyph>& expected, size_t count) {
+                                           const std::vector<PlacedGlyph>& expected, size_t count,
+                                           float shift = 0.0f) {
   if (actual.size() < count || expected.size() < count) {
     return testing::AssertionFailure() << "only " << actual.size() << " and " << expected.size()
                                        << " glyphs, " << count << " compared";
@@ -142,11 +173,14 @@ static testing::AssertionResult SameGlyphs(const std::vector<PlacedGlyph>& actua
   for (size_t i = 0; i < count; i++) {
     const auto& a = actual[i];
     const auto& e = expected[i];
-    if (a.glyphID != e.glyphID || a.typeface != e.typeface || a.x != e.x || a.y != e.y) {
+    auto expectedX = e.x + shift;
+    bool sameX = shift == 0.0f ? a.x == e.x : std::fabs(a.x - expectedX) < 0.001f;
+    if (a.glyphID != e.glyphID || a.typeface != e.typeface || a.fontSize != e.fontSize || !sameX ||
+        a.y != e.y) {
       return testing::AssertionFailure()
-             << "glyph " << i << " is " << a.glyphID << " of " << a.typeface << " at (" << a.x
-             << ", " << a.y << "), expected " << e.glyphID << " of " << e.typeface << " at (" << e.x
-             << ", " << e.y << ")";
+             << "glyph " << i << " is " << a.glyphID << " of " << a.typeface << " " << a.fontSize
+             << " at (" << a.x << ", " << a.y << "), expected " << e.glyphID << " of " << e.typeface
+             << " " << e.fontSize << " at (" << expectedX << ", " << e.y << ")";
     }
   }
   return testing::AssertionSuccess();
@@ -183,6 +217,41 @@ static bool HasInk(const tgfx::Bitmap& bitmap, int left, int top, int right, int
     }
   }
   return false;
+}
+
+// Returns the most opaque pixel inside the ink bounds of a glyph of the sample font, drawn by a
+// TextBox whose origin is at (boxX, boxY) on the canvas.
+static tgfx::Color GlyphInkColor(const tgfx::Bitmap& bitmap, const PlacedGlyph& glyph, float boxX,
+                                 float boxY) {
+  tgfx::Font font(SampleTypeface(), glyph.fontSize);
+  auto bounds = font.getBounds(glyph.glyphID);
+  auto left = static_cast<int>(std::floor(boxX + glyph.x + bounds.left));
+  auto top = static_cast<int>(std::floor(boxY + glyph.y + bounds.top));
+  auto right = static_cast<int>(std::ceil(boxX + glyph.x + bounds.right));
+  auto bottom = static_cast<int>(std::ceil(boxY + glyph.y + bounds.bottom));
+  tgfx::Color ink = {0.0f, 0.0f, 0.0f, 0.0f};
+  for (int y = top; y < bottom; y++) {
+    for (int x = left; x < right; x++) {
+      auto color = bitmap.getColor(x, y);
+      if (color.alpha > ink.alpha) {
+        ink = color;
+      }
+    }
+  }
+  return ink;
+}
+
+static testing::AssertionResult SameColor(const tgfx::Color& actual, const tgfx::Color& expected) {
+  bool close = actual.alpha >= 0.3f && std::fabs(actual.red - expected.red) < 0.05f &&
+               std::fabs(actual.green - expected.green) < 0.05f &&
+               std::fabs(actual.blue - expected.blue) < 0.05f;
+  if (close) {
+    return testing::AssertionSuccess();
+  }
+  return testing::AssertionFailure()
+         << "color (" << actual.red << ", " << actual.green << ", " << actual.blue << ", "
+         << actual.alpha << "), expected (" << expected.red << ", " << expected.green << ", "
+         << expected.blue << ")";
 }
 
 struct CommandOutput {
@@ -485,8 +554,10 @@ PAGX_TEST(PAGXTextEllipsisTest, width_nan) {
   EXPECT_NE(json.text.find("\"ok\": true"), std::string::npos) << json.text;
   EXPECT_EQ(json.text.find("ELLIPSIS"), std::string::npos) << json.text;
 
-  const std::vector<std::string> sizedSamples = {"single_line_fit.pagx", "single_line_cut.pagx",
-                                                 "trailing_space.pagx", "binary_roundtrip.pagx"};
+  const std::vector<std::string> sizedSamples = {
+      "single_line_fit.pagx",   "single_line_cut.pagx", "trailing_space.pagx",
+      "binary_roundtrip.pagx",  "cjk_latin_mix.pagx",   "emoji_cluster.pagx",
+      "no_ellipsis_glyph.pagx", "rich_text_style.pagx", "align_center_end.pagx"};
   for (const auto& sample : sizedSamples) {
     auto sampleResult = VerifySample(sample);
     EXPECT_EQ(sampleResult.text.find("ELLIPSIS_"), std::string::npos) << sample << ":\n"
@@ -563,6 +634,385 @@ PAGX_TEST(PAGXTextEllipsisTest, binary_roundtrip) {
   auto* unknownBox = FirstTextBox(unknown.get());
   ASSERT_TRUE(unknownBox != nullptr);
   EXPECT_EQ(unknownBox->overflow, pagx::Overflow::Visible);
+}
+
+/**
+ * Test case: in mixed Chinese and Latin text the cut falls between two letters of a Latin word,
+ * whether the word follows an ideograph directly or a space, instead of backing off to where the
+ * word starts.
+ */
+PAGX_TEST(PAGXTextEllipsisTest, cjk_latin_mix) {
+  auto document = LoadSample("cjk_latin_mix.pagx");
+  ASSERT_TRUE(document != nullptr);
+  ASSERT_TRUE(document->errors.empty()) << document->errors.front();
+  auto ellipsisID = EllipsisGlyphID();
+  ASSERT_NE(ellipsisID, 0);
+  auto typeface = SampleTypeface();
+
+  // "升级Premium会员" in a 100-wide box keeps "升级Pre": the ellipsis takes the place of the "m".
+  auto* mixText = document->findNode<pagx::Text>("mix");
+  ASSERT_TRUE(mixText != nullptr);
+  auto mix = PlacedGlyphs(mixText);
+  auto mixVisible = PlacedGlyphs(document.get(), "mixVisible");
+  ASSERT_EQ(mixVisible.size(), 11u);
+  ASSERT_EQ(mix.size(), 6u);
+  EXPECT_TRUE(SameGlyphs(mix, mixVisible, 5));
+  EXPECT_EQ(mix[4].glyphID, typeface->getGlyphID('e'));
+  EXPECT_EQ(mixVisible[5].glyphID, typeface->getGlyphID('m'));
+  EXPECT_EQ(mix.back().glyphID, ellipsisID);
+  EXPECT_EQ(mix.back().x, mixVisible[5].x);
+  EXPECT_LE(RightEdge(mixText), 100.0f);
+  // Keeping the "m" as well leaves no room for the ellipsis.
+  auto ellipsisAdvance = RightEdge(mixText) - mix.back().x;
+  EXPECT_GT(mixVisible[6].x + ellipsisAdvance, 100.0f);
+
+  // "会员 Premium plan" in a 130-wide box keeps "会员 Premi" rather than "会员".
+  auto* latinText = document->findNode<pagx::Text>("latin");
+  ASSERT_TRUE(latinText != nullptr);
+  auto latin = PlacedGlyphs(latinText);
+  auto latinVisible = PlacedGlyphs(document.get(), "latinVisible");
+  ASSERT_EQ(latinVisible.size(), 15u);
+  ASSERT_EQ(latin.size(), 9u);
+  EXPECT_TRUE(SameGlyphs(latin, latinVisible, 8));
+  EXPECT_EQ(latin[7].glyphID, typeface->getGlyphID('i'));
+  EXPECT_EQ(latinVisible[8].glyphID, typeface->getGlyphID('u'));
+  EXPECT_EQ(latin.back().glyphID, ellipsisID);
+  EXPECT_EQ(latin.back().x, latinVisible[8].x);
+  EXPECT_LE(RightEdge(latinText), 130.0f);
+  EXPECT_GT(latinVisible[9].x + ellipsisAdvance, 130.0f);
+}
+
+/**
+ * Test case: an emoji ZWJ sequence is one grapheme cluster, kept or cut off as a whole. The family
+ * sequence typesets as a single glyph. A sequence the emoji font has no ligature for shows its
+ * pictographs side by side, and the cut still never separates them although the box has room for
+ * the first one.
+ */
+PAGX_TEST(PAGXTextEllipsisTest, emoji_cluster) {
+  auto document = LoadSampleWithFallback("emoji_cluster.pagx", FontPath(), EmojiFontPath());
+  ASSERT_TRUE(document != nullptr);
+  ASSERT_TRUE(document->errors.empty()) << document->errors.front();
+  auto ellipsisID = EllipsisGlyphID();
+  ASSERT_NE(ellipsisID, 0);
+  auto sampleName = TypefaceName(SampleTypeface());
+  auto emojiName = TypefaceName(EmojiTypeface());
+
+  // "AB", the family and "CD" in a 72-wide box: the family stays whole, the ellipsis follows it.
+  auto familyVisible = PlacedGlyphs(document.get(), "familyVisible");
+  ASSERT_EQ(familyVisible.size(), 5u);
+  ASSERT_EQ(familyVisible[2].typeface, emojiName);
+  auto* familyText = document->findNode<pagx::Text>("family");
+  ASSERT_TRUE(familyText != nullptr);
+  auto family = PlacedGlyphs(familyText);
+  ASSERT_EQ(family.size(), 4u);
+  EXPECT_TRUE(SameGlyphs(family, familyVisible, 3));
+  EXPECT_EQ(family.back().glyphID, ellipsisID);
+  EXPECT_EQ(family.back().typeface, sampleName);
+  EXPECT_EQ(family.back().x, familyVisible[3].x);
+  EXPECT_LE(RightEdge(familyText), 72.0f);
+
+  // In a 60-wide box the family is cut off whole.
+  auto familyCut = PlacedGlyphs(document.get(), "familyCut");
+  ASSERT_EQ(familyCut.size(), 3u);
+  EXPECT_TRUE(SameGlyphs(familyCut, familyVisible, 2));
+  EXPECT_EQ(familyCut.back().glyphID, ellipsisID);
+  EXPECT_EQ(familyCut.back().x, familyVisible[2].x);
+
+  // Dog, joiner and pizza are three glyphs of one cluster. The 80-wide box has room for "AB", the
+  // dog and the zero-width joiner before the ellipsis, but not for the pizza, so all three go.
+  auto pairVisible = PlacedGlyphs(document.get(), "pairVisible");
+  ASSERT_EQ(pairVisible.size(), 7u);
+  for (size_t i = 2; i < 5; i++) {
+    ASSERT_EQ(pairVisible[i].typeface, emojiName) << i;
+  }
+  auto ellipsisAdvance = RightEdge(familyText) - family.back().x;
+  ASSERT_LE(pairVisible[4].x + ellipsisAdvance, 80.0f);
+  ASSERT_GT(pairVisible[5].x + ellipsisAdvance, 80.0f);
+  auto pair = PlacedGlyphs(document.get(), "pair");
+  ASSERT_EQ(pair.size(), 3u);
+  EXPECT_TRUE(SameGlyphs(pair, pairVisible, 2));
+  EXPECT_EQ(pair.back().glyphID, ellipsisID);
+  EXPECT_EQ(pair.back().x, pairVisible[2].x);
+}
+
+/**
+ * Test case: a Text whose font has no U+2026 ends its cut line with three full stops instead,
+ * shaped through the same font fallback as the text. The emoji font has no full stop either, so
+ * the stops come from the fallback font, right after the last kept emoji.
+ */
+PAGX_TEST(PAGXTextEllipsisTest, no_ellipsis_glyph) {
+  ASSERT_EQ(EmojiTypeface()->getGlyphID(ELLIPSIS_CHAR), 0);
+  ASSERT_EQ(EmojiTypeface()->getGlyphID('.'), 0);
+  auto document = LoadSampleWithFallback("no_ellipsis_glyph.pagx", EmojiFontPath(), FontPath());
+  ASSERT_TRUE(document != nullptr);
+  ASSERT_TRUE(document->errors.empty()) << document->errors.front();
+
+  auto visible = PlacedGlyphs(document.get(), "emojiVisible");
+  ASSERT_EQ(visible.size(), 5u);
+  auto* cutText = document->findNode<pagx::Text>("emoji");
+  ASSERT_TRUE(cutText != nullptr);
+  auto cut = PlacedGlyphs(cutText);
+  ASSERT_EQ(cut.size(), 5u);
+  EXPECT_TRUE(SameGlyphs(cut, visible, 2));
+  auto fullStop = SampleTypeface()->getGlyphID('.');
+  ASSERT_NE(fullStop, 0);
+  for (size_t i = 2; i < 5; i++) {
+    EXPECT_EQ(cut[i].glyphID, fullStop) << i;
+    EXPECT_EQ(cut[i].typeface, TypefaceName(SampleTypeface())) << i;
+    EXPECT_EQ(cut[i].fontSize, 20.0f) << i;
+    EXPECT_EQ(cut[i].y, visible[2].y) << i;
+  }
+  EXPECT_EQ(cut[2].x, visible[2].x);
+  auto stopAdvance = cut[3].x - cut[2].x;
+  EXPECT_GT(stopAdvance, 0.0f);
+  EXPECT_NEAR(cut[4].x - cut[3].x, stopAdvance, 0.001f);
+  EXPECT_NEAR(RightEdge(cutText) - cut[4].x, stopAdvance, 0.001f);
+  EXPECT_LE(RightEdge(cutText), 70.0f);
+  // One more emoji leaves no room for the stops.
+  EXPECT_GT(visible[3].x + 3 * stopAdvance, 70.0f);
+}
+
+/**
+ * Test case: in rich text the ellipsis is set in the Text of the last kept glyph, at its size and
+ * painted with its fill: the large red value when the cut falls in it, the small grey label when
+ * the value is cut off whole. A line that keeps nothing takes the Text of its first glyph, line by
+ * line.
+ */
+PAGX_TEST(PAGXTextEllipsisTest, rich_text_style) {
+  auto document = LoadSample("rich_text_style.pagx");
+  ASSERT_TRUE(document != nullptr);
+  ASSERT_TRUE(document->errors.empty()) << document->errors.front();
+  auto ellipsisID = EllipsisGlyphID();
+  ASSERT_NE(ellipsisID, 0);
+
+  // "Total " at 16 and "1234567890" at 28 in a 150-wide box: "Total 12345" and a 28 ellipsis.
+  auto valueLabel = PlacedGlyphs(document.get(), "valueLabel");
+  ASSERT_EQ(valueLabel.size(), 6u);
+  EXPECT_EQ(CountGlyph(valueLabel, ellipsisID), 0u);
+  auto* valueText = document->findNode<pagx::Text>("value");
+  ASSERT_TRUE(valueText != nullptr);
+  auto value = PlacedGlyphs(valueText);
+  ASSERT_EQ(value.size(), 6u);
+  for (const auto& glyph : value) {
+    EXPECT_EQ(glyph.fontSize, 28.0f);
+  }
+  EXPECT_EQ(value.back().glyphID, ellipsisID);
+  EXPECT_NEAR(RightEdge(valueText) - value.back().x, 28.0f, 0.001f);
+  EXPECT_LE(RightEdge(valueText), 150.0f);
+
+  // A 60-wide box cuts the whole value and the space before it: "Total" and a 16 ellipsis.
+  auto labelLabel = PlacedGlyphs(document.get(), "labelLabel");
+  ASSERT_EQ(labelLabel.size(), 6u);
+  EXPECT_TRUE(SameGlyphs(labelLabel, valueLabel, 5));
+  EXPECT_EQ(labelLabel.back().glyphID, ellipsisID);
+  EXPECT_EQ(labelLabel.back().fontSize, 16.0f);
+  EXPECT_EQ(labelLabel.back().x, valueLabel[5].x);
+  EXPECT_TRUE(PlacedGlyphs(document.get(), "labelValue").empty());
+
+  // A 4-wide box keeps nothing of either line: each shows the ellipsis of its own first glyph.
+  auto tinyLabel = PlacedGlyphs(document.get(), "tinyLabel");
+  auto tinyValue = PlacedGlyphs(document.get(), "tinyValue");
+  ASSERT_EQ(tinyLabel.size(), 1u);
+  ASSERT_EQ(tinyValue.size(), 1u);
+  EXPECT_EQ(tinyLabel[0].glyphID, ellipsisID);
+  EXPECT_EQ(tinyLabel[0].fontSize, 16.0f);
+  EXPECT_EQ(tinyLabel[0].x, 0.0f);
+  EXPECT_EQ(tinyValue[0].glyphID, ellipsisID);
+  EXPECT_EQ(tinyValue[0].fontSize, 28.0f);
+  EXPECT_EQ(tinyValue[0].x, 0.0f);
+  EXPECT_LT(tinyLabel[0].y, tinyValue[0].y);
+
+  // Each ellipsis is painted with the fill of the Text it belongs to. The boxes sit at x 10 and
+  // y 6 in layers placed at y 0, 56 and 112.
+  auto bitmap = RenderSample("rich_text_style.pagx");
+  ASSERT_FALSE(bitmap.isEmpty());
+  EXPECT_TRUE(Baseline::Compare(bitmap, "PAGXTextEllipsisTest/rich_text_style"));
+  auto red = tgfx::Color::FromRGBA(0xDC, 0x26, 0x26);
+  auto grey = tgfx::Color::FromRGBA(0x6B, 0x72, 0x80);
+  EXPECT_TRUE(SameColor(GlyphInkColor(bitmap, value.back(), 10, 6), red));
+  EXPECT_TRUE(SameColor(GlyphInkColor(bitmap, labelLabel.back(), 10, 62), grey));
+  EXPECT_TRUE(SameColor(GlyphInkColor(bitmap, tinyLabel[0], 10, 118), grey));
+  EXPECT_TRUE(SameColor(GlyphInkColor(bitmap, tinyValue[0], 10, 118), red));
+}
+
+/**
+ * Test case: a cut line is aligned as a whole, ellipsis included. Centered and end-aligned lines
+ * keep the glyphs of the start-aligned one, moved right by half of and all of the room left in
+ * the box. Justified text sets a cut line at the start instead of spreading it, both a line cut
+ * for its width and the last line kept when lines below are dropped.
+ */
+PAGX_TEST(PAGXTextEllipsisTest, align_center_end) {
+  auto document = LoadSample("align_center_end.pagx");
+  ASSERT_TRUE(document != nullptr);
+  ASSERT_TRUE(document->errors.empty()) << document->errors.front();
+  auto ellipsisID = EllipsisGlyphID();
+  ASSERT_NE(ellipsisID, 0);
+
+  auto* startText = document->findNode<pagx::Text>("start");
+  ASSERT_TRUE(startText != nullptr);
+  auto start = PlacedGlyphs(startText);
+  ASSERT_GE(start.size(), 2u);
+  ASSERT_EQ(start.back().glyphID, ellipsisID);
+  ASSERT_EQ(start.front().x, 0.0f);
+  auto lineWidth = RightEdge(startText);
+  ASSERT_LT(lineWidth, 129.0f);
+  auto ellipsisAdvance = lineWidth - start.back().x;
+  EXPECT_TRUE(SameGlyphs(PlacedGlyphs(document.get(), "center"), start, start.size(),
+                         (130.0f - lineWidth) / 2));
+  EXPECT_TRUE(
+      SameGlyphs(PlacedGlyphs(document.get(), "end"), start, start.size(), 130.0f - lineWidth));
+  auto* endText = document->findNode<pagx::Text>("end");
+  ASSERT_TRUE(endText != nullptr);
+  EXPECT_NEAR(RightEdge(endText), 130.0f, 0.001f);
+
+  // Justified without wrapping: the first line is cut and set like the start-aligned one.
+  auto justify = GlyphLines(PlacedGlyphs(document.get(), "justify"));
+  ASSERT_EQ(justify.size(), 2u);
+  EXPECT_TRUE(SameGlyphs(justify[0], start));
+
+  // Wrapped into a box two lines high: the second line is the last one kept and ends with an
+  // ellipsis after all its words.
+  auto clampStart = GlyphLines(PlacedGlyphs(document.get(), "clampStart"));
+  ASSERT_EQ(clampStart.size(), 2u);
+  const auto& clampLine = clampStart[1];
+  ASSERT_GE(clampLine.size(), 2u);
+  ASSERT_EQ(clampLine.back().glyphID, ellipsisID);
+  ASSERT_EQ(clampLine.front().x, 0.0f);
+  auto clampWidth = clampLine.back().x + ellipsisAdvance;
+  ASSERT_LT(clampWidth, 129.0f);
+  auto clampCenter = GlyphLines(PlacedGlyphs(document.get(), "clampCenter"));
+  ASSERT_EQ(clampCenter.size(), 2u);
+  EXPECT_TRUE(SameGlyphs(clampCenter[1], clampLine, clampLine.size(), (130.0f - clampWidth) / 2));
+  auto clampEnd = GlyphLines(PlacedGlyphs(document.get(), "clampEnd"));
+  ASSERT_EQ(clampEnd.size(), 2u);
+  EXPECT_TRUE(SameGlyphs(clampEnd[1], clampLine, clampLine.size(), 130.0f - clampWidth));
+  // The first justified line is spread across the box, the cut second one is not.
+  auto clampJustify = GlyphLines(PlacedGlyphs(document.get(), "clampJustify"));
+  ASSERT_EQ(clampJustify.size(), 2u);
+  ASSERT_EQ(clampJustify[0].size(), clampStart[0].size());
+  EXPECT_GT(clampJustify[0].back().x, clampStart[0].back().x);
+  EXPECT_TRUE(SameGlyphs(clampJustify[1], clampLine));
+}
+
+/**
+ * Test case: a box three lines high clamps text of five lines to three and ends the third with an
+ * ellipsis, while text of two or exactly three lines shows whole. Text that does not wrap is
+ * clamped the same way, and a line already cut for its width gets no second ellipsis. An empty
+ * last line shows the ellipsis in the style of the Text holding the line break that starts it,
+ * or that ends it for an empty first line, laid out like a line holding the character. A box too
+ * short for one line shows nothing; one without a width shows every line.
+ */
+PAGX_TEST(PAGXTextEllipsisTest, multi_line_clamp) {
+  auto document = LoadSample("multi_line_clamp.pagx");
+  ASSERT_TRUE(document != nullptr);
+  ASSERT_TRUE(document->errors.empty()) << document->errors.front();
+  auto ellipsisID = EllipsisGlyphID();
+  ASSERT_NE(ellipsisID, 0);
+
+  // Thirty ideographs fill three lines of ten in the 200-wide box, with baselines 24, 54 and 84
+  // for a line height of 30; the box is 90 high.
+  auto threeLines = GlyphLines(PlacedGlyphs(document.get(), "threeLines"));
+  ASSERT_EQ(threeLines.size(), 3u);
+  for (const auto& line : threeLines) {
+    ASSERT_EQ(line.size(), 10u);
+    EXPECT_EQ(CountGlyph(line, ellipsisID), 0u);
+  }
+  ASSERT_EQ(threeLines[2].front().y, 84.0f);
+
+  // Fifty ideographs keep the same three lines, and the third ends with the ellipsis in place of
+  // its tenth ideograph.
+  auto* fiveLinesText = document->findNode<pagx::Text>("fiveLines");
+  ASSERT_TRUE(fiveLinesText != nullptr);
+  auto fiveLines = GlyphLines(PlacedGlyphs(fiveLinesText));
+  ASSERT_EQ(fiveLines.size(), 3u);
+  EXPECT_TRUE(SameGlyphs(fiveLines[0], threeLines[0]));
+  EXPECT_TRUE(SameGlyphs(fiveLines[1], threeLines[1]));
+  ASSERT_EQ(fiveLines[2].size(), 10u);
+  EXPECT_TRUE(SameGlyphs(fiveLines[2], threeLines[2], 9));
+  EXPECT_EQ(fiveLines[2].back().glyphID, ellipsisID);
+  EXPECT_EQ(fiveLines[2].back().x, threeLines[2].back().x);
+  EXPECT_EQ(RightEdge(fiveLinesText), 200.0f);
+  EXPECT_EQ(fiveLinesText->textBounds.y + fiveLinesText->textBounds.height, 90.0f);
+
+  auto twoLines = PlacedGlyphs(document.get(), "twoLines");
+  EXPECT_EQ(twoLines.size(), 20u);
+  EXPECT_EQ(GlyphLines(twoLines).size(), 2u);
+  EXPECT_EQ(CountGlyph(twoLines, ellipsisID), 0u);
+
+  // Five short lines that do not wrap: the third keeps all of its text before the ellipsis.
+  auto noWrap = GlyphLines(PlacedGlyphs(document.get(), "noWrap"));
+  ASSERT_EQ(noWrap.size(), 3u);
+  EXPECT_EQ(noWrap[0].size(), 3u);
+  EXPECT_EQ(noWrap[1].size(), 3u);
+  ASSERT_EQ(noWrap[2].size(), 4u);
+  EXPECT_EQ(noWrap[2].back().glyphID, ellipsisID);
+  EXPECT_EQ(noWrap[2].back().x, 60.0f);
+  EXPECT_EQ(noWrap[2].back().y, 84.0f);
+
+  // The third line is too wide and already cut; dropping the fourth adds no second ellipsis.
+  auto noWrapCut = PlacedGlyphs(document.get(), "noWrapCut");
+  EXPECT_EQ(CountGlyph(noWrapCut, ellipsisID), 1u);
+  auto noWrapCutLines = GlyphLines(noWrapCut);
+  ASSERT_EQ(noWrapCutLines.size(), 3u);
+  ASSERT_EQ(noWrapCutLines[2].size(), 10u);
+  EXPECT_EQ(noWrapCutLines[2].back().glyphID, ellipsisID);
+  EXPECT_EQ(noWrapCutLines[2].back().x, 180.0f);
+
+  // A grey Text at 20 and a red one at 16 that starts with two line breaks, in a box with room
+  // for the first two lines at their own heights: the second line is empty and was started by the
+  // red Text, so the ellipsis is red and 16 high, placed exactly like the character on a line of
+  // its own after the same first line.
+  auto emptyLineFirst = PlacedGlyphs(document.get(), "emptyLineFirst");
+  EXPECT_TRUE(SameGlyphs(emptyLineFirst, PlacedGlyphs(document.get(), "emptyLineReferenceFirst")));
+  auto emptyLineReference = PlacedGlyphs(document.get(), "emptyLineReferenceRest");
+  ASSERT_EQ(emptyLineReference.size(), 1u);
+  ASSERT_EQ(emptyLineReference[0].glyphID, ellipsisID);
+  auto emptyLineRest = PlacedGlyphs(document.get(), "emptyLineRest");
+  EXPECT_TRUE(SameGlyphs(emptyLineRest, emptyLineReference));
+  // Here the grey Text ends with the line break that starts the empty line, so the ellipsis is
+  // grey and 20 high. With a fixed line height its baseline is one line height below the first.
+  auto emptyLineSplitFirst = PlacedGlyphs(document.get(), "emptyLineSplitFirst");
+  ASSERT_EQ(emptyLineSplitFirst.size(), 4u);
+  EXPECT_EQ(emptyLineSplitFirst.back().glyphID, ellipsisID);
+  EXPECT_EQ(emptyLineSplitFirst.back().fontSize, 20.0f);
+  EXPECT_EQ(emptyLineSplitFirst.back().x, 0.0f);
+  EXPECT_EQ(emptyLineSplitFirst.back().y, emptyLineSplitFirst.front().y + 30.0f);
+  EXPECT_TRUE(PlacedGlyphs(document.get(), "emptyLineSplitRest").empty());
+  // An empty first line has no line break before it and takes the style of the one ending it.
+  auto leadingBreak = PlacedGlyphs(document.get(), "leadingBreakFirst");
+  ASSERT_EQ(leadingBreak.size(), 1u);
+  EXPECT_EQ(leadingBreak[0].glyphID, ellipsisID);
+  EXPECT_EQ(leadingBreak[0].fontSize, 20.0f);
+  EXPECT_EQ(leadingBreak[0].x, 0.0f);
+  EXPECT_EQ(leadingBreak[0].y, emptyLineSplitFirst.front().y);
+  EXPECT_TRUE(PlacedGlyphs(document.get(), "leadingBreakRest").empty());
+
+  // Cutting a 28 high "1" off "Total 1234567890" leaves "Total" and a 16 high ellipsis, with room
+  // to spare in the 84-wide box. That line is also the last one kept above "more", which is
+  // dropped, and still ends with a single ellipsis.
+  auto cutWithRoom = PlacedGlyphs(document.get(), "cutWithRoomLabel");
+  ASSERT_EQ(cutWithRoom.size(), 6u);
+  EXPECT_EQ(CountGlyph(cutWithRoom, ellipsisID), 1u);
+  EXPECT_EQ(cutWithRoom.back().glyphID, ellipsisID);
+  EXPECT_EQ(cutWithRoom.back().fontSize, 16.0f);
+  EXPECT_LE(cutWithRoom.back().x + 2 * 16.0f, 84.0f);
+  EXPECT_TRUE(PlacedGlyphs(document.get(), "cutWithRoomValue").empty());
+
+  // The 26-high box holds the baseline of the first line, at 24, but not its descent.
+  EXPECT_TRUE(PlacedGlyphs(document.get(), "tooShort").empty());
+
+  auto noWidth = PlacedGlyphs(document.get(), "noWidth");
+  EXPECT_EQ(noWidth.size(), 15u);
+  EXPECT_EQ(GlyphLines(noWidth).size(), 5u);
+  EXPECT_EQ(CountGlyph(noWidth, ellipsisID), 0u);
+
+  auto bitmap = RenderSample("multi_line_clamp.pagx");
+  ASSERT_FALSE(bitmap.isEmpty());
+  EXPECT_TRUE(Baseline::Compare(bitmap, "PAGXTextEllipsisTest/multi_line_clamp"));
+  // Nothing is drawn below the box of five lines, which ends at y 96; the lines of the box
+  // without a width run on below its 90 rows, which end at y 536.
+  EXPECT_FALSE(HasInk(bitmap, 0, 97, 219, 109));
+  EXPECT_TRUE(HasInk(bitmap, 0, 537, 219, 609));
 }
 
 }  // namespace pag
