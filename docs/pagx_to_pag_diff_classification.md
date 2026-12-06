@@ -94,6 +94,16 @@ TextPathFull 5.25%、text_layer_scale_mipmap 0.38% 的指标**全部不变**，�
 
 逐像素定位（TEXT04，188×32，带 3.55px 描边）：174 个可见像素中 171 个集中在首字符 "0"（x4-19），其后字符只有 3 个孤立像素。两路 "0" 的墨迹面积（247.0 vs 252.7 px）与 bbox 相同，但质心 x 相差 **0.67 px**（12.08 vs 11.41），其余字符质心差 ≤0.08 px。共享 typeface 后该差值不变，且 alpha 剖面显示同一列顶部覆盖 legacy 18 vs 迁移 135、底部 legacy 到 y25 而迁移止于 y24，即同一实例下字形有约 0.5px 的垂直覆盖差——属文本排版/栅格化的亚像素差（glyph 落点或描边几何），不是字体解析。
 
+**TextBlob 逐 glyph 对比（2026-12-06）**：两端 glyphID、字号（24）、paint 顺序完全一致
+（legacy paint0=stroke / paint1=fill；迁移 XML Stroke 先 / Fill 后，等价），但 **advance 策略
+不同**：legacy 的 box text 字形间距是整数 13/13/7/24（提示 advance），迁移用 HarfBuzz 浮点
+13.32/13.32/6.672。让 box text 也走 hinted advance 后间距完全对齐，但 TEXT04 从 2.89% **恶化
+到 18.70%**（test_VerticalText 反而从 0.17% 归零到 0.00%）：legacy 的 TextBlob 位置落在 .5
+相位（首个 glyph -88.5），迁移落在 .25 相位（5.25），hinted 后字形覆盖整体错位约 1px。当前的
+2.89% 是 HarfBuzz advance 的位置偏差与字形覆盖差**部分抵消**的结果。要真正对齐需复刻 legacy
+的 drawX 整数化路径（lineWidth / centerX 的取整规则）并在 tgfx 文本绘制层对齐亚像素 snap，
+属文本渲染层改造。
+
 ### B3 text_layer_scale_mipmap — 0.38%
 
 点文本 tracking=80 在 1.33 缩放下字形覆盖差（边缘为主）。逐像素：两路墨迹 bbox 完全一致（x292-657 y275-372），但迁移后 alpha>200 像素 4849 vs legacy 4185、半透明像素 3464 vs 4579——迁移走矢量轮廓（边缘更锐、实体覆盖略大），legacy 走文本层的缩放位图缓存（样本即验证 mipmap 路径，边缘更柔），f0 缩放未生效时逐像素相同。
