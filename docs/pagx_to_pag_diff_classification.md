@@ -125,9 +125,24 @@ drawGlyphsAsDirectMask、GetGlyphCodec、ComputeGlyphRenderMatrix 四处加探�
 字形、位置、采样、画笔全部一致，剩余 174 个可见像素差只能来自 **GPU 光栅化/混合的 bit
 级差异**，属引擎级不可消除项。
 
+**test_font 归档（2026-12-06，与 TEXT04 同类）**：TTTGBMedium 与 AdobeHeitiStd 都不在系统
+字体表（pagx font 查询 not found），两端全部 fallback 到 Noto Sans SC。f80 的差异为纯边缘型
+（3x3 腐蚀残留 0%），典型像素两端形状相同、边缘 alpha 相差约 40（左 116 vs 155、右 175 vs
+153），即亚像素相位差；f0 的 fauxBold/fauxItalic 段差异 16465 px 但可见仅 11。无独立根因，
+走同一条 DirectMask + GPU 混合链路。
+
 ### B3 text_layer_scale_mipmap — 0.38%
 
-点文本 tracking=80 在 1.33 缩放下字形覆盖差（边缘为主）。逐像素：两路墨迹 bbox 完全一致（x292-657 y275-372），但迁移后 alpha>200 像素 4849 vs legacy 4185、半透明像素 3464 vs 4579——迁移走矢量轮廓（边缘更锐、实体覆盖略大），legacy 走文本层的缩放位图缓存（样本即验证 mipmap 路径，边缘更柔），f0 缩放未生效时逐像素相同。
+点文本 tracking=80 在 1.33 缩放下字形覆盖差（边缘为主）。逐像素：两路墨迹 bbox 完全一致
+（x292-657 y275-372），但迁移后 alpha>200 像素 4849 vs legacy 4185、半透明像素 3464 vs 4579。
+
+**tgfx 探针修正（2026-12-06）**：整个样本只捕获到**两次**文本绘制，且两次的 maxScale 不同：
+一次 maxScale=18.91，7 个 glyph 全部因过大被 DirectMask 拒绝并走 **drawGlyphAsPath（矢量）**；
+另一次 maxScale=1.34，7 个 glyph 走 **DirectMask（按 1.34 倍栅格化的位图）**。f10 之后两端
+各自复用缓存，不再绘制。即两端文本的光栅化 **scale 和路径都不同**（18.91 矢量 vs 1.34 位图），
+这与"迁移 alpha>200 更多、半透明更少"一致（矢量缩放的边缘更锐利）。18.91 只能来自 f0 的缩放，
+而 f0 时 layer alpha=0；说明一端在 alpha=0 时仍按 f0 的巨大变换构建文本图形，另一端在首次可见
+的 f10 才构建。属引擎级缓存/光栅化时机差异，迁移层不复刻。
 
 ### B4 test_VerticalText 0.17% / test_TextDirection 0.01%
 
