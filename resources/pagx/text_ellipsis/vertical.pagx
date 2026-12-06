@@ -1,0 +1,38 @@
+<pagx width="400" height="360">
+  <Layer id="ellipsisLayer" width="80" height="120">
+    <TextBox id="ellipsisBox" left="10" top="10" width="60" height="100" lineHeight="30" writingMode="vertical" overflow="ellipsis">
+      <Text id="ellipsis" text="春眠不觉晓处处闻啼鸟夜来风雨声" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="hiddenLayer" left="80" width="80" height="120">
+    <TextBox id="hiddenBox" left="10" top="10" width="60" height="100" lineHeight="30" writingMode="vertical" overflow="hidden">
+      <Text id="hidden" text="春眠不觉晓处处闻啼鸟夜来风雨声" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="visibleLayer" left="160" width="120" height="120">
+    <TextBox id="visibleBox" left="40" top="10" width="60" height="100" lineHeight="30" writingMode="vertical">
+      <Text id="visible" text="春眠不觉晓处处闻啼鸟夜来风雨声" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="columnLayer" top="120" width="80" height="220">
+    <TextBox id="columnBox" left="10" top="10" width="60" height="100" lineHeight="30" writingMode="vertical" wordWrap="false" overflow="ellipsis">
+      <Text id="column" text="春眠不觉晓处处闻啼鸟" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="columnHiddenLayer" left="80" top="120" width="80" height="220">
+    <TextBox id="columnHiddenBox" left="10" top="10" width="60" height="100" lineHeight="30" writingMode="vertical" wordWrap="false" overflow="hidden">
+      <Text id="columnHidden" text="春眠不觉晓处处闻啼鸟" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="autoLayer" left="160" top="120" width="120" height="220">
+    <TextBox id="autoBox" left="10" top="10" height="100" lineHeight="30" writingMode="vertical" overflow="ellipsis">
+      <Text id="auto" text="春眠不觉晓处处闻啼鸟夜来风雨声" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+</pagx>

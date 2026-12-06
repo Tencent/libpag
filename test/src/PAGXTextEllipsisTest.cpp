@@ -21,13 +21,19 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <map>
 #include <sstream>
 #include "base/PAGTest.h"
 #include "cli/CommandRender.h"
 #include "cli/CommandVerify.h"
 #include "pagx/FontConfig.h"
+#include "pagx/HTMLExporter.h"
 #include "pagx/PAGExporter.h"
 #include "pagx/PAGImporter.h"
+#include "pagx/PAGScene.h"
+#include "pagx/PAGSurface.h"
+#include "pagx/PAGViewModel.h"
+#include "pagx/PAGViewModelValueString.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/PAGXExporter.h"
 #include "pagx/PAGXImporter.h"
@@ -36,9 +42,12 @@
 #include "pagx/nodes/Text.h"
 #include "pagx/nodes/TextBox.h"
 #include "pagx/types/Overflow.h"
+#include "renderer/LayerBuilder.h"
 #include "tgfx/core/Bitmap.h"
 #include "tgfx/core/Font.h"
+#include "tgfx/core/TextBlob.h"
 #include "tgfx/core/Typeface.h"
+#include "tgfx/layers/vectors/Text.h"
 #include "utils/Baseline.h"
 #include "utils/PAGXTestUtils.h"
 #include "utils/ProjectPath.h"
@@ -60,6 +69,10 @@ static std::string EmojiFontPath() {
   return ProjectPath::Absolute("resources/font/NotoColorEmoji.ttf");
 }
 
+static std::string HebrewFontPath() {
+  return ProjectPath::Absolute("resources/font/NotoSansHebrew-Regular.ttf");
+}
+
 static std::shared_ptr<tgfx::Typeface> SampleTypeface() {
   static auto typeface = tgfx::Typeface::MakeFromPath(FontPath());
   return typeface;
@@ -67,6 +80,11 @@ static std::shared_ptr<tgfx::Typeface> SampleTypeface() {
 
 static std::shared_ptr<tgfx::Typeface> EmojiTypeface() {
   static auto typeface = tgfx::Typeface::MakeFromPath(EmojiFontPath());
+  return typeface;
+}
+
+static std::shared_ptr<tgfx::Typeface> HebrewTypeface() {
+  static auto typeface = tgfx::Typeface::MakeFromPath(HebrewFontPath());
   return typeface;
 }
 
@@ -99,6 +117,19 @@ static std::shared_ptr<pagx::PAGXDocument> LoadSampleWithFallback(const std::str
     pagx::FontConfig fontConfig = {};
     fontConfig.registerFont(fontPath, 0);
     fontConfig.addFallbackFont(fallbackPath, 0);
+    document->applyLayout(&fontConfig);
+  }
+  return document;
+}
+
+// Registers the Hebrew font under the family name the samples write, with the sample font as the
+// fallback, since the family name inside the file names its default instance.
+static std::shared_ptr<pagx::PAGXDocument> LoadHebrewSample(const std::string& name) {
+  auto document = pagx::PAGXImporter::FromFile(SamplePath(name));
+  if (document != nullptr) {
+    pagx::FontConfig fontConfig = {};
+    fontConfig.registerFont(HebrewFontPath(), 0, "Noto Sans Hebrew", "Regular");
+    fontConfig.addFallbackFont(FontPath(), 0);
     document->applyLayout(&fontConfig);
   }
   return document;
@@ -554,10 +585,12 @@ PAGX_TEST(PAGXTextEllipsisTest, width_nan) {
   EXPECT_NE(json.text.find("\"ok\": true"), std::string::npos) << json.text;
   EXPECT_EQ(json.text.find("ELLIPSIS"), std::string::npos) << json.text;
 
-  const std::vector<std::string> sizedSamples = {
-      "single_line_fit.pagx",   "single_line_cut.pagx", "trailing_space.pagx",
-      "binary_roundtrip.pagx",  "cjk_latin_mix.pagx",   "emoji_cluster.pagx",
-      "no_ellipsis_glyph.pagx", "rich_text_style.pagx", "align_center_end.pagx"};
+  const std::vector<std::string> sizedSamples = {"single_line_fit.pagx",   "single_line_cut.pagx",
+                                                 "trailing_space.pagx",    "binary_roundtrip.pagx",
+                                                 "cjk_latin_mix.pagx",     "emoji_cluster.pagx",
+                                                 "no_ellipsis_glyph.pagx", "rich_text_style.pagx",
+                                                 "align_center_end.pagx",  "rtl.pagx",
+                                                 "databind_update.pagx"};
   for (const auto& sample : sizedSamples) {
     auto sampleResult = VerifySample(sample);
     EXPECT_EQ(sampleResult.text.find("ELLIPSIS_"), std::string::npos) << sample << ":\n"
@@ -1013,6 +1046,371 @@ PAGX_TEST(PAGXTextEllipsisTest, multi_line_clamp) {
   // without a width run on below its 90 rows, which end at y 536.
   EXPECT_FALSE(HasInk(bitmap, 0, 97, 219, 109));
   EXPECT_TRUE(HasInk(bitmap, 0, 537, 219, 609));
+}
+
+// Compares glyphs placed by two layouts of the same right-aligned text, whose pen positions add
+// up from different line starts and so may differ by rounding.
+static testing::AssertionResult SameRightAlignedGlyphs(const std::vector<PlacedGlyph>& actual,
+                                                       size_t actualStart,
+                                                       const std::vector<PlacedGlyph>& expected,
+                                                       size_t expectedStart, size_t count) {
+  if (actualStart + count > actual.size() || expectedStart + count > expected.size()) {
+    return testing::AssertionFailure()
+           << "only " << actual.size() << " and " << expected.size() << " glyphs";
+  }
+  for (size_t i = 0; i < count; i++) {
+    const auto& a = actual[actualStart + i];
+    const auto& e = expected[expectedStart + i];
+    if (a.glyphID != e.glyphID || a.typeface != e.typeface || std::fabs(a.x - e.x) >= 0.001f ||
+        a.y != e.y) {
+      return testing::AssertionFailure()
+             << "glyph " << actualStart + i << " is " << a.glyphID << " at (" << a.x << ", " << a.y
+             << "), expected " << e.glyphID << " at (" << e.x << ", " << e.y << ")";
+    }
+  }
+  return testing::AssertionSuccess();
+}
+
+/**
+ * Test case: right-to-left text is cut from its logical end, which is on the left, and the
+ * ellipsis goes to the left end of the line. The kept glyphs stay right-aligned where they were.
+ * When the line ends with a left-to-right word, that word is cut from its own end, and the
+ * ellipsis still goes to the left end of the line, in the direction of the paragraph.
+ */
+PAGX_TEST(PAGXTextEllipsisTest, rtl) {
+  auto document = LoadHebrewSample("rtl.pagx");
+  ASSERT_TRUE(document != nullptr);
+  ASSERT_TRUE(document->errors.empty()) << document->errors.front();
+  auto typeface = HebrewTypeface();
+  auto ellipsisID = typeface->getGlyphID(ELLIPSIS_CHAR);
+  ASSERT_NE(ellipsisID, 0);
+
+  // Glyphs come in visual order, so the first words of the text are at the right end. The
+  // 130-wide box keeps the first two words and the first letter of the third.
+  auto visible = PlacedGlyphs(document.get(), "visible");
+  ASSERT_EQ(visible.size(), 30u);
+  auto* cutText = document->findNode<pagx::Text>("cut");
+  ASSERT_TRUE(cutText != nullptr);
+  auto cut = PlacedGlyphs(cutText);
+  ASSERT_EQ(cut.size(), 12u);
+  EXPECT_EQ(cut.front().glyphID, ellipsisID);
+  EXPECT_EQ(CountGlyph(cut, ellipsisID), 1u);
+  EXPECT_EQ(cut[1].glyphID, typeface->getGlyphID(0x05D4));
+  EXPECT_TRUE(SameRightAlignedGlyphs(cut, 1, visible, visible.size() - 11, 11));
+  EXPECT_NEAR(RightEdge(cutText), 130.0f, 0.001f);
+  // The ellipsis starts inside the box, and keeping one more letter would push it out.
+  EXPECT_GE(cut.front().x, 0.0f);
+  auto ellipsisAdvance = cut[1].x - cut[0].x;
+  EXPECT_GT(ellipsisAdvance, 0.0f);
+  EXPECT_LT(visible[visible.size() - 12].x - ellipsisAdvance, 0.0f);
+
+  // "worldwide" after a Hebrew word shows left of it. Cut to "world", it is still read from left
+  // to right, and the ellipsis is left of it rather than at its right end.
+  auto mixedVisible = PlacedGlyphs(document.get(), "mixedVisible");
+  ASSERT_EQ(mixedVisible.size(), 14u);
+  auto* mixedText = document->findNode<pagx::Text>("mixed");
+  ASSERT_TRUE(mixedText != nullptr);
+  auto mixed = PlacedGlyphs(mixedText);
+  ASSERT_EQ(mixed.size(), 11u);
+  EXPECT_EQ(mixed.front().glyphID, ellipsisID);
+  EXPECT_EQ(CountGlyph(mixed, ellipsisID), 1u);
+  std::string word = "world";
+  for (size_t i = 0; i < word.size(); i++) {
+    EXPECT_EQ(mixed[1 + i].glyphID, typeface->getGlyphID(word[i])) << i;
+    EXPECT_GT(mixed[1 + i].x, mixed[i].x) << i;
+  }
+  EXPECT_TRUE(SameRightAlignedGlyphs(mixed, 6, mixedVisible, 9, 5));
+  EXPECT_NEAR(RightEdge(mixedText), 110.0f, 0.001f);
+  EXPECT_GE(mixed.front().x, 0.0f);
+}
+
+/**
+ * Test case: vertical text treats overflow="ellipsis" as "hidden". The columns past the left edge
+ * of the box are dropped whole and no ellipsis is added, nor is a column cut that runs past the
+ * bottom of a box that does not wrap. Without a width nothing is dropped. verify warns about
+ * every vertical box with overflow="ellipsis", and about a missing width as well.
+ */
+PAGX_TEST(PAGXTextEllipsisTest, vertical) {
+  auto document = LoadSample("vertical.pagx");
+  ASSERT_TRUE(document != nullptr);
+  ASSERT_TRUE(document->errors.empty()) << document->errors.front();
+  auto ellipsisID = EllipsisGlyphID();
+  ASSERT_NE(ellipsisID, 0);
+
+  // Fifteen ideographs fill three columns of five, 30 wide each; the 60-wide box holds two.
+  auto visible = PlacedGlyphs(document.get(), "visible");
+  ASSERT_EQ(visible.size(), 15u);
+  auto hidden = PlacedGlyphs(document.get(), "hidden");
+  ASSERT_EQ(hidden.size(), 10u);
+  ASSERT_TRUE(SameGlyphs(hidden, visible, hidden.size()));
+  auto ellipsis = PlacedGlyphs(document.get(), "ellipsis");
+  EXPECT_TRUE(SameGlyphs(ellipsis, hidden));
+  EXPECT_EQ(CountGlyph(ellipsis, ellipsisID), 0u);
+
+  // One column of ten ideographs is twice as tall as the box and stays whole.
+  auto columnHidden = PlacedGlyphs(document.get(), "columnHidden");
+  ASSERT_EQ(columnHidden.size(), 10u);
+  auto column = PlacedGlyphs(document.get(), "column");
+  EXPECT_TRUE(SameGlyphs(column, columnHidden));
+  EXPECT_EQ(CountGlyph(column, ellipsisID), 0u);
+
+  // The box without a width is as wide as its three columns, so they all move 30 to the right.
+  auto autoGlyphs = PlacedGlyphs(document.get(), "auto");
+  ASSERT_EQ(autoGlyphs.size(), visible.size());
+  EXPECT_TRUE(SameGlyphs(autoGlyphs, visible, visible.size(), 30.0f));
+
+  auto result = VerifySample("vertical.pagx");
+  EXPECT_EQ(result.exitCode, 0) << result.text;
+  for (const auto& expected : {"line 3: ELLIPSIS_VERTICAL: TextBox \"ellipsisBox\"",
+                               "line 21: ELLIPSIS_VERTICAL: TextBox \"columnBox\"",
+                               "line 33: ELLIPSIS_VERTICAL: TextBox \"autoBox\"",
+                               "line 33: ELLIPSIS_NO_WIDTH: TextBox \"autoBox\""}) {
+    EXPECT_NE(result.text.find(std::string("pagx verify: warning: ") + expected), std::string::npos)
+        << expected << "\n"
+        << result.text;
+  }
+  EXPECT_EQ(CountOccurrences(result.text, "ELLIPSIS_VERTICAL"), 3u) << result.text;
+  EXPECT_EQ(CountOccurrences(result.text, "ELLIPSIS_NO_WIDTH"), 1u) << result.text;
+
+  auto json = VerifySampleJson("vertical.pagx");
+  EXPECT_EQ(json.exitCode, 0) << json.text;
+  EXPECT_NE(json.text.find("\"ok\": true"), std::string::npos) << json.text;
+  EXPECT_EQ(json.text.find("ELLIPSIS"), std::string::npos) << json.text;
+}
+
+// Returns the glyphs a scene draws for a Text, in the order of its runs. The runtime builds them
+// again when a bound channel changes, while the document keeps its own layout.
+static std::vector<PlacedGlyph> RuntimeGlyphs(pagx::PAGScene* scene, const pagx::Text* text) {
+  std::vector<PlacedGlyph> glyphs = {};
+  auto runtimeText = scene->mutableBinding()->get<tgfx::Text>(text);
+  if (runtimeText == nullptr || runtimeText->textBlob() == nullptr) {
+    return glyphs;
+  }
+  for (auto run : *runtimeText->textBlob()) {
+    auto typeface = TypefaceName(run.font.getTypeface());
+    for (size_t i = 0; i < run.glyphCount; i++) {
+      PlacedGlyph glyph = {run.glyphs[i], typeface, run.font.getSize(), 0.0f, run.offsetY};
+      if (run.positioning == tgfx::GlyphPositioning::Horizontal) {
+        glyph.x = run.positions[i];
+      } else if (run.positioning == tgfx::GlyphPositioning::Point) {
+        glyph.x = run.positions[2 * i];
+        glyph.y = run.positions[2 * i + 1];
+      }
+      glyphs.push_back(glyph);
+    }
+  }
+  return glyphs;
+}
+
+/**
+ * Test case: a ViewModel that writes a long text into a bound Text makes the runtime lay it out
+ * again with the ellipsis, exactly as a document holding that text from the start, and writing
+ * the short text back removes the ellipsis. Both a line cut for its width and the last line kept
+ * in a box two lines high are rebuilt.
+ */
+PAGX_TEST(PAGXTextEllipsisTest, databind_update) {
+  const std::string shortTitle = "Short title";
+  const std::string longTitle = "The quick brown fox jumps over the lazy dog";
+  const std::string shortBody = "春眠不觉晓";
+  const std::string longBody = "春眠不觉晓处处闻啼鸟夜来风雨声花落知多少床前明月光";
+  auto ellipsisID = EllipsisGlyphID();
+  ASSERT_NE(ellipsisID, 0);
+
+  // The same document laid out with the long texts written into it.
+  auto reference = pagx::PAGXImporter::FromFile(SamplePath("databind_update.pagx"));
+  ASSERT_TRUE(reference != nullptr);
+  reference->findNode<pagx::Text>("title")->text = longTitle;
+  reference->findNode<pagx::Text>("body")->text = longBody;
+  LayoutWithSampleFont(reference.get());
+  ASSERT_TRUE(reference->errors.empty()) << reference->errors.front();
+  auto longTitleGlyphs = PlacedGlyphs(reference.get(), "title");
+  ASSERT_FALSE(longTitleGlyphs.empty());
+  ASSERT_EQ(longTitleGlyphs.back().glyphID, ellipsisID);
+  auto longBodyGlyphs = PlacedGlyphs(reference.get(), "body");
+  auto longBodyLines = GlyphLines(longBodyGlyphs);
+  ASSERT_EQ(longBodyLines.size(), 2u);
+  ASSERT_EQ(longBodyLines[1].back().glyphID, ellipsisID);
+
+  auto document = LoadSample("databind_update.pagx");
+  ASSERT_TRUE(document != nullptr);
+  ASSERT_TRUE(document->errors.empty()) << document->errors.front();
+  auto* title = document->findNode<pagx::Text>("title");
+  auto* body = document->findNode<pagx::Text>("body");
+  ASSERT_TRUE(title != nullptr && body != nullptr);
+  auto shortTitleGlyphs = PlacedGlyphs(title);
+  ASSERT_EQ(shortTitleGlyphs.size(), 11u);
+  auto shortBodyGlyphs = PlacedGlyphs(body);
+  ASSERT_EQ(shortBodyGlyphs.size(), 5u);
+
+  auto scene = pagx::PAGScene::Make(document);
+  ASSERT_TRUE(scene != nullptr);
+  auto surface = pagx::PAGSurface::MakeOffscreen(240, 120);
+  ASSERT_TRUE(surface != nullptr);
+  ASSERT_TRUE(scene->draw(surface));
+  EXPECT_TRUE(SameGlyphs(RuntimeGlyphs(scene.get(), title), shortTitleGlyphs));
+  EXPECT_TRUE(SameGlyphs(RuntimeGlyphs(scene.get(), body), shortBodyGlyphs));
+
+  auto viewModel = scene->viewModel();
+  ASSERT_TRUE(viewModel != nullptr);
+  auto titleValue = viewModel->propertyString("title");
+  auto bodyValue = viewModel->propertyString("body");
+  ASSERT_TRUE(titleValue != nullptr && bodyValue != nullptr);
+  titleValue->value(longTitle);
+  bodyValue->value(longBody);
+  ASSERT_TRUE(scene->draw(surface));
+  EXPECT_TRUE(SameGlyphs(RuntimeGlyphs(scene.get(), title), longTitleGlyphs));
+  EXPECT_TRUE(SameGlyphs(RuntimeGlyphs(scene.get(), body), longBodyGlyphs));
+
+  titleValue->value(shortTitle);
+  bodyValue->value(shortBody);
+  ASSERT_TRUE(scene->draw(surface));
+  EXPECT_TRUE(SameGlyphs(RuntimeGlyphs(scene.get(), title), shortTitleGlyphs));
+  EXPECT_TRUE(SameGlyphs(RuntimeGlyphs(scene.get(), body), shortBodyGlyphs));
+}
+
+static std::string ExportHTML(pagx::PAGXDocument* document) {
+  pagx::HTMLExportOptions options = {};
+  options.extractStyleSheet = false;
+  return pagx::HTMLExporter::ToHTML(*document, OutputPath("html_export_assets"),
+                                    pagx::HTMLOutputMode::Fragment, options);
+}
+
+using CSSStyle = std::map<std::string, std::string>;
+
+// Returns the declarations in the style of an element with the given tag opened before the first
+// occurrence of marker: the nearest one for back 0, the one before it for back 1, and so on. A
+// property declared twice keeps its last value, as in CSS.
+static CSSStyle StyleBefore(const std::string& html, const std::string& marker,
+                            const std::string& tag, size_t back = 0) {
+  CSSStyle declarations = {};
+  auto pos = html.find(marker);
+  for (size_t i = 0; i <= back && pos != std::string::npos && pos > 0; i++) {
+    pos = html.rfind("<" + tag, pos - 1);
+  }
+  if (pos == std::string::npos) {
+    return declarations;
+  }
+  auto tagEnd = html.find('>', pos);
+  auto styleStart = html.find("style=\"", pos);
+  if (styleStart == std::string::npos || styleStart > tagEnd) {
+    return declarations;
+  }
+  styleStart += 7;
+  auto style = html.substr(styleStart, html.find('"', styleStart) - styleStart);
+  size_t start = 0;
+  while (start < style.size()) {
+    auto end = std::min(style.find(';', start), style.size());
+    auto declaration = style.substr(start, end - start);
+    auto colon = declaration.find(':');
+    if (colon != std::string::npos) {
+      declarations[declaration.substr(0, colon)] = declaration.substr(colon + 1);
+    }
+    start = end + 1;
+  }
+  return declarations;
+}
+
+static std::string CSSValue(const CSSStyle& style, const std::string& property) {
+  auto result = style.find(property);
+  return result != style.end() ? result->second : "";
+}
+
+static std::string Describe(const CSSStyle& style) {
+  std::string text = {};
+  for (const auto& [property, value] : style) {
+    text += property + ":" + value + ";";
+  }
+  return text;
+}
+
+static bool HasEllipsisCSS(const CSSStyle& style) {
+  return style.count("text-overflow") > 0 || style.count("-webkit-line-clamp") > 0 ||
+         style.count("-webkit-box-orient") > 0;
+}
+
+/**
+ * Test case: HTML export reproduces overflow="ellipsis" with CSS. A box that does not wrap cuts
+ * its lines with text-overflow. A box with a height clamps its lines to as many as its content
+ * height holds at its line height, or at the height of its first line when the line height is
+ * automatic; a box that does not wrap and has a height does both. A box that wraps without a
+ * height and one without a width get none of it, and one lower than a line only clips. When the
+ * box centers its lines, the CSS goes to the element holding them, also for a Text written after
+ * an empty TextBox. Vertical text clips like overflow="hidden".
+ */
+PAGX_TEST(PAGXTextEllipsisTest, html_export) {
+  auto document = LoadSample("html_export.pagx");
+  ASSERT_TRUE(document != nullptr);
+  ASSERT_TRUE(document->errors.empty()) << document->errors.front();
+  auto html = ExportHTML(document.get());
+  ASSERT_FALSE(html.empty());
+
+  const auto single = StyleBefore(html, "Single line cut short", "div");
+  EXPECT_EQ(CSSValue(single, "white-space"), "nowrap") << Describe(single);
+  EXPECT_EQ(CSSValue(single, "overflow"), "hidden") << Describe(single);
+  EXPECT_EQ(CSSValue(single, "text-overflow"), "ellipsis") << Describe(single);
+  EXPECT_EQ(single.count("-webkit-line-clamp"), 0u) << Describe(single);
+  EXPECT_EQ(single.count("display"), 0u) << Describe(single);
+
+  const auto multi = StyleBefore(html, "Multiple lines clamped", "div");
+  EXPECT_EQ(CSSValue(multi, "display"), "-webkit-box") << Describe(multi);
+  EXPECT_EQ(CSSValue(multi, "-webkit-line-clamp"), "3") << Describe(multi);
+  EXPECT_EQ(CSSValue(multi, "-webkit-box-orient"), "vertical") << Describe(multi);
+  EXPECT_EQ(CSSValue(multi, "overflow"), "hidden") << Describe(multi);
+  EXPECT_EQ(multi.count("text-overflow"), 0u) << Describe(multi);
+  EXPECT_EQ(multi.count("white-space"), 0u) << Describe(multi);
+
+  // The first line of 20 pixel text is about 29 high, so two lines fit in 60, not three.
+  const auto autoLine = StyleBefore(html, "Automatic line height", "div");
+  EXPECT_EQ(CSSValue(autoLine, "-webkit-line-clamp"), "2") << Describe(autoLine);
+  EXPECT_EQ(autoLine.count("line-height"), 0u) << Describe(autoLine);
+
+  const auto both = StyleBefore(html, "Lines that do not wrap", "div");
+  EXPECT_EQ(CSSValue(both, "white-space"), "nowrap") << Describe(both);
+  EXPECT_EQ(CSSValue(both, "text-overflow"), "ellipsis") << Describe(both);
+  EXPECT_EQ(CSSValue(both, "display"), "-webkit-box") << Describe(both);
+  EXPECT_EQ(CSSValue(both, "-webkit-line-clamp"), "2") << Describe(both);
+  EXPECT_EQ(CSSValue(both, "-webkit-box-orient"), "vertical") << Describe(both);
+  EXPECT_EQ(CSSValue(both, "overflow"), "hidden") << Describe(both);
+
+  // A padding of 10 leaves 80 of the 100 for the lines.
+  const auto padded = StyleBefore(html, "Padding leaves room", "div");
+  EXPECT_EQ(CSSValue(padded, "-webkit-line-clamp"), "2") << Describe(padded);
+
+  for (const auto* marker : {"Wrapped without a height", "No width at all"}) {
+    const auto plain = StyleBefore(html, marker, "div");
+    EXPECT_FALSE(plain.empty()) << marker;
+    EXPECT_FALSE(HasEllipsisCSS(plain)) << marker << ": " << Describe(plain);
+    EXPECT_EQ(plain.count("overflow"), 0u) << marker << ": " << Describe(plain);
+  }
+
+  const auto tooShort = StyleBefore(html, "Box lower than one line", "div");
+  EXPECT_EQ(CSSValue(tooShort, "overflow"), "hidden") << Describe(tooShort);
+  EXPECT_FALSE(HasEllipsisCSS(tooShort)) << Describe(tooShort);
+  EXPECT_EQ(tooShort.count("display"), 0u) << Describe(tooShort);
+
+  const auto middleOuter = StyleBefore(html, "Centered in its box", "div", 1);
+  EXPECT_EQ(CSSValue(middleOuter, "display"), "flex") << Describe(middleOuter);
+  EXPECT_FALSE(HasEllipsisCSS(middleOuter)) << Describe(middleOuter);
+  const auto middleInner = StyleBefore(html, "Centered in its box", "div");
+  EXPECT_EQ(CSSValue(middleInner, "text-overflow"), "ellipsis") << Describe(middleInner);
+  EXPECT_EQ(CSSValue(middleInner, "overflow"), "hidden") << Describe(middleInner);
+  EXPECT_EQ(CSSValue(middleInner, "display"), "-webkit-box") << Describe(middleInner);
+  EXPECT_EQ(CSSValue(middleInner, "-webkit-line-clamp"), "2") << Describe(middleInner);
+
+  const auto vertical = StyleBefore(html, "竖排", "div");
+  EXPECT_EQ(CSSValue(vertical, "writing-mode"), "vertical-rl") << Describe(vertical);
+  EXPECT_EQ(CSSValue(vertical, "overflow"), "hidden") << Describe(vertical);
+  EXPECT_FALSE(HasEllipsisCSS(vertical)) << Describe(vertical);
+
+  // A Text after an empty TextBox is written as a span of its own that takes the box styles.
+  const auto detachedOuter = StyleBefore(html, "Text after an empty box", "span", 1);
+  EXPECT_EQ(CSSValue(detachedOuter, "display"), "flex") << Describe(detachedOuter);
+  EXPECT_FALSE(HasEllipsisCSS(detachedOuter)) << Describe(detachedOuter);
+  const auto detachedInner = StyleBefore(html, "Text after an empty box", "span");
+  EXPECT_EQ(CSSValue(detachedInner, "text-overflow"), "ellipsis") << Describe(detachedInner);
+  EXPECT_EQ(CSSValue(detachedInner, "overflow"), "hidden") << Describe(detachedInner);
+  EXPECT_EQ(CSSValue(detachedInner, "display"), "-webkit-box") << Describe(detachedInner);
+  EXPECT_EQ(CSSValue(detachedInner, "-webkit-line-clamp"), "2") << Describe(detachedInner);
 }
 
 }  // namespace pag

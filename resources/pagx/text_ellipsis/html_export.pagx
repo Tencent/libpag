@@ -1,0 +1,67 @@
+<pagx width="460" height="400">
+  <Layer id="singleLayer" width="230" height="40">
+    <TextBox id="singleBox" left="10" top="6" width="130" wordWrap="false" overflow="ellipsis">
+      <Text id="single" text="Single line cut short" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="multiLayer" top="40" width="230" height="100">
+    <TextBox id="multiBox" left="10" top="6" width="200" height="90" lineHeight="30" overflow="ellipsis">
+      <Text id="multi" text="Multiple lines clamped by a fixed line height in a box three lines high" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="autoLineLayer" top="140" width="230" height="70">
+    <TextBox id="autoLineBox" left="10" top="6" width="200" height="60" overflow="ellipsis">
+      <Text id="autoLine" text="Automatic line height measured from the first line of the box" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="bothLayer" top="210" width="230" height="70">
+    <TextBox id="bothBox" left="10" top="6" width="130" height="60" lineHeight="30" wordWrap="false" overflow="ellipsis">
+      <Text id="both" text="Lines that do not wrap&#10;second&#10;third" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="paddedLayer" top="280" width="230" height="110">
+    <TextBox id="paddedBox" left="10" top="6" width="200" height="100" padding="10" lineHeight="30" overflow="ellipsis">
+      <Text id="padded" text="Padding leaves room for two lines of thirty in a box one hundred high" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="wrapNoHeightLayer" left="230" width="230" height="40">
+    <TextBox id="wrapNoHeightBox" left="10" top="6" width="130" overflow="ellipsis">
+      <Text id="wrapNoHeight" text="Wrapped without a height" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="noWidthLayer" left="230" top="40" width="230" height="40">
+    <TextBox id="noWidthBox" left="10" top="6" wordWrap="false" overflow="ellipsis">
+      <Text id="noWidth" text="No width at all" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="tooShortLayer" left="230" top="80" width="230" height="40">
+    <TextBox id="tooShortBox" left="10" top="6" width="200" height="20" lineHeight="30" overflow="ellipsis">
+      <Text id="tooShort" text="Box lower than one line" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="middleLayer" left="230" top="120" width="230" height="70">
+    <TextBox id="middleBox" left="10" top="6" width="130" height="60" lineHeight="30" paragraphAlign="middle" wordWrap="false" overflow="ellipsis">
+      <Text id="middle" text="Centered in its box" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="verticalLayer" left="230" top="190" width="230" height="120">
+    <TextBox id="verticalBox" left="10" top="10" width="60" height="100" lineHeight="30" writingMode="vertical" overflow="ellipsis">
+      <Text id="vertical" text="竖排文本按隐藏处理" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="detachedLayer" left="230" top="310" width="230" height="80">
+    <TextBox id="detachedBox" left="10" top="6" width="130" height="60" lineHeight="30" paragraphAlign="middle" wordWrap="false" overflow="ellipsis"/>
+    <Text id="detached" text="Text after an empty box" fontFamily="Noto Sans SC" fontSize="20"/>
+    <Fill color="#1F2937"/>
+  </Layer>
+</pagx>

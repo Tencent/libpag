@@ -1,0 +1,22 @@
+<pagx width="240" height="120" viewModel="@vm">
+  <Layer id="titleLayer" width="240" height="40">
+    <TextBox id="titleBox" left="10" top="6" width="130" wordWrap="false" overflow="ellipsis">
+      <Text id="title" text="Short title" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="bodyLayer" top="40" width="240" height="80">
+    <TextBox id="bodyBox" left="10" top="6" width="200" height="60" lineHeight="30" overflow="ellipsis">
+      <Text id="body" text="春眠不觉晓" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <DataBind source="$vm.title" target="@title" channel="text"/>
+  <DataBind source="$vm.body" target="@body" channel="text"/>
+  <Resources>
+    <ViewModel id="vm">
+      <Property name="title" type="string" default="Short title"/>
+      <Property name="body" type="string" default="春眠不觉晓"/>
+    </ViewModel>
+  </Resources>
+</pagx>

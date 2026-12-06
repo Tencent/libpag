@@ -53,6 +53,7 @@ namespace pagx {
 class Group;
 class HTMLZipWriter;
 class HTMLWriterContext;
+class LayoutContext;
 class LinearGradient;
 class RadialGradient;
 class ConicGradient;
@@ -95,6 +96,13 @@ std::string PaddingToCSS(const Padding& padding);
  * algorithm aligns paragraphs to the right, matching PAGX's tgfx layout behaviour.
  */
 bool TextStartsWithRTL(const std::string& utf8Text);
+
+/**
+ * Returns true when a TextBox drops the lines or columns that do not fit its box the way
+ * overflow="hidden" does, which overflow="ellipsis" also does in vertical writing mode. The
+ * exporter clips such a box.
+ */
+bool TextBoxDropsLikeHidden(const TextBox* textBox);
 
 std::string GetImageSrc(const Image* image, HTMLWriterContext* ctx);
 // DetectImageMime / IsSupportedImageMime now live in pagx/utils/ImageMime.h.
@@ -260,6 +268,11 @@ class HTMLWriterContext {
   // embedded vector Font resource. writeEmbeddedShapeGlyphs checks this mapping to decide whether
   // to emit @font-face + PUA <span> (WOFF2 path) or fall back to the SVG <path> path.
   std::unordered_map<const Font*, Woff2FontResult> woff2Fonts = {};
+
+  // Typesets text again with the document's fonts where the export needs a line metric the
+  // document does not keep, such as the height of the first line of a TextBox. Set by
+  // HTMLExporter while it writes the layers.
+  LayoutContext* layoutContext = nullptr;
 
   // Text nodes whose data-pagx-text host metadata has already been emitted. The attribute marks
   // "one restored Text" and must appear at most once per node, while writeLayerContents runs a
@@ -432,6 +445,13 @@ class HTMLWriter {
   // The returned string is never empty — at minimum the font-family is emitted.
   std::string buildTextBoxSpanStyle(const Text* text, const Fill* fill, const Stroke* stroke,
                                     const std::string& prefix);
+
+  // Returns the CSS declarations, each starting with ';', that reproduce overflow="ellipsis" of a
+  // horizontal TextBox on the element holding its lines: text-overflow for text that does not
+  // wrap, and line clamping to as many lines as the content height holds for a box with a height.
+  // The lines are measured at the box's line height, or at the height of the first line of
+  // `texts` when it is automatic. Returns an empty string when the box cuts nothing.
+  std::string textBoxEllipsisCSS(const TextBox* tb, const std::vector<const Text*>& texts);
 
   // CSS linear-gradient's geometry is defined relative to the element's own box rather than
   // absolute coordinates. Pass zero/NaN sizes when the box is irrelevant (e.g. SVG fills).

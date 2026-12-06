@@ -207,7 +207,7 @@
 | `white-space: nowrap` | `TextBox.wordWrap = false` |
 | `writing-mode: vertical-rl | vertical-lr` | `TextBox.writingMode = "Vertical"`（水平模式为默认） |
 | 文本容器上的 `overflow: hidden`（或任一非 `visible` 轴） | `TextBox.overflow = "hidden"` |
-| `text-overflow: ellipsis` | 告警（PAGX 暂未实现） |
+| `text-overflow: ellipsis` | 告警（导入时不映射为 `TextBox.overflow = "ellipsis"`，文本按裁剪处理） |
 
 禁用（告警并跳过）：`text-transform`、`text-indent`、`word-spacing`、`direction`、
 `unicode-bidi`、`font-variant`、`font-stretch`、`font` 缩写、web fonts (`@font-face`)。

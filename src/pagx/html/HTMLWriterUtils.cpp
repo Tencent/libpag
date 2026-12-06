@@ -33,6 +33,7 @@
 #include "pagx/nodes/Image.h"
 #include "pagx/nodes/ImagePattern.h"
 #include "pagx/nodes/SolidColor.h"
+#include "pagx/nodes/TextBox.h"
 #include "pagx/svg/SVGBlendMode.h"
 #include "pagx/types/Alignment.h"
 #include "pagx/types/Arrangement.h"
@@ -692,6 +693,11 @@ bool TextStartsWithRTL(const std::string& utf8Text) {
     // Digits, spaces, and other neutrals: keep scanning.
   }
   return false;
+}
+
+bool TextBoxDropsLikeHidden(const TextBox* textBox) {
+  return textBox->overflow == Overflow::Hidden ||
+         (textBox->overflow == Overflow::Ellipsis && textBox->writingMode == WritingMode::Vertical);
 }
 
 }  // namespace pagx

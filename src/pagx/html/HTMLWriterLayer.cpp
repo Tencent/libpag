@@ -149,7 +149,7 @@ static bool TextBoxHasAuthoredLayoutBoundary(const TextBox* textBox) {
     return false;
   }
   return !std::isnan(textBox->width) || !std::isnan(textBox->height) ||
-         textBox->overflow == Overflow::Hidden ||
+         textBox->overflow != Overflow::Visible ||
          textBox->customData.count("paragraph-spacing") > 0 ||
          textBox->customData.count("line-types") > 0 ||
          textBox->customData.count("text-truncation") > 0;
@@ -1091,7 +1091,7 @@ void HTMLWriter::renderTextBoxWithSpans(HTMLBuilder& out, const TextBox* tb) {
     // would differ from CSS when Chromium wraps lines differently; using only overflow:hidden
     // clips at the declared box boundary and matches tgfx when line counts agree, and
     // gracefully clips at the box edge when they diverge.
-    if (tb->overflow == Overflow::Hidden) {
+    if (TextBoxDropsLikeHidden(tb)) {
       style += ";overflow:hidden";
       if (tb->writingMode == WritingMode::Vertical) {
         // CSS overflow:hidden pixel-clips; tgfx drops entire columns. The visual difference
@@ -1108,12 +1108,25 @@ void HTMLWriter::renderTextBoxWithSpans(HTMLBuilder& out, const TextBox* tb) {
         style += ";direction:rtl";
       }
     }
+    std::vector<const Text*> spanTexts = {};
+    for (auto& span : tbSpans) {
+      spanTexts.push_back(span.text);
+    }
+    // The ellipsis CSS acts on the element holding the lines, which is the inner wrapper when the
+    // box is a flex container that aligns its lines.
+    auto ellipsisCSS = textBoxEllipsisCSS(tb, spanTexts);
+    bool needsInnerWrap = tb->paragraphAlign != ParagraphAlign::Near;
+    if (!needsInnerWrap) {
+      style += ellipsisCSS;
+    }
     out.openTag("div");
     out.addAttr("style", style);
     out.closeTagStart();
-    bool needsInnerWrap = tb->paragraphAlign != ParagraphAlign::Near;
     if (needsInnerWrap) {
       out.openTag("div");
+      if (!ellipsisCSS.empty()) {
+        out.addAttr("style", ellipsisCSS.substr(1));
+      }
       out.closeTagStart();
     }
     // Track the previous span's trailing newline count and font-size so we can wrap
@@ -1282,15 +1295,26 @@ void HTMLWriter::renderTextBoxAsRichText(HTMLBuilder& out, const TextBox* tb,
   if (rtLineH > 0) {
     style += ";line-height:" + CssFloatToString(rtLineH) + "px";
   }
-  if (tb->overflow == Overflow::Hidden) {
+  if (TextBoxDropsLikeHidden(tb)) {
     style += ";overflow:hidden";
+  }
+  std::vector<const Text*> spanTexts = {};
+  for (auto& span : richTextSpans) {
+    spanTexts.push_back(span.text);
+  }
+  auto ellipsisCSS = textBoxEllipsisCSS(tb, spanTexts);
+  bool needsInnerWrap = tb->paragraphAlign != ParagraphAlign::Near;
+  if (!needsInnerWrap) {
+    style += ellipsisCSS;
   }
   out.openTag("div");
   out.addAttr("style", style);
   out.closeTagStart();
-  bool needsInnerWrap = tb->paragraphAlign != ParagraphAlign::Near;
   if (needsInnerWrap) {
     out.openTag("div");
+    if (!ellipsisCSS.empty()) {
+      out.addAttr("style", ellipsisCSS.substr(1));
+    }
     out.closeTagStart();
   }
   // Same between-span <br> handling as the tbSpans branch above: empty-line <br>s

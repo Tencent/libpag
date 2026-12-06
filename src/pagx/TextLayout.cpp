@@ -392,6 +392,9 @@ class TextLayoutContext {
       result.bounds = Rect::MakeXYWH(0, anchorY, totalColumnWidth, maxColumnHeight);
     } else {
       auto lines = layoutLines(allGlyphs, params);
+      if (!lines.empty()) {
+        result.firstLineHeight = lines.front().maxLineHeight;
+      }
       auto visibleLineCount = VisibleLineCount(params, lines);
       if (params.overflow == Overflow::Ellipsis) {
         truncateOverflowingLines(lines, visibleLineCount, params, paragraphRTL);
@@ -1835,7 +1838,8 @@ class TextLayoutContext {
 
     // Use result.verticalGlyphs to collect positioned glyphs grouped by source Text element.
 
-    bool overflowHidden = params.overflow == Overflow::Hidden;
+    // Vertical text has no ellipsis: overflow="ellipsis" drops whole columns as "hidden" does.
+    bool overflowHidden = params.overflow != Overflow::Visible;
     float boxLeft = 0;
     float columnX = xStart;
     // Text background inputs (see BuildBackgroundPathFromRects): each column's center and glyph

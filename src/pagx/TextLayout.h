@@ -110,6 +110,12 @@ class TextLayoutResult {
   Rect bounds = {};
 
   /**
+   * The height of the first line box of a horizontal layout, also when overflow drops that line.
+   * Zero for vertical layouts and for layouts that keep embedded glyph runs.
+   */
+  float firstLineHeight = 0;
+
+  /**
    * Returns the linebox bounds for a specific Text element in the layout coordinate system.
    * For TextBox layouts, this is in TextBox coordinates (before inverse matrix transform).
    * For standalone Text, this is in Text local coordinates.

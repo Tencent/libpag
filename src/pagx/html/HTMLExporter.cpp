@@ -23,6 +23,7 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include "pagx/LayoutContext.h"
 #include "pagx/html/HTMLBuilder.h"
 #include "pagx/html/HTMLStyleExtractor.h"
 #include "pagx/html/HTMLWriter.h"
@@ -261,9 +262,12 @@ std::string BuildHTML(PAGXDocument& doc, HTMLOutputMode mode, const HTMLExporter
 
   // Render layers into body content
   HTMLBuilder body(1, 4096);
+  LayoutContext layoutContext(&doc.fontConfig());
+  ctx.layoutContext = &layoutContext;
   for (auto* layer : doc.layers) {
     writer.writeLayer(body, layer);
   }
+  ctx.layoutContext = nullptr;
 
   // Insert @font-face rules for embedded WOFF2 fonts
   if (!fontFaceRules.empty()) {

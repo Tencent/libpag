@@ -45,6 +45,7 @@
 #include "pagx/types/TrimType.h"
 #include "pagx/utils/ColorSpaceUtils.h"
 #include "pagx/utils/StringParser.h"
+#include "pagx/utils/TextUtils.h"
 #include "tgfx/core/UTF.h"
 
 namespace pagx {
@@ -655,6 +656,52 @@ void SampleArcLengthLUT(const ArcLengthLUT& lut, float arcLength, Point* outPos,
 // HTMLWriter – text methods
 //==============================================================================
 
+std::string HTMLWriter::textBoxEllipsisCSS(const TextBox* tb,
+                                           const std::vector<const Text*>& texts) {
+  if (tb->overflow != Overflow::Ellipsis || tb->writingMode == WritingMode::Vertical) {
+    return {};
+  }
+  bool hasWidth = !std::isnan(tb->width) || (!std::isnan(tb->left) && !std::isnan(tb->right)) ||
+                  !std::isnan(tb->percentWidth);
+  if (!hasWidth) {
+    return {};
+  }
+  bool hasHeight = !std::isnan(tb->height) || (!std::isnan(tb->top) && !std::isnan(tb->bottom)) ||
+                   !std::isnan(tb->percentHeight);
+  auto params = MakeTextBoxParams(tb);
+  bool wraps = tb->wordWrap && params.boxWidth > 0;
+  if (wraps && !hasHeight) {
+    return {};
+  }
+  int visibleLines = 0;
+  if (hasHeight && !std::isnan(params.boxHeight)) {
+    float lineHeight = tb->lineHeight;
+    if (lineHeight <= 0 && _ctx->layoutContext != nullptr) {
+      std::vector<Text*> layoutTexts = {};
+      for (auto* text : texts) {
+        layoutTexts.push_back(const_cast<Text*>(text));
+      }
+      auto result =
+          TextLayout::Layout(TextLayout::MakeElements(layoutTexts), params, _ctx->layoutContext);
+      lineHeight = result.firstLineHeight;
+    }
+    if (lineHeight > 0) {
+      visibleLines = static_cast<int>(std::floor(params.boxHeight / lineHeight));
+    }
+  }
+  std::string css = {};
+  // CSS requires a positive line count, so a box lower than one line only clips.
+  if (visibleLines > 0) {
+    css += ";display:-webkit-box;-webkit-line-clamp:" + std::to_string(visibleLines) +
+           ";-webkit-box-orient:vertical";
+  }
+  css += ";overflow:hidden";
+  if (!wraps) {
+    css += ";text-overflow:ellipsis";
+  }
+  return css;
+}
+
 void HTMLWriter::writeText(HTMLBuilder& out, const Text* text, const Fill* fill,
                            const Stroke* stroke, const TextBox* tb, float alpha) {
   if (!text->glyphRuns.empty()) {
@@ -680,6 +727,9 @@ void HTMLWriter::writeText(HTMLBuilder& out, const Text* text, const Fill* fill,
       !_ctx->fontHoistSignature.fontFamily.empty() || _ctx->fontHoistSignature.renderFontSize > 0;
   std::string style;
   style.reserve(300);
+  // The ellipsis CSS of a TextBox that aligns its lines as a flex container, set on an inner
+  // element holding the lines since it takes no effect on the flex container itself.
+  std::string linesStyle = {};
   if (tb) {
     auto tbBounds = tb->layoutBounds();
     float tbW = tbBounds.width;
@@ -734,8 +784,14 @@ void HTMLWriter::writeText(HTMLBuilder& out, const Text* text, const Fill* fill,
     } else {
       style += ";white-space:nowrap";
     }
-    if (tb->overflow == Overflow::Hidden) {
+    if (TextBoxDropsLikeHidden(tb)) {
       style += ";overflow:hidden";
+    }
+    auto ellipsisCSS = textBoxEllipsisCSS(tb, {text});
+    if (tb->paragraphAlign == ParagraphAlign::Near) {
+      style += ellipsisCSS;
+    } else if (!ellipsisCSS.empty()) {
+      linesStyle = ellipsisCSS.substr(1);
     }
   } else {
     float posX, posY;
@@ -970,7 +1026,15 @@ void HTMLWriter::writeText(HTMLBuilder& out, const Text* text, const Fill* fill,
   if (tb) {
     // For vertical TextBoxes inject <br> at every column break tgfx computed (see
     // RewriteVerticalColumnBreaks docs for rationale).
-    out.closeTagWithTextBreaks(text->text);
+    if (linesStyle.empty()) {
+      out.closeTagWithTextBreaks(text->text);
+    } else {
+      out.closeTagStart();
+      out.openTag("span");
+      out.addAttr("style", linesStyle);
+      out.closeTagWithTextBreaks(text->text);
+      out.closeTag();
+    }
     // closeTagWithTextBreaks no longer emits trailing breaks (HTMLWriterLayer's
     // tbSpans/richTextSpans loops handle them with empty-line owner wrapping). For the
     // single-span writeText path there is no "next span" to consult, so emit the trailing

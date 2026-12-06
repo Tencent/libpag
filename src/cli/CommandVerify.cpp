@@ -1745,26 +1745,34 @@ static void DetectSizeIgnoredForRectOrEllipse(const LayoutNode* node, const Size
   }
 }
 
-// A TextBox typesets without a width bound unless its width is authored, a percentage, or set by
+// Vertical text has no ellipsis and drops whole columns as overflow="hidden" does. A TextBox
+// typesets without a width bound unless its width is authored, a percentage, or set by
 // opposite-edge constraints (see TextBox::updateLayout), so overflow="ellipsis" never cuts it.
-static void DetectEllipsisWithoutWidth(const TextBox* textBox,
-                                       std::vector<VerifyWarning>& warnings) {
+static void DetectEllipsisWarnings(const TextBox* textBox, std::vector<VerifyWarning>& warnings) {
   if (textBox->overflow != Overflow::Ellipsis) {
-    return;
-  }
-  bool hasWidth = !std::isnan(textBox->width) || !std::isnan(textBox->percentWidth) ||
-                  (!std::isnan(textBox->left) && !std::isnan(textBox->right));
-  if (hasWidth) {
     return;
   }
   std::string description = "TextBox";
   if (!textBox->id.empty()) {
     description += " \"" + textBox->id + "\"";
   }
-  warnings.push_back({textBox->sourceLine,
-                      "ELLIPSIS_NO_WIDTH: " + description +
-                          " has overflow=\"ellipsis\" but no width, so its text is never cut. Fix: "
-                          "give it a width, a percentage width or left and right constraints"});
+  if (textBox->writingMode == WritingMode::Vertical) {
+    warnings.push_back(
+        {textBox->sourceLine,
+         "ELLIPSIS_VERTICAL: " + description +
+             " has overflow=\"ellipsis\" in vertical writing mode, where it drops "
+             "whole columns like overflow=\"hidden\" and shows no ellipsis. Fix: use "
+             "overflow=\"hidden\", or horizontal writing mode for an ellipsis"});
+  }
+  bool hasWidth = !std::isnan(textBox->width) || !std::isnan(textBox->percentWidth) ||
+                  (!std::isnan(textBox->left) && !std::isnan(textBox->right));
+  if (!hasWidth) {
+    warnings.push_back({textBox->sourceLine,
+                        "ELLIPSIS_NO_WIDTH: " + description +
+                            " has overflow=\"ellipsis\" but no width, so its text is never cut. "
+                            "Fix: give it a width, a percentage width or left and right "
+                            "constraints"});
+  }
 }
 
 static void RunStaticDetectionOnElements(const std::vector<Element*>& elements,
@@ -1795,7 +1803,7 @@ static void RunStaticDetectionOnElements(const std::vector<Element*>& elements,
     } else if (type == NodeType::TextBox) {
       auto* textBox = static_cast<const TextBox*>(element);
       DetectEmptyGroup(textBox, diagnostics);
-      DetectEllipsisWithoutWidth(textBox, warnings);
+      DetectEllipsisWarnings(textBox, warnings);
       RunStaticDetectionOnElements(textBox->elements, lineNodeMap, diagnostics, warnings);
     } else if (type == NodeType::Stroke) {
       auto* stroke = static_cast<const Stroke*>(element);

@@ -221,7 +221,7 @@ Disallowed (warning + skip): `border-{top,right,bottom,left}`, per-corner `borde
 | `white-space: nowrap` | `TextBox.wordWrap = false` |
 | `writing-mode: vertical-rl | vertical-lr` | `TextBox.writingMode = "Vertical"` (horizontal modes are the default) |
 | `overflow: hidden` (or any non-`visible` axis) on a text container | `TextBox.overflow = "hidden"` |
-| `text-overflow: ellipsis` | warning (not implemented in PAGX) |
+| `text-overflow: ellipsis` | warning (not mapped to `TextBox.overflow = "ellipsis"` on import; the text is clipped) |
 
 Disallowed (warning + skip): `text-transform`, `text-indent`, `word-spacing`, `direction`,
 `unicode-bidi`, `font-variant`, `font-stretch`, `font` shorthand, web fonts (`@font-face`).

@@ -1,0 +1,34 @@
+<pagx width="320" height="170">
+  <Layer id="cutLayer" width="320" height="40">
+    <Rectangle left="10" top="4" width="130" height="32"/>
+    <Fill color="#E5E7EB"/>
+    <TextBox id="cutBox" left="10" top="6" width="130" wordWrap="false" overflow="ellipsis">
+      <Text id="cut" text="הכלב החום המהיר קופץ מעל השועל" fontFamily="Noto Sans Hebrew" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="visibleLayer" top="40" width="320" height="40">
+    <Rectangle left="10" top="4" width="130" height="32"/>
+    <Fill color="#E5E7EB"/>
+    <TextBox id="visibleBox" left="10" top="6" width="130" wordWrap="false">
+      <Text id="visible" text="הכלב החום המהיר קופץ מעל השועל" fontFamily="Noto Sans Hebrew" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="mixedLayer" top="80" width="320" height="40">
+    <Rectangle left="10" top="4" width="110" height="32"/>
+    <Fill color="#E5E7EB"/>
+    <TextBox id="mixedBox" left="10" top="6" width="110" wordWrap="false" overflow="ellipsis">
+      <Text id="mixed" text="שלום worldwide" fontFamily="Noto Sans Hebrew" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="mixedVisibleLayer" top="120" width="320" height="40">
+    <Rectangle left="10" top="4" width="110" height="32"/>
+    <Fill color="#E5E7EB"/>
+    <TextBox id="mixedVisibleBox" left="10" top="6" width="110" wordWrap="false">
+      <Text id="mixedVisible" text="שלום worldwide" fontFamily="Noto Sans Hebrew" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+</pagx>

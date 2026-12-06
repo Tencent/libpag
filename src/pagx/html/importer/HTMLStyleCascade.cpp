@@ -622,7 +622,8 @@ HTMLInheritedStyle HTMLStyleCascade::resolveInheritedStyle(const std::shared_ptr
   }
   std::string textOverflow = LookupLowerTrimmed(props, "text-overflow");
   if (textOverflow == "ellipsis") {
-    _diagnostics.warn("html: text-overflow: ellipsis is not implemented in PAGX");
+    _diagnostics.warn(
+        "html: text-overflow: ellipsis is not imported; the text is clipped without an ellipsis");
   }
 
   // Refresh the pre-resolved numeric forms so text-leaf conversion can read them directly

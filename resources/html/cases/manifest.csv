@@ -79,7 +79,7 @@ id,category,feature,tier,expected_warnings,notes
 15-typography__white-space-pre,typography,"white-space: pre preserves spaces/newlines",subset,,
 15-typography__writing-mode-vertical,typography,"writing-mode: vertical-rl",subset,,vertical text
 15-typography__webkit-text-stroke,typography,"-webkit-text-stroke adds glyph stroke",subset,,
-15-typography__text-overflow-ellipsis,typography,"text-overflow: ellipsis (warned, not implemented)",subset,,warns 'not implemented in PAGX' without a subset: code
+15-typography__text-overflow-ellipsis,typography,"text-overflow: ellipsis (warned, not imported)",subset,,warns 'not imported' without a subset: code
 15-typography__br-line-break,typography,"<br/> hard line break in text",subset,,
 15-typography__text-transform-ignored,typography,"text-transform (ignored, needs snapshot)",snapshot,subset:unsupported-property,
 15-typography__text-decoration-overline,typography,"text-decoration: overline (unsupported, needs snapshot)",snapshot,,only underline/line-through supported
