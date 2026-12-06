@@ -67,6 +67,10 @@ struct TextLayoutParams {
   bool wordWrap = true;
   Overflow overflow = Overflow::Visible;
   Typesetting typesetting = Typesetting::Standard;
+  // The box sits on a TextPath element. The legacy path layout re-maps the typeset glyph
+  // positions onto the curve, so it inherits the hinted advances of the legacy text layout even
+  // for box text; without this the HarfBuzz advances drift by ~0.15px per glyph along the path.
+  bool legacyPathText = false;
   TextBaseline baseline = TextBaseline::LineBox;
   float textScale = 1.0f;
   // Box text only: the distance from the box top to the first line's baseline. NaN keeps the

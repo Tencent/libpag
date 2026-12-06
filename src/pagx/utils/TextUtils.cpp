@@ -589,6 +589,12 @@ TextLayoutParams MakeTextBoxLayoutParams(const TextBox* box, float boxWidth, flo
   params.wordWrap = box->wordWrap;
   params.overflow = box->overflow;
   params.typesetting = box->typesetting;
+  for (auto* element : box->elements) {
+    if (element != nullptr && element->nodeType() == NodeType::TextPath) {
+      params.legacyPathText = true;
+      break;
+    }
+  }
   for (auto* text : childText) {
     if (text != nullptr) {
       params.baseline = text->baseline;

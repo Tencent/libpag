@@ -25,9 +25,17 @@
 - **第二项差异是旋转模型**：perpendicular=true 的路径层，tgfx 逐字按切线旋转，legacy 渲染时
   整个 run 用首字旋转（`Text::MakeTextRun` 只取平移）。本样本首个文本层的 perpendicular 为
   false（rot 全 0），说明 5.25% 里既有步进漂移也有旋转模型层。
-- **下一步**：给路径文本单独开启提示步进（需要能识别"文本属于 TextPath"，目前 TextLayout 无此
-  信息），以及为 perpendicular 层复刻 run 旋转模型；两者都要跨层改动，且此前两次"直接换公式"
-  分别恶化到 6.03% / 6.47%，必须逐项小步验证。
+- **B-1 已实现**：`TextLayoutParams` 增加 `legacyPathText`（由 `MakeTextBoxLayoutParams` 检测
+  TextBox 下的 TextPath 元素），路径文本也走提示步进。实测路径偏移变为 14 / 25 / 86 / 147 /
+  208 / 269 / 319 / 358，与 legacy **完全一致**（此前 86.15 … 358.65）。全语料指标不变
+  （110 clean / 275 可见帧），说明这 0.15px/字 的漂移不是可见差异来源，但位置已精确对齐。
+- **B-2 已证伪**：把整段 run 的旋转改成首字旋转后，TextPathFull 从 5.25% **恶化到 7.02%**。
+  之前的"legacy 全 run 共用一个旋转"是探针误判——`Text::MakeTextRun` 会按字形矩阵把路径文本
+  拆成**单字 run**，所以打印出的 run 矩阵各自带旋转，实际仍是逐字旋转（与 tgfx 一致）。已回退。
+- **剩余 5.25% 的新方向**：位置与旋转都对齐后仍差 5.25%，说明差异在"法向偏移的坐标系"或
+  "平移用的半字宽"上：legacy 用提示步进的 `glyph->getAdvance()/2` 且 y 直接取排版 y；tgfx 用
+  `glyph.anchor`（经 rotationScale）且 `normalOffset` 相对 `_baselineOrigin` 计算。下一步需要
+  逐字打印两端最终的**设备空间**位置（不是元素空间）来定位亚像素差。
 
 ### P0 TextPathFull 路径布局复刻（5.25%）
 

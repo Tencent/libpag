@@ -435,8 +435,8 @@ class TextLayoutContext {
         // matches through the TextBox runtime path, and swapping in hinted advances shifts the
         // rendered line by a pixel there. Point text has no box pass, so hinted advances (what
         // the legacy layout and renderer use) are needed to match it.
-        bool legacyAdvance =
-            params.typesetting == Typesetting::Legacy && std::isnan(params.boxWidth);
+        bool legacyAdvance = params.typesetting == Typesetting::Legacy &&
+                             (std::isnan(params.boxWidth) || params.legacyPathText);
         shapeText(text, element.glyph, info, params.writingMode == WritingMode::Vertical, textScale,
                   legacyAdvance);
         if (!directionResolved) {
