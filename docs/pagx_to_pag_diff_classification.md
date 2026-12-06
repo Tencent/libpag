@@ -128,7 +128,7 @@ tgfx 把图层总缩放烘进滤镜输入并在裁剪后光栅化，legacy 用�
 
 | 样本 | 可见 | 说明 |
 |---|---|---|
-| nulllayer | 0.51% | 2611 个 extra #40051B 像素中仅 623 在 legacy 全透明，其余是 57-61 vs 64 的边缘灰度（形状边缘 AA，非 paintOrder 缺陷） |
+| nulllayer | 0.23% | 主因已修（shape group 几何合并，见归档）；剩余是 head/eye_L 多组 alpha 叠加的合成差：legacy 的亮蓝 #0E66A8（208 px）在迁移中变为 #21385B，白色高光与眼球层在两端的叠加次数/顺序不同 |
 | shape_transform_round_corner | 0.28% | 剩余为图像层边缘 |
 | ellipse_to_path 0.21 / round_rect_to_path 0.02 | 可见/亚可见 | tgfx::TrimPath 与 legacy 的闭合路径端点差（约 6° 覆盖） |
 | poly_star 0.10 / ShapeType 0.14 / polygon 0.01 / polygon_round_corner 0.01 | — | 路径/描边边缘 AA + motionBlur 采样 |
@@ -167,6 +167,7 @@ LogoMipmap 0.30%：matte 源的 DropShadowStyle spread=12，legacy 先扩散再�
 | 父级层 opacity | 父级烘焙 matrix3D 时保留动画 alpha | LogoMipmap 1.10% → 0.30% |
 | 可编辑内容同操作 | DataBind 作用域链、legacy 索引、图像 fit 语义 | replace 11.9% → 0.013% 等 |
 | 蒙版扩张/时间锁/3D 运动模糊 | 通道迁移 + 时钟吸附 + matrix3D 状态 | feature_all 5.80% → 3.90% |
+| shape group 几何合并 | 同一 ShapeGroup（及 ShapeLayer contents）内多个几何共享 painter 时，在首个 painter 前插入 `MergePath`(append)，恢复 legacy 的"先合并路径再填充"语义（反向子路径的 winding 内孔） | nulllayer 0.51% → 0.23% |
 
 ## 八、维护指引
 

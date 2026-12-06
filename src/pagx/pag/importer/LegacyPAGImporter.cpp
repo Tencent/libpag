@@ -951,6 +951,44 @@ static void ConvertShapeElementList(ConvertState* state,
 
 static bool HasRoundCorner(const std::vector<Element*>& elements);
 
+// The legacy renderer accumulates every geometry of a shape group into a single path before
+// painting it, so sub-paths with opposite winding cancel into holes under the non-zero rule.
+// PAGX paints each geometry separately, which fills those holes; an append merge in front of the
+// first painter restores the legacy union. Elements whose geometry interleaves with painters keep
+// per-geometry painting because a merge there would also discard the earlier paints (MergePath
+// clears the accumulated paints).
+static void InsertLegacyGeometryMerge(ConvertState* state, std::vector<Element*>* elements,
+                                      const std::string& id) {
+  size_t firstPainter = elements->size();
+  size_t geometryCount = 0;
+  bool geometryAfterPainter = false;
+  for (size_t i = 0; i < elements->size(); i++) {
+    auto* element = (*elements)[i];
+    if (element == nullptr) {
+      continue;
+    }
+    auto type = element->nodeType();
+    if (type == NodeType::Fill || type == NodeType::Stroke) {
+      if (firstPainter == elements->size()) {
+        firstPainter = i;
+      }
+      continue;
+    }
+    if (type != NodeType::Path && type != NodeType::Rectangle && type != NodeType::Ellipse &&
+        type != NodeType::Polystar) {
+      continue;
+    }
+    geometryCount++;
+    if (firstPainter != elements->size()) {
+      geometryAfterPainter = true;
+    }
+  }
+  if (geometryCount >= 2 && !geometryAfterPainter) {
+    elements->insert(elements->begin() + firstPainter,
+                     state->document->makeNode<MergePath>(id + "-merge"));
+  }
+}
+
 // Converts one legacy shape element. orderSensitiveAfter tells a group whether a trim or merge
 // later in an enclosing list consumes its geometry in order (see ConvertShapeElementList).
 void ConvertShapeElement(ConvertState* state, pag::ShapeElement* element,
@@ -1124,6 +1162,7 @@ void ConvertShapeElement(ConvertState* state, pag::ShapeElement* element,
       }
       ConvertShapeElementList(state, legacy->elements, &group->elements, startFrame,
                               orderSensitiveAfter);
+      InsertLegacyGeometryMerge(state, &group->elements, group->id);
       if (bakeTranslate && (bakeX != 0.0f || bakeY != 0.0f)) {
         for (auto* element : group->elements) {
           if (element == nullptr) {
@@ -2614,6 +2653,7 @@ Layer* ConvertLayer(ConvertState* state, pag::Layer* legacyLayer, float parentFr
       ConvertTransform2D(state, legacyLayer->transform, layer, legacyLayer->startTime);
       ConvertShapeElementList(state, legacy->contents, &layer->contents, legacyLayer->startTime,
                               false);
+      InsertLegacyGeometryMerge(state, &layer->contents, layer->id);
       ConvertLayerMasks(state, legacyLayer, layer);
       ConvertLayerEffects(state, legacyLayer, layer);
       ConvertLayerStyles(state, legacyLayer, layer);
