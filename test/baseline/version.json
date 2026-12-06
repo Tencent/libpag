@@ -8864,6 +8864,8 @@
         "text_vertical": "29c898c7c"
     },
     "PAGXTextEllipsisTest": {
+        "multi_line_clamp": "a5fc5e4d8",
+        "rich_text_style": "a5fc5e4d8",
         "single_line_cut": "6d0081f09"
     },
     "PAGXViewModelTest": {
