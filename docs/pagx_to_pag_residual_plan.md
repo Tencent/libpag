@@ -50,19 +50,52 @@
 - **风险**：规范决策 + 运行时改造，收益依赖产品是否要求。
 - **验证**：TextAnimators 9.30% → 约 1.6pp。
 
-### P3 corner_pin_scale 1.30% / cornerpin-bulge 0.35% / cornerpin 0.25%（滤镜重采样）
+### P3 corner_pin_scale 1.30% / cornerpin-bulge 0.35% / cornerpin 0.25%（滤镜输入分辨率）
 
-- **根因（2026-12-06 探针确认）**：cornerpin 每帧有两次 CornerPinLayerFilter::onCreateImageFilter，
-  一次 scale=1.0000（legacy），一次 scale=1.0200（迁移）。legacy 的滤镜在图层**原始分辨率**
-  （1280x720）执行，再应用图层变换；迁移走 tgfx 的 Layer 离屏管线，drawOffscreen 按
-  canvas 矩阵的设备尺寸（1280*1.02 = 1306）建离屏缓冲，滤镜输入被缩放并在裁剪后光栅化，
-  多一次重采样 → 整幅 3 级 RGB 偏移 + 变形边缘大误差。
-- **修复方案**：让滤镜的离屏缓冲用**图层本地 bounds**（不含图层自身 scale，仅含父级 scale），
-  滤镜执行后再用图层变换绘制。改动点是 tgfx Layer::drawOffscreen 的尺寸/矩阵计算。
-- **风险**：tgfx 渲染管线级改动，影响**所有**滤镜（Blur/Glow/DropShadow/CornerPin 等）样本，
-  必须全量对比；且需要「父级 matrix 不含自身」的变换拆分，tgfx 目前只暴露合成后的 canvas matrix。
-- **验证**：三个 cornerpin 样本下降；全量滤镜样本无回归。
-- **状态**：根因已确认，修复未开始（等待是否投入 tgfx 管线改造的决策）。
+- **根因（2026-12-06 方案 C 实验确认）**：legacy 的滤镜输入分辨率由
+  `FilterRenderer::GetContentScale` 决定：
+
+  ```
+  scale        = Π effect.getMaxScaleFactor(contentBounds)   // CornerPin: max(1, 四边形/内容)
+  maxScale     = 设备 scale × scale
+  contentScale = maxScale > limit ? limit : ceil(maxScale × 20) / 20   // 1/20 网格向上吸附
+  limit        = 图层是 Image ? 1.0 : FLT_MAX
+  ```
+
+  迁移走 tgfx `OffscreenRenderer::RenderContent`，`density = MakeScale(contentMatrix.getMaxScale())`，
+  既没有乘 effect scale、也没有 1/20 吸附和 Image 层钳制：
+
+  - `corner_pin_scale`：设备 0.04，CornerPin 四边形/内容 = 6591/720 = 9.154 →
+    0.04 × 9.154 = 0.3662 → ceil(7.32)/20 = **0.40**；迁移用 **0.04**（相差 10 倍）。
+  - `cornerpin` / `cornerpin-bulge`：Image 层设备 1.02 → 钳到 **1.00**；迁移用 **1.02**。
+
+- **方案 C 单样本验证（临时强制 density，不改任何生产路径）**：
+
+  | 样本 | 当前 | legacy 规则的 density | 结果 |
+  |---|---|---|---|
+  | corner_pin_scale | vis 1.30% / max 178 | 0.40 | **vis 0（完全干净）/ max 55 / any 9.34%→5.62%** |
+  | cornerpin | vis 0.25% / max 160 / any 22.77% | 1.00 | vis 0.18% / max 102 / any **0.29%** |
+  | cornerpin-bulge | vis 0.35% / max 235 / any 22.87% | 1.00 | vis 0.36% / max 235 / any **0.29%** |
+
+  corner_pin_scale 的 24 个可见像素归零、maxDelta 178→55、平均差 3.37→0.12，肉眼已无法区分；
+  cornerpin / cornerpin-bulge 的整幅 22.8% 微差（1-3 级）消失，但剩下的 1px 四边形边框覆盖差
+  （legacy alpha 212 vs 迁移 147）是另一个原因，未随尺度修正消失。
+
+- **全语料 1/20 吸附实验（临时把吸附设为默认，未含 Image 钳制与 effect 系数）**：
+  43 全通过不变、362→**363** 帧、106→**108** clean、289→**285** visible frames。
+  改善 6 个：motiontile 0.15→**0.00**、motiontile_blur 0.17→**0.00**、corner_pin_scale 1.30→0.42、
+  cornerpin 0.25→0.18、fastblur_norepeat 0.14→0.07、ImageLayerBounds 3/7→4/7；
+  轻微变差 4 个：DropShadow 0.06→0.07（max 92→170）、DisplacementMap 0.02→0.03、
+  LogoMipmap 0.30→0.32、cornerpin-bulge 0.35→0.36。
+  若同时实现 Image 钳制与 CornerPin 系数，corner_pin_scale 也会归零，预计 106→**109** clean。
+
+- **实现成本**：需要把 legacy 的整套滤镜输入尺度策略搬进 tgfx（各 effect 的 getMaxScaleFactor、
+  LayerStyle 反向排除图层 scale、Image 层 1.0 钳制、1/20 吸附、Shape/Text 的 useParentSizeInput），
+  并由 PAGX 侧把每层/每滤镜的尺度提示传给 tgfx。全语料有 75 次带滤镜的离屏渲染受影响，
+  其中 4 个样本会轻微回退（DropShadow 的 maxDelta 92→170 需单独确认原因）。
+
+- **状态**：单样本已证明有效（corner_pin_scale 完全干净），待决策是否投入
+  （净收益 +3 clean、−4~8 visible frames、+1~2 帧通过；代价是全滤镜路径回归）。
 
 ### P4 feature_all 3.89%（合成模型）
 
