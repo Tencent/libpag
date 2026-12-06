@@ -325,6 +325,9 @@ Animation/StateMachine/时间线 Tag 写出（规范 §9.6/§9.7 已定稿）→
 
 ### P3-15 已知差异与旧版缺陷（不复刻）
 
+完整差异分类（规范/字体/引擎/旧版缺陷四类，覆盖全部 122 个失败样本）见
+[pagx_to_pag_diff_classification.md](pagx_to_pag_diff_classification.md)。
+
 迁移以「观感一致」为目标，以下旧版行为不复刻；命中素材时迁移报告给出告警，便于业务侧核对。
 
 | 类别 | 说明 | 告警码 | 语料 |

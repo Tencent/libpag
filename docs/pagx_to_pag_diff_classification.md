@@ -1,0 +1,172 @@
+# PAGX → PAG 迁移等价差异分类（2026-12-06）
+
+本文汇总 `PAGMigrationEquivalenceTest.AllSamples` 全量语料的剩余差异，按根因分类并给出证据与处置。
+逐轮修复过程见 [pagx_to_pag_plan.md](pagx_to_pag_plan.md) 的 P3-15 记录。
+
+## 一、基线与判据
+
+- 语料：282 个样本文件，**166 个可解码**（其余为仅单端可用的素材）。
+- 采样：每个样本 6 帧（跨全时长均匀分布），共 1032 帧。
+- 判据：
+  - **逐像素通过**：单通道差 = 0（`passedFrames`）
+  - **干净样本**：整段无"单通道差 > 64"的像素（`cleanSamples`）
+  - **可见差异**：存在单通道差 > 64 的像素（`worstVisible` 为其占比）
+- 当前基线：
+
+| 指标 | 数值 |
+|---|---|
+| 完全通过样本 | 43 / 166 |
+| 逐像素通过帧 | 362 / 1032 |
+| 干净样本 | 106 / 166 |
+| 有可见差异的帧 | 289 / 1032 |
+| 失败样本 | 122 = **60 有可见差异** + 62 仅亚可见 |
+
+## 二、分类总览
+
+| 类别 | 样本数（可见/亚可见） | 最大残差 | 处置 |
+|---|---|---|---|
+| A 规范 / 语义差异 | 5 / 2 | 9.30% | 不复刻，记录 |
+| B 字体 / 排版差异 | 6 / 2 | 2.89% | 保留现状（替代方案经实测更差） |
+| C 引擎级栅格化 / 采样 | 48 / 50+ | 3.89% | 接受，随 tgfx 版本受益 |
+| D legacy 历史缺陷 | 1 | 5.85% | 不复刻 |
+| E 已修复（归档） | — | — | 见 plan 文档 P3-15 |
+
+## 三、A 规范 / 语义差异（PAGX 规范与 legacy 行为不同）
+
+### A1 TextAnimators_ScaleRotationOpacity — 9.30%
+
+残差分解为三部分（同一测试帧，1280×720）：
+
+| 子项 | 贡献 | 证据 | 判定 |
+|---|---|---|---|
+| 文字背景不跟随 TextModifier | ≈3.84pp | f0 白区：legacy y160-293 **x89-723（宽 634）**，迁移 y140-223 **x70-515（宽 445）**；634 ≈ 445×1.5（scale）的水平投影 | 规范：`backgroundColor` 画在 "text block bounds" 内（spec 6.x Text 表），PAGX 为布局期静态几何；legacy 在 `ApplyToGlyphs` 之后用逐字形矩阵重建（`TextRenderer::RenderBackgroundPath`） |
+| 竖排 TextModifier 变换空间 | ≈2pp | 同文档**横排框文本 0.00%**（区域），竖排 10.4%；竖排 position 符号变体在 10.6%-19.0% 间摆动 | legacy 竖排排版在旋转 90° 的框架内应用变换，PAGX 在未旋转空间应用 |
+| 点文本布局残差 | ≈2pp | 区域 44.8%，但红字形面积只差 10%（legacy 32744 vs 迁移 36219 px），位图偏移仅 25 行 | 静态背景 + 小布局残差 |
+
+排查记录：曾用 tgfx `TextModifier` pivot 探针（绕字形中心 → 绕文本原点）验证，指标无变化，且 `TextModifier::apply` 不在该路径上被调用；探针已还原。
+
+### A2 TextPathFull — 5.25%
+
+PAGX 路径文本语义与 legacy 不同（路径首字对齐与沿线布局）。规范差异，记录不复刻。
+
+### A3 TextAnimatorX7 — 1.73%
+
+wiggly selector 在 PAGX 无对应节点；随机序列两端实现不同（mt19937 vs rand）。不复刻。
+
+### A4 data_vector — 0.36%
+
+差异只在 **AlphaInverted 图像遮罩 + 逐帧 draw** 时出现：
+
+| 驱动方式 | 黑带（f20） |
+|---|---|
+| 1 次 advance + 1 次 draw | 113 行（≈ legacy 112） |
+| 20 次 advance 无中间 draw + 最终 draw | 113 行 |
+| 20 次 advance 每帧 draw | 51 行 |
+
+- 文档与矩阵一致：层 7 的 matrix3D（f20 = scale 1.2003, translate(-107.741, -225.075)）与 legacy matte 矩阵逐位相同。
+- 把动画 matrix3D 换成同值静态 2D matrix 结果不变 → 与 3D 通道无关。
+- maskType 改 Alpha（clipPath 矢量遮罩）时 stepped 与 single 一致（10 行）→ 只有 inverted 图像遮罩漂移。
+- legacy 侧 f20 `matteOn == matteOff == 112`，且非反相 Alpha 变体 band=0（matte 与宿主不重叠），即 legacy 的 matte 光栅落在宿主之外（parented 源层 + anchor 非零的历史行为）。
+
+处置：记为"inverted 图像遮罩与 draw 节奏的交互"已知项。
+
+### A5 LumaTrackMatte — 0.01%
+
+matte 源形状有两个 Fill（纯色 #D4FF44 + 线性渐变），legacy 的 matte 亮度对应纯色（α≈0.866），迁移渲染渐变；全通道恒定 1.61× alpha 比，证明是渐变几何/覆盖差异经 matte 放大。
+
+## 四、B 字体 / 排版差异
+
+### B1 TEXT04 2.89% / B2 test_font 2.25%
+
+两端解析到不同 typeface 实例（Noto uniqueID 1 vs 3），单字形墨量最多差 12%，同排版下边缘灰阶必然不同。
+实测改回 legacy 的提示步进后 TEXT04 从 2.89% 恶化到 18.70%，故保留 HarfBuzz 步进。
+消除需统一字体解析或字形子集嵌入（数百行级工程），暂不做。
+
+### B3 text_layer_scale_mipmap — 0.38%
+
+点文本 tracking=80 在 1.33 缩放下字形覆盖差（边缘为主）。
+
+### B4 test_VerticalText 0.17% / test_TextDirection 0.01%
+
+竖排排版 advance/列位置的亚像素差。
+
+### B5 rangeSelector-shape 0.11% / RangeSelectorTriangleAnimations 0.04%
+
+RangeSelector 影响下的字形边缘灰阶（字体实例 + AA 叠加）。
+
+## 五、C 引擎级栅格化 / 采样（迁移逻辑正确，两端渲染器不同）
+
+### C1 合成层次 — feature_all 3.89%
+
+legacy 逐元素与父画布混合（重叠区累加），tgfx 对非 SrcOver 混合强制离屏隔离（重叠区不累加）。
+属合成模型差异，需 tgfx 行结构级改造，接受。
+
+### C2 滤镜输入分辨率 / 采样 — corner_pin_scale 1.30% / cornerpin 0.25% / cornerpin-bulge 0.35%
+
+tgfx 把图层总缩放烘进滤镜输入并在裁剪后光栅化，legacy 用整合纹理后置变换。
+表现为整幅 3 级 RGB 偏移 + 变形边缘 178 级误差。
+
+### C3 图像 / 序列缩放采样
+
+| 样本 | diff0（面积） | 可见 | 说明 |
+|---|---|---|---|
+| vt_haokan | 60.9% | 0 | 序列位图缩放到画布的重采样 |
+| GaussianBlur_NoRepeat_Clip | 87.2% | 0 | 同上（maxDelta 5） |
+| video_composition_filter | 30.3% | 0 | 同上（maxDelta 49） |
+| complex_test | 15.9% | 0 | 同上（maxDelta 58） |
+| RGB / test_scale / test_repeat / test_repeatInverted | 0.28% | 0.33 | 图像 fit 的最后一行 1px 采样 |
+| yanzhixiu 0.21 / error_1 0.21 / hb_rixiyixia 0.07 | — | 可见 | 缩放光栅采样，纯边缘型 |
+
+### C4 形状 / 路径抗锯齿
+
+| 样本 | 可见 | 说明 |
+|---|---|---|
+| nulllayer | 0.51% | 2611 个 extra #40051B 像素中仅 623 在 legacy 全透明，其余是 57-61 vs 64 的边缘灰度（形状边缘 AA，非 paintOrder 缺陷） |
+| shape_transform_round_corner | 0.28% | 剩余为图像层边缘 |
+| ellipse_to_path 0.21 / round_rect_to_path 0.02 | 可见/亚可见 | tgfx::TrimPath 与 legacy 的闭合路径端点差（约 6° 覆盖） |
+| poly_star 0.10 / ShapeType 0.14 / polygon 0.01 / polygon_round_corner 0.01 | — | 路径/描边边缘 AA + motionBlur 采样 |
+
+### C5 模糊 / 发光 / 滤镜核精度
+
+Glow 0.29%、fastblur 0.28%、fastblur_norepeat 0.14%、Bulge 0.28%、MotionBlur 0.28%、motiontile_blur 0.17%、motiontile 0.15%、displacement_map_shape 0.27%、DefaultFeatherMask（diff0 14.4%，maxDelta 1）、GaussBlur_Static（34.8%，maxDelta 7）、outerglow（13.2%，maxDelta 45）、DropShadow 0.06%、BrightnessContrast 0.05%、DisplacementMap 0.02%、HueSaturation（diff0 24.8%，可见 0）、FeatherMask（diff0 20.1%，可见 0）、dash（maxDelta 105，可见 0，两套 dash 相位差）。
+
+### C6 渐变插值精度
+
+25 个 `grad_*` 样本（含 radial/alpha 变体）：面积 1.6%-7.3%，maxDelta 31-55，全部亚可见。
+渐变插值的 1 级量化 + 图形边缘 1-2px。
+
+### C7 mipmap / 滤镜 spread
+
+LogoMipmap 0.30%：matte 源的 DropShadowStyle spread=12，legacy 先扩散再模糊 vs tgfx 近似，ring 边缘 1-2px。
+
+## 六、D legacy 历史缺陷（迁移不复刻）
+
+| 样本 | 残差 | 说明 |
+|---|---|---|
+| dropshadow | 5.85% | 旧版只要遮罩带羽化就整层切到 `pag::FeatherMask`，其边界从 (0,0) 起算，负坐标部分被裁掉；迁移后完整可见 |
+
+## 七、已修复项（归档）
+
+以下差异曾出现在 P3-15 基线中，已修复并归档（详见 plan 文档 P3-15 各轮记录）：
+
+| 轮次 | 修复内容 | 效果 |
+|---|---|---|
+| 竖排背景面板 | 竖排字形未旋转盒经 total matrix 映射 | test_VerticalText 6.72% → 0.17% |
+| 序列帧 | `SequencePlayer` 改最近帧（round） | data_bmp 等 4 样本逐像素通过 |
+| 遮罩先于滤镜 | mask path 包装内层，滤镜输入为已遮罩光栅 | editImageLayers/texture_bottom_left → maxDelta 1 |
+| 描边圆角烘焙 | 组矩阵展平后烘焙圆角进路径（含动画 Path） | poly_star_round_corner 1.40% → 0、shape_transform 1.21% → 0.28% |
+| 父级层 opacity | 父级烘焙 matrix3D 时保留动画 alpha | LogoMipmap 1.10% → 0.30% |
+| 可编辑内容同操作 | DataBind 作用域链、legacy 索引、图像 fit 语义 | replace 11.9% → 0.013% 等 |
+| 蒙版扩张/时间锁/3D 运动模糊 | 通道迁移 + 时钟吸附 + matrix3D 状态 | feature_all 5.80% → 3.90% |
+
+## 八、维护指引
+
+新增或变化的差异样本按以下顺序定位：
+
+1. **先看形态**：整幅均匀偏移 → 采样/精度；边缘型 → AA；缺内容 → 可见性/通道未迁移；错位 → 变换空间/时间。
+2. **再分驱动**：单次 advance 与逐帧 advance+draw 结果是否一致（排除运行时状态类问题，如 data_vector）。
+3. **再分文档**：内存文档与 XML 往返文档是否一致（排除迁移器序列化问题）。
+4. **最后比对两侧实现**：legacy 在 `src/rendering`，PAGX 在 `src/renderer` + `third_party/tgfx`。
+5. 归类结论写入本文档，并在 plan 文档追加 P3-15 记录行（含样本、数值、证据、提交哈希）。
+
+判定标准：规范优先（PAGX spec），引擎级差异接受并记录，legacy 历史缺陷不复刻。
