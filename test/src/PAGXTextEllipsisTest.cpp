@@ -1051,7 +1051,8 @@ PAGX_TEST(PAGXTextEllipsisTest, multi_line_clamp) {
 /**
  * Test case: a single line keeps its line whatever the box height, since the ellipsis cuts a line
  * that does not wrap on its width only; the line is placed exactly as in a box one pixel taller.
- * An overflow="hidden" box at the same height still drops the line that reaches past it.
+ * Both overflows keep a line whose descent ends less than the rounding of the line height below
+ * the box, so a box exactly two 20 pixel lines high holds both lines of 20.27 pixel text.
  */
 PAGX_TEST(PAGXTextEllipsisTest, short_box_single_line) {
   auto document = LoadSample("short_box.pagx");
@@ -1078,8 +1079,15 @@ PAGX_TEST(PAGXTextEllipsisTest, short_box_single_line) {
   ASSERT_TRUE(cutText != nullptr);
   EXPECT_LE(RightEdge(cutText), 40.0f);
 
-  // overflow="hidden" keeps its own rule: a line that reaches past the box is dropped whole.
-  EXPECT_TRUE(PlacedGlyphs(document.get(), "hidden").empty());
+  // The 0.135 pixel overhang is rounding, so overflow="hidden" keeps the line as well.
+  EXPECT_TRUE(SameGlyphs(PlacedGlyphs(document.get(), "hidden"), tall));
+
+  // Twenty eight ideographs wrap into two lines of a 20 pixel line height; the box is exactly
+  // two lines high and keeps both, the second one's 0.135 pixel overhang included.
+  auto wrapLines = GlyphLines(PlacedGlyphs(document.get(), "wrap"));
+  ASSERT_EQ(wrapLines.size(), 2u);
+  EXPECT_EQ(wrapLines[1].size(), 14u);
+  EXPECT_EQ(CountGlyph(wrapLines[1], ellipsisID), 0u);
 }
 
 // Compares glyphs placed by two layouts of the same right-aligned text, whose pen positions add

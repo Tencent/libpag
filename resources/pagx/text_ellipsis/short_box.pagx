@@ -1,4 +1,4 @@
-<pagx width="260" height="160">
+<pagx width="260" height="220">
   <Layer id="ellipsisLayer" width="260" height="40">
     <TextBox id="ellipsisBox" left="10" top="6" width="200" height="20" wordWrap="false" overflow="ellipsis">
       <Text id="ellipsis" text="Hello" fontFamily="Noto Sans SC" fontSize="14"/>
@@ -20,6 +20,12 @@
   <Layer id="hiddenLayer" top="120" width="260" height="40">
     <TextBox id="hiddenBox" left="10" top="6" width="200" height="20" wordWrap="false" overflow="hidden">
       <Text id="hidden" text="Hello" fontFamily="Noto Sans SC" fontSize="14"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="wrapLayer" top="160" width="260" height="60">
+    <TextBox id="wrapBox" left="10" top="6" width="200" height="40" lineHeight="20" wordWrap="true" overflow="ellipsis">
+      <Text id="wrap" text="这是一段会换行的很长的文本内容用来测试多行省略号的截断行" fontFamily="Noto Sans SC" fontSize="14"/>
       <Fill color="#1F2937"/>
     </TextBox>
   </Layer>

@@ -1283,9 +1283,12 @@ class TextLayoutContext {
     if (params.overflow == Overflow::Ellipsis && lines.size() == 1) {
       return 1;
     }
+    // A line height rounds up to half a pixel, so a line whose descent ends less than that below
+    // the box still fits it: a box of exactly two 20 pixel lines keeps both of 20.27 pixel text.
+    static constexpr float LineHeightRounding = 0.5f;
     auto baselines = LineBaselines(params, lines, LinesYOffset(params, lines));
     for (size_t i = 0; i < lines.size(); i++) {
-      if (baselines[i] + lines[i].maxDescent > params.boxHeight) {
+      if (baselines[i] + lines[i].maxDescent > params.boxHeight + LineHeightRounding) {
         return i;
       }
     }
