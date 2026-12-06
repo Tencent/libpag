@@ -489,6 +489,16 @@ std::string UTF8ToUTF16BEHex(const std::string& utf8) {
   return hex;
 }
 
+bool IsContentSizedWidth(const TextBox* box) {
+  return std::isnan(box->width) && std::isnan(box->percentWidth) &&
+         (std::isnan(box->left) || std::isnan(box->right));
+}
+
+bool IsContentSizedHeight(const TextBox* box) {
+  return std::isnan(box->height) && std::isnan(box->percentHeight) &&
+         (std::isnan(box->top) || std::isnan(box->bottom));
+}
+
 float EffectiveTextBoxWidth(const TextBox* box) {
   if (!std::isnan(box->width)) {
     return box->width;
@@ -509,8 +519,11 @@ float EffectiveTextBoxHeight(const TextBox* box) {
 
 TextLayoutParams MakeTextBoxParams(const TextBox* box) {
   bool hasPadding = !box->padding.isZero();
-  float boxW = EffectiveTextBoxWidth(box);
-  float boxH = EffectiveTextBoxHeight(box);
+  // Typeset a content-sized axis without a boundary, exactly as TextBox::updateLayout does. The
+  // settled layout size is a measurement result, so using it here would re-typeset changed text at
+  // the size measured from the old text and drop lines of an auto-sized box.
+  float boxW = IsContentSizedWidth(box) ? NAN : EffectiveTextBoxWidth(box);
+  float boxH = IsContentSizedHeight(box) ? NAN : EffectiveTextBoxHeight(box);
   if (hasPadding) {
     if (!std::isnan(boxW)) {
       boxW = std::max(0.0f, boxW - box->padding.left - box->padding.right);

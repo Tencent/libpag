@@ -1,0 +1,14 @@
+<pagx width="160" height="60" viewModel="@vm">
+  <Layer id="textLayer" width="160" height="60">
+    <TextBox id="textBox" left="10" top="10" width="140" wordWrap="false" overflow="ellipsis">
+      <Text id="text" text="Hi" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <DataBind source="$vm.text" target="@text" channel="text"/>
+  <Resources>
+    <ViewModel id="vm">
+      <Property name="text" type="string" default="Hi"/>
+    </ViewModel>
+  </Resources>
+</pagx>

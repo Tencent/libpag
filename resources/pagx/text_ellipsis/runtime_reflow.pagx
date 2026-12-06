@@ -1,0 +1,39 @@
+<pagx width="320" height="320" viewModel="@vm">
+  <Layer id="cutLayer" width="320" height="40">
+    <TextBox id="cutBox" left="10" top="6" width="130" wordWrap="false" overflow="ellipsis">
+      <Text id="cut" text="Short" fontFamily="Noto Sans SC" fontSize="14"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="clampLayer" top="40" width="320" height="120">
+    <TextBox id="clampBox" left="10" top="6" width="130" overflow="hidden">
+      <Text id="clamp" text="春眠不觉晓" fontFamily="Noto Sans SC" fontSize="14"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="growLayer" top="160" width="320" height="40">
+    <TextBox id="growBox" left="10" top="6" overflow="hidden">
+      <Text id="grow" text="Hi" fontFamily="Noto Sans SC" fontSize="14"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="fixedLayer" top="200" width="320" height="60">
+    <TextBox id="fixedBox" left="10" top="6" width="130" height="32" wordWrap="false"
+             overflow="ellipsis">
+      <Text id="fixed" text="Short" fontFamily="Noto Sans SC" fontSize="14"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <DataBind source="$vm.cut" target="@cut" channel="text"/>
+  <DataBind source="$vm.clamp" target="@clamp" channel="text"/>
+  <DataBind source="$vm.grow" target="@grow" channel="text"/>
+  <DataBind source="$vm.fixed" target="@fixed" channel="text"/>
+  <Resources>
+    <ViewModel id="vm">
+      <Property name="cut" type="string" default="Short"/>
+      <Property name="clamp" type="string" default="春眠不觉晓"/>
+      <Property name="grow" type="string" default="Hi"/>
+      <Property name="fixed" type="string" default="Short"/>
+    </ViewModel>
+  </Resources>
+</pagx>

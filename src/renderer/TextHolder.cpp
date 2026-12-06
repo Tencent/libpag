@@ -17,6 +17,7 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "renderer/TextHolder.h"
+#include <cmath>
 #include <variant>
 #include "pagx/LayoutContext.h"
 #include "pagx/runtime/MixUtils.h"
@@ -193,13 +194,14 @@ void TextHolder::applyContainer(const std::string& channel, const KeyValue& valu
     if (v == nullptr || *v == params.boxWidth) {
       return;
     }
-    params.boxWidth = MixFloat(params.boxWidth, *v, mix);
+    // A content-sized axis carries no value to interpolate from; the first write sets it.
+    params.boxWidth = std::isnan(params.boxWidth) ? *v : MixFloat(params.boxWidth, *v, mix);
   } else if (channel == "height" || channel == "boxHeight") {
     const auto* v = std::get_if<float>(&value);
     if (v == nullptr || *v == params.boxHeight) {
       return;
     }
-    params.boxHeight = MixFloat(params.boxHeight, *v, mix);
+    params.boxHeight = std::isnan(params.boxHeight) ? *v : MixFloat(params.boxHeight, *v, mix);
   } else if (channel == "wordWrap") {
     const auto* v = std::get_if<bool>(&value);
     if (v == nullptr) {
@@ -236,11 +238,18 @@ void TextHolder::flush(FontConfig* fontConfig) {
   // (design doc §4.3, confirmed behavior C17/C18).
   auto result = TextLayout::Layout(elements, params, &context, false);
   for (auto& entry : entries) {
+    auto text = entry.target->getObject<tgfx::Text>();
+    if (text == nullptr) {
+      continue;
+    }
     auto runs = result.extractLayoutRuns(entry.node);
     // Bake the container padding offset into the run positions the same way TextBox::updateLayout
     // does, so a reshaped TextBox child stays aligned with its box inset.
     ApplyPaddingToRuns(runs, entry.paddingLeft, entry.paddingTop);
     auto textBlob = GlyphRunRenderer::BuildTextBlobFromLayoutRuns(runs, entry.inverseMatrix);
+    // tgfx::Text::setTextBlob ignores null, so a layout without glyphs (for example an empty
+    // string) hides the element instead of keeping the glyphs of the previous text.
+    text->setEnabled(textBlob != nullptr);
     if (textBlob == nullptr) {
       continue;
     }
@@ -248,10 +257,6 @@ void TextHolder::flush(FontConfig* fontConfig) {
     // The render tree (parent VectorGroup / VectorLayer) and the binding both hold the same Text
     // object, so an in-place blob swap takes effect on the next draw without any reference sync.
     // The runtime position set by x / y writers is preserved because the object is not replaced.
-    auto text = entry.target->getObject<tgfx::Text>();
-    if (text == nullptr) {
-      continue;
-    }
     text->setTextBlob(textBlob);
   }
 }

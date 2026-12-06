@@ -21,6 +21,7 @@
 #include "pagx/TextLayout.h"
 #include "pagx/TextLayoutParams.h"
 #include "pagx/nodes/LayoutNode.h"
+#include "pagx/utils/TextUtils.h"
 
 namespace pagx {
 
@@ -178,10 +179,10 @@ void TextBox::updateLayout(LayoutContext* context) {
   // its own measurement — auto boxes anchor Center/End alignment at the origin (legacy
   // point-text semantics). Constraint-sized axes (authored size, percent, or opposite-edge
   // constraints) keep the allocated size.
-  if (std::isnan(width) && std::isnan(percentWidth) && (std::isnan(left) || std::isnan(right))) {
+  if (IsContentSizedWidth(this)) {
     cw = NAN;
   }
-  if (std::isnan(height) && std::isnan(percentHeight) && (std::isnan(top) || std::isnan(bottom))) {
+  if (IsContentSizedHeight(this)) {
     ch = NAN;
   }
   // Text elements: typeset with inset bounds, then offset positions by padding.

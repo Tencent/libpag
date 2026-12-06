@@ -1268,6 +1268,174 @@ PAGX_TEST(PAGXTextEllipsisTest, databind_update) {
   EXPECT_TRUE(SameGlyphs(RuntimeGlyphs(scene.get(), body), shortBodyGlyphs));
 }
 
+// Returns whether the scene still draws the Text. A text whose layout has no glyphs is turned off.
+static bool RuntimeTextEnabled(pagx::PAGScene* scene, const pagx::Text* text) {
+  auto runtimeText = scene->mutableBinding()->get<tgfx::Text>(text);
+  return runtimeText != nullptr && runtimeText->enabled();
+}
+
+static std::vector<uint8_t> ReadPixels(pagx::PAGSurface* surface, int width, int height) {
+  std::vector<uint8_t> pixels(static_cast<size_t>(width) * height * 4);
+  if (!surface->readPixels(pixels.data(), static_cast<size_t>(width) * 4)) {
+    return {};
+  }
+  return pixels;
+}
+
+static size_t InkPixels(const std::vector<uint8_t>& pixels) {
+  size_t count = 0;
+  for (size_t i = 0; i < pixels.size(); i += 4) {
+    if (pixels[i] != 0 || pixels[i + 1] != 0 || pixels[i + 2] != 0 || pixels[i + 3] != 0) {
+      count++;
+    }
+  }
+  return count;
+}
+
+/**
+ * Test case: a text written at runtime is laid out again on the axes its box sizes from its
+ * content. An ellipsis box without a height cuts the newly written line and keeps it inside the
+ * box, a hidden box without a height keeps every line of the taller text, a box without a width
+ * stops wrapping at the width measured from its first text, and a box with a width and a height
+ * still cuts its line. Every result matches the same document laid out with the long text from
+ * the start.
+ */
+PAGX_TEST(PAGXTextEllipsisTest, runtime_reflow) {
+  const std::string longLatin = "The quick brown fox jumps over the lazy dog";
+  const std::string longCjk = "春眠不觉晓处处闻啼鸟夜来风雨声花落知多少";
+  auto ellipsisID = EllipsisGlyphID();
+  ASSERT_NE(ellipsisID, 0);
+
+  auto reference = pagx::PAGXImporter::FromFile(SamplePath("runtime_reflow.pagx"));
+  ASSERT_TRUE(reference != nullptr);
+  reference->findNode<pagx::Text>("cut")->text = longLatin;
+  reference->findNode<pagx::Text>("clamp")->text = longCjk;
+  reference->findNode<pagx::Text>("grow")->text = longLatin;
+  reference->findNode<pagx::Text>("fixed")->text = longLatin;
+  LayoutWithSampleFont(reference.get());
+  ASSERT_TRUE(reference->errors.empty()) << reference->errors.front();
+
+  auto longCut = PlacedGlyphs(reference.get(), "cut");
+  ASSERT_EQ(GlyphLines(longCut).size(), 1u);
+  ASSERT_EQ(longCut.back().glyphID, ellipsisID);
+  EXPECT_LE(RightEdge(reference->findNode<pagx::Text>("cut")), 130.0f);
+  auto longClamp = PlacedGlyphs(reference.get(), "clamp");
+  ASSERT_EQ(GlyphLines(longClamp).size(), 3u);
+  EXPECT_EQ(CountGlyph(longClamp, ellipsisID), 0u);
+  auto longGrow = PlacedGlyphs(reference.get(), "grow");
+  ASSERT_EQ(GlyphLines(longGrow).size(), 1u);
+  auto longFixed = PlacedGlyphs(reference.get(), "fixed");
+  ASSERT_EQ(GlyphLines(longFixed).size(), 1u);
+  ASSERT_EQ(longFixed.back().glyphID, ellipsisID);
+
+  auto document = LoadSample("runtime_reflow.pagx");
+  ASSERT_TRUE(document != nullptr);
+  ASSERT_TRUE(document->errors.empty()) << document->errors.front();
+  auto* cut = document->findNode<pagx::Text>("cut");
+  auto* clamp = document->findNode<pagx::Text>("clamp");
+  auto* grow = document->findNode<pagx::Text>("grow");
+  auto* fixed = document->findNode<pagx::Text>("fixed");
+  ASSERT_TRUE(cut != nullptr && clamp != nullptr && grow != nullptr && fixed != nullptr);
+  auto shortCut = PlacedGlyphs(cut);
+  auto shortClamp = PlacedGlyphs(clamp);
+  auto shortGrow = PlacedGlyphs(grow);
+  auto shortFixed = PlacedGlyphs(fixed);
+
+  auto scene = pagx::PAGScene::Make(document);
+  ASSERT_TRUE(scene != nullptr);
+  auto surface = pagx::PAGSurface::MakeOffscreen(320, 320);
+  ASSERT_TRUE(surface != nullptr);
+  ASSERT_TRUE(scene->draw(surface));
+  EXPECT_TRUE(SameGlyphs(RuntimeGlyphs(scene.get(), cut), shortCut));
+  EXPECT_TRUE(SameGlyphs(RuntimeGlyphs(scene.get(), clamp), shortClamp));
+  EXPECT_TRUE(SameGlyphs(RuntimeGlyphs(scene.get(), grow), shortGrow));
+  EXPECT_TRUE(SameGlyphs(RuntimeGlyphs(scene.get(), fixed), shortFixed));
+
+  auto viewModel = scene->viewModel();
+  ASSERT_TRUE(viewModel != nullptr);
+  auto cutValue = viewModel->propertyString("cut");
+  auto clampValue = viewModel->propertyString("clamp");
+  auto growValue = viewModel->propertyString("grow");
+  auto fixedValue = viewModel->propertyString("fixed");
+  ASSERT_TRUE(cutValue != nullptr && clampValue != nullptr && growValue != nullptr &&
+              fixedValue != nullptr);
+  cutValue->value(longLatin);
+  clampValue->value(longCjk);
+  growValue->value(longLatin);
+  fixedValue->value(longLatin);
+  ASSERT_TRUE(scene->draw(surface));
+  EXPECT_TRUE(SameGlyphs(RuntimeGlyphs(scene.get(), cut), longCut));
+  EXPECT_TRUE(SameGlyphs(RuntimeGlyphs(scene.get(), clamp), longClamp));
+  EXPECT_TRUE(SameGlyphs(RuntimeGlyphs(scene.get(), grow), longGrow));
+  EXPECT_TRUE(SameGlyphs(RuntimeGlyphs(scene.get(), fixed), longFixed));
+
+  cutValue->value("Short");
+  clampValue->value("春眠不觉晓");
+  growValue->value("Hi");
+  fixedValue->value("Short");
+  ASSERT_TRUE(scene->draw(surface));
+  EXPECT_TRUE(SameGlyphs(RuntimeGlyphs(scene.get(), cut), shortCut));
+  EXPECT_TRUE(SameGlyphs(RuntimeGlyphs(scene.get(), clamp), shortClamp));
+  EXPECT_TRUE(SameGlyphs(RuntimeGlyphs(scene.get(), grow), shortGrow));
+  EXPECT_TRUE(SameGlyphs(RuntimeGlyphs(scene.get(), fixed), shortFixed));
+}
+
+/**
+ * Test case: writing an empty string into a bound Text leaves nothing drawn, and writing the text
+ * back draws it again with the same glyphs. A later long text is cut with the ellipsis as usual.
+ */
+PAGX_TEST(PAGXTextEllipsisTest, runtime_empty_text) {
+  const std::string longText = "The quick brown fox jumps over the lazy dog";
+  auto ellipsisID = EllipsisGlyphID();
+  ASSERT_NE(ellipsisID, 0);
+
+  auto document = LoadSample("runtime_empty_text.pagx");
+  ASSERT_TRUE(document != nullptr);
+  ASSERT_TRUE(document->errors.empty()) << document->errors.front();
+  auto* text = document->findNode<pagx::Text>("text");
+  ASSERT_TRUE(text != nullptr);
+  auto shortGlyphs = PlacedGlyphs(text);
+  ASSERT_EQ(shortGlyphs.size(), 2u);
+
+  auto scene = pagx::PAGScene::Make(document);
+  ASSERT_TRUE(scene != nullptr);
+  auto surface = pagx::PAGSurface::MakeOffscreen(160, 60);
+  ASSERT_TRUE(surface != nullptr);
+  ASSERT_TRUE(scene->draw(surface));
+  auto initial = ReadPixels(surface.get(), 160, 60);
+  ASSERT_FALSE(initial.empty());
+  EXPECT_GT(InkPixels(initial), 0u);
+  EXPECT_TRUE(RuntimeTextEnabled(scene.get(), text));
+
+  auto value = scene->viewModel()->propertyString("text");
+  ASSERT_TRUE(value != nullptr);
+
+  value->value("");
+  ASSERT_TRUE(scene->draw(surface));
+  EXPECT_FALSE(RuntimeTextEnabled(scene.get(), text));
+  auto empty = ReadPixels(surface.get(), 160, 60);
+  ASSERT_FALSE(empty.empty());
+  EXPECT_EQ(InkPixels(empty), 0u);
+
+  value->value(longText);
+  ASSERT_TRUE(scene->draw(surface));
+  EXPECT_TRUE(RuntimeTextEnabled(scene.get(), text));
+  auto longGlyphs = RuntimeGlyphs(scene.get(), text);
+  ASSERT_FALSE(longGlyphs.empty());
+  EXPECT_EQ(longGlyphs.back().glyphID, ellipsisID);
+  auto drawn = ReadPixels(surface.get(), 160, 60);
+  ASSERT_FALSE(drawn.empty());
+  EXPECT_GT(InkPixels(drawn), 0u);
+
+  value->value("Hi");
+  ASSERT_TRUE(scene->draw(surface));
+  EXPECT_TRUE(RuntimeTextEnabled(scene.get(), text));
+  EXPECT_TRUE(SameGlyphs(RuntimeGlyphs(scene.get(), text), shortGlyphs));
+  auto restored = ReadPixels(surface.get(), 160, 60);
+  ASSERT_FALSE(restored.empty());
+  EXPECT_GT(InkPixels(restored), 0u);
+}
+
 static std::string ExportHTML(pagx::PAGXDocument* document) {
   pagx::HTMLExportOptions options = {};
   options.extractStyleSheet = false;

@@ -211,6 +211,14 @@ bool HasRTLParagraphBase(const std::string& utf8);
 std::string UTF8ToUTF16BEHex(const std::string& utf8);
 
 /**
+ * Returns true when the TextBox derives that axis from its content: no authored size, no percentage
+ * size and no pair of opposite constraints. The layout-resolved size of such an axis is a
+ * measurement result, not a wrap or overflow boundary.
+ */
+bool IsContentSizedWidth(const TextBox* box);
+bool IsContentSizedHeight(const TextBox* box);
+
+/**
  * Returns the effective width/height of a TextBox for typesetting and shape sizing.
  * Falls back to the layout-resolved dimensions when no explicit width/height was supplied
  * (e.g. when the TextBox is positioned via left/right/top/bottom constraints), and returns
