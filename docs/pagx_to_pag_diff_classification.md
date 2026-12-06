@@ -47,11 +47,15 @@
 
 ### A2 TextPathFull — 5.25%
 
-PAGX 路径文本语义与 legacy 不同（路径首字对齐与沿线布局）。规范差异，记录不复刻。
+路径文本的 **forceAlignment 间距公式两端等价**（legacy 的 `abs(pathLength + lastMargin - firstMargin)` 与倒置区间的负间距分支，展开后与 tgfx 的 `(pathLength + lastMargin - firstMargin - totalAdvance) / gaps` 数值相同），firstBaseLine 也已正确折算（legacy 的 -135.21 → 框相对 39.8）。
+
+逐层删除探针显示残差**均匀分布在 7 个文本层**（每层 0.1-0.26pp，而非集中在单层），因此主因是**字体 advance/字形覆盖差异沿路径被放大**（legacy 提示步进 `getAdvance` vs PAGX HarfBuzz 步进，与 TEXT04/test_VerticalText 同源），叠加每层的基线/亚像素残差。
+
+另有一处**未触发**的实现差异：非闭合路径的字形偏移超界时，legacy 对所有路径做 `fmod` 环绕，tgfx 只对闭合路径环绕、非闭合沿端点切线延伸。tgfx 探针实验（非闭合也环绕）在本样本无变化（字形未超界），已还原。
 
 ### A3 TextAnimatorX7 — 1.73%
 
-wiggly selector 在 PAGX 无对应节点；随机序列两端实现不同（mt19937 vs rand）。不复刻。
+wiggly selector 在 PAGX 规范中无对应节点，迁移器告警（`UnsupportedColorSource`，"wiggly text selector not migrated"）并丢弃该 selector；残留差异来自被丢弃 selector 的本应作用。不复刻。
 
 ### A4 data_vector — 0.36%
 
