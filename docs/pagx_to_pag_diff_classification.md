@@ -86,9 +86,11 @@ matte 源形状有两个 Fill（纯色 #D4FF44 + 线性渐变），legacy 的 ma
 实测改回 legacy 的提示步进后 TEXT04 从 2.89% 恶化到 18.70%，故保留 HarfBuzz 步进。
 消除需统一字体解析或字形子集嵌入（数百行级工程），暂不做。
 
+逐像素定位（TEXT04，188×32，带 3.55px 描边）：174 个可见像素中 171 个集中在首字符 "0"（x4-19），其后字符只有 3 个孤立像素。两路 "0" 的墨迹面积（247.0 vs 252.7 px）与 bbox 相同，但质心 x 相差 **0.67 px**（12.08 vs 11.41），其余字符质心差 ≤0.08 px——即首 glyph 的亚像素落点不同而非字形不同；描边文本中 0.67px 的落点差会显著改变描边对填充的遮盖比例（同一像素 legacy 36,26,0 vs 迁移 232,166,0）。
+
 ### B3 text_layer_scale_mipmap — 0.38%
 
-点文本 tracking=80 在 1.33 缩放下字形覆盖差（边缘为主）。
+点文本 tracking=80 在 1.33 缩放下字形覆盖差（边缘为主）。逐像素：两路墨迹 bbox 完全一致（x292-657 y275-372），但迁移后 alpha>200 像素 4849 vs legacy 4185、半透明像素 3464 vs 4579——迁移走矢量轮廓（边缘更锐、实体覆盖略大），legacy 走文本层的缩放位图缓存（样本即验证 mipmap 路径，边缘更柔），f0 缩放未生效时逐像素相同。
 
 ### B4 test_VerticalText 0.17% / test_TextDirection 0.01%
 
@@ -118,7 +120,8 @@ tgfx 把图层总缩放烘进滤镜输入并在裁剪后光栅化，legacy 用�
 | GaussianBlur_NoRepeat_Clip | 87.2% | 0 | 同上（maxDelta 5） |
 | video_composition_filter | 30.3% | 0 | 同上（maxDelta 49） |
 | complex_test | 15.9% | 0 | 同上（maxDelta 58） |
-| RGB / test_scale / test_repeat / test_repeatInverted | 0.28% | 0.33 | 图像 fit 的最后一行 1px 采样 |
+| scale / repeat / repeatInverted | 37.7% | 0.15 | 序列视频（468x832）缩放到 720x1280 画布的重采样，全屏 52-163 级微差，无结构性错位 |
+| RGB / test_scale / test_repeat / test_repeatInverted | 0.28% | 0.33 | 图像 fit 的上下边界行（row 0 / row 720）各 1 行取整差：legacy 把 720 行图铺成 721 行（两端半透明 223），迁移保持 720 行（row 720 全透明）；x 为非整数（641.667）时额外多出 3-5 行边缘抖动 |
 | yanzhixiu 0.21 / error_1 0.21 / hb_rixiyixia 0.07 | — | 可见 | 缩放光栅采样，纯边缘型 |
 
 ### C4 形状 / 路径抗锯齿
@@ -129,10 +132,12 @@ tgfx 把图层总缩放烘进滤镜输入并在裁剪后光栅化，legacy 用�
 | shape_transform_round_corner | 0.28% | 剩余为图像层边缘 |
 | ellipse_to_path 0.21 / round_rect_to_path 0.02 | 可见/亚可见 | tgfx::TrimPath 与 legacy 的闭合路径端点差（约 6° 覆盖） |
 | poly_star 0.10 / ShapeType 0.14 / polygon 0.01 / polygon_round_corner 0.01 | — | 路径/描边边缘 AA + motionBlur 采样 |
+| hb_xiaoqingxin 0.08 / ImageFillRule 0.03 / ZC2 0.01 | 1-4 帧 | 文本缩放光栅与图像填充边界，均为 1-2 px 边缘（maxDelta 98-171） |
+| track_matte_path_union / vt_zhongyudd / replacement_vector | ≤0.01 | 单帧 1-2 px 边缘（matte 并集边界、序列缩放、替换图 fit） |
 
 ### C5 模糊 / 发光 / 滤镜核精度
 
-Glow 0.29%、fastblur 0.28%、fastblur_norepeat 0.14%、Bulge 0.28%、MotionBlur 0.28%、motiontile_blur 0.17%、motiontile 0.15%、displacement_map_shape 0.27%、DefaultFeatherMask（diff0 14.4%，maxDelta 1）、GaussBlur_Static（34.8%，maxDelta 7）、outerglow（13.2%，maxDelta 45）、DropShadow 0.06%、BrightnessContrast 0.05%、DisplacementMap 0.02%、HueSaturation（diff0 24.8%，可见 0）、FeatherMask（diff0 20.1%，可见 0）、dash（maxDelta 105，可见 0，两套 dash 相位差）。
+Glow 0.29%、fastblur 0.28%、fastblur_norepeat 0.14%、Bulge 0.28%、MotionBlur 0.28%、motiontile_blur 0.17%、motiontile 0.15%、displacement_map_shape 0.27%、DefaultFeatherMask（diff0 14.4%，maxDelta 1）、GaussBlur_Static（34.8%，maxDelta 7）、outerglow（13.2%，maxDelta 45）、DropShadow 0.06%、BrightnessContrast 0.05%、DisplacementMap 0.02%、HueSaturation（diff0 24.8%，可见 0）、FeatherMask（diff0 20.1%，可见 0）、dash（maxDelta 105，可见 0，两套 dash 相位差）、guide_hand_drag（diff0 13.5%，可见 0.01%，maxDelta 83：圆形扩展动画的 DropShadowStyle 阴影大范围 52-83 级微差，f0 阴影未出现时逐像素相同）。
 
 ### C6 渐变插值精度
 
@@ -171,6 +176,7 @@ LogoMipmap 0.30%：matte 源的 DropShadowStyle spread=12，legacy 先扩散再�
 2. **再分驱动**：单次 advance 与逐帧 advance+draw 结果是否一致（排除运行时状态类问题，如 data_vector）。
 3. **再分文档**：内存文档与 XML 往返文档是否一致（排除迁移器序列化问题）。
 4. **最后比对两侧实现**：legacy 在 `src/rendering`，PAGX 在 `src/renderer` + `third_party/tgfx`。
-5. 归类结论写入本文档，并在 plan 文档追加 P3-15 记录行（含样本、数值、证据、提交哈希）。
+5. **单样本复测**：用 `PAG_EQ_ONLY=<name>` 单独跑一遍交叉验证。样本间共享的渲染状态（字体缓存、序列解码器、GPU 状态）会让个别样本在全量下的指标偏高；当前基线的 60 个可见差异样本已逐个复测，全部与全量一致（早前 data_bmp 全量 0.87% / 单独 0% 的噪声随序列帧修复消失）。
+6. 归类结论写入本文档，并在 plan 文档追加 P3-15 记录行（含样本、数值、证据、提交哈希）。
 
 判定标准：规范优先（PAGX spec），引擎级差异接受并记录，legacy 历史缺陷不复刻。
