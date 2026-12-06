@@ -16,8 +16,13 @@
 - **根因**：legacy 的路径文本是 PAG 自有布局（TextPathRender 为每字算 T_i + R_i），渲染时
   Text::MakeTextRun 只取平移、旋转取首个字形的 R_0，最终位置为 (R_i × T_i × R_0⁻¹).translate、
   旋转统一 R_0；迁移走 tgfx::TextPath 的 curvePoint + 逐字切线旋转，位置和旋转都是另一套。
-- **已验证**：只把旋转改成统一 R_0（实验）后 TextPathFull 从 5.25% **恶化到 6.03%**，说明
-  位置与旋转必须一起复刻，不能只改旋转开关。实验已回退。
+- **已验证（两次失败）**：
+  1. 只把旋转改成统一 R_0 → TextPathFull 从 5.25% **恶化到 6.03%**；
+  2. 按完整 legacy 公式（统一旋转 R_0，位置 = R_0 · R_i · t_i，t_i 用 PAG 的
+     (pos - tan·y - halfWidth, pos + tan·y)）→ **恶化到 6.47%**。
+  两次都回退。说明两端的路径布局差异不止「旋转 + 位置公式」：tgfx 的 pathOffset/anchor 与 PAG
+  的 x/y 只是近似等价，直接替换公式会放大位置误差。继续投入前需要先用逐 glyph 探针把两端的
+  路径偏移量（x）、法向偏移（y）和 advance 对齐，确认哪一项不相等。
 - **方案 A（推荐）**：迁移器预烘焙——迁移时用 PAG 的布局算法算出每字的统一旋转与位置，写成
   静态 RSXform；TextPathFull 的 9 条路径全部是内联静态 PathData，可行。
 - **方案 B**：tgfx::TextPath 增加 legacy 布局模式 + PAGX 规范字段（影响所有 PAGX 用户）。
