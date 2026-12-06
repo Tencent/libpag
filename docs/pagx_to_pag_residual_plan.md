@@ -96,8 +96,28 @@
   并由 PAGX 侧把每层/每滤镜的尺度提示传给 tgfx。全语料有 75 次带滤镜的离屏渲染受影响，
   其中 4 个样本会轻微回退（DropShadow 的 maxDelta 92→170 需单独确认原因）。
 
-- **状态**：单样本已证明有效（corner_pin_scale 完全干净），待决策是否投入
-  （净收益 +3 clean、−4~8 visible frames、+1~2 帧通过；代价是全滤镜路径回归）。
+- **已实现（2026-12-06）**：tgfx `Layer` 增加 `setFilterScale(scale, limit)`，
+  `OffscreenRenderer::RenderContent` 的离屏密度按 `clamp(snap_1_20(deviceScale × scale), limit)` 计算；
+  分层构图时 CornerPin 的倍数取 `max(1, 四边形/图层)`，"单矩形 + 图像填充"的图层上限取 1.0。
+
+  | 样本 | 修复前 | 修复后 |
+  |---|---|---|
+  | corner_pin_scale | 1.30% | **0.00%（干净）**，max 178→55 |
+  | cornerpin | 0.25% | 0.18%，diff0 22.77%→**0.29%** |
+  | cornerpin-bulge | 0.35% | 0.36%，diff0 22.87%→**0.29%** |
+  | motiontile | 0.15% | **0.00%**，max 222→2 |
+  | motiontile_blur | 0.17% | **0.00%**，max 125→1 |
+  | DisplacementMap | 0.02% | **0.00%**，max 163→1 |
+  | fastblur_norepeat | 0.14% | 0.07% |
+  | ImageLayerBounds | 3/7 帧 | 4/7 帧 |
+
+  全量：43 全通过不变、362→**363** 帧、106→**110** clean、289→**275** visible frames。
+  轻微回退 3 个（≤0.02pp）：DropShadow 0.06→0.07（max 92→170，浮点 ε 吸附暴露的 1px 网格差）、
+  LogoMipmap 0.30→0.32、cornerpin-bulge 0.35→0.36。全量单测 2771 passed / 1 skipped。
+
+  未覆盖的两条 legacy 规则：LayerStyle 反向排除图层 scale、Shape/Text 的 useParentSizeInput
+  （前者影响"带缩放图层的样式"，后者改变离屏 bounds 而非尺度）；CornerPin 倍数取构图时的
+  静态角点，角点有动画时 legacy 取关键帧最大值，两者可能不同。
 
 ### P4 feature_all 3.89%（合成模型）
 

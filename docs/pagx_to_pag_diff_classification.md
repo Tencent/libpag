@@ -168,10 +168,22 @@ RangeSelector 影响下的字形边缘灰阶（字体实例 + AA 叠加）。
 legacy 逐元素与父画布混合（重叠区累加），tgfx 对非 SrcOver 混合强制离屏隔离（重叠区不累加）。
 属合成模型差异，需 tgfx 行结构级改造，接受。
 
-### C2 滤镜输入分辨率 / 采样 — corner_pin_scale 1.30% / cornerpin 0.25% / cornerpin-bulge 0.35%
+### C2 滤镜输入分辨率 / 采样 —— 已修复（2026-12-06）
 
-tgfx 把图层总缩放烘进滤镜输入并在裁剪后光栅化，legacy 用整合纹理后置变换。
-表现为整幅 3 级 RGB 偏移 + 变形边缘 178 级误差。
+legacy 的滤镜输入尺度是
+`clamp(snap_1_20(设备scale × Π effect.getMaxScaleFactor), limit)`，limit 对 Image 层为 1.0；
+tgfx 只用设备 scale。现在 tgfx `Layer` 增加 `setFilterScale(scale, limit)`，离屏密度按
+legacy 规则计算（1/20 向上吸附 + 上限），PAGX 构图时按 CornerPin 四边形/图层尺寸给倍数、
+按"单矩形 + 图像填充"给 1.0 上限。
+
+| 样本 | 修复前 | 修复后 |
+|---|---|---|
+| corner_pin_scale | 可见 1.30%，max 178 | **可见 0，max 55，diff 9.34%→5.62%** |
+| cornerpin | 可见 0.25%，diff0 22.77%，max 160 | 可见 0.18%，**diff0 0.29%**，max 102 |
+| cornerpin-bulge | 可见 0.35%，diff0 22.87%，max 235 | 可见 0.36%，**diff0 0.29%**，max 235 |
+
+cornerpin / cornerpin-bulge 剩下的可见差是四边形边框 1px 覆盖差（legacy alpha 212 vs 迁移 147），
+属滤镜输出四边形几何的亚像素差，与本项无关。
 
 ### C3 图像 / 序列缩放采样
 
@@ -198,7 +210,10 @@ tgfx 把图层总缩放烘进滤镜输入并在裁剪后光栅化，legacy 用�
 
 ### C5 模糊 / 发光 / 滤镜核精度
 
-Glow 0.29%、fastblur 0.28%、fastblur_norepeat 0.14%、Bulge 0.28%、MotionBlur 0.28%、motiontile_blur 0.17%、motiontile 0.15%、displacement_map_shape 0.27%、DefaultFeatherMask（diff0 14.4%，maxDelta 1）、GaussBlur_Static（34.8%，maxDelta 7）、outerglow（13.2%，maxDelta 45）、DropShadow 0.06%、BrightnessContrast 0.05%、DisplacementMap 0.02%、HueSaturation（diff0 24.8%，可见 0）、FeatherMask（diff0 20.1%，可见 0）、dash（maxDelta 105，可见 0，两套 dash 相位差）、guide_hand_drag（diff0 13.5%，可见 0.01%，maxDelta 83：圆形扩展动画的 DropShadowStyle 阴影大范围 52-83 级微差，f0 阴影未出现时逐像素相同）。
+Glow 0.29%、fastblur 0.28%、fastblur_norepeat 0.14%、Bulge 0.28%、MotionBlur 0.28%、displacement_map_shape 0.27%、DefaultFeatherMask（diff0 14.4%，maxDelta 1）、GaussBlur_Static（34.8%，maxDelta 7）、outerglow（13.2%，maxDelta 45）、DropShadow 0.07%（滤镜尺度吸附暴露的 1px 网格差，maxDelta 170）、BrightnessContrast 0.05%、HueSaturation（diff0 24.8%，可见 0）、FeatherMask（diff0 20.1%，可见 0）、dash（maxDelta 105，可见 0，两套 dash 相位差）、guide_hand_drag（diff0 13.5%，可见 0.01%，maxDelta 83：圆形扩展动画的 DropShadowStyle 阴影大范围 52-83 级微差，f0 阴影未出现时逐像素相同）。
+
+**滤镜尺度修复后转为干净**：motiontile（0.15%→**0.00%**，max 222→2）、
+motiontile_blur（0.17%→**0.00%**，max 125→1）、DisplacementMap（0.02%→**0.00%**，max 163→1）。
 
 ### C6 渐变插值精度
 
@@ -207,7 +222,7 @@ Glow 0.29%、fastblur 0.28%、fastblur_norepeat 0.14%、Bulge 0.28%、MotionBlur
 
 ### C7 mipmap / 滤镜 spread
 
-LogoMipmap 0.30%：matte 源的 DropShadowStyle spread=12，legacy 先扩散再模糊 vs tgfx 近似，ring 边缘 1-2px。
+LogoMipmap 0.32%：matte 源的 DropShadowStyle spread=12，legacy 先扩散再模糊 vs tgfx 近似，ring 边缘 1-2px（滤镜尺度吸附后从 0.30% 微增 0.02pp，maxDelta 不变）。
 
 ## 六、D legacy 历史缺陷（迁移不复刻）
 

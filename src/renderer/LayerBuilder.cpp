@@ -17,6 +17,7 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "LayerBuilder.h"
+#include <algorithm>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -933,6 +934,51 @@ struct TextBoxConvertContext {
 };
 
 // Decode a data URI (e.g., "data:image/png;base64,...") to an Image.
+// The legacy runtime sizes a filtered layer's offscreen buffer from the largest magnification any
+// effect applies to the layer content: a corner pin that stretches a small source over a large
+// quad has to rasterize the input at that magnification or the warped result turns blurry. The
+// migrated layer carries the same multiplier so both runtimes filter the same pixels.
+static float LegacyFilterScaleFactor(const Layer* node) {
+  auto bounds = node->layoutBounds();
+  if (bounds.width <= 0.0f || bounds.height <= 0.0f) {
+    return 1.0f;
+  }
+  auto factor = 1.0f;
+  for (auto* filter : node->filters) {
+    if (filter == nullptr || filter->nodeType() != NodeType::CornerPinFilter) {
+      continue;
+    }
+    auto* cornerPin = static_cast<const CornerPinFilter*>(filter);
+    auto minX = std::min(std::min(cornerPin->upperLeft.x, cornerPin->upperRight.x),
+                         std::min(cornerPin->lowerLeft.x, cornerPin->lowerRight.x));
+    auto maxX = std::max(std::max(cornerPin->upperLeft.x, cornerPin->upperRight.x),
+                         std::max(cornerPin->lowerLeft.x, cornerPin->lowerRight.x));
+    auto minY = std::min(std::min(cornerPin->upperLeft.y, cornerPin->upperRight.y),
+                         std::min(cornerPin->lowerLeft.y, cornerPin->lowerRight.y));
+    auto maxY = std::max(std::max(cornerPin->upperLeft.y, cornerPin->upperRight.y),
+                         std::max(cornerPin->lowerLeft.y, cornerPin->lowerRight.y));
+    auto scaleX = (maxX - minX) / bounds.width;
+    auto scaleY = (maxY - minY) / bounds.height;
+    factor *= std::max(1.0f, std::max(scaleX, scaleY));
+  }
+  return factor;
+}
+
+// A layer whose whole content is one rectangle painted with a raster image. No sampling above the
+// layer's own pixel grid can add detail there, so the filter input scale is capped at 1: the
+// legacy runtime does the same for its image layers.
+static bool IsRasterImageLayer(const Layer* node) {
+  if (node->contents.size() != 2 || node->contents[0] == nullptr || node->contents[1] == nullptr) {
+    return false;
+  }
+  if (node->contents[0]->nodeType() != NodeType::Rectangle ||
+      node->contents[1]->nodeType() != NodeType::Fill) {
+    return false;
+  }
+  auto* fill = static_cast<const Fill*>(node->contents[1]);
+  return fill->color != nullptr && fill->color->nodeType() == NodeType::ImagePattern;
+}
+
 static std::shared_ptr<tgfx::Image> ImageFromDataURI(const std::string& dataURI) {
   auto data = DecodeBase64DataURI(dataURI);
   if (!data) {
@@ -3512,6 +3558,8 @@ class LayerBuilderContext {
       bindGradientOverlayStyleChannels(overlayNode);
     }
     if (!filters.empty()) {
+      layer->setFilterScale(LegacyFilterScaleFactor(node),
+                            IsRasterImageLayer(node) ? 1.0f : 0.0f);
       if (motionBlurFilter != nullptr && motionBlurTarget != nullptr) {
         // Start on the direct draw path: a filter, even one whose shader samples a zero velocity,
         // forces an offscreen pass that changes edge coverage and color rounding. The target swaps
