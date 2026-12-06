@@ -82,11 +82,17 @@ matte 源形状有两个 Fill（纯色 #D4FF44 + 线性渐变），legacy 的 ma
 
 ### B1 TEXT04 2.89% / B2 test_font 2.25%
 
-两端解析到不同 typeface 实例（Noto uniqueID 1 vs 3），单字形墨量最多差 12%，同排版下边缘灰阶必然不同。
-实测改回 legacy 的提示步进后 TEXT04 从 2.89% 恶化到 18.70%，故保留 HarfBuzz 步进。
-消除需统一字体解析或字形子集嵌入（数百行级工程），暂不做。
+**typeface 实例不是差异来源（2026-12-06 实验证伪）**：测试环境的 TestEnvironment 把
+resources/font/NotoSansSC-Regular.otf 注册为全局 fallback，探针确认两端实际都用
+Noto Sans SC Regular（legacy uid=3 / PAGX uid=1，两份实例）。把 PAGX 的 fallback 改为共享
+legacy 已加载的**同一 Typeface 实例**（两端 uid 一致）后，TEXT04 2.89%、test_font 2.25%、
+TextPathFull 5.25%、text_layer_scale_mipmap 0.38% 的指标**全部不变**，故实例统一不能改善
+等价性，该改动已回退。此前"Noto uniqueID 1 vs 3"的归因只解释了实例重复加载，不解释像素差。
 
-逐像素定位（TEXT04，188×32，带 3.55px 描边）：174 个可见像素中 171 个集中在首字符 "0"（x4-19），其后字符只有 3 个孤立像素。两路 "0" 的墨迹面积（247.0 vs 252.7 px）与 bbox 相同，但质心 x 相差 **0.67 px**（12.08 vs 11.41），其余字符质心差 ≤0.08 px——即首 glyph 的亚像素落点不同而非字形不同；描边文本中 0.67px 的落点差会显著改变描边对填充的遮盖比例（同一像素 legacy 36,26,0 vs 迁移 232,166,0）。
+实测改回 legacy 的提示步进后 TEXT04 从 2.89% 恶化到 18.70%，故保留 HarfBuzz 步进。
+消除需字形子集嵌入或逐 glyph 位置对齐（数百行级工程），暂不做。
+
+逐像素定位（TEXT04，188×32，带 3.55px 描边）：174 个可见像素中 171 个集中在首字符 "0"（x4-19），其后字符只有 3 个孤立像素。两路 "0" 的墨迹面积（247.0 vs 252.7 px）与 bbox 相同，但质心 x 相差 **0.67 px**（12.08 vs 11.41），其余字符质心差 ≤0.08 px。共享 typeface 后该差值不变，且 alpha 剖面显示同一列顶部覆盖 legacy 18 vs 迁移 135、底部 legacy 到 y25 而迁移止于 y24，即同一实例下字形有约 0.5px 的垂直覆盖差——属文本排版/栅格化的亚像素差（glyph 落点或描边几何），不是字体解析。
 
 ### B3 text_layer_scale_mipmap — 0.38%
 
