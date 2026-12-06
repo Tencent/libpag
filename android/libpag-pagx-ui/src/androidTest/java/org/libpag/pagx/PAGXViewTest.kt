@@ -1,0 +1,251 @@
+/////////////////////////////////////////////////////////////////////////////////////////////////
+//
+//  Tencent is pleased to support the open source community by making libpag available.
+//
+//  Copyright (C) 2026 Tencent. All rights reserved.
+//
+//  Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file
+//  except in compliance with the License. You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+//  unless required by applicable law or agreed to in writing, software distributed under the
+//  license is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND,
+//  either express or implied. see the license for the specific language governing permissions
+//  and limitations under the license.
+//
+/////////////////////////////////////////////////////////////////////////////////////////////////
+
+package org.libpag.pagx
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.view.TextureView
+import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import android.widget.ImageView
+import androidx.test.core.app.ActivityScenario
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.BeforeClass
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.math.abs
+
+@RunWith(AndroidJUnit4::class)
+class PAGXViewTest {
+
+    companion object {
+        private const val BASIC_WIDTH = 375
+        private const val BASIC_HEIGHT = 200
+        private const val VALUES_SIZE = 160
+
+        @BeforeClass
+        @JvmStatic
+        fun registerFont() {
+            assertTrue(PAGXFonts.registerSystem("Noto Sans CJK SC", "Regular"))
+        }
+    }
+
+    @Test
+    fun fallback_then_first_frame() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val fallback = viewContext.assets.open("basic.png").use { BitmapFactory.decodeStream(it) }
+        val firstFrame = CountDownLatch(1)
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            var view: PAGXView? = null
+            scenario.onActivity { activity ->
+                val pagxView = PAGXView(viewContext)
+                pagxView.setSpec(basicSpec())
+                pagxView.setOnFirstFrameListener { firstFrame.countDown() }
+                pagxView.measure(
+                    View.MeasureSpec.makeMeasureSpec(BASIC_WIDTH, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(BASIC_HEIGHT, View.MeasureSpec.EXACTLY)
+                )
+                pagxView.layout(0, 0, BASIC_WIDTH, BASIC_HEIGHT)
+                val before = Bitmap.createBitmap(BASIC_WIDTH, BASIC_HEIGHT, Bitmap.Config.ARGB_8888)
+                pagxView.draw(Canvas(before))
+                assertBitmapsClose(fallback, before)
+                activity.content.addView(pagxView, FrameLayout.LayoutParams(BASIC_WIDTH, BASIC_HEIGHT))
+                view = pagxView
+            }
+            assertTrue("The first frame was not drawn.", firstFrame.await(10, TimeUnit.SECONDS))
+            val rendered = awaitTextureContent(view!!, BASIC_WIDTH, BASIC_HEIGHT)
+            assertBitmapsClose(fallback, rendered)
+            scenario.onActivity {
+                assertFallbackHidden(view!!)
+            }
+        }
+    }
+
+    @Test
+    fun scale_by_width() {
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                for (width in intArrayOf(375, 414, 360)) {
+                    val view = PAGXView(InstrumentationRegistry.getInstrumentation().context)
+                    view.setSpec(basicSpec())
+                    view.measure(
+                        View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+                    )
+                    val expected = BASIC_HEIGHT.toFloat() * width / BASIC_WIDTH
+                    assertEquals("Unexpected height for width $width.",
+                        expected, view.measuredHeight.toFloat(), 1f)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun values_all_types() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val fallback = viewContext.assets.open("values.png").use { BitmapFactory.decodeStream(it) }
+        val firstFrame = CountDownLatch(1)
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            var view: PAGXView? = null
+            scenario.onActivity { activity ->
+                val redImage = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888)
+                redImage.eraseColor(0xFFFF0000.toInt())
+                val pagxView = PAGXView(viewContext)
+                pagxView.setValue(PAGXKey.color("tint"), 0xFF00FF00.toInt())
+                pagxView.setValue(PAGXKey.number("opacity"), 0.0)
+                pagxView.setValue(PAGXKey.boolean("visible"), false)
+                pagxView.setValue(PAGXKey.image("photo"), PAGXImage.fromBitmap(redImage))
+                pagxView.setValue(PAGXKey.string("title"), "Hello PAGX")
+                pagxView.setSpec(valuesSpec())
+                pagxView.setOnFirstFrameListener { firstFrame.countDown() }
+                activity.content.addView(pagxView, FrameLayout.LayoutParams(VALUES_SIZE, VALUES_SIZE))
+                view = pagxView
+            }
+            assertTrue("The first frame was not drawn.", firstFrame.await(10, TimeUnit.SECONDS))
+            val rendered = awaitTextureContent(view!!, VALUES_SIZE, VALUES_SIZE)
+            assertEquals(0xFF00FF00.toInt(), rendered.getPixel(20, 20))
+            assertEquals(0, Color.alpha(rendered.getPixel(60, 20)))
+            assertEquals(0, Color.alpha(rendered.getPixel(100, 20)))
+            assertEquals(0xFFFF0000.toInt(), rendered.getPixel(20, 60))
+            assertTrue("The string field did not update the text.",
+                countVisible(rendered, 80, 120) > countVisible(fallback, 80, 120))
+        }
+    }
+
+    private fun basicSpec(): PAGXSpec {
+        return PAGXSpec(
+            asset = "basic.pag",
+            fallback = listOf(PAGXFallbackSlice("basic.png", 0f, 0f, BASIC_WIDTH.toFloat(), BASIC_HEIGHT.toFloat())),
+            size = PAGXSize(BASIC_WIDTH.toFloat(), BASIC_HEIGHT.toFloat())
+        )
+    }
+
+    private fun valuesSpec(): PAGXSpec {
+        return PAGXSpec(
+            asset = "values.pag",
+            fallback = listOf(PAGXFallbackSlice("values.png", 0f, 0f, VALUES_SIZE.toFloat(), VALUES_SIZE.toFloat())),
+            size = PAGXSize(VALUES_SIZE.toFloat(), VALUES_SIZE.toFloat())
+        )
+    }
+
+    private fun awaitTextureContent(view: PAGXView, width: Int, height: Int): Bitmap {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val deadline = System.currentTimeMillis() + 5000
+        var lastWidth = 0
+        var lastHeight = 0
+        while (System.currentTimeMillis() < deadline) {
+            val holder = arrayOfNulls<Bitmap>(1)
+            instrumentation.runOnMainSync {
+                val texture = findTextureView(view)
+                if (texture != null && texture.isAvailable) {
+                    holder[0] = texture.getBitmap(width, height)
+                }
+            }
+            val bitmap = holder[0]
+            if (bitmap != null) {
+                lastWidth = bitmap.width
+                lastHeight = bitmap.height
+                if (bitmap.width == width && bitmap.height == height && countVisible(bitmap) > 4) {
+                    return bitmap
+                }
+            }
+            Thread.sleep(50)
+        }
+        throw AssertionError("Timed out waiting for the rendered content: ${lastWidth}x$lastHeight.")
+    }
+
+    private fun findTextureView(view: View): TextureView? {
+        if (view is TextureView) {
+            return view
+        }
+        if (view is ViewGroup) {
+            for (index in 0 until view.childCount) {
+                val result = findTextureView(view.getChildAt(index))
+                if (result != null) {
+                    return result
+                }
+            }
+        }
+        return null
+    }
+
+    private fun assertFallbackHidden(view: ViewGroup) {
+        for (index in 0 until view.childCount) {
+            val child = view.getChildAt(index)
+            if (child is ImageView) {
+                assertTrue("The fallback image is still visible.", child.visibility != View.VISIBLE)
+            }
+            if (child is ViewGroup) {
+                assertFallbackHidden(child)
+            }
+        }
+    }
+
+    private fun assertBitmapsClose(expected: Bitmap, actual: Bitmap) {
+        assertEquals(expected.width, actual.width)
+        assertEquals(expected.height, actual.height)
+        val total = expected.width * expected.height
+        var differing = 0
+        var firstX = -1
+        var firstY = -1
+        for (y in 0 until expected.height) {
+            for (x in 0 until expected.width) {
+                if (channelDiff(expected.getPixel(x, y), actual.getPixel(x, y)) > 40) {
+                    differing++
+                    if (firstX < 0) {
+                        firstX = x
+                        firstY = y
+                    }
+                }
+            }
+        }
+        assertTrue("The images differ in $differing of $total pixels, first at ($firstX, $firstY).",
+            differing <= total * 0.002)
+    }
+
+    private fun countVisible(bitmap: Bitmap, top: Int = 0, bottom: Int = bitmap.height): Int {
+        var count = 0
+        for (y in top until bottom) {
+            for (x in 0 until bitmap.width) {
+                if (Color.alpha(bitmap.getPixel(x, y)) != 0) {
+                    count++
+                }
+            }
+        }
+        return count
+    }
+
+    private fun channelDiff(first: Int, second: Int): Int {
+        val alpha = abs(Color.alpha(first) - Color.alpha(second))
+        val red = abs(Color.red(first) - Color.red(second))
+        val green = abs(Color.green(first) - Color.green(second))
+        val blue = abs(Color.blue(first) - Color.blue(second))
+        return maxOf(alpha, red, green, blue)
+    }
+}

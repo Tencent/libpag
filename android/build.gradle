@@ -2,7 +2,7 @@
 
 buildscript {
     ext {
-        kotlinVersion = '1.6.21'
+        kotlinVersion = '2.2.21'
         supportLibVersion = '28.0.0'
         junitVersion = '4.12'
         compileSdkVersion = 33
@@ -10,7 +10,7 @@ buildscript {
         ndkVersion = '28.0.13004108'
         minSdkVersion = 21
         targetSdkVersion = 33
-        agpVersion = '8.8.1'
+        agpVersion = '8.13.2'
         appcompatVersion = '1.4.2' // after this version, compileSdkVersion must large than 31
     }
     repositories {
@@ -25,6 +25,7 @@ buildscript {
     dependencies {
         classpath "com.android.tools.build:gradle:$agpVersion"
         classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:$kotlinVersion"
+        classpath "org.jetbrains.kotlin:compose-compiler-gradle-plugin:$kotlinVersion"
         // NOTE: Do not place your application dependencies here; they belong
         // in the individual module build.gradle files
     }

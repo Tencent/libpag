@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- A small static island used by the view tests for fallback display, width scaling
+     and resizing. The shapes are large enough to compare pixels after rendering. -->
+<pagx width="375" height="200">
+  <Layer id="background" width="375" height="200">
+    <Rectangle width="375" height="200"/>
+    <Fill color="#FFFFFF"/>
+  </Layer>
+  <Layer id="banner" width="375" height="50">
+    <Rectangle width="375" height="50"/>
+    <Fill color="#2D6CDF"/>
+  </Layer>
+  <Layer id="red" left="20" top="80" width="40" height="40">
+    <Rectangle width="40" height="40"/>
+    <Fill color="#FF3B30"/>
+  </Layer>
+  <Layer id="green" left="80" top="80" width="40" height="40">
+    <Rectangle width="40" height="40"/>
+    <Fill color="#34C759"/>
+  </Layer>
+</pagx>

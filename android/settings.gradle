@@ -1,1 +1,1 @@
-include ':app', ':libpag'
+include ':app', ':libpag', ':libpag-pagx-ui'

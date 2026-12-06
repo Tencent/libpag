@@ -607,7 +607,7 @@ elseif (IOS)
         # target source as well, otherwise CMake does not copy it into the framework Headers.
         if (PAG_BUILD_PAGX)
             set(PAGX_UMBRELLA_IMPORTS
-                    "#import <libpag/PAGXFonts.h>\n#import <libpag/PAGXImage.h>\n#import <libpag/PAGXRoleLayer.h>\n#import <libpag/PAGXScene.h>\n#import <libpag/PAGXTypes.h>\n#import <libpag/PAGXViewModel.h>")
+                    "#import <libpag/PAGXFonts.h>\n#import <libpag/PAGXImage.h>\n#import <libpag/PAGXRoleLayer.h>\n#import <libpag/PAGXScene.h>\n#import <libpag/PAGXSpec.h>\n#import <libpag/PAGXTypes.h>\n#import <libpag/PAGXView.h>\n#import <libpag/PAGXViewModel.h>")
         else ()
             set(PAGX_UMBRELLA_IMPORTS "")
         endif ()
@@ -625,7 +625,7 @@ elseif (IOS)
         if (PAG_BUILD_PAGX)
             # PAGXInternal.h and PAGXRenderTarget.h stay private to the framework.
             file(GLOB IOS_PAGX_PUBLIC_HEADERS src/platform/ios/pagx/PAGX*.h)
-            list(FILTER IOS_PAGX_PUBLIC_HEADERS EXCLUDE REGEX "PAGX(Internal|RenderTarget)\\.h$")
+            list(FILTER IOS_PAGX_PUBLIC_HEADERS EXCLUDE REGEX "PAGX(Internal|RenderTarget|ViewInternal)\\.h$")
             list(APPEND IOS_PLATFORM_HEADERS ${IOS_PAGX_PUBLIC_HEADERS})
         endif ()
         list(APPEND IOS_PLATFORM_HEADERS ${CMAKE_CURRENT_BINARY_DIR}/ios/libpag.h)
