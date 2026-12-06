@@ -104,6 +104,13 @@ TextPathFull 5.25%、text_layer_scale_mipmap 0.38% 的指标**全部不变**，�
 的 drawX 整数化路径（lineWidth / centerX 的取整规则）并在 tgfx 文本绘制层对齐亚像素 snap，
 属文本渲染层改造。
 
+**drawX 整数化实验（2026-12-06，无效）**：legacy 的 drawX 本身没有取整——TEXT04 的
+centerX 恒为 0、lineWidth 是提示 advance 的整数和 177，drawX 因此是 -88.5（半像素相位）。
+把迁移的居中偏移改成对 line.width 取整（177.312 → 177，起点 5.094 → 5.25，与 legacy 的
+box 相对起点完全一致）后，TEXT04 仍为 **2.89%**，test_font / TextPathFull /
+test_VerticalText 也都无变化，说明 0.156px 的起点差不是可见差异来源；剩余是**字形覆盖**
+（约 1px，迁移更粗），位于 tgfx 文本光栅层，需在 tgfx 内部定位。
+
 ### B3 text_layer_scale_mipmap — 0.38%
 
 点文本 tracking=80 在 1.33 缩放下字形覆盖差（边缘为主）。逐像素：两路墨迹 bbox 完全一致（x292-657 y275-372），但迁移后 alpha>200 像素 4849 vs legacy 4185、半透明像素 3464 vs 4579——迁移走矢量轮廓（边缘更锐、实体覆盖略大），legacy 走文本层的缩放位图缓存（样本即验证 mipmap 路径，边缘更柔），f0 缩放未生效时逐像素相同。
