@@ -53,6 +53,15 @@
 
 另有一处**未触发**的实现差异：非闭合路径的字形偏移超界时，legacy 对所有路径做 `fmod` 环绕，tgfx 只对闭合路径环绕、非闭合沿端点切线延伸。tgfx 探针实验（非闭合也环绕）在本样本无变化（字形未超界），已还原。
 
+**旋转模式差异（2026-12-06，新发现）**：探针确认 legacy 的 Text::MakeTextRun 只从每个 glyph 的
+totalMatrix 取平移，旋转来自 noTranslateMatrix（第一个 glyph 的矩阵），因此**整个 textRun 共用
+一个旋转角**——实测 TextPathFull 的 7 个文本层里有 5 个的 textRun->matrix 带旋转，从轻微
+[1.18 0.02; -0.03 1.51] 到 90° [0 -1; 1 0] 和约 120° [-0.50 -0.86; 0.86 -0.50]。迁移后的
+路径文本走 tgfx::TextPath，PlaceGlyphOnCurve 按每个 glyph 所在位置的曲线切线**逐字旋转**
+（TextBlob 为 RSXform，positioning=2）。弯曲路径上所有字形角度都不同，这是 5.25% 的主因之一
+（此前只归为字体 advance 沿路径放大）。复刻需在 PAGX 规范增加旋转模式字段（legacy 用首个
+glyph 角度）或由迁移器预烘焙位置，属跨层改动。
+
 ### A3 TextAnimatorX7 — 1.73%
 
 wiggly selector 在 PAGX 规范中无对应节点，迁移器告警（`UnsupportedColorSource`，"wiggly text selector not migrated"）并丢弃该 selector；残留差异来自被丢弃 selector 的本应作用。不复刻。
