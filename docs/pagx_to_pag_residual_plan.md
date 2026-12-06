@@ -29,12 +29,18 @@
 - **风险**：预烘焙后路径文本失去 TextPath 语义（路径动画不支持）；需确认语料里路径是否都静态。
 - **验证**：TextPathFull 5.25% → 目标 <1%；全量无回归。
 
-### P1 TextAnimators 竖排 modifier 变换空间（约 2pp）
+### P1 TextAnimators 竖排 modifier 变换空间（约 2pp）—— 两次尝试无效
 
-- **根因**：tgfx 在字形自身空间应用 position/rotation/scale，legacy 在竖排坐标系应用。
-- **方案**：tgfx TextModifier 增加竖排分支（按列的旋转坐标系应用变换），只对竖排生效。
-- **风险**：影响所有竖排文本动画样本（test_VerticalText 等），需全量验证。
-- **验证**：TextAnimators 9.30% → 约 7.7pp 以下；竖排样本无回归。
+- **已验证（2026-12-06，两次无效）**：
+  1. position 从 transform（父空间）改为 glyph.matrix.postTranslate（字形本地）→ 9.30% 只降到
+     9.28%；
+  2. tracking 同样改到字形本地 → 仍 9.28%。
+  两者都已回退。说明竖排差异**不在 modifier 的应用空间**：竖排汉字是 Upright（glyph matrix
+  无旋转），两端的 position/tracking 语义本来就一致。此前"竖排 modifier 在旋转 90° 框架内
+  应用"的归因存疑。
+- **新判断**：剩余约 2pp 更可能是竖排布局本身的逐字位置/advance 残差被 modifier 放大（与
+  test_VerticalText 0.17% 同类）。
+- **后续**：逐 glyph 对比竖排的 (x, y, advance) 后再决定；优先级降低。
 
 ### P2 TextAnimators 文字背景跟随字形动画（约 7.7pp，规范）
 
