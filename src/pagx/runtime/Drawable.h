@@ -67,6 +67,22 @@ class Drawable {
     return surface;
   }
 
+  /**
+   * Locks the device for drawing into this drawable and returns a context to record with. The
+   * default implementation locks the device returned by getDevice(). Subclasses that render into
+   * a native window created from a shared device must override this method so that the window's
+   * own surface becomes the one the context draws into; locking the device directly would bind
+   * the idle surface instead. Returns nullptr when the context cannot be locked, in which case
+   * unlock() must not be called.
+   */
+  virtual tgfx::Context* lockContext();
+
+  /**
+   * Unlocks the device after a successful call to lockContext(). Lock and unlock must be paired
+   * on the same thread. The default implementation unlocks the device returned by getDevice().
+   */
+  virtual void unlock();
+
   virtual void freeSurface() {
     surface = nullptr;
   }

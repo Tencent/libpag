@@ -17,8 +17,11 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include <android/bitmap.h>
+#include <android/native_window_jni.h>
 #include "../JNIHelper.h"
 #include "PAGXJNI.h"
+#include "PAGXRuntime.h"
+#include "WindowDrawable.h"
 #include "base/utils/Log.h"
 #include "pagx/PAGAnimation.h"
 #include "pagx/PAGDisplayOptions.h"
@@ -71,6 +74,82 @@ PAG_API jlong JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeCreate(JNIEnv*
   auto handle = new pagx::PAGXRenderTargetHandle();
   handle->scene = sceneHandle->scene;
   return reinterpret_cast<jlong>(handle);
+}
+
+PAG_API void JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeAttachSurface(
+    JNIEnv* env, jclass, jlong nativeContext, jobject androidSurface, jint width, jint height) {
+  auto handle = reinterpret_cast<pagx::PAGXRenderTargetHandle*>(nativeContext);
+  if (handle == nullptr || handle->scene == nullptr || androidSurface == nullptr) {
+    return;
+  }
+  if (width <= 0 || height <= 0) {
+    return;
+  }
+  auto nativeWindow = ANativeWindow_fromSurface(env, androidSurface);
+  if (nativeWindow == nullptr) {
+    return;
+  }
+  auto device = pagx::PAGXRuntime::Get().acquireDevice();
+  if (device == nullptr) {
+    ANativeWindow_release(nativeWindow);
+    LOGE("PAGXRenderTarget: failed to create the shared EGL device.");
+    return;
+  }
+  auto drawable = pagx::WindowDrawable::MakeFrom(nativeWindow, device);
+  ANativeWindow_release(nativeWindow);
+  if (drawable == nullptr) {
+    pagx::PAGXRuntime::Get().releaseDevice();
+    LOGE("PAGXRenderTarget: failed to create the window drawable.");
+    return;
+  }
+  drawable->updateSize();
+  auto surface = pagx::PAGSurface::MakeFrom(drawable);
+  if (surface == nullptr) {
+    pagx::PAGXRuntime::Get().releaseDevice();
+    LOGE("PAGXRenderTarget: failed to create the window surface.");
+    return;
+  }
+  handle->surface = surface;
+  handle->drawable = drawable;
+  handle->needsDraw = true;
+  handle->firstFrameDelivered = false;
+}
+
+PAG_API void JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeResize(JNIEnv*, jclass,
+                                                                        jlong nativeContext,
+                                                                        jint width, jint height) {
+  auto handle = reinterpret_cast<pagx::PAGXRenderTargetHandle*>(nativeContext);
+  if (handle == nullptr || handle->drawable == nullptr || width <= 0 || height <= 0) {
+    return;
+  }
+  auto windowDrawable = std::static_pointer_cast<pagx::WindowDrawable>(handle->drawable);
+  windowDrawable->resize(width, height);
+  handle->needsDraw = true;
+}
+
+PAG_API void JNICALL
+Java_org_libpag_pagx_PAGXRenderTarget_nativeDetachSurface(JNIEnv*, jclass, jlong nativeContext) {
+  auto handle = reinterpret_cast<pagx::PAGXRenderTargetHandle*>(nativeContext);
+  if (handle == nullptr) {
+    return;
+  }
+  if (handle->drawable == nullptr) {
+    return;
+  }
+  handle->surface = nullptr;
+  handle->drawable = nullptr;
+  handle->needsDraw = true;
+  handle->firstFrameDelivered = false;
+  pagx::PAGXRuntime::Get().releaseDevice();
+}
+
+PAG_API void JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeTrimMemory(JNIEnv*, jclass) {
+  pagx::PAGXRuntime::Get().trimMemory();
+}
+
+PAG_API void JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeReleaseIdleDevice(JNIEnv*,
+                                                                                   jclass) {
+  pagx::PAGXRuntime::Get().releaseIdleDevice();
 }
 
 PAG_API void JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeSetDisplay(
@@ -181,12 +260,34 @@ PAG_API jint JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeOnFrame(JNIEnv*
   if (handle->playing) {
     handle->scene->advanceAndApply(deltaMicroseconds);
   }
-  return handle->playing ? 2 : 0;
+  int result = 0;
+  if (handle->surface != nullptr && (handle->needsDraw || handle->scene->hasContentChanged())) {
+    if (handle->scene->draw(handle->surface)) {
+      handle->needsDraw = false;
+      if (!handle->firstFrameDelivered) {
+        handle->firstFrameDelivered = true;
+        result |= 1;
+      }
+    }
+  }
+  if (handle->playing) {
+    result |= 2;
+  }
+  return result;
 }
 
 PAG_API void JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeRelease(JNIEnv*, jclass,
                                                                          jlong nativeContext) {
-  delete reinterpret_cast<pagx::PAGXRenderTargetHandle*>(nativeContext);
+  auto handle = reinterpret_cast<pagx::PAGXRenderTargetHandle*>(nativeContext);
+  if (handle == nullptr) {
+    return;
+  }
+  if (handle->drawable != nullptr) {
+    pagx::PAGXRuntime::Get().releaseDevice();
+    handle->surface = nullptr;
+    handle->drawable = nullptr;
+  }
+  delete handle;
 }
 
 }  // extern "C"

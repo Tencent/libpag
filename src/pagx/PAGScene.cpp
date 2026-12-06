@@ -508,20 +508,16 @@ bool PAGScene::draw(const std::shared_ptr<PAGSurface>& surface, bool autoClear) 
   flushTextHolders();
   flushSequenceFrames();
   auto& drawable = surface->drawable;
-  auto device = drawable->getDevice();
-  if (device == nullptr) {
-    return false;
-  }
-  auto* context = device->lockContext();
+  auto* context = drawable->lockContext();
   if (context == nullptr) {
     return false;
   }
   if (!renderTo(surface, context, autoClear)) {
-    device->unlock();
+    drawable->unlock();
     return false;
   }
   drawable->present(context);
-  device->unlock();
+  drawable->unlock();
   return true;
 }
 

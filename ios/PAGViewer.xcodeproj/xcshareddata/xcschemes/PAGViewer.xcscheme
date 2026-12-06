@@ -41,7 +41,7 @@
             skipped = "NO">
             <BuildableReference
                BuildableIdentifier = "primary"
-               BlueprintIdentifier = "4D3F273321F70B5100835DF9"
+               BlueprintIdentifier = "55E9DA3111E3AB3D0CFE8CAF"
                BuildableName = "PAGViewerTests.xctest"
                BlueprintName = "PAGViewerTests"
                ReferencedContainer = "container:PAGViewer.xcodeproj">

@@ -69,6 +69,11 @@ final class PAGXRenderThread {
         handler.post(runnable);
     }
 
+    static void postDelayed(Runnable runnable, long delayMs) {
+        ensureStarted();
+        handler.postDelayed(runnable, delayMs);
+    }
+
     /**
      * Runs the given task on the render thread and waits for its result. Returns null when the
      * task does not finish within the timeout or throws.

@@ -29,6 +29,8 @@
 
 namespace pagx {
 
+class Drawable;
+
 struct PAGXSceneHandle {
   std::shared_ptr<PAGXDocument> document = nullptr;
   std::shared_ptr<PAGScene> scene = nullptr;
@@ -48,7 +50,11 @@ struct PAGXRoleLayerHandle {
 
 struct PAGXRenderTargetHandle {
   std::shared_ptr<PAGScene> scene = nullptr;
+  std::shared_ptr<PAGSurface> surface = nullptr;
+  std::shared_ptr<Drawable> drawable = nullptr;
   bool playing = false;
+  bool needsDraw = true;
+  bool firstFrameDelivered = false;
 };
 
 /**

@@ -2,8 +2,10 @@ package org.libpag.pagx;
 
 import android.graphics.Bitmap;
 import android.graphics.RectF;
+import android.graphics.SurfaceTexture;
 import android.os.Handler;
 import android.os.Looper;
+import android.view.Surface;
 
 import androidx.annotation.RestrictTo;
 
@@ -21,9 +23,19 @@ public final class PAGXRenderTarget {
     }
 
     private static final long SNAPSHOT_TIMEOUT_MS = 5000;
+    private static final long IDLE_DEVICE_TIMEOUT_MS = 30000;
+
+    private static final Runnable RELEASE_IDLE_DEVICE = new Runnable() {
+        @Override
+        public void run() {
+            nativeReleaseIdleDevice();
+        }
+    };
 
     private final PAGXScene scene;
     private long nativeContext;
+    private SurfaceTexture surfaceTexture;
+    private Surface surface;
     private Runnable firstFrameListener;
     private boolean firstFrameDelivered = false;
 
@@ -34,6 +46,87 @@ public final class PAGXRenderTarget {
         if (nativeContext != 0) {
             PAGXRenderThread.registerTarget(this);
         }
+    }
+
+    /**
+     * Attaches a SurfaceTexture as the window the target draws into. The texture must already be
+     * attached to a GL context. The size is applied to the texture's default buffer before the
+     * first frame and cannot be changed here afterwards; call {@link #resize(int, int)} for that.
+     */
+    void attachSurfaceTexture(final SurfaceTexture texture, final int width, final int height) {
+        final long handle = nativeContext;
+        if (handle == 0 || texture == null || width <= 0 || height <= 0) {
+            return;
+        }
+        texture.setDefaultBufferSize(width, height);
+        final Surface newSurface = new Surface(texture);
+        surfaceTexture = texture;
+        surface = newSurface;
+        PAGXRenderThread.post(new Runnable() {
+            @Override
+            public void run() {
+                nativeAttachSurface(handle, newSurface, width, height);
+                PAGXRenderThread.requestFrame();
+            }
+        });
+    }
+
+    /**
+     * Resizes the attached window. The next frame is drawn at the new size; content is not scaled.
+     */
+    void resize(final int width, final int height) {
+        final long handle = nativeContext;
+        if (handle == 0 || width <= 0 || height <= 0) {
+            return;
+        }
+        final SurfaceTexture texture = surfaceTexture;
+        if (texture != null) {
+            texture.setDefaultBufferSize(width, height);
+        }
+        PAGXRenderThread.post(new Runnable() {
+            @Override
+            public void run() {
+                nativeResize(handle, width, height);
+                PAGXRenderThread.requestFrame();
+            }
+        });
+    }
+
+    /**
+     * Detaches the window and blocks until the render thread has released the surface. The shared
+     * GPU device is kept for a while so that reopening a page reuses its caches.
+     */
+    void detachSurface() {
+        final long handle = nativeContext;
+        if (handle == 0) {
+            return;
+        }
+        PAGXRenderThread.postAndWait(new PAGXRenderThread.Task() {
+            @Override
+            public Object run() {
+                nativeDetachSurface(handle);
+                return null;
+            }
+        }, SNAPSHOT_TIMEOUT_MS);
+        PAGXRenderThread.postDelayed(RELEASE_IDLE_DEVICE, IDLE_DEVICE_TIMEOUT_MS);
+        if (surface != null) {
+            surface.release();
+            surface = null;
+        }
+        surfaceTexture = null;
+    }
+
+    /**
+     * Drops cached GPU resources. Called by PAGXView when the application is told about memory
+     * pressure.
+     */
+    static void trimMemory() {
+        PAGXRenderThread.post(new Runnable() {
+            @Override
+            public void run() {
+                nativeTrimMemory();
+            }
+        });
     }
 
     /**
@@ -162,6 +255,12 @@ public final class PAGXRenderTarget {
                 nativeRelease(handle);
             }
         });
+        PAGXRenderThread.postDelayed(RELEASE_IDLE_DEVICE, IDLE_DEVICE_TIMEOUT_MS);
+        if (surface != null) {
+            surface.release();
+            surface = null;
+        }
+        surfaceTexture = null;
     }
 
     /**
@@ -192,6 +291,17 @@ public final class PAGXRenderTarget {
     }
 
     private static native long nativeCreate(long sceneContext);
+
+    private static native void nativeAttachSurface(long nativeContext, Surface surface, int width,
+                                                  int height);
+
+    private static native void nativeResize(long nativeContext, int width, int height);
+
+    private static native void nativeDetachSurface(long nativeContext);
+
+    private static native void nativeTrimMemory();
+
+    private static native void nativeReleaseIdleDevice();
 
     private static native void nativeSetDisplay(long nativeContext, float zoom, float offsetX,
                                                float offsetY, int renderMode);

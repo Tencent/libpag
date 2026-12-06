@@ -23,6 +23,7 @@
 #include "pagx/PAGViewModelValueEnum.h"
 #include "pagx/PAGXImporter.h"
 #include "pagx/PropertyData.h"
+#include "pagx/ViewModelUtils.h"
 
 namespace pagx {
 
@@ -98,77 +99,6 @@ Color ToColor(jint argb) {
   color.green = static_cast<float>((value >> 8) & 0xFF) / 255.0f;
   color.blue = static_cast<float>(value & 0xFF) / 255.0f;
   return color;
-}
-
-bool ResetProperty(const std::shared_ptr<PAGViewModel>& viewModel, const std::string& name) {
-  if (viewModel == nullptr) {
-    return false;
-  }
-  for (const auto& value : viewModel->properties()) {
-    if (value->name() != name) {
-      continue;
-    }
-    auto data = value->propertyData();
-    switch (value->valueType()) {
-      case ViewModelPropertyType::Number: {
-        auto property = viewModel->propertyNumber(name);
-        auto propertyData = std::static_pointer_cast<NumberPropertyData>(data);
-        if (property != nullptr) {
-          property->value(propertyData != nullptr && propertyData->defaultValue.has_value()
-                              ? *propertyData->defaultValue
-                              : 0.0f);
-        }
-        return true;
-      }
-      case ViewModelPropertyType::String: {
-        auto property = viewModel->propertyString(name);
-        auto propertyData = std::static_pointer_cast<StringPropertyData>(data);
-        if (property != nullptr) {
-          property->value(propertyData != nullptr && propertyData->defaultValue.has_value()
-                              ? *propertyData->defaultValue
-                              : std::string());
-        }
-        return true;
-      }
-      case ViewModelPropertyType::Boolean: {
-        auto property = viewModel->propertyBoolean(name);
-        auto propertyData = std::static_pointer_cast<BooleanPropertyData>(data);
-        if (property != nullptr) {
-          property->value(propertyData != nullptr && propertyData->defaultValue.has_value()
-                              ? *propertyData->defaultValue
-                              : false);
-        }
-        return true;
-      }
-      case ViewModelPropertyType::Color: {
-        auto property = viewModel->propertyColor(name);
-        auto propertyData = std::static_pointer_cast<ColorPropertyData>(data);
-        if (property != nullptr) {
-          property->value(propertyData != nullptr && propertyData->defaultValue.has_value()
-                              ? *propertyData->defaultValue
-                              : Color());
-        }
-        return true;
-      }
-      case ViewModelPropertyType::Image: {
-        auto property = viewModel->propertyImage(name);
-        if (property != nullptr) {
-          property->resetToDefault();
-        }
-        return true;
-      }
-      case ViewModelPropertyType::Enum: {
-        auto property = viewModel->propertyEnum(name);
-        if (property != nullptr) {
-          property->value(0);
-        }
-        return true;
-      }
-      default:
-        return true;
-    }
-  }
-  return false;
 }
 
 }  // namespace
@@ -348,7 +278,7 @@ PAG_API void JNICALL Java_org_libpag_pagx_PAGXViewModel_nativeSetString(JNIEnv* 
   }
   auto propertyName = pag::SafeConvertToStdString(env, name);
   if (value == nullptr) {
-    pagx::ResetProperty(handle->viewModel, propertyName);
+    pagx::ResetViewModelProperty(handle->viewModel, propertyName);
     return;
   }
   auto property = handle->viewModel->propertyString(propertyName);
@@ -425,7 +355,7 @@ PAG_API void JNICALL Java_org_libpag_pagx_PAGXViewModel_nativeReset(JNIEnv* env,
   if (handle == nullptr || handle->viewModel == nullptr || name == nullptr) {
     return;
   }
-  pagx::ResetProperty(handle->viewModel, pag::SafeConvertToStdString(env, name));
+  pagx::ResetViewModelProperty(handle->viewModel, pag::SafeConvertToStdString(env, name));
 }
 
 PAG_API void JNICALL Java_org_libpag_pagx_PAGXViewModel_nativeFireTrigger(JNIEnv* env, jclass,

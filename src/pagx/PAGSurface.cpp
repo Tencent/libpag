@@ -73,24 +73,20 @@ bool PAGSurface::readPixels(void* dstPixels, size_t dstRowBytes) {
   if (drawable == nullptr || dstPixels == nullptr) {
     return false;
   }
-  auto device = drawable->getDevice();
-  if (device == nullptr) {
-    return false;
-  }
-  auto* context = device->lockContext();
+  auto* context = drawable->lockContext();
   if (context == nullptr) {
     return false;
   }
   auto surface = drawable->getSurface(context);
   if (surface == nullptr) {
-    device->unlock();
+    drawable->unlock();
     return false;
   }
   auto info =
       tgfx::ImageInfo::Make(drawable->width(), drawable->height(), tgfx::ColorType::RGBA_8888,
                             tgfx::AlphaType::Premultiplied, dstRowBytes);
   bool ok = !info.isEmpty() && surface->readPixels(info, dstPixels);
-  device->unlock();
+  drawable->unlock();
   return ok;
 }
 

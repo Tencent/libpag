@@ -35,4 +35,16 @@ std::shared_ptr<Drawable> Drawable::MakeFrom(std::shared_ptr<tgfx::Device> devic
   return std::shared_ptr<Drawable>(new Drawable(std::move(device), std::move(surface)));
 }
 
+tgfx::Context* Drawable::lockContext() {
+  auto target = getDevice();
+  return target != nullptr ? target->lockContext() : nullptr;
+}
+
+void Drawable::unlock() {
+  auto target = getDevice();
+  if (target != nullptr) {
+    target->unlock();
+  }
+}
+
 }  // namespace pagx

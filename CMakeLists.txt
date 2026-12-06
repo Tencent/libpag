@@ -547,6 +547,12 @@ if (APPLE)
         set(PAG_SURFACE_BACKEND_HEADER "PAGSurface+OpenGL.h")
         set(PAG_APPLE_EXCLUDED_BACKEND_REGEX "(/private/metal(/|$)|PAGSurface\\+Metal\\.)")
     endif ()
+    if (PAG_BUILD_PAGX)
+        # The PAGX platform bindings are compiled with ARC. The legacy cocoa layer in
+        # src/platform/cocoa/private remains under manual reference counting.
+        file(GLOB PAGX_OBJC_ARC_FILES src/platform/ios/pagx/*.mm src/platform/cocoa/pagx/*.mm)
+        set_source_files_properties(${PAGX_OBJC_ARC_FILES} PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    endif ()
     if (USE_NATIVE_PLATFORM)
         configure_file(src/platform/cocoa/PAGSurfaceBackend.h.in
                 ${CMAKE_CURRENT_BINARY_DIR}/generated/PAGSurfaceBackend.h @ONLY)
@@ -599,6 +605,12 @@ elseif (IOS)
         # The umbrella header is generated from libpag.h.in so it imports only the built backend's
         # surface category. The template itself is not a source; the generated copy must be a
         # target source as well, otherwise CMake does not copy it into the framework Headers.
+        if (PAG_BUILD_PAGX)
+            set(PAGX_UMBRELLA_IMPORTS
+                    "#import <libpag/PAGXFonts.h>\n#import <libpag/PAGXImage.h>\n#import <libpag/PAGXRoleLayer.h>\n#import <libpag/PAGXScene.h>\n#import <libpag/PAGXTypes.h>\n#import <libpag/PAGXViewModel.h>")
+        else ()
+            set(PAGX_UMBRELLA_IMPORTS "")
+        endif ()
         configure_file(src/platform/ios/libpag.h.in ${CMAKE_CURRENT_BINARY_DIR}/ios/libpag.h @ONLY)
         file(GLOB_RECURSE PLATFORM_FILES src/platform/ios/*.* src/platform/cocoa/*.*)
         list(FILTER PLATFORM_FILES EXCLUDE REGEX "${PAG_APPLE_EXCLUDED_BACKEND_REGEX}|\\.h\\.in$")
@@ -610,13 +622,21 @@ elseif (IOS)
                 PROPERTIES COMPILE_OPTIONS "-fobjc-weak")
         file(GLOB IOS_PLATFORM_HEADERS src/platform/ios/*.h src/platform/cocoa/*.h)
         list(FILTER IOS_PLATFORM_HEADERS EXCLUDE REGEX "${PAG_APPLE_EXCLUDED_BACKEND_REGEX}")
+        if (PAG_BUILD_PAGX)
+            # PAGXInternal.h and PAGXRenderTarget.h stay private to the framework.
+            file(GLOB IOS_PAGX_PUBLIC_HEADERS src/platform/ios/pagx/PAGX*.h)
+            list(FILTER IOS_PAGX_PUBLIC_HEADERS EXCLUDE REGEX "PAGX(Internal|RenderTarget)\\.h$")
+            list(APPEND IOS_PLATFORM_HEADERS ${IOS_PAGX_PUBLIC_HEADERS})
+        endif ()
         list(APPEND IOS_PLATFORM_HEADERS ${CMAKE_CURRENT_BINARY_DIR}/ios/libpag.h)
         list(APPEND PAG_PLATFORM_HEADERS ${IOS_PLATFORM_HEADERS})
         find_include_dirs(IOS_PLATFORM_INCLUDES
                 src/platform/ios/*.h
                 src/platform/ios/private/*.h
+                src/platform/ios/pagx/*.h
                 src/platform/cocoa/*.h
-                src/platform/cocoa/private/*.h)
+                src/platform/cocoa/private/*.h
+                src/platform/cocoa/pagx/*.h)
         list(FILTER IOS_PLATFORM_INCLUDES EXCLUDE REGEX "${PAG_APPLE_EXCLUDED_BACKEND_REGEX}")
         list(APPEND PAG_INCLUDES ${IOS_PLATFORM_INCLUDES})
     endif ()

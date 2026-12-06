@@ -43,3 +43,4 @@
 #import <libpag/PAGVideoDecoder.h>
 #import <libpag/PAGVideoRange.h>
 #import <libpag/PAGView.h>
+@PAGX_UMBRELLA_IMPORTS@
