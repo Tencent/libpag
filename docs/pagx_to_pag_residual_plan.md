@@ -52,11 +52,17 @@
 
 ### P3 corner_pin_scale 1.30% / cornerpin-bulge 0.35% / cornerpin 0.25%（滤镜重采样）
 
-- **根因**：tgfx 把图层总缩放烘进滤镜输入并在裁剪后光栅化，legacy 在整合纹理上执行滤镜再
-  做后置变换；表现为整幅 3 级 RGB 偏移与变形边缘 178 级误差。
-- **方案**：复刻 legacy 的滤镜输入分辨率策略（滤镜在图层原始分辨率执行，结果再变换）。
-- **风险**：tgfx 滤镜管线改造，影响所有滤镜样本；需逐项对比。
-- **验证**：三个样本下降；全量滤镜样本（C2/C5 列表）无回归。
+- **根因（2026-12-06 探针确认）**：cornerpin 每帧有两次 CornerPinLayerFilter::onCreateImageFilter，
+  一次 scale=1.0000（legacy），一次 scale=1.0200（迁移）。legacy 的滤镜在图层**原始分辨率**
+  （1280x720）执行，再应用图层变换；迁移走 tgfx 的 Layer 离屏管线，drawOffscreen 按
+  canvas 矩阵的设备尺寸（1280*1.02 = 1306）建离屏缓冲，滤镜输入被缩放并在裁剪后光栅化，
+  多一次重采样 → 整幅 3 级 RGB 偏移 + 变形边缘大误差。
+- **修复方案**：让滤镜的离屏缓冲用**图层本地 bounds**（不含图层自身 scale，仅含父级 scale），
+  滤镜执行后再用图层变换绘制。改动点是 tgfx Layer::drawOffscreen 的尺寸/矩阵计算。
+- **风险**：tgfx 渲染管线级改动，影响**所有**滤镜（Blur/Glow/DropShadow/CornerPin 等）样本，
+  必须全量对比；且需要「父级 matrix 不含自身」的变换拆分，tgfx 目前只暴露合成后的 canvas matrix。
+- **验证**：三个 cornerpin 样本下降；全量滤镜样本无回归。
+- **状态**：根因已确认，修复未开始（等待是否投入 tgfx 管线改造的决策）。
 
 ### P4 feature_all 3.89%（合成模型）
 
