@@ -48,6 +48,18 @@ class PAGImporter {
   static std::shared_ptr<PAGXDocument> LoadFromPAG(const std::string& filePath,
                                                     PAGImportResult* result = nullptr);
 
+  /**
+   * Loads a PAG v4 binary from memory into a PAGXDocument, with the same semantics as the
+   * file-based overload. The bytes are copied, so the caller may free the buffer once the call
+   * returns. Returns nullptr on failure.
+   * @param bytes The PAG v4 binary data.
+   * @param length The byte size of the binary data.
+   * @param result Optional output receiving the format, success flag, error message and highest
+   * tag level seen while decoding.
+   */
+  static std::shared_ptr<PAGXDocument> LoadFromPAG(const void* bytes, size_t length,
+                                                    PAGImportResult* result = nullptr);
+
   // Restores RetainedIdTable entries (spec §9.0) onto the document's emission-order node
   // list and registers each id so findNode resolves it.
   static void RestoreRetainedIds(PAGXDocument* document,

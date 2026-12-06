@@ -41,9 +41,23 @@ class GlobalFontRegistry {
   static bool RegisterFontFromPath(const std::string& fontPath);
 
   /**
+   * Registers one face of a font file by path under an explicit key. Empty family or style names
+   * are read from the file itself, matching FontConfig::registerFont.
+   */
+  static bool RegisterFontFromPath(const std::string& fontPath, int ttcIndex,
+                                   const std::string& fontFamily, const std::string& fontStyle);
+
+  /**
    * Registers a font from an in-memory buffer. The registration key is read from the data.
    */
   static bool RegisterFontFromBytes(const void* data, size_t length);
+
+  /**
+   * Registers one face of an in-memory font buffer under an explicit key. Empty family or style
+   * names are read from the data itself, matching FontConfig::registerFont.
+   */
+  static bool RegisterFontFromBytes(const void* data, size_t length, int ttcIndex,
+                                    const std::string& fontFamily, const std::string& fontStyle);
 
   /**
    * Replaces the global fallback list with system-resolved family names, tried in order.

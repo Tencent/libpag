@@ -1,0 +1,14 @@
+<pagx width="260" height="96">
+  <Layer id="root" width="260" height="96">
+    <Rectangle width="260" height="96"/>
+    <Fill color="#FFFFFF"/>
+    <TextBox id="semiboldBox" left="12" top="12" width="236">
+      <Text id="semibold" text="PingFang Semibold" fontFamily="PingFang SC" fontStyle="Semibold" fontSize="24"/>
+      <Fill color="#111111"/>
+    </TextBox>
+    <TextBox id="regularBox" left="12" top="52" width="236">
+      <Text id="regular" text="PingFang Regular" fontFamily="PingFang SC" fontStyle="Regular" fontSize="24"/>
+      <Fill color="#111111"/>
+    </TextBox>
+  </Layer>
+</pagx>

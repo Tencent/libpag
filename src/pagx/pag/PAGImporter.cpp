@@ -2822,26 +2822,17 @@ PAGFormat PAGImporter::DetectFormat(const std::string& filePath) {
 
 bool PAGImporter::SkipLayerRoleTag = false;
 
-std::shared_ptr<PAGXDocument> PAGImporter::LoadFromPAG(const std::string& filePath,
-                                                       PAGImportResult* result) {
-  if (result != nullptr) result->format = PAGFormat::PAGv4;
-  std::ifstream in(filePath, std::ios::binary | std::ios::ate);
-  if (!in.is_open()) {
-    if (result != nullptr) result->error = "cannot open file";
+static std::shared_ptr<PAGXDocument> DecodePAG(std::shared_ptr<Data> fileData,
+                                               bool skipLayerRoleTag, PAGImportResult* result) {
+  if (fileData == nullptr) {
+    if (result != nullptr) result->error = "out of memory";
     return nullptr;
   }
-  auto fileSize = static_cast<size_t>(in.tellg());
+  auto fileSize = fileData->size();
   if (fileSize < 16) {
     if (result != nullptr) result->error = "file too short";
     return nullptr;
   }
-  in.seekg(0);
-  auto buffer = std::make_unique<uint8_t[]>(fileSize);
-  in.read(reinterpret_cast<char*>(buffer.get()), static_cast<std::streamsize>(fileSize));
-  in.close();
-  // The buffer is adopted by a Data so decoded image slices can reference the raw file bytes
-  // without copying (spec §5.1 zero-copy image references).
-  auto fileData = Data::MakeAdopt(buffer.release(), fileSize);
 
   PAGFileHeader header = {};
   if (!header.parse(fileData->bytes(), fileSize) || header.version != 4) {
@@ -2857,7 +2848,7 @@ std::shared_ptr<PAGXDocument> PAGImporter::LoadFromPAG(const std::string& filePa
   DecodeContext context = {};
   context.document = doc.get();
   context.fileData = fileData;
-  context.skipLayerRoleTag = SkipLayerRoleTag;
+  context.skipLayerRoleTag = skipLayerRoleTag;
 
   pag::StreamContext streamContext;
   pag::DecodeStream bodyStream(&streamContext, fileData->bytes() + 16, header.bodyLength);
@@ -3069,6 +3060,39 @@ std::shared_ptr<PAGXDocument> PAGImporter::LoadFromPAG(const std::string& filePa
     result->tagLevel = context.tagLevel;
   }
   return doc;
+}
+
+std::shared_ptr<PAGXDocument> PAGImporter::LoadFromPAG(const std::string& filePath,
+                                                       PAGImportResult* result) {
+  if (result != nullptr) result->format = PAGFormat::PAGv4;
+  std::ifstream in(filePath, std::ios::binary | std::ios::ate);
+  if (!in.is_open()) {
+    if (result != nullptr) result->error = "cannot open file";
+    return nullptr;
+  }
+  auto fileSize = static_cast<size_t>(in.tellg());
+  if (fileSize < 16) {
+    if (result != nullptr) result->error = "file too short";
+    return nullptr;
+  }
+  in.seekg(0);
+  auto buffer = std::make_unique<uint8_t[]>(fileSize);
+  in.read(reinterpret_cast<char*>(buffer.get()), static_cast<std::streamsize>(fileSize));
+  in.close();
+  // The buffer is adopted by a Data so decoded image slices can reference the raw bytes without
+  // copying (spec §5.1 zero-copy image references).
+  return DecodePAG(Data::MakeAdopt(buffer.release(), fileSize), SkipLayerRoleTag, result);
+}
+
+std::shared_ptr<PAGXDocument> PAGImporter::LoadFromPAG(const void* bytes, size_t length,
+                                                       PAGImportResult* result) {
+  if (result != nullptr) result->format = PAGFormat::PAGv4;
+  if (bytes == nullptr || length == 0) {
+    if (result != nullptr) result->error = "empty input";
+    return nullptr;
+  }
+  // The bytes are copied, so the caller may free the buffer once the call returns.
+  return DecodePAG(Data::MakeWithCopy(bytes, length), SkipLayerRoleTag, result);
 }
 
 }  // namespace pagx

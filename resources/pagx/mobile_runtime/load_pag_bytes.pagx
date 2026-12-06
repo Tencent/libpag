@@ -1,0 +1,25 @@
+<pagx width="200" height="120">
+  <Layer id="root" width="200" height="120">
+    <Rectangle width="200" height="120"/>
+    <Fill color="#F2F4F7"/>
+    <Layer id="badgeInstance" x="12" y="12" composition="@badge"/>
+    <Layer id="dot" left="148" top="16" width="32" height="32">
+      <Rectangle width="32" height="32"/>
+      <Fill color="@dotPattern"/>
+    </Layer>
+    <TextBox id="labelBox" left="12" top="72" width="176" height="32">
+      <Text id="label" text="Memory load" fontFamily="Noto Sans SC" fontSize="18"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Resources>
+    <Image id="dotImage" source="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAAEklEQVR42mP4z8DwHxkzkC4AADxAH+Ea86VIAAAAAElFTkSuQmCC"/>
+    <ImagePattern id="dotPattern" image="@dotImage"/>
+    <Composition id="badge" width="72" height="48">
+      <Layer id="badgeBackground" width="72" height="48">
+        <Rectangle width="72" height="48" roundness="8"/>
+        <Fill color="#4D6BFE"/>
+      </Layer>
+    </Composition>
+  </Resources>
+</pagx>

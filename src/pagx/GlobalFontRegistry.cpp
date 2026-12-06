@@ -33,30 +33,43 @@ static std::mutex& GlobalMutex() {
 }
 
 bool GlobalFontRegistry::RegisterFontFromPath(const std::string& fontPath) {
+  return RegisterFontFromPath(fontPath, 0, "", "");
+}
+
+bool GlobalFontRegistry::RegisterFontFromPath(const std::string& fontPath, int ttcIndex,
+                                              const std::string& fontFamily,
+                                              const std::string& fontStyle) {
   if (fontPath.empty()) {
     return false;
   }
-  auto typeface = tgfx::Typeface::MakeFromPath(fontPath, 0);
+  // Validate the face up front so an invalid index or a broken file reports failure; a face
+  // registered under an explicit key is loaded lazily by FontConfig.
+  auto typeface = tgfx::Typeface::MakeFromPath(fontPath, ttcIndex);
   if (typeface == nullptr) {
     return false;
   }
   std::lock_guard<std::mutex> autoLock(GlobalMutex());
-  // The typeface parsed above is cached by tgfx, so re-parsing inside registerFont is cheap; the
-  // registration key (family/style) is read from the file itself.
-  GlobalConfig().registerFont(fontPath, 0, "", "");
+  // The typeface parsed above is cached by tgfx, so re-parsing inside registerFont is cheap.
+  GlobalConfig().registerFont(fontPath, ttcIndex, fontFamily, fontStyle);
   return true;
 }
 
 bool GlobalFontRegistry::RegisterFontFromBytes(const void* data, size_t length) {
+  return RegisterFontFromBytes(data, length, 0, "", "");
+}
+
+bool GlobalFontRegistry::RegisterFontFromBytes(const void* data, size_t length, int ttcIndex,
+                                               const std::string& fontFamily,
+                                               const std::string& fontStyle) {
   if (data == nullptr || length == 0) {
     return false;
   }
-  auto typeface = tgfx::Typeface::MakeFromBytes(data, static_cast<size_t>(length), 0);
+  auto typeface = tgfx::Typeface::MakeFromBytes(data, length, ttcIndex);
   if (typeface == nullptr) {
     return false;
   }
   std::lock_guard<std::mutex> autoLock(GlobalMutex());
-  GlobalConfig().registerFont(data, length, 0, "", "");
+  GlobalConfig().registerFont(data, length, ttcIndex, fontFamily, fontStyle);
   return true;
 }
 

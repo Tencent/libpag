@@ -59,6 +59,34 @@ class PAGFont {
   static bool RegisterFont(const void* data, size_t length);
 
   /**
+   * Registers one face of a font file into the process-wide registry under an explicit key.
+   * Use this for TTC collections (system CJK fonts) or when the file's own names differ from the
+   * names used in documents. Existing scenes are not re-laid out; register before loading a
+   * document.
+   * @param fontPath The font file path (TTF, OTF, or a TTC collection).
+   * @param ttcIndex The face index within a TTC collection, starting from 0.
+   * @param fontFamily The family name that documents use to reference this face.
+   * @param fontStyle The style name that documents use to reference this face.
+   * @return True if the font file was parsed and registered successfully.
+   */
+  static bool RegisterFont(const std::string& fontPath, int ttcIndex,
+                           const std::string& fontFamily, const std::string& fontStyle);
+
+  /**
+   * Registers one face of an in-memory font file into the process-wide registry under an
+   * explicit key, with the same semantics as the path-based overload. The buffer is copied, so
+   * the caller may free the data once the call returns.
+   * @param data The font data bytes.
+   * @param length The byte size of the font data.
+   * @param ttcIndex The face index within a TTC collection, starting from 0.
+   * @param fontFamily The family name that documents use to reference this face.
+   * @param fontStyle The style name that documents use to reference this face.
+   * @return True if the font data was parsed and registered successfully.
+   */
+  static bool RegisterFont(const void* data, size_t length, int ttcIndex,
+                           const std::string& fontFamily, const std::string& fontStyle);
+
+  /**
    * Replaces the process-wide fallback font family names. When a character is missing from the
    * primary typeface, these families are tried in order before system fallback fonts. Names are
    * resolved from the system; unknown names are skipped. Mirrors the legacy

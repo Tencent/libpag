@@ -29,6 +29,16 @@ bool PAGFont::RegisterFont(const void* data, size_t length) {
   return GlobalFontRegistry::RegisterFontFromBytes(data, length);
 }
 
+bool PAGFont::RegisterFont(const std::string& fontPath, int ttcIndex, const std::string& fontFamily,
+                           const std::string& fontStyle) {
+  return GlobalFontRegistry::RegisterFontFromPath(fontPath, ttcIndex, fontFamily, fontStyle);
+}
+
+bool PAGFont::RegisterFont(const void* data, size_t length, int ttcIndex,
+                           const std::string& fontFamily, const std::string& fontStyle) {
+  return GlobalFontRegistry::RegisterFontFromBytes(data, length, ttcIndex, fontFamily, fontStyle);
+}
+
 void PAGFont::SetFallbackFontNames(const std::vector<std::string>& names) {
   GlobalFontRegistry::SetFallbackFontNames(names);
 }
