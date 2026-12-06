@@ -111,6 +111,20 @@ box 相对起点完全一致）后，TEXT04 仍为 **2.89%**，test_font / TextP
 test_VerticalText 也都无变化，说明 0.156px 的起点差不是可见差异来源；剩余是**字形覆盖**
 （约 1px，迁移更粗），位于 tgfx 文本光栅层，需在 tgfx 内部定位。
 
+**tgfx 文本光栅层探针（2026-12-06，收敛为 GPU bit 级）**：在 tgfx 的 drawTextBlob、
+drawGlyphsAsDirectMask、GetGlyphCodec、ComputeGlyphRenderMatrix 四处加探针。注意构建陷阱：
+修改 third_party/tgfx 后必须 touch 一个 libpag 源文件强制 libpag.framework 重链，否则探针
+不会进入 PAGFullTest（ninja 只重编 tgfx.a，framework 沿用旧对象）。实测 TEXT04：
+
+- 两端都走 DirectMask，没有任何 drawGlyphAsPath 调用；
+- 字形位图参数完全一致：'0' 的 stroke 位图 16x22、offset(-1,-20)，fill 位图 12x18、
+  offset(1,-18)，全部 9 个 glyph 的宽高与 offset 逐项相同；
+- 采样模式都是 Nearest、combinedScale 都是 1.0、atlas brush alpha 都是 1.0；
+- 最终 ink bbox 相同（x4..184），glyph device 坐标的 2.85px 差被布局平移抵消。
+
+字形、位置、采样、画笔全部一致，剩余 174 个可见像素差只能来自 **GPU 光栅化/混合的 bit
+级差异**，属引擎级不可消除项。
+
 ### B3 text_layer_scale_mipmap — 0.38%
 
 点文本 tracking=80 在 1.33 缩放下字形覆盖差（边缘为主）。逐像素：两路墨迹 bbox 完全一致（x292-657 y275-372），但迁移后 alpha>200 像素 4849 vs legacy 4185、半透明像素 3464 vs 4579——迁移走矢量轮廓（边缘更锐、实体覆盖略大），legacy 走文本层的缩放位图缓存（样本即验证 mipmap 路径，边缘更柔），f0 缩放未生效时逐像素相同。
