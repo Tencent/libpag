@@ -45,7 +45,7 @@ static void PrintEmbedUsage() {
       << "\n"
       << "Options:\n"
       << "  -o, --output <path>              Output file path (default: overwrite input)\n"
-      << "  --fallback <path|name>           Add a fallback font file or system font name (can\n"
+      << "  --fallback <path[#index]|name>   Add a fallback font file or system font name (can\n"
       << "                                   be specified multiple times)\n"
       << "  --skip-fonts                     Skip font embedding\n"
       << "  --skip-images                    Skip image embedding\n"

@@ -118,6 +118,7 @@ struct VerifyOptions {
   bool skipRender = false;
   bool skipLayout = false;
   bool jsonOutput = false;
+  FontOptions fontOptions = {};
 };
 
 // ============================================================================
@@ -3255,18 +3256,27 @@ static void PrintDiagnosticsJson(const std::vector<VerifyDiagnostic>& diagnostic
 // ============================================================================
 
 static void PrintUsage() {
-  std::cout << "Usage: pagx verify [options] <file.pagx>\n"
-            << "\n"
-            << "Validate a PAGX file: run all checks, optionally output layout XML\n"
-            << "(with bounds) and render screenshot.\n"
-            << "\n"
-            << "Options:\n"
-            << "  --id <id>           Limit scope to the Layer with the specified id\n"
-            << "  --scale <float>     Render scale factor (default: 1.0)\n"
-            << "  --skip-render       Skip screenshot generation\n"
-            << "  --skip-layout       Skip layout XML generation\n"
-            << "  --json              Output diagnostics in JSON format\n"
-            << "  -h, --help          Show this help message\n";
+  std::cout
+      << "Usage: pagx verify [options] <file.pagx>\n"
+      << "\n"
+      << "Validate a PAGX file: run all checks, optionally output layout XML\n"
+      << "(with bounds) and render screenshot.\n"
+      << "\n"
+      << "Options:\n"
+      << "  --id <id>           Limit scope to the Layer with the specified id\n"
+      << "  --scale <float>     Render scale factor (default: 1.0)\n"
+      << "  --skip-render       Skip screenshot generation\n"
+      << "  --skip-layout       Skip layout XML generation\n"
+      << "  --json              Output diagnostics in JSON format\n"
+      << "  --font <path[#index]> Register a font file, optionally selecting a face of a TTC\n"
+         "                        collection (can be specified multiple times)\n"
+      << "  --font-key <family|style>\n"
+         "                        Register the preceding --font under this key instead of\n"
+         "                        the names stored in the file; the style may be empty\n"
+      << "  --fallback <path[#index]|name>\n"
+         "                        Add a fallback font file or system font name (can be\n"
+         "                        specified multiple times)\n"
+      << "  -h, --help          Show this help message\n";
 }
 
 static int ParseOptions(int argc, char* argv[], VerifyOptions* opts) {
@@ -3293,6 +3303,11 @@ static int ParseOptions(int argc, char* argv[], VerifyOptions* opts) {
       opts->skipLayout = true;
     } else if (strcmp(argv[i], "--json") == 0) {
       opts->jsonOutput = true;
+    } else if (strcmp(argv[i], "--font") == 0 || strcmp(argv[i], "--font-key") == 0 ||
+               strcmp(argv[i], "--fallback") == 0) {
+      if (opts->fontOptions.ParseArgument(argc, argv, &i, "pagx verify") < 0) {
+        return 2;
+      }
     } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
       PrintUsage();
       return -1;
@@ -3339,7 +3354,18 @@ int RunVerify(int argc, char* argv[]) {
   }
   PAGXExternalFiles::Load(doc.get(), GetDirectory(opts.inputFile));
 
-  doc->applyLayout();
+  // The rendered screenshot and the geometry-based checks must lay text out with the same fonts
+  // the caller registered; without any the document keeps its own configuration.
+  if (opts.fontOptions.fonts.empty() && opts.fontOptions.fallbacks.empty()) {
+    doc->applyLayout();
+  } else {
+    FontConfig fontConfig = {};
+    if (!LoadFontConfig(&fontConfig, opts.fontOptions.fonts, opts.fontOptions.fallbacks,
+                        "pagx verify")) {
+      return 1;
+    }
+    doc->applyLayout(&fontConfig);
+  }
 
   // Parse the XML DOM for signature-based duplicate detection.
   auto xmlDoc = xmlReadFile(opts.inputFile.c_str(), nullptr, XML_PARSE_NONET | XML_PARSE_NOBLANKS);
@@ -3407,6 +3433,8 @@ int RunVerify(int argc, char* argv[]) {
     renderArgs.push_back("--id");
     renderArgs.push_back(opts.id);
   }
+  auto fontArgs = opts.fontOptions.ToArguments();
+  renderArgs.insert(renderArgs.end(), fontArgs.begin(), fontArgs.end());
   renderArgs.push_back(opts.inputFile);
 
   std::vector<char*> renderArgv;

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<pagx width="240" height="96">
+  <Layer width="100%" height="100%">
+    <Rectangle width="100%" height="100%"/>
+    <Fill color="#1E293B"/>
+  </Layer>
+  <Layer left="12" top="12">
+    <TextBox id="box">
+      <Text id="label" text="Hello 123" fontFamily="PAGX Alias" fontSize="32"/>
+      <Fill color="#FFFFFF"/>
+    </TextBox>
+  </Layer>
+</pagx>

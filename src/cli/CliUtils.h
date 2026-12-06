@@ -179,10 +179,44 @@ inline std::string EscapeJson(const std::string& input) {
 std::shared_ptr<PAGXDocument> LoadDocument(const std::string& filePath, const std::string& command);
 
 /**
+ * One --font registration: a font file, the face index selected by "<path>#<ttcIndex>", and the
+ * optional registration key from a following --font-key. An empty family means the (family, style)
+ * key is read from the file itself.
+ */
+struct FontSpec {
+  std::string path = {};
+  int ttcIndex = 0;
+  std::string family = {};
+  std::string style = {};
+};
+
+/**
+ * Collects the --font, --font-key and --fallback arguments shared by the CLI commands.
+ */
+struct FontOptions {
+  std::vector<FontSpec> fonts = {};
+  std::vector<std::string> fallbacks = {};
+
+  /**
+   * Consumes the font option at argv[*index] and advances *index past its value. Returns 1 when the
+   * argument was a font option, 0 when it was not, and -1 after printing a usage error with the
+   * command name as prefix; callers turn -1 into the usage-error exit code 2.
+   */
+  int ParseArgument(int argc, char* argv[], int* index, const std::string& command);
+
+  /**
+   * Serializes the collected options back into command-line arguments, one --font (with its
+   * --font-key when set) at a time followed by the --fallback values, so a command that delegates
+   * rendering to another one can forward them unchanged.
+   */
+  std::vector<std::string> ToArguments() const;
+};
+
+/**
  * Loads font files and fallback typefaces into a FontConfig. Prints errors to stderr using the
  * given command name as prefix. Returns false on failure.
  */
-bool LoadFontConfig(FontConfig* fontConfig, const std::vector<std::string>& fontFiles,
+bool LoadFontConfig(FontConfig* fontConfig, const std::vector<FontSpec>& fonts,
                     const std::vector<std::string>& fallbacks, const std::string& command);
 
 /**

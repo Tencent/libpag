@@ -46,15 +46,83 @@ std::shared_ptr<PAGXDocument> LoadDocument(const std::string& filePath,
   return document;
 }
 
-bool LoadFontConfig(FontConfig* fontConfig, const std::vector<std::string>& fontFiles,
+int FontOptions::ParseArgument(int argc, char* argv[], int* index, const std::string& command) {
+  std::string arg = argv[*index];
+  if (arg != "--font" && arg != "--font-key" && arg != "--fallback") {
+    return 0;
+  }
+  if (*index + 1 >= argc) {
+    std::cerr << command << ": " << arg << " requires an argument\n";
+    return -1;
+  }
+  auto value = std::string(argv[++*index]);
+  if (arg == "--font") {
+    FontSpec spec = {};
+    if (!ParseFontPath(value, &spec.path, &spec.ttcIndex)) {
+      std::cerr << command << ": invalid font '" << value
+                << "', expected <path> or <path>#<ttcIndex>\n";
+      return -1;
+    }
+    fonts.push_back(spec);
+    return 1;
+  }
+  if (arg == "--font-key") {
+    if (fonts.empty()) {
+      std::cerr << command << ": --font-key requires a preceding --font\n";
+      return -1;
+    }
+    auto separator = value.find('|');
+    if (separator == std::string::npos || separator == 0) {
+      std::cerr << command << ": invalid font key '" << value << "', expected <family>|<style>\n";
+      return -1;
+    }
+    fonts.back().family = value.substr(0, separator);
+    fonts.back().style = value.substr(separator + 1);
+    return 1;
+  }
+  fallbacks.push_back(value);
+  return 1;
+}
+
+std::vector<std::string> FontOptions::ToArguments() const {
+  std::vector<std::string> args = {};
+  for (auto& font : fonts) {
+    args.push_back("--font");
+    auto specifier = font.path;
+    if (font.ttcIndex != 0) {
+      specifier += "#" + std::to_string(font.ttcIndex);
+    }
+    args.push_back(std::move(specifier));
+    if (!font.family.empty()) {
+      args.push_back("--font-key");
+      args.push_back(font.family + "|" + font.style);
+    }
+  }
+  for (auto& fallback : fallbacks) {
+    args.push_back("--fallback");
+    args.push_back(fallback);
+  }
+  return args;
+}
+
+bool LoadFontConfig(FontConfig* fontConfig, const std::vector<FontSpec>& fonts,
                     const std::vector<std::string>& fallbacks, const std::string& command) {
-  for (const auto& fontFile : fontFiles) {
-    auto typeface = tgfx::Typeface::MakeFromPath(fontFile);
+  for (const auto& font : fonts) {
+    auto typeface = tgfx::Typeface::MakeFromPath(font.path, font.ttcIndex);
     if (typeface == nullptr) {
-      std::cerr << command << ": failed to load font '" << fontFile << "'\n";
+      std::cerr << command << ": failed to load font '" << font.path;
+      if (font.ttcIndex != 0) {
+        std::cerr << "#" << font.ttcIndex;
+      }
+      std::cerr << "'\n";
       return false;
     }
-    fontConfig->registerFont(fontFile, 0, typeface->fontFamily(), typeface->fontStyle());
+    if (font.family.empty()) {
+      fontConfig->registerFont(font.path, font.ttcIndex, typeface->fontFamily(),
+                               typeface->fontStyle());
+    } else {
+      fontConfig->registerFont(font.path, font.ttcIndex, font.family, font.style);
+    }
   }
   auto failedFallbacks = RegisterFallbackFonts(fontConfig, fallbacks);
   for (const auto& fallbackStr : failedFallbacks) {

@@ -77,8 +77,7 @@ struct RenderOptions {
   float bgAlpha = 0.0f;
   std::string id = {};
   std::string xpath = {};
-  std::vector<std::string> fontFiles = {};
-  std::vector<std::string> fallbacks = {};
+  FontOptions fontOptions = {};
   // Render a legacy PAG file through the PAGFile/PAGPlayer pipeline instead of the PAGX scene
   // pipeline. Used by the migration comparison tooling to render a PAGX-exported .pag with the
   // legacy runtime.
@@ -108,8 +107,12 @@ static void PrintRenderUsage() {
       << "  --xpath <expr>            Render only the Layer matched by XPath expression\n"
       << "  --quality <0-100>         Encoding quality (default: 100)\n"
       << "  --background <color>      Background color (hex: #RRGGBB or #RRGGBBAA)\n"
-      << "  --font <path>             Register a font file (can be specified multiple times)\n"
-      << "  --fallback <path|name>    Add a fallback font file or system font name (can be\n"
+      << "  --font <path[#index]>     Register a font file, optionally selecting a face of a TTC\n"
+         "                            collection (can be specified multiple times)\n"
+      << "  --font-key <family|style> Register the preceding --font under this key instead of the\n"
+         "                            names stored in the file; the style may be empty\n"
+      << "  --fallback <path[#index]|name>\n"
+         "                            Add a fallback font file or system font name (can be\n"
          "                            specified multiple times)\n"
       << "  --legacy                  Render a legacy PAG file through the PAGPlayer pipeline\n"
          "                            (incompatible with --crop, --id, --xpath and --background)\n"
@@ -234,10 +237,10 @@ static int ParseRenderOptions(int argc, char* argv[], RenderOptions* options) {
       options->legacy = true;
     } else if (arg == "--show-roles") {
       options->showRoles = true;
-    } else if (arg == "--font" && i + 1 < argc) {
-      options->fontFiles.push_back(argv[++i]);
-    } else if (arg == "--fallback" && i + 1 < argc) {
-      options->fallbacks.push_back(argv[++i]);
+    } else if (arg == "--font" || arg == "--font-key" || arg == "--fallback") {
+      if (options->fontOptions.ParseArgument(argc, argv, &i, "pagx render") < 0) {
+        return 2;
+      }
     } else if (arg == "--help" || arg == "-h") {
       PrintRenderUsage();
       return -1;
@@ -248,6 +251,15 @@ static int ParseRenderOptions(int argc, char* argv[], RenderOptions* options) {
       options->inputFile = arg;
     }
     i++;
+  }
+  if (options->legacy) {
+    for (const auto& font : options->fontOptions.fonts) {
+      if (!font.family.empty()) {
+        std::cerr << "pagx render: warning: --font-key is not supported by the legacy pipeline "
+                     "and is ignored\n";
+        break;
+      }
+    }
   }
   if (!options->id.empty() && !options->xpath.empty()) {
     std::cerr << "pagx render: --id and --xpath are mutually exclusive\n";
@@ -392,25 +404,29 @@ static tgfx::Bitmap RenderLegacyFrame(const RenderOptions& options) {
   // The legacy pipeline resolves text through pag::PAGFont registrations only (no system
   // substitution), so --font/--fallback must register into the legacy FontManager as well or
   // text layers of unregistered families render no glyphs at all.
-  for (const auto& fontFile : options.fontFiles) {
-    auto typeface = tgfx::Typeface::MakeFromPath(fontFile);
-    if (typeface == nullptr) {
-      std::cerr << "pagx render: failed to load font '" << fontFile << "'\n";
+  for (const auto& font : options.fontOptions.fonts) {
+    if (tgfx::Typeface::MakeFromPath(font.path, font.ttcIndex) == nullptr) {
+      std::cerr << "pagx render: failed to load font '" << font.path << "'\n";
       return {};
     }
-    pag::PAGFont::RegisterFont(fontFile, 0);
+    pag::PAGFont::RegisterFont(font.path, font.ttcIndex);
   }
   std::vector<std::string> fallbackPaths = {};
+  std::vector<int> fallbackIndices = {};
   std::vector<std::string> fallbackNames = {};
-  for (const auto& fallback : options.fallbacks) {
-    if (tgfx::Typeface::MakeFromPath(fallback) != nullptr) {
-      fallbackPaths.push_back(fallback);
+  for (const auto& fallback : options.fontOptions.fallbacks) {
+    std::string path = {};
+    int ttcIndex = 0;
+    if (ParseFontPath(fallback, &path, &ttcIndex) &&
+        tgfx::Typeface::MakeFromPath(path, ttcIndex) != nullptr) {
+      fallbackPaths.push_back(path);
+      fallbackIndices.push_back(ttcIndex);
     } else {
       fallbackNames.push_back(fallback);
     }
   }
   if (!fallbackPaths.empty()) {
-    pag::PAGFont::SetFallbackFontPaths(fallbackPaths, std::vector<int>(fallbackPaths.size(), 0));
+    pag::PAGFont::SetFallbackFontPaths(fallbackPaths, fallbackIndices);
   }
   if (!fallbackNames.empty()) {
     pag::PAGFont::SetFallbackFontNames(fallbackNames);
@@ -535,7 +551,8 @@ static tgfx::Bitmap RenderCore(const RenderOptions& options) {
   PAGXExternalFiles::Load(document.get(), baseDir);
 
   FontConfig fontConfig = {};
-  if (!LoadFontConfig(&fontConfig, options.fontFiles, options.fallbacks, "pagx render")) {
+  if (!LoadFontConfig(&fontConfig, options.fontOptions.fonts, options.fontOptions.fallbacks,
+                      "pagx render")) {
     return {};
   }
   document->applyLayout(&fontConfig);

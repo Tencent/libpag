@@ -19,6 +19,7 @@
 #include "pagx/FontRegistration.h"
 #include <algorithm>
 #include <cctype>
+#include <climits>
 #include "pagx/PAGXDocument.h"
 #include "pagx/SystemFonts.h"
 #include "pagx/nodes/Font.h"
@@ -26,26 +27,59 @@
 
 namespace pagx {
 
-std::shared_ptr<tgfx::Typeface> ResolveFallbackTypeface(const std::string& specifier) {
-  bool isFilePath =
-      specifier.find('/') != std::string::npos || specifier.find('\\') != std::string::npos;
-  if (!isFilePath) {
-    auto dot = specifier.rfind('.');
-    if (dot != std::string::npos) {
-      auto ext = specifier.substr(dot);
-      for (auto& ch : ext) {
-        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-      }
-      isFilePath =
-          ext == ".ttf" || ext == ".otf" || ext == ".ttc" || ext == ".woff" || ext == ".woff2";
+static bool IsFontFilePath(const std::string& path) {
+  if (path.find('/') != std::string::npos || path.find('\\') != std::string::npos) {
+    return true;
+  }
+  auto dot = path.rfind('.');
+  if (dot == std::string::npos) {
+    return false;
+  }
+  auto ext = path.substr(dot);
+  for (auto& ch : ext) {
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  }
+  return ext == ".ttf" || ext == ".otf" || ext == ".ttc" || ext == ".woff" || ext == ".woff2";
+}
+
+bool ParseFontPath(const std::string& specifier, std::string* path, int* ttcIndex) {
+  auto hash = specifier.rfind('#');
+  if (hash == std::string::npos) {
+    *path = specifier;
+    *ttcIndex = 0;
+    return true;
+  }
+  auto indexText = specifier.substr(hash + 1);
+  if (hash == 0 || indexText.empty()) {
+    return false;
+  }
+  int index = 0;
+  for (char ch : indexText) {
+    if (ch < '0' || ch > '9') {
+      return false;
     }
+    if (index > (INT_MAX - (ch - '0')) / 10) {
+      return false;
+    }
+    index = index * 10 + (ch - '0');
   }
-  if (isFilePath) {
-    return tgfx::Typeface::MakeFromPath(specifier);
+  *path = specifier.substr(0, hash);
+  *ttcIndex = index;
+  return true;
+}
+
+std::shared_ptr<tgfx::Typeface> ResolveFallbackTypeface(const std::string& specifier) {
+  std::string path = {};
+  int ttcIndex = 0;
+  if (!ParseFontPath(specifier, &path, &ttcIndex)) {
+    return nullptr;
   }
-  auto commaPos = specifier.find(',');
-  auto family = commaPos != std::string::npos ? specifier.substr(0, commaPos) : specifier;
-  auto style = commaPos != std::string::npos ? specifier.substr(commaPos + 1) : std::string();
+  if (specifier.find('#') != std::string::npos || IsFontFilePath(path)) {
+    return tgfx::Typeface::MakeFromPath(path, ttcIndex);
+  }
+  auto commaPos = path.find(',');
+  auto family = commaPos != std::string::npos ? path.substr(0, commaPos) : path;
+  auto style = commaPos != std::string::npos ? path.substr(commaPos + 1) : std::string();
   return SystemFonts::ResolveTypeface(family, style);
 }
 
@@ -53,21 +87,27 @@ std::vector<std::string> RegisterFallbackFonts(FontConfig* fontConfig,
                                                const std::vector<std::string>& fallbacks) {
   std::vector<std::string> failures = {};
   for (const auto& fallback : fallbacks) {
-    auto typeface = ResolveFallbackTypeface(fallback);
-    if (typeface == nullptr) {
+    std::string path = {};
+    int ttcIndex = 0;
+    if (!ParseFontPath(fallback, &path, &ttcIndex)) {
       failures.push_back(fallback);
       continue;
     }
-    if (fallback.find('/') != std::string::npos || fallback.find('\\') != std::string::npos) {
+    if (fallback.find('#') != std::string::npos || IsFontFilePath(path)) {
+      auto typeface = tgfx::Typeface::MakeFromPath(path, ttcIndex);
+      if (typeface == nullptr) {
+        failures.push_back(fallback);
+        continue;
+      }
       // File paths register as both a main font (precise family match) and a fallback font,
       // matching the pre-refactor behavior where fallback fonts were also reachable via exact
       // family lookup.
-      fontConfig->registerFont(fallback, 0, typeface->fontFamily(), typeface->fontStyle());
-      fontConfig->addFallbackFont(fallback, 0);
+      fontConfig->registerFont(path, ttcIndex, typeface->fontFamily(), typeface->fontStyle());
+      fontConfig->addFallbackFont(path, ttcIndex);
     } else {
-      auto commaPos = fallback.find(',');
-      auto family = commaPos != std::string::npos ? fallback.substr(0, commaPos) : fallback;
-      auto style = commaPos != std::string::npos ? fallback.substr(commaPos + 1) : std::string();
+      auto commaPos = path.find(',');
+      auto family = commaPos != std::string::npos ? path.substr(0, commaPos) : path;
+      auto style = commaPos != std::string::npos ? path.substr(commaPos + 1) : std::string();
       fontConfig->registerSystemFont(family, style);
       fontConfig->addFallbackSystemFont(family, style);
     }

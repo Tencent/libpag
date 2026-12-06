@@ -32,9 +32,17 @@ namespace pagx {
 class PAGXDocument;
 
 /**
+ * Splits a font path specifier of the form "<path>" or "<path>#<ttcIndex>" into the file path and
+ * the face index. A specifier without '#' selects face 0. Returns false when the part after '#'
+ * is not a non-negative integer or when the path part is empty.
+ */
+bool ParseFontPath(const std::string& specifier, std::string* path, int* ttcIndex);
+
+/**
  * Resolves one --fallback specifier to a typeface: either a font file path (contains a path
- * separator or ends with a known font extension) or a system font name in "family[,style]"
- * form. Returns null when the path cannot be parsed or the system has no matching font.
+ * separator or ends with a known font extension, optionally followed by "#<ttcIndex>") or a system
+ * font name in "family[,style]" form. Returns null when the path cannot be parsed or the system
+ * has no matching font.
  */
 std::shared_ptr<tgfx::Typeface> ResolveFallbackTypeface(const std::string& specifier);
 

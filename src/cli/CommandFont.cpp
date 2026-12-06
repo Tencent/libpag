@@ -19,6 +19,8 @@
 #include "cli/CommandFont.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -31,9 +33,10 @@ namespace pagx::cli {
 
 // ---- font query ----
 
-struct FontOptions {
+struct FontQueryOptions {
   std::string fontFile = {};
   std::string fontName = {};
+  std::string listFacesFile = {};
   float fontSize = 12.0f;
   bool jsonOutput = false;
   bool listMode = false;
@@ -47,12 +50,14 @@ static void PrintFontUsage() {
             << "Options:\n"
             << "  --file <path>          Query a font file\n"
             << "  --name <family,style>  Query a system font (e.g., \"Arial\" or \"Arial,Bold\")\n"
+            << "  --list-faces <path>    List every face of a font file, one \"index, family,\n"
+            << "                         style\" row per face (for TTC collections)\n"
             << "  --size <pt>            Font size in points (default: 12)\n"
             << "  --json                 Output in JSON format\n"
             << "  --list                 List every installed system font family\n"
             << "  -h, --help             Show this help\n"
             << "\n"
-            << "Exactly one of --file, --name, or --list must be specified.\n";
+            << "Exactly one of --file, --name, --list-faces, or --list must be specified.\n";
 }
 
 static void FormatFontListText(const std::vector<pagx::FontFamilyEntry>& entries) {
@@ -90,6 +95,60 @@ static void FormatFontListJson(const std::vector<pagx::FontFamilyEntry>& entries
   std::cout << "]\n";
 }
 
+struct FontFaceEntry {
+  int index = 0;
+  std::string family = {};
+  std::string style = {};
+};
+
+// A single-face font holds one face; a TrueType collection starts with "ttcf" and stores its face
+// count as a big-endian uint32 at offset 8. Probing MakeFromPath until it fails is not reliable
+// because FreeType keeps accepting the face index of a single-face file.
+static std::vector<FontFaceEntry> EnumerateFaces(const std::string& fontFile) {
+  std::vector<FontFaceEntry> faces = {};
+  std::ifstream file(fontFile, std::ios::binary);
+  if (!file.is_open()) {
+    return faces;
+  }
+  unsigned char header[12] = {};
+  file.read(reinterpret_cast<char*>(header), sizeof(header));
+  auto faceCount = 1;
+  if (file.gcount() == static_cast<std::streamsize>(sizeof(header)) && header[0] == 't' &&
+      header[1] == 't' && header[2] == 'c' && header[3] == 'f') {
+    auto storedCount = (static_cast<uint32_t>(header[8]) << 24) |
+                       (static_cast<uint32_t>(header[9]) << 16) |
+                       (static_cast<uint32_t>(header[10]) << 8) | static_cast<uint32_t>(header[11]);
+    faceCount = static_cast<int>(std::min<uint32_t>(storedCount, 4096));
+  }
+  for (int index = 0; index < faceCount; index++) {
+    auto typeface = tgfx::Typeface::MakeFromPath(fontFile, index);
+    if (typeface == nullptr) {
+      continue;
+    }
+    faces.push_back({index, typeface->fontFamily(), typeface->fontStyle()});
+  }
+  return faces;
+}
+
+static void PrintFaces(const std::vector<FontFaceEntry>& faces, bool jsonOutput) {
+  if (jsonOutput) {
+    std::cout << "[";
+    for (size_t i = 0; i < faces.size(); i++) {
+      if (i > 0) {
+        std::cout << ",";
+      }
+      std::cout << "{\"index\":" << faces[i].index << ",\"family\":\""
+                << EscapeJson(faces[i].family) << "\",\"style\":\"" << EscapeJson(faces[i].style)
+                << "\"}";
+    }
+    std::cout << "]\n";
+    return;
+  }
+  for (const auto& face : faces) {
+    std::cout << face.index << "\t" << face.family << "\t" << face.style << "\n";
+  }
+}
+
 int RunFont(int argc, char* argv[]) {
   if (argc < 2) {
     PrintFontUsage();
@@ -112,7 +171,7 @@ int RunFont(int argc, char* argv[]) {
     return 1;
   }
 
-  FontOptions options = {};
+  FontQueryOptions options = {};
   int i = 1;
   while (i < argc) {
     std::string arg = argv[i];
@@ -120,6 +179,8 @@ int RunFont(int argc, char* argv[]) {
       options.fontFile = argv[++i];
     } else if (arg == "--name" && i + 1 < argc) {
       options.fontName = argv[++i];
+    } else if (arg == "--list-faces" && i + 1 < argc) {
+      options.listFacesFile = argv[++i];
     } else if (arg == "--size" && i + 1 < argc) {
       char* endPtr = nullptr;
       options.fontSize = strtof(argv[++i], &endPtr);
@@ -145,6 +206,11 @@ int RunFont(int argc, char* argv[]) {
     i++;
   }
 
+  auto listFaces = !options.listFacesFile.empty();
+  if (listFaces && (options.listMode || !options.fontFile.empty() || !options.fontName.empty())) {
+    std::cerr << "pagx font: --list-faces cannot be combined with --file, --name or --list\n";
+    return 1;
+  }
   if (options.listMode && (!options.fontFile.empty() || !options.fontName.empty())) {
     std::cerr << "pagx font: --list cannot be combined with --file or --name\n";
     return 1;
@@ -153,8 +219,8 @@ int RunFont(int argc, char* argv[]) {
     std::cerr << "pagx font: --file and --name are mutually exclusive\n";
     return 1;
   }
-  if (!options.listMode && options.fontFile.empty() && options.fontName.empty()) {
-    std::cerr << "pagx font: either --file, --name, or --list is required\n";
+  if (!options.listMode && !listFaces && options.fontFile.empty() && options.fontName.empty()) {
+    std::cerr << "pagx font: either --file, --name, --list-faces, or --list is required\n";
     return 1;
   }
 
@@ -166,6 +232,16 @@ int RunFont(int argc, char* argv[]) {
     } else {
       FormatFontListText(entries);
     }
+    return 0;
+  }
+
+  if (listFaces) {
+    auto faces = EnumerateFaces(options.listFacesFile);
+    if (faces.empty()) {
+      std::cerr << "pagx font: failed to load font file '" << options.listFacesFile << "'\n";
+      return 1;
+    }
+    PrintFaces(faces, options.jsonOutput);
     return 0;
   }
 

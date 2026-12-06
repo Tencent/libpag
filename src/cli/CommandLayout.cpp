@@ -77,6 +77,7 @@ struct LayoutOptions {
   int depth = 0;
   bool jsonOutput = false;
   bool renderBounds = false;
+  FontOptions fontOptions = {};
 };
 
 // ============================================================================
@@ -357,22 +358,31 @@ std::string GenerateLayoutXml(const PAGXDocument* doc, const Layer* targetLayer)
 // ============================================================================
 
 static void PrintUsage() {
-  std::cout << "Usage: pagx layout [options] <file.pagx>\n"
-            << "\n"
-            << "Display layout structure of a PAGX file in XML format. Outputs the full\n"
-            << "layout tree with bounds (x,y,width,height) for all Layers and elements.\n"
-            << "Bounds keep up to 3 decimals.\n"
-            << "\n"
-            << "Options:\n"
-            << "  --id <id>             Limit scope to the Layer with the specified id\n"
-            << "  --xpath <expr>        Limit scope to Layers matched by XPath expression\n"
-            << "  --depth <n>           Limit Layer nesting depth (0 or negative = unlimited)\n"
-            << "  --json                Output all Layers and elements as a JSON node list in\n"
-            << "                        document order, with bounds in document coordinates.\n"
-            << "                        Cannot be combined with --id, --xpath or --depth\n"
-            << "  --render-bounds       With --json, also output the rendered pixel bounds of\n"
-            << "                        each Layer (including stroke, shadows, and blur)\n"
-            << "  -h, --help            Show this help message\n";
+  std::cout
+      << "Usage: pagx layout [options] <file.pagx>\n"
+      << "\n"
+      << "Display layout structure of a PAGX file in XML format. Outputs the full\n"
+      << "layout tree with bounds (x,y,width,height) for all Layers and elements.\n"
+      << "Bounds keep up to 3 decimals.\n"
+      << "\n"
+      << "Options:\n"
+      << "  --id <id>             Limit scope to the Layer with the specified id\n"
+      << "  --xpath <expr>        Limit scope to Layers matched by XPath expression\n"
+      << "  --depth <n>           Limit Layer nesting depth (0 or negative = unlimited)\n"
+      << "  --json                Output all Layers and elements as a JSON node list in\n"
+      << "                        document order, with bounds in document coordinates.\n"
+      << "                        Cannot be combined with --id, --xpath or --depth\n"
+      << "  --render-bounds       With --json, also output the rendered pixel bounds of\n"
+      << "                        each Layer (including stroke, shadows, and blur)\n"
+      << "  --font <path[#index]> Register a font file, optionally selecting a face of a TTC\n"
+         "                        collection (can be specified multiple times)\n"
+      << "  --font-key <family|style>\n"
+         "                        Register the preceding --font under this key instead of\n"
+         "                        the names stored in the file; the style may be empty\n"
+      << "  --fallback <path[#index]|name>\n"
+         "                        Add a fallback font file or system font name (can be\n"
+         "                        specified multiple times)\n"
+      << "  -h, --help            Show this help message\n";
 }
 
 static int ParseOptions(int argc, char* argv[], LayoutOptions* opts) {
@@ -399,6 +409,11 @@ static int ParseOptions(int argc, char* argv[], LayoutOptions* opts) {
       opts->jsonOutput = true;
     } else if (strcmp(argv[i], "--render-bounds") == 0) {
       opts->renderBounds = true;
+    } else if (strcmp(argv[i], "--font") == 0 || strcmp(argv[i], "--font-key") == 0 ||
+               strcmp(argv[i], "--fallback") == 0) {
+      if (opts->fontOptions.ParseArgument(argc, argv, &i, "pagx layout") < 0) {
+        return 2;
+      }
     } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
       PrintUsage();
       return -1;
@@ -444,7 +459,18 @@ int RunLayout(int argc, char* argv[]) {
     return 1;
   }
 
-  document->applyLayout();
+  // Without font arguments the document keeps its own font configuration (an imported document may
+  // carry a font stack). Passing any replaces it, matching how pagx render builds its config.
+  if (opts.fontOptions.fonts.empty() && opts.fontOptions.fallbacks.empty()) {
+    document->applyLayout();
+  } else {
+    FontConfig fontConfig = {};
+    if (!LoadFontConfig(&fontConfig, opts.fontOptions.fonts, opts.fontOptions.fallbacks,
+                        "pagx layout")) {
+      return 1;
+    }
+    document->applyLayout(&fontConfig);
+  }
 
   if (opts.jsonOutput) {
     return PrintLayoutJson(document.get(), opts.renderBounds);

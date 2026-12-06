@@ -17,6 +17,7 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -40,6 +41,7 @@
 #include "pagx/PAGXDocument.h"
 #include "pagx/PAGXExporter.h"
 #include "pagx/PAGXImporter.h"
+#include "pagx/SystemFonts.h"
 #include "pagx/nodes/Font.h"
 #include "pagx/nodes/Group.h"
 #include "pagx/nodes/Image.h"
@@ -99,6 +101,34 @@ static bool CompareRenderedImage(const std::string& imagePath, const std::string
     return false;
   }
   return Baseline::Compare(pixmap, key);
+}
+
+// True when both image files decode to bitmaps with identical dimensions and pixels.
+static bool ImagesHaveSamePixels(const std::string& pathA, const std::string& pathB) {
+  auto codecA = ImageCodec::MakeFrom(pathA);
+  auto codecB = ImageCodec::MakeFrom(pathB);
+  if (codecA == nullptr || codecB == nullptr) {
+    return false;
+  }
+  if (codecA->width() != codecB->width() || codecA->height() != codecB->height()) {
+    return false;
+  }
+  Bitmap bitmapA(codecA->width(), codecA->height(), false, false);
+  Bitmap bitmapB(codecB->width(), codecB->height(), false, false);
+  if (bitmapA.isEmpty() || bitmapB.isEmpty()) {
+    return false;
+  }
+  Pixmap pixmapA(bitmapA);
+  Pixmap pixmapB(bitmapB);
+  if (!codecA->readPixels(pixmapA.info(), pixmapA.writablePixels()) ||
+      !codecB->readPixels(pixmapB.info(), pixmapB.writablePixels())) {
+    return false;
+  }
+  if (pixmapA.rowBytes() != pixmapB.rowBytes()) {
+    return false;
+  }
+  auto byteCount = static_cast<size_t>(pixmapA.rowBytes()) * static_cast<size_t>(pixmapA.height());
+  return memcmp(pixmapA.pixels(), pixmapB.pixels(), byteCount) == 0;
 }
 
 static bool RenderAndCompare(std::vector<std::string> args, const std::string& key) {
@@ -733,6 +763,179 @@ CLI_TEST(PAGXCliTest, Font_UnknownSubcommand) {
   std::cerr.rdbuf(oldCerr);
   EXPECT_NE(ret, 0);
   EXPECT_NE(capturedErr.str().find("pagx font: unknown subcommand 'xyz'"), std::string::npos);
+}
+
+//==============================================================================
+// Font key and font file index tests
+//==============================================================================
+
+CLI_TEST(PAGXCliTest, Font_ListFaces) {
+  auto fontPath = ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf");
+  StreamCapture capture(std::cout);
+  auto ret = CallRun(pagx::cli::RunFont, {"font", "--list-faces", fontPath});
+  auto output = capture.str();
+  EXPECT_EQ(ret, 0);
+  ASSERT_FALSE(output.empty());
+  EXPECT_EQ(output.find("0\t"), 0u) << output;
+  EXPECT_NE(output.find("Noto Sans SC"), std::string::npos) << output;
+  EXPECT_NE(output.find("Regular"), std::string::npos) << output;
+  // A single-face font lists exactly one line.
+  EXPECT_EQ(output.find('\n'), output.size() - 1) << output;
+}
+
+CLI_TEST(PAGXCliTest, Font_ListFacesJson) {
+  auto fontPath = ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf");
+  StreamCapture capture(std::cout);
+  auto ret = CallRun(pagx::cli::RunFont, {"font", "--list-faces", fontPath, "--json"});
+  auto output = capture.str();
+  EXPECT_EQ(ret, 0);
+  auto json = nlohmann::json::parse(output, nullptr, false);
+  ASSERT_FALSE(json.is_discarded());
+  ASSERT_TRUE(json.is_array());
+  ASSERT_EQ(json.size(), 1u);
+  EXPECT_EQ(json[0]["index"], 0);
+  EXPECT_NE(json[0]["family"].get<std::string>().find("Noto Sans SC"), std::string::npos);
+  EXPECT_FALSE(json[0]["style"].get<std::string>().empty());
+}
+
+CLI_TEST(PAGXCliTest, Font_ListFacesTtc) {
+  auto location = pagx::SystemFonts::FindFont("PingFang SC", "Semibold");
+  if (location.path.empty()) {
+    GTEST_SKIP() << "PingFang SC Semibold is not installed";
+  }
+  StreamCapture capture(std::cout);
+  auto ret = CallRun(pagx::cli::RunFont, {"font", "--list-faces", location.path});
+  auto output = capture.str();
+  EXPECT_EQ(ret, 0);
+  auto expected = std::to_string(location.ttcIndex) + "\tPingFang SC\tSemibold";
+  EXPECT_NE(output.find(expected), std::string::npos) << output;
+}
+
+CLI_TEST(PAGXCliTest, Font_ListFacesErrors) {
+  {
+    StreamCapture capture(std::cerr);
+    auto ret = CallRun(pagx::cli::RunFont, {"font", "--list-faces", "nonexistent.ttc"});
+    EXPECT_NE(ret, 0);
+  }
+  {
+    StreamCapture capture(std::cerr);
+    auto ret = CallRun(pagx::cli::RunFont, {"font", "--list-faces", "x.ttf", "--file", "y.ttf"});
+    EXPECT_NE(ret, 0);
+  }
+}
+
+CLI_TEST(PAGXCliTest, FontKey_RendersLikeNativeFamily) {
+  auto fontPath = ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf");
+  auto aliasOutput = TempDir() + "/font_key_alias.png";
+  auto nativeOutput = TempDir() + "/font_key_native.png";
+  auto aliasRet =
+      CallRun(pagx::cli::RunRender, {"render", "-o", aliasOutput, "--font", fontPath, "--font-key",
+                                     "PAGX Alias|Regular", TestResourcePath("font_alias.pagx")});
+  auto nativeRet = CallRun(pagx::cli::RunRender, {"render", "-o", nativeOutput, "--font", fontPath,
+                                                  TestResourcePath("font_native.pagx")});
+  EXPECT_EQ(aliasRet, 0);
+  EXPECT_EQ(nativeRet, 0);
+  EXPECT_TRUE(ImagesHaveSamePixels(aliasOutput, nativeOutput));
+}
+
+CLI_TEST(PAGXCliTest, FontKey_EmptyStyle) {
+  auto fontPath = ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf");
+  auto aliasOutput = TempDir() + "/font_key_empty_style.png";
+  auto nativeOutput = TempDir() + "/font_key_empty_style_native.png";
+  auto aliasRet =
+      CallRun(pagx::cli::RunRender, {"render", "-o", aliasOutput, "--font", fontPath, "--font-key",
+                                     "PAGX Alias|", TestResourcePath("font_alias.pagx")});
+  auto nativeRet = CallRun(pagx::cli::RunRender, {"render", "-o", nativeOutput, "--font", fontPath,
+                                                  TestResourcePath("font_native.pagx")});
+  EXPECT_EQ(aliasRet, 0);
+  EXPECT_EQ(nativeRet, 0);
+  EXPECT_TRUE(ImagesHaveSamePixels(aliasOutput, nativeOutput));
+}
+
+CLI_TEST(PAGXCliTest, FontKey_RequiresSeparator) {
+  auto fontPath = ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf");
+  auto outputPath = TempDir() + "/font_key_no_separator.png";
+  StreamCapture capture(std::cerr);
+  auto ret =
+      CallRun(pagx::cli::RunRender, {"render", "-o", outputPath, "--font", fontPath, "--font-key",
+                                     "PAGX Alias", TestResourcePath("font_alias.pagx")});
+  EXPECT_EQ(ret, 2);
+}
+
+CLI_TEST(PAGXCliTest, FontKey_RequiresPrecedingFont) {
+  auto outputPath = TempDir() + "/font_key_no_font.png";
+  StreamCapture capture(std::cerr);
+  auto ret =
+      CallRun(pagx::cli::RunRender, {"render", "-o", outputPath, "--font-key", "PAGX Alias|Regular",
+                                     TestResourcePath("font_alias.pagx")});
+  EXPECT_EQ(ret, 2);
+}
+
+CLI_TEST(PAGXCliTest, FontKey_IgnoredByLegacyPipeline) {
+  auto fontPath = ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf");
+  auto inputPath = ProjectPath::Absolute("resources/compare/nulllayer.pag");
+  auto outputPath = TempDir() + "/font_key_legacy.png";
+  StreamCapture capture(std::cerr);
+  auto ret =
+      CallRun(pagx::cli::RunRender, {"render", "--legacy", "-o", outputPath, "--font", fontPath,
+                                     "--font-key", "PAGX Alias|Regular", inputPath});
+  EXPECT_EQ(ret, 0);
+  EXPECT_NE(capture.str().find("--font-key is not supported by the legacy pipeline"),
+            std::string::npos);
+}
+
+CLI_TEST(PAGXCliTest, Font_TtcIndexSelectsFace) {
+  auto semibold = pagx::SystemFonts::FindFont("PingFang SC", "Semibold");
+  auto regular = pagx::SystemFonts::FindFont("PingFang SC", "Regular");
+  if (semibold.path.empty() || regular.path.empty() || semibold.path != regular.path ||
+      semibold.ttcIndex == regular.ttcIndex) {
+    GTEST_SKIP() << "PingFang SC Semibold and Regular are not two faces of one collection";
+  }
+  auto inputPath = TestResourcePath("font_ttc_face.pagx");
+  auto semiboldOutput = TempDir() + "/font_ttc_semibold.png";
+  auto regularOutput = TempDir() + "/font_ttc_regular.png";
+  auto semiboldRet = CallRun(pagx::cli::RunRender,
+                             {"render", "-o", semiboldOutput, "--font",
+                              semibold.path + "#" + std::to_string(semibold.ttcIndex), inputPath});
+  auto regularRet = CallRun(pagx::cli::RunRender,
+                            {"render", "-o", regularOutput, "--font",
+                             regular.path + "#" + std::to_string(regular.ttcIndex), inputPath});
+  EXPECT_EQ(semiboldRet, 0);
+  EXPECT_EQ(regularRet, 0);
+  EXPECT_FALSE(ImagesHaveSamePixels(semiboldOutput, regularOutput));
+  // --fallback accepts the same "<path>#<ttcIndex>" form and registers the selected face.
+  auto fallbackOutput = TempDir() + "/font_ttc_semibold_fallback.png";
+  auto fallbackRet = CallRun(pagx::cli::RunRender,
+                             {"render", "-o", fallbackOutput, "--fallback",
+                              semibold.path + "#" + std::to_string(semibold.ttcIndex), inputPath});
+  EXPECT_EQ(fallbackRet, 0);
+  EXPECT_TRUE(ImagesHaveSamePixels(semiboldOutput, fallbackOutput));
+}
+
+CLI_TEST(PAGXCliTest, Font_InvalidTtcIndex) {
+  auto fontPath = ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf");
+  auto outputPath = TempDir() + "/font_bad_index.png";
+  StreamCapture capture(std::cerr);
+  auto ret = CallRun(pagx::cli::RunRender, {"render", "-o", outputPath, "--font", fontPath + "#x",
+                                            TestResourcePath("font_alias.pagx")});
+  EXPECT_EQ(ret, 2);
+}
+
+CLI_TEST(PAGXCliTest, Verify_ForwardsFontOptions) {
+  auto fontPath = ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf");
+  auto inputPath = CopyToTemp("font_alias.pagx", "verify_font_alias.pagx");
+  auto renderOutput = TempDir() + "/verify_font_alias_render.png";
+  auto renderRet = CallRun(pagx::cli::RunRender, {"render", "-o", renderOutput, "--font", fontPath,
+                                                  "--font-key", "PAGX Alias|Regular", inputPath});
+  EXPECT_EQ(renderRet, 0);
+  // verify writes its screenshot into the current directory, so run it from the output directory.
+  auto previousDir = std::filesystem::current_path();
+  std::filesystem::current_path(TempDir());
+  auto ret = CallRun(pagx::cli::RunVerify, {"verify", "--skip-layout", "--font", fontPath,
+                                            "--font-key", "PAGX Alias|Regular", inputPath});
+  std::filesystem::current_path(previousDir);
+  EXPECT_EQ(ret, 0);
+  EXPECT_TRUE(ImagesHaveSamePixels(TempDir() + "/verify_font_alias.png", renderOutput));
 }
 
 CLI_TEST(PAGXCliTest, FontEmbed_Retired_PrintsRedirectError) {
@@ -2924,6 +3127,14 @@ CLI_TEST(PAGXCliTest, Layout_JsonInvisibleAndComposition) {
     EXPECT_NE(id, "badgeBackground");
     EXPECT_NE(id, "badgeDot");
   }
+}
+
+CLI_TEST(PAGXCliTest, Layout_FontKey) {
+  auto fontPath = ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf");
+  auto alias = CaptureLayoutJson("font_alias.pagx",
+                                 {"--font", fontPath, "--font-key", "PAGX Alias|Regular"});
+  auto native = CaptureLayoutJson("font_native.pagx", {"--font", fontPath});
+  EXPECT_EQ(alias, native);
 }
 
 CLI_TEST(PAGXCliTest, Layout_XmlFloat) {
