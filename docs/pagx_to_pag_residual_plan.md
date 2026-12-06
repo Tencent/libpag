@@ -86,7 +86,9 @@
   改善 6 个：motiontile 0.15→**0.00**、motiontile_blur 0.17→**0.00**、corner_pin_scale 1.30→0.42、
   cornerpin 0.25→0.18、fastblur_norepeat 0.14→0.07、ImageLayerBounds 3/7→4/7；
   轻微变差 4 个：DropShadow 0.06→0.07（max 92→170）、DisplacementMap 0.02→0.03、
-  LogoMipmap 0.30→0.32、cornerpin-bulge 0.35→0.36。
+  LogoMipmap 0.30→0.32、cornerpin-bulge 0.35→0.36。复查 DropShadow：它的 5 次离屏尺度是
+  1.0 x4 + **0.99999994** x1，吸附把最后那个浮点误差值改成精确 1.0，导致离屏像素网格差 1px，
+  maxDelta 92→170 是这 1px 的放大效应（0.99999994 的基线值属于偶然偏低），不是策略错误。
   若同时实现 Image 钳制与 CornerPin 系数，corner_pin_scale 也会归零，预计 106→**109** clean。
 
 - **实现成本**：需要把 legacy 的整套滤镜输入尺度策略搬进 tgfx（各 effect 的 getMaxScaleFactor、
