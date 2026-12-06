@@ -20,6 +20,7 @@
 
 #ifdef PAG_BUILD_PAGX
 
+#include "PAGXRuntime.h"
 #include "tgfx/core/Surface.h"
 #include "tgfx/gpu/Context.h"
 #include "tgfx/gpu/opengl/egl/EGLDevice.h"
@@ -40,9 +41,12 @@ WindowDrawable::WindowDrawable(ANativeWindow* window, std::shared_ptr<tgfx::EGLD
     : nativeWindow(window), sharedDevice(std::move(device)) {
   cachedWidth = ANativeWindow_getWidth(nativeWindow);
   cachedHeight = ANativeWindow_getHeight(nativeWindow);
+  deviceGeneration = PAGXRuntime::Get().generation();
+  PAGXRuntime::Get().registerWindow(this);
 }
 
 WindowDrawable::~WindowDrawable() {
+  PAGXRuntime::Get().unregisterWindow(this);
   // The EGLWindow owns the window surface, while the base class may still hold a tgfx::Surface
   // created from it. Drop the surface first so the window can destroy its EGLSurface safely.
   surface = nullptr;
@@ -109,8 +113,29 @@ void WindowDrawable::resize(int width, int height) {
   cachedHeight = height;
 }
 
+void WindowDrawable::invalidate() {
+  surface = nullptr;
+  window = nullptr;
+  needsRedraw = true;
+}
+
+bool WindowDrawable::consumeRedraw() {
+  auto result = needsRedraw;
+  needsRedraw = false;
+  return result;
+}
+
 tgfx::Context* WindowDrawable::lockContext() {
-  if (window == nullptr) {
+  auto& runtime = PAGXRuntime::Get();
+  if (deviceGeneration != runtime.generation()) {
+    // The shared device was replaced after a context loss. The surface and the window belong to
+    // the old device, so both have to be recreated from the new one.
+    freeSurface();
+    window = nullptr;
+    sharedDevice = runtime.currentDevice();
+    deviceGeneration = runtime.generation();
+  }
+  if (window == nullptr && sharedDevice != nullptr) {
     window = tgfx::EGLWindow::MakeFrom(nativeWindow, sharedDevice);
   }
   return window != nullptr ? window->lockContext() : nullptr;

@@ -123,8 +123,12 @@ NSString* FindSystemFontPath(NSString* family, NSString* style, int* ttcIndex) {
     auto count = CFArrayGetCount(descriptors);
     for (CFIndex i = 0; i < count; i++) {
       auto face = (CTFontDescriptorRef)CFArrayGetValueAtIndex(descriptors, i);
-      auto faceName =
-          (NSString*)CFBridgingRelease(CTFontDescriptorCopyAttribute(face, kCTFontNameAttribute));
+      auto faceFont = CTFontCreateWithFontDescriptor(face, 0, nullptr);
+      if (faceFont == nullptr) {
+        continue;
+      }
+      auto faceName = (NSString*)CFBridgingRelease(CTFontCopyPostScriptName(faceFont));
+      CFRelease(faceFont);
       if (faceName != nil && [faceName isEqualToString:postScriptName]) {
         *ttcIndex = static_cast<int>(i);
         break;

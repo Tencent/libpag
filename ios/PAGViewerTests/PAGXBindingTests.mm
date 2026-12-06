@@ -18,11 +18,15 @@
 
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
+#import <UIKit/UIKit.h>
 #import <XCTest/XCTest.h>
+#import <mach/mach.h>
 
 #import "PAGXFonts.h"
+#import "PAGXImage.h"
 #import "PAGXRenderTarget.h"
 #import "PAGXScene.h"
+#import "PAGXViewModel.h"
 
 namespace {
 
@@ -37,14 +41,41 @@ int ChannelDiff(const uint8_t* first, const uint8_t* second) {
   return result;
 }
 
+const uint8_t* PixelAt(NSData* data, int width, int x, int y) {
+  return static_cast<const uint8_t*>(data.bytes) + (static_cast<size_t>(y) * width + x) * 4;
+}
+
+UIImage* MakeSolidImage(UIColor* color) {
+  UIGraphicsImageRendererFormat* format = [UIGraphicsImageRendererFormat defaultFormat];
+  format.scale = 1;
+  UIGraphicsImageRenderer* renderer =
+      [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(4, 4) format:format];
+  return [renderer imageWithActions:^(UIGraphicsImageRendererContext* context) {
+    [color setFill];
+    [context fillRect:CGRectMake(0, 0, 4, 4)];
+  }];
+}
+
+uint64_t CurrentFootprint() {
+  task_vm_info_data_t info = {};
+  mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+  if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) !=
+      KERN_SUCCESS) {
+    return 0;
+  }
+  return info.phys_footprint;
+}
+
 }  // namespace
 
 /**
  * A CAMetalLayer that keeps the last drawable handed to tgfx so the test can read it back after
- * presentation.
+ * presentation. It also counts the drawables requested, which tells the background test whether
+ * the render queue submitted anything.
  */
 @interface PAGXTestMetalLayer : CAMetalLayer
 @property(strong) id<CAMetalDrawable> lastDrawable;
+@property(assign) NSInteger drawableCount;
 @end
 
 @implementation PAGXTestMetalLayer
@@ -52,6 +83,7 @@ int ChannelDiff(const uint8_t* first, const uint8_t* second) {
 - (id<CAMetalDrawable>)nextDrawable {
   id<CAMetalDrawable> drawable = [super nextDrawable];
   self.lastDrawable = drawable;
+  self.drawableCount += 1;
   return drawable;
 }
 
@@ -64,7 +96,16 @@ int ChannelDiff(const uint8_t* first, const uint8_t* second) {
 
 + (void)setUp {
   [super setUp];
-  [PAGXFonts registerSystemFamily:@"PingFang SC" style:@"Regular"];
+  NSURL* fontURL = [[NSBundle bundleForClass:[PAGXBindingTests class]]
+      URLForResource:@"NotoSansSC-Regular"
+       withExtension:@"otf"];
+  XCTAssertNotNil(fontURL);
+  if (fontURL != nil) {
+    XCTAssertTrue([PAGXFonts registerPath:fontURL.path
+                                 ttcIndex:0
+                                   family:@"Noto Sans CJK SC"
+                                    style:@"Regular"]);
+  }
 }
 
 - (void)setUp {
@@ -72,15 +113,19 @@ int ChannelDiff(const uint8_t* first, const uint8_t* second) {
   self.continueAfterFailure = NO;
 }
 
-- (PAGXScene*)loadScene {
-  NSURL* url = [[NSBundle bundleForClass:[PAGXBindingTests class]] URLForResource:@"binding"
+- (PAGXScene*)loadSceneNamed:(NSString*)name width:(CGFloat)width height:(CGFloat)height {
+  NSURL* url = [[NSBundle bundleForClass:[PAGXBindingTests class]] URLForResource:name
                                                                     withExtension:@"pagx"];
   XCTAssertNotNil(url);
   auto scene = [PAGXScene sceneWithPath:url.path];
   XCTAssertNotNil(scene);
-  XCTAssertEqualWithAccuracy(scene.width, TestWidth, 0.5);
-  XCTAssertEqualWithAccuracy(scene.height, TestHeight, 0.5);
+  XCTAssertEqualWithAccuracy(scene.width, width, 0.5);
+  XCTAssertEqualWithAccuracy(scene.height, height, 0.5);
   return scene;
+}
+
+- (PAGXScene*)loadScene {
+  return [self loadSceneNamed:@"binding" width:TestWidth height:TestHeight];
 }
 
 - (PAGXTestMetalLayer*)makeLayer:(CGSize)size {
@@ -193,6 +238,274 @@ destinationBytesPerImage:width * height * 4];
     [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
   }
   XCTFail(@"Timed out waiting for a %dpx drawable.", width);
+}
+
+- (void)waitForDrawableCount:(PAGXTestMetalLayer*)layer
+                     minimum:(NSInteger)minimum
+                     timeout:(NSTimeInterval)timeout {
+  NSTimeInterval deadline = [NSDate date].timeIntervalSinceNow + timeout;
+  while ([NSDate date].timeIntervalSinceNow < deadline) {
+    if (layer.drawableCount >= minimum) {
+      return;
+    }
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+  }
+  XCTFail(@"Timed out waiting for %ld drawables.", static_cast<long>(minimum));
+}
+
+- (void)assertPixels:(NSData*)data
+               width:(int)width
+                   x:(int)x
+                   y:(int)y
+                   r:(int)r
+                   g:(int)g
+                   b:(int)b
+                   a:(int)a {
+  XCTAssertNotNil(data);
+  auto pixel = PixelAt(data, width, x, y);
+  XCTAssertEqualWithAccuracy(pixel[0], r, 1, @"Red at (%d, %d).", x, y);
+  XCTAssertEqualWithAccuracy(pixel[1], g, 1, @"Green at (%d, %d).", x, y);
+  XCTAssertEqualWithAccuracy(pixel[2], b, 1, @"Blue at (%d, %d).", x, y);
+  XCTAssertEqualWithAccuracy(pixel[3], a, 1, @"Alpha at (%d, %d).", x, y);
+}
+
+- (BOOL)textRegionDiffers:(NSData*)first second:(NSData*)second width:(int)width {
+  int firstVisible = 0;
+  int secondVisible = 0;
+  BOOL differs = NO;
+  for (int y = 80; y < 120; y++) {
+    for (int x = 0; x < width; x++) {
+      auto firstPixel = PixelAt(first, width, x, y);
+      auto secondPixel = PixelAt(second, width, x, y);
+      if (firstPixel[3] != 0) {
+        firstVisible++;
+      }
+      if (secondPixel[3] != 0) {
+        secondVisible++;
+      }
+      if (ChannelDiff(firstPixel, secondPixel) > 0) {
+        differs = YES;
+      }
+    }
+  }
+  return firstVisible > 0 && secondVisible > 0 && differs;
+}
+
+- (void)assertAlpha:(NSData*)data width:(int)width x:(int)x y:(int)y alpha:(int)alpha {
+  XCTAssertNotNil(data);
+  auto pixel = PixelAt(data, width, x, y);
+  XCTAssertEqualWithAccuracy(pixel[3], alpha, 1, @"Alpha at (%d, %d).", x, y);
+}
+
+- (void)testValues {
+  // Start from a clean GPU state: the simulator's Metal backend fails to build the offscreen
+  // compositing pipeline while a shared window device from an earlier test is still alive.
+  [PAGXRenderTarget trimMemory];
+  auto scene = [self loadScene];
+  auto target = [[PAGXRenderTarget alloc] initWithScene:scene];
+  XCTAssertNotNil(target);
+  auto initial =
+      [self snapshotPixels:[target snapshotWithSize:CGSizeMake(TestWidth, TestHeight)]];
+  XCTAssertNotNil(initial);
+  [self assertPixels:initial width:TestWidth x:20 y:20 r:255 g:0 b:0 a:255];
+  [self assertPixels:initial width:TestWidth x:60 y:20 r:0 g:255 b:0 a:255];
+  [self assertPixels:initial width:TestWidth x:100 y:20 r:0 g:0 b:255 a:255];
+  [self assertAlpha:initial width:TestWidth x:140 y:20 alpha:0];
+  [self assertPixels:initial width:TestWidth x:20 y:60 r:0 g:0 b:255 a:255];
+
+  PAGXViewModel* viewModel = scene.viewModel;
+  XCTAssertNotNil(viewModel);
+  XCTAssertEqual(viewModel.propertyNames.count, static_cast<NSUInteger>(6));
+  XCTAssertEqual([viewModel propertyTypeForName:@"tint"], PAGXValueTypeColor);
+  XCTAssertEqual([viewModel propertyTypeForName:@"opacity"], PAGXValueTypeNumber);
+  XCTAssertEqual([viewModel propertyTypeForName:@"visible"], PAGXValueTypeBoolean);
+  XCTAssertEqual([viewModel propertyTypeForName:@"fired"], PAGXValueTypeTrigger);
+  XCTAssertEqual([viewModel propertyTypeForName:@"photo"], PAGXValueTypeImage);
+  XCTAssertEqual([viewModel propertyTypeForName:@"title"], PAGXValueTypeString);
+  XCTAssertEqual([viewModel propertyTypeForName:@"missing"], static_cast<PAGXValueType>(0));
+
+  XCTAssertFalse([viewModel setString:@"nope" forName:@"tint"]);
+  XCTAssertFalse([viewModel setNumber:1 forName:@"missing"]);
+
+  auto redPhoto = [PAGXImage imageWithUIImage:MakeSolidImage(UIColor.redColor)];
+  XCTAssertNotNil(redPhoto);
+  XCTAssertTrue([viewModel setColorARGB:0xFF00FF00 forName:@"tint"]);
+  XCTAssertTrue([viewModel setNumber:0 forName:@"opacity"]);
+  XCTAssertTrue([viewModel setBoolean:NO forName:@"visible"]);
+  XCTAssertTrue([viewModel setImage:redPhoto forName:@"photo"]);
+  XCTAssertTrue([viewModel setString:@"Hello PAGX" forName:@"title"]);
+  XCTAssertTrue([viewModel fireTrigger:@"fired"]);
+
+  auto updated =
+      [self snapshotPixels:[target snapshotWithSize:CGSizeMake(TestWidth, TestHeight)]];
+  XCTAssertNotNil(updated);
+  [self assertPixels:updated width:TestWidth x:20 y:20 r:0 g:255 b:0 a:255];
+  [self assertAlpha:updated width:TestWidth x:60 y:20 alpha:0];
+  [self assertAlpha:updated width:TestWidth x:100 y:20 alpha:0];
+  [self assertPixels:updated width:TestWidth x:140 y:20 r:255 g:255 b:0 a:255];
+  [self assertPixels:updated width:TestWidth x:20 y:60 r:255 g:0 b:0 a:255];
+  XCTAssertTrue([self textRegionDiffers:initial second:updated width:TestWidth]);
+
+  XCTAssertTrue([viewModel resetName:@"tint"]);
+  XCTAssertTrue([viewModel resetName:@"opacity"]);
+  XCTAssertTrue([viewModel resetName:@"visible"]);
+  XCTAssertTrue([viewModel resetName:@"photo"]);
+  XCTAssertTrue([viewModel resetName:@"title"]);
+  auto reset = [self snapshotPixels:[target snapshotWithSize:CGSizeMake(TestWidth, TestHeight)]];
+  XCTAssertNotNil(reset);
+  [self assertPixels:reset width:TestWidth x:20 y:20 r:255 g:0 b:0 a:255];
+  [self assertPixels:reset width:TestWidth x:60 y:20 r:0 g:255 b:0 a:255];
+  [self assertPixels:reset width:TestWidth x:100 y:20 r:0 g:0 b:255 a:255];
+  [self assertPixels:reset width:TestWidth x:20 y:60 r:0 g:0 b:255 a:255];
+  [target releaseTarget];
+}
+
+- (void)testHitTest {
+  auto scene = [self loadScene];
+  auto target = [[PAGXRenderTarget alloc] initWithScene:scene];
+  XCTAssertNotNil(target);
+
+  NSArray<PAGXRoleLayer*>* hotspots = [scene layersWithRole:PAGXLayerRoleHotspot];
+  XCTAssertEqual(hotspots.count, static_cast<NSUInteger>(1));
+  XCTAssertEqualObjects(hotspots[0].layerId, @"buttonHotspot");
+  XCTAssertEqual(hotspots[0].role, PAGXLayerRoleHotspot);
+
+  NSArray<PAGXRoleLayer*>* slots = [scene layersWithRole:PAGXLayerRoleSlot];
+  XCTAssertEqual(slots.count, static_cast<NSUInteger>(1));
+  XCTAssertEqualObjects(slots[0].layerId, @"slotLayer");
+  XCTAssertEqual(slots[0].role, PAGXLayerRoleSlot);
+
+  auto hit = [target hitTestHotspotAtPoint:CGPointMake(20, 140)];
+  XCTAssertNotNil(hit);
+  XCTAssertEqualObjects(hit.layerId, @"buttonHotspot");
+  XCTAssertEqual(hit.role, PAGXLayerRoleHotspot);
+  XCTAssertNil([target hitTestHotspotAtPoint:CGPointMake(100, 20)]);
+
+  auto bounds = [target globalLayoutBoundsOfLayer:hit];
+  XCTAssertEqualWithAccuracy(bounds.origin.x, 0, 0.5);
+  XCTAssertEqualWithAccuracy(bounds.origin.y, 120, 0.5);
+  XCTAssertEqualWithAccuracy(bounds.size.width, 40, 0.5);
+  XCTAssertEqualWithAccuracy(bounds.size.height, 40, 0.5);
+  [target releaseTarget];
+}
+
+- (void)testSnapshot {
+  auto scene = [self loadScene];
+  auto target = [[PAGXRenderTarget alloc] initWithScene:scene];
+  XCTAssertNotNil(target);
+  auto first = [self snapshotPixels:[target snapshotWithSize:CGSizeMake(TestWidth, TestHeight)]];
+  auto second = [self snapshotPixels:[target snapshotWithSize:CGSizeMake(TestWidth, TestHeight)]];
+  XCTAssertNotNil(first);
+  XCTAssertNotNil(second);
+  XCTAssertEqualObjects(first, second);
+  [self assertPixels:first width:TestWidth x:20 y:140 r:128 g:128 b:128 a:255];
+  [self assertPixels:first width:TestWidth x:60 y:140 r:0 g:0 b:0 a:0];
+
+  auto layer = [self makeLayer:CGSizeMake(TestWidth, TestHeight)];
+  auto firstFrame = [self expectationWithDescription:@"first frame"];
+  [target setFirstFrameHandler:^{
+    [firstFrame fulfill];
+  }];
+  [target attachMetalLayer:layer];
+  [self waitForExpectations:@[firstFrame] timeout:5];
+  [self waitForDrawable:layer width:TestWidth];
+  [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.3]];
+  auto windowPixels = [self readPixels:layer];
+  XCTAssertNotNil(windowPixels);
+  auto expected =
+      [self snapshotPixels:[target snapshotWithSize:CGSizeMake(TestWidth, TestHeight)]];
+  XCTAssertNotNil(expected);
+  [self assertPixels:expected actual:windowPixels width:TestWidth height:TestHeight];
+  [target releaseTarget];
+}
+
+- (void)testSystemFont {
+  XCTAssertTrue([PAGXFonts registerSystemFamily:@"Helvetica Neue" style:@"Regular"]);
+  XCTAssertFalse([PAGXFonts registerSystemFamily:@"No Such PAGX Family" style:@"Regular"]);
+}
+
+- (void)testBackground {
+  auto scene = [self loadScene];
+  auto layer = [self makeLayer:CGSizeMake(TestWidth, TestHeight)];
+  auto target = [[PAGXRenderTarget alloc] initWithScene:scene];
+  XCTAssertNotNil(target);
+  auto firstFrame = [self expectationWithDescription:@"first frame"];
+  [target setFirstFrameHandler:^{
+    [firstFrame fulfill];
+  }];
+  [target attachMetalLayer:layer];
+  [self waitForExpectations:@[firstFrame] timeout:5];
+  [self waitForDrawable:layer width:TestWidth];
+
+  [[NSNotificationCenter defaultCenter]
+      postNotificationName:UIApplicationDidEnterBackgroundNotification
+                    object:nil];
+  [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.2]];
+  layer.drawableCount = 0;
+  [target setDisplayZoom:1.0f offsetX:4 offsetY:0 renderMode:0];
+  [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.5]];
+  XCTAssertEqual(layer.drawableCount, static_cast<NSInteger>(0),
+                 @"The render queue submitted Metal commands in the background.");
+
+  [[NSNotificationCenter defaultCenter]
+      postNotificationName:UIApplicationWillEnterForegroundNotification
+                    object:nil];
+  [self waitForDrawableCount:layer minimum:1 timeout:5];
+  [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.3]];
+  auto pixels = [self readPixels:layer];
+  XCTAssertNotNil(pixels);
+  [self assertPixels:pixels width:TestWidth x:20 y:20 r:255 g:0 b:0 a:255];
+  [target releaseTarget];
+}
+
+- (void)testSharedDeviceManyViews {
+  const int smallCount = 50;
+  const int wideCount = 5;
+  const int total = smallCount + wideCount;
+  auto smallScene = [self loadSceneNamed:@"icon_island" width:22 height:22];
+  auto wideScene = [self loadSceneNamed:@"wide_island" width:375 height:200];
+  NSMutableArray<PAGXRenderTarget*>* targets = [NSMutableArray arrayWithCapacity:total];
+  NSMutableArray<PAGXTestMetalLayer*>* layers = [NSMutableArray arrayWithCapacity:total];
+  NSMutableArray<XCTestExpectation*>* expectations = [NSMutableArray arrayWithCapacity:total];
+  uint64_t before = CurrentFootprint();
+  for (int i = 0; i < total; i++) {
+    BOOL small = i < smallCount;
+    auto layer = [self makeLayer:small ? CGSizeMake(22, 22) : CGSizeMake(375, 200)];
+    auto target = [[PAGXRenderTarget alloc] initWithScene:small ? smallScene : wideScene];
+    XCTAssertNotNil(target);
+    auto firstFrame = [self expectationWithDescription:@"first frame"];
+    [target setFirstFrameHandler:^{
+      [firstFrame fulfill];
+    }];
+    [target attachMetalLayer:layer];
+    [targets addObject:target];
+    [layers addObject:layer];
+    [expectations addObject:firstFrame];
+  }
+  [self waitForExpectations:expectations timeout:30];
+  XCTAssertEqual([PAGXRenderTarget createdDeviceCount], static_cast<NSInteger>(1));
+  XCTAssertEqual([PAGXRenderTarget attachedWindowCount], static_cast<NSInteger>(total));
+
+  uint64_t after = CurrentFootprint();
+  auto delta = after > before ? after - before : 0;
+  NSLog(@"PAGX shared device: %d windows, footprint grew by %llu bytes in total, "
+        @"%llu bytes per window.",
+        total, delta, delta / static_cast<uint64_t>(total));
+
+  [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.3]];
+  auto icon = [self readPixels:layers[0]];
+  XCTAssertNotNil(icon);
+  [self assertPixels:icon width:22 x:2 y:2 r:255 g:59 b:48 a:255];
+  auto wide = [self readPixels:layers[smallCount]];
+  XCTAssertNotNil(wide);
+  [self assertPixels:wide width:375 x:100 y:80 r:45 g:108 b:223 a:255];
+  [self assertPixels:wide width:375 x:10 y:190 r:255 g:255 b:255 a:255];
+
+  for (PAGXRenderTarget* target in targets) {
+    [target releaseTarget];
+  }
+  [PAGXRenderTarget trimMemory];
+  [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.2]];
 }
 
 - (void)testWindowDraw {

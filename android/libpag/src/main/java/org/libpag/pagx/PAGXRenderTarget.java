@@ -242,6 +242,34 @@ public final class PAGXRenderTarget {
         firstFrameListener = listener;
     }
 
+    /**
+     * Returns the number of shared devices created since the process started and the number of
+     * windows currently attached, for diagnostics and integration tests.
+     */
+    static int[] deviceStats() {
+        return nativeDeviceStats();
+    }
+
+    /**
+     * Returns how many frames this target has drawn into its window.
+     */
+    int drawnFrameCount() {
+        return nativeDrawCount(nativeContext);
+    }
+
+    /**
+     * Simulates a lost EGL context. Every attached window rebuilds its surface and redraws.
+     */
+    static void simulateContextLost() {
+        PAGXRenderThread.post(new Runnable() {
+            @Override
+            public void run() {
+                nativeSimulateContextLost();
+                PAGXRenderThread.requestFrame();
+            }
+        });
+    }
+
     void release() {
         final long handle = nativeContext;
         nativeContext = 0;
@@ -276,7 +304,10 @@ public final class PAGXRenderTarget {
         if ((result & 1) != 0) {
             notifyFirstFrame();
         }
-        return (result & 2) != 0;
+        if ((result & 4) != 0) {
+            PAGXRenderThread.requestFrame();
+        }
+        return (result & 2) != 0 || (result & 4) != 0;
     }
 
     private void notifyFirstFrame() {
@@ -317,6 +348,12 @@ public final class PAGXRenderTarget {
     private static native Bitmap nativeSnapshot(long nativeContext, int width, int height);
 
     private static native int nativeOnFrame(long nativeContext, long deltaMicroseconds);
+
+    private static native int[] nativeDeviceStats();
+
+    private static native int nativeDrawCount(long nativeContext);
+
+    private static native void nativeSimulateContextLost();
 
     private static native void nativeRelease(long nativeContext);
 }

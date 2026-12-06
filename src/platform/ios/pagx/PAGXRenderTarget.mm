@@ -20,6 +20,12 @@
 
 #ifdef PAG_BUILD_PAGX
 
+#import <TargetConditionals.h>
+#if TARGET_OS_IOS
+#import <UIKit/UIKit.h>
+#endif
+
+#include <atomic>
 #include <memory>
 #include "PAGXInternal.h"
 #include "PAGXRuntime.h"
@@ -38,6 +44,7 @@
 namespace {
 
 constexpr int64_t QueryTimeoutMilliseconds = 50;
+constexpr int64_t SnapshotTimeoutMilliseconds = 5000;
 
 pagx::PAGRenderMode ToRenderMode(int renderMode) {
   switch (renderMode) {
@@ -50,7 +57,8 @@ pagx::PAGRenderMode ToRenderMode(int renderMode) {
   }
 }
 
-BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block) {
+BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block,
+                                 int64_t timeoutMilliseconds = QueryTimeoutMilliseconds) {
   auto& runtime = pagx::PAGXRuntime::Get();
   if (runtime.isRenderQueue()) {
     block();
@@ -61,7 +69,7 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block) {
     block();
     dispatch_semaphore_signal(semaphore);
   });
-  auto timeout = dispatch_time(DISPATCH_TIME_NOW, QueryTimeoutMilliseconds * NSEC_PER_MSEC);
+  auto timeout = dispatch_time(DISPATCH_TIME_NOW, timeoutMilliseconds * NSEC_PER_MSEC);
   return dispatch_semaphore_wait(semaphore, timeout) == 0;
 }
 
@@ -77,6 +85,7 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block) {
 @interface PAGXRenderTarget ()
 - (void)drawIfNeeded;
 - (void)handleDisplayLink:(CADisplayLink*)link;
+- (void)handleWillEnterForeground:(NSNotification*)notification;
 - (void)startDisplayLink;
 - (void)stopDisplayLink;
 - (void)asyncDraw;
@@ -86,10 +95,12 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block) {
   std::shared_ptr<pagx::PAGScene> _scene;
   std::shared_ptr<pagx::PAGSurface> _surface;
   std::shared_ptr<pagx::Drawable> _drawable;
+  __weak PAGXScene* _sceneWrapper;
   CAMetalLayer* _metalLayer;
   CADisplayLink* _displayLink;
   PAGXDisplayLinkProxy* _displayLinkProxy;
   void (^_firstFrameHandler)(void);
+  std::atomic<NSInteger> _drawCount;
   BOOL _playing;
   BOOL _needsDraw;
   BOOL _firstFrameDelivered;
@@ -103,9 +114,55 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block) {
       return nil;
     }
     _scene = pagScene;
+    _sceneWrapper = scene;
+    _drawCount.store(0);
+    [scene addRenderTarget:self];
     _needsDraw = YES;
+#if TARGET_OS_IOS
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(handleWillEnterForeground:)
+                                                 name:UIApplicationWillEnterForegroundNotification
+                                               object:nil];
+#endif
   }
   return self;
+}
+
+- (NSInteger)drawCount {
+  return _drawCount.load();
+}
+
++ (NSInteger)createdDeviceCount {
+  return pagx::PAGXRuntime::Get().createdDeviceCount();
+}
+
++ (NSInteger)attachedWindowCount {
+  return pagx::PAGXRuntime::Get().attachedWindowCount();
+}
+
++ (void)trimMemory {
+  auto queue = pagx::PAGXRuntime::Get().renderQueue();
+  auto trim = ^{
+    pagx::PAGXRuntime::Get().trimMemory();
+  };
+  if (pagx::PAGXRuntime::Get().isRenderQueue()) {
+    trim();
+  } else {
+    dispatch_sync(queue, trim);
+  }
+}
+
+- (void)requestDraw {
+  dispatch_async(pagx::PAGXRuntime::Get().renderQueue(), ^{
+    _needsDraw = YES;
+    [self drawIfNeeded];
+  });
+}
+
+- (void)handleWillEnterForeground:(NSNotification*)notification {
+  (void)notification;
+  pagx::PAGXRuntime::Get().setBackgrounded(false);
+  [self requestDraw];
 }
 
 - (void)attachMetalLayer:(CAMetalLayer*)layer {
@@ -275,44 +332,49 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block) {
   if (size.width <= 0 || size.height <= 0) {
     return nil;
   }
+  if (pagx::PAGXRuntime::Get().isBackgrounded()) {
+    return nil;
+  }
   auto width = static_cast<int>(size.width);
   auto height = static_cast<int>(size.height);
   auto scene = _scene;
   __block UIImage* image = nil;
-  auto completed = RunOnRenderQueueWithTimeout(^{
-    if (scene == nullptr) {
-      return;
-    }
-    auto surface = pagx::PAGSurface::MakeOffscreen(width, height);
-    if (surface == nullptr) {
-      return;
-    }
-    if (!scene->draw(surface)) {
-      return;
-    }
-    auto rowBytes = static_cast<size_t>(width) * 4;
-    auto data = [NSMutableData dataWithLength:rowBytes * static_cast<size_t>(height)];
-    if (!surface->readPixels(data.mutableBytes, rowBytes)) {
-      return;
-    }
-    auto colorSpace = CGColorSpaceCreateDeviceRGB();
-    auto provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)data);
-    if (provider == nullptr) {
-      CGColorSpaceRelease(colorSpace);
-      return;
-    }
-    auto cgImage =
-        CGImageCreate(static_cast<size_t>(width), static_cast<size_t>(height), 8, 32, rowBytes,
-                      colorSpace, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big,
-                      provider, nullptr, false, kCGRenderingIntentDefault);
-    CGDataProviderRelease(provider);
-    CGColorSpaceRelease(colorSpace);
-    if (cgImage == nullptr) {
-      return;
-    }
-    image = [UIImage imageWithCGImage:cgImage];
-    CGImageRelease(cgImage);
-  });
+  auto completed = RunOnRenderQueueWithTimeout(
+      ^{
+        if (scene == nullptr) {
+          return;
+        }
+        auto surface = pagx::PAGSurface::MakeOffscreen(width, height);
+        if (surface == nullptr) {
+          return;
+        }
+        if (!scene->draw(surface)) {
+          return;
+        }
+        auto rowBytes = static_cast<size_t>(width) * 4;
+        auto data = [NSMutableData dataWithLength:rowBytes * static_cast<size_t>(height)];
+        if (!surface->readPixels(data.mutableBytes, rowBytes)) {
+          return;
+        }
+        auto colorSpace = CGColorSpaceCreateDeviceRGB();
+        auto provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)data);
+        if (provider == nullptr) {
+          CGColorSpaceRelease(colorSpace);
+          return;
+        }
+        auto cgImage =
+            CGImageCreate(static_cast<size_t>(width), static_cast<size_t>(height), 8, 32, rowBytes,
+                          colorSpace, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big,
+                          provider, nullptr, false, kCGRenderingIntentDefault);
+        CGDataProviderRelease(provider);
+        CGColorSpaceRelease(colorSpace);
+        if (cgImage == nullptr) {
+          return;
+        }
+        image = [UIImage imageWithCGImage:cgImage];
+        CGImageRelease(cgImage);
+      },
+      SnapshotTimeoutMilliseconds);
   return completed ? image : nil;
 }
 
@@ -322,6 +384,9 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block) {
 
 - (void)releaseTarget {
   [self detach];
+  PAGXScene* sceneWrapper = _sceneWrapper;
+  _sceneWrapper = nil;
+  [sceneWrapper removeRenderTarget:self];
   auto queue = pagx::PAGXRuntime::Get().renderQueue();
   auto release = ^{
     _scene = nullptr;
@@ -335,6 +400,12 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block) {
 }
 
 - (void)dealloc {
+#if TARGET_OS_IOS
+  [[NSNotificationCenter defaultCenter] removeObserver:self];
+#endif
+  PAGXScene* sceneWrapper = _sceneWrapper;
+  _sceneWrapper = nil;
+  [sceneWrapper removeRenderTarget:self];
   [_displayLink invalidate];
   __block std::shared_ptr<pagx::PAGScene> scene = _scene;
   __block std::shared_ptr<pagx::PAGSurface> surface = _surface;
@@ -366,12 +437,16 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block) {
   if (_scene == nullptr || _surface == nullptr) {
     return;
   }
+  if (pagx::PAGXRuntime::Get().isBackgrounded()) {
+    return;
+  }
   if (!_needsDraw && !_scene->hasContentChanged()) {
     return;
   }
   if (!_scene->draw(_surface)) {
     return;
   }
+  _drawCount++;
   _needsDraw = NO;
   if (!_firstFrameDelivered) {
     _firstFrameDelivered = YES;
@@ -383,8 +458,14 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block) {
 }
 
 - (void)handleDisplayLink:(CADisplayLink*)link {
+  if (pagx::PAGXRuntime::Get().isBackgrounded()) {
+    return;
+  }
   auto delta = static_cast<int64_t>(link.duration * 1000000.0);
   dispatch_async(pagx::PAGXRuntime::Get().renderQueue(), ^{
+    if (pagx::PAGXRuntime::Get().isBackgrounded()) {
+      return;
+    }
     if (_scene != nullptr) {
       _scene->advanceAndApply(delta);
     }

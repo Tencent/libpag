@@ -83,6 +83,27 @@ PAG_API @interface PAGXRenderTarget : NSObject
 
 - (void)releaseTarget;
 
+/**
+ * Returns how many frames this target has drawn into its window.
+ */
+@property(nonatomic, readonly) NSInteger drawCount;
+
+/**
+ * Returns the number of shared devices created since the process started.
+ */
++ (NSInteger)createdDeviceCount;
+
+/**
+ * Returns the number of windows currently attached to the shared device.
+ */
++ (NSInteger)attachedWindowCount;
+
+/**
+ * Drops cached GPU resources and releases the shared device when no window is attached. Called
+ * when the application receives a memory warning.
+ */
++ (void)trimMemory;
+
 @end
 
 NS_ASSUME_NONNULL_END

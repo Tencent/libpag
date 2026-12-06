@@ -65,6 +65,7 @@ int ToPAGXType(pagx::ViewModelPropertyType type) {
   std::shared_ptr<pagx::PAGViewModel> _viewModel;
   NSArray<NSString*>* _propertyNames;
   std::unordered_map<std::string, int> _types;
+  __weak PAGXScene* _scene;
 }
 
 - (instancetype)initWithViewModel:(std::shared_ptr<pagx::PAGViewModel>)viewModel {
@@ -85,6 +86,10 @@ int ToPAGXType(pagx::ViewModelPropertyType type) {
     _propertyNames = [names copy];
   }
   return self;
+}
+
+- (void)attachScene:(PAGXScene*)scene {
+  _scene = scene;
 }
 
 - (NSArray<NSString*>*)propertyNames {
@@ -114,6 +119,7 @@ int ToPAGXType(pagx::ViewModelPropertyType type) {
     dispatch_async(pagx::PAGXRuntime::Get().renderQueue(), ^{
       pagx::ResetViewModelProperty(viewModel, propertyName);
     });
+    [_scene requestDraw];
     return YES;
   }
   auto data = std::string(value.UTF8String);
@@ -123,6 +129,7 @@ int ToPAGXType(pagx::ViewModelPropertyType type) {
       property->value(data);
     }
   });
+  [_scene requestDraw];
   return YES;
 }
 
@@ -139,6 +146,7 @@ int ToPAGXType(pagx::ViewModelPropertyType type) {
       property->value(data);
     }
   });
+  [_scene requestDraw];
   return YES;
 }
 
@@ -155,6 +163,7 @@ int ToPAGXType(pagx::ViewModelPropertyType type) {
       property->value(data);
     }
   });
+  [_scene requestDraw];
   return YES;
 }
 
@@ -175,6 +184,7 @@ int ToPAGXType(pagx::ViewModelPropertyType type) {
       property->value(color);
     }
   });
+  [_scene requestDraw];
   return YES;
 }
 
@@ -196,6 +206,7 @@ int ToPAGXType(pagx::ViewModelPropertyType type) {
       property->resetToDefault();
     }
   });
+  [_scene requestDraw];
   return YES;
 }
 
@@ -208,6 +219,7 @@ int ToPAGXType(pagx::ViewModelPropertyType type) {
   dispatch_async(pagx::PAGXRuntime::Get().renderQueue(), ^{
     pagx::ResetViewModelProperty(viewModel, propertyName);
   });
+  [_scene requestDraw];
   return YES;
 }
 
@@ -223,6 +235,7 @@ int ToPAGXType(pagx::ViewModelPropertyType type) {
       property->fire();
     }
   });
+  [_scene requestDraw];
   return YES;
 }
 

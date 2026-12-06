@@ -20,6 +20,11 @@
 
 #ifdef PAG_BUILD_PAGX
 
+#import <TargetConditionals.h>
+#if TARGET_OS_IOS
+#import <UIKit/UIKit.h>
+#endif
+
 #ifdef TGFX_USE_METAL
 #include "tgfx/gpu/Context.h"
 #include "tgfx/gpu/metal/MetalDevice.h"
@@ -44,6 +49,17 @@ PAGXRuntime::PAGXRuntime() {
       dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
   queue = dispatch_queue_create("org.libpag.pagx.render", attributes);
   dispatch_queue_set_specific(queue, RenderQueueKey, const_cast<void*>(RenderQueueKey), nullptr);
+#if TARGET_OS_IOS
+  // The flag is set from the notification thread so that a draw already queued on the render
+  // queue cannot slip a Metal submission in after the app entered the background.
+  [[NSNotificationCenter defaultCenter]
+      addObserverForName:UIApplicationDidEnterBackgroundNotification
+                  object:nil
+                   queue:[NSOperationQueue mainQueue]
+              usingBlock:^(__unused NSNotification* notification) {
+                PAGXRuntime::Get().setBackgrounded(true);
+              }];
+#endif
 }
 
 dispatch_queue_t PAGXRuntime::renderQueue() const {
@@ -60,6 +76,9 @@ std::shared_ptr<tgfx::MetalDevice> PAGXRuntime::acquireDevice() {
   std::lock_guard<std::mutex> guard(lock);
   if (device == nullptr) {
     device = tgfx::MetalDevice::Make();
+    if (device != nullptr) {
+      createdDevices++;
+    }
   }
   if (device == nullptr) {
     return nullptr;
@@ -113,6 +132,16 @@ void PAGXRuntime::trimMemory() {
     current->unlock();
   }
 #endif
+}
+
+int PAGXRuntime::createdDeviceCount() const {
+  std::lock_guard<std::mutex> guard(lock);
+  return createdDevices;
+}
+
+int PAGXRuntime::attachedWindowCount() const {
+  std::lock_guard<std::mutex> guard(lock);
+  return windowCount;
 }
 
 }  // namespace pagx

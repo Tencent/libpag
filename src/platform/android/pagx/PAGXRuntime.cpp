@@ -20,6 +20,8 @@
 
 #ifdef PAG_BUILD_PAGX
 
+#include <algorithm>
+#include "WindowDrawable.h"
 #include "tgfx/gpu/Context.h"
 #include "tgfx/gpu/opengl/egl/EGLDevice.h"
 
@@ -30,16 +32,34 @@ PAGXRuntime& PAGXRuntime::Get() {
   return runtime;
 }
 
-std::shared_ptr<tgfx::EGLDevice> PAGXRuntime::acquireDevice() {
+std::shared_ptr<tgfx::EGLDevice> PAGXRuntime::currentDevice() {
   std::lock_guard<std::mutex> guard(lock);
   if (device == nullptr) {
     device = tgfx::EGLDevice::MakeShared();
+    if (device != nullptr) {
+      createdDevices++;
+    }
   }
-  if (device == nullptr) {
-    return nullptr;
-  }
-  windowCount++;
   return device;
+}
+
+std::shared_ptr<tgfx::EGLDevice> PAGXRuntime::acquireDevice() {
+  std::shared_ptr<tgfx::EGLDevice> current = nullptr;
+  {
+    std::lock_guard<std::mutex> guard(lock);
+    if (device == nullptr) {
+      device = tgfx::EGLDevice::MakeShared();
+      if (device != nullptr) {
+        createdDevices++;
+      }
+    }
+    if (device == nullptr) {
+      return nullptr;
+    }
+    windowCount++;
+    current = device;
+  }
+  return current;
 }
 
 void PAGXRuntime::releaseDevice() {
@@ -73,6 +93,70 @@ void PAGXRuntime::trimMemory() {
   if (context != nullptr) {
     context->purgeResourcesUntilMemoryTo(0);
     current->unlock();
+  }
+}
+
+void PAGXRuntime::handleContextLost() {
+  std::vector<WindowDrawable*> attachedWindows = {};
+  {
+    std::lock_guard<std::mutex> guard(lock);
+    if (device == nullptr) {
+      return;
+    }
+    device = nullptr;
+    deviceGeneration++;
+    attachedWindows = windows;
+  }
+  // The windows are only touched on the render thread, which is also the only caller of this
+  // method.
+  for (auto window : attachedWindows) {
+    window->invalidate();
+  }
+}
+
+bool PAGXRuntime::recoverLostDevice() {
+  std::shared_ptr<tgfx::EGLDevice> current = nullptr;
+  {
+    std::lock_guard<std::mutex> guard(lock);
+    current = device;
+  }
+  if (current == nullptr) {
+    return false;
+  }
+  auto context = current->lockContext();
+  if (context != nullptr) {
+    current->unlock();
+    return false;
+  }
+  handleContextLost();
+  return true;
+}
+
+int PAGXRuntime::createdDeviceCount() const {
+  std::lock_guard<std::mutex> guard(lock);
+  return createdDevices;
+}
+
+int PAGXRuntime::attachedWindowCount() const {
+  std::lock_guard<std::mutex> guard(lock);
+  return windowCount;
+}
+
+void PAGXRuntime::registerWindow(WindowDrawable* window) {
+  if (window == nullptr) {
+    return;
+  }
+  std::lock_guard<std::mutex> guard(lock);
+  if (std::find(windows.begin(), windows.end(), window) == windows.end()) {
+    windows.push_back(window);
+  }
+}
+
+void PAGXRuntime::unregisterWindow(WindowDrawable* window) {
+  std::lock_guard<std::mutex> guard(lock);
+  auto result = std::find(windows.begin(), windows.end(), window);
+  if (result != windows.end()) {
+    windows.erase(result);
   }
 }
 

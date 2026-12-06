@@ -22,6 +22,7 @@
 
 #include <vector>
 #include "PAGXInternal.h"
+#include "PAGXRenderTarget.h"
 #include "PAGXRuntime.h"
 #include "pagx/PAGImporter.h"
 #include "pagx/PAGLayer.h"
@@ -64,6 +65,7 @@ pagx::LayerRole ToLayerRole(PAGXLayerRole role) {
   std::shared_ptr<pagx::PAGScene> _scene;
   std::shared_ptr<pagx::PAGViewModel> _viewModel;
   PAGXViewModel* _viewModelWrapper;
+  NSMutableArray<PAGXRenderTarget*>* _renderTargets;
   CGFloat _width;
   CGFloat _height;
 }
@@ -136,6 +138,7 @@ pagx::LayerRole ToLayerRole(PAGXLayerRole role) {
   self = [super init];
   if (self != nil) {
     _document = std::move(document);
+    _renderTargets = [NSMutableArray array];
     _scene = pagx::PAGScene::Make(_document);
     if (_scene == nullptr) {
       return nil;
@@ -145,6 +148,7 @@ pagx::LayerRole ToLayerRole(PAGXLayerRole role) {
     _viewModel = _scene->viewModel();
     if (_viewModel != nullptr) {
       _viewModelWrapper = [[PAGXViewModel alloc] initWithViewModel:_viewModel];
+      [_viewModelWrapper attachScene:self];
     }
   }
   return self;
@@ -198,6 +202,36 @@ pagx::LayerRole ToLayerRole(PAGXLayerRole role) {
 
 - (std::shared_ptr<pagx::PAGViewModel>)pagViewModel {
   return _viewModel;
+}
+
+- (void)addRenderTarget:(PAGXRenderTarget*)target {
+  if (target == nil) {
+    return;
+  }
+  @synchronized(self) {
+    if (![_renderTargets containsObject:target]) {
+      [_renderTargets addObject:target];
+    }
+  }
+}
+
+- (void)removeRenderTarget:(PAGXRenderTarget*)target {
+  if (target == nil) {
+    return;
+  }
+  @synchronized(self) {
+    [_renderTargets removeObject:target];
+  }
+}
+
+- (void)requestDraw {
+  NSArray<PAGXRenderTarget*>* targets = nil;
+  @synchronized(self) {
+    targets = [_renderTargets copy];
+  }
+  for (PAGXRenderTarget* target in targets) {
+    [target requestDraw];
+  }
 }
 
 @end

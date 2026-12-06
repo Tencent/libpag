@@ -84,6 +84,9 @@
 		A96D2705326ADF5B4F959DF2 /* libpag.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = F2BEA12E2B0321F400256135 /* libpag.framework */; };
 		C5C624BB9038E8E23532DD87 /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 8B1AC2B0D9138E9191FDA1EE /* Foundation.framework */; };
 		D0BC9B6FA3B67E31B683DC6A /* binding.pagx in Resources */ = {isa = PBXBuildFile; fileRef = 6039C964F136F4927B17257B /* binding.pagx */; };
+		A21C0DE0F1E2D3C4B5A69788 /* NotoSansSC-Regular.otf in Resources */ = {isa = PBXBuildFile; fileRef = A11C0DE0F1E2D3C4B5A69788 /* NotoSansSC-Regular.otf */; };
+		A41C0DE0F1E2D3C4B5A69788 /* icon_island.pagx in Resources */ = {isa = PBXBuildFile; fileRef = A31C0DE0F1E2D3C4B5A69788 /* icon_island.pagx */; };
+		A61C0DE0F1E2D3C4B5A69788 /* wide_island.pagx in Resources */ = {isa = PBXBuildFile; fileRef = A51C0DE0F1E2D3C4B5A69788 /* wide_island.pagx */; };
 		F2BEA12F2B0321F400256135 /* libpag.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = F2BEA12E2B0321F400256135 /* libpag.framework */; };
 		F2BEA1332B032AEC00256135 /* libpag.framework in CopyFiles */ = {isa = PBXBuildFile; fileRef = F2BEA12E2B0321F400256135 /* libpag.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		F2C7AD5527A9202C00DEBEC6 /* rotation.jpg in Resources */ = {isa = PBXBuildFile; fileRef = F2C7AD5327A91FF600DEBEC6 /* rotation.jpg */; };
@@ -185,6 +188,9 @@
 		5478FF75278EFE3700999C9C /* Info.plist */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		59BB8F7999C54995BAF3588A /* UIKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = UIKit.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS26.0.sdk/System/Library/Frameworks/UIKit.framework; sourceTree = DEVELOPER_DIR; };
 		6039C964F136F4927B17257B /* binding.pagx */ = {isa = PBXFileReference; includeInIndex = 1; name = binding.pagx; path = ../resources/pagx/mobile_runtime/binding.pagx; sourceTree = "<group>"; };
+		A11C0DE0F1E2D3C4B5A69788 /* NotoSansSC-Regular.otf */ = {isa = PBXFileReference; includeInIndex = 1; name = "NotoSansSC-Regular.otf"; path = "../resources/font/NotoSansSC-Regular.otf"; sourceTree = "<group>"; };
+		A31C0DE0F1E2D3C4B5A69788 /* icon_island.pagx */ = {isa = PBXFileReference; includeInIndex = 1; name = icon_island.pagx; path = ../resources/pagx/mobile_runtime/icon_island.pagx; sourceTree = "<group>"; };
+		A51C0DE0F1E2D3C4B5A69788 /* wide_island.pagx */ = {isa = PBXFileReference; includeInIndex = 1; name = wide_island.pagx; path = ../resources/pagx/mobile_runtime/wide_island.pagx; sourceTree = "<group>"; };
 		7863E251B64967E1B85F9C8C /* XCTest.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = XCTest.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS26.0.sdk/System/Library/Frameworks/XCTest.framework; sourceTree = DEVELOPER_DIR; };
 		8B1AC2B0D9138E9191FDA1EE /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS26.0.sdk/System/Library/Frameworks/Foundation.framework; sourceTree = DEVELOPER_DIR; };
 		9CDEE9E0905D2E3AA05839FA /* Metal.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Metal.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS26.0.sdk/System/Library/Frameworks/Metal.framework; sourceTree = DEVELOPER_DIR; };
@@ -352,6 +358,9 @@
 				316F40AF2C523E86F187EA4A /* Frameworks */,
 				19656CEA740CBDFC11168512 /* PAGViewerTests */,
 				6039C964F136F4927B17257B /* binding.pagx */,
+				A11C0DE0F1E2D3C4B5A69788 /* NotoSansSC-Regular.otf */,
+				A31C0DE0F1E2D3C4B5A69788 /* icon_island.pagx */,
+				A51C0DE0F1E2D3C4B5A69788 /* wide_island.pagx */,
 			);
 			sourceTree = "<group>";
 		};
@@ -460,6 +469,9 @@
 			buildActionMask = 2147483647;
 			files = (
 				D0BC9B6FA3B67E31B683DC6A /* binding.pagx in Resources */,
+				A21C0DE0F1E2D3C4B5A69788 /* NotoSansSC-Regular.otf in Resources */,
+				A41C0DE0F1E2D3C4B5A69788 /* icon_island.pagx in Resources */,
+				A61C0DE0F1E2D3C4B5A69788 /* wide_island.pagx in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

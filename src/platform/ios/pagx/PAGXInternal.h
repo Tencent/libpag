@@ -31,6 +31,7 @@ class PAGXDocument;
 }  // namespace pagx
 
 #import "PAGXImage.h"
+#import "PAGXRenderTarget.h"
 #import "PAGXRoleLayer.h"
 #import "PAGXScene.h"
 #import "PAGXViewModel.h"
@@ -42,10 +43,18 @@ class PAGXDocument;
 @interface PAGXScene (Internal)
 - (std::shared_ptr<pagx::PAGScene>)pagScene;
 - (std::shared_ptr<pagx::PAGViewModel>)pagViewModel;
+- (void)addRenderTarget:(PAGXRenderTarget*)target;
+- (void)removeRenderTarget:(PAGXRenderTarget*)target;
+- (void)requestDraw;
 @end
 
 @interface PAGXViewModel (Internal)
 - (instancetype)initWithViewModel:(std::shared_ptr<pagx::PAGViewModel>)viewModel;
+- (void)attachScene:(PAGXScene*)scene;
+@end
+
+@interface PAGXRenderTarget (Internal)
+- (void)requestDraw;
 @end
 
 @interface PAGXImage (Internal)

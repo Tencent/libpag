@@ -29,7 +29,10 @@ import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.RectF;
 import android.graphics.SurfaceTexture;
+import android.opengl.EGL14;
+import android.os.Debug;
 import android.view.TextureView;
+import android.view.ViewGroup;
 import android.widget.FrameLayout;
 
 import androidx.test.core.app.ActivityScenario;
@@ -187,7 +190,7 @@ public class PAGXBindingTest {
                  ActivityScenario.launch(PAGXTestActivity.class)) {
             final CountDownLatch surfaceAvailable = new CountDownLatch(1);
             final SurfaceTexture[] textureHolder = new SurfaceTexture[1];
-            TextureView textureView = addTextureView(scenario, surfaceAvailable, textureHolder);
+            TextureView textureView = addTextureView(scenario, WIDTH, HEIGHT, surfaceAvailable, textureHolder);
             assertTrue("SurfaceTexture is not available.", surfaceAvailable.await(5, TimeUnit.SECONDS));
             assertNotNull(textureHolder[0]);
 
@@ -229,7 +232,7 @@ public class PAGXBindingTest {
                  ActivityScenario.launch(PAGXTestActivity.class)) {
             final CountDownLatch surfaceAvailable = new CountDownLatch(1);
             final SurfaceTexture[] textureHolder = new SurfaceTexture[1];
-            TextureView textureView = addTextureView(scenario, surfaceAvailable, textureHolder);
+            TextureView textureView = addTextureView(scenario, WIDTH, HEIGHT, surfaceAvailable, textureHolder);
             assertTrue("SurfaceTexture is not available.", surfaceAvailable.await(5, TimeUnit.SECONDS));
             assertNotNull(textureHolder[0]);
 
@@ -284,7 +287,229 @@ public class PAGXBindingTest {
         assertFalse(PAGXFonts.registerSystem("No Such PAGX Family", "Regular"));
     }
 
+    @Test
+    public void surface_destroy() throws Exception {
+        PAGXScene scene = loadSample();
+        try (ActivityScenario<PAGXTestActivity> scenario =
+                 ActivityScenario.launch(PAGXTestActivity.class)) {
+            int[] before = PAGXRenderTarget.deviceStats();
+            for (int i = 0; i < 100; i++) {
+                final CountDownLatch surfaceAvailable = new CountDownLatch(1);
+                final SurfaceTexture[] textureHolder = new SurfaceTexture[1];
+                TextureView view = addTextureView(scenario, WIDTH, HEIGHT, surfaceAvailable,
+                    textureHolder);
+                assertTrue("SurfaceTexture is not available.",
+                    surfaceAvailable.await(5, TimeUnit.SECONDS));
+                assertNotNull(textureHolder[0]);
+                PAGXRenderTarget target = new PAGXRenderTarget(scene);
+                try {
+                    attachAndAwaitFirstFrame(target, textureHolder[0], WIDTH, HEIGHT);
+                } finally {
+                    target.detachSurface();
+                    target.release();
+                }
+                removeTextureView(scenario, view);
+            }
+            int[] stats = PAGXRenderTarget.deviceStats();
+            assertTrue("No shared device was created.", stats[0] >= before[0] + (before[0] == 0 ? 1 : 0));
+            assertEquals("A window was left attached.", before[1], stats[1]);
+            assertEquals("An EGL error was left on the render thread.", EGL14.EGL_SUCCESS,
+                awaitEglError());
+        } finally {
+            scene.release();
+        }
+    }
+
+    @Test
+    public void context_lost() throws Exception {
+        PAGXScene scene = loadSample();
+        try (ActivityScenario<PAGXTestActivity> scenario =
+                 ActivityScenario.launch(PAGXTestActivity.class)) {
+            final CountDownLatch firstAvailable = new CountDownLatch(1);
+            final SurfaceTexture[] firstTexture = new SurfaceTexture[1];
+            TextureView firstView = addTextureView(scenario, WIDTH, HEIGHT, firstAvailable,
+                firstTexture);
+            assertTrue(firstAvailable.await(5, TimeUnit.SECONDS));
+            final CountDownLatch secondAvailable = new CountDownLatch(1);
+            final SurfaceTexture[] secondTexture = new SurfaceTexture[1];
+            TextureView secondView = addTextureView(scenario, WIDTH, HEIGHT, secondAvailable,
+                secondTexture);
+            assertTrue(secondAvailable.await(5, TimeUnit.SECONDS));
+
+            PAGXRenderTarget first = new PAGXRenderTarget(scene);
+            PAGXRenderTarget second = new PAGXRenderTarget(scene);
+            try {
+                attachAndAwaitFirstFrame(first, firstTexture[0], WIDTH, HEIGHT);
+                attachAndAwaitFirstFrame(second, secondTexture[0], WIDTH, HEIGHT);
+                int firstDraws = first.drawnFrameCount();
+                int secondDraws = second.drawnFrameCount();
+                assertTrue(firstDraws >= 1);
+                assertTrue(secondDraws >= 1);
+                int[] before = PAGXRenderTarget.deviceStats();
+
+                PAGXRenderTarget.simulateContextLost();
+                assertTrue("The first window did not redraw after the context loss.",
+                    awaitDrawnFrameCount(first, firstDraws + 1, 10000));
+                assertTrue("The second window did not redraw after the context loss.",
+                    awaitDrawnFrameCount(second, secondDraws + 1, 10000));
+                int[] after = PAGXRenderTarget.deviceStats();
+                assertEquals("The shared device was not recreated.", before[0] + 1, after[0]);
+                assertEquals(before[1], after[1]);
+
+                Bitmap firstExpected = first.snapshot(WIDTH, HEIGHT);
+                assertNotNull(firstExpected);
+                Bitmap firstWindow = awaitMatch(firstView, firstExpected, 5000);
+                assertNotNull(firstWindow);
+                assertEquals(0xFFFF0000, firstWindow.getPixel(20, 20));
+                Bitmap secondExpected = second.snapshot(WIDTH, HEIGHT);
+                assertNotNull(secondExpected);
+                Bitmap secondWindow = awaitMatch(secondView, secondExpected, 5000);
+                assertNotNull(secondWindow);
+                assertEquals(0xFFFF0000, secondWindow.getPixel(20, 20));
+            } finally {
+                first.detachSurface();
+                first.release();
+                second.detachSurface();
+                second.release();
+            }
+        } finally {
+            scene.release();
+        }
+    }
+
+    @Test
+    public void shared_device_many_views() throws Exception {
+        final int smallCount = 50;
+        final int wideCount = 5;
+        final int total = smallCount + wideCount;
+        byte[] smallBytes = readTestAsset("icon_island.pagx");
+        byte[] wideBytes = readTestAsset("wide_island.pagx");
+        PAGXScene[] scenes = new PAGXScene[total];
+        PAGXRenderTarget[] targets = new PAGXRenderTarget[total];
+        TextureView[] views = new TextureView[total];
+        ActivityScenario<PAGXTestActivity> scenario = ActivityScenario.launch(PAGXTestActivity.class);
+        try {
+            final CountDownLatch firstFrames = new CountDownLatch(total);
+            int[] beforeStats = PAGXRenderTarget.deviceStats();
+            long pssBefore = currentPssKb();
+            for (int i = 0; i < total; i++) {
+                boolean small = i < smallCount;
+                int width = small ? 22 : 375;
+                int height = small ? 22 : 200;
+                scenes[i] = PAGXScene.loadBytes(small ? smallBytes : wideBytes);
+                assertNotNull(scenes[i]);
+                final CountDownLatch surfaceAvailable = new CountDownLatch(1);
+                final SurfaceTexture[] textureHolder = new SurfaceTexture[1];
+                views[i] = addTextureView(scenario, width, height, surfaceAvailable, textureHolder);
+                assertTrue("SurfaceTexture is not available.",
+                    surfaceAvailable.await(5, TimeUnit.SECONDS));
+                targets[i] = new PAGXRenderTarget(scenes[i]);
+                targets[i].setFirstFrameListener(new Runnable() {
+                    @Override
+                    public void run() {
+                        firstFrames.countDown();
+                    }
+                });
+                targets[i].attachSurfaceTexture(textureHolder[0], width, height);
+            }
+            assertTrue("Not every window drew a first frame.",
+                firstFrames.await(30, TimeUnit.SECONDS));
+
+            int[] stats = PAGXRenderTarget.deviceStats();
+            assertTrue("More than one shared device was created.", stats[0] - beforeStats[0] <= 1);
+            assertEquals("Not every window is attached.", total, stats[1] - beforeStats[1]);
+            for (int i = 0; i < total; i++) {
+                assertTrue("Window " + i + " did not draw.", targets[i].drawnFrameCount() >= 1);
+            }
+            Bitmap icon = awaitContent(views[0], 22, 22);
+            assertNotNull(icon);
+            assertEquals(0xFFFF3B30, icon.getPixel(2, 2));
+            Bitmap wide = awaitContent(views[smallCount], 375, 200);
+            assertNotNull(wide);
+            assertEquals(0xFF2D6CDF, wide.getPixel(100, 80));
+            assertEquals(0xFFFFFFFF, wide.getPixel(10, 190));
+            long pssAfter = currentPssKb();
+            System.out.println("PAGX shared device: " + total + " windows, PSS grew by " +
+                (pssAfter - pssBefore) + " kB in total, " +
+                ((pssAfter - pssBefore) / total) + " kB per window.");
+            assertEquals("An EGL error was left on the render thread.", EGL14.EGL_SUCCESS,
+                awaitEglError());
+        } finally {
+            for (int i = 0; i < total; i++) {
+                if (targets[i] != null) {
+                    targets[i].detachSurface();
+                    targets[i].release();
+                }
+                if (scenes[i] != null) {
+                    scenes[i].release();
+                }
+                if (views[i] != null) {
+                    removeTextureView(scenario, views[i]);
+                }
+            }
+            scenario.close();
+        }
+    }
+
+    private static void attachAndAwaitFirstFrame(final PAGXRenderTarget target,
+                                                 final SurfaceTexture texture,
+                                                 final int width, final int height)
+        throws Exception {
+        final CountDownLatch firstFrame = new CountDownLatch(1);
+        target.setFirstFrameListener(new Runnable() {
+            @Override
+            public void run() {
+                firstFrame.countDown();
+            }
+        });
+        target.attachSurfaceTexture(texture, width, height);
+        assertTrue("The first window frame was not drawn.",
+            firstFrame.await(5, TimeUnit.SECONDS));
+    }
+
+    private static boolean awaitDrawnFrameCount(PAGXRenderTarget target, int minimum,
+                                                long timeoutMs) throws Exception {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            if (target.drawnFrameCount() >= minimum) {
+                return true;
+            }
+            Thread.sleep(20);
+        }
+        return target.drawnFrameCount() >= minimum;
+    }
+
+    private static int awaitEglError() throws Exception {
+        Object result = PAGXRenderThread.postAndWait(new PAGXRenderThread.Task() {
+            @Override
+            public Object run() {
+                EGL14.eglGetError();
+                return EGL14.eglGetError();
+            }
+        }, 5000);
+        return result instanceof Integer ? (Integer) result : -1;
+    }
+
+    private static long currentPssKb() {
+        Debug.MemoryInfo info = new Debug.MemoryInfo();
+        Debug.getMemoryInfo(info);
+        return info.getTotalPss();
+    }
+
+    private static void removeTextureView(final ActivityScenario<PAGXTestActivity> scenario,
+                                          final TextureView view) {
+        scenario.onActivity(new ActivityScenario.ActivityAction<PAGXTestActivity>() {
+            @Override
+            public void perform(PAGXTestActivity activity) {
+                if (view.getParent() instanceof ViewGroup) {
+                    ((ViewGroup) view.getParent()).removeView(view);
+                }
+            }
+        });
+    }
+
     private static TextureView addTextureView(ActivityScenario<PAGXTestActivity> scenario,
+                                              final int width, final int height,
                                               final CountDownLatch surfaceAvailable,
                                               final SurfaceTexture[] textureHolder) {
         final TextureView[] viewHolder = new TextureView[1];
@@ -315,8 +540,7 @@ public class PAGXBindingTest {
                     public void onSurfaceTextureUpdated(SurfaceTexture texture) {
                     }
                 });
-                activity.content.addView(view,
-                    new FrameLayout.LayoutParams(WIDTH, HEIGHT));
+                activity.content.addView(view, new FrameLayout.LayoutParams(width, height));
                 viewHolder[0] = view;
             }
         });

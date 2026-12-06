@@ -21,6 +21,7 @@
 #ifdef PAG_BUILD_PAGX
 
 #include <android/native_window.h>
+#include <cstdint>
 #include <memory>
 #include "pagx/runtime/Drawable.h"
 
@@ -64,6 +65,17 @@ class WindowDrawable : public Drawable {
    */
   void resize(int width, int height);
 
+  /**
+   * Drops the cached window surface after the shared device has been replaced. The next
+   * lockContext() creates a surface from the new device.
+   */
+  void invalidate();
+
+  /**
+   * Returns true when the window was invalidated and has not redrawn since.
+   */
+  bool consumeRedraw();
+
   tgfx::Context* lockContext() override;
   void unlock() override;
 
@@ -73,6 +85,8 @@ class WindowDrawable : public Drawable {
   ANativeWindow* nativeWindow = nullptr;
   std::shared_ptr<tgfx::EGLDevice> sharedDevice = nullptr;
   std::shared_ptr<tgfx::EGLWindow> window = nullptr;
+  uint32_t deviceGeneration = 0;
+  bool needsRedraw = false;
   int cachedWidth = 0;
   int cachedHeight = 0;
 };

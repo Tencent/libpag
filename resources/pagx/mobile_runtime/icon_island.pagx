@@ -1,0 +1,10 @@
+<pagx width="22" height="22">
+  <Layer id="icon" width="22" height="22">
+    <Rectangle width="22" height="22"/>
+    <Fill color="#FF3B30"/>
+  </Layer>
+  <Layer id="dot" left="6" top="6" width="10" height="10">
+    <Ellipse width="10" height="10"/>
+    <Fill color="#FFFFFF"/>
+  </Layer>
+</pagx>

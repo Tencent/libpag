@@ -261,12 +261,24 @@ PAG_API jint JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeOnFrame(JNIEnv*
     handle->scene->advanceAndApply(deltaMicroseconds);
   }
   int result = 0;
-  if (handle->surface != nullptr && (handle->needsDraw || handle->scene->hasContentChanged())) {
-    if (handle->scene->draw(handle->surface)) {
-      handle->needsDraw = false;
-      if (!handle->firstFrameDelivered) {
-        handle->firstFrameDelivered = true;
-        result |= 1;
+  if (handle->surface != nullptr) {
+    auto windowDrawable = std::static_pointer_cast<pagx::WindowDrawable>(handle->drawable);
+    auto needsRedraw = windowDrawable != nullptr && windowDrawable->consumeRedraw();
+    if (handle->needsDraw || needsRedraw || handle->scene->hasContentChanged()) {
+      if (handle->scene->draw(handle->surface)) {
+        handle->needsDraw = false;
+        handle->drawCount++;
+        if (!handle->firstFrameDelivered) {
+          handle->firstFrameDelivered = true;
+          result |= 1;
+        }
+      } else {
+        handle->needsDraw = true;
+        if (pagx::PAGXRuntime::Get().recoverLostDevice()) {
+          // The shared device was replaced; ask for another frame so the new window surface is
+          // created and drawn immediately.
+          result |= 4;
+        }
       }
     }
   }
@@ -274,6 +286,29 @@ PAG_API jint JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeOnFrame(JNIEnv*
     result |= 2;
   }
   return result;
+}
+
+PAG_API jobject JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeDeviceStats(JNIEnv* env,
+                                                                                jclass) {
+  auto& runtime = pagx::PAGXRuntime::Get();
+  jint values[2] = {runtime.createdDeviceCount(), runtime.attachedWindowCount()};
+  jintArray result = env->NewIntArray(2);
+  if (result == nullptr) {
+    return nullptr;
+  }
+  env->SetIntArrayRegion(result, 0, 2, values);
+  return result;
+}
+
+PAG_API jint JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeDrawCount(JNIEnv*, jclass,
+                                                                           jlong nativeContext) {
+  auto handle = reinterpret_cast<pagx::PAGXRenderTargetHandle*>(nativeContext);
+  return handle != nullptr ? handle->drawCount.load() : 0;
+}
+
+PAG_API void JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeSimulateContextLost(JNIEnv*,
+                                                                                     jclass) {
+  pagx::PAGXRuntime::Get().handleContextLost();
 }
 
 PAG_API void JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeRelease(JNIEnv*, jclass,

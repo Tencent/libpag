@@ -19,6 +19,7 @@
 #pragma once
 
 #include <jni.h>
+#include <atomic>
 #include <memory>
 #include "pagx/PAGImage.h"
 #include "pagx/PAGLayer.h"
@@ -52,6 +53,7 @@ struct PAGXRenderTargetHandle {
   std::shared_ptr<PAGScene> scene = nullptr;
   std::shared_ptr<PAGSurface> surface = nullptr;
   std::shared_ptr<Drawable> drawable = nullptr;
+  std::atomic<int> drawCount = {0};
   bool playing = false;
   bool needsDraw = true;
   bool firstFrameDelivered = false;

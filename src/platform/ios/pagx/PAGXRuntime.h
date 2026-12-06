@@ -21,6 +21,7 @@
 #ifdef PAG_BUILD_PAGX
 
 #import <dispatch/dispatch.h>
+#include <atomic>
 #include <memory>
 #include <mutex>
 
@@ -52,6 +53,22 @@ class PAGXRuntime {
    */
   bool isRenderQueue() const;
 
+  /**
+   * Returns true while the application is in the background. The render queue skips every draw
+   * in that state because the system invalidates Metal submissions made after the app leaves the
+   * foreground.
+   */
+  bool isBackgrounded() const {
+    return backgrounded.load();
+  }
+
+  /**
+   * Updates the background state. Called from the application lifecycle notifications.
+   */
+  void setBackgrounded(bool value) {
+    backgrounded.store(value);
+  }
+
 #ifdef TGFX_USE_METAL
   /**
    * Returns the shared Metal device, creating it on first use. Each successful call must be
@@ -78,15 +95,27 @@ class PAGXRuntime {
    */
   void trimMemory();
 
+  /**
+   * The number of shared devices created since the process started.
+   */
+  int createdDeviceCount() const;
+
+  /**
+   * The number of windows currently holding a reference to the shared device.
+   */
+  int attachedWindowCount() const;
+
  private:
   PAGXRuntime();
 
   dispatch_queue_t queue = nullptr;
-  std::mutex lock = {};
+  mutable std::mutex lock = {};
 #ifdef TGFX_USE_METAL
   std::shared_ptr<tgfx::MetalDevice> device = nullptr;
 #endif
+  std::atomic<bool> backgrounded{false};
   int windowCount = 0;
+  int createdDevices = 0;
 };
 
 }  // namespace pagx
