@@ -1334,8 +1334,9 @@ static bool HasEllipsisCSS(const CSSStyle& style) {
  * height holds at its line height, or at the height of its first line when the line height is
  * automatic; a box that does not wrap and has a height does both. A box that wraps without a
  * height and one without a width get none of it, and one lower than a line only clips. When the
- * box centers its lines, the CSS goes to the element holding them, also for a Text written after
- * an empty TextBox. Vertical text clips like overflow="hidden".
+ * box centers its lines, the CSS goes to the element holding them. Rich text in Groups before an
+ * empty TextBox and a Text written after one get the same CSS. Vertical text clips like
+ * overflow="hidden".
  */
 PAGX_TEST(PAGXTextEllipsisTest, html_export) {
   auto document = LoadSample("html_export.pagx");
@@ -1411,6 +1412,20 @@ PAGX_TEST(PAGXTextEllipsisTest, html_export) {
   EXPECT_EQ(CSSValue(detachedInner, "overflow"), "hidden") << Describe(detachedInner);
   EXPECT_EQ(CSSValue(detachedInner, "display"), "-webkit-box") << Describe(detachedInner);
   EXPECT_EQ(CSSValue(detachedInner, "-webkit-line-clamp"), "2") << Describe(detachedInner);
+
+  // Groups of Text and Fill before an empty TextBox are written as spans inside one container.
+  const auto richNear = StyleBefore(html, "Groups before", "div");
+  EXPECT_EQ(CSSValue(richNear, "text-overflow"), "ellipsis") << Describe(richNear);
+  EXPECT_EQ(CSSValue(richNear, "overflow"), "hidden") << Describe(richNear);
+  EXPECT_EQ(CSSValue(richNear, "display"), "-webkit-box") << Describe(richNear);
+  EXPECT_EQ(CSSValue(richNear, "-webkit-line-clamp"), "2") << Describe(richNear);
+  const auto richMiddleOuter = StyleBefore(html, "Centered groups", "div", 1);
+  EXPECT_EQ(CSSValue(richMiddleOuter, "display"), "flex") << Describe(richMiddleOuter);
+  EXPECT_FALSE(HasEllipsisCSS(richMiddleOuter)) << Describe(richMiddleOuter);
+  const auto richMiddleInner = StyleBefore(html, "Centered groups", "div");
+  EXPECT_EQ(CSSValue(richMiddleInner, "text-overflow"), "ellipsis") << Describe(richMiddleInner);
+  EXPECT_EQ(CSSValue(richMiddleInner, "display"), "-webkit-box") << Describe(richMiddleInner);
+  EXPECT_EQ(CSSValue(richMiddleInner, "-webkit-line-clamp"), "2") << Describe(richMiddleInner);
 }
 
 }  // namespace pag

@@ -1,4 +1,4 @@
-<pagx width="460" height="400">
+<pagx width="460" height="480">
   <Layer id="singleLayer" width="230" height="40">
     <TextBox id="singleBox" left="10" top="6" width="130" wordWrap="false" overflow="ellipsis">
       <Text id="single" text="Single line cut short" fontFamily="Noto Sans SC" fontSize="20"/>
@@ -63,5 +63,27 @@
     <TextBox id="detachedBox" left="10" top="6" width="130" height="60" lineHeight="30" paragraphAlign="middle" wordWrap="false" overflow="ellipsis"/>
     <Text id="detached" text="Text after an empty box" fontFamily="Noto Sans SC" fontSize="20"/>
     <Fill color="#1F2937"/>
+  </Layer>
+  <Layer id="richNearLayer" top="400" width="230" height="70">
+    <Group>
+      <Text id="richNearLabel" text="Groups before " fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#6B7280"/>
+    </Group>
+    <Group>
+      <Text id="richNearValue" text="an empty box" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#DC2626"/>
+    </Group>
+    <TextBox id="richNearBox" left="10" top="6" width="130" height="60" lineHeight="30" wordWrap="false" overflow="ellipsis"/>
+  </Layer>
+  <Layer id="richMiddleLayer" left="230" top="400" width="230" height="70">
+    <Group>
+      <Text id="richMiddleLabel" text="Centered groups " fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#6B7280"/>
+    </Group>
+    <Group>
+      <Text id="richMiddleValue" text="before a box" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#DC2626"/>
+    </Group>
+    <TextBox id="richMiddleBox" left="10" top="6" width="130" height="60" lineHeight="30" paragraphAlign="middle" wordWrap="false" overflow="ellipsis"/>
   </Layer>
 </pagx>
