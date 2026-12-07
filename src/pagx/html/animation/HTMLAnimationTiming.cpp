@@ -220,6 +220,16 @@ void AddBoundedSample(std::set<Frame>& times, Frame t, Frame limit) {
   times.insert(t);
 }
 
+namespace {
+
+bool PassesValueBoundary(const Channel* channel, Frame frame, double boundary, bool ascending,
+                         float fallback) {
+  const double value = EvalFloatChannel(channel, frame, fallback);
+  return ascending ? value >= boundary : value <= boundary;
+}
+
+}  // namespace
+
 // Frames where a linear segment passes an integer value, clipped to the playable window.
 // The enumeration runs over value boundaries, and those crossings are NOT ordered in time when the
 // value descends: iterating 4,5,…,9 on a 10->3 segment yields 102,85,68,51,34,17, so treating the
@@ -267,18 +277,15 @@ std::vector<Frame> ValueCrossingFrames(const Channel* channel, double v0, double
       }
       continue;
     }
-    auto passes = [&](Frame frame) {
-      const double value = EvalFloatChannel(channel, frame, static_cast<float>(v0));
-      return ascending ? value >= boundary : value <= boundary;
-    };
     Frame low = t0;
     Frame high = windowEnd;
-    if (high < low || !passes(high)) {
+    if (high < low ||
+        !PassesValueBoundary(channel, high, boundary, ascending, static_cast<float>(v0))) {
       continue;
     }
     while (low < high) {
       const Frame mid = low + (high - low) / 2;
-      if (passes(mid)) {
+      if (PassesValueBoundary(channel, mid, boundary, ascending, static_cast<float>(v0))) {
         high = mid;
       } else {
         low = mid + 1;
