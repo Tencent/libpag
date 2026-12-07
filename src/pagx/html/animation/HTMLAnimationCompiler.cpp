@@ -538,7 +538,7 @@ bool CompileRuleForElement(CompileContext& c, const MountGroup& group,
 BundlePlan PrepareBundleChannels(CompileContext& c, const MountGroup& group,
                                  const DomTargetBundle& bundle, MountGroupOutput& out,
                                  BundleChannelSet& chSet, BundleTimingInfo& timing,
-                                 const MixedLayoutCache*& mixedLayout) {
+                                 const MixedLayoutCache*& mixedLayout, std::string& failureReason) {
   const auto* anim = group.animation;
   // A paused mount still has to publish the pose it holds: omitting the rule fell back to the
   // authored static value, which differs from the paused frame whenever the first key does. Every
@@ -587,22 +587,22 @@ BundlePlan PrepareBundleChannels(CompileContext& c, const MountGroup& group,
     auto identity = std::make_pair(anim, group.offset);
     auto previous = c.mixedMounts.find(key);
     if (previous != c.mixedMounts.end() && previous->second != identity) {
-      c.ctx.animationError = "Mixed text channels must share one animation mount: " + owner->id;
+      failureReason = "mixed text channels must share one animation mount";
       return BundlePlan::Failed;
     }
-    c.mixedMounts[key] = identity;
     auto found = out.mixedLayouts.find(owner);
     if (found == out.mixedLayouts.end()) {
       MixedLayoutCache layout;
-      if (!BuildMixedLayoutFrames(c.doc, chSet, timing, layout, c.ctx, c.ctx.animationError)) {
+      if (!BuildMixedLayoutFrames(c.doc, chSet, timing, layout, c.ctx, failureReason)) {
         return BundlePlan::Failed;
       }
       found = out.mixedLayouts.emplace(owner, std::move(layout)).first;
     } else if (found->second.fontSizeChannel != chSet.fontSizeCh ||
                found->second.spacingChannel != chSet.letterSpacingCh) {
-      c.ctx.animationError = "Mixed text animation has conflicting layout channels: " + owner->id;
+      failureReason = "mixed text animation has conflicting layout channels";
       return BundlePlan::Failed;
     }
+    c.mixedMounts[key] = identity;
     mixedLayout = &found->second;
     chSet.crossGroupConflict = false;
     chSet.steppedConflict = false;
@@ -628,25 +628,25 @@ void ApplyBundleEdits(CompileContext& c, const BundleChannelSet& chSet,
   }
 }
 
-bool CompileBundle(CompileContext& c, const MountGroup& group, const DomTargetBundle& bundle,
+void CompileBundle(CompileContext& c, const MountGroup& group, const DomTargetBundle& bundle,
                    MountGroupOutput& out) {
   auto elements = FindBundleElementsForNode(c.tagIndex.nameById, c.tagIndexByNode, bundle,
                                             group.scope, c.ctx.animation.maskPathIds);
   if (elements.empty()) {
-    return true;
+    return;
   }
   BundleChannelSet chSet = {};
   BundleTimingInfo timing = {};
   const MixedLayoutCache* mixedLayout = nullptr;
-  const BundlePlan plan = PrepareBundleChannels(c, group, bundle, out, chSet, timing, mixedLayout);
-  if (plan == BundlePlan::Failed) {
-    return false;
-  }
-  if (plan == BundlePlan::Skip) {
-    return true;
+  std::string failureReason;
+  const BundlePlan plan =
+      PrepareBundleChannels(c, group, bundle, out, chSet, timing, mixedLayout, failureReason);
+  if (plan != BundlePlan::Ready) {
+    return;
   }
   if (bundle.maskPath != nullptr) {
-    return CompileMaskBundle(c, group, bundle, chSet, timing, elements);
+    CompileMaskBundle(c, group, bundle, chSet, timing, elements);
+    return;
   }
   // One animated node can render into tags of different kinds (a Fill painting both a box and a text
   // span), and paint channels map to a different CSS property per kind. Keyframes are therefore
@@ -658,17 +658,55 @@ bool CompileBundle(CompileContext& c, const MountGroup& group, const DomTargetBu
   const std::vector<RulePlan> plans = PlanBundleRules(chSet, timing, group.animation, group.offset);
   for (const auto& element : elements) {
     for (const auto& rulePlan : plans) {
-      if (!CompileRuleForElement(c, group, bundle, chSet, element, rulePlan, mixedLayout,
-                                 plans.size() == 1, out, needsZeroOrigin, movesExtent)) {
-        return false;
-      }
+      CompileRuleForElement(c, group, bundle, chSet, element, rulePlan, mixedLayout,
+                            plans.size() == 1, out, needsZeroOrigin, movesExtent);
     }
   }
   ApplyBundleEdits(c, chSet, elements, needsZeroOrigin, movesExtent);
+}
+
+// The Text one bundle belongs to: the composed glyph's owner, the Text a plain bundle styles, or
+// the Text whose modifier / selector a fanned-out bundle drives. Skipping a target drops every
+// bundle this resolves to, so a text never keeps a fraction of its animation.
+const Text* OwningText(const CompileContext& c, const DomTargetBundle& bundle) {
+  const auto& glyphs = c.ctx.animation.rangeSelectorGlyphs;
+  const bool hasGlyph =
+      bundle.rangeGlyphIndex >= 0 && static_cast<size_t>(bundle.rangeGlyphIndex) < glyphs.size();
+  if (hasGlyph) {
+    return glyphs[bundle.rangeGlyphIndex].ownerText;
+  }
+  const Node* host = bundle.primaryHost;
+  if (host != nullptr && host->nodeType() == NodeType::Text) {
+    return static_cast<const Text*>(host);
+  }
+  return nullptr;
+}
+
+// Judges every composed bundle of one Text before any of them emits a rule: a channel set that only
+// the last glyph conflicts with must not leave the earlier glyphs animated. The mixed layout a
+// passing owner builds is cached in `out` and reused by the emit pass.
+bool JudgeComposedText(CompileContext& c, const MountGroup& group,
+                       const std::vector<DomTargetBundle>& bundles,
+                       const std::vector<size_t>& memberIndices, const Text& owner,
+                       MountGroupOutput& out) {
+  std::string failureReason;
+  for (size_t index : memberIndices) {
+    if (!bundles[index].composedGlyph) {
+      continue;
+    }
+    BundleChannelSet chSet = {};
+    BundleTimingInfo timing = {};
+    const MixedLayoutCache* mixedLayout = nullptr;
+    if (PrepareBundleChannels(c, group, bundles[index], out, chSet, timing, mixedLayout,
+                              failureReason) == BundlePlan::Failed) {
+      ReportSkippedAnimationTarget(c.ctx, owner, failureReason);
+      return false;
+    }
+  }
   return true;
 }
 
-bool CompileMountGroup(CompileContext& c, const MountGroup& group) {
+void CompileMountGroup(CompileContext& c, const MountGroup& group) {
   auto bundles =
       GroupObjectsIntoDomBundles(c.doc, group.animation, c.ctx, c.solidToPainter, c.filterToLayer,
                                  c.maskPathToLayer, group.scope, &group.objects);
@@ -682,13 +720,36 @@ bool CompileMountGroup(CompileContext& c, const MountGroup& group) {
     bundle.primaryHostPositionZeroed = c.ctx.animation.poseDrivenLayers.count(hostLayerNode) > 0 ||
                                        c.ctx.animation.matrixDrivenLayers.count(hostLayerNode) > 0;
   }
-  MountGroupOutput out = {};
-  for (const auto& bundle : bundles) {
-    if (!CompileBundle(c, group, bundle, out)) {
-      return false;
+  // One target can own several bundles: a composed Text one per glyph, plus its own alpha or paint
+  // bundle. Grouping them lets the first member judge the whole owner before any of them emits, so
+  // a skipped target never leaves a partial animation behind while the emit order stays untouched.
+  std::unordered_map<const Text*, std::vector<size_t>> ownerBundles = {};
+  for (size_t index = 0; index < bundles.size(); ++index) {
+    const Text* owner = OwningText(c, bundles[index]);
+    if (owner != nullptr) {
+      ownerBundles[owner].push_back(index);
     }
   }
-  return true;
+  MountGroupOutput out = {};
+  std::unordered_map<const Text*, bool> ownerVerdicts = {};
+  for (size_t index = 0; index < bundles.size(); ++index) {
+    const Text* owner = OwningText(c, bundles[index]);
+    if (owner == nullptr) {
+      CompileBundle(c, group, bundles[index], out);
+      continue;
+    }
+    auto verdict = ownerVerdicts.find(owner);
+    if (verdict == ownerVerdicts.end()) {
+      const bool skipped = c.ctx.animation.skippedAnimationTargets.count(owner) > 0;
+      const bool judged =
+          !skipped && JudgeComposedText(c, group, bundles, ownerBundles[owner], *owner, out);
+      verdict = ownerVerdicts.emplace(owner, judged).first;
+    }
+    if (!verdict->second) {
+      continue;
+    }
+    CompileBundle(c, group, bundles[index], out);
+  }
 }
 
 // Prepends the `@property` registrations the compiled rules read. A `<length>` track starts at 0px,
@@ -782,11 +843,14 @@ std::string CompileAnimation(
                       BuildTagIndex(bodyHtml),
                       BuildAnimatedTagIndex(ctx)};
   for (const auto& group : CollectMountGroups(mounts)) {
-    if (!CompileMountGroup(c, group)) {
-      return {};
-    }
+    CompileMountGroup(c, group);
   }
-  if (!ApplyElementEdits(bodyHtml, c.tagIndex.rangeById, c.edits, &ctx.animationError)) {
+  std::string editError;
+  if (!ApplyElementEdits(bodyHtml, c.tagIndex.rangeById, c.edits, &editError)) {
+    // The wrapper a residual filter stage needs could not be built. The body keeps the static form
+    // it was written with, and the animation declarations are dropped with the call.
+    std::cerr << "HTMLExporter: warning: residual filter wrapper was not applied: " << editError
+              << "\n";
     return {};
   }
   FinalizeRegistrations(c.edits, c.keyframesCss);

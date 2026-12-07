@@ -1188,10 +1188,12 @@ void HTMLWriter::writeTextModifier(HTMLBuilder& out, const std::vector<GeoInfo>&
         (tb != nullptr || !text->glyphRuns.empty() || fill == nullptr || fill->color == nullptr ||
          fill->color->nodeType() != NodeType::SolidColor ||
          text->textAnchor != TextAnchor::Start)) {
-      _ctx->animationError =
-          "Unsupported mixed text layout (requires standalone solid start-anchor text): " +
-          text->id;
-      return;
+      // This text cannot carry a per-glyph layout animation. Keep the static picture it would
+      // have without animations and let the compile pass drop every bundle it drives.
+      ReportSkippedAnimationTarget(
+          *_ctx, *text, "mixed text layout requires a standalone solid start-anchor text");
+      _ctx->animation.layoutAnimatedTexts.erase(text);
+      layoutAnimated = false;
     }
     size_t totalGlyphs = 0;
     if (!text->glyphRuns.empty()) {
@@ -1729,9 +1731,12 @@ void HTMLWriter::writeTextModifier(HTMLBuilder& out, const std::vector<GeoInfo>&
             (modifier->selectors.size() != 1 || randomOrder ||
              modifier->selectors[0]->nodeType() != NodeType::RangeSelector ||
              text->text.find('\n') != std::string::npos || glyphPositions.size() != totalGlyphs)) {
-          _ctx->animationError =
-              "Mixed text animation needs one line and one ordered RangeSelector: " + text->id;
-          return;
+          // The composed glyph route cannot express this modifier. Fall back to the static span
+          // form and let the compile pass drop every bundle this text drives.
+          ReportSkippedAnimationTarget(
+              *_ctx, *text, "mixed text animation needs one line and one ordered RangeSelector");
+          composed = false;
+          spanSelector = nullptr;
         }
         if (composed) {
           spanSelector = static_cast<const RangeSelector*>(modifier->selectors[0]);

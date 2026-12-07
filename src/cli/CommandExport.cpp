@@ -52,7 +52,7 @@ struct ExportOptions {
   int svgIndent = 2;
   bool svgNoXmlDeclaration = false;
   bool textToPath = false;
-  bool htmlExportAnimations = true;
+  bool htmlExportAnimations = false;
   bool pptBakeUnsupported = true;
   bool pptIgnoreGlyphRuns = false;
   // Sampling options shared with the render command. Zero frame rate means "use the document
@@ -106,7 +106,8 @@ constexpr const char* kSVGUsage = R"(SVG options:
 )";
 
 constexpr const char* kHTMLUsage = R"(HTML options:
-  --html-no-animations        Omit CSS @keyframes and animation declarations
+  --html-animations           Export the document's animations as CSS @keyframes and
+                              animation declarations (default: static frame)
 
 )";
 
@@ -359,8 +360,8 @@ static int ParseOptions(int argc, char* argv[], ExportOptions* options) {
       options->svgIndent = static_cast<int>(value);
       svgFlagUsed = arg;
       MarkNonVideoOption(options, "--svg-indent");
-    } else if (arg == "--html-no-animations") {
-      options->htmlExportAnimations = false;
+    } else if (arg == "--html-animations") {
+      options->htmlExportAnimations = true;
       htmlFlagUsed = arg;
       MarkNonVideoOption(options, arg.c_str());
     } else if (arg == "--svg-no-xml-declaration") {
@@ -645,10 +646,10 @@ static int ExportToHTML(const ExportOptions& options) {
   }
 
   pagx::HTMLExportOptions htmlOptions = {};
-  htmlOptions.exportAnimations = options.htmlExportAnimations;
 
   std::string errorMsg;
-  if (!HTMLExporter::ToFile(*document, options.outputFile, htmlOptions, &errorMsg)) {
+  if (!HTMLExporter::ToFile(*document, options.outputFile, htmlOptions,
+                            options.htmlExportAnimations, &errorMsg)) {
     std::cerr << "pagx export: error: " << (errorMsg.empty() ? "export failed" : errorMsg) << "\n";
     return 1;
   }

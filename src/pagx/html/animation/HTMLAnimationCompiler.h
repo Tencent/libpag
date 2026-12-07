@@ -59,8 +59,9 @@ std::vector<AnimationMount> CollectAnimationMounts(
  * Compiles every mount into CSS `@keyframes` rules and weaves the matching `animation: ...`
  * declarations into `bodyHtml`. Mounts that share a timeline are merged first, so two animations
  * driving one element compose into a single rule instead of overwriting each other. Returns the
- * `@keyframes` text, with the registered custom properties in front of it; returns an empty string
- * and records `animationError` when a bundle cannot be compiled.
+ * `@keyframes` text, with the registered custom properties in front of it. A target whose animation
+ * cannot be expressed is reported once on stderr and exported as its static picture; every other
+ * target keeps its animation, and the export itself still succeeds.
  */
 std::string CompileAnimation(
     PAGXDocument& doc, HTMLWriterContext& ctx, std::string& bodyHtml,

@@ -352,6 +352,8 @@ async function runPagxExportHtml(opts) {
     '--input', opts.pagxFile,
     '--output', opts.htmlFile,
     '--format', 'html',
+    // Without this the CLI writes a static frame and the whole comparison would grade a still.
+    '--html-animations',
   ];
   return spawnCapture(opts.pagxBin, args, { stderrPath: opts.stderrPath });
 }

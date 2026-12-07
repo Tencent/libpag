@@ -64,9 +64,10 @@ bool FindMatchingBundle(const std::vector<DomTargetBundle>& merged, const std::s
   return false;
 }
 
-// Appends the bundles a composed glyph's fan-out needs. Returns false when the target's mixed
-// channels are unsupported, and reports through `composedTarget` that a composed bundle was added.
-bool AppendGlyphBundles(HTMLWriterContext& ctx, const AnimationObject* obj, const Node* targetNode,
+// Appends the bundles a composed glyph's fan-out needs, and reports through `composedTarget` that a
+// composed bundle was added. A text whose mixed channels are unsupported is skipped as a whole: it
+// is reported here and gets no bundle of its own.
+void AppendGlyphBundles(HTMLWriterContext& ctx, const AnimationObject* obj, const Node* targetNode,
                         std::vector<DomTargetBundle>& bundles, bool& composedTarget) {
   for (size_t index = 0; index < ctx.animation.rangeSelectorGlyphs.size(); ++index) {
     const auto& glyph = ctx.animation.rangeSelectorGlyphs[index];
@@ -75,9 +76,11 @@ bool AppendGlyphBundles(HTMLWriterContext& ctx, const AnimationObject* obj, cons
       continue;
     }
     if (!composedTarget && !MixedObjectSupported(obj, targetNode)) {
-      ctx.animationError =
-          "Mixed text animation has unsupported or unordered channels: " + targetNode->id;
-      return false;
+      // One unsupported channel makes the composed glyph route unexpressible for the whole text,
+      // so the text is exported static instead of carrying a partial animation.
+      ReportSkippedAnimationTarget(ctx, *glyph.ownerText,
+                                   "mixed text animation has unsupported or unordered channels");
+      return;
     }
     DomTargetBundle glyphBundle;
     glyphBundle.domId = glyph.id;
@@ -89,7 +92,6 @@ bool AppendGlyphBundles(HTMLWriterContext& ctx, const AnimationObject* obj, cons
     bundles.push_back(std::move(glyphBundle));
     composedTarget = true;
   }
-  return true;
 }
 
 void AppendModifierGlyphBundles(HTMLWriterContext& ctx, const AnimationObject* obj,
@@ -336,9 +338,7 @@ std::vector<DomTargetBundle> GroupObjectsIntoDomBundles(
     }
     const auto nType = targetNode->nodeType();
     bool composedTarget = false;
-    if (!AppendGlyphBundles(ctx, obj, targetNode, bundles, composedTarget)) {
-      return {};
-    }
+    AppendGlyphBundles(ctx, obj, targetNode, bundles, composedTarget);
     if (composedTarget && nType == NodeType::Text) {
       continue;
     }

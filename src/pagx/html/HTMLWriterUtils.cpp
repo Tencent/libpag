@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <string>
 #include <vector>
 #include "base/utils/MathUtil.h"
@@ -698,6 +699,16 @@ bool TextStartsWithRTL(const std::string& utf8Text) {
     // Digits, spaces, and other neutrals: keep scanning.
   }
   return false;
+}
+
+void ReportSkippedAnimationTarget(HTMLWriterContext& ctx, const Node& target,
+                                  const std::string& reason) {
+  if (!ctx.animation.skippedAnimationTargets.insert(&target).second) {
+    return;
+  }
+  std::cerr << "HTMLExporter: warning: animation on target '"
+            << (target.id.empty() ? std::string("<unnamed>") : target.id)
+            << "' was skipped and exported as a static picture: " << reason << "\n";
 }
 
 }  // namespace pagx

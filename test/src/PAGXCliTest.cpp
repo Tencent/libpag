@@ -2389,25 +2389,27 @@ CLI_TEST(PAGXCliTest, Export_MultipleInputsRejectedForSvg) {
   EXPECT_FALSE(std::filesystem::exists(outputPath));
 }
 
-// HTML-only flags are prefixed like the SVG and PPT ones, and the unprefixed spelling is not an
-// alias: there is no compatibility layer to keep in step with.
-CLI_TEST(PAGXCliTest, Export_HtmlNoAnimationsFlagIsPrefixed) {
+// Animations are opt-in, so the flag that enables them is the positive, HTML-scoped one. Neither the
+// unprefixed spelling nor a negated alias exists: there is no compatibility layer to keep in step.
+CLI_TEST(PAGXCliTest, Export_HtmlAnimationsFlagIsPrefixed) {
   auto inputPath = CopyResourceToTemp(
-      "resources/pagx_to_html/animations/fill/04_alpha_on_text.pagx", "CliHtmlNoAnim.pagx");
-  auto prefixedOutput = TempDir() + "/CliHtmlNoAnim_prefixed.html";
-  auto withAnimations = TempDir() + "/CliHtmlNoAnim_on.html";
+      "resources/pagx_to_html/animations/fill/04_alpha_on_text.pagx", "CliHtmlAnim.pagx");
+  auto withAnimations = TempDir() + "/CliHtmlAnim_on.html";
+  auto staticOutput = TempDir() + "/CliHtmlAnim_static.html";
 
-  EXPECT_EQ(CallRun(pagx::cli::RunExport, {"export", "--html-no-animations", "--input", inputPath,
-                                           "--output", prefixedOutput}),
+  EXPECT_EQ(CallRun(pagx::cli::RunExport, {"export", "--html-animations", "--input", inputPath,
+                                           "--output", withAnimations}),
             0);
   EXPECT_EQ(
-      CallRun(pagx::cli::RunExport, {"export", "--input", inputPath, "--output", withAnimations}),
-      0);
+      CallRun(pagx::cli::RunExport, {"export", "--input", inputPath, "--output", staticOutput}), 0);
 
-  EXPECT_EQ(ReadTextFile(prefixedOutput).find("@keyframes"), std::string::npos);
   EXPECT_NE(ReadTextFile(withAnimations).find("@keyframes"), std::string::npos);
-  EXPECT_NE(CallRun(pagx::cli::RunExport, {"export", "--no-animations", "--input", inputPath,
-                                           "--output", prefixedOutput}),
+  EXPECT_EQ(ReadTextFile(staticOutput).find("@keyframes"), std::string::npos);
+  EXPECT_NE(CallRun(pagx::cli::RunExport, {"export", "--html-no-animations", "--input", inputPath,
+                                           "--output", staticOutput}),
+            0);
+  EXPECT_NE(CallRun(pagx::cli::RunExport,
+                    {"export", "--no-animations", "--input", inputPath, "--output", staticOutput}),
             0);
 }
 
@@ -2422,8 +2424,8 @@ CLI_TEST(PAGXCliTest, Export_RejectsFormatScopedFlagOnOtherFormat) {
   std::filesystem::remove(svgOutput);
   std::filesystem::remove(htmlOutput);
 
-  EXPECT_NE(CallRun(pagx::cli::RunExport, {"export", "--html-no-animations", "--input", inputPath,
-                                           "--output", svgOutput}),
+  EXPECT_NE(CallRun(pagx::cli::RunExport,
+                    {"export", "--html-animations", "--input", inputPath, "--output", svgOutput}),
             0);
   EXPECT_FALSE(std::filesystem::exists(svgOutput));
 

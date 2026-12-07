@@ -265,7 +265,7 @@ std::string BuildHTML(PAGXDocument& doc, HTMLOutputMode mode, const HTMLExporter
     return {};
   }
 
-  HTMLAnimationSession animSession(doc, ctx, options.exportAnimations);
+  HTMLAnimationSession animSession(doc, ctx, ctx.exportAnimations);
 
   // Pre-pass: for every compatible PlusDarker Layer, render a cropped backdrop PNG with the layer
   // temporarily hidden. The resulting base64 data URLs are consumed by writeLayer below to emit an
@@ -356,11 +356,8 @@ std::string BuildHTML(PAGXDocument& doc, HTMLOutputMode mode, const HTMLExporter
   // Animation CSS is independent of the font rules: keep it in its own buffer and emit it in its
   // own <style> so that changing how fonts are written can never drop the keyframes.
   std::string animationCss;
-  if (ctx.animationError.empty() && animSession.isActive()) {
+  if (animSession.isActive()) {
     animationCss = animSession.emitKeyframesAndWeave(bodyStr);
-  }
-  if (!ctx.animationError.empty()) {
-    return {};
   }
 
   // Insert @font-face rules for embedded WOFF2 fonts
@@ -402,25 +399,28 @@ std::string BuildHTML(PAGXDocument& doc, HTMLOutputMode mode, const HTMLExporter
 // html will finally point.
 std::string BuildHTMLForDirectory(PAGXDocument& doc, const std::string& writeDir,
                                   const std::string& urlPrefix, HTMLOutputMode mode,
-                                  const HTMLExporter::Options& options, std::string* errorMsg) {
+                                  const HTMLExporter::Options& options, bool exportAnimations) {
   HTMLWriterContext ctx;
   ctx.docWidth = doc.width;
   ctx.docHeight = doc.height;
   ctx.staticImgDir = writeDir;
   ctx.staticImgUrlPrefix = urlPrefix;
   ctx.rasterScale = std::clamp(options.rasterScale, 0.01f, 4.0f);
+  ctx.exportAnimations = exportAnimations;
 
-  auto result = BuildHTML(doc, mode, options, ctx);
-  if (errorMsg != nullptr && !ctx.animationError.empty()) {
-    *errorMsg = ctx.animationError;
-  }
-  return result;
+  return BuildHTML(doc, mode, options, ctx);
 }
 
 }  // namespace
 
 std::string HTMLExporter::ToHTML(PAGXDocument& doc, const std::string& resourceDir,
                                  HTMLOutputMode mode, const Options& options,
+                                 std::string* errorMsg) {
+  return ToHTML(doc, resourceDir, mode, options, false, errorMsg);
+}
+
+std::string HTMLExporter::ToHTML(PAGXDocument& doc, const std::string& resourceDir,
+                                 HTMLOutputMode mode, const Options& options, bool exportAnimations,
                                  std::string* errorMsg) {
   if (!CheckOutputViewExportSupport(doc, "HTML", errorMsg)) {
     return {};
@@ -460,11 +460,16 @@ std::string HTMLExporter::ToHTML(PAGXDocument& doc, const std::string& resourceD
     urlPrefix += '/';
   }
 
-  return BuildHTMLForDirectory(doc, resourceDir, urlPrefix, mode, options, errorMsg);
+  return BuildHTMLForDirectory(doc, resourceDir, urlPrefix, mode, options, exportAnimations);
 }
 
 bool HTMLExporter::ToFile(PAGXDocument& document, const std::string& filePath,
                           const Options& options, std::string* errorMsg) {
+  return ToFile(document, filePath, options, false, errorMsg);
+}
+
+bool HTMLExporter::ToFile(PAGXDocument& document, const std::string& filePath,
+                          const Options& options, bool exportAnimations, std::string* errorMsg) {
   if (!CheckOutputViewExportSupport(document, "HTML", errorMsg)) {
     return false;
   }
@@ -517,7 +522,7 @@ bool HTMLExporter::ToFile(PAGXDocument& document, const std::string& filePath,
   // ToFile always produces a full HTML document (standalone file needs DOCTYPE). The markup has to
   // reference the final directory name, not the staging one.
   auto html = BuildHTMLForDirectory(document, stagingDir.string(), stem + "/",
-                                    HTMLOutputMode::FullDocument, options, errorMsg);
+                                    HTMLOutputMode::FullDocument, options, exportAnimations);
   if (html.empty()) {
     std::filesystem::remove_all(stagingDir, ec);
     if (errorMsg && errorMsg->empty()) {
@@ -635,6 +640,11 @@ bool HTMLExporter::ToFile(PAGXDocument& document, const std::string& filePath,
 
 std::shared_ptr<Data> HTMLExporter::ToData(PAGXDocument& document, const Options& options,
                                            std::string* errorMsg) {
+  return ToData(document, options, false, errorMsg);
+}
+
+std::shared_ptr<Data> HTMLExporter::ToData(PAGXDocument& document, const Options& options,
+                                           bool exportAnimations, std::string* errorMsg) {
   if (!CheckOutputViewExportSupport(document, "HTML", errorMsg)) {
     return nullptr;
   }
@@ -646,14 +656,9 @@ std::shared_ptr<Data> HTMLExporter::ToData(PAGXDocument& document, const Options
   ctx.zipWriter = &zipWriter;
   ctx.staticImgUrlPrefix = "assets/";
   ctx.rasterScale = std::clamp(options.rasterScale, 0.01f, 4.0f);
+  ctx.exportAnimations = exportAnimations;
 
   auto html = BuildHTML(document, HTMLOutputMode::FullDocument, options, ctx);
-  if (!ctx.animationError.empty()) {
-    if (errorMsg != nullptr) {
-      *errorMsg = ctx.animationError;
-    }
-    return nullptr;
-  }
   if (html.empty()) {
     if (errorMsg && errorMsg->empty()) {
       *errorMsg = "document produced no HTML output.";

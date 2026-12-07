@@ -54,8 +54,11 @@
 
 namespace pag {
 
+// The tests in this file are about the animation path, so they ask for it explicitly. A test that
+// grades the static route passes `false` here instead of flipping an option.
 static std::string ConvertToHTML(const std::shared_ptr<pagx::PAGXDocument>& doc,
-                                 const pagx::HTMLExportOptions& options = {}) {
+                                 const pagx::HTMLExportOptions& options = {},
+                                 bool exportAnimations = true) {
   if (doc == nullptr) {
     return "";
   }
@@ -63,17 +66,20 @@ static std::string ConvertToHTML(const std::shared_ptr<pagx::PAGXDocument>& doc,
   // content only; the PNG files written here are not validated, so cross-test filename
   // collisions (e.g. dgc0.png from two different samples) are harmless.
   auto tmpAssets = ProjectPath::Absolute("test/out/PAGXHtmlTest/tmp-assets");
-  return pagx::HTMLExporter::ToHTML(*doc, tmpAssets, pagx::HTMLOutputMode::Fragment, options);
+  return pagx::HTMLExporter::ToHTML(*doc, tmpAssets, pagx::HTMLOutputMode::Fragment, options,
+                                    exportAnimations);
 }
 
 static std::string LoadAndConvert(const std::string& pagxPath,
-                                  const pagx::HTMLExportOptions& options = {}) {
-  return ConvertToHTML(pagx::PAGXImporter::FromFile(pagxPath), options);
+                                  const pagx::HTMLExportOptions& options = {},
+                                  bool exportAnimations = true) {
+  return ConvertToHTML(pagx::PAGXImporter::FromFile(pagxPath), options, exportAnimations);
 }
 
 static std::string LoadXMLAndConvert(const std::string& xml,
-                                     const pagx::HTMLExportOptions& options = {}) {
-  return ConvertToHTML(pagx::PAGXImporter::FromXML(xml), options);
+                                     const pagx::HTMLExportOptions& options = {},
+                                     bool exportAnimations = true) {
+  return ConvertToHTML(pagx::PAGXImporter::FromXML(xml), options, exportAnimations);
 }
 
 static std::string FindTagContaining(const std::string& html, const std::string& marker) {
@@ -2030,13 +2036,11 @@ CLI_TEST(PAGXHtmlTest, AnimatedGroupPositionKeepsParentFill) {
 
   pagx::HTMLExportOptions options;
   options.extractStyleSheet = false;
-  options.exportAnimations = false;
-  auto staticHtml = LoadXMLAndConvert(xml, options);
+  auto staticHtml = LoadXMLAndConvert(xml, options, false);
   ASSERT_FALSE(staticHtml.empty());
   ASSERT_NE(staticHtml.find("#F59E0B"), std::string::npos);
 
-  options.exportAnimations = true;
-  auto animatedHtml = LoadXMLAndConvert(xml, options);
+  auto animatedHtml = LoadXMLAndConvert(xml, options, true);
   ASSERT_FALSE(animatedHtml.empty());
   EXPECT_NE(animatedHtml.find("100% { transform: translate(120px, 20px); }"), std::string::npos);
   auto groupTag = FindTagContaining(animatedHtml, "id=\"moveGroup\"");
@@ -3765,8 +3769,7 @@ CLI_TEST(PAGXHtmlTest, AnimationSwitchOffIsolation) {
   ASSERT_FALSE(docWithAnim->animations.empty());
 
   pagx::HTMLExportOptions offOptions;
-  offOptions.exportAnimations = false;
-  auto htmlWithFlagOff = ConvertToHTML(docWithAnim, offOptions);
+  auto htmlWithFlagOff = ConvertToHTML(docWithAnim, offOptions, false);
   ASSERT_FALSE(htmlWithFlagOff.empty());
   EXPECT_EQ(htmlWithFlagOff.find("@keyframes"), std::string::npos);
   EXPECT_EQ(htmlWithFlagOff.find("animation:"), std::string::npos);
@@ -6646,8 +6649,7 @@ CLI_TEST(PAGXHtmlTest, MergedSvgKeepsGradientGeometryOfEachDraw) {
 
   pagx::HTMLExportOptions staticOptions;
   staticOptions.extractStyleSheet = false;
-  staticOptions.exportAnimations = false;
-  auto singleHtml = LoadXMLAndConvert(xml, staticOptions);
+  auto singleHtml = LoadXMLAndConvert(xml, staticOptions, false);
   ASSERT_FALSE(singleHtml.empty());
 
   pagx::HTMLExportOptions animatedOptions;
@@ -6692,8 +6694,7 @@ CLI_TEST(PAGXHtmlTest, GroupAnimatedTransformMatchesStaticMatrix) {
 
   pagx::HTMLExportOptions staticOptions;
   staticOptions.extractStyleSheet = false;
-  staticOptions.exportAnimations = false;
-  auto staticHtml = LoadXMLAndConvert(xml, staticOptions);
+  auto staticHtml = LoadXMLAndConvert(xml, staticOptions, false);
   ASSERT_FALSE(staticHtml.empty());
   auto staticTag = FindTagContaining(staticHtml, "transform:");
   ASSERT_FALSE(staticTag.empty()) << staticHtml;
@@ -6931,16 +6932,15 @@ CLI_TEST(PAGXHtmlTest, AnimationMixedTextKeepsDocumentAndStaticExportUnchanged) 
   auto doc = pagx::PAGXImporter::FromXML(MixedTextXML());
   ASSERT_NE(doc, nullptr);
   pagx::HTMLExportOptions options;
-  options.exportAnimations = false;
-  auto before = ConvertToHTML(doc, options);
-  options.exportAnimations = true;
-  auto animated = ConvertToHTML(doc, options);
+  auto before = ConvertToHTML(doc, options, false);
+  auto animated = ConvertToHTML(doc, options, true);
   ASSERT_FALSE(animated.empty());
-  options.exportAnimations = false;
-  EXPECT_EQ(before, ConvertToHTML(doc, options));
+  EXPECT_EQ(before, ConvertToHTML(doc, options, false));
 }
 
-CLI_TEST(PAGXHtmlTest, AnimationMixedTextReportsUnsupportedInputInFileAndZipOutputs) {
+// An animation the exporter cannot express is skipped for that target only: the call still
+// succeeds, the target keeps its static picture, and no rule or declaration refers to it.
+CLI_TEST(PAGXHtmlTest, AnimationMixedTextSkipsUnsupportedInputAndKeepsExportsSucceeding) {
   for (const auto& xml :
        {MixedTextXML(false, false, "A&#10;B"), MixedTextXML(false, false, "AB", 5000)}) {
     auto doc = pagx::PAGXImporter::FromXML(xml);
@@ -6948,18 +6948,20 @@ CLI_TEST(PAGXHtmlTest, AnimationMixedTextReportsUnsupportedInputInFileAndZipOutp
     std::string error;
     auto html =
         pagx::HTMLExporter::ToHTML(*doc, ProjectPath::Absolute("test/out/PAGXHtmlTest/tmp-assets"),
-                                   pagx::HTMLOutputMode::Fragment, {}, &error);
-    EXPECT_TRUE(html.empty());
-    EXPECT_NE(error.find("Mixed text animation"), std::string::npos) << error;
+                                   pagx::HTMLOutputMode::Fragment, {}, true, &error);
+    ASSERT_FALSE(html.empty());
+    EXPECT_TRUE(error.empty()) << error;
+    EXPECT_EQ(html.find("@keyframes"), std::string::npos) << html;
+    EXPECT_EQ(html.find("animation:"), std::string::npos) << html;
     error.clear();
-    EXPECT_EQ(pagx::HTMLExporter::ToData(*doc, {}, &error), nullptr);
-    EXPECT_NE(error.find("Mixed text animation"), std::string::npos) << error;
+    EXPECT_NE(pagx::HTMLExporter::ToData(*doc, {}, true, &error), nullptr);
+    EXPECT_TRUE(error.empty()) << error;
   }
 }
 
 // A random order permutes which glyphs a window value lands on; the composed path evaluates the
-// selector by glyph index, so it must refuse rather than silently linearise the window.
-CLI_TEST(PAGXHtmlTest, AnimationMixedTextRejectsRandomOrderSelector) {
+// selector by glyph index, so it skips the target rather than silently linearising the window.
+CLI_TEST(PAGXHtmlTest, AnimationMixedTextSkipsRandomOrderSelector) {
   auto xml = MixedTextXML();
   auto at = xml.find("shape=\"rampUp\"");
   ASSERT_NE(at, std::string::npos);
@@ -6969,9 +6971,61 @@ CLI_TEST(PAGXHtmlTest, AnimationMixedTextRejectsRandomOrderSelector) {
   std::string error;
   auto html =
       pagx::HTMLExporter::ToHTML(*doc, ProjectPath::Absolute("test/out/PAGXHtmlTest/tmp-assets"),
-                                 pagx::HTMLOutputMode::Fragment, {}, &error);
-  EXPECT_TRUE(html.empty());
-  EXPECT_NE(error.find("ordered RangeSelector"), std::string::npos) << error;
+                                 pagx::HTMLOutputMode::Fragment, {}, true, &error);
+  ASSERT_FALSE(html.empty());
+  EXPECT_TRUE(error.empty()) << error;
+  EXPECT_EQ(html.find("@keyframes"), std::string::npos) << html;
+  EXPECT_EQ(html.find("animation:"), std::string::npos) << html;
+}
+
+// One skipped target must not cost its neighbours their animation, and it must leave nothing
+// behind that would point at it: no rule name, no declaration, no per-glyph span.
+CLI_TEST(PAGXHtmlTest, SkippedTargetKeepsNeighbourAnimationAndLeavesNoTrace) {
+  const char* xml = R"(<pagx width="320" height="200">
+    <Layer>
+      <Text id="mixed" text="A&#10;B" fontFamily="Arial" fontStyle="Bold" fontSize="20"
+            position="40,100"/>
+      <TextModifier id="mod" position="0,-12" fillColor="#9333EA">
+        <RangeSelector id="sel" shape="rampUp" start="0" end="1"/>
+      </TextModifier>
+      <Fill color="#BE123C"/>
+    </Layer>
+    <Layer id="box" left="200" top="100" width="40" height="40">
+      <Rectangle width="40" height="40"/>
+      <Fill color="#0891B2"/>
+    </Layer>
+    <Animations>
+      <Animation id="skip" duration="60" frameRate="60" loop="once">
+        <Object target="mixed">
+          <Channel name="fontSize" type="float">
+            <Key time="0" value="20" interpolation="linear"/>
+            <Key time="60" value="40"/>
+          </Channel>
+        </Object>
+      </Animation>
+      <Animation id="keep" duration="60" frameRate="60" loop="once">
+        <Object target="box">
+          <Channel name="x" type="float">
+            <Key time="0" value="200" interpolation="linear"/>
+            <Key time="60" value="240"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadXMLAndConvert(xml, options, true);
+  ASSERT_FALSE(html.empty());
+
+  auto boxTag = FindTagContaining(html, "id=\"box\"");
+  ASSERT_FALSE(boxTag.empty()) << html;
+  EXPECT_NE(boxTag.find("animation:"), std::string::npos) << boxTag;
+  EXPECT_NE(html.find("@keyframes"), std::string::npos) << html;
+
+  // The skipped text keeps its static picture: no per-glyph span, and no rule keyed by it.
+  EXPECT_EQ(html.find("mixedGlyph"), std::string::npos) << html;
+  EXPECT_EQ(html.find("@keyframes mixed"), std::string::npos) << html;
 }
 
 CLI_TEST(PAGXHtmlTest, AnimationMixedTextCompositionSlotsKeepIndependentPhases) {
@@ -7669,8 +7723,7 @@ CLI_TEST(PAGXHtmlTest, AnimationVisibleRetainsInitiallyHiddenLayerContents) {
   EXPECT_NE(KeyframeStopOf(html, "id=\"hiddenBox\"", "50%").find("visibility: visible"),
             std::string::npos);
 
-  opts.exportAnimations = false;
-  auto staticHtml = LoadXMLAndConvert(xml, opts);
+  auto staticHtml = LoadXMLAndConvert(xml, opts, false);
   ASSERT_FALSE(staticHtml.empty());
   auto staticTag = FindTagContaining(staticHtml, "id=\"hiddenBox\"");
   EXPECT_NE(staticTag.find("display:none"), std::string::npos);
@@ -7719,11 +7772,9 @@ CLI_TEST(PAGXHtmlTest, AnimationGeometryCorpus) {
       EXPECT_NE(lastStop.find(expected), std::string::npos) << geometry.file << ' ' << expected;
     }
 
-    options.exportAnimations = false;
-    auto withoutAnimation = LoadAndConvert(ProjectPath::Absolute(path), options);
+    auto withoutAnimation = LoadAndConvert(ProjectPath::Absolute(path), options, false);
     EXPECT_EQ(withoutAnimation.find("@keyframes"), std::string::npos) << geometry.file;
     EXPECT_EQ(withoutAnimation.find("animation:"), std::string::npos) << geometry.file;
-    options.exportAnimations = true;
   }
 }
 
@@ -7777,10 +7828,9 @@ CLI_TEST(PAGXHtmlTest, AnimationTrimPathEndCorpus) {
   auto last = KeyframeStopOf(html, "id=\"trimPath\"", "100%");
   EXPECT_NE(last.find("stroke-dasharray: 0 1"), std::string::npos) << last;
   EXPECT_NE(last.find("visibility: hidden"), std::string::npos) << last;
-  options.exportAnimations = false;
   auto withoutAnimation = LoadAndConvert(
       ProjectPath::Absolute("resources/pagx_to_html/animations/geometry/04_trim_path_end.pagx"),
-      options);
+      options, false);
   EXPECT_EQ(withoutAnimation.find("@keyframes"), std::string::npos);
   EXPECT_EQ(withoutAnimation.find("pathLength=\"1\""), std::string::npos);
 }
@@ -8309,8 +8359,8 @@ CLI_TEST(PAGXHtmlTest, TrimOnADashedStrokeKeepsDashesAndWarns) {
   ASSERT_TRUE(doc != nullptr);
   std::string error = {};
   testing::internal::CaptureStderr();
-  auto html =
-      pagx::HTMLExporter::ToHTML(*doc, TempDir(), pagx::HTMLOutputMode::Fragment, options, &error);
+  auto html = pagx::HTMLExporter::ToHTML(*doc, TempDir(), pagx::HTMLOutputMode::Fragment, options,
+                                         true, &error);
   const auto warning = testing::internal::GetCapturedStderr();
   EXPECT_FALSE(html.empty()) << error;
   EXPECT_TRUE(error.empty()) << error;
@@ -8359,7 +8409,7 @@ CLI_TEST(PAGXHtmlTest, TrimDashFactsStayWithEachPaint) {
     std::string error = {};
     testing::internal::CaptureStderr();
     const auto html = pagx::HTMLExporter::ToHTML(*doc, TempDir(), pagx::HTMLOutputMode::Fragment,
-                                                 options, &error);
+                                                 options, true, &error);
     const auto warning = testing::internal::GetCapturedStderr();
     EXPECT_FALSE(html.empty()) << error;
     EXPECT_TRUE(error.empty()) << error;
@@ -8391,7 +8441,7 @@ CLI_TEST(PAGXHtmlTest, TrimDoesNotRejectAnUnrelatedDashedPaint) {
   std::string error = {};
   testing::internal::CaptureStderr();
   const auto html =
-      pagx::HTMLExporter::ToHTML(*doc, TempDir(), pagx::HTMLOutputMode::Fragment, {}, &error);
+      pagx::HTMLExporter::ToHTML(*doc, TempDir(), pagx::HTMLOutputMode::Fragment, {}, true, &error);
   const auto warning = testing::internal::GetCapturedStderr();
   EXPECT_FALSE(html.empty()) << error;
   EXPECT_TRUE(error.empty()) << error;
@@ -8433,11 +8483,10 @@ CLI_TEST(PAGXHtmlTest, DashTrimFallbackMatchesStaticAndKeepsOtherChannels) {
       ASSERT_TRUE(doc != nullptr);
       pagx::HTMLExportOptions options = {};
       options.extractStyleSheet = false;
-      options.exportAnimations = animated;
       std::string error = {};
       testing::internal::CaptureStderr();
       const auto html = pagx::HTMLExporter::ToHTML(*doc, TempDir(), pagx::HTMLOutputMode::Fragment,
-                                                   options, &error);
+                                                   options, animated, &error);
       const auto warning = testing::internal::GetCapturedStderr();
       ASSERT_FALSE(html.empty()) << error;
       EXPECT_TRUE(error.empty()) << error;
@@ -8684,7 +8733,7 @@ CLI_TEST(PAGXHtmlTest, AnimationSampleFileExport) {
   auto htmlPath = base + "/sample.html";
   pagx::HTMLExportOptions options;
   std::string error;
-  ASSERT_TRUE(pagx::HTMLExporter::ToFile(*doc, htmlPath, options, &error)) << error;
+  ASSERT_TRUE(pagx::HTMLExporter::ToFile(*doc, htmlPath, options, true, &error)) << error;
   ASSERT_TRUE(std::filesystem::exists(htmlPath));
   EXPECT_FALSE(std::filesystem::exists(base + "/sample.tmp"));
   auto html = ReadTextFile(htmlPath);
@@ -9055,8 +9104,7 @@ CLI_TEST(PAGXHtmlTest, MultiGroupSVGDrawsCoalesceAndExpandStrokeBounds) {
   EXPECT_NE(html.find("viewBox=\"0 1 24 21\""), std::string::npos);
 
   pagx::HTMLExportOptions staticOptions;
-  staticOptions.exportAnimations = false;
-  auto staticHtml = LoadXMLAndConvert(xml, staticOptions);
+  auto staticHtml = LoadXMLAndConvert(xml, staticOptions, false);
   EXPECT_EQ(CountOccurrences(staticHtml, "<svg"), 2u);
   EXPECT_EQ(staticHtml.find("@keyframes"), std::string::npos);
 }
@@ -9689,8 +9737,7 @@ CLI_TEST(PAGXHtmlTest, StaticGroupKeepsTheContainerAlpha) {
   </pagx>)";
 
   pagx::HTMLExportOptions options;
-  options.exportAnimations = false;
-  auto html = LoadXMLAndConvert(xml, options);
+  auto html = LoadXMLAndConvert(xml, options, false);
   ASSERT_FALSE(html.empty());
   auto wrapper = FindTagContaining(html, "class=\"pagx-group\"");
   ASSERT_FALSE(wrapper.empty()) << html;
@@ -9710,8 +9757,7 @@ CLI_TEST(PAGXHtmlTest, StaticTrimPathAfterThePainterKeepsItsPosition) {
   </pagx>)";
 
   pagx::HTMLExportOptions options;
-  options.exportAnimations = false;
-  auto html = LoadXMLAndConvert(xml, options);
+  auto html = LoadXMLAndConvert(xml, options, false);
   ASSERT_FALSE(html.empty());
   // The painter flushed before the modifier reached it, so this draw is not trimmed. An animated
   // TrimPath is the exception the exporter resolves up front.
@@ -9731,8 +9777,7 @@ CLI_TEST(PAGXHtmlTest, StaticContourMaskKeepsTheAuthoredBox) {
   </pagx>)";
 
   pagx::HTMLExportOptions options;
-  options.exportAnimations = false;
-  auto html = LoadXMLAndConvert(xml, options);
+  auto html = LoadXMLAndConvert(xml, options, false);
   ASSERT_FALSE(html.empty());
   // The clip traces the authored box, not the layout-resolved one the constraints would give it.
   EXPECT_NE(html.find("<rect x=\"140\" y=\"80\" width=\"40\" height=\"40\"/>"), std::string::npos)

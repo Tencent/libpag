@@ -280,6 +280,10 @@ class HTMLWriterContext {
   // a non-empty `animation.elementIds` (that set is only filled for non-Layer targets), which is what
   // the coalesced viewport and the `<path>` forcing need.
   bool animationsActive = false;
+  // Whether the export turns the document's authored animations into CSS. Off unless the caller
+  // asks for them: the importer defaults the same way, and a static frame is the historical
+  // output of every exporter entry point.
+  bool exportAnimations = false;
   // Fade variables of the layers that currently distribute their alpha to their paints, outermost
   // first. A paint multiplies all of them, so nested fading layers compound (R16).
   std::vector<std::string> fadeVars = {};
@@ -289,7 +293,6 @@ class HTMLWriterContext {
   unsigned fadeVarCounter = 0;
   float docWidth = 0;
   float docHeight = 0;
-  std::string animationError = {};
   std::map<const Stroke*, std::unordered_set<const TrimPath*>> ignoredDashTrims = {};
   std::unordered_set<const Composition*> visitedCompositions = {};
 
@@ -575,6 +578,10 @@ class HTMLWriterContext {
     // ColorStop -> id of the <stop> element it writes, so a colour channel can animate stop-color.
     std::unordered_map<const Node*, std::string> colorStopIds = {};
     std::unordered_set<const Text*> layoutAnimatedTexts = {};
+    // Targets whose authored animation cannot be expressed in CSS. A skipped target keeps its
+    // static picture and every bundle it drives is dropped before its `animation` declaration is
+    // woven, so the rest of the document stays animated while this target renders as a still.
+    std::unordered_set<const Node*> skippedAnimationTargets = {};
     std::unordered_map<const Text*, std::vector<Point>> mixedTextPositions = {};
     std::unordered_set<const RangeSelector*> animatedRangeSelectors = {};
     // TextModifiers with an animated channel: every glyph the modifier reaches needs its own rule.
@@ -675,6 +682,14 @@ class HTMLWriterContext {
  private:
   int _id = 0;
 };
+
+/**
+ * Reports that one animation target cannot be expressed in CSS, and records it so the compile pass
+ * drops every bundle the target drives. The target is exported as its static picture; the rest of
+ * the document keeps its animations. One target warns once, and later reports for it are silent.
+ */
+void ReportSkippedAnimationTarget(HTMLWriterContext& ctx, const Node& target,
+                                  const std::string& reason);
 
 class RecursionGuard {
  public:

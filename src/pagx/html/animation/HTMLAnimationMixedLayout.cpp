@@ -145,13 +145,12 @@ bool ValidateLayoutRequest(const RangeSelectorGlyph& glyph, const BundleChannelS
       timing.effectiveDuration > MAX_MIXED_DURATION_FRAMES ||
       static_cast<double>(glyph.totalGlyphs) * (timing.effectiveDuration + 1) >
           MAX_MIXED_GLYPH_FRAMES) {
-    error = "Mixed text animation exceeds the glyph/frame budget: " + glyph.ownerText->id;
+    error = "Mixed text animation exceeds the glyph/frame budget";
     return false;
   }
   if (channels.fontFamilyCh != nullptr || channels.fontStyleCh != nullptr ||
       channels.fauxBoldCh != nullptr || channels.fauxItalicCh != nullptr) {
-    error =
-        "Mixed text animation requires a stable font face and synthesis: " + glyph.ownerText->id;
+    error = "Mixed text animation requires a stable font face and synthesis";
     return false;
   }
   return true;
@@ -167,7 +166,7 @@ bool ResolveLayoutOwner(PAGXDocument& doc, const RangeSelectorGlyph& glyph,
   }
   auto* node = ResolveTargetNode(doc, glyph.ownerText->id);
   if (node == nullptr || node != glyph.ownerText || node->nodeType() != NodeType::Text) {
-    error = "Mixed text animation cannot resolve its layout owner: " + glyph.ownerText->id;
+    error = "Mixed text animation cannot resolve its layout owner";
     return false;
   }
   *out = static_cast<Text*>(node);
@@ -206,7 +205,7 @@ bool ReadGlyphPositions(const HTMLWriterContext& ctx, const Text* owner, size_t 
                         std::vector<tgfx::Point>& out, std::string& error) {
   auto found = ctx.animation.mixedTextPositions.find(owner);
   if (found == ctx.animation.mixedTextPositions.end() || found->second.size() != totalGlyphs) {
-    error = "Mixed text animation has no recorded glyph positions: " + owner->id;
+    error = "Mixed text animation has no recorded glyph positions";
     return false;
   }
   for (const auto& position : found->second) {
@@ -225,7 +224,7 @@ bool ValidateGlyphIdentity(const std::vector<TextLayoutGlyphRun>& runs, const Te
   size_t bytesLeft = owner->text.size();
   for (const auto& run : runs) {
     if (!run.xforms.empty() || run.positions.size() != run.glyphs.size()) {
-      error = "Mixed text animation does not support transformed glyph runs: " + owner->id;
+      error = "Mixed text animation does not support transformed glyph runs";
       return false;
     }
     for (size_t index = 0; index < run.glyphs.size(); ++index) {
@@ -233,7 +232,7 @@ bool ValidateGlyphIdentity(const std::vector<TextLayoutGlyphRun>& runs, const Te
       size_t length = DecodeUTF8(cursor, bytesLeft, &codepoint);
       if (length == 0 || run.glyphs[index] == 0 ||
           run.font.getGlyphID(std::string(cursor, length)) != run.glyphs[index]) {
-        error = "Mixed text animation requires one stable glyph per character: " + owner->id;
+        error = "Mixed text animation requires one stable glyph per character";
         return false;
       }
       cursor += length;
@@ -244,7 +243,7 @@ bool ValidateGlyphIdentity(const std::vector<TextLayoutGlyphRun>& runs, const Te
   }
   if (bytesLeft != 0 || current.size() != totalGlyphs ||
       (!identity.empty() && identity != current)) {
-    error = "Mixed text animation changed its glyph mapping: " + owner->id;
+    error = "Mixed text animation changed its glyph mapping";
     return false;
   }
   identity = std::move(current);
@@ -278,7 +277,7 @@ bool LayoutOneFrame(const HTMLWriterContext& ctx, LayoutContext& context,
   params.letterSpacing = EvalFloatChannel(state.letterSpacingCh, frame, params.letterSpacing);
   if (!std::isfinite(params.fontSize) || params.fontSize <= 0.0f ||
       !std::isfinite(params.letterSpacing)) {
-    error = "Mixed text animation has invalid layout parameters: " + owner->id;
+    error = "Mixed text animation has invalid layout parameters";
     return false;
   }
   auto layout = MakeStandaloneParams(text);
@@ -286,7 +285,7 @@ bool LayoutOneFrame(const HTMLWriterContext& ctx, LayoutContext& context,
   const std::vector<TextLayoutGlyphRun>* runs = result.getGlyphRuns(text);
   sample.fontSize = params.fontSize * layout.textScale;
   if (runs == nullptr || runs->empty()) {
-    error = "Mixed text animation produced no glyph layout: " + owner->id;
+    error = "Mixed text animation produced no glyph layout";
     return false;
   }
   if (!ValidateGlyphIdentity(*runs, owner, static_cast<size_t>(glyph.totalGlyphs), identity,
