@@ -34,6 +34,7 @@
 #pragma clang diagnostic pop
 #include "tgfx/core/ImageCodec.h"
 #include "tgfx/core/Surface.h"
+#include "utils/DevicePool.h"
 #include "utils/TestDir.h"
 #include "utils/TestUtils.h"
 
@@ -113,14 +114,14 @@ bool Baseline::Compare(const std::shared_ptr<ByteData>& byteData, const std::str
 
 bool Baseline::IsNonGpuPixelComparison(const std::string& testSuite, const std::string& testName,
                                        const std::string& key) {
-  // CPU codec output and external Chromium screenshots do not use libpag's Metal glyph atlas.
+  // CPU codec output and external Chromium screenshots do not use libpag's shared glyph atlas.
   return (testSuite == "PAGImageTest" && testName == "image2" && key == "PAGImageTest/image2") ||
          (testSuite == "PAGXHtmlTest" && testName == "HtmlScreenshotCompare" &&
           key.rfind("PAGXTest/html/", 0) == 0);
 }
 
 bool Baseline::CheckPixelComparison(const std::string& key, bool allowNonGpu) {
-#if defined(TGFX_USE_METAL)
+#if PAG_TEST_HAS_SHARED_GLYPH_ATLAS
   if (PAGTest::IsPixelComparison()) {
     return true;
   }
@@ -129,10 +130,11 @@ bool Baseline::CheckPixelComparison(const std::string& key, bool allowNonGpu) {
       IsNonGpuPixelComparison(test->test_suite_name(), test->name(), key)) {
     return true;
   }
-  ADD_FAILURE() << "Metal pixel comparison requires a pixel-test declaration before rendering: "
-                << (test ? test->test_suite_name() : "<no test>") << "."
-                << (test ? test->name() : "<no test>") << ", key=" << key
-                << ". Use PAG_PIXEL_TEST, PAGX_PIXEL_TEST or CLI_PIXEL_TEST.";
+  ADD_FAILURE()
+      << "Shared-atlas pixel comparison requires a pixel-test declaration before rendering: "
+      << (test ? test->test_suite_name() : "<no test>") << "."
+      << (test ? test->name() : "<no test>") << ", key=" << key
+      << ". Use PAG_PIXEL_TEST, PAGX_PIXEL_TEST or CLI_PIXEL_TEST.";
   return false;
 #else
   USE(key);

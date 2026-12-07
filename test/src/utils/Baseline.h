@@ -31,7 +31,7 @@
 namespace pag {
 class Baseline {
  public:
-  // Metal-rendered pixels require PAG_PIXEL_TEST, PAGX_PIXEL_TEST or CLI_PIXEL_TEST so atlas
+  // Shared-atlas pixels require PAG_PIXEL_TEST, PAGX_PIXEL_TEST or CLI_PIXEL_TEST so atlas
   // isolation happens before drawing. Bitmap/Pixmap readbacks are checked too; only the explicit
   // CPU codec/external screenshot cases are exempt. ByteData compares serialized CPU data.
   static bool Compare(std::shared_ptr<tgfx::Surface> surface, const std::string& key);
