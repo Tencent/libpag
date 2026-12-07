@@ -76,9 +76,10 @@ struct SVGExportOptions {
    * best-effort basis (TextPath / TextModifier drop, diamond/conic gradient fall back to radial),
    * and reports the degradation. BackgroundBlurStyle and GlassStyle remain vector output with the
    * backdrop effect silently dropped, since SVG has no portable backdrop-blur / glass primitive.
-   * TextureFilter chains combined with layer styles, InnerShadowFilter, or NoiseFilter are baked
-   * because their source-order semantics are not currently losslessly representable by the SVG
-   * emitter. Naming is aligned with PPTExportOptions::bakeUnsupported.
+   * When bakeUnsupported is true, TextureFilter chains combined with layer styles,
+   * InnerShadowFilter, or NoiseFilter are baked because their source-order semantics are not
+   * currently losslessly representable by the SVG emitter. Naming is aligned with
+   * PPTExportOptions::bakeUnsupported.
    * The default value is true.
    */
   bool bakeUnsupported = true;

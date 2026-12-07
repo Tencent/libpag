@@ -73,11 +73,11 @@ struct HTMLExportOptions {
 
   /**
    * When true, self-contained layers carrying an effective TextureFilter are rasterized through
-   * the native tgfx renderer and embedded as PNG assets. This preserves PAGX pixels at the cost of
-   * turning the affected layer subtree into an image. Identity filters and layers whose subtree
-   * samples the backdrop remain on the HTML approximation path. When false, TextureFilter is
-   * emitted as an feTurbulence approximation and a warning is returned. If rasterization is
-   * unavailable, the exporter falls back to the approximation and reports why.
+   * the native tgfx renderer and emitted as PNG-backed <img> elements. This preserves PAGX pixels
+   * at the cost of turning the affected layer subtree into an image. Identity filters and layers
+   * whose subtree samples the backdrop remain on the HTML approximation path. When false,
+   * TextureFilter is emitted as an feTurbulence approximation and a warning is returned. If
+   * rasterization is unavailable, the exporter falls back to the approximation and reports why.
    *
    * The default is true, matching SVGExporter and PPTExporter fidelity-first behavior.
    */
@@ -103,7 +103,7 @@ class HTMLExporter {
    * CSS styles and SVG elements that visually reproduce the PAGX content in modern browsers.
    *
    * Resource directory contract: `resourceDir` is a mandatory absolute directory path where the
-   * exporter writes auxiliary image files. Three kinds of files land there:
+   * exporter writes auxiliary assets. The image assets written there are:
    *   1. PNGs rasterized from shapes whose color sources CSS cannot express natively
    *      (DiamondGradient, tiled ImagePattern, PlusDarker backdrops).
    *   2. PNGs rasterized for layers whose TextureFilter requires exact native pixels.

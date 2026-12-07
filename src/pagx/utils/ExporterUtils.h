@@ -78,9 +78,8 @@ uint32_t TextureSVGSeed(uint32_t seed);
  */
 float TextureSVGFrequency(float size);
 
-// Returns the texture displacement margin in layer-local units. TextureFilter currently produces
-// symmetric bounds; this helper validates the left/top side and falls back to the total width or
-// height if that symmetry assumption ever stops holding.
+// Returns the largest outward texture displacement margin around a unit rectangle, in layer-local
+// units.
 float TextureFilterOutset(const TextureFilter* filter);
 
 /**
