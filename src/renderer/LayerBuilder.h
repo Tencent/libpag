@@ -370,7 +370,7 @@ struct LayerBuildResult {
   std::shared_ptr<tgfx::Layer> root = nullptr;
   RuntimeBinding binding = {};
   // 1:1 pagx Layer -> tgfx Layer map, exposing only the first copy when a Composition is
-  // referenced by multiple Layers. Session users that need every copy use getTgfxLayers().
+  // referenced by multiple Layers. Runtime code that needs every copy uses RuntimeBinding.
   std::unordered_map<const Layer*, std::shared_ptr<tgfx::Layer>> layerMap = {};
 
   /**
@@ -461,82 +461,6 @@ class LayerBuilder {
    */
   static std::shared_ptr<tgfx::Layer> BuildLayerInto(const Layer* node, RuntimeBinding* binding,
                                                      const PAGXDocument* document);
-};
-
-/**
- * LayerBuilderSession wraps LayerBuilder with stateful behavior: it retains the build context
- * after build() returns so callers can later re-generate a layer's contents when an underlying
- * Image resource changes (e.g. progressive upgrade from a low-resolution thumbnail to a full
- * version). The class is intended for the progressive image loading flow on WeChat; other
- * platforms should keep using the static LayerBuilder::Build / BuildWithMap entry points.
- *
- * Lifecycle: create a session, call build() once per document (matching parsePAGX+buildLayers
- * cycle), and then call rebuildForFilePath() whenever the decoded image for a given filePath
- * changes (new image attached or evicted). Destroying the session releases all
- * cached layer/image state.
- *
- * IMPORTANT: The caller must guarantee that the PAGXDocument passed to build() remains valid
- * for the entire lifetime of this session. The session stores a non-owning pointer to the
- * document and dereferences it on every rebuildForFilePath() call. Destroy the session before
- * (or together with) the document.
- */
-class LayerBuilderSession {
- public:
-  LayerBuilderSession();
-  ~LayerBuilderSession();
-
-  LayerBuilderSession(const LayerBuilderSession&) = delete;
-  LayerBuilderSession& operator=(const LayerBuilderSession&) = delete;
-
-  /**
-   * Builds the layer tree for the given document. Behaves identically to
-   * LayerBuilder::BuildWithMap() but keeps the internal context alive for later rebuilds.
-   * @return The LayerBuildResult (root layer + pagx Layer to tgfx Layer mapping). The mapping
-   *         reflects the first tgfx layer produced for each pagx Layer; callers that need all
-   *         copies (for example to refresh every Composition instance that shares a Layer)
-   *         should use getTgfxLayers() instead.
-   */
-  LayerBuildResult build(PAGXDocument* document);
-
-  /**
-   * Rebuilds the tgfx vector contents of every layer whose fill/stroke references an
-   * ImagePattern backed by an Image node whose filePath matches the given value. Call this
-   * after the decoded image for the path changes so the renderer re-resolves it and picks up
-   * the new tgfx::Image. A single filePath may match multiple Image
-   * nodes and each Image node may be referenced by multiple Layers, which in turn may have
-   * been duplicated by Composition instancing; all such copies are refreshed in one call.
-   * @return The number of tgfx layers whose contents were regenerated. Zero means no layer
-   *         currently references the given filePath (or the document has not been built yet).
-   */
-  size_t rebuildForFilePath(const std::string& filePath);
-
-  /**
-   * Drops the entire internal image cache. Call this after the document undergoes structural
-   * node changes (e.g. after notifyChange with node additions or removals) because the
-   * cache keys are raw Image* pointers that become dangling when nodes are replaced.
-   */
-  void invalidateAllImages();
-
-  /**
-   * Returns every tgfx::Layer that was produced for layers referencing the given image file
-   * path. Combines findLayersByImageFilePath() and getTgfxLayers() into a single call so
-   * callers do not need to handle internal pagx::Layer pointers.
-   */
-  std::vector<std::shared_ptr<tgfx::Layer>> getTgfxLayersByImageFilePath(
-      const std::string& filePath) const;
-
-  /**
-   * Returns every tgfx::Layer that was produced for the given pagx Layer during build(). A
-   * pagx Layer may map to several tgfx layers when its owning Composition is instanced more
-   * than once; the returned vector preserves build order.
-   * @return An empty vector when the pagx Layer was not seen during build() (e.g. nullptr,
-   *         a mask-only layer that got skipped, or no build() call has been made yet).
-   */
-  std::vector<std::shared_ptr<tgfx::Layer>> getTgfxLayers(const Layer* pagxLayer) const;
-
- private:
-  struct Impl;
-  std::unique_ptr<Impl> impl;
 };
 
 }  // namespace pagx

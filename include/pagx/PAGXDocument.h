@@ -66,6 +66,47 @@ struct DocumentAccess;
 
 }  // namespace detail
 
+/**
+ * A non-owning view of an Image node and its owning document. Keep the root document and its
+ * resolved external document chain alive, and do not mutate the document concurrently while using
+ * this view. Destroying the owner, removing or transferring the Image node, or detaching or
+ * replacing an external document invalidates the view; re-enumerate after any such operation.
+ * Calling loadImages() does not invalidate the view.
+ */
+struct ImageNodeRef {
+  /**
+   * The document that owns `image`.
+   */
+  PAGXDocument* owner = nullptr;
+
+  /**
+   * The referenced Image node.
+   */
+  Image* image = nullptr;
+};
+
+/**
+ * A runtime image to install on one Image node, for PAGXDocument::loadImages().
+ */
+struct ImageRuntimePayload {
+  /**
+   * The document that owns `image`. It must be this document or a document in the resolved
+   * external composition chain; do not pass an unrelated document. loadImages() validates only
+   * that this owner actually owns `image`.
+   */
+  PAGXDocument* owner = nullptr;
+
+  /**
+   * The Image node to update.
+   */
+  Image* image = nullptr;
+
+  /**
+   * The image the node renders with, or an empty pointer to clear its runtime image.
+   */
+  std::shared_ptr<PAGImage> runtimeImage = nullptr;
+};
+
 class PAGXDocument : public Node {
  public:
   /**
@@ -289,12 +330,36 @@ class PAGXDocument : public Node {
   std::vector<std::string> getExternalImagePaths() const;
 
   /**
+   * Returns every Image node of this document and of its resolved external composition documents,
+   * each with the document that owns it. Entries follow document order and a document reached
+   * through several layers is enumerated once. Nodes synthesized for mounted imports are not Image
+   * nodes themselves; the images they reference are owned by the sub-document that is enumerated.
+   */
+  std::vector<ImageNodeRef> getImageNodes();
+
+  /**
+   * Same as getImageNodes(), restricted to Image nodes whose filePath equals the given path
+   * exactly. One path may be referenced by several Image nodes, so the result can hold more than
+   * one entry; they all share the same bytes but may differ in other fields.
+   * @param filePath the exact file path to match against Image nodes.
+   */
+  std::vector<ImageNodeRef> getImageNodesByFilePath(const std::string& filePath);
+
+  /**
    * Loads external file data matching the given file path. Image data is embedded into matching
    * Image nodes, while PAGX data is parsed and attached to matching external composition layers.
    * For performance, load all external file data before creating any PAGScene from this document.
    * If called after a PAGScene exists, changes are reflected in existing scenes via notifyChange.
    * When structural nodes (e.g. composition layers) are loaded, applyLayout() is triggered as part
    * of the propagation, so the document is laid out even if no scene exists yet.
+   *
+   * Every Image node sharing the path receives the same payload, which is what makes one call
+   * enough when several nodes are variants of one resource. Injected per-node products that must
+   * differ between those nodes belong to loadImages() instead.
+   *
+   * This method only writes Image::data and leaves an existing runtime image untouched, so a node
+   * that already renders a host-supplied image keeps it. Call loadImages() when the runtime image
+   * must be replaced or cleared.
    * @param filePath the external file path to match against Image nodes or composition layers
    * @param data the file content to embed or parse
    * @return true if a matching node was found and its data was loaded successfully
@@ -338,6 +403,28 @@ class PAGXDocument : public Node {
    * @return true if a matching Image node was found
    */
   bool loadFileData(const std::string& filePath, std::shared_ptr<PAGImage> image);
+
+  /**
+   * Sets the runtime image of several Image nodes in a single call, which is the only entry that
+   * can give nodes sharing one filePath different images. Payloads are grouped by owning document
+   * and each document is notified once; a document may belong to this document's resolved external
+   * composition chain.
+   *
+   * Each owner must own its image and must be this document or one from its resolved external
+   * composition chain. The caller is responsible for that chain relationship; this method
+   * validates only ownership and the Image node type, not chain membership. Passing an unrelated
+   * document is an API misuse.
+   *
+   * The image is runtime-only state and is not serialized. The call is atomic: if any payload has
+   * a null owner or image, an owner that does not own the node, or a node that is not an Image,
+   * nothing is modified and false is returned, so a caller never has to reason about a partially
+   * applied batch. An empty list returns true without notifying anything, which distinguishes
+   * "nothing to do" from "rejected".
+   * @param payloads the nodes to update and the image each one renders with; an empty image
+   * pointer clears that node's runtime image.
+   * @return true if every payload was applied.
+   */
+  bool loadImages(const std::vector<ImageRuntimePayload>& payloads);
 
   /**
    * Executes auto layout on the document, positioning layers according to their layout
@@ -545,7 +632,6 @@ class PAGXDocument : public Node {
   friend class PAGScene;
   friend class PAGComposition;
   friend class LayerBuilderContext;
-  friend class LayerBuilderSession;
   friend struct detail::DocumentAccess;
 };
 

@@ -72,8 +72,8 @@ file(GLOB_RECURSE TEST_SOURCES CONFIGURE_DEPENDS ${ROOT}/test/src/*.*)
 list(FILTER TEST_SOURCES EXCLUDE REGEX "\\.mm$")
 # The web build uses WebTestRunner.cpp as its entry point.
 list(FILTER TEST_SOURCES EXCLUDE REGEX "TestMain\\.cpp$")
-# Native CMake compiles this helper only into Metal targets.
-list(FILTER TEST_SOURCES EXCLUDE REGEX "MetalTestSupport\\.cpp$")
+# Native CMake compiles atlas isolation only into Metal and D3D12 targets.
+list(FILTER TEST_SOURCES EXCLUDE REGEX "(AtlasTestSupport|PAGAtlasTest)\\.cpp$")
 # Phase-1 exclusions (see README.md "Excluded on the web"):
 list(FILTER TEST_SOURCES EXCLUDE REGEX "MultiThreadCase\\.cpp$")            # pthreads
 list(FILTER TEST_SOURCES EXCLUDE REGEX "PAGANRRegressionTest\\.cpp$")       # pthreads
@@ -102,6 +102,11 @@ endforeach ()
 if (TEST_EXCLUDE_FILES)
     list(REMOVE_ITEM TEST_SOURCES ${TEST_EXCLUDE_FILES})
 endif ()
+
+# Image correction helpers live outside the pag library because the WeChat and playground viewers
+# compile them as application sources. The web tests exercise the same implementation directly.
+include(${ROOT}/pagx/imagecorrection/ImageCorrectionSources.cmake)
+list(APPEND TEST_SOURCES ${PAGX_IMAGE_CORRECTION_SOURCES})
 
 # Web test adapter sources.
 file(GLOB WEB_TEST_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp)
@@ -295,6 +300,7 @@ target_include_directories(pag-test PRIVATE
         ${ROOT}                                   # pagx/... headers used by the pagx suites
         ${ROOT}/src                               # libpag internal headers (base/..., rendering/...)
         ${ROOT}/test/src                          # test utilities (utils/..., base/...)
+        ${ROOT}/pagx                              # imagecorrection/... shared application helpers
         ${TGFX_DIR}/src                           # tgfx internal headers (core/utils/MD5.h, AtlasManager.h)
         ${TGFX_DIR}/include
 )

@@ -29,6 +29,9 @@
 #include <vector>
 #include "PAGXDiagnostics.h"
 #include "PAGXSelectionResolver.h"
+#include "base/utils/Log.h"
+#include "imagecorrection/ImageColorCorrectionParser.h"
+#include "imagecorrection/ImageCorrectionInjector.h"
 #include "pagx/PAGComposition.h"
 #include "pagx/PAGLayer.h"
 #include "pagx/PAGXImporter.h"
@@ -333,9 +336,24 @@ bool PAGXView::loadFileData(const std::string& filePath, const val& fileData) {
   if (!data) {
     return false;
   }
-  bool loaded = document->loadFileData(filePath, std::move(data));
+  // The core entry keeps its semantics: the original bytes land in the matching Image nodes, and
+  // the correction below overwrites the runtime image of those that carry parameters.
+  auto loaded = document->loadFileData(filePath, data);
   // A structural load mounts external compositions and rebuilds the runtime tree.
   invalidateLayerInstances();
+  auto refs = document->getImageNodesByFilePath(filePath);
+  if (refs.empty()) {
+    return loaded;
+  }
+  // Nothing to correct on this path means the batch must not reach the injector at all: it carries
+  // a null original, which would clear runtime images the host already attached and contradict the
+  // "leaves an existing runtime image untouched" contract of loadFileData().
+  if (!HasActiveColorCorrection(refs)) {
+    return loaded;
+  }
+  // At most one decode for the whole path: every node of it shares this source.
+  auto decoded = tgfx::Image::MakeFromEncoded(ToTGFXData(data));
+  InjectDecodedCorrection(refs, decoded, "loadFileData", filePath);
   return loaded;
 }
 
