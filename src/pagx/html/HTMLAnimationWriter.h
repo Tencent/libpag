@@ -80,7 +80,6 @@ class HTMLAnimationSession {
   // Returns the node's id, naming it first when it has none. The original (empty) value is restored
   // when the session ends, so the export never leaves generated ids in the caller's document. Takes a
   // const node because the indices hand out const pointers for nodes the document owns mutably.
-  std::string ensureNodeId(const Node* node, const char* prefix);
   // Lists the document-level animations and the timelines mounted by Composition slots.
   std::vector<AnimationMount> CollectAnimationMounts() const;
 

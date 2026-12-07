@@ -29,6 +29,12 @@ class Channel;
 
 namespace html_animation {
 
+/**
+ * True when every key of a float channel interpolates linearly or holds. Between two keys such a
+ * channel is then linear in time, which keeps a RangeSelector factor rational in time.
+ */
+bool IsLinearOrHoldFloatChannel(const Channel* ch);
+
 struct RangeValues {
   double start = 0.0;
   double end = 0.0;

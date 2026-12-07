@@ -59,6 +59,20 @@ double EvalLinearFloatAt(const Channel* ch, double t, double fallback) {
   return keys.back().value;
 }
 
+// True when every key of a float channel interpolates linearly or holds. Between two keys such a
+// channel is then linear in time, which keeps a RangeSelector factor rational in time.
+bool IsLinearOrHoldFloatChannel(const Channel* ch) {
+  if (ch == nullptr || ch->valueType() != ChannelValueType::Float) {
+    return false;
+  }
+  for (const auto& key : static_cast<const TypedChannel<float>*>(ch)->keyframes) {
+    if (key.interpolation == KeyframeInterpolationType::Bezier) {
+      return false;
+    }
+  }
+  return true;
+}
+
 RangeValues RangeValuesAt(const BundleChannelSet& chSet, double t) {
   const RangeSelector* selector = chSet.rangeGlyph->selector;
   t = EvalFrameForAt(chSet, t);

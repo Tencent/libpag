@@ -22,6 +22,7 @@
 #include <map>
 #include <string>
 #include <vector>
+#include "pagx/html/animation/HTMLAnimationTargets.h"
 #include "pagx/nodes/Keyframe.h"
 
 namespace pagx {
@@ -36,10 +37,6 @@ namespace html_animation {
 struct BundleChannelSet;
 struct BundleTimingInfo;
 struct DomTargetBundle;
-
-// Target resolution borrowed from the writer: the pure-translation route resolves its objects'
-// targets before any stop text exists, so the route never depends on the emitted stops.
-Node* ResolveTargetNode(PAGXDocument& doc, const std::string& target);
 
 /**
  * One registered custom property per scalar pose channel, composed by a single `transform`: each
