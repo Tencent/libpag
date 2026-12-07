@@ -277,6 +277,7 @@ PAGX_TEST(PAGXImageNodeTest, LoadImagesClearsRuntimeImageWithEmptyPayload) {
   EXPECT_EQ(pagx::LayerBuilder::GetNodeRuntimeImage(refs[0].image), nullptr);
 }
 
+#ifdef PAG_TEST_ACCESS_PRIVATE
 /**
  * Test case: injecting into a node owned by an external composition document refreshes the runtime
  * image inside the parent scene, which requires the image cache of the sub-document to be
@@ -367,5 +368,6 @@ PAGX_TEST(PAGXImageNodeTest, LoadImagesRefreshesLiveScene) {
   EXPECT_EQ(tgfxPattern->image()->width(), expectedTgfx->width());
   EXPECT_EQ(tgfxPattern->image()->height(), expectedTgfx->height());
 }
+#endif
 
 }  // namespace pag
