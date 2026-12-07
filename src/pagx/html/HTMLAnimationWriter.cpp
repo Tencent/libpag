@@ -32,6 +32,7 @@
 #include "pagx/html/animation/HTMLAnimationChannelTypes.h"
 #include "pagx/html/animation/HTMLAnimationCssParts.h"
 #include "pagx/html/animation/HTMLAnimationDomIndex.h"
+#include "pagx/html/animation/HTMLAnimationGeometryCss.h"
 #include "pagx/html/animation/HTMLAnimationRepeaterCss.h"
 #include "pagx/html/animation/HTMLAnimationTiming.h"
 #include "pagx/html/animation/HTMLAnimationTransformCss.h"
@@ -95,6 +96,7 @@ using html_animation::BundleElement;
 using html_animation::BundleTimingInfo;
 using html_animation::ComputeBundleTiming;
 using html_animation::DomTargetBundle;
+using html_animation::EmitGeometryCssAtFrame;
 using html_animation::EmitOnePoseTrack;
 using html_animation::EmitRepeaterScaleTracks;
 using html_animation::EmitTransformCssAtFrame;
@@ -118,9 +120,11 @@ using html_animation::IsPoseComponentRole;
 using html_animation::IsRepeaterRole;
 using html_animation::LookupChannelRole;
 using html_animation::MatrixAngleState;
+using html_animation::PathRebuildMatrix;
 using html_animation::PausedPoseFrame;
 using html_animation::PoseTrackOutput;
 using html_animation::ReadTagName;
+using html_animation::RebuildAnimatedPathSVGString;
 using html_animation::SegmentEasing;
 using html_animation::SegmentEasingBetween;
 using html_animation::TargetChannelRole;
@@ -481,82 +485,6 @@ bool FindMaskPathMatrix(const Layer* layer, const Path* target, const Matrix& pa
   return false;
 }
 
-std::string RebuildAnimatedPathSVGString(const Path* pathNode,
-                                         const std::unordered_map<size_t, const Channel*>& xChs,
-                                         const std::unordered_map<size_t, const Channel*>& yChs,
-                                         Frame frame, const Matrix& transform = {}) {
-  if (pathNode == nullptr || pathNode->data == nullptr || pathNode->data->isEmpty()) {
-    return "";
-  }
-  const PathData& base = *pathNode->data;
-  const auto& verbs = base.verbs();
-  std::vector<Point> pts = base.points();
-  for (const auto& kv : xChs) {
-    if (kv.first < pts.size()) {
-      pts[kv.first].x = EvalFloatChannel(kv.second, frame, pts[kv.first].x);
-    }
-  }
-  for (const auto& kv : yChs) {
-    if (kv.first < pts.size()) {
-      pts[kv.first].y = EvalFloatChannel(kv.second, frame, pts[kv.first].y);
-    }
-  }
-  // The path's own placement applies inside the mask subtree, so it must be composed before the
-  // mask transform: maskMatrix * pathLocal. Applying them one after another in the wrong order
-  // offsets the geometry whenever both are non-identity.
-  auto pathPos = pathNode->renderPosition();
-  float pathScale = pathNode->renderScale();
-  Matrix pathLocal = Matrix::Translate(pathPos.x, pathPos.y) * Matrix::Scale(pathScale, pathScale);
-  Matrix combined = transform * pathLocal;
-  if (!combined.isIdentity()) {
-    for (auto& pt : pts) {
-      pt = combined.mapPoint(pt);
-    }
-  }
-  PathData rebuilt = PathDataFromSVGString("");
-  size_t ptIdx = 0;
-  for (auto verb : verbs) {
-    switch (verb) {
-      case PathVerb::Move:
-        if (ptIdx < pts.size()) {
-          rebuilt.moveTo(pts[ptIdx].x, pts[ptIdx].y);
-          ptIdx += 1;
-        }
-        break;
-      case PathVerb::Line:
-        if (ptIdx < pts.size()) {
-          rebuilt.lineTo(pts[ptIdx].x, pts[ptIdx].y);
-          ptIdx += 1;
-        }
-        break;
-      case PathVerb::Quad:
-        if (ptIdx + 1 < pts.size()) {
-          rebuilt.quadTo(pts[ptIdx].x, pts[ptIdx].y, pts[ptIdx + 1].x, pts[ptIdx + 1].y);
-          ptIdx += 2;
-        }
-        break;
-      case PathVerb::Cubic:
-        if (ptIdx + 2 < pts.size()) {
-          rebuilt.cubicTo(pts[ptIdx].x, pts[ptIdx].y, pts[ptIdx + 1].x, pts[ptIdx + 1].y,
-                          pts[ptIdx + 2].x, pts[ptIdx + 2].y);
-          ptIdx += 3;
-        }
-        break;
-      case PathVerb::Close:
-        rebuilt.close();
-        break;
-    }
-  }
-  // Reversed paths wind the other way; the mask fill rule depends on it, and the static path string
-  // (GetPathSVGString) applies the same reversal.
-  if (pathNode->reversed) {
-    PathData reversedData = PathDataFromSVGString("");
-    ReversePathData(rebuilt, reversedData);
-    return PathDataToSVGString(reversedData);
-  }
-  return PathDataToSVGString(rebuilt);
-}
-
 // Rewrites the width of a span's text stroke declarations so they read the animated variable, keeping
 // the authored width as its fallback. The width cannot ride on the `-webkit-text-stroke` shorthand's
 // own animation: Chromium treats `-webkit-text-stroke-width` as non-interpolable and steps it at the
@@ -676,12 +604,6 @@ std::string BuildLiftedSvgTag(const std::string& svgTag) {
   std::string lifted = svgTag;
   lifted.replace(valStart, valEnd - valStart, styleVal);
   return lifted;
-}
-
-// The transform a rebuilt path carries: the mask's own matrix, then the flattened Group's. A
-// clip-path has no matrix of its own, so both have to be baked into the generated coordinates.
-Matrix PathRebuildMatrix(const BundleChannelSet& chSet) {
-  return chSet.hasShapeMatrix ? chSet.maskMatrix * chSet.shapeMatrix : chSet.maskMatrix;
 }
 
 // Binds `ch` to the CSS-mapped slot it drives and returns true, or returns false when the exporter
@@ -1893,217 +1815,6 @@ void EmitFilterCssAtFrame(const DomTargetBundle& bundle, const BundleChannelSet&
   if (!filterVal.empty()) {
     AppendCssDecl(decls, "filter", filterVal);
   }
-}
-
-// Emits the outline / box declarations of one frame. `movesExtent` reports whether a declaration can
-// push the painted geometry past the static bounding box: the hosting <svg> is sized for the static
-// paint, so the weaving pass has to lift its clipping (see ElementEdits::liftsSvgClip).
-void EmitGeometryCssAtFrame(const DomTargetBundle& bundle, const BundleChannelSet& chSet,
-                            const std::string& tagName, Frame t, std::string& decls,
-                            bool& needsZeroOrigin, bool& movesExtent) {
-  if (bundle.primaryHost == nullptr) {
-    return;
-  }
-  if (chSet.roundCornerCh != nullptr && chSet.roundCornerTarget != nullptr &&
-      chSet.roundCornerShape != nullptr && tagName == "path") {
-    // The radius reshapes the outline, so every stop rewrites the path with that frame's radius.
-    // Geometry channels on the same shape feed the same rewrite: dropping them here would leave the
-    // outline at its authored size while the reference grows.
-    GeometryOverrides overrides = {};
-    NodeType shapeType = chSet.roundCornerShape->nodeType();
-    if (shapeType == NodeType::Rectangle) {
-      auto* rect = static_cast<const Rectangle*>(chSet.roundCornerShape);
-      auto size = rect->renderSize();
-      auto pos = rect->renderPosition();
-      // A position channel is authored in the node's own space while renderPosition() folds in the
-      // layout slot, so the frame applies the delta.
-      pos.x += EvalFloatChannel(chSet.geometryPosXCh, t, rect->position.x) - rect->position.x;
-      pos.y += EvalFloatChannel(chSet.geometryPosYCh, t, rect->position.y) - rect->position.y;
-      overrides.hasPosition = true;
-      overrides.position = pos;
-      overrides.hasSize = true;
-      overrides.width = EvalFloatChannel(chSet.geometryWidthCh, t, size.width);
-      overrides.height = EvalFloatChannel(chSet.geometryHeightCh, t, size.height);
-      overrides.hasRoundness = true;
-      overrides.roundness = EvalFloatChannel(chSet.roundnessCh, t, rect->roundness);
-    }
-    PathData raw = PathDataFromSVGString("");
-    GeoToPathData(chSet.roundCornerShape, shapeType, raw, &overrides);
-    float radius = EvalFloatChannel(chSet.roundCornerCh, t, chSet.roundCornerTarget->radius);
-    // A zero radius keeps the sharp outline - all line segments - while a rounded one emits cubics,
-    // and CSS only interpolates `d` between paths of the same segment structure. A radius animation
-    // starting at 0 therefore stepped from sharp to fully rounded instead of easing; a sub-pixel
-    // radius is the same outline to the eye and keeps the structure.
-    constexpr float kMinInterpolableRadius = 0.01f;
-    PathData rounded = PathDataFromSVGString("");
-    ApplyRoundCorner(raw, std::max(radius, kMinInterpolableRadius), rounded);
-    // A flattened Group leaves its matrix in the static path data instead of on the tag.
-    std::string d = chSet.hasShapeMatrix ? TransformPathDataToSVG(rounded, chSet.shapeMatrix)
-                                         : PathDataToSVGString(rounded);
-    AppendCssDecl(decls, "d", "path(\"" + d + "\")");
-    movesExtent = true;
-    return;
-  }
-  auto type = bundle.primaryHost->nodeType();
-  if (type == NodeType::Polystar) {
-    if (chSet.hasPolystarGeometry) {
-      auto* star = static_cast<const Polystar*>(bundle.primaryHost);
-      PolystarValues values = PolystarValuesFrom(star);
-      // A Polygon quantises its point count (5.1 and 5.9 draw the same polygon), but a Star keeps
-      // the fraction: `BuildPolystarPath` turns the decimal part into a shortened last vertex and
-      // the runtime passes the float through, so flooring here changed a star's outline even when
-      // only its radius was animated.
-      values.pointCount = EvalFloatChannel(chSet.starPointCountCh, t, values.pointCount);
-      if (star->type == PolystarType::Polygon) {
-        values.pointCount = std::floor(values.pointCount);
-      }
-      values.outerRadius = EvalFloatChannel(chSet.starOuterRadiusCh, t, values.outerRadius);
-      values.innerRadius = EvalFloatChannel(chSet.starInnerRadiusCh, t, values.innerRadius);
-      values.outerRoundness =
-          EvalFloatChannel(chSet.starOuterRoundnessCh, t, values.outerRoundness);
-      values.innerRoundness =
-          EvalFloatChannel(chSet.starInnerRoundnessCh, t, values.innerRoundness);
-      values.rotation = EvalFloatChannel(chSet.starRotationCh, t, values.rotation);
-      // The position channel is authored in the element's own space, while the outline is built
-      // from renderPosition() (which folds in the layout slot), so the frame applies the delta.
-      values.centerX += EvalFloatChannel(chSet.starPosXCh, t, star->position.x) - star->position.x;
-      values.centerY += EvalFloatChannel(chSet.starPosYCh, t, star->position.y) - star->position.y;
-      // Position and rotation are a rigid move of the whole outline, so they ride on `transform`
-      // and leave `d` untouched: two stops then describe a linear slide exactly, instead of the
-      // sampled per-point path rewrite a baked outline would need. A flattened Group's matrix is
-      // baked into the static `d`, so there the outline has to be rebuilt in that space instead: a
-      // group-local translate would no longer land the shape where the static outline put it.
-      std::string transform;
-      if (!chSet.hasShapeMatrix) {
-        double centerX = values.centerX;
-        double centerY = values.centerY;
-        double rotation = values.rotation;
-        values.centerX = 0.0f;
-        values.centerY = 0.0f;
-        values.rotation = 0.0f;
-        if (!FloatNearlyZero(static_cast<float>(centerX)) ||
-            !FloatNearlyZero(static_cast<float>(centerY))) {
-          transform = "translate(" + CssFloatToString(static_cast<float>(centerX)) + "px, " +
-                      CssFloatToString(static_cast<float>(centerY)) + "px)";
-        }
-        if (!FloatNearlyZero(static_cast<float>(rotation))) {
-          if (!transform.empty()) {
-            transform += ' ';
-          }
-          transform += "rotate(" + CssFloatToString(static_cast<float>(rotation)) + "deg)";
-        }
-        if (!transform.empty()) {
-          AppendCssDecl(decls, "transform", transform);
-          needsZeroOrigin = true;
-        }
-      }
-      // An animated roundness keeps the curve structure at every stop, so two keys describe the
-      // whole bend: the handles are affine in the roundness, and a zero-roundness cubic collapses
-      // onto the straight edge it would draw otherwise.
-      const bool forceCurves =
-          chSet.starOuterRoundnessCh != nullptr || chSet.starInnerRoundnessCh != nullptr;
-      std::string d = BuildPolystarPath(star, values, forceCurves);
-      if (!d.empty() && chSet.hasShapeMatrix) {
-        // The flattened Group's matrix sits in the static `d`, so the rebuilt outline carries it too.
-        d = TransformPathDataToSVG(PathDataFromSVGString(d), chSet.shapeMatrix);
-      }
-      if (!d.empty()) {
-        AppendCssDecl(decls, "d", "path(\"" + d + "\")");
-        movesExtent = true;
-      }
-    }
-    return;
-  }
-  // A RoundCorner on a Rectangle that still paints as a div costs one CSS length, so it runs on the
-  // same div as the box's own geometry channels. An animated corner always emits the shape as a
-  // <path> - `d` and `rx` are not interchangeable once the corner geometry moves - so that case is
-  // handled by the `d` route above, and a div is the only tag left here.
-  if (chSet.roundCornerCh != nullptr && chSet.roundCornerTarget != nullptr &&
-      chSet.roundCornerShape != nullptr &&
-      chSet.roundCornerShape->nodeType() == NodeType::Rectangle && tagName == "div") {
-    auto* rect = static_cast<const Rectangle*>(chSet.roundCornerShape);
-    auto size = rect->renderSize();
-    float width = EvalFloatChannel(chSet.geometryWidthCh, t, size.width);
-    float height = EvalFloatChannel(chSet.geometryHeightCh, t, size.height);
-    float radius = EvalFloatChannel(chSet.roundCornerCh, t, chSet.roundCornerTarget->radius);
-    float roundness = EvalFloatChannel(chSet.roundnessCh, t, rect->roundness);
-    // The runtime's corner effect only rounds sharp (line-to-line) joins, so it does nothing once
-    // the box already carries an authored roundness: the two lengths never add up.
-    float corner = roundness > 0.0f ? roundness : radius;
-    corner = std::min(corner, std::min(width, height) * 0.5f);
-    AppendCssDecl(decls, "border-radius", CssFloatToString(corner) + "px");
-    if (chSet.geometryWidthCh != nullptr || chSet.geometryHeightCh != nullptr ||
-        chSet.geometryPosXCh != nullptr || chSet.geometryPosYCh != nullptr) {
-      auto pos = rect->renderPosition();
-      pos.x += EvalFloatChannel(chSet.geometryPosXCh, t, rect->position.x) - rect->position.x;
-      pos.y += EvalFloatChannel(chSet.geometryPosYCh, t, rect->position.y) - rect->position.y;
-      AppendCssDecl(decls, "left", CssFloatToString(pos.x - width * 0.5f) + "px");
-      AppendCssDecl(decls, "top", CssFloatToString(pos.y - height * 0.5f) + "px");
-      AppendCssDecl(decls, "width", CssFloatToString(width) + "px");
-      AppendCssDecl(decls, "height", CssFloatToString(height) + "px");
-      movesExtent = true;
-    }
-    return;
-  }
-  // Everything below rebuilds a box shape; a modifier host (the RoundCorner above) or any other node
-  // type has nothing to emit here.
-  if (type != NodeType::Rectangle && type != NodeType::Ellipse) {
-    return;
-  }
-  Point center = {};
-  float staticWidth = 0.0f;
-  float staticHeight = 0.0f;
-  if (type == NodeType::Rectangle) {
-    auto* rect = static_cast<const Rectangle*>(bundle.primaryHost);
-    center = rect->renderPosition();
-    staticWidth = rect->renderSize().width;
-    staticHeight = rect->renderSize().height;
-    // A position channel is authored in the node's own space while renderPosition() folds in the
-    // layout slot, so the frame applies the delta.
-    center.x += EvalFloatChannel(chSet.geometryPosXCh, t, rect->position.x) - rect->position.x;
-    center.y += EvalFloatChannel(chSet.geometryPosYCh, t, rect->position.y) - rect->position.y;
-    if (chSet.roundnessCh != nullptr) {
-      float roundness = EvalFloatChannel(chSet.roundnessCh, t, rect->roundness);
-      if (tagName == "rect") {
-        AppendCssDecl(decls, "rx", CssFloatToString(roundness) + "px");
-        AppendCssDecl(decls, "ry", CssFloatToString(roundness) + "px");
-      } else {
-        AppendCssDecl(decls, "border-radius", CssFloatToString(roundness) + "px");
-      }
-    }
-  } else {
-    auto* ellipse = static_cast<const Ellipse*>(bundle.primaryHost);
-    center = ellipse->renderPosition();
-    staticWidth = ellipse->renderSize().width;
-    staticHeight = ellipse->renderSize().height;
-    center.x +=
-        EvalFloatChannel(chSet.geometryPosXCh, t, ellipse->position.x) - ellipse->position.x;
-    center.y +=
-        EvalFloatChannel(chSet.geometryPosYCh, t, ellipse->position.y) - ellipse->position.y;
-  }
-  if (chSet.geometryWidthCh == nullptr && chSet.geometryHeightCh == nullptr &&
-      chSet.geometryPosXCh == nullptr && chSet.geometryPosYCh == nullptr) {
-    return;
-  }
-  float width = EvalFloatChannel(chSet.geometryWidthCh, t, staticWidth);
-  float height = EvalFloatChannel(chSet.geometryHeightCh, t, staticHeight);
-  if (tagName == "ellipse") {
-    AppendCssDecl(decls, "cx", CssFloatToString(center.x) + "px");
-    AppendCssDecl(decls, "cy", CssFloatToString(center.y) + "px");
-    AppendCssDecl(decls, "rx", CssFloatToString(width * 0.5f) + "px");
-    AppendCssDecl(decls, "ry", CssFloatToString(height * 0.5f) + "px");
-    movesExtent = true;
-    return;
-  }
-  // PAGX sizes shapes around their center. The CSS div/rect has a top-left origin, so the left/x
-  // coordinate must move by half of the width delta to keep that center fixed.
-  AppendCssDecl(decls, tagName == "rect" ? "x" : "left",
-                CssFloatToString(center.x - width * 0.5f) + "px");
-  AppendCssDecl(decls, tagName == "rect" ? "y" : "top",
-                CssFloatToString(center.y - height * 0.5f) + "px");
-  AppendCssDecl(decls, "width", CssFloatToString(width) + "px");
-  AppendCssDecl(decls, "height", CssFloatToString(height) + "px");
-  movesExtent = true;
 }
 
 // A stop's timing function drives every property in its rule, so the segment that starts there
