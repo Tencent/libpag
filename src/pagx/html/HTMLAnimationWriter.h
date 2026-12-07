@@ -26,6 +26,7 @@
 #include <utility>
 #include <vector>
 #include "pagx/PAGXDocument.h"
+#include "pagx/html/animation/HTMLAnimationCompiler.h"
 
 namespace pagx {
 
@@ -64,21 +65,12 @@ class HTMLAnimationSession {
   std::string emitKeyframesAndWeave(std::string& bodyHtml);
 
  private:
-  // One <Animation> mount: a document-level animation, or one Composition slot's timeline. Both
-  // carry their own timeline offset, so siblings that share a source Composition stay independent.
-  struct AnimationMount {
-    const Animation* animation = nullptr;
-    size_t scope = 0;
-    int64_t offset = 0;
-    bool playing = true;
-  };
-
   // Resolves every animation object target to the DOM id its tag will carry, claiming and
   // remembering ids for the nodes that need one.
   void ResolveAnimationTargets(const std::vector<const Animation*>& animations);
 
   // Lists the document-level animations and the timelines mounted by Composition slots.
-  std::vector<AnimationMount> CollectAnimationMounts() const;
+  std::vector<html_animation::AnimationMount> CollectAnimationMounts() const;
 
   PAGXDocument& _doc;
   HTMLWriterContext& _ctx;

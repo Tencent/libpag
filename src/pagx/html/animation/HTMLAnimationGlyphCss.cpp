@@ -25,6 +25,7 @@
 #include "base/utils/MathUtil.h"
 #include "pagx/html/HTMLWriter.h"
 #include "pagx/html/animation/HTMLAnimationCssParts.h"
+#include "pagx/html/animation/HTMLAnimationKeyframes.h"
 #include "pagx/html/animation/HTMLAnimationRangeSelector.h"
 #include "pagx/html/animation/HTMLAnimationScalarTracks.h"
 #include "pagx/html/animation/HTMLAnimationTiming.h"

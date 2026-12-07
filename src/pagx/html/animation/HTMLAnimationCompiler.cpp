@@ -1,0 +1,738 @@
+/////////////////////////////////////////////////////////////////////////////////////////////////
+//
+//  Tencent is pleased to support the open source community by making libpag available.
+//
+//  Copyright (C) 2026 Tencent. All rights reserved.
+//
+//  Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file
+//  except in compliance with the License. You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+//  unless required by applicable law or agreed to in writing, software distributed under the
+//  license is distributed on an "as is" basis, without warranties or conditions of any kind,
+//  either express or implied. see the license for the specific language governing permissions
+//  and limitations under the license.
+//
+/////////////////////////////////////////////////////////////////////////////////////////////////
+
+#include "pagx/html/animation/HTMLAnimationCompiler.h"
+#include <algorithm>
+#include <map>
+#include <set>
+#include <string>
+#include <tuple>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+#include "pagx/PAGXDocument.h"
+#include "pagx/html/HTMLWriter.h"
+#include "pagx/html/animation/HTMLAnimationChannelCollection.h"
+#include "pagx/html/animation/HTMLAnimationChannelRoles.h"
+#include "pagx/html/animation/HTMLAnimationChannelTypes.h"
+#include "pagx/html/animation/HTMLAnimationCssParts.h"
+#include "pagx/html/animation/HTMLAnimationDocumentIndex.h"
+#include "pagx/html/animation/HTMLAnimationDomBundles.h"
+#include "pagx/html/animation/HTMLAnimationDomEdits.h"
+#include "pagx/html/animation/HTMLAnimationDomIndex.h"
+#include "pagx/html/animation/HTMLAnimationGeometryCss.h"
+#include "pagx/html/animation/HTMLAnimationGlyphCss.h"
+#include "pagx/html/animation/HTMLAnimationKeyframes.h"
+#include "pagx/html/animation/HTMLAnimationMixedLayout.h"
+#include "pagx/html/animation/HTMLAnimationPaintCss.h"
+#include "pagx/html/animation/HTMLAnimationRepeaterCss.h"
+#include "pagx/html/animation/HTMLAnimationScalarTracks.h"
+#include "pagx/html/animation/HTMLAnimationTiming.h"
+#include "pagx/nodes/Animation.h"
+#include "pagx/nodes/AnimationObject.h"
+#include "pagx/nodes/AnimationTimeline.h"
+#include "pagx/nodes/Layer.h"
+#include "pagx/nodes/LayerFilter.h"
+#include "pagx/nodes/Path.h"
+#include "pagx/nodes/SolidColor.h"
+#include "pagx/nodes/Text.h"
+
+namespace pagx {
+namespace html_animation {
+
+namespace {
+
+// Whether the residual filter stage can ride on a wrapper around `id`'s own tag. The wrapper is an
+// extra absolutely positioned box, so it only reproduces the host's layout when the host is itself
+// pinned absolutely. The writer records that fact on the tag it emits; both the frame that has to
+// inline the stage and the compiler that builds the wrapper ask this single question.
+bool ResidualWrapperAvailable(
+    const std::unordered_map<std::string, HTMLWriterContext::AnimationState::TagInfo>& facts,
+    const std::string& id) {
+  auto it = facts.find(id);
+  return it != facts.end() && it->second.tagName == "div" && it->second.inlineAbsolute;
+}
+
+bool StopsDeclareSomething(const std::string& stops) {
+  size_t pos = 0;
+  while ((pos = stops.find("{ ", pos)) != std::string::npos) {
+    pos += 2;
+    if (pos < stops.size() && stops[pos] != ';') {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Mounts that share a timeline (duration, frame rate, loop mode, offset, scope and play state) are
+// grouped before bundling. Two separate animations driving one element each produced their own rule,
+// and two rules that both write `transform` do not compose: CSS keeps the last one, so a slide and a
+// spin authored as two animations lost the slide entirely. Merging the object lists lets the bundle
+// see every channel of that element at once and emit one transform list.
+struct MountGroup {
+  const Animation* animation = nullptr;
+  size_t scope = 0;
+  int64_t offset = 0;
+  bool playing = true;
+  std::vector<AnimationObject*> objects = {};
+  std::unordered_set<const AnimationObject*> seen = {};
+  // Index of the last authored mount that joined this group. Rules have to be emitted in this order:
+  // a group created early can still own the later writer, and CSS applies the claim of the last
+  // `animation` in the list (mounts of 60, 120 and 60 frames can interleave).
+  size_t lastMountIndex = 0;
+};
+
+bool CompareMountGroupsByLastIndex(const MountGroup& a, const MountGroup& b) {
+  return a.lastMountIndex < b.lastMountIndex;
+}
+
+// One rule of one bundle: the channel view it is built from and its own window. A bundle normally
+// produces one, and two when the opacity group and the transform/paint group need different timing
+// functions.
+struct RulePlan {
+  BundleChannelSet channels = {};
+  BundleTimingInfo timing = {};
+};
+
+// The rules one mount group dedupes across its bundles: identical stops share one `@keyframes` rule
+// even when they come from different bundles (a per-glyph fan-out where every glyph ends up with the
+// same keyframes must not emit N copies).
+struct MountGroupOutput {
+  std::vector<std::pair<std::string, std::string>> emittedRules = {};
+  std::set<std::string> emittedRepeaterScale = {};
+  std::unordered_map<const Text*, MixedLayoutCache> mixedLayouts = {};
+};
+
+// Everything one export shares across mounts: the document views, the accumulated CSS, the edit plan
+// and the registries that make repeated work idempotent.
+struct CompileContext {
+  PAGXDocument& doc;
+  HTMLWriterContext& ctx;
+  const std::unordered_map<const SolidColor*, const Node*>& solidToPainter;
+  const std::unordered_map<const LayerFilter*, const Layer*>& filterToLayer;
+  const std::unordered_map<const Path*, Layer*>& maskPathToLayer;
+  BodyTagIndex tagIndex = {};
+  AnimatedTagIndex tagIndexByNode = {};
+  std::map<std::pair<const Text*, size_t>, std::pair<const Animation*, Frame>> mixedMounts = {};
+  std::unordered_map<std::string, unsigned> dashOffsetSources = {};
+  std::string keyframesCss = {};
+  int animCounter = 0;
+  ElementEdits edits = {};
+};
+
+std::vector<MountGroup> CollectMountGroups(const std::vector<AnimationMount>& mounts) {
+  std::vector<MountGroup> groups = {};
+  std::map<std::tuple<int64_t, float, int, size_t, int64_t, bool>, size_t> groupIndex = {};
+  size_t mountIndex = 0;
+  int64_t unmergeableSerial = 0;
+  for (const auto& mount : mounts) {
+    size_t thisMountIndex = mountIndex++;
+    const auto* anim = mount.animation;
+    if (anim->duration <= 0 || anim->frameRate <= 0.0f || anim->objects.empty()) {
+      continue;
+    }
+    // The duration stays out of the key: a timeline that only differs by length shares one rule
+    // whose window is the longest one, and the shorter timeline's channels freeze on their last
+    // key. That is what the runtime does once a Once timeline ends, and it is the only way to keep
+    // a translation from one timeline and a rotation from another in one `transform`.
+    int64_t mergeKey = 0;
+    // Only a Once timeline can share a longer window: it freezes on its last key when its own
+    // duration ends. A Loop / PingPong timeline has a period, and stretching it to another
+    // timeline's window would change that period, so its duration stays part of the key —
+    // identical loops still share one rule, different ones do not.
+    if (AnimationHasKeysPastEnd(anim)) {
+      // The serial and the loop period below are different meanings and must not collide in the
+      // same integer: a serial of 60 would look like a 60-frame loop. Serial stays negative.
+      mergeKey = -++unmergeableSerial;
+    } else if (anim->loop != LoopMode::Once) {
+      mergeKey = std::max<int64_t>(static_cast<int64_t>(anim->duration), 1);
+    }
+    auto key = std::make_tuple(mergeKey, anim->frameRate, static_cast<int>(anim->loop), mount.scope,
+                               mount.offset, mount.playing);
+    auto it = groupIndex.find(key);
+    if (it == groupIndex.end()) {
+      it = groupIndex.emplace(key, groups.size()).first;
+      MountGroup group = {};
+      group.animation = anim;
+      group.scope = mount.scope;
+      group.offset = mount.offset;
+      group.playing = mount.playing;
+      groups.push_back(std::move(group));
+    }
+    auto& group = groups[it->second];
+    group.lastMountIndex = thisMountIndex;
+    // The rule's window is the longest timeline in the group; every shorter one holds its end value.
+    if (anim->duration > group.animation->duration) {
+      group.animation = anim;
+    }
+    for (auto* obj : anim->objects) {
+      if (obj != nullptr && group.seen.insert(obj).second) {
+        group.objects.push_back(obj);
+      }
+    }
+  }
+  std::stable_sort(groups.begin(), groups.end(), CompareMountGroupsByLastIndex);
+  return groups;
+}
+
+void RecordElementAnimation(ElementEdits& edits, const std::string& elementId,
+                            const std::vector<std::string>& decls) {
+  if (edits.animDecls.find(elementId) == edits.animDecls.end()) {
+    edits.idOrder.push_back(elementId);
+  }
+  for (const auto& decl : decls) {
+    edits.animDecls[elementId].push_back(decl);
+  }
+}
+
+void AppendRulePlan(std::vector<RulePlan>& plans, const BundleChannelSet& channels,
+                    const BundleTimingInfo& timing) {
+  if (channels.keyTimes.empty()) {
+    return;
+  }
+  RulePlan plan = {};
+  plan.channels = channels;
+  plan.timing = timing;
+  plans.push_back(std::move(plan));
+}
+
+std::vector<RulePlan> PlanBundleRules(const BundleChannelSet& chSet, const BundleTimingInfo& timing,
+                                      const Animation* anim, int64_t offset) {
+  std::vector<RulePlan> plans = {};
+  if (!chSet.crossGroupConflict && !chSet.steppedConflict) {
+    BundleChannelSet single = chSet;
+    if (!chSet.steppedGroupTimes.empty()) {
+      single.propertyGroups |= 4;
+    }
+    plans.push_back({single, timing});
+    return plans;
+  }
+  if (chSet.steppedConflict) {
+    BundleChannelSet steppedSet = chSet;
+    steppedSet.propertyGroups = 4;
+    steppedSet.keyTimes = chSet.steppedGroupTimes;
+    steppedSet.stopEasings = chSet.steppedGroupEasings;
+    steppedSet.mixedEasingTimes = chSet.steppedGroupMixed;
+    steppedSet.easingSegmentEnds = chSet.steppedGroupEasingEnds;
+    AppendRulePlan(plans, steppedSet, ComputeBundleTiming(anim, offset, steppedSet));
+    // The stepped channels got their own rule; everything else in the bundle still has to be
+    // emitted. Without this the transform (or paint) group disappeared entirely whenever a hold key
+    // sat next to a linear channel - a sliding box simply stopped moving.
+    BundleChannelSet restAfterStepped = chSet;
+    restAfterStepped.propertyGroups = 2;
+    restAfterStepped.holdPinTimes = chSet.transformGroupHoldPinTimes;
+    if (!chSet.transformGroupTimes.empty()) {
+      restAfterStepped.keyTimes = chSet.transformGroupTimes;
+      restAfterStepped.stopEasings = chSet.transformGroupEasings;
+      restAfterStepped.mixedEasingTimes = chSet.transformGroupMixed;
+      restAfterStepped.easingSegmentEnds = chSet.transformGroupEasingEnds;
+    }
+    AppendRulePlan(plans, restAfterStepped, ComputeBundleTiming(anim, offset, restAfterStepped));
+  }
+  if (chSet.crossGroupConflict) {
+    BundleChannelSet opacitySet = chSet;
+    opacitySet.propertyGroups = 1;
+    opacitySet.keyTimes = chSet.opacityGroupTimes;
+    opacitySet.stopEasings = chSet.opacityGroupEasings;
+    opacitySet.mixedEasingTimes = chSet.opacityGroupMixed;
+    opacitySet.easingSegmentEnds = chSet.opacityGroupEasingEnds;
+    opacitySet.holdPinTimes = {};
+    AppendRulePlan(plans, opacitySet, ComputeBundleTiming(anim, offset, opacitySet));
+    BundleChannelSet restSet = chSet;
+    restSet.propertyGroups = 2;
+    restSet.keyTimes = chSet.transformGroupTimes;
+    restSet.stopEasings = chSet.transformGroupEasings;
+    restSet.mixedEasingTimes = chSet.transformGroupMixed;
+    restSet.easingSegmentEnds = chSet.transformGroupEasingEnds;
+    restSet.holdPinTimes = chSet.transformGroupHoldPinTimes;
+    AppendRulePlan(plans, restSet, ComputeBundleTiming(anim, offset, restSet));
+    return plans;
+  }
+  // Opacity agrees with the rest on the curve, so it stays in the same rule.
+  BundleChannelSet restSet = chSet;
+  restSet.propertyGroups = 3;
+  restSet.keyTimes = chSet.transformGroupTimes;
+  restSet.stopEasings = chSet.transformGroupEasings;
+  restSet.mixedEasingTimes = chSet.transformGroupMixed;
+  restSet.easingSegmentEnds = chSet.transformGroupEasingEnds;
+  restSet.holdPinTimes = chSet.transformGroupHoldPinTimes;
+  for (Frame frame : chSet.opacityGroupTimes) {
+    restSet.keyTimes.insert(frame);
+  }
+  for (const auto& easing : chSet.opacityGroupEasings) {
+    restSet.stopEasings.insert(easing);
+  }
+  for (const auto& ends : chSet.opacityGroupEasingEnds) {
+    restSet.easingSegmentEnds.insert(ends);
+  }
+  for (Frame frame : chSet.opacityGroupMixed) {
+    restSet.mixedEasingTimes.insert(frame);
+  }
+  AppendRulePlan(plans, restSet, ComputeBundleTiming(anim, offset, restSet));
+  return plans;
+}
+
+bool CompileMaskBundle(CompileContext& c, const MountGroup& group, const DomTargetBundle& bundle,
+                       const BundleChannelSet& chSet, const BundleTimingInfo& timing,
+                       const std::vector<BundleElement>& elements) {
+  // A mask source renders inside the masked element's inline <mask>: its geometry animates on its
+  // own tag, with the same inline declaration every other target uses. A coverage mask must never be
+  // rewritten as a clip polygon, which would drop its paint.
+  const Frame windowStart = timing.bundleShiftFrames;
+  const Frame windowEnd = windowStart + timing.effectiveDuration;
+  std::set<Frame> stopTimes = {};
+  for (Frame t : chSet.keyTimes) {
+    if (t >= windowStart && t <= windowEnd) {
+      stopTimes.insert(t);
+    }
+  }
+  for (Frame pin : chSet.holdPinTimes) {
+    if (pin > windowStart && pin <= windowEnd) {
+      stopTimes.insert(pin);
+    }
+  }
+  stopTimes.insert(windowStart);
+  stopTimes.insert(windowEnd);
+  std::string stops = {};
+  for (Frame t : stopTimes) {
+    // The tag already carries the mask's ancestor transform; d stays in its own frame.
+    std::string d = RebuildAnimatedPathSVGString(bundle.maskPath, chSet.pointX, chSet.pointY,
+                                                 EvalFrameFor(chSet, t));
+    Frame relTime = (t >= windowStart) ? (t - windowStart) : 0;
+    // The mask writes `d` directly instead of going through the CSS emitters, so it has to carry its
+    // own timing: a hold key on a mask point used to be sampled like any other and the vertex crept
+    // toward the next key instead of jumping at the key after the hold.
+    std::string timingDecl = {};
+    AppendStopTimingFunction(chSet, t, timingDecl);
+    std::string body = "d: path(\"" + d + "\");";
+    if (!timingDecl.empty()) {
+      body += " " + timingDecl + ";";
+    }
+    stops += "  " + FormatPercent(relTime, timing.effectiveDuration) + " { " + body + " }\n";
+  }
+  // The mask path resolves to exactly one tag, so every rule of this bundle lands on it.
+  const std::string& maskId = elements.front().id;
+  std::string kfName = MakeSafeKeyframesName(maskId, c.animCounter++);
+  c.keyframesCss += "@keyframes " + kfName + " {\n" + stops + "}\n";
+  RecordElementAnimation(
+      c.edits, maskId,
+      {BuildAnimationShorthand(group.animation, kfName, timing, group.offset, group.scope != 0)});
+  return true;
+}
+
+bool CompileRuleForElement(CompileContext& c, const MountGroup& group,
+                           const DomTargetBundle& bundle, const BundleChannelSet& chSet,
+                           const BundleElement& element, const RulePlan& plan,
+                           const MixedLayoutCache* mixedLayout, bool singleRule,
+                           MountGroupOutput& out, bool& needsZeroOrigin, bool& movesExtent) {
+  const auto* anim = group.animation;
+  const BundleChannelSet& ruleSet = plan.channels;
+  const BundleTimingInfo& ruleTiming = plan.timing;
+  // `groupOpacity=false` means the runtime multiplies the alpha into every child, not into one group
+  // surface: two overlapping children at 0.5 composite to 0.75 that way and to 0.5 through a
+  // container opacity. The opacity half of the rule therefore reaches the paints inside the layer
+  // instead of the layer itself. A rule that writes nothing but `opacity` is the alpha half; with an
+  // empty rest group it is the only thing the bundle drives.
+  const auto* alphaHost =
+      bundle.primaryHost != nullptr && bundle.primaryHost->nodeType() == NodeType::Layer
+          ? static_cast<const Layer*>(bundle.primaryHost)
+          : nullptr;
+  // A `groupOpacity=false` layer multiplies its alpha into every paint, not into one group surface:
+  // two overlapping paints at 0.5 composite to 0.75 that way and to 0.5 through a container opacity.
+  // The rule therefore publishes the registered variable the paints read, which keeps one rule for
+  // the layer and needs no selector to find them.
+  BundleChannelSet stopSet = ruleSet;
+  const bool emitsPaint = (stopSet.propertyGroups & 2) != 0;
+  const bool drivesTrim =
+      emitsPaint && (stopSet.trimStartCh != nullptr || stopSet.trimEndCh != nullptr ||
+                     stopSet.trimOffsetCh != nullptr);
+  const bool drivesDash = emitsPaint && stopSet.dashOffsetCh != nullptr;
+  auto& dashSources = c.dashOffsetSources[element.id];
+  if (drivesTrim) {
+    dashSources |= 1u;
+  }
+  if (drivesDash) {
+    dashSources |= 2u;
+  }
+  if (dashSources == 3u) {
+    c.ctx.animationError =
+        "a trim path and a stroke dash offset both drive stroke-dashoffset on one element";
+    return false;
+  }
+  const auto paintFacts = c.ctx.animation.tagFacts.find(element.id);
+  if (paintFacts != c.ctx.animation.tagFacts.end() && paintFacts->second.hasDashes &&
+      (drivesTrim || (drivesDash && paintFacts->second.hasTrimWindow))) {
+    c.ctx.animationError = "a trim path and a dashed stroke share stroke-dashoffset";
+    return false;
+  }
+  if (ruleSet.fauxBoldCh != nullptr) {
+    // The emulation and a real Stroke write the same width variable. When the span has a real
+    // outline the emulation adds to its width instead of replacing it; when that width is animated
+    // the stroke owns the variable and the emulation stands down. The width is the one the span
+    // recorded when it wrote the outline, not a value read back from the markup.
+    auto factIt = c.ctx.animation.tagFacts.find(element.id);
+    if (factIt != c.ctx.animation.tagFacts.end() && factIt->second.textStrokeWidth >= 0.0f) {
+      stopSet.hasFauxBoldBaseWidth = true;
+      stopSet.fauxBoldBaseWidth = factIt->second.textStrokeWidth;
+    }
+  }
+  if (!bundle.residualFilterId.empty()) {
+    // Exactly one of the two routes carries the stage: the wrapper, or this element's own filter
+    // list. A host with no record is not a candidate for the wrapper, so the stage stays inline
+    // rather than being applied twice.
+    stopSet.residualInline = !ResidualWrapperAvailable(c.ctx.animation.tagFacts, element.id);
+  }
+  const bool fadeOnPaints = ruleSet.alphaCh != nullptr && LayerFadesOnPaints(alphaHost);
+  if (fadeOnPaints) {
+    auto fadeNameIt = c.ctx.fadeVarNames.find(alphaHost);
+    if (fadeNameIt != c.ctx.fadeVarNames.end()) {
+      stopSet.fadeVarName = fadeNameIt->second;
+      c.edits.fadeVariable = true;
+      c.edits.fadeVariableNames.insert(fadeNameIt->second);
+    }
+  }
+  std::string poseBaseDecl = {};
+  std::vector<std::string> poseTrackDecls = {};
+  if (IsPureTranslationBundle(c.doc, bundle) &&
+      EmitPoseTrackRules(bundle, stopSet, ruleTiming, element.tagName, singleRule, group.offset,
+                         group.scope != 0, anim, c.animCounter, c.keyframesCss, poseTrackDecls,
+                         poseBaseDecl, c.edits.registeredVars)) {
+    RecordElementAnimation(c.edits, element.id, poseTrackDecls);
+    if (!poseBaseDecl.empty()) {
+      c.edits.baseDecls[element.id] = poseBaseDecl;
+    }
+    return true;
+  }
+  bool glyphSampled = false;
+  std::string stops = mixedLayout != nullptr
+                          ? MixedGlyphStops(stopSet, ruleTiming, *mixedLayout)
+                          : EmitBundleKeyframeStops(bundle, stopSet, ruleTiming, element.tagName,
+                                                    needsZeroOrigin, movesExtent, &glyphSampled);
+  if (!StopsDeclareSomething(stops)) {
+    return true;
+  }
+  if (glyphSampled || mixedLayout != nullptr) {
+    stopSet.sampledStops = true;
+  }
+  const std::string scaleKey = stopSet.repeaterScaleVarX + stopSet.repeaterScaleVarY +
+                               stopSet.repeaterOffsetVar + stopSet.repeaterRotationVar;
+  if (!scaleKey.empty()) {
+    const bool firstCopy = out.emittedRepeaterScale.insert(scaleKey).second;
+    std::vector<std::string> scaleDecls = {};
+    if (EmitRepeaterScaleTracks(stopSet, ruleTiming, group.offset, group.scope != 0, anim,
+                                firstCopy, c.keyframesCss, scaleDecls, c.edits.registeredVars,
+                                c.edits.registeredVarInitials)) {
+      RecordElementAnimation(c.edits, element.id, scaleDecls);
+    }
+  }
+  std::string kfName = {};
+  for (const auto& rule : out.emittedRules) {
+    if (rule.first == stops) {
+      kfName = rule.second;
+      break;
+    }
+  }
+  if (kfName.empty()) {
+    kfName = MakeSafeKeyframesName(bundle.domId, c.animCounter++);
+    if (stopSet.sampledStops) {
+      // Declared approximation: the stops below are a 4-frame grid, not source events.
+      c.keyframesCss += "/* approximated: sampled every 4 frames (step=4), not a source event */\n";
+    }
+    c.keyframesCss += "@keyframes " + kfName + " {\n" + stops + "}\n";
+    out.emittedRules.emplace_back(stops, kfName);
+  }
+  const std::string shorthand =
+      BuildAnimationShorthand(anim, kfName, ruleTiming, group.offset, group.scope != 0);
+  RecordElementAnimation(c.edits, element.id, {shorthand});
+  if (!IsSvgShapeTag(element.tagName)) {
+    unsigned drivers = 0;
+    if (chSet.strokeWidthCh != nullptr) {
+      drivers |= ElementEdits::RealStrokeWidth;
+    }
+    if (chSet.fauxBoldCh != nullptr) {
+      drivers |= ElementEdits::FauxBoldWidth;
+    }
+    if (drivers != 0) {
+      c.edits.textStrokeWidthVars[element.id] |= drivers;
+    }
+  }
+  // Only an element whose own filter is animated gets the wrapper: the reference must leave the
+  // animated declaration, and without an animated declaration the static filter already holds the
+  // full chain (wrapping then would blend twice).
+  if (chSet.hasFilterAnim && !bundle.residualFilterId.empty() && !stopSet.residualInline) {
+    // Only the wrapper route produces a wrap request: the inline route already carries the stage in
+    // the element's own filter list, and re-testing that decision here is how the two sides drifted
+    // apart.
+    const auto factIt = c.ctx.animation.tagFacts.find(element.id);
+    // An inner box can only move the whole residual group to the front, and only when it sits
+    // exactly on the host's box. A split chain, or a host whose own padding would offset the box,
+    // keeps the outer route instead of silently reordering the authored chain.
+    const bool residualFirst = factIt != c.ctx.animation.tagFacts.end() &&
+                               factIt->second.residualPrecedesAnimated &&
+                               !factIt->second.residualChainSplit && !factIt->second.hasPadding &&
+                               !factIt->second.isLayoutContainer;
+    if (residualFirst) {
+      c.edits.residualInnerWrappers[element.id] = bundle.residualFilterId;
+    } else {
+      c.edits.residualFilterWrappers[element.id] = bundle.residualFilterId;
+    }
+  }
+  return true;
+}
+
+bool CompileBundle(CompileContext& c, const MountGroup& group, const DomTargetBundle& bundle,
+                   MountGroupOutput& out) {
+  const auto* anim = group.animation;
+  auto elements = FindBundleElementsForNode(c.tagIndex.nameById, c.tagIndexByNode, bundle,
+                                            group.scope, c.ctx.animation.maskPathIds);
+  if (elements.empty()) {
+    return true;
+  }
+  // A paused mount still has to publish the pose it holds: omitting the rule fell back to the
+  // authored static value, which differs from the paused frame whenever the first key does. Every
+  // rule below collapses onto that frame.
+  const bool pausedMount = !group.playing;
+  BundleChannelSet chSet = CollectBundleChannels(c.doc, bundle, c.solidToPainter, c.maskPathToLayer,
+                                                 anim->duration, c.ctx.animation.objectOwner);
+  if (bundle.rangeGlyphIndex >= 0) {
+    chSet.rangeGlyph = &c.ctx.animation.rangeSelectorGlyphs[bundle.rangeGlyphIndex];
+  }
+  if (chSet.roundCornerTarget != nullptr) {
+    auto shapeIt = c.ctx.animation.roundCornerShapes.find(chSet.roundCornerTarget);
+    if (shapeIt != c.ctx.animation.roundCornerShapes.end()) {
+      // Record the rounded box either way: the CSS route needs its size, the `d` route needs its
+      // geometry.
+      chSet.roundCornerShape = shapeIt->second;
+    }
+  }
+  // Every route that rebuilds `d` needs the matrix a flattened Group baked into the static path: the
+  // modifier's shape, a Polystar outline, or a Path whose own points move.
+  const Element* rebuiltShape = chSet.roundCornerShape;
+  if (rebuiltShape == nullptr && bundle.primaryHost != nullptr &&
+      bundle.primaryHost->nodeType() == NodeType::Polystar) {
+    rebuiltShape = static_cast<const Element*>(bundle.primaryHost);
+  }
+  if (rebuiltShape == nullptr && chSet.pointPath != nullptr) {
+    rebuiltShape = chSet.pointPath;
+  }
+  auto matrixIt = rebuiltShape != nullptr ? c.ctx.animation.bakedShapeMatrices.find(rebuiltShape)
+                                          : c.ctx.animation.bakedShapeMatrices.end();
+  if (matrixIt != c.ctx.animation.bakedShapeMatrices.end()) {
+    chSet.hasShapeMatrix = true;
+    chSet.shapeMatrix = matrixIt->second;
+  }
+  if (chSet.keyTimes.empty()) {
+    return true;
+  }
+  BundleTimingInfo timing = ComputeBundleTiming(anim, group.offset, chSet);
+  if (pausedMount) {
+    // Layout and every keyed output must evaluate the same held frame.
+    chSet.pausedFrame = PausedPoseFrame(timing);
+  }
+  const MixedLayoutCache* mixedLayout = nullptr;
+  if (bundle.composedGlyph && timing.effectiveDuration > 0) {
+    const auto* owner = chSet.rangeGlyph->ownerText;
+    auto key = std::make_pair(owner, group.scope);
+    auto identity = std::make_pair(anim, group.offset);
+    auto previous = c.mixedMounts.find(key);
+    if (previous != c.mixedMounts.end() && previous->second != identity) {
+      c.ctx.animationError = "Mixed text channels must share one animation mount: " + owner->id;
+      return false;
+    }
+    c.mixedMounts[key] = identity;
+    auto found = out.mixedLayouts.find(owner);
+    if (found == out.mixedLayouts.end()) {
+      MixedLayoutCache layout;
+      if (!BuildMixedLayoutFrames(c.doc, chSet, timing, layout, c.ctx, c.ctx.animationError)) {
+        return false;
+      }
+      found = out.mixedLayouts.emplace(owner, std::move(layout)).first;
+    } else if (found->second.fontSizeChannel != chSet.fontSizeCh ||
+               found->second.spacingChannel != chSet.letterSpacingCh) {
+      c.ctx.animationError = "Mixed text animation has conflicting layout channels: " + owner->id;
+      return false;
+    }
+    mixedLayout = &found->second;
+    chSet.crossGroupConflict = false;
+    chSet.steppedConflict = false;
+  }
+
+  if (bundle.maskPath != nullptr) {
+    return CompileMaskBundle(c, group, bundle, chSet, timing, elements);
+  }
+
+  // One animated node can render into tags of different kinds (a Fill painting both a box and a text
+  // span), and paint channels map to a different CSS property per kind. Keyframes are therefore
+  // generated per tag name, and kinds that produce identical stops share one rule.
+  bool needsZeroOrigin = false;
+  // Set while the stops are generated when any of them rewrites the outline or the box, which can
+  // paint outside the static bounding box the hosting <svg> is sized for.
+  bool movesExtent = false;
+  const std::vector<RulePlan> plans = PlanBundleRules(chSet, timing, anim, group.offset);
+  for (const auto& element : elements) {
+    for (const auto& plan : plans) {
+      if (!CompileRuleForElement(c, group, bundle, chSet, element, plan, mixedLayout,
+                                 plans.size() == 1, out, needsZeroOrigin, movesExtent)) {
+        return false;
+      }
+    }
+  }
+  if (needsZeroOrigin) {
+    for (const auto& element : elements) {
+      c.edits.needsZeroOrigin[element.id] = true;
+    }
+  }
+  // Two things can expand SVG paint beyond its static viewBox: a wider stroke, and a geometry rewrite
+  // the emitter reported (`d`, size or position). Other paint channels (color, opacity, dash offset)
+  // do not change the viewport-sized extent.
+  if (chSet.strokeWidthCh != nullptr || movesExtent) {
+    for (const auto& element : elements) {
+      c.edits.liftsSvgClip[element.id] = true;
+    }
+  }
+  return true;
+}
+
+bool CompileMountGroup(CompileContext& c, const MountGroup& group) {
+  auto bundles =
+      GroupObjectsIntoDomBundles(c.doc, group.animation, c.ctx, c.solidToPainter, c.filterToLayer,
+                                 c.maskPathToLayer, group.scope, &group.objects);
+  MergeBundlesByDomId(bundles);
+  for (auto& bundle : bundles) {
+    if (bundle.primaryHost == nullptr || bundle.primaryHost->nodeType() != NodeType::Layer) {
+      continue;
+    }
+    const auto* hostLayerNode = static_cast<const Layer*>(bundle.primaryHost);
+    bundle.primaryHostPlacedByFlex = c.ctx.animation.flexItems.count(hostLayerNode) > 0;
+    bundle.primaryHostPositionZeroed = c.ctx.animation.poseDrivenLayers.count(hostLayerNode) > 0 ||
+                                       c.ctx.animation.matrixDrivenLayers.count(hostLayerNode) > 0;
+  }
+  MountGroupOutput out = {};
+  for (const auto& bundle : bundles) {
+    if (!CompileBundle(c, group, bundle, out)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Prepends the `@property` registrations the compiled rules read. A `<length>` track starts at 0px,
+// a `<number>` scale at 1 (the identity factor); one copy of the declaration serves both, so the
+// initial value follows the syntax it registers.
+void PrependRegistrations(const ElementEdits& edits, std::string& keyframesCss) {
+  for (const auto& entry : edits.registeredVars) {
+    auto initialIt = edits.registeredVarInitials.find(entry.first);
+    const std::string initial = initialIt != edits.registeredVarInitials.end()
+                                    ? initialIt->second
+                                    : (entry.second == "<number>" ? "1" : "0px");
+    keyframesCss = std::string("@property ") + entry.first + " {\n  syntax: '" + entry.second +
+                   "';\n  inherits: false;\n  initial-value: " + initial + ";\n}\n" + keyframesCss;
+  }
+  for (const auto& name : edits.fadeVariableNames) {
+    keyframesCss = std::string("@property ") + name +
+                   " {\n  syntax: '<number>';\n  inherits: true;\n  initial-value: 1;\n}\n" +
+                   keyframesCss;
+  }
+  if (!edits.textStrokeWidthVars.empty()) {
+    keyframesCss = std::string("@property ") + kTextStrokeWidthVar +
+                   " {\n  syntax: '<length>';\n  inherits: false;\n  initial-value: 0px;\n}\n" +
+                   keyframesCss;
+  }
+}
+
+}  // namespace
+
+std::vector<AnimationMount> CollectAnimationMounts(
+    PAGXDocument& doc, HTMLWriterContext& ctx,
+    const std::unordered_map<std::string, int64_t>& timelineOffsets) {
+  std::vector<AnimationMount> mounts = {};
+  for (auto* node : doc.animations) {
+    if (node == nullptr || node->nodeType() != NodeType::Animation) {
+      continue;
+    }
+    auto* anim = static_cast<const Animation*>(node);
+    int64_t offset = 0;
+    auto it = timelineOffsets.find(anim->id);
+    if (it != timelineOffsets.end()) {
+      offset = it->second;
+    }
+    mounts.push_back({anim, 0, offset, true});
+  }
+  // Each Composition slot creates a distinct timeline. Preserve its scope, offset and play state
+  // instead of collapsing mounts by Animation id: siblings can share the same source Composition.
+  for (const auto& instance : ctx.animation.instances) {
+    for (const auto& driver : instance.slot->timelines) {
+      if (driver == nullptr || driver->timelineType() != TimelineType::Animation) {
+        continue;
+      }
+      auto* timeline = static_cast<const AnimationTimeline*>(driver.get());
+      for (auto* node : instance.composition->animations) {
+        if (node != nullptr && node->nodeType() == NodeType::Animation &&
+            static_cast<const Animation*>(node)->id == StripAtPrefix(timeline->animationId)) {
+          mounts.push_back({static_cast<const Animation*>(node), instance.scope,
+                            timeline->evaluationOffset, timeline->playing});
+          break;
+        }
+      }
+    }
+  }
+  // Every mounted animation owns its objects, including the ones declared inside a Composition: the
+  // transform precedence is per animation, and a bundle can mix objects from several of them.
+  for (const auto& mount : mounts) {
+    if (mount.animation == nullptr) {
+      continue;
+    }
+    for (auto* obj : mount.animation->objects) {
+      if (obj != nullptr) {
+        ctx.animation.objectOwner.emplace(obj, mount.animation);
+      }
+    }
+  }
+  return mounts;
+}
+
+std::string CompileAnimation(
+    PAGXDocument& doc, HTMLWriterContext& ctx, std::string& bodyHtml,
+    const std::vector<AnimationMount>& mounts,
+    const std::unordered_map<const SolidColor*, const Node*>& solidToPainter,
+    const std::unordered_map<const LayerFilter*, const Layer*>& filterToLayer,
+    const std::unordered_map<const Path*, Layer*>& maskPathToLayer) {
+  // All indexes are built once: resolving every animated tag per bundle would otherwise rescan the
+  // whole body for each target.
+  CompileContext c = {doc,
+                      ctx,
+                      solidToPainter,
+                      filterToLayer,
+                      maskPathToLayer,
+                      BuildTagIndex(bodyHtml),
+                      BuildAnimatedTagIndex(ctx)};
+  for (const auto& group : CollectMountGroups(mounts)) {
+    if (!CompileMountGroup(c, group)) {
+      return {};
+    }
+  }
+  if (!ApplyElementEdits(bodyHtml, c.tagIndex.rangeById, c.edits, &ctx.animationError)) {
+    return {};
+  }
+  PrependRegistrations(c.edits, c.keyframesCss);
+  return c.keyframesCss;
+}
+
+}  // namespace html_animation
+}  // namespace pagx

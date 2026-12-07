@@ -28,10 +28,6 @@ namespace html_animation {
 struct BundleChannelSet;
 struct BundleTimingInfo;
 
-// Stop timing emission still lives in the writer: a glyph stop and a per-stop rule share the same
-// one-stop-one-curve rule, and that helper moves with the keyframe stop assembly.
-void AppendStopTimingFunction(const BundleChannelSet& chSet, Frame t, std::string& decls);
-
 /**
  * The glyph's style for one factor value. The function list depends only on which modifier
  * properties are set, never on the factor, and every argument is linear in the factor, so CSS

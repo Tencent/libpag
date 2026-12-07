@@ -324,5 +324,12 @@ bool FindRoundCornerShapes(const std::vector<Layer*>& layers, const RoundCorner*
   return false;
 }
 
+std::string StripAtPrefix(const std::string& ref) {
+  if (!ref.empty() && ref[0] == '@') {
+    return ref.substr(1);
+  }
+  return ref;
+}
+
 }  // namespace html_animation
 }  // namespace pagx
