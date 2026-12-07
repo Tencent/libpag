@@ -24,6 +24,16 @@ namespace pagx {
 namespace html_animation {
 
 /**
+ * Appends one `property: value` declaration to a CSS declaration list.
+ */
+inline void AppendCssDecl(std::string& decls, const std::string& prop, const std::string& val) {
+  if (!decls.empty()) {
+    decls += "; ";
+  }
+  decls += prop + ": " + val;
+}
+
+/**
  * Appends one function to a CSS `transform` list. The functions are space separated and order
  * matters: each one left-multiplies the ones before it, exactly as the runtime composes its
  * matrix.

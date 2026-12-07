@@ -33,6 +33,7 @@
 #include "pagx/html/animation/HTMLAnimationCssParts.h"
 #include "pagx/html/animation/HTMLAnimationDomIndex.h"
 #include "pagx/html/animation/HTMLAnimationTiming.h"
+#include "pagx/html/animation/HTMLAnimationTransformCss.h"
 #include "pagx/nodes/Animation.h"
 #include "pagx/nodes/AnimationObject.h"
 #include "pagx/nodes/AnimationTimeline.h"
@@ -82,6 +83,7 @@ namespace {
 using html_animation::AddBoundedSample;
 using html_animation::AnimatedTagIndex;
 using html_animation::AnimationHasKeysPastEnd;
+using html_animation::AppendCssDecl;
 using html_animation::AppendTransformPart;
 using html_animation::BodyTagIndex;
 using html_animation::BuildAnimatedTagIndex;
@@ -91,6 +93,7 @@ using html_animation::BundleElement;
 using html_animation::BundleTimingInfo;
 using html_animation::ComputeBundleTiming;
 using html_animation::DomTargetBundle;
+using html_animation::EmitTransformCssAtFrame;
 using html_animation::EvalBoolChannel;
 using html_animation::EvalColorChannel;
 using html_animation::EvalFloatChannel;
@@ -109,11 +112,13 @@ using html_animation::IsHoldInterpolation;
 using html_animation::IsPoseComponentRole;
 using html_animation::IsRepeaterRole;
 using html_animation::LookupChannelRole;
+using html_animation::MatrixAngleState;
 using html_animation::PausedPoseFrame;
 using html_animation::ReadTagName;
 using html_animation::SegmentEasing;
 using html_animation::SegmentEasingBetween;
 using html_animation::TargetChannelRole;
+using html_animation::TranslationBase;
 using html_animation::ValueCrossingFrames;
 using pag::FloatNearlyZero;
 using pag::RadiansToDegrees;
@@ -386,124 +391,6 @@ bool ResidualWrapperAvailable(
   return it != facts.end() && it->second.tagName == "div" && it->second.inlineAbsolute;
 }
 
-// Mirrors LerpKeyframeValueWithMode<Matrix>: one segment is spelled from a fixed point only when
-// both of its keys share one, or when one of them is the identity pose and the other supplies one.
-// A key that merely fails to produce a fixed point is not identity - a pure translation has none -
-// and for that segment the runtime falls back to a linearly interpolated translation, so claiming a
-// pivot there would swallow the translation.
-bool SegmentMatrixPivot(const Keyframe<Matrix>& from, const Keyframe<Matrix>& to, Point* pivot) {
-  Point fromPivot = {};
-  Point toPivot = {};
-  const bool fromHas = SolveMatrixFixedPoint(from.value, &fromPivot.x, &fromPivot.y);
-  const bool toHas = SolveMatrixFixedPoint(to.value, &toPivot.x, &toPivot.y);
-  if (fromHas && toHas) {
-    // The runtime requires both centres to agree to within half a pixel.
-    if (std::abs(fromPivot.x - toPivot.x) < 0.5f && std::abs(fromPivot.y - toPivot.y) < 0.5f) {
-      *pivot = fromPivot;
-      return true;
-    }
-    return false;
-  }
-  if (toHas && IsIdentityTransform(from.value)) {
-    *pivot = toPivot;
-    return true;
-  }
-  if (fromHas && IsIdentityTransform(to.value)) {
-    *pivot = fromPivot;
-    return true;
-  }
-  return false;
-}
-
-// Pivot shared by every segment of the channel.
-//
-// The runtime decides the mode per key pair, but one CSS rule carries one chain: at a shared key the
-// chain's parameters are single values, so two segments rotating about different centres - or a
-// pivot segment next to a linear one - cannot both be spelled. Such a channel keeps the linear
-// translation for every stop, which is the runtime's own fallback for a segment without a pivot;
-// the per-segment case stays a documented support boundary rather than being papered over with
-// extra stops.
-bool ChannelMatrixPivot(const Channel* channel, Point* pivot) {
-  if (channel == nullptr || channel->valueType() != ChannelValueType::Matrix) {
-    return false;
-  }
-  const auto& keys = static_cast<const TypedChannel<Matrix>*>(channel)->keyframes;
-  if (keys.size() < 2) {
-    return false;
-  }
-  Point shared = {};
-  for (size_t index = 0; index + 1 < keys.size(); ++index) {
-    Point segment = {};
-    if (!SegmentMatrixPivot(keys[index], keys[index + 1], &segment)) {
-      // One segment already needs the linear form, so the rule cannot carry a chain.
-      return false;
-    }
-    if (index == 0) {
-      shared = segment;
-      continue;
-    }
-    if (std::abs(shared.x - segment.x) >= 0.5f || std::abs(shared.y - segment.y) >= 0.5f) {
-      return false;
-    }
-  }
-  *pivot = shared;
-  return true;
-}
-
-// Per-rule bookkeeping for a matrix channel. `DecomposeAffine` reports every angle inside
-// (-180, 180], so consecutive stops have to accumulate: the direction of each step is taken from the
-// raw pair, exactly like MixDecomposed wraps its rotDiff, and only then added to the running total.
-// Comparing the total against the raw angle instead flips an exact half turn.
-struct MatrixAngleState {
-  bool hasPrevious = false;
-  float previousRawDegrees = 0.0f;
-  float previousDegrees = 0.0f;
-};
-
-// Expresses an affine matrix as a CSS function list instead of matrix(). Two reasons:
-//  - CSS interpolates matrix() through its own decomposition, which disagrees with the runtime for
-//    a reflection and refuses to interpolate at all when an endpoint is singular;
-//  - a function list interpolates one factor at a time, which is exactly what the runtime's
-//    DecomposeAffine / MixDecomposed pair does, so the browser never re-derives anything.
-//
-// Both the layer anchor and a fixed-point channel are spelled as translations *around* the
-// interpolated body, never mixed into it: baking either one into the endpoint translation is what
-// drags the centre of a rotation along a chord between stops.
-std::string FormatDecomposedMatrixCss(const Matrix& matrix, const Point& anchor, const Point* pivot,
-                                      MatrixAngleState* angleState) {
-  auto components = DecomposeAffine(matrix.a, matrix.b, matrix.c, matrix.d, matrix.tx, matrix.ty);
-  static constexpr float RadiansToDegrees = 57.29577951308232f;
-  const float rawDegrees = components.rotation * RadiansToDegrees;
-  float degrees = rawDegrees;
-  if (angleState != nullptr) {
-    if (angleState->hasPrevious) {
-      float delta = rawDegrees - angleState->previousRawDegrees;
-      if (delta > 180.0f) {
-        delta -= 360.0f;
-      } else if (delta < -180.0f) {
-        delta += 360.0f;
-      }
-      degrees = angleState->previousDegrees + delta;
-    }
-    angleState->hasPrevious = true;
-    angleState->previousRawDegrees = rawDegrees;
-    angleState->previousDegrees = degrees;
-  }
-  Point lead = pivot != nullptr ? *pivot : Point{components.translateX, components.translateY};
-  Point tail = pivot != nullptr ? Point{-pivot->x, -pivot->y} : Point{0.0f, 0.0f};
-  lead.x += anchor.x;
-  lead.y += anchor.y;
-  tail.x -= anchor.x;
-  tail.y -= anchor.y;
-  std::string transform = "translate(" + CssFloatToString(lead.x) + "px, " +
-                          CssFloatToString(lead.y) + "px) rotate(" + CssFloatToString(degrees) +
-                          "deg) skewX(" + CssFloatToString(components.skew * RadiansToDegrees) +
-                          "deg) scale(" + CssFloatToString(components.scaleX) + ", " +
-                          CssFloatToString(components.scaleY) + ") translate(" +
-                          CssFloatToString(tail.x) + "px, " + CssFloatToString(tail.y) + "px)";
-  return transform;
-}
-
 std::string FormatPercent(Frame time, Frame duration) {
   if (duration <= 0) {
     return "0%";
@@ -511,13 +398,6 @@ std::string FormatPercent(Frame time, Frame duration) {
   float pct = static_cast<float>(time) * 100.0f / static_cast<float>(duration);
   pct = std::clamp(pct, 0.0f, 100.0f);
   return CssFloatToString(pct) + "%";
-}
-
-void AppendCssDecl(std::string& decls, const std::string& prop, const std::string& val) {
-  if (!decls.empty()) {
-    decls += "; ";
-  }
-  decls += prop + ": " + val;
 }
 
 bool ParsePointChannelName(const std::string& name, size_t& outIndex, bool& outIsX) {
@@ -1709,563 +1589,6 @@ bool IsSelectorDriven(const BundleChannelSet& chSet) {
          (chSet.rangeStartCh != nullptr || chSet.rangeEndCh != nullptr ||
           chSet.rangeOffsetCh != nullptr || chSet.rangeEaseInCh != nullptr ||
           chSet.rangeEaseOutCh != nullptr || chSet.rangeWeightCh != nullptr);
-}
-
-// The slot an animated translation is measured from: the layer's resolved position, or the authored
-// x/y when the layer owns a layout slot (with layout constraints left/top is the slot while the
-// static transform already carries the authored x/y, so subtracting the resolved position would
-// subtract that slot twice). The per-stop rule and the per-axis tracks share this one definition,
-// or the same animation would land in two different places.
-Point TranslationBase(const Layer* hostLayer) {
-  Point basePos = hostLayer != nullptr ? hostLayer->renderPosition() : Point{0.0f, 0.0f};
-  if (hostLayer != nullptr && hostLayer->matrix.isIdentity() && hostLayer->matrix3D.isIdentity()) {
-    auto layoutPos = hostLayer->layoutPosition();
-    if (!std::isnan(layoutPos.x)) {
-      basePos.x = hostLayer->x;
-    }
-    if (!std::isnan(layoutPos.y)) {
-      basePos.y = hostLayer->y;
-    }
-  }
-  return basePos;
-}
-
-void EmitTransformCssAtFrame(const DomTargetBundle& bundle, const BundleChannelSet& chSet, Frame t,
-                             std::string& decls, bool& needsZeroOrigin,
-                             MatrixAngleState* matrixAngle) {
-  if ((chSet.textAnchorXCh != nullptr || chSet.textAnchorYCh != nullptr) && bundle.hasTextOrigin &&
-      bundle.primaryHost != nullptr && bundle.primaryHost->nodeType() == NodeType::Text) {
-    // Text.x / Text.y feed the layout anchor, so the tag keeps its position:absolute placement and
-    // the frame moves left/top by the channel delta instead of wrapping it in a transform.
-    const Text* text = static_cast<const Text*>(bundle.primaryHost);
-    float x = EvalFloatChannel(chSet.textAnchorXCh, t, text->position.x);
-    float y = EvalFloatChannel(chSet.textAnchorYCh, t, text->position.y);
-    AppendCssDecl(decls, "left",
-                  CssFloatToString(bundle.textOriginX + x - text->position.x) + "px");
-    AppendCssDecl(decls, "top", CssFloatToString(bundle.textOriginY + y - text->position.y) + "px");
-    return;
-  }
-  bool hasRepeaterChannel =
-      chSet.repeaterCopiesCh != nullptr || chSet.repeaterRotationCh != nullptr ||
-      chSet.repeaterStartAlphaCh != nullptr || chSet.repeaterEndAlphaCh != nullptr ||
-      chSet.repeaterOffsetCh != nullptr || chSet.repeaterPositionXCh != nullptr ||
-      chSet.repeaterPositionYCh != nullptr || chSet.repeaterScaleXCh != nullptr ||
-      chSet.repeaterScaleYCh != nullptr || chSet.repeaterAnchorXCh != nullptr ||
-      chSet.repeaterAnchorYCh != nullptr;
-  if (hasRepeaterChannel && chSet.repeaterTarget != nullptr && chSet.repeaterIndex >= 0) {
-    // A repeater paints one copy per repetition, so every copy recomposes its own pose and opacity
-    // from the channel values at this frame. `copies` additionally decides how many copies exist and
-    // shifts the remaining indices, which is why n and idx are evaluated here too.
-    const Repeater* rep = chSet.repeaterTarget;
-    RepeaterValues values = RepeaterValuesFrom(rep);
-    values.rotation = EvalFloatChannel(chSet.repeaterRotationCh, t, rep->rotation);
-    values.startAlpha = EvalFloatChannel(chSet.repeaterStartAlphaCh, t, rep->startAlpha);
-    values.endAlpha = EvalFloatChannel(chSet.repeaterEndAlphaCh, t, rep->endAlpha);
-    values.offset = EvalFloatChannel(chSet.repeaterOffsetCh, t, rep->offset);
-    values.positionX = EvalFloatChannel(chSet.repeaterPositionXCh, t, rep->position.x);
-    values.positionY = EvalFloatChannel(chSet.repeaterPositionYCh, t, rep->position.y);
-    values.scaleX = EvalFloatChannel(chSet.repeaterScaleXCh, t, rep->scale.x);
-    values.scaleY = EvalFloatChannel(chSet.repeaterScaleYCh, t, rep->scale.y);
-    values.anchorX = EvalFloatChannel(chSet.repeaterAnchorXCh, t, rep->anchor.x);
-    values.anchorY = EvalFloatChannel(chSet.repeaterAnchorYCh, t, rep->anchor.y);
-    float copiesValue = EvalFloatChannel(chSet.repeaterCopiesCh, t, rep->copies);
-    // A non-finite key would make the copy count meaningless (and the cast undefined); the static
-    // path already treats such an authored value as "no copies", so the frame does the same.
-    copiesValue = std::isfinite(copiesValue) ? std::max(copiesValue, 0.0f) : 0.0f;
-    int n = static_cast<int>(std::ceil(copiesValue));
-    float frac = copiesValue - std::floor(copiesValue);
-    int i = chSet.repeaterIndex;
-    int idx = (rep->order == RepeaterOrder::AboveOriginal) ? i : (n - 1 - i);
-    float alpha = 0.0f;
-    std::string alphaCss = {};
-    if (i < n) {
-      alpha = 1.0f;
-      if (bundle.repeaterApplyDecay) {
-        float denom = std::max(static_cast<float>(n), 1.0f);
-        float np = std::clamp((static_cast<float>(idx) + values.offset) / denom, 0.0f, 1.0f);
-        alpha *= values.startAlpha + (values.endAlpha - values.startAlpha) * np;
-      }
-      if (idx == n - 1 && frac > 0.0f && frac < 1.0f) {
-        // The trailing copy is only partially there.
-        alpha *= frac;
-      }
-    }
-    if (!chSet.repeaterOffsetVar.empty() && chSet.pausedFrame < 0 && bundle.repeaterApplyDecay &&
-        i < n) {
-      // The offset moves, so the normalized index - and its clamp - have to follow it. CSS evaluates
-      // the same `clamp()`, so the bend stays where the runtime puts it instead of being smoothed
-      // over by two interpolated endpoints.
-      const float denom = std::max(static_cast<float>(n), 1.0f);
-      std::string curve = "calc((var(" + chSet.repeaterOffsetVar + ") + " +
-                          CssFloatToString(static_cast<float>(idx)) + ") / " +
-                          CssFloatToString(denom) + ")";
-      // `start + (end - start) * t` with a negative slope reads as a subtraction: printing
-      // `1 + (-0.7) * t` keeps the same value but hides which number is the start and which the
-      // step, which is the part a reader has to check by hand.
-      const float slope = values.endAlpha - values.startAlpha;
-      std::string expr = CssFloatToString(values.startAlpha) + (slope < 0.0f ? " - " : " + ") +
-                         CssFloatToString(std::fabs(slope)) + " * clamp(0, " + curve + ", 1)";
-      if (idx == n - 1 && frac > 0.0f && frac < 1.0f) {
-        expr = "(" + expr + ") * " + CssFloatToString(frac);
-      }
-      alphaCss = "calc(" + expr + ")";
-    }
-    AppendCssDecl(decls, "opacity", alphaCss.empty() ? CssFloatToString(alpha) : alphaCss);
-    // A paused mount evaluates every stop at the frame it holds, so the numeric form is the frozen
-    // one; a variable would keep advancing with the document clock.
-    const bool variablePose = chSet.pausedFrame < 0;
-    const bool scaleFromVar =
-        variablePose && (!chSet.repeaterScaleVarX.empty() || !chSet.repeaterScaleVarY.empty());
-    const bool offsetFromVar = variablePose && !chSet.repeaterOffsetVar.empty();
-    const bool rotationFromVar = variablePose && !chSet.repeaterRotationVar.empty();
-    if (scaleFromVar || offsetFromVar || rotationFromVar) {
-      // The anchor leaves the matrix: `transform-origin` applies the same conjugation, and the
-      // emitted functions stay linear in the variables.
-      values.anchorX = 0.0f;
-      values.anchorY = 0.0f;
-      if (!FloatNearlyZero(chSet.repeaterOrigin.x) || !FloatNearlyZero(chSet.repeaterOrigin.y)) {
-        AppendCssDecl(decls, "transform-origin",
-                      CssFloatToString(chSet.repeaterOrigin.x) + "px " +
-                          CssFloatToString(chSet.repeaterOrigin.y) + "px");
-      }
-    }
-    const std::string offsetVar =
-        offsetFromVar ? "var(" + chSet.repeaterOffsetVar + ")" : std::string();
-    std::string css = {};
-    if (scaleFromVar || offsetFromVar || rotationFromVar) {
-      // `prog = index + offset(t)`: the rigid part is linear in the same variable the exponent uses,
-      // so it is written as a `calc()` over it instead of a per-frame number.
-      const float indexValue = static_cast<float>(idx);
-      const auto linear = [&](float per) {
-        std::string expr = CssFloatToString(per * indexValue) + "px";
-        if (!FloatNearlyZero(per)) {
-          expr += " + " + offsetVar + " * " + CssFloatToString(per) + "px";
-        }
-        return expr;
-      };
-      if (!FloatNearlyZero(values.positionX) || !FloatNearlyZero(values.positionY)) {
-        const auto axis = [&](float per) {
-          if (offsetFromVar) {
-            return "calc(" + linear(per) + ")";
-          }
-          return CssFloatToString(per * (static_cast<float>(idx) + values.offset)) + "px";
-        };
-        css = "translate(" + axis(values.positionX) + ", " + axis(values.positionY) + ")";
-      }
-      // A copy whose angle is identically zero needs no `rotate()` at all: `rotate(var * 0deg)` would
-      // only add an identity function to every stop.
-      const bool rotationMatters =
-          rotationFromVar
-              ? (static_cast<float>(idx) != 0.0f || offsetFromVar)
-              : !FloatNearlyZero(values.rotation * (static_cast<float>(idx) + values.offset));
-      if (rotationMatters) {
-        // `rotation(t) * (index + offset)`: with one of the two moving this stays linear, and the
-        // other is folded in as a constant factor. Emitting the angle as a `calc()` also keeps a full
-        // turn continuous - a decomposed matrix would report 0 degrees at both ends.
-        const std::string angle =
-            rotationFromVar
-                ? "calc(var(" + chSet.repeaterRotationVar + ") * " +
-                      CssFloatToString(static_cast<float>(idx)) + "deg)"
-                : "calc(" + CssFloatToString(values.rotation * static_cast<float>(idx)) + "deg" +
-                      (FloatNearlyZero(values.rotation)
-                           ? std::string()
-                           : " + " + offsetVar + " * " + CssFloatToString(values.rotation) +
-                                 "deg") +
-                      ")";
-        css += (css.empty() ? std::string() : " ") + "rotate(" + angle + ")";
-      }
-    } else {
-      if (scaleFromVar) {
-        // The scale is a registered variable raised to this copy's constant exponent, so the numeric
-        // matrix carries the rigid part only and the browser computes `pow(scale, index)` itself.
-        values.scaleX = 1.0f;
-        values.scaleY = 1.0f;
-      }
-      Matrix m =
-          BuildRepeaterCopyMatrixAtProg(rep, static_cast<float>(idx) + values.offset, values);
-      css = MatrixTransformToCSS(m);
-    }
-    if (scaleFromVar) {
-      const std::string exponent =
-          offsetFromVar
-              ? "calc(" + offsetVar + " + " + CssFloatToString(static_cast<float>(idx)) + ")"
-              : CssFloatToString(chSet.repeaterScaleExponent);
-      std::string expr = "scale(";
-      expr += chSet.repeaterScaleVarX.empty()
-                  ? "1"
-                  : "pow(var(" + chSet.repeaterScaleVarX + "), " + exponent + ")";
-      expr += ", ";
-      expr += chSet.repeaterScaleVarY.empty()
-                  ? "1"
-                  : "pow(var(" + chSet.repeaterScaleVarY + "), " + exponent + ")";
-      expr += ")";
-      css = css.empty() ? expr : css + " " + expr;
-    } else if (!css.empty() && (offsetFromVar || rotationFromVar)) {
-      // The scale does not animate, but the exponential still applies: `pow(authored, prog)` is a
-      // constant here because the exponent is constant.
-      const std::string sx =
-          CssFloatToString(std::pow(values.scaleX, static_cast<float>(idx) + values.offset));
-      const std::string sy =
-          CssFloatToString(std::pow(values.scaleY, static_cast<float>(idx) + values.offset));
-      // A unit scale is the identity: printing it would only add noise.
-      if (!FloatNearlyZero(values.scaleX - 1.0f) || !FloatNearlyZero(values.scaleY - 1.0f)) {
-        css += " scale(" + sx + ", " + sy + ")";
-      }
-    }
-    // An identity copy has no matrix to print; `none` keeps the stop valid instead of emitting an
-    // empty declaration the browser would drop.
-    AppendCssDecl(decls, "transform", css.empty() ? "none" : css);
-    needsZeroOrigin = true;
-    return;
-  }
-  const Layer* hostLayer = nullptr;
-  if (bundle.primaryHost != nullptr && bundle.primaryHost->nodeType() == NodeType::Layer) {
-    hostLayer = static_cast<const Layer*>(bundle.primaryHost);
-  }
-  // anchor.z moves the pivot along the depth axis, so it needs the 3D list even on its own.
-  bool has3DChannel = chSet.layerRotXCh != nullptr || chSet.layerRotYCh != nullptr ||
-                      chSet.layerZCh != nullptr || chSet.layerPerspectiveCh != nullptr ||
-                      chSet.layerMatrix3DCh != nullptr || chSet.anchorZCh != nullptr;
-  // A layer carrying its own matrix3D is placed by that matrix alone: the runtime applies it as the
-  // full transform, so an animated pose or position channel must not be stacked on top (the case
-  // names it "matrix3dWins" - with the matrix's translation at 0 the layer sits at the origin, not
-  // at its authored x/y).
-  if (hostLayer != nullptr && !hostLayer->matrix3D.isIdentity() &&
-      chSet.layerMatrix3DCh == nullptr) {
-    // The static exporter emits the matrix alone and matches the reference exactly, so no
-    // `perspective()` function goes on top: the matrix already carries the projection it needs.
-    auto anchored = ApplyAnchorToMatrix(hostLayer->matrix3D, hostLayer->anchor, hostLayer->anchorZ);
-    AppendCssDecl(decls, "transform", Matrix3DToCSS(anchored));
-    needsZeroOrigin = true;
-    return;
-  }
-  if (has3DChannel && hostLayer != nullptr) {
-    // PAGX composes P * T * T(anchor) * L * T(-anchor), with the projection outermost. A CSS
-    // function list in the same order reproduces it exactly: `perspective()` is the projection,
-    // the anchor is spelled out as a translate pair so no transform-origin conjugation applies,
-    // and the pose functions interpolate the way the runtime re-composes each frame instead of
-    // relying on matrix decomposition.
-    std::string tf;
-    if (chSet.layerMatrix3DCh != nullptr) {
-      Matrix3D matrix = EvalMatrix3DChannel(chSet.layerMatrix3DCh, t, hostLayer->matrix3D);
-      auto anchored = ApplyAnchorToMatrix(matrix, hostLayer->anchor, hostLayer->anchorZ);
-      AppendCssDecl(decls, "transform", Matrix3DToCSS(anchored));
-      needsZeroOrigin = true;
-      return;
-    }
-
-    float persist = EvalFloatChannel(chSet.layerPerspectiveCh, t, hostLayer->perspective);
-    if (persist > 0.0f) {
-      AppendTransformPart(tf, "perspective(" + CssFloatToString(persist) + "px)");
-    }
-    float z = EvalFloatChannel(chSet.layerZCh, t, hostLayer->z);
-    // The in-plane position is a channel like any other: taking the authored x/y here dropped a
-    // slide the moment the same layer also rotated in 3D (x 0->100 with rotation.y 0->30 exported as
-    // `rotateY(...)` alone, so the layer never moved).
-    // A Layer binds its position as LayerX/LayerY, a Group as GroupPosX/GroupPosY: both feed the
-    // same translate slot.
-    const Channel* xCh = chSet.xCh != nullptr ? chSet.xCh : chSet.posXCh;
-    const Channel* yCh = chSet.yCh != nullptr ? chSet.yCh : chSet.posYCh;
-    // The animated tag drops `left`/`top` (the 3D list carries the translation), so the base has to
-    // come from the resolved position rather than the authored x/y attributes - a layer placed with
-    // `left`/`top` has x/y at 0 and would otherwise jump to the origin.
-    // Same source the static writer uses once a layer carries transform components: the resolved
-    // layout position, which is what `left`/`top` would have carried.
-    // `renderPosition()`/`layoutPosition()` read the live `x`/`y`, which the animation state has
-    // already overwritten with the value at the sampling frame; the authored `left`/`top` still hold
-    // the box's origin, so prefer them and fall back to the live position.
-    // A flex item is already placed by its container: folding the slot position into the transform
-    // put a second copy of the slot on screen, so the box showed up one slot to the right of where it
-    // belongs. Only a driven x/y channel may translate such a layer.
-    // The transform carries two things the tag does not: the layout slot (what `left`/`right`/centre
-    // resolved to) and the layer's own local `x`/`y`. Using `left` as the base of the animated value
-    // dropped the local part, so a layer at left 100 with x 20 rendered at 100 instead of 120; a flex
-    // item is already placed by its container, so its slot stays out. Same split the 2D pose route
-    // makes.
-    bool placedByFlex = bundle.primaryHostPlacedByFlex;
-    auto layoutPos = hostLayer->layoutPosition();
-    float slotX = placedByFlex || std::isnan(layoutPos.x) ? 0.0f : layoutPos.x;
-    float slotY = placedByFlex || std::isnan(layoutPos.y) ? 0.0f : layoutPos.y;
-    float px = slotX + EvalFloatChannel(xCh, t, hostLayer->x);
-    float py = slotY + EvalFloatChannel(yCh, t, hostLayer->y);
-    if (!FloatNearlyZero(px) || !FloatNearlyZero(py) || !FloatNearlyZero(z) ||
-        chSet.layerZCh != nullptr || xCh != nullptr || yCh != nullptr) {
-      AppendTransformPart(tf, "translate3d(" + CssFloatToString(px) + "px, " +
-                                  CssFloatToString(py) + "px, " + CssFloatToString(z) + "px)");
-    }
-    // The anchor conjugates the affine part only; spelling it out keeps the projection outside.
-    float anchorX = EvalFloatChannel(chSet.anchorXCh, t, hostLayer->anchor.x);
-    float anchorY = EvalFloatChannel(chSet.anchorYCh, t, hostLayer->anchor.y);
-    float anchorZ = EvalFloatChannel(chSet.anchorZCh, t, hostLayer->anchorZ);
-    bool hasAnchor =
-        !FloatNearlyZero(anchorX) || !FloatNearlyZero(anchorY) || !FloatNearlyZero(anchorZ);
-    if (hasAnchor) {
-      AppendTransformPart(tf, "translate3d(" + CssFloatToString(anchorX) + "px, " +
-                                  CssFloatToString(anchorY) + "px, " + CssFloatToString(anchorZ) +
-                                  "px)");
-    }
-    float rx = EvalFloatChannel(chSet.layerRotXCh, t, hostLayer->rotationX);
-    float ry = EvalFloatChannel(chSet.layerRotYCh, t, hostLayer->rotationY);
-    // These have to come from the channels too: a 3D layer that also animates its in-plane rotation
-    // (or skew / scale) used to keep the authored value here, so the spin simply vanished from the
-    // transform - a 13.5 degree rotation was rendered as none.
-    float rz = EvalFloatChannel(chSet.rotCh, t, hostLayer->rotationZ);
-    // Composition order matters: the runtime builds Rz * Ry * Rx (measured: that order reproduces the
-    // reference while every other one drifts by several percent).
-    if (chSet.rotCh != nullptr || !FloatNearlyZero(rz)) {
-      AppendTransformPart(tf, "rotateZ(" + CssFloatToString(rz) + "deg)");
-    }
-    if (!FloatNearlyZero(ry) || chSet.layerRotYCh != nullptr) {
-      AppendTransformPart(tf, "rotateY(" + CssFloatToString(ry) + "deg)");
-    }
-    if (!FloatNearlyZero(rx) || chSet.layerRotXCh != nullptr) {
-      AppendTransformPart(tf, "rotateX(" + CssFloatToString(rx) + "deg)");
-    }
-    float skewX = EvalFloatChannel(chSet.layerSkewXCh, t, hostLayer->skewX);
-    float skewY = EvalFloatChannel(chSet.layerSkewYCh, t, hostLayer->skewY);
-    if (chSet.layerSkewXCh != nullptr || chSet.layerSkewYCh != nullptr || !FloatNearlyZero(skewX) ||
-        !FloatNearlyZero(skewY)) {
-      AppendTransformPart(
-          tf, "skew(" + CssFloatToString(skewX) + "deg, " + CssFloatToString(skewY) + "deg)");
-    }
-    float scaleX = EvalFloatChannel(chSet.scaleXCh, t, hostLayer->scaleX);
-    float scaleY = EvalFloatChannel(chSet.scaleYCh, t, hostLayer->scaleY);
-    if (chSet.scaleXCh != nullptr || chSet.scaleYCh != nullptr || !FloatNearlyZero(scaleX - 1.0f) ||
-        !FloatNearlyZero(scaleY - 1.0f)) {
-      AppendTransformPart(
-          tf, "scale(" + CssFloatToString(scaleX) + ", " + CssFloatToString(scaleY) + ")");
-    }
-    if (hasAnchor) {
-      AppendTransformPart(tf, "translate3d(" + CssFloatToString(-anchorX) + "px, " +
-                                  CssFloatToString(-anchorY) + "px, " + CssFloatToString(-anchorZ) +
-                                  "px)");
-    }
-    if (tf.empty()) {
-      return;
-    }
-    AppendCssDecl(decls, "transform", tf);
-    needsZeroOrigin = true;
-    return;
-  }
-  // A pose channel (rotation / scale / skew / anchor) folds the authored x/y into the transform, so
-  // the tag drops its left/top; the translation branch below assumes left/top still carries the
-  // base position and would silently lose both the base and the pose when the two are combined.
-  bool hasPoseChannel =
-      chSet.rotCh != nullptr || chSet.scaleXCh != nullptr || chSet.scaleYCh != nullptr ||
-      chSet.posXCh != nullptr || chSet.posYCh != nullptr || chSet.anchorXCh != nullptr ||
-      chSet.anchorYCh != nullptr || chSet.skewCh != nullptr || chSet.skewAxisCh != nullptr ||
-      chSet.layerSkewXCh != nullptr || chSet.layerSkewYCh != nullptr;
-  // An anchor channel is the pivot of the pose rather than a pose of its own: beside a matrix channel
-  // it modulates that matrix's conjugation, so it must not divert the frame onto the component path.
-  // Doing so dropped the matrix entirely, and the layer only kept the anchor's own translate pair.
-  // Without a matrix the anchor stays a component like any other, so a translation channel beside it
-  // keeps composing the full pose.
-  bool hasPoseOutsideMatrix = hasPoseChannel;
-  if (chSet.matrixCh != nullptr) {
-    hasPoseOutsideMatrix = chSet.rotCh != nullptr || chSet.scaleXCh != nullptr ||
-                           chSet.scaleYCh != nullptr || chSet.posXCh != nullptr ||
-                           chSet.posYCh != nullptr || chSet.skewCh != nullptr ||
-                           chSet.skewAxisCh != nullptr || chSet.layerSkewXCh != nullptr ||
-                           chSet.layerSkewYCh != nullptr;
-  }
-  if (!hasPoseOutsideMatrix &&
-      (chSet.matrixCh != nullptr || chSet.xCh != nullptr || chSet.yCh != nullptr)) {
-    // The runtime composes the layer transform as Translate(x, y) * matrix (see
-    // LayerRuntimeTarget::recompose). A keyframe `transform` replaces the element's inline transform
-    // instead of stacking on it, so every frame re-emits the full chain: the animated translation
-    // relative to the static left/top first, then the matrix part, which is the animated matrix
-    // channel when present and otherwise the layer's static transform as written inline.
-    std::string tf = {};
-    // A matrix channel is the layer's whole transform, translation included (its keys carry tx/ty and
-    // they follow x/y in the authoring). Adding the x/y delta on top double-counts the move: a card ended
-    // 40px right and 35px down of the reference that way.
-    if (chSet.matrixCh == nullptr && (chSet.xCh != nullptr || chSet.yCh != nullptr)) {
-      Point basePos = TranslationBase(hostLayer);
-      float dx = EvalFloatChannel(chSet.xCh, t, basePos.x) - basePos.x;
-      float dy = EvalFloatChannel(chSet.yCh, t, basePos.y) - basePos.y;
-      tf = "translate(" + CssFloatToString(dx) + "px, " + CssFloatToString(dy) + "px)";
-    }
-    std::string matrixPart = {};
-    if (chSet.matrixCh != nullptr) {
-      Matrix staticMatrix = hostLayer != nullptr ? hostLayer->matrix : Matrix::Identity();
-      auto matrix = EvalMatrixChannel(chSet.matrixCh, t, staticMatrix);
-      // The anchor is a conjugation of its own and stays outside the interpolated body: the runtime
-      // interpolates the matrix first and applies the anchor to the result, so baking it into the
-      // endpoint translations would drag a rotation's centre along a chord.
-      Point anchor = {};
-      if (hostLayer != nullptr) {
-        anchor.x = EvalFloatChannel(chSet.anchorXCh, t, hostLayer->anchor.x);
-        anchor.y = EvalFloatChannel(chSet.anchorYCh, t, hostLayer->anchor.y);
-      }
-      // A fixed-point segment carries its pivot the same way, as a conjugation around the body.
-      Point pivot = {};
-      const Point* pivotRef = nullptr;
-      if (chSet.matrixCh->pivotInterpolation && ChannelMatrixPivot(chSet.matrixCh, &pivot)) {
-        pivotRef = &pivot;
-      }
-      matrixPart = FormatDecomposedMatrixCss(matrix, anchor, pivotRef, matrixAngle);
-    } else if (hostLayer != nullptr) {
-      matrixPart = LayerTransformCSS(hostLayer);
-    }
-    if (!matrixPart.empty()) {
-      if (!tf.empty()) {
-        tf += ' ';
-      }
-      tf += matrixPart;
-      needsZeroOrigin = true;
-    }
-    AppendCssDecl(decls, "transform", tf);
-    return;
-  }
-  if (hasPoseChannel || chSet.xCh != nullptr || chSet.yCh != nullptr) {
-    float basePosX = 0.0f;
-    float basePosY = 0.0f;
-    float baseRot = 0.0f;
-    float baseSX = 1.0f;
-    float baseSY = 1.0f;
-    float baseSkew = 0.0f;
-    float baseSkewAxis = 0.0f;
-    float baseSkewX = 0.0f;
-    float baseSkewY = 0.0f;
-    Point baseAnchor = {0.0f, 0.0f};
-    bool isTextBoxHost =
-        (bundle.primaryHost != nullptr && bundle.primaryHost->nodeType() == NodeType::TextBox);
-    bool isLayerHost =
-        (bundle.primaryHost != nullptr && bundle.primaryHost->nodeType() == NodeType::Layer);
-    if (bundle.primaryHost != nullptr &&
-        (bundle.primaryHost->nodeType() == NodeType::Group || isTextBoxHost)) {
-      auto* grp = static_cast<const Group*>(bundle.primaryHost);
-      auto rp = grp->renderPosition();
-      basePosX = rp.x;
-      basePosY = rp.y;
-      baseRot = grp->rotation;
-      baseSX = grp->scale.x;
-      baseSY = grp->scale.y;
-      baseSkew = grp->skew;
-      baseSkewAxis = grp->skewAxis;
-      baseAnchor = grp->anchor;
-    } else if (isLayerHost) {
-      auto* layer = static_cast<const Layer*>(bundle.primaryHost);
-      if (bundle.primaryHostPositionZeroed) {
-        // A pose channel zeroed the tag's left/top so the frame owns the position, and the runtime
-        // composes the layout slot outside the local pose - so the constraint slot has to come back
-        // through the translate (a constrained layer sat at the origin without it).
-        // Only the slot: an authored x/y already rides in `LayerTransformCSS` below, and adding it
-        // here as well shifted every layer/scale or layer/skew case by its own position. The slot is
-        // the resolved layout position, which is what left/top carry for a constrained layer - a
-        // right / bottom / centre box has them unset and would otherwise sit at the origin.
-        auto layoutPos = layer->layoutPosition();
-        basePosX = std::isnan(layoutPos.x) ? 0.0f : layoutPos.x;
-        basePosY = std::isnan(layoutPos.y) ? 0.0f : layoutPos.y;
-      }
-      baseRot = layer->rotationZ;
-      baseSX = layer->scaleX;
-      baseSY = layer->scaleY;
-      baseSkewX = layer->skewX;
-      baseSkewY = layer->skewY;
-      baseAnchor = {layer->anchor.x, layer->anchor.y};
-    }
-    float px = EvalFloatChannel(chSet.posXCh, t, basePosX);
-    float py = EvalFloatChannel(chSet.posYCh, t, basePosY);
-    // Unlike Group (`position:relative` at 0,0 with renderPosition baked into its CSS transform),
-    // TextBox containers already emit `position:absolute;left:basePosX;top:basePosY`, so any CSS
-    // translate() on a TextBox must be relative to (basePosX, basePosY).
-    if (isTextBoxHost) {
-      px -= basePosX;
-      py -= basePosY;
-    }
-    float rot = EvalFloatChannel(chSet.rotCh, t, baseRot);
-    float sx = EvalFloatChannel(chSet.scaleXCh, t, baseSX);
-    float sy = EvalFloatChannel(chSet.scaleYCh, t, baseSY);
-    float skew = EvalFloatChannel(chSet.skewCh, t, baseSkew);
-    float skewAxis = EvalFloatChannel(chSet.skewAxisCh, t, baseSkewAxis);
-    float anchorX = EvalFloatChannel(chSet.anchorXCh, t, baseAnchor.x);
-    float anchorY = EvalFloatChannel(chSet.anchorYCh, t, baseAnchor.y);
-
-    // Mirrors BuildGroupMatrix: T(position) * R(rotation) * R(-skewAxis) * Shear(tan(-skew)) *
-    // R(skewAxis) * S(scale) * T(-anchor). Every factor gets its own transform function so the
-    // browser interpolates each one independently, as the runtime does. Whether a factor is
-    // emitted depends only on its channel or static value, so all stops share one function list.
-    std::string tf;
-    if (isLayerHost) {
-      // The pose list owns the position for a Layer, so the authored x/y is folded in here instead
-      // of being emitted as left/top. An x/y channel supplies the value per frame.
-      auto* layer = static_cast<const Layer*>(bundle.primaryHost);
-      float layerX = EvalFloatChannel(chSet.xCh, t, layer->x);
-      float layerY = EvalFloatChannel(chSet.yCh, t, layer->y);
-      if (chSet.xCh != nullptr || chSet.yCh != nullptr || !FloatNearlyZero(layerX) ||
-          !FloatNearlyZero(layerY)) {
-        AppendTransformPart(tf, "translate(" + CssFloatToString(layerX) + "px, " +
-                                    CssFloatToString(layerY) + "px)");
-      }
-    }
-    if (!FloatNearlyZero(px) || !FloatNearlyZero(py) || chSet.posXCh != nullptr ||
-        chSet.posYCh != nullptr) {
-      AppendTransformPart(
-          tf, "translate(" + CssFloatToString(px) + "px, " + CssFloatToString(py) + "px)");
-    }
-    // A Layer pose translates the pivot forward before the rotation; the Group matrix only carries
-    // the trailing -anchor, so only a Layer emits this half of the pair.
-    if (isLayerHost && (chSet.anchorXCh != nullptr || chSet.anchorYCh != nullptr ||
-                        !FloatNearlyZero(baseAnchor.x) || !FloatNearlyZero(baseAnchor.y))) {
-      AppendTransformPart(tf, "translate(" + CssFloatToString(anchorX) + "px, " +
-                                  CssFloatToString(anchorY) + "px)");
-    }
-    if (chSet.rotCh != nullptr || !FloatNearlyZero(rot)) {
-      AppendTransformPart(tf, "rotate(" + CssFloatToString(rot) + "deg)");
-    }
-    // The keyframes replace the tag's static transform, so a skew that is not animated still has to
-    // be re-emitted; otherwise a pose on a skewed layer loses the skew.
-    if (chSet.layerSkewXCh != nullptr || chSet.layerSkewYCh != nullptr ||
-        !FloatNearlyZero(baseSkewX) || !FloatNearlyZero(baseSkewY)) {
-      // Layer skew.x / skew.y already are the CSS skew angles (the 2D shear is [[1, tan(x)],
-      // [tan(y), 1]]), so they map straight onto the two CSS functions.
-      float skewX = EvalFloatChannel(chSet.layerSkewXCh, t, baseSkewX);
-      float skewY = EvalFloatChannel(chSet.layerSkewYCh, t, baseSkewY);
-      // One shear matrix carries both axes in the runtime: [[1, tan(x)], [tan(y), 1]]. Chaining
-      // `skewX(a) skewY(b)` multiplies two matrices instead, which adds a tan(x)*tan(y) term to the
-      // first element and overshoots whenever both angles are non-zero.
-      if (!FloatNearlyZero(skewX) && !FloatNearlyZero(skewY)) {
-        constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
-        AppendTransformPart(tf, "matrix(1, " + CssFloatToString(std::tan(skewY * kDegToRad)) +
-                                    ", " + CssFloatToString(std::tan(skewX * kDegToRad)) +
-                                    ", 1, 0, 0)");
-      } else if (chSet.layerSkewXCh != nullptr || !FloatNearlyZero(skewX)) {
-        AppendTransformPart(tf, "skewX(" + CssFloatToString(skewX) + "deg)");
-      } else if (chSet.layerSkewYCh != nullptr || !FloatNearlyZero(skewY)) {
-        AppendTransformPart(tf, "skewY(" + CssFloatToString(skewY) + "deg)");
-      }
-    } else if (chSet.skewCh != nullptr || !FloatNearlyZero(baseSkew)) {
-      // A zero skew is an identity shear, so the skew axis only matters while there is a skew.
-      bool hasSkewAxis = chSet.skewAxisCh != nullptr || !FloatNearlyZero(baseSkewAxis);
-      if (hasSkewAxis) {
-        AppendTransformPart(tf, "rotate(" + CssFloatToString(-skewAxis) + "deg)");
-      }
-      AppendTransformPart(tf, "skewX(" + CssFloatToString(-skew) + "deg)");
-      if (hasSkewAxis) {
-        AppendTransformPart(tf, "rotate(" + CssFloatToString(skewAxis) + "deg)");
-      }
-    }
-    if (chSet.scaleXCh != nullptr || chSet.scaleYCh != nullptr || !FloatNearlyZero(sx - 1.0f) ||
-        !FloatNearlyZero(sy - 1.0f)) {
-      if (FloatNearlyZero(sx - sy)) {
-        AppendTransformPart(tf, "scale(" + CssFloatToString(sx) + ")");
-      } else {
-        AppendTransformPart(tf,
-                            "scale(" + CssFloatToString(sx) + ", " + CssFloatToString(sy) + ")");
-      }
-    }
-    if (chSet.anchorXCh != nullptr || chSet.anchorYCh != nullptr ||
-        !FloatNearlyZero(baseAnchor.x) || !FloatNearlyZero(baseAnchor.y)) {
-      AppendTransformPart(tf, "translate(" + CssFloatToString(-anchorX) + "px, " +
-                                  CssFloatToString(-anchorY) + "px)");
-    }
-    if (tf.empty()) {
-      tf = "rotate(0deg)";
-    }
-    AppendCssDecl(decls, "transform", tf);
-    needsZeroOrigin = true;
-  }
 }
 
 // Returns the solid color a painter shows when its color is not animated, or opaque black when the
@@ -4687,6 +4010,175 @@ std::string EmitBundleKeyframeStops(const DomTargetBundle& bundle, const BundleC
 }
 
 }  // namespace
+
+namespace html_animation {
+
+void EmitRepeaterTransformCssAtFrame(const DomTargetBundle& bundle, const BundleChannelSet& chSet,
+                                     Frame t, std::string& decls, bool& needsZeroOrigin) {
+  // A repeater paints one copy per repetition, so every copy recomposes its own pose and opacity
+  // from the channel values at this frame. `copies` additionally decides how many copies exist and
+  // shifts the remaining indices, which is why n and idx are evaluated here too.
+  const Repeater* rep = chSet.repeaterTarget;
+  RepeaterValues values = RepeaterValuesFrom(rep);
+  values.rotation = EvalFloatChannel(chSet.repeaterRotationCh, t, rep->rotation);
+  values.startAlpha = EvalFloatChannel(chSet.repeaterStartAlphaCh, t, rep->startAlpha);
+  values.endAlpha = EvalFloatChannel(chSet.repeaterEndAlphaCh, t, rep->endAlpha);
+  values.offset = EvalFloatChannel(chSet.repeaterOffsetCh, t, rep->offset);
+  values.positionX = EvalFloatChannel(chSet.repeaterPositionXCh, t, rep->position.x);
+  values.positionY = EvalFloatChannel(chSet.repeaterPositionYCh, t, rep->position.y);
+  values.scaleX = EvalFloatChannel(chSet.repeaterScaleXCh, t, rep->scale.x);
+  values.scaleY = EvalFloatChannel(chSet.repeaterScaleYCh, t, rep->scale.y);
+  values.anchorX = EvalFloatChannel(chSet.repeaterAnchorXCh, t, rep->anchor.x);
+  values.anchorY = EvalFloatChannel(chSet.repeaterAnchorYCh, t, rep->anchor.y);
+  float copiesValue = EvalFloatChannel(chSet.repeaterCopiesCh, t, rep->copies);
+  // A non-finite key would make the copy count meaningless (and the cast undefined); the static
+  // path already treats such an authored value as "no copies", so the frame does the same.
+  copiesValue = std::isfinite(copiesValue) ? std::max(copiesValue, 0.0f) : 0.0f;
+  int n = static_cast<int>(std::ceil(copiesValue));
+  float frac = copiesValue - std::floor(copiesValue);
+  int i = chSet.repeaterIndex;
+  int idx = (rep->order == RepeaterOrder::AboveOriginal) ? i : (n - 1 - i);
+  float alpha = 0.0f;
+  std::string alphaCss = {};
+  if (i < n) {
+    alpha = 1.0f;
+    if (bundle.repeaterApplyDecay) {
+      float denom = std::max(static_cast<float>(n), 1.0f);
+      float np = std::clamp((static_cast<float>(idx) + values.offset) / denom, 0.0f, 1.0f);
+      alpha *= values.startAlpha + (values.endAlpha - values.startAlpha) * np;
+    }
+    if (idx == n - 1 && frac > 0.0f && frac < 1.0f) {
+      // The trailing copy is only partially there.
+      alpha *= frac;
+    }
+  }
+  if (!chSet.repeaterOffsetVar.empty() && chSet.pausedFrame < 0 && bundle.repeaterApplyDecay &&
+      i < n) {
+    // The offset moves, so the normalized index - and its clamp - have to follow it. CSS evaluates
+    // the same `clamp()`, so the bend stays where the runtime puts it instead of being smoothed
+    // over by two interpolated endpoints.
+    const float denom = std::max(static_cast<float>(n), 1.0f);
+    std::string curve = "calc((var(" + chSet.repeaterOffsetVar + ") + " +
+                        CssFloatToString(static_cast<float>(idx)) + ") / " +
+                        CssFloatToString(denom) + ")";
+    // `start + (end - start) * t` with a negative slope reads as a subtraction: printing
+    // `1 + (-0.7) * t` keeps the same value but hides which number is the start and which the
+    // step, which is the part a reader has to check by hand.
+    const float slope = values.endAlpha - values.startAlpha;
+    std::string expr = CssFloatToString(values.startAlpha) + (slope < 0.0f ? " - " : " + ") +
+                       CssFloatToString(std::fabs(slope)) + " * clamp(0, " + curve + ", 1)";
+    if (idx == n - 1 && frac > 0.0f && frac < 1.0f) {
+      expr = "(" + expr + ") * " + CssFloatToString(frac);
+    }
+    alphaCss = "calc(" + expr + ")";
+  }
+  AppendCssDecl(decls, "opacity", alphaCss.empty() ? CssFloatToString(alpha) : alphaCss);
+  // A paused mount evaluates every stop at the frame it holds, so the numeric form is the frozen
+  // one; a variable would keep advancing with the document clock.
+  const bool variablePose = chSet.pausedFrame < 0;
+  const bool scaleFromVar =
+      variablePose && (!chSet.repeaterScaleVarX.empty() || !chSet.repeaterScaleVarY.empty());
+  const bool offsetFromVar = variablePose && !chSet.repeaterOffsetVar.empty();
+  const bool rotationFromVar = variablePose && !chSet.repeaterRotationVar.empty();
+  if (scaleFromVar || offsetFromVar || rotationFromVar) {
+    // The anchor leaves the matrix: `transform-origin` applies the same conjugation, and the
+    // emitted functions stay linear in the variables.
+    values.anchorX = 0.0f;
+    values.anchorY = 0.0f;
+    if (!FloatNearlyZero(chSet.repeaterOrigin.x) || !FloatNearlyZero(chSet.repeaterOrigin.y)) {
+      AppendCssDecl(decls, "transform-origin",
+                    CssFloatToString(chSet.repeaterOrigin.x) + "px " +
+                        CssFloatToString(chSet.repeaterOrigin.y) + "px");
+    }
+  }
+  const std::string offsetVar =
+      offsetFromVar ? "var(" + chSet.repeaterOffsetVar + ")" : std::string();
+  std::string css = {};
+  if (scaleFromVar || offsetFromVar || rotationFromVar) {
+    // `prog = index + offset(t)`: the rigid part is linear in the same variable the exponent uses,
+    // so it is written as a `calc()` over it instead of a per-frame number.
+    const float indexValue = static_cast<float>(idx);
+    const auto linear = [&](float per) {
+      std::string expr = CssFloatToString(per * indexValue) + "px";
+      if (!FloatNearlyZero(per)) {
+        expr += " + " + offsetVar + " * " + CssFloatToString(per) + "px";
+      }
+      return expr;
+    };
+    if (!FloatNearlyZero(values.positionX) || !FloatNearlyZero(values.positionY)) {
+      const auto axis = [&](float per) {
+        if (offsetFromVar) {
+          return "calc(" + linear(per) + ")";
+        }
+        return CssFloatToString(per * (static_cast<float>(idx) + values.offset)) + "px";
+      };
+      css = "translate(" + axis(values.positionX) + ", " + axis(values.positionY) + ")";
+    }
+    // A copy whose angle is identically zero needs no `rotate()` at all: `rotate(var * 0deg)` would
+    // only add an identity function to every stop.
+    const bool rotationMatters =
+        rotationFromVar
+            ? (static_cast<float>(idx) != 0.0f || offsetFromVar)
+            : !FloatNearlyZero(values.rotation * (static_cast<float>(idx) + values.offset));
+    if (rotationMatters) {
+      // `rotation(t) * (index + offset)`: with one of the two moving this stays linear, and the
+      // other is folded in as a constant factor. Emitting the angle as a `calc()` also keeps a full
+      // turn continuous - a decomposed matrix would report 0 degrees at both ends.
+      const std::string angle =
+          rotationFromVar
+              ? "calc(var(" + chSet.repeaterRotationVar + ") * " +
+                    CssFloatToString(static_cast<float>(idx)) + "deg)"
+              : "calc(" + CssFloatToString(values.rotation * static_cast<float>(idx)) + "deg" +
+                    (FloatNearlyZero(values.rotation)
+                         ? std::string()
+                         : " + " + offsetVar + " * " + CssFloatToString(values.rotation) + "deg") +
+                    ")";
+      css += (css.empty() ? std::string() : " ") + "rotate(" + angle + ")";
+    }
+  } else {
+    if (scaleFromVar) {
+      // The scale is a registered variable raised to this copy's constant exponent, so the numeric
+      // matrix carries the rigid part only and the browser computes `pow(scale, index)` itself.
+      values.scaleX = 1.0f;
+      values.scaleY = 1.0f;
+    }
+    Matrix m = BuildRepeaterCopyMatrixAtProg(rep, static_cast<float>(idx) + values.offset, values);
+    css = MatrixTransformToCSS(m);
+  }
+  if (scaleFromVar) {
+    const std::string exponent = offsetFromVar ? "calc(" + offsetVar + " + " +
+                                                     CssFloatToString(static_cast<float>(idx)) + ")"
+                                               : CssFloatToString(chSet.repeaterScaleExponent);
+    std::string expr = "scale(";
+    expr += chSet.repeaterScaleVarX.empty()
+                ? "1"
+                : "pow(var(" + chSet.repeaterScaleVarX + "), " + exponent + ")";
+    expr += ", ";
+    expr += chSet.repeaterScaleVarY.empty()
+                ? "1"
+                : "pow(var(" + chSet.repeaterScaleVarY + "), " + exponent + ")";
+    expr += ")";
+    css = css.empty() ? expr : css + " " + expr;
+  } else if (!css.empty() && (offsetFromVar || rotationFromVar)) {
+    // The scale does not animate, but the exponential still applies: `pow(authored, prog)` is a
+    // constant here because the exponent is constant.
+    const std::string sx =
+        CssFloatToString(std::pow(values.scaleX, static_cast<float>(idx) + values.offset));
+    const std::string sy =
+        CssFloatToString(std::pow(values.scaleY, static_cast<float>(idx) + values.offset));
+    // A unit scale is the identity: printing it would only add noise.
+    if (!FloatNearlyZero(values.scaleX - 1.0f) || !FloatNearlyZero(values.scaleY - 1.0f)) {
+      css += " scale(" + sx + ", " + sy + ")";
+    }
+  }
+  // An identity copy has no matrix to print; `none` keeps the stop valid instead of emitting an
+  // empty declaration the browser would drop.
+  AppendCssDecl(decls, "transform", css.empty() ? "none" : css);
+  needsZeroOrigin = true;
+  return;
+}
+
+}  // namespace html_animation
 
 HTMLAnimationSession::HTMLAnimationSession(PAGXDocument& doc, HTMLWriterContext& ctx, bool enabled)
     : _doc(doc), _ctx(ctx) {

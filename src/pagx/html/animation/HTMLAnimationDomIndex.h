@@ -30,9 +30,10 @@ namespace pagx {
 
 class HTMLWriterContext;
 class Path;
-struct DomTargetBundle;
 
 namespace html_animation {
+
+struct DomTargetBundle;
 
 /**
  * Read-only views over the emitted HTML body that the animation weaving pass needs: the tag each id
