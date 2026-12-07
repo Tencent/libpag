@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <string>
 #include "pagx/nodes/Node.h"
 
@@ -160,13 +161,40 @@ bool IsPoseComponentRole(TargetChannelRole role);
 // True for the channel roles that drive a Repeater: they are all fanned out over the copies.
 bool IsRepeaterRole(TargetChannelRole role);
 
+// The binder that routes a role. Each family owns one `Bind*Channel` helper, and the helper keeps
+// the conditions of its own family, so registering a channel decides its route by naming a family
+// on its table row instead of adding a case to a dispatch switch.
+enum class ChannelFamily {
+  Unknown = 0,
+  Transform,
+  Transform3D,
+  Geometry,
+  Trim,
+  Paint,
+  Gradient,
+  Filter,
+  Text,
+  Repeater,
+  RangeSelector,
+  Modifier,
+};
+
 struct ChannelBindingRule {
   NodeType nodeType;
   const char* channelName;
   TargetChannelRole role;
+  ChannelFamily family;
 };
 
+// Returns the whole rule registered for `nodeType` + `channelName`, or nullptr when the pair is not
+// registered. The returned pointer stays valid for the lifetime of the process.
+const ChannelBindingRule* LookupChannelBinding(NodeType nodeType, const std::string& channelName);
+
 TargetChannelRole LookupChannelRole(NodeType nodeType, const std::string& channelName);
+
+// The registered rules, for the consistency test that checks every row names a real family and that
+// each role is registered exactly once.
+const ChannelBindingRule* ChannelBindingRules(size_t* count);
 
 }  // namespace html_animation
 }  // namespace pagx

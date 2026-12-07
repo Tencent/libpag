@@ -602,9 +602,9 @@ bool BindModifierChannel(TargetChannelRole role, const Node* objTarget, const Ch
 // has no CSS mapping for it (an unknown channel, a SolidColor no painter uses, or a malformed Path
 // point channel). Only bound channels may contribute keyframe stops and easing to the bundle.
 //
-// The switch below is the only dispatch: every case group returns one family binder, and a binder
-// owns the conditions of its own family. A role added later joins an existing case group instead of
-// becoming a branch of its own, and no support check is added here, so a channel is routed once.
+// The family comes from the binding table, so this switch only routes: a channel names its family on
+// its table row and is handled by that family's binder, which owns the conditions of its own family.
+// No support check is added here, so a channel is routed exactly once.
 bool BindChannelToBundleSet(
     const Node* targetNode, const Channel* ch,
     const std::unordered_map<const SolidColor*, const Node*>& solidToPainter,
@@ -613,124 +613,34 @@ bool BindChannelToBundleSet(
   if (tType == NodeType::Path) {
     return BindPathPointChannel(targetNode, ch, out);
   }
-  const TargetChannelRole role = LookupChannelRole(tType, ch->name);
-  switch (role) {
-    case TargetChannelRole::Opacity:
-    case TargetChannelRole::LayerX:
-    case TargetChannelRole::LayerY:
-    case TargetChannelRole::LayerMatrix:
-    case TargetChannelRole::LayerVisibility:
-    case TargetChannelRole::LayerBlendMode:
-    case TargetChannelRole::LayerSkewX:
-    case TargetChannelRole::LayerSkewY:
-    case TargetChannelRole::GroupPosX:
-    case TargetChannelRole::GroupPosY:
-    case TargetChannelRole::Rotation:
-    case TargetChannelRole::ScaleX:
-    case TargetChannelRole::ScaleY:
-    case TargetChannelRole::AnchorX:
-    case TargetChannelRole::AnchorY:
-    case TargetChannelRole::Skew:
-    case TargetChannelRole::SkewAxis:
-      return BindTransformChannel(role, ch, out);
-    case TargetChannelRole::AnchorZ:
-    case TargetChannelRole::LayerRotationX:
-    case TargetChannelRole::LayerRotationY:
-    case TargetChannelRole::LayerZ:
-    case TargetChannelRole::LayerPerspective:
-    case TargetChannelRole::LayerMatrix3D:
-      return BindTransform3DChannel(role, ch, out);
-    case TargetChannelRole::GeometryWidth:
-    case TargetChannelRole::GeometryHeight:
-    case TargetChannelRole::GeometryPosX:
-    case TargetChannelRole::GeometryPosY:
-    case TargetChannelRole::RectangleRoundness:
-    case TargetChannelRole::RoundCornerRadius:
-    case TargetChannelRole::PolystarPointCount:
-    case TargetChannelRole::PolystarOuterRadius:
-    case TargetChannelRole::PolystarInnerRadius:
-    case TargetChannelRole::PolystarOuterRoundness:
-    case TargetChannelRole::PolystarInnerRoundness:
-    case TargetChannelRole::PolystarRotation:
-    case TargetChannelRole::PolystarPositionX:
-    case TargetChannelRole::PolystarPositionY:
-      return BindGeometryChannel(role, targetNode, ch, out);
-    case TargetChannelRole::TrimOffset:
-    case TargetChannelRole::TrimStart:
-    case TargetChannelRole::TrimEnd:
-      return BindTrimChannel(role, targetNode, ch, out);
-    case TargetChannelRole::FillColor:
-    case TargetChannelRole::FillAlpha:
-    case TargetChannelRole::StrokeColor:
-    case TargetChannelRole::StrokeAlpha:
-    case TargetChannelRole::StrokeWidth:
-    case TargetChannelRole::StrokeMiterLimit:
-    case TargetChannelRole::StrokeDashOffset:
-    case TargetChannelRole::SolidColorValue:
-      return BindPaintChannel(role, targetNode, ch, solidToPainter, out);
-    case TargetChannelRole::StopColor:
-    case TargetChannelRole::GradientStartX:
-    case TargetChannelRole::GradientStartY:
-    case TargetChannelRole::GradientEndX:
-    case TargetChannelRole::GradientEndY:
-    case TargetChannelRole::GradientCenterX:
-    case TargetChannelRole::GradientCenterY:
-    case TargetChannelRole::GradientRadius:
-      return BindGradientChannel(role, targetNode, ch, out);
-    case TargetChannelRole::FilterFloodColor:
-    case TargetChannelRole::FilterBlurX:
-    case TargetChannelRole::FilterBlurY:
-    case TargetChannelRole::FilterOffsetX:
-    case TargetChannelRole::FilterOffsetY:
-    case TargetChannelRole::FilterColor:
-    case TargetChannelRole::ShadowOffsetX:
-    case TargetChannelRole::ShadowOffsetY:
-    case TargetChannelRole::ShadowColor:
-    case TargetChannelRole::ShadowSpread:
-      return BindFilterChannel(role, targetNode, ch, out);
-    case TargetChannelRole::TextAnchorX:
-    case TargetChannelRole::TextAnchorY:
-    case TargetChannelRole::TextFauxBold:
-    case TargetChannelRole::TextFauxItalic:
-    case TargetChannelRole::TextFontFamily:
-    case TargetChannelRole::TextFontStyle:
-    case TargetChannelRole::FontSize:
-    case TargetChannelRole::LetterSpacing:
-      return BindTextChannel(role, ch, out);
-    case TargetChannelRole::RepeaterRotation:
-    case TargetChannelRole::RepeaterCopies:
-    case TargetChannelRole::RepeaterStartAlpha:
-    case TargetChannelRole::RepeaterEndAlpha:
-    case TargetChannelRole::RepeaterOffset:
-    case TargetChannelRole::RepeaterPositionX:
-    case TargetChannelRole::RepeaterPositionY:
-    case TargetChannelRole::RepeaterScaleX:
-    case TargetChannelRole::RepeaterScaleY:
-    case TargetChannelRole::RepeaterAnchorX:
-    case TargetChannelRole::RepeaterAnchorY:
-      return BindRepeaterChannel(role, targetNode, ch, out);
-    case TargetChannelRole::RangeSelectorStart:
-    case TargetChannelRole::RangeSelectorEnd:
-    case TargetChannelRole::RangeSelectorOffset:
-    case TargetChannelRole::RangeEaseIn:
-    case TargetChannelRole::RangeEaseOut:
-    case TargetChannelRole::RangeWeight:
-      return BindRangeSelectorChannel(role, ch, out);
-    case TargetChannelRole::ModifierPosX:
-    case TargetChannelRole::ModifierPosY:
-    case TargetChannelRole::ModifierRotation:
-    case TargetChannelRole::ModifierScaleX:
-    case TargetChannelRole::ModifierScaleY:
-    case TargetChannelRole::ModifierSkew:
-    case TargetChannelRole::ModifierSkewAxis:
-    case TargetChannelRole::ModifierAnchorX:
-    case TargetChannelRole::ModifierAnchorY:
-    case TargetChannelRole::ModifierAlpha:
-    case TargetChannelRole::ModifierFillColor:
-    case TargetChannelRole::ModifierStrokeColor:
-    case TargetChannelRole::ModifierStrokeWidth:
-      return BindModifierChannel(role, targetNode, ch, out);
-    case TargetChannelRole::Unknown:
+  const ChannelBindingRule* rule = LookupChannelBinding(tType, ch->name);
+  if (rule == nullptr) {
+    return false;
+  }
+  switch (rule->family) {
+    case ChannelFamily::Transform:
+      return BindTransformChannel(rule->role, ch, out);
+    case ChannelFamily::Transform3D:
+      return BindTransform3DChannel(rule->role, ch, out);
+    case ChannelFamily::Geometry:
+      return BindGeometryChannel(rule->role, targetNode, ch, out);
+    case ChannelFamily::Trim:
+      return BindTrimChannel(rule->role, targetNode, ch, out);
+    case ChannelFamily::Paint:
+      return BindPaintChannel(rule->role, targetNode, ch, solidToPainter, out);
+    case ChannelFamily::Gradient:
+      return BindGradientChannel(rule->role, targetNode, ch, out);
+    case ChannelFamily::Filter:
+      return BindFilterChannel(rule->role, targetNode, ch, out);
+    case ChannelFamily::Text:
+      return BindTextChannel(rule->role, ch, out);
+    case ChannelFamily::Repeater:
+      return BindRepeaterChannel(rule->role, targetNode, ch, out);
+    case ChannelFamily::RangeSelector:
+      return BindRangeSelectorChannel(rule->role, ch, out);
+    case ChannelFamily::Modifier:
+      return BindModifierChannel(rule->role, targetNode, ch, out);
+    case ChannelFamily::Unknown:
       return false;
   }
   return false;

@@ -22,8 +22,10 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <set>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #include "base/PAGTest.h"
@@ -32,17 +34,38 @@
 #include "pagx/PAGXDocument.h"
 #include "pagx/PAGXImporter.h"
 #include "pagx/html/HTMLWriter.h"
+#include "pagx/html/animation/HTMLAnimationChannelBinding.h"
+#include "pagx/html/animation/HTMLAnimationChannelRoles.h"
+#include "pagx/html/animation/HTMLAnimationChannelTypes.h"
+#include "pagx/nodes/BlendFilter.h"
+#include "pagx/nodes/BlurFilter.h"
+#include "pagx/nodes/Channel.h"
+#include "pagx/nodes/ColorStop.h"
+#include "pagx/nodes/DropShadowFilter.h"
+#include "pagx/nodes/DropShadowStyle.h"
 #include "pagx/nodes/Ellipse.h"
 #include "pagx/nodes/Fill.h"
 #include "pagx/nodes/Font.h"
 #include "pagx/nodes/Group.h"
 #include "pagx/nodes/Image.h"
 #include "pagx/nodes/ImagePattern.h"
+#include "pagx/nodes/InnerShadowFilter.h"
+#include "pagx/nodes/InnerShadowStyle.h"
 #include "pagx/nodes/Layer.h"
+#include "pagx/nodes/LinearGradient.h"
 #include "pagx/nodes/PathData.h"
+#include "pagx/nodes/Polystar.h"
+#include "pagx/nodes/RadialGradient.h"
+#include "pagx/nodes/RangeSelector.h"
+#include "pagx/nodes/Rectangle.h"
+#include "pagx/nodes/Repeater.h"
+#include "pagx/nodes/RoundCorner.h"
 #include "pagx/nodes/SolidColor.h"
+#include "pagx/nodes/Stroke.h"
 #include "pagx/nodes/Text.h"
 #include "pagx/nodes/TextBox.h"
+#include "pagx/nodes/TextModifier.h"
+#include "pagx/nodes/TrimPath.h"
 #include "pagx/svg/SVGPathParser.h"
 #include "pagx/utils/Woff2FontGenerator.h"
 #include "tgfx/core/ImageCodec.h"
@@ -9823,6 +9846,125 @@ CLI_TEST(PAGXHtmlTest, ConicGradientStartAngleAnimationIsNotExported) {
   std::string error;
   EXPECT_NE(pagx::HTMLExporter::ToData(*doc, options, true, &error), nullptr);
   EXPECT_TRUE(error.empty()) << error;
+}
+
+// One node per NodeType the binding table can name. Rows whose binder requires state get it here: a
+// separate trim at its default window, and a SolidColor wired to a Fill. Every other row binds from
+// the node type alone.
+static pagx::Node* ChannelBindingNodeFor(pagx::PAGXDocument& doc, pagx::NodeType type,
+                                         pagx::TrimPath* trim, pagx::SolidColor* solid) {
+  switch (type) {
+    case pagx::NodeType::Layer:
+      return doc.makeNode<pagx::Layer>();
+    case pagx::NodeType::Group:
+      return doc.makeNode<pagx::Group>();
+    case pagx::NodeType::TextBox:
+      return doc.makeNode<pagx::TextBox>();
+    case pagx::NodeType::Text:
+      return doc.makeNode<pagx::Text>();
+    case pagx::NodeType::Rectangle:
+      return doc.makeNode<pagx::Rectangle>();
+    case pagx::NodeType::Ellipse:
+      return doc.makeNode<pagx::Ellipse>();
+    case pagx::NodeType::Polystar:
+      return doc.makeNode<pagx::Polystar>();
+    case pagx::NodeType::TrimPath:
+      return trim;
+    case pagx::NodeType::Fill:
+      return doc.makeNode<pagx::Fill>();
+    case pagx::NodeType::Stroke:
+      return doc.makeNode<pagx::Stroke>();
+    case pagx::NodeType::SolidColor:
+      return solid;
+    case pagx::NodeType::ColorStop:
+      return doc.makeNode<pagx::ColorStop>();
+    case pagx::NodeType::LinearGradient:
+      return doc.makeNode<pagx::LinearGradient>();
+    case pagx::NodeType::RadialGradient:
+      return doc.makeNode<pagx::RadialGradient>();
+    case pagx::NodeType::TextModifier:
+      return doc.makeNode<pagx::TextModifier>();
+    case pagx::NodeType::DropShadowStyle:
+      return doc.makeNode<pagx::DropShadowStyle>();
+    case pagx::NodeType::InnerShadowStyle:
+      return doc.makeNode<pagx::InnerShadowStyle>();
+    case pagx::NodeType::Repeater:
+      return doc.makeNode<pagx::Repeater>();
+    case pagx::NodeType::RangeSelector:
+      return doc.makeNode<pagx::RangeSelector>();
+    case pagx::NodeType::RoundCorner:
+      return doc.makeNode<pagx::RoundCorner>();
+    case pagx::NodeType::BlurFilter:
+      return doc.makeNode<pagx::BlurFilter>();
+    case pagx::NodeType::DropShadowFilter:
+      return doc.makeNode<pagx::DropShadowFilter>();
+    case pagx::NodeType::InnerShadowFilter:
+      return doc.makeNode<pagx::InnerShadowFilter>();
+    case pagx::NodeType::BlendFilter:
+      return doc.makeNode<pagx::BlendFilter>();
+    default:
+      return nullptr;
+  }
+}
+
+// The table is the single source of truth for both the role and the route, so a row can never name
+// a family that does not exist, repeat a role, or be registered for a binder that rejects it.
+CLI_TEST(PAGXHtmlTest, ChannelBindingTableRoutesEveryRowToItsFamilyBinder) {
+  size_t count = 0;
+  const auto* rules = pagx::html_animation::ChannelBindingRules(&count);
+  ASSERT_NE(rules, nullptr);
+  ASSERT_GT(count, 0u);
+
+  // One role can be shared by several node types (a Layer, Group and TextBox all carry `alpha`), so
+  // the uniqueness a table can promise is per node type + channel name.
+  std::set<std::pair<int, std::string>> registered;
+  for (size_t index = 0; index < count; ++index) {
+    EXPECT_NE(rules[index].family, pagx::html_animation::ChannelFamily::Unknown)
+        << rules[index].channelName;
+    EXPECT_TRUE(registered
+                    .insert({static_cast<int>(rules[index].nodeType),
+                             std::string(rules[index].channelName)})
+                    .second)
+        << "row registered more than once: " << rules[index].channelName;
+  }
+
+  auto doc = pagx::PAGXImporter::FromXML("<pagx width=\"10\" height=\"10\"/>");
+  ASSERT_NE(doc, nullptr);
+  auto* trim = doc->makeNode<pagx::TrimPath>();
+  trim->type = pagx::TrimType::Separate;
+  trim->start = 0.0f;
+  trim->offset = 0.0f;
+  auto* solid = doc->makeNode<pagx::SolidColor>();
+  std::unordered_map<const pagx::SolidColor*, const pagx::Node*> solidToPainter = {};
+  solidToPainter[solid] = doc->makeNode<pagx::Fill>();
+
+  for (size_t index = 0; index < count; ++index) {
+    const auto& rule = rules[index];
+    auto* node = ChannelBindingNodeFor(*doc, rule.nodeType, trim, solid);
+    ASSERT_NE(node, nullptr) << "no fixture for channel: " << rule.channelName;
+    const pagx::Channel* ch = nullptr;
+    if (rule.role == pagx::html_animation::TargetChannelRole::LayerVisibility) {
+      auto* booleanChannel = doc->makeNode<pagx::TypedChannel<bool>>();
+      booleanChannel->name = rule.channelName;
+      ch = booleanChannel;
+    } else {
+      auto* floatChannel = doc->makeNode<pagx::TypedChannel<float>>();
+      floatChannel->name = rule.channelName;
+      ch = floatChannel;
+    }
+    pagx::html_animation::BundleChannelSet out = {};
+    EXPECT_TRUE(pagx::html_animation::BindChannelToBundleSet(node, ch, solidToPainter, out))
+        << rule.channelName << " was not accepted by its registered family";
+  }
+}
+
+CLI_TEST(PAGXHtmlTest, ChannelBindingLookupReturnsTheWholeRule) {
+  const auto* rule = pagx::html_animation::LookupChannelBinding(pagx::NodeType::Layer, "alpha");
+  ASSERT_NE(rule, nullptr);
+  EXPECT_EQ(rule->role, pagx::html_animation::TargetChannelRole::Opacity);
+  EXPECT_EQ(rule->family, pagx::html_animation::ChannelFamily::Transform);
+  EXPECT_EQ(pagx::html_animation::LookupChannelBinding(pagx::NodeType::Layer, "noSuchChannel"),
+            nullptr);
 }
 
 }  // namespace pag
