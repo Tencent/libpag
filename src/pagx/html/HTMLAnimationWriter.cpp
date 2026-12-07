@@ -199,8 +199,6 @@ bool ResidualWrapperAvailable(
   return it != facts.end() && it->second.tagName == "div" && it->second.inlineAbsolute;
 }
 
-// Returns the matrix that maps the mask path's own coordinates into the masked element's space.
-
 // Rewrites the width of a span's text stroke declarations so they read the animated variable, keeping
 // the authored width as its fallback. The width cannot ride on the `-webkit-text-stroke` shorthand's
 // own animation: Chromium treats `-webkit-text-stroke-width` as non-interpolable and steps it at the

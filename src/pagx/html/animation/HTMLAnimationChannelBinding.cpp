@@ -605,6 +605,10 @@ bool BindModifierChannel(TargetChannelRole role, const Node* objTarget, const Ch
 // Binds `ch` to the CSS-mapped slot it drives and returns true, or returns false when the exporter
 // has no CSS mapping for it (an unknown channel, a SolidColor no painter uses, or a malformed Path
 // point channel). Only bound channels may contribute keyframe stops and easing to the bundle.
+//
+// The switch below is the only dispatch: every case group returns one family binder, and a binder
+// owns the conditions of its own family. A role added later joins an existing case group instead of
+// becoming a branch of its own, and no support check is added here, so a channel is routed once.
 bool BindChannelToBundleSet(
     const Node* targetNode, const Channel* ch,
     const std::unordered_map<const SolidColor*, const Node*>& solidToPainter,
