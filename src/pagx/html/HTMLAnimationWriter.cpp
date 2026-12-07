@@ -30,6 +30,7 @@
 #include "pagx/html/HTMLWriter.h"
 #include "pagx/html/animation/HTMLAnimationChannelRoles.h"
 #include "pagx/html/animation/HTMLAnimationChannelTypes.h"
+#include "pagx/html/animation/HTMLAnimationCssParts.h"
 #include "pagx/html/animation/HTMLAnimationDomIndex.h"
 #include "pagx/html/animation/HTMLAnimationTiming.h"
 #include "pagx/nodes/Animation.h"
@@ -81,6 +82,7 @@ namespace {
 using html_animation::AddBoundedSample;
 using html_animation::AnimatedTagIndex;
 using html_animation::AnimationHasKeysPastEnd;
+using html_animation::AppendTransformPart;
 using html_animation::BodyTagIndex;
 using html_animation::BuildAnimatedTagIndex;
 using html_animation::BuildTagIndex;
@@ -1944,12 +1946,6 @@ void EmitTransformCssAtFrame(const DomTargetBundle& bundle, const BundleChannelS
     // and the pose functions interpolate the way the runtime re-composes each frame instead of
     // relying on matrix decomposition.
     std::string tf;
-    auto append = [&tf](const std::string& part) {
-      if (!tf.empty()) {
-        tf += ' ';
-      }
-      tf += part;
-    };
     if (chSet.layerMatrix3DCh != nullptr) {
       Matrix3D matrix = EvalMatrix3DChannel(chSet.layerMatrix3DCh, t, hostLayer->matrix3D);
       auto anchored = ApplyAnchorToMatrix(matrix, hostLayer->anchor, hostLayer->anchorZ);
@@ -1960,7 +1956,7 @@ void EmitTransformCssAtFrame(const DomTargetBundle& bundle, const BundleChannelS
 
     float persist = EvalFloatChannel(chSet.layerPerspectiveCh, t, hostLayer->perspective);
     if (persist > 0.0f) {
-      append("perspective(" + CssFloatToString(persist) + "px)");
+      AppendTransformPart(tf, "perspective(" + CssFloatToString(persist) + "px)");
     }
     float z = EvalFloatChannel(chSet.layerZCh, t, hostLayer->z);
     // The in-plane position is a channel like any other: taking the authored x/y here dropped a
@@ -1994,8 +1990,8 @@ void EmitTransformCssAtFrame(const DomTargetBundle& bundle, const BundleChannelS
     float py = slotY + EvalFloatChannel(yCh, t, hostLayer->y);
     if (!FloatNearlyZero(px) || !FloatNearlyZero(py) || !FloatNearlyZero(z) ||
         chSet.layerZCh != nullptr || xCh != nullptr || yCh != nullptr) {
-      append("translate3d(" + CssFloatToString(px) + "px, " + CssFloatToString(py) + "px, " +
-             CssFloatToString(z) + "px)");
+      AppendTransformPart(tf, "translate3d(" + CssFloatToString(px) + "px, " +
+                                  CssFloatToString(py) + "px, " + CssFloatToString(z) + "px)");
     }
     // The anchor conjugates the affine part only; spelling it out keeps the projection outside.
     float anchorX = EvalFloatChannel(chSet.anchorXCh, t, hostLayer->anchor.x);
@@ -2004,8 +2000,9 @@ void EmitTransformCssAtFrame(const DomTargetBundle& bundle, const BundleChannelS
     bool hasAnchor =
         !FloatNearlyZero(anchorX) || !FloatNearlyZero(anchorY) || !FloatNearlyZero(anchorZ);
     if (hasAnchor) {
-      append("translate3d(" + CssFloatToString(anchorX) + "px, " + CssFloatToString(anchorY) +
-             "px, " + CssFloatToString(anchorZ) + "px)");
+      AppendTransformPart(tf, "translate3d(" + CssFloatToString(anchorX) + "px, " +
+                                  CssFloatToString(anchorY) + "px, " + CssFloatToString(anchorZ) +
+                                  "px)");
     }
     float rx = EvalFloatChannel(chSet.layerRotXCh, t, hostLayer->rotationX);
     float ry = EvalFloatChannel(chSet.layerRotYCh, t, hostLayer->rotationY);
@@ -2016,29 +2013,32 @@ void EmitTransformCssAtFrame(const DomTargetBundle& bundle, const BundleChannelS
     // Composition order matters: the runtime builds Rz * Ry * Rx (measured: that order reproduces the
     // reference while every other one drifts by several percent).
     if (chSet.rotCh != nullptr || !FloatNearlyZero(rz)) {
-      append("rotateZ(" + CssFloatToString(rz) + "deg)");
+      AppendTransformPart(tf, "rotateZ(" + CssFloatToString(rz) + "deg)");
     }
     if (!FloatNearlyZero(ry) || chSet.layerRotYCh != nullptr) {
-      append("rotateY(" + CssFloatToString(ry) + "deg)");
+      AppendTransformPart(tf, "rotateY(" + CssFloatToString(ry) + "deg)");
     }
     if (!FloatNearlyZero(rx) || chSet.layerRotXCh != nullptr) {
-      append("rotateX(" + CssFloatToString(rx) + "deg)");
+      AppendTransformPart(tf, "rotateX(" + CssFloatToString(rx) + "deg)");
     }
     float skewX = EvalFloatChannel(chSet.layerSkewXCh, t, hostLayer->skewX);
     float skewY = EvalFloatChannel(chSet.layerSkewYCh, t, hostLayer->skewY);
     if (chSet.layerSkewXCh != nullptr || chSet.layerSkewYCh != nullptr || !FloatNearlyZero(skewX) ||
         !FloatNearlyZero(skewY)) {
-      append("skew(" + CssFloatToString(skewX) + "deg, " + CssFloatToString(skewY) + "deg)");
+      AppendTransformPart(
+          tf, "skew(" + CssFloatToString(skewX) + "deg, " + CssFloatToString(skewY) + "deg)");
     }
     float scaleX = EvalFloatChannel(chSet.scaleXCh, t, hostLayer->scaleX);
     float scaleY = EvalFloatChannel(chSet.scaleYCh, t, hostLayer->scaleY);
     if (chSet.scaleXCh != nullptr || chSet.scaleYCh != nullptr || !FloatNearlyZero(scaleX - 1.0f) ||
         !FloatNearlyZero(scaleY - 1.0f)) {
-      append("scale(" + CssFloatToString(scaleX) + ", " + CssFloatToString(scaleY) + ")");
+      AppendTransformPart(
+          tf, "scale(" + CssFloatToString(scaleX) + ", " + CssFloatToString(scaleY) + ")");
     }
     if (hasAnchor) {
-      append("translate3d(" + CssFloatToString(-anchorX) + "px, " + CssFloatToString(-anchorY) +
-             "px, " + CssFloatToString(-anchorZ) + "px)");
+      AppendTransformPart(tf, "translate3d(" + CssFloatToString(-anchorX) + "px, " +
+                                  CssFloatToString(-anchorY) + "px, " + CssFloatToString(-anchorZ) +
+                                  "px)");
     }
     if (tf.empty()) {
       return;
@@ -2187,12 +2187,6 @@ void EmitTransformCssAtFrame(const DomTargetBundle& bundle, const BundleChannelS
     // browser interpolates each one independently, as the runtime does. Whether a factor is
     // emitted depends only on its channel or static value, so all stops share one function list.
     std::string tf;
-    auto appendFunction = [&tf](const std::string& function) {
-      if (!tf.empty()) {
-        tf += ' ';
-      }
-      tf += function;
-    };
     if (isLayerHost) {
       // The pose list owns the position for a Layer, so the authored x/y is folded in here instead
       // of being emitted as left/top. An x/y channel supplies the value per frame.
@@ -2201,23 +2195,24 @@ void EmitTransformCssAtFrame(const DomTargetBundle& bundle, const BundleChannelS
       float layerY = EvalFloatChannel(chSet.yCh, t, layer->y);
       if (chSet.xCh != nullptr || chSet.yCh != nullptr || !FloatNearlyZero(layerX) ||
           !FloatNearlyZero(layerY)) {
-        appendFunction("translate(" + CssFloatToString(layerX) + "px, " + CssFloatToString(layerY) +
-                       "px)");
+        AppendTransformPart(tf, "translate(" + CssFloatToString(layerX) + "px, " +
+                                    CssFloatToString(layerY) + "px)");
       }
     }
     if (!FloatNearlyZero(px) || !FloatNearlyZero(py) || chSet.posXCh != nullptr ||
         chSet.posYCh != nullptr) {
-      appendFunction("translate(" + CssFloatToString(px) + "px, " + CssFloatToString(py) + "px)");
+      AppendTransformPart(
+          tf, "translate(" + CssFloatToString(px) + "px, " + CssFloatToString(py) + "px)");
     }
     // A Layer pose translates the pivot forward before the rotation; the Group matrix only carries
     // the trailing -anchor, so only a Layer emits this half of the pair.
     if (isLayerHost && (chSet.anchorXCh != nullptr || chSet.anchorYCh != nullptr ||
                         !FloatNearlyZero(baseAnchor.x) || !FloatNearlyZero(baseAnchor.y))) {
-      appendFunction("translate(" + CssFloatToString(anchorX) + "px, " + CssFloatToString(anchorY) +
-                     "px)");
+      AppendTransformPart(tf, "translate(" + CssFloatToString(anchorX) + "px, " +
+                                  CssFloatToString(anchorY) + "px)");
     }
     if (chSet.rotCh != nullptr || !FloatNearlyZero(rot)) {
-      appendFunction("rotate(" + CssFloatToString(rot) + "deg)");
+      AppendTransformPart(tf, "rotate(" + CssFloatToString(rot) + "deg)");
     }
     // The keyframes replace the tag's static transform, so a skew that is not animated still has to
     // be re-emitted; otherwise a pose on a skewed layer loses the skew.
@@ -2232,36 +2227,38 @@ void EmitTransformCssAtFrame(const DomTargetBundle& bundle, const BundleChannelS
       // first element and overshoots whenever both angles are non-zero.
       if (!FloatNearlyZero(skewX) && !FloatNearlyZero(skewY)) {
         constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
-        appendFunction("matrix(1, " + CssFloatToString(std::tan(skewY * kDegToRad)) + ", " +
-                       CssFloatToString(std::tan(skewX * kDegToRad)) + ", 1, 0, 0)");
+        AppendTransformPart(tf, "matrix(1, " + CssFloatToString(std::tan(skewY * kDegToRad)) +
+                                    ", " + CssFloatToString(std::tan(skewX * kDegToRad)) +
+                                    ", 1, 0, 0)");
       } else if (chSet.layerSkewXCh != nullptr || !FloatNearlyZero(skewX)) {
-        appendFunction("skewX(" + CssFloatToString(skewX) + "deg)");
+        AppendTransformPart(tf, "skewX(" + CssFloatToString(skewX) + "deg)");
       } else if (chSet.layerSkewYCh != nullptr || !FloatNearlyZero(skewY)) {
-        appendFunction("skewY(" + CssFloatToString(skewY) + "deg)");
+        AppendTransformPart(tf, "skewY(" + CssFloatToString(skewY) + "deg)");
       }
     } else if (chSet.skewCh != nullptr || !FloatNearlyZero(baseSkew)) {
       // A zero skew is an identity shear, so the skew axis only matters while there is a skew.
       bool hasSkewAxis = chSet.skewAxisCh != nullptr || !FloatNearlyZero(baseSkewAxis);
       if (hasSkewAxis) {
-        appendFunction("rotate(" + CssFloatToString(-skewAxis) + "deg)");
+        AppendTransformPart(tf, "rotate(" + CssFloatToString(-skewAxis) + "deg)");
       }
-      appendFunction("skewX(" + CssFloatToString(-skew) + "deg)");
+      AppendTransformPart(tf, "skewX(" + CssFloatToString(-skew) + "deg)");
       if (hasSkewAxis) {
-        appendFunction("rotate(" + CssFloatToString(skewAxis) + "deg)");
+        AppendTransformPart(tf, "rotate(" + CssFloatToString(skewAxis) + "deg)");
       }
     }
     if (chSet.scaleXCh != nullptr || chSet.scaleYCh != nullptr || !FloatNearlyZero(sx - 1.0f) ||
         !FloatNearlyZero(sy - 1.0f)) {
       if (FloatNearlyZero(sx - sy)) {
-        appendFunction("scale(" + CssFloatToString(sx) + ")");
+        AppendTransformPart(tf, "scale(" + CssFloatToString(sx) + ")");
       } else {
-        appendFunction("scale(" + CssFloatToString(sx) + ", " + CssFloatToString(sy) + ")");
+        AppendTransformPart(tf,
+                            "scale(" + CssFloatToString(sx) + ", " + CssFloatToString(sy) + ")");
       }
     }
     if (chSet.anchorXCh != nullptr || chSet.anchorYCh != nullptr ||
         !FloatNearlyZero(baseAnchor.x) || !FloatNearlyZero(baseAnchor.y)) {
-      appendFunction("translate(" + CssFloatToString(-anchorX) + "px, " +
-                     CssFloatToString(-anchorY) + "px)");
+      AppendTransformPart(tf, "translate(" + CssFloatToString(-anchorX) + "px, " +
+                                  CssFloatToString(-anchorY) + "px)");
     }
     if (tf.empty()) {
       tf = "rotate(0deg)";
