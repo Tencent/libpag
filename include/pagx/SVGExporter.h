@@ -257,11 +257,12 @@ struct SVGExportOptions {
   SVGStaticExportPolicy staticPolicy = SVGStaticExportPolicy::PreserveAppearance;
 
   /**
-   * The text export mode. The default is Fidelity: the layout-resolved glyphs are authoritative and
-   * are emitted as WOFF2 @font-face text, outlines, or the original bitmap glyphs. Native keeps a
-   * readable string that the target may reshape with a different font.
+   * The text export mode. The default is Native: the authored string and font family stay readable,
+   * and the target may reshape with a different font. Fidelity uses the layout-resolved glyphs
+   * (WOFF2 @font-face, outlines, or the original bitmap glyphs) and is meant for callers that need
+   * pixel-exact output or explicitly request outlining.
    */
-  SVGTextExportMode textMode = SVGTextExportMode::Fidelity;
+  SVGTextExportMode textMode = SVGTextExportMode::Native;
 
   /**
    * Whether to include the XML declaration (<?xml ...?>) at the top. The default value is true.

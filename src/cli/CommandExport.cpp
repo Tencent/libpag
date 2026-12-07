@@ -660,7 +660,7 @@ static int ExportToSVG(const ExportOptions& options) {
   svgOptions.xmlDeclaration = !options.svgNoXmlDeclaration;
   svgOptions.staticPolicy =
       options.svgStaticPolicy.value_or(pagx::SVGStaticExportPolicy::PreserveAppearance);
-  svgOptions.textMode = options.svgTextMode.value_or(pagx::SVGTextExportMode::Fidelity);
+  svgOptions.textMode = options.svgTextMode.value_or(pagx::SVGTextExportMode::Native);
   svgOptions.exportAnimation = !options.svgNoAnimation;
   svgOptions.animation.selection = options.svgAnimationSelection;
   svgOptions.animation.animationId = options.svgAnimationId;
