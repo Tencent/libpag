@@ -4013,12 +4013,10 @@ std::string EmitBundleKeyframeStops(const DomTargetBundle& bundle, const BundleC
 
 namespace html_animation {
 
-void EmitRepeaterTransformCssAtFrame(const DomTargetBundle& bundle, const BundleChannelSet& chSet,
-                                     Frame t, std::string& decls, bool& needsZeroOrigin) {
-  // A repeater paints one copy per repetition, so every copy recomposes its own pose and opacity
-  // from the channel values at this frame. `copies` additionally decides how many copies exist and
-  // shifts the remaining indices, which is why n and idx are evaluated here too.
-  const Repeater* rep = chSet.repeaterTarget;
+namespace {
+
+// Every Repeater channel of this bundle evaluated at `t`, on top of the authored pose.
+RepeaterValues EvaluateRepeaterValues(const BundleChannelSet& chSet, Frame t, const Repeater* rep) {
   RepeaterValues values = RepeaterValuesFrom(rep);
   values.rotation = EvalFloatChannel(chSet.repeaterRotationCh, t, rep->rotation);
   values.startAlpha = EvalFloatChannel(chSet.repeaterStartAlphaCh, t, rep->startAlpha);
@@ -4030,36 +4028,61 @@ void EmitRepeaterTransformCssAtFrame(const DomTargetBundle& bundle, const Bundle
   values.scaleY = EvalFloatChannel(chSet.repeaterScaleYCh, t, rep->scale.y);
   values.anchorX = EvalFloatChannel(chSet.repeaterAnchorXCh, t, rep->anchor.x);
   values.anchorY = EvalFloatChannel(chSet.repeaterAnchorYCh, t, rep->anchor.y);
+  return values;
+}
+
+// How many copies exist at this frame, which copy this bundle paints, and how much of that copy the
+// authored `copies` value covers.
+struct CopyCoverage {
+  int count = 0;
+  int index = 0;
+  int copyIndex = 0;
+  float frac = 0.0f;
+};
+
+CopyCoverage ResolveCopyIndexAndCoverage(const BundleChannelSet& chSet, Frame t,
+                                         const Repeater* rep) {
+  CopyCoverage coverage = {};
   float copiesValue = EvalFloatChannel(chSet.repeaterCopiesCh, t, rep->copies);
   // A non-finite key would make the copy count meaningless (and the cast undefined); the static
   // path already treats such an authored value as "no copies", so the frame does the same.
   copiesValue = std::isfinite(copiesValue) ? std::max(copiesValue, 0.0f) : 0.0f;
-  int n = static_cast<int>(std::ceil(copiesValue));
-  float frac = copiesValue - std::floor(copiesValue);
-  int i = chSet.repeaterIndex;
-  int idx = (rep->order == RepeaterOrder::AboveOriginal) ? i : (n - 1 - i);
+  coverage.count = static_cast<int>(std::ceil(copiesValue));
+  coverage.frac = copiesValue - std::floor(copiesValue);
+  coverage.index = chSet.repeaterIndex;
+  coverage.copyIndex = (rep->order == RepeaterOrder::AboveOriginal)
+                           ? coverage.index
+                           : (coverage.count - 1 - coverage.index);
+  return coverage;
+}
+
+// The copy's opacity, as a number unless the offset animates: then the normalized index - and its
+// clamp - have to follow the variable, so the whole ramp becomes a `calc()`.
+std::string BuildCopyOpacity(const DomTargetBundle& bundle, const BundleChannelSet& chSet,
+                             const RepeaterValues& values, const CopyCoverage& coverage) {
   float alpha = 0.0f;
   std::string alphaCss = {};
-  if (i < n) {
+  if (coverage.index < coverage.count) {
     alpha = 1.0f;
     if (bundle.repeaterApplyDecay) {
-      float denom = std::max(static_cast<float>(n), 1.0f);
-      float np = std::clamp((static_cast<float>(idx) + values.offset) / denom, 0.0f, 1.0f);
+      float denom = std::max(static_cast<float>(coverage.count), 1.0f);
+      float np =
+          std::clamp((static_cast<float>(coverage.copyIndex) + values.offset) / denom, 0.0f, 1.0f);
       alpha *= values.startAlpha + (values.endAlpha - values.startAlpha) * np;
     }
-    if (idx == n - 1 && frac > 0.0f && frac < 1.0f) {
+    if (coverage.copyIndex == coverage.count - 1 && coverage.frac > 0.0f && coverage.frac < 1.0f) {
       // The trailing copy is only partially there.
-      alpha *= frac;
+      alpha *= coverage.frac;
     }
   }
   if (!chSet.repeaterOffsetVar.empty() && chSet.pausedFrame < 0 && bundle.repeaterApplyDecay &&
-      i < n) {
+      coverage.index < coverage.count) {
     // The offset moves, so the normalized index - and its clamp - have to follow it. CSS evaluates
     // the same `clamp()`, so the bend stays where the runtime puts it instead of being smoothed
     // over by two interpolated endpoints.
-    const float denom = std::max(static_cast<float>(n), 1.0f);
+    const float denom = std::max(static_cast<float>(coverage.count), 1.0f);
     std::string curve = "calc((var(" + chSet.repeaterOffsetVar + ") + " +
-                        CssFloatToString(static_cast<float>(idx)) + ") / " +
+                        CssFloatToString(static_cast<float>(coverage.copyIndex)) + ") / " +
                         CssFloatToString(denom) + ")";
     // `start + (end - start) * t` with a negative slope reads as a subtraction: printing
     // `1 + (-0.7) * t` keeps the same value but hides which number is the start and which the
@@ -4067,20 +4090,33 @@ void EmitRepeaterTransformCssAtFrame(const DomTargetBundle& bundle, const Bundle
     const float slope = values.endAlpha - values.startAlpha;
     std::string expr = CssFloatToString(values.startAlpha) + (slope < 0.0f ? " - " : " + ") +
                        CssFloatToString(std::fabs(slope)) + " * clamp(0, " + curve + ", 1)";
-    if (idx == n - 1 && frac > 0.0f && frac < 1.0f) {
-      expr = "(" + expr + ") * " + CssFloatToString(frac);
+    if (coverage.copyIndex == coverage.count - 1 && coverage.frac > 0.0f && coverage.frac < 1.0f) {
+      expr = "(" + expr + ") * " + CssFloatToString(coverage.frac);
     }
     alphaCss = "calc(" + expr + ")";
   }
-  AppendCssDecl(decls, "opacity", alphaCss.empty() ? CssFloatToString(alpha) : alphaCss);
+  return alphaCss.empty() ? CssFloatToString(alpha) : alphaCss;
+}
+
+// Which parts of the pose ride a registered variable instead of a per-frame number.
+struct RepeaterProgress {
+  bool scaleFromVar = false;
+  bool offsetFromVar = false;
+  bool rotationFromVar = false;
+  std::string offsetVar = {};
+};
+
+RepeaterProgress BuildRepeaterProgress(const BundleChannelSet& chSet, RepeaterValues& values,
+                                       std::string& decls) {
+  RepeaterProgress progress = {};
   // A paused mount evaluates every stop at the frame it holds, so the numeric form is the frozen
   // one; a variable would keep advancing with the document clock.
   const bool variablePose = chSet.pausedFrame < 0;
-  const bool scaleFromVar =
+  progress.scaleFromVar =
       variablePose && (!chSet.repeaterScaleVarX.empty() || !chSet.repeaterScaleVarY.empty());
-  const bool offsetFromVar = variablePose && !chSet.repeaterOffsetVar.empty();
-  const bool rotationFromVar = variablePose && !chSet.repeaterRotationVar.empty();
-  if (scaleFromVar || offsetFromVar || rotationFromVar) {
+  progress.offsetFromVar = variablePose && !chSet.repeaterOffsetVar.empty();
+  progress.rotationFromVar = variablePose && !chSet.repeaterRotationVar.empty();
+  if (progress.scaleFromVar || progress.offsetFromVar || progress.rotationFromVar) {
     // The anchor leaves the matrix: `transform-origin` applies the same conjugation, and the
     // emitted functions stay linear in the variables.
     values.anchorX = 0.0f;
@@ -4091,64 +4127,90 @@ void EmitRepeaterTransformCssAtFrame(const DomTargetBundle& bundle, const Bundle
                         CssFloatToString(chSet.repeaterOrigin.y) + "px");
     }
   }
-  const std::string offsetVar =
-      offsetFromVar ? "var(" + chSet.repeaterOffsetVar + ")" : std::string();
+  progress.offsetVar =
+      progress.offsetFromVar ? "var(" + chSet.repeaterOffsetVar + ")" : std::string();
+  return progress;
+}
+
+// `prog = index + offset(t)`: the rigid part is linear in the same variable the exponent uses, so it
+// is written as a `calc()` over it instead of a per-frame number.
+std::string FormatRepeaterAxis(float per, int index, float offset, const std::string& offsetVar,
+                               bool offsetFromVar) {
+  if (offsetFromVar) {
+    std::string expr = CssFloatToString(per * static_cast<float>(index)) + "px";
+    if (!FloatNearlyZero(per)) {
+      expr += " + " + offsetVar + " * " + CssFloatToString(per) + "px";
+    }
+    return "calc(" + expr + ")";
+  }
+  return CssFloatToString(per * (static_cast<float>(index) + offset)) + "px";
+}
+
+// The copy's transform function list, built either from the registered variables or from the
+// numeric matrix of this frame.
+std::string BuildCopyTransform(const Repeater* rep, const BundleChannelSet& chSet,
+                               RepeaterValues& values, const CopyCoverage& coverage,
+                               const RepeaterProgress& progress) {
   std::string css = {};
-  if (scaleFromVar || offsetFromVar || rotationFromVar) {
-    // `prog = index + offset(t)`: the rigid part is linear in the same variable the exponent uses,
-    // so it is written as a `calc()` over it instead of a per-frame number.
-    const float indexValue = static_cast<float>(idx);
-    const auto linear = [&](float per) {
-      std::string expr = CssFloatToString(per * indexValue) + "px";
-      if (!FloatNearlyZero(per)) {
-        expr += " + " + offsetVar + " * " + CssFloatToString(per) + "px";
-      }
-      return expr;
-    };
+  if (progress.scaleFromVar || progress.offsetFromVar || progress.rotationFromVar) {
     if (!FloatNearlyZero(values.positionX) || !FloatNearlyZero(values.positionY)) {
-      const auto axis = [&](float per) {
-        if (offsetFromVar) {
-          return "calc(" + linear(per) + ")";
-        }
-        return CssFloatToString(per * (static_cast<float>(idx) + values.offset)) + "px";
-      };
-      css = "translate(" + axis(values.positionX) + ", " + axis(values.positionY) + ")";
+      css = "translate(" +
+            FormatRepeaterAxis(values.positionX, coverage.copyIndex, values.offset,
+                               progress.offsetVar, progress.offsetFromVar) +
+            ", " +
+            FormatRepeaterAxis(values.positionY, coverage.copyIndex, values.offset,
+                               progress.offsetVar, progress.offsetFromVar) +
+            ")";
     }
     // A copy whose angle is identically zero needs no `rotate()` at all: `rotate(var * 0deg)` would
     // only add an identity function to every stop.
     const bool rotationMatters =
-        rotationFromVar
-            ? (static_cast<float>(idx) != 0.0f || offsetFromVar)
-            : !FloatNearlyZero(values.rotation * (static_cast<float>(idx) + values.offset));
+        progress.rotationFromVar
+            ? (static_cast<float>(coverage.copyIndex) != 0.0f || progress.offsetFromVar)
+            : !FloatNearlyZero(values.rotation *
+                               (static_cast<float>(coverage.copyIndex) + values.offset));
     if (rotationMatters) {
       // `rotation(t) * (index + offset)`: with one of the two moving this stays linear, and the
       // other is folded in as a constant factor. Emitting the angle as a `calc()` also keeps a full
       // turn continuous - a decomposed matrix would report 0 degrees at both ends.
       const std::string angle =
-          rotationFromVar
+          progress.rotationFromVar
               ? "calc(var(" + chSet.repeaterRotationVar + ") * " +
-                    CssFloatToString(static_cast<float>(idx)) + "deg)"
-              : "calc(" + CssFloatToString(values.rotation * static_cast<float>(idx)) + "deg" +
+                    CssFloatToString(static_cast<float>(coverage.copyIndex)) + "deg)"
+              : "calc(" +
+                    CssFloatToString(values.rotation * static_cast<float>(coverage.copyIndex)) +
+                    "deg" +
                     (FloatNearlyZero(values.rotation)
                          ? std::string()
-                         : " + " + offsetVar + " * " + CssFloatToString(values.rotation) + "deg") +
+                         : " + " + progress.offsetVar + " * " + CssFloatToString(values.rotation) +
+                               "deg") +
                     ")";
       css += (css.empty() ? std::string() : " ") + "rotate(" + angle + ")";
     }
   } else {
-    if (scaleFromVar) {
+    if (progress.scaleFromVar) {
       // The scale is a registered variable raised to this copy's constant exponent, so the numeric
       // matrix carries the rigid part only and the browser computes `pow(scale, index)` itself.
       values.scaleX = 1.0f;
       values.scaleY = 1.0f;
     }
-    Matrix m = BuildRepeaterCopyMatrixAtProg(rep, static_cast<float>(idx) + values.offset, values);
+    Matrix m = BuildRepeaterCopyMatrixAtProg(
+        rep, static_cast<float>(coverage.copyIndex) + values.offset, values);
     css = MatrixTransformToCSS(m);
   }
-  if (scaleFromVar) {
-    const std::string exponent = offsetFromVar ? "calc(" + offsetVar + " + " +
-                                                     CssFloatToString(static_cast<float>(idx)) + ")"
-                                               : CssFloatToString(chSet.repeaterScaleExponent);
+  return css;
+}
+
+// The exponential scale: `pow(authored, prog)` per copy, either as registered variables or as the
+// constant a non-animating scale still applies.
+void AppendScaleExpression(std::string& css, const BundleChannelSet& chSet,
+                           const RepeaterValues& values, const CopyCoverage& coverage,
+                           const RepeaterProgress& progress) {
+  if (progress.scaleFromVar) {
+    const std::string exponent =
+        progress.offsetFromVar ? "calc(" + progress.offsetVar + " + " +
+                                     CssFloatToString(static_cast<float>(coverage.copyIndex)) + ")"
+                               : CssFloatToString(chSet.repeaterScaleExponent);
     std::string expr = "scale(";
     expr += chSet.repeaterScaleVarX.empty()
                 ? "1"
@@ -4159,23 +4221,38 @@ void EmitRepeaterTransformCssAtFrame(const DomTargetBundle& bundle, const Bundle
                 : "pow(var(" + chSet.repeaterScaleVarY + "), " + exponent + ")";
     expr += ")";
     css = css.empty() ? expr : css + " " + expr;
-  } else if (!css.empty() && (offsetFromVar || rotationFromVar)) {
+  } else if (!css.empty() && (progress.offsetFromVar || progress.rotationFromVar)) {
     // The scale does not animate, but the exponential still applies: `pow(authored, prog)` is a
     // constant here because the exponent is constant.
-    const std::string sx =
-        CssFloatToString(std::pow(values.scaleX, static_cast<float>(idx) + values.offset));
-    const std::string sy =
-        CssFloatToString(std::pow(values.scaleY, static_cast<float>(idx) + values.offset));
+    const std::string sx = CssFloatToString(
+        std::pow(values.scaleX, static_cast<float>(coverage.copyIndex) + values.offset));
+    const std::string sy = CssFloatToString(
+        std::pow(values.scaleY, static_cast<float>(coverage.copyIndex) + values.offset));
     // A unit scale is the identity: printing it would only add noise.
     if (!FloatNearlyZero(values.scaleX - 1.0f) || !FloatNearlyZero(values.scaleY - 1.0f)) {
       css += " scale(" + sx + ", " + sy + ")";
     }
   }
+}
+
+}  // namespace
+
+void EmitRepeaterTransformCssAtFrame(const DomTargetBundle& bundle, const BundleChannelSet& chSet,
+                                     Frame t, std::string& decls, bool& needsZeroOrigin) {
+  // A repeater paints one copy per repetition, so every copy recomposes its own pose and opacity
+  // from the channel values at this frame. `copies` additionally decides how many copies exist and
+  // shifts the remaining indices, which is why n and idx are evaluated here too.
+  const Repeater* rep = chSet.repeaterTarget;
+  RepeaterValues values = EvaluateRepeaterValues(chSet, t, rep);
+  CopyCoverage coverage = ResolveCopyIndexAndCoverage(chSet, t, rep);
+  AppendCssDecl(decls, "opacity", BuildCopyOpacity(bundle, chSet, values, coverage));
+  RepeaterProgress progress = BuildRepeaterProgress(chSet, values, decls);
+  std::string css = BuildCopyTransform(rep, chSet, values, coverage, progress);
+  AppendScaleExpression(css, chSet, values, coverage, progress);
   // An identity copy has no matrix to print; `none` keeps the stop valid instead of emitting an
   // empty declaration the browser would drop.
   AppendCssDecl(decls, "transform", css.empty() ? "none" : css);
   needsZeroOrigin = true;
-  return;
 }
 
 }  // namespace html_animation
