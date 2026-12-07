@@ -313,6 +313,14 @@ struct SVGExportOptions {
   bool embedFontsAsWoff2 = true;
 
   /**
+   * Whether Native text may be emitted even when the document embeds the author font's glyph
+   * outlines or font file. Native normally refuses this case because the viewer does not have the
+   * embedded face and would reshape the string; enabling it keeps readable text at the cost of
+   * possible font fallback. The default value is false.
+   */
+  bool allowNativeTextWithEmbeddedFont = false;
+
+  /**
    * Whether to export PAGX animations as SVG SMIL elements. A document without animations produces
    * byte-identical output either way, because the exporter only changes structure for elements that
    * actually carry an exportable channel. A channel that cannot be represented is reported through

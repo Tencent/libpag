@@ -2658,7 +2658,8 @@ bool SVGPreparedEmitter::canEmitNativeText(const tgfx::VectorDrawOp& op, size_t 
         continue;
       }
       const auto* resource = font->second;
-      if (resource != nullptr && (!resource->glyphs.empty() || !resource->file.empty())) {
+      if (resource != nullptr && (!resource->glyphs.empty() || !resource->file.empty()) &&
+          !options.allowNativeTextWithEmbeddedFont) {
         return false;
       }
       break;
