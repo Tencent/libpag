@@ -2498,6 +2498,7 @@ struct NativeTextLine {
   size_t count = 0;
   std::string text = {};
   bool fullLine = true;
+  size_t lineStart = 0;
 };
 
 static std::string Utf8Slice(const std::string& text, size_t charOffset, size_t charCount) {
@@ -2576,6 +2577,7 @@ static bool NativeRunLines(const std::vector<NativeTextLine>& lines, size_t glyp
     slice.ordinal = begin;
     slice.count = end - begin;
     slice.fullLine = begin == line.ordinal && end == lineEnd;
+    slice.lineStart = line.ordinal;
     slice.text = Utf8Slice(line.text, begin - line.ordinal, slice.count);
     if (slice.text.empty()) {
       return false;
@@ -2583,15 +2585,6 @@ static bool NativeRunLines(const std::vector<NativeTextLine>& lines, size_t glyp
     covered->push_back(std::move(slice));
   }
   return !covered->empty();
-}
-
-// Removes line breaks so the shaped glyph sequence can be compared with the authored codepoints.
-static std::string NativeRunText(const std::vector<NativeTextLine>& lines) {
-  std::string text = {};
-  for (const auto& line : lines) {
-    text += line.text;
-  }
-  return text;
 }
 
 bool SVGPreparedEmitter::canEmitNativeText(const tgfx::VectorDrawOp& op, size_t paintIndex,
@@ -2606,9 +2599,16 @@ bool SVGPreparedEmitter::canEmitNativeText(const tgfx::VectorDrawOp& op, size_t 
   if (ok) {
     return false;
   }
-  // Native text needs the authored string and its font family; without them the laid-out glyphs
-  // are the only source. A client that explicitly selected Native owns the font-fallback tradeoff.
   if (authored == nullptr || authored->fontFamily.empty()) {
+    return false;
+  }
+  const auto& paint = op.paints[paintIndex];
+  if (paint.pathEffect || paint.strokeAlign != tgfx::StrokeAlign::Center) {
+    return false;
+  }
+  auto origin = GlyphMatrix(run, 0);
+  if (origin.getScaleX() != 1 || origin.getScaleY() != 1 || origin.getSkewX() != 0 ||
+      origin.getSkewY() != 0) {
     return false;
   }
   std::vector<NativeTextLine> lines = {};
@@ -2617,81 +2617,15 @@ bool SVGPreparedEmitter::canEmitNativeText(const tgfx::VectorDrawOp& op, size_t 
   if (!NativeRunLines(lines, glyphIndex, run.glyphCount, &covered)) {
     return false;
   }
-  auto runText = NativeRunText(covered);
-  // A readable <text> pins one character per glyph; ligatures or decomposed runs must keep the
-  // laid-out glyph output instead.
-  const auto* cursor = runText.data();
-  const auto* end = runText.data() + runText.size();
-  size_t characterCount = 0;
-  while (cursor < end) {
-    if (tgfx::UTF::NextUTF8(&cursor, end) < 0) {
-      return false;
-    }
-    characterCount++;
-  }
-  if (characterCount != run.glyphCount) {
-    return false;
-  }
-  const auto& paint = op.paints[paintIndex];
-  if (paint.pathEffect || paint.strokeAlign != tgfx::StrokeAlign::Center) {
-    return false;
-  }
-  auto tolerance =
-      std::isfinite(options.animation.maxPositionError) && options.animation.maxPositionError > 0
-          ? options.animation.maxPositionError
-          : 0.25f;
-  auto origin = GlyphMatrix(run, 0);
-  if (origin.getScaleX() != 1 || origin.getScaleY() != 1 || origin.getSkewX() != 0 ||
-      origin.getSkewY() != 0) {
-    return false;
-  }
-  // Shaped text stays one anchored <text>: the viewer applies the same face and shaping, so the
-  // string keeps its authored form. Authored explicit positions must be pinned per glyph instead.
-  bool authoredPositions = false;
-  if (const auto* authored = authoredText(op.sourceTag); authored != nullptr) {
-    for (const auto* authoredRun : authored->glyphRuns) {
-      authoredPositions = authoredPositions ||
-                          (authoredRun != nullptr &&
-                           (!authoredRun->positions.empty() || !authoredRun->xOffsets.empty()));
-    }
-  }
-  bool multiLine = covered.size() > 1;
-  if ((authoredPositions || multiLine) && HasRTLParagraphBase(runText)) {
-    return false;
-  }
-  // Each line is one anchored chunk; its glyphs must share one baseline and translation only.
+  const auto emitted = nativeEmittedLines.find(op.sourceTag);
   for (const auto& line : covered) {
-    size_t localStart = line.ordinal - glyphIndex;
-    auto lineOrigin = GlyphMatrix(run, localStart);
-    if (lineOrigin.getScaleX() != 1 || lineOrigin.getScaleY() != 1 || lineOrigin.getSkewX() != 0 ||
-        lineOrigin.getSkewY() != 0) {
+    const bool alreadyEmitted =
+        emitted != nativeEmittedLines.end() && emitted->second.count(line.lineStart) != 0;
+    if (alreadyEmitted) {
+      continue;
+    }
+    if (line.lineStart < glyphIndex) {
       return false;
-    }
-    for (size_t local = localStart; local < localStart + line.count; local++) {
-      auto matrix = GlyphMatrix(run, local);
-      if (matrix.getScaleX() != 1 || matrix.getScaleY() != 1 || matrix.getSkewX() != 0 ||
-          matrix.getSkewY() != 0) {
-        return false;
-      }
-      if (std::fabs(matrix.getTranslateY() - lineOrigin.getTranslateY()) > tolerance) {
-        return false;
-      }
-    }
-  }
-  for (size_t index = 0; index < run.glyphCount; index++) {
-    auto leafGlyph = glyphIndex + index;
-    auto baseKey = LeafKey(op, leafGlyph, tgfx::VectorPaintSnapshot::Role::Base, currentLayer());
-    if (leafTransformTracks != nullptr && leafTransformTracks->count(baseKey) != 0) {
-      return false;
-    }
-    for (size_t ordinal = 0; ordinal < op.paintSnapshots.size(); ordinal++) {
-      auto paintKey = LeafKey(op, leafGlyph, op.paintSnapshots[ordinal].role, currentLayer());
-      if (leafOpacityTracks != nullptr && leafOpacityTracks->count(paintKey) != 0) {
-        return false;
-      }
-      if (leafPaintTracks != nullptr && leafPaintTracks->count(paintKey) != 0) {
-        return false;
-      }
     }
   }
   return true;
@@ -2711,11 +2645,8 @@ bool SVGPreparedEmitter::emitNativeText(XMLBuilder& out, const tgfx::VectorDrawO
   std::vector<NativeTextLine> covered = {};
   SplitNativeLines(state.text, &lines);
   if (!NativeRunLines(lines, glyphIndex, run.glyphCount, &covered)) {
-    return report("prepared-native-state", "Native text requires whole authored lines per run.",
-                  true);
+    return false;
   }
-  // The prepared run carries its em-scale font size; author the readable text with the authored
-  // pixel size so the viewer resolves the same point size as the canvas.
   auto fontSize = state.fontSize;
   if (!std::isfinite(fontSize) || fontSize <= 0) {
     fontSize = run.font.getSize();
@@ -2723,15 +2654,6 @@ bool SVGPreparedEmitter::emitNativeText(XMLBuilder& out, const tgfx::VectorDrawO
   if (!std::isfinite(fontSize) || fontSize <= 0) {
     return report("prepared-native-size", "Native text placement must be finite.", true);
   }
-  bool authoredPositions = false;
-  if (const auto* authored = authoredText(op.sourceTag); authored != nullptr) {
-    for (const auto* candidate : authored->glyphRuns) {
-      authoredPositions =
-          authoredPositions ||
-          (candidate != nullptr && (!candidate->positions.empty() || !candidate->xOffsets.empty()));
-    }
-  }
-  const bool pinAllGlyphs = authoredPositions || covered.size() > 1;
   const auto style = state.fontStyle.empty() ? typeface->fontStyle() : state.fontStyle;
   float offsetX = 0.0f;
   float offsetY = 0.0f;
@@ -2747,46 +2669,43 @@ bool SVGPreparedEmitter::emitNativeText(XMLBuilder& out, const tgfx::VectorDrawO
       }
     }
   }
-  for (const auto& line : covered) {
-    size_t localStart = line.ordinal - glyphIndex;
+  auto& emitted = nativeEmittedLines[op.sourceTag];
+  for (const auto& slice : covered) {
+    if (emitted.count(slice.lineStart) != 0) {
+      continue;
+    }
+    if (slice.lineStart < glyphIndex) {
+      continue;
+    }
+    const NativeTextLine* line = nullptr;
+    for (const auto& candidate : lines) {
+      if (candidate.ordinal == slice.lineStart) {
+        line = &candidate;
+        break;
+      }
+    }
+    if (line == nullptr || line->text.empty()) {
+      continue;
+    }
+    const size_t localStart = slice.lineStart - glyphIndex;
     auto matrix = GlyphMatrix(run, localStart);
     auto x = matrix.getTranslateX() + offsetX;
     auto y = matrix.getTranslateY() + offsetY;
     if (!std::isfinite(x) || !std::isfinite(y)) {
       return report("prepared-native-size", "Native text placement must be finite.", true);
     }
-    std::string glyphX = {};
-    const bool pinGlyphs = pinAllGlyphs || !line.fullLine;
-    if (pinGlyphs && !HasRTLParagraphBase(line.text)) {
-      for (size_t index = 0; index < line.count; index++) {
-        if (index > 0) {
-          glyphX += ' ';
-        }
-        glyphX += FloatToString(GlyphMatrix(run, localStart + index).getTranslateX() + offsetX);
-      }
-    }
     if (!open(out, "text")) {
       return false;
     }
-    leafAttributes(out, op, paintIndex, glyphIndex + localStart, op.matrix,
-                   /*transformFirst=*/true);
+    leafAttributes(out, op, paintIndex, glyphIndex + localStart, op.matrix, /*transformFirst=*/true);
     if (vertical) {
       out.addAttribute("writing-mode", "vertical-rl");
     }
     if (options.includeProvenance) {
-      out.addRequiredAttribute("data-glyph-count", std::to_string(line.count));
+      out.addRequiredAttribute("data-glyph-count", std::to_string(line->count));
     }
-    out.addRequiredAttribute("x", glyphX.empty() ? FloatToString(x) : glyphX);
+    out.addRequiredAttribute("x", FloatToString(x));
     out.addRequiredAttribute("y", y);
-    if (glyphX.empty()) {
-      const auto* authored = authoredText(op.sourceTag);
-      auto anchor = authored == nullptr ? TextAnchor::Start : authored->textAnchor;
-      if (anchor == TextAnchor::Center) {
-        out.addAttribute("text-anchor", "middle");
-      } else if (anchor == TextAnchor::End) {
-        out.addAttribute("text-anchor", "end");
-      }
-    }
     const auto family = state.fontFamily.empty() ? typeface->fontFamily() : state.fontFamily;
     out.addRequiredAttribute("font-family", QuoteFontFamily(family));
     out.addRequiredAttribute("font-size", fontSize);
@@ -2800,14 +2719,15 @@ bool SVGPreparedEmitter::emitNativeText(XMLBuilder& out, const tgfx::VectorDrawO
     } else if (style.find("Oblique") != std::string::npos) {
       out.addAttribute("font-style", "oblique");
     }
-    if (line.text.find_first_of(" \t\n\r") != std::string::npos) {
+    if (line->text.find_first_of(" \t\n\r") != std::string::npos) {
       out.addAttribute("xml:space", "preserve");
     }
-    if (HasRTLParagraphBase(line.text)) {
+    if (HasRTLParagraphBase(line->text)) {
       out.addAttribute("direction", "rtl");
     }
     paintAttributes(out, op.paints[paintIndex], value, geometry.svgStroke, alpha);
-    out.closeElementWithText(line.text);
+    out.closeElementWithText(line->text);
+    emitted.insert(slice.lineStart);
   }
   return checkOutput(out);
 }

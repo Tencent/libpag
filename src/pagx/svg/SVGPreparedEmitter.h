@@ -496,6 +496,7 @@ class SVGPreparedEmitter {
   bool currentSourceIsEllipse = false;
   std::string instancePath = "root";
   std::unordered_set<const void*> nativeFallbackTexts = {};
+  std::unordered_map<const void*, std::unordered_set<size_t>> nativeEmittedLines = {};
   std::string layerPath = {};
   tgfx::Rect coverageBounds = tgfx::Rect::MakeEmpty();
   std::vector<SVGPreparedLeaf> leaves = {};
