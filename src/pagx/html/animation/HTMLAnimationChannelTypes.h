@@ -42,6 +42,10 @@ class TrimPath;
 
 namespace html_animation {
 
+// The selector glyph the RangeSelector / TextModifier channels fan out to. The animation state owns
+// the instance; the CSS modules only read it.
+using RangeSelectorGlyph = HTMLWriterContext::AnimationState::RangeSelectorGlyph;
+
 // ============================================================================
 // Per-DOM-Target Bundle Data Structures & Pipeline Step Helpers
 // ============================================================================
