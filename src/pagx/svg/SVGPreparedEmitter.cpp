@@ -3073,29 +3073,12 @@ bool SVGPreparedEmitter::emitBitmapGlyph(XMLBuilder& out, const tgfx::VectorDraw
 bool SVGPreparedEmitter::emitGlyphs(XMLBuilder& out, const tgfx::VectorDrawOp& op,
                                     size_t paintIndex, size_t glyphIndex, float alpha) {
   bool emittedNative = false;
-  // A single styled run whose glyphs resolve to more than one face means the shaper fell back for
-  // some glyphs. Re-typesetting the authored string in the target would choose its own fallback,
-  // so Native is not provable for this Text.
-  const tgfx::Typeface* sharedTypeface = nullptr;
-  bool mixedFace = false;
-  for (const auto& run : *op.textBlob) {
-    auto typeface = run.font.getTypeface();
-    if (typeface == nullptr) {
-      continue;
-    }
-    if (sharedTypeface == nullptr) {
-      sharedTypeface = typeface.get();
-    } else if (sharedTypeface != typeface.get()) {
-      mixedFace = true;
-      break;
-    }
-  }
   for (const auto& run : *op.textBlob) {
     if (run.glyphCount == 0 || run.font.getSize() == 0) {
       glyphIndex += run.glyphCount;
       continue;
     }
-    bool nativeText = !mixedFace && canEmitNativeText(op, paintIndex, glyphIndex, run);
+    bool nativeText = canEmitNativeText(op, paintIndex, glyphIndex, run);
     if (options.textMode == SVGTextExportMode::Native && !nativeText &&
         nativeFallbackTexts.insert(op.sourceTag).second) {
       tgfx::Path outline = {};
