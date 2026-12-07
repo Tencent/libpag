@@ -31,7 +31,6 @@ namespace {
 
 using html_animation::AnimationMount;
 using html_animation::BuildDocumentIndex;
-using html_animation::DocumentIndex;
 using html_animation::PrepareAnimationTargets;
 using html_animation::TargetResolver;
 
