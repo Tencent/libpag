@@ -23,6 +23,11 @@
 namespace pagx {
 namespace html_animation {
 
+// Name of the registered custom property that carries a span's animated text stroke width. One name
+// serves the whole document: custom properties are per element, so spans that share a keyframes rule
+// still animate their own copy. Chromium does not interpolate `-webkit-text-stroke-width` itself.
+inline constexpr const char* kTextStrokeWidthVar = "--pagx-text-stroke-width";
+
 /**
  * Appends one `property: value` declaration to a CSS declaration list.
  */

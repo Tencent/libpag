@@ -32,8 +32,11 @@
 #include "pagx/html/animation/HTMLAnimationChannelTypes.h"
 #include "pagx/html/animation/HTMLAnimationCssParts.h"
 #include "pagx/html/animation/HTMLAnimationDomIndex.h"
+#include "pagx/html/animation/HTMLAnimationFilterCss.h"
 #include "pagx/html/animation/HTMLAnimationGeometryCss.h"
+#include "pagx/html/animation/HTMLAnimationPaintCss.h"
 #include "pagx/html/animation/HTMLAnimationRepeaterCss.h"
+#include "pagx/html/animation/HTMLAnimationTextCss.h"
 #include "pagx/html/animation/HTMLAnimationTiming.h"
 #include "pagx/html/animation/HTMLAnimationTransformCss.h"
 #include "pagx/nodes/Animation.h"
@@ -96,9 +99,16 @@ using html_animation::BundleElement;
 using html_animation::BundleTimingInfo;
 using html_animation::ComputeBundleTiming;
 using html_animation::DomTargetBundle;
+using html_animation::EmitFilterCssAtFrame;
+using html_animation::EmitFloodColorCssAtFrame;
 using html_animation::EmitGeometryCssAtFrame;
+using html_animation::EmitGradientCssAtFrame;
 using html_animation::EmitOnePoseTrack;
+using html_animation::EmitPaintCssAtFrame;
 using html_animation::EmitRepeaterScaleTracks;
+using html_animation::EmitShadowStyleCssAtFrame;
+using html_animation::EmitTextCssAtFrame;
+using html_animation::EmitTextShapeCssAtFrame;
 using html_animation::EmitTransformCssAtFrame;
 using html_animation::EvalBoolChannel;
 using html_animation::EvalColorChannel;
@@ -118,6 +128,8 @@ using html_animation::FormatPercent;
 using html_animation::IsHoldInterpolation;
 using html_animation::IsPoseComponentRole;
 using html_animation::IsRepeaterRole;
+using html_animation::IsSvgShapeTag;
+using html_animation::kTextStrokeWidthVar;
 using html_animation::LookupChannelRole;
 using html_animation::MatrixAngleState;
 using html_animation::PathRebuildMatrix;
@@ -132,57 +144,6 @@ using html_animation::TranslationBase;
 using html_animation::ValueCrossingFrames;
 using pag::FloatNearlyZero;
 using pag::RadiansToDegrees;
-
-// Name of the registered custom property that carries a span's animated text stroke width. One name
-// serves the whole document: custom properties are per element, so spans that share a keyframes rule
-// still animate their own copy. Chromium does not interpolate `-webkit-text-stroke-width` itself.
-constexpr const char* kTextStrokeWidthVar = "--pagx-text-stroke-width";
-// tgfx fakes italic by shearing the chosen face with Matrix::postSkew(ITALIC_SKEW = -0.2, 0) about
-// the baseline, so the CSS equivalent is a skew of atan(0.2) pivoting on that same baseline.
-float FauxItalicSkewDegrees() {
-  return RadiansToDegrees(std::atan(-0.2f));
-}
-
-// Distance from the top of the span's line box down to its baseline. HTMLWriterText sizes that box
-// so the browser baseline lands on PAGX's row; the shear has to pivot there, not at the box bottom.
-bool TextBaselineOffset(const Text* text, float* offset) {
-  auto typeface = SystemFonts::ResolveTypeface(text->fontFamily, text->fontStyle);
-  if (typeface == nullptr) {
-    return false;
-  }
-  tgfx::Font font(typeface, text->renderFontSize());
-  auto metrics = font.getMetrics();
-#ifdef __APPLE__
-  // Same substitution adjustment the static span applies (GetTextLayoutMetrics): Chromium and
-  // Safari raise the ascent of Helvetica/Times/Courier by 15% of (ascent + descent), and the
-  // faux-italic shear axis has to sit on the baseline the span actually gets.
-  if (auto appleTypeface = font.getTypeface(); appleTypeface != nullptr) {
-    auto family = appleTypeface->fontFamily();
-    if (family == "Helvetica" || family == "Times" || family == "Courier") {
-      float roundedAscent = roundf(fabsf(metrics.ascent));
-      float roundedDescent = roundf(metrics.descent);
-      metrics.ascent -= floorf((roundedAscent + roundedDescent) * 0.15f + 0.5f);
-    }
-  }
-#endif
-  auto ascent = fabsf(metrics.ascent);
-  auto descent = metrics.descent;
-  auto leading = std::max(0.0f, metrics.leading);
-  auto metricsHeight = ascent + descent + leading;
-  if (metricsHeight <= 0.0f) {
-    return false;
-  }
-  auto lineBox = roundf(metricsHeight);
-  if (text->text.find('\n') == std::string::npos) {
-    // Single line: the static span uses the height that already puts the baseline on PAGX's row.
-    auto halfLeading = (lineBox - metricsHeight) / 2;
-    *offset = roundf((halfLeading + ascent) * (lineBox / metricsHeight));
-  } else {
-    // Multi-line: the box is PAGX's line advance, so the first baseline is half-leading + ascent.
-    *offset = (lineBox - (roundf(ascent) + roundf(descent))) / 2 + roundf(ascent);
-  }
-  return true;
-}
 
 std::string StripAtPrefix(const std::string& ref) {
   if (!ref.empty() && ref[0] == '@') {
@@ -1510,313 +1471,6 @@ bool IsSelectorDriven(const BundleChannelSet& chSet) {
           chSet.rangeEaseOutCh != nullptr || chSet.rangeWeightCh != nullptr);
 }
 
-// Returns the solid color a painter shows when its color is not animated, or opaque black when the
-// painter has no solid color (gradient and image painters are not color-animated).
-Color StaticPainterColor(const ColorSource* source) {
-  if (source != nullptr && source->nodeType() == NodeType::SolidColor) {
-    return static_cast<const SolidColor*>(source)->color;
-  }
-  return Color{};
-}
-
-// A gradient or image painter paints from a URL instead of a solid color. Re-emitting a solid color
-// in a keyframe stop would replace that paint, so only the alpha may be animated for such painters.
-bool HasSolidPaint(const ColorSource* source) {
-  return source != nullptr && source->nodeType() == NodeType::SolidColor;
-}
-
-bool IsSvgShapeTag(const std::string& tagName) {
-  return tagName == "path" || tagName == "rect" || tagName == "ellipse" || tagName == "use";
-}
-
-void EmitPaintCssAtFrame(const BundleChannelSet& chSet, const std::string& tagName, Frame t,
-                         std::string& decls) {
-  bool isSvgShape = IsSvgShapeTag(tagName);
-  // PAGX paints with the color's own alpha multiplied by the painter alpha. A keyframe stop
-  // replaces the element's static paint, so each stop re-emits that product, taking the static
-  // value for whichever factor is not animated. The product is folded into the paint color rather
-  // than element `opacity`, which would also fade the element's children and text stroke and
-  // collide with an animated Layer alpha.
-  if (chSet.fillColorCh != nullptr || chSet.fillAlphaCh != nullptr) {
-    const Fill* fill = chSet.fillPainter;
-    const ColorSource* source = fill != nullptr ? fill->color : nullptr;
-    float painterAlpha =
-        EvalFloatChannel(chSet.fillAlphaCh, t, fill != nullptr ? fill->alpha : 1.0f);
-    if (HasSolidPaint(source)) {
-      Color color = EvalColorChannel(chSet.fillColorCh, t, StaticPainterColor(source));
-      if (isSvgShape) {
-        AppendCssDecl(decls, "fill", ColorToSVGHex(color));
-        AppendCssDecl(decls, "fill-opacity", CssFloatToString(color.alpha * painterAlpha));
-      } else {
-        AppendCssDecl(decls, tagName == "span" ? "color" : "background-color",
-                      ColorToRGBA(color, painterAlpha));
-      }
-    } else if (isSvgShape) {
-      // Keep fill="url(#…)" and fade the referenced paint server instead of replacing it.
-      AppendCssDecl(decls, "fill-opacity", CssFloatToString(painterAlpha));
-    } else {
-      // A CSS box paints the gradient as its own background, so a background-color would only add a
-      // black layer underneath it. The box is a leaf that paints nothing else, so fading the box as
-      // a whole matches the painter alpha.
-      AppendCssDecl(decls, "opacity", CssFloatToString(painterAlpha));
-    }
-  }
-  if (chSet.strokeColorCh != nullptr || chSet.strokeAlphaCh != nullptr) {
-    const Stroke* stroke = chSet.strokePainter;
-    const ColorSource* source = stroke != nullptr ? stroke->color : nullptr;
-    float painterAlpha =
-        EvalFloatChannel(chSet.strokeAlphaCh, t, stroke != nullptr ? stroke->alpha : 1.0f);
-    if (HasSolidPaint(source)) {
-      Color color = EvalColorChannel(chSet.strokeColorCh, t, StaticPainterColor(source));
-      if (isSvgShape) {
-        AppendCssDecl(decls, "stroke", ColorToSVGHex(color));
-        AppendCssDecl(decls, "stroke-opacity", CssFloatToString(color.alpha * painterAlpha));
-      } else {
-        // A span is not stroked by SVG properties: the static text path paints it with
-        // `-webkit-text-stroke`, which carries both the width and the colour.
-        AppendCssDecl(decls, "-webkit-text-stroke-color", ColorToRGBA(color, painterAlpha));
-      }
-    } else if (isSvgShape) {
-      AppendCssDecl(decls, "stroke-opacity", CssFloatToString(painterAlpha));
-    }
-  }
-  if (chSet.strokeWidthCh != nullptr) {
-    float sw = EvalFloatChannel(chSet.strokeWidthCh, t, 1.0f);
-    // Chromium does not interpolate `-webkit-text-stroke-width`: a stop holding it steps between
-    // values at the animation midpoint, so a span stroke popped instead of growing. The width is
-    // animated through a registered custom property instead (see kTextStrokeWidthVar), which the
-    // element's static `-webkit-text-stroke-width` consumes.
-    AppendCssDecl(decls, isSvgShape ? "stroke-width" : kTextStrokeWidthVar,
-                  CssFloatToString(sw) + "px");
-  }
-  if (chSet.miterLimitCh != nullptr) {
-    const Stroke* miterStroke = chSet.strokePainter;
-    float limit = EvalFloatChannel(chSet.miterLimitCh, t,
-                                   miterStroke != nullptr ? miterStroke->miterLimit : 4.0f);
-    AppendCssDecl(decls, "stroke-miterlimit", CssFloatToString(limit));
-  }
-  if (chSet.dashOffsetCh != nullptr) {
-    float doff = EvalFloatChannel(chSet.dashOffsetCh, t, 0.0f);
-    AppendCssDecl(decls, "stroke-dashoffset", CssFloatToString(doff));
-  }
-}
-
-// Text shaping channels that map to a CSS property are emitted on the span itself. Only font size
-// and letter spacing are bound: CSS interpolates them while re-laying out the text, which is what
-// the runtime does when it reshapes. That holds for the short single-line labels this is used for;
-// text content, font family and font style would need a step swap and stay static.
-void EmitTextCssAtFrame(const DomTargetBundle& bundle, const BundleChannelSet& chSet, Frame t,
-                        std::string& decls) {
-  if (chSet.fontSizeCh == nullptr && chSet.letterSpacingCh == nullptr) {
-    return;
-  }
-  const Text* text = nullptr;
-  if (bundle.primaryHost != nullptr && bundle.primaryHost->nodeType() == NodeType::Text) {
-    text = static_cast<const Text*>(bundle.primaryHost);
-  }
-  if (chSet.fontSizeCh != nullptr) {
-    float size = EvalFloatChannel(chSet.fontSizeCh, t, text != nullptr ? text->fontSize : 0.0f);
-    AppendCssDecl(decls, "font-size", CssFloatToString(size) + "px");
-    // The line box is what puts the glyphs on PAGX's baseline, and it scales with the font: leaving
-    // it at the authored size makes a growing font drift off its row.
-    if (text != nullptr) {
-      bool singleLine = text->text.find('\n') == std::string::npos;
-      float lineHeight = TextLineHeightForCSS(text->fontFamily, text->fontStyle, size, singleLine);
-      if (lineHeight > 0.0f) {
-        AppendCssDecl(decls, "line-height", CssFloatToString(lineHeight) + "px");
-      }
-    }
-  }
-  if (chSet.letterSpacingCh != nullptr) {
-    float spacing =
-        EvalFloatChannel(chSet.letterSpacingCh, t, text != nullptr ? text->letterSpacing : 0.0f);
-    AppendCssDecl(decls, "letter-spacing", CssFloatToString(spacing) + "px");
-  }
-}
-
-// A DropShadowStyle on a box shape is painted by its own blurred div, so its channels are ordinary
-// CSS: the offset moves the div, the spread grows it on every side, the colour tints it.
-void EmitShadowStyleCssAtFrame(const DomTargetBundle& bundle, const BundleChannelSet& chSet,
-                               Frame t, std::string& decls) {
-  if (!bundle.hasShadowBox || chSet.shadowStyleTarget == nullptr) {
-    return;
-  }
-  auto* style = static_cast<const DropShadowStyle*>(chSet.shadowStyleTarget);
-  const auto& box = bundle.shadowBox;
-  float spread = EvalFloatChannel(chSet.shadowSpreadCh, t, style->spread);
-  float dx = EvalFloatChannel(chSet.shadowOffsetXCh, t, style->offsetX);
-  float dy = EvalFloatChannel(chSet.shadowOffsetYCh, t, style->offsetY);
-  AppendCssDecl(decls, "left", CssFloatToString(box.left + dx - spread) + "px");
-  AppendCssDecl(decls, "top", CssFloatToString(box.top + dy - spread) + "px");
-  AppendCssDecl(decls, "width", CssFloatToString(box.width + 2.0f * spread) + "px");
-  AppendCssDecl(decls, "height", CssFloatToString(box.height + 2.0f * spread) + "px");
-  if (box.hasRadius && !box.radiusPercent) {
-    // The shadow div's radius follows the shape's own rounding plus the spread.
-    AppendCssDecl(decls, "border-radius", CssFloatToString(box.radius + spread) + "px");
-  }
-  if (chSet.shadowColorCh != nullptr) {
-    AppendCssDecl(decls, "background-color",
-                  ColorToRGBA(EvalColorChannel(chSet.shadowColorCh, t, style->color)));
-  }
-}
-
-// A gradient's geometry lives in attributes (x1/y1/x2/y2, cx/cy/r), which CSS cannot animate, but
-// Chromium maps a CSS `transform` on the gradient element onto gradientTransform. So the frame solves
-// for the affine move that takes the authored gradient geometry to this frame's geometry: a linear
-// gradient maps its two endpoints (translate + rotate + scale), a radial/diamond one maps its centre
-// and radius.
-void EmitGradientCssAtFrame(const BundleChannelSet& chSet, const std::string& tagName, Frame t,
-                            std::string& decls) {
-  if (chSet.stopColorCh != nullptr && tagName == "stop") {
-    Color color = EvalColorChannel(chSet.stopColorCh, t, chSet.stopBaseColor);
-    AppendCssDecl(decls, "stop-color", ColorToSVGHex(color));
-    AppendCssDecl(decls, "stop-opacity", CssFloatToString(color.alpha));
-    return;
-  }
-  if (chSet.gradientTarget == nullptr) {
-    return;
-  }
-  auto type = chSet.gradientTarget->nodeType();
-  if (type == NodeType::LinearGradient && tagName == "lineargradient") {
-    auto* g = static_cast<const LinearGradient*>(chSet.gradientTarget);
-    // The def keeps objectBoundingBox units for a single-shape fill, so both the attributes and the
-    // transform are in normalised fractions. (A shared fill converts the def to userSpaceOnUse
-    // pixels, where these units would not line up; that path leaves the gradient static.)
-    float x1 = EvalFloatChannel(chSet.gradStartXCh, t, g->startPoint.x);
-    float y1 = EvalFloatChannel(chSet.gradStartYCh, t, g->startPoint.y);
-    float x2 = EvalFloatChannel(chSet.gradEndXCh, t, g->endPoint.x);
-    float y2 = EvalFloatChannel(chSet.gradEndYCh, t, g->endPoint.y);
-    double dx = g->endPoint.x - g->startPoint.x;
-    double dy = g->endPoint.y - g->startPoint.y;
-    double ndx = x2 - x1;
-    double ndy = y2 - y1;
-    double len = std::hypot(dx, dy);
-    double nextLen = std::hypot(ndx, ndy);
-    std::string transform =
-        "translate(" + CssFloatToString(x1) + "px, " + CssFloatToString(y1) + "px)";
-    if (len > 1e-6 && nextLen > 1e-6) {
-      double degrees = (std::atan2(ndy, ndx) - std::atan2(dy, dx)) * 180.0 / 3.14159265358979323846;
-      transform += " rotate(" + CssFloatToString(static_cast<float>(degrees)) + "deg) scale(" +
-                   CssFloatToString(static_cast<float>(nextLen / len)) + ")";
-    }
-    transform += " translate(" + CssFloatToString(-g->startPoint.x) + "px, " +
-                 CssFloatToString(-g->startPoint.y) + "px)";
-    AppendCssDecl(decls, "transform", transform);
-    return;
-  }
-  if ((type == NodeType::RadialGradient || type == NodeType::DiamondGradient) &&
-      (tagName == "radialgradient")) {
-    Point center = {};
-    float radius = 0.0f;
-    bool fitsToGeometry = false;
-    if (type == NodeType::RadialGradient) {
-      auto* g = static_cast<const RadialGradient*>(chSet.gradientTarget);
-      center = g->center;
-      radius = g->radius;
-      fitsToGeometry = g->fitsToGeometry;
-    } else {
-      auto* g = static_cast<const DiamondGradient*>(chSet.gradientTarget);
-      center = g->center;
-      radius = g->radius;
-      fitsToGeometry = g->fitsToGeometry;
-    }
-    (void)fitsToGeometry;
-    float cx = EvalFloatChannel(chSet.gradCenterXCh, t, center.x);
-    float cy = EvalFloatChannel(chSet.gradCenterYCh, t, center.y);
-    float nextRadius = EvalFloatChannel(chSet.gradRadiusCh, t, radius);
-    std::string transform =
-        "translate(" + CssFloatToString(cx) + "px, " + CssFloatToString(cy) + "px)";
-    if (radius > 1e-6f && nextRadius > 1e-6f) {
-      transform += " scale(" + CssFloatToString(nextRadius / radius) + ")";
-    }
-    transform +=
-        " translate(" + CssFloatToString(-center.x) + "px, " + CssFloatToString(-center.y) + "px)";
-    AppendCssDecl(decls, "transform", transform);
-  }
-}
-
-// `flood-color` is a CSS property on <feFlood>, so a filter colour can ride on that element even
-// though the pipeline's geometry attributes (dx, dy, stdDeviation) are not animatable.
-void EmitFloodColorCssAtFrame(const BundleChannelSet& chSet, const std::string& tagName, Frame t,
-                              std::string& decls) {
-  // The tag index lower-cases element names.
-  if (chSet.floodColorCh == nullptr || (tagName != "feFlood" && tagName != "feflood")) {
-    return;
-  }
-  Color color = EvalColorChannel(chSet.floodColorCh, t, chSet.floodBaseColor);
-  AppendCssDecl(decls, "flood-color", ColorToSVGHex(color));
-  if (color.alpha < 1.0f) {
-    AppendCssDecl(decls, "flood-opacity", CssFloatToString(color.alpha));
-  }
-}
-
-void EmitFilterCssAtFrame(const DomTargetBundle& bundle, const BundleChannelSet& chSet, Frame t,
-                          std::string& decls) {
-  if (!chSet.hasFilterAnim || bundle.primaryHost == nullptr ||
-      bundle.primaryHost->nodeType() != NodeType::Layer) {
-    return;
-  }
-  auto* hostLayer = static_cast<const Layer*>(bundle.primaryHost);
-  std::string filterVal;
-  for (auto* f : hostLayer->filters) {
-    if (f == nullptr) {
-      continue;
-    }
-    if (!IsCssAnimatableFilter(f)) {
-      // This stage rides on the residual def (or on the untouched static chain when the whole list
-      // is residual), so rewriting it per frame would paint it twice.
-      continue;
-    }
-    auto fIt = chSet.filterChMap.find(f);
-    const FilterChannelSlot* fc = (fIt != chSet.filterChMap.end()) ? &fIt->second : nullptr;
-    if (f->nodeType() == NodeType::BlurFilter) {
-      auto* bf = static_cast<const BlurFilter*>(f);
-      float bx = fc ? EvalFloatChannel(fc->blurX, t, bf->blurX) : bf->blurX;
-      float by = fc ? EvalFloatChannel(fc->blurY, t, bf->blurY) : bf->blurY;
-      // CSS blur() takes a single radius applied to both axes, so differing blurX and blurY can only
-      // be approximated. Averaging them is what the static shadow-box path does, so the same authored
-      // value renders the same way whether or not the layer is animated. A per-axis blur needs an SVG
-      // feGaussianBlur, whose stdDeviation is an attribute CSS keyframes cannot animate.
-      float r = (bx + by) * 0.5f;
-      if (!filterVal.empty()) filterVal += ' ';
-      filterVal += "blur(" + CssFloatToString(r) + "px)";
-    } else if (f->nodeType() == NodeType::DropShadowFilter) {
-      auto* ds = static_cast<const DropShadowFilter*>(f);
-      float ox = fc ? EvalFloatChannel(fc->offsetX, t, ds->offsetX) : ds->offsetX;
-      float oy = fc ? EvalFloatChannel(fc->offsetY, t, ds->offsetY) : ds->offsetY;
-      float bx = fc ? EvalFloatChannel(fc->blurX, t, ds->blurX) : ds->blurX;
-      float by = fc ? EvalFloatChannel(fc->blurY, t, ds->blurY) : ds->blurY;
-      Color col = fc ? EvalColorChannel(fc->color, t, ds->color) : ds->color;
-      // `ColorToRGBA(color, extra)` already multiplies by `color.alpha`, and this filter has no
-      // separate alpha field (the runtime uses the colour as-is), so handing it `col.alpha` again
-      // squared a 0.5 shadow down to 0.25 whenever any channel of the chain was animated.
-      if (!filterVal.empty()) filterVal += ' ';
-      // Same axis averaging as the raw blur above: CSS drop-shadow() has one radius too.
-      float shadowBlur = (bx + by) * 0.5f;
-      filterVal += "drop-shadow(" + CssFloatToString(ox) + "px " + CssFloatToString(oy) + "px " +
-                   CssFloatToString(shadowBlur) + "px " + ColorToRGBA(col) + ")";
-    }
-  }
-  // The stages CSS cannot rewrite per frame (a blend, an inner shadow) are NOT appended here. A
-  // `filter` list containing a `url()` is non-interpolable in Chromium: it steps the whole list at
-  // each segment's midpoint, freezing the blur and drop-shadow that do change per frame. The
-  // reference therefore rides on a wrapper div around this element instead (see
-  // residualFilterWrappers and ApplyElementEdits), which keeps the authored chain order because the
-  // wrapper's own filter runs on the already-filtered subtree.
-  if (!filterVal.empty() && !bundle.residualFilterId.empty() && chSet.residualInline) {
-    // Only an absolutely positioned div host can take the wrapper that carries the residual stage
-    // (see ApplyElementEdits again). An SVG shape, and an in-flow / flex div, cannot: both would gain
-    // a new parent box or lose the stage entirely, so it goes back inside the frame's own list and
-    // the interpolation degrades to steps for this host, which is better than losing the effect.
-    // `residualInline` is the one answer to that question - deciding it again here (with a slightly
-    // different condition) is how the two sides drifted apart.
-    filterVal += " " + bundle.residualFilterId;
-  }
-  if (!filterVal.empty()) {
-    AppendCssDecl(decls, "filter", filterVal);
-  }
-}
-
 // A stop's timing function drives every property in its rule, so the segment that starts there
 // declares its own curve. The shorthand is always linear: a rule that mixes a sampled segment with
 // an eased one then neither eases a stop twice nor drops the curve of the segment it did not sample.
@@ -1877,69 +1531,7 @@ std::string EvaluateKeyframeCssDecls(const DomTargetBundle& bundle, const Bundle
     AppendCssDecl(decls, "visibility", visible ? "visible" : "hidden");
   }
   EmitShadowStyleCssAtFrame(bundle, chSet, t, decls);
-  const Text* animatedText =
-      (bundle.primaryHost != nullptr && bundle.primaryHost->nodeType() == NodeType::Text)
-          ? static_cast<const Text*>(bundle.primaryHost)
-          : nullptr;
-  if (animatedText != nullptr && chSet.fauxItalicCh != nullptr) {
-    // A synthetic italic shears the glyph; `font-style: italic` would swap the face instead
-    // (measured 0.84 vs 0.93). Both the angle and the pivot have to match tgfx's postSkew about
-    // the baseline, otherwise the glyphs slide sideways as they tilt.
-    bool italic = EvalBoolChannel(chSet.fauxItalicCh, t, animatedText->fauxItalic);
-    AppendCssDecl(
-        decls, "transform",
-        italic ? "skewX(" + CssFloatToString(FauxItalicSkewDegrees()) + "deg)" : "skewX(0deg)");
-    if (!italic && chSet.fontStyleCh == nullptr) {
-      // The static span chose `font-style: italic` because the document authored `fauxItalic`, and a
-      // keyframe that only resets `transform` leaves the italic face behind: the glyph stays slanted
-      // (and shears again on any frame that still applies the skew). Put the real face back.
-      auto authoredProps = ParseFontStyleToCSS(animatedText->fontStyle);
-      AppendCssDecl(
-          decls, "font-style",
-          authoredProps.italic ? "italic" : (authoredProps.oblique ? "oblique" : "normal"));
-    }
-    float baselineOffset = 0.0f;
-    if (italic && TextBaselineOffset(animatedText, &baselineOffset)) {
-      AppendCssDecl(decls, "transform-origin", "0px " + CssFloatToString(baselineOffset) + "px");
-    } else {
-      AppendCssDecl(decls, "transform-origin", "left bottom");
-    }
-  }
-  if (animatedText != nullptr && chSet.fontFamilyCh != nullptr) {
-    std::string family = EvalStringChannel(chSet.fontFamilyCh, t, animatedText->fontFamily);
-    // Same escaping the static path uses: a font name may legitimately contain a quote, and an
-    // untrusted one must not be able to close the CSS string or the `<style>` raw-text element.
-    AppendCssDecl(decls, "font-family", "'" + EscapeCssFontFamily(family) + "'");
-  }
-  if (animatedText != nullptr && chSet.fontStyleCh != nullptr) {
-    // Same mapping the static text path uses: a simplified bold/normal split dropped the weights it
-    // already handles (Light 300, Medium 500, SemiBold 600, Black 900) and flattened Oblique into
-    // italic, so an animated fontStyle disagreed with the same face rendered statically.
-    std::string style = EvalStringChannel(chSet.fontStyleCh, t, animatedText->fontStyle);
-    auto fontProps = ParseFontStyleToCSS(style);
-    AppendCssDecl(decls, "font-weight", fontProps.weightString());
-    AppendCssDecl(decls, "font-style",
-                  fontProps.italic ? "italic" : (fontProps.oblique ? "oblique" : "normal"));
-  }
-  if (wantsStepped && animatedText != nullptr && chSet.fauxBoldCh != nullptr) {
-    auto* text = animatedText;
-    bool bold = EvalBoolChannel(chSet.fauxBoldCh, t, text->fauxBold);
-    // PAGX emboldens by stroking the outline, so the CSS stroke must use PAGX's stroke width
-    // rather than an eyeballed constant: a measured 0.09em is almost 3x too wide for large sizes.
-    float size = chSet.fontSizeCh != nullptr
-                     ? EvalFloatChannel(chSet.fontSizeCh, t, text->renderFontSize())
-                     : text->renderFontSize();
-    float width = bold ? FauxBoldStrokeWidth(size) : 0.0f;
-    if (chSet.hasFauxBoldBaseWidth) {
-      // The span also paints a real Stroke: the emulation thickens that outline instead of owning
-      // the width, so no stop can erase it. An animated stroke width still wins, because this
-      // stepped rule is emitted before the continuous one in the animation list.
-      width += chSet.fauxBoldBaseWidth;
-    }
-    // The emulated width rides the same registered variable as a real Stroke's width: both paint the
-    // one CSS property, so the rule that comes later has to stay the winner.
-    AppendCssDecl(decls, kTextStrokeWidthVar, CssFloatToString(width) + "px");
-  }
+  EmitTextShapeCssAtFrame(bundle, chSet, t, wantsStepped, decls);
   if (!wantsRest) {
     AppendStopTimingFunction(chSet, t, decls);
     // A stepped rule carries only its discrete property; pose and paint belong to the continuous one.
