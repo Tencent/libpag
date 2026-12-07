@@ -82,9 +82,17 @@ int64_t HardwareDecoder::presentationTime() {
 std::shared_ptr<tgfx::ImageBuffer> HardwareDecoder::onRenderFrame() {
   if (!videoReader.isUndefined()) {
     int frameId = videoReader.call<int>("getCurrentFrame");
-    if (currentFrame < 0 || currentFrame != frameId) {
-      currentFrame = frameId;
+    if (frameId < 0 || frameId != TimeToFrame(currentTimeStamp, frameRate)) {
+      return nullptr;
+    }
+    if (imageReader == nullptr) {
+      return nullptr;
+    }
+    if (currentFrame != frameId || lastDecodedBuffer == nullptr) {
       lastDecodedBuffer = imageReader->acquireNextBuffer();
+      if (lastDecodedBuffer != nullptr) {
+        currentFrame = frameId;
+      }
     }
   }
   return lastDecodedBuffer;

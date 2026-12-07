@@ -12,6 +12,19 @@ const compiledSource = ts.transpileModule(fs.readFileSync(sourcePath, 'utf8'), {
   fileName: sourcePath,
 }).outputText;
 
+const constantPath = path.resolve(__dirname, '../src/constant.ts');
+const constantExports = {};
+vm.runInNewContext(
+  ts.transpileModule(fs.readFileSync(constantPath, 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS },
+  }).outputText,
+  { exports: constantExports },
+);
+const frameRate = 30;
+const frameDurationMs = 1000 / frameRate;
+const seekTimeoutMs = frameDurationMs * constantExports.VIDEO_DECODE_SEEK_TIMEOUT_FRAME;
+const presentationTimeoutMs = frameDurationMs * constantExports.VIDEO_PRESENT_TIMEOUT_FRAME;
+
 class Events {
   listeners = new Map();
 
@@ -62,6 +75,10 @@ class Video extends Events {
   playMode = 'ready';
   currentTimeValue = 1;
   playResult = null;
+  duration = 4;
+  ended = false;
+  frameCallbacks = new Map();
+  nextFrameHandle = 0;
 
   get currentTime() {
     return this.currentTimeValue;
@@ -76,12 +93,17 @@ class Video extends Events {
 
   finishSeek() {
     this.seeking = false;
+    if (this.currentTimeValue < this.duration) this.ended = false;
     this.emit('seeked');
   }
 
   play() {
     this.playCalls++;
     if (this.playMode === 'reject') return Promise.reject(new Error('Playback rejected.'));
+    if (this.ended) {
+      this.ended = false;
+      this.currentTimeValue = 0;
+    }
     this.paused = false;
     if (this.playMode === 'pending') {
       this.playResult = new Deferred();
@@ -101,6 +123,23 @@ class Video extends Events {
 
   load() {
     this.loadCalls++;
+  }
+
+  requestVideoFrameCallback(callback) {
+    const handle = ++this.nextFrameHandle;
+    this.frameCallbacks.set(handle, callback);
+    return handle;
+  }
+
+  cancelVideoFrameCallback(handle) {
+    this.frameCallbacks.delete(handle);
+  }
+
+  presentFrame(mediaTime) {
+    for (const [handle, callback] of Array.from(this.frameCallbacks)) {
+      this.frameCallbacks.delete(handle);
+      callback(0, { mediaTime });
+    }
   }
 }
 
@@ -191,12 +230,7 @@ function createEnvironment(flags = {}) {
   };
   const wrongOwner = new Owner();
   const imports = {
-    '../constant': {
-      VIDEO_DECODE_WAIT_FRAME: 1,
-      VIDEO_DECODE_SEEK_TIMEOUT_FRAME: 12,
-      VIDEO_PLAYBACK_RATE_MAX: 4,
-      VIDEO_PLAYBACK_RATE_MIN: 0.25,
-    },
+    '../constant': constantExports,
     '../utils/ua': { IPHONE: false, WECHAT: false, SAFARI_OR_IOS_WEBVIEW: false, ...flags },
     '../utils/video-listener': {
       addListener(video, event, handler) {
@@ -226,7 +260,7 @@ function createEnvironment(flags = {}) {
       document,
       window,
       HTMLVideoElement: Video,
-      HTMLMediaElement: { HAVE_FUTURE_DATA: 3 },
+      HTMLMediaElement: { HAVE_METADATA: 1, HAVE_FUTURE_DATA: 3 },
       Blob,
       URL: {
         createObjectURL() {
@@ -337,7 +371,7 @@ test('timed-out seek is not cached and retry waits until the current seek finish
   const reader = makeReader(environment, video);
   const pending = reader.prepare(60, 1);
   await drainMicrotasks();
-  environment.clock.advance(400);
+  environment.clock.advance(seekTimeoutMs + 1);
   assert.equal(await pending, false);
   assert.equal(reader.getCurrentFrame(), -1);
   assert.match(String(reader.getError()), /timed out/);
@@ -388,6 +422,127 @@ test('superseded prepare cannot commit or consume a stale seeked event', async f
   assert.equal(await second, true);
   assert.equal(reader.getCurrentFrame(), 90);
   assert.equal(video.playCalls, 1);
+  assertClean(environment, video);
+});
+
+test('the final frame waits until the video element presents it', async function () {
+  const environment = createEnvironment();
+  const video = new Video();
+  video.duration = 2;
+  video.currentTimeValue = 59 / 30;
+  video.paused = false;
+  const reader = makeReader(environment, video);
+  const pending = reader.prepare(59, 1);
+  await drainMicrotasks();
+  assert.equal(reader.getCurrentFrame(), -1);
+  assert.ok(video.frameCallbacks.size > 0);
+  video.presentFrame(58 / 30);
+  await drainMicrotasks();
+  assert.equal(reader.getCurrentFrame(), -1);
+  assert.ok(video.frameCallbacks.size > 0);
+  video.presentFrame(59 / 30);
+  assert.equal(await pending, true);
+  assert.equal(reader.getCurrentFrame(), 59);
+  assert.equal(reader.getError(), null);
+  assert.ok(video.frameCallbacks.size > 0);
+  assertClean(environment, video);
+});
+
+test('a missing final frame presentation falls back to a forced seek', async function () {
+  const environment = createEnvironment();
+  const video = new Video();
+  video.duration = 2;
+  video.currentTimeValue = 59 / 30;
+  video.paused = false;
+  const reader = makeReader(environment, video);
+  const pending = reader.prepare(59, 1);
+  await drainMicrotasks();
+  environment.clock.advance(presentationTimeoutMs + 1);
+  await drainMicrotasks();
+  assert.equal(video.seeking, true);
+  assert.equal(video.currentTimeValue, 59.5 / 30);
+  video.finishSeek();
+  await drainMicrotasks();
+  environment.clock.renderFrame();
+  assert.equal(await pending, true);
+  assert.equal(reader.getCurrentFrame(), 59);
+  assert.equal(reader.getError(), null);
+  assertClean(environment, video);
+});
+
+test('a paused final frame is forced by seeking to the middle of the frame', async function () {
+  const environment = createEnvironment();
+  const video = new Video();
+  video.duration = 2;
+  video.currentTimeValue = 59 / 30;
+  const reader = makeReader(environment, video);
+  const pending = reader.prepare(59, 1);
+  await drainMicrotasks();
+  assert.equal(video.seeking, true);
+  assert.equal(video.currentTimeValue, 59.5 / 30);
+  video.finishSeek();
+  await drainMicrotasks();
+  environment.clock.renderFrame();
+  assert.equal(await pending, true);
+  assert.equal(reader.getCurrentFrame(), 59);
+  assertClean(environment, video);
+});
+
+test('a failed forced tail seek reports an error and keeps the frame uncommitted', async function () {
+  const environment = createEnvironment();
+  const video = new Video();
+  video.duration = 2;
+  video.currentTimeValue = 59 / 30;
+  const reader = makeReader(environment, video);
+  const pending = reader.prepare(59, 1);
+  await drainMicrotasks();
+  assert.equal(video.seeking, true);
+  environment.clock.advance(seekTimeoutMs + 1);
+  assert.equal(await pending, false);
+  assert.equal(reader.getCurrentFrame(), -1);
+  assert.match(String(reader.getError()), /timed out/);
+  assertClean(environment, video);
+});
+
+test('an ended video is forced back to the last frame instead of restarting playback', async function () {
+  const environment = createEnvironment();
+  const video = new Video();
+  video.duration = 2;
+  video.currentTimeValue = 2;
+  video.paused = true;
+  video.ended = true;
+  const reader = makeReader(environment, video, new Owner(true));
+  video.presentFrame(59 / 30);
+  const pending = reader.prepare(59, 1);
+  await drainMicrotasks();
+  assert.equal(video.seeking, true);
+  assert.equal(video.currentTimeValue, 59.5 / 30);
+  video.finishSeek();
+  await drainMicrotasks();
+  environment.clock.renderFrame();
+  assert.equal(await pending, true);
+  assert.equal(reader.getCurrentFrame(), 59);
+  assert.equal(video.playCalls, 1);
+  assert.equal(video.currentTimeValue, 59.5 / 30);
+  assertClean(environment, video);
+});
+
+test('destroy during the final frame wait releases the frame callbacks', async function () {
+  const environment = createEnvironment();
+  const video = new Video();
+  video.duration = 2;
+  video.currentTimeValue = 59 / 30;
+  video.paused = false;
+  const owner = new Owner();
+  const reader = makeReader(environment, video, owner);
+  const pending = reader.prepare(59, 1);
+  await drainMicrotasks();
+  assert.ok(video.frameCallbacks.size > 0);
+  reader.onDestroy();
+  assert.equal(await pending, false);
+  assert.equal(reader.getCurrentFrame(), -1);
+  assert.equal(video.frameCallbacks.size, 0);
+  assert.equal(owner.readers.size, 0);
   assertClean(environment, video);
 });
 
@@ -467,6 +622,7 @@ test('destroy settles each outstanding wait and late callbacks cannot use the vi
     assert.equal(reader.getVideo(), null);
     assert.equal(reader.getCurrentFrame(), -1);
     assert.equal(owner.readers.size, 0);
+    assert.equal(video.frameCallbacks.size, 0);
     assertClean(environment, video);
     const playCalls = video.playCalls;
     const pauseCalls = video.pauseCalls;
@@ -499,11 +655,13 @@ test('reader ownership is explicit and external media resources are not revoked'
   assert.equal(environment.wrongOwner.readers.size, 0);
   first.onDestroy();
   assert.equal(external.src, 'https://example.test/external.mp4');
+  assert.equal(external.frameCallbacks.size, 0);
   assert.equal(environment.revokedURLs.length, 0);
   assert.equal(secondOwner.readers.has(second), true);
   second.onDestroy();
   assert.deepEqual(environment.revokedURLs, ['blob:owned-1']);
   assert.equal(environment.videos[0].src, '');
+  assert.equal(environment.videos[0].frameCallbacks.size, 0);
   second.onDestroy();
   assert.equal(environment.revokedURLs.length, 1);
 });
@@ -528,6 +686,7 @@ test('partial video initialization rolls back the owned URL and reader registrat
     assert.equal(owner.readers.size, 0);
     assert.deepEqual(environment.revokedURLs, ['blob:owned-1']);
     assert.equal(environment.videos[0].src, '');
+    assert.equal(environment.videos[0].frameCallbacks.size, 0);
     assertClean(environment, environment.videos[0]);
   }
 });
@@ -539,4 +698,408 @@ test('a destroyed owner is rejected before allocating media resources', async fu
   await assert.rejects(environment.VideoReader.create(new Uint8Array([1]), 100, 100, 30, [], owner), /destroyed owner/);
   assert.equal(environment.videos.length, 0);
   assert.equal(environment.revokedURLs.length, 0);
+});
+
+test('the first tail request waits for metadata before choosing its seek', async function () {
+  for (const duration of [NaN, 0]) {
+    const environment = createEnvironment();
+    const video = new Video();
+    video.duration = duration;
+    video.readyState = 0;
+    video.currentTimeValue = 0;
+    const reader = makeReader(environment, video);
+    const pending = reader.prepare(59, 1);
+    await drainMicrotasks();
+    assert.equal(video.seekCalls, 0);
+    assert.equal(reader.getCurrentFrame(), -1);
+    video.duration = 2;
+    video.readyState = 1;
+    video.emit('loadedmetadata');
+    await drainMicrotasks();
+    assert.equal(video.currentTimeValue, 59.5 / frameRate);
+    video.finishSeek();
+    await drainMicrotasks();
+    environment.clock.renderFrame();
+    assert.equal(await pending, true);
+    assert.equal(reader.getCurrentFrame(), 59);
+    assertClean(environment, video);
+  }
+});
+
+test('metadata waits fail or cancel without preparing the requested tail', async function () {
+  for (const failure of ['timeout', 'error', 'cancel']) {
+    const environment = createEnvironment();
+    const video = new Video();
+    video.duration = NaN;
+    video.readyState = 0;
+    const reader = makeReader(environment, video);
+    const pending = reader.prepare(59, 1);
+    await drainMicrotasks();
+    if (failure === 'timeout') environment.clock.advance(1000);
+    if (failure === 'cancel') reader.cancelPrepare();
+    if (failure === 'error') {
+      video.error = new Error('Metadata failed.');
+      video.emit('error');
+    }
+    assert.equal(await pending, false);
+    assert.equal(video.seekCalls, 0);
+    assert.equal(reader.getCurrentFrame(), -1);
+    assertClean(environment, video);
+  }
+});
+
+test('a tail seek must land inside the requested frame', async function () {
+  for (const landingFrame of [0, 58, 60]) {
+    const environment = createEnvironment();
+    const video = new Video();
+    video.duration = 2;
+    const reader = makeReader(environment, video);
+    const pending = reader.prepare(59, 1);
+    await drainMicrotasks();
+    video.currentTimeValue = landingFrame / frameRate;
+    video.finishSeek();
+    await drainMicrotasks();
+    assert.equal(reader.getCurrentFrame(), -1);
+    assert.equal(environment.clock.frames.size, 0);
+    environment.clock.advance(seekTimeoutMs + 1);
+    assert.equal(await pending, false);
+    assert.equal(reader.presentedTime, -1);
+    assertClean(environment, video);
+  }
+});
+
+test('tail upload failure requires a fresh seek on the same-frame retry', async function () {
+  for (const failure of ['timeout', 'cancel', 'error']) {
+    const environment = createEnvironment();
+    const video = new Video();
+    video.duration = 2;
+    const reader = makeReader(environment, video);
+    const pending = reader.prepare(59, 1);
+    await drainMicrotasks();
+    video.finishSeek();
+    await drainMicrotasks();
+    video.presentFrame(59 / frameRate);
+    if (failure === 'timeout') environment.clock.advance(1000);
+    if (failure === 'cancel') reader.cancelPrepare();
+    if (failure === 'error') {
+      video.error = new Error('Upload failed.');
+      video.emit('error');
+    }
+    assert.equal(await pending, false);
+    video.error = null;
+    assert.equal(reader.presentedTime, -1);
+    assert.equal(reader.getCurrentFrame(), -1);
+    const seekCalls = video.seekCalls;
+    const retry = reader.prepare(59, 1);
+    await drainMicrotasks();
+    assert.equal(video.seekCalls, seekCalls + 1);
+    assert.equal(reader.getCurrentFrame(), -1);
+    video.finishSeek();
+    await drainMicrotasks();
+    environment.clock.renderFrame();
+    assert.equal(await retry, true);
+    assert.equal(reader.getCurrentFrame(), 59);
+    assert.equal(reader.getError(), null);
+    assertClean(environment, video);
+  }
+});
+
+test('a failed tail seek can recover on a same-frame retry', async function () {
+  const environment = createEnvironment();
+  const video = new Video();
+  video.duration = 2;
+  const reader = makeReader(environment, video);
+  assert.equal(await reader.prepare(30, 1), true);
+  const pending = reader.prepare(59, 1);
+  await drainMicrotasks();
+  environment.clock.advance(seekTimeoutMs + 1);
+  assert.equal(await pending, false);
+  assert.equal(reader.getCurrentFrame(), -1);
+  const retry = reader.prepare(59, 1);
+  await drainMicrotasks();
+  video.finishSeek();
+  await drainMicrotasks();
+  environment.clock.renderFrame();
+  assert.equal(await retry, true);
+  assert.equal(reader.getCurrentFrame(), 59);
+  assertClean(environment, video);
+});
+
+test('tail presentation timeout follows the actual playback rate', async function () {
+  for (const rate of [0.25, 0.5, 2]) {
+    const environment = createEnvironment();
+    const video = new Video();
+    video.duration = 2;
+    video.paused = false;
+    video.playbackRate = rate;
+    video.currentTimeValue = 59 / frameRate;
+    const reader = makeReader(environment, video, new Owner(true));
+    const pending = reader.prepare(59, rate);
+    await drainMicrotasks();
+    environment.clock.advance(presentationTimeoutMs / rate - 1);
+    await drainMicrotasks();
+    assert.equal(video.seekCalls, 0);
+    assert.equal(reader.isSought, true);
+    video.presentFrame(59 / frameRate);
+    assert.equal(await pending, true);
+    assert.equal(video.paused, false);
+    assertClean(environment, video);
+  }
+});
+
+test('presentation errors fail immediately and ended events seek without waiting for timeout', async function () {
+  for (const event of ['error', 'ended']) {
+    const environment = createEnvironment();
+    const video = new Video();
+    video.duration = 2;
+    video.paused = false;
+    const reader = makeReader(environment, video, new Owner(true));
+    const pending = reader.prepare(59, 1);
+    await drainMicrotasks();
+    if (event === 'error') video.error = new Error('Presentation failed.');
+    else video.ended = true;
+    video.emit(event);
+    await drainMicrotasks();
+    if (event === 'error') {
+      assert.equal(await pending, false);
+      assert.equal(reader.getError(), video.error);
+      assert.equal(video.seekCalls, 0);
+    } else {
+      assert.equal(video.seeking, true);
+      video.finishSeek();
+      await drainMicrotasks();
+      environment.clock.renderFrame();
+      assert.equal(await pending, true);
+      assert.equal(video.currentTimeValue, 59.5 / frameRate);
+      assert.equal(video.paused, false);
+    }
+    assertClean(environment, video);
+  }
+});
+
+test('an already presented tail does not seek or block playback', async function () {
+  const environment = createEnvironment();
+  const video = new Video();
+  video.duration = 2;
+  video.paused = false;
+  video.currentTimeValue = 59 / frameRate;
+  const reader = makeReader(environment, video, new Owner(true));
+  video.presentFrame(59 / frameRate);
+  assert.equal(await reader.prepare(59, 1), true);
+  assert.equal(video.seekCalls, 0);
+  assert.equal(reader.isSought, false);
+  assertClean(environment, video);
+});
+
+test('iPhone keeps its existing compensated tail path', async function () {
+  const environment = createEnvironment({ IPHONE: true, SAFARI_OR_IOS_WEBVIEW: true });
+  const video = new Video();
+  video.duration = 2;
+  video.currentTimeValue = 59 / frameRate;
+  const reader = makeReader(environment, video);
+  assert.equal(await reader.prepare(59, 1), true);
+  assert.equal(video.seekCalls, 0);
+  assertClean(environment, video);
+});
+
+test('browsers without frame callbacks preserve the ordinary tail path outside Safari', async function () {
+  for (const safari of [false, true]) {
+    const environment = createEnvironment({ SAFARI_OR_IOS_WEBVIEW: safari });
+    const video = new Video();
+    video.duration = 2;
+    video.currentTimeValue = 59 / frameRate;
+    video.requestVideoFrameCallback = undefined;
+    const reader = makeReader(environment, video);
+    const pending = reader.prepare(59, 1);
+    await drainMicrotasks();
+    if (safari) {
+      assert.equal(video.seeking, true);
+      video.finishSeek();
+      await drainMicrotasks();
+      environment.clock.renderFrame();
+    }
+    assert.equal(await pending, true);
+    assert.equal(video.seekCalls, safari ? 1 : 0);
+    assertClean(environment, video);
+  }
+});
+
+test('out-of-range frames fail without seeking to ended media', async function () {
+  const environment = createEnvironment();
+  const video = new Video();
+  video.duration = 2;
+  const reader = makeReader(environment, video);
+  assert.equal(await reader.prepare(60, 1), false);
+  assert.equal(video.seekCalls, 0);
+  assert.equal(reader.getCurrentFrame(), -1);
+  assert.match(String(reader.getError()), /outside the media duration/);
+  assertClean(environment, video);
+});
+
+test('static ranges covering the tail still verify its presentation', async function () {
+  const environment = createEnvironment();
+  const video = new Video();
+  video.duration = 2;
+  const reader = makeReader(environment, video, new Owner(), [{ start: 50, end: 60 }]);
+  const pending = reader.prepare(59, 1);
+  await drainMicrotasks();
+  video.finishSeek();
+  await drainMicrotasks();
+  environment.clock.renderFrame();
+  assert.equal(await pending, true);
+  assert.equal(reader.getCurrentFrame(), 59);
+  assertClean(environment, video);
+});
+
+test('a completed animation callback cancelled before commit does not mark the tail as presented', async function () {
+  const environment = createEnvironment();
+  const video = new Video();
+  video.duration = 2;
+  const reader = makeReader(environment, video);
+  const pending = reader.prepare(59, 1);
+  await drainMicrotasks();
+  video.finishSeek();
+  await drainMicrotasks();
+  environment.clock.renderFrame();
+  reader.cancelPrepare();
+  assert.equal(await pending, false);
+  assert.equal(reader.presentedTime, -1);
+  const retry = reader.prepare(59, 1);
+  await drainMicrotasks();
+  assert.equal(video.seekCalls, 2);
+  video.finishSeek();
+  await drainMicrotasks();
+  environment.clock.renderFrame();
+  assert.equal(await retry, true);
+  assertClean(environment, video);
+});
+
+test('Safari without frame callbacks invalidates a previously forced tail when seeking elsewhere', async function () {
+  const environment = createEnvironment({ SAFARI_OR_IOS_WEBVIEW: true });
+  const video = new Video();
+  video.duration = 2;
+  video.autoSeek = true;
+  video.requestVideoFrameCallback = undefined;
+  const reader = makeReader(environment, video);
+  const first = reader.prepare(59, 1);
+  await drainMicrotasks();
+  environment.clock.renderFrame();
+  assert.equal(await first, true);
+  assert.equal(await reader.prepare(30, 1), true);
+  const seekCalls = video.seekCalls;
+  const retry = reader.prepare(59, 1);
+  await drainMicrotasks();
+  assert.equal(video.seekCalls, seekCalls + 1);
+  assert.equal(reader.getCurrentFrame(), 30);
+  environment.clock.renderFrame();
+  assert.equal(await retry, true);
+  assertClean(environment, video);
+});
+
+test('playback rate boundaries use the production constants', async function () {
+  const environment = createEnvironment();
+  const video = new Video();
+  const reader = makeReader(environment, video);
+  for (const rate of [0.01, 10]) {
+    assert.equal(await reader.prepare(30, rate), true);
+    assert.equal(video.playbackRate, rate < 1
+      ? constantExports.VIDEO_PLAYBACK_RATE_MIN
+      : constantExports.VIDEO_PLAYBACK_RATE_MAX);
+  }
+  assertClean(environment, video);
+});
+
+test('an existing media error cannot take the already presented tail fast path', async function () {
+  const environment = createEnvironment();
+  const video = new Video();
+  video.duration = 2;
+  video.currentTimeValue = 59 / frameRate;
+  const reader = makeReader(environment, video);
+  video.presentFrame(59 / frameRate);
+  video.error = new Error('Media is unavailable.');
+  assert.equal(await reader.prepare(59, 1), false);
+  assert.equal(reader.getError(), video.error);
+  assert.equal(reader.getCurrentFrame(), -1);
+  assert.equal(video.seekCalls, 0);
+  assertClean(environment, video);
+});
+
+test('tail seek accepts frame 123 at its rounded boundary and midpoint', async function () {
+  const targetFrame = 123;
+  assert.ok((targetFrame / frameRate) * frameRate < targetFrame);
+  for (const landingFrame of [targetFrame, targetFrame + 0.5]) {
+    const environment = createEnvironment();
+    const video = new Video();
+    video.duration = (targetFrame + 1) / frameRate;
+    const reader = makeReader(environment, video);
+    const pending = reader.prepare(targetFrame, 1);
+    await drainMicrotasks();
+    video.currentTimeValue = landingFrame / frameRate;
+    video.finishSeek();
+    await drainMicrotasks();
+    environment.clock.renderFrame();
+    environment.clock.advance(seekTimeoutMs + 1);
+    assert.equal(await pending, true);
+    assert.equal(reader.getCurrentFrame(), targetFrame);
+    assert.equal(reader.presentedFrame(), targetFrame);
+    assert.equal(reader.getError(), null);
+    assertClean(environment, video);
+  }
+});
+
+test('an already presented frame 123 takes the tail fast path despite boundary rounding', async function () {
+  const targetFrame = 123;
+  const environment = createEnvironment();
+  const video = new Video();
+  video.duration = (targetFrame + 1) / frameRate;
+  video.currentTimeValue = targetFrame / frameRate;
+  const reader = makeReader(environment, video);
+  video.presentFrame(targetFrame / frameRate);
+  assert.equal(reader.presentedFrame(), targetFrame);
+  assert.equal(await reader.prepare(targetFrame, 1), true);
+  assert.equal(video.seekCalls, 0);
+  assert.equal(reader.isSought, false);
+  assertClean(environment, video);
+});
+
+test('frame 123 presentation completes the pending tail wait despite boundary rounding', async function () {
+  const targetFrame = 123;
+  const environment = createEnvironment();
+  const video = new Video();
+  video.duration = (targetFrame + 1) / frameRate;
+  video.currentTimeValue = targetFrame / frameRate;
+  video.paused = false;
+  const reader = makeReader(environment, video, new Owner(true));
+  const pending = reader.prepare(targetFrame, 1);
+  await drainMicrotasks();
+  video.presentFrame((targetFrame - 1) / frameRate);
+  await drainMicrotasks();
+  assert.equal(reader.getCurrentFrame(), -1);
+  video.presentFrame(targetFrame / frameRate);
+  await drainMicrotasks();
+  assert.equal(reader.getCurrentFrame(), targetFrame);
+  assert.equal(await pending, true);
+  assert.equal(video.seekCalls, 0);
+  assertClean(environment, video);
+});
+
+test('frame 123 tail seek still rejects neighboring frames beyond rounding tolerance', async function () {
+  const targetFrame = 123;
+  for (const landingFrame of [122, 122.5, 123 - 0.0001, 124, 124.5]) {
+    const environment = createEnvironment();
+    const video = new Video();
+    video.duration = (targetFrame + 1) / frameRate;
+    const reader = makeReader(environment, video);
+    const pending = reader.prepare(targetFrame, 1);
+    await drainMicrotasks();
+    video.currentTimeValue = landingFrame / frameRate;
+    video.finishSeek();
+    await drainMicrotasks();
+    assert.equal(environment.clock.frames.size, 0);
+    assert.equal(reader.getCurrentFrame(), -1);
+    environment.clock.advance(seekTimeoutMs + 1);
+    assert.equal(await pending, false);
+    assert.match(String(reader.getError()), /timed out/);
+    assertClean(environment, video);
+  }
 });

@@ -16,26 +16,40 @@
 //
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
-#include "MetalTestSupport.h"
-#include "base/utils/Log.h"
-#include "core/AtlasManager.h"
-#include "rendering/gpu/Devices.h"
-#include "tgfx/gpu/Context.h"
+#include "utils/PAGXTestUtils.h"
+#include <cmath>
+#include "pagx/PAGScene.h"
+#include "pagx/PAGSurface.h"
+#include "pagx/PAGXDocument.h"
+#include "tgfx/core/Bitmap.h"
+#include "utils/TestUtils.h"
 
 namespace pag {
-bool ResetMetalAtlasForComparison() {
-  DeviceLockScope scope(Devices::MakeDefault());
-  if (!scope) {
-    LOGE("ResetMetalAtlasForComparison: failed to create or lock the Metal device.");
-    return false;
+
+tgfx::Bitmap RenderTargetView(const std::shared_ptr<pagx::PAGXDocument>& document) {
+  auto scene = pagx::PAGScene::Make(document);
+  EXPECT_NE(scene, nullptr);
+  if (scene == nullptr) {
+    return {};
   }
-  auto context = scope.context();
-  context->flushAndSubmit(true);
-  // Test-only workaround matching tgfx's ContextScope: Linear glyph sampling can change pixels
-  // with atlas placement. Clear history for independent baselines, not for reuse behavior tests.
-  // This does not fix production sampling. Replace the private AtlasManager dependency when tgfx
-  // provides a supported test-reset API with equivalent isolation semantics.
-  context->atlasManager()->releaseAll();
-  return true;
+  auto outputBounds = scene->getOutputBounds();
+  EXPECT_TRUE(outputBounds.has_value());
+  if (!outputBounds.has_value()) {
+    return {};
+  }
+  int width = static_cast<int>(ceilf(outputBounds->width));
+  int height = static_cast<int>(ceilf(outputBounds->height));
+  auto surface = pagx::PAGSurface::MakeOffscreen(width, height);
+  EXPECT_NE(surface, nullptr);
+  if (surface == nullptr) {
+    return {};
+  }
+  bool drawn = scene->draw(surface);
+  EXPECT_TRUE(drawn);
+  if (!drawn) {
+    return {};
+  }
+  return MakeSnapshot(surface);
 }
+
 }  // namespace pag
