@@ -32,6 +32,7 @@
 #include "pagx/html/animation/HTMLAnimationChannelTypes.h"
 #include "pagx/html/animation/HTMLAnimationCssParts.h"
 #include "pagx/html/animation/HTMLAnimationDomIndex.h"
+#include "pagx/html/animation/HTMLAnimationRepeaterCss.h"
 #include "pagx/html/animation/HTMLAnimationTiming.h"
 #include "pagx/html/animation/HTMLAnimationTransformCss.h"
 #include "pagx/nodes/Animation.h"
@@ -87,12 +88,15 @@ using html_animation::AppendCssDecl;
 using html_animation::AppendTransformPart;
 using html_animation::BodyTagIndex;
 using html_animation::BuildAnimatedTagIndex;
+using html_animation::BuildAnimationShorthand;
 using html_animation::BuildTagIndex;
 using html_animation::BundleChannelSet;
 using html_animation::BundleElement;
 using html_animation::BundleTimingInfo;
 using html_animation::ComputeBundleTiming;
 using html_animation::DomTargetBundle;
+using html_animation::EmitOnePoseTrack;
+using html_animation::EmitRepeaterScaleTracks;
 using html_animation::EmitTransformCssAtFrame;
 using html_animation::EvalBoolChannel;
 using html_animation::EvalColorChannel;
@@ -108,12 +112,14 @@ using html_animation::FilterChannelSlot;
 using html_animation::FindBundleElementsForNode;
 using html_animation::FindElementEnd;
 using html_animation::FindEnclosingSvgStart;
+using html_animation::FormatPercent;
 using html_animation::IsHoldInterpolation;
 using html_animation::IsPoseComponentRole;
 using html_animation::IsRepeaterRole;
 using html_animation::LookupChannelRole;
 using html_animation::MatrixAngleState;
 using html_animation::PausedPoseFrame;
+using html_animation::PoseTrackOutput;
 using html_animation::ReadTagName;
 using html_animation::SegmentEasing;
 using html_animation::SegmentEasingBetween;
@@ -389,15 +395,6 @@ bool ResidualWrapperAvailable(
     const std::string& id) {
   auto it = facts.find(id);
   return it != facts.end() && it->second.tagName == "div" && it->second.inlineAbsolute;
-}
-
-std::string FormatPercent(Frame time, Frame duration) {
-  if (duration <= 0) {
-    return "0%";
-  }
-  float pct = static_cast<float>(time) * 100.0f / static_cast<float>(duration);
-  pct = std::clamp(pct, 0.0f, 100.0f);
-  return CssFloatToString(pct) + "%";
 }
 
 bool ParsePointChannelName(const std::string& name, size_t& outIndex, bool& outIsX) {
@@ -2321,46 +2318,6 @@ std::string MakeSafeKeyframesName(const std::string& domId, int animIndex) {
   return kfName;
 }
 
-std::string BuildAnimationShorthand(const Animation* anim, const std::string& kfName,
-                                    const BundleTimingInfo& timing, int64_t evalOffsetFrames,
-                                    bool compositionMount = false) {
-  float durationSec = static_cast<float>(timing.effectiveDuration) / anim->frameRate;
-  // The shorthand stays linear and every stop declares its own curve, so a rule mixing an eased
-  // segment with a sampled one cannot ease a stop twice or lose the curve of the segment it did not
-  // sample.
-  std::string shorthand = kfName + " " + CssFloatToString(durationSec) + "s linear";
-
-  int64_t totalDelayFrames = evalOffsetFrames + static_cast<int64_t>(timing.bundleShiftFrames);
-  if (compositionMount && anim->loop != LoopMode::Once) {
-    // PAGX folds (elapsed - offset) into the playback period from t=0, even for positive
-    // offsets. A negative CSS delay starts at that same phase instead of freezing during a
-    // positive CSS delay. PingPong's period includes the backward leg.
-    int64_t period =
-        static_cast<int64_t>(anim->duration) * (anim->loop == LoopMode::PingPong ? 2 : 1);
-    if (period > 0) {
-      int64_t offset = totalDelayFrames % period;
-      int64_t phase = ((period - offset) % period + period) % period;
-      totalDelayFrames = -phase;
-    }
-  }
-  if (totalDelayFrames != 0) {
-    float delaySec = static_cast<float>(totalDelayFrames) / anim->frameRate;
-    shorthand += " " + CssFloatToString(delaySec) + "s";
-  }
-
-  if (anim->loop == LoopMode::Loop) {
-    shorthand += (timing.bundleShiftFrames > 0) ? " infinite both" : " infinite";
-  } else if (anim->loop == LoopMode::PingPong) {
-    shorthand +=
-        (timing.bundleShiftFrames > 0) ? " infinite alternate both" : " infinite alternate";
-  } else {
-    // PAGX shows the first key value while the evaluationOffset delay elapses, which maps to the
-    // backwards fill; the forwards fill keeps the last value after playback ends.
-    shorthand += " 1 both";
-  }
-  return shorthand;
-}
-
 // A duplicated key time is a jump: one registered property cannot express it through the stops this
 // step writes, so such a channel keeps the per-stop path (which pins the held value separately).
 bool HasStrictlyIncreasingKeys(const Channel* channel) {
@@ -2378,17 +2335,6 @@ bool HasStrictlyIncreasingKeys(const Channel* channel) {
   }
   return true;
 }
-
-// One registered custom property per scalar pose channel, composed by a single `transform`: each
-// axis keeps its own keys and its own per-segment easing, which one `transform` keyframe cannot
-// express (a stop's timing function covers every property in its rule, so two axes with different
-// curves had to be sampled onto shared stops). This is step one of the per-channel model and covers
-// a layer's own translation only.
-struct PoseTrackOutput {
-  std::string css = {};
-  std::vector<std::string> shorthands = {};
-  std::map<std::string, std::string> vars = {};
-};
 
 // True when every channel the bundle drives is one of a layer's two translation axes. The route is
 // chosen from the source objects, before any stop text exists, so a rule that also drives a
@@ -2429,121 +2375,8 @@ bool IsPureTranslationBundle(PAGXDocument& doc, const DomTargetBundle& bundle) {
   return sawAxis;
 }
 
-// One axis track's CSS: the registered property's keyframes plus the shorthand that plays it. Keys
-// that do not cover the window hold their first and last value outside the key range, so the edges
-// get an explicit stop; without one the browser falls back to the element's static `transform`.
-void EmitOnePoseTrack(PoseTrackOutput& out, const std::string& kfName, const std::string& varName,
-                      const Channel* channel, float baseValue, const BundleTimingInfo& timing,
-                      const Animation* anim, int64_t evalOffset, bool compositionScoped) {
-  const auto& keys = static_cast<const TypedChannel<float>*>(channel)->keyframes;
-  std::string trackStops = {};
-  if (keys.front().time > timing.bundleShiftFrames) {
-    trackStops +=
-        "  0% { " + varName + ": " + CssFloatToString(keys.front().value - baseValue) + "px; }\n";
-  }
-  for (size_t i = 0; i < keys.size(); ++i) {
-    Frame relTime =
-        (keys[i].time >= timing.bundleShiftFrames) ? (keys[i].time - timing.bundleShiftFrames) : 0;
-    std::string decl = varName + ": " + CssFloatToString(keys[i].value - baseValue) + "px";
-    if (i + 1 < keys.size()) {
-      SegmentEasing seg = SegmentEasingBetween(keys[i], keys[i + 1]);
-      if (seg.type != KeyframeInterpolationType::Linear) {
-        decl += "; animation-timing-function: " + seg.toCss();
-      }
-    }
-    trackStops += "  " + FormatPercent(relTime, timing.effectiveDuration) + " { " + decl + "; }\n";
-  }
-  if (keys.back().time < timing.bundleShiftFrames + timing.effectiveDuration) {
-    trackStops +=
-        "  100% { " + varName + ": " + CssFloatToString(keys.back().value - baseValue) + "px; }\n";
-  }
-  out.css += "@keyframes " + kfName + " {\n" + trackStops + "}\n";
-  out.vars[varName] = "<length>";
-  out.shorthands.push_back(
-      BuildAnimationShorthand(anim, kfName, timing, evalOffset, compositionScoped));
-}
-
 // Emits the per-axis tracks for a pure translation. The caller has already accepted the rule through
 // IsPureTranslationBundle, so no other property can be lost by building tracks instead of stops.
-// Emits the registered variables a repeater copy raises to its own exponent. The variable carries the
-// authored scale keys and their per-segment curves, so the copy's `pow(var(...), <exponent>)` needs
-// no stops of its own beyond the keys the animation already has.
-bool EmitRepeaterScaleTracks(const BundleChannelSet& chSet, const BundleTimingInfo& timing,
-                             int64_t evalOffset, bool compositionScoped, const Animation* anim,
-                             bool emitDefinitions, std::string& keyframesCss,
-                             std::vector<std::string>& animDeclsOut,
-                             std::map<std::string, std::string>& registeredVars,
-                             std::map<std::string, std::string>& registeredVarInitials) {
-  if (chSet.repeaterScaleVarX.empty() && chSet.repeaterScaleVarY.empty() &&
-      chSet.repeaterOffsetVar.empty() && chSet.repeaterRotationVar.empty()) {
-    return false;
-  }
-  // A paused mount holds one pose. A registered variable keeps advancing with the document clock, so
-  // the frozen path is the numeric one.
-  if (chSet.pausedFrame >= 0) {
-    return false;
-  }
-  const Repeater* rep = chSet.repeaterTarget;
-  const float repScaleX = rep != nullptr ? rep->scale.x : 1.0f;
-  const float repScaleY = rep != nullptr ? rep->scale.y : 1.0f;
-  const float repOffset = rep != nullptr ? rep->offset : 0.0f;
-  const float repRotation = rep != nullptr ? rep->rotation : 0.0f;
-  const Channel* axes[] = {chSet.repeaterScaleXCh, chSet.repeaterScaleYCh, chSet.repeaterOffsetCh,
-                           chSet.repeaterRotationCh};
-  const std::string names[] = {chSet.repeaterScaleVarX, chSet.repeaterScaleVarY,
-                               chSet.repeaterOffsetVar, chSet.repeaterRotationVar};
-  bool emitted = false;
-  std::string css = {};
-  for (int axis = 0; axis < 4; ++axis) {
-    const Channel* channel = axes[axis];
-    if (channel == nullptr || names[axis].empty()) {
-      continue;
-    }
-    const auto& keys = static_cast<const TypedChannel<float>*>(channel)->keyframes;
-    if (keys.empty()) {
-      continue;
-    }
-    const std::string kfName = names[axis].substr(2) + "_kf";
-    std::string stops = {};
-    if (keys.front().time > timing.bundleShiftFrames) {
-      stops += "  0% { " + names[axis] + ": " + CssFloatToString(keys.front().value) + "; }\n";
-    }
-    for (size_t i = 0; i < keys.size(); ++i) {
-      Frame relTime = (keys[i].time >= timing.bundleShiftFrames)
-                          ? (keys[i].time - timing.bundleShiftFrames)
-                          : 0;
-      std::string decl = names[axis] + ": " + CssFloatToString(keys[i].value);
-      if (i + 1 < keys.size()) {
-        SegmentEasing seg = SegmentEasingBetween(keys[i], keys[i + 1]);
-        if (seg.type != KeyframeInterpolationType::Linear) {
-          decl += "; animation-timing-function: " + seg.toCss();
-        }
-      }
-      stops += "  " + FormatPercent(relTime, timing.effectiveDuration) + " { " + decl + "; }\n";
-    }
-    if (keys.back().time < timing.bundleShiftFrames + timing.effectiveDuration) {
-      stops += "  100% { " + names[axis] + ": " + CssFloatToString(keys.back().value) + "; }\n";
-    }
-    if (emitDefinitions) {
-      css += "@keyframes " + kfName + " {\n" + stops + "}\n";
-      registeredVars[names[axis]] = "<number>";
-      // The authored value is what the element shows outside the animated window.
-      const float authored = axis == 0   ? repScaleX
-                             : axis == 1 ? repScaleY
-                             : axis == 2 ? repOffset
-                                         : repRotation;
-      registeredVarInitials[names[axis]] = CssFloatToString(authored);
-    }
-    // Every copy runs the same variable animation; only its definition is emitted once.
-    animDeclsOut.push_back(
-        BuildAnimationShorthand(anim, kfName, timing, evalOffset, compositionScoped));
-    emitted = true;
-  }
-  if (emitted) {
-    keyframesCss += css;
-  }
-  return emitted;
-}
 
 bool EmitPoseTrackRules(const DomTargetBundle& bundle, const BundleChannelSet& chSet,
                         const BundleTimingInfo& timing, const std::string& tagName, bool singleRule,
@@ -4013,246 +3846,87 @@ std::string EmitBundleKeyframeStops(const DomTargetBundle& bundle, const BundleC
 
 namespace html_animation {
 
-namespace {
-
-// Every Repeater channel of this bundle evaluated at `t`, on top of the authored pose.
-RepeaterValues EvaluateRepeaterValues(const BundleChannelSet& chSet, Frame t, const Repeater* rep) {
-  RepeaterValues values = RepeaterValuesFrom(rep);
-  values.rotation = EvalFloatChannel(chSet.repeaterRotationCh, t, rep->rotation);
-  values.startAlpha = EvalFloatChannel(chSet.repeaterStartAlphaCh, t, rep->startAlpha);
-  values.endAlpha = EvalFloatChannel(chSet.repeaterEndAlphaCh, t, rep->endAlpha);
-  values.offset = EvalFloatChannel(chSet.repeaterOffsetCh, t, rep->offset);
-  values.positionX = EvalFloatChannel(chSet.repeaterPositionXCh, t, rep->position.x);
-  values.positionY = EvalFloatChannel(chSet.repeaterPositionYCh, t, rep->position.y);
-  values.scaleX = EvalFloatChannel(chSet.repeaterScaleXCh, t, rep->scale.x);
-  values.scaleY = EvalFloatChannel(chSet.repeaterScaleYCh, t, rep->scale.y);
-  values.anchorX = EvalFloatChannel(chSet.repeaterAnchorXCh, t, rep->anchor.x);
-  values.anchorY = EvalFloatChannel(chSet.repeaterAnchorYCh, t, rep->anchor.y);
-  return values;
+std::string FormatPercent(Frame time, Frame duration) {
+  if (duration <= 0) {
+    return "0%";
+  }
+  float pct = static_cast<float>(time) * 100.0f / static_cast<float>(duration);
+  pct = std::clamp(pct, 0.0f, 100.0f);
+  return CssFloatToString(pct) + "%";
 }
 
-// How many copies exist at this frame, which copy this bundle paints, and how much of that copy the
-// authored `copies` value covers.
-struct CopyCoverage {
-  int count = 0;
-  int index = 0;
-  int copyIndex = 0;
-  float frac = 0.0f;
-};
+std::string BuildAnimationShorthand(const Animation* anim, const std::string& kfName,
+                                    const BundleTimingInfo& timing, int64_t evalOffsetFrames,
+                                    bool compositionMount) {
+  float durationSec = static_cast<float>(timing.effectiveDuration) / anim->frameRate;
+  // The shorthand stays linear and every stop declares its own curve, so a rule mixing an eased
+  // segment with a sampled one cannot ease a stop twice or lose the curve of the segment it did not
+  // sample.
+  std::string shorthand = kfName + " " + CssFloatToString(durationSec) + "s linear";
 
-CopyCoverage ResolveCopyIndexAndCoverage(const BundleChannelSet& chSet, Frame t,
-                                         const Repeater* rep) {
-  CopyCoverage coverage = {};
-  float copiesValue = EvalFloatChannel(chSet.repeaterCopiesCh, t, rep->copies);
-  // A non-finite key would make the copy count meaningless (and the cast undefined); the static
-  // path already treats such an authored value as "no copies", so the frame does the same.
-  copiesValue = std::isfinite(copiesValue) ? std::max(copiesValue, 0.0f) : 0.0f;
-  coverage.count = static_cast<int>(std::ceil(copiesValue));
-  coverage.frac = copiesValue - std::floor(copiesValue);
-  coverage.index = chSet.repeaterIndex;
-  coverage.copyIndex = (rep->order == RepeaterOrder::AboveOriginal)
-                           ? coverage.index
-                           : (coverage.count - 1 - coverage.index);
-  return coverage;
-}
-
-// The copy's opacity, as a number unless the offset animates: then the normalized index - and its
-// clamp - have to follow the variable, so the whole ramp becomes a `calc()`.
-std::string BuildCopyOpacity(const DomTargetBundle& bundle, const BundleChannelSet& chSet,
-                             const RepeaterValues& values, const CopyCoverage& coverage) {
-  float alpha = 0.0f;
-  std::string alphaCss = {};
-  if (coverage.index < coverage.count) {
-    alpha = 1.0f;
-    if (bundle.repeaterApplyDecay) {
-      float denom = std::max(static_cast<float>(coverage.count), 1.0f);
-      float np =
-          std::clamp((static_cast<float>(coverage.copyIndex) + values.offset) / denom, 0.0f, 1.0f);
-      alpha *= values.startAlpha + (values.endAlpha - values.startAlpha) * np;
-    }
-    if (coverage.copyIndex == coverage.count - 1 && coverage.frac > 0.0f && coverage.frac < 1.0f) {
-      // The trailing copy is only partially there.
-      alpha *= coverage.frac;
+  int64_t totalDelayFrames = evalOffsetFrames + static_cast<int64_t>(timing.bundleShiftFrames);
+  if (compositionMount && anim->loop != LoopMode::Once) {
+    // PAGX folds (elapsed - offset) into the playback period from t=0, even for positive
+    // offsets. A negative CSS delay starts at that same phase instead of freezing during a
+    // positive CSS delay. PingPong's period includes the backward leg.
+    int64_t period =
+        static_cast<int64_t>(anim->duration) * (anim->loop == LoopMode::PingPong ? 2 : 1);
+    if (period > 0) {
+      int64_t offset = totalDelayFrames % period;
+      int64_t phase = ((period - offset) % period + period) % period;
+      totalDelayFrames = -phase;
     }
   }
-  if (!chSet.repeaterOffsetVar.empty() && chSet.pausedFrame < 0 && bundle.repeaterApplyDecay &&
-      coverage.index < coverage.count) {
-    // The offset moves, so the normalized index - and its clamp - have to follow it. CSS evaluates
-    // the same `clamp()`, so the bend stays where the runtime puts it instead of being smoothed
-    // over by two interpolated endpoints.
-    const float denom = std::max(static_cast<float>(coverage.count), 1.0f);
-    std::string curve = "calc((var(" + chSet.repeaterOffsetVar + ") + " +
-                        CssFloatToString(static_cast<float>(coverage.copyIndex)) + ") / " +
-                        CssFloatToString(denom) + ")";
-    // `start + (end - start) * t` with a negative slope reads as a subtraction: printing
-    // `1 + (-0.7) * t` keeps the same value but hides which number is the start and which the
-    // step, which is the part a reader has to check by hand.
-    const float slope = values.endAlpha - values.startAlpha;
-    std::string expr = CssFloatToString(values.startAlpha) + (slope < 0.0f ? " - " : " + ") +
-                       CssFloatToString(std::fabs(slope)) + " * clamp(0, " + curve + ", 1)";
-    if (coverage.copyIndex == coverage.count - 1 && coverage.frac > 0.0f && coverage.frac < 1.0f) {
-      expr = "(" + expr + ") * " + CssFloatToString(coverage.frac);
-    }
-    alphaCss = "calc(" + expr + ")";
+  if (totalDelayFrames != 0) {
+    float delaySec = static_cast<float>(totalDelayFrames) / anim->frameRate;
+    shorthand += " " + CssFloatToString(delaySec) + "s";
   }
-  return alphaCss.empty() ? CssFloatToString(alpha) : alphaCss;
-}
 
-// Which parts of the pose ride a registered variable instead of a per-frame number.
-struct RepeaterProgress {
-  bool scaleFromVar = false;
-  bool offsetFromVar = false;
-  bool rotationFromVar = false;
-  std::string offsetVar = {};
-};
-
-RepeaterProgress BuildRepeaterProgress(const BundleChannelSet& chSet, RepeaterValues& values,
-                                       std::string& decls) {
-  RepeaterProgress progress = {};
-  // A paused mount evaluates every stop at the frame it holds, so the numeric form is the frozen
-  // one; a variable would keep advancing with the document clock.
-  const bool variablePose = chSet.pausedFrame < 0;
-  progress.scaleFromVar =
-      variablePose && (!chSet.repeaterScaleVarX.empty() || !chSet.repeaterScaleVarY.empty());
-  progress.offsetFromVar = variablePose && !chSet.repeaterOffsetVar.empty();
-  progress.rotationFromVar = variablePose && !chSet.repeaterRotationVar.empty();
-  if (progress.scaleFromVar || progress.offsetFromVar || progress.rotationFromVar) {
-    // The anchor leaves the matrix: `transform-origin` applies the same conjugation, and the
-    // emitted functions stay linear in the variables.
-    values.anchorX = 0.0f;
-    values.anchorY = 0.0f;
-    if (!FloatNearlyZero(chSet.repeaterOrigin.x) || !FloatNearlyZero(chSet.repeaterOrigin.y)) {
-      AppendCssDecl(decls, "transform-origin",
-                    CssFloatToString(chSet.repeaterOrigin.x) + "px " +
-                        CssFloatToString(chSet.repeaterOrigin.y) + "px");
-    }
-  }
-  progress.offsetVar =
-      progress.offsetFromVar ? "var(" + chSet.repeaterOffsetVar + ")" : std::string();
-  return progress;
-}
-
-// `prog = index + offset(t)`: the rigid part is linear in the same variable the exponent uses, so it
-// is written as a `calc()` over it instead of a per-frame number.
-std::string FormatRepeaterAxis(float per, int index, float offset, const std::string& offsetVar,
-                               bool offsetFromVar) {
-  if (offsetFromVar) {
-    std::string expr = CssFloatToString(per * static_cast<float>(index)) + "px";
-    if (!FloatNearlyZero(per)) {
-      expr += " + " + offsetVar + " * " + CssFloatToString(per) + "px";
-    }
-    return "calc(" + expr + ")";
-  }
-  return CssFloatToString(per * (static_cast<float>(index) + offset)) + "px";
-}
-
-// The copy's transform function list, built either from the registered variables or from the
-// numeric matrix of this frame.
-std::string BuildCopyTransform(const Repeater* rep, const BundleChannelSet& chSet,
-                               RepeaterValues& values, const CopyCoverage& coverage,
-                               const RepeaterProgress& progress) {
-  std::string css = {};
-  if (progress.scaleFromVar || progress.offsetFromVar || progress.rotationFromVar) {
-    if (!FloatNearlyZero(values.positionX) || !FloatNearlyZero(values.positionY)) {
-      css = "translate(" +
-            FormatRepeaterAxis(values.positionX, coverage.copyIndex, values.offset,
-                               progress.offsetVar, progress.offsetFromVar) +
-            ", " +
-            FormatRepeaterAxis(values.positionY, coverage.copyIndex, values.offset,
-                               progress.offsetVar, progress.offsetFromVar) +
-            ")";
-    }
-    // A copy whose angle is identically zero needs no `rotate()` at all: `rotate(var * 0deg)` would
-    // only add an identity function to every stop.
-    const bool rotationMatters =
-        progress.rotationFromVar
-            ? (static_cast<float>(coverage.copyIndex) != 0.0f || progress.offsetFromVar)
-            : !FloatNearlyZero(values.rotation *
-                               (static_cast<float>(coverage.copyIndex) + values.offset));
-    if (rotationMatters) {
-      // `rotation(t) * (index + offset)`: with one of the two moving this stays linear, and the
-      // other is folded in as a constant factor. Emitting the angle as a `calc()` also keeps a full
-      // turn continuous - a decomposed matrix would report 0 degrees at both ends.
-      const std::string angle =
-          progress.rotationFromVar
-              ? "calc(var(" + chSet.repeaterRotationVar + ") * " +
-                    CssFloatToString(static_cast<float>(coverage.copyIndex)) + "deg)"
-              : "calc(" +
-                    CssFloatToString(values.rotation * static_cast<float>(coverage.copyIndex)) +
-                    "deg" +
-                    (FloatNearlyZero(values.rotation)
-                         ? std::string()
-                         : " + " + progress.offsetVar + " * " + CssFloatToString(values.rotation) +
-                               "deg") +
-                    ")";
-      css += (css.empty() ? std::string() : " ") + "rotate(" + angle + ")";
-    }
+  if (anim->loop == LoopMode::Loop) {
+    shorthand += (timing.bundleShiftFrames > 0) ? " infinite both" : " infinite";
+  } else if (anim->loop == LoopMode::PingPong) {
+    shorthand +=
+        (timing.bundleShiftFrames > 0) ? " infinite alternate both" : " infinite alternate";
   } else {
-    if (progress.scaleFromVar) {
-      // The scale is a registered variable raised to this copy's constant exponent, so the numeric
-      // matrix carries the rigid part only and the browser computes `pow(scale, index)` itself.
-      values.scaleX = 1.0f;
-      values.scaleY = 1.0f;
-    }
-    Matrix m = BuildRepeaterCopyMatrixAtProg(
-        rep, static_cast<float>(coverage.copyIndex) + values.offset, values);
-    css = MatrixTransformToCSS(m);
+    // PAGX shows the first key value while the evaluationOffset delay elapses, which maps to the
+    // backwards fill; the forwards fill keeps the last value after playback ends.
+    shorthand += " 1 both";
   }
-  return css;
+  return shorthand;
 }
 
-// The exponential scale: `pow(authored, prog)` per copy, either as registered variables or as the
-// constant a non-animating scale still applies.
-void AppendScaleExpression(std::string& css, const BundleChannelSet& chSet,
-                           const RepeaterValues& values, const CopyCoverage& coverage,
-                           const RepeaterProgress& progress) {
-  if (progress.scaleFromVar) {
-    const std::string exponent =
-        progress.offsetFromVar ? "calc(" + progress.offsetVar + " + " +
-                                     CssFloatToString(static_cast<float>(coverage.copyIndex)) + ")"
-                               : CssFloatToString(chSet.repeaterScaleExponent);
-    std::string expr = "scale(";
-    expr += chSet.repeaterScaleVarX.empty()
-                ? "1"
-                : "pow(var(" + chSet.repeaterScaleVarX + "), " + exponent + ")";
-    expr += ", ";
-    expr += chSet.repeaterScaleVarY.empty()
-                ? "1"
-                : "pow(var(" + chSet.repeaterScaleVarY + "), " + exponent + ")";
-    expr += ")";
-    css = css.empty() ? expr : css + " " + expr;
-  } else if (!css.empty() && (progress.offsetFromVar || progress.rotationFromVar)) {
-    // The scale does not animate, but the exponential still applies: `pow(authored, prog)` is a
-    // constant here because the exponent is constant.
-    const std::string sx = CssFloatToString(
-        std::pow(values.scaleX, static_cast<float>(coverage.copyIndex) + values.offset));
-    const std::string sy = CssFloatToString(
-        std::pow(values.scaleY, static_cast<float>(coverage.copyIndex) + values.offset));
-    // A unit scale is the identity: printing it would only add noise.
-    if (!FloatNearlyZero(values.scaleX - 1.0f) || !FloatNearlyZero(values.scaleY - 1.0f)) {
-      css += " scale(" + sx + ", " + sy + ")";
-    }
+// One axis track's CSS: the registered property's keyframes plus the shorthand that plays it. Keys
+// that do not cover the window hold their first and last value outside the key range, so the edges
+// get an explicit stop; without one the browser falls back to the element's static `transform`.
+void EmitOnePoseTrack(PoseTrackOutput& out, const std::string& kfName, const std::string& varName,
+                      const Channel* channel, float baseValue, const BundleTimingInfo& timing,
+                      const Animation* anim, int64_t evalOffset, bool compositionScoped) {
+  const auto& keys = static_cast<const TypedChannel<float>*>(channel)->keyframes;
+  std::string trackStops = {};
+  if (keys.front().time > timing.bundleShiftFrames) {
+    trackStops +=
+        "  0% { " + varName + ": " + CssFloatToString(keys.front().value - baseValue) + "px; }\n";
   }
-}
-
-}  // namespace
-
-void EmitRepeaterTransformCssAtFrame(const DomTargetBundle& bundle, const BundleChannelSet& chSet,
-                                     Frame t, std::string& decls, bool& needsZeroOrigin) {
-  // A repeater paints one copy per repetition, so every copy recomposes its own pose and opacity
-  // from the channel values at this frame. `copies` additionally decides how many copies exist and
-  // shifts the remaining indices, which is why n and idx are evaluated here too.
-  const Repeater* rep = chSet.repeaterTarget;
-  RepeaterValues values = EvaluateRepeaterValues(chSet, t, rep);
-  CopyCoverage coverage = ResolveCopyIndexAndCoverage(chSet, t, rep);
-  AppendCssDecl(decls, "opacity", BuildCopyOpacity(bundle, chSet, values, coverage));
-  RepeaterProgress progress = BuildRepeaterProgress(chSet, values, decls);
-  std::string css = BuildCopyTransform(rep, chSet, values, coverage, progress);
-  AppendScaleExpression(css, chSet, values, coverage, progress);
-  // An identity copy has no matrix to print; `none` keeps the stop valid instead of emitting an
-  // empty declaration the browser would drop.
-  AppendCssDecl(decls, "transform", css.empty() ? "none" : css);
-  needsZeroOrigin = true;
+  for (size_t i = 0; i < keys.size(); ++i) {
+    Frame relTime =
+        (keys[i].time >= timing.bundleShiftFrames) ? (keys[i].time - timing.bundleShiftFrames) : 0;
+    std::string decl = varName + ": " + CssFloatToString(keys[i].value - baseValue) + "px";
+    if (i + 1 < keys.size()) {
+      SegmentEasing seg = SegmentEasingBetween(keys[i], keys[i + 1]);
+      if (seg.type != KeyframeInterpolationType::Linear) {
+        decl += "; animation-timing-function: " + seg.toCss();
+      }
+    }
+    trackStops += "  " + FormatPercent(relTime, timing.effectiveDuration) + " { " + decl + "; }\n";
+  }
+  if (keys.back().time < timing.bundleShiftFrames + timing.effectiveDuration) {
+    trackStops +=
+        "  100% { " + varName + ": " + CssFloatToString(keys.back().value - baseValue) + "px; }\n";
+  }
+  out.css += "@keyframes " + kfName + " {\n" + trackStops + "}\n";
+  out.vars[varName] = "<length>";
+  out.shorthands.push_back(
+      BuildAnimationShorthand(anim, kfName, timing, evalOffset, compositionScoped));
 }
 
 }  // namespace html_animation

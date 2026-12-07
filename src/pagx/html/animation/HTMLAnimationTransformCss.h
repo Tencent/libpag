@@ -71,10 +71,5 @@ void EmitTransform3DCssAtFrame(const DomTargetBundle& bundle, const BundleChanne
                                const Layer* hostLayer, Frame t, std::string& decls,
                                bool& needsZeroOrigin);
 
-// A Repeater copy recomposes its own pose; that body still lives in the writer module, next to the
-// rest of the Repeater domain, and only its entry point is declared here.
-void EmitRepeaterTransformCssAtFrame(const DomTargetBundle& bundle, const BundleChannelSet& chSet,
-                                     Frame t, std::string& decls, bool& needsZeroOrigin);
-
 }  // namespace html_animation
 }  // namespace pagx

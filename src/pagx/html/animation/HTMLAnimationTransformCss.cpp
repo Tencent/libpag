@@ -22,6 +22,7 @@
 #include "pagx/html/HTMLWriter.h"
 #include "pagx/html/animation/HTMLAnimationChannelTypes.h"
 #include "pagx/html/animation/HTMLAnimationCssParts.h"
+#include "pagx/html/animation/HTMLAnimationRepeaterCss.h"
 #include "pagx/nodes/Channel.h"
 #include "pagx/nodes/Group.h"
 #include "pagx/nodes/Layer.h"
