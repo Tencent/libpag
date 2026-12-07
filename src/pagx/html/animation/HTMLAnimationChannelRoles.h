@@ -102,7 +102,6 @@ enum class TargetChannelRole {
   GradientCenterX,
   GradientCenterY,
   GradientRadius,
-  GradientStartAngle,
   // Colour of a gradient's <stop>: `stop-color` is a CSS property on that element.
   StopColor,
   // A synthetic bold is drawn by stroking the glyph outline, so the animated form is a stroke width

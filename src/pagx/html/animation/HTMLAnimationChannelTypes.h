@@ -121,7 +121,6 @@ struct BundleChannelSet {
   const Channel* gradCenterXCh = nullptr;
   const Channel* gradCenterYCh = nullptr;
   const Channel* gradRadiusCh = nullptr;
-  const Channel* gradStartAngleCh = nullptr;
   const Channel* stopColorCh = nullptr;
   // DropShadowStyle channels and the style node they belong to.
   const Node* shadowStyleTarget = nullptr;

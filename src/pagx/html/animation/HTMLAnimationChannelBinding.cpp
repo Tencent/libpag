@@ -360,10 +360,6 @@ bool BindGradientChannel(TargetChannelRole role, const Node* objTarget, const Ch
       out.gradRadiusCh = ch;
       out.gradientTarget = static_cast<const ColorSource*>(objTarget);
       return true;
-    case TargetChannelRole::GradientStartAngle:
-      out.gradStartAngleCh = ch;
-      out.gradientTarget = static_cast<const ColorSource*>(objTarget);
-      return true;
     default:
       return false;
   }
@@ -680,7 +676,6 @@ bool BindChannelToBundleSet(
     case TargetChannelRole::GradientCenterX:
     case TargetChannelRole::GradientCenterY:
     case TargetChannelRole::GradientRadius:
-    case TargetChannelRole::GradientStartAngle:
       return BindGradientChannel(role, targetNode, ch, out);
     case TargetChannelRole::FilterFloodColor:
     case TargetChannelRole::FilterBlurX:

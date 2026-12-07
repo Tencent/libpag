@@ -9784,4 +9784,45 @@ CLI_TEST(PAGXHtmlTest, StaticContourMaskKeepsTheAuthoredBox) {
       << html;
 }
 
+// ConicGradient.startAngle has no CSS form: the node is rasterized as an image, so its animation is
+// simply not exported. The export must still succeed and match the static output byte for byte.
+CLI_TEST(PAGXHtmlTest, ConicGradientStartAngleAnimationIsNotExported) {
+  const char* xml = R"(<pagx width="120" height="120">
+    <Layer width="120" height="120">
+      <Rectangle position="60,60" size="120,120"/>
+      <Fill>
+        <ConicGradient id="cone" center="0.5,0.5" startAngle="0" endAngle="360">
+          <ColorStop offset="0" color="#EF4444"/>
+          <ColorStop offset="1" color="#3B82F6"/>
+        </ConicGradient>
+      </Fill>
+    </Layer>
+    <Animations>
+      <Animation id="spin" duration="60" frameRate="60" loop="loop">
+        <Object target="cone">
+          <Channel name="startAngle" type="float">
+            <Key time="0" value="0" interpolation="linear"/>
+            <Key time="60" value="360"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+
+  auto doc = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_NE(doc, nullptr);
+  pagx::HTMLExportOptions options;
+  auto animated = ConvertToHTML(doc, options, true);
+  ASSERT_FALSE(animated.empty());
+  auto still = ConvertToHTML(doc, options, false);
+  ASSERT_FALSE(still.empty());
+  EXPECT_EQ(animated.find("@keyframes"), std::string::npos) << animated;
+  EXPECT_EQ(animated.find("animation:"), std::string::npos) << animated;
+  EXPECT_EQ(animated, still);
+
+  std::string error;
+  EXPECT_NE(pagx::HTMLExporter::ToData(*doc, options, true, &error), nullptr);
+  EXPECT_TRUE(error.empty()) << error;
+}
+
 }  // namespace pag
