@@ -130,6 +130,30 @@ static void AppendExternalImagePaths(const PAGXDocument* document, std::vector<s
   }
 }
 
+// Collects Image nodes of `document` and of its resolved external documents. `filePath` restricts
+// the result to nodes whose path equals it exactly when it is not null. A document reachable
+// through several layers is enumerated once, so a shared sub-document does not yield duplicates.
+static void AppendImageNodes(PAGXDocument* document, std::vector<ImageNodeRef>* refs,
+                             std::unordered_set<const PAGXDocument*>& visited,
+                             const std::string* filePath) {
+  if (document == nullptr || refs == nullptr || !visited.insert(document).second) {
+    return;
+  }
+  for (auto& node : document->nodes) {
+    if (node->nodeType() == NodeType::Image) {
+      auto* image = static_cast<Image*>(node.get());
+      if (filePath == nullptr || image->filePath == *filePath) {
+        refs->push_back({document, image});
+      }
+    } else if (node->nodeType() == NodeType::Layer) {
+      auto* layer = static_cast<Layer*>(node.get());
+      if (layer->externalDoc != nullptr) {
+        AppendImageNodes(layer->externalDoc.get(), refs, visited, filePath);
+      }
+    }
+  }
+}
+
 static bool DetachSupersededInlineImports(PAGXDocument* document,
                                           std::unordered_set<const PAGXDocument*>& visited) {
   if (document == nullptr || !visited.insert(document).second) {
@@ -731,6 +755,20 @@ std::vector<std::string> PAGXDocument::getExternalImagePaths() const {
   return paths;
 }
 
+std::vector<ImageNodeRef> PAGXDocument::getImageNodes() {
+  std::vector<ImageNodeRef> refs = {};
+  std::unordered_set<const PAGXDocument*> visited = {};
+  AppendImageNodes(this, &refs, visited, nullptr);
+  return refs;
+}
+
+std::vector<ImageNodeRef> PAGXDocument::getImageNodesByFilePath(const std::string& filePath) {
+  std::vector<ImageNodeRef> refs = {};
+  std::unordered_set<const PAGXDocument*> visited = {};
+  AppendImageNodes(this, &refs, visited, &filePath);
+  return refs;
+}
+
 bool PAGXDocument::loadFileData(const std::string& filePath, std::shared_ptr<Data> data) {
   if (filePath.empty() || data == nullptr) {
     return false;
@@ -810,6 +848,31 @@ bool PAGXDocument::loadFileData(const std::string& filePath, std::shared_ptr<PAG
     return false;
   }
   // A decoded image swap does not change geometry, so layout is not re-run (layoutChanged = false).
+  for (auto& entry : docDirtyImages) {
+    entry.first->notifyChange(entry.second, false);
+  }
+  return true;
+}
+
+bool PAGXDocument::loadImages(const std::vector<ImageRuntimePayload>& payloads) {
+  if (payloads.empty()) {
+    return true;
+  }
+  // Validate the whole batch before writing: a rejected call must leave every node as it was, so
+  // callers never have to reason about a partially applied batch. External-chain membership is the
+  // caller's responsibility; this method only verifies that each owner owns its node.
+  for (const auto& payload : payloads) {
+    if (payload.owner == nullptr || payload.image == nullptr ||
+        payload.image->nodeType() != NodeType::Image || !payload.owner->ownsNode(payload.image)) {
+      return false;
+    }
+  }
+  std::unordered_map<PAGXDocument*, std::vector<Node*>> docDirtyImages = {};
+  for (const auto& payload : payloads) {
+    payload.image->runtimeImage = payload.runtimeImage;
+    docDirtyImages[payload.owner].push_back(payload.image);
+  }
+  // Swapping a runtime image does not change geometry, so layout is not re-run.
   for (auto& entry : docDirtyImages) {
     entry.first->notifyChange(entry.second, false);
   }

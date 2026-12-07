@@ -103,6 +103,11 @@ if (TEST_EXCLUDE_FILES)
     list(REMOVE_ITEM TEST_SOURCES ${TEST_EXCLUDE_FILES})
 endif ()
 
+# Image correction helpers live outside the pag library because the WeChat and playground viewers
+# compile them as application sources. The web tests exercise the same implementation directly.
+include(${ROOT}/pagx/imagecorrection/ImageCorrectionSources.cmake)
+list(APPEND TEST_SOURCES ${PAGX_IMAGE_CORRECTION_SOURCES})
+
 # Web test adapter sources.
 file(GLOB WEB_TEST_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp)
 list(APPEND TEST_SOURCES ${WEB_TEST_SOURCES})
@@ -295,6 +300,7 @@ target_include_directories(pag-test PRIVATE
         ${ROOT}                                   # pagx/... headers used by the pagx suites
         ${ROOT}/src                               # libpag internal headers (base/..., rendering/...)
         ${ROOT}/test/src                          # test utilities (utils/..., base/...)
+        ${ROOT}/pagx                              # imagecorrection/... shared application helpers
         ${TGFX_DIR}/src                           # tgfx internal headers (core/utils/MD5.h, AtlasManager.h)
         ${TGFX_DIR}/include
 )
