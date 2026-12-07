@@ -635,7 +635,7 @@ bool CompileMountGroup(CompileContext& c, const MountGroup& group) {
 // Prepends the `@property` registrations the compiled rules read. A `<length>` track starts at 0px,
 // a `<number>` scale at 1 (the identity factor); one copy of the declaration serves both, so the
 // initial value follows the syntax it registers.
-void PrependRegistrations(const ElementEdits& edits, std::string& keyframesCss) {
+void FinalizeRegistrations(const ElementEdits& edits, std::string& keyframesCss) {
   for (const auto& entry : edits.registeredVars) {
     auto initialIt = edits.registeredVarInitials.find(entry.first);
     const std::string initial = initialIt != edits.registeredVarInitials.end()
@@ -730,7 +730,7 @@ std::string CompileAnimation(
   if (!ApplyElementEdits(bodyHtml, c.tagIndex.rangeById, c.edits, &ctx.animationError)) {
     return {};
   }
-  PrependRegistrations(c.edits, c.keyframesCss);
+  FinalizeRegistrations(c.edits, c.keyframesCss);
   return c.keyframesCss;
 }
 
