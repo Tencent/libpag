@@ -25,13 +25,6 @@
 namespace pagx {
 namespace html_animation {
 
-// A stop's timing function drives every property in its rule, so the segment that starts there
-// declares its own curve. The shorthand is always linear: a rule that mixes a sampled segment with
-// an eased one then neither eases a stop twice nor drops the curve of the segment it did not sample.
-// Attached from one place so the opacity-only rule (which returns before the transform/paint half)
-// gets it too - it used to return early and lose the hold, so a held value played as a ramp.
-void AppendStopTimingFunction(const BundleChannelSet& chSet, Frame t, std::string& decls);
-
 /**
  * True when the emitted stops declare a property besides the stop's own timing function: a stop with
  * an empty body would not carry the rule and is dropped by the compiler.

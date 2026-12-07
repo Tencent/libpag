@@ -139,6 +139,13 @@ struct BundleTimingInfo {
 
 struct BundleChannelSet;
 
+// A stop's timing function drives every property in its rule, so the segment that starts there
+// declares its own curve. The shorthand is always linear: a rule that mixes a sampled segment with
+// an eased one then neither eases a stop twice nor drops the curve of the segment it did not sample.
+// Attached from one place so the opacity-only rule (which returns before the transform/paint half)
+// gets it too - it used to return early and lose the hold, so a held value played as a ramp.
+void AppendStopTimingFunction(const BundleChannelSet& chSet, Frame t, std::string& decls);
+
 void ExtractChannelTimesAndEasing(const Channel* ch, std::set<Frame>& timesOut,
                                   std::unordered_map<Frame, SegmentEasing>& easingOut,
                                   std::set<Frame>& mixedOut, std::set<Frame>& holdPinOut,

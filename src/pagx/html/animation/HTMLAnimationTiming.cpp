@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cmath>
 #include "pagx/html/animation/HTMLAnimationChannelTypes.h"
+#include "pagx/html/animation/HTMLAnimationCssParts.h"
 #include "pagx/nodes/Animation.h"
 #include "pagx/nodes/AnimationObject.h"
 #include "pagx/nodes/Channel.h"
@@ -414,6 +415,17 @@ BundleTimingInfo ComputeBundleTiming(const Animation* anim, int64_t evalOffsetFr
   // the loop period, so the window stays anim->duration long and the key itself is dropped.
 
   return timing;
+}
+
+void AppendStopTimingFunction(const BundleChannelSet& chSet, Frame t, std::string& decls) {
+  auto easeIt = chSet.stopEasings.find(t);
+  if (easeIt == chSet.stopEasings.end() ||
+      easeIt->second.type == KeyframeInterpolationType::Linear ||
+      chSet.mixedEasingTimes.count(t) > 0) {
+    return;
+  }
+  // A hold is a discontinuity, and it is never sampled: `steps(1, end)` stays on the stop itself.
+  AppendCssDecl(decls, "animation-timing-function", easeIt->second.toCss());
 }
 
 }  // namespace html_animation

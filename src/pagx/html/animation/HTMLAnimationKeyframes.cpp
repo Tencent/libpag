@@ -322,17 +322,6 @@ std::set<Frame> CollectWindowStops(const BundleChannelSet& chSet, const BundleTi
 
 }  // namespace
 
-void AppendStopTimingFunction(const BundleChannelSet& chSet, Frame t, std::string& decls) {
-  auto easeIt = chSet.stopEasings.find(t);
-  if (easeIt == chSet.stopEasings.end() ||
-      easeIt->second.type == KeyframeInterpolationType::Linear ||
-      chSet.mixedEasingTimes.count(t) > 0) {
-    return;
-  }
-  // A hold is a discontinuity, and it is never sampled: `steps(1, end)` stays on the stop itself.
-  AppendCssDecl(decls, "animation-timing-function", easeIt->second.toCss());
-}
-
 std::string EmitBundleKeyframeStops(const DomTargetBundle& bundle, const BundleChannelSet& chSet,
                                     const BundleTimingInfo& timing, const std::string& tagName,
                                     bool& outNeedsZeroOrigin, bool& outMovesExtent,
