@@ -1943,7 +1943,7 @@ PAGX_TEST(PAGXTest, ConflictingExplicitSourcesAreRejected) {
         "<Resources><Composition id=\"inner\" width=\"20\" height=\"20\"/></Resources>"
         "<Layer composition=\"" +
         source + "\" import=\"file.svg\"/></pagx>";
-    auto doc = pagx::PAGXImporter::FromXML(xml);
+    auto doc = pagx::PAGXImporter::FromXMLWithDiagnostics(xml);
     ASSERT_NE(doc, nullptr);
     ASSERT_EQ(doc->diagnostics.size(), 1u);
     EXPECT_EQ(doc->diagnostics[0].line, 1);
@@ -2111,7 +2111,7 @@ PAGX_TEST(PAGXTest, InvalidCompositionReferenceDoesNotFallBackToInline) {
         source +
         "\"><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"20\"/>"
         "</Layer></pagx>";
-    auto doc = pagx::PAGXImporter::FromXML(xml);
+    auto doc = pagx::PAGXImporter::FromXMLWithDiagnostics(xml);
     ASSERT_NE(doc, nullptr);
     ASSERT_EQ(doc->diagnostics.size(), 1u);
     EXPECT_EQ(doc->diagnostics[0].line, 1);
@@ -17743,10 +17743,10 @@ PAGX_TEST(PAGXTest, PlaybackClockCurrentTimeThreeStates) {
 }
 
 /**
- * Test case: getNodeSourceMap() describes every node in document order — index, type, and
- * channel list align with the node vector, parsed nodes carry a 1-based source span, and the
- * line -> index lookup an editor selection needs resolves to the owning node. A composition
- * referenced by multiple host layers appears once in the map (one source definition), while the
+ * Test case: the viewer's source-map projection describes every authored node in document order —
+ * index, type, and channel list align with the node vector, parsed nodes carry a 1-based source
+ * span, and the line -> index lookup an editor selection needs resolves to the owning node. A
+ * composition referenced by multiple host layers appears once (one source definition) while the
  * hosts are distinct entries. Programmatically created nodes have a valid index but no span.
  */
 PAGX_TEST(PAGXTest, GetNodeSourceMapMultiInstanceComposition) {
@@ -17775,7 +17775,31 @@ PAGX_TEST(PAGXTest, GetNodeSourceMapMultiInstanceComposition) {
   ASSERT_NE(innerComp, nullptr);
   ASSERT_NE(innerLayer, nullptr);
 
-  auto map = doc->getNodeSourceMap();
+  struct SourceEntry {
+    int index = -1;
+    int startLine = -1;
+    int endLine = -1;
+    pagx::NodeType nodeType = pagx::NodeType::Document;
+    std::vector<std::string> channels = {};
+  };
+  auto buildSourceMap = [](const pagx::PAGXDocument* doc) {
+    std::vector<SourceEntry> result = {};
+    for (size_t i = 0; i < doc->nodes.size(); i++) {
+      const auto* node = doc->nodes[i].get();
+      if (doc->isMountedComposition(node)) {
+        continue;
+      }
+      SourceEntry entry = {};
+      entry.index = static_cast<int>(i);
+      entry.startLine = node->sourceLine;
+      entry.endLine = node->endLine;
+      entry.nodeType = node->nodeType();
+      entry.channels = pagx::ListChannels(node->nodeType());
+      result.push_back(std::move(entry));
+    }
+    return result;
+  };
+  auto map = buildSourceMap(doc.get());
   ASSERT_EQ(map.size(), doc->nodes.size());
 
   // Entries follow document order: entry i describes nodes[i] with a matching index, type, and
@@ -17796,12 +17820,12 @@ PAGX_TEST(PAGXTest, GetNodeSourceMapMultiInstanceComposition) {
 
   // The two hosts are distinct entries with distinct indices and source lines; the referenced
   // definition subtree appears exactly once no matter how many instances reference it.
-  EXPECT_NE(hostA->index, hostB->index);
-  EXPECT_NE(map[hostA->index].startLine, map[hostB->index].startLine);
-  EXPECT_EQ(map[hostA->index].nodeType, pagx::NodeType::Layer);
-  EXPECT_EQ(map[hostB->index].nodeType, pagx::NodeType::Layer);
-  EXPECT_EQ(map[innerComp->index].nodeType, pagx::NodeType::Composition);
-  EXPECT_EQ(map[innerLayer->index].startLine, innerLayer->sourceLine);
+  EXPECT_NE(doc->indexOf(hostA), doc->indexOf(hostB));
+  EXPECT_NE(map[doc->indexOf(hostA)].startLine, map[doc->indexOf(hostB)].startLine);
+  EXPECT_EQ(map[doc->indexOf(hostA)].nodeType, pagx::NodeType::Layer);
+  EXPECT_EQ(map[doc->indexOf(hostB)].nodeType, pagx::NodeType::Layer);
+  EXPECT_EQ(map[doc->indexOf(innerComp)].nodeType, pagx::NodeType::Composition);
+  EXPECT_EQ(map[doc->indexOf(innerLayer)].startLine, innerLayer->sourceLine);
 
   // The line -> index lookup an editor selection performs. Spans nest (the Composition's span
   // contains its inner layers' spans), so a line inside innerLayer matches both the composition
@@ -17819,14 +17843,14 @@ PAGX_TEST(PAGXTest, GetNodeSourceMapMultiInstanceComposition) {
       lookupSpan = entry.endLine - entry.startLine;
     }
   }
-  EXPECT_EQ(lookupIndex, innerLayer->index);
-  EXPECT_NE(lookupIndex, innerComp->index);
+  EXPECT_EQ(lookupIndex, doc->indexOf(innerLayer));
+  EXPECT_NE(lookupIndex, doc->indexOf(innerComp));
 
   // A programmatically created node joins the map with a valid trailing index but no span.
   auto* added = doc->makeNode<pagx::Layer>();
-  map = doc->getNodeSourceMap();
+  map = buildSourceMap(doc.get());
   ASSERT_EQ(map.size(), doc->nodes.size());
-  ASSERT_EQ(map.back().index, added->index);
+  ASSERT_EQ(map.back().index, doc->indexOf(added));
   EXPECT_EQ(map.back().startLine, -1);
   EXPECT_EQ(map.back().endLine, -1);
 }

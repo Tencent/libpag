@@ -80,19 +80,13 @@ class PAGComposition : public PAGLayer {
    */
   bool isTimelinePlaying(const std::string& id) const;
 
-  /**
-   * Returns true when this composition has any spawned timeline (i.e. a referencing layer drives
-   * at least one Animation or StateMachine through <Timelines>). Only meaningful for non-root
-   * compositions: the root composition has no owner layer, so spawnTimelines() returns early and
-   * this is always false on it. To tell an animated document apart from a purely static one, use
-   * PAGScene::hasSpawnedTimelines(), which walks the whole runtime tree; this query only reports
-   * timelines spawned on this composition itself.
-   */
+ protected:
+  // Returns true when this composition itself spawned any timeline. Used only by PAGScene's
+  // whole-tree traversal; the root composition never spawns one.
   bool hasTimelines() const {
     return !timelines.empty();
   }
 
- protected:
   // Constructs a runtime composition node bound to the given source layer (null for the root
   // composition), its built subtree root, and the root PAGScene. The subtree, binding, timelines,
   // and children are populated by the PAGComposition/PAGScene factories after construction.
@@ -126,13 +120,11 @@ class PAGComposition : public PAGLayer {
       std::unordered_set<const Composition*>& visited);
 
   // Builds the persistent per-layer runtime node tree into outChildren. Internal static helper used
-  // by BuildChildLayer and buildChildren. parentForChildren is set as the parent of every child
-  // pushed into outChildren, so the runtime tree's parent chain matches the source tree.
+  // by BuildChildLayer and buildChildren.
   static void BuildChildren(RuntimeBinding* binding, const std::vector<Layer*>& layers,
                             std::vector<std::shared_ptr<PAGLayer>>& outChildren,
                             const std::shared_ptr<PAGScene>& scene,
-                            std::unordered_set<const Composition*>& visited,
-                            const std::shared_ptr<PAGLayer>& parentForChildren);
+                            std::unordered_set<const Composition*>& visited);
 
   // Collects the direct child compositions of a layer into outChildren, transparently descending
   // through plain PAGLayer containers (which may nest compositions) but not into the child

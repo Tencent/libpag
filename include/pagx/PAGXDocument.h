@@ -53,48 +53,6 @@ struct PAGXDiagnostic {
 };
 
 /**
- * One entry of the document's source-node map: the runtime index and source span of a node, its
- * type, and the reflectable channel names available on it. Used by editor selection (line<->index
- * mapping) and by hosts deciding which attribute edits can go incremental.
- *
- * startLine / endLine may be -1 independently of index: a node returned in getNodeSourceMap()
- * always has index >= 0, but its source span can still be unknown when the node was created
- * programmatically or by an importer that did not carry line information. The two lines are
- * all-or-nothing: either both are -1 or both are valid with endLine >= startLine. Importer-synthesized
- * nodes (e.g. PathData from an inline data attribute) inherit the enclosing element's full span.
- * A half-populated span is tolerated at runtime by line lookups but is not part of this contract.
- */
-struct NodeSourceEntry {
-  /**
-   * Index of the node in PAGXDocument::nodes. See Node::index for the caching caveats on this
-   * value.
-   */
-  int index = -1;
-
-  /**
-   * 1-based start line of the node in the PAGX XML, or -1 when the source span is unavailable.
-   */
-  int startLine = -1;
-
-  /**
-   * 1-based end line of the node in the PAGX XML, or -1 when the source span is unavailable.
-   */
-  int endLine = -1;
-
-  /**
-   * The node type.
-   */
-  NodeType nodeType = NodeType::Document;
-
-  /**
-   * Reflectable channel names of the node, from ListChannels(nodeType). Empty for node types that
-   * expose no channels. The set may grow across releases; editors must treat an unknown channel as
-   * a full-reparse signal rather than a fixed schema.
-   */
-  std::vector<std::string> channels = {};
-};
-
-/**
  * PAGXDocument is the root container for a PAGX document. It owns the resources, layers, and font
  * configuration of a parsed/authored document, and tracks the live PAGScene instances created from
  * it so post-build edits issued through notifyChange() can be broadcast to each scene. Use
@@ -211,7 +169,6 @@ class PAGXDocument : public Node {
   T* makeNode(const std::string& id = "") {
     auto node = std::unique_ptr<T>(new T());
     auto* result = node.get();
-    result->index = static_cast<int>(nodes.size());
     registerNode(result, id);
     nodeSet.insert(result);
     nodes.push_back(std::move(node));
@@ -263,19 +220,6 @@ class PAGXDocument : public Node {
    * @param other the source document; drained only after a successful transfer.
    */
   void adoptNodes(PAGXDocument& other);
-
-  /**
-   * Returns one entry per authored node in PAGXDocument::nodes, in node vector order, carrying the
-   * node's runtime index, source span (1-based lines), type, and reflectable channel names. The
-   * vector order matches document order for imported files, but optimizer-synthesized nodes are
-   * appended rather than inserted at their source position, so callers must use the span lines —
-   * not the entry order — when mapping a source line back to a node. Use this map for editor
-   * selection and to decide which attribute edits can go incremental (a channel edit that fails
-   * can fall back to a full reparse). Synthesized wrappers for mounted imports (see
-   * isMountedComposition()) have no source span and are skipped. Entries reference the current node
-   * indexing; a structural document change renumbers nodes, so rebuild the map after such edits.
-   */
-  std::vector<NodeSourceEntry> getNodeSourceMap() const;
 
   /**
    * Errors collected during parsing. Non-empty errors indicate structural issues in the source
@@ -465,16 +409,6 @@ class PAGXDocument : public Node {
   void notifyChange(const std::vector<Node*>& dirtyNodes, bool layoutChanged);
 
   /**
-   * Returns the Layers in this document that directly own or reference the given content node
-   * (Image, SolidColor, Gradient, Fill, Stroke, Group, Filter, Style, ...). A node can be shared by
-   * several Layers, so all matches are returned; the result is empty for Layer/Document/timeline
-   * nodes and for nodes not owned by this document. Callers can pass the returned Layers to
-   * notifyChange instead of the content node to avoid the O(N) resolution scan there.
-   * @param node the content node to resolve; null returns an empty vector.
-   */
-  std::vector<Layer*> findLayersForContentNode(const Node* node);
-
-  /**
    * Returns true if the node belongs to this document. A node belongs to exactly one document;
    * passing a node owned by a different document to notifyChange has no effect on this document's
    * scenes. Use this to dispatch a multi-document edit to the right owners, or to validate a node's
@@ -483,6 +417,14 @@ class PAGXDocument : public Node {
    * @param node the node to check; null returns false.
    */
   bool ownsNode(const Node* node) const;
+
+  /**
+   * Returns the position of a node in this document's node list, or -1 when the node is not owned
+   * by this document. The index is positional and changes when the node list changes, so callers
+   * must resolve it again after any structural edit instead of caching it.
+   * @param node the node to look up; null returns -1.
+   */
+  int indexOf(const Node* node) const;
 
   NodeType nodeType() const override {
     return NodeType::Document;

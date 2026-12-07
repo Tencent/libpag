@@ -114,8 +114,7 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
    * Returns true when any composition in this scene's runtime layer tree has spawned a timeline
    * through its owner layer's <Timelines>. The root composition spawns none itself, so checking only
    * the root is not enough; hosts use this instead of walking the tree on their own. This query does
-   * not include the scene's default timeline. To check a single composition rather than the whole
-   * tree, use PAGComposition::hasTimelines().
+   * not include the scene's default timeline.
    */
   bool hasSpawnedTimelines() const;
 

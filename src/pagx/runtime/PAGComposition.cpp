@@ -230,14 +230,16 @@ void PAGComposition::buildChildren(const std::vector<Layer*>& layers,
   if (!scene) {
     return;
   }
-  BuildChildren(binding.get(), layers, children, scene, visited, shared_from_this());
+  BuildChildren(binding.get(), layers, children, scene, visited);
+  for (auto& child : children) {
+    child->parent = shared_from_this();
+  }
 }
 
 void PAGComposition::BuildChildren(RuntimeBinding* binding, const std::vector<Layer*>& layers,
                                    std::vector<std::shared_ptr<PAGLayer>>& outChildren,
                                    const std::shared_ptr<PAGScene>& scene,
-                                   std::unordered_set<const Composition*>& visited,
-                                   const std::shared_ptr<PAGLayer>& parentForChildren) {
+                                   std::unordered_set<const Composition*>& visited) {
   if (binding == nullptr || scene == nullptr) {
     return;
   }
@@ -247,7 +249,6 @@ void PAGComposition::BuildChildren(RuntimeBinding* binding, const std::vector<La
     }
     auto child = BuildChildLayer(layer, binding, scene, visited);
     if (child != nullptr) {
-      child->parent = parentForChildren;
       outChildren.push_back(std::move(child));
     }
   }
@@ -357,8 +358,9 @@ std::shared_ptr<PAGLayer> PAGComposition::BuildChildLayer(
   }
   auto child = std::shared_ptr<PAGLayer>(new PAGLayer(layer, layerRuntime, scene));
   if (!layer->children.empty()) {
-    BuildChildren(binding, layer->children, child->children, scene, visited, child);
+    BuildChildren(binding, layer->children, child->children, scene, visited);
     for (auto& nestedChild : child->children) {
+      nestedChild->parent = child;
       auto nestedSlot = binding->get<tgfx::Layer>(nestedChild->node);
       if (nestedSlot != nullptr && child->runtimeLayer != nullptr) {
         child->runtimeLayer->addChild(nestedSlot);

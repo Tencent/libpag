@@ -376,7 +376,6 @@ void PAGXDocument::adoptNodes(PAGXDocument& other) {
   renameCollidingIds(&other);
   nodes.reserve(nodes.size() + other.nodes.size());
   for (auto& node : other.nodes) {
-    node->index = static_cast<int>(nodes.size());
     nodeSet.insert(node.get());
     // Adopted content is part of this document after the transfer, so its ids join the id index
     // exactly like import-time registration: findNode(), data-bind "@id" targets, and deferred
@@ -480,12 +479,18 @@ void PAGXDocument::removeNodes(const std::unordered_set<Node*>& toRemove) {
     }
   }
   nodes.resize(writeIdx);
-  for (size_t i = 0; i < nodes.size(); i++) {
-    nodes[i]->index = static_cast<int>(i);
-  }
   if (removed) {
     ++nodeRegistryVersion;
   }
+}
+
+int PAGXDocument::indexOf(const Node* node) const {
+  for (size_t i = 0; i < nodes.size(); i++) {
+    if (nodes[i].get() == node) {
+      return static_cast<int>(i);
+    }
+  }
+  return -1;
 }
 
 void PAGXDocument::setNodeId(Node* node, const std::string& id) {
@@ -976,17 +981,6 @@ std::vector<const Layer*> findLayerForContentNode(
 
 }  // namespace
 
-std::vector<Layer*> PAGXDocument::findLayersForContentNode(const Node* node) {
-  if (node == nullptr) {
-    return {};
-  }
-  std::vector<Layer*> result = {};
-  for (const auto* owner : findLayerForContentNode(nodes, node)) {
-    result.push_back(const_cast<Layer*>(owner));
-  }
-  return result;
-}
-
 void PAGXDocument::notifyChange(const std::vector<Node*>& dirtyNodes, bool layoutChanged) {
   if (dirtyNodes.empty()) {
     return;
@@ -1327,27 +1321,6 @@ const std::vector<const Layer*>& PAGXDocument::findLayersByImageFilePath(
 void detail::DocumentAccess::RegisterNode(PAGXDocument& document, Node* node,
                                           const std::string& id) {
   document.registerNode(node, id);
-}
-
-std::vector<NodeSourceEntry> PAGXDocument::getNodeSourceMap() const {
-  std::vector<NodeSourceEntry> result = {};
-  result.reserve(nodes.size());
-  for (size_t i = 0; i < nodes.size(); i++) {
-    const auto& node = nodes[i];
-    if (isMountedComposition(node.get())) {
-      continue;
-    }
-    NodeSourceEntry entry = {};
-    // Derive the index from the authoritative node position: skipping mounted wrappers means the
-    // result's own offset is not the node index.
-    entry.index = static_cast<int>(i);
-    entry.startLine = node->sourceLine;
-    entry.endLine = node->endLine;
-    entry.nodeType = node->nodeType();
-    entry.channels = ListChannels(node->nodeType());
-    result.push_back(std::move(entry));
-  }
-  return result;
 }
 
 }  // namespace pagx

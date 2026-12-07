@@ -156,10 +156,10 @@ emscripten::val PAGXView::validatePAGX(const val& pagxData) const {
   if (!data) {
     return diagnostics;
   }
-  auto validationDocument = PAGXImporter::FromXML(data->bytes(), data->size());
+  auto validationDocument = PAGXImporter::FromXMLWithDiagnostics(data->bytes(), data->size());
   if (!validationDocument) {
-    // Only a DOM parse failure or a non-pagx root reaches here; schema/reference errors now stay on
-    // the returned document as structured {line, message} diagnostics with their exact lines.
+    // Only a DOM parse failure or a non-pagx root reaches here; schema/reference errors stay on the
+    // returned document as structured {line, message} diagnostics with their exact lines.
     auto diagnostic = val::object();
     diagnostic.set("message", "Unable to parse document.");
     diagnostic.set("line", -1);
@@ -192,7 +192,7 @@ emscripten::val PAGXView::hitTest(float surfaceX, float surfaceY) {
   // highlighting; bounds come from getNodeBounds() and the end line from the source map.
   const auto* node = target->getNode();
   auto obj = emscripten::val::object();
-  obj.set("index", node->index);
+  obj.set("index", document != nullptr ? document->indexOf(node) : -1);
   obj.set("startLine", node->sourceLine);
   return obj;
 }
@@ -202,15 +202,19 @@ emscripten::val PAGXView::getNodeSourceMap() const {
   if (document == nullptr) {
     return array;
   }
-  for (const auto& source : document->getNodeSourceMap()) {
+  for (size_t i = 0; i < document->nodes.size(); i++) {
+    const auto* node = document->nodes[i].get();
+    if (document->isMountedComposition(node)) {
+      continue;
+    }
     auto entry = emscripten::val::object();
-    entry.set("index", source.index);
-    entry.set("startLine", source.startLine);
-    entry.set("endLine", source.endLine);
-    entry.set("nodeType", static_cast<int>(source.nodeType));
+    entry.set("index", static_cast<int>(i));
+    entry.set("startLine", node->sourceLine);
+    entry.set("endLine", node->endLine);
+    entry.set("nodeType", static_cast<int>(node->nodeType()));
     auto channels = emscripten::val::array();
-    for (const auto& c : source.channels) {
-      channels.call<void>("push", c);
+    for (const auto& channel : ListChannels(node->nodeType())) {
+      channels.call<void>("push", channel);
     }
     entry.set("channels", channels);
     array.call<void>("push", entry);
@@ -311,20 +315,9 @@ bool PAGXView::setNodeChannel(int index, const std::string& channel, const std::
   }
   // RequiresLayout tells whether the edit only shows up after a layout pass; a render-only refresh
   // (layoutChanged=false) is the cheap path for edits that cannot move geometry (alpha/color/...).
+  // notifyChange resolves content nodes to their owning Layers internally.
   bool layoutChanged = RequiresLayout(node->nodeType(), channel);
-  // Pass the owning Layer(s) so notifyChange skips its O(N) content-node resolution. Timeline and
-  // Layer nodes have no owner and are passed through as-is.
-  auto owners = document->findLayersForContentNode(node);
-  if (owners.empty()) {
-    document->notifyChange({node}, layoutChanged);
-  } else {
-    std::vector<Node*> dirty = {};
-    dirty.reserve(owners.size());
-    for (auto* owner : owners) {
-      dirty.push_back(owner);
-    }
-    document->notifyChange(dirty, layoutChanged);
-  }
+  document->notifyChange({node}, layoutChanged);
   invalidateLayerInstances();
   // A channel edit can add or remove timeline drivers, which rebuilds the runtime tree.
   playbackClock.refreshSpawnedTimelines();
