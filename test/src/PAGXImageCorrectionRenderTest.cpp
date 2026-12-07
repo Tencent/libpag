@@ -57,6 +57,7 @@ pagx::ColorCorrection MakeCorrection(float exposure, float contrast, float satur
   return correction;
 }
 
+#ifdef PAG_TEST_ACCESS_PRIVATE
 class FailingColorCorrectionEffect final : public tgfx::RuntimeEffect {
  public:
   bool onDraw(tgfx::CommandEncoder* encoder,
@@ -66,6 +67,7 @@ class FailingColorCorrectionEffect final : public tgfx::RuntimeEffect {
                                                           std::move(outputTexture));
   }
 };
+#endif
 
 std::shared_ptr<tgfx::Image> MakeImage(const std::vector<RGB>& pixels, uint8_t alpha = 255) {
   std::vector<uint8_t> bytes(PIXEL_COUNT * 4);
@@ -301,6 +303,7 @@ PAG_TEST(PAGXImageCorrectionRenderTest, PositiveExposureBrightens) {
       << "exposure +0.5 must brighten mid gray, got " << baseValue << " -> " << correctedValue;
 }
 
+#ifdef PAG_TEST_ACCESS_PRIVATE
 /**
  * Test case: a failed correction draw records the original image as its output. The test effect
  * forces the failure path while using the exact fallback used by ImageColorCorrectionEffect.
@@ -332,6 +335,7 @@ PAG_TEST(PAGXImageCorrectionRenderTest, FailedDrawFallsBackToOriginal) {
     }
   }
 }
+#endif
 
 /**
  * Test case: an encoded source executes the same saturation math without losing alpha. The source
