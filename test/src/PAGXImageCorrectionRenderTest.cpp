@@ -21,7 +21,7 @@
 #include <memory>
 #include <vector>
 #include "base/PAGTest.h"
-#include "image-correction/ImageColorCorrectionEffect.h"
+#include "imagecorrection/ImageColorCorrectionEffect.h"
 #include "tgfx/core/Bitmap.h"
 #include "tgfx/core/Canvas.h"
 #include "tgfx/core/Color.h"

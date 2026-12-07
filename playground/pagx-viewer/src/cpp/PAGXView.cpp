@@ -22,8 +22,8 @@
 #include <algorithm>
 #include <cstdint>
 #include "base/utils/Log.h"
-#include "image-correction/ImageColorCorrectionParser.h"
-#include "image-correction/ImageCorrectionInjector.h"
+#include "imagecorrection/ImageColorCorrectionParser.h"
+#include "imagecorrection/ImageCorrectionInjector.h"
 #include "pagx/PAGXImporter.h"
 #include "pagx/tgfx.h"
 #include "pagx/types/Data.h"

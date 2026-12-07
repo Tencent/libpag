@@ -16,11 +16,11 @@
 //
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
-#include "image-correction/ImageCorrectionInjector.h"
+#include "imagecorrection/ImageCorrectionInjector.h"
 #include <unordered_set>
 #include <utility>
 #include "base/utils/Log.h"
-#include "image-correction/ImageColorCorrectionEffect.h"
+#include "imagecorrection/ImageColorCorrectionEffect.h"
 #include "pagx/tgfx.h"
 
 namespace pagx {

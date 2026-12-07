@@ -16,7 +16,7 @@
 //
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
-#include "image-correction/ImageCorrectionBudget.h"
+#include "imagecorrection/ImageCorrectionBudget.h"
 #include <algorithm>
 
 namespace pagx {

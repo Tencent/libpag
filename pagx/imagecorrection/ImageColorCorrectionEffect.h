@@ -19,7 +19,7 @@
 #pragma once
 
 #include <memory>
-#include "image-correction/ImageColorCorrectionParser.h"
+#include "imagecorrection/ImageColorCorrectionParser.h"
 #include "tgfx/core/Image.h"
 #include "tgfx/gpu/RuntimeEffect.h"
 

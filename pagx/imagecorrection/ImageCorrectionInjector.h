@@ -23,7 +23,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
-#include "image-correction/ImageColorCorrectionParser.h"
+#include "imagecorrection/ImageColorCorrectionParser.h"
 #include "pagx/PAGImage.h"
 #include "pagx/PAGXDocument.h"
 #include "tgfx/core/Image.h"

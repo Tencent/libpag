@@ -115,7 +115,7 @@ if (DEFINED EMSCRIPTEN)
 endif ()
 
 file(GLOB_RECURSE PAGX_VIEWER_FILES src/*.cpp)
-include(${CMAKE_CURRENT_SOURCE_DIR}/../app-support/image-correction/ImageCorrectionSources.cmake)
+include(${CMAKE_CURRENT_SOURCE_DIR}/../imagecorrection/ImageCorrectionSources.cmake)
 list(APPEND PAGX_VIEWER_FILES ${PAGX_IMAGE_CORRECTION_SOURCES})
 
 if (DEFINED EMSCRIPTEN)
@@ -152,7 +152,7 @@ else ()
 endif ()
 
 target_include_directories(pagx-viewer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../src
-        ${CMAKE_CURRENT_SOURCE_DIR}/../app-support)
+        ${CMAKE_CURRENT_SOURCE_DIR}/..)
 
 if (NO_LOG)
     target_compile_definitions(pagx-viewer PRIVATE NO_LOG)

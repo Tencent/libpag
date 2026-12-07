@@ -16,7 +16,7 @@
 //
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
-#include "image-correction/ImageColorCorrectionEffect.h"
+#include "imagecorrection/ImageColorCorrectionEffect.h"
 #include <cstring>
 #include <string>
 #include <utility>

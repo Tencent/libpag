@@ -29,7 +29,7 @@ add_subdirectory(${LIBPAG_ROOT} ${CMAKE_CURRENT_BINARY_DIR}/libpag)
 
 # PAGX Viewer library
 file(GLOB_RECURSE VIEWER_FILES src/cpp/*.cpp)
-include(${LIBPAG_ROOT}/pagx/app-support/image-correction/ImageCorrectionSources.cmake)
+include(${LIBPAG_ROOT}/pagx/imagecorrection/ImageCorrectionSources.cmake)
 list(APPEND VIEWER_FILES ${PAGX_IMAGE_CORRECTION_SOURCES})
 
 if (DEFINED EMSCRIPTEN)
@@ -84,4 +84,4 @@ target_link_libraries(pagx-viewer pag tgfx)
 target_include_directories(pagx-viewer PRIVATE
         ${LIBPAG_ROOT}/src
         ${LIBPAG_ROOT}/src/renderer
-        ${LIBPAG_ROOT}/pagx/app-support)
+        ${LIBPAG_ROOT}/pagx)

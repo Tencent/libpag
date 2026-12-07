@@ -23,9 +23,9 @@
 #include <memory>
 #include <string>
 #include <vector>
-#include "image-correction/ImageColorCorrectionParser.h"
-#include "image-correction/ImageCorrectionBudget.h"
-#include "image-correction/ImageCorrectionInjector.h"
+#include "imagecorrection/ImageColorCorrectionParser.h"
+#include "imagecorrection/ImageCorrectionBudget.h"
+#include "imagecorrection/ImageCorrectionInjector.h"
 #include "pagx/PAGImage.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/PAGXImporter.h"

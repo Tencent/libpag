@@ -16,7 +16,7 @@
 //
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
-#include "image-correction/ImageColorCorrectionParser.h"
+#include "imagecorrection/ImageColorCorrectionParser.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
