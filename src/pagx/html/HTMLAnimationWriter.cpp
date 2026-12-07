@@ -34,6 +34,7 @@
 #include "pagx/html/animation/HTMLAnimationDomIndex.h"
 #include "pagx/html/animation/HTMLAnimationFilterCss.h"
 #include "pagx/html/animation/HTMLAnimationGeometryCss.h"
+#include "pagx/html/animation/HTMLAnimationGlyphCss.h"
 #include "pagx/html/animation/HTMLAnimationPaintCss.h"
 #include "pagx/html/animation/HTMLAnimationRangeSelector.h"
 #include "pagx/html/animation/HTMLAnimationRepeaterCss.h"
@@ -107,9 +108,11 @@ using html_animation::EmitFilterCssAtFrame;
 using html_animation::EmitFloodColorCssAtFrame;
 using html_animation::EmitGeometryCssAtFrame;
 using html_animation::EmitGradientCssAtFrame;
+using html_animation::EmitModifierGlyphStops;
 using html_animation::EmitOnePoseTrack;
 using html_animation::EmitPaintCssAtFrame;
 using html_animation::EmitPoseTrackRules;
+using html_animation::EmitRangeSelectorGlyphStops;
 using html_animation::EmitRepeaterScaleTracks;
 using html_animation::EmitShadowStyleCssAtFrame;
 using html_animation::EmitTextCssAtFrame;
@@ -142,6 +145,7 @@ using html_animation::LookupChannelRole;
 using html_animation::MakeSafeKeyframesName;
 using html_animation::MakeSafeVarFragment;
 using html_animation::MatrixAngleState;
+using html_animation::ModifierGlyphDecls;
 using html_animation::PathRebuildMatrix;
 using html_animation::PausedPoseFrame;
 using html_animation::PoseTrackOutput;
@@ -1462,31 +1466,6 @@ BundleChannelSet CollectBundleChannels(
   return result;
 }
 
-// A selector channel moves the range edges every frame, so the glyph factor is not one easing per
-// key segment: the frame samples it and writes the timing per stop instead.
-bool IsSelectorDriven(const BundleChannelSet& chSet) {
-  return chSet.rangeGlyph != nullptr &&
-         (chSet.rangeStartCh != nullptr || chSet.rangeEndCh != nullptr ||
-          chSet.rangeOffsetCh != nullptr || chSet.rangeEaseInCh != nullptr ||
-          chSet.rangeEaseOutCh != nullptr || chSet.rangeWeightCh != nullptr);
-}
-
-// A stop's timing function drives every property in its rule, so the segment that starts there
-// declares its own curve. The shorthand is always linear: a rule that mixes a sampled segment with
-// an eased one then neither eases a stop twice nor drops the curve of the segment it did not sample.
-// Attached from one place so the opacity-only rule (which returns before the transform/paint half)
-// gets it too - it used to return early and lose the hold, so a held value played as a ramp.
-void AppendStopTimingFunction(const BundleChannelSet& chSet, Frame t, std::string& decls) {
-  auto easeIt = chSet.stopEasings.find(t);
-  if (easeIt == chSet.stopEasings.end() ||
-      easeIt->second.type == KeyframeInterpolationType::Linear ||
-      chSet.mixedEasingTimes.count(t) > 0) {
-    return;
-  }
-  // A hold is a discontinuity, and it is never sampled: `steps(1, end)` stays on the stop itself.
-  AppendCssDecl(decls, "animation-timing-function", easeIt->second.toCss());
-}
-
 std::string EvaluateKeyframeCssDecls(const DomTargetBundle& bundle, const BundleChannelSet& chSet,
                                      const std::string& tagName, Frame t, bool& needsZeroOrigin,
                                      bool& movesExtent, const float* alphaOverride = nullptr,
@@ -1927,208 +1906,6 @@ bool IsLinearOrHoldFloatChannel(const Channel* ch) {
   return true;
 }
 
-// The glyph's style for one factor value. The function list depends only on which modifier
-// properties are set, never on the factor, and every argument is linear in the factor, so CSS
-// interpolates exactly what the runtime does and the easing is the only curve to reproduce.
-std::string RangeGlyphDecls(const RangeSelectorGlyph& glyph, double factor) {
-  const TextModifier* modifier = glyph.modifier;
-  float f = static_cast<float>(factor);
-  std::string transform = "translate(" + CssFloatToString(glyph.glyphX) + "px, " +
-                          CssFloatToString(glyph.glyphY) + "px)";
-  if (!FloatNearlyZero(modifier->position.x) || !FloatNearlyZero(modifier->position.y)) {
-    transform += " translate(" + CssFloatToString(modifier->position.x * f) + "px, " +
-                 CssFloatToString(modifier->position.y * f) + "px)";
-  }
-  bool hasRotation = !FloatNearlyZero(modifier->rotation);
-  bool hasScale =
-      !FloatNearlyZero(modifier->scale.x - 1.0f) || !FloatNearlyZero(modifier->scale.y - 1.0f);
-  bool hasSkew = !FloatNearlyZero(modifier->skew);
-  if (hasRotation || hasScale || hasSkew) {
-    float pivotX = glyph.pivotX + modifier->anchor.x * f;
-    float pivotY = modifier->anchor.y * f;
-    transform +=
-        " translate(" + CssFloatToString(pivotX) + "px, " + CssFloatToString(pivotY) + "px)";
-    if (hasRotation) {
-      transform += " rotate(" + CssFloatToString(modifier->rotation * f) + "deg)";
-    }
-    if (hasScale) {
-      transform += " scale(" + CssFloatToString(1.0f + (modifier->scale.x - 1.0f) * f) + ", " +
-                   CssFloatToString(1.0f + (modifier->scale.y - 1.0f) * f) + ")";
-    }
-    if (hasSkew) {
-      // Both rotations are always emitted, even at axis 0: a keyframe list whose functions differ
-      // between stops cannot be interpolated per function, so Chromium decomposes the matrices and
-      // blends the axis rotation linearly instead of the authored R(-a)*K*R(a), which drifts mid-ramp. An
-      // identity rotation costs nothing when the axis is 0.
-      transform += " rotate(" + CssFloatToString(-modifier->skewAxis) + "deg)";
-      transform += " skewX(" + CssFloatToString(-modifier->skew * f) + "deg)";
-      transform += " rotate(" + CssFloatToString(modifier->skewAxis) + "deg)";
-    }
-    transform +=
-        " translate(" + CssFloatToString(-pivotX) + "px, " + CssFloatToString(-pivotY) + "px)";
-  }
-  std::string decls = {};
-  AppendCssDecl(decls, "transform", transform);
-  if (modifier->alpha < 1.0f) {
-    // The runtime scales the alpha by |factor| and never past the range it started from.
-    float opacity = std::clamp(1.0f + (modifier->alpha - 1.0f) * std::abs(f), 0.0f, 1.0f);
-    AppendCssDecl(decls, "opacity", CssFloatToString(opacity));
-  }
-  return decls;
-}
-
-// Rebuilds one glyph's pose from the modifier's channel values at `t`. The static exporter bakes
-// `modifier value * factor` per glyph, so the frame does the same with the value taken at `t`.
-std::string ModifierGlyphDecls(const RangeSelectorGlyph& glyph, const BundleChannelSet& chSet,
-                               Frame t) {
-  const TextModifier* modifier = glyph.modifier;
-  t = EvalFrameFor(chSet, t);
-  // The static writer baked `modifier value * selector factor` per glyph, where the factor is the
-  // selector's value at the authored state. An animated selector changes that factor every frame,
-  // so re-derive it here whenever the glyph carries its selector - not only on the composed path.
-  // With no range channel bound the evaluation falls back to the selector's own attributes and
-  // returns the same factor the static writer used.
-  float f = glyph.factor;
-  if (glyph.selector != nullptr) {
-    const auto* selector = glyph.selector;
-    f = ComputeRangeSelectorFactor(selector, glyph.glyphIndex, glyph.totalGlyphs,
-                                   EvalFloatChannel(chSet.rangeStartCh, t, selector->start),
-                                   EvalFloatChannel(chSet.rangeEndCh, t, selector->end),
-                                   EvalFloatChannel(chSet.rangeOffsetCh, t, selector->offset),
-                                   EvalFloatChannel(chSet.rangeEaseInCh, t, selector->easeIn),
-                                   EvalFloatChannel(chSet.rangeEaseOutCh, t, selector->easeOut),
-                                   EvalFloatChannel(chSet.rangeWeightCh, t, selector->weight));
-  }
-  float absF = std::abs(f);
-  float posX = EvalFloatChannel(chSet.modPosXCh, t, modifier->position.x);
-  float posY = EvalFloatChannel(chSet.modPosYCh, t, modifier->position.y);
-  float rotation = EvalFloatChannel(chSet.modRotationCh, t, modifier->rotation);
-  float scaleX = EvalFloatChannel(chSet.modScaleXCh, t, modifier->scale.x);
-  float scaleY = EvalFloatChannel(chSet.modScaleYCh, t, modifier->scale.y);
-  float skew = EvalFloatChannel(chSet.modSkewCh, t, modifier->skew);
-  float skewAxis = EvalFloatChannel(chSet.modSkewAxisCh, t, modifier->skewAxis);
-  float anchorX = EvalFloatChannel(chSet.modAnchorXCh, t, modifier->anchor.x);
-  float anchorY = EvalFloatChannel(chSet.modAnchorYCh, t, modifier->anchor.y);
-  float alpha = EvalFloatChannel(chSet.modAlphaCh, t, modifier->alpha);
-
-  std::string transform = "translate(" + CssFloatToString(glyph.glyphX) + "px, " +
-                          CssFloatToString(glyph.glyphY) + "px)";
-  // Whether a function appears depends on the channels that drive it and on the authored values,
-  // never on this frame's value: a list that changes between stops makes the browser decompose the
-  // matrices instead of interpolating each function, which drifts the pivot (a rotation starting at
-  // 0 used to lose its rotate() at the 0% stop).
-  bool hasPosition = chSet.modPosXCh != nullptr || chSet.modPosYCh != nullptr ||
-                     !FloatNearlyZero(modifier->position.x * f) ||
-                     !FloatNearlyZero(modifier->position.y * f);
-  if (hasPosition) {
-    transform +=
-        " translate(" + CssFloatToString(posX * f) + "px, " + CssFloatToString(posY * f) + "px)";
-  }
-  bool hasRotation = chSet.modRotationCh != nullptr || !FloatNearlyZero(modifier->rotation);
-  bool hasScale = chSet.modScaleXCh != nullptr || chSet.modScaleYCh != nullptr ||
-                  !FloatNearlyZero(modifier->scale.x - 1.0f) ||
-                  !FloatNearlyZero(modifier->scale.y - 1.0f);
-  bool hasSkew = chSet.modSkewCh != nullptr || !FloatNearlyZero(modifier->skew);
-  if (hasRotation || hasScale || hasSkew) {
-    float pivotX = glyph.pivotX + anchorX * absF;
-    float pivotY = anchorY * absF;
-    transform +=
-        " translate(" + CssFloatToString(pivotX) + "px, " + CssFloatToString(pivotY) + "px)";
-    if (hasRotation) {
-      transform += " rotate(" + CssFloatToString(rotation * f) + "deg)";
-    }
-    if (hasScale) {
-      transform += " scale(" + CssFloatToString(1.0f + (scaleX - 1.0f) * absF) + ", " +
-                   CssFloatToString(1.0f + (scaleY - 1.0f) * absF) + ")";
-    }
-    if (hasSkew) {
-      // Keep the function list identical at every stop (see the modifier branch above).
-      transform += " rotate(" + CssFloatToString(-skewAxis) + "deg)";
-      transform += " skewX(" + CssFloatToString(-skew * absF) + "deg)";
-      transform += " rotate(" + CssFloatToString(skewAxis) + "deg)";
-    }
-    transform +=
-        " translate(" + CssFloatToString(-pivotX) + "px, " + CssFloatToString(-pivotY) + "px)";
-  }
-  std::string decls = {};
-  AppendCssDecl(decls, "transform", transform);
-  // An HTML span paints its text with `color` (and -webkit-text-stroke for the outline), an SVG
-  // <text> with `fill` / `stroke`.
-  if (chSet.modFillColorCh != nullptr ||
-      (modifier->fillColor.has_value() && (glyph.composed || glyph.selector != nullptr))) {
-    Color tint = EvalColorChannel(chSet.modFillColorCh, t, modifier->fillColor.value_or(Color()));
-    // The static writer blends the modifier colour into the text's own fill by the glyph factor and
-    // paints the untouched base colour at factor 0 (HTMLWriterText.cpp:1779). Mirror both branches
-    // with this frame's factor: painting the modifier colour at factor 0 would tint a glyph the
-    // modifier does not reach.
-    Color painted = glyph.hasBaseFillColor ? LerpColor(glyph.baseFillColor, tint, absF) : tint;
-    if (glyph.htmlSpan) {
-      AppendCssDecl(decls, "color", ColorToRGBA(painted));
-    } else {
-      AppendCssDecl(decls, "fill", ColorToSVGHex(painted));
-    }
-  }
-  if (glyph.htmlSpan) {
-    // A modifier only modulates a stroke the text already has: without a Stroke painter the runtime
-    // draws nothing, so emitting one here would invent an outline (the reference has zero stroke
-    // pixels for a text authored without one).
-    // Width and colour are independent channels: a modifier that only animates the width still has
-    // to reach the span, and one that only animates the colour keeps the glyph's own width.
-    if ((chSet.modStrokeColorCh != nullptr || chSet.modStrokeWidthCh != nullptr) &&
-        glyph.hasBaseStrokeWidth) {
-      // Mirror the SVG outlet: the modifier is mixed in by the selector factor, so a glyph the
-      // selector no longer reaches keeps its own outline instead of inheriting the modifier's
-      // colour or a zero width.
-      Color strokeColor = glyph.baseStrokeColor;
-      if (chSet.modStrokeColorCh != nullptr) {
-        Color tint = EvalColorChannel(chSet.modStrokeColorCh, t,
-                                      modifier->strokeColor.value_or(glyph.baseStrokeColor));
-        strokeColor = (glyph.hasBaseStrokeColor && absF > 0.0f)
-                          ? LerpColor(glyph.baseStrokeColor, tint, absF)
-                          : tint;
-      }
-      float width = EvalFloatChannel(chSet.modStrokeWidthCh, t, glyph.baseStrokeWidth);
-      width = glyph.baseStrokeWidth + (width - glyph.baseStrokeWidth) * absF;
-      // `-webkit-text-stroke` takes a single colour, so the painter's own alpha has to ride in it:
-      // the static tag uses `ColorToRGBA(colour, stroke->alpha)` for the same reason.
-      if (width > 0.0f) {
-        AppendCssDecl(
-            decls, "-webkit-text-stroke",
-            CssFloatToString(width) + "px " + ColorToRGBA(strokeColor, glyph.baseStrokeAlpha));
-      }
-    }
-  } else {
-    if (chSet.modStrokeColorCh != nullptr && glyph.hasBaseStrokeColor) {
-      Color tint =
-          EvalColorChannel(chSet.modStrokeColorCh, t, modifier->strokeColor.value_or(Color()));
-      // The glyph keeps its own outline and the modifier colour is mixed in by the selector factor:
-      // scaling the alpha instead measured 0.917 against 0.971 for the mix.
-      Color painted = (glyph.hasBaseStrokeColor && absF > 0.0f)
-                          ? LerpColor(glyph.baseStrokeColor, tint, absF)
-                          : tint;
-      AppendCssDecl(decls, "stroke", ColorToSVGHex(painted));
-    }
-    if (chSet.modStrokeWidthCh != nullptr && glyph.hasBaseStrokeWidth) {
-      float width =
-          EvalFloatChannel(chSet.modStrokeWidthCh, t, modifier->strokeWidth.value_or(0.0f));
-      // Same mix, against the text's own stroke width rather than zero.
-      width = glyph.baseStrokeWidth + (width - glyph.baseStrokeWidth) * absF;
-      // A negative width is not a valid CSS length: the declaration would be dropped and the tag's
-      // authored width would paint an outline the runtime does not draw.
-      AppendCssDecl(decls, "stroke-width", CssFloatToString(std::max(width, 0.0f)) + "px");
-    }
-  }
-  // An animated modifier alpha owns the glyph's opacity for the whole rule, so the stop has to say
-  // `1` as well: omitting it at 1 left the attribute's authored base showing through.
-  if (glyph.composed || chSet.modAlphaCh != nullptr || alpha < 1.0f) {
-    // The runtime scales the glyph's alpha by |factor|: a mirrored glyph keeps its opacity, and a
-    // weight above 1 cannot push the value past the alpha it started from.
-    float opacity = std::clamp(1.0f + (alpha - 1.0f) * absF, 0.0f, 1.0f);
-    AppendCssDecl(decls, "opacity", CssFloatToString(opacity));
-  }
-  return decls;
-}
-
 // Only a hold segment changes its value at a key. Keep continuous channels evaluated at that key
 // while replacing hold channels by their left-hand value in this temporary, export-local snapshot.
 template <typename T>
@@ -2350,146 +2127,6 @@ std::string MixedGlyphStops(const BundleChannelSet& channels, const BundleTiming
   return stops;
 }
 
-// Stops for one glyph whose TextModifier channel animates. The pose is linear in every modifier
-// channel, so the keys alone describe it; a bundle whose channels disagree on easing falls back to
-// evenly spaced linear stops.
-std::string EmitModifierGlyphStops(const BundleChannelSet& chSet, const BundleTimingInfo& timing,
-                                   bool* outSampled = nullptr) {
-  if (timing.effectiveDuration <= 0 || chSet.rangeGlyph == nullptr) {
-    return {};
-  }
-  const RangeSelectorGlyph& glyph = *chSet.rangeGlyph;
-  const Frame windowStart = timing.bundleShiftFrames;
-  const Frame windowEnd = windowStart + timing.effectiveDuration;
-  std::set<Frame> times = {};
-  for (Frame t : chSet.keyTimes) {
-    if (t >= windowStart && t <= windowEnd) {
-      times.insert(t);
-    }
-  }
-  times.insert(windowStart);
-  times.insert(windowEnd);
-  // A selector-driven factor is not linear in time: it bends where a range edge crosses a glyph
-  // edge and is clamped to [0, 1] outside the range, so the keys alone would let the browser
-  // interpolate straight across the bend. Cut the window at those crossings - the same edges the
-  // composed path uses - and sample inside each cut, so every stop pair stays on one monotonic
-  // stretch of the curve.
-  const bool selectorDriven = IsSelectorDriven(chSet);
-  if (selectorDriven) {
-    std::vector<Frame> keyCuts(times.begin(), times.end());
-    for (size_t k = 0; k + 1 < keyCuts.size(); ++k) {
-      double from[kRangeGlyphEdgeCount];
-      double to[kRangeGlyphEdgeCount];
-      RangeGlyphEdgeDistances(chSet, keyCuts[k], from);
-      RangeGlyphEdgeDistances(chSet, keyCuts[k + 1] - 1e-9, to);
-      for (int e = 0; e < kRangeGlyphEdgeCount; ++e) {
-        if (!RangeGlyphEdgeMatters(glyph.selector->shape, e)) {
-          continue;
-        }
-        if ((from[e] < 0.0 && to[e] > 0.0) || (from[e] > 0.0 && to[e] < 0.0)) {
-          double crossing =
-              keyCuts[k] + (keyCuts[k + 1] - keyCuts[k]) * from[e] / (from[e] - to[e]);
-          times.insert(static_cast<Frame>(std::llround(crossing)));
-        }
-      }
-    }
-  }
-  if (!chSet.mixedEasingTimes.empty() || selectorDriven) {
-    // A glyph whose channels disagree on easing is spread over a fixed three-frame grid; the caller
-    // has to say so in the output.
-    if (outSampled != nullptr) {
-      *outSampled = true;
-    }
-    constexpr Frame kStep = 3;
-    std::vector<Frame> cuts(times.begin(), times.end());
-    for (size_t k = 0; k + 1 < cuts.size(); ++k) {
-      for (Frame t = cuts[k] + kStep; t < cuts[k + 1]; t += kStep) {
-        times.insert(t);
-      }
-    }
-  }
-  std::string stops = {};
-  for (Frame t : times) {
-    std::string decls = ModifierGlyphDecls(glyph, chSet, t);
-    AppendStopTimingFunction(chSet, t, decls);
-    Frame relTime = (t >= windowStart) ? (t - windowStart) : 0;
-    stops += "  " + FormatPercent(relTime, timing.effectiveDuration) + " { " + decls + "; }\n";
-  }
-  return stops;
-}
-
-// Stops for one glyph of an animated RangeSelector. The timeline is cut at every key and wherever a
-// range edge crosses a glyph edge; inside each cut the factor is one rational function of time, so
-// it is a stop pair eased by a fitted cubic-bezier rather than a per-frame sample.
-std::string EmitRangeSelectorGlyphStops(const BundleChannelSet& chSet,
-                                        const BundleTimingInfo& timing) {
-  if (timing.effectiveDuration <= 0) {
-    return {};
-  }
-  const double windowStart = static_cast<double>(timing.bundleShiftFrames);
-  const double windowEnd = windowStart + static_cast<double>(timing.effectiveDuration);
-  std::set<double> cuts = {windowStart, windowEnd};
-  for (Frame key : chSet.keyTimes) {
-    double t = static_cast<double>(key);
-    if (t > windowStart && t < windowEnd) {
-      cuts.insert(t);
-    }
-  }
-  const std::vector<double> keyCuts(cuts.begin(), cuts.end());
-  for (size_t k = 0; k + 1 < keyCuts.size(); ++k) {
-    double t0 = keyCuts[k];
-    double t1 = keyCuts[k + 1];
-    double d0[kRangeGlyphEdgeCount];
-    double d1[kRangeGlyphEdgeCount];
-    RangeGlyphEdgeDistances(chSet, t0, d0);
-    RangeGlyphEdgeDistances(chSet, t1 - (t1 - t0) * 1e-9, d1);
-    for (int e = 0; e < kRangeGlyphEdgeCount; ++e) {
-      if (!RangeGlyphEdgeMatters(chSet.rangeGlyph->selector->shape, e)) {
-        continue;
-      }
-      if ((d0[e] < 0.0 && d1[e] > 0.0) || (d0[e] > 0.0 && d1[e] < 0.0)) {
-        cuts.insert(t0 + (t1 - t0) * d0[e] / (d0[e] - d1[e]));
-      }
-    }
-  }
-  const std::vector<double> times(cuts.begin(), cuts.end());
-
-  const double tolerance = RangeGlyphFactorTolerance(*chSet.rangeGlyph);
-  std::vector<RangeGlyphStop> pieces = {};
-  for (size_t k = 0; k + 1 < times.size(); ++k) {
-    if (times[k + 1] - times[k] < 1e-6) {
-      continue;
-    }
-    AppendRangeGlyphPiece(chSet, times[k], times[k + 1], tolerance, 0, pieces);
-  }
-  pieces.push_back({windowEnd, RangeGlyphFactorAt(chSet, windowEnd), {}});
-  // A stop whose value equals both neighbours only repeats a flat stretch.
-  std::vector<RangeGlyphStop> kept = {};
-  for (size_t k = 0; k < pieces.size(); ++k) {
-    bool flatInterior = k > 0 && k + 1 < pieces.size() &&
-                        std::abs(pieces[k].factor - kept.back().factor) < 1e-9 &&
-                        std::abs(pieces[k].factor - pieces[k + 1].factor) < 1e-9;
-    if (flatInterior) {
-      kept.back().easing = "linear";
-      continue;
-    }
-    kept.push_back(pieces[k]);
-  }
-  pieces = std::move(kept);
-
-  std::string stops = {};
-  const double duration = static_cast<double>(timing.effectiveDuration);
-  for (const auto& piece : pieces) {
-    double percent = std::clamp((piece.time - windowStart) * 100.0 / duration, 0.0, 100.0);
-    std::string decls = RangeGlyphDecls(*chSet.rangeGlyph, piece.factor);
-    if (!piece.easing.empty()) {
-      AppendCssDecl(decls, "animation-timing-function", piece.easing);
-    }
-    stops += "  " + CssFloatToString(static_cast<float>(percent)) + "% { " + decls + "; }\n";
-  }
-  return stops;
-}
-
 std::string EmitBundleKeyframeStops(const DomTargetBundle& bundle, const BundleChannelSet& chSet,
                                     const BundleTimingInfo& timing, const std::string& tagName,
                                     bool& outNeedsZeroOrigin, bool& outMovesExtent,
@@ -2642,7 +2279,24 @@ Node* ResolveTargetNode(PAGXDocument& doc, const std::string& target) {
   return nullptr;
 }
 
+// A stop's timing function drives every property in its rule, so the segment that starts there
+// declares its own curve. The shorthand is always linear: a rule that mixes a sampled segment with
+// an eased one then neither eases a stop twice nor drops the curve of the segment it did not sample.
+// Attached from one place so the opacity-only rule (which returns before the transform/paint half)
+// gets it too - it used to return early and lose the hold, so a held value played as a ramp.
+void AppendStopTimingFunction(const BundleChannelSet& chSet, Frame t, std::string& decls) {
+  auto easeIt = chSet.stopEasings.find(t);
+  if (easeIt == chSet.stopEasings.end() ||
+      easeIt->second.type == KeyframeInterpolationType::Linear ||
+      chSet.mixedEasingTimes.count(t) > 0) {
+    return;
+  }
+  // A hold is a discontinuity, and it is never sampled: `steps(1, end)` stays on the stop itself.
+  AppendCssDecl(decls, "animation-timing-function", easeIt->second.toCss());
+}
+
 }  // namespace html_animation
+
 HTMLAnimationSession::HTMLAnimationSession(PAGXDocument& doc, HTMLWriterContext& ctx, bool enabled)
     : _doc(doc), _ctx(ctx) {
   if (!enabled) {
