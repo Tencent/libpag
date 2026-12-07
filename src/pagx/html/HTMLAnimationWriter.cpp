@@ -35,6 +35,7 @@
 #include "pagx/html/animation/HTMLAnimationDocumentIndex.h"
 #include "pagx/html/animation/HTMLAnimationDomBundles.h"
 #include "pagx/html/animation/HTMLAnimationDomIndex.h"
+#include "pagx/html/animation/HTMLAnimationKeyframes.h"
 #include "pagx/html/animation/HTMLAnimationFilterCss.h"
 #include "pagx/html/animation/HTMLAnimationGeometryCss.h"
 #include "pagx/html/animation/HTMLAnimationGlyphCss.h"
@@ -112,6 +113,7 @@ using html_animation::ComputeBundleTiming;
 using html_animation::CubicBezierEase;
 using html_animation::DocumentIndex;
 using html_animation::DomTargetBundle;
+using html_animation::EmitBundleKeyframeStops;
 using html_animation::EmitFilterCssAtFrame;
 using html_animation::EmitFloodColorCssAtFrame;
 using html_animation::EmitGeometryCssAtFrame;
@@ -319,105 +321,6 @@ std::string BuildLiftedSvgTag(const std::string& svgTag) {
   return lifted;
 }
 
-std::string EvaluateKeyframeCssDecls(const DomTargetBundle& bundle, const BundleChannelSet& chSet,
-                                     const std::string& tagName, Frame t, bool& needsZeroOrigin,
-                                     bool& movesExtent, const float* alphaOverride = nullptr,
-                                     MatrixAngleState* matrixAngle = nullptr) {
-  std::string decls;
-  // A paused mount holds its first frame; every stop evaluates it, so a capture that drives
-  // `currentTime` cannot advance the pose either.
-  t = EvalFrameFor(chSet, t);
-  // `propertyGroups` says which halves of this rule are active. A bundle normally drives both; when
-  // opacity and the transform/paint group need different timing functions it is emitted as two rules
-  // with disjoint properties, because one stop's timing function covers every property in its rule.
-  const bool wantsOpacity = (chSet.propertyGroups & 1) != 0;
-  const bool wantsRest = (chSet.propertyGroups & 2) != 0;
-  const bool wantsStepped = (chSet.propertyGroups & 4) != 0;
-  if (wantsOpacity && chSet.alphaCh != nullptr) {
-    // `alphaOverride` carries a value from the original timeline (the left limit of a duplicate
-    // key); a paused mount holds its frame, so that override must not outrank it.
-    float a = (alphaOverride != nullptr && chSet.pausedFrame < 0)
-                  ? *alphaOverride
-                  : EvalFloatChannel(chSet.alphaCh, t, 1.0f);
-    if (!chSet.fadeVarName.empty()) {
-      // The paints read only the fading layers' variables, so the stop publishes this frame's
-      // absolute alpha. A ratio against the authored value would divide by zero on a layer that
-      // starts fully transparent.
-      AppendCssDecl(decls, chSet.fadeVarName, CssFloatToString(a));
-    } else {
-      AppendCssDecl(decls, "opacity", CssFloatToString(a));
-    }
-  }
-  if (chSet.blendModeCh != nullptr && bundle.primaryHost != nullptr &&
-      bundle.primaryHost->nodeType() == NodeType::Layer) {
-    auto* host = static_cast<const Layer*>(bundle.primaryHost);
-    auto mode = static_cast<BlendMode>(
-        EvalIntChannel(chSet.blendModeCh, t, static_cast<int>(host->blendMode)));
-    auto css = BlendModeToMixBlendMode(mode);
-    AppendCssDecl(decls, "mix-blend-mode", css != nullptr ? css : "normal");
-  }
-  if (wantsStepped && chSet.visibleCh != nullptr && bundle.primaryHost != nullptr &&
-      bundle.primaryHost->nodeType() == NodeType::Layer) {
-    bool visible =
-        EvalBoolChannel(chSet.visibleCh, t, static_cast<const Layer*>(bundle.primaryHost)->visible);
-    AppendCssDecl(decls, "visibility", visible ? "visible" : "hidden");
-  }
-  EmitShadowStyleCssAtFrame(bundle, chSet, t, decls);
-  EmitTextShapeCssAtFrame(bundle, chSet, t, wantsStepped, decls);
-  if (!wantsRest) {
-    AppendStopTimingFunction(chSet, t, decls);
-    // A stepped rule carries only its discrete property; pose and paint belong to the continuous one.
-    return decls;
-  }
-  EmitTransformCssAtFrame(bundle, chSet, t, decls, needsZeroOrigin, matrixAngle);
-  EmitGeometryCssAtFrame(bundle, chSet, tagName, t, decls, needsZeroOrigin, movesExtent);
-  if ((chSet.trimEndCh != nullptr || chSet.trimStartCh != nullptr ||
-       chSet.trimOffsetCh != nullptr) &&
-      chSet.trimTarget != nullptr) {
-    // The visible run is [start, end]; pathLength="1" keeps both in path fractions.
-    float start = EvalFloatChannel(chSet.trimStartCh, t, chSet.trimTarget->start);
-    float end = EvalFloatChannel(chSet.trimEndCh, t, chSet.trimTarget->end);
-    float visibleLength = std::clamp(end - start, 0.0f, 1.0f);
-    AppendCssDecl(decls, "stroke-dasharray",
-                  CssFloatToString(visibleLength) + " " + CssFloatToString(1.0f - visibleLength));
-    // The dash pattern starts at the path origin, so the shift places the visible run at `start`.
-    // `offset` slides the whole run along the path and is authored in degrees (360 = one lap).
-    float offsetFrac = EvalFloatChannel(chSet.trimOffsetCh, t, chSet.trimTarget->offset) / 360.0f;
-    if (chSet.trimStartCh != nullptr || chSet.trimOffsetCh != nullptr || !FloatNearlyZero(start) ||
-        !FloatNearlyZero(offsetFrac)) {
-      AppendCssDecl(decls, "stroke-dashoffset", CssFloatToString(-(start + offsetFrac)));
-    }
-    // A zero-length dash still paints a dot with round caps. CSS visibility stays visible until
-    // the end of a visible-to-hidden transition, so only the empty end frame is suppressed.
-    AppendCssDecl(decls, "visibility", visibleLength == 0.0f ? "hidden" : "visible");
-  }
-  EmitPaintCssAtFrame(chSet, tagName, t, decls);
-  EmitTextCssAtFrame(bundle, chSet, t, decls);
-  EmitFilterCssAtFrame(bundle, chSet, t, decls);
-  EmitFloodColorCssAtFrame(chSet, tagName, t, decls);
-  EmitGradientCssAtFrame(chSet, tagName, t, decls);
-
-  if (chSet.pointPath != nullptr) {
-    std::string dStr = RebuildAnimatedPathSVGString(chSet.pointPath, chSet.pointX, chSet.pointY, t,
-                                                    PathRebuildMatrix(chSet));
-    // A contour mask is an outline the host clips to, so its moving geometry becomes a clip path.
-    // Any other Path is painted geometry: the runtime moves the shape itself, so the frame rewrites
-    // `d` and leaves the element's own clip alone.
-    if (bundle.maskPathAsClip) {
-      AppendCssDecl(decls, "clip-path", "path(\"" + dStr + "\")");
-    } else {
-      AppendCssDecl(decls, "d", "path(\"" + dStr + "\")");
-      movesExtent = true;
-    }
-  }
-
-  // A stop's timing function drives every property in its rule. When the channels behind this rule
-  // disagree on the curve the stop is split into linear pieces instead (see the mixedEasingTimes
-  // handling in EmitBundleKeyframeStops), so no easing goes here.
-  AppendStopTimingFunction(chSet, t, decls);
-  return decls;
-}
-
 bool StopsDeclareSomething(const std::string& stops) {
   size_t pos = 0;
   while ((pos = stops.find("{ ", pos)) != std::string::npos) {
@@ -427,139 +330,6 @@ bool StopsDeclareSomething(const std::string& stops) {
     }
   }
   return false;
-}
-
-std::string EmitBundleKeyframeStops(const DomTargetBundle& bundle, const BundleChannelSet& chSet,
-                                    const BundleTimingInfo& timing, const std::string& tagName,
-                                    bool& outNeedsZeroOrigin, bool& outMovesExtent,
-                                    bool* outSampled = nullptr) {
-  if (chSet.rangeGlyph != nullptr) {
-    if (chSet.rangeGlyph->fromModifier) {
-      return EmitModifierGlyphStops(chSet, timing, outSampled);
-    }
-    return EmitRangeSelectorGlyphStops(chSet, timing);
-  }
-  std::string stops = {};
-  // PAGX holds the first/last key value outside the key range, whereas CSS synthesizes missing
-  // 0%/100% stops from the element's static style. Always emit both boundary stops so the browser
-  // holds the key values instead of interpolating from the static style.
-  // Keys outside the playback window cannot become CSS stops: a percentage past 100% is invalid,
-  // and a key before the window start is unreachable. The boundary stops below already carry the
-  // value the runtime shows there, interpolated toward those keys.
-  const Frame windowStart = timing.bundleShiftFrames;
-  const Frame windowEnd = timing.bundleShiftFrames + timing.effectiveDuration;
-  std::set<Frame> stopTimes = {};
-  for (Frame t : chSet.keyTimes) {
-    if (t >= windowStart && t <= windowEnd) {
-      stopTimes.insert(t);
-    }
-  }
-  // A hold that shares its rule with an interpolating channel is pinned at its last held frame, so
-  // the rule can keep the other channel's curve and the jump happens inside the final frame.
-  for (Frame pin : chSet.holdPinTimes) {
-    if (pin > windowStart && pin <= windowEnd) {
-      stopTimes.insert(pin);
-    }
-  }
-  stopTimes.insert(windowStart);
-  stopTimes.insert(windowEnd);
-  if (!chSet.mixedEasingTimes.empty() && windowEnd > windowStart) {
-    // Two channels in this rule want different curves (say opacity eased and a translation linear).
-    // A CSS stop carries one timing function for every property in the rule, so the whole window is
-    // rewritten as evenly spaced linear pieces: the eased channel is sampled, the linear ones stay
-    // exact. Key times inside the window remain stops, they just carry no easing of their own.
-    // Each conflicting segment is subdivided on its own span. Dividing the whole window instead
-    // gave a 10-frame eased move inside a 6000-frame timeline no interior stop at all, so that
-    // segment played linearly while the rest of the rule was sampled evenly.
-    for (Frame mixed : chSet.mixedEasingTimes) {
-      auto easeIt = chSet.stopEasings.find(mixed);
-      if (easeIt == chSet.stopEasings.end() ||
-          easeIt->second.type != KeyframeInterpolationType::Bezier) {
-        continue;
-      }
-      const SegmentEasing& easing = easeIt->second;
-      if (outSampled != nullptr) {
-        *outSampled = true;
-      }
-      int count = 2;
-      for (int candidate = 2; candidate <= 32; candidate *= 2) {
-        count = candidate;
-        double worst = 0.0;
-        for (int i = 1; i < 32; ++i) {
-          double u = static_cast<double>(i) / 32.0;
-          double x = u * candidate;
-          int cell = static_cast<int>(x);
-          double frac = x - cell;
-          double low = CubicBezierEase(easing.p1.x, easing.p1.y, easing.p2.x, easing.p2.y,
-                                       static_cast<double>(cell) / candidate);
-          double high = CubicBezierEase(easing.p1.x, easing.p1.y, easing.p2.x, easing.p2.y,
-                                        static_cast<double>(cell + 1) / candidate);
-          double actual = CubicBezierEase(easing.p1.x, easing.p1.y, easing.p2.x, easing.p2.y, u);
-          worst = std::max(worst, std::abs(actual - (low + (high - low) * frac)));
-        }
-        if (worst <= 0.004) {
-          break;
-        }
-      }
-      // Sample the curve across its own segment. Another channel's key inside that segment only
-      // adds a stop; it does not end the curve (a linear `y` key at frame 10 used to cut the `x` Bezier
-      // that runs to frame 60, leaving the rest of the move linear).
-      auto endIt = chSet.easingSegmentEnds.find(mixed);
-      Frame ownerEnd = endIt != chSet.easingSegmentEnds.end() ? endIt->second : windowEnd;
-      Frame segmentEnd = std::min(ownerEnd, windowEnd);
-      if (segmentEnd <= mixed) {
-        continue;
-      }
-      Frame span = segmentEnd - mixed;
-      for (int k = 1; k < count; ++k) {
-        stopTimes.insert(mixed +
-                         static_cast<Frame>(std::llround(static_cast<double>(span) * k / count)));
-      }
-    }
-  }
-  // The stops are written in time order, so one state keeps a matrix channel's angle continuous
-  // across them (see FormatDecomposedMatrixCss).
-  MatrixAngleState matrixAngle = {};
-  for (Frame t : stopTimes) {
-    // A paused mount holds one pose: the boundary a future duplicate key would introduce is a jump
-    // on the original timeline, and emitting it would let a seek to that instant change the alpha.
-    if (chSet.pausedFrame < 0 && chSet.alphaCh != nullptr &&
-        chSet.alphaCh->valueType() == ChannelValueType::Float && t > timing.bundleShiftFrames &&
-        timing.effectiveDuration > 0) {
-      const auto& keys = static_cast<const TypedChannel<float>*>(chSet.alphaCh)->keyframes;
-      auto first =
-          std::find_if(keys.begin(), keys.end(), [t](const auto& key) { return key.time == t; });
-      if (first != keys.end()) {
-        auto last = first;
-        while (last != keys.end() && last->time == t) {
-          ++last;
-        }
-        if (last - first > 1 && !FloatNearlyZero(first->value - (last - 1)->value)) {
-          // PAGX uses the first duplicate as the value approached from the left and the last
-          // duplicate at t. CSS merges equal-offset stops, so insert one just before t: preserve
-          // the preceding ramp, then make the tiny final interval a discrete jump.
-          auto previousTime = *std::prev(stopTimes.find(t));
-          double delta = std::min(0.01, static_cast<double>(t - previousTime) * 0.25);
-          double percent = (static_cast<double>(t - timing.bundleShiftFrames) - delta) * 100.0 /
-                           static_cast<double>(timing.effectiveDuration);
-          std::ostringstream offset;
-          offset << std::fixed << std::setprecision(8) << percent << '%';
-          float beforeJump = first->value;
-          MatrixAngleState angleBefore = matrixAngle;
-          auto beforeDecls = EvaluateKeyframeCssDecls(
-              bundle, chSet, tagName, t, outNeedsZeroOrigin, outMovesExtent, &beforeJump, &matrixAngle);
-          matrixAngle = angleBefore;
-          AppendCssDecl(beforeDecls, "animation-timing-function", "steps(1, end)");
-          stops += "  " + offset.str() + " { " + beforeDecls + "; }\n";
-        }
-      }
-    }
-    std::string decls = EvaluateKeyframeCssDecls(bundle, chSet, tagName, t, outNeedsZeroOrigin,
-                                                 outMovesExtent, nullptr, &matrixAngle);
-    Frame relTime = (t >= timing.bundleShiftFrames) ? (t - timing.bundleShiftFrames) : 0;
-    stops += "  " + FormatPercent(relTime, timing.effectiveDuration) + " { " + decls + "; }\n";
-  }
-  return stops;
 }
 
 }  // namespace
