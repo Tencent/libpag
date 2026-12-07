@@ -39,6 +39,7 @@
 #include "pagx/nodes/TextureFilter.h"
 #include "pagx/utils/ExporterUtils.h"
 #include "pagx/utils/StringParser.h"
+#include "pagx/utils/TextureFilterUtils.h"
 #include "renderer/LayerBuilder.h"
 
 namespace pagx {
@@ -121,17 +122,26 @@ std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters
     return {};
   }
   bool containsTexture = false;
+  bool containsEffectiveTexture = false;
   for (const auto* filter : filters) {
     if (filter != nullptr && filter->nodeType() == NodeType::TextureFilter) {
       containsTexture = true;
-      if (_ctx->textureFallbackLayers.insert(layer).second) {
-        _ctx->addWarning(
-            "HTMLExporter: TextureFilter on layer '" +
-            (layer != nullptr && !layer->id.empty() ? layer->id : std::string("(unnamed)")) +
-            "' uses an feTurbulence approximation; rendered pixels may differ from the native "
-            "PAGX output.");
-      }
-      break;
+      auto* texture = static_cast<const TextureFilter*>(filter);
+      containsEffectiveTexture |=
+          !IsTextureFilterIdentity(texture->sizeX, texture->sizeY, texture->radius);
+    }
+  }
+  if (containsEffectiveTexture && _ctx->textureFallbackLayers.insert(layer).second) {
+    auto name = layer != nullptr && !layer->id.empty() ? layer->id : std::string("(unnamed)");
+    auto reason = _ctx->textureFallbackReasons.find(layer);
+    if (reason != _ctx->textureFallbackReasons.end()) {
+      _ctx->addWarning("HTMLExporter: TextureFilter on layer '" + name + "' " + reason->second +
+                       "; using the HTML feTurbulence approximation because rendered pixels may "
+                       "differ from the native PAGX output.");
+    } else {
+      _ctx->addWarning("HTMLExporter: TextureFilter on layer '" + name +
+                       "' uses an feTurbulence approximation; rendered pixels may differ from the "
+                       "native PAGX output.");
     }
   }
   bool needSVG = false;
@@ -212,8 +222,9 @@ std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters
       }
       case NodeType::TextureFilter: {
         auto t = static_cast<const TextureFilter*>(f);
-        signature += FloatToString(t->sizeX) + "," + FloatToString(t->sizeY) + "," +
-                     FloatToString(t->radius) + "," + std::to_string(t->seed) + "," +
+        auto normalized = NormalizeTextureFilterParams(t->sizeX, t->sizeY, t->radius);
+        signature += FloatToString(normalized.sizeX) + "," + FloatToString(normalized.sizeY) + "," +
+                     FloatToString(normalized.radius) + "," + std::to_string(t->seed) + "," +
                      (t->clipToShape ? "1" : "0");
         break;
       }

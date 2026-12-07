@@ -34,10 +34,12 @@
 #include "pagx/nodes/SolidColor.h"
 #include "pagx/nodes/Stroke.h"
 #include "pagx/nodes/TextBox.h"
+#include "pagx/nodes/TextureFilter.h"
 #include "pagx/types/BlendMode.h"
 #include "pagx/types/Color.h"
 #include "pagx/types/Matrix.h"
 #include "pagx/utils/ExporterUtils.h"
+#include "pagx/utils/TextureFilterUtils.h"
 
 namespace pagx {
 
@@ -228,7 +230,9 @@ PPTFeatureFlags ProbeLayerFeatures(const Layer* layer) {
     if (type == NodeType::ColorMatrixFilter) {
       out.hasColorMatrix = true;
     } else if (type == NodeType::TextureFilter) {
-      out.hasTextureFilter = true;
+      auto* texture = static_cast<const TextureFilter*>(filter);
+      out.hasTextureFilter |=
+          !IsTextureFilterIdentity(texture->sizeX, texture->sizeY, texture->radius);
     } else if (type == NodeType::BlendFilter) {
       auto* blend = static_cast<const BlendFilter*>(filter);
       if (!IsSupportedBlendFilterMode(blend->blendMode)) {

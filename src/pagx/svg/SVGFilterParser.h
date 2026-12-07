@@ -60,6 +60,7 @@ class SVGFilterParser {
 
   bool isInnerShadowComposite(const std::shared_ptr<DOMNode>& node) const;
   bool isAlphaExtractMatrix(const std::shared_ptr<DOMNode>& node) const;
+  bool isIdentityAlphaTransfer(const std::shared_ptr<DOMNode>& node) const;
   bool isMorphologyInput(const std::shared_ptr<DOMNode>& node, float* spread) const;
   bool isBlendOfSourceGraphic(const std::vector<std::shared_ptr<DOMNode>>& primitives,
                               size_t blendIndex) const;

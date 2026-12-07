@@ -81,11 +81,11 @@
 #include "pagx/nodes/ViewModelProperty.h"
 #include "pagx/svg/SVGPathParser.h"
 #include "pagx/types/Data.h"
-#include "pagx/utils/ExporterUtils.h"
 #include "pagx/utils/ImageMime.h"
 #include "pagx/utils/ImportFormat.h"
 #include "pagx/utils/OutputView.h"
 #include "pagx/utils/PAGXArchiveWriter.h"
+#include "pagx/utils/TextureFilterUtils.h"
 #include "pagx/utils/StringParser.h"
 #include "pagx/xml/XMLBuilder.h"
 

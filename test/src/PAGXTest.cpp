@@ -868,6 +868,19 @@ PAGX_TEST(PAGXTest, TextureFilterRejectsOutOfRangeSeed) {
   EXPECT_EQ(texture->seed, 0U);
 }
 
+PAGX_TEST(PAGXTest, TextureFilterReportsInvalidNumericParameters) {
+  auto doc = pagx::PAGXImporter::FromXML(
+      "<pagx width=\"100\" height=\"100\"><Layer><TextureFilter id=\"texture\" "
+      "sizeX=\"nan\" sizeY=\"150\" radius=\"-1\"/></Layer></pagx>");
+  ASSERT_TRUE(doc != nullptr);
+  EXPECT_EQ(doc->errors.size(), 3u);
+  auto* texture = doc->findNode<pagx::TextureFilter>("texture");
+  ASSERT_NE(texture, nullptr);
+  EXPECT_FLOAT_EQ(texture->sizeX, pagx::Default<pagx::TextureFilter>().sizeX);
+  EXPECT_FLOAT_EQ(texture->sizeY, 100.0f);
+  EXPECT_FLOAT_EQ(texture->radius, 0.0f);
+}
+
 static std::vector<uint8_t> RenderTextureOrderScene(bool blurFirst) {
   constexpr int Width = 240;
   constexpr int Height = 180;
@@ -1030,6 +1043,34 @@ PAGX_TEST(PAGXTest, TextureFilterRoundTripAndRuntime) {
   VerifyFile(pagxPath, "texture_filter_roundtrip");
 }
 
+PAGX_TEST(PAGXTest, TextureFilterRuntimeNormalizesParameters) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {50, 50};
+  rect->size = {80, 80};
+  auto* fill = doc->makeNode<pagx::Fill>();
+  auto* color = doc->makeNode<pagx::SolidColor>();
+  color->color = {1, 0, 0, 1};
+  fill->color = color;
+  auto* texture = doc->makeNode<pagx::TextureFilter>("texture-normalized");
+  texture->sizeX = -5.0f;
+  texture->sizeY = 150.0f;
+  texture->radius = NAN;
+  layer->contents = {rect, fill};
+  layer->filters = {texture};
+  doc->layers = {layer};
+  doc->applyLayout();
+
+  auto build = pagx::LayerBuilder::BuildWithMap(doc.get());
+  ASSERT_NE(build.root, nullptr);
+  auto runtimeFilter = build.binding.get<tgfx::TextureFilter>(texture);
+  ASSERT_NE(runtimeFilter, nullptr);
+  EXPECT_FLOAT_EQ(runtimeFilter->sizeX(), 0.0f);
+  EXPECT_FLOAT_EQ(runtimeFilter->sizeY(), 100.0f);
+  EXPECT_FLOAT_EQ(runtimeFilter->radius(), pagx::Default<pagx::TextureFilter>().radius);
+}
+
 // A TextBox resize can leave the rendered glyph bounds unchanged. The texture phase must still
 // follow the layout frame so it matches design-tool behavior.
 PAGX_TEST(PAGXTest, TextureFilterFollowsTextBoxFilterContentSize) {
@@ -1124,6 +1165,37 @@ PAGX_TEST(PAGXTest, TextureFilterFollowsTextBoxFilterContentSize) {
   ASSERT_TRUE(runtimeLayer != nullptr);
   runtimeLayer->setFilterContentSize(tgfx::Size::Make(0.0f, 0.0f));
   EXPECT_FALSE(runtimeLayer->filterContentSize().has_value());
+}
+
+PAGX_TEST(PAGXTest, NoiseFilterSharesTextBoxFilterContentSize) {
+  auto doc = pagx::PAGXDocument::Make(400, 180);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  layer->width = 400;
+  layer->height = 180;
+  auto* textBox = doc->makeNode<pagx::TextBox>();
+  textBox->width = 200;
+  textBox->height = 80;
+  auto* noise = doc->makeNode<pagx::NoiseFilter>("noise");
+  layer->contents = {textBox};
+  layer->filters = {noise};
+  doc->layers = {layer};
+  doc->applyLayout();
+
+  auto scene = pagx::PAGScene::Make(doc);
+  ASSERT_NE(scene, nullptr);
+  auto runtimeNoise = scene->mutableBinding()->get<tgfx::NoiseFilter>(noise);
+  ASSERT_NE(runtimeNoise, nullptr);
+  auto runtimeLayer = scene->mutableBinding()->get<pagx::PAGXVectorLayer>(layer);
+  ASSERT_NE(runtimeLayer, nullptr);
+  ASSERT_TRUE(runtimeLayer->filterContentSize().has_value());
+  EXPECT_FLOAT_EQ(runtimeLayer->filterContentSize()->width, 200.0f);
+  EXPECT_FLOAT_EQ(runtimeLayer->filterContentSize()->height, 80.0f);
+
+  textBox->width = 400;
+  doc->notifyChange({layer}, true);
+  ASSERT_TRUE(runtimeLayer->filterContentSize().has_value());
+  EXPECT_FLOAT_EQ(runtimeLayer->filterContentSize()->width, 400.0f);
+  EXPECT_FLOAT_EQ(runtimeLayer->filterContentSize()->height, 80.0f);
 }
 
 CLI_TEST(PAGXTextureFilterCliTest, ZeroSizeAndRangeClamp) {

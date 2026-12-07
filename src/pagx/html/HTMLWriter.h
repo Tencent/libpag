@@ -217,10 +217,10 @@ class HTMLWriterContext {
 
   // Cache: source absolute file path → assigned filename inside staticImgDir. Used by
   // GetImageSrc to deduplicate identical source paths (one source copied at most once per
-  // document) and to track already-claimed filenames so distinct sources sharing the same
-  // basename receive disambiguated copies (e.g. "logo.png", "logo_1.png").
+  // document) and to track filenames claimed by Texture rasters or external copies. Distinct
+  // sources sharing a basename receive disambiguated copies (e.g. "logo.png", "logo_1.png").
   std::unordered_map<std::string, std::string> externalImageCopies = {};
-  std::unordered_set<std::string> externalImageClaimedNames = {};
+  std::unordered_set<std::string> resourceClaimedNames = {};
 
   // ToData only: Image* → assigned assets/ filename, so one Image is embedded
   // at most once into the archive.
@@ -235,6 +235,10 @@ class HTMLWriterContext {
 
   // Shared PAGX -> tgfx build used by Texture rasterization and filter-region calculation.
   std::shared_ptr<LayerBuildResult> layerBuildResult = nullptr;
+
+  // Layers referenced as masks define clip geometry rather than visible content. Texture baking and
+  // the DOM writer share this set so mask subtrees never produce orphan assets or duplicate content.
+  std::unordered_set<const Layer*> maskReferenceLayers = {};
 
   // Set by writeLayer before calling writeRepeater, when the layer div was shifted into
   // negative quadrants to cover every Repeater copy's union bounds. Each copy's transform
@@ -287,11 +291,16 @@ class HTMLWriterContext {
   std::unordered_map<std::string, std::string> filterDefIds = {};
   std::vector<std::string>* warnings = nullptr;
   std::unordered_set<const Layer*> textureFallbackLayers = {};
+  std::unordered_map<const Layer*, std::string> textureFallbackReasons = {};
 
   void addWarning(std::string message);
 
   std::string nextId(const std::string& prefix) {
     return prefix + std::to_string(_id++);
+  }
+
+  bool claimResourceName(const std::string& name) {
+    return resourceClaimedNames.insert(name).second;
   }
 
  private:
@@ -383,10 +392,6 @@ class HTMLWriter {
   void writeLayer(HTMLBuilder& out, const Layer* layer, float parentAlpha = 1.0f,
                   bool distributeAlpha = false, bool isFlexItem = false,
                   LayoutMode parentLayout = LayoutMode::None);
-
-  // Layers referenced through Layer::mask, collected once per document. Nested siblings of their
-  // owner are mask definitions too, so writeLayer consults this set as well.
-  std::unordered_set<const Layer*> maskReferenceLayers = {};
 
  private:
   friend struct ElementDispatchStateGuard;

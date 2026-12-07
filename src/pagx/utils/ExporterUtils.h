@@ -36,18 +36,6 @@ namespace pagx {
 class PAGXDocument;
 class TextureFilter;
 
-struct NormalizedTextureFilterParams {
-  float sizeX = 0;
-  float sizeY = 0;
-  float radius = 0;
-};
-
-/**
- * Clamps finite TextureFilter values to [0, 100] and replaces non-finite values with the PAGX
- * defaults.
- */
-NormalizedTextureFilterParams NormalizeTextureFilterParams(float sizeX, float sizeY, float radius);
-
 struct FillStrokeInfo {
   const Fill* fill = nullptr;
   const Stroke* stroke = nullptr;
@@ -90,13 +78,9 @@ uint32_t TextureSVGSeed(uint32_t seed);
  */
 float TextureSVGFrequency(float size);
 
-/**
- * Parses an unsigned decimal Texture seed without accepting signs, prefixes, whitespace, overflow,
- * or trailing characters.
- */
-bool ParseTextureSeed(const std::string& text, uint32_t* seed);
-
-// Returns the symmetric texture displacement margin in layer-local units.
+// Returns the texture displacement margin in layer-local units. TextureFilter currently produces
+// symmetric bounds; this helper validates the left/top side and falls back to the total width or
+// height if that symmetry assumption ever stops holding.
 float TextureFilterOutset(const TextureFilter* filter);
 
 /**

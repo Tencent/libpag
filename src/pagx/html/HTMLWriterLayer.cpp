@@ -18,7 +18,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <iostream>
 #include <string>
 #include <vector>
 #include "base/utils/MathUtil.h"
@@ -2337,9 +2336,9 @@ void HTMLWriter::writeLayer(HTMLBuilder& out, const Layer* layer, float parentAl
       if (ls->nodeType() == NodeType::DropShadowStyle) {
         auto ds = static_cast<const DropShadowStyle*>(ls);
         if (ds->spread != 0) {
-          std::cerr
-              << "HTMLExporter: DropShadowStyle spread is not supported and was ignored on layer '"
-              << layer->id << "'.\n";
+          _ctx->addWarning(
+              "HTMLExporter: DropShadowStyle spread is not supported and was ignored on layer '" +
+              (layer->id.empty() ? std::string("(unnamed)") : layer->id) + "'.");
         }
         if (hasBlendMode) {
           if (!pendingFilterDropShadows.empty()) {
@@ -2432,9 +2431,9 @@ void HTMLWriter::writeLayer(HTMLBuilder& out, const Layer* layer, float parentAl
         }
         auto is = static_cast<const InnerShadowStyle*>(ls);
         if (is->spread != 0) {
-          std::cerr
-              << "HTMLExporter: InnerShadowStyle spread is not supported and was ignored on layer '"
-              << layer->id << "'.\n";
+          _ctx->addWarning(
+              "HTMLExporter: InnerShadowStyle spread is not supported and was ignored on layer '" +
+              (layer->id.empty() ? std::string("(unnamed)") : layer->id) + "'.");
         }
         if (hasBlendMode) {
           aboveStyles.push_back({NodeType::InnerShadowStyle, ls});
@@ -2917,7 +2916,7 @@ void HTMLWriter::writeLayerInner(HTMLBuilder& out, const Layer* layer, float con
     // child would paint the mask's own fill (e.g. a solid rounded rect) on top of the masked
     // content as an opaque patch. The node stays in `children` because the clip-def writer
     // (writeClipContent) and the tgfx bake path both still need it.
-    if (child == layer->mask || maskReferenceLayers.count(child) != 0) {
+    if (child == layer->mask || _ctx->maskReferenceLayers.count(child) != 0) {
       continue;
     }
     bool childIsFlexItem = isFlexContainer && child->includeInLayout;

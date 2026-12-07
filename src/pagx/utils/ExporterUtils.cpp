@@ -18,32 +18,19 @@
 
 #include "pagx/utils/ExporterUtils.h"
 #include <algorithm>
-#include <charconv>
 #include <cmath>
-#include <system_error>
 #include "base/utils/MathUtil.h"
 #include "pagx/PAGXDefaults.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/nodes/TextureFilter.h"
 #include "pagx/runtime/Matrix3DDecompose.h"
+#include "pagx/utils/TextureFilterUtils.h"
 #include "tgfx/layers/filters/TextureFilter.h"
 
 namespace pagx {
 
 using pag::DegreesToRadians;
 using pag::FloatNearlyZero;
-
-NormalizedTextureFilterParams NormalizeTextureFilterParams(float sizeX, float sizeY, float radius) {
-  const auto& defaults = Default<TextureFilter>();
-  auto normalize = [](float value, float fallback) {
-    if (!std::isfinite(value)) {
-      return fallback;
-    }
-    return std::clamp(value, 0.0f, 100.0f);
-  };
-  return {normalize(sizeX, defaults.sizeX), normalize(sizeY, defaults.sizeY),
-          normalize(radius, defaults.radius)};
-}
 
 FillStrokeInfo CollectFillStroke(const std::vector<Element*>& contents) {
   FillStrokeInfo info = {};
@@ -122,16 +109,6 @@ float TextureSVGFrequency(float size) {
   return 1.0f / effectiveSize;
 }
 
-bool ParseTextureSeed(const std::string& text, uint32_t* seed) {
-  if (seed == nullptr || text.empty()) {
-    return false;
-  }
-  const auto* begin = text.data();
-  const auto* end = begin + text.size();
-  auto result = std::from_chars(begin, end, *seed, 10);
-  return result.ec == std::errc() && result.ptr == end;
-}
-
 float TextureFilterOutset(const TextureFilter* filter) {
   auto normalized = NormalizeTextureFilterParams(filter->sizeX, filter->sizeY, filter->radius);
   auto runtime = tgfx::TextureFilter::Make(normalized.sizeX, normalized.sizeY, normalized.radius,
@@ -140,7 +117,11 @@ float TextureFilterOutset(const TextureFilter* filter) {
     return 0.0f;
   }
   auto bounds = runtime->filterBounds(tgfx::Rect::MakeWH(1.0f, 1.0f), 1.0f);
-  return std::max(0.0f, -bounds.left);
+  auto left = std::max(0.0f, -bounds.left);
+  auto top = std::max(0.0f, -bounds.top);
+  auto right = std::max(0.0f, bounds.x() + bounds.width() - 1.0f);
+  auto bottom = std::max(0.0f, bounds.y() + bounds.height() - 1.0f);
+  return std::max({left, top, right, bottom});
 }
 
 Matrix BuildLayerMatrix(const Layer* layer) {

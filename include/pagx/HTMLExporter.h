@@ -72,11 +72,12 @@ struct HTMLExportOptions {
   bool extractStyleSheet = true;
 
   /**
-   * When true, layers carrying TextureFilter are rasterized through the native tgfx renderer and
-   * embedded as PNG assets. This preserves PAGX pixels at the cost of turning the affected layer
-   * subtree into an image. When false, TextureFilter is emitted as an feTurbulence approximation
-   * and a warning is returned. If rasterization is unavailable, the exporter falls back to the
-   * approximation and reports why.
+   * When true, self-contained layers carrying an effective TextureFilter are rasterized through
+   * the native tgfx renderer and embedded as PNG assets. This preserves PAGX pixels at the cost of
+   * turning the affected layer subtree into an image. Identity filters and layers whose subtree
+   * samples the backdrop remain on the HTML approximation path. When false, TextureFilter is
+   * emitted as an feTurbulence approximation and a warning is returned. If rasterization is
+   * unavailable, the exporter falls back to the approximation and reports why.
    *
    * The default is true, matching SVGExporter and PPTExporter fidelity-first behavior.
    */
@@ -87,8 +88,9 @@ struct HTMLExportOptions {
  * HTMLExporter converts a PAGXDocument into HTML/CSS/SVG format.
  * The output is a standalone HTML fragment intended to reproduce PAGX content in modern browsers,
  * except for the declared fallbacks below. Non-zero shadow-style spread is omitted with a warning.
- * TextureFilter is rasterized by default; setting bakeUnsupported=false selects the documented
- * feTurbulence approximation and reports a warning.
+ * Self-contained effective TextureFilters are rasterized by default; identity filters and
+ * backdrop-sampling subtrees use the documented feTurbulence approximation. Setting
+ * bakeUnsupported=false selects that approximation for every TextureFilter and reports warnings.
  * GPU locking: callers must not hold the same GPU device's context lock while calling export
  * methods. The exporter acquires and releases device locks internally when rasterizing assets.
  */
@@ -101,7 +103,7 @@ class HTMLExporter {
    * CSS styles and SVG elements that visually reproduce the PAGX content in modern browsers.
    *
    * Resource directory contract: `resourceDir` is a mandatory absolute directory path where the
-   * exporter writes auxiliary image files. Two kinds of files land there:
+   * exporter writes auxiliary image files. Three kinds of files land there:
    *   1. PNGs rasterized from shapes whose color sources CSS cannot express natively
    *      (DiamondGradient, tiled ImagePattern, PlusDarker backdrops).
    *   2. PNGs rasterized for layers whose TextureFilter requires exact native pixels.

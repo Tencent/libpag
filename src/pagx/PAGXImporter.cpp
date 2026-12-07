@@ -90,12 +90,12 @@
 #include "pagx/svg/SVGPathParser.h"
 #include "pagx/types/Color.h"
 #include "pagx/utils/Base64.h"
-#include "pagx/utils/ExporterUtils.h"
 #include "pagx/utils/ImportFormat.h"
 #include "pagx/utils/ImportResources.h"
 #include "pagx/utils/LayerTransformUtils.h"
 #include "pagx/utils/OutputView.h"
 #include "pagx/utils/StringParser.h"
+#include "pagx/utils/TextureFilterUtils.h"
 #include "pagx/xml/XMLDOM.h"
 
 namespace pagx {
@@ -2655,15 +2655,38 @@ static NoiseFilter* ParseNoiseFilter(const DOMNode* node, PAGXDocument* doc) {
   return filter;
 }
 
+static float GetTextureFloatAttribute(const DOMNode* node, const std::string& name,
+                                      float defaultValue, PAGXDocument* doc) {
+  auto* value = node->findAttribute(name);
+  if (value == nullptr || value->empty()) {
+    return defaultValue;
+  }
+  float parsed = 0;
+  if (!ParseFiniteFloat(*value, &parsed)) {
+    ReportError(doc, node, "Invalid finite value '" + *value + "' for '" + name + "' attribute.");
+    return defaultValue;
+  }
+  return parsed;
+}
+
 static TextureFilter* ParseTextureFilter(const DOMNode* node, PAGXDocument* doc) {
   auto filter = makeNodeFromXML<TextureFilter>(node, doc);
   if (!filter) {
     return nullptr;
   }
-  filter->sizeX = GetFloatAttribute(node, "sizeX", Default<TextureFilter>().sizeX, doc);
-  filter->sizeY = GetFloatAttribute(node, "sizeY", Default<TextureFilter>().sizeY, doc);
-  filter->radius = GetFloatAttribute(node, "radius", Default<TextureFilter>().radius, doc);
+  filter->sizeX = GetTextureFloatAttribute(node, "sizeX", Default<TextureFilter>().sizeX, doc);
+  filter->sizeY = GetTextureFloatAttribute(node, "sizeY", Default<TextureFilter>().sizeY, doc);
+  filter->radius = GetTextureFloatAttribute(node, "radius", Default<TextureFilter>().radius, doc);
   auto normalized = NormalizeTextureFilterParams(filter->sizeX, filter->sizeY, filter->radius);
+  if (filter->sizeX != normalized.sizeX) {
+    ReportError(doc, node, "TextureFilter sizeX was clamped to the supported [0,100] range.");
+  }
+  if (filter->sizeY != normalized.sizeY) {
+    ReportError(doc, node, "TextureFilter sizeY was clamped to the supported [0,100] range.");
+  }
+  if (filter->radius != normalized.radius) {
+    ReportError(doc, node, "TextureFilter radius was clamped to the supported [0,100] range.");
+  }
   filter->sizeX = normalized.sizeX;
   filter->sizeY = normalized.sizeY;
   filter->radius = normalized.radius;

@@ -72,11 +72,13 @@ struct SVGExportOptions {
    * Whether to bake layers that carry features SVG cannot losslessly represent (TextPath,
    * TextModifier, diamond/conic gradient) into embedded PNG patches. When true, such a layer is
    * baked to an embedded PNG and emitted as an &lt;image&gt; so the visual result is preserved.
-   * When false, the exporter falls through to the vector path and those features degrade silently
-   * (TextPath / TextModifier drop, diamond/conic gradient fall back to radial). BackgroundBlurStyle
-   * and GlassStyle are always kept as vector output with the backdrop effect silently dropped,
-   * since SVG has no portable backdrop-blur / glass primitive. Naming is aligned with
-   * PPTExportOptions::bakeUnsupported.
+   * When false, the exporter falls through to the vector path, emits those features on a
+   * best-effort basis (TextPath / TextModifier drop, diamond/conic gradient fall back to radial),
+   * and reports the degradation. BackgroundBlurStyle and GlassStyle remain vector output with the
+   * backdrop effect silently dropped, since SVG has no portable backdrop-blur / glass primitive.
+   * TextureFilter chains combined with layer styles, InnerShadowFilter, or NoiseFilter are baked
+   * because their source-order semantics are not currently losslessly representable by the SVG
+   * emitter. Naming is aligned with PPTExportOptions::bakeUnsupported.
    * The default value is true.
    */
   bool bakeUnsupported = true;

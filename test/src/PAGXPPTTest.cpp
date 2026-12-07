@@ -5025,6 +5025,30 @@ PAGX_TEST(PAGXPPTTest, TextureFilterAlwaysUsesRasterFallback) {
   EXPECT_NE(bytes.find("ppt/media/image1.png"), std::string::npos);
 }
 
+PAGX_TEST(PAGXPPTTest, IdentityTextureFilterDoesNotRasterize) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {100, 100};
+  rect->size = {120, 120};
+  layer->contents = {rect, MakeSolidFill(doc.get(), {0.3f, 0.6f, 0.9f, 1.0f})};
+  auto* texture = doc->makeNode<pagx::TextureFilter>();
+  texture->sizeX = 0;
+  texture->sizeY = 18;
+  texture->radius = 10;
+  layer->filters = {texture};
+  doc->layers = {layer};
+
+  auto features = pagx::ProbeLayerFeatures(layer);
+  EXPECT_FALSE(features.hasTextureFilter);
+  EXPECT_FALSE(features.needsRasterization(false));
+
+  texture->sizeX = 18;
+  features = pagx::ProbeLayerFeatures(layer);
+  EXPECT_TRUE(features.hasTextureFilter);
+  EXPECT_TRUE(features.needsRasterization(false));
+}
+
 PAGX_TEST(PAGXPPTTest, MultipleShadowStylesAndFilters) {
   auto doc = pagx::PAGXDocument::Make(400, 300);
   auto* layer = doc->makeNode<pagx::Layer>();

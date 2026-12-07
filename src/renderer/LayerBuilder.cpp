@@ -81,6 +81,7 @@
 #include "pagx/utils/Base64.h"
 #include "pagx/utils/LayerTransformUtils.h"
 #include "pagx/utils/TextUtils.h"
+#include "pagx/utils/TextureFilterUtils.h"
 #include "renderer/GlyphRunRenderer.h"
 #include "renderer/TextHolder.h"
 #include "tgfx/core/ColorSpace.h"
@@ -3627,12 +3628,11 @@ class LayerBuilderContext {
       }
       case NodeType::TextureFilter: {
         auto filter = static_cast<const pagx::TextureFilter*>(node);
-        if (!std::isfinite(filter->sizeX) || !std::isfinite(filter->sizeY) ||
-            !std::isfinite(filter->radius)) {
-          return nullptr;
-        }
-        auto tgfxFilter = tgfx::TextureFilter::Make(filter->sizeX, filter->sizeY, filter->radius,
-                                                    filter->seed, filter->clipToShape);
+        auto normalized =
+            NormalizeTextureFilterParams(filter->sizeX, filter->sizeY, filter->radius);
+        auto tgfxFilter =
+            tgfx::TextureFilter::Make(normalized.sizeX, normalized.sizeY, normalized.radius,
+                                      filter->seed, filter->clipToShape);
         _result.binding.set(filter, tgfxFilter);
         bindTextureFilterChannels(filter);
         return tgfxFilter;

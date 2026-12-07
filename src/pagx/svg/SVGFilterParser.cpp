@@ -27,8 +27,8 @@
 #include "pagx/nodes/NoiseFilter.h"
 #include "pagx/nodes/TextureFilter.h"
 #include "pagx/svg/SVGNoiseUtils.h"
-#include "pagx/utils/ExporterUtils.h"
 #include "pagx/utils/StringParser.h"
+#include "pagx/utils/TextureFilterUtils.h"
 
 namespace pagx {
 namespace {
@@ -203,6 +203,17 @@ bool SVGFilterParser::isAlphaExtractMatrix(const std::shared_ptr<DOMNode>& node)
     }
   }
   return std::fabs(values[18] - 1.0f) <= 1e-6f && std::fabs(values[19]) <= 1e-6f;
+}
+
+bool SVGFilterParser::isIdentityAlphaTransfer(const std::shared_ptr<DOMNode>& node) const {
+  if (!node || node->name != "feComponentTransfer") {
+    return false;
+  }
+  auto child = node->getFirstChild();
+  if (!child || child->name != "feFuncA" || context_->getAttribute(child, "type") != "identity") {
+    return false;
+  }
+  return child->getNextSibling() == nullptr;
 }
 
 bool SVGFilterParser::isMorphologyInput(const std::shared_ptr<DOMNode>& node, float* spread) const {
@@ -513,36 +524,62 @@ size_t SVGFilterParser::parseTexture(const std::vector<std::shared_ptr<DOMNode>>
   if (frequency.empty() || !IsFinitePositive(frequency[0]) ||
       (frequency.size() > 1 && !IsFinitePositive(frequency[1])) ||
       context_->getAttribute(turbulence, "type") != "fractalNoise" ||
-      context_->getAttribute(turbulence, "numOctaves", "3") != "3" ||
+      context_->getAttribute(turbulence, "numOctaves") != "3" ||
       context_->getAttribute(displacement, "xChannelSelector") != "R" ||
       context_->getAttribute(displacement, "yChannelSelector") != "G") {
     return 0;
   }
 
-  auto* texture = context_->_document->makeNode<TextureFilter>();
-  texture->sizeX = 1.0f / frequency[0];
-  texture->sizeY = frequency.size() > 1 ? 1.0f / frequency[1] : texture->sizeX;
-  texture->sizeX =
-      ParseFloatOr(context_->getAttribute(turbulence, "data-pagx-size-x"), texture->sizeX);
-  texture->sizeY =
-      ParseFloatOr(context_->getAttribute(turbulence, "data-pagx-size-y"), texture->sizeY);
-  texture->sizeX = std::clamp(texture->sizeX, 0.0f, 100.0f);
-  texture->sizeY = std::clamp(texture->sizeY, 0.0f, 100.0f);
-  const float scale = ParseFloatOr(context_->getAttribute(displacement, "scale"), 0.0f);
-  texture->radius = std::clamp(std::fabs(scale) * 0.5f, 0.0f, 100.0f);
+  auto sizeX = 1.0f / frequency[0];
+  auto sizeY = frequency.size() > 1 ? 1.0f / frequency[1] : sizeX;
+  auto sizeXText = context_->getAttribute(turbulence, "data-pagx-size-x");
+  auto sizeYText = context_->getAttribute(turbulence, "data-pagx-size-y");
+  if ((!sizeXText.empty() && !ParseFiniteFloat(sizeXText, &sizeX)) ||
+      (!sizeYText.empty() && !ParseFiniteFloat(sizeYText, &sizeY))) {
+    context_->_document->errors.push_back(
+        "TextureFilter size attributes must be finite numbers; filter ignored.");
+    return 0;
+  }
+  auto scaleText = context_->getAttribute(displacement, "scale");
+  float scale = 0.0f;
+  if (!scaleText.empty() && !ParseFiniteFloat(scaleText, &scale)) {
+    context_->_document->errors.push_back(
+        "TextureFilter displacement scale must be a finite number; filter ignored.");
+    return 0;
+  }
+  auto radius = std::fabs(scale) * 0.5f;
+  if (!std::isfinite(sizeX) || !std::isfinite(sizeY) || !std::isfinite(radius)) {
+    context_->_document->errors.push_back(
+        "TextureFilter parameters overflow float range; filter ignored.");
+    return 0;
+  }
+  if (sizeX < 0 || sizeX > 100 || sizeY < 0 || sizeY > 100 || radius > 100) {
+    context_->_document->errors.push_back(
+        "TextureFilter parameters were clamped to the supported [0,100] range.");
+  }
+  auto normalized = NormalizeTextureFilterParams(sizeX, sizeY, radius);
   const auto originalSeed = context_->getAttribute(turbulence, "data-pagx-seed");
   const auto seedText =
       originalSeed.empty() ? context_->getAttribute(turbulence, "seed", "0") : originalSeed;
   uint32_t seed = 0;
-  texture->seed = ParseTextureSeed(seedText, &seed) ? seed : 0;
-  texture->clipToShape =
-      context_->getAttribute(turbulence, "data-pagx-clip-to-shape", "false") == "true";
+  uint32_t parsedSeed = 0;
+  if (!seedText.empty() && !ParseTextureSeed(seedText, &parsedSeed)) {
+    context_->_document->errors.push_back("TextureFilter seed must be an unsigned 32-bit integer.");
+  } else {
+    seed = parsedSeed;
+  }
+  bool clipToShape = false;
 
   size_t consumed = 1;
   auto displacedResult = context_->getAttribute(displacement, "result");
+  bool hasTransfer = false;
   if (index + consumed < primitives.size() &&
       primitives[index + consumed]->name == "feComponentTransfer" &&
       context_->getAttribute(primitives[index + consumed], "in") == displacedResult) {
+    if (!isIdentityAlphaTransfer(primitives[index + consumed])) {
+      return 0;
+    }
+    hasTransfer = true;
     displacedResult = context_->getAttribute(primitives[index + consumed], "result");
     ++consumed;
   }
@@ -550,9 +587,18 @@ size_t SVGFilterParser::parseTexture(const std::vector<std::shared_ptr<DOMNode>>
       context_->getAttribute(primitives[index + consumed], "in") == displacedResult &&
       context_->getAttribute(primitives[index + consumed], "in2") == input &&
       context_->getAttribute(primitives[index + consumed], "operator") == "atop") {
-    texture->clipToShape = true;
+    clipToShape = true;
     ++consumed;
+  } else if (hasTransfer) {
+    return 0;
   }
+
+  auto* texture = context_->_document->makeNode<TextureFilter>();
+  texture->sizeX = normalized.sizeX;
+  texture->sizeY = normalized.sizeY;
+  texture->radius = normalized.radius;
+  texture->seed = seed;
+  texture->clipToShape = clipToShape;
   filters.push_back(texture);
   return consumed;
 }

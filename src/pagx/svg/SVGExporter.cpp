@@ -80,6 +80,7 @@
 #include "pagx/utils/OutputView.h"
 #include "pagx/utils/RasterUtils.h"
 #include "pagx/utils/StringParser.h"
+#include "pagx/utils/TextureFilterUtils.h"
 #include "pagx/utils/StrokeGeometryUtils.h"
 #include "pagx/utils/TextUtils.h"
 #include "pagx/utils/Woff2FontGenerator.h"
@@ -1760,6 +1761,7 @@ std::string SVGWriter::writeFilterAndStyleDefs(const std::vector<LayerFilter*>& 
   constexpr float BLUR_MULTIPLIER = 3.0f;
 
   float textureMargin = 0.0f;
+  bool hasEffectiveTexture = false;
   for (const auto* filter : filters) {
     switch (filter->nodeType()) {
       case NodeType::BlurFilter: {
@@ -1785,6 +1787,8 @@ std::string SVGWriter::writeFilterAndStyleDefs(const std::vector<LayerFilter*>& 
       case NodeType::TextureFilter: {
         auto texture = static_cast<const TextureFilter*>(filter);
         textureMargin += TextureFilterOutset(texture);
+        hasEffectiveTexture |=
+            !IsTextureFilterIdentity(texture->sizeX, texture->sizeY, texture->radius);
         break;
       }
       default:
@@ -1809,6 +1813,12 @@ std::string SVGWriter::writeFilterAndStyleDefs(const std::vector<LayerFilter*>& 
   float pctRight = std::max(50.0f, std::ceil(marginRight));
   float pctTop = std::max(50.0f, std::ceil(marginTop));
   float pctBottom = std::max(50.0f, std::ceil(marginBottom));
+
+  if (hasEffectiveTexture) {
+    addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
+               "' uses an feTurbulence approximation for TextureFilter; rendered pixels may "
+               "differ from the native PAGX output.");
+  }
 
   std::string filterId = generateId("filter");
   _defs->openElement("filter");
@@ -3422,9 +3432,9 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer) {
   // rasterization is enabled, bake the whole layer to a
   // PNG so the visual result is preserved. The alternative (silently dropping unsupported
   // elements / degrading gradients to radial) is what the vector path below does.
-  // Note: the SVG feature probe only covers layer->contents; layer styles (including
-  // BackgroundBlurStyle and GlassStyle, which SVG has no portable primitive for) are handled
-  // separately by the explicit skip in writeStyleList / writeFilterAndStyleDefs.
+  // The probe covers layer contents and TextureFilter chains that combine with styles or filters
+  // requiring rasterization. Standalone layer styles, including BackgroundBlurStyle and GlassStyle,
+  // remain handled separately by the explicit skip in writeStyleList / writeFilterAndStyleDefs.
   auto features = ProbeLayerFeaturesForSVG(layer);
   if (_bakeUnsupported) {
     if (features.needsRasterization()) {
@@ -3436,7 +3446,8 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer) {
     if (features.needsRasterization()) {
       addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
                  "' uses SVG-unsupported features (TextPath / TextModifier / diamond or conic "
-                 "gradient / non-affine perspective) and bakeUnsupported is false; emitting as "
+                 "gradient / non-affine perspective / TextureFilter combined with layer styles, "
+                 "InnerShadowFilter, or NoiseFilter) and bakeUnsupported is false; emitting as "
                  "best-effort vector with those features dropped or downgraded.");
     }
   }

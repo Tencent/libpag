@@ -1337,6 +1337,11 @@ Texture parameters use the same layer-local units as Figma and are serialized 1:
 additional density or scale conversion. `seed` is a static unsigned 32-bit integer so every
 platform selects the same pattern. Only `sizeX`, `sizeY`, and `radius` are animatable.
 
+Deserializers report values outside `[0, 100]` and clamp finite values into that range. Non-finite
+numeric literals are invalid and are rejected by HTML and SVG import; PAGX XML import reports the
+error and restores the documented default. Programmatic runtime values use the same finite range
+normalization defensively.
+
 SVG and HTML approximations retain an explicit identity Texture primitive when a size is zero or
 `radius` is zero, so the filter type and editable parameters survive a round trip.
 

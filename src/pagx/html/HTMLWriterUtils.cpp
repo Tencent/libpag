@@ -223,7 +223,7 @@ static std::pair<std::string, std::string> SplitStemExt(const std::string& filen
 // returns the relative URL the HTML should reference. Same-source paths are copied at most
 // once per document via ctx->externalImageCopies; distinct sources sharing a basename receive
 // disambiguated names (e.g. "logo.png", "logo_1.png", ...) tracked in
-// ctx->externalImageClaimedNames. Returns an empty string when the destination cannot be
+// ctx->resourceClaimedNames. Returns an empty string when the destination cannot be
 // prepared or the file cannot be copied — the caller falls back to inlining.
 static std::string CopyExternalImageToStaticDir(const std::string& srcPath,
                                                 HTMLWriterContext* ctx) {
@@ -247,7 +247,7 @@ static std::string CopyExternalImageToStaticDir(const std::string& srcPath,
   std::string baseName = SanitizeBasename(srcPath);
   auto [stem, ext] = SplitStemExt(baseName);
   std::string candidate = baseName;
-  for (int suffix = 1; ctx->externalImageClaimedNames.count(candidate) > 0; suffix++) {
+  for (int suffix = 1; !ctx->claimResourceName(candidate); suffix++) {
     candidate = stem + "_" + std::to_string(suffix) + ext;
   }
 
@@ -257,7 +257,6 @@ static std::string CopyExternalImageToStaticDir(const std::string& srcPath,
     return {};
   }
   ctx->externalImageCopies[keyPath] = candidate;
-  ctx->externalImageClaimedNames.insert(candidate);
   return ctx->staticImgUrlPrefix + candidate;
 }
 
