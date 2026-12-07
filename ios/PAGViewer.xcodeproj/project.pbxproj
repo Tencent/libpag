@@ -20,6 +20,10 @@
 		C71C0DE0F1E2D3C4B5A69788 /* slots.png in Resources */ = {isa = PBXBuildFile; fileRef = C81C0DE0F1E2D3C4B5A69788 /* slots.png */; };
 		D11C0DE0F1E2D3C4B5A69788 /* labels.pag in Resources */ = {isa = PBXBuildFile; fileRef = D21C0DE0F1E2D3C4B5A69788 /* labels.pag */; };
 		D31C0DE0F1E2D3C4B5A69788 /* labels.png in Resources */ = {isa = PBXBuildFile; fileRef = D41C0DE0F1E2D3C4B5A69788 /* labels.png */; };
+		E11C0DE0F1E2D3C4B5A69788 /* motion.pag in Resources */ = {isa = PBXBuildFile; fileRef = E21C0DE0F1E2D3C4B5A69788 /* motion.pag */; };
+		E31C0DE0F1E2D3C4B5A69788 /* motion.png in Resources */ = {isa = PBXBuildFile; fileRef = E41C0DE0F1E2D3C4B5A69788 /* motion.png */; };
+		F11C0DE0F1E2D3C4B5A69788 /* states.pag in Resources */ = {isa = PBXBuildFile; fileRef = F21C0DE0F1E2D3C4B5A69788 /* states.pag */; };
+		F31C0DE0F1E2D3C4B5A69788 /* states.png in Resources */ = {isa = PBXBuildFile; fileRef = F41C0DE0F1E2D3C4B5A69788 /* states.png */; };
 		39FFF834E36D215369A6C844 /* QuartzCore.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 077CD20EF6AA82C6B688110D /* QuartzCore.framework */; };
 		426E486D429622A434D646F1 /* Metal.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 9CDEE9E0905D2E3AA05839FA /* Metal.framework */; };
 		4DA13EE829E9253300F85AC6 /* list in Resources */ = {isa = PBXBuildFile; fileRef = 4DA13EE729E9253300F85AC6 /* list */; };
@@ -136,6 +140,10 @@
 		C81C0DE0F1E2D3C4B5A69788 /* slots.png */ = {isa = PBXFileReference; includeInIndex = 1; name = slots.png; path = ../resources/pagx/pagxview/slots.png; sourceTree = "<group>"; };
 		D21C0DE0F1E2D3C4B5A69788 /* labels.pag */ = {isa = PBXFileReference; includeInIndex = 1; name = labels.pag; path = ../resources/pagx/pagxview/labels.pag; sourceTree = "<group>"; };
 		D41C0DE0F1E2D3C4B5A69788 /* labels.png */ = {isa = PBXFileReference; includeInIndex = 1; name = labels.png; path = ../resources/pagx/pagxview/labels.png; sourceTree = "<group>"; };
+		E21C0DE0F1E2D3C4B5A69788 /* motion.pag */ = {isa = PBXFileReference; includeInIndex = 1; name = motion.pag; path = ../resources/pagx/pagxview/motion.pag; sourceTree = "<group>"; };
+		E41C0DE0F1E2D3C4B5A69788 /* motion.png */ = {isa = PBXFileReference; includeInIndex = 1; name = motion.png; path = ../resources/pagx/pagxview/motion.png; sourceTree = "<group>"; };
+		F21C0DE0F1E2D3C4B5A69788 /* states.pag */ = {isa = PBXFileReference; includeInIndex = 1; name = states.pag; path = ../resources/pagx/pagxview/states.pag; sourceTree = "<group>"; };
+		F41C0DE0F1E2D3C4B5A69788 /* states.png */ = {isa = PBXFileReference; includeInIndex = 1; name = states.png; path = ../resources/pagx/pagxview/states.png; sourceTree = "<group>"; };
 		2375A7DB46144A489D58A363 /* PAGViewerTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = PAGViewerTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		4DA13EE729E9253300F85AC6 /* list */ = {isa = PBXFileReference; lastKnownFileType = folder; name = list; path = ../../assets/list; sourceTree = "<group>"; };
 		4DE99A4827BFC16F0003AA0A /* BackgroundView.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = BackgroundView.m; sourceTree = "<group>"; };
@@ -394,6 +402,10 @@
 				C81C0DE0F1E2D3C4B5A69788 /* slots.png */,
 				D21C0DE0F1E2D3C4B5A69788 /* labels.pag */,
 				D41C0DE0F1E2D3C4B5A69788 /* labels.png */,
+				E21C0DE0F1E2D3C4B5A69788 /* motion.pag */,
+				E41C0DE0F1E2D3C4B5A69788 /* motion.png */,
+				F21C0DE0F1E2D3C4B5A69788 /* states.pag */,
+				F41C0DE0F1E2D3C4B5A69788 /* states.png */,
 			);
 			sourceTree = "<group>";
 		};
@@ -515,6 +527,10 @@
 				C71C0DE0F1E2D3C4B5A69788 /* slots.png in Resources */,
 				D11C0DE0F1E2D3C4B5A69788 /* labels.pag in Resources */,
 				D31C0DE0F1E2D3C4B5A69788 /* labels.png in Resources */,
+				E11C0DE0F1E2D3C4B5A69788 /* motion.pag in Resources */,
+				E31C0DE0F1E2D3C4B5A69788 /* motion.png in Resources */,
+				F11C0DE0F1E2D3C4B5A69788 /* states.pag in Resources */,
+				F31C0DE0F1E2D3C4B5A69788 /* states.png in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

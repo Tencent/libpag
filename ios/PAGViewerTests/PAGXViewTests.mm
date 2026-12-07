@@ -52,8 +52,26 @@ constexpr float SlotHeight = 44;
 constexpr float CardLabelX = 180;
 constexpr float CardLabelY = 48;
 
+// Rectangles of the animated sample, as reported by the pagx command line tool.
+constexpr int MotionWidth = 375;
+constexpr int MotionHeight = 200;
+constexpr int MoverStartX = 20;
+constexpr int MoverEndX = 315;
+constexpr int MoverRowY = 100;
+constexpr int DotX = 30;
+constexpr int DotY = 150;
+constexpr float MotionSlotX = 200;
+constexpr float MotionSlotY = 140;
+constexpr float MotionSlotWidth = 155;
+constexpr float MotionSlotHeight = 40;
+constexpr float MotionHotspotX = 40;
+constexpr float MotionHotspotY = 100;
+constexpr NSTimeInterval FreezeWait = 0.6;
+
 NSString* const SlotName = @"redeemInput";
 NSString* const SlotId = @"slot_redeemInput";
+NSString* const MotionSlotName = @"banner";
+NSString* const MotionSlotId = @"slot_banner";
 
 int MaxChannelDiff(const uint8_t* first, const uint8_t* second) {
   int result = 0;
@@ -511,6 +529,279 @@ int MaxChannelDiff(const uint8_t* first, const uint8_t* second) {
   [self assertElement:elements[1] frame:CGRectMake(200, 140, 120, 40)];
 }
 
+- (void)testFreezeProgress {
+  UIImage* motionFirstFrame = [self imageNamed:@"motion"];
+  UIImage* stateFirstFrame = [self imageNamed:@"states"];
+  XCTAssertNotNil(motionFirstFrame);
+  XCTAssertNotNil(stateFirstFrame);
+  NSData* expectedMotion =
+      [self rgbaFromImage:motionFirstFrame size:CGSizeMake(MotionWidth, MotionHeight)];
+  NSData* expectedState =
+      [self rgbaFromImage:stateFirstFrame size:CGSizeMake(MotionWidth, MotionHeight)];
+  XCTAssertNotNil(expectedMotion);
+  XCTAssertNotNil(expectedState);
+
+  PAGXView.testFreezeProgress = @0;
+  @try {
+    PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, MotionWidth, MotionHeight)];
+    view.contentScaleFactor = 1;
+    UIView* slotView = [[UIView alloc] initWithFrame:CGRectZero];
+    [view setSlotView:slotView forName:MotionSlotName];
+    view.spec = [self motionSpec];
+    NSMutableArray<NSString*>* tapped = [NSMutableArray array];
+    view.onHotspot = ^(NSString* hotspotId) {
+      [tapped addObject:hotspotId];
+    };
+    XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+    view.onFirstFrame = ^{
+      [firstFrame fulfill];
+    };
+    [self.hostView addSubview:view];
+    [self waitForExpectations:@[ firstFrame ] timeout:10];
+
+    NSData* frozen = [self awaitDrawable:view];
+    XCTAssertNotNil(frozen);
+    [self assertPixels:expectedMotion closeTo:frozen];
+    [self assertPixelInData:frozen
+                       x:MoverStartX + 1
+                       y:MoverRowY
+                     red:255
+                   green:59
+                    blue:48
+                   width:MotionWidth];
+    [self assertPixelInData:frozen
+                       x:MoverEndX
+                       y:MoverRowY
+                     red:255
+                   green:255
+                    blue:255
+                   width:MotionWidth];
+
+    // A frozen view keeps its first frame while time passes and ignores play.
+    [NSThread sleepForTimeInterval:FreezeWait];
+    [view play];
+    [NSThread sleepForTimeInterval:FreezeWait];
+    NSData* later = [self awaitDrawable:view];
+    XCTAssertNotNil(later);
+    [self assertPixels:expectedMotion closeTo:later];
+
+    // Values, hotspots and slots keep working while the timeline is frozen.
+    XCTAssertTrue([view setBoolean:NO forField:@"showDot"]);
+    XCTAssertTrue([view testTouchBeganAtPoint:CGPointMake(MotionHotspotX, MotionHotspotY)
+                                    timestamp:0]);
+    XCTAssertTrue([view testTouchEndedAtPoint:CGPointMake(MotionHotspotX, MotionHotspotY)
+                                    timestamp:0.03]);
+    XCTAssertEqualObjects((@[ @"hs_mover" ]), tapped);
+    CGRect expectedSlot =
+        CGRectMake(MotionSlotX, MotionSlotY, MotionSlotWidth, MotionSlotHeight);
+    CGRect slotFrame = [self awaitSlotFrame:slotView inView:view expected:expectedSlot];
+    XCTAssertEqualWithAccuracy(slotFrame.origin.x, expectedSlot.origin.x, 1.0);
+    XCTAssertEqualWithAccuracy(slotFrame.origin.y, expectedSlot.origin.y, 1.0);
+    NSData* withoutDot = [self awaitPixelInView:view
+                                              x:DotX
+                                              y:DotY
+                                            red:255
+                                          green:255
+                                           blue:255
+                                          width:MotionWidth];
+    [self assertPixelInData:withoutDot
+                       x:DotX
+                       y:DotY
+                     red:255
+                   green:255
+                    blue:255
+                   width:MotionWidth];
+
+    // A state machine stays in its initial state while frozen.
+    PAGXView* stateView =
+        [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, MotionWidth, MotionHeight)];
+    stateView.contentScaleFactor = 1;
+    stateView.spec = [self statesSpec];
+    XCTestExpectation* stateFirstFrame = [self expectationWithDescription:@"state first frame"];
+    stateView.onFirstFrame = ^{
+      [stateFirstFrame fulfill];
+    };
+    [self.hostView addSubview:stateView];
+    [self waitForExpectations:@[ stateFirstFrame ] timeout:10];
+    [NSThread sleepForTimeInterval:FreezeWait];
+    NSData* frozenState = [self awaitDrawable:stateView];
+    XCTAssertNotNil(frozenState);
+    [self assertPixels:expectedState closeTo:frozenState];
+  } @finally {
+    PAGXView.testFreezeProgress = nil;
+  }
+
+  // Without the freeze the same asset plays on its own, so the checks above can fail.
+  PAGXView* playingView =
+      [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, MotionWidth, MotionHeight)];
+  playingView.contentScaleFactor = 1;
+  playingView.spec = [self motionSpec];
+  XCTestExpectation* playingFirstFrame = [self expectationWithDescription:@"playing first frame"];
+  playingView.onFirstFrame = ^{
+    [playingFirstFrame fulfill];
+  };
+  [self.hostView addSubview:playingView];
+  [self waitForExpectations:@[ playingFirstFrame ] timeout:10];
+  NSData* moved = [self awaitMovedSquare:playingView];
+  XCTAssertNotNil(moved);
+  [self assertPixelInData:moved
+                       x:MoverStartX + 1
+                       y:MoverRowY
+                     red:255
+                   green:255
+                    blue:255
+                   width:MotionWidth];
+}
+
+- (void)testSnapshot {
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, MotionWidth, MotionHeight)];
+  view.contentScaleFactor = 1;
+  UIView* slotView = [[UIView alloc] initWithFrame:CGRectZero];
+  slotView.backgroundColor = [UIColor magentaColor];
+  [view setSlotView:slotView forName:SlotName];
+  view.spec = [self slotsSpec];
+  XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+  view.onFirstFrame = ^{
+    [firstFrame fulfill];
+  };
+  [self.hostView addSubview:view];
+  [self waitForExpectations:@[ firstFrame ] timeout:10];
+
+  CGRect expectedSlot = CGRectMake(SlotX, SlotY, SlotWidth, SlotHeight);
+  CGRect slotFrame = [self awaitSlotFrame:slotView inView:view expected:expectedSlot];
+  XCTAssertEqualWithAccuracy(slotFrame.origin.x, expectedSlot.origin.x, 1.0);
+  XCTAssertEqualWithAccuracy(slotFrame.origin.y, expectedSlot.origin.y, 1.0);
+
+  NSData* rendered = [self awaitDrawable:view];
+  XCTAssertNotNil(rendered);
+  UIImage* snapshot = [view snapshotFull:NO];
+  XCTAssertNotNil(snapshot);
+  NSData* snapshotPixels =
+      [self rgbaFromImage:snapshot size:CGSizeMake(RolesWidth, RolesHeight)];
+  XCTAssertNotNil(snapshotPixels);
+
+  // The PAGX part matches the window outside the slot, and the slot view is drawn on top of it
+  // at its own position.
+  [self assertPixels:rendered
+      closeToOutside:snapshotPixels
+                 rect:slotFrame
+                width:RolesWidth];
+  [self assertPixelInData:snapshotPixels
+                       x:static_cast<int>(CGRectGetMidX(slotFrame))
+                       y:static_cast<int>(CGRectGetMidY(slotFrame))
+                     red:255
+                   green:0
+                    blue:255
+                   width:RolesWidth];
+  const uint8_t* renderedPixels = static_cast<const uint8_t*>(rendered.bytes);
+  auto slotIndex = (static_cast<size_t>(static_cast<int>(CGRectGetMidY(slotFrame))) * RolesWidth +
+                    static_cast<int>(CGRectGetMidX(slotFrame))) * 4;
+  XCTAssertTrue(renderedPixels[slotIndex] != 255 || renderedPixels[slotIndex + 1] != 0 ||
+                    renderedPixels[slotIndex + 2] != 255,
+                @"The window already shows the slot view.");
+
+  // A full snapshot of a non-scrolling island covers the same area.
+  UIImage* full = [view snapshotFull:YES];
+  XCTAssertNotNil(full);
+  NSData* fullPixels = [self rgbaFromImage:full size:CGSizeMake(RolesWidth, RolesHeight)];
+  XCTAssertNotNil(fullPixels);
+  [self assertPixels:snapshotPixels closeTo:fullPixels];
+}
+
+- (void)testBackgroundForeground {
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, ValuesSize, ValuesSize)];
+  view.contentScaleFactor = 1;
+  view.spec = [self valuesSpec];
+  NSMutableArray<NSString*>* errors = [NSMutableArray array];
+  __block NSInteger firstFrameCount = 0;
+  XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+  view.onFirstFrame = ^{
+    firstFrameCount++;
+    [firstFrame fulfill];
+  };
+  view.onError = ^(NSInteger code, NSString* message) {
+    [errors addObject:[NSString stringWithFormat:@"%ld:%@", (long)code, message]];
+  };
+  [self.hostView addSubview:view];
+  [self waitForExpectations:@[ firstFrame ] timeout:10];
+
+  XCTAssertTrue([view setColorARGB:0xFF00FF00 forField:@"tint"]);
+  NSData* before = [self awaitPixelInView:view
+                                        x:20
+                                        y:20
+                                      red:0
+                                    green:255
+                                     blue:0
+                                    width:ValuesSize];
+
+  // The window goes away while the app is in the background and comes back afterwards.
+  [[NSNotificationCenter defaultCenter]
+      postNotificationName:UIApplicationDidEnterBackgroundNotification
+                    object:nil];
+  [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.3]];
+  [[NSNotificationCenter defaultCenter]
+      postNotificationName:UIApplicationWillEnterForegroundNotification
+                    object:nil];
+
+  NSData* after = [self awaitPixelInView:view
+                                       x:20
+                                       y:20
+                                     red:0
+                                   green:255
+                                    blue:0
+                                   width:ValuesSize];
+  [self assertPixels:before closeTo:after];
+  XCTAssertEqual(1, firstFrameCount, @"The first frame was delivered again.");
+  for (UIView* subview in view.subviews) {
+    if ([subview isKindOfClass:[UIImageView class]]) {
+      XCTAssertTrue(subview.hidden, @"The fallback image is visible again.");
+    }
+  }
+  XCTAssertEqual(0, errors.count, @"The view reported an error: %@", errors);
+}
+
+- (PAGXSpec*)motionSpec {
+  PAGXFallbackSlice* slice =
+      [[PAGXFallbackSlice alloc] initWithResource:@"motion.png"
+                                             rect:CGRectMake(0, 0, MotionWidth, MotionHeight)];
+  PAGXHotspotRect* mover = [[PAGXHotspotRect alloc] initWithId:@"hs_mover"
+                                                         rect:CGRectMake(20, 80, 40, 40)
+                                                        label:nil];
+  // The declared rectangle differs from the asset on purpose, so the tests can check that the
+  // scene takes over once it is loaded.
+  PAGXSlotRect* slot = [[PAGXSlotRect alloc] initWithId:MotionSlotId
+                                                  name:MotionSlotName
+                                                  rect:CGRectMake(0, 0, 10, 10)];
+  return [[PAGXSpec alloc] initWithAsset:@"motion.pag"
+                            subdirectory:nil
+                                  bundle:[NSBundle bundleForClass:[PAGXViewTests class]]
+                                fallback:@[ slice ]
+                                    size:CGSizeMake(MotionWidth, MotionHeight)
+                                  scroll:PAGXScrollNone
+                                requires:[NSSet set]
+                                hotspots:@[ mover ]
+                                   slots:@[ slot ]
+                             themeFields:@{}
+  ];
+}
+
+- (PAGXSpec*)statesSpec {
+  PAGXFallbackSlice* slice =
+      [[PAGXFallbackSlice alloc] initWithResource:@"states.png"
+                                             rect:CGRectMake(0, 0, MotionWidth, MotionHeight)];
+  return [[PAGXSpec alloc] initWithAsset:@"states.pag"
+                            subdirectory:nil
+                                  bundle:[NSBundle bundleForClass:[PAGXViewTests class]]
+                                fallback:@[ slice ]
+                                    size:CGSizeMake(MotionWidth, MotionHeight)
+                                  scroll:PAGXScrollNone
+                                requires:[NSSet set]
+                                hotspots:@[]
+                                   slots:@[]
+                             themeFields:@{}
+  ];
+}
+
 - (PAGXSpec*)labelsSpec {
   PAGXFallbackSlice* slice =
       [[PAGXFallbackSlice alloc] initWithResource:@"labels.png"
@@ -806,6 +1097,50 @@ destinationBytesPerImage:width * height * 4];
   return data;
 }
 
+- (NSData*)awaitMovedSquare:(PAGXView*)view {
+  NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:5];
+  NSData* result = nil;
+  while ([deadline timeIntervalSinceNow] > 0) {
+    result = [self rgbaFromDrawable:[view testLastDrawable]];
+    if (result.length >= 4) {
+      const uint8_t* pixels = static_cast<const uint8_t*>(result.bytes);
+      auto index = (static_cast<size_t>(MoverRowY) * MotionWidth + MoverStartX + 1) * 4;
+      if (pixels[index] != 255 || pixels[index + 1] != 59 || pixels[index + 2] != 48) {
+        return result;
+      }
+    }
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+  }
+  return result;
+}
+
+// Waits until the window shows the expected color at the given point, so a value change that only
+// reaches the render queue on the next frame is not read as a stale frame.
+- (NSData*)awaitPixelInView:(PAGXView*)view
+                          x:(int)x
+                          y:(int)y
+                        red:(int)red
+                      green:(int)green
+                       blue:(int)blue
+                      width:(int)width {
+  NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:5];
+  NSData* result = nil;
+  while ([deadline timeIntervalSinceNow] > 0) {
+    result = [self rgbaFromDrawable:[view testLastDrawable]];
+    if (result.length >= 4) {
+      const uint8_t* pixels = static_cast<const uint8_t*>(result.bytes);
+      auto index = (static_cast<size_t>(y) * width + x) * 4;
+      if (abs(static_cast<int>(pixels[index]) - red) <= 2 &&
+          abs(static_cast<int>(pixels[index + 1]) - green) <= 2 &&
+          abs(static_cast<int>(pixels[index + 2]) - blue) <= 2) {
+        return result;
+      }
+    }
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+  }
+  return result;
+}
+
 - (void)assertPixels:(NSData*)expected closeTo:(NSData*)actual {
   XCTAssertEqual(expected.length, actual.length);
   NSUInteger count = expected.length / 4;
@@ -826,6 +1161,36 @@ destinationBytesPerImage:width * height * 4];
                 (unsigned long)count, (unsigned long)firstIndex);
 }
 
+- (void)assertPixels:(NSData*)expected
+      closeToOutside:(NSData*)actual
+                 rect:(CGRect)rect
+                width:(int)width {
+  XCTAssertEqual(expected.length, actual.length);
+  const uint8_t* first = static_cast<const uint8_t*>(expected.bytes);
+  const uint8_t* second = static_cast<const uint8_t*>(actual.bytes);
+  int height = static_cast<int>(expected.length / 4 / static_cast<NSUInteger>(width));
+  NSUInteger differing = 0;
+  int firstX = -1;
+  int firstY = -1;
+  for (int y = 0; y < height; y++) {
+    for (int x = 0; x < width; x++) {
+      if (CGRectContainsPoint(rect, CGPointMake(x, y))) {
+        continue;
+      }
+      auto index = (static_cast<size_t>(y) * width + x) * 4;
+      if (MaxChannelDiff(first + index, second + index) > 40) {
+        if (differing == 0) {
+          firstX = x;
+          firstY = y;
+        }
+        differing++;
+      }
+    }
+  }
+  XCTAssertEqual(0, differing, @"The images differ outside the slot in %lu pixels, first at (%d, %d).",
+                 (unsigned long)differing, firstX, firstY);
+}
+
 - (void)assertPixel:(const uint8_t*)pixels
                   x:(int)x
                   y:(int)y
@@ -833,6 +1198,21 @@ destinationBytesPerImage:width * height * 4];
               green:(int)green
                blue:(int)blue {
   const uint8_t* pixel = pixels + (static_cast<size_t>(y) * ValuesSize + x) * 4;
+  XCTAssertEqualWithAccuracy(pixel[0], red, 2, @"Unexpected red at (%d, %d).", x, y);
+  XCTAssertEqualWithAccuracy(pixel[1], green, 2, @"Unexpected green at (%d, %d).", x, y);
+  XCTAssertEqualWithAccuracy(pixel[2], blue, 2, @"Unexpected blue at (%d, %d).", x, y);
+}
+
+- (void)assertPixelInData:(NSData*)data
+                       x:(int)x
+                       y:(int)y
+                     red:(int)red
+                   green:(int)green
+                    blue:(int)blue
+                   width:(int)width {
+  XCTAssertNotNil(data);
+  const uint8_t* pixels = static_cast<const uint8_t*>(data.bytes);
+  const uint8_t* pixel = pixels + (static_cast<size_t>(y) * width + x) * 4;
   XCTAssertEqualWithAccuracy(pixel[0], red, 2, @"Unexpected red at (%d, %d).", x, y);
   XCTAssertEqualWithAccuracy(pixel[1], green, 2, @"Unexpected green at (%d, %d).", x, y);
   XCTAssertEqualWithAccuracy(pixel[2], blue, 2, @"Unexpected blue at (%d, %d).", x, y);

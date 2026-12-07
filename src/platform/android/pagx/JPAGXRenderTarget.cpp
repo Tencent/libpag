@@ -73,6 +73,9 @@ PAG_API jlong JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeCreate(JNIEnv*
   }
   auto handle = new pagx::PAGXRenderTargetHandle();
   handle->scene = sceneHandle->scene;
+  // An asset that declares a default timeline plays on its own; a static asset never requests
+  // frames. The view overrides this once the host calls play() or pause().
+  handle->playing = sceneHandle->scene->getDefaultTimeline() != nullptr;
   return reinterpret_cast<jlong>(handle);
 }
 
@@ -268,28 +271,40 @@ PAG_API jint JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeOnFrame(JNIEnv*
   if (handle == nullptr || handle->scene == nullptr) {
     return 0;
   }
+  // Without a window surface the target is not visible: it neither advances nor asks for more
+  // frames, so a timeline resumes from where it stopped once the window comes back.
+  if (handle->surface == nullptr) {
+    return 0;
+  }
   if (handle->playing) {
+    // PAGScene::advanceAndApply() only drives the animations that play automatically inside
+    // compositions; the top-level default timeline has to be advanced by its host. It runs first
+    // because the scene derives its time-locked mounts from the default timeline's clock.
+    auto timeline = handle->scene->getDefaultTimeline();
+    if (timeline != nullptr) {
+      auto scaled = static_cast<int64_t>(static_cast<double>(deltaMicroseconds) *
+                                         handle->scene->timeStretchRate());
+      timeline->advanceAndApply(scaled);
+    }
     handle->scene->advanceAndApply(deltaMicroseconds);
   }
   int result = 0;
-  if (handle->surface != nullptr) {
-    auto windowDrawable = std::static_pointer_cast<pagx::WindowDrawable>(handle->drawable);
-    auto needsRedraw = windowDrawable != nullptr && windowDrawable->consumeRedraw();
-    if (handle->needsDraw || needsRedraw || handle->scene->hasContentChanged()) {
-      if (handle->scene->draw(handle->surface)) {
-        handle->needsDraw = false;
-        handle->drawCount++;
-        if (!handle->firstFrameDelivered) {
-          handle->firstFrameDelivered = true;
-          result |= 1;
-        }
-      } else {
-        handle->needsDraw = true;
-        if (pagx::PAGXRuntime::Get().recoverLostDevice()) {
-          // The shared device was replaced; ask for another frame so the new window surface is
-          // created and drawn immediately.
-          result |= 4;
-        }
+  auto windowDrawable = std::static_pointer_cast<pagx::WindowDrawable>(handle->drawable);
+  auto needsRedraw = windowDrawable != nullptr && windowDrawable->consumeRedraw();
+  if (handle->needsDraw || needsRedraw || handle->scene->hasContentChanged()) {
+    if (handle->scene->draw(handle->surface)) {
+      handle->needsDraw = false;
+      handle->drawCount++;
+      if (!handle->firstFrameDelivered) {
+        handle->firstFrameDelivered = true;
+        result |= 1;
+      }
+    } else {
+      handle->needsDraw = true;
+      if (pagx::PAGXRuntime::Get().recoverLostDevice()) {
+        // The shared device was replaced; ask for another frame so the new window surface is
+        // created and drawn immediately.
+        result |= 4;
       }
     }
   }

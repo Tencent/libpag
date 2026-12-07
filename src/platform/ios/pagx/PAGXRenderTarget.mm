@@ -84,11 +84,14 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block,
 
 @interface PAGXRenderTarget ()
 - (void)drawIfNeeded;
+- (void)handleDidEnterBackground:(NSNotification*)notification;
 - (void)handleDisplayLink:(CADisplayLink*)link;
 - (void)handleWillEnterForeground:(NSNotification*)notification;
 - (void)startDisplayLink;
 - (void)stopDisplayLink;
 - (void)asyncDraw;
+- (void)releaseWindowSurface;
+- (void)attachWindowSurface;
 @end
 
 @implementation PAGXRenderTarget {
@@ -118,7 +121,14 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block,
     _drawCount.store(0);
     [scene addRenderTarget:self];
     _needsDraw = YES;
+    // An asset that declares a default timeline plays on its own; a static asset never asks for
+    // frames. The view overrides this once the host calls play or pause.
+    _playing = pagScene->getDefaultTimeline() != nullptr;
 #if TARGET_OS_IOS
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(handleDidEnterBackground:)
+                                                 name:UIApplicationDidEnterBackgroundNotification
+                                               object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(handleWillEnterForeground:)
                                                  name:UIApplicationWillEnterForegroundNotification
@@ -159,9 +169,81 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block,
   });
 }
 
+// Releases the window surface on the render queue. The scene and its values stay loaded, and the
+// first frame stays delivered so a rebuilt surface does not report a second first frame.
+- (void)releaseWindowSurface {
+  auto queue = pagx::PAGXRuntime::Get().renderQueue();
+  auto release = ^{
+    if (_drawable == nullptr) {
+      return;
+    }
+    _surface = nullptr;
+    _drawable = nullptr;
+    _needsDraw = YES;
+    pagx::PAGXRuntime::Get().releaseDevice();
+  };
+  if (pagx::PAGXRuntime::Get().isRenderQueue()) {
+    release();
+  } else {
+    dispatch_sync(queue, release);
+  }
+}
+
+// Rebuilds the window surface for the attached layer and draws the current state into it.
+- (void)attachWindowSurface {
+#ifdef TGFX_USE_METAL
+  CAMetalLayer* layer = _metalLayer;
+  if (layer == nil) {
+    return;
+  }
+  auto queue = pagx::PAGXRuntime::Get().renderQueue();
+  dispatch_async(queue, ^{
+    if (_drawable != nullptr) {
+      return;
+    }
+    auto device = pagx::PAGXRuntime::Get().acquireDevice();
+    if (device == nullptr) {
+      return;
+    }
+    auto drawable = pagx::MetalLayerDrawable::MakeFrom(layer, device);
+    if (drawable == nullptr) {
+      pagx::PAGXRuntime::Get().releaseDevice();
+      return;
+    }
+    drawable->updateSize();
+    auto surface = pagx::PAGSurface::MakeFrom(drawable);
+    if (surface == nullptr) {
+      pagx::PAGXRuntime::Get().releaseDevice();
+      return;
+    }
+    _drawable = drawable;
+    _surface = surface;
+    _needsDraw = YES;
+    [self drawIfNeeded];
+    if (_playing) {
+      [self startDisplayLink];
+    }
+  });
+#endif
+}
+
+// The app leaves the foreground: stop driving frames and give the window surface back, because
+// the system kills processes that submit Metal commands in the background.
+- (void)handleDidEnterBackground:(NSNotification*)notification {
+  (void)notification;
+  pagx::PAGXRuntime::Get().setBackgrounded(true);
+  [self stopDisplayLink];
+  [self releaseWindowSurface];
+}
+
+// The app returns to the foreground: rebuild the window surface and redraw the current state.
 - (void)handleWillEnterForeground:(NSNotification*)notification {
   (void)notification;
   pagx::PAGXRuntime::Get().setBackgrounded(false);
+  [self attachWindowSurface];
+  if (_playing) {
+    [self startDisplayLink];
+  }
   [self requestDraw];
 }
 
@@ -198,6 +280,9 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block,
     _needsDraw = YES;
     _firstFrameDelivered = NO;
     [self drawIfNeeded];
+    if (_playing) {
+      [self startDisplayLink];
+    }
   });
 #endif
 }
@@ -220,22 +305,7 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block,
 
 - (void)detach {
   [self stopDisplayLink];
-  auto queue = pagx::PAGXRuntime::Get().renderQueue();
-  auto release = ^{
-    if (_drawable == nullptr) {
-      return;
-    }
-    _surface = nullptr;
-    _drawable = nullptr;
-    _needsDraw = YES;
-    _firstFrameDelivered = NO;
-    pagx::PAGXRuntime::Get().releaseDevice();
-  };
-  if (pagx::PAGXRuntime::Get().isRenderQueue()) {
-    release();
-  } else {
-    dispatch_sync(queue, release);
-  }
+  [self releaseWindowSurface];
   _metalLayer = nil;
 }
 
@@ -482,7 +552,15 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block,
     if (pagx::PAGXRuntime::Get().isBackgrounded()) {
       return;
     }
-    if (_scene != nullptr) {
+    if (_scene != nullptr && _surface != nullptr) {
+      // PAGScene::advanceAndApply() only drives the animations that play automatically inside
+      // compositions; the top-level default timeline has to be advanced by its host. It runs first
+      // because the scene derives its time-locked mounts from the default timeline's clock.
+      auto timeline = _scene->getDefaultTimeline();
+      if (timeline != nullptr) {
+        auto scaled = static_cast<int64_t>(static_cast<double>(delta) * _scene->timeStretchRate());
+        timeline->advanceAndApply(scaled);
+      }
       _scene->advanceAndApply(delta);
     }
     [self drawIfNeeded];

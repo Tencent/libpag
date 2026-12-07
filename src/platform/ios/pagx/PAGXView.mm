@@ -132,7 +132,8 @@ NSString* ActionNameOf(NSString* hotspotId) {
   BOOL _degraded;
   BOOL _firstFrameDelivered;
   BOOL _attached;
-  BOOL _playing;
+  // Nil until the host calls play or pause; the asset then decides for itself.
+  NSNumber* _playbackRequested;
   BOOL _sceneLoaded;
   CGSize _lastDrawableSize;
   float _displayZoom;
@@ -316,7 +317,11 @@ static NSNumber* _testFreezeProgress = nil;
     [target setPlaying:NO];
     [target setProgress:freeze.doubleValue];
   } else {
-    [target setPlaying:_playing];
+    // The render target starts playing on its own when the asset declares a default timeline;
+    // only an explicit play or pause overrides that.
+    if (_playbackRequested != nil) {
+      [target setPlaying:_playbackRequested.boolValue];
+    }
     [target setProgress:self.progress];
   }
   [self setNeedsLayout];
@@ -907,12 +912,12 @@ static NSNumber* _testFreezeProgress = nil;
   if ([PAGXView testFreezeProgress] != nil) {
     return;
   }
-  _playing = YES;
+  _playbackRequested = @YES;
   [self.target setPlaying:YES];
 }
 
 - (void)pause {
-  _playing = NO;
+  _playbackRequested = @NO;
   [self.target setPlaying:NO];
 }
 
@@ -981,12 +986,20 @@ static NSNumber* _testFreezeProgress = nil;
       [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(width, height) format:format];
   return [renderer imageWithActions:^(UIGraphicsImageRendererContext* context) {
     [image drawInRect:CGRectMake(0, 0, width, height)];
-    if (!full) {
-      for (UIView* view in self.slotViews.allValues) {
-        if (!view.hidden) {
-          [view.layer renderInContext:context.CGContext];
-        }
+    for (UIView* view in self.slotViews.allValues) {
+      if (view.hidden) {
+        continue;
       }
+      // drawViewHierarchyInRect: renders the view where it already sits, so the context is not
+      // moved for it. UIKit refuses to render a hierarchy when the host is not on screen, which
+      // happens in a test host, so the layer is rendered at the slot position in that case.
+      if ([view drawViewHierarchyInRect:view.bounds afterScreenUpdates:YES]) {
+        continue;
+      }
+      CGContextSaveGState(context.CGContext);
+      CGContextTranslateCTM(context.CGContext, view.frame.origin.x, view.frame.origin.y);
+      [view.layer renderInContext:context.CGContext];
+      CGContextRestoreGState(context.CGContext);
     }
   }];
 }

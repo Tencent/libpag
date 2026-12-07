@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- An animated island used by the view tests for playback and freezing. The default timeline
+     moves a square from left to right, so a frozen view and a playing view differ clearly.
+     The square is fully opaque at every key, so the first frame can be compared by pixels.
+     The dot, the hotspot and the slot are not animated, so the tests can check that values,
+     hotspots and slots keep working while the default timeline is frozen. -->
+<pagx width="375" height="200" viewModel="@vm">
+  <Resources>
+    <ViewModel id="vm">
+      <Property name="showDot" type="boolean" default="true"/>
+    </ViewModel>
+  </Resources>
+  <Layer id="background" width="375" height="200">
+    <Rectangle width="375" height="200"/>
+    <Fill color="#FFFFFF"/>
+  </Layer>
+  <Layer id="mover" left="20" top="80" width="40" height="40">
+    <Rectangle width="40" height="40"/>
+    <Fill color="#FF3B30"/>
+  </Layer>
+  <Layer id="dot" left="20" top="140" width="20" height="20">
+    <Rectangle width="20" height="20"/>
+    <Fill color="#2D6CDF"/>
+  </Layer>
+  <Layer id="slot_banner" role="slot" left="200" top="140" width="155" height="40"/>
+  <Layer id="hs_mover" role="hotspot" left="20" top="80" width="40" height="40"/>
+  <Animations>
+    <Animation id="slide" duration="120" frameRate="60" loop="loop">
+      <Object target="mover">
+        <Channel name="x" type="float">
+          <Key time="0" value="20" interpolation="linear"/>
+          <Key time="120" value="315"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+  <DataBind source="$vm.showDot" target="@dot" channel="visible"/>
+</pagx>

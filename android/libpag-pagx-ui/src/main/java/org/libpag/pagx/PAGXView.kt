@@ -170,7 +170,8 @@ class PAGXView @JvmOverloads constructor(
     private var sceneLoaded = false
     private var attached = false
     private var firstFrameDelivered = false
-    private var playing = false
+    // Null until the host calls play() or pause(); the asset then decides for itself.
+    private var playbackRequested: Boolean? = null
     private var playbackProgress = 0.0
     private var displayZoom = 1f
     private var displayOffsetX = 0f
@@ -187,6 +188,8 @@ class PAGXView @JvmOverloads constructor(
     private var playbackEndListener: (() -> Unit)? = null
     private var hotspotListener: ((id: String) -> Unit)? = null
     private var hotspotPressedListener: ((id: String, pressed: Boolean) -> Unit)? = null
+    private var windowVisible = true
+    private var aggregatedVisible = true
 
     /**
      * Overrides the theme used for theme fields. Null falls back to [PAGXTheme.viewProvider].
@@ -334,13 +337,13 @@ class PAGXView @JvmOverloads constructor(
     }
 
     /**
-     * Plays the default timeline.
+     * Plays the default timeline. Ignored while [testFreezeProgress] is set.
      */
     fun play() {
         if (testFreezeProgress != null) {
             return
         }
-        playing = true
+        playbackRequested = true
         target?.setPlaying(true)
     }
 
@@ -348,7 +351,7 @@ class PAGXView @JvmOverloads constructor(
      * Pauses the default timeline.
      */
     fun pause() {
-        playing = false
+        playbackRequested = false
         target?.setPlaying(false)
     }
 
@@ -387,9 +390,7 @@ class PAGXView @JvmOverloads constructor(
         }
         val bitmap = target?.snapshot(width, height)
             ?: Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        if (!full) {
-            drawSlots(bitmap)
-        }
+        drawSlots(bitmap)
         return bitmap
     }
 
@@ -510,14 +511,37 @@ class PAGXView @JvmOverloads constructor(
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         applyTheme()
-        if (textureView.isAvailable) {
-            attachTarget()
-        }
+        updateVisibility()
     }
 
     override fun onDetachedFromWindow() {
         detachTarget()
         super.onDetachedFromWindow()
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        windowVisible = visibility == VISIBLE
+        updateVisibility()
+    }
+
+    override fun onVisibilityAggregated(isVisible: Boolean) {
+        super.onVisibilityAggregated(isVisible)
+        aggregatedVisible = isVisible
+        updateVisibility()
+    }
+
+    /**
+     * Releases the render surface while the view is not visible and rebuilds it when it comes
+     * back. The scene and its values stay loaded, and a timeline resumes where it stopped.
+     */
+    private fun updateVisibility() {
+        val visible = windowVisible && aggregatedVisible && isAttachedToWindow
+        if (visible) {
+            attachTarget()
+        } else {
+            detachTarget()
+        }
     }
 
     override fun onConfigurationChanged(newConfig: Configuration?) {
@@ -897,18 +921,21 @@ class PAGXView @JvmOverloads constructor(
             created.setPlaying(false)
             created.setProgress(freezeProgress)
         } else {
-            created.setPlaying(playing)
+            // The render target starts playing on its own when the asset declares a default
+            // timeline; only an explicit play() or pause() overrides that.
+            playbackRequested?.let { created.setPlaying(it) }
             created.setProgress(playbackProgress)
         }
         requestLayout()
-        if (textureView.isAvailable) {
-            attachTarget()
-        }
+        updateVisibility()
     }
 
     private fun attachTarget() {
         val target = this.target ?: return
         if (attached) {
+            return
+        }
+        if (!windowVisible || !aggregatedVisible || !isAttachedToWindow) {
             return
         }
         val texture = textureView.surfaceTexture ?: return

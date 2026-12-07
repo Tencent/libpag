@@ -40,6 +40,7 @@ import android.widget.ImageView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.lifecycle.Lifecycle
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -81,6 +82,32 @@ class PAGXViewTest {
         private const val CARD_LABEL_X = 180f
         private const val CARD_LABEL_Y = 48f
         private const val BUTTON_CLASS_NAME = "android.widget.Button"
+
+        // Rectangles of the animated sample, as reported by the pagx command line tool.
+        private const val MOTION_WIDTH = 375
+        private const val MOTION_HEIGHT = 200
+        private const val MOVER_START_X = 20
+        private const val MOVER_END_X = 315
+        private const val MOVER_TOP = 80
+        private const val MOVER_SIZE = 40
+        private const val MOVER_ROW_Y = 100
+        private const val DOT_X = 30
+        private const val DOT_Y = 150
+        private const val DOT_SIZE = 20
+        private const val MOTION_SLOT_X = 200f
+        private const val MOTION_SLOT_Y = 140f
+        private const val MOTION_SLOT_WIDTH = 155f
+        private const val MOTION_SLOT_HEIGHT = 40f
+        private const val MOTION_SLOT_NAME = "banner"
+        private const val MOTION_SLOT_ID = "slot_banner"
+        private const val MOTION_HOTSPOT_X = 40f
+        private const val MOTION_HOTSPOT_Y = 100f
+        private const val STATE_HOTSPOT_X = 40f
+        private const val STATE_HOTSPOT_Y = 100f
+        private const val RED = 0xFFFF3B30.toInt()
+        private const val BLUE = 0xFF2D6CDF.toInt()
+        private const val WHITE = 0xFFFFFFFF.toInt()
+        private const val FREEZE_WAIT_MS = 600L
 
         @BeforeClass
         @JvmStatic
@@ -563,6 +590,226 @@ class PAGXViewTest {
         }
     }
 
+    @Test
+    fun freeze_progress() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val firstFrameImage = viewContext.assets.open("motion.png").use { BitmapFactory.decodeStream(it) }
+        val stateImage = viewContext.assets.open("states.png").use { BitmapFactory.decodeStream(it) }
+        val firstFrame = CountDownLatch(1)
+        val tapped = ArrayList<String>()
+        var view: PAGXView? = null
+        var slotView: View? = null
+        PAGXView.testFreezeProgress = 0.0
+        try {
+            ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+                scenario.onActivity { activity ->
+                    val pagxView = PAGXView(viewContext)
+                    val slot = View(viewContext)
+                    pagxView.setSlotView(MOTION_SLOT_NAME, slot)
+                    pagxView.setSpec(motionSpec())
+                    pagxView.setOnFirstFrameListener { firstFrame.countDown() }
+                    pagxView.setOnHotspotListener { id -> tapped.add(id) }
+                    activity.content.addView(
+                        pagxView,
+                        FrameLayout.LayoutParams(MOTION_WIDTH, MOTION_HEIGHT)
+                    )
+                    view = pagxView
+                    slotView = slot
+                }
+                assertTrue("The first frame was not drawn.", firstFrame.await(10, TimeUnit.SECONDS))
+                val frozen = awaitTextureContent(view!!, MOTION_WIDTH, MOTION_HEIGHT)
+                assertBitmapsClose(firstFrameImage, frozen)
+                assertEquals("The frozen square is not at the start.", RED, frozen.getPixel(MOVER_START_X + 1, MOVER_ROW_Y))
+                assertEquals("The frozen square moved past the start.", WHITE, frozen.getPixel(MOVER_END_X, MOVER_ROW_Y))
+
+                // A frozen view keeps its first frame while time passes and ignores play().
+                Thread.sleep(FREEZE_WAIT_MS)
+                instrumentation.runOnMainSync { view!!.play() }
+                Thread.sleep(FREEZE_WAIT_MS)
+                val later = awaitTextureContent(view!!, MOTION_WIDTH, MOTION_HEIGHT)
+                assertBitmapsClose(firstFrameImage, later)
+
+                // Values, hotspots and slots keep working while the timeline is frozen.
+                instrumentation.runOnMainSync {
+                    view!!.setValue(PAGXKey.boolean("showDot"), false)
+                    tap(view!!, MOTION_HOTSPOT_X, MOTION_HOTSPOT_Y)
+                }
+                val withoutDot = awaitPixel(view!!, MOTION_WIDTH, MOTION_HEIGHT, DOT_X, DOT_Y, WHITE)
+                assertEquals("The hotspot is not reported while frozen.", listOf("hs_mover"), tapped)
+                val frame = awaitSlotFrame(
+                    instrumentation, slotView!!,
+                    MOTION_SLOT_X, MOTION_SLOT_Y, MOTION_SLOT_WIDTH, MOTION_SLOT_HEIGHT
+                )
+                assertEquals("Unexpected slot left.", MOTION_SLOT_X, frame.left.toFloat(), 1f)
+                assertEquals("Unexpected slot top.", MOTION_SLOT_Y, frame.top.toFloat(), 1f)
+            }
+
+            // A state machine stays in its initial state while frozen.
+            val stateFrame = CountDownLatch(1)
+            var stateView: PAGXView? = null
+            ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+                scenario.onActivity { activity ->
+                    val pagxView = PAGXView(viewContext)
+                    pagxView.setSpec(statesSpec())
+                    pagxView.setOnFirstFrameListener { stateFrame.countDown() }
+                    activity.content.addView(
+                        pagxView,
+                        FrameLayout.LayoutParams(MOTION_WIDTH, MOTION_HEIGHT)
+                    )
+                    stateView = pagxView
+                }
+                assertTrue("The first frame was not drawn.", stateFrame.await(10, TimeUnit.SECONDS))
+                Thread.sleep(FREEZE_WAIT_MS)
+                val frozen = awaitTextureContent(stateView!!, MOTION_WIDTH, MOTION_HEIGHT)
+                assertBitmapsClose(stateImage, frozen)
+            }
+        } finally {
+            PAGXView.testFreezeProgress = null
+        }
+
+        // Without the freeze the same asset plays on its own, so the checks above can fail.
+        val playingFrame = CountDownLatch(1)
+        var playingView: PAGXView? = null
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                val pagxView = PAGXView(viewContext)
+                pagxView.setSpec(motionSpec())
+                pagxView.setOnFirstFrameListener { playingFrame.countDown() }
+                activity.content.addView(
+                    pagxView,
+                    FrameLayout.LayoutParams(MOTION_WIDTH, MOTION_HEIGHT)
+                )
+                playingView = pagxView
+            }
+            assertTrue("The first frame was not drawn.", playingFrame.await(10, TimeUnit.SECONDS))
+            val moved = awaitMovedSquare(playingView!!)
+            assertTrue(
+                "The square did not move without the freeze.",
+                moved.getPixel(MOVER_END_X, MOVER_ROW_Y) != WHITE ||
+                    moved.getPixel(MOVER_START_X + 1, MOVER_ROW_Y) != RED
+            )
+        }
+    }
+
+    @Test
+    fun snapshot() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val firstFrame = CountDownLatch(1)
+        var view: PAGXView? = null
+        var slotView: View? = null
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                val pagxView = PAGXView(viewContext)
+                val slot = View(viewContext)
+                slot.setBackgroundColor(Color.MAGENTA)
+                pagxView.setSlotView(SLOT_NAME, slot)
+                pagxView.setSpec(slotsSpec())
+                pagxView.setOnFirstFrameListener { firstFrame.countDown() }
+                activity.content.addView(pagxView, FrameLayout.LayoutParams(ROLES_WIDTH, ROLES_HEIGHT))
+                view = pagxView
+                slotView = slot
+            }
+            assertTrue("The first frame was not drawn.", firstFrame.await(10, TimeUnit.SECONDS))
+            val frame = awaitSlotFrame(
+                instrumentation, slotView!!, SLOT_X, SLOT_Y, SLOT_WIDTH, SLOT_HEIGHT
+            )
+            assertEquals("Unexpected slot left.", SLOT_X, frame.left.toFloat(), 1f)
+            val rendered = awaitTextureContent(view!!, ROLES_WIDTH, ROLES_HEIGHT)
+            val snapshotHolder = arrayOfNulls<Bitmap>(1)
+            instrumentation.runOnMainSync { snapshotHolder[0] = view!!.snapshot() }
+            val snapshot = snapshotHolder[0]!!
+
+            assertEquals("Unexpected snapshot width.", ROLES_WIDTH, snapshot.width)
+            assertEquals("Unexpected snapshot height.", ROLES_HEIGHT, snapshot.height)
+            // The PAGX part matches the window outside the slot, and the slot view is drawn on
+            // top of it at its own position.
+            assertBitmapsCloseOutside(rendered, snapshot, frame)
+            assertEquals(
+                "The slot view is missing from the snapshot.",
+                Color.MAGENTA,
+                snapshot.getPixel(frame.centerX().toInt(), frame.centerY().toInt())
+            )
+            assertTrue(
+                "The window already shows the slot view.",
+                rendered.getPixel(frame.centerX().toInt(), frame.centerY().toInt()) != Color.MAGENTA
+            )
+            // A full snapshot of a non-scrolling island covers the same area.
+            val fullHolder = arrayOfNulls<Bitmap>(1)
+            instrumentation.runOnMainSync { fullHolder[0] = view!!.snapshot(true) }
+            val full = fullHolder[0]!!
+            assertEquals("Unexpected full snapshot width.", ROLES_WIDTH, full.width)
+            assertEquals("Unexpected full snapshot height.", ROLES_HEIGHT, full.height)
+            assertBitmapsClose(snapshot, full)
+        }
+    }
+
+    @Test
+    fun background_foreground() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val firstFrame = CountDownLatch(1)
+        val errors = ArrayList<String>()
+        var view: PAGXView? = null
+        var firstFrameCount = 0
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                val pagxView = PAGXView(viewContext)
+                pagxView.setSpec(valuesSpec())
+                pagxView.setOnFirstFrameListener {
+                    firstFrameCount++
+                    firstFrame.countDown()
+                }
+                pagxView.setOnErrorListener { code, message -> errors.add("$code:$message") }
+                activity.content.addView(pagxView, FrameLayout.LayoutParams(VALUES_SIZE, VALUES_SIZE))
+                view = pagxView
+            }
+            assertTrue("The first frame was not drawn.", firstFrame.await(10, TimeUnit.SECONDS))
+            instrumentation.runOnMainSync {
+                view!!.setValue(PAGXKey.color("tint"), 0xFF00FF00.toInt())
+            }
+            val before = awaitPixel(view!!, VALUES_SIZE, VALUES_SIZE, 20, 20, 0xFF00FF00.toInt())
+
+            // The window goes away while the app is in the background and comes back afterwards.
+            scenario.moveToState(Lifecycle.State.CREATED)
+            Thread.sleep(FREEZE_WAIT_MS)
+            scenario.moveToState(Lifecycle.State.RESUMED)
+
+            val after = awaitPixel(view!!, VALUES_SIZE, VALUES_SIZE, 20, 20, 0xFF00FF00.toInt())
+            assertBitmapsClose(before, after)
+            scenario.onActivity {
+                assertFallbackHidden(view!!)
+                assertEquals("The first frame was delivered again.", 1, firstFrameCount)
+            }
+            assertEquals("The view reported an error.", emptyList<String>(), errors)
+        }
+    }
+
+    private fun motionSpec(): PAGXSpec {
+        return PAGXSpec(
+            asset = "motion.pag",
+            fallback = listOf(
+                PAGXFallbackSlice("motion.png", 0f, 0f, MOTION_WIDTH.toFloat(), MOTION_HEIGHT.toFloat())
+            ),
+            size = PAGXSize(MOTION_WIDTH.toFloat(), MOTION_HEIGHT.toFloat()),
+            hotspots = listOf(PAGXHotspotRect("hs_mover", 20f, 80f, 40f, 40f)),
+            // The declared rectangles differ from the asset on purpose, so the tests can check
+            // that the scene takes over once it is loaded.
+            slots = listOf(PAGXSlotRect(MOTION_SLOT_ID, MOTION_SLOT_NAME, 0f, 0f, 10f, 10f))
+        )
+    }
+
+    private fun statesSpec(): PAGXSpec {
+        return PAGXSpec(
+            asset = "states.pag",
+            fallback = listOf(
+                PAGXFallbackSlice("states.png", 0f, 0f, MOTION_WIDTH.toFloat(), MOTION_HEIGHT.toFloat())
+            ),
+            size = PAGXSize(MOTION_WIDTH.toFloat(), MOTION_HEIGHT.toFloat())
+        )
+    }
+
     private fun labelsSpec(): PAGXSpec {
         return PAGXSpec(
             asset = "labels.pag",
@@ -844,6 +1091,57 @@ class PAGXViewTest {
         throw AssertionError("Timed out waiting for the rendered content: ${lastWidth}x$lastHeight.")
     }
 
+    private fun awaitMovedSquare(view: PAGXView): Bitmap {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val deadline = System.currentTimeMillis() + 5000
+        var last: Bitmap? = null
+        while (System.currentTimeMillis() < deadline) {
+            val holder = arrayOfNulls<Bitmap>(1)
+            instrumentation.runOnMainSync {
+                val texture = findTextureView(view)
+                if (texture != null && texture.isAvailable) {
+                    holder[0] = texture.getBitmap(MOTION_WIDTH, MOTION_HEIGHT)
+                }
+            }
+            val bitmap = holder[0]
+            if (bitmap != null && bitmap.width == MOTION_WIDTH && bitmap.height == MOTION_HEIGHT) {
+                last = bitmap
+                if (bitmap.getPixel(MOVER_START_X + 1, MOVER_ROW_Y) != RED) {
+                    return bitmap
+                }
+            }
+            Thread.sleep(50)
+        }
+        return last ?: throw AssertionError("The view never rendered any content.")
+    }
+
+    private fun awaitPixel(view: PAGXView, width: Int, height: Int, x: Int, y: Int, expected: Int): Bitmap {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val deadline = System.currentTimeMillis() + 5000
+        var last: Bitmap? = null
+        while (System.currentTimeMillis() < deadline) {
+            val holder = arrayOfNulls<Bitmap>(1)
+            instrumentation.runOnMainSync {
+                val texture = findTextureView(view)
+                if (texture != null && texture.isAvailable) {
+                    holder[0] = texture.getBitmap(width, height)
+                }
+            }
+            val bitmap = holder[0]
+            if (bitmap != null && bitmap.width == width && bitmap.height == height) {
+                last = bitmap
+                if (bitmap.getPixel(x, y) == expected) {
+                    return bitmap
+                }
+            }
+            Thread.sleep(50)
+        }
+        val actual = last?.let { Integer.toHexString(it.getPixel(x, y)) } ?: "no content"
+        throw AssertionError(
+            "Timed out waiting for pixel ($x, $y) to become ${Integer.toHexString(expected)}, last was $actual."
+        )
+    }
+
     private fun findTextureView(view: View): TextureView? {
         if (view is TextureView) {
             return view
@@ -891,6 +1189,30 @@ class PAGXViewTest {
         }
         assertTrue("The images differ in $differing of $total pixels, first at ($firstX, $firstY).",
             differing <= total * 0.002)
+    }
+
+    private fun assertBitmapsCloseOutside(expected: Bitmap, actual: Bitmap, excluded: Rect) {
+        assertEquals(expected.width, actual.width)
+        assertEquals(expected.height, actual.height)
+        var differing = 0
+        var firstX = -1
+        var firstY = -1
+        for (y in 0 until expected.height) {
+            for (x in 0 until expected.width) {
+                if (excluded.contains(x, y)) {
+                    continue
+                }
+                if (channelDiff(expected.getPixel(x, y), actual.getPixel(x, y)) > 40) {
+                    differing++
+                    if (firstX < 0) {
+                        firstX = x
+                        firstY = y
+                    }
+                }
+            }
+        }
+        assertTrue("The images differ outside the slot in $differing pixels, first at ($firstX, $firstY).",
+            differing == 0)
     }
 
     private fun countVisible(bitmap: Bitmap, top: Int = 0, bottom: Int = bitmap.height): Int {
