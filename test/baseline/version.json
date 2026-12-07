@@ -1,4 +1,9 @@
 {
+    "PAGBlendD3D12Test": {
+        "BothBottomLeft": "1da328f13",
+        "CopyDstTexture": "1da328f13",
+        "TextureBottomLeft": "1da328f13"
+    },
     "PAGBlendMetalTest": {
         "BothBottomLeft": "b8bae7b6b",
         "CopyDstTexture": "b8bae7b6b",
