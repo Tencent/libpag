@@ -465,6 +465,9 @@ std::string HTMLExporter::ToHTML(PAGXDocument& doc, const std::string& resourceD
 
 bool HTMLExporter::ToFile(PAGXDocument& document, const std::string& filePath,
                           const Options& options, std::string* errorMsg) {
+  if (!CheckOutputViewExportSupport(document, "HTML", errorMsg)) {
+    return false;
+  }
   // Derive the resource directory as a sibling of the HTML file named after its stem:
   // "/tmp/abc.html" → resourceDir = "/tmp/abc".
   auto htmlPath = std::filesystem::absolute(std::filesystem::path(filePath));
