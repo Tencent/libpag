@@ -2689,7 +2689,12 @@ bool SVGPreparedEmitter::emitNativeText(XMLBuilder& out, const tgfx::VectorDrawO
     return report("prepared-native-state", "Native text requires whole authored lines per run.",
                   true);
   }
-  auto fontSize = run.font.getSize();
+  // The prepared run carries its em-scale font size; author the readable text with the authored
+  // pixel size so the viewer resolves the same point size as the canvas.
+  auto fontSize = state.fontSize;
+  if (!std::isfinite(fontSize) || fontSize <= 0) {
+    fontSize = run.font.getSize();
+  }
   if (!std::isfinite(fontSize) || fontSize <= 0) {
     return report("prepared-native-size", "Native text placement must be finite.", true);
   }
@@ -2702,7 +2707,7 @@ bool SVGPreparedEmitter::emitNativeText(XMLBuilder& out, const tgfx::VectorDrawO
     }
   }
   bool pinGlyphs = authoredPositions || covered.size() > 1;
-  const auto style = typeface->fontStyle();
+  const auto style = state.fontStyle.empty() ? typeface->fontStyle() : state.fontStyle;
   float offsetX = 0.0f;
   float offsetY = 0.0f;
   bool vertical = false;
@@ -2756,14 +2761,15 @@ bool SVGPreparedEmitter::emitNativeText(XMLBuilder& out, const tgfx::VectorDrawO
         out.addAttribute("text-anchor", "end");
       }
     }
-    out.addRequiredAttribute("font-family", QuoteFontFamily(typeface->fontFamily()));
+    const auto family = state.fontFamily.empty() ? typeface->fontFamily() : state.fontFamily;
+    out.addRequiredAttribute("font-family", QuoteFontFamily(family));
     out.addRequiredAttribute("font-size", fontSize);
     out.addRequiredAttribute("font-kerning", "none");
     out.addRequiredAttribute("font-variant-ligatures", "none");
-    if (run.font.isFauxBold() || style.find("Bold") != std::string::npos) {
+    if (run.font.isFauxBold() || state.fauxBold || style.find("Bold") != std::string::npos) {
       out.addAttribute("font-weight", "bold");
     }
-    if (run.font.isFauxItalic() || style.find("Italic") != std::string::npos) {
+    if (run.font.isFauxItalic() || state.fauxItalic || style.find("Italic") != std::string::npos) {
       out.addAttribute("font-style", "italic");
     } else if (style.find("Oblique") != std::string::npos) {
       out.addAttribute("font-style", "oblique");
