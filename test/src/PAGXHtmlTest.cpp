@@ -8283,9 +8283,8 @@ CLI_TEST(PAGXHtmlTest, AnIdContainingPxIsNotRenamedByRounding) {
   EXPECT_NE(html.find("@keyframes " + name), std::string::npos) << html;
 }
 
-// A trim window and an authored dash pattern are two drivers of one `stroke-dashoffset`, so an
-// export that cannot carry both has to say so instead of letting the later writer win.
-CLI_TEST(PAGXHtmlTest, TrimOnADashedStrokeIsRefused) {
+// A real dash retains the static writer's priority; the unsupported trim is reported, not fatal.
+CLI_TEST(PAGXHtmlTest, TrimOnADashedStrokeKeepsDashesAndWarns) {
   const char* xml = R"(<pagx width="200" height="120">
     <Layer left="0" right="0" top="0" bottom="0">
       <Rectangle left="0" right="0" top="0" bottom="0"/><Fill color="#FFFFFF"/>
@@ -8310,11 +8309,19 @@ CLI_TEST(PAGXHtmlTest, TrimOnADashedStrokeIsRefused) {
   options.extractStyleSheet = false;
   auto doc = pagx::PAGXImporter::FromXML(xml);
   ASSERT_TRUE(doc != nullptr);
-  std::string error;
+  std::string error = {};
+  testing::internal::CaptureStderr();
   auto html =
       pagx::HTMLExporter::ToHTML(*doc, TempDir(), pagx::HTMLOutputMode::Fragment, options, &error);
-  EXPECT_TRUE(html.empty());
-  EXPECT_NE(error.find("dashed stroke"), std::string::npos) << error;
+  const auto warning = testing::internal::GetCapturedStderr();
+  EXPECT_FALSE(html.empty()) << error;
+  EXPECT_TRUE(error.empty()) << error;
+  EXPECT_NE(warning.find("trim was ignored on dashed stroke"), std::string::npos) << warning;
+  const auto tag = FindTagContaining(html, "stroke-dasharray=\"6,4\"");
+  ASSERT_FALSE(tag.empty()) << html;
+  EXPECT_EQ(tag.find("pathLength="), std::string::npos) << tag;
+  EXPECT_EQ(tag.find("stroke-dashoffset="), std::string::npos) << tag;
+  EXPECT_EQ(html.find("@keyframes"), std::string::npos) << html;
 }
 
 static std::string TrimPaintInput(const std::string& contents) {
@@ -8349,11 +8356,24 @@ CLI_TEST(PAGXHtmlTest, TrimDashFactsStayWithEachPaint) {
   for (const auto& paint : paints) {
     auto doc = pagx::PAGXImporter::FromXML(TrimPaintInput(paint));
     ASSERT_TRUE(doc != nullptr);
+    pagx::HTMLExportOptions options = {};
+    options.extractStyleSheet = false;
     std::string error = {};
+    testing::internal::CaptureStderr();
     const auto html = pagx::HTMLExporter::ToHTML(
-        *doc, TempDir(), pagx::HTMLOutputMode::Fragment, {}, &error);
-    EXPECT_TRUE(html.empty());
-    EXPECT_NE(error.find("dashed stroke"), std::string::npos) << error;
+        *doc, TempDir(), pagx::HTMLOutputMode::Fragment, options, &error);
+    const auto warning = testing::internal::GetCapturedStderr();
+    EXPECT_FALSE(html.empty()) << error;
+    EXPECT_TRUE(error.empty()) << error;
+    EXPECT_NE(warning.find("trim was ignored on dashed stroke"), std::string::npos) << warning;
+    const auto dashedTag = FindTagContaining(html, "stroke-dasharray=\"6,4\"");
+    ASSERT_FALSE(dashedTag.empty()) << html;
+    EXPECT_EQ(dashedTag.find("pathLength="), std::string::npos) << dashedTag;
+    EXPECT_EQ(dashedTag.find("animation:"), std::string::npos) << dashedTag;
+    const auto solidTag = FindTagContaining(html, "stroke=\"#BE123C\"");
+    ASSERT_FALSE(solidTag.empty()) << html;
+    EXPECT_NE(solidTag.find("pathLength=\"1\""), std::string::npos) << solidTag;
+    EXPECT_FALSE(AnimationNameOfTag(solidTag).empty()) << solidTag;
   }
 }
 
@@ -8371,11 +8391,80 @@ CLI_TEST(PAGXHtmlTest, TrimDoesNotRejectAnUnrelatedDashedPaint) {
   auto doc = pagx::PAGXImporter::FromXML(xml);
   ASSERT_TRUE(doc != nullptr);
   std::string error = {};
+  testing::internal::CaptureStderr();
   const auto html = pagx::HTMLExporter::ToHTML(
       *doc, TempDir(), pagx::HTMLOutputMode::Fragment, {}, &error);
+  const auto warning = testing::internal::GetCapturedStderr();
   EXPECT_FALSE(html.empty()) << error;
   EXPECT_TRUE(error.empty()) << error;
   EXPECT_NE(html.find("@keyframes"), std::string::npos);
+  EXPECT_EQ(warning.find("was ignored"), std::string::npos) << warning;
+}
+
+CLI_TEST(PAGXHtmlTest, DashTrimFallbackMatchesStaticAndKeepsOtherChannels) {
+  for (const auto& pattern : std::vector<std::string>{"", "dashes=\"6 4\""}) {
+    const auto xml = std::string(R"(<pagx width="200" height="120">
+      <Layer left="0" right="0" top="0" bottom="0">
+        <Path data="M20 60L180 60"/>
+        <TrimPath id="window" start="0.25" end="0.75" type="separate"/>
+        <Stroke id="outline" color="#2563EB" width="6" dashOffset="1" )") +
+                     pattern + R"(/>
+      </Layer>
+      <Animations>
+        <Animation id="paint" duration="120" frameRate="60" loop="once">
+          <Object target="outline">
+            <Channel name="dashOffset" type="float">
+              <Key time="0" value="1" interpolation="linear"/><Key time="120" value="7"/>
+            </Channel>
+            <Channel name="width" type="float">
+              <Key time="0" value="6" interpolation="linear"/><Key time="120" value="10"/>
+            </Channel>
+          </Object>
+        </Animation>
+        <Animation id="trim" duration="60" frameRate="60" loop="once">
+          <Object target="window">
+            <Channel name="offset" type="float">
+              <Key time="0" value="0" interpolation="linear"/><Key time="60" value="90"/>
+            </Channel>
+          </Object>
+        </Animation>
+      </Animations>
+    </pagx>)";
+    for (bool animated : {false, true}) {
+      auto doc = pagx::PAGXImporter::FromXML(xml);
+      ASSERT_TRUE(doc != nullptr);
+      pagx::HTMLExportOptions options = {};
+      options.extractStyleSheet = false;
+      options.exportAnimations = animated;
+      std::string error = {};
+      testing::internal::CaptureStderr();
+      const auto html = pagx::HTMLExporter::ToHTML(*doc, TempDir(), pagx::HTMLOutputMode::Fragment,
+                                                   options, &error);
+      const auto warning = testing::internal::GetCapturedStderr();
+      ASSERT_FALSE(html.empty()) << error;
+      EXPECT_TRUE(error.empty()) << error;
+      const auto tag = FindTagContaining(html, "stroke=\"#2563EB\"");
+      ASSERT_FALSE(tag.empty()) << html;
+      if (!pattern.empty()) {
+        EXPECT_NE(tag.find("stroke-dasharray=\"6,4\""), std::string::npos) << tag;
+        EXPECT_EQ(tag.find("pathLength="), std::string::npos) << tag;
+        EXPECT_NE(tag.find("stroke-dashoffset=\"1\""), std::string::npos) << tag;
+        EXPECT_NE(warning.find("trim was ignored"), std::string::npos) << warning;
+      } else {
+        EXPECT_NE(tag.find("pathLength=\"1\""), std::string::npos) << tag;
+        EXPECT_NE(tag.find("stroke-dashoffset=\"-0.25\""), std::string::npos) << tag;
+        if (animated) {
+          EXPECT_NE(warning.find("stroke dashOffset was ignored"), std::string::npos) << warning;
+        }
+      }
+      if (animated) {
+        EXPECT_NE(html.find("stroke-width: 10px"), std::string::npos) << html;
+        EXPECT_NE(html.find(pattern.empty() ? "stroke-dashoffset: -0.5" : "stroke-dashoffset: 7"),
+                  std::string::npos)
+            << html;
+      }
+    }
+  }
 }
 
 // An animated mask lives in the host's local space, where a host placed away from the origin paints

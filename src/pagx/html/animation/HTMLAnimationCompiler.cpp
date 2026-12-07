@@ -18,6 +18,7 @@
 
 #include "pagx/html/animation/HTMLAnimationCompiler.h"
 #include <algorithm>
+#include <iostream>
 #include <map>
 #include <set>
 #include <string>
@@ -119,7 +120,7 @@ struct CompileContext {
   BodyTagIndex tagIndex = {};
   AnimatedTagIndex tagIndexByNode = {};
   std::map<std::pair<const Text*, size_t>, std::pair<const Animation*, Frame>> mixedMounts = {};
-  std::unordered_map<std::string, unsigned> dashOffsetSources = {};
+  std::unordered_set<std::string> warnedDashOffsets = {};
   std::string keyframesCss = {};
   int animCounter = 0;
   ElementEdits edits = {};
@@ -329,32 +330,36 @@ bool CompileMaskBundle(CompileContext& c, const MountGroup& group, const DomTarg
 // its window), `Failed` carries an error the context already recorded.
 enum class BundlePlan { Skip, Ready, Failed };
 
+void ApplyDashTrimFallback(CompileContext& context, const BundleElement& element,
+                           BundleChannelSet& channels) {
+  const auto facts = context.ctx.animation.tagFacts.find(element.id);
+  if (facts == context.ctx.animation.tagFacts.end()) {
+    return;
+  }
+  // The writer chose dash over trim for a real dashed paint. That per-tag decision is known before
+  // any mount is compiled, so rule order cannot let a discarded trim overwrite a retained dash.
+  if (facts->second.hasDashes) {
+    channels.trimStartCh = nullptr;
+    channels.trimEndCh = nullptr;
+    channels.trimOffsetCh = nullptr;
+    channels.trimTarget = nullptr;
+    return;
+  }
+  const bool hasTrim = facts->second.hasTrimWindow || channels.trimStartCh != nullptr ||
+                       channels.trimEndCh != nullptr || channels.trimOffsetCh != nullptr;
+  if (hasTrim && channels.dashOffsetCh != nullptr) {
+    if ((channels.propertyGroups & 2) != 0 && context.warnedDashOffsets.insert(element.id).second) {
+      std::cerr << "HTMLExporter: warning: stroke dashOffset was ignored on solid paint '"
+                << element.id << "'; trim was retained.\n";
+    }
+    channels.dashOffsetCh = nullptr;
+  }
+}
+
 bool PrepareRuleChannels(CompileContext& c, const DomTargetBundle& bundle,
                          const BundleElement& element, const BundleChannelSet& ruleSet,
                          const Layer* alphaHost, BundleChannelSet& stopSet) {
-  const bool emitsPaint = (stopSet.propertyGroups & 2) != 0;
-  const bool drivesTrim =
-      emitsPaint && (stopSet.trimStartCh != nullptr || stopSet.trimEndCh != nullptr ||
-                     stopSet.trimOffsetCh != nullptr);
-  const bool drivesDash = emitsPaint && stopSet.dashOffsetCh != nullptr;
-  auto& dashSources = c.dashOffsetSources[element.id];
-  if (drivesTrim) {
-    dashSources |= 1u;
-  }
-  if (drivesDash) {
-    dashSources |= 2u;
-  }
-  if (dashSources == 3u) {
-    c.ctx.animationError =
-        "a trim path and a stroke dash offset both drive stroke-dashoffset on one element";
-    return false;
-  }
-  const auto paintFacts = c.ctx.animation.tagFacts.find(element.id);
-  if (paintFacts != c.ctx.animation.tagFacts.end() && paintFacts->second.hasDashes &&
-      (drivesTrim || (drivesDash && paintFacts->second.hasTrimWindow))) {
-    c.ctx.animationError = "a trim path and a dashed stroke share stroke-dashoffset";
-    return false;
-  }
+  ApplyDashTrimFallback(c, element, stopSet);
   if (ruleSet.fauxBoldCh != nullptr) {
     // The emulation and a real Stroke write the same width variable. When the span has a real
     // outline the emulation adds to its width instead of replacing it; when that width is animated

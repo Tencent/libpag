@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <iostream>
 #include <string>
 #include <vector>
 #include "base/utils/MathUtil.h"
@@ -1455,7 +1456,7 @@ void HTMLWriter::applySVGStroke(HTMLBuilder& out, const Stroke* stroke, float pa
     }
     out.addAttr("stroke-dasharray", d);
   }
-  if (stroke->dashOffset != 0.0f) {
+  if (StrokeHasDashes(stroke) && stroke->dashOffset != 0.0f) {
     // Both SVG `stroke-dashoffset` (SVG 1.1 §11.4) and tgfx's Skia `SkDashPathEffect` phase
     // use the same sign convention: a positive value advances the dash pattern forward so
     // the path start lies `offset` units into the pattern. Pass the value through verbatim.
@@ -2144,10 +2145,29 @@ void HTMLWriter::flushPendingSVGDraws(HTMLBuilder& out) {
   out.closeTag();  // </svg>
 }
 
+static const TrimPath* ResolveDashTrimFallback(HTMLWriterContext& context, const Stroke* stroke,
+                                               const TrimPath* trim) {
+  if (!StrokeHasDashes(stroke) || trim == nullptr) {
+    return trim;
+  }
+  // Static SVG writes the stroke's dash attributes first. Keep that priority explicitly instead of
+  // emitting duplicate attributes and a trim pathLength that would rescale the surviving dashes.
+  const bool hasWindow = trim->start != 0.0f || trim->end != 1.0f ||
+                         !FloatNearlyZero(trim->offset) ||
+                         context.animation.elementIds.count(trim) > 0;
+  if (hasWindow && context.ignoredDashTrims[stroke].insert(trim).second) {
+    std::cerr << "HTMLExporter: warning: trim was ignored on dashed stroke '" << stroke->id
+              << "'; the stroke dash pattern and dashOffset were retained.\n";
+  }
+  return nullptr;
+}
+
 void HTMLWriter::emitSVGContent(HTMLBuilder& out, const std::vector<GeoInfo>& geos,
                                 const Fill* fill, const Stroke* stroke, float alpha,
                                 const TrimPath* trim, float x0, float y0, float sw, float sh,
                                 bool fadePerDraw) {
+  const TrimPath* authoredTrim = trim;
+  trim = ResolveDashTrimFallback(*_ctx, stroke, trim);
   // A draw of a shared viewport fades on its own: `groupOpacity=false` multiplies the alpha into
   // every paint, so fading the viewport instead would first composite the draws and an overlap
   // would lose the extra opacity the second one adds.
@@ -2194,7 +2214,7 @@ void HTMLWriter::emitSVGContent(HTMLBuilder& out, const std::vector<GeoInfo>& ge
     }
     // A RoundCorner paints through this shape too: its radius animation resolves by node and scope,
     // so the modifier needs a record on the same tag (R27).
-    std::vector<const Node*> geoIdCandidates = {stroke, fill, trim, g.element};
+    std::vector<const Node*> geoIdCandidates = {stroke, fill, authoredTrim, g.element};
     bool animatedCorner = false;
     for (const auto& entry : _ctx->animation.roundCornerShapes) {
       if (entry.second == g.element) {
@@ -2205,10 +2225,11 @@ void HTMLWriter::emitSVGContent(HTMLBuilder& out, const std::vector<GeoInfo>& ge
     std::string geoAnimId = _ctx->claimAnimatedDomId(geoIdCandidates);
     if (!geoAnimId.empty()) {
       auto& facts = _ctx->animation.tagFacts[geoAnimId];
-      facts.hasDashes = stroke != nullptr && !stroke->dashes.empty();
+      facts.hasDashes = StrokeHasDashes(stroke);
       facts.hasTrimWindow =
-          trim != nullptr && (trim->start != 0.0f || trim->end != 1.0f ||
-                              _ctx->animation.elementIds.count(trim) > 0);
+          authoredTrim != nullptr && (authoredTrim->start != 0.0f || authoredTrim->end != 1.0f ||
+                                      !FloatNearlyZero(authoredTrim->offset) ||
+                                      _ctx->animation.elementIds.count(authoredTrim) > 0);
     }
     if (!g.modifiedPathData.empty()) {
       out.openTag("path");

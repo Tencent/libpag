@@ -290,6 +290,7 @@ class HTMLWriterContext {
   float docWidth = 0;
   float docHeight = 0;
   std::string animationError = {};
+  std::map<const Stroke*, std::unordered_set<const TrimPath*>> ignoredDashTrims = {};
   std::unordered_set<const Composition*> visitedCompositions = {};
 
   // Guard against runaway recursion through writeLayer / writeGroup / writeComposition /
