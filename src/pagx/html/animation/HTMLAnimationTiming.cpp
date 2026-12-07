@@ -32,6 +32,8 @@ bool IsHoldInterpolation(KeyframeInterpolationType type) {
   return type == KeyframeInterpolationType::Hold || type == KeyframeInterpolationType::None;
 }
 
+namespace {
+
 template <typename T>
 void CollectKeyframeTimesAndEasing(const std::vector<Keyframe<T>>& keys, std::set<Frame>& timesOut,
                                    std::unordered_map<Frame, SegmentEasing>& easingOut,
@@ -88,6 +90,8 @@ void CollectKeyframeTimesAndEasing(const std::vector<Keyframe<T>>& keys, std::se
     }
   }
 }
+
+}  // namespace
 
 void ExtractChannelTimesAndEasing(const Channel* ch, std::set<Frame>& timesOut,
                                   std::unordered_map<Frame, SegmentEasing>& easingOut,
