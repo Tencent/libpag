@@ -41,13 +41,6 @@ struct RangeValues {
  */
 double EvalLinearFloatAt(const Channel* ch, double t, double fallback);
 
-struct CubicBezierCurve {
-  double x1 = 0.0;
-  double y1 = 0.0;
-  double x2 = 1.0;
-  double y2 = 1.0;
-};
-
 inline constexpr int kRangeGlyphEdgeCount = 7;
 
 // One emitted stop of a glyph's factor track.
@@ -69,20 +62,9 @@ void RangeGlyphEdgeDistances(const BundleChannelSet& chSet, double t,
 // Which edge distances change the factor formula for a shape.
 bool RangeGlyphEdgeMatters(SelectorShape shape, int edge);
 
-double RationalEaseError(double r, double a, double b);
-
-CubicBezierCurve FitRationalEase(double r);
-
 // Turns a pixel (and opacity) tolerance into a factor tolerance from the largest change any emitted
 // value makes per unit of factor.
 double RangeGlyphFactorTolerance(const RangeSelectorGlyph& glyph);
-
-std::string FormatCubicBezier(const CubicBezierCurve& curve);
-
-// Fits the four parameters of a cubic-bezier to one glyph factor piece. Returns false when no curve
-// gets within `tolerance`.
-bool FitGenericEase(const BundleChannelSet& chSet, double t0, double t1, double f0, double f1,
-                    double tolerance, CubicBezierCurve& out);
 
 // Appends the stops covering [t0, t1]. A monotonic rational piece is one stop eased by a fitted
 // cubic-bezier; a piece the fit cannot reach within the tolerance is split in half.

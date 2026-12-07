@@ -117,6 +117,35 @@ bool RangeGlyphEdgeMatters(SelectorShape shape, int edge) {
   return edge == 1 || edge == 4;
 }
 
+// Turns a pixel (and opacity) tolerance into a factor tolerance from the largest change any emitted
+// value makes per unit of factor.
+double RangeGlyphFactorTolerance(const RangeSelectorGlyph& glyph) {
+  constexpr double kPixelTolerance = 0.03;
+  constexpr double kAlphaTolerance = 0.004;
+  constexpr double kDegreesToRadians = 3.14159265358979323846 / 180.0;
+  const TextModifier* modifier = glyph.modifier;
+  double pixels = std::max({std::abs(modifier->position.x), std::abs(modifier->position.y),
+                            std::abs(modifier->anchor.x), std::abs(modifier->anchor.y)});
+  pixels += std::abs(modifier->rotation) * kDegreesToRadians * glyph.fontSize;
+  pixels += std::max(std::abs(modifier->scale.x - 1.0f), std::abs(modifier->scale.y - 1.0f)) *
+            glyph.fontSize;
+  pixels += std::abs(modifier->skew) * kDegreesToRadians * glyph.fontSize;
+  double tolerance = pixels > 0.0 ? kPixelTolerance / pixels : 1.0;
+  if (modifier->alpha < 1.0f) {
+    tolerance = std::min(tolerance, kAlphaTolerance / (1.0 - modifier->alpha));
+  }
+  return tolerance;
+}
+
+namespace {
+
+struct CubicBezierCurve {
+  double x1 = 0.0;
+  double y1 = 0.0;
+  double x2 = 1.0;
+  double y2 = 1.0;
+};
+
 constexpr int kEaseSamples = 31;
 
 // A monotonic rational piece normalized to [0, 1] on both axes is u / (u + r * (1 - u)): its slope
@@ -172,34 +201,12 @@ CubicBezierCurve FitRationalEase(double r) {
   return {bestA, bestA / r, 1.0 - bestB, 1.0 - bestB * r};
 }
 
-// Turns a pixel (and opacity) tolerance into a factor tolerance from the largest change any emitted
-// value makes per unit of factor.
-double RangeGlyphFactorTolerance(const RangeSelectorGlyph& glyph) {
-  constexpr double kPixelTolerance = 0.03;
-  constexpr double kAlphaTolerance = 0.004;
-  constexpr double kDegreesToRadians = 3.14159265358979323846 / 180.0;
-  const TextModifier* modifier = glyph.modifier;
-  double pixels = std::max({std::abs(modifier->position.x), std::abs(modifier->position.y),
-                            std::abs(modifier->anchor.x), std::abs(modifier->anchor.y)});
-  pixels += std::abs(modifier->rotation) * kDegreesToRadians * glyph.fontSize;
-  pixels += std::max(std::abs(modifier->scale.x - 1.0f), std::abs(modifier->scale.y - 1.0f)) *
-            glyph.fontSize;
-  pixels += std::abs(modifier->skew) * kDegreesToRadians * glyph.fontSize;
-  double tolerance = pixels > 0.0 ? kPixelTolerance / pixels : 1.0;
-  if (modifier->alpha < 1.0f) {
-    tolerance = std::min(tolerance, kAlphaTolerance / (1.0 - modifier->alpha));
-  }
-  return tolerance;
-}
-
 std::string FormatCubicBezier(const CubicBezierCurve& curve) {
   return "cubic-bezier(" + CssFloatToString(static_cast<float>(curve.x1)) + ", " +
          CssFloatToString(static_cast<float>(curve.y1)) + ", " +
          CssFloatToString(static_cast<float>(curve.x2)) + ", " +
          CssFloatToString(static_cast<float>(curve.y2)) + ")";
 }
-
-namespace {
 
 // Sample count for the generic-ease fit.
 constexpr int kEaseFitSamples = 20;
@@ -284,8 +291,6 @@ void RefineGenericEase(const double targets[kEaseFitSamples + 1], CubicBezierCur
   }
 }
 
-}  // namespace
-
 bool FitGenericEase(const BundleChannelSet& chSet, double t0, double t1, double f0, double f1,
                     double tolerance, CubicBezierCurve& out) {
   double targets[kEaseFitSamples + 1];
@@ -302,6 +307,8 @@ bool FitGenericEase(const BundleChannelSet& chSet, double t0, double t1, double 
   out = best;
   return true;
 }
+
+}  // namespace
 
 void AppendRangeGlyphPiece(const BundleChannelSet& chSet, double t0, double t1, double tolerance,
                            int depth, std::vector<RangeGlyphStop>& stops) {
