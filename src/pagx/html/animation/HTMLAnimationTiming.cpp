@@ -148,6 +148,45 @@ void ExtractChannelTimesAndEasing(const Channel* ch, std::set<Frame>& timesOut,
   }
 }
 
+// True when every key of a float channel interpolates linearly or holds. Between two keys such a
+// channel is then linear in time, so a RangeSelector factor that rides on it stays rational in time.
+bool IsLinearOrHoldFloatChannel(const Channel* ch) {
+  if (ch == nullptr || ch->valueType() != ChannelValueType::Float) {
+    return false;
+  }
+  for (const auto& key : static_cast<const TypedChannel<float>*>(ch)->keyframes) {
+    if (key.interpolation == KeyframeInterpolationType::Bezier) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// y of a CSS cubic-bezier(x1, y1, x2, y2) at progress x. x(s) is monotonic for x1, x2 in [0, 1],
+// so Newton steps are kept inside a shrinking bisection bracket.
+double CubicBezierEase(double x1, double y1, double x2, double y2, double x) {
+  double lo = 0.0;
+  double hi = 1.0;
+  double s = x;
+  for (int i = 0; i < 32; ++i) {
+    double ms = 1.0 - s;
+    double xs = 3.0 * ms * ms * s * x1 + 3.0 * ms * s * s * x2 + s * s * s - x;
+    if (std::abs(xs) < 1e-10) {
+      break;
+    }
+    if (xs > 0.0) {
+      hi = s;
+    } else {
+      lo = s;
+    }
+    double dx = 3.0 * ms * ms * x1 + 6.0 * ms * s * (x2 - x1) + 3.0 * s * s * (1.0 - x2);
+    double next = std::abs(dx) > 1e-9 ? s - xs / dx : (lo + hi) * 0.5;
+    s = (next <= lo || next >= hi) ? (lo + hi) * 0.5 : next;
+  }
+  double ms = 1.0 - s;
+  return 3.0 * ms * ms * s * y1 + 3.0 * ms * s * s * y2 + s * s * s;
+}
+
 int EvalIntChannel(const Channel* ch, Frame frame, int fallback) {
   if (ch == nullptr || ch->valueType() != ChannelValueType::Int) {
     return fallback;

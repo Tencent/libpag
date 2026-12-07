@@ -145,6 +145,15 @@ void ExtractChannelTimesAndEasing(const Channel* ch, std::set<Frame>& timesOut,
                                   std::unordered_map<Frame, std::set<Frame>>& holdEndsByStart,
                                   std::unordered_map<Frame, Frame>& segmentEndOut);
 
+// y of the cubic-bezier(x1, y1, x2, y2) timing function at progress x.
+double CubicBezierEase(double x1, double y1, double x2, double y2, double x);
+
+/**
+ * True when every key of a float channel interpolates linearly or holds, so the channel's value is
+ * linear in time between its keys.
+ */
+bool IsLinearOrHoldFloatChannel(const Channel* ch);
+
 int EvalIntChannel(const Channel* ch, Frame frame, int fallback);
 
 bool EvalBoolChannel(const Channel* ch, Frame frame, bool fallback);

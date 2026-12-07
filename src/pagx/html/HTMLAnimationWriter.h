@@ -77,9 +77,6 @@ class HTMLAnimationSession {
   // remembering ids for the nodes that need one.
   void ResolveAnimationTargets(const std::vector<const Animation*>& animations);
 
-  // Returns the node's id, naming it first when it has none. The original (empty) value is restored
-  // when the session ends, so the export never leaves generated ids in the caller's document. Takes a
-  // const node because the indices hand out const pointers for nodes the document owns mutably.
   // Lists the document-level animations and the timelines mounted by Composition slots.
   std::vector<AnimationMount> CollectAnimationMounts() const;
 

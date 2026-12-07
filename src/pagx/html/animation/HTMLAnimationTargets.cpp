@@ -25,7 +25,7 @@
 #include "pagx/PAGXDocument.h"
 #include "pagx/html/HTMLWriter.h"
 #include "pagx/html/animation/HTMLAnimationChannelRoles.h"
-#include "pagx/html/animation/HTMLAnimationRangeSelector.h"
+#include "pagx/html/animation/HTMLAnimationTiming.h"
 #include "pagx/nodes/Animation.h"
 #include "pagx/nodes/AnimationObject.h"
 #include "pagx/nodes/Channel.h"
