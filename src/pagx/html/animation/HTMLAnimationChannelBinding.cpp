@@ -106,27 +106,6 @@ bool BindTransformChannel(TargetChannelRole role, const Channel* ch, BundleChann
     case TargetChannelRole::LayerBlendMode:
       out.blendModeCh = ch;
       return true;
-    // A 3D channel is emitted as one composed matrix3d. Anchored layers need the pivot folded into
-    // that matrix differently than the static path does, so they keep the previous behaviour (the
-    // channel is not exported) until anchor support lands.
-    case TargetChannelRole::AnchorZ:
-      out.anchorZCh = ch;
-      return true;
-    case TargetChannelRole::LayerRotationX:
-      out.layerRotXCh = ch;
-      return true;
-    case TargetChannelRole::LayerRotationY:
-      out.layerRotYCh = ch;
-      return true;
-    case TargetChannelRole::LayerZ:
-      out.layerZCh = ch;
-      return true;
-    case TargetChannelRole::LayerPerspective:
-      out.layerPerspectiveCh = ch;
-      return true;
-    case TargetChannelRole::LayerMatrix3D:
-      out.layerMatrix3DCh = ch;
-      return true;
     case TargetChannelRole::LayerSkewX:
       out.layerSkewXCh = ch;
       return true;
@@ -159,6 +138,34 @@ bool BindTransformChannel(TargetChannelRole role, const Channel* ch, BundleChann
       return true;
     case TargetChannelRole::SkewAxis:
       out.skewAxisCh = ch;
+      return true;
+    default:
+      return false;
+  }
+}
+
+// A 3D channel is emitted as one composed matrix3d. Anchored layers need the pivot folded into that
+// matrix differently than the static path does, so they keep the previous behaviour (the channel is
+// not exported) until anchor support lands.
+bool BindTransform3DChannel(TargetChannelRole role, const Channel* ch, BundleChannelSet& out) {
+  switch (role) {
+    case TargetChannelRole::AnchorZ:
+      out.anchorZCh = ch;
+      return true;
+    case TargetChannelRole::LayerRotationX:
+      out.layerRotXCh = ch;
+      return true;
+    case TargetChannelRole::LayerRotationY:
+      out.layerRotYCh = ch;
+      return true;
+    case TargetChannelRole::LayerZ:
+      out.layerZCh = ch;
+      return true;
+    case TargetChannelRole::LayerPerspective:
+      out.layerPerspectiveCh = ch;
+      return true;
+    case TargetChannelRole::LayerMatrix3D:
+      out.layerMatrix3DCh = ch;
       return true;
     default:
       return false;
@@ -614,12 +621,6 @@ bool BindChannelToBundleSet(
     case TargetChannelRole::LayerMatrix:
     case TargetChannelRole::LayerVisibility:
     case TargetChannelRole::LayerBlendMode:
-    case TargetChannelRole::AnchorZ:
-    case TargetChannelRole::LayerRotationX:
-    case TargetChannelRole::LayerRotationY:
-    case TargetChannelRole::LayerZ:
-    case TargetChannelRole::LayerPerspective:
-    case TargetChannelRole::LayerMatrix3D:
     case TargetChannelRole::LayerSkewX:
     case TargetChannelRole::LayerSkewY:
     case TargetChannelRole::GroupPosX:
@@ -632,6 +633,13 @@ bool BindChannelToBundleSet(
     case TargetChannelRole::Skew:
     case TargetChannelRole::SkewAxis:
       return BindTransformChannel(role, ch, out);
+    case TargetChannelRole::AnchorZ:
+    case TargetChannelRole::LayerRotationX:
+    case TargetChannelRole::LayerRotationY:
+    case TargetChannelRole::LayerZ:
+    case TargetChannelRole::LayerPerspective:
+    case TargetChannelRole::LayerMatrix3D:
+      return BindTransform3DChannel(role, ch, out);
     case TargetChannelRole::GeometryWidth:
     case TargetChannelRole::GeometryHeight:
     case TargetChannelRole::GeometryPosX:
