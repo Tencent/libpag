@@ -4022,7 +4022,6 @@ CLI_TEST(PAGXHtmlTest, AnimationLayerTranslationXY) {
                            "pagx_slider_1 2s linear infinite"),
             std::string::npos)
       << sliderTag;
-
 }
 
 // With a layout constraint, CSS left is the generated layout slot. Keyframe translation must
@@ -5606,7 +5605,6 @@ CLI_TEST(PAGXHtmlTest, AnimationRoundCornerSharesOneRuleWhateverTheObjectOrder) 
     EXPECT_NE(stops[order].find("d: path("), std::string::npos) << stops[order];
   }
   EXPECT_EQ(stops[0], stops[1]);
-
 }
 
 // A painted Path's point channels move the shape itself, so the frame rewrites `d`. Clipping the
@@ -8360,8 +8358,8 @@ CLI_TEST(PAGXHtmlTest, TrimDashFactsStayWithEachPaint) {
     options.extractStyleSheet = false;
     std::string error = {};
     testing::internal::CaptureStderr();
-    const auto html = pagx::HTMLExporter::ToHTML(
-        *doc, TempDir(), pagx::HTMLOutputMode::Fragment, options, &error);
+    const auto html = pagx::HTMLExporter::ToHTML(*doc, TempDir(), pagx::HTMLOutputMode::Fragment,
+                                                 options, &error);
     const auto warning = testing::internal::GetCapturedStderr();
     EXPECT_FALSE(html.empty()) << error;
     EXPECT_TRUE(error.empty()) << error;
@@ -8392,8 +8390,8 @@ CLI_TEST(PAGXHtmlTest, TrimDoesNotRejectAnUnrelatedDashedPaint) {
   ASSERT_TRUE(doc != nullptr);
   std::string error = {};
   testing::internal::CaptureStderr();
-  const auto html = pagx::HTMLExporter::ToHTML(
-      *doc, TempDir(), pagx::HTMLOutputMode::Fragment, {}, &error);
+  const auto html =
+      pagx::HTMLExporter::ToHTML(*doc, TempDir(), pagx::HTMLOutputMode::Fragment, {}, &error);
   const auto warning = testing::internal::GetCapturedStderr();
   EXPECT_FALSE(html.empty()) << error;
   EXPECT_TRUE(error.empty()) << error;
@@ -9739,7 +9737,6 @@ CLI_TEST(PAGXHtmlTest, StaticContourMaskKeepsTheAuthoredBox) {
   // The clip traces the authored box, not the layout-resolved one the constraints would give it.
   EXPECT_NE(html.find("<rect x=\"140\" y=\"80\" width=\"40\" height=\"40\"/>"), std::string::npos)
       << html;
-
 }
 
 }  // namespace pag

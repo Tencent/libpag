@@ -141,7 +141,8 @@ namespace {
 
 bool ValidateLayoutRequest(const RangeSelectorGlyph& glyph, const BundleChannelSet& channels,
                            const BundleTimingInfo& timing, std::string& error) {
-  if (glyph.totalGlyphs > MAX_MIXED_GLYPHS || timing.effectiveDuration > MAX_MIXED_DURATION_FRAMES ||
+  if (glyph.totalGlyphs > MAX_MIXED_GLYPHS ||
+      timing.effectiveDuration > MAX_MIXED_DURATION_FRAMES ||
       static_cast<double>(glyph.totalGlyphs) * (timing.effectiveDuration + 1) >
           MAX_MIXED_GLYPH_FRAMES) {
     error = "Mixed text animation exceeds the glyph/frame budget: " + glyph.ownerText->id;
