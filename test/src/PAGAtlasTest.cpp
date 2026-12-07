@@ -16,8 +16,12 @@
 //
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
-#include <vector>
 #include "base/PAGTest.h"
+#include "utils/DevicePool.h"
+
+#if PAG_TEST_HAS_SHARED_GLYPH_ATLAS
+
+#include <vector>
 #include "rendering/gpu/Devices.h"
 #include "tgfx/core/Canvas.h"
 #include "tgfx/core/Font.h"
@@ -26,20 +30,19 @@
 #include "tgfx/core/Surface.h"
 #include "tgfx/core/Typeface.h"
 #include "tgfx/gpu/Context.h"
-#include "utils/MetalTestSupport.h"
 #include "utils/ProjectPath.h"
 
 namespace pag {
 /**
  * Verifies that test-only atlas resets isolate pixel comparisons from earlier text rendering.
  */
-PAG_TEST(PAGMetalAtlasTest, ResetRemovesPreviousTextHistory) {
+PAG_TEST(PAGAtlasTest, ResetRemovesPreviousTextHistory) {
   constexpr int width = 512;
   constexpr int height = 256;
   auto typeface =
       tgfx::Typeface::MakeFromPath(ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf"));
   ASSERT_TRUE(typeface != nullptr);
-  auto device = Devices::MakeDefault();
+  auto device = DevicePool::Make();
   ASSERT_TRUE(device != nullptr);
   tgfx::Paint paint;
   paint.setColor(tgfx::Color::White());
@@ -48,7 +51,7 @@ PAG_TEST(PAGMetalAtlasTest, ResetRemovesPreviousTextHistory) {
   std::vector<uint8_t> expected;
   for (int warmupCount : {0, 1, 3, 7, 15}) {
     SCOPED_TRACE(warmupCount);
-    ASSERT_TRUE(ResetMetalAtlasForComparison());
+    ASSERT_TRUE(DevicePool::ResetAtlasForComparison());
     {
       DeviceLockScope scope(device);
       ASSERT_TRUE(static_cast<bool>(scope));
@@ -61,7 +64,7 @@ PAG_TEST(PAGMetalAtlasTest, ResetRemovesPreviousTextHistory) {
         scope.context()->flushAndSubmit(true);
       }
     }
-    ASSERT_TRUE(ResetMetalAtlasForComparison());
+    ASSERT_TRUE(DevicePool::ResetAtlasForComparison());
     std::vector<uint8_t> pixels(info.byteSize());
     {
       DeviceLockScope scope(device);
@@ -91,13 +94,13 @@ PAG_TEST(PAGMetalAtlasTest, ResetRemovesPreviousTextHistory) {
  * Smoke-tests cached glyph reuse across surfaces and intervening draws without clearing history.
  * This small workload does not establish eviction, relocation or locator-invalidation coverage.
  */
-PAG_TEST(PAGMetalAtlasTest, CachedTextReuseSmokeTest) {
+PAG_TEST(PAGAtlasTest, CachedTextReuseSmokeTest) {
   constexpr int width = 512;
   constexpr int height = 256;
   auto typeface =
       tgfx::Typeface::MakeFromPath(ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf"));
   ASSERT_TRUE(typeface != nullptr);
-  auto device = Devices::MakeDefault();
+  auto device = DevicePool::Make();
   ASSERT_TRUE(device != nullptr);
   tgfx::Paint paint;
   paint.setColor(tgfx::Color::White());
@@ -131,3 +134,5 @@ PAG_TEST(PAGMetalAtlasTest, CachedTextReuseSmokeTest) {
   }
 }
 }  // namespace pag
+
+#endif

@@ -26,6 +26,7 @@
 #include "pagx/svg/SVGExportBudget.h"
 #include "pagx/types/TileMode.h"
 #include "pagx/utils/ImageFormatUtils.h"
+#include "pagx/utils/RasterLayerParent.h"
 #include "renderer/ToTGFX.h"
 #include "rendering/gpu/Devices.h"
 #include "tgfx/core/Bitmap.h"
@@ -58,6 +59,15 @@ static std::shared_ptr<tgfx::Data> EncodeSurfaceToPNG(const std::shared_ptr<tgfx
   return tgfx::ImageCodec::Encode(pixmap, tgfx::EncodedFormat::PNG, 100);
 }
 
+// Common skeleton shared by every off-screen GPU render path in this file.
+// Validates the requested size, allocates a Surface at `width * pixelScale` by
+// `height * pixelScale` pixels, pre-applies a matching scale on the Canvas so
+// that drawer commands can stay in the caller's logical coordinate space, then
+// encodes the surface as PNG. The encoded PNG is the scaled pixel size — the
+// caller is responsible for placing it at the original logical extent so that
+// the consumer stretches the higher-density bitmap back over the same visible
+// area. `Drawer` must be callable as `bool drawer(tgfx::Canvas*)` and return false on failure.
+// Named functors defined below supply the actual draw logic (the project forbids lambdas).
 // Logical extents remain fractional until their final pixel conversion.
 template <typename Drawer>
 static std::shared_ptr<tgfx::Data> RenderToPNG(tgfx::Context* context, double width, double height,
@@ -85,42 +95,13 @@ static std::shared_ptr<tgfx::Data> RenderToPNG(tgfx::Context* context, double wi
   }
   auto* canvas = surface->getCanvas();
   canvas->scale(pixelScale, pixelScale);
-  drawer(canvas);
+  if (!drawer(canvas)) {
+    return nullptr;
+  }
   return EncodeSurfaceToPNG(surface, pixelWidth, pixelHeight);
 }
 
 namespace {
-
-// Inserts a content-free parent in the exporter-owned tree so normal child compositing applies
-// the target's transform, alpha, mask and scrollRect exactly once. The original tree is restored
-// before returning to the exporter.
-class RasterLayerParent {
- public:
-  explicit RasterLayerParent(const std::shared_ptr<tgfx::Layer>& target)
-      : target(target), parent(target->parent()), wrapper(tgfx::Layer::Make()) {
-    if (parent != nullptr) {
-      parent->replaceChild(target, wrapper);
-    }
-    wrapper->addChild(target);
-  }
-
-  ~RasterLayerParent() {
-    if (parent != nullptr) {
-      parent->replaceChild(wrapper, target);
-    } else {
-      target->removeFromParent();
-    }
-  }
-
-  std::shared_ptr<tgfx::Layer> layer() const {
-    return wrapper;
-  }
-
- private:
-  std::shared_ptr<tgfx::Layer> target;
-  tgfx::Layer* parent = nullptr;
-  std::shared_ptr<tgfx::Layer> wrapper;
-};
 
 struct MaskedLayerDrawer {
   const std::shared_ptr<tgfx::Layer>& root;
@@ -128,16 +109,20 @@ struct MaskedLayerDrawer {
   const tgfx::Layer* coordinateSpace;
   const tgfx::Rect& bounds;
 
-  void operator()(tgfx::Canvas* canvas) const {
+  bool operator()(tgfx::Canvas* canvas) const {
     canvas->translate(-bounds.left, -bounds.top);
     if (targetLayer == root) {
       root->draw(canvas);
-      return;
+      return true;
     }
-    RasterLayerParent parent(targetLayer);
-    auto wrapper = parent.layer();
+    RasterLayerParent parent;
+    if (!parent.prepare(root, targetLayer, false)) {
+      return false;
+    }
+    const auto& wrapper = parent.layer();
     canvas->concat(wrapper->getRelativeMatrix(coordinateSpace));
     wrapper->draw(canvas);
+    return true;
   }
 };
 
@@ -219,10 +204,25 @@ class BackdropSiblingMask {
 struct BackdropCompositeDrawer {
   const std::shared_ptr<tgfx::Layer>& root;
   const tgfx::Rect& globalBounds;
-  void operator()(tgfx::Canvas* canvas) const {
+  bool operator()(tgfx::Canvas* canvas) const {
     canvas->translate(-globalBounds.left, -globalBounds.top);
     canvas->clipRect(globalBounds);
     root->draw(canvas);
+    return true;
+  }
+};
+
+// Fills the entire canvas with a pre-built image shader to rasterize a tiled
+// pattern into a PNG tile.
+struct TiledPatternDrawer {
+  std::shared_ptr<tgfx::Shader> shader;
+  int width;
+  int height;
+  bool operator()(tgfx::Canvas* canvas) const {
+    tgfx::Paint paint;
+    paint.setShader(shader);
+    canvas->drawRect(tgfx::Rect::MakeWH(width, height), paint);
+    return true;
   }
 };
 

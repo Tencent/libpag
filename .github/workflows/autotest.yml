@@ -79,6 +79,9 @@ jobs:
           npm test --prefix tools/ppt-eval
         shell: bash
 
+      - name: Test Native Baseline Cache Validation
+        run: node --test test/baseline-cache.test.js
+
       - name: Check Code Format
         run: |
           chmod +x codeformat.sh

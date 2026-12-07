@@ -803,27 +803,41 @@ std::string FloatToString(float value) {
   if (value == 0.0f) {
     return "0";
   }
-  // PAGX float attributes reject exponent notation, so every value is expanded into plain decimal
-  // while keeping max_digits10 significant digits.
-  constexpr int MaxDigits = std::numeric_limits<float>::max_digits10;
-  int exponent = static_cast<int>(std::floor(std::log10(std::fabs(value))));
-  int decimals = std::max(0, MaxDigits - 1 - exponent);
   char buf[64] = {};
-  snprintf(buf, sizeof(buf), "%.*f", decimals, static_cast<double>(value));
-  std::string result = buf;
-  auto dot = result.find('.');
-  if (dot != std::string::npos) {
-    auto last = result.find_last_not_of('0');
-    if (last <= dot) {
-      result.erase(dot);
-    } else {
-      result.erase(last + 1);
+  // FLT_DECIMAL_DIG significant digits: every distinct float round-trips through the text form.
+  snprintf(buf, sizeof(buf), "%.9g", value);
+  std::string s(buf);
+  // %g may pick scientific notation for very large or very small magnitudes. Re-emit those
+  // in fixed form so the result always matches the schema's decimal patterns. We deliberately
+  // do NOT snap small magnitudes to zero here: even sub-pixel residuals can affect rendered
+  // output for baseline-sensitive callers.
+  if (s.find('e') != std::string::npos || s.find('E') != std::string::npos) {
+    // Use 9 fractional digits for the initial fixed form, which can lose significant digits.
+    snprintf(buf, sizeof(buf), "%.9f", value);
+    s = buf;
+    if (s.find_first_not_of("-0.") == std::string::npos) {
+      // Nine fractional digits collapse smaller non-zero magnitudes (e.g. 1e-30f) onto zero, which
+      // would turn a positive dimension into an invalid zero. Re-emit with the fractional-digit
+      // count that keeps FLT_DECIMAL_DIG significant digits so the value round-trips instead.
+      snprintf(buf, sizeof(buf), "%.9e", value);
+      std::string scientific(buf);
+      auto exponentPos = scientific.find('e');
+      auto exponent =
+          exponentPos != std::string::npos ? atoi(scientific.c_str() + exponentPos + 1) : 0;
+      snprintf(buf, sizeof(buf), "%.*f", exponent < 0 ? 8 - exponent : 0, value);
+      s = buf;
+    }
+    // Trailing zeros are stripped below so typical values stay short.
+    auto dot = s.find('.');
+    if (dot != std::string::npos) {
+      auto last = s.find_last_not_of('0');
+      if (last == dot) {
+        last--;  // strip trailing dot
+      }
+      s = s.substr(0, last + 1);
     }
   }
-  if (result == "-0") {
-    return "0";
-  }
-  return result;
+  return s;
 }
 
 std::string CoordToString(float value) {

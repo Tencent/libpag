@@ -27,6 +27,7 @@ cd /d "%~dp0"
 set "WORKSPACE=%CD%"
 set "RECOVERY_FILE=%WORKSPACE%\build-update-baseline-recovery.txt"
 set "RECOVERY_OWNED=0"
+set "TEMP_CACHE_VALIDATOR="
 set "STATUS=0"
 set "RESTORE_NEEDED=0"
 set "STASH_CREATED=0"
@@ -90,6 +91,7 @@ set "TARGET_SUFFIX=%PAG_TARGET_SUFFIX%"
 :backend_ready
 set "CACHE_DIR=%WORKSPACE%\test\baseline\.cache\%BACKEND_NAME%"
 set "BUILD_DIR=%WORKSPACE%\build-update-baseline"
+set "CACHE_VALIDATOR=%WORKSPACE%\test\baseline-cache.js"
 
 rem Configure MSVC, CMake, Ninja and the Windows SDK in this cmd process.
 call "win\tools\vs-env.bat"
@@ -160,7 +162,7 @@ if not defined TOOLCHAIN_LABEL (
   goto :cleanup
 )
 
-if "%NO_CHECKOUT%"=="1" goto :skip_checkout
+if "%NO_CHECKOUT%"=="1" goto :preserve_validator
 
 if "%NO_FETCH%"=="1" goto :skip_fetch
 git fetch origin main
@@ -211,13 +213,27 @@ if /i not "%CACHED_TOOLCHAIN%"=="%TOOLCHAIN_LABEL%" goto :skip_cache_check
 if exist "%CACHE_DIR%\version.json" if exist "%CACHE_DIR%\md5.json" (
   git diff --no-index --quiet --ignore-cr-at-eol -- "%TEMP%\pag_main_version.json" "%CACHE_DIR%\version.json" >nul 2>nul
   if not errorlevel 1 (
-    del "%TEMP%\pag_main_version.json" >nul 2>nul
-    echo Baseline cache for '%BACKEND_NAME%' is up to date.
-    exit /b 0
+    node "%CACHE_VALIDATOR%" "%CACHE_DIR%" >nul 2>nul
+    if "!ERRORLEVEL!"=="0" (
+      del "%TEMP%\pag_main_version.json" >nul 2>nul
+      echo Baseline cache for '%BACKEND_NAME%' is up to date.
+      exit /b 0
+    )
   )
 )
 :skip_cache_check
 del "%TEMP%\pag_main_version.json" >nul 2>nul
+
+:preserve_validator
+rem Keep the caller's validator outside the workspace until the actual build directory is cleared.
+set "TEMP_CACHE_VALIDATOR=%TEMP%\pag-baseline-cache-%RANDOM%-%RANDOM%.js"
+if exist "%TEMP_CACHE_VALIDATOR%" goto :preserve_validator
+copy /y "%CACHE_VALIDATOR%" "%TEMP_CACHE_VALIDATOR%" >nul
+if errorlevel 1 (
+  call :Fail "Cannot preserve the caller's baseline cache validator."
+  goto :cleanup
+)
+if "%NO_CHECKOUT%"=="1" goto :skip_checkout
 
 set "CURRENT_BRANCH="
 for /f "delims=" %%i in ('git rev-parse --abbrev-ref HEAD') do set "CURRENT_BRANCH=%%i"
@@ -276,6 +292,21 @@ if errorlevel 1 (
 )
 
 if exist "%BUILD_DIR%" rmdir /s /q "%BUILD_DIR%"
+if exist "%BUILD_DIR%" (
+  call :Fail "Cannot clear the baseline build directory."
+  goto :cleanup
+)
+mkdir "%BUILD_DIR%"
+if errorlevel 1 (
+  call :Fail "Cannot create the baseline build directory."
+  goto :cleanup
+)
+set "CACHE_VALIDATOR=%BUILD_DIR%\baseline-cache.js"
+copy /y "%TEMP_CACHE_VALIDATOR%" "%CACHE_VALIDATOR%" >nul
+if errorlevel 1 (
+  call :Fail "Cannot copy the preserved baseline cache validator into the build directory."
+  goto :cleanup
+)
 set "CMAKE_IMAGE_ARGS=-DPAG_SKIP_GENERATE_BASELINE_IMAGES=OFF"
 if "%SKIP_IMAGES%"=="1" set "CMAKE_IMAGE_ARGS=-DPAG_SKIP_GENERATE_BASELINE_IMAGES=ON"
 echo Building UpdateBaseline_%TARGET_SUFFIX% for '%BACKEND_NAME%' with %COMPILER_LABEL%...
@@ -346,6 +377,12 @@ if not "%BASELINE_EXIT%"=="0" (
   goto :cleanup
 )
 
+node "%CACHE_VALIDATOR%" "%GENERATED_CACHE_DIR%"
+if not "%ERRORLEVEL%"=="0" (
+  if exist "%GENERATED_CACHE_DIR%\toolchain.txt" del /q "%GENERATED_CACHE_DIR%\toolchain.txt"
+  call :Fail "%BASELINE_TARGET% produced an invalid baseline cache."
+  goto :cleanup
+)
 call :RequireFile "%GENERATED_CACHE_DIR%\md5.json" "md5.json"
 if errorlevel 1 goto :cleanup
 call :RequireFile "%GENERATED_CACHE_DIR%\HEAD" "HEAD"
@@ -373,6 +410,12 @@ if /i "%GENERATED_CACHE_DIR%"=="%CACHE_DIR%" goto :cache_ready
 call :ImportLegacyCache
 if errorlevel 1 (
   call :Fail "Importing the legacy OpenGL cache failed."
+  goto :cleanup
+)
+node "%CACHE_VALIDATOR%" "%CACHE_DIR%"
+if not "%ERRORLEVEL%"=="0" (
+  if exist "%CACHE_DIR%\toolchain.txt" del /q "%CACHE_DIR%\toolchain.txt"
+  call :Fail "Importing the legacy OpenGL cache produced an invalid baseline cache."
   goto :cleanup
 )
 echo Imported the legacy OpenGL cache into '%BACKEND_NAME%'.
@@ -578,6 +621,12 @@ if "!RESTORE_NEEDED!"=="1" (
   if errorlevel 1 (
     echo Error: could not restore the original workspace. Keep the stash for recovery. 1>&2
     set "STATUS=1"
+  )
+)
+if defined TEMP_CACHE_VALIDATOR (
+  if exist "!TEMP_CACHE_VALIDATOR!" del /q "!TEMP_CACHE_VALIDATOR!"
+  if exist "!TEMP_CACHE_VALIDATOR!" (
+    echo Warning: cannot remove the temporary baseline cache validator at "!TEMP_CACHE_VALIDATOR!". 1>&2
   )
 )
 if "!STATUS!"=="0" (
