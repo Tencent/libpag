@@ -4968,9 +4968,8 @@ CLI_TEST(PAGXHtmlTest, AnimationShapeGeometryAndRoundCornerShareOneTag) {
 // Two static forms are frozen behind the single animation gate: a TextBox container carries its group
 // matrix only for the animated export, and a TrimPath written after the painter only trims there.
 // Both are corrections the animation frames build on, so they wait for a static baseline of their own.
-CLI_TEST(PAGXHtmlTest, StaticFormsStayFrozenWhileTheAnimationGateIsOpen) {
-  auto textBoxXml = [](bool animated) {
-    return std::string(R"(<pagx width="320" height="200">
+static std::string TextBoxShapeXml(bool animated) {
+  return std::string(R"(<pagx width="320" height="200">
     <Layer left="0" right="0" top="0" bottom="0">
       <Rectangle left="0" right="0" top="0" bottom="0"/>
       <Fill color="#F8FAFC"/>
@@ -4981,7 +4980,7 @@ CLI_TEST(PAGXHtmlTest, StaticFormsStayFrozenWhileTheAnimationGateIsOpen) {
         <Fill color="#1D4ED8"/>
       </TextBox>
     </Layer>)") +
-           (animated ? R"(
+         (animated ? R"(
     <Animations>
       <Animation id="move" duration="60" frameRate="60" loop="once">
         <Object target="box">
@@ -4992,35 +4991,18 @@ CLI_TEST(PAGXHtmlTest, StaticFormsStayFrozenWhileTheAnimationGateIsOpen) {
         </Object>
       </Animation>
     </Animations>)"
-                     : "") +
-           "\n  </pagx>";
-  };
+                   : "") +
+         "\n  </pagx>";
+}
 
-  pagx::HTMLExportOptions staticOptions;
-  staticOptions.extractStyleSheet = false;
-  auto staticHtml = LoadXMLAndConvert(textBoxXml(false), staticOptions);
-  ASSERT_FALSE(staticHtml.empty());
-  auto staticTag = FindTagContaining(staticHtml, "width:120px;height:40px");
-  ASSERT_FALSE(staticTag.empty()) << staticHtml;
-  EXPECT_EQ(staticTag.find("transform:"), std::string::npos) << staticTag;
-
-  pagx::HTMLExportOptions animatedOptions;
-  animatedOptions.extractStyleSheet = false;
-  auto animatedHtml = LoadXMLAndConvert(textBoxXml(true), animatedOptions);
-  ASSERT_FALSE(animatedHtml.empty());
-  auto animatedTag = FindTagContaining(animatedHtml, "width:120px;height:40px");
-  ASSERT_FALSE(animatedTag.empty()) << animatedHtml;
-  EXPECT_NE(animatedTag.find("rotate(20deg)"), std::string::npos) << animatedTag;
-
-  // A static trim keeps its positional rule when only the stroke color is animated.
-  auto trimXml = [](bool animated) {
-    return std::string(R"(<pagx width="320" height="200">
+static std::string TrimPathAfterPainterXml(bool animated) {
+  return std::string(R"(<pagx width="320" height="200">
     <Layer left="0" right="0" top="0" bottom="0">
       <Rectangle position="160,100" size="200,120"/>
       <Stroke id="outline" color="#0E7490" width="6"/>
       <TrimPath start="0" end="0.5"/>
     </Layer>)") +
-           (animated ? R"(
+         (animated ? R"(
     <Animations>
       <Animation id="tint" duration="60" frameRate="60" loop="once">
         <Object target="outline">
@@ -5031,13 +5013,33 @@ CLI_TEST(PAGXHtmlTest, StaticFormsStayFrozenWhileTheAnimationGateIsOpen) {
         </Object>
       </Animation>
     </Animations>)"
-                     : "") +
-           "\n  </pagx>";
-  };
-  auto staticTrim = LoadXMLAndConvert(trimXml(false), staticOptions);
+                   : "") +
+         "\n  </pagx>";
+}
+
+CLI_TEST(PAGXHtmlTest, StaticFormsStayFrozenWhileTheAnimationGateIsOpen) {
+
+  pagx::HTMLExportOptions staticOptions;
+  staticOptions.extractStyleSheet = false;
+  auto staticHtml = LoadXMLAndConvert(TextBoxShapeXml(false), staticOptions);
+  ASSERT_FALSE(staticHtml.empty());
+  auto staticTag = FindTagContaining(staticHtml, "width:120px;height:40px");
+  ASSERT_FALSE(staticTag.empty()) << staticHtml;
+  EXPECT_EQ(staticTag.find("transform:"), std::string::npos) << staticTag;
+
+  pagx::HTMLExportOptions animatedOptions;
+  animatedOptions.extractStyleSheet = false;
+  auto animatedHtml = LoadXMLAndConvert(TextBoxShapeXml(true), animatedOptions);
+  ASSERT_FALSE(animatedHtml.empty());
+  auto animatedTag = FindTagContaining(animatedHtml, "width:120px;height:40px");
+  ASSERT_FALSE(animatedTag.empty()) << animatedHtml;
+  EXPECT_NE(animatedTag.find("rotate(20deg)"), std::string::npos) << animatedTag;
+
+  // A static trim keeps its positional rule when only the stroke color is animated.
+  auto staticTrim = LoadXMLAndConvert(TrimPathAfterPainterXml(false), staticOptions);
   ASSERT_FALSE(staticTrim.empty());
   EXPECT_EQ(staticTrim.find("stroke-dasharray"), std::string::npos) << staticTrim;
-  auto animatedTrim = LoadXMLAndConvert(trimXml(true), animatedOptions);
+  auto animatedTrim = LoadXMLAndConvert(TrimPathAfterPainterXml(true), animatedOptions);
   ASSERT_FALSE(animatedTrim.empty());
   EXPECT_EQ(animatedTrim.find("stroke-dasharray"), std::string::npos) << animatedTrim;
 }
@@ -5251,13 +5253,12 @@ CLI_TEST(PAGXHtmlTest, AnimationMatrixMixedPivotSegmentsFallBackToLinear) {
 // A point-count step lands where the channel's own evaluator passes the integer, not where a linear
 // reading of the segment would put it: with an ease-in the outline has to switch later than the
 // midpoint of the segment, and pinning it at the linear estimate switched it too early.
-CLI_TEST(PAGXHtmlTest, AnimationPointCountStepFollowsTheEasedValue) {
-  auto exportWithEase = [](bool eased) {
-    std::string keys = eased ? R"(<Key time="0" value="3" interpolation="bezier" bezierOut="0.9,0"/>
+static std::string EasedPointCountXml(bool eased) {
+  std::string keys = eased ? R"(<Key time="0" value="3" interpolation="bezier" bezierOut="0.9,0"/>
             <Key time="60" value="9" bezierIn="0.1,1"/>)"
-                             : R"(<Key time="0" value="3" interpolation="linear"/>
+                           : R"(<Key time="0" value="3" interpolation="linear"/>
             <Key time="60" value="9"/>)";
-    std::string xml = R"(<pagx width="320" height="200">
+  std::string xml = R"(<pagx width="320" height="200">
     <Layer left="0" right="0" top="0" bottom="0">
       <Rectangle left="0" right="0" top="0" bottom="0"/>
       <Fill color="#F8FAFC"/>
@@ -5271,19 +5272,21 @@ CLI_TEST(PAGXHtmlTest, AnimationPointCountStepFollowsTheEasedValue) {
       <Animation id="grow" duration="60" frameRate="60" loop="once">
         <Object target="star">
           <Channel name="pointCount" type="float">)" +
-                      keys + R"(
+                    keys + R"(
           </Channel>
         </Object>
       </Animation>
     </Animations>
   </pagx>)";
-    pagx::HTMLExportOptions options;
-    options.extractStyleSheet = false;
-    return LoadXMLAndConvert(xml, options);
-  };
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  return LoadXMLAndConvert(xml, options);
+}
 
-  auto linear = exportWithEase(false);
-  auto eased = exportWithEase(true);
+CLI_TEST(PAGXHtmlTest, AnimationPointCountStepFollowsTheEasedValue) {
+
+  auto linear = EasedPointCountXml(false);
+  auto eased = EasedPointCountXml(true);
   ASSERT_FALSE(linear.empty());
   ASSERT_FALSE(eased.empty());
   // 3 -> 9 over 60 frames: the first integer sits at one sixth of the segment, so the step pair is
@@ -5500,9 +5503,8 @@ CLI_TEST(PAGXHtmlTest, ResidualStageIsAppliedExactlyOnce) {
 // A mask path can sit inside a Group, and a Group bakes its own matrix into everything it paints.
 // The lookup used to scan only the mask layer's own contents, so such a path came back as "not
 // found" and its rebuilt `d` was emitted without the Group's offset.
-CLI_TEST(PAGXHtmlTest, AnimationMaskPathInsideGroupKeepsTheGroupMatrix) {
-  auto exportWithGroupOffset = [](int offset) {
-    std::string xml = R"(<pagx width="320" height="200">
+static std::string MaskPathInGroupXml(int offset) {
+  std::string xml = R"(<pagx width="320" height="200">
     <Layer left="0" right="0" top="0" bottom="0">
       <Rectangle left="0" right="0" top="0" bottom="0"/>
       <Fill color="#F8FAFC"/>
@@ -5510,8 +5512,8 @@ CLI_TEST(PAGXHtmlTest, AnimationMaskPathInsideGroupKeepsTheGroupMatrix) {
     <Layer left="0" right="0" top="0" bottom="0">
       <Layer id="maskSrc" visible="false">
         <Group position=")" +
-                      std::to_string(offset) + R"(,0">)";
-    xml += R"(
+                    std::to_string(offset) + R"(,0">)";
+  xml += R"(
           <Path id="maskPath" data="M 40 20 L 280 20 L 280 180 L 40 180 Z"/>
           <Fill>
             <LinearGradient startPoint="0.6,0.5" endPoint="1,0.5">
@@ -5537,13 +5539,15 @@ CLI_TEST(PAGXHtmlTest, AnimationMaskPathInsideGroupKeepsTheGroupMatrix) {
       </Animation>
     </Animations>
   </pagx>)";
-    pagx::HTMLExportOptions options;
-    options.extractStyleSheet = false;
-    return LoadXMLAndConvert(xml, options);
-  };
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  return LoadXMLAndConvert(xml, options);
+}
 
-  auto atOrigin = exportWithGroupOffset(0);
-  auto shifted = exportWithGroupOffset(40);
+CLI_TEST(PAGXHtmlTest, AnimationMaskPathInsideGroupKeepsTheGroupMatrix) {
+
+  auto atOrigin = MaskPathInGroupXml(0);
+  auto shifted = MaskPathInGroupXml(40);
   ASSERT_FALSE(atOrigin.empty());
   ASSERT_FALSE(shifted.empty());
   // The animated `d` stays in the path's own frame in both cases. The Group's offset is on the tag's
@@ -8396,13 +8400,12 @@ CLI_TEST(PAGXHtmlTest, AnimatedMaskRegionCoversNegativeLocalCoordinates) {
 
 // A segment can run past the window, and an eased one has already passed integers the linear
 // reading of the window never reaches. Those crossings are real events and must be enumerated.
-CLI_TEST(PAGXHtmlTest, PointCountCrossingsUseTheEasedValueAtTheWindowEnd) {
-  auto exportWithEase = [](bool eased) {
-    std::string keys = eased ? R"(<Key time="0" value="3" interpolation="bezier" bezierOut="0,1"/>
+static std::string WindowPastPointCountXml(bool eased) {
+  std::string keys = eased ? R"(<Key time="0" value="3" interpolation="bezier" bezierOut="0,1"/>
             <Key time="120" value="9" bezierIn="1,1"/>)"
-                             : R"(<Key time="0" value="3" interpolation="linear"/>
+                           : R"(<Key time="0" value="3" interpolation="linear"/>
             <Key time="120" value="9"/>)";
-    std::string xml = R"(<pagx width="200" height="120">
+  std::string xml = R"(<pagx width="200" height="120">
       <Layer left="0" right="0" top="0" bottom="0">
         <Rectangle left="0" right="0" top="0" bottom="0"/><Fill color="#FFFFFF"/>
       </Layer>
@@ -8415,32 +8418,35 @@ CLI_TEST(PAGXHtmlTest, PointCountCrossingsUseTheEasedValueAtTheWindowEnd) {
         <Animation id="grow" duration="60" frameRate="60" loop="once">
           <Object target="st">
             <Channel name="pointCount" type="float">)" +
-                      keys + R"(
+                    keys + R"(
             </Channel>
           </Object>
         </Animation>
       </Animations>
     </pagx>)";
-    pagx::HTMLExportOptions options;
-    options.extractStyleSheet = false;
-    return LoadXMLAndConvert(xml, options);
-  };
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  return LoadXMLAndConvert(xml, options);
+}
 
-  auto linear = exportWithEase(false);
-  auto eased = exportWithEase(true);
+static size_t StarRuleStopCount(const std::string& html) {
+  auto rule = KeyframesRuleNamed(html, AnimationNameOfTag(FindTagContaining(html, "id=\"st\"")));
+  size_t count = 0;
+  for (size_t pos = rule.find("% {"); pos != std::string::npos; pos = rule.find("% {", pos + 1)) {
+    ++count;
+  }
+  return count;
+}
+
+CLI_TEST(PAGXHtmlTest, PointCountCrossingsUseTheEasedValueAtTheWindowEnd) {
+
+  auto linear = WindowPastPointCountXml(false);
+  auto eased = WindowPastPointCountXml(true);
   ASSERT_FALSE(linear.empty());
   ASSERT_FALSE(eased.empty());
-  auto ruleStops = [](const std::string& html) {
-    auto rule = KeyframesRuleNamed(html, AnimationNameOfTag(FindTagContaining(html, "id=\"st\"")));
-    size_t count = 0;
-    for (size_t pos = rule.find("% {"); pos != std::string::npos; pos = rule.find("% {", pos + 1)) {
-      ++count;
-    }
-    return count;
-  };
   // The window ends at frame 60 of a 0..120 segment: linear reaches 6, the ease-out reaches ~8.25, so
   // the eased rule has to pin the extra steps instead of stopping at 6.
-  EXPECT_GT(ruleStops(eased), ruleStops(linear)) << eased;
+  EXPECT_GT(StarRuleStopCount(eased), StarRuleStopCount(linear)) << eased;
 }
 
 // A layer pinned by `left` keeps that slot in the transform once a 3D channel drives it, and its own
@@ -9277,6 +9283,11 @@ CLI_TEST(PAGXHtmlTest, AnimationPolystarRoundnessKeepsItsTwoKeys) {
 // the expression has to carry the clamp instead of letting two stops interpolate across it: at
 // offset 0 the first copy is still fully opaque, while a straight interpolation of the endpoints
 // would have reduced it to 5/6.
+static float RepeaterAlphaAt(float offset) {
+  const float normalized = std::clamp((0.0f + offset) / 3.0f, 0.0f, 1.0f);
+  return 1.0f + (0.0f - 1.0f) * normalized;
+}
+
 CLI_TEST(PAGXHtmlTest, AnimationRepeaterAlphaClampFollowsTheOffset) {
   const char* xml = R"(<pagx width="320" height="200">
     <Layer left="0" right="0" top="0" bottom="0">
@@ -9315,13 +9326,9 @@ CLI_TEST(PAGXHtmlTest, AnimationRepeaterAlphaClampFollowsTheOffset) {
   EXPECT_EQ(firstCopy.find("+ (-"), std::string::npos) << firstCopy;
   EXPECT_NE(firstCopy.find("1 - 1 * clamp(0,"), std::string::npos) << firstCopy;
   // What the browser computes across the window: clamped at 0 below the edge, then a ramp.
-  const auto alphaAt = [](float offset) {
-    const float normalized = std::clamp((0.0f + offset) / 3.0f, 0.0f, 1.0f);
-    return 1.0f + (0.0f - 1.0f) * normalized;
-  };
-  EXPECT_NEAR(alphaAt(-1.0f), 1.0f, 1e-6f);
-  EXPECT_NEAR(alphaAt(0.0f), 1.0f, 1e-6f);
-  EXPECT_NEAR(alphaAt(1.0f), 2.0f / 3.0f, 1e-6f);
+  EXPECT_NEAR(RepeaterAlphaAt(-1.0f), 1.0f, 1e-6f);
+  EXPECT_NEAR(RepeaterAlphaAt(0.0f), 1.0f, 1e-6f);
+  EXPECT_NEAR(RepeaterAlphaAt(1.0f), 2.0f / 3.0f, 1e-6f);
 }
 
 // `n = ceil(copies)` only changes where the count crosses an integer, and the runtime keeps drawing
