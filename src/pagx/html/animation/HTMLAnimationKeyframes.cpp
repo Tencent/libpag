@@ -231,6 +231,32 @@ void AppendEvaluatedStop(const DomTargetBundle& bundle, const BundleChannelSet& 
   stops += "  " + FormatPercent(relTime, timing.effectiveDuration) + " { " + decls + "; }\n";
 }
 
+// Doubles the piece count until the piecewise-linear approximation stays within 0.004 of the curve.
+// The easing channel is sampled, so this count decides how far the sampling drifts from the runtime.
+int SelectEasingSampleCount(const SegmentEasing& easing) {
+  int count = 2;
+  for (int candidate = 2; candidate <= 32; candidate *= 2) {
+    count = candidate;
+    double worst = 0.0;
+    for (int i = 1; i < 32; ++i) {
+      double u = static_cast<double>(i) / 32.0;
+      double x = u * candidate;
+      int cell = static_cast<int>(x);
+      double frac = x - cell;
+      double low = CubicBezierEase(easing.p1.x, easing.p1.y, easing.p2.x, easing.p2.y,
+                                   static_cast<double>(cell) / candidate);
+      double high = CubicBezierEase(easing.p1.x, easing.p1.y, easing.p2.x, easing.p2.y,
+                                    static_cast<double>(cell + 1) / candidate);
+      double actual = CubicBezierEase(easing.p1.x, easing.p1.y, easing.p2.x, easing.p2.y, u);
+      worst = std::max(worst, std::abs(actual - (low + (high - low) * frac)));
+    }
+    if (worst <= 0.004) {
+      break;
+    }
+  }
+  return count;
+}
+
 std::set<Frame> CollectWindowStops(const BundleChannelSet& chSet, const BundleTimingInfo& timing,
                                    bool* outSampled) {
   // PAGX holds the first/last key value outside the key range, whereas CSS synthesizes missing
@@ -274,26 +300,7 @@ std::set<Frame> CollectWindowStops(const BundleChannelSet& chSet, const BundleTi
       if (outSampled != nullptr) {
         *outSampled = true;
       }
-      int count = 2;
-      for (int candidate = 2; candidate <= 32; candidate *= 2) {
-        count = candidate;
-        double worst = 0.0;
-        for (int i = 1; i < 32; ++i) {
-          double u = static_cast<double>(i) / 32.0;
-          double x = u * candidate;
-          int cell = static_cast<int>(x);
-          double frac = x - cell;
-          double low = CubicBezierEase(easing.p1.x, easing.p1.y, easing.p2.x, easing.p2.y,
-                                       static_cast<double>(cell) / candidate);
-          double high = CubicBezierEase(easing.p1.x, easing.p1.y, easing.p2.x, easing.p2.y,
-                                        static_cast<double>(cell + 1) / candidate);
-          double actual = CubicBezierEase(easing.p1.x, easing.p1.y, easing.p2.x, easing.p2.y, u);
-          worst = std::max(worst, std::abs(actual - (low + (high - low) * frac)));
-        }
-        if (worst <= 0.004) {
-          break;
-        }
-      }
+      const int count = SelectEasingSampleCount(easing);
       // Sample the curve across its own segment. Another channel's key inside that segment only
       // adds a stop; it does not end the curve (a linear `y` key at frame 10 used to cut the `x`
       // Bezier that runs to frame 60, leaving the rest of the move linear).
