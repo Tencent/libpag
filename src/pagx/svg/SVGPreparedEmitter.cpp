@@ -2711,6 +2711,17 @@ bool SVGPreparedEmitter::emitNativeText(XMLBuilder& out, const tgfx::VectorDrawO
     out.addRequiredAttribute("font-size", fontSize);
     out.addRequiredAttribute("font-kerning", "none");
     out.addRequiredAttribute("font-variant-ligatures", "none");
+    const auto* authoredDecoration = authoredText(op.sourceTag);
+    if (authoredDecoration != nullptr) {
+      const auto decoration = authoredDecoration->customData.find("text-decoration");
+      if (decoration != authoredDecoration->customData.end()) {
+        if (decoration->second == "1") {
+          out.addAttribute("text-decoration", "underline");
+        } else if (decoration->second == "2") {
+          out.addAttribute("text-decoration", "line-through");
+        }
+      }
+    }
     if (run.font.isFauxBold() || state.fauxBold || style.find("Bold") != std::string::npos) {
       out.addAttribute("font-weight", "bold");
     }

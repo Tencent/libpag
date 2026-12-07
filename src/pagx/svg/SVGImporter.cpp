@@ -1148,6 +1148,18 @@ static bool IsUrlPaint(const std::string& paint) {
   return paint.rfind("url(", 0) == 0;
 }
 
+// Maps the SVG text-decoration tokens Ardot can represent. Overline has no Ardot enum and is
+// ignored; when both underline and line-through are present underline wins.
+static int ResolveTextDecoration(const std::string& value) {
+  if (value.find("underline") != std::string::npos) {
+    return 1;
+  }
+  if (value.find("line-through") != std::string::npos) {
+    return 2;
+  }
+  return 0;
+}
+
 Group* SVGParserContext::convertText(const std::shared_ptr<DOMNode>& element,
                                      const InheritedStyle& inheritedStyle) {
   auto group = _document->makeNode<Group>();
@@ -1191,14 +1203,15 @@ Group* SVGParserContext::convertText(const std::shared_ptr<DOMNode>& element,
   if (state.textPathElement) {
     auto normalized = NormalizeTextWhitespace(state.textContent);
     if (!normalized.empty()) {
-      emittedRuns.push_back(TextLine{x, y, normalized});
+      emittedRuns.push_back(
+          TextLine{x, y, normalized, {}, 1.0f, ResolveTextDecoration(inheritedStyle.textDecoration)});
     }
   } else {
     for (const auto& line : state.lines) {
       auto normalized = NormalizeTextWhitespace(line.text);
       if (!normalized.empty()) {
-        emittedRuns.push_back(
-            TextLine{line.startX, line.baseline, normalized, line.fill, line.fillOpacity});
+        emittedRuns.push_back(TextLine{line.startX, line.baseline, normalized, line.fill,
+                                       line.fillOpacity, line.decoration});
       }
     }
   }
@@ -1307,6 +1320,9 @@ Group* SVGParserContext::convertText(const std::shared_ptr<DOMNode>& element,
         text->letterSpacing = letterSpacingValue;
       }
       text->textAnchor = textAnchorValue;
+      if (run.decoration != 0) {
+        text->customData["text-decoration"] = std::to_string(run.decoration);
+      }
       auto fill = run.fill.empty() ? elementFill : run.fill;
       if (!uniformFill && fill != "none") {
         auto runGroup = _document->makeNode<Group>();
@@ -1428,7 +1444,8 @@ void SVGParserContext::collectTextRuns(const std::shared_ptr<DOMNode>& element,
       bool opacityChanged = currentLine != nullptr && currentLine->fillOpacity != fillOpacity &&
                             anchored && IsSolidTextPaint(fill);
       if (opensLine || fillChanged || opacityChanged) {
-        state->lines.push_back(TextLine{state->currentX, state->currentY, "", fill, fillOpacity});
+        state->lines.push_back(TextLine{state->currentX, state->currentY, "", fill, fillOpacity,
+                                        ResolveTextDecoration(childStyle.textDecoration)});
         state->currentLineIndex = static_cast<int>(state->lines.size()) - 1;
         currentLine = &state->lines.back();
       }
@@ -2589,6 +2606,7 @@ InheritedStyle SVGParserContext::computeInheritedStyle(const std::shared_ptr<DOM
       {"font-style", &InheritedStyle::fontStyle},
       {"letter-spacing", &InheritedStyle::letterSpacing},
       {"text-anchor", &InheritedStyle::textAnchor},
+      {"text-decoration", &InheritedStyle::textDecoration},
   };
 
   for (const auto& [propName, memberPtr] : StyleProperties) {

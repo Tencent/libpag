@@ -91,8 +91,9 @@ struct InheritedStyle {
   std::string fontSize = {};       // Empty means not set.
   std::string fontWeight = {};     // Empty means not set.
   std::string fontStyle = {};      // Empty means not set (normal/italic/oblique).
-  std::string letterSpacing = {};  // Empty means not set.
-  std::string textAnchor = {};     // Empty means not set (start/middle/end).
+  std::string letterSpacing = {};   // Empty means not set.
+  std::string textAnchor = {};      // Empty means not set (start/middle/end).
+  std::string textDecoration = {};  // Empty means not set (underline/line-through).
 };
 
 /**
@@ -143,6 +144,7 @@ class SVGParserContext {
     // alpha to the whole run.
     std::string fill = {};
     float fillOpacity = 1.0f;
+    int decoration = 0;  // Schema::TextDecoration value carried by the run.
   };
   // State shared across the recursive <text>/<tspan> walk in collectTextRuns.
   struct TextWalkState {
