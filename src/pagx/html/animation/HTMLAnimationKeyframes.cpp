@@ -267,7 +267,7 @@ std::set<Frame> CollectWindowStops(const BundleChannelSet& chSet, const BundleTi
   // value the runtime shows there, interpolated toward those keys.
   const Frame windowStart = timing.bundleShiftFrames;
   const Frame windowEnd = timing.bundleShiftFrames + timing.effectiveDuration;
-  std::set<Frame> stopTimes = {};
+  std::set<Frame> stopTimes;
   for (Frame t : chSet.keyTimes) {
     if (t >= windowStart && t <= windowEnd) {
       stopTimes.insert(t);
@@ -332,7 +332,7 @@ std::string EmitBundleKeyframeStops(const DomTargetBundle& bundle, const BundleC
     }
     return EmitRangeSelectorGlyphStops(chSet, timing);
   }
-  std::string stops = {};
+  std::string stops;
   const std::set<Frame> stopTimes = CollectWindowStops(chSet, timing, outSampled);
   // The stops are written in time order, so one state keeps a matrix channel's angle continuous
   // across them (see FormatDecomposedMatrixCss).

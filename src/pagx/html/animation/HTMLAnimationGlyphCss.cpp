@@ -333,11 +333,11 @@ std::string EmitModifierGlyphStops(const BundleChannelSet& chSet, const BundleTi
   if (selectorDriven) {
     std::vector<Frame> keyCuts(times.begin(), times.end());
     for (size_t k = 0; k + 1 < keyCuts.size(); ++k) {
-      double from[kRangeGlyphEdgeCount];
-      double to[kRangeGlyphEdgeCount];
+      double from[RANGE_GLYPH_EDGE_COUNT];
+      double to[RANGE_GLYPH_EDGE_COUNT];
       RangeGlyphEdgeDistances(chSet, keyCuts[k], from);
       RangeGlyphEdgeDistances(chSet, keyCuts[k + 1] - 1e-9, to);
-      for (int e = 0; e < kRangeGlyphEdgeCount; ++e) {
+      for (int e = 0; e < RANGE_GLYPH_EDGE_COUNT; ++e) {
         if (!RangeGlyphEdgeMatters(glyph.selector->shape, e)) {
           continue;
         }
@@ -355,10 +355,10 @@ std::string EmitModifierGlyphStops(const BundleChannelSet& chSet, const BundleTi
     if (outSampled != nullptr) {
       *outSampled = true;
     }
-    constexpr Frame kStep = 3;
+    constexpr Frame STEP = 3;
     std::vector<Frame> cuts(times.begin(), times.end());
     for (size_t k = 0; k + 1 < cuts.size(); ++k) {
-      for (Frame t = cuts[k] + kStep; t < cuts[k + 1]; t += kStep) {
+      for (Frame t = cuts[k] + STEP; t < cuts[k + 1]; t += STEP) {
         times.insert(t);
       }
     }
@@ -394,11 +394,11 @@ std::string EmitRangeSelectorGlyphStops(const BundleChannelSet& chSet,
   for (size_t k = 0; k + 1 < keyCuts.size(); ++k) {
     double t0 = keyCuts[k];
     double t1 = keyCuts[k + 1];
-    double d0[kRangeGlyphEdgeCount];
-    double d1[kRangeGlyphEdgeCount];
+    double d0[RANGE_GLYPH_EDGE_COUNT];
+    double d1[RANGE_GLYPH_EDGE_COUNT];
     RangeGlyphEdgeDistances(chSet, t0, d0);
     RangeGlyphEdgeDistances(chSet, t1 - (t1 - t0) * 1e-9, d1);
-    for (int e = 0; e < kRangeGlyphEdgeCount; ++e) {
+    for (int e = 0; e < RANGE_GLYPH_EDGE_COUNT; ++e) {
       if (!RangeGlyphEdgeMatters(chSet.rangeGlyph->selector->shape, e)) {
         continue;
       }

@@ -41,7 +41,7 @@ struct RangeValues {
  */
 double EvalLinearFloatAt(const Channel* ch, double t, double fallback);
 
-inline constexpr int kRangeGlyphEdgeCount = 7;
+inline constexpr int RANGE_GLYPH_EDGE_COUNT = 7;
 
 // One emitted stop of a glyph's factor track.
 struct RangeGlyphStop {
@@ -57,7 +57,7 @@ double RangeGlyphFactorAt(const BundleChannelSet& chSet, double t);
 
 // The selector range edges against the glyph's own edges, as signed distances in text fractions.
 void RangeGlyphEdgeDistances(const BundleChannelSet& chSet, double t,
-                             double out[kRangeGlyphEdgeCount]);
+                             double out[RANGE_GLYPH_EDGE_COUNT]);
 
 // Which edge distances change the factor formula for a shape.
 bool RangeGlyphEdgeMatters(SelectorShape shape, int edge);

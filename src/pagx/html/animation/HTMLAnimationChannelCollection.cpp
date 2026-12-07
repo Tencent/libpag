@@ -228,11 +228,11 @@ void PlanGeometryEvents(BundleChannelSet& out, Frame samplingLimit) {
     // ride on `transform`), but a point count step changes how many points the outline has, which
     // CSS cannot interpolate. Stop on both sides of every integer the channel crosses.
     const auto& keys = static_cast<const TypedChannel<float>*>(out.starPointCountCh)->keyframes;
-    constexpr Frame kCrossingEpsilon = 1;
+    constexpr Frame CROSSING_EPSILON = 1;
     if (!keys.empty()) {
       // A count that lands on an integer at the end must not be reached by morphing the whole last
       // segment: hold the previous count until the frame before the final key.
-      out.keyTimes.insert(keys.back().time - kCrossingEpsilon);
+      out.keyTimes.insert(keys.back().time - CROSSING_EPSILON);
     }
     for (size_t k = 0; k + 1 < keys.size(); ++k) {
       double v0 = keys[k].value;
@@ -244,8 +244,8 @@ void PlanGeometryEvents(BundleChannelSet& out, Frame samplingLimit) {
                                                 keys[k + 1].time, samplingLimit)) {
         // Hold the old point count up to the crossing, then switch: CSS would otherwise morph the
         // two outlines into each other across the whole interval.
-        AddBoundedSample(out.keyTimes, crossing - kCrossingEpsilon, samplingLimit);
-        AddBoundedSample(out.keyTimes, crossing + kCrossingEpsilon, samplingLimit);
+        AddBoundedSample(out.keyTimes, crossing - CROSSING_EPSILON, samplingLimit);
+        AddBoundedSample(out.keyTimes, crossing + CROSSING_EPSILON, samplingLimit);
       }
     }
   }
@@ -257,11 +257,11 @@ void PlanGeometryEvents(BundleChannelSet& out, Frame samplingLimit) {
     // case keeps the grid; sampling the fixed-count case baked a 2-key animation into 16 stops.
     // The emptiness check matters: a roundness channel with no keys is a legal document, and the
     // grid would otherwise be dereferenced while empty.
-    constexpr Frame kRoundnessStep = 4;
+    constexpr Frame ROUNDNESS_STEP = 4;
     out.sampledStops = true;
     Frame first = *out.keyTimes.begin();
     Frame last = std::min(*out.keyTimes.rbegin(), samplingLimit);
-    for (Frame t = first; t <= last; t += kRoundnessStep) {
+    for (Frame t = first; t <= last; t += ROUNDNESS_STEP) {
       AddBoundedSample(out.keyTimes, t, samplingLimit);
     }
   }
@@ -411,7 +411,7 @@ void PlanRepeaterCopiesCrossings(BundleChannelSet& out, Frame samplingLimit) {
   // that step instead of letting CSS interpolate through it.
   const auto& keys = static_cast<const TypedChannel<float>*>(out.repeaterCopiesCh)->keyframes;
   // One frame after the crossing: the stop carries the new copy layout.
-  constexpr Frame kCrossingEpsilon = 1;
+  constexpr Frame CROSSING_EPSILON = 1;
   for (size_t k = 0; k + 1 < keys.size(); ++k) {
     // Only linear segments have a single crossing time; other segments are sampled at their keys.
     double v0 = keys[k].value;
@@ -421,11 +421,11 @@ void PlanRepeaterCopiesCrossings(BundleChannelSet& out, Frame samplingLimit) {
     }
     // A key that lands exactly on an integer starts a new copy count immediately after it, so the
     // frame right after the key already shows the shifted layout.
-    AddBoundedSample(out.keyTimes, keys[k].time + kCrossingEpsilon, samplingLimit);
+    AddBoundedSample(out.keyTimes, keys[k].time + CROSSING_EPSILON, samplingLimit);
     for (Frame crossing : ValueCrossingFrames(out.repeaterCopiesCh, v0, v1, keys[k].time,
                                               keys[k + 1].time, samplingLimit)) {
       AddBoundedSample(out.keyTimes, crossing, samplingLimit);
-      AddBoundedSample(out.keyTimes, crossing + kCrossingEpsilon, samplingLimit);
+      AddBoundedSample(out.keyTimes, crossing + CROSSING_EPSILON, samplingLimit);
     }
   }
 }
@@ -452,11 +452,11 @@ void PlanRepeaterOutput(const DomTargetBundle& bundle, Frame samplingLimit, Bund
     }
   }
   if (repeaterNeedsGrid && !out.keyTimes.empty()) {
-    constexpr Frame kRepeaterStep = 4;
+    constexpr Frame REPEATER_STEP = 4;
     out.sampledStops = true;
     Frame first = *out.keyTimes.begin();
     Frame last = std::min(*out.keyTimes.rbegin(), samplingLimit);
-    for (Frame t = first; t <= last; t += kRepeaterStep) {
+    for (Frame t = first; t <= last; t += REPEATER_STEP) {
       AddBoundedSample(out.keyTimes, t, samplingLimit);
     }
   }

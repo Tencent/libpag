@@ -113,9 +113,9 @@ void EmitPaintCssAtFrame(const BundleChannelSet& chSet, const std::string& tagNa
     float sw = EvalFloatChannel(chSet.strokeWidthCh, t, 1.0f);
     // Chromium does not interpolate `-webkit-text-stroke-width`: a stop holding it steps between
     // values at the animation midpoint, so a span stroke popped instead of growing. The width is
-    // animated through a registered custom property instead (see kTextStrokeWidthVar), which the
+    // animated through a registered custom property instead (see TEXT_STROKE_WIDTH_VAR), which the
     // element's static `-webkit-text-stroke-width` consumes.
-    AppendCssDecl(decls, isSvgShape ? "stroke-width" : kTextStrokeWidthVar,
+    AppendCssDecl(decls, isSvgShape ? "stroke-width" : TEXT_STROKE_WIDTH_VAR,
                   CssFloatToString(sw) + "px");
   }
   if (chSet.miterLimitCh != nullptr) {

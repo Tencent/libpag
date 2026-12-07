@@ -180,7 +180,7 @@ void EmitTextShapeCssAtFrame(const DomTargetBundle& bundle, const BundleChannelS
     }
     // The emulated width rides the same registered variable as a real Stroke's width: both paint the
     // one CSS property, so the rule that comes later has to stay the winner.
-    AppendCssDecl(decls, kTextStrokeWidthVar, CssFloatToString(width) + "px");
+    AppendCssDecl(decls, TEXT_STROKE_WIDTH_VAR, CssFloatToString(width) + "px");
   }
 }
 

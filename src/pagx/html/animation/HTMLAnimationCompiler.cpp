@@ -127,8 +127,8 @@ struct CompileContext {
 };
 
 std::vector<MountGroup> CollectMountGroups(const std::vector<AnimationMount>& mounts) {
-  std::vector<MountGroup> groups = {};
-  std::map<std::tuple<int64_t, float, int, size_t, int64_t, bool>, size_t> groupIndex = {};
+  std::vector<MountGroup> groups;
+  std::map<std::tuple<int64_t, float, int, size_t, int64_t, bool>, size_t> groupIndex;
   size_t mountIndex = 0;
   int64_t unmergeableSerial = 0;
   for (const auto& mount : mounts) {
@@ -204,7 +204,7 @@ void AppendRulePlan(std::vector<RulePlan>& plans, const BundleChannelSet& channe
 
 std::vector<RulePlan> PlanBundleRules(const BundleChannelSet& chSet, const BundleTimingInfo& timing,
                                       const Animation* anim, int64_t offset) {
-  std::vector<RulePlan> plans = {};
+  std::vector<RulePlan> plans;
   if (!chSet.crossGroupConflict && !chSet.steppedConflict) {
     BundleChannelSet single = chSet;
     if (!chSet.steppedGroupTimes.empty()) {
@@ -286,7 +286,7 @@ bool CompileMaskBundle(CompileContext& c, const MountGroup& group, const DomTarg
   // rewritten as a clip polygon, which would drop its paint.
   const Frame windowStart = timing.bundleShiftFrames;
   const Frame windowEnd = windowStart + timing.effectiveDuration;
-  std::set<Frame> stopTimes = {};
+  std::set<Frame> stopTimes;
   for (Frame t : chSet.keyTimes) {
     if (t >= windowStart && t <= windowEnd) {
       stopTimes.insert(t);
@@ -299,7 +299,7 @@ bool CompileMaskBundle(CompileContext& c, const MountGroup& group, const DomTarg
   }
   stopTimes.insert(windowStart);
   stopTimes.insert(windowEnd);
-  std::string stops = {};
+  std::string stops;
   for (Frame t : stopTimes) {
     // The tag already carries the mask's ancestor transform; d stays in its own frame.
     std::string d = RebuildAnimatedPathSVGString(bundle.maskPath, chSet.pointX, chSet.pointY,
@@ -308,7 +308,7 @@ bool CompileMaskBundle(CompileContext& c, const MountGroup& group, const DomTarg
     // The mask writes `d` directly instead of going through the CSS emitters, so it has to carry its
     // own timing: a hold key on a mask point used to be sampled like any other and the vertex crept
     // toward the next key instead of jumping at the key after the hold.
-    std::string timingDecl = {};
+    std::string timingDecl;
     AppendStopTimingFunction(chSet, t, timingDecl);
     std::string body = "d: path(\"" + d + "\");";
     if (!timingDecl.empty()) {
@@ -394,8 +394,8 @@ bool PrepareRuleChannels(CompileContext& c, const DomTargetBundle& bundle,
 bool TryPoseTrackRoute(CompileContext& c, const MountGroup& group, const DomTargetBundle& bundle,
                        const BundleElement& element, const BundleChannelSet& stopSet,
                        const BundleTimingInfo& ruleTiming, bool singleRule) {
-  std::string poseBaseDecl = {};
-  std::vector<std::string> poseTrackDecls = {};
+  std::string poseBaseDecl;
+  std::vector<std::string> poseTrackDecls;
   if (!IsPureTranslationBundle(c.doc, bundle) ||
       !EmitPoseTrackRules(bundle, stopSet, ruleTiming, element.tagName, singleRule, group.offset,
                           group.scope != 0, group.animation, c.animCounter, c.keyframesCss,
@@ -460,14 +460,14 @@ bool EmitStopsAndRule(CompileContext& c, const MountGroup& group, const DomTarge
                                stopSet.repeaterOffsetVar + stopSet.repeaterRotationVar;
   if (!scaleKey.empty()) {
     const bool firstCopy = out.emittedRepeaterScale.insert(scaleKey).second;
-    std::vector<std::string> scaleDecls = {};
+    std::vector<std::string> scaleDecls;
     if (EmitRepeaterScaleTracks(stopSet, ruleTiming, group.offset, group.scope != 0, anim,
                                 firstCopy, c.keyframesCss, scaleDecls, c.edits.registeredVars,
                                 c.edits.registeredVarInitials)) {
       RecordElementAnimation(c.edits, element.id, scaleDecls);
     }
   }
-  std::string kfName = {};
+  std::string kfName;
   for (const auto& rule : out.emittedRules) {
     if (rule.first == stops) {
       kfName = rule.second;
@@ -709,7 +709,7 @@ void FinalizeRegistrations(const ElementEdits& edits, std::string& keyframesCss)
                    keyframesCss;
   }
   if (!edits.textStrokeWidthVars.empty()) {
-    keyframesCss = std::string("@property ") + kTextStrokeWidthVar +
+    keyframesCss = std::string("@property ") + TEXT_STROKE_WIDTH_VAR +
                    " {\n  syntax: '<length>';\n  inherits: false;\n  initial-value: 0px;\n}\n" +
                    keyframesCss;
   }
@@ -720,7 +720,7 @@ void FinalizeRegistrations(const ElementEdits& edits, std::string& keyframesCss)
 std::vector<AnimationMount> CollectAnimationMounts(
     PAGXDocument& doc, HTMLWriterContext& ctx,
     const std::unordered_map<std::string, int64_t>& timelineOffsets) {
-  std::vector<AnimationMount> mounts = {};
+  std::vector<AnimationMount> mounts;
   for (auto* node : doc.animations) {
     if (node == nullptr || node->nodeType() != NodeType::Animation) {
       continue;

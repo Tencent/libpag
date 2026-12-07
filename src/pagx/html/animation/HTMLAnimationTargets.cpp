@@ -108,7 +108,7 @@ int MaxRepeaterCopies(const Channel* channel, const Repeater* repeater) {
       maxCopies = std::max(maxCopies, key.value);
     }
   }
-  constexpr int kCopiesSamples = 32;
+  constexpr int COPIES_SAMPLES = 32;
   for (size_t k = 0; k + 1 < copiesKeys.size(); ++k) {
     if (copiesKeys[k].interpolation != KeyframeInterpolationType::Bezier) {
       continue;
@@ -124,8 +124,8 @@ int MaxRepeaterCopies(const Channel* channel, const Repeater* repeater) {
     }
     float v0 = copiesKeys[k].value;
     float v1 = copiesKeys[k + 1].value;
-    for (int sample = 1; sample < kCopiesSamples; ++sample) {
-      double u = static_cast<double>(sample) / kCopiesSamples;
+    for (int sample = 1; sample < COPIES_SAMPLES; ++sample) {
+      double u = static_cast<double>(sample) / COPIES_SAMPLES;
       double eased = CubicBezierEase(out.x, out.y, in.x, in.y, u);
       auto sampled = static_cast<float>(v0 + (v1 - v0) * eased);
       if (std::isfinite(sampled)) {

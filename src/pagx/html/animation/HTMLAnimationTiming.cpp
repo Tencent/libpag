@@ -254,11 +254,11 @@ Matrix3D EvalMatrix3DChannel(const Channel* ch, Frame frame, const Matrix3D& fal
 // A bundle's stop count and the key times it is sampled from are bounded by the playable window: a
 // legal but unreachable tail key (frame 1e9) used to walk every sampling loop across the whole
 // authored range, which allocated hundreds of millions of times before the window was ever applied.
-constexpr Frame kMaxBundleStops = 4096;
+constexpr Frame MAX_BUNDLE_STOPS = 4096;
 
 // Inserts a sampled frame when it is inside the window and the bundle still has budget.
 void AddBoundedSample(std::set<Frame>& times, Frame t, Frame limit) {
-  if (t < 0 || t > limit || times.size() >= kMaxBundleStops) {
+  if (t < 0 || t > limit || times.size() >= MAX_BUNDLE_STOPS) {
     return;
   }
   times.insert(t);
@@ -304,9 +304,9 @@ std::vector<Frame> ValueCrossingFrames(const Channel* channel, double v0, double
   const double lo = std::min(v0, reachableValue);
   const double hi = std::max(v0, reachableValue);
   const bool ascending = reachableValue >= v0;
-  constexpr int kMaxCrossingProbes = 512;
+  constexpr int MAX_CROSSING_PROBES = 512;
   int probes = 0;
-  for (double boundary = std::floor(lo) + 1.0; boundary < hi && probes < kMaxCrossingProbes;
+  for (double boundary = std::floor(lo) + 1.0; boundary < hi && probes < MAX_CROSSING_PROBES;
        boundary += 1.0, ++probes) {
     // Solve on the channel's own evaluator instead of assuming the value is linear in time: an eased
     // segment reaches the same integer at a different frame, and pinning the step at the linear

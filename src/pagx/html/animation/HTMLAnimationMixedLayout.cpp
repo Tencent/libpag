@@ -50,15 +50,15 @@ namespace {
 // Ceilings for the budgets that guard the expensive paths: a channel longer than this is not treated
 // as a hand-authored curve, and a mixed text pose beyond these bounds is refused with an error rather
 // than ground through per glyph.
-constexpr size_t kMaxKeysPerChannel = 4096;
-constexpr int kMaxMixedGlyphs = 1024;
-constexpr Frame kMaxMixedDurationFrames = 4096;
-constexpr double kMaxMixedGlyphFrames = 262144.0;
+constexpr size_t MAX_KEYS_PER_CHANNEL = 4096;
+constexpr int MAX_MIXED_GLYPHS = 1024;
+constexpr Frame MAX_MIXED_DURATION_FRAMES = 4096;
+constexpr double MAX_MIXED_GLYPH_FRAMES = 262144.0;
 
 template <typename T>
 bool MixedKeysOrdered(const Channel* channel) {
   const auto& keys = static_cast<const TypedChannel<T>*>(channel)->keyframes;
-  if (keys.empty() || keys.size() > kMaxKeysPerChannel) {
+  if (keys.empty() || keys.size() > MAX_KEYS_PER_CHANNEL) {
     return false;
   }
   for (size_t index = 1; index < keys.size(); ++index) {
@@ -141,9 +141,9 @@ namespace {
 
 bool ValidateLayoutRequest(const RangeSelectorGlyph& glyph, const BundleChannelSet& channels,
                            const BundleTimingInfo& timing, std::string& error) {
-  if (glyph.totalGlyphs > kMaxMixedGlyphs || timing.effectiveDuration > kMaxMixedDurationFrames ||
+  if (glyph.totalGlyphs > MAX_MIXED_GLYPHS || timing.effectiveDuration > MAX_MIXED_DURATION_FRAMES ||
       static_cast<double>(glyph.totalGlyphs) * (timing.effectiveDuration + 1) >
-          kMaxMixedGlyphFrames) {
+          MAX_MIXED_GLYPH_FRAMES) {
     error = "Mixed text animation exceeds the glyph/frame budget: " + glyph.ownerText->id;
     return false;
   }

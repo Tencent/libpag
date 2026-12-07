@@ -85,7 +85,7 @@ double RangeGlyphFactorAt(const BundleChannelSet& chSet, double t) {
 // The factor only changes formula where one of them changes sign, and between keys each of them is
 // linear in time, so their zeros are the only interior breakpoints.
 void RangeGlyphEdgeDistances(const BundleChannelSet& chSet, double t,
-                             double out[kRangeGlyphEdgeCount]) {
+                             double out[RANGE_GLYPH_EDGE_COUNT]) {
   const RangeSelectorGlyph* glyph = chSet.rangeGlyph;
   RangeValues values = RangeValuesAt(chSet, t);
   double count = static_cast<double>(glyph->totalGlyphs);
@@ -120,19 +120,19 @@ bool RangeGlyphEdgeMatters(SelectorShape shape, int edge) {
 // Turns a pixel (and opacity) tolerance into a factor tolerance from the largest change any emitted
 // value makes per unit of factor.
 double RangeGlyphFactorTolerance(const RangeSelectorGlyph& glyph) {
-  constexpr double kPixelTolerance = 0.03;
-  constexpr double kAlphaTolerance = 0.004;
-  constexpr double kDegreesToRadians = 3.14159265358979323846 / 180.0;
+  constexpr double PIXEL_TOLERANCE = 0.03;
+  constexpr double ALPHA_TOLERANCE = 0.004;
+  constexpr double DEGREES_TO_RADIANS = 3.14159265358979323846 / 180.0;
   const TextModifier* modifier = glyph.modifier;
   double pixels = std::max({std::abs(modifier->position.x), std::abs(modifier->position.y),
                             std::abs(modifier->anchor.x), std::abs(modifier->anchor.y)});
-  pixels += std::abs(modifier->rotation) * kDegreesToRadians * glyph.fontSize;
+  pixels += std::abs(modifier->rotation) * DEGREES_TO_RADIANS * glyph.fontSize;
   pixels += std::max(std::abs(modifier->scale.x - 1.0f), std::abs(modifier->scale.y - 1.0f)) *
             glyph.fontSize;
-  pixels += std::abs(modifier->skew) * kDegreesToRadians * glyph.fontSize;
-  double tolerance = pixels > 0.0 ? kPixelTolerance / pixels : 1.0;
+  pixels += std::abs(modifier->skew) * DEGREES_TO_RADIANS * glyph.fontSize;
+  double tolerance = pixels > 0.0 ? PIXEL_TOLERANCE / pixels : 1.0;
   if (modifier->alpha < 1.0f) {
-    tolerance = std::min(tolerance, kAlphaTolerance / (1.0 - modifier->alpha));
+    tolerance = std::min(tolerance, ALPHA_TOLERANCE / (1.0 - modifier->alpha));
   }
   return tolerance;
 }
@@ -146,15 +146,15 @@ struct CubicBezierCurve {
   double y2 = 1.0;
 };
 
-constexpr int kEaseSamples = 31;
+constexpr int EASE_SAMPLES = 31;
 
 // A monotonic rational piece normalized to [0, 1] on both axes is u / (u + r * (1 - u)): its slope
 // is 1 / r at the start and r at the end. The easing keeps those two slopes and only searches the
 // two handle lengths, a small deterministic 2D search.
 double RationalEaseError(double r, double a, double b) {
   double worst = 0.0;
-  for (int i = 1; i <= kEaseSamples; ++i) {
-    double u = static_cast<double>(i) / (kEaseSamples + 1);
+  for (int i = 1; i <= EASE_SAMPLES; ++i) {
+    double u = static_cast<double>(i) / (EASE_SAMPLES + 1);
     double target = u / (u + r * (1.0 - u));
     worst = std::max(worst, std::abs(CubicBezierEase(a, a / r, 1.0 - b, 1.0 - b * r, u) - target));
   }
@@ -209,20 +209,20 @@ std::string FormatCubicBezier(const CubicBezierCurve& curve) {
 }
 
 // Sample count for the generic-ease fit.
-constexpr int kEaseFitSamples = 20;
+constexpr int EASE_FIT_SAMPLES = 20;
 
 // Samples the normalized factor of one piece. Returns false when the piece is not monotone, which no
 // easing can express.
 bool BuildEaseTargets(const BundleChannelSet& chSet, double t0, double t1, double f0, double f1,
-                      double targets[kEaseFitSamples + 1]) {
+                      double targets[EASE_FIT_SAMPLES + 1]) {
   double span = t1 - t0;
-  for (int i = 0; i <= kEaseFitSamples; ++i) {
-    double u = static_cast<double>(i) / kEaseFitSamples;
+  for (int i = 0; i <= EASE_FIT_SAMPLES; ++i) {
+    double u = static_cast<double>(i) / EASE_FIT_SAMPLES;
     double factor = RangeGlyphFactorAt(chSet, t0 + span * u);
     targets[i] = std::clamp((factor - f0) / (f1 - f0), 0.0, 1.0);
   }
   // A non-monotone piece cannot be an easing at all.
-  for (int i = 1; i <= kEaseFitSamples; ++i) {
+  for (int i = 1; i <= EASE_FIT_SAMPLES; ++i) {
     if (targets[i] + 1e-6 < targets[i - 1]) {
       return false;
     }
@@ -232,11 +232,11 @@ bool BuildEaseTargets(const BundleChannelSet& chSet, double t0, double t1, doubl
 
 // Largest deviation of `curve` from the sampled targets. The two endpoints are excluded: the piece
 // is normalized so that they match by construction.
-double GenericBezierError(const double targets[kEaseFitSamples + 1],
+double GenericBezierError(const double targets[EASE_FIT_SAMPLES + 1],
                           const CubicBezierCurve& curve) {
   double worst = 0.0;
-  for (int i = 1; i < kEaseFitSamples; ++i) {
-    double u = static_cast<double>(i) / kEaseFitSamples;
+  for (int i = 1; i < EASE_FIT_SAMPLES; ++i) {
+    double u = static_cast<double>(i) / EASE_FIT_SAMPLES;
     worst = std::max(
         worst, std::abs(CubicBezierEase(curve.x1, curve.y1, curve.x2, curve.y2, u) - targets[i]));
   }
@@ -244,7 +244,7 @@ double GenericBezierError(const double targets[kEaseFitSamples + 1],
 }
 
 // Coarse grid over the four parameters, then a shrinking 1D walk from the best cell.
-void SearchGenericEaseCandidates(const double targets[kEaseFitSamples + 1], CubicBezierCurve& best,
+void SearchGenericEaseCandidates(const double targets[EASE_FIT_SAMPLES + 1], CubicBezierCurve& best,
                                  double& bestError) {
   for (double x1 = 0.0; x1 <= 1.0001; x1 += 0.1) {
     for (double y1 = 0.0; y1 <= 1.0001; y1 += 0.1) {
@@ -262,7 +262,7 @@ void SearchGenericEaseCandidates(const double targets[kEaseFitSamples + 1], Cubi
   }
 }
 
-void RefineGenericEase(const double targets[kEaseFitSamples + 1], CubicBezierCurve& best,
+void RefineGenericEase(const double targets[EASE_FIT_SAMPLES + 1], CubicBezierCurve& best,
                        double& bestError) {
   for (double step = 0.02; step > 0.002; step *= 0.5) {
     bool improved = true;
@@ -293,7 +293,7 @@ void RefineGenericEase(const double targets[kEaseFitSamples + 1], CubicBezierCur
 
 bool FitGenericEase(const BundleChannelSet& chSet, double t0, double t1, double f0, double f1,
                     double tolerance, CubicBezierCurve& out) {
-  double targets[kEaseFitSamples + 1];
+  double targets[EASE_FIT_SAMPLES + 1];
   if (!BuildEaseTargets(chSet, t0, t1, f0, f1, targets)) {
     return false;
   }
@@ -312,7 +312,7 @@ bool FitGenericEase(const BundleChannelSet& chSet, double t0, double t1, double 
 
 void AppendRangeGlyphPiece(const BundleChannelSet& chSet, double t0, double t1, double tolerance,
                            int depth, std::vector<RangeGlyphStop>& stops) {
-  constexpr int kMaxDepth = 6;
+  constexpr int MAX_DEPTH = 6;
   double span = t1 - t0;
   double f0 = RangeGlyphFactorAt(chSet, t0);
   // A hold key jumps at t1: the value just before it is what this piece shows.
@@ -359,12 +359,12 @@ void AppendRangeGlyphPiece(const BundleChannelSet& chSet, double t0, double t1, 
       stops.push_back({t0, f0, FormatCubicBezier(generic)});
       return;
     }
-    if (depth >= kMaxDepth) {
+    if (depth >= MAX_DEPTH) {
       stops.push_back({t0, f0, linear ? "linear" : FormatCubicBezier(curve)});
       return;
     }
   }
-  if (depth >= kMaxDepth) {
+  if (depth >= MAX_DEPTH) {
     stops.push_back({t0, f0, "linear"});
     return;
   }

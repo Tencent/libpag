@@ -295,9 +295,9 @@ void AppendPoseSkew(std::string& tf, const BundleChannelSet& chSet, Frame t,
     // `skewX(a) skewY(b)` multiplies two matrices instead, which adds a tan(x)*tan(y) term to the
     // first element and overshoots whenever both angles are non-zero.
     if (!FloatNearlyZero(skewX) && !FloatNearlyZero(skewY)) {
-      constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
-      AppendTransformPart(tf, "matrix(1, " + CssFloatToString(std::tan(skewY * kDegToRad)) + ", " +
-                                  CssFloatToString(std::tan(skewX * kDegToRad)) + ", 1, 0, 0)");
+      constexpr float DEG_TO_RAD = 3.14159265358979323846f / 180.0f;
+      AppendTransformPart(tf, "matrix(1, " + CssFloatToString(std::tan(skewY * DEG_TO_RAD)) + ", " +
+                                  CssFloatToString(std::tan(skewX * DEG_TO_RAD)) + ", 1, 0, 0)");
     } else if (chSet.layerSkewXCh != nullptr || !FloatNearlyZero(skewX)) {
       AppendTransformPart(tf, "skewX(" + CssFloatToString(skewX) + "deg)");
     } else if (chSet.layerSkewYCh != nullptr || !FloatNearlyZero(skewY)) {

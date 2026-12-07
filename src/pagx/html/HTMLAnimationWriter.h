@@ -19,8 +19,6 @@
 #pragma once
 
 #include <cstdint>
-#include <map>
-#include <set>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -65,19 +63,15 @@ class HTMLAnimationSession {
   std::string emitKeyframesAndWeave(std::string& bodyHtml);
 
  private:
-  // Resolves every animation object target to the DOM id its tag will carry, claiming and
-  // remembering ids for the nodes that need one.
-  void ResolveAnimationTargets(const std::vector<const Animation*>& animations);
+  void resolveAnimationTargets(const std::vector<const Animation*>& animations);
 
-  // Lists the document-level animations and the timelines mounted by Composition slots.
-  std::vector<html_animation::AnimationMount> CollectAnimationMounts() const;
+  std::vector<html_animation::AnimationMount> collectAnimationMounts() const;
 
   PAGXDocument& _doc;
   HTMLWriterContext& _ctx;
   bool _active = false;
 
   std::vector<std::pair<Node*, std::string>> _restoredNodeIds = {};
-  std::vector<std::pair<Layer*, bool>> _restoredGroupOpacity = {};
 
   std::unordered_map<const SolidColor*, const Node*> _solidToPainter = {};
   std::unordered_map<const LayerFilter*, const Layer*> _filterToLayer = {};

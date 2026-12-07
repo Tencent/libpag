@@ -26,10 +26,10 @@ namespace html_animation {
 // ============================================================================
 // To support a new PAGX animated property in HTML export:
 //   1. Add a semantic role in `TargetChannelRole` (if not already covered).
-//   2. Register `{NodeType::..., "channelName", TargetChannelRole::...}` in `kChannelBindingTable`.
+//   2. Register `{NodeType::..., "channelName", TargetChannelRole::...}` in `CHANNEL_BINDING_TABLE`.
 //   3. Handle the role in `BindChannelToBundleSet` and the corresponding `Emit*Css` helper.
 
-constexpr ChannelBindingRule kChannelBindingTable[] = {
+constexpr ChannelBindingRule CHANNEL_BINDING_TABLE[] = {
     // Layer channels
     {NodeType::Layer, "alpha", TargetChannelRole::Opacity},
     {NodeType::Layer, "x", TargetChannelRole::LayerX},
@@ -216,7 +216,7 @@ bool IsRepeaterRole(TargetChannelRole role) {
 }
 
 TargetChannelRole LookupChannelRole(NodeType nodeType, const std::string& channelName) {
-  for (const auto& rule : kChannelBindingTable) {
+  for (const auto& rule : CHANNEL_BINDING_TABLE) {
     if (rule.nodeType == nodeType && channelName == rule.channelName) {
       return rule.role;
     }

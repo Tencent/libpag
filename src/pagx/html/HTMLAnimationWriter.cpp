@@ -53,10 +53,10 @@ HTMLAnimationSession::HTMLAnimationSession(PAGXDocument& doc, HTMLWriterContext&
   _maskPathToLayer = std::move(index.maskPathToLayer);
   _timelineOffsets = std::move(index.timelineOffsets);
 
-  ResolveAnimationTargets(index.animations);
+  resolveAnimationTargets(index.animations);
 }
 
-void HTMLAnimationSession::ResolveAnimationTargets(
+void HTMLAnimationSession::resolveAnimationTargets(
     const std::vector<const Animation*>& animations) {
   TargetResolver resolver = {
       _doc, _ctx, _solidToPainter, _filterToLayer, _maskPathToLayer, _restoredNodeIds};
@@ -73,7 +73,7 @@ HTMLAnimationSession::~HTMLAnimationSession() {
   _ctx.animation.Reset();
 }
 
-std::vector<AnimationMount> HTMLAnimationSession::CollectAnimationMounts() const {
+std::vector<AnimationMount> HTMLAnimationSession::collectAnimationMounts() const {
   return html_animation::CollectAnimationMounts(_doc, _ctx, _timelineOffsets);
 }
 
@@ -81,7 +81,7 @@ std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
   if (!_active) {
     return {};
   }
-  return html_animation::CompileAnimation(_doc, _ctx, bodyHtml, CollectAnimationMounts(),
+  return html_animation::CompileAnimation(_doc, _ctx, bodyHtml, collectAnimationMounts(),
                                           _solidToPainter, _filterToLayer, _maskPathToLayer);
 }
 

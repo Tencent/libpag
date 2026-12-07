@@ -322,8 +322,8 @@ std::vector<DomTargetBundle> GroupObjectsIntoDomBundles(
     const std::unordered_map<const LayerFilter*, const Layer*>& filterToLayer,
     const std::unordered_map<const Path*, Layer*>& maskPathToLayer, size_t mountScope,
     const std::vector<AnimationObject*>* objectsOverride) {
-  std::vector<DomTargetBundle> bundles = {};
-  std::unordered_map<std::string, size_t> bundleIndex = {};
+  std::vector<DomTargetBundle> bundles;
+  std::unordered_map<std::string, size_t> bundleIndex;
 
   const auto& sourceObjects = objectsOverride != nullptr ? *objectsOverride : anim->objects;
   for (auto* obj : sourceObjects) {
@@ -372,7 +372,7 @@ std::vector<DomTargetBundle> GroupObjectsIntoDomBundles(
 // one channel set per tag, which is what lets the geometry emitter rebuild `d` from both the shape
 // channels and the modifier.
 void MergeBundlesByDomId(std::vector<DomTargetBundle>& bundles) {
-  std::vector<DomTargetBundle> merged = {};
+  std::vector<DomTargetBundle> merged;
   for (auto& bundle : bundles) {
     size_t sameIndex = 0;
     if (!FindMatchingBundle(merged, bundle.domId, sameIndex)) {

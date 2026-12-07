@@ -49,7 +49,7 @@ bool BindTextStrokeWidthVars(std::string& style) {
     }
     std::string fallback = style.substr(widthStart, widthEnd - widthStart);
     style.replace(widthStart, widthEnd - widthStart,
-                  std::string("var(") + kTextStrokeWidthVar + ", " + fallback + ")");
+                  std::string("var(") + TEXT_STROKE_WIDTH_VAR + ", " + fallback + ")");
     bound = true;
     size_t colorEnd = style.find(';', widthEnd);
     pos = style.find(strokeProp, colorEnd == std::string::npos ? style.size() : colorEnd);
@@ -87,7 +87,7 @@ std::string BuildWovenTag(const std::string& tagStr, const std::string& animDecl
             styleVal += ';';
           }
           styleVal += "-webkit-text-stroke-color:currentColor;";
-          styleVal += std::string("-webkit-text-stroke-width:var(") + kTextStrokeWidthVar + ")";
+          styleVal += std::string("-webkit-text-stroke-width:var(") + TEXT_STROKE_WIDTH_VAR + ")";
         }
       }
       if (!baseDecl.empty()) {
@@ -325,8 +325,8 @@ void ApplyTextEdits(std::string& bodyHtml, std::vector<TextEdit>& textEdits) {
 bool ApplyElementEdits(std::string& bodyHtml,
                        const std::unordered_map<std::string, std::pair<size_t, size_t>>& tagRanges,
                        const ElementEdits& edits, std::string* errorMsg) {
-  std::vector<TextEdit> textEdits = {};
-  std::unordered_set<size_t> liftedSvgStarts = {};
+  std::vector<TextEdit> textEdits;
+  std::unordered_set<size_t> liftedSvgStarts;
   BuildTagEdits(bodyHtml, tagRanges, edits, liftedSvgStarts, textEdits);
   if (!BuildResidualWrapperEdits(bodyHtml, tagRanges, edits, errorMsg, textEdits)) {
     return false;

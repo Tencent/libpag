@@ -152,9 +152,9 @@ void EmitRoundCornerPathCss(const BundleChannelSet& chSet, Frame t, std::string&
   // and CSS only interpolates `d` between paths of the same segment structure. A radius animation
   // starting at 0 therefore stepped from sharp to fully rounded instead of easing; a sub-pixel
   // radius is the same outline to the eye and keeps the structure.
-  constexpr float kMinInterpolableRadius = 0.01f;
+  constexpr float MIN_INTERPOLABLE_RADIUS = 0.01f;
   PathData rounded = PathDataFromSVGString("");
-  ApplyRoundCorner(raw, std::max(radius, kMinInterpolableRadius), rounded);
+  ApplyRoundCorner(raw, std::max(radius, MIN_INTERPOLABLE_RADIUS), rounded);
   // A flattened Group leaves its matrix in the static path data instead of on the tag.
   std::string d = chSet.hasShapeMatrix ? TransformPathDataToSVG(rounded, chSet.shapeMatrix)
                                        : PathDataToSVGString(rounded);

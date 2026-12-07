@@ -59,10 +59,10 @@ struct SegmentEasing {
   // runtime's own solver, so the shape followed is the one the renderer plays; the keys and their
   // times stay untouched, and the approximation lives in the timing function.
   std::string LinearApproximationCss() const {
-    constexpr int kSamples = 16;
+    constexpr int SAMPLES = 16;
     std::string css = "linear(0";
-    for (int i = 1; i <= kSamples; ++i) {
-      double input = static_cast<double>(i) / kSamples;
+    for (int i = 1; i <= SAMPLES; ++i) {
+      double input = static_cast<double>(i) / SAMPLES;
       double eased = SolveBezierEasing(p1.x, p1.y, p2.x, p2.y, input);
       css += ", " + CssFloatToString(static_cast<float>(eased)) + " " +
              CssFloatToString(static_cast<float>(input * 100.0)) + "%";
