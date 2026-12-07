@@ -47,6 +47,11 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (void)testTouchCancelled;
 
+/**
+ * Returns the accessibility elements that expose the hotspots of the view, in drawing order.
+ */
+- (NSArray<id>*)testHotspotElements;
+
 @end
 
 NS_ASSUME_NONNULL_END

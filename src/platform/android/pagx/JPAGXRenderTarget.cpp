@@ -218,6 +218,17 @@ PAG_API jobject JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeHitTestHotsp
   return pagx::MakePAGXRoleLayerObject(env, layer);
 }
 
+PAG_API jboolean JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeIsLayerVisible(
+    JNIEnv*, jclass, jlong nativeContext, jlong layerContext) {
+  auto handle = reinterpret_cast<pagx::PAGXRenderTargetHandle*>(nativeContext);
+  auto layerHandle = reinterpret_cast<pagx::PAGXRoleLayerHandle*>(layerContext);
+  if (handle == nullptr || handle->scene == nullptr || layerHandle == nullptr ||
+      layerHandle->layer == nullptr) {
+    return JNI_FALSE;
+  }
+  return handle->scene->isLayerVisible(layerHandle->layer) ? JNI_TRUE : JNI_FALSE;
+}
+
 PAG_API jobject JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeSnapshot(JNIEnv* env, jclass,
                                                                              jlong nativeContext,
                                                                              jint width,

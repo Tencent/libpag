@@ -75,6 +75,12 @@ PAG_API @interface PAGXRenderTarget : NSObject
 - (nullable PAGXRoleLayer*)hitTestHotspotAtPoint:(CGPoint)point;
 
 /**
+ * Returns whether the given role layer is visible: the layer and all its ancestors up to the
+ * scene root are visible. Returns NO if the query could not be completed.
+ */
+- (BOOL)isLayerVisible:(PAGXRoleLayer*)layer;
+
+/**
  * Renders the scene offscreen at the given size and returns the result.
  */
 - (nullable UIImage*)snapshotWithSize:(CGSize)size;

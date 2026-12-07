@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Hotspot layers with a string property, so the tests can check accessibility labels that
+     carry a {field} placeholder, a literal brace pair, and a hotspot without any label. The
+     second hotspot is hidden when the "showDetail" property is false. -->
+<pagx width="375" height="200" viewModel="@vm">
+  <Resources>
+    <ViewModel id="vm">
+      <Property name="couponTitle" type="string" default="SAVE5"/>
+      <Property name="showDetail" type="boolean" default="true"/>
+    </ViewModel>
+  </Resources>
+  <Layer id="background" width="375" height="200">
+    <Rectangle width="375" height="200"/>
+    <Fill color="#FFFFFF"/>
+  </Layer>
+  <Layer id="claimButton" left="20" top="40" width="120" height="48">
+    <Rectangle width="120" height="48" roundness="8"/>
+    <Fill color="#2D6CDF"/>
+  </Layer>
+  <Layer id="hs_claimCoupon" role="hotspot" left="20" top="40" width="120" height="48"/>
+  <Layer id="detailButton" left="200" top="40" width="120" height="48">
+    <Rectangle width="120" height="48" roundness="8"/>
+    <Fill color="#34C759"/>
+  </Layer>
+  <Layer id="hs_openDetail" role="hotspot" left="200" top="40" width="120" height="48"/>
+  <Layer id="footer" left="20" top="140" width="335" height="40">
+    <Rectangle width="335" height="40"/>
+    <Fill color="#F4F4F4"/>
+  </Layer>
+  <Layer id="hs_openCategory_waimai" role="hotspot" left="20" top="140" width="120" height="40"/>
+  <Layer id="hs_literalBraces" role="hotspot" left="200" top="140" width="120" height="40"/>
+  <DataBind source="$vm.showDetail" target="@hs_openDetail" channel="visible"/>
+</pagx>

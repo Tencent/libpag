@@ -23,7 +23,9 @@ import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.graphics.Rect
 import android.graphics.RectF
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.AttributeSet
@@ -33,7 +35,11 @@ import android.view.TextureView
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.widget.Button
 import android.widget.ImageView
+import androidx.core.view.ViewCompat
+import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
+import androidx.customview.widget.ExploreByTouchHelper
 import java.io.IOException
 import java.util.concurrent.Executors
 import kotlin.math.max
@@ -53,6 +59,7 @@ class PAGXView @JvmOverloads constructor(
     companion object {
         private const val TAG = "PAGXView"
         private const val RENDER_MODE_PARTIAL = 1
+        private const val HOTSPOT_ID_PREFIX = "hs_"
 
         /**
          * Capability strings understood by this SDK.
@@ -75,13 +82,85 @@ class PAGXView @JvmOverloads constructor(
 
     private class PendingValue(val type: Int, val value: Any?)
 
+    private class HotspotEntry(val id: String, val rect: Rect, val label: String)
+
+    /**
+     * Exposes the visible hotspots as virtual accessibility nodes. The helper lives on a child view
+     * of its own because a view cannot expose virtual nodes and real children at the same time, and
+     * the slot views are real children of this view.
+     */
+    private inner class HotspotAccessibilityHelper(host: View) : ExploreByTouchHelper(host) {
+
+        fun invalidate() {
+            invalidateRoot()
+        }
+
+        override fun getVirtualViewAt(x: Float, y: Float): Int {
+            refreshHotspots()
+            val entries = hotspotEntries
+            for (index in entries.indices.reversed()) {
+                if (entries[index].rect.contains(x.toInt(), y.toInt())) {
+                    return virtualIdOf(entries[index].id)
+                }
+            }
+            return INVALID_ID
+        }
+
+        override fun getVisibleVirtualViews(virtualViewIds: MutableList<Int>) {
+            refreshHotspots()
+            for (entry in hotspotEntries) {
+                virtualViewIds.add(virtualIdOf(entry.id))
+            }
+        }
+
+        override fun onPopulateNodeForVirtualView(
+            virtualViewId: Int,
+            node: AccessibilityNodeInfoCompat
+        ) {
+            val entry = hotspotEntries.firstOrNull { virtualIdOf(it.id) == virtualViewId }
+            if (entry == null) {
+                node.setContentDescription("")
+                node.setBoundsInParent(Rect(0, 0, 1, 1))
+                return
+            }
+            node.setContentDescription(entry.label)
+            node.setClassName(Button::class.java.name)
+            node.setBoundsInParent(entry.rect)
+            node.setViewIdResourceName(entry.id)
+            node.setClickable(true)
+            node.addAction(AccessibilityNodeInfoCompat.ACTION_CLICK)
+        }
+
+        override fun onPerformActionForVirtualView(
+            virtualViewId: Int,
+            action: Int,
+            arguments: Bundle?
+        ): Boolean {
+            if (action != AccessibilityNodeInfoCompat.ACTION_CLICK) {
+                return false
+            }
+            val entry = hotspotEntries.firstOrNull { virtualIdOf(it.id) == virtualViewId } ?: return false
+            val listener = hotspotListener ?: return false
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                listener.invoke(entry.id)
+            } else {
+                mainHandler.post { listener.invoke(entry.id) }
+            }
+            return true
+        }
+    }
+
     private val fallbackViews = ArrayList<ImageView>()
     internal val textureView = TextureView(context)
+    private val accessibilityHost = View(context)
+    private val accessibilityHelper = HotspotAccessibilityHelper(accessibilityHost)
     private val slotViews = HashMap<String, View>()
     private val resolvedSlotRects = HashMap<String, RectF>()
     private val warnedSlots = HashSet<String>()
     private val pendingValues = LinkedHashMap<String, PendingValue>()
     private val explicitFields = HashSet<String>()
+    private val hotspotLabels = HashMap<String, String>()
+    private var hotspotEntries: List<HotspotEntry> = emptyList()
 
     private var spec: PAGXSpec? = null
     private var scene: PAGXScene? = null
@@ -165,6 +244,13 @@ class PAGXView @JvmOverloads constructor(
             }
         }
         addView(textureView)
+        accessibilityHost.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
+        accessibilityHost.layoutParams = ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        )
+        ViewCompat.setAccessibilityDelegate(accessibilityHost, accessibilityHelper)
+        addView(accessibilityHost)
     }
 
     /**
@@ -187,10 +273,12 @@ class PAGXView @JvmOverloads constructor(
             degraded = true
             showFallback()
             notifyError(PAGXError.UNSUPPORTED_FEATURE, "Unsupported features: " + unsupported.joinToString(", "))
+            invalidateAccessibility()
             requestLayout()
             return
         }
         loadScene(spec)
+        invalidateAccessibility()
         requestLayout()
     }
 
@@ -201,8 +289,11 @@ class PAGXView @JvmOverloads constructor(
     fun <T : Any> setValue(key: PAGXKey<T>, value: T?) {
         pendingValues[key.name] = PendingValue(key.type, value)
         explicitFields.add(key.name)
-        val viewModel = scene?.viewModel() ?: return
-        applyValue(viewModel, key.name, key.type, value)
+        val viewModel = scene?.viewModel()
+        if (viewModel != null) {
+            applyValue(viewModel, key.name, key.type, value)
+        }
+        invalidateAccessibility()
     }
 
     /**
@@ -223,6 +314,8 @@ class PAGXView @JvmOverloads constructor(
      * Overrides the accessibility label of a hotspot.
      */
     fun setHotspotLabel(id: String, label: String) {
+        hotspotLabels[id] = label
+        invalidateAccessibility()
     }
 
     /**
@@ -347,6 +440,8 @@ class PAGXView @JvmOverloads constructor(
         setMeasuredDimension(width, height)
         measureChild(textureView, View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
+        measureChild(accessibilityHost, View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
         if (spec != null && spec.size.width > 0) {
             val pointScale = width / spec.size.width
             for (index in 0 until spec.fallback.size) {
@@ -374,6 +469,7 @@ class PAGXView @JvmOverloads constructor(
         val width = right - left
         val height = bottom - top
         textureView.layout(0, 0, width, height)
+        accessibilityHost.layout(0, 0, width, height)
 
         val spec = this.spec
         if (spec != null && spec.size.width > 0) {
@@ -408,6 +504,7 @@ class PAGXView @JvmOverloads constructor(
         }
         attachTarget()
         updateDisplay()
+        invalidateAccessibility()
     }
 
     override fun onAttachedToWindow() {
@@ -431,7 +528,7 @@ class PAGXView @JvmOverloads constructor(
     override fun onTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                val hit = hitTest(event.x, event.y)?.id()
+                val hit = hitTest(event.x, event.y)
                 downHotspot = hit
                 pressedReported = hit != null
                 gestureCancelled = false
@@ -459,7 +556,7 @@ class PAGXView @JvmOverloads constructor(
                     pressedReported = false
                     hotspotPressedListener?.invoke(id, false)
                 }
-                if (!gestureCancelled && hitTest(event.x, event.y)?.id() == id) {
+                if (!gestureCancelled && hitTest(event.x, event.y) == id) {
                     hotspotListener?.invoke(id)
                 }
                 return true
@@ -498,11 +595,31 @@ class PAGXView @JvmOverloads constructor(
         return eventTime - downEventTime > ViewConfiguration.getLongPressTimeout()
     }
 
-    private fun hitTest(x: Float, y: Float): PAGXRoleLayer? {
-        if (degraded || isInsideSlot(x, y)) {
+    private fun hitTest(x: Float, y: Float): String? {
+        if (isInsideSlot(x, y)) {
             return null
         }
-        return target?.hitTestHotspot(x, y)
+        if (degraded) {
+            return hitTestDeclared(x, y)
+        }
+        return target?.hitTestHotspot(x, y)?.id()
+    }
+
+    private fun hitTestDeclared(x: Float, y: Float): String? {
+        val spec = this.spec ?: return null
+        if (spec.size.width <= 0) {
+            return null
+        }
+        val pointScale = width / spec.size.width
+        for (index in spec.hotspots.indices.reversed()) {
+            val declared = spec.hotspots[index]
+            if (x >= declared.x * pointScale && x <= (declared.x + declared.width) * pointScale &&
+                y >= declared.y * pointScale && y <= (declared.y + declared.height) * pointScale
+            ) {
+                return declared.id
+            }
+        }
+        return null
     }
 
     private fun isInsideSlot(x: Float, y: Float): Boolean {
@@ -560,6 +677,140 @@ class PAGXView @JvmOverloads constructor(
         }
     }
 
+    private fun refreshHotspots() {
+        val spec = this.spec
+        if (spec == null || spec.size.width <= 0 || width <= 0) {
+            hotspotEntries = emptyList()
+            return
+        }
+        val pointScale = width / spec.size.width
+        val entries = ArrayList<HotspotEntry>()
+        if (degraded) {
+            for (declared in spec.hotspots) {
+                entries.add(
+                    HotspotEntry(
+                        declared.id,
+                        declared.toViewRect(pointScale),
+                        labelFor(declared.id, declared.label)
+                    )
+                )
+            }
+        } else {
+            val scene = this.scene
+            val target = this.target
+            if (scene != null && target != null && sceneLoaded) {
+                for (layer in scene.layersByRole(PAGXRoleLayer.HOTSPOT)) {
+                    if (!target.isLayerVisible(layer)) {
+                        continue
+                    }
+                    val bounds = target.globalLayoutBounds(layer) ?: continue
+                    if (bounds.width() <= 0f || bounds.height() <= 0f) {
+                        continue
+                    }
+                    val id = layer.id()
+                    val island = RectF(
+                        (bounds.left - displayOffsetX) / displayZoom,
+                        (bounds.top - displayOffsetY) / displayZoom,
+                        (bounds.right - displayOffsetX) / displayZoom,
+                        (bounds.bottom - displayOffsetY) / displayZoom
+                    )
+                    val declared = spec.hotspots.firstOrNull { it.id == id }
+                    entries.add(
+                        HotspotEntry(
+                            id,
+                            island.toViewRect(pointScale),
+                            labelFor(id, declared?.label)
+                        )
+                    )
+                }
+            }
+        }
+        hotspotEntries = entries
+    }
+
+    private fun invalidateAccessibility() {
+        refreshHotspots()
+        accessibilityHelper.invalidate()
+    }
+
+    private fun virtualIdOf(id: String): Int = id.hashCode()
+
+    private fun labelFor(id: String, declaredLabel: String?): String {
+        val override = hotspotLabels[id]
+        if (override != null) {
+            return override
+        }
+        if (!declaredLabel.isNullOrEmpty()) {
+            return resolvePlaceholders(declaredLabel)
+        }
+        return actionNameOf(id)
+    }
+
+    private fun resolvePlaceholders(text: String): String {
+        val builder = StringBuilder()
+        var index = 0
+        while (index < text.length) {
+            val character = text[index]
+            if (character == '{') {
+                if (index + 1 < text.length && text[index + 1] == '{') {
+                    builder.append('{')
+                    index += 2
+                    continue
+                }
+                val end = text.indexOf('}', index + 1)
+                if (end < 0) {
+                    builder.append(text.substring(index))
+                    break
+                }
+                builder.append(currentStringValue(text.substring(index + 1, end)))
+                index = end + 1
+                continue
+            }
+            if (character == '}' && index + 1 < text.length && text[index + 1] == '}') {
+                builder.append('}')
+                index += 2
+                continue
+            }
+            builder.append(character)
+            index++
+        }
+        return builder.toString()
+    }
+
+    private fun currentStringValue(field: String): String {
+        val viewModel = scene?.viewModel() ?: return ""
+        return viewModel.getString(field) ?: ""
+    }
+
+    private fun actionNameOf(id: String): String {
+        val withoutPrefix = if (id.startsWith(HOTSPOT_ID_PREFIX)) {
+            id.substring(HOTSPOT_ID_PREFIX.length)
+        } else {
+            id
+        }
+        val separator = withoutPrefix.indexOf('_')
+        val action = if (separator >= 0) withoutPrefix.substring(0, separator) else withoutPrefix
+        return if (action.isEmpty()) id else action
+    }
+
+    private fun PAGXHotspotRect.toViewRect(pointScale: Float): Rect {
+        return Rect(
+            (x * pointScale).roundToInt(),
+            (y * pointScale).roundToInt(),
+            ((x + width) * pointScale).roundToInt(),
+            ((y + height) * pointScale).roundToInt()
+        )
+    }
+
+    private fun RectF.toViewRect(pointScale: Float): Rect {
+        return Rect(
+            (left * pointScale).roundToInt(),
+            (top * pointScale).roundToInt(),
+            (right * pointScale).roundToInt(),
+            (bottom * pointScale).roundToInt()
+        )
+    }
+
     private fun buildFallback(spec: PAGXSpec) {
         for (view in fallbackViews) {
             removeView(view)
@@ -606,6 +857,7 @@ class PAGXView @JvmOverloads constructor(
                     degraded = true
                     showFallback()
                     notifyError(PAGXError.LOAD_FAILED, "Failed to load " + spec.asset)
+                    invalidateAccessibility()
                     return@post
                 }
                 onSceneLoaded(loaded)
@@ -639,6 +891,7 @@ class PAGXView @JvmOverloads constructor(
             onFirstFrame()
         })
         resolveSlotRects()
+        invalidateAccessibility()
         val freezeProgress = testFreezeProgress
         if (freezeProgress != null) {
             created.setPlaying(false)
@@ -711,6 +964,7 @@ class PAGXView @JvmOverloads constructor(
         }
         firstFrameDelivered = true
         hideFallback()
+        invalidateAccessibility()
         firstFrameListener?.invoke()
     }
 

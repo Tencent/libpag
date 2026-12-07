@@ -31,6 +31,8 @@ import android.view.TextureView
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityNodeProvider
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -39,6 +41,7 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.BeforeClass
 import org.junit.Test
@@ -77,6 +80,7 @@ class PAGXViewTest {
         private const val SLOT_HEIGHT = 44f
         private const val CARD_LABEL_X = 180f
         private const val CARD_LABEL_Y = 48f
+        private const val BUTTON_CLASS_NAME = "android.widget.Button"
 
         @BeforeClass
         @JvmStatic
@@ -388,6 +392,210 @@ class PAGXViewTest {
         }
     }
 
+    @Test
+    fun a11y() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val firstFrame = CountDownLatch(1)
+        val tapped = ArrayList<String>()
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            var view: PAGXView? = null
+            scenario.onActivity { activity ->
+                val pagxView = PAGXView(viewContext)
+                pagxView.setSpec(hotspotsSpec())
+                pagxView.setOnFirstFrameListener { firstFrame.countDown() }
+                pagxView.setOnHotspotListener { id -> tapped.add(id) }
+                activity.content.addView(pagxView, FrameLayout.LayoutParams(ROLES_WIDTH, ROLES_HEIGHT))
+                view = pagxView
+            }
+            assertTrue("The first frame was not drawn.", firstFrame.await(10, TimeUnit.SECONDS))
+            val nodes = awaitHotspotNodes(
+                view!!, listOf("hs_claimCoupon", "hs_openDetail", "hs_left", "hs_right")
+            )
+            for (node in nodes) {
+                assertEquals("The hotspot is not exposed as a button.",
+                    BUTTON_CLASS_NAME, node.className)
+                assertTrue("The hotspot node is not clickable.", node.isClickable)
+            }
+            assertNodeRect(nodes[0], 20f, 40f, 120f, 48f)
+            assertNodeRect(nodes[1], 200f, 40f, 120f, 48f)
+            assertNodeRect(nodes[2], 20f, 140f, 60f, 40f)
+            assertNodeRect(nodes[3], 80f, 140f, 60f, 40f)
+            instrumentation.runOnMainSync {
+                nodes[1].performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            }
+            assertEquals(listOf("hs_openDetail"), awaitTapped(tapped, listOf("hs_openDetail")))
+            instrumentation.runOnMainSync {
+                view!!.setValue(PAGXKey.boolean("showClaim"), false)
+            }
+            val hidden = awaitHotspotNodes(
+                view!!, listOf("hs_openDetail", "hs_left", "hs_right")
+            )
+            assertEquals(
+                listOf("hs_openDetail", "hs_left", "hs_right"),
+                hidden.map { it.viewIdResourceName }
+            )
+        }
+    }
+
+    @Test
+    fun hotspot_label() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val firstFrame = CountDownLatch(1)
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            var view: PAGXView? = null
+            scenario.onActivity { activity ->
+                val pagxView = PAGXView(viewContext)
+                pagxView.setSpec(labelsSpec())
+                pagxView.setOnFirstFrameListener { firstFrame.countDown() }
+                activity.content.addView(pagxView, FrameLayout.LayoutParams(ROLES_WIDTH, ROLES_HEIGHT))
+                view = pagxView
+            }
+            assertTrue("The first frame was not drawn.", firstFrame.await(10, TimeUnit.SECONDS))
+            assertEquals(
+                mapOf(
+                    "hs_claimCoupon" to "SAVE5 claim",
+                    "hs_openDetail" to "Details",
+                    "hs_openCategory_waimai" to "openCategory",
+                    "hs_literalBraces" to "{couponTitle}"
+                ),
+                awaitHotspotLabels(
+                    view!!,
+                    mapOf(
+                        "hs_claimCoupon" to "SAVE5 claim",
+                        "hs_openDetail" to "Details",
+                        "hs_openCategory_waimai" to "openCategory",
+                        "hs_literalBraces" to "{couponTitle}"
+                    )
+                )
+            )
+            instrumentation.runOnMainSync {
+                view!!.setValue(PAGXKey.string("couponTitle"), "SAVE10")
+            }
+            assertEquals(
+                mapOf(
+                    "hs_claimCoupon" to "SAVE10 claim",
+                    "hs_openDetail" to "Details",
+                    "hs_openCategory_waimai" to "openCategory",
+                    "hs_literalBraces" to "{couponTitle}"
+                ),
+                awaitHotspotLabels(
+                    view!!,
+                    mapOf(
+                        "hs_claimCoupon" to "SAVE10 claim",
+                        "hs_openDetail" to "Details",
+                        "hs_openCategory_waimai" to "openCategory",
+                        "hs_literalBraces" to "{couponTitle}"
+                    )
+                )
+            )
+            instrumentation.runOnMainSync {
+                view!!.setHotspotLabel("hs_openDetail", "Open details")
+                view!!.setHotspotLabel("hs_openCategory_waimai", "Waimai")
+            }
+            assertEquals(
+                mapOf(
+                    "hs_claimCoupon" to "SAVE10 claim",
+                    "hs_openDetail" to "Open details",
+                    "hs_openCategory_waimai" to "Waimai",
+                    "hs_literalBraces" to "{couponTitle}"
+                ),
+                awaitHotspotLabels(
+                    view!!,
+                    mapOf(
+                        "hs_claimCoupon" to "SAVE10 claim",
+                        "hs_openDetail" to "Open details",
+                        "hs_openCategory_waimai" to "Waimai",
+                        "hs_literalBraces" to "{couponTitle}"
+                    )
+                )
+            )
+        }
+    }
+
+    @Test
+    fun degrade_requires() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val errors = ArrayList<String>()
+        val tapped = ArrayList<String>()
+        var firstFrameDelivered = false
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            var view: PAGXView? = null
+            scenario.onActivity { activity ->
+                val pagxView = PAGXView(viewContext)
+                pagxView.setOnErrorListener { code, message -> errors.add("$code:$message") }
+                pagxView.setOnFirstFrameListener { firstFrameDelivered = true }
+                pagxView.setOnHotspotListener { id -> tapped.add(id) }
+                pagxView.setSpec(degradedSpec())
+                activity.content.addView(pagxView, FrameLayout.LayoutParams(ROLES_WIDTH, ROLES_HEIGHT))
+                view = pagxView
+            }
+            Thread.sleep(500)
+            assertEquals(
+                listOf(PAGXError.UNSUPPORTED_FEATURE),
+                errors.map { it.substringBefore(":").toInt() }
+            )
+            assertTrue("The error does not name the missing capability.",
+                errors[0].contains("futureFeature"))
+            assertFalse("The degraded view drew a first frame.", firstFrameDelivered)
+            scenario.onActivity {
+                assertFallbackVisible(view!!)
+            }
+            instrumentation.runOnMainSync {
+                val pagxView = view!!
+                tap(pagxView, 50f, 160f)
+                tap(pagxView, 260f, 160f)
+                tap(pagxView, CLAIM_CENTER_X, CLAIM_CENTER_Y)
+            }
+            assertEquals(
+                listOf("hs_claimCoupon", "hs_openDetail"),
+                awaitTapped(tapped, listOf("hs_claimCoupon", "hs_openDetail"))
+            )
+            val nodes = awaitHotspotNodes(view!!, listOf("hs_claimCoupon", "hs_openDetail"))
+            assertEquals(
+                listOf("Claim", "openDetail"),
+                nodes.map { it.contentDescription?.toString() }
+            )
+            assertNodeRect(nodes[0], 20f, 140f, 60f, 40f)
+            assertNodeRect(nodes[1], 200f, 140f, 120f, 40f)
+        }
+    }
+
+    private fun labelsSpec(): PAGXSpec {
+        return PAGXSpec(
+            asset = "labels.pag",
+            fallback = listOf(
+                PAGXFallbackSlice("labels.png", 0f, 0f, ROLES_WIDTH.toFloat(), ROLES_HEIGHT.toFloat())
+            ),
+            size = PAGXSize(ROLES_WIDTH.toFloat(), ROLES_HEIGHT.toFloat()),
+            hotspots = listOf(
+                PAGXHotspotRect("hs_claimCoupon", 20f, 40f, 120f, 48f, "{couponTitle} claim"),
+                PAGXHotspotRect("hs_openDetail", 200f, 40f, 120f, 48f, "Details"),
+                PAGXHotspotRect("hs_openCategory_waimai", 20f, 140f, 120f, 40f),
+                PAGXHotspotRect("hs_literalBraces", 200f, 140f, 120f, 40f, "{{couponTitle}}")
+            )
+        )
+    }
+
+    private fun degradedSpec(): PAGXSpec {
+        return PAGXSpec(
+            asset = "hotspots.pag",
+            fallback = listOf(
+                PAGXFallbackSlice("hotspots.png", 0f, 0f, ROLES_WIDTH.toFloat(), ROLES_HEIGHT.toFloat())
+            ),
+            size = PAGXSize(ROLES_WIDTH.toFloat(), ROLES_HEIGHT.toFloat()),
+            requires = setOf("viewModel", "futureFeature"),
+            // The declared rectangles differ from the ones in the asset on purpose, so the test can
+            // check that a degraded view hits the rectangles of the spec instead of the scene.
+            hotspots = listOf(
+                PAGXHotspotRect("hs_claimCoupon", 20f, 140f, 60f, 40f, "Claim"),
+                PAGXHotspotRect("hs_openDetail", 200f, 140f, 120f, 40f)
+            )
+        )
+    }
+
     private fun hotspotsSpec(): PAGXSpec {
         return PAGXSpec(
             asset = "hotspots.pag",
@@ -481,6 +689,117 @@ class PAGXViewTest {
             Thread.sleep(50)
         }
         return frame
+    }
+
+    private fun awaitTapped(tapped: List<String>, expected: List<String>): List<String> {
+        val deadline = System.currentTimeMillis() + 5000
+        while (System.currentTimeMillis() < deadline) {
+            if (tapped == expected) {
+                return tapped
+            }
+            Thread.sleep(50)
+        }
+        return tapped
+    }
+
+    private fun awaitHotspotNodes(view: PAGXView, expectedIds: List<String>): List<AccessibilityNodeInfo> {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val deadline = System.currentTimeMillis() + 5000
+        var nodes: List<AccessibilityNodeInfo> = emptyList()
+        while (System.currentTimeMillis() < deadline) {
+            val holder = arrayOfNulls<List<AccessibilityNodeInfo>>(1)
+            instrumentation.runOnMainSync {
+                holder[0] = hotspotAccessibilityNodes(view)
+            }
+            nodes = holder[0]!!
+            if (nodes.map { it.viewIdResourceName } == expectedIds) {
+                return nodes
+            }
+            Thread.sleep(50)
+        }
+        return nodes
+    }
+
+    private fun awaitHotspotLabels(view: PAGXView, expected: Map<String, String>): Map<String, String> {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val deadline = System.currentTimeMillis() + 5000
+        var labels: Map<String, String> = emptyMap()
+        while (System.currentTimeMillis() < deadline) {
+            val holder = arrayOfNulls<Map<String, String>>(1)
+            instrumentation.runOnMainSync {
+                holder[0] = hotspotAccessibilityNodes(view).associate {
+                    it.viewIdResourceName to (it.contentDescription?.toString() ?: "")
+                }
+            }
+            labels = holder[0]!!
+            if (labels == expected) {
+                return labels
+            }
+            Thread.sleep(50)
+        }
+        return labels
+    }
+
+    private fun hotspotAccessibilityNodes(view: PAGXView): List<AccessibilityNodeInfo> {
+        val host = findAccessibilityHost(view)
+            ?: throw AssertionError("The view exposes no accessibility node provider.")
+        val provider = host.accessibilityNodeProvider!!
+        val root = provider.createAccessibilityNodeInfo(AccessibilityNodeProvider.HOST_VIEW_ID)
+            ?: throw AssertionError("The accessibility host has no node.")
+        root.setQueryFromAppProcessEnabled(host, true)
+        val nodes = ArrayList<AccessibilityNodeInfo>()
+        for (index in 0 until root.childCount) {
+            val child = root.getChild(index)
+                ?: throw AssertionError("The accessibility host has no child at $index.")
+            nodes.add(child)
+        }
+        return nodes
+    }
+
+    private fun findAccessibilityHost(view: ViewGroup): View? {
+        for (index in 0 until view.childCount) {
+            val child = view.getChildAt(index)
+            if (child.accessibilityNodeProvider != null) {
+                return child
+            }
+            if (child is ViewGroup) {
+                val found = findAccessibilityHost(child)
+                if (found != null) {
+                    return found
+                }
+            }
+        }
+        return null
+    }
+
+    private fun assertNodeRect(
+        node: AccessibilityNodeInfo,
+        left: Float,
+        top: Float,
+        width: Float,
+        height: Float
+    ) {
+        val rect = Rect()
+        node.getBoundsInParent(rect)
+        assertEquals("Unexpected hotspot left.", left, rect.left.toFloat(), 1f)
+        assertEquals("Unexpected hotspot top.", top, rect.top.toFloat(), 1f)
+        assertEquals("Unexpected hotspot width.", width, rect.width().toFloat(), 1f)
+        assertEquals("Unexpected hotspot height.", height, rect.height().toFloat(), 1f)
+    }
+
+    private fun assertFallbackVisible(view: ViewGroup) {
+        var found = false
+        for (index in 0 until view.childCount) {
+            val child = view.getChildAt(index)
+            if (child is ImageView) {
+                found = true
+                assertTrue("The fallback image is not visible.", child.visibility == View.VISIBLE)
+            }
+            if (child is ViewGroup) {
+                assertFallbackVisible(child)
+            }
+        }
+        assertTrue("The view has no fallback image.", found)
     }
 
     private fun basicSpec(): PAGXSpec {

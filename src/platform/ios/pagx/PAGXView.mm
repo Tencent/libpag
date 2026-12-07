@@ -56,6 +56,18 @@ NSTimeInterval LongPressTimeout() {
   return timeout;
 }
 
+// The hotspot id is hs_<action> or hs_<action>_<param>, where the action is lowerCamel and never
+// contains an underscore, so everything after the first underscore is the parameter.
+NSString* ActionNameOf(NSString* hotspotId) {
+  NSString* withoutPrefix =
+      [hotspotId hasPrefix:@"hs_"] ? [hotspotId substringFromIndex:3] : hotspotId;
+  NSRange separator = [withoutPrefix rangeOfString:@"_"];
+  NSString* action = separator.location != NSNotFound
+                         ? [withoutPrefix substringToIndex:separator.location]
+                         : withoutPrefix;
+  return action.length > 0 ? action : hotspotId;
+}
+
 }  // namespace
 
 /**
@@ -95,6 +107,26 @@ NSTimeInterval LongPressTimeout() {
 @implementation PAGXViewPendingValue
 @end
 
+/**
+ * Exposes one hotspot as an accessibility button.
+ */
+@interface PAGXHotspotAccessibilityElement : UIAccessibilityElement
+@property(nonatomic, copy) NSString* hotspotId;
+@property(nonatomic, copy, nullable) void (^activateHandler)(NSString* hotspotId);
+@end
+
+@implementation PAGXHotspotAccessibilityElement
+
+- (BOOL)accessibilityActivate {
+  if (self.activateHandler == nil) {
+    return NO;
+  }
+  self.activateHandler(self.hotspotId);
+  return YES;
+}
+
+@end
+
 @interface PAGXView () {
   NSInteger _loadGeneration;
   BOOL _degraded;
@@ -122,6 +154,8 @@ NSTimeInterval LongPressTimeout() {
 @property(nonatomic, strong) NSMutableSet<NSString*>* warnedSlots;
 @property(nonatomic, strong) NSMutableDictionary<NSString*, PAGXViewPendingValue*>* pendingValues;
 @property(nonatomic, strong) NSMutableSet<NSString*>* explicitFields;
+@property(nonatomic, strong) NSMutableDictionary<NSString*, NSString*>* hotspotLabels;
+@property(nonatomic, strong) NSArray<id>* hotspotElements;
 
 @end
 
@@ -171,6 +205,8 @@ static NSNumber* _testFreezeProgress = nil;
   _warnedSlots = [NSMutableSet set];
   _pendingValues = [NSMutableDictionary dictionary];
   _explicitFields = [NSMutableSet set];
+  _hotspotLabels = [NSMutableDictionary dictionary];
+  _hotspotElements = @[];
   _contentInsets = UIEdgeInsetsZero;
   _displayZoom = 1;
   self.clipsToBounds = YES;
@@ -222,10 +258,12 @@ static NSNumber* _testFreezeProgress = nil;
         [NSString stringWithFormat:@"Unsupported features: %@",
                                    [[unsupported allObjects] componentsJoinedByString:@", "]];
     [self notifyError:PAGXErrorCodeUnsupportedFeature message:message];
+    [self refreshAccessibility];
     [self setNeedsLayout];
     return;
   }
   [self loadScene:spec];
+  [self refreshAccessibility];
   [self invalidateIntrinsicContentSize];
   [self setNeedsLayout];
 }
@@ -246,6 +284,7 @@ static NSNumber* _testFreezeProgress = nil;
         [self showFallback];
         [self notifyError:PAGXErrorCodeLoadFailed
                   message:[NSString stringWithFormat:@"Failed to load %@", spec.asset]];
+        [self refreshAccessibility];
         return;
       }
       [self didLoadScene:scene];
@@ -271,6 +310,7 @@ static NSNumber* _testFreezeProgress = nil;
     [weakSelf handleFirstFrame];
   }];
   [self resolveSlotRects];
+  [self refreshAccessibility];
   NSNumber* freeze = [PAGXView testFreezeProgress];
   if (freeze != nil) {
     [target setPlaying:NO];
@@ -326,6 +366,7 @@ static NSNumber* _testFreezeProgress = nil;
     [self.target attachMetalLayer:layer];
   }
   [self updateDisplay];
+  [self refreshAccessibility];
 }
 
 - (CGSize)intrinsicContentSize {
@@ -400,6 +441,7 @@ static NSNumber* _testFreezeProgress = nil;
   }
   _firstFrameDelivered = YES;
   [self hideFallback];
+  [self refreshAccessibility];
   if (self.onFirstFrame != nil) {
     self.onFirstFrame();
   }
@@ -439,9 +481,12 @@ static NSNumber* _testFreezeProgress = nil;
   [self.explicitFields addObject:name];
   PAGXViewModel* viewModel = self.scene.viewModel;
   if (viewModel == nil) {
+    [self refreshAccessibility];
     return YES;
   }
-  return [self applyValue:pending forField:name viewModel:viewModel];
+  BOOL applied = [self applyValue:pending forField:name viewModel:viewModel];
+  [self refreshAccessibility];
+  return applied;
 }
 
 - (BOOL)applyValue:(PAGXViewPendingValue*)pending
@@ -508,9 +553,142 @@ static NSNumber* _testFreezeProgress = nil;
   if (viewModel != nil) {
     [viewModel resetName:name];
   }
+  [self refreshAccessibility];
 }
 
 - (void)setLabel:(NSString*)label forHotspot:(NSString*)hotspotId {
+  if (hotspotId == nil) {
+    return;
+  }
+  self.hotspotLabels[hotspotId] = label != nil ? label : @"";
+  [self refreshAccessibility];
+}
+
+- (void)refreshAccessibility {
+  NSMutableArray<id>* hotspotElements = [NSMutableArray array];
+  PAGXSpec* spec = self.spec;
+  CGFloat scale = 0;
+  if (spec != nil && spec.size.width > 0 && self.bounds.size.width > 0) {
+    scale = self.bounds.size.width / spec.size.width;
+  }
+  if (spec != nil && scale > 0) {
+    if (_degraded) {
+      for (PAGXHotspotRect* declared in spec.hotspots) {
+        [hotspotElements addObject:[self elementForHotspot:declared.hotspotId
+                                                      rect:declared.rect
+                                                     scale:scale
+                                                  declared:declared.label]];
+      }
+    } else if (_sceneLoaded && self.scene != nil && self.target != nil) {
+      for (PAGXRoleLayer* layer in [self.scene layersWithRole:PAGXLayerRoleHotspot]) {
+        if (![self.target isLayerVisible:layer]) {
+          continue;
+        }
+        CGRect bounds = [self.target globalLayoutBoundsOfLayer:layer];
+        if (CGRectIsNull(bounds) || CGRectIsEmpty(bounds)) {
+          continue;
+        }
+        CGRect island =
+            CGRectMake((bounds.origin.x - _displayOffsetX) / _displayZoom,
+                       (bounds.origin.y - _displayOffsetY) / _displayZoom,
+                       bounds.size.width / _displayZoom, bounds.size.height / _displayZoom);
+        NSString* declaredLabel = nil;
+        for (PAGXHotspotRect* declared in spec.hotspots) {
+          if ([declared.hotspotId isEqualToString:layer.layerId]) {
+            declaredLabel = declared.label;
+            break;
+          }
+        }
+        [hotspotElements addObject:[self elementForHotspot:layer.layerId
+                                                      rect:island
+                                                     scale:scale
+                                                  declared:declaredLabel]];
+      }
+    }
+  }
+  self.hotspotElements = hotspotElements;
+  NSMutableArray<id>* elements = [NSMutableArray arrayWithArray:hotspotElements];
+  for (UIView* view in self.slotViews.allValues) {
+    if (!view.hidden) {
+      [elements addObject:view];
+    }
+  }
+  self.accessibilityElements = elements;
+}
+
+- (id)elementForHotspot:(NSString*)hotspotId
+                   rect:(CGRect)rect
+                  scale:(CGFloat)scale
+               declared:(NSString*)declaredLabel {
+  PAGXHotspotAccessibilityElement* element =
+      [[PAGXHotspotAccessibilityElement alloc] initWithAccessibilityContainer:self];
+  element.hotspotId = hotspotId;
+  element.accessibilityIdentifier = hotspotId;
+  element.accessibilityLabel = [self labelForHotspot:hotspotId declared:declaredLabel];
+  element.accessibilityTraits = UIAccessibilityTraitButton;
+  element.accessibilityFrameInContainerSpace =
+      CGRectMake(rect.origin.x * scale, rect.origin.y * scale, rect.size.width * scale,
+                 rect.size.height * scale);
+  __weak PAGXView* weakSelf = self;
+  element.activateHandler = ^(NSString* identifier) {
+    PAGXView* strongSelf = weakSelf;
+    if (strongSelf != nil && strongSelf.onHotspot != nil) {
+      strongSelf.onHotspot(identifier);
+    }
+  };
+  return element;
+}
+
+- (NSString*)labelForHotspot:(NSString*)hotspotId declared:(NSString*)declaredLabel {
+  NSString* override = self.hotspotLabels[hotspotId];
+  if (override != nil) {
+    return override;
+  }
+  if (declaredLabel.length > 0) {
+    return [self resolvePlaceholders:declaredLabel];
+  }
+  return ActionNameOf(hotspotId);
+}
+
+- (NSString*)resolvePlaceholders:(NSString*)text {
+  NSMutableString* result = [NSMutableString string];
+  NSUInteger length = text.length;
+  NSUInteger index = 0;
+  while (index < length) {
+    unichar character = [text characterAtIndex:index];
+    if (character == '{') {
+      if (index + 1 < length && [text characterAtIndex:index + 1] == '{') {
+        [result appendString:@"{"];
+        index += 2;
+        continue;
+      }
+      NSRange closing = [text rangeOfString:@"}"
+                                    options:0
+                                      range:NSMakeRange(index + 1, length - index - 1)];
+      if (closing.location == NSNotFound) {
+        [result appendString:[text substringFromIndex:index]];
+        break;
+      }
+      NSString* field =
+          [text substringWithRange:NSMakeRange(index + 1, closing.location - index - 1)];
+      NSString* value = [self.scene.viewModel stringForName:field];
+      [result appendString:value != nil ? value : @""];
+      index = closing.location + 1;
+      continue;
+    }
+    if (character == '}' && index + 1 < length && [text characterAtIndex:index + 1] == '}') {
+      [result appendString:@"}"];
+      index += 2;
+      continue;
+    }
+    [result appendFormat:@"%C", character];
+    index++;
+  }
+  return result;
+}
+
+- (NSArray<id>*)testHotspotElements {
+  return self.hotspotElements;
 }
 
 - (void)setSlotView:(UIView*)view forName:(NSString*)name {
@@ -524,6 +702,7 @@ static NSNumber* _testFreezeProgress = nil;
     [self addSubview:view];
   }
   [self setNeedsLayout];
+  [self refreshAccessibility];
 }
 
 - (CGRect)slotIslandRectNamed:(NSString*)name {
@@ -592,10 +771,32 @@ static NSNumber* _testFreezeProgress = nil;
 }
 
 - (NSString*)hotspotIdAtPoint:(CGPoint)point {
-  if (_degraded || self.target == nil || [self pointInsideSlot:point]) {
+  if ([self pointInsideSlot:point]) {
+    return nil;
+  }
+  if (_degraded) {
+    return [self declaredHotspotIdAtPoint:point];
+  }
+  if (self.target == nil) {
     return nil;
   }
   return [self.target hitTestHotspotAtPoint:point].layerId;
+}
+
+- (NSString*)declaredHotspotIdAtPoint:(CGPoint)point {
+  PAGXSpec* spec = self.spec;
+  if (spec == nil || spec.size.width <= 0 || self.bounds.size.width <= 0) {
+    return nil;
+  }
+  CGFloat scale = self.bounds.size.width / spec.size.width;
+  for (PAGXHotspotRect* declared in spec.hotspots.reverseObjectEnumerator) {
+    CGRect rect = CGRectMake(declared.rect.origin.x * scale, declared.rect.origin.y * scale,
+                             declared.rect.size.width * scale, declared.rect.size.height * scale);
+    if (CGRectContainsPoint(rect, point)) {
+      return declared.hotspotId;
+    }
+  }
+  return nil;
 }
 
 - (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {

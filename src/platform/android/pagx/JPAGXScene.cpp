@@ -287,6 +287,20 @@ PAG_API void JNICALL Java_org_libpag_pagx_PAGXViewModel_nativeSetString(JNIEnv* 
   }
 }
 
+PAG_API jstring JNICALL Java_org_libpag_pagx_PAGXViewModel_nativeGetString(JNIEnv* env, jclass,
+                                                                           jlong nativeContext,
+                                                                           jstring name) {
+  auto handle = reinterpret_cast<pagx::PAGXViewModelHandle*>(nativeContext);
+  if (handle == nullptr || handle->viewModel == nullptr || name == nullptr) {
+    return nullptr;
+  }
+  auto property = handle->viewModel->propertyString(pag::SafeConvertToStdString(env, name));
+  if (property == nullptr) {
+    return nullptr;
+  }
+  return pag::SafeConvertToJString(env, property->value());
+}
+
 PAG_API void JNICALL Java_org_libpag_pagx_PAGXViewModel_nativeSetNumber(JNIEnv* env, jclass,
                                                                         jlong nativeContext,
                                                                         jstring name,

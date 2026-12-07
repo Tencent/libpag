@@ -369,6 +369,246 @@ int MaxChannelDiff(const uint8_t* first, const uint8_t* second) {
   [field resignFirstResponder];
 }
 
+- (void)testA11y {
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, RolesWidth, RolesHeight)];
+  view.contentScaleFactor = 1;
+  view.spec = [self hotspotsSpec];
+  NSMutableArray<NSString*>* tapped = [NSMutableArray array];
+  view.onHotspot = ^(NSString* hotspotId) {
+    [tapped addObject:hotspotId];
+  };
+  XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+  view.onFirstFrame = ^{
+    [firstFrame fulfill];
+  };
+  [self.hostView addSubview:view];
+  [self waitForExpectations:@[ firstFrame ] timeout:10];
+
+  NSArray<id>* elements = [self
+      awaitHotspotIds:@[ @"hs_claimCoupon", @"hs_openDetail", @"hs_left", @"hs_right" ]
+              inView:view];
+  XCTAssertEqual(4, elements.count);
+  for (id element in elements) {
+    XCTAssertTrue(([element accessibilityTraits] & UIAccessibilityTraitButton) != 0,
+                  @"The hotspot is not exposed as a button.");
+  }
+  XCTAssertEqualObjects(@"claimCoupon", [elements[0] accessibilityLabel]);
+  [self assertElement:elements[0] frame:CGRectMake(20, 40, 120, 48)];
+  [self assertElement:elements[1] frame:CGRectMake(200, 40, 120, 48)];
+  [self assertElement:elements[2] frame:CGRectMake(20, 140, 60, 40)];
+  [self assertElement:elements[3] frame:CGRectMake(80, 140, 60, 40)];
+
+  XCTAssertTrue([elements[1] accessibilityActivate]);
+  XCTAssertEqualObjects((@[ @"hs_openDetail" ]), tapped);
+
+  XCTAssertTrue([view setBoolean:NO forField:@"showClaim"]);
+  NSArray<id>* hidden =
+      [self awaitHotspotIds:@[ @"hs_openDetail", @"hs_left", @"hs_right" ] inView:view];
+  XCTAssertEqual(3, hidden.count);
+
+  // A slot view stays in the accessibility tree next to the hotspot elements.
+  PAGXView* slotHost = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, RolesWidth, RolesHeight)];
+  slotHost.contentScaleFactor = 1;
+  UIView* slotView = [[UIView alloc] initWithFrame:CGRectZero];
+  [slotHost setSlotView:slotView forName:SlotName];
+  slotHost.spec = [self slotsSpec];
+  XCTestExpectation* slotFirstFrame = [self expectationWithDescription:@"slot first frame"];
+  slotHost.onFirstFrame = ^{
+    [slotFirstFrame fulfill];
+  };
+  [self.hostView addSubview:slotHost];
+  [self waitForExpectations:@[ slotFirstFrame ] timeout:10];
+  NSArray<id>* slotElements = [self awaitHotspotIds:@[ @"hs_card" ] inView:slotHost];
+  XCTAssertEqual(1, slotElements.count);
+  XCTAssertTrue([slotHost.accessibilityElements containsObject:slotView],
+                @"The slot view is missing from the accessibility elements.");
+}
+
+- (void)testHotspotLabel {
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, RolesWidth, RolesHeight)];
+  view.contentScaleFactor = 1;
+  view.spec = [self labelsSpec];
+  XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+  view.onFirstFrame = ^{
+    [firstFrame fulfill];
+  };
+  [self.hostView addSubview:view];
+  [self waitForExpectations:@[ firstFrame ] timeout:10];
+
+  NSDictionary<NSString*, NSString*>* defaults = @{
+    @"hs_claimCoupon" : @"SAVE5 claim",
+    @"hs_openDetail" : @"Details",
+    @"hs_openCategory_waimai" : @"openCategory",
+    @"hs_literalBraces" : @"{couponTitle}"
+  };
+  XCTAssertEqualObjects(defaults, [self awaitHotspotLabels:defaults inView:view]);
+
+  XCTAssertTrue([view setString:@"SAVE10" forField:@"couponTitle"]);
+  NSDictionary<NSString*, NSString*>* updated = @{
+    @"hs_claimCoupon" : @"SAVE10 claim",
+    @"hs_openDetail" : @"Details",
+    @"hs_openCategory_waimai" : @"openCategory",
+    @"hs_literalBraces" : @"{couponTitle}"
+  };
+  XCTAssertEqualObjects(updated, [self awaitHotspotLabels:updated inView:view]);
+
+  [view setLabel:@"Open details" forHotspot:@"hs_openDetail"];
+  [view setLabel:@"Waimai" forHotspot:@"hs_openCategory_waimai"];
+  NSDictionary<NSString*, NSString*>* overridden = @{
+    @"hs_claimCoupon" : @"SAVE10 claim",
+    @"hs_openDetail" : @"Open details",
+    @"hs_openCategory_waimai" : @"Waimai",
+    @"hs_literalBraces" : @"{couponTitle}"
+  };
+  XCTAssertEqualObjects(overridden, [self awaitHotspotLabels:overridden inView:view]);
+}
+
+- (void)testDegradeRequires {
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, RolesWidth, RolesHeight)];
+  view.contentScaleFactor = 1;
+  NSMutableArray<NSString*>* errors = [NSMutableArray array];
+  NSMutableArray<NSString*>* tapped = [NSMutableArray array];
+  __block BOOL firstFrameDelivered = NO;
+  view.onError = ^(NSInteger code, NSString* message) {
+    [errors addObject:[NSString stringWithFormat:@"%ld:%@", (long)code, message]];
+  };
+  view.onFirstFrame = ^{
+    firstFrameDelivered = YES;
+  };
+  view.onHotspot = ^(NSString* hotspotId) {
+    [tapped addObject:hotspotId];
+  };
+  view.spec = [self degradedSpec];
+  [self.hostView addSubview:view];
+  [view layoutIfNeeded];
+  [NSThread sleepForTimeInterval:0.5];
+
+  XCTAssertEqual(1, errors.count);
+  XCTAssertTrue([errors[0] hasPrefix:@"2:"], @"Unexpected error: %@", errors[0]);
+  XCTAssertTrue([errors[0] containsString:@"futureFeature"]);
+  XCTAssertFalse(firstFrameDelivered, @"The degraded view drew a first frame.");
+  BOOL sawFallback = NO;
+  for (UIView* subview in view.subviews) {
+    if ([subview isKindOfClass:[UIImageView class]]) {
+      sawFallback = YES;
+      XCTAssertFalse(subview.hidden, @"The fallback image is not visible.");
+    }
+  }
+  XCTAssertTrue(sawFallback, @"The view has no fallback image.");
+
+  XCTAssertTrue([view testTouchBeganAtPoint:CGPointMake(50, 160) timestamp:0]);
+  XCTAssertTrue([view testTouchEndedAtPoint:CGPointMake(50, 160) timestamp:0.03]);
+  XCTAssertTrue([view testTouchBeganAtPoint:CGPointMake(260, 160) timestamp:0]);
+  XCTAssertTrue([view testTouchEndedAtPoint:CGPointMake(260, 160) timestamp:0.03]);
+  XCTAssertFalse([view testTouchBeganAtPoint:CGPointMake(ClaimCenterX, ClaimCenterY) timestamp:0]);
+  XCTAssertEqualObjects((@[ @"hs_claimCoupon", @"hs_openDetail" ]), tapped);
+
+  NSArray<id>* elements = [self awaitHotspotIds:@[ @"hs_claimCoupon", @"hs_openDetail" ] inView:view];
+  XCTAssertEqual(2, elements.count);
+  XCTAssertEqualObjects(@"Claim", [elements[0] accessibilityLabel]);
+  XCTAssertEqualObjects(@"openDetail", [elements[1] accessibilityLabel]);
+  [self assertElement:elements[0] frame:CGRectMake(20, 140, 60, 40)];
+  [self assertElement:elements[1] frame:CGRectMake(200, 140, 120, 40)];
+}
+
+- (PAGXSpec*)labelsSpec {
+  PAGXFallbackSlice* slice =
+      [[PAGXFallbackSlice alloc] initWithResource:@"labels.png"
+                                             rect:CGRectMake(0, 0, RolesWidth, RolesHeight)];
+  PAGXHotspotRect* claim = [[PAGXHotspotRect alloc] initWithId:@"hs_claimCoupon"
+                                                         rect:CGRectMake(20, 40, 120, 48)
+                                                        label:@"{couponTitle} claim"];
+  PAGXHotspotRect* detail = [[PAGXHotspotRect alloc] initWithId:@"hs_openDetail"
+                                                          rect:CGRectMake(200, 40, 120, 48)
+                                                         label:@"Details"];
+  PAGXHotspotRect* category = [[PAGXHotspotRect alloc] initWithId:@"hs_openCategory_waimai"
+                                                            rect:CGRectMake(20, 140, 120, 40)
+                                                           label:nil];
+  PAGXHotspotRect* literal = [[PAGXHotspotRect alloc] initWithId:@"hs_literalBraces"
+                                                           rect:CGRectMake(200, 140, 120, 40)
+                                                          label:@"{{couponTitle}}"];
+  return [[PAGXSpec alloc] initWithAsset:@"labels.pag"
+                            subdirectory:nil
+                                  bundle:[NSBundle bundleForClass:[PAGXViewTests class]]
+                                fallback:@[ slice ]
+                                    size:CGSizeMake(RolesWidth, RolesHeight)
+                                  scroll:PAGXScrollNone
+                                requires:[NSSet set]
+                                hotspots:@[ claim, detail, category, literal ]
+                                   slots:@[]
+                             themeFields:@{}
+  ];
+}
+
+- (PAGXSpec*)degradedSpec {
+  PAGXFallbackSlice* slice =
+      [[PAGXFallbackSlice alloc] initWithResource:@"hotspots.png"
+                                             rect:CGRectMake(0, 0, RolesWidth, RolesHeight)];
+  // The declared rectangles differ from the ones in the asset on purpose, so the test can check
+  // that a degraded view hits the rectangles of the spec instead of the scene.
+  PAGXHotspotRect* claim = [[PAGXHotspotRect alloc] initWithId:@"hs_claimCoupon"
+                                                         rect:CGRectMake(20, 140, 60, 40)
+                                                        label:@"Claim"];
+  PAGXHotspotRect* detail = [[PAGXHotspotRect alloc] initWithId:@"hs_openDetail"
+                                                          rect:CGRectMake(200, 140, 120, 40)
+                                                         label:nil];
+  return [[PAGXSpec alloc] initWithAsset:@"hotspots.pag"
+                            subdirectory:nil
+                                  bundle:[NSBundle bundleForClass:[PAGXViewTests class]]
+                                fallback:@[ slice ]
+                                    size:CGSizeMake(RolesWidth, RolesHeight)
+                                  scroll:PAGXScrollNone
+                                requires:[NSSet setWithObjects:@"viewModel", @"futureFeature", nil]
+                                hotspots:@[ claim, detail ]
+                                   slots:@[]
+                             themeFields:@{}
+  ];
+}
+
+- (NSArray<id>*)awaitHotspotIds:(NSArray<NSString*>*)expected inView:(PAGXView*)view {
+  NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:5];
+  NSArray<id>* elements = @[];
+  while ([deadline timeIntervalSinceNow] > 0) {
+    elements = [view testHotspotElements];
+    NSMutableArray<NSString*>* ids = [NSMutableArray array];
+    for (id element in elements) {
+      [ids addObject:[element accessibilityIdentifier]];
+    }
+    if ([ids isEqualToArray:expected]) {
+      return elements;
+    }
+    [NSThread sleepForTimeInterval:0.05];
+  }
+  return elements;
+}
+
+- (NSDictionary<NSString*, NSString*>*)awaitHotspotLabels:(NSDictionary<NSString*, NSString*>*)expected
+                                                   inView:(PAGXView*)view {
+  NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:5];
+  NSDictionary<NSString*, NSString*>* labels = @{};
+  while ([deadline timeIntervalSinceNow] > 0) {
+    NSMutableDictionary<NSString*, NSString*>* current = [NSMutableDictionary dictionary];
+    for (id element in [view testHotspotElements]) {
+      NSString* label = [element accessibilityLabel];
+      current[[element accessibilityIdentifier]] = label != nil ? label : @"";
+    }
+    labels = [current copy];
+    if ([labels isEqualToDictionary:expected]) {
+      return labels;
+    }
+    [NSThread sleepForTimeInterval:0.05];
+  }
+  return labels;
+}
+
+- (void)assertElement:(id)element frame:(CGRect)expected {
+  CGRect frame = [element accessibilityFrameInContainerSpace];
+  XCTAssertEqualWithAccuracy(frame.origin.x, expected.origin.x, 1.0);
+  XCTAssertEqualWithAccuracy(frame.origin.y, expected.origin.y, 1.0);
+  XCTAssertEqualWithAccuracy(frame.size.width, expected.size.width, 1.0);
+  XCTAssertEqualWithAccuracy(frame.size.height, expected.size.height, 1.0);
+}
+
 - (PAGXSpec*)hotspotsSpec {
   PAGXFallbackSlice* slice =
       [[PAGXFallbackSlice alloc] initWithResource:@"hotspots.png"

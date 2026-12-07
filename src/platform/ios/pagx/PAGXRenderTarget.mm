@@ -328,6 +328,22 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block,
   return completed ? result : nil;
 }
 
+- (BOOL)isLayerVisible:(PAGXRoleLayer*)layer {
+  if (layer == nil) {
+    return NO;
+  }
+  auto scene = _scene;
+  auto pagLayer = layer.pagLayer;
+  __block BOOL visible = NO;
+  auto completed = RunOnRenderQueueWithTimeout(^{
+    if (scene == nullptr || pagLayer == nullptr) {
+      return;
+    }
+    visible = scene->isLayerVisible(pagLayer) ? YES : NO;
+  });
+  return completed && visible;
+}
+
 - (nullable UIImage*)snapshotWithSize:(CGSize)size {
   if (size.width <= 0 || size.height <= 0) {
     return nil;

@@ -914,6 +914,21 @@ std::shared_ptr<PAGLayer> PAGScene::hitTestHotspot(float surfaceX, float surface
   return nullptr;
 }
 
+bool PAGScene::isLayerVisible(const std::shared_ptr<PAGLayer>& pagLayer) const {
+  if (pagLayer == nullptr || pagLayer->runtimeLayer == nullptr) {
+    return false;
+  }
+  auto scene = pagLayer->rootScene.lock();
+  if (scene.get() != this) {
+    return false;
+  }
+  auto* rootLayer = _rootComposition != nullptr ? _rootComposition->runtimeLayer.get() : nullptr;
+  if (rootLayer == nullptr) {
+    return false;
+  }
+  return IsVisibleUpToRoot(pagLayer->runtimeLayer.get(), rootLayer);
+}
+
 bool PAGScene::surfaceToRoot(float surfaceX, float surfaceY, float* rootX, float* rootY) const {
   if (rootX == nullptr || rootY == nullptr) {
     return false;

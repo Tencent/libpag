@@ -219,6 +219,28 @@ public final class PAGXRenderTarget {
     }
 
     /**
+     * Returns whether the given role layer is visible: the layer and all its ancestors up to the
+     * scene root are visible. Returns false if the query could not be completed.
+     */
+    boolean isLayerVisible(PAGXRoleLayer layer) {
+        final long handle = nativeContext;
+        if (handle == 0 || layer == null) {
+            return false;
+        }
+        final long layerHandle = layer.nativeHandle();
+        if (layerHandle == 0) {
+            return false;
+        }
+        Object result = PAGXRenderThread.postAndWaitQuery(new PAGXRenderThread.Task() {
+            @Override
+            public Object run() {
+                return nativeIsLayerVisible(handle, layerHandle);
+            }
+        });
+        return result instanceof Boolean && (Boolean) result;
+    }
+
+    /**
      * Renders the scene offscreen at the given size and returns the pixels, or null if rendering
      * failed.
      */
@@ -344,6 +366,8 @@ public final class PAGXRenderTarget {
     private static native RectF nativeGlobalLayoutBounds(long nativeContext, long layerContext);
 
     private static native PAGXRoleLayer nativeHitTestHotspot(long nativeContext, float x, float y);
+
+    private static native boolean nativeIsLayerVisible(long nativeContext, long layerContext);
 
     private static native Bitmap nativeSnapshot(long nativeContext, int width, int height);
 

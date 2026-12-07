@@ -176,6 +176,26 @@ public final class PAGXViewModel {
     }
 
     /**
+     * Returns the current value of a string property, or null if the property does not exist or is
+     * not a string. The value is read on the render thread, so it reflects the values written
+     * before this call.
+     */
+    public String getString(String name) {
+        if (!hasType(name, TYPE_STRING)) {
+            return null;
+        }
+        final long handle = nativeContext;
+        final String property = name;
+        Object result = PAGXRenderThread.postAndWaitQuery(new PAGXRenderThread.Task() {
+            @Override
+            public Object run() {
+                return nativeGetString(handle, property);
+            }
+        });
+        return result instanceof String ? (String) result : null;
+    }
+
+    /**
      * Returns the names of all properties declared by the document, in declaration order.
      */
     public String[] propertyNames() {
@@ -210,6 +230,8 @@ public final class PAGXViewModel {
     }
 
     private static native void nativeSetString(long nativeContext, String name, String value);
+
+    private static native String nativeGetString(long nativeContext, String name);
 
     private static native void nativeSetNumber(long nativeContext, String name, double value);
 

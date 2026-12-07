@@ -35,6 +35,8 @@
 
 namespace {
 
+constexpr int64_t QueryTimeoutMilliseconds = 50;
+
 int ToPAGXType(pagx::ViewModelPropertyType type) {
   switch (type) {
     case pagx::ViewModelPropertyType::String:
@@ -52,6 +54,21 @@ int ToPAGXType(pagx::ViewModelPropertyType type) {
     default:
       return 0;
   }
+}
+
+BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block) {
+  auto& runtime = pagx::PAGXRuntime::Get();
+  if (runtime.isRenderQueue()) {
+    block();
+    return YES;
+  }
+  dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+  dispatch_async(runtime.renderQueue(), ^{
+    block();
+    dispatch_semaphore_signal(semaphore);
+  });
+  auto timeout = dispatch_time(DISPATCH_TIME_NOW, QueryTimeoutMilliseconds * NSEC_PER_MSEC);
+  return dispatch_semaphore_wait(semaphore, timeout) == 0;
 }
 
 }  // namespace
@@ -94,6 +111,22 @@ int ToPAGXType(pagx::ViewModelPropertyType type) {
 
 - (NSArray<NSString*>*)propertyNames {
   return _propertyNames;
+}
+
+- (nullable NSString*)stringForName:(NSString*)name {
+  if (![self hasType:PAGXValueTypeString forName:name]) {
+    return nil;
+  }
+  auto viewModel = _viewModel;
+  auto propertyName = std::string(name.UTF8String);
+  __block NSString* result = nil;
+  auto completed = RunOnRenderQueueWithTimeout(^{
+    auto property = viewModel->propertyString(propertyName);
+    if (property != nullptr) {
+      result = [NSString stringWithUTF8String:property->value().c_str()];
+    }
+  });
+  return completed ? result : nil;
 }
 
 - (PAGXValueType)propertyTypeForName:(NSString*)name {

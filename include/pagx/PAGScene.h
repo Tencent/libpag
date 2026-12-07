@@ -252,6 +252,14 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
    */
   std::shared_ptr<PAGLayer> hitTestHotspot(float surfaceX, float surfaceY);
 
+  /**
+   * Returns whether the given layer is visible in the scene. A layer is visible only if it and all
+   * its ancestors up to the scene root are visible, which is the rule hitTestHotspot applies.
+   * Returns false if the layer is null or does not belong to this scene.
+   * @param layer a layer handle obtained from this scene (e.g. via getLayersByRole).
+   */
+  bool isLayerVisible(const std::shared_ptr<PAGLayer>& layer) const;
+
  private:
   PAGScene();
 

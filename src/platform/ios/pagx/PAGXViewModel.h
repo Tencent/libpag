@@ -70,6 +70,13 @@ PAG_API @interface PAGXViewModel : NSObject
 - (BOOL)fireTrigger:(NSString*)name;
 
 /**
+ * Returns the current value of a string property, or nil if the property does not exist or is not
+ * a string. The value is read on the render queue, so it reflects the values written before this
+ * call.
+ */
+- (nullable NSString*)stringForName:(NSString*)name NS_SWIFT_NAME(string(forName:));
+
+/**
  * The names of all properties in declaration order.
  */
 @property(nonatomic, readonly, copy) NSArray<NSString*>* propertyNames;
