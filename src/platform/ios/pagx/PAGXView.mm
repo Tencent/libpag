@@ -36,6 +36,26 @@ NSURL* ResolveResource(NSString* name, NSString* subdirectory, NSBundle* bundle)
   return [resolved URLForResource:name withExtension:nil subdirectory:subdirectory];
 }
 
+// UIKit exposes no touch slop and no long-press timeout, so the platform defaults of
+// UILongPressGestureRecognizer are used for both.
+CGFloat TouchSlopPoints() {
+  static CGFloat slop = 0;
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    slop = [[UILongPressGestureRecognizer alloc] init].allowableMovement;
+  });
+  return slop;
+}
+
+NSTimeInterval LongPressTimeout() {
+  static NSTimeInterval timeout = 0;
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    timeout = [[UILongPressGestureRecognizer alloc] init].minimumPressDuration;
+  });
+  return timeout;
+}
+
 }  // namespace
 
 /**
@@ -81,7 +101,16 @@ NSURL* ResolveResource(NSString* name, NSString* subdirectory, NSBundle* bundle)
   BOOL _firstFrameDelivered;
   BOOL _attached;
   BOOL _playing;
+  BOOL _sceneLoaded;
   CGSize _lastDrawableSize;
+  float _displayZoom;
+  float _displayOffsetX;
+  float _displayOffsetY;
+  NSString* _downHotspot;
+  BOOL _pressedReported;
+  BOOL _gestureCancelled;
+  CGPoint _downPoint;
+  NSTimeInterval _downTimestamp;
 }
 
 @property(nonatomic, strong, nullable) PAGXScene* scene;
@@ -89,6 +118,8 @@ NSURL* ResolveResource(NSString* name, NSString* subdirectory, NSBundle* bundle)
 @property(nonatomic, strong) PAGXViewRenderView* renderView;
 @property(nonatomic, strong) NSMutableArray<UIImageView*>* fallbackViews;
 @property(nonatomic, strong) NSMutableDictionary<NSString*, UIView*>* slotViews;
+@property(nonatomic, strong) NSMutableDictionary<NSString*, NSValue*>* resolvedSlotRects;
+@property(nonatomic, strong) NSMutableSet<NSString*>* warnedSlots;
 @property(nonatomic, strong) NSMutableDictionary<NSString*, PAGXViewPendingValue*>* pendingValues;
 @property(nonatomic, strong) NSMutableSet<NSString*>* explicitFields;
 
@@ -136,9 +167,12 @@ static NSNumber* _testFreezeProgress = nil;
 - (void)commonInit {
   _fallbackViews = [NSMutableArray array];
   _slotViews = [NSMutableDictionary dictionary];
+  _resolvedSlotRects = [NSMutableDictionary dictionary];
+  _warnedSlots = [NSMutableSet set];
   _pendingValues = [NSMutableDictionary dictionary];
   _explicitFields = [NSMutableSet set];
   _contentInsets = UIEdgeInsetsZero;
+  _displayZoom = 1;
   self.clipsToBounds = YES;
 
   _renderView = [[PAGXViewRenderView alloc] initWithFrame:self.bounds];
@@ -221,6 +255,7 @@ static NSNumber* _testFreezeProgress = nil;
 
 - (void)didLoadScene:(PAGXScene*)scene {
   self.scene = scene;
+  _sceneLoaded = YES;
   PAGXViewModel* viewModel = scene.viewModel;
   if (viewModel != nil) {
     for (NSString* name in self.pendingValues) {
@@ -235,6 +270,7 @@ static NSNumber* _testFreezeProgress = nil;
   [target setFirstFrameHandler:^{
     [weakSelf handleFirstFrame];
   }];
+  [self resolveSlotRects];
   NSNumber* freeze = [PAGXView testFreezeProgress];
   if (freeze != nil) {
     [target setPlaying:NO];
@@ -275,15 +311,15 @@ static NSNumber* _testFreezeProgress = nil;
     }
   }
   for (NSString* name in self.slotViews) {
-    PAGXSlotRect* rect = [self slotRectNamed:name];
     UIView* view = self.slotViews[name];
-    if (rect == nil) {
+    CGRect rect = [self slotIslandRectNamed:name];
+    if (CGRectIsNull(rect)) {
       view.hidden = YES;
       continue;
     }
     view.hidden = NO;
-    view.frame = CGRectMake(rect.rect.origin.x * scale, rect.rect.origin.y * scale,
-                            rect.rect.size.width * scale, rect.rect.size.height * scale);
+    view.frame = CGRectMake(rect.origin.x * scale, rect.origin.y * scale, rect.size.width * scale,
+                            rect.size.height * scale);
   }
   if (self.target != nil && !_attached && drawableSize.width > 0 && drawableSize.height > 0) {
     _attached = YES;
@@ -315,9 +351,12 @@ static NSNumber* _testFreezeProgress = nil;
     return;
   }
   CGFloat scale = self.bounds.size.width / spec.size.width;
-  [self.target setDisplayZoom:(float)(scale * self.contentScaleFactor)
-                      offsetX:0
-                      offsetY:0
+  _displayZoom = static_cast<float>(scale * self.contentScaleFactor);
+  _displayOffsetX = 0;
+  _displayOffsetY = 0;
+  [self.target setDisplayZoom:_displayZoom
+                      offsetX:_displayOffsetX
+                      offsetY:_displayOffsetY
                    renderMode:RenderModePartial];
 }
 
@@ -371,7 +410,13 @@ static NSNumber* _testFreezeProgress = nil;
   [_target releaseTarget];
   _target = nil;
   _attached = NO;
+  _sceneLoaded = NO;
   _lastDrawableSize = CGSizeZero;
+  _displayZoom = 1;
+  _displayOffsetX = 0;
+  _displayOffsetY = 0;
+  [self.resolvedSlotRects removeAllObjects];
+  [self.warnedSlots removeAllObjects];
   [_scene releaseScene];
   _scene = nil;
 }
@@ -481,13 +526,180 @@ static NSNumber* _testFreezeProgress = nil;
   [self setNeedsLayout];
 }
 
-- (PAGXSlotRect*)slotRectNamed:(NSString*)name {
+- (CGRect)slotIslandRectNamed:(NSString*)name {
   for (PAGXSlotRect* rect in self.spec.slots) {
-    if ([rect.name isEqualToString:name]) {
-      return rect;
+    if (![rect.name isEqualToString:name]) {
+      continue;
+    }
+    if (_sceneLoaded) {
+      NSValue* resolved = self.resolvedSlotRects[name];
+      if (resolved != nil) {
+        return resolved.CGRectValue;
+      }
+#if DEBUG
+      if (![self.warnedSlots containsObject:name]) {
+        [self.warnedSlots addObject:name];
+        NSLog(@"PAGXView: the scene has no slot layer named %@.", rect.slotId);
+      }
+#endif
+    }
+    return rect.rect;
+  }
+  return CGRectNull;
+}
+
+- (void)resolveSlotRects {
+  [self.resolvedSlotRects removeAllObjects];
+  PAGXSpec* spec = self.spec;
+  PAGXScene* scene = self.scene;
+  PAGXRenderTarget* target = self.target;
+  if (spec == nil || scene == nil || target == nil || spec.slots.count == 0) {
+    return;
+  }
+  NSArray<PAGXRoleLayer*>* layers = [scene layersWithRole:PAGXLayerRoleSlot];
+  for (PAGXSlotRect* declared in spec.slots) {
+    PAGXRoleLayer* layer = nil;
+    for (PAGXRoleLayer* candidate in layers) {
+      if ([candidate.layerId isEqualToString:declared.slotId]) {
+        layer = candidate;
+        break;
+      }
+    }
+    if (layer == nil) {
+      continue;
+    }
+    CGRect bounds = [target globalLayoutBoundsOfLayer:layer];
+    if (CGRectIsNull(bounds) || CGRectIsEmpty(bounds)) {
+      continue;
+    }
+    CGRect island = CGRectMake((bounds.origin.x - _displayOffsetX) / _displayZoom,
+                               (bounds.origin.y - _displayOffsetY) / _displayZoom,
+                               bounds.size.width / _displayZoom, bounds.size.height / _displayZoom);
+    self.resolvedSlotRects[declared.name] = [NSValue valueWithCGRect:island];
+  }
+}
+
+- (BOOL)pointInsideSlot:(CGPoint)point {
+  for (UIView* view in self.slotViews.allValues) {
+    if (view.hidden || view.bounds.size.width <= 0 || view.bounds.size.height <= 0) {
+      continue;
+    }
+    if (CGRectContainsPoint(view.frame, point)) {
+      return YES;
     }
   }
-  return nil;
+  return NO;
+}
+
+- (NSString*)hotspotIdAtPoint:(CGPoint)point {
+  if (_degraded || self.target == nil || [self pointInsideSlot:point]) {
+    return nil;
+  }
+  return [self.target hitTestHotspotAtPoint:point].layerId;
+}
+
+- (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+  UITouch* touch = [touches anyObject];
+  if (touch == nil || ![self testTouchBeganAtPoint:[touch locationInView:self]
+                                         timestamp:touch.timestamp]) {
+    [super touchesBegan:touches withEvent:event];
+  }
+}
+
+- (void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+  UITouch* touch = [touches anyObject];
+  if (touch == nil || _downHotspot == nil) {
+    [super touchesMoved:touches withEvent:event];
+    return;
+  }
+  [self testTouchMovedToPoint:[touch locationInView:self] timestamp:touch.timestamp];
+}
+
+- (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+  UITouch* touch = [touches anyObject];
+  if (touch == nil || ![self testTouchEndedAtPoint:[touch locationInView:self]
+                                         timestamp:touch.timestamp]) {
+    [super touchesEnded:touches withEvent:event];
+  }
+}
+
+- (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+  [self testTouchCancelled];
+  [super touchesCancelled:touches withEvent:event];
+}
+
+- (BOOL)testTouchBeganAtPoint:(CGPoint)point timestamp:(NSTimeInterval)timestamp {
+  NSString* hotspotId = [self hotspotIdAtPoint:point];
+  _downHotspot = hotspotId;
+  _pressedReported = hotspotId != nil;
+  _gestureCancelled = NO;
+  _downPoint = point;
+  _downTimestamp = timestamp;
+  if (hotspotId != nil && self.onHotspotPressed != nil) {
+    self.onHotspotPressed(hotspotId, YES);
+  }
+  return hotspotId != nil;
+}
+
+- (void)testTouchMovedToPoint:(CGPoint)point timestamp:(NSTimeInterval)timestamp {
+  NSString* hotspotId = _downHotspot;
+  if (hotspotId == nil) {
+    return;
+  }
+  [self cancelGestureIfNeeded:hotspotId point:point timestamp:timestamp];
+}
+
+- (BOOL)testTouchEndedAtPoint:(CGPoint)point timestamp:(NSTimeInterval)timestamp {
+  NSString* hotspotId = _downHotspot;
+  _downHotspot = nil;
+  if (hotspotId == nil) {
+    return NO;
+  }
+  [self cancelGestureIfNeeded:hotspotId point:point timestamp:timestamp];
+  if (_pressedReported) {
+    _pressedReported = NO;
+    if (self.onHotspotPressed != nil) {
+      self.onHotspotPressed(hotspotId, NO);
+    }
+  }
+  if (!_gestureCancelled && [[self hotspotIdAtPoint:point] isEqualToString:hotspotId]) {
+    if (self.onHotspot != nil) {
+      self.onHotspot(hotspotId);
+    }
+  }
+  return YES;
+}
+
+- (void)testTouchCancelled {
+  NSString* hotspotId = _downHotspot;
+  _downHotspot = nil;
+  if (hotspotId != nil && _pressedReported) {
+    _pressedReported = NO;
+    if (self.onHotspotPressed != nil) {
+      self.onHotspotPressed(hotspotId, NO);
+    }
+  }
+}
+
+- (void)cancelGestureIfNeeded:(NSString*)hotspotId
+                        point:(CGPoint)point
+                    timestamp:(NSTimeInterval)timestamp {
+  if (_gestureCancelled) {
+    return;
+  }
+  CGFloat dx = point.x - _downPoint.x;
+  CGFloat dy = point.y - _downPoint.y;
+  CGFloat slop = TouchSlopPoints();
+  if (dx * dx + dy * dy <= slop * slop && timestamp - _downTimestamp <= LongPressTimeout()) {
+    return;
+  }
+  _gestureCancelled = YES;
+  if (_pressedReported) {
+    _pressedReported = NO;
+    if (self.onHotspotPressed != nil) {
+      self.onHotspotPressed(hotspotId, NO);
+    }
+  }
 }
 
 - (void)play {

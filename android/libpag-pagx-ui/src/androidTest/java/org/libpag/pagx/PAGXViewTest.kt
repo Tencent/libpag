@@ -18,13 +18,21 @@
 
 package org.libpag.pagx
 
+import android.app.Instrumentation
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Rect
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.TextureView
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import androidx.test.core.app.ActivityScenario
@@ -46,6 +54,29 @@ class PAGXViewTest {
         private const val BASIC_WIDTH = 375
         private const val BASIC_HEIGHT = 200
         private const val VALUES_SIZE = 160
+        private const val ROLES_WIDTH = 375
+        private const val ROLES_HEIGHT = 200
+        private const val SLOTS_VIEW_WIDTH = 750
+        private const val SLOTS_VIEW_HEIGHT = 400
+        private const val SLOT_NAME = "redeemInput"
+        private const val SLOT_ID = "slot_redeemInput"
+
+        // Role rectangles of the samples, as reported by the pagx command line tool.
+        private const val CLAIM_CENTER_X = 80f
+        private const val CLAIM_CENTER_Y = 64f
+        private const val DETAIL_CENTER_X = 260f
+        private const val DETAIL_CENTER_Y = 64f
+        private const val EMPTY_X = 300f
+        private const val EMPTY_Y = 160f
+        private const val LEFT_EDGE_X = 79f
+        private const val RIGHT_EDGE_X = 81f
+        private const val PAIR_Y = 160f
+        private const val SLOT_X = 36f
+        private const val SLOT_Y = 72f
+        private const val SLOT_WIDTH = 303f
+        private const val SLOT_HEIGHT = 44f
+        private const val CARD_LABEL_X = 180f
+        private const val CARD_LABEL_Y = 48f
 
         @BeforeClass
         @JvmStatic
@@ -136,6 +167,320 @@ class PAGXViewTest {
             assertTrue("The string field did not update the text.",
                 countVisible(rendered, 80, 120) > countVisible(fallback, 80, 120))
         }
+    }
+
+    @Test
+    fun hotspot_tap() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val firstFrame = CountDownLatch(1)
+        val tapped = ArrayList<String>()
+        val pressed = ArrayList<String>()
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            var view: PAGXView? = null
+            scenario.onActivity { activity ->
+                val pagxView = PAGXView(viewContext)
+                pagxView.setSpec(hotspotsSpec())
+                pagxView.setOnFirstFrameListener { firstFrame.countDown() }
+                pagxView.setOnHotspotListener { id -> tapped.add(id) }
+                pagxView.setOnHotspotPressedListener { id, isPressed ->
+                    pressed.add(id + ":" + isPressed)
+                }
+                activity.content.addView(pagxView, FrameLayout.LayoutParams(ROLES_WIDTH, ROLES_HEIGHT))
+                view = pagxView
+            }
+            assertTrue("The first frame was not drawn.", firstFrame.await(10, TimeUnit.SECONDS))
+            val slop = ViewConfiguration.get(viewContext).scaledTouchSlop.toFloat()
+            val longPressTimeout = ViewConfiguration.getLongPressTimeout().toLong()
+            var pressedAfterSlideMove: List<String>? = null
+            instrumentation.runOnMainSync {
+                val pagxView = view!!
+                tap(pagxView, CLAIM_CENTER_X, CLAIM_CENTER_Y)
+                tap(pagxView, DETAIL_CENTER_X, DETAIL_CENTER_Y)
+                tap(pagxView, EMPTY_X, EMPTY_Y)
+                val slideX = CLAIM_CENTER_X - 50f
+                dispatchTouch(pagxView, MotionEvent.ACTION_DOWN, slideX, CLAIM_CENTER_Y, 0L, 0L)
+                dispatchTouch(
+                    pagxView, MotionEvent.ACTION_MOVE, slideX + slop + 1f, CLAIM_CENTER_Y, 0L, 20L
+                )
+                pressedAfterSlideMove = ArrayList(pressed)
+                dispatchTouch(
+                    pagxView, MotionEvent.ACTION_UP, slideX + slop + 1f, CLAIM_CENTER_Y, 0L, 40L
+                )
+                slide(pagxView, LEFT_EDGE_X, PAIR_Y, RIGHT_EDGE_X - LEFT_EDGE_X, 0f)
+                hold(pagxView, DETAIL_CENTER_X, DETAIL_CENTER_Y, longPressTimeout + 200L)
+            }
+            assertEquals(
+                listOf(
+                    "hs_claimCoupon:true", "hs_claimCoupon:false",
+                    "hs_openDetail:true", "hs_openDetail:false",
+                    "hs_claimCoupon:true", "hs_claimCoupon:false"
+                ),
+                pressedAfterSlideMove
+            )
+            assertEquals(listOf("hs_claimCoupon", "hs_openDetail"), tapped)
+            assertEquals(
+                listOf(
+                    "hs_claimCoupon:true", "hs_claimCoupon:false",
+                    "hs_openDetail:true", "hs_openDetail:false",
+                    "hs_claimCoupon:true", "hs_claimCoupon:false",
+                    "hs_left:true", "hs_left:false",
+                    "hs_openDetail:true", "hs_openDetail:false"
+                ),
+                pressed
+            )
+        }
+    }
+
+    @Test
+    fun hotspot_hidden() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val firstFrame = CountDownLatch(1)
+        val tapped = ArrayList<String>()
+        val pressed = ArrayList<String>()
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            var view: PAGXView? = null
+            scenario.onActivity { activity ->
+                val pagxView = PAGXView(viewContext)
+                pagxView.setSpec(hotspotsSpec())
+                pagxView.setOnFirstFrameListener { firstFrame.countDown() }
+                pagxView.setOnHotspotListener { id -> tapped.add(id) }
+                pagxView.setOnHotspotPressedListener { id, isPressed ->
+                    pressed.add(id + ":" + isPressed)
+                }
+                activity.content.addView(pagxView, FrameLayout.LayoutParams(ROLES_WIDTH, ROLES_HEIGHT))
+                view = pagxView
+            }
+            assertTrue("The first frame was not drawn.", firstFrame.await(10, TimeUnit.SECONDS))
+            instrumentation.runOnMainSync {
+                val pagxView = view!!
+                tap(pagxView, CLAIM_CENTER_X, CLAIM_CENTER_Y)
+                pagxView.setValue(PAGXKey.boolean("showClaim"), false)
+                tap(pagxView, CLAIM_CENTER_X, CLAIM_CENTER_Y)
+                pagxView.setValue(PAGXKey.boolean("showClaim"), true)
+                tap(pagxView, CLAIM_CENTER_X, CLAIM_CENTER_Y)
+            }
+            assertEquals(listOf("hs_claimCoupon", "hs_claimCoupon"), tapped)
+            assertEquals(
+                listOf(
+                    "hs_claimCoupon:true", "hs_claimCoupon:false",
+                    "hs_claimCoupon:true", "hs_claimCoupon:false"
+                ),
+                pressed
+            )
+        }
+    }
+
+    @Test
+    fun slot_layout() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val firstFrame = CountDownLatch(1)
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            var view: PAGXView? = null
+            var slotView: View? = null
+            scenario.onActivity { activity ->
+                val pagxView = PAGXView(viewContext)
+                val slot = View(viewContext)
+                pagxView.setSlotView(SLOT_NAME, slot)
+                pagxView.setSpec(slotsSpec())
+                pagxView.setOnFirstFrameListener { firstFrame.countDown() }
+                activity.content.addView(
+                    pagxView,
+                    FrameLayout.LayoutParams(SLOTS_VIEW_WIDTH, SLOTS_VIEW_HEIGHT)
+                )
+                view = pagxView
+                slotView = slot
+            }
+            assertTrue("The first frame was not drawn.", firstFrame.await(10, TimeUnit.SECONDS))
+            val scale = SLOTS_VIEW_WIDTH.toFloat() / ROLES_WIDTH
+            val frame = awaitSlotFrame(
+                instrumentation, slotView!!,
+                SLOT_X * scale, SLOT_Y * scale, SLOT_WIDTH * scale, SLOT_HEIGHT * scale
+            )
+            assertEquals("Unexpected slot left.", SLOT_X * scale, frame.left.toFloat(), 1f)
+            assertEquals("Unexpected slot top.", SLOT_Y * scale, frame.top.toFloat(), 1f)
+            assertEquals("Unexpected slot width.", SLOT_WIDTH * scale, frame.width().toFloat(), 1f)
+            assertEquals("Unexpected slot height.", SLOT_HEIGHT * scale, frame.height().toFloat(), 1f)
+            scenario.onActivity {
+                assertEquals(View.VISIBLE, slotView!!.visibility)
+                assertEquals(SLOTS_VIEW_WIDTH, view!!.width)
+            }
+        }
+    }
+
+    @Test
+    fun slot_touch() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val firstFrame = CountDownLatch(1)
+        val tapped = ArrayList<String>()
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            var view: PAGXView? = null
+            var input: EditText? = null
+            scenario.onActivity { activity ->
+                val pagxView = PAGXView(viewContext)
+                val editText = EditText(viewContext)
+                pagxView.setSlotView(SLOT_NAME, editText)
+                pagxView.setSpec(slotsSpec())
+                pagxView.setOnFirstFrameListener { firstFrame.countDown() }
+                pagxView.setOnHotspotListener { id -> tapped.add(id) }
+                activity.content.addView(pagxView, FrameLayout.LayoutParams(ROLES_WIDTH, ROLES_HEIGHT))
+                view = pagxView
+                input = editText
+            }
+            assertTrue("The first frame was not drawn.", firstFrame.await(10, TimeUnit.SECONDS))
+            val frame = awaitSlotFrame(
+                instrumentation, input!!, SLOT_X, SLOT_Y, SLOT_WIDTH, SLOT_HEIGHT
+            )
+            assertEquals("Unexpected slot left.", SLOT_X, frame.left.toFloat(), 1f)
+            assertEquals("Unexpected slot top.", SLOT_Y, frame.top.toFloat(), 1f)
+            instrumentation.runOnMainSync {
+                tap(view!!, SLOT_X + 20f, SLOT_Y + 20f)
+            }
+            instrumentation.waitForIdleSync()
+            assertTrue("The input in the slot did not take focus.", input!!.isFocused)
+            assertEquals(emptyList<String>(), tapped)
+            type(instrumentation, "abc")
+            assertEquals("abc", input!!.text.toString())
+            instrumentation.runOnMainSync {
+                tap(view!!, CARD_LABEL_X, CARD_LABEL_Y)
+            }
+            instrumentation.waitForIdleSync()
+            assertEquals(listOf("hs_card"), tapped)
+            instrumentation.runOnMainSync {
+                val manager = viewContext.getSystemService(Context.INPUT_METHOD_SERVICE)
+                    as InputMethodManager
+                manager.showSoftInput(input!!, 0)
+            }
+            instrumentation.waitForIdleSync()
+            val afterKeyboard = awaitSlotFrame(
+                instrumentation, input!!, SLOT_X, SLOT_Y, SLOT_WIDTH, SLOT_HEIGHT
+            )
+            assertEquals("The slot moved when the keyboard appeared.",
+                SLOT_X, afterKeyboard.left.toFloat(), 1f)
+            assertEquals("The slot moved when the keyboard appeared.",
+                SLOT_Y, afterKeyboard.top.toFloat(), 1f)
+            assertEquals("The slot changed size when the keyboard appeared.",
+                SLOT_WIDTH, afterKeyboard.width().toFloat(), 1f)
+            assertEquals("The slot changed size when the keyboard appeared.",
+                SLOT_HEIGHT, afterKeyboard.height().toFloat(), 1f)
+            scenario.onActivity {
+                assertEquals(ROLES_WIDTH, view!!.width)
+                assertEquals(ROLES_HEIGHT, view!!.height)
+            }
+            // A slot view that does not handle touches still keeps the hotspot out of the slot area.
+            val plainSlot = View(viewContext)
+            instrumentation.runOnMainSync {
+                view!!.setSlotView(SLOT_NAME, plainSlot)
+            }
+            val plainFrame = awaitSlotFrame(
+                instrumentation, plainSlot, SLOT_X, SLOT_Y, SLOT_WIDTH, SLOT_HEIGHT
+            )
+            assertEquals("Unexpected slot left.", SLOT_X, plainFrame.left.toFloat(), 1f)
+            assertEquals("Unexpected slot top.", SLOT_Y, plainFrame.top.toFloat(), 1f)
+            instrumentation.runOnMainSync {
+                tap(view!!, SLOT_X + 20f, SLOT_Y + 20f)
+            }
+            instrumentation.waitForIdleSync()
+            assertEquals(listOf("hs_card"), tapped)
+        }
+    }
+
+    private fun hotspotsSpec(): PAGXSpec {
+        return PAGXSpec(
+            asset = "hotspots.pag",
+            fallback = listOf(
+                PAGXFallbackSlice("hotspots.png", 0f, 0f, ROLES_WIDTH.toFloat(), ROLES_HEIGHT.toFloat())
+            ),
+            size = PAGXSize(ROLES_WIDTH.toFloat(), ROLES_HEIGHT.toFloat()),
+            hotspots = listOf(
+                PAGXHotspotRect("hs_claimCoupon", 20f, 40f, 120f, 48f),
+                PAGXHotspotRect("hs_openDetail", 200f, 40f, 120f, 48f),
+                PAGXHotspotRect("hs_left", 20f, 140f, 60f, 40f),
+                PAGXHotspotRect("hs_right", 80f, 140f, 60f, 40f)
+            )
+        )
+    }
+
+    private fun slotsSpec(): PAGXSpec {
+        return PAGXSpec(
+            asset = "slots.pag",
+            fallback = listOf(
+                PAGXFallbackSlice("slots.png", 0f, 0f, ROLES_WIDTH.toFloat(), ROLES_HEIGHT.toFloat())
+            ),
+            size = PAGXSize(ROLES_WIDTH.toFloat(), ROLES_HEIGHT.toFloat()),
+            hotspots = listOf(PAGXHotspotRect("hs_card", 20f, 20f, 335f, 120f)),
+            // The declared rectangle differs from the asset on purpose, so the tests can check that
+            // the scene takes over once it is loaded.
+            slots = listOf(PAGXSlotRect(SLOT_ID, SLOT_NAME, 0f, 0f, 10f, 10f))
+        )
+    }
+
+    private fun tap(view: View, x: Float, y: Float) {
+        dispatchTouch(view, MotionEvent.ACTION_DOWN, x, y, 0L, 0L)
+        dispatchTouch(view, MotionEvent.ACTION_UP, x, y, 0L, 30L)
+    }
+
+    // Injected key events are dropped when they arrive back to back on the emulator, so each
+    // character is sent on its own and given time to reach the input connection.
+    private fun type(instrumentation: Instrumentation, text: String) {
+        for (character in text) {
+            val keyCode = KeyEvent.keyCodeFromString("KEYCODE_" + character.uppercaseChar())
+            instrumentation.sendKeySync(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
+            instrumentation.sendKeySync(KeyEvent(KeyEvent.ACTION_UP, keyCode))
+            instrumentation.waitForIdleSync()
+            Thread.sleep(100)
+        }
+    }
+
+    private fun slide(view: View, x: Float, y: Float, dx: Float, dy: Float) {
+        dispatchTouch(view, MotionEvent.ACTION_DOWN, x, y, 0L, 0L)
+        dispatchTouch(view, MotionEvent.ACTION_MOVE, x + dx, y + dy, 0L, 20L)
+        dispatchTouch(view, MotionEvent.ACTION_UP, x + dx, y + dy, 0L, 40L)
+    }
+
+    private fun hold(view: View, x: Float, y: Float, duration: Long) {
+        dispatchTouch(view, MotionEvent.ACTION_DOWN, x, y, 0L, 0L)
+        dispatchTouch(view, MotionEvent.ACTION_UP, x, y, 0L, duration)
+    }
+
+    private fun dispatchTouch(
+        view: View,
+        action: Int,
+        x: Float,
+        y: Float,
+        downTime: Long,
+        eventTime: Long
+    ) {
+        val event = MotionEvent.obtain(downTime, eventTime, action, x, y, 0)
+        view.dispatchTouchEvent(event)
+        event.recycle()
+    }
+
+    private fun awaitSlotFrame(
+        instrumentation: Instrumentation,
+        slotView: View,
+        left: Float,
+        top: Float,
+        width: Float,
+        height: Float
+    ): Rect {
+        val deadline = System.currentTimeMillis() + 5000
+        var frame = Rect()
+        while (System.currentTimeMillis() < deadline) {
+            instrumentation.runOnMainSync {
+                frame = Rect(slotView.left, slotView.top, slotView.right, slotView.bottom)
+            }
+            if (abs(frame.left - left) <= 1f && abs(frame.top - top) <= 1f &&
+                abs(frame.width() - width) <= 1f && abs(frame.height() - height) <= 1f
+            ) {
+                return frame
+            }
+            Thread.sleep(50)
+        }
+        return frame
     }
 
     private fun basicSpec(): PAGXSpec {

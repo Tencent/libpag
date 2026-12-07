@@ -24,11 +24,28 @@
 NS_ASSUME_NONNULL_BEGIN
 
 /**
- * Test-only access to the last drawable handed to the renderer. Not part of the framework API.
+ * Test-only access to the last drawable handed to the renderer and to the touch handling of the
+ * view, which cannot be driven with synthetic UITouch objects. Not part of the framework API.
  */
 @interface PAGXView (Testing)
 
 - (nullable id<CAMetalDrawable>)testLastDrawable;
+
+/**
+ * Feeds one touch down at the given point in the view's coordinates. Returns YES when the touch
+ * belongs to a hotspot.
+ */
+- (BOOL)testTouchBeganAtPoint:(CGPoint)point timestamp:(NSTimeInterval)timestamp;
+
+- (void)testTouchMovedToPoint:(CGPoint)point timestamp:(NSTimeInterval)timestamp;
+
+/**
+ * Feeds one touch up at the given point in the view's coordinates. Returns YES when the touch
+ * belongs to a hotspot.
+ */
+- (BOOL)testTouchEndedAtPoint:(CGPoint)point timestamp:(NSTimeInterval)timestamp;
+
+- (void)testTouchCancelled;
 
 @end
 

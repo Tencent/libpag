@@ -23,6 +23,7 @@ import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.graphics.RectF
 import android.os.Handler
 import android.os.Looper
 import android.util.AttributeSet
@@ -30,6 +31,7 @@ import android.util.Log
 import android.view.MotionEvent
 import android.view.TextureView
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.widget.ImageView
 import java.io.IOException
@@ -76,6 +78,8 @@ class PAGXView @JvmOverloads constructor(
     private val fallbackViews = ArrayList<ImageView>()
     internal val textureView = TextureView(context)
     private val slotViews = HashMap<String, View>()
+    private val resolvedSlotRects = HashMap<String, RectF>()
+    private val warnedSlots = HashSet<String>()
     private val pendingValues = LinkedHashMap<String, PendingValue>()
     private val explicitFields = HashSet<String>()
 
@@ -84,11 +88,20 @@ class PAGXView @JvmOverloads constructor(
     private var target: PAGXRenderTarget? = null
     private var loadGeneration = 0
     private var degraded = false
+    private var sceneLoaded = false
     private var attached = false
     private var firstFrameDelivered = false
-    private var pressedHotspot: String? = null
     private var playing = false
     private var playbackProgress = 0.0
+    private var displayZoom = 1f
+    private var displayOffsetX = 0f
+    private var displayOffsetY = 0f
+    private var downHotspot: String? = null
+    private var pressedReported = false
+    private var gestureCancelled = false
+    private var downX = 0f
+    private var downY = 0f
+    private var downEventTime = 0L
 
     private var firstFrameListener: (() -> Unit)? = null
     private var errorListener: ((code: Int, message: String) -> Unit)? = null
@@ -344,15 +357,15 @@ class PAGXView @JvmOverloads constructor(
                     View.MeasureSpec.makeMeasureSpec(max(0, (slice.height * pointScale).roundToInt()), View.MeasureSpec.EXACTLY))
             }
             for ((name, view) in slotViews) {
-                val rect = spec.slots.firstOrNull { it.name == name }
+                val rect = slotRect(name)
                 if (rect == null) {
                     view.visibility = GONE
                     continue
                 }
                 view.visibility = VISIBLE
                 measureChild(view,
-                    View.MeasureSpec.makeMeasureSpec(max(0, (rect.width * pointScale).roundToInt()), View.MeasureSpec.EXACTLY),
-                    View.MeasureSpec.makeMeasureSpec(max(0, (rect.height * pointScale).roundToInt()), View.MeasureSpec.EXACTLY))
+                    View.MeasureSpec.makeMeasureSpec(max(0, (rect.width() * pointScale).roundToInt()), View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(max(0, (rect.height() * pointScale).roundToInt()), View.MeasureSpec.EXACTLY))
             }
         }
     }
@@ -376,12 +389,12 @@ class PAGXView @JvmOverloads constructor(
                 )
             }
             for ((name, view) in slotViews) {
-                val rect = spec.slots.firstOrNull { it.name == name } ?: continue
+                val rect = slotRect(name) ?: continue
                 view.layout(
-                    (rect.x * pointScale).roundToInt(),
-                    (rect.y * pointScale).roundToInt(),
-                    ((rect.x + rect.width) * pointScale).roundToInt(),
-                    ((rect.y + rect.height) * pointScale).roundToInt()
+                    (rect.left * pointScale).roundToInt(),
+                    (rect.top * pointScale).roundToInt(),
+                    (rect.right * pointScale).roundToInt(),
+                    (rect.bottom * pointScale).roundToInt()
                 )
             }
         }
@@ -416,45 +429,135 @@ class PAGXView @JvmOverloads constructor(
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        return when (event.actionMasked) {
+        when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                pressedHotspot = hitTest(event.x, event.y)?.id()
-                val id = pressedHotspot
-                if (id != null) {
-                    hotspotPressedListener?.invoke(id, true)
+                val hit = hitTest(event.x, event.y)?.id()
+                downHotspot = hit
+                pressedReported = hit != null
+                gestureCancelled = false
+                downX = event.x
+                downY = event.y
+                downEventTime = event.eventTime
+                if (hit != null) {
+                    hotspotPressedListener?.invoke(hit, true)
                 }
-                id != null
+                return hit != null
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val id = downHotspot ?: return false
+                cancelGestureIfNeeded(id, event.x, event.y, event.eventTime)
+                return true
             }
             MotionEvent.ACTION_UP -> {
-                val id = pressedHotspot
-                pressedHotspot = null
+                val id = downHotspot
+                downHotspot = null
                 if (id == null) {
-                    false
-                } else {
-                    hotspotPressedListener?.invoke(id, false)
-                    if (hitTest(event.x, event.y)?.id() == id) {
-                        hotspotListener?.invoke(id)
-                    }
-                    true
+                    return false
                 }
+                cancelGestureIfNeeded(id, event.x, event.y, event.eventTime)
+                if (pressedReported) {
+                    pressedReported = false
+                    hotspotPressedListener?.invoke(id, false)
+                }
+                if (!gestureCancelled && hitTest(event.x, event.y)?.id() == id) {
+                    hotspotListener?.invoke(id)
+                }
+                return true
             }
             MotionEvent.ACTION_CANCEL -> {
-                val id = pressedHotspot
-                pressedHotspot = null
-                if (id != null) {
+                val id = downHotspot
+                downHotspot = null
+                if (id != null && pressedReported) {
+                    pressedReported = false
                     hotspotPressedListener?.invoke(id, false)
                 }
-                id != null
+                return id != null
             }
-            else -> super.onTouchEvent(event)
+            else -> return downHotspot != null
         }
     }
 
+    private fun cancelGestureIfNeeded(id: String, x: Float, y: Float, eventTime: Long) {
+        if (gestureCancelled || !exceedsTapLimits(x, y, eventTime)) {
+            return
+        }
+        gestureCancelled = true
+        if (pressedReported) {
+            pressedReported = false
+            hotspotPressedListener?.invoke(id, false)
+        }
+    }
+
+    private fun exceedsTapLimits(x: Float, y: Float, eventTime: Long): Boolean {
+        val slop = ViewConfiguration.get(context).scaledTouchSlop
+        val dx = x - downX
+        val dy = y - downY
+        if (dx * dx + dy * dy > slop * slop) {
+            return true
+        }
+        return eventTime - downEventTime > ViewConfiguration.getLongPressTimeout()
+    }
+
     private fun hitTest(x: Float, y: Float): PAGXRoleLayer? {
-        if (degraded) {
+        if (degraded || isInsideSlot(x, y)) {
             return null
         }
         return target?.hitTestHotspot(x, y)
+    }
+
+    private fun isInsideSlot(x: Float, y: Float): Boolean {
+        for (view in slotViews.values) {
+            if (view.visibility != VISIBLE || view.width <= 0 || view.height <= 0) {
+                continue
+            }
+            if (x >= view.left && x <= view.right && y >= view.top && y <= view.bottom) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun slotRect(name: String): RectF? {
+        val declared = spec?.slots?.firstOrNull { it.name == name } ?: return null
+        if (sceneLoaded) {
+            val resolved = resolvedSlotRects[name]
+            if (resolved != null) {
+                return resolved
+            }
+            if (isDebuggable() && warnedSlots.add(name)) {
+                Log.w(TAG, "The scene has no slot layer named " + declared.id + ".")
+            }
+        }
+        return RectF(
+            declared.x,
+            declared.y,
+            declared.x + declared.width,
+            declared.y + declared.height
+        )
+    }
+
+    private fun resolveSlotRects() {
+        resolvedSlotRects.clear()
+        val spec = this.spec ?: return
+        val scene = this.scene ?: return
+        val target = this.target ?: return
+        if (spec.slots.isEmpty()) {
+            return
+        }
+        val layers = scene.layersByRole(PAGXRoleLayer.SLOT)
+        for (declared in spec.slots) {
+            val layer = layers.firstOrNull { it.id() == declared.id } ?: continue
+            val bounds = target.globalLayoutBounds(layer) ?: continue
+            if (bounds.width() <= 0f || bounds.height() <= 0f) {
+                continue
+            }
+            resolvedSlotRects[declared.name] = RectF(
+                (bounds.left - displayOffsetX) / displayZoom,
+                (bounds.top - displayOffsetY) / displayZoom,
+                (bounds.right - displayOffsetX) / displayZoom,
+                (bounds.bottom - displayOffsetY) / displayZoom
+            )
+        }
     }
 
     private fun buildFallback(spec: PAGXSpec) {
@@ -522,6 +625,7 @@ class PAGXView @JvmOverloads constructor(
 
     private fun onSceneLoaded(scene: PAGXScene) {
         this.scene = scene
+        sceneLoaded = true
         val viewModel = scene.viewModel()
         if (viewModel != null) {
             for ((name, pending) in pendingValues) {
@@ -534,6 +638,7 @@ class PAGXView @JvmOverloads constructor(
         created.setFirstFrameListener(Runnable {
             onFirstFrame()
         })
+        resolveSlotRects()
         val freezeProgress = testFreezeProgress
         if (freezeProgress != null) {
             created.setPlaying(false)
@@ -542,6 +647,7 @@ class PAGXView @JvmOverloads constructor(
             created.setPlaying(playing)
             created.setProgress(playbackProgress)
         }
+        requestLayout()
         if (textureView.isAvailable) {
             attachTarget()
         }
@@ -579,7 +685,10 @@ class PAGXView @JvmOverloads constructor(
         }
         val density = resources.displayMetrics.density
         val scale = width.toFloat() / density / spec.size.width
-        target.setDisplay(scale * density, 0f, 0f, RENDER_MODE_PARTIAL)
+        displayZoom = scale * density
+        displayOffsetX = 0f
+        displayOffsetY = 0f
+        target.setDisplay(displayZoom, displayOffsetX, displayOffsetY, RENDER_MODE_PARTIAL)
     }
 
     private fun releaseLoadedScene() {
@@ -588,6 +697,12 @@ class PAGXView @JvmOverloads constructor(
         target = null
         scene?.release()
         scene = null
+        sceneLoaded = false
+        displayZoom = 1f
+        displayOffsetX = 0f
+        displayOffsetY = 0f
+        resolvedSlotRects.clear()
+        warnedSlots.clear()
     }
 
     private fun onFirstFrame() {

@@ -30,6 +30,30 @@ namespace {
 constexpr int BasicWidth = 375;
 constexpr int BasicHeight = 200;
 constexpr int ValuesSize = 160;
+constexpr int RolesWidth = 375;
+constexpr int RolesHeight = 200;
+constexpr int SlotsViewWidth = 750;
+constexpr int SlotsViewHeight = 400;
+
+// Role rectangles of the samples, as reported by the pagx command line tool.
+constexpr float ClaimCenterX = 80;
+constexpr float ClaimCenterY = 64;
+constexpr float DetailCenterX = 260;
+constexpr float DetailCenterY = 64;
+constexpr float EmptyX = 300;
+constexpr float EmptyY = 160;
+constexpr float LeftEdgeX = 79;
+constexpr float RightEdgeX = 81;
+constexpr float PairY = 160;
+constexpr float SlotX = 36;
+constexpr float SlotY = 72;
+constexpr float SlotWidth = 303;
+constexpr float SlotHeight = 44;
+constexpr float CardLabelX = 180;
+constexpr float CardLabelY = 48;
+
+NSString* const SlotName = @"redeemInput";
+NSString* const SlotId = @"slot_redeemInput";
 
 int MaxChannelDiff(const uint8_t* first, const uint8_t* second) {
   int result = 0;
@@ -167,6 +191,254 @@ int MaxChannelDiff(const uint8_t* first, const uint8_t* second) {
   XCTAssertTrue([self visibleCount:rendered top:80 bottom:120] >
                     [self visibleCount:defaultImage top:80 bottom:120],
                 @"The string field did not update the text.");
+}
+
+- (void)testHotspotTap {
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, RolesWidth, RolesHeight)];
+  view.contentScaleFactor = 1;
+  view.spec = [self hotspotsSpec];
+  NSMutableArray<NSString*>* tapped = [NSMutableArray array];
+  NSMutableArray<NSString*>* pressed = [NSMutableArray array];
+  view.onHotspot = ^(NSString* hotspotId) {
+    [tapped addObject:hotspotId];
+  };
+  view.onHotspotPressed = ^(NSString* hotspotId, BOOL isPressed) {
+    [pressed addObject:[NSString stringWithFormat:@"%@:%@", hotspotId, isPressed ? @"YES" : @"NO"]];
+  };
+  XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+  view.onFirstFrame = ^{
+    [firstFrame fulfill];
+  };
+  [self.hostView addSubview:view];
+  [self waitForExpectations:@[ firstFrame ] timeout:10];
+
+  XCTAssertTrue([view testTouchBeganAtPoint:CGPointMake(ClaimCenterX, ClaimCenterY) timestamp:0]);
+  XCTAssertTrue([view testTouchEndedAtPoint:CGPointMake(ClaimCenterX, ClaimCenterY) timestamp:0.03]);
+  XCTAssertTrue([view testTouchBeganAtPoint:CGPointMake(DetailCenterX, DetailCenterY) timestamp:0]);
+  XCTAssertTrue([view testTouchEndedAtPoint:CGPointMake(DetailCenterX, DetailCenterY) timestamp:0.03]);
+  XCTAssertFalse([view testTouchBeganAtPoint:CGPointMake(EmptyX, EmptyY) timestamp:0]);
+  XCTAssertFalse([view testTouchEndedAtPoint:CGPointMake(EmptyX, EmptyY) timestamp:0.03]);
+
+  UILongPressGestureRecognizer* platformDefaults = [[UILongPressGestureRecognizer alloc] init];
+  CGFloat slop = platformDefaults.allowableMovement;
+  NSTimeInterval longPressTimeout = platformDefaults.minimumPressDuration;
+  CGPoint slideStart = CGPointMake(ClaimCenterX - 50, ClaimCenterY);
+  CGPoint slideEnd = CGPointMake(slideStart.x + slop + 1, slideStart.y);
+  XCTAssertTrue([view testTouchBeganAtPoint:slideStart timestamp:0]);
+  [view testTouchMovedToPoint:slideEnd timestamp:0.02];
+  XCTAssertEqualObjects(
+      (@[
+        @"hs_claimCoupon:YES", @"hs_claimCoupon:NO", @"hs_openDetail:YES", @"hs_openDetail:NO",
+        @"hs_claimCoupon:YES", @"hs_claimCoupon:NO"
+      ]),
+      pressed);
+  XCTAssertTrue([view testTouchEndedAtPoint:slideEnd timestamp:0.04]);
+
+  XCTAssertTrue([view testTouchBeganAtPoint:CGPointMake(LeftEdgeX, PairY) timestamp:0]);
+  [view testTouchMovedToPoint:CGPointMake(RightEdgeX, PairY) timestamp:0.02];
+  XCTAssertTrue([view testTouchEndedAtPoint:CGPointMake(RightEdgeX, PairY) timestamp:0.04]);
+
+  XCTAssertTrue([view testTouchBeganAtPoint:CGPointMake(DetailCenterX, DetailCenterY) timestamp:0]);
+  XCTAssertTrue([view testTouchEndedAtPoint:CGPointMake(DetailCenterX, DetailCenterY)
+                                  timestamp:longPressTimeout + 0.2]);
+
+  XCTAssertEqualObjects((@[ @"hs_claimCoupon", @"hs_openDetail" ]), tapped);
+  XCTAssertEqualObjects(
+      (@[
+        @"hs_claimCoupon:YES", @"hs_claimCoupon:NO", @"hs_openDetail:YES", @"hs_openDetail:NO",
+        @"hs_claimCoupon:YES", @"hs_claimCoupon:NO", @"hs_left:YES", @"hs_left:NO",
+        @"hs_openDetail:YES", @"hs_openDetail:NO"
+      ]),
+      pressed);
+}
+
+- (void)testHotspotHidden {
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, RolesWidth, RolesHeight)];
+  view.contentScaleFactor = 1;
+  view.spec = [self hotspotsSpec];
+  NSMutableArray<NSString*>* tapped = [NSMutableArray array];
+  NSMutableArray<NSString*>* pressed = [NSMutableArray array];
+  view.onHotspot = ^(NSString* hotspotId) {
+    [tapped addObject:hotspotId];
+  };
+  view.onHotspotPressed = ^(NSString* hotspotId, BOOL isPressed) {
+    [pressed addObject:[NSString stringWithFormat:@"%@:%@", hotspotId, isPressed ? @"YES" : @"NO"]];
+  };
+  XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+  view.onFirstFrame = ^{
+    [firstFrame fulfill];
+  };
+  [self.hostView addSubview:view];
+  [self waitForExpectations:@[ firstFrame ] timeout:10];
+
+  XCTAssertTrue([view setBoolean:YES forField:@"showClaim"]);
+  XCTAssertTrue([view testTouchBeganAtPoint:CGPointMake(ClaimCenterX, ClaimCenterY) timestamp:0]);
+  XCTAssertTrue([view testTouchEndedAtPoint:CGPointMake(ClaimCenterX, ClaimCenterY) timestamp:0.03]);
+  XCTAssertTrue([view setBoolean:NO forField:@"showClaim"]);
+  XCTAssertFalse([view testTouchBeganAtPoint:CGPointMake(ClaimCenterX, ClaimCenterY) timestamp:0]);
+  XCTAssertFalse([view testTouchEndedAtPoint:CGPointMake(ClaimCenterX, ClaimCenterY) timestamp:0.03]);
+  XCTAssertTrue([view setBoolean:YES forField:@"showClaim"]);
+  XCTAssertTrue([view testTouchBeganAtPoint:CGPointMake(ClaimCenterX, ClaimCenterY) timestamp:0]);
+  XCTAssertTrue([view testTouchEndedAtPoint:CGPointMake(ClaimCenterX, ClaimCenterY) timestamp:0.03]);
+
+  XCTAssertEqualObjects((@[ @"hs_claimCoupon", @"hs_claimCoupon" ]), tapped);
+  XCTAssertEqualObjects(
+      (@[ @"hs_claimCoupon:YES", @"hs_claimCoupon:NO", @"hs_claimCoupon:YES", @"hs_claimCoupon:NO" ]),
+      pressed);
+}
+
+- (void)testSlotLayout {
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, SlotsViewWidth, SlotsViewHeight)];
+  view.contentScaleFactor = 1;
+  UIView* slotView = [[UIView alloc] initWithFrame:CGRectZero];
+  [view setSlotView:slotView forName:SlotName];
+  view.spec = [self slotsSpec];
+  XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+  view.onFirstFrame = ^{
+    [firstFrame fulfill];
+  };
+  [self.hostView addSubview:view];
+  [self waitForExpectations:@[ firstFrame ] timeout:10];
+
+  CGFloat scale = SlotsViewWidth / static_cast<CGFloat>(RolesWidth);
+  CGRect expected = CGRectMake(SlotX * scale, SlotY * scale, SlotWidth * scale, SlotHeight * scale);
+  CGRect frame = [self awaitSlotFrame:slotView inView:view expected:expected];
+  XCTAssertEqualWithAccuracy(frame.origin.x, expected.origin.x, 1.0);
+  XCTAssertEqualWithAccuracy(frame.origin.y, expected.origin.y, 1.0);
+  XCTAssertEqualWithAccuracy(frame.size.width, expected.size.width, 1.0);
+  XCTAssertEqualWithAccuracy(frame.size.height, expected.size.height, 1.0);
+  XCTAssertFalse(slotView.hidden);
+  XCTAssertEqualWithAccuracy(view.bounds.size.width, SlotsViewWidth, 0.5);
+}
+
+- (void)testSlotTouch {
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, RolesWidth, RolesHeight)];
+  view.contentScaleFactor = 1;
+  UITextField* field = [[UITextField alloc] initWithFrame:CGRectZero];
+  field.borderStyle = UITextBorderStyleRoundedRect;
+  [view setSlotView:field forName:SlotName];
+  view.spec = [self slotsSpec];
+  NSMutableArray<NSString*>* tapped = [NSMutableArray array];
+  view.onHotspot = ^(NSString* hotspotId) {
+    [tapped addObject:hotspotId];
+  };
+  XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+  view.onFirstFrame = ^{
+    [firstFrame fulfill];
+  };
+  [self.hostView addSubview:view];
+  [self waitForExpectations:@[ firstFrame ] timeout:10];
+
+  CGRect expected = CGRectMake(SlotX, SlotY, SlotWidth, SlotHeight);
+  CGRect frame = [self awaitSlotFrame:field inView:view expected:expected];
+  XCTAssertEqualWithAccuracy(frame.origin.x, expected.origin.x, 1.0);
+  XCTAssertEqualWithAccuracy(frame.origin.y, expected.origin.y, 1.0);
+
+  CGPoint inSlot = CGPointMake(SlotX + 20, SlotY + 20);
+  UIView* hit = [view hitTest:inSlot withEvent:nil];
+  XCTAssertTrue(hit == field || [hit isDescendantOfView:field],
+                @"The slot view does not receive touches inside the slot.");
+  XCTAssertFalse([view testTouchBeganAtPoint:inSlot timestamp:0]);
+  XCTAssertFalse([view testTouchEndedAtPoint:inSlot timestamp:0.03]);
+
+  XCTAssertTrue([field becomeFirstResponder]);
+  [field insertText:@"abc"];
+  XCTAssertEqualObjects(@"abc", field.text);
+
+  XCTAssertTrue([view testTouchBeganAtPoint:CGPointMake(CardLabelX, CardLabelY) timestamp:0]);
+  XCTAssertTrue([view testTouchEndedAtPoint:CGPointMake(CardLabelX, CardLabelY) timestamp:0.03]);
+  XCTAssertEqualObjects((@[ @"hs_card" ]), tapped);
+
+  CGRect afterKeyboard = field.frame;
+  XCTAssertEqualWithAccuracy(afterKeyboard.origin.x, expected.origin.x, 1.0);
+  XCTAssertEqualWithAccuracy(afterKeyboard.origin.y, expected.origin.y, 1.0);
+  XCTAssertEqualWithAccuracy(afterKeyboard.size.width, expected.size.width, 1.0);
+  XCTAssertEqualWithAccuracy(afterKeyboard.size.height, expected.size.height, 1.0);
+  XCTAssertEqualWithAccuracy(view.bounds.size.width, RolesWidth, 0.5);
+  XCTAssertEqualWithAccuracy(view.bounds.size.height, RolesHeight, 0.5);
+
+  // A slot view that does not handle touches still keeps the hotspot out of the slot area.
+  UIView* plainSlot = [[UIView alloc] initWithFrame:CGRectZero];
+  [view setSlotView:plainSlot forName:SlotName];
+  CGRect plainFrame = [self awaitSlotFrame:plainSlot inView:view expected:expected];
+  XCTAssertEqualWithAccuracy(plainFrame.origin.x, expected.origin.x, 1.0);
+  XCTAssertEqualWithAccuracy(plainFrame.origin.y, expected.origin.y, 1.0);
+  XCTAssertFalse([view testTouchBeganAtPoint:inSlot timestamp:0]);
+  XCTAssertFalse([view testTouchEndedAtPoint:inSlot timestamp:0.03]);
+  XCTAssertEqualObjects((@[ @"hs_card" ]), tapped);
+  [field resignFirstResponder];
+}
+
+- (PAGXSpec*)hotspotsSpec {
+  PAGXFallbackSlice* slice =
+      [[PAGXFallbackSlice alloc] initWithResource:@"hotspots.png"
+                                             rect:CGRectMake(0, 0, RolesWidth, RolesHeight)];
+  PAGXHotspotRect* claim = [[PAGXHotspotRect alloc] initWithId:@"hs_claimCoupon"
+                                                         rect:CGRectMake(20, 40, 120, 48)
+                                                        label:nil];
+  PAGXHotspotRect* detail = [[PAGXHotspotRect alloc] initWithId:@"hs_openDetail"
+                                                          rect:CGRectMake(200, 40, 120, 48)
+                                                         label:nil];
+  PAGXHotspotRect* left = [[PAGXHotspotRect alloc] initWithId:@"hs_left"
+                                                        rect:CGRectMake(20, 140, 60, 40)
+                                                       label:nil];
+  PAGXHotspotRect* right = [[PAGXHotspotRect alloc] initWithId:@"hs_right"
+                                                         rect:CGRectMake(80, 140, 60, 40)
+                                                        label:nil];
+  return [[PAGXSpec alloc] initWithAsset:@"hotspots.pag"
+                            subdirectory:nil
+                                  bundle:[NSBundle bundleForClass:[PAGXViewTests class]]
+                                fallback:@[ slice ]
+                                    size:CGSizeMake(RolesWidth, RolesHeight)
+                                  scroll:PAGXScrollNone
+                                requires:[NSSet set]
+                                hotspots:@[ claim, detail, left, right ]
+                                   slots:@[]
+                             themeFields:@{}
+  ];
+}
+
+- (PAGXSpec*)slotsSpec {
+  PAGXFallbackSlice* slice =
+      [[PAGXFallbackSlice alloc] initWithResource:@"slots.png"
+                                             rect:CGRectMake(0, 0, RolesWidth, RolesHeight)];
+  PAGXHotspotRect* card = [[PAGXHotspotRect alloc] initWithId:@"hs_card"
+                                                        rect:CGRectMake(20, 20, 335, 120)
+                                                       label:nil];
+  // The declared rectangle differs from the asset on purpose, so the tests can check that the
+  // scene takes over once it is loaded.
+  PAGXSlotRect* slot = [[PAGXSlotRect alloc] initWithId:SlotId
+                                                  name:SlotName
+                                                  rect:CGRectMake(0, 0, 10, 10)];
+  return [[PAGXSpec alloc] initWithAsset:@"slots.pag"
+                            subdirectory:nil
+                                  bundle:[NSBundle bundleForClass:[PAGXViewTests class]]
+                                fallback:@[ slice ]
+                                    size:CGSizeMake(RolesWidth, RolesHeight)
+                                  scroll:PAGXScrollNone
+                                requires:[NSSet set]
+                                hotspots:@[ card ]
+                                   slots:@[ slot ]
+                             themeFields:@{}
+  ];
+}
+
+- (CGRect)awaitSlotFrame:(UIView*)slotView inView:(PAGXView*)view expected:(CGRect)expected {
+  NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:5];
+  CGRect frame = slotView.frame;
+  while ([deadline timeIntervalSinceNow] > 0) {
+    [view setNeedsLayout];
+    [view layoutIfNeeded];
+    frame = slotView.frame;
+    if (fabs(frame.origin.x - expected.origin.x) <= 1.0 &&
+        fabs(frame.origin.y - expected.origin.y) <= 1.0 &&
+        fabs(frame.size.width - expected.size.width) <= 1.0 &&
+        fabs(frame.size.height - expected.size.height) <= 1.0) {
+      break;
+    }
+    [NSThread sleepForTimeInterval:0.05];
+  }
+  return frame;
 }
 
 - (PAGXSpec*)basicSpec {

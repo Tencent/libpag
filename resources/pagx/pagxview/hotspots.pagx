@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Two hotspot layers over plain buttons, plus an area without any hotspot. The first
+     hotspot is hidden when the "showClaim" property is false, so the tests can check that
+     a hidden hotspot no longer receives taps. -->
+<pagx width="375" height="200" viewModel="@vm">
+  <Resources>
+    <ViewModel id="vm">
+      <Property name="showClaim" type="boolean" default="true"/>
+    </ViewModel>
+  </Resources>
+  <Layer id="background" width="375" height="200">
+    <Rectangle width="375" height="200"/>
+    <Fill color="#FFFFFF"/>
+  </Layer>
+  <Layer id="claimButton" left="20" top="40" width="120" height="48">
+    <Rectangle width="120" height="48" roundness="8"/>
+    <Fill color="#2D6CDF"/>
+  </Layer>
+  <Layer id="hs_claimCoupon" role="hotspot" left="20" top="40" width="120" height="48"/>
+  <Layer id="detailButton" left="200" top="40" width="120" height="48">
+    <Rectangle width="120" height="48" roundness="8"/>
+    <Fill color="#34C759"/>
+  </Layer>
+  <Layer id="hs_openDetail" role="hotspot" left="200" top="40" width="120" height="48"/>
+  <Layer id="footer" left="20" top="140" width="335" height="40">
+    <Rectangle width="335" height="40"/>
+    <Fill color="#F4F4F4"/>
+  </Layer>
+  <Layer id="hs_left" role="hotspot" left="20" top="140" width="60" height="40"/>
+  <Layer id="hs_right" role="hotspot" left="80" top="140" width="60" height="40"/>
+  <DataBind source="$vm.showClaim" target="@hs_claimCoupon" channel="visible"/>
+</pagx>
