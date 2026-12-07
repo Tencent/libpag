@@ -140,7 +140,6 @@ using html_animation::FilterChannelSlot;
 using html_animation::FindBundleElementsForNode;
 using html_animation::FindElementEnd;
 using html_animation::FindEnclosingSvgStart;
-using html_animation::FindMaskPathMatrix;
 using html_animation::FindRoundCornerShapes;
 using html_animation::FormatPercent;
 using html_animation::GenerateUnusedNodeId;

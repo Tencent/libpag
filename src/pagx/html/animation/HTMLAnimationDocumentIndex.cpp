@@ -273,6 +273,7 @@ bool FindRoundCornerShapesInElements(const std::vector<Element*>& elements,
 
 }  // namespace
 
+// Returns the matrix that maps the mask path's own coordinates into the masked element's space.
 bool FindMaskPathMatrix(const Layer* layer, const Path* target, const Matrix& parent, int depth,
                         Matrix& out) {
   if (layer == nullptr || depth >= HTMLWriterContext::MAX_RECURSION_DEPTH) {
