@@ -22,7 +22,6 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
-#include "pagx/SystemFonts.h"
 #include "pagx/nodes/ColorStop.h"
 #include "pagx/nodes/Ellipse.h"
 #include "pagx/nodes/Fill.h"
@@ -2570,51 +2569,6 @@ static std::string NativeRunText(const std::vector<const NativeTextLine*>& lines
   return text;
 }
 
-static bool NativeTypefaceMatches(const tgfx::GlyphRun& run, const std::string& text) {
-  auto typeface = run.font.getTypeface();
-  if (typeface == nullptr) {
-    return false;
-  }
-  const auto family = typeface->fontFamily();
-  const auto style = typeface->fontStyle();
-  if (family.empty() || (style != "Regular" && style != "Normal" && style != "Roman" &&
-                         style != "Book" && style != "Bold" && style != "Italic" &&
-                         style != "Bold Italic" && style != "Oblique" && style != "Bold Oblique")) {
-    return false;
-  }
-  // The viewer resolves a face the same way the source layout did, including the on-disk fallback
-  // used when the platform font manager has no direct name lookup for the family.
-  auto viewerTypeface = SystemFonts::ResolveTypeface(family, style);
-  if (viewerTypeface == nullptr ||
-      !SystemFonts::FontNamesMatch(family, viewerTypeface->fontFamily())) {
-    return false;
-  }
-  tgfx::Font viewerFont(viewerTypeface, run.font.getSize());
-  // Both sides synthesize faux weight and slant from the same base face, so the outline and
-  // advance comparison must apply the same flags.
-  viewerFont.setFauxBold(run.font.isFauxBold());
-  viewerFont.setFauxItalic(run.font.isFauxItalic());
-  const auto* cursor = text.data();
-  const auto* end = cursor + text.size();
-  for (size_t index = 0; index < run.glyphCount; index++) {
-    auto character = tgfx::UTF::NextUTF8(&cursor, end);
-    if (character < 0 || viewerTypeface->getGlyphID(character) != run.glyphs[index] ||
-        typeface->getGlyphID(character) != run.glyphs[index]) {
-      return false;
-    }
-    tgfx::Path sourcePath = {};
-    tgfx::Path viewerPath = {};
-    bool sourceOutline = run.font.getPath(run.glyphs[index], &sourcePath);
-    bool viewerOutline = viewerFont.getPath(run.glyphs[index], &viewerPath);
-    if (sourceOutline != viewerOutline || sourcePath != viewerPath ||
-        (!sourceOutline && character != ' ' && character != '\t') ||
-        run.font.getAdvance(run.glyphs[index]) != viewerFont.getAdvance(run.glyphs[index])) {
-      return false;
-    }
-  }
-  return cursor == end;
-}
-
 bool SVGPreparedEmitter::canEmitNativeText(const tgfx::VectorDrawOp& op, size_t paintIndex,
                                            size_t glyphIndex, const tgfx::GlyphRun& run) const {
   TextGlyphParams state = {};
@@ -2627,6 +2581,11 @@ bool SVGPreparedEmitter::canEmitNativeText(const tgfx::VectorDrawOp& op, size_t 
   if (ok) {
     return false;
   }
+  // Native text needs the authored string and its font family; without them the laid-out glyphs
+  // are the only source. A client that explicitly selected Native owns the font-fallback tradeoff.
+  if (authored == nullptr || authored->fontFamily.empty()) {
+    return false;
+  }
   std::vector<NativeTextLine> lines = {};
   std::vector<const NativeTextLine*> covered = {};
   SplitNativeLines(state.text, &lines);
@@ -2634,7 +2593,18 @@ bool SVGPreparedEmitter::canEmitNativeText(const tgfx::VectorDrawOp& op, size_t 
     return false;
   }
   auto runText = NativeRunText(covered);
-  if (!NativeTypefaceMatches(run, runText)) {
+  // A readable <text> pins one character per glyph; ligatures or decomposed runs must keep the
+  // laid-out glyph output instead.
+  const auto* cursor = runText.data();
+  const auto* end = runText.data() + runText.size();
+  size_t characterCount = 0;
+  while (cursor < end) {
+    if (tgfx::UTF::NextUTF8(&cursor, end) < 0) {
+      return false;
+    }
+    characterCount++;
+  }
+  if (characterCount != run.glyphCount) {
     return false;
   }
   const auto& paint = op.paints[paintIndex];
@@ -2645,26 +2615,6 @@ bool SVGPreparedEmitter::canEmitNativeText(const tgfx::VectorDrawOp& op, size_t 
       std::isfinite(options.animation.maxPositionError) && options.animation.maxPositionError > 0
           ? options.animation.maxPositionError
           : 0.25f;
-  // An embedded or externally supplied face is not installed in the viewer, so a readable string
-  // would be reshaped with a different typeface. Such content must use the Fidelity glyph output.
-  auto typeface = run.font.getTypeface();
-  if (typeface != nullptr && frame != nullptr) {
-    for (const auto& instance : frame->instances) {
-      if (instance == nullptr || instance->instancePath != instancePath) {
-        continue;
-      }
-      auto font = instance->actors.authorFonts.find(typeface.get());
-      if (font == instance->actors.authorFonts.end()) {
-        continue;
-      }
-      const auto* resource = font->second;
-      if (resource != nullptr && (!resource->glyphs.empty() || !resource->file.empty()) &&
-          !options.allowNativeTextWithEmbeddedFont) {
-        return false;
-      }
-      break;
-    }
-  }
   auto origin = GlyphMatrix(run, 0);
   if (origin.getScaleX() != 1 || origin.getScaleY() != 1 || origin.getSkewX() != 0 ||
       origin.getSkewY() != 0) {
@@ -3203,6 +3153,10 @@ bool SVGPreparedEmitter::emitGlyphs(XMLBuilder& out, const tgfx::VectorDrawOp& o
             "Fidelity glyphs are emitted.",
             "text-native-fallback", SVGDiagnosticAction::Approximated,
             authoredElement(op.sourceTag));
+      } else {
+        addWarning(
+            "No authored text/font family and no glyph outline are available for this run.",
+            "text-unavailable", SVGDiagnosticAction::Rejected, authoredElement(op.sourceTag));
       }
     }
     if (nativeText || canEmitTextRun(op, paintIndex, glyphIndex, run)) {
