@@ -33,6 +33,12 @@ namespace html_animation {
 void AppendStopTimingFunction(const BundleChannelSet& chSet, Frame t, std::string& decls);
 
 /**
+ * True when the emitted stops declare a property besides the stop's own timing function: a stop with
+ * an empty body would not carry the rule and is dropped by the compiler.
+ */
+bool StopsDeclareSomething(const std::string& stops);
+
+/**
  * Emits the `@keyframes` body of one bundle: the boundary stops, the pinned hold frames, the samples a
  * mixed-easing rule needs and each stop's declarations in time order. `outNeedsZeroOrigin` and
  * `outMovesExtent` collect the element-level consequences of the stops, and `outSampled` reports that

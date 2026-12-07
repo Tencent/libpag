@@ -69,17 +69,6 @@ bool ResidualWrapperAvailable(
   return it != facts.end() && it->second.tagName == "div" && it->second.inlineAbsolute;
 }
 
-bool StopsDeclareSomething(const std::string& stops) {
-  size_t pos = 0;
-  while ((pos = stops.find("{ ", pos)) != std::string::npos) {
-    pos += 2;
-    if (pos < stops.size() && stops[pos] != ';') {
-      return true;
-    }
-  }
-  return false;
-}
-
 // Mounts that share a timeline (duration, frame rate, loop mode, offset, scope and play state) are
 // grouped before bundling. Two separate animations driving one element each produced their own rule,
 // and two rules that both write `transform` do not compose: CSS keeps the last one, so a slide and a
@@ -336,28 +325,13 @@ bool CompileMaskBundle(CompileContext& c, const MountGroup& group, const DomTarg
   return true;
 }
 
-bool CompileRuleForElement(CompileContext& c, const MountGroup& group,
-                           const DomTargetBundle& bundle, const BundleChannelSet& chSet,
-                           const BundleElement& element, const RulePlan& plan,
-                           const MixedLayoutCache* mixedLayout, bool singleRule,
-                           MountGroupOutput& out, bool& needsZeroOrigin, bool& movesExtent) {
-  const auto* anim = group.animation;
-  const BundleChannelSet& ruleSet = plan.channels;
-  const BundleTimingInfo& ruleTiming = plan.timing;
-  // `groupOpacity=false` means the runtime multiplies the alpha into every child, not into one group
-  // surface: two overlapping children at 0.5 composite to 0.75 that way and to 0.5 through a
-  // container opacity. The opacity half of the rule therefore reaches the paints inside the layer
-  // instead of the layer itself. A rule that writes nothing but `opacity` is the alpha half; with an
-  // empty rest group it is the only thing the bundle drives.
-  const auto* alphaHost =
-      bundle.primaryHost != nullptr && bundle.primaryHost->nodeType() == NodeType::Layer
-          ? static_cast<const Layer*>(bundle.primaryHost)
-          : nullptr;
-  // A `groupOpacity=false` layer multiplies its alpha into every paint, not into one group surface:
-  // two overlapping paints at 0.5 composite to 0.75 that way and to 0.5 through a container opacity.
-  // The rule therefore publishes the registered variable the paints read, which keeps one rule for
-  // the layer and needs no selector to find them.
-  BundleChannelSet stopSet = ruleSet;
+// Whether a bundle drives any key of its own. `Skip` means it has nothing to compile (no key inside
+// its window), `Failed` carries an error the context already recorded.
+enum class BundlePlan { Skip, Ready, Failed };
+
+bool PrepareRuleChannels(CompileContext& c, const DomTargetBundle& bundle,
+                         const BundleElement& element, const BundleChannelSet& ruleSet,
+                         const Layer* alphaHost, BundleChannelSet& stopSet) {
   const bool emitsPaint = (stopSet.propertyGroups & 2) != 0;
   const bool drivesTrim =
       emitsPaint && (stopSet.trimStartCh != nullptr || stopSet.trimEndCh != nullptr ||
@@ -407,18 +381,65 @@ bool CompileRuleForElement(CompileContext& c, const MountGroup& group,
       c.edits.fadeVariableNames.insert(fadeNameIt->second);
     }
   }
+  return true;
+}
+
+// A pure translation becomes per-channel tracks instead of one baked rule. Returns false when the
+// bundle does not take that route, so the caller falls through to the stop assembly.
+bool TryPoseTrackRoute(CompileContext& c, const MountGroup& group, const DomTargetBundle& bundle,
+                       const BundleElement& element, const BundleChannelSet& stopSet,
+                       const BundleTimingInfo& ruleTiming, bool singleRule) {
   std::string poseBaseDecl = {};
   std::vector<std::string> poseTrackDecls = {};
-  if (IsPureTranslationBundle(c.doc, bundle) &&
-      EmitPoseTrackRules(bundle, stopSet, ruleTiming, element.tagName, singleRule, group.offset,
-                         group.scope != 0, anim, c.animCounter, c.keyframesCss, poseTrackDecls,
-                         poseBaseDecl, c.edits.registeredVars)) {
-    RecordElementAnimation(c.edits, element.id, poseTrackDecls);
-    if (!poseBaseDecl.empty()) {
-      c.edits.baseDecls[element.id] = poseBaseDecl;
-    }
-    return true;
+  if (!IsPureTranslationBundle(c.doc, bundle) ||
+      !EmitPoseTrackRules(bundle, stopSet, ruleTiming, element.tagName, singleRule, group.offset,
+                          group.scope != 0, group.animation, c.animCounter, c.keyframesCss,
+                          poseTrackDecls, poseBaseDecl, c.edits.registeredVars)) {
+    return false;
   }
+  RecordElementAnimation(c.edits, element.id, poseTrackDecls);
+  if (!poseBaseDecl.empty()) {
+    c.edits.baseDecls[element.id] = poseBaseDecl;
+  }
+  return true;
+}
+
+// Only an element whose own filter is animated gets the wrapper: the reference must leave the
+// animated declaration, and without an animated declaration the static filter already holds the full
+// chain (wrapping then would blend twice).
+void RecordResidualWrapperRoute(CompileContext& c, const DomTargetBundle& bundle,
+                                const BundleChannelSet& chSet, const BundleElement& element,
+                                const BundleChannelSet& stopSet) {
+  if (!chSet.hasFilterAnim || bundle.residualFilterId.empty() || stopSet.residualInline) {
+    return;
+  }
+  // Only the wrapper route produces a wrap request: the inline route already carries the stage in
+  // the element's own filter list, and re-testing that decision here is how the two sides drifted
+  // apart.
+  const auto factIt = c.ctx.animation.tagFacts.find(element.id);
+  // An inner box can only move the whole residual group to the front, and only when it sits exactly
+  // on the host's box. A split chain, or a host whose own padding would offset the box, keeps the
+  // outer route instead of silently reordering the authored chain.
+  const bool residualFirst = factIt != c.ctx.animation.tagFacts.end() &&
+                             factIt->second.residualPrecedesAnimated &&
+                             !factIt->second.residualChainSplit && !factIt->second.hasPadding &&
+                             !factIt->second.isLayoutContainer;
+  if (residualFirst) {
+    c.edits.residualInnerWrappers[element.id] = bundle.residualFilterId;
+  } else {
+    c.edits.residualFilterWrappers[element.id] = bundle.residualFilterId;
+  }
+}
+
+// The stop assembly of one rule: the stops themselves, the repeater's registered scale tracks, the
+// `@keyframes` rule (shared with an identical one already emitted for this mount group), and the
+// element's `animation:` declaration plus the wrapper the residual filter stage needs.
+bool EmitStopsAndRule(CompileContext& c, const MountGroup& group, const DomTargetBundle& bundle,
+                      const BundleChannelSet& chSet, const BundleElement& element,
+                      BundleChannelSet& stopSet, const BundleTimingInfo& ruleTiming,
+                      const MixedLayoutCache* mixedLayout, MountGroupOutput& out,
+                      bool& needsZeroOrigin, bool& movesExtent) {
+  const auto* anim = group.animation;
   bool glyphSampled = false;
   std::string stops = mixedLayout != nullptr
                           ? MixedGlyphStops(stopSet, ruleTiming, *mixedLayout)
@@ -472,44 +493,54 @@ bool CompileRuleForElement(CompileContext& c, const MountGroup& group,
       c.edits.textStrokeWidthVars[element.id] |= drivers;
     }
   }
-  // Only an element whose own filter is animated gets the wrapper: the reference must leave the
-  // animated declaration, and without an animated declaration the static filter already holds the
-  // full chain (wrapping then would blend twice).
-  if (chSet.hasFilterAnim && !bundle.residualFilterId.empty() && !stopSet.residualInline) {
-    // Only the wrapper route produces a wrap request: the inline route already carries the stage in
-    // the element's own filter list, and re-testing that decision here is how the two sides drifted
-    // apart.
-    const auto factIt = c.ctx.animation.tagFacts.find(element.id);
-    // An inner box can only move the whole residual group to the front, and only when it sits
-    // exactly on the host's box. A split chain, or a host whose own padding would offset the box,
-    // keeps the outer route instead of silently reordering the authored chain.
-    const bool residualFirst = factIt != c.ctx.animation.tagFacts.end() &&
-                               factIt->second.residualPrecedesAnimated &&
-                               !factIt->second.residualChainSplit && !factIt->second.hasPadding &&
-                               !factIt->second.isLayoutContainer;
-    if (residualFirst) {
-      c.edits.residualInnerWrappers[element.id] = bundle.residualFilterId;
-    } else {
-      c.edits.residualFilterWrappers[element.id] = bundle.residualFilterId;
-    }
-  }
+  RecordResidualWrapperRoute(c, bundle, chSet, element, stopSet);
   return true;
 }
 
-bool CompileBundle(CompileContext& c, const MountGroup& group, const DomTargetBundle& bundle,
-                   MountGroupOutput& out) {
-  const auto* anim = group.animation;
-  auto elements = FindBundleElementsForNode(c.tagIndex.nameById, c.tagIndexByNode, bundle,
-                                            group.scope, c.ctx.animation.maskPathIds);
-  if (elements.empty()) {
+bool CompileRuleForElement(CompileContext& c, const MountGroup& group,
+                           const DomTargetBundle& bundle, const BundleChannelSet& chSet,
+                           const BundleElement& element, const RulePlan& plan,
+                           const MixedLayoutCache* mixedLayout, bool singleRule,
+                           MountGroupOutput& out, bool& needsZeroOrigin, bool& movesExtent) {
+  const BundleChannelSet& ruleSet = plan.channels;
+  const BundleTimingInfo& ruleTiming = plan.timing;
+  // `groupOpacity=false` means the runtime multiplies the alpha into every child, not into one group
+  // surface: two overlapping children at 0.5 composite to 0.75 that way and to 0.5 through a
+  // container opacity. The opacity half of the rule therefore reaches the paints inside the layer
+  // instead of the layer itself. A rule that writes nothing but `opacity` is the alpha half; with an
+  // empty rest group it is the only thing the bundle drives.
+  const auto* alphaHost =
+      bundle.primaryHost != nullptr && bundle.primaryHost->nodeType() == NodeType::Layer
+          ? static_cast<const Layer*>(bundle.primaryHost)
+          : nullptr;
+  // A `groupOpacity=false` layer multiplies its alpha into every paint, not into one group surface:
+  // two overlapping paints at 0.5 composite to 0.75 that way and to 0.5 through a container opacity.
+  // The rule therefore publishes the registered variable the paints read, which keeps one rule for
+  // the layer and needs no selector to find them.
+  BundleChannelSet stopSet = ruleSet;
+  if (!PrepareRuleChannels(c, bundle, element, ruleSet, alphaHost, stopSet)) {
+    return false;
+  }
+  if (TryPoseTrackRoute(c, group, bundle, element, stopSet, ruleTiming, singleRule)) {
     return true;
   }
+  return EmitStopsAndRule(c, group, bundle, chSet, element, stopSet, ruleTiming, mixedLayout, out,
+                          needsZeroOrigin, movesExtent);
+}
+
+// Fills in what a bundle compiles from: the bound channels, the rounded box or flattened shape its
+// `d` route needs, its window, and the mixed layout cache a composed glyph shares with its siblings.
+BundlePlan PrepareBundleChannels(CompileContext& c, const MountGroup& group,
+                                 const DomTargetBundle& bundle, MountGroupOutput& out,
+                                 BundleChannelSet& chSet, BundleTimingInfo& timing,
+                                 const MixedLayoutCache*& mixedLayout) {
+  const auto* anim = group.animation;
   // A paused mount still has to publish the pose it holds: omitting the rule fell back to the
   // authored static value, which differs from the paused frame whenever the first key does. Every
   // rule below collapses onto that frame.
   const bool pausedMount = !group.playing;
-  BundleChannelSet chSet = CollectBundleChannels(c.doc, bundle, c.solidToPainter, c.maskPathToLayer,
-                                                 anim->duration, c.ctx.animation.objectOwner);
+  chSet = CollectBundleChannels(c.doc, bundle, c.solidToPainter, c.maskPathToLayer, anim->duration,
+                                c.ctx.animation.objectOwner);
   if (bundle.rangeGlyphIndex >= 0) {
     chSet.rangeGlyph = &c.ctx.animation.rangeSelectorGlyphs[bundle.rangeGlyphIndex];
   }
@@ -538,14 +569,13 @@ bool CompileBundle(CompileContext& c, const MountGroup& group, const DomTargetBu
     chSet.shapeMatrix = matrixIt->second;
   }
   if (chSet.keyTimes.empty()) {
-    return true;
+    return BundlePlan::Skip;
   }
-  BundleTimingInfo timing = ComputeBundleTiming(anim, group.offset, chSet);
+  timing = ComputeBundleTiming(anim, group.offset, chSet);
   if (pausedMount) {
     // Layout and every keyed output must evaluate the same held frame.
     chSet.pausedFrame = PausedPoseFrame(timing);
   }
-  const MixedLayoutCache* mixedLayout = nullptr;
   if (bundle.composedGlyph && timing.effectiveDuration > 0) {
     const auto* owner = chSet.rangeGlyph->ownerText;
     auto key = std::make_pair(owner, group.scope);
@@ -553,30 +583,66 @@ bool CompileBundle(CompileContext& c, const MountGroup& group, const DomTargetBu
     auto previous = c.mixedMounts.find(key);
     if (previous != c.mixedMounts.end() && previous->second != identity) {
       c.ctx.animationError = "Mixed text channels must share one animation mount: " + owner->id;
-      return false;
+      return BundlePlan::Failed;
     }
     c.mixedMounts[key] = identity;
     auto found = out.mixedLayouts.find(owner);
     if (found == out.mixedLayouts.end()) {
       MixedLayoutCache layout;
       if (!BuildMixedLayoutFrames(c.doc, chSet, timing, layout, c.ctx, c.ctx.animationError)) {
-        return false;
+        return BundlePlan::Failed;
       }
       found = out.mixedLayouts.emplace(owner, std::move(layout)).first;
     } else if (found->second.fontSizeChannel != chSet.fontSizeCh ||
                found->second.spacingChannel != chSet.letterSpacingCh) {
       c.ctx.animationError = "Mixed text animation has conflicting layout channels: " + owner->id;
-      return false;
+      return BundlePlan::Failed;
     }
     mixedLayout = &found->second;
     chSet.crossGroupConflict = false;
     chSet.steppedConflict = false;
   }
+  return BundlePlan::Ready;
+}
 
+// Two things can expand SVG paint beyond its static viewBox: a wider stroke, and a geometry rewrite
+// the emitter reported (`d`, size or position). Other paint channels (color, opacity, dash offset) do
+// not change the viewport-sized extent.
+void ApplyBundleEdits(CompileContext& c, const BundleChannelSet& chSet,
+                      const std::vector<BundleElement>& elements, bool needsZeroOrigin,
+                      bool movesExtent) {
+  if (needsZeroOrigin) {
+    for (const auto& element : elements) {
+      c.edits.needsZeroOrigin[element.id] = true;
+    }
+  }
+  if (chSet.strokeWidthCh != nullptr || movesExtent) {
+    for (const auto& element : elements) {
+      c.edits.liftsSvgClip[element.id] = true;
+    }
+  }
+}
+
+bool CompileBundle(CompileContext& c, const MountGroup& group, const DomTargetBundle& bundle,
+                   MountGroupOutput& out) {
+  auto elements = FindBundleElementsForNode(c.tagIndex.nameById, c.tagIndexByNode, bundle,
+                                            group.scope, c.ctx.animation.maskPathIds);
+  if (elements.empty()) {
+    return true;
+  }
+  BundleChannelSet chSet = {};
+  BundleTimingInfo timing = {};
+  const MixedLayoutCache* mixedLayout = nullptr;
+  const BundlePlan plan = PrepareBundleChannels(c, group, bundle, out, chSet, timing, mixedLayout);
+  if (plan == BundlePlan::Failed) {
+    return false;
+  }
+  if (plan == BundlePlan::Skip) {
+    return true;
+  }
   if (bundle.maskPath != nullptr) {
     return CompileMaskBundle(c, group, bundle, chSet, timing, elements);
   }
-
   // One animated node can render into tags of different kinds (a Fill painting both a box and a text
   // span), and paint channels map to a different CSS property per kind. Keyframes are therefore
   // generated per tag name, and kinds that produce identical stops share one rule.
@@ -584,28 +650,16 @@ bool CompileBundle(CompileContext& c, const MountGroup& group, const DomTargetBu
   // Set while the stops are generated when any of them rewrites the outline or the box, which can
   // paint outside the static bounding box the hosting <svg> is sized for.
   bool movesExtent = false;
-  const std::vector<RulePlan> plans = PlanBundleRules(chSet, timing, anim, group.offset);
+  const std::vector<RulePlan> plans = PlanBundleRules(chSet, timing, group.animation, group.offset);
   for (const auto& element : elements) {
-    for (const auto& plan : plans) {
-      if (!CompileRuleForElement(c, group, bundle, chSet, element, plan, mixedLayout,
+    for (const auto& rulePlan : plans) {
+      if (!CompileRuleForElement(c, group, bundle, chSet, element, rulePlan, mixedLayout,
                                  plans.size() == 1, out, needsZeroOrigin, movesExtent)) {
         return false;
       }
     }
   }
-  if (needsZeroOrigin) {
-    for (const auto& element : elements) {
-      c.edits.needsZeroOrigin[element.id] = true;
-    }
-  }
-  // Two things can expand SVG paint beyond its static viewBox: a wider stroke, and a geometry rewrite
-  // the emitter reported (`d`, size or position). Other paint channels (color, opacity, dash offset)
-  // do not change the viewport-sized extent.
-  if (chSet.strokeWidthCh != nullptr || movesExtent) {
-    for (const auto& element : elements) {
-      c.edits.liftsSvgClip[element.id] = true;
-    }
-  }
+  ApplyBundleEdits(c, chSet, elements, needsZeroOrigin, movesExtent);
   return true;
 }
 

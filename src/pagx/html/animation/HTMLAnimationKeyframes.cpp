@@ -362,5 +362,16 @@ std::string EmitBundleKeyframeStops(const DomTargetBundle& bundle, const BundleC
   return stops;
 }
 
+bool StopsDeclareSomething(const std::string& stops) {
+  size_t pos = 0;
+  while ((pos = stops.find("{ ", pos)) != std::string::npos) {
+    pos += 2;
+    if (pos < stops.size() && stops[pos] != ';') {
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace html_animation
 }  // namespace pagx
