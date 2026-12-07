@@ -267,146 +267,184 @@ void PlanGeometryEvents(BundleChannelSet& out, Frame samplingLimit) {
   }
 }
 
+// A copy's pose composes several factors of `prog = index + offset`: a translation, a rotation and a
+// `pow(scale, prog)` scale, all conjugated by the anchor. Linear interpolation of the emitted matrix
+// is exact only for a narrow shape, so the grid is dropped only where that shape holds; any other
+// combination keeps it. "Unit scale" alone is not the test: two animated factors multiply into one
+// emitted number, an atan2-decomposed rotation can lose a full turn, and the alpha decay clamps at
+// the ends.
+bool RepeaterCompositionNeedsGrid(const DomTargetBundle& bundle, const BundleChannelSet& out,
+                                  const Repeater* rep) {
+  const bool anchorIsZero = FloatNearlyZero(rep->anchor.x) && FloatNearlyZero(rep->anchor.y);
+  // A rotation that is zero at both ends can still describe motion (`0 -> 360`): the decomposed
+  // output would carry no `rotate()` at all, so a rotating repeater always keeps the grid.
+  const bool rotationIsFixed = FloatNearlyZero(rep->rotation) && out.repeaterRotationCh == nullptr;
+  const bool copiesIsFixed = out.repeaterCopiesCh == nullptr;
+  const bool scaleIsOne = FloatNearlyZero(rep->scale.x - 1.0f) &&
+                          FloatNearlyZero(rep->scale.y - 1.0f) && out.repeaterScaleXCh == nullptr &&
+                          out.repeaterScaleYCh == nullptr;
+  const bool offsetMoves = out.repeaterOffsetCh != nullptr;
+  const bool positionMoves =
+      out.repeaterPositionXCh != nullptr || out.repeaterPositionYCh != nullptr;
+  const bool alphaMoves = out.repeaterStartAlphaCh != nullptr || out.repeaterEndAlphaCh != nullptr;
+  // `position * prog`, `alpha * normalized index`: two animated factors bend the product.
+  const int movingFactors = (offsetMoves ? 1 : 0) + (positionMoves ? 1 : 0) + (alphaMoves ? 1 : 0);
+  bool alphaUnclamped = true;
+  if (bundle.repeaterApplyDecay) {
+    // The decay clamps its normalized index to [0, 1]; once the window can leave that range the curve
+    // bends, and CSS would interpolate straight through the bend.
+    const float copies = std::max(std::ceil(rep->copies), 1.0f);
+    const int count = static_cast<int>(copies);
+    const int index = bundle.repeaterIndex;
+    const float idx = static_cast<float>(
+        rep->order == RepeaterOrder::AboveOriginal ? index : (count - 1 - index));
+    float offsetLow = rep->offset;
+    float offsetHigh = rep->offset;
+    if (offsetMoves) {
+      const auto& keys = static_cast<const TypedChannel<float>*>(out.repeaterOffsetCh)->keyframes;
+      for (const auto& key : keys) {
+        offsetLow = std::min(offsetLow, key.value);
+        offsetHigh = std::max(offsetHigh, key.value);
+      }
+    }
+    alphaUnclamped = (idx + offsetLow) / copies >= 0.0f && (idx + offsetHigh) / copies <= 1.0f;
+  }
+  return !(anchorIsZero && rotationIsFixed && copiesIsFixed && scaleIsOne && movingFactors <= 1 &&
+           alphaUnclamped);
+}
+
+// The scale compounds as `pow(scale, prog)`. A registered variable carries the authored keys and each
+// copy raises it to a constant exponent, which a browser evaluates exactly - so the grid is not
+// needed for a scale animation either. Conditions: a positive base (a fractional exponent of a
+// non-positive base is not a real number), no anchor conjugation, no rotation, and a constant
+// exponent (offset / copies must not move).
+// An animated offset turns the exponent into `index + offset(t)`, which `pow()` takes as a `calc()`
+// expression. Two side effects have to stay out of the way first: the alpha decay clamps its
+// normalized index (a kink a pair of stops cannot express) and a copy-count change moves the index
+// itself. A constant alpha has no clamp to bend, so that case is trackable.
+// The decay clamps its normalized index, and CSS has the same `clamp()`: with constant alpha ends the
+// whole curve is one expression over the offset variable, so an animated offset no longer needs the
+// grid. An alpha channel that animates would multiply two variables, which a `calc()` cannot express.
+bool ApplyRepeaterTrackVars(const DomTargetBundle& bundle, BundleChannelSet& out,
+                            const Repeater* rep) {
+  const bool alphaIsConstant =
+      out.repeaterStartAlphaCh == nullptr && out.repeaterEndAlphaCh == nullptr;
+  const bool offsetTrackable = out.repeaterOffsetCh == nullptr || alphaIsConstant;
+  // Two animated factors multiply into one emitted number (`rotation(t) * offset(t)`), which a
+  // `calc()` cannot express, so that pair keeps the grid. The anchor is no such product: it is
+  // applied as `transform-origin`, which the browser conjugates natively.
+  const bool rotationTrackable =
+      out.repeaterRotationCh == nullptr || out.repeaterOffsetCh == nullptr;
+  const bool trackable = (out.repeaterScaleXCh != nullptr || out.repeaterScaleYCh != nullptr ||
+                          out.repeaterOffsetCh != nullptr || out.repeaterRotationCh != nullptr) &&
+                         rep->scale.x > 0.0f && rep->scale.y > 0.0f && offsetTrackable &&
+                         rotationTrackable && out.repeaterCopiesCh == nullptr;
+  if (!trackable) {
+    return false;
+  }
+  const int count = static_cast<int>(std::max(std::ceil(rep->copies), 1.0f));
+  const int index = bundle.repeaterIndex;
+  const float exponent =
+      static_cast<float>(rep->order == RepeaterOrder::AboveOriginal ? index : (count - 1 - index)) +
+      rep->offset;
+  // One variable per repeater, not per copy: every copy raises the same authored scale, so
+  // duplicating the rule and its keys per copy would only bloat the output. The repeater's own id
+  // names it; a copy's id is the fallback when the node is anonymous.
+  const std::string owner = rep->id.empty() ? bundle.domId : rep->id;
+  const std::string fragment = "pagx_rep_" + MakeSafeVarFragment(owner);
+  out.repeaterScaleExponent = exponent;
+  if (out.repeaterScaleXCh != nullptr) {
+    out.repeaterScaleVarX = "--" + fragment + "-sx";
+  }
+  if (out.repeaterScaleYCh != nullptr) {
+    out.repeaterScaleVarY = "--" + fragment + "-sy";
+  }
+  if (out.repeaterOffsetCh != nullptr) {
+    out.repeaterOffsetVar = "--" + fragment + "-off";
+  }
+  if (out.repeaterRotationCh != nullptr) {
+    out.repeaterRotationVar = "--" + fragment + "-rot";
+  }
+  out.repeaterOrigin = Point{rep->anchor.x, rep->anchor.y};
+  // The copy's own rule now carries no per-frame numbers: the scale and the offset come from their
+  // own variables, so a sample inserted to reconcile two channels' curves has nothing left to
+  // express.
+  out.mixedEasingTimes.clear();
+  // A curve on a stop that repeats the same declarations would only be noise.
+  out.stopEasings.clear();
+  return true;
+}
+
+// A bundle whose only animated repeater channel is `copies` needs no grid: `n = ceil(copies)` only
+// changes where the count crosses an integer, and the stops already inserted for those crossings pin
+// every value in between. Sampling the pose every few frames added nothing.
+bool RepeaterCopiesOnly(const BundleChannelSet& out) {
+  return out.repeaterCopiesCh != nullptr && out.repeaterScaleXCh == nullptr &&
+         out.repeaterScaleYCh == nullptr && out.repeaterOffsetCh == nullptr &&
+         out.repeaterRotationCh == nullptr && out.repeaterStartAlphaCh == nullptr &&
+         out.repeaterEndAlphaCh == nullptr && out.repeaterAnchorXCh == nullptr &&
+         out.repeaterAnchorYCh == nullptr && out.repeaterPositionXCh == nullptr &&
+         out.repeaterPositionYCh == nullptr;
+}
+
+// An animated anchor is affine in the pose as long as the rotation is static: the runtime's
+// `T(-a) R(rot*prog) T(pos*prog) T(a)` gives `pos*prog + (I - R(rot*prog)) * a`, and with one copy
+// `R` is a constant matrix. Two keys then interpolate exactly - the grid only existed because the
+// anchor used to be folded into a matrix computed per frame.
+bool RepeaterAnchorOnly(const BundleChannelSet& out, const Repeater* rep) {
+  return (out.repeaterAnchorXCh != nullptr) != (out.repeaterAnchorYCh != nullptr) &&
+         out.repeaterCopiesCh == nullptr && out.repeaterOffsetCh == nullptr &&
+         out.repeaterScaleXCh == nullptr && out.repeaterScaleYCh == nullptr &&
+         out.repeaterRotationCh == nullptr && out.repeaterStartAlphaCh == nullptr &&
+         out.repeaterEndAlphaCh == nullptr && out.repeaterPositionXCh == nullptr &&
+         out.repeaterPositionYCh == nullptr && FloatNearlyZero(rep->scale.x - 1.0f) &&
+         FloatNearlyZero(rep->scale.y - 1.0f);
+}
+
+void PlanRepeaterCopiesCrossings(BundleChannelSet& out, Frame samplingLimit) {
+  if (out.repeaterCopiesCh == nullptr ||
+      out.repeaterCopiesCh->valueType() != ChannelValueType::Float) {
+    return;
+  }
+  // Crossing an integer copy count appends a copy and shifts every other copy's index, which is a
+  // step in the middle of an otherwise linear channel. Stops on both sides of each crossing keep
+  // that step instead of letting CSS interpolate through it.
+  const auto& keys = static_cast<const TypedChannel<float>*>(out.repeaterCopiesCh)->keyframes;
+  // One frame after the crossing: the stop carries the new copy layout.
+  constexpr Frame kCrossingEpsilon = 1;
+  for (size_t k = 0; k + 1 < keys.size(); ++k) {
+    // Only linear segments have a single crossing time; other segments are sampled at their keys.
+    double v0 = keys[k].value;
+    double v1 = keys[k + 1].value;
+    if (v1 == v0) {
+      continue;
+    }
+    // A key that lands exactly on an integer starts a new copy count immediately after it, so the
+    // frame right after the key already shows the shifted layout.
+    AddBoundedSample(out.keyTimes, keys[k].time + kCrossingEpsilon, samplingLimit);
+    for (Frame crossing : ValueCrossingFrames(out.repeaterCopiesCh, v0, v1, keys[k].time,
+                                              keys[k + 1].time, samplingLimit)) {
+      AddBoundedSample(out.keyTimes, crossing, samplingLimit);
+      AddBoundedSample(out.keyTimes, crossing + kCrossingEpsilon, samplingLimit);
+    }
+  }
+}
+
 void PlanRepeaterOutput(const DomTargetBundle& bundle, Frame samplingLimit, BundleChannelSet& out) {
-  // A copy's pose composes several factors of `prog = index + offset`: a translation, a rotation and
-  // a `pow(scale, prog)` scale, all conjugated by the anchor. Linear interpolation of the emitted
-  // matrix is exact only for a narrow shape, so the grid is dropped only where that shape holds; any
-  // other combination keeps it. "Unit scale" alone is not the test: two animated factors multiply
-  // into one emitted number, an atan2-decomposed rotation can lose a full turn, and the alpha decay
-  // clamps at the ends.
   // Only a copy bundle has copies to place; every other bundle takes the plain route.
   bool repeaterNeedsGrid = false;
   if (!out.keyTimes.empty() && bundle.repeaterIndex >= 0) {
     repeaterNeedsGrid = true;
     const Repeater* rep = out.repeaterTarget;
     if (rep != nullptr) {
-      const bool anchorIsZero = FloatNearlyZero(rep->anchor.x) && FloatNearlyZero(rep->anchor.y);
-      // A rotation that is zero at both ends can still describe motion (`0 -> 360`): the decomposed
-      // output would carry no `rotate()` at all, so a rotating repeater always keeps the grid.
-      const bool rotationIsFixed =
-          FloatNearlyZero(rep->rotation) && out.repeaterRotationCh == nullptr;
-      const bool copiesIsFixed = out.repeaterCopiesCh == nullptr;
-      const bool scaleIsOne = FloatNearlyZero(rep->scale.x - 1.0f) &&
-                              FloatNearlyZero(rep->scale.y - 1.0f) &&
-                              out.repeaterScaleXCh == nullptr && out.repeaterScaleYCh == nullptr;
-      const bool offsetMoves = out.repeaterOffsetCh != nullptr;
-      const bool positionMoves =
-          out.repeaterPositionXCh != nullptr || out.repeaterPositionYCh != nullptr;
-      const bool alphaMoves =
-          out.repeaterStartAlphaCh != nullptr || out.repeaterEndAlphaCh != nullptr;
-      // `position * prog`, `alpha * normalized index`: two animated factors bend the product.
-      const int movingFactors =
-          (offsetMoves ? 1 : 0) + (positionMoves ? 1 : 0) + (alphaMoves ? 1 : 0);
-      bool alphaUnclamped = true;
-      if (bundle.repeaterApplyDecay) {
-        // The decay clamps its normalized index to [0, 1]; once the window can leave that range the
-        // curve bends, and CSS would interpolate straight through the bend.
-        const float copies = std::max(std::ceil(rep->copies), 1.0f);
-        const int count = static_cast<int>(copies);
-        const int index = bundle.repeaterIndex;
-        const float idx = static_cast<float>(
-            rep->order == RepeaterOrder::AboveOriginal ? index : (count - 1 - index));
-        float offsetLow = rep->offset;
-        float offsetHigh = rep->offset;
-        if (offsetMoves) {
-          const auto& keys =
-              static_cast<const TypedChannel<float>*>(out.repeaterOffsetCh)->keyframes;
-          for (const auto& key : keys) {
-            offsetLow = std::min(offsetLow, key.value);
-            offsetHigh = std::max(offsetHigh, key.value);
-          }
-        }
-        alphaUnclamped = (idx + offsetLow) / copies >= 0.0f && (idx + offsetHigh) / copies <= 1.0f;
-      }
-      repeaterNeedsGrid = !(anchorIsZero && rotationIsFixed && copiesIsFixed && scaleIsOne &&
-                            movingFactors <= 1 && alphaUnclamped);
-      // The scale compounds as `pow(scale, prog)`. A registered variable carries the authored keys
-      // and each copy raises it to a constant exponent, which a browser evaluates exactly - so the
-      // grid is not needed for a scale animation either. Conditions: a positive base (a fractional
-      // exponent of a non-positive base is not a real number), no anchor conjugation, no rotation,
-      // and a constant exponent (offset / copies must not move).
-      // An animated offset turns the exponent into `index + offset(t)`, which `pow()` takes as a
-      // `calc()` expression. Two side effects have to stay out of the way first: the alpha decay
-      // clamps its normalized index (a kink a pair of stops cannot express) and a copy-count change
-      // moves the index itself. A constant alpha has no clamp to bend, so that case is trackable.
-      // The decay clamps its normalized index, and CSS has the same `clamp()`: with constant alpha
-      // ends the whole curve is one expression over the offset variable, so an animated offset no
-      // longer needs the grid. An alpha channel that animates would multiply two variables, which a
-      // `calc()` cannot express.
-      const bool alphaIsConstant =
-          out.repeaterStartAlphaCh == nullptr && out.repeaterEndAlphaCh == nullptr;
-      const bool offsetTrackable = out.repeaterOffsetCh == nullptr || alphaIsConstant;
-      // Two animated factors multiply into one emitted number (`rotation(t) * offset(t)`), which a
-      // `calc()` cannot express, so that pair keeps the grid. The anchor is no such product: it is
-      // applied as `transform-origin`, which the browser conjugates natively.
-      const bool rotationTrackable =
-          out.repeaterRotationCh == nullptr || out.repeaterOffsetCh == nullptr;
-      const bool poseTrackable =
-          (out.repeaterScaleXCh != nullptr || out.repeaterScaleYCh != nullptr ||
-           out.repeaterOffsetCh != nullptr || out.repeaterRotationCh != nullptr) &&
-          rep->scale.x > 0.0f && rep->scale.y > 0.0f && offsetTrackable && rotationTrackable &&
-          out.repeaterCopiesCh == nullptr;
-      const bool scaleTrackable = poseTrackable;
-      if (scaleTrackable) {
-        const int count = static_cast<int>(std::max(std::ceil(rep->copies), 1.0f));
-        const int index = bundle.repeaterIndex;
-        const float exponent =
-            static_cast<float>(rep->order == RepeaterOrder::AboveOriginal ? index
-                                                                          : (count - 1 - index)) +
-            rep->offset;
-        // One variable per repeater, not per copy: every copy raises the same authored scale, so
-        // duplicating the rule and its keys per copy would only bloat the output. The repeater's own
-        // id names it; a copy's id is the fallback when the node is anonymous.
-        const std::string owner = rep->id.empty() ? bundle.domId : rep->id;
-        const std::string fragment = "pagx_rep_" + MakeSafeVarFragment(owner);
-        out.repeaterScaleExponent = exponent;
-        if (out.repeaterScaleXCh != nullptr) {
-          out.repeaterScaleVarX = "--" + fragment + "-sx";
-        }
-        if (out.repeaterScaleYCh != nullptr) {
-          out.repeaterScaleVarY = "--" + fragment + "-sy";
-        }
-        if (out.repeaterOffsetCh != nullptr) {
-          out.repeaterOffsetVar = "--" + fragment + "-off";
-        }
-        if (out.repeaterRotationCh != nullptr) {
-          out.repeaterRotationVar = "--" + fragment + "-rot";
-        }
-        out.repeaterOrigin = Point{rep->anchor.x, rep->anchor.y};
-        repeaterNeedsGrid = false;
-        // The copy's own rule now carries no per-frame numbers: the scale and the offset come from
-        // their own variables, so a sample inserted to reconcile two channels' curves has nothing
-        // left to express.
-        out.mixedEasingTimes.clear();
-        // A curve on a stop that repeats the same declarations would only be noise.
-        out.stopEasings.clear();
-      }
-      // A bundle whose only animated repeater channel is `copies` needs no grid: `n = ceil(copies)`
-      // only changes where the count crosses an integer, and the stops already inserted for those
-      // crossings pin every value in between. Sampling the pose every few frames added nothing.
-      const bool copiesOnly =
-          out.repeaterCopiesCh != nullptr && out.repeaterScaleXCh == nullptr &&
-          out.repeaterScaleYCh == nullptr && out.repeaterOffsetCh == nullptr &&
-          out.repeaterRotationCh == nullptr && out.repeaterStartAlphaCh == nullptr &&
-          out.repeaterEndAlphaCh == nullptr && out.repeaterAnchorXCh == nullptr &&
-          out.repeaterAnchorYCh == nullptr && out.repeaterPositionXCh == nullptr &&
-          out.repeaterPositionYCh == nullptr;
-      if (copiesOnly) {
+      repeaterNeedsGrid = RepeaterCompositionNeedsGrid(bundle, out, rep);
+      if (ApplyRepeaterTrackVars(bundle, out, rep)) {
         repeaterNeedsGrid = false;
       }
-      // An animated anchor is affine in the pose as long as the rotation is static: the runtime's
-      // `T(-a) R(rot*prog) T(pos*prog) T(a)` gives `pos*prog + (I - R(rot*prog)) * a`, and with one
-      // copy `R` is a constant matrix. Two keys then interpolate exactly - the grid only existed
-      // because the anchor used to be folded into a matrix computed per frame.
-      const bool anchorOnly =
-          (out.repeaterAnchorXCh != nullptr) != (out.repeaterAnchorYCh != nullptr) &&
-          out.repeaterCopiesCh == nullptr && out.repeaterOffsetCh == nullptr &&
-          out.repeaterScaleXCh == nullptr && out.repeaterScaleYCh == nullptr &&
-          out.repeaterRotationCh == nullptr && out.repeaterStartAlphaCh == nullptr &&
-          out.repeaterEndAlphaCh == nullptr && out.repeaterPositionXCh == nullptr &&
-          out.repeaterPositionYCh == nullptr && FloatNearlyZero(rep->scale.x - 1.0f) &&
-          FloatNearlyZero(rep->scale.y - 1.0f);
-      if (anchorOnly) {
+      if (RepeaterCopiesOnly(out)) {
+        repeaterNeedsGrid = false;
+      }
+      if (RepeaterAnchorOnly(out, rep)) {
         repeaterNeedsGrid = false;
         out.mixedEasingTimes.clear();
         out.stopEasings.clear();
@@ -425,33 +463,8 @@ void PlanRepeaterOutput(const DomTargetBundle& bundle, Frame samplingLimit, Bund
   // A Repeater copy bundle drives exactly one copy; the emitter needs its index to recompose the
   // per-copy matrix.
   out.repeaterIndex = bundle.repeaterIndex;
-  if (out.repeaterCopiesCh != nullptr &&
-      out.repeaterCopiesCh->valueType() == ChannelValueType::Float) {
-    // Crossing an integer copy count appends a copy and shifts every other copy's index, which is a
-    // step in the middle of an otherwise linear channel. Stops on both sides of each crossing keep
-    // that step instead of letting CSS interpolate through it.
-    const auto& keys = static_cast<const TypedChannel<float>*>(out.repeaterCopiesCh)->keyframes;
-    // One frame after the crossing: the stop carries the new copy layout.
-    constexpr Frame kCrossingEpsilon = 1;
-    for (size_t k = 0; k + 1 < keys.size(); ++k) {
-      // Only linear segments have a single crossing time; other segments are sampled at their keys.
-      double v0 = keys[k].value;
-      double v1 = keys[k + 1].value;
-      if (v1 == v0) {
-        continue;
-      }
-      // A key that lands exactly on an integer starts a new copy count immediately after it, so the
-      // frame right after the key already shows the shifted layout.
-      AddBoundedSample(out.keyTimes, keys[k].time + kCrossingEpsilon, samplingLimit);
-      for (Frame crossing : ValueCrossingFrames(out.repeaterCopiesCh, v0, v1, keys[k].time,
-                                                keys[k + 1].time, samplingLimit)) {
-        AddBoundedSample(out.keyTimes, crossing, samplingLimit);
-        AddBoundedSample(out.keyTimes, crossing + kCrossingEpsilon, samplingLimit);
-      }
-    }
-  }
+  PlanRepeaterCopiesCrossings(out, samplingLimit);
 }
-
 void FinalizeWindow(const std::unordered_map<const Path*, Layer*>& maskPathToLayer,
                     Frame samplingLimit, BundleChannelSet& out) {
   // Keys past the window are unreachable; drop whatever the channel collection added beyond it so
