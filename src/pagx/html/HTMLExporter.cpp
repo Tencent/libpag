@@ -59,10 +59,10 @@ static bool PreserveResourceEntries(const std::filesystem::path& previous,
       return false;
     }
     if (!std::filesystem::exists(destinationStatus)) {
-      std::filesystem::copy(source, destination,
-                            std::filesystem::copy_options::recursive |
-                                std::filesystem::copy_options::copy_symlinks,
-                            error);
+      std::filesystem::copy(
+          source, destination,
+          std::filesystem::copy_options::recursive | std::filesystem::copy_options::copy_symlinks,
+          error);
       if (error) {
         return false;
       }
