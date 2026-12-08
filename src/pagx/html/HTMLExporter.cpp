@@ -687,6 +687,7 @@ std::shared_ptr<Data> HTMLExporter::ToData(PAGXDocument& document, const Options
 #else
   (void)document;
   (void)options;
+  (void)exportAnimations;
   if (errorMsg) {
     *errorMsg = "HTML ZIP export requires PAG_BUILD_HTML or PAG_BUILD_PPT.";
   }
