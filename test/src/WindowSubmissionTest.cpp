@@ -404,17 +404,23 @@ PAG_TEST(WindowSubmissionTest, AcceptedFramesReuseWindowSurfaceUntilCacheIsFreed
 PAG_TEST(WindowSubmissionTest, UnverifiedReadyPixelsPublishWithoutBecomingCacheable) {
   auto device = Devices::MakeDefault();
   ASSERT_NE(device, nullptr);
-  SubmissionRig rig(device);
-  rig.stream->push(180, 1000);
-  rig.prepareFrame(-1);
-  rig.result->getFrameRead()->verification = FrameVerification::Unverified;
-  rig.player.renderCache->setStrictSequencePublication(true);
-  ASSERT_TRUE(rig.draw());
-  EXPECT_EQ(rig.window->swaps, 1);
-  EXPECT_FALSE(rig.player.renderCache->hasSequenceFrameUnavailable());
-  EXPECT_FALSE(rig.player.renderCache->hasSequenceDecodeFailure());
-  EXPECT_TRUE(rig.player.renderCache->hasUncacheableSequenceFrames());
-  rig.expectPixel(180, 0, 255);
+  for (auto strict : {false, true}) {
+    SubmissionRig rig(device);
+    rig.stream->push(180, 1000);
+    rig.prepareFrame(-1);
+    rig.result->getFrameRead()->verification = FrameVerification::Unverified;
+    rig.player.renderCache->setStrictSequencePublication(strict);
+    ASSERT_TRUE(rig.draw(nullptr, true));
+    EXPECT_EQ(rig.window->swaps, 1);
+    EXPECT_FALSE(rig.player.renderCache->hasSequenceFrameUnavailable());
+    EXPECT_FALSE(rig.player.renderCache->hasSequenceDecodeFailure());
+    EXPECT_TRUE(rig.player.renderCache->hasUncacheableSequenceFrames());
+    EXPECT_EQ(rig.player.renderCache->sequenceCacheInvalidated(), strict);
+    rig.expectPixel(180, 0, 255);
+    EXPECT_EQ(rig.draw(nullptr, true), strict);
+    EXPECT_EQ(rig.window->swaps, strict ? 2 : 1);
+    EXPECT_EQ(rig.stream->reads, 1);
+  }
 }
 
 PAG_TEST(WindowSubmissionTest, ValidFallbackCanPublishButStrictOrMismatchedFallbackCannot) {

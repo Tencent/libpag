@@ -220,7 +220,11 @@ void RenderCache::checkSequenceUsage(ID assetID, const SequenceUsage& usage,
     } else {
       if (!usage.result->getFrameRead()->hasVerifiedDelivery()) {
         lastFrameHasUncacheableSequenceFrames = true;
-        _sequenceCacheInvalidated = true;
+        // Display-only pixels do not change a presented frame. Exact bitmap readers still need
+        // another read at the same progress to observe recovery without caching these pixels.
+        if (strictSequencePublication) {
+          _sequenceCacheInvalidated = true;
+        }
       }
       if (status == SequenceReadStatus::Succeeded && !usage.cached) {
         succeededAssets->insert(assetID);

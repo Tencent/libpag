@@ -86,8 +86,10 @@ namespace pag {
 PAG_TEST(FrameDeliveryFenceTest, EmptySemaphoreCannotBeWaitedWithoutASubmission) {
   auto surface = PAGSurface::MakeOffscreen(16, 16);
   ASSERT_NE(surface, nullptr);
+  PAGPlayer player = {};
+  player.setSurface(surface);
   BackendSemaphore semaphore = {};
   EXPECT_FALSE(semaphore.isInitialized());
-  EXPECT_FALSE(surface->wait(semaphore));
+  EXPECT_FALSE(player.wait(semaphore));
 }
 }  // namespace pag

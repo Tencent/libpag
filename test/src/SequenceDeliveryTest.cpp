@@ -468,6 +468,7 @@ PAG_TEST(SequenceDeliveryTest, UnverifiedReadySequencePublishesWithoutCaching) {
     EXPECT_FALSE(cache.hasSequenceFrameUnavailable());
     EXPECT_FALSE(cache.hasSequenceDecodeFailure());
     EXPECT_TRUE(cache.hasUncacheableSequenceFrames());
+    EXPECT_FALSE(cache.sequenceCacheInvalidated());
     EXPECT_FALSE(cache.hasSnapshot(2));
     EXPECT_TRUE(cache.hasSnapshot(3));
     EXPECT_TRUE(cache.sequenceFailureStates.empty());
