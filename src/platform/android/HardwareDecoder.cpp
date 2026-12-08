@@ -18,21 +18,20 @@
 
 #include "HardwareDecoder.h"
 #include "base/utils/Log.h"
-#include "rendering/video/FrameRead.h"
 #include "tgfx/core/Buffer.h"
 
 namespace pag {
 
 static const int TIMEOUT_US = 1000;
 
-HardwareDecoder::HardwareDecoder(const VideoFormat& format) : timeline(format.duration) {
+HardwareDecoder::HardwareDecoder(const VideoFormat& format)
+    : timeline(format.duration), outputReader(timeline) {
   isValid = timeline.isValid() && initDecoder(format);
 }
 
 HardwareDecoder::~HardwareDecoder() {
-  timeline.invalidate();
-  frameRead = nullptr;
-  releaseOutputBuffer(false);
+  outputReader.invalidate();
+  outputReader.discardPendingOutput(*this);
   if (videoDecoder != nullptr) {
     media_status_t status;
     status = AMediaCodec_stop(videoDecoder);
@@ -51,10 +50,6 @@ HardwareDecoder::~HardwareDecoder() {
     nativeWindow = nullptr;
   }
 
-  if (bufferInfo != nullptr) {
-    delete bufferInfo;
-    bufferInfo = nullptr;
-  }
   if (videoSurface.get() != nullptr) {
     JNIEnvironment environment;
     auto env = environment.current();
@@ -172,7 +167,6 @@ bool HardwareDecoder::initDecoder(const VideoFormat& format) {
     return false;
   }
 
-  bufferInfo = new AMediaCodecBufferInfo();
   return true;
 }
 
@@ -202,57 +196,33 @@ DecodingResult HardwareDecoder::onSendBytes(void* bytes, size_t length, int64_t 
 }
 
 DecodingResult HardwareDecoder::onDecodeFrame() {
-  if (!isValid) {
-    return DecodingResult::Error;
-  }
-  if (lastOutputBufferIndex != -1 && !releaseOutputBuffer(false)) {
-    return DecodingResult::Error;
-  }
-  if (outputEndPending) {
-    return DecodingResult::EndOfStream;
-  }
-  ssize_t outputBufferIndex = AMediaCodec_dequeueOutputBuffer(videoDecoder, bufferInfo, TIMEOUT_US);
-  if (outputBufferIndex < 0) {
-    return DecodingResult::TryAgainLater;
-  }
-  lastOutputBufferIndex = outputBufferIndex;
-  auto endOfStream = (bufferInfo->flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;
-  if (!CodecTimeline::hasImage(endOfStream, bufferInfo->size)) {
-    return releaseOutputBuffer(false) ? DecodingResult::EndOfStream : DecodingResult::Error;
-  }
-  if (!timeline.decode(bufferInfo->presentationTimeUs, &outputPresentationTime)) {
-    return releaseOutputBuffer(false) ? DecodingResult::TryAgainLater : DecodingResult::Error;
-  }
-  outputEndPending = endOfStream;
-  return DecodingResult::Success;
+  return isValid ? outputReader.decode(*this) : DecodingResult::Error;
 }
 
 void HardwareDecoder::onFlush() {
-  if (disableFlush) {
+  if (disableFlush || !isValid || !timeline.isValid()) {
     return;
   }
-  frameRead = nullptr;
   if (!timeline.restart()) {
+    outputReader.invalidate();
     isValid = false;
+    return;
   }
   if (AMediaCodec_flush(videoDecoder) != AMEDIA_OK) {
-    timeline.invalidate();
+    outputReader.invalidate();
     isValid = false;
     LOGE("HardwareDecoder: Error on Decoder Flush.");
+    return;
   }
-  bufferInfo->flags = 0;
-  bufferInfo->presentationTimeUs = 0;
-  outputPresentationTime = 0;
-  outputEndPending = false;
-  lastOutputBufferIndex = -1;
+  outputReader.reset();
 }
 
 int64_t HardwareDecoder::presentationTime() {
-  return outputPresentationTime;
+  return outputReader.presentationTime();
 }
 
 DecodingResult HardwareDecoder::onEndOfStream() {
-  if (!isValid) {
+  if (!isValid || !timeline.isValid()) {
     return DecodingResult::Error;
   }
   ssize_t inputBufferIndex = AMediaCodec_dequeueInputBuffer(videoDecoder, TIMEOUT_US);
@@ -269,47 +239,36 @@ DecodingResult HardwareDecoder::onEndOfStream() {
 }
 
 std::shared_ptr<tgfx::ImageBuffer> HardwareDecoder::onRenderFrame() {
-  if (!isValid) {
-    return nullptr;
-  }
-  auto previousRead = frameRead;
-  auto hasOutput = lastOutputBufferIndex != -1;
-  if (!hasOutput && (previousRead == nullptr || !previousRead->isCurrent())) {
-    return nullptr;
-  }
-  auto timestamp =
-      hasOutput ? bufferInfo->presentationTimeUs * 1000 : previousRead->options->targetTimestamp;
-  if (hasOutput && !releaseOutputBuffer(true)) {
-    frameRead = nullptr;
-    return nullptr;
-  }
-  frameRead = std::make_shared<FrameRead>();
-  frameRead->sourceGeneration = timeline.generation;
-  frameRead->generation = timeline.generation->load(std::memory_order_acquire);
-  frameRead->options->targetTimestamp = timestamp;
-  frameRead->verifiedTargetTimestamp = timestamp;
-  frameRead->buffer = imageReader->acquireNextBuffer(timestamp);
-  return frameRead->buffer;
+  return isValid ? outputReader.render(*this) : nullptr;
 }
 
 std::shared_ptr<FrameRead> HardwareDecoder::getFrameRead() {
-  return frameRead;
+  return outputReader.getFrameRead();
 }
 
-bool HardwareDecoder::releaseOutputBuffer(bool render) {
-  if (lastOutputBufferIndex != -1) {
-    if (AMediaCodec_releaseOutputBuffer(videoDecoder, lastOutputBufferIndex, render) == AMEDIA_OK) {
-      lastOutputBufferIndex = -1;
-      return true;
-    }
-    // Keep the index for teardown and invalidate outstanding reads instead of silently exhausting
-    // the codec's output pool. The next decode attempt must rebuild this decoder.
-    isValid = false;
-    timeline.invalidate();
-    frameRead = nullptr;
-    LOGE("HardwareDecoder: Error on releasing Output Buffer.");
+DecodingResult HardwareDecoder::dequeue(CodecOutput* output) {
+  AMediaCodecBufferInfo bufferInfo = {};
+  auto index = AMediaCodec_dequeueOutputBuffer(videoDecoder, &bufferInfo, TIMEOUT_US);
+  if (index < 0) {
+    return DecodingResult::TryAgainLater;
   }
+  output->index = index;
+  output->timestamp = bufferInfo.presentationTimeUs;
+  output->size = bufferInfo.size;
+  output->endOfStream = (bufferInfo.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;
+  return DecodingResult::Success;
+}
+
+bool HardwareDecoder::release(int64_t index, bool render) {
+  if (AMediaCodec_releaseOutputBuffer(videoDecoder, index, render) == AMEDIA_OK) {
+    return true;
+  }
+  LOGE("HardwareDecoder: Error on releasing Output Buffer.");
   return false;
+}
+
+std::shared_ptr<tgfx::ImageBuffer> HardwareDecoder::acquire(int64_t timestampNanoseconds) {
+  return imageReader->acquireNextBuffer(timestampNanoseconds);
 }
 
 }  // namespace pag

@@ -62,12 +62,11 @@ PAG_TEST(FrameDeliveryFenceTest, RejectedNonWindowSubmissionRetainsCallerOwnedSe
   auto surface = PAGSurface::MakeOffscreen(16, 16);
   ASSERT_NE(surface, nullptr);
   auto device = surface->drawable->getDevice();
+  auto supportsSemaphore = false;
   {
     DeviceLockScope scope(device);
     ASSERT_TRUE(static_cast<bool>(scope));
-    if (scope.context()->backend() != tgfx::Backend::OpenGL) {
-      GTEST_SKIP() << "The public BackendSemaphore currently only wraps GL sync objects.";
-    }
+    supportsSemaphore = scope.context()->backend() == tgfx::Backend::OpenGL;
   }
   PAGPlayer player = {};
   player.setSurface(surface);
@@ -76,9 +75,19 @@ PAG_TEST(FrameDeliveryFenceTest, RejectedNonWindowSubmissionRetainsCallerOwnedSe
   BackendSemaphore semaphore = {};
   EXPECT_FALSE(surface->draw(player.renderCache, graphic, &semaphore, true));
   EXPECT_TRUE(player.renderCache->hasSequenceFrameUnavailable());
-  ASSERT_TRUE(semaphore.isInitialized());
-  EXPECT_TRUE(surface->wait(semaphore));
+  ASSERT_EQ(semaphore.isInitialized(), supportsSemaphore);
+  EXPECT_EQ(surface->wait(semaphore), supportsSemaphore);
   EXPECT_TRUE(surface->waitUntilCompleted());
 }
 }  // namespace pag
 #endif
+
+namespace pag {
+PAG_TEST(FrameDeliveryFenceTest, EmptySemaphoreCannotBeWaitedWithoutASubmission) {
+  auto surface = PAGSurface::MakeOffscreen(16, 16);
+  ASSERT_NE(surface, nullptr);
+  BackendSemaphore semaphore = {};
+  EXPECT_FALSE(semaphore.isInitialized());
+  EXPECT_FALSE(surface->wait(semaphore));
+}
+}  // namespace pag

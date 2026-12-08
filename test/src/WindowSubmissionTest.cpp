@@ -18,6 +18,8 @@
 
 #include <array>
 #include <deque>
+// The fake window exercises the Android staging contract without a native window. It requires
+// tgfx internals and private-access tests; public frame-identity tests remain backend independent.
 #include "gpu/proxies/RenderTargetProxy.h"
 #include "gpu/resources/TextureView.h"
 #include "platform/ImageStream.h"
@@ -374,6 +376,31 @@ PAG_TEST(WindowSubmissionTest, StaleGenerationAndFailedPreparationCannotSwap) {
   EXPECT_EQ(rig.window->swaps, 0);
 }
 
+PAG_TEST(WindowSubmissionTest, AcceptedFramesReuseWindowSurfaceUntilCacheIsFreed) {
+  auto device = Devices::MakeDefault();
+  ASSERT_NE(device, nullptr);
+  SubmissionRig rig(device);
+  rig.stream->push(180, 1000);
+  rig.prepareFrame(1000);
+  ASSERT_TRUE(rig.draw());
+  auto windowSurface = rig.drawable->windowSurface;
+  ASSERT_NE(windowSurface, nullptr);
+  rig.stream->push(90, 2000);
+  rig.prepareFrame(2000);
+  ASSERT_TRUE(rig.draw());
+  EXPECT_EQ(rig.drawable->windowSurface, windowSurface);
+  EXPECT_EQ(rig.window->swaps, 2);
+  rig.expectPixel(90, 0, 255);
+  rig.surface->freeCache();
+  EXPECT_EQ(rig.drawable->windowSurface, nullptr);
+  rig.stream->push(60, 3000);
+  rig.prepareFrame(3000);
+  ASSERT_TRUE(rig.draw());
+  EXPECT_NE(rig.drawable->windowSurface, windowSurface);
+  EXPECT_EQ(rig.window->swaps, 3);
+  rig.expectPixel(60, 0, 255);
+}
+
 PAG_TEST(WindowSubmissionTest, UnverifiedReadyPixelsPublishWithoutBecomingCacheable) {
   auto device = Devices::MakeDefault();
   ASSERT_NE(device, nullptr);
@@ -459,11 +486,15 @@ PAG_TEST(WindowSubmissionTest, ResizeScalesAcceptedPixelsOverTheEntireCurrentWin
   rig.prepareFrame(1000);
   ASSERT_TRUE(rig.draw());
   EXPECT_EQ(rig.window->swaps, 1);
+  auto originalWindowSurface = rig.drawable->windowSurface;
+  ASSERT_NE(originalWindowSurface, nullptr);
   rig.window->resize(32);
   rig.stream->push(90, 2000);
   rig.prepareFrame(2000);
   ASSERT_TRUE(rig.draw());
   EXPECT_EQ(rig.window->swaps, 2);
+  EXPECT_NE(rig.drawable->windowSurface, originalWindowSurface);
+  EXPECT_EQ(rig.drawable->windowSurface->width(), 32);
   rig.expectPixel(90, 0, 255);
   rig.expectPixel(90, 0, 255, 1, 1);
   rig.expectPixel(0, 255, 255, 31, 31);

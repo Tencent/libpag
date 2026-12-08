@@ -30,7 +30,11 @@ class SurfaceDrawable : public Drawable {
   bool preparePresent(tgfx::Context* context) override;
 
  protected:
+  std::shared_ptr<tgfx::Surface> windowSurface = nullptr;
+
   std::shared_ptr<tgfx::Surface> onCreateSurface(tgfx::Context* context) override;
+
+  void onFreeSurface() override;
 
   /** Returns the window whose current frame receives accepted staging pixels. */
   virtual std::shared_ptr<tgfx::Window> getWindow() = 0;

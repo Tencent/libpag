@@ -28,6 +28,9 @@
 
 namespace pag {
 namespace {
+// Every queued frame reserves its raw snapshot plus the worst-case LZ4 output and frame header.
+// This is a process-wide reservation budget, not a per-file allowance. Two slots do not guarantee
+// that two frames fit: even one 4096 x 2160 RGBA frame needs more than 64 MiB for raw + scratch.
 constexpr size_t MAX_ASYNC_FRAME_BYTES = 64u * 1024u * 1024u;
 constexpr size_t MAX_ASYNC_FRAME_COUNT = 2;
 struct AsyncFrameBudget {
@@ -59,26 +62,6 @@ struct AsyncFrameSnapshot {
   const size_t reservedBytes;
 };
 
-static std::shared_ptr<AsyncFrameSnapshot> ReserveFrameSnapshot(size_t byteSize) {
-  if (byteSize == 0 || byteSize > MAX_ASYNC_FRAME_BYTES) {
-    return nullptr;
-  }
-  auto encodedSize = LZ4Encoder::GetMaxOutputSize(byteSize) + 12;
-  if (encodedSize > MAX_ASYNC_FRAME_BYTES - byteSize) {
-    return nullptr;
-  }
-  auto reservedBytes = byteSize + encodedSize;
-  auto& budget = GetAsyncFrameBudget();
-  std::lock_guard<std::mutex> lock(budget.locker);
-  if (budget.count >= MAX_ASYNC_FRAME_COUNT ||
-      reservedBytes > MAX_ASYNC_FRAME_BYTES - budget.bytes) {
-    return nullptr;
-  }
-  budget.bytes += reservedBytes;
-  budget.count++;
-  return std::make_shared<AsyncFrameSnapshot>(reservedBytes);
-}
-
 static constexpr uint8_t FILE_VERSION = 1;
 /**
  * [version: uint8_t]
@@ -103,6 +86,42 @@ static constexpr uint32_t TIME_RANGE_SIZE = 8;
  * [frameSize: uint64_t]
  */
 static constexpr uint32_t FRAME_HEAD_SIZE = 12;
+
+struct AsyncFrameBudgetRejection {
+  bool rejected = false;
+  size_t scratchBytes = 0;
+  size_t usedBytes = 0;
+  size_t usedCount = 0;
+};
+
+static std::shared_ptr<AsyncFrameSnapshot> ReserveFrameSnapshot(
+    size_t byteSize, AsyncFrameBudgetRejection* rejection) {
+  if (byteSize == 0) {
+    return nullptr;
+  }
+  // The output scratch is GetMaxOutputSize(raw) + 12: raw + raw / 255 + 16 + 12 for
+  // bundled LZ4, or raw + 12 for system LZ4. It coexists with the immutable raw snapshot,
+  // so budgeting only one raw frame can admit almost twice the intended allocation.
+  if (byteSize <= MAX_ASYNC_FRAME_BYTES) {
+    rejection->scratchBytes = LZ4Encoder::GetMaxOutputSize(byteSize) + FRAME_HEAD_SIZE;
+  }
+  auto& budget = GetAsyncFrameBudget();
+  {
+    std::lock_guard<std::mutex> lock(budget.locker);
+    if (byteSize > MAX_ASYNC_FRAME_BYTES ||
+        rejection->scratchBytes > MAX_ASYNC_FRAME_BYTES - byteSize ||
+        budget.count >= MAX_ASYNC_FRAME_COUNT ||
+        byteSize + rejection->scratchBytes > MAX_ASYNC_FRAME_BYTES - budget.bytes) {
+      rejection->rejected = true;
+      rejection->usedBytes = budget.bytes;
+      rejection->usedCount = budget.count;
+      return nullptr;
+    }
+    budget.bytes += byteSize + rejection->scratchBytes;
+    budget.count++;
+  }
+  return std::make_shared<AsyncFrameSnapshot>(byteSize + rejection->scratchBytes);
+}
 
 std::shared_ptr<SequenceFile> SequenceFile::Open(const std::string& filePath,
                                                  const tgfx::ImageInfo& info, int frameCount,
@@ -446,7 +465,8 @@ bool SequenceFile::writeFrameAsync(int index, std::shared_ptr<BitmapBuffer> bitm
     }
     pendingIndex = representative;
   }
-  auto snapshot = ReserveFrameSnapshot(_info.byteSize());
+  AsyncFrameBudgetRejection rejection = {};
+  auto snapshot = ReserveFrameSnapshot(_info.byteSize(), &rejection);
   if (snapshot != nullptr) {
     snapshot->pixels.alloc(_info.byteSize());
     if (!snapshot->pixels.isEmpty()) {
@@ -457,6 +477,7 @@ bool SequenceFile::writeFrameAsync(int index, std::shared_ptr<BitmapBuffer> bitm
         {
           std::lock_guard<std::mutex> lock(locker);
           pendingSnapshot = snapshot;
+          asyncBudgetRejectionReported = false;
         }
         DiskIOWorker::GetFrameCacheInstance()->submit(
             std::bind(&SequenceFile::finishAsyncWrite, std::move(self), representative, snapshot));
@@ -464,8 +485,29 @@ bool SequenceFile::writeFrameAsync(int index, std::shared_ptr<BitmapBuffer> bitm
       }
     }
   }
-  std::lock_guard<std::mutex> lock(locker);
-  pendingIndex = -1;
+  bool reportRejection = false;
+  {
+    std::lock_guard<std::mutex> lock(locker);
+    pendingIndex = -1;
+    if (rejection.rejected && !asyncBudgetRejectionReported) {
+      asyncBudgetRejectionReported = true;
+      reportRejection = true;
+    }
+  }
+  if (reportRejection) {
+    if (_info.byteSize() > MAX_ASYNC_FRAME_BYTES) {
+      LOGI(
+          "SequenceFile::writeFrameAsync() skipped caching %dx%d: raw=%zu exceeds the global "
+          "%zu-byte budget before LZ4 scratch is included.",
+          _info.width(), _info.height(), _info.byteSize(), MAX_ASYNC_FRAME_BYTES);
+    } else {
+      LOGI(
+          "SequenceFile::writeFrameAsync() skipped caching %dx%d: raw=%zu, LZ4 scratch=%zu, "
+          "global reserved=%zu/%zu bytes, frames=%zu/%zu. Rendering continues without this write.",
+          _info.width(), _info.height(), _info.byteSize(), rejection.scratchBytes,
+          rejection.usedBytes, MAX_ASYNC_FRAME_BYTES, rejection.usedCount, MAX_ASYNC_FRAME_COUNT);
+    }
+  }
   return false;
 }
 

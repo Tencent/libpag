@@ -18,7 +18,7 @@
 
 #include <array>
 #include <limits>
-#include "platform/android/CodecTimeline.h"
+#include "rendering/video/CodecTimeline.h"
 #include "rendering/video/FrameRead.h"
 #include "utils/TestUtils.h"
 
@@ -355,8 +355,14 @@ PAG_TEST(FrameIdentityTest, CodecTimelineRejectsExpiredOutputAndInvalidArguments
   ASSERT_TRUE(timeline.encode(0, &current));
   ASSERT_TRUE(timeline.decode(current, &decoded));
   EXPECT_EQ(decoded, 0);
+  EXPECT_LT(first, current);
+  EXPECT_LT(second, current);
   EXPECT_FALSE(timeline.decode(current - 1, &decoded));
   EXPECT_FALSE(timeline.decode(current + 1001, &decoded));
+  EXPECT_LT(current - 1, current);
+  EXPECT_GT(current + 1001, current);
+  EXPECT_TRUE(timeline.decode(current + 1000, &decoded));
+  EXPECT_EQ(decoded, 1000);
   timeline.invalidate();
   EXPECT_FALSE(timeline.decode(current, &decoded));
 }

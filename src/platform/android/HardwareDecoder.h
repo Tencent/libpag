@@ -23,13 +23,13 @@
 #include "android/native_window_jni.h"
 #include "media/NdkMediaCodec.h"
 #include "media/NdkMediaFormat.h"
-#include "platform/android/CodecTimeline.h"
 #include "platform/android/JVideoSurface.h"
+#include "rendering/video/CodecOutputReader.h"
 #include "rendering/video/VideoDecoder.h"
 #include "tgfx/platform/android/SurfaceTextureReader.h"
 
 namespace pag {
-class HardwareDecoder : public VideoDecoder {
+class HardwareDecoder : public VideoDecoder, private CodecOutputSource {
  public:
   ~HardwareDecoder() override;
 
@@ -47,13 +47,10 @@ class HardwareDecoder : public VideoDecoder {
 
   std::shared_ptr<FrameRead> getFrameRead() override;
 
-  bool releaseOutputBuffer(bool render);
-
  private:
   bool isValid = false;
   CodecTimeline timeline;
-  int64_t outputPresentationTime = 0;
-  bool outputEndPending = false;
+  CodecOutputReader outputReader;
 
   // AMediaCodec_start(原decoder.start)
   // AMediaCodec_flush(原decoder.flush)
@@ -62,15 +59,15 @@ class HardwareDecoder : public VideoDecoder {
   bool disableFlush = true;
 
   std::shared_ptr<tgfx::SurfaceTextureReader> imageReader = nullptr;
-  std::shared_ptr<FrameRead> frameRead = nullptr;
   Global<jobject> videoSurface = {};
   AMediaCodec* videoDecoder = nullptr;
   ANativeWindow* nativeWindow = nullptr;
-  ssize_t lastOutputBufferIndex = -1;
-  AMediaCodecBufferInfo* bufferInfo = nullptr;
 
   explicit HardwareDecoder(const VideoFormat& format);
   bool initDecoder(const VideoFormat& format);
+  DecodingResult dequeue(CodecOutput* output) override;
+  bool release(int64_t index, bool render) override;
+  std::shared_ptr<tgfx::ImageBuffer> acquire(int64_t timestampNanoseconds) override;
 
   friend class HardwareDecoderFactory;
 };

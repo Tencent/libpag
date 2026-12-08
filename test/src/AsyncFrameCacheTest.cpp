@@ -319,30 +319,61 @@ PAG_TEST(AsyncFrameCacheTest, GlobalBackpressureDropsWritesNotPixels) {
     ScopedFrameWriterBlock block;
     ASSERT_TRUE(first->writeFrameAsync(0, bitmap));
     ASSERT_TRUE(second->writeFrameAsync(0, bitmap));
+    EXPECT_FALSE(first->writeFrameAsync(1, bitmap));
+    PAG_PRIVATE_ACCESS(EXPECT_FALSE(first->asyncBudgetRejectionReported);)
+    PAG_PRIVATE_ACCESS(EXPECT_FALSE(third->asyncBudgetRejectionReported);)
     EXPECT_FALSE(third->writeFrameAsync(0, bitmap));
+    PAG_PRIVATE_ACCESS(EXPECT_TRUE(third->asyncBudgetRejectionReported);)
+    EXPECT_FALSE(third->writeFrameAsync(0, bitmap));
+    PAG_PRIVATE_ACCESS(EXPECT_TRUE(third->asyncBudgetRejectionReported);)
     EXPECT_FALSE(third->isComplete());
     PAG_PRIVATE_ACCESS(EXPECT_EQ(third->pendingIndex, -1);)
     EXPECT_EQ(pixels.front(), 71);
   }
-  DiskIOWorker::GetFrameCacheInstance()->waitAll();
-  EXPECT_TRUE(third->writeFrameAsync(0, bitmap));
-  DiskIOWorker::GetFrameCacheInstance()->waitAll();
+  {
+    ScopedFrameWriterBlock block;
+    ASSERT_TRUE(third->writeFrameAsync(0, bitmap));
+    PAG_PRIVATE_ACCESS(EXPECT_FALSE(third->asyncBudgetRejectionReported);)
+    EXPECT_FALSE(third->writeFrameAsync(1, bitmap));
+    PAG_PRIVATE_ACCESS(EXPECT_FALSE(third->asyncBudgetRejectionReported);)
+  }
   EXPECT_GT(third->fileSize(), 0u);
+  {
+    ScopedFrameWriterBlock block;
+    ASSERT_TRUE(first->writeFrameAsync(1, bitmap));
+    ASSERT_TRUE(second->writeFrameAsync(1, bitmap));
+    EXPECT_FALSE(third->writeFrameAsync(1, bitmap));
+    PAG_PRIVATE_ACCESS(EXPECT_TRUE(third->asyncBudgetRejectionReported);)
+    PAG_PRIVATE_ACCESS(EXPECT_EQ(third->pendingIndex, -1);)
+  }
+  ASSERT_TRUE(third->writeFrameAsync(1, bitmap));
+  PAG_PRIVATE_ACCESS(EXPECT_FALSE(third->asyncBudgetRejectionReported);)
+  DiskIOWorker::GetFrameCacheInstance()->waitAll();
+  EXPECT_TRUE(third->isComplete());
 }
 
 PAG_TEST(AsyncFrameCacheTest, ByteBudgetIsCheckedBeforeCopy) {
   ScopedFrameCacheDrain drain;
-  auto info = tgfx::ImageInfo::Make(8192, 2048, tgfx::ColorType::RGBA_8888);
+  auto info = tgfx::ImageInfo::Make(4096, 2160, tgfx::ColorType::RGBA_8888);
+  constexpr size_t budgetBytes = 64u * 1024u * 1024u;
+  ASSERT_LT(info.byteSize(), budgetBytes);
+  ASSERT_GT(info.byteSize() + LZ4Encoder::GetMaxOutputSize(info.byteSize()) + 12, budgetBytes);
   auto file = MakeTemporaryAsyncTestFile(info);
   ASSERT_NE(file, nullptr);
   tgfx::Buffer pixels(info.byteSize());
   ASSERT_FALSE(pixels.isEmpty());
   pixels.bytes()[0] = 17;
   pixels.bytes()[pixels.size() - 1] = 17;
-  EXPECT_FALSE(file->writeFrameAsync(0, BitmapBuffer::Wrap(info, pixels.bytes())));
+  PAG_PRIVATE_ACCESS(EXPECT_FALSE(file->asyncBudgetRejectionReported);)
+  auto bitmap = BitmapBuffer::Wrap(info, pixels.bytes());
+  EXPECT_FALSE(file->writeFrameAsync(0, bitmap));
+  PAG_PRIVATE_ACCESS(EXPECT_TRUE(file->asyncBudgetRejectionReported);)
+  EXPECT_FALSE(file->writeFrameAsync(1, bitmap));
+  PAG_PRIVATE_ACCESS(EXPECT_TRUE(file->asyncBudgetRejectionReported);)
   EXPECT_EQ(pixels.bytes()[0], 17);
   EXPECT_EQ(pixels.bytes()[pixels.size() - 1], 17);
   PAG_PRIVATE_ACCESS(EXPECT_EQ(file->pendingIndex, -1);)
+  PAG_PRIVATE_ACCESS(EXPECT_EQ(file->pendingSnapshot, nullptr);)
   EXPECT_EQ(file->fileSize(), 0u);
 }
 

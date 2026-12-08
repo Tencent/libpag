@@ -38,6 +38,8 @@ class CodecTimeline {
     return valid;
   }
 
+  /** MediaCodec may attach EOS to the last image or to an empty marker. A zero-sized EOS has no
+   * pixels and its presentation timestamp must not be used to identify a frame. */
   static bool hasImage(bool endOfStream, int32_t size) {
     return !endOfStream || size > 0;
   }

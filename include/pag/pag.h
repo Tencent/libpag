@@ -1262,8 +1262,15 @@ class PAG_API PAGSurface {
   void updateSize();
 
   /**
-   * Erases all pixels of the surface with transparent color. Returns true if the content has
-   * changed.
+   * Clears the current render target to transparent and requests presentation. Android window-backed
+   * surfaces clear their staging target before copying it to the window. If presentation
+   * preparation fails, the staging target may be cleared while the previously presented frame
+   * remains visible.
+   *
+   * @return true if the target was cleared and presentation was requested, even if it was already
+   *         transparent. Returns false if the context or target is unavailable, or presentation
+   *         preparation fails. A false result does not guarantee that pixels are unchanged, and
+   *         a true result does not confirm that the display has presented the cleared frame.
    */
   bool clearAll();
 
@@ -1280,8 +1287,20 @@ class PAG_API PAGSurface {
   HardwareBufferRef getHardwareBuffer();
 
   /**
-   * Copies pixels from current PAGSurface to dstPixels with specified color type, alpha type and
-   * row bytes. Returns true if pixels are copied to dstPixels.
+   * Copies the most recent drawing result from the current render target to dstPixels. For Android
+   * window-backed surfaces, this reads the staging target, which may contain a frame that was not
+   * presented. This method does not draw another frame or guarantee pixels from the most recently
+   * presented frame. Synchronous readback may wait for GPU work on supported backends.
+   *
+   * @param colorType The destination pixel color format.
+   * @param alphaType The destination alpha representation.
+   * @param dstPixels Writable memory large enough for every row of the surface in the specified
+   *                  format and stride. Must not be nullptr.
+   * @param dstRowBytes The number of bytes between successive destination rows. Must be at least
+   *                    the surface width times the bytes per pixel, or zero for tightly packed rows.
+   * @return true if pixels were copied. Returns false if no render target is available, the context
+   *         cannot be acquired, the destination parameters are invalid, or readback is unsupported
+   *         or fails. A true result does not imply that the copied frame was presented.
    */
   bool readPixels(ColorType colorType, AlphaType alphaType, void* dstPixels, size_t dstRowBytes);
 

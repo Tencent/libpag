@@ -175,6 +175,7 @@ class SequenceFile {
   std::shared_ptr<AsyncFrameSnapshot> pendingSnapshot = nullptr;
   int pendingIndex = -1;
   bool cacheWriteFailed = false;
+  bool asyncBudgetRejectionReported = false;
   DiskCache* diskCache = nullptr;
   uint32_t fileID = 0;
   // `handle` owns the FILE*, while `file` is a non-owning alias of handle->file used by all IO

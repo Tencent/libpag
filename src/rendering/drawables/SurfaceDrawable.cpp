@@ -42,7 +42,11 @@ bool SurfaceDrawable::preparePresent(tgfx::Context* context) {
   if (image == nullptr) {
     return false;
   }
-  auto windowSurface = tgfx::Surface::MakeFrom(context, getWindow());
+  updateSize();
+  if (windowSurface == nullptr || windowSurface->getContext() != context ||
+      windowSurface->width() != width() || windowSurface->height() != height()) {
+    windowSurface = tgfx::Surface::MakeFrom(context, getWindow());
+  }
   if (windowSurface == nullptr) {
     return false;
   }
@@ -50,11 +54,14 @@ bool SurfaceDrawable::preparePresent(tgfx::Context* context) {
   paint.setBlendMode(tgfx::BlendMode::Src);
   // A resize can change native dimensions before staging is recreated. Replace the entire current
   // frame so its initial clear cannot escape as a partial or rejected presentation. Nearest keeps
-  // the Src replacement opaque for this one-frame transition; staging is recreated at the new size
-  // on the next frame, so smoothing here would only blend the window clear color into the edges.
+  // the accepted texels unchanged during the resize transition; it does not smooth their edges.
   windowSurface->getCanvas()->drawImageRect(
       std::move(image), tgfx::Rect::MakeWH(windowSurface->width(), windowSurface->height()),
       tgfx::SamplingOptions(tgfx::FilterMode::Nearest), &paint);
   return true;
+}
+
+void SurfaceDrawable::onFreeSurface() {
+  windowSurface = nullptr;
 }
 }  // namespace pag
