@@ -23,6 +23,8 @@
 #include "tgfx/core/ImageBuffer.h"
 
 namespace pag {
+enum class FrameVerification { Verified, Unverified };
+
 struct FrameRead {
   struct Options {
     int64_t targetTimestamp = -1;
@@ -31,6 +33,9 @@ struct FrameRead {
   std::shared_ptr<tgfx::ImageBuffer> buffer = nullptr;
   std::shared_ptr<std::atomic<uint64_t>> sourceGeneration = nullptr;
   uint64_t generation = 0;
+  // Synchronous bitmap readers produce the requested frame. Platforms without a frame receipt
+  // explicitly mark their ready pixels Unverified so display can proceed without caching them.
+  FrameVerification verification = FrameVerification::Verified;
   // The target passed to acquireNextBuffer(), usually codec PTS * 1000, not a measured receipt.
   // A Ready buffer verifies this binding in tgfx; it does not redefine the playback sample time.
   int64_t verifiedTargetTimestamp = -1;
@@ -46,6 +51,7 @@ struct FrameRead {
     copy->buffer = buffer;
     copy->sourceGeneration = sourceGeneration;
     copy->generation = generation;
+    copy->verification = verification;
     copy->options->targetTimestamp = options->targetTimestamp;
     return copy;
   }
@@ -67,6 +73,11 @@ struct FrameRead {
   bool matchesTarget() const {
     return hasValidBuffer() &&
            (options->targetTimestamp < 0 || verifiedTargetTimestamp == options->targetTimestamp);
+  }
+
+  /** Returns whether the delivered pixels are verified and may enter an exact frame cache. */
+  bool hasVerifiedDelivery() const {
+    return verification == FrameVerification::Verified && matchesTarget();
   }
 };
 }  // namespace pag

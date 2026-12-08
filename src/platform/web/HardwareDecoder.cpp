@@ -101,6 +101,7 @@ std::shared_ptr<tgfx::ImageBuffer> HardwareDecoder::onRenderFrame() {
       currentFrame = frameId;
       lastDecodedBuffer = imageReader->acquireNextBuffer();
       frameRead = std::make_shared<FrameRead>();
+      frameRead->verification = FrameVerification::Unverified;
       frameRead->sourceGeneration = sourceGeneration;
       frameRead->generation = sourceGeneration->load(std::memory_order_acquire);
       frameRead->buffer = lastDecodedBuffer;

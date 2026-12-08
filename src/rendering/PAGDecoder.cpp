@@ -32,10 +32,10 @@
 
 namespace pag {
 
-// Versioning the rendered-frame caches keeps pixels produced before delivery validation out of
-// new decoders. Changing the on-disk frame format must bump this prefix; old files are evicted by
-// the DiskCache size limit instead of being migrated.
-static constexpr char PAG_DECODER_CACHE_KEY_PREFIX[] = "PAGDecoder.v2.";
+// Cache keys isolate pixels produced before the current delivery and cacheability policy. Bump
+// this prefix when either that policy or the on-disk format changes; old files are evicted by the
+// DiskCache size limit instead of being migrated.
+static constexpr char PAG_DECODER_CACHE_KEY_PREFIX[] = "PAGDecoder.v3.";
 
 static std::string DefaultCacheKeyGeneratorFunc(PAGDecoder* decoder,
                                                 std::shared_ptr<PAGComposition> composition) {
@@ -236,6 +236,7 @@ bool PAGDecoder::readFrameInternal(int index, std::shared_ptr<BitmapBuffer> bitm
 #else
   auto success = sequenceFile->readFrame(index, bitmap);
 #endif
+  auto cacheable = true;
   if (!success) {
     // A failed render marks the whole decoder, not just the frame: the failing part is usually a
     // sequence decoder shared by every frame, and any frame rendered without it is incomplete.
@@ -252,13 +253,16 @@ bool PAGDecoder::readFrameInternal(int index, std::shared_ptr<BitmapBuffer> bitm
     if (success) {
       failedRenderRetryTime = 0;
       failedRenderCount = 0;
+      cacheable = reader->isFrameCacheable();
+      if (cacheable) {
 #ifdef __ANDROID__
-      sequenceFile->writeFrameAsync(index, bitmap);
+        sequenceFile->writeFrameAsync(index, bitmap);
 #else
-      if (!sequenceFile->writeFrame(index, bitmap)) {
-        LOGE("PAGDecoder::readFrame() Failed to write frame to SequenceFile!");
-      }
+        if (!sequenceFile->writeFrame(index, bitmap)) {
+          LOGE("PAGDecoder::readFrame() Failed to write frame to SequenceFile!");
+        }
 #endif
+      }
     } else if (reader != nullptr && reader->hasPendingFrame()) {
       failedRenderRetryTime = 0;
       failedRenderCount = 0;
@@ -278,7 +282,9 @@ bool PAGDecoder::readFrameInternal(int index, std::shared_ptr<BitmapBuffer> bitm
     }
   }
   if (success) {
-    lastReadIndex = index;
+    // Display-only pixels must be read again even for this index when delivery recovers. Consumers
+    // also use checkFrameChanged() after a read to decide whether it can enter a memory cache.
+    lastReadIndex = cacheable ? index : -1;
   }
   return success;
 }

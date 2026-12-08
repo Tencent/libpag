@@ -374,6 +374,22 @@ PAG_TEST(WindowSubmissionTest, StaleGenerationAndFailedPreparationCannotSwap) {
   EXPECT_EQ(rig.window->swaps, 0);
 }
 
+PAG_TEST(WindowSubmissionTest, UnverifiedReadyPixelsPublishWithoutBecomingCacheable) {
+  auto device = Devices::MakeDefault();
+  ASSERT_NE(device, nullptr);
+  SubmissionRig rig(device);
+  rig.stream->push(180, 1000);
+  rig.prepareFrame(-1);
+  rig.result->getFrameRead()->verification = FrameVerification::Unverified;
+  rig.player.renderCache->setStrictSequencePublication(true);
+  ASSERT_TRUE(rig.draw());
+  EXPECT_EQ(rig.window->swaps, 1);
+  EXPECT_FALSE(rig.player.renderCache->hasSequenceFrameUnavailable());
+  EXPECT_FALSE(rig.player.renderCache->hasSequenceDecodeFailure());
+  EXPECT_TRUE(rig.player.renderCache->hasUncacheableSequenceFrames());
+  rig.expectPixel(180, 0, 255);
+}
+
 PAG_TEST(WindowSubmissionTest, ValidFallbackCanPublishButStrictOrMismatchedFallbackCannot) {
   auto device = Devices::MakeDefault();
   ASSERT_NE(device, nullptr);

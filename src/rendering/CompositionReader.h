@@ -51,6 +51,9 @@ class CompositionReader {
   /** Returns whether the last read is waiting for a video texture rather than a decode retry. */
   bool hasPendingFrame();
 
+  /** Returns whether the last frame has complete verified pixels suitable for an exact cache. */
+  bool isFrameCacheable();
+
  private:
   std::mutex locker = {};
   PAGPlayer* pagPlayer = nullptr;

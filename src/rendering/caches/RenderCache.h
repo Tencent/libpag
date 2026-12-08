@@ -79,6 +79,11 @@ class RenderCache : public Performance {
     return lastFrameHasSequenceFrameUnavailable;
   }
 
+  /** Returns true when the last draw omitted a failed video or used unverified sequence pixels. */
+  bool hasUncacheableSequenceFrames() const {
+    return lastFrameHasUncacheableSequenceFrames;
+  }
+
   /** Checks submitted sequence reads before publishing the drawn frame. */
   void checkSequenceDecodeFailure();
 
@@ -228,19 +233,28 @@ class RenderCache : public Performance {
   struct SequenceUsage {
     SequenceImageQueue* queue = nullptr;
     std::shared_ptr<SequenceReadResult> result = nullptr;
+    std::shared_ptr<tgfx::Image> retryImage = nullptr;
     bool drawn = false;
     bool cached = false;
+    bool video = false;
+    bool ignored = false;
   };
 
   std::unordered_map<ID, std::shared_ptr<tgfx::Image>> decodedAssetImages = {};
   struct SequenceFailureState {
     uint32_t consecutiveFailures = 0;
+    int64_t firstFailureTime = 0;
     int64_t retryAfterTime = 0;
+    bool ignored = false;
   };
+  int64_t (*sequenceClock)() = nullptr;
 
   std::unordered_map<ID, std::shared_ptr<SequenceReadResult>> staticSequenceResults = {};
   std::unordered_map<ID, std::shared_ptr<SequenceReadResult>> usedStaticSequences = {};
   std::unordered_set<ID> drawnStaticSequences = {};
+  std::unordered_set<ID> ignoredStaticSequences = {};
+  std::unordered_set<ID> cachedStaticSequences = {};
+  std::unordered_map<ID, std::shared_ptr<tgfx::Image>> staticRetryImages = {};
   std::unordered_set<ID> staticVideoSequenceIDs = {};
   std::unordered_map<ID, std::vector<SequenceImageQueue*>> sequenceCaches = {};
   std::unordered_map<ID, std::unordered_map<Frame, SequenceUsage>> usedSequences = {};
@@ -248,6 +262,7 @@ class RenderCache : public Performance {
   bool lastFrameHasSequenceDecodeFailure = false;
   bool lastFrameHasSequenceFramePending = false;
   bool lastFrameHasSequenceFrameUnavailable = false;
+  bool lastFrameHasUncacheableSequenceFrames = false;
   bool strictSequencePublication = false;
   bool _sequenceCacheInvalidated = false;
 
@@ -275,7 +290,9 @@ class RenderCache : public Performance {
   void checkSequenceUsage(ID assetID, const SequenceUsage& usage,
                           std::unordered_set<ID>* failedAssets,
                           std::unordered_set<ID>* succeededAssets);
-  bool canRetrySequence(ID uniqueID);
+  bool canRetrySequence(ID uniqueID) const;
+  bool isSequenceIgnored(ID uniqueID, bool video) const;
+  void prepareIgnoredSequenceRetry(ID uniqueID);
   void recordSequenceFailure(ID uniqueID);
   void recordSequenceSuccess(ID uniqueID);
 

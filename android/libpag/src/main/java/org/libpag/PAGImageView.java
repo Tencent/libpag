@@ -707,7 +707,8 @@ public class PAGImageView extends View implements PAGAnimator.Listener {
                 flushBitmap.prepareToDraw();
             }
             renderBitmap = flushBitmap;
-            if (_cacheAllFramesInMemory && flushBitmap != null) {
+            if (_cacheAllFramesInMemory && flushBitmap != null && !freezeDraw.get()
+                    && decoderInfo.hasPAGDecoder() && !decoderInfo.checkFrameChanged(frame)) {
                 bitmapCache.put(frame, flushBitmap);
             }
         }

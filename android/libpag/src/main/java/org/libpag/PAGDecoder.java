@@ -92,8 +92,9 @@ public class PAGDecoder {
 
     /**
      * Returns true if the frame at the given index has changed since the last copyFrameTo(),
-     * readFrameTo(), or frameAtIndex() call. The caller should skip the corresponding call
-     * if the frame has not changed.
+     * readFrame(), or frameAtIndex() call. The caller should skip reading an unchanged frame.
+     * After a successful display-only read, this remains true if a persistently failing video was
+     * omitted or pixels were unverified; callers must not retain such pixels in an all-frames cache.
      */
     public native boolean checkFrameChanged(int index);
 

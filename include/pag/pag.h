@@ -1673,8 +1673,12 @@ class PAG_API PAGDecoder {
   float frameRate();
 
   /**
-   * Returns true if the frame at the given index has changed since the last readFrame() call. The
-   * caller should skip the corresponding reading call if the frame has not changed.
+   * Returns whether the frame must be read again. The caller should skip reading an unchanged
+   * frame. After a successful read, this remains true for display-only pixels with an ignored video
+   * or unverified delivery; such pixels must not enter a persistent or all-frames memory cache.
+   *
+   * @param index The zero-based index of the image frame.
+   * @returns True if the frame needs another read, including a display-only result.
    */
   bool checkFrameChanged(int index);
 
@@ -1683,7 +1687,16 @@ class PAG_API PAGDecoder {
    * false if failed. Note that caller must ensure that colorType, alphaType, and dstRowBytes stay
    * the same throughout every reading call. Otherwise, it may return false. When a frame render
    * fails, the decoder enters a cooldown and returns false immediately for any frame not yet
-   * cached on disk until the cooldown elapses, instead of re-rendering on every call.
+   * cached on disk until the cooldown elapses, instead of re-rendering on every call. Persistent
+   * video failures may produce display-only pixels with that video omitted. These and unverified
+   * frames are not written to the decoder's disk cache and leave checkFrameChanged(index) true.
+   *
+   * @param index The zero-based index of the image frame.
+   * @param pixels The destination memory for decoded pixels.
+   * @param rowBytes The number of bytes between successive rows in the destination.
+   * @param colorType The destination pixel color format.
+   * @param alphaType The destination alpha representation.
+   * @returns True if displayable pixels were read; false if the read failed or is still pending.
    */
   bool readFrame(int index, void* pixels, size_t rowBytes,
                  ColorType colorType = ColorType::RGBA_8888,
@@ -1694,7 +1707,12 @@ class PAG_API PAGDecoder {
    * false if failed. Reading image frames into HardwareBuffer usually has better performance than
    * reading into memory. When a frame render fails, the decoder enters a cooldown and returns false
    * immediately for any frame not yet cached on disk until the cooldown elapses, instead of
-   * re-rendering on every call.
+   * re-rendering on every call. A successful display-only read can omit a persistently failing
+   * video or contain unverified pixels; it leaves checkFrameChanged(index) true and is not cached.
+   *
+   * @param index The zero-based index of the image frame.
+   * @param hardwareBuffer The destination hardware buffer for decoded pixels.
+   * @returns True if displayable pixels were read; false if the read failed or is still pending.
    */
   bool readFrame(int index, HardwareBufferRef hardwareBuffer);
 

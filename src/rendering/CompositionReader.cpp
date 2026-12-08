@@ -72,6 +72,11 @@ bool CompositionReader::hasPendingFrame() {
   return pagPlayer->renderCache->hasSequenceFramePending();
 }
 
+bool CompositionReader::isFrameCacheable() {
+  std::lock_guard<std::mutex> autoLock(locker);
+  return !pagPlayer->renderCache->hasUncacheableSequenceFrames();
+}
+
 bool CompositionReader::renderFrame(double progress) {
   pagPlayer->setProgress(progress);
   auto success = pagPlayer->flush();

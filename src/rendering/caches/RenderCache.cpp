@@ -38,8 +38,10 @@ static constexpr int PURGEABLE_EXPIRED_FRAME = 10;
 static constexpr float SCALE_FACTOR_PRECISION = 0.001f;
 static constexpr float MIPMAP_ENABLED_THRESHOLD = 0.4f;
 static constexpr int64_t DECODING_VISIBLE_DISTANCE = 500000;  // 提前 500ms 开始解码。
+static constexpr int64_t VIDEO_FAILURE_IGNORE_DELAY = 2000000;
 
-RenderCache::RenderCache(PAGStage* stage) : _uniqueID(UniqueID::Next()), stage(stage) {
+RenderCache::RenderCache(PAGStage* stage)
+    : _uniqueID(UniqueID::Next()), stage(stage), sequenceClock(tgfx::Clock::Now) {
 }
 
 RenderCache::~RenderCache() {
@@ -105,7 +107,7 @@ void RenderCache::preparePreComposeLayer(PreComposeLayer* layer) {
     return;
   }
   auto result = sequenceCaches.find(composition->uniqueID);
-  if (result != sequenceCaches.end()) {
+  if (result != sequenceCaches.end() || !canRetrySequence(composition->uniqueID)) {
     return;
   }
   auto queue = makeSequenceImageQueue(info);
@@ -138,7 +140,9 @@ void RenderCache::prepareNextFrame() {
       continue;
     }
     for (auto& map : item.second) {
-      map.second.queue->prepareNextImage();
+      if (map.second.queue != nullptr) {
+        map.second.queue->prepareNextImage();
+      }
     }
   }
 #endif
@@ -151,7 +155,8 @@ static SequenceDeliveryState GetSequenceDeliveryState(
   auto status = result->status.load(std::memory_order_acquire);
   auto frame = result->getFrameRead();
   if ((status == SequenceReadStatus::Succeeded || status == SequenceReadStatus::Fallback) &&
-      frame->matchesTarget()) {
+      (frame->matchesTarget() ||
+       (frame->verification == FrameVerification::Unverified && frame->hasValidBuffer()))) {
     return SequenceDeliveryState::Valid;
   }
   if (!frame->isCurrent()) {
@@ -179,10 +184,22 @@ void RenderCache::invalidateSequenceFrameRead(ID assetID) {
 void RenderCache::checkSequenceUsage(ID assetID, const SequenceUsage& usage,
                                      std::unordered_set<ID>* failedAssets,
                                      std::unordered_set<ID>* succeededAssets) {
+  auto ignored = usage.ignored || isSequenceIgnored(assetID, usage.video);
+  if (usage.drawn && ignored) {
+    lastFrameHasUncacheableSequenceFrames = true;
+    _sequenceCacheInvalidated = true;
+    sequenceFailureStates[assetID].ignored = true;
+  }
   if (usage.result == nullptr) {
     if (usage.drawn) {
-      lastFrameHasSequenceFrameUnavailable = true;
-      _sequenceCacheInvalidated = true;
+      if (!ignored) {
+        lastFrameHasSequenceFrameUnavailable = true;
+        lastFrameHasSequenceDecodeFailure = true;
+        _sequenceCacheInvalidated = true;
+      }
+      if (!usage.cached) {
+        failedAssets->insert(assetID);
+      }
     }
     return;
   }
@@ -192,17 +209,29 @@ void RenderCache::checkSequenceUsage(ID assetID, const SequenceUsage& usage,
       delivery == SequenceDeliveryState::Invalid || status == SequenceReadStatus::Fallback;
   if (usage.drawn) {
     if (delivery != SequenceDeliveryState::Valid) {
-      lastFrameHasSequenceFramePending |= delivery == SequenceDeliveryState::Pending;
-      lastFrameHasSequenceFrameUnavailable = true;
-      _sequenceCacheInvalidated = true;
-      invalidateSequenceFrameRead(assetID);
-    } else if (status == SequenceReadStatus::Succeeded) {
-      succeededAssets->insert(assetID);
+      if (!ignored) {
+        lastFrameHasSequenceFramePending |= delivery == SequenceDeliveryState::Pending;
+        lastFrameHasSequenceFrameUnavailable = true;
+        _sequenceCacheInvalidated = true;
+      }
+      if (!ignored || delivery == SequenceDeliveryState::Invalid) {
+        invalidateSequenceFrameRead(assetID);
+      }
+    } else {
+      if (!usage.result->getFrameRead()->hasVerifiedDelivery()) {
+        lastFrameHasUncacheableSequenceFrames = true;
+        _sequenceCacheInvalidated = true;
+      }
+      if (status == SequenceReadStatus::Succeeded && !usage.cached) {
+        succeededAssets->insert(assetID);
+      }
     }
-    if (decodeFailed) {
-      lastFrameHasSequenceDecodeFailure = true;
-      _sequenceCacheInvalidated = true;
-      if (usage.queue == nullptr) {
+    if (decodeFailed || usage.cached) {
+      if (!ignored) {
+        lastFrameHasSequenceDecodeFailure = true;
+        _sequenceCacheInvalidated = true;
+      }
+      if (usage.queue == nullptr && decodeFailed) {
         invalidateSequenceFrameRead(assetID);
       }
     }
@@ -225,6 +254,9 @@ void RenderCache::checkSequenceDecodeFailure() {
     SequenceUsage usage = {};
     usage.result = item.second;
     usage.drawn = drawnStaticSequences.count(item.first) != 0;
+    usage.cached = cachedStaticSequences.count(item.first) != 0;
+    usage.video = staticVideoSequenceIDs.count(item.first) != 0;
+    usage.ignored = ignoredStaticSequences.count(item.first) != 0;
     checkSequenceUsage(item.first, usage, &failedAssets, &succeededAssets);
   }
   for (auto& item : usedSequences) {
@@ -241,8 +273,8 @@ void RenderCache::checkSequenceDecodeFailure() {
     }
   }
   if (lastFrameHasSequenceFramePending || lastFrameHasSequenceDecodeFailure ||
-      lastFrameHasSequenceFrameUnavailable) {
-    // A parent snapshot can contain the failed sequence under a different asset ID.
+      lastFrameHasSequenceFrameUnavailable || lastFrameHasUncacheableSequenceFrames) {
+    // Parent snapshots must not retain missing video or unverified sequence pixels.
     for (auto assetID : frameSnapshotIDs) {
       removeSnapshot(assetID);
     }
@@ -277,11 +309,15 @@ void RenderCache::beginFrame() {
   usedAssets = {};
   usedStaticSequences = {};
   drawnStaticSequences = {};
+  ignoredStaticSequences = {};
+  cachedStaticSequences = {};
+  staticRetryImages = {};
   usedSequences = {};
   frameSnapshotIDs = {};
   lastFrameHasSequenceDecodeFailure = false;
   lastFrameHasSequenceFramePending = false;
   lastFrameHasSequenceFrameUnavailable = false;
+  lastFrameHasUncacheableSequenceFrames = false;
   resetPerformance();
 }
 
@@ -590,39 +626,61 @@ std::shared_ptr<tgfx::Image> RenderCache::getStaticSequenceImage(
     return nullptr;
   }
   auto assetID = sequence->uniqueID();
-  if (!canRetrySequence(assetID)) {
-    lastFrameHasSequenceFrameUnavailable = true;
-    return nullptr;
-  }
+  auto drawn = drawnStaticSequences.count(assetID) != 0;
   usedAssets.insert(assetID);
   drawnStaticSequences.insert(assetID);
   if (sequence->isVideo()) {
     staticVideoSequenceIDs.insert(assetID);
   }
-  usedStaticSequences[assetID] = staticSequenceResults[assetID];
-  auto result = decodedAssetImages.find(assetID);
-  if (result != decodedAssetImages.end()) {
-    auto decodedImage = result->second;
-    decodedAssetImages.erase(result);
-    return decodedImage;
-  }
-  auto image = assetImages[assetID];
-  if (image != nullptr) {
-    return image;
-  }
-  auto readResult = std::make_shared<SequenceReadResult>();
-  readResult->requestID = 1;
-  readResult->targetFrame = 0;
-  image = sequence->makeStaticImage(getFileByAssetID(assetID), _useDiskCache, readResult);
-  image = applyAssetMipmaps(assetID, std::move(image));
-  if (image == nullptr) {
-    readResult->status.store(SequenceReadStatus::Failed, std::memory_order_release);
-    usedStaticSequences[assetID] = readResult;
+  auto ignored = isSequenceIgnored(assetID, sequence->isVideo());
+  if (ignored && drawn) {
     return nullptr;
   }
-  assetImages[assetID] = image;
-  staticSequenceResults[assetID] = readResult;
-  usedStaticSequences[assetID] = readResult;
+  if (ignored) {
+    ignoredStaticSequences.insert(assetID);
+    lastFrameHasUncacheableSequenceFrames = true;
+    _sequenceCacheInvalidated = true;
+  }
+  usedStaticSequences[assetID] = staticSequenceResults[assetID];
+  if (!canRetrySequence(assetID)) {
+    cachedStaticSequences.insert(assetID);
+    if (!ignored) {
+      lastFrameHasSequenceFrameUnavailable = true;
+      lastFrameHasSequenceDecodeFailure = true;
+      _sequenceCacheInvalidated = true;
+    }
+    return nullptr;
+  }
+  auto image = assetImages[assetID];
+  auto result = decodedAssetImages.find(assetID);
+  if (result != decodedAssetImages.end()) {
+    image = result->second;
+    decodedAssetImages.erase(result);
+  }
+  if (image == nullptr) {
+    auto readResult = std::make_shared<SequenceReadResult>();
+    readResult->requestID = 1;
+    readResult->targetFrame = 0;
+    image = sequence->makeStaticImage(getFileByAssetID(assetID), _useDiskCache, readResult);
+    image = applyAssetMipmaps(assetID, std::move(image));
+    if (image == nullptr) {
+      readResult->status.store(SequenceReadStatus::Failed, std::memory_order_release);
+    } else {
+      assetImages[assetID] = image;
+      staticSequenceResults[assetID] = readResult;
+    }
+    usedStaticSequences[assetID] = readResult;
+  }
+  if (ignored) {
+    if (context != nullptr) {
+      prepareIgnoredSequenceRetry(assetID);
+      if (image != nullptr) {
+        // Creating the texture proxy schedules buffer delivery even though this video is not drawn.
+        staticRetryImages[assetID] = image->makeTextureImage(context);
+      }
+    }
+    return nullptr;
+  }
   return image;
 }
 
@@ -641,20 +699,37 @@ void RenderCache::prepareSequenceImage(std::shared_ptr<SequenceInfo> sequence, F
 
 std::shared_ptr<tgfx::Image> RenderCache::getSequenceImage(std::shared_ptr<SequenceInfo> sequence,
                                                            Frame targetFrame) {
-  if (sequence == nullptr) {
+  if (sequence == nullptr || (!_videoEnabled && sequence->isVideo())) {
     return nullptr;
   }
+  auto assetID = sequence->uniqueID();
+  auto cached = !canRetrySequence(assetID);
+  auto ignored = isSequenceIgnored(assetID, sequence->isVideo());
   auto queue = getSequenceImageQueue(sequence, targetFrame);
+  auto& usage = usedSequences[assetID][targetFrame];
+  if (ignored && usage.drawn) {
+    return nullptr;
+  }
+  usage.drawn = true;
+  usage.cached = cached;
+  usage.video = sequence->isVideo();
+  usage.ignored = ignored;
+  if (ignored) {
+    lastFrameHasUncacheableSequenceFrames = true;
+    _sequenceCacheInvalidated = true;
+  }
   if (queue == nullptr) {
-    if (_videoEnabled || !sequence->isVideo()) {
+    if (!ignored) {
       lastFrameHasSequenceFrameUnavailable = true;
       _sequenceCacheInvalidated = true;
     }
     return nullptr;
   }
+  if (ignored && cached) {
+    return nullptr;
+  }
   std::shared_ptr<SequenceReadResult> result = nullptr;
   std::shared_ptr<tgfx::Image> image = nullptr;
-  auto cached = !canRetrySequence(sequence->uniqueID());
   if (cached) {
     image = queue->getCachedImage(targetFrame, &result);
     if (image != nullptr && result != nullptr) {
@@ -673,10 +748,17 @@ std::shared_ptr<tgfx::Image> RenderCache::getSequenceImage(std::shared_ptr<Seque
   } else {
     image = queue->getImage(targetFrame, &result);
   }
-  auto& usage = usedSequences[sequence->uniqueID()][targetFrame];
   usage.result = std::move(result);
-  usage.drawn = true;
-  usage.cached = cached;
+  if (ignored) {
+    if (context != nullptr) {
+      prepareIgnoredSequenceRetry(assetID);
+      if (image != nullptr) {
+        // Keep the retry proxy alive until submission reports the actual buffer delivery status.
+        usage.retryImage = image->makeTextureImage(context);
+      }
+    }
+    return nullptr;
+  }
   if (image == nullptr) {
     lastFrameHasSequenceFrameUnavailable = true;
     _sequenceCacheInvalidated = true;
@@ -702,7 +784,7 @@ SequenceImageQueue* RenderCache::getSequenceImageQueue(std::shared_ptr<SequenceI
     return result->second.queue;
   }
   auto queue = findNearestSequenceImageQueue(sequence, targetFrame);
-  if (queue == nullptr) {
+  if (queue == nullptr && canRetrySequence(assetID)) {
     queue = makeSequenceImageQueue(sequence);
   }
   if (queue != nullptr) {
@@ -769,30 +851,46 @@ SequenceImageQueue* RenderCache::makeSequenceImageQueue(std::shared_ptr<Sequence
   return queue;
 }
 
-bool RenderCache::canRetrySequence(ID uniqueID) {
+bool RenderCache::canRetrySequence(ID uniqueID) const {
   auto result = sequenceFailureStates.find(uniqueID);
-  if (result == sequenceFailureStates.end()) {
-    return true;
+  return result == sequenceFailureStates.end() || sequenceClock() >= result->second.retryAfterTime;
+}
+
+bool RenderCache::isSequenceIgnored(ID uniqueID, bool video) const {
+  auto result = sequenceFailureStates.find(uniqueID);
+  return video && result != sequenceFailureStates.end() &&
+         sequenceClock() - result->second.firstFailureTime >= VIDEO_FAILURE_IGNORE_DELAY;
+}
+
+void RenderCache::prepareIgnoredSequenceRetry(ID uniqueID) {
+  auto result = sequenceFailureStates.find(uniqueID);
+  if (result != sequenceFailureStates.end()) {
+    auto& state = result->second;
+    state.retryAfterTime = sequenceClock() + SequenceRetryDelay(state.consecutiveFailures - 1);
   }
-  if (tgfx::Clock::Now() >= result->second.retryAfterTime) {
-    return true;
-  }
-  // Cooling down may display a valid old delivery, but it is not the requested decoded frame.
-  // Keep the frame marked as failed so disk caches cannot persist it as a successful target read.
-  lastFrameHasSequenceDecodeFailure = true;
-  _sequenceCacheInvalidated = true;
-  return false;
 }
 
 void RenderCache::recordSequenceFailure(ID uniqueID) {
   auto& state = sequenceFailureStates[uniqueID];
+  auto now = sequenceClock();
+  if (state.consecutiveFailures == 0) {
+    state.firstFailureTime = now;
+  }
   auto delay = SequenceRetryDelay(state.consecutiveFailures);
   state.consecutiveFailures++;
-  state.retryAfterTime = tgfx::Clock::Now() + delay;
+  state.retryAfterTime = now + delay;
 }
 
 void RenderCache::recordSequenceSuccess(ID uniqueID) {
-  sequenceFailureStates.erase(uniqueID);
+  auto result = sequenceFailureStates.find(uniqueID);
+  if (result == sequenceFailureStates.end()) {
+    return;
+  }
+  if (result->second.ignored) {
+    removeSnapshot(uniqueID);
+    _sequenceCacheInvalidated = true;
+  }
+  sequenceFailureStates.erase(result);
 }
 
 void RenderCache::clearStaticSequenceCache(ID uniqueID) {
@@ -801,6 +899,10 @@ void RenderCache::clearStaticSequenceCache(ID uniqueID) {
   decodedAssetImages.erase(uniqueID);
   staticSequenceResults.erase(uniqueID);
   usedStaticSequences.erase(uniqueID);
+  drawnStaticSequences.erase(uniqueID);
+  ignoredStaticSequences.erase(uniqueID);
+  cachedStaticSequences.erase(uniqueID);
+  staticRetryImages.erase(uniqueID);
   staticVideoSequenceIDs.erase(uniqueID);
   sequenceFailureStates.erase(uniqueID);
 }
@@ -835,6 +937,10 @@ void RenderCache::clearAllSequenceCaches() {
   }
   staticSequenceResults.clear();
   usedStaticSequences.clear();
+  drawnStaticSequences.clear();
+  ignoredStaticSequences.clear();
+  cachedStaticSequences.clear();
+  staticRetryImages.clear();
   staticVideoSequenceIDs.clear();
   usedSequences.clear();
   sequenceFailureStates.clear();

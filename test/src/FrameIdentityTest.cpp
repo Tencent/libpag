@@ -310,6 +310,22 @@ PAG_TEST(FrameIdentityTest, UnknownTargetStillRequiresDeliveredPixels) {
   EXPECT_FALSE(request.matchesTarget());
 }
 
+PAG_TEST(FrameIdentityTest, UnverifiedPixelsCanDisplayButCannotEnterAnExactCache) {
+  FrameRead request;
+  request.verification = FrameVerification::Unverified;
+  auto buffer = std::make_shared<FrameIdentityBuffer>(2, -1);
+  BindFrameRead(&request, buffer);
+  EXPECT_TRUE(request.matchesTarget());
+  EXPECT_FALSE(request.hasVerifiedDelivery());
+  auto copied = request.copyWithCredential();
+  EXPECT_EQ(copied->verification, FrameVerification::Unverified);
+  EXPECT_TRUE(copied->matchesTarget());
+  EXPECT_FALSE(copied->hasVerifiedDelivery());
+  buffer->invalidate();
+  EXPECT_FALSE(copied->matchesTarget());
+  EXPECT_FALSE(copied->hasVerifiedDelivery());
+}
+
 PAG_TEST(FrameIdentityTest, KnownTargetRejectsInvalidatedReadyBuffer) {
   FrameRead request;
   request.options->targetTimestamp = 1000;

@@ -589,6 +589,12 @@ class ANRStaticVideoSequenceInfo : public SequenceInfo {
   std::weak_ptr<SequenceReader> weakReader = {};
 };
 
+static int64_t ANRSequenceTime = 0;
+
+static int64_t ANRSequenceClock() {
+  return ANRSequenceTime;
+}
+
 static bool WaitForANRSequenceResult(const std::shared_ptr<SequenceReadResult>& result,
                                      SequenceReadStatus expectedStatus) {
   auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
@@ -947,10 +953,13 @@ PAG_TEST(PAGANRRegressionTest, FailedStaticDeliveryBacksOffReaderCreationAndReco
     auto assetID = info->uniqueID();
     auto snapshotImage = MakeANRTestImage();
     ASSERT_NE(snapshotImage, nullptr);
+    ANRSequenceTime = 10000000;
+    cache.sequenceClock = ANRSequenceClock;
 
     for (uint32_t attempt = 0; attempt < 6; attempt++) {
       cache.beginFrame();
-      ASSERT_NE(cache.getStaticSequenceImage(info), nullptr);
+      auto ignored = cache.isSequenceIgnored(assetID, true);
+      EXPECT_EQ(cache.getStaticSequenceImage(info) == nullptr, ignored);
       EXPECT_EQ(info->state->createCount, static_cast<int>(attempt + 1));
       auto result = cache.staticSequenceResults[assetID];
       auto buffer = std::static_pointer_cast<ANRDeliveryBuffer>(
@@ -960,13 +969,11 @@ PAG_TEST(PAGANRRegressionTest, FailedStaticDeliveryBacksOffReaderCreationAndReco
       buffer->delivery = delivery;
       cache.decodedAssetImages[assetID] = snapshotImage;
       AddANRTestSnapshot(&cache, assetID, snapshotImage);
-      auto before = tgfx::Clock::Now();
-
       cache.checkSequenceDecodeFailure();
 
-      auto after = tgfx::Clock::Now();
-      EXPECT_TRUE(cache.hasSequenceFrameUnavailable());
-      EXPECT_TRUE(cache.hasSequenceDecodeFailure());
+      EXPECT_EQ(cache.hasSequenceFrameUnavailable(), !ignored);
+      EXPECT_EQ(cache.hasSequenceDecodeFailure(), !ignored);
+      EXPECT_EQ(cache.hasUncacheableSequenceFrames(), ignored);
       EXPECT_TRUE(cache.sequenceCacheInvalidated());
       EXPECT_FALSE(cache.hasSnapshot(assetID));
       EXPECT_EQ(cache.assetImages.count(assetID), 0U);
@@ -976,24 +983,23 @@ PAG_TEST(PAGANRRegressionTest, FailedStaticDeliveryBacksOffReaderCreationAndReco
       ASSERT_EQ(cache.sequenceFailureStates.count(assetID), 1U);
       auto& failure = cache.sequenceFailureStates[assetID];
       EXPECT_EQ(failure.consecutiveFailures, attempt + 1);
-      EXPECT_GE(failure.retryAfterTime, before + SequenceRetryDelay(attempt));
-      EXPECT_LE(failure.retryAfterTime, after + SequenceRetryDelay(attempt));
+      EXPECT_EQ(failure.retryAfterTime, ANRSequenceTime + SequenceRetryDelay(attempt));
 
       for (int frameIndex = 0; frameIndex < 3; frameIndex++) {
         cache.beginFrame();
         EXPECT_EQ(cache.getStaticSequenceImage(info), nullptr);
         cache.prepareStaticSequenceImage(info);
         cache.checkSequenceDecodeFailure();
-        EXPECT_TRUE(cache.hasSequenceFrameUnavailable());
-        EXPECT_TRUE(cache.hasSequenceDecodeFailure());
+        EXPECT_EQ(cache.hasSequenceFrameUnavailable(), !ignored);
+        EXPECT_EQ(cache.hasSequenceDecodeFailure(), !ignored);
         EXPECT_EQ(info->state->createCount, static_cast<int>(attempt + 1));
         EXPECT_EQ(info->state->readCount, static_cast<int>(attempt + 1));
       }
-      failure.retryAfterTime = 0;
+      ANRSequenceTime = failure.retryAfterTime;
     }
 
     cache.beginFrame();
-    ASSERT_NE(cache.getStaticSequenceImage(info), nullptr);
+    EXPECT_EQ(cache.getStaticSequenceImage(info), nullptr);
     EXPECT_EQ(info->state->createCount, 7);
     auto result = cache.staticSequenceResults[assetID];
     auto buffer =
@@ -1122,12 +1128,15 @@ PAG_TEST(PAGANRRegressionTest, FailedSequenceRequestsBackOffAndRecover) {
   auto stage = PAGStage::Make(2, 2);
   RenderCache cache(stage.get());
   constexpr ID assetID = 1;
+  ANRSequenceTime = 10000000;
+  cache.sequenceClock = ANRSequenceClock;
 
   cache.recordSequenceFailure(assetID);
   cache.beginFrame();
   EXPECT_FALSE(cache.canRetrySequence(assetID));
-  EXPECT_TRUE(cache.hasSequenceDecodeFailure());
-  cache.sequenceFailureStates[assetID].retryAfterTime = 0;
+  EXPECT_FALSE(cache.hasSequenceDecodeFailure());
+  EXPECT_FALSE(cache.sequenceCacheInvalidated());
+  ANRSequenceTime = cache.sequenceFailureStates[assetID].retryAfterTime;
   EXPECT_TRUE(cache.canRetrySequence(assetID));
 
   cache.recordSequenceSuccess(assetID);
