@@ -235,6 +235,12 @@ class PAGXView @JvmOverloads constructor(
     private var scrollDirection = 0
     private var contentInsetTop = 0
     private var contentInsetBottom = 0
+    // The view height the strips were assigned for. A new height moves every window, so all of
+    // them are recycled and covered by the fallback image until they have been drawn again.
+    private var assignedStripHeight = 0
+    // The design coordinate that has to sit at the top of the view after a width change. It is
+    // applied once the scroll container has its new scroll range.
+    private var pendingDesignTop: Float? = null
 
     private var spec: PAGXSpec? = null
     private var scene: PAGXScene? = null
@@ -779,6 +785,7 @@ class PAGXView @JvmOverloads constructor(
         val scroll = scrollView
         if (scroll != null) {
             scroll.layout(0, 0, width, height)
+            applyPendingScroll(width, height)
             updateStrips()
             attachTarget()
             return
@@ -816,13 +823,17 @@ class PAGXView @JvmOverloads constructor(
         super.onSizeChanged(w, h, oldw, oldh)
         if (scrollView != null) {
             // The reading position is kept in design coordinates, so the offset follows the new
-            // scale when the width changes.
-            if (oldw > 0 && w > 0 && oldw != w) {
+            // scale when the width changes. The scroll container still has its old range here, so
+            // the new offset is applied once it has been laid out again.
+            val spec = this.spec
+            if (spec != null && spec.size.width > 0 && oldw > 0 && w > 0 && oldw != w) {
+                val oldScale = oldw.toFloat() / spec.size.width
                 val scroll = scrollView!!
-                scroll.scrollTo(0, (scroll.scrollY.toFloat() * w / oldw).roundToInt())
+                pendingDesignTop = (scroll.scrollY - scroll.paddingTop) / oldScale
             }
+            // The strips are assigned again by onLayout, which runs right after this and applies
+            // the new reading position first.
             updateDisplay()
-            updateStrips()
             invalidateAccessibility()
             return
         }
@@ -1234,6 +1245,25 @@ class PAGXView @JvmOverloads constructor(
     }
 
     /**
+     * Applies the reading position that was kept in design coordinates while the width changed. The
+     * scroll container has its new range now, so the offset can be clamped to it.
+     */
+    private fun applyPendingScroll(width: Int, height: Int) {
+        val designTop = pendingDesignTop ?: return
+        pendingDesignTop = null
+        val spec = this.spec ?: return
+        val scroll = scrollView ?: return
+        if (spec.size.width <= 0 || width <= 0 || height <= 0) {
+            return
+        }
+        val scale = width.toFloat() / spec.size.width
+        val contentHeight = max(1, (spec.size.height * scale).roundToInt())
+        val maxTop = max(0, contentHeight - height)
+        val contentTop = (designTop * scale).roundToInt().coerceIn(0, maxTop)
+        scroll.scrollTo(0, contentTop + scroll.paddingTop)
+    }
+
+    /**
      * Keeps the strips that intersect the visible area alive, plus the next one in the direction of
      * the scroll, and recycles the others into the windows that are missing. A recycled strip is
      * covered by the fallback image until it has been drawn at its new window.
@@ -1264,6 +1294,16 @@ class PAGXView @JvmOverloads constructor(
             needed.add(last + 1)
         } else if (scrollDirection < 0 && first - 1 >= 0) {
             needed.add(first - 1)
+        }
+        if (stripHeight != assignedStripHeight) {
+            // A strip covers a window of the view height, so a new height moves every window and
+            // all of them are recycled and covered by the fallback image until they are drawn.
+            assignedStripHeight = stripHeight
+            for (strip in stripList) {
+                strip.index = -1
+                strip.ready = false
+                strip.coverView.visibility = INVISIBLE
+            }
         }
         val assigned = HashSet<Int>()
         val free = ArrayList<PAGXStrip>()
@@ -1552,6 +1592,8 @@ class PAGXView @JvmOverloads constructor(
         displayOffsetY = 0f
         resolvedSlotRects.clear()
         warnedSlots.clear()
+        assignedStripHeight = 0
+        pendingDesignTop = null
     }
 
     private fun onFirstFrame() {

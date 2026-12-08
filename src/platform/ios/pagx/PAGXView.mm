@@ -245,6 +245,13 @@ NSString* ActionNameOf(NSString* hotspotId) {
   NSMutableArray* _fallbackImages;
   NSInteger _scrollDirection;
   CGFloat _lastContentOffsetY;
+  // The view height the strips were assigned for. A new height moves every window, so all of them
+  // are recycled and covered by the fallback image until they have been drawn again.
+  CGFloat _assignedStripHeight;
+  // The scale the scroll offset was last laid out with, used to keep the reading position in
+  // design coordinates when the width changes.
+  CGFloat _lastScale;
+  CGFloat _lastLayoutWidth;
 }
 
 @property(nonatomic, strong, nullable) PAGXScene* scene;
@@ -563,6 +570,7 @@ static NSNumber* _testFreezeProgress = nil;
     _scrollView.frame = self.bounds;
     _scrollView.contentSize = CGSizeMake(self.bounds.size.width, contentHeight);
     _contentView.frame = CGRectMake(0, 0, self.bounds.size.width, contentHeight);
+    [self applyReadingPositionWithScale:scale contentHeight:contentHeight];
     for (NSUInteger index = 0; index < self.fallbackViews.count && index < spec.fallback.count;
          index++) {
       PAGXFallbackSlice* slice = spec.fallback[index];
@@ -586,6 +594,11 @@ static NSNumber* _testFreezeProgress = nil;
     [self refreshAccessibility];
     return;
   }
+  if (_lastLayoutWidth > 0 && _lastLayoutWidth != self.bounds.size.width) {
+    // The height of a static island follows its width, so the layout system has to ask again.
+    [self invalidateIntrinsicContentSize];
+  }
+  _lastLayoutWidth = self.bounds.size.width;
   for (NSUInteger index = 0; index < self.fallbackViews.count && index < spec.fallback.count;
        index++) {
     PAGXFallbackSlice* slice = spec.fallback[index];
@@ -689,6 +702,35 @@ static NSNumber* _testFreezeProgress = nil;
 }
 
 /**
+ * Keeps the reading position in design coordinates when the width changes: the content offset is
+ * scaled with the new scale and clamped to the scroll range. A change of the visible height alone
+ * leaves the offset alone.
+ */
+- (void)applyReadingPositionWithScale:(CGFloat)scale contentHeight:(CGFloat)contentHeight {
+  if (_lastScale <= 0) {
+    _lastScale = scale;
+    return;
+  }
+  if (scale == _lastScale) {
+    return;
+  }
+  CGFloat designTop = _scrollView.contentOffset.y / _lastScale;
+  _lastScale = scale;
+  CGFloat maxTop = contentHeight - self.bounds.size.height;
+  if (maxTop < 0) {
+    maxTop = 0;
+  }
+  CGFloat contentTop = designTop * scale;
+  if (contentTop < 0) {
+    contentTop = 0;
+  }
+  if (contentTop > maxTop) {
+    contentTop = maxTop;
+  }
+  _scrollView.contentOffset = CGPointMake(0, contentTop);
+}
+
+/**
  * Keeps the strips that intersect the visible area alive, plus the next one in the direction of the
  * scroll, and recycles the others into the windows that are missing. A recycled strip is covered by
  * the fallback image until it has been drawn at its new window.
@@ -731,6 +773,16 @@ static NSNumber* _testFreezeProgress = nil;
     [needed addObject:@(last + 1)];
   } else if (_scrollDirection < 0 && first - 1 >= 0) {
     [needed addObject:@(first - 1)];
+  }
+  if (stripHeight != _assignedStripHeight) {
+    // A strip covers a window of the view height, so a new height moves every window and all of
+    // them are recycled and covered by the fallback image until they are drawn.
+    _assignedStripHeight = stripHeight;
+    for (PAGXStrip* strip in _strips) {
+      strip.index = -1;
+      strip.ready = NO;
+      strip.coverView.hidden = YES;
+    }
   }
   NSMutableSet<NSNumber*>* assigned = [NSMutableSet set];
   NSMutableArray<PAGXStrip*>* free = [NSMutableArray array];
@@ -945,6 +997,9 @@ static NSNumber* _testFreezeProgress = nil;
   _displayOffsetY = 0;
   [self.resolvedSlotRects removeAllObjects];
   [self.warnedSlots removeAllObjects];
+  _assignedStripHeight = 0;
+  _lastScale = 0;
+  _lastLayoutWidth = 0;
   for (PAGXStrip* strip in _strips) {
     [strip.target detach];
     [strip.target releaseTarget];

@@ -68,6 +68,16 @@ constexpr float MotionHotspotX = 40;
 constexpr float MotionHotspotY = 100;
 constexpr NSTimeInterval FreezeWait = 0.6;
 
+// The width a static island is resized to, and the size a scroll island is rotated to.
+constexpr int ResizeWidth = 768;
+constexpr int RotateWidth = 600;
+constexpr int RotateHeight = 375;
+// The middle of the second screen of the scrolling sample, in design pixels.
+constexpr int RotateOffset = 900;
+constexpr int RotateDesignTop = 900;
+constexpr int Band9Color = 0xFDD835;
+constexpr int Band0Color = 0xE53935;
+
 NSString* const SlotName = @"redeemInput";
 NSString* const SlotId = @"slot_redeemInput";
 NSString* const MotionSlotName = @"banner";
@@ -935,6 +945,245 @@ int MaxChannelDiff(const uint8_t* first, const uint8_t* second) {
     NSData* strip = [self awaitStripMatchingReference:reference index:index.integerValue inView:view];
     [self assertMarkerSlotDistance:strip index:index.integerValue slotView:slotView];
   }
+}
+
+- (void)testResizeRescale {
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, RolesWidth, RolesHeight)];
+  view.contentScaleFactor = 1;
+  view.translatesAutoresizingMaskIntoConstraints = NO;
+  UIView* slotView = [[UIView alloc] initWithFrame:CGRectZero];
+  [view setSlotView:slotView forName:SlotName];
+  view.spec = [self slotsSpec];
+  __block NSInteger firstFrameCount = 0;
+  XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+  view.onFirstFrame = ^{
+    firstFrameCount++;
+    if (firstFrameCount == 1) {
+      [firstFrame fulfill];
+    }
+  };
+  NSMutableArray<NSString*>* tapped = [NSMutableArray array];
+  view.onHotspot = ^(NSString* hotspotId) {
+    [tapped addObject:hotspotId];
+  };
+  [self.hostView addSubview:view];
+  NSLayoutConstraint* widthConstraint = [view.widthAnchor constraintEqualToConstant:RolesWidth];
+  [NSLayoutConstraint activateConstraints:@[
+    [view.leadingAnchor constraintEqualToAnchor:self.hostView.leadingAnchor],
+    [view.topAnchor constraintEqualToAnchor:self.hostView.topAnchor],
+    widthConstraint
+  ]];
+  [self.hostView layoutIfNeeded];
+  [self waitForExpectations:@[ firstFrame ] timeout:10];
+
+  // A wider view scales the island by its width, so the height and the slot follow.
+  CGFloat scale = ResizeWidth / static_cast<CGFloat>(RolesWidth);
+  widthConstraint.constant = ResizeWidth;
+  CGFloat height = [self awaitHeight:RolesHeight * scale ofView:view];
+  XCTAssertEqualWithAccuracy(view.bounds.size.width, ResizeWidth, 0.5);
+  XCTAssertEqualWithAccuracy(height, RolesHeight * scale, 1.0,
+                             @"The height does not follow the width.");
+
+  CGRect expected = CGRectMake(SlotX * scale, SlotY * scale, SlotWidth * scale, SlotHeight * scale);
+  CGRect frame = [self awaitSlotFrame:slotView inView:view expected:expected];
+  XCTAssertEqualWithAccuracy(frame.origin.x, expected.origin.x, 1.0);
+  XCTAssertEqualWithAccuracy(frame.origin.y, expected.origin.y, 1.0);
+  XCTAssertEqualWithAccuracy(frame.size.width, expected.size.width, 1.0);
+  XCTAssertEqualWithAccuracy(frame.size.height, expected.size.height, 1.0);
+
+  // The hotspot is queried on the tap, so it follows the new scale without a reload.
+  [self awaitTap:view
+           point:CGPointMake(CardLabelX * scale, CardLabelY * scale)
+          tapped:tapped
+        expected:@"hs_card"];
+  [NSThread sleepForTimeInterval:0.5];
+  XCTAssertEqual(1, firstFrameCount, @"The view loaded the asset again.");
+}
+
+- (void)testRotateScrollPosition {
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, ScrollWidth, ScrollViewHeight)];
+  view.contentScaleFactor = 1;
+  UIView* slotView = [[UIView alloc] initWithFrame:CGRectZero];
+  slotView.backgroundColor = [UIColor blackColor];
+  [view setSlotView:slotView forName:ScrollSlotName];
+  view.spec = [self scrollSpec];
+  XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+  view.onFirstFrame = ^{
+    [firstFrame fulfill];
+  };
+  [self.hostView addSubview:view];
+  [self waitForExpectations:@[ firstFrame ] timeout:10];
+
+  view.scrollView.contentOffset = CGPointMake(0, RotateOffset);
+  XCTAssertEqualWithAccuracy(view.scrollView.contentOffset.y, RotateOffset, 0.5);
+
+  // Rotating changes the width and the visible height at once: the reading position stays in
+  // design coordinates and every strip is rebuilt at the new height.
+  view.frame = CGRectMake(0, 0, RotateWidth, RotateHeight);
+  [view setNeedsLayout];
+  [view layoutIfNeeded];
+
+  CGFloat scale = RotateWidth / static_cast<CGFloat>(ScrollWidth);
+  CGFloat designTop = [self awaitDesignTop:RotateDesignTop inView:view];
+  XCTAssertEqualWithAccuracy(designTop, RotateDesignTop, 1.0,
+                             @"The reading position moved in design pixels.");
+
+  XCTAssertEqualWithAccuracy(slotView.frame.origin.x, ScrollSlotX * scale, 1.0);
+  XCTAssertEqualWithAccuracy(slotView.frame.origin.y, ScrollSlotY * scale, 1.0);
+  XCTAssertEqualWithAccuracy(slotView.frame.size.width, ScrollSlotWidth * scale, 1.0);
+  XCTAssertEqualWithAccuracy(slotView.frame.size.height, ScrollSlotHeight * scale, 1.0);
+
+  // A strip that waits for its redraw at the new height is covered by the fallback image instead
+  // of showing the window it drew before.
+  [self assertStripsCoveredWhilePendingInView:view];
+  [self assertStripFramesWithHeight:RotateHeight contentHeight:ScrollHeight * scale inView:view];
+  // The strip that covers the top of the view shows the band the reading position points at, so
+  // the strips were rebuilt for the new scale and height.
+  int contentTop = static_cast<int>(designTop * scale);
+  int index = contentTop / RotateHeight;
+  NSData* strip = [self awaitStrip:index
+                             point:CGPointMake(10, contentTop - index * RotateHeight + 20)
+                             color:Band9Color
+                             width:RotateWidth
+                            inView:view];
+  XCTAssertNotNil(strip);
+}
+
+/**
+ * Covers a change of the visible height alone: the reading position stays where it was and the
+ * strips are rebuilt for the new height, so a window that keeps its index is not left showing the
+ * content of the old one.
+ */
+- (void)testStripHeightChange {
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, ScrollWidth, ScrollViewHeight)];
+  view.contentScaleFactor = 1;
+  view.spec = [self scrollSpec];
+  XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+  view.onFirstFrame = ^{
+    [firstFrame fulfill];
+  };
+  [self.hostView addSubview:view];
+  [self waitForExpectations:@[ firstFrame ] timeout:10];
+  XCTAssertNotNil([self awaitStrip:0 inView:view]);
+
+  view.frame = CGRectMake(0, 0, ScrollWidth, RotateHeight);
+  [view setNeedsLayout];
+  [view layoutIfNeeded];
+  XCTAssertEqualWithAccuracy(view.scrollView.contentOffset.y, 0, 0.5,
+                             @"The reading position moved.");
+  [self assertStripsCoveredWhilePendingInView:view];
+  // The first strip keeps its index across the change, so it has to be rebuilt for the new height
+  // instead of keeping the window it drew before.
+  [self assertStripFramesWithHeight:RotateHeight contentHeight:ScrollHeight inView:view];
+  XCTAssertEqualObjects((@[ @0 ]), [self awaitStripIndexes:@[ @0 ] inView:view]);
+  NSData* strip = [self awaitStrip:0 point:CGPointMake(10, 20) color:Band0Color width:ScrollWidth inView:view];
+  XCTAssertNotNil(strip);
+  XCTAssertEqual(static_cast<int>(strip.length / 4 / static_cast<NSUInteger>(ScrollWidth)),
+                 RotateHeight);
+}
+
+/**
+ * Lays the host out again until the view reaches the given height. The view asks for a new
+ * intrinsic size once it has been laid out at the new width, which takes one more layout pass.
+ */
+- (CGFloat)awaitHeight:(CGFloat)expected ofView:(PAGXView*)view {
+  NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:5];
+  CGFloat height = view.bounds.size.height;
+  while ([deadline timeIntervalSinceNow] > 0) {
+    [self.hostView setNeedsLayout];
+    [self.hostView layoutIfNeeded];
+    height = view.bounds.size.height;
+    if (fabs(height - expected) <= 1.0) {
+      return height;
+    }
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+  }
+  return height;
+}
+
+- (CGFloat)designTopInView:(PAGXView*)view {
+  CGFloat width = view.bounds.size.width;
+  if (view.scrollView == nil || width <= 0) {
+    return 0;
+  }
+  return view.scrollView.contentOffset.y * ScrollWidth / width;
+}
+
+- (CGFloat)awaitDesignTop:(CGFloat)expected inView:(PAGXView*)view {
+  NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:5];
+  CGFloat current = 0;
+  while ([deadline timeIntervalSinceNow] > 0) {
+    current = [self designTopInView:view];
+    if (fabs(current - expected) <= 1.0) {
+      return current;
+    }
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+  }
+  return current;
+}
+
+- (void)assertStripsCoveredWhilePendingInView:(PAGXView*)view {
+  for (PAGXStripInfo* info in [view testStrips]) {
+    if (info.index < 0 || info.ready) {
+      continue;
+    }
+    XCTAssertTrue(info.covered, @"A strip waiting for its redraw is not covered by the fallback.");
+  }
+}
+
+/**
+ * Checks that every strip that is assigned to a window covers a window of the given height,
+ * starting at the offset its index stands for.
+ */
+- (void)assertStripFramesWithHeight:(int)stripHeight
+                      contentHeight:(CGFloat)contentHeight
+                             inView:(PAGXView*)view {
+  for (PAGXStripInfo* info in [view testStrips]) {
+    if (info.index < 0) {
+      continue;
+    }
+    int top = static_cast<int>(info.index) * stripHeight;
+    int expected = static_cast<int>(contentHeight) - top;
+    if (expected > stripHeight) {
+      expected = stripHeight;
+    }
+    if (expected < 1) {
+      expected = 1;
+    }
+    XCTAssertEqualWithAccuracy(info.frame.origin.x, 0, 0.5, @"Unexpected strip left.");
+    XCTAssertEqualWithAccuracy(info.frame.origin.y, top, 0.5, @"Unexpected strip top.");
+    XCTAssertEqualWithAccuracy(info.frame.size.height, expected, 0.5, @"Unexpected strip height.");
+  }
+}
+
+/**
+ * Waits until the strip shows the expected color at the given point of its own window.
+ */
+- (NSData*)awaitStrip:(NSInteger)index
+                point:(CGPoint)point
+                color:(int)color
+                width:(int)width
+               inView:(PAGXView*)view {
+  NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:5];
+  NSData* last = nil;
+  while ([deadline timeIntervalSinceNow] > 0) {
+    last = [self awaitStrip:index inView:view];
+    if (last != nil) {
+      int height = static_cast<int>(last.length / 4 / static_cast<NSUInteger>(width));
+      int x = static_cast<int>(point.x);
+      int y = static_cast<int>(point.y);
+      if (x < width && y < height) {
+        const uint8_t* pixels = static_cast<const uint8_t*>(last.bytes);
+        const uint8_t* pixel = pixels + (static_cast<size_t>(y) * width + x) * 4;
+        int actual = (pixel[0] << 16) | (pixel[1] << 8) | pixel[2];
+        if (actual == color) {
+          return last;
+        }
+      }
+    }
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+  }
+  return last;
 }
 
 - (PAGXSpec*)motionSpec {

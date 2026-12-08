@@ -51,7 +51,9 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 @RunWith(AndroidJUnit4::class)
 class PAGXViewTest {
@@ -133,6 +135,16 @@ class PAGXViewTest {
         private const val MARKER_COLOR = 0xFF00FF00.toInt()
         private const val BAND6_COLOR = 0xFF00897B.toInt()
         private const val SLOT_VIEW_COLOR = 0xFF101010.toInt()
+
+        // The width a static island is resized to, and the size a scroll island is rotated to.
+        private const val RESIZE_WIDTH = 768
+        private const val ROTATE_WIDTH = 600
+        private const val ROTATE_HEIGHT = 375
+        // The middle of the second screen of the scrolling sample, in design pixels.
+        private const val ROTATE_OFFSET = 900
+        private const val ROTATE_DESIGN_TOP = 900
+        private const val BAND9_COLOR = 0xFFFDD835.toInt()
+        private const val BAND0_COLOR = 0xFFE53935.toInt()
 
         @BeforeClass
         @JvmStatic
@@ -1032,6 +1044,167 @@ class PAGXViewTest {
         }
     }
 
+    @Test
+    fun resize_rescale() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val firstFrame = CountDownLatch(1)
+        val firstFrameCount = AtomicInteger(0)
+        val tapped = ArrayList<String>()
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            var view: PAGXView? = null
+            var slotView: View? = null
+            scenario.onActivity { activity ->
+                val pagxView = PAGXView(viewContext)
+                val slot = View(viewContext)
+                pagxView.setSlotView(SLOT_NAME, slot)
+                pagxView.setSpec(slotsSpec())
+                pagxView.setOnFirstFrameListener {
+                    firstFrameCount.incrementAndGet()
+                    firstFrame.countDown()
+                }
+                pagxView.setOnHotspotListener { id -> tapped.add(id) }
+                activity.content.addView(
+                    pagxView,
+                    FrameLayout.LayoutParams(ROLES_WIDTH, ViewGroup.LayoutParams.WRAP_CONTENT)
+                )
+                view = pagxView
+                slotView = slot
+            }
+            assertTrue("The first frame was not drawn.", firstFrame.await(10, TimeUnit.SECONDS))
+            awaitSlotFrame(
+                instrumentation, slotView!!, SLOT_X, SLOT_Y, SLOT_WIDTH, SLOT_HEIGHT
+            )
+
+            // A wider view scales the island by its width, so the height and the slot follow.
+            instrumentation.runOnMainSync {
+                view!!.layoutParams = FrameLayout.LayoutParams(
+                    RESIZE_WIDTH, ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+                view!!.requestLayout()
+            }
+            val scale = RESIZE_WIDTH.toFloat() / ROLES_WIDTH
+            val expectedHeight = ROLES_HEIGHT * scale
+            awaitViewSize(view!!, RESIZE_WIDTH, expectedHeight)
+            val frame = awaitSlotFrame(
+                instrumentation, slotView!!,
+                SLOT_X * scale, SLOT_Y * scale, SLOT_WIDTH * scale, SLOT_HEIGHT * scale
+            )
+            assertEquals("Unexpected slot left.", SLOT_X * scale, frame.left.toFloat(), 1f)
+            assertEquals("Unexpected slot top.", SLOT_Y * scale, frame.top.toFloat(), 1f)
+            assertEquals("Unexpected slot width.", SLOT_WIDTH * scale, frame.width().toFloat(), 1f)
+            assertEquals("Unexpected slot height.", SLOT_HEIGHT * scale, frame.height().toFloat(), 1f)
+
+            // The hotspot is queried on the tap, so it follows the new scale without a reload.
+            awaitTap(
+                view!!, CARD_LABEL_X * scale, CARD_LABEL_Y * scale, tapped, "hs_card"
+            )
+            val rendered = awaitTextureContent(view!!, RESIZE_WIDTH, expectedHeight.roundToInt())
+            assertTrue("The resized surface is empty.", countVisible(rendered) > 4)
+            assertEquals(
+                "The view reported a first frame again.", 1, firstFrameCount.get()
+            )
+        }
+    }
+
+    @Test
+    fun rotate_scroll_position() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val firstFrame = CountDownLatch(1)
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            var view: PAGXView? = null
+            var slotView: View? = null
+            scenario.onActivity { activity ->
+                val pagxView = PAGXView(viewContext)
+                pagxView.setSpec(scrollSpec())
+                pagxView.setOnFirstFrameListener { firstFrame.countDown() }
+                val slot = View(viewContext)
+                slot.setBackgroundColor(SLOT_VIEW_COLOR)
+                pagxView.setSlotView(SCROLL_SLOT_NAME, slot)
+                activity.content.addView(
+                    pagxView,
+                    FrameLayout.LayoutParams(SCROLL_WIDTH, SCROLL_VIEW_HEIGHT)
+                )
+                view = pagxView
+                slotView = slot
+            }
+            assertTrue("The first frame was not drawn.", firstFrame.await(10, TimeUnit.SECONDS))
+            instrumentation.runOnMainSync { view!!.scrollContentTo(ROTATE_OFFSET) }
+            assertEquals(ROTATE_OFFSET, awaitContentScrollY(view!!, ROTATE_OFFSET))
+
+            // Rotating changes the width and the visible height at once: the reading position stays
+            // in design coordinates and every strip is rebuilt at the new height.
+            instrumentation.runOnMainSync {
+                view!!.layoutParams = FrameLayout.LayoutParams(ROTATE_WIDTH, ROTATE_HEIGHT)
+                view!!.requestLayout()
+            }
+            awaitViewSize(view!!, ROTATE_WIDTH, ROTATE_HEIGHT.toFloat())
+            val scale = ROTATE_WIDTH.toFloat() / SCROLL_WIDTH
+            val designTop = awaitDesignTop(view!!, ROTATE_DESIGN_TOP)
+            assertEquals(
+                "The reading position moved in design pixels.",
+                ROTATE_DESIGN_TOP.toFloat(), designTop, 1f
+            )
+            assertSlotRect(
+                slotView!!,
+                SCROLL_SLOT_X * scale, SCROLL_SLOT_Y * scale,
+                SCROLL_SLOT_WIDTH * scale, SCROLL_SLOT_HEIGHT * scale
+            )
+            // A strip that waits for its redraw at the new height is covered by the fallback image
+            // instead of showing the window it drew before.
+            assertStripsCoveredWhilePending(view!!)
+            assertStripFrames(view!!, ROTATE_HEIGHT, (SCROLL_HEIGHT * scale).roundToInt())
+            // The strip that covers the top of the view shows the band the reading position points
+            // at, so the strips were rebuilt for the new scale and height.
+            val contentTop = (designTop * scale).toInt()
+            val index = contentTop / ROTATE_HEIGHT
+            val strip = awaitStripPixel(view!!, index, 10, contentTop - index * ROTATE_HEIGHT + 20, BAND9_COLOR)
+            assertEquals(ROTATE_WIDTH, strip.width)
+        }
+    }
+
+    /**
+     * Covers a change of the visible height alone: the reading position stays where it was and the
+     * strips are rebuilt for the new height, so a window that keeps its index is not left showing
+     * the content of the old one.
+     */
+    @Test
+    fun strip_height_change() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val firstFrame = CountDownLatch(1)
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            var view: PAGXView? = null
+            scenario.onActivity { activity ->
+                val pagxView = PAGXView(viewContext)
+                pagxView.setSpec(scrollSpec())
+                pagxView.setOnFirstFrameListener { firstFrame.countDown() }
+                activity.content.addView(
+                    pagxView,
+                    FrameLayout.LayoutParams(SCROLL_WIDTH, SCROLL_VIEW_HEIGHT)
+                )
+                view = pagxView
+            }
+            assertTrue("The first frame was not drawn.", firstFrame.await(10, TimeUnit.SECONDS))
+            awaitStripBitmap(view!!, 0)
+
+            instrumentation.runOnMainSync {
+                view!!.layoutParams = FrameLayout.LayoutParams(SCROLL_WIDTH, ROTATE_HEIGHT)
+                view!!.requestLayout()
+            }
+            awaitViewSize(view!!, SCROLL_WIDTH, ROTATE_HEIGHT.toFloat())
+            assertEquals("The reading position moved.", 0, awaitContentScrollY(view!!, 0))
+            assertStripsCoveredWhilePending(view!!)
+            // The first strip keeps its index across the change, so it has to be rebuilt for the
+            // new height instead of keeping the window it drew before.
+            assertStripFrames(view!!, ROTATE_HEIGHT, SCROLL_HEIGHT)
+            assertEquals(listOf(0), awaitStripIndexes(view!!, listOf(0)))
+            val strip = awaitStripPixel(view!!, 0, 10, 20, BAND0_COLOR)
+            assertEquals(ROTATE_HEIGHT, strip.height)
+        }
+    }
+
     private fun awaitStripBitmapOrNull(view: PAGXView, index: Int): Bitmap? {
         return try {
             awaitStripBitmap(view, index)
@@ -1690,6 +1863,124 @@ class PAGXViewTest {
             Thread.sleep(50)
         }
         throw AssertionError("Strip $index never matched the full render: $last.")
+    }
+
+    /**
+     * Waits until the strip shows the expected color at the given point of its own window.
+     */
+    private fun awaitStripPixel(
+        view: PAGXView,
+        index: Int,
+        x: Int,
+        y: Int,
+        expected: Int
+    ): Bitmap {
+        val deadline = System.currentTimeMillis() + 5000
+        var last = "no content"
+        while (System.currentTimeMillis() < deadline) {
+            val strip = awaitStripBitmapOrNull(view, index)
+            if (strip != null && strip.width > x && strip.height > y) {
+                val actual = strip.getPixel(x, y)
+                if (actual == expected) {
+                    return strip
+                }
+                last = Integer.toHexString(actual)
+            }
+            Thread.sleep(50)
+        }
+        throw AssertionError(
+            "Strip $index never showed ${Integer.toHexString(expected)} at ($x, $y), last was $last."
+        )
+    }
+
+    /**
+     * Checks that every strip that is assigned to a window covers a window of the given height,
+     * starting at the offset its index stands for.
+     */
+    private fun assertStripFrames(view: PAGXView, stripHeight: Int, contentHeight: Int) {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        instrumentation.runOnMainSync {
+            for (strip in view.strips) {
+                if (strip.index < 0) {
+                    continue
+                }
+                val top = strip.index * stripHeight
+                val expected = maxOf(1, minOf(stripHeight, contentHeight - top))
+                assertEquals("Unexpected strip top.", top, strip.textureView.top)
+                assertEquals("Unexpected strip height.", expected, strip.textureView.height)
+                assertEquals("Unexpected strip left.", 0, strip.textureView.left)
+            }
+        }
+    }
+
+    /**
+     * Waits until the view has been laid out at the given size, and returns its height.
+     */
+    private fun awaitViewSize(view: PAGXView, width: Int, height: Float): Int {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val deadline = System.currentTimeMillis() + 5000
+        var lastWidth = 0
+        var lastHeight = 0
+        while (System.currentTimeMillis() < deadline) {
+            val holder = arrayOfNulls<Int>(2)
+            instrumentation.runOnMainSync {
+                holder[0] = view.width
+                holder[1] = view.height
+            }
+            lastWidth = holder[0]!!
+            lastHeight = holder[1]!!
+            if (lastWidth == width && abs(lastHeight - height) <= 1f) {
+                return lastHeight
+            }
+            Thread.sleep(30)
+        }
+        throw AssertionError("The view never reached ${width}x${height}: ${lastWidth}x${lastHeight}.")
+    }
+
+    /**
+     * Waits until the content offset that sits at the top of the view maps to the given design
+     * coordinate, and returns that coordinate.
+     */
+    private fun awaitDesignTop(view: PAGXView, expected: Int): Float {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val deadline = System.currentTimeMillis() + 5000
+        var designTop = 0f
+        while (System.currentTimeMillis() < deadline) {
+            val holder = arrayOfNulls<Float>(1)
+            instrumentation.runOnMainSync {
+                val width = view.width
+                holder[0] = if (width > 0) {
+                    view.contentScrollY.toFloat() * SCROLL_WIDTH / width
+                } else {
+                    0f
+                }
+            }
+            designTop = holder[0]!!
+            if (abs(designTop - expected) <= 1f) {
+                return designTop
+            }
+            Thread.sleep(30)
+        }
+        return designTop
+    }
+
+    /**
+     * Checks that a strip which has not been redrawn at its window yet is covered by the fallback
+     * image. A strip that is already ready needs no cover.
+     */
+    private fun assertStripsCoveredWhilePending(view: PAGXView) {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        instrumentation.runOnMainSync {
+            for (strip in view.strips) {
+                if (strip.index < 0 || strip.ready) {
+                    continue
+                }
+                assertTrue(
+                    "A strip waiting for its redraw is not covered by the fallback.",
+                    strip.coverView.visibility == View.VISIBLE
+                )
+            }
+        }
     }
 
     /**
