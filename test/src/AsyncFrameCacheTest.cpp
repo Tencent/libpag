@@ -72,8 +72,8 @@ class BlockingCacheTask {
   /** Waits until the worker starts running this task. */
   void waitForEntry() {
     std::unique_lock<std::mutex> lock(locker);
-    while (!entered) {
-      condition.wait(lock);
+    if (!condition.wait_for(lock, std::chrono::seconds(2), [this] { return entered; })) {
+      ADD_FAILURE() << "the frame-cache worker did not start the blocking task in time";
     }
   }
 

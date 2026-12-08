@@ -1519,15 +1519,19 @@ class PAG_API PAGPlayer {
 
   /**
    * Applies pending changes to the target surface immediately. Returns false if the content is
-   * unchanged or a required sequence frame is unavailable. Android window-backed surfaces preserve
-   * their last presented pixels when a frame is rejected.
+   * unchanged, a required sequence frame is not delivered, the surface cannot present, or there is
+   * no target surface. Only Android window-backed surfaces guarantee that a rejected frame leaves
+   * the last presented pixels visible; other window backends may already have submitted the
+   * rejected frame when the result is checked.
    */
   bool flush();
 
   /**
    * Applies pending changes to the target surface immediately. Returns false if the content is
-   * unchanged or a required sequence frame is unavailable. Android window-backed surfaces copy and
-   * signal only accepted frames. After issuing commands, signalSemaphore is signaled by the GPU.
+   * unchanged, a required sequence frame is not delivered, the surface cannot present, or there is
+   * no target surface. Android window-backed surfaces copy and signal only accepted frames; other
+   * window backends may already have submitted the frame. After issuing commands, signalSemaphore
+   * is signaled by the GPU.
    *
    * If the signalSemaphore is not null and uninitialized, a new semaphore is created and
    * initializes BackendSemaphore.

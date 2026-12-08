@@ -460,9 +460,9 @@ bool SequenceFile::writeFrameAsync(int index, std::shared_ptr<BitmapBuffer> bitm
 void SequenceFile::finishAsyncWrite(int index,
                                     const std::shared_ptr<AsyncFrameSnapshot>& snapshot) {
   writeFrameInternal(index, BitmapBuffer::Wrap(_info, snapshot->pixels.bytes()), snapshot);
-  {
+  if (!isComplete()) {
+    // A failed encode leaves an unusable encoder behind; the scratch buffer stays reusable.
     std::lock_guard<std::mutex> ioLock(ioLocker);
-    scratchBuffer.reset();
     encoder = nullptr;
   }
   std::lock_guard<std::mutex> lock(locker);

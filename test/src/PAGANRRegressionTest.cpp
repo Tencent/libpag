@@ -1045,6 +1045,7 @@ PAG_TEST(PAGANRRegressionTest, FailedStaticSequenceRequestRemovesSnapshot) {
   auto result = std::make_shared<SequenceReadResult>();
   result->status.store(SequenceReadStatus::Failed, std::memory_order_release);
   cache.usedStaticSequences[assetID] = result;
+  cache.drawnStaticSequences.insert(assetID);
 
   cache.checkSequenceDecodeFailure();
 
@@ -1256,6 +1257,7 @@ PAG_TEST(PAGANRRegressionTest, VideoTexturesShareOneWaitingDeadline) {
   cache.usedSequences[2][0].result = second;
   cache.usedSequences[2][0].drawn = true;
   cache.usedStaticSequences[3] = staticResult;
+  cache.drawnStaticSequences.insert(3);
   constexpr int64_t waitTime = 30000;
   cache.setSequenceFrameWaitTime(waitTime);
   auto start = tgfx::Clock::Now();
@@ -1675,6 +1677,7 @@ PAG_TEST(PAGANRRegressionTest, SucceededPreparationWithoutPixelsCannotPublish) {
     result->status.store(SequenceReadStatus::Succeeded);
     if (staticSequence) {
       cache.usedStaticSequences[1] = result;
+      cache.drawnStaticSequences.insert(1);
     } else {
       cache.usedSequences[1][0].result = result;
       cache.usedSequences[1][0].drawn = true;
@@ -1682,8 +1685,8 @@ PAG_TEST(PAGANRRegressionTest, SucceededPreparationWithoutPixelsCannotPublish) {
 
     cache.checkSequenceDecodeFailure();
 
-    EXPECT_TRUE(cache.hasSequenceFramePending());
     EXPECT_TRUE(cache.hasSequenceFrameUnavailable());
+    EXPECT_FALSE(cache.hasSequenceFramePending());
     EXPECT_FALSE(cache.hasSequenceDecodeFailure());
     EXPECT_EQ(result->status.load(), SequenceReadStatus::Failed);
     EXPECT_EQ(cache.sequenceFailureStates.size(), 0U);
@@ -1713,7 +1716,7 @@ PAG_TEST(PAGANRRegressionTest, FallbackPublicationRequiresValidDeliveryAndVerifi
   cache.usedSequences[1][0].drawn = true;
   cache.checkSequenceDecodeFailure();
   EXPECT_TRUE(cache.hasSequenceFrameUnavailable());
-  EXPECT_TRUE(cache.hasSequenceFramePending());
+  EXPECT_FALSE(cache.hasSequenceFramePending());
   EXPECT_TRUE(cache.hasSequenceDecodeFailure());
   EXPECT_EQ(result->status.load(), SequenceReadStatus::Failed);
   EXPECT_EQ(result->getFrameRead()->verifiedTargetTimestamp, -1);
@@ -1727,6 +1730,7 @@ PAG_TEST(PAGANRRegressionTest, PendingOrExpiredFallbackCannotPublish) {
   auto buffer = std::make_shared<ANRDeliveryBuffer>();
   result->getFrameRead()->buffer = buffer;
   cache.usedStaticSequences[1] = result;
+  cache.drawnStaticSequences.insert(1);
 
   cache.checkSequenceDecodeFailure();
 
@@ -1737,6 +1741,7 @@ PAG_TEST(PAGANRRegressionTest, PendingOrExpiredFallbackCannotPublish) {
   result->status.store(SequenceReadStatus::Fallback);
   cache.beginFrame();
   cache.usedStaticSequences[1] = result;
+  cache.drawnStaticSequences.insert(1);
   cache.checkSequenceDecodeFailure();
   EXPECT_TRUE(cache.hasSequenceFrameUnavailable());
   EXPECT_TRUE(cache.hasSequenceDecodeFailure());

@@ -76,12 +76,7 @@ std::shared_ptr<tgfx::ImageBuffer> VideoReader::onMakeBuffer(
       sampleTime != currentRenderedTime) {
     // A previous acquisition validates its own sample, not a failed request for another sample.
     // Leave the original credential untouched and withhold verification from this fallback.
-    auto mismatchedRead = std::make_shared<FrameRead>();
-    mismatchedRead->buffer = fallbackFrameRead->buffer;
-    mismatchedRead->sourceGeneration = fallbackFrameRead->sourceGeneration;
-    mismatchedRead->generation = fallbackFrameRead->generation;
-    mismatchedRead->options->targetTimestamp = fallbackFrameRead->options->targetTimestamp;
-    fallbackFrameRead = std::move(mismatchedRead);
+    fallbackFrameRead = fallbackFrameRead->copyWithoutCredential();
   }
   if (tgfx::Clock::Now() >= deadline) {
     return keepFallbackBuffer(std::move(fallbackBuffer), fallbackFrameRead, result);

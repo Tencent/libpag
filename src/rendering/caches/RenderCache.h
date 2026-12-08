@@ -69,7 +69,8 @@ class RenderCache : public Performance {
     return sequenceFrameWaitTime > 0;
   }
 
-  /** Assigns one shared deadline before executing this frame's GPU resource tasks. */
+  /** Assigns one shared deadline after the draw records this frame's sequence reads. It is
+   * bookkeeping for the publication gate, not a native wait limit. */
   void prepareSequenceFrameReads();
 
   /** Returns true if a video texture did not deliver its requested frame in the last draw. */
@@ -243,6 +244,7 @@ class RenderCache : public Performance {
 
   std::unordered_map<ID, std::shared_ptr<SequenceReadResult>> staticSequenceResults = {};
   std::unordered_map<ID, std::shared_ptr<SequenceReadResult>> usedStaticSequences = {};
+  std::unordered_set<ID> drawnStaticSequences = {};
   std::unordered_set<ID> staticVideoSequenceIDs = {};
   std::unordered_map<ID, std::vector<SequenceImageQueue*>> sequenceCaches = {};
   std::unordered_map<ID, std::unordered_map<Frame, SequenceUsage>> usedSequences = {};

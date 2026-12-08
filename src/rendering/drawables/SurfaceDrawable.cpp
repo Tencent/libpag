@@ -30,7 +30,7 @@ std::shared_ptr<tgfx::Surface> SurfaceDrawable::onCreateSurface(tgfx::Context* c
   if (window == nullptr) {
     return nullptr;
   }
-  // Creating a window Surface records a clear, so querying it here could publish rejected work.
+  // Staging is decoupled from the window, so a rejected frame never enters the window batch.
   return tgfx::Surface::Make(context, width(), height(), false, 1, false, 0, window->colorSpace());
 }
 
@@ -49,7 +49,9 @@ bool SurfaceDrawable::preparePresent(tgfx::Context* context) {
   tgfx::Paint paint = {};
   paint.setBlendMode(tgfx::BlendMode::Src);
   // A resize can change native dimensions before staging is recreated. Replace the entire current
-  // frame so its initial clear cannot escape as a partial or rejected presentation.
+  // frame so its initial clear cannot escape as a partial or rejected presentation. Nearest keeps
+  // the Src replacement opaque for this one-frame transition; staging is recreated at the new size
+  // on the next frame, so smoothing here would only blend the window clear color into the edges.
   windowSurface->getCanvas()->drawImageRect(
       std::move(image), tgfx::Rect::MakeWH(windowSurface->width(), windowSurface->height()),
       tgfx::SamplingOptions(tgfx::FilterMode::Nearest), &paint);

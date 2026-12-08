@@ -197,6 +197,7 @@ class SubmissionGraphic final : public Graphic {
 
   void draw(Canvas* canvas) const override {
     canvas->getCache()->usedStaticSequences[1] = result;
+    canvas->getCache()->drawnStaticSequences.insert(1);
     tgfx::Paint paint = {};
     paint.setColor(tgfx::Color::Green());
     canvas->drawRect(tgfx::Rect::MakeWH(16, 16), paint);

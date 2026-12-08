@@ -50,6 +50,7 @@ class RejectedSequenceGraphic final : public Graphic {
     auto result = std::make_shared<SequenceReadResult>();
     result->status.store(SequenceReadStatus::Failed);
     canvas->getCache()->usedStaticSequences[1] = std::move(result);
+    canvas->getCache()->drawnStaticSequences.insert(1);
     tgfx::Paint paint = {};
     paint.setColor(tgfx::Color::Red());
     canvas->drawRect(tgfx::Rect::MakeWH(16, 16), paint);

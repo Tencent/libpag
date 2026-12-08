@@ -42,6 +42,24 @@ struct FrameRead {
            sourceGeneration->load(std::memory_order_acquire) == generation;
   }
 
+  /** Copies the delivery fields for a stale fallback while dropping the verification credential.
+   * The publication deadline is request bookkeeping, so the fallback keeps its own. */
+  std::shared_ptr<FrameRead> copyWithoutCredential() const {
+    auto copy = std::make_shared<FrameRead>();
+    copy->buffer = buffer;
+    copy->sourceGeneration = sourceGeneration;
+    copy->generation = generation;
+    copy->options->targetTimestamp = options->targetTimestamp;
+    return copy;
+  }
+
+  /** Binds a prepared buffer to this request while keeping its verification credential. */
+  std::shared_ptr<FrameRead> copyWithCredential() const {
+    auto copy = copyWithoutCredential();
+    copy->verifiedTargetTimestamp = verifiedTargetTimestamp;
+    return copy;
+  }
+
   /** Returns whether this read retains delivered pixels from the current source generation. */
   bool hasValidBuffer() const {
     return isCurrent() && buffer != nullptr && buffer->status() == tgfx::ImageBufferStatus::Ready &&

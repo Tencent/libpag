@@ -50,12 +50,8 @@ std::shared_ptr<tgfx::ImageBuffer> SequenceReader::readBuffer(
   if (result != nullptr) {
     auto frame = result->getFrameRead();
     if (buffer != nullptr && frame->buffer == nullptr) {
-      auto bufferRead = std::make_shared<FrameRead>();
+      auto bufferRead = frame->copyWithCredential();
       bufferRead->buffer = buffer;
-      bufferRead->options->targetTimestamp = frame->options->targetTimestamp;
-      bufferRead->sourceGeneration = frame->sourceGeneration;
-      bufferRead->generation = frame->generation;
-      bufferRead->verifiedTargetTimestamp = frame->verifiedTargetTimestamp;
       result->setFrameRead(std::move(bufferRead));
     }
     // Succeeded means buffer preparation completed, not that texture delivery matched the request.

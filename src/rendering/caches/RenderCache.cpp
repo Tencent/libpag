@@ -168,7 +168,12 @@ bool RenderCache::checkSequenceFrameRead(ID assetID,
       frame->hasValidBuffer() && frame->matchesTarget()) {
     return false;
   }
-  lastFrameHasSequenceFramePending = true;
+  auto awaitingDelivery = status == SequenceReadStatus::Pending ||
+                          (status == SequenceReadStatus::Succeeded && frame->buffer != nullptr &&
+                           frame->buffer->status() == tgfx::ImageBufferStatus::Pending);
+  if (awaitingDelivery) {
+    lastFrameHasSequenceFramePending = true;
+  }
   lastFrameHasSequenceFrameUnavailable = true;
   _sequenceCacheInvalidated = true;
   removeSnapshot(assetID);
@@ -186,6 +191,16 @@ void RenderCache::checkSequenceDecodeFailure() {
   std::unordered_set<ID> succeededAssets = {};
   for (auto& item : usedStaticSequences) {
     auto& result = item.second;
+    if (drawnStaticSequences.count(item.first) == 0) {
+      // A prefetch that was not drawn must not veto the whole frame; only feed the retry state.
+      auto prefetchStatus = result == nullptr ? SequenceReadStatus::Failed
+                                              : result->status.load(std::memory_order_acquire);
+      if (prefetchStatus == SequenceReadStatus::Failed ||
+          prefetchStatus == SequenceReadStatus::Fallback) {
+        failedAssets.insert(item.first);
+      }
+      continue;
+    }
     if (result == nullptr) {
       lastFrameHasSequenceFrameUnavailable = true;
       _sequenceCacheInvalidated = true;
@@ -311,6 +326,7 @@ void RenderCache::setSnapshotEnabled(bool value) {
 void RenderCache::beginFrame() {
   usedAssets = {};
   usedStaticSequences = {};
+  drawnStaticSequences = {};
   usedSequences = {};
   frameSnapshotIDs = {};
   lastFrameHasSequenceDecodeFailure = false;
@@ -629,6 +645,7 @@ std::shared_ptr<tgfx::Image> RenderCache::getStaticSequenceImage(
     return nullptr;
   }
   usedAssets.insert(assetID);
+  drawnStaticSequences.insert(assetID);
   if (sequence->isVideo()) {
     staticVideoSequenceIDs.insert(assetID);
   }
@@ -697,12 +714,7 @@ std::shared_ptr<tgfx::Image> RenderCache::getSequenceImage(std::shared_ptr<Seque
       auto frame = result->getFrameRead();
       if (frame->options->targetTimestamp >= 0 && result->targetFrame != targetFrame) {
         // A cached known-target credential cannot validate a fallback for a different frame.
-        auto mismatchedRead = std::make_shared<FrameRead>();
-        mismatchedRead->buffer = frame->buffer;
-        mismatchedRead->sourceGeneration = frame->sourceGeneration;
-        mismatchedRead->generation = frame->generation;
-        mismatchedRead->options->targetTimestamp = frame->options->targetTimestamp;
-        frame = std::move(mismatchedRead);
+        frame = frame->copyWithoutCredential();
       }
       fallbackResult->setFrameRead(std::move(frame));
       fallbackResult->status.store(SequenceReadStatus::Fallback, std::memory_order_release);

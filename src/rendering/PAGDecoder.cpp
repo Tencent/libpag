@@ -32,6 +32,11 @@
 
 namespace pag {
 
+// Versioning the rendered-frame caches keeps pixels produced before delivery validation out of
+// new decoders. Changing the on-disk frame format must bump this prefix; old files are evicted by
+// the DiskCache size limit instead of being migrated.
+static constexpr char PAG_DECODER_CACHE_KEY_PREFIX[] = "PAGDecoder.v2.";
+
 static std::string DefaultCacheKeyGeneratorFunc(PAGDecoder* decoder,
                                                 std::shared_ptr<PAGComposition> composition) {
   if (!composition->isPAGFile() || pag::ContentVersion::Get(composition) > 0) {
@@ -240,8 +245,7 @@ bool PAGDecoder::readFrameInternal(int index, std::shared_ptr<BitmapBuffer> bitm
 #ifdef __ANDROID__
       sequenceFile->writeFrameAsync(index, bitmap);
 #else
-      success = sequenceFile->writeFrame(index, bitmap);
-      if (!success) {
+      if (!sequenceFile->writeFrame(index, bitmap)) {
         LOGE("PAGDecoder::readFrame() Failed to write frame to SequenceFile!");
       }
 #endif
@@ -311,7 +315,7 @@ bool PAGDecoder::checkSequenceFile(std::shared_ptr<PAGComposition> composition,
   // Version all PAGDecoder pixel caches, including DiskSequenceReader's nested decoder caches,
   // so pixels rendered before delivery validation cannot be reused.
   if (!key.empty()) {
-    key = "PAGDecoder.v2." + key;
+    key = std::string(PAG_DECODER_CACHE_KEY_PREFIX) + key;
   }
   sequenceFile = DiskCache::OpenSequence(key, info, _numFrames, _frameRate, staticTimeRanges);
   if (sequenceFile == nullptr) {
