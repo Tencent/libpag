@@ -18,7 +18,9 @@
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -29,6 +31,7 @@
 #include "pagx/nodes/Layer.h"
 #include "pagx/nodes/Node.h"
 #include "pagx/types/Data.h"
+#include "pagx/types/Rect.h"
 
 namespace pagx {
 
@@ -39,6 +42,15 @@ class PAGScene;
 class ViewModel;
 class Image;
 class ImagePattern;
+
+/**
+ * One structured parse diagnostic. `line` is the 1-based source line the error refers to, or -1
+ * when the error is document-wide (e.g. a duplicate id with no owning element).
+ */
+struct PAGXDiagnostic {
+  int line = -1;
+  std::string message = {};
+};
 
 /**
  * PAGXDocument is the root container for a PAGX document. It owns the resources, layers, and font
@@ -53,6 +65,47 @@ namespace detail {
 struct DocumentAccess;
 
 }  // namespace detail
+
+/**
+ * A non-owning view of an Image node and its owning document. Keep the root document and its
+ * resolved external document chain alive, and do not mutate the document concurrently while using
+ * this view. Destroying the owner, removing or transferring the Image node, or detaching or
+ * replacing an external document invalidates the view; re-enumerate after any such operation.
+ * Calling loadImages() does not invalidate the view.
+ */
+struct ImageNodeRef {
+  /**
+   * The document that owns `image`.
+   */
+  PAGXDocument* owner = nullptr;
+
+  /**
+   * The referenced Image node.
+   */
+  Image* image = nullptr;
+};
+
+/**
+ * A runtime image to install on one Image node, for PAGXDocument::loadImages().
+ */
+struct ImageRuntimePayload {
+  /**
+   * The document that owns `image`. It must be this document or a document in the resolved
+   * external composition chain; do not pass an unrelated document. loadImages() validates only
+   * that this owner actually owns `image`.
+   */
+  PAGXDocument* owner = nullptr;
+
+  /**
+   * The Image node to update.
+   */
+  Image* image = nullptr;
+
+  /**
+   * The image the node renders with, or an empty pointer to clear its runtime image.
+   */
+  std::shared_ptr<PAGImage> runtimeImage = nullptr;
+};
 
 class PAGXDocument : public Node {
  public:
@@ -72,6 +125,46 @@ class PAGXDocument : public Node {
    * Canvas height.
    */
   float height = 0;
+
+  /**
+   * The id (without the leading '@') of the Layer that the document renders as its default static
+   * output, or empty when the document renders the whole canvas. Declared by the `targetLayer`
+   * root attribute, which must be paired with `outputBounds`.
+   *
+   * This field is public for inspection. To change the declaration, prefer setOutputView(), which
+   * updates both fields and notifies scenes rooted in this document. When assigning the field
+   * directly, update both fields as a pair and call notifyChange({this}, false) afterwards.
+   */
+  std::string targetLayerId = {};
+
+  /**
+   * The output rectangle in document-root coordinates used when `targetLayerId` is set. Declared by
+   * the `outputBounds` root attribute. std::nullopt when the document renders the whole canvas.
+   *
+   * This field is public for inspection. To change the declaration, prefer setOutputView(), which
+   * updates both fields and notifies scenes rooted in this document. When assigning the field
+   * directly, update both fields as a pair and call notifyChange({this}, false) afterwards.
+   */
+  std::optional<Rect> outputBounds = std::nullopt;
+
+  /**
+   * Replaces the document's output view declaration with the given target layer and bounds.
+   * The id is the Layer id itself, without the leading '@'. Both fields are written before scenes
+   * rooted in this document are notified. Repeated calls with unchanged values still notify.
+   * Invalid declarations are not rejected here. They keep the document in an Invalid output view
+   * state that live scenes report through PAGScene::getOutputViewInfo(), and PAGScene::Make()
+   * rejects newly created scenes until the declaration is fixed or cleared.
+   * @param layerId the id (without the leading '@') of the target Layer.
+   * @param bounds the output rectangle in document-root coordinates.
+   */
+  void setOutputView(const std::string& layerId, const Rect& bounds);
+
+  /**
+   * Removes the document's output view declaration, including authored attribute text that failed
+   * to parse. Scenes rooted in this document are notified automatically and render the whole canvas
+   * again.
+   */
+  void clearOutputView();
 
   /**
    * Top-level layers (raw pointers, owned by nodes).
@@ -146,7 +239,7 @@ class PAGXDocument : public Node {
   /**
    * All nodes in the document (owned by the document). Do not push into this vector directly:
    * use makeNode() for new nodes and adoptNodes() to take over nodes from another document — a
-   * direct push leaves the node invisible to ownsNode().
+   * direct push leaves the node's index stale and invisible to ownsNode().
    *
    * Some entries are synthesized wrappers for mounted imports (see isMountedComposition()):
    * they are runtime adapters, not authored resources, and must be skipped when enumerating
@@ -175,6 +268,12 @@ class PAGXDocument : public Node {
    * incomplete where errors occurred.
    */
   std::vector<std::string> errors = {};
+
+  /**
+   * Structured parse diagnostics, parallel to errors. Each importer error is recorded here with
+   * its 1-based source line so editors can place markers without parsing the error strings.
+   */
+  std::vector<PAGXDiagnostic> diagnostics = {};
 
   /**
    * Returns true if any active import directive has not been resolved or mounted. This query does
@@ -231,12 +330,36 @@ class PAGXDocument : public Node {
   std::vector<std::string> getExternalImagePaths() const;
 
   /**
+   * Returns every Image node of this document and of its resolved external composition documents,
+   * each with the document that owns it. Entries follow document order and a document reached
+   * through several layers is enumerated once. Nodes synthesized for mounted imports are not Image
+   * nodes themselves; the images they reference are owned by the sub-document that is enumerated.
+   */
+  std::vector<ImageNodeRef> getImageNodes();
+
+  /**
+   * Same as getImageNodes(), restricted to Image nodes whose filePath equals the given path
+   * exactly. One path may be referenced by several Image nodes, so the result can hold more than
+   * one entry; they all share the same bytes but may differ in other fields.
+   * @param filePath the exact file path to match against Image nodes.
+   */
+  std::vector<ImageNodeRef> getImageNodesByFilePath(const std::string& filePath);
+
+  /**
    * Loads external file data matching the given file path. Image data is embedded into matching
    * Image nodes, while PAGX data is parsed and attached to matching external composition layers.
    * For performance, load all external file data before creating any PAGScene from this document.
    * If called after a PAGScene exists, changes are reflected in existing scenes via notifyChange.
    * When structural nodes (e.g. composition layers) are loaded, applyLayout() is triggered as part
    * of the propagation, so the document is laid out even if no scene exists yet.
+   *
+   * Every Image node sharing the path receives the same payload, which is what makes one call
+   * enough when several nodes are variants of one resource. Injected per-node products that must
+   * differ between those nodes belong to loadImages() instead.
+   *
+   * This method only writes Image::data and leaves an existing runtime image untouched, so a node
+   * that already renders a host-supplied image keeps it. Call loadImages() when the runtime image
+   * must be replaced or cleared.
    * @param filePath the external file path to match against Image nodes or composition layers
    * @param data the file content to embed or parse
    * @return true if a matching node was found and its data was loaded successfully
@@ -280,6 +403,28 @@ class PAGXDocument : public Node {
    * @return true if a matching Image node was found
    */
   bool loadFileData(const std::string& filePath, std::shared_ptr<PAGImage> image);
+
+  /**
+   * Sets the runtime image of several Image nodes in a single call, which is the only entry that
+   * can give nodes sharing one filePath different images. Payloads are grouped by owning document
+   * and each document is notified once; a document may belong to this document's resolved external
+   * composition chain.
+   *
+   * Each owner must own its image and must be this document or one from its resolved external
+   * composition chain. The caller is responsible for that chain relationship; this method
+   * validates only ownership and the Image node type, not chain membership. Passing an unrelated
+   * document is an API misuse.
+   *
+   * The image is runtime-only state and is not serialized. The call is atomic: if any payload has
+   * a null owner or image, an owner that does not own the node, or a node that is not an Image,
+   * nothing is modified and false is returned, so a caller never has to reason about a partially
+   * applied batch. An empty list returns true without notifying anything, which distinguishes
+   * "nothing to do" from "rejected".
+   * @param payloads the nodes to update and the image each one renders with; an empty image
+   * pointer clears that node's runtime image.
+   * @return true if every payload was applied.
+   */
+  bool loadImages(const std::vector<ImageRuntimePayload>& payloads);
 
   /**
    * Executes auto layout on the document, positioning layers according to their layout
@@ -360,6 +505,14 @@ class PAGXDocument : public Node {
    */
   bool ownsNode(const Node* node) const;
 
+  /**
+   * Returns the position of a node in this document's node list, or -1 when the node is not owned
+   * by this document. The index is positional and changes when the node list changes, so callers
+   * must resolve it again after any structural edit instead of caching it.
+   * @param node the node to look up; null returns -1.
+   */
+  int indexOf(const Node* node) const;
+
   NodeType nodeType() const override {
     return NodeType::Document;
   }
@@ -416,6 +569,7 @@ class PAGXDocument : public Node {
   // that remove nodes an existing runtime tree may still reference: the tree is regenerated from
   // the node list while those nodes are still alive, so nothing reads freed memory on the way out.
   void rebuildLiveScenes();
+  void notifyOutputViewChanged();
 
   FontConfig _fontConfig;
   std::string sourceDirectory = {};
@@ -458,13 +612,26 @@ class PAGXDocument : public Node {
   std::unordered_map<std::string, std::vector<const Layer*>> layersByImageFilePath = {};
   bool layersByImageFilePathBuilt = false;
 
+  // Raw text of the `targetLayer`/`outputBounds` root attributes that could not be parsed into
+  // targetLayerId/outputBounds. The exporter replays them verbatim so an invalid declaration keeps
+  // failing on reload instead of degrading into a whole-canvas document. std::nullopt means the
+  // attribute was absent or parsed successfully; an empty string means it was present but empty.
+  std::optional<std::string> declaredTargetLayer = std::nullopt;
+  std::optional<std::string> declaredOutputBounds = std::nullopt;
+
+  // Incremented whenever the node registry changes shape: a node is created, actually removed, or
+  // re-indexed under a new id. PAGScene compares it with its output view validation snapshot to
+  // prove that a notification cannot have changed which ids exist in this document.
+  uint64_t nodeRegistryVersion = 0;
+
+  friend class OutputViewDeclarationAccess;
+  friend class OutputViewValidationAccess;
   friend class PAGXImporter;
   friend class PAGXExporter;
   friend class TextLayoutContext;
   friend class PAGScene;
   friend class PAGComposition;
   friend class LayerBuilderContext;
-  friend class LayerBuilderSession;
   friend struct detail::DocumentAccess;
 };
 

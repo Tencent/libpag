@@ -21,21 +21,30 @@
 #include <memory>
 #include "tgfx/gpu/Device.h"
 
+#if defined(TGFX_USE_METAL) || defined(TGFX_USE_D3D12)
+#define PAG_TEST_HAS_SHARED_GLYPH_ATLAS 1
+#else
+#define PAG_TEST_HAS_SHARED_GLYPH_ATLAS 0
+#endif
+
 namespace pag {
 /**
  * Thread-local test-only device cache. Kept backend-agnostic: the device is obtained through
  * pag::Devices::MakeDefault() so the same fixture code works on any tgfx backend compiled in.
+ * Shared-atlas backends refresh this reference on every Make() to follow default-device replacement.
  */
 class DevicePool {
  public:
   static std::shared_ptr<tgfx::Device> Make();
 
+#if PAG_TEST_HAS_SHARED_GLYPH_ATLAS
   /**
-   * Clears the shared Metal glyph atlas between independent pixel comparisons. Call only after
-   * all previous CPU rendering tasks have finished. The device lock is released before returning,
-   * so callers can render normally. Returns false when the backend has no atlas isolation to
-   * reset (any non-Metal backend) or when the Metal device cannot be created or locked.
+   * Clears the shared glyph atlas and strike cache between independent pixel comparisons. Call only
+   * after all previous CPU rendering tasks have finished, without holding a device lock. The lock is
+   * released before returning, so callers can render normally. Returns false if the default device
+   * cannot be created or locked. Available only for backends with a shared glyph atlas.
    */
-  static bool ResetAtlasForComparison();
+  [[nodiscard]] static bool ResetAtlasForComparison();
+#endif
 };
 }  // namespace pag

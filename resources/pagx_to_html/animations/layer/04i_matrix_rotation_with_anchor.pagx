@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Tests: a plain matrix tween on a layer that carries a static anchor, without pivotInterpolation.
+     The anchor is a conjugation applied after the matrix is interpolated, so it has to stay outside
+     the interpolated body; baking it into the endpoint translations dragged the centre along a chord
+     (the 45 degree midpoint sat at (50,-50) instead of (29.29,-70.71) for this anchor).
+     Target: Layer  Channel: matrix  Type: matrix
+     Ref: - -->
+<pagx width="320" height="200">
+  <Layer left="0" right="0" top="0" bottom="0">
+    <Rectangle left="0" right="0" top="0" bottom="0"/>
+    <Fill color="#F8FAFC"/>
+  </Layer>
+  <Layer id="anchorSpin" x="0" y="0" width="320" height="200" anchor="100,100">
+    <Rectangle position="160,100" size="110,44" roundness="10"/>
+    <Fill color="#0F766E"/>
+  </Layer>
+  <Animations>
+    <Animation id="anchorTurn" duration="60" frameRate="60" loop="once">
+      <Object target="anchorSpin">
+        <Channel name="matrix" type="matrix">
+          <Key time="0" value="1,0,0,1,0,0" interpolation="linear"/>
+          <Key time="60" value="0,1,-1,0,0,0"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+</pagx>

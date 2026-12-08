@@ -93,13 +93,18 @@ int64_t HardwareDecoder::presentationTime() {
 std::shared_ptr<tgfx::ImageBuffer> HardwareDecoder::onRenderFrame() {
   if (imageReader != nullptr && !videoReader.isUndefined() && !videoReader.isNull()) {
     int frameId = videoReader.call<int>("getCurrentFrame");
+    if (frameId < 0 || frameId != TimeToFrame(currentTimeStamp, frameRate)) {
+      return nullptr;
+    }
     if (currentFrame < 0 || currentFrame != frameId || lastDecodedBuffer == nullptr ||
         lastDecodedBuffer->expired() ||
         lastDecodedBuffer->status() == tgfx::ImageBufferStatus::Expired ||
         lastDecodedBuffer->status() == tgfx::ImageBufferStatus::Timeout ||
         lastDecodedBuffer->status() == tgfx::ImageBufferStatus::Failed) {
-      currentFrame = frameId;
       lastDecodedBuffer = imageReader->acquireNextBuffer();
+      if (lastDecodedBuffer != nullptr) {
+        currentFrame = frameId;
+      }
       frameRead = std::make_shared<FrameRead>();
       frameRead->verification = FrameVerification::Unverified;
       frameRead->sourceGeneration = sourceGeneration;

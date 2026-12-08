@@ -1,4 +1,9 @@
 {
+    "PAGBlendD3D12Test": {
+        "BothBottomLeft": "1da328f13",
+        "CopyDstTexture": "1da328f13",
+        "TextureBottomLeft": "1da328f13"
+    },
     "PAGBlendMetalTest": {
         "BothBottomLeft": "b8bae7b6b",
         "CopyDstTexture": "b8bae7b6b",
@@ -8693,7 +8698,7 @@
             "text_path_advanced": "d4a6fd2e9",
             "text_path_circle": "c213df012",
             "text_rich": "60a88e548",
-            "text_writing_mode": "8410fa69e"
+            "text_writing_mode": "507eab375"
         },
         "html_native_blend_modes_showcase": "d4a6fd2e9",
         "html_native_clip_and_mask": "a1366ed1f",

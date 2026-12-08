@@ -1310,7 +1310,10 @@ if (PAG_BUILD_TESTS)
     endif ()
 
     file(GLOB_RECURSE SRC_FILES test/src/*.*)
-    list(FILTER SRC_FILES EXCLUDE REGEX "/MetalTestSupport\\.(cpp|h)$")
+    list(FILTER SRC_FILES EXCLUDE REGEX "/AtlasTestSupport\\.cpp$")
+    if (NOT PAG_USE_METAL AND NOT PAG_USE_D3D12)
+        list(FILTER SRC_FILES EXCLUDE REGEX "PAGAtlasTest\\.cpp$")
+    endif ()
     if (NOT PAG_USE_D3D12)
         list(FILTER SRC_FILES EXCLUDE REGEX "PAGD3D12(Device|Surface)Test\\.cpp$")
     endif ()
@@ -1318,12 +1321,12 @@ if (PAG_BUILD_TESTS)
         # VTDecodeContextPoolTest links the VideoToolbox decode-context pool, which only the native
         # Apple platforms compile; the swiftshader/non-native builds omit src/platform/cocoa.
         list(FILTER SRC_FILES EXCLUDE REGEX
-                "PAG(Metal(Surface|Texture|Atlas)|CocoaSurface(Header)?)Test\\.mm$|VTDecodeContextPoolTest\\.cpp$")
+                "PAG(Metal(Surface|Texture)|CocoaSurface(Header)?)Test\\.mm$|VTDecodeContextPoolTest\\.cpp$")
     else ()
         set_source_files_properties(test/src/PAGCocoaSurfaceTest.mm test/src/PAGCocoaSurfaceHeaderTest.mm
                 PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
         if (NOT PAG_USE_METAL)
-            list(FILTER SRC_FILES EXCLUDE REGEX "PAGMetal(Surface|Texture|Atlas)Test\\.mm$")
+            list(FILTER SRC_FILES EXCLUDE REGEX "PAGMetal(Surface|Texture)Test\\.mm$")
         endif ()
     endif ()
     file(GLOB_RECURSE CLI_TEST_FILES src/cli/*.cpp src/cli/*.h)
@@ -1334,21 +1337,24 @@ if (PAG_BUILD_TESTS)
     # woff2 decoder + brotli dec, test-only: lets font-export tests decompress the generated
     # WOFF2 data and validate the embedded CFF structure (the pag library only embeds the encoder).
     if (PAG_BUILD_PAGX)
+        # Selection resolution is host policy, but it is testable without emscripten. Link the
+        # production resolver into tests so the climb-to-reference-layer behavior cannot regress.
+        list(APPEND PAG_TEST_FILES playground/pagx-viewer/src/cpp/PAGXSelectionResolver.cpp
+                playground/pagx-viewer/src/cpp/PAGXPlaybackClock.cpp)
         file(GLOB BROTLI_DEC_SOURCES ${BROTLI_DIR}/c/dec/*.c)
         list(APPEND PAG_TEST_FILES ${WOFF2_DIR}/src/woff2_dec.cc ${BROTLI_DEC_SOURCES})
         set_source_files_properties(${WOFF2_DIR}/src/woff2_dec.cc ${BROTLI_DEC_SOURCES}
                 PROPERTIES COMPILE_OPTIONS "-w")
+        include(pagx/imagecorrection/ImageCorrectionSources.cmake)
+        list(APPEND PAG_TEST_FILES ${PAGX_IMAGE_CORRECTION_SOURCES})
     endif ()
     list(APPEND PAG_TEST_LIBS pag ${PAG_SHARED_LIBS})
     set(GOOGLE_TEST_DIR ${TGFX_DIR}/third_party/googletest/googletest)
     list(APPEND PAG_TEST_INCLUDES ${PAG_INCLUDES} test/src
+            ${CMAKE_CURRENT_SOURCE_DIR}/pagx
             ${GOOGLE_TEST_DIR} ${GOOGLE_TEST_DIR}/include
             ${TGFX_DIR}/third_party/json/include
             ${CMAKE_CURRENT_BINARY_DIR}/generated)
-    if (PAG_USE_METAL)
-        set_source_files_properties(test/src/utils/DevicePool.cpp PROPERTIES
-                INCLUDE_DIRECTORIES "${TGFX_DIR}/src;${TGFX_DIR}/third_party/concurrentqueue")
-    endif ()
 
     set_source_files_properties(test/src/WindowSubmissionTest.cpp PROPERTIES
             INCLUDE_DIRECTORIES "${TGFX_DIR}/src;${TGFX_DIR}/third_party/concurrentqueue")
@@ -1452,19 +1458,19 @@ if (PAG_BUILD_TESTS)
         target_sources(${C_API_TEST_TARGET} PRIVATE $<TARGET_OBJECTS:pag-c-api-check>)
     endforeach ()
 
-    if (PAG_USE_METAL)
+    if (PAG_USE_METAL OR PAG_USE_D3D12)
         # Only this object target sees tgfx's private atlas headers. Revalidate it on tgfx upgrades;
         # replace this private API when tgfx provides a supported test-reset hook.
-        add_library(pag-metal-test-support OBJECT test/src/utils/MetalTestSupport.cpp)
-        add_dependencies(pag-metal-test-support ${PAG_DEPEND_TARGETS})
-        target_include_directories(pag-metal-test-support PRIVATE ${PAG_INCLUDES}
+        add_library(pag-atlas-test-support OBJECT test/src/utils/AtlasTestSupport.cpp)
+        add_dependencies(pag-atlas-test-support ${PAG_DEPEND_TARGETS})
+        target_include_directories(pag-atlas-test-support PRIVATE ${PAG_INCLUDES}
                 ${TGFX_DIR}/src ${TGFX_DIR}/third_party/concurrentqueue)
-        target_compile_definitions(pag-metal-test-support PRIVATE ${PAG_TEST_DEFINES})
-        target_compile_options(pag-metal-test-support PRIVATE ${PAG_TEST_COMPILE_OPTIONS})
-        foreach (METAL_TEST_TARGET UpdateBaseline_${TEST_TARGET_SUFFIX}
+        target_compile_definitions(pag-atlas-test-support PRIVATE ${PAG_TEST_DEFINES})
+        target_compile_options(pag-atlas-test-support PRIVATE ${PAG_TEST_COMPILE_OPTIONS})
+        foreach (ATLAS_TEST_TARGET UpdateBaseline_${TEST_TARGET_SUFFIX}
                 PAGUnitTest_${TEST_TARGET_SUFFIX} PAGFullTest_${TEST_TARGET_SUFFIX})
-            target_sources(${METAL_TEST_TARGET} PRIVATE $<TARGET_OBJECTS:pag-metal-test-support>)
-            add_dependencies(${METAL_TEST_TARGET} pag-metal-test-support)
+            target_sources(${ATLAS_TEST_TARGET} PRIVATE $<TARGET_OBJECTS:pag-atlas-test-support>)
+            add_dependencies(${ATLAS_TEST_TARGET} pag-atlas-test-support)
         endforeach ()
     endif ()
 

@@ -100,6 +100,9 @@ class ContentViewModel : public QObject {
 
   virtual int getWidth() const = 0;
   virtual int getHeight() const = 0;
+  virtual QSizeF getLogicalContentSize() const {
+    return QSizeF(getWidth(), getHeight());
+  }
   virtual bool hasAnimation() const = 0;
   virtual bool isSeekable() const = 0;
   virtual bool isPlaying() const = 0;

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Tests: an inner shadow authored before a strong blur. The two orders are not interchangeable at
+     this contrast - a shadow applied before the blur is smeared away, while one applied after it
+     draws a crisp ring on top of the blurred edge - so this case can tell the routes apart.
+     Target: BlurFilter  Channel: blurX  Type: float
+     Ref: - -->
+<pagx width="320" height="200">
+  <Layer left="0" right="0" top="0" bottom="0">
+    <Rectangle left="0" right="0" top="0" bottom="0"/>
+    <Fill color="#FFFFFF"/>
+  </Layer>
+  <Layer left="0" right="0" top="0" bottom="0">
+    <Rectangle position="160,100" size="160,110"/>
+    <Fill color="#111827"/>
+    <InnerShadowFilter id="ring" offsetX="0" offsetY="0" blurX="0" blurY="0" color="#FF4D00"/>
+    <BlurFilter id="soften" blurX="14" blurY="14"/>
+  </Layer>
+  <Animations>
+    <Animation id="softenMore" duration="60" frameRate="60" loop="once">
+      <Object target="soften">
+        <Channel name="blurX" type="float">
+          <Key time="0" value="14" interpolation="linear"/>
+          <Key time="60" value="16"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+</pagx>
