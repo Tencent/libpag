@@ -10037,4 +10037,107 @@ CLI_TEST(PAGXHtmlTest, ConflictingMixedTextAnimationIsSkippedOnItsOwn) {
   EXPECT_EQ(warning.find("static picture"), std::string::npos) << warning;
 }
 
+// A merged mount shares one rule, but a failure belongs to the animation that caused it: only that
+// animation's objects are dropped and the surviving ones still compile, so the output matches the
+// same document with the failing animation removed.
+CLI_TEST(PAGXHtmlTest, MergedMountDropsOnlyTheFailingAnimation) {
+  const char* withBadFont = R"(<pagx width="320" height="200">
+    <Layer>
+      <Text id="mixed" text="AB" fontFamily="Arial" fontStyle="Bold" fontSize="20"
+            position="40,100"/>
+      <TextModifier id="mod" position="0,-12" fillColor="#9333EA">
+        <RangeSelector id="sel" shape="rampUp" start="0" end="1"/>
+      </TextModifier>
+      <Fill color="#BE123C"/>
+    </Layer>
+    <Layer id="box" left="200" top="100" width="40" height="40">
+      <Rectangle width="40" height="40"/>
+      <Fill color="#0891B2"/>
+    </Layer>
+    <Animations>
+      <Animation id="firstMove" duration="60" frameRate="60" loop="once">
+        <Object target="mixed">
+          <Channel name="fontSize" type="float">
+            <Key time="0" value="20" interpolation="linear"/>
+            <Key time="30" value="40"/>
+          </Channel>
+        </Object>
+      </Animation>
+      <Animation id="secondBadFont" duration="60" frameRate="60" loop="once">
+        <Object target="mixed">
+          <Channel name="fontFamily" type="string">
+            <Key time="0" value="Arial" interpolation="hold"/>
+            <Key time="60" value="Courier"/>
+          </Channel>
+        </Object>
+      </Animation>
+      <Animation id="boxMove" duration="60" frameRate="24" loop="once">
+        <Object target="box">
+          <Channel name="x" type="float">
+            <Key time="0" value="200" interpolation="linear"/>
+            <Key time="60" value="240"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+  const char* withoutBadFont = R"(<pagx width="320" height="200">
+    <Layer>
+      <Text id="mixed" text="AB" fontFamily="Arial" fontStyle="Bold" fontSize="20"
+            position="40,100"/>
+      <TextModifier id="mod" position="0,-12" fillColor="#9333EA">
+        <RangeSelector id="sel" shape="rampUp" start="0" end="1"/>
+      </TextModifier>
+      <Fill color="#BE123C"/>
+    </Layer>
+    <Layer id="box" left="200" top="100" width="40" height="40">
+      <Rectangle width="40" height="40"/>
+      <Fill color="#0891B2"/>
+    </Layer>
+    <Animations>
+      <Animation id="firstMove" duration="60" frameRate="60" loop="once">
+        <Object target="mixed">
+          <Channel name="fontSize" type="float">
+            <Key time="0" value="20" interpolation="linear"/>
+            <Key time="30" value="40"/>
+          </Channel>
+        </Object>
+      </Animation>
+      <Animation id="boxMove" duration="60" frameRate="24" loop="once">
+        <Object target="box">
+          <Channel name="x" type="float">
+            <Key time="0" value="200" interpolation="linear"/>
+            <Key time="60" value="240"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  testing::internal::CaptureStderr();
+  auto skipped = LoadXMLAndConvert(withBadFont, options);
+  const auto warning = testing::internal::GetCapturedStderr();
+  auto reference = LoadXMLAndConvert(withoutBadFont, options);
+  ASSERT_FALSE(skipped.empty());
+  ASSERT_FALSE(reference.empty());
+  EXPECT_EQ(skipped, reference);
+
+  // Both surviving animations are still there.
+  EXPECT_NE(reference.find("@keyframes"), std::string::npos) << reference;
+  auto glyphTag = FindTagContaining(reference, "id=\"mixedGlyph0\"");
+  ASSERT_FALSE(glyphTag.empty()) << reference;
+  EXPECT_NE(glyphTag.find("animation:"), std::string::npos) << glyphTag;
+  auto boxTag = FindTagContaining(reference, "id=\"box\"");
+  ASSERT_FALSE(boxTag.empty()) << reference;
+  EXPECT_NE(boxTag.find("animation:"), std::string::npos) << boxTag;
+
+  // The warning names the animation that failed, not the one that shares its rule.
+  EXPECT_NE(warning.find("animation 'secondBadFont'"), std::string::npos) << warning;
+  EXPECT_NE(warning.find("target 'mixed'"), std::string::npos) << warning;
+  EXPECT_EQ(warning.find("firstMove"), std::string::npos) << warning;
+  EXPECT_EQ(CountOccurrences(warning, "HTMLExporter: warning:"), 1u) << warning;
+}
+
 }  // namespace pag

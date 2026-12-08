@@ -83,6 +83,9 @@ struct MountGroup {
   bool playing = true;
   std::vector<AnimationObject*> objects = {};
   std::unordered_set<const AnimationObject*> seen = {};
+  // Which animation contributed each object. Merged mounts share one rule, but a failure belongs to
+  // a single animation, so the compiler can drop that animation's objects and keep the rest.
+  std::unordered_map<const AnimationObject*, const Animation*> objectSources = {};
   // Index of the last authored mount that joined this group. Rules have to be emitted in this order:
   // a group created early can still own the later writer, and CSS applies the claim of the last
   // `animation` in the list (mounts of 60, 120 and 60 frames can interleave).
@@ -175,6 +178,7 @@ std::vector<MountGroup> CollectMountGroups(const std::vector<AnimationMount>& mo
     for (auto* obj : anim->objects) {
       if (obj != nullptr && group.seen.insert(obj).second) {
         group.objects.push_back(obj);
+        group.objectSources[obj] = anim;
       }
     }
   }
@@ -683,25 +687,6 @@ const Text* OwningText(const CompileContext& c, const DomTargetBundle& bundle) {
   return nullptr;
 }
 
-// True when this animation drives a layout channel of the Text: only those contributions depend on
-// the composed glyph route, so only they are lost when that route cannot carry them.
-bool DrivesTextLayoutChannel(const std::vector<DomTargetBundle>& bundles,
-                             const std::vector<size_t>& memberIndices) {
-  for (size_t index : memberIndices) {
-    for (const auto* obj : bundles[index].objects) {
-      if (obj == nullptr) {
-        continue;
-      }
-      for (const auto* ch : obj->channels) {
-        if (ch != nullptr && (ch->name == "fontSize" || ch->name == "letterSpacing")) {
-          return true;
-        }
-      }
-    }
-  }
-  return false;
-}
-
 // Judges every composed bundle of one Text before any of them emits a rule: a channel set that only
 // the last glyph conflicts with must not leave the earlier glyphs animated. The mixed layout a
 // passing owner builds is cached in `out` and reused by the emit pass. A failed judgement restores
@@ -736,10 +721,9 @@ bool JudgeComposedText(CompileContext& c, const MountGroup& group,
 }
 
 void CompileMountGroup(CompileContext& c, const MountGroup& group) {
-  std::unordered_set<const Text*> skippedMixedOwners = {};
   auto bundles = GroupObjectsIntoDomBundles(c.doc, group.animation, c.ctx, c.solidToPainter,
                                             c.filterToLayer, c.maskPathToLayer, group.scope,
-                                            &group.objects, skippedMixedOwners);
+                                            &group.objects, group.objectSources);
   MergeBundlesByDomId(bundles);
   for (auto& bundle : bundles) {
     if (bundle.primaryHost == nullptr || bundle.primaryHost->nodeType() != NodeType::Layer) {
@@ -772,23 +756,11 @@ void CompileMountGroup(CompileContext& c, const MountGroup& group) {
     auto verdict = ownerVerdicts.find(owner);
     if (verdict == ownerVerdicts.end()) {
       const auto& members = ownerBundles[owner];
-      bool keep = skippedMixedOwners.count(owner) == 0;
-      if (keep) {
-        // A layout channel this Text cannot carry costs only the animation that drives it: the same
-        // Text still exports an alpha or paint animation from another one.
-        auto unsupported = c.ctx.animation.unsupportedLayoutTexts.find(owner);
-        if (unsupported != c.ctx.animation.unsupportedLayoutTexts.end() &&
-            DrivesTextLayoutChannel(bundles, members)) {
-          ReportSkippedAnimationTarget(c.ctx, *group.animation, *owner, unsupported->second);
-          keep = false;
-        }
-      }
-      if (keep) {
-        std::string failureReason;
-        if (!JudgeComposedText(c, group, bundles, members, *owner, out, failureReason)) {
-          ReportSkippedAnimationTarget(c.ctx, *group.animation, *owner, failureReason);
-          keep = false;
-        }
+      bool keep = true;
+      std::string failureReason;
+      if (!JudgeComposedText(c, group, bundles, members, *owner, out, failureReason)) {
+        ReportSkippedAnimationTarget(c.ctx, *group.animation, *owner, failureReason);
+        keep = false;
       }
       verdict = ownerVerdicts.emplace(owner, keep).first;
     }

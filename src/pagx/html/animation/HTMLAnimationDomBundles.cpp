@@ -17,6 +17,7 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "pagx/html/animation/HTMLAnimationDomBundles.h"
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -51,6 +52,32 @@ void PreferGeometryPrimaryHost(DomTargetBundle& bundle, const Node* host) {
   }
 }
 
+// The Text a target belongs to: the Text itself, or the Text whose modifier / selector it is. Only
+// such a target can carry a layout channel, and only the animations driving one lose their pose.
+const Text* TextOfTarget(HTMLWriterContext& ctx, const Node* targetNode) {
+  if (targetNode == nullptr) {
+    return nullptr;
+  }
+  if (targetNode->nodeType() == NodeType::Text) {
+    return static_cast<const Text*>(targetNode);
+  }
+  for (const auto& glyph : ctx.animation.rangeSelectorGlyphs) {
+    if (glyph.modifier == targetNode || glyph.selector == targetNode) {
+      return glyph.ownerText;
+    }
+  }
+  return nullptr;
+}
+
+bool AnimatesLayoutChannel(const AnimationObject* obj) {
+  for (const auto* ch : obj->channels) {
+    if (ch != nullptr && (ch->name == "fontSize" || ch->name == "letterSpacing")) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Keeps the first bundle that already carries `domId`: the tag keeps the host and the objects that
 // reached it first, which is the order the bundles were built in.
 bool FindMatchingBundle(const std::vector<DomTargetBundle>& merged, const std::string& domId,
@@ -65,26 +92,28 @@ bool FindMatchingBundle(const std::vector<DomTargetBundle>& merged, const std::s
 }
 
 // Appends the bundles a composed glyph's fan-out needs, and reports through `composedTarget` that a
-// composed bundle was added. A Text whose mixed channels this animation cannot express gets no
-// bundle and joins `skippedMixedOwners`, which drops this animation's contribution to that Text
-// only: the same Text keeps whatever another animation expresses.
-void AppendGlyphBundles(HTMLWriterContext& ctx, const Animation& anim, const AnimationObject* obj,
+// composed bundle was added. A Text this animation cannot drive gets no bundle from it, and the
+// (animation, text) pair joins `failedContributions` so its remaining objects for that text are
+// dropped too - another animation's objects for the same text still bundle.
+void AppendGlyphBundles(HTMLWriterContext& ctx, const Animation& source, const AnimationObject* obj,
                         const Node* targetNode, std::vector<DomTargetBundle>& bundles,
-                        bool& composedTarget, std::unordered_set<const Text*>& skippedMixedOwners) {
+                        bool& composedTarget,
+                        std::set<std::pair<const Animation*, const Text*>>& failedContributions) {
   for (size_t index = 0; index < ctx.animation.rangeSelectorGlyphs.size(); ++index) {
     const auto& glyph = ctx.animation.rangeSelectorGlyphs[index];
     if (!glyph.composed || (glyph.ownerText != targetNode && glyph.modifier != targetNode &&
                             glyph.selector != targetNode)) {
       continue;
     }
-    if (skippedMixedOwners.count(glyph.ownerText) > 0) {
+    const auto contribution = std::make_pair(&source, glyph.ownerText);
+    if (failedContributions.count(contribution) > 0) {
       return;
     }
     if (!composedTarget && !MixedObjectSupported(obj, targetNode)) {
       // One unsupported channel makes the composed glyph route unexpressible for this animation,
       // so its contribution to the whole Text is dropped instead of leaving a partial animation.
-      skippedMixedOwners.insert(glyph.ownerText);
-      ReportSkippedAnimationTarget(ctx, anim, *glyph.ownerText,
+      failedContributions.insert(contribution);
+      ReportSkippedAnimationTarget(ctx, source, *glyph.ownerText,
                                    "mixed text animation has unsupported or unordered channels");
       return;
     }
@@ -330,9 +359,10 @@ std::vector<DomTargetBundle> GroupObjectsIntoDomBundles(
     const std::unordered_map<const LayerFilter*, const Layer*>& filterToLayer,
     const std::unordered_map<const Path*, Layer*>& maskPathToLayer, size_t mountScope,
     const std::vector<AnimationObject*>* objectsOverride,
-    std::unordered_set<const Text*>& skippedMixedOwners) {
+    const std::unordered_map<const AnimationObject*, const Animation*>& objectSources) {
   std::vector<DomTargetBundle> bundles;
   std::unordered_map<std::string, size_t> bundleIndex;
+  std::set<std::pair<const Animation*, const Text*>> failedContributions = {};
 
   const auto& sourceObjects = objectsOverride != nullptr ? *objectsOverride : anim->objects;
   for (auto* obj : sourceObjects) {
@@ -343,9 +373,29 @@ std::vector<DomTargetBundle> GroupObjectsIntoDomBundles(
     if (targetNode == nullptr) {
       continue;
     }
+    const Animation* source = anim;
+    auto sourceIt = objectSources.find(obj);
+    if (sourceIt != objectSources.end() && sourceIt->second != nullptr) {
+      source = sourceIt->second;
+    }
+    // A Text whose layout channels the composed route cannot carry loses only the animations that
+    // drive those channels; every other animation on that Text still bundles.
+    const Text* layoutOwner = TextOfTarget(ctx, targetNode);
+    if (layoutOwner != nullptr) {
+      const auto contribution = std::make_pair(source, layoutOwner);
+      if (failedContributions.count(contribution) > 0) {
+        continue;
+      }
+      auto unsupported = ctx.animation.unsupportedLayoutTexts.find(layoutOwner);
+      if (unsupported != ctx.animation.unsupportedLayoutTexts.end() && AnimatesLayoutChannel(obj)) {
+        failedContributions.insert(contribution);
+        ReportSkippedAnimationTarget(ctx, *source, *layoutOwner, unsupported->second);
+        continue;
+      }
+    }
     const auto nType = targetNode->nodeType();
     bool composedTarget = false;
-    AppendGlyphBundles(ctx, *anim, obj, targetNode, bundles, composedTarget, skippedMixedOwners);
+    AppendGlyphBundles(ctx, *source, obj, targetNode, bundles, composedTarget, failedContributions);
     if (composedTarget && nType == NodeType::Text) {
       continue;
     }
