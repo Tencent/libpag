@@ -1734,10 +1734,10 @@ void HTMLWriter::writeTextModifier(HTMLBuilder& out, const std::vector<GeoInfo>&
              text->text.find('\n') != std::string::npos || glyphPositions.size() != totalGlyphs)) {
           // The composed glyph route cannot express this modifier. Keep the static span form and
           // record why: the compile pass drops only the animations driving those layout channels.
+          // `spanSelector` stays: another animation's selector still needs its per-glyph rules.
           _ctx->animation.unsupportedLayoutTexts[text] =
               "mixed text animation needs one line and one ordered RangeSelector";
           composed = false;
-          spanSelector = nullptr;
         }
         if (composed) {
           spanSelector = static_cast<const RangeSelector*>(modifier->selectors[0]);

@@ -23,6 +23,7 @@
 #include <utility>
 #include <vector>
 #include "pagx/PAGXDocument.h"
+#include "pagx/html/animation/HTMLAnimationChannelRoles.h"
 #include "pagx/html/animation/HTMLAnimationDocumentIndex.h"
 #include "pagx/html/animation/HTMLAnimationMixedLayout.h"
 #include "pagx/html/animation/HTMLAnimationTargets.h"
@@ -52,35 +53,21 @@ void PreferGeometryPrimaryHost(DomTargetBundle& bundle, const Node* host) {
   }
 }
 
-// The Text a target belongs to: the Text itself, or the Text whose modifier / selector it is. Only
-// such a target can carry a layout channel, and only the animations driving one lose their pose.
-const Text* TextOfTarget(HTMLWriterContext& ctx, const Node* targetNode) {
-  if (targetNode == nullptr) {
-    return nullptr;
-  }
-  if (targetNode->nodeType() == NodeType::Text) {
-    return static_cast<const Text*>(targetNode);
-  }
-  for (const auto& glyph : ctx.animation.rangeSelectorGlyphs) {
-    if (glyph.modifier == targetNode || glyph.selector == targetNode) {
-      return glyph.ownerText;
-    }
-  }
-  return nullptr;
-}
-
 // The animation that contributed this object. A merged mount collects objects from several
 // animations, and a failure belongs to exactly one of them.
-const Animation* SourceAnimationOf(
-    const std::unordered_map<const AnimationObject*, const Animation*>& objectSources,
-    const Animation* fallback, const AnimationObject* obj) {
-  auto it = objectSources.find(obj);
-  return it != objectSources.end() && it->second != nullptr ? it->second : fallback;
+const Animation* SourceAnimationOf(const HTMLWriterContext& ctx, const Animation* fallback,
+                                   const AnimationObject* obj) {
+  auto it = ctx.animation.objectOwner.find(obj);
+  return it != ctx.animation.objectOwner.end() && it->second != nullptr ? it->second : fallback;
 }
 
 bool AnimatesLayoutChannel(const AnimationObject* obj) {
   for (const auto* ch : obj->channels) {
-    if (ch != nullptr && (ch->name == "fontSize" || ch->name == "letterSpacing")) {
+    if (ch == nullptr) {
+      continue;
+    }
+    auto role = LookupChannelRole(NodeType::Text, ch->name);
+    if (role == TargetChannelRole::FontSize || role == TargetChannelRole::LetterSpacing) {
       return true;
     }
   }
@@ -361,6 +348,22 @@ void AppendOrMergeBundle(std::vector<DomTargetBundle>& bundles,
 
 }  // namespace
 
+// The Text a target belongs to: the Text itself, or the Text whose modifier / selector it is.
+const Text* TextOfTarget(const HTMLWriterContext& ctx, const Node* targetNode) {
+  if (targetNode == nullptr) {
+    return nullptr;
+  }
+  if (targetNode->nodeType() == NodeType::Text) {
+    return static_cast<const Text*>(targetNode);
+  }
+  for (const auto& glyph : ctx.animation.rangeSelectorGlyphs) {
+    if (glyph.modifier == targetNode || glyph.selector == targetNode) {
+      return glyph.ownerText;
+    }
+  }
+  return nullptr;
+}
+
 std::vector<DomTargetBundle> GroupObjectsIntoDomBundles(
     PAGXDocument& doc, const Animation* anim, HTMLWriterContext& ctx,
     const std::unordered_map<const SolidColor*, const Node*>& solidToPainter,
@@ -369,7 +372,6 @@ std::vector<DomTargetBundle> GroupObjectsIntoDomBundles(
     const std::vector<AnimationObject*>* objectsOverride) {
   std::vector<DomTargetBundle> bundles;
   std::unordered_map<std::string, size_t> bundleIndex;
-  std::set<std::pair<const Animation*, const Text*>> failedContributions = {};
 
   const auto& sourceObjects = objectsOverride != nullptr ? *objectsOverride : anim->objects;
   for (auto* obj : sourceObjects) {
@@ -411,10 +413,8 @@ std::vector<DomTargetBundle> GroupObjectsIntoDomBundles(
   return bundles;
 }
 
-void FilterGroupContributions(
-    PAGXDocument& doc, HTMLWriterContext& ctx, std::vector<AnimationObject*>& objects,
-    const std::unordered_map<const AnimationObject*, const Animation*>& objectSources,
-    const Animation* fallback) {
+void FilterGroupContributions(PAGXDocument& doc, HTMLWriterContext& ctx,
+                              std::vector<AnimationObject*>& objects, const Animation* fallback) {
   std::set<std::pair<const Animation*, const Text*>> failedContributions = {};
   for (auto* obj : objects) {
     if (obj == nullptr || obj->channels.empty()) {
@@ -424,7 +424,7 @@ void FilterGroupContributions(
     if (targetNode == nullptr) {
       continue;
     }
-    const Animation* source = SourceAnimationOf(objectSources, fallback, obj);
+    const Animation* source = SourceAnimationOf(ctx, fallback, obj);
     const Text* layoutOwner = TextOfTarget(ctx, targetNode);
     if (layoutOwner == nullptr) {
       continue;
@@ -451,7 +451,7 @@ void FilterGroupContributions(
   std::vector<AnimationObject*> kept = {};
   kept.reserve(objects.size());
   for (auto* obj : objects) {
-    const Animation* source = SourceAnimationOf(objectSources, fallback, obj);
+    const Animation* source = SourceAnimationOf(ctx, fallback, obj);
     const Text* layoutOwner =
         TextOfTarget(ctx, obj != nullptr ? ResolveTargetNode(doc, obj->target) : nullptr);
     if (layoutOwner != nullptr && failedContributions.count({source, layoutOwner}) > 0) {

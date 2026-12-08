@@ -32,6 +32,7 @@ class LayerFilter;
 class PAGXDocument;
 class Path;
 class SolidColor;
+class Text;
 
 namespace html_animation {
 
@@ -56,10 +57,14 @@ std::vector<DomTargetBundle> GroupObjectsIntoDomBundles(
  * once. It runs before the mount groups are ordered, so a skipped animation changes neither the
  * playback window nor the rule order of the animations that survive.
  */
-void FilterGroupContributions(
-    PAGXDocument& doc, HTMLWriterContext& ctx, std::vector<AnimationObject*>& objects,
-    const std::unordered_map<const AnimationObject*, const Animation*>& objectSources,
-    const Animation* fallback);
+void FilterGroupContributions(PAGXDocument& doc, HTMLWriterContext& ctx,
+                              std::vector<AnimationObject*>& objects, const Animation* fallback);
+
+/**
+ * The Text a target belongs to: the Text itself, or the Text whose modifier / selector it is. Only
+ * such a target can carry a layout channel.
+ */
+const Text* TextOfTarget(const HTMLWriterContext& ctx, const Node* targetNode);
 
 /**
  * Merges the bundles that ended up on the same DOM tag, keeping the first bundle as the one that

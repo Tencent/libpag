@@ -60,7 +60,7 @@ class HTMLAnimationSession {
    * corresponding `animation: ...` declarations into the target elements in `bodyHtml`.
    * Returns the `@keyframes` CSS text to be appended to the `<style>` block.
    */
-  std::string emitKeyframesAndWeave(std::string& bodyHtml);
+  std::string emitKeyframesAndWeave(std::string& bodyHtml, std::string* errorMsg = nullptr);
 
  private:
   void resolveAnimationTargets(const std::vector<const Animation*>& animations);

@@ -152,6 +152,9 @@ enum class TargetChannelRole {
   LayerMatrix3D,
   FontSize,
   LetterSpacing,
+  // Not a role: the first value past the last real one, so a test can walk every role without a
+  // hand-kept list that would drift from the enum.
+  Count,
 };
 
 // True for the channel roles that build the layer / group transform list. A `matrix` channel

@@ -9927,115 +9927,6 @@ static std::string RemoveAnimation(const std::string& xml, const std::string& an
   return xml.substr(0, start) + xml.substr(end);
 }
 
-// Mirrors TargetChannelRole so a role added to the enum without a table row fails the coverage
-// test below. Keeping the list here is the point: the enum itself cannot be iterated.
-static constexpr pagx::html_animation::TargetChannelRole kAllChannelRoles[] = {
-    pagx::html_animation::TargetChannelRole::Opacity,
-    pagx::html_animation::TargetChannelRole::LayerX,
-    pagx::html_animation::TargetChannelRole::LayerY,
-    pagx::html_animation::TargetChannelRole::LayerMatrix,
-    pagx::html_animation::TargetChannelRole::LayerVisibility,
-    pagx::html_animation::TargetChannelRole::GeometryWidth,
-    pagx::html_animation::TargetChannelRole::RectangleRoundness,
-    pagx::html_animation::TargetChannelRole::TrimEnd,
-    pagx::html_animation::TargetChannelRole::TrimStart,
-    pagx::html_animation::TargetChannelRole::RepeaterRotation,
-    pagx::html_animation::TargetChannelRole::RepeaterCopies,
-    pagx::html_animation::TargetChannelRole::RepeaterStartAlpha,
-    pagx::html_animation::TargetChannelRole::RepeaterEndAlpha,
-    pagx::html_animation::TargetChannelRole::RepeaterOffset,
-    pagx::html_animation::TargetChannelRole::RepeaterPositionX,
-    pagx::html_animation::TargetChannelRole::RepeaterPositionY,
-    pagx::html_animation::TargetChannelRole::RepeaterScaleX,
-    pagx::html_animation::TargetChannelRole::RepeaterScaleY,
-    pagx::html_animation::TargetChannelRole::RepeaterAnchorX,
-    pagx::html_animation::TargetChannelRole::RepeaterAnchorY,
-    pagx::html_animation::TargetChannelRole::TextAnchorX,
-    pagx::html_animation::TargetChannelRole::TextAnchorY,
-    pagx::html_animation::TargetChannelRole::RangeSelectorStart,
-    pagx::html_animation::TargetChannelRole::RangeSelectorEnd,
-    pagx::html_animation::TargetChannelRole::RangeSelectorOffset,
-    pagx::html_animation::TargetChannelRole::GroupPosX,
-    pagx::html_animation::TargetChannelRole::GroupPosY,
-    pagx::html_animation::TargetChannelRole::Rotation,
-    pagx::html_animation::TargetChannelRole::ScaleX,
-    pagx::html_animation::TargetChannelRole::ScaleY,
-    pagx::html_animation::TargetChannelRole::AnchorX,
-    pagx::html_animation::TargetChannelRole::AnchorY,
-    pagx::html_animation::TargetChannelRole::Skew,
-    pagx::html_animation::TargetChannelRole::SkewAxis,
-    pagx::html_animation::TargetChannelRole::FillColor,
-    pagx::html_animation::TargetChannelRole::FillAlpha,
-    pagx::html_animation::TargetChannelRole::StrokeColor,
-    pagx::html_animation::TargetChannelRole::StrokeAlpha,
-    pagx::html_animation::TargetChannelRole::StrokeWidth,
-    pagx::html_animation::TargetChannelRole::StrokeDashOffset,
-    pagx::html_animation::TargetChannelRole::StrokeMiterLimit,
-    pagx::html_animation::TargetChannelRole::SolidColorValue,
-    pagx::html_animation::TargetChannelRole::FilterBlurX,
-    pagx::html_animation::TargetChannelRole::FilterBlurY,
-    pagx::html_animation::TargetChannelRole::FilterOffsetX,
-    pagx::html_animation::TargetChannelRole::FilterOffsetY,
-    pagx::html_animation::TargetChannelRole::FilterColor,
-    pagx::html_animation::TargetChannelRole::FilterFloodColor,
-    pagx::html_animation::TargetChannelRole::PolystarPointCount,
-    pagx::html_animation::TargetChannelRole::PolystarOuterRadius,
-    pagx::html_animation::TargetChannelRole::PolystarInnerRadius,
-    pagx::html_animation::TargetChannelRole::PolystarOuterRoundness,
-    pagx::html_animation::TargetChannelRole::PolystarInnerRoundness,
-    pagx::html_animation::TargetChannelRole::PolystarRotation,
-    pagx::html_animation::TargetChannelRole::PolystarPositionX,
-    pagx::html_animation::TargetChannelRole::PolystarPositionY,
-    pagx::html_animation::TargetChannelRole::GeometryHeight,
-    pagx::html_animation::TargetChannelRole::GeometryPosX,
-    pagx::html_animation::TargetChannelRole::GeometryPosY,
-    pagx::html_animation::TargetChannelRole::TrimOffset,
-    pagx::html_animation::TargetChannelRole::GradientStartX,
-    pagx::html_animation::TargetChannelRole::GradientStartY,
-    pagx::html_animation::TargetChannelRole::GradientEndX,
-    pagx::html_animation::TargetChannelRole::GradientEndY,
-    pagx::html_animation::TargetChannelRole::GradientCenterX,
-    pagx::html_animation::TargetChannelRole::GradientCenterY,
-    pagx::html_animation::TargetChannelRole::GradientRadius,
-    pagx::html_animation::TargetChannelRole::StopColor,
-    pagx::html_animation::TargetChannelRole::TextFauxBold,
-    pagx::html_animation::TargetChannelRole::TextFauxItalic,
-    pagx::html_animation::TargetChannelRole::TextFontFamily,
-    pagx::html_animation::TargetChannelRole::TextFontStyle,
-    pagx::html_animation::TargetChannelRole::ModifierPosX,
-    pagx::html_animation::TargetChannelRole::ModifierPosY,
-    pagx::html_animation::TargetChannelRole::ModifierRotation,
-    pagx::html_animation::TargetChannelRole::ModifierScaleX,
-    pagx::html_animation::TargetChannelRole::ModifierScaleY,
-    pagx::html_animation::TargetChannelRole::ModifierSkew,
-    pagx::html_animation::TargetChannelRole::ModifierSkewAxis,
-    pagx::html_animation::TargetChannelRole::ModifierAnchorX,
-    pagx::html_animation::TargetChannelRole::ModifierAnchorY,
-    pagx::html_animation::TargetChannelRole::ModifierAlpha,
-    pagx::html_animation::TargetChannelRole::ModifierFillColor,
-    pagx::html_animation::TargetChannelRole::ModifierStrokeColor,
-    pagx::html_animation::TargetChannelRole::ModifierStrokeWidth,
-    pagx::html_animation::TargetChannelRole::ShadowOffsetX,
-    pagx::html_animation::TargetChannelRole::ShadowOffsetY,
-    pagx::html_animation::TargetChannelRole::ShadowColor,
-    pagx::html_animation::TargetChannelRole::ShadowSpread,
-    pagx::html_animation::TargetChannelRole::RangeEaseIn,
-    pagx::html_animation::TargetChannelRole::RangeEaseOut,
-    pagx::html_animation::TargetChannelRole::RangeWeight,
-    pagx::html_animation::TargetChannelRole::LayerBlendMode,
-    pagx::html_animation::TargetChannelRole::LayerSkewX,
-    pagx::html_animation::TargetChannelRole::LayerSkewY,
-    pagx::html_animation::TargetChannelRole::RoundCornerRadius,
-    pagx::html_animation::TargetChannelRole::AnchorZ,
-    pagx::html_animation::TargetChannelRole::LayerRotationX,
-    pagx::html_animation::TargetChannelRole::LayerRotationY,
-    pagx::html_animation::TargetChannelRole::LayerZ,
-    pagx::html_animation::TargetChannelRole::LayerPerspective,
-    pagx::html_animation::TargetChannelRole::LayerMatrix3D,
-    pagx::html_animation::TargetChannelRole::FontSize,
-    pagx::html_animation::TargetChannelRole::LetterSpacing,
-};
-
 // One node per NodeType the binding table can name. Rows whose binder requires state get it here: a
 // separate trim at its default window, and a SolidColor wired to a Fill. Every other row binds from
 // the node type alone.
@@ -10239,9 +10130,13 @@ CLI_TEST(PAGXHtmlTest, ConflictingMixedTextAnimationIsSkippedOnItsOwn) {
   // Only the conflicting animation is reported, and the message names both of them.
   EXPECT_NE(warning.find("animation 'secondMove'"), std::string::npos) << warning;
   EXPECT_NE(warning.find("target 'mixed'"), std::string::npos) << warning;
-  EXPECT_NE(warning.find("Other animations on that target are kept"), std::string::npos) << warning;
+  // The conflict is between mounts, so every animation sharing this mount loses the target: the
+  // message must not claim the others stay.
+  EXPECT_NE(warning.find("The animations sharing this mount are skipped together"),
+            std::string::npos)
+      << warning;
+  EXPECT_EQ(warning.find("Other animations on that target are kept"), std::string::npos) << warning;
   EXPECT_EQ(warning.find("animation 'firstMove'"), std::string::npos) << warning;
-  EXPECT_EQ(warning.find("static picture"), std::string::npos) << warning;
 }
 
 // A merged mount shares one rule, but a failure belongs to the animation that caused it: only that
@@ -10543,13 +10438,123 @@ CLI_TEST(PAGXHtmlTest, ChannelBindingTableCoversEveryRole) {
     }
   }
 
-  for (auto role : kAllChannelRoles) {
-    if (role == pagx::html_animation::TargetChannelRole::Unknown) {
-      continue;
-    }
-    EXPECT_EQ(familyByRole.count(static_cast<int>(role)), 1u)
-        << "role " << static_cast<int>(role) << " has no table row";
+  const int lastRole = static_cast<int>(pagx::html_animation::TargetChannelRole::Count);
+  for (int role = static_cast<int>(pagx::html_animation::TargetChannelRole::Unknown) + 1;
+       role < lastRole; ++role) {
+    EXPECT_EQ(familyByRole.count(role), 1u) << "role " << role << " has no table row";
   }
+}
+
+// An unsupported composed layout must not take another animation's selector with it: the selector
+// animation still exports its per-glyph rules and the warning names only the layout animation.
+CLI_TEST(PAGXHtmlTest, UnsupportedLayoutKeepsAnotherAnimationsSelector) {
+  const char* xml = R"(<pagx width="320" height="200">
+    <Layer>
+      <Text id="mixed" text="A&#10;B" fontFamily="Arial" fontStyle="Bold" fontSize="20"
+            position="40,100"/>
+      <TextModifier id="mod" position="0,-12" fillColor="#9333EA">
+        <RangeSelector id="sel" shape="rampUp" start="0" end="1"/>
+      </TextModifier>
+      <Fill color="#BE123C"/>
+    </Layer>
+    <Animations>
+      <Animation id="badLayout" duration="60" frameRate="60" loop="once">
+        <Object target="mixed">
+          <Channel name="fontSize" type="float">
+            <Key time="0" value="20" interpolation="linear"/>
+            <Key time="30" value="40"/>
+          </Channel>
+        </Object>
+      </Animation>
+      <Animation id="goodAnim" duration="60" frameRate="30" loop="once">
+        <Object target="mod">
+          <Channel name="position.x" type="float">
+            <Key time="0" value="0" interpolation="linear"/>
+            <Key time="60" value="6"/>
+          </Channel>
+        </Object>
+        <Object target="sel">
+          <Channel name="start" type="float">
+            <Key time="0" value="0" interpolation="linear"/>
+            <Key time="60" value="0.5"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  testing::internal::CaptureStderr();
+  auto html = LoadXMLAndConvert(xml, options);
+  const auto warning = testing::internal::GetCapturedStderr();
+  ASSERT_FALSE(html.empty());
+
+  // The other animation keeps both its modifier rule and its selector rule (one per glyph).
+  EXPECT_NE(html.find("@keyframes"), std::string::npos) << html;
+  EXPECT_NE(html.find("animation:"), std::string::npos) << html;
+  // Keeping `spanSelector` is what makes the glyphs absolute-positioned; dropping it silently
+  // fell back to inline flow and lost the selector's per-glyph pose.
+  auto glyphTag = FindTagContaining(html, "id=\"mod_g0\"");
+  ASSERT_FALSE(glyphTag.empty()) << html;
+  EXPECT_NE(glyphTag.find("position:absolute"), std::string::npos) << glyphTag;
+
+  EXPECT_NE(warning.find("animation 'badLayout'"), std::string::npos) << warning;
+  EXPECT_EQ(warning.find("goodAnim"), std::string::npos) << warning;
+}
+
+// Inside one shared mount, a layout failure belongs to the animation that drives the layout
+// channel: the warning names it, and the other animation of that group keeps its rules.
+CLI_TEST(PAGXHtmlTest, MergedMountLayoutFailureNamesItsOwnAnimation) {
+  const char* xml = R"(<pagx width="320" height="200">
+    <Layer>
+      <Text id="mixed" text="AB" fontFamily="Arial" fontStyle="Bold" fontSize="20"
+            position="40,100"/>
+      <TextModifier id="mod" position="0,-12" fillColor="#9333EA">
+        <RangeSelector id="sel" shape="rampUp" start="0" end="1"/>
+      </TextModifier>
+      <Fill color="#BE123C"/>
+    </Layer>
+    <Layer id="box" left="200" top="100" width="40" height="40">
+      <Rectangle width="40" height="40"/>
+      <Fill color="#0891B2"/>
+    </Layer>
+    <Animations>
+      <Animation id="badLayout" duration="5000" frameRate="60" loop="once">
+        <Object target="mixed">
+          <Channel name="fontSize" type="float">
+            <Key time="0" value="20" interpolation="linear"/>
+            <Key time="30" value="40"/>
+          </Channel>
+        </Object>
+      </Animation>
+      <Animation id="goodAnim" duration="5000" frameRate="60" loop="once">
+        <Object target="box">
+          <Channel name="x" type="float">
+            <Key time="0" value="200" interpolation="linear"/>
+            <Key time="60" value="240"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  testing::internal::CaptureStderr();
+  auto html = LoadXMLAndConvert(xml, options);
+  const auto warning = testing::internal::GetCapturedStderr();
+  ASSERT_FALSE(html.empty());
+
+  auto boxTag = FindTagContaining(html, "id=\"box\"");
+  ASSERT_FALSE(boxTag.empty()) << html;
+  EXPECT_NE(boxTag.find("animation:"), std::string::npos) << boxTag;
+
+  // A single source failed, so the message names it and may promise the rest stay.
+  EXPECT_NE(warning.find("animation 'badLayout'"), std::string::npos) << warning;
+  EXPECT_EQ(warning.find("goodAnim"), std::string::npos) << warning;
+  EXPECT_NE(warning.find("Other animations on that target are kept"), std::string::npos) << warning;
+  EXPECT_EQ(warning.find("sharing this mount"), std::string::npos) << warning;
 }
 
 }  // namespace pag

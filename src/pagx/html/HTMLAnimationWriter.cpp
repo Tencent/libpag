@@ -77,12 +77,14 @@ std::vector<AnimationMount> HTMLAnimationSession::collectAnimationMounts() const
   return html_animation::CollectAnimationMounts(_doc, _ctx, _timelineOffsets);
 }
 
-std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml) {
+std::string HTMLAnimationSession::emitKeyframesAndWeave(std::string& bodyHtml,
+                                                        std::string* errorMsg) {
   if (!_active) {
     return {};
   }
   return html_animation::CompileAnimation(_doc, _ctx, bodyHtml, collectAnimationMounts(),
-                                          _solidToPainter, _filterToLayer, _maskPathToLayer);
+                                          _solidToPainter, _filterToLayer, _maskPathToLayer,
+                                          errorMsg);
 }
 
 }  // namespace pagx

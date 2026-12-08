@@ -83,9 +83,6 @@ struct MountGroup {
   bool playing = true;
   std::vector<AnimationObject*> objects = {};
   std::unordered_set<const AnimationObject*> seen = {};
-  // Which animation contributed each object. Merged mounts share one rule, but a failure belongs to
-  // a single animation, so the compiler can drop that animation's objects and keep the rest.
-  std::unordered_map<const AnimationObject*, const Animation*> objectSources = {};
   // Mount index each animation joined this group at. A skipped animation must not keep deciding the
   // playback window or the rule order, so both are re-derived from the animations that survive.
   std::unordered_map<const Animation*, size_t> sourceMountIndex = {};
@@ -182,7 +179,6 @@ std::vector<MountGroup> CollectMountGroups(const std::vector<AnimationMount>& mo
     for (auto* obj : anim->objects) {
       if (obj != nullptr && group.seen.insert(obj).second) {
         group.objects.push_back(obj);
-        group.objectSources[obj] = anim;
       }
     }
   }
@@ -547,7 +543,8 @@ bool CompileRuleForElement(CompileContext& c, const MountGroup& group,
 BundlePlan PrepareBundleChannels(CompileContext& c, const MountGroup& group,
                                  const DomTargetBundle& bundle, MountGroupOutput& out,
                                  BundleChannelSet& chSet, BundleTimingInfo& timing,
-                                 const MixedLayoutCache*& mixedLayout, std::string& failureReason) {
+                                 const MixedLayoutCache*& mixedLayout, std::string& failureReason,
+                                 bool& wholeMountFailure) {
   const auto* anim = group.animation;
   // A paused mount still has to publish the pose it holds: omitting the rule fell back to the
   // authored static value, which differs from the paused frame whenever the first key does. Every
@@ -597,6 +594,7 @@ BundlePlan PrepareBundleChannels(CompileContext& c, const MountGroup& group,
     auto previous = c.mixedMounts.find(key);
     if (previous != c.mixedMounts.end() && previous->second != identity) {
       failureReason = "mixed text channels must share one animation mount";
+      wholeMountFailure = true;
       return BundlePlan::Failed;
     }
     auto found = out.mixedLayouts.find(owner);
@@ -648,8 +646,9 @@ void CompileBundle(CompileContext& c, const MountGroup& group, const DomTargetBu
   BundleTimingInfo timing = {};
   const MixedLayoutCache* mixedLayout = nullptr;
   std::string failureReason;
-  const BundlePlan plan =
-      PrepareBundleChannels(c, group, bundle, out, chSet, timing, mixedLayout, failureReason);
+  bool wholeMountFailure = false;
+  const BundlePlan plan = PrepareBundleChannels(c, group, bundle, out, chSet, timing, mixedLayout,
+                                                failureReason, wholeMountFailure);
   if (plan != BundlePlan::Ready) {
     return;
   }
@@ -679,16 +678,27 @@ void CompileBundle(CompileContext& c, const MountGroup& group, const DomTargetBu
 // bundle this resolves to, so a text never keeps a fraction of its animation.
 const Text* OwningText(const CompileContext& c, const DomTargetBundle& bundle) {
   const auto& glyphs = c.ctx.animation.rangeSelectorGlyphs;
-  const bool hasGlyph =
-      bundle.rangeGlyphIndex >= 0 && static_cast<size_t>(bundle.rangeGlyphIndex) < glyphs.size();
-  if (hasGlyph) {
+  if (bundle.rangeGlyphIndex >= 0 && static_cast<size_t>(bundle.rangeGlyphIndex) < glyphs.size()) {
     return glyphs[bundle.rangeGlyphIndex].ownerText;
   }
-  const Node* host = bundle.primaryHost;
-  if (host != nullptr && host->nodeType() == NodeType::Text) {
-    return static_cast<const Text*>(host);
+  return TextOfTarget(c.ctx, bundle.primaryHost);
+}
+
+// The single animation behind one bundle, or nullptr when several animations contributed to it.
+const Animation* SingleSourceOf(const CompileContext& c, const DomTargetBundle& bundle) {
+  const Animation* source = nullptr;
+  for (const auto* obj : bundle.objects) {
+    auto it = c.ctx.animation.objectOwner.find(obj);
+    if (it == c.ctx.animation.objectOwner.end() || it->second == nullptr) {
+      continue;
+    }
+    if (source == nullptr) {
+      source = it->second;
+    } else if (source != it->second) {
+      return nullptr;
+    }
   }
-  return nullptr;
+  return source;
 }
 
 // Judges every composed bundle of one Text before any of them emits a rule: a channel set that only
@@ -698,7 +708,8 @@ const Text* OwningText(const CompileContext& c, const DomTargetBundle& bundle) {
 bool JudgeComposedText(CompileContext& c, const MountGroup& group,
                        const std::vector<DomTargetBundle>& bundles,
                        const std::vector<size_t>& memberIndices, const Text& owner,
-                       MountGroupOutput& out, std::string& failureReason) {
+                       MountGroupOutput& out, const Animation** failedSource, bool& wholeMount,
+                       std::string& failureReason) {
   const auto key = std::make_pair(&owner, group.scope);
   auto saved = c.mixedMounts.find(key);
   const bool hadSaved = saved != c.mixedMounts.end();
@@ -711,8 +722,13 @@ bool JudgeComposedText(CompileContext& c, const MountGroup& group,
     BundleChannelSet chSet = {};
     BundleTimingInfo timing = {};
     const MixedLayoutCache* mixedLayout = nullptr;
+    bool wholeMountFailure = false;
     if (PrepareBundleChannels(c, group, bundles[index], out, chSet, timing, mixedLayout,
-                              failureReason) == BundlePlan::Failed) {
+                              failureReason, wholeMountFailure) == BundlePlan::Failed) {
+      wholeMount = wholeMountFailure;
+      if (failedSource != nullptr) {
+        *failedSource = SingleSourceOf(c, bundles[index]);
+      }
       if (hadSaved) {
         c.mixedMounts[key] = savedIdentity;
       } else {
@@ -727,13 +743,13 @@ bool JudgeComposedText(CompileContext& c, const MountGroup& group,
 // The window and the rule order belong to the animations that still have objects, not to the
 // longest one the merge happened to see: a skipped animation must not stretch another one's
 // playback or push its rule later.
-void RecomputeGroupTimeline(MountGroup& group) {
+void RecomputeGroupTimeline(const CompileContext& c, MountGroup& group) {
   const Animation* playback = nullptr;
   size_t liveLastMount = 0;
   bool hasLiveMount = false;
   for (auto* obj : group.objects) {
-    auto sourceIt = group.objectSources.find(obj);
-    if (sourceIt == group.objectSources.end() || sourceIt->second == nullptr) {
+    auto sourceIt = c.ctx.animation.objectOwner.find(obj);
+    if (sourceIt == c.ctx.animation.objectOwner.end() || sourceIt->second == nullptr) {
       continue;
     }
     const Animation* source = sourceIt->second;
@@ -780,8 +796,14 @@ void CompileMountGroup(CompileContext& c, const MountGroup& group) {
       ownerBundles[owner].push_back(index);
     }
   }
+  // What a failed judgement costs: everything the Text drives (a shared mount, or a bundle several
+  // animations contributed to), or only the one animation whose layout channels failed.
+  struct OwnerVerdict {
+    bool skipAll = false;
+    const Animation* skipSource = nullptr;
+  };
   MountGroupOutput out = {};
-  std::unordered_map<const Text*, bool> ownerVerdicts = {};
+  std::unordered_map<const Text*, OwnerVerdict> ownerVerdicts = {};
   for (size_t index = 0; index < bundles.size(); ++index) {
     const Text* owner = OwningText(c, bundles[index]);
     if (owner == nullptr) {
@@ -791,15 +813,31 @@ void CompileMountGroup(CompileContext& c, const MountGroup& group) {
     auto verdict = ownerVerdicts.find(owner);
     if (verdict == ownerVerdicts.end()) {
       const auto& members = ownerBundles[owner];
-      bool keep = true;
+      bool wholeMount = false;
+      const Animation* failedSource = nullptr;
       std::string failureReason;
-      if (!JudgeComposedText(c, group, bundles, members, *owner, out, failureReason)) {
-        ReportSkippedAnimationTarget(c.ctx, *group.animation, *owner, failureReason);
-        keep = false;
+      OwnerVerdict decided = {};
+      if (!JudgeComposedText(c, group, bundles, members, *owner, out, &failedSource, wholeMount,
+                             failureReason)) {
+        // A shared mount loses the target for every animation on it, and a bundle several
+        // animations contributed to cannot blame one of them.
+        if (wholeMount || failedSource == nullptr) {
+          ReportSkippedAnimationMount(c.ctx, *group.animation, *owner, failureReason);
+          decided.skipAll = true;
+        } else {
+          ReportSkippedAnimationTarget(c.ctx, *failedSource, *owner, failureReason);
+          decided.skipSource = failedSource;
+        }
+        // A later animation of the same Text must build its own layout, not reuse a rejected one.
+        out.mixedLayouts.erase(owner);
       }
-      verdict = ownerVerdicts.emplace(owner, keep).first;
+      verdict = ownerVerdicts.emplace(owner, decided).first;
     }
-    if (!verdict->second) {
+    if (verdict->second.skipAll) {
+      continue;
+    }
+    if (verdict->second.skipSource != nullptr &&
+        SingleSourceOf(c, bundles[index]) == verdict->second.skipSource) {
       continue;
     }
     CompileBundle(c, group, bundles[index], out);
@@ -886,7 +924,7 @@ std::string CompileAnimation(
     const std::vector<AnimationMount>& mounts,
     const std::unordered_map<const SolidColor*, const Node*>& solidToPainter,
     const std::unordered_map<const LayerFilter*, const Layer*>& filterToLayer,
-    const std::unordered_map<const Path*, Layer*>& maskPathToLayer) {
+    const std::unordered_map<const Path*, Layer*>& maskPathToLayer, std::string* errorMsg) {
   // All indexes are built once: resolving every animated tag per bundle would otherwise rescan the
   // whole body for each target.
   CompileContext c = {doc,
@@ -898,8 +936,8 @@ std::string CompileAnimation(
                       BuildAnimatedTagIndex(ctx)};
   auto groups = CollectMountGroups(mounts);
   for (auto& group : groups) {
-    FilterGroupContributions(c.doc, c.ctx, group.objects, group.objectSources, group.animation);
-    RecomputeGroupTimeline(group);
+    FilterGroupContributions(c.doc, c.ctx, group.objects, group.animation);
+    RecomputeGroupTimeline(c, group);
   }
   std::stable_sort(groups.begin(), groups.end(), CompareMountGroupsByLastIndex);
   for (auto& group : groups) {
@@ -907,10 +945,12 @@ std::string CompileAnimation(
   }
   std::string editError;
   if (!ApplyElementEdits(bodyHtml, c.tagIndex.rangeById, c.edits, &editError)) {
-    // The wrapper a residual filter stage needs could not be built. The body keeps the static form
-    // it was written with, and the animation declarations are dropped with the call.
-    std::cerr << "HTMLExporter: warning: residual filter wrapper was not applied: " << editError
-              << "\n";
+    // The generated body and the index it was built from disagree, which is an exporter defect, not
+    // a document the caller can fix. Report it instead of shipping a body with half the animation
+    // declarations missing.
+    if (errorMsg != nullptr) {
+      *errorMsg = "animation weave failed: " + editError;
+    }
     return {};
   }
   FinalizeRegistrations(c.edits, c.keyframesCss);

@@ -696,6 +696,14 @@ class HTMLWriterContext {
 void ReportSkippedAnimationTarget(HTMLWriterContext& ctx, const Animation& animation,
                                   const Node& target, const std::string& reason);
 
+/**
+ * Reports that one shared mount cannot drive a target at all. Unlike a single animation being
+ * skipped, every animation mounted on that timeline loses this target together, so the message must
+ * not promise that the others stay.
+ */
+void ReportSkippedAnimationMount(HTMLWriterContext& ctx, const Animation& animation,
+                                 const Node& target, const std::string& reason);
+
 class RecursionGuard {
  public:
   explicit RecursionGuard(HTMLWriterContext* c) : _ctx(c) {

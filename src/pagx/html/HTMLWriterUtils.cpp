@@ -714,4 +714,17 @@ void ReportSkippedAnimationTarget(HTMLWriterContext& ctx, const Animation& anima
             << "' and was skipped: " << reason << ". Other animations on that target are kept.\n";
 }
 
+void ReportSkippedAnimationMount(HTMLWriterContext& ctx, const Animation& animation,
+                                 const Node& target, const std::string& reason) {
+  if (!ctx.animation.reportedAnimationSkips.insert({&animation, &target}).second) {
+    return;
+  }
+  std::cerr << "HTMLExporter: warning: animation '"
+            << (animation.id.empty() ? std::string("<unnamed>") : animation.id)
+            << "' cannot drive target '"
+            << (target.id.empty() ? std::string("<unnamed>") : target.id)
+            << "' and was skipped: " << reason
+            << ". The animations sharing this mount are skipped together.\n";
+}
+
 }  // namespace pagx

@@ -257,7 +257,8 @@ static std::string WrapAsHTMLDocument(const std::string& fragment, float width, 
 namespace {
 
 std::string BuildHTML(PAGXDocument& doc, HTMLOutputMode mode, const HTMLExporter::Options& options,
-                      HTMLWriterContext& ctx, bool exportAnimations) {
+                      HTMLWriterContext& ctx, bool exportAnimations,
+                      std::string* errorMsg = nullptr) {
   if (!doc.isLayoutApplied()) {
     doc.applyLayout();
   }
@@ -357,7 +358,14 @@ std::string BuildHTML(PAGXDocument& doc, HTMLOutputMode mode, const HTMLExporter
   // own <style> so that changing how fonts are written can never drop the keyframes.
   std::string animationCss;
   if (animSession.isActive()) {
-    animationCss = animSession.emitKeyframesAndWeave(bodyStr);
+    std::string weaveError;
+    animationCss = animSession.emitKeyframesAndWeave(bodyStr, &weaveError);
+    if (!weaveError.empty()) {
+      if (errorMsg != nullptr) {
+        *errorMsg = weaveError;
+      }
+      return {};
+    }
   }
 
   // Insert @font-face rules for embedded WOFF2 fonts
@@ -399,7 +407,8 @@ std::string BuildHTML(PAGXDocument& doc, HTMLOutputMode mode, const HTMLExporter
 // html will finally point.
 std::string BuildHTMLForDirectory(PAGXDocument& doc, const std::string& writeDir,
                                   const std::string& urlPrefix, HTMLOutputMode mode,
-                                  const HTMLExporter::Options& options, bool exportAnimations) {
+                                  const HTMLExporter::Options& options, bool exportAnimations,
+                                  std::string* errorMsg = nullptr) {
   HTMLWriterContext ctx;
   ctx.docWidth = doc.width;
   ctx.docHeight = doc.height;
@@ -407,7 +416,7 @@ std::string BuildHTMLForDirectory(PAGXDocument& doc, const std::string& writeDir
   ctx.staticImgUrlPrefix = urlPrefix;
   ctx.rasterScale = std::clamp(options.rasterScale, 0.01f, 4.0f);
 
-  return BuildHTML(doc, mode, options, ctx, exportAnimations);
+  return BuildHTML(doc, mode, options, ctx, exportAnimations, errorMsg);
 }
 
 }  // namespace
@@ -459,7 +468,8 @@ std::string HTMLExporter::ToHTML(PAGXDocument& doc, const std::string& resourceD
     urlPrefix += '/';
   }
 
-  return BuildHTMLForDirectory(doc, resourceDir, urlPrefix, mode, options, exportAnimations);
+  return BuildHTMLForDirectory(doc, resourceDir, urlPrefix, mode, options, exportAnimations,
+                               errorMsg);
 }
 
 bool HTMLExporter::ToFile(PAGXDocument& document, const std::string& filePath,
@@ -656,7 +666,8 @@ std::shared_ptr<Data> HTMLExporter::ToData(PAGXDocument& document, const Options
   ctx.staticImgUrlPrefix = "assets/";
   ctx.rasterScale = std::clamp(options.rasterScale, 0.01f, 4.0f);
 
-  auto html = BuildHTML(document, HTMLOutputMode::FullDocument, options, ctx, exportAnimations);
+  auto html =
+      BuildHTML(document, HTMLOutputMode::FullDocument, options, ctx, exportAnimations, errorMsg);
   if (html.empty()) {
     if (errorMsg && errorMsg->empty()) {
       *errorMsg = "document produced no HTML output.";
