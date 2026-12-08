@@ -10557,4 +10557,61 @@ CLI_TEST(PAGXHtmlTest, MergedMountLayoutFailureNamesItsOwnAnimation) {
   EXPECT_EQ(warning.find("sharing this mount"), std::string::npos) << warning;
 }
 
+// The failing layout animation and the surviving selector animation share one Text, so their
+// objects land in the same composed bundle. The failing source is isolated and the remaining
+// objects are re-bundled: the selector keeps its per-glyph rules and the warning names the other
+// animation only.
+CLI_TEST(PAGXHtmlTest, MergedTextLayoutFailureKeepsTheOtherAnimationsSelector) {
+  const char* xml = R"(<pagx width="320" height="200">
+    <Layer>
+      <Text id="mixed" text="AB" fontFamily="Arial" fontStyle="Bold" fontSize="20"
+            position="40,100"/>
+      <TextModifier id="mod" position="0,-12" fillColor="#9333EA">
+        <RangeSelector id="sel" shape="rampUp" start="0" end="1"/>
+      </TextModifier>
+      <Fill color="#BE123C"/>
+    </Layer>
+    <Animations>
+      <Animation id="badLayout" duration="5000" frameRate="60" loop="once">
+        <Object target="mixed">
+          <Channel name="fontSize" type="float">
+            <Key time="0" value="20" interpolation="linear"/>
+            <Key time="30" value="40"/>
+          </Channel>
+        </Object>
+      </Animation>
+      <Animation id="goodAnim" duration="5000" frameRate="60" loop="once">
+        <Object target="mod">
+          <Channel name="position.x" type="float">
+            <Key time="0" value="0" interpolation="linear"/>
+            <Key time="60" value="6"/>
+          </Channel>
+        </Object>
+        <Object target="sel">
+          <Channel name="start" type="float">
+            <Key time="0" value="0" interpolation="linear"/>
+            <Key time="60" value="0.5"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  testing::internal::CaptureStderr();
+  auto html = LoadXMLAndConvert(xml, options);
+  const auto warning = testing::internal::GetCapturedStderr();
+  ASSERT_FALSE(html.empty());
+
+  // The surviving animation still exports its per-glyph rules, on its own 83.33s window.
+  EXPECT_NE(html.find("@keyframes"), std::string::npos) << html;
+  EXPECT_NE(html.find("animation:"), std::string::npos) << html;
+  EXPECT_NE(html.find("83.3333s"), std::string::npos) << html;
+
+  EXPECT_NE(warning.find("animation 'badLayout'"), std::string::npos) << warning;
+  EXPECT_EQ(warning.find("goodAnim"), std::string::npos) << warning;
+  EXPECT_EQ(warning.find("sharing this mount"), std::string::npos) << warning;
+}
+
 }  // namespace pag

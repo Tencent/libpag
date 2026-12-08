@@ -303,11 +303,14 @@ bool BuildMixedLayoutFrames(PAGXDocument& doc, const BundleChannelSet& channels,
                             const HTMLWriterContext& ctx, std::string& error) {
   const auto& glyph = *channels.rangeGlyph;
   const auto* owner = glyph.ownerText;
-  if (!ValidateLayoutRequest(glyph, channels, timing, error)) {
-    return false;
-  }
   Text* text = nullptr;
   if (!ResolveLayoutOwner(doc, glyph, channels, &text, error)) {
+    return false;
+  }
+  // The budget and font-face limits guard the per-frame layout pass. A pose that only translates
+  // reuses the positions the writer recorded, so it costs nothing and must not inherit the limits
+  // of the layout channel another animation was going to drive.
+  if (text != nullptr && !ValidateLayoutRequest(glyph, channels, timing, error)) {
     return false;
   }
   cache.fontSizeChannel = channels.fontSizeCh;

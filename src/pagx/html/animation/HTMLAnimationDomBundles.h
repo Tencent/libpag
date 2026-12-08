@@ -67,6 +67,12 @@ void FilterGroupContributions(PAGXDocument& doc, HTMLWriterContext& ctx,
 const Text* TextOfTarget(const HTMLWriterContext& ctx, const Node* targetNode);
 
 /**
+ * True when the object drives a layout channel (font size or letter spacing). Only those objects
+ * can make the composed layout fail, so a failure is attributed through them.
+ */
+bool AnimatesLayoutChannel(const AnimationObject* obj);
+
+/**
  * Merges the bundles that ended up on the same DOM tag, keeping the first bundle as the one that
  * owns the tag, so a target that points its animation at another target's tag contributes its
  * channels to that tag's single rule.

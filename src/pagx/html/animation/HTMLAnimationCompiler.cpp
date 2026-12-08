@@ -701,6 +701,21 @@ const Animation* SingleSourceOf(const CompileContext& c, const DomTargetBundle& 
   return source;
 }
 
+// The animation whose objects drive the layout channels of this bundle. A layout failure can only
+// come from them, so they are the ones to blame even when the bundle mixes several animations.
+const Animation* LayoutFailureSource(const CompileContext& c, const DomTargetBundle& bundle) {
+  for (const auto* obj : bundle.objects) {
+    if (obj == nullptr || !AnimatesLayoutChannel(obj)) {
+      continue;
+    }
+    auto it = c.ctx.animation.objectOwner.find(obj);
+    if (it != c.ctx.animation.objectOwner.end() && it->second != nullptr) {
+      return it->second;
+    }
+  }
+  return SingleSourceOf(c, bundle);
+}
+
 // Judges every composed bundle of one Text before any of them emits a rule: a channel set that only
 // the last glyph conflicts with must not leave the earlier glyphs animated. The mixed layout a
 // passing owner builds is cached in `out` and reused by the emit pass. A failed judgement restores
@@ -727,7 +742,7 @@ bool JudgeComposedText(CompileContext& c, const MountGroup& group,
                               failureReason, wholeMountFailure) == BundlePlan::Failed) {
       wholeMount = wholeMountFailure;
       if (failedSource != nullptr) {
-        *failedSource = SingleSourceOf(c, bundles[index]);
+        *failedSource = LayoutFailureSource(c, bundles[index]);
       }
       if (hadSaved) {
         c.mixedMounts[key] = savedIdentity;
@@ -771,73 +786,84 @@ void RecomputeGroupTimeline(const CompileContext& c, MountGroup& group) {
   }
 }
 
-void CompileMountGroup(CompileContext& c, const MountGroup& group) {
-  auto bundles =
-      GroupObjectsIntoDomBundles(c.doc, group.animation, c.ctx, c.solidToPainter, c.filterToLayer,
-                                 c.maskPathToLayer, group.scope, &group.objects);
-  MergeBundlesByDomId(bundles);
-  for (auto& bundle : bundles) {
-    if (bundle.primaryHost == nullptr || bundle.primaryHost->nodeType() != NodeType::Layer) {
-      continue;
-    }
-    const auto* hostLayerNode = static_cast<const Layer*>(bundle.primaryHost);
-    bundle.primaryHostPlacedByFlex = c.ctx.animation.flexItems.count(hostLayerNode) > 0;
-    bundle.primaryHostPositionZeroed = c.ctx.animation.poseDrivenLayers.count(hostLayerNode) > 0 ||
-                                       c.ctx.animation.matrixDrivenLayers.count(hostLayerNode) > 0;
-  }
-  // One Text can own several bundles in one mount: a composed Text one per glyph, plus its own alpha
-  // or paint bundle. Grouping them lets the first member judge this animation's whole contribution
-  // to that Text before any of them emits, so a skipped contribution never leaves half an animation
-  // behind while the emit order stays untouched.
+void CompileMountGroup(CompileContext& c, MountGroup& group) {
+  std::vector<DomTargetBundle> bundles = {};
   std::unordered_map<const Text*, std::vector<size_t>> ownerBundles = {};
-  for (size_t index = 0; index < bundles.size(); ++index) {
-    const Text* owner = OwningText(c, bundles[index]);
-    if (owner != nullptr) {
-      ownerBundles[owner].push_back(index);
-    }
-  }
-  // What a failed judgement costs: everything the Text drives (a shared mount, or a bundle several
-  // animations contributed to), or only the one animation whose layout channels failed.
-  struct OwnerVerdict {
-    bool skipAll = false;
-    const Animation* skipSource = nullptr;
-  };
+  std::unordered_set<const Text*> skipped = {};
   MountGroupOutput out = {};
-  std::unordered_map<const Text*, OwnerVerdict> ownerVerdicts = {};
-  for (size_t index = 0; index < bundles.size(); ++index) {
-    const Text* owner = OwningText(c, bundles[index]);
-    if (owner == nullptr) {
-      CompileBundle(c, group, bundles[index], out);
-      continue;
+
+  // Judgement runs before anything emits. A layout failure inside the mount is blamed on the
+  // animation driving the layout channel; its objects are removed and the mount is re-bundled, so
+  // the animations that survive keep their rules. A cross-mount conflict, or a failure with no
+  // single owner, costs the whole mount's contribution to that Text instead.
+  constexpr int MAX_REBUILDS = 8;
+  for (int attempt = 0;; ++attempt) {
+    bundles =
+        GroupObjectsIntoDomBundles(c.doc, group.animation, c.ctx, c.solidToPainter, c.filterToLayer,
+                                   c.maskPathToLayer, group.scope, &group.objects);
+    MergeBundlesByDomId(bundles);
+    for (auto& bundle : bundles) {
+      if (bundle.primaryHost == nullptr || bundle.primaryHost->nodeType() != NodeType::Layer) {
+        continue;
+      }
+      const auto* hostLayerNode = static_cast<const Layer*>(bundle.primaryHost);
+      bundle.primaryHostPlacedByFlex = c.ctx.animation.flexItems.count(hostLayerNode) > 0;
+      bundle.primaryHostPositionZeroed =
+          c.ctx.animation.poseDrivenLayers.count(hostLayerNode) > 0 ||
+          c.ctx.animation.matrixDrivenLayers.count(hostLayerNode) > 0;
     }
-    auto verdict = ownerVerdicts.find(owner);
-    if (verdict == ownerVerdicts.end()) {
-      const auto& members = ownerBundles[owner];
+    ownerBundles.clear();
+    for (size_t index = 0; index < bundles.size(); ++index) {
+      const Text* owner = OwningText(c, bundles[index]);
+      if (owner != nullptr) {
+        ownerBundles[owner].push_back(index);
+      }
+    }
+
+    out = {};
+    skipped.clear();
+    const Animation* rebuild = nullptr;
+    std::unordered_set<const Text*> judged = {};
+    for (size_t index = 0; index < bundles.size(); ++index) {
+      const Text* owner = OwningText(c, bundles[index]);
+      if (owner == nullptr || !judged.insert(owner).second) {
+        continue;
+      }
       bool wholeMount = false;
       const Animation* failedSource = nullptr;
       std::string failureReason;
-      OwnerVerdict decided = {};
-      if (!JudgeComposedText(c, group, bundles, members, *owner, out, &failedSource, wholeMount,
-                             failureReason)) {
-        // A shared mount loses the target for every animation on it, and a bundle several
-        // animations contributed to cannot blame one of them.
-        if (wholeMount || failedSource == nullptr) {
-          ReportSkippedAnimationMount(c.ctx, *group.animation, *owner, failureReason);
-          decided.skipAll = true;
-        } else {
-          ReportSkippedAnimationTarget(c.ctx, *failedSource, *owner, failureReason);
-          decided.skipSource = failedSource;
-        }
-        // A later animation of the same Text must build its own layout, not reuse a rejected one.
-        out.mixedLayouts.erase(owner);
+      if (JudgeComposedText(c, group, bundles, ownerBundles[owner], *owner, out, &failedSource,
+                            wholeMount, failureReason)) {
+        continue;
       }
-      verdict = ownerVerdicts.emplace(owner, decided).first;
+      // A later animation of the same Text must build its own layout, not reuse a rejected one.
+      out.mixedLayouts.erase(owner);
+      if (!wholeMount && failedSource != nullptr) {
+        ReportSkippedAnimationTarget(c.ctx, *failedSource, *owner, failureReason);
+        rebuild = failedSource;
+        break;
+      }
+      ReportSkippedAnimationMount(c.ctx, *group.animation, *owner, failureReason);
+      skipped.insert(owner);
     }
-    if (verdict->second.skipAll) {
-      continue;
+    if (rebuild == nullptr || attempt >= MAX_REBUILDS) {
+      break;
     }
-    if (verdict->second.skipSource != nullptr &&
-        SingleSourceOf(c, bundles[index]) == verdict->second.skipSource) {
+    std::vector<AnimationObject*> kept = {};
+    for (auto* obj : group.objects) {
+      auto it = c.ctx.animation.objectOwner.find(obj);
+      if (it != c.ctx.animation.objectOwner.end() && it->second == rebuild) {
+        continue;
+      }
+      kept.push_back(obj);
+    }
+    group.objects = std::move(kept);
+    RecomputeGroupTimeline(c, group);
+  }
+
+  for (size_t index = 0; index < bundles.size(); ++index) {
+    const Text* owner = OwningText(c, bundles[index]);
+    if (owner != nullptr && skipped.count(owner) > 0) {
       continue;
     }
     CompileBundle(c, group, bundles[index], out);

@@ -61,19 +61,6 @@ const Animation* SourceAnimationOf(const HTMLWriterContext& ctx, const Animation
   return it != ctx.animation.objectOwner.end() && it->second != nullptr ? it->second : fallback;
 }
 
-bool AnimatesLayoutChannel(const AnimationObject* obj) {
-  for (const auto* ch : obj->channels) {
-    if (ch == nullptr) {
-      continue;
-    }
-    auto role = LookupChannelRole(NodeType::Text, ch->name);
-    if (role == TargetChannelRole::FontSize || role == TargetChannelRole::LetterSpacing) {
-      return true;
-    }
-  }
-  return false;
-}
-
 // Keeps the first bundle that already carries `domId`: the tag keeps the host and the objects that
 // reached it first, which is the order the bundles were built in.
 bool FindMatchingBundle(const std::vector<DomTargetBundle>& merged, const std::string& domId,
@@ -347,6 +334,19 @@ void AppendOrMergeBundle(std::vector<DomTargetBundle>& bundles,
 }
 
 }  // namespace
+
+bool AnimatesLayoutChannel(const AnimationObject* obj) {
+  for (const auto* ch : obj->channels) {
+    if (ch == nullptr) {
+      continue;
+    }
+    auto role = LookupChannelRole(NodeType::Text, ch->name);
+    if (role == TargetChannelRole::FontSize || role == TargetChannelRole::LetterSpacing) {
+      return true;
+    }
+  }
+  return false;
+}
 
 // The Text a target belongs to: the Text itself, or the Text whose modifier / selector it is.
 const Text* TextOfTarget(const HTMLWriterContext& ctx, const Node* targetNode) {
