@@ -1412,14 +1412,21 @@ if (PAG_BUILD_TESTS)
     # woff2 decoder + brotli dec, test-only: lets font-export tests decompress the generated
     # WOFF2 data and validate the embedded CFF structure (the pag library only embeds the encoder).
     if (PAG_BUILD_PAGX)
+        # Selection resolution is host policy, but it is testable without emscripten. Link the
+        # production resolver into tests so the climb-to-reference-layer behavior cannot regress.
+        list(APPEND PAG_TEST_FILES playground/pagx-viewer/src/cpp/PAGXSelectionResolver.cpp
+                playground/pagx-viewer/src/cpp/PAGXPlaybackClock.cpp)
         file(GLOB BROTLI_DEC_SOURCES ${BROTLI_DIR}/c/dec/*.c)
         list(APPEND PAG_TEST_FILES ${WOFF2_DIR}/src/woff2_dec.cc ${BROTLI_DEC_SOURCES})
         set_source_files_properties(${WOFF2_DIR}/src/woff2_dec.cc ${BROTLI_DEC_SOURCES}
                 PROPERTIES COMPILE_OPTIONS "-w")
+        include(pagx/imagecorrection/ImageCorrectionSources.cmake)
+        list(APPEND PAG_TEST_FILES ${PAGX_IMAGE_CORRECTION_SOURCES})
     endif ()
     list(APPEND PAG_TEST_LIBS pag ${PAG_SHARED_LIBS})
     set(GOOGLE_TEST_DIR ${TGFX_DIR}/third_party/googletest/googletest)
     list(APPEND PAG_TEST_INCLUDES ${PAG_INCLUDES} test/src
+            ${CMAKE_CURRENT_SOURCE_DIR}/pagx
             ${GOOGLE_TEST_DIR} ${GOOGLE_TEST_DIR}/include
             ${TGFX_DIR}/third_party/json/include
             ${CMAKE_CURRENT_BINARY_DIR}/generated)

@@ -233,6 +233,9 @@ void PAGComposition::buildChildren(const std::vector<Layer*>& layers,
     return;
   }
   BuildChildren(binding.get(), layers, children, scene, visited);
+  for (auto& child : children) {
+    child->parent = shared_from_this();
+  }
 }
 
 void PAGComposition::BuildChildren(RuntimeBinding* binding, const std::vector<Layer*>& layers,
@@ -359,6 +362,7 @@ std::shared_ptr<PAGLayer> PAGComposition::BuildChildLayer(
   if (!layer->children.empty()) {
     BuildChildren(binding, layer->children, child->children, scene, visited);
     for (auto& nestedChild : child->children) {
+      nestedChild->parent = child;
       auto nestedSlot = binding->get<tgfx::Layer>(nestedChild->node);
       if (nestedSlot != nullptr && child->runtimeLayer != nullptr) {
         child->runtimeLayer->addChild(nestedSlot);
@@ -411,8 +415,16 @@ void PAGComposition::syncChildren(const std::vector<Layer*>& sourceLayers,
       slot->removeFromParent();
     }
     binding->remove(child->node);
+    child->parent.reset();
   }
   children = std::move(newChildren);
+  // Existing children may carry a stale parent (e.g. a plain-layer container whose parent was
+  // replaced during a prior sync), so re-parent every direct child to match the rebuilt tree.
+  for (auto& child : children) {
+    if (child != nullptr) {
+      child->parent = shared_from_this();
+    }
+  }
   // Reorder this parent's direct tgfx children to match the document order. addChild on a layer
   // already parented here moves it to the top, so appending in source order yields document order.
   for (auto& child : children) {
@@ -473,8 +485,14 @@ void PAGComposition::refreshPlainContainerChildren(
           slot->removeFromParent();
         }
         binding->remove(oldChild->node);
+        oldChild->parent.reset();
       }
       container->children = std::move(newChildren);
+      for (auto& child : container->children) {
+        if (child != nullptr) {
+          child->parent = container->shared_from_this();
+        }
+      }
       if (container->runtimeLayer != nullptr) {
         for (auto& child : container->children) {
           if (child == nullptr || child->node == nullptr) {

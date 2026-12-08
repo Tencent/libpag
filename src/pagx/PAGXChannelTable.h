@@ -25,8 +25,6 @@
 
 namespace pagx {
 
-class Channel;
-
 // Independent properties of a node channel, combined as a bitmask. The two axes are orthogonal: a
 // channel may be neither, either, or both (e.g. a shape's size.width is animated in place AND, when
 // edited on the document, must re-run layout before the edit shows up).
@@ -57,36 +55,21 @@ inline constexpr bool HasFlag(ChannelFlags value, ChannelFlags flag) {
 // string, or a Matrix3D value that is not finite and invertible.
 using ChannelAccessor = bool (*)(Node* node, KeyValue* getOut, const KeyValue* setIn);
 
-// One reflective channel of a node type, addressed by channel name.
+// One reflective channel of a node type, addressed by channel name. valueType is the declared
+// KeyValue alternative the accessor reads and writes, so a writer can parse a raw attribute string
+// without depending on the node's current value (an optional channel may be unset). percentChannel
+// names the sibling channel carrying a percentage dimension, or is null for every other channel.
 struct ChannelDef {
   const char* channel;
   ChannelFlags flags;
   ChannelAccessor access;
-  ChannelValueType authorType;
-  ChannelValueType runtimeType;
-  bool (*convertToRuntime)(const KeyValue& value, KeyValue* out) = nullptr;
-  bool (*isRuntimeValueValid)(const KeyValue& value) = nullptr;
+  ChannelValueType valueType;
+  const char* percentChannel;
 };
 
 // Returns the channel table for the given node type, or an empty table if the type has no
 // reflectable scalar channels. The table is the single source of truth for channel names and their
 // flags, backing the public read/write/query API in PAGXNodeChannel.h.
 const std::vector<ChannelDef>& ChannelsFor(NodeType type);
-
-// Returns the reflective definition for a named channel, or nullptr for a table-external channel.
-const ChannelDef* FindChannelDef(NodeType type, const std::string& channel);
-
-// Returns the author/runtime schema, including channels backed by non-scalar node references.
-const ChannelDef* FindAnimationChannelDef(NodeType type, const std::string& channel);
-
-// Parses a path point coordinate name without allowing the decimal index to overflow.
-bool ParsePathPointChannel(const std::string& channel, size_t* index, bool* isX);
-
-// Verifies that a path point coordinate addresses a complete, consistent PathData point array.
-bool IsValidPathPointChannel(const Node* node, const std::string& channel);
-
-// Validates keyframe payloads without claiming a writer exists. A null target skips target schema
-// checks; reason receives the failure, if supplied. Negative and equal ordered key times are valid.
-bool ValidateAnimationChannel(const Node* target, const Channel* channel, std::string* reason);
 
 }  // namespace pagx

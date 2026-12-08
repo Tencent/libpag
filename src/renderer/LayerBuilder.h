@@ -22,29 +22,23 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 #include "base/utils/Log.h"
 #include "pagx/PAGImage.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/nodes/Channel.h"
-#include "pagx/utils/ImageFormatUtils.h"
 #include "tgfx/layers/Layer.h"
 
 namespace tgfx {
 class Gradient;
-class Typeface;
 }  // namespace tgfx
 
 namespace pagx {
 
 class ColorSource;
-class Font;
 class ImagePattern;
-class Repeater;
 class TextHolder;
-class Text;
 
 /**
  * Runtime color stop binding keeps the parent gradient and stop index for a ColorStop node.
@@ -134,13 +128,6 @@ struct RuntimeTarget {
   std::unordered_map<std::string, RuntimeReader> readers = {};
 };
 
-// Resource identity snapshots correlate every painter copy without selecting one bound object.
-struct RuntimeResourceEndpoint {
-  const Node* node = nullptr;
-  const void* identity = nullptr;
-  size_t index = 0;
-};
-
 struct RuntimeBinding {
   template <typename T>
   void set(const Node* node, std::shared_ptr<T> object) {
@@ -149,19 +136,6 @@ struct RuntimeBinding {
     }
     ensureTarget(node)->setObject(std::move(object));
   }
-
-  // Resources keep independent painter objects; identity/index prevents mixing one endpoint twice.
-  void addResourceEndpoint(const Node* node, const Node* owner, std::shared_ptr<void> object,
-                           const void* identity, size_t index = 0);
-
-  // Drops a painter's resource endpoints before refresh, even when its authored references changed.
-  void removeResourceOwner(const Node* owner);
-
-  // Matches an actual resource endpoint; ColorStop identity is its gradient plus the stop index.
-  bool isResourceEndpoint(const Node* node, const void* identity, size_t index = 0) const;
-
-  // Appends endpoint identities for a same-frame snapshot; the binding retains object ownership.
-  void collectResourceEndpoints(std::vector<RuntimeResourceEndpoint>& out) const;
 
   // Registers a writer and its symmetric reader for a channel in one call, declaring the channel as
   // two-way capable (ViewModel -> target via the writer, target -> ViewModel via the reader).
@@ -213,10 +187,7 @@ struct RuntimeBinding {
     if (colorSource == nullptr || element == nullptr) {
       return;
     }
-    auto& users = colorSourceUsers[colorSource];
-    if (std::find(users.begin(), users.end(), element) == users.end()) {
-      users.push_back(element);
-    }
+    colorSourceUsers[colorSource].push_back(element);
   }
 
   // Tracks an ImagePattern in the reverse index for its image. Called by LayerBuilder after an
@@ -225,13 +196,43 @@ struct RuntimeBinding {
     if (image == nullptr || pattern == nullptr) {
       return;
     }
-    auto& users = imageUsers[image];
-    if (std::find(users.begin(), users.end(), pattern) == users.end()) {
-      users.push_back(pattern);
+    imageUsers[image].push_back(pattern);
+  }
+
+  // Untrack an element from its color source's reverse index. Called when a Fill/Stroke is
+  // about to be removed from the binding.
+  void untrackColorSource(const Node* colorSource, const Node* element) {
+    if (colorSource == nullptr || element == nullptr) {
+      return;
+    }
+    auto it = colorSourceUsers.find(colorSource);
+    if (it != colorSourceUsers.end()) {
+      auto& vec = it->second;
+      vec.erase(std::remove(vec.begin(), vec.end(), element), vec.end());
+      if (vec.empty()) {
+        colorSourceUsers.erase(it);
+      }
     }
   }
 
-  // Returns true if another bound painter references the color source, using its reverse index.
+  // Untrack an ImagePattern from its image's reverse index. Called when an ImagePattern is
+  // about to be removed from the binding.
+  void untrackImage(const Node* image, const Node* pattern) {
+    if (image == nullptr || pattern == nullptr) {
+      return;
+    }
+    auto it = imageUsers.find(image);
+    if (it != imageUsers.end()) {
+      auto& vec = it->second;
+      vec.erase(std::remove(vec.begin(), vec.end(), pattern), vec.end());
+      if (vec.empty()) {
+        imageUsers.erase(it);
+      }
+    }
+  }
+
+  // Returns true if any element other than excludedOwner references the given color source. O(1)
+  // via the reverse index maintained during build.
   bool isColorSourceShared(const Node* colorSource, const Node* excludedOwner) const {
     auto it = colorSourceUsers.find(colorSource);
     if (it == colorSourceUsers.end()) {
@@ -245,7 +246,8 @@ struct RuntimeBinding {
     return false;
   }
 
-  // Returns true if another bound pattern references the image, using its reverse index.
+  // Returns true if any ImagePattern other than excludedPattern references the given image. O(1)
+  // via the reverse index maintained during build.
   bool isImageShared(const Node* image, const Node* excludedPattern) const {
     auto it = imageUsers.find(image);
     if (it == imageUsers.end()) {
@@ -296,9 +298,7 @@ struct RuntimeBinding {
     if (node == nullptr || target == nullptr) {
       return nullptr;
     }
-    removeTextHolderNode(node);
     auto* raw = target.get();
-    resourceTargets.erase(node);
     targets[node] = std::move(target);
     return raw;
   }
@@ -309,12 +309,6 @@ struct RuntimeBinding {
     auto it = targets.find(node);
     return it != targets.end() ? it->second.get() : nullptr;
   }
-
-  // Tracks Text ownership even when an empty layout has no corresponding vector element.
-  void trackTextOwner(const Node* text, const void* owner);
-
-  // Removes all Text targets of a vector layer before rebuilding or detaching its contents.
-  void removeTextOwner(const void* owner);
 
   // Registers a TextHolder that owns the runtime text objects for a text layout source. Holders
   // are flushed once per draw so ViewModel/Animation-driven text-shaping changes reshape at most
@@ -337,8 +331,6 @@ struct RuntimeBinding {
   }
 
  private:
-  void removeTextHolderNode(const Node* node);
-
   // Returns the existing target for the node, creating a plain RuntimeTarget if none exists yet.
   RuntimeTarget* ensureTarget(const Node* node) {
     auto it = targets.find(node);
@@ -352,10 +344,11 @@ struct RuntimeBinding {
   }
 
   std::unordered_map<const Node*, std::unique_ptr<RuntimeTarget>> targets = {};
-  std::unordered_set<const Node*> resourceTargets = {};
-  std::unordered_map<const Node*, std::vector<const Node*>> resourcesByOwner = {};
 
-  // Reverse index of bound painters, pruned from stored ownership before refresh or removal.
+  // Reverse index: for each ColorSource bound to any Fill/Stroke, the set of Elements
+  // (Fill/Stroke) that reference it. Maintained incrementally by set/remove so
+  // unbindColorSourceIfUnreferenced can check for surviving references in O(1) instead of
+  // scanning all bound nodes.
   std::unordered_map<const Node*, std::vector<const Node*>> colorSourceUsers = {};
 
   // Reverse index: for each Image bound to any ImagePattern, the set of ImagePattern nodes that
@@ -368,20 +361,6 @@ struct RuntimeBinding {
   // up when their RuntimeTargets are removed via remove(node) to prevent use-after-free on
   // subsequent flush.
   std::vector<std::shared_ptr<TextHolder>> textHolders = {};
-  std::unordered_map<const void*, std::vector<const Node*>> textNodesByOwner = {};
-};
-
-struct RuntimeTextFailure {
-  const Text* node = nullptr;
-  const char* reason = nullptr;
-};
-
-enum class RuntimeNoiseKind { Mono, Duo, Multi };
-
-struct RuntimeResourceFailure {
-  const Node* node = nullptr;
-  ResourceState state = ResourceState::Failed;
-  std::string reason = {};
 };
 
 /**
@@ -390,26 +369,9 @@ struct RuntimeResourceFailure {
 struct LayerBuildResult {
   std::shared_ptr<tgfx::Layer> root = nullptr;
   RuntimeBinding binding = {};
-  // Text failures are retained independently of whether a runtime consumer collects diagnostics.
-  std::vector<RuntimeTextFailure> textFailures = {};
-  std::vector<RuntimeResourceFailure> resourceFailures = {};
-  std::string allocationFailure = {};
-  std::unordered_map<const void*, std::shared_ptr<const ResourceResult>> resourceResults = {};
-  // Maps each actual sampled image back to its authored Image node so output consumers reuse the
-  // same resolved resource instead of selecting a source by a different priority.
-  std::unordered_map<const void*, const Image*> imageSources = {};
-  // Every actual style/filter copy retains its source even when binding lookup selects another copy.
-  std::unordered_map<const void*, const Node*> effectSources = {};
-  // Noise kind records the constructor branch, not an authored mode read back after conversion.
-  std::unordered_map<const void*, RuntimeNoiseKind> noiseKinds = {};
   // 1:1 pagx Layer -> tgfx Layer map, exposing only the first copy when a Composition is
-  // referenced by multiple Layers. Session users that need every copy use getTgfxLayers().
+  // referenced by multiple Layers. Runtime code that needs every copy uses RuntimeBinding.
   std::unordered_map<const Layer*, std::shared_ptr<tgfx::Layer>> layerMap = {};
-  // Actual copies preserve construction order without changing the runtime's last-target binding.
-  std::unordered_map<const Layer*, std::vector<std::shared_ptr<tgfx::Layer>>> layerCopies = {};
-  // Export-only identity map avoids guessing authored font resources from a shaped font family.
-  std::unordered_map<const tgfx::Typeface*, const Font*> authorFonts = {};
-  std::vector<std::shared_ptr<tgfx::Typeface>> authorTypefaces = {};
 
   /**
    * Returns the tgfx layer corresponding to the specified PAGX Layer node, or nullptr if the node
@@ -435,28 +397,23 @@ class LayerBuilder {
   static std::shared_ptr<PAGImage> GetNodeRuntimeImage(const Image* node);
   static std::shared_ptr<tgfx::Image> GetTGFXImage(const std::shared_ptr<PAGImage>& image);
 
-  // Counts the actual pre-layout glyph inputs without populating text or font render caches.
-  static bool GetLayoutGlyphCount(const Text* text, size_t* out);
-
   /**
    * Builds a layer tree from a PAGXDocument.
    * @param document The document to build from. Must have had applyLayout() called.
-   * @param exportSession When true, shaped text blobs and built typefaces stay in the build
-   *        context instead of being written back into the shared Text / Font nodes. Exporters
-   *        pass true so the template document keeps only authored state.
-   * @return The root layer, or nullptr if the document/layout is invalid or text preparation fails.
+   * @return The root layer of the built layer tree, or nullptr if document is null or layout was
+   *         not applied.
    */
-  static std::shared_ptr<tgfx::Layer> Build(PAGXDocument* document, bool exportSession = false);
+  static std::shared_ptr<tgfx::Layer> Build(PAGXDocument* document);
 
   /**
    * Builds a layer tree and returns a mapping from PAGX Layer nodes to tgfx::Layer objects. This
    * mapping allows callers to look up the rendered layer for any PAGX Layer node.
    * @param document The document to build from. Must have had applyLayout() called.
-   * @param exportSession Same meaning as in Build().
-   * @return The layer tree and binding maps. Invalid document/layout returns an empty result;
-   *         text failures retain diagnostics in textFailures and leave root null.
+   * @return A LayerBuildResult containing the root layer and runtime binding maps. Returns empty
+   *         result if document is null or
+   *         layout was not applied.
    */
-  static LayerBuildResult BuildWithMap(PAGXDocument* document, bool exportSession = false);
+  static LayerBuildResult BuildWithMap(PAGXDocument* document);
 
   /**
    * Builds a top-level layer tree for runtime use, stopping at Composition slot boundaries —
@@ -465,30 +422,16 @@ class LayerBuilder {
    * populates each slot with an independent PAGComposition build via BuildCompositionSubtree(),
    * keeping per-slot layerMaps isolated.
    * @param document The document to build from. Must have had applyLayout() called.
-   * @param exportSession When true, render-time text and typeface caches remain session-local.
    */
-  static LayerBuildResult BuildForRuntime(PAGXDocument* document, bool exportSession = false);
-
-  /**
-   * Builds the runtime tree with an explicit repeater copy count per authored Repeater. An animated
-   * `copies` channel needs every reachable copy present in the tree so the animation can hide the
-   * inactive ones instead of rebuilding the scope; runtime callers keep the default overload.
-   * @param repeaterCopies Pre-built copy count keyed by authored Repeater; null keeps authored values.
-   */
-  static LayerBuildResult BuildForRuntime(
-      PAGXDocument* document, bool exportSession,
-      const std::unordered_map<const Repeater*, float>* repeaterCopies,
-      bool pinRepeaterCopies = false);
+  static LayerBuildResult BuildForRuntime(PAGXDocument* document);
 
   /**
    * Builds a Composition's child layer subtree into a fresh LayerBuildResult. Used by the runtime
    * PAGComposition slot to obtain its own per-slot binding, masks, and tgfx layer instances.
    * @param composition The Composition to build. Must reference layers from a document that has
    *                    had applyLayout() called.
-   * @param exportSession When true, render-time text and typeface caches remain session-local.
    */
-  static LayerBuildResult BuildCompositionSubtree(const Composition* composition,
-                                                  bool exportSession = false);
+  static LayerBuildResult BuildCompositionSubtree(const Composition* composition);
 
   /**
    * Re-applies the current state of a single Layer node onto its existing tgfx::Layer in place,
@@ -500,7 +443,7 @@ class LayerBuilder {
    * @param node The Layer node to refresh.
    * @param binding The runtime binding that maps the node to its tgfx::Layer.
    * @param document The owning document, used to decode image resources.
-   * @return true if the layer was refreshed and text preparation succeeded, false otherwise.
+   * @return true if the node had a tgfx::Layer in the binding and was refreshed, false otherwise.
    */
   static bool RefreshLayerInPlace(const Layer* node, RuntimeBinding* binding,
                                   const PAGXDocument* document);
@@ -514,86 +457,10 @@ class LayerBuilder {
    * @param node The Layer node to build.
    * @param binding The runtime binding to populate with the node's mapping.
    * @param document The owning document, used to decode image resources.
-   * @return The new layer, or nullptr if node/binding is null or text preparation fails.
+   * @return The new tgfx::Layer for the node, or nullptr if node or binding is null.
    */
   static std::shared_ptr<tgfx::Layer> BuildLayerInto(const Layer* node, RuntimeBinding* binding,
                                                      const PAGXDocument* document);
-};
-
-/**
- * LayerBuilderSession wraps LayerBuilder with stateful behavior: it retains the build context
- * after build() returns so callers can later re-generate a layer's contents when an underlying
- * Image resource changes (e.g. progressive upgrade from a low-resolution thumbnail to a full
- * version). The class is intended for the progressive image loading flow on WeChat; other
- * platforms should keep using the static LayerBuilder::Build / BuildWithMap entry points.
- *
- * Lifecycle: create a session, call build() once per document (matching parsePAGX+buildLayers
- * cycle), and then call rebuildForFilePath() whenever the decoded image for a given filePath
- * changes (new image attached or evicted). Destroying the session releases all
- * cached layer/image state.
- *
- * IMPORTANT: The caller must guarantee that the PAGXDocument passed to build() remains valid
- * for the entire lifetime of this session. The session stores a non-owning pointer to the
- * document and dereferences it on every rebuildForFilePath() call. Destroy the session before
- * (or together with) the document.
- */
-class LayerBuilderSession {
- public:
-  LayerBuilderSession();
-  ~LayerBuilderSession();
-
-  LayerBuilderSession(const LayerBuilderSession&) = delete;
-  LayerBuilderSession& operator=(const LayerBuilderSession&) = delete;
-
-  /**
-   * Builds the layer tree for the given document. Behaves identically to
-   * LayerBuilder::BuildWithMap() but keeps the internal context alive for later rebuilds.
-   * @return The LayerBuildResult (root layer + pagx Layer to tgfx Layer mapping). The mapping
-   *         reflects the first tgfx layer produced for each pagx Layer; callers that need all
-   *         copies (for example to refresh every Composition instance that shares a Layer)
-   *         should use getTgfxLayers() instead.
-   */
-  LayerBuildResult build(PAGXDocument* document);
-
-  /**
-   * Rebuilds the tgfx vector contents of every layer whose fill/stroke references an
-   * ImagePattern backed by an Image node whose filePath matches the given value. Call this
-   * after the decoded image for the path changes so the renderer re-resolves it and picks up
-   * the new tgfx::Image. A single filePath may match multiple Image
-   * nodes and each Image node may be referenced by multiple Layers, which in turn may have
-   * been duplicated by Composition instancing; all such copies are refreshed in one call.
-   * @return The number of tgfx layers whose contents were regenerated. Zero means no layer
-   *         currently references the given filePath (or the document has not been built yet).
-   */
-  size_t rebuildForFilePath(const std::string& filePath);
-
-  /**
-   * Drops the entire internal image cache. Call this after the document undergoes structural
-   * node changes (e.g. after notifyChange with node additions or removals) because the
-   * cache keys are raw Image* pointers that become dangling when nodes are replaced.
-   */
-  void invalidateAllImages();
-
-  /**
-   * Returns every tgfx::Layer that was produced for layers referencing the given image file
-   * path. Combines findLayersByImageFilePath() and getTgfxLayers() into a single call so
-   * callers do not need to handle internal pagx::Layer pointers.
-   */
-  std::vector<std::shared_ptr<tgfx::Layer>> getTgfxLayersByImageFilePath(
-      const std::string& filePath) const;
-
-  /**
-   * Returns every tgfx::Layer that was produced for the given pagx Layer during build(). A
-   * pagx Layer may map to several tgfx layers when its owning Composition is instanced more
-   * than once; the returned vector preserves build order.
-   * @return An empty vector when the pagx Layer was not seen during build() (e.g. nullptr,
-   *         a mask-only layer that got skipped, or no build() call has been made yet).
-   */
-  std::vector<std::shared_ptr<tgfx::Layer>> getTgfxLayers(const Layer* pagxLayer) const;
-
- private:
-  struct Impl;
-  std::unique_ptr<Impl> impl;
 };
 
 }  // namespace pagx

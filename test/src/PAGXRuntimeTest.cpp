@@ -1214,28 +1214,20 @@ static std::shared_ptr<pagx::PAGXDocument> MakeTargetViewDocument() {
   return doc;
 }
 
-// Returns the public handle for an authored layer node, or nullptr when the node has no runtime
-// layer in this scene. The runtime tree can contain helper layers without a PAGLayer handle, so the
-// walk matches the runtime layer object itself instead of a position in the authored tree.
+// Finds the public layer handle by source node, independent of runtime helper layers.
 static std::shared_ptr<pagx::PAGLayer> LayerHandleFor(pagx::PAGScene* scene,
                                                       const pagx::Layer* node) {
-  auto composition = scene != nullptr ? scene->rootComposition() : nullptr;
-  auto* binding = composition != nullptr ? composition->binding.get() : nullptr;
-  if (binding == nullptr || node == nullptr) {
+  if (scene == nullptr || node == nullptr) {
     return nullptr;
   }
-  auto runtimeLayer = binding->get<tgfx::Layer>(node);
-  if (runtimeLayer == nullptr) {
-    return nullptr;
-  }
-  std::vector<std::shared_ptr<pagx::PAGLayer>> pending = {composition};
+  std::vector<std::shared_ptr<pagx::PAGLayer>> pending = {scene->rootComposition()};
   while (!pending.empty()) {
     auto layer = pending.back();
     pending.pop_back();
     if (layer == nullptr) {
       continue;
     }
-    if (layer->runtimeLayer == runtimeLayer) {
+    if (layer->getNode() == node) {
       return layer;
     }
     const auto& children = layer->getChildren();
@@ -1882,9 +1874,11 @@ PAGX_TEST(PAGXRuntimeTest, TargetViewMaskOwnershipKeepsBoundsStable) {
   auto otherBounds = otherScene->rootComposition()->getBounds();
   EXPECT_EQ(rootBounds, pagx::Rect::MakeXYWH(20, 20, 10, 10));
   EXPECT_TRUE(outerBounds.isEmpty());
+#ifdef PAG_TEST_ACCESS_PRIVATE
   auto runtimeTarget = target->runtimeLayer;
   auto* originalParent = runtimeTarget->parent();
   ASSERT_EQ(owner->runtimeLayer->mask(), runtimeTarget);
+#endif
   auto surface = pagx::PAGSurface::MakeOffscreen(200, 200);
   ASSERT_NE(surface, nullptr);
   for (int scale = 1; scale <= 3; scale++) {
@@ -1904,8 +1898,10 @@ PAGX_TEST(PAGXRuntimeTest, TargetViewMaskOwnershipKeepsBoundsStable) {
     EXPECT_EQ(scene->getGlobalBounds(outer), globalOuter);
     EXPECT_EQ(scene->getGlobalBounds(owner), globalOwner);
     EXPECT_EQ(scene->getGlobalBounds(target), globalTarget);
+#ifdef PAG_TEST_ACCESS_PRIVATE
     EXPECT_EQ(runtimeTarget->parent(), originalParent);
     EXPECT_EQ(owner->runtimeLayer->mask(), runtimeTarget);
+#endif
     EXPECT_EQ(otherScene->rootComposition()->getBounds(), otherBounds);
   }
   doc->clearOutputView();
@@ -2059,13 +2055,17 @@ PAGX_TEST(PAGXRuntimeTest, OutputViewImageReplacementInvalidatesRenderedContent)
   EXPECT_EQ(pixels[sampleOffset + 2], 0u);
   EXPECT_EQ(pixels[sampleOffset + 3], 255u);
 
+#ifdef PAG_TEST_ACCESS_PRIVATE
   auto runsBeforeImage = scene->outputViewValidationRuns;
   auto reusesBeforeImage = scene->outputViewValidationReuses;
+#endif
   ASSERT_TRUE(doc->loadFileData("target.png", blueImage));
   EXPECT_TRUE(scene->hasContentChanged());
+#ifdef PAG_TEST_ACCESS_PRIVATE
   // An Image resource notification is a render-only leaf edit, so the declaration is not rescanned.
   EXPECT_EQ(scene->outputViewValidationRuns, runsBeforeImage);
   EXPECT_EQ(scene->outputViewValidationReuses, reusesBeforeImage + 1);
+#endif
   ASSERT_TRUE(scene->draw(surface));
   EXPECT_FALSE(scene->hasContentChanged());
   ASSERT_TRUE(ReadSurfacePixels(surface, &pixels));
@@ -2149,20 +2149,26 @@ PAGX_TEST(PAGXRuntimeTest, OutputViewValidationReusesForRenderOnlyLeafEdits) {
 
   auto scene = pagx::PAGScene::Make(doc);
   ASSERT_NE(scene, nullptr);
+#ifdef PAG_TEST_ACCESS_PRIVATE
   // Make() resolves the declaration once; the initial tree build only captures the snapshot.
   EXPECT_EQ(scene->outputViewValidationRuns, 1u);
+#endif
   auto surface = pagx::PAGSurface::MakeOffscreen(20, 20);
   ASSERT_NE(surface, nullptr);
   ASSERT_TRUE(scene->draw(surface));
   EXPECT_FALSE(scene->hasContentChanged());
+#ifdef PAG_TEST_ACCESS_PRIVATE
   auto runs = scene->outputViewValidationRuns;
   auto reuses = scene->outputViewValidationReuses;
+#endif
 
   solid->color = {0.0f, 1.0f, 0.0f, 1.0f};
   doc->notifyChange({solid}, false);
   EXPECT_EQ(scene->getOutputViewInfo().status, pagx::OutputViewStatus::Valid);
+#ifdef PAG_TEST_ACCESS_PRIVATE
   EXPECT_EQ(scene->outputViewValidationRuns, runs);
   EXPECT_EQ(scene->outputViewValidationReuses, reuses + 1);
+#endif
   EXPECT_TRUE(scene->hasContentChanged());
   ASSERT_TRUE(scene->draw(surface));
   EXPECT_FALSE(scene->hasContentChanged());
@@ -2176,10 +2182,13 @@ PAGX_TEST(PAGXRuntimeTest, OutputViewValidationReusesForRenderOnlyLeafEdits) {
 
   rect->roundness = 5;
   doc->notifyChange({rect}, false);
+#ifdef PAG_TEST_ACCESS_PRIVATE
   EXPECT_EQ(scene->outputViewValidationRuns, runs);
   EXPECT_EQ(scene->outputViewValidationReuses, reuses + 2);
+#endif
 }
 
+#ifdef PAG_TEST_ACCESS_PRIVATE
 /**
  * Test case: edits that cannot be proven render-only fall back to the full resolver. A layout
  * change and an ambiguous Layer notification both take the full path.
@@ -2205,6 +2214,7 @@ PAGX_TEST(PAGXRuntimeTest, OutputViewValidationFallsBackForLayoutAndLayerEdits) 
   doc->notifyChange({targetNode}, false);
   EXPECT_EQ(scene->outputViewValidationRuns, runs + 1);
 }
+#endif
 
 /**
  * Test case: a render leaf that directly carries the target id must invalidate the declaration even
@@ -2221,11 +2231,15 @@ PAGX_TEST(PAGXRuntimeTest, OutputViewValidationDetectsRenderLeafIdConflict) {
   auto surface = pagx::PAGSurface::MakeOffscreen(20, 20);
   ASSERT_NE(surface, nullptr);
   ASSERT_TRUE(scene->draw(surface));
+#ifdef PAG_TEST_ACCESS_PRIVATE
   auto runs = scene->outputViewValidationRuns;
+#endif
 
   solid->id = "target";
   doc->notifyChange({solid}, false);
+#ifdef PAG_TEST_ACCESS_PRIVATE
   EXPECT_EQ(scene->outputViewValidationRuns, runs + 1);
+#endif
   EXPECT_EQ(scene->getOutputViewInfo().status, pagx::OutputViewStatus::Invalid);
   EXPECT_FALSE(scene->getOutputViewInfo().error.empty());
 
@@ -2246,16 +2260,21 @@ PAGX_TEST(PAGXRuntimeTest, OutputViewValidationFallsBackForNewUnreferencedNode) 
   auto surface = pagx::PAGSurface::MakeOffscreen(20, 20);
   ASSERT_NE(surface, nullptr);
   ASSERT_TRUE(scene->draw(surface));
+#ifdef PAG_TEST_ACCESS_PRIVATE
   auto runs = scene->outputViewValidationRuns;
+#endif
 
   auto* orphan = doc->makeNode<pagx::SolidColor>();
   ASSERT_NE(orphan, nullptr);
   doc->notifyChange({orphan}, false);
   EXPECT_EQ(scene->getOutputViewInfo().status, pagx::OutputViewStatus::Valid);
+#ifdef PAG_TEST_ACCESS_PRIVATE
   EXPECT_EQ(scene->outputViewValidationRuns, runs + 1);
+#endif
   EXPECT_TRUE(scene->hasContentChanged());
 }
 
+#ifdef PAG_TEST_ACCESS_PRIVATE
 /**
  * Test case: each scene owns its validation snapshot, so one scene reusing a result does not starve
  * another scene of the same notification.
@@ -2405,6 +2424,7 @@ PAGX_TEST(PAGXRuntimeTest, TargetViewDamagedAfterPrepareFailsDrawAndRecord) {
   EXPECT_TRUE(scene->draw(surface));
   EXPECT_FALSE(scene->hasContentChanged());
 }
+#endif
 
 // Helper that builds a scene owning a single Animation with the given loop mode. The animation is
 // 60 frames at 60 fps so DurationMicros == 1_000_000 exactly, keeping the boundary math free of

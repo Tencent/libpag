@@ -265,6 +265,7 @@ static bool ResolveOneLayer(Layer* layer, const std::string& baseDir,
       group->elements = std::move(elemLayer->contents);
       group->customData = std::move(elemLayer->customData);
       group->sourceLine = elemLayer->sourceLine;
+      group->endLine = elemLayer->endLine;
       if (!elemLayer->matrix.isIdentity()) {
         group->position = {m.tx, m.ty};
         if (m.a != 1 || m.b != 0 || m.c != 0 || m.d != 1) {
