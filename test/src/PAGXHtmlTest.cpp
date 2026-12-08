@@ -9835,13 +9835,21 @@ CLI_TEST(PAGXHtmlTest, ConicGradientStartAngleAnimationIsNotExported) {
   auto doc = pagx::PAGXImporter::FromXML(xml);
   ASSERT_NE(doc, nullptr);
   pagx::HTMLExportOptions options;
+  testing::internal::CaptureStderr();
   auto animated = ConvertToHTML(doc, options, true);
+  const auto warning = testing::internal::GetCapturedStderr();
   ASSERT_FALSE(animated.empty());
   auto still = ConvertToHTML(doc, options, false);
   ASSERT_FALSE(still.empty());
   EXPECT_EQ(animated.find("@keyframes"), std::string::npos) << animated;
   EXPECT_EQ(animated.find("animation:"), std::string::npos) << animated;
   EXPECT_EQ(animated, still);
+
+  // A channel with no CSS mapping is reported instead of vanishing without a word.
+  EXPECT_NE(warning.find("animation 'spin'"), std::string::npos) << warning;
+  EXPECT_NE(warning.find("target 'cone'"), std::string::npos) << warning;
+  EXPECT_NE(warning.find("no channel of this animation can be expressed"), std::string::npos)
+      << warning;
 
   std::string error;
   EXPECT_NE(pagx::HTMLExporter::ToData(*doc, options, true, &error), nullptr);
