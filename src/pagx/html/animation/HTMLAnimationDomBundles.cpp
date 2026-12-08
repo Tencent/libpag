@@ -69,6 +69,15 @@ const Text* TextOfTarget(HTMLWriterContext& ctx, const Node* targetNode) {
   return nullptr;
 }
 
+// The animation that contributed this object. A merged mount collects objects from several
+// animations, and a failure belongs to exactly one of them.
+const Animation* SourceAnimationOf(
+    const std::unordered_map<const AnimationObject*, const Animation*>& objectSources,
+    const Animation* fallback, const AnimationObject* obj) {
+  auto it = objectSources.find(obj);
+  return it != objectSources.end() && it->second != nullptr ? it->second : fallback;
+}
+
 bool AnimatesLayoutChannel(const AnimationObject* obj) {
   for (const auto* ch : obj->channels) {
     if (ch != nullptr && (ch->name == "fontSize" || ch->name == "letterSpacing")) {
@@ -91,31 +100,30 @@ bool FindMatchingBundle(const std::vector<DomTargetBundle>& merged, const std::s
   return false;
 }
 
+// True when the object's channels fit the composed glyph route, or when no composed glyph targets
+// it at all. Answered before any object of the same contribution reaches a bundle.
+bool ComposedChannelsSupported(HTMLWriterContext& ctx, const AnimationObject* obj,
+                               const Node* targetNode) {
+  for (const auto& glyph : ctx.animation.rangeSelectorGlyphs) {
+    if (!glyph.composed || (glyph.ownerText != targetNode && glyph.modifier != targetNode &&
+                            glyph.selector != targetNode)) {
+      continue;
+    }
+    return MixedObjectSupported(obj, targetNode);
+  }
+  return true;
+}
+
 // Appends the bundles a composed glyph's fan-out needs, and reports through `composedTarget` that a
-// composed bundle was added. A Text this animation cannot drive gets no bundle from it, and the
-// (animation, text) pair joins `failedContributions` so its remaining objects for that text are
-// dropped too - another animation's objects for the same text still bundle.
-void AppendGlyphBundles(HTMLWriterContext& ctx, const Animation& source, const AnimationObject* obj,
-                        const Node* targetNode, std::vector<DomTargetBundle>& bundles,
-                        bool& composedTarget,
-                        std::set<std::pair<const Animation*, const Text*>>& failedContributions) {
+// composed bundle was added. Whether this animation can drive the Text at all is decided by the
+// caller's first pass, so an object that passes here always has a surviving contribution.
+void AppendGlyphBundles(HTMLWriterContext& ctx, const AnimationObject* obj, const Node* targetNode,
+                        std::vector<DomTargetBundle>& bundles, bool& composedTarget) {
   for (size_t index = 0; index < ctx.animation.rangeSelectorGlyphs.size(); ++index) {
     const auto& glyph = ctx.animation.rangeSelectorGlyphs[index];
     if (!glyph.composed || (glyph.ownerText != targetNode && glyph.modifier != targetNode &&
                             glyph.selector != targetNode)) {
       continue;
-    }
-    const auto contribution = std::make_pair(&source, glyph.ownerText);
-    if (failedContributions.count(contribution) > 0) {
-      return;
-    }
-    if (!composedTarget && !MixedObjectSupported(obj, targetNode)) {
-      // One unsupported channel makes the composed glyph route unexpressible for this animation,
-      // so its contribution to the whole Text is dropped instead of leaving a partial animation.
-      failedContributions.insert(contribution);
-      ReportSkippedAnimationTarget(ctx, source, *glyph.ownerText,
-                                   "mixed text animation has unsupported or unordered channels");
-      return;
     }
     DomTargetBundle glyphBundle;
     glyphBundle.domId = glyph.id;
@@ -365,6 +373,10 @@ std::vector<DomTargetBundle> GroupObjectsIntoDomBundles(
   std::set<std::pair<const Animation*, const Text*>> failedContributions = {};
 
   const auto& sourceObjects = objectsOverride != nullptr ? *objectsOverride : anim->objects;
+
+  // First pass: decide which (animation, Text) contributions cannot be expressed, before any of
+  // their objects reach a bundle. Deciding while building would keep whichever objects came first,
+  // which is the partial animation this pass exists to prevent.
   for (auto* obj : sourceObjects) {
     if (obj == nullptr || obj->channels.empty()) {
       continue;
@@ -373,29 +385,46 @@ std::vector<DomTargetBundle> GroupObjectsIntoDomBundles(
     if (targetNode == nullptr) {
       continue;
     }
-    const Animation* source = anim;
-    auto sourceIt = objectSources.find(obj);
-    if (sourceIt != objectSources.end() && sourceIt->second != nullptr) {
-      source = sourceIt->second;
-    }
-    // A Text whose layout channels the composed route cannot carry loses only the animations that
-    // drive those channels; every other animation on that Text still bundles.
+    const Animation* source = SourceAnimationOf(objectSources, anim, obj);
     const Text* layoutOwner = TextOfTarget(ctx, targetNode);
-    if (layoutOwner != nullptr) {
-      const auto contribution = std::make_pair(source, layoutOwner);
-      if (failedContributions.count(contribution) > 0) {
-        continue;
-      }
-      auto unsupported = ctx.animation.unsupportedLayoutTexts.find(layoutOwner);
-      if (unsupported != ctx.animation.unsupportedLayoutTexts.end() && AnimatesLayoutChannel(obj)) {
-        failedContributions.insert(contribution);
-        ReportSkippedAnimationTarget(ctx, *source, *layoutOwner, unsupported->second);
-        continue;
-      }
+    if (layoutOwner == nullptr) {
+      continue;
+    }
+    const auto contribution = std::make_pair(source, layoutOwner);
+    if (failedContributions.count(contribution) > 0) {
+      continue;
+    }
+    auto unsupported = ctx.animation.unsupportedLayoutTexts.find(layoutOwner);
+    if (unsupported != ctx.animation.unsupportedLayoutTexts.end() && AnimatesLayoutChannel(obj)) {
+      failedContributions.insert(contribution);
+      ReportSkippedAnimationTarget(ctx, *source, *layoutOwner, unsupported->second);
+      continue;
+    }
+    if (!ComposedChannelsSupported(ctx, obj, targetNode)) {
+      failedContributions.insert(contribution);
+      ReportSkippedAnimationTarget(ctx, *source, *layoutOwner,
+                                   "mixed text animation has unsupported or unordered channels");
+    }
+  }
+
+  // Second pass: build bundles from the objects that survived. A Text whose layout channels the
+  // composed route cannot carry keeps the animations that do not drive them.
+  for (auto* obj : sourceObjects) {
+    if (obj == nullptr || obj->channels.empty()) {
+      continue;
+    }
+    Node* targetNode = ResolveTargetNode(doc, obj->target);
+    if (targetNode == nullptr) {
+      continue;
+    }
+    const Animation* source = SourceAnimationOf(objectSources, anim, obj);
+    const Text* layoutOwner = TextOfTarget(ctx, targetNode);
+    if (layoutOwner != nullptr && failedContributions.count({source, layoutOwner}) > 0) {
+      continue;
     }
     const auto nType = targetNode->nodeType();
     bool composedTarget = false;
-    AppendGlyphBundles(ctx, *source, obj, targetNode, bundles, composedTarget, failedContributions);
+    AppendGlyphBundles(ctx, obj, targetNode, bundles, composedTarget);
     if (composedTarget && nType == NodeType::Text) {
       continue;
     }
