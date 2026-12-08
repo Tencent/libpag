@@ -25,6 +25,9 @@
 #include "base/utils/Log.h"
 #include "pagx/PAGAnimation.h"
 #include "pagx/PAGDisplayOptions.h"
+#include "tgfx/gpu/Context.h"
+#include "tgfx/gpu/GPU.h"
+#include "tgfx/gpu/opengl/egl/EGLDevice.h"
 
 namespace pagx {
 
@@ -261,6 +264,45 @@ PAG_API void JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeSetProgress(JNI
   animation->setCurrentTime(
       static_cast<int64_t>(static_cast<double>(animation->duration()) * clamped));
   animation->apply();
+}
+
+PAG_API jdouble JNICALL
+Java_org_libpag_pagx_PAGXRenderTarget_nativeGetProgress(JNIEnv*, jclass, jlong nativeContext) {
+  auto handle = reinterpret_cast<pagx::PAGXRenderTargetHandle*>(nativeContext);
+  if (handle == nullptr || handle->scene == nullptr) {
+    return 0;
+  }
+  auto timeline = handle->scene->getDefaultTimeline();
+  if (timeline == nullptr || timeline->type() != pagx::TimelineType::Animation) {
+    return 0;
+  }
+  auto animation = std::static_pointer_cast<pagx::PAGAnimation>(timeline);
+  auto duration = animation->duration();
+  if (duration <= 0) {
+    return 0;
+  }
+  return static_cast<double>(animation->currentTime()) / static_cast<double>(duration);
+}
+
+PAG_API jboolean JNICALL
+Java_org_libpag_pagx_PAGXRenderTarget_nativeIsPlaying(JNIEnv*, jclass, jlong nativeContext) {
+  auto handle = reinterpret_cast<pagx::PAGXRenderTargetHandle*>(nativeContext);
+  return handle != nullptr && handle->playing ? JNI_TRUE : JNI_FALSE;
+}
+
+PAG_API jint JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeMaxTextureSize(JNIEnv*, jclass) {
+  auto device = pagx::PAGXRuntime::Get().currentDevice();
+  if (device == nullptr) {
+    return 0;
+  }
+  auto context = device->lockContext();
+  if (context == nullptr) {
+    return 0;
+  }
+  auto limits = context->gpu()->limits();
+  int size = limits != nullptr ? limits->maxTextureDimension2D : 0;
+  device->unlock();
+  return size;
 }
 
 PAG_API jobject JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeGlobalLayoutBounds(

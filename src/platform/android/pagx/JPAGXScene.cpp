@@ -133,16 +133,6 @@ jobject MakePAGXRoleLayerObject(JNIEnv* env, const std::shared_ptr<PAGLayer>& la
 
 extern "C" {
 
-PAG_API jlong JNICALL Java_org_libpag_pagx_PAGXScene_nativeLoadAsset(JNIEnv* env, jclass,
-                                                                     jobject manager,
-                                                                     jstring path) {
-  auto bytes = pag::ReadBytesFromAssets(env, manager, path);
-  if (bytes == nullptr) {
-    return 0;
-  }
-  return pagx::MakeSceneHandle(pagx::LoadDocument(bytes->data(), bytes->length()));
-}
-
 PAG_API jlong JNICALL Java_org_libpag_pagx_PAGXScene_nativeLoadBytes(JNIEnv* env, jclass,
                                                                      jbyteArray data) {
   if (data == nullptr) {

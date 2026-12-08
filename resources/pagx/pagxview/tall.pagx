@@ -1,0 +1,111 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- A static island that is taller than two window heights. Every 100 pixel band has its own color
+     so a strip that shows the wrong window is recognizable, the marker sits right above the slot
+     so the tests can measure the offset between the slot view and the rendered content, and the
+     hotspots sit in the first, the middle and the last screen. -->
+<pagx width="375" height="2400">
+  <Layer id="band0" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#E53935"/>
+  </Layer>
+  <Layer id="band1" top="100" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#D81B60"/>
+  </Layer>
+  <Layer id="band2" top="200" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#8E24AA"/>
+  </Layer>
+  <Layer id="band3" top="300" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#5E35B1"/>
+  </Layer>
+  <Layer id="band4" top="400" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#3949AB"/>
+  </Layer>
+  <Layer id="band5" top="500" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#1E88E5"/>
+  </Layer>
+  <Layer id="band6" top="600" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#00897B"/>
+  </Layer>
+  <Layer id="band7" top="700" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#43A047"/>
+  </Layer>
+  <Layer id="band8" top="800" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#7CB342"/>
+  </Layer>
+  <Layer id="band9" top="900" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#FDD835"/>
+  </Layer>
+  <Layer id="band10" top="1000" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#FB8C00"/>
+  </Layer>
+  <Layer id="band11" top="1100" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#F4511E"/>
+  </Layer>
+  <Layer id="band12" top="1200" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#6D4C41"/>
+  </Layer>
+  <Layer id="band13" top="1300" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#546E7A"/>
+  </Layer>
+  <Layer id="band14" top="1400" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#00ACC1"/>
+  </Layer>
+  <Layer id="band15" top="1500" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#C0CA33"/>
+  </Layer>
+  <Layer id="band16" top="1600" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#FFB300"/>
+  </Layer>
+  <Layer id="band17" top="1700" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#F06292"/>
+  </Layer>
+  <Layer id="band18" top="1800" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#E53935"/>
+  </Layer>
+  <Layer id="band19" top="1900" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#D81B60"/>
+  </Layer>
+  <Layer id="band20" top="2000" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#8E24AA"/>
+  </Layer>
+  <Layer id="band21" top="2100" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#5E35B1"/>
+  </Layer>
+  <Layer id="band22" top="2200" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#3949AB"/>
+  </Layer>
+  <Layer id="band23" top="2300" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#1E88E5"/>
+  </Layer>
+  <Layer id="slotMarker" left="20" top="1180" width="335" height="20">
+    <Rectangle width="335" height="20"/>
+    <Fill color="#00FF00"/>
+  </Layer>
+  <Layer id="slot_banner" role="slot" left="20" top="1200" width="335" height="60"/>
+  <Layer id="hs_top" role="hotspot" left="20" top="40" width="335" height="60"/>
+  <Layer id="hs_mid" role="hotspot" left="20" top="1150" width="335" height="60"/>
+  <Layer id="hs_bottom" role="hotspot" left="20" top="2300" width="335" height="60"/>
+</pagx>

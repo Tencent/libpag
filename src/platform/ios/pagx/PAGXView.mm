@@ -31,6 +31,9 @@ namespace {
 
 constexpr int RenderModePartial = 1;
 constexpr int RenderModeDirect = 0;
+// Metal supports textures of this size on every device the SDK runs on.
+constexpr CGFloat MaxTextureSize = 16384;
+static void* TallScrollObservationContext = &TallScrollObservationContext;
 
 NSURL* ResolveResource(NSString* name, NSString* subdirectory, NSBundle* bundle) {
   NSBundle* resolved = bundle != nil ? bundle : [NSBundle mainBundle];
@@ -111,6 +114,7 @@ NSString* ActionNameOf(NSString* hotspotId) {
 @property(nonatomic, strong) NSArray* images;
 @property(nonatomic) CGFloat pointScale;
 @property(nonatomic) CGFloat contentTop;
+@property(nonatomic) CGFloat contentLeft;
 @end
 
 @implementation PAGXFallbackCoverView
@@ -125,9 +129,10 @@ NSString* ActionNameOf(NSString* hotspotId) {
       continue;
     }
     CGRect slice = self.slices[index].rect;
-    CGRect destination = CGRectMake(
-        slice.origin.x * self.pointScale, slice.origin.y * self.pointScale - self.contentTop,
-        slice.size.width * self.pointScale, slice.size.height * self.pointScale);
+    CGRect destination =
+        CGRectMake(slice.origin.x * self.pointScale - self.contentLeft,
+                   slice.origin.y * self.pointScale - self.contentTop,
+                   slice.size.width * self.pointScale, slice.size.height * self.pointScale);
     [(UIImage*)image drawInRect:destination];
   }
   CGContextRestoreGState(context);
@@ -136,16 +141,19 @@ NSString* ActionNameOf(NSString* hotspotId) {
 @end
 
 /**
- * One strip render surface of a scroll island. The strip draws the window of the content its index
- * stands for and is covered by the fallback image until that window has been drawn.
+ * One strip render surface of a scroll island or of a static island that is taller than two window
+ * heights. The strip draws the window of the content its index stands for and is covered by the
+ * fallback image until that window has been drawn.
  */
 @interface PAGXStrip : NSObject
 @property(nonatomic, strong) PAGXViewRenderView* renderView;
 @property(nonatomic, strong) PAGXFallbackCoverView* coverView;
 @property(nonatomic, strong, nullable) PAGXRenderTarget* target;
 @property(nonatomic) NSInteger index;
+@property(nonatomic) NSInteger column;
 @property(nonatomic) BOOL ready;
 @property(nonatomic) BOOL attached;
+@property(nonatomic) float offsetX;
 @property(nonatomic) float offsetY;
 @end
 
@@ -252,6 +260,17 @@ NSString* ActionNameOf(NSString* hotspotId) {
   // design coordinates when the width changes.
   CGFloat _lastScale;
   CGFloat _lastLayoutWidth;
+  // A static island that is taller than two window heights is drawn with strips of the window
+  // height that are subviews of this view, so they move with the outer native scroll container.
+  BOOL _tallMode;
+  CGFloat _tallStripHeight;
+  NSInteger _tallColumnCount;
+  CGFloat _tallColumnWidth;
+  CGFloat _tallVisibleTop;
+  CGFloat _tallVisibleBottom;
+  NSInteger _tallScrollDirection;
+  CGFloat _lastTallVisibleTop;
+  __weak UIScrollView* _observedScrollView;
 }
 
 @property(nonatomic, strong, nullable) PAGXScene* scene;
@@ -338,6 +357,7 @@ static NSNumber* _testFreezeProgress = nil;
 
 - (void)dealloc {
   [[NSNotificationCenter defaultCenter] removeObserver:self];
+  [self stopObservingScrollView];
   for (PAGXStrip* strip in _strips) {
     [strip.target detach];
     [strip.target releaseTarget];
@@ -354,6 +374,9 @@ static NSNumber* _testFreezeProgress = nil;
  */
 - (void)setupStructureForSpec:(PAGXSpec*)spec {
   BOOL wantsScroll = spec != nil && spec.scroll == PAGXScrollVertical;
+  if (_tallMode) {
+    [self leaveTallMode];
+  }
   if (wantsScroll && _scrollView == nil) {
     PAGXScrollView* scroll = [[PAGXScrollView alloc] initWithFrame:self.bounds];
     scroll.owner = self;
@@ -479,7 +502,7 @@ static NSNumber* _testFreezeProgress = nil;
   }
   [self applyTheme];
 
-  if (_scrollView != nil) {
+  if (_scrollView != nil || _tallMode) {
     [self createStripTargets:scene];
   } else {
     PAGXRenderTarget* target = [[PAGXRenderTarget alloc] initWithScene:scene];
@@ -507,6 +530,7 @@ static NSNumber* _testFreezeProgress = nil;
   [self setNeedsLayout];
   [self layoutIfNeeded];
   [self updateStrips];
+  [self updateTallStrips];
 }
 
 /**
@@ -635,6 +659,9 @@ static NSNumber* _testFreezeProgress = nil;
     [self.target attachMetalLayer:layer];
   }
   [self updateDisplay];
+  [self applyTallMode];
+  [self updateTallVisibleRange];
+  [self updateTallStrips];
   [self refreshAccessibility];
 }
 
@@ -686,7 +713,24 @@ static NSNumber* _testFreezeProgress = nil;
       strip.ready = NO;
       strip.coverView.hidden = NO;
       [strip.target setDisplayZoom:_displayZoom
-                           offsetX:0
+                           offsetX:strip.offsetX
+                           offsetY:strip.offsetY
+                        renderMode:RenderModeDirect];
+    }
+    return;
+  }
+  if (_tallMode) {
+    if (!zoomChanged) {
+      return;
+    }
+    for (PAGXStrip* strip in _strips) {
+      if (strip.index < 0 || strip.target == nil) {
+        continue;
+      }
+      strip.ready = NO;
+      strip.coverView.hidden = NO;
+      [strip.target setDisplayZoom:_displayZoom
+                           offsetX:strip.offsetX
                            offsetY:strip.offsetY
                         renderMode:RenderModeDirect];
     }
@@ -857,12 +901,15 @@ static NSNumber* _testFreezeProgress = nil;
     stripSize = 1;
   }
   strip.index = index;
+  strip.column = 0;
   strip.ready = NO;
+  strip.offsetX = 0;
   strip.offsetY = static_cast<float>(-top);
   CGRect frame = CGRectMake(0, top, self.bounds.size.width, stripSize);
   strip.renderView.frame = frame;
   strip.coverView.frame = frame;
   strip.coverView.contentTop = top;
+  strip.coverView.contentLeft = 0;
   strip.coverView.pointScale = self.bounds.size.width / spec.size.width;
   strip.coverView.hidden = NO;
   [strip.coverView setNeedsDisplay];
@@ -883,7 +930,10 @@ static NSNumber* _testFreezeProgress = nil;
   [target setDrawHandler:^{
     [weakSelf strip:strip didDrawIndex:assignedIndex];
   }];
-  [target setDisplayZoom:_displayZoom offsetX:0 offsetY:strip.offsetY renderMode:RenderModeDirect];
+  [target setDisplayZoom:_displayZoom
+                 offsetX:strip.offsetX
+                 offsetY:strip.offsetY
+              renderMode:RenderModeDirect];
   [self attachStrip:strip];
 }
 
@@ -893,6 +943,363 @@ static NSNumber* _testFreezeProgress = nil;
   }
   strip.ready = YES;
   strip.coverView.hidden = YES;
+}
+
+/**
+ * Decides whether a static island is too tall for one render surface. An island taller than two
+ * window heights, or than the largest texture the GPU supports, is drawn with strips of the
+ * window height instead.
+ */
+- (void)applyTallMode {
+  PAGXSpec* spec = self.spec;
+  CGFloat width = self.bounds.size.width;
+  CGFloat height = self.bounds.size.height;
+  CGFloat windowHeight = self.window != nil ? self.window.bounds.size.height : 0;
+  CGFloat scale = self.contentScaleFactor;
+  CGFloat surfaceLimit = MaxTextureSize;
+  if (2 * windowHeight * scale < surfaceLimit) {
+    surfaceLimit = 2 * windowHeight * scale;
+  }
+  BOOL wantsTall = spec != nil && _scrollView == nil && width > 0 && height > 0 &&
+                   windowHeight > 0 && height * scale > surfaceLimit;
+  if (!wantsTall) {
+    if (_tallMode) {
+      [self leaveTallMode];
+    }
+    return;
+  }
+  NSInteger columns =
+      width * scale > MaxTextureSize ? (NSInteger)ceil(width * scale / MaxTextureSize) : 1;
+  if (!_tallMode || columns != _tallColumnCount) {
+    if (_tallMode) {
+      [self leaveTallMode];
+    }
+    [self enterTallModeWithColumns:columns windowHeight:windowHeight];
+    return;
+  }
+  if (windowHeight != _tallStripHeight) {
+    // A strip covers a window of the window height, so a new height moves every window.
+    _tallStripHeight = windowHeight;
+    for (PAGXStrip* strip in _strips) {
+      strip.index = -1;
+      strip.ready = NO;
+      strip.coverView.hidden = YES;
+    }
+  }
+}
+
+- (void)enterTallModeWithColumns:(NSInteger)columns windowHeight:(CGFloat)windowHeight {
+  _tallMode = YES;
+  _tallColumnCount = columns;
+  _tallColumnWidth = ceil(self.bounds.size.width / columns);
+  _tallStripHeight = windowHeight;
+  _attached = NO;
+  [self.target detach];
+  [self.target releaseTarget];
+  self.target = nil;
+  self.renderView.hidden = YES;
+  for (NSInteger slot = 0; slot < 3 * columns; slot++) {
+    PAGXViewRenderView* renderView = [[PAGXViewRenderView alloc] initWithFrame:CGRectZero];
+    renderView.userInteractionEnabled = NO;
+    PAGXViewMetalLayer* stripLayer = (PAGXViewMetalLayer*)renderView.layer;
+    stripLayer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    stripLayer.framebufferOnly = NO;
+    stripLayer.opaque = NO;
+    PAGXFallbackCoverView* cover = [[PAGXFallbackCoverView alloc] initWithFrame:CGRectZero];
+    cover.userInteractionEnabled = NO;
+    cover.backgroundColor = [UIColor clearColor];
+    cover.hidden = YES;
+    PAGXStrip* strip = [[PAGXStrip alloc] init];
+    strip.renderView = renderView;
+    strip.coverView = cover;
+    strip.index = -1;
+    renderView.hidden = YES;
+    [self addSubview:renderView];
+    [self addSubview:cover];
+    [_strips addObject:strip];
+  }
+  [self applyFallbackToCovers];
+  if (self.scene != nil) {
+    [self createStripTargets:self.scene];
+  }
+}
+
+- (void)leaveTallMode {
+  _tallMode = NO;
+  _tallStripHeight = 0;
+  _tallColumnCount = 1;
+  _tallColumnWidth = 0;
+  for (PAGXStrip* strip in _strips) {
+    [strip.target detach];
+    [strip.target releaseTarget];
+    strip.target = nil;
+    strip.attached = NO;
+    [strip.renderView removeFromSuperview];
+    [strip.coverView removeFromSuperview];
+  }
+  [_strips removeAllObjects];
+  self.renderView.hidden = NO;
+  if (self.scene != nil) {
+    PAGXRenderTarget* target = [[PAGXRenderTarget alloc] initWithScene:self.scene];
+    self.target = target;
+    __weak PAGXView* weakSelf = self;
+    [target setFirstFrameHandler:^{
+      [weakSelf handleFirstFrame];
+    }];
+  }
+}
+
+- (void)applyFallbackToCovers {
+  PAGXSpec* spec = self.spec;
+  if (spec == nil) {
+    return;
+  }
+  for (PAGXStrip* strip in _strips) {
+    strip.coverView.slices = spec.fallback;
+    strip.coverView.images = _fallbackImages;
+    [strip.coverView setNeedsDisplay];
+  }
+}
+
+/**
+ * Reads the part of the view that is inside the window, in the coordinates of the view.
+ */
+- (void)updateTallVisibleRange {
+  if (!_tallMode) {
+    return;
+  }
+  UIWindow* window = self.window;
+  if (window == nil) {
+    _tallVisibleTop = 0;
+    _tallVisibleBottom = 0;
+    return;
+  }
+  CGRect inWindow = [self convertRect:self.bounds toView:window];
+  CGRect visible = CGRectIntersection(inWindow, window.bounds);
+  if (CGRectIsEmpty(visible)) {
+    _tallVisibleTop = 0;
+    _tallVisibleBottom = 0;
+    return;
+  }
+  CGRect inSelf = [self convertRect:visible fromView:window];
+  CGFloat top = inSelf.origin.y > 0 ? inSelf.origin.y : 0;
+  CGFloat bottom = CGRectGetMaxY(inSelf);
+  if (bottom > self.bounds.size.height) {
+    bottom = self.bounds.size.height;
+  }
+  if (top > _lastTallVisibleTop) {
+    _tallScrollDirection = 1;
+  } else if (top < _lastTallVisibleTop) {
+    _tallScrollDirection = -1;
+  }
+  _lastTallVisibleTop = top;
+  _tallVisibleTop = top;
+  _tallVisibleBottom = bottom;
+}
+
+/**
+ * Keeps the strips that intersect the visible part of a tall static island alive, plus the next
+ * row in the direction of the scroll, and recycles the others into the windows that are missing.
+ * A recycled strip is covered by the fallback image until it has been drawn at its new window.
+ */
+- (void)updateTallStrips {
+  if (!_tallMode) {
+    return;
+  }
+  PAGXSpec* spec = self.spec;
+  CGFloat width = self.bounds.size.width;
+  CGFloat height = self.bounds.size.height;
+  if (spec == nil || width <= 0 || height <= 0 || _tallStripHeight <= 0 || _tallColumnWidth <= 0) {
+    return;
+  }
+  [self updateDisplay];
+  if (_tallVisibleBottom <= _tallVisibleTop) {
+    return;
+  }
+  NSInteger rowCount = (NSInteger)ceil(height / _tallStripHeight);
+  NSInteger first = (NSInteger)floor(_tallVisibleTop / _tallStripHeight);
+  NSInteger last = (NSInteger)floor((_tallVisibleBottom - 1) / _tallStripHeight);
+  if (last < first) {
+    last = first;
+  }
+  NSMutableArray<NSNumber*>* needed = [NSMutableArray array];
+  NSInteger lastNeeded = last < rowCount - 1 ? last : rowCount - 1;
+  for (NSInteger row = first; row <= lastNeeded; row++) {
+    [needed addObject:@(row)];
+  }
+  if (_tallScrollDirection > 0 && last + 1 <= rowCount - 1) {
+    [needed addObject:@(last + 1)];
+  } else if (_tallScrollDirection < 0 && first - 1 >= 0) {
+    [needed addObject:@(first - 1)];
+  }
+  NSMutableArray<NSArray<NSNumber*>*>* windows = [NSMutableArray array];
+  for (NSNumber* row in needed) {
+    for (NSInteger column = 0; column < _tallColumnCount; column++) {
+      [windows addObject:@[ row, @(column) ]];
+    }
+  }
+  NSMutableSet<NSArray<NSNumber*>*>* assigned = [NSMutableSet set];
+  NSMutableArray<PAGXStrip*>* free = [NSMutableArray array];
+  for (PAGXStrip* strip in _strips) {
+    NSArray<NSNumber*>* window = @[ @(strip.index), @(strip.column) ];
+    if (strip.index >= 0 && [windows containsObject:window] && ![assigned containsObject:window]) {
+      [assigned addObject:window];
+    } else {
+      [free addObject:strip];
+    }
+  }
+  for (NSArray<NSNumber*>* window in windows) {
+    if ([assigned containsObject:window]) {
+      continue;
+    }
+    PAGXStrip* strip = free.firstObject;
+    if (strip == nil) {
+      break;
+    }
+    [free removeObjectAtIndex:0];
+    [self assignTallStrip:strip row:window[0].integerValue column:window[1].integerValue];
+  }
+  // The strip that owns the clock has to stay attached, so it takes over a window when it would
+  // otherwise be left without one.
+  PAGXStrip* driver = _strips.firstObject;
+  if (driver != nil && driver.index < 0 && windows.count > 0) {
+    NSArray<NSNumber*>* window = windows.lastObject;
+    PAGXStrip* holder = nil;
+    for (PAGXStrip* candidate in _strips) {
+      if (candidate != driver && candidate.index == window[0].integerValue &&
+          candidate.column == window[1].integerValue) {
+        holder = candidate;
+        break;
+      }
+    }
+    if (holder != nil) {
+      holder.index = -1;
+      holder.ready = NO;
+      holder.coverView.hidden = YES;
+      [self detachStrip:holder];
+      [self assignTallStrip:driver row:window[0].integerValue column:window[1].integerValue];
+    }
+  }
+  for (PAGXStrip* strip in _strips) {
+    BOOL assignedToWindow = strip.index >= 0;
+    strip.renderView.hidden = !assignedToWindow;
+    if (!assignedToWindow) {
+      strip.coverView.hidden = YES;
+      [self detachStrip:strip];
+    }
+  }
+}
+
+- (void)assignTallStrip:(PAGXStrip*)strip row:(NSInteger)row column:(NSInteger)column {
+  PAGXSpec* spec = self.spec;
+  CGFloat top = row * _tallStripHeight;
+  CGFloat left = column * _tallColumnWidth;
+  CGFloat stripHeight = self.bounds.size.height - top;
+  if (stripHeight > _tallStripHeight) {
+    stripHeight = _tallStripHeight;
+  }
+  if (stripHeight < 1) {
+    stripHeight = 1;
+  }
+  CGFloat stripWidth = self.bounds.size.width - left;
+  if (stripWidth > _tallColumnWidth) {
+    stripWidth = _tallColumnWidth;
+  }
+  if (stripWidth < 1) {
+    stripWidth = 1;
+  }
+  strip.index = row;
+  strip.column = column;
+  strip.ready = NO;
+  strip.offsetX = static_cast<float>(-left);
+  strip.offsetY = static_cast<float>(-top);
+  CGRect frame = CGRectMake(left, top, stripWidth, stripHeight);
+  strip.renderView.frame = frame;
+  strip.coverView.frame = frame;
+  strip.coverView.contentTop = top;
+  strip.coverView.contentLeft = left;
+  strip.coverView.pointScale = spec.size.width > 0 ? self.bounds.size.width / spec.size.width : 1;
+  strip.coverView.hidden = NO;
+  [strip.coverView setNeedsDisplay];
+  CGFloat screenScale = self.contentScaleFactor;
+  strip.renderView.layer.contentsScale = screenScale;
+  PAGXViewMetalLayer* layer = (PAGXViewMetalLayer*)strip.renderView.layer;
+  CGSize drawableSize = CGSizeMake(stripWidth * screenScale, stripHeight * screenScale);
+  layer.drawableSize = drawableSize;
+  PAGXRenderTarget* target = strip.target;
+  if (target == nil) {
+    return;
+  }
+  if (strip.attached) {
+    [target resize:drawableSize];
+  }
+  __weak PAGXView* weakSelf = self;
+  NSInteger assignedRow = row;
+  NSInteger assignedColumn = column;
+  [target setDrawHandler:^{
+    [weakSelf strip:strip didDrawRow:assignedRow column:assignedColumn];
+  }];
+  [target setDisplayZoom:_displayZoom
+                 offsetX:strip.offsetX
+                 offsetY:strip.offsetY
+              renderMode:RenderModeDirect];
+  [self attachStrip:strip];
+}
+
+- (void)strip:(PAGXStrip*)strip didDrawRow:(NSInteger)row column:(NSInteger)column {
+  if (strip.index != row || strip.column != column) {
+    return;
+  }
+  strip.ready = YES;
+  strip.coverView.hidden = YES;
+}
+
+- (void)didMoveToWindow {
+  [super didMoveToWindow];
+  [self updateObservedScrollView];
+}
+
+- (void)updateObservedScrollView {
+  UIScrollView* scroll = nil;
+  UIView* parent = self.superview;
+  while (parent != nil) {
+    if ([parent isKindOfClass:[UIScrollView class]]) {
+      scroll = (UIScrollView*)parent;
+      break;
+    }
+    parent = parent.superview;
+  }
+  if (scroll == _observedScrollView) {
+    return;
+  }
+  [self stopObservingScrollView];
+  if (scroll != nil) {
+    [scroll addObserver:self
+             forKeyPath:@"contentOffset"
+                options:NSKeyValueObservingOptionNew
+                context:TallScrollObservationContext];
+    _observedScrollView = scroll;
+  }
+}
+
+- (void)stopObservingScrollView {
+  UIScrollView* scroll = _observedScrollView;
+  if (scroll != nil) {
+    [scroll removeObserver:self forKeyPath:@"contentOffset" context:TallScrollObservationContext];
+    _observedScrollView = nil;
+  }
+}
+
+- (void)observeValueForKeyPath:(NSString*)keyPath
+                      ofObject:(id)object
+                        change:(NSDictionary*)change
+                       context:(void*)context {
+  if (context != TallScrollObservationContext) {
+    [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
+    return;
+  }
+  [self updateTallVisibleRange];
+  [self updateTallStrips];
 }
 
 - (void)attachStrip:(PAGXStrip*)strip {
@@ -954,12 +1361,11 @@ static NSNumber* _testFreezeProgress = nil;
   }
   [self showFallback];
 }
-
 - (void)showFallback {
   for (UIImageView* view in self.fallbackViews) {
     view.hidden = NO;
   }
-  if (_scrollView == nil) {
+  if (_scrollView == nil && !_tallMode) {
     self.renderView.hidden = YES;
   }
 }
@@ -968,7 +1374,7 @@ static NSNumber* _testFreezeProgress = nil;
   for (UIImageView* view in self.fallbackViews) {
     view.hidden = YES;
   }
-  if (_scrollView == nil) {
+  if (_scrollView == nil && !_tallMode) {
     self.renderView.hidden = NO;
   }
 }
@@ -1007,6 +1413,8 @@ static NSNumber* _testFreezeProgress = nil;
     strip.attached = NO;
     strip.ready = NO;
     strip.index = -1;
+    strip.column = 0;
+    strip.offsetX = 0;
     strip.offsetY = 0;
     strip.coverView.hidden = YES;
   }
@@ -1331,10 +1739,38 @@ static NSNumber* _testFreezeProgress = nil;
   if (_scrollView != nil) {
     return [self stripHotspotIdAtPoint:point];
   }
+  if (_tallMode) {
+    return [self tallStripHotspotIdAtPoint:point];
+  }
   if (self.target == nil) {
     return nil;
   }
   return [self.target hitTestHotspotAtPoint:point].layerId;
+}
+
+/**
+ * Asks the strip that covers the touched part of a tall static island which hotspot lies under the
+ * point. The point is turned into the coordinates of that strip's own window.
+ */
+- (NSString*)tallStripHotspotIdAtPoint:(CGPoint)point {
+  if (_tallStripHeight <= 0 || _tallColumnWidth <= 0 || point.y < 0 || point.x < 0) {
+    return nil;
+  }
+  NSInteger row = static_cast<NSInteger>(floor(point.y / _tallStripHeight));
+  NSInteger column = static_cast<NSInteger>(floor(point.x / _tallColumnWidth));
+  PAGXStrip* strip = nil;
+  for (PAGXStrip* candidate in _strips) {
+    if (candidate.index == row && candidate.column == column) {
+      strip = candidate;
+      break;
+    }
+  }
+  if (strip == nil || strip.target == nil) {
+    return nil;
+  }
+  CGPoint inStrip =
+      CGPointMake(point.x - column * _tallColumnWidth, point.y - row * _tallStripHeight);
+  return [strip.target hitTestHotspotAtPoint:inStrip].layerId;
 }
 
 /**
@@ -1614,6 +2050,19 @@ static NSNumber* _testFreezeProgress = nil;
     [result addObject:info];
   }
   return result;
+}
+
+- (NSArray<NSValue*>*)testSurfaceSizes {
+  NSMutableArray<NSValue*>* sizes = [NSMutableArray array];
+  if (!self.renderView.hidden) {
+    [sizes addObject:[NSValue valueWithCGSize:self.renderView.bounds.size]];
+  }
+  for (PAGXStrip* strip in _strips) {
+    if (!strip.renderView.hidden) {
+      [sizes addObject:[NSValue valueWithCGSize:strip.renderView.bounds.size]];
+    }
+  }
+  return sizes;
 }
 
 @end

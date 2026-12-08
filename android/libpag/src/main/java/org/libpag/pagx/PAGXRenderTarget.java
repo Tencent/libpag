@@ -284,6 +284,55 @@ public final class PAGXRenderTarget {
     }
 
     /**
+     * Returns the progress of the default timeline, from 0 to 1, or 0 if the document has no
+     * animation as its default timeline. The value is read on the render thread.
+     */
+    double progress() {
+        final long handle = nativeContext;
+        if (handle == 0) {
+            return 0;
+        }
+        Object result = PAGXRenderThread.postAndWaitQuery(new PAGXRenderThread.Task() {
+            @Override
+            public Object run() {
+                return nativeGetProgress(handle);
+            }
+        });
+        return result instanceof Double ? (Double) result : 0;
+    }
+
+    /**
+     * Returns whether the default timeline is playing. The value is read on the render thread.
+     */
+    boolean isPlaying() {
+        final long handle = nativeContext;
+        if (handle == 0) {
+            return false;
+        }
+        Object result = PAGXRenderThread.postAndWaitQuery(new PAGXRenderThread.Task() {
+            @Override
+            public Object run() {
+                return nativeIsPlaying(handle);
+            }
+        });
+        return result instanceof Boolean && (Boolean) result;
+    }
+
+    /**
+     * Returns the largest texture dimension the GPU supports, or 0 if the device cannot be
+     * created. Windows taller or wider than this cannot be drawn.
+     */
+    static int maxTextureSize() {
+        Object result = PAGXRenderThread.postAndWait(new PAGXRenderThread.Task() {
+            @Override
+            public Object run() {
+                return nativeMaxTextureSize();
+            }
+        }, SNAPSHOT_TIMEOUT_MS);
+        return result instanceof Integer ? (Integer) result : 0;
+    }
+
+    /**
      * Renders the scene offscreen at the given size and returns the pixels, or null if rendering
      * failed.
      */
@@ -460,6 +509,12 @@ public final class PAGXRenderTarget {
     private static native void nativeSetPlaying(long nativeContext, boolean playing);
 
     private static native void nativeSetProgress(long nativeContext, double progress);
+
+    private static native double nativeGetProgress(long nativeContext);
+
+    private static native boolean nativeIsPlaying(long nativeContext);
+
+    private static native int nativeMaxTextureSize();
 
     private static native RectF nativeGlobalLayoutBounds(long nativeContext, long layerContext);
 

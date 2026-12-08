@@ -103,6 +103,32 @@ constexpr float ScrollHotspotHeight = 60;
 NSString* const ScrollSlotName = @"banner";
 NSString* const ScrollSlotId = @"slot_banner";
 
+// The tall sample: 375 x 2400 design pixels inside an outer native scroll container. The window of
+// the test host is 400 points high, so the island is taller than two window heights.
+constexpr int TallWidth = 375;
+constexpr int TallHeight = 2400;
+constexpr int TallStep = 300;
+constexpr float TallSlotX = 20;
+constexpr float TallSlotY = 1200;
+constexpr float TallSlotWidth = 335;
+constexpr float TallSlotHeight = 60;
+constexpr float TallMarkerHeight = 20;
+constexpr float TallTopHotspotTop = 40;
+constexpr float TallMidHotspotTop = 1150;
+constexpr float TallBottomHotspotTop = 2300;
+constexpr float TallHotspotHeight = 60;
+constexpr int TallMarkerSampleX = 200;
+// A column that is outside the marker and the slot, so every band can be probed by color.
+constexpr int TallBandSampleX = 370;
+constexpr int TallBandHeight = 100;
+constexpr int TallBandColorCount = 18;
+constexpr int TallBandColors[TallBandColorCount] = {
+    0xE53935, 0xD81B60, 0x8E24AA, 0x5E35B1, 0x3949AB, 0x1E88E5, 0x00897B, 0x43A047, 0x7CB342,
+    0xFDD835, 0xFB8C00, 0xF4511E, 0x6D4C41, 0x546E7A, 0x00ACC1, 0xC0CA33, 0xFFB300, 0xF06292};
+
+NSString* const TallSlotName = @"banner";
+NSString* const TallSlotId = @"slot_banner";
+
 int MaxChannelDiff(const uint8_t* first, const uint8_t* second) {
   int result = 0;
   for (int i = 0; i < 4; i++) {
@@ -1080,6 +1106,227 @@ int MaxChannelDiff(const uint8_t* first, const uint8_t* second) {
   XCTAssertNotNil(strip);
   XCTAssertEqual(static_cast<int>(strip.length / 4 / static_cast<NSUInteger>(ScrollWidth)),
                  RotateHeight);
+}
+
+/**
+ * Covers a static island that is taller than two window heights inside a native scroll container:
+ * it must not be drawn into one tall render surface, a part that scrolls into view shows the
+ * fallback image until it has been drawn, and hotspots and slots keep their places.
+ */
+- (void)testTallStaticIsland {
+  UIScrollView* container = [[UIScrollView alloc] initWithFrame:self.hostView.bounds];
+  container.contentSize = CGSizeMake(TallWidth, TallHeight);
+  [self.hostView addSubview:container];
+
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, TallWidth, TallHeight)];
+  view.contentScaleFactor = 1;
+  view.spec = [self tallSpec];
+  UIView* slotView = [[UIView alloc] initWithFrame:CGRectZero];
+  slotView.backgroundColor = [UIColor blackColor];
+  [view setSlotView:slotView forName:TallSlotName];
+  NSMutableArray<NSString*>* tapped = [NSMutableArray array];
+  view.onHotspot = ^(NSString* hotspotId) {
+    [tapped addObject:hotspotId];
+  };
+  XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+  view.onFirstFrame = ^{
+    [firstFrame fulfill];
+  };
+  [container addSubview:view];
+  [self waitForExpectations:@[ firstFrame ] timeout:10];
+
+  CGFloat windowHeight = self.window.bounds.size.height;
+  XCTAssertTrue(TallHeight > 2 * windowHeight, @"The island is not taller than two window heights.");
+  [self assertNoSurfaceTallerThan:2 * windowHeight inView:view];
+  NSArray<PAGXStripInfo*>* strips = [view testStrips];
+  XCTAssertTrue(strips.count > 0, @"The island is not drawn with strips.");
+  for (PAGXStripInfo* info in strips) {
+    if (info.index < 0) {
+      continue;
+    }
+    XCTAssertEqualWithAccuracy(info.frame.size.height, windowHeight, 1.0,
+                               @"A strip is not as tall as the window.");
+  }
+
+  CGRect expectedSlot = CGRectMake(TallSlotX, TallSlotY, TallSlotWidth, TallSlotHeight);
+  CGRect frame = [self awaitSlotFrame:slotView inView:view expected:expectedSlot];
+  XCTAssertEqualWithAccuracy(frame.origin.x, expectedSlot.origin.x, 1.0);
+  XCTAssertEqualWithAccuracy(frame.origin.y, expectedSlot.origin.y, 1.0);
+  XCTAssertEqualWithAccuracy(frame.size.width, expectedSlot.size.width, 1.0);
+  XCTAssertEqualWithAccuracy(frame.size.height, expectedSlot.size.height, 1.0);
+
+  int windowHeightPixels = static_cast<int>(windowHeight);
+  for (int offset = 0; offset <= TallHeight - windowHeightPixels; offset += TallStep) {
+    container.contentOffset = CGPointMake(0, offset);
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+    [self assertStripsCoveredWhilePendingInView:view];
+    [self assertNoSurfaceTallerThan:2 * windowHeight inView:view];
+    XCTAssertTrue([view testStrips].count <= 3, @"More than three strips are alive.");
+    NSArray<NSNumber*>* indexes = [self liveStripIndexesInView:view];
+    // The strips follow the visible part of the island instead of staying at the top.
+    XCTAssertTrue([indexes containsObject:@(offset / windowHeightPixels)],
+                  @"The strip that covers the top of the visible part is not alive: %@.", indexes);
+    for (NSNumber* index in indexes) {
+      [self assertTallStrip:index.integerValue
+          showsItsWindowInView:view
+                   stripHeight:windowHeightPixels];
+      [self assertTallMarkerSlotDistance:[self awaitStrip:index.integerValue inView:view]
+                                   index:index.integerValue
+                             stripHeight:windowHeightPixels
+                                 slotView:slotView];
+    }
+  }
+
+  // The hotspots keep their island positions; each one is tapped while the part of the island that
+  // holds it is visible.
+  NSArray<NSArray*>* hotspots = @[
+    @[ @(TallTopHotspotTop), @"hs_top" ],
+    @[ @(TallMidHotspotTop), @"hs_mid" ],
+    @[ @(TallBottomHotspotTop), @"hs_bottom" ]
+  ];
+  CGFloat maxScroll = TallHeight - windowHeight;
+  for (NSArray* hotspot in hotspots) {
+    CGFloat center = [hotspot[0] floatValue] + TallHotspotHeight / 2;
+    CGFloat scrollTo = center - windowHeight / 2;
+    if (scrollTo < 0) {
+      scrollTo = 0;
+    }
+    if (scrollTo > maxScroll) {
+      scrollTo = maxScroll;
+    }
+    container.contentOffset = CGPointMake(0, scrollTo);
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
+    [self awaitTap:view
+             point:CGPointMake(187, center)
+            tapped:tapped
+          expected:hotspot[1]];
+  }
+}
+
+/**
+ * Covers the process cache of asset bytes: loading the same resource twice reads the file once.
+ */
+- (void)testByteCacheReuse {
+  NSBundle* bundle = [NSBundle bundleForClass:[PAGXViewTests class]];
+  PAGXScene* first = [PAGXScene sceneNamed:@"basic.pag" subdirectory:nil inBundle:bundle];
+  XCTAssertNotNil(first);
+  NSInteger readsAfterFirst = [PAGXScene testAssetReadCount];
+  PAGXScene* second = [PAGXScene sceneNamed:@"basic.pag" subdirectory:nil inBundle:bundle];
+  XCTAssertNotNil(second);
+  XCTAssertEqual(readsAfterFirst, [PAGXScene testAssetReadCount],
+                 @"The asset bytes were read from the file again.");
+  XCTAssertNotEqual(first, second, @"The scenes must not be shared.");
+}
+
+- (void)assertNoSurfaceTallerThan:(CGFloat)limit inView:(PAGXView*)view {
+  NSArray<NSValue*>* sizes = [view testSurfaceSizes];
+  XCTAssertTrue(sizes.count > 0, @"The view has no render surface.");
+  for (NSValue* value in sizes) {
+    CGSize size = value.CGSizeValue;
+    XCTAssertTrue(size.height <= limit, @"A render surface is %.0f points tall, the limit is %.0f.",
+                  size.height, limit);
+  }
+}
+
+/**
+ * Checks that a strip shows the bands of the window it stands for: every band of the sample has
+ * its own color, so a strip that shows another window or no content at all is recognizable.
+ */
+- (void)assertTallStrip:(NSInteger)index
+    showsItsWindowInView:(PAGXView*)view
+             stripHeight:(int)stripHeight {
+  NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:5];
+  NSString* last = @"no content";
+  while ([deadline timeIntervalSinceNow] > 0) {
+    NSData* strip = [self awaitStrip:index inView:view];
+    if (strip != nil) {
+      int height = static_cast<int>(strip.length / 4 / static_cast<NSUInteger>(TallWidth));
+      const uint8_t* pixels = static_cast<const uint8_t*>(strip.bytes);
+      BOOL matches = YES;
+      for (int y = 0; y < height; y += TallBandHeight / 2) {
+        int contentY = static_cast<int>(index) * stripHeight + y;
+        if (contentY >= TallHeight) {
+          break;
+        }
+        auto pixel = pixels + (static_cast<size_t>(y) * TallWidth + TallBandSampleX) * 4;
+        int actual = (pixel[0] << 16) | (pixel[1] << 8) | pixel[2];
+        int expected = TallBandColors[(contentY / TallBandHeight) % TallBandColorCount];
+        if (actual != expected) {
+          last = [NSString stringWithFormat:@"row %d of strip %ld is %06x, expected %06x", y,
+                                            (long)index, actual, expected];
+          matches = NO;
+          break;
+        }
+      }
+      if (matches) {
+        return;
+      }
+    }
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+  }
+  XCTFail(@"Strip %ld never showed its own window: %@", (long)index, last);
+}
+
+/**
+ * Measures the distance between the marker drawn by the scene and the slot view placed above it,
+ * which is the offset between the rendered content and the native view.
+ */
+- (void)assertTallMarkerSlotDistance:(NSData*)strip
+                               index:(NSInteger)index
+                         stripHeight:(int)stripHeight
+                             slotView:(UIView*)slotView {
+  if (strip == nil) {
+    return;
+  }
+  const uint8_t* pixels = static_cast<const uint8_t*>(strip.bytes);
+  int height = static_cast<int>(strip.length / 4 / static_cast<NSUInteger>(TallWidth));
+  int markerRow = -1;
+  for (int y = 0; y < height; y++) {
+    auto pixel = pixels + (static_cast<size_t>(y) * TallWidth + TallMarkerSampleX) * 4;
+    if (pixel[0] == 0 && pixel[1] == 255 && pixel[2] == 0) {
+      markerRow = y;
+      break;
+    }
+  }
+  if (markerRow < 0) {
+    return;
+  }
+  int markerTop = static_cast<int>(index) * stripHeight + markerRow;
+  XCTAssertEqualWithAccuracy(slotView.frame.origin.y - markerTop, TallMarkerHeight, 1.0,
+                             @"The slot view and the rendered content moved apart.");
+}
+
+- (PAGXSpec*)tallSpec {
+  PAGXFallbackSlice* slice =
+      [[PAGXFallbackSlice alloc] initWithResource:@"tall.png"
+                                             rect:CGRectMake(0, 0, TallWidth, TallHeight)];
+  PAGXHotspotRect* top = [[PAGXHotspotRect alloc] initWithId:@"hs_top"
+                                                        rect:CGRectMake(20, TallTopHotspotTop, 335,
+                                                                        TallHotspotHeight)
+                                                       label:nil];
+  PAGXHotspotRect* middle = [[PAGXHotspotRect alloc] initWithId:@"hs_mid"
+                                                           rect:CGRectMake(20, TallMidHotspotTop,
+                                                                           335, TallHotspotHeight)
+                                                          label:nil];
+  PAGXHotspotRect* bottom = [[PAGXHotspotRect alloc] initWithId:@"hs_bottom"
+                                                          rect:CGRectMake(20, TallBottomHotspotTop,
+                                                                          335, TallHotspotHeight)
+                                                         label:nil];
+  PAGXSlotRect* slot = [[PAGXSlotRect alloc] initWithId:TallSlotId
+                                                  name:TallSlotName
+                                                  rect:CGRectMake(TallSlotX, TallSlotY,
+                                                                  TallSlotWidth, TallSlotHeight)];
+  return [[PAGXSpec alloc] initWithAsset:@"tall.pag"
+                            subdirectory:nil
+                                  bundle:[NSBundle bundleForClass:[PAGXViewTests class]]
+                                fallback:@[ slice ]
+                                    size:CGSizeMake(TallWidth, TallHeight)
+                                  scroll:PAGXScrollNone
+                                requires:[NSSet set]
+                                hotspots:@[ top, middle, bottom ]
+                                   slots:@[ slot ]
+                             themeFields:@{}
+  ];
 }
 
 /**

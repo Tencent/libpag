@@ -19,6 +19,7 @@
 #pragma once
 
 #import <QuartzCore/QuartzCore.h>
+#import "PAGXScene.h"
 #import "PAGXView.h"
 
 NS_ASSUME_NONNULL_BEGIN
@@ -55,6 +56,12 @@ NS_ASSUME_NONNULL_BEGIN
 - (NSArray<PAGXStripInfo*>*)testStrips;
 
 /**
+ * Returns the sizes in points of every render surface of the view, including the single surface of
+ * an island that is not drawn with strips.
+ */
+- (NSArray<NSValue*>*)testSurfaceSizes;
+
+/**
  * Feeds one touch down at the given point in the view's coordinates. Returns YES when the touch
  * belongs to a hotspot.
  */
@@ -74,6 +81,18 @@ NS_ASSUME_NONNULL_BEGIN
  * Returns the accessibility elements that expose the hotspots of the view, in drawing order.
  */
 - (NSArray<id>*)testHotspotElements;
+
+@end
+
+/**
+ * Test-only access to the byte cache of the scene loader. Not part of the framework API.
+ */
+@interface PAGXScene (Testing)
+
+/**
+ * Returns how many times asset bytes were read from a file since the process started.
+ */
++ (NSInteger)testAssetReadCount;
 
 @end
 

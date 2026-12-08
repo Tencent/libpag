@@ -4,8 +4,14 @@ import android.content.res.AssetManager;
 
 import org.extra.tools.LibraryLoadUtils;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * A loaded PAGX document ready for rendering. A scene owns the runtime state of the document:
@@ -17,6 +23,15 @@ public final class PAGXScene {
     static {
         LibraryLoadUtils.loadLibrary("pag");
     }
+
+    private static final int BYTE_CACHE_LIMIT = 8 * 1024 * 1024;
+    private static final int READ_BUFFER_SIZE = 64 * 1024;
+    // Keyed by the asset path, in least recently used order. The bytes are shared by every scene
+    // loaded from the same asset, so rebuilding a view does not read the file again.
+    private static final LinkedHashMap<String, byte[]> byteCache =
+        new LinkedHashMap<String, byte[]>(16, 0.75f, true);
+    private static int cachedBytes = 0;
+    private static int assetReads = 0;
 
     private final float sceneWidth;
     private final float sceneHeight;
@@ -34,13 +49,73 @@ public final class PAGXScene {
 
     /**
      * Loads a document from an asset of the app. The content may be a PAG v4 binary or PAGX XML.
-     * Returns null if the asset cannot be read or parsed.
+     * The bytes are kept in a process-wide cache, so loading the same asset again does not read
+     * the file. Returns null if the asset cannot be read or parsed.
      */
     public static PAGXScene loadAsset(AssetManager assets, String path) {
         if (assets == null || path == null) {
             return null;
         }
-        return create(nativeLoadAsset(assets, path));
+        byte[] bytes = readAssetBytes(assets, path);
+        if (bytes == null) {
+            return null;
+        }
+        return create(nativeLoadBytes(bytes));
+    }
+
+    private static byte[] readAssetBytes(AssetManager assets, String path) {
+        synchronized (byteCache) {
+            byte[] cached = byteCache.get(path);
+            if (cached != null) {
+                return cached;
+            }
+        }
+        byte[] bytes = null;
+        InputStream stream = null;
+        try {
+            stream = assets.open(path);
+            ByteArrayOutputStream output = new ByteArrayOutputStream();
+            byte[] buffer = new byte[READ_BUFFER_SIZE];
+            int read;
+            while ((read = stream.read(buffer)) > 0) {
+                output.write(buffer, 0, read);
+            }
+            bytes = output.toByteArray();
+        } catch (IOException e) {
+            return null;
+        } finally {
+            if (stream != null) {
+                try {
+                    stream.close();
+                } catch (IOException ignored) {
+                    // The bytes are already read, so a failed close changes nothing.
+                }
+            }
+        }
+        synchronized (byteCache) {
+            assetReads++;
+            if (bytes.length <= BYTE_CACHE_LIMIT) {
+                byteCache.put(path, bytes);
+                cachedBytes += bytes.length;
+                Iterator<Map.Entry<String, byte[]>> entries = byteCache.entrySet().iterator();
+                while (cachedBytes > BYTE_CACHE_LIMIT && entries.hasNext()) {
+                    Map.Entry<String, byte[]> eldest = entries.next();
+                    cachedBytes -= eldest.getValue().length;
+                    entries.remove();
+                }
+            }
+        }
+        return bytes;
+    }
+
+    /**
+     * Returns how many times asset bytes were read from a file since the process started, for
+     * diagnostics and integration tests.
+     */
+    static int assetReadCount() {
+        synchronized (byteCache) {
+            return assetReads;
+        }
     }
 
     /**
@@ -146,8 +221,6 @@ public final class PAGXScene {
     long nativeHandle() {
         return nativeContext;
     }
-
-    private static native long nativeLoadAsset(AssetManager assets, String path);
 
     private static native long nativeLoadBytes(byte[] data);
 

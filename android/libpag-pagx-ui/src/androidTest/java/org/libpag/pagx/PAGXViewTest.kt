@@ -38,6 +38,7 @@ import android.util.Log
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
+import android.widget.ScrollView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -145,6 +146,46 @@ class PAGXViewTest {
         private const val ROTATE_DESIGN_TOP = 900
         private const val BAND9_COLOR = 0xFFFDD835.toInt()
         private const val BAND0_COLOR = 0xFFE53935.toInt()
+
+        // The tall sample: 375 x 2400 design pixels inside an outer native scroll container. The
+        // island is taller than two window heights, so it must not be drawn into one surface.
+        private const val TALL_WIDTH = 375
+        private const val TALL_HEIGHT = 2400
+        private const val TALL_SLOT_NAME = "banner"
+        private const val TALL_SLOT_ID = "slot_banner"
+        private const val TALL_SLOT_X = 20f
+        private const val TALL_SLOT_Y = 1200f
+        private const val TALL_SLOT_WIDTH = 335f
+        private const val TALL_SLOT_HEIGHT = 60f
+        private const val TALL_MARKER_TOP = 1180f
+        private const val TALL_MARKER_HEIGHT = 20f
+        private const val TALL_MARKER_SAMPLE_X = 200
+        // A column that is outside the marker and the slot, so every band can be probed by color.
+        private const val TALL_BAND_SAMPLE_X = 1100
+        private const val TALL_TOP_HOTSPOT_TOP = 40f
+        private const val TALL_MID_HOTSPOT_TOP = 1150f
+        private const val TALL_BOTTOM_HOTSPOT_TOP = 2300f
+        private const val TALL_HOTSPOT_HEIGHT = 60f
+        private const val TALL_STEP = 360
+        // The island is shown three times its design size so that it is taller than two window
+        // heights on the devices the tests run on.
+        private const val TALL_VIEW_WIDTH = 1125
+        private const val TALL_VIEW_HEIGHT = 7200
+        private const val TALL_BAND_HEIGHT = 100f
+        private val TALL_BAND_COLORS = intArrayOf(
+            0xFFE53935.toInt(), 0xFFD81B60.toInt(), 0xFF8E24AA.toInt(), 0xFF5E35B1.toInt(),
+            0xFF3949AB.toInt(), 0xFF1E88E5.toInt(), 0xFF00897B.toInt(), 0xFF43A047.toInt(),
+            0xFF7CB342.toInt(), 0xFFFDD835.toInt(), 0xFFFB8C00.toInt(), 0xFFF4511E.toInt(),
+            0xFF6D4C41.toInt(), 0xFF546E7A.toInt(), 0xFF00ACC1.toInt(), 0xFFC0CA33.toInt(),
+            0xFFFFB300.toInt(), 0xFFF06292.toInt()
+        )
+
+        // The offsets and the progress the recreation test records before the activity is rebuilt.
+        private const val RECREATE_OFFSET = 700
+        private const val RECREATE_PROGRESS = 0.5
+        private const val RECREATE_MOVER_X = 167
+        private const val RECREATE_MOVER_LEFT_X = 100
+        private const val RECREATE_FIRST_FRAMES = 2
 
         @BeforeClass
         @JvmStatic
@@ -1211,6 +1252,365 @@ class PAGXViewTest {
         } catch (e: AssertionError) {
             null
         }
+    }
+
+    /**
+     * Covers a static island that is taller than two window heights inside a native scroll
+     * container: it must not be drawn into one tall render surface, a part that scrolls into view
+     * shows the fallback image until it has been drawn, and hotspots and slots keep their places.
+     */
+    @Test
+    fun tall_static_island() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val firstFrame = CountDownLatch(1)
+        val tapped = ArrayList<String>()
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            var view: PAGXView? = null
+            var slotView: View? = null
+            var container: ScrollView? = null
+            scenario.onActivity { activity ->
+                val pagxView = PAGXView(viewContext)
+                pagxView.setSpec(tallSpec())
+                pagxView.setOnFirstFrameListener { firstFrame.countDown() }
+                pagxView.setOnHotspotListener { id -> tapped.add(id) }
+                val slot = View(viewContext)
+                slot.setBackgroundColor(SLOT_VIEW_COLOR)
+                pagxView.setSlotView(TALL_SLOT_NAME, slot)
+                val scroll = ScrollView(activity)
+                scroll.addView(pagxView, FrameLayout.LayoutParams(TALL_VIEW_WIDTH, TALL_VIEW_HEIGHT))
+                activity.content.addView(
+                    scroll,
+                    FrameLayout.LayoutParams(TALL_VIEW_WIDTH, ViewGroup.LayoutParams.MATCH_PARENT)
+                )
+                view = pagxView
+                slotView = slot
+                container = scroll
+            }
+            assertTrue("The first frame was not drawn.", firstFrame.await(10, TimeUnit.SECONDS))
+
+            // The island is taller than two window heights, so no render surface may be that tall.
+            val windowHeight = awaitRootHeight(view!!)
+            assertTrue(
+                "The island is not taller than two window heights.",
+                TALL_VIEW_HEIGHT > 2 * windowHeight
+            )
+            assertNoSurfaceTallerThan(view!!, 2 * windowHeight)
+            assertEquals(
+                "The island is not drawn with strips of the window height.",
+                windowHeight,
+                awaitStripHeight(view!!, 0)
+            )
+
+            // The slot sits at its island position scaled by the view width.
+            val scale = TALL_VIEW_WIDTH.toFloat() / TALL_WIDTH
+            assertSlotRect(
+                slotView!!,
+                TALL_SLOT_X * scale, TALL_SLOT_Y * scale,
+                TALL_SLOT_WIDTH * scale, TALL_SLOT_HEIGHT * scale
+            )
+
+            // Scrolling the native container moves the island: a strip that has not been drawn at
+            // its new window is covered by the fallback image, and the strips that are drawn show
+            // the content of their own window.
+            val maxScroll = TALL_VIEW_HEIGHT - windowHeight
+            var offset = 0
+            while (offset <= maxScroll) {
+                val current = offset
+                instrumentation.runOnMainSync { container!!.scrollTo(0, current) }
+                // Give the view a frame to reassign its strips before checking that a strip which
+                // waits for its redraw is covered by the fallback image.
+                instrumentation.waitForIdleSync()
+                Thread.sleep(30)
+                assertStripsCoveredWhilePending(view!!)
+                assertNoSurfaceTallerThan(view!!, 2 * windowHeight)
+                assertTrue("More than three strips are alive.", view!!.strips.size <= 3)
+                val indexes = liveStripIndexes(view!!)
+                // The strips follow the visible part of the island instead of staying at the top.
+                assertTrue(
+                    "The strip that covers the top of the visible part is not alive: $indexes.",
+                    indexes.contains(current / windowHeight)
+                )
+                for (index in indexes) {
+                    assertTallStripShowsItsWindow(view!!, index, windowHeight, scale)
+                    assertTallMarkerSlotDistance(
+                        awaitStripBitmap(view!!, index), index, slotView!!, windowHeight, scale
+                    )
+                }
+                offset += TALL_STEP
+            }
+
+            // The hotspots keep their island positions; each one is tapped while the part of the
+            // island that holds it is visible.
+            val scale2 = TALL_VIEW_WIDTH.toFloat() / TALL_WIDTH
+            for (hotspot in listOf(
+                TALL_TOP_HOTSPOT_TOP to "hs_top",
+                TALL_MID_HOTSPOT_TOP to "hs_mid",
+                TALL_BOTTOM_HOTSPOT_TOP to "hs_bottom"
+            )) {
+                val center = ((hotspot.first + TALL_HOTSPOT_HEIGHT / 2) * scale2).toInt()
+                val scrollTo = (center - windowHeight / 2).coerceIn(0, maxScroll)
+                instrumentation.runOnMainSync { container!!.scrollTo(0, scrollTo) }
+                instrumentation.waitForIdleSync()
+                awaitTap(
+                    view!!, 187f * scale2, (hotspot.first + TALL_HOTSPOT_HEIGHT / 2) * scale2,
+                    tapped, hotspot.second
+                )
+            }
+        }
+    }
+
+    /**
+     * Covers an activity rebuild: the scroll offset of a scroll island and the progress and the
+     * playing state of an animated island come back, the values the host writes again are shown,
+     * and the asset bytes come from the process cache instead of the file.
+     */
+    @Test
+    fun recreate_restore() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        ActivityScenario.launch(PAGXRecreateTestActivity::class.java).use { scenario ->
+            var activity: PAGXRecreateTestActivity? = null
+            scenario.onActivity { activity = it }
+            awaitFirstFrames(activity!!, RECREATE_FIRST_FRAMES)
+
+            instrumentation.runOnMainSync {
+                activity!!.scrollIsland.scrollContentTo(RECREATE_OFFSET)
+                activity!!.motionIsland.pause()
+                activity!!.motionIsland.progress = RECREATE_PROGRESS
+            }
+            assertEquals(RECREATE_OFFSET, awaitContentScrollY(activity!!.scrollIsland, RECREATE_OFFSET))
+            val before = awaitPixel(
+                activity!!.motionIsland, MOTION_WIDTH, MOTION_HEIGHT,
+                RECREATE_MOVER_X + 1, MOVER_ROW_Y, RED
+            )
+            assertEquals(
+                "The animated square is not at the saved progress.",
+                WHITE,
+                before.getPixel(RECREATE_MOVER_LEFT_X, MOVER_ROW_Y)
+            )
+            val readsBefore = PAGXScene.assetReadCount()
+
+            scenario.recreate()
+
+            var restored: PAGXRecreateTestActivity? = null
+            scenario.onActivity { restored = it }
+            awaitFirstFrames(restored!!, RECREATE_FIRST_FRAMES)
+
+            // The scroll offset and the timeline state come back without the host writing them.
+            assertEquals(
+                "The scroll offset was not restored.",
+                RECREATE_OFFSET,
+                awaitContentScrollY(restored!!.scrollIsland, RECREATE_OFFSET)
+            )
+            assertEquals(
+                "The timeline progress was not restored.",
+                RECREATE_PROGRESS,
+                restored!!.motionIsland.progress,
+                0.01
+            )
+            val after = awaitPixel(
+                restored!!.motionIsland, MOTION_WIDTH, MOTION_HEIGHT,
+                RECREATE_MOVER_X + 1, MOVER_ROW_Y, RED
+            )
+            // A restored paused timeline stays where it was instead of playing on its own.
+            Thread.sleep(FREEZE_WAIT_MS)
+            val later = awaitTextureContent(restored!!.motionIsland, MOTION_WIDTH, MOTION_HEIGHT)
+            assertBitmapsClose(after, later)
+            assertEquals(
+                "The value written again by the host is not shown.",
+                WHITE,
+                later.getPixel(DOT_X, DOT_Y)
+            )
+            assertEquals(
+                "The asset bytes were read from the file again.",
+                readsBefore,
+                PAGXScene.assetReadCount()
+            )
+        }
+    }
+
+    /**
+     * Waits until the activity has delivered the given number of first frames.
+     */
+    private fun awaitFirstFrames(activity: PAGXRecreateTestActivity, expected: Int) {
+        val deadline = System.currentTimeMillis() + 10000
+        while (System.currentTimeMillis() < deadline) {
+            if (activity.firstFrameCount.get() >= expected) {
+                return
+            }
+            Thread.sleep(50)
+        }
+        throw AssertionError("Only ${activity.firstFrameCount.get()} of $expected first frames arrived.")
+    }
+
+    private fun tallSpec(): PAGXSpec {
+        return PAGXSpec(
+            asset = "tall.pag",
+            fallback = listOf(
+                PAGXFallbackSlice("tall.png", 0f, 0f, TALL_WIDTH.toFloat(), TALL_HEIGHT.toFloat())
+            ),
+            size = PAGXSize(TALL_WIDTH.toFloat(), TALL_HEIGHT.toFloat()),
+            hotspots = listOf(
+                PAGXHotspotRect("hs_top", 20f, TALL_TOP_HOTSPOT_TOP, 335f, TALL_HOTSPOT_HEIGHT),
+                PAGXHotspotRect("hs_mid", 20f, TALL_MID_HOTSPOT_TOP, 335f, TALL_HOTSPOT_HEIGHT),
+                PAGXHotspotRect("hs_bottom", 20f, TALL_BOTTOM_HOTSPOT_TOP, 335f, TALL_HOTSPOT_HEIGHT)
+            ),
+            slots = listOf(
+                PAGXSlotRect(
+                    TALL_SLOT_ID,
+                    TALL_SLOT_NAME,
+                    TALL_SLOT_X,
+                    TALL_SLOT_Y,
+                    TALL_SLOT_WIDTH,
+                    TALL_SLOT_HEIGHT
+                )
+            )
+        )
+    }
+
+    /**
+     * Returns the height of the window the view is attached to.
+     */
+    private fun awaitRootHeight(view: PAGXView): Int {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val deadline = System.currentTimeMillis() + 5000
+        var height = 0
+        while (System.currentTimeMillis() < deadline) {
+            instrumentation.runOnMainSync { height = view.rootView.height }
+            if (height > 0) {
+                return height
+            }
+            Thread.sleep(50)
+        }
+        throw AssertionError("The window never got a height.")
+    }
+
+    /**
+     * Checks that no render surface of the view is taller than the given limit. A surface that is
+     * not shown never gets a texture, so it is left out.
+     */
+    private fun assertNoSurfaceTallerThan(view: PAGXView, limit: Int) {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        instrumentation.runOnMainSync {
+            val surfaces = ArrayList<TextureView>()
+            collectTextureViews(view, surfaces)
+            val shown = surfaces.filter { it.visibility == View.VISIBLE }
+            assertFalse("The view has no render surface.", shown.isEmpty())
+            for (surface in shown) {
+                assertTrue(
+                    "A render surface is ${surface.height} pixels tall, the limit is $limit.",
+                    surface.height <= limit
+                )
+            }
+        }
+    }
+
+    private fun collectTextureViews(view: View, surfaces: MutableList<TextureView>) {
+        if (view is TextureView) {
+            surfaces.add(view)
+        }
+        if (view is ViewGroup) {
+            for (index in 0 until view.childCount) {
+                collectTextureViews(view.getChildAt(index), surfaces)
+            }
+        }
+    }
+
+    private fun liveStripIndexes(view: PAGXView): List<Int> {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val holder = arrayOfNulls<List<Int>>(1)
+        instrumentation.runOnMainSync { holder[0] = awaitLiveStripIndexes(view) }
+        return holder[0]!!
+    }
+
+    /**
+     * Waits until the strip covers a window of the given height.
+     */
+    private fun awaitStripHeight(view: PAGXView, index: Int): Int {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val deadline = System.currentTimeMillis() + 5000
+        var height = 0
+        while (System.currentTimeMillis() < deadline) {
+            instrumentation.runOnMainSync {
+                val strip = view.strips.firstOrNull { it.index == index && it.ready }
+                height = strip?.textureView?.height ?: 0
+            }
+            if (height > 0) {
+                return height
+            }
+            Thread.sleep(50)
+        }
+        return height
+    }
+
+    /**
+     * Checks that a strip shows the bands of the window it stands for: every band of the sample has
+     * its own color, so a strip that shows another window or no content at all is recognizable.
+     */
+    private fun assertTallStripShowsItsWindow(
+        view: PAGXView,
+        index: Int,
+        stripHeight: Int,
+        scale: Float
+    ) {
+        val bandHeight = (TALL_BAND_HEIGHT * scale).toInt()
+        val deadline = System.currentTimeMillis() + 5000
+        var last = "no content"
+        while (System.currentTimeMillis() < deadline) {
+            val strip = awaitStripBitmapOrNull(view, index)
+            if (strip != null) {
+                var matches = true
+                for (y in 0 until strip.height step bandHeight / 2) {
+                    val contentY = index * stripHeight + y
+                    if (contentY >= TALL_VIEW_HEIGHT) {
+                        break
+                    }
+                    val band = contentY / bandHeight
+                    val expected = tallBandColor(band)
+                    val actual = strip.getPixel(TALL_BAND_SAMPLE_X, y)
+                    if (actual != expected) {
+                        last = "row $y of strip $index is ${Integer.toHexString(actual)}, " +
+                            "expected ${Integer.toHexString(expected)}"
+                        matches = false
+                        break
+                    }
+                }
+                if (matches) {
+                    return
+                }
+            }
+            Thread.sleep(50)
+        }
+        throw AssertionError("Strip $index never showed its own window: $last.")
+    }
+
+    private fun tallBandColor(band: Int): Int {
+        return TALL_BAND_COLORS[band % TALL_BAND_COLORS.size]
+    }
+
+    /**
+     * Measures the distance between the marker drawn by the scene and the slot view placed above
+     * it inside a strip of the given height.
+     */
+    private fun assertTallMarkerSlotDistance(
+        strip: Bitmap,
+        index: Int,
+        slotView: View,
+        stripHeight: Int,
+        scale: Float
+    ) {
+        val markerRow = firstRowWithColor(strip, TALL_MARKER_SAMPLE_X, MARKER_COLOR)
+        if (markerRow < 0) {
+            return
+        }
+        val markerTop = index * stripHeight + markerRow
+        val slotTop = slotRectOf(slotView).top
+        assertEquals(
+            "The slot view and the rendered content moved apart.",
+            TALL_MARKER_HEIGHT * scale,
+            (slotTop - markerTop).toFloat(),
+            1f
+        )
     }
 
     private fun motionSpec(): PAGXSpec {

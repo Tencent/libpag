@@ -34,6 +34,67 @@
 
 namespace {
 
+constexpr NSUInteger ByteCacheLimit = 8 * 1024 * 1024;
+
+NSMutableArray<NSString*>* ByteCacheOrder() {
+  static NSMutableArray<NSString*>* order = nil;
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    order = [NSMutableArray array];
+  });
+  return order;
+}
+
+NSMutableDictionary<NSString*, NSData*>* ByteCache() {
+  static NSMutableDictionary<NSString*, NSData*>* cache = nil;
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    cache = [NSMutableDictionary dictionary];
+  });
+  return cache;
+}
+
+NSInteger gAssetReads = 0;
+
+// Keeps the bytes of bundle resources in a process-wide cache in least recently used order, so
+// rebuilding a view does not read the file again. The scenes themselves are never shared.
+NSData* ReadResourceData(NSURL* url) {
+  NSString* key = url.path;
+  if (key == nil) {
+    return nil;
+  }
+  @synchronized(ByteCache()) {
+    NSData* cached = ByteCache()[key];
+    if (cached != nil) {
+      [ByteCacheOrder() removeObject:key];
+      [ByteCacheOrder() addObject:key];
+      return cached;
+    }
+  }
+  NSData* data = [NSData dataWithContentsOfURL:url];
+  if (data == nil) {
+    return nil;
+  }
+  @synchronized(ByteCache()) {
+    gAssetReads++;
+    if (data.length <= ByteCacheLimit) {
+      ByteCache()[key] = data;
+      [ByteCacheOrder() addObject:key];
+      NSUInteger total = 0;
+      for (NSString* path in ByteCacheOrder()) {
+        total += ByteCache()[path].length;
+      }
+      while (total > ByteCacheLimit && ByteCacheOrder().count > 0) {
+        NSString* eldest = ByteCacheOrder().firstObject;
+        total -= ByteCache()[eldest].length;
+        [ByteCache() removeObjectForKey:eldest];
+        [ByteCacheOrder() removeObjectAtIndex:0];
+      }
+    }
+  }
+  return data;
+}
+
 void RunOnRenderQueue(dispatch_block_t block) {
   auto& runtime = pagx::PAGXRuntime::Get();
   if (runtime.isRenderQueue()) {
@@ -130,8 +191,14 @@ pagx::LayerRole ToLayerRole(PAGXLayerRole role) {
   if (url == nil) {
     return nil;
   }
-  auto data = [NSData dataWithContentsOfURL:url];
+  auto data = ReadResourceData(url);
   return [self sceneWithData:data];
+}
+
++ (NSInteger)testAssetReadCount {
+  @synchronized(ByteCache()) {
+    return gAssetReads;
+  }
 }
 
 - (instancetype)initWithDocument:(std::shared_ptr<pagx::PAGXDocument>)document {
