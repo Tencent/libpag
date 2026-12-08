@@ -9836,13 +9836,69 @@ CLI_TEST(PAGXHtmlTest, ConicGradientStartAngleAnimationIsNotExported) {
   auto doc = pagx::PAGXImporter::FromXML(xml);
   ASSERT_NE(doc, nullptr);
   pagx::HTMLExportOptions options;
+  testing::internal::CaptureStderr();
   auto animated = ConvertToHTML(doc, options, true);
+  const auto warning = testing::internal::GetCapturedStderr();
   ASSERT_FALSE(animated.empty());
   auto still = ConvertToHTML(doc, options, false);
   ASSERT_FALSE(still.empty());
   EXPECT_EQ(animated.find("@keyframes"), std::string::npos) << animated;
   EXPECT_EQ(animated.find("animation:"), std::string::npos) << animated;
   EXPECT_EQ(animated, still);
+
+  // A channel with no CSS mapping is reported instead of vanishing without a word.
+  EXPECT_NE(warning.find("animation 'spin'"), std::string::npos) << warning;
+  EXPECT_NE(warning.find("target 'cone'"), std::string::npos) << warning;
+  EXPECT_NE(warning.find("no channel of this animation can be expressed"), std::string::npos)
+      << warning;
+
+  std::string error;
+  EXPECT_NE(pagx::HTMLExporter::ToData(*doc, options, true, &error), nullptr);
+  EXPECT_TRUE(error.empty()) << error;
+}
+
+// The same support boundary covers DiamondGradient: its geometry has no CSS form either, so its
+// channel is warned about rather than dropped without a word.
+CLI_TEST(PAGXHtmlTest, DiamondGradientChannelAnimationIsNotExported) {
+  const char* xml = R"(<pagx width="120" height="120">
+    <Layer width="120" height="120">
+      <Rectangle position="60,60" size="120,120"/>
+      <Fill>
+        <DiamondGradient id="diamond" center="0.5,0.5" radius="1">
+          <ColorStop offset="0" color="#F59E0B"/>
+          <ColorStop offset="1" color="#8B5CF6"/>
+        </DiamondGradient>
+      </Fill>
+    </Layer>
+    <Animations>
+      <Animation id="moveDiamond" duration="60" frameRate="60" loop="loop">
+        <Object target="diamond">
+          <Channel name="center.x" type="float">
+            <Key time="0" value="0.5" interpolation="linear"/>
+            <Key time="60" value="0.8"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+
+  auto doc = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_NE(doc, nullptr);
+  pagx::HTMLExportOptions options;
+  testing::internal::CaptureStderr();
+  auto animated = ConvertToHTML(doc, options, true);
+  const auto warning = testing::internal::GetCapturedStderr();
+  ASSERT_FALSE(animated.empty());
+  auto still = ConvertToHTML(doc, options, false);
+  ASSERT_FALSE(still.empty());
+  EXPECT_EQ(animated.find("@keyframes"), std::string::npos) << animated;
+  EXPECT_EQ(animated.find("animation:"), std::string::npos) << animated;
+  EXPECT_EQ(animated, still);
+
+  EXPECT_NE(warning.find("animation 'moveDiamond'"), std::string::npos) << warning;
+  EXPECT_NE(warning.find("target 'diamond'"), std::string::npos) << warning;
+  EXPECT_NE(warning.find("no channel of this animation can be expressed"), std::string::npos)
+      << warning;
 
   std::string error;
   EXPECT_NE(pagx::HTMLExporter::ToData(*doc, options, true, &error), nullptr);
@@ -9870,6 +9926,115 @@ static std::string RemoveAnimation(const std::string& xml, const std::string& an
   }
   return xml.substr(0, start) + xml.substr(end);
 }
+
+// Mirrors TargetChannelRole so a role added to the enum without a table row fails the coverage
+// test below. Keeping the list here is the point: the enum itself cannot be iterated.
+static constexpr pagx::html_animation::TargetChannelRole kAllChannelRoles[] = {
+    pagx::html_animation::TargetChannelRole::Opacity,
+    pagx::html_animation::TargetChannelRole::LayerX,
+    pagx::html_animation::TargetChannelRole::LayerY,
+    pagx::html_animation::TargetChannelRole::LayerMatrix,
+    pagx::html_animation::TargetChannelRole::LayerVisibility,
+    pagx::html_animation::TargetChannelRole::GeometryWidth,
+    pagx::html_animation::TargetChannelRole::RectangleRoundness,
+    pagx::html_animation::TargetChannelRole::TrimEnd,
+    pagx::html_animation::TargetChannelRole::TrimStart,
+    pagx::html_animation::TargetChannelRole::RepeaterRotation,
+    pagx::html_animation::TargetChannelRole::RepeaterCopies,
+    pagx::html_animation::TargetChannelRole::RepeaterStartAlpha,
+    pagx::html_animation::TargetChannelRole::RepeaterEndAlpha,
+    pagx::html_animation::TargetChannelRole::RepeaterOffset,
+    pagx::html_animation::TargetChannelRole::RepeaterPositionX,
+    pagx::html_animation::TargetChannelRole::RepeaterPositionY,
+    pagx::html_animation::TargetChannelRole::RepeaterScaleX,
+    pagx::html_animation::TargetChannelRole::RepeaterScaleY,
+    pagx::html_animation::TargetChannelRole::RepeaterAnchorX,
+    pagx::html_animation::TargetChannelRole::RepeaterAnchorY,
+    pagx::html_animation::TargetChannelRole::TextAnchorX,
+    pagx::html_animation::TargetChannelRole::TextAnchorY,
+    pagx::html_animation::TargetChannelRole::RangeSelectorStart,
+    pagx::html_animation::TargetChannelRole::RangeSelectorEnd,
+    pagx::html_animation::TargetChannelRole::RangeSelectorOffset,
+    pagx::html_animation::TargetChannelRole::GroupPosX,
+    pagx::html_animation::TargetChannelRole::GroupPosY,
+    pagx::html_animation::TargetChannelRole::Rotation,
+    pagx::html_animation::TargetChannelRole::ScaleX,
+    pagx::html_animation::TargetChannelRole::ScaleY,
+    pagx::html_animation::TargetChannelRole::AnchorX,
+    pagx::html_animation::TargetChannelRole::AnchorY,
+    pagx::html_animation::TargetChannelRole::Skew,
+    pagx::html_animation::TargetChannelRole::SkewAxis,
+    pagx::html_animation::TargetChannelRole::FillColor,
+    pagx::html_animation::TargetChannelRole::FillAlpha,
+    pagx::html_animation::TargetChannelRole::StrokeColor,
+    pagx::html_animation::TargetChannelRole::StrokeAlpha,
+    pagx::html_animation::TargetChannelRole::StrokeWidth,
+    pagx::html_animation::TargetChannelRole::StrokeDashOffset,
+    pagx::html_animation::TargetChannelRole::StrokeMiterLimit,
+    pagx::html_animation::TargetChannelRole::SolidColorValue,
+    pagx::html_animation::TargetChannelRole::FilterBlurX,
+    pagx::html_animation::TargetChannelRole::FilterBlurY,
+    pagx::html_animation::TargetChannelRole::FilterOffsetX,
+    pagx::html_animation::TargetChannelRole::FilterOffsetY,
+    pagx::html_animation::TargetChannelRole::FilterColor,
+    pagx::html_animation::TargetChannelRole::FilterFloodColor,
+    pagx::html_animation::TargetChannelRole::PolystarPointCount,
+    pagx::html_animation::TargetChannelRole::PolystarOuterRadius,
+    pagx::html_animation::TargetChannelRole::PolystarInnerRadius,
+    pagx::html_animation::TargetChannelRole::PolystarOuterRoundness,
+    pagx::html_animation::TargetChannelRole::PolystarInnerRoundness,
+    pagx::html_animation::TargetChannelRole::PolystarRotation,
+    pagx::html_animation::TargetChannelRole::PolystarPositionX,
+    pagx::html_animation::TargetChannelRole::PolystarPositionY,
+    pagx::html_animation::TargetChannelRole::GeometryHeight,
+    pagx::html_animation::TargetChannelRole::GeometryPosX,
+    pagx::html_animation::TargetChannelRole::GeometryPosY,
+    pagx::html_animation::TargetChannelRole::TrimOffset,
+    pagx::html_animation::TargetChannelRole::GradientStartX,
+    pagx::html_animation::TargetChannelRole::GradientStartY,
+    pagx::html_animation::TargetChannelRole::GradientEndX,
+    pagx::html_animation::TargetChannelRole::GradientEndY,
+    pagx::html_animation::TargetChannelRole::GradientCenterX,
+    pagx::html_animation::TargetChannelRole::GradientCenterY,
+    pagx::html_animation::TargetChannelRole::GradientRadius,
+    pagx::html_animation::TargetChannelRole::StopColor,
+    pagx::html_animation::TargetChannelRole::TextFauxBold,
+    pagx::html_animation::TargetChannelRole::TextFauxItalic,
+    pagx::html_animation::TargetChannelRole::TextFontFamily,
+    pagx::html_animation::TargetChannelRole::TextFontStyle,
+    pagx::html_animation::TargetChannelRole::ModifierPosX,
+    pagx::html_animation::TargetChannelRole::ModifierPosY,
+    pagx::html_animation::TargetChannelRole::ModifierRotation,
+    pagx::html_animation::TargetChannelRole::ModifierScaleX,
+    pagx::html_animation::TargetChannelRole::ModifierScaleY,
+    pagx::html_animation::TargetChannelRole::ModifierSkew,
+    pagx::html_animation::TargetChannelRole::ModifierSkewAxis,
+    pagx::html_animation::TargetChannelRole::ModifierAnchorX,
+    pagx::html_animation::TargetChannelRole::ModifierAnchorY,
+    pagx::html_animation::TargetChannelRole::ModifierAlpha,
+    pagx::html_animation::TargetChannelRole::ModifierFillColor,
+    pagx::html_animation::TargetChannelRole::ModifierStrokeColor,
+    pagx::html_animation::TargetChannelRole::ModifierStrokeWidth,
+    pagx::html_animation::TargetChannelRole::ShadowOffsetX,
+    pagx::html_animation::TargetChannelRole::ShadowOffsetY,
+    pagx::html_animation::TargetChannelRole::ShadowColor,
+    pagx::html_animation::TargetChannelRole::ShadowSpread,
+    pagx::html_animation::TargetChannelRole::RangeEaseIn,
+    pagx::html_animation::TargetChannelRole::RangeEaseOut,
+    pagx::html_animation::TargetChannelRole::RangeWeight,
+    pagx::html_animation::TargetChannelRole::LayerBlendMode,
+    pagx::html_animation::TargetChannelRole::LayerSkewX,
+    pagx::html_animation::TargetChannelRole::LayerSkewY,
+    pagx::html_animation::TargetChannelRole::RoundCornerRadius,
+    pagx::html_animation::TargetChannelRole::AnchorZ,
+    pagx::html_animation::TargetChannelRole::LayerRotationX,
+    pagx::html_animation::TargetChannelRole::LayerRotationY,
+    pagx::html_animation::TargetChannelRole::LayerZ,
+    pagx::html_animation::TargetChannelRole::LayerPerspective,
+    pagx::html_animation::TargetChannelRole::LayerMatrix3D,
+    pagx::html_animation::TargetChannelRole::FontSize,
+    pagx::html_animation::TargetChannelRole::LetterSpacing,
+};
 
 // One node per NodeType the binding table can name. Rows whose binder requires state get it here: a
 // separate trim at its default window, and a SolidColor wired to a Fill. Every other row binds from
@@ -10288,6 +10453,103 @@ CLI_TEST(PAGXHtmlTest, SkippedLongerAnimationDoesNotStretchTheWindow) {
 
   EXPECT_NE(warning.find("animation 'secondBadFont'"), std::string::npos) << warning;
   EXPECT_EQ(CountOccurrences(warning, "HTMLExporter: warning:"), 1u) << warning;
+}
+
+// A skipped animation also loses its claim on the rule order: it used to keep the merge group's
+// last mount index, which pushed that group's rules behind a later mount. The filtered group is
+// re-ordered before anything is emitted, so the output matches the document without it.
+CLI_TEST(PAGXHtmlTest, SkippedAnimationDoesNotReorderTheSurvivingRules) {
+  const char* xml = R"(<pagx width="320" height="200">
+    <Layer>
+      <Text id="mixed" text="AB" fontFamily="Arial" fontStyle="Bold" fontSize="20"
+            position="40,100"/>
+      <TextModifier id="mod" position="0,-12" fillColor="#9333EA">
+        <RangeSelector id="sel" shape="rampUp" start="0" end="1"/>
+      </TextModifier>
+      <Fill color="#BE123C"/>
+    </Layer>
+    <Layer id="box" left="200" top="100" width="40" height="40">
+      <Rectangle width="40" height="40"/>
+      <Fill color="#0891B2"/>
+    </Layer>
+    <Animations>
+      <Animation id="firstMove" duration="60" frameRate="60" loop="once">
+        <Object target="mixed">
+          <Channel name="fontSize" type="float">
+            <Key time="0" value="20" interpolation="linear"/>
+            <Key time="30" value="40"/>
+          </Channel>
+        </Object>
+      </Animation>
+      <Animation id="boxMove" duration="60" frameRate="24" loop="once">
+        <Object target="box">
+          <Channel name="x" type="float">
+            <Key time="0" value="200" interpolation="linear"/>
+            <Key time="60" value="240"/>
+          </Channel>
+        </Object>
+      </Animation>
+      <Animation id="secondBadFont" duration="60" frameRate="60" loop="once">
+        <Object target="mixed">
+          <Channel name="fontFamily" type="string">
+            <Key time="0" value="Arial" interpolation="hold"/>
+            <Key time="60" value="Courier"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+  const std::string withoutBadFont = RemoveAnimation(xml, "secondBadFont");
+
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  testing::internal::CaptureStderr();
+  auto skipped = LoadXMLAndConvert(xml, options);
+  const auto warning = testing::internal::GetCapturedStderr();
+  auto reference = LoadXMLAndConvert(withoutBadFont, options);
+  ASSERT_FALSE(skipped.empty());
+  ASSERT_FALSE(reference.empty());
+  EXPECT_EQ(skipped, reference);
+
+  // The skipped animation was the last mount of its group; the surviving rule must still come
+  // before the later Box mount's rule.
+  auto textRule = skipped.find("@keyframes pagx_mixedGlyph0");
+  auto boxRule = skipped.find("@keyframes pagx_box");
+  ASSERT_NE(textRule, std::string::npos) << skipped;
+  ASSERT_NE(boxRule, std::string::npos) << skipped;
+  EXPECT_LT(textRule, boxRule) << skipped;
+
+  EXPECT_NE(warning.find("animation 'secondBadFont'"), std::string::npos) << warning;
+}
+
+// Every role the enum declares must be reachable from a table row, and a role shared by several
+// node types must keep one family. A role with a binder but no row is exactly the dead
+// GradientStartAngle case this test exists to catch.
+CLI_TEST(PAGXHtmlTest, ChannelBindingTableCoversEveryRole) {
+  size_t count = 0;
+  const auto* rules = pagx::html_animation::ChannelBindingRules(&count);
+  ASSERT_NE(rules, nullptr);
+  ASSERT_GT(count, 0u);
+
+  std::unordered_map<int, pagx::html_animation::ChannelFamily> familyByRole = {};
+  for (size_t index = 0; index < count; ++index) {
+    const auto role = static_cast<int>(rules[index].role);
+    auto existing = familyByRole.find(role);
+    if (existing == familyByRole.end()) {
+      familyByRole.emplace(role, rules[index].family);
+    } else {
+      EXPECT_EQ(existing->second, rules[index].family)
+          << "role registered under two families: " << rules[index].channelName;
+    }
+  }
+
+  for (auto role : kAllChannelRoles) {
+    if (role == pagx::html_animation::TargetChannelRole::Unknown) {
+      continue;
+    }
+    EXPECT_EQ(familyByRole.count(static_cast<int>(role)), 1u)
+        << "role " << static_cast<int>(role) << " has no table row";
+  }
 }
 
 }  // namespace pag

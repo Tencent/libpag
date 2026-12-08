@@ -19,7 +19,6 @@
 #pragma once
 
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 #include "pagx/html/animation/HTMLAnimationChannelTypes.h"
 
@@ -42,22 +41,25 @@ namespace html_animation {
  * every other target the bundle of the tag its rule rewrites. `objectsOverride` supplies the objects
  * of an ad-hoc mount instead of the ones the animation declares.
  *
- * `liveSources` receives the animations whose objects still bundle, so the caller can derive the
- * playback window from them instead of from an animation that was skipped.
- *
- * `objectSources` maps each object to the animation that contributed it, which a merged mount needs:
- * when one animation's channel cannot drive a Text, only that animation's objects for that Text are
- * dropped and the other objects still bundle. The dropped contribution is reported here so the
- * warning names the animation that actually failed.
+ * The caller filters unexpressible contributions first (see FilterGroupContributions), so every
+ * object that reaches this function still has a surviving animation.
  */
 std::vector<DomTargetBundle> GroupObjectsIntoDomBundles(
     PAGXDocument& doc, const Animation* anim, HTMLWriterContext& ctx,
     const std::unordered_map<const SolidColor*, const Node*>& solidToPainter,
     const std::unordered_map<const LayerFilter*, const Layer*>& filterToLayer,
     const std::unordered_map<const Path*, Layer*>& maskPathToLayer, size_t mountScope,
-    const std::vector<AnimationObject*>* objectsOverride,
+    const std::vector<AnimationObject*>* objectsOverride);
+
+/**
+ * Drops the objects whose (animation, Text) contribution cannot be expressed, reporting each one
+ * once. It runs before the mount groups are ordered, so a skipped animation changes neither the
+ * playback window nor the rule order of the animations that survive.
+ */
+void FilterGroupContributions(
+    PAGXDocument& doc, HTMLWriterContext& ctx, std::vector<AnimationObject*>& objects,
     const std::unordered_map<const AnimationObject*, const Animation*>& objectSources,
-    std::unordered_set<const Animation*>& liveSources);
+    const Animation* fallback);
 
 /**
  * Merges the bundles that ended up on the same DOM tag, keeping the first bundle as the one that

@@ -454,6 +454,28 @@ void PreparePathTarget(TargetResolver& resolver, Node* targetNode, const Animati
 
 }  // namespace
 
+// True when at least one channel of the object has a CSS mapping on that node type. A channel the
+// binding table does not know has no CSS form, so an object made only of such channels cannot drive
+// its target at all and would otherwise vanish without a word.
+bool HasBindableChannel(const AnimationObject* obj, NodeType nodeType) {
+  for (const auto* ch : obj->channels) {
+    if (ch == nullptr) {
+      continue;
+    }
+    if (LookupChannelBinding(nodeType, ch->name) != nullptr) {
+      return true;
+    }
+    if (nodeType == NodeType::Path) {
+      size_t index = 0;
+      bool isX = false;
+      if (ParsePathPointChannel(ch->name, index, isX)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 void PrepareAnimationTargets(TargetResolver& resolver,
                              const std::vector<const Animation*>& animations) {
   for (auto* anim : animations) {
@@ -465,11 +487,16 @@ void PrepareAnimationTargets(TargetResolver& resolver,
       if (targetNode == nullptr) {
         continue;
       }
+      const auto nType = targetNode->nodeType();
+      if (!HasBindableChannel(obj, nType)) {
+        ReportSkippedAnimationTarget(resolver.ctx, *anim, *targetNode,
+                                     "no channel of this animation can be expressed in CSS");
+        continue;
+      }
       // A layer that fades its children one by one cannot share one opacity for the draws of a
       // single paint: the overlap would lose the extra opacity the second paint adds. Only a channel
       // that actually binds as `opacity` reaches the paints, though: registering an unbound one
       // would drop the layer's authored alpha instead of animating it.
-      auto nType = targetNode->nodeType();
       for (auto* ch : obj->channels) {
         if (ch != nullptr && ch->valueType() == ChannelValueType::Float &&
             LookupChannelRole(nType, ch->name) == TargetChannelRole::Opacity) {

@@ -366,18 +366,12 @@ std::vector<DomTargetBundle> GroupObjectsIntoDomBundles(
     const std::unordered_map<const SolidColor*, const Node*>& solidToPainter,
     const std::unordered_map<const LayerFilter*, const Layer*>& filterToLayer,
     const std::unordered_map<const Path*, Layer*>& maskPathToLayer, size_t mountScope,
-    const std::vector<AnimationObject*>* objectsOverride,
-    const std::unordered_map<const AnimationObject*, const Animation*>& objectSources,
-    std::unordered_set<const Animation*>& liveSources) {
+    const std::vector<AnimationObject*>* objectsOverride) {
   std::vector<DomTargetBundle> bundles;
   std::unordered_map<std::string, size_t> bundleIndex;
   std::set<std::pair<const Animation*, const Text*>> failedContributions = {};
 
   const auto& sourceObjects = objectsOverride != nullptr ? *objectsOverride : anim->objects;
-
-  // First pass: decide which (animation, Text) contributions cannot be expressed, before any of
-  // their objects reach a bundle. Deciding while building would keep whichever objects came first,
-  // which is the partial animation this pass exists to prevent.
   for (auto* obj : sourceObjects) {
     if (obj == nullptr || obj->channels.empty()) {
       continue;
@@ -386,44 +380,6 @@ std::vector<DomTargetBundle> GroupObjectsIntoDomBundles(
     if (targetNode == nullptr) {
       continue;
     }
-    const Animation* source = SourceAnimationOf(objectSources, anim, obj);
-    const Text* layoutOwner = TextOfTarget(ctx, targetNode);
-    if (layoutOwner == nullptr) {
-      continue;
-    }
-    const auto contribution = std::make_pair(source, layoutOwner);
-    if (failedContributions.count(contribution) > 0) {
-      continue;
-    }
-    auto unsupported = ctx.animation.unsupportedLayoutTexts.find(layoutOwner);
-    if (unsupported != ctx.animation.unsupportedLayoutTexts.end() && AnimatesLayoutChannel(obj)) {
-      failedContributions.insert(contribution);
-      ReportSkippedAnimationTarget(ctx, *source, *layoutOwner, unsupported->second);
-      continue;
-    }
-    if (!ComposedChannelsSupported(ctx, obj, targetNode)) {
-      failedContributions.insert(contribution);
-      ReportSkippedAnimationTarget(ctx, *source, *layoutOwner,
-                                   "mixed text animation has unsupported or unordered channels");
-    }
-  }
-
-  // Second pass: build bundles from the objects that survived. A Text whose layout channels the
-  // composed route cannot carry keeps the animations that do not drive them.
-  for (auto* obj : sourceObjects) {
-    if (obj == nullptr || obj->channels.empty()) {
-      continue;
-    }
-    Node* targetNode = ResolveTargetNode(doc, obj->target);
-    if (targetNode == nullptr) {
-      continue;
-    }
-    const Animation* source = SourceAnimationOf(objectSources, anim, obj);
-    const Text* layoutOwner = TextOfTarget(ctx, targetNode);
-    if (layoutOwner != nullptr && failedContributions.count({source, layoutOwner}) > 0) {
-      continue;
-    }
-    liveSources.insert(source);
     const auto nType = targetNode->nodeType();
     bool composedTarget = false;
     AppendGlyphBundles(ctx, obj, targetNode, bundles, composedTarget);
@@ -453,6 +409,57 @@ std::vector<DomTargetBundle> GroupObjectsIntoDomBundles(
     AppendOrMergeBundle(bundles, bundleIndex, ctx, obj, std::move(bundle));
   }
   return bundles;
+}
+
+void FilterGroupContributions(
+    PAGXDocument& doc, HTMLWriterContext& ctx, std::vector<AnimationObject*>& objects,
+    const std::unordered_map<const AnimationObject*, const Animation*>& objectSources,
+    const Animation* fallback) {
+  std::set<std::pair<const Animation*, const Text*>> failedContributions = {};
+  for (auto* obj : objects) {
+    if (obj == nullptr || obj->channels.empty()) {
+      continue;
+    }
+    Node* targetNode = ResolveTargetNode(doc, obj->target);
+    if (targetNode == nullptr) {
+      continue;
+    }
+    const Animation* source = SourceAnimationOf(objectSources, fallback, obj);
+    const Text* layoutOwner = TextOfTarget(ctx, targetNode);
+    if (layoutOwner == nullptr) {
+      continue;
+    }
+    const auto contribution = std::make_pair(source, layoutOwner);
+    if (failedContributions.count(contribution) > 0) {
+      continue;
+    }
+    auto unsupported = ctx.animation.unsupportedLayoutTexts.find(layoutOwner);
+    if (unsupported != ctx.animation.unsupportedLayoutTexts.end() && AnimatesLayoutChannel(obj)) {
+      failedContributions.insert(contribution);
+      ReportSkippedAnimationTarget(ctx, *source, *layoutOwner, unsupported->second);
+      continue;
+    }
+    if (!ComposedChannelsSupported(ctx, obj, targetNode)) {
+      failedContributions.insert(contribution);
+      ReportSkippedAnimationTarget(ctx, *source, *layoutOwner,
+                                   "mixed text animation has unsupported or unordered channels");
+    }
+  }
+  if (failedContributions.empty()) {
+    return;
+  }
+  std::vector<AnimationObject*> kept = {};
+  kept.reserve(objects.size());
+  for (auto* obj : objects) {
+    const Animation* source = SourceAnimationOf(objectSources, fallback, obj);
+    const Text* layoutOwner =
+        TextOfTarget(ctx, obj != nullptr ? ResolveTargetNode(doc, obj->target) : nullptr);
+    if (layoutOwner != nullptr && failedContributions.count({source, layoutOwner}) > 0) {
+      continue;
+    }
+    kept.push_back(obj);
+  }
+  objects = std::move(kept);
 }
 
 // Two targets can share one DOM tag: a RoundCorner points its animation at the shape it rounds, so

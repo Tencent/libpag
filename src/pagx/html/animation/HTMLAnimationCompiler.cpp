@@ -724,21 +724,19 @@ bool JudgeComposedText(CompileContext& c, const MountGroup& group,
   return true;
 }
 
-void CompileMountGroup(CompileContext& c, MountGroup& group) {
-  std::unordered_set<const Animation*> liveSources = {};
-  auto bundles = GroupObjectsIntoDomBundles(c.doc, group.animation, c.ctx, c.solidToPainter,
-                                            c.filterToLayer, c.maskPathToLayer, group.scope,
-                                            &group.objects, group.objectSources, liveSources);
-  MergeBundlesByDomId(bundles);
-  // The window and the rule order belong to the animations that survived, not to the longest one
-  // the merge happened to see: a skipped animation must not stretch another one's playback.
+// The window and the rule order belong to the animations that still have objects, not to the
+// longest one the merge happened to see: a skipped animation must not stretch another one's
+// playback or push its rule later.
+void RecomputeGroupTimeline(MountGroup& group) {
   const Animation* playback = nullptr;
   size_t liveLastMount = 0;
   bool hasLiveMount = false;
-  for (auto* source : liveSources) {
-    if (source == nullptr) {
+  for (auto* obj : group.objects) {
+    auto sourceIt = group.objectSources.find(obj);
+    if (sourceIt == group.objectSources.end() || sourceIt->second == nullptr) {
       continue;
     }
+    const Animation* source = sourceIt->second;
     if (playback == nullptr || source->duration > playback->duration) {
       playback = source;
     }
@@ -755,6 +753,13 @@ void CompileMountGroup(CompileContext& c, MountGroup& group) {
   if (hasLiveMount) {
     group.lastMountIndex = liveLastMount;
   }
+}
+
+void CompileMountGroup(CompileContext& c, const MountGroup& group) {
+  auto bundles =
+      GroupObjectsIntoDomBundles(c.doc, group.animation, c.ctx, c.solidToPainter, c.filterToLayer,
+                                 c.maskPathToLayer, group.scope, &group.objects);
+  MergeBundlesByDomId(bundles);
   for (auto& bundle : bundles) {
     if (bundle.primaryHost == nullptr || bundle.primaryHost->nodeType() != NodeType::Layer) {
       continue;
@@ -892,6 +897,11 @@ std::string CompileAnimation(
                       BuildTagIndex(bodyHtml),
                       BuildAnimatedTagIndex(ctx)};
   auto groups = CollectMountGroups(mounts);
+  for (auto& group : groups) {
+    FilterGroupContributions(c.doc, c.ctx, group.objects, group.objectSources, group.animation);
+    RecomputeGroupTimeline(group);
+  }
+  std::stable_sort(groups.begin(), groups.end(), CompareMountGroupsByLastIndex);
   for (auto& group : groups) {
     CompileMountGroup(c, group);
   }

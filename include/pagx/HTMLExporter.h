@@ -119,6 +119,8 @@ class HTMLExporter {
    *
    * An animation that cannot drive one of its targets is reported as a warning and skipped for
    * that contribution; everything else is exported normally and the call never fails for it.
+   * Gradient geometry animates only for LinearGradient and RadialGradient; a ConicGradient or
+   * DiamondGradient geometry channel is warned about and skipped.
    *
    * Ownership: `document` is passed by non-const reference so the exporter can call applyLayout
    * if needed, but the exporter does not retain any pointer or reference to the document or its
