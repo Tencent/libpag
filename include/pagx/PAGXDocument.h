@@ -44,6 +44,15 @@ class Image;
 class ImagePattern;
 
 /**
+ * One structured parse diagnostic. `line` is the 1-based source line the error refers to, or -1
+ * when the error is document-wide (e.g. a duplicate id with no owning element).
+ */
+struct PAGXDiagnostic {
+  int line = -1;
+  std::string message = {};
+};
+
+/**
  * PAGXDocument is the root container for a PAGX document. It owns the resources, layers, and font
  * configuration of a parsed/authored document, and tracks the live PAGScene instances created from
  * it so post-build edits issued through notifyChange() can be broadcast to each scene. Use
@@ -230,7 +239,7 @@ class PAGXDocument : public Node {
   /**
    * All nodes in the document (owned by the document). Do not push into this vector directly:
    * use makeNode() for new nodes and adoptNodes() to take over nodes from another document — a
-   * direct push leaves the node invisible to ownsNode().
+   * direct push leaves the node's index stale and invisible to ownsNode().
    *
    * Some entries are synthesized wrappers for mounted imports (see isMountedComposition()):
    * they are runtime adapters, not authored resources, and must be skipped when enumerating
@@ -259,6 +268,12 @@ class PAGXDocument : public Node {
    * may still return a usable document when the list contains only warnings.
    */
   std::vector<std::string> errors = {};
+
+  /**
+   * Structured parse diagnostics, parallel to errors. Each importer error is recorded here with
+   * its 1-based source line so editors can place markers without parsing the error strings.
+   */
+  std::vector<PAGXDiagnostic> diagnostics = {};
 
   /**
    * Returns true if any active import directive has not been resolved or mounted. This query does
@@ -489,6 +504,14 @@ class PAGXDocument : public Node {
    * @param node the node to check; null returns false.
    */
   bool ownsNode(const Node* node) const;
+
+  /**
+   * Returns the position of a node in this document's node list, or -1 when the node is not owned
+   * by this document. The index is positional and changes when the node list changes, so callers
+   * must resolve it again after any structural edit instead of caching it.
+   * @param node the node to look up; null returns -1.
+   */
+  int indexOf(const Node* node) const;
 
   NodeType nodeType() const override {
     return NodeType::Document;

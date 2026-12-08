@@ -30,6 +30,7 @@
 #if defined(PAG_BUILD_HTML) || defined(PAG_BUILD_PPT)
 #include "pagx/utils/MemZipWriter.h"
 #endif
+#include "pagx/nodes/Animation.h"
 #include "pagx/nodes/Group.h"
 #include "pagx/nodes/Image.h"
 #include "pagx/nodes/ImagePattern.h"
@@ -706,6 +707,31 @@ bool TextStartsWithRTL(const std::string& utf8Text) {
     // Digits, spaces, and other neutrals: keep scanning.
   }
   return false;
+}
+
+void ReportSkippedAnimationTarget(HTMLWriterContext& ctx, const Animation& animation,
+                                  const Node& target, const std::string& reason) {
+  if (!ctx.animation.reportedAnimationSkips.insert({&animation, &target}).second) {
+    return;
+  }
+  std::cerr << "HTMLExporter: warning: animation '"
+            << (animation.id.empty() ? std::string("<unnamed>") : animation.id)
+            << "' cannot drive target '"
+            << (target.id.empty() ? std::string("<unnamed>") : target.id)
+            << "' and was skipped: " << reason << ". Other animations on that target are kept.\n";
+}
+
+void ReportSkippedAnimationMount(HTMLWriterContext& ctx, const Animation& animation,
+                                 const Node& target, const std::string& reason) {
+  if (!ctx.animation.reportedAnimationSkips.insert({&animation, &target}).second) {
+    return;
+  }
+  std::cerr << "HTMLExporter: warning: animation '"
+            << (animation.id.empty() ? std::string("<unnamed>") : animation.id)
+            << "' cannot drive target '"
+            << (target.id.empty() ? std::string("<unnamed>") : target.id)
+            << "' and was skipped: " << reason
+            << ". The animations sharing this mount are skipped together.\n";
 }
 
 }  // namespace pagx

@@ -42,7 +42,8 @@ enum class HTMLOutputMode {
  * ABI stability: this struct is part of the public API. New optional fields must be appended at
  * the end with sensible defaults so that callers compiled against an older header continue to
  * link and behave correctly. Reordering, removing, or changing the type of an existing field is
- * a breaking change.
+ * a breaking change. An appended field must not rely on the value of the padding the older
+ * layout left behind: a caller compiled against the older header never initialised it.
  */
 struct HTMLExportOptions {
   /**
@@ -132,6 +133,11 @@ class HTMLExporter {
    * visible content, or when `resourceDir` is empty. If `errorMsg` is not null, a human-readable
    * description of the failure is written to `*errorMsg`.
    *
+   * An animation that cannot drive one of its targets is reported as a warning and skipped for
+   * that contribution; everything else is exported normally and the call never fails for it.
+   * Gradient geometry animates only for LinearGradient and RadialGradient; a ConicGradient or
+   * DiamondGradient geometry channel is warned about and skipped.
+   *
    * Ownership: `document` is passed by non-const reference so the exporter can call applyLayout
    * if needed, but the exporter does not retain any pointer or reference to the document or its
    * internal nodes beyond the duration of this call.
@@ -152,14 +158,33 @@ class HTMLExporter {
                             std::vector<std::string>* warnings = nullptr);
 
   /**
+   * Same as above, with an explicit switch for the authored animations. Both `options` and
+   * `exportAnimations` are mandatory here so that no call site can pick this overload by accident;
+   * the overload above always exports a static frame. Animations are off by default across the
+   * exporter, mirroring the importer.
+   *
+   * @param exportAnimations True to turn the document's <Animation> keyframes into CSS `@keyframes`
+   *                         rules and inline `animation` declarations, false for a static frame.
+   * @param warnings Optional pointer to receive recoverable export warnings in emission order.
+   *                 When null, warnings are logged to stderr.
+   * Other parameters and the return value follow the overload above.
+   */
+  static std::string ToHTML(PAGXDocument& document, const std::string& resourceDir,
+                            HTMLOutputMode mode, const Options& options, bool exportAnimations,
+                            std::string* errorMsg = nullptr,
+                            std::vector<std::string>* warnings = nullptr);
+
+  /**
    * Exports a PAGXDocument to an HTML file. Creates parent directories if they do not exist.
    *
    * Implementation note: this method derives the resource directory automatically as
    * `parent_path(filePath) / stem(filePath)` — i.e. a sibling directory of the HTML file whose
    * name matches the HTML file's stem. For example, `filePath = "/tmp/abc.html"` writes
    * auxiliary assets to `/tmp/abc/` and the HTML references them via `<img src="abc/...">`.
-   * Internally this method calls ToHTML with the derived resource directory and writes the
-   * resulting string to disk.
+   *
+   * The assets are staged in `<stem>.tmp/` while the document renders and only moved next to the
+   * html once it succeeded, so a failed export neither leaves a half-written resource folder nor
+   * touches the one the previous export produced.
    *
    * File handling: the output file is opened with std::ios::binary and truncated; if a file
    * already exists at `filePath` it is overwritten without prompting. `filePath` is used
@@ -181,6 +206,15 @@ class HTMLExporter {
    */
   static bool ToFile(PAGXDocument& document, const std::string& filePath,
                      const Options& options = {}, std::string* errorMsg = nullptr,
+                     std::vector<std::string>* warnings = nullptr);
+
+  /**
+   * Same as above, with the animation switch described by the ToHTML overload that takes it. Both
+   * `options` and `exportAnimations` are mandatory here; the overload above always writes a static
+   * frame. Other parameters and the return value follow the overload above.
+   */
+  static bool ToFile(PAGXDocument& document, const std::string& filePath, const Options& options,
+                     bool exportAnimations, std::string* errorMsg = nullptr,
                      std::vector<std::string>* warnings = nullptr);
 
   /**
@@ -209,6 +243,15 @@ class HTMLExporter {
    */
   static std::shared_ptr<Data> ToData(PAGXDocument& document, const Options& options = {},
                                       std::string* errorMsg = nullptr,
+                                      std::vector<std::string>* warnings = nullptr);
+
+  /**
+   * Same as above, with the animation switch described by the ToHTML overload that takes it. Both
+   * `options` and `exportAnimations` are mandatory here; the overload above always packs a static
+   * frame. Other parameters and the return value follow the overload above.
+   */
+  static std::shared_ptr<Data> ToData(PAGXDocument& document, const Options& options,
+                                      bool exportAnimations, std::string* errorMsg = nullptr,
                                       std::vector<std::string>* warnings = nullptr);
 };
 

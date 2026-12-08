@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Tests: a matrix channel on a layer that carries an anchor. The anchor conjugates the affine part
+     of the matrix, so the box grows around its own centre instead of around the layer origin.
+     Target: Layer  Channel: matrix  Type: matrix
+     Ref: - -->
+<pagx width="320" height="200">
+  <Layer left="0" right="0" top="0" bottom="0">
+    <Rectangle left="0" right="0" top="0" bottom="0"/>
+    <Fill color="#F8FAFC"/>
+  </Layer>
+  <Layer id="anchoredMatrix" x="120" y="60" width="80" height="80" anchor="40,40">
+    <Polystar type="polygon" pointCount="4" outerRadius="40" position="40,40"/>
+    <Fill color="#4F46E5"/>
+  </Layer>
+  <Animations>
+    <Animation id="anchoredScale" duration="60" frameRate="60" loop="once">
+      <Object target="anchoredMatrix">
+        <Channel name="matrix" type="matrix">
+          <Key time="0" value="1,0,0,1,120,60" interpolation="linear"/>
+          <Key time="60" value="2,0,0,2,120,60"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+</pagx>

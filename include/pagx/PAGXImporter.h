@@ -36,16 +36,34 @@ class PAGXImporter {
   static std::shared_ptr<PAGXDocument> FromFile(const std::string& filePath);
 
   /**
-   * Parses PAGX XML content and returns a PAGXDocument.
-   * Returns nullptr if parsing fails.
+   * Parses PAGX XML content and returns a PAGXDocument, or nullptr when the bytes cannot be parsed
+   * as XML, the root element is not <pagx>, or structural validation finds invalid layer sources.
+   * Render and export consumers must use this contract so an invalid reference never silently
+   * produces a partial result.
    */
   static std::shared_ptr<PAGXDocument> FromXML(const std::string& xmlContent);
 
   /**
-   * Parses PAGX XML data and returns a PAGXDocument.
-   * Returns nullptr if parsing fails.
+   * Parses PAGX XML data and returns a PAGXDocument. See the string overload for the null contract.
    */
   static std::shared_ptr<PAGXDocument> FromXML(const uint8_t* data, size_t length);
+
+  /**
+   * Parses PAGX XML data for editors: structural validation failures are reported as structured
+   * diagnostics on the returned document instead of turning the result into nullptr. Returns
+   * nullptr only when the bytes cannot be parsed as XML or the root element is not <pagx>. Callers
+   * must inspect PAGXDocument::diagnostics before rendering or exporting the document.
+   */
+  static std::shared_ptr<PAGXDocument> FromXMLWithDiagnostics(const std::string& xmlContent);
+
+  /**
+   * Parses PAGX XML data for editors. See the string overload for the diagnostics contract.
+   */
+  static std::shared_ptr<PAGXDocument> FromXMLWithDiagnostics(const uint8_t* data, size_t length);
+
+ private:
+  static std::shared_ptr<PAGXDocument> ParseXML(const uint8_t* data, size_t length,
+                                                bool structuralErrorsAreFatal);
 };
 
 }  // namespace pagx

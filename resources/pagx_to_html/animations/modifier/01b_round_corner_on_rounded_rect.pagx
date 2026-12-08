@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Tests: RoundCorner.radius on a Rectangle whose authored radius is already non-zero. That bakes a
+     rounded outline into the static path, so the tag is a <path> and the radius has to keep
+     rewriting `d` instead of setting a border-radius the tag cannot use.
+     Target: RoundCorner  Channel: radius  Type: float
+     Ref: - -->
+<pagx width="320" height="200">
+  <Layer left="0" right="0" top="0" bottom="0">
+    <Rectangle left="0" right="0" top="0" bottom="0"/>
+    <Fill color="#F8FAFC"/>
+  </Layer>
+  <Layer left="70" top="60" width="180" height="80">
+    <Rectangle position="90,40" size="180,80"/>
+    <RoundCorner id="cornerRadius" radius="8"/>
+    <Fill color="#B91C1C"/>
+  </Layer>
+  <Animations>
+    <Animation id="roundGrow" duration="60" frameRate="60" loop="once">
+      <Object target="cornerRadius">
+        <Channel name="radius" type="float">
+          <Key time="0" value="8" interpolation="linear"/>
+          <Key time="60" value="30"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+</pagx>

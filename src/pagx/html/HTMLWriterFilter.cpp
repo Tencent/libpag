@@ -46,6 +46,22 @@ namespace pagx {
 
 using pag::FloatNearlyZero;
 
+bool IsCssAnimatableFilter(const LayerFilter* filter) {
+  if (filter == nullptr) {
+    return false;
+  }
+  if (filter->nodeType() == NodeType::BlurFilter) {
+    return true;
+  }
+  if (filter->nodeType() == NodeType::DropShadowFilter) {
+    auto* shadow = static_cast<const DropShadowFilter*>(filter);
+    // `drop-shadow()` paints the source too, so a shadow-only stage has no CSS equivalent, and the
+    // single radius it takes cannot carry separate x/y blur.
+    return shadow->blurX == shadow->blurY && !shadow->shadowOnly;
+  }
+  return false;
+}
+
 // Emits a feColorMatrix that extracts the alpha channel of `currentInput` into a fresh result
 // node, but only if the cached `alphaResult` is stale. Mutates the four pipeline state
 // variables in place (allocating a fresh result name through `si`) and returns the name of the
@@ -467,6 +483,14 @@ std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters
           blurredResult = "iOff" + i;
         }
         _defs->openTag("feFlood");
+        {
+          // A colour channel animates `flood-color` on this element, which CSS can do; the pipeline's
+          // geometry attributes cannot be animated at all.
+          auto floodIt = _ctx->animation.filterFloodIds.find(f);
+          if (floodIt != _ctx->animation.filterFloodIds.end()) {
+            _defs->addAttr("id", floodIt->second);
+          }
+        }
         _defs->addAttr("flood-color", ColorToSVGHex(s->color));
         if (s->color.alpha < 1.0f) {
           _defs->addAttr("flood-opacity", CssFloatToString(s->color.alpha));
@@ -535,6 +559,14 @@ std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters
         std::string i = std::to_string(si++);
         std::string alphaIn = EnsurePipelineAlpha(_defs, si, currentInput, alphaResult, alphaDirty);
         _defs->openTag("feFlood");
+        {
+          // A colour channel animates `flood-color` on this element, which CSS can do; the pipeline's
+          // geometry attributes cannot be animated at all.
+          auto floodIt = _ctx->animation.filterFloodIds.find(f);
+          if (floodIt != _ctx->animation.filterFloodIds.end()) {
+            _defs->addAttr("id", floodIt->second);
+          }
+        }
         _defs->addAttr("flood-color", ColorToSVGHex(bf->color));
         if (bf->color.alpha < 1.0f) {
           _defs->addAttr("flood-opacity", CssFloatToString(bf->color.alpha));
@@ -747,6 +779,42 @@ std::string HTMLWriter::writeMaskCSS(const Layer* mask, MaskType type) {
   css += ";mask-size:" + sizeValue;
   css += ";-webkit-mask-repeat:no-repeat;mask-repeat:no-repeat";
   return css;
+}
+
+std::string HTMLWriter::writeAnimatedMaskDef(const Layer* mask, MaskType type) {
+  std::string id = _ctx->nextId("mask");
+  _defs->openTag("mask");
+  _defs->addAttr("id", id);
+  // userSpaceOnUse on both axes keeps the mask content in the masked element's own coordinate
+  // space, which is the same space its children paint in. The region is that content's own bounds:
+  // a host placed away from the origin paints at local coordinates that can be entirely negative,
+  // so a region anchored on the document rect (or merely widened by a factor) still clips it.
+  _defs->addAttr("maskUnits", "userSpaceOnUse");
+  float minX = std::numeric_limits<float>::max();
+  float minY = std::numeric_limits<float>::max();
+  float maxX = std::numeric_limits<float>::lowest();
+  float maxY = std::numeric_limits<float>::lowest();
+  collectMaskBounds(mask, Matrix::Identity(), minX, minY, maxX, maxY);
+  if (!(minX <= maxX) || !(minY <= maxY)) {
+    // Nothing measurable: fall back to the document rect rather than emitting an empty region.
+    minX = 0.0f;
+    minY = 0.0f;
+    maxX = _ctx->docWidth;
+    maxY = _ctx->docHeight;
+  }
+  // Strokes and soft edges paint slightly outside the geometry bounds.
+  constexpr float kMaskRegionPadding = 2.0f;
+  _defs->addAttr("x", CssFloatToString(minX - kMaskRegionPadding));
+  _defs->addAttr("y", CssFloatToString(minY - kMaskRegionPadding));
+  _defs->addAttr("width", CssFloatToString(maxX - minX + kMaskRegionPadding * 2.0f));
+  _defs->addAttr("height", CssFloatToString(maxY - minY + kMaskRegionPadding * 2.0f));
+  _defs->addAttr("maskContentUnits", "userSpaceOnUse");
+  _defs->addAttr("style", type == MaskType::Luminance ? "mask-type:luminance" : "mask-type:alpha");
+  _defs->closeTagStart();
+  int gradientIndex = 0;
+  writeMaskGeometry(*_defs, mask, {}, type, 1.0f, gradientIndex);
+  _defs->closeTag();
+  return id;
 }
 
 void HTMLWriter::ExpandElementBounds(const Element* element, const Matrix& combined, float& minX,
@@ -976,8 +1044,8 @@ void HTMLWriter::writeMaskElements(HTMLBuilder& out, const std::vector<Element*>
       out.closeTagSelfClosing();
     } else if (e->nodeType() == NodeType::Ellipse) {
       auto el = static_cast<const Ellipse*>(e);
-      auto pos = el->renderPosition();
-      auto sz = el->renderSize();
+      auto pos = _ctx->animationsActive ? el->renderPosition() : el->position;
+      auto sz = _ctx->animationsActive ? el->renderSize() : el->size;
       out.openTag("ellipse");
       if (!tr.empty()) {
         out.addAttr("transform", tr);
@@ -996,6 +1064,19 @@ void HTMLWriter::writeMaskElements(HTMLBuilder& out, const std::vector<Element*>
       std::string d = GetPathSVGString(p);
       if (!d.empty()) {
         out.openTag("path");
+        if (_ctx->animation.maskPaths.count(p) > 0) {
+          // Animated mask geometry needs a target for its CSS keyframes. One mask source can render
+          // once per Composition mount, and every copy needs its own id: a repeated id would make
+          // all instances share the first copy's keyframes and timing.
+          auto idIt = _ctx->animation.elementIds.find(p);
+          if (idIt != _ctx->animation.elementIds.end()) {
+            const std::string& base = idIt->second;
+            size_t use = _ctx->animation.maskPathUseCount[p]++;
+            std::string pathId = use == 0 ? base : base + "__" + std::to_string(use);
+            out.addAttr("id", pathId);
+            _ctx->animation.maskPathIds[{p, _ctx->animation.scope}] = pathId;
+          }
+        }
         if (!tr.empty()) {
           out.addAttr("transform", tr);
         }
@@ -1095,6 +1176,7 @@ void HTMLWriter::writeClipContent(HTMLBuilder& out, const Layer* layer, const Ma
       }
     } else if (e->nodeType() == NodeType::Rectangle) {
       auto r = static_cast<const Rectangle*>(e);
+
       out.openTag("rect");
       if (!tr.empty()) {
         out.addAttr("transform", tr);
@@ -1115,6 +1197,7 @@ void HTMLWriter::writeClipContent(HTMLBuilder& out, const Layer* layer, const Ma
       out.closeTagSelfClosing();
     } else if (e->nodeType() == NodeType::Ellipse) {
       auto el = static_cast<const Ellipse*>(e);
+
       out.openTag("ellipse");
       if (!tr.empty()) {
         out.addAttr("transform", tr);
