@@ -14,16 +14,13 @@
 //  either express or implied. see the license for the specific language governing permissions
 //  and limitations under the license.
 //
-/////////////////////////////////////////////////////////////////////////////////////////////////
+///////////////////////////////////////////////////////////////////////////////////////////////
 
-#pragma once
+import assert from 'node:assert/strict';
+import { hasMatchingSpanBoundaries } from '../src/incremental-apply.ts';
 
-namespace pag {
-/**
- * Clears the shared Metal glyph atlas before independent pixel comparisons. Call after previous
- * CPU rendering tasks finish and before drawing, without holding a device lock. The lock is
- * released before returning. Returns false if the default Metal device cannot be created or locked.
- * This test-only helper is compiled only for the Metal backend.
- */
-bool ResetMetalAtlasForComparison();
-}  // namespace pag
+assert.equal(hasMatchingSpanBoundaries('<Layer id="a">\n  <Fill color="#FF0000"/>\n</Layer>'), true);
+assert.equal(hasMatchingSpanBoundaries('<Layer><Layer></Layer>'), false);
+assert.equal(hasMatchingSpanBoundaries('<Layer title="a>b">\n  <Fill/>\n</Layer>'), true);
+
+console.log('hasMatchingSpanBoundaries: 3 assertions passed');

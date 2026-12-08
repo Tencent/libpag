@@ -20,6 +20,8 @@
 
 #include <emscripten/bind.h>
 #include <deque>
+#include <unordered_map>
+#include "PAGXPlaybackClock.h"
 #include "pag/gpu.h"
 #include "pagx/FontConfig.h"
 #include "pagx/PAGAnimation.h"
@@ -40,7 +42,10 @@ class PAGXView {
 
   void registerFonts(const emscripten::val& fontVal, const emscripten::val& emojiFontVal);
 
-  void loadPAGX(const emscripten::val& pagxData);
+  /**
+   * Returns false if parsing or scene creation fails.
+   */
+  bool loadPAGX(const emscripten::val& pagxData);
 
   void parsePAGX(const emscripten::val& pagxData);
 
@@ -48,7 +53,10 @@ class PAGXView {
 
   bool loadFileData(const std::string& filePath, const emscripten::val& fileData);
 
-  void buildLayers();
+  /**
+   * Returns false if no document is loaded or the scene cannot be created.
+   */
+  bool buildLayers();
 
   void updateSize();
 
@@ -86,17 +94,71 @@ class PAGXView {
   int64_t currentTimeMicros() const;
   int64_t durationMicros() const;
   float frameRate() const;
+  // Returns true when the document has any animated content: a default timeline (even one without
+  // a queryable duration, e.g. a state machine) or any spawned timeline on a composition in the
+  // runtime tree. The playback bar uses this to stay visible in a greyed-out fallback mode rather
+  // than hiding on documents whose animations are all nested.
+  bool hasTimeline() const;
   void setCurrentTimeMicros(int64_t micros);
   void setLoop(bool loop);
   bool isLoop() const;
+
+  // --- Selection (phase 1, read-only canvas<->editor queries) ---
+
+  // Returns the hit-test result for the top-most layer under the surface point, or a null val if
+  // none. The result carries the index and 1-based start line of the *reference* node — i.e. when
+  // the click lands inside a <Layer composition="@X"> instance, they point at that <Layer>
+  // reference rather than at the internal definition node inside <Composition id>. On-screen bounds
+  // come from getNodeBounds() and the end line from getNodeSourceMap().
+  emscripten::val hitTest(float surfaceX, float surfaceY);
+
+  // One-shot export of every node's source span and incrementable channel list, for the editor
+  // to map lines<->index and (phase 2) decide which attr edits can go incremental. Call after
+  // buildLayers(); rebuild on full reload.
+  emscripten::val getNodeSourceMap() const;
+
+  // Returns the current-frame surface bounds {x,y,w,h} of every runtime layer instance built from
+  // nodes[index] — one array entry per instance when the node is referenced by several composition
+  // layers — plus textHeight (the layer's own text layout height in surface pixels, 0 without own
+  // text) so the host overlay can add selection slack without imposing it on every bounds caller.
+  // Returns null if index is out of range or has no runtime layer.
+  emscripten::val getNodeBounds(int index);
+
+  // --- Source-editor validation and incremental edit ---
+
+  /**
+   * Validates a PAGX XML byte buffer without modifying the view's loaded document or scene.
+   *
+   * The browser-side XML parser reports well-formedness. This method reports importer/schema
+   * errors (unknown elements, invalid attribute values, unresolved references, etc.) as an array
+   * of {message, line} objects for Monaco diagnostics.
+   * @param pagxData UTF-8 encoded PAGX XML bytes.
+   * @return JavaScript array of schema diagnostic objects.
+   */
+  emscripten::val validatePAGX(const emscripten::val& pagxData) const;
+
+  // Sets the given channel on nodes[index] from its raw PAGX attribute string and refreshes the
+  // scene in place (reusing Layer handles; layout re-run only when the channel requires it). This
+  // is the fast path for a pure attribute-value edit; structural edits fall back to a full reload.
+  // Returns false when the index is invalid or names a synthesized mount wrapper, the channel is
+  // unknown for the node type, or the string cannot be parsed into the channel's type (caller
+  // should then do a full reparse).
+  bool setNodeChannel(int index, const std::string& channel, const std::string& value);
 
  private:
   void updateContentTransform();
   void applyDisplayTransform();
   void applySceneDisplayOptions();
-  bool ensureWindow();
-  void syncSurfaceSize(int canvasWidth, int canvasHeight);
   void advanceTimelines(double frameStartMs);
+  bool ensureWindow();
+  void resetScene();
+  // Draws the static paths: a cleared canvas before any scene exists, or the default output view
+  // through its intermediate surface.
+  void drawStaticFrame();
+  bool drawOutputView(tgfx::Context* context);
+  void updateFrameScheduling(double frameStartMs);
+  void syncSurfaceSize(int canvasWidth, int canvasHeight);
+  void invalidateLayerInstances();
   void onZoomEnd();
   void updatePerformanceState(double frameDurationMs);
   void updateAdaptiveTileRefinement();
@@ -105,22 +167,11 @@ class PAGXView {
   std::string canvasID = {};
   std::shared_ptr<tgfx::WebGLWindow> window = nullptr;
   std::shared_ptr<tgfx::Surface> tgfxSurface = nullptr;
+  std::shared_ptr<tgfx::Surface> outputSurface = nullptr;
   std::shared_ptr<PAGSurface> pagSurface = nullptr;
   std::shared_ptr<PAGScene> scene = nullptr;
-  std::shared_ptr<PAGTimeline> defaultTimeline = nullptr;
-  // The default timeline downcast to PAGAnimation when it is an animation. The playback value
-  // methods (duration/frameRate/currentTime/setCurrentTime) live on PAGAnimation, not on the
-  // PAGTimeline base, so they are routed through this pointer. Null when there is no default
-  // timeline or it is not an animation.
-  std::shared_ptr<PAGAnimation> defaultAnimation = nullptr;
-  // Playback state maintained by the view itself. The timeline API no longer carries play/pause
-  // state, and PAGComposition::pauseTimeline cannot gate the top-level timeline driven here, so the
-  // view gates advancement on this flag.
-  bool playing = true;
-  // Player-level loop switch that overrides the file's loop mode at cycle boundaries: the engine
-  // still drives in-cycle motion (including PingPong mirroring), but whether a completed cycle
-  // repeats or stops is decided here instead of by the file's LoopMode. Defaults to looping.
-  bool loopEnabled = true;
+  // All playback state (default timeline, fallback clock, play/pause, loop) lives in the clock.
+  PAGXPlaybackClock playbackClock = {};
   std::unique_ptr<tgfx::Recording> lastRecording = nullptr;
   double lastAnimationTimeMs = -1.0;
   int lastSurfaceWidth = 0;
@@ -128,6 +179,9 @@ class PAGXView {
   bool presentImmediately = true;
   float pagxWidth = 0.0f;
   float pagxHeight = 0.0f;
+  // Enabled only after PAGScene validates the paired fields. Documents without them use the full
+  // document for framing and rendering.
+  bool hasOutputView = false;
   float contentScale = 1.0f;
   float contentOffsetX = 0.0f;
   float contentOffsetY = 0.0f;
@@ -136,7 +190,12 @@ class PAGXView {
   float userOffsetY = 0.0f;
   FontConfig fontConfig = {};
   std::shared_ptr<PAGXDocument> document = nullptr;
-
+  // Runtime layer instances grouped by their source Layer node. Rebuilt lazily by getNodeBounds()
+  // instead of walking the whole runtime tree once per hover rAF; invalidated whenever the tree may
+  // have been rebuilt or the document replaced. Bounds are still queried per frame, so animation
+  // and zoom remain live.
+  std::unordered_map<const Node*, std::vector<std::shared_ptr<PAGLayer>>> layerInstances = {};
+  bool layerInstancesCached = false;
   bool useCustomBackgroundColor = false;
   Color customBackgroundColor = {};
 
