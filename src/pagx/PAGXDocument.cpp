@@ -407,6 +407,7 @@ void PAGXDocument::adoptNodes(PAGXDocument& other) {
     // so the check below is a defensive guard that never overwrites an existing HOST mapping.
     if (!node->id.empty() && nodeMap.find(node->id) != nodeMap.end()) {
       errors.push_back("Duplicate node id '" + node->id + "'.");
+      diagnostics.push_back({-1, "Duplicate node id '" + node->id + "'."});
     } else {
       registerNode(node.get(), node->id);
     }
@@ -470,6 +471,7 @@ void PAGXDocument::registerNode(Node* node, const std::string& id) {
   auto it = nodeMap.find(id);
   if (it != nodeMap.end()) {
     errors.push_back("Duplicate node id '" + id + "'.");
+    diagnostics.push_back({-1, "Duplicate node id '" + id + "'."});
   }
   node->id = id;
   nodeMap[id] = node;
@@ -504,6 +506,15 @@ void PAGXDocument::removeNodes(const std::unordered_set<Node*>& toRemove) {
   if (removed) {
     ++nodeRegistryVersion;
   }
+}
+
+int PAGXDocument::indexOf(const Node* node) const {
+  for (size_t i = 0; i < nodes.size(); i++) {
+    if (nodes[i].get() == node) {
+      return static_cast<int>(i);
+    }
+  }
+  return -1;
 }
 
 void PAGXDocument::setNodeId(Node* node, const std::string& id) {
@@ -775,6 +786,7 @@ bool PAGXDocument::loadFileData(const std::string& filePath, std::shared_ptr<Dat
   }
   if (DocumentHasConflictingImportSources(this)) {
     errors.push_back("Layer cannot declare both 'composition' and 'import' sources.");
+    diagnostics.push_back({-1, "Layer cannot declare both 'composition' and 'import' sources."});
     return false;
   }
   std::unordered_set<const PAGXDocument*> sourceVisited = {};
