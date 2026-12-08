@@ -280,6 +280,7 @@ NSString* ActionNameOf(NSString* hotspotId) {
 @property(nonatomic, strong) NSMutableDictionary<NSString*, UIView*>* slotViews;
 @property(nonatomic, strong) NSMutableDictionary<NSString*, NSValue*>* resolvedSlotRects;
 @property(nonatomic, strong) NSMutableSet<NSString*>* warnedSlots;
+@property(nonatomic, strong) NSMutableSet<NSString*>* warnedThemeTokens;
 @property(nonatomic, strong) NSMutableDictionary<NSString*, PAGXViewPendingValue*>* pendingValues;
 @property(nonatomic, strong) NSMutableSet<NSString*>* explicitFields;
 @property(nonatomic, strong) NSMutableDictionary<NSString*, NSString*>* hotspotLabels;
@@ -333,6 +334,7 @@ static NSNumber* _testFreezeProgress = nil;
   _slotViews = [NSMutableDictionary dictionary];
   _resolvedSlotRects = [NSMutableDictionary dictionary];
   _warnedSlots = [NSMutableSet set];
+  _warnedThemeTokens = [NSMutableSet set];
   _pendingValues = [NSMutableDictionary dictionary];
   _explicitFields = [NSMutableSet set];
   _hotspotLabels = [NSMutableDictionary dictionary];
@@ -1965,10 +1967,16 @@ static NSNumber* _testFreezeProgress = nil;
     if ([self.explicitFields containsObject:field]) {
       continue;
     }
-    NSNumber* color = theme.colorsARGB[spec.themeFields[field]];
+    NSString* token = spec.themeFields[field];
+    NSNumber* color = theme.colorsARGB[token];
     if (color != nil) {
       [viewModel setColorARGB:color.unsignedIntValue forName:field];
     } else {
+#if DEBUG
+      if ([self.warnedThemeTokens addObject:token]) {
+        NSLog(@"PAGXView: the theme has no color for the token %@ of the field %@.", token, field);
+      }
+#endif
       [viewModel resetName:field];
     }
   }

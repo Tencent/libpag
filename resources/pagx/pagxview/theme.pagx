@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- An island whose colors are driven by the host theme. Two color properties stand for the
+     tokens of a design system, and a third region keeps the color declared by the document, so a
+     test can tell which regions follow the theme and which do not. The background stays
+     transparent so a test can read the ink color at the center of each region. -->
+<pagx width="180" height="60" viewModel="@vm">
+  <Resources>
+    <ViewModel id="vm">
+      <Property name="themeBrand" type="color" default="#FF8800"/>
+      <Property name="themeAccent" type="color" default="#2D6CDF"/>
+    </ViewModel>
+  </Resources>
+  <Layer id="brand" width="60" height="60">
+    <Rectangle width="60" height="60"/>
+    <Fill id="brandFill" color="#FF8800"/>
+  </Layer>
+  <Layer id="accent" left="60" width="60" height="60">
+    <Rectangle width="60" height="60"/>
+    <Fill id="accentFill" color="#2D6CDF"/>
+  </Layer>
+  <Layer id="fixed" left="120" width="60" height="60">
+    <Rectangle width="60" height="60"/>
+    <Fill id="fixedFill" color="#101010"/>
+  </Layer>
+  <DataBind source="$vm.themeBrand" target="@brandFill" channel="color"/>
+  <DataBind source="$vm.themeAccent" target="@accentFill" channel="color"/>
+</pagx>

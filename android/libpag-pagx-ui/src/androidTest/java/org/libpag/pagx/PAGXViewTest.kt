@@ -19,12 +19,15 @@
 package org.libpag.pagx
 
 import android.app.Instrumentation
+import android.app.UiModeManager
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Rect
+import android.os.Build
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.TextureView
@@ -39,6 +42,7 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.ScrollView
+import androidx.recyclerview.widget.RecyclerView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -1648,6 +1652,320 @@ class PAGXViewTest {
                 )
             )
         }
+    }
+
+    /**
+     * Covers the theme fields of an island: the view takes the color of the token from the theme of
+     * the host, follows a switch to the dark mode without any code of the host, keeps a value the
+     * host wrote itself and falls back to the color of the asset when the theme has no such token.
+     */
+    @Test
+    fun theme_switch() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val firstFrame = CountDownLatch(1)
+        val nightMode = instrumentation.targetContext
+            .getSystemService(Context.UI_MODE_SERVICE) as UiModeManager
+        assertTrue(
+            "Switching the night mode of an application needs Android 12 or later.",
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+        )
+        try {
+            ActivityScenario.launch(PAGXThemeTestActivity::class.java).use { scenario ->
+                var view: PAGXView? = null
+                scenario.onActivity { activity ->
+                    PAGXTheme.viewProvider = { context -> themeFor(context) }
+                    val pagxView = PAGXView(activity)
+                    pagxView.setSpec(PAGXThemeTestActivity.themeSpec())
+                    pagxView.setOnFirstFrameListener { firstFrame.countDown() }
+                    activity.content.addView(
+                        pagxView,
+                        FrameLayout.LayoutParams(
+                            PAGXThemeTestActivity.THEME_WIDTH, PAGXThemeTestActivity.THEME_HEIGHT
+                        )
+                    )
+                    view = pagxView
+                }
+                assertTrue("The first frame was not drawn.", firstFrame.await(10, TimeUnit.SECONDS))
+                val pagxView = view!!
+                // The theme of the host supplies both tokens, and the region no theme field drives
+                // keeps the color of the asset.
+                awaitThemeColor(
+                    pagxView, PAGXThemeTestActivity.LIGHT_BRAND, PAGXThemeTestActivity.LIGHT_ACCENT
+                )
+                awaitPixel(
+                    pagxView, PAGXThemeTestActivity.THEME_WIDTH, PAGXThemeTestActivity.THEME_HEIGHT,
+                    PAGXThemeTestActivity.FIXED_SAMPLE_X, PAGXThemeTestActivity.SAMPLE_Y,
+                    PAGXThemeTestActivity.FIXED_COLOR
+                )
+
+                // A theme that has no color for a token leaves that field at the color of the asset.
+                instrumentation.runOnMainSync {
+                    pagxView.theme = PAGXTheme(
+                        mapOf(
+                            PAGXThemeTestActivity.BRAND_TOKEN to PAGXThemeTestActivity.DARK_BRAND
+                        )
+                    )
+                }
+                awaitThemeColor(
+                    pagxView, PAGXThemeTestActivity.DARK_BRAND,
+                    PAGXThemeTestActivity.DEFAULT_ACCENT
+                )
+                instrumentation.runOnMainSync { pagxView.theme = null }
+                awaitThemeColor(
+                    pagxView, PAGXThemeTestActivity.LIGHT_BRAND, PAGXThemeTestActivity.LIGHT_ACCENT
+                )
+
+                // Switching the application to the dark mode updates the island without any code of
+                // the host.
+                instrumentation.runOnMainSync {
+                    nightMode.setApplicationNightMode(UiModeManager.MODE_NIGHT_YES)
+                }
+                awaitThemeColor(
+                    pagxView, PAGXThemeTestActivity.DARK_BRAND, PAGXThemeTestActivity.DARK_ACCENT
+                )
+
+                // A value the host wrote itself wins over the theme and survives a theme switch.
+                instrumentation.runOnMainSync {
+                    pagxView.setValue(
+                        PAGXKey.color(PAGXThemeTestActivity.BRAND_FIELD),
+                        PAGXThemeTestActivity.EXPLICIT_BRAND
+                    )
+                }
+                awaitThemePixel(
+                    pagxView, PAGXThemeTestActivity.BRAND_SAMPLE_X, PAGXThemeTestActivity.SAMPLE_Y,
+                    PAGXThemeTestActivity.EXPLICIT_BRAND
+                )
+                instrumentation.runOnMainSync {
+                    nightMode.setApplicationNightMode(UiModeManager.MODE_NIGHT_NO)
+                }
+                awaitThemeColor(
+                    pagxView, PAGXThemeTestActivity.EXPLICIT_BRAND,
+                    PAGXThemeTestActivity.LIGHT_ACCENT
+                )
+            }
+        } finally {
+            PAGXTheme.viewProvider = null
+            instrumentation.runOnMainSync {
+                nightMode.setApplicationNightMode(UiModeManager.MODE_NIGHT_NO)
+            }
+        }
+    }
+
+    /**
+     * Covers the islands that only received their spec: the ones inside the items of a list and the
+     * one inside a control of the host follow a theme switch as well.
+     */
+    @Test
+    fun theme_in_list_and_control() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val nightMode = instrumentation.targetContext
+            .getSystemService(Context.UI_MODE_SERVICE) as UiModeManager
+        assertTrue(
+            "Switching the night mode of an application needs Android 12 or later.",
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+        )
+        try {
+            ActivityScenario.launch(PAGXThemeTestActivity::class.java).use { scenario ->
+                var control: PAGXThemeControl? = null
+                var list: RecyclerView? = null
+                scenario.onActivity { activity ->
+                    PAGXTheme.viewProvider = { context -> themeFor(context) }
+                    val themeControl = PAGXThemeControl(activity)
+                    activity.content.addView(
+                        themeControl,
+                        FrameLayout.LayoutParams(
+                            PAGXThemeTestActivity.THEME_WIDTH, PAGXThemeTestActivity.THEME_HEIGHT
+                        )
+                    )
+                    val themeList = createThemeList(activity)
+                    activity.content.addView(
+                        themeList,
+                        FrameLayout.LayoutParams(
+                            PAGXThemeTestActivity.THEME_WIDTH, PAGXThemeTestActivity.LIST_HEIGHT
+                        ).apply { topMargin = PAGXThemeTestActivity.THEME_HEIGHT }
+                    )
+                    control = themeControl
+                    list = themeList
+                }
+                val themeControl = control!!
+                val themeList = list!!
+                awaitThemeColor(
+                    themeControl.island, PAGXThemeTestActivity.LIGHT_BRAND,
+                    PAGXThemeTestActivity.LIGHT_ACCENT
+                )
+                assertTrue(
+                    "The list shows no island.",
+                    awaitThemeIslands(
+                        themeList, PAGXThemeTestActivity.LIGHT_BRAND,
+                        PAGXThemeTestActivity.LIGHT_ACCENT
+                    ) > 0
+                )
+
+                instrumentation.runOnMainSync {
+                    nightMode.setApplicationNightMode(UiModeManager.MODE_NIGHT_YES)
+                }
+                awaitThemeColor(
+                    themeControl.island, PAGXThemeTestActivity.DARK_BRAND,
+                    PAGXThemeTestActivity.DARK_ACCENT
+                )
+                assertTrue(
+                    "The list shows no island.",
+                    awaitThemeIslands(
+                        themeList, PAGXThemeTestActivity.DARK_BRAND,
+                        PAGXThemeTestActivity.DARK_ACCENT
+                    ) > 0
+                )
+
+                // The items that slide in after the switch take the theme as well.
+                instrumentation.runOnMainSync {
+                    themeList.scrollToPosition(PAGXThemeTestActivity.LIST_ITEM_COUNT - 1)
+                }
+                assertTrue(
+                    "The list shows no island.",
+                    awaitThemeIslands(
+                        themeList, PAGXThemeTestActivity.DARK_BRAND,
+                        PAGXThemeTestActivity.DARK_ACCENT
+                    ) > 0
+                )
+            }
+        } finally {
+            PAGXTheme.viewProvider = null
+            instrumentation.runOnMainSync {
+                nightMode.setApplicationNightMode(UiModeManager.MODE_NIGHT_NO)
+            }
+        }
+    }
+
+    /**
+     * Returns the theme the host provides for the given context, the way the generated setup code
+     * reads its colors from the resources of the application.
+     */
+    private fun themeFor(context: Context): PAGXTheme {
+        val night = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        return if (night) {
+            PAGXTheme(
+                mapOf(
+                    PAGXThemeTestActivity.BRAND_TOKEN to PAGXThemeTestActivity.DARK_BRAND,
+                    PAGXThemeTestActivity.ACCENT_TOKEN to PAGXThemeTestActivity.DARK_ACCENT
+                )
+            )
+        } else {
+            PAGXTheme(
+                mapOf(
+                    PAGXThemeTestActivity.BRAND_TOKEN to PAGXThemeTestActivity.LIGHT_BRAND,
+                    PAGXThemeTestActivity.ACCENT_TOKEN to PAGXThemeTestActivity.LIGHT_ACCENT
+                )
+            )
+        }
+    }
+
+    /**
+     * Waits until the two regions driven by theme fields show the given colors.
+     */
+    private fun awaitThemeColor(view: PAGXView, brand: Int, accent: Int) {
+        awaitThemePixel(
+            view, PAGXThemeTestActivity.BRAND_SAMPLE_X, PAGXThemeTestActivity.SAMPLE_Y, brand
+        )
+        awaitThemePixel(
+            view, PAGXThemeTestActivity.ACCENT_SAMPLE_X, PAGXThemeTestActivity.SAMPLE_Y, accent
+        )
+    }
+
+    /**
+     * Waits until the given point of the theme sample shows the given color. A color written at
+     * run time reaches the surface through a float conversion, which can move one channel by one
+     * step, so the channels are compared with a small tolerance.
+     */
+    private fun awaitThemePixel(view: PAGXView, x: Int, y: Int, expected: Int) {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val deadline = System.currentTimeMillis() + 5000
+        var last = 0
+        while (System.currentTimeMillis() < deadline) {
+            val holder = arrayOfNulls<Bitmap>(1)
+            instrumentation.runOnMainSync {
+                holder[0] = readTexture(
+                    view, PAGXThemeTestActivity.THEME_WIDTH, PAGXThemeTestActivity.THEME_HEIGHT
+                )
+            }
+            val bitmap = holder[0]
+            if (bitmap != null && bitmap.width == PAGXThemeTestActivity.THEME_WIDTH &&
+                bitmap.height == PAGXThemeTestActivity.THEME_HEIGHT
+            ) {
+                last = bitmap.getPixel(x, y)
+                if (channelsMatch(last, expected)) {
+                    return
+                }
+            }
+            Thread.sleep(50)
+        }
+        throw AssertionError(
+            "Timed out waiting for pixel ($x, $y) to become ${Integer.toHexString(expected)}, " +
+                "last was ${Integer.toHexString(last)}."
+        )
+    }
+
+    /**
+     * Reports whether two colors differ by no more than one step in every channel.
+     */
+    private fun channelsMatch(actual: Int, expected: Int): Boolean {
+        return abs(Color.red(actual) - Color.red(expected)) <= 1 &&
+            abs(Color.green(actual) - Color.green(expected)) <= 1 &&
+            abs(Color.blue(actual) - Color.blue(expected)) <= 1 &&
+            abs(Color.alpha(actual) - Color.alpha(expected)) <= 1
+    }
+
+    /**
+     * Waits until every island the list shows has the given colors, and reports how many it shows.
+     */
+    private fun awaitThemeIslands(list: RecyclerView, brand: Int, accent: Int): Int {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val deadline = System.currentTimeMillis() + 8000
+        var last = 0
+        while (System.currentTimeMillis() < deadline) {
+            val islands = arrayOfNulls<PAGXView>(list.childCount)
+            instrumentation.runOnMainSync {
+                for (index in 0 until list.childCount) {
+                    val child = list.getChildAt(index)
+                    if (child is PAGXView) {
+                        islands[index] = child
+                    }
+                }
+            }
+            val visible = islands.filterNotNull()
+            last = visible.size
+            if (visible.isNotEmpty() && visible.all { showsThemeColors(it, brand, accent) }) {
+                return visible.size
+            }
+            Thread.sleep(50)
+        }
+        throw AssertionError("The list never showed its islands with the expected theme colors.")
+    }
+
+    /**
+     * Reports whether the island shows the given colors in the regions its theme fields drive.
+     */
+    private fun showsThemeColors(view: PAGXView, brand: Int, accent: Int): Boolean {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val holder = arrayOfNulls<Bitmap>(1)
+        instrumentation.runOnMainSync {
+            holder[0] = readTexture(
+                view, PAGXThemeTestActivity.THEME_WIDTH, PAGXThemeTestActivity.THEME_HEIGHT
+            )
+        }
+        val bitmap = holder[0] ?: return false
+        if (bitmap.width != PAGXThemeTestActivity.THEME_WIDTH ||
+            bitmap.height != PAGXThemeTestActivity.THEME_HEIGHT
+        ) {
+            return false
+        }
+        return channelsMatch(
+            bitmap.getPixel(PAGXThemeTestActivity.BRAND_SAMPLE_X, PAGXThemeTestActivity.SAMPLE_Y),
+            brand
+        ) && channelsMatch(
+            bitmap.getPixel(PAGXThemeTestActivity.ACCENT_SAMPLE_X, PAGXThemeTestActivity.SAMPLE_Y),
+            accent
+        )
     }
 
     /**

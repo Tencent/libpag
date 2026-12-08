@@ -167,6 +167,30 @@ constexpr int ListReusePosition = 29;
 constexpr int ListFlingStep = 240;
 constexpr int ListFlingSteps = 40;
 
+// The theme sample: two regions follow theme fields and one keeps the color of the document.
+constexpr int ThemeWidth = 180;
+constexpr int ThemeHeight = 60;
+constexpr int ThemeBrandSampleX = 30;
+constexpr int ThemeAccentSampleX = 90;
+constexpr int ThemeFixedSampleX = 150;
+constexpr int ThemeSampleY = 30;
+constexpr int ThemeListItemCount = 20;
+constexpr int ThemeListHeight = 200;
+
+NSString* const ThemeBrandField = @"themeBrand";
+NSString* const ThemeAccentField = @"themeAccent";
+NSString* const ThemeBrandToken = @"brand";
+NSString* const ThemeAccentToken = @"accent";
+
+constexpr uint32_t ThemeDefaultBrand = 0xFFFF8800;
+constexpr uint32_t ThemeDefaultAccent = 0xFF2D6CDF;
+constexpr uint32_t ThemeFixedColor = 0xFF101010;
+constexpr uint32_t ThemeLightBrand = 0xFF34C759;
+constexpr uint32_t ThemeLightAccent = 0xFF8E24AA;
+constexpr uint32_t ThemeDarkBrand = 0xFFFF3B30;
+constexpr uint32_t ThemeDarkAccent = 0xFFFDD835;
+constexpr uint32_t ThemeExplicitBrand = 0xFF00FF00;
+
 /**
  * What the mounted render surfaces of a view cost.
  */
@@ -208,6 +232,16 @@ uint32_t BadgeColorForPosition(NSInteger position) {
 
 NSString* LabelForPosition(NSInteger position) {
   return [NSString stringWithFormat:@"item%ld", (long)position];
+}
+
+// The theme a host provides for the given traits, the way the generated setup code reads its
+// colors from the resources of the application.
+PAGXTheme* ThemeForTraits(UITraitCollection* traits) {
+  BOOL dark = traits.userInterfaceStyle == UIUserInterfaceStyleDark;
+  return [[PAGXTheme alloc] initWithColorsARGB:@{
+    ThemeBrandToken : @(dark ? ThemeDarkBrand : ThemeLightBrand),
+    ThemeAccentToken : @(dark ? ThemeDarkAccent : ThemeLightAccent)
+  }];
 }
 
 }  // namespace
@@ -320,6 +354,97 @@ NSString* LabelForPosition(NSInteger position) {
   [self.createdIslands addObject:[NSValue valueWithNonretainedObject:cell.badgeView]];
   self.bindCount++;
   return cell;
+}
+
+@end
+
+/**
+ * One cell of the list the theme tests scroll: a single island that only receives its spec, so it
+ * follows the theme of the host.
+ */
+@interface PAGXThemeCell : UICollectionViewCell
+@property(nonatomic, strong) PAGXView* island;
+@end
+
+@implementation PAGXThemeCell
+
+- (instancetype)initWithFrame:(CGRect)frame {
+  self = [super initWithFrame:frame];
+  if (self) {
+    _island = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, ThemeWidth, ThemeHeight)];
+    _island.contentScaleFactor = 1;
+    [self.contentView addSubview:_island];
+  }
+  return self;
+}
+
+@end
+
+/**
+ * The list the theme tests scroll. It only sets the spec of every island, the way generated code
+ * binds a list template that holds no values of its own.
+ */
+@interface PAGXThemeListHost : NSObject <UICollectionViewDataSource, UICollectionViewDelegate>
+@property(nonatomic, strong) UICollectionView* collectionView;
+@property(nonatomic, strong) PAGXSpec* spec;
+- (instancetype)initWithFrame:(CGRect)frame spec:(PAGXSpec*)spec;
+@end
+
+@implementation PAGXThemeListHost
+
+- (instancetype)initWithFrame:(CGRect)frame spec:(PAGXSpec*)spec {
+  self = [super init];
+  if (self) {
+    _spec = spec;
+    UICollectionViewFlowLayout* layout = [[UICollectionViewFlowLayout alloc] init];
+    layout.itemSize = CGSizeMake(ThemeWidth, ThemeHeight);
+    layout.minimumLineSpacing = 0;
+    _collectionView = [[UICollectionView alloc] initWithFrame:frame
+                                        collectionViewLayout:layout];
+    _collectionView.dataSource = self;
+    _collectionView.delegate = self;
+    [_collectionView registerClass:[PAGXThemeCell class]
+        forCellWithReuseIdentifier:@"cell"];
+  }
+  return self;
+}
+
+- (NSInteger)collectionView:(UICollectionView*)collectionView
+     numberOfItemsInSection:(NSInteger)section {
+  return ThemeListItemCount;
+}
+
+- (UICollectionViewCell*)collectionView:(UICollectionView*)collectionView
+                 cellForItemAtIndexPath:(NSIndexPath*)indexPath {
+  PAGXThemeCell* cell =
+      [collectionView dequeueReusableCellWithReuseIdentifier:@"cell"
+                                                forIndexPath:indexPath];
+  cell.island.spec = self.spec;
+  return cell;
+}
+
+@end
+
+/**
+ * A control of the host that shows an island inside itself. It only sets the spec of the island,
+ * so the island follows the theme through the view provider.
+ */
+@interface PAGXThemeControl : UIView
+@property(nonatomic, strong) PAGXView* island;
+- (instancetype)initWithFrame:(CGRect)frame spec:(PAGXSpec*)spec;
+@end
+
+@implementation PAGXThemeControl
+
+- (instancetype)initWithFrame:(CGRect)frame spec:(PAGXSpec*)spec {
+  self = [super initWithFrame:frame];
+  if (self) {
+    _island = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, ThemeWidth, ThemeHeight)];
+    _island.contentScaleFactor = 1;
+    _island.spec = spec;
+    [self addSubview:_island];
+  }
+  return self;
 }
 
 @end
@@ -1977,6 +2102,26 @@ NSString* LabelForPosition(NSInteger position) {
   ];
 }
 
+- (PAGXSpec*)themeSpec {
+  PAGXFallbackSlice* slice =
+      [[PAGXFallbackSlice alloc] initWithResource:@"theme.png"
+                                             rect:CGRectMake(0, 0, ThemeWidth, ThemeHeight)];
+  return [[PAGXSpec alloc] initWithAsset:@"theme.pag"
+                            subdirectory:nil
+                                  bundle:[NSBundle bundleForClass:[PAGXViewTests class]]
+                                fallback:@[ slice ]
+                                    size:CGSizeMake(ThemeWidth, ThemeHeight)
+                                  scroll:PAGXScrollNone
+                                requires:[NSSet set]
+                                hotspots:@[]
+                                   slots:@[]
+                             themeFields:@{
+                               ThemeBrandField : ThemeBrandToken,
+                               ThemeAccentField : ThemeAccentToken
+                             }
+  ];
+}
+
 - (UIImage*)imageNamed:(NSString*)name {
   NSURL* url = [[NSBundle bundleForClass:[PAGXViewTests class]] URLForResource:name
                                                                     withExtension:@"png"];
@@ -2507,6 +2652,172 @@ destinationBytesPerImage:width * height * 4];
   PAGXListCell* cell = [self cellAtPosition:ListReusePosition inList:list];
   XCTAssertNotNil(cell, @"The list never showed item %d.", ListReusePosition);
   [self assertCellShowsItsValues:cell position:ListReusePosition];
+}
+
+/**
+ * Covers the theme fields of an island: the view takes the color of the token from the theme of
+ * the host, follows a switch to the dark mode without any code of the host, keeps a value the host
+ * wrote itself and falls back to the color of the asset when the theme has no such token.
+ */
+- (void)testThemeSwitch {
+  PAGXTheme.viewProvider = ^PAGXTheme*(UITraitCollection* traits) {
+    return ThemeForTraits(traits);
+  };
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, ThemeWidth, ThemeHeight)];
+  view.contentScaleFactor = 1;
+  view.spec = [self themeSpec];
+  XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+  view.onFirstFrame = ^{
+    [firstFrame fulfill];
+  };
+  [self.hostView addSubview:view];
+  [self waitForExpectations:@[ firstFrame ] timeout:10];
+
+  // The theme of the host supplies both tokens, and the region no theme field drives keeps the
+  // color of the asset.
+  [self awaitThemeColorsInView:view brand:ThemeLightBrand accent:ThemeLightAccent];
+  [self awaitPixelInView:view
+                       x:ThemeFixedSampleX
+                       y:ThemeSampleY
+                     red:0x10
+                   green:0x10
+                    blue:0x10
+                   width:ThemeWidth];
+
+  // A theme that has no color for a token leaves that field at the color of the asset.
+  view.theme = [[PAGXTheme alloc]
+      initWithColorsARGB:@{ThemeBrandToken : @(ThemeDarkBrand)}];
+  [self awaitThemeColorsInView:view brand:ThemeDarkBrand accent:ThemeDefaultAccent];
+  view.theme = nil;
+  [self awaitThemeColorsInView:view brand:ThemeLightBrand accent:ThemeLightAccent];
+
+  // Switching to the dark mode updates the island without any code of the host.
+  self.window.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+  [self awaitThemeColorsInView:view brand:ThemeDarkBrand accent:ThemeDarkAccent];
+
+  // A value the host wrote itself wins over the theme and survives a theme switch.
+  XCTAssertTrue([view setColorARGB:ThemeExplicitBrand forField:ThemeBrandField]);
+  [self awaitPixelInView:view
+                       x:ThemeBrandSampleX
+                       y:ThemeSampleY
+                     red:0x00
+                   green:0xFF
+                    blue:0x00
+                   width:ThemeWidth];
+  self.window.overrideUserInterfaceStyle = UIUserInterfaceStyleLight;
+  [self awaitThemeColorsInView:view brand:ThemeExplicitBrand accent:ThemeLightAccent];
+
+  self.window.overrideUserInterfaceStyle = UIUserInterfaceStyleUnspecified;
+  PAGXTheme.viewProvider = nil;
+}
+
+/**
+ * Covers the islands that only received their spec: the ones inside the items of a list and the one
+ * inside a control of the host follow a theme switch as well.
+ */
+- (void)testThemeInListAndControl {
+  PAGXTheme.viewProvider = ^PAGXTheme*(UITraitCollection* traits) {
+    return ThemeForTraits(traits);
+  };
+  PAGXSpec* spec = [self themeSpec];
+  PAGXThemeControl* control =
+      [[PAGXThemeControl alloc] initWithFrame:CGRectMake(0, 0, ThemeWidth, ThemeHeight) spec:spec];
+  [self.hostView addSubview:control];
+  PAGXThemeListHost* list = [[PAGXThemeListHost alloc]
+      initWithFrame:CGRectMake(0, ThemeHeight, ThemeWidth, ThemeListHeight)
+               spec:spec];
+  [self.hostView addSubview:list.collectionView];
+
+  [self awaitThemeColorsInView:control.island brand:ThemeLightBrand accent:ThemeLightAccent];
+  XCTAssertTrue([self awaitThemeIslandsInList:list brand:ThemeLightBrand
+                                       accent:ThemeLightAccent] > 0,
+                @"The list shows no island.");
+
+  self.window.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+  [self awaitThemeColorsInView:control.island brand:ThemeDarkBrand accent:ThemeDarkAccent];
+  XCTAssertTrue([self awaitThemeIslandsInList:list brand:ThemeDarkBrand
+                                       accent:ThemeDarkAccent] > 0,
+                @"The list shows no island.");
+
+  // The items that slide in after the switch take the theme as well.
+  CGFloat maxOffset = ThemeListItemCount * ThemeHeight - list.collectionView.bounds.size.height;
+  list.collectionView.contentOffset = CGPointMake(0, MAX(0, maxOffset));
+  [list.collectionView setNeedsLayout];
+  [list.collectionView layoutIfNeeded];
+  XCTAssertTrue([self awaitThemeIslandsInList:list brand:ThemeDarkBrand
+                                       accent:ThemeDarkAccent] > 0,
+                @"The list shows no island.");
+
+  self.window.overrideUserInterfaceStyle = UIUserInterfaceStyleUnspecified;
+  PAGXTheme.viewProvider = nil;
+}
+
+/**
+ * Waits until the two regions driven by theme fields of the island show the given colors.
+ */
+- (void)awaitThemeColorsInView:(PAGXView*)view brand:(uint32_t)brand accent:(uint32_t)accent {
+  [self awaitPixelInView:view
+                       x:ThemeBrandSampleX
+                       y:ThemeSampleY
+                     red:static_cast<int>((brand >> 16) & 0xFF)
+                   green:static_cast<int>((brand >> 8) & 0xFF)
+                    blue:static_cast<int>(brand & 0xFF)
+                   width:ThemeWidth];
+  [self awaitPixelInView:view
+                       x:ThemeAccentSampleX
+                       y:ThemeSampleY
+                     red:static_cast<int>((accent >> 16) & 0xFF)
+                   green:static_cast<int>((accent >> 8) & 0xFF)
+                    blue:static_cast<int>(accent & 0xFF)
+                   width:ThemeWidth];
+}
+
+/**
+ * Waits until every island the list shows has the given colors, and reports how many it shows.
+ */
+- (NSInteger)awaitThemeIslandsInList:(PAGXThemeListHost*)list
+                               brand:(uint32_t)brand
+                              accent:(uint32_t)accent {
+  NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:8];
+  NSInteger count = 0;
+  while ([deadline timeIntervalSinceNow] > 0) {
+    NSArray<PAGXThemeCell*>* cells = (NSArray<PAGXThemeCell*>*)list.collectionView.visibleCells;
+    count = static_cast<NSInteger>(cells.count);
+    BOOL settled = count > 0;
+    for (PAGXThemeCell* cell in cells) {
+      if (![self viewShowsThemeColors:cell.island brand:brand accent:accent]) {
+        settled = NO;
+        break;
+      }
+    }
+    if (settled) {
+      return count;
+    }
+    [list.collectionView setNeedsLayout];
+    [list.collectionView layoutIfNeeded];
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+  }
+  return count;
+}
+
+/**
+ * Reports whether the island shows the given colors in the regions its theme fields drive.
+ */
+- (BOOL)viewShowsThemeColors:(PAGXView*)view brand:(uint32_t)brand accent:(uint32_t)accent {
+  NSData* data = [self rgbaFromDrawable:[view testLastDrawable]];
+  if (data.length < static_cast<NSUInteger>(ThemeWidth * ThemeHeight * 4)) {
+    return NO;
+  }
+  const uint8_t* pixels = static_cast<const uint8_t*>(data.bytes);
+  auto brandIndex = (static_cast<size_t>(ThemeSampleY) * ThemeWidth + ThemeBrandSampleX) * 4;
+  auto accentIndex = (static_cast<size_t>(ThemeSampleY) * ThemeWidth + ThemeAccentSampleX) * 4;
+  return abs(static_cast<int>(pixels[brandIndex]) - static_cast<int>((brand >> 16) & 0xFF)) <= 2 &&
+         abs(static_cast<int>(pixels[brandIndex + 1]) - static_cast<int>((brand >> 8) & 0xFF)) <= 2 &&
+         abs(static_cast<int>(pixels[brandIndex + 2]) - static_cast<int>(brand & 0xFF)) <= 2 &&
+         abs(static_cast<int>(pixels[accentIndex]) - static_cast<int>((accent >> 16) & 0xFF)) <= 2 &&
+         abs(static_cast<int>(pixels[accentIndex + 1]) - static_cast<int>((accent >> 8) & 0xFF)) <=
+             2 &&
+         abs(static_cast<int>(pixels[accentIndex + 2]) - static_cast<int>(accent & 0xFF)) <= 2;
 }
 
 /**

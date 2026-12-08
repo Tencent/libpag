@@ -247,6 +247,7 @@ class PAGXView @JvmOverloads constructor(
     private val slotViews = HashMap<String, View>()
     private val resolvedSlotRects = HashMap<String, RectF>()
     private val warnedSlots = HashSet<String>()
+    private val warnedThemeTokens = HashSet<String>()
     private val pendingValues = LinkedHashMap<String, PendingValue>()
     private val explicitFields = HashSet<String>()
     private val hotspotLabels = HashMap<String, String>()
@@ -2136,6 +2137,9 @@ class PAGXView @JvmOverloads constructor(
             if (color != null) {
                 viewModel.setColor(field, color)
             } else {
+                if (isDebuggable() && warnedThemeTokens.add(token)) {
+                    Log.w(TAG, "The theme has no color for the token $token of the field $field.")
+                }
                 viewModel.reset(field)
             }
         }
