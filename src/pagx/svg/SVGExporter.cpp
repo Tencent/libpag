@@ -7064,7 +7064,7 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
 
   bool needsGroup = !BuildLayerMatrix(layer).isIdentity() || layer->alpha < 1.0f ||
                     !layer->id.empty() || !layer->filters.empty() || !layer->styles.empty() ||
-                    hasValidMask(layer) || !layer->customData.empty() ||
+                    hasValidMask(layer) ||
                     layer->blendMode != BlendMode::Normal || scrollRectClip || hasScrollOffset ||
                     animated || !layer->antiAlias;
 
@@ -7339,10 +7339,6 @@ void SVGWriter::writeLayerOuterAttributes(SVGBuilder& out, const Layer* layer) {
     // A composition inlined twice repeats the same layer id; uniquify so the DOM stays valid and a
     // mask / filter reference cannot bind to the wrong instance.
     out.addAttribute("id", _context->uniqueId(layer->id));
-  }
-
-  for (const auto& [key, value] : layer->customData) {
-    out.addAttribute(("data-" + key).c_str(), value);
   }
 
   if (layer->alpha < 1.0f && (layer->groupOpacity || needsLayerIsolation(layer))) {

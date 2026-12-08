@@ -3557,7 +3557,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_CustomData) {
   doc->layers.push_back(layer);
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
-  EXPECT_NE(svg.find("data-foo=\"bar\""), std::string::npos);
+  EXPECT_EQ(svg.find("data-foo"), std::string::npos);
 }
 
 PAGX_TEST(PAGXSVGTest, SVGExport_GradientColorStopAlpha) {
