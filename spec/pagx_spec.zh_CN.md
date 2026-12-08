@@ -12,7 +12,7 @@
 
 - **精简高效**：提供简洁且强大的统一结构，兼顾静态矢量与动画的优化描述，同时预留未来交互和脚本的扩展能力。
 
-- **生态兼容**：可作为 After Effects、Figma、腾讯设计等设计工具的通用交换格式，实现设计资产无缝流转。
+- **生态兼容**：可作为设计与内容工具的通用交换格式，实现设计资产无缝流转。
 
 - **高效部署**：设计资产可一键导出并部署到研发环境，转换为二进制 PAG 格式后获得极高压缩比和运行时性能。
 
@@ -81,7 +81,7 @@ PAGX 是纯 XML 文件（`.pagx`），可引用外部资源文件（图片、视
 **示例**：
 
 ```xml
-<Layer data-name="背景图层" data-figma-id="12:34" data-exported-by="PAGExporter">
+<Layer data-name="背景图层" data-source-id="12:34" data-exported-by="PAGExporter">
     <Rectangle width="100" height="100"/>
     <Fill color="#FF0000"/>
 </Layer>
@@ -508,7 +508,7 @@ PathData 定义可复用的路径数据，供 Path 元素和 TextPath 修改器�
 
 #### 3.3.4 合成（Composition）
 
-合成用于内容复用（类似 After Effects 的 Pre-comp）。
+合成用于内容复用（类似可复用的嵌套合成）。
 
 > [Sample](samples/composition.pagx)
 
@@ -1047,7 +1047,7 @@ M = P * T(translate) * T(anchor.x, anchor.y, anchorZ) * L * T(-anchor.x, -anchor
 
 `anchor` 不是变换优先级链的输入：`matrix3D` / `matrix` / 分量加 `x`/`y`/`z` 先决定 `L` 和 `translate`，`anchor` 只对选中的结果施加一次，也不会让被高优先级屏蔽的 `matrix` 复活。与 `x`/`y`/`z` 的规则相反，非单位的静态 `matrix` / `matrix3D` 不屏蔽 `anchor`，因为 `x`/`y` 加到平移上会重复计数，而 `anchor` 是重新定义支点。注意与 `Group.anchor` 同名不同义：Group 的 `anchor` 从内容位置中减去，线性部分为单位阵时内容仍整体位移 `-anchor`。
 
-**为什么与 PAG / Lottie 的锚点模型不同**：Layer 的局部变换是一个完整矩阵（含平移），PAG/Lottie 的 `anchorPoint` + `position` 是两个独立属性，抽象层不同，所以 `anchor` 不照搬它们的分工。本格式要把支点做成矩阵的不动点、让 `tx`/`ty` 保持纯平移，矩阵关键帧才不会逐帧夹带支点补偿，也才能与 CSS `transform-origin` / Ardot `transformOrigin` 一一对应。换算式：`T(t) · T(a) · L · T(-a)` 等价于 `T(t + a) · L · T(-a)`，即 PAG / `Group` 的 `position = matrix.t + anchor`。两件事要分开看：几何语义上不对齐 PAG，可动画能力反而更贴近 PAG——`anchorPoint` 在 PAG 里本来就是可动画属性，这里的 `anchor.x` / `anchor.y` / `anchor.z` 通道同理。
+**为什么不同于 `anchorPoint` + `position` 的锚点模型**：Layer 的局部变换是一个完整矩阵（含平移），该模型使用两个独立属性，抽象层不同，所以 `anchor` 不照搬它们的分工。本格式要把支点做成矩阵的不动点、让 `tx`/`ty` 保持纯平移，矩阵关键帧才不会逐帧夹带支点补偿，也才能与 CSS `transform-origin` / Ardot `transformOrigin` 一一对应。换算式：`T(t) · T(a) · L · T(-a)` 等价于 `T(t + a) · L · T(-a)`，即 `position = matrix.t + anchor`。两件事要分开看：几何语义上不对齐该模型，可动画能力反而更贴近。
 
 支点不能从姿态反解：任意支点都能配一个平移得到同一个矩阵，只有 `det(I - L) != 0` 时才有唯一解 `a = (I - L)⁻¹ * t`。所以 `anchor` 与 `matrix` / `matrix3D` 互不影响，动画里也各自驱动自己的状态（见附录 D.1）。
 

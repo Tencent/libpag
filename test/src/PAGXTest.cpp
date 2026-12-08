@@ -1631,7 +1631,7 @@ PAGX_TEST(PAGXTest, CustomDataRoundTrip) {
 
   auto rect = doc->makeNode<pagx::Rectangle>();
   rect->size = {100, 80};
-  rect->customData["figma-node"] = "123:456";
+  rect->customData["source-node"] = "123:456";
 
   auto fill = doc->makeNode<pagx::Fill>();
   auto solid = doc->makeNode<pagx::SolidColor>("red");
@@ -1652,7 +1652,7 @@ PAGX_TEST(PAGXTest, CustomDataRoundTrip) {
   EXPECT_NE(xml.find("data-version=\"2.0\""), std::string::npos);
   EXPECT_NE(xml.find("data-layer-role=\"background\""), std::string::npos);
   EXPECT_NE(xml.find("data-export=\"true\""), std::string::npos);
-  EXPECT_NE(xml.find("data-figma-node=\"123:456\""), std::string::npos);
+  EXPECT_NE(xml.find("data-source-node=\"123:456\""), std::string::npos);
   EXPECT_NE(xml.find("data-auto-generated=\"true\""), std::string::npos);
   EXPECT_NE(xml.find("data-source=\"design-token\""), std::string::npos);
 
@@ -1678,7 +1678,7 @@ PAGX_TEST(PAGXTest, CustomDataRoundTrip) {
   auto* rect2 = layer2->contents[0];
   ASSERT_EQ(rect2->nodeType(), pagx::NodeType::Rectangle);
   ASSERT_EQ(rect2->customData.size(), 1u);
-  EXPECT_EQ(rect2->customData.at("figma-node"), "123:456");
+  EXPECT_EQ(rect2->customData.at("source-node"), "123:456");
 
   auto* fill2 = layer2->contents[1];
   ASSERT_EQ(fill2->nodeType(), pagx::NodeType::Fill);
@@ -1738,7 +1738,7 @@ PAGX_TEST(PAGXTest, CustomDataEdgeCases) {
   auto gradient = doc->makeNode<pagx::LinearGradient>("grad1");
   gradient->startPoint = {0, 0};
   gradient->endPoint = {100, 0};
-  gradient->customData["origin"] = "figma";
+  gradient->customData["origin"] = "external";
   auto stop1 = doc->makeNode<pagx::ColorStop>();
   stop1->offset = 0;
   stop1->color = {1, 0, 0, 1};
@@ -1817,7 +1817,7 @@ PAGX_TEST(PAGXTest, CustomDataEdgeCases) {
   auto* grad2 = doc2->findNode<pagx::LinearGradient>("grad1");
   ASSERT_TRUE(grad2 != nullptr);
   ASSERT_EQ(grad2->customData.count("origin"), 1u);
-  EXPECT_EQ(grad2->customData.at("origin"), "figma");
+  EXPECT_EQ(grad2->customData.at("origin"), "external");
 
   // Verify ColorStop customData.
   ASSERT_EQ(grad2->colorStops.size(), 2u);
@@ -1917,7 +1917,7 @@ PAGX_TEST(PAGXTest, CustomDataSVGRootElement) {
   // Verify that data-* attributes on the root <svg> element are parsed into PAGXDocument.
   std::string svg = R"(
     <svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"
-         data-source="figma" data-version="3">
+         data-source="external" data-version="3">
       <rect x="0" y="0" width="50" height="50" fill="red" data-role="bg"/>
     </svg>
   )";
@@ -1927,7 +1927,7 @@ PAGX_TEST(PAGXTest, CustomDataSVGRootElement) {
 
   // Verify document-level customData from root <svg>.
   ASSERT_EQ(doc->customData.count("source"), 1u);
-  EXPECT_EQ(doc->customData.at("source"), "figma");
+  EXPECT_EQ(doc->customData.at("source"), "external");
   ASSERT_EQ(doc->customData.count("version"), 1u);
   EXPECT_EQ(doc->customData.at("version"), "3");
 
@@ -2778,7 +2778,7 @@ PAGX_TEST(PAGXTest, DetachedImageDomainDoesNotLeavePathIndex) {
 PAGX_TEST(PAGXTest, CustomDataKeyValidation) {
   // Valid keys.
   EXPECT_TRUE(pagx::IsValidCustomDataKey("role"));
-  EXPECT_TRUE(pagx::IsValidCustomDataKey("figma-node"));
+  EXPECT_TRUE(pagx::IsValidCustomDataKey("source-node"));
   EXPECT_TRUE(pagx::IsValidCustomDataKey("v2"));
   EXPECT_TRUE(pagx::IsValidCustomDataKey("a"));
   EXPECT_TRUE(pagx::IsValidCustomDataKey("abc-123-def"));

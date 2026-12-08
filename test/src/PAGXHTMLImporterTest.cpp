@@ -9661,7 +9661,7 @@ PAG_TEST(PAGXHTMLImporterTest, ImgSvgDataUriRejectsInvalidMimeAndEncoding) {
 }
 
 PAG_TEST(PAGXHTMLImporterTest, SvgDataUriPrologStrippedFromImportDirective) {
-  // Hand-exported SVG files (Sketch / Figma / Illustrator) open with an `<?xml ... ?>` prolog, and
+  // Hand-exported SVG files from common editors open with an `<?xml ... ?>` prolog, and
   // html-snapshot inlines them verbatim as data URIs. A prolog is only legal at the very start of a
   // document, so keeping one inside the import directive made the exported PAGX unparseable —
   // every command that loads the file failed, including `pagx resolve`, which is the command that

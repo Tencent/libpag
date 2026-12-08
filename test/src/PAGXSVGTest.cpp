@@ -1476,7 +1476,7 @@ PAGX_TEST(PAGXSVGTest, SVGImport_TextPathUnresolvedHref) {
 }
 
 /**
- * Test SVG import: Illustrator-style exports position glyphs with explicit x/y on <tspan>
+ * Test SVG import: common editor exports position glyphs with explicit x/y on <tspan>
  * elements and encode line breaks as a baseline y jump. The importer must split the content
  * into per-line Text nodes at each explicit baseline instead of concatenating everything into
  * one overflowing run.
@@ -1569,7 +1569,7 @@ PAGX_TEST(PAGXSVGTest, SVGImport_TspanRelativeDyLineBreak) {
 }
 
 /**
- * Test SVG import: Illustrator wraps a whole line of positioned character tspans in an outer
+ * Test SVG import: some editors wrap a whole line of positioned character tspans in an outer
  * <tspan> without coordinates. The recursive walk must keep collecting the nested runs and
  * preserve both the wrapped line and the sibling tspans that follow it.
  */
@@ -1635,7 +1635,7 @@ PAGX_TEST(PAGXSVGTest, SVGImport_TextPathTspanBaselineJumpsStaySingleRun) {
 }
 
 /**
- * Test SVG import: tspans nested inside <textPath> (Illustrator-style wrappers around
+ * Test SVG import: tspans nested inside <textPath> (editor-generated wrappers around
  * positioned runs) contribute their full descendant text content to the path-following run
  * instead of being dropped.
  */

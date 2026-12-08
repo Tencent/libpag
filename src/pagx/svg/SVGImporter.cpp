@@ -1162,7 +1162,7 @@ Group* SVGParserContext::convertText(const std::shared_ptr<DOMNode>& element,
     anchor = inheritedStyle.textAnchor;
   }
 
-  // Illustrator-style exports position glyphs with explicit x/y on every <tspan> and encode line
+  // Some SVG editor exports position glyphs with explicit x/y on every <tspan> and encode line
   // breaks as a jump to a new baseline y. Walk children with a pen position and split the content
   // into lines whenever the baseline moves by more than half the font size, so each line keeps
   // its own explicit origin. Concatenating everything into a single run instead would lay
@@ -1424,7 +1424,7 @@ void SVGParserContext::collectTextRuns(const std::shared_ptr<DOMNode>& element,
       state->textContent += child->name;
     } else if (child->name == "tspan") {
       // A tspan's explicit x/y replace the pen position (absolute in the <text> element's
-      // coordinate space); dx/dy shift it. Nested tspans continue the walk: Illustrator wraps
+      // coordinate space); dx/dy shift it. Nested tspans continue the walk: some exports wrap
       // whole lines in an outer tspan while the inner ones carry the actual positions.
       InheritedStyle childStyle = computeInheritedStyle(child, parentStyle);
       auto xAttribute = getAttribute(child, "x");
