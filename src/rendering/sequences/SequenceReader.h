@@ -47,11 +47,8 @@ struct SequenceReadResult {
   /** Returns the read constraints and delivery state associated with the decoded buffer. */
   std::shared_ptr<FrameRead> getFrameRead();
 
-  /** Binds an existing buffer's frame read while retaining this request's recorded deadline. */
+  /** Binds the frame identity and delivery state associated with the prepared buffer. */
   void setFrameRead(std::shared_ptr<FrameRead> frame);
-
-  /** Records the shared publication deadline without changing tgfx's native read timeout. */
-  void setFrameReadDeadline(int64_t deadline);
 
  private:
   std::mutex frameReadLocker = {};

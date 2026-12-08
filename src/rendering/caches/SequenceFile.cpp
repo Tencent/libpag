@@ -285,22 +285,24 @@ bool SequenceFile::isComplete() {
 }
 
 bool SequenceFile::readFrame(int index, std::shared_ptr<BitmapBuffer> bitmap) {
-  return readFrameInternal(index, std::move(bitmap), false);
+  return readFrameInternal(index, std::move(bitmap), false) == SequenceCacheReadStatus::Hit;
 }
 
-bool SequenceFile::tryReadFrame(int index, std::shared_ptr<BitmapBuffer> bitmap) {
+SequenceCacheReadStatus SequenceFile::tryReadFrame(int index,
+                                                   std::shared_ptr<BitmapBuffer> bitmap) {
   return readFrameInternal(index, std::move(bitmap), true);
 }
 
-bool SequenceFile::readFrameInternal(int index, std::shared_ptr<BitmapBuffer> bitmap,
-                                     bool nonBlocking) {
+SequenceCacheReadStatus SequenceFile::readFrameInternal(int index,
+                                                        std::shared_ptr<BitmapBuffer> bitmap,
+                                                        bool nonBlocking) {
   if (index < 0 || index >= _numFrames || bitmap == nullptr) {
     LOGE("SequenceFile::readFrame() invalid index or pixels!");
-    return false;
+    return SequenceCacheReadStatus::Failed;
   }
   if (bitmap->info() != _info) {
     LOGE("SequenceFile::readFrame() the info of the specified bitmap is different from ours!");
-    return false;
+    return SequenceCacheReadStatus::Failed;
   }
   FrameLocation frame = {};
   std::shared_ptr<AsyncFrameSnapshot> snapshot = nullptr;
@@ -315,40 +317,40 @@ bool SequenceFile::readFrameInternal(int index, std::shared_ptr<BitmapBuffer> bi
   if (snapshot != nullptr) {
     auto pixels = bitmap->lockPixels();
     if (pixels == nullptr) {
-      return false;
+      return SequenceCacheReadStatus::Failed;
     }
     auto success = tgfx::Pixmap(_info, snapshot->pixels.bytes()).readPixels(bitmap->info(), pixels);
     bitmap->unlockPixels();
-    return success;
+    return success ? SequenceCacheReadStatus::Hit : SequenceCacheReadStatus::Failed;
   }
   if (frame.size == 0) {
-    return false;
+    return SequenceCacheReadStatus::Miss;
   }
   std::unique_lock<std::mutex> ioLock(ioLocker, std::defer_lock);
   if (nonBlocking && !isComplete()) {
     if (!ioLock.try_lock()) {
-      return false;
+      return SequenceCacheReadStatus::Busy;
     }
   } else {
     ioLock.lock();
   }
   if (!checkScratchBuffer() || frame.size > scratchBuffer.size()) {
-    return false;
+    return SequenceCacheReadStatus::Failed;
   }
   if (fseek(file, static_cast<long>(frame.offset), SEEK_SET)) {
     LOGE("SequenceFile::readFrame() fseek failed! (offset: %zu)", frame.offset);
-    return false;
+    return SequenceCacheReadStatus::Failed;
   }
   auto encodedLength = fread(scratchBuffer.bytes(), 1, frame.size, file);
   if (encodedLength != frame.size) {
     LOGE("SequenceFile::readFrame() fread failed! (size: %zu)", frame.size);
-    return false;
+    return SequenceCacheReadStatus::Failed;
   }
   auto byteSize = _info.byteSize();
   auto pixels = bitmap->lockPixels();
   if (pixels == nullptr) {
     LOGE("SequenceFile::readFrame() failed to lock pixels from the specified bitmap!");
-    return false;
+    return SequenceCacheReadStatus::Failed;
   }
   auto decodedLength = decoder->decode(reinterpret_cast<uint8_t*>(pixels), byteSize,
                                        scratchBuffer.bytes(), encodedLength);
@@ -356,9 +358,9 @@ bool SequenceFile::readFrameInternal(int index, std::shared_ptr<BitmapBuffer> bi
   if (decodedLength != byteSize) {
     LOGE("SequenceFile::readFrame() decode failed! (decoded: %zu, expected: %zu)", decodedLength,
          byteSize);
-    return false;
+    return SequenceCacheReadStatus::Failed;
   }
-  return true;
+  return SequenceCacheReadStatus::Hit;
 }
 
 bool SequenceFile::writeFrame(int index, std::shared_ptr<BitmapBuffer> bitmap) {

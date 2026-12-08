@@ -58,20 +58,16 @@ class RenderCache : public Performance {
   /** Prefetches the next frame after delivery validation and publication of the current frame. */
   void prepareNextFrame();
 
-  /** Records the shared frame deadline interval in microseconds. A positive value selects strict
-   * bitmap publication checks, not a native wait limit; tgfx owns its single-read timeout. */
-  void setSequenceFrameWaitTime(int64_t waitTime) {
-    sequenceFrameWaitTime = waitTime;
+  /** Requires successful sequence reads before publishing exact bitmap frames, rejecting fallback
+   * pixels even when they remain valid for display. This does not change native read timeouts. */
+  void setStrictSequencePublication(bool strict) {
+    strictSequencePublication = strict;
   }
 
-  /** Returns whether bitmap rendering requires strict sequence delivery before publication. */
-  bool waitsForSequenceFrames() const {
-    return sequenceFrameWaitTime > 0;
+  /** Returns whether exact bitmap publication rejects decode fallbacks. */
+  bool requiresStrictSequencePublication() const {
+    return strictSequencePublication;
   }
-
-  /** Assigns one shared deadline after the draw records this frame's sequence reads. It is
-   * bookkeeping for the publication gate, not a native wait limit. */
-  void prepareSequenceFrameReads();
 
   /** Returns true if a video texture did not deliver its requested frame in the last draw. */
   bool hasSequenceFramePending() const {
@@ -252,7 +248,7 @@ class RenderCache : public Performance {
   bool lastFrameHasSequenceDecodeFailure = false;
   bool lastFrameHasSequenceFramePending = false;
   bool lastFrameHasSequenceFrameUnavailable = false;
-  int64_t sequenceFrameWaitTime = 0;
+  bool strictSequencePublication = false;
   bool _sequenceCacheInvalidated = false;
 
   // decoded image caches:
@@ -275,7 +271,10 @@ class RenderCache : public Performance {
   void clearStaticSequenceCache(ID uniqueID);
   void clearSequenceCache(ID uniqueID);
   void clearExpiredSequences();
-  bool checkSequenceFrameRead(ID assetID, const std::shared_ptr<SequenceReadResult>& result);
+  void invalidateSequenceFrameRead(ID assetID);
+  void checkSequenceUsage(ID assetID, const SequenceUsage& usage,
+                          std::unordered_set<ID>* failedAssets,
+                          std::unordered_set<ID>* succeededAssets);
   bool canRetrySequence(ID uniqueID);
   void recordSequenceFailure(ID uniqueID);
   void recordSequenceSuccess(ID uniqueID);

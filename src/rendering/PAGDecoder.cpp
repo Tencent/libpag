@@ -222,7 +222,17 @@ bool PAGDecoder::readFrameInternal(int index, std::shared_ptr<BitmapBuffer> bitm
     return false;
   }
 #ifdef __ANDROID__
-  auto success = sequenceFile->tryReadFrame(index, bitmap);
+  bool success = false;
+  switch (sequenceFile->tryReadFrame(index, bitmap)) {
+    case SequenceCacheReadStatus::Hit:
+      success = true;
+      break;
+    case SequenceCacheReadStatus::Busy:
+      return false;
+    case SequenceCacheReadStatus::Miss:
+    case SequenceCacheReadStatus::Failed:
+      break;
+  }
 #else
   auto success = sequenceFile->readFrame(index, bitmap);
 #endif

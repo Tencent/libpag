@@ -17,7 +17,6 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "SequenceReader.h"
-#include <algorithm>
 #include "tgfx/core/Clock.h"
 
 namespace pag {
@@ -31,15 +30,7 @@ void SequenceReadResult::setFrameRead(std::shared_ptr<FrameRead> frame) {
   if (frame == nullptr || frame == frameRead) {
     return;
   }
-  auto deadline = frameRead->options->deadline.load(std::memory_order_acquire);
-  auto previousDeadline = frame->options->deadline.load(std::memory_order_acquire);
-  frame->options->deadline.store(std::max(deadline, previousDeadline), std::memory_order_release);
   frameRead = std::move(frame);
-}
-
-void SequenceReadResult::setFrameReadDeadline(int64_t deadline) {
-  std::lock_guard<std::mutex> autoLock(frameReadLocker);
-  frameRead->options->deadline.store(deadline, std::memory_order_release);
 }
 
 std::shared_ptr<tgfx::ImageBuffer> SequenceReader::readBuffer(

@@ -35,9 +35,7 @@ std::shared_ptr<CompositionReader> CompositionReader::Make(
 CompositionReader::CompositionReader(std::shared_ptr<BitmapDrawable> bitmapDrawable)
     : drawable(std::move(bitmapDrawable)) {
   pagPlayer = new PAGPlayer();
-  // Shared bookkeeping window for sequence reconciliation, not a tgfx decode timeout.
-  static constexpr int64_t RECONCILIATION_WINDOW_US = 30000;
-  pagPlayer->renderCache->setSequenceFrameWaitTime(RECONCILIATION_WINDOW_US);
+  pagPlayer->renderCache->setStrictSequencePublication(true);
   auto pagSurface = PAGSurface::MakeFrom(drawable);
   pagPlayer->setSurface(pagSurface);
 }

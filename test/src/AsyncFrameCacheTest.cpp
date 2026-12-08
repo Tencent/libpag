@@ -71,6 +71,12 @@ class BlockingCacheTask {
     }
   }
 
+  /** Holds the specified mutex until the test releases this task. */
+  void runWithLock(std::mutex* mutex) {
+    std::unique_lock<std::mutex> lock(*mutex);
+    run();
+  }
+
   /** Waits until the worker starts running this task. */
   void waitForEntry() {
     std::unique_lock<std::mutex> lock(locker);
@@ -180,15 +186,45 @@ PAG_TEST(AsyncFrameCacheTest, PendingWriteCannotBeReplacedBySynchronousWrite) {
     ASSERT_TRUE(file->writeFrameAsync(0, BitmapBuffer::Wrap(info, first.data())));
     EXPECT_FALSE(file->writeFrame(0, BitmapBuffer::Wrap(info, second.data())));
     EXPECT_TRUE(file->writeFrame(1, BitmapBuffer::Wrap(info, second.data())));
-    EXPECT_TRUE(file->tryReadFrame(0, destination));
+    EXPECT_EQ(file->tryReadFrame(0, destination), SequenceCacheReadStatus::Hit);
     EXPECT_EQ(output.front(), 31);
     EXPECT_FALSE(file->isComplete());
   }
   EXPECT_TRUE(file->isComplete());
-  EXPECT_TRUE(file->tryReadFrame(0, destination));
+  EXPECT_EQ(file->tryReadFrame(0, destination), SequenceCacheReadStatus::Hit);
   EXPECT_EQ(output.front(), 31);
-  EXPECT_TRUE(file->tryReadFrame(1, destination));
+  EXPECT_EQ(file->tryReadFrame(1, destination), SequenceCacheReadStatus::Hit);
   EXPECT_EQ(output.front(), 99);
+}
+
+PAG_TEST_PRIVATE(AsyncFrameCacheTest, BusyCommittedFramePreservesOutputUntilIOUnlocks) {
+  // clang-format off
+  PAG_PRIVATE_ACCESS(
+  ScopedFrameCacheDrain drain;
+  auto info = tgfx::ImageInfo::Make(2, 2, tgfx::ColorType::RGBA_8888);
+  std::vector<uint8_t> pixels(info.byteSize(), 31);
+  std::vector<uint8_t> output(info.byteSize(), 99);
+  const auto originalOutput = output;
+  auto file = MakeAsyncTestFile("busy-committed", info, 2);
+  ASSERT_NE(file, nullptr);
+  auto destination = BitmapBuffer::Wrap(info, output.data());
+  EXPECT_EQ(file->tryReadFrame(0, destination), SequenceCacheReadStatus::Miss);
+  EXPECT_EQ(output, originalOutput);
+  ASSERT_TRUE(file->writeFrame(0, BitmapBuffer::Wrap(info, pixels.data())));
+  ASSERT_FALSE(file->isComplete());
+  BlockingCacheTask task;
+  std::thread writer(&BlockingCacheTask::runWithLock, &task, &file->ioLocker);
+  task.waitForEntry();
+  EXPECT_EQ(file->tryReadFrame(0, destination), SequenceCacheReadStatus::Busy);
+  EXPECT_EQ(output, originalOutput);
+  EXPECT_EQ(file->tryReadFrame(1, destination), SequenceCacheReadStatus::Miss);
+  EXPECT_EQ(output, originalOutput);
+  task.release();
+  writer.join();
+  EXPECT_EQ(file->tryReadFrame(0, destination), SequenceCacheReadStatus::Hit);
+  EXPECT_EQ(output, pixels);
+  )
+  // clang-format on
 }
 
 PAG_TEST_PRIVATE(AsyncFrameCacheTest, CommittedFrameTakesPrecedenceOverPendingSnapshot) {
@@ -207,10 +243,10 @@ PAG_TEST_PRIVATE(AsyncFrameCacheTest, CommittedFrameTakesPrecedenceOverPendingSn
     ASSERT_TRUE(file->writeFrameAsync(0, BitmapBuffer::Wrap(info, first.data())));
     auto snapshot = file->pendingSnapshot;
     EXPECT_TRUE(file->writeFrameInternal(0, BitmapBuffer::Wrap(info, second.data()), snapshot));
-    EXPECT_TRUE(file->tryReadFrame(0, destination));
+    EXPECT_EQ(file->tryReadFrame(0, destination), SequenceCacheReadStatus::Hit);
     EXPECT_EQ(output.front(), 99);
   }
-  EXPECT_TRUE(file->tryReadFrame(0, destination));
+  EXPECT_EQ(file->tryReadFrame(0, destination), SequenceCacheReadStatus::Hit);
   EXPECT_EQ(output.front(), 99);
   )
   // clang-format on
@@ -235,14 +271,14 @@ PAG_TEST_PRIVATE(AsyncFrameCacheTest, PendingSnapshotIsImmutableAndReadableWitho
     std::unique_lock<std::mutex> writerLock(file->ioLocker);
     ASSERT_TRUE(file->writeFrameAsync(0, input));
     std::fill(pixels.begin(), pixels.end(), 99);
-    EXPECT_TRUE(file->tryReadFrame(0, output));
+    EXPECT_EQ(file->tryReadFrame(0, output), SequenceCacheReadStatus::Hit);
     for (int row = 0; row < info.height(); row++) {
       for (size_t column = 0; column < info.minRowBytes(); column++) {
         EXPECT_EQ(destination[static_cast<size_t>(row) * info.rowBytes() + column], 31);
       }
     }
     EXPECT_FALSE(file->writeFrameAsync(1, input));
-    EXPECT_FALSE(file->tryReadFrame(1, output));
+    EXPECT_EQ(file->tryReadFrame(1, output), SequenceCacheReadStatus::Miss);
     EXPECT_FALSE(file->isComplete());
     EXPECT_EQ(file->fileSize(), 0u);
   }
@@ -352,7 +388,7 @@ PAG_TEST_PRIVATE(AsyncFrameCacheTest, CorruptFrameLengthIsRejectedBeforeRead) {
   ASSERT_NE(file, nullptr);
   ASSERT_TRUE(file->writeFrame(0, bitmap));
   file->frames[0].size = LZ4Encoder::GetMaxOutputSize(info.byteSize()) + 100;
-  EXPECT_FALSE(file->tryReadFrame(0, bitmap));
+  EXPECT_EQ(file->tryReadFrame(0, bitmap), SequenceCacheReadStatus::Failed);
   EXPECT_EQ(pixels.front(), 91);
   )
   // clang-format on
@@ -388,7 +424,7 @@ PAG_TEST(AsyncFrameCacheTest, StaticRangeUsesOneSnapshotAndCommittedRecord) {
     ScopedFrameWriterBlock block;
     ASSERT_TRUE(file->writeFrameAsync(2, bitmap));
     EXPECT_FALSE(file->writeFrameAsync(0, bitmap));
-    EXPECT_TRUE(file->tryReadFrame(1, output));
+    EXPECT_EQ(file->tryReadFrame(1, output), SequenceCacheReadStatus::Hit);
     EXPECT_EQ(destination.front(), 91);
     EXPECT_FALSE(file->isComplete());
   }

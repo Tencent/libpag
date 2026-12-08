@@ -128,22 +128,6 @@ void RenderCache::prepareImageLayer(PAGImageLayer* pagLayer) {
   }
 }
 
-void RenderCache::prepareSequenceFrameReads() {
-  auto deadline = sequenceFrameWaitTime > 0 ? tgfx::Clock::Now() + sequenceFrameWaitTime : 0;
-  for (auto& item : usedStaticSequences) {
-    if (item.second != nullptr) {
-      item.second->setFrameReadDeadline(deadline);
-    }
-  }
-  for (auto& item : usedSequences) {
-    for (auto& map : item.second) {
-      if (map.second.drawn && map.second.result != nullptr) {
-        map.second.result->setFrameReadDeadline(deadline);
-      }
-    }
-  }
-}
-
 void RenderCache::prepareNextFrame() {
   if (lastFrameHasSequenceFramePending || lastFrameHasSequenceFrameUnavailable) {
     return;
@@ -160,131 +144,92 @@ void RenderCache::prepareNextFrame() {
 #endif
 }
 
-bool RenderCache::checkSequenceFrameRead(ID assetID,
-                                         const std::shared_ptr<SequenceReadResult>& result) {
+enum class SequenceDeliveryState { Valid, Pending, Invalid };
+
+static SequenceDeliveryState GetSequenceDeliveryState(
+    const std::shared_ptr<SequenceReadResult>& result) {
   auto status = result->status.load(std::memory_order_acquire);
   auto frame = result->getFrameRead();
   if ((status == SequenceReadStatus::Succeeded || status == SequenceReadStatus::Fallback) &&
-      frame->hasValidBuffer() && frame->matchesTarget()) {
-    return false;
+      frame->matchesTarget()) {
+    return SequenceDeliveryState::Valid;
   }
-  auto awaitingDelivery =
-      frame->isCurrent() &&
-      ((status == SequenceReadStatus::Pending &&
-        (frame->buffer == nullptr || frame->matchesTarget())) ||
-       ((status == SequenceReadStatus::Pending || status == SequenceReadStatus::Succeeded) &&
-        frame->buffer != nullptr && !frame->buffer->expired() &&
-        frame->buffer->status() == tgfx::ImageBufferStatus::Pending));
-  if (awaitingDelivery) {
-    lastFrameHasSequenceFramePending = true;
+  if (!frame->isCurrent()) {
+    return SequenceDeliveryState::Invalid;
   }
-  lastFrameHasSequenceFrameUnavailable = true;
-  _sequenceCacheInvalidated = true;
+  if (status == SequenceReadStatus::Pending &&
+      (frame->buffer == nullptr || frame->matchesTarget())) {
+    return SequenceDeliveryState::Pending;
+  }
+  if ((status == SequenceReadStatus::Pending || status == SequenceReadStatus::Succeeded) &&
+      frame->buffer != nullptr && !frame->buffer->expired() &&
+      frame->buffer->status() == tgfx::ImageBufferStatus::Pending) {
+    return SequenceDeliveryState::Pending;
+  }
+  return SequenceDeliveryState::Invalid;
+}
+
+void RenderCache::invalidateSequenceFrameRead(ID assetID) {
   removeSnapshot(assetID);
   assetImages.erase(assetID);
   decodedAssetImages.erase(assetID);
   staticSequenceResults.erase(assetID);
-  if (!awaitingDelivery) {
-    result->status.store(SequenceReadStatus::Failed, std::memory_order_release);
+}
+
+void RenderCache::checkSequenceUsage(ID assetID, const SequenceUsage& usage,
+                                     std::unordered_set<ID>* failedAssets,
+                                     std::unordered_set<ID>* succeededAssets) {
+  if (usage.result == nullptr) {
+    if (usage.drawn) {
+      lastFrameHasSequenceFrameUnavailable = true;
+      _sequenceCacheInvalidated = true;
+    }
+    return;
   }
-  return true;
+  auto delivery = GetSequenceDeliveryState(usage.result);
+  auto status = usage.result->status.load(std::memory_order_acquire);
+  auto decodeFailed =
+      delivery == SequenceDeliveryState::Invalid || status == SequenceReadStatus::Fallback;
+  if (usage.drawn) {
+    if (delivery != SequenceDeliveryState::Valid) {
+      lastFrameHasSequenceFramePending |= delivery == SequenceDeliveryState::Pending;
+      lastFrameHasSequenceFrameUnavailable = true;
+      _sequenceCacheInvalidated = true;
+      invalidateSequenceFrameRead(assetID);
+    } else if (status == SequenceReadStatus::Succeeded) {
+      succeededAssets->insert(assetID);
+    }
+    if (decodeFailed) {
+      lastFrameHasSequenceDecodeFailure = true;
+      _sequenceCacheInvalidated = true;
+      if (usage.queue == nullptr) {
+        invalidateSequenceFrameRead(assetID);
+      }
+    }
+  }
+  if (decodeFailed && !usage.cached) {
+    failedAssets->insert(assetID);
+  }
+  if (delivery == SequenceDeliveryState::Invalid) {
+    usage.result->status.store(SequenceReadStatus::Failed, std::memory_order_release);
+    if (usage.queue != nullptr) {
+      usage.queue->invalidateFailedRequest(usage.result->requestID, usage.result->targetFrame);
+    }
+  }
 }
 
 void RenderCache::checkSequenceDecodeFailure() {
   std::unordered_set<ID> failedAssets = {};
   std::unordered_set<ID> succeededAssets = {};
   for (auto& item : usedStaticSequences) {
-    auto& result = item.second;
-    if (drawnStaticSequences.count(item.first) == 0) {
-      // A prefetch that was not drawn must not veto the whole frame; only feed the retry state.
-      auto prefetchStatus = result == nullptr ? SequenceReadStatus::Failed
-                                              : result->status.load(std::memory_order_acquire);
-      if (prefetchStatus == SequenceReadStatus::Failed ||
-          prefetchStatus == SequenceReadStatus::Fallback) {
-        failedAssets.insert(item.first);
-      }
-      continue;
-    }
-    if (result == nullptr) {
-      lastFrameHasSequenceFrameUnavailable = true;
-      _sequenceCacheInvalidated = true;
-      continue;
-    }
-    auto status = result->status.load(std::memory_order_acquire);
-    if (status == SequenceReadStatus::Succeeded || status == SequenceReadStatus::Pending) {
-      if (!checkSequenceFrameRead(item.first, result)) {
-        succeededAssets.insert(item.first);
-      } else if (result->status.load(std::memory_order_acquire) == SequenceReadStatus::Failed) {
-        failedAssets.insert(item.first);
-        lastFrameHasSequenceDecodeFailure = true;
-      }
-      continue;
-    }
-    if (status == SequenceReadStatus::Fallback) {
-      checkSequenceFrameRead(item.first, result);
-    } else {
-      lastFrameHasSequenceFrameUnavailable = true;
-    }
-    failedAssets.insert(item.first);
-    lastFrameHasSequenceDecodeFailure = true;
-    _sequenceCacheInvalidated = true;
-    removeSnapshot(item.first);
-    assetImages.erase(item.first);
-    decodedAssetImages.erase(item.first);
-    staticSequenceResults.erase(item.first);
+    SequenceUsage usage = {};
+    usage.result = item.second;
+    usage.drawn = drawnStaticSequences.count(item.first) != 0;
+    checkSequenceUsage(item.first, usage, &failedAssets, &succeededAssets);
   }
   for (auto& item : usedSequences) {
     for (auto& map : item.second) {
-      auto& usage = map.second;
-      if (usage.result == nullptr) {
-        if (usage.drawn) {
-          lastFrameHasSequenceFrameUnavailable = true;
-          _sequenceCacheInvalidated = true;
-        }
-        continue;
-      }
-      auto status = usage.result->status.load(std::memory_order_acquire);
-      if (status == SequenceReadStatus::Succeeded || status == SequenceReadStatus::Pending) {
-        if (usage.drawn) {
-          if (checkSequenceFrameRead(item.first, usage.result)) {
-            if (usage.result->status.load(std::memory_order_acquire) ==
-                SequenceReadStatus::Failed) {
-              if (!usage.cached) {
-                failedAssets.insert(item.first);
-              }
-              lastFrameHasSequenceDecodeFailure = true;
-              if (usage.queue != nullptr) {
-                usage.queue->invalidateFailedRequest(usage.result->requestID,
-                                                     usage.result->targetFrame);
-              }
-            }
-          } else {
-            succeededAssets.insert(item.first);
-          }
-        }
-        continue;
-      }
-      if (usage.drawn) {
-        if (status == SequenceReadStatus::Fallback) {
-          checkSequenceFrameRead(item.first, usage.result);
-        } else {
-          lastFrameHasSequenceFrameUnavailable = true;
-        }
-      }
-      if (!usage.cached) {
-        failedAssets.insert(item.first);
-      }
-      if (usage.drawn) {
-        lastFrameHasSequenceDecodeFailure = true;
-        _sequenceCacheInvalidated = true;
-      }
-      if (usage.result->status.load(std::memory_order_acquire) == SequenceReadStatus::Failed &&
-          usage.queue != nullptr) {
-        usage.queue->invalidateFailedRequest(usage.result->requestID, usage.result->targetFrame);
-      }
-      // A fallback read keeps its stale image cached in the queue, so the frozen frame can stay
-      // on screen while the sequence is cooling down. getImage() bypasses the same-frame cache
-      // for fallback results, so a recovered decode refreshes the content.
+      checkSequenceUsage(item.first, map.second, &failedAssets, &succeededAssets);
     }
   }
   for (auto assetID : failedAssets) {

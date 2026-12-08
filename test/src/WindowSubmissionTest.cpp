@@ -384,11 +384,11 @@ PAG_TEST(WindowSubmissionTest, ValidFallbackCanPublishButStrictOrMismatchedFallb
   EXPECT_TRUE(rig.player.renderCache->hasSequenceDecodeFailure());
   EXPECT_FALSE(rig.player.renderCache->hasSequenceFrameUnavailable());
   EXPECT_EQ(rig.window->swaps, 1);
-  rig.player.renderCache->setSequenceFrameWaitTime(30000);
+  rig.player.renderCache->setStrictSequencePublication(true);
   rig.prepareFrame(-1, SequenceReadStatus::Fallback);
   EXPECT_FALSE(rig.draw());
   EXPECT_EQ(rig.window->swaps, 1);
-  rig.player.renderCache->setSequenceFrameWaitTime(0);
+  rig.player.renderCache->setStrictSequencePublication(false);
   rig.prepareFrame(2000, SequenceReadStatus::Fallback);
   EXPECT_FALSE(rig.draw());
   EXPECT_EQ(rig.window->swaps, 1);

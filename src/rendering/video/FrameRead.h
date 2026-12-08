@@ -26,8 +26,6 @@ namespace pag {
 struct FrameRead {
   struct Options {
     int64_t targetTimestamp = -1;
-    // Request bookkeeping only. acquireNextBuffer(targetTimestamp) does not consume this deadline.
-    std::atomic<int64_t> deadline = 0;
   };
   const std::shared_ptr<Options> options = std::make_shared<Options>();
   std::shared_ptr<tgfx::ImageBuffer> buffer = nullptr;
@@ -42,8 +40,7 @@ struct FrameRead {
            sourceGeneration->load(std::memory_order_acquire) == generation;
   }
 
-  /** Copies the delivery fields for a stale fallback while dropping the verification credential.
-   * The publication deadline is request bookkeeping, so the fallback keeps its own. */
+  /** Copies the delivery fields for a stale fallback without a verification credential. */
   std::shared_ptr<FrameRead> copyWithoutCredential() const {
     auto copy = std::make_shared<FrameRead>();
     copy->buffer = buffer;

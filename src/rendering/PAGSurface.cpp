@@ -384,11 +384,10 @@ bool PAGSurface::draw(RenderCache* cache, std::shared_ptr<Graphic> graphic,
   auto needsPresentationCopy = drawable->needsPresentationCopy();
   auto recording = Flush(context, needsPresentationCopy ? nullptr : signalSemaphore);
   cache->detachFromContext();
-  cache->prepareSequenceFrameReads();
   context->submit(std::move(recording));
   cache->checkSequenceDecodeFailure();
   if (cache->hasSequenceFramePending() || cache->hasSequenceFrameUnavailable() ||
-      (cache->waitsForSequenceFrames() && cache->hasSequenceDecodeFailure())) {
+      (cache->requiresStrictSequencePublication() && cache->hasSequenceDecodeFailure())) {
     unlockContext();
     return false;
   }

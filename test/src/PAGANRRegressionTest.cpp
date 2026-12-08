@@ -1252,34 +1252,14 @@ PAG_TEST(PAGANRRegressionTest, PreparedTextureDoesNotBlockCurrentFrame) {
   EXPECT_EQ(result->status.load(), SequenceReadStatus::Succeeded);
 }
 
-PAG_TEST(PAGANRRegressionTest, VideoTexturesShareOneWaitingDeadline) {
+PAG_TEST(PAGANRRegressionTest, StrictSequencePublicationIsAnExplicitPolicy) {
   auto stage = PAGStage::Make(2, 2);
   RenderCache cache(stage.get());
-  auto first = std::make_shared<SequenceReadResult>();
-  auto second = std::make_shared<SequenceReadResult>();
-  auto staticResult = std::make_shared<SequenceReadResult>();
-  cache.usedSequences[1][0].result = first;
-  cache.usedSequences[1][0].drawn = true;
-  cache.usedSequences[2][0].result = second;
-  cache.usedSequences[2][0].drawn = true;
-  cache.usedStaticSequences[3] = staticResult;
-  cache.drawnStaticSequences.insert(3);
-  constexpr int64_t waitTime = 30000;
-  cache.setSequenceFrameWaitTime(waitTime);
-  auto start = tgfx::Clock::Now();
-
-  cache.prepareSequenceFrameReads();
-
-  auto deadline = first->getFrameRead()->options->deadline.load();
-  EXPECT_GE(deadline, start + waitTime);
-  EXPECT_LE(deadline, tgfx::Clock::Now() + waitTime);
-  EXPECT_EQ(second->getFrameRead()->options->deadline.load(), deadline);
-  EXPECT_EQ(staticResult->getFrameRead()->options->deadline.load(), deadline);
-  cache.setSequenceFrameWaitTime(0);
-  cache.prepareSequenceFrameReads();
-  EXPECT_EQ(first->getFrameRead()->options->deadline.load(), 0);
-  EXPECT_EQ(second->getFrameRead()->options->deadline.load(), 0);
-  EXPECT_EQ(staticResult->getFrameRead()->options->deadline.load(), 0);
+  EXPECT_FALSE(cache.requiresStrictSequencePublication());
+  cache.setStrictSequencePublication(true);
+  EXPECT_TRUE(cache.requiresStrictSequencePublication());
+  cache.setStrictSequencePublication(false);
+  EXPECT_FALSE(cache.requiresStrictSequencePublication());
 }
 
 PAG_TEST(PAGANRRegressionTest, DeferredFrameQuerySurvivesPendingQueueReuse) {
@@ -1312,13 +1292,11 @@ PAG_TEST(PAGANRRegressionTest, DeferredFrameQuerySurvivesPendingQueueReuse) {
 
   std::shared_ptr<SequenceReadResult> retry = nullptr;
   ASSERT_NE(queue.getImage(0, &retry), nullptr);
-  retry->setFrameReadDeadline(30000);
   ASSERT_TRUE(WaitForANRSequenceResult(retry, SequenceReadStatus::Succeeded));
   auto retryFrame = retry->getFrameRead();
   EXPECT_EQ(first, retry);
   EXPECT_EQ(first->requestID, retry->requestID);
   EXPECT_EQ(retryFrame, frame);
-  EXPECT_EQ(retryFrame->options->deadline.load(), 30000);
   EXPECT_EQ(retryFrame->buffer->status(), tgfx::ImageBufferStatus::Pending);
   EXPECT_EQ(decoder->renderCount, 1);
   EXPECT_EQ(decodeCount.load(), 1);
@@ -1952,31 +1930,29 @@ PAG_TEST(PAGANRRegressionTest, StaticSequenceCooldownWithoutPixelsCannotPublish)
   EXPECT_TRUE(cache.hasSequenceFrameUnavailable());
 }
 
-PAG_TEST(PAGANRRegressionTest, ReusedBufferRetainsRequestWaitingDeadline) {
-  auto result = std::make_shared<SequenceReadResult>();
+PAG_TEST(PAGANRRegressionTest, SharedBufferIdentitySurvivesConcurrentBinding) {
+  auto first = std::make_shared<SequenceReadResult>();
+  auto second = std::make_shared<SequenceReadResult>();
   auto frame = std::make_shared<FrameRead>();
-  result->setFrameReadDeadline(30000);
-  EXPECT_EQ(result->getFrameRead()->options->deadline.load(), 30000);
-  EXPECT_EQ(frame->options->deadline.load(), 0);
-  std::thread frameReadThread(&SequenceReadResult::setFrameRead, result.get(), frame);
-  frameReadThread.join();
-
-  EXPECT_EQ(result->getFrameRead(), frame);
-  EXPECT_EQ(frame->options->deadline.load(), 30000);
-  result->setFrameReadDeadline(60000);
-  EXPECT_EQ(frame->options->deadline.load(), 60000);
-  result->setFrameReadDeadline(0);
-  EXPECT_EQ(frame->options->deadline.load(), 0);
-
-  result->setFrameReadDeadline(60000);
-  auto longerFrame = std::make_shared<FrameRead>();
-  longerFrame->options->deadline.store(90000);
-  std::thread longerFrameReadThread(&SequenceReadResult::setFrameRead, result.get(), longerFrame);
-  longerFrameReadThread.join();
-  EXPECT_EQ(result->getFrameRead(), longerFrame);
-  EXPECT_EQ(longerFrame->options->deadline.load(), 90000);
-  result->setFrameReadDeadline(0);
-  EXPECT_EQ(longerFrame->options->deadline.load(), 0);
+  frame->options->targetTimestamp = 1000;
+  frame->verifiedTargetTimestamp = 1000;
+  auto buffer = std::make_shared<ANRDeliveryBuffer>();
+  buffer->delivery = tgfx::ImageBufferStatus::Ready;
+  frame->buffer = buffer;
+  std::thread firstThread(&SequenceReadResult::setFrameRead, first.get(), frame);
+  std::thread secondThread(&SequenceReadResult::setFrameRead, second.get(), frame);
+  firstThread.join();
+  secondThread.join();
+  EXPECT_EQ(first->getFrameRead(), frame);
+  EXPECT_EQ(second->getFrameRead(), frame);
+  EXPECT_TRUE(frame->matchesTarget());
+  first->setFrameRead(nullptr);
+  EXPECT_EQ(first->getFrameRead(), frame);
+  auto replacement = frame->copyWithoutCredential();
+  second->setFrameRead(replacement);
+  EXPECT_EQ(first->getFrameRead(), frame);
+  EXPECT_TRUE(first->getFrameRead()->matchesTarget());
+  EXPECT_FALSE(second->getFrameRead()->matchesTarget());
 }
 #endif
 }  // namespace pag

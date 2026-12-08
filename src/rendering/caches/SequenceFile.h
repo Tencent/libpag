@@ -79,6 +79,13 @@ enum class CompressionType {
   LZ4_APPLE = 2,
 };
 
+enum class SequenceCacheReadStatus {
+  Hit,
+  Miss,
+  Busy,
+  Failed,
+};
+
 /**
  * SequenceFile provides a utility to read and write image frames in a disk file.
  */
@@ -150,8 +157,12 @@ class SequenceFile {
    */
   bool writeFrame(int index, std::shared_ptr<BitmapBuffer> bitmap);
 
-  /** Reads a committed frame or immutable pending snapshot without waiting for a cache writer. */
-  bool tryReadFrame(int index, std::shared_ptr<BitmapBuffer> bitmap);
+  /**
+   * Reads a committed frame or immutable pending snapshot, returning Hit when pixels are read.
+   * Returns Busy instead of waiting for IO on an incomplete cache, Miss for an uncached frame,
+   * or Failed for invalid input or read failure. Complete caches retain blocking reads.
+   */
+  SequenceCacheReadStatus tryReadFrame(int index, std::shared_ptr<BitmapBuffer> bitmap);
 
   /** Copies a complete frame for best-effort caching. Returns false when capacity is full.
    * Queued frames are not counted as committed. Rendering never waits for the returned write. */
@@ -193,7 +204,8 @@ class SequenceFile {
                float frameRate, std::vector<TimeRange> staticTimeRanges);
 
   bool readFramesFromFile();
-  bool readFrameInternal(int index, std::shared_ptr<BitmapBuffer> bitmap, bool nonBlocking);
+  SequenceCacheReadStatus readFrameInternal(int index, std::shared_ptr<BitmapBuffer> bitmap,
+                                            bool nonBlocking);
   bool writeFrameInternal(int index, std::shared_ptr<BitmapBuffer> bitmap,
                           const std::shared_ptr<AsyncFrameSnapshot>& snapshot);
   void finishAsyncWrite(int index, const std::shared_ptr<AsyncFrameSnapshot>& snapshot);
