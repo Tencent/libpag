@@ -42,10 +42,36 @@ namespace html_animation {
 
 namespace {
 
+bool ParsePointChannelName(const std::string& name, size_t& outIndex, bool& outIsX) {
+  if (name.rfind("point", 0) != 0) {
+    return false;
+  }
+  size_t dotPos = name.find('.', 5);
+  if (dotPos == std::string::npos || dotPos == 5) {
+    return false;
+  }
+  std::string idxStr = name.substr(5, dotPos - 5);
+  for (char c : idxStr) {
+    if (c < '0' || c > '9') {
+      return false;
+    }
+  }
+  std::string axis = name.substr(dotPos + 1);
+  if (axis == "x") {
+    outIsX = true;
+  } else if (axis == "y") {
+    outIsX = false;
+  } else {
+    return false;
+  }
+  outIndex = static_cast<size_t>(std::strtoul(idxStr.c_str(), nullptr, 10));
+  return true;
+}
+
 bool BindPathPointChannel(const Node* objTarget, const Channel* ch, BundleChannelSet& out) {
   size_t ptIdx = 0;
   bool isX = false;
-  if (!ParsePathPointChannel(ch->name, ptIdx, isX)) {
+  if (!ParsePointChannelName(ch->name, ptIdx, isX)) {
     return false;
   }
   out.pointPath = static_cast<const Path*>(objTarget);

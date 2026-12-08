@@ -257,7 +257,7 @@ static std::string WrapAsHTMLDocument(const std::string& fragment, float width, 
 namespace {
 
 std::string BuildHTML(PAGXDocument& doc, HTMLOutputMode mode, const HTMLExporter::Options& options,
-                      HTMLWriterContext& ctx) {
+                      HTMLWriterContext& ctx, bool exportAnimations) {
   if (!doc.isLayoutApplied()) {
     doc.applyLayout();
   }
@@ -265,7 +265,7 @@ std::string BuildHTML(PAGXDocument& doc, HTMLOutputMode mode, const HTMLExporter
     return {};
   }
 
-  HTMLAnimationSession animSession(doc, ctx, ctx.exportAnimations);
+  HTMLAnimationSession animSession(doc, ctx, exportAnimations);
 
   // Pre-pass: for every compatible PlusDarker Layer, render a cropped backdrop PNG with the layer
   // temporarily hidden. The resulting base64 data URLs are consumed by writeLayer below to emit an
@@ -406,9 +406,8 @@ std::string BuildHTMLForDirectory(PAGXDocument& doc, const std::string& writeDir
   ctx.staticImgDir = writeDir;
   ctx.staticImgUrlPrefix = urlPrefix;
   ctx.rasterScale = std::clamp(options.rasterScale, 0.01f, 4.0f);
-  ctx.exportAnimations = exportAnimations;
 
-  return BuildHTML(doc, mode, options, ctx);
+  return BuildHTML(doc, mode, options, ctx, exportAnimations);
 }
 
 }  // namespace
@@ -656,9 +655,8 @@ std::shared_ptr<Data> HTMLExporter::ToData(PAGXDocument& document, const Options
   ctx.zipWriter = &zipWriter;
   ctx.staticImgUrlPrefix = "assets/";
   ctx.rasterScale = std::clamp(options.rasterScale, 0.01f, 4.0f);
-  ctx.exportAnimations = exportAnimations;
 
-  auto html = BuildHTML(document, HTMLOutputMode::FullDocument, options, ctx);
+  auto html = BuildHTML(document, HTMLOutputMode::FullDocument, options, ctx, exportAnimations);
   if (html.empty()) {
     if (errorMsg && errorMsg->empty()) {
       *errorMsg = "document produced no HTML output.";

@@ -117,11 +117,8 @@ class HTMLExporter {
    * visible content, or when `resourceDir` is empty. If `errorMsg` is not null, a human-readable
    * description of the failure is written to `*errorMsg`.
    *
-   * An animation the exporter cannot express is skipped for the target it cannot drive: only that
-   * animation's contribution to that one target is dropped, a warning naming both the animation and
-   * the target is written to stderr, and everything else - another animation driving the same
-   * target, every other target, the rest of the document - is exported normally. Skipping a
-   * contribution therefore never fails the call, and `*errorMsg` stays reserved for real failures.
+   * An animation that cannot drive one of its targets is reported as a warning and skipped for
+   * that contribution; everything else is exported normally and the call never fails for it.
    *
    * Ownership: `document` is passed by non-const reference so the exporter can call applyLayout
    * if needed, but the exporter does not retain any pointer or reference to the document or its
@@ -140,23 +137,14 @@ class HTMLExporter {
                             const Options& options = {}, std::string* errorMsg = nullptr);
 
   /**
-   * Same as ToHTML above, with an explicit switch for the authored animations. `options` and
-   * `exportAnimations` are mandatory on this overload so that a call site can never silently pick
-   * it by accident: the overload above always exports a static frame. Pass `true` to turn the
-   * document's (<Animation>) keyframes into CSS `@keyframes` rules and inline `animation`
-   * declarations; pass `false` for a pure static frame.
+   * Same as above, with an explicit switch for the authored animations. Both `options` and
+   * `exportAnimations` are mandatory here so that no call site can pick this overload by accident;
+   * the overload above always exports a static frame. Animations are off by default across the
+   * exporter, mirroring the importer.
    *
-   * Animations are off by default across the exporter, mirroring the importer, which only captures
-   * them when asked to.
-   *
-   * @param document The PAGX document to export. Layout is applied automatically if needed.
-   * @param resourceDir Absolute directory path for auxiliary PNGs and copied images. Must not be
-   *                    empty.
-   * @param mode Controls whether the output is a bare HTML fragment or a complete document.
-   * @param options Export options controlling output formatting.
-   * @param exportAnimations True to export the document's animations as CSS, false for a still.
-   * @param errorMsg Optional pointer to receive a human-readable error description on failure.
-   * @return The generated HTML string, or an empty string on failure.
+   * @param exportAnimations True to turn the document's <Animation> keyframes into CSS `@keyframes`
+   *                         rules and inline `animation` declarations, false for a static frame.
+   * Other parameters and the return value follow the overload above.
    */
   static std::string ToHTML(PAGXDocument& document, const std::string& resourceDir,
                             HTMLOutputMode mode, const Options& options, bool exportAnimations,
@@ -194,17 +182,9 @@ class HTMLExporter {
                      const Options& options = {}, std::string* errorMsg = nullptr);
 
   /**
-   * Same as ToFile above, with an explicit switch for the authored animations. `options` and
-   * `exportAnimations` are mandatory on this overload; the overload above always writes a static
-   * frame. See the ToHTML overload with the same parameter for the semantics of the switch.
-   *
-   * @param document The PAGX document to export. Layout is applied automatically if needed.
-   * @param filePath The output file path, used verbatim (no validation performed by the library).
-   * @param options Export options controlling output formatting.
-   * @param exportAnimations True to export the document's animations as CSS, false for a still.
-   * @param errorMsg Optional pointer to receive a human-readable error description on failure.
-   * @return True on success, false if the file could not be written or the document has no
-   *         content.
+   * Same as above, with the animation switch described by the ToHTML overload that takes it. Both
+   * `options` and `exportAnimations` are mandatory here; the overload above always writes a static
+   * frame. Other parameters and the return value follow the overload above.
    */
   static bool ToFile(PAGXDocument& document, const std::string& filePath, const Options& options,
                      bool exportAnimations, std::string* errorMsg = nullptr);
@@ -235,15 +215,9 @@ class HTMLExporter {
                                       std::string* errorMsg = nullptr);
 
   /**
-   * Same as ToData above, with an explicit switch for the authored animations. `options` and
-   * `exportAnimations` are mandatory on this overload; the overload above always packs a static
-   * frame. See the ToHTML overload with the same parameter for the semantics of the switch.
-   *
-   * @param document The PAGX document to export. Layout is applied automatically if needed.
-   * @param options Export options controlling output formatting.
-   * @param exportAnimations True to export the document's animations as CSS, false for a still.
-   * @param errorMsg Optional pointer to receive a human-readable error description on failure.
-   * @return The complete HTML ZIP archive as Data, or nullptr on failure.
+   * Same as above, with the animation switch described by the ToHTML overload that takes it. Both
+   * `options` and `exportAnimations` are mandatory here; the overload above always packs a static
+   * frame. Other parameters and the return value follow the overload above.
    */
   static std::shared_ptr<Data> ToData(PAGXDocument& document, const Options& options,
                                       bool exportAnimations, std::string* errorMsg = nullptr);

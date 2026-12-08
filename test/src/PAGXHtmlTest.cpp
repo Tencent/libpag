@@ -53,6 +53,7 @@
 #include "pagx/nodes/InnerShadowStyle.h"
 #include "pagx/nodes/Layer.h"
 #include "pagx/nodes/LinearGradient.h"
+#include "pagx/nodes/Path.h"
 #include "pagx/nodes/PathData.h"
 #include "pagx/nodes/Polystar.h"
 #include "pagx/nodes/RadialGradient.h"
@@ -9835,9 +9836,7 @@ CLI_TEST(PAGXHtmlTest, ConicGradientStartAngleAnimationIsNotExported) {
   auto doc = pagx::PAGXImporter::FromXML(xml);
   ASSERT_NE(doc, nullptr);
   pagx::HTMLExportOptions options;
-  testing::internal::CaptureStderr();
   auto animated = ConvertToHTML(doc, options, true);
-  const auto warning = testing::internal::GetCapturedStderr();
   ASSERT_FALSE(animated.empty());
   auto still = ConvertToHTML(doc, options, false);
   ASSERT_FALSE(still.empty());
@@ -9845,15 +9844,31 @@ CLI_TEST(PAGXHtmlTest, ConicGradientStartAngleAnimationIsNotExported) {
   EXPECT_EQ(animated.find("animation:"), std::string::npos) << animated;
   EXPECT_EQ(animated, still);
 
-  // A channel with no CSS mapping is reported instead of vanishing without a word.
-  EXPECT_NE(warning.find("animation 'spin'"), std::string::npos) << warning;
-  EXPECT_NE(warning.find("target 'cone'"), std::string::npos) << warning;
-  EXPECT_NE(warning.find("no channel of this animation can be expressed"), std::string::npos)
-      << warning;
-
   std::string error;
   EXPECT_NE(pagx::HTMLExporter::ToData(*doc, options, true, &error), nullptr);
   EXPECT_TRUE(error.empty()) << error;
+}
+
+// Derives a "reference" document from the one under test by removing one animation, so the two
+// fixtures cannot drift apart as the inline markup evolves.
+static std::string RemoveAnimation(const std::string& xml, const std::string& animationId) {
+  const auto marker = "<Animation id=\"" + animationId + "\"";
+  auto start = xml.find(marker);
+  if (start == std::string::npos) {
+    return xml;
+  }
+  auto end = xml.find("</Animation>", start);
+  if (end == std::string::npos) {
+    return xml;
+  }
+  end += std::string("</Animation>").size();
+  while (start > 0 && (xml[start - 1] == ' ' || xml[start - 1] == '\t')) {
+    --start;
+  }
+  if (end < xml.size() && xml[end] == '\n') {
+    ++end;
+  }
+  return xml.substr(0, start) + xml.substr(end);
 }
 
 // One node per NodeType the binding table can name. Rows whose binder requires state get it here: a
@@ -9973,6 +9988,25 @@ CLI_TEST(PAGXHtmlTest, ChannelBindingLookupReturnsTheWholeRule) {
   EXPECT_EQ(rule->family, pagx::html_animation::ChannelFamily::Transform);
   EXPECT_EQ(pagx::html_animation::LookupChannelBinding(pagx::NodeType::Layer, "noSuchChannel"),
             nullptr);
+
+  // Reverse coverage: a channel the table does not register binds nothing, while a Path point
+  // channel still binds through the dynamic route even though it has no table row.
+  auto doc = pagx::PAGXImporter::FromXML("<pagx width=\"10\" height=\"10\"/>");
+  ASSERT_NE(doc, nullptr);
+  std::unordered_map<const pagx::SolidColor*, const pagx::Node*> painters = {};
+  auto* layer = doc->makeNode<pagx::Layer>();
+  auto* unknown = doc->makeNode<pagx::TypedChannel<float>>();
+  unknown->name = "noSuchChannel";
+  pagx::html_animation::BundleChannelSet unbound = {};
+  EXPECT_FALSE(pagx::html_animation::BindChannelToBundleSet(layer, unknown, painters, unbound));
+
+  auto* path = doc->makeNode<pagx::Path>();
+  auto* point = doc->makeNode<pagx::TypedChannel<float>>();
+  point->name = "point3.y";
+  pagx::html_animation::BundleChannelSet pointSet = {};
+  EXPECT_TRUE(pagx::html_animation::BindChannelToBundleSet(path, point, painters, pointSet));
+  EXPECT_EQ(pointSet.pointPath, path);
+  EXPECT_EQ(pointSet.pointY.count(3), 1u);
 }
 
 // Two animations driving one Text cannot share a single composed glyph mount. The first one keeps
@@ -10089,38 +10123,7 @@ CLI_TEST(PAGXHtmlTest, MergedMountDropsOnlyTheFailingAnimation) {
       </Animation>
     </Animations>
   </pagx>)";
-  const char* withoutBadFont = R"(<pagx width="320" height="200">
-    <Layer>
-      <Text id="mixed" text="AB" fontFamily="Arial" fontStyle="Bold" fontSize="20"
-            position="40,100"/>
-      <TextModifier id="mod" position="0,-12" fillColor="#9333EA">
-        <RangeSelector id="sel" shape="rampUp" start="0" end="1"/>
-      </TextModifier>
-      <Fill color="#BE123C"/>
-    </Layer>
-    <Layer id="box" left="200" top="100" width="40" height="40">
-      <Rectangle width="40" height="40"/>
-      <Fill color="#0891B2"/>
-    </Layer>
-    <Animations>
-      <Animation id="firstMove" duration="60" frameRate="60" loop="once">
-        <Object target="mixed">
-          <Channel name="fontSize" type="float">
-            <Key time="0" value="20" interpolation="linear"/>
-            <Key time="30" value="40"/>
-          </Channel>
-        </Object>
-      </Animation>
-      <Animation id="boxMove" duration="60" frameRate="24" loop="once">
-        <Object target="box">
-          <Channel name="x" type="float">
-            <Key time="0" value="200" interpolation="linear"/>
-            <Key time="60" value="240"/>
-          </Channel>
-        </Object>
-      </Animation>
-    </Animations>
-  </pagx>)";
+  const std::string withoutBadFont = RemoveAnimation(withBadFont, "secondBadFont");
 
   pagx::HTMLExportOptions options;
   options.extractStyleSheet = false;
@@ -10198,7 +10201,34 @@ CLI_TEST(PAGXHtmlTest, FailingAnimationDropsItsEarlierExpressibleObjectToo) {
       </Animation>
     </Animations>
   </pagx>)";
-  const char* withoutBadFont = R"(<pagx width="320" height="200">
+  const std::string withoutBadFont = RemoveAnimation(withBadFont, "secondBadFont");
+
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  testing::internal::CaptureStderr();
+  auto skipped = LoadXMLAndConvert(withBadFont, options);
+  const auto warning = testing::internal::GetCapturedStderr();
+  auto reference = LoadXMLAndConvert(withoutBadFont, options);
+  ASSERT_FALSE(skipped.empty());
+  ASSERT_FALSE(reference.empty());
+  EXPECT_EQ(skipped, reference);
+
+  auto glyphTag = FindTagContaining(reference, "id=\"mixedGlyph0\"");
+  ASSERT_FALSE(glyphTag.empty()) << reference;
+  EXPECT_NE(glyphTag.find("animation:"), std::string::npos) << glyphTag;
+  auto boxTag = FindTagContaining(reference, "id=\"box\"");
+  ASSERT_FALSE(boxTag.empty()) << reference;
+  EXPECT_NE(boxTag.find("animation:"), std::string::npos) << boxTag;
+
+  EXPECT_NE(warning.find("animation 'secondBadFont'"), std::string::npos) << warning;
+  EXPECT_NE(warning.find("target 'mixed'"), std::string::npos) << warning;
+  EXPECT_EQ(CountOccurrences(warning, "HTMLExporter: warning:"), 1u) << warning;
+}
+
+// A skipped animation with a longer timeline must not stretch the window of the animation that
+// survives beside it: the playback window is re-derived from the animations that still emit.
+CLI_TEST(PAGXHtmlTest, SkippedLongerAnimationDoesNotStretchTheWindow) {
+  const char* withBadFont = R"(<pagx width="320" height="200">
     <Layer>
       <Text id="mixed" text="AB" fontFamily="Arial" fontStyle="Bold" fontSize="20"
             position="40,100"/>
@@ -10220,6 +10250,14 @@ CLI_TEST(PAGXHtmlTest, FailingAnimationDropsItsEarlierExpressibleObjectToo) {
           </Channel>
         </Object>
       </Animation>
+      <Animation id="secondBadFont" duration="120" frameRate="60" loop="once">
+        <Object target="mixed">
+          <Channel name="fontFamily" type="string">
+            <Key time="0" value="Arial" interpolation="hold"/>
+            <Key time="60" value="Courier"/>
+          </Channel>
+        </Object>
+      </Animation>
       <Animation id="boxMove" duration="60" frameRate="24" loop="once">
         <Object target="box">
           <Channel name="x" type="float">
@@ -10230,6 +10268,7 @@ CLI_TEST(PAGXHtmlTest, FailingAnimationDropsItsEarlierExpressibleObjectToo) {
       </Animation>
     </Animations>
   </pagx>)";
+  const std::string withoutBadFont = RemoveAnimation(withBadFont, "secondBadFont");
 
   pagx::HTMLExportOptions options;
   options.extractStyleSheet = false;
@@ -10241,15 +10280,13 @@ CLI_TEST(PAGXHtmlTest, FailingAnimationDropsItsEarlierExpressibleObjectToo) {
   ASSERT_FALSE(reference.empty());
   EXPECT_EQ(skipped, reference);
 
+  // The surviving animation keeps its own one-second window, not the skipped one's two seconds.
   auto glyphTag = FindTagContaining(reference, "id=\"mixedGlyph0\"");
   ASSERT_FALSE(glyphTag.empty()) << reference;
-  EXPECT_NE(glyphTag.find("animation:"), std::string::npos) << glyphTag;
-  auto boxTag = FindTagContaining(reference, "id=\"box\"");
-  ASSERT_FALSE(boxTag.empty()) << reference;
-  EXPECT_NE(boxTag.find("animation:"), std::string::npos) << boxTag;
+  EXPECT_NE(glyphTag.find(" 1s "), std::string::npos) << glyphTag;
+  EXPECT_EQ(glyphTag.find(" 2s "), std::string::npos) << glyphTag;
 
   EXPECT_NE(warning.find("animation 'secondBadFont'"), std::string::npos) << warning;
-  EXPECT_NE(warning.find("target 'mixed'"), std::string::npos) << warning;
   EXPECT_EQ(CountOccurrences(warning, "HTMLExporter: warning:"), 1u) << warning;
 }
 

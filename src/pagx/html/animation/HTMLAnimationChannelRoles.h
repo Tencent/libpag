@@ -190,13 +190,6 @@ struct ChannelBindingRule {
 // registered. The returned pointer stays valid for the lifetime of the process.
 const ChannelBindingRule* LookupChannelBinding(NodeType nodeType, const std::string& channelName);
 
-/**
- * Parses a Path's dynamic point channel name (`point<N>.x` / `point<N>.y`). Those channels are not
- * table rows because the point index is data, so they are matched by shape here and in the binder.
- * Returns false for any other name.
- */
-bool ParsePathPointChannel(const std::string& channelName, size_t& outIndex, bool& outIsX);
-
 TargetChannelRole LookupChannelRole(NodeType nodeType, const std::string& channelName);
 
 // The registered rules, for the consistency test that checks every row names a real family and that

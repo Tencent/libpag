@@ -19,6 +19,7 @@
 #pragma once
 
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include "pagx/html/animation/HTMLAnimationChannelTypes.h"
 
@@ -41,6 +42,9 @@ namespace html_animation {
  * every other target the bundle of the tag its rule rewrites. `objectsOverride` supplies the objects
  * of an ad-hoc mount instead of the ones the animation declares.
  *
+ * `liveSources` receives the animations whose objects still bundle, so the caller can derive the
+ * playback window from them instead of from an animation that was skipped.
+ *
  * `objectSources` maps each object to the animation that contributed it, which a merged mount needs:
  * when one animation's channel cannot drive a Text, only that animation's objects for that Text are
  * dropped and the other objects still bundle. The dropped contribution is reported here so the
@@ -52,7 +56,8 @@ std::vector<DomTargetBundle> GroupObjectsIntoDomBundles(
     const std::unordered_map<const LayerFilter*, const Layer*>& filterToLayer,
     const std::unordered_map<const Path*, Layer*>& maskPathToLayer, size_t mountScope,
     const std::vector<AnimationObject*>* objectsOverride,
-    const std::unordered_map<const AnimationObject*, const Animation*>& objectSources);
+    const std::unordered_map<const AnimationObject*, const Animation*>& objectSources,
+    std::unordered_set<const Animation*>& liveSources);
 
 /**
  * Merges the bundles that ended up on the same DOM tag, keeping the first bundle as the one that

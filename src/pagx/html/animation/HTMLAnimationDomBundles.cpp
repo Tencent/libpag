@@ -367,7 +367,8 @@ std::vector<DomTargetBundle> GroupObjectsIntoDomBundles(
     const std::unordered_map<const LayerFilter*, const Layer*>& filterToLayer,
     const std::unordered_map<const Path*, Layer*>& maskPathToLayer, size_t mountScope,
     const std::vector<AnimationObject*>* objectsOverride,
-    const std::unordered_map<const AnimationObject*, const Animation*>& objectSources) {
+    const std::unordered_map<const AnimationObject*, const Animation*>& objectSources,
+    std::unordered_set<const Animation*>& liveSources) {
   std::vector<DomTargetBundle> bundles;
   std::unordered_map<std::string, size_t> bundleIndex;
   std::set<std::pair<const Animation*, const Text*>> failedContributions = {};
@@ -422,6 +423,7 @@ std::vector<DomTargetBundle> GroupObjectsIntoDomBundles(
     if (layoutOwner != nullptr && failedContributions.count({source, layoutOwner}) > 0) {
       continue;
     }
+    liveSources.insert(source);
     const auto nType = targetNode->nodeType();
     bool composedTarget = false;
     AppendGlyphBundles(ctx, obj, targetNode, bundles, composedTarget);

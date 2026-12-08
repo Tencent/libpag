@@ -284,7 +284,6 @@ class HTMLWriterContext {
   // Whether the export turns the document's authored animations into CSS. Off unless the caller
   // asks for them: the importer defaults the same way, and a static frame is the historical
   // output of every exporter entry point.
-  bool exportAnimations = false;
   // Fade variables of the layers that currently distribute their alpha to their paints, outermost
   // first. A paint multiplies all of them, so nested fading layers compound (R16).
   std::vector<std::string> fadeVars = {};

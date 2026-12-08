@@ -86,6 +86,9 @@ struct MountGroup {
   // Which animation contributed each object. Merged mounts share one rule, but a failure belongs to
   // a single animation, so the compiler can drop that animation's objects and keep the rest.
   std::unordered_map<const AnimationObject*, const Animation*> objectSources = {};
+  // Mount index each animation joined this group at. A skipped animation must not keep deciding the
+  // playback window or the rule order, so both are re-derived from the animations that survive.
+  std::unordered_map<const Animation*, size_t> sourceMountIndex = {};
   // Index of the last authored mount that joined this group. Rules have to be emitted in this order:
   // a group created early can still own the later writer, and CSS applies the claim of the last
   // `animation` in the list (mounts of 60, 120 and 60 frames can interleave).
@@ -171,6 +174,7 @@ std::vector<MountGroup> CollectMountGroups(const std::vector<AnimationMount>& mo
     }
     auto& group = groups[it->second];
     group.lastMountIndex = thisMountIndex;
+    group.sourceMountIndex[anim] = thisMountIndex;
     // The rule's window is the longest timeline in the group; every shorter one holds its end value.
     if (anim->duration > group.animation->duration) {
       group.animation = anim;
@@ -720,11 +724,37 @@ bool JudgeComposedText(CompileContext& c, const MountGroup& group,
   return true;
 }
 
-void CompileMountGroup(CompileContext& c, const MountGroup& group) {
+void CompileMountGroup(CompileContext& c, MountGroup& group) {
+  std::unordered_set<const Animation*> liveSources = {};
   auto bundles = GroupObjectsIntoDomBundles(c.doc, group.animation, c.ctx, c.solidToPainter,
                                             c.filterToLayer, c.maskPathToLayer, group.scope,
-                                            &group.objects, group.objectSources);
+                                            &group.objects, group.objectSources, liveSources);
   MergeBundlesByDomId(bundles);
+  // The window and the rule order belong to the animations that survived, not to the longest one
+  // the merge happened to see: a skipped animation must not stretch another one's playback.
+  const Animation* playback = nullptr;
+  size_t liveLastMount = 0;
+  bool hasLiveMount = false;
+  for (auto* source : liveSources) {
+    if (source == nullptr) {
+      continue;
+    }
+    if (playback == nullptr || source->duration > playback->duration) {
+      playback = source;
+    }
+    auto mountIt = group.sourceMountIndex.find(source);
+    if (mountIt == group.sourceMountIndex.end()) {
+      continue;
+    }
+    liveLastMount = hasLiveMount ? std::max(liveLastMount, mountIt->second) : mountIt->second;
+    hasLiveMount = true;
+  }
+  if (playback != nullptr) {
+    group.animation = playback;
+  }
+  if (hasLiveMount) {
+    group.lastMountIndex = liveLastMount;
+  }
   for (auto& bundle : bundles) {
     if (bundle.primaryHost == nullptr || bundle.primaryHost->nodeType() != NodeType::Layer) {
       continue;
@@ -861,7 +891,8 @@ std::string CompileAnimation(
                       maskPathToLayer,
                       BuildTagIndex(bodyHtml),
                       BuildAnimatedTagIndex(ctx)};
-  for (const auto& group : CollectMountGroups(mounts)) {
+  auto groups = CollectMountGroups(mounts);
+  for (auto& group : groups) {
     CompileMountGroup(c, group);
   }
   std::string editError;

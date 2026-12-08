@@ -17,7 +17,6 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "pagx/html/animation/HTMLAnimationChannelRoles.h"
-#include <cstdlib>
 
 namespace pagx {
 namespace html_animation {
@@ -256,32 +255,6 @@ bool IsRepeaterRole(TargetChannelRole role) {
     default:
       return false;
   }
-}
-
-bool ParsePathPointChannel(const std::string& channelName, size_t& outIndex, bool& outIsX) {
-  if (channelName.rfind("point", 0) != 0) {
-    return false;
-  }
-  size_t dotPos = channelName.find('.', 5);
-  if (dotPos == std::string::npos || dotPos == 5) {
-    return false;
-  }
-  std::string idxStr = channelName.substr(5, dotPos - 5);
-  for (char c : idxStr) {
-    if (c < '0' || c > '9') {
-      return false;
-    }
-  }
-  std::string axis = channelName.substr(dotPos + 1);
-  if (axis == "x") {
-    outIsX = true;
-  } else if (axis == "y") {
-    outIsX = false;
-  } else {
-    return false;
-  }
-  outIndex = static_cast<size_t>(std::strtoul(idxStr.c_str(), nullptr, 10));
-  return true;
 }
 
 const ChannelBindingRule* LookupChannelBinding(NodeType nodeType, const std::string& channelName) {
