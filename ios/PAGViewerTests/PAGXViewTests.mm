@@ -21,6 +21,7 @@
 
 #import "PAGXFonts.h"
 #import "PAGXImage.h"
+#import "PAGXRenderTarget.h"
 #import "PAGXSpec.h"
 #import "PAGXView.h"
 #import "PAGXViewInternal.h"
@@ -128,6 +129,46 @@ constexpr int TallBandColors[TallBandColorCount] = {
 
 NSString* const TallSlotName = @"banner";
 NSString* const TallSlotId = @"slot_banner";
+
+// The ten-screen scrolling sample. It repeats the structure of the three-screen one, so the memory
+// a page costs can be compared between the two lengths.
+constexpr int LongWidth = 375;
+constexpr int LongHeight = 6000;
+constexpr int LongStep = 240;
+constexpr float LongSlotX = 20;
+constexpr float LongSlotY = 2700;
+constexpr float LongSlotWidth = 335;
+constexpr float LongSlotHeight = 60;
+constexpr float LongTopHotspotTop = 40;
+constexpr float LongMidHotspotTop = 2950;
+constexpr float LongBottomHotspotTop = 5920;
+constexpr float LongHotspotHeight = 60;
+
+NSString* const LongSlotName = @"banner";
+NSString* const LongSlotId = @"slot_banner";
+
+// A mounted render surface stores four bytes per pixel.
+constexpr int BytesPerPixel = 4;
+constexpr double MemoryTolerance = 0.1;
+
+/**
+ * What the mounted render surfaces of a view cost.
+ */
+struct Peak {
+  uint64_t surfaceBytes;
+  uint64_t windowCount;
+  uint64_t footprintBytes;
+};
+
+uint64_t CurrentFootprint() {
+  task_vm_info_data_t info = {};
+  mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+  if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) !=
+      KERN_SUCCESS) {
+    return 0;
+  }
+  return info.phys_footprint;
+}
 
 int MaxChannelDiff(const uint8_t* first, const uint8_t* second) {
   int result = 0;
@@ -1218,6 +1259,119 @@ int MaxChannelDiff(const uint8_t* first, const uint8_t* second) {
   XCTAssertNotEqual(first, second, @"The scenes must not be shared.");
 }
 
+/**
+ * Covers the memory a page costs: scrolling a ten-screen page to its end must not cost noticeably
+ * more than scrolling a three-screen one, because only the strips around the visible area stay
+ * alive. The peak is the sum of the pixel bytes of the mounted render surfaces and the number of
+ * windows that hold the shared device; the footprint of the whole process is only recorded, because
+ * the fallback image and the document grow with the length of the page.
+ */
+- (void)testStripMemory {
+  Peak shortPeak = [self awaitScrollPeakWithSpec:[self scrollSpec]
+                                    designHeight:ScrollHeight
+                                            step:ScrollStep];
+  Peak longPeak = [self awaitScrollPeakWithSpec:[self longSpec]
+                                   designHeight:LongHeight
+                                           step:LongStep];
+  NSLog(@"strip_memory: 3 screens %llu bytes in %ld windows, footprint %llu; 10 screens %llu bytes "
+        @"in %ld windows, footprint %llu",
+        shortPeak.surfaceBytes, (long)shortPeak.windowCount, shortPeak.footprintBytes,
+        longPeak.surfaceBytes, (long)longPeak.windowCount, longPeak.footprintBytes);
+  XCTAssertTrue(shortPeak.surfaceBytes > 0, @"The three-screen page has no render surface.");
+  XCTAssertTrue(longPeak.surfaceBytes > 0, @"The ten-screen page has no render surface.");
+  XCTAssertTrue(shortPeak.windowCount > 0, @"The three-screen page holds no window.");
+  [self assertPeak:longPeak.surfaceBytes
+      withinOfPeak:shortPeak.surfaceBytes
+           message:@"The render surfaces of the ten-screen page cost %llu bytes and the "
+                   @"three-screen page %llu."];
+  [self assertPeak:longPeak.windowCount
+      withinOfPeak:shortPeak.windowCount
+           message:@"The ten-screen page holds %ld windows and the three-screen page %ld."];
+}
+
+/**
+ * Checks that the two costs differ by less than the tolerance the memory case allows.
+ */
+- (void)assertPeak:(double)actual withinOfPeak:(double)expected message:(NSString*)message {
+  double difference = fabs(actual - expected) / expected;
+  XCTAssertTrue(difference < MemoryTolerance, @"%@ The difference is %f.", message, difference);
+}
+
+/**
+ * Scrolls a page of the given design height to its end and returns the highest cost the render
+ * surfaces of the view reached on the way.
+ */
+- (Peak)awaitScrollPeakWithSpec:(PAGXSpec*)spec designHeight:(int)designHeight step:(int)step {
+  NSInteger windowsBefore = [PAGXRenderTarget attachedWindowCount];
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, ScrollWidth, ScrollViewHeight)];
+  view.contentScaleFactor = 1;
+  view.spec = spec;
+  XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+  view.onFirstFrame = ^{
+    [firstFrame fulfill];
+  };
+  [self.hostView addSubview:view];
+  [self waitForExpectations:@[ firstFrame ] timeout:10];
+
+  Peak peak = {0, 0, 0};
+  CGFloat maxOffset = designHeight - ScrollViewHeight;
+  for (CGFloat offset = 0; offset <= maxOffset; offset += step) {
+    view.scrollView.contentOffset = CGPointMake(0, offset);
+    [self awaitStripsSettledInView:view];
+    Peak sample = [self samplePeakInView:view windowsBefore:windowsBefore];
+    if (sample.surfaceBytes > peak.surfaceBytes) {
+      peak.surfaceBytes = sample.surfaceBytes;
+    }
+    if (sample.windowCount > peak.windowCount) {
+      peak.windowCount = sample.windowCount;
+    }
+    if (sample.footprintBytes > peak.footprintBytes) {
+      peak.footprintBytes = sample.footprintBytes;
+    }
+  }
+  [view removeFromSuperview];
+  return peak;
+}
+
+/**
+ * Runs the run loop until every strip that is assigned to a window has been drawn at it, so the
+ * sample taken afterwards sees the surfaces the scroll position really costs.
+ */
+- (void)awaitStripsSettledInView:(PAGXView*)view {
+  NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:5];
+  while ([deadline timeIntervalSinceNow] > 0) {
+    BOOL settled = YES;
+    for (PAGXStripInfo* info in [view testStrips]) {
+      if (info.index >= 0 && !info.ready) {
+        settled = NO;
+        break;
+      }
+    }
+    if (settled) {
+      return;
+    }
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+  }
+}
+
+/**
+ * Returns what the mounted render surfaces of the view cost right now: the pixel bytes they store,
+ * the number of windows this view holds on the shared device and the footprint of the whole
+ * process.
+ */
+- (Peak)samplePeakInView:(PAGXView*)view windowsBefore:(NSInteger)windowsBefore {
+  Peak peak = {0, 0, 0};
+  CGFloat scale = view.contentScaleFactor;
+  for (NSValue* value in [view testSurfaceSizes]) {
+    CGSize size = value.CGSizeValue;
+    peak.surfaceBytes += static_cast<uint64_t>(size.width * scale) *
+                         static_cast<uint64_t>(size.height * scale) * BytesPerPixel;
+  }
+  peak.windowCount = [PAGXRenderTarget attachedWindowCount] - windowsBefore;
+  peak.footprintBytes = CurrentFootprint();
+  return peak;
+}
+
 - (void)assertNoSurfaceTallerThan:(CGFloat)limit inView:(PAGXView*)view {
   NSArray<NSValue*>* sizes = [view testSurfaceSizes];
   XCTAssertTrue(sizes.count > 0, @"The view has no render surface.");
@@ -1889,6 +2043,39 @@ destinationBytesPerImage:width * height * 4];
   XCTAssertEqualWithAccuracy(pixel[0], red, 2, @"Unexpected red at (%d, %d).", x, y);
   XCTAssertEqualWithAccuracy(pixel[1], green, 2, @"Unexpected green at (%d, %d).", x, y);
   XCTAssertEqualWithAccuracy(pixel[2], blue, 2, @"Unexpected blue at (%d, %d).", x, y);
+}
+
+- (PAGXSpec*)longSpec {
+  PAGXFallbackSlice* slice =
+      [[PAGXFallbackSlice alloc] initWithResource:@"long.png"
+                                             rect:CGRectMake(0, 0, LongWidth, LongHeight)];
+  PAGXHotspotRect* top = [[PAGXHotspotRect alloc] initWithId:@"hs_top"
+                                                        rect:CGRectMake(20, LongTopHotspotTop, 335,
+                                                                        LongHotspotHeight)
+                                                       label:nil];
+  PAGXHotspotRect* middle = [[PAGXHotspotRect alloc] initWithId:@"hs_mid"
+                                                           rect:CGRectMake(20, LongMidHotspotTop,
+                                                                           335, LongHotspotHeight)
+                                                          label:nil];
+  PAGXHotspotRect* bottom = [[PAGXHotspotRect alloc] initWithId:@"hs_bottom"
+                                                          rect:CGRectMake(20, LongBottomHotspotTop,
+                                                                          335, LongHotspotHeight)
+                                                         label:nil];
+  PAGXSlotRect* slot = [[PAGXSlotRect alloc] initWithId:LongSlotId
+                                                  name:LongSlotName
+                                                  rect:CGRectMake(LongSlotX, LongSlotY,
+                                                                  LongSlotWidth, LongSlotHeight)];
+  return [[PAGXSpec alloc] initWithAsset:@"long.pag"
+                            subdirectory:nil
+                                  bundle:[NSBundle bundleForClass:[PAGXViewTests class]]
+                                fallback:@[ slice ]
+                                    size:CGSizeMake(LongWidth, LongHeight)
+                                  scroll:PAGXScrollVertical
+                                requires:[NSSet set]
+                                hotspots:@[ top, middle, bottom ]
+                                   slots:@[ slot ]
+                             themeFields:@{}
+  ];
 }
 
 - (PAGXSpec*)scrollSpec {

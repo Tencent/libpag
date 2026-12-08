@@ -1,0 +1,300 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- A ten-screen tall scrolling island. It repeats the structure of the three-screen
+     scrolling sample so the memory a page costs can be compared between the two lengths:
+     every 100 pixel band has its own color, a frosted card crosses every strip boundary
+     so background blur is sampled across strips, and the marker sits right above the slot. -->
+<pagx width="375" height="6000">
+  <Layer id="band0" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#E53935"/>
+  </Layer>
+  <Layer id="band1" top="100" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#D81B60"/>
+  </Layer>
+  <Layer id="band2" top="200" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#8E24AA"/>
+  </Layer>
+  <Layer id="band3" top="300" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#5E35B1"/>
+  </Layer>
+  <Layer id="band4" top="400" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#3949AB"/>
+  </Layer>
+  <Layer id="band5" top="500" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#1E88E5"/>
+  </Layer>
+  <Layer id="band6" top="600" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#00897B"/>
+  </Layer>
+  <Layer id="band7" top="700" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#43A047"/>
+  </Layer>
+  <Layer id="band8" top="800" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#7CB342"/>
+  </Layer>
+  <Layer id="band9" top="900" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#FDD835"/>
+  </Layer>
+  <Layer id="band10" top="1000" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#FB8C00"/>
+  </Layer>
+  <Layer id="band11" top="1100" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#F4511E"/>
+  </Layer>
+  <Layer id="band12" top="1200" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#6D4C41"/>
+  </Layer>
+  <Layer id="band13" top="1300" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#546E7A"/>
+  </Layer>
+  <Layer id="band14" top="1400" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#00ACC1"/>
+  </Layer>
+  <Layer id="band15" top="1500" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#C0CA33"/>
+  </Layer>
+  <Layer id="band16" top="1600" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#FFB300"/>
+  </Layer>
+  <Layer id="band17" top="1700" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#F06292"/>
+  </Layer>
+  <Layer id="band18" top="1800" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#E53935"/>
+  </Layer>
+  <Layer id="band19" top="1900" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#D81B60"/>
+  </Layer>
+  <Layer id="band20" top="2000" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#8E24AA"/>
+  </Layer>
+  <Layer id="band21" top="2100" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#5E35B1"/>
+  </Layer>
+  <Layer id="band22" top="2200" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#3949AB"/>
+  </Layer>
+  <Layer id="band23" top="2300" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#1E88E5"/>
+  </Layer>
+  <Layer id="band24" top="2400" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#00897B"/>
+  </Layer>
+  <Layer id="band25" top="2500" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#43A047"/>
+  </Layer>
+  <Layer id="band26" top="2600" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#7CB342"/>
+  </Layer>
+  <Layer id="band27" top="2700" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#FDD835"/>
+  </Layer>
+  <Layer id="band28" top="2800" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#FB8C00"/>
+  </Layer>
+  <Layer id="band29" top="2900" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#F4511E"/>
+  </Layer>
+  <Layer id="band30" top="3000" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#6D4C41"/>
+  </Layer>
+  <Layer id="band31" top="3100" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#546E7A"/>
+  </Layer>
+  <Layer id="band32" top="3200" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#00ACC1"/>
+  </Layer>
+  <Layer id="band33" top="3300" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#C0CA33"/>
+  </Layer>
+  <Layer id="band34" top="3400" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#FFB300"/>
+  </Layer>
+  <Layer id="band35" top="3500" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#F06292"/>
+  </Layer>
+  <Layer id="band36" top="3600" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#E53935"/>
+  </Layer>
+  <Layer id="band37" top="3700" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#D81B60"/>
+  </Layer>
+  <Layer id="band38" top="3800" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#8E24AA"/>
+  </Layer>
+  <Layer id="band39" top="3900" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#5E35B1"/>
+  </Layer>
+  <Layer id="band40" top="4000" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#3949AB"/>
+  </Layer>
+  <Layer id="band41" top="4100" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#1E88E5"/>
+  </Layer>
+  <Layer id="band42" top="4200" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#00897B"/>
+  </Layer>
+  <Layer id="band43" top="4300" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#43A047"/>
+  </Layer>
+  <Layer id="band44" top="4400" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#7CB342"/>
+  </Layer>
+  <Layer id="band45" top="4500" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#FDD835"/>
+  </Layer>
+  <Layer id="band46" top="4600" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#FB8C00"/>
+  </Layer>
+  <Layer id="band47" top="4700" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#F4511E"/>
+  </Layer>
+  <Layer id="band48" top="4800" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#6D4C41"/>
+  </Layer>
+  <Layer id="band49" top="4900" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#546E7A"/>
+  </Layer>
+  <Layer id="band50" top="5000" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#00ACC1"/>
+  </Layer>
+  <Layer id="band51" top="5100" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#C0CA33"/>
+  </Layer>
+  <Layer id="band52" top="5200" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#FFB300"/>
+  </Layer>
+  <Layer id="band53" top="5300" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#F06292"/>
+  </Layer>
+  <Layer id="band54" top="5400" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#E53935"/>
+  </Layer>
+  <Layer id="band55" top="5500" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#D81B60"/>
+  </Layer>
+  <Layer id="band56" top="5600" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#8E24AA"/>
+  </Layer>
+  <Layer id="band57" top="5700" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#5E35B1"/>
+  </Layer>
+  <Layer id="band58" top="5800" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#3949AB"/>
+  </Layer>
+  <Layer id="band59" top="5900" width="375" height="100">
+    <Rectangle width="375" height="100"/>
+    <Fill color="#1E88E5"/>
+  </Layer>
+  <Layer id="frostedCard600" left="40" top="500" width="295" height="200">
+    <Rectangle width="295" height="200" roundness="16"/>
+    <Fill color="#FFFFFF59"/>
+    <BackgroundBlurStyle blurX="12" blurY="12"/>
+  </Layer>
+  <Layer id="frostedCard1200" left="40" top="1100" width="295" height="200">
+    <Rectangle width="295" height="200" roundness="16"/>
+    <Fill color="#FFFFFF59"/>
+    <BackgroundBlurStyle blurX="12" blurY="12"/>
+  </Layer>
+  <Layer id="frostedCard1800" left="40" top="1700" width="295" height="200">
+    <Rectangle width="295" height="200" roundness="16"/>
+    <Fill color="#FFFFFF59"/>
+    <BackgroundBlurStyle blurX="12" blurY="12"/>
+  </Layer>
+  <Layer id="frostedCard2400" left="40" top="2300" width="295" height="200">
+    <Rectangle width="295" height="200" roundness="16"/>
+    <Fill color="#FFFFFF59"/>
+    <BackgroundBlurStyle blurX="12" blurY="12"/>
+  </Layer>
+  <Layer id="frostedCard3000" left="40" top="2900" width="295" height="200">
+    <Rectangle width="295" height="200" roundness="16"/>
+    <Fill color="#FFFFFF59"/>
+    <BackgroundBlurStyle blurX="12" blurY="12"/>
+  </Layer>
+  <Layer id="frostedCard3600" left="40" top="3500" width="295" height="200">
+    <Rectangle width="295" height="200" roundness="16"/>
+    <Fill color="#FFFFFF59"/>
+    <BackgroundBlurStyle blurX="12" blurY="12"/>
+  </Layer>
+  <Layer id="frostedCard4200" left="40" top="4100" width="295" height="200">
+    <Rectangle width="295" height="200" roundness="16"/>
+    <Fill color="#FFFFFF59"/>
+    <BackgroundBlurStyle blurX="12" blurY="12"/>
+  </Layer>
+  <Layer id="frostedCard4800" left="40" top="4700" width="295" height="200">
+    <Rectangle width="295" height="200" roundness="16"/>
+    <Fill color="#FFFFFF59"/>
+    <BackgroundBlurStyle blurX="12" blurY="12"/>
+  </Layer>
+  <Layer id="frostedCard5400" left="40" top="5300" width="295" height="200">
+    <Rectangle width="295" height="200" roundness="16"/>
+    <Fill color="#FFFFFF59"/>
+    <BackgroundBlurStyle blurX="12" blurY="12"/>
+  </Layer>
+  <Layer id="slotMarker" left="20" top="2680" width="335" height="20">
+    <Rectangle width="335" height="20"/>
+    <Fill color="#00FF00"/>
+  </Layer>
+  <Layer id="slot_banner" role="slot" left="20" top="2700" width="335" height="60"/>
+  <Layer id="hs_top" role="hotspot" left="20" top="40" width="335" height="60"/>
+  <Layer id="hs_mid" role="hotspot" left="20" top="2950" width="335" height="60"/>
+  <Layer id="hs_bottom" role="hotspot" left="20" top="5920" width="335" height="60"/>
+</pagx>

@@ -26,6 +26,8 @@
 		9A3C0DE0F1E2D3C4B5A69788 /* scroll.png in Resources */ = {isa = PBXBuildFile; fileRef = 9A4C0DE0F1E2D3C4B5A69788 /* scroll.png */; };
 		9B1C0DE0F1E2D3C4B5A69788 /* tall.pag in Resources */ = {isa = PBXBuildFile; fileRef = 9B2C0DE0F1E2D3C4B5A69788 /* tall.pag */; };
 		9B3C0DE0F1E2D3C4B5A69788 /* tall.png in Resources */ = {isa = PBXBuildFile; fileRef = 9B4C0DE0F1E2D3C4B5A69788 /* tall.png */; };
+		9D1C0DE0F1E2D3C4B5A69788 /* long.pag in Resources */ = {isa = PBXBuildFile; fileRef = 9D2C0DE0F1E2D3C4B5A69788 /* long.pag */; };
+		9D3C0DE0F1E2D3C4B5A69788 /* long.png in Resources */ = {isa = PBXBuildFile; fileRef = 9D4C0DE0F1E2D3C4B5A69788 /* long.png */; };
 		F11C0DE0F1E2D3C4B5A69788 /* states.pag in Resources */ = {isa = PBXBuildFile; fileRef = F21C0DE0F1E2D3C4B5A69788 /* states.pag */; };
 		F31C0DE0F1E2D3C4B5A69788 /* states.png in Resources */ = {isa = PBXBuildFile; fileRef = F41C0DE0F1E2D3C4B5A69788 /* states.png */; };
 		39FFF834E36D215369A6C844 /* QuartzCore.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 077CD20EF6AA82C6B688110D /* QuartzCore.framework */; };
@@ -150,6 +152,8 @@
 		9A4C0DE0F1E2D3C4B5A69788 /* scroll.png */ = {isa = PBXFileReference; includeInIndex = 1; name = scroll.png; path = ../resources/pagx/pagxview/scroll.png; sourceTree = "<group>"; };
 		9B2C0DE0F1E2D3C4B5A69788 /* tall.pag */ = {isa = PBXFileReference; includeInIndex = 1; name = tall.pag; path = ../resources/pagx/pagxview/tall.pag; sourceTree = "<group>"; };
 		9B4C0DE0F1E2D3C4B5A69788 /* tall.png */ = {isa = PBXFileReference; includeInIndex = 1; name = tall.png; path = ../resources/pagx/pagxview/tall.png; sourceTree = "<group>"; };
+		9D2C0DE0F1E2D3C4B5A69788 /* long.pag */ = {isa = PBXFileReference; includeInIndex = 1; name = long.pag; path = ../resources/pagx/pagxview/long.pag; sourceTree = "<group>"; };
+		9D4C0DE0F1E2D3C4B5A69788 /* long.png */ = {isa = PBXFileReference; includeInIndex = 1; name = long.png; path = ../resources/pagx/pagxview/long.png; sourceTree = "<group>"; };
 		F21C0DE0F1E2D3C4B5A69788 /* states.pag */ = {isa = PBXFileReference; includeInIndex = 1; name = states.pag; path = ../resources/pagx/pagxview/states.pag; sourceTree = "<group>"; };
 		F41C0DE0F1E2D3C4B5A69788 /* states.png */ = {isa = PBXFileReference; includeInIndex = 1; name = states.png; path = ../resources/pagx/pagxview/states.png; sourceTree = "<group>"; };
 		2375A7DB46144A489D58A363 /* PAGViewerTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = PAGViewerTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -416,6 +420,8 @@
 				9A4C0DE0F1E2D3C4B5A69788 /* scroll.png */,
 				9B2C0DE0F1E2D3C4B5A69788 /* tall.pag */,
 				9B4C0DE0F1E2D3C4B5A69788 /* tall.png */,
+				9D2C0DE0F1E2D3C4B5A69788 /* long.pag */,
+				9D4C0DE0F1E2D3C4B5A69788 /* long.png */,
 				F21C0DE0F1E2D3C4B5A69788 /* states.pag */,
 				F41C0DE0F1E2D3C4B5A69788 /* states.png */,
 			);
@@ -545,6 +551,8 @@
 				9A3C0DE0F1E2D3C4B5A69788 /* scroll.png in Resources */,
 				9B1C0DE0F1E2D3C4B5A69788 /* tall.pag in Resources */,
 				9B3C0DE0F1E2D3C4B5A69788 /* tall.png in Resources */,
+				9D1C0DE0F1E2D3C4B5A69788 /* long.pag in Resources */,
+				9D3C0DE0F1E2D3C4B5A69788 /* long.png in Resources */,
 				F11C0DE0F1E2D3C4B5A69788 /* states.pag in Resources */,
 				F31C0DE0F1E2D3C4B5A69788 /* states.png in Resources */,
 			);

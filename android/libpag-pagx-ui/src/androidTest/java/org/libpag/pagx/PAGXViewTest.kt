@@ -187,6 +187,25 @@ class PAGXViewTest {
         private const val RECREATE_MOVER_LEFT_X = 100
         private const val RECREATE_FIRST_FRAMES = 2
 
+        // The ten-screen scrolling sample. It repeats the structure of the three-screen one, so the
+        // memory a page costs can be compared between the two lengths.
+        private const val LONG_WIDTH = 375
+        private const val LONG_HEIGHT = 6000
+        private const val LONG_SLOT_NAME = "banner"
+        private const val LONG_SLOT_ID = "slot_banner"
+        private const val LONG_SLOT_X = 20f
+        private const val LONG_SLOT_Y = 2700f
+        private const val LONG_SLOT_WIDTH = 335f
+        private const val LONG_SLOT_HEIGHT = 60f
+        private const val LONG_TOP_HOTSPOT_TOP = 40f
+        private const val LONG_MID_HOTSPOT_TOP = 2950f
+        private const val LONG_BOTTOM_HOTSPOT_TOP = 5920f
+        private const val LONG_HOTSPOT_HEIGHT = 60f
+        private const val LONG_STEP = 240
+        // A mounted render surface stores four bytes per pixel.
+        private const val BYTES_PER_PIXEL = 4
+        private const val MEMORY_TOLERANCE = 0.1
+
         @BeforeClass
         @JvmStatic
         fun registerFont() {
@@ -1430,6 +1449,139 @@ class PAGXViewTest {
     }
 
     /**
+     * Covers the memory a page costs: scrolling a ten-screen page to its end must not cost
+     * noticeably more than scrolling a three-screen one, because only the strips around the visible
+     * area stay alive. The peak is the sum of the pixel bytes of the mounted render surfaces and the
+     * number of windows that hold the shared device; the footprint of the whole process is only
+     * recorded, because the fallback image and the document grow with the length of the page.
+     */
+    @Test
+    fun strip_memory() {
+        val shortPeak = awaitScrollPeak(scrollSpec(), SCROLL_HEIGHT, SCROLL_STEP)
+        val longPeak = awaitScrollPeak(longSpec(), LONG_HEIGHT, LONG_STEP)
+        Log.i(
+            "PAGXViewTest",
+            "strip_memory: 3 screens ${shortPeak.surfaceBytes} bytes in " +
+                "${shortPeak.windowCount} windows, footprint ${shortPeak.footprintBytes}; " +
+                "10 screens ${longPeak.surfaceBytes} bytes in ${longPeak.windowCount} windows, " +
+                "footprint ${longPeak.footprintBytes}"
+        )
+        assertTrue("The three-screen page has no render surface.", shortPeak.surfaceBytes > 0)
+        assertTrue("The ten-screen page has no render surface.", longPeak.surfaceBytes > 0)
+        assertTrue("The three-screen page holds no window.", shortPeak.windowCount > 0)
+        assertWithin(
+            "The render surfaces of the ten-screen page cost ${longPeak.surfaceBytes} bytes and " +
+                "the three-screen page ${shortPeak.surfaceBytes}.",
+            longPeak.surfaceBytes.toDouble(),
+            shortPeak.surfaceBytes.toDouble()
+        )
+        assertWithin(
+            "The ten-screen page holds ${longPeak.windowCount} windows and the three-screen page " +
+                "${shortPeak.windowCount}.",
+            longPeak.windowCount.toDouble(),
+            shortPeak.windowCount.toDouble()
+        )
+    }
+
+    /**
+     * Checks that the two costs differ by less than the tolerance the memory case allows.
+     */
+    private fun assertWithin(message: String, actual: Double, expected: Double) {
+        val difference = abs(actual - expected) / expected
+        assertTrue("$message The difference is $difference.", difference < MEMORY_TOLERANCE)
+    }
+
+    /**
+     * Scrolls a page of the given design height to its end and returns the highest cost the render
+     * surfaces of the view reached on the way.
+     */
+    private fun awaitScrollPeak(spec: PAGXSpec, designHeight: Int, step: Int): Peak {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val firstFrame = CountDownLatch(1)
+        var peak = Peak(0, 0, 0)
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            var view: PAGXView? = null
+            var windowsBefore = 0
+            scenario.onActivity { activity ->
+                windowsBefore = PAGXRenderTarget.deviceStats()[1]
+                val pagxView = PAGXView(viewContext)
+                pagxView.setSpec(spec)
+                pagxView.setOnFirstFrameListener { firstFrame.countDown() }
+                activity.content.addView(
+                    pagxView,
+                    FrameLayout.LayoutParams(SCROLL_WIDTH, SCROLL_VIEW_HEIGHT)
+                )
+                view = pagxView
+            }
+            assertTrue("The first frame was not drawn.", firstFrame.await(10, TimeUnit.SECONDS))
+            val maxScroll = designHeight - SCROLL_VIEW_HEIGHT
+            var offset = 0
+            while (offset <= maxScroll) {
+                val current = offset
+                instrumentation.runOnMainSync { view!!.scrollContentTo(current) }
+                assertEquals(current, awaitContentScrollY(view!!, current))
+                awaitStripsSettled(view!!)
+                val sample = samplePeak(view!!, windowsBefore)
+                peak = Peak(
+                    maxOf(peak.surfaceBytes, sample.surfaceBytes),
+                    maxOf(peak.windowCount, sample.windowCount),
+                    maxOf(peak.footprintBytes, sample.footprintBytes)
+                )
+                offset += step
+            }
+        }
+        return peak
+    }
+
+    /**
+     * Waits until every strip that is assigned to a window has been drawn at it, so the sample
+     * taken afterwards sees the surfaces the scroll position really costs.
+     */
+    private fun awaitStripsSettled(view: PAGXView) {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val deadline = System.currentTimeMillis() + 5000
+        while (System.currentTimeMillis() < deadline) {
+            val settled = arrayOfNulls<Boolean>(1)
+            instrumentation.runOnMainSync {
+                settled[0] = view.strips.none { it.index >= 0 && !it.ready }
+            }
+            if (settled[0] == true) {
+                return
+            }
+            Thread.sleep(50)
+        }
+    }
+
+    /**
+     * Returns what the mounted render surfaces of the view cost right now: the pixel bytes they
+     * store, the number of windows this view holds on the shared device and the footprint of the
+     * whole process.
+     */
+    private fun samplePeak(view: PAGXView, windowsBefore: Int): Peak {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val holder = arrayOfNulls<Long>(1)
+        instrumentation.runOnMainSync {
+            val surfaces = ArrayList<TextureView>()
+            collectTextureViews(view, surfaces)
+            var bytes = 0L
+            for (surface in surfaces) {
+                if (surface.visibility != View.VISIBLE) {
+                    continue
+                }
+                bytes += surface.width.toLong() * surface.height.toLong() * BYTES_PER_PIXEL
+            }
+            holder[0] = bytes
+        }
+        val windows = PAGXRenderTarget.deviceStats()[1] - windowsBefore
+        val memoryInfo = android.os.Debug.MemoryInfo()
+        android.os.Debug.getMemoryInfo(memoryInfo)
+        return Peak(holder[0]!!, windows, memoryInfo.totalPss.toLong() * 1024L)
+    }
+
+    private class Peak(val surfaceBytes: Long, val windowCount: Int, val footprintBytes: Long)
+
+    /**
      * Waits until the activity has delivered the given number of first frames.
      */
     private fun awaitFirstFrames(activity: PAGXRecreateTestActivity, expected: Int) {
@@ -1441,6 +1593,34 @@ class PAGXViewTest {
             Thread.sleep(50)
         }
         throw AssertionError("Only ${activity.firstFrameCount.get()} of $expected first frames arrived.")
+    }
+
+    private fun longSpec(): PAGXSpec {
+        return PAGXSpec(
+            asset = "long.pag",
+            fallback = listOf(
+                PAGXFallbackSlice("long.png", 0f, 0f, LONG_WIDTH.toFloat(), LONG_HEIGHT.toFloat())
+            ),
+            size = PAGXSize(LONG_WIDTH.toFloat(), LONG_HEIGHT.toFloat()),
+            scroll = PAGXScroll.VERTICAL,
+            hotspots = listOf(
+                PAGXHotspotRect("hs_top", 20f, LONG_TOP_HOTSPOT_TOP, 335f, LONG_HOTSPOT_HEIGHT),
+                PAGXHotspotRect("hs_mid", 20f, LONG_MID_HOTSPOT_TOP, 335f, LONG_HOTSPOT_HEIGHT),
+                PAGXHotspotRect(
+                    "hs_bottom", 20f, LONG_BOTTOM_HOTSPOT_TOP, 335f, LONG_HOTSPOT_HEIGHT
+                )
+            ),
+            slots = listOf(
+                PAGXSlotRect(
+                    LONG_SLOT_ID,
+                    LONG_SLOT_NAME,
+                    LONG_SLOT_X,
+                    LONG_SLOT_Y,
+                    LONG_SLOT_WIDTH,
+                    LONG_SLOT_HEIGHT
+                )
+            )
+        )
     }
 
     private fun tallSpec(): PAGXSpec {
