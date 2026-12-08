@@ -94,6 +94,7 @@ struct InheritedStyle {
   std::string letterSpacing = {};   // Empty means not set.
   std::string textAnchor = {};      // Empty means not set (start/middle/end).
   std::string textDecoration = {};  // Empty means not set (underline/line-through).
+  std::string textTransform = {};   // Empty means not set (uppercase/lowercase/capitalize).
 };
 
 /**
@@ -144,7 +145,8 @@ class SVGParserContext {
     // alpha to the whole run.
     std::string fill = {};
     float fillOpacity = 1.0f;
-    int decoration = 0;  // Schema::TextDecoration value carried by the run.
+    int decoration = 0;     // Schema::TextDecoration value carried by the run.
+    int textTransform = 0;  // Resolved CSS text-transform of the run.
   };
   // State shared across the recursive <text>/<tspan> walk in collectTextRuns.
   struct TextWalkState {

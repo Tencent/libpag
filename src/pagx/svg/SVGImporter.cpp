@@ -1148,6 +1148,53 @@ static bool IsUrlPaint(const std::string& paint) {
   return paint.rfind("url(", 0) == 0;
 }
 
+// Resolves the CSS text-transform values that change only ASCII letter case. full-width and
+// full-size-kana require character folding and are left to the viewer.
+static int ResolveTextTransform(const std::string& value) {
+  if (value.find("uppercase") != std::string::npos) {
+    return 1;
+  }
+  if (value.find("lowercase") != std::string::npos) {
+    return 2;
+  }
+  if (value.find("capitalize") != std::string::npos) {
+    return 3;
+  }
+  return 0;
+}
+
+static void ApplyTextTransform(std::string* text, int textTransform) {
+  if (text == nullptr) {
+    return;
+  }
+  if (textTransform == 1) {
+    for (auto& ch : *text) {
+      if (ch >= 'a' && ch <= 'z') {
+        ch = static_cast<char>(ch - ('a' - 'A'));
+      }
+    }
+    return;
+  }
+  if (textTransform == 2) {
+    for (auto& ch : *text) {
+      if (ch >= 'A' && ch <= 'Z') {
+        ch = static_cast<char>(ch + ('a' - 'A'));
+      }
+    }
+    return;
+  }
+  if (textTransform == 3) {
+    bool wordStart = true;
+    for (auto& ch : *text) {
+      const bool letter = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+      if (letter && wordStart && ch >= 'a' && ch <= 'z') {
+        ch = static_cast<char>(ch - ('a' - 'A'));
+      }
+      wordStart = !letter && ch != '\'';
+    }
+  }
+}
+
 // Maps the SVG text-decoration tokens Ardot can represent. Overline has no Ardot enum and is
 // ignored; when both underline and line-through are present underline wins.
 static int ResolveTextDecoration(const std::string& value) {
@@ -1204,14 +1251,15 @@ Group* SVGParserContext::convertText(const std::shared_ptr<DOMNode>& element,
     auto normalized = NormalizeTextWhitespace(state.textContent);
     if (!normalized.empty()) {
       emittedRuns.push_back(
-          TextLine{x, y, normalized, {}, 1.0f, ResolveTextDecoration(inheritedStyle.textDecoration)});
+          TextLine{x, y, normalized, {}, 1.0f, ResolveTextDecoration(inheritedStyle.textDecoration),
+                   ResolveTextTransform(inheritedStyle.textTransform)});
     }
   } else {
     for (const auto& line : state.lines) {
       auto normalized = NormalizeTextWhitespace(line.text);
       if (!normalized.empty()) {
         emittedRuns.push_back(TextLine{line.startX, line.baseline, normalized, line.fill,
-                                       line.fillOpacity, line.decoration});
+                                       line.fillOpacity, line.decoration, line.textTransform});
       }
     }
   }
@@ -1308,7 +1356,9 @@ Group* SVGParserContext::convertText(const std::shared_ptr<DOMNode>& element,
     for (const auto& run : emittedRuns) {
       auto text = _document->makeNode<Text>();
       text->position = {run.startX, run.baseline};
-      text->text = run.text;
+      std::string transformedText = run.text;
+      ApplyTextTransform(&transformedText, run.textTransform);
+      text->text = transformedText;
       if (!fontFamily.empty()) {
         text->fontFamily = fontFamily;
       }
@@ -1444,8 +1494,10 @@ void SVGParserContext::collectTextRuns(const std::shared_ptr<DOMNode>& element,
       bool opacityChanged = currentLine != nullptr && currentLine->fillOpacity != fillOpacity &&
                             anchored && IsSolidTextPaint(fill);
       if (opensLine || fillChanged || opacityChanged) {
-        state->lines.push_back(TextLine{state->currentX, state->currentY, "", fill, fillOpacity,
-                                        ResolveTextDecoration(childStyle.textDecoration)});
+        state->lines.push_back(
+            TextLine{state->currentX, state->currentY, "", fill, fillOpacity,
+                     ResolveTextDecoration(childStyle.textDecoration),
+                     ResolveTextTransform(childStyle.textTransform)});
         state->currentLineIndex = static_cast<int>(state->lines.size()) - 1;
         currentLine = &state->lines.back();
       }
@@ -2607,6 +2659,7 @@ InheritedStyle SVGParserContext::computeInheritedStyle(const std::shared_ptr<DOM
       {"letter-spacing", &InheritedStyle::letterSpacing},
       {"text-anchor", &InheritedStyle::textAnchor},
       {"text-decoration", &InheritedStyle::textDecoration},
+      {"text-transform", &InheritedStyle::textTransform},
   };
 
   for (const auto& [propName, memberPtr] : StyleProperties) {
