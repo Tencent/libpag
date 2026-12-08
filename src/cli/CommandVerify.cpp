@@ -1024,11 +1024,6 @@ static void DetectPathToPrimitives(const Path* path, std::vector<VerifyDiagnosti
   if (path->data == nullptr || path->data->isEmpty()) {
     return;
   }
-  // A glyph outline is generated from text and its shape is not an authoring choice; an "F" or a
-  // square glyph can look like a rectangle without being a primitive candidate.
-  if (path->customData.count("glyph") != 0) {
-    return;
-  }
   if (!std::isnan(path->left) || !std::isnan(path->right) || !std::isnan(path->top) ||
       !std::isnan(path->bottom) || !std::isnan(path->centerX) || !std::isnan(path->centerY)) {
     return;
