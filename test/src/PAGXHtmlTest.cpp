@@ -3816,8 +3816,8 @@ CLI_TEST(PAGXHtmlTest, ExportWarningsForwardedThroughAllEntryPoints) {
   EXPECT_NE(animatedHtmlWarnings[0].find("TextureFilter"), std::string::npos);
 
   std::vector<std::string> animatedDataWarnings;
-  auto animatedData = pagx::HTMLExporter::ToData(*doc, options, true, nullptr,
-                                                 &animatedDataWarnings);
+  auto animatedData =
+      pagx::HTMLExporter::ToData(*doc, options, true, nullptr, &animatedDataWarnings);
   ASSERT_NE(animatedData, nullptr);
   ASSERT_EQ(animatedDataWarnings.size(), 1u);
   EXPECT_NE(animatedDataWarnings[0].find("TextureFilter"), std::string::npos);
