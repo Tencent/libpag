@@ -29,6 +29,21 @@
   return self;
 }
 
+- (BOOL)isEqual:(id)object {
+  if (self == object) {
+    return YES;
+  }
+  if (![object isKindOfClass:[PAGXFallbackSlice class]]) {
+    return NO;
+  }
+  PAGXFallbackSlice* other = (PAGXFallbackSlice*)object;
+  return [self.resource isEqualToString:other.resource] && CGRectEqualToRect(self.rect, other.rect);
+}
+
+- (NSUInteger)hash {
+  return self.resource.hash ^ (NSUInteger)self.rect.size.width;
+}
+
 @end
 
 @implementation PAGXHotspotRect
@@ -43,6 +58,24 @@
   return self;
 }
 
+- (BOOL)isEqual:(id)object {
+  if (self == object) {
+    return YES;
+  }
+  if (![object isKindOfClass:[PAGXHotspotRect class]]) {
+    return NO;
+  }
+  PAGXHotspotRect* other = (PAGXHotspotRect*)object;
+  BOOL sameLabel =
+      self.label == nil ? other.label == nil : [self.label isEqualToString:other.label];
+  return [self.hotspotId isEqualToString:other.hotspotId] &&
+         CGRectEqualToRect(self.rect, other.rect) && sameLabel;
+}
+
+- (NSUInteger)hash {
+  return self.hotspotId.hash ^ (NSUInteger)self.rect.size.width;
+}
+
 @end
 
 @implementation PAGXSlotRect
@@ -55,6 +88,22 @@
     _rect = rect;
   }
   return self;
+}
+
+- (BOOL)isEqual:(id)object {
+  if (self == object) {
+    return YES;
+  }
+  if (![object isKindOfClass:[PAGXSlotRect class]]) {
+    return NO;
+  }
+  PAGXSlotRect* other = (PAGXSlotRect*)object;
+  return [self.slotId isEqualToString:other.slotId] && [self.name isEqualToString:other.name] &&
+         CGRectEqualToRect(self.rect, other.rect);
+}
+
+- (NSUInteger)hash {
+  return self.slotId.hash ^ self.name.hash;
 }
 
 @end
@@ -85,6 +134,29 @@
     _themeFields = [themeFields copy];
   }
   return self;
+}
+
+- (BOOL)isEqual:(id)object {
+  if (self == object) {
+    return YES;
+  }
+  if (![object isKindOfClass:[PAGXSpec class]]) {
+    return NO;
+  }
+  PAGXSpec* other = (PAGXSpec*)object;
+  BOOL sameSubdirectory = self.subdirectory == nil
+                              ? other.subdirectory == nil
+                              : [self.subdirectory isEqualToString:other.subdirectory];
+  return [self.asset isEqualToString:other.asset] && sameSubdirectory &&
+         self.bundle == other.bundle && [self.fallback isEqualToArray:other.fallback] &&
+         CGSizeEqualToSize(self.size, other.size) && self.scroll == other.scroll &&
+         [self.requires isEqualToSet:other.requires] &&
+         [self.hotspots isEqualToArray:other.hotspots] && [self.slots isEqualToArray:other.slots] &&
+         [self.themeFields isEqualToDictionary:other.themeFields];
+}
+
+- (NSUInteger)hash {
+  return self.asset.hash ^ (NSUInteger)self.size.width;
 }
 
 @end

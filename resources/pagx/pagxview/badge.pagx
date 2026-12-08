@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- A rounded badge with a text field used by the list tests. The text sits in a box that cuts
+     what does not fit, and the badge fill is one color property, so a test can read both the
+     fill color and the ink of the text after a view has been reused. -->
+<pagx width="60" height="24" viewModel="@vm">
+  <Resources>
+    <ViewModel id="vm">
+      <Property name="tint" type="color" default="#2D6CDF"/>
+      <Property name="label" type="string" default="1"/>
+    </ViewModel>
+  </Resources>
+  <Layer id="badge" width="60" height="24">
+    <Rectangle width="60" height="24" roundness="12"/>
+    <Fill id="badgeFill" color="#2D6CDF"/>
+  </Layer>
+  <Layer id="labelLayer" width="60" height="24">
+    <TextBox width="60" height="24" overflow="ellipsis" wordWrap="false" textAlign="center">
+      <Text id="labelText" text="1" fontFamily="Noto Sans CJK SC" fontSize="14"/>
+      <Fill color="#FFFFFF"/>
+    </TextBox>
+  </Layer>
+  <DataBind source="$vm.tint" target="@badgeFill" channel="color"/>
+  <DataBind source="$vm.label" target="@labelText" channel="text"/>
+</pagx>

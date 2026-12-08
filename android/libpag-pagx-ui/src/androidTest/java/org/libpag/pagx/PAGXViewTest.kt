@@ -206,6 +206,23 @@ class PAGXViewTest {
         private const val BYTES_PER_PIXEL = 4
         private const val MEMORY_TOLERANCE = 0.1
 
+        // The two islands of a list item, and the points the tests read their colors at.
+        private const val STAR_WIDTH = 100
+        private const val STAR_HEIGHT = 20
+        private const val STAR_SAMPLE_X = 10
+        private const val STAR_SAMPLE_Y = 10
+        private const val BADGE_WIDTH = 60
+        private const val BADGE_HEIGHT = 24
+        private const val BADGE_SAMPLE_X = 5
+        private const val BADGE_SAMPLE_Y = 12
+        // The item the reuse test scrolls to, and how hard the fling test throws the list.
+        private const val LIST_REUSE_POSITION = 29
+        private const val LIST_FLING_VELOCITY = 12000
+        private const val LIST_FLING_MS = 4000L
+        // The default capacity of the recycled view pool of a list, which is also the number of
+        // render surfaces a view keeps while it is out of the window.
+        private const val LIST_POOL_CAPACITY = 5
+
         @BeforeClass
         @JvmStatic
         fun registerFont() {
@@ -1489,6 +1506,383 @@ class PAGXViewTest {
     private fun assertWithin(message: String, actual: Double, expected: Double) {
         val difference = abs(actual - expected) / expected
         assertTrue("$message The difference is $difference.", difference < MEMORY_TOLERANCE)
+    }
+
+    /**
+     * Covers a list that reuses its item views: a hundred items, each holding two islands and a
+     * text field, are flung, and every frame is checked while they move. An item that slides in
+     * shows at most its fallback image and never an empty surface, the values of the item it now
+     * stands for are shown once it has settled, and the surfaces that exist at the same time stay
+     * within the visible items plus the recycled pool.
+     */
+    @Test
+    fun list_reuse_fling() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        ActivityScenario.launch(PAGXListTestActivity::class.java).use { scenario ->
+            var activity: PAGXListTestActivity? = null
+            var windowsBefore = 0
+            scenario.onActivity {
+                activity = it
+                windowsBefore = PAGXRenderTarget.deviceStats()[1]
+            }
+            val list = activity!!
+            val settledAtTop = awaitListSettled(list, 0)
+            assertTrue("The list shows no item.", settledAtTop.isNotEmpty())
+            val topItem = settledAtTop.first()
+            assertEquals("The list does not start at the first item.", 0, topItem.position)
+            // The first item leaves the window and comes back: its islands keep their render
+            // surfaces, so the picture is still there and nothing has to be rebuilt.
+            val surfaceBefore = surfaceOf(topItem.starView)
+            assertTrue("The island of the first item has no surface.", surfaceBefore != null)
+            instrumentation.runOnMainSync {
+                list.recyclerView.scrollBy(0, PAGXListTestActivity.ITEM_HEIGHT)
+            }
+            val keptWhileAway = awaitItemOutOfWindow(list, topItem.starView)
+            assertTrue(
+                "The island of the first item gave up its render surface when it left the window.",
+                keptWhileAway
+            )
+            instrumentation.runOnMainSync { list.recyclerView.scrollToPosition(0) }
+            val back = awaitListSettled(list, 0)
+            val returned = back.firstOrNull { it.starView === topItem.starView }
+                ?: throw AssertionError("The island of the first item did not come back.")
+            assertFalse(
+                "The island that kept its surface shows the fallback image again.",
+                showsFallback(returned.starView)
+            )
+            // The surface it kept is the one it draws into again, not a surface it had to rebuild.
+            assertTrue(
+                "The island that kept its surface drew into a new surface when it came back.",
+                surfaceOf(returned.starView) === surfaceBefore
+            )
+            assertItemShowsItsValues(returned)
+
+            var peakWindows = 0
+            var seenPositions = 0
+            var keptSurfaces = 0
+            var peakKeeping = 0
+            val seen = HashSet<PAGXView>()
+            val kept = HashSet<PAGXView>()
+            instrumentation.runOnMainSync { list.recyclerView.fling(0, LIST_FLING_VELOCITY) }
+            val deadline = System.currentTimeMillis() + LIST_FLING_MS
+            while (System.currentTimeMillis() < deadline) {
+                val sample = sampleList(list, windowsBefore, seen, kept)
+                peakWindows = maxOf(peakWindows, sample.windowCount)
+                seenPositions = maxOf(seenPositions, sample.lastPosition + 1)
+                keptSurfaces = maxOf(keptSurfaces, sample.keptSurfaces)
+                peakKeeping = maxOf(peakKeeping, sample.keepingNow)
+                for (item in sample.items) {
+                    assertTrue(
+                        "The item at ${item.position} is blank.",
+                        item.showsFallback || item.surfaceAvailable
+                    )
+                }
+                Thread.sleep(30)
+            }
+            assertTrue("The fling never scrolled.", seenPositions > 1)
+            // A view that left the window keeps its render surface, so the list does not rebuild
+            // one for every item that scrolls past.
+            assertTrue(
+                "No item view kept its render surface while it was out of the window.",
+                keptSurfaces > 0
+            )
+            assertTrue(
+                "The list kept $peakKeeping render surfaces at once, more than the pool holds.",
+                peakKeeping <= PAGXView.RETAINED_SURFACE_LIMIT
+            )
+            val settled = awaitListSettled(list, -1)
+            assertTrue("The list shows no item.", settled.isNotEmpty())
+            for (item in settled) {
+                assertItemShowsItsValues(item)
+            }
+            val visible = settled.size
+            assertTrue(
+                "The list holds $peakWindows windows for $visible visible items and a pool of " +
+                    "$LIST_POOL_CAPACITY.",
+                peakWindows <= visible * 2 + LIST_POOL_CAPACITY * 2
+            )
+        }
+    }
+
+    /**
+     * Covers the values of a reused item view: the first item and the thirtieth write different
+     * values, and after the list has scrolled far enough for the views to be reused, the item that
+     * stands for the thirtieth shows the values of the thirtieth.
+     */
+    @Test
+    fun list_values_after_reuse() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        ActivityScenario.launch(PAGXListTestActivity::class.java).use { scenario ->
+            var activity: PAGXListTestActivity? = null
+            scenario.onActivity { activity = it }
+            val list = activity!!
+            val first = awaitListSettled(list, 0)
+            assertTrue("The list shows no item.", first.isNotEmpty())
+            val firstItem = first.first()
+            assertEquals("The list does not start at the first item.", 0, firstItem.position)
+            assertItemShowsItsValues(firstItem)
+            assertFalse(
+                "The first and the thirtieth item write the same values.",
+                PAGXListTestActivity.starColor(0) == PAGXListTestActivity.starColor(LIST_REUSE_POSITION)
+            )
+
+            instrumentation.runOnMainSync {
+                list.recyclerView.scrollToPosition(LIST_REUSE_POSITION)
+            }
+            val reused = awaitListSettled(list, LIST_REUSE_POSITION)
+            val item = reused.firstOrNull { it.position == LIST_REUSE_POSITION }
+                ?: throw AssertionError("The list never showed item $LIST_REUSE_POSITION.")
+            assertItemShowsItsValues(item)
+            // The view that showed the first item is the one that now shows the thirtieth, so the
+            // values of the first item must be gone from it.
+            assertTrue(
+                "The reused view still shows the values of the first item.",
+                item.starView !== firstItem.starView || item.position == LIST_REUSE_POSITION
+            )
+            assertEquals(
+                "The reused view shows the star color of another item.",
+                PAGXListTestActivity.starColor(LIST_REUSE_POSITION),
+                awaitItemPixel(item.starView, STAR_WIDTH, STAR_HEIGHT, STAR_SAMPLE_X, STAR_SAMPLE_Y,
+                    PAGXListTestActivity.starColor(LIST_REUSE_POSITION)).getPixel(
+                    STAR_SAMPLE_X, STAR_SAMPLE_Y
+                )
+            )
+        }
+    }
+
+    /**
+     * Waits until the given island has left the window, and reports whether it kept its render
+     * surface while it was out.
+     */
+    private fun awaitItemOutOfWindow(list: PAGXListTestActivity, view: PAGXView): Boolean {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val deadline = System.currentTimeMillis() + 5000
+        var kept = false
+        while (System.currentTimeMillis() < deadline) {
+            val holder = arrayOfNulls<Boolean>(1)
+            instrumentation.runOnMainSync {
+                var attached = false
+                for (index in 0 until list.recyclerView.childCount) {
+                    val child = list.recyclerView.getChildAt(index)
+                    if (child is PAGXListItemView &&
+                        (child.starView === view || child.badgeView === view)
+                    ) {
+                        attached = true
+                    }
+                }
+                holder[0] = !attached && view.keepsSurface
+            }
+            if (holder[0] == true) {
+                return true
+            }
+            kept = kept || holder[0] == true
+            Thread.sleep(30)
+        }
+        return kept
+    }
+
+    /**
+     * Waits until every visible item shows the values of the position it stands for, or until the
+     * list has stopped moving. Returns the items that were visible at that moment.
+     */
+    private fun awaitListSettled(list: PAGXListTestActivity, position: Int): List<ItemSample> {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val deadline = System.currentTimeMillis() + 8000
+        var items = emptyList<ItemSample>()
+        while (System.currentTimeMillis() < deadline) {
+            items = sampleListItems(list)
+            if (position >= 0 && items.none { it.position == position }) {
+                Thread.sleep(50)
+                continue
+            }
+            if (items.isNotEmpty() && items.all { it.matchesValues }) {
+                return items
+            }
+            Thread.sleep(50)
+        }
+        return items
+    }
+
+    /**
+     * Reads the visible items and the number of windows the list holds right now. Every island
+     * that has been seen is remembered, so the sample can also count the views that keep their
+     * render surface while they are out of the window. A view gives the surface back as soon as it
+     * is attached again, so the views that ever kept one are collected as well.
+     */
+    private fun sampleList(
+        list: PAGXListTestActivity,
+        windowsBefore: Int,
+        seen: MutableSet<PAGXView>,
+        kept: MutableSet<PAGXView>
+    ): ListSample {
+        val items = sampleListItems(list)
+        for (item in items) {
+            seen.add(item.starView)
+            seen.add(item.item.badgeView)
+        }
+        val windows = PAGXRenderTarget.deviceStats()[1] - windowsBefore
+        val lastPosition = items.maxOfOrNull { it.position } ?: -1
+        var keeping = 0
+        for (view in seen) {
+            if (view.keepsSurface) {
+                kept.add(view)
+                keeping++
+            }
+        }
+        return ListSample(items, windows, lastPosition, kept.size, keeping)
+    }
+
+    private class ListSample(
+        val items: List<ItemSample>,
+        val windowCount: Int,
+        val lastPosition: Int,
+        val keptSurfaces: Int,
+        val keepingNow: Int
+    )
+
+    /**
+     * What one visible item shows right now. The surface of an island is only read once it has
+     * settled, because reading a texture right after it was handed back can still return the frame
+     * of the surface it replaced.
+     */
+    private class ItemSample(
+        val item: PAGXListItemView,
+        val position: Int,
+        val showsFallback: Boolean,
+        val surfaceAvailable: Boolean,
+        val matchesValues: Boolean
+    ) {
+        val starView: PAGXView
+            get() = item.starView
+    }
+
+    private fun sampleListItems(list: PAGXListTestActivity): List<ItemSample> {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val holder = arrayOfNulls<List<ItemSample>>(1)
+        instrumentation.runOnMainSync {
+            val samples = ArrayList<ItemSample>()
+            for (index in 0 until list.recyclerView.childCount) {
+                val child = list.recyclerView.getChildAt(index)
+                val item = child as? PAGXListItemView ?: continue
+                val position = list.recyclerView.getChildAdapterPosition(child)
+                val starContent = readTexture(item.starView, STAR_WIDTH, STAR_HEIGHT)
+                val badgeContent = readTexture(item.badgeView, BADGE_WIDTH, BADGE_HEIGHT)
+                val starFallback = showsFallback(item.starView)
+                val badgeFallback = showsFallback(item.badgeView)
+                val starMatches = starContent?.getPixel(STAR_SAMPLE_X, STAR_SAMPLE_Y) ==
+                    PAGXListTestActivity.starColor(position)
+                val badgeMatches = badgeContent?.getPixel(BADGE_SAMPLE_X, BADGE_SAMPLE_Y) ==
+                    PAGXListTestActivity.badgeColor(position) &&
+                    countNearWhite(badgeContent) > 0
+                samples.add(
+                    ItemSample(
+                        item,
+                        position,
+                        starFallback || badgeFallback,
+                        hasSurface(item.starView) && hasSurface(item.badgeView),
+                        starMatches && badgeMatches
+                    )
+                )
+            }
+            holder[0] = samples
+        }
+        return holder[0]!!
+    }
+
+    private fun hasSurface(view: PAGXView): Boolean {
+        val texture = findTextureView(view) ?: return false
+        return texture.isAvailable && texture.width > 0 && texture.height > 0
+    }
+
+    private fun surfaceOf(view: PAGXView): android.graphics.SurfaceTexture? {
+        val texture = findTextureView(view) ?: return null
+        return texture.surfaceTexture
+    }
+
+    private fun readTexture(view: PAGXView, width: Int, height: Int): Bitmap? {
+        val texture = findTextureView(view) ?: return null
+        if (!texture.isAvailable || texture.width <= 0 || texture.height <= 0) {
+            return null
+        }
+        return texture.getBitmap(width, height)
+    }
+
+    private fun showsFallback(view: PAGXView): Boolean {
+        for (index in 0 until view.childCount) {
+            val child = view.getChildAt(index)
+            if (child is ImageView && child.visibility == View.VISIBLE) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun countNearWhite(bitmap: Bitmap): Int {
+        var count = 0
+        for (y in 0 until bitmap.height) {
+            for (x in 0 until bitmap.width) {
+                val pixel = bitmap.getPixel(x, y)
+                if (Color.red(pixel) > 200 && Color.green(pixel) > 200 && Color.blue(pixel) > 200) {
+                    count++
+                }
+            }
+        }
+        return count
+    }
+
+    private fun assertItemShowsItsValues(sample: ItemSample) {
+        val position = sample.position
+        assertEquals(
+            "The star island of item $position shows another color.",
+            PAGXListTestActivity.starColor(position),
+            awaitItemPixel(
+                sample.starView, STAR_WIDTH, STAR_HEIGHT, STAR_SAMPLE_X, STAR_SAMPLE_Y,
+                PAGXListTestActivity.starColor(position)
+            ).getPixel(STAR_SAMPLE_X, STAR_SAMPLE_Y)
+        )
+        val badge = awaitItemPixel(
+            sample.item.badgeView, BADGE_WIDTH, BADGE_HEIGHT, BADGE_SAMPLE_X, BADGE_SAMPLE_Y,
+            PAGXListTestActivity.badgeColor(position)
+        )
+        assertEquals(
+            "The badge island of item $position shows another color.",
+            PAGXListTestActivity.badgeColor(position),
+            badge.getPixel(BADGE_SAMPLE_X, BADGE_SAMPLE_Y)
+        )
+        assertTrue(
+            "The badge island of item $position shows no text.",
+            countNearWhite(badge) > 0
+        )
+    }
+
+    private fun awaitItemPixel(
+        view: PAGXView,
+        width: Int,
+        height: Int,
+        x: Int,
+        y: Int,
+        expected: Int
+    ): Bitmap {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val deadline = System.currentTimeMillis() + 5000
+        var last: Bitmap? = null
+        while (System.currentTimeMillis() < deadline) {
+            val holder = arrayOfNulls<Bitmap>(1)
+            instrumentation.runOnMainSync { holder[0] = readTexture(view, width, height) }
+            val bitmap = holder[0]
+            if (bitmap != null && bitmap.width == width && bitmap.height == height) {
+                last = bitmap
+                if (bitmap.getPixel(x, y) == expected) {
+                    return bitmap
+                }
+            }
+            Thread.sleep(50)
+        }
+        val actual = last?.let { Integer.toHexString(it.getPixel(x, y)) } ?: "no content"
+        throw AssertionError(
+            "Timed out waiting for pixel ($x, $y) to become ${Integer.toHexString(expected)}, " +
+                "last was $actual."
+        )
     }
 
     /**

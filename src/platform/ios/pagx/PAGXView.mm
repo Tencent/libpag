@@ -431,7 +431,7 @@ static NSNumber* _testFreezeProgress = nil;
 }
 
 - (void)setSpec:(PAGXSpec*)spec {
-  if (_spec == spec) {
+  if ([_spec isEqual:spec]) {
     return;
   }
   _spec = spec;
@@ -474,7 +474,7 @@ static NSNumber* _testFreezeProgress = nil;
                                 subdirectory:spec.subdirectory
                                     inBundle:spec.bundle];
     dispatch_async(dispatch_get_main_queue(), ^{
-      if (generation != self->_loadGeneration || self.spec != spec) {
+      if (generation != self->_loadGeneration || ![self.spec isEqual:spec]) {
         [scene releaseScene];
         return;
       }
@@ -1432,6 +1432,12 @@ static NSNumber* _testFreezeProgress = nil;
 - (BOOL)setValue:(id)value type:(PAGXValueType)type forField:(NSString*)name {
   if (name == nil) {
     return NO;
+  }
+  PAGXViewPendingValue* previous = self.pendingValues[name];
+  if (previous != nil && previous.type == type &&
+      (previous.value == value || [previous.value isEqual:value])) {
+    // The value is the one the view already holds, so nothing is sent to the render thread.
+    return YES;
   }
   PAGXViewPendingValue* pending = [[PAGXViewPendingValue alloc] init];
   pending.type = type;

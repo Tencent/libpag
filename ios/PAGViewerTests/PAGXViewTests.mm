@@ -151,6 +151,22 @@ NSString* const LongSlotId = @"slot_banner";
 constexpr int BytesPerPixel = 4;
 constexpr double MemoryTolerance = 0.1;
 
+// The two islands of a list item, and the points the tests read their colors at.
+constexpr int StarWidth = 100;
+constexpr int StarHeight = 20;
+constexpr int StarSampleX = 10;
+constexpr int StarSampleY = 10;
+constexpr int BadgeWidth = 60;
+constexpr int BadgeHeight = 24;
+constexpr int BadgeSampleX = 5;
+constexpr int BadgeSampleY = 12;
+constexpr int ListItemCount = 100;
+constexpr int ListItemHeight = 40;
+// The item the reuse test scrolls to, and how far the fling test moves the list at a time.
+constexpr int ListReusePosition = 29;
+constexpr int ListFlingStep = 240;
+constexpr int ListFlingSteps = 40;
+
 /**
  * What the mounted render surfaces of a view cost.
  */
@@ -178,7 +194,135 @@ int MaxChannelDiff(const uint8_t* first, const uint8_t* second) {
   return result;
 }
 
+// The colors of the two islands cycle with the position, so a cell that shows the values of
+// another item is recognizable.
+uint32_t StarColorForPosition(NSInteger position) {
+  const uint32_t colors[4] = {0xFFFFB300, 0xFF2D6CDF, 0xFF34C759, 0xFFFF3B30};
+  return colors[position % 4];
+}
+
+uint32_t BadgeColorForPosition(NSInteger position) {
+  const uint32_t colors[4] = {0xFF8E24AA, 0xFF00897B, 0xFFF4511E, 0xFF3949AB};
+  return colors[position % 4];
+}
+
+NSString* LabelForPosition(NSInteger position) {
+  return [NSString stringWithFormat:@"item%ld", (long)position];
+}
+
 }  // namespace
+
+/**
+ * One cell of the list the reuse tests scroll: a row of stars and a badge, each drawn by its own
+ * island, bound to the same two specs the way generated code binds a list template.
+ */
+@interface PAGXListCell : UICollectionViewCell
+@property(nonatomic, strong) PAGXView* starView;
+@property(nonatomic, strong) PAGXView* badgeView;
+@end
+
+@implementation PAGXListCell
+
+- (instancetype)initWithFrame:(CGRect)frame {
+  self = [super initWithFrame:frame];
+  if (self) {
+    _starView = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, StarWidth, StarHeight)];
+    _starView.contentScaleFactor = 1;
+    _badgeView = [[PAGXView alloc] initWithFrame:CGRectMake(120, 0, BadgeWidth, BadgeHeight)];
+    _badgeView.contentScaleFactor = 1;
+    [self.contentView addSubview:_starView];
+    [self.contentView addSubview:_badgeView];
+  }
+  return self;
+}
+
+@end
+
+/**
+ * The list the reuse tests scroll. It binds every cell to the values of the position it stands
+ * for and reuses its cells the way a real list does.
+ */
+@interface PAGXListHost : NSObject <UICollectionViewDataSource, UICollectionViewDelegate>
+@property(nonatomic, strong) UICollectionView* collectionView;
+@property(nonatomic, strong) PAGXSpec* starSpec;
+@property(nonatomic, strong) PAGXSpec* badgeSpec;
+@property(nonatomic) NSInteger bindCount;
+// The islands of every cell the list created, so the tests can tell how many cells were reused.
+@property(nonatomic, strong) NSMutableSet<NSValue*>* createdIslands;
+- (instancetype)initWithFrame:(CGRect)frame;
+@end
+
+@implementation PAGXListHost
+
+- (instancetype)initWithFrame:(CGRect)frame {
+  self = [super init];
+  if (self) {
+    NSBundle* bundle = [NSBundle bundleForClass:[PAGXListHost class]];
+    PAGXFallbackSlice* starSlice = [[PAGXFallbackSlice alloc]
+        initWithResource:@"star.png"
+                   rect:CGRectMake(0, 0, StarWidth, StarHeight)];
+    _starSpec = [[PAGXSpec alloc] initWithAsset:@"star.pag"
+                                   subdirectory:nil
+                                         bundle:bundle
+                                       fallback:@[ starSlice ]
+                                           size:CGSizeMake(StarWidth, StarHeight)
+                                         scroll:PAGXScrollNone
+                                       requires:[NSSet set]
+                                       hotspots:@[]
+                                          slots:@[]
+                                    themeFields:@{}
+    ];
+    PAGXFallbackSlice* badgeSlice = [[PAGXFallbackSlice alloc]
+        initWithResource:@"badge.png"
+                   rect:CGRectMake(0, 0, BadgeWidth, BadgeHeight)];
+    _badgeSpec = [[PAGXSpec alloc] initWithAsset:@"badge.pag"
+                                    subdirectory:nil
+                                          bundle:bundle
+                                        fallback:@[ badgeSlice ]
+                                            size:CGSizeMake(BadgeWidth, BadgeHeight)
+                                          scroll:PAGXScrollNone
+                                        requires:[NSSet set]
+                                        hotspots:@[]
+                                           slots:@[]
+                                     themeFields:@{}
+    ];
+    UICollectionViewFlowLayout* layout = [[UICollectionViewFlowLayout alloc] init];
+    layout.itemSize = CGSizeMake(frame.size.width, ListItemHeight);
+    layout.minimumLineSpacing = 0;
+    _collectionView = [[UICollectionView alloc] initWithFrame:frame
+                                        collectionViewLayout:layout];
+    _collectionView.dataSource = self;
+    _collectionView.delegate = self;
+    _createdIslands = [NSMutableSet set];
+    [_collectionView registerClass:[PAGXListCell class]
+        forCellWithReuseIdentifier:@"cell"];
+  }
+  return self;
+}
+
+- (NSInteger)collectionView:(UICollectionView*)collectionView
+     numberOfItemsInSection:(NSInteger)section {
+  return ListItemCount;
+}
+
+- (UICollectionViewCell*)collectionView:(UICollectionView*)collectionView
+                 cellForItemAtIndexPath:(NSIndexPath*)indexPath {
+  PAGXListCell* cell =
+      [collectionView dequeueReusableCellWithReuseIdentifier:@"cell"
+                                                forIndexPath:indexPath];
+  NSInteger position = indexPath.item;
+  cell.starView.spec = self.starSpec;
+  [cell.starView setColorARGB:StarColorForPosition(position) forField:@"tint"];
+  cell.badgeView.spec = self.badgeSpec;
+  [cell.badgeView setColorARGB:BadgeColorForPosition(position) forField:@"tint"];
+  [cell.badgeView setString:LabelForPosition(position) forField:@"label"];
+  [self.createdIslands addObject:[NSValue valueWithNonretainedObject:cell.starView]];
+  [self.createdIslands addObject:[NSValue valueWithNonretainedObject:cell.badgeView]];
+  self.bindCount++;
+  return cell;
+}
+
+@end
 
 @interface PAGXViewTests : XCTestCase
 @property(nonatomic, strong) UIWindow* window;
@@ -2295,6 +2439,209 @@ destinationBytesPerImage:width * height * 4];
     [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
   }
   XCTFail(@"The tap at %@ never reached %@.", NSStringFromCGPoint(point), expected);
+}
+
+/**
+ * Covers a list that reuses its cells: a hundred items, each holding two islands and a text field,
+ * are scrolled quickly, and every step is checked while they move. A cell that slides in shows at
+ * most its fallback image and never an empty surface, the values of the item it now stands for are
+ * shown once it has settled, and the cells that were reused kept their render surfaces.
+ */
+- (void)testListReuseFling {
+  PAGXListHost* list = [[PAGXListHost alloc] initWithFrame:CGRectMake(0, 0, 375, 400)];
+  [self.hostView addSubview:list.collectionView];
+  [self awaitListSettled:list];
+
+  NSInteger windowsBefore = [PAGXRenderTarget attachedWindowCount];
+  NSInteger peakWindows = 0;
+  CGFloat maxOffset = ListItemCount * ListItemHeight - list.collectionView.bounds.size.height;
+  for (int step = 0; step < ListFlingSteps; step++) {
+    CGFloat offset = MIN(maxOffset, (step + 1) * ListFlingStep);
+    list.collectionView.contentOffset = CGPointMake(0, offset);
+    [list.collectionView setNeedsLayout];
+    [list.collectionView layoutIfNeeded];
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+    peakWindows = MAX(peakWindows, [PAGXRenderTarget attachedWindowCount] - windowsBefore);
+    for (PAGXListCell* cell in list.collectionView.visibleCells) {
+      XCTAssertTrue([self cellShowsContent:cell],
+                    @"A cell of the list shows neither its fallback image nor a surface.");
+    }
+  }
+  XCTAssertTrue(list.bindCount > 0, @"The list never bound a cell.");
+  NSArray<PAGXListCell*>* settled = [self awaitListSettled:list];
+  XCTAssertTrue(settled.count > 0, @"The list shows no cell.");
+  for (PAGXListCell* cell in settled) {
+    NSIndexPath* path = [list.collectionView indexPathForCell:cell];
+    [self assertCellShowsItsValues:cell position:path.item];
+  }
+  // The cells that were reused kept their render surfaces, so the list holds no more windows than
+  // the cells it created.
+  NSInteger cells = [self createdCellCount:list];
+  XCTAssertTrue(peakWindows <= cells * 2,
+                @"The list holds %ld windows for %ld cells.", (long)peakWindows, (long)cells);
+}
+
+/**
+ * Covers the values of a reused cell: the first item and the thirtieth write different values, and
+ * after the list has scrolled far enough for the cells to be reused, the cell that stands for the
+ * thirtieth shows the values of the thirtieth.
+ */
+- (void)testListValuesAfterReuse {
+  PAGXListHost* list = [[PAGXListHost alloc] initWithFrame:CGRectMake(0, 0, 375, 400)];
+  [self.hostView addSubview:list.collectionView];
+  NSArray<PAGXListCell*>* first = [self awaitListSettled:list];
+  XCTAssertTrue(first.count > 0, @"The list shows no cell.");
+  PAGXListCell* firstCell = [self cellAtPosition:0 inList:list];
+  XCTAssertNotNil(firstCell, @"The list does not show the first item.");
+  [self assertCellShowsItsValues:firstCell position:0];
+  XCTAssertNotEqual(StarColorForPosition(0), StarColorForPosition(ListReusePosition),
+                    @"The first and the thirtieth item write the same values.");
+
+  NSInteger bindsBefore = list.bindCount;
+  list.collectionView.contentOffset = CGPointMake(0, ListReusePosition * ListItemHeight);
+  [list.collectionView setNeedsLayout];
+  [list.collectionView layoutIfNeeded];
+  NSArray<PAGXListCell*>* reused = [self awaitListSettled:list];
+  XCTAssertTrue(reused.count > 0, @"The list shows no cell.");
+  XCTAssertTrue(list.bindCount > bindsBefore, @"The list never reused a cell.");
+  PAGXListCell* cell = [self cellAtPosition:ListReusePosition inList:list];
+  XCTAssertNotNil(cell, @"The list never showed item %d.", ListReusePosition);
+  [self assertCellShowsItsValues:cell position:ListReusePosition];
+}
+
+/**
+ * Returns the visible cell that stands for the given position, or nil when the list does not show
+ * it.
+ */
+- (PAGXListCell*)cellAtPosition:(NSInteger)position inList:(PAGXListHost*)list {
+  for (PAGXListCell* cell in list.collectionView.visibleCells) {
+    NSIndexPath* path = [list.collectionView indexPathForCell:cell];
+    if (path != nil && path.item == position) {
+      return cell;
+    }
+  }
+  return nil;
+}
+
+/**
+ * Waits until every visible cell shows the values of the position it stands for, or until the list
+ * has stopped moving. Returns the cells that were visible at that moment.
+ */
+- (NSArray<PAGXListCell*>*)awaitListSettled:(PAGXListHost*)list {
+  NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:8];
+  NSArray<PAGXListCell*>* cells = list.collectionView.visibleCells;
+  while ([deadline timeIntervalSinceNow] > 0) {
+    cells = list.collectionView.visibleCells;
+    BOOL settled = cells.count > 0;
+    for (PAGXListCell* cell in cells) {
+      if (![self cellMatchesItsValues:cell inList:list]) {
+        settled = NO;
+        break;
+      }
+    }
+    if (settled) {
+      return cells;
+    }
+    [list.collectionView setNeedsLayout];
+    [list.collectionView layoutIfNeeded];
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+  }
+  return cells;
+}
+
+- (BOOL)cellMatchesItsValues:(PAGXListCell*)cell inList:(PAGXListHost*)list {
+  NSIndexPath* path = [list.collectionView indexPathForCell:cell];
+  if (path == nil) {
+    return NO;
+  }
+  NSInteger position = path.item;
+  NSData* star = [self rgbaFromDrawable:[cell.starView testLastDrawable]];
+  NSData* badge = [self rgbaFromDrawable:[cell.badgeView testLastDrawable]];
+  if (star.length < 4 || badge.length < 4) {
+    return NO;
+  }
+  return [self data:star matchesColor:StarColorForPosition(position)
+                  x:StarSampleX
+                  y:StarSampleY
+              width:StarWidth] &&
+         [self data:badge matchesColor:BadgeColorForPosition(position)
+                  x:BadgeSampleX
+                  y:BadgeSampleY
+              width:BadgeWidth] &&
+         [self nearWhiteCountInData:badge width:BadgeWidth] > 0;
+}
+
+- (BOOL)data:(NSData*)data
+    matchesColor:(uint32_t)argb
+              x:(int)x
+              y:(int)y
+          width:(int)width {
+  const uint8_t* pixels = static_cast<const uint8_t*>(data.bytes);
+  auto index = (static_cast<size_t>(y) * width + x) * 4;
+  int red = static_cast<int>((argb >> 16) & 0xFF);
+  int green = static_cast<int>((argb >> 8) & 0xFF);
+  int blue = static_cast<int>(argb & 0xFF);
+  return abs(static_cast<int>(pixels[index]) - red) <= 2 &&
+         abs(static_cast<int>(pixels[index + 1]) - green) <= 2 &&
+         abs(static_cast<int>(pixels[index + 2]) - blue) <= 2;
+}
+
+- (NSUInteger)nearWhiteCountInData:(NSData*)data width:(int)width {
+  const uint8_t* pixels = static_cast<const uint8_t*>(data.bytes);
+  NSUInteger count = 0;
+  NSUInteger height = data.length / (static_cast<NSUInteger>(width) * 4);
+  for (NSUInteger y = 0; y < height; y++) {
+    for (int x = 0; x < width; x++) {
+      auto index = (y * static_cast<NSUInteger>(width) + static_cast<NSUInteger>(x)) * 4;
+      if (pixels[index] > 200 && pixels[index + 1] > 200 && pixels[index + 2] > 200) {
+        count++;
+      }
+    }
+  }
+  return count;
+}
+
+/**
+ * Whether a cell shows something: a fallback image that is still visible, or a surface it draws
+ * into.
+ */
+- (BOOL)cellShowsContent:(PAGXListCell*)cell {
+  return [self viewShowsFallback:cell.starView] || [self viewShowsFallback:cell.badgeView] ||
+         [cell.starView testLastDrawable] != nil || [cell.badgeView testLastDrawable] != nil;
+}
+
+- (BOOL)viewShowsFallback:(PAGXView*)view {
+  for (UIView* subview in view.subviews) {
+    if ([subview isKindOfClass:[UIImageView class]] && !subview.hidden) {
+      return YES;
+    }
+  }
+  return NO;
+}
+
+- (NSInteger)createdCellCount:(PAGXListHost*)list {
+  return static_cast<NSInteger>(list.createdIslands.count) / 2;
+}
+
+- (void)assertCellShowsItsValues:(PAGXListCell*)cell position:(NSInteger)position {
+  NSData* star = [self rgbaFromDrawable:[cell.starView testLastDrawable]];
+  XCTAssertTrue(star.length >= 4, @"The star island shows no content.");
+  XCTAssertTrue([self data:star
+              matchesColor:StarColorForPosition(position)
+                        x:StarSampleX
+                        y:StarSampleY
+                    width:StarWidth],
+                @"The star island of item %ld shows another color.", (long)position);
+  NSData* badge = [self rgbaFromDrawable:[cell.badgeView testLastDrawable]];
+  XCTAssertTrue(badge.length >= 4, @"The badge island shows no content.");
+  XCTAssertTrue([self data:badge
+              matchesColor:BadgeColorForPosition(position)
+                        x:BadgeSampleX
+                        y:BadgeSampleY
+                    width:BadgeWidth],
+                @"The badge island of item %ld shows another color.", (long)position);
+  XCTAssertTrue([self nearWhiteCountInData:badge width:BadgeWidth] > 0,
+                @"The badge island of item %ld shows no text.", (long)position);
 }
 
 - (NSUInteger)visibleCount:(NSData*)data top:(int)top bottom:(int)bottom {

@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- A row of five stars used by the list tests. Every fill shares one color, so one color
+     property recolors the whole island, and the background stays transparent so a test can
+     read the ink color at the center of a star. -->
+<pagx width="100" height="20" viewModel="@vm">
+  <Resources>
+    <ViewModel id="vm">
+      <Property name="tint" type="color" default="#FFB300"/>
+    </ViewModel>
+  </Resources>
+  <Layer id="star0" width="20" height="20">
+    <Polystar type="star" pointCount="5" outerRadius="10" innerRadius="5" width="20" height="20"/>
+    <Fill id="starFill0" color="#FFB300"/>
+  </Layer>
+  <Layer id="star1" left="20" width="20" height="20">
+    <Polystar type="star" pointCount="5" outerRadius="10" innerRadius="5" width="20" height="20"/>
+    <Fill id="starFill1" color="#FFB300"/>
+  </Layer>
+  <Layer id="star2" left="40" width="20" height="20">
+    <Polystar type="star" pointCount="5" outerRadius="10" innerRadius="5" width="20" height="20"/>
+    <Fill id="starFill2" color="#FFB300"/>
+  </Layer>
+  <Layer id="star3" left="60" width="20" height="20">
+    <Polystar type="star" pointCount="5" outerRadius="10" innerRadius="5" width="20" height="20"/>
+    <Fill id="starFill3" color="#FFB300"/>
+  </Layer>
+  <Layer id="star4" left="80" width="20" height="20">
+    <Polystar type="star" pointCount="5" outerRadius="10" innerRadius="5" width="20" height="20"/>
+    <Fill id="starFill4" color="#FFB300"/>
+  </Layer>
+  <DataBind source="$vm.tint" target="@starFill0" channel="color"/>
+  <DataBind source="$vm.tint" target="@starFill1" channel="color"/>
+  <DataBind source="$vm.tint" target="@starFill2" channel="color"/>
+  <DataBind source="$vm.tint" target="@starFill3" channel="color"/>
+  <DataBind source="$vm.tint" target="@starFill4" channel="color"/>
+</pagx>

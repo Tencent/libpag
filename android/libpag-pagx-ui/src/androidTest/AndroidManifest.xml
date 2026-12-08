@@ -10,6 +10,10 @@
             android:name="org.libpag.pagx.PAGXRecreateTestActivity"
             android:exported="false"
             android:theme="@android:style/Theme.NoTitleBar" />
+        <activity
+            android:name="org.libpag.pagx.PAGXListTestActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.NoTitleBar" />
     </application>
 
 </manifest>

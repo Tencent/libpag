@@ -136,6 +136,11 @@ class PAGXView @JvmOverloads constructor(
         private const val KEY_DESIGN_TOP = "designTop"
         private const val KEY_PROGRESS = "progress"
         private const val KEY_PLAYING = "playing"
+        // The render surfaces of views that left the window are kept so that a list can reconnect
+        // them when it reuses an item view. The pool holds the most recently used ones and releases
+        // the rest.
+        internal const val RETAINED_SURFACE_LIMIT = 5
+        private val retainedViews = ArrayList<PAGXView>()
 
         /**
          * Capability strings understood by this SDK.
@@ -283,10 +288,16 @@ class PAGXView @JvmOverloads constructor(
     private var spec: PAGXSpec? = null
     private var scene: PAGXScene? = null
     private var target: PAGXRenderTarget? = null
+    // The surface the view keeps while it is out of the window, so that a list can hand it back
+    // with setSurfaceTexture when it reuses the item view.
+    private var retainedTexture: SurfaceTexture? = null
     private var loadGeneration = 0
     private var degraded = false
     private var sceneLoaded = false
     private var attached = false
+    // Set while the view waits for a surface it had to rebuild, so the fallback image stays until
+    // that surface has been drawn.
+    private var awaitingRedraw = false
     private var firstFrameDelivered = false
     // Null until the host calls play() or pause(); the asset then decides for itself.
     private var playbackRequested: Boolean? = null
@@ -314,6 +325,13 @@ class PAGXView @JvmOverloads constructor(
      */
     internal val strips: List<PAGXStrip>
         get() = stripList
+
+    /**
+     * Whether the view keeps its render surface while it is out of the window, so that a list can
+     * hand it back when it reuses the item view.
+     */
+    internal val keepsSurface: Boolean
+        get() = retainedTexture != null
 
     /**
      * The scroll container of a scroll island, or null for other islands.
@@ -370,6 +388,9 @@ class PAGXView @JvmOverloads constructor(
             }
 
             override fun onSurfaceTextureDestroyed(texture: android.graphics.SurfaceTexture): Boolean {
+                if (retainSurface(texture)) {
+                    return false
+                }
                 detachTarget()
                 return true
             }
@@ -503,7 +524,7 @@ class PAGXView @JvmOverloads constructor(
      * visible until the scene has been drawn.
      */
     fun setSpec(spec: PAGXSpec) {
-        if (this.spec === spec) {
+        if (this.spec == spec) {
             return
         }
         this.spec = spec
@@ -533,6 +554,10 @@ class PAGXView @JvmOverloads constructor(
      * set before the scene is loaded are applied once loading finishes.
      */
     fun <T : Any> setValue(key: PAGXKey<T>, value: T?) {
+        val previous = pendingValues[key.name]
+        if (previous != null && previous.type == key.type && previous.value == value) {
+            return
+        }
         pendingValues[key.name] = PendingValue(key.type, value)
         explicitFields.add(key.name)
         val viewModel = scene?.viewModel()
@@ -930,13 +955,21 @@ class PAGXView @JvmOverloads constructor(
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         viewTreeObserver.addOnPreDrawListener(preDrawListener)
+        val retained = dropRetainedSurface()
+        if (retained != null) {
+            // The surface kept while the view was out of the window goes back to the texture view,
+            // which keeps showing what the render target drew into it.
+            textureView.setSurfaceTexture(retained)
+        }
         applyTheme()
         updateVisibility()
     }
 
     override fun onDetachedFromWindow() {
         viewTreeObserver.removeOnPreDrawListener(preDrawListener)
-        detachTarget()
+        if (retainedTexture == null) {
+            detachTarget()
+        }
         super.onDetachedFromWindow()
     }
 
@@ -960,9 +993,55 @@ class PAGXView @JvmOverloads constructor(
         val visible = windowVisible && aggregatedVisible && isAttachedToWindow
         if (visible) {
             attachTarget()
-        } else {
+        } else if (retainedTexture == null) {
             detachTarget()
         }
+    }
+
+    /**
+     * Keeps the render surface of a view that leaves the window, so that a list can hand it back
+     * when it reuses the item view. The surface stays attached to the render target, which keeps
+     * drawing into it, so the picture is still there when the view comes back.
+     */
+    private fun retainSurface(texture: SurfaceTexture): Boolean {
+        if (target == null || !attached || scrollView != null || tallMode || retainedTexture != null) {
+            return false
+        }
+        retainedTexture = texture
+        val evicted = ArrayList<PAGXView>()
+        synchronized(retainedViews) {
+            retainedViews.remove(this)
+            retainedViews.add(this)
+            while (retainedViews.size > RETAINED_SURFACE_LIMIT) {
+                evicted.add(retainedViews.removeAt(0))
+            }
+        }
+        for (view in evicted) {
+            view.releaseRetainedSurface()
+        }
+        return true
+    }
+
+    /**
+     * Gives up the surface that was kept while the view was out of the window. The view rebuilds
+     * its surface when it comes back and shows the fallback image until that surface has been
+     * drawn.
+     */
+    private fun releaseRetainedSurface() {
+        val texture = dropRetainedSurface() ?: return
+        detachTarget()
+        texture.release()
+        showFallback()
+        awaitingRedraw = true
+    }
+
+    private fun dropRetainedSurface(): SurfaceTexture? {
+        val texture = retainedTexture ?: return null
+        retainedTexture = null
+        synchronized(retainedViews) {
+            retainedViews.remove(this)
+        }
+        return texture
     }
 
     override fun onConfigurationChanged(newConfig: Configuration?) {
@@ -1844,6 +1923,9 @@ class PAGXView @JvmOverloads constructor(
         created.setFirstFrameListener(Runnable {
             onFirstFrame()
         })
+        created.setDrawListener(Runnable {
+            onSurfaceDrawn()
+        })
     }
 
     /**
@@ -1891,6 +1973,12 @@ class PAGXView @JvmOverloads constructor(
             return
         }
         attached = true
+        if (firstFrameDelivered) {
+            // The surface had to be rebuilt after the first frame was delivered, so the fallback
+            // image covers the new surface until it has been drawn.
+            showFallback()
+            awaitingRedraw = true
+        }
         target.attachSurfaceTexture(texture, width, height)
         updateDisplay()
     }
@@ -1942,6 +2030,7 @@ class PAGXView @JvmOverloads constructor(
 
     private fun releaseLoadedScene() {
         attached = false
+        dropRetainedSurface()?.release()
         for (strip in stripList) {
             strip.target?.release()
             strip.target = null
@@ -1972,9 +2061,21 @@ class PAGXView @JvmOverloads constructor(
             return
         }
         firstFrameDelivered = true
+        awaitingRedraw = false
         hideFallback()
         invalidateAccessibility()
         firstFrameListener?.invoke()
+    }
+
+    /**
+     * Hides the fallback image once a surface that had to be rebuilt has been drawn again.
+     */
+    private fun onSurfaceDrawn() {
+        if (!awaitingRedraw) {
+            return
+        }
+        awaitingRedraw = false
+        hideFallback()
     }
 
     private fun notifyError(code: Int, message: String) {
