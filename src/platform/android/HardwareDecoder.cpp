@@ -205,7 +205,9 @@ DecodingResult HardwareDecoder::onDecodeFrame() {
   if (!isValid) {
     return DecodingResult::Error;
   }
-  releaseOutputBuffer(false);
+  if (lastOutputBufferIndex != -1 && !releaseOutputBuffer(false)) {
+    return DecodingResult::Error;
+  }
   if (outputEndPending) {
     return DecodingResult::EndOfStream;
   }
@@ -216,12 +218,10 @@ DecodingResult HardwareDecoder::onDecodeFrame() {
   lastOutputBufferIndex = outputBufferIndex;
   auto endOfStream = (bufferInfo->flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;
   if (!CodecTimeline::hasImage(endOfStream, bufferInfo->size)) {
-    releaseOutputBuffer(false);
-    return DecodingResult::EndOfStream;
+    return releaseOutputBuffer(false) ? DecodingResult::EndOfStream : DecodingResult::Error;
   }
   if (!timeline.decode(bufferInfo->presentationTimeUs, &outputPresentationTime)) {
-    releaseOutputBuffer(false);
-    return DecodingResult::TryAgainLater;
+    return releaseOutputBuffer(false) ? DecodingResult::TryAgainLater : DecodingResult::Error;
   }
   outputEndPending = endOfStream;
   return DecodingResult::Success;
@@ -302,7 +302,11 @@ bool HardwareDecoder::releaseOutputBuffer(bool render) {
       lastOutputBufferIndex = -1;
       return true;
     }
-    lastOutputBufferIndex = -1;
+    // Keep the index for teardown and invalidate outstanding reads instead of silently exhausting
+    // the codec's output pool. The next decode attempt must rebuild this decoder.
+    isValid = false;
+    timeline.invalidate();
+    frameRead = nullptr;
     LOGE("HardwareDecoder: Error on releasing Output Buffer.");
   }
   return false;

@@ -18,16 +18,18 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
 #include "rendering/caches/DiskCache.h"
 #include "rendering/caches/DiskIOWorker.h"
 #include "rendering/caches/SequenceFile.h"
-#include "tgfx/core/Task.h"
+#include "tgfx/core/Buffer.h"
 #include "utils/TestUtils.h"
 
 namespace pag {
@@ -72,7 +74,8 @@ class BlockingCacheTask {
   /** Waits until the worker starts running this task. */
   void waitForEntry() {
     std::unique_lock<std::mutex> lock(locker);
-    if (!condition.wait_for(lock, std::chrono::seconds(2), [this] { return entered; })) {
+    if (!condition.wait_for(lock, std::chrono::seconds(2),
+                            std::bind(&BlockingCacheTask::hasEntered, this))) {
       ADD_FAILURE() << "the frame-cache worker did not start the blocking task in time";
     }
   }
@@ -87,6 +90,10 @@ class BlockingCacheTask {
   }
 
  private:
+  bool hasEntered() const {
+    return entered;
+  }
+
   std::mutex locker = {};
   std::condition_variable condition = {};
   bool entered = false;
@@ -96,17 +103,17 @@ class BlockingCacheTask {
 class ScopedFrameWriterBlock {
  public:
   ScopedFrameWriterBlock() {
-    DiskIOWorker::GetFrameCacheInstance()->submit(std::bind(&BlockingCacheTask::run, &task));
-    task.waitForEntry();
+    DiskIOWorker::GetFrameCacheInstance()->submit(std::bind(&BlockingCacheTask::run, task));
+    task->waitForEntry();
   }
 
   ~ScopedFrameWriterBlock() {
-    task.release();
+    task->release();
     DiskIOWorker::GetFrameCacheInstance()->waitAll();
   }
 
  private:
-  BlockingCacheTask task = {};
+  std::shared_ptr<BlockingCacheTask> task = std::make_shared<BlockingCacheTask>();
 };
 
 class ThreadCheckingEncoder : public LZ4Encoder {
@@ -135,7 +142,7 @@ class FailingFrameEncoder : public LZ4Encoder {
 };
 }  // namespace
 
-PAG_TEST_PRIVATE(AsyncFrameCacheTest, WriterNeverRunsInlineWhileTaskPoolDrains) {
+PAG_TEST_PRIVATE(AsyncFrameCacheTest, WriterNeverRunsInlineWhileFrameWorkerIsBlocked) {
   // clang-format off
   PAG_PRIVATE_ACCESS(
   ScopedFrameCacheDrain drain;
@@ -146,18 +153,12 @@ PAG_TEST_PRIVATE(AsyncFrameCacheTest, WriterNeverRunsInlineWhileTaskPoolDrains) 
   std::atomic<bool> encodedOnCaller = true;
   file->encoder =
       std::make_unique<ThreadCheckingEncoder>(std::this_thread::get_id(), &encodedOnCaller);
-  BlockingCacheTask task = {};
-  tgfx::Task::Run(std::bind(&BlockingCacheTask::run, &task));
-  task.waitForEntry();
-  std::thread draining(&tgfx::Task::ReleaseThreads);
   bool accepted = false;
   {
     ScopedFrameWriterBlock block;
     accepted = file->writeFrameAsync(0, BitmapBuffer::Wrap(info, pixels.data()));
     EXPECT_FALSE(file->isComplete());
   }
-  task.release();
-  draining.join();
   EXPECT_TRUE(accepted);
   EXPECT_FALSE(encodedOnCaller.load());
   EXPECT_TRUE(file->isComplete());
@@ -227,6 +228,9 @@ PAG_TEST_PRIVATE(AsyncFrameCacheTest, PendingSnapshotIsImmutableAndReadableWitho
   auto output = BitmapBuffer::Wrap(info, destination.data());
   auto file = MakeAsyncTestFile("immutable", info);
   ASSERT_NE(file, nullptr);
+  file->encoder = LZ4Encoder::Make();
+  auto encoder = file->encoder.get();
+  ASSERT_NE(encoder, nullptr);
   {
     std::unique_lock<std::mutex> writerLock(file->ioLocker);
     ASSERT_TRUE(file->writeFrameAsync(0, input));
@@ -247,9 +251,11 @@ PAG_TEST_PRIVATE(AsyncFrameCacheTest, PendingSnapshotIsImmutableAndReadableWitho
   EXPECT_TRUE(file->readFrame(0, output));
   EXPECT_EQ(destination.front(), 31);
   EXPECT_FALSE(file->isComplete());
+  EXPECT_EQ(file->encoder.get(), encoder);
   ASSERT_TRUE(file->writeFrameAsync(1, input));
   DiskIOWorker::GetFrameCacheInstance()->waitAll();
   EXPECT_TRUE(file->isComplete());
+  EXPECT_EQ(file->encoder, nullptr);
   auto path = ProjectPath::Absolute("test/out/AsyncFrameCacheTest/immutable.bin");
   file = nullptr;
   DiskIOWorker::GetInstance()->waitAll();
@@ -293,9 +299,13 @@ PAG_TEST(AsyncFrameCacheTest, ByteBudgetIsCheckedBeforeCopy) {
   auto info = tgfx::ImageInfo::Make(8192, 2048, tgfx::ColorType::RGBA_8888);
   auto file = MakeTemporaryAsyncTestFile(info);
   ASSERT_NE(file, nullptr);
-  uint8_t sentinel = 17;
-  EXPECT_FALSE(file->writeFrameAsync(0, BitmapBuffer::Wrap(info, &sentinel)));
-  EXPECT_EQ(sentinel, 17);
+  tgfx::Buffer pixels(info.byteSize());
+  ASSERT_FALSE(pixels.isEmpty());
+  pixels.bytes()[0] = 17;
+  pixels.bytes()[pixels.size() - 1] = 17;
+  EXPECT_FALSE(file->writeFrameAsync(0, BitmapBuffer::Wrap(info, pixels.bytes())));
+  EXPECT_EQ(pixels.bytes()[0], 17);
+  EXPECT_EQ(pixels.bytes()[pixels.size() - 1], 17);
   PAG_PRIVATE_ACCESS(EXPECT_EQ(file->pendingIndex, -1);)
   EXPECT_EQ(file->fileSize(), 0u);
 }
@@ -315,6 +325,7 @@ PAG_TEST_PRIVATE(AsyncFrameCacheTest, FailedWriteReleasesSnapshotAndCanRetry) {
   EXPECT_FALSE(file->isComplete());
   EXPECT_EQ(file->pendingIndex, -1);
   EXPECT_EQ(file->pendingSnapshot, nullptr);
+  EXPECT_EQ(file->encoder, nullptr);
   EXPECT_EQ(file->fileSize(), 0u);
   EXPECT_TRUE(file->writeFrameAsync(0, bitmap));
   std::weak_ptr<SequenceFile> retained = file;

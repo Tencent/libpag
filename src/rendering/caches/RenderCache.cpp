@@ -168,9 +168,13 @@ bool RenderCache::checkSequenceFrameRead(ID assetID,
       frame->hasValidBuffer() && frame->matchesTarget()) {
     return false;
   }
-  auto awaitingDelivery = status == SequenceReadStatus::Pending ||
-                          (status == SequenceReadStatus::Succeeded && frame->buffer != nullptr &&
-                           frame->buffer->status() == tgfx::ImageBufferStatus::Pending);
+  auto awaitingDelivery =
+      frame->isCurrent() &&
+      ((status == SequenceReadStatus::Pending &&
+        (frame->buffer == nullptr || frame->matchesTarget())) ||
+       ((status == SequenceReadStatus::Pending || status == SequenceReadStatus::Succeeded) &&
+        frame->buffer != nullptr && !frame->buffer->expired() &&
+        frame->buffer->status() == tgfx::ImageBufferStatus::Pending));
   if (awaitingDelivery) {
     lastFrameHasSequenceFramePending = true;
   }
@@ -180,7 +184,7 @@ bool RenderCache::checkSequenceFrameRead(ID assetID,
   assetImages.erase(assetID);
   decodedAssetImages.erase(assetID);
   staticSequenceResults.erase(assetID);
-  if (status != SequenceReadStatus::Pending) {
+  if (!awaitingDelivery) {
     result->status.store(SequenceReadStatus::Failed, std::memory_order_release);
   }
   return true;
@@ -210,17 +214,9 @@ void RenderCache::checkSequenceDecodeFailure() {
     if (status == SequenceReadStatus::Succeeded || status == SequenceReadStatus::Pending) {
       if (!checkSequenceFrameRead(item.first, result)) {
         succeededAssets.insert(item.first);
-      } else if (status == SequenceReadStatus::Succeeded) {
-        auto frame = result->getFrameRead();
-        if (frame->buffer != nullptr) {
-          auto bufferStatus = frame->buffer->status();
-          if (bufferStatus == tgfx::ImageBufferStatus::Timeout ||
-              bufferStatus == tgfx::ImageBufferStatus::Failed ||
-              bufferStatus == tgfx::ImageBufferStatus::Expired) {
-            failedAssets.insert(item.first);
-            lastFrameHasSequenceDecodeFailure = true;
-          }
-        }
+      } else if (result->status.load(std::memory_order_acquire) == SequenceReadStatus::Failed) {
+        failedAssets.insert(item.first);
+        lastFrameHasSequenceDecodeFailure = true;
       }
       continue;
     }
@@ -251,9 +247,16 @@ void RenderCache::checkSequenceDecodeFailure() {
       if (status == SequenceReadStatus::Succeeded || status == SequenceReadStatus::Pending) {
         if (usage.drawn) {
           if (checkSequenceFrameRead(item.first, usage.result)) {
-            if (usage.queue != nullptr) {
-              usage.queue->invalidateFailedRequest(usage.result->requestID,
-                                                   usage.result->targetFrame);
+            if (usage.result->status.load(std::memory_order_acquire) ==
+                SequenceReadStatus::Failed) {
+              if (!usage.cached) {
+                failedAssets.insert(item.first);
+              }
+              lastFrameHasSequenceDecodeFailure = true;
+              if (usage.queue != nullptr) {
+                usage.queue->invalidateFailedRequest(usage.result->requestID,
+                                                     usage.result->targetFrame);
+              }
             }
           } else {
             succeededAssets.insert(item.first);
@@ -271,8 +274,10 @@ void RenderCache::checkSequenceDecodeFailure() {
       if (!usage.cached) {
         failedAssets.insert(item.first);
       }
-      lastFrameHasSequenceDecodeFailure = true;
-      _sequenceCacheInvalidated = true;
+      if (usage.drawn) {
+        lastFrameHasSequenceDecodeFailure = true;
+        _sequenceCacheInvalidated = true;
+      }
       if (usage.result->status.load(std::memory_order_acquire) == SequenceReadStatus::Failed &&
           usage.queue != nullptr) {
         usage.queue->invalidateFailedRequest(usage.result->requestID, usage.result->targetFrame);

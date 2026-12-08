@@ -68,12 +68,6 @@ struct FrameRead {
 
   /** Verifies delivery against the target bound when acquiring this buffer, if known. */
   bool matchesTarget() const {
-    if (!isCurrent()) {
-      return false;
-    }
-    if (buffer == nullptr) {
-      return options->targetTimestamp < 0 && sourceGeneration == nullptr;
-    }
     return hasValidBuffer() &&
            (options->targetTimestamp < 0 || verifiedTargetTimestamp == options->targetTimestamp);
   }

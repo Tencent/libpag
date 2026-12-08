@@ -30,9 +30,17 @@ namespace pag {
 namespace {
 constexpr size_t MAX_ASYNC_FRAME_BYTES = 64u * 1024u * 1024u;
 constexpr size_t MAX_ASYNC_FRAME_COUNT = 2;
-std::mutex asyncFrameLocker = {};
-size_t asyncFrameBytes = 0;
-size_t asyncFrameCount = 0;
+struct AsyncFrameBudget {
+  std::mutex locker = {};
+  size_t bytes = 0;
+  size_t count = 0;
+};
+
+static AsyncFrameBudget& GetAsyncFrameBudget() {
+  // Intentional leak: snapshots can be released by the process-lifetime worker during shutdown.
+  static auto& budget = *new AsyncFrameBudget();
+  return budget;
+}
 }  // namespace
 
 struct AsyncFrameSnapshot {
@@ -41,9 +49,10 @@ struct AsyncFrameSnapshot {
 
   ~AsyncFrameSnapshot() {
     pixels.reset();
-    std::lock_guard<std::mutex> lock(asyncFrameLocker);
-    asyncFrameBytes -= reservedBytes;
-    asyncFrameCount--;
+    auto& budget = GetAsyncFrameBudget();
+    std::lock_guard<std::mutex> lock(budget.locker);
+    budget.bytes -= reservedBytes;
+    budget.count--;
   }
 
   tgfx::Buffer pixels = {};
@@ -59,13 +68,14 @@ static std::shared_ptr<AsyncFrameSnapshot> ReserveFrameSnapshot(size_t byteSize)
     return nullptr;
   }
   auto reservedBytes = byteSize + encodedSize;
-  std::lock_guard<std::mutex> lock(asyncFrameLocker);
-  if (asyncFrameCount >= MAX_ASYNC_FRAME_COUNT ||
-      reservedBytes > MAX_ASYNC_FRAME_BYTES - asyncFrameBytes) {
+  auto& budget = GetAsyncFrameBudget();
+  std::lock_guard<std::mutex> lock(budget.locker);
+  if (budget.count >= MAX_ASYNC_FRAME_COUNT ||
+      reservedBytes > MAX_ASYNC_FRAME_BYTES - budget.bytes) {
     return nullptr;
   }
-  asyncFrameBytes += reservedBytes;
-  asyncFrameCount++;
+  budget.bytes += reservedBytes;
+  budget.count++;
   return std::make_shared<AsyncFrameSnapshot>(reservedBytes);
 }
 
@@ -459,8 +469,9 @@ bool SequenceFile::writeFrameAsync(int index, std::shared_ptr<BitmapBuffer> bitm
 
 void SequenceFile::finishAsyncWrite(int index,
                                     const std::shared_ptr<AsyncFrameSnapshot>& snapshot) {
-  writeFrameInternal(index, BitmapBuffer::Wrap(_info, snapshot->pixels.bytes()), snapshot);
-  if (!isComplete()) {
+  auto success =
+      writeFrameInternal(index, BitmapBuffer::Wrap(_info, snapshot->pixels.bytes()), snapshot);
+  if (!success) {
     // A failed encode leaves an unusable encoder behind; the scratch buffer stays reusable.
     std::lock_guard<std::mutex> ioLock(ioLocker);
     encoder = nullptr;

@@ -290,9 +290,9 @@ PAG_TEST(FrameIdentityTest, NegativeTargetStillRejectsStaleGeneration) {
   EXPECT_FALSE(request.matchesTarget());
 }
 
-PAG_TEST(FrameIdentityTest, UnknownTargetStillRequiresDeliveredPixelsWhenBufferExists) {
+PAG_TEST(FrameIdentityTest, UnknownTargetStillRequiresDeliveredPixels) {
   FrameRead request;
-  EXPECT_TRUE(request.matchesTarget());
+  EXPECT_FALSE(request.matchesTarget());
   auto pending = std::make_shared<FrameIdentityBuffer>(0, -1, tgfx::ImageBufferStatus::Pending);
   BindFrameRead(&request, pending);
   EXPECT_FALSE(request.hasValidBuffer());

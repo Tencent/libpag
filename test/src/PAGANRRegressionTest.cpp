@@ -308,6 +308,11 @@ class ANRFrameMetadataDecoder : public ANRVideoDecoder {
     return provideFrameRead ? frame : nullptr;
   }
 
+  int64_t presentationTime() override {
+    return outputTime;
+  }
+
+  int64_t outputTime = 0;
   int renderCount = 0;
   int flushCount = 0;
   int outputReleaseCount = 0;
@@ -1205,8 +1210,9 @@ PAG_TEST(PAGANRRegressionTest, PendingTextureInvalidatesFrameWithoutDecodeBackof
   EXPECT_FALSE(cache.hasSnapshot(assetID));
   EXPECT_FALSE(cache.hasSnapshot(parentAssetID));
   EXPECT_TRUE(cache.hasSnapshot(validAssetID));
-  EXPECT_EQ(queue.currentFrame, -1);
-  EXPECT_EQ(queue.currentImage, nullptr);
+  EXPECT_EQ(queue.currentFrame, 1);
+  EXPECT_EQ(queue.currentImage, image);
+  EXPECT_EQ(queue.currentResult, result);
   EXPECT_EQ(queue.preparedImage, nullptr);
   EXPECT_EQ(reader->readCount(), 0);
   EXPECT_EQ(frame->buffer->status(), tgfx::ImageBufferStatus::Pending);
@@ -1276,7 +1282,7 @@ PAG_TEST(PAGANRRegressionTest, VideoTexturesShareOneWaitingDeadline) {
   EXPECT_EQ(staticResult->getFrameRead()->options->deadline.load(), 0);
 }
 
-PAG_TEST(PAGANRRegressionTest, DeferredFrameQuerySurvivesQueueRetry) {
+PAG_TEST(PAGANRRegressionTest, DeferredFrameQuerySurvivesPendingQueueReuse) {
   std::atomic_int decodeCount = 0;
   ANRVideoDecoderFactory factory(false, &decodeCount);
   auto reader = std::make_shared<VideoReader>(std::make_unique<ANRVideoDemuxer>(),
@@ -1301,7 +1307,7 @@ PAG_TEST(PAGANRRegressionTest, DeferredFrameQuerySurvivesQueueRetry) {
   cache.checkSequenceDecodeFailure();
   cache.prepareNextFrame();
   ASSERT_TRUE(cache.hasSequenceFramePending());
-  EXPECT_EQ(queue.currentImage, nullptr);
+  EXPECT_NE(queue.currentImage, nullptr);
   EXPECT_EQ(cache.sequenceFailureStates.size(), 0u);
 
   std::shared_ptr<SequenceReadResult> retry = nullptr;
@@ -1309,7 +1315,8 @@ PAG_TEST(PAGANRRegressionTest, DeferredFrameQuerySurvivesQueueRetry) {
   retry->setFrameReadDeadline(30000);
   ASSERT_TRUE(WaitForANRSequenceResult(retry, SequenceReadStatus::Succeeded));
   auto retryFrame = retry->getFrameRead();
-  EXPECT_NE(first->requestID, retry->requestID);
+  EXPECT_EQ(first, retry);
+  EXPECT_EQ(first->requestID, retry->requestID);
   EXPECT_EQ(retryFrame, frame);
   EXPECT_EQ(retryFrame->options->deadline.load(), 30000);
   EXPECT_EQ(retryFrame->buffer->status(), tgfx::ImageBufferStatus::Pending);
@@ -1327,6 +1334,24 @@ PAG_TEST(PAGANRRegressionTest, DeferredFrameQuerySurvivesQueueRetry) {
   EXPECT_FALSE(cache.hasSequenceFramePending());
   EXPECT_FALSE(cache.hasSequenceDecodeFailure());
   EXPECT_EQ(queue.currentResult, retry);
+}
+
+PAG_TEST(PAGANRRegressionTest, DecoderOvershootCannotProduceAnExactFrame) {
+  std::atomic_int decodeCount = 0;
+  VideoReader reader(std::make_unique<ANRVideoDemuxer>(), {});
+  auto decoder = new ANRFrameMetadataDecoder(&decodeCount);
+  reader.videoDecoder = decoder;
+  decoder->outputTime = 10;
+  auto deadline = tgfx::Clock::Now() + 1000000;
+  EXPECT_EQ(reader.decodeFrame(0, deadline), VideoReader::DecodeStatus::Error);
+  EXPECT_EQ(decodeCount.load(), 1);
+  EXPECT_EQ(decoder->renderCount, 0);
+  EXPECT_EQ(reader.currentDecodedTime, 10);
+  EXPECT_EQ(reader.lastBuffer, nullptr);
+  decoder->outputTime = 0;
+  reader.currentDecodedTime = -1;
+  EXPECT_EQ(reader.decodeFrame(0, deadline), VideoReader::DecodeStatus::Success);
+  EXPECT_EQ(reader.currentDecodedTime, 0);
 }
 
 PAG_TEST(PAGANRRegressionTest, SameSampleRetryableStatusReacquiresWithoutReleasingOutputTwice) {
@@ -1642,7 +1667,7 @@ PAG_TEST(PAGANRRegressionTest, DrawnUnknownPTSSourceMustDeliverPixels) {
   EXPECT_TRUE(cache.hasSequenceFramePending());
   EXPECT_TRUE(cache.hasSequenceFrameUnavailable());
   EXPECT_FALSE(cache.hasSequenceDecodeFailure());
-  EXPECT_EQ(result->status.load(), SequenceReadStatus::Failed);
+  EXPECT_EQ(result->status.load(), SequenceReadStatus::Succeeded);
   EXPECT_EQ(cache.sequenceFailureStates.size(), 0U);
   buffer->delivery = tgfx::ImageBufferStatus::Ready;
   result->status.store(SequenceReadStatus::Succeeded);
@@ -1687,9 +1712,96 @@ PAG_TEST(PAGANRRegressionTest, SucceededPreparationWithoutPixelsCannotPublish) {
 
     EXPECT_TRUE(cache.hasSequenceFrameUnavailable());
     EXPECT_FALSE(cache.hasSequenceFramePending());
-    EXPECT_FALSE(cache.hasSequenceDecodeFailure());
+    EXPECT_TRUE(cache.hasSequenceDecodeFailure());
     EXPECT_EQ(result->status.load(), SequenceReadStatus::Failed);
-    EXPECT_EQ(cache.sequenceFailureStates.size(), 0U);
+    EXPECT_FALSE(cache.canRetrySequence(1));
+  }
+}
+
+PAG_TEST(PAGANRRegressionTest, TerminalOrMismatchedBufferBacksOffEveryReadStatus) {
+  for (auto staticSequence : {false, true}) {
+    for (auto readStatus : {SequenceReadStatus::Pending, SequenceReadStatus::Succeeded}) {
+      for (auto delivery : {tgfx::ImageBufferStatus::Timeout, tgfx::ImageBufferStatus::Failed,
+                            tgfx::ImageBufferStatus::Expired, tgfx::ImageBufferStatus::Ready}) {
+        auto stage = PAGStage::Make(2, 2);
+        RenderCache cache(stage.get());
+        auto result = std::make_shared<SequenceReadResult>();
+        result->status.store(readStatus);
+        auto buffer = std::make_shared<ANRDeliveryBuffer>();
+        buffer->delivery = delivery;
+        result->getFrameRead()->buffer = buffer;
+        result->getFrameRead()->options->targetTimestamp = 1000;
+        if (staticSequence) {
+          cache.usedStaticSequences[1] = result;
+          cache.drawnStaticSequences.insert(1);
+        } else {
+          cache.usedSequences[1][0].result = result;
+          cache.usedSequences[1][0].drawn = true;
+        }
+        cache.checkSequenceDecodeFailure();
+        EXPECT_FALSE(cache.hasSequenceFramePending());
+        EXPECT_TRUE(cache.hasSequenceFrameUnavailable());
+        EXPECT_TRUE(cache.hasSequenceDecodeFailure());
+        EXPECT_EQ(result->status.load(), SequenceReadStatus::Failed);
+        EXPECT_FALSE(cache.canRetrySequence(1));
+      }
+    }
+  }
+}
+
+PAG_TEST(PAGANRRegressionTest, PendingBufferKeepsImmediateRetryUntilDeliveryFails) {
+  for (auto staticSequence : {false, true}) {
+    auto stage = PAGStage::Make(2, 2);
+    RenderCache cache(stage.get());
+    auto result = std::make_shared<SequenceReadResult>();
+    result->status.store(SequenceReadStatus::Succeeded);
+    auto buffer = std::make_shared<ANRDeliveryBuffer>();
+    result->getFrameRead()->buffer = buffer;
+    if (staticSequence) {
+      cache.usedStaticSequences[1] = result;
+      cache.drawnStaticSequences.insert(1);
+    } else {
+      cache.usedSequences[1][0].result = result;
+      cache.usedSequences[1][0].drawn = true;
+    }
+    cache.checkSequenceDecodeFailure();
+    EXPECT_TRUE(cache.hasSequenceFramePending());
+    EXPECT_FALSE(cache.hasSequenceDecodeFailure());
+    EXPECT_TRUE(cache.canRetrySequence(1));
+    EXPECT_EQ(result->status.load(), SequenceReadStatus::Succeeded);
+    cache.beginFrame();
+    buffer->delivery = tgfx::ImageBufferStatus::Timeout;
+    if (staticSequence) {
+      cache.usedStaticSequences[1] = result;
+      cache.drawnStaticSequences.insert(1);
+    } else {
+      cache.usedSequences[1][0].result = result;
+      cache.usedSequences[1][0].drawn = true;
+    }
+    cache.checkSequenceDecodeFailure();
+    EXPECT_FALSE(cache.hasSequenceFramePending());
+    EXPECT_TRUE(cache.hasSequenceDecodeFailure());
+    EXPECT_FALSE(cache.canRetrySequence(1));
+  }
+}
+
+PAG_TEST(PAGANRRegressionTest, UndrawnPrefetchFailureDoesNotVetoPublication) {
+  for (auto staticSequence : {false, true}) {
+    auto stage = PAGStage::Make(2, 2);
+    RenderCache cache(stage.get());
+    auto result = std::make_shared<SequenceReadResult>();
+    result->status.store(SequenceReadStatus::Failed);
+    if (staticSequence) {
+      cache.usedStaticSequences[1] = result;
+    } else {
+      cache.usedSequences[1][0].result = result;
+    }
+    cache.checkSequenceDecodeFailure();
+    EXPECT_FALSE(cache.hasSequenceFramePending());
+    EXPECT_FALSE(cache.hasSequenceFrameUnavailable());
+    EXPECT_FALSE(cache.hasSequenceDecodeFailure());
+    EXPECT_FALSE(cache.sequenceCacheInvalidated());
+    EXPECT_FALSE(cache.canRetrySequence(1));
   }
 }
 

@@ -287,6 +287,12 @@ VideoReader::DecodeStatus VideoReader::decodeFrame(int64_t sampleTime, int64_t d
       }
     }
   }
+  if (currentDecodedTime != sampleTime) {
+    LOGE(
+        "VideoDecoder: decoded sample does not match the request (decoded: %lld, requested: %lld).",
+        static_cast<long long>(currentDecodedTime), static_cast<long long>(sampleTime));
+    return DecodeStatus::Error;
+  }
   return DecodeStatus::Success;
 }
 
