@@ -65,20 +65,26 @@ bool FindMatchingBundle(const std::vector<DomTargetBundle>& merged, const std::s
 }
 
 // Appends the bundles a composed glyph's fan-out needs, and reports through `composedTarget` that a
-// composed bundle was added. A text whose mixed channels are unsupported is skipped as a whole: it
-// is reported here and gets no bundle of its own.
-void AppendGlyphBundles(HTMLWriterContext& ctx, const AnimationObject* obj, const Node* targetNode,
-                        std::vector<DomTargetBundle>& bundles, bool& composedTarget) {
+// composed bundle was added. A Text whose mixed channels this animation cannot express gets no
+// bundle and joins `skippedMixedOwners`, which drops this animation's contribution to that Text
+// only: the same Text keeps whatever another animation expresses.
+void AppendGlyphBundles(HTMLWriterContext& ctx, const Animation& anim, const AnimationObject* obj,
+                        const Node* targetNode, std::vector<DomTargetBundle>& bundles,
+                        bool& composedTarget, std::unordered_set<const Text*>& skippedMixedOwners) {
   for (size_t index = 0; index < ctx.animation.rangeSelectorGlyphs.size(); ++index) {
     const auto& glyph = ctx.animation.rangeSelectorGlyphs[index];
     if (!glyph.composed || (glyph.ownerText != targetNode && glyph.modifier != targetNode &&
                             glyph.selector != targetNode)) {
       continue;
     }
+    if (skippedMixedOwners.count(glyph.ownerText) > 0) {
+      return;
+    }
     if (!composedTarget && !MixedObjectSupported(obj, targetNode)) {
-      // One unsupported channel makes the composed glyph route unexpressible for the whole text,
-      // so the text is exported static instead of carrying a partial animation.
-      ReportSkippedAnimationTarget(ctx, *glyph.ownerText,
+      // One unsupported channel makes the composed glyph route unexpressible for this animation,
+      // so its contribution to the whole Text is dropped instead of leaving a partial animation.
+      skippedMixedOwners.insert(glyph.ownerText);
+      ReportSkippedAnimationTarget(ctx, anim, *glyph.ownerText,
                                    "mixed text animation has unsupported or unordered channels");
       return;
     }
@@ -323,7 +329,8 @@ std::vector<DomTargetBundle> GroupObjectsIntoDomBundles(
     const std::unordered_map<const SolidColor*, const Node*>& solidToPainter,
     const std::unordered_map<const LayerFilter*, const Layer*>& filterToLayer,
     const std::unordered_map<const Path*, Layer*>& maskPathToLayer, size_t mountScope,
-    const std::vector<AnimationObject*>* objectsOverride) {
+    const std::vector<AnimationObject*>* objectsOverride,
+    std::unordered_set<const Text*>& skippedMixedOwners) {
   std::vector<DomTargetBundle> bundles;
   std::unordered_map<std::string, size_t> bundleIndex;
 
@@ -338,7 +345,7 @@ std::vector<DomTargetBundle> GroupObjectsIntoDomBundles(
     }
     const auto nType = targetNode->nodeType();
     bool composedTarget = false;
-    AppendGlyphBundles(ctx, obj, targetNode, bundles, composedTarget);
+    AppendGlyphBundles(ctx, *anim, obj, targetNode, bundles, composedTarget, skippedMixedOwners);
     if (composedTarget && nType == NodeType::Text) {
       continue;
     }

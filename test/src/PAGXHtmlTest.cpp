@@ -9967,4 +9967,74 @@ CLI_TEST(PAGXHtmlTest, ChannelBindingLookupReturnsTheWholeRule) {
             nullptr);
 }
 
+// Two animations driving one Text cannot share a single composed glyph mount. The first one keeps
+// its animation, only the conflicting second one is dropped, and an unrelated target keeps its own.
+CLI_TEST(PAGXHtmlTest, ConflictingMixedTextAnimationIsSkippedOnItsOwn) {
+  const char* xml = R"(<pagx width="320" height="200">
+    <Layer>
+      <Text id="mixed" text="AB" fontFamily="Arial" fontStyle="Bold" fontSize="20"
+            position="40,100"/>
+      <TextModifier id="mod" position="0,-12" fillColor="#9333EA">
+        <RangeSelector id="sel" shape="rampUp" start="0" end="1"/>
+      </TextModifier>
+      <Fill color="#BE123C"/>
+    </Layer>
+    <Layer id="box" left="200" top="100" width="40" height="40">
+      <Rectangle width="40" height="40"/>
+      <Fill color="#0891B2"/>
+    </Layer>
+    <Animations>
+      <Animation id="firstMove" duration="60" frameRate="60" loop="once">
+        <Object target="mixed">
+          <Channel name="fontSize" type="float">
+            <Key time="0" value="20" interpolation="linear"/>
+            <Key time="30" value="40"/>
+          </Channel>
+        </Object>
+      </Animation>
+      <Animation id="secondMove" duration="60" frameRate="30" loop="once">
+        <Object target="mixed">
+          <Channel name="letterSpacing" type="float">
+            <Key time="0" value="0" interpolation="linear"/>
+            <Key time="60" value="6"/>
+          </Channel>
+        </Object>
+      </Animation>
+      <Animation id="boxMove" duration="60" frameRate="24" loop="once">
+        <Object target="box">
+          <Channel name="x" type="float">
+            <Key time="0" value="200" interpolation="linear"/>
+            <Key time="60" value="240"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  testing::internal::CaptureStderr();
+  auto html = LoadXMLAndConvert(xml, options);
+  const auto warning = testing::internal::GetCapturedStderr();
+  ASSERT_FALSE(html.empty());
+
+  // The first animation keeps the glyph rules it built.
+  EXPECT_NE(html.find("@keyframes"), std::string::npos) << html;
+  auto glyphTag = FindTagContaining(html, "id=\"mixedGlyph0\"");
+  ASSERT_FALSE(glyphTag.empty()) << html;
+  EXPECT_NE(glyphTag.find("animation:"), std::string::npos) << glyphTag;
+
+  // The unrelated target keeps its own animation.
+  auto boxTag = FindTagContaining(html, "id=\"box\"");
+  ASSERT_FALSE(boxTag.empty()) << html;
+  EXPECT_NE(boxTag.find("animation:"), std::string::npos) << boxTag;
+
+  // Only the conflicting animation is reported, and the message names both of them.
+  EXPECT_NE(warning.find("animation 'secondMove'"), std::string::npos) << warning;
+  EXPECT_NE(warning.find("target 'mixed'"), std::string::npos) << warning;
+  EXPECT_NE(warning.find("Other animations on that target are kept"), std::string::npos) << warning;
+  EXPECT_EQ(warning.find("animation 'firstMove'"), std::string::npos) << warning;
+  EXPECT_EQ(warning.find("static picture"), std::string::npos) << warning;
+}
+
 }  // namespace pag

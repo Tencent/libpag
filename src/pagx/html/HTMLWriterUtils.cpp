@@ -30,6 +30,7 @@
 #if defined(PAG_BUILD_HTML) || defined(PAG_BUILD_PPT)
 #include "pagx/utils/MemZipWriter.h"
 #endif
+#include "pagx/nodes/Animation.h"
 #include "pagx/nodes/Group.h"
 #include "pagx/nodes/Image.h"
 #include "pagx/nodes/ImagePattern.h"
@@ -701,14 +702,16 @@ bool TextStartsWithRTL(const std::string& utf8Text) {
   return false;
 }
 
-void ReportSkippedAnimationTarget(HTMLWriterContext& ctx, const Node& target,
-                                  const std::string& reason) {
-  if (!ctx.animation.skippedAnimationTargets.insert(&target).second) {
+void ReportSkippedAnimationTarget(HTMLWriterContext& ctx, const Animation& animation,
+                                  const Node& target, const std::string& reason) {
+  if (!ctx.animation.reportedAnimationSkips.insert({&animation, &target}).second) {
     return;
   }
-  std::cerr << "HTMLExporter: warning: animation on target '"
+  std::cerr << "HTMLExporter: warning: animation '"
+            << (animation.id.empty() ? std::string("<unnamed>") : animation.id)
+            << "' cannot drive target '"
             << (target.id.empty() ? std::string("<unnamed>") : target.id)
-            << "' was skipped and exported as a static picture: " << reason << "\n";
+            << "' and was skipped: " << reason << ". Other animations on that target are kept.\n";
 }
 
 }  // namespace pagx

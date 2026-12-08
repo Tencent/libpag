@@ -19,6 +19,7 @@
 #pragma once
 
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include "pagx/html/animation/HTMLAnimationChannelTypes.h"
 
@@ -32,6 +33,7 @@ class LayerFilter;
 class PAGXDocument;
 class Path;
 class SolidColor;
+class Text;
 
 namespace html_animation {
 
@@ -40,13 +42,18 @@ namespace html_animation {
  * order: a glyph fan-out gets one bundle per glyph, a Repeater one per copy this mount rendered, and
  * every other target the bundle of the tag its rule rewrites. `objectsOverride` supplies the objects
  * of an ad-hoc mount instead of the ones the animation declares.
+ *
+ * A Text whose mixed channels this animation cannot express has no bundle here and is added to
+ * `skippedMixedOwners`: only this animation's contribution to that Text is dropped, so the rest of
+ * the mount still exports.
  */
 std::vector<DomTargetBundle> GroupObjectsIntoDomBundles(
     PAGXDocument& doc, const Animation* anim, HTMLWriterContext& ctx,
     const std::unordered_map<const SolidColor*, const Node*>& solidToPainter,
     const std::unordered_map<const LayerFilter*, const Layer*>& filterToLayer,
     const std::unordered_map<const Path*, Layer*>& maskPathToLayer, size_t mountScope,
-    const std::vector<AnimationObject*>* objectsOverride = nullptr);
+    const std::vector<AnimationObject*>* objectsOverride,
+    std::unordered_set<const Text*>& skippedMixedOwners);
 
 /**
  * Merges the bundles that ended up on the same DOM tag, keeping the first bundle as the one that

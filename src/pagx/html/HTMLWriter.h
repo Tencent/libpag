@@ -20,6 +20,7 @@
 
 #include <initializer_list>
 #include <map>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -578,10 +579,14 @@ class HTMLWriterContext {
     // ColorStop -> id of the <stop> element it writes, so a colour channel can animate stop-color.
     std::unordered_map<const Node*, std::string> colorStopIds = {};
     std::unordered_set<const Text*> layoutAnimatedTexts = {};
-    // Targets whose authored animation cannot be expressed in CSS. A skipped target keeps its
-    // static picture and every bundle it drives is dropped before its `animation` declaration is
-    // woven, so the rest of the document stays animated while this target renders as a still.
-    std::unordered_set<const Node*> skippedAnimationTargets = {};
+    // Texts whose mixed-text layout channels the composed glyph route cannot carry, with the reason
+    // the static writer found. It runs before any animation is compiled, so it records the fact on
+    // the Text; the compiler turns it into a skip of only the animations that drive those channels,
+    // leaving every other animation on the same Text in place.
+    std::unordered_map<const Text*, std::string> unsupportedLayoutTexts = {};
+    // (Animation, target) pairs already reported. One skipped contribution warns once even when
+    // several of its bundles fail the same check.
+    std::set<std::pair<const Animation*, const Node*>> reportedAnimationSkips = {};
     std::unordered_map<const Text*, std::vector<Point>> mixedTextPositions = {};
     std::unordered_set<const RangeSelector*> animatedRangeSelectors = {};
     // TextModifiers with an animated channel: every glyph the modifier reaches needs its own rule.
@@ -684,12 +689,13 @@ class HTMLWriterContext {
 };
 
 /**
- * Reports that one animation target cannot be expressed in CSS, and records it so the compile pass
- * drops every bundle the target drives. The target is exported as its static picture; the rest of
- * the document keeps its animations. One target warns once, and later reports for it are silent.
+ * Reports that one animation cannot drive one of its targets in CSS. Only that animation's
+ * contribution to that target is dropped: another animation on the same target still exports its
+ * own channels, and the rest of the document keeps its animations. The same animation/target pair
+ * warns once, and later reports for it are silent.
  */
-void ReportSkippedAnimationTarget(HTMLWriterContext& ctx, const Node& target,
-                                  const std::string& reason);
+void ReportSkippedAnimationTarget(HTMLWriterContext& ctx, const Animation& animation,
+                                  const Node& target, const std::string& reason);
 
 class RecursionGuard {
  public:

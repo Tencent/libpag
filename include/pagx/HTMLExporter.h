@@ -117,11 +117,11 @@ class HTMLExporter {
    * visible content, or when `resourceDir` is empty. If `errorMsg` is not null, a human-readable
    * description of the failure is written to `*errorMsg`.
    *
-   * An animation the exporter cannot express is skipped for that target only: the target is exported
-   * as its static picture, a warning naming it is written to stderr, and the rest of the document -
-   * including the animations of every other target - is exported normally. The static output of a
-   * skipped target matches the output of the same document with animations turned off. Skipping an
-   * animation therefore never fails the call, and `*errorMsg` stays reserved for real failures.
+   * An animation the exporter cannot express is skipped for the target it cannot drive: only that
+   * animation's contribution to that one target is dropped, a warning naming both the animation and
+   * the target is written to stderr, and everything else - another animation driving the same
+   * target, every other target, the rest of the document - is exported normally. Skipping a
+   * contribution therefore never fails the call, and `*errorMsg` stays reserved for real failures.
    *
    * Ownership: `document` is passed by non-const reference so the exporter can call applyLayout
    * if needed, but the exporter does not retain any pointer or reference to the document or its

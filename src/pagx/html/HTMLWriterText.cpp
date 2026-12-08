@@ -1188,10 +1188,11 @@ void HTMLWriter::writeTextModifier(HTMLBuilder& out, const std::vector<GeoInfo>&
         (tb != nullptr || !text->glyphRuns.empty() || fill == nullptr || fill->color == nullptr ||
          fill->color->nodeType() != NodeType::SolidColor ||
          text->textAnchor != TextAnchor::Start)) {
-      // This text cannot carry a per-glyph layout animation. Keep the static picture it would
-      // have without animations and let the compile pass drop every bundle it drives.
-      ReportSkippedAnimationTarget(
-          *_ctx, *text, "mixed text layout requires a standalone solid start-anchor text");
+      // The composed glyph route cannot carry this text's layout channels. Record why on the Text:
+      // the compile pass drops only the animations that drive those channels, so a plain alpha
+      // animation on the same text still exports.
+      _ctx->animation.unsupportedLayoutTexts[text] =
+          "mixed text layout requires a standalone solid start-anchor text";
       _ctx->animation.layoutAnimatedTexts.erase(text);
       layoutAnimated = false;
     }
@@ -1731,10 +1732,10 @@ void HTMLWriter::writeTextModifier(HTMLBuilder& out, const std::vector<GeoInfo>&
             (modifier->selectors.size() != 1 || randomOrder ||
              modifier->selectors[0]->nodeType() != NodeType::RangeSelector ||
              text->text.find('\n') != std::string::npos || glyphPositions.size() != totalGlyphs)) {
-          // The composed glyph route cannot express this modifier. Fall back to the static span
-          // form and let the compile pass drop every bundle this text drives.
-          ReportSkippedAnimationTarget(
-              *_ctx, *text, "mixed text animation needs one line and one ordered RangeSelector");
+          // The composed glyph route cannot express this modifier. Keep the static span form and
+          // record why: the compile pass drops only the animations driving those layout channels.
+          _ctx->animation.unsupportedLayoutTexts[text] =
+              "mixed text animation needs one line and one ordered RangeSelector";
           composed = false;
           spanSelector = nullptr;
         }
