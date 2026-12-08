@@ -1332,7 +1332,7 @@ SVG 的 `rotate(θ, cx, cy)` 可以用 `anchor="cx,cy"` 加只含线性部分（
 | `seed` | uint32 | 0 | 确定纹理图案的随机种子 |
 | `clipToShape` | boolean | false | 将位移输出裁剪到输入轮廓；位移后的透明样本露出原始输入 |
 
-纹理参数使用与 Figma 相同的图层局部单位，并按 1:1 序列化。动画中的 `sizeX`、`sizeY` 和
+纹理参数使用图层局部单位，并按 1:1 序列化。动画中的 `sizeX`、`sizeY` 和
 `radius` 在导出前完成数值解析，PAGX 不再执行额外的密度或缩放换算。`seed` 是静态的无符号
 32 位整数，用于保证不同平台选择相同图案。仅 `sizeX`、`sizeY`、`radius` 可动画。
 

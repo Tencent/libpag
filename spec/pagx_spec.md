@@ -1336,7 +1336,7 @@ Displaces the layer content with a procedural GPU noise texture.
 | `seed` | uint32 | 0 | Deterministic texture pattern selector |
 | `clipToShape` | boolean | false | Clip displaced output to the input silhouette; transparent displaced samples reveal the undisplaced input |
 
-Texture parameters use the same layer-local units as Figma and are serialized 1:1. Animated
+Texture parameters use layer-local units and are serialized 1:1. Animated
 `sizeX`, `sizeY`, and `radius` values are resolved before serialization; PAGX does not apply an
 additional density or scale conversion. `seed` is a static unsigned 32-bit integer so every
 platform selects the same pattern. Only `sizeX`, `sizeY`, and `radius` are animatable.
