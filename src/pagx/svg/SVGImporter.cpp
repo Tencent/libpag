@@ -47,15 +47,6 @@ namespace pagx {
 
 static constexpr float DEFAULT_FONT_SIZE = 16.0f;
 
-static bool ParseInternalFloat(const std::string& value, float* result) {
-  if (value.empty() || result == nullptr) return false;
-  char* end = nullptr;
-  float parsed = std::strtof(value.c_str(), &end);
-  if (end == value.c_str() || *end != '\0' || !std::isfinite(parsed)) return false;
-  *result = parsed;
-  return true;
-}
-
 std::shared_ptr<PAGXDocument> SVGImporter::Parse(const std::string& filePath,
                                                  const Options& options) {
   SVGParserContext parser(options);
@@ -599,8 +590,8 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
     float rotationOriginX = 0.0f;
     float rotationOriginY = 0.0f;
     if (!rotationGroupId.empty() &&
-        ParseInternalFloat(getAttribute(element, "pagx-rotation-origin-x"), &rotationOriginX) &&
-        ParseInternalFloat(getAttribute(element, "pagx-rotation-origin-y"), &rotationOriginY) &&
+        ParseFiniteFloat(getAttribute(element, "pagx-rotation-origin-x"), &rotationOriginX) &&
+        ParseFiniteFloat(getAttribute(element, "pagx-rotation-origin-y"), &rotationOriginY) &&
         !layer->contents.empty()) {
       auto* rotationGroup = _document->makeNode<Group>(rotationGroupId);
       rotationGroup->anchor = {rotationOriginX, rotationOriginY};

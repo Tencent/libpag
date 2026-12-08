@@ -1374,4 +1374,16 @@ void detail::DocumentAccess::RegisterNode(PAGXDocument& document, Node* node,
   document.registerNode(node, id);
 }
 
+void detail::DocumentAccess::RemoveNodesCreatedAfter(PAGXDocument& document,
+                                                     size_t initialNodeCount) {
+  if (initialNodeCount >= document.nodes.size()) {
+    return;
+  }
+  std::unordered_set<Node*> nodesToRemove = {};
+  for (size_t index = initialNodeCount; index < document.nodes.size(); ++index) {
+    nodesToRemove.insert(document.nodes[index].get());
+  }
+  document.removeNodes(nodesToRemove);
+}
+
 }  // namespace pagx

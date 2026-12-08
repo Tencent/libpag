@@ -142,19 +142,14 @@ class HTMLExporter {
    * @param mode Controls whether the output is a bare HTML fragment or a complete document.
    * @param options Export options controlling output formatting.
    * @param errorMsg Optional pointer to receive a human-readable error description on failure.
+   * @param warnings Optional pointer to receive recoverable export warnings in emission order.
+   *                 When null, warnings are logged to stderr.
    * @return The generated HTML string, or an empty string on failure.
    */
   static std::string ToHTML(PAGXDocument& document, const std::string& resourceDir,
                             HTMLOutputMode mode = HTMLOutputMode::Fragment,
-                            const Options& options = {}, std::string* errorMsg = nullptr);
-
-  /**
-   * Overload that additionally receives recoverable export warnings. Existing callers keep using
-   * the original signature above.
-   */
-  static std::string ToHTML(PAGXDocument& document, const std::string& resourceDir,
-                            HTMLOutputMode mode, const Options& options, std::string* errorMsg,
-                            std::vector<std::string>* warnings);
+                            const Options& options = {}, std::string* errorMsg = nullptr,
+                            std::vector<std::string>* warnings = nullptr);
 
   /**
    * Exports a PAGXDocument to an HTML file. Creates parent directories if they do not exist.
@@ -179,18 +174,14 @@ class HTMLExporter {
    *                 library).
    * @param options Export options controlling output formatting.
    * @param errorMsg Optional pointer to receive a human-readable error description on failure.
+   * @param warnings Optional pointer to receive recoverable export warnings in emission order.
+   *                 When null, warnings are logged to stderr.
    * @return True on success, false if the file could not be written or the document has no
    *         content.
    */
   static bool ToFile(PAGXDocument& document, const std::string& filePath,
-                     const Options& options = {}, std::string* errorMsg = nullptr);
-
-  /**
-   * Overload that additionally receives recoverable export warnings. Existing callers keep using
-   * the original signature above.
-   */
-  static bool ToFile(PAGXDocument& document, const std::string& filePath, const Options& options,
-                     std::string* errorMsg, std::vector<std::string>* warnings);
+                     const Options& options = {}, std::string* errorMsg = nullptr,
+                     std::vector<std::string>* warnings = nullptr);
 
   /**
    * Exports a PAGXDocument to an in-memory ZIP archive containing a full HTML
@@ -212,17 +203,13 @@ class HTMLExporter {
    * @param options Export options controlling output formatting.
    * @param errorMsg Optional pointer to receive a human-readable error
    *                 description on failure.
+   * @param warnings Optional pointer to receive recoverable export warnings in emission order.
+   *                 When null, warnings are logged to stderr.
    * @return The complete HTML ZIP archive as Data, or nullptr on failure.
    */
   static std::shared_ptr<Data> ToData(PAGXDocument& document, const Options& options = {},
-                                      std::string* errorMsg = nullptr);
-
-  /**
-   * Overload that additionally receives recoverable export warnings. Existing callers keep using
-   * the original signature above.
-   */
-  static std::shared_ptr<Data> ToData(PAGXDocument& document, const Options& options,
-                                      std::string* errorMsg, std::vector<std::string>* warnings);
+                                      std::string* errorMsg = nullptr,
+                                      std::vector<std::string>* warnings = nullptr);
 };
 
 }  // namespace pagx

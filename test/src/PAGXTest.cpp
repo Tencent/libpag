@@ -1228,6 +1228,58 @@ CLI_TEST(PAGXTextureFilterCliTest, ZeroSizeAndRangeClamp) {
   EXPECT_FALSE(reloadedTexture->clipToShape);
 }
 
+CLI_TEST(PAGXTextureFilterCliTest, SeedUsesStrictUnsignedDecimal) {
+  for (const auto& seed : {"+1", " 1", "1 ", "0x10", "-1", "4294967296"}) {
+    SCOPED_TRACE(seed);
+    auto doc = pagx::PAGXImporter::FromXML(
+        "<pagx width=\"100\" height=\"100\"><Layer><TextureFilter id=\"texture\" seed=\"" +
+        std::string(seed) + "\"/></Layer></pagx>");
+    ASSERT_NE(doc, nullptr);
+    EXPECT_FALSE(doc->errors.empty());
+    auto* texture = doc->findNode<pagx::TextureFilter>("texture");
+    ASSERT_NE(texture, nullptr);
+    EXPECT_EQ(texture->seed, 0U);
+  }
+
+  auto valid = pagx::PAGXImporter::FromXML(
+      "<pagx width=\"100\" height=\"100\"><Layer><TextureFilter id=\"texture\" "
+      "seed=\"3599059538\"/></Layer></pagx>");
+  ASSERT_NE(valid, nullptr);
+  EXPECT_TRUE(valid->errors.empty());
+  auto* texture = valid->findNode<pagx::TextureFilter>("texture");
+  ASSERT_NE(texture, nullptr);
+  EXPECT_EQ(texture->seed, 3599059538U);
+}
+
+CLI_TEST(PAGXTextureFilterCliTest, RemovingProceduralFilterClearsLayoutContentSize) {
+  auto doc = pagx::PAGXDocument::Make(200, 100);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  layer->width = 200;
+  layer->height = 100;
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {100, 50};
+  rect->size = {80, 40};
+  auto* fill = doc->makeNode<pagx::Fill>();
+  auto* color = doc->makeNode<pagx::SolidColor>();
+  color->color = {0.2f, 0.4f, 0.8f, 1.0f};
+  fill->color = color;
+  auto* noise = doc->makeNode<pagx::NoiseFilter>();
+  layer->contents = {rect, fill};
+  layer->filters = {noise};
+  doc->layers = {layer};
+  doc->applyLayout();
+
+  auto scene = pagx::PAGScene::Make(doc);
+  ASSERT_NE(scene, nullptr);
+  auto runtimeLayer = scene->mutableBinding()->get<pagx::PAGXVectorLayer>(layer);
+  ASSERT_NE(runtimeLayer, nullptr);
+  ASSERT_TRUE(runtimeLayer->filterContentSize().has_value());
+
+  layer->filters.clear();
+  doc->notifyChange({layer}, false);
+  EXPECT_FALSE(runtimeLayer->filterContentSize().has_value());
+}
+
 /**
  * Test case: Font and Glyph node creation
  */

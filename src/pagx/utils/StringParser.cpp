@@ -835,6 +835,25 @@ std::string FloatToString(float value) {
   return s;
 }
 
+bool ParseFiniteFloat(const std::string& text, float* value) {
+  if (value == nullptr || text.empty()) {
+    return false;
+  }
+  char* end = nullptr;
+  auto parsed = std::strtof(text.c_str(), &end);
+  if (end == text.c_str()) {
+    return false;
+  }
+  while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end)) != 0) {
+    ++end;
+  }
+  if (*end != '\0' || !std::isfinite(parsed)) {
+    return false;
+  }
+  *value = parsed;
+  return true;
+}
+
 std::string CoordToString(float value) {
   if (std::isnan(value) || std::isinf(value)) {
     return "0";

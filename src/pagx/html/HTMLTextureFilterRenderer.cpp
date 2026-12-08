@@ -57,6 +57,11 @@ class RuntimeLayerStateGuard {
     _layer->setBlendMode(tgfx::BlendMode::SrcOver);
   }
 
+  void prepareForMaskRender() {
+    _layer->setMatrix3D(tgfx::Matrix3D::I());
+    _layer->setBlendMode(tgfx::BlendMode::SrcOver);
+  }
+
  private:
   std::shared_ptr<tgfx::Layer> _layer;
   tgfx::Matrix3D _matrix;
@@ -98,8 +103,36 @@ bool LayerStylesNeedBackdrop(const Layer* layer) {
   return false;
 }
 
+void CollectMaskTextureBakeCandidates(const std::vector<Layer*>& layers,
+                                      const std::unordered_set<const Layer*>& maskReferenceLayers,
+                                      std::unordered_set<const Composition*>* activeCompositions,
+                                      std::unordered_set<const Layer*>* maskBakeCandidates,
+                                      int depth) {
+  if (depth >= HTMLWriterContext::MAX_RECURSION_DEPTH) {
+    return;
+  }
+  for (const auto* layer : layers) {
+    if (layer == nullptr) {
+      continue;
+    }
+    if (layer->mask != nullptr && layer->maskType != MaskType::Contour &&
+        maskReferenceLayers.count(layer->mask) != 0 && HasEffectiveTextureFilter(layer->mask)) {
+      maskBakeCandidates->insert(layer->mask);
+    }
+    CollectMaskTextureBakeCandidates(layer->children, maskReferenceLayers, activeCompositions,
+                                     maskBakeCandidates, depth + 1);
+    auto* composition = layer->composition;
+    if (composition != nullptr && activeCompositions->insert(composition).second) {
+      CollectMaskTextureBakeCandidates(composition->layers, maskReferenceLayers, activeCompositions,
+                                       maskBakeCandidates, depth + 1);
+      activeCompositions->erase(composition);
+    }
+  }
+}
+
 bool PrepareTextureFilterBake(const std::vector<Layer*>& layers, int depth,
                               const std::unordered_set<const Layer*>& maskReferenceLayers,
+                              const std::unordered_set<const Layer*>& maskBakeCandidates,
                               std::unordered_set<const Composition*>* activeCompositions,
                               std::unordered_set<const Layer*>* backdropSubtrees,
                               std::vector<const Layer*>* backdropFallbacks, bool* hasBakeCandidate,
@@ -109,25 +142,37 @@ bool PrepareTextureFilterBake(const std::vector<Layer*>& layers, int depth,
   }
   bool subtreeNeedsBackdrop = false;
   for (const auto* layer : layers) {
-    if (layer == nullptr || !layer->visible) {
+    if (layer == nullptr) {
       continue;
     }
-    bool layerAllowsBake = allowBake && maskReferenceLayers.count(layer) == 0;
+    bool isMaskCandidate = maskBakeCandidates.count(layer) != 0;
+    if (!layer->visible && !isMaskCandidate) {
+      continue;
+    }
+    bool isMaskReference = maskReferenceLayers.count(layer) != 0;
+    bool layerAllowsBake = allowBake && (!isMaskReference || isMaskCandidate);
     bool layerNeedsBackdrop = LayerStylesNeedBackdrop(layer);
     layerNeedsBackdrop |= PrepareTextureFilterBake(
-        layer->children, depth + 1, maskReferenceLayers, activeCompositions, backdropSubtrees,
-        backdropFallbacks, hasBakeCandidate, layerAllowsBake);
+        layer->children, depth + 1, maskReferenceLayers, maskBakeCandidates, activeCompositions,
+        backdropSubtrees, backdropFallbacks, hasBakeCandidate, layerAllowsBake);
     auto* composition = layer->composition;
     if (composition != nullptr && activeCompositions->insert(composition).second) {
-      layerNeedsBackdrop |= PrepareTextureFilterBake(
-          composition->layers, depth + 1, maskReferenceLayers, activeCompositions, backdropSubtrees,
-          backdropFallbacks, hasBakeCandidate, layerAllowsBake);
+      layerNeedsBackdrop |=
+          PrepareTextureFilterBake(composition->layers, depth + 1, maskReferenceLayers,
+                                   maskBakeCandidates, activeCompositions, backdropSubtrees,
+                                   backdropFallbacks, hasBakeCandidate, layerAllowsBake);
       activeCompositions->erase(composition);
     }
     if (layerNeedsBackdrop) {
       backdropSubtrees->insert(layer);
     }
-    if (layerAllowsBake && HasEffectiveTextureFilter(layer)) {
+    if (isMaskCandidate) {
+      if (!layerNeedsBackdrop) {
+        *hasBakeCandidate = true;
+      } else {
+        backdropFallbacks->push_back(layer);
+      }
+    } else if (layerAllowsBake && HasEffectiveTextureFilter(layer)) {
       if (!layerNeedsBackdrop) {
         *hasBakeCandidate = true;
       } else {
@@ -147,9 +192,11 @@ class TextureLayerBakePass {
   TextureLayerBakePass(HTMLWriterContext* context, LayerBuildResult* buildResult, float rasterScale,
                        std::unordered_map<const Layer*, BakedTextureLayer>* out,
                        const std::unordered_set<const Layer*>* backdropSubtrees,
-                       const std::unordered_set<const Layer*>* maskReferenceLayers)
+                       const std::unordered_set<const Layer*>* maskReferenceLayers,
+                       const std::unordered_set<const Layer*>* maskBakeCandidates)
       : _context(context), _buildResult(buildResult), _rasterScale(rasterScale), _out(out),
-        _backdropSubtrees(backdropSubtrees), _maskReferenceLayers(maskReferenceLayers) {
+        _backdropSubtrees(backdropSubtrees), _maskReferenceLayers(maskReferenceLayers),
+        _maskBakeCandidates(maskBakeCandidates) {
   }
 
   void run(const std::vector<Layer*>& layers) {
@@ -167,12 +214,22 @@ class TextureLayerBakePass {
   }
 
   void visitLayer(Layer* layer, int depth) {
-    if (layer == nullptr || !layer->visible || _out->find(layer) != _out->end() ||
-        _maskReferenceLayers->count(layer) != 0) {
+    if (layer == nullptr || _out->find(layer) != _out->end()) {
+      return;
+    }
+    bool isMaskCandidate = _maskBakeCandidates->count(layer) != 0;
+    if ((!layer->visible && !isMaskCandidate) ||
+        (_maskReferenceLayers->count(layer) != 0 && !isMaskCandidate)) {
+      return;
+    }
+    if (isMaskCandidate) {
+      if (_backdropSubtrees->count(layer) == 0) {
+        bake(layer, true);
+      }
       return;
     }
     if (HasEffectiveTextureFilter(layer)) {
-      if (_backdropSubtrees->count(layer) == 0 && bake(layer)) {
+      if (_backdropSubtrees->count(layer) == 0 && bake(layer, false)) {
         return;
       }
     }
@@ -185,7 +242,7 @@ class TextureLayerBakePass {
     _activeCompositions.erase(composition);
   }
 
-  bool bake(const Layer* layer) {
+  bool bake(const Layer* layer, bool forMask) {
     auto runtimeLayer = _buildResult->getLayer(layer);
     if (runtimeLayer == nullptr) {
       _context->textureFallbackReasons[layer] = "has no tgfx mapping";
@@ -193,11 +250,20 @@ class TextureLayerBakePass {
     }
 
     RuntimeLayerStateGuard state(runtimeLayer);
-    state.prepareForLocalRender();
+    if (forMask) {
+      state.prepareForMaskRender();
+    } else {
+      state.prepareForLocalRender();
+    }
     auto bounds = ComputeRasterizedLayerBoundsInSpace(runtimeLayer, runtimeLayer.get());
+    if (bounds.isEmpty()) {
+      _context->textureFallbackReasons[layer] = "could not be rasterized";
+      return false;
+    }
+    bounds.roundOut();
     auto png = RenderMaskedLayer(&_gpu, _buildResult->root, runtimeLayer, runtimeLayer.get(),
-                                 _rasterScale);
-    if (bounds.isEmpty() || png == nullptr) {
+                                 bounds, _rasterScale);
+    if (png == nullptr) {
       _context->textureFallbackReasons[layer] = "could not be rasterized";
       return false;
     }
@@ -207,7 +273,9 @@ class TextureLayerBakePass {
     baked.bounds.y = bounds.y();
     baked.bounds.width = bounds.width();
     baked.bounds.height = bounds.height();
-    if (_context->zipWriter == nullptr) {
+    if (forMask) {
+      baked.imageSrc = "data:image/png;base64," + Base64Encode(png->bytes(), png->size());
+    } else if (_context->zipWriter == nullptr) {
       std::string fileName;
       do {
         fileName = "texture_" + std::to_string(_index++) + ".png";
@@ -234,6 +302,7 @@ class TextureLayerBakePass {
   std::unordered_set<const Composition*> _activeCompositions = {};
   const std::unordered_set<const Layer*>* _backdropSubtrees = nullptr;
   const std::unordered_set<const Layer*>* _maskReferenceLayers = nullptr;
+  const std::unordered_set<const Layer*>* _maskBakeCandidates = nullptr;
   GPUContext _gpu = {};
   int _index = 0;
 };
@@ -251,11 +320,15 @@ void HTMLTextureFilterRenderer::RenderAll(
   // samples that backdrop so the preflight does not build a tgfx tree that cannot be used for an
   // exact bake.
   std::unordered_set<const Layer*> backdropSubtrees = {};
+  std::unordered_set<const Layer*> maskBakeCandidates = {};
   std::unordered_set<const Composition*> activeCompositions = {};
   std::vector<const Layer*> backdropFallbacks = {};
   bool hasBakeCandidate = false;
-  PrepareTextureFilterBake(document.layers, 0, context->maskReferenceLayers, &activeCompositions,
-                           &backdropSubtrees, &backdropFallbacks, &hasBakeCandidate, true);
+  CollectMaskTextureBakeCandidates(document.layers, context->maskReferenceLayers,
+                                   &activeCompositions, &maskBakeCandidates, 0);
+  PrepareTextureFilterBake(document.layers, 0, context->maskReferenceLayers, maskBakeCandidates,
+                           &activeCompositions, &backdropSubtrees, &backdropFallbacks,
+                           &hasBakeCandidate, true);
   for (const auto* layer : backdropFallbacks) {
     context->textureFallbackReasons[layer] =
         "has a backdrop-sampling style in its subtree and cannot be isolated";
@@ -277,7 +350,7 @@ void HTMLTextureFilterRenderer::RenderAll(
   }
 
   TextureLayerBakePass pass(context, &buildResult, rasterScale, out, &backdropSubtrees,
-                            &context->maskReferenceLayers);
+                            &context->maskReferenceLayers, &maskBakeCandidates);
   pass.run(document.layers);
 }
 

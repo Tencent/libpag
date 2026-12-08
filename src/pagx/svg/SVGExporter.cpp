@@ -71,6 +71,7 @@
 #include "pagx/svg/SVGFeatureProbe.h"
 #include "pagx/svg/SVGNoiseUtils.h"
 #include "pagx/svg/SVGPathParser.h"
+#include "pagx/svg/SVGTextureFilterUtils.h"
 #include "pagx/types/Rect.h"
 #include "pagx/utils/Base64.h"
 #include "pagx/utils/ExporterUtils.h"
@@ -137,6 +138,10 @@ static std::string ColorToSVGString(const Color& color) {
   char buf[8];
   snprintf(buf, sizeof(buf), "#%02X%02X%02X", r, g, b);
   return buf;
+}
+
+static bool IsTextureFilterNode(const LayerFilter* filter) {
+  return filter != nullptr && filter->nodeType() == NodeType::TextureFilter;
 }
 
 // Emits a CSS color(display-p3 ...) value. Only used when the color source has
@@ -1481,27 +1486,22 @@ void SVGWriter::writeNoiseStyleClip(const std::string& noiseResult, const std::s
 
 void SVGWriter::writeTextureFilter(const TextureFilter* texture, int& textureIndex,
                                    std::string& currentSource) {
-  auto normalized = NormalizeTextureFilterParams(texture->sizeX, texture->sizeY, texture->radius);
-  const auto sizeX = normalized.sizeX;
-  const auto sizeY = normalized.sizeY;
-  const auto radius = normalized.radius;
-  const auto frequencyX = TextureSVGFrequency(sizeX);
-  const auto frequencyY = TextureSVGFrequency(sizeY);
-  const auto effectiveRadius = sizeX > 0.0f && sizeY > 0.0f ? radius : 0.0f;
+  auto params = MakeSVGTextureFilterParams(texture);
 
   // Keep the primitive for identity parameters. Removing it would preserve the pixels but lose the
   // TextureFilter type and editable parameters during SVG round-trip.
   auto filterId = std::to_string(textureIndex++);
   auto noiseResult = "textureNoise" + filterId;
   _defs->openElement("feTurbulence");
-  _defs->addAttribute("baseFrequency", FloatToString(frequencyX) + " " + FloatToString(frequencyY));
+  _defs->addAttribute("baseFrequency",
+                      FloatToString(params.frequencyX) + " " + FloatToString(params.frequencyY));
   _defs->addAttribute("type", "fractalNoise");
   _defs->addAttribute("numOctaves", "3");
-  _defs->addAttribute("seed", std::to_string(TextureSVGSeed(texture->seed)));
-  _defs->addAttribute("data-pagx-seed", std::to_string(texture->seed));
-  _defs->addAttribute("data-pagx-size-x", FloatToString(sizeX));
-  _defs->addAttribute("data-pagx-size-y", FloatToString(sizeY));
-  _defs->addAttribute("data-pagx-clip-to-shape", texture->clipToShape ? "true" : "false");
+  _defs->addAttribute("seed", std::to_string(params.svgSeed));
+  _defs->addAttribute("data-pagx-seed", std::to_string(params.seed));
+  _defs->addAttribute("data-pagx-size-x", FloatToString(params.sizeX));
+  _defs->addAttribute("data-pagx-size-y", FloatToString(params.sizeY));
+  _defs->addAttribute("data-pagx-clip-to-shape", params.clipToShape ? "true" : "false");
   _defs->addAttribute("result", noiseResult);
   _defs->closeElementSelfClosing();
 
@@ -1509,12 +1509,12 @@ void SVGWriter::writeTextureFilter(const TextureFilter* texture, int& textureInd
   _defs->openElement("feDisplacementMap");
   _defs->addAttribute("in", currentSource);
   _defs->addAttribute("in2", noiseResult);
-  _defs->addAttribute("scale", FloatToString(2.0f * effectiveRadius));
+  _defs->addAttribute("scale", FloatToString(params.displacementScale));
   _defs->addAttribute("xChannelSelector", "R");
   _defs->addAttribute("yChannelSelector", "G");
   _defs->addAttribute("result", displacedResult);
   _defs->closeElementSelfClosing();
-  if (!texture->clipToShape) {
+  if (!params.clipToShape) {
     currentSource = displacedResult;
     return;
   }
@@ -1535,10 +1535,7 @@ void SVGWriter::writeFilterList(const std::vector<LayerFilter*>& filters, int& s
   int blurIndex = 0;
   int noiseIndex = 0;
   int textureIndex = 0;
-  const bool hasTextureFilter =
-      std::any_of(filters.begin(), filters.end(), [](const LayerFilter* filter) {
-        return filter != nullptr && filter->nodeType() == NodeType::TextureFilter;
-      });
+  const bool hasTextureFilter = std::any_of(filters.begin(), filters.end(), IsTextureFilterNode);
   for (const auto* filter : filters) {
     switch (filter->nodeType()) {
       case NodeType::BlurFilter: {
@@ -1915,7 +1912,7 @@ std::string SVGWriter::writeMaskOrClipDef(const Layer* maskLayer, MaskType maskT
   }
   _defs->closeElementStart();
   SVGWriter nestedWriter(&paintDefs, _context, _indentSpaces, _convertTextToPath, _layoutContext,
-                         _doc);
+                         _doc, _bakeUnsupported, _rasterScale, _resolveModifiers, _warnings);
   (nestedWriter.*writer)(*_defs, maskLayer);
   _defs->closeElement();
   std::string paintDefsStr = paintDefs.release();
@@ -1935,10 +1932,19 @@ void SVGWriter::writeMaskContent(SVGBuilder& out, const Layer* layer) {
   // mask body in a <g transform="..."> so the mask layer's own left/top/
   // matrix moves the mask shape correctly without leaking onto the owner.
   std::string transform = BuildLayerTransform(layer);
-  bool needsWrapper = !transform.empty();
+  std::string filterId;
+  if (!layer->filters.empty()) {
+    filterId = writeFilterAndStyleDefs(layer->filters, {}, layer);
+  }
+  bool needsWrapper = !transform.empty() || !filterId.empty();
   if (needsWrapper) {
     out.openElement("g");
-    out.addAttribute("transform", transform);
+    if (!transform.empty()) {
+      out.addAttribute("transform", transform);
+    }
+    if (!filterId.empty()) {
+      out.addAttribute("filter", "url(#" + filterId + ")");
+    }
     out.closeElementStart();
   }
   // Masks/clipPaths consume the alpha union of every painter on the layer, regardless of
@@ -3194,8 +3200,10 @@ bool SVGWriter::rasterizeLayerAsImage(SVGBuilder& out, const Layer* layer) {
                "' reported empty bounds; falling back to vector emission.");
     return false;
   }
+  bounds.roundOut();
   auto pixelScale = _rasterScale;
-  auto pngData = RenderMaskedLayer(&_gpu, buildResult.root, tgfxLayer, coordinateSpace, pixelScale);
+  auto pngData =
+      RenderMaskedLayer(&_gpu, buildResult.root, tgfxLayer, coordinateSpace, bounds, pixelScale);
   if (!pngData || pngData->size() == 0) {
     addWarning("rasterize failed: PNG bake for layer '" +
                (layer->id.empty() ? std::string("(unnamed)") : layer->id) +

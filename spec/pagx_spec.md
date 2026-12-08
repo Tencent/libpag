@@ -1320,6 +1320,10 @@ Transforms colors using a 4×5 color matrix.
 
 Overlays procedural Perlin noise on the layer. Accepts the same noise parameters as NoiseStyle (§5.3.4).
 
+When a layer has a TextBox or an explicit layout frame, the procedural filter anchor uses that
+layout size, matching TextureFilter. Changing the layout width or height can therefore re-anchor
+the noise; this shared behavior is intentional.
+
 #### 5.4.7 TextureFilter
 
 Displaces the layer content with a procedural GPU noise texture.
@@ -3345,7 +3349,7 @@ The `spread` channel exists only on `DropShadowStyle` and `InnerShadowStyle`. It
 | `lightAngle` | float | Light source direction in degrees [-179, 180] |
 | `lightIntensity` | float | Edge highlight brightness [0, 100] |
 
-### D.9 Filters (Blur / DropShadow / InnerShadow / Blend)
+### D.9 Filters (Blur / DropShadow / InnerShadow / Blend / Noise / Texture)
 
 | Channel | Value Type | Description |
 |---------|------------|-------------|
@@ -3354,4 +3358,6 @@ The `spread` channel exists only on `DropShadowStyle` and `InnerShadowStyle`. It
 | `blurX`, `blurY` | float | Shadow blur (DropShadowFilter, InnerShadowFilter) |
 | `color` | color | Shadow / blend color (DropShadowFilter, InnerShadowFilter, BlendFilter) |
 | `shadowOnly` | boolean | Show shadow only (DropShadowFilter, InnerShadowFilter) |
+| `sizeX`, `sizeY` | float | Texture cell size (TextureFilter) |
+| `radius` | float | Texture displacement radius (TextureFilter) |
 

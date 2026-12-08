@@ -1317,6 +1317,9 @@ SVG 的 `rotate(θ, cx, cy)` 可以用 `anchor="cx,cy"` 加只含线性部分（
 
 在图层上叠加程序化柏林噪声。接受与 NoiseStyle（§5.3.4）相同的噪声参数。
 
+当图层包含 TextBox 或显式布局框时，程序化滤镜锚点使用该布局尺寸，与 TextureFilter 保持一致。
+因此修改布局宽高可能会重新锚定噪声；这是有意共享的行为。
+
 #### 5.4.7 纹理滤镜（TextureFilter）
 
 使用程序化 GPU 噪声纹理对图层内容进行位移。
@@ -3331,7 +3334,7 @@ Group 和 TextBox 共享以下变换通道，可对内部元素整体施加动�
 | `lightAngle` | float | 光源方向（角度）[-179, 180] |
 | `lightIntensity` | float | 边缘高光亮度 [0, 100] |
 
-### D.9 滤镜（Blur / DropShadow / InnerShadow / Blend）
+### D.9 滤镜（Blur / DropShadow / InnerShadow / Blend / Noise / Texture）
 
 | 通道 | 值类型 | 说明 |
 |------|--------|------|
@@ -3340,4 +3343,6 @@ Group 和 TextBox 共享以下变换通道，可对内部元素整体施加动�
 | `blurX`, `blurY` | float | 阴影模糊（DropShadowFilter, InnerShadowFilter） |
 | `color` | color | 阴影/混合颜色（DropShadowFilter, InnerShadowFilter, BlendFilter） |
 | `shadowOnly` | boolean | 仅显示阴影（DropShadowFilter, InnerShadowFilter） |
+| `sizeX`, `sizeY` | float | 纹理单元尺寸（TextureFilter） |
+| `radius` | float | 纹理位移半径（TextureFilter） |
 

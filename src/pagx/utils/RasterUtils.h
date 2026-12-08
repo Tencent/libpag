@@ -114,17 +114,29 @@ std::shared_ptr<tgfx::Data> RenderMaskedLayer(GPUContext* gpu,
                                               float pixelScale);
 
 /**
+ * Rasterizes a tgfx layer into the supplied logical bounds. The bounds must already be aligned to
+ * integer logical pixels; the encoded PNG then has dimensions ceil(bounds.size * pixelScale) and
+ * callers can place it at the same integer logical bounds without resampling.
+ */
+std::shared_ptr<tgfx::Data> RenderMaskedLayer(GPUContext* gpu,
+                                              const std::shared_ptr<tgfx::Layer>& root,
+                                              const std::shared_ptr<tgfx::Layer>& targetLayer,
+                                              const tgfx::Layer* targetCoordinateSpace,
+                                              const tgfx::Rect& bounds, float pixelScale);
+
+/**
  * Rasterizes the full scene rooted at `root`, clipped to the global bounds of `targetLayer`, to
  * a PNG-encoded Data object. Unlike RenderMaskedLayer (which draws only the target against an
  * empty canvas), this renders every layer from `root` downward so that backdrop pixels
  * participate in the composite. Use when the target layer's visual result depends on pixels
  * drawn below it — e.g. a non-Normal `Layer.blendMode` that must blend against the backdrop.
- * `pixelScale` controls the output pixel density (see RenderMaskedLayer).
+ * `bounds` must already be aligned to integer logical pixels. `pixelScale` controls the output
+ * pixel density (see RenderMaskedLayer).
  * Returns nullptr if the target has zero bounds or rasterization fails.
  */
 std::shared_ptr<tgfx::Data> RenderLayerCompositeWithBackdrop(
     GPUContext* gpu, const std::shared_ptr<tgfx::Layer>& root,
-    const std::shared_ptr<tgfx::Layer>& targetLayer, float pixelScale);
+    const std::shared_ptr<tgfx::Layer>& targetLayer, const tgfx::Rect& bounds, float pixelScale);
 
 /**
  * Rasterizes a tiled ImagePattern fill to a PNG-encoded Data object. `width`/`height` describe

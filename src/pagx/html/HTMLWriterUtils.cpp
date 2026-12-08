@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <string>
 #include <vector>
 #include "base/utils/MathUtil.h"
@@ -52,6 +53,14 @@ namespace pagx {
 
 using pag::DegreesToRadians;
 using pag::FloatNearlyZero;
+
+void HTMLWriterContext::addWarning(std::string message) {
+  if (warnings != nullptr) {
+    warnings->push_back(std::move(message));
+  } else {
+    std::cerr << message << std::endl;
+  }
+}
 
 bool HTMLWriterContext::writeResource(const std::string& relativePath, const void* bytes,
                                       size_t size, std::string* errorMsg) {

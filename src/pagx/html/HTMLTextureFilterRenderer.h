@@ -36,8 +36,9 @@ struct BakedTextureLayer {
 /**
  * Rasterizes self-contained layers carrying an effective TextureFilter through the native tgfx
  * renderer. Identity filters and layers whose subtree samples the backdrop stay on the HTML
- * approximation path. The resulting image contains the layer's local content, styles, filters,
- * mask and scrollRect; the HTML writer keeps the outer position, transform, alpha and blend mode.
+ * approximation path. Alpha and luminance mask roots are also rendered when they own an effective
+ * TextureFilter. The resulting image contains the layer's local content, styles, filters, mask and
+ * scrollRect; the HTML writer keeps the outer position, transform, alpha and blend mode.
  */
 class HTMLTextureFilterRenderer {
  public:

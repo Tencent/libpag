@@ -94,21 +94,6 @@ std::string EscapeCssFontFamily(const std::string& family) {
   return out;
 }
 
-uint32_t TextureSVGSeed(uint32_t seed) {
-  seed ^= seed >> 16;
-  seed *= 0x7feb352dU;
-  seed ^= seed >> 15;
-  seed *= 0x846ca68bU;
-  seed ^= seed >> 16;
-  return 1U + seed % 16777215U;
-}
-
-float TextureSVGFrequency(float size) {
-  const float effectiveSize =
-      std::isfinite(size) && size > 0.0f ? size : Default<TextureFilter>().sizeX;
-  return 1.0f / effectiveSize;
-}
-
 float TextureFilterOutset(const TextureFilter* filter) {
   auto normalized = NormalizeTextureFilterParams(filter->sizeX, filter->sizeY, filter->radius);
   auto runtime = tgfx::TextureFilter::Make(normalized.sizeX, normalized.sizeY, normalized.radius,

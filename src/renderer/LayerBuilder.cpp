@@ -747,6 +747,16 @@ static std::optional<tgfx::Size> LayerFilterContentSize(const Layer* layer) {
   return size;
 }
 
+static bool HasLayoutAnchoredFilter(const Layer* layer) {
+  for (const auto* filter : layer->filters) {
+    if (filter != nullptr && (filter->nodeType() == NodeType::NoiseFilter ||
+                              filter->nodeType() == NodeType::TextureFilter)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Build context that maintains state during layer tree construction.
 class LayerBuilderContext {
  public:
@@ -904,7 +914,8 @@ class LayerBuilderContext {
         unbindContentElements(removed);
       }
     }
-    applyLayerAttributes(node, layer.get());
+    auto vectorLayer = _result.binding.get<PAGXVectorLayer>(node);
+    applyLayerAttributes(node, vectorLayer.get());
     // Unbind style/filter nodes that were removed from node->styles or node->filters.
     for (const auto* styleNode : oldStyles) {
       if (std::find(node->styles.begin(), node->styles.end(), styleNode) == node->styles.end()) {
@@ -1196,18 +1207,19 @@ class LayerBuilderContext {
       return nullptr;
     }
 
-    std::shared_ptr<tgfx::Layer> layer = nullptr;
+    std::shared_ptr<PAGXVectorLayer> vectorLayer = nullptr;
 
     if (node->composition != nullptr) {
       // Layer references a composition - render composition content
-      layer = convertComposition(node->composition);
+      vectorLayer = convertComposition(node->composition);
     } else if (!node->contents.empty()) {
-      layer = convertVectorLayer(node);
+      vectorLayer = convertVectorLayer(node);
     } else {
-      layer = PAGXVectorLayer::Make();
+      vectorLayer = PAGXVectorLayer::Make();
     }
 
-    if (layer) {
+    if (vectorLayer) {
+      std::shared_ptr<tgfx::Layer> layer = vectorLayer;
       // Install a transform-aware target so the Layer's transform channels share one pose. set()
       // preserves any existing object, so install before set().
       auto target = std::unique_ptr<RuntimeTarget>(new LayerRuntimeTarget());
@@ -1220,7 +1232,7 @@ class LayerBuilderContext {
       _result.binding.set(node, layer);
       bindLayerChannels(node);
 
-      applyLayerAttributes(node, layer.get());
+      applyLayerAttributes(node, vectorLayer.get());
       // Seed the transform pose from the authored values and compose it into the layer, so the
       // first animated frame mixes against the static transform.
       if (layerTarget != nullptr) {
@@ -1240,7 +1252,7 @@ class LayerBuilderContext {
       }
     }
 
-    return layer;
+    return vectorLayer;
   }
 
   static void WriteLayerAlpha(void* object, const KeyValue& value, float mix) {
@@ -1303,7 +1315,7 @@ class LayerBuilderContext {
   // so a standalone build (optimizer / CLI rendering / exporters) renders a complete tree.
   // RuntimeLayerBuilderContext overrides this to return an empty container that the runtime
   // PAGComposition populates per-slot, keeping multiple references to one Composition independent.
-  virtual std::shared_ptr<tgfx::Layer> convertComposition(const Composition* comp) {
+  virtual std::shared_ptr<PAGXVectorLayer> convertComposition(const Composition* comp) {
     if (!comp) {
       return nullptr;
     }
@@ -1317,7 +1329,7 @@ class LayerBuilderContext {
     return containerLayer;
   }
 
-  std::shared_ptr<tgfx::Layer> convertVectorLayer(const Layer* node) {
+  std::shared_ptr<PAGXVectorLayer> convertVectorLayer(const Layer* node) {
     auto layer = PAGXVectorLayer::Make();
     layer->setContents(buildVectorContents(node));
     return layer;
@@ -2770,7 +2782,7 @@ class LayerBuilderContext {
     return group;
   }
 
-  void applyLayerAttributes(const Layer* node, tgfx::Layer* layer) {
+  void applyLayerAttributes(const Layer* node, PAGXVectorLayer* layer) {
     layer->setVisible(node->visible);
     layer->setAlpha(node->alpha);
     if (node->blendMode != BlendMode::Normal) {
@@ -2793,9 +2805,8 @@ class LayerBuilderContext {
     if (node->hasScrollRect) {
       layer->setScrollRect(ToTGFX(node->scrollRect));
     }
-    if (layer->type() == tgfx::LayerType::Vector) {
-      static_cast<PAGXVectorLayer*>(layer)->setFilterContentSize(LayerFilterContentSize(node));
-    }
+    layer->setFilterContentSize(HasLayoutAnchoredFilter(node) ? LayerFilterContentSize(node)
+                                                              : std::nullopt);
 
     // Layer styles
     std::vector<std::shared_ptr<tgfx::LayerStyle>> styles;
@@ -3521,31 +3532,35 @@ class LayerBuilderContext {
     }
   }
 
-  static void WriteTextureFilterSizeX(void* object, const KeyValue& value, float mix) {
+  template <float (tgfx::TextureFilter::*Getter)() const,
+            void (tgfx::TextureFilter::*Setter)(float), int Component>
+  static void WriteTextureFilterParameter(void* object, const KeyValue& value, float mix) {
     auto* v = std::get_if<float>(&value);
     if (v == nullptr) {
       return;
     }
     auto* filter = static_cast<tgfx::TextureFilter*>(object);
-    filter->setSizeX(std::clamp(MixFloat(filter->sizeX(), *v, mix), 0.0f, 100.0f));
+    float parameters[3] = {filter->sizeX(), filter->sizeY(), filter->radius()};
+    parameters[Component] = MixFloat((filter->*Getter)(), *v, mix);
+    auto normalized = NormalizeTextureFilterParams(parameters[0], parameters[1], parameters[2]);
+    (filter->*Setter)(Component == 0   ? normalized.sizeX
+                      : Component == 1 ? normalized.sizeY
+                                       : normalized.radius);
+  }
+
+  static void WriteTextureFilterSizeX(void* object, const KeyValue& value, float mix) {
+    WriteTextureFilterParameter<&tgfx::TextureFilter::sizeX, &tgfx::TextureFilter::setSizeX, 0>(
+        object, value, mix);
   }
 
   static void WriteTextureFilterSizeY(void* object, const KeyValue& value, float mix) {
-    auto* v = std::get_if<float>(&value);
-    if (v == nullptr) {
-      return;
-    }
-    auto* filter = static_cast<tgfx::TextureFilter*>(object);
-    filter->setSizeY(std::clamp(MixFloat(filter->sizeY(), *v, mix), 0.0f, 100.0f));
+    WriteTextureFilterParameter<&tgfx::TextureFilter::sizeY, &tgfx::TextureFilter::setSizeY, 1>(
+        object, value, mix);
   }
 
   static void WriteTextureFilterRadius(void* object, const KeyValue& value, float mix) {
-    auto* v = std::get_if<float>(&value);
-    if (v == nullptr) {
-      return;
-    }
-    auto* filter = static_cast<tgfx::TextureFilter*>(object);
-    filter->setRadius(std::clamp(MixFloat(filter->radius(), *v, mix), 0.0f, 100.0f));
+    WriteTextureFilterParameter<&tgfx::TextureFilter::radius, &tgfx::TextureFilter::setRadius, 2>(
+        object, value, mix);
   }
 
   void bindTextureFilterChannels(const pagx::TextureFilter* node) {
@@ -3685,7 +3700,7 @@ class LayerBuilderContext {
 // RefreshLayerInPlace). The static base is used for one-shot rendering (CLI / optimizer / export).
 class RuntimeLayerBuilderContext : public LayerBuilderContext {
  protected:
-  std::shared_ptr<tgfx::Layer> convertComposition(const Composition* comp) override {
+  std::shared_ptr<PAGXVectorLayer> convertComposition(const Composition* comp) override {
     if (!comp) {
       return nullptr;
     }

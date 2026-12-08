@@ -67,17 +67,6 @@ bool HasForegroundPainter(const std::vector<Element*>& contents);
  */
 std::string EscapeCssFontFamily(const std::string& family);
 
-/**
- * Maps the full uint32 texture seed to a positive integer that is exactly representable by
- * SVG's float seed attribute.
- */
-uint32_t TextureSVGSeed(uint32_t seed);
-
-/**
- * Returns the SVG turbulence frequency used to represent a normalized texture cell size.
- */
-float TextureSVGFrequency(float size);
-
 // Returns the largest outward texture displacement margin around a unit rectangle, in layer-local
 // units.
 float TextureFilterOutset(const TextureFilter* filter);

@@ -47,12 +47,15 @@
 #include "pagx/nodes/Layer.h"
 #include "pagx/nodes/PathData.h"
 #include "pagx/nodes/Rectangle.h"
+#include "pagx/nodes/Repeater.h"
 #include "pagx/nodes/SolidColor.h"
 #include "pagx/nodes/Text.h"
 #include "pagx/nodes/TextBox.h"
 #include "pagx/nodes/TextureFilter.h"
 #include "pagx/svg/SVGPathParser.h"
+#include "pagx/utils/RasterUtils.h"
 #include "pagx/utils/Woff2FontGenerator.h"
+#include "renderer/LayerBuilder.h"
 #include "tgfx/core/ImageCodec.h"
 #include "tgfx/core/Path.h"
 #include "utils/Baseline.h"
@@ -96,6 +99,19 @@ static std::string FindTagContaining(const std::string& html, const std::string&
     return "";
   }
   return html.substr(tagStart, tagEnd - tagStart + 1);
+}
+
+static float FindCssPixelValue(const std::string& tag, const std::string& property) {
+  auto propertyPos = tag.find(property + ":");
+  if (propertyPos == std::string::npos) {
+    return NAN;
+  }
+  auto valuePos = propertyPos + property.size() + 1;
+  auto valueEnd = tag.find("px", valuePos);
+  if (valueEnd == std::string::npos) {
+    return NAN;
+  }
+  return std::stof(tag.substr(valuePos, valueEnd - valuePos));
 }
 
 static std::string FindEnclosingFilterTag(const std::string& html, const std::string& marker) {
@@ -3153,6 +3169,39 @@ CLI_TEST(PAGXHtmlTest, TextureFilterRasterizesByDefault) {
   EXPECT_NE(warnings[0].find("was rasterized"), std::string::npos);
 }
 
+CLI_TEST(PAGXHtmlTest, TextureBakeUsesIntegerCssBounds) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  layer->width = 200;
+  layer->height = 200;
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {100.125f, 100.125f};
+  rect->size = {80.25f, 60.75f};
+  auto* fill = doc->makeNode<pagx::Fill>();
+  auto* color = doc->makeNode<pagx::SolidColor>();
+  color->color = {0.2f, 0.4f, 0.8f, 1.0f};
+  fill->color = color;
+  auto* texture = doc->makeNode<pagx::TextureFilter>();
+  texture->sizeX = 10;
+  texture->sizeY = 10;
+  texture->radius = 4;
+  layer->contents = {rect, fill};
+  layer->filters = {texture};
+  doc->layers = {layer};
+
+  auto html = ConvertToHTML(doc);
+  ASSERT_FALSE(html.empty());
+  auto image = FindTagContaining(html, "texture_");
+  ASSERT_FALSE(image.empty()) << html;
+  auto styleStart = image.find("style=\"");
+  ASSERT_NE(styleStart, std::string::npos) << image;
+  styleStart += 7;
+  auto styleEnd = image.find('"', styleStart);
+  ASSERT_NE(styleEnd, std::string::npos) << image;
+  auto style = image.substr(styleStart, styleEnd - styleStart);
+  EXPECT_EQ(style.find('.'), std::string::npos) << style;
+}
+
 CLI_TEST(PAGXHtmlTest, TextureBakeKeepsOuterBlendAndIsolation) {
   for (const bool passThroughBackground : {true, false}) {
     SCOPED_TRACE(passThroughBackground);
@@ -3405,6 +3454,99 @@ CLI_TEST(PAGXHtmlTest, MaskReferenceTextureLayerIsNotRasterized) {
   EXPECT_EQ(html.find("texture_0.png"), std::string::npos) << html;
 }
 
+CLI_TEST(PAGXHtmlTest, AlphaAndLuminanceMaskTextureFiltersAreRasterized) {
+  for (const auto maskType : {pagx::MaskType::Alpha, pagx::MaskType::Luminance}) {
+    SCOPED_TRACE(static_cast<int>(maskType));
+    auto doc = pagx::PAGXDocument::Make(100, 100);
+    auto* owner = doc->makeNode<pagx::Layer>("owner");
+    auto* ownerRect = doc->makeNode<pagx::Rectangle>();
+    ownerRect->position = {50, 50};
+    ownerRect->size = {80, 80};
+    auto* ownerFill = doc->makeNode<pagx::Fill>();
+    auto* ownerColor = doc->makeNode<pagx::SolidColor>();
+    ownerColor->color = {0.2f, 0.4f, 0.8f, 1.0f};
+    ownerFill->color = ownerColor;
+    owner->contents = {ownerRect, ownerFill};
+
+    auto* mask = doc->makeNode<pagx::Layer>("mask");
+    auto* maskRect = doc->makeNode<pagx::Rectangle>();
+    maskRect->position = {50, 50};
+    maskRect->size = {40, 40};
+    auto* maskFill = doc->makeNode<pagx::Fill>();
+    auto* maskColor = doc->makeNode<pagx::SolidColor>();
+    maskColor->color = {1, 1, 1, 1};
+    maskFill->color = maskColor;
+    auto* texture = doc->makeNode<pagx::TextureFilter>();
+    texture->sizeX = 8;
+    texture->sizeY = 8;
+    texture->radius = 4;
+    mask->contents = {maskRect, maskFill};
+    mask->filters = {texture};
+    owner->children = {mask};
+    owner->mask = mask;
+    owner->maskType = maskType;
+    doc->layers = {owner};
+
+    std::vector<std::string> warnings;
+    auto html = ConvertToHTML(doc, pagx::HTMLExportOptions(), &warnings);
+    ASSERT_FALSE(html.empty());
+    EXPECT_NE(html.find("data:image/png;base64,"), std::string::npos) << html;
+    EXPECT_NE(html.find("%3Cimage"), std::string::npos) << html;
+    ASSERT_EQ(warnings.size(), 1u);
+    EXPECT_NE(warnings[0].find("mask"), std::string::npos);
+    EXPECT_NE(warnings[0].find("was rasterized"), std::string::npos);
+  }
+}
+
+CLI_TEST(PAGXHtmlTest, TextureBakeRepeaterNegativeBoundsIsNotShiftedTwice) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* layer = doc->makeNode<pagx::Layer>("texture-repeater");
+  layer->x = 100;
+  layer->y = 100;
+  layer->width = 40;
+  layer->height = 40;
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {20, 20};
+  rect->size = {40, 40};
+  auto* fill = doc->makeNode<pagx::Fill>();
+  auto* color = doc->makeNode<pagx::SolidColor>();
+  color->color = {0.2f, 0.4f, 0.8f, 1.0f};
+  fill->color = color;
+  auto* repeater = doc->makeNode<pagx::Repeater>();
+  repeater->copies = 2;
+  repeater->position = {-30, 0};
+  auto* texture = doc->makeNode<pagx::TextureFilter>();
+  texture->sizeX = 8;
+  texture->sizeY = 8;
+  texture->radius = 4;
+  layer->contents = {rect, fill, repeater};
+  layer->filters = {texture};
+  doc->layers = {layer};
+  doc->applyLayout();
+
+  auto buildResult = pagx::LayerBuilder::BuildWithMap(doc.get());
+  auto runtimeLayer = buildResult.getLayer(layer);
+  ASSERT_NE(runtimeLayer, nullptr);
+  runtimeLayer->setMatrix3D(tgfx::Matrix3D::I());
+  runtimeLayer->setAlpha(1.0f);
+  runtimeLayer->setBlendMode(tgfx::BlendMode::SrcOver);
+  auto bounds = pagx::ComputeRasterizedLayerBoundsInSpace(runtimeLayer, runtimeLayer.get());
+  ASSERT_FALSE(bounds.isEmpty());
+  bounds.roundOut();
+
+  auto html = ConvertToHTML(doc);
+  ASSERT_FALSE(html.empty());
+  auto layerTag = FindTagContaining(html, "id=\"texture-repeater\"");
+  auto imageTag = FindTagContaining(html, "texture_");
+  ASSERT_FALSE(layerTag.empty()) << html;
+  ASSERT_FALSE(imageTag.empty()) << html;
+  auto layerLeft = FindCssPixelValue(layerTag, "left");
+  auto imageLeft = FindCssPixelValue(imageTag, "left");
+  ASSERT_TRUE(std::isfinite(layerLeft)) << layerTag;
+  ASSERT_TRUE(std::isfinite(imageLeft)) << imageTag;
+  EXPECT_FLOAT_EQ(layerLeft + imageLeft, layer->x + bounds.left);
+}
+
 CLI_TEST(PAGXHtmlTest, TextureFilterZeroSizeIsIdentity) {
   auto doc = pagx::PAGXDocument::Make(100, 100);
   auto* layer = doc->makeNode<pagx::Layer>();
@@ -3530,6 +3672,51 @@ CLI_TEST(PAGXHtmlTest, ExportToFile) {
   std::ifstream file(outPath);
   std::string content((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
   EXPECT_NE(content.find("data-pagx-version"), std::string::npos);
+}
+
+CLI_TEST(PAGXHtmlTest, ExportWarningsForwardedThroughAllEntryPoints) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {50, 50};
+  rect->size = {80, 80};
+  auto* fill = doc->makeNode<pagx::Fill>();
+  auto* color = doc->makeNode<pagx::SolidColor>();
+  color->color = {0.2f, 0.4f, 0.8f, 1.0f};
+  fill->color = color;
+  auto* texture = doc->makeNode<pagx::TextureFilter>();
+  texture->sizeX = 8;
+  texture->sizeY = 8;
+  texture->radius = 4;
+  layer->contents = {rect, fill};
+  layer->filters = {texture};
+  doc->layers = {layer};
+
+  pagx::HTMLExportOptions options;
+  options.bakeUnsupported = false;
+  auto root = ProjectPath::Absolute("test/out/PAGXHtmlTest/warning-entry-points");
+  std::error_code ec;
+  std::filesystem::remove_all(root, ec);
+  ASSERT_FALSE(ec);
+
+  std::vector<std::string> htmlWarnings;
+  auto html = pagx::HTMLExporter::ToHTML(*doc, root + "/assets", pagx::HTMLOutputMode::Fragment,
+                                         options, nullptr, &htmlWarnings);
+  ASSERT_FALSE(html.empty());
+  ASSERT_EQ(htmlWarnings.size(), 1u);
+  EXPECT_NE(htmlWarnings[0].find("TextureFilter"), std::string::npos);
+
+  std::vector<std::string> dataWarnings;
+  auto data = pagx::HTMLExporter::ToData(*doc, options, nullptr, &dataWarnings);
+  ASSERT_NE(data, nullptr);
+  ASSERT_EQ(dataWarnings.size(), 1u);
+  EXPECT_NE(dataWarnings[0].find("TextureFilter"), std::string::npos);
+
+  std::vector<std::string> fileWarnings;
+  ASSERT_TRUE(
+      pagx::HTMLExporter::ToFile(*doc, root + "/export.html", options, nullptr, &fileWarnings));
+  ASSERT_EQ(fileWarnings.size(), 1u);
+  EXPECT_NE(fileWarnings[0].find("TextureFilter"), std::string::npos);
 }
 
 // =============================================================================

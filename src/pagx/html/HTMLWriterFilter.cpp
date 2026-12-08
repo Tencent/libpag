@@ -18,7 +18,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <iostream>
 #include <string>
 #include <vector>
 #include "base/utils/MathUtil.h"
@@ -37,6 +36,7 @@
 #include "pagx/nodes/Rectangle.h"
 #include "pagx/nodes/SolidColor.h"
 #include "pagx/nodes/TextureFilter.h"
+#include "pagx/svg/SVGTextureFilterUtils.h"
 #include "pagx/utils/ExporterUtils.h"
 #include "pagx/utils/StringParser.h"
 #include "pagx/utils/TextureFilterUtils.h"
@@ -68,6 +68,50 @@ static std::string EnsurePipelineAlpha(HTMLBuilder* defs, int& si, const std::st
   alphaResult = aId;
   alphaDirty = false;
   return alphaResult;
+}
+
+static void AppendTextureFilterPrimitive(HTMLBuilder* defs, const TextureFilter* texture, int& si,
+                                         std::string& currentInput) {
+  auto params = MakeSVGTextureFilterParams(texture);
+  // Preserve an identity Texture primitive so the HTML round-trip retains the filter type and
+  // editable parameters.
+  std::string i = std::to_string(si++);
+  std::string noiseId = "textureNoise" + i;
+  defs->openTag("feTurbulence");
+  defs->addAttr("baseFrequency",
+                FloatToString(params.frequencyX) + " " + FloatToString(params.frequencyY));
+  defs->addAttr("type", "fractalNoise");
+  defs->addAttr("numOctaves", "3");
+  defs->addAttr("seed", std::to_string(params.svgSeed));
+  defs->addAttr("data-pagx-seed", std::to_string(params.seed));
+  defs->addAttr("data-pagx-size-x", FloatToString(params.sizeX));
+  defs->addAttr("data-pagx-size-y", FloatToString(params.sizeY));
+  defs->addAttr("data-pagx-clip-to-shape", params.clipToShape ? "true" : "false");
+  defs->addAttr("result", noiseId);
+  defs->closeTagSelfClosing();
+
+  std::string displacedId = "textureDisplaced" + i;
+  defs->openTag("feDisplacementMap");
+  defs->addAttr("in", currentInput);
+  defs->addAttr("in2", noiseId);
+  defs->addAttr("scale", FloatToString(params.displacementScale));
+  defs->addAttr("xChannelSelector", "R");
+  defs->addAttr("yChannelSelector", "G");
+  defs->addAttr("result", displacedId);
+  defs->closeTagSelfClosing();
+  if (!params.clipToShape) {
+    currentInput = displacedId;
+    return;
+  }
+
+  std::string clippedId = "textureClipped" + i;
+  defs->openTag("feComposite");
+  defs->addAttr("in", displacedId);
+  defs->addAttr("in2", currentInput);
+  defs->addAttr("operator", "atop");
+  defs->addAttr("result", clippedId);
+  defs->closeTagSelfClosing();
+  currentInput = clippedId;
 }
 
 //==============================================================================
@@ -108,12 +152,132 @@ const LayerBuildResult& HTMLWriter::ensureBuildResult() {
   return *_buildResult;
 }
 
-void HTMLWriterContext::addWarning(std::string message) {
-  if (warnings != nullptr) {
-    warnings->push_back(std::move(message));
-  } else {
-    std::cerr << message << std::endl;
+bool HTMLWriter::NeedsSVGFilter(const std::vector<LayerFilter*>& filters) {
+  for (const auto* filter : filters) {
+    auto type = filter->nodeType();
+    if (type == NodeType::BlurFilter) {
+      auto blur = static_cast<const BlurFilter*>(filter);
+      if (blur->blurX != blur->blurY) {
+        return true;
+      }
+    } else if (type == NodeType::DropShadowFilter) {
+      auto shadow = static_cast<const DropShadowFilter*>(filter);
+      if (shadow->blurX != shadow->blurY || shadow->shadowOnly) {
+        return true;
+      }
+    } else if (type == NodeType::InnerShadowFilter || type == NodeType::ColorMatrixFilter ||
+               type == NodeType::BlendFilter || type == NodeType::TextureFilter) {
+      return true;
+    }
   }
+  return false;
+}
+
+HTMLWriter::LayerFilterPlan HTMLWriter::buildFilterPlan(const std::vector<LayerFilter*>& filters,
+                                                        const Layer* layer, bool containsTexture) {
+  LayerFilterPlan plan = {};
+  plan.signature = "chain:";
+  for (auto* filter : filters) {
+    plan.signature += std::to_string(static_cast<int>(filter->nodeType())) + ":";
+    switch (filter->nodeType()) {
+      case NodeType::BlurFilter: {
+        auto blur = static_cast<const BlurFilter*>(filter);
+        plan.signature += CssFloatToString(blur->blurX) + "," + CssFloatToString(blur->blurY) +
+                          "," + std::to_string(static_cast<int>(blur->tileMode));
+        break;
+      }
+      case NodeType::DropShadowFilter: {
+        auto shadow = static_cast<const DropShadowFilter*>(filter);
+        plan.signature += CssFloatToString(shadow->offsetX) + "," +
+                          CssFloatToString(shadow->offsetY) + "," +
+                          CssFloatToString(shadow->blurX) + "," + CssFloatToString(shadow->blurY) +
+                          "," + ColorToRGBA(shadow->color) + "," + (shadow->shadowOnly ? "1" : "0");
+        break;
+      }
+      case NodeType::InnerShadowFilter: {
+        auto shadow = static_cast<const InnerShadowFilter*>(filter);
+        plan.signature += CssFloatToString(shadow->offsetX) + "," +
+                          CssFloatToString(shadow->offsetY) + "," +
+                          CssFloatToString(shadow->blurX) + "," + CssFloatToString(shadow->blurY) +
+                          "," + ColorToRGBA(shadow->color) + "," + (shadow->shadowOnly ? "1" : "0");
+        break;
+      }
+      case NodeType::ColorMatrixFilter: {
+        auto colorMatrix = static_cast<const ColorMatrixFilter*>(filter);
+        for (const auto value : colorMatrix->matrix) {
+          plan.signature += CssFloatToString(value) + ",";
+        }
+        break;
+      }
+      case NodeType::BlendFilter: {
+        auto blend = static_cast<const BlendFilter*>(filter);
+        plan.signature +=
+            std::to_string(static_cast<int>(blend->blendMode)) + "," + ColorToRGBA(blend->color);
+        break;
+      }
+      case NodeType::TextureFilter: {
+        auto texture = static_cast<const TextureFilter*>(filter);
+        auto params = MakeSVGTextureFilterParams(texture);
+        plan.signature += FloatToString(params.sizeX) + "," + FloatToString(params.sizeY) + "," +
+                          FloatToString(params.radius) + "," + std::to_string(params.seed) + "," +
+                          (params.clipToShape ? "1" : "0");
+        plan.textureMargin += TextureFilterOutset(texture);
+        break;
+      }
+      default:
+        break;
+    }
+    plan.signature += "|";
+  }
+
+  plan.layoutBounds = layer->layoutBounds();
+  plan.useRuntimeBounds = containsTexture && plan.textureMargin > 0.0f;
+  if (plan.useRuntimeBounds) {
+    auto runtimeLayer = ensureBuildResult().getLayer(layer);
+    if (runtimeLayer != nullptr) {
+      plan.runtimeBounds = runtimeLayer->getBounds(runtimeLayer.get());
+    }
+    if (!plan.runtimeBounds.isEmpty()) {
+      plan.signature += "bounds:" + FloatToString(plan.runtimeBounds.left) + "," +
+                        FloatToString(plan.runtimeBounds.top) + "," +
+                        FloatToString(plan.runtimeBounds.width()) + "," +
+                        FloatToString(plan.runtimeBounds.height());
+    } else {
+      plan.signature += "layout:" + FloatToString(plan.layoutBounds.x) + "," +
+                        FloatToString(plan.layoutBounds.y) + "," +
+                        FloatToString(plan.layoutBounds.width) + "," +
+                        FloatToString(plan.layoutBounds.height);
+    }
+  }
+  return plan;
+}
+
+void HTMLWriter::writeFilterRegion(const LayerFilterPlan& plan) {
+  if (plan.useRuntimeBounds && !plan.runtimeBounds.isEmpty()) {
+    // The runtime layer owns the complete composed filter bounds, including blur and displacement
+    // margins. Percentage regions derived from the layout box can clip small artwork.
+    _defs->addAttr("filterUnits", "userSpaceOnUse");
+    _defs->addAttr("x", FloatToString(plan.runtimeBounds.left));
+    _defs->addAttr("y", FloatToString(plan.runtimeBounds.top));
+    _defs->addAttr("width", FloatToString(plan.runtimeBounds.width()));
+    _defs->addAttr("height", FloatToString(plan.runtimeBounds.height()));
+  } else {
+    auto extentX = 50.0f;
+    auto extentY = 50.0f;
+    if (plan.textureMargin > 0.0f) {
+      if (plan.layoutBounds.width > 0.0f) {
+        extentX += std::ceil(plan.textureMargin * 100.0f / plan.layoutBounds.width);
+      }
+      if (plan.layoutBounds.height > 0.0f) {
+        extentY += std::ceil(plan.textureMargin * 100.0f / plan.layoutBounds.height);
+      }
+    }
+    _defs->addAttr("x", "-" + CssFloatToString(extentX) + "%");
+    _defs->addAttr("y", "-" + CssFloatToString(extentY) + "%");
+    _defs->addAttr("width", CssFloatToString(100.0f + 2.0f * extentX) + "%");
+    _defs->addAttr("height", CssFloatToString(100.0f + 2.0f * extentY) + "%");
+  }
+  _defs->addAttr("color-interpolation-filters", "sRGB");
 }
 
 std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters,
@@ -144,25 +308,7 @@ std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters
                        "native PAGX output.");
     }
   }
-  bool needSVG = false;
-  for (auto* f : filters) {
-    auto t = f->nodeType();
-    if (t == NodeType::BlurFilter) {
-      auto b = static_cast<const BlurFilter*>(f);
-      if (b->blurX != b->blurY) {
-        needSVG = true;
-      }
-    } else if (t == NodeType::DropShadowFilter) {
-      auto s = static_cast<const DropShadowFilter*>(f);
-      if (s->blurX != s->blurY || s->shadowOnly) {
-        needSVG = true;
-      }
-    } else if (t == NodeType::InnerShadowFilter || t == NodeType::ColorMatrixFilter ||
-               t == NodeType::BlendFilter || t == NodeType::TextureFilter) {
-      needSVG = true;
-    }
-  }
-  if (!needSVG) {
+  if (!NeedsSVGFilter(filters)) {
     std::string css;
     for (auto* f : filters) {
       if (!css.empty()) {
@@ -181,118 +327,15 @@ std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters
     return css;
   }
 
-  // Build a signature for the entire filter chain so subsequent calls with identical
-  // parameters reuse the <filter> already emitted. Every field that influences the body
-  // emitted below must appear in the signature.
-  std::string signature = "chain:";
-  for (auto* f : filters) {
-    signature += std::to_string(static_cast<int>(f->nodeType())) + ":";
-    switch (f->nodeType()) {
-      case NodeType::BlurFilter: {
-        auto b = static_cast<const BlurFilter*>(f);
-        signature += CssFloatToString(b->blurX) + "," + CssFloatToString(b->blurY) + "," +
-                     std::to_string(static_cast<int>(b->tileMode));
-        break;
-      }
-      case NodeType::DropShadowFilter: {
-        auto s = static_cast<const DropShadowFilter*>(f);
-        signature += CssFloatToString(s->offsetX) + "," + CssFloatToString(s->offsetY) + "," +
-                     CssFloatToString(s->blurX) + "," + CssFloatToString(s->blurY) + "," +
-                     ColorToRGBA(s->color) + "," + (s->shadowOnly ? "1" : "0");
-        break;
-      }
-      case NodeType::InnerShadowFilter: {
-        auto s = static_cast<const InnerShadowFilter*>(f);
-        signature += CssFloatToString(s->offsetX) + "," + CssFloatToString(s->offsetY) + "," +
-                     CssFloatToString(s->blurX) + "," + CssFloatToString(s->blurY) + "," +
-                     ColorToRGBA(s->color) + "," + (s->shadowOnly ? "1" : "0");
-        break;
-      }
-      case NodeType::ColorMatrixFilter: {
-        auto c = static_cast<const ColorMatrixFilter*>(f);
-        for (int i = 0; i < 20; i++) {
-          signature += CssFloatToString(c->matrix[i]) + ",";
-        }
-        break;
-      }
-      case NodeType::BlendFilter: {
-        auto b = static_cast<const BlendFilter*>(f);
-        signature += std::to_string(static_cast<int>(b->blendMode)) + "," + ColorToRGBA(b->color);
-        break;
-      }
-      case NodeType::TextureFilter: {
-        auto t = static_cast<const TextureFilter*>(f);
-        auto normalized = NormalizeTextureFilterParams(t->sizeX, t->sizeY, t->radius);
-        signature += FloatToString(normalized.sizeX) + "," + FloatToString(normalized.sizeY) + "," +
-                     FloatToString(normalized.radius) + "," + std::to_string(t->seed) + "," +
-                     (t->clipToShape ? "1" : "0");
-        break;
-      }
-      default:
-        break;
-    }
-    signature += "|";
-  }
-  const auto layoutBounds = layer->layoutBounds();
-  float textureMargin = 0.0f;
-  for (const auto* filter : filters) {
-    if (filter->nodeType() == NodeType::TextureFilter) {
-      textureMargin += TextureFilterOutset(static_cast<const TextureFilter*>(filter));
-    }
-  }
-  const bool useRuntimeBounds = containsTexture && textureMargin > 0.0f;
-
-  tgfx::Rect filterBounds = {};
-  if (useRuntimeBounds) {
-    auto runtimeLayer = ensureBuildResult().getLayer(layer);
-    if (runtimeLayer != nullptr) {
-      filterBounds = runtimeLayer->getBounds(runtimeLayer.get());
-    }
-    // Reusing a Texture filter definition across layers is valid only when its user-space region
-    // is also identical.
-    if (!filterBounds.isEmpty()) {
-      signature += "bounds:" + FloatToString(filterBounds.left) + "," +
-                   FloatToString(filterBounds.top) + "," + FloatToString(filterBounds.width()) +
-                   "," + FloatToString(filterBounds.height());
-    } else {
-      signature += "layout:" + FloatToString(layoutBounds.x) + "," + FloatToString(layoutBounds.y) +
-                   "," + FloatToString(layoutBounds.width) + "," +
-                   FloatToString(layoutBounds.height);
-    }
-  }
-
-  auto cachedId = lookupFilterId(signature);
+  auto plan = buildFilterPlan(filters, layer, containsTexture);
+  auto cachedId = lookupFilterId(plan.signature);
   if (!cachedId.empty()) {
     return "url(#" + cachedId + ")";
   }
   std::string fid = _ctx->nextId("filter");
   _defs->openTag("filter");
   _defs->addAttr("id", fid);
-  if (useRuntimeBounds && !filterBounds.isEmpty()) {
-    // The runtime layer owns the complete filter-chain bounds. Percent regions sized from the
-    // layer box can clip Blur and DropShadow when their outset dominates a small Texture margin.
-    _defs->addAttr("filterUnits", "userSpaceOnUse");
-    _defs->addAttr("x", FloatToString(filterBounds.left));
-    _defs->addAttr("y", FloatToString(filterBounds.top));
-    _defs->addAttr("width", FloatToString(filterBounds.width()));
-    _defs->addAttr("height", FloatToString(filterBounds.height()));
-  } else {
-    auto extentX = 50.0f;
-    auto extentY = 50.0f;
-    if (textureMargin > 0.0f) {
-      if (layoutBounds.width > 0.0f) {
-        extentX += std::ceil(textureMargin * 100.0f / layoutBounds.width);
-      }
-      if (layoutBounds.height > 0.0f) {
-        extentY += std::ceil(textureMargin * 100.0f / layoutBounds.height);
-      }
-    }
-    _defs->addAttr("x", "-" + CssFloatToString(extentX) + "%");
-    _defs->addAttr("y", "-" + CssFloatToString(extentY) + "%");
-    _defs->addAttr("width", CssFloatToString(100.0f + 2.0f * extentX) + "%");
-    _defs->addAttr("height", CssFloatToString(100.0f + 2.0f * extentY) + "%");
-  }
-  _defs->addAttr("color-interpolation-filters", "sRGB");
+  writeFilterRegion(plan);
   _defs->closeTagStart();
 
   // Pipeline state: each filter consumes currentInput (the RGBA result of the preceding filter)
@@ -521,52 +564,7 @@ std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters
       }
       case NodeType::TextureFilter: {
         auto texture = static_cast<const TextureFilter*>(f);
-        auto normalized =
-            NormalizeTextureFilterParams(texture->sizeX, texture->sizeY, texture->radius);
-        const auto sizeX = normalized.sizeX;
-        const auto sizeY = normalized.sizeY;
-        const auto radius = normalized.radius;
-        const auto frequencyX = TextureSVGFrequency(sizeX);
-        const auto frequencyY = TextureSVGFrequency(sizeY);
-        const auto effectiveRadius = sizeX > 0.0f && sizeY > 0.0f ? radius : 0.0f;
-        // Preserve an identity Texture primitive so the HTML round-trip retains the filter type
-        // and editable parameters.
-        std::string i = std::to_string(si++);
-        std::string noiseId = "textureNoise" + i;
-        _defs->openTag("feTurbulence");
-        _defs->addAttr("baseFrequency",
-                       FloatToString(frequencyX) + " " + FloatToString(frequencyY));
-        _defs->addAttr("type", "fractalNoise");
-        _defs->addAttr("numOctaves", "3");
-        _defs->addAttr("seed", std::to_string(TextureSVGSeed(texture->seed)));
-        _defs->addAttr("data-pagx-seed", std::to_string(texture->seed));
-        _defs->addAttr("data-pagx-size-x", FloatToString(sizeX));
-        _defs->addAttr("data-pagx-size-y", FloatToString(sizeY));
-        _defs->addAttr("data-pagx-clip-to-shape", texture->clipToShape ? "true" : "false");
-        _defs->addAttr("result", noiseId);
-        _defs->closeTagSelfClosing();
-
-        std::string displacedId = "textureDisplaced" + i;
-        _defs->openTag("feDisplacementMap");
-        _defs->addAttr("in", currentInput);
-        _defs->addAttr("in2", noiseId);
-        _defs->addAttr("scale", FloatToString(2.0f * effectiveRadius));
-        _defs->addAttr("xChannelSelector", "R");
-        _defs->addAttr("yChannelSelector", "G");
-        _defs->addAttr("result", displacedId);
-        _defs->closeTagSelfClosing();
-        if (texture->clipToShape) {
-          std::string clippedId = "textureClipped" + i;
-          _defs->openTag("feComposite");
-          _defs->addAttr("in", displacedId);
-          _defs->addAttr("in2", currentInput);
-          _defs->addAttr("operator", "atop");
-          _defs->addAttr("result", clippedId);
-          _defs->closeTagSelfClosing();
-          currentInput = clippedId;
-        } else {
-          currentInput = displacedId;
-        }
+        AppendTextureFilterPrimitive(_defs, texture, si, currentInput);
         alphaDirty = true;
         break;
       }
@@ -575,7 +573,7 @@ std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters
     }
   }
   _defs->closeTag();
-  registerFilterId(signature, fid);
+  registerFilterId(plan.signature, fid);
   return "url(#" + fid + ")";
 }
 
@@ -593,13 +591,35 @@ void HTMLWriter::registerFilterId(const std::string& signature, const std::strin
 //==============================================================================
 
 std::string HTMLWriter::writeMaskCSS(const Layer* mask, MaskType type) {
-  // Compute bounding box of mask geometry for SVG viewBox. Track both min and max
-  // extents so that masks positioned at negative coordinates are fully enclosed.
+  const BakedTextureLayer* bakedMask = nullptr;
+  auto bakedIterator = _ctx->bakedTextureLayers.find(mask);
+  if (bakedIterator != _ctx->bakedTextureLayers.end()) {
+    bakedMask = &bakedIterator->second;
+  }
+
+  // Compute the mask's bounds in the masked layer's coordinate space. A rasterized mask uses the
+  // filter output bounds; the vector fallback keeps the original geometry bounds.
   float minX = 1e9f;
   float minY = 1e9f;
   float maxX = -1e9f;
   float maxY = -1e9f;
-  collectMaskBounds(mask, {}, minX, minY, maxX, maxY);
+  Matrix maskMatrix = BuildLayerMatrix(mask);
+  if (bakedMask != nullptr) {
+    const auto& bounds = bakedMask->bounds;
+    Point corners[4] = {{bounds.x, bounds.y},
+                        {bounds.x + bounds.width, bounds.y},
+                        {bounds.x + bounds.width, bounds.y + bounds.height},
+                        {bounds.x, bounds.y + bounds.height}};
+    for (const auto& corner : corners) {
+      auto point = maskMatrix.mapPoint(corner);
+      minX = std::min(minX, point.x);
+      minY = std::min(minY, point.y);
+      maxX = std::max(maxX, point.x);
+      maxY = std::max(maxY, point.y);
+    }
+  } else {
+    collectMaskBounds(mask, {}, minX, minY, maxX, maxY);
+  }
   if (minX >= 1e9f) {
     minX = 0;
     minY = 0;
@@ -622,8 +642,45 @@ std::string HTMLWriter::writeMaskCSS(const Layer* mask, MaskType type) {
   svg.addAttr("viewBox", "0 0 " + CssFloatToString(svgW) + " " + CssFloatToString(svgH));
   svg.closeTagStart();
 
-  int gradientIndex = 0;
-  writeMaskGeometry(svg, mask, Matrix::Translate(-minX, -minY), type, 1.0f, gradientIndex);
+  if (bakedMask != nullptr) {
+    Matrix imageMatrix = Matrix::Translate(-minX, -minY) * maskMatrix;
+    bool needsWrapper = !imageMatrix.isIdentity();
+    if (needsWrapper) {
+      svg.openTag("g");
+      svg.addAttr("transform", MatrixToCSS(imageMatrix));
+      svg.closeTagStart();
+    }
+    svg.openTag("image");
+    svg.addAttr("href", bakedMask->imageSrc);
+    svg.addAttr("x", CssFloatToString(bakedMask->bounds.x));
+    svg.addAttr("y", CssFloatToString(bakedMask->bounds.y));
+    svg.addAttr("width", CssFloatToString(bakedMask->bounds.width));
+    svg.addAttr("height", CssFloatToString(bakedMask->bounds.height));
+    svg.closeTagSelfClosing();
+    if (needsWrapper) {
+      svg.closeTag();
+    }
+  } else {
+    int gradientIndex = 0;
+    writeMaskGeometry(svg, mask, Matrix::Translate(-minX, -minY), type, 1.0f, gradientIndex);
+    bool hasEffectiveTexture = false;
+    for (const auto* filter : mask->filters) {
+      if (filter != nullptr && filter->nodeType() == NodeType::TextureFilter) {
+        auto* texture = static_cast<const TextureFilter*>(filter);
+        hasEffectiveTexture |=
+            !IsTextureFilterIdentity(texture->sizeX, texture->sizeY, texture->radius);
+      }
+    }
+    if (hasEffectiveTexture && _ctx->textureFallbackLayers.insert(mask).second) {
+      auto reason = _ctx->textureFallbackReasons.find(mask);
+      auto suffix = reason != _ctx->textureFallbackReasons.end()
+                        ? reason->second
+                        : std::string("could not be rasterized");
+      _ctx->addWarning("HTMLExporter: TextureFilter on mask layer '" +
+                       (mask->id.empty() ? std::string("(unnamed)") : mask->id) + "' " + suffix +
+                       "; the mask filter was omitted.");
+    }
+  }
   svg.closeTag();  // </svg>
 
   std::string svgContent = svg.release();

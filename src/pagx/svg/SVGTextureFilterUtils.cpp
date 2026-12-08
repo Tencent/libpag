@@ -1,0 +1,211 @@
+/////////////////////////////////////////////////////////////////////////////////////////////////
+//
+//  Tencent is pleased to support the open source community by making libpag available.
+//
+//  Copyright (C) 2026 Tencent. All rights reserved.
+//
+//  Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file
+//  except in compliance with the License. You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+//  unless required by applicable law or agreed to in writing, software distributed under the
+//  license is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND,
+//  either express or implied. see the license for the specific language governing permissions
+//  and limitations under the License.
+//
+/////////////////////////////////////////////////////////////////////////////////////////////////
+
+#include "pagx/svg/SVGTextureFilterUtils.h"
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include "pagx/PAGXDefaults.h"
+#include "pagx/nodes/TextureFilter.h"
+#include "pagx/utils/StringParser.h"
+#include "pagx/xml/XMLDOM.h"
+
+namespace pagx {
+namespace {
+
+constexpr const char* kFractalNoise = "fractalNoise";
+constexpr const char* kThreeOctaves = "3";
+constexpr const char* kRedChannel = "R";
+constexpr const char* kGreenChannel = "G";
+
+bool IsFinitePositive(float value) {
+  return std::isfinite(value) && value > 0.0f;
+}
+
+std::string Trim(std::string value) {
+  size_t first = 0;
+  while (first < value.size() && std::isspace(static_cast<unsigned char>(value[first])) != 0) {
+    ++first;
+  }
+  size_t last = value.size();
+  while (last > first && std::isspace(static_cast<unsigned char>(value[last - 1])) != 0) {
+    --last;
+  }
+  if (first == last) {
+    return {};
+  }
+  return value.substr(first, last - first);
+}
+
+}  // namespace
+
+static uint32_t TextureSVGSeed(uint32_t seed) {
+  seed ^= seed >> 16;
+  seed *= 0x7feb352dU;
+  seed ^= seed >> 15;
+  seed *= 0x846ca68bU;
+  seed ^= seed >> 16;
+  return 1U + seed % 16777215U;
+}
+
+static float TextureSVGFrequency(float size) {
+  const float effectiveSize =
+      std::isfinite(size) && size > 0.0f ? size : Default<TextureFilter>().sizeX;
+  return 1.0f / effectiveSize;
+}
+
+SVGTextureFilterParams MakeSVGTextureFilterParams(const TextureFilter* filter) {
+  SVGTextureFilterParams result = {};
+  if (filter == nullptr) {
+    return result;
+  }
+  auto normalized = NormalizeTextureFilterParams(filter->sizeX, filter->sizeY, filter->radius);
+  result.sizeX = normalized.sizeX;
+  result.sizeY = normalized.sizeY;
+  result.radius = normalized.radius;
+  result.frequencyX = TextureSVGFrequency(result.sizeX);
+  result.frequencyY = TextureSVGFrequency(result.sizeY);
+  result.displacementScale =
+      result.sizeX > 0.0f && result.sizeY > 0.0f ? 2.0f * result.radius : 0.0f;
+  result.seed = filter->seed;
+  result.svgSeed = TextureSVGSeed(filter->seed);
+  result.clipToShape = filter->clipToShape;
+  return result;
+}
+
+static std::string ReadAttribute(const std::shared_ptr<DOMNode>& node, const char* name) {
+  if (!node) {
+    return {};
+  }
+  auto* value = node->findAttribute(name);
+  return value != nullptr ? *value : std::string();
+}
+
+bool IsSVGTextureNoiseNode(const std::shared_ptr<DOMNode>& node) {
+  return node != nullptr && node->type == DOMNodeType::Element && node->name == "feTurbulence";
+}
+
+bool IsSVGTextureDisplacementNode(const std::shared_ptr<DOMNode>& node) {
+  return node != nullptr && node->type == DOMNodeType::Element && node->name == "feDisplacementMap";
+}
+
+SVGTextureFilterAttributes ReadSVGTextureFilterAttributes(
+    const std::shared_ptr<DOMNode>& noise, const std::shared_ptr<DOMNode>& displacement,
+    bool clipToShape) {
+  SVGTextureFilterAttributes attributes = {};
+  attributes.noiseType = ReadAttribute(noise, "type");
+  attributes.baseFrequency = ReadAttribute(noise, "baseFrequency");
+  attributes.numOctaves = ReadAttribute(noise, "numOctaves");
+  attributes.seed = ReadAttribute(noise, "seed");
+  attributes.metadataSeed = ReadAttribute(noise, "data-pagx-seed");
+  attributes.metadataSizeX = ReadAttribute(noise, "data-pagx-size-x");
+  attributes.metadataSizeY = ReadAttribute(noise, "data-pagx-size-y");
+  attributes.displacementScale = ReadAttribute(displacement, "scale");
+  attributes.xChannelSelector = ReadAttribute(displacement, "xChannelSelector");
+  attributes.yChannelSelector = ReadAttribute(displacement, "yChannelSelector");
+  attributes.clipToShape = clipToShape;
+  return attributes;
+}
+
+SVGTextureFilterParseResult ParseSVGTextureFilterAttributes(
+    const SVGTextureFilterAttributes& attributes) {
+  SVGTextureFilterParseResult result = {};
+  if (Trim(attributes.noiseType) != kFractalNoise || Trim(attributes.numOctaves) != kThreeOctaves ||
+      Trim(attributes.xChannelSelector) != kRedChannel ||
+      Trim(attributes.yChannelSelector) != kGreenChannel) {
+    return result;
+  }
+
+  auto frequency = ParseFloatList(attributes.baseFrequency);
+  if (frequency.empty() || !IsFinitePositive(frequency[0]) ||
+      (frequency.size() > 1 && !IsFinitePositive(frequency[1]))) {
+    return result;
+  }
+
+  auto sizeX = 1.0f / frequency[0];
+  auto sizeY = frequency.size() > 1 ? 1.0f / frequency[1] : sizeX;
+  auto sizeXText = Trim(attributes.metadataSizeX);
+  auto sizeYText = Trim(attributes.metadataSizeY);
+  if ((!sizeXText.empty() && !ParseFiniteFloat(sizeXText, &sizeX)) ||
+      (!sizeYText.empty() && !ParseFiniteFloat(sizeYText, &sizeY))) {
+    result.warnings.push_back(
+        "TextureFilter size attributes must be finite numbers; filter ignored.");
+    return result;
+  }
+
+  float scale = 0.0f;
+  auto scaleText = Trim(attributes.displacementScale);
+  if (!scaleText.empty() && !ParseFiniteFloat(scaleText, &scale)) {
+    result.warnings.push_back(
+        "TextureFilter displacement scale must be a finite number; filter ignored.");
+    return result;
+  }
+  auto radius = std::fabs(scale) * 0.5f;
+  if (!std::isfinite(sizeX) || !std::isfinite(sizeY) || !std::isfinite(radius)) {
+    result.warnings.push_back("TextureFilter parameters overflow float range; filter ignored.");
+    return result;
+  }
+  if (sizeX < 0 || sizeX > 100 || sizeY < 0 || sizeY > 100 || radius > 100) {
+    result.warnings.push_back(
+        "TextureFilter parameters were clamped to the supported [0,100] range.");
+  }
+  auto normalized = NormalizeTextureFilterParams(sizeX, sizeY, radius);
+  result.params.sizeX = normalized.sizeX;
+  result.params.sizeY = normalized.sizeY;
+  result.params.radius = normalized.radius;
+  result.params.frequencyX = TextureSVGFrequency(normalized.sizeX);
+  result.params.frequencyY = TextureSVGFrequency(normalized.sizeY);
+  result.params.displacementScale =
+      normalized.sizeX > 0.0f && normalized.sizeY > 0.0f ? 2.0f * normalized.radius : 0.0f;
+
+  auto originalSeed = attributes.metadataSeed;
+  auto seedText = originalSeed.empty() ? attributes.seed : originalSeed;
+  uint32_t seed = 0;
+  if (!seedText.empty() && !ParseTextureSeed(seedText, &seed)) {
+    result.warnings.push_back("invalid Texture seed '" + seedText + "'; using 0.");
+    seed = 0;
+  }
+  result.params.seed = seed;
+  result.params.svgSeed = TextureSVGSeed(seed);
+  result.params.clipToShape = attributes.clipToShape;
+  result.matched = true;
+  return result;
+}
+
+bool IsIdentityAlphaTransfer(const std::shared_ptr<DOMNode>& node) {
+  if (!node || node->name != "feComponentTransfer") {
+    return false;
+  }
+  auto child = node->getFirstChild();
+  if (!child || child->name != "feFuncA") {
+    return false;
+  }
+  auto* type = child->findAttribute("type");
+  if (type == nullptr || Trim(*type) != "identity") {
+    return false;
+  }
+  for (auto sibling = child->getNextSibling(); sibling != nullptr;
+       sibling = sibling->getNextSibling()) {
+    if (sibling->type == DOMNodeType::Element) {
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace pagx

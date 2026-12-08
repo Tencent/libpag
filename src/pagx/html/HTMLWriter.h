@@ -49,6 +49,7 @@
 #include "pagx/types/Rect.h"
 #include "pagx/types/SelectorTypes.h"
 #include "pagx/utils/Woff2FontGenerator.h"
+#include "tgfx/core/Rect.h"
 
 namespace pagx {
 
@@ -236,8 +237,9 @@ class HTMLWriterContext {
   // Shared PAGX -> tgfx build used by Texture rasterization and filter-region calculation.
   std::shared_ptr<LayerBuildResult> layerBuildResult = nullptr;
 
-  // Layers referenced as masks define clip geometry rather than visible content. Texture baking and
-  // the DOM writer share this set so mask subtrees never produce orphan assets or duplicate content.
+  // Layers referenced as masks define clip geometry rather than visible content. Alpha and luminance
+  // mask roots with an effective TextureFilter are rasterized for writeMaskCSS, while contour masks
+  // remain geometry-only. The DOM writer shares this set so mask layers never appear as content.
   std::unordered_set<const Layer*> maskReferenceLayers = {};
 
   // Set by writeLayer before calling writeRepeater, when the layer div was shifted into
@@ -425,6 +427,24 @@ class HTMLWriter {
     const TextModifier* curTextModifier = nullptr;
   };
 
+  struct LayerFilterStyleState {
+    std::vector<std::pair<NodeType, const LayerStyle*>> belowStyles = {};
+    std::vector<std::pair<NodeType, const LayerStyle*>> aboveStyles = {};
+    std::vector<std::string> pendingSiblingShadows = {};
+    bool useMirrorTile = false;
+    float mirrorTileWidth = 0;
+    float mirrorTileHeight = 0;
+    bool suppressGroupOpacity = false;
+  };
+
+  struct LayerFilterPlan {
+    std::string signature = {};
+    tgfx::Rect runtimeBounds = {};
+    Rect layoutBounds = {};
+    float textureMargin = 0;
+    bool useRuntimeBounds = false;
+  };
+
   // Maps a PAGX Stroke's `align` attribute to a CSS `-webkit-text-stroke` width plus optional
   // `paint-order: stroke fill`, reproducing tgfx's Fill-then-Stroke layering across all text
   // emit paths (writeText, writeTextModifier, writeTextPath, TextBox rich-text / single-span).
@@ -591,8 +611,18 @@ class HTMLWriter {
 
   // Filter defs
   std::string writeFilterDefs(const std::vector<LayerFilter*>& filters, const Layer* layer);
+  static bool NeedsSVGFilter(const std::vector<LayerFilter*>& filters);
+  LayerFilterPlan buildFilterPlan(const std::vector<LayerFilter*>& filters, const Layer* layer,
+                                  bool containsTexture);
+  void writeFilterRegion(const LayerFilterPlan& plan);
   // Lazily builds the tgfx layer tree used to obtain authoritative filter-chain output bounds.
   const LayerBuildResult& ensureBuildResult();
+
+  // Applies LayerStyle and LayerFilter CSS/SVG definitions to the layer's outer style and returns
+  // the deferred elements that must be emitted around the layer contents.
+  void applyLayerStylesAndFilters(const Layer* layer, const BakedTextureLayer* bakedTexture,
+                                  float layerAlpha, bool* childDistribute, std::string* style,
+                                  LayerFilterStyleState* state);
 
   // Returns true when the layer is a candidate for the 3x3 mirror-tile DOM emission path used
   // to approximate BlurFilter.tileMode=Mirror in HTML. The path requires a single BlurFilter

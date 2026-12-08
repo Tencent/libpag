@@ -46,10 +46,4 @@ bool IsTextureFilterIdentity(float sizeX, float sizeY, float radius);
  */
 bool ParseTextureSeed(const std::string& text, uint32_t* seed);
 
-/**
- * Parses a floating-point value and rejects non-finite values or trailing non-whitespace
- * characters.
- */
-bool ParseFiniteFloat(const std::string& text, float* value);
-
 }  // namespace pagx

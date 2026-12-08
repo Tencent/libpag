@@ -690,11 +690,15 @@ bool PPTWriter::rasterizeLayerAsPicture(XMLBuilder& out, const Layer* layer,
   if (bounds.isEmpty() || bounds.width() <= 0 || bounds.height() <= 0) {
     return true;
   }
+  // RasterUtils allocates ceil(bounds * rasterScale) pixels. Keep the picture frame on the same
+  // integer logical bounds so PowerPoint does not resample the PNG across a fractional edge.
+  bounds.roundOut();
 
   auto pixelScale = _rasterScale;
   auto pngData = withBackdrop ? RenderLayerCompositeWithBackdrop(&_gpu, buildResult.root, tgfxLayer,
-                                                                 pixelScale)
-                              : RenderMaskedLayer(&_gpu, buildResult.root, tgfxLayer, pixelScale);
+                                                                 bounds, pixelScale)
+                              : RenderMaskedLayer(&_gpu, buildResult.root, tgfxLayer,
+                                                  buildResult.root.get(), bounds, pixelScale);
   if (!pngData) {
     return false;
   }

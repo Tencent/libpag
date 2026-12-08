@@ -90,4 +90,14 @@ CLI_TEST(StringParserTest, CssFloatToString_NegativeFraction) {
   EXPECT_EQ(pagx::CssFloatToString(-0.123f), "-0.123");
 }
 
+CLI_TEST(StringParserTest, ParseFiniteFloatSharedSemantics) {
+  float value = 0;
+  EXPECT_TRUE(pagx::ParseFiniteFloat(" 1.5 ", &value));
+  EXPECT_FLOAT_EQ(value, 1.5f);
+  EXPECT_TRUE(pagx::ParseFiniteFloat("0x1p2", &value));
+  EXPECT_FLOAT_EQ(value, 4.0f);
+  EXPECT_FALSE(pagx::ParseFiniteFloat("1.5x", &value));
+  EXPECT_FALSE(pagx::ParseFiniteFloat("nan", &value));
+}
+
 }  // namespace pag

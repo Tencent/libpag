@@ -28,16 +28,18 @@
 
 namespace pagx {
 
+static float NormalizeTextureParam(float value, float fallback) {
+  if (!std::isfinite(value)) {
+    return fallback;
+  }
+  return std::clamp(value, 0.0f, 100.0f);
+}
+
 NormalizedTextureFilterParams NormalizeTextureFilterParams(float sizeX, float sizeY, float radius) {
   const auto& defaults = Default<TextureFilter>();
-  auto normalize = [](float value, float fallback) {
-    if (!std::isfinite(value)) {
-      return fallback;
-    }
-    return std::clamp(value, 0.0f, 100.0f);
-  };
-  return {normalize(sizeX, defaults.sizeX), normalize(sizeY, defaults.sizeY),
-          normalize(radius, defaults.radius)};
+  return {NormalizeTextureParam(sizeX, defaults.sizeX),
+          NormalizeTextureParam(sizeY, defaults.sizeY),
+          NormalizeTextureParam(radius, defaults.radius)};
 }
 
 bool IsTextureFilterIdentity(float sizeX, float sizeY, float radius) {
@@ -53,25 +55,6 @@ bool ParseTextureSeed(const std::string& text, uint32_t* seed) {
   const auto* end = begin + text.size();
   auto result = std::from_chars(begin, end, *seed, 10);
   return result.ec == std::errc() && result.ptr == end;
-}
-
-bool ParseFiniteFloat(const std::string& text, float* value) {
-  if (value == nullptr || text.empty()) {
-    return false;
-  }
-  char* end = nullptr;
-  auto parsed = std::strtof(text.c_str(), &end);
-  if (end == text.c_str()) {
-    return false;
-  }
-  while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end)) != 0) {
-    ++end;
-  }
-  if (*end != '\0' || !std::isfinite(parsed)) {
-    return false;
-  }
-  *value = parsed;
-  return true;
 }
 
 }  // namespace pagx

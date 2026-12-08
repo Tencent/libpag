@@ -25,7 +25,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -2690,12 +2689,14 @@ static TextureFilter* ParseTextureFilter(const DOMNode* node, PAGXDocument* doc)
   filter->sizeX = normalized.sizeX;
   filter->sizeY = normalized.sizeY;
   filter->radius = normalized.radius;
-  auto seed = GetInt64Attribute(node, "seed", Default<TextureFilter>().seed, doc);
-  if (seed < 0 || seed > std::numeric_limits<uint32_t>::max()) {
-    doc->errors.push_back("TextureFilter seed must be an unsigned 32-bit integer; using 0.");
+  auto seed = Default<TextureFilter>().seed;
+  auto* seedAttribute = node->findAttribute("seed");
+  if (seedAttribute != nullptr && !seedAttribute->empty() &&
+      !ParseTextureSeed(*seedAttribute, &seed)) {
+    ReportError(doc, node, "TextureFilter seed must be an unsigned 32-bit integer; using 0.");
     seed = Default<TextureFilter>().seed;
   }
-  filter->seed = static_cast<uint32_t>(seed);
+  filter->seed = seed;
   filter->clipToShape =
       GetBoolAttribute(node, "clipToShape", Default<TextureFilter>().clipToShape, doc);
   return filter;

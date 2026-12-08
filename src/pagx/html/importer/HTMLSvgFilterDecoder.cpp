@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <unordered_map>
+#include "pagx/DocumentAccess.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/html/importer/HTMLDetail.h"
 #include "pagx/html/importer/HTMLDiagnosticSink.h"
@@ -33,6 +34,7 @@
 #include "pagx/nodes/InnerShadowFilter.h"
 #include "pagx/nodes/TextureFilter.h"
 #include "pagx/svg/SVGBlendMode.h"
+#include "pagx/svg/SVGTextureFilterUtils.h"
 #include "pagx/utils/StringParser.h"
 #include "pagx/utils/TextureFilterUtils.h"
 #include "pagx/xml/XMLDOM.h"
@@ -130,9 +132,9 @@ bool IsAlphaExtractMatrix(const std::shared_ptr<DOMNode>& node) {
   if (v.size() != kMatrixSize) return false;
   for (size_t i = 0; i < v.size(); i++) {
     if (i == kAlphaOnAlphaColumn) continue;
-    if (v[i] != 0.0f) return false;
+    if (std::fabs(v[i]) > 1e-6f) return false;
   }
-  return v[kAlphaOnAlphaColumn] != 0.0f;
+  return std::fabs(v[kAlphaOnAlphaColumn]) > 1e-6f;
 }
 
 // True when the feColorMatrix has the DropShadow colour-fill shape: only the three colour constant
@@ -175,13 +177,6 @@ bool IsAlphaInvertTransfer(const std::shared_ptr<DOMNode>& node) {
   auto funcs = ElementChildren(node);
   if (funcs.empty() || !NameIs(funcs[0], "feFuncA")) return false;
   return Attr(funcs[0], "type") == "table" && Trim(Attr(funcs[0], "tableValues")) == "1 0";
-}
-
-bool IsIdentityAlphaTransfer(const std::shared_ptr<DOMNode>& node) {
-  if (!NameIs(node, "feComponentTransfer")) return false;
-  auto funcs = ElementChildren(node);
-  return funcs.size() == 1 && NameIs(funcs[0], "feFuncA") &&
-         Trim(Attr(funcs[0], "type")) == "identity";
 }
 
 bool IsCompositeIn(const std::shared_ptr<DOMNode>& node) {
@@ -423,32 +418,19 @@ class FilterMatcher {
   int matchTexture(int inputIndex, LayerFilter*& filter) {
     for (size_t i = 0; i < _graph.primitives.size(); i++) {
       auto& displacement = _graph.primitives[i];
-      if (displacement.consumed || !NameIs(displacement.node, "feDisplacementMap")) continue;
+      if (displacement.consumed || !IsSVGTextureDisplacementNode(displacement.node)) continue;
       if (!readsInput(displacement, inputIndex)) continue;
-      if (Trim(Attr(displacement.node, "xChannelSelector")) != "R" ||
-          Trim(Attr(displacement.node, "yChannelSelector")) != "G") {
-        continue;
-      }
 
       int noiseIndex = _graph.producerOf(displacement.in2);
       if (noiseIndex < 0) continue;
       auto& noise = _graph.primitives[static_cast<size_t>(noiseIndex)];
-      if (noise.consumed || !NameIs(noise.node, "feTurbulence") ||
-          Trim(Attr(noise.node, "type")) != "fractalNoise") {
+      if (noise.consumed || !IsSVGTextureNoiseNode(noise.node)) {
         continue;
       }
-      auto frequency = ParseFloatList(Attr(noise.node, "baseFrequency"));
-      auto numOctaves = Trim(Attr(noise.node, "numOctaves"));
-      if (frequency.empty() || !std::isfinite(frequency[0]) || frequency[0] <= 0 ||
-          (frequency.size() > 1 && (!std::isfinite(frequency[1]) || frequency[1] <= 0)) ||
-          numOctaves != "3") {
-        continue;
-      }
-
       int output = static_cast<int>(i);
       int transferIndex = consumerNamed(output, "feComponentTransfer");
-      if (transferIndex >= 0 &&
-          !IsIdentityAlphaTransfer(_graph.primitives[static_cast<size_t>(transferIndex)].node)) {
+      if (transferIndex >= 0 && !pagx::IsIdentityAlphaTransfer(
+                                    _graph.primitives[static_cast<size_t>(transferIndex)].node)) {
         continue;
       }
       int compositeIndex =
@@ -460,48 +442,20 @@ class FilterMatcher {
                        _graph.producerOf(composite.in2) == inputIndex;
       }
 
-      auto sizeXValue = 1.0f / frequency[0];
-      auto sizeYValue = frequency.size() > 1 ? 1.0f / frequency[1] : sizeXValue;
-      std::string sizeX = Trim(Attr(noise.node, "data-pagx-size-x"));
-      std::string sizeY = Trim(Attr(noise.node, "data-pagx-size-y"));
-      if ((!sizeX.empty() && !ParseFiniteFloat(sizeX, &sizeXValue)) ||
-          (!sizeY.empty() && !ParseFiniteFloat(sizeY, &sizeYValue))) {
-        _diagnostics->warn("html: Texture size attributes must be finite numbers; filter ignored");
+      auto attributes = ReadSVGTextureFilterAttributes(noise.node, displacement.node, clipsToShape);
+      auto parsed = ParseSVGTextureFilterAttributes(attributes);
+      for (const auto& warning : parsed.warnings) {
+        _diagnostics->warn("html: " + warning);
+      }
+      if (!parsed.matched) {
         continue;
       }
-      auto scaleText = Trim(Attr(displacement.node, "scale"));
-      float scale = 0.0f;
-      if (!scaleText.empty() && !ParseFiniteFloat(scaleText, &scale)) {
-        _diagnostics->warn(
-            "html: Texture displacement scale must be a finite number; filter "
-            "ignored");
-        continue;
-      }
-      auto radiusValue = std::abs(scale) * 0.5f;
-      if (!std::isfinite(sizeXValue) || !std::isfinite(sizeYValue) || !std::isfinite(radiusValue)) {
-        _diagnostics->warn("html: Texture parameters overflow float range; filter ignored");
-        continue;
-      }
-      if (sizeXValue < 0 || sizeXValue > 100 || sizeYValue < 0 || sizeYValue > 100 ||
-          radiusValue > 100) {
-        _diagnostics->warn("html: Texture parameters were clamped to the supported [0,100] range");
-      }
-      auto normalized = NormalizeTextureFilterParams(sizeXValue, sizeYValue, radiusValue);
-
       auto* texture = _document->makeNode<TextureFilter>();
-      texture->sizeX = normalized.sizeX;
-      texture->sizeY = normalized.sizeY;
-      texture->radius = normalized.radius;
-      auto originalSeed = Trim(Attr(noise.node, "data-pagx-seed"));
-      auto seedText = originalSeed.empty() ? Trim(Attr(noise.node, "seed")) : originalSeed;
-      uint32_t seed = 0;
-      if (!seedText.empty() && ParseTextureSeed(seedText, &seed)) {
-        texture->seed = seed;
-      } else if (!seedText.empty()) {
-        _diagnostics->warn("html: invalid Texture seed '" + seedText + "'");
-        texture->seed = 0;
-      }
-      texture->clipToShape = false;
+      texture->sizeX = parsed.params.sizeX;
+      texture->sizeY = parsed.params.sizeY;
+      texture->radius = parsed.params.radius;
+      texture->seed = parsed.params.seed;
+      texture->clipToShape = clipsToShape;
 
       noise.consumed = true;
       displacement.consumed = true;
@@ -510,7 +464,6 @@ class FilterMatcher {
           _graph.primitives[static_cast<size_t>(transferIndex)].consumed = true;
         }
         _graph.primitives[static_cast<size_t>(compositeIndex)].consumed = true;
-        texture->clipToShape = true;
         output = compositeIndex;
       }
       filter = texture;
@@ -755,7 +708,7 @@ std::vector<LayerFilter*> HTMLSvgFilterDecoder::decode(const std::string& filter
   // means the filter does something outside the supported templates, so drop it whole rather
   // than emit a partial chain.
   if (!matcher.allConsumed()) {
-    _document->nodes.resize(initialNodeCount);
+    detail::DocumentAccess::RemoveNodesCreatedAfter(*_document, initialNodeCount);
     _diagnostics.warn("html: <filter> '" + filterId +
                       "' uses primitives outside the supported set; ignored");
     return {};

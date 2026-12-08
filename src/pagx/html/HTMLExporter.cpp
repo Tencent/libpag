@@ -324,12 +324,6 @@ std::string BuildHTML(PAGXDocument& doc, HTMLOutputMode mode, const HTMLExporter
 }  // namespace
 
 std::string HTMLExporter::ToHTML(PAGXDocument& doc, const std::string& resourceDir,
-                                 HTMLOutputMode mode, const Options& options,
-                                 std::string* errorMsg) {
-  return ToHTML(doc, resourceDir, mode, options, errorMsg, nullptr);
-}
-
-std::string HTMLExporter::ToHTML(PAGXDocument& doc, const std::string& resourceDir,
                                  HTMLOutputMode mode, const Options& options, std::string* errorMsg,
                                  std::vector<std::string>* warnings) {
   if (!CheckOutputViewExportSupport(doc, "HTML", errorMsg)) {
@@ -379,11 +373,6 @@ std::string HTMLExporter::ToHTML(PAGXDocument& doc, const std::string& resourceD
   ctx.warnings = warnings;
 
   return BuildHTML(doc, mode, options, ctx);
-}
-
-bool HTMLExporter::ToFile(PAGXDocument& document, const std::string& filePath,
-                          const Options& options, std::string* errorMsg) {
-  return ToFile(document, filePath, options, errorMsg, nullptr);
 }
 
 bool HTMLExporter::ToFile(PAGXDocument& document, const std::string& filePath,
@@ -438,11 +427,6 @@ bool HTMLExporter::ToFile(PAGXDocument& document, const std::string& filePath,
     return false;
   }
   return true;
-}
-
-std::shared_ptr<Data> HTMLExporter::ToData(PAGXDocument& document, const Options& options,
-                                           std::string* errorMsg) {
-  return ToData(document, options, errorMsg, nullptr);
 }
 
 std::shared_ptr<Data> HTMLExporter::ToData(PAGXDocument& document, const Options& options,

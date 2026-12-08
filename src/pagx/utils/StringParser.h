@@ -266,6 +266,11 @@ std::vector<float> ParseFloatList(const std::string& str);
 std::string FloatToString(float value);
 
 /**
+ * Parses one finite floating-point value and rejects trailing non-whitespace characters.
+ */
+bool ParseFiniteFloat(const std::string& text, float* value);
+
+/**
  * Parses a CSS `hsl()` / `hsla()` color string per CSS Color Module Level 4. Supports both
  * the legacy comma syntax (`hsl(120, 100%, 50%)`, `hsla(120, 100%, 50%, 0.5)`) and the modern
  * space-separated form (`hsl(120 100% 50%)`, `hsl(120 100% 50% / 50%)`). Hue accepts `deg`,
