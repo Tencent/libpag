@@ -34,12 +34,14 @@ import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityNodeProvider
 import android.view.inputmethod.InputMethodManager
+import android.util.Log
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.core.widget.NestedScrollView
 import androidx.lifecycle.Lifecycle
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -108,6 +110,29 @@ class PAGXViewTest {
         private const val BLUE = 0xFF2D6CDF.toInt()
         private const val WHITE = 0xFFFFFFFF.toInt()
         private const val FREEZE_WAIT_MS = 600L
+
+        // The scrolling sample: 375 x 1800 design pixels shown in a 375 x 600 view, so the strips
+        // cover the content in windows of 600 pixels.
+        private const val SCROLL_WIDTH = 375
+        private const val SCROLL_HEIGHT = 1800
+        private const val SCROLL_VIEW_HEIGHT = 600
+        private const val SCROLL_SLOT_NAME = "banner"
+        private const val SCROLL_SLOT_ID = "slot_banner"
+        private const val SCROLL_SLOT_X = 20f
+        private const val SCROLL_SLOT_Y = 900f
+        private const val SCROLL_SLOT_WIDTH = 335f
+        private const val SCROLL_SLOT_HEIGHT = 60f
+        private const val SCROLL_MARKER_TOP = 880f
+        private const val SCROLL_MARKER_HEIGHT = 20f
+        private const val SCROLL_TOP_HOTSPOT_TOP = 40f
+        private const val SCROLL_BOTTOM_HOTSPOT_TOP = 1720f
+        private const val SCROLL_HOTSPOT_HEIGHT = 60f
+        private const val SCROLL_TOP_INSET = 47
+        private const val SCROLL_BOTTOM_INSET = 34
+        private const val SCROLL_STEP = 120
+        private const val MARKER_COLOR = 0xFF00FF00.toInt()
+        private const val BAND6_COLOR = 0xFF00897B.toInt()
+        private const val SLOT_VIEW_COLOR = 0xFF101010.toInt()
 
         @BeforeClass
         @JvmStatic
@@ -786,6 +811,235 @@ class PAGXViewTest {
         }
     }
 
+    @Test
+    fun scroll_api() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val firstFrame = CountDownLatch(1)
+        val offsets = ArrayList<Int>()
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            var view: PAGXView? = null
+            scenario.onActivity { activity ->
+                val pagxView = PAGXView(viewContext)
+                pagxView.setSpec(scrollSpec())
+                pagxView.setOnFirstFrameListener { firstFrame.countDown() }
+                pagxView.setOnContentScrollListener { y -> offsets.add(y) }
+                activity.content.addView(
+                    pagxView,
+                    FrameLayout.LayoutParams(SCROLL_WIDTH, SCROLL_VIEW_HEIGHT)
+                )
+                view = pagxView
+            }
+            assertTrue("The first frame was not drawn.", firstFrame.await(10, TimeUnit.SECONDS))
+            instrumentation.runOnMainSync { view!!.scrollContentTo(SCROLL_VIEW_HEIGHT) }
+            assertEquals(
+                "The content did not scroll to the requested offset.",
+                SCROLL_VIEW_HEIGHT,
+                awaitContentScrollY(view!!, SCROLL_VIEW_HEIGHT)
+            )
+            assertEquals("The scroll listener was not called once.", listOf(SCROLL_VIEW_HEIGHT), offsets)
+            // The second strip now starts at the top of the view, so it has to show the first band
+            // of the second screen instead of the first band of the content.
+            val strip = awaitStripBitmap(view!!, 1)
+            assertEquals(
+                "The second strip does not show the first band of the second screen.",
+                BAND6_COLOR,
+                strip.getPixel(10, 10)
+            )
+        }
+    }
+
+    @Test
+    fun content_insets() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val firstFrame = CountDownLatch(1)
+        val tapped = ArrayList<String>()
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            var view: PAGXView? = null
+            var slotView: View? = null
+            scenario.onActivity { activity ->
+                val pagxView = PAGXView(viewContext)
+                pagxView.setSpec(scrollSpec())
+                pagxView.setContentInsets(SCROLL_TOP_INSET, SCROLL_BOTTOM_INSET)
+                pagxView.setOnFirstFrameListener { firstFrame.countDown() }
+                pagxView.setOnHotspotListener { id -> tapped.add(id) }
+                val slot = View(viewContext)
+                slot.setBackgroundColor(SLOT_VIEW_COLOR)
+                pagxView.setSlotView(SCROLL_SLOT_NAME, slot)
+                activity.content.addView(
+                    pagxView,
+                    FrameLayout.LayoutParams(SCROLL_WIDTH, SCROLL_VIEW_HEIGHT)
+                )
+                view = pagxView
+                slotView = slot
+            }
+            assertTrue("The first frame was not drawn.", firstFrame.await(10, TimeUnit.SECONDS))
+            // The content starts below the top inset, so the first hotspot moved down with it.
+            awaitTap(
+                view!!, 187f, SCROLL_TOP_INSET + SCROLL_TOP_HOTSPOT_TOP + 30f, tapped, "hs_top"
+            )
+            tapped.clear()
+            instrumentation.runOnMainSync { tap(view!!, 187f, 20f) }
+            instrumentation.waitForIdleSync()
+            assertEquals("A tap inside the top inset hit a hotspot.", emptyList<String>(), tapped)
+
+            val maxScroll = SCROLL_HEIGHT + SCROLL_TOP_INSET + SCROLL_BOTTOM_INSET - SCROLL_VIEW_HEIGHT
+            instrumentation.runOnMainSync { view!!.scrollContentTo(maxScroll) }
+            assertEquals(maxScroll, awaitContentScrollY(view!!, maxScroll))
+            val hotspotTop = SCROLL_BOTTOM_HOTSPOT_TOP - (maxScroll - SCROLL_TOP_INSET)
+            assertTrue(
+                "The last hotspot is not above the bottom inset.",
+                hotspotTop + SCROLL_HOTSPOT_HEIGHT <= SCROLL_VIEW_HEIGHT - SCROLL_BOTTOM_INSET
+            )
+            awaitTap(view!!, 187f, hotspotTop + SCROLL_HOTSPOT_HEIGHT / 2, tapped, "hs_bottom")
+
+            // The slot keeps its place inside the content while the content itself moves.
+            val slotScroll = 700 + SCROLL_TOP_INSET
+            instrumentation.runOnMainSync { view!!.scrollContentTo(slotScroll) }
+            assertEquals(slotScroll, awaitContentScrollY(view!!, slotScroll))
+            assertSlotRect(
+                slotView!!, SCROLL_SLOT_X, SCROLL_SLOT_Y, SCROLL_SLOT_WIDTH, SCROLL_SLOT_HEIGHT
+            )
+            assertMarkerSlotDistance(awaitStripBitmap(view!!, 1), 1, slotView!!)
+        }
+    }
+
+    @Test
+    fun strip_seam() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val firstFrame = CountDownLatch(1)
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            var view: PAGXView? = null
+            scenario.onActivity { activity ->
+                val pagxView = PAGXView(viewContext)
+                pagxView.setSpec(scrollSpec())
+                pagxView.setOnFirstFrameListener { firstFrame.countDown() }
+                val slot = View(viewContext)
+                slot.setBackgroundColor(SLOT_VIEW_COLOR)
+                pagxView.setSlotView(SCROLL_SLOT_NAME, slot)
+                activity.content.addView(
+                    pagxView,
+                    FrameLayout.LayoutParams(SCROLL_WIDTH, SCROLL_VIEW_HEIGHT)
+                )
+                view = pagxView
+            }
+            assertTrue("The first frame was not drawn.", firstFrame.await(10, TimeUnit.SECONDS))
+            val reference = snapshotFull(view!!)
+            assertEquals(SCROLL_WIDTH, reference.width)
+            assertEquals(SCROLL_HEIGHT, reference.height)
+            // Scrolling down leaves the first two strips visible and keeps the third one alive as
+            // the next strip, so both strip boundaries are covered by the comparison.
+            instrumentation.runOnMainSync { view!!.scrollContentTo(SCROLL_VIEW_HEIGHT / 2) }
+            assertEquals(SCROLL_VIEW_HEIGHT / 2, awaitContentScrollY(view!!, SCROLL_VIEW_HEIGHT / 2))
+            assertEquals(listOf(0, 1, 2), awaitStripIndexes(view!!, listOf(0, 1, 2)))
+            for (index in 0..2) {
+                val strip = awaitStripMatchingReference(view!!, index, reference)
+                assertEquals("Unexpected strip width.", SCROLL_WIDTH, strip.width)
+                assertEquals("Unexpected strip height.", SCROLL_VIEW_HEIGHT, strip.height)
+            }
+        }
+    }
+
+    @Test
+    fun scroll_sync() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val firstFrame = CountDownLatch(1)
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            var view: PAGXView? = null
+            var slotView: View? = null
+            scenario.onActivity { activity ->
+                val pagxView = PAGXView(viewContext)
+                pagxView.setSpec(scrollSpec())
+                pagxView.setOnFirstFrameListener { firstFrame.countDown() }
+                val slot = View(viewContext)
+                slot.setBackgroundColor(SLOT_VIEW_COLOR)
+                pagxView.setSlotView(SCROLL_SLOT_NAME, slot)
+                activity.content.addView(
+                    pagxView,
+                    FrameLayout.LayoutParams(SCROLL_WIDTH, SCROLL_VIEW_HEIGHT)
+                )
+                view = pagxView
+                slotView = slot
+            }
+            assertTrue("The first frame was not drawn.", firstFrame.await(10, TimeUnit.SECONDS))
+            val reference = snapshotFull(view!!)
+
+            // A fast scroll in steps: every step is captured and compared with the full render.
+            var target = 0
+            while (target <= SCROLL_HEIGHT - SCROLL_VIEW_HEIGHT) {
+                val offset = target
+                instrumentation.runOnMainSync { view!!.scrollContentTo(offset) }
+                assertEquals(offset, awaitContentScrollY(view!!, offset))
+                assertSlotRect(
+                    slotView!!, SCROLL_SLOT_X, SCROLL_SLOT_Y, SCROLL_SLOT_WIDTH, SCROLL_SLOT_HEIGHT
+                )
+                val first = offset / SCROLL_VIEW_HEIGHT
+                val last = (offset + SCROLL_VIEW_HEIGHT - 1) / SCROLL_VIEW_HEIGHT
+                for (index in first..last) {
+                    val strip = awaitStripMatchingReference(view!!, index, reference)
+                    assertMarkerSlotDistance(strip, index, slotView!!)
+                }
+                target += SCROLL_STEP
+            }
+
+            // A real fling: strips are recycled while the content moves, and a strip that waits for
+            // its redraw has to be covered by the fallback image instead of showing old content.
+            val seenIndexes = HashSet<Int>()
+            instrumentation.runOnMainSync {
+                view!!.scrollContentTo(0)
+                (view!!.contentScrollView as NestedScrollView).fling(8000)
+            }
+            var previous = -1
+            var unchanged = 0
+            val deadline = System.currentTimeMillis() + 8000
+            while (System.currentTimeMillis() < deadline && unchanged < 10) {
+                val holder = arrayOfNulls<Int>(1)
+                instrumentation.runOnMainSync {
+                    val pagxView = view!!
+                    assertTrue("More than three strips are alive.", pagxView.strips.size <= 3)
+                    for (strip in pagxView.strips) {
+                        if (strip.index >= 0) {
+                            seenIndexes.add(strip.index)
+                        }
+                        if (!strip.ready) {
+                            assertTrue(
+                                "A strip waiting for its redraw is not covered by the fallback.",
+                                strip.coverView.visibility == View.VISIBLE
+                            )
+                        }
+                    }
+                    holder[0] = pagxView.contentScrollY
+                }
+                val offset = holder[0]!!
+                unchanged = if (offset == previous) unchanged + 1 else 0
+                previous = offset
+                Thread.sleep(30)
+            }
+            assertTrue("The fling never scrolled.", previous > 0)
+            assertTrue("The fling never recycled a strip.", seenIndexes.size >= 3)
+            assertSlotRect(
+                slotView!!, SCROLL_SLOT_X, SCROLL_SLOT_Y, SCROLL_SLOT_WIDTH, SCROLL_SLOT_HEIGHT
+            )
+            val settled = arrayOfNulls<List<Int>>(1)
+            instrumentation.runOnMainSync { settled[0] = awaitLiveStripIndexes(view!!) }
+            for (index in settled[0]!!) {
+                val strip = awaitStripMatchingReference(view!!, index, reference)
+                assertMarkerSlotDistance(strip, index, slotView!!)
+            }
+        }
+    }
+
+    private fun awaitStripBitmapOrNull(view: PAGXView, index: Int): Bitmap? {
+        return try {
+            awaitStripBitmap(view, index)
+        } catch (e: AssertionError) {
+            null
+        }
+    }
+
     private fun motionSpec(): PAGXSpec {
         return PAGXSpec(
             asset = "motion.pag",
@@ -1227,11 +1481,242 @@ class PAGXViewTest {
         return count
     }
 
+    /**
+     * Taps the given point until the hotspot reports it. A hit test is a blocking query with a short
+     * timeout, so it can miss while the render thread is drawing the strips that were just
+     * recycled.
+     */
+    private fun awaitTap(
+        view: PAGXView,
+        x: Float,
+        y: Float,
+        tapped: MutableList<String>,
+        expected: String
+    ) {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val deadline = System.currentTimeMillis() + 5000
+        while (System.currentTimeMillis() < deadline) {
+            tapped.clear()
+            instrumentation.runOnMainSync { tap(view, x, y) }
+            instrumentation.waitForIdleSync()
+            if (tapped == listOf(expected)) {
+                return
+            }
+            Thread.sleep(100)
+        }
+        assertEquals(listOf(expected), tapped)
+    }
+
     private fun channelDiff(first: Int, second: Int): Int {
         val alpha = abs(Color.alpha(first) - Color.alpha(second))
         val red = abs(Color.red(first) - Color.red(second))
         val green = abs(Color.green(first) - Color.green(second))
         val blue = abs(Color.blue(first) - Color.blue(second))
         return maxOf(alpha, red, green, blue)
+    }
+
+    private fun scrollSpec(): PAGXSpec {
+        return PAGXSpec(
+            asset = "scroll.pag",
+            fallback = listOf(
+                PAGXFallbackSlice("scroll.png", 0f, 0f, SCROLL_WIDTH.toFloat(), SCROLL_HEIGHT.toFloat())
+            ),
+            size = PAGXSize(SCROLL_WIDTH.toFloat(), SCROLL_HEIGHT.toFloat()),
+            scroll = PAGXScroll.VERTICAL,
+            hotspots = listOf(
+                PAGXHotspotRect("hs_top", 20f, SCROLL_TOP_HOTSPOT_TOP, 335f, SCROLL_HOTSPOT_HEIGHT),
+                PAGXHotspotRect("hs_mid", 20f, 700f, 335f, SCROLL_HOTSPOT_HEIGHT),
+                PAGXHotspotRect("hs_bottom", 20f, SCROLL_BOTTOM_HOTSPOT_TOP, 335f, SCROLL_HOTSPOT_HEIGHT)
+            ),
+            slots = listOf(
+                PAGXSlotRect(
+                    SCROLL_SLOT_ID,
+                    SCROLL_SLOT_NAME,
+                    SCROLL_SLOT_X,
+                    SCROLL_SLOT_Y,
+                    SCROLL_SLOT_WIDTH,
+                    SCROLL_SLOT_HEIGHT
+                )
+            )
+        )
+    }
+
+    private fun awaitContentScrollY(view: PAGXView, expected: Int): Int {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val deadline = System.currentTimeMillis() + 5000
+        var current = -1
+        while (System.currentTimeMillis() < deadline) {
+            val holder = arrayOfNulls<Int>(1)
+            instrumentation.runOnMainSync { holder[0] = view.contentScrollY }
+            current = holder[0]!!
+            if (current == expected) {
+                return current
+            }
+            Thread.sleep(30)
+        }
+        return current
+    }
+
+    private fun awaitStripBitmap(view: PAGXView, index: Int): Bitmap {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val deadline = System.currentTimeMillis() + 5000
+        var lastWidth = 0
+        var lastHeight = 0
+        while (System.currentTimeMillis() < deadline) {
+            val holder = arrayOfNulls<Bitmap>(1)
+            instrumentation.runOnMainSync {
+                val strip = view.strips.firstOrNull { it.index == index && it.ready } ?: return@runOnMainSync
+                val texture = strip.textureView
+                if (texture.isAvailable && texture.width > 0 && texture.height > 0) {
+                    holder[0] = texture.getBitmap(texture.width, texture.height)
+                }
+            }
+            val bitmap = holder[0]
+            if (bitmap != null) {
+                lastWidth = bitmap.width
+                lastHeight = bitmap.height
+                if (countVisible(bitmap) > 4) {
+                    return bitmap
+                }
+            }
+            Thread.sleep(50)
+        }
+        throw AssertionError("Timed out waiting for strip $index: ${lastWidth}x$lastHeight.")
+    }
+
+    private fun awaitStripIndexes(view: PAGXView, expected: List<Int>): List<Int> {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val deadline = System.currentTimeMillis() + 5000
+        var indexes = emptyList<Int>()
+        while (System.currentTimeMillis() < deadline) {
+            instrumentation.runOnMainSync { indexes = awaitLiveStripIndexes(view) }
+            if (indexes == expected) {
+                return indexes
+            }
+            Thread.sleep(50)
+        }
+        return indexes
+    }
+
+    private fun awaitLiveStripIndexes(view: PAGXView): List<Int> {
+        return view.strips.filter { it.index >= 0 }.map { it.index }.sorted()
+    }
+
+    private fun snapshotFull(view: PAGXView): Bitmap {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val holder = arrayOfNulls<Bitmap>(1)
+        instrumentation.runOnMainSync { holder[0] = view.snapshot(true) }
+        return holder[0]!!
+    }
+
+    private fun slotRectOf(slotView: View): Rect {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val holder = arrayOfNulls<Rect>(1)
+        instrumentation.runOnMainSync {
+            holder[0] = Rect(slotView.left, slotView.top, slotView.right, slotView.bottom)
+        }
+        return holder[0]!!
+    }
+
+    private fun assertSlotRect(slotView: View, left: Float, top: Float, width: Float, height: Float) {
+        val frame = slotRectOf(slotView)
+        assertEquals("Unexpected slot left.", left, frame.left.toFloat(), 1f)
+        assertEquals("Unexpected slot top.", top, frame.top.toFloat(), 1f)
+        assertEquals("Unexpected slot width.", width, frame.width().toFloat(), 1f)
+        assertEquals("Unexpected slot height.", height, frame.height().toFloat(), 1f)
+    }
+
+    /**
+     * Compares a strip with the window of the full render it covers. The slot view is drawn into
+     * the full render but not into the strip, so the slot rectangle is left out.
+     */
+    /**
+     * Compares a strip with the window of the full render it covers. The slot view is drawn into
+     * the full render but not into the strip, so the slot rectangle is left out. The backdrop blur
+     * of the sample is sampled on a grid that depends on the window, so a pixel may differ by one
+     * step of a channel, including the rows next to a strip boundary.
+     */
+    private fun assertStripMatchesReference(reference: Bitmap, strip: Bitmap, index: Int) {
+        val stats = stripViolations(reference, strip, index)
+        assertTrue(
+            "Strip $index differs from the full render in ${stats.first} pixels, " +
+                "at most by ${stats.second}, first at ${stats.third}.",
+            stats.first == 0
+        )
+    }
+
+    private fun stripViolations(reference: Bitmap, strip: Bitmap, index: Int): Triple<Int, Int, String> {
+        val top = index * SCROLL_VIEW_HEIGHT
+        var differing = 0
+        var maxDiff = 0
+        var firstAt = "none"
+        for (y in 0 until strip.height) {
+            val contentY = top + y
+            for (x in 0 until strip.width) {
+                if (contentY >= SCROLL_SLOT_Y && contentY < SCROLL_SLOT_Y + SCROLL_SLOT_HEIGHT &&
+                    x >= SCROLL_SLOT_X && x < SCROLL_SLOT_X + SCROLL_SLOT_WIDTH
+                ) {
+                    continue
+                }
+                val diff = channelDiff(reference.getPixel(x, contentY), strip.getPixel(x, y))
+                if (diff > 1) {
+                    if (differing == 0) {
+                        firstAt = "($x,$contentY)"
+                    }
+                    differing++
+                    maxDiff = maxOf(maxDiff, diff)
+                }
+            }
+        }
+        return Triple(differing, maxDiff, firstAt)
+    }
+
+    /**
+     * Waits until the strip has been drawn at its window and the presented frame shows it. Reading
+     * the texture right after the draw can still return the previous frame.
+     */
+    private fun awaitStripMatchingReference(view: PAGXView, index: Int, reference: Bitmap): Bitmap {
+        val deadline = System.currentTimeMillis() + 5000
+        var last = "no content"
+        while (System.currentTimeMillis() < deadline) {
+            val strip = awaitStripBitmapOrNull(view, index)
+            if (strip != null) {
+                val stats = stripViolations(reference, strip, index)
+                if (stats.first == 0) {
+                    return strip
+                }
+                last = "differing=${stats.first} max=${stats.second} firstAt=${stats.third}"
+            }
+            Thread.sleep(50)
+        }
+        throw AssertionError("Strip $index never matched the full render: $last.")
+    }
+
+    /**
+     * Measures the distance between the marker drawn by the scene and the slot view placed above
+     * it, which is the offset between the rendered content and the native view.
+     */
+    private fun assertMarkerSlotDistance(strip: Bitmap, index: Int, slotView: View) {
+        val markerRow = firstRowWithColor(strip, 10, MARKER_COLOR)
+        if (markerRow < 0) {
+            return
+        }
+        val markerTop = index * SCROLL_VIEW_HEIGHT + markerRow
+        val slotTop = slotRectOf(slotView).top
+        assertEquals(
+            "The slot view and the rendered content moved apart.",
+            SCROLL_MARKER_HEIGHT,
+            (slotTop - markerTop).toFloat(),
+            1f
+        )
+    }
+
+    private fun firstRowWithColor(bitmap: Bitmap, x: Int, color: Int): Int {
+        for (y in 0 until bitmap.height) {
+            if (bitmap.getPixel(x, y) == color) {
+                return y
+            }
+        }
+        return -1
     }
 }

@@ -37,8 +37,15 @@ final class PAGXRenderThread {
             lastFrameTimeNanos = frameTimeNanos;
             boolean needsMoreFrames = false;
             PAGXRenderTarget[] snapshot = targets.toArray(new PAGXRenderTarget[0]);
+            // Every target advances and samples its content change before any of them draws, so
+            // several windows of one scene stay on the same frame.
             for (PAGXRenderTarget target : snapshot) {
-                if (target.onFrame(deltaMicroseconds)) {
+                if (target.beginFrame(deltaMicroseconds)) {
+                    needsMoreFrames = true;
+                }
+            }
+            for (PAGXRenderTarget target : snapshot) {
+                if (target.drawFrame()) {
                     needsMoreFrames = true;
                 }
             }

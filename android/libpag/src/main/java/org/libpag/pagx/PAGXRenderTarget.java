@@ -37,6 +37,7 @@ public final class PAGXRenderTarget {
     private SurfaceTexture surfaceTexture;
     private Surface surface;
     private Runnable firstFrameListener;
+    private Runnable drawListener;
     private boolean firstFrameDelivered = false;
 
     PAGXRenderTarget(PAGXScene scene) {
@@ -148,6 +149,24 @@ public final class PAGXRenderTarget {
         });
     }
 
+    /**
+     * Decides whether this target advances the scene it draws. Several targets may draw one scene
+     * into different windows; only one of them may advance its timelines, the others follow the
+     * frames the render thread runs for it.
+     */
+    void setAdvancesScene(final boolean advances) {
+        final long handle = nativeContext;
+        if (handle == 0) {
+            return;
+        }
+        PAGXRenderThread.post(new Runnable() {
+            @Override
+            public void run() {
+                nativeSetAdvancesScene(handle, advances);
+            }
+        });
+    }
+
     void setPlaying(final boolean playing) {
         final long handle = nativeContext;
         if (handle == 0) {
@@ -193,6 +212,30 @@ public final class PAGXRenderTarget {
             @Override
             public Object run() {
                 return nativeGlobalLayoutBounds(handle, layerHandle);
+            }
+        });
+        return result instanceof RectF ? (RectF) result : null;
+    }
+
+    /**
+     * Returns the layout rectangle of the given role layer as it appears with the given display
+     * transform, without changing the transform of the window this target draws into.
+     */
+    RectF globalLayoutBounds(PAGXRoleLayer layer, final float zoom, final float offsetX,
+                             final float offsetY) {
+        final long handle = nativeContext;
+        if (handle == 0 || layer == null) {
+            return null;
+        }
+        final long layerHandle = layer.nativeHandle();
+        if (layerHandle == 0) {
+            return null;
+        }
+        Object result = PAGXRenderThread.postAndWaitQuery(new PAGXRenderThread.Task() {
+            @Override
+            public Object run() {
+                return nativeGlobalLayoutBoundsWithDisplay(handle, layerHandle, zoom, offsetX,
+                        offsetY);
             }
         });
         return result instanceof RectF ? (RectF) result : null;
@@ -260,8 +303,38 @@ public final class PAGXRenderTarget {
         return result instanceof Bitmap ? (Bitmap) result : null;
     }
 
+    /**
+     * Renders the scene offscreen at the given size with the given display transform, without
+     * changing the transform of the window this target draws into.
+     */
+    Bitmap snapshot(int width, int height, final float zoom, final float offsetX,
+                    final float offsetY) {
+        final long handle = nativeContext;
+        if (handle == 0 || width <= 0 || height <= 0) {
+            return null;
+        }
+        final int snapshotWidth = width;
+        final int snapshotHeight = height;
+        Object result = PAGXRenderThread.postAndWait(new PAGXRenderThread.Task() {
+            @Override
+            public Object run() {
+                return nativeSnapshotWithDisplay(handle, snapshotWidth, snapshotHeight, zoom,
+                        offsetX, offsetY);
+            }
+        }, SNAPSHOT_TIMEOUT_MS);
+        return result instanceof Bitmap ? (Bitmap) result : null;
+    }
+
     void setFirstFrameListener(Runnable listener) {
         firstFrameListener = listener;
+    }
+
+    /**
+     * Called on the main thread after the target has drawn the window it was asked to redraw, for
+     * example after its display transform changed.
+     */
+    void setDrawListener(Runnable listener) {
+        drawListener = listener;
     }
 
     /**
@@ -314,22 +387,38 @@ public final class PAGXRenderTarget {
     }
 
     /**
-     * Advances and redraws the target. Called on the render thread. Returns true when the target
-     * needs more frames (a timeline is playing).
+     * Advances the scene of this target and remembers whether its content changed. Called on the
+     * render thread before any target draws, so that every window of one scene sees the same
+     * content change. Returns true when the target needs more frames.
      */
-    boolean onFrame(long deltaMicroseconds) {
+    boolean beginFrame(long deltaMicroseconds) {
         final long handle = nativeContext;
         if (handle == 0) {
             return false;
         }
-        int result = nativeOnFrame(handle, deltaMicroseconds);
+        return (nativeBeginFrame(handle, deltaMicroseconds) & 2) != 0;
+    }
+
+    /**
+     * Draws the target into its window when it has something to redraw. Called on the render thread
+     * after every target has begun its frame. Returns true when the target needs more frames.
+     */
+    boolean drawFrame() {
+        final long handle = nativeContext;
+        if (handle == 0) {
+            return false;
+        }
+        int result = nativeDrawFrame(handle);
         if ((result & 1) != 0) {
             notifyFirstFrame();
+        }
+        if ((result & 8) != 0) {
+            notifyDrawn();
         }
         if ((result & 4) != 0) {
             PAGXRenderThread.requestFrame();
         }
-        return (result & 2) != 0 || (result & 4) != 0;
+        return (result & 4) != 0;
     }
 
     private void notifyFirstFrame() {
@@ -338,6 +427,13 @@ public final class PAGXRenderTarget {
         }
         firstFrameDelivered = true;
         final Runnable listener = firstFrameListener;
+        if (listener != null) {
+            new Handler(Looper.getMainLooper()).post(listener);
+        }
+    }
+
+    private void notifyDrawn() {
+        final Runnable listener = drawListener;
         if (listener != null) {
             new Handler(Looper.getMainLooper()).post(listener);
         }
@@ -359,11 +455,17 @@ public final class PAGXRenderTarget {
     private static native void nativeSetDisplay(long nativeContext, float zoom, float offsetX,
                                                float offsetY, int renderMode);
 
+    private static native void nativeSetAdvancesScene(long nativeContext, boolean advances);
+
     private static native void nativeSetPlaying(long nativeContext, boolean playing);
 
     private static native void nativeSetProgress(long nativeContext, double progress);
 
     private static native RectF nativeGlobalLayoutBounds(long nativeContext, long layerContext);
+
+    private static native RectF nativeGlobalLayoutBoundsWithDisplay(long nativeContext,
+                                                                  long layerContext, float zoom,
+                                                                  float offsetX, float offsetY);
 
     private static native PAGXRoleLayer nativeHitTestHotspot(long nativeContext, float x, float y);
 
@@ -371,7 +473,12 @@ public final class PAGXRenderTarget {
 
     private static native Bitmap nativeSnapshot(long nativeContext, int width, int height);
 
-    private static native int nativeOnFrame(long nativeContext, long deltaMicroseconds);
+    private static native Bitmap nativeSnapshotWithDisplay(long nativeContext, int width, int height,
+                                                          float zoom, float offsetX, float offsetY);
+
+    private static native int nativeBeginFrame(long nativeContext, long deltaMicroseconds);
+
+    private static native int nativeDrawFrame(long nativeContext);
 
     private static native int[] nativeDeviceStats();
 

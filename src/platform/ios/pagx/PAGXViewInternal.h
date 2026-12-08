@@ -24,12 +24,35 @@
 NS_ASSUME_NONNULL_BEGIN
 
 /**
+ * Describes one strip render surface of a scroll island. Not part of the framework API.
+ */
+@interface PAGXStripInfo : NSObject
+/// The position of the strip in the list of strips of the view.
+@property(nonatomic) NSInteger slot;
+/// The window of the content the strip covers, or -1 while the strip is not assigned.
+@property(nonatomic) NSInteger index;
+/// The frame of the strip inside the content view, in points.
+@property(nonatomic) CGRect frame;
+/// YES once the strip has been drawn at its current window.
+@property(nonatomic) BOOL ready;
+/// YES while the fallback image covers the strip because its redraw is still pending.
+@property(nonatomic) BOOL covered;
+/// The last drawable handed to the renderer for this strip.
+@property(nonatomic, strong, nullable) id<CAMetalDrawable> drawable;
+@end
+
+/**
  * Test-only access to the last drawable handed to the renderer and to the touch handling of the
  * view, which cannot be driven with synthetic UITouch objects. Not part of the framework API.
  */
 @interface PAGXView (Testing)
 
 - (nullable id<CAMetalDrawable>)testLastDrawable;
+
+/**
+ * Returns the strips of a scroll island, or an empty array for other islands.
+ */
+- (NSArray<PAGXStripInfo*>*)testStrips;
 
 /**
  * Feeds one touch down at the given point in the view's coordinates. Returns YES when the touch

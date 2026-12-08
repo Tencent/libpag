@@ -25,6 +25,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.SurfaceTexture
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -36,15 +37,77 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.ImageView
 import androidx.core.view.ViewCompat
 import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
+import androidx.core.widget.NestedScrollView
 import androidx.customview.widget.ExploreByTouchHelper
 import java.io.IOException
 import java.util.concurrent.Executors
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+
+/**
+ * One strip render surface of a scroll island. The strip draws the window of the content its index
+ * stands for and is covered by the fallback image until that window has been drawn.
+ */
+internal class PAGXStrip(val textureView: TextureView, val coverView: View) {
+    var index: Int = -1
+    var ready: Boolean = false
+    var attached: Boolean = false
+    var offsetY: Float = 0f
+    var target: PAGXRenderTarget? = null
+}
+
+/**
+ * Draws the part of the fallback image that belongs to one strip while the strip waits for its
+ * redraw.
+ */
+internal class PAGXFallbackCoverView(context: Context) : View(context) {
+
+    var slices: List<PAGXFallbackSlice> = emptyList()
+    var bitmaps: List<Bitmap?> = emptyList()
+    var pointScale: Float = 1f
+    var contentTop: Int = 0
+
+    override fun onDraw(canvas: Canvas) {
+        canvas.save()
+        canvas.clipRect(0f, 0f, width.toFloat(), height.toFloat())
+        for (index in slices.indices) {
+            val bitmap = bitmaps.getOrNull(index) ?: continue
+            val slice = slices[index]
+            canvas.drawBitmap(
+                bitmap,
+                null,
+                RectF(
+                    slice.x * pointScale,
+                    slice.y * pointScale - contentTop,
+                    (slice.x + slice.width) * pointScale,
+                    (slice.y + slice.height) * pointScale - contentTop
+                ),
+                null
+            )
+        }
+        canvas.restore()
+    }
+}
+
+/**
+ * The platform scroll container of a scroll island. Its content view holds the strips, the slot
+ * views and the fallback image, so they all move with the same frame.
+ */
+private class PAGXScrollView(context: Context) : NestedScrollView(context) {
+
+    var onScroll: ((Int, Int) -> Unit)? = null
+
+    override fun onScrollChanged(left: Int, top: Int, oldLeft: Int, oldTop: Int) {
+        super.onScrollChanged(left, top, oldLeft, oldTop)
+        onScroll?.invoke(top, oldTop)
+    }
+}
 
 /**
  * Displays one PAGX island: a .pag asset, its first-frame image and the native views placed in its
@@ -59,7 +122,9 @@ class PAGXView @JvmOverloads constructor(
     companion object {
         private const val TAG = "PAGXView"
         private const val RENDER_MODE_PARTIAL = 1
+        private const val RENDER_MODE_DIRECT = 0
         private const val HOTSPOT_ID_PREFIX = "hs_"
+        private const val STRIP_COUNT = 3
 
         /**
          * Capability strings understood by this SDK.
@@ -151,6 +216,7 @@ class PAGXView @JvmOverloads constructor(
     }
 
     private val fallbackViews = ArrayList<ImageView>()
+    private val fallbackBitmaps = ArrayList<Bitmap?>()
     internal val textureView = TextureView(context)
     private val accessibilityHost = View(context)
     private val accessibilityHelper = HotspotAccessibilityHelper(accessibilityHost)
@@ -161,6 +227,14 @@ class PAGXView @JvmOverloads constructor(
     private val explicitFields = HashSet<String>()
     private val hotspotLabels = HashMap<String, String>()
     private var hotspotEntries: List<HotspotEntry> = emptyList()
+
+    private var scrollView: PAGXScrollView? = null
+    private var contentView: FrameLayout? = null
+    private val stripList = ArrayList<PAGXStrip>()
+    private var contentScrollListener: ((y: Int) -> Unit)? = null
+    private var scrollDirection = 0
+    private var contentInsetTop = 0
+    private var contentInsetBottom = 0
 
     private var spec: PAGXSpec? = null
     private var scene: PAGXScene? = null
@@ -192,6 +266,18 @@ class PAGXView @JvmOverloads constructor(
     private var aggregatedVisible = true
 
     /**
+     * The strips of a scroll island, or an empty list for other islands.
+     */
+    internal val strips: List<PAGXStrip>
+        get() = stripList
+
+    /**
+     * The scroll container of a scroll island, or null for other islands.
+     */
+    internal val contentScrollView: View?
+        get() = scrollView
+
+    /**
      * Overrides the theme used for theme fields. Null falls back to [PAGXTheme.viewProvider].
      */
     var theme: PAGXTheme? = null
@@ -204,7 +290,7 @@ class PAGXView @JvmOverloads constructor(
      * Vertical scroll offset of a scroll island, in pixels. Always zero for other islands.
      */
     val contentScrollY: Int
-        get() = 0
+        get() = scrollView?.scrollY ?: 0
 
     /**
      * Default-timeline progress, from 0 to 1.
@@ -213,7 +299,7 @@ class PAGXView @JvmOverloads constructor(
         get() = playbackProgress
         set(value) {
             playbackProgress = value
-            target?.setProgress(value)
+            driverTarget()?.setProgress(value)
         }
 
     /**
@@ -257,6 +343,114 @@ class PAGXView @JvmOverloads constructor(
     }
 
     /**
+     * Builds the view tree the island needs. A scroll island gets a platform scroll container with
+     * a content view that holds the strips, the slot views and the fallback image, so all of them
+     * move with the same frame; every other island keeps a single render surface on the view.
+     */
+    private fun setupStructure(spec: PAGXSpec) {
+        val wantsScroll = spec.scroll == PAGXScroll.VERTICAL
+        if (wantsScroll && scrollView == null) {
+            val scroll = PAGXScrollView(context)
+            scroll.isVerticalScrollBarEnabled = true
+            scroll.clipToPadding = false
+            scroll.setPadding(0, contentInsetTop, 0, contentInsetBottom)
+            scroll.setOnTouchListener { _, event ->
+                handleTouchEvent(event)
+                false
+            }
+            scroll.onScroll = { y, oldY ->
+                scrollDirection = when {
+                    y > oldY -> 1
+                    y < oldY -> -1
+                    else -> scrollDirection
+                }
+                updateStrips()
+                contentScrollListener?.invoke(y)
+            }
+            val content = FrameLayout(context)
+            scroll.addView(
+                content,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+            addView(
+                scroll,
+                ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
+            scrollView = scroll
+            contentView = content
+            for (index in 0 until STRIP_COUNT) {
+                val stripTexture = TextureView(context)
+                stripTexture.isOpaque = false
+                val cover = PAGXFallbackCoverView(context)
+                val strip = PAGXStrip(stripTexture, cover)
+                stripTexture.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                    override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) {
+                        attachStrip(strip)
+                    }
+
+                    override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, width: Int, height: Int) {
+                        strip.target?.resize(width, height)
+                    }
+
+                    override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean {
+                        detachStrip(strip)
+                        return true
+                    }
+
+                    override fun onSurfaceTextureUpdated(texture: SurfaceTexture) {
+                    }
+                }
+                content.addView(
+                    stripTexture,
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                )
+                content.addView(
+                    cover,
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                )
+                stripTexture.visibility = GONE
+                stripList.add(strip)
+            }
+        } else if (!wantsScroll && scrollView != null) {
+            for (strip in stripList) {
+                strip.target?.release()
+                strip.target = null
+            }
+            stripList.clear()
+            removeView(scrollView)
+            scrollView = null
+            contentView = null
+        }
+        textureView.visibility = if (wantsScroll) GONE else VISIBLE
+        // The hotspot nodes of a scroll island are reported in content coordinates, so the host
+        // that exposes them lives inside the content view.
+        val hostParent = contentView ?: this
+        if (accessibilityHost.parent !== hostParent) {
+            (accessibilityHost.parent as? ViewGroup)?.removeView(accessibilityHost)
+            hostParent.addView(
+                accessibilityHost,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
+        }
+        accessibilityHost.visibility = VISIBLE
+    }
+
+    /**
      * Sets the island to display. Loading happens in the background; the first-frame image stays
      * visible until the scene has been drawn.
      */
@@ -269,6 +463,7 @@ class PAGXView @JvmOverloads constructor(
         releaseLoadedScene()
         firstFrameDelivered = false
         degraded = false
+        setupStructure(spec)
         buildFallback(spec)
 
         val unsupported = spec.requires - supportedFeatures
@@ -325,13 +520,14 @@ class PAGXView @JvmOverloads constructor(
      * Places a native view in the named slot. Passing null removes the view.
      */
     fun setSlotView(name: String, view: View?) {
+        val parent = contentView ?: this
         val previous = slotViews.remove(name)
         if (previous != null) {
-            removeView(previous)
+            parent.removeView(previous)
         }
         if (view != null) {
             slotViews[name] = view
-            addView(view)
+            parent.addView(view)
         }
         requestLayout()
     }
@@ -344,7 +540,7 @@ class PAGXView @JvmOverloads constructor(
             return
         }
         playbackRequested = true
-        target?.setPlaying(true)
+        driverTarget()?.setPlaying(true)
     }
 
     /**
@@ -352,7 +548,7 @@ class PAGXView @JvmOverloads constructor(
      */
     fun pause() {
         playbackRequested = false
-        target?.setPlaying(false)
+        driverTarget()?.setPlaying(false)
     }
 
     /**
@@ -383,14 +579,16 @@ class PAGXView @JvmOverloads constructor(
     fun snapshot(full: Boolean = false): Bitmap {
         val spec = this.spec
         val width = max(1, this.width)
+        val isScroll = scrollView != null
         val height = if (full && spec != null && spec.size.width > 0) {
             max(1, (spec.size.height * width / spec.size.width).roundToInt())
         } else {
             max(1, this.height)
         }
-        val bitmap = target?.snapshot(width, height)
+        val contentTop = if (full) 0 else contentTopPx()
+        val bitmap = driverTarget()?.snapshot(width, height, displayZoom, 0f, -contentTop.toFloat())
             ?: Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        drawSlots(bitmap)
+        drawSlots(bitmap, contentTop)
         return bitmap
     }
 
@@ -398,18 +596,48 @@ class PAGXView @JvmOverloads constructor(
      * Scrolls a scroll island to the given content offset, in pixels.
      */
     fun scrollContentTo(y: Int, animated: Boolean = false) {
+        val scroll = scrollView ?: return
+        if (animated) {
+            scroll.smoothScrollTo(0, y)
+        } else {
+            scroll.scrollTo(0, y)
+        }
     }
 
     /**
      * Called with the content offset of a scroll island whenever it scrolls.
      */
     fun setOnContentScrollListener(listener: ((y: Int) -> Unit)?) {
+        contentScrollListener = listener
     }
 
     /**
      * Sets the blank space above and below the content of a scroll island, in pixels.
      */
     fun setContentInsets(top: Int, bottom: Int) {
+        contentInsetTop = top
+        contentInsetBottom = bottom
+        val scroll = scrollView ?: return
+        scroll.setPadding(0, top, 0, bottom)
+        scroll.clipToPadding = false
+        requestLayout()
+        updateStrips()
+    }
+
+    /**
+     * The target that owns the clock of the scene: the single render surface of a non-scrolling
+     * island, or the first strip of a scroll island.
+     */
+    private fun driverTarget(): PAGXRenderTarget? {
+        return target ?: stripList.firstOrNull()?.target
+    }
+
+    /**
+     * The content offset that sits at the top of the view, in pixels. Zero for other islands.
+     */
+    private fun contentTopPx(): Int {
+        val scroll = scrollView ?: return 0
+        return scroll.scrollY - scroll.paddingTop
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -428,23 +656,44 @@ class PAGXView @JvmOverloads constructor(
         }
         val heightMode = View.MeasureSpec.getMode(heightMeasureSpec)
         val heightSize = View.MeasureSpec.getSize(heightMeasureSpec)
+        val isScroll = spec != null && spec.scroll == PAGXScroll.VERTICAL
         val height = when (heightMode) {
             View.MeasureSpec.EXACTLY -> {
-                if (spec != null && spec.scroll == PAGXScroll.NONE && contentHeight > heightSize) {
+                if (spec != null && !isScroll && contentHeight > heightSize) {
                     Log.w(TAG, "The view is shorter than the scaled island content.")
                 }
                 heightSize
             }
-            View.MeasureSpec.AT_MOST -> min(contentHeight, heightSize)
-            else -> contentHeight
+            View.MeasureSpec.AT_MOST -> {
+                if (isScroll) {
+                    Log.w(TAG, "A scroll island needs a definite height; it is measured like a static island.")
+                }
+                min(contentHeight, heightSize)
+            }
+            else -> {
+                if (isScroll) {
+                    Log.w(TAG, "A scroll island needs a definite height; it is measured like a static island.")
+                }
+                contentHeight
+            }
         }
         setMeasuredDimension(width, height)
+        val pointScale = if (spec != null && spec.size.width > 0) width / spec.size.width else 0f
+        val scroll = scrollView
+        if (scroll != null) {
+            applyContentLayoutParams(width, contentHeight, pointScale)
+            measureChild(
+                scroll,
+                View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY)
+            )
+            return
+        }
         measureChild(textureView, View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
         measureChild(accessibilityHost, View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
         if (spec != null && spec.size.width > 0) {
-            val pointScale = width / spec.size.width
             for (index in 0 until spec.fallback.size) {
                 val slice = spec.fallback[index]
                 val view = fallbackViews.getOrNull(index) ?: continue
@@ -466,9 +715,74 @@ class PAGXView @JvmOverloads constructor(
         }
     }
 
+    /**
+     * Places the fallback slices, the slot views and the accessibility host inside the content view
+     * of a scroll island. The strips are placed by [updateStrips]. Layout parameters are only
+     * replaced when they change, because assigning them during a layout pass would ask for another
+     * one on every frame.
+     */
+    private fun applyContentLayoutParams(width: Int, contentHeight: Int, pointScale: Float) {
+        val content = contentView ?: return
+        val spec = this.spec ?: return
+        val contentParams = content.layoutParams
+        if (contentParams == null || contentParams.height != max(1, contentHeight)) {
+            content.layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                max(1, contentHeight)
+            )
+        }
+        for (index in 0 until spec.fallback.size) {
+            val slice = spec.fallback[index]
+            val view = fallbackViews.getOrNull(index) ?: continue
+            placeInContent(
+                view,
+                max(0, (slice.width * pointScale).roundToInt()),
+                max(0, (slice.height * pointScale).roundToInt()),
+                (slice.x * pointScale).roundToInt(),
+                (slice.y * pointScale).roundToInt()
+            )
+        }
+        for ((name, view) in slotViews) {
+            val rect = slotRect(name)
+            if (rect == null) {
+                view.visibility = GONE
+                continue
+            }
+            view.visibility = VISIBLE
+            placeInContent(
+                view,
+                max(0, (rect.width() * pointScale).roundToInt()),
+                max(0, (rect.height() * pointScale).roundToInt()),
+                (rect.left * pointScale).roundToInt(),
+                (rect.top * pointScale).roundToInt()
+            )
+        }
+        placeInContent(accessibilityHost, width, max(1, contentHeight), 0, 0)
+    }
+
+    private fun placeInContent(view: View, width: Int, height: Int, left: Int, top: Int) {
+        val params = view.layoutParams
+        if (params is FrameLayout.LayoutParams && params.width == width &&
+            params.height == height && params.leftMargin == left && params.topMargin == top
+        ) {
+            return
+        }
+        val updated = FrameLayout.LayoutParams(width, height)
+        updated.leftMargin = left
+        updated.topMargin = top
+        view.layoutParams = updated
+    }
+
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         val width = right - left
         val height = bottom - top
+        val scroll = scrollView
+        if (scroll != null) {
+            scroll.layout(0, 0, width, height)
+            updateStrips()
+            attachTarget()
+            return
+        }
         textureView.layout(0, 0, width, height)
         accessibilityHost.layout(0, 0, width, height)
 
@@ -500,6 +814,18 @@ class PAGXView @JvmOverloads constructor(
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
+        if (scrollView != null) {
+            // The reading position is kept in design coordinates, so the offset follows the new
+            // scale when the width changes.
+            if (oldw > 0 && w > 0 && oldw != w) {
+                val scroll = scrollView!!
+                scroll.scrollTo(0, (scroll.scrollY.toFloat() * w / oldw).roundToInt())
+            }
+            updateDisplay()
+            updateStrips()
+            invalidateAccessibility()
+            return
+        }
         if (target != null && textureView.isAvailable && w > 0 && h > 0) {
             target?.resize(w, h)
         }
@@ -550,6 +876,14 @@ class PAGXView @JvmOverloads constructor(
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        return handleTouchEvent(event)
+    }
+
+    /**
+     * Runs the hotspot recognition on a touch. A scroll island receives the touches through the
+     * scroll container, which keeps scrolling because this method never consumes them there.
+     */
+    private fun handleTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 val hit = hitTest(event.x, event.y)
@@ -626,7 +960,26 @@ class PAGXView @JvmOverloads constructor(
         if (degraded) {
             return hitTestDeclared(x, y)
         }
+        if (scrollView != null) {
+            return hitTestStrip(x, y)
+        }
         return target?.hitTestHotspot(x, y)?.id()
+    }
+
+    /**
+     * Asks the strip that covers the touched content which hotspot lies under the point. The point
+     * is turned into the coordinates of that strip's own window.
+     */
+    private fun hitTestStrip(x: Float, y: Float): String? {
+        val contentY = contentTopPx() + y
+        val stripHeight = height
+        if (stripHeight <= 0 || contentY < 0) {
+            return null
+        }
+        val index = floor(contentY / stripHeight).toInt()
+        val strip = stripList.firstOrNull { it.index == index } ?: return null
+        val stripTarget = strip.target ?: return null
+        return stripTarget.hitTestHotspot(x, contentY - index * stripHeight)?.id()
     }
 
     private fun hitTestDeclared(x: Float, y: Float): String? {
@@ -635,10 +988,12 @@ class PAGXView @JvmOverloads constructor(
             return null
         }
         val pointScale = width / spec.size.width
+        val contentY = y + contentTopPx()
         for (index in spec.hotspots.indices.reversed()) {
             val declared = spec.hotspots[index]
             if (x >= declared.x * pointScale && x <= (declared.x + declared.width) * pointScale &&
-                y >= declared.y * pointScale && y <= (declared.y + declared.height) * pointScale
+                contentY >= declared.y * pointScale &&
+                contentY <= (declared.y + declared.height) * pointScale
             ) {
                 return declared.id
             }
@@ -647,11 +1002,12 @@ class PAGXView @JvmOverloads constructor(
     }
 
     private fun isInsideSlot(x: Float, y: Float): Boolean {
+        val contentY = y + contentTopPx()
         for (view in slotViews.values) {
             if (view.visibility != VISIBLE || view.width <= 0 || view.height <= 0) {
                 continue
             }
-            if (x >= view.left && x <= view.right && y >= view.top && y <= view.bottom) {
+            if (x >= view.left && x <= view.right && contentY >= view.top && contentY <= view.bottom) {
                 return true
             }
         }
@@ -681,24 +1037,29 @@ class PAGXView @JvmOverloads constructor(
         resolvedSlotRects.clear()
         val spec = this.spec ?: return
         val scene = this.scene ?: return
-        val target = this.target ?: return
+        val target = queryTarget() ?: return
         if (spec.slots.isEmpty()) {
             return
         }
         val layers = scene.layersByRole(PAGXRoleLayer.SLOT)
         for (declared in spec.slots) {
             val layer = layers.firstOrNull { it.id() == declared.id } ?: continue
-            val bounds = target.globalLayoutBounds(layer) ?: continue
+            // The slot rectangle is the layout rectangle at zoom 1 and no offset, which is the
+            // island coordinate system the view scales from.
+            val bounds = target.globalLayoutBounds(layer, 1f, 0f, 0f) ?: continue
             if (bounds.width() <= 0f || bounds.height() <= 0f) {
                 continue
             }
-            resolvedSlotRects[declared.name] = RectF(
-                (bounds.left - displayOffsetX) / displayZoom,
-                (bounds.top - displayOffsetY) / displayZoom,
-                (bounds.right - displayOffsetX) / displayZoom,
-                (bounds.bottom - displayOffsetY) / displayZoom
-            )
+            resolvedSlotRects[declared.name] = RectF(bounds)
         }
+    }
+
+    /**
+     * The target used for scene queries: the single render surface of a non-scrolling island, or
+     * the strip that owns the clock of a scroll island.
+     */
+    private fun queryTarget(): PAGXRenderTarget? {
+        return target ?: stripList.firstOrNull()?.target
     }
 
     private fun refreshHotspots() {
@@ -721,28 +1082,22 @@ class PAGXView @JvmOverloads constructor(
             }
         } else {
             val scene = this.scene
-            val target = this.target
+            val target = queryTarget()
             if (scene != null && target != null && sceneLoaded) {
                 for (layer in scene.layersByRole(PAGXRoleLayer.HOTSPOT)) {
                     if (!target.isLayerVisible(layer)) {
                         continue
                     }
-                    val bounds = target.globalLayoutBounds(layer) ?: continue
+                    val bounds = target.globalLayoutBounds(layer, 1f, 0f, 0f) ?: continue
                     if (bounds.width() <= 0f || bounds.height() <= 0f) {
                         continue
                     }
                     val id = layer.id()
-                    val island = RectF(
-                        (bounds.left - displayOffsetX) / displayZoom,
-                        (bounds.top - displayOffsetY) / displayZoom,
-                        (bounds.right - displayOffsetX) / displayZoom,
-                        (bounds.bottom - displayOffsetY) / displayZoom
-                    )
                     val declared = spec.hotspots.firstOrNull { it.id == id }
                     entries.add(
                         HotspotEntry(
                             id,
-                            island.toViewRect(pointScale),
+                            RectF(bounds).toViewRect(pointScale),
                             labelFor(id, declared?.label)
                         )
                     )
@@ -836,22 +1191,32 @@ class PAGXView @JvmOverloads constructor(
     }
 
     private fun buildFallback(spec: PAGXSpec) {
+        val parent = contentView ?: this
         for (view in fallbackViews) {
-            removeView(view)
+            parent.removeView(view)
         }
         fallbackViews.clear()
+        fallbackBitmaps.clear()
         for (slice in spec.fallback) {
             val imageView = ImageView(context)
             imageView.scaleType = ImageView.ScaleType.FIT_XY
+            var bitmap: Bitmap? = null
             try {
                 context.assets.open(slice.path).use { stream ->
-                    imageView.setImageBitmap(BitmapFactory.decodeStream(stream))
+                    bitmap = BitmapFactory.decodeStream(stream)
                 }
             } catch (e: IOException) {
                 Log.w(TAG, "Missing fallback image: " + slice.path)
             }
-            addView(imageView, fallbackViews.size)
+            imageView.setImageBitmap(bitmap)
+            fallbackBitmaps.add(bitmap)
+            parent.addView(imageView, fallbackViews.size)
             fallbackViews.add(imageView)
+        }
+        for (strip in stripList) {
+            val cover = strip.coverView as PAGXFallbackCoverView
+            cover.slices = spec.fallback
+            cover.bitmaps = fallbackBitmaps.toList()
         }
         showFallback()
     }
@@ -866,6 +1231,142 @@ class PAGXView @JvmOverloads constructor(
         for (view in fallbackViews) {
             view.visibility = GONE
         }
+    }
+
+    /**
+     * Keeps the strips that intersect the visible area alive, plus the next one in the direction of
+     * the scroll, and recycles the others into the windows that are missing. A recycled strip is
+     * covered by the fallback image until it has been drawn at its new window.
+     */
+    private fun updateStrips() {
+        val spec = this.spec ?: return
+        val content = contentView ?: return
+        if (spec.size.width <= 0 || width <= 0 || height <= 0) {
+            return
+        }
+        updateDisplay()
+        val pointScale = width / spec.size.width
+        val contentHeight = max(1, (spec.size.height * pointScale).roundToInt())
+        val stripHeight = height
+        val stripCount = (contentHeight + stripHeight - 1) / stripHeight
+        val visibleTop = max(0, contentTopPx())
+        val visibleBottom = min(contentHeight, contentTopPx() + stripHeight)
+        if (visibleBottom <= visibleTop) {
+            return
+        }
+        val first = visibleTop / stripHeight
+        val last = max(first, (visibleBottom - 1) / stripHeight)
+        val needed = LinkedHashSet<Int>()
+        for (index in first..min(last, stripCount - 1)) {
+            needed.add(index)
+        }
+        if (scrollDirection > 0 && last + 1 <= stripCount - 1) {
+            needed.add(last + 1)
+        } else if (scrollDirection < 0 && first - 1 >= 0) {
+            needed.add(first - 1)
+        }
+        val assigned = HashSet<Int>()
+        val free = ArrayList<PAGXStrip>()
+        for (strip in stripList) {
+            if (strip.index >= 0 && needed.contains(strip.index) && !assigned.contains(strip.index)) {
+                assigned.add(strip.index)
+            } else {
+                free.add(strip)
+            }
+        }
+        var changed = false
+        for (index in needed) {
+            if (assigned.contains(index)) {
+                continue
+            }
+            val strip = free.removeFirstOrNull() ?: break
+            assignStrip(strip, index, stripHeight, contentHeight)
+            changed = true
+        }
+        // The strip that owns the clock has to stay attached, so it takes over a window when it
+        // would otherwise be left without one.
+        val driver = stripList.firstOrNull()
+        if (driver != null && driver.index < 0 && needed.isNotEmpty()) {
+            val window = needed.last()
+            val holder = stripList.firstOrNull { it.index == window && it !== driver }
+            if (holder != null) {
+                holder.index = -1
+                holder.ready = false
+                holder.coverView.visibility = INVISIBLE
+                detachStrip(holder)
+                assignStrip(driver, window, stripHeight, contentHeight)
+                changed = true
+            }
+        }
+        // A strip that is not assigned to a window stays out of the content, so it neither covers
+        // it nor keeps a render surface alive.
+        for (strip in stripList) {
+            val assignedToWindow = strip.index >= 0
+            if (strip.textureView.visibility != if (assignedToWindow) VISIBLE else GONE) {
+                strip.textureView.visibility = if (assignedToWindow) VISIBLE else GONE
+                changed = true
+            }
+            if (!assignedToWindow && strip.attached) {
+                detachStrip(strip)
+            }
+        }
+        if (changed) {
+            content.requestLayout()
+        }
+    }
+
+    private fun assignStrip(strip: PAGXStrip, index: Int, stripHeight: Int, contentHeight: Int) {
+        val top = index * stripHeight
+        val stripSize = max(1, min(stripHeight, contentHeight - top))
+        strip.index = index
+        strip.ready = false
+        strip.offsetY = -top.toFloat()
+        placeInContent(strip.textureView, width, stripSize, 0, top)
+        placeInContent(strip.coverView, width, stripSize, 0, top)
+        val cover = strip.coverView as PAGXFallbackCoverView
+        cover.contentTop = top
+        cover.pointScale = width.toFloat() / (spec?.size?.width ?: 1f)
+        cover.visibility = VISIBLE
+        val target = strip.target
+        if (target != null) {
+            target.setDrawListener(Runnable { onStripDrawn(strip, index) })
+            target.setDisplay(displayZoom, 0f, strip.offsetY, RENDER_MODE_DIRECT)
+            attachStrip(strip)
+        }
+    }
+
+    private fun onStripDrawn(strip: PAGXStrip, index: Int) {
+        if (strip.index != index) {
+            return
+        }
+        strip.ready = true
+        strip.coverView.visibility = INVISIBLE
+    }
+
+    private fun attachStrip(strip: PAGXStrip) {
+        val target = strip.target ?: return
+        if (strip.attached || strip.index < 0) {
+            return
+        }
+        if (!windowVisible || !aggregatedVisible || !isAttachedToWindow) {
+            return
+        }
+        val texture = strip.textureView.surfaceTexture ?: return
+        val stripWidth = strip.textureView.width
+        val stripSize = strip.textureView.height
+        if (stripWidth <= 0 || stripSize <= 0) {
+            return
+        }
+        strip.attached = true
+        target.attachSurfaceTexture(texture, stripWidth, stripSize)
+    }
+
+    private fun detachStrip(strip: PAGXStrip) {
+        if (!strip.attached) {
+            return
+        }
+        strip.attached = false
+        strip.target?.detachSurface()
     }
 
     private fun loadScene(spec: PAGXSpec) {
@@ -909,28 +1410,64 @@ class PAGXView @JvmOverloads constructor(
             }
         }
         applyTheme()
-        val created = PAGXRenderTarget(scene)
-        target = created
-        created.setFirstFrameListener(Runnable {
-            onFirstFrame()
-        })
+        if (scrollView != null) {
+            createStripTargets(scene)
+        } else {
+            val created = PAGXRenderTarget(scene)
+            target = created
+            created.setFirstFrameListener(Runnable {
+                onFirstFrame()
+            })
+        }
         resolveSlotRects()
         invalidateAccessibility()
+        val driver = driverTarget()
         val freezeProgress = testFreezeProgress
         if (freezeProgress != null) {
-            created.setPlaying(false)
-            created.setProgress(freezeProgress)
+            driver?.setPlaying(false)
+            driver?.setProgress(freezeProgress)
         } else {
             // The render target starts playing on its own when the asset declares a default
             // timeline; only an explicit play() or pause() overrides that.
-            playbackRequested?.let { created.setPlaying(it) }
-            created.setProgress(playbackProgress)
+            playbackRequested?.let { driver?.setPlaying(it) }
+            driver?.setProgress(playbackProgress)
         }
         requestLayout()
+        updateStrips()
         updateVisibility()
     }
 
+    /**
+     * Creates one render target per strip. The first strip owns the clock of the scene and drives
+     * the frames; the others follow those frames and draw the same content into their own windows.
+     */
+    private fun createStripTargets(scene: PAGXScene) {
+        for ((index, strip) in stripList.withIndex()) {
+            val created = PAGXRenderTarget(scene)
+            strip.target = created
+            created.setFirstFrameListener(Runnable {
+                onFirstFrame()
+            })
+            if (index != 0) {
+                created.setAdvancesScene(false)
+            }
+        }
+        // Every strip is assigned again now that its target exists, so it shows the fallback image
+        // until it has been drawn.
+        for (strip in stripList) {
+            strip.index = -1
+            strip.ready = false
+            strip.coverView.visibility = INVISIBLE
+        }
+    }
+
     private fun attachTarget() {
+        if (scrollView != null) {
+            for (strip in stripList) {
+                attachStrip(strip)
+            }
+            return
+        }
         val target = this.target ?: return
         if (attached) {
             return
@@ -950,6 +1487,12 @@ class PAGXView @JvmOverloads constructor(
     }
 
     private fun detachTarget() {
+        if (scrollView != null) {
+            for (strip in stripList) {
+                detachStrip(strip)
+            }
+            return
+        }
         if (!attached) {
             return
         }
@@ -958,21 +1501,47 @@ class PAGXView @JvmOverloads constructor(
     }
 
     private fun updateDisplay() {
-        val target = this.target ?: return
         val spec = this.spec ?: return
         if (spec.size.width <= 0 || width <= 0) {
             return
         }
         val density = resources.displayMetrics.density
         val scale = width.toFloat() / density / spec.size.width
-        displayZoom = scale * density
+        val zoom = scale * density
+        val zoomChanged = zoom != displayZoom
+        displayZoom = zoom
         displayOffsetX = 0f
         displayOffsetY = 0f
-        target.setDisplay(displayZoom, displayOffsetX, displayOffsetY, RENDER_MODE_PARTIAL)
+        if (scrollView != null) {
+            if (!zoomChanged) {
+                return
+            }
+            // The strips are rebuilt at the new zoom, so they show the fallback image until they
+            // have been drawn again.
+            for (strip in stripList) {
+                if (strip.index < 0) {
+                    continue
+                }
+                strip.ready = false
+                strip.coverView.visibility = VISIBLE
+                strip.target?.setDisplay(displayZoom, 0f, strip.offsetY, RENDER_MODE_DIRECT)
+            }
+            return
+        }
+        target?.setDisplay(displayZoom, displayOffsetX, displayOffsetY, RENDER_MODE_PARTIAL)
     }
 
     private fun releaseLoadedScene() {
         attached = false
+        for (strip in stripList) {
+            strip.target?.release()
+            strip.target = null
+            strip.attached = false
+            strip.ready = false
+            strip.index = -1
+            strip.offsetY = 0f
+            strip.coverView.visibility = INVISIBLE
+        }
         target?.release()
         target = null
         scene?.release()
@@ -1062,7 +1631,7 @@ class PAGXView @JvmOverloads constructor(
         return (context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
     }
 
-    private fun drawSlots(bitmap: Bitmap) {
+    private fun drawSlots(bitmap: Bitmap, contentTop: Int) {
         if (slotViews.isEmpty()) {
             return
         }
@@ -1072,7 +1641,7 @@ class PAGXView @JvmOverloads constructor(
                 continue
             }
             val save = canvas.save()
-            canvas.translate(view.left.toFloat(), view.top.toFloat())
+            canvas.translate(view.left.toFloat(), (view.top - contentTop).toFloat())
             view.draw(canvas)
             canvas.restoreToCount(save)
         }

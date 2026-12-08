@@ -58,6 +58,19 @@ PAG_API @interface PAGXRenderTarget : NSObject
                offsetY:(float)offsetY
             renderMode:(int)renderMode;
 
+/**
+ * Decides whether this target advances the scene it draws. Several targets may draw one scene into
+ * different windows; only one of them may advance its timelines, the others follow the frames it
+ * drives.
+ */
+- (void)setAdvancesScene:(BOOL)advances;
+
+/**
+ * Tells the target which other targets draw the same scene, so that one frame draws all of them
+ * from a single content change. Only meaningful on the target that advances the scene.
+ */
+- (void)setSiblingTargets:(NSArray<PAGXRenderTarget*>*)targets;
+
 - (void)setPlaying:(BOOL)playing;
 
 - (void)setProgress:(double)progress;
@@ -67,6 +80,15 @@ PAG_API @interface PAGXRenderTarget : NSObject
  * query could not be completed.
  */
 - (CGRect)globalLayoutBoundsOfLayer:(PAGXRoleLayer*)layer;
+
+/**
+ * Returns the layer's layout rectangle as it appears with the given display transform, without
+ * changing the transform of the window this target draws into.
+ */
+- (CGRect)globalLayoutBoundsOfLayer:(PAGXRoleLayer*)layer
+                               zoom:(float)zoom
+                            offsetX:(float)offsetX
+                            offsetY:(float)offsetY;
 
 /**
  * Returns the top-most hotspot layer under the given surface point, or nil if there is none or
@@ -85,7 +107,22 @@ PAG_API @interface PAGXRenderTarget : NSObject
  */
 - (nullable UIImage*)snapshotWithSize:(CGSize)size;
 
+/**
+ * Renders the scene offscreen at the given size with the given display transform, without changing
+ * the transform of the window this target draws into.
+ */
+- (nullable UIImage*)snapshotWithSize:(CGSize)size
+                                 zoom:(float)zoom
+                              offsetX:(float)offsetX
+                              offsetY:(float)offsetY;
+
 - (void)setFirstFrameHandler:(nullable void (^)(void))handler;
+
+/**
+ * Called on the main queue after the target has drawn the window it was asked to redraw, for
+ * example after its display transform changed.
+ */
+- (void)setDrawHandler:(nullable void (^)(void))handler;
 
 - (void)releaseTarget;
 

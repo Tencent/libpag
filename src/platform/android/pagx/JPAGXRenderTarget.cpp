@@ -59,6 +59,53 @@ PAGRenderMode ToRenderMode(int renderMode) {
   }
 }
 
+/**
+ * Writes the display state of the target into the scene. Several targets may draw the same scene
+ * into different windows, so every draw and every query applies its own state first instead of
+ * relying on whatever another target left behind.
+ */
+void ApplyDisplay(pagx::PAGXRenderTargetHandle* handle) {
+  if (handle == nullptr || handle->scene == nullptr || !handle->hasDisplay) {
+    return;
+  }
+  auto options = handle->scene->getDisplayOptions();
+  if (options == nullptr) {
+    return;
+  }
+  options->setZoomScale(handle->zoom);
+  options->setContentOffset(handle->offsetX, handle->offsetY);
+  options->setRenderMode(pagx::ToRenderMode(handle->renderMode));
+}
+
+/**
+ * Renders the scene into an offscreen surface of the given size and returns the pixels as an
+ * android.graphics.Bitmap, or nullptr when rendering fails.
+ */
+jobject SnapshotScene(JNIEnv* env, const std::shared_ptr<PAGScene>& scene, int width, int height) {
+  auto surface = PAGSurface::MakeOffscreen(width, height);
+  if (surface == nullptr) {
+    return nullptr;
+  }
+  if (!scene->draw(surface)) {
+    return nullptr;
+  }
+  auto bitmap = MakeBitmapObject(env, width, height);
+  if (bitmap == nullptr) {
+    return nullptr;
+  }
+  void* pixels = nullptr;
+  if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != 0 || pixels == nullptr) {
+    return nullptr;
+  }
+  auto rowBytes = static_cast<size_t>(width) * 4;
+  auto success = surface->readPixels(pixels, rowBytes);
+  AndroidBitmap_unlockPixels(env, bitmap);
+  if (!success) {
+    return nullptr;
+  }
+  return bitmap;
+}
+
 }  // namespace
 
 }  // namespace pagx
@@ -115,6 +162,7 @@ PAG_API void JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeAttachSurface(
   handle->surface = surface;
   handle->drawable = drawable;
   handle->needsDraw = true;
+  handle->drawPending = true;
   handle->firstFrameDelivered = false;
 }
 
@@ -128,6 +176,7 @@ PAG_API void JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeResize(JNIEnv*,
   auto windowDrawable = std::static_pointer_cast<pagx::WindowDrawable>(handle->drawable);
   windowDrawable->resize(width, height);
   handle->needsDraw = true;
+  handle->drawPending = true;
 }
 
 PAG_API void JNICALL
@@ -162,13 +211,28 @@ PAG_API void JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeSetDisplay(
   if (handle == nullptr || handle->scene == nullptr) {
     return;
   }
-  auto options = handle->scene->getDisplayOptions();
-  if (options == nullptr) {
+  handle->zoom = zoom;
+  handle->offsetX = offsetX;
+  handle->offsetY = offsetY;
+  handle->renderMode = renderMode;
+  handle->hasDisplay = true;
+  pagx::ApplyDisplay(handle);
+  handle->needsDraw = true;
+  handle->drawPending = true;
+}
+
+PAG_API void JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeSetAdvancesScene(
+    JNIEnv*, jclass, jlong nativeContext, jboolean advances) {
+  auto handle = reinterpret_cast<pagx::PAGXRenderTargetHandle*>(nativeContext);
+  if (handle == nullptr) {
     return;
   }
-  options->setZoomScale(zoom);
-  options->setContentOffset(offsetX, offsetY);
-  options->setRenderMode(pagx::ToRenderMode(renderMode));
+  handle->advances = advances == JNI_TRUE;
+  if (!handle->advances) {
+    // Only the target that advances the scene owns its clock; the others follow the frames the
+    // render thread runs for it.
+    handle->playing = false;
+  }
 }
 
 PAG_API void JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeSetPlaying(JNIEnv*, jclass,
@@ -207,7 +271,33 @@ PAG_API jobject JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeGlobalLayout
       layerHandle->layer == nullptr) {
     return nullptr;
   }
+  pagx::ApplyDisplay(handle);
   auto rect = handle->scene->getGlobalLayoutBounds(layerHandle->layer);
+  return pag::MakeRectFObject(env, rect.x, rect.y, rect.width, rect.height);
+}
+
+PAG_API jobject JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeGlobalLayoutBoundsWithDisplay(
+    JNIEnv* env, jclass, jlong nativeContext, jlong layerContext, jfloat zoom, jfloat offsetX,
+    jfloat offsetY) {
+  auto handle = reinterpret_cast<pagx::PAGXRenderTargetHandle*>(nativeContext);
+  auto layerHandle = reinterpret_cast<pagx::PAGXRoleLayerHandle*>(layerContext);
+  if (handle == nullptr || handle->scene == nullptr || layerHandle == nullptr ||
+      layerHandle->layer == nullptr) {
+    return nullptr;
+  }
+  auto options = handle->scene->getDisplayOptions();
+  if (options == nullptr) {
+    return nullptr;
+  }
+  auto previousZoom = options->getZoomScale();
+  auto previousOffset = options->getContentOffset();
+  auto previousMode = options->getRenderMode();
+  options->setZoomScale(zoom);
+  options->setContentOffset(offsetX, offsetY);
+  auto rect = handle->scene->getGlobalLayoutBounds(layerHandle->layer);
+  options->setZoomScale(previousZoom);
+  options->setContentOffset(previousOffset.x, previousOffset.y);
+  options->setRenderMode(previousMode);
   return pag::MakeRectFObject(env, rect.x, rect.y, rect.width, rect.height);
 }
 
@@ -217,6 +307,7 @@ PAG_API jobject JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeHitTestHotsp
   if (handle == nullptr || handle->scene == nullptr) {
     return nullptr;
   }
+  pagx::ApplyDisplay(handle);
   auto layer = handle->scene->hitTestHotspot(x, y);
   return pagx::MakePAGXRoleLayerObject(env, layer);
 }
@@ -240,33 +331,35 @@ PAG_API jobject JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeSnapshot(JNI
   if (handle == nullptr || handle->scene == nullptr || width <= 0 || height <= 0) {
     return nullptr;
   }
-  auto surface = pagx::PAGSurface::MakeOffscreen(width, height);
-  if (surface == nullptr) {
+  pagx::ApplyDisplay(handle);
+  return pagx::SnapshotScene(env, handle->scene, width, height);
+}
+
+PAG_API jobject JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeSnapshotWithDisplay(
+    JNIEnv* env, jclass, jlong nativeContext, jint width, jint height, jfloat zoom, jfloat offsetX,
+    jfloat offsetY) {
+  auto handle = reinterpret_cast<pagx::PAGXRenderTargetHandle*>(nativeContext);
+  if (handle == nullptr || handle->scene == nullptr || width <= 0 || height <= 0) {
     return nullptr;
   }
-  if (!handle->scene->draw(surface)) {
+  auto options = handle->scene->getDisplayOptions();
+  if (options == nullptr) {
     return nullptr;
   }
-  auto bitmap = pagx::MakeBitmapObject(env, width, height);
-  if (bitmap == nullptr) {
-    return nullptr;
-  }
-  void* pixels = nullptr;
-  if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != 0 || pixels == nullptr) {
-    return nullptr;
-  }
-  auto rowBytes = static_cast<size_t>(width) * 4;
-  auto success = surface->readPixels(pixels, rowBytes);
-  AndroidBitmap_unlockPixels(env, bitmap);
-  if (!success) {
-    return nullptr;
-  }
+  auto previousZoom = options->getZoomScale();
+  auto previousOffset = options->getContentOffset();
+  auto previousMode = options->getRenderMode();
+  options->setZoomScale(zoom);
+  options->setContentOffset(offsetX, offsetY);
+  auto bitmap = pagx::SnapshotScene(env, handle->scene, width, height);
+  options->setZoomScale(previousZoom);
+  options->setContentOffset(previousOffset.x, previousOffset.y);
+  options->setRenderMode(previousMode);
   return bitmap;
 }
 
-PAG_API jint JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeOnFrame(JNIEnv*, jclass,
-                                                                         jlong nativeContext,
-                                                                         jlong deltaMicroseconds) {
+PAG_API jint JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeBeginFrame(
+    JNIEnv*, jclass, jlong nativeContext, jlong deltaMicroseconds) {
   auto handle = reinterpret_cast<pagx::PAGXRenderTargetHandle*>(nativeContext);
   if (handle == nullptr || handle->scene == nullptr) {
     return 0;
@@ -276,7 +369,8 @@ PAG_API jint JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeOnFrame(JNIEnv*
   if (handle->surface == nullptr) {
     return 0;
   }
-  if (handle->playing) {
+  int result = 0;
+  if (handle->advances && handle->playing) {
     // PAGScene::advanceAndApply() only drives the animations that play automatically inside
     // compositions; the top-level default timeline has to be advanced by its host. It runs first
     // because the scene derives its time-locked mounts from the default timeline's clock.
@@ -287,14 +381,32 @@ PAG_API jint JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeOnFrame(JNIEnv*
       timeline->advanceAndApply(scaled);
     }
     handle->scene->advanceAndApply(deltaMicroseconds);
+    result |= 2;
+  }
+  // The change flag is sampled before any target draws, so every window of the same scene sees the
+  // same content change even though the first draw clears it.
+  handle->frameContentChanged = handle->scene->hasContentChanged();
+  return result;
+}
+
+PAG_API jint JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeDrawFrame(JNIEnv*, jclass,
+                                                                           jlong nativeContext) {
+  auto handle = reinterpret_cast<pagx::PAGXRenderTargetHandle*>(nativeContext);
+  if (handle == nullptr || handle->scene == nullptr || handle->surface == nullptr) {
+    return 0;
   }
   int result = 0;
   auto windowDrawable = std::static_pointer_cast<pagx::WindowDrawable>(handle->drawable);
   auto needsRedraw = windowDrawable != nullptr && windowDrawable->consumeRedraw();
-  if (handle->needsDraw || needsRedraw || handle->scene->hasContentChanged()) {
+  if (handle->needsDraw || needsRedraw || handle->frameContentChanged) {
+    pagx::ApplyDisplay(handle);
     if (handle->scene->draw(handle->surface)) {
       handle->needsDraw = false;
       handle->drawCount++;
+      if (handle->drawPending) {
+        handle->drawPending = false;
+        result |= 8;
+      }
       if (!handle->firstFrameDelivered) {
         handle->firstFrameDelivered = true;
         result |= 1;
@@ -308,9 +420,7 @@ PAG_API jint JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeOnFrame(JNIEnv*
       }
     }
   }
-  if (handle->playing) {
-    result |= 2;
-  }
+  handle->frameContentChanged = false;
   return result;
 }
 

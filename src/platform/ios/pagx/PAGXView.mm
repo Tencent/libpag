@@ -30,6 +30,7 @@
 namespace {
 
 constexpr int RenderModePartial = 1;
+constexpr int RenderModeDirect = 0;
 
 NSURL* ResolveResource(NSString* name, NSString* subdirectory, NSBundle* bundle) {
   NSBundle* resolved = bundle != nil ? bundle : [NSBundle mainBundle];
@@ -74,10 +75,12 @@ NSString* ActionNameOf(NSString* hotspotId) {
  * A CAMetalLayer that keeps the last drawable handed to tgfx so the tests can read the presented
  * frame back.
  */
+@implementation PAGXStripInfo
+@end
+
 @interface PAGXViewMetalLayer : CAMetalLayer
 @property(nonatomic, strong) id<CAMetalDrawable> lastDrawable;
 @end
-
 @implementation PAGXViewMetalLayer
 
 - (id<CAMetalDrawable>)nextDrawable {
@@ -95,6 +98,98 @@ NSString* ActionNameOf(NSString* hotspotId) {
 
 + (Class)layerClass {
   return [PAGXViewMetalLayer class];
+}
+
+@end
+
+/**
+ * Draws the part of the fallback image that belongs to one strip while the strip waits for its
+ * redraw.
+ */
+@interface PAGXFallbackCoverView : UIView
+@property(nonatomic, strong) NSArray<PAGXFallbackSlice*>* slices;
+@property(nonatomic, strong) NSArray* images;
+@property(nonatomic) CGFloat pointScale;
+@property(nonatomic) CGFloat contentTop;
+@end
+
+@implementation PAGXFallbackCoverView
+
+- (void)drawRect:(CGRect)rect {
+  CGContextRef context = UIGraphicsGetCurrentContext();
+  CGContextSaveGState(context);
+  CGContextClipToRect(context, self.bounds);
+  for (NSUInteger index = 0; index < self.slices.count && index < self.images.count; index++) {
+    id image = self.images[index];
+    if (image == [NSNull null]) {
+      continue;
+    }
+    CGRect slice = self.slices[index].rect;
+    CGRect destination = CGRectMake(
+        slice.origin.x * self.pointScale, slice.origin.y * self.pointScale - self.contentTop,
+        slice.size.width * self.pointScale, slice.size.height * self.pointScale);
+    [(UIImage*)image drawInRect:destination];
+  }
+  CGContextRestoreGState(context);
+}
+
+@end
+
+/**
+ * One strip render surface of a scroll island. The strip draws the window of the content its index
+ * stands for and is covered by the fallback image until that window has been drawn.
+ */
+@interface PAGXStrip : NSObject
+@property(nonatomic, strong) PAGXViewRenderView* renderView;
+@property(nonatomic, strong) PAGXFallbackCoverView* coverView;
+@property(nonatomic, strong, nullable) PAGXRenderTarget* target;
+@property(nonatomic) NSInteger index;
+@property(nonatomic) BOOL ready;
+@property(nonatomic) BOOL attached;
+@property(nonatomic) float offsetY;
+@end
+
+@implementation PAGXStrip
+@end
+
+/**
+ * The platform scroll container of a scroll island. Its content view holds the strips, the slot
+ * views and the fallback image, so they all move with the same frame. Touches are reported to the
+ * owner for hotspot recognition and then handed to UIKit so the container keeps scrolling.
+ */
+@interface PAGXScrollView : UIScrollView
+@property(nonatomic, weak) PAGXView* owner;
+@end
+
+@implementation PAGXScrollView
+
+- (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+  UITouch* touch = [touches anyObject];
+  if (touch != nil) {
+    [self.owner testTouchBeganAtPoint:[touch locationInView:self] timestamp:touch.timestamp];
+  }
+  [super touchesBegan:touches withEvent:event];
+}
+
+- (void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+  UITouch* touch = [touches anyObject];
+  if (touch != nil) {
+    [self.owner testTouchMovedToPoint:[touch locationInView:self] timestamp:touch.timestamp];
+  }
+  [super touchesMoved:touches withEvent:event];
+}
+
+- (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+  UITouch* touch = [touches anyObject];
+  if (touch != nil) {
+    [self.owner testTouchEndedAtPoint:[touch locationInView:self] timestamp:touch.timestamp];
+  }
+  [super touchesEnded:touches withEvent:event];
+}
+
+- (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+  [self.owner testTouchCancelled];
+  [super touchesCancelled:touches withEvent:event];
 }
 
 @end
@@ -144,6 +239,12 @@ NSString* ActionNameOf(NSString* hotspotId) {
   BOOL _gestureCancelled;
   CGPoint _downPoint;
   NSTimeInterval _downTimestamp;
+  PAGXScrollView* _scrollView;
+  UIView* _contentView;
+  NSMutableArray<PAGXStrip*>* _strips;
+  NSMutableArray* _fallbackImages;
+  NSInteger _scrollDirection;
+  CGFloat _lastContentOffsetY;
 }
 
 @property(nonatomic, strong, nullable) PAGXScene* scene;
@@ -201,6 +302,8 @@ static NSNumber* _testFreezeProgress = nil;
 
 - (void)commonInit {
   _fallbackViews = [NSMutableArray array];
+  _fallbackImages = [NSMutableArray array];
+  _strips = [NSMutableArray array];
   _slotViews = [NSMutableDictionary dictionary];
   _resolvedSlotRects = [NSMutableDictionary dictionary];
   _warnedSlots = [NSMutableSet set];
@@ -228,9 +331,73 @@ static NSNumber* _testFreezeProgress = nil;
 
 - (void)dealloc {
   [[NSNotificationCenter defaultCenter] removeObserver:self];
+  for (PAGXStrip* strip in _strips) {
+    [strip.target detach];
+    [strip.target releaseTarget];
+  }
   [_target detach];
   [_target releaseTarget];
   [_scene releaseScene];
+}
+
+/**
+ * Builds the view tree the island needs. A scroll island gets a platform scroll container with a
+ * content view that holds the strips, the slot views and the fallback image, so all of them move
+ * with the same frame; every other island keeps a single render surface on the view.
+ */
+- (void)setupStructureForSpec:(PAGXSpec*)spec {
+  BOOL wantsScroll = spec != nil && spec.scroll == PAGXScrollVertical;
+  if (wantsScroll && _scrollView == nil) {
+    PAGXScrollView* scroll = [[PAGXScrollView alloc] initWithFrame:self.bounds];
+    scroll.owner = self;
+    scroll.delegate = (id<UIScrollViewDelegate>)self;
+    scroll.delaysContentTouches = NO;
+    scroll.showsVerticalScrollIndicator = YES;
+    scroll.backgroundColor = [UIColor clearColor];
+    // The host owns the blank space around the content through contentInsets, so UIKit must not
+    // add the safe area on top of it.
+    scroll.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+    scroll.contentInset = _contentInsets;
+    UIView* content = [[UIView alloc] initWithFrame:CGRectZero];
+    [scroll addSubview:content];
+    [self addSubview:scroll];
+    _scrollView = scroll;
+    _contentView = content;
+    for (NSInteger slot = 0; slot < 3; slot++) {
+      PAGXViewRenderView* renderView = [[PAGXViewRenderView alloc] initWithFrame:CGRectZero];
+      renderView.userInteractionEnabled = NO;
+      PAGXViewMetalLayer* stripLayer = (PAGXViewMetalLayer*)renderView.layer;
+      stripLayer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+      stripLayer.framebufferOnly = NO;
+      stripLayer.opaque = NO;
+      PAGXFallbackCoverView* cover = [[PAGXFallbackCoverView alloc] initWithFrame:CGRectZero];
+      cover.userInteractionEnabled = NO;
+      cover.backgroundColor = [UIColor clearColor];
+      cover.hidden = YES;
+      PAGXStrip* strip = [[PAGXStrip alloc] init];
+      strip.renderView = renderView;
+      strip.coverView = cover;
+      strip.index = -1;
+      renderView.hidden = YES;
+      [content addSubview:renderView];
+      [content addSubview:cover];
+      [_strips addObject:strip];
+    }
+  } else if (!wantsScroll && _scrollView != nil) {
+    for (PAGXStrip* strip in _strips) {
+      [strip.target detach];
+      [strip.target releaseTarget];
+      strip.target = nil;
+    }
+    [_strips removeAllObjects];
+    [_scrollView removeFromSuperview];
+    _scrollView = nil;
+    _contentView = nil;
+  }
+  if (!wantsScroll && _renderView.superview == nil) {
+    [self addSubview:_renderView];
+  }
+  _renderView.hidden = wantsScroll;
 }
 
 - (void)setSpec:(PAGXSpec*)spec {
@@ -242,6 +409,7 @@ static NSNumber* _testFreezeProgress = nil;
   [self releaseLoadedScene];
   _firstFrameDelivered = NO;
   _degraded = NO;
+  [self setupStructureForSpec:spec];
   if (spec == nil) {
     [self buildFallback:spec];
     [self invalidateIntrinsicContentSize];
@@ -304,28 +472,83 @@ static NSNumber* _testFreezeProgress = nil;
   }
   [self applyTheme];
 
-  PAGXRenderTarget* target = [[PAGXRenderTarget alloc] initWithScene:scene];
-  self.target = target;
-  __weak PAGXView* weakSelf = self;
-  [target setFirstFrameHandler:^{
-    [weakSelf handleFirstFrame];
-  }];
+  if (_scrollView != nil) {
+    [self createStripTargets:scene];
+  } else {
+    PAGXRenderTarget* target = [[PAGXRenderTarget alloc] initWithScene:scene];
+    self.target = target;
+    __weak PAGXView* weakSelf = self;
+    [target setFirstFrameHandler:^{
+      [weakSelf handleFirstFrame];
+    }];
+  }
   [self resolveSlotRects];
   [self refreshAccessibility];
+  PAGXRenderTarget* driver = [self queryTarget];
   NSNumber* freeze = [PAGXView testFreezeProgress];
   if (freeze != nil) {
-    [target setPlaying:NO];
-    [target setProgress:freeze.doubleValue];
+    [driver setPlaying:NO];
+    [driver setProgress:freeze.doubleValue];
   } else {
     // The render target starts playing on its own when the asset declares a default timeline;
     // only an explicit play or pause overrides that.
     if (_playbackRequested != nil) {
-      [target setPlaying:_playbackRequested.boolValue];
+      [driver setPlaying:_playbackRequested.boolValue];
     }
-    [target setProgress:self.progress];
+    [driver setProgress:self.progress];
   }
   [self setNeedsLayout];
   [self layoutIfNeeded];
+  [self updateStrips];
+}
+
+/**
+ * Creates one render target per strip. The first strip owns the clock of the scene and drives the
+ * frames; the others follow those frames and draw the same content into their own windows.
+ */
+- (void)createStripTargets:(PAGXScene*)scene {
+  NSMutableArray<PAGXRenderTarget*>* targets = [NSMutableArray array];
+  for (NSUInteger slot = 0; slot < _strips.count; slot++) {
+    PAGXStrip* strip = _strips[slot];
+    PAGXRenderTarget* target = [[PAGXRenderTarget alloc] initWithScene:scene];
+    strip.target = target;
+    __weak PAGXView* weakSelf = self;
+    [target setFirstFrameHandler:^{
+      [weakSelf handleFirstFrame];
+    }];
+    if (slot != 0) {
+      [target setAdvancesScene:NO];
+    }
+    [targets addObject:target];
+  }
+  [targets.firstObject setSiblingTargets:targets];
+  // Every strip is assigned again now that its target exists, so it shows the fallback image until
+  // it has been drawn.
+  for (PAGXStrip* strip in _strips) {
+    strip.index = -1;
+    strip.ready = NO;
+    strip.coverView.hidden = YES;
+  }
+}
+
+/**
+ * The target that owns the clock of the scene: the single render surface of a non-scrolling island,
+ * or the first strip of a scroll island.
+ */
+- (PAGXRenderTarget*)queryTarget {
+  if (self.target != nil) {
+    return self.target;
+  }
+  return _strips.firstObject.target;
+}
+
+/**
+ * The content offset that sits at the top of the view, in points. Zero for other islands. UIKit
+ * does not add the safe area to the insets of this scroll view, so the scroll offset is the
+ * content offset at the top of the view.
+ */
+- (CGFloat)contentTop {
+  return _scrollView != nil ? _scrollView.contentOffset.y : 0;
 }
 
 - (void)layoutSubviews {
@@ -335,6 +558,34 @@ static NSNumber* _testFreezeProgress = nil;
     return;
   }
   CGFloat scale = self.bounds.size.width / spec.size.width;
+  if (_scrollView != nil) {
+    CGFloat contentHeight = spec.size.height * scale;
+    _scrollView.frame = self.bounds;
+    _scrollView.contentSize = CGSizeMake(self.bounds.size.width, contentHeight);
+    _contentView.frame = CGRectMake(0, 0, self.bounds.size.width, contentHeight);
+    for (NSUInteger index = 0; index < self.fallbackViews.count && index < spec.fallback.count;
+         index++) {
+      PAGXFallbackSlice* slice = spec.fallback[index];
+      UIImageView* view = self.fallbackViews[index];
+      view.frame = CGRectMake(slice.rect.origin.x * scale, slice.rect.origin.y * scale,
+                              slice.rect.size.width * scale, slice.rect.size.height * scale);
+    }
+    for (NSString* name in self.slotViews) {
+      UIView* view = self.slotViews[name];
+      CGRect rect = [self slotIslandRectNamed:name];
+      if (CGRectIsNull(rect)) {
+        view.hidden = YES;
+        continue;
+      }
+      view.hidden = NO;
+      view.frame = CGRectMake(rect.origin.x * scale, rect.origin.y * scale, rect.size.width * scale,
+                              rect.size.height * scale);
+    }
+    [self updateDisplay];
+    [self updateStrips];
+    [self refreshAccessibility];
+    return;
+  }
   for (NSUInteger index = 0; index < self.fallbackViews.count && index < spec.fallback.count;
        index++) {
     PAGXFallbackSlice* slice = spec.fallback[index];
@@ -380,6 +631,10 @@ static NSNumber* _testFreezeProgress = nil;
   if (spec == nil || spec.size.width <= 0 || width <= 0) {
     return CGSizeMake(UIViewNoIntrinsicMetric, UIViewNoIntrinsicMetric);
   }
+  if (spec.scroll == PAGXScrollVertical) {
+    // The size of a scroll island comes from its parent.
+    return CGSizeMake(UIViewNoIntrinsicMetric, UIViewNoIntrinsicMetric);
+  }
   return CGSizeMake(UIViewNoIntrinsicMetric, spec.size.height * width / spec.size.width);
 }
 
@@ -388,22 +643,232 @@ static NSNumber* _testFreezeProgress = nil;
   if (spec == nil || spec.size.width <= 0) {
     return CGSizeMake(size.width, 0);
   }
+  if (spec.scroll == PAGXScrollVertical) {
+    return size;
+  }
   return CGSizeMake(size.width, spec.size.height * size.width / spec.size.width);
 }
 
 - (void)updateDisplay {
   PAGXSpec* spec = self.spec;
-  if (self.target == nil || spec == nil || spec.size.width <= 0 || self.bounds.size.width <= 0) {
+  if (spec == nil || spec.size.width <= 0 || self.bounds.size.width <= 0) {
     return;
   }
   CGFloat scale = self.bounds.size.width / spec.size.width;
-  _displayZoom = static_cast<float>(scale * self.contentScaleFactor);
+  float zoom = static_cast<float>(scale * self.contentScaleFactor);
+  BOOL zoomChanged = zoom != _displayZoom;
+  _displayZoom = zoom;
   _displayOffsetX = 0;
   _displayOffsetY = 0;
+  if (_scrollView != nil) {
+    if (!zoomChanged) {
+      return;
+    }
+    // The strips are rebuilt at the new zoom, so they show the fallback image until they have
+    // been drawn again.
+    for (PAGXStrip* strip in _strips) {
+      if (strip.index < 0 || strip.target == nil) {
+        continue;
+      }
+      strip.ready = NO;
+      strip.coverView.hidden = NO;
+      [strip.target setDisplayZoom:_displayZoom
+                           offsetX:0
+                           offsetY:strip.offsetY
+                        renderMode:RenderModeDirect];
+    }
+    return;
+  }
+  if (self.target == nil) {
+    return;
+  }
   [self.target setDisplayZoom:_displayZoom
                       offsetX:_displayOffsetX
                       offsetY:_displayOffsetY
                    renderMode:RenderModePartial];
+}
+
+/**
+ * Keeps the strips that intersect the visible area alive, plus the next one in the direction of the
+ * scroll, and recycles the others into the windows that are missing. A recycled strip is covered by
+ * the fallback image until it has been drawn at its new window.
+ */
+- (void)updateStrips {
+  PAGXSpec* spec = self.spec;
+  if (spec == nil || _contentView == nil) {
+    return;
+  }
+  [self updateDisplay];
+  CGFloat width = self.bounds.size.width;
+  CGFloat height = self.bounds.size.height;
+  if (width <= 0 || height <= 0) {
+    return;
+  }
+  CGFloat scale = width / spec.size.width;
+  CGFloat contentHeight = spec.size.height * scale;
+  CGFloat stripHeight = height;
+  NSInteger stripCount = static_cast<NSInteger>(ceil(contentHeight / stripHeight));
+  CGFloat contentTop = [self contentTop];
+  CGFloat visibleTop = contentTop > 0 ? contentTop : 0;
+  CGFloat visibleBottom = contentTop + stripHeight;
+  if (visibleBottom > contentHeight) {
+    visibleBottom = contentHeight;
+  }
+  if (visibleBottom <= visibleTop) {
+    return;
+  }
+  NSInteger first = static_cast<NSInteger>(floor(visibleTop / stripHeight));
+  NSInteger last = static_cast<NSInteger>(floor((visibleBottom - 1) / stripHeight));
+  if (last < first) {
+    last = first;
+  }
+  NSMutableArray<NSNumber*>* needed = [NSMutableArray array];
+  NSInteger lastNeeded = last < stripCount - 1 ? last : stripCount - 1;
+  for (NSInteger index = first; index <= lastNeeded; index++) {
+    [needed addObject:@(index)];
+  }
+  if (_scrollDirection > 0 && last + 1 <= stripCount - 1) {
+    [needed addObject:@(last + 1)];
+  } else if (_scrollDirection < 0 && first - 1 >= 0) {
+    [needed addObject:@(first - 1)];
+  }
+  NSMutableSet<NSNumber*>* assigned = [NSMutableSet set];
+  NSMutableArray<PAGXStrip*>* free = [NSMutableArray array];
+  for (PAGXStrip* strip in _strips) {
+    NSNumber* index = @(strip.index);
+    if (strip.index >= 0 && [needed containsObject:index] && ![assigned containsObject:index]) {
+      [assigned addObject:index];
+    } else {
+      [free addObject:strip];
+    }
+  }
+  for (NSNumber* index in needed) {
+    if ([assigned containsObject:index]) {
+      continue;
+    }
+    PAGXStrip* strip = free.firstObject;
+    if (strip == nil) {
+      break;
+    }
+    [free removeObjectAtIndex:0];
+    [self assignStrip:strip
+                index:index.integerValue
+          stripHeight:stripHeight
+        contentHeight:contentHeight];
+  }
+  // The strip that owns the clock has to stay attached, so it takes over a window when it would
+  // otherwise be left without one.
+  PAGXStrip* driver = _strips.firstObject;
+  if (driver != nil && driver.index < 0 && needed.count > 0) {
+    NSNumber* window = needed.lastObject;
+    PAGXStrip* holder = nil;
+    for (PAGXStrip* candidate in _strips) {
+      if (candidate != driver && candidate.index == window.integerValue) {
+        holder = candidate;
+        break;
+      }
+    }
+    if (holder != nil) {
+      holder.index = -1;
+      holder.ready = NO;
+      holder.coverView.hidden = YES;
+      [self detachStrip:holder];
+      [self assignStrip:driver
+                  index:window.integerValue
+            stripHeight:stripHeight
+          contentHeight:contentHeight];
+    }
+  }
+  // A strip that is not assigned to a window stays out of the content, so it neither covers it nor
+  // keeps a render surface alive.
+  for (PAGXStrip* strip in _strips) {
+    BOOL assignedToWindow = strip.index >= 0;
+    strip.renderView.hidden = !assignedToWindow;
+    if (!assignedToWindow) {
+      strip.coverView.hidden = YES;
+      [self detachStrip:strip];
+    }
+  }
+}
+
+- (void)assignStrip:(PAGXStrip*)strip
+              index:(NSInteger)index
+        stripHeight:(CGFloat)stripHeight
+      contentHeight:(CGFloat)contentHeight {
+  PAGXSpec* spec = self.spec;
+  CGFloat top = index * stripHeight;
+  CGFloat stripSize = contentHeight - top;
+  if (stripSize > stripHeight) {
+    stripSize = stripHeight;
+  }
+  if (stripSize < 1) {
+    stripSize = 1;
+  }
+  strip.index = index;
+  strip.ready = NO;
+  strip.offsetY = static_cast<float>(-top);
+  CGRect frame = CGRectMake(0, top, self.bounds.size.width, stripSize);
+  strip.renderView.frame = frame;
+  strip.coverView.frame = frame;
+  strip.coverView.contentTop = top;
+  strip.coverView.pointScale = self.bounds.size.width / spec.size.width;
+  strip.coverView.hidden = NO;
+  [strip.coverView setNeedsDisplay];
+  CGFloat screenScale = self.contentScaleFactor;
+  strip.renderView.layer.contentsScale = screenScale;
+  PAGXViewMetalLayer* layer = (PAGXViewMetalLayer*)strip.renderView.layer;
+  CGSize drawableSize = CGSizeMake(frame.size.width * screenScale, frame.size.height * screenScale);
+  layer.drawableSize = drawableSize;
+  PAGXRenderTarget* target = strip.target;
+  if (target == nil) {
+    return;
+  }
+  if (strip.attached) {
+    [target resize:drawableSize];
+  }
+  __weak PAGXView* weakSelf = self;
+  NSInteger assignedIndex = index;
+  [target setDrawHandler:^{
+    [weakSelf strip:strip didDrawIndex:assignedIndex];
+  }];
+  [target setDisplayZoom:_displayZoom offsetX:0 offsetY:strip.offsetY renderMode:RenderModeDirect];
+  [self attachStrip:strip];
+}
+
+- (void)strip:(PAGXStrip*)strip didDrawIndex:(NSInteger)index {
+  if (strip.index != index) {
+    return;
+  }
+  strip.ready = YES;
+  strip.coverView.hidden = YES;
+}
+
+- (void)attachStrip:(PAGXStrip*)strip {
+  PAGXRenderTarget* target = strip.target;
+  if (target == nil || strip.attached || strip.index < 0) {
+    return;
+  }
+  strip.attached = YES;
+  [target attachMetalLayer:(CAMetalLayer*)strip.renderView.layer];
+}
+
+- (void)detachStrip:(PAGXStrip*)strip {
+  if (!strip.attached) {
+    return;
+  }
+  strip.attached = NO;
+  [strip.target detach];
+}
+
+- (void)scrollViewDidScroll:(UIScrollView*)scrollView {
+  CGFloat offset = scrollView.contentOffset.y;
+  if (offset > _lastContentOffsetY) {
+    _scrollDirection = 1;
+  } else if (offset < _lastContentOffsetY) {
+    _scrollDirection = -1;
+  }
+  _lastContentOffsetY = offset;
+  [self updateStrips];
 }
 
 - (void)buildFallback:(PAGXSpec*)spec {
@@ -411,6 +876,8 @@ static NSNumber* _testFreezeProgress = nil;
     [view removeFromSuperview];
   }
   [self.fallbackViews removeAllObjects];
+  [_fallbackImages removeAllObjects];
+  NSUInteger insertIndex = 0;
   for (PAGXFallbackSlice* slice in spec.fallback) {
     NSURL* url = ResolveResource(slice.resource, spec.subdirectory, spec.bundle);
     UIImage* image = url != nil ? [UIImage imageWithContentsOfFile:url.path] : nil;
@@ -420,8 +887,18 @@ static NSNumber* _testFreezeProgress = nil;
     UIImageView* imageView = [[UIImageView alloc] initWithImage:image];
     imageView.contentMode = UIViewContentModeScaleToFill;
     imageView.userInteractionEnabled = NO;
-    [self insertSubview:imageView belowSubview:self.renderView];
+    if (_contentView != nil) {
+      [_contentView insertSubview:imageView atIndex:insertIndex++];
+    } else {
+      [self insertSubview:imageView belowSubview:self.renderView];
+    }
     [self.fallbackViews addObject:imageView];
+    [_fallbackImages addObject:image != nil ? (id)image : (id)[NSNull null]];
+  }
+  for (PAGXStrip* strip in _strips) {
+    strip.coverView.slices = spec.fallback;
+    strip.coverView.images = _fallbackImages;
+    [strip.coverView setNeedsDisplay];
   }
   [self showFallback];
 }
@@ -430,14 +907,18 @@ static NSNumber* _testFreezeProgress = nil;
   for (UIImageView* view in self.fallbackViews) {
     view.hidden = NO;
   }
-  self.renderView.hidden = YES;
+  if (_scrollView == nil) {
+    self.renderView.hidden = YES;
+  }
 }
 
 - (void)hideFallback {
   for (UIImageView* view in self.fallbackViews) {
     view.hidden = YES;
   }
-  self.renderView.hidden = NO;
+  if (_scrollView == nil) {
+    self.renderView.hidden = NO;
+  }
 }
 
 - (void)handleFirstFrame {
@@ -464,6 +945,16 @@ static NSNumber* _testFreezeProgress = nil;
   _displayOffsetY = 0;
   [self.resolvedSlotRects removeAllObjects];
   [self.warnedSlots removeAllObjects];
+  for (PAGXStrip* strip in _strips) {
+    [strip.target detach];
+    [strip.target releaseTarget];
+    strip.target = nil;
+    strip.attached = NO;
+    strip.ready = NO;
+    strip.index = -1;
+    strip.offsetY = 0;
+    strip.coverView.hidden = YES;
+  }
   [_scene releaseScene];
   _scene = nil;
 }
@@ -584,30 +1075,29 @@ static NSNumber* _testFreezeProgress = nil;
                                                      scale:scale
                                                   declared:declared.label]];
       }
-    } else if (_sceneLoaded && self.scene != nil && self.target != nil) {
-      for (PAGXRoleLayer* layer in [self.scene layersWithRole:PAGXLayerRoleHotspot]) {
-        if (![self.target isLayerVisible:layer]) {
-          continue;
-        }
-        CGRect bounds = [self.target globalLayoutBoundsOfLayer:layer];
-        if (CGRectIsNull(bounds) || CGRectIsEmpty(bounds)) {
-          continue;
-        }
-        CGRect island =
-            CGRectMake((bounds.origin.x - _displayOffsetX) / _displayZoom,
-                       (bounds.origin.y - _displayOffsetY) / _displayZoom,
-                       bounds.size.width / _displayZoom, bounds.size.height / _displayZoom);
-        NSString* declaredLabel = nil;
-        for (PAGXHotspotRect* declared in spec.hotspots) {
-          if ([declared.hotspotId isEqualToString:layer.layerId]) {
-            declaredLabel = declared.label;
-            break;
+    } else if (_sceneLoaded && self.scene != nil) {
+      PAGXRenderTarget* target = [self queryTarget];
+      if (target != nil) {
+        for (PAGXRoleLayer* layer in [self.scene layersWithRole:PAGXLayerRoleHotspot]) {
+          if (![target isLayerVisible:layer]) {
+            continue;
           }
+          CGRect bounds = [target globalLayoutBoundsOfLayer:layer zoom:1 offsetX:0 offsetY:0];
+          if (CGRectIsNull(bounds) || CGRectIsEmpty(bounds)) {
+            continue;
+          }
+          NSString* declaredLabel = nil;
+          for (PAGXHotspotRect* declared in spec.hotspots) {
+            if ([declared.hotspotId isEqualToString:layer.layerId]) {
+              declaredLabel = declared.label;
+              break;
+            }
+          }
+          [hotspotElements addObject:[self elementForHotspot:layer.layerId
+                                                        rect:bounds
+                                                       scale:scale
+                                                    declared:declaredLabel]];
         }
-        [hotspotElements addObject:[self elementForHotspot:layer.layerId
-                                                      rect:island
-                                                     scale:scale
-                                                  declared:declaredLabel]];
       }
     }
   }
@@ -697,6 +1187,7 @@ static NSNumber* _testFreezeProgress = nil;
 }
 
 - (void)setSlotView:(UIView*)view forName:(NSString*)name {
+  UIView* parent = _contentView != nil ? _contentView : self;
   UIView* previous = self.slotViews[name];
   if (previous != nil) {
     [previous removeFromSuperview];
@@ -704,7 +1195,7 @@ static NSNumber* _testFreezeProgress = nil;
   }
   if (view != nil) {
     self.slotViews[name] = view;
-    [self addSubview:view];
+    [parent addSubview:view];
   }
   [self setNeedsLayout];
   [self refreshAccessibility];
@@ -736,7 +1227,7 @@ static NSNumber* _testFreezeProgress = nil;
   [self.resolvedSlotRects removeAllObjects];
   PAGXSpec* spec = self.spec;
   PAGXScene* scene = self.scene;
-  PAGXRenderTarget* target = self.target;
+  PAGXRenderTarget* target = [self queryTarget];
   if (spec == nil || scene == nil || target == nil || spec.slots.count == 0) {
     return;
   }
@@ -752,23 +1243,23 @@ static NSNumber* _testFreezeProgress = nil;
     if (layer == nil) {
       continue;
     }
-    CGRect bounds = [target globalLayoutBoundsOfLayer:layer];
+    // The slot rectangle is the layout rectangle at zoom 1 and no offset, which is the island
+    // coordinate system the view scales from.
+    CGRect bounds = [target globalLayoutBoundsOfLayer:layer zoom:1 offsetX:0 offsetY:0];
     if (CGRectIsNull(bounds) || CGRectIsEmpty(bounds)) {
       continue;
     }
-    CGRect island = CGRectMake((bounds.origin.x - _displayOffsetX) / _displayZoom,
-                               (bounds.origin.y - _displayOffsetY) / _displayZoom,
-                               bounds.size.width / _displayZoom, bounds.size.height / _displayZoom);
-    self.resolvedSlotRects[declared.name] = [NSValue valueWithCGRect:island];
+    self.resolvedSlotRects[declared.name] = [NSValue valueWithCGRect:bounds];
   }
 }
 
 - (BOOL)pointInsideSlot:(CGPoint)point {
+  CGFloat contentY = point.y + [self contentTop];
   for (UIView* view in self.slotViews.allValues) {
     if (view.hidden || view.bounds.size.width <= 0 || view.bounds.size.height <= 0) {
       continue;
     }
-    if (CGRectContainsPoint(view.frame, point)) {
+    if (CGRectContainsPoint(view.frame, CGPointMake(point.x, contentY))) {
       return YES;
     }
   }
@@ -782,10 +1273,38 @@ static NSNumber* _testFreezeProgress = nil;
   if (_degraded) {
     return [self declaredHotspotIdAtPoint:point];
   }
+  if (_scrollView != nil) {
+    return [self stripHotspotIdAtPoint:point];
+  }
   if (self.target == nil) {
     return nil;
   }
   return [self.target hitTestHotspotAtPoint:point].layerId;
+}
+
+/**
+ * Asks the strip that covers the touched content which hotspot lies under the point. The point is
+ * turned into the coordinates of that strip's own window.
+ */
+- (NSString*)stripHotspotIdAtPoint:(CGPoint)point {
+  CGFloat contentY = point.y + [self contentTop];
+  CGFloat stripHeight = self.bounds.size.height;
+  if (stripHeight <= 0 || contentY < 0) {
+    return nil;
+  }
+  NSInteger index = static_cast<NSInteger>(floor(contentY / stripHeight));
+  PAGXStrip* strip = nil;
+  for (PAGXStrip* candidate in _strips) {
+    if (candidate.index == index) {
+      strip = candidate;
+      break;
+    }
+  }
+  if (strip == nil || strip.target == nil) {
+    return nil;
+  }
+  CGPoint inStrip = CGPointMake(point.x, contentY - index * stripHeight);
+  return [strip.target hitTestHotspotAtPoint:inStrip].layerId;
 }
 
 - (NSString*)declaredHotspotIdAtPoint:(CGPoint)point {
@@ -794,10 +1313,11 @@ static NSNumber* _testFreezeProgress = nil;
     return nil;
   }
   CGFloat scale = self.bounds.size.width / spec.size.width;
+  CGFloat contentY = point.y + [self contentTop];
   for (PAGXHotspotRect* declared in spec.hotspots.reverseObjectEnumerator) {
     CGRect rect = CGRectMake(declared.rect.origin.x * scale, declared.rect.origin.y * scale,
                              declared.rect.size.width * scale, declared.rect.size.height * scale);
-    if (CGRectContainsPoint(rect, point)) {
+    if (CGRectContainsPoint(rect, CGPointMake(point.x, contentY))) {
       return declared.hotspotId;
     }
   }
@@ -913,17 +1433,17 @@ static NSNumber* _testFreezeProgress = nil;
     return;
   }
   _playbackRequested = @YES;
-  [self.target setPlaying:YES];
+  [[self queryTarget] setPlaying:YES];
 }
 
 - (void)pause {
   _playbackRequested = @NO;
-  [self.target setPlaying:NO];
+  [[self queryTarget] setPlaying:NO];
 }
 
 - (void)setProgress:(double)progress {
   _progress = progress;
-  [self.target setProgress:progress];
+  [[self queryTarget] setProgress:progress];
 }
 
 - (void)setTheme:(PAGXTheme*)theme {
@@ -968,7 +1488,13 @@ static NSNumber* _testFreezeProgress = nil;
 }
 
 - (UIScrollView*)scrollView {
-  return nil;
+  return _scrollView;
+}
+
+- (void)setContentInsets:(UIEdgeInsets)contentInsets {
+  _contentInsets = contentInsets;
+  _scrollView.contentInset = contentInsets;
+  [self updateStrips];
 }
 
 - (UIImage*)snapshotFull:(BOOL)full {
@@ -979,7 +1505,11 @@ static NSNumber* _testFreezeProgress = nil;
     CGFloat contentHeight = spec.size.height * width / spec.size.width;
     height = contentHeight > 1.0 ? contentHeight : 1.0;
   }
-  UIImage* image = [self.target snapshotWithSize:CGSizeMake(width, height)];
+  CGFloat contentTop = full ? 0 : [self contentTop];
+  UIImage* image = [[self queryTarget] snapshotWithSize:CGSizeMake(width, height)
+                                                   zoom:_displayZoom
+                                                offsetX:0
+                                                offsetY:static_cast<float>(-contentTop)];
   UIGraphicsImageRendererFormat* format = [UIGraphicsImageRendererFormat defaultFormat];
   format.scale = 1;
   UIGraphicsImageRenderer* renderer =
@@ -997,7 +1527,8 @@ static NSNumber* _testFreezeProgress = nil;
         continue;
       }
       CGContextSaveGState(context.CGContext);
-      CGContextTranslateCTM(context.CGContext, view.frame.origin.x, view.frame.origin.y);
+      CGContextTranslateCTM(context.CGContext, view.frame.origin.x,
+                            view.frame.origin.y - contentTop);
       [view.layer renderInContext:context.CGContext];
       CGContextRestoreGState(context.CGContext);
     }
@@ -1012,6 +1543,22 @@ static NSNumber* _testFreezeProgress = nil;
 - (id<CAMetalDrawable>)testLastDrawable {
   PAGXViewMetalLayer* layer = (PAGXViewMetalLayer*)self.renderView.layer;
   return layer.lastDrawable;
+}
+
+- (NSArray<PAGXStripInfo*>*)testStrips {
+  NSMutableArray<PAGXStripInfo*>* result = [NSMutableArray array];
+  for (NSUInteger slot = 0; slot < _strips.count; slot++) {
+    PAGXStrip* strip = _strips[slot];
+    PAGXStripInfo* info = [[PAGXStripInfo alloc] init];
+    info.slot = static_cast<NSInteger>(slot);
+    info.index = strip.index;
+    info.frame = strip.renderView.frame;
+    info.ready = strip.ready;
+    info.covered = !strip.coverView.hidden;
+    info.drawable = ((PAGXViewMetalLayer*)strip.renderView.layer).lastDrawable;
+    [result addObject:info];
+  }
+  return result;
 }
 
 @end

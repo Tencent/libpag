@@ -83,7 +83,9 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block,
 @end
 
 @interface PAGXRenderTarget ()
+- (void)applyDisplay;
 - (void)drawIfNeeded;
+- (void)drawWithContentChanged:(BOOL)contentChanged;
 - (void)handleDidEnterBackground:(NSNotification*)notification;
 - (void)handleDisplayLink:(CADisplayLink*)link;
 - (void)handleWillEnterForeground:(NSNotification*)notification;
@@ -103,9 +105,19 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block,
   CADisplayLink* _displayLink;
   PAGXDisplayLinkProxy* _displayLinkProxy;
   void (^_firstFrameHandler)(void);
+  void (^_drawHandler)(void);
+  NSHashTable<PAGXRenderTarget*>* _siblingTargets;
+  __weak PAGXRenderTarget* _driver;
   std::atomic<NSInteger> _drawCount;
+  float _zoom;
+  float _offsetX;
+  float _offsetY;
+  int _renderMode;
+  BOOL _hasDisplay;
+  BOOL _advances;
   BOOL _playing;
   BOOL _needsDraw;
+  BOOL _drawPending;
   BOOL _firstFrameDelivered;
 }
 
@@ -121,6 +133,11 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block,
     _drawCount.store(0);
     [scene addRenderTarget:self];
     _needsDraw = YES;
+    _drawPending = YES;
+    _advances = YES;
+    _zoom = 1;
+    _renderMode = 1;
+    _siblingTargets = [NSHashTable weakObjectsHashTable];
     // An asset that declares a default timeline plays on its own; a static asset never asks for
     // frames. The view overrides this once the host calls play or pause.
     _playing = pagScene->getDefaultTimeline() != nullptr;
@@ -164,9 +181,26 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block,
 
 - (void)requestDraw {
   dispatch_async(pagx::PAGXRuntime::Get().renderQueue(), ^{
-    _needsDraw = YES;
+    self->_needsDraw = YES;
     [self drawIfNeeded];
   });
+}
+
+// Writes the display state of the target into the scene. Several targets may draw the same scene
+// into different windows, so every draw and every query applies its own state first instead of
+// relying on whatever another target left behind. A target that was never given a display state
+// leaves the options of the scene alone.
+- (void)applyDisplay {
+  if (_scene == nullptr || !_hasDisplay) {
+    return;
+  }
+  auto options = _scene->getDisplayOptions();
+  if (options == nullptr) {
+    return;
+  }
+  options->setZoomScale(_zoom);
+  options->setContentOffset(_offsetX, _offsetY);
+  options->setRenderMode(ToRenderMode(_renderMode));
 }
 
 // Releases the window surface on the render queue. The scene and its values stay loaded, and the
@@ -174,12 +208,13 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block,
 - (void)releaseWindowSurface {
   auto queue = pagx::PAGXRuntime::Get().renderQueue();
   auto release = ^{
-    if (_drawable == nullptr) {
+    if (self->_drawable == nullptr) {
       return;
     }
-    _surface = nullptr;
-    _drawable = nullptr;
-    _needsDraw = YES;
+    self->_surface = nullptr;
+    self->_drawable = nullptr;
+    self->_needsDraw = YES;
+    self->_drawPending = YES;
     pagx::PAGXRuntime::Get().releaseDevice();
   };
   if (pagx::PAGXRuntime::Get().isRenderQueue()) {
@@ -216,11 +251,12 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block,
       pagx::PAGXRuntime::Get().releaseDevice();
       return;
     }
-    _drawable = drawable;
-    _surface = surface;
-    _needsDraw = YES;
+    self->_drawable = drawable;
+    self->_surface = surface;
+    self->_needsDraw = YES;
+    self->_drawPending = YES;
     [self drawIfNeeded];
-    if (_playing) {
+    if (self->_playing) {
       [self startDisplayLink];
     }
   });
@@ -275,12 +311,13 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block,
       pagx::PAGXRuntime::Get().releaseDevice();
       return;
     }
-    _drawable = drawable;
-    _surface = surface;
-    _needsDraw = YES;
-    _firstFrameDelivered = NO;
+    self->_drawable = drawable;
+    self->_surface = surface;
+    self->_needsDraw = YES;
+    self->_drawPending = YES;
+    self->_firstFrameDelivered = NO;
     [self drawIfNeeded];
-    if (_playing) {
+    if (self->_playing) {
       [self startDisplayLink];
     }
   });
@@ -294,11 +331,12 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block,
   _metalLayer.drawableSize = size;
   auto queue = pagx::PAGXRuntime::Get().renderQueue();
   dispatch_async(queue, ^{
-    if (_drawable == nullptr) {
+    if (self->_drawable == nullptr) {
       return;
     }
-    _drawable->updateSize();
-    _needsDraw = YES;
+    self->_drawable->updateSize();
+    self->_needsDraw = YES;
+    self->_drawPending = YES;
     [self drawIfNeeded];
   });
 }
@@ -315,23 +353,50 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block,
             renderMode:(int)renderMode {
   auto queue = pagx::PAGXRuntime::Get().renderQueue();
   dispatch_async(queue, ^{
-    if (_scene == nullptr) {
+    if (self->_scene == nullptr) {
       return;
     }
-    auto options = _scene->getDisplayOptions();
-    if (options == nullptr) {
-      return;
-    }
-    options->setZoomScale(zoom);
-    options->setContentOffset(offsetX, offsetY);
-    options->setRenderMode(ToRenderMode(renderMode));
-    _needsDraw = YES;
+    self->_zoom = zoom;
+    self->_offsetX = offsetX;
+    self->_offsetY = offsetY;
+    self->_renderMode = renderMode;
+    self->_hasDisplay = YES;
+    [self applyDisplay];
+    self->_needsDraw = YES;
+    self->_drawPending = YES;
     [self drawIfNeeded];
   });
 }
 
+- (void)setAdvancesScene:(BOOL)advances {
+  auto queue = pagx::PAGXRuntime::Get().renderQueue();
+  dispatch_async(queue, ^{
+    self->_advances = advances;
+    if (!advances) {
+      // Only the target that advances the scene owns its clock; the others follow the frames it
+      // drives.
+      self->_playing = NO;
+      [self stopDisplayLink];
+    }
+  });
+}
+
+- (void)setSiblingTargets:(NSArray<PAGXRenderTarget*>*)targets {
+  auto queue = pagx::PAGXRuntime::Get().renderQueue();
+  dispatch_async(queue, ^{
+    [self->_siblingTargets removeAllObjects];
+    for (PAGXRenderTarget* target in targets) {
+      if (target == self) {
+        continue;
+      }
+      [self->_siblingTargets addObject:target];
+      target->_driver = self;
+    }
+  });
+}
+
 - (void)setPlaying:(BOOL)playing {
-  if (_playing == playing) {
+  if (!_advances || _playing == playing) {
     return;
   }
   _playing = playing;
@@ -346,10 +411,10 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block,
 - (void)setProgress:(double)progress {
   auto queue = pagx::PAGXRuntime::Get().renderQueue();
   dispatch_async(queue, ^{
-    if (_scene == nullptr) {
+    if (self->_scene == nullptr) {
       return;
     }
-    auto timeline = _scene->getDefaultTimeline();
+    auto timeline = self->_scene->getDefaultTimeline();
     if (timeline == nullptr || timeline->type() != pagx::TimelineType::Animation) {
       return;
     }
@@ -358,7 +423,7 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block,
     animation->setCurrentTime(
         static_cast<int64_t>(static_cast<double>(animation->duration()) * clamped));
     animation->apply();
-    _needsDraw = YES;
+    self->_needsDraw = YES;
     [self drawIfNeeded];
   });
 }
@@ -374,7 +439,43 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block,
     if (scene == nullptr || pagLayer == nullptr) {
       return;
     }
+    [self applyDisplay];
     auto bounds = scene->getGlobalLayoutBounds(pagLayer);
+    if (bounds.isEmpty()) {
+      return;
+    }
+    rect = CGRectMake(bounds.x, bounds.y, bounds.width, bounds.height);
+  });
+  return completed ? rect : CGRectNull;
+}
+
+- (CGRect)globalLayoutBoundsOfLayer:(PAGXRoleLayer*)layer
+                               zoom:(float)zoom
+                            offsetX:(float)offsetX
+                            offsetY:(float)offsetY {
+  if (layer == nil) {
+    return CGRectNull;
+  }
+  auto scene = _scene;
+  auto pagLayer = layer.pagLayer;
+  __block CGRect rect = CGRectNull;
+  auto completed = RunOnRenderQueueWithTimeout(^{
+    if (scene == nullptr || pagLayer == nullptr) {
+      return;
+    }
+    auto options = scene->getDisplayOptions();
+    if (options == nullptr) {
+      return;
+    }
+    auto previousZoom = options->getZoomScale();
+    auto previousOffset = options->getContentOffset();
+    auto previousMode = options->getRenderMode();
+    options->setZoomScale(zoom);
+    options->setContentOffset(offsetX, offsetY);
+    auto bounds = scene->getGlobalLayoutBounds(pagLayer);
+    options->setZoomScale(previousZoom);
+    options->setContentOffset(previousOffset.x, previousOffset.y);
+    options->setRenderMode(previousMode);
     if (bounds.isEmpty()) {
       return;
     }
@@ -390,6 +491,7 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block,
     if (scene == nullptr) {
       return;
     }
+    [self applyDisplay];
     auto layer = scene->hitTestHotspot(static_cast<float>(point.x), static_cast<float>(point.y));
     if (layer != nullptr) {
       result = [PAGXRoleLayer layerWithPagLayer:layer role:PAGXLayerRoleHotspot];
@@ -430,42 +532,91 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block,
         if (scene == nullptr) {
           return;
         }
-        auto surface = pagx::PAGSurface::MakeOffscreen(width, height);
-        if (surface == nullptr) {
-          return;
-        }
-        if (!scene->draw(surface)) {
-          return;
-        }
-        auto rowBytes = static_cast<size_t>(width) * 4;
-        auto data = [NSMutableData dataWithLength:rowBytes * static_cast<size_t>(height)];
-        if (!surface->readPixels(data.mutableBytes, rowBytes)) {
-          return;
-        }
-        auto colorSpace = CGColorSpaceCreateDeviceRGB();
-        auto provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)data);
-        if (provider == nullptr) {
-          CGColorSpaceRelease(colorSpace);
-          return;
-        }
-        auto cgImage =
-            CGImageCreate(static_cast<size_t>(width), static_cast<size_t>(height), 8, 32, rowBytes,
-                          colorSpace, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big,
-                          provider, nullptr, false, kCGRenderingIntentDefault);
-        CGDataProviderRelease(provider);
-        CGColorSpaceRelease(colorSpace);
-        if (cgImage == nullptr) {
-          return;
-        }
-        image = [UIImage imageWithCGImage:cgImage];
-        CGImageRelease(cgImage);
+        [self applyDisplay];
+        image = [self renderSceneToImage:scene width:width height:height];
       },
       SnapshotTimeoutMilliseconds);
   return completed ? image : nil;
 }
 
+- (nullable UIImage*)snapshotWithSize:(CGSize)size
+                                 zoom:(float)zoom
+                              offsetX:(float)offsetX
+                              offsetY:(float)offsetY {
+  if (size.width <= 0 || size.height <= 0) {
+    return nil;
+  }
+  if (pagx::PAGXRuntime::Get().isBackgrounded()) {
+    return nil;
+  }
+  auto width = static_cast<int>(size.width);
+  auto height = static_cast<int>(size.height);
+  auto scene = _scene;
+  __block UIImage* image = nil;
+  auto completed = RunOnRenderQueueWithTimeout(
+      ^{
+        if (scene == nullptr) {
+          return;
+        }
+        auto options = scene->getDisplayOptions();
+        if (options == nullptr) {
+          return;
+        }
+        auto previousZoom = options->getZoomScale();
+        auto previousOffset = options->getContentOffset();
+        auto previousMode = options->getRenderMode();
+        options->setZoomScale(zoom);
+        options->setContentOffset(offsetX, offsetY);
+        image = [self renderSceneToImage:scene width:width height:height];
+        options->setZoomScale(previousZoom);
+        options->setContentOffset(previousOffset.x, previousOffset.y);
+        options->setRenderMode(previousMode);
+      },
+      SnapshotTimeoutMilliseconds);
+  return completed ? image : nil;
+}
+
+- (nullable UIImage*)renderSceneToImage:(std::shared_ptr<pagx::PAGScene>)scene
+                                  width:(int)width
+                                 height:(int)height {
+  auto surface = pagx::PAGSurface::MakeOffscreen(width, height);
+  if (surface == nullptr) {
+    return nil;
+  }
+  if (!scene->draw(surface)) {
+    return nil;
+  }
+  auto rowBytes = static_cast<size_t>(width) * 4;
+  auto data = [NSMutableData dataWithLength:rowBytes * static_cast<size_t>(height)];
+  if (!surface->readPixels(data.mutableBytes, rowBytes)) {
+    return nil;
+  }
+  auto colorSpace = CGColorSpaceCreateDeviceRGB();
+  auto provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)data);
+  if (provider == nullptr) {
+    CGColorSpaceRelease(colorSpace);
+    return nil;
+  }
+  auto cgImage =
+      CGImageCreate(static_cast<size_t>(width), static_cast<size_t>(height), 8, 32, rowBytes,
+                    colorSpace, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big, provider,
+                    nullptr, false, kCGRenderingIntentDefault);
+  CGDataProviderRelease(provider);
+  CGColorSpaceRelease(colorSpace);
+  if (cgImage == nullptr) {
+    return nil;
+  }
+  UIImage* image = [UIImage imageWithCGImage:cgImage];
+  CGImageRelease(cgImage);
+  return image;
+}
+
 - (void)setFirstFrameHandler:(nullable void (^)(void))handler {
   _firstFrameHandler = [handler copy];
+}
+
+- (void)setDrawHandler:(nullable void (^)(void))handler {
+  _drawHandler = [handler copy];
 }
 
 - (void)releaseTarget {
@@ -475,8 +626,10 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block,
   [sceneWrapper removeRenderTarget:self];
   auto queue = pagx::PAGXRuntime::Get().renderQueue();
   auto release = ^{
-    _scene = nullptr;
-    _firstFrameHandler = nil;
+    self->_scene = nullptr;
+    self->_firstFrameHandler = nil;
+    self->_drawHandler = nil;
+    [self->_siblingTargets removeAllObjects];
   };
   if (pagx::PAGXRuntime::Get().isRenderQueue()) {
     release();
@@ -519,21 +672,44 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block,
   });
 }
 
+// Draws every window of the scene this target belongs to. The content change is sampled once
+// before the first draw, so a window that draws after another one still sees the change.
 - (void)drawIfNeeded {
+  PAGXRenderTarget* driver = _driver;
+  if (driver != nil && driver != self) {
+    [driver drawIfNeeded];
+    return;
+  }
+  BOOL contentChanged = _scene != nullptr && _scene->hasContentChanged();
+  [self drawWithContentChanged:contentChanged];
+  for (PAGXRenderTarget* sibling in _siblingTargets) {
+    [sibling drawWithContentChanged:contentChanged];
+  }
+}
+
+- (void)drawWithContentChanged:(BOOL)contentChanged {
   if (_scene == nullptr || _surface == nullptr) {
     return;
   }
   if (pagx::PAGXRuntime::Get().isBackgrounded()) {
     return;
   }
-  if (!_needsDraw && !_scene->hasContentChanged()) {
+  if (!_needsDraw && !_drawPending && !contentChanged) {
     return;
   }
+  [self applyDisplay];
   if (!_scene->draw(_surface)) {
     return;
   }
   _drawCount++;
   _needsDraw = NO;
+  if (_drawPending) {
+    _drawPending = NO;
+    auto handler = _drawHandler;
+    if (handler != nil) {
+      dispatch_async(dispatch_get_main_queue(), handler);
+    }
+  }
   if (!_firstFrameDelivered) {
     _firstFrameDelivered = YES;
     auto handler = _firstFrameHandler;
@@ -552,22 +728,26 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block,
     if (pagx::PAGXRuntime::Get().isBackgrounded()) {
       return;
     }
-    if (_scene != nullptr && _surface != nullptr) {
+    if (self->_advances && self->_scene != nullptr && self->_surface != nullptr) {
       // PAGScene::advanceAndApply() only drives the animations that play automatically inside
       // compositions; the top-level default timeline has to be advanced by its host. It runs first
       // because the scene derives its time-locked mounts from the default timeline's clock.
-      auto timeline = _scene->getDefaultTimeline();
+      auto timeline = self->_scene->getDefaultTimeline();
       if (timeline != nullptr) {
-        auto scaled = static_cast<int64_t>(static_cast<double>(delta) * _scene->timeStretchRate());
+        auto scaled =
+            static_cast<int64_t>(static_cast<double>(delta) * self->_scene->timeStretchRate());
         timeline->advanceAndApply(scaled);
       }
-      _scene->advanceAndApply(delta);
+      self->_scene->advanceAndApply(delta);
     }
     [self drawIfNeeded];
   });
 }
 
 - (void)startDisplayLink {
+  if (!_advances) {
+    return;
+  }
   if (![NSThread isMainThread]) {
     dispatch_async(dispatch_get_main_queue(), ^{
       [self startDisplayLink];

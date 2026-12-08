@@ -54,8 +54,16 @@ struct PAGXRenderTargetHandle {
   std::shared_ptr<PAGSurface> surface = nullptr;
   std::shared_ptr<Drawable> drawable = nullptr;
   std::atomic<int> drawCount = {0};
+  float zoom = 1;
+  float offsetX = 0;
+  float offsetY = 0;
+  int renderMode = 1;
+  bool hasDisplay = false;
+  bool advances = true;
   bool playing = false;
   bool needsDraw = true;
+  bool drawPending = false;
+  bool frameContentChanged = false;
   bool firstFrameDelivered = false;
 };
 

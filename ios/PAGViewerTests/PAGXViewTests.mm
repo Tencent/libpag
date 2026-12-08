@@ -73,6 +73,26 @@ NSString* const SlotId = @"slot_redeemInput";
 NSString* const MotionSlotName = @"banner";
 NSString* const MotionSlotId = @"slot_banner";
 
+// The scrolling sample: 375 x 1800 design pixels shown in a 375 x 600 view, so the strips cover the
+// content in windows of 600 pixels.
+constexpr int ScrollWidth = 375;
+constexpr int ScrollHeight = 1800;
+constexpr int ScrollViewHeight = 600;
+constexpr int ScrollStep = 120;
+constexpr int ScrollTopInset = 47;
+constexpr int ScrollBottomInset = 34;
+constexpr float ScrollSlotX = 20;
+constexpr float ScrollSlotY = 900;
+constexpr float ScrollSlotWidth = 335;
+constexpr float ScrollSlotHeight = 60;
+constexpr float ScrollMarkerHeight = 20;
+constexpr float ScrollTopHotspotTop = 40;
+constexpr float ScrollBottomHotspotTop = 1720;
+constexpr float ScrollHotspotHeight = 60;
+
+NSString* const ScrollSlotName = @"banner";
+NSString* const ScrollSlotId = @"slot_banner";
+
 int MaxChannelDiff(const uint8_t* first, const uint8_t* second) {
   int result = 0;
   for (int i = 0; i < 4; i++) {
@@ -760,6 +780,163 @@ int MaxChannelDiff(const uint8_t* first, const uint8_t* second) {
   XCTAssertEqual(0, errors.count, @"The view reported an error: %@", errors);
 }
 
+- (void)testScrollApi {
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, ScrollWidth, ScrollViewHeight)];
+  view.contentScaleFactor = 1;
+  view.spec = [self scrollSpec];
+  XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+  view.onFirstFrame = ^{
+    [firstFrame fulfill];
+  };
+  [self.hostView addSubview:view];
+  [self waitForExpectations:@[ firstFrame ] timeout:10];
+
+  XCTAssertNotNil(view.scrollView);
+  UIImage* full = [view snapshotFull:YES];
+  XCTAssertNotNil(full);
+  NSData* reference = [self rgbaFromImage:full size:CGSizeMake(ScrollWidth, ScrollHeight)];
+  view.scrollView.contentOffset = CGPointMake(0, ScrollViewHeight);
+  XCTAssertEqualWithAccuracy(view.scrollView.contentOffset.y, ScrollViewHeight, 0.5);
+  // The second strip now starts at the top of the view, so it has to show the first band of the
+  // second screen instead of the first band of the content.
+  NSData* strip = [self awaitStripMatchingReference:reference index:1 inView:view];
+  [self assertPixelInData:strip x:10 y:10 red:0 green:137 blue:123 width:ScrollWidth];
+}
+
+- (void)testContentInsets {
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, ScrollWidth, ScrollViewHeight)];
+  view.contentScaleFactor = 1;
+  view.contentInsets = UIEdgeInsetsMake(ScrollTopInset, 0, ScrollBottomInset, 0);
+  UIView* slotView = [[UIView alloc] initWithFrame:CGRectZero];
+  slotView.backgroundColor = [UIColor blackColor];
+  [view setSlotView:slotView forName:ScrollSlotName];
+  view.spec = [self scrollSpec];
+  NSMutableArray<NSString*>* tapped = [NSMutableArray array];
+  view.onHotspot = ^(NSString* hotspotId) {
+    [tapped addObject:hotspotId];
+  };
+  XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+  view.onFirstFrame = ^{
+    [firstFrame fulfill];
+  };
+  [self.hostView addSubview:view];
+  [self waitForExpectations:@[ firstFrame ] timeout:10];
+
+  // The content starts below the top inset, so the first hotspot moved down with it.
+  CGPoint inHotspot = CGPointMake(187, ScrollTopInset + ScrollTopHotspotTop + 30);
+  [self awaitTap:view point:inHotspot tapped:tapped expected:@"hs_top"];
+  [tapped removeAllObjects];
+  XCTAssertFalse([view testTouchBeganAtPoint:CGPointMake(187, 20) timestamp:0]);
+  XCTAssertFalse([view testTouchEndedAtPoint:CGPointMake(187, 20) timestamp:0.03]);
+  XCTAssertEqual(0, tapped.count, @"A tap inside the top inset hit a hotspot.");
+
+  CGFloat maxOffset = ScrollHeight + ScrollBottomInset - ScrollViewHeight;
+  view.scrollView.contentOffset = CGPointMake(0, maxOffset);
+  XCTAssertEqualWithAccuracy(view.scrollView.contentOffset.y, maxOffset, 0.5);
+  CGFloat hotspotTop = ScrollBottomHotspotTop - maxOffset;
+  XCTAssertTrue(hotspotTop + ScrollHotspotHeight <= ScrollViewHeight - ScrollBottomInset,
+                @"The last hotspot is not above the bottom inset.");
+  CGPoint inLastHotspot = CGPointMake(187, hotspotTop + ScrollHotspotHeight / 2);
+  [self awaitTap:view point:inLastHotspot tapped:tapped expected:@"hs_bottom"];
+
+  // The slot keeps its place inside the content while the content itself moves.
+  view.scrollView.contentOffset = CGPointMake(0, 700);
+  XCTAssertEqualWithAccuracy(slotView.frame.origin.x, ScrollSlotX, 1.0);
+  XCTAssertEqualWithAccuracy(slotView.frame.origin.y, ScrollSlotY, 1.0);
+  XCTAssertEqualWithAccuracy(slotView.frame.size.width, ScrollSlotWidth, 1.0);
+  XCTAssertEqualWithAccuracy(slotView.frame.size.height, ScrollSlotHeight, 1.0);
+  [self assertMarkerSlotDistance:[self awaitStrip:1 inView:view] index:1 slotView:slotView];
+}
+
+- (void)testStripSeam {
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, ScrollWidth, ScrollViewHeight)];
+  view.contentScaleFactor = 1;
+  UIView* slotView = [[UIView alloc] initWithFrame:CGRectZero];
+  slotView.backgroundColor = [UIColor blackColor];
+  [view setSlotView:slotView forName:ScrollSlotName];
+  view.spec = [self scrollSpec];
+  XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+  view.onFirstFrame = ^{
+    [firstFrame fulfill];
+  };
+  [self.hostView addSubview:view];
+  [self waitForExpectations:@[ firstFrame ] timeout:10];
+
+  UIImage* full = [view snapshotFull:YES];
+  XCTAssertNotNil(full);
+  NSData* reference = [self rgbaFromImage:full size:CGSizeMake(ScrollWidth, ScrollHeight)];
+  XCTAssertNotNil(reference);
+  // Scrolling down leaves the first two strips visible and keeps the third one alive as the next
+  // strip, so both strip boundaries are covered by the comparison.
+  view.scrollView.contentOffset = CGPointMake(0, ScrollViewHeight / 2);
+  NSArray<NSNumber*>* expectedIndexes = @[ @0, @1, @2 ];
+  XCTAssertEqualObjects(expectedIndexes, [self awaitStripIndexes:expectedIndexes inView:view]);
+  for (NSInteger index = 0; index < 3; index++) {
+    [self awaitStripMatchingReference:reference index:index inView:view];
+  }
+}
+
+- (void)testScrollSync {
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, ScrollWidth, ScrollViewHeight)];
+  view.contentScaleFactor = 1;
+  UIView* slotView = [[UIView alloc] initWithFrame:CGRectZero];
+  slotView.backgroundColor = [UIColor blackColor];
+  [view setSlotView:slotView forName:ScrollSlotName];
+  view.spec = [self scrollSpec];
+  XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+  view.onFirstFrame = ^{
+    [firstFrame fulfill];
+  };
+  [self.hostView addSubview:view];
+  [self waitForExpectations:@[ firstFrame ] timeout:10];
+
+  UIImage* full = [view snapshotFull:YES];
+  NSData* reference = [self rgbaFromImage:full size:CGSizeMake(ScrollWidth, ScrollHeight)];
+
+  // A fast scroll in steps: every step is captured and compared with the full render.
+  for (int offset = 0; offset <= ScrollHeight - ScrollViewHeight; offset += ScrollStep) {
+    view.scrollView.contentOffset = CGPointMake(0, offset);
+    XCTAssertEqualWithAccuracy(slotView.frame.origin.y, ScrollSlotY, 1.0);
+    int first = offset / ScrollViewHeight;
+    int last = (offset + ScrollViewHeight - 1) / ScrollViewHeight;
+    for (int index = first; index <= last; index++) {
+      NSData* strip = [self awaitStripMatchingReference:reference index:index inView:view];
+      [self assertMarkerSlotDistance:strip index:index slotView:slotView];
+    }
+  }
+
+  // A fast scroll with a decelerating profile: strips are recycled while the content moves, and a
+  // strip that waits for its redraw has to be covered by the fallback image instead of showing old
+  // content. UIKit does not advance an animated content offset in this test host, so the movement
+  // is driven with offsets of decreasing size.
+  NSMutableSet<NSNumber*>* seenIndexes = [NSMutableSet set];
+  view.scrollView.contentOffset = CGPointMake(0, 0);
+  CGFloat offset = 0;
+  CGFloat step = 240;
+  while (offset < ScrollHeight - ScrollViewHeight) {
+    offset = MIN(offset + step, ScrollHeight - ScrollViewHeight);
+    step = step * 0.8 > 30 ? step * 0.8 : 30;
+    view.scrollView.contentOffset = CGPointMake(0, offset);
+    NSArray<PAGXStripInfo*>* strips = [view testStrips];
+    XCTAssertTrue(strips.count <= 3, @"More than three strips are alive.");
+    for (PAGXStripInfo* info in strips) {
+      if (info.index >= 0) {
+        [seenIndexes addObject:@(info.index)];
+      }
+      if (!info.ready) {
+        XCTAssertTrue(info.covered, @"A strip waiting for its redraw is not covered by the fallback.");
+      }
+    }
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+  }
+  XCTAssertTrue(seenIndexes.count >= 3, @"The scroll never recycled a strip.");
+  XCTAssertEqualWithAccuracy(slotView.frame.origin.y, ScrollSlotY, 1.0);
+  for (NSNumber* index in [self liveStripIndexesInView:view]) {
+    NSData* strip = [self awaitStripMatchingReference:reference index:index.integerValue inView:view];
+    [self assertMarkerSlotDistance:strip index:index.integerValue slotView:slotView];
+  }
+}
+
 - (PAGXSpec*)motionSpec {
   PAGXFallbackSlice* slice =
       [[PAGXFallbackSlice alloc] initWithResource:@"motion.png"
@@ -1216,6 +1393,225 @@ destinationBytesPerImage:width * height * 4];
   XCTAssertEqualWithAccuracy(pixel[0], red, 2, @"Unexpected red at (%d, %d).", x, y);
   XCTAssertEqualWithAccuracy(pixel[1], green, 2, @"Unexpected green at (%d, %d).", x, y);
   XCTAssertEqualWithAccuracy(pixel[2], blue, 2, @"Unexpected blue at (%d, %d).", x, y);
+}
+
+- (PAGXSpec*)scrollSpec {
+  PAGXFallbackSlice* slice =
+      [[PAGXFallbackSlice alloc] initWithResource:@"scroll.png"
+                                             rect:CGRectMake(0, 0, ScrollWidth, ScrollHeight)];
+  PAGXHotspotRect* top = [[PAGXHotspotRect alloc] initWithId:@"hs_top"
+                                                        rect:CGRectMake(20, ScrollTopHotspotTop, 335,
+                                                                        ScrollHotspotHeight)
+                                                       label:nil];
+  PAGXHotspotRect* middle = [[PAGXHotspotRect alloc] initWithId:@"hs_mid"
+                                                           rect:CGRectMake(20, 700, 335,
+                                                                           ScrollHotspotHeight)
+                                                          label:nil];
+  PAGXHotspotRect* bottom = [[PAGXHotspotRect alloc] initWithId:@"hs_bottom"
+                                                          rect:CGRectMake(20, ScrollBottomHotspotTop,
+                                                                          335, ScrollHotspotHeight)
+                                                         label:nil];
+  PAGXSlotRect* slot = [[PAGXSlotRect alloc] initWithId:ScrollSlotId
+                                                  name:ScrollSlotName
+                                                  rect:CGRectMake(ScrollSlotX, ScrollSlotY,
+                                                                  ScrollSlotWidth, ScrollSlotHeight)];
+  return [[PAGXSpec alloc] initWithAsset:@"scroll.pag"
+                            subdirectory:nil
+                                  bundle:[NSBundle bundleForClass:[PAGXViewTests class]]
+                                fallback:@[ slice ]
+                                    size:CGSizeMake(ScrollWidth, ScrollHeight)
+                                  scroll:PAGXScrollVertical
+                                requires:[NSSet set]
+                                hotspots:@[ top, middle, bottom ]
+                                   slots:@[ slot ]
+                             themeFields:@{}
+  ];
+}
+
+- (NSArray<NSNumber*>*)liveStripIndexesInView:(PAGXView*)view {
+  NSMutableArray<NSNumber*>* indexes = [NSMutableArray array];
+  for (PAGXStripInfo* info in [view testStrips]) {
+    if (info.index >= 0) {
+      [indexes addObject:@(info.index)];
+    }
+  }
+  [indexes sortUsingSelector:@selector(compare:)];
+  return indexes;
+}
+
+- (NSArray<NSNumber*>*)awaitStripIndexes:(NSArray<NSNumber*>*)expected inView:(PAGXView*)view {
+  NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:5];
+  NSArray<NSNumber*>* indexes = @[];
+  while ([deadline timeIntervalSinceNow] > 0) {
+    indexes = [self liveStripIndexesInView:view];
+    if ([indexes isEqualToArray:expected]) {
+      return indexes;
+    }
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+  }
+  return indexes;
+}
+
+- (NSData*)awaitStrip:(NSInteger)index inView:(PAGXView*)view {
+  NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:5];
+  NSData* result = nil;
+  while ([deadline timeIntervalSinceNow] > 0) {
+    for (PAGXStripInfo* info in [view testStrips]) {
+      if (info.index != index || !info.ready) {
+        continue;
+      }
+      result = [self rgbaFromDrawable:info.drawable];
+      if (result.length >= 4 && [self visibleCountInData:result] > 4) {
+        return result;
+      }
+    }
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+  }
+  return result;
+}
+
+- (NSUInteger)visibleCountInData:(NSData*)data {
+  const uint8_t* pixels = static_cast<const uint8_t*>(data.bytes);
+  NSUInteger count = 0;
+  NSUInteger total = data.length / 4;
+  for (NSUInteger i = 0; i < total; i++) {
+    if (pixels[i * 4 + 3] != 0) {
+      count++;
+    }
+  }
+  return count;
+}
+
+/**
+ * Compares a strip with the window of the full render it covers. The slot view is drawn into the
+ * full render but not into the strip, so the slot rectangle is left out. The backdrop blur of the
+ * sample is sampled on a grid that depends on the window, so a pixel may differ by one step of a
+ * channel, including the rows next to a strip boundary.
+ */
+- (void)assertStrip:(NSData*)strip matchesReference:(NSData*)reference index:(NSInteger)index {
+  XCTAssertNotNil(strip);
+  int top = static_cast<int>(index) * ScrollViewHeight;
+  int height = static_cast<int>(strip.length / 4 / static_cast<NSUInteger>(ScrollWidth));
+  const uint8_t* first = static_cast<const uint8_t*>(reference.bytes);
+  const uint8_t* second = static_cast<const uint8_t*>(strip.bytes);
+  NSUInteger differing = 0;
+  int maxDiff = 0;
+  int firstX = -1;
+  int firstY = -1;
+  for (int y = 0; y < height; y++) {
+    int contentY = top + y;
+    for (int x = 0; x < ScrollWidth; x++) {
+      if (contentY >= ScrollSlotY && contentY < ScrollSlotY + ScrollSlotHeight && x >= ScrollSlotX &&
+          x < ScrollSlotX + ScrollSlotWidth) {
+        continue;
+      }
+      auto stripIndex = (static_cast<size_t>(y) * ScrollWidth + x) * 4;
+      auto referenceIndex = (static_cast<size_t>(contentY) * ScrollWidth + x) * 4;
+      int diff = MaxChannelDiff(first + referenceIndex, second + stripIndex);
+      if (diff > 1) {
+        if (differing == 0) {
+          firstX = x;
+          firstY = contentY;
+        }
+        differing++;
+        maxDiff = MAX(maxDiff, diff);
+      }
+    }
+  }
+  XCTAssertEqual(0, differing,
+                 @"Strip %ld differs from the full render in %lu pixels, at most by %d, first at "
+                 @"(%d, %d).",
+                 (long)index, (unsigned long)differing, maxDiff, firstX, firstY);
+}
+
+/**
+ * Waits until the strip has been drawn at its window and the presented frame shows it. Reading the
+ * drawable right after the draw can still return the previous frame.
+ */
+- (NSData*)awaitStripMatchingReference:(NSData*)reference index:(NSInteger)index inView:(PAGXView*)view {
+  NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:5];
+  NSData* last = nil;
+  while ([deadline timeIntervalSinceNow] > 0) {
+    last = [self awaitStrip:index inView:view];
+    if (last != nil && [self strip: last matchesReference:reference index:index]) {
+      return last;
+    }
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+  }
+  [self assertStrip:last matchesReference:reference index:index];
+  return last;
+}
+
+- (BOOL)strip:(NSData*)strip matchesReference:(NSData*)reference index:(NSInteger)index {
+  if (strip == nil || reference == nil) {
+    return NO;
+  }
+  int top = static_cast<int>(index) * ScrollViewHeight;
+  int height = static_cast<int>(strip.length / 4 / static_cast<NSUInteger>(ScrollWidth));
+  const uint8_t* first = static_cast<const uint8_t*>(reference.bytes);
+  const uint8_t* second = static_cast<const uint8_t*>(strip.bytes);
+  for (int y = 0; y < height; y++) {
+    int contentY = top + y;
+    for (int x = 0; x < ScrollWidth; x++) {
+      if (contentY >= ScrollSlotY && contentY < ScrollSlotY + ScrollSlotHeight && x >= ScrollSlotX &&
+          x < ScrollSlotX + ScrollSlotWidth) {
+        continue;
+      }
+      auto stripIndex = (static_cast<size_t>(y) * ScrollWidth + x) * 4;
+      auto referenceIndex = (static_cast<size_t>(contentY) * ScrollWidth + x) * 4;
+      if (MaxChannelDiff(first + referenceIndex, second + stripIndex) > 1) {
+        return NO;
+      }
+    }
+  }
+  return YES;
+}
+
+/**
+ * Measures the distance between the marker drawn by the scene and the slot view placed above it,
+ * which is the offset between the rendered content and the native view.
+ */
+- (void)assertMarkerSlotDistance:(NSData*)strip index:(NSInteger)index slotView:(UIView*)slotView {
+  if (strip == nil) {
+    return;
+  }
+  const uint8_t* pixels = static_cast<const uint8_t*>(strip.bytes);
+  int height = static_cast<int>(strip.length / 4 / static_cast<NSUInteger>(ScrollWidth));
+  int markerRow = -1;
+  for (int y = 0; y < height; y++) {
+    auto pixel = pixels + (static_cast<size_t>(y) * ScrollWidth + 10) * 4;
+    if (pixel[0] == 0 && pixel[1] == 255 && pixel[2] == 0) {
+      markerRow = y;
+      break;
+    }
+  }
+  if (markerRow < 0) {
+    return;
+  }
+  int markerTop = static_cast<int>(index) * ScrollViewHeight + markerRow;
+  XCTAssertEqualWithAccuracy(slotView.frame.origin.y - markerTop, ScrollMarkerHeight, 1.0,
+                             @"The slot view and the rendered content moved apart.");
+}
+
+/**
+ * Taps the given point until the hotspot reports it. A hit test is a blocking query with a short
+ * timeout, so it can miss while the render queue is drawing the strips that were just recycled.
+ */
+- (void)awaitTap:(PAGXView*)view
+           point:(CGPoint)point
+          tapped:(NSMutableArray<NSString*>*)tapped
+        expected:(NSString*)expected {
+  NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:5];
+  while ([deadline timeIntervalSinceNow] > 0) {
+    [tapped removeAllObjects];
+    BOOL began = [view testTouchBeganAtPoint:point timestamp:0];
+    [view testTouchEndedAtPoint:point timestamp:0.03];
+    if (began && [tapped containsObject:expected]) {
+      return;
+    }
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
+  }
+  XCTFail(@"The tap at %@ never reached %@.", NSStringFromCGPoint(point), expected);
 }
 
 - (NSUInteger)visibleCount:(NSData*)data top:(int)top bottom:(int)bottom {
