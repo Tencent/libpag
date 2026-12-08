@@ -711,7 +711,7 @@ CSS has two ways to declare a camera, and they disagree about the pivot:
 
 | Form | Where the projection lives | Does `transform-origin` conjugate it? |
 |------|----------------------------|----------------------------------------|
-| parent `perspective: <d>` + child `transform` | parent (a camera) | no — same as the established transform convention |
+| parent `perspective: <d>` + child `transform` | parent (a camera) | no — same as PAGX / AE / Lottie |
 | `transform: perspective(<d>) …` on the element | element (a camera of its own) | yes — CSS conjugates the whole function list |
 
 PAGX keeps the projection outside `anchor` (`M = P · T(anchor) · L · T(-anchor)`), i.e. the

@@ -189,7 +189,7 @@ bool SVGFilterParser::isInnerShadowComposite(const std::shared_ptr<DOMNode>& nod
   const float k1 = ParseFloatOr(context_->getAttribute(node, "k1"), 0.0f);
   const float k2 = ParseFloatOr(context_->getAttribute(node, "k2"), 0.0f);
   const float k3 = ParseFloatOr(context_->getAttribute(node, "k3"), 0.0f);
-  // Some exporters write k2=-1,k3=1; the SVG exporter writes k1=-1,k2=1. Both subtract the second
+  // Figma writes k2=-1,k3=1; the SVG exporter writes k1=-1,k2=1. Both subtract the second
   // input, which distinguishes an inner shadow from a positive-coefficient glow.
   return (k2 < 0.0f && k3 > 0.0f) || (k1 < 0.0f && k2 > 0.0f);
 }

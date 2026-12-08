@@ -630,7 +630,7 @@ CSS 有两种声明相机的方式，二者对支点（pivot）的处理不同�
 
 | 写法 | 投影挂在哪 | `transform-origin` 是否共轭它 |
 |------|------------|--------------------------------|
-| 父级 `perspective: <d>` + 子元素 `transform` | 父级（一台相机） | 否 —— 与既有变换约定一致 |
+| 父级 `perspective: <d>` + 子元素 `transform` | 父级（一台相机） | 否 —— 与 PAGX / AE / Lottie 一致 |
 | 元素自身 `transform: perspective(<d>) …` | 元素（自带相机） | 是 —— CSS 会共轭整条函数列表 |
 
 PAGX 把投影留在 `anchor` 之外（`M = P · T(anchor) · L · T(-anchor)`），即第一种写法。
