@@ -653,6 +653,7 @@ class PAGXDocument : public Node {
   friend class PAGScene;
   friend class PAGComposition;
   friend class LayerBuilderContext;
+  friend class LayerBuilderSession;
   friend struct detail::DocumentAccess;
 };
 
