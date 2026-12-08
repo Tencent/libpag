@@ -35,6 +35,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <sstream>
 #include <string>
 #include <unordered_set>
@@ -2386,6 +2387,62 @@ CLI_TEST(PAGXCliTest, Export_MultipleInputsRejectedForSvg) {
                                             "--output", outputPath});
   EXPECT_NE(ret, 0);
   EXPECT_FALSE(std::filesystem::exists(outputPath));
+}
+
+// Animations are opt-in, so the flag that enables them is the positive, HTML-scoped one. Neither the
+// unprefixed spelling nor a negated alias exists: there is no compatibility layer to keep in step.
+CLI_TEST(PAGXCliTest, Export_HtmlAnimationsFlagIsPrefixed) {
+  auto inputPath = CopyResourceToTemp(
+      "resources/pagx_to_html/animations/fill/04_alpha_on_text.pagx", "CliHtmlAnim.pagx");
+  auto withAnimations = TempDir() + "/CliHtmlAnim_on.html";
+  auto staticOutput = TempDir() + "/CliHtmlAnim_static.html";
+
+  EXPECT_EQ(CallRun(pagx::cli::RunExport, {"export", "--html-animations", "--input", inputPath,
+                                           "--output", withAnimations}),
+            0);
+  EXPECT_EQ(
+      CallRun(pagx::cli::RunExport, {"export", "--input", inputPath, "--output", staticOutput}), 0);
+
+  EXPECT_NE(ReadTextFile(withAnimations).find("@keyframes"), std::string::npos);
+  EXPECT_EQ(ReadTextFile(staticOutput).find("@keyframes"), std::string::npos);
+  EXPECT_NE(CallRun(pagx::cli::RunExport, {"export", "--html-no-animations", "--input", inputPath,
+                                           "--output", staticOutput}),
+            0);
+  EXPECT_NE(CallRun(pagx::cli::RunExport,
+                    {"export", "--no-animations", "--input", inputPath, "--output", staticOutput}),
+            0);
+}
+
+// A format-scoped flag used with another format used to be dropped without a word, so the export
+// silently produced output the caller did not ask for.
+CLI_TEST(PAGXCliTest, Export_RejectsFormatScopedFlagOnOtherFormat) {
+  auto inputPath = TestResourcePath("render_basic.pagx");
+  auto svgOutput = TempDir() + "/CliRejectFlag.svg";
+  auto htmlOutput = TempDir() + "/CliRejectFlag.html";
+  // The output directory survives between runs, so drop stale files before asserting nothing is
+  // written for the rejected invocations.
+  std::filesystem::remove(svgOutput);
+  std::filesystem::remove(htmlOutput);
+
+  EXPECT_NE(CallRun(pagx::cli::RunExport,
+                    {"export", "--html-animations", "--input", inputPath, "--output", svgOutput}),
+            0);
+  EXPECT_FALSE(std::filesystem::exists(svgOutput));
+
+  EXPECT_NE(CallRun(pagx::cli::RunExport,
+                    {"export", "--svg-indent", "4", "--input", inputPath, "--output", htmlOutput}),
+            0);
+  EXPECT_FALSE(std::filesystem::exists(htmlOutput));
+
+  EXPECT_NE(CallRun(pagx::cli::RunExport, {"export", "--ppt-ignore-glyphruns", "--input", inputPath,
+                                           "--output", svgOutput}),
+            0);
+  EXPECT_FALSE(std::filesystem::exists(svgOutput));
+
+  EXPECT_EQ(CallRun(pagx::cli::RunExport,
+                    {"export", "--svg-indent", "4", "--input", inputPath, "--output", svgOutput}),
+            0);
+  EXPECT_TRUE(std::filesystem::exists(svgOutput));
 }
 
 CLI_TEST(PAGXCliTest, Import_WriteFailure) {

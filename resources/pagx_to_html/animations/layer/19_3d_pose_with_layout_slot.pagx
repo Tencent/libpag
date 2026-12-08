@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Tests: a layer pinned by `left` that also carries its own x, while rotation.x animates. The tag
+     no longer writes `left`, so the transform has to carry the layout slot plus the local x: 100 + 20
+     at the start, 100 + 120 at the end. Dropping either half put the layer at 100 or at 20.
+     Target: Layer  Channel: x,rotation.x  Type: float
+     Ref: - -->
+<pagx width="360" height="200">
+  <Layer left="0" right="0" top="0" bottom="0">
+    <Rectangle left="0" right="0" top="0" bottom="0"/>
+    <Fill color="#F8FAFC"/>
+  </Layer>
+  <Layer id="slotBox" left="100" top="40" width="120" height="80" x="20">
+    <Rectangle position="60,40" size="120,80"/>
+    <Fill color="#1D4ED8"/>
+  </Layer>
+  <Animations>
+    <Animation id="tiltAndSlide" duration="60" frameRate="60" loop="once">
+      <Object target="slotBox">
+        <Channel name="x" type="float">
+          <Key time="0" value="20" interpolation="linear"/>
+          <Key time="60" value="120"/>
+        </Channel>
+        <Channel name="rotation.x" type="float">
+          <Key time="0" value="0" interpolation="linear"/>
+          <Key time="60" value="30"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+</pagx>

@@ -23,6 +23,7 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include "pagx/html/HTMLAnimationWriter.h"
 #include "pagx/html/HTMLBuilder.h"
 #include "pagx/html/HTMLStyleExtractor.h"
 #include "pagx/html/HTMLWriter.h"
@@ -36,6 +37,47 @@
 #include "pagx/utils/Woff2FontGenerator.h"
 
 namespace pagx {
+
+static bool PreserveResourceEntries(const std::filesystem::path& previous,
+                                    const std::filesystem::path& staged, std::error_code& error) {
+  std::filesystem::directory_iterator entries(previous, error);
+  if (error) {
+    return false;
+  }
+  const std::filesystem::directory_iterator end = {};
+  while (entries != end) {
+    const auto source = entries->path();
+    const auto destination = staged / source.filename();
+    const auto sourceStatus = entries->symlink_status(error);
+    if (error) {
+      return false;
+    }
+    const auto destinationStatus = std::filesystem::symlink_status(destination, error);
+    if (error == std::errc::no_such_file_or_directory) {
+      error.clear();
+    } else if (error) {
+      return false;
+    }
+    if (!std::filesystem::exists(destinationStatus)) {
+      std::filesystem::copy(
+          source, destination,
+          std::filesystem::copy_options::recursive | std::filesystem::copy_options::copy_symlinks,
+          error);
+      if (error) {
+        return false;
+      }
+    } else if (std::filesystem::is_directory(sourceStatus) &&
+               std::filesystem::is_directory(destinationStatus) &&
+               !PreserveResourceEntries(source, destination, error)) {
+      return false;
+    }
+    entries.increment(error);
+    if (error) {
+      return false;
+    }
+  }
+  return true;
+}
 
 //==============================================================================
 // Coordinate rounding
@@ -131,6 +173,19 @@ static std::string RoundPxInStyle(const std::string& style) {
       i = j;
       continue;
     }
+    // A number that is really part of an identifier - `pagx_border0px_0` in an animation name, say -
+    // is not a length. Rounding it renamed the rule and the declaration stopped matching the
+    // keyframes it was written for.
+    if (numStart > 0) {
+      const char prev = style[numStart - 1];
+      const bool identifierChar = (prev >= '0' && prev <= '9') || (prev >= 'a' && prev <= 'z') ||
+                                  (prev >= 'A' && prev <= 'Z') || prev == '_';
+      if (identifierChar) {
+        result += style.substr(numStart, j + 2 - numStart);
+        i = j + 2;
+        continue;
+      }
+    }
 
     std::string numStr = style.substr(numStart, j - numStart);
     float value = static_cast<float>(std::atof(numStr.c_str()));
@@ -202,13 +257,16 @@ static std::string WrapAsHTMLDocument(const std::string& fragment, float width, 
 namespace {
 
 std::string BuildHTML(PAGXDocument& doc, HTMLOutputMode mode, const HTMLExporter::Options& options,
-                      HTMLWriterContext& ctx) {
+                      HTMLWriterContext& ctx, bool exportAnimations,
+                      std::string* errorMsg = nullptr) {
   if (!doc.isLayoutApplied()) {
     doc.applyLayout();
   }
   if (!doc.isLayoutApplied() || doc.hasUnresolvedImports()) {
     return {};
   }
+
+  HTMLAnimationSession animSession(doc, ctx, exportAnimations);
 
   // Pre-pass: for every compatible PlusDarker Layer, render a cropped backdrop PNG with the layer
   // temporarily hidden. The resulting base64 data URLs are consumed by writeLayer below to emit an
@@ -275,6 +333,40 @@ std::string BuildHTML(PAGXDocument& doc, HTMLOutputMode mode, const HTMLExporter
     }
     writer.writeLayer(body, layer);
   }
+  std::string bodyStr = body.release();
+
+  // The SVG defs go in front of the content, as they always have. They are part of the woven string
+  // because a filter primitive inside them can carry keyframes (the colour of a <feFlood>), and the
+  // weaver resolves its tags from the body it is given.
+  {
+    std::string defsStr = defs.release();
+    if (!defsStr.empty()) {
+      HTMLBuilder defsBlock(1, 4096);
+      defsBlock.openTag("svg");
+      defsBlock.addAttr("style", "position:absolute;width:0;height:0;overflow:hidden");
+      defsBlock.closeTagStart();
+      defsBlock.openTag("defs");
+      defsBlock.closeTagStart();
+      defsBlock.addRawContent(defsStr);
+      defsBlock.closeTag();  // </defs>
+      defsBlock.closeTag();  // </svg>
+      bodyStr = defsBlock.release() + bodyStr;
+    }
+  }
+
+  // Animation CSS is independent of the font rules: keep it in its own buffer and emit it in its
+  // own <style> so that changing how fonts are written can never drop the keyframes.
+  std::string animationCss;
+  if (animSession.isActive()) {
+    std::string weaveError;
+    animationCss = animSession.emitKeyframesAndWeave(bodyStr, &weaveError);
+    if (!weaveError.empty()) {
+      if (errorMsg != nullptr) {
+        *errorMsg = weaveError;
+      }
+      return {};
+    }
+  }
 
   // Insert @font-face rules for embedded WOFF2 fonts
   if (!fontFaceRules.empty()) {
@@ -284,20 +376,14 @@ std::string BuildHTML(PAGXDocument& doc, HTMLOutputMode mode, const HTMLExporter
     html.closeTag();  // </style>
   }
 
-  // Insert SVG defs if any
-  std::string defsStr = defs.release();
-  if (!defsStr.empty()) {
-    html.openTag("svg");
-    html.addAttr("style", "position:absolute;width:0;height:0;overflow:hidden");
+  if (!animationCss.empty()) {
+    html.openTag("style");
     html.closeTagStart();
-    html.openTag("defs");
-    html.closeTagStart();
-    html.addRawContent(defsStr);
-    html.closeTag();  // </defs>
-    html.closeTag();  // </svg>
+    html.addRawContent(animationCss);
+    html.closeTag();  // </style>
   }
 
-  html.addRawContent(body.release());
+  html.addRawContent(bodyStr);
 
   html.closeTag();  // </div>
 
@@ -316,10 +402,33 @@ std::string BuildHTML(PAGXDocument& doc, HTMLOutputMode mode, const HTMLExporter
   return result;
 }
 
+// Writes the document's assets into `writeDir` and returns the markup that references them under
+// `urlPrefix`. The two are separate so a caller can stage the assets somewhere else than where the
+// html will finally point.
+std::string BuildHTMLForDirectory(PAGXDocument& doc, const std::string& writeDir,
+                                  const std::string& urlPrefix, HTMLOutputMode mode,
+                                  const HTMLExporter::Options& options, bool exportAnimations,
+                                  std::string* errorMsg = nullptr) {
+  HTMLWriterContext ctx;
+  ctx.docWidth = doc.width;
+  ctx.docHeight = doc.height;
+  ctx.staticImgDir = writeDir;
+  ctx.staticImgUrlPrefix = urlPrefix;
+  ctx.rasterScale = std::clamp(options.rasterScale, 0.01f, 4.0f);
+
+  return BuildHTML(doc, mode, options, ctx, exportAnimations, errorMsg);
+}
+
 }  // namespace
 
 std::string HTMLExporter::ToHTML(PAGXDocument& doc, const std::string& resourceDir,
                                  HTMLOutputMode mode, const Options& options,
+                                 std::string* errorMsg) {
+  return ToHTML(doc, resourceDir, mode, options, false, errorMsg);
+}
+
+std::string HTMLExporter::ToHTML(PAGXDocument& doc, const std::string& resourceDir,
+                                 HTMLOutputMode mode, const Options& options, bool exportAnimations,
                                  std::string* errorMsg) {
   if (!CheckOutputViewExportSupport(doc, "HTML", errorMsg)) {
     return {};
@@ -359,18 +468,20 @@ std::string HTMLExporter::ToHTML(PAGXDocument& doc, const std::string& resourceD
     urlPrefix += '/';
   }
 
-  HTMLWriterContext ctx;
-  ctx.docWidth = doc.width;
-  ctx.docHeight = doc.height;
-  ctx.staticImgDir = resourceDir;
-  ctx.staticImgUrlPrefix = urlPrefix;
-  ctx.rasterScale = std::clamp(options.rasterScale, 0.01f, 4.0f);
-
-  return BuildHTML(doc, mode, options, ctx);
+  return BuildHTMLForDirectory(doc, resourceDir, urlPrefix, mode, options, exportAnimations,
+                               errorMsg);
 }
 
 bool HTMLExporter::ToFile(PAGXDocument& document, const std::string& filePath,
                           const Options& options, std::string* errorMsg) {
+  return ToFile(document, filePath, options, false, errorMsg);
+}
+
+bool HTMLExporter::ToFile(PAGXDocument& document, const std::string& filePath,
+                          const Options& options, bool exportAnimations, std::string* errorMsg) {
+  if (!CheckOutputViewExportSupport(document, "HTML", errorMsg)) {
+    return false;
+  }
   // Derive the resource directory as a sibling of the HTML file named after its stem:
   // "/tmp/abc.html" → resourceDir = "/tmp/abc".
   auto htmlPath = std::filesystem::absolute(std::filesystem::path(filePath));
@@ -386,44 +497,163 @@ bool HTMLExporter::ToFile(PAGXDocument& document, const std::string& filePath,
   auto parentDir = htmlPath.parent_path();
   auto resourceDir = parentDir / stem;
 
-  // ToFile always produces a full HTML document (standalone file needs DOCTYPE).
-  auto html =
-      ToHTML(document, resourceDir.string(), HTMLOutputMode::FullDocument, options, errorMsg);
-  if (html.empty()) {
-    if (errorMsg && errorMsg->empty()) {
-      *errorMsg = "document produced no HTML output.";
-    }
-    return false;
-  }
   if (!parentDir.empty() && !std::filesystem::exists(parentDir)) {
-    std::error_code ec = {};
-    std::filesystem::create_directories(parentDir, ec);
-    if (ec) {
+    std::error_code dirEc = {};
+    std::filesystem::create_directories(parentDir, dirEc);
+    if (dirEc) {
       if (errorMsg) {
         *errorMsg = "failed to create directory: " + parentDir.string();
       }
       return false;
     }
   }
-  std::ofstream file(filePath, std::ios::binary);
-  if (!file) {
-    if (errorMsg) {
-      *errorMsg = "failed to write file: " + filePath;
+
+  // The export writes fonts and rasterized assets while it builds the markup, and it can still fail
+  // afterwards (a channel the animation writer cannot express). Staging the assets keeps such a
+  // failure from leaving a half-written resource folder next to the previous html, and from
+  // overwriting that folder's contents before the new html exists. The staging directory is a
+  // sibling of the final one, so moving it into place never crosses a filesystem.
+  auto stagingDir = parentDir / (stem + ".tmp");
+  auto backupDir = parentDir / (stem + ".bak");
+  auto htmlStaging = parentDir / (stem + ".html.tmp");
+  std::error_code ec = {};
+  // These three names belong to this export only while it runs. Something already sitting there was
+  // not produced by us, so removing it would delete a stranger's file; refusing is the safe answer.
+  for (const auto& reserved : {stagingDir, backupDir, htmlStaging}) {
+    if (std::filesystem::exists(reserved)) {
+      if (errorMsg) {
+        *errorMsg = "refusing to overwrite an existing path: " + reserved.string();
+      }
+      return false;
+    }
+  }
+
+  // ToFile always produces a full HTML document (standalone file needs DOCTYPE). The markup has to
+  // reference the final directory name, not the staging one.
+  auto html = BuildHTMLForDirectory(document, stagingDir.string(), stem + "/",
+                                    HTMLOutputMode::FullDocument, options, exportAnimations);
+  if (html.empty()) {
+    std::filesystem::remove_all(stagingDir, ec);
+    if (errorMsg && errorMsg->empty()) {
+      *errorMsg = "document produced no HTML output.";
     }
     return false;
   }
-  file.write(html.data(), static_cast<std::streamsize>(html.size()));
-  if (!file.good()) {
+  {
+    // The previous html stays untouched until this one is complete: writing straight to `filePath`
+    // truncated it first, so a failure in the middle left the caller with neither version.
+    std::ofstream file(htmlStaging, std::ios::binary);
+    if (!file) {
+      std::error_code cleanupEc = {};
+      std::filesystem::remove_all(stagingDir, cleanupEc);
+      if (errorMsg) {
+        *errorMsg = "failed to write file: " + htmlStaging.string();
+      }
+      return false;
+    }
+    file.write(html.data(), static_cast<std::streamsize>(html.size()));
+    file.flush();
+    if (!file.good()) {
+      file.close();
+      std::error_code cleanupEc = {};
+      std::filesystem::remove(htmlStaging, cleanupEc);
+      std::filesystem::remove_all(stagingDir, cleanupEc);
+      if (errorMsg) {
+        *errorMsg = "write error after opening file: " + htmlStaging.string();
+      }
+      return false;
+    }
+  }
+
+  // A document that wrote no assets leaves no staging directory: keep whatever the previous export
+  // produced rather than creating an empty folder or deleting a folder this export never filled.
+  if (!std::filesystem::exists(stagingDir)) {
+    std::error_code publishEc = {};
+    std::filesystem::rename(htmlStaging, filePath, publishEc);
+    if (publishEc) {
+      std::error_code cleanupEc = {};
+      std::filesystem::remove(htmlStaging, cleanupEc);
+      if (errorMsg) {
+        *errorMsg = "failed to move the html into place: " + publishEc.message();
+      }
+      return false;
+    }
+    return true;
+  }
+  // Move the staged assets into place, keeping the previous folder until the new one is there.
+  const bool hadResources = std::filesystem::exists(resourceDir);
+  if (hadResources) {
+    // The directory is shared with whatever else the caller keeps there: this export only owns the
+    // files it just staged. Carrying the rest over keeps a `keep.txt` the user put beside the assets
+    // from disappearing because a new export happened.
+    std::error_code mergeEc = {};
+    if (!PreserveResourceEntries(resourceDir, stagingDir, mergeEc)) {
+      std::error_code cleanupEc = {};
+      std::filesystem::remove_all(stagingDir, cleanupEc);
+      std::filesystem::remove(htmlStaging, cleanupEc);
+      if (errorMsg) {
+        *errorMsg = "failed to preserve existing resources: " + mergeEc.message();
+      }
+      return false;
+    }
+    std::filesystem::rename(resourceDir, backupDir, ec);
+    if (ec) {
+      std::error_code cleanupEc = {};
+      std::filesystem::remove_all(stagingDir, cleanupEc);
+      std::filesystem::remove(htmlStaging, cleanupEc);
+      if (errorMsg) {
+        *errorMsg = "failed to replace the resource directory: " + ec.message();
+      }
+      return false;
+    }
+  }
+  std::filesystem::rename(stagingDir, resourceDir, ec);
+  if (ec) {
+    std::error_code restoreEc = {};
+    if (hadResources) {
+      std::filesystem::rename(backupDir, resourceDir, restoreEc);
+    }
+    std::error_code cleanupEc = {};
+    std::filesystem::remove_all(stagingDir, cleanupEc);
+    std::filesystem::remove(htmlStaging, cleanupEc);
     if (errorMsg) {
-      *errorMsg = "write error after opening file: " + filePath;
+      *errorMsg = "failed to move the resource directory into place: " + ec.message();
     }
     return false;
+  }
+  // The markup is published last: until this point the previous html and its assets were both intact,
+  // so a failure here can put that pair back instead of leaving a new html next to old resources.
+  {
+    std::error_code publishEc = {};
+    std::filesystem::rename(htmlStaging, filePath, publishEc);
+    if (publishEc) {
+      std::error_code restoreEc = {};
+      std::filesystem::remove_all(resourceDir, restoreEc);
+      if (hadResources) {
+        std::filesystem::rename(backupDir, resourceDir, restoreEc);
+      }
+      std::error_code cleanupEc = {};
+      std::filesystem::remove(htmlStaging, cleanupEc);
+      if (errorMsg) {
+        *errorMsg = "failed to move the html into place: " + publishEc.message();
+      }
+      return false;
+    }
+  }
+  if (hadResources) {
+    std::error_code backupEc = {};
+    std::filesystem::remove_all(backupDir, backupEc);
   }
   return true;
 }
 
 std::shared_ptr<Data> HTMLExporter::ToData(PAGXDocument& document, const Options& options,
                                            std::string* errorMsg) {
+  return ToData(document, options, false, errorMsg);
+}
+
+std::shared_ptr<Data> HTMLExporter::ToData(PAGXDocument& document, const Options& options,
+                                           bool exportAnimations, std::string* errorMsg) {
   if (!CheckOutputViewExportSupport(document, "HTML", errorMsg)) {
     return nullptr;
   }
@@ -436,7 +666,8 @@ std::shared_ptr<Data> HTMLExporter::ToData(PAGXDocument& document, const Options
   ctx.staticImgUrlPrefix = "assets/";
   ctx.rasterScale = std::clamp(options.rasterScale, 0.01f, 4.0f);
 
-  auto html = BuildHTML(document, HTMLOutputMode::FullDocument, options, ctx);
+  auto html =
+      BuildHTML(document, HTMLOutputMode::FullDocument, options, ctx, exportAnimations, errorMsg);
   if (html.empty()) {
     if (errorMsg && errorMsg->empty()) {
       *errorMsg = "document produced no HTML output.";
@@ -456,6 +687,7 @@ std::shared_ptr<Data> HTMLExporter::ToData(PAGXDocument& document, const Options
 #else
   (void)document;
   (void)options;
+  (void)exportAnimations;
   if (errorMsg) {
     *errorMsg = "HTML ZIP export requires PAG_BUILD_HTML or PAG_BUILD_PPT.";
   }

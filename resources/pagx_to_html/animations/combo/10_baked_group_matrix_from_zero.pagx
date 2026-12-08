@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Tests: a shape inside a Group that carries a matrix animates its geometry. The Group flattens, so
+     its matrix lives in the static path data and every rebuilt `d` has to reapply it - including a
+     RoundCorner whose authored radius is 0 (nothing was baked into the outline for it), a Polystar
+     outline and a Path whose own points move.
+     Target: RoundCorner  Channel: radius  Type: float
+     Target: Polystar  Channel: outerRadius  Type: float
+     Target: Path  Channel: point1.y  Type: float
+     Ref: - -->
+<pagx width="320" height="200">
+  <Layer left="0" right="0" top="0" bottom="0">
+    <Rectangle left="0" right="0" top="0" bottom="0"/>
+    <Fill color="#F8FAFC"/>
+  </Layer>
+  <Layer left="0" right="0" top="0" bottom="0">
+    <Group scale="1.2,1.2" position="40,20">
+      <Rectangle position="90,60" size="80,50"/>
+      <RoundCorner id="zeroCorner" radius="0"/>
+      <Polystar id="growStar" type="polygon" pointCount="5" outerRadius="20"
+                position="200,60"/>
+      <Path id="bendPath" data="M 40 140 L 70 110 L 100 140 Z"/>
+      <Fill color="#0E7490"/>
+    </Group>
+  </Layer>
+  <Animations>
+    <Animation id="bakedMatrix" duration="60" frameRate="60" loop="once">
+      <Object target="zeroCorner">
+        <Channel name="radius" type="float">
+          <Key time="0" value="0" interpolation="linear"/>
+          <Key time="60" value="20"/>
+        </Channel>
+      </Object>
+      <Object target="growStar">
+        <Channel name="outerRadius" type="float">
+          <Key time="0" value="20" interpolation="linear"/>
+          <Key time="60" value="32"/>
+        </Channel>
+      </Object>
+      <Object target="bendPath">
+        <Channel name="point1.y" type="float">
+          <Key time="0" value="110" interpolation="linear"/>
+          <Key time="60" value="80"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+</pagx>

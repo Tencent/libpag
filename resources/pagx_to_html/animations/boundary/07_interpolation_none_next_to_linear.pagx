@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Tests: a `none` key next to a `linear` one on the same element. The runtime reads `none` as a
+     hold, so the shared stop has to pin the held value instead of stepping both channels: the slide
+     keeps moving while the alpha stays put until its own next key.
+     Target: Layer  Channel: x,alpha  Type: float
+     Ref: - -->
+<pagx width="320" height="200">
+  <Layer left="0" right="0" top="0" bottom="0">
+    <Rectangle left="0" right="0" top="0" bottom="0"/>
+    <Fill color="#F8FAFC"/>
+  </Layer>
+  <Layer id="holdAlphaSlide" left="40" top="80" width="80" height="40">
+    <Rectangle position="40,20" size="80,40" roundness="6"/>
+    <Fill color="#1D4ED8"/>
+  </Layer>
+  <Animations>
+    <Animation id="noneNextToLinear" duration="60" frameRate="60" loop="once">
+      <Object target="holdAlphaSlide">
+        <Channel name="x" type="float">
+          <Key time="0" value="0" interpolation="linear"/>
+          <Key time="60" value="160"/>
+        </Channel>
+        <Channel name="alpha" type="float">
+          <Key time="0" value="1" interpolation="none"/>
+          <Key time="30" value="0.3" interpolation="none"/>
+          <Key time="60" value="1"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+</pagx>
