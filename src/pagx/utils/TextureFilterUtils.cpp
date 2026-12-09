@@ -42,6 +42,15 @@ NormalizedTextureFilterParams NormalizeTextureFilterParams(float sizeX, float si
           NormalizeTextureParam(radius, defaults.radius)};
 }
 
+TextureFilterValidation ValidateTextureFilterParams(float sizeX, float sizeY, float radius) {
+  TextureFilterValidation result = {};
+  result.params = NormalizeTextureFilterParams(sizeX, sizeY, radius);
+  result.sizeXClamped = sizeX != result.params.sizeX;
+  result.sizeYClamped = sizeY != result.params.sizeY;
+  result.radiusClamped = radius != result.params.radius;
+  return result;
+}
+
 bool IsTextureFilterIdentity(float sizeX, float sizeY, float radius) {
   auto normalized = NormalizeTextureFilterParams(sizeX, sizeY, radius);
   return normalized.sizeX <= 0.0f || normalized.sizeY <= 0.0f || normalized.radius <= 0.0f;

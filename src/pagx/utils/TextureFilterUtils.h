@@ -29,11 +29,24 @@ struct NormalizedTextureFilterParams {
   float radius = 0;
 };
 
+struct TextureFilterValidation {
+  NormalizedTextureFilterParams params = {};
+  bool sizeXClamped = false;
+  bool sizeYClamped = false;
+  bool radiusClamped = false;
+};
+
 /**
  * Clamps finite TextureFilter values to [0, 100] and replaces non-finite values with the PAGX
  * defaults.
  */
 NormalizedTextureFilterParams NormalizeTextureFilterParams(float sizeX, float sizeY, float radius);
+
+/**
+ * Normalizes TextureFilter values and reports which inputs had to be replaced or clamped. Importers
+ * reject non-finite values before calling this, so the flags identify range violations there.
+ */
+TextureFilterValidation ValidateTextureFilterParams(float sizeX, float sizeY, float radius);
 
 /**
  * Returns true when normalized TextureFilter parameters are a visual identity operation.

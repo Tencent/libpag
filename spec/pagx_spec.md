@@ -1350,6 +1350,9 @@ SVG and HTML approximations retain an explicit identity Texture primitive when a
 `radius` is zero, so the filter type and editable parameters survive a round trip. A zero size is
 serialized as zero noise frequency; `data-pagx-size-x`, `data-pagx-size-y`, and
 `data-pagx-radius` preserve the exact editable values when the approximation cannot infer them.
+The standard `baseFrequency` list must contain one or two finite non-negative values.
+Malformed size or radius metadata is ignored with a warning, leaving the standard SVG attributes
+authoritative for the imported values.
 
 Within a layer, the `filters` array order is the filter application order. Layer styles are
 applied before layer filters; Texture keeps its authored position and is not reordered relative to

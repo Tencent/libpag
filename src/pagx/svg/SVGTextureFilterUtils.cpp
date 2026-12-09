@@ -20,6 +20,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
+#include <utility>
 #include "pagx/nodes/TextureFilter.h"
 #include "pagx/utils/StringParser.h"
 #include "pagx/xml/XMLDOM.h"
@@ -49,6 +51,58 @@ std::string Trim(std::string value) {
     return {};
   }
   return value.substr(first, last - first);
+}
+
+// The generic SVG float-list parser is a tolerant scanner. Texture round-trip attributes use this
+// variant so malformed tails and surplus values cannot silently change the represented filter.
+bool ParseStrictFiniteFloatList(const std::string& text, size_t minCount, size_t maxCount,
+                                std::vector<float>* values) {
+  if (values == nullptr) {
+    return false;
+  }
+  std::vector<float> parsed = {};
+  size_t position = 0;
+  while (position < text.size()) {
+    while (position < text.size() &&
+           std::isspace(static_cast<unsigned char>(text[position])) != 0) {
+      ++position;
+    }
+    if (position >= text.size()) {
+      break;
+    }
+    char* numberEnd = nullptr;
+    float value = std::strtof(text.c_str() + position, &numberEnd);
+    if (numberEnd == text.c_str() + position || !std::isfinite(value)) {
+      return false;
+    }
+    parsed.push_back(value);
+    position = static_cast<size_t>(numberEnd - text.c_str());
+    size_t separatorStart = position;
+    while (position < text.size() &&
+           std::isspace(static_cast<unsigned char>(text[position])) != 0) {
+      ++position;
+    }
+    if (position >= text.size()) {
+      break;
+    }
+    if (text[position] == ',') {
+      ++position;
+      while (position < text.size() &&
+             std::isspace(static_cast<unsigned char>(text[position])) != 0) {
+        ++position;
+      }
+      if (position >= text.size()) {
+        return false;
+      }
+    } else if (position == separatorStart) {
+      return false;
+    }
+  }
+  if (parsed.size() < minCount || parsed.size() > maxCount) {
+    return false;
+  }
+  *values = std::move(parsed);
+  return true;
 }
 
 }  // namespace
@@ -133,9 +187,13 @@ SVGTextureFilterParseResult ParseSVGTextureFilterAttributes(
     return result;
   }
 
-  auto frequency = ParseFloatList(attributes.baseFrequency);
-  if (frequency.empty() || !IsFiniteNonNegative(frequency[0]) ||
+  std::vector<float> frequency = {};
+  if (!ParseStrictFiniteFloatList(attributes.baseFrequency, 1, 2, &frequency) ||
+      !IsFiniteNonNegative(frequency[0]) ||
       (frequency.size() > 1 && !IsFiniteNonNegative(frequency[1]))) {
+    result.warnings.push_back(
+        "TextureFilter baseFrequency must contain one or two finite non-negative numbers; "
+        "filter ignored.");
     return result;
   }
 
@@ -143,11 +201,13 @@ SVGTextureFilterParseResult ParseSVGTextureFilterAttributes(
   auto sizeY = frequency.size() > 1 ? TextureSVGSize(frequency[1]) : sizeX;
   auto sizeXText = Trim(attributes.metadataSizeX);
   auto sizeYText = Trim(attributes.metadataSizeY);
-  if ((!sizeXText.empty() && !ParseFiniteFloat(sizeXText, &sizeX)) ||
-      (!sizeYText.empty() && !ParseFiniteFloat(sizeYText, &sizeY))) {
+  if (!sizeXText.empty() && !ParseFiniteFloat(sizeXText, &sizeX)) {
     result.warnings.push_back(
-        "TextureFilter size attributes must be finite numbers; filter ignored.");
-    return result;
+        "TextureFilter data-pagx-size-x must be a finite number; metadata ignored.");
+  }
+  if (!sizeYText.empty() && !ParseFiniteFloat(sizeYText, &sizeY)) {
+    result.warnings.push_back(
+        "TextureFilter data-pagx-size-y must be a finite number; metadata ignored.");
   }
 
   float scale = 0.0f;
@@ -161,25 +221,25 @@ SVGTextureFilterParseResult ParseSVGTextureFilterAttributes(
   auto radiusText = Trim(attributes.metadataRadius);
   if (!radiusText.empty() && !ParseFiniteFloat(radiusText, &radius)) {
     result.warnings.push_back(
-        "TextureFilter radius attribute must be a finite number; filter ignored.");
-    return result;
+        "TextureFilter data-pagx-radius must be a finite number; metadata ignored.");
   }
   if (!std::isfinite(sizeX) || !std::isfinite(sizeY) || !std::isfinite(radius)) {
     result.warnings.push_back("TextureFilter parameters overflow float range; filter ignored.");
     return result;
   }
-  if (sizeX < 0 || sizeX > 100 || sizeY < 0 || sizeY > 100 || radius > 100) {
+  auto validation = ValidateTextureFilterParams(sizeX, sizeY, radius);
+  if (validation.sizeXClamped || validation.sizeYClamped || validation.radiusClamped) {
     result.warnings.push_back(
         "TextureFilter parameters were clamped to the supported [0,100] range.");
   }
-  auto normalized = NormalizeTextureFilterParams(sizeX, sizeY, radius);
-  result.params.sizeX = normalized.sizeX;
-  result.params.sizeY = normalized.sizeY;
-  result.params.radius = normalized.radius;
-  result.params.frequencyX = TextureSVGFrequency(normalized.sizeX);
-  result.params.frequencyY = TextureSVGFrequency(normalized.sizeY);
-  result.params.displacementScale =
-      normalized.sizeX > 0.0f && normalized.sizeY > 0.0f ? 2.0f * normalized.radius : 0.0f;
+  result.params.sizeX = validation.params.sizeX;
+  result.params.sizeY = validation.params.sizeY;
+  result.params.radius = validation.params.radius;
+  result.params.frequencyX = TextureSVGFrequency(validation.params.sizeX);
+  result.params.frequencyY = TextureSVGFrequency(validation.params.sizeY);
+  result.params.displacementScale = validation.params.sizeX > 0.0f && validation.params.sizeY > 0.0f
+                                        ? 2.0f * validation.params.radius
+                                        : 0.0f;
 
   auto originalSeed = attributes.metadataSeed;
   auto seedText = originalSeed.empty() ? attributes.seed : originalSeed;

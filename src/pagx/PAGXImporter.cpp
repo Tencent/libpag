@@ -2682,19 +2682,19 @@ static TextureFilter* ParseTextureFilter(const DOMNode* node, PAGXDocument* doc)
   filter->sizeX = GetTextureFloatAttribute(node, "sizeX", Default<TextureFilter>().sizeX, doc);
   filter->sizeY = GetTextureFloatAttribute(node, "sizeY", Default<TextureFilter>().sizeY, doc);
   filter->radius = GetTextureFloatAttribute(node, "radius", Default<TextureFilter>().radius, doc);
-  auto normalized = NormalizeTextureFilterParams(filter->sizeX, filter->sizeY, filter->radius);
-  if (filter->sizeX != normalized.sizeX) {
+  auto validation = ValidateTextureFilterParams(filter->sizeX, filter->sizeY, filter->radius);
+  if (validation.sizeXClamped) {
     ReportError(doc, node, "TextureFilter sizeX was clamped to the supported [0,100] range.");
   }
-  if (filter->sizeY != normalized.sizeY) {
+  if (validation.sizeYClamped) {
     ReportError(doc, node, "TextureFilter sizeY was clamped to the supported [0,100] range.");
   }
-  if (filter->radius != normalized.radius) {
+  if (validation.radiusClamped) {
     ReportError(doc, node, "TextureFilter radius was clamped to the supported [0,100] range.");
   }
-  filter->sizeX = normalized.sizeX;
-  filter->sizeY = normalized.sizeY;
-  filter->radius = normalized.radius;
+  filter->sizeX = validation.params.sizeX;
+  filter->sizeY = validation.params.sizeY;
+  filter->radius = validation.params.radius;
   auto seed = Default<TextureFilter>().seed;
   auto* seedAttribute = node->findAttribute("seed");
   if (seedAttribute != nullptr && !seedAttribute->empty() &&
