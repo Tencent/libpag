@@ -3,6 +3,7 @@ import {
     VIDEO_DECODE_SEEK_TIMEOUT_FRAME,
     VIDEO_PLAYBACK_RATE_MAX,
     VIDEO_PLAYBACK_RATE_MIN,
+    VIDEO_PRESENT_TIMEOUT_FRAME,
 } from '../constant';
 import {addListener, removeListener, removeAllListeners} from '../utils/video-listener';
 import {IPHONE, WECHAT, SAFARI_OR_IOS_WEBVIEW} from '../utils/ua';
@@ -14,6 +15,13 @@ import {isInstanceOf} from '../utils/type-utils';
 import {destroyVerify} from "../utils/decorators";
 
 const UHD_RESOLUTION = 3840;
+const VIDEO_WAIT_TIMEOUT = 1000;
+const VIDEO_FRAME_TOLERANCE = 1e-6;
+
+type PresentationWait = {
+    targetFrame: number;
+    complete: (presented: boolean) => void;
+};
 
 // Get video initiated token on Wechat browser.
 const getWechatNetwork = () => {
@@ -77,6 +85,12 @@ export class VideoReader {
     private bitmapCtx: OffscreenCanvasRenderingContext2D | null = null;
     private currentFrame = -1;
     private targetFrame = -1;
+    private presentedTime = -1;
+    private trackingPresentation = false;
+    private presentationHandle = 0;
+    private readonly framePresentedCallback = this.onFramePresented.bind(this);
+    private presentationWait: PresentationWait | null = null;
+    private tailPaused = false;
     private visibilityHandle: (() => void) | null = null;
 
     public constructor(
@@ -116,6 +130,7 @@ export class VideoReader {
             this.disablePlaybackRate = true;
         }
         this.linkPlayer(PAGModule.currentPlayer);
+        this.trackPresentation();
     }
 
     public async prepare(targetFrame: number, playbackRate: number): Promise<void> {
@@ -125,6 +140,7 @@ export class VideoReader {
         const promise = new Promise<void>(async (resolve) => {
             this.setError(null); // reset error
             this.isSought = false; // reset seek status
+            this.tailPaused = false;
             const {currentTime} = this.videoEl!;
             const targetTime = targetFrame / this.frameRate;
 
@@ -149,6 +165,13 @@ export class VideoReader {
                             resolveInner();
                         });
                     });
+                }
+            } else if (this.shouldPrepareLastFrame(targetFrame)) {
+                if (!(await this.prepareLastFrame(targetFrame))) {
+                    // Drop the frame id so the decoder cannot upload a stale picture for the tail.
+                    this.currentFrame = -1;
+                    resolve();
+                    return;
                 }
             } else {
                 if (Math.round(targetTime * this.frameRate) === Math.round(currentTime * this.frameRate)) {
@@ -180,7 +203,7 @@ export class VideoReader {
                 this.videoEl.playbackRate = targetPlaybackRate;
             }
 
-            if (this.isPlaying && this.videoEl.paused) {
+            if (this.isPlaying && this.videoEl.paused && !this.tailPaused) {
                 try {
                     await this.play();
                 } catch (e) {
@@ -246,6 +269,8 @@ export class VideoReader {
     }
 
     public onDestroy() {
+        this.presentationWait?.complete(false);
+        this.stopPresentation();
         this.isDestroyed = true;
         if (this.player) {
             this.player.unlinkVideoReader(this);
@@ -259,6 +284,228 @@ export class VideoReader {
         this.videoEl = null;
         this.bitmapCanvas = null;
         this.bitmapCtx = null;
+    }
+
+    private shouldPrepareLastFrame(targetFrame: number): boolean {
+        const video = this.videoEl;
+        if (IPHONE || video === null) {
+            return false;
+        }
+        if (!SAFARI_OR_IOS_WEBVIEW && typeof video.requestVideoFrameCallback !== 'function') {
+            return false;
+        }
+        return targetFrame === this.lastFrame();
+    }
+
+    private lastFrame(): number {
+        const video = this.videoEl;
+        if (video === null || this.frameRate <= 0 || !isFinite(video.duration) || video.duration <= 0) {
+            return -1;
+        }
+        return Math.round(video.duration * this.frameRate) - 1;
+    }
+
+    private presentedFrame(): number {
+        return this.presentedTime < 0 ? -1 : Math.floor(this.presentedTime * this.frameRate + VIDEO_FRAME_TOLERANCE);
+    }
+
+    /**
+     * The video element presents frames slightly behind its currentTime, and Safari presents the
+     * previous frame when seeking to an exact frame boundary. Both are corrected by the frame that
+     * follows, but the last frame has no next frame, so it would keep a stale picture. Waits for the
+     * live presentation first, then forces the frame with a mid-frame seek when playback stops on the
+     * wrong picture instead of waiting for the next frame.
+     *
+     * An ended video already presented the last frame, but the seek is still required: play() rewinds
+     * ended media to its beginning, so the tail would be replaced by the first frame. Seeking back
+     * clears the ended state first.
+     */
+    private async prepareLastFrame(targetFrame: number): Promise<boolean> {
+        const video = this.videoEl;
+        if (video === null) {
+            return false;
+        }
+        if (!video.seeking && !video.ended && this.presentedFrame() === targetFrame) {
+            return true;
+        }
+        if (!video.paused && !video.ended && typeof video.requestVideoFrameCallback === 'function') {
+            this.isSought = true;
+            const playbackRate = Math.max(Math.abs(video.playbackRate), VIDEO_PLAYBACK_RATE_MIN);
+            const timeout = Math.min(
+                VIDEO_WAIT_TIMEOUT,
+                (1000 / this.frameRate / playbackRate) * VIDEO_PRESENT_TIMEOUT_FRAME,
+            );
+            if (await this.waitForPresentation(targetFrame, timeout)) {
+                return true;
+            }
+            if (this.isDestroyed || this.videoEl === null) {
+                return false;
+            }
+            if (this.videoEl.error !== null) {
+                this.setError(this.videoEl.error);
+                return false;
+            }
+        }
+        return this.seekToLastFrame(targetFrame);
+    }
+
+    private async seekToLastFrame(targetFrame: number): Promise<boolean> {
+        const video = this.videoEl;
+        if (video === null) {
+            return false;
+        }
+        // Aim at the middle of the frame: seeking to the frame start makes Safari present the
+        // previous frame because of how the media timeline is rounded.
+        const targetTime = (targetFrame + 0.5) / this.frameRate;
+        this.isSought = true;
+        // Keep the video paused after the seek: the element stays in the ended state right after
+        // seeking back from the end, and play() rewinds ended media to the beginning, which would
+        // replace the tail with the first frame. The next prepare() seeks away and resumes playback.
+        this.tailPaused = true;
+        // Pause before seeking: a playing video keeps presenting frames while the seek is in flight,
+        // so the uploaded picture may still be the previous one.
+        if (!video.paused) {
+            video.pause();
+        }
+        // The seek skips the canplay wait of seek(): a video that already reached its end often
+        // stays below HAVE_FUTURE_DATA afterwards, so waiting for canplay would time out before the
+        // seek that brings the current frame back is issued.
+        if (!(await this.seekToTime(targetTime))) {
+            this.setError('Seek operation timed out.');
+            return false;
+        }
+        if (this.isDestroyed || this.videoEl === null) {
+            return false;
+        }
+        const landingTime = video.currentTime;
+        await new Promise<void>((resolve) => {
+            requestAnimationFrame(() => {
+                resolve();
+            });
+        });
+        if (this.isDestroyed || this.videoEl === null) {
+            return false;
+        }
+        this.presentedTime = landingTime;
+        return true;
+    }
+
+    private waitForPresentation(targetFrame: number, timeout: number): Promise<boolean> {
+        const video = this.videoEl;
+        if (video === null) {
+            return Promise.resolve(false);
+        }
+        return new Promise<boolean>((resolve) => {
+            let settled = false;
+            const wait: PresentationWait = {
+                targetFrame: targetFrame,
+                complete: (presented: boolean) => {
+                    if (settled) {
+                        return;
+                    }
+                    settled = true;
+                    clearTimeout(timer);
+                    removeListener(video, 'ended', onEnded);
+                    removeListener(video, 'error', onEnded);
+                    if (this.presentationWait === wait) {
+                        this.presentationWait = null;
+                    }
+                    resolve(presented);
+                },
+            };
+            const onEnded = () => {
+                wait.complete(false);
+            };
+            const timer = setTimeout(() => {
+                wait.complete(false);
+            }, timeout);
+            this.presentationWait = wait;
+            addListener(video, 'ended', onEnded);
+            addListener(video, 'error', onEnded);
+        });
+    }
+
+    private seekToTime(targetTime: number): Promise<boolean> {
+        const video = this.videoEl;
+        if (video === null) {
+            return Promise.resolve(false);
+        }
+        const frameRate = this.frameRate;
+        return new Promise<boolean>((resolve) => {
+            let settled = false;
+            const finish = (seeked: boolean) => {
+                if (settled) {
+                    return;
+                }
+                settled = true;
+                clearTimeout(timer);
+                removeListener(video, 'seeked', onSeeked);
+                removeListener(video, 'error', onError);
+                resolve(seeked);
+            };
+            const onSeeked = () => {
+                const landedFrame = Math.floor(video.currentTime * frameRate + VIDEO_FRAME_TOLERANCE);
+                const targetFrame = Math.floor(targetTime * frameRate + VIDEO_FRAME_TOLERANCE);
+                if (!video.seeking && landedFrame === targetFrame) {
+                    finish(true);
+                }
+            };
+            const onError = () => {
+                finish(false);
+            };
+            const timer = setTimeout(() => {
+                finish(false);
+            }, (1000 / frameRate) * VIDEO_DECODE_SEEK_TIMEOUT_FRAME);
+            addListener(video, 'seeked', onSeeked);
+            addListener(video, 'error', onError);
+            try {
+                video.currentTime = targetTime;
+            } catch (e) {
+                finish(false);
+            }
+        });
+    }
+
+    private trackPresentation() {
+        if (this.trackingPresentation) {
+            return;
+        }
+        const video = this.videoEl;
+        if (IPHONE || video === null || typeof video.requestVideoFrameCallback !== 'function') {
+            return;
+        }
+        this.trackingPresentation = true;
+        this.presentationHandle = video.requestVideoFrameCallback(this.framePresentedCallback);
+    }
+
+    private onFramePresented(_now: number, metadata: VideoFrameCallbackMetadata) {
+        const video = this.videoEl;
+        if (!this.trackingPresentation || video === null) {
+            return;
+        }
+        this.presentationHandle = video.requestVideoFrameCallback(this.framePresentedCallback);
+        if (video.seeking) {
+            return;
+        }
+        this.presentedTime = metadata.mediaTime;
+        const wait = this.presentationWait;
+        if (wait !== null && wait.targetFrame === this.presentedFrame()) {
+            wait.complete(true);
+        }
+    }
+
+    private stopPresentation() {
+        this.trackingPresentation = false;
+        if (this.videoEl !== null && this.presentationHandle !== 0) {
+            this.videoEl.cancelVideoFrameCallback(this.presentationHandle);
+        }
+        this.presentationHandle = 0;
+        this.presentedTime = -1;
+    }
+
+    private invalidatePresentation() {
+        this.stopPresentation();
+        this.trackPresentation();
     }
 
     private seek(targetTime: number, play = true) {
@@ -299,6 +546,7 @@ export class VideoReader {
                 }
                 removeListener(this.videoEl, 'canplay', onCanPlay);
                 // Now that we have enough data, perform the seek.
+                this.invalidatePresentation();
                 this.videoEl.currentTime = targetTime;
                 addListener(this.videoEl, 'seeked', onSeeked);
             };
@@ -317,6 +565,7 @@ export class VideoReader {
                 addListener(this.videoEl, 'canplay', onCanPlay);
             } else {
                 // We already have enough data to perform the seek.
+                this.invalidatePresentation();
                 this.videoEl!.currentTime = targetTime;
                 addListener(this.videoEl, 'seeked', onSeeked);
             }
