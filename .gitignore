@@ -125,3 +125,7 @@ cli/npm/preview
 
 # Local-only helper scripts (not part of the project)
 pagx/wechat/script/copy-to-cocraft.js
+
+# Local libpag.xcframework built by ios/PAGXSwiftUI/build_xcframework.sh
+ios/PAGXSwiftUI/libpag.xcframework
+ios/PAGXSwiftUI/.xcframework-staging
