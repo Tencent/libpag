@@ -42,7 +42,7 @@ class LayoutNode;
  */
 class LayoutContext {
  public:
-  explicit LayoutContext(const FontConfig* fontConfig);
+  explicit LayoutContext(const FontConfig* fontConfig, bool snapLayoutPositions = true);
 
   // Finds a typeface for the given family/style. Searches user-registered fonts first,
   // then falls back to system font lookup via MakeFromName.
@@ -89,12 +89,19 @@ class LayoutContext {
   // only asserting that geometry still matches — which it would even with the memo deleted.
   int layoutMemoHits = 0;
 
+  // Whole-pixel snapping for layout-generated positions. Vector exporters disable it so a size
+  // that cannot sit on the grid (e.g. 13px centered in 16px) keeps its sub-pixel offset.
+  bool snapsLayoutPositions() const {
+    return snapLayoutPositions;
+  }
+
  private:
   void ensureSystemFallbacks();
 
   static constexpr size_t MaxLayoutDepth = 256;
   size_t layoutDepth = 0;
   const FontConfig* fontConfig = nullptr;
+  bool snapLayoutPositions = true;
   std::shared_ptr<AllocationBudget> allocationBudget = nullptr;
   std::vector<TypefaceHolder> systemFallbacks = {};
   bool systemFallbacksLoaded = false;

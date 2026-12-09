@@ -180,8 +180,12 @@ void LayoutNode::PerformConstraintLayout(const std::vector<LayoutNode*>& nodes, 
           CalculateConstrainedPosition(cw, ch, child->layoutWidth(), child->layoutHeight(), *child);
       float relX = std::isnan(pos.x) ? 0.0f : pos.x;
       float relY = std::isnan(pos.y) ? 0.0f : pos.y;
-      float finalX = hasPadding ? std::round(relX + padding.left) : std::round(relX);
-      float finalY = hasPadding ? std::round(relY + padding.top) : std::round(relY);
+      float finalX = hasPadding ? relX + padding.left : relX;
+      float finalY = hasPadding ? relY + padding.top : relY;
+      if (context == nullptr || context->snapsLayoutPositions()) {
+        finalX = std::round(finalX);
+        finalY = std::round(finalY);
+      }
       // Phase 4: write self position and layoutX/layoutY.
       child->setLayoutPosition(context, finalX, finalY);
     }

@@ -445,8 +445,11 @@ class PAGXDocument : public Node {
    * measured, so an unmounted composition cannot activate its own cyclic content during export.
    * Local external documents are laid out with the host font config like applyLayout.
    * @param fontConfig optional font config for text measurement; nullptr keeps the current one.
+   * @param snapLayoutPositions rounds layout-generated positions to whole pixels; disable it for
+   *        vector output that must preserve sub-pixel centering (e.g. a 13px item in a 16px box).
    */
-  void applyReachableLayout(const FontConfig* fontConfig = nullptr);
+  void applyReachableLayout(const FontConfig* fontConfig = nullptr,
+                            bool snapLayoutPositions = true);
 
   /**
    * Returns true if applyLayout() has been called at least once.
@@ -563,7 +566,8 @@ class PAGXDocument : public Node {
   // the re-layout is appended to it, so notifyChange can auto-refresh siblings that auto layout
   // repositioned without the caller having to list them.
   void applyLayout(const FontConfig* config, std::unordered_set<const PAGXDocument*>& visited,
-                   std::vector<Layer*>* changedOut, bool mountImports, bool reachableOnly = false);
+                   std::vector<Layer*>* changedOut, bool mountImports, bool reachableOnly = false,
+                   bool snapLayoutPositions = true);
   static void layoutLayers(const std::vector<Layer*>& layers, float containerW, float containerH,
                            LayoutContext* context);
 

@@ -295,15 +295,15 @@ void PAGXDocument::applyLayout(const FontConfig* config) {
   applyLayout(config, visited, nullptr, true);
 }
 
-void PAGXDocument::applyReachableLayout(const FontConfig* config) {
+void PAGXDocument::applyReachableLayout(const FontConfig* config, bool snapLayoutPositions) {
   std::unordered_set<const PAGXDocument*> visited = {};
-  applyLayout(config, visited, nullptr, true, true);
+  applyLayout(config, visited, nullptr, true, true, snapLayoutPositions);
 }
 
 void PAGXDocument::applyLayout(const FontConfig* config,
                                std::unordered_set<const PAGXDocument*>& visited,
                                std::vector<Layer*>* changedOut, bool mountImports,
-                               bool reachableOnly) {
+                               bool reachableOnly, bool snapLayoutPositions) {
   if (DocumentHasConflictingImportSources(this)) {
     errors.push_back("Layer cannot declare both 'composition' and 'import' sources.");
     layoutApplied = false;
@@ -342,7 +342,7 @@ void PAGXDocument::applyLayout(const FontConfig* config,
     }
   }
   resetLayoutState();
-  LayoutContext context(&_fontConfig);
+  LayoutContext context(&_fontConfig, snapLayoutPositions);
   std::vector<Layer*> reachable = {};
   if (reachableOnly) {
     std::unordered_set<const Layer*> seen = {};
@@ -390,8 +390,8 @@ void PAGXDocument::applyLayout(const FontConfig* config,
         // consistent across the embedded boundary rather than using the external doc's own config.
         // changedOut is intentionally not forwarded: an external document has its own notifyChange
         // chain, and runtime layers inside it are rebuilt by that document's scenes.
-        layer->externalDoc->applyLayout(&_fontConfig, visited, nullptr, mountImports,
-                                        reachableOnly);
+        layer->externalDoc->applyLayout(&_fontConfig, visited, nullptr, mountImports, reachableOnly,
+                                        snapLayoutPositions);
       }
     }
   }
