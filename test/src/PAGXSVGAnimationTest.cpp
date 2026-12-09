@@ -660,6 +660,7 @@ TEST(PAGXSVGAnimationTest, RuntimeStationaryDerivativeKeepsParameterAccuracy) {
   EXPECT_NEAR(pagx::SolveBezierEasing(1, 0, 0, 1, time), expected, 0.000001);
 }
 
+#ifdef PAG_TEST_ACCESS_PRIVATE
 TEST(PAGXSVGAnimationTest, WriterPreservesFullTurnWithTranslationAndScale) {
   auto document = pagx::PAGXDocument::Make(100, 100);
   auto* layer = document->makeNode<pagx::Layer>();
@@ -694,7 +695,9 @@ TEST(PAGXSVGAnimationTest, WriterPreservesFullTurnWithTranslationAndScale) {
   EXPECT_NE(xml.find("values=\"0 0;100 0\""), std::string::npos);
   EXPECT_FALSE(writer.failed());
 }
+#endif
 
+#ifdef PAG_TEST_ACCESS_PRIVATE
 TEST(PAGXSVGAnimationTest, WriterMatrixShortestArcCrossingPi) {
   auto document = pagx::PAGXDocument::Make(100, 100);
   auto* layer = document->makeNode<pagx::Layer>();
@@ -734,7 +737,9 @@ TEST(PAGXSVGAnimationTest, WriterMatrixShortestArcCrossingPi) {
   }
   EXPECT_TRUE(found);
 }
+#endif
 
+#ifdef PAG_TEST_ACCESS_PRIVATE
 TEST(PAGXSVGAnimationTest, WriterPausedOffsetFreezesPoseUntilHostStarts) {
   auto document = pagx::PAGXDocument::Make(100, 100);
   auto* layer = document->makeNode<pagx::Layer>();
@@ -767,7 +772,9 @@ TEST(PAGXSVGAnimationTest, WriterPausedOffsetFreezesPoseUntilHostStarts) {
   EXPECT_NE(xml.find("begin=\"0s\""), std::string::npos);
   EXPECT_EQ(xml.find("begin=\"indefinite\""), std::string::npos);
 }
+#endif
 
+#ifdef PAG_TEST_ACCESS_PRIVATE
 TEST(PAGXSVGAnimationTest, WriterSmallBudgetPropagatesFailure) {
   auto document = pagx::PAGXDocument::Make(100, 100);
   auto* layer = document->makeNode<pagx::Layer>();
@@ -789,6 +796,7 @@ TEST(PAGXSVGAnimationTest, WriterSmallBudgetPropagatesFailure) {
   EXPECT_TRUE(writer.failed());
   EXPECT_FALSE(writer.failureReason().empty());
 }
+#endif
 
 TEST(PAGXSVGAnimationTest, EmptySingleAndDuplicateKeysCompileWithoutDroppingEvents) {
   auto document = pagx::PAGXDocument::Make(100, 100);
@@ -1024,6 +1032,7 @@ TEST(PAGXSVGAnimationTest, RuntimeFloatDifferenceUsesDoubleBeforeInterpolation) 
   EXPECT_FLOAT_EQ(pagx::LerpKeyframeValue<float>(-maximum, maximum, 0.5), 0);
 }
 
+#ifdef PAG_TEST_ACCESS_PRIVATE
 TEST(PAGXSVGAnimationTest, PolystarPointCountIsCheckedBeforeSampling) {
   auto document = pagx::PAGXDocument::Make(100, 100);
   auto* star = document->makeNode<pagx::Polystar>();
@@ -1045,7 +1054,9 @@ TEST(PAGXSVGAnimationTest, PolystarPointCountIsCheckedBeforeSampling) {
   EXPECT_FALSE(writer.WritePolystarDataAnimates(output, star));
   EXPECT_TRUE(writer.failed());
 }
+#endif
 
+#ifdef PAG_TEST_ACCESS_PRIVATE
 TEST(PAGXSVGAnimationTest, ThreeGroupAlphaFactorsRecoverFromZeroWithoutRatio) {
   auto document = pagx::PAGXDocument::Make(100, 100);
   auto* animation = document->makeNode<pagx::Animation>();
@@ -1084,6 +1095,7 @@ TEST(PAGXSVGAnimationTest, ThreeGroupAlphaFactorsRecoverFromZeroWithoutRatio) {
   EXPECT_EQ(values.compare(values.size() - 2, 2, ";1"), 0) << xml;
   EXPECT_FALSE(writer.failed());
 }
+#endif
 
 TEST(PAGXSVGAnimationTest, RepeatingGatesUseRestartedClockWithoutUnsupportedRepeatEvent) {
   auto document = pagx::PAGXDocument::Make(100, 100);
@@ -1286,6 +1298,7 @@ TEST(PAGXSVGAnimationTest, VisibilityOffsetAndPingPongMatchActualIntegerClock) {
   }
 }
 
+#ifdef PAG_TEST_ACCESS_PRIVATE
 TEST(PAGXSVGAnimationTest, RepeaterMaximumUsesSignedRightBezierHandle) {
   auto document = pagx::PAGXDocument::Make(100, 100);
   auto* repeater = document->makeNode<pagx::Repeater>();
@@ -1310,6 +1323,7 @@ TEST(PAGXSVGAnimationTest, RepeaterMaximumUsesSignedRightBezierHandle) {
     EXPECT_LE(std::get<float>(channel->evaluateAt(time, 100)), maximum);
   }
 }
+#endif
 
 TEST(PAGXSVGAnimationTest, StaticPositiveBaseAndDynamicOffsetHavePowerCertificate) {
   auto document = pagx::PAGXDocument::Make(100, 100);
@@ -1469,6 +1483,7 @@ TEST(PAGXSVGAnimationTest, OrderedMatrixComponentsAndAnchorsReconstructPreparedP
   EXPECT_FALSE(writer.failed());
 }
 
+#ifdef PAG_TEST_ACCESS_PRIVATE
 TEST(PAGXSVGAnimationTest, MatrixAndAnchorFromDistinctAnimationsShareEquivalentClock) {
   auto document = pagx::PAGXDocument::Make(100, 100);
   auto* layer = document->makeNode<pagx::Layer>();
@@ -1502,6 +1517,7 @@ TEST(PAGXSVGAnimationTest, MatrixAndAnchorFromDistinctAnimationsShareEquivalentC
   EXPECT_NEAR(actual.tx, -10, 0.001);
   EXPECT_FALSE(writer.failed());
 }
+#endif
 
 TEST(PAGXSVGAnimationTest, AffineMatrix3DWithHomogeneousScaleIsGeneratedNotFieldRejected) {
   auto document = pagx::PAGXDocument::Make(100, 100);
@@ -1548,6 +1564,7 @@ TEST(PAGXSVGAnimationTest, AffineMatrix3DWithHomogeneousScaleIsGeneratedNotField
       pagx::HasCondition(descriptor.conditions, pagx::SVGChannelCondition::AffineProjection));
 }
 
+#ifdef PAG_TEST_ACCESS_PRIVATE
 TEST(PAGXSVGAnimationTest, ActiveNoiseFailsAtActualWriterDescriptor) {
   auto document = pagx::PAGXDocument::Make(100, 100);
   auto* noise = document->makeNode<pagx::NoiseFilter>();
@@ -1571,6 +1588,7 @@ TEST(PAGXSVGAnimationTest, ActiveNoiseFailsAtActualWriterDescriptor) {
   EXPECT_EQ(descriptor.capability, pagx::SVGCapabilityClass::Baked);
   EXPECT_EQ(descriptor.consumer, pagx::SVGChannelConsumer::Filter);
 }
+#endif
 
 TEST(PAGXSVGAnimationTest, WrappedOperationChainRebuildsPreparedDocumentGeometry) {
   auto document = pagx::PAGXDocument::Make(400, 400);
@@ -1632,6 +1650,7 @@ TEST(PAGXSVGAnimationTest, WrappedOperationChainRebuildsPreparedDocumentGeometry
   EXPECT_FALSE(writer.failed());
 }
 
+#ifdef PAG_TEST_ACCESS_PRIVATE
 TEST(PAGXSVGAnimationTest, NonReachableReverseKeyDoesNotOwnExtraClockTick) {
   auto document = pagx::PAGXDocument::Make(100, 100);
   auto* layer = document->makeNode<pagx::Layer>();
@@ -1664,6 +1683,7 @@ TEST(PAGXSVGAnimationTest, NonReachableReverseKeyDoesNotOwnExtraClockTick) {
         << time << xml;
   }
 }
+#endif
 
 TEST(PAGXSVGAnimationTest, DiagonalSourceShortcutAndIllegalNativeHandleRetainProvedOutput) {
   auto document = pagx::PAGXDocument::Make(100, 100);
@@ -1854,6 +1874,7 @@ TEST(PAGXSVGAnimationTest, FirstContentTickMatchesSourceDoubleFrameThreshold) {
   EXPECT_GE(static_cast<double>(tick) * clock.frameRate / 1000000, 5);
 }
 
+#ifdef PAG_TEST_ACCESS_PRIVATE
 TEST(PAGXSVGAnimationTest, ActualWriterRejectsInvalidPrimitivePayloadInEveryPolicy) {
   auto document = pagx::PAGXDocument::Make(100, 100);
   auto* rectangle = document->makeNode<pagx::Rectangle>();
@@ -1876,6 +1897,7 @@ TEST(PAGXSVGAnimationTest, ActualWriterRejectsInvalidPrimitivePayloadInEveryPoli
     EXPECT_TRUE(output.release().empty());
   }
 }
+#endif
 
 TEST(PAGXSVGAnimationTest, DiscreteBoundariesAndLeftValuesUseActualContentTicks) {
   auto document = pagx::PAGXDocument::Make(100, 100);
