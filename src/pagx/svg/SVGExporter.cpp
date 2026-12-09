@@ -7058,9 +7058,11 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
   }
   // excludeChildEffects selects a style input that excludes the children's own effects. Building
   // that independent input in SVG would require re-recording a partial subtree, so the layer is
-  // baked with the renderer tree, which already applies the flag exactly.
+  // baked with the renderer tree, which already applies the flag exactly. Backdrop-consuming
+  // styles (glass, background blur) have no vector form at all, so they keep the bake even when
+  // no descendant owns an effect.
   bool exactStyleBake = !compositePartial && LayerHasExcludeChildEffectsStyle(layer) &&
-                        LayerContentsHaveEffects(layer);
+                        (LayerHasBackdropStyle(layer) || LayerContentsHaveEffects(layer));
   if (exactStyleBake) {
     if (_rejectUnsupported || animated) {
       addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
