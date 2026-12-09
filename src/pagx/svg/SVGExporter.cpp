@@ -439,6 +439,12 @@ static bool HasNodeAnimation(const SVGAnimationWriter& writer, const Node* node)
   }
 }
 
+// A folded transform is written onto the emitted elements, where an animated transform channel
+// replaces rather than composes with it. Bodies with any binding keep their wrapper <g>.
+static bool LayerBodyIsAnimated(const SVGAnimationWriter& writer, const Layer* layer) {
+  return writer.HasLayerAnimates(layer) || HasNodeAnimation(writer, layer);
+}
+
 // Inverse of a 2D affine matrix; identity when the matrix is singular.
 static Matrix InvertAffineMatrix(const Matrix& matrix) {
   float determinant = matrix.a * matrix.d - matrix.b * matrix.c;
@@ -911,6 +917,12 @@ class SVGWriter {
   /** Returns the prepared leaf emitter shared by every static layer in this export. */
   SVGPreparedEmitter& ensurePreparedEmitter();
 
+  // Folds a wrapper's transform (and optional layer id) onto the elements the next body emits, so
+  // callers can skip a <g> that would carry nothing else. endFoldedBodyTransform restores the
+  // shared emitter.
+  void beginFoldedBodyTransform(const Matrix& matrix, const std::string& layerId = {});
+  void endFoldedBodyTransform();
+
   /** Collects TextModifier nodes whose alpha or transform channels animate inside this layer. */
   void collectAnimatedTextModifiers(const std::vector<Element*>& elements,
                                     std::vector<const TextModifier*>* modifiers) const;
@@ -979,6 +991,9 @@ class SVGWriter {
 
   /** Finds the session snapshot of a layer in the instance scope currently being written. */
   const SVGInstanceLayerSnapshot* preparedSnapshot(const Layer* layer) const;
+  // True when the layer owns no child nodes and its prepared body is a single element, so the
+  // layer itself can be written as that element instead of a wrapper <g>.
+  bool layerEmitsSingleElement(const Layer* layer) const;
   // Resolves a layer that is not the one currently being written, such as a mask body or a shared
   // mask layer, to its single actual copy in the active scope.
   const SVGInstanceLayerSnapshot* scopedSnapshot(const Layer* layer) const;
@@ -2508,8 +2523,16 @@ void SVGWriter::writeMaskContent(SVGBuilder& out, const Layer* layer) {
   }
   const char* blendStr =
       layer->blendMode != BlendMode::Normal ? BlendModeToSVGString(layer->blendMode) : nullptr;
-  bool needsWrapper = !transform.empty() || layer->alpha < 1.0f || !filterId.empty() ||
-                      blendStr != nullptr || !_nestedMaskRef.empty();
+  // A wrapper that only carries the placement matrix is redundant when the body has no child
+  // layers: SVG lets every emitted element carry that matrix itself, so the mask keeps the same
+  // geometry without a group that only exists to hold a transform. Animated bodies keep the group
+  // because their transform channels replace, not extend, the element's own transform attribute.
+  const bool maskBodyAnimated = LayerBodyIsAnimated(_animWriter, layer);
+  const bool foldTransform = preparedBody && !maskBodyAnimated && !transform.empty() &&
+                             layer->alpha >= 1.0f && filterId.empty() && blendStr == nullptr &&
+                             _nestedMaskRef.empty() && layer->children.empty();
+  bool needsWrapper = (!transform.empty() && !foldTransform) || layer->alpha < 1.0f ||
+                      !filterId.empty() || blendStr != nullptr || !_nestedMaskRef.empty();
   if (needsWrapper) {
     out.openElement("g");
     if (!transform.empty()) {
@@ -2531,9 +2554,13 @@ void SVGWriter::writeMaskContent(SVGBuilder& out, const Layer* layer) {
   }
   bool bodyWritten = false;
   if (preparedBody) {
-    // Prepared draws stay in layer space; the wrapper above supplies the mask placement matrix.
+    // Prepared draws stay in layer space; the wrapper above (or the folded base transform) supplies
+    // the mask placement matrix.
     SVGLayerPathScope activePath(&_currentLayerPath, snapshot->layerPath);
     _animWriter.SetLayerContext(snapshot);
+    if (foldTransform) {
+      beginFoldedBodyTransform(_maskContentTransform);
+    }
     bool hasBackgroundPaint = false;
     bool hasForegroundPaint = false;
     for (const auto& op : snapshot->draws) {
@@ -2552,6 +2579,9 @@ void SVGWriter::writeMaskContent(SVGBuilder& out, const Layer* layer) {
     if (hasForegroundPaint && (background == PreparedWriteResult::Output ||
                                background == PreparedWriteResult::ValidEmpty)) {
       foreground = writePreparedContents(out, layer, 1.0f, LayerPlacement::Foreground);
+    }
+    if (foldTransform) {
+      endFoldedBodyTransform();
     }
     if (background == PreparedWriteResult::Failed || foreground == PreparedWriteResult::Failed) {
       addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
@@ -2685,8 +2715,13 @@ void SVGWriter::writePreparedClipPathContent(SVGBuilder& out, const Layer* layer
                "clip-prepared-dropped", SVGDiagnosticAction::Dropped, layer);
     return;
   }
+  // A wrapper that only carries this clip body's placement is redundant: SVG lets every emitted
+  // element carry that matrix itself. Animated bodies keep the group because their transform
+  // channels replace, not extend, the element's own transform attribute.
+  const bool bodyAnimated = LayerBodyIsAnimated(_animWriter, layer);
   std::string transformString = MatrixToSVGTransform(transform);
-  bool wrapped = !transformString.empty();
+  const bool foldTransform = !transformString.empty() && !bodyAnimated;
+  bool wrapped = !transformString.empty() && !foldTransform;
   if (wrapped) {
     out.openElement("g");
     out.addAttribute("transform", transformString);
@@ -2694,6 +2729,9 @@ void SVGWriter::writePreparedClipPathContent(SVGBuilder& out, const Layer* layer
   }
   SVGLayerPathScope activePath(&_currentLayerPath, snapshot->layerPath);
   _animWriter.SetLayerContext(snapshot);
+  if (foldTransform) {
+    beginFoldedBodyTransform(transform);
+  }
   bool hasBackgroundPaint = false;
   bool hasForegroundPaint = false;
   for (const auto& op : snapshot->draws) {
@@ -2712,6 +2750,9 @@ void SVGWriter::writePreparedClipPathContent(SVGBuilder& out, const Layer* layer
   if (hasForegroundPaint && (background == PreparedWriteResult::Output ||
                              background == PreparedWriteResult::ValidEmpty)) {
     foreground = writeWrappedPreparedContents(out, layer, 1.0f, LayerPlacement::Foreground);
+  }
+  if (foldTransform) {
+    endFoldedBodyTransform();
   }
   if (wrapped) {
     out.closeElement();
@@ -3641,6 +3682,22 @@ bool SVGWriter::canEmitPreparedContents(const Layer* layer) const {
   return CanHostPreparedAnimation(_animWriter, layer->contents);
 }
 
+// A fill and a stroke paint the same geometry as two elements, and text splits per line or run, so
+// only a single non-text paint is guaranteed to become exactly one element.
+bool SVGWriter::layerEmitsSingleElement(const Layer* layer) const {
+  if (layer == nullptr || layer->composition != nullptr || !layer->children.empty() ||
+      !canEmitPreparedContents(layer)) {
+    return false;
+  }
+  const auto* snapshot = preparedSnapshot(layer);
+  if (snapshot == nullptr || snapshot->draws.size() != 1) {
+    return false;
+  }
+  const auto& op = snapshot->draws.front();
+  return op.shape != nullptr && op.textBlob == nullptr && op.paints.size() == 1 &&
+         op.copyProvenance.empty();
+}
+
 SVGPreparedEmitter& SVGWriter::ensurePreparedEmitter() {
   if (_preparedEmitter == nullptr) {
     _authoredSources.clear();
@@ -3661,6 +3718,20 @@ SVGPreparedEmitter& SVGWriter::ensurePreparedEmitter() {
     _preparedEmitter->setIdPools(&_context->reservedIds, &_context->usedIds);
   }
   return *_preparedEmitter;
+}
+
+void SVGWriter::beginFoldedBodyTransform(const Matrix& matrix, const std::string& layerId) {
+  auto& emitter = ensurePreparedEmitter();
+  emitter.setBaseTransform(matrix);
+  if (!layerId.empty()) {
+    emitter.setFoldedLayerId(layerId);
+  }
+}
+
+void SVGWriter::endFoldedBodyTransform() {
+  auto& emitter = ensurePreparedEmitter();
+  emitter.setBaseTransform(Matrix{});
+  emitter.setFoldedLayerId({});
 }
 
 void SVGWriter::collectAnimatedTextModifiers(const std::vector<Element*>& elements,
@@ -7095,6 +7166,22 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
                     layer->blendMode != BlendMode::Normal || scrollRectClip || hasScrollOffset ||
                     animated || !layer->antiAlias;
 
+  // PAGX geometry carries no matrix, so shapes are commonly wrapped in a transform-only Layer.
+  // SVG can put that matrix on the emitted elements, so a static layer that needs the group only
+  // for its own transform folds it into its draws instead of emitting a wrapper <g>. A layer id
+  // moves onto the element the same way when the body is provably one element.
+  const bool singleElementBody = !layer->id.empty() && layerEmitsSingleElement(layer);
+  const bool foldLayerTransform =
+      needsGroup && !hasValidMask(layer) && (layer->id.empty() || singleElementBody) &&
+      layer->alpha >= 1.0f && layer->filters.empty() && layer->styles.empty() &&
+      layer->blendMode == BlendMode::Normal && !scrollRectClip && !hasScrollOffset &&
+      layer->antiAlias && layer->children.empty() && layer->composition == nullptr &&
+      !LayerBodyIsAnimated(_animWriter, layer) &&
+      (!BuildLayerMatrix(layer).isIdentity() || singleElementBody);
+  if (foldLayerTransform) {
+    needsGroup = false;
+  }
+
   // Only an animated alpha forces the group form; a transform-only animation must keep the static
   // per-child distribution so overlapping children keep compositing exactly as before. A layer that
   // needs an offscreen composite (filter, style, blend, pixel mask) must also fold alpha onto the
@@ -7115,7 +7202,13 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
   float perChildAlpha = (!useGroupAlpha && layer->alpha < 1.0f) ? layer->alpha : 1.0f;
 
   if (!needsGroup) {
+    if (foldLayerTransform) {
+      beginFoldedBodyTransform(BuildLayerMatrix(layer), layer->id);
+    }
     writeLayerBody(out, layer, layerPath, perChildAlpha, compositePartial);
+    if (foldLayerTransform) {
+      endFoldedBodyTransform();
+    }
     return;
   }
 

@@ -27,6 +27,7 @@
 #include "pagx/SVGExporter.h"
 #include "pagx/svg/SVGExportBudget.h"
 #include "pagx/types/LayerPlacement.h"
+#include "pagx/types/Matrix.h"
 #include "pagx/utils/ImageFormatUtils.h"
 #include "pagx/utils/Woff2FontGenerator.h"
 #include "tgfx/layers/VectorDraw.h"
@@ -223,6 +224,14 @@ class SVGPreparedEmitter {
   /** Placement metadata for a Text whose modifier-only TextBox is not part of prepared glyphs. */
   void setTextOffsets(const std::unordered_map<const Text*, SVGPreparedTextScope>* offsets) {
     textOffsets = offsets;
+  }
+
+  /** Transform folded into every emitted leaf when the caller opens no wrapping <g>. */
+  void setBaseTransform(const Matrix& matrix);
+
+  /** Layer id carried by the single element emitted when the caller opens no wrapping <g>. */
+  void setFoldedLayerId(const std::string& id) {
+    foldedLayerId = id;
   }
 
   /** Selects the frame that provides actual actor/font identities for this emission. */
@@ -474,6 +483,8 @@ class SVGPreparedEmitter {
   std::vector<std::string>* warnings = nullptr;
   const std::unordered_map<const Font*, Woff2FontResult>* woff2Fonts = nullptr;
   const std::unordered_map<const Text*, SVGPreparedTextScope>* textOffsets = nullptr;
+  tgfx::Matrix baseTransform = {};
+  std::string foldedLayerId = {};
   const std::unordered_map<SVGPreparedLeafKey, SVGPreparedLeafOpacityTrack, SVGPreparedLeafKeyHash>*
       leafOpacityTracks = nullptr;
   const std::unordered_map<SVGPreparedLeafKey, SVGPreparedLeafTransformTrack,

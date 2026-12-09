@@ -95,6 +95,15 @@ static pagx::Matrix ToPAGXMatrix(const tgfx::Matrix& matrix) {
           matrix.getScaleY(), matrix.getTranslateX(), matrix.getTranslateY()};
 }
 
+static tgfx::Matrix ToTGFXMatrix(const pagx::Matrix& matrix) {
+  return tgfx::Matrix::MakeAll(matrix.a, matrix.c, matrix.tx, matrix.b, matrix.d, matrix.ty, 0, 0,
+                               1);
+}
+
+void SVGPreparedEmitter::setBaseTransform(const Matrix& matrix) {
+  baseTransform = ToTGFXMatrix(matrix);
+}
+
 static tgfx::Color AuthoredP3Color(const Color& color) {
   return {color.red, color.green, color.blue, color.alpha};
 }
@@ -1108,11 +1117,17 @@ void SVGPreparedEmitter::leafAttributes(XMLBuilder& out, const tgfx::VectorDrawO
       compiledRecord == nullptr ? LeafKey(op, glyphIndex, leaf.role, layer) : compiledRecord->key;
   bool leadingTransform = transformFirst && compiledRecord == nullptr;
   if (leadingTransform) {
-    out.addRequiredAttribute("transform", MatrixString(matrix));
+    auto leadingMatrix = baseTransform * matrix;
+    if (!leadingMatrix.isIdentity()) {
+      out.addRequiredAttribute("transform", MatrixString(leadingMatrix));
+    }
   }
   // Compiled SMIL tracks target this element by id, so animated leaves always need one. Other
   // leaves expose the generated identity only through the diagnostic provenance option.
-  if (compiledRecord != nullptr || options.includeProvenance) {
+  if (!foldedLayerId.empty()) {
+    out.addRequiredAttribute("id", foldedLayerId);
+    foldedLayerId.clear();
+  } else if (compiledRecord != nullptr || options.includeProvenance) {
     out.addRequiredAttribute("id", leaf.id);
   }
   if (options.includeProvenance) {
@@ -1149,9 +1164,13 @@ void SVGPreparedEmitter::leafAttributes(XMLBuilder& out, const tgfx::VectorDrawO
   if (leadingTransform) {
     return;
   }
-  std::string transform = MatrixString(matrix);
+  auto effectiveTransform = baseTransform * matrix;
+  std::string transform =
+      effectiveTransform.isIdentity() ? std::string() : MatrixString(effectiveTransform);
   if (compiledRecord != nullptr && !compiledRecord->transform.segments.empty()) {
-    transform.clear();
+    // Animated channels replace the static matrix, so the folded transform is re-emitted as the
+    // outermost operation instead of being multiplied into the animated one.
+    transform = baseTransform.isIdentity() ? std::string() : MatrixString(baseTransform);
     for (const auto& part : compiledRecord->transformParts) {
       SVGPreparedAttributeContext context = {};
       context.first = part.first;
