@@ -125,6 +125,22 @@ std::shared_ptr<PAGXDocument> SVGParserContext::parseFile(const std::string& fil
 // LayerBuilder::resolvePendingMasks' own setVisible(true)).
 static void RestoreMaskLayerVisibility(Layer* layer);
 
+// SVG resolves mask/clipPath content in the user space of the referencing element, while every
+// converted mask layer is hoisted to the document root. Baking the referencing element's
+// accumulated matrix into the mask layer keeps the mask geometry at the SVG position.
+static void BakeMaskOwnerSpace(Layer* layer, const Matrix& parentMatrix) {
+  if (layer == nullptr) {
+    return;
+  }
+  Matrix global = parentMatrix * layer->matrix;
+  if (layer->mask != nullptr) {
+    layer->mask->matrix = global * layer->mask->matrix;
+  }
+  for (auto* child : layer->children) {
+    BakeMaskOwnerSpace(child, global);
+  }
+}
+
 std::shared_ptr<PAGXDocument> SVGParserContext::parseDOM(const std::shared_ptr<XMLDOM>& dom) {
   auto root = dom->getRootNode();
   if (!root || root->name != "svg") {
@@ -259,6 +275,12 @@ std::shared_ptr<PAGXDocument> SVGParserContext::parseDOM(const std::shared_ptr<X
   // downstream consumers once merging is done.
   for (auto* layer : convertedLayers) {
     RestoreMaskLayerVisibility(layer);
+  }
+
+  // Mask layers sit at the document root, so the referencing element's accumulated matrix has to
+  // be baked in before any viewBox wrapper introduces a shared parent transform.
+  for (auto* layer : convertedLayers) {
+    BakeMaskOwnerSpace(layer, Matrix::Identity());
   }
 
   // Apply content transform if needed. The viewBox -> target mapping must affect both the
