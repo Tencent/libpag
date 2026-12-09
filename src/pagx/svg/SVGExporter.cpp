@@ -6837,6 +6837,32 @@ static void CollectReachableFonts(const std::vector<Layer*>& roots,
   }
 }
 
+static bool LayerHasEffect(const Layer* layer) {
+  return layer != nullptr && (!layer->filters.empty() || !layer->styles.empty());
+}
+
+// excludeChildEffects only changes the style input when a descendant layer actually owns an
+// effect. Without one, the vector filter chain already consumes the same source.
+static bool LayerContentsHaveEffects(const Layer* layer) {
+  if (layer == nullptr) {
+    return false;
+  }
+  for (const auto* child : layer->children) {
+    if (LayerHasEffect(child) || LayerContentsHaveEffects(child)) {
+      return true;
+    }
+  }
+  if (layer->composition == nullptr) {
+    return false;
+  }
+  for (const auto* compositionLayer : layer->composition->layers) {
+    if (LayerHasEffect(compositionLayer) || LayerContentsHaveEffects(compositionLayer)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static bool LayerHasExcludeChildEffectsStyle(const Layer* layer) {
   if (layer == nullptr) {
     return false;
@@ -6962,7 +6988,8 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
   // excludeChildEffects selects a style input that excludes the children's own effects. Building
   // that independent input in SVG would require re-recording a partial subtree, so the layer is
   // baked with the renderer tree, which already applies the flag exactly.
-  bool exactStyleBake = !compositePartial && LayerHasExcludeChildEffectsStyle(layer);
+  bool exactStyleBake = !compositePartial && LayerHasExcludeChildEffectsStyle(layer) &&
+                        LayerContentsHaveEffects(layer);
   if (exactStyleBake) {
     if (_rejectUnsupported || animated) {
       addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
