@@ -2728,6 +2728,9 @@ bool SVGPreparedEmitter::emitNativeText(XMLBuilder& out, const tgfx::VectorDrawO
     const auto family = state.fontFamily.empty() ? typeface->fontFamily() : state.fontFamily;
     out.addRequiredAttribute("font-family", QuoteFontFamily(family));
     out.addRequiredAttribute("font-size", fontSize);
+    if (std::isfinite(state.letterSpacing) && state.letterSpacing != 0.0f) {
+      out.addAttribute("letter-spacing", FloatToString(state.letterSpacing));
+    }
     out.addRequiredAttribute("font-kerning", "none");
     out.addRequiredAttribute("font-variant-ligatures", "none");
     if (run.font.isFauxBold() || state.fauxBold || style.find("Bold") != std::string::npos) {
