@@ -45,8 +45,8 @@ public final class PAGXRenderTarget {
     private Surface surface;
     private int surfaceWidth = 0;
     private int surfaceHeight = 0;
-    // Whether the view that owns this target is visible. A memory warning releases the window
-    // surface of a target that is not visible and keeps its scene.
+    // Whether the view that owns this target is visible. A target that is not visible neither
+    // advances nor draws, and a memory warning releases its window surface and keeps its scene.
     private volatile boolean visible = true;
     // Set while the window surface is released by a memory warning and waits to be rebuilt.
     private volatile boolean windowReleased = false;
@@ -92,27 +92,29 @@ public final class PAGXRenderTarget {
     }
 
     /**
-     * Tells the target whether the view that owns it is visible. A memory warning releases the
-     * window surface of a target that is not visible and keeps its scene; the surface is rebuilt
-     * when the target becomes visible again, without reporting a second first frame.
+     * Tells the target whether the view that owns it is visible. A target that is not visible
+     * neither advances nor draws; a memory warning also releases its window surface and keeps its
+     * scene. The surface is rebuilt when the target becomes visible again, without reporting a
+     * second first frame.
      */
     void setVisible(final boolean visible) {
         this.visible = visible;
         final long handle = nativeContext;
-        final Surface currentSurface = surface;
-        final int width = surfaceWidth;
-        final int height = surfaceHeight;
-        if (!visible || handle == 0 || currentSurface == null) {
+        if (!visible || handle == 0) {
             return;
         }
         PAGXRenderThread.post(new Runnable() {
             @Override
             public void run() {
-                if (!windowReleased) {
-                    return;
+                // The surface is read here instead of when the call was made, because attaching a
+                // new surface while this task waited would leave the reattached one stale.
+                final Surface currentSurface = surface;
+                if (currentSurface != null && windowReleased) {
+                    windowReleased = false;
+                    nativeReattachSurface(handle, currentSurface, surfaceWidth, surfaceHeight);
                 }
-                windowReleased = false;
-                nativeReattachSurface(handle, currentSurface, width, height);
+                // The target stopped asking for frames while it was hidden, so the first frame
+                // after it comes back has to be requested here.
                 PAGXRenderThread.requestFrame();
             }
         });
@@ -540,7 +542,7 @@ public final class PAGXRenderTarget {
      */
     boolean beginFrame(long deltaMicroseconds) {
         final long handle = nativeContext;
-        if (handle == 0) {
+        if (handle == 0 || !visible) {
             return false;
         }
         int result = nativeBeginFrame(handle, deltaMicroseconds);
@@ -556,7 +558,7 @@ public final class PAGXRenderTarget {
      */
     boolean drawFrame() {
         final long handle = nativeContext;
-        if (handle == 0) {
+        if (handle == 0 || !visible) {
             return false;
         }
         int result = nativeDrawFrame(handle);

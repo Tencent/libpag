@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- A looping default timeline for the binding tests: the square travels along x and returns, so
+     a test can tell whether a target keeps advancing while its view is not visible. The duration
+     is long enough that a frame captured while the target is hidden still shows the square near
+     the position it stopped at. -->
+<pagx width="160" height="160">
+  <Layer id="background" width="160" height="160">
+    <Rectangle width="160" height="160"/>
+    <Fill color="#FFFFFF"/>
+  </Layer>
+  <Layer id="mover" top="60" width="40" height="40">
+    <Rectangle width="40" height="40"/>
+    <Fill color="#FF0000"/>
+  </Layer>
+  <Animations>
+    <Animation id="slide" duration="600" frameRate="60" loop="loop">
+      <Object target="mover">
+        <Channel name="x" type="float">
+          <Key time="0" value="0" interpolation="linear"/>
+          <Key time="300" value="120"/>
+          <Key time="600" value="0"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+</pagx>

@@ -159,9 +159,11 @@ NSArray<PAGXRenderTarget*>* AllTargetsSnapshot() {
   BOOL _needsDraw;
   BOOL _drawPending;
   BOOL _firstFrameDelivered;
-  // Whether the view that owns this target is visible. A memory warning releases the window
-  // surface of a target that is not visible and keeps its scene.
-  BOOL _visible;
+  // Whether the view that owns this target is visible. A target that is not visible neither
+  // advances nor draws, and a memory warning releases its window surface and keeps its scene. The
+  // flag is written as soon as the view reports it, so frames that are already queued on the render
+  // queue see it without waiting for their turn.
+  std::atomic<bool> _visible;
   // Set while the window surface is released by a memory warning and waits to be rebuilt.
   BOOL _windowReleased;
 }
@@ -183,7 +185,7 @@ NSArray<PAGXRenderTarget*>* AllTargetsSnapshot() {
     _zoom = 1;
     _renderMode = 1;
     _siblingTargets = [NSHashTable weakObjectsHashTable];
-    _visible = YES;
+    _visible.store(true);
     _windowReleased = NO;
     RegisterTarget(self);
     // An asset that declares a default timeline plays on its own; a static asset never asks for
@@ -285,18 +287,31 @@ NSArray<PAGXRenderTarget*>* AllTargetsSnapshot() {
   [self releaseWindowSurface];
 }
 
-// Tells the target whether the view that owns it is visible, and rebuilds the window surface a
-// memory warning released once the target is visible again. The rebuilt surface does not report a
-// second first frame.
+// Tells the target whether the view that owns it is visible. A target that is not visible neither
+// advances nor draws, and a memory warning also releases its window surface and keeps its scene.
+// The surface is rebuilt when the target becomes visible again, without reporting a second first
+// frame.
 - (void)setVisible:(BOOL)visible {
+  // Frames that are already queued on the render queue must see the new state, so the flag is
+  // written before the work is posted.
+  _visible.store(visible);
   auto queue = pagx::PAGXRuntime::Get().renderQueue();
   dispatch_async(queue, ^{
-    self->_visible = visible;
-    if (!visible || !self->_windowReleased) {
+    if (!visible) {
       return;
     }
-    self->_windowReleased = NO;
-    [self attachWindowSurface];
+    if (self->_windowReleased) {
+      self->_windowReleased = NO;
+      [self attachWindowSurface];
+      return;
+    }
+    // The target stopped asking for frames while it was hidden, so the first frame after it comes
+    // back has to be requested here.
+    self->_needsDraw = YES;
+    [self drawIfNeeded];
+    if (self->_advances && self->_playing) {
+      [self startDisplayLink];
+    }
   });
 }
 
@@ -799,7 +814,7 @@ NSArray<PAGXRenderTarget*>* AllTargetsSnapshot() {
   if (_scene == nullptr || _surface == nullptr) {
     return;
   }
-  if (pagx::PAGXRuntime::Get().isBackgrounded()) {
+  if (pagx::PAGXRuntime::Get().isBackgrounded() || !_visible) {
     return;
   }
   if (!_needsDraw && !_drawPending && !contentChanged) {
@@ -853,7 +868,7 @@ NSArray<PAGXRenderTarget*>* AllTargetsSnapshot() {
   }
   auto delta = static_cast<int64_t>(link.duration * 1000000.0);
   dispatch_async(pagx::PAGXRuntime::Get().renderQueue(), ^{
-    if (pagx::PAGXRuntime::Get().isBackgrounded()) {
+    if (pagx::PAGXRuntime::Get().isBackgrounded() || !self->_visible) {
       return;
     }
     if (self->_advances && self->_scene != nullptr && self->_surface != nullptr) {

@@ -253,6 +253,19 @@ destinationBytesPerImage:width * height * 4];
   XCTFail(@"Timed out waiting for %ld drawables.", static_cast<long>(minimum));
 }
 
+- (BOOL)awaitDrawCountAbove:(PAGXRenderTarget*)target
+                            minimum:(NSInteger)minimum
+                            timeout:(NSTimeInterval)timeout {
+  NSTimeInterval deadline = [NSDate date].timeIntervalSinceNow + timeout;
+  while ([NSDate date].timeIntervalSinceNow < deadline) {
+    if (target.drawCount > minimum) {
+      return YES;
+    }
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+  }
+  return target.drawCount > minimum;
+}
+
 - (void)assertPixels:(NSData*)data
                width:(int)width
                    x:(int)x
@@ -631,6 +644,46 @@ destinationBytesPerImage:width * height * 4];
   layer.drawableCount = 0;
   [target setDisplayZoom:1.0f offsetX:0 offsetY:0 renderMode:0];
   [self waitForDrawableCount:layer minimum:1 timeout:5];
+  [target releaseTarget];
+}
+
+/**
+ * Covers a target whose view is not visible: it must stop asking for frames, so its timeline
+ * holds the position it stopped at and it draws nothing until the view is visible again.
+ */
+- (void)testHiddenTargetStopsFrames {
+  auto scene = [self loadSceneNamed:@"hidden_frames" width:TestWidth height:TestHeight];
+  auto layer = [self makeLayer:CGSizeMake(TestWidth, TestHeight)];
+  auto target = [[PAGXRenderTarget alloc] initWithScene:scene];
+  XCTAssertNotNil(target);
+
+  auto firstFrame = [self expectationWithDescription:@"first frame"];
+  [target setFirstFrameHandler:^{
+    [firstFrame fulfill];
+  }];
+  [target attachMetalLayer:layer];
+  [self waitForExpectations:@[firstFrame] timeout:5];
+  [self waitForDrawable:layer width:TestWidth];
+  XCTAssertTrue([self awaitDrawCountAbove:target minimum:2 timeout:5],
+                @"The timeline never advanced.");
+
+  [target setVisible:NO];
+  [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.2]];
+  NSInteger drawsBefore = target.drawCount;
+  // The scene state itself has to hold still, so the snapshot is taken offscreen: the window is
+  // not drawn while the target is hidden, but a timeline that kept advancing would still move the
+  // square in the scene.
+  auto stopped = [self snapshotPixels:[target snapshotWithSize:CGSizeMake(TestWidth, TestHeight)]];
+  XCTAssertNotNil(stopped);
+  [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:1.0]];
+  XCTAssertEqual(target.drawCount, drawsBefore, @"The hidden target kept drawing.");
+  auto later = [self snapshotPixels:[target snapshotWithSize:CGSizeMake(TestWidth, TestHeight)]];
+  XCTAssertNotNil(later);
+  XCTAssertEqualObjects(stopped, later, @"The hidden target kept advancing its timeline.");
+
+  [target setVisible:YES];
+  XCTAssertTrue([self awaitDrawCountAbove:target minimum:drawsBefore + 1 timeout:5],
+                @"The target did not resume once it was visible again.");
   [target releaseTarget];
 }
 

@@ -125,6 +125,7 @@
 		A21C0DE0F1E2D3C4B5A69788 /* NotoSansSC-Regular.otf in Resources */ = {isa = PBXBuildFile; fileRef = A11C0DE0F1E2D3C4B5A69788 /* NotoSansSC-Regular.otf */; };
 		A41C0DE0F1E2D3C4B5A69788 /* icon_island.pagx in Resources */ = {isa = PBXBuildFile; fileRef = A31C0DE0F1E2D3C4B5A69788 /* icon_island.pagx */; };
 		A61C0DE0F1E2D3C4B5A69788 /* wide_island.pagx in Resources */ = {isa = PBXBuildFile; fileRef = A51C0DE0F1E2D3C4B5A69788 /* wide_island.pagx */; };
+		D61C0DE0F1E2D3C4B5A69788 /* hidden_frames.pagx in Resources */ = {isa = PBXBuildFile; fileRef = D51C0DE0F1E2D3C4B5A69788 /* hidden_frames.pagx */; };
 		F2BEA12F2B0321F400256135 /* libpag.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = F2BEA12E2B0321F400256135 /* libpag.framework */; };
 		F2BEA1332B032AEC00256135 /* libpag.framework in CopyFiles */ = {isa = PBXBuildFile; fileRef = F2BEA12E2B0321F400256135 /* libpag.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		F2C7AD5527A9202C00DEBEC6 /* rotation.jpg in Resources */ = {isa = PBXBuildFile; fileRef = F2C7AD5327A91FF600DEBEC6 /* rotation.jpg */; };
@@ -267,6 +268,7 @@
 		A11C0DE0F1E2D3C4B5A69788 /* NotoSansSC-Regular.otf */ = {isa = PBXFileReference; includeInIndex = 1; name = "NotoSansSC-Regular.otf"; path = "../resources/font/NotoSansSC-Regular.otf"; sourceTree = "<group>"; };
 		A31C0DE0F1E2D3C4B5A69788 /* icon_island.pagx */ = {isa = PBXFileReference; includeInIndex = 1; name = icon_island.pagx; path = ../resources/pagx/mobile_runtime/icon_island.pagx; sourceTree = "<group>"; };
 		A51C0DE0F1E2D3C4B5A69788 /* wide_island.pagx */ = {isa = PBXFileReference; includeInIndex = 1; name = wide_island.pagx; path = ../resources/pagx/mobile_runtime/wide_island.pagx; sourceTree = "<group>"; };
+		D51C0DE0F1E2D3C4B5A69788 /* hidden_frames.pagx */ = {isa = PBXFileReference; includeInIndex = 1; name = hidden_frames.pagx; path = ../resources/pagx/mobile_runtime/hidden_frames.pagx; sourceTree = "<group>"; };
 		7863E251B64967E1B85F9C8C /* XCTest.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = XCTest.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS26.0.sdk/System/Library/Frameworks/XCTest.framework; sourceTree = DEVELOPER_DIR; };
 		8B1AC2B0D9138E9191FDA1EE /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS26.0.sdk/System/Library/Frameworks/Foundation.framework; sourceTree = DEVELOPER_DIR; };
 		9CDEE9E0905D2E3AA05839FA /* Metal.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Metal.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS26.0.sdk/System/Library/Frameworks/Metal.framework; sourceTree = DEVELOPER_DIR; };
@@ -438,6 +440,7 @@
 				A11C0DE0F1E2D3C4B5A69788 /* NotoSansSC-Regular.otf */,
 				A31C0DE0F1E2D3C4B5A69788 /* icon_island.pagx */,
 				A51C0DE0F1E2D3C4B5A69788 /* wide_island.pagx */,
+				D51C0DE0F1E2D3C4B5A69788 /* hidden_frames.pagx */,
 				B21C0DE0F1E2D3C4B5A69788 /* basic.pag */,
 				B41C0DE0F1E2D3C4B5A69788 /* basic.png */,
 				B61C0DE0F1E2D3C4B5A69788 /* values.pag */,
@@ -586,6 +589,7 @@
 				A21C0DE0F1E2D3C4B5A69788 /* NotoSansSC-Regular.otf in Resources */,
 				A41C0DE0F1E2D3C4B5A69788 /* icon_island.pagx in Resources */,
 				A61C0DE0F1E2D3C4B5A69788 /* wide_island.pagx in Resources */,
+				D61C0DE0F1E2D3C4B5A69788 /* hidden_frames.pagx in Resources */,
 				B11C0DE0F1E2D3C4B5A69788 /* basic.pag in Resources */,
 				B31C0DE0F1E2D3C4B5A69788 /* basic.png in Resources */,
 				B51C0DE0F1E2D3C4B5A69788 /* values.pag in Resources */,

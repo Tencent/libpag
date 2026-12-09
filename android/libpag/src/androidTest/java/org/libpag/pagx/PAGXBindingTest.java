@@ -54,6 +54,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 @RunWith(AndroidJUnit4.class)
 public class PAGXBindingTest {
     private static final String SAMPLE = "binding.pagx";
+    private static final String HIDDEN_FRAMES = "hidden_frames.pagx";
     private static final int WIDTH = 160;
     private static final int HEIGHT = 160;
 
@@ -567,6 +568,51 @@ public class PAGXBindingTest {
         }
     }
 
+    /**
+     * Covers a target whose view is not visible: it must stop asking for frames, so its timeline
+     * holds the position it stopped at and it draws nothing until the view is visible again.
+     */
+    @Test
+    public void hidden_target_stops_frames() throws Exception {
+        PAGXScene scene = loadSampleNamed(HIDDEN_FRAMES, WIDTH, HEIGHT);
+        try (ActivityScenario<PAGXTestActivity> scenario =
+                 ActivityScenario.launch(PAGXTestActivity.class)) {
+            final CountDownLatch surfaceAvailable = new CountDownLatch(1);
+            final SurfaceTexture[] textureHolder = new SurfaceTexture[1];
+            addTextureView(scenario, WIDTH, HEIGHT, surfaceAvailable, textureHolder);
+            assertTrue("SurfaceTexture is not available.",
+                surfaceAvailable.await(5, TimeUnit.SECONDS));
+
+            PAGXRenderTarget target = new PAGXRenderTarget(scene);
+            try {
+                attachAndAwaitFirstFrame(target, textureHolder[0], WIDTH, HEIGHT);
+                assertTrue("The timeline never advanced.",
+                    awaitProgressAbove(target, 0.02, 5000));
+
+                target.setVisible(false);
+                Thread.sleep(200);
+                double stopped = target.progress();
+                int drawsBefore = target.drawnFrameCount();
+                Thread.sleep(1000);
+                assertEquals("The hidden target kept advancing its timeline.", stopped,
+                    target.progress(), 0.001);
+                assertEquals("The hidden target kept drawing.", drawsBefore,
+                    target.drawnFrameCount());
+
+                target.setVisible(true);
+                assertTrue("The timeline did not resume once the target was visible again.",
+                    awaitProgressAbove(target, stopped + 0.02, 5000));
+                assertEquals("An EGL error was left on the render thread.", EGL14.EGL_SUCCESS,
+                    awaitEglError());
+            } finally {
+                target.detachSurface();
+                target.release();
+            }
+        } finally {
+            scene.release();
+        }
+    }
+
     private static void attachAndAwaitFirstFrame(final PAGXRenderTarget target,
                                                  final SurfaceTexture texture,
                                                  final int width, final int height)
@@ -800,12 +846,29 @@ public class PAGXBindingTest {
     }
 
     private static PAGXScene loadSample() throws Exception {
-        byte[] bytes = readTestAsset(SAMPLE);
+        return loadSampleNamed(SAMPLE, WIDTH, HEIGHT);
+    }
+
+    private static PAGXScene loadSampleNamed(String name, int width, int height)
+        throws Exception {
+        byte[] bytes = readTestAsset(name);
         PAGXScene scene = PAGXScene.loadBytes(bytes);
         assertNotNull(scene);
-        assertEquals(WIDTH, scene.width(), 0.5f);
-        assertEquals(HEIGHT, scene.height(), 0.5f);
+        assertEquals(width, scene.width(), 0.5f);
+        assertEquals(height, scene.height(), 0.5f);
         return scene;
+    }
+
+    private static boolean awaitProgressAbove(PAGXRenderTarget target, double minimum,
+                                              long timeoutMs) throws Exception {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            if (target.progress() > minimum) {
+                return true;
+            }
+            Thread.sleep(20);
+        }
+        return target.progress() > minimum;
     }
 
     private static byte[] readTestAsset(String name) throws Exception {
