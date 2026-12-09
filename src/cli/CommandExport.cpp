@@ -302,11 +302,6 @@ static int ResolveExportOptions(ExportOptions* options) {
     std::cerr << "pagx export: error: --svg-no-animation conflicts with the animation selection\n";
     return 1;
   }
-  if (options->textToPath && options->format == "svg") {
-    std::cerr << "pagx export: error: --text-to-path is not applicable to SVG output; use "
-                 "--svg-text-mode instead\n";
-    return 1;
-  }
   if (options->inputFiles.empty()) {
     std::cerr << "pagx export: error: missing --input file\n";
     return 1;
@@ -317,6 +312,11 @@ static int ResolveExportOptions(ExportOptions* options) {
   if (options->format.empty()) {
     std::cerr << "pagx export: error: cannot infer output format, use --format or specify an "
                  "output file with a known extension\n";
+    return 1;
+  }
+  if (options->textToPath && options->format == "svg") {
+    std::cerr << "pagx export: error: --text-to-path is not applicable to SVG output; use "
+                 "--svg-text-mode instead\n";
     return 1;
   }
   if (options->format != "pptx" && options->inputFiles.size() > 1) {
@@ -412,6 +412,7 @@ static int ParseOptions(int argc, char* argv[], ExportOptions* options) {
         std::cerr << "pagx export: error: invalid --svg-static-policy '" << value << "'\n";
         return 1;
       }
+      svgFlagUsed = arg;
       MarkNonVideoOption(options, "--svg-static-policy");
     } else if (arg == "--svg-text-mode" && i + 1 < argc) {
       std::string value = argv[++i];
@@ -423,9 +424,11 @@ static int ParseOptions(int argc, char* argv[], ExportOptions* options) {
         std::cerr << "pagx export: error: invalid --svg-text-mode '" << value << "'\n";
         return 1;
       }
+      svgFlagUsed = arg;
       MarkNonVideoOption(options, "--svg-text-mode");
     } else if (arg == "--svg-no-animation") {
       options->svgNoAnimation = true;
+      svgFlagUsed = arg;
       MarkNonVideoOption(options, "--svg-no-animation");
     } else if (arg == "--svg-animation" && i + 1 < argc) {
       if (options->svgAnimationSelected) {
@@ -436,6 +439,7 @@ static int ParseOptions(int argc, char* argv[], ExportOptions* options) {
       options->svgAnimationSelection = pagx::SVGAnimationSelection::Named;
       options->svgAnimationId = argv[++i];
       options->svgAnimationSelected = true;
+      svgFlagUsed = arg;
       MarkNonVideoOption(options, "--svg-animation");
     } else if (arg == "--svg-animation-policy" && i + 1 < argc) {
       std::string value = argv[++i];
@@ -447,9 +451,11 @@ static int ParseOptions(int argc, char* argv[], ExportOptions* options) {
         std::cerr << "pagx export: error: invalid --svg-animation-policy '" << value << "'\n";
         return 1;
       }
+      svgFlagUsed = arg;
       MarkNonVideoOption(options, "--svg-animation-policy");
     } else if (arg == "--svg-provenance") {
       options->svgProvenance = true;
+      svgFlagUsed = arg;
       MarkNonVideoOption(options, "--svg-provenance");
     } else if (arg == "--svg-all-animations") {
       if (options->svgAnimationSelected) {
@@ -459,6 +465,7 @@ static int ParseOptions(int argc, char* argv[], ExportOptions* options) {
       }
       options->svgAnimationSelection = pagx::SVGAnimationSelection::All;
       options->svgAnimationSelected = true;
+      svgFlagUsed = arg;
       MarkNonVideoOption(options, "--svg-all-animations");
     } else if (arg == "--text-to-path") {
       options->textToPath = true;

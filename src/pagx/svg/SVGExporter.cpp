@@ -7003,7 +7003,12 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
   }
   SVGLayerPathScope activePath(&_currentLayerPath, resolvedPath);
   if (_context->initialFrame != nullptr) {
-    _animWriter.SetLayerContext(_context->initialFrame->LookupLayer(currentScopePath(), layer));
+    // Resolve the exact actual copy. Looking up by scope and source pointer would collapse
+    // repeated instances of the same authored layer onto one binding.
+    const auto* snapshot = resolvedPath.empty()
+                               ? _context->initialFrame->LookupLayer(currentScopePath(), layer)
+                               : _context->initialFrame->LookupLayer(resolvedPath);
+    _animWriter.SetLayerContext(snapshot);
   }
   // A closed composite patch replaces the source prefix at this exact document position, so the
   // anchor layer and every fully consumed layer must not emit their source content again.

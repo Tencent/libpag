@@ -103,6 +103,24 @@
 
 namespace pag {
 
+#ifdef _WIN32
+static void SetSvgTestEnv(const char* name, const char* value) {
+  _putenv_s(name, value);
+}
+
+static void UnsetSvgTestEnv(const char* name) {
+  _putenv_s(name, "");
+}
+#else
+static void SetSvgTestEnv(const char* name, const char* value) {
+  setenv(name, value, 1);
+}
+
+static void UnsetSvgTestEnv(const char* name) {
+  unsetenv(name);
+}
+#endif
+
 // Native text keeps the authored string and needs the environment to resolve the same face.
 static pagx::SVGExportOptions NativeTextOptions() {
   pagx::SVGExportOptions options = {};
@@ -10574,14 +10592,14 @@ PAGX_TEST(PAGXSVGTest, SVGExport_ToFileFailureKeepsExistingFile) {
   }
   const char* stages[] = {"write", "flush", "close", "replace"};
   for (const char* stage : stages) {
-    setenv("PAGX_SVG_FAIL_STAGE", stage, 1);
+    SetSvgTestEnv("PAGX_SVG_FAIL_STAGE", stage);
     EXPECT_FALSE(pagx::SVGExporter::ToFile(*doc, path.string()));
     std::ifstream current(path, std::ios::binary);
     std::string content((std::istreambuf_iterator<char>(current)),
                         std::istreambuf_iterator<char>());
     EXPECT_EQ(content, "OLD") << stage;
   }
-  unsetenv("PAGX_SVG_FAIL_STAGE");
+  UnsetSvgTestEnv("PAGX_SVG_FAIL_STAGE");
   EXPECT_TRUE(pagx::SVGExporter::ToFile(*doc, path.string()));
   std::ifstream written(path, std::ios::binary);
   std::string content((std::istreambuf_iterator<char>(written)), std::istreambuf_iterator<char>());

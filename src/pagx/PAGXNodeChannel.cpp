@@ -1459,4 +1459,130 @@ std::vector<std::string> ListChannels(NodeType type) {
   return names;
 }
 
+// Parses a raw attribute string into the KeyValue alternative the channel expects, matching the
+// importer's per-type parsing exactly so an incremental edit yields the same value a full reparse
+// would. Returns false when the string is not a valid value for that type.
+static bool ParseChannelString(ChannelValueType type, const std::string& raw, KeyValue* out) {
+  switch (type) {
+    case ChannelValueType::Float: {
+      float value = 0;
+      if (!ParseStrictFloat(raw, &value)) {
+        return false;
+      }
+      *out = value;
+      return true;
+    }
+    case ChannelValueType::Int: {
+      int value = 0;
+      if (!ParseStrictInt(raw, &value)) {
+        return false;
+      }
+      *out = value;
+      return true;
+    }
+    case ChannelValueType::Bool: {
+      bool value = false;
+      if (!ParseStrictBool(raw, &value)) {
+        return false;
+      }
+      *out = value;
+      return true;
+    }
+    case ChannelValueType::Color: {
+      bool valid = false;
+      Color color = ParseColor(raw, &valid);
+      if (!valid) {
+        return false;
+      }
+      *out = color;
+      return true;
+    }
+    case ChannelValueType::String:
+      // Strings and enums are carried verbatim; enum validity is checked by the accessor.
+      *out = raw;
+      return true;
+    case ChannelValueType::ImageRef:
+    case ChannelValueType::Matrix:
+    case ChannelValueType::PAGImage:
+    case ChannelValueType::Matrix3D:
+      // Not addressable through a raw attribute string: ImageRef/PAGImage need a resolved image
+      // handle and the matrix types need a full transform structure.
+      return false;
+  }
+  return false;
+}
+
+static const ChannelDef* PercentSibling(NodeType type, const ChannelDef* field) {
+  if (field == nullptr) {
+    return nullptr;
+  }
+  const std::string_view name(field->channel);
+  if (name == "width") {
+    return FindChannelDef(type, "percentWidth");
+  }
+  if (name == "height") {
+    return FindChannelDef(type, "percentHeight");
+  }
+  return nullptr;
+}
+
+bool SetNodeChannelFromString(Node* node, const std::string& channel, const std::string& raw) {
+  if (node == nullptr) {
+    return false;
+  }
+  const auto* field = FindChannelDef(node->nodeType(), channel);
+  if (field == nullptr) {
+    LOGE("SetNodeChannelFromString: unhandled channel '%s' for node type %d.", channel.c_str(),
+         static_cast<int>(node->nodeType()));
+    return false;
+  }
+  KeyValue value = {};
+  const std::string_view channelName(field->channel);
+  if (channelName == "width" || channelName == "height") {
+    // Dimension channels accept the XML syntax ("100" or "50%"). A percent value addresses the
+    // declared sibling channel; both accessors cross-clear their counterpart member, so the
+    // result matches a full reparse.
+    float absolute = NAN;
+    float percent = NAN;
+    if (!ParseDimension(raw, &absolute, &percent)) {
+      LOGE("SetNodeChannelFromString: cannot parse dimension value '%s' for channel '%s'.",
+           raw.c_str(), channel.c_str());
+      return false;
+    }
+    if (!std::isnan(percent)) {
+      field = PercentSibling(node->nodeType(), field);
+      if (field == nullptr) {
+        LOGE("SetNodeChannelFromString: missing percent channel for '%s' on node type %d.",
+             channel.c_str(), static_cast<int>(node->nodeType()));
+        return false;
+      }
+      value = percent;
+    } else {
+      value = absolute;
+    }
+  } else if (channelName == "percentWidth" || channelName == "percentHeight") {
+    std::string numeric = raw;
+    if (!numeric.empty() && numeric.back() == '%') {
+      numeric.pop_back();
+    }
+    float percent = 0;
+    if (!ParseStrictFloat(numeric, &percent)) {
+      LOGE("SetNodeChannelFromString: cannot parse percent value '%s' for channel '%s'.",
+           raw.c_str(), channel.c_str());
+      return false;
+    }
+    value = percent;
+  } else if (!ParseChannelString(field->authorType, raw, &value)) {
+    LOGE("SetNodeChannelFromString: cannot parse value '%s' for channel '%s' of type %d.",
+         raw.c_str(), channel.c_str(), static_cast<int>(field->authorType));
+    return false;
+  }
+  if (!field->access(node, nullptr, &value)) {
+    LOGE("SetNodeChannelFromString: failed to set channel '%s' for node type %d.", channel.c_str(),
+         static_cast<int>(node->nodeType()));
+    return false;
+  }
+  return true;
+}
+
 }  // namespace pagx

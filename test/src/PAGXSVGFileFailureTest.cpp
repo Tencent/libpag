@@ -34,6 +34,24 @@
 namespace pag {
 namespace {
 
+#ifdef _WIN32
+static void SetSvgTestEnv(const char* name, const char* value) {
+  _putenv_s(name, value);
+}
+
+static void UnsetSvgTestEnv(const char* name) {
+  _putenv_s(name, "");
+}
+#else
+static void SetSvgTestEnv(const char* name, const char* value) {
+  setenv(name, value, 1);
+}
+
+static void UnsetSvgTestEnv(const char* name) {
+  unsetenv(name);
+}
+#endif
+
 std::shared_ptr<pagx::PAGXDocument> MakeFileFailureDocument() {
   auto doc = pagx::PAGXDocument::Make(100, 100);
   auto* layer = doc->makeNode<pagx::Layer>();
@@ -84,12 +102,12 @@ PAG_TEST(PAGXSVGFileFailureTest, ToFileKeepsPreviousBytesOnInjectedFailure) {
 
   const char* stages[] = {"write", "flush", "close", "replace"};
   for (const char* stage : stages) {
-    setenv("PAGX_SVG_FAIL_STAGE", stage, 1);
+    SetSvgTestEnv("PAGX_SVG_FAIL_STAGE", stage);
     EXPECT_FALSE(pagx::SVGExporter::ToFile(*doc, path.string())) << stage;
     EXPECT_EQ(ReadBytes(path), "OLD") << stage;
     EXPECT_EQ(CountSiblingTemporaries(path), 0u) << stage;
   }
-  unsetenv("PAGX_SVG_FAIL_STAGE");
+  UnsetSvgTestEnv("PAGX_SVG_FAIL_STAGE");
   EXPECT_EQ(CountSiblingTemporaries(path), 0u);
 
   // A target that cannot be replaced exercises the real rename error path, not the injected hook.

@@ -71,10 +71,10 @@
 #include "renderer/TextShaper.h"
 #include "renderer/ToTGFX.h"
 #include "tgfx/core/Bitmap.h"
-#include "tgfx/core/Data.h"
 #include "tgfx/core/Image.h"
 #include "tgfx/core/ImageCodec.h"
 #include "tgfx/core/Pixmap.h"
+#include "tgfx/core/Data.h"
 #include "tgfx/gpu/Context.h"
 #include "tgfx/layers/vectors/FillStyle.h"
 #include "tgfx/layers/vectors/Gradient.h"
@@ -3911,7 +3911,7 @@ PAGX_TEST(PAGXRuntimeTest, RefreshRemovesEmptyTextTargetsAndRebuildsInsertionOrd
   }
 }
 
-PAGX_TEST(PAGXRuntimeTest, TextHolderFailureIsAtomicPersistentAndRecoverable) {
+PAGX_TEST_PRIVATE(PAGXRuntimeTest, TextHolderFailureIsAtomicPersistentAndRecoverable) {
   auto fixture = MakeRuntimeTextFixture(true, false);
   auto scene = pagx::PAGScene::Make(fixture.document);
   ASSERT_NE(scene, nullptr);

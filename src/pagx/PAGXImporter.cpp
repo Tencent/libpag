@@ -3090,7 +3090,8 @@ static bool ValidateLayerSources(const DOMNode* node,
   return true;
 }
 
-std::shared_ptr<PAGXDocument> PAGXImporter::FromXML(const uint8_t* data, size_t length) {
+std::shared_ptr<PAGXDocument> PAGXImporter::ParseXML(const uint8_t* data, size_t length,
+                                                     bool structuralErrorsAreFatal) {
   auto dom = XMLDOM::Make(data, length);
   if (!dom) {
     return nullptr;
@@ -3107,10 +3108,24 @@ std::shared_ptr<PAGXDocument> PAGXImporter::FromXML(const uint8_t* data, size_t 
       compositionIds.insert(node->id);
     }
   }
-  if (!ValidateLayerSources(root.get(), compositionIds)) {
+  if (!ValidateLayerSources(root.get(), compositionIds) && structuralErrorsAreFatal) {
     return nullptr;
   }
   return doc;
+}
+
+std::shared_ptr<PAGXDocument> PAGXImporter::FromXML(const uint8_t* data, size_t length) {
+  return ParseXML(data, length, true);
+}
+
+std::shared_ptr<PAGXDocument> PAGXImporter::FromXMLWithDiagnostics(const std::string& xmlContent) {
+  return FromXMLWithDiagnostics(reinterpret_cast<const uint8_t*>(xmlContent.data()),
+                                xmlContent.size());
+}
+
+std::shared_ptr<PAGXDocument> PAGXImporter::FromXMLWithDiagnostics(const uint8_t* data,
+                                                                   size_t length) {
+  return ParseXML(data, length, false);
 }
 
 // Matches one number token of the XSD RectType pattern `-?[0-9]*\.?[0-9]+`: an optional minus,
