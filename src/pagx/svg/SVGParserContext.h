@@ -181,6 +181,11 @@ class SVGParserContext {
                             const InheritedStyle& parentStyle);
   void parseMaskChildren(const std::shared_ptr<DOMNode>& parent, Layer* maskLayer,
                          const InheritedStyle& parentStyle, const Matrix& parentMatrix);
+  // SVG clip-path samples only the filled area, which is what a contour mask expresses. Strokes
+  // would widen that area and objectBoundingBox units are not rescaled by the importer, so both
+  // keep the alpha mask form instead.
+  MaskType clipPathMaskType(const std::shared_ptr<DOMNode>& clipElement);
+  bool clipPathContentHasStroke(const std::shared_ptr<DOMNode>& element, bool inheritedStroke);
   // Converts SVG filter element to PAGX filters/styles.
   // Returns true if the filter was successfully converted, false otherwise.
   // If outShadowOnlyType is provided, it will be set to indicate the type of shadow-only filter

@@ -470,7 +470,7 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
             // so that the mask stays on the inner layer and clip-path goes on the outer layer.
             auto wrapperLayer = _document->makeNode<Layer>();
             wrapperLayer->mask = clipLayer;
-            wrapperLayer->maskType = MaskType::Alpha;
+            wrapperLayer->maskType = clipPathMaskType(clipElement);
             // Move properties from layer to wrapper.
             wrapperLayer->id = std::move(layer->id);
             wrapperLayer->matrix = layer->matrix;
@@ -483,8 +483,7 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
             layer = wrapperLayer;
           } else {
             layer->mask = clipLayer;
-            // SVG clip-path uses alpha (shape outline) for clipping.
-            layer->maskType = MaskType::Alpha;
+            layer->maskType = clipPathMaskType(clipElement);
             // Add clip layer as invisible layer to the document.
             _maskLayers.push_back(clipLayer);
           }
@@ -1796,7 +1795,7 @@ Layer* SVGParserContext::convertUseContainer(const std::shared_ptr<DOMNode>& use
           // mask stays on the inner one.
           auto* wrapper = _document->makeNode<Layer>();
           wrapper->mask = clipLayer;
-          wrapper->maskType = MaskType::Alpha;
+          wrapper->maskType = clipPathMaskType(clipIt->second);
           wrapper->matrix = group->matrix;
           wrapper->alpha = group->alpha;
           group->matrix = Matrix::Identity();
@@ -1806,7 +1805,7 @@ Layer* SVGParserContext::convertUseContainer(const std::shared_ptr<DOMNode>& use
           group = wrapper;
         } else {
           group->mask = clipLayer;
-          group->maskType = MaskType::Alpha;
+          group->maskType = clipPathMaskType(clipIt->second);
           _maskLayers.push_back(clipLayer);
         }
       }
@@ -2102,6 +2101,47 @@ static void EnsureOpaqueClipMaskFill(const std::shared_ptr<PAGXDocument>& docume
     EnsureOpaqueClipMaskFill(document, child);
   }
   EnsureOpaqueClipFill(document, layer->contents);
+}
+
+static bool IsClipPathShape(const std::shared_ptr<DOMNode>& node) {
+  const std::string& name = node->name;
+  return name == "rect" || name == "circle" || name == "ellipse" || name == "path" ||
+         name == "polygon" || name == "polyline" || name == "line";
+}
+
+bool SVGParserContext::clipPathContentHasStroke(const std::shared_ptr<DOMNode>& element,
+                                                bool inheritedStroke) {
+  if (element == nullptr) {
+    return false;
+  }
+  bool stroked = inheritedStroke;
+  std::string stroke = getAttribute(element, "stroke");
+  if (!stroke.empty()) {
+    stroked = stroke != "none";
+  }
+  if (IsClipPathShape(element)) {
+    return stroked;
+  }
+  // A <use> can resolve to a stroked shape the walker cannot inspect from here.
+  if (element->name == "use") {
+    return true;
+  }
+  for (auto child = element->getFirstChild(); child; child = child->getNextSibling()) {
+    if (clipPathContentHasStroke(child, stroked)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+MaskType SVGParserContext::clipPathMaskType(const std::shared_ptr<DOMNode>& clipElement) {
+  if (clipElement == nullptr) {
+    return MaskType::Alpha;
+  }
+  if (getAttribute(clipElement, "clipPathUnits") == "objectBoundingBox") {
+    return MaskType::Alpha;
+  }
+  return clipPathContentHasStroke(clipElement, false) ? MaskType::Alpha : MaskType::Contour;
 }
 
 Layer* SVGParserContext::convertMaskElement(const std::shared_ptr<DOMNode>& maskElement,
