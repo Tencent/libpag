@@ -227,6 +227,11 @@ if (WEB)
         file(GLOB_RECURSE PLATFORM_FILES src/platform/web/*.*)
         list(APPEND PAG_FILES ${PLATFORM_FILES})
     endif ()
+    # tgfx compiles its web sources with -fno-rtti -DEMSCRIPTEN_HAS_UNBOUND_TYPE_NAMES=0,
+    # and TGFXWasmBindings.cpp is the translation unit that registers VectorString. Every
+    # embind translation unit has to derive TYPEID values the same way, otherwise std::string
+    # ends up with two distinct ids and VectorString.push_back stays permanently unbound.
+    list(APPEND PAG_COMPILE_OPTIONS -fno-rtti -DEMSCRIPTEN_HAS_UNBOUND_TYPE_NAMES=0)
 elseif (IOS)
     # finds all required platform libraries.
     find_library(UIKit_LIBS UIKit REQUIRED)
@@ -497,9 +502,14 @@ endif ()
 
 if (WEB)
     add_executable(pag ${PAG_FILES})
-    list(APPEND PAG_LINK_OPTIONS --no-entry -lembind -sEXPORT_NAME='Hello2D' -sWASM=1 -sASYNCIFY
+    # -fno-rtti is also required at link time: emscripten picks the non-RTTI variant of
+    # libembind based on this flag (system_libs.py uses settings.USE_RTTI), so the std::string
+    # type id registered by libembind matches the one used by the -fno-rtti project sources.
+    # The web runtime copies PAG files and pixel buffers through Module._malloc/_free; Emscripten 4.0
+    # only exposes them on the module when they are listed in EXPORTED_FUNCTIONS (same as release/4.5).
+    list(APPEND PAG_LINK_OPTIONS --no-entry -lembind -fno-rtti -sEXPORT_NAME='Hello2D' -sWASM=1 -sASYNCIFY
             -sMAX_WEBGL_VERSION=2 -sEXPORTED_RUNTIME_METHODS=['GL','Asyncify','HEAPU8'] -sALLOW_MEMORY_GROWTH=1
-            -sMODULARIZE=1 -sENVIRONMENT=web,worker -sEXPORT_ES6=1)
+            -sMODULARIZE=1 -sENVIRONMENT=web,worker -sEXPORT_ES6=1 -sEXPORTED_FUNCTIONS=['_malloc','_free'])
     if (${EMSCRIPTEN_VERSION} VERSION_LESS "4.0.4")
         list(APPEND PAG_LINK_OPTIONS -sUSE_ES6_IMPORT_META=0)
     elseif (${EMSCRIPTEN_VERSION} VERSION_GREATER_EQUAL "4.0.4" AND ${EMSCRIPTEN_VERSION} VERSION_LESS "4.0.6")
