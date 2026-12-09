@@ -12695,6 +12695,31 @@ PAG_TEST(PAGXHTMLImporterTest, SvgTextureFilterRejectsMalformedBaseFrequency) {
   EXPECT_TRUE(HasDiagnosticContaining(doc, "baseFrequency"));
 }
 
+PAG_TEST(PAGXHTMLImporterTest, SvgTextureFilterWarnsWhenMetadataOverridesStandardRadius) {
+  auto doc = ParseFromString(R"HTML(
+    <html><body style="width:80px;height:80px">
+      <svg style="position:absolute;width:0;height:0">
+        <defs>
+          <filter id="texture">
+            <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3"
+                          data-pagx-radius="20" result="noise"/>
+            <feDisplacementMap in="SourceGraphic" in2="noise" scale="8"
+                               xChannelSelector="R" yChannelSelector="G"/>
+          </filter>
+        </defs>
+      </svg>
+      <div style="width:68px;height:68px;filter:url(#texture)"></div>
+    </body></html>
+  )HTML");
+  ASSERT_NE(doc, nullptr);
+  auto* div = doc->layers.front()->children.back();
+  ASSERT_EQ(div->filters.size(), 1u);
+  auto* texture = As<pagx::TextureFilter>(div->filters.front());
+  ASSERT_NE(texture, nullptr);
+  EXPECT_FLOAT_EQ(texture->radius, 20.0f);
+  EXPECT_TRUE(HasDiagnosticContaining(doc, "data-pagx-radius overrides"));
+}
+
 PAG_TEST(PAGXHTMLImporterTest, SvgTextureFilterRejectsSeedWhitespace) {
   auto doc = ParseFromString(R"HTML(
     <html><body style="width:80px;height:80px">

@@ -1351,6 +1351,9 @@ SVG and HTML approximations retain an explicit identity Texture primitive when a
 serialized as zero noise frequency; `data-pagx-size-x`, `data-pagx-size-y`, and
 `data-pagx-radius` preserve the exact editable values when the approximation cannot infer them.
 The standard `baseFrequency` list must contain one or two finite non-negative values.
+Valid size and radius metadata takes precedence over the standard attributes and emits a warning
+when it materially differs from the standard-derived values. A zero size forces the exported
+displacement scale to zero, so radius metadata remains authoritative there without a warning.
 Malformed size or radius metadata is ignored with a warning, leaving the standard SVG attributes
 authoritative for the imported values.
 

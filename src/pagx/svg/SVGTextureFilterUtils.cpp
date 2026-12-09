@@ -38,6 +38,11 @@ bool IsFiniteNonNegative(float value) {
   return std::isfinite(value) && value >= 0.0f;
 }
 
+bool TextureValuesMatch(float lhs, float rhs) {
+  float scale = std::max(1.0f, std::max(std::fabs(lhs), std::fabs(rhs)));
+  return std::fabs(lhs - rhs) <= scale * 1.0e-5f;
+}
+
 std::string Trim(std::string value) {
   size_t first = 0;
   while (first < value.size() && std::isspace(static_cast<unsigned char>(value[first])) != 0) {
@@ -201,13 +206,31 @@ SVGTextureFilterParseResult ParseSVGTextureFilterAttributes(
   auto sizeY = frequency.size() > 1 ? TextureSVGSize(frequency[1]) : sizeX;
   auto sizeXText = Trim(attributes.metadataSizeX);
   auto sizeYText = Trim(attributes.metadataSizeY);
-  if (!sizeXText.empty() && !ParseFiniteFloat(sizeXText, &sizeX)) {
-    result.warnings.push_back(
-        "TextureFilter data-pagx-size-x must be a finite number; metadata ignored.");
+  if (!sizeXText.empty()) {
+    float metadataSizeX = 0;
+    if (!ParseFiniteFloat(sizeXText, &metadataSizeX)) {
+      result.warnings.push_back(
+          "TextureFilter data-pagx-size-x must be a finite number; metadata ignored.");
+    } else {
+      if (!TextureValuesMatch(metadataSizeX, sizeX)) {
+        result.warnings.push_back(
+            "TextureFilter data-pagx-size-x overrides a different baseFrequency-derived size.");
+      }
+      sizeX = metadataSizeX;
+    }
   }
-  if (!sizeYText.empty() && !ParseFiniteFloat(sizeYText, &sizeY)) {
-    result.warnings.push_back(
-        "TextureFilter data-pagx-size-y must be a finite number; metadata ignored.");
+  if (!sizeYText.empty()) {
+    float metadataSizeY = 0;
+    if (!ParseFiniteFloat(sizeYText, &metadataSizeY)) {
+      result.warnings.push_back(
+          "TextureFilter data-pagx-size-y must be a finite number; metadata ignored.");
+    } else {
+      if (!TextureValuesMatch(metadataSizeY, sizeY)) {
+        result.warnings.push_back(
+            "TextureFilter data-pagx-size-y overrides a different baseFrequency-derived size.");
+      }
+      sizeY = metadataSizeY;
+    }
   }
 
   float scale = 0.0f;
@@ -219,9 +242,21 @@ SVGTextureFilterParseResult ParseSVGTextureFilterAttributes(
   }
   auto radius = std::fabs(scale) * 0.5f;
   auto radiusText = Trim(attributes.metadataRadius);
-  if (!radiusText.empty() && !ParseFiniteFloat(radiusText, &radius)) {
-    result.warnings.push_back(
-        "TextureFilter data-pagx-radius must be a finite number; metadata ignored.");
+  if (!radiusText.empty()) {
+    float metadataRadius = 0;
+    if (!ParseFiniteFloat(radiusText, &metadataRadius)) {
+      result.warnings.push_back(
+          "TextureFilter data-pagx-radius must be a finite number; metadata ignored.");
+    } else {
+      // A zero size forces the exported displacement scale to zero, so the standard attributes
+      // cannot carry the authored radius of an identity Texture. Metadata owns that radius.
+      bool radiusIsIdentityEncoded = (sizeX <= 0.0f || sizeY <= 0.0f) && scale == 0.0f;
+      if (!radiusIsIdentityEncoded && !TextureValuesMatch(metadataRadius, radius)) {
+        result.warnings.push_back(
+            "TextureFilter data-pagx-radius overrides a different displacement-scale radius.");
+      }
+      radius = metadataRadius;
+    }
   }
   if (!std::isfinite(sizeX) || !std::isfinite(sizeY) || !std::isfinite(radius)) {
     result.warnings.push_back("TextureFilter parameters overflow float range; filter ignored.");

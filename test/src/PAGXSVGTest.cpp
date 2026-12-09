@@ -973,6 +973,57 @@ PAGX_TEST(PAGXSVGTest, SVGImport_ClampsNegativeTextureRadiusMetadata) {
   }));
 }
 
+PAGX_TEST(PAGXSVGTest, SVGImport_WarnsWhenMetadataOverridesStandardSize) {
+  const std::string svg = R"SVG(
+    <svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+      <defs>
+        <filter id="texture">
+          <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3"
+                        data-pagx-size-x="40" result="noise"/>
+          <feDisplacementMap in="SourceGraphic" in2="noise" scale="8"
+                             xChannelSelector="R" yChannelSelector="G"/>
+        </filter>
+      </defs>
+      <rect x="20" y="20" width="60" height="60" filter="url(#texture)"/>
+    </svg>
+  )SVG";
+  auto doc = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(doc, nullptr);
+  ASSERT_FALSE(doc->layers.empty());
+  ASSERT_EQ(doc->layers.front()->filters.size(), 1u);
+  auto* texture = static_cast<const pagx::TextureFilter*>(doc->layers.front()->filters.front());
+  EXPECT_FLOAT_EQ(texture->sizeX, 40.0f);
+  EXPECT_FLOAT_EQ(texture->sizeY, 20.0f);
+  EXPECT_TRUE(std::any_of(doc->errors.begin(), doc->errors.end(), [](const std::string& error) {
+    return error.find("data-pagx-size-x overrides") != std::string::npos;
+  }));
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_WarnsWhenMetadataOverridesStandardRadius) {
+  const std::string svg = R"SVG(
+    <svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+      <defs>
+        <filter id="texture">
+          <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3"
+                        data-pagx-radius="20" result="noise"/>
+          <feDisplacementMap in="SourceGraphic" in2="noise" scale="8"
+                             xChannelSelector="R" yChannelSelector="G"/>
+        </filter>
+      </defs>
+      <rect x="20" y="20" width="60" height="60" filter="url(#texture)"/>
+    </svg>
+  )SVG";
+  auto doc = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(doc, nullptr);
+  ASSERT_FALSE(doc->layers.empty());
+  ASSERT_EQ(doc->layers.front()->filters.size(), 1u);
+  auto* texture = static_cast<const pagx::TextureFilter*>(doc->layers.front()->filters.front());
+  EXPECT_FLOAT_EQ(texture->radius, 20.0f);
+  EXPECT_TRUE(std::any_of(doc->errors.begin(), doc->errors.end(), [](const std::string& error) {
+    return error.find("data-pagx-radius overrides") != std::string::npos;
+  }));
+}
+
 PAGX_TEST(PAGXSVGTest, SVGImport_ReportsFiniteTextureRangeClamp) {
   const std::string svg = R"SVG(
     <svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
@@ -1168,6 +1219,9 @@ CLI_TEST(PAGXSVGTextureFilterCliTest, ZeroSizeIsIdentity) {
   EXPECT_FLOAT_EQ(imported->sizeX, 0.0f);
   EXPECT_FLOAT_EQ(imported->sizeY, 25.0f);
   EXPECT_FLOAT_EQ(imported->radius, 20.0f);
+  EXPECT_TRUE(std::none_of(
+      reloaded->errors.begin(), reloaded->errors.end(),
+      [](const std::string& error) { return error.find("overrides") != std::string::npos; }));
 
   auto withoutMetadata = svg;
   EraseAttribute(&withoutMetadata, "data-pagx-seed");
