@@ -1271,9 +1271,13 @@ Group* SVGParserContext::convertText(const std::shared_ptr<DOMNode>& element,
   if (state.textPathElement) {
     auto normalized = NormalizeTextWhitespace(state.textContent);
     if (!normalized.empty()) {
-      emittedRuns.push_back(
-          TextLine{x, y, normalized, {}, 1.0f, ResolveTextDecoration(inheritedStyle.textDecoration),
-                   ResolveTextTransform(inheritedStyle.textTransform)});
+      emittedRuns.push_back(TextLine{x,
+                                     y,
+                                     normalized,
+                                     {},
+                                     1.0f,
+                                     ResolveTextDecoration(inheritedStyle.textDecoration),
+                                     ResolveTextTransform(inheritedStyle.textTransform)});
     }
   } else {
     for (const auto& line : state.lines) {
@@ -1515,10 +1519,9 @@ void SVGParserContext::collectTextRuns(const std::shared_ptr<DOMNode>& element,
       bool opacityChanged = currentLine != nullptr && currentLine->fillOpacity != fillOpacity &&
                             anchored && IsSolidTextPaint(fill);
       if (opensLine || fillChanged || opacityChanged) {
-        state->lines.push_back(
-            TextLine{state->currentX, state->currentY, "", fill, fillOpacity,
-                     ResolveTextDecoration(childStyle.textDecoration),
-                     ResolveTextTransform(childStyle.textTransform)});
+        state->lines.push_back(TextLine{state->currentX, state->currentY, "", fill, fillOpacity,
+                                        ResolveTextDecoration(childStyle.textDecoration),
+                                        ResolveTextTransform(childStyle.textTransform)});
         state->currentLineIndex = static_cast<int>(state->lines.size()) - 1;
         currentLine = &state->lines.back();
       }

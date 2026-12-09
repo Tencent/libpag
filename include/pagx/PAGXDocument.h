@@ -563,8 +563,7 @@ class PAGXDocument : public Node {
   // the re-layout is appended to it, so notifyChange can auto-refresh siblings that auto layout
   // repositioned without the caller having to list them.
   void applyLayout(const FontConfig* config, std::unordered_set<const PAGXDocument*>& visited,
-                   std::vector<Layer*>* changedOut, bool mountImports,
-                   bool reachableOnly = false);
+                   std::vector<Layer*>* changedOut, bool mountImports, bool reachableOnly = false);
   static void layoutLayers(const std::vector<Layer*>& layers, float containerW, float containerH,
                            LayoutContext* context);
 

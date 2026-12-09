@@ -87,10 +87,10 @@ struct InheritedStyle {
   std::string strokeLinejoin = {};    // Empty means not set.
   std::string strokeMiterlimit = {};  // Empty means not set.
   // Text properties.
-  std::string fontFamily = {};     // Empty means not set.
-  std::string fontSize = {};       // Empty means not set.
-  std::string fontWeight = {};     // Empty means not set.
-  std::string fontStyle = {};      // Empty means not set (normal/italic/oblique).
+  std::string fontFamily = {};      // Empty means not set.
+  std::string fontSize = {};        // Empty means not set.
+  std::string fontWeight = {};      // Empty means not set.
+  std::string fontStyle = {};       // Empty means not set (normal/italic/oblique).
   std::string letterSpacing = {};   // Empty means not set.
   std::string textAnchor = {};      // Empty means not set (start/middle/end).
   std::string textDecoration = {};  // Empty means not set (underline/line-through).

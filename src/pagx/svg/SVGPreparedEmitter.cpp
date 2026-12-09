@@ -2735,7 +2735,8 @@ bool SVGPreparedEmitter::emitNativeText(XMLBuilder& out, const tgfx::VectorDrawO
     if (!open(out, "text")) {
       return false;
     }
-    leafAttributes(out, op, paintIndex, glyphIndex + localStart, op.matrix, /*transformFirst=*/true);
+    leafAttributes(out, op, paintIndex, glyphIndex + localStart, op.matrix,
+                   /*transformFirst=*/true);
     if (vertical) {
       out.addAttribute("writing-mode", "vertical-rl");
     }
@@ -3130,9 +3131,9 @@ bool SVGPreparedEmitter::emitGlyphs(XMLBuilder& out, const tgfx::VectorDrawOp& o
             "text-native-fallback", SVGDiagnosticAction::Approximated,
             authoredElement(op.sourceTag));
       } else {
-        addWarning(
-            "No authored text/font family and no glyph outline are available for this run.",
-            "text-unavailable", SVGDiagnosticAction::Rejected, authoredElement(op.sourceTag));
+        addWarning("No authored text/font family and no glyph outline are available for this run.",
+                   "text-unavailable", SVGDiagnosticAction::Rejected,
+                   authoredElement(op.sourceTag));
       }
     }
     if (nativeText || canEmitTextRun(op, paintIndex, glyphIndex, run)) {

@@ -23,10 +23,10 @@
 #include <string>
 #include <vector>
 #include "pagx/nodes/Composition.h"
-#include "pagx/nodes/LayoutNode.h"
 #include "pagx/nodes/Element.h"
 #include "pagx/nodes/LayerFilter.h"
 #include "pagx/nodes/LayerStyle.h"
+#include "pagx/nodes/LayoutNode.h"
 #include "pagx/nodes/Node.h"
 #include "pagx/nodes/Timeline.h"
 #include "pagx/types/Alignment.h"

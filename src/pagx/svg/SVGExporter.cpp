@@ -7164,9 +7164,8 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
 
   bool needsGroup = !BuildLayerMatrix(layer).isIdentity() || layer->alpha < 1.0f ||
                     !layer->id.empty() || !layer->filters.empty() || !layer->styles.empty() ||
-                    hasValidMask(layer) ||
-                    layer->blendMode != BlendMode::Normal || scrollRectClip || hasScrollOffset ||
-                    animated || !layer->antiAlias;
+                    hasValidMask(layer) || layer->blendMode != BlendMode::Normal ||
+                    scrollRectClip || hasScrollOffset || animated || !layer->antiAlias;
 
   // PAGX geometry carries no matrix, so shapes are commonly wrapped in a transform-only Layer.
   // SVG can put that matrix on the emitted elements, so a static layer that needs the group only
@@ -7517,7 +7516,8 @@ void SVGWriter::writeLayerOuterAttributes(SVGBuilder& out, const Layer* layer) {
   }
 }
 
-void SVGWriter::writeLayerInnerAttributes(SVGBuilder& out, const Layer* layer, bool scrollRectClip) {
+void SVGWriter::writeLayerInnerAttributes(SVGBuilder& out, const Layer* layer,
+                                          bool scrollRectClip) {
   // An animated transform is emitted as additive <animateTransform> children, so the static
   // attribute becomes the frame-0 baseline that applies before the timeline starts.
   bool transformAnimated = _animWriter.HasTransformAnimation(layer);

@@ -20,9 +20,9 @@
 
 #include <string>
 #include <vector>
-#include "pagx/nodes/LayoutNode.h"
 #include "pagx/nodes/Element.h"
 #include "pagx/nodes/GlyphRun.h"
+#include "pagx/nodes/LayoutNode.h"
 #include "pagx/types/Point.h"
 #include "pagx/types/TextAnchor.h"
 #include "pagx/types/TextBaseline.h"

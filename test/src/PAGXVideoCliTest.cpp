@@ -1055,8 +1055,8 @@ CLI_TEST(PAGXCliTest, Export_VideoOptionsAreRejectedForVectorFormats) {
 CLI_TEST(PAGXCliTest, Export_NonVideoOptionsAreRejectedForMp4) {
   auto inputPath = TestResourcePath("render_animated_timelines.pagx");
   const std::vector<std::vector<std::string>> unsupportedOptions = {
-      {"--svg-indent", "4"},         {"--svg-no-xml-declaration"}, {"--svg-provenance"},
-      {"--text-to-path"},            {"--ppt-no-bake-unsupported"}, {"--ppt-ignore-glyphruns"},
+      {"--svg-indent", "4"}, {"--svg-no-xml-declaration"},  {"--svg-provenance"},
+      {"--text-to-path"},    {"--ppt-no-bake-unsupported"}, {"--ppt-ignore-glyphruns"},
   };
   for (const auto& option : unsupportedOptions) {
     std::vector<std::string> arguments = {"export", "--input", inputPath, "--output",

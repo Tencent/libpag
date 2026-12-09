@@ -20,8 +20,8 @@
 
 #include <memory>
 #include <string>
-#include "pagx/types/Data.h"
 #include "pagx/nodes/Node.h"
+#include "pagx/types/Data.h"
 
 namespace pagx {
 
