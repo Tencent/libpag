@@ -21,14 +21,20 @@
 namespace pag {
 void ReadEditableIndices(DecodeStream* stream) {
   auto context = static_cast<CodecContext*>(stream->context);
-  auto count = stream->readEncodedUint32();
+  auto count = stream->readEncodedArrayLength();
   context->editableImages = new std::vector<int>(count);
   for (uint32_t i = 0; i < count; i++) {
+    if (stream->context->hasException()) {
+      return;
+    }
     context->editableImages->at(i) = stream->readEncodedInt32();
   }
-  count = stream->readEncodedUint32();
+  count = stream->readEncodedArrayLength();
   context->editableTexts = new std::vector<int>(count);
   for (uint32_t i = 0; i < count; i++) {
+    if (stream->context->hasException()) {
+      return;
+    }
     context->editableTexts->at(i) = stream->readEncodedInt32();
   }
 }

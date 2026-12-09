@@ -124,7 +124,7 @@ Point3D ReadPoint3D(DecodeStream* stream) {
 }
 
 static void ReadPathInternal(DecodeStream* stream, PathData* value, const uint8_t records[],
-                             int64_t numVerbs) {
+                             uint32_t numVerbs) {
   auto numBits = stream->readNumBits();
   float lastX = 0;
   float lastY = 0;
@@ -201,12 +201,16 @@ static void ReadPathInternal(DecodeStream* stream, PathData* value, const uint8_
 
 PathHandle ReadPath(DecodeStream* stream) {
   auto value = new PathData();
-  int64_t numVerbs = stream->readEncodedUint32();
+  auto numVerbs = stream->readEncodedArrayLength(3);
   if (numVerbs == 0) {
     return PathHandle(value);
   }
-  auto records = new uint8_t[static_cast<size_t>(numVerbs)];
+  auto records = new uint8_t[numVerbs];
   for (uint32_t i = 0; i < numVerbs; i++) {
+    if (stream->context->hasException()) {
+      delete[] records;
+      return PathHandle(value);
+    }
     records[i] = static_cast<uint8_t>(stream->readUBits(3));
   }
   ReadPathInternal(stream, value, records, numVerbs);

@@ -16,6 +16,7 @@
 //
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
+#include <cstdint>
 #include <map>
 #include <thread>
 #include <vector>
@@ -24,6 +25,8 @@
 #pragma clang diagnostic ignored "-Wdeprecated-literal-operator"
 #include "nlohmann/json.hpp"
 #pragma clang diagnostic pop
+#include "codec/CodecContext.h"
+#include "codec/utils/DecodeStream.h"
 #include "pag/file.h"
 #include "pag/pag.h"
 #include "tgfx/core/Clock.h"
@@ -208,6 +211,89 @@ PAG_TEST_PRIVATE(PAGFuzzTest, StaticTimeRangesCycle) {
 
     delete firstComposition;
     delete secondComposition;
+  )
+  // clang-format on
+}
+
+/**
+ * 用例描述: 校验数组长度只有在剩余字节足够容纳时才会被接受。
+ */
+PAG_TEST(PAGFuzzTest, DecodeArrayLength) {
+  // clang-format off
+  static const uint8_t validBytes[] = {0x02, 0x01, 0x02};
+  static const uint8_t packedBitsBytes[] = {0x04, 0xff, 0xff};
+  static const uint8_t oversizedBytes[] = {0xff, 0xff, 0xff, 0xff, 0x0f};
+  static const uint8_t truncatedBytes[] = {0x80};
+  // clang-format on
+
+  CodecContext validContext = {};
+  DecodeStream validStream(&validContext, validBytes, sizeof(validBytes));
+  ASSERT_EQ(validStream.readEncodedArrayLength(), 2u);
+  ASSERT_FALSE(validContext.hasException());
+
+  CodecContext packedBitsContext = {};
+  DecodeStream packedBitsStream(&packedBitsContext, packedBitsBytes, sizeof(packedBitsBytes));
+  ASSERT_EQ(packedBitsStream.readEncodedArrayLength(3), 4u);
+  ASSERT_FALSE(packedBitsContext.hasException());
+
+  CodecContext oversizedContext = {};
+  DecodeStream oversizedStream(&oversizedContext, oversizedBytes, sizeof(oversizedBytes));
+  ASSERT_EQ(oversizedStream.readEncodedArrayLength(), 0u);
+  ASSERT_TRUE(oversizedContext.hasException());
+
+  CodecContext truncatedContext = {};
+  DecodeStream truncatedStream(&truncatedContext, truncatedBytes, sizeof(truncatedBytes));
+  ASSERT_EQ(truncatedStream.readEncodedArrayLength(), 0u);
+  ASSERT_TRUE(truncatedContext.hasException());
+}
+
+/**
+ * 用例描述: 校验声明长度远超剩余字节的数组不会按声明长度分配内存。
+ */
+PAG_TEST(PAGFuzzTest, OversizedArrayLength) {
+  // clang-format off
+  // PAG header + tag 83 (EditableIndices) + tag 94 (ImageScaleModes), each declaring 0xFFFFFFFF
+  // items in a 5-byte payload.
+  static const uint8_t editableIndices[] = {0x50, 0x41, 0x47, 0x01, 0x09, 0x00, 0x00, 0x00, 0x55,
+                                            0xc5, 0x14, 0xff, 0xff, 0xff, 0xff, 0x0f, 0x00, 0x00};
+  static const uint8_t imageScaleModes[] = {0x50, 0x41, 0x47, 0x01, 0x09, 0x00, 0x00, 0x00, 0x55,
+                                            0x85, 0x17, 0xff, 0xff, 0xff, 0xff, 0x0f, 0x00, 0x00};
+  // clang-format on
+
+  // 按声明长度分配会申请 16GB 并空转约 43 亿次，因此用耗时兜住回归。
+  auto startTime = tgfx::Clock::Now();
+  ASSERT_EQ(PAGFile::Load(editableIndices, sizeof(editableIndices)), nullptr);
+  ASSERT_EQ(PAGFile::Load(imageScaleModes, sizeof(imageScaleModes)), nullptr);
+  ASSERT_LT(tgfx::Clock::Now() - startTime, 2000000);
+}
+
+/**
+ * 用例描述: 校验视频序列声明的尺寸溢出时会被拒绝，且不会回绕成负数。
+ */
+PAG_TEST_PRIVATE(PAGFuzzTest, VideoSequenceSizeOverflow) {
+  // clang-format off
+  PAG_PRIVATE_ACCESS(
+    auto pagFile = LoadPAGFile("resources/apitest/video_sequence_with_mp4header.pag");
+    ASSERT_NE(pagFile, nullptr);
+    auto preComposeLayer = static_cast<const PreComposeLayer*>(pagFile->getLayer());
+    ASSERT_NE(preComposeLayer->composition, nullptr);
+    ASSERT_EQ(preComposeLayer->composition->type(), CompositionType::Video);
+    auto videoComposition = static_cast<VideoComposition*>(preComposeLayer->composition);
+    ASSERT_FALSE(videoComposition->sequences.empty());
+    auto videoSequence = videoComposition->sequences.at(0);
+    ASSERT_TRUE(videoSequence->verify());
+
+    videoSequence->alphaStartX = INT32_MAX;
+    ASSERT_FALSE(videoSequence->verify());
+    ASSERT_EQ(videoSequence->getVideoWidth(), INT32_MAX);
+
+    videoSequence->alphaStartX = 0;
+    videoSequence->alphaStartY = INT32_MIN;
+    ASSERT_FALSE(videoSequence->verify());
+    ASSERT_LE(videoSequence->getVideoHeight(), 0);
+
+    videoSequence->alphaStartY = 0;
+    ASSERT_TRUE(videoSequence->verify());
   )
   // clang-format on
 }
