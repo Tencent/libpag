@@ -50,7 +50,9 @@ import androidx.core.widget.NestedScrollView
 import androidx.lifecycle.Lifecycle
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.BeforeClass
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -209,6 +211,16 @@ class PAGXViewTest {
         // A mounted render surface stores four bytes per pixel.
         private const val BYTES_PER_PIXEL = 4
         private const val MEMORY_TOLERANCE = 0.1
+
+        // The tablet sample: 375 x 200 design pixels with fine detail, shown at four times its
+        // design width so that a surface rendered below the scale of the view shows blurred edges.
+        private const val TABLET_WIDTH = 375
+        private const val TABLET_HEIGHT = 200
+        private const val TABLET_ZOOM = 4
+        private const val TABLET_PIXEL_WIDTH = TABLET_WIDTH * TABLET_ZOOM
+        private const val TABLET_PIXEL_HEIGHT = TABLET_HEIGHT * TABLET_ZOOM
+        private const val TABLET_REFERENCE = "tablet_4x.png"
+        private const val TABLET_TOLERANCE = 0.005
 
         // The two islands of a list item, and the points the tests read their colors at.
         private const val STAR_WIDTH = 100
@@ -1836,6 +1848,55 @@ class PAGXViewTest {
         }
     }
 
+    @Test
+    fun tablet_scale() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val reference = viewContext.assets.open(TABLET_REFERENCE).use { BitmapFactory.decodeStream(it) }
+        val firstFrame = CountDownLatch(1)
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            var view: PAGXView? = null
+            var windowsBefore = 0
+            scenario.onActivity { activity ->
+                // The case needs a tablet sized window: the island is shown at four times its
+                // design width, which does not fit into the window of a phone.
+                val windowWidth = activity.resources.displayMetrics.widthPixels
+                assumeTrue(
+                    "The window is only $windowWidth pixels wide.",
+                    windowWidth >= TABLET_PIXEL_WIDTH
+                )
+                windowsBefore = PAGXRenderTarget.deviceStats()[1]
+                val pagxView = PAGXView(viewContext)
+                pagxView.setSpec(tabletSpec())
+                pagxView.setOnFirstFrameListener { firstFrame.countDown() }
+                activity.content.addView(
+                    pagxView,
+                    FrameLayout.LayoutParams(
+                        TABLET_PIXEL_WIDTH, ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                )
+                view = pagxView
+            }
+            assertTrue("The first frame was not drawn.", firstFrame.await(10, TimeUnit.SECONDS))
+            awaitViewSize(view!!, TABLET_PIXEL_WIDTH, TABLET_PIXEL_HEIGHT.toFloat())
+            // The surface has to hold one pixel per screen pixel, otherwise the content is
+            // stretched and the edges of the fine shapes blur.
+            val texture = findTextureView(view!!)
+            assertNotNull("The view has no render surface.", texture)
+            assertEquals(TABLET_PIXEL_WIDTH, texture!!.width)
+            assertEquals(TABLET_PIXEL_HEIGHT, texture.height)
+            val rendered = awaitTextureContent(view!!, TABLET_PIXEL_WIDTH, TABLET_PIXEL_HEIGHT)
+            val differing = assertBitmapsCloseWithin(reference, rendered, TABLET_TOLERANCE)
+            val peak = samplePeak(view!!, windowsBefore)
+            Log.i(
+                "PAGXViewTest",
+                "tablet_scale: $differing of ${reference.width * reference.height} pixels " +
+                    "differ, ${peak.surfaceBytes} bytes in ${peak.windowCount} windows, " +
+                    "footprint ${peak.footprintBytes} bytes"
+            )
+        }
+    }
+
     /**
      * Returns the theme the host provides for the given context, the way the generated setup code
      * reads its colors from the resources of the application.
@@ -2776,6 +2837,18 @@ class PAGXViewTest {
         )
     }
 
+    private fun tabletSpec(): PAGXSpec {
+        return PAGXSpec(
+            asset = "tablet.pag",
+            fallback = listOf(
+                PAGXFallbackSlice(
+                    "tablet.png", 0f, 0f, TABLET_WIDTH.toFloat(), TABLET_HEIGHT.toFloat()
+                )
+            ),
+            size = PAGXSize(TABLET_WIDTH.toFloat(), TABLET_HEIGHT.toFloat())
+        )
+    }
+
     private fun valuesSpec(): PAGXSpec {
         return PAGXSpec(
             asset = "values.pag",
@@ -2889,6 +2962,10 @@ class PAGXViewTest {
     }
 
     private fun assertBitmapsClose(expected: Bitmap, actual: Bitmap) {
+        assertBitmapsCloseWithin(expected, actual, 0.002)
+    }
+
+    private fun assertBitmapsCloseWithin(expected: Bitmap, actual: Bitmap, ratio: Double): Int {
         assertEquals(expected.width, actual.width)
         assertEquals(expected.height, actual.height)
         val total = expected.width * expected.height
@@ -2907,7 +2984,8 @@ class PAGXViewTest {
             }
         }
         assertTrue("The images differ in $differing of $total pixels, first at ($firstX, $firstY).",
-            differing <= total * 0.002)
+            differing <= total * ratio)
+        return differing
     }
 
     private fun assertBitmapsCloseOutside(expected: Bitmap, actual: Bitmap, excluded: Rect) {

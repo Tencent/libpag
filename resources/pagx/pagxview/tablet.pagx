@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- A static island with fine detail used by the large screen test: hairline fills, a diagonal
+     stroke, a thin ring, a small dot, a star outline and a rounded outline. The shapes are small
+     enough that a surface rendered below the scale of the view shows blurred edges, so the test
+     can compare the pixels with a reference rendered at the same scale. -->
+<pagx width="375" height="200">
+  <Layer id="background" width="375" height="200">
+    <Rectangle width="375" height="200"/>
+    <Fill color="#FFFFFF"/>
+  </Layer>
+  <Layer id="hairlineTop" left="20" top="20" width="335" height="1">
+    <Rectangle width="335" height="1"/>
+    <Fill color="#1F2933"/>
+  </Layer>
+  <Layer id="hairlineLeft" left="20" top="20" width="1" height="160">
+    <Rectangle width="1" height="160"/>
+    <Fill color="#1F2933"/>
+  </Layer>
+  <Layer id="hairlineHalf" left="20" top="180.5" width="335" height="1">
+    <Rectangle width="335" height="1"/>
+    <Fill color="#1F2933"/>
+  </Layer>
+  <Layer id="diagonal" left="40" top="40" width="120" height="120">
+    <Path data="M 0 120 L 120 0"/>
+    <Stroke color="#E53935" width="1"/>
+  </Layer>
+  <Layer id="ring" left="190" top="40" width="40" height="40">
+    <Ellipse width="40" height="40"/>
+    <Stroke color="#2D6CDF" width="1"/>
+  </Layer>
+  <Layer id="dot" left="250" top="56" width="8" height="8">
+    <Ellipse width="8" height="8"/>
+    <Fill color="#34C759"/>
+  </Layer>
+  <Layer id="star" left="280" top="40" width="40" height="40">
+    <Polystar type="star" pointCount="5" outerRadius="20" innerRadius="9" width="40" height="40"/>
+    <Stroke color="#FFB300" width="1"/>
+  </Layer>
+  <Layer id="outline" left="190" top="110" width="130" height="20">
+    <Rectangle width="130" height="20" roundness="10"/>
+    <Stroke color="#8E24AA" width="1"/>
+  </Layer>
+</pagx>

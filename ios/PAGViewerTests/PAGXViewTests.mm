@@ -191,6 +191,13 @@ constexpr uint32_t ThemeDarkBrand = 0xFFFF3B30;
 constexpr uint32_t ThemeDarkAccent = 0xFFFDD835;
 constexpr uint32_t ThemeExplicitBrand = 0xFF00FF00;
 
+// The tablet sample: 375 x 200 design pixels with fine detail, shown at four times its design
+// width so that a surface rendered below the scale of the view shows blurred edges.
+constexpr int TabletWidth = 375;
+constexpr int TabletHeight = 200;
+constexpr int TabletZoom = 4;
+constexpr double TabletTolerance = 0.005;
+
 /**
  * What the mounted render surfaces of a view cost.
  */
@@ -2122,6 +2129,23 @@ PAGXTheme* ThemeForTraits(UITraitCollection* traits) {
   ];
 }
 
+- (PAGXSpec*)tabletSpec {
+  PAGXFallbackSlice* slice =
+      [[PAGXFallbackSlice alloc] initWithResource:@"tablet.png"
+                                             rect:CGRectMake(0, 0, TabletWidth, TabletHeight)];
+  return [[PAGXSpec alloc] initWithAsset:@"tablet.pag"
+                            subdirectory:nil
+                                  bundle:[NSBundle bundleForClass:[PAGXViewTests class]]
+                                fallback:@[ slice ]
+                                    size:CGSizeMake(TabletWidth, TabletHeight)
+                                  scroll:PAGXScrollNone
+                                requires:[NSSet set]
+                                hotspots:@[]
+                                   slots:@[]
+                             themeFields:@{}
+  ];
+}
+
 - (UIImage*)imageNamed:(NSString*)name {
   NSURL* url = [[NSBundle bundleForClass:[PAGXViewTests class]] URLForResource:name
                                                                     withExtension:@"png"];
@@ -2258,6 +2282,10 @@ destinationBytesPerImage:width * height * 4];
 }
 
 - (void)assertPixels:(NSData*)expected closeTo:(NSData*)actual {
+  [self assertPixels:expected closeTo:actual within:0.002];
+}
+
+- (NSUInteger)assertPixels:(NSData*)expected closeTo:(NSData*)actual within:(double)ratio {
   XCTAssertEqual(expected.length, actual.length);
   NSUInteger count = expected.length / 4;
   const uint8_t* first = static_cast<const uint8_t*>(expected.bytes);
@@ -2272,9 +2300,10 @@ destinationBytesPerImage:width * height * 4];
       differing++;
     }
   }
-  XCTAssertTrue(differing <= count * 0.002,
+  XCTAssertTrue(differing <= count * ratio,
                 @"The images differ in %lu of %lu pixels, first at index %lu.", (unsigned long)differing,
                 (unsigned long)count, (unsigned long)firstIndex);
+  return differing;
 }
 
 - (void)assertPixels:(NSData*)expected
@@ -2750,6 +2779,60 @@ destinationBytesPerImage:width * height * 4];
 
   self.window.overrideUserInterfaceStyle = UIUserInterfaceStyleUnspecified;
   PAGXTheme.viewProvider = nil;
+}
+
+- (void)testTabletScale {
+  UIImage* reference = [self imageNamed:@"tablet_4x"];
+  XCTAssertNotNil(reference);
+  CGFloat screenScale = UIScreen.mainScreen.scale;
+  CGFloat viewWidth = TabletWidth * TabletZoom / screenScale;
+  CGFloat viewHeight = TabletHeight * TabletZoom / screenScale;
+  // The case needs a tablet sized screen: the island is shown at four times its design width,
+  // which does not fit into the screen of a phone.
+  XCTSkipIf(UIScreen.mainScreen.bounds.size.width < viewWidth,
+            @"The screen is too narrow for the tablet scale case.");
+
+  UIWindow* window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+  window.rootViewController = [[UIViewController alloc] init];
+  [window makeKeyAndVisible];
+  UIView* host = [[UIView alloc] initWithFrame:window.bounds];
+  [window.rootViewController.view addSubview:host];
+
+  NSInteger windowsBefore = [PAGXRenderTarget attachedWindowCount];
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, viewWidth, viewHeight)];
+  // The window of the test host has no window scene, so a view does not inherit the scale of the
+  // screen on its own.
+  view.contentScaleFactor = screenScale;
+  view.spec = [self tabletSpec];
+  XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+  view.onFirstFrame = ^{
+    [firstFrame fulfill];
+  };
+  [host addSubview:view];
+  [self waitForExpectations:@[ firstFrame ] timeout:10];
+
+  // The surface has to hold one pixel per screen pixel, otherwise the content is stretched and
+  // the edges of the fine shapes blur.
+  NSArray<NSValue*>* sizes = [view testSurfaceSizes];
+  XCTAssertEqual(1, sizes.count);
+  CGSize surfaceSize = sizes.firstObject.CGSizeValue;
+  XCTAssertEqualWithAccuracy(viewWidth, surfaceSize.width, 0.5);
+  XCTAssertEqualWithAccuracy(viewHeight, surfaceSize.height, 0.5);
+
+  NSData* rendered = [self awaitDrawable:view];
+  XCTAssertNotNil(rendered);
+  NSData* expected =
+      [self rgbaFromImage:reference
+                     size:CGSizeMake(TabletWidth * TabletZoom, TabletHeight * TabletZoom)];
+  XCTAssertNotNil(expected);
+  NSUInteger differing = [self assertPixels:expected closeTo:rendered within:TabletTolerance];
+
+  Peak peak = [self samplePeakInView:view windowsBefore:windowsBefore];
+  NSLog(@"tablet_scale: %lu of %lu pixels differ, %llu bytes in %ld windows, footprint %llu",
+        (unsigned long)differing, (unsigned long)(expected.length / 4), peak.surfaceBytes,
+        (long)peak.windowCount, peak.footprintBytes);
+  [view removeFromSuperview];
+  window.hidden = YES;
 }
 
 /**
