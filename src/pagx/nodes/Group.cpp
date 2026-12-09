@@ -18,8 +18,8 @@
 
 #include "pagx/nodes/Group.h"
 #include <cmath>
-#include "pagx/TextLayout.h"
 #include "pagx/LayoutContext.h"
+#include "pagx/TextLayout.h"
 #include "pagx/nodes/LayoutNode.h"
 
 namespace pagx {

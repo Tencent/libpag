@@ -27,13 +27,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <iostream>
-#include <limits>
-#include <set>
 #include <iomanip>
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -47,9 +45,9 @@
 #include "pagx/PAGScene.h"
 #include "pagx/PAGSurface.h"
 #include "pagx/PAGXDocument.h"
+#include "pagx/VideoExporter.h"
 #include "pagx/nodes/Animation.h"
 #include "pagx/nodes/Channel.h"
-#include "pagx/VideoExporter.h"
 #include "pagx/nodes/Node.h"
 #include "pagx/runtime/AnimationEvaluator.h"
 #include "pagx/svg/SVGExportSession.h"

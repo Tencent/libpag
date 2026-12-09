@@ -4697,6 +4697,8 @@ PAGX_TEST(PAGXUtilsTest, GlyphBlobFailureIsAtomicAndBlankSlotsStayAligned) {
   auto empty = pagx::GlyphRunRenderer::BuildTextBlobFromLayoutRuns({}, tgfx::Matrix::I());
   EXPECT_EQ(empty.status, pagx::TextLayoutStatus::ValidEmpty);
   EXPECT_EQ(empty.textBlob, nullptr);
+}
+
 PAGX_TEST(PAGXUtilsTest, DecodeBase64DataURIAsciiEncodingMetadata) {
   const std::string payload = "AbCdEf";
   auto encoded =
