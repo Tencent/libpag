@@ -1438,7 +1438,7 @@ void HTMLWriter::writeTextModifier(HTMLBuilder& out, const std::vector<GeoInfo>&
       bool usesSVGTextForModifier =
           modifierAnimated && !layoutAnimated && fill && fill->color &&
           fill->color->nodeType() == NodeType::SolidColor && !(modifier->fillColor.has_value()) &&
-          text->glyphData != nullptr && !text->glyphData->layoutRuns.empty();
+          text->glyphData() != nullptr && !text->glyphData()->layoutRuns.empty();
 
       if (usesSVGTextForModifier) {
         usesSVGTextGradient = true;
@@ -1704,8 +1704,8 @@ void HTMLWriter::writeTextModifier(HTMLBuilder& out, const std::vector<GeoInfo>&
         // PAGX measured: inline-block flow picks its own advances, which drift ~2px per glyph and
         // added up to 8px over four glyphs.
         std::vector<tgfx::Point> glyphPositions;
-        if (text->glyphData != nullptr) {
-          for (auto& run : text->glyphData->layoutRuns) {
+        if (text->glyphData() != nullptr) {
+          for (auto& run : text->glyphData()->layoutRuns) {
             for (size_t gi = 0; gi < run.positions.size(); gi++) {
               glyphPositions.push_back(run.positions[gi]);
             }
