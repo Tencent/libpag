@@ -2759,6 +2759,8 @@ PAGX_TEST(PAGXRuntimeTest, ResourceFanoutRefreshAndRemove) {
  * fresh PAGImage wrapper identities, retaining resources only while a painter still owns them.
  */
 PAGX_TEST_PRIVATE(PAGXRuntimeTest, SharedImagePatternFanoutAndReadback) {
+  // clang-format off
+  PAG_PRIVATE_ACCESS(
   auto fixture = MakeResourceFanoutFixture();
   tgfx::Bitmap firstBitmap(1, 1, false, false);
   tgfx::Bitmap secondBitmap(2, 2, false, false);
@@ -2803,6 +2805,8 @@ PAGX_TEST_PRIVATE(PAGXRuntimeTest, SharedImagePatternFanoutAndReadback) {
   EXPECT_FALSE(build.binding.contains(pattern));
   EXPECT_FALSE(build.binding.contains(image));
   EXPECT_FALSE(build.binding.isImageShared(image, nullptr));
+      // clang-format on
+  )
 }
 
 /**
@@ -2810,6 +2814,8 @@ PAGX_TEST_PRIVATE(PAGXRuntimeTest, SharedImagePatternFanoutAndReadback) {
  * builds preserve the node-cache contract required by live scene refresh.
  */
 PAGX_TEST_PRIVATE(PAGXRuntimeTest, RuntimeExportBuildKeepsTextProductsLocal) {
+  // clang-format off
+  PAG_PRIVATE_ACCESS(
   auto document = pagx::PAGXDocument::Make(100, 100);
   auto* font = document->makeNode<pagx::Font>();
   font->unitsPerEm = 100;
@@ -2865,6 +2871,8 @@ PAGX_TEST_PRIVATE(PAGXRuntimeTest, RuntimeExportBuildKeepsTextProductsLocal) {
   EXPECT_NE(font->renderCache, nullptr);
   EXPECT_TRUE(ordinary.authorFonts.empty());
   EXPECT_TRUE(ordinary.authorTypefaces.empty());
+      // clang-format on
+  )
 }
 
 template <typename T>
@@ -2948,7 +2956,9 @@ PAGX_TEST(PAGXRuntimeTest, SharedContentClockSignedBoundaries) {
  * Both live playback and private binding evaluation use the same merged layer priority, content
  * clock and writer payload conversion instead of maintaining an export-only animation evaluator.
  */
-PAGX_TEST(PAGXRuntimeTest, PrivateAnimationEvaluationMatchesLivePlayback) {
+PAGX_TEST_PRIVATE(PAGXRuntimeTest, PrivateAnimationEvaluationMatchesLivePlayback) {
+  // clang-format off
+  PAG_PRIVATE_ACCESS(
   auto fixture = MakeResourceFanoutFixture();
   auto* solid = fixture.document->makeNode<pagx::SolidColor>("shared");
   solid->color = {0, 0, 0, 1};
@@ -3015,6 +3025,8 @@ PAGX_TEST(PAGXRuntimeTest, PrivateAnimationEvaluationMatchesLivePlayback) {
   EXPECT_FALSE(pagx::ApplyAnimationToBinding(animation, &privateBuild.binding,
                                              fixture.document.get(), 500000, 0, 1));
   EXPECT_EQ(privateLayer->blendMode(), tgfx::BlendMode::Multiply);
+      // clang-format on
+  )
 }
 
 /**
@@ -3022,6 +3034,8 @@ PAGX_TEST(PAGXRuntimeTest, PrivateAnimationEvaluationMatchesLivePlayback) {
  * all real pattern instances without writing decoded products back into template resources.
  */
 PAGX_TEST_PRIVATE(PAGXRuntimeTest, AnimationImageRefMaterializesRuntimePayload) {
+  // clang-format off
+  PAG_PRIVATE_ACCESS(
   auto fixture = MakeResourceFanoutFixture();
   tgfx::Bitmap originalBitmap(1, 1, false, false);
   tgfx::Bitmap replacementBitmap(2, 2, false, false);
@@ -3089,13 +3103,17 @@ PAGX_TEST_PRIVATE(PAGXRuntimeTest, AnimationImageRefMaterializesRuntimePayload) 
   EXPECT_TRUE(
       pagx::ApplyAnimationToBinding(animation, &build.binding, fixture.document.get(), 0, 0, 1));
   EXPECT_EQ(replacement->runtimeImage, nullptr);
+      // clang-format on
+  )
 }
 
 /**
  * Dynamic point targets reject overflowing indices, inconsistent verb arrays and incorrect value
  * types before changing the actual runtime geometry.
  */
-PAGX_TEST(PAGXRuntimeTest, RuntimePathPointWriterChecksPayloadAndStructure) {
+PAGX_TEST_PRIVATE(PAGXRuntimeTest, RuntimePathPointWriterChecksPayloadAndStructure) {
+  // clang-format off
+  PAG_PRIVATE_ACCESS(
   auto document = pagx::PAGXDocument::Make(100, 100);
   auto* layer = document->makeNode<pagx::Layer>();
   auto* path = document->makeNode<pagx::Path>("path");
@@ -3120,13 +3138,17 @@ PAGX_TEST(PAGXRuntimeTest, RuntimePathPointWriterChecksPayloadAndStructure) {
   auto invalid = pagx::LayerBuilder::BuildForRuntime(document.get(), true);
   EXPECT_FALSE(invalid.binding.hasWriter(path, "point1.x"));
   EXPECT_FALSE(invalid.binding.apply(path, "point1.x", 40.0f, 1));
+      // clang-format on
+  )
 }
 
 /**
  * Invalid nested clocks are reported and never spawned with a fabricated zero evaluation offset.
  * Valid negative offsets retain the same signed conversion used by the shared animation oracle.
  */
-PAGX_TEST(PAGXRuntimeTest, NestedAnimationSpawnRejectsInvalidClock) {
+PAGX_TEST_PRIVATE(PAGXRuntimeTest, NestedAnimationSpawnRejectsInvalidClock) {
+  // clang-format off
+  PAG_PRIVATE_ACCESS(
   auto document = pagx::PAGXDocument::Make(100, 100);
   auto* animation = document->makeNode<pagx::Animation>("nested");
   animation->duration = 60;
@@ -3155,6 +3177,8 @@ PAGX_TEST(PAGXRuntimeTest, NestedAnimationSpawnRejectsInvalidClock) {
   animation->frameRate = std::numeric_limits<float>::infinity();
   composition->spawnTimelines(scene);
   EXPECT_TRUE(composition->timelines.empty());
+      // clang-format on
+  )
 }
 
 /**
@@ -3190,6 +3214,8 @@ PAGX_TEST(PAGXRuntimeTest, RuntimeBuildExportsActualLayerCopies) {
  * embedded and runtime runs, and does not create text/font render products while counting.
  */
 PAGX_TEST_PRIVATE(PAGXRuntimeTest, LayoutGlyphBudgetUsesActualRuns) {
+  // clang-format off
+  PAG_PRIVATE_ACCESS(
   auto document = pagx::PAGXDocument::Make(100, 100);
   auto* text = document->makeNode<pagx::Text>();
   text->text = "not a glyph count";
@@ -3218,6 +3244,8 @@ PAGX_TEST_PRIVATE(PAGXRuntimeTest, LayoutGlyphBudgetUsesActualRuns) {
   count = 42;
   EXPECT_FALSE(pagx::LayerBuilder::GetLayoutGlyphCount(nullptr, &count));
   EXPECT_EQ(count, 42u);
+      // clang-format on
+  )
 }
 
 /**
@@ -3406,6 +3434,8 @@ PAGX_TEST(PAGXRuntimeTest, Base64AllocationIsCheckedBeforeExpansionAndRemainsCom
 }
 
 PAGX_TEST_PRIVATE(PAGXRuntimeTest, ImageResourceCacheOwnsFiveStatesAndReusesPixelsAndURI) {
+  // clang-format off
+  PAG_PRIVATE_ACCESS(
   auto document = pagx::PAGXDocument::Make(20, 20);
   auto* image = document->makeNode<pagx::Image>();
   image->data = MakeCachedResourcePNG(2, 2);
@@ -3451,6 +3481,8 @@ PAGX_TEST_PRIVATE(PAGXRuntimeTest, ImageResourceCacheOwnsFiveStatesAndReusesPixe
             pagx::ResourceState::Failed);
   EXPECT_EQ(cache->resolve(image, pagx::ImageConsumer::BitmapGlyph, limits, nullptr)->state,
             pagx::ResourceState::Ready);
+      // clang-format on
+  )
 }
 
 PAGX_TEST(PAGXRuntimeTest, SourceGlyphBudgetRejectsBeforeOwnedBlobOrLayoutAllocation) {
@@ -3912,6 +3944,8 @@ PAGX_TEST(PAGXRuntimeTest, RefreshRemovesEmptyTextTargetsAndRebuildsInsertionOrd
 }
 
 PAGX_TEST_PRIVATE(PAGXRuntimeTest, TextHolderFailureIsAtomicPersistentAndRecoverable) {
+  // clang-format off
+  PAG_PRIVATE_ACCESS(
   auto fixture = MakeRuntimeTextFixture(true, false);
   auto scene = pagx::PAGScene::Make(fixture.document);
   ASSERT_NE(scene, nullptr);
@@ -3965,6 +3999,8 @@ PAGX_TEST_PRIVATE(PAGXRuntimeTest, TextHolderFailureIsAtomicPersistentAndRecover
   holder->params.textScale = 1;
   ASSERT_TRUE(binding->apply(fixture.texts[0], "fontSize", 27.0f, 1));
   EXPECT_TRUE(scene->flushTextHolders());
+      // clang-format on
+  )
 }
 
 static size_t RuntimeTextGlyphCount(const std::shared_ptr<tgfx::Text>& text) {
@@ -3978,6 +4014,8 @@ static size_t RuntimeTextGlyphCount(const std::shared_ptr<tgfx::Text>& text) {
 }
 
 PAGX_TEST_PRIVATE(PAGXRuntimeTest, ModifierTextBoxSharesResolvedLayoutAndHiddenState) {
+  // clang-format off
+  PAG_PRIVATE_ACCESS(
   for (bool grouped : {false, true}) {
     auto document = pagx::PAGXDocument::Make(300, 200);
     document->fontConfig().registerFont(GetFallbackFontPaths().front(), 0, "RuntimeTextFont",
@@ -4055,9 +4093,13 @@ PAGX_TEST_PRIVATE(PAGXRuntimeTest, ModifierTextBoxSharesResolvedLayoutAndHiddenS
     EXPECT_EQ(holders[0]->status(), pagx::TextLayoutStatus::ValidEmpty);
     EXPECT_EQ(RuntimeTextGlyphCount(hiddenBuild.binding.get<tgfx::Text>(first)), 0u);
   }
+                      // clang-format on
+  )
 }
 
 PAGX_TEST_PRIVATE(PAGXRuntimeTest, ModifierTextBoxDoesNotCaptureNestedLayoutScopes) {
+  // clang-format off
+  PAG_PRIVATE_ACCESS(
   auto document = pagx::PAGXDocument::Make(300, 100);
   document->fontConfig().registerFont(GetFallbackFontPaths().front(), 0, "RuntimeTextFont",
                                       "Regular");
@@ -4111,9 +4153,13 @@ PAGX_TEST_PRIVATE(PAGXRuntimeTest, ModifierTextBoxDoesNotCaptureNestedLayoutScop
   EXPECT_EQ(RuntimeTextGlyphCount(build.binding.get<tgfx::Text>(outer)), 0u);
   EXPECT_EQ(RuntimeTextGlyphCount(build.binding.get<tgfx::Text>(inner)), 5u);
   EXPECT_EQ(RuntimeTextGlyphCount(build.binding.get<tgfx::Text>(contained)), 3u);
+      // clang-format on
+  )
 }
 
-PAGX_TEST(PAGXRuntimeTest, ShapingRejectsFailedFallbackRunWithoutPartialGlyphs) {
+PAGX_TEST_PRIVATE(PAGXRuntimeTest, ShapingRejectsFailedFallbackRunWithoutPartialGlyphs) {
+  // clang-format off
+  PAG_PRIVATE_ACCESS(
   pagx::FontConfig config = {};
   config.addFallbackFont(GetFallbackFontPaths().front(), 0);
   pagx::LayoutContext context(&config);
@@ -4128,6 +4174,8 @@ PAGX_TEST(PAGXRuntimeTest, ShapingRejectsFailedFallbackRunWithoutPartialGlyphs) 
   auto empty = pagx::TextShaper::Shape("", primary, context);
   EXPECT_TRUE(empty.success);
   EXPECT_TRUE(empty.glyphs.empty());
+      // clang-format on
+  )
 }
 
 PAGX_TEST(PAGXRuntimeTest, TextLayoutDistinguishesHiddenEmptyMissingAndFailed) {
@@ -4157,6 +4205,8 @@ PAGX_TEST(PAGXRuntimeTest, TextLayoutDistinguishesHiddenEmptyMissingAndFailed) {
 }
 
 PAGX_TEST_PRIVATE(PAGXRuntimeTest, InitialBlobFailureCannotBecomeValidEmptyOrUseOldCache) {
+  // clang-format off
+  PAG_PRIVATE_ACCESS(
   auto document = pagx::PAGXDocument::Make(100, 100);
   auto* font = document->makeNode<pagx::Font>();
   auto* glyph = document->makeNode<pagx::Glyph>();
@@ -4187,6 +4237,8 @@ PAGX_TEST_PRIVATE(PAGXRuntimeTest, InitialBlobFailureCannotBecomeValidEmptyOrUse
     EXPECT_EQ(pagx::LayerBuilder::BuildWithMap(document.get(), exportSession).root, nullptr);
   }
   EXPECT_EQ(text->glyphData()->textBlob, nullptr);
+      // clang-format on
+  )
 }
 
 }  // namespace pag

@@ -4555,6 +4555,8 @@ static void CheckGlyphRunArrayCase(pagx::Text* text, const pagx::Glyph* glyph,
 }
 
 PAGX_TEST_PRIVATE(PAGXUtilsTest, GlyphRunArraysShareCursorPivotAndOffsets) {
+  // clang-format off
+  PAG_PRIVATE_ACCESS(
   auto document = pagx::PAGXDocument::Make(100, 100);
   auto* font = document->makeNode<pagx::Font>();
   font->unitsPerEm = 100;
@@ -4597,6 +4599,8 @@ PAGX_TEST_PRIVATE(PAGXUtilsTest, GlyphRunArraysShareCursorPivotAndOffsets) {
   }
   EXPECT_EQ(font->renderCache, nullptr);
   EXPECT_EQ(text->glyphData()->textBlob, nullptr);
+      // clang-format on
+  )
 }
 
 PAGX_TEST(PAGXUtilsTest, GlyphRunSparsePositionsKeepLaterAdvanceAndCrossRunAnchors) {

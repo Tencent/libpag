@@ -10092,6 +10092,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextModeSelectsGlyphSource) {
 // S3/S5: the export owns its layout products, so a document that was never laid out keeps its
 // untouched fields while the SVG still carries the resolved geometry.
 PAGX_TEST_PRIVATE(PAGXSVGTest, SVGExport_KeepsAuthoredLayoutUntouched) {
+  // clang-format off
+  PAG_PRIVATE_ACCESS(
   auto doc = pagx::PAGXDocument::Make(200, 100);
   auto* layer = doc->makeNode<pagx::Layer>("layer");
   layer->width = 200;
@@ -10113,6 +10115,8 @@ PAGX_TEST_PRIVATE(PAGXSVGTest, SVGExport_KeepsAuthoredLayoutUntouched) {
   EXPECT_FLOAT_EQ(text->textScale(), 1.0f);
   EXPECT_TRUE(text->glyphData() == nullptr || text->glyphData()->layoutRuns.empty());
   EXPECT_TRUE(std::isnan(layer->layoutWidth()));
+      // clang-format on
+  )
 }
 
 // S3/S5: exporting after a constraint edit must re-run layout instead of serializing stale
@@ -10509,6 +10513,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextBoxRunKeepsGroupTransform) {
 
 // ST15: a host-supplied runtime image with a data URI is preferred over the template resource.
 PAGX_TEST_PRIVATE(PAGXSVGTest, SVGExport_ImagePatternUsesRuntimeImageDataURI) {
+  // clang-format off
+  PAG_PRIVATE_ACCESS(
   auto doc = pagx::PAGXDocument::Make(100, 100);
   auto* layer = doc->makeNode<pagx::Layer>();
   auto* rect = doc->makeNode<pagx::Rectangle>();
@@ -10530,6 +10536,8 @@ PAGX_TEST_PRIVATE(PAGXSVGTest, SVGExport_ImagePatternUsesRuntimeImageDataURI) {
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
   EXPECT_NE(svg.find("data:image/png;base64,"), std::string::npos);
+      // clang-format on
+  )
 }
 
 // ST26: degenerate gradients collapse to tgfx's endpoint color instead of SVG's last stop rule.
@@ -10578,6 +10586,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_DegenerateGradientsUseTGFXEndpointColor) {
 
 // ST19: nearest filtering maps to image-rendering=pixelated.
 PAGX_TEST_PRIVATE(PAGXSVGTest, SVGExport_ImagePatternNearestFilter) {
+  // clang-format off
+  PAG_PRIVATE_ACCESS(
   auto doc = pagx::PAGXDocument::Make(100, 100);
   auto* layer = doc->makeNode<pagx::Layer>();
   auto* rect = doc->makeNode<pagx::Rectangle>();
@@ -10600,6 +10610,8 @@ PAGX_TEST_PRIVATE(PAGXSVGTest, SVGExport_ImagePatternNearestFilter) {
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
   EXPECT_NE(svg.find("image-rendering=\"pixelated\""), std::string::npos);
+      // clang-format on
+  )
 }
 
 // ST46: ToFile must keep the previous file intact for every injected write/flush/close/replace
