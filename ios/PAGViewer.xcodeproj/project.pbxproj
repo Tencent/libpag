@@ -39,6 +39,10 @@
 		A1B2C3D40000000000000120 /* tablet.pag in Resources */ = {isa = PBXBuildFile; fileRef = A1B2C3D40000000000000121 /* tablet.pag */; };
 		A1B2C3D40000000000000122 /* tablet.png in Resources */ = {isa = PBXBuildFile; fileRef = A1B2C3D40000000000000123 /* tablet.png */; };
 		A1B2C3D40000000000000124 /* tablet_4x.png in Resources */ = {isa = PBXBuildFile; fileRef = A1B2C3D40000000000000125 /* tablet_4x.png */; };
+		A1B2C3D40000000000000130 /* once.pag in Resources */ = {isa = PBXBuildFile; fileRef = A1B2C3D40000000000000131 /* once.pag */; };
+		A1B2C3D40000000000000132 /* once.png in Resources */ = {isa = PBXBuildFile; fileRef = A1B2C3D40000000000000133 /* once.png */; };
+		A1B2C3D40000000000000140 /* pingpong.pag in Resources */ = {isa = PBXBuildFile; fileRef = A1B2C3D40000000000000141 /* pingpong.pag */; };
+		A1B2C3D40000000000000142 /* pingpong.png in Resources */ = {isa = PBXBuildFile; fileRef = A1B2C3D40000000000000143 /* pingpong.png */; };
 		39FFF834E36D215369A6C844 /* QuartzCore.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 077CD20EF6AA82C6B688110D /* QuartzCore.framework */; };
 		426E486D429622A434D646F1 /* Metal.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 9CDEE9E0905D2E3AA05839FA /* Metal.framework */; };
 		4DA13EE829E9253300F85AC6 /* list in Resources */ = {isa = PBXBuildFile; fileRef = 4DA13EE729E9253300F85AC6 /* list */; };
@@ -174,6 +178,10 @@
 		A1B2C3D40000000000000121 /* tablet.pag */ = {isa = PBXFileReference; includeInIndex = 1; name = tablet.pag; path = ../resources/pagx/pagxview/tablet.pag; sourceTree = "<group>"; };
 		A1B2C3D40000000000000123 /* tablet.png */ = {isa = PBXFileReference; includeInIndex = 1; name = tablet.png; path = ../resources/pagx/pagxview/tablet.png; sourceTree = "<group>"; };
 		A1B2C3D40000000000000125 /* tablet_4x.png */ = {isa = PBXFileReference; includeInIndex = 1; name = tablet_4x.png; path = ../resources/pagx/pagxview/tablet_4x.png; sourceTree = "<group>"; };
+		A1B2C3D40000000000000131 /* once.pag */ = {isa = PBXFileReference; includeInIndex = 1; name = once.pag; path = ../resources/pagx/pagxview/once.pag; sourceTree = "<group>"; };
+		A1B2C3D40000000000000133 /* once.png */ = {isa = PBXFileReference; includeInIndex = 1; name = once.png; path = ../resources/pagx/pagxview/once.png; sourceTree = "<group>"; };
+		A1B2C3D40000000000000141 /* pingpong.pag */ = {isa = PBXFileReference; includeInIndex = 1; name = pingpong.pag; path = ../resources/pagx/pagxview/pingpong.pag; sourceTree = "<group>"; };
+		A1B2C3D40000000000000143 /* pingpong.png */ = {isa = PBXFileReference; includeInIndex = 1; name = pingpong.png; path = ../resources/pagx/pagxview/pingpong.png; sourceTree = "<group>"; };
 		2375A7DB46144A489D58A363 /* PAGViewerTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = PAGViewerTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		4DA13EE729E9253300F85AC6 /* list */ = {isa = PBXFileReference; lastKnownFileType = folder; name = list; path = ../../assets/list; sourceTree = "<group>"; };
 		4DE99A4827BFC16F0003AA0A /* BackgroundView.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = BackgroundView.m; sourceTree = "<group>"; };
@@ -451,6 +459,10 @@
 				A1B2C3D40000000000000121 /* tablet.pag */,
 				A1B2C3D40000000000000123 /* tablet.png */,
 				A1B2C3D40000000000000125 /* tablet_4x.png */,
+				A1B2C3D40000000000000131 /* once.pag */,
+				A1B2C3D40000000000000133 /* once.png */,
+				A1B2C3D40000000000000141 /* pingpong.pag */,
+				A1B2C3D40000000000000143 /* pingpong.png */,
 			);
 			sourceTree = "<group>";
 		};
@@ -591,6 +603,10 @@
 				A1B2C3D40000000000000120 /* tablet.pag in Resources */,
 				A1B2C3D40000000000000122 /* tablet.png in Resources */,
 				A1B2C3D40000000000000124 /* tablet_4x.png in Resources */,
+				A1B2C3D40000000000000130 /* once.pag in Resources */,
+				A1B2C3D40000000000000132 /* once.png in Resources */,
+				A1B2C3D40000000000000140 /* pingpong.pag in Resources */,
+				A1B2C3D40000000000000142 /* pingpong.png in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

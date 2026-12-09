@@ -102,6 +102,7 @@ class PAGXPlaybackState internal constructor() {
     }
 
     internal fun notifyPlaybackEnd() {
+        playing = false
         onPlaybackEnd()
     }
 }

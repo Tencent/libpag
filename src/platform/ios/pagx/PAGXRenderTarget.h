@@ -73,6 +73,12 @@ PAG_API @interface PAGXRenderTarget : NSObject
 
 - (void)setPlaying:(BOOL)playing;
 
+/**
+ * Sets how many times the default timeline plays before it stops. Zero follows the loop setting of
+ * the asset. Playing a timeline that already reached its end starts it over.
+ */
+- (void)setRepeatCount:(NSInteger)repeatCount;
+
 - (void)setProgress:(double)progress;
 
 /**
@@ -123,6 +129,11 @@ PAG_API @interface PAGXRenderTarget : NSObject
  * example after its display transform changed.
  */
 - (void)setDrawHandler:(nullable void (^)(void))handler;
+
+/**
+ * Called on the main queue once when a playback that does not loop reaches its end.
+ */
+- (void)setPlaybackEndHandler:(nullable void (^)(void))handler;
 
 - (void)releaseTarget;
 

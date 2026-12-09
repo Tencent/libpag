@@ -149,6 +149,14 @@ void PAGAnimation::setLoopMode(LoopMode mode, bool reset) {
   loopOverride = mode;
 }
 
+LoopMode PAGAnimation::loopMode() const {
+  return owner.expired() ? LoopMode::Once : effectiveLoop();
+}
+
+int64_t PAGAnimation::elapsedTime() const {
+  return owner.expired() ? 0 : elapsedUs;
+}
+
 // Maps an absolute time to a valid playback position according to the loop mode. Once clamps to
 // [0, duration]; Loop wraps modulo duration; PingPong mirrors over a period of 2 * duration. Pure:
 // has no side effect on playback state.

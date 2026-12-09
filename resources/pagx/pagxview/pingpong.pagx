@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- An island whose default timeline plays forward and then backward, used by the view tests for
+     repeat counts on a ping-pong timeline. The square travels to the right edge and returns, so
+     one full period ends where it started and the middle of a period differs clearly by pixels.
+     The duration is short so a test can wait for a whole period. -->
+<pagx width="375" height="200">
+  <Layer id="background" width="375" height="200">
+    <Rectangle width="375" height="200"/>
+    <Fill color="#FFFFFF"/>
+  </Layer>
+  <Layer id="mover" left="20" top="80" width="40" height="40">
+    <Rectangle width="40" height="40"/>
+    <Fill color="#FF3B30"/>
+  </Layer>
+  <Animations>
+    <Animation id="slide" duration="30" frameRate="60" loop="pingPong">
+      <Object target="mover">
+        <Channel name="x" type="float">
+          <Key time="0" value="20" interpolation="linear"/>
+          <Key time="30" value="315"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+</pagx>

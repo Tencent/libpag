@@ -288,6 +288,10 @@ open class PAGXRenderView : ViewGroup {
      * Zero follows the loop setting of the asset; a positive value overrides it.
      */
     var repeatCount: Int = 0
+        set(value) {
+            field = value
+            driverTarget()?.setRepeatCount(value)
+        }
 
     /**
      * Whether the host keeps a render surface while the view is out of the window.
@@ -729,6 +733,21 @@ open class PAGXRenderView : ViewGroup {
      * The playing state of the default timeline, as the host saves it.
      */
     protected fun timelinePlaying(): Boolean = driverTarget()?.isPlaying() ?: (playbackRequested ?: false)
+
+    /**
+     * Reports on the UI thread that a playback that does not loop reached its end. Returns whether
+     * a listener is set.
+     */
+    protected fun dispatchPlaybackEnd(): Boolean {
+        playbackRequested = false
+        val listener = playbackEndListener ?: return false
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            listener.invoke()
+        } else {
+            mainHandler.post { listener.invoke() }
+        }
+        return true
+    }
 
     /**
      * Reports a hotspot click on the UI thread. Returns whether a listener is set.
@@ -1631,6 +1650,10 @@ open class PAGXRenderView : ViewGroup {
         created.setDrawListener(Runnable {
             onSurfaceDrawn()
         })
+        created.setPlaybackEndListener(Runnable {
+            dispatchPlaybackEnd()
+        })
+        created.setRepeatCount(repeatCount)
     }
 
     /**
@@ -1646,6 +1669,11 @@ open class PAGXRenderView : ViewGroup {
             })
             if (index != 0) {
                 created.setAdvancesScene(false)
+            } else {
+                created.setPlaybackEndListener(Runnable {
+                    dispatchPlaybackEnd()
+                })
+                created.setRepeatCount(repeatCount)
             }
         }
         // Every strip is assigned again now that its target exists, so it shows the fallback image

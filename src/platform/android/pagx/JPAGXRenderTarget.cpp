@@ -246,6 +246,21 @@ PAG_API void JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeSetPlaying(JNIE
     return;
   }
   handle->playing = playing == JNI_TRUE;
+  if (handle->playing && handle->playback.ended()) {
+    // Playing a timeline that already reached its end starts it over from the first frame.
+    handle->playback.restart(handle->scene);
+    handle->needsDraw = true;
+  }
+}
+
+PAG_API void JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeSetRepeatCount(JNIEnv*, jclass,
+                                                                                jlong nativeContext,
+                                                                                jint repeatCount) {
+  auto handle = reinterpret_cast<pagx::PAGXRenderTargetHandle*>(nativeContext);
+  if (handle == nullptr) {
+    return;
+  }
+  handle->playback.setRepeatCount(repeatCount);
 }
 
 PAG_API void JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeSetProgress(JNIEnv*, jclass,
@@ -416,14 +431,18 @@ PAG_API jint JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeBeginFrame(
     // PAGScene::advanceAndApply() only drives the animations that play automatically inside
     // compositions; the top-level default timeline has to be advanced by its host. It runs first
     // because the scene derives its time-locked mounts from the default timeline's clock.
-    auto timeline = handle->scene->getDefaultTimeline();
-    if (timeline != nullptr) {
-      auto scaled = static_cast<int64_t>(static_cast<double>(deltaMicroseconds) *
-                                         handle->scene->timeStretchRate());
-      timeline->advanceAndApply(scaled);
-    }
+    auto scaled = static_cast<int64_t>(static_cast<double>(deltaMicroseconds) *
+                                       handle->scene->timeStretchRate());
+    auto ended = handle->playback.advanceTimeline(handle->scene, scaled);
     handle->scene->advanceAndApply(deltaMicroseconds);
-    result |= 2;
+    if (ended) {
+      // The timeline holds its last frame, so no further frame is needed until the host plays it
+      // again.
+      handle->playing = false;
+      result |= 16;
+    } else {
+      result |= 2;
+    }
   }
   // The change flag is sampled before any target draws, so every window of the same scene sees the
   // same content change even though the first draw clears it.

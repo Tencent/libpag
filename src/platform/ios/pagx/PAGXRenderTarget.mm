@@ -35,6 +35,7 @@
 #include "pagx/PAGSurface.h"
 #include "pagx/PAGTimeline.h"
 #include "pagx/runtime/Drawable.h"
+#include "pagx/runtime/PlaybackController.h"
 
 #ifdef TGFX_USE_METAL
 #include "platform/cocoa/pagx/MetalLayerDrawable.h"
@@ -106,6 +107,8 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block,
   PAGXDisplayLinkProxy* _displayLinkProxy;
   void (^_firstFrameHandler)(void);
   void (^_drawHandler)(void);
+  void (^_playbackEndHandler)(void);
+  pagx::PlaybackController _playback;
   NSHashTable<PAGXRenderTarget*>* _siblingTargets;
   __weak PAGXRenderTarget* _driver;
   std::atomic<NSInteger> _drawCount;
@@ -406,6 +409,30 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block,
     [self stopDisplayLink];
     [self asyncDraw];
   }
+  if (playing) {
+    auto queue = pagx::PAGXRuntime::Get().renderQueue();
+    dispatch_async(queue, ^{
+      if (!self->_playback.ended()) {
+        return;
+      }
+      // Playing a timeline that already reached its end starts it over from the first frame.
+      self->_playback.restart(self->_scene);
+      self->_needsDraw = YES;
+      [self drawIfNeeded];
+    });
+  }
+}
+
+- (void)setRepeatCount:(NSInteger)repeatCount {
+  auto queue = pagx::PAGXRuntime::Get().renderQueue();
+  dispatch_async(queue, ^{
+    self->_playback.setRepeatCount(static_cast<int>(repeatCount));
+    [self drawIfNeeded];
+  });
+}
+
+- (void)setPlaybackEndHandler:(nullable void (^)(void))handler {
+  _playbackEndHandler = [handler copy];
 }
 
 - (void)setProgress:(double)progress {
@@ -732,15 +759,31 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block,
       // PAGScene::advanceAndApply() only drives the animations that play automatically inside
       // compositions; the top-level default timeline has to be advanced by its host. It runs first
       // because the scene derives its time-locked mounts from the default timeline's clock.
-      auto timeline = self->_scene->getDefaultTimeline();
-      if (timeline != nullptr) {
-        auto scaled =
-            static_cast<int64_t>(static_cast<double>(delta) * self->_scene->timeStretchRate());
-        timeline->advanceAndApply(scaled);
-      }
+      auto scaled =
+          static_cast<int64_t>(static_cast<double>(delta) * self->_scene->timeStretchRate());
+      auto ended = self->_playback.advanceTimeline(self->_scene, scaled);
       self->_scene->advanceAndApply(delta);
+      if (ended) {
+        // The timeline holds its last frame, so no further frame is needed until the host plays it
+        // again.
+        self->_playing = NO;
+        [self drawIfNeeded];
+        [self stopDisplayLink];
+        [self notifyPlaybackEnd];
+        return;
+      }
     }
     [self drawIfNeeded];
+  });
+}
+
+- (void)notifyPlaybackEnd {
+  void (^handler)(void) = _playbackEndHandler;
+  if (handler == nil) {
+    return;
+  }
+  dispatch_async(dispatch_get_main_queue(), ^{
+    handler();
   });
 }
 

@@ -110,6 +110,21 @@ class PAGAnimation : public PAGTimeline {
   void setLoopMode(LoopMode mode, bool reset = false);
 
   /**
+   * Returns the loop mode this runtime instance plays with: the override set by setLoopMode() when
+   * one is active, otherwise the loop mode declared by the document. Returns LoopMode::Once once
+   * the owning PAGScene is destroyed.
+   */
+  LoopMode loopMode() const;
+
+  /**
+   * Returns the raw accumulated playback time in microseconds, before the loop mode folds it into
+   * a position inside the current cycle. The value grows across cycles, so a caller can count how
+   * many cycles have been played by comparing it with playbackPeriod(). Returns 0 once the owning
+   * PAGScene is destroyed.
+   */
+  int64_t elapsedTime() const;
+
+  /**
    * Advances the current time by deltaMicroseconds, respecting the loop mode. Does not change the
    * content; call apply() to reflect the new time.
    * @param deltaMicroseconds the elapsed time in microseconds. May be negative.

@@ -38,6 +38,7 @@ public final class PAGXRenderTarget {
     private Surface surface;
     private Runnable firstFrameListener;
     private Runnable drawListener;
+    private Runnable playbackEndListener;
     private boolean firstFrameDelivered = false;
 
     PAGXRenderTarget(PAGXScene scene) {
@@ -176,6 +177,24 @@ public final class PAGXRenderTarget {
             @Override
             public void run() {
                 nativeSetPlaying(handle, playing);
+                PAGXRenderThread.requestFrame();
+            }
+        });
+    }
+
+    /**
+     * Sets how many times the default timeline plays before it stops. Zero follows the loop setting
+     * of the asset. Playing a timeline that already reached its end starts it over.
+     */
+    void setRepeatCount(final int repeatCount) {
+        final long handle = nativeContext;
+        if (handle == 0) {
+            return;
+        }
+        PAGXRenderThread.post(new Runnable() {
+            @Override
+            public void run() {
+                nativeSetRepeatCount(handle, repeatCount);
                 PAGXRenderThread.requestFrame();
             }
         });
@@ -379,6 +398,13 @@ public final class PAGXRenderTarget {
     }
 
     /**
+     * Called on the main thread once when a playback that does not loop reaches its end.
+     */
+    void setPlaybackEndListener(Runnable listener) {
+        playbackEndListener = listener;
+    }
+
+    /**
      * Called on the main thread after the target has drawn the window it was asked to redraw, for
      * example after its display transform changed.
      */
@@ -445,7 +471,11 @@ public final class PAGXRenderTarget {
         if (handle == 0) {
             return false;
         }
-        return (nativeBeginFrame(handle, deltaMicroseconds) & 2) != 0;
+        int result = nativeBeginFrame(handle, deltaMicroseconds);
+        if ((result & 16) != 0) {
+            notifyPlaybackEnd();
+        }
+        return (result & 2) != 0;
     }
 
     /**
@@ -488,6 +518,13 @@ public final class PAGXRenderTarget {
         }
     }
 
+    private void notifyPlaybackEnd() {
+        final Runnable listener = playbackEndListener;
+        if (listener != null) {
+            new Handler(Looper.getMainLooper()).post(listener);
+        }
+    }
+
     private static native long nativeCreate(long sceneContext);
 
     private static native void nativeAttachSurface(long nativeContext, Surface surface, int width,
@@ -507,6 +544,8 @@ public final class PAGXRenderTarget {
     private static native void nativeSetAdvancesScene(long nativeContext, boolean advances);
 
     private static native void nativeSetPlaying(long nativeContext, boolean playing);
+
+    private static native void nativeSetRepeatCount(long nativeContext, int repeatCount);
 
     private static native void nativeSetProgress(long nativeContext, double progress);
 

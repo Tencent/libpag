@@ -120,6 +120,11 @@ class PAGXViewTest {
         private const val WHITE = 0xFFFFFFFF.toInt()
         private const val FREEZE_WAIT_MS = 600L
 
+        // The playback samples move a square between MoverStartX and MoverEndX in half a second.
+        // A ping-pong timeline needs twice that for one full period.
+        private const val PLAYBACK_PERIOD_MS = 500L
+        private const val PLAYBACK_TIMEOUT_MS = 10000L
+
         // The scrolling sample: 375 x 1800 design pixels shown in a 375 x 600 view, so the strips
         // cover the content in windows of 600 pixels.
         private const val SCROLL_WIDTH = 375
@@ -816,9 +821,161 @@ class PAGXViewTest {
             val moved = awaitMovedSquare(playingView!!)
             assertTrue(
                 "The square did not move without the freeze.",
-                moved.getPixel(MOVER_END_X, MOVER_ROW_Y) != WHITE ||
+                    moved.getPixel(MOVER_END_X, MOVER_ROW_Y) != WHITE ||
                     moved.getPixel(MOVER_START_X + 1, MOVER_ROW_Y) != RED
             )
+        }
+    }
+
+    @Test
+    fun playback_end() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val firstFrame = CountDownLatch(1)
+        val ended = AtomicInteger(0)
+        var view: PAGXView? = null
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                val pagxView = PAGXView(viewContext)
+                pagxView.setSpec(onceSpec())
+                pagxView.setOnFirstFrameListener { firstFrame.countDown() }
+                pagxView.setOnPlaybackEndListener { ended.incrementAndGet() }
+                activity.content.addView(
+                    pagxView,
+                    FrameLayout.LayoutParams(MOTION_WIDTH, MOTION_HEIGHT)
+                )
+                view = pagxView
+            }
+            assertTrue("The first frame was not drawn.", firstFrame.await(10, TimeUnit.SECONDS))
+            awaitPlaybackEnd(ended, 1)
+
+            // A timeline that plays once stops on its last frame and stays there.
+            val last = awaitPixel(view!!, MOTION_WIDTH, MOTION_HEIGHT, MOVER_END_X + 1, MOVER_ROW_Y, RED)
+            assertEquals("The square is not on its last frame.", RED, last.getPixel(MOVER_END_X + 1, MOVER_ROW_Y))
+            assertEquals("The square left its last frame.", WHITE, last.getPixel(MOVER_START_X + 1, MOVER_ROW_Y))
+            Thread.sleep(PLAYBACK_PERIOD_MS)
+            val later = awaitTextureContent(view!!, MOTION_WIDTH, MOTION_HEIGHT)
+            assertEquals("The square moved after the end.", RED, later.getPixel(MOVER_END_X + 1, MOVER_ROW_Y))
+            assertEquals("The end was reported more than once.", 1, ended.get())
+
+            // Playing again starts over and reports the end a second time.
+            instrumentation.runOnMainSync { view!!.play() }
+            awaitPlaybackEnd(ended, 2)
+            val again = awaitPixel(view!!, MOTION_WIDTH, MOTION_HEIGHT, MOVER_END_X + 1, MOVER_ROW_Y, RED)
+            assertEquals("The square did not stop again.", RED, again.getPixel(MOVER_END_X + 1, MOVER_ROW_Y))
+        }
+    }
+
+    @Test
+    fun playback_repeat_count() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val firstFrame = CountDownLatch(1)
+        val ended = AtomicInteger(0)
+        var view: PAGXView? = null
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                val pagxView = PAGXView(viewContext)
+                // The asset loops forever, so a positive repeat count is the only thing that can end
+                // it.
+                pagxView.repeatCount = 2
+                pagxView.setSpec(motionSpec())
+                pagxView.setOnFirstFrameListener { firstFrame.countDown() }
+                pagxView.setOnPlaybackEndListener { ended.incrementAndGet() }
+                activity.content.addView(
+                    pagxView,
+                    FrameLayout.LayoutParams(MOTION_WIDTH, MOTION_HEIGHT)
+                )
+                view = pagxView
+            }
+            assertTrue("The first frame was not drawn.", firstFrame.await(10, TimeUnit.SECONDS))
+            awaitPlaybackEnd(ended, 1)
+            val last = awaitPixel(view!!, MOTION_WIDTH, MOTION_HEIGHT, MOVER_END_X + 1, MOVER_ROW_Y, RED)
+            assertEquals("The square is not on its last frame.", RED, last.getPixel(MOVER_END_X + 1, MOVER_ROW_Y))
+            assertEquals("The square left its last frame.", WHITE, last.getPixel(MOVER_START_X + 1, MOVER_ROW_Y))
+            Thread.sleep(PLAYBACK_PERIOD_MS * 2)
+            assertEquals("The end was reported more than once.", 1, ended.get())
+        }
+    }
+
+    @Test
+    fun playback_repeat_count_ping_pong() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val firstFrame = CountDownLatch(1)
+        val ended = AtomicInteger(0)
+        var view: PAGXView? = null
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                val pagxView = PAGXView(viewContext)
+                pagxView.repeatCount = 1
+                pagxView.setSpec(pingPongSpec())
+                pagxView.setOnFirstFrameListener { firstFrame.countDown() }
+                pagxView.setOnPlaybackEndListener { ended.incrementAndGet() }
+                activity.content.addView(
+                    pagxView,
+                    FrameLayout.LayoutParams(MOTION_WIDTH, MOTION_HEIGHT)
+                )
+                view = pagxView
+            }
+            assertTrue("The first frame was not drawn.", firstFrame.await(10, TimeUnit.SECONDS))
+            awaitPlaybackEnd(ended, 1)
+
+            // One period of a ping-pong timeline ends where it started.
+            val last = awaitPixel(view!!, MOTION_WIDTH, MOTION_HEIGHT, MOVER_START_X + 1, MOVER_ROW_Y, RED)
+            assertEquals("The square is not back at the start.", RED, last.getPixel(MOVER_START_X + 1, MOVER_ROW_Y))
+            assertEquals("The square is not back at the start.", WHITE, last.getPixel(MOVER_END_X + 1, MOVER_ROW_Y))
+        }
+    }
+
+    @Test
+    fun playback_end_looping_asset() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val firstFrame = CountDownLatch(1)
+        val ended = AtomicInteger(0)
+        var view: PAGXView? = null
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                val pagxView = PAGXView(viewContext)
+                pagxView.setSpec(motionSpec())
+                pagxView.setOnFirstFrameListener { firstFrame.countDown() }
+                pagxView.setOnPlaybackEndListener { ended.incrementAndGet() }
+                activity.content.addView(
+                    pagxView,
+                    FrameLayout.LayoutParams(MOTION_WIDTH, MOTION_HEIGHT)
+                )
+                view = pagxView
+            }
+            assertTrue("The first frame was not drawn.", firstFrame.await(10, TimeUnit.SECONDS))
+            Thread.sleep(PLAYBACK_PERIOD_MS * 3)
+            assertEquals("A looping timeline reported its end.", 0, ended.get())
+        }
+    }
+
+    @Test
+    fun playback_end_state_machine() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val firstFrame = CountDownLatch(1)
+        val ended = AtomicInteger(0)
+        var view: PAGXView? = null
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                val pagxView = PAGXView(viewContext)
+                pagxView.repeatCount = 1
+                pagxView.setSpec(statesSpec())
+                pagxView.setOnFirstFrameListener { firstFrame.countDown() }
+                pagxView.setOnPlaybackEndListener { ended.incrementAndGet() }
+                activity.content.addView(
+                    pagxView,
+                    FrameLayout.LayoutParams(MOTION_WIDTH, MOTION_HEIGHT)
+                )
+                view = pagxView
+            }
+            assertTrue("The first frame was not drawn.", firstFrame.await(10, TimeUnit.SECONDS))
+            Thread.sleep(PLAYBACK_PERIOD_MS * 3)
+            assertEquals("A state machine reported its end.", 0, ended.get())
         }
     }
 
@@ -2590,6 +2747,26 @@ class PAGXViewTest {
         )
     }
 
+    private fun onceSpec(): PAGXSpec {
+        return PAGXSpec(
+            asset = "once.pag",
+            fallback = listOf(
+                PAGXFallbackSlice("once.png", 0f, 0f, MOTION_WIDTH.toFloat(), MOTION_HEIGHT.toFloat())
+            ),
+            size = PAGXSize(MOTION_WIDTH.toFloat(), MOTION_HEIGHT.toFloat())
+        )
+    }
+
+    private fun pingPongSpec(): PAGXSpec {
+        return PAGXSpec(
+            asset = "pingpong.pag",
+            fallback = listOf(
+                PAGXFallbackSlice("pingpong.png", 0f, 0f, MOTION_WIDTH.toFloat(), MOTION_HEIGHT.toFloat())
+            ),
+            size = PAGXSize(MOTION_WIDTH.toFloat(), MOTION_HEIGHT.toFloat())
+        )
+    }
+
     private fun labelsSpec(): PAGXSpec {
         return PAGXSpec(
             asset = "labels.pag",
@@ -2881,6 +3058,19 @@ class PAGXViewTest {
             Thread.sleep(50)
         }
         throw AssertionError("Timed out waiting for the rendered content: ${lastWidth}x$lastHeight.")
+    }
+
+    private fun awaitPlaybackEnd(ended: AtomicInteger, expected: Int) {
+        val deadline = System.currentTimeMillis() + PLAYBACK_TIMEOUT_MS
+        while (System.currentTimeMillis() < deadline) {
+            if (ended.get() >= expected) {
+                return
+            }
+            Thread.sleep(50)
+        }
+        throw AssertionError(
+            "The playback end was reported " + ended.get() + " times, expected " + expected + "."
+        )
     }
 
     private fun awaitMovedSquare(view: PAGXView): Bitmap {

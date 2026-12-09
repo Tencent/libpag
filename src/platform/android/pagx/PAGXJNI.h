@@ -27,6 +27,7 @@
 #include "pagx/PAGSurface.h"
 #include "pagx/PAGViewModel.h"
 #include "pagx/PAGXDocument.h"
+#include "pagx/runtime/PlaybackController.h"
 
 namespace pagx {
 
@@ -53,6 +54,7 @@ struct PAGXRenderTargetHandle {
   std::shared_ptr<PAGScene> scene = nullptr;
   std::shared_ptr<PAGSurface> surface = nullptr;
   std::shared_ptr<Drawable> drawable = nullptr;
+  PlaybackController playback = {};
   std::atomic<int> drawCount = {0};
   float zoom = 1;
   float offsetX = 0;

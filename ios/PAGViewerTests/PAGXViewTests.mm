@@ -69,6 +69,11 @@ constexpr float MotionHotspotX = 40;
 constexpr float MotionHotspotY = 100;
 constexpr NSTimeInterval FreezeWait = 0.6;
 
+// The playback samples move a square between MoverStartX and MoverEndX in half a second. A
+// ping-pong timeline needs twice that for one full period.
+constexpr NSTimeInterval PlaybackPeriod = 0.5;
+constexpr NSTimeInterval PlaybackTimeout = 10;
+
 // The width a static island is resized to, and the size a scroll island is rotated to.
 constexpr int ResizeWidth = 768;
 constexpr int RotateWidth = 600;
@@ -1026,6 +1031,194 @@ PAGXTheme* ThemeForTraits(UITraitCollection* traits) {
                    width:MotionWidth];
 }
 
+- (void)testPlaybackEnd {
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, MotionWidth, MotionHeight)];
+  view.contentScaleFactor = 1;
+  view.spec = [self onceSpec];
+  NSMutableArray<NSNumber*>* ended = [NSMutableArray array];
+  view.onPlaybackEnd = ^{
+    [ended addObject:@1];
+  };
+  XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+  view.onFirstFrame = ^{
+    [firstFrame fulfill];
+  };
+  [self.hostView addSubview:view];
+  [self waitForExpectations:@[ firstFrame ] timeout:10];
+  [self awaitPlaybackEndCount:ended expected:1];
+
+  // A timeline that plays once stops on its last frame and stays there.
+  NSData* last = [self awaitPixelInView:view
+                                      x:MoverEndX + 1
+                                      y:MoverRowY
+                                    red:255
+                                  green:59
+                                   blue:48
+                                  width:MotionWidth];
+  [self assertPixelInData:last
+                       x:MoverEndX + 1
+                       y:MoverRowY
+                     red:255
+                   green:59
+                    blue:48
+                   width:MotionWidth];
+  [self assertPixelInData:last
+                       x:MoverStartX + 1
+                       y:MoverRowY
+                     red:255
+                   green:255
+                    blue:255
+                   width:MotionWidth];
+  [NSThread sleepForTimeInterval:PlaybackPeriod];
+  NSData* later = [self awaitDrawable:view];
+  [self assertPixelInData:later
+                       x:MoverEndX + 1
+                       y:MoverRowY
+                     red:255
+                   green:59
+                    blue:48
+                   width:MotionWidth];
+  XCTAssertEqual(ended.count, 1, @"The end was reported more than once.");
+
+  // Playing again starts over and reports the end a second time.
+  [view play];
+  [self awaitPlaybackEndCount:ended expected:2];
+  NSData* again = [self awaitPixelInView:view
+                                      x:MoverEndX + 1
+                                      y:MoverRowY
+                                    red:255
+                                  green:59
+                                   blue:48
+                                  width:MotionWidth];
+  [self assertPixelInData:again
+                       x:MoverEndX + 1
+                       y:MoverRowY
+                     red:255
+                   green:59
+                    blue:48
+                   width:MotionWidth];
+}
+
+- (void)testPlaybackRepeatCount {
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, MotionWidth, MotionHeight)];
+  view.contentScaleFactor = 1;
+  // The asset loops forever, so a positive repeat count is the only thing that can end it.
+  view.repeatCount = 2;
+  view.spec = [self motionSpec];
+  NSMutableArray<NSNumber*>* ended = [NSMutableArray array];
+  view.onPlaybackEnd = ^{
+    [ended addObject:@1];
+  };
+  XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+  view.onFirstFrame = ^{
+    [firstFrame fulfill];
+  };
+  [self.hostView addSubview:view];
+  [self waitForExpectations:@[ firstFrame ] timeout:10];
+  [self awaitPlaybackEndCount:ended expected:1];
+  NSData* last = [self awaitPixelInView:view
+                                      x:MoverEndX + 1
+                                      y:MoverRowY
+                                    red:255
+                                  green:59
+                                   blue:48
+                                  width:MotionWidth];
+  [self assertPixelInData:last
+                       x:MoverEndX + 1
+                       y:MoverRowY
+                     red:255
+                   green:59
+                    blue:48
+                   width:MotionWidth];
+  [self assertPixelInData:last
+                       x:MoverStartX + 1
+                       y:MoverRowY
+                     red:255
+                   green:255
+                    blue:255
+                   width:MotionWidth];
+  [NSThread sleepForTimeInterval:PlaybackPeriod * 2];
+  XCTAssertEqual(ended.count, 1, @"The end was reported more than once.");
+}
+
+- (void)testPlaybackRepeatCountPingPong {
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, MotionWidth, MotionHeight)];
+  view.contentScaleFactor = 1;
+  view.repeatCount = 1;
+  view.spec = [self pingPongSpec];
+  NSMutableArray<NSNumber*>* ended = [NSMutableArray array];
+  view.onPlaybackEnd = ^{
+    [ended addObject:@1];
+  };
+  XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+  view.onFirstFrame = ^{
+    [firstFrame fulfill];
+  };
+  [self.hostView addSubview:view];
+  [self waitForExpectations:@[ firstFrame ] timeout:10];
+  [self awaitPlaybackEndCount:ended expected:1];
+
+  // One period of a ping-pong timeline ends where it started.
+  NSData* last = [self awaitPixelInView:view
+                                      x:MoverStartX + 1
+                                      y:MoverRowY
+                                    red:255
+                                  green:59
+                                   blue:48
+                                  width:MotionWidth];
+  [self assertPixelInData:last
+                       x:MoverStartX + 1
+                       y:MoverRowY
+                     red:255
+                   green:59
+                    blue:48
+                   width:MotionWidth];
+  [self assertPixelInData:last
+                       x:MoverEndX + 1
+                       y:MoverRowY
+                     red:255
+                   green:255
+                    blue:255
+                   width:MotionWidth];
+}
+
+- (void)testPlaybackEndLoopingAsset {
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, MotionWidth, MotionHeight)];
+  view.contentScaleFactor = 1;
+  view.spec = [self motionSpec];
+  NSMutableArray<NSNumber*>* ended = [NSMutableArray array];
+  view.onPlaybackEnd = ^{
+    [ended addObject:@1];
+  };
+  XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+  view.onFirstFrame = ^{
+    [firstFrame fulfill];
+  };
+  [self.hostView addSubview:view];
+  [self waitForExpectations:@[ firstFrame ] timeout:10];
+  [NSThread sleepForTimeInterval:PlaybackPeriod * 3];
+  XCTAssertEqual(ended.count, 0, @"A looping timeline reported its end.");
+}
+
+- (void)testPlaybackEndStateMachine {
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, MotionWidth, MotionHeight)];
+  view.contentScaleFactor = 1;
+  view.repeatCount = 1;
+  view.spec = [self statesSpec];
+  NSMutableArray<NSNumber*>* ended = [NSMutableArray array];
+  view.onPlaybackEnd = ^{
+    [ended addObject:@1];
+  };
+  XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+  view.onFirstFrame = ^{
+    [firstFrame fulfill];
+  };
+  [self.hostView addSubview:view];
+  [self waitForExpectations:@[ firstFrame ] timeout:10];
+  [NSThread sleepForTimeInterval:PlaybackPeriod * 3];
+  XCTAssertEqual(ended.count, 0, @"A state machine reported its end.");
+}
+
 - (void)testSnapshot {
   PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, MotionWidth, MotionHeight)];
   view.contentScaleFactor = 1;
@@ -1905,6 +2098,40 @@ PAGXTheme* ThemeForTraits(UITraitCollection* traits) {
   ];
 }
 
+- (PAGXSpec*)onceSpec {
+  PAGXFallbackSlice* slice =
+      [[PAGXFallbackSlice alloc] initWithResource:@"once.png"
+                                             rect:CGRectMake(0, 0, MotionWidth, MotionHeight)];
+  return [[PAGXSpec alloc] initWithAsset:@"once.pag"
+                            subdirectory:nil
+                                  bundle:[NSBundle bundleForClass:[PAGXViewTests class]]
+                                fallback:@[ slice ]
+                                    size:CGSizeMake(MotionWidth, MotionHeight)
+                                  scroll:PAGXScrollNone
+                                requires:[NSSet set]
+                                hotspots:@[]
+                                   slots:@[]
+                             themeFields:@{}
+  ];
+}
+
+- (PAGXSpec*)pingPongSpec {
+  PAGXFallbackSlice* slice =
+      [[PAGXFallbackSlice alloc] initWithResource:@"pingpong.png"
+                                             rect:CGRectMake(0, 0, MotionWidth, MotionHeight)];
+  return [[PAGXSpec alloc] initWithAsset:@"pingpong.pag"
+                            subdirectory:nil
+                                  bundle:[NSBundle bundleForClass:[PAGXViewTests class]]
+                                fallback:@[ slice ]
+                                    size:CGSizeMake(MotionWidth, MotionHeight)
+                                  scroll:PAGXScrollNone
+                                requires:[NSSet set]
+                                hotspots:@[]
+                                   slots:@[]
+                             themeFields:@{}
+  ];
+}
+
 - (PAGXSpec*)labelsSpec {
   PAGXFallbackSlice* slice =
       [[PAGXFallbackSlice alloc] initWithResource:@"labels.png"
@@ -2235,6 +2462,18 @@ destinationBytesPerImage:width * height * 4];
   UIGraphicsPopContext();
   CGContextRelease(context);
   return data;
+}
+
+- (void)awaitPlaybackEndCount:(NSArray<NSNumber*>*)ended expected:(NSUInteger)expected {
+  NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:PlaybackTimeout];
+  while ([deadline timeIntervalSinceNow] > 0) {
+    if (ended.count >= expected) {
+      return;
+    }
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+  }
+  XCTFail(@"The playback end was reported %lu times, expected %lu.",
+           static_cast<unsigned long>(ended.count), static_cast<unsigned long>(expected));
 }
 
 - (NSData*)awaitMovedSquare:(PAGXView*)view {

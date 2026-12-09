@@ -513,10 +513,14 @@ static NSNumber* _testFreezeProgress = nil;
     [target setFirstFrameHandler:^{
       [weakSelf handleFirstFrame];
     }];
+    [target setPlaybackEndHandler:^{
+      [weakSelf handlePlaybackEnd];
+    }];
   }
   [self resolveSlotRects];
   [self refreshAccessibility];
   PAGXRenderTarget* driver = [self queryTarget];
+  [driver setRepeatCount:_repeatCount];
   NSNumber* freeze = [PAGXView testFreezeProgress];
   if (freeze != nil) {
     [driver setPlaying:NO];
@@ -551,6 +555,10 @@ static NSNumber* _testFreezeProgress = nil;
     }];
     if (slot != 0) {
       [target setAdvancesScene:NO];
+    } else {
+      [target setPlaybackEndHandler:^{
+        [weakSelf handlePlaybackEnd];
+      }];
     }
     [targets addObject:target];
   }
@@ -1048,6 +1056,10 @@ static NSNumber* _testFreezeProgress = nil;
     [target setFirstFrameHandler:^{
       [weakSelf handleFirstFrame];
     }];
+    [target setPlaybackEndHandler:^{
+      [weakSelf handlePlaybackEnd];
+    }];
+    [target setRepeatCount:_repeatCount];
   }
 }
 
@@ -1938,6 +1950,18 @@ static NSNumber* _testFreezeProgress = nil;
 - (void)pause {
   _playbackRequested = @NO;
   [[self queryTarget] setPlaying:NO];
+}
+
+- (void)setRepeatCount:(NSInteger)repeatCount {
+  _repeatCount = repeatCount;
+  [[self queryTarget] setRepeatCount:repeatCount];
+}
+
+- (void)handlePlaybackEnd {
+  _playbackRequested = @NO;
+  if (self.onPlaybackEnd != nil) {
+    self.onPlaybackEnd();
+  }
 }
 
 - (void)setProgress:(double)progress {

@@ -80,6 +80,7 @@ public final class PAGXPlaybackState: ObservableObject {
     }
 
     func notifyPlaybackEnd() {
+        isPlaying = false
         onPlaybackEnd()
     }
 }
