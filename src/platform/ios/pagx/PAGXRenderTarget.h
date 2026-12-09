@@ -125,6 +125,14 @@ PAG_API @interface PAGXRenderTarget : NSObject
 - (void)setFirstFrameHandler:(nullable void (^)(void))handler;
 
 /**
+ * Called on the main queue after a frame changed the visibility of a slot layer. The dictionary
+ * maps the layer id to an NSNumber that holds YES or NO. Only the target that advances the scene
+ * reports changes.
+ */
+- (void)setSlotVisibilityHandler:
+    (nullable void (^)(NSDictionary<NSString*, NSNumber*>* changes))handler;
+
+/**
  * Called on the main queue after the target has drawn the window it was asked to redraw, for
  * example after its display transform changed.
  */

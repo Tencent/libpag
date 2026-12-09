@@ -449,6 +449,31 @@ class PAGXView @JvmOverloads constructor(
         pendingDesignTop = null
     }
 
+    override fun onSlotVisibilityChanged() {
+        for ((name, view) in slotViews) {
+            view.visibility = if (showsSlot(name)) VISIBLE else GONE
+        }
+        invalidateAccessibility()
+        requestLayout()
+    }
+
+    override fun onMemoryTrimmed() {
+        val retained = ArrayList<PAGXView>()
+        synchronized(retainedViews) {
+            retained.addAll(retainedViews)
+            retainedViews.clear()
+        }
+        for (view in retained) {
+            view.releaseRetainedSurface()
+        }
+    }
+
+    /**
+     * Whether the named slot shows its view: the scene resolved a rectangle for it and the layer
+     * behind it is visible.
+     */
+    private fun showsSlot(name: String): Boolean = slotRect(name) != null && isSlotVisible(name)
+
     override fun refreshStrips() {
         updateStrips(contentTopPx(), height)
     }
@@ -560,7 +585,7 @@ class PAGXView @JvmOverloads constructor(
             }
             for ((name, view) in slotViews) {
                 val rect = slotRect(name)
-                if (rect == null) {
+                if (rect == null || !isSlotVisible(name)) {
                     view.visibility = GONE
                     continue
                 }
@@ -601,7 +626,7 @@ class PAGXView @JvmOverloads constructor(
         }
         for ((name, view) in slotViews) {
             val rect = slotRect(name)
-            if (rect == null) {
+            if (rect == null || !isSlotVisible(name)) {
                 view.visibility = GONE
                 continue
             }
@@ -661,6 +686,9 @@ class PAGXView @JvmOverloads constructor(
             }
             for ((name, view) in slotViews) {
                 val rect = slotRect(name) ?: continue
+                if (!isSlotVisible(name)) {
+                    continue
+                }
                 view.layout(
                     (rect.left * pointScale).roundToInt(),
                     (rect.top * pointScale).roundToInt(),

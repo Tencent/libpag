@@ -32,6 +32,13 @@ public final class PAGXRenderTarget {
         }
     };
 
+    /**
+     * Receives the slot layers whose visibility changed, as pairs of layer id and "1" or "0".
+     */
+    interface SlotVisibilityListener {
+        void onSlotVisibilityChanged(String[] changes);
+    }
+
     private final PAGXScene scene;
     private long nativeContext;
     private SurfaceTexture surfaceTexture;
@@ -39,6 +46,7 @@ public final class PAGXRenderTarget {
     private Runnable firstFrameListener;
     private Runnable drawListener;
     private Runnable playbackEndListener;
+    private SlotVisibilityListener slotVisibilityListener;
     private boolean firstFrameDelivered = false;
 
     PAGXRenderTarget(PAGXScene scene) {
@@ -398,6 +406,14 @@ public final class PAGXRenderTarget {
     }
 
     /**
+     * Called on the main thread after a frame changed the visibility of a slot layer. Only the
+     * target that owns the clock of the scene reports changes.
+     */
+    void setSlotVisibilityListener(SlotVisibilityListener listener) {
+        slotVisibilityListener = listener;
+    }
+
+    /**
      * Called on the main thread once when a playback that does not loop reaches its end.
      */
     void setPlaybackEndListener(Runnable listener) {
@@ -494,6 +510,9 @@ public final class PAGXRenderTarget {
         if ((result & 8) != 0) {
             notifyDrawn();
         }
+        if ((result & 32) != 0) {
+            notifySlotVisibility(handle);
+        }
         if ((result & 4) != 0) {
             PAGXRenderThread.requestFrame();
         }
@@ -523,6 +542,23 @@ public final class PAGXRenderTarget {
         if (listener != null) {
             new Handler(Looper.getMainLooper()).post(listener);
         }
+    }
+
+    private void notifySlotVisibility(long handle) {
+        final SlotVisibilityListener listener = slotVisibilityListener;
+        if (listener == null) {
+            return;
+        }
+        final String[] changes = nativeTakeSlotVisibility(handle);
+        if (changes == null || changes.length == 0) {
+            return;
+        }
+        new Handler(Looper.getMainLooper()).post(new Runnable() {
+            @Override
+            public void run() {
+                listener.onSlotVisibilityChanged(changes);
+            }
+        });
     }
 
     private static native long nativeCreate(long sceneContext);
@@ -573,6 +609,8 @@ public final class PAGXRenderTarget {
     private static native int nativeBeginFrame(long nativeContext, long deltaMicroseconds);
 
     private static native int nativeDrawFrame(long nativeContext);
+
+    private static native String[] nativeTakeSlotVisibility(long nativeContext);
 
     private static native int[] nativeDeviceStats();
 

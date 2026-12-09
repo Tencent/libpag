@@ -66,6 +66,13 @@ class GlobalFontRegistry {
   static void SetFallbackFontNames(const std::vector<std::string>& names);
 
   /**
+   * Returns whether the registry resolves the given family and style the way text layout does:
+   * an exact (family, style) registration first, then any registered face of the family, then a
+   * fallback face registered under that family. An empty family never resolves.
+   */
+  static bool IsRegistered(const std::string& fontFamily, const std::string& fontStyle);
+
+  /**
    * The mutex serializing all registry access. LayoutContext takes it while reading the font
    * config; registration APIs take it while writing.
    */

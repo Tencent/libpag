@@ -55,11 +55,13 @@ class LayoutContext {
     return fontConfig;
   }
 
- private:
+  // The three lookup stages of findTypeface for one FontConfig: the exact (family, style) key,
+  // then any registered face of the family, then a fallback face registered under the family.
   static std::shared_ptr<tgfx::Typeface> FindInFontConfig(FontConfig* config,
                                                           const std::string& fontFamily,
                                                           const std::string& fontStyle);
 
+ private:
   void ensureSystemFallbacks();
 
   FontConfig* fontConfig = nullptr;

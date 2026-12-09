@@ -86,6 +86,9 @@ constexpr int Band0Color = 0xE53935;
 
 NSString* const SlotName = @"redeemInput";
 NSString* const SlotId = @"slot_redeemInput";
+NSString* const ShowSlotField = @"showSlot";
+NSString* const RegisteredFontFamily = @"Noto Sans CJK SC";
+NSString* const MissingFontFamily = @"PAGX Test Missing";
 NSString* const MotionSlotName = @"banner";
 NSString* const MotionSlotId = @"slot_banner";
 
@@ -1811,7 +1814,7 @@ PAGXTheme* ThemeForTraits(UITraitCollection* traits) {
   while ([deadline timeIntervalSinceNow] > 0) {
     BOOL settled = YES;
     for (PAGXStripInfo* info in [view testStrips]) {
-      if (info.index >= 0 && !info.ready) {
+      if (info.index >= 0 && !info.ready && !info.released) {
         settled = NO;
         break;
       }
@@ -3275,6 +3278,200 @@ destinationBytesPerImage:width * height * 4];
                 @"The badge island of item %ld shows another color.", (long)position);
   XCTAssertTrue([self nearWhiteCountInData:badge width:BadgeWidth] > 0,
                 @"The badge island of item %ld shows no text.", (long)position);
+}
+
+/**
+ * Covers the font check: an island that needs a font the process-wide registry does not resolve
+ * reports it through onError and still shows its content, while a style the registered family does
+ * not carry is not reported.
+ */
+- (void)testFontMissing {
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, RolesWidth, RolesHeight)];
+  view.contentScaleFactor = 1;
+  NSMutableArray<NSString*>* errors = [NSMutableArray array];
+  view.onError = ^(NSInteger code, NSString* message) {
+    [errors addObject:[NSString stringWithFormat:@"%ld:%@", (long)code, message]];
+  };
+  view.spec = [self fontsSpec];
+  XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+  view.onFirstFrame = ^{
+    [firstFrame fulfill];
+  };
+  [self.hostView addSubview:view];
+  [self waitForExpectations:@[ firstFrame ] timeout:10];
+
+  NSString* reported = [self awaitErrorIn:errors containing:MissingFontFamily];
+  XCTAssertNotNil(reported, @"The missing font was not reported.");
+  XCTAssertTrue([reported hasPrefix:@"4:"], @"The missing font was reported with another code.");
+  XCTAssertFalse([reported containsString:RegisteredFontFamily],
+                 @"The message names a family the registry resolves.");
+  // A missing font does not degrade the island.
+  XCTAssertNotNil([self awaitDrawable:view], @"The island drew no content.");
+}
+
+/**
+ * Covers the slot visibility notification: hiding the layer of a slot through its ViewModel hides
+ * the slot view and hands the touches of that area to the hotspot below it.
+ */
+- (void)testSlotVisibility {
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, RolesWidth, RolesHeight)];
+  view.contentScaleFactor = 1;
+  UIView* slotView = [[UIView alloc] initWithFrame:CGRectZero];
+  [view setSlotView:slotView forName:SlotName];
+  view.spec = [self slotVisibilitySpec];
+  NSMutableArray<NSString*>* tapped = [NSMutableArray array];
+  view.onHotspot = ^(NSString* hotspotId) {
+    [tapped addObject:hotspotId];
+  };
+  XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+  view.onFirstFrame = ^{
+    [firstFrame fulfill];
+  };
+  [self.hostView addSubview:view];
+  [self waitForExpectations:@[ firstFrame ] timeout:10];
+
+  CGRect expected = CGRectMake(SlotX, SlotY, SlotWidth, SlotHeight);
+  CGRect frame = [self awaitSlotFrame:slotView inView:view expected:expected];
+  XCTAssertEqualWithAccuracy(frame.origin.x, expected.origin.x, 1.0);
+  XCTAssertFalse(slotView.hidden, @"The slot view is hidden while its layer is visible.");
+
+  // A tap inside a visible slot belongs to the slot view.
+  CGPoint inSlot = CGPointMake(SlotX + 20, SlotY + 20);
+  XCTAssertFalse([view testTouchBeganAtPoint:inSlot timestamp:0]);
+  XCTAssertFalse([view testTouchEndedAtPoint:inSlot timestamp:0.03]);
+  XCTAssertEqual(0, tapped.count, @"A tap inside the slot reached the hotspot.");
+
+  XCTAssertTrue([view setBoolean:NO forField:ShowSlotField]);
+  XCTAssertTrue([self awaitSlotView:slotView hidden:YES inView:view],
+                @"The slot view is still visible.");
+  [self awaitTap:view point:inSlot tapped:tapped expected:@"hs_card"];
+
+  XCTAssertTrue([view setBoolean:YES forField:ShowSlotField]);
+  XCTAssertTrue([self awaitSlotView:slotView hidden:NO inView:view],
+                @"The slot view did not come back.");
+  [tapped removeAllObjects];
+  XCTAssertFalse([view testTouchBeganAtPoint:inSlot timestamp:0]);
+  XCTAssertFalse([view testTouchEndedAtPoint:inSlot timestamp:0.03]);
+  XCTAssertEqual(0, tapped.count, @"A tap inside the slot reached the hotspot again.");
+}
+
+/**
+ * Covers the memory warning: the strips that are not visible give up their render surfaces, the
+ * visible window keeps drawing, and scrolling back rebuilds what was released.
+ */
+- (void)testMemoryWarningStrips {
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, ScrollWidth, ScrollViewHeight)];
+  view.contentScaleFactor = 1;
+  view.spec = [self scrollSpec];
+  XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+  view.onFirstFrame = ^{
+    [firstFrame fulfill];
+  };
+  [self.hostView addSubview:view];
+  [self waitForExpectations:@[ firstFrame ] timeout:10];
+
+  // The second window keeps the visible window and the next one in the scroll direction alive.
+  view.scrollView.contentOffset = CGPointMake(0, ScrollViewHeight);
+  [self awaitStripsSettledInView:view];
+  NSInteger aliveBefore = 0;
+  for (PAGXStripInfo* info in [view testStrips]) {
+    if (info.index >= 0 && !info.released) {
+      aliveBefore++;
+    }
+  }
+  XCTAssertTrue(aliveBefore >= 2, @"The island keeps no strip alive.");
+
+  [[NSNotificationCenter defaultCenter]
+      postNotificationName:UIApplicationDidReceiveMemoryWarningNotification
+                    object:nil];
+  NSInteger aliveAfter = 0;
+  for (PAGXStripInfo* info in [view testStrips]) {
+    if (info.index < 0 || info.released) {
+      continue;
+    }
+    aliveAfter++;
+    XCTAssertEqual(1, info.index, @"A strip outside the visible window stayed alive.");
+  }
+  XCTAssertTrue(aliveAfter > 0, @"The visible window was released.");
+  XCTAssertTrue(aliveAfter < aliveBefore, @"No strip was released.");
+
+  view.scrollView.contentOffset = CGPointMake(0, 0);
+  [self awaitStripsSettledInView:view];
+  BOOL showsFirstWindow = NO;
+  for (PAGXStripInfo* info in [view testStrips]) {
+    if (info.index == 0 && info.ready && !info.released) {
+      showsFirstWindow = YES;
+    }
+  }
+  XCTAssertTrue(showsFirstWindow, @"The first window was not drawn again.");
+}
+
+- (PAGXSpec*)fontsSpec {
+  PAGXFallbackSlice* slice =
+      [[PAGXFallbackSlice alloc] initWithResource:@"fonts.png"
+                                             rect:CGRectMake(0, 0, RolesWidth, RolesHeight)];
+  return [[PAGXSpec alloc] initWithAsset:@"fonts.pag"
+                            subdirectory:nil
+                                  bundle:[NSBundle bundleForClass:[PAGXViewTests class]]
+                                fallback:@[ slice ]
+                                    size:CGSizeMake(RolesWidth, RolesHeight)
+                                  scroll:PAGXScrollNone
+                                requires:[NSSet set]
+                                hotspots:@[]
+                                   slots:@[]
+                             themeFields:@{}
+  ];
+}
+
+- (PAGXSpec*)slotVisibilitySpec {
+  PAGXFallbackSlice* slice =
+      [[PAGXFallbackSlice alloc] initWithResource:@"slot_visibility.png"
+                                             rect:CGRectMake(0, 0, RolesWidth, RolesHeight)];
+  PAGXHotspotRect* card = [[PAGXHotspotRect alloc] initWithId:@"hs_card"
+                                                        rect:CGRectMake(20, 20, 335, 120)
+                                                       label:nil];
+  // The declared rectangle differs from the asset on purpose, so the test can check that the scene
+  // takes over once it is loaded.
+  PAGXSlotRect* slot = [[PAGXSlotRect alloc] initWithId:SlotId
+                                                  name:SlotName
+                                                  rect:CGRectMake(0, 0, 10, 10)];
+  return [[PAGXSpec alloc] initWithAsset:@"slot_visibility.pag"
+                            subdirectory:nil
+                                  bundle:[NSBundle bundleForClass:[PAGXViewTests class]]
+                                fallback:@[ slice ]
+                                    size:CGSizeMake(RolesWidth, RolesHeight)
+                                  scroll:PAGXScrollNone
+                                requires:[NSSet set]
+                                hotspots:@[ card ]
+                                   slots:@[ slot ]
+                             themeFields:@{}
+  ];
+}
+
+- (NSString*)awaitErrorIn:(NSMutableArray<NSString*>*)errors containing:(NSString*)text {
+  NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:5];
+  while ([deadline timeIntervalSinceNow] > 0) {
+    for (NSString* entry in errors) {
+      if ([entry containsString:text]) {
+        return entry;
+      }
+    }
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+  }
+  return nil;
+}
+
+- (BOOL)awaitSlotView:(UIView*)slotView hidden:(BOOL)hidden inView:(PAGXView*)view {
+  NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:5];
+  while ([deadline timeIntervalSinceNow] > 0) {
+    if (slotView.hidden == hidden) {
+      return YES;
+    }
+    [view setNeedsLayout];
+    [view layoutIfNeeded];
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+  }
+  return NO;
 }
 
 - (NSUInteger)visibleCount:(NSData*)data top:(int)top bottom:(int)bottom {

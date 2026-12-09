@@ -18,6 +18,7 @@
 
 package org.libpag.pagx
 
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Bitmap
@@ -37,6 +38,8 @@ import android.view.ViewTreeObserver
 import android.widget.ImageView
 import androidx.annotation.RestrictTo
 import java.io.IOException
+import java.util.Collections
+import java.util.WeakHashMap
 import java.util.concurrent.Executors
 import kotlin.math.floor
 import kotlin.math.max
@@ -54,6 +57,9 @@ class PAGXStrip(val textureView: TextureView, val coverView: View) {
     var column: Int = 0
     var ready: Boolean = false
     var attached: Boolean = false
+    // Set while the strip gave up its render surface under memory pressure and waits for its
+    // window to become visible again.
+    var released: Boolean = false
     var offsetX: Float = 0f
     var offsetY: Float = 0f
     var target: PAGXRenderTarget? = null
@@ -144,6 +150,45 @@ open class PAGXRenderView : ViewGroup {
         private val mainHandler = Handler(Looper.getMainLooper())
         private var maxTextureSize = 0
 
+        // The views that can release render surfaces, so that a memory warning reaches all of them.
+        private val liveViews = Collections.newSetFromMap(WeakHashMap<PAGXRenderView, Boolean>())
+        private var memoryCallbacksRegistered = false
+
+        private val memoryCallbacks = object : ComponentCallbacks2 {
+            override fun onTrimMemory(level: Int) {
+                dispatchMemoryWarning()
+            }
+
+            override fun onConfigurationChanged(newConfig: Configuration) {
+            }
+
+            override fun onLowMemory() {
+                dispatchMemoryWarning()
+            }
+        }
+
+        private fun trackView(view: PAGXRenderView) {
+            synchronized(liveViews) {
+                liveViews.add(view)
+                if (!memoryCallbacksRegistered) {
+                    memoryCallbacksRegistered = true
+                    view.context.applicationContext.registerComponentCallbacks(memoryCallbacks)
+                }
+            }
+        }
+
+        /**
+         * Releases what every live view can rebuild: the render surfaces that are not visible and
+         * the cached GPU resources. Called when the application is told about memory pressure.
+         */
+        internal fun dispatchMemoryWarning() {
+            val views = synchronized(liveViews) { liveViews.toList() }
+            for (view in views) {
+                view.trimMemory()
+            }
+            PAGXRenderTarget.trimMemory()
+        }
+
         private fun maxTextureSize(): Int {
             if (maxTextureSize == 0) {
                 maxTextureSize = PAGXRenderTarget.maxTextureSize()
@@ -158,6 +203,8 @@ open class PAGXRenderView : ViewGroup {
     private val fallbackBitmaps = ArrayList<Bitmap?>()
     private val stripList = ArrayList<PAGXStrip>()
     private val resolvedSlotRects = HashMap<String, RectF>()
+    // Whether the layer of a declared slot is visible, keyed by the public slot name.
+    private val slotVisibility = HashMap<String, Boolean>()
     private val warnedSlots = HashSet<String>()
     private val warnedThemeTokens = HashSet<String>()
     private val pendingValues = LinkedHashMap<String, PendingValue>()
@@ -549,6 +596,17 @@ open class PAGXRenderView : ViewGroup {
                 holder.coverView.visibility = INVISIBLE
                 detachStrip(holder)
                 assignStrip(driver, window, stripHeight, contentHeight)
+                changed = true
+            }
+        }
+        // A strip that gave up its render surface under memory pressure gets it back once its
+        // window is visible again.
+        for (strip in stripList) {
+            if (strip.released && strip.index in first..last) {
+                strip.released = false
+                strip.ready = false
+                strip.coverView.visibility = VISIBLE
+                attachStrip(strip)
                 changed = true
             }
         }
@@ -1013,6 +1071,16 @@ open class PAGXRenderView : ViewGroup {
                 assignTallStrip(driver, window.first, window.second, spec)
             }
         }
+        // A strip that gave up its render surface under memory pressure gets it back once its
+        // window is visible again.
+        for (strip in stripList) {
+            if (strip.released && strip.index in first..last) {
+                strip.released = false
+                strip.ready = false
+                strip.coverView.visibility = VISIBLE
+                attachStrip(strip)
+            }
+        }
         for (strip in stripList) {
             val assignedToWindow = strip.index >= 0
             val visibility = if (assignedToWindow) VISIBLE else GONE
@@ -1046,6 +1114,103 @@ open class PAGXRenderView : ViewGroup {
     protected fun clearTallVisibleRange() {
         tallVisibleTop = 0
         tallVisibleBottom = 0
+    }
+
+    /**
+     * Whether the layer of the named slot is visible. A slot whose layer is hidden shows no view,
+     * so that the island decides what the area looks like.
+     */
+    protected fun isSlotVisible(name: String): Boolean = slotVisibility[name] ?: true
+
+    /**
+     * Called when the visibility of a slot layer changed, so that a host can hide or show the
+     * views it placed in the slots.
+     */
+    protected open fun onSlotVisibilityChanged() {
+    }
+
+    /**
+     * Called when the application is told about memory pressure, so that a host can release what
+     * it keeps for views that are out of the window.
+     */
+    protected open fun onMemoryTrimmed() {
+    }
+
+    /**
+     * Releases the render surfaces that are not visible. The surfaces that stay keep drawing, and
+     * the strip that owns the clock of the scene keeps its surface so a timeline does not stop.
+     */
+    internal fun trimMemory() {
+        releaseInvisibleStrips()
+        onMemoryTrimmed()
+    }
+
+    private fun releaseInvisibleStrips() {
+        val spec = this.spec ?: return
+        val driver = stripList.firstOrNull() ?: return
+        if (hasScrollStrips) {
+            if (spec.size.width <= 0 || width <= 0 || scrollViewportHeight <= 0) {
+                return
+            }
+            val pointScale = width / spec.size.width
+            val contentHeight = max(1, (spec.size.height * pointScale).roundToInt())
+            val visibleTop = max(0, scrollContentTop)
+            val visibleBottom = min(contentHeight, scrollContentTop + scrollViewportHeight)
+            if (visibleBottom <= visibleTop) {
+                return
+            }
+            val first = visibleTop / scrollViewportHeight
+            val last = max(first, (visibleBottom - 1) / scrollViewportHeight)
+            if (driver.index >= 0 && driver.index !in first..last) {
+                val holder = stripList.firstOrNull { it !== driver && it.index in first..last } ?: return
+                val holderWindow = holder.index
+                val driverWindow = driver.index
+                // The strip that owns the clock moves onto a visible window, so that releasing the
+                // surfaces of the other windows does not stop a timeline.
+                assignStrip(driver, holderWindow, scrollViewportHeight, contentHeight)
+                assignStrip(holder, driverWindow, scrollViewportHeight, contentHeight)
+                releaseStrip(holder)
+            }
+            for (strip in stripList) {
+                if (strip.index >= 0 && strip.index !in first..last && !strip.released) {
+                    releaseStrip(strip)
+                }
+            }
+            return
+        }
+        if (!tallMode || width <= 0 || height <= 0 || tallStripHeight <= 0) {
+            return
+        }
+        if (tallVisibleBottom <= tallVisibleTop) {
+            return
+        }
+        val rowCount = (height + tallStripHeight - 1) / tallStripHeight
+        val first = tallVisibleTop / tallStripHeight
+        val last = min(max(first, (tallVisibleBottom - 1) / tallStripHeight), rowCount - 1)
+        if (driver.index >= 0 && driver.index !in first..last) {
+            val holder = stripList.firstOrNull { it !== driver && it.index in first..last } ?: return
+            val holderRow = holder.index
+            val holderColumn = holder.column
+            val driverRow = driver.index
+            val driverColumn = driver.column
+            assignTallStrip(driver, holderRow, holderColumn, spec)
+            assignTallStrip(holder, driverRow, driverColumn, spec)
+            releaseStrip(holder)
+        }
+        for (strip in stripList) {
+            if (strip.index >= 0 && strip.index !in first..last && !strip.released) {
+                releaseStrip(strip)
+            }
+        }
+    }
+
+    // Gives up the render surface of a strip while it keeps its window, so that the strip shows the
+    // fallback image until its window becomes visible again and it is attached once more.
+    private fun releaseStrip(strip: PAGXStrip) {
+        strip.released = true
+        strip.ready = false
+        strip.coverView.visibility = VISIBLE
+        detachStrip(strip)
     }
 
     /**
@@ -1111,6 +1276,7 @@ open class PAGXRenderView : ViewGroup {
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        trackView(this)
         viewTreeObserver.addOnPreDrawListener(preDrawListener)
         restoreRetainedSurface()
         applyTheme()
@@ -1437,6 +1603,7 @@ open class PAGXRenderView : ViewGroup {
         strip.index = index
         strip.column = 0
         strip.ready = false
+        strip.released = false
         strip.offsetX = 0f
         strip.offsetY = -top.toFloat()
         placeStripView(strip.textureView, 0, top, width, stripSize)
@@ -1518,6 +1685,7 @@ open class PAGXRenderView : ViewGroup {
         strip.index = row
         strip.column = column
         strip.ready = false
+        strip.released = false
         strip.offsetX = -left.toFloat()
         strip.offsetY = -top.toFloat()
         placeStripView(strip.textureView, left, top, stripWidth, stripHeight)
@@ -1598,6 +1766,7 @@ open class PAGXRenderView : ViewGroup {
     private fun onSceneLoaded(scene: PAGXScene) {
         this.scene = scene
         sceneLoaded = true
+        reportMissingFonts(scene)
         val viewModel = scene.viewModel()
         if (viewModel != null) {
             for ((name, pending) in pendingValues) {
@@ -1653,6 +1822,9 @@ open class PAGXRenderView : ViewGroup {
         created.setPlaybackEndListener(Runnable {
             dispatchPlaybackEnd()
         })
+        created.setSlotVisibilityListener(PAGXRenderTarget.SlotVisibilityListener { changes ->
+            applySlotVisibility(changes)
+        })
         created.setRepeatCount(repeatCount)
     }
 
@@ -1672,6 +1844,9 @@ open class PAGXRenderView : ViewGroup {
             } else {
                 created.setPlaybackEndListener(Runnable {
                     dispatchPlaybackEnd()
+                })
+                created.setSlotVisibilityListener(PAGXRenderTarget.SlotVisibilityListener { changes ->
+                    applySlotVisibility(changes)
                 })
                 created.setRepeatCount(repeatCount)
             }
@@ -1708,9 +1883,11 @@ open class PAGXRenderView : ViewGroup {
         displayOffsetX = 0f
         displayOffsetY = 0f
         resolvedSlotRects.clear()
+        slotVisibility.clear()
         warnedSlots.clear()
         assignedStripHeight = 0
         onSceneReleased()
+        onSlotVisibilityChanged()
         slotRectsListener?.invoke()
     }
 
@@ -1739,6 +1916,49 @@ open class PAGXRenderView : ViewGroup {
     private fun notifyError(code: Int, message: String) {
         Log.e(TAG, message)
         errorListener?.invoke(code, message)
+    }
+
+    /**
+     * Tells the host which fonts the island needs and the process-wide registry does not resolve.
+     * The island is still displayed: the shaper covers the text with its fallback fonts.
+     */
+    private fun reportMissingFonts(scene: PAGXScene) {
+        val missing = scene.missingFonts()
+        if (missing.isEmpty()) {
+            return
+        }
+        val builder = StringBuilder("The island needs fonts that are not registered:")
+        var index = 0
+        while (index + 1 < missing.size) {
+            builder.append(" ").append(missing[index]).append(" ").append(missing[index + 1]).append(";")
+            index += 2
+        }
+        builder.append(" register them with PAGXFonts.registerSystem(family, style)")
+        builder.append(" or PAGXFonts.register(path, ttcIndex, family, style).")
+        val message = builder.toString()
+        if (isDebuggable()) {
+            Log.e(TAG, message)
+        }
+        errorListener?.invoke(PAGXError.FONT_MISSING, message)
+    }
+
+    private fun applySlotVisibility(changes: Array<String>) {
+        val spec = this.spec ?: return
+        var changed = false
+        var index = 0
+        while (index + 1 < changes.size) {
+            val layerId = changes[index]
+            val visible = changes[index + 1] == "1"
+            index += 2
+            val declared = spec.slots.firstOrNull { it.id == layerId } ?: continue
+            if (slotVisibility[declared.name] != visible) {
+                slotVisibility[declared.name] = visible
+                changed = true
+            }
+        }
+        if (changed) {
+            onSlotVisibilityChanged()
+        }
     }
 
     private fun applyValue(viewModel: PAGXViewModel, name: String, type: Int, value: Any?): Boolean {

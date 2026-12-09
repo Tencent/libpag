@@ -34,6 +34,7 @@ class PAGXDocument;
 #import "PAGXRenderTarget.h"
 #import "PAGXRoleLayer.h"
 #import "PAGXScene.h"
+#import "PAGXSpec.h"
 #import "PAGXViewModel.h"
 
 /**
@@ -46,6 +47,7 @@ class PAGXDocument;
 - (void)addRenderTarget:(PAGXRenderTarget*)target;
 - (void)removeRenderTarget:(PAGXRenderTarget*)target;
 - (void)requestDraw;
+- (NSArray<PAGXFontRequirement*>*)missingFonts;
 @end
 
 @interface PAGXViewModel (Internal)

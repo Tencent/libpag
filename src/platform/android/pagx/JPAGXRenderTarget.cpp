@@ -472,6 +472,14 @@ PAG_API jint JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeDrawFrame(JNIEn
         handle->firstFrameDelivered = true;
         result |= 1;
       }
+      // Only the target that owns the clock samples the slot layers, so that several windows of
+      // one scene report a change once.
+      if (handle->advances) {
+        handle->slotChanges.clear();
+        if (handle->slotVisibility.collectChanges(handle->scene.get(), &handle->slotChanges)) {
+          result |= 32;
+        }
+      }
     } else {
       handle->needsDraw = true;
       if (pagx::PAGXRuntime::Get().recoverLostDevice()) {
@@ -482,6 +490,30 @@ PAG_API jint JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeDrawFrame(JNIEn
     }
   }
   handle->frameContentChanged = false;
+  return result;
+}
+
+PAG_API jobjectArray JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeTakeSlotVisibility(
+    JNIEnv* env, jclass, jlong nativeContext) {
+  auto handle = reinterpret_cast<pagx::PAGXRenderTargetHandle*>(nativeContext);
+  if (handle == nullptr) {
+    return nullptr;
+  }
+  // The layer id and "1" or "0" for its visibility follow each other in the array.
+  auto result = env->NewObjectArray(static_cast<jsize>(handle->slotChanges.size() * 2),
+                                    env->FindClass("java/lang/String"), nullptr);
+  if (result == nullptr) {
+    return nullptr;
+  }
+  for (size_t i = 0; i < handle->slotChanges.size(); i++) {
+    auto id = pag::SafeConvertToJString(env, handle->slotChanges[i].layerId);
+    auto visible = pag::SafeConvertToJString(env, handle->slotChanges[i].visible ? "1" : "0");
+    env->SetObjectArrayElement(result, static_cast<jsize>(i * 2), id);
+    env->SetObjectArrayElement(result, static_cast<jsize>(i * 2 + 1), visible);
+    env->DeleteLocalRef(id);
+    env->DeleteLocalRef(visible);
+  }
+  handle->slotChanges.clear();
   return result;
 }
 

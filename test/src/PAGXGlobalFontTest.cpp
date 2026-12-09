@@ -19,11 +19,14 @@
 #include <gtest/gtest.h>
 #include <cstdint>
 #include <cstdio>
+#include <mutex>
 #include <vector>
 #include "base/PAGTest.h"
 #include "pagx/FontConfig.h"
 #include "pagx/LayoutContext.h"
 #include "pagx/PAGFont.h"
+#include "pagx/PAGImporter.h"
+#include "pagx/PAGXDocument.h"
 #include "utils/ProjectPath.h"
 
 // The process-wide registry is src-internal; tests include it to reset the global state so it
@@ -132,6 +135,52 @@ PAGX_TEST(PAGXGlobalFontTest, DocumentConfigWinsOverGlobalRegistry) {
   auto fallback = docContext.fallbackTypeface('A', nullptr);
   ASSERT_TRUE(fallback != nullptr);
   EXPECT_EQ(fallback->fontFamily(), "Helvetica");
+  GlobalFontRegistry::ResetForTesting();
+}
+
+// IsRegistered answers what a host asks before it reports a missing font: whether the registry
+// resolves a family and style the way text layout does, so a style the family does not carry
+// still counts as registered.
+PAGX_TEST(PAGXGlobalFontTest, IsRegisteredFollowsLayoutResolution) {
+  GlobalFontRegistry::ResetForTesting();
+  EXPECT_FALSE(GlobalFontRegistry::IsRegistered("", "Regular"));
+  EXPECT_FALSE(GlobalFontRegistry::IsRegistered("Noto Color Emoji", "Regular"));
+
+  EXPECT_TRUE(PAGFont::RegisterFont(ProjectPath::Absolute("resources/font/NotoColorEmoji.ttf")));
+  EXPECT_TRUE(GlobalFontRegistry::IsRegistered("Noto Color Emoji", ""));
+  EXPECT_TRUE(GlobalFontRegistry::IsRegistered("Noto Color Emoji", "Regular"));
+  EXPECT_TRUE(GlobalFontRegistry::IsRegistered("Noto Color Emoji", "Bold"));
+  EXPECT_FALSE(GlobalFontRegistry::IsRegistered("Noto Sans Hebrew", "Regular"));
+
+  {
+    std::lock_guard<std::mutex> autoLock(GlobalFontRegistry::GetMutex());
+    GlobalFontRegistry::GetFontConfig().addFallbackFont(
+        ProjectPath::Absolute("resources/font/NotoSansHebrew-Regular.ttf"), 0,
+        "PAGX Fallback Family", "");
+  }
+  EXPECT_TRUE(GlobalFontRegistry::IsRegistered("PAGX Fallback Family", "Regular"));
+  EXPECT_TRUE(GlobalFontRegistry::IsRegistered("PAGX Fallback Family", "Bold"));
+  GlobalFontRegistry::ResetForTesting();
+}
+
+// An exported asset keeps the family and style of every text, so a host can tell which
+// requirements the global registry does not resolve.
+PAGX_TEST(PAGXGlobalFontTest, ExportedAssetKeepsItsFontRequirements) {
+  GlobalFontRegistry::ResetForTesting();
+  auto document =
+      PAGImporter::LoadFromPAG(ProjectPath::Absolute("resources/pagx/pagxview/fonts.pag"));
+  ASSERT_TRUE(document != nullptr);
+  auto fonts = document->getRequiredFonts();
+  ASSERT_EQ(2u, fonts.size());
+  EXPECT_EQ("Noto Sans CJK SC", fonts[0].fontFamily);
+  EXPECT_EQ("Semibold", fonts[0].fontStyle);
+  EXPECT_EQ("PAGX Test Missing", fonts[1].fontFamily);
+  EXPECT_EQ("Regular", fonts[1].fontStyle);
+
+  EXPECT_TRUE(PAGFont::RegisterFont(ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf"),
+                                    0, "Noto Sans CJK SC", "Regular"));
+  EXPECT_TRUE(GlobalFontRegistry::IsRegistered(fonts[0].fontFamily, fonts[0].fontStyle));
+  EXPECT_FALSE(GlobalFontRegistry::IsRegistered(fonts[1].fontFamily, fonts[1].fontStyle));
   GlobalFontRegistry::ResetForTesting();
 }
 

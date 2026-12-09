@@ -19,6 +19,7 @@
 #include "../JNIHelper.h"
 #include "../JStringUtil.h"
 #include "PAGXJNI.h"
+#include "pagx/GlobalFontRegistry.h"
 #include "pagx/PAGImporter.h"
 #include "pagx/PAGViewModelValueEnum.h"
 #include "pagx/PAGXImporter.h"
@@ -88,6 +89,11 @@ jlong MakeSceneHandle(const std::shared_ptr<PAGXDocument>& document) {
   auto handle = new PAGXSceneHandle();
   handle->document = document;
   handle->scene = scene;
+  for (auto& font : document->getRequiredFonts()) {
+    if (!GlobalFontRegistry::IsRegistered(font.fontFamily, font.fontStyle)) {
+      handle->missingFonts.push_back(font);
+    }
+  }
   return reinterpret_cast<jlong>(handle);
 }
 
@@ -212,6 +218,29 @@ PAG_API jintArray JNICALL Java_org_libpag_pagx_PAGXScene_nativePropertyTypes(JNI
   }
   env->SetIntArrayRegion(types, 0, static_cast<jsize>(values.size()), values.data());
   return types;
+}
+
+PAG_API jobjectArray JNICALL
+Java_org_libpag_pagx_PAGXScene_nativeMissingFonts(JNIEnv* env, jclass, jlong nativeContext) {
+  auto handle = reinterpret_cast<pagx::PAGXSceneHandle*>(nativeContext);
+  if (handle == nullptr) {
+    return nullptr;
+  }
+  // The family and the style of every missing font follow each other in the array.
+  auto result = env->NewObjectArray(static_cast<jsize>(handle->missingFonts.size() * 2),
+                                    env->FindClass("java/lang/String"), nullptr);
+  if (result == nullptr) {
+    return nullptr;
+  }
+  for (size_t i = 0; i < handle->missingFonts.size(); i++) {
+    auto family = pag::SafeConvertToJString(env, handle->missingFonts[i].fontFamily);
+    auto style = pag::SafeConvertToJString(env, handle->missingFonts[i].fontStyle);
+    env->SetObjectArrayElement(result, static_cast<jsize>(i * 2), family);
+    env->SetObjectArrayElement(result, static_cast<jsize>(i * 2 + 1), style);
+    env->DeleteLocalRef(family);
+    env->DeleteLocalRef(style);
+  }
+  return result;
 }
 
 PAG_API jfloat JNICALL Java_org_libpag_pagx_PAGXScene_nativeWidth(JNIEnv*, jclass,

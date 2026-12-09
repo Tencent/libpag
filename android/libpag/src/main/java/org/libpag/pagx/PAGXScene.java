@@ -201,6 +201,19 @@ public final class PAGXScene {
     }
 
     /**
+     * Returns the fonts the document needs that the process-wide registry does not resolve, as
+     * pairs of family and style. Empty when every requirement is registered.
+     */
+    String[] missingFonts() {
+        final long handle = nativeContext;
+        if (handle == 0) {
+            return new String[0];
+        }
+        String[] fonts = nativeMissingFonts(handle);
+        return fonts != null ? fonts : new String[0];
+    }
+
+    /**
      * Releases the native scene early. Render targets that still reference the scene keep it alive;
      * calls made after release return empty results.
      */
@@ -237,6 +250,8 @@ public final class PAGXScene {
     private static native float nativeHeight(long nativeContext);
 
     private static native Object[] nativeLayersByRole(long nativeContext, int role);
+
+    private static native String[] nativeMissingFonts(long nativeContext);
 
     private static native void nativeRelease(long nativeContext);
 }

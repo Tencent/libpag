@@ -24,6 +24,7 @@
 #include "PAGXInternal.h"
 #include "PAGXRenderTarget.h"
 #include "PAGXRuntime.h"
+#include "pagx/GlobalFontRegistry.h"
 #include "pagx/PAGImporter.h"
 #include "pagx/PAGLayer.h"
 #include "pagx/PAGScene.h"
@@ -127,6 +128,7 @@ pagx::LayerRole ToLayerRole(PAGXLayerRole role) {
   std::shared_ptr<pagx::PAGViewModel> _viewModel;
   PAGXViewModel* _viewModelWrapper;
   NSMutableArray<PAGXRenderTarget*>* _renderTargets;
+  NSArray<PAGXFontRequirement*>* _missingFonts;
   CGFloat _width;
   CGFloat _height;
 }
@@ -217,8 +219,23 @@ pagx::LayerRole ToLayerRole(PAGXLayerRole role) {
       _viewModelWrapper = [[PAGXViewModel alloc] initWithViewModel:_viewModel];
       [_viewModelWrapper attachScene:self];
     }
+    NSMutableArray<PAGXFontRequirement*>* missing = [NSMutableArray array];
+    for (const auto& font : _document->getRequiredFonts()) {
+      if (pagx::GlobalFontRegistry::IsRegistered(font.fontFamily, font.fontStyle)) {
+        continue;
+      }
+      [missing
+          addObject:[[PAGXFontRequirement alloc]
+                        initWithFamily:[NSString stringWithUTF8String:font.fontFamily.c_str()]
+                                 style:[NSString stringWithUTF8String:font.fontStyle.c_str()]]];
+    }
+    _missingFonts = [missing copy];
   }
   return self;
+}
+
+- (NSArray<PAGXFontRequirement*>*)missingFonts {
+  return _missingFonts;
 }
 
 - (CGFloat)width {

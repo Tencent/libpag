@@ -56,6 +56,7 @@ import org.junit.Assume.assumeTrue
 import org.junit.BeforeClass
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -75,6 +76,9 @@ class PAGXViewTest {
         private const val SLOTS_VIEW_HEIGHT = 400
         private const val SLOT_NAME = "redeemInput"
         private const val SLOT_ID = "slot_redeemInput"
+        private const val SHOW_SLOT_FIELD = "showSlot"
+        private const val REGISTERED_FONT_FAMILY = "Noto Sans CJK SC"
+        private const val MISSING_FONT_FAMILY = "PAGX Test Missing"
 
         // Role rectangles of the samples, as reported by the pagx command line tool.
         private const val CLAIM_CENTER_X = 80f
@@ -2474,7 +2478,7 @@ class PAGXViewTest {
         while (System.currentTimeMillis() < deadline) {
             val settled = arrayOfNulls<Boolean>(1)
             instrumentation.runOnMainSync {
-                settled[0] = view.strips.none { it.index >= 0 && !it.ready }
+                settled[0] = view.strips.none { it.index >= 0 && !it.ready && !it.released }
             }
             if (settled[0] == true) {
                 return
@@ -3569,5 +3573,311 @@ class PAGXViewTest {
             }
         }
         return -1
+    }
+
+    /**
+     * Covers the font check: an island that needs a font the process-wide registry does not resolve
+     * reports it through onError and still shows its content, while a style the registered family
+     * does not carry is not reported.
+     */
+    @Test
+    fun font_missing() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val firstFrame = CountDownLatch(1)
+        val errors = Collections.synchronizedList(ArrayList<Pair<Int, String>>())
+        var view: PAGXView? = null
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                val pagxView = PAGXView(viewContext)
+                pagxView.setSpec(fontsSpec())
+                pagxView.setOnFirstFrameListener { firstFrame.countDown() }
+                pagxView.setOnErrorListener { code, message -> errors.add(code to message) }
+                activity.content.addView(pagxView, FrameLayout.LayoutParams(ROLES_WIDTH, ROLES_HEIGHT))
+                view = pagxView
+            }
+            assertTrue("The first frame was not drawn.", firstFrame.await(10, TimeUnit.SECONDS))
+            val reported = awaitError(errors, PAGXError.FONT_MISSING)
+            assertTrue("The missing font was not reported.", reported != null)
+            assertTrue(
+                "The message does not name the missing family.",
+                reported!!.second.contains(MISSING_FONT_FAMILY)
+            )
+            assertFalse(
+                "The message names a family the registry resolves.",
+                reported.second.contains(REGISTERED_FONT_FAMILY)
+            )
+            // A missing font does not degrade the island.
+            assertFalse("The island shows the fallback image.", showsFallback(view!!))
+            assertNotNull(
+                "The island drew no content.",
+                awaitTextureContent(view!!, ROLES_WIDTH, ROLES_HEIGHT)
+            )
+        }
+    }
+
+    /**
+     * Covers the font check for an island whose fonts the registry resolves: no error is reported.
+     */
+    @Test
+    fun font_registered() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val firstFrame = CountDownLatch(1)
+        val errors = Collections.synchronizedList(ArrayList<Pair<Int, String>>())
+        var view: PAGXView? = null
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                val pagxView = PAGXView(viewContext)
+                pagxView.setSpec(valuesSpec())
+                pagxView.setOnFirstFrameListener { firstFrame.countDown() }
+                pagxView.setOnErrorListener { code, message -> errors.add(code to message) }
+                activity.content.addView(pagxView, FrameLayout.LayoutParams(VALUES_SIZE, VALUES_SIZE))
+                view = pagxView
+            }
+            assertTrue("The first frame was not drawn.", firstFrame.await(10, TimeUnit.SECONDS))
+            assertNotNull(
+                "The island drew no content.",
+                awaitTextureContent(view!!, VALUES_SIZE, VALUES_SIZE)
+            )
+            Thread.sleep(300)
+            val reported = synchronized(errors) { errors.firstOrNull { it.first == PAGXError.FONT_MISSING } }
+            assertTrue("A registered font was reported as missing: " + reported, reported == null)
+        }
+    }
+
+    /**
+     * Covers the slot visibility notification: hiding the layer of a slot through its ViewModel
+     * hides the slot view and hands the touches of that area to the hotspot below it.
+     */
+    @Test
+    fun slot_visibility() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val firstFrame = CountDownLatch(1)
+        val tapped = Collections.synchronizedList(ArrayList<String>())
+        var view: PAGXView? = null
+        var slotView: View? = null
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                val pagxView = PAGXView(viewContext)
+                val slot = View(viewContext)
+                slot.setBackgroundColor(Color.MAGENTA)
+                pagxView.setSlotView(SLOT_NAME, slot)
+                pagxView.setSpec(slotVisibilitySpec())
+                pagxView.setOnFirstFrameListener { firstFrame.countDown() }
+                pagxView.setOnHotspotListener { id -> tapped.add(id) }
+                activity.content.addView(pagxView, FrameLayout.LayoutParams(ROLES_WIDTH, ROLES_HEIGHT))
+                view = pagxView
+                slotView = slot
+            }
+            assertTrue("The first frame was not drawn.", firstFrame.await(10, TimeUnit.SECONDS))
+            val frame = awaitSlotFrame(
+                instrumentation, slotView!!, SLOT_X, SLOT_Y, SLOT_WIDTH, SLOT_HEIGHT
+            )
+            assertEquals("Unexpected slot left.", SLOT_X, frame.left.toFloat(), 1f)
+            // A tap inside a visible slot belongs to the slot view.
+            instrumentation.runOnMainSync { tap(view!!, SLOT_X + 20f, SLOT_Y + 20f) }
+            Thread.sleep(300)
+            assertTrue("A tap inside the slot reached the hotspot.", tapped.isEmpty())
+
+            instrumentation.runOnMainSync {
+                view!!.setValue(PAGXKey.boolean(SHOW_SLOT_FIELD), false)
+            }
+            assertTrue(
+                "The slot view is still visible.",
+                awaitSlotVisibility(instrumentation, slotView!!, false)
+            )
+            instrumentation.runOnMainSync { tap(view!!, SLOT_X + 20f, SLOT_Y + 20f) }
+            assertEquals(listOf("hs_card"), awaitTapped(tapped, listOf("hs_card")))
+
+            instrumentation.runOnMainSync {
+                view!!.setValue(PAGXKey.boolean(SHOW_SLOT_FIELD), true)
+            }
+            assertTrue(
+                "The slot view did not come back.",
+                awaitSlotVisibility(instrumentation, slotView!!, true)
+            )
+            synchronized(tapped) { tapped.clear() }
+            instrumentation.runOnMainSync { tap(view!!, SLOT_X + 20f, SLOT_Y + 20f) }
+            Thread.sleep(300)
+            assertTrue("A tap inside the slot reached the hotspot again.", tapped.isEmpty())
+        }
+    }
+
+    /**
+     * Covers the memory warning: the strips that are not visible give up their render surfaces, the
+     * visible window keeps drawing, and scrolling back rebuilds what was released.
+     */
+    @Test
+    fun memory_warning_strips() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val firstFrame = CountDownLatch(1)
+        var view: PAGXView? = null
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                val pagxView = PAGXView(viewContext)
+                pagxView.setSpec(scrollSpec())
+                pagxView.setOnFirstFrameListener { firstFrame.countDown() }
+                activity.content.addView(
+                    pagxView,
+                    FrameLayout.LayoutParams(SCROLL_WIDTH, SCROLL_VIEW_HEIGHT)
+                )
+                view = pagxView
+            }
+            assertTrue("The first frame was not drawn.", firstFrame.await(10, TimeUnit.SECONDS))
+            // The second window keeps the visible window and the next one in the scroll direction
+            // alive.
+            instrumentation.runOnMainSync { view!!.scrollContentTo(SCROLL_VIEW_HEIGHT) }
+            awaitContentScrollY(view!!, SCROLL_VIEW_HEIGHT)
+            awaitStripsSettled(view!!)
+            val before = attachedStripIndexes(view!!)
+            assertTrue("The island keeps no strip alive.", before.size >= 2)
+            assertTrue("The visible window is not drawn.", before.contains(1))
+
+            instrumentation.runOnMainSync { PAGXRenderView.dispatchMemoryWarning() }
+            val after = attachedStripIndexes(view!!)
+            assertTrue("The visible window was released.", after.contains(1))
+            assertTrue("No strip was released.", after.size < before.size)
+            for (index in after) {
+                assertTrue("A strip outside the visible window stayed alive.", index == 1)
+            }
+            // The window that is still shown draws its own content.
+            awaitStripsSettled(view!!)
+
+            instrumentation.runOnMainSync { view!!.scrollContentTo(0) }
+            awaitContentScrollY(view!!, 0)
+            awaitStripsSettled(view!!)
+            val back = attachedStripIndexes(view!!)
+            assertTrue("The first window was not drawn again.", back.contains(0))
+        }
+    }
+
+    /**
+     * Covers the memory warning for a view that keeps its render surface while it is out of the
+     * window: the surface is released, and the view draws again when it comes back.
+     */
+    @Test
+    fun memory_warning_retained_surface() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val firstFrame = CountDownLatch(1)
+        var view: PAGXView? = null
+        var content: FrameLayout? = null
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                val pagxView = PAGXView(viewContext)
+                pagxView.setSpec(basicSpec())
+                pagxView.setOnFirstFrameListener { firstFrame.countDown() }
+                activity.content.addView(pagxView, FrameLayout.LayoutParams(BASIC_WIDTH, BASIC_HEIGHT))
+                view = pagxView
+                content = activity.content
+            }
+            assertTrue("The first frame was not drawn.", firstFrame.await(10, TimeUnit.SECONDS))
+            instrumentation.runOnMainSync { content!!.removeView(view!!) }
+            assertTrue(
+                "The view did not keep its render surface.",
+                awaitKeepsSurface(instrumentation, view!!, true)
+            )
+
+            instrumentation.runOnMainSync { PAGXRenderView.dispatchMemoryWarning() }
+            assertTrue(
+                "The view still keeps its render surface.",
+                awaitKeepsSurface(instrumentation, view!!, false)
+            )
+
+            instrumentation.runOnMainSync {
+                content!!.addView(view!!, FrameLayout.LayoutParams(BASIC_WIDTH, BASIC_HEIGHT))
+            }
+            assertNotNull(
+                "The view did not draw again.",
+                awaitTextureContent(view!!, BASIC_WIDTH, BASIC_HEIGHT)
+            )
+            assertFalse("The view still shows the fallback image.", showsFallback(view!!))
+        }
+    }
+
+    private fun fontsSpec(): PAGXSpec {
+        return PAGXSpec(
+            asset = "fonts.pag",
+            fallback = listOf(
+                PAGXFallbackSlice("fonts.png", 0f, 0f, ROLES_WIDTH.toFloat(), ROLES_HEIGHT.toFloat())
+            ),
+            size = PAGXSize(ROLES_WIDTH.toFloat(), ROLES_HEIGHT.toFloat())
+        )
+    }
+
+    private fun slotVisibilitySpec(): PAGXSpec {
+        return PAGXSpec(
+            asset = "slot_visibility.pag",
+            fallback = listOf(
+                PAGXFallbackSlice(
+                    "slot_visibility.png", 0f, 0f, ROLES_WIDTH.toFloat(), ROLES_HEIGHT.toFloat()
+                )
+            ),
+            size = PAGXSize(ROLES_WIDTH.toFloat(), ROLES_HEIGHT.toFloat()),
+            hotspots = listOf(PAGXHotspotRect("hs_card", 20f, 20f, 335f, 120f)),
+            // The declared rectangle differs from the asset on purpose, so the test can check that
+            // the scene takes over once it is loaded.
+            slots = listOf(PAGXSlotRect(SLOT_ID, SLOT_NAME, 0f, 0f, 10f, 10f))
+        )
+    }
+
+    private fun awaitError(errors: List<Pair<Int, String>>, code: Int): Pair<Int, String>? {
+        val deadline = System.currentTimeMillis() + 5000
+        while (System.currentTimeMillis() < deadline) {
+            val found = synchronized(errors) { errors.firstOrNull { it.first == code } }
+            if (found != null) {
+                return found
+            }
+            Thread.sleep(50)
+        }
+        return null
+    }
+
+    private fun awaitSlotVisibility(
+        instrumentation: Instrumentation,
+        slotView: View,
+        visible: Boolean
+    ): Boolean {
+        val deadline = System.currentTimeMillis() + 5000
+        while (System.currentTimeMillis() < deadline) {
+            val holder = arrayOfNulls<Boolean>(1)
+            instrumentation.runOnMainSync {
+                holder[0] = slotView.visibility == if (visible) View.VISIBLE else View.GONE
+            }
+            if (holder[0] == true) {
+                return true
+            }
+            Thread.sleep(50)
+        }
+        return false
+    }
+
+    private fun attachedStripIndexes(view: PAGXView): List<Int> {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val holder = arrayOfNulls<List<Int>>(1)
+        instrumentation.runOnMainSync {
+            holder[0] = view.strips.filter { it.index >= 0 && !it.released }.map { it.index }.sorted()
+        }
+        return holder[0]!!
+    }
+
+    private fun awaitKeepsSurface(
+        instrumentation: Instrumentation,
+        view: PAGXView,
+        keeps: Boolean
+    ): Boolean {
+        val deadline = System.currentTimeMillis() + 5000
+        while (System.currentTimeMillis() < deadline) {
+            val holder = arrayOfNulls<Boolean>(1)
+            instrumentation.runOnMainSync { holder[0] = view.keepsSurface }
+            if (holder[0] == keeps) {
+                return true
+            }
+            Thread.sleep(50)
+        }
+        return false
     }
 }

@@ -21,6 +21,9 @@
 #include <jni.h>
 #include <atomic>
 #include <memory>
+#include <string>
+#include <vector>
+#include "pagx/PAGFont.h"
 #include "pagx/PAGImage.h"
 #include "pagx/PAGLayer.h"
 #include "pagx/PAGScene.h"
@@ -28,6 +31,7 @@
 #include "pagx/PAGViewModel.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/runtime/PlaybackController.h"
+#include "pagx/runtime/SlotVisibilityTracker.h"
 
 namespace pagx {
 
@@ -36,6 +40,8 @@ class Drawable;
 struct PAGXSceneHandle {
   std::shared_ptr<PAGXDocument> document = nullptr;
   std::shared_ptr<PAGScene> scene = nullptr;
+  // The fonts the document needs that the process-wide registry does not resolve.
+  std::vector<PAGFont> missingFonts = {};
 };
 
 struct PAGXViewModelHandle {
@@ -55,6 +61,9 @@ struct PAGXRenderTargetHandle {
   std::shared_ptr<PAGSurface> surface = nullptr;
   std::shared_ptr<Drawable> drawable = nullptr;
   PlaybackController playback = {};
+  SlotVisibilityTracker slotVisibility = {};
+  // The slot layers whose visibility changed in the last frame, until the host takes them.
+  std::vector<SlotVisibilityChange> slotChanges = {};
   std::atomic<int> drawCount = {0};
   float zoom = 1;
   float offsetX = 0;

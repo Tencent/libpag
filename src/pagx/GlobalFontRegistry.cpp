@@ -18,6 +18,7 @@
 
 #include "GlobalFontRegistry.h"
 #include <utility>
+#include "LayoutContext.h"
 #include "tgfx/core/Typeface.h"
 
 namespace pagx {
@@ -81,6 +82,14 @@ void GlobalFontRegistry::SetFallbackFontNames(const std::vector<std::string>& na
   for (const auto& name : names) {
     GlobalConfig().addFallbackSystemFont(name, "");
   }
+}
+
+bool GlobalFontRegistry::IsRegistered(const std::string& fontFamily, const std::string& fontStyle) {
+  if (fontFamily.empty()) {
+    return false;
+  }
+  std::lock_guard<std::mutex> autoLock(GlobalMutex());
+  return LayoutContext::FindInFontConfig(&GlobalConfig(), fontFamily, fontStyle) != nullptr;
 }
 
 std::mutex& GlobalFontRegistry::GetMutex() {

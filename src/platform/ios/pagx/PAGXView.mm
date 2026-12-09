@@ -22,6 +22,7 @@
 #import <QuartzCore/QuartzCore.h>
 
 #import "PAGXImage.h"
+#import "PAGXInternal.h"
 #import "PAGXRenderTarget.h"
 #import "PAGXScene.h"
 #import "PAGXViewInternal.h"
@@ -153,6 +154,9 @@ NSString* ActionNameOf(NSString* hotspotId) {
 @property(nonatomic) NSInteger column;
 @property(nonatomic) BOOL ready;
 @property(nonatomic) BOOL attached;
+// Set while the strip gave up its render surface under memory pressure and waits for its window
+// to become visible again.
+@property(nonatomic) BOOL released;
 @property(nonatomic) float offsetX;
 @property(nonatomic) float offsetY;
 @end
@@ -279,6 +283,8 @@ NSString* ActionNameOf(NSString* hotspotId) {
 @property(nonatomic, strong) NSMutableArray<UIImageView*>* fallbackViews;
 @property(nonatomic, strong) NSMutableDictionary<NSString*, UIView*>* slotViews;
 @property(nonatomic, strong) NSMutableDictionary<NSString*, NSValue*>* resolvedSlotRects;
+// Whether the layer of a declared slot is visible, keyed by the public slot name.
+@property(nonatomic, strong) NSMutableDictionary<NSString*, NSNumber*>* slotVisibility;
 @property(nonatomic, strong) NSMutableSet<NSString*>* warnedSlots;
 @property(nonatomic, strong) NSMutableSet<NSString*>* warnedThemeTokens;
 @property(nonatomic, strong) NSMutableDictionary<NSString*, PAGXViewPendingValue*>* pendingValues;
@@ -333,6 +339,7 @@ static NSNumber* _testFreezeProgress = nil;
   _strips = [NSMutableArray array];
   _slotViews = [NSMutableDictionary dictionary];
   _resolvedSlotRects = [NSMutableDictionary dictionary];
+  _slotVisibility = [NSMutableDictionary dictionary];
   _warnedSlots = [NSMutableSet set];
   _warnedThemeTokens = [NSMutableSet set];
   _pendingValues = [NSMutableDictionary dictionary];
@@ -496,6 +503,7 @@ static NSNumber* _testFreezeProgress = nil;
 - (void)didLoadScene:(PAGXScene*)scene {
   self.scene = scene;
   _sceneLoaded = YES;
+  [self reportMissingFonts:scene];
   PAGXViewModel* viewModel = scene.viewModel;
   if (viewModel != nil) {
     for (NSString* name in self.pendingValues) {
@@ -515,6 +523,9 @@ static NSNumber* _testFreezeProgress = nil;
     }];
     [target setPlaybackEndHandler:^{
       [weakSelf handlePlaybackEnd];
+    }];
+    [target setSlotVisibilityHandler:^(NSDictionary<NSString*, NSNumber*>* changes) {
+      [weakSelf applySlotVisibilityChanges:changes];
     }];
   }
   [self resolveSlotRects];
@@ -558,6 +569,9 @@ static NSNumber* _testFreezeProgress = nil;
     } else {
       [target setPlaybackEndHandler:^{
         [weakSelf handlePlaybackEnd];
+      }];
+      [target setSlotVisibilityHandler:^(NSDictionary<NSString*, NSNumber*>* changes) {
+        [weakSelf applySlotVisibilityChanges:changes];
       }];
     }
     [targets addObject:target];
@@ -619,7 +633,10 @@ static NSNumber* _testFreezeProgress = nil;
         view.hidden = YES;
         continue;
       }
-      view.hidden = NO;
+      view.hidden = ![self isSlotVisibleNamed:name];
+      if (view.hidden) {
+        continue;
+      }
       view.frame = CGRectMake(rect.origin.x * scale, rect.origin.y * scale, rect.size.width * scale,
                               rect.size.height * scale);
     }
@@ -660,7 +677,10 @@ static NSNumber* _testFreezeProgress = nil;
       view.hidden = YES;
       continue;
     }
-    view.hidden = NO;
+    view.hidden = ![self isSlotVisibleNamed:name];
+    if (view.hidden) {
+      continue;
+    }
     view.frame = CGRectMake(rect.origin.x * scale, rect.origin.y * scale, rect.size.width * scale,
                             rect.size.height * scale);
   }
@@ -885,6 +905,16 @@ static NSNumber* _testFreezeProgress = nil;
           contentHeight:contentHeight];
     }
   }
+  // A strip that gave up its render surface under memory pressure gets it back once its window is
+  // visible again.
+  for (PAGXStrip* strip in _strips) {
+    if (strip.released && strip.index >= first && strip.index <= last) {
+      strip.released = NO;
+      strip.ready = NO;
+      strip.coverView.hidden = NO;
+      [self attachStrip:strip];
+    }
+  }
   // A strip that is not assigned to a window stays out of the content, so it neither covers it nor
   // keeps a render surface alive.
   for (PAGXStrip* strip in _strips) {
@@ -913,6 +943,7 @@ static NSNumber* _testFreezeProgress = nil;
   strip.index = index;
   strip.column = 0;
   strip.ready = NO;
+  strip.released = NO;
   strip.offsetX = 0;
   strip.offsetY = static_cast<float>(-top);
   CGRect frame = CGRectMake(0, top, self.bounds.size.width, stripSize);
@@ -1059,6 +1090,9 @@ static NSNumber* _testFreezeProgress = nil;
     [target setPlaybackEndHandler:^{
       [weakSelf handlePlaybackEnd];
     }];
+    [target setSlotVisibilityHandler:^(NSDictionary<NSString*, NSNumber*>* changes) {
+      [weakSelf applySlotVisibilityChanges:changes];
+    }];
     [target setRepeatCount:_repeatCount];
   }
 }
@@ -1194,6 +1228,16 @@ static NSNumber* _testFreezeProgress = nil;
       [self assignTallStrip:driver row:window[0].integerValue column:window[1].integerValue];
     }
   }
+  // A strip that gave up its render surface under memory pressure gets it back once its window is
+  // visible again.
+  for (PAGXStrip* strip in _strips) {
+    if (strip.released && strip.index >= first && strip.index <= last) {
+      strip.released = NO;
+      strip.ready = NO;
+      strip.coverView.hidden = NO;
+      [self attachStrip:strip];
+    }
+  }
   for (PAGXStrip* strip in _strips) {
     BOOL assignedToWindow = strip.index >= 0;
     strip.renderView.hidden = !assignedToWindow;
@@ -1225,6 +1269,7 @@ static NSNumber* _testFreezeProgress = nil;
   strip.index = row;
   strip.column = column;
   strip.ready = NO;
+  strip.released = NO;
   strip.offsetX = static_cast<float>(-left);
   strip.offsetY = static_cast<float>(-top);
   CGRect frame = CGRectMake(left, top, stripWidth, stripHeight);
@@ -1416,6 +1461,7 @@ static NSNumber* _testFreezeProgress = nil;
   _displayOffsetX = 0;
   _displayOffsetY = 0;
   [self.resolvedSlotRects removeAllObjects];
+  [self.slotVisibility removeAllObjects];
   [self.warnedSlots removeAllObjects];
   _assignedStripHeight = 0;
   _lastScale = 0;
@@ -1704,6 +1750,65 @@ static NSNumber* _testFreezeProgress = nil;
     return rect.rect;
   }
   return CGRectNull;
+}
+
+// Whether the layer of the named slot is visible. A slot whose layer is hidden shows no view, so
+// that the island decides what the area looks like.
+- (BOOL)isSlotVisibleNamed:(NSString*)name {
+  NSNumber* visible = self.slotVisibility[name];
+  return visible == nil ? YES : visible.boolValue;
+}
+
+- (void)applySlotVisibilityChanges:(NSDictionary<NSString*, NSNumber*>*)changes {
+  PAGXSpec* spec = self.spec;
+  if (spec == nil) {
+    return;
+  }
+  BOOL changed = NO;
+  for (NSString* layerId in changes) {
+    for (PAGXSlotRect* declared in spec.slots) {
+      if (![declared.slotId isEqualToString:layerId]) {
+        continue;
+      }
+      NSNumber* visible = changes[layerId];
+      if (![self.slotVisibility[declared.name] isEqualToNumber:visible]) {
+        self.slotVisibility[declared.name] = visible;
+        changed = YES;
+      }
+    }
+  }
+  if (!changed) {
+    return;
+  }
+  for (NSString* name in self.slotViews) {
+    UIView* view = self.slotViews[name];
+    CGRect rect = [self slotIslandRectNamed:name];
+    view.hidden = CGRectIsNull(rect) || ![self isSlotVisibleNamed:name];
+  }
+  [self refreshAccessibility];
+  [self setNeedsLayout];
+}
+
+// Tells the host which fonts the island needs and the process-wide registry does not resolve. The
+// island is still displayed: the shaper covers the text with its fallback fonts.
+- (void)reportMissingFonts:(PAGXScene*)scene {
+  NSArray<PAGXFontRequirement*>* missing = [scene missingFonts];
+  if (missing.count == 0) {
+    return;
+  }
+  NSMutableString* message =
+      [NSMutableString stringWithString:@"The island needs fonts that are not registered:"];
+  for (PAGXFontRequirement* font in missing) {
+    [message appendFormat:@" %@ %@;", font.family, font.style];
+  }
+  [message appendString:@" register them with [PAGXFonts registerSystemFamily:style:] or "
+                        @"[PAGXFonts registerPath:ttcIndex:family:style:]."];
+#if DEBUG
+  NSLog(@"PAGXView: %@", message);
+#endif
+  if (self.onError != nil) {
+    self.onError(PAGXErrorCodeFontMissing, message);
+  }
 }
 
 - (void)resolveSlotRects {
@@ -2066,7 +2171,102 @@ static NSNumber* _testFreezeProgress = nil;
 
 - (void)applicationDidReceiveMemoryWarning:(NSNotification*)notification {
   (void)notification;
+  [self releaseInvisibleStrips];
   [PAGXRenderTarget trimMemory];
+}
+
+// Releases the render surfaces that are not visible. The surfaces that stay keep drawing, and the
+// strip that owns the clock of the scene moves onto a visible window first, so a timeline does not
+// stop.
+- (void)releaseInvisibleStrips {
+  PAGXSpec* spec = self.spec;
+  CGFloat width = self.bounds.size.width;
+  CGFloat height = self.bounds.size.height;
+  PAGXStrip* driver = _strips.firstObject;
+  if (spec == nil || driver == nil || width <= 0 || height <= 0) {
+    return;
+  }
+  NSInteger first = 0;
+  NSInteger last = -1;
+  if (_scrollView != nil) {
+    CGFloat scale = width / spec.size.width;
+    CGFloat contentHeight = spec.size.height * scale;
+    CGFloat contentTop = [self contentTop];
+    CGFloat visibleTop = contentTop > 0 ? contentTop : 0;
+    CGFloat visibleBottom = contentTop + height;
+    if (visibleBottom > contentHeight) {
+      visibleBottom = contentHeight;
+    }
+    if (visibleBottom <= visibleTop) {
+      return;
+    }
+    first = static_cast<NSInteger>(floor(visibleTop / height));
+    last = static_cast<NSInteger>(floor((visibleBottom - 1) / height));
+    if (driver.index >= 0 && (driver.index < first || driver.index > last)) {
+      PAGXStrip* holder = [self stripCoveringFirst:first last:last except:driver];
+      if (holder == nil) {
+        return;
+      }
+      NSInteger holderWindow = holder.index;
+      NSInteger driverWindow = driver.index;
+      [self assignStrip:driver index:holderWindow stripHeight:height contentHeight:contentHeight];
+      [self assignStrip:holder index:driverWindow stripHeight:height contentHeight:contentHeight];
+      [self releaseStrip:holder];
+    }
+  } else if (_tallMode && _tallStripHeight > 0 && _tallVisibleBottom > _tallVisibleTop) {
+    NSInteger rowCount = static_cast<NSInteger>(ceil(height / _tallStripHeight));
+    first = static_cast<NSInteger>(floor(_tallVisibleTop / _tallStripHeight));
+    last = static_cast<NSInteger>(floor((_tallVisibleBottom - 1) / _tallStripHeight));
+    if (last > rowCount - 1) {
+      last = rowCount - 1;
+    }
+    if (driver.index >= 0 && (driver.index < first || driver.index > last)) {
+      PAGXStrip* holder = [self stripCoveringFirst:first last:last except:driver];
+      if (holder == nil) {
+        return;
+      }
+      NSInteger holderRow = holder.index;
+      NSInteger holderColumn = holder.column;
+      NSInteger driverRow = driver.index;
+      NSInteger driverColumn = driver.column;
+      [self assignTallStrip:driver row:holderRow column:holderColumn];
+      [self assignTallStrip:holder row:driverRow column:driverColumn];
+      [self releaseStrip:holder];
+    }
+  } else {
+    return;
+  }
+  for (PAGXStrip* strip in _strips) {
+    if (strip.index < 0 || strip.released) {
+      continue;
+    }
+    if (strip.index >= first && strip.index <= last) {
+      continue;
+    }
+    [self releaseStrip:strip];
+  }
+}
+
+- (PAGXStrip*)stripCoveringFirst:(NSInteger)first last:(NSInteger)last except:(PAGXStrip*)excluded {
+  for (PAGXStrip* strip in _strips) {
+    if (strip == excluded) {
+      continue;
+    }
+    if (strip.index >= first && strip.index <= last) {
+      return strip;
+    }
+  }
+  return nil;
+}
+
+// Gives up the render surface of a strip while it keeps its window, so that the strip shows the
+// fallback image until its window becomes visible again and it is attached once more.
+- (void)releaseStrip:(PAGXStrip*)strip {
+  strip.released = YES;
+  strip.ready = NO;
+  strip.coverView.hidden = NO;
+  [strip.coverView setNeedsDisplay];
+  [self detachStrip:strip];
 }
 
 - (id<CAMetalDrawable>)testLastDrawable {
@@ -2084,6 +2284,7 @@ static NSNumber* _testFreezeProgress = nil;
     info.frame = strip.renderView.frame;
     info.ready = strip.ready;
     info.covered = !strip.coverView.hidden;
+    info.released = strip.released;
     info.drawable = ((PAGXViewMetalLayer*)strip.renderView.layer).lastDrawable;
     [result addObject:info];
   }

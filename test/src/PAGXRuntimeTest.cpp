@@ -17,8 +17,12 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "pagx/PAGAnimation.h"
+#include "pagx/PAGImporter.h"
+#include "pagx/PAGLayer.h"
 #include "pagx/PAGScene.h"
 #include "pagx/PAGSurface.h"
+#include "pagx/PAGViewModel.h"
+#include "pagx/PAGViewModelValueBoolean.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/nodes/Animation.h"
 #include "pagx/nodes/AnimationObject.h"
@@ -32,9 +36,12 @@
 #include "pagx/runtime/Drawable.h"
 #include "pagx/runtime/KeyframeEvaluator.h"
 #include "pagx/runtime/KeyframeEvaluatorImpl.h"
+#include "pagx/runtime/SlotVisibilityTracker.h"
 #include "pagx/tgfx.h"
+#include "pagx/types/LayerRole.h"
 #include "tgfx/gpu/Context.h"
 #include "utils/Baseline.h"
+#include "utils/ProjectPath.h"
 #include "utils/TestUtils.h"
 
 #ifdef TGFX_USE_OPENGL
@@ -1004,6 +1011,93 @@ PAGX_TEST(PAGXRuntimeTest, PlaybackPositionSeekEndConsistency) {
   // while the progress bar sits at period.
   EXPECT_EQ(pingPong.animation->playbackPosition(), 2 * D);
   EXPECT_EQ(pingPong.animation->currentTime(), 0);
+}
+
+/**
+ * Test case: the slot visibility tracker reports every slot layer once and after that only the
+ * layers whose visibility changed.
+ */
+PAGX_TEST(PAGXRuntimeTest, SlotVisibilityTrackerReportsChanges) {
+  auto document = pagx::PAGImporter::LoadFromPAG(
+      ProjectPath::Absolute("resources/pagx/pagxview/slot_visibility.pag"));
+  ASSERT_TRUE(document != nullptr);
+  auto scene = pagx::PAGScene::Make(document);
+  ASSERT_TRUE(scene != nullptr);
+  auto slots = scene->getLayersByRole(pagx::LayerRole::Slot);
+  ASSERT_EQ(1u, slots.size());
+  EXPECT_EQ("slot_redeemInput", slots[0]->id());
+
+  pagx::SlotVisibilityTracker tracker = {};
+  std::vector<pagx::SlotVisibilityChange> changes = {};
+  EXPECT_TRUE(tracker.collectChanges(scene.get(), &changes));
+  ASSERT_EQ(1u, changes.size());
+  EXPECT_EQ("slot_redeemInput", changes[0].layerId);
+  EXPECT_TRUE(changes[0].visible);
+
+  changes.clear();
+  EXPECT_FALSE(tracker.collectChanges(scene.get(), &changes));
+  EXPECT_TRUE(changes.empty());
+
+  slots[0]->setVisible(false);
+  EXPECT_TRUE(tracker.collectChanges(scene.get(), &changes));
+  ASSERT_EQ(1u, changes.size());
+  EXPECT_EQ("slot_redeemInput", changes[0].layerId);
+  EXPECT_FALSE(changes[0].visible);
+
+  changes.clear();
+  tracker.reset();
+  EXPECT_TRUE(tracker.collectChanges(scene.get(), &changes));
+  ASSERT_EQ(1u, changes.size());
+  EXPECT_FALSE(changes[0].visible);
+
+  changes.clear();
+  EXPECT_FALSE(tracker.collectChanges(nullptr, &changes));
+  EXPECT_TRUE(changes.empty());
+}
+
+/**
+ * Test case: a slot layer hidden by a ViewModel data bind is reported by the next sample the host
+ * takes after it drew the frame.
+ */
+PAGX_TEST(PAGXRuntimeTest, SlotVisibilityTrackerFollowsViewModel) {
+  auto document = pagx::PAGImporter::LoadFromPAG(
+      ProjectPath::Absolute("resources/pagx/pagxview/slot_visibility.pag"));
+  ASSERT_TRUE(document != nullptr);
+  auto scene = pagx::PAGScene::Make(document);
+  ASSERT_TRUE(scene != nullptr);
+  auto surface = pagx::PAGSurface::MakeOffscreen(375, 200);
+  ASSERT_TRUE(surface != nullptr);
+  auto viewModel = scene->viewModel();
+  ASSERT_TRUE(viewModel != nullptr);
+  auto showSlot = viewModel->propertyBoolean("showSlot");
+  ASSERT_TRUE(showSlot != nullptr);
+
+  pagx::SlotVisibilityTracker tracker = {};
+  std::vector<pagx::SlotVisibilityChange> changes = {};
+  ASSERT_TRUE(scene->draw(surface));
+  EXPECT_TRUE(tracker.collectChanges(scene.get(), &changes));
+  ASSERT_EQ(1u, changes.size());
+  EXPECT_TRUE(changes[0].visible);
+
+  showSlot->value(false);
+  ASSERT_TRUE(scene->draw(surface));
+  changes.clear();
+  EXPECT_TRUE(tracker.collectChanges(scene.get(), &changes));
+  ASSERT_EQ(1u, changes.size());
+  EXPECT_EQ("slot_redeemInput", changes[0].layerId);
+  EXPECT_FALSE(changes[0].visible);
+
+  // A frame that changes nothing reports nothing.
+  ASSERT_TRUE(scene->draw(surface));
+  changes.clear();
+  EXPECT_FALSE(tracker.collectChanges(scene.get(), &changes));
+  EXPECT_TRUE(changes.empty());
+
+  showSlot->value(true);
+  ASSERT_TRUE(scene->draw(surface));
+  EXPECT_TRUE(tracker.collectChanges(scene.get(), &changes));
+  ASSERT_EQ(1u, changes.size());
+  EXPECT_TRUE(changes[0].visible);
 }
 
 }  // namespace pag

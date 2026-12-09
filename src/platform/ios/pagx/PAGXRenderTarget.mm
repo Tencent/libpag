@@ -36,6 +36,7 @@
 #include "pagx/PAGTimeline.h"
 #include "pagx/runtime/Drawable.h"
 #include "pagx/runtime/PlaybackController.h"
+#include "pagx/runtime/SlotVisibilityTracker.h"
 
 #ifdef TGFX_USE_METAL
 #include "platform/cocoa/pagx/MetalLayerDrawable.h"
@@ -108,7 +109,9 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block,
   void (^_firstFrameHandler)(void);
   void (^_drawHandler)(void);
   void (^_playbackEndHandler)(void);
+  void (^_slotVisibilityHandler)(NSDictionary<NSString*, NSNumber*>*);
   pagx::PlaybackController _playback;
+  pagx::SlotVisibilityTracker _slotVisibility;
   NSHashTable<PAGXRenderTarget*>* _siblingTargets;
   __weak PAGXRenderTarget* _driver;
   std::atomic<NSInteger> _drawCount;
@@ -646,6 +649,11 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block,
   _drawHandler = [handler copy];
 }
 
+- (void)setSlotVisibilityHandler:
+    (nullable void (^)(NSDictionary<NSString*, NSNumber*>* changes))handler {
+  _slotVisibilityHandler = [handler copy];
+}
+
 - (void)releaseTarget {
   [self detach];
   PAGXScene* sceneWrapper = _sceneWrapper;
@@ -656,6 +664,7 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block,
     self->_scene = nullptr;
     self->_firstFrameHandler = nil;
     self->_drawHandler = nil;
+    self->_slotVisibilityHandler = nil;
     [self->_siblingTargets removeAllObjects];
   };
   if (pagx::PAGXRuntime::Get().isRenderQueue()) {
@@ -742,6 +751,26 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block,
     auto handler = _firstFrameHandler;
     if (handler != nil) {
       dispatch_async(dispatch_get_main_queue(), handler);
+    }
+  }
+  // Only the target that advances the scene samples the slot layers, so that several windows of
+  // one scene report a change once.
+  if (_advances) {
+    std::vector<pagx::SlotVisibilityChange> changes = {};
+    if (_slotVisibility.collectChanges(_scene.get(), &changes)) {
+      auto handler = _slotVisibilityHandler;
+      if (handler != nil) {
+        NSMutableDictionary<NSString*, NSNumber*>* result = [NSMutableDictionary dictionary];
+        for (const auto& change : changes) {
+          NSString* layerId = [NSString stringWithUTF8String:change.layerId.c_str()];
+          if (layerId != nil) {
+            result[layerId] = @(change.visible);
+          }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+          handler(result);
+        });
+      }
     }
   }
 }

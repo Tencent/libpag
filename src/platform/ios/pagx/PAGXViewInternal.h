@@ -38,6 +38,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic) BOOL ready;
 /// YES while the fallback image covers the strip because its redraw is still pending.
 @property(nonatomic) BOOL covered;
+/// YES while the strip gave up its render surface under memory pressure.
+@property(nonatomic) BOOL released;
 /// The last drawable handed to the renderer for this strip.
 @property(nonatomic, strong, nullable) id<CAMetalDrawable> drawable;
 @end
