@@ -468,6 +468,10 @@ destinationBytesPerImage:width * height * 4];
   NSMutableArray<PAGXTestMetalLayer*>* layers = [NSMutableArray arrayWithCapacity:total];
   NSMutableArray<XCTestExpectation*>* expectations = [NSMutableArray arrayWithCapacity:total];
   uint64_t before = CurrentFootprint();
+  // Earlier cases in this class may have replaced the shared device, so compare against the counts
+  // this case starts with instead of the totals of the process.
+  NSInteger createdBefore = [PAGXRenderTarget createdDeviceCount];
+  NSInteger attachedBefore = [PAGXRenderTarget attachedWindowCount];
   for (int i = 0; i < total; i++) {
     BOOL small = i < smallCount;
     auto layer = [self makeLayer:small ? CGSizeMake(22, 22) : CGSizeMake(375, 200)];
@@ -483,8 +487,10 @@ destinationBytesPerImage:width * height * 4];
     [expectations addObject:firstFrame];
   }
   [self waitForExpectations:expectations timeout:30];
-  XCTAssertEqual([PAGXRenderTarget createdDeviceCount], static_cast<NSInteger>(1));
-  XCTAssertEqual([PAGXRenderTarget attachedWindowCount], static_cast<NSInteger>(total));
+  XCTAssertLessThanOrEqual([PAGXRenderTarget createdDeviceCount] - createdBefore,
+                            static_cast<NSInteger>(1), @"More than one shared device was created.");
+  XCTAssertEqual([PAGXRenderTarget attachedWindowCount] - attachedBefore,
+                 static_cast<NSInteger>(total), @"Not every window is attached.");
 
   uint64_t after = CurrentFootprint();
   auto delta = after > before ? after - before : 0;
@@ -539,6 +545,92 @@ destinationBytesPerImage:width * height * 4];
               actual:windowPixels
                width:TestWidth
               height:TestHeight];
+  [target releaseTarget];
+}
+
+/**
+ * Covers a memory warning on a target that is not visible: the window surface is released while the
+ * scene stays loaded, and the surface is rebuilt once the target is visible again without
+ * reporting a second first frame.
+ */
+- (void)testMemoryWarningInvisibleTarget {
+  auto scene = [self loadScene];
+  auto layer = [self makeLayer:CGSizeMake(TestWidth, TestHeight)];
+  auto target = [[PAGXRenderTarget alloc] initWithScene:scene];
+  XCTAssertNotNil(target);
+
+  __block NSInteger firstFrames = 0;
+  auto firstFrame = [self expectationWithDescription:@"first frame"];
+  [target setFirstFrameHandler:^{
+    firstFrames++;
+    [firstFrame fulfill];
+  }];
+  [target attachMetalLayer:layer];
+  [self waitForExpectations:@[firstFrame] timeout:5];
+  [self waitForDrawable:layer width:TestWidth];
+
+  NSInteger attachedBefore = [PAGXRenderTarget attachedWindowCount];
+  NSInteger drawsBefore = target.drawCount;
+
+  [target setVisible:NO];
+  [PAGXRenderTarget trimMemory];
+  XCTAssertEqual([PAGXRenderTarget attachedWindowCount], attachedBefore - 1,
+                 @"The window surface of the invisible target was not released.");
+
+  // The scene stays loaded: offscreen rendering and the blocking queries still work.
+  auto kept = [self snapshotPixels:[target snapshotWithSize:CGSizeMake(TestWidth, TestHeight)]];
+  XCTAssertNotNil(kept);
+  [self assertPixels:kept width:TestWidth x:20 y:20 r:255 g:0 b:0 a:255];
+  auto hit = [target hitTestHotspotAtPoint:CGPointMake(20, 140)];
+  XCTAssertNotNil(hit);
+  XCTAssertEqualObjects(hit.layerId, @"buttonHotspot");
+  [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.3]];
+  XCTAssertEqual(target.drawCount, drawsBefore, @"The released target kept drawing.");
+
+  layer.drawableCount = 0;
+  [target setVisible:YES];
+  [self waitForDrawableCount:layer minimum:1 timeout:5];
+  [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.3]];
+  XCTAssertEqual([PAGXRenderTarget attachedWindowCount], attachedBefore,
+                 @"The window surface was not rebuilt.");
+  XCTAssertGreaterThan(target.drawCount, drawsBefore, @"The rebuilt window did not draw.");
+  XCTAssertEqual(firstFrames, static_cast<NSInteger>(1), @"The first frame was reported twice.");
+
+  auto expected = [self snapshotPixels:[target snapshotWithSize:CGSizeMake(TestWidth, TestHeight)]];
+  XCTAssertNotNil(expected);
+  auto windowPixels = [self readPixels:layer];
+  XCTAssertNotNil(windowPixels);
+  [self assertPixels:expected actual:windowPixels width:TestWidth height:TestHeight];
+  [target releaseTarget];
+}
+
+/**
+ * Covers a memory warning on a target that is visible: its window surface stays attached and it
+ * keeps drawing.
+ */
+- (void)testMemoryWarningVisibleTarget {
+  auto scene = [self loadScene];
+  auto layer = [self makeLayer:CGSizeMake(TestWidth, TestHeight)];
+  auto target = [[PAGXRenderTarget alloc] initWithScene:scene];
+  XCTAssertNotNil(target);
+
+  auto firstFrame = [self expectationWithDescription:@"first frame"];
+  [target setFirstFrameHandler:^{
+    [firstFrame fulfill];
+  }];
+  [target attachMetalLayer:layer];
+  [self waitForExpectations:@[firstFrame] timeout:5];
+  [self waitForDrawable:layer width:TestWidth];
+
+  NSInteger attachedBefore = [PAGXRenderTarget attachedWindowCount];
+  [PAGXRenderTarget trimMemory];
+  [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.2]];
+  XCTAssertEqual([PAGXRenderTarget attachedWindowCount], attachedBefore,
+                 @"The window surface of a visible target was released.");
+
+  layer.drawableCount = 0;
+  [target setDisplayZoom:1.0f offsetX:0 offsetY:0 renderMode:0];
+  [self waitForDrawableCount:layer minimum:1 timeout:5];
   [target releaseTarget];
 }
 

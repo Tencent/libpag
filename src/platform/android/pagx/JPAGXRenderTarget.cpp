@@ -63,6 +63,49 @@ PAGRenderMode ToRenderMode(int renderMode) {
 }
 
 /**
+ * Creates the window drawable and the window surface of the target from the given Android surface.
+ * Returns false after releasing everything it acquired when any step fails.
+ */
+bool AttachWindowSurface(JNIEnv* env, pagx::PAGXRenderTargetHandle* handle,
+                         jobject androidSurface) {
+  if (handle->drawable != nullptr) {
+    // A window surface that is still attached would leak its reference to the shared device.
+    handle->surface = nullptr;
+    handle->drawable = nullptr;
+    pagx::PAGXRuntime::Get().releaseDevice();
+  }
+  auto nativeWindow = ANativeWindow_fromSurface(env, androidSurface);
+  if (nativeWindow == nullptr) {
+    return false;
+  }
+  auto device = pagx::PAGXRuntime::Get().acquireDevice();
+  if (device == nullptr) {
+    ANativeWindow_release(nativeWindow);
+    LOGE("PAGXRenderTarget: failed to create the shared EGL device.");
+    return false;
+  }
+  auto drawable = pagx::WindowDrawable::MakeFrom(nativeWindow, device);
+  ANativeWindow_release(nativeWindow);
+  if (drawable == nullptr) {
+    pagx::PAGXRuntime::Get().releaseDevice();
+    LOGE("PAGXRenderTarget: failed to create the window drawable.");
+    return false;
+  }
+  drawable->updateSize();
+  auto surface = pagx::PAGSurface::MakeFrom(drawable);
+  if (surface == nullptr) {
+    pagx::PAGXRuntime::Get().releaseDevice();
+    LOGE("PAGXRenderTarget: failed to create the window surface.");
+    return false;
+  }
+  handle->surface = surface;
+  handle->drawable = drawable;
+  handle->needsDraw = true;
+  handle->drawPending = true;
+  return true;
+}
+
+/**
  * Writes the display state of the target into the scene. Several targets may draw the same scene
  * into different windows, so every draw and every query applies its own state first instead of
  * relying on whatever another target left behind.
@@ -138,35 +181,37 @@ PAG_API void JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeAttachSurface(
   if (width <= 0 || height <= 0) {
     return;
   }
-  auto nativeWindow = ANativeWindow_fromSurface(env, androidSurface);
-  if (nativeWindow == nullptr) {
+  if (!pagx::AttachWindowSurface(env, handle, androidSurface)) {
     return;
   }
-  auto device = pagx::PAGXRuntime::Get().acquireDevice();
-  if (device == nullptr) {
-    ANativeWindow_release(nativeWindow);
-    LOGE("PAGXRenderTarget: failed to create the shared EGL device.");
-    return;
-  }
-  auto drawable = pagx::WindowDrawable::MakeFrom(nativeWindow, device);
-  ANativeWindow_release(nativeWindow);
-  if (drawable == nullptr) {
-    pagx::PAGXRuntime::Get().releaseDevice();
-    LOGE("PAGXRenderTarget: failed to create the window drawable.");
-    return;
-  }
-  drawable->updateSize();
-  auto surface = pagx::PAGSurface::MakeFrom(drawable);
-  if (surface == nullptr) {
-    pagx::PAGXRuntime::Get().releaseDevice();
-    LOGE("PAGXRenderTarget: failed to create the window surface.");
-    return;
-  }
-  handle->surface = surface;
-  handle->drawable = drawable;
-  handle->needsDraw = true;
-  handle->drawPending = true;
   handle->firstFrameDelivered = false;
+}
+
+PAG_API void JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeReattachSurface(
+    JNIEnv* env, jclass, jlong nativeContext, jobject androidSurface, jint width, jint height) {
+  auto handle = reinterpret_cast<pagx::PAGXRenderTargetHandle*>(nativeContext);
+  if (handle == nullptr || handle->scene == nullptr || androidSurface == nullptr) {
+    return;
+  }
+  if (width <= 0 || height <= 0) {
+    return;
+  }
+  // The window surface was released by a memory warning, so the first frame stays delivered and
+  // the rebuilt surface does not report a second one.
+  pagx::AttachWindowSurface(env, handle, androidSurface);
+}
+
+PAG_API void JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeReleaseWindowSurface(
+    JNIEnv*, jclass, jlong nativeContext) {
+  auto handle = reinterpret_cast<pagx::PAGXRenderTargetHandle*>(nativeContext);
+  if (handle == nullptr || handle->drawable == nullptr) {
+    return;
+  }
+  // The scene and its values stay loaded, and the first frame stays delivered.
+  handle->surface = nullptr;
+  handle->drawable = nullptr;
+  handle->needsDraw = true;
+  pagx::PAGXRuntime::Get().releaseDevice();
 }
 
 PAG_API void JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeResize(JNIEnv*, jclass,

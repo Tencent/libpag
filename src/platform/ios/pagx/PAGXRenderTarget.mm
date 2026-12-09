@@ -43,6 +43,8 @@
 #include "tgfx/gpu/metal/MetalDevice.h"
 #endif
 
+@class PAGXRenderTarget;
+
 namespace {
 
 constexpr int64_t QueryTimeoutMilliseconds = 50;
@@ -75,9 +77,40 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block,
   return dispatch_semaphore_wait(semaphore, timeout) == 0;
 }
 
-}  // namespace
+NSHashTable<PAGXRenderTarget*>* AllTargets() {
+  static NSHashTable<PAGXRenderTarget*>* targets = nil;
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    targets = [NSHashTable weakObjectsHashTable];
+  });
+  return targets;
+}
 
-@class PAGXRenderTarget;
+void RegisterTarget(PAGXRenderTarget* target) {
+  if (target == nil) {
+    return;
+  }
+  @synchronized(AllTargets()) {
+    [AllTargets() addObject:target];
+  }
+}
+
+void UnregisterTarget(PAGXRenderTarget* target) {
+  if (target == nil) {
+    return;
+  }
+  @synchronized(AllTargets()) {
+    [AllTargets() removeObject:target];
+  }
+}
+
+NSArray<PAGXRenderTarget*>* AllTargetsSnapshot() {
+  @synchronized(AllTargets()) {
+    return AllTargets().allObjects;
+  }
+}
+
+}  // namespace
 
 @interface PAGXDisplayLinkProxy : NSObject
 @property(nonatomic, weak) PAGXRenderTarget* target;
@@ -96,6 +129,7 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block,
 - (void)asyncDraw;
 - (void)releaseWindowSurface;
 - (void)attachWindowSurface;
+- (void)releaseWindowSurfaceIfInvisible;
 @end
 
 @implementation PAGXRenderTarget {
@@ -125,6 +159,11 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block,
   BOOL _needsDraw;
   BOOL _drawPending;
   BOOL _firstFrameDelivered;
+  // Whether the view that owns this target is visible. A memory warning releases the window
+  // surface of a target that is not visible and keeps its scene.
+  BOOL _visible;
+  // Set while the window surface is released by a memory warning and waits to be rebuilt.
+  BOOL _windowReleased;
 }
 
 - (nullable instancetype)initWithScene:(PAGXScene*)scene {
@@ -144,6 +183,9 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block,
     _zoom = 1;
     _renderMode = 1;
     _siblingTargets = [NSHashTable weakObjectsHashTable];
+    _visible = YES;
+    _windowReleased = NO;
+    RegisterTarget(self);
     // An asset that declares a default timeline plays on its own; a static asset never asks for
     // frames. The view overrides this once the host calls play or pause.
     _playing = pagScene->getDefaultTimeline() != nullptr;
@@ -176,6 +218,9 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block,
 + (void)trimMemory {
   auto queue = pagx::PAGXRuntime::Get().renderQueue();
   auto trim = ^{
+    for (PAGXRenderTarget* target in AllTargetsSnapshot()) {
+      [target releaseWindowSurfaceIfInvisible];
+    }
     pagx::PAGXRuntime::Get().trimMemory();
   };
   if (pagx::PAGXRuntime::Get().isRenderQueue()) {
@@ -228,6 +273,31 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block,
   } else {
     dispatch_sync(queue, release);
   }
+}
+
+// Releases the window surface of a target that is not visible, keeping the scene and its values.
+// Must be called on the render queue.
+- (void)releaseWindowSurfaceIfInvisible {
+  if (_visible || _windowReleased || _drawable == nullptr) {
+    return;
+  }
+  _windowReleased = YES;
+  [self releaseWindowSurface];
+}
+
+// Tells the target whether the view that owns it is visible, and rebuilds the window surface a
+// memory warning released once the target is visible again. The rebuilt surface does not report a
+// second first frame.
+- (void)setVisible:(BOOL)visible {
+  auto queue = pagx::PAGXRuntime::Get().renderQueue();
+  dispatch_async(queue, ^{
+    self->_visible = visible;
+    if (!visible || !self->_windowReleased) {
+      return;
+    }
+    self->_windowReleased = NO;
+    [self attachWindowSurface];
+  });
 }
 
 // Rebuilds the window surface for the attached layer and draws the current state into it.
@@ -656,6 +726,7 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block,
 
 - (void)releaseTarget {
   [self detach];
+  UnregisterTarget(self);
   PAGXScene* sceneWrapper = _sceneWrapper;
   _sceneWrapper = nil;
   [sceneWrapper removeRenderTarget:self];
@@ -675,6 +746,7 @@ BOOL RunOnRenderQueueWithTimeout(dispatch_block_t block,
 }
 
 - (void)dealloc {
+  UnregisterTarget(self);
 #if TARGET_OS_IOS
   [[NSNotificationCenter defaultCenter] removeObserver:self];
 #endif

@@ -528,6 +528,7 @@ static NSNumber* _testFreezeProgress = nil;
       [weakSelf applySlotVisibilityChanges:changes];
     }];
   }
+  [self updateTargetVisibility];
   [self resolveSlotRects];
   [self refreshAccessibility];
   PAGXRenderTarget* driver = [self queryTarget];
@@ -577,6 +578,7 @@ static NSNumber* _testFreezeProgress = nil;
     [targets addObject:target];
   }
   [targets.firstObject setSiblingTargets:targets];
+  [self updateTargetVisibility];
   // Every strip is assigned again now that its target exists, so it shows the fallback image until
   // it has been drawn.
   for (PAGXStrip* strip in _strips) {
@@ -1094,6 +1096,7 @@ static NSNumber* _testFreezeProgress = nil;
       [weakSelf applySlotVisibilityChanges:changes];
     }];
     [target setRepeatCount:_repeatCount];
+    [self updateTargetVisibility];
   }
 }
 
@@ -1316,6 +1319,27 @@ static NSNumber* _testFreezeProgress = nil;
 - (void)didMoveToWindow {
   [super didMoveToWindow];
   [self updateObservedScrollView];
+  [self updateTargetVisibility];
+}
+
+- (void)setHidden:(BOOL)hidden {
+  [super setHidden:hidden];
+  [self updateTargetVisibility];
+}
+
+- (void)setAlpha:(CGFloat)alpha {
+  [super setAlpha:alpha];
+  [self updateTargetVisibility];
+}
+
+// Tells every render target whether the view is visible, so that a memory warning can release the
+// window surfaces of the targets that are not visible.
+- (void)updateTargetVisibility {
+  BOOL visible = self.window != nil && !self.hidden && self.alpha > 0;
+  [self.target setVisible:visible];
+  for (PAGXStrip* strip in _strips) {
+    [strip.target setVisible:visible];
+  }
 }
 
 - (void)updateObservedScrollView {

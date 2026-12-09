@@ -49,6 +49,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 @RunWith(AndroidJUnit4.class)
 public class PAGXBindingTest {
@@ -451,6 +452,121 @@ public class PAGXBindingTest {
         }
     }
 
+    /**
+     * Covers a memory warning on a target that is not visible: the window surface is released while
+     * the scene stays loaded, and the surface is rebuilt once the target is visible again without
+     * reporting a second first frame.
+     */
+    @Test
+    public void memory_warning_invisible_target() throws Exception {
+        PAGXScene scene = loadSample();
+        try (ActivityScenario<PAGXTestActivity> scenario =
+                 ActivityScenario.launch(PAGXTestActivity.class)) {
+            final CountDownLatch surfaceAvailable = new CountDownLatch(1);
+            final SurfaceTexture[] textureHolder = new SurfaceTexture[1];
+            TextureView textureView =
+                addTextureView(scenario, WIDTH, HEIGHT, surfaceAvailable, textureHolder);
+            assertTrue("SurfaceTexture is not available.",
+                surfaceAvailable.await(5, TimeUnit.SECONDS));
+
+            PAGXRenderTarget target = new PAGXRenderTarget(scene);
+            try {
+                final AtomicInteger firstFrames = new AtomicInteger();
+                CountDownLatch firstFrame = new CountDownLatch(1);
+                target.setFirstFrameListener(new Runnable() {
+                    @Override
+                    public void run() {
+                        firstFrames.incrementAndGet();
+                        firstFrame.countDown();
+                    }
+                });
+                target.attachSurfaceTexture(textureHolder[0], WIDTH, HEIGHT);
+                assertTrue("The first window frame was not drawn.",
+                    firstFrame.await(5, TimeUnit.SECONDS));
+
+                int[] before = PAGXRenderTarget.deviceStats();
+                int drawsBefore = target.drawnFrameCount();
+
+                target.setVisible(false);
+                PAGXRenderTarget.trimMemory();
+                assertTrue("The window surface of the invisible target was not released.",
+                    awaitAttachedWindowCount(before[1] - 1, 5000));
+
+                // The scene stays loaded: offscreen rendering and the blocking queries still work.
+                Bitmap kept = target.snapshot(WIDTH, HEIGHT);
+                assertNotNull(kept);
+                assertEquals(0xFFFF0000, kept.getPixel(20, 20));
+                PAGXRoleLayer hit = target.hitTestHotspot(20, 140);
+                assertNotNull(hit);
+                assertEquals("buttonHotspot", hit.id());
+                Thread.sleep(200);
+                assertEquals("The released target kept drawing.", drawsBefore,
+                    target.drawnFrameCount());
+
+                target.setVisible(true);
+                assertTrue("The window surface was not rebuilt.",
+                    awaitAttachedWindowCount(before[1], 5000));
+                assertTrue("The rebuilt window did not draw.",
+                    awaitDrawnFrameCount(target, drawsBefore + 1, 5000));
+                assertEquals("The first frame was reported twice.", 1, firstFrames.get());
+
+                Bitmap expected = target.snapshot(WIDTH, HEIGHT);
+                assertNotNull(expected);
+                Bitmap window = awaitMatch(textureView, expected, 5000);
+                assertNotNull(window);
+                assertEquals(0xFFFF0000, window.getPixel(20, 20));
+                assertEquals("An EGL error was left on the render thread.", EGL14.EGL_SUCCESS,
+                    awaitEglError());
+            } finally {
+                target.detachSurface();
+                target.release();
+            }
+        } finally {
+            scene.release();
+        }
+    }
+
+    /**
+     * Covers a memory warning on a target that is visible: its window surface stays attached and
+     * it keeps drawing.
+     */
+    @Test
+    public void memory_warning_visible_target() throws Exception {
+        PAGXScene scene = loadSample();
+        try (ActivityScenario<PAGXTestActivity> scenario =
+                 ActivityScenario.launch(PAGXTestActivity.class)) {
+            final CountDownLatch surfaceAvailable = new CountDownLatch(1);
+            final SurfaceTexture[] textureHolder = new SurfaceTexture[1];
+            addTextureView(scenario, WIDTH, HEIGHT, surfaceAvailable, textureHolder);
+            assertTrue("SurfaceTexture is not available.",
+                surfaceAvailable.await(5, TimeUnit.SECONDS));
+
+            PAGXRenderTarget target = new PAGXRenderTarget(scene);
+            try {
+                attachAndAwaitFirstFrame(target, textureHolder[0], WIDTH, HEIGHT);
+                int[] before = PAGXRenderTarget.deviceStats();
+                int drawsBefore = target.drawnFrameCount();
+
+                PAGXRenderTarget.trimMemory();
+                Thread.sleep(300);
+                int[] after = PAGXRenderTarget.deviceStats();
+                assertEquals("The window surface of a visible target was released.", before[1],
+                    after[1]);
+
+                target.resize(WIDTH, HEIGHT);
+                assertTrue("The visible target stopped drawing.",
+                    awaitDrawnFrameCount(target, drawsBefore + 1, 5000));
+                assertEquals("An EGL error was left on the render thread.", EGL14.EGL_SUCCESS,
+                    awaitEglError());
+            } finally {
+                target.detachSurface();
+                target.release();
+            }
+        } finally {
+            scene.release();
+        }
+    }
+
     private static void attachAndAwaitFirstFrame(final PAGXRenderTarget target,
                                                  final SurfaceTexture texture,
                                                  final int width, final int height)
@@ -477,6 +593,18 @@ public class PAGXBindingTest {
             Thread.sleep(20);
         }
         return target.drawnFrameCount() >= minimum;
+    }
+
+    private static boolean awaitAttachedWindowCount(int expected, long timeoutMs)
+        throws Exception {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            if (PAGXRenderTarget.deviceStats()[1] == expected) {
+                return true;
+            }
+            Thread.sleep(20);
+        }
+        return PAGXRenderTarget.deviceStats()[1] == expected;
     }
 
     private static int awaitEglError() throws Exception {

@@ -1285,6 +1285,7 @@ open class PAGXRenderView : ViewGroup {
 
     override fun onDetachedFromWindow() {
         viewTreeObserver.removeOnPreDrawListener(preDrawListener)
+        pushVisibility(false)
         if (!hasRetainedSurface) {
             detachTarget()
         }
@@ -1385,10 +1386,22 @@ open class PAGXRenderView : ViewGroup {
      */
     private fun updateVisibility() {
         val visible = windowVisible && aggregatedVisible && isAttachedToWindow
+        pushVisibility(visible)
         if (visible) {
             attachTarget()
         } else if (!hasRetainedSurface) {
             detachTarget()
+        }
+    }
+
+    /**
+     * Tells every render target whether the view is visible, so that a memory warning can release
+     * the window surfaces of the targets that are not visible.
+     */
+    private fun pushVisibility(visible: Boolean) {
+        target?.setVisible(visible)
+        for (strip in stripList) {
+            strip.target?.setVisible(visible)
         }
     }
 
@@ -1826,6 +1839,7 @@ open class PAGXRenderView : ViewGroup {
             applySlotVisibility(changes)
         })
         created.setRepeatCount(repeatCount)
+        created.setVisible(windowVisible && aggregatedVisible && isAttachedToWindow)
     }
 
     /**
@@ -1850,6 +1864,7 @@ open class PAGXRenderView : ViewGroup {
                 })
                 created.setRepeatCount(repeatCount)
             }
+            created.setVisible(windowVisible && aggregatedVisible && isAttachedToWindow)
         }
         // Every strip is assigned again now that its target exists, so it shows the fallback image
         // until it has been drawn.

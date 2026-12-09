@@ -53,6 +53,13 @@ PAG_API @interface PAGXRenderTarget : NSObject
  */
 - (void)detach;
 
+/**
+ * Tells the target whether the view that owns it is visible. A memory warning releases the window
+ * surface of a target that is not visible and keeps its scene; the surface is rebuilt when the
+ * target becomes visible again, without reporting a second first frame.
+ */
+- (void)setVisible:(BOOL)visible;
+
 - (void)setDisplayZoom:(float)zoom
                offsetX:(float)offsetX
                offsetY:(float)offsetY

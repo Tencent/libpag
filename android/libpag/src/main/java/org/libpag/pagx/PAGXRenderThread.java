@@ -129,6 +129,13 @@ final class PAGXRenderThread {
         });
     }
 
+    /**
+     * Returns the targets that are registered on the render thread. Must be called on that thread.
+     */
+    static PAGXRenderTarget[] registeredTargets() {
+        return targets.toArray(new PAGXRenderTarget[0]);
+    }
+
     static void unregisterTarget(final PAGXRenderTarget target) {
         post(new Runnable() {
             @Override

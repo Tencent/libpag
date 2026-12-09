@@ -43,6 +43,13 @@ public final class PAGXRenderTarget {
     private long nativeContext;
     private SurfaceTexture surfaceTexture;
     private Surface surface;
+    private int surfaceWidth = 0;
+    private int surfaceHeight = 0;
+    // Whether the view that owns this target is visible. A memory warning releases the window
+    // surface of a target that is not visible and keeps its scene.
+    private volatile boolean visible = true;
+    // Set while the window surface is released by a memory warning and waits to be rebuilt.
+    private volatile boolean windowReleased = false;
     private Runnable firstFrameListener;
     private Runnable drawListener;
     private Runnable playbackEndListener;
@@ -72,6 +79,9 @@ public final class PAGXRenderTarget {
         final Surface newSurface = new Surface(texture);
         surfaceTexture = texture;
         surface = newSurface;
+        surfaceWidth = width;
+        surfaceHeight = height;
+        windowReleased = false;
         PAGXRenderThread.post(new Runnable() {
             @Override
             public void run() {
@@ -82,6 +92,45 @@ public final class PAGXRenderTarget {
     }
 
     /**
+     * Tells the target whether the view that owns it is visible. A memory warning releases the
+     * window surface of a target that is not visible and keeps its scene; the surface is rebuilt
+     * when the target becomes visible again, without reporting a second first frame.
+     */
+    void setVisible(final boolean visible) {
+        this.visible = visible;
+        final long handle = nativeContext;
+        final Surface currentSurface = surface;
+        final int width = surfaceWidth;
+        final int height = surfaceHeight;
+        if (!visible || handle == 0 || currentSurface == null) {
+            return;
+        }
+        PAGXRenderThread.post(new Runnable() {
+            @Override
+            public void run() {
+                if (!windowReleased) {
+                    return;
+                }
+                windowReleased = false;
+                nativeReattachSurface(handle, currentSurface, width, height);
+                PAGXRenderThread.requestFrame();
+            }
+        });
+    }
+
+    /**
+     * Releases the window surface of a target that is not visible, keeping the scene. Must be
+     * called on the render thread.
+     */
+    private void releaseWindowSurfaceIfInvisible() {
+        if (visible || nativeContext == 0 || surface == null || windowReleased) {
+            return;
+        }
+        nativeReleaseWindowSurface(nativeContext);
+        windowReleased = true;
+    }
+
+    /**
      * Resizes the attached window. The next frame is drawn at the new size; content is not scaled.
      */
     void resize(final int width, final int height) {
@@ -89,6 +138,8 @@ public final class PAGXRenderTarget {
         if (handle == 0 || width <= 0 || height <= 0) {
             return;
         }
+        surfaceWidth = width;
+        surfaceHeight = height;
         final SurfaceTexture texture = surfaceTexture;
         if (texture != null) {
             texture.setDefaultBufferSize(width, height);
@@ -119,6 +170,7 @@ public final class PAGXRenderTarget {
             }
         }, SNAPSHOT_TIMEOUT_MS);
         PAGXRenderThread.postDelayed(RELEASE_IDLE_DEVICE, IDLE_DEVICE_TIMEOUT_MS);
+        windowReleased = false;
         if (surface != null) {
             surface.release();
             surface = null;
@@ -127,13 +179,16 @@ public final class PAGXRenderTarget {
     }
 
     /**
-     * Drops cached GPU resources. Called by PAGXView when the application is told about memory
-     * pressure.
+     * Releases the window surfaces of the targets that are not visible and drops cached GPU
+     * resources. Called by PAGXView when the application is told about memory pressure.
      */
     static void trimMemory() {
         PAGXRenderThread.post(new Runnable() {
             @Override
             public void run() {
+                for (PAGXRenderTarget target : PAGXRenderThread.registeredTargets()) {
+                    target.releaseWindowSurfaceIfInvisible();
+                }
                 nativeTrimMemory();
             }
         });
@@ -470,6 +525,7 @@ public final class PAGXRenderTarget {
             }
         });
         PAGXRenderThread.postDelayed(RELEASE_IDLE_DEVICE, IDLE_DEVICE_TIMEOUT_MS);
+        windowReleased = false;
         if (surface != null) {
             surface.release();
             surface = null;
@@ -565,6 +621,11 @@ public final class PAGXRenderTarget {
 
     private static native void nativeAttachSurface(long nativeContext, Surface surface, int width,
                                                   int height);
+
+    private static native void nativeReattachSurface(long nativeContext, Surface surface, int width,
+                                                     int height);
+
+    private static native void nativeReleaseWindowSurface(long nativeContext);
 
     private static native void nativeResize(long nativeContext, int width, int height);
 
