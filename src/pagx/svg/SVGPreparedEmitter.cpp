@@ -2587,6 +2587,22 @@ static bool NativeRunLines(const std::vector<NativeTextLine>& lines, size_t glyp
   return !covered->empty();
 }
 
+// Native output emits one <text> per authored line. Wrapped text (TextBox width) produces
+// several baselines without newline characters, so the authored string cannot be split safely.
+// Keep those runs on the fidelity path until native multi-line layout is implemented.
+static bool HasMultipleTextBaselines(const Text* text) {
+  if (text == nullptr || text->glyphRuns.size() < 2) {
+    return false;
+  }
+  const float baseline = text->glyphRuns.front()->y;
+  for (const auto* run : text->glyphRuns) {
+    if (run != nullptr && std::fabs(run->y - baseline) > 0.5f) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool SVGPreparedEmitter::canEmitNativeText(const tgfx::VectorDrawOp& op, size_t paintIndex,
                                            size_t glyphIndex, const tgfx::GlyphRun& run) const {
   TextGlyphParams state = {};
@@ -2600,6 +2616,9 @@ bool SVGPreparedEmitter::canEmitNativeText(const tgfx::VectorDrawOp& op, size_t 
     return false;
   }
   if (authored == nullptr || authored->fontFamily.empty()) {
+    return false;
+  }
+  if (HasMultipleTextBaselines(authored)) {
     return false;
   }
   const auto& paint = op.paints[paintIndex];
