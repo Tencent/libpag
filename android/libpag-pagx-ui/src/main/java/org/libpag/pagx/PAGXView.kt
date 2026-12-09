@@ -349,6 +349,16 @@ class PAGXView @JvmOverloads constructor(
     }
 
     override fun onStructureChanged() {
+        // A slot view placed before the spec was set was added to the view itself, because the
+        // scroll container did not exist yet. It has to follow the container the island ended up
+        // with, otherwise it never scrolls with the content.
+        val slotParent = contentView ?: this
+        for (view in slotViews.values) {
+            if (view.parent !== slotParent) {
+                (view.parent as? ViewGroup)?.removeView(view)
+                slotParent.addView(view)
+            }
+        }
         // The hotspot nodes of a scroll island are reported in content coordinates, so the host
         // that exposes them lives inside the content view.
         val hostParent = contentView ?: this

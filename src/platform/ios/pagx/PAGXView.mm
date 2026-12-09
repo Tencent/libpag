@@ -437,6 +437,17 @@ static NSNumber* _testFreezeProgress = nil;
     [self addSubview:_renderView];
   }
   _renderView.hidden = wantsScroll;
+  // A slot view placed before the spec was set was added to the view itself, because the scroll
+  // container did not exist yet. It has to follow the container the island ended up with,
+  // otherwise it never scrolls with the content.
+  UIView* slotParent = _contentView != nil ? _contentView : self;
+  for (NSString* name in self.slotViews) {
+    UIView* view = self.slotViews[name];
+    if (view.superview != slotParent) {
+      [view removeFromSuperview];
+      [slotParent addSubview:view];
+    }
+  }
 }
 
 - (void)setSpec:(PAGXSpec*)spec {

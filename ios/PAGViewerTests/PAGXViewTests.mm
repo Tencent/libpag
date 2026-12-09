@@ -1397,6 +1397,34 @@ PAGXTheme* ThemeForTraits(UITraitCollection* traits) {
   [self assertMarkerSlotDistance:[self awaitStrip:1 inView:view] index:1 slotView:slotView];
 }
 
+// Covers a slot view that is placed before the spec is set. The scroll container does not exist yet
+// at that point, so the view has to move into the content view once the structure is built,
+// otherwise it never follows the content.
+- (void)testSlotBeforeSpec {
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, ScrollWidth, ScrollViewHeight)];
+  view.contentScaleFactor = 1;
+  UIView* slotView = [[UIView alloc] initWithFrame:CGRectZero];
+  slotView.backgroundColor = [UIColor blackColor];
+  [view setSlotView:slotView forName:ScrollSlotName];
+  view.spec = [self scrollSpec];
+  XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+  view.onFirstFrame = ^{
+    [firstFrame fulfill];
+  };
+  [self.hostView addSubview:view];
+  [self waitForExpectations:@[ firstFrame ] timeout:10];
+
+  // The slot view has to live inside the content view of the scroll container, so that scrolling
+  // moves it on screen together with the content.
+  XCTAssertEqualObjects(view.scrollView.subviews.firstObject, slotView.superview);
+  CGRect onScreen = [slotView convertRect:slotView.bounds toView:view];
+  XCTAssertEqualWithAccuracy(onScreen.origin.y, ScrollSlotY, 1.0);
+  view.scrollView.contentOffset = CGPointMake(0, 700);
+  onScreen = [slotView convertRect:slotView.bounds toView:view];
+  XCTAssertEqualWithAccuracy(onScreen.origin.y, ScrollSlotY - 700, 1.0);
+  [self assertMarkerSlotDistance:[self awaitStrip:1 inView:view] index:1 slotView:slotView];
+}
+
 - (void)testStripSeam {
   PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, ScrollWidth, ScrollViewHeight)];
   view.contentScaleFactor = 1;

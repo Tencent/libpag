@@ -1171,6 +1171,48 @@ class PAGXViewTest {
         }
     }
 
+    /**
+     * Covers a slot view that is placed before the spec is set. The scroll container does not exist
+     * yet at that point, so the view has to move into the content view once the structure is built,
+     * otherwise it stays at the origin of the island and never follows the content.
+     */
+    @Test
+    fun slot_before_spec() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val firstFrame = CountDownLatch(1)
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            var view: PAGXView? = null
+            var slotView: View? = null
+            scenario.onActivity { activity ->
+                val pagxView = PAGXView(viewContext)
+                val slot = View(viewContext)
+                slot.setBackgroundColor(SLOT_VIEW_COLOR)
+                pagxView.setSlotView(SCROLL_SLOT_NAME, slot)
+                pagxView.setSpec(scrollSpec())
+                pagxView.setOnFirstFrameListener { firstFrame.countDown() }
+                activity.content.addView(
+                    pagxView,
+                    FrameLayout.LayoutParams(SCROLL_WIDTH, SCROLL_VIEW_HEIGHT)
+                )
+                view = pagxView
+                slotView = slot
+            }
+            assertTrue("The first frame was not drawn.", firstFrame.await(10, TimeUnit.SECONDS))
+            assertSlotRect(
+                slotView!!, SCROLL_SLOT_X, SCROLL_SLOT_Y, SCROLL_SLOT_WIDTH, SCROLL_SLOT_HEIGHT
+            )
+            // The slot view has to scroll with the content, which only happens when it lives inside
+            // the content view of the scroll container.
+            instrumentation.runOnMainSync { view!!.scrollContentTo(700) }
+            assertEquals(700, awaitContentScrollY(view!!, 700))
+            assertSlotRect(
+                slotView!!, SCROLL_SLOT_X, SCROLL_SLOT_Y, SCROLL_SLOT_WIDTH, SCROLL_SLOT_HEIGHT
+            )
+            assertMarkerSlotDistance(awaitStripBitmap(view!!, 1), 1, slotView!!)
+        }
+    }
+
     @Test
     fun strip_seam() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
