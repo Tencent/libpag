@@ -1,0 +1,38 @@
+<pagx width="320" height="300">
+  <Layer id="cutLayer" width="320" height="40">
+    <TextBox id="cutBox" left="10" top="6" width="130" wordWrap="false" overflow="ellipsis">
+      <Text id="cut" text="CutAlpha Bravo Charlie Delta Echo" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="narrowLayer" top="40" width="320" height="40">
+    <TextBox id="narrowBox" left="10" top="6" width="10" wordWrap="false" overflow="ellipsis">
+      <Text id="narrow" text="NarrowFoxtrot Golf Hotel India" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="visibleLayer" top="80" width="320" height="40">
+    <TextBox id="visibleBox" left="10" top="6" width="320" wordWrap="false">
+      <Text id="visible" text="VisibleJuliet Kilo Lima" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="linesLayer" top="120" width="320" height="100">
+    <TextBox id="linesBox" left="10" top="6" width="130" wordWrap="false" overflow="ellipsis">
+      <Text id="lines" text="LinesMike November Oscar&#10;Papa&#10;Quebec Romeo Sierra Tango" fontFamily="Noto Sans SC" fontSize="20"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="richLayer" top="220" width="320" height="60">
+    <TextBox id="richBox" left="10" top="6" width="200" wordWrap="false" overflow="ellipsis">
+      <Group>
+        <Text id="richLabel" text="Label " fontFamily="Noto Sans SC" fontSize="16"/>
+        <Fill color="#6B7280"/>
+      </Group>
+      <Group>
+        <Text id="richValue" text="ValueUniform Victor Whiskey" fontFamily="Noto Sans SC" fontSize="28"/>
+        <Fill color="#DC2626"/>
+      </Group>
+    </TextBox>
+  </Layer>
+</pagx>

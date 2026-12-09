@@ -2597,8 +2597,8 @@ static size_t FindLastNonEmptyLineIndex(const std::string& text,
   size_t lastLineIndex = 0;
   for (size_t li = 0; li < lines.size(); ++li) {
     const auto& info = lines[li];
-    if (info.byteStart < info.byteEnd &&
-        info.byteEnd - info.byteStart <= text.size() - info.byteStart) {
+    if (info.endsWithEllipsis || (info.byteStart < info.byteEnd &&
+                                  info.byteEnd - info.byteStart <= text.size() - info.byteStart)) {
       lastLineIndex = li;
     }
   }
@@ -2749,11 +2749,13 @@ void SVGWriter::writeTextWithLayout(SVGBuilder& out, const Text* text, const Fil
 
   for (size_t lineIdx = 0; lineIdx < lines->size(); ++lineIdx) {
     auto& lineInfo = (*lines)[lineIdx];
-    if (lineInfo.byteStart >= lineInfo.byteEnd) {
-      continue;
+    std::string lineText = {};
+    if (lineInfo.byteStart < lineInfo.byteEnd) {
+      lineText = text->text.substr(lineInfo.byteStart, lineInfo.byteEnd - lineInfo.byteStart);
     }
-    std::string lineText =
-        text->text.substr(lineInfo.byteStart, lineInfo.byteEnd - lineInfo.byteStart);
+    if (lineInfo.endsWithEllipsis) {
+      lineText += "…";
+    }
     if (lineText.empty()) {
       continue;
     }
@@ -2796,6 +2798,7 @@ struct SVGLineEntry {
   float lineWidth = 0;
   uint32_t byteStart = 0;
   uint32_t byteEnd = 0;
+  bool endsWithEllipsis = false;
 };
 
 }  // namespace
@@ -2835,10 +2838,11 @@ void SVGWriter::writeTextBoxGroup(SVGBuilder& out, const TextBox* textBox,
         break;
       }
       for (const auto& li : *lines) {
-        if (li.byteStart >= li.byteEnd) {
+        if (li.byteStart >= li.byteEnd && !li.endsWithEllipsis) {
           continue;
         }
-        lineEntries.push_back({i, li.baselineY, li.lineWidth, li.byteStart, li.byteEnd});
+        lineEntries.push_back(
+            {i, li.baselineY, li.lineWidth, li.byteStart, li.byteEnd, li.endsWithEllipsis});
       }
     }
     if (useLineLayout && lineEntries.empty()) {
@@ -2930,8 +2934,13 @@ void SVGWriter::writeTextBoxGroup(SVGBuilder& out, const TextBox* textBox,
       const auto& run = runs[entry.runIndex];
       const Fill* effectiveFill = run.fill ? run.fill : topLevelFs.fill;
       const Stroke* effectiveStroke = run.stroke ? run.stroke : topLevelFs.stroke;
-      std::string lineText =
-          run.text->text.substr(entry.byteStart, entry.byteEnd - entry.byteStart);
+      std::string lineText = {};
+      if (entry.byteStart < entry.byteEnd) {
+        lineText = run.text->text.substr(entry.byteStart, entry.byteEnd - entry.byteStart);
+      }
+      if (entry.endsWithEllipsis) {
+        lineText += "…";
+      }
       if (lineText.empty()) {
         ++i;
         continue;

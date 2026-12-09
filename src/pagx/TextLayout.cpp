@@ -1107,8 +1107,14 @@ class TextLayoutContext {
   void RecordPerTextLineMetadata(const LineInfo& line, float baselineY, float xOffset,
                                  float lineWidth, TextLayoutResult& result) {
     std::unordered_map<Text*, std::pair<uint32_t, uint32_t>> perTextClusterRange;
+    // The Text whose style the ellipsis takes, which is not always the one that kept text.
+    Text* ellipsisText = nullptr;
     for (auto& g : line.glyphs) {
-      if (g.unichar == '\n' || g.unichar == '\t' || g.sourceText == nullptr || g.isEllipsis) {
+      if (g.isEllipsis) {
+        ellipsisText = g.sourceText;
+        continue;
+      }
+      if (g.unichar == '\n' || g.unichar == '\t' || g.sourceText == nullptr) {
         continue;
       }
       auto rangeIt = perTextClusterRange.find(g.sourceText);
@@ -1133,7 +1139,20 @@ class TextLayoutContext {
       lineInfo.lineWidth = lineWidth;
       lineInfo.byteStart = range.first;
       lineInfo.byteEnd = byteEnd;
+      lineInfo.endsWithEllipsis = text == ellipsisText;
       result.textLines[text].push_back(lineInfo);
+    }
+    if (ellipsisText != nullptr &&
+        perTextClusterRange.find(ellipsisText) == perTextClusterRange.end()) {
+      // The line kept none of its text, so it has no byte range of its own. Record it anyway, or
+      // writers that fall back to the whole string when a Text has no lines would write text the
+      // ellipsis replaced.
+      TextLayoutLineInfo lineInfo = {};
+      lineInfo.baselineY = baselineY;
+      lineInfo.startX = xOffset;
+      lineInfo.lineWidth = lineWidth;
+      lineInfo.endsWithEllipsis = true;
+      result.textLines[ellipsisText].push_back(lineInfo);
     }
   }
 

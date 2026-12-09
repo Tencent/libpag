@@ -23,6 +23,7 @@
 #include <iterator>
 #include <map>
 #include <sstream>
+#include <unordered_map>
 #include "base/PAGTest.h"
 #include "cli/CommandRender.h"
 #include "cli/CommandVerify.h"
@@ -37,6 +38,8 @@
 #include "pagx/PAGXDocument.h"
 #include "pagx/PAGXExporter.h"
 #include "pagx/PAGXImporter.h"
+#include "pagx/PPTExporter.h"
+#include "pagx/SVGExporter.h"
 #include "pagx/TextLayout.h"
 #include "pagx/nodes/Layer.h"
 #include "pagx/nodes/Text.h"
@@ -52,6 +55,7 @@
 #include "utils/PAGXTestUtils.h"
 #include "utils/ProjectPath.h"
 #include "utils/TestDir.h"
+#include "utils/ZipTestUtils.h"
 
 namespace pag {
 
@@ -1637,5 +1641,132 @@ PAGX_TEST(PAGXTextEllipsisTest, html_export) {
   EXPECT_EQ(CSSValue(richMiddleInner, "display"), "-webkit-box") << Describe(richMiddleInner);
   EXPECT_EQ(CSSValue(richMiddleInner, "-webkit-line-clamp"), "2") << Describe(richMiddleInner);
 }
+
+// The character data of every element with the given tag, in document order.
+static std::vector<std::string> ElementTexts(const std::string& xml, const std::string& tag) {
+  std::vector<std::string> texts = {};
+  const std::string open = "<" + tag;
+  const std::string close = "</" + tag + ">";
+  size_t pos = 0;
+  while ((pos = xml.find(open, pos)) != std::string::npos) {
+    auto afterTag = pos + open.size();
+    if (afterTag < xml.size() && xml[afterTag] != '>' && xml[afterTag] != ' ') {
+      pos = afterTag;
+      continue;
+    }
+    auto start = xml.find('>', pos);
+    if (start == std::string::npos) {
+      break;
+    }
+    auto end = xml.find(close, start);
+    if (end == std::string::npos) {
+      break;
+    }
+    texts.push_back(xml.substr(start + 1, end - start - 1));
+    pos = end + close.size();
+  }
+  return texts;
+}
+
+// The element text that holds the given marker, or an empty string when no element does.
+static std::string ElementTextWith(const std::vector<std::string>& texts,
+                                   const std::string& marker) {
+  for (const auto& text : texts) {
+    if (text.find(marker) != std::string::npos) {
+      return text;
+    }
+  }
+  return {};
+}
+
+static bool HasElementText(const std::vector<std::string>& texts, const std::string& value) {
+  for (const auto& text : texts) {
+    if (text == value) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool EndsWithEllipsis(const std::string& text) {
+  static const std::string ellipsis = "…";
+  return text.size() >= ellipsis.size() &&
+         text.compare(text.size() - ellipsis.size(), ellipsis.size(), ellipsis) == 0;
+}
+
+// Asserts that an export writes the ellipsis at the end of every cut line of export_ellipsis.pagx:
+// the text kept in front of it, the ellipsis alone when the box holds no text at all, and no
+// ellipsis on the lines that fit.
+static void ExpectExportedEllipsis(const std::vector<std::string>& texts, const std::string& dump) {
+  auto cut = ElementTextWith(texts, "Cut");
+  ASSERT_FALSE(cut.empty()) << dump;
+  EXPECT_TRUE(EndsWithEllipsis(cut)) << cut;
+  EXPECT_EQ(dump.find("Echo"), std::string::npos) << dump;
+
+  // A box too narrow for a single cluster shows the ellipsis alone instead of the whole string.
+  EXPECT_EQ(dump.find("NarrowFoxtrot"), std::string::npos) << dump;
+  EXPECT_TRUE(HasElementText(texts, "…")) << dump;
+
+  EXPECT_EQ(ElementTextWith(texts, "Visible"), "VisibleJuliet Kilo Lima") << dump;
+
+  auto firstLine = ElementTextWith(texts, "Lines");
+  ASSERT_FALSE(firstLine.empty()) << dump;
+  EXPECT_TRUE(EndsWithEllipsis(firstLine)) << firstLine;
+  EXPECT_EQ(ElementTextWith(texts, "Papa"), "Papa") << dump;
+  auto lastLine = ElementTextWith(texts, "Quebec");
+  ASSERT_FALSE(lastLine.empty()) << dump;
+  EXPECT_TRUE(EndsWithEllipsis(lastLine)) << lastLine;
+
+  auto richValue = ElementTextWith(texts, "Value");
+  ASSERT_FALSE(richValue.empty()) << dump;
+  EXPECT_TRUE(EndsWithEllipsis(richValue)) << richValue;
+  EXPECT_EQ(dump.find("Whiskey"), std::string::npos) << dump;
+  EXPECT_FALSE(EndsWithEllipsis(ElementTextWith(texts, "Label"))) << dump;
+}
+
+/**
+ * Test case: SVG export writes the ellipsis at the end of a line that overflow="ellipsis" cut.
+ */
+PAGX_TEST(PAGXTextEllipsisTest, svg_export) {
+  auto document = LoadSample("export_ellipsis.pagx");
+  ASSERT_TRUE(document != nullptr);
+  ASSERT_TRUE(document->errors.empty()) << document->errors.front();
+
+  pagx::FontConfig fontConfig = {};
+  auto typeface = SampleTypeface();
+  fontConfig.registerFont(FontPath(), 0, typeface->fontFamily(), typeface->fontStyle());
+  pagx::SVGExportOptions options = {};
+  options.fontConfig = &fontConfig;
+  auto svg = pagx::SVGExporter::ToSVG(*document, options);
+  ASSERT_FALSE(svg.empty());
+
+  ExpectExportedEllipsis(ElementTexts(svg, "tspan"), svg);
+}
+
+#ifdef PAG_BUILD_PPT
+/**
+ * Test case: PPT export writes the ellipsis at the end of a line that overflow="ellipsis" cut.
+ */
+PAGX_TEST(PAGXTextEllipsisTest, ppt_export) {
+  auto document = LoadSample("export_ellipsis.pagx");
+  ASSERT_TRUE(document != nullptr);
+  ASSERT_TRUE(document->errors.empty()) << document->errors.front();
+
+  pagx::FontConfig fontConfig = {};
+  auto typeface = SampleTypeface();
+  fontConfig.registerFont(FontPath(), 0, typeface->fontFamily(), typeface->fontStyle());
+  pagx::PPTExportOptions options = {};
+  options.fontConfig = &fontConfig;
+  auto data = pagx::PPTExporter::ToData({document.get()}, options);
+  ASSERT_TRUE(data != nullptr);
+
+  std::unordered_map<std::string, std::string> entries = {};
+  std::string error = {};
+  ASSERT_TRUE(ExtractZipEntries(data.get(), &entries, &error)) << error;
+  auto slide = entries.at("ppt/slides/slide1.xml");
+
+  ExpectExportedEllipsis(ElementTexts(slide, "a:t"), slide);
+}
+#endif
 
 }  // namespace pag

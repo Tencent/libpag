@@ -159,7 +159,7 @@ size_t CountNonEmptyLayoutLines(const std::vector<TextLayoutLineInfo>* lines) {
   }
   size_t count = 0;
   for (const auto& line : *lines) {
-    if (line.byteStart < line.byteEnd) {
+    if (line.byteStart < line.byteEnd || line.endsWithEllipsis) {
       ++count;
     }
   }
@@ -552,35 +552,51 @@ void PPTWriter::emitNativeTextBody(XMLBuilder& out, const Text* text,
     // line) instead of collapsing into "Hg<br/>AB" (single break, no empty
     // line) which is what the previous filter-and-skip path emitted.
     bool wroteAny = false;
+    bool prevHasRange = false;
     size_t prevByteEnd = 0;
     for (const auto& lineInfo : *lines) {
-      if (lineInfo.byteStart >= lineInfo.byteEnd) {
+      bool hasRange = lineInfo.byteStart < lineInfo.byteEnd;
+      if (!hasRange && !lineInfo.endsWithEllipsis) {
         continue;
       }
       if (wroteAny) {
-        size_t emitted =
-            writeNewlineBreaksInRange(out, text->text, prevByteEnd, lineInfo.byteStart, style);
+        size_t emitted = 0;
+        if (prevHasRange && hasRange) {
+          emitted =
+              writeNewlineBreaksInRange(out, text->text, prevByteEnd, lineInfo.byteStart, style);
+        }
         if (emitted == 0) {
           // Auto-wrap (no source '\n' between entries): still need one break
-          // to move PowerPoint onto the next visual line.
+          // to move PowerPoint onto the next visual line. A line that kept
+          // none of its text has no byte range to walk, and one break is all
+          // a line boundary needs.
           writeLineBreak(out, style);
         }
-      } else {
+      } else if (hasRange) {
         // Leading '\n's before the first non-empty line.
         writeNewlineBreaksInRange(out, text->text, 0, lineInfo.byteStart, style);
       }
-      std::string line =
-          text->text.substr(lineInfo.byteStart, lineInfo.byteEnd - lineInfo.byteStart);
+      std::string line = {};
+      if (hasRange) {
+        line = text->text.substr(lineInfo.byteStart, lineInfo.byteEnd - lineInfo.byteStart);
+      }
+      if (lineInfo.endsWithEllipsis) {
+        line += "…";
+      }
       if (!line.empty()) {
         writeParagraphRun(out, line, style);
       }
       prevByteEnd = lineInfo.byteEnd;
+      prevHasRange = hasRange;
       wroteAny = true;
     }
     if (wroteAny) {
       // Trailing '\n's after the last non-empty line: each becomes an empty
-      // bottom line, matching the source text shape.
-      writeNewlineBreaksInRange(out, text->text, prevByteEnd, text->text.size(), style);
+      // bottom line, matching the source text shape. A last line that kept
+      // none of its text leaves no position to walk from.
+      if (prevHasRange) {
+        writeNewlineBreaksInRange(out, text->text, prevByteEnd, text->text.size(), style);
+      }
     } else {
       // Text consists solely of '\n's (no non-empty lines were emitted): walk
       // the entire string so every '\n' still produces an empty line in the
@@ -1016,20 +1032,31 @@ void PPTWriter::emitTextBoxBody(const std::vector<RichTextRun>& runs,
       for (size_t entryIdx : visualLines[li]) {
         const auto& entry = lineEntries[entryIdx];
         const std::string& src = runs[entry.runIndex].text->text;
-        emitter.emitRun(src.substr(entry.byteStart, entry.byteEnd - entry.byteStart),
-                        runStyles[entry.runIndex]);
+        std::string fragment = {};
+        if (entry.byteStart < entry.byteEnd) {
+          fragment = src.substr(entry.byteStart, entry.byteEnd - entry.byteStart);
+        }
+        if (entry.endsWithEllipsis) {
+          fragment += "…";
+        }
+        emitter.emitRun(fragment, runStyles[entry.runIndex]);
       }
       if (li + 1 < visualLines.size()) {
         const auto& lastEntry = lineEntries[visualLines[li].back()];
         const auto& nextFirstEntry = lineEntries[visualLines[li + 1].front()];
-        size_t emitted = writeNewlineBreaksAcrossRuns(emitter, runs, runStyles, lastEntry.runIndex,
-                                                      lastEntry.byteEnd, nextFirstEntry.runIndex,
-                                                      nextFirstEntry.byteStart);
+        size_t emitted = 0;
+        if (lastEntry.byteStart < lastEntry.byteEnd &&
+            nextFirstEntry.byteStart < nextFirstEntry.byteEnd) {
+          emitted = writeNewlineBreaksAcrossRuns(emitter, runs, runStyles, lastEntry.runIndex,
+                                                 lastEntry.byteEnd, nextFirstEntry.runIndex,
+                                                 nextFirstEntry.byteStart);
+        }
         if (emitted == 0) {
           // PAGX wrapped mid-text without a source '\n' (auto word-wrap): the
           // following line still needs a <a:br/> to start on a new line. Use
           // the next line's run style so the break height matches the line
-          // it terminates into.
+          // it terminates into. A line that kept none of its text has no byte
+          // range to walk, and one break is all a line boundary needs.
           emitter.emitLineBreak(runStyles[nextFirstEntry.runIndex]);
         }
       }
@@ -1039,8 +1066,11 @@ void PPTWriter::emitTextBoxBody(const std::vector<RichTextRun>& runs,
     // line, mirroring the leading-'\n' behaviour above.
     if (!runs.empty()) {
       const auto& lastEntry = lineEntries[visualLines.back().back()];
-      writeNewlineBreaksAcrossRuns(emitter, runs, runStyles, lastEntry.runIndex, lastEntry.byteEnd,
-                                   runs.size() - 1, runs.back().text->text.size());
+      if (lastEntry.byteStart < lastEntry.byteEnd) {
+        writeNewlineBreaksAcrossRuns(emitter, runs, runStyles, lastEntry.runIndex,
+                                     lastEntry.byteEnd, runs.size() - 1,
+                                     runs.back().text->text.size());
+      }
     }
 
     emitter.closeParagraph();
@@ -1176,10 +1206,10 @@ void PPTWriter::writeTextBoxGroup(XMLBuilder& out, const Group* textBox,
       break;
     }
     for (const auto& li : *lines) {
-      if (li.byteStart >= li.byteEnd) {
+      if (li.byteStart >= li.byteEnd && !li.endsWithEllipsis) {
         continue;
       }
-      lineEntries.push_back({i, li.baselineY, li.byteStart, li.byteEnd});
+      lineEntries.push_back({i, li.baselineY, li.byteStart, li.byteEnd, li.endsWithEllipsis});
     }
   }
   if (useLineLayout && lineEntries.empty()) {

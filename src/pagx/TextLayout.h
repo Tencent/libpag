@@ -103,6 +103,9 @@ struct TextLayoutLineInfo {
   float lineWidth = 0;
   uint32_t byteStart = 0;
   uint32_t byteEnd = 0;
+  // Set when overflow="ellipsis" ended this line with an ellipsis. The byte range then covers only
+  // the text kept in front of it, and is empty when the line kept none of its text.
+  bool endsWithEllipsis = false;
 };
 
 class TextLayoutResult {
