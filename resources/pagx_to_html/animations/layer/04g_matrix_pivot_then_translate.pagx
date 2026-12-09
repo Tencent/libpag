@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Tests: a fixed-point channel whose second key is a plain translation. That key has no unique
+     fixed point and is not the identity pose, so the runtime falls back to a linearly interpolated
+     translation for the segment; claiming the first key's pivot would spell the last frame as the
+     identity and swallow the translation.
+     Target: Layer  Channel: matrix  Type: matrix
+     Ref: - -->
+<pagx width="320" height="200">
+  <Layer left="0" right="0" top="0" bottom="0">
+    <Rectangle left="0" right="0" top="0" bottom="0"/>
+    <Fill color="#F8FAFC"/>
+  </Layer>
+  <Layer id="pivotThenMove" x="0" y="0" width="320" height="200">
+    <Rectangle position="100,100" size="110,44" roundness="10"/>
+    <Fill color="#B91C1C"/>
+  </Layer>
+  <Animations>
+    <Animation id="pivotToMove" duration="60" frameRate="60" loop="once">
+      <Object target="pivotThenMove">
+        <Channel name="matrix" type="matrix" pivotInterpolation="true">
+          <Key time="0" value="0,1,-1,0,200,0" interpolation="linear"/>
+          <Key time="60" value="1,0,0,1,60,0"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+</pagx>

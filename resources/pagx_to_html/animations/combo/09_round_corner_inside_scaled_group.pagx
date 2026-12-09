@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Tests: a RoundCorner radius on a shape inside a Group that carries a matrix. The Group flattens,
+     so its matrix lives in the static path data and every rebuilt `d` has to reapply it.
+     Target: RoundCorner  Channel: radius  Type: float
+     Ref: - -->
+<pagx width="320" height="200">
+  <Layer left="0" right="0" top="0" bottom="0">
+    <Rectangle left="0" right="0" top="0" bottom="0"/>
+    <Fill color="#F8FAFC"/>
+  </Layer>
+  <Layer left="0" right="0" top="0" bottom="0">
+    <Group scale="1.2,1.2" position="40,20">
+      <Rectangle position="100,60" size="120,80"/>
+      <RoundCorner id="groupCorner" radius="8"/>
+      <Fill color="#0E7490"/>
+    </Group>
+  </Layer>
+  <Animations>
+    <Animation id="groupRoundGrow" duration="60" frameRate="60" loop="once">
+      <Object target="groupCorner">
+        <Channel name="radius" type="float">
+          <Key time="0" value="8" interpolation="linear"/>
+          <Key time="60" value="30"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+</pagx>

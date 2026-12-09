@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Tests: a residual inner shadow on a layer that lives inside a Composition mounted twice. The same
+     animation also drives the layer's own x, which is what registers the host, so the residual stage
+     has a route to take at all. Each mount owns its host tag and must carry the stage once.
+     Target: Composite  Channel: blurX,x  Type: float
+     Ref: - -->
+<pagx width="360" height="200">
+  <Resources>
+    <Composition id="filterCard" width="140" height="140">
+      <Layer id="cardBody" width="140" height="140">
+        <Rectangle position="70,70" size="140,140"/>
+        <Fill color="#1D4ED8"/>
+        <BlurFilter id="cardBlur" blurX="2" blurY="2"/>
+        <InnerShadowFilter id="cardInner" offsetX="0" offsetY="4" blurX="6" blurY="6"
+                           color="#00000066"/>
+      </Layer>
+      <Animations>
+        <Animation id="cardPulse" duration="60" frameRate="60" loop="loop">
+          <Object target="cardBlur">
+            <Channel name="blurX" type="float">
+              <Key time="0" value="2" interpolation="linear"/>
+              <Key time="60" value="12"/>
+            </Channel>
+          </Object>
+          <Object target="cardBody">
+            <Channel name="x" type="float">
+              <Key time="0" value="0" interpolation="linear"/>
+              <Key time="60" value="4"/>
+            </Channel>
+          </Object>
+        </Animation>
+      </Animations>
+    </Composition>
+  </Resources>
+  <Layer width="360" height="200"><Rectangle position="180,100" size="360,200"/><Fill color="#F8FAFC"/></Layer>
+  <Layer x="20" y="30" width="140" height="140" composition="@filterCard"><Timelines><Animation ref="@cardPulse" evaluationOffset="0" playing="true"/></Timelines></Layer>
+  <Layer x="200" y="30" width="140" height="140" composition="@filterCard"><Timelines><Animation ref="@cardPulse" evaluationOffset="30" playing="true"/></Timelines></Layer>
+</pagx>
