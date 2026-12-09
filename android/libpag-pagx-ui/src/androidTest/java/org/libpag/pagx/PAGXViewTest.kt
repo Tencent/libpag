@@ -28,6 +28,9 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Rect
 import android.os.Build
+import android.util.AttributeSet
+import android.util.Log
+import android.util.Xml
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.TextureView
@@ -37,11 +40,11 @@ import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityNodeProvider
 import android.view.inputmethod.InputMethodManager
-import android.util.Log
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.ScrollView
+import android.widget.TextView
 import androidx.recyclerview.widget.RecyclerView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -56,6 +59,7 @@ import org.junit.Assume.assumeTrue
 import org.junit.BeforeClass
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.io.StringReader
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -1211,6 +1215,98 @@ class PAGXViewTest {
             )
             assertMarkerSlotDistance(awaitStripBitmap(view!!, 1), 1, slotView!!)
         }
+    }
+
+    /**
+     * Covers a child declared in XML: it names its slot with app:pagxSlot and is placed in it like
+     * a view passed to setSlotView.
+     */
+    @Test
+    fun slot_declared_in_xml() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val firstFrame = CountDownLatch(1)
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            var slotView: View? = null
+            scenario.onActivity { activity ->
+                val pagxView = PAGXView(viewContext)
+                val child = TextView(viewContext)
+                child.layoutParams = pagxView.generateLayoutParams(
+                    attributeSetOf(
+                        "xmlns:android=\"http://schemas.android.com/apk/res/android\"",
+                        "xmlns:app=\"http://schemas.android.com/apk/res-auto\"",
+                        "android:layout_width=\"40px\"",
+                        "android:layout_height=\"20px\"",
+                        "app:pagxSlot=\"$SLOT_NAME\""
+                    )
+                )
+                pagxView.addView(child)
+                pagxView.setSpec(slotsSpec())
+                pagxView.setOnFirstFrameListener { firstFrame.countDown() }
+                activity.content.addView(
+                    pagxView,
+                    FrameLayout.LayoutParams(SLOTS_VIEW_WIDTH, SLOTS_VIEW_HEIGHT)
+                )
+                slotView = child
+            }
+            assertTrue("The first frame was not drawn.", firstFrame.await(10, TimeUnit.SECONDS))
+            val scale = SLOTS_VIEW_WIDTH.toFloat() / ROLES_WIDTH
+            val frame = awaitSlotFrame(
+                instrumentation, slotView!!,
+                SLOT_X * scale, SLOT_Y * scale, SLOT_WIDTH * scale, SLOT_HEIGHT * scale
+            )
+            assertEquals("Unexpected slot left.", SLOT_X * scale, frame.left.toFloat(), 1f)
+            assertEquals("Unexpected slot top.", SLOT_Y * scale, frame.top.toFloat(), 1f)
+            assertEquals("Unexpected slot width.", SLOT_WIDTH * scale, frame.width().toFloat(), 1f)
+            assertEquals("Unexpected slot height.", SLOT_HEIGHT * scale, frame.height().toFloat(), 1f)
+        }
+    }
+
+    /**
+     * Covers a child declared in XML that names no slot: a debug build refuses it, because a child
+     * of a PAGXView has to declare which slot it belongs to.
+     */
+    @Test
+    fun slot_missing_in_xml() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            var thrown: Throwable? = null
+            scenario.onActivity {
+                val pagxView = PAGXView(viewContext)
+                val child = TextView(viewContext)
+                child.layoutParams = pagxView.generateLayoutParams(
+                    attributeSetOf(
+                        "xmlns:android=\"http://schemas.android.com/apk/res/android\"",
+                        "android:layout_width=\"40px\"",
+                        "android:layout_height=\"20px\""
+                    )
+                )
+                thrown = try {
+                    pagxView.addView(child)
+                    null
+                } catch (error: Throwable) {
+                    error
+                }
+            }
+            assertNotNull("A child without app:pagxSlot was accepted.", thrown)
+            assertTrue(
+                "Unexpected failure: " + thrown!!.javaClass.name,
+                thrown is IllegalStateException
+            )
+        }
+    }
+
+    /**
+     * Builds the attribute set of one XML element, so that a child can be declared the way a layout
+     * file declares it without adding a resource for every case.
+     */
+    private fun attributeSetOf(vararg attributes: String): AttributeSet {
+        val parser = Xml.newPullParser()
+        val reader = StringReader("<view " + attributes.joinToString(" ") + " />")
+        parser.setInput(reader)
+        parser.next()
+        return Xml.asAttributeSet(parser)
     }
 
     @Test

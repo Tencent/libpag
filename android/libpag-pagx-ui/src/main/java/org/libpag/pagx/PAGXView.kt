@@ -19,6 +19,7 @@
 package org.libpag.pagx
 
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Point
@@ -71,6 +72,7 @@ class PAGXView @JvmOverloads constructor(
         private const val KEY_DESIGN_TOP = "designTop"
         private const val KEY_PROGRESS = "progress"
         private const val KEY_PLAYING = "playing"
+        private const val APP_NAMESPACE = "http://schemas.android.com/apk/res-auto"
         // The render surfaces of views that left the window are kept so that a list can reconnect
         // them when it reuses an item view. The pool holds the most recently used ones and releases
         // the rest.
@@ -94,6 +96,77 @@ class PAGXView @JvmOverloads constructor(
             set(value) {
                 PAGXRenderView.testFreezeProgress = value
             }
+    }
+
+    /**
+     * The layout parameters of a child of a PAGXView. A child declared in XML names the slot it
+     * belongs to with `app:pagxSlot`, and the view places it in that slot.
+     */
+    class LayoutParams : FrameLayout.LayoutParams {
+        /**
+         * The name of the slot this child is placed in, or null when the child names no slot.
+         */
+        val slot: String?
+
+        /**
+         * Whether the child was declared in XML. A child declared in XML has to name its slot; the
+         * views the island creates for itself are added in code and never name one.
+         */
+        val declaredInXml: Boolean
+
+        // The size of a slot child comes from the slot rectangle of the island, not from the layout
+        // attributes, so only the slot name is read here.
+        constructor(context: Context, attrs: AttributeSet) : super(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ) {
+            slot = attrs.getAttributeValue(APP_NAMESPACE, "pagxSlot")
+            declaredInXml = true
+        }
+
+        constructor(width: Int, height: Int) : super(width, height) {
+            slot = null
+            declaredInXml = false
+        }
+    }
+
+    override fun generateLayoutParams(attrs: AttributeSet): ViewGroup.LayoutParams {
+        return LayoutParams(context, attrs)
+    }
+
+    override fun generateDefaultLayoutParams(): ViewGroup.LayoutParams {
+        return LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+    }
+
+    override fun checkLayoutParams(params: ViewGroup.LayoutParams): Boolean {
+        // The views the island creates for itself are added with the layout parameters of the
+        // container that holds them, so any parameters are accepted here; only a child declared in
+        // XML goes through [generateLayoutParams].
+        return true
+    }
+
+    override fun onViewAdded(child: View) {
+        super.onViewAdded(child)
+        val params = child.layoutParams
+        if (params !is LayoutParams) {
+            return
+        }
+        val name = params.slot
+        if (name == null) {
+            // The views the island creates for itself are added without a slot name; only a child
+            // that came from XML and named no slot is a mistake, and a release build keeps such a
+            // child out of the slots instead of refusing the whole layout.
+            if (params.declaredInXml && isDebuggable()) {
+                throw IllegalStateException(
+                    "A child of a PAGXView must declare its slot with app:pagxSlot."
+                )
+            }
+            return
+        }
+        registerSlotView(name, child)
     }
 
     /**
@@ -204,7 +277,7 @@ class PAGXView @JvmOverloads constructor(
     init {
         addView(textureView)
         accessibilityHost.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
-        accessibilityHost.layoutParams = ViewGroup.LayoutParams(
+        accessibilityHost.layoutParams = LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT
         )
@@ -226,6 +299,19 @@ class PAGXView @JvmOverloads constructor(
             parent.addView(view)
         }
         requestLayout()
+    }
+
+    /**
+     * Records a child that declared its slot in XML, so that it is placed like a view passed to
+     * [setSlotView].
+     */
+    private fun registerSlotView(name: String, view: View) {
+        slotViews[name] = view
+        requestLayout()
+    }
+
+    private fun isDebuggable(): Boolean {
+        return (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
     }
 
     /**

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Declares the slot a child of a PAGXView is placed in. -->
+    <declare-styleable name="PAGXView">
+        <attr name="pagxSlot" format="string" />
+    </declare-styleable>
+
+    <!-- Declares the slot a child view of a PAGXView is placed in. -->
+    <declare-styleable name="PAGXView_Layout">
+        <attr name="pagxSlot" />
+    </declare-styleable>
+</resources>
