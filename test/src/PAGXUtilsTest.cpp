@@ -4554,7 +4554,7 @@ static void CheckGlyphRunArrayCase(pagx::Text* text, const pagx::Glyph* glyph,
   }
 }
 
-PAGX_TEST(PAGXUtilsTest, GlyphRunArraysShareCursorPivotAndOffsets) {
+PAGX_TEST_PRIVATE(PAGXUtilsTest, GlyphRunArraysShareCursorPivotAndOffsets) {
   auto document = pagx::PAGXDocument::Make(100, 100);
   auto* font = document->makeNode<pagx::Font>();
   font->unitsPerEm = 100;

@@ -2758,7 +2758,7 @@ PAGX_TEST(PAGXRuntimeTest, ResourceFanoutRefreshAndRemove) {
  * Shared image patterns update independent painters and compare the underlying image rather than
  * fresh PAGImage wrapper identities, retaining resources only while a painter still owns them.
  */
-PAGX_TEST(PAGXRuntimeTest, SharedImagePatternFanoutAndReadback) {
+PAGX_TEST_PRIVATE(PAGXRuntimeTest, SharedImagePatternFanoutAndReadback) {
   auto fixture = MakeResourceFanoutFixture();
   tgfx::Bitmap firstBitmap(1, 1, false, false);
   tgfx::Bitmap secondBitmap(2, 2, false, false);
@@ -2809,7 +2809,7 @@ PAGX_TEST(PAGXRuntimeTest, SharedImagePatternFanoutAndReadback) {
  * Session-local runtime builders leave authored text/font nodes unchanged, while ordinary runtime
  * builds preserve the node-cache contract required by live scene refresh.
  */
-PAGX_TEST(PAGXRuntimeTest, RuntimeExportBuildKeepsTextProductsLocal) {
+PAGX_TEST_PRIVATE(PAGXRuntimeTest, RuntimeExportBuildKeepsTextProductsLocal) {
   auto document = pagx::PAGXDocument::Make(100, 100);
   auto* font = document->makeNode<pagx::Font>();
   font->unitsPerEm = 100;
@@ -3021,7 +3021,7 @@ PAGX_TEST(PAGXRuntimeTest, PrivateAnimationEvaluationMatchesLivePlayback) {
  * ImageRef values resolve against the owning document, consume supplied runtime images and update
  * all real pattern instances without writing decoded products back into template resources.
  */
-PAGX_TEST(PAGXRuntimeTest, AnimationImageRefMaterializesRuntimePayload) {
+PAGX_TEST_PRIVATE(PAGXRuntimeTest, AnimationImageRefMaterializesRuntimePayload) {
   auto fixture = MakeResourceFanoutFixture();
   tgfx::Bitmap originalBitmap(1, 1, false, false);
   tgfx::Bitmap replacementBitmap(2, 2, false, false);
@@ -3189,7 +3189,7 @@ PAGX_TEST(PAGXRuntimeTest, RuntimeBuildExportsActualLayerCopies) {
  * Glyph budgeting uses the real pre-layout run count once, never source UTF-8 byte length or both
  * embedded and runtime runs, and does not create text/font render products while counting.
  */
-PAGX_TEST(PAGXRuntimeTest, LayoutGlyphBudgetUsesActualRuns) {
+PAGX_TEST_PRIVATE(PAGXRuntimeTest, LayoutGlyphBudgetUsesActualRuns) {
   auto document = pagx::PAGXDocument::Make(100, 100);
   auto* text = document->makeNode<pagx::Text>();
   text->text = "not a glyph count";
@@ -3405,7 +3405,7 @@ PAGX_TEST(PAGXRuntimeTest, Base64AllocationIsCheckedBeforeExpansionAndRemainsCom
   EXPECT_EQ(prefix->bytes()[0], 'M');
 }
 
-PAGX_TEST(PAGXRuntimeTest, ImageResourceCacheOwnsFiveStatesAndReusesPixelsAndURI) {
+PAGX_TEST_PRIVATE(PAGXRuntimeTest, ImageResourceCacheOwnsFiveStatesAndReusesPixelsAndURI) {
   auto document = pagx::PAGXDocument::Make(20, 20);
   auto* image = document->makeNode<pagx::Image>();
   image->data = MakeCachedResourcePNG(2, 2);
@@ -3977,7 +3977,7 @@ static size_t RuntimeTextGlyphCount(const std::shared_ptr<tgfx::Text>& text) {
   return count;
 }
 
-PAGX_TEST(PAGXRuntimeTest, ModifierTextBoxSharesResolvedLayoutAndHiddenState) {
+PAGX_TEST_PRIVATE(PAGXRuntimeTest, ModifierTextBoxSharesResolvedLayoutAndHiddenState) {
   for (bool grouped : {false, true}) {
     auto document = pagx::PAGXDocument::Make(300, 200);
     document->fontConfig().registerFont(GetFallbackFontPaths().front(), 0, "RuntimeTextFont",
@@ -4057,7 +4057,7 @@ PAGX_TEST(PAGXRuntimeTest, ModifierTextBoxSharesResolvedLayoutAndHiddenState) {
   }
 }
 
-PAGX_TEST(PAGXRuntimeTest, ModifierTextBoxDoesNotCaptureNestedLayoutScopes) {
+PAGX_TEST_PRIVATE(PAGXRuntimeTest, ModifierTextBoxDoesNotCaptureNestedLayoutScopes) {
   auto document = pagx::PAGXDocument::Make(300, 100);
   document->fontConfig().registerFont(GetFallbackFontPaths().front(), 0, "RuntimeTextFont",
                                       "Regular");
@@ -4156,7 +4156,7 @@ PAGX_TEST(PAGXRuntimeTest, TextLayoutDistinguishesHiddenEmptyMissingAndFailed) {
   EXPECT_FLOAT_EQ(text->fontSize, 20);
 }
 
-PAGX_TEST(PAGXRuntimeTest, InitialBlobFailureCannotBecomeValidEmptyOrUseOldCache) {
+PAGX_TEST_PRIVATE(PAGXRuntimeTest, InitialBlobFailureCannotBecomeValidEmptyOrUseOldCache) {
   auto document = pagx::PAGXDocument::Make(100, 100);
   auto* font = document->makeNode<pagx::Font>();
   auto* glyph = document->makeNode<pagx::Glyph>();

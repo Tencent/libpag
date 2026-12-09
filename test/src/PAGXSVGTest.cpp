@@ -10091,7 +10091,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextModeSelectsGlyphSource) {
 
 // S3/S5: the export owns its layout products, so a document that was never laid out keeps its
 // untouched fields while the SVG still carries the resolved geometry.
-PAGX_TEST(PAGXSVGTest, SVGExport_KeepsAuthoredLayoutUntouched) {
+PAGX_TEST_PRIVATE(PAGXSVGTest, SVGExport_KeepsAuthoredLayoutUntouched) {
   auto doc = pagx::PAGXDocument::Make(200, 100);
   auto* layer = doc->makeNode<pagx::Layer>("layer");
   layer->width = 200;
@@ -10508,7 +10508,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextBoxRunKeepsGroupTransform) {
 }
 
 // ST15: a host-supplied runtime image with a data URI is preferred over the template resource.
-PAGX_TEST(PAGXSVGTest, SVGExport_ImagePatternUsesRuntimeImageDataURI) {
+PAGX_TEST_PRIVATE(PAGXSVGTest, SVGExport_ImagePatternUsesRuntimeImageDataURI) {
   auto doc = pagx::PAGXDocument::Make(100, 100);
   auto* layer = doc->makeNode<pagx::Layer>();
   auto* rect = doc->makeNode<pagx::Rectangle>();
@@ -10577,7 +10577,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_DegenerateGradientsUseTGFXEndpointColor) {
 }
 
 // ST19: nearest filtering maps to image-rendering=pixelated.
-PAGX_TEST(PAGXSVGTest, SVGExport_ImagePatternNearestFilter) {
+PAGX_TEST_PRIVATE(PAGXSVGTest, SVGExport_ImagePatternNearestFilter) {
   auto doc = pagx::PAGXDocument::Make(100, 100);
   auto* layer = doc->makeNode<pagx::Layer>();
   auto* rect = doc->makeNode<pagx::Rectangle>();
