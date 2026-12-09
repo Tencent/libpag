@@ -19,7 +19,9 @@
 #include "pagx/PAGXNodeChannel.h"
 #include <cmath>
 #include <limits>
+#include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string_view>
 #include <unordered_map>
 #include "base/utils/Log.h"
@@ -1167,18 +1169,26 @@ static std::unordered_map<std::string_view, const ChannelDef*> BuildChannelIndex
 
 // Returns the per-type O(1) lookup index over ChannelsFor(type). The index is a process-wide cache
 // keyed by &table: each type's vector address maps to its built-once
-// unordered_map<string_view, const ChannelDef*>. The cache is not synchronized: PAGX reflection
-// APIs are document-level edit operations and are expected to run on a single thread (matching the
-// rest of the PAGXDocument editing surface), so the first-call insert is not racing with reads in
-// any supported scenario. Underlying ChannelDef::channel pointers are static const char* literals,
-// so string_view keys outlive any caller; the unique_ptr keeps each inner map at a stable address
-// across cache rehashes.
+// unordered_map<string_view, const ChannelDef*>. Parsing and per-frame playback both query the
+// table from their own threads, so the first-call insert races with readers unless the cache is
+// guarded; entries are never erased and inner maps keep a stable address, so a reference obtained
+// under the lock stays valid afterwards. Underlying ChannelDef::channel pointers are static
+// const char* literals, so string_view keys outlive any caller.
 static const std::unordered_map<std::string_view, const ChannelDef*>& ChannelIndexFor(
     NodeType type) {
   using ChannelIndex = std::unordered_map<std::string_view, const ChannelDef*>;
   const auto& table = ChannelsFor(type);
   static std::unordered_map<const std::vector<ChannelDef>*, std::unique_ptr<ChannelIndex>> cache =
       {};
+  static std::shared_mutex cacheMutex = {};
+  {
+    std::shared_lock<std::shared_mutex> lock(cacheMutex);
+    auto found = cache.find(&table);
+    if (found != cache.end()) {
+      return *found->second;
+    }
+  }
+  std::unique_lock<std::shared_mutex> lock(cacheMutex);
   auto it = cache.find(&table);
   if (it == cache.end()) {
     auto index = std::unique_ptr<ChannelIndex>(new ChannelIndex(BuildChannelIndex(table)));

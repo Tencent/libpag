@@ -1085,6 +1085,34 @@ PAGX_TEST(PAGXSVGTest, SVGImport_RectClipPathMapsToScrollRect) {
 }
 
 /**
+ * Test SVG import: a rect clipPath with a non-zero origin must stay a contour mask. scrollRect is
+ * applied as a content translation, so mapping it would move the clipped content.
+ */
+PAGX_TEST(PAGXSVGTest, SVGImport_OffsetRectClipPathStaysAMask) {
+  std::string svg =
+      "<svg width=\"120\" height=\"90\" viewBox=\"0 0 120 90\">"
+      "<defs><clipPath id=\"c0\"><rect x=\"10\" y=\"10\" width=\"80\" height=\"60\"/></clipPath>"
+      "</defs>"
+      "<g clip-path=\"url(#c0)\">"
+      "<rect width=\"120\" height=\"90\" fill=\"#EF4444\"/>"
+      "</g></svg>";
+  auto doc = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(doc, nullptr);
+  bool hasMask = false;
+  bool hasScrollRect = false;
+  for (auto* layer : doc->layers) {
+    if (layer->mask != nullptr) hasMask = true;
+    if (layer->hasScrollRect) hasScrollRect = true;
+    for (auto* child : layer->children) {
+      if (child->mask != nullptr) hasMask = true;
+      if (child->hasScrollRect) hasScrollRect = true;
+    }
+  }
+  EXPECT_TRUE(hasMask);
+  EXPECT_FALSE(hasScrollRect);
+}
+
+/**
  * Test SVG import: a clipPath may instantiate geometry through <use>, and the referenced element
  * may live in a nested <defs> rather than a root-level one. SVG href resolution is document-wide;
  * limiting shape lookup to the root defs table produces an empty mask that clips everything out.

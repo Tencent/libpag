@@ -443,8 +443,9 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
     if (clipIt != _defs.end()) {
       auto clipElement = clipIt->second;
       auto firstChild = clipElement->getFirstChild();
-      // A single plain rect keeps clipping as scrollRect: it round-trips as frame clipping, while
-      // turning it into a mask would either be dropped when visually a no-op or lose editability.
+      // A single plain rect keeps clipping as scrollRect only when it starts at the origin: TGFX
+      // applies scrollRect as a content translation, so a non-zero origin would move the clipped
+      // content instead of just clipping it. Everything else uses the contour mask.
       bool mappedToScrollRect = false;
       if (firstChild && !firstChild->getNextSibling() && firstChild->name == "rect" &&
           getAttribute(firstChild, "transform").empty() && getAttribute(firstChild, "rx").empty() &&
@@ -454,7 +455,7 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
         float cy = parseLength(getAttribute(firstChild, "y"), _viewBoxHeight);
         float cw = parseLength(getAttribute(firstChild, "width"), _viewBoxWidth);
         float ch = parseLength(getAttribute(firstChild, "height"), _viewBoxHeight);
-        if (cw > 0 && ch > 0) {
+        if (cx == 0.0f && cy == 0.0f && cw > 0 && ch > 0) {
           layer->hasScrollRect = true;
           layer->scrollRect = Rect::MakeXYWH(cx, cy, cw, ch);
           mappedToScrollRect = true;
@@ -3505,6 +3506,10 @@ static bool isSimpleShapeLayer(const Layer* layer, const Element*& outGeometry,
     return false;
   }
   if (layer->mask != nullptr) {
+    return false;
+  }
+  // Merging copies only the id, so a scrollRect clip would be dropped with the source layer.
+  if (layer->hasScrollRect) {
     return false;
   }
   if (!layer->matrix.isIdentity() || layer->alpha != 1.0f) {

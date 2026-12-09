@@ -870,6 +870,14 @@ bool WriteAnimateElement(XMLBuilder& out, SVGTrackBudget* budget, const char* at
     bool trailingHold = false;
     for (size_t i = 0; i < sequence.gates.size(); ++i) {
       const auto& gate = sequence.gates[i];
+      // The compact form keeps one value per gate end, so a same-time jump (previous end differs
+      // from this gate's start) would silently drop the right-hand value. Those sequences stay on
+      // the gated representation.
+      if (i > 0 && gate.startValue != sequence.gates[i - 1].endValue) {
+        linear = false;
+        bezier = false;
+        break;
+      }
       if (gate.kind == SVGCompiledSegmentKind::Linear) {
         if (trailingHold) {
           linear = false;
