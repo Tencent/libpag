@@ -3670,7 +3670,10 @@ CLI_TEST(PAGXHtmlTest, TextureFilterZeroSizeIsIdentity) {
   ASSERT_FALSE(html.empty());
   EXPECT_EQ(html.find("nan"), std::string::npos);
   EXPECT_EQ(html.find("inf"), std::string::npos);
+  EXPECT_NE(html.find("baseFrequency=\"0 " + pagx::FloatToString(1.0f / 25.0f) + "\""),
+            std::string::npos);
   EXPECT_NE(html.find("data-pagx-size-x=\"0\""), std::string::npos);
+  EXPECT_NE(html.find("data-pagx-radius=\"20\""), std::string::npos);
   EXPECT_NE(html.find("scale=\"0\""), std::string::npos);
   EXPECT_EQ(html.find("filterUnits=\"userSpaceOnUse\""), std::string::npos) << html;
   EXPECT_NE(html.find("x=\"-50%\""), std::string::npos) << html;
@@ -3688,6 +3691,7 @@ CLI_TEST(PAGXHtmlTest, TextureFilterZeroSizeIsIdentity) {
   ASSERT_NE(imported, nullptr);
   EXPECT_FLOAT_EQ(imported->sizeX, 0.0f);
   EXPECT_FLOAT_EQ(imported->sizeY, 25.0f);
+  EXPECT_FLOAT_EQ(imported->radius, 20.0f);
 }
 
 // =============================================================================

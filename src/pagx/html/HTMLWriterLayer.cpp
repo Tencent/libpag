@@ -2495,6 +2495,541 @@ void HTMLWriter::ExpandStrokePaddedExtent(const std::vector<Element*>& elems,
   }
 }
 
+HTMLWriter::LayerLayoutStyle HTMLWriter::buildLayerLayoutStyle(
+    const Layer* layer, const BakedTextureLayer* bakedTexture, bool isFlexItem,
+    LayoutMode parentLayout) {
+  LayerLayoutStyle result = {};
+  result.isFlexContainer = layer->layout != LayoutMode::None;
+  result.needScrollRectWrapper = layer->hasScrollRect && bakedTexture == nullptr;
+  result.style.reserve(300);
+  auto& style = result.style;
+
+  if (isFlexItem) {
+    // An explicit main-axis size wins over flex:N; the CSS shorthand would reset flex-basis.
+    bool mainAxisDeclared = false;
+    if (parentLayout == LayoutMode::Horizontal) {
+      mainAxisDeclared = !std::isnan(layer->width) || !std::isnan(layer->percentWidth);
+    } else if (parentLayout == LayoutMode::Vertical) {
+      mainAxisDeclared = !std::isnan(layer->height) || !std::isnan(layer->percentHeight);
+    }
+    bool needsSize = !layer->contents.empty() || !layer->styles.empty() ||
+                     layer->composition != nullptr || !layer->children.empty() ||
+                     result.needScrollRectWrapper;
+    auto bounds = needsSize ? layer->layoutBounds() : Rect{};
+    float resolvedMainSize = NAN;
+    if (parentLayout == LayoutMode::Horizontal) {
+      resolvedMainSize = bounds.width;
+    } else if (parentLayout == LayoutMode::Vertical) {
+      resolvedMainSize = bounds.height;
+    }
+    bool mainAxisResolved = !std::isnan(resolvedMainSize) && resolvedMainSize > 0;
+    if (layer->flex > 0 && !mainAxisDeclared && !mainAxisResolved) {
+      style += "flex:" + CssFloatToString(layer->flex);
+    } else {
+      // PAGX has no negative free-space shrink pass.
+      style += "flex-shrink:0";
+    }
+    float outputWidth = !std::isnan(layer->width) ? layer->width : (needsSize ? bounds.width : NAN);
+    float outputHeight =
+        !std::isnan(layer->height) ? layer->height : (needsSize ? bounds.height : NAN);
+    if (result.needScrollRectWrapper) {
+      if ((std::isnan(outputWidth) || outputWidth <= 0) && layer->scrollRect.width > 0) {
+        outputWidth = layer->scrollRect.width;
+      }
+      if ((std::isnan(outputHeight) || outputHeight <= 0) && layer->scrollRect.height > 0) {
+        outputHeight = layer->scrollRect.height;
+      }
+    }
+    if (!std::isnan(outputWidth) && outputWidth > 0) {
+      if (!style.empty()) {
+        style += ';';
+      }
+      style += "width:" + CssFloatToString(outputWidth) + "px";
+    }
+    if (!std::isnan(outputHeight) && outputHeight > 0) {
+      if (!style.empty()) {
+        style += ';';
+      }
+      style += "height:" + CssFloatToString(outputHeight) + "px";
+    }
+    if (result.isFlexContainer || needsSize || !layer->children.empty()) {
+      if (!style.empty()) {
+        style += ';';
+      }
+      style += "position:relative";
+    }
+    std::string flexTransform = LayerTransformCSS(layer);
+    if (!flexTransform.empty()) {
+      if (!style.empty()) {
+        style += ';';
+      }
+      style += "transform:" + flexTransform + ";transform-origin:0 0";
+    }
+  } else {
+    style += "position:absolute";
+    auto renderPos =
+        LayerPositionForCSS(layer, _ctx->animation.matrixDrivenLayers.count(layer) > 0 ||
+                                       _ctx->animation.poseDrivenLayers.count(layer) > 0);
+    if (!FloatNearlyZero(_ctx->childLayerOffsetX) || !FloatNearlyZero(_ctx->childLayerOffsetY)) {
+      renderPos.x += _ctx->childLayerOffsetX;
+      renderPos.y += _ctx->childLayerOffsetY;
+      _ctx->childLayerOffsetX = 0;
+      _ctx->childLayerOffsetY = 0;
+    }
+    std::string transform = LayerTransformCSS(layer);
+    bool positionSet = false;
+    const Repeater* repeater = nullptr;
+    for (auto* element : layer->contents) {
+      if (element->nodeType() == NodeType::Repeater) {
+        repeater = static_cast<const Repeater*>(element);
+        break;
+      }
+    }
+    float repeaterOffsetX = 0;
+    float repeaterOffsetY = 0;
+    if (repeater && repeater->copies > 0) {
+      float geoLeft = BBOX_SENTINEL_LARGE, geoTop = BBOX_SENTINEL_LARGE,
+            geoRight = -BBOX_SENTINEL_LARGE, geoBottom = -BBOX_SENTINEL_LARGE;
+      bool hasGeometry = false;
+      for (auto* element : layer->contents) {
+        if (element == repeater) {
+          break;
+        }
+        auto* node = LayoutNode::AsLayoutNode(element);
+        if (node == nullptr) {
+          continue;
+        }
+        auto bounds = node->layoutBounds();
+        if (bounds.isEmpty()) {
+          continue;
+        }
+        geoLeft = std::min(geoLeft, bounds.x);
+        geoTop = std::min(geoTop, bounds.y);
+        geoRight = std::max(geoRight, bounds.x + bounds.width);
+        geoBottom = std::max(geoBottom, bounds.y + bounds.height);
+        hasGeometry = true;
+      }
+      if (hasGeometry) {
+        float unionLeft = BBOX_SENTINEL_LARGE, unionTop = BBOX_SENTINEL_LARGE,
+              unionRight = -BBOX_SENTINEL_LARGE, unionBottom = -BBOX_SENTINEL_LARGE;
+        int count =
+            std::isfinite(repeater->copies) ? static_cast<int>(std::ceil(repeater->copies)) : 0;
+        for (int i = 0; i < count; i++) {
+          float progress = static_cast<float>(i) + repeater->offset;
+          Matrix matrix = {};
+          if (repeater->anchor.x != 0 || repeater->anchor.y != 0) {
+            matrix = Matrix::Translate(-repeater->anchor.x, -repeater->anchor.y);
+          }
+          float scaleX = std::pow(repeater->scale.x, progress);
+          float scaleY = std::pow(repeater->scale.y, progress);
+          if (scaleX != 1.0f || scaleY != 1.0f) {
+            matrix = Matrix::Scale(scaleX, scaleY) * matrix;
+          }
+          float rotation = repeater->rotation * progress;
+          if (rotation != 0) {
+            matrix = Matrix::Rotate(rotation) * matrix;
+          }
+          float positionX = repeater->position.x * progress;
+          float positionY = repeater->position.y * progress;
+          if (positionX != 0 || positionY != 0) {
+            matrix = Matrix::Translate(positionX, positionY) * matrix;
+          }
+          if (repeater->anchor.x != 0 || repeater->anchor.y != 0) {
+            matrix = Matrix::Translate(repeater->anchor.x, repeater->anchor.y) * matrix;
+          }
+          Point corners[4] = {{geoLeft, geoTop},
+                              {geoRight, geoTop},
+                              {geoRight, geoBottom},
+                              {geoLeft, geoBottom}};
+          for (auto& corner : corners) {
+            auto point = matrix.mapPoint(corner);
+            unionLeft = std::min(unionLeft, point.x);
+            unionTop = std::min(unionTop, point.y);
+            unionRight = std::max(unionRight, point.x);
+            unionBottom = std::max(unionBottom, point.y);
+          }
+        }
+        float unionWidth = unionRight - unionLeft;
+        float unionHeight = unionBottom - unionTop;
+        // Cover every copy so blend stacking contexts do not clip negative-quadrant repetitions.
+        if (unionLeft < 0 || unionTop < 0) {
+          repeaterOffsetX = unionLeft;
+          repeaterOffsetY = unionTop;
+        }
+        EmitLeftTopCss(style, positionSet, renderPos.x + repeaterOffsetX,
+                       renderPos.y + repeaterOffsetY);
+        if (unionWidth > 0) {
+          style += ";width:" + CssFloatToString(unionWidth) + "px";
+        }
+        if (unionHeight > 0) {
+          style += ";height:" + CssFloatToString(unionHeight) + "px";
+        }
+        style += ";overflow:visible";
+      }
+    }
+    if (!positionSet) {
+      if (!FloatNearlyZero(renderPos.x) || !FloatNearlyZero(renderPos.y)) {
+        EmitLeftTopCss(style, positionSet, renderPos.x, renderPos.y);
+      } else if (!transform.empty()) {
+        EmitLeftTopCss(style, positionSet, 0, 0);
+      }
+    }
+    if (!transform.empty()) {
+      style += ";transform:" + transform;
+      style += ";transform-origin:0 0";
+    }
+    _ctx->repeaterOriginOffsetX = repeaterOffsetX;
+    _ctx->repeaterOriginOffsetY = repeaterOffsetY;
+    _ctx->childLayerOffsetX = -repeaterOffsetX;
+    _ctx->childLayerOffsetY = -repeaterOffsetY;
+    _ctx->savedChildLayerOffsetX = _ctx->childLayerOffsetX;
+    _ctx->savedChildLayerOffsetY = _ctx->childLayerOffsetY;
+    if (!repeater && (result.isFlexContainer || !layer->contents.empty() ||
+                      layer->composition != nullptr || !layer->children.empty())) {
+      auto bounds = layer->layoutBounds();
+      float outputWidth = bounds.width;
+      float outputHeight = bounds.height;
+      // Animated coalescing can expand the stroke-padded <svg> beyond layoutBounds().
+      if (!_ctx->animation.elementIds.empty() && layer->layout == LayoutMode::None &&
+          !layer->contents.empty() && (std::isnan(layer->width) || std::isnan(layer->height))) {
+        float maxRight = outputWidth;
+        float maxBottom = outputHeight;
+        ExpandStrokePaddedExtent(layer->contents, Matrix::Identity(), maxRight, maxBottom);
+        if (std::isnan(layer->width)) {
+          outputWidth = maxRight;
+        }
+        if (std::isnan(layer->height)) {
+          outputHeight = maxBottom;
+        }
+      }
+      if (outputWidth > 0) {
+        style += ";width:" + CssFloatToString(outputWidth) + "px";
+      }
+      if (outputHeight > 0) {
+        style += ";height:" + CssFloatToString(outputHeight) + "px";
+      }
+    }
+  }
+
+  if (result.isFlexContainer) {
+    if (result.needScrollRectWrapper) {
+      emitFlexContainerStyle(result.scrollRectStyle, layer, isFlexItem);
+      auto bounds = layer->layoutBounds();
+      if (bounds.width > 0 && result.scrollRectStyle.find("width:") == std::string::npos) {
+        result.scrollRectStyle += ";width:" + CssFloatToString(bounds.width) + "px";
+      }
+      if (bounds.height > 0 && result.scrollRectStyle.find("height:") == std::string::npos) {
+        result.scrollRectStyle += ";height:" + CssFloatToString(bounds.height) + "px";
+      }
+    } else {
+      emitFlexContainerStyle(style, layer, isFlexItem);
+    }
+  }
+  return result;
+}
+
+void HTMLWriter::writeLayerContent(HTMLBuilder& out, const Layer* layer, LayerContentState state) {
+  if (state.bakedTexture != nullptr) {
+    // A Repeater can move the parent div into the negative quadrants; the image itself is already
+    // positioned in layer-local bounds, so subtract that parent shift to avoid applying it twice.
+    float imageLeft = state.bakedTexture->bounds.x - _ctx->repeaterOriginOffsetX;
+    float imageTop = state.bakedTexture->bounds.y - _ctx->repeaterOriginOffsetY;
+    std::string imageStyle = "position:absolute;left:" + CssFloatToString(imageLeft) +
+                             "px;top:" + CssFloatToString(imageTop) +
+                             "px;width:" + CssFloatToString(state.bakedTexture->bounds.width) +
+                             "px;height:" + CssFloatToString(state.bakedTexture->bounds.height) +
+                             "px";
+    float imageAlpha = state.childDistribute ? state.layerAlpha : 1.0f;
+    if (imageAlpha < 1.0f) {
+      imageStyle += ";opacity:" + CssFloatToString(imageAlpha);
+    }
+    out.openTag("img");
+    out.addAttr("src", state.bakedTexture->imageSrc);
+    out.addAttr("style", imageStyle);
+    out.closeTagSelfClosing();
+    return;
+  }
+
+  // Emit sibling-div DropShadow shadows first so they sit beneath both belowStyles-driven
+  // elements and the layer's own contents/children in painter's order.
+  for (const auto& shadowStyle : state.filterStyle.pendingSiblingShadows) {
+    out.openTag("div");
+    if (!shadowStyle.first.empty()) {
+      out.addAttr("id", shadowStyle.first);
+    }
+    out.addAttr("style", shadowStyle.second);
+    out.closeTagSelfClosing();
+  }
+
+  for (auto& [styleType, layerStyle] : state.filterStyle.belowStyles) {
+    auto blendStr = BlendModeToMixBlendMode(layerStyle->blendMode);
+    if (styleType == NodeType::DropShadowStyle) {
+      auto shadow = static_cast<const DropShadowStyle*>(layerStyle);
+      std::string shadowStyle = "position:absolute;inset:0";
+      if (blendStr) {
+        shadowStyle += ";mix-blend-mode:";
+        shadowStyle += blendStr;
+      }
+      bool isUniformBlur = FloatNearlyZero(shadow->blurX - shadow->blurY);
+      if (isUniformBlur && shadow->showBehindLayer) {
+        shadowStyle += ";filter:drop-shadow(" + CssFloatToString(shadow->offsetX) + "px " +
+                       CssFloatToString(shadow->offsetY) + "px " + CssFloatToString(shadow->blurX) +
+                       "px " + ColorToRGBA(shadow->color) + ")";
+        out.openTag("div");
+        out.addAttr("style", shadowStyle);
+        out.closeTagSelfClosing();
+      } else {
+        std::string filterId = _ctx->nextId("dsblend");
+        _defs->openTag("filter");
+        _defs->addAttr("id", filterId);
+        _defs->addAttr("x", "-50%");
+        _defs->addAttr("y", "-50%");
+        _defs->addAttr("width", "200%");
+        _defs->addAttr("height", "200%");
+        _defs->closeTagStart();
+        _defs->openTag("feGaussianBlur");
+        _defs->addAttr("in", "SourceGraphic");
+        _defs->addAttr("stdDeviation",
+                       CssFloatToString(shadow->blurX) + " " + CssFloatToString(shadow->blurY));
+        _defs->addAttr("result", "blur");
+        _defs->closeTagSelfClosing();
+        _defs->openTag("feOffset");
+        _defs->addAttr("in", "blur");
+        _defs->addAttr("dx", CssFloatToString(shadow->offsetX));
+        _defs->addAttr("dy", CssFloatToString(shadow->offsetY));
+        _defs->addAttr("result", "offsetBlur");
+        _defs->closeTagSelfClosing();
+        _defs->openTag("feFlood");
+        _defs->addAttr("flood-color", ColorToSVGHex(shadow->color));
+        if (shadow->color.alpha < 1.0f) {
+          _defs->addAttr("flood-opacity", CssFloatToString(shadow->color.alpha));
+        }
+        _defs->addAttr("result", "color");
+        _defs->closeTagSelfClosing();
+        _defs->openTag("feComposite");
+        _defs->addAttr("in", "color");
+        _defs->addAttr("in2", "offsetBlur");
+        _defs->addAttr("operator", "in");
+        _defs->addAttr("result", "shadow");
+        _defs->closeTagSelfClosing();
+        if (!shadow->showBehindLayer) {
+          _defs->openTag("feComposite");
+          _defs->addAttr("in", "shadow");
+          _defs->addAttr("in2", "SourceGraphic");
+          _defs->addAttr("operator", "out");
+          _defs->addAttr("result", "shadow");
+          _defs->closeTagSelfClosing();
+        }
+        _defs->closeTag();
+        shadowStyle += ";filter:url(#" + filterId + ")";
+        out.openTag("div");
+        out.addAttr("style", shadowStyle);
+        out.closeTagSelfClosing();
+      }
+    } else if (styleType == NodeType::BackgroundBlurStyle) {
+      auto blur = static_cast<const BackgroundBlurStyle*>(layerStyle);
+      float avg = (blur->blurX + blur->blurY) / 2.0f;
+      if (avg > 0) {
+        std::string blurStyle = "position:absolute;inset:0;backdrop-filter:blur(" +
+                                CssFloatToString(avg) + "px);-webkit-backdrop-filter:blur(" +
+                                CssFloatToString(avg) + "px)";
+        blurStyle += ClipPathFromContents(layer);
+        if (blendStr) {
+          blurStyle += ";mix-blend-mode:";
+          blurStyle += blendStr;
+        }
+        out.openTag("div");
+        out.addAttr("style", blurStyle);
+        out.closeTagSelfClosing();
+      }
+    }
+  }
+
+  for (auto* layerStyle : layer->styles) {
+    if (layerStyle->nodeType() == NodeType::BackgroundBlurStyle &&
+        layerStyle->blendMode == BlendMode::Normal) {
+      auto blur = static_cast<const BackgroundBlurStyle*>(layerStyle);
+      float avg = (blur->blurX + blur->blurY) / 2.0f;
+      if (avg > 0) {
+        std::string blurStyle = "position:absolute;inset:0;backdrop-filter:blur(" +
+                                CssFloatToString(avg) + "px);-webkit-backdrop-filter:blur(" +
+                                CssFloatToString(avg) + "px)" + ClipPathFromContents(layer);
+        if (state.filterStyle.suppressGroupOpacity && state.layerAlpha < 1.0f) {
+          blurStyle += ";opacity:" + CssFloatToString(state.layerAlpha);
+        }
+        out.openTag("div");
+        out.addAttr("style", blurStyle);
+        out.closeTagSelfClosing();
+      }
+    }
+  }
+
+  if (state.needScrollRectWrapper) {
+    auto& scrollRect = layer->scrollRect;
+    out.openTag("div");
+    out.addAttr("style",
+                "position:absolute;left:0px;top:0px;width:" + CssFloatToString(scrollRect.width) +
+                    "px;height:" + CssFloatToString(scrollRect.height) + "px;overflow:hidden");
+    out.closeTagStart();
+    out.openTag("div");
+    std::string contentStyle = "position:relative;left:" + CssFloatToString(-scrollRect.x) +
+                               "px;top:" + CssFloatToString(-scrollRect.y) + "px";
+    contentStyle += state.scrollRectStyle;
+    out.addAttr("style", contentStyle);
+    out.closeTagStart();
+  }
+
+  float contentAlpha = state.childDistribute ? state.layerAlpha : 1.0f;
+  if (state.fadeActive) {
+    // The paints read the layer's animated alpha from their own variable.
+    contentAlpha = state.distributeAlpha ? state.parentAlpha : 1.0f;
+  }
+
+  auto savedFontHoistSig = _ctx->fontHoistSignature;
+  if (state.fontHoisted) {
+    _ctx->fontHoistSignature = state.fontSignature;
+  } else {
+    _ctx->fontHoistSignature = {};
+  }
+
+  if (state.filterStyle.useMirrorTile) {
+    // Simulate BlurFilter.tileMode=Mirror with 3x3 copies under a shared blur window.
+    auto* blur = static_cast<const BlurFilter*>(layer->filters[0]);
+    float blurRadius = blur->blurX;
+    float margin = 2.0f * blurRadius;
+    float clipW = state.filterStyle.mirrorTileWidth + 2.0f * margin;
+    float clipH = state.filterStyle.mirrorTileHeight + 2.0f * margin;
+
+    out.openTag("div");
+    std::string clipStyle = "position:absolute;left:" + CssFloatToString(-margin) +
+                            "px;top:" + CssFloatToString(-margin) +
+                            "px;width:" + CssFloatToString(clipW) +
+                            "px;height:" + CssFloatToString(clipH) + "px;overflow:hidden";
+    out.addAttr("style", clipStyle);
+    out.closeTagStart();
+
+    out.openTag("div");
+    std::string gridStyle = "position:absolute;left:0;top:0;width:" + CssFloatToString(clipW) +
+                            "px;height:" + CssFloatToString(clipH) + "px;filter:blur(" +
+                            CssFloatToString(blurRadius) + "px)";
+    out.addAttr("style", gridStyle);
+    out.closeTagStart();
+
+    struct Tile {
+      float tx, ty, sx, sy;
+    };
+    const float width = state.filterStyle.mirrorTileWidth;
+    const float height = state.filterStyle.mirrorTileHeight;
+    const Tile tiles[9] = {
+        {-width + margin, -height + margin, -1.0f, -1.0f},
+        {margin, -height + margin, 1.0f, -1.0f},
+        {width + margin, -height + margin, -1.0f, -1.0f},
+        {-width + margin, margin, -1.0f, 1.0f},
+        {margin, margin, 1.0f, 1.0f},
+        {width + margin, margin, -1.0f, 1.0f},
+        {-width + margin, height + margin, -1.0f, -1.0f},
+        {margin, height + margin, 1.0f, -1.0f},
+        {width + margin, height + margin, -1.0f, -1.0f},
+    };
+    for (const auto& tile : tiles) {
+      out.openTag("div");
+      std::string tileStyle = "position:absolute;left:0;top:0;width:" + CssFloatToString(width) +
+                              "px;height:" + CssFloatToString(height) + "px";
+      if (tile.tx != 0 || tile.ty != 0 || tile.sx != 1.0f || tile.sy != 1.0f) {
+        tileStyle += ";transform:translate(" + CssFloatToString(tile.tx) + "px," +
+                     CssFloatToString(tile.ty) + "px)";
+        if (tile.sx != 1.0f || tile.sy != 1.0f) {
+          tileStyle +=
+              " scale(" + CssFloatToString(tile.sx) + "," + CssFloatToString(tile.sy) + ")";
+        }
+      }
+      out.addAttr("style", tileStyle);
+      out.closeTagStart();
+      writeLayerInner(out, layer, contentAlpha, state.childDistribute, state.isFlexContainer);
+      out.closeTag();
+    }
+    out.closeTag();
+    out.closeTag();
+  } else {
+    writeLayerInner(out, layer, contentAlpha, state.childDistribute, state.isFlexContainer);
+  }
+
+  for (auto& [styleType, layerStyle] : state.filterStyle.aboveStyles) {
+    auto blendStr = BlendModeToMixBlendMode(layerStyle->blendMode);
+    if (styleType == NodeType::InnerShadowStyle) {
+      auto shadow = static_cast<const InnerShadowStyle*>(layerStyle);
+      std::string signature = "issb:" + CssFloatToString(shadow->offsetX) + "," +
+                              CssFloatToString(shadow->offsetY) + "," +
+                              CssFloatToString(shadow->blurX) + "," +
+                              CssFloatToString(shadow->blurY) + "," + ColorToRGBA(shadow->color);
+      std::string filterId = lookupFilterId(signature);
+      if (filterId.empty()) {
+        filterId = _ctx->nextId("isf");
+        _defs->openTag("filter");
+        _defs->addAttr("id", filterId);
+        _defs->addAttr("x", "-50%");
+        _defs->addAttr("y", "-50%");
+        _defs->addAttr("width", "200%");
+        _defs->addAttr("height", "200%");
+        _defs->addAttr("color-interpolation-filters", "sRGB");
+        _defs->closeTagStart();
+        _defs->openTag("feOffset");
+        _defs->addAttr("in", "SourceAlpha");
+        if (!FloatNearlyZero(shadow->offsetX)) {
+          _defs->addAttr("dx", CssFloatToString(shadow->offsetX));
+        }
+        if (!FloatNearlyZero(shadow->offsetY)) {
+          _defs->addAttr("dy", CssFloatToString(shadow->offsetY));
+        }
+        _defs->addAttr("result", "iOff");
+        _defs->closeTagSelfClosing();
+        _defs->openTag("feComposite");
+        _defs->addAttr("in", "SourceAlpha");
+        _defs->addAttr("in2", "iOff");
+        _defs->addAttr("operator", "arithmetic");
+        _defs->addAttr("k2", "-1");
+        _defs->addAttr("k3", "1");
+        _defs->addAttr("result", "iComp");
+        _defs->closeTagSelfClosing();
+        std::string stdDeviation = CssFloatToString(shadow->blurX);
+        if (shadow->blurX != shadow->blurY) {
+          stdDeviation += " " + CssFloatToString(shadow->blurY);
+        }
+        _defs->openTag("feGaussianBlur");
+        _defs->addAttr("in", "iComp");
+        _defs->addAttr("stdDeviation", stdDeviation);
+        _defs->addAttr("result", "iBlur");
+        _defs->closeTagSelfClosing();
+        _defs->openTag("feColorMatrix");
+        _defs->addAttr("in", "iBlur");
+        _defs->addAttr("type", "matrix");
+        _defs->addAttr("values", "0 0 0 0 " + CssFloatToString(shadow->color.red) + " 0 0 0 0 " +
+                                     CssFloatToString(shadow->color.green) + " 0 0 0 0 " +
+                                     CssFloatToString(shadow->color.blue) + " 0 0 0 " +
+                                     CssFloatToString(shadow->color.alpha) + " 0");
+        _defs->closeTagSelfClosing();
+        _defs->closeTag();
+        registerFilterId(signature, filterId);
+      }
+      std::string shadowStyle = "position:absolute;inset:0;filter:url(#" + filterId + ")";
+      if (blendStr) {
+        shadowStyle += ";mix-blend-mode:";
+        shadowStyle += blendStr;
+      }
+      out.openTag("div");
+      out.addAttr("style", shadowStyle);
+      out.closeTagSelfClosing();
+    }
+  }
+
+  if (state.needScrollRectWrapper) {
+    out.closeTag();
+    out.closeTag();
+  }
+
+  _ctx->fontHoistSignature = savedFontHoistSig;
+}
+
 void HTMLWriter::writeLayer(HTMLBuilder& out, const Layer* layer, float parentAlpha,
                             bool distributeAlpha, bool isFlexItem, LayoutMode parentLayout) {
   RecursionGuard guard(_ctx);
@@ -2546,290 +3081,11 @@ void HTMLWriter::writeLayer(HTMLBuilder& out, const Layer* layer, float parentAl
   const auto bakedIterator = _ctx->bakedTextureLayers.find(layer);
   const BakedTextureLayer* bakedTexture =
       bakedIterator != _ctx->bakedTextureLayers.end() ? &bakedIterator->second : nullptr;
-  bool isFlexContainer = (layer->layout != LayoutMode::None);
-  bool needScrollRectWrapper = layer->hasScrollRect && bakedTexture == nullptr;
-
-  std::string style;
-  style.reserve(300);
-
-  if (isFlexItem) {
-    // Flex item: positioned by parent's flexbox, no absolute positioning needed.
-    //
-    // PAGX flex semantics (src/pagx/nodes/Layer.cpp:370, HasExplicitMainSize): a child with
-    // `flex > 0` only participates in flex distribution when the main-axis size is NOT declared.
-    // When the child has an explicit main-axis width/height (or percent) the declared value is
-    // used verbatim and the `flex` factor is ignored. CSS shorthand `flex: N` expands to
-    // `flex: N 1 0%`, which resets flex-basis to 0 and would grow the child past its declared
-    // width, so we must skip the `flex` declaration whenever the PAGX child already has an
-    // explicit main-axis size. `parentLayout` tells us which axis is the main axis.
-    bool mainAxisDeclared = false;
-    if (parentLayout == LayoutMode::Horizontal) {
-      mainAxisDeclared = !std::isnan(layer->width) || !std::isnan(layer->percentWidth);
-    } else if (parentLayout == LayoutMode::Vertical) {
-      mainAxisDeclared = !std::isnan(layer->height) || !std::isnan(layer->percentHeight);
-    }
-    // When the layer owns rendered content or child layers, it needs explicit size so that CSS
-    // flexbox measures it from PAGX layout bounds instead of ignoring absolute-positioned DOM.
-    bool needsSize = !layer->contents.empty() || !layer->styles.empty() ||
-                     layer->composition != nullptr || !layer->children.empty() ||
-                     needScrollRectWrapper;
-    auto bounds = needsSize ? layer->layoutBounds() : Rect{};
-    float resolvedMainSize = NAN;
-    if (parentLayout == LayoutMode::Horizontal) {
-      resolvedMainSize = bounds.width;
-    } else if (parentLayout == LayoutMode::Vertical) {
-      resolvedMainSize = bounds.height;
-    }
-    bool mainAxisResolved = !std::isnan(resolvedMainSize) && resolvedMainSize > 0;
-    // PAGX can resolve a flex child's main-axis size from its TextBox/content even when the raw
-    // width/height attribute is unset. CSS `flex:N` uses a 0% flex-basis and can collapse that
-    // resolved size inside auto-sized flex parents, so keep such children at their resolved size.
-    bool emitFlexGrow = layer->flex > 0 && !mainAxisDeclared && !mainAxisResolved;
-    if (emitFlexGrow) {
-      style += "flex:" + CssFloatToString(layer->flex);
-    } else {
-      // PAGX has no negative free-space shrink pass. Fixed/measured flex children keep their
-      // main-axis size and may overflow into the parent's scrollRect clip, while CSS flex items
-      // default to flex-shrink:1 and would compress those children back into the visible area.
-      style += "flex-shrink:0";
-    }
-    float outputW = !std::isnan(layer->width) ? layer->width : (needsSize ? bounds.width : NAN);
-    float outputH = !std::isnan(layer->height) ? layer->height : (needsSize ? bounds.height : NAN);
-    if (needScrollRectWrapper) {
-      if ((std::isnan(outputW) || outputW <= 0) && layer->scrollRect.width > 0) {
-        outputW = layer->scrollRect.width;
-      }
-      if ((std::isnan(outputH) || outputH <= 0) && layer->scrollRect.height > 0) {
-        outputH = layer->scrollRect.height;
-      }
-    }
-    if (!std::isnan(outputW) && outputW > 0) {
-      if (!style.empty()) {
-        style += ';';
-      }
-      style += "width:" + CssFloatToString(outputW) + "px";
-    }
-    if (!std::isnan(outputH) && outputH > 0) {
-      if (!style.empty()) {
-        style += ';';
-      }
-      style += "height:" + CssFloatToString(outputH) + "px";
-    }
-    // Flex item needs position:relative for absolute-positioned contents or child layers.
-    if (isFlexContainer || needsSize || !layer->children.empty()) {
-      if (!style.empty()) {
-        style += ';';
-      }
-      style += "position:relative";
-    }
-    // Flex items normally have their position controlled by the parent flexbox, but they may
-    // still carry a non-identity matrix (e.g. a 180° rotation that cancels a parent rotation).
-    // Without emitting the transform here, the visual cancellation is lost and contents appear
-    // mirrored/flipped.
-    std::string flexTransform = LayerTransformCSS(layer);
-    if (!flexTransform.empty()) {
-      if (!style.empty()) {
-        style += ';';
-      }
-      style += "transform:" + flexTransform + ";transform-origin:0 0";
-    }
-  } else {
-    style += "position:absolute";
-    auto renderPos =
-        LayerPositionForCSS(layer, _ctx->animation.matrixDrivenLayers.count(layer) > 0 ||
-                                       _ctx->animation.poseDrivenLayers.count(layer) > 0);
-    // If the parent layer's div was shifted to cover Repeater union bounds, child layers need
-    // the inverse shift added to their own left/top so they still paint at the correct document
-    // position. Consume and clear the offset so it is not applied to grandchild layers.
-    if (!FloatNearlyZero(_ctx->childLayerOffsetX) || !FloatNearlyZero(_ctx->childLayerOffsetY)) {
-      renderPos.x += _ctx->childLayerOffsetX;
-      renderPos.y += _ctx->childLayerOffsetY;
-      _ctx->childLayerOffsetX = 0;
-      _ctx->childLayerOffsetY = 0;
-    }
-    std::string transform = LayerTransformCSS(layer);
-    // `positionSet` becomes true after we emit `left/top`. The Repeater branch below may need
-    // to shift `renderPos` by the union-bounds offset (uL, uT) so the layer div extends into
-    // the negative quadrants of the layer origin (needed for stacking-context clipping like
-    // mix-blend-mode, which otherwise drops Repeater copies that live at negative x/y).
-    bool positionSet = false;
-    // Absolute-positioned layers need explicit size when they have contents that use inset:0,
-    // or when they are flex containers that need a reference frame for child layout.
-    // When contents contain a Repeater, compute the union bounds of all repeated copies
-    // instead of using layoutBounds(), which only covers the original (un-repeated) geometry.
-    const Repeater* repeater = nullptr;
-    for (auto* e : layer->contents) {
-      if (e->nodeType() == NodeType::Repeater) {
-        repeater = static_cast<const Repeater*>(e);
-        break;
-      }
-    }
-    // Repeater-copy origin offset: when union bounds extend into negative quadrants we shift
-    // the layer div by (uL, uT) so the layer origin sits at (-uL, -uT) inside the div; each
-    // Repeater copy then needs a compensating `translate(-uL, -uT)` prepended so its content
-    // still paints at the layer origin in world space. See `_ctx->repeaterOriginOffset`.
-    float repeaterOffsetX = 0;
-    float repeaterOffsetY = 0;
-    if (repeater && repeater->copies > 0) {
-      // Collect bounds of geometry elements before the Repeater.
-      float geoL = BBOX_SENTINEL_LARGE, geoT = BBOX_SENTINEL_LARGE, geoR = -BBOX_SENTINEL_LARGE,
-            geoB = -BBOX_SENTINEL_LARGE;
-      bool hasGeo = false;
-      for (auto* e : layer->contents) {
-        if (e == repeater) {
-          break;
-        }
-        auto* node = LayoutNode::AsLayoutNode(e);
-        if (!node) {
-          continue;
-        }
-        auto nb = node->layoutBounds();
-        if (nb.isEmpty()) {
-          continue;
-        }
-        geoL = std::min(geoL, nb.x);
-        geoT = std::min(geoT, nb.y);
-        geoR = std::max(geoR, nb.x + nb.width);
-        geoB = std::max(geoB, nb.y + nb.height);
-        hasGeo = true;
-      }
-      if (hasGeo) {
-        // Transform this rect through every Repeater copy matrix and compute union bounds.
-        float uL = BBOX_SENTINEL_LARGE, uT = BBOX_SENTINEL_LARGE, uR = -BBOX_SENTINEL_LARGE,
-              uB = -BBOX_SENTINEL_LARGE;
-        int n = std::isfinite(repeater->copies) ? static_cast<int>(std::ceil(repeater->copies)) : 0;
-        for (int i = 0; i < n; i++) {
-          float prog = static_cast<float>(i) + repeater->offset;
-          Matrix m = {};
-          if (repeater->anchor.x != 0 || repeater->anchor.y != 0) {
-            m = Matrix::Translate(-repeater->anchor.x, -repeater->anchor.y);
-          }
-          float sx = std::pow(repeater->scale.x, prog);
-          float sy = std::pow(repeater->scale.y, prog);
-          if (sx != 1.0f || sy != 1.0f) {
-            m = Matrix::Scale(sx, sy) * m;
-          }
-          float rot = repeater->rotation * prog;
-          if (rot != 0) {
-            m = Matrix::Rotate(rot) * m;
-          }
-          float px = repeater->position.x * prog;
-          float py = repeater->position.y * prog;
-          if (px != 0 || py != 0) {
-            m = Matrix::Translate(px, py) * m;
-          }
-          if (repeater->anchor.x != 0 || repeater->anchor.y != 0) {
-            m = Matrix::Translate(repeater->anchor.x, repeater->anchor.y) * m;
-          }
-          // Map the 4 corners of the geometry rect.
-          Point corners[4] = {{geoL, geoT}, {geoR, geoT}, {geoR, geoB}, {geoL, geoB}};
-          for (auto& c : corners) {
-            auto p = m.mapPoint(c);
-            uL = std::min(uL, p.x);
-            uT = std::min(uT, p.y);
-            uR = std::max(uR, p.x);
-            uB = std::max(uB, p.y);
-          }
-        }
-        float uw = uR - uL;
-        float uh = uB - uT;
-        // Shift the layer div so its border-box covers all Repeater copies, including those
-        // that sit in negative quadrants relative to the layer origin. Without this, the
-        // stacking context created by mix-blend-mode (seen in showcase_mandala's Middle/Outer
-        // Ring) clips copies whose bounds fall outside the border-box, producing the visible
-        // "half the petals disappear" artefact.
-        if (uL < 0 || uT < 0) {
-          repeaterOffsetX = uL;
-          repeaterOffsetY = uT;
-        }
-        EmitLeftTopCss(style, positionSet, renderPos.x + repeaterOffsetX,
-                       renderPos.y + repeaterOffsetY);
-        if (uw > 0) {
-          style += ";width:" + CssFloatToString(uw) + "px";
-        }
-        if (uh > 0) {
-          style += ";height:" + CssFloatToString(uh) + "px";
-        }
-        style += ";overflow:visible";
-      }
-    }
-    if (!positionSet) {
-      if (!FloatNearlyZero(renderPos.x) || !FloatNearlyZero(renderPos.y)) {
-        EmitLeftTopCss(style, positionSet, renderPos.x, renderPos.y);
-      } else if (!transform.empty()) {
-        EmitLeftTopCss(style, positionSet, 0, 0);
-      }
-    }
-    if (!transform.empty()) {
-      style += ";transform:" + transform;
-      style += ";transform-origin:0 0";
-    }
-    // Stash the Repeater origin offset so writeRepeater can prepend a compensating translate
-    // to each copy's transform; the matrix stays in layer-local coordinates as before.
-    _ctx->repeaterOriginOffsetX = repeaterOffsetX;
-    _ctx->repeaterOriginOffsetY = repeaterOffsetY;
-    // Child layers (layer->children) are absolutely positioned inside this div and use their
-    // own renderPos for CSS left/top. When this div was shifted up/left by the union-bounds
-    // expansion, child layers need the inverse offset added to their renderPos so they remain
-    // at the correct document position (e.g. game_hud ReticleComplex: div shifts up by 228px
-    // but the circle/triangle children must still paint at the layer origin, not 228px higher).
-    _ctx->childLayerOffsetX = -repeaterOffsetX;
-    _ctx->childLayerOffsetY = -repeaterOffsetY;
-    _ctx->savedChildLayerOffsetX = _ctx->childLayerOffsetX;
-    _ctx->savedChildLayerOffsetY = _ctx->childLayerOffsetY;
-    // The legacy branch below handled non-Repeater layers and still runs when `repeater` is
-    // null. When a Repeater was present and sized the div above, skip this fallback.
-    if (!repeater && (isFlexContainer || !layer->contents.empty() ||
-                      layer->composition != nullptr || !layer->children.empty())) {
-      auto bounds = layer->layoutBounds();
-      float outW = bounds.width;
-      float outH = bounds.height;
-      // When a non-flex Layer has no authored width/height, `layoutBounds()` comes from
-      // content geometry without stroke expansion (e.g. Path::onMeasure). Meanwhile child
-      // `<svg>` elements emitted by `renderSVG` expand their box by `stroke->width`, which can
-      // make the child SVG wider/taller than the parent div and mislead downstream Flex
-      // inference on round-trip import. Expand un-authored axes to cover the stroke-padded
-      // extent of contents.
-      // Only the animated export needs this: it coalesces the child draws into one <svg>, whose
-      // padded box can exceed the Layer box. A static export keeps one <svg> per draw and must stay
-      // byte-identical to the behaviour before animation support was added.
-      if (!_ctx->animation.elementIds.empty() && layer->layout == LayoutMode::None &&
-          !layer->contents.empty() && (std::isnan(layer->width) || std::isnan(layer->height))) {
-        float maxRight = outW;
-        float maxBottom = outH;
-        ExpandStrokePaddedExtent(layer->contents, Matrix::Identity(), maxRight, maxBottom);
-        if (std::isnan(layer->width)) {
-          outW = maxRight;
-        }
-        if (std::isnan(layer->height)) {
-          outH = maxBottom;
-        }
-      }
-      if (outW > 0) {
-        style += ";width:" + CssFloatToString(outW) + "px";
-      }
-      if (outH > 0) {
-        style += ";height:" + CssFloatToString(outH) + "px";
-      }
-    }
-  }
-
-  std::string scrollRectContentStyle;
-  // Flex container properties
-  if (isFlexContainer) {
-    if (needScrollRectWrapper) {
-      emitFlexContainerStyle(scrollRectContentStyle, layer, isFlexItem);
-      auto bounds = layer->layoutBounds();
-      if (bounds.width > 0 && scrollRectContentStyle.find("width:") == std::string::npos) {
-        scrollRectContentStyle += ";width:" + CssFloatToString(bounds.width) + "px";
-      }
-      if (bounds.height > 0 && scrollRectContentStyle.find("height:") == std::string::npos) {
-        scrollRectContentStyle += ";height:" + CssFloatToString(bounds.height) + "px";
-      }
-    } else {
-      emitFlexContainerStyle(style, layer, isFlexItem);
-    }
-  }
+  auto layoutStyle = buildLayerLayoutStyle(layer, bakedTexture, isFlexItem, parentLayout);
+  auto& style = layoutStyle.style;
+  auto& scrollRectContentStyle = layoutStyle.scrollRectStyle;
+  bool isFlexContainer = layoutStyle.isFlexContainer;
+  bool needScrollRectWrapper = layoutStyle.needScrollRectWrapper;
 
   if (layer->preserve3D) {
     style += ";transform-style:preserve-3d";
@@ -3012,325 +3268,20 @@ void HTMLWriter::writeLayer(HTMLBuilder& out, const Layer* layer, float parentAl
 
   out.closeTagStart();
 
-  if (bakedTexture != nullptr) {
-    // A Repeater can move the parent div into the negative quadrants; the image itself is already
-    // positioned in layer-local bounds, so subtract that parent shift to avoid applying it twice.
-    float imageLeft = bakedTexture->bounds.x - _ctx->repeaterOriginOffsetX;
-    float imageTop = bakedTexture->bounds.y - _ctx->repeaterOriginOffsetY;
-    std::string imageStyle = "position:absolute;left:" + CssFloatToString(imageLeft) +
-                             "px;top:" + CssFloatToString(imageTop) +
-                             "px;width:" + CssFloatToString(bakedTexture->bounds.width) +
-                             "px;height:" + CssFloatToString(bakedTexture->bounds.height) + "px";
-    float imageAlpha = childDistribute ? layerAlpha : 1.0f;
-    if (imageAlpha < 1.0f) {
-      imageStyle += ";opacity:" + CssFloatToString(imageAlpha);
-    }
-    out.openTag("img");
-    out.addAttr("src", bakedTexture->imageSrc);
-    out.addAttr("style", imageStyle);
-    out.closeTagSelfClosing();
-    out.closeTag();
-    return;
-  }
-
-  // Emit sibling-div DropShadow shadows first so they sit beneath both belowStyles-driven
-  // elements and the layer's own contents/children in painter's order.
-  for (const auto& shadowStyle : filterStyle.pendingSiblingShadows) {
-    out.openTag("div");
-    if (!shadowStyle.first.empty()) {
-      out.addAttr("id", shadowStyle.first);
-    }
-    out.addAttr("style", shadowStyle.second);
-    out.closeTagSelfClosing();
-  }
-
-  for (auto& [styleType, ls] : filterStyle.belowStyles) {
-    auto blendStr = BlendModeToMixBlendMode(ls->blendMode);
-    if (styleType == NodeType::DropShadowStyle) {
-      auto ds = static_cast<const DropShadowStyle*>(ls);
-      std::string shadowStyle = "position:absolute;inset:0";
-      if (blendStr) {
-        shadowStyle += ";mix-blend-mode:";
-        shadowStyle += blendStr;
-      }
-      bool isUniformBlur = FloatNearlyZero(ds->blurX - ds->blurY);
-      if (isUniformBlur && ds->showBehindLayer) {
-        shadowStyle += ";filter:drop-shadow(" + CssFloatToString(ds->offsetX) + "px " +
-                       CssFloatToString(ds->offsetY) + "px " + CssFloatToString(ds->blurX) + "px " +
-                       ColorToRGBA(ds->color) + ")";
-        out.openTag("div");
-        out.addAttr("style", shadowStyle);
-        out.closeTagSelfClosing();
-      } else {
-        std::string filterId = _ctx->nextId("dsblend");
-        _defs->openTag("filter");
-        _defs->addAttr("id", filterId);
-        _defs->addAttr("x", "-50%");
-        _defs->addAttr("y", "-50%");
-        _defs->addAttr("width", "200%");
-        _defs->addAttr("height", "200%");
-        _defs->closeTagStart();
-        _defs->openTag("feGaussianBlur");
-        _defs->addAttr("in", "SourceGraphic");
-        _defs->addAttr("stdDeviation",
-                       CssFloatToString(ds->blurX) + " " + CssFloatToString(ds->blurY));
-        _defs->addAttr("result", "blur");
-        _defs->closeTagSelfClosing();
-        _defs->openTag("feOffset");
-        _defs->addAttr("in", "blur");
-        _defs->addAttr("dx", CssFloatToString(ds->offsetX));
-        _defs->addAttr("dy", CssFloatToString(ds->offsetY));
-        _defs->addAttr("result", "offsetBlur");
-        _defs->closeTagSelfClosing();
-        _defs->openTag("feFlood");
-        _defs->addAttr("flood-color", ColorToSVGHex(ds->color));
-        if (ds->color.alpha < 1.0f) {
-          _defs->addAttr("flood-opacity", CssFloatToString(ds->color.alpha));
-        }
-        _defs->addAttr("result", "color");
-        _defs->closeTagSelfClosing();
-        _defs->openTag("feComposite");
-        _defs->addAttr("in", "color");
-        _defs->addAttr("in2", "offsetBlur");
-        _defs->addAttr("operator", "in");
-        _defs->addAttr("result", "shadow");
-        _defs->closeTagSelfClosing();
-        if (!ds->showBehindLayer) {
-          _defs->openTag("feComposite");
-          _defs->addAttr("in", "shadow");
-          _defs->addAttr("in2", "SourceGraphic");
-          _defs->addAttr("operator", "out");
-          _defs->addAttr("result", "shadow");
-          _defs->closeTagSelfClosing();
-        }
-        _defs->closeTag();  // </filter>
-        shadowStyle += ";filter:url(#" + filterId + ")";
-        out.openTag("div");
-        out.addAttr("style", shadowStyle);
-        out.closeTagSelfClosing();
-      }
-    } else if (styleType == NodeType::BackgroundBlurStyle) {
-      auto blur = static_cast<const BackgroundBlurStyle*>(ls);
-      float avg = (blur->blurX + blur->blurY) / 2.0f;
-      if (avg > 0) {
-        std::string blurStyle = "position:absolute;inset:0;backdrop-filter:blur(" +
-                                CssFloatToString(avg) + "px);-webkit-backdrop-filter:blur(" +
-                                CssFloatToString(avg) + "px)";
-        blurStyle += ClipPathFromContents(layer);
-        if (blendStr) {
-          blurStyle += ";mix-blend-mode:";
-          blurStyle += blendStr;
-        }
-        out.openTag("div");
-        out.addAttr("style", blurStyle);
-        out.closeTagSelfClosing();
-      }
-    }
-  }
-
-  for (auto* ls : layer->styles) {
-    if (ls->nodeType() == NodeType::BackgroundBlurStyle && ls->blendMode == BlendMode::Normal) {
-      auto blur = static_cast<const BackgroundBlurStyle*>(ls);
-      float avg = (blur->blurX + blur->blurY) / 2.0f;
-      if (avg > 0) {
-        std::string blurStyle = "position:absolute;inset:0;backdrop-filter:blur(" +
-                                CssFloatToString(avg) + "px);-webkit-backdrop-filter:blur(" +
-                                CssFloatToString(avg) + "px)" + ClipPathFromContents(layer);
-        // The box-shadow fallback pushes group opacity down to siblings. The backdrop-filter
-        // div is its own sibling, so it also needs the distributed alpha; otherwise the blurred
-        // backdrop renders at full strength while the glass/inner content appear dimmed.
-        if (filterStyle.suppressGroupOpacity && layerAlpha < 1.0f) {
-          blurStyle += ";opacity:" + CssFloatToString(layerAlpha);
-        }
-        out.openTag("div");
-        out.addAttr("style", blurStyle);
-        out.closeTagSelfClosing();
-      }
-    }
-  }
-
-  if (needScrollRectWrapper) {
-    auto& sr = layer->scrollRect;
-    out.openTag("div");
-    out.addAttr("style", "position:absolute;left:0px;top:0px;width:" + CssFloatToString(sr.width) +
-                             "px;height:" + CssFloatToString(sr.height) + "px;overflow:hidden");
-    out.closeTagStart();
-    out.openTag("div");
-    std::string contentStyle = "position:relative;left:" + CssFloatToString(-sr.x) +
-                               "px;top:" + CssFloatToString(-sr.y) + "px";
-    contentStyle += scrollRectContentStyle;
-    out.addAttr("style", contentStyle);
-    out.closeTagStart();
-  }
-
-  float contentAlpha = childDistribute ? layerAlpha : 1.0f;
-  if (fadeScope.active) {
-    // The paints read this layer's animated alpha from its own variable, which carries the absolute
-    // value, so they must not multiply the authored one on top of it.
-    contentAlpha = distributeAlpha ? parentAlpha : 1.0f;
-  }
-
-  // Set font hoist context so writeText can skip inherited font properties.
-  auto savedFontHoistSig = _ctx->fontHoistSignature;
-  if (fontHoisted) {
-    _ctx->fontHoistSignature = fontSig;
-  } else {
-    _ctx->fontHoistSignature = {};
-  }
-
-  if (filterStyle.useMirrorTile) {
-    // Simulate BlurFilter.tileMode=Mirror with a 3-layer DOM:
-    //   <clip>      position:absolute, left:-margin, top:-margin, size=(W+2m) x (H+2m),
-    //               overflow:hidden — the visible blur-halo window (matches tgfx's
-    //               filterBounds = rect.makeOutset(2*sigma, 2*sigma)).
-    //   <grid>        position:absolute, size=(W+2m) x (H+2m), filter:blur(radius) —
-    //                 receives the 9 mirrored tiles; the blur convolves across tile seams.
-    //     <tile[0..8]> 9 copies of the layer's inner content, flipped via scale(±1,±1) and
-    //                  translated into a 3x3 arrangement. Center tile sits at (margin, margin),
-    //                  so after the overflow:hidden clip the visible rect is exactly the
-    //                  layer's original W x H plus a `margin`-wide halo on every side.
-    auto* bf = static_cast<const BlurFilter*>(layer->filters[0]);
-    float blurRadius =
-        bf->blurX;  // NeedsMirrorTiling only matches uniform blur (filters.size()==1)
-    // Match tgfx's GaussianBlurImageFilter::onFilterBounds which outsets by 2*sigma. Using the
-    // same margin keeps HTML's visible halo bbox consistent with PAGX native rendering.
-    float margin = 2.0f * blurRadius;
-    float clipW = filterStyle.mirrorTileWidth + 2.0f * margin;
-    float clipH = filterStyle.mirrorTileHeight + 2.0f * margin;
-
-    out.openTag("div");
-    std::string clipStyle = "position:absolute;left:" + CssFloatToString(-margin) +
-                            "px;top:" + CssFloatToString(-margin) +
-                            "px;width:" + CssFloatToString(clipW) +
-                            "px;height:" + CssFloatToString(clipH) + "px;overflow:hidden";
-    out.addAttr("style", clipStyle);
-    out.closeTagStart();
-
-    out.openTag("div");
-    std::string gridStyle = "position:absolute;left:0;top:0;width:" + CssFloatToString(clipW) +
-                            "px;height:" + CssFloatToString(clipH) + "px;filter:blur(" +
-                            CssFloatToString(blurRadius) + "px)";
-    out.addAttr("style", gridStyle);
-    out.closeTagStart();
-
-    // Tile positions and mirror transforms. Tile wrappers are anchored at (0,0) with size
-    // W x H; `transform: translate(tx, ty) scale(sx, sy)` places them in a 3x3 grid whose
-    // center tile lands at (margin, margin) inside the clip+grid wrapper. Because CSS applies
-    // scale with the default origin (box center), scale(-1,1) flips pixels around the tile's
-    // vertical midline without changing its bounding box, and `translate(-W + margin, margin)
-    // scale(-1, 1)` places the flipped tile so its right edge (now source x=0) is adjacent to
-    // the center tile's left edge (source x=0) — the mirror-repeat seam.
-    struct Tile {
-      float tx, ty, sx, sy;
-    };
-    const float W = filterStyle.mirrorTileWidth;
-    const float H = filterStyle.mirrorTileHeight;
-    const Tile tiles[9] = {
-        {-W + margin, -H + margin, -1.0f, -1.0f},  // TL
-        {margin, -H + margin, 1.0f, -1.0f},        // T
-        {W + margin, -H + margin, -1.0f, -1.0f},   // TR
-        {-W + margin, margin, -1.0f, 1.0f},        // L
-        {margin, margin, 1.0f, 1.0f},              // C
-        {W + margin, margin, -1.0f, 1.0f},         // R
-        {-W + margin, H + margin, -1.0f, -1.0f},   // BL
-        {margin, H + margin, 1.0f, -1.0f},         // B
-        {W + margin, H + margin, -1.0f, -1.0f},    // BR
-    };
-    for (const auto& t : tiles) {
-      out.openTag("div");
-      std::string ts = "position:absolute;left:0;top:0;width:" + CssFloatToString(W) +
-                       "px;height:" + CssFloatToString(H) + "px";
-      if (t.tx != 0 || t.ty != 0 || t.sx != 1.0f || t.sy != 1.0f) {
-        ts += ";transform:translate(" + CssFloatToString(t.tx) + "px," + CssFloatToString(t.ty) +
-              "px)";
-        if (t.sx != 1.0f || t.sy != 1.0f) {
-          ts += " scale(" + CssFloatToString(t.sx) + "," + CssFloatToString(t.sy) + ")";
-        }
-      }
-      out.addAttr("style", ts);
-      out.closeTagStart();
-      writeLayerInner(out, layer, contentAlpha, childDistribute, isFlexContainer);
-      out.closeTag();
-    }
-    out.closeTag();  // grid wrapper (blur)
-    out.closeTag();  // clip wrapper
-  } else {
-    writeLayerInner(out, layer, contentAlpha, childDistribute, isFlexContainer);
-  }
-
-  for (auto& [styleType, ls] : filterStyle.aboveStyles) {
-    auto blendStr = BlendModeToMixBlendMode(ls->blendMode);
-    if (styleType == NodeType::InnerShadowStyle) {
-      auto is = static_cast<const InnerShadowStyle*>(ls);
-      std::string signature = "issb:" + CssFloatToString(is->offsetX) + "," +
-                              CssFloatToString(is->offsetY) + "," + CssFloatToString(is->blurX) +
-                              "," + CssFloatToString(is->blurY) + "," + ColorToRGBA(is->color);
-      std::string fid = lookupFilterId(signature);
-      if (fid.empty()) {
-        fid = _ctx->nextId("isf");
-        _defs->openTag("filter");
-        _defs->addAttr("id", fid);
-        _defs->addAttr("x", "-50%");
-        _defs->addAttr("y", "-50%");
-        _defs->addAttr("width", "200%");
-        _defs->addAttr("height", "200%");
-        _defs->addAttr("color-interpolation-filters", "sRGB");
-        _defs->closeTagStart();
-        _defs->openTag("feOffset");
-        _defs->addAttr("in", "SourceAlpha");
-        if (!FloatNearlyZero(is->offsetX)) {
-          _defs->addAttr("dx", CssFloatToString(is->offsetX));
-        }
-        if (!FloatNearlyZero(is->offsetY)) {
-          _defs->addAttr("dy", CssFloatToString(is->offsetY));
-        }
-        _defs->addAttr("result", "iOff");
-        _defs->closeTagSelfClosing();
-        _defs->openTag("feComposite");
-        _defs->addAttr("in", "SourceAlpha");
-        _defs->addAttr("in2", "iOff");
-        _defs->addAttr("operator", "arithmetic");
-        _defs->addAttr("k2", "-1");
-        _defs->addAttr("k3", "1");
-        _defs->addAttr("result", "iComp");
-        _defs->closeTagSelfClosing();
-        std::string sd = CssFloatToString(is->blurX);
-        if (is->blurX != is->blurY) {
-          sd += " " + CssFloatToString(is->blurY);
-        }
-        _defs->openTag("feGaussianBlur");
-        _defs->addAttr("in", "iComp");
-        _defs->addAttr("stdDeviation", sd);
-        _defs->addAttr("result", "iBlur");
-        _defs->closeTagSelfClosing();
-        _defs->openTag("feColorMatrix");
-        _defs->addAttr("in", "iBlur");
-        _defs->addAttr("type", "matrix");
-        _defs->addAttr("values", "0 0 0 0 " + CssFloatToString(is->color.red) + " 0 0 0 0 " +
-                                     CssFloatToString(is->color.green) + " 0 0 0 0 " +
-                                     CssFloatToString(is->color.blue) + " 0 0 0 " +
-                                     CssFloatToString(is->color.alpha) + " 0");
-        _defs->closeTagSelfClosing();
-        _defs->closeTag();
-        registerFilterId(signature, fid);
-      }
-      std::string shadowStyle = "position:absolute;inset:0;filter:url(#" + fid + ")";
-      if (blendStr) {
-        shadowStyle += ";mix-blend-mode:";
-        shadowStyle += blendStr;
-      }
-      out.openTag("div");
-      out.addAttr("style", shadowStyle);
-      out.closeTagSelfClosing();
-    }
-  }
-
-  if (needScrollRectWrapper) {
-    out.closeTag();  // inner offset div
-    out.closeTag();  // clip wrapper div
-  }
-
-  _ctx->fontHoistSignature = savedFontHoistSig;
+  LayerContentState contentState = {};
+  contentState.bakedTexture = bakedTexture;
+  contentState.filterStyle = std::move(filterStyle);
+  contentState.scrollRectStyle = std::move(scrollRectContentStyle);
+  contentState.fontSignature = fontSig;
+  contentState.layerAlpha = layerAlpha;
+  contentState.parentAlpha = parentAlpha;
+  contentState.distributeAlpha = distributeAlpha;
+  contentState.childDistribute = childDistribute;
+  contentState.fadeActive = fadeScope.active;
+  contentState.isFlexContainer = isFlexContainer;
+  contentState.needScrollRectWrapper = needScrollRectWrapper;
+  contentState.fontHoisted = fontHoisted;
+  writeLayerContent(out, layer, std::move(contentState));
 
   out.closeTag();
 }

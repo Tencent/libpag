@@ -59,6 +59,7 @@ struct SVGTextureFilterAttributes {
   std::string metadataSeed = {};
   std::string metadataSizeX = {};
   std::string metadataSizeY = {};
+  std::string metadataRadius = {};
   bool clipToShape = false;
 };
 

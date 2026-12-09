@@ -20,7 +20,6 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
-#include "pagx/PAGXDefaults.h"
 #include "pagx/nodes/TextureFilter.h"
 #include "pagx/utils/StringParser.h"
 #include "pagx/xml/XMLDOM.h"
@@ -33,8 +32,8 @@ constexpr const char* kThreeOctaves = "3";
 constexpr const char* kRedChannel = "R";
 constexpr const char* kGreenChannel = "G";
 
-bool IsFinitePositive(float value) {
-  return std::isfinite(value) && value > 0.0f;
+bool IsFiniteNonNegative(float value) {
+  return std::isfinite(value) && value >= 0.0f;
 }
 
 std::string Trim(std::string value) {
@@ -64,9 +63,11 @@ static uint32_t TextureSVGSeed(uint32_t seed) {
 }
 
 static float TextureSVGFrequency(float size) {
-  const float effectiveSize =
-      std::isfinite(size) && size > 0.0f ? size : Default<TextureFilter>().sizeX;
-  return 1.0f / effectiveSize;
+  return std::isfinite(size) && size > 0.0f ? 1.0f / size : 0.0f;
+}
+
+static float TextureSVGSize(float frequency) {
+  return std::isfinite(frequency) && frequency > 0.0f ? 1.0f / frequency : 0.0f;
 }
 
 SVGTextureFilterParams MakeSVGTextureFilterParams(const TextureFilter* filter) {
@@ -115,6 +116,7 @@ SVGTextureFilterAttributes ReadSVGTextureFilterAttributes(
   attributes.metadataSeed = ReadAttribute(noise, "data-pagx-seed");
   attributes.metadataSizeX = ReadAttribute(noise, "data-pagx-size-x");
   attributes.metadataSizeY = ReadAttribute(noise, "data-pagx-size-y");
+  attributes.metadataRadius = ReadAttribute(noise, "data-pagx-radius");
   attributes.displacementScale = ReadAttribute(displacement, "scale");
   attributes.xChannelSelector = ReadAttribute(displacement, "xChannelSelector");
   attributes.yChannelSelector = ReadAttribute(displacement, "yChannelSelector");
@@ -132,13 +134,13 @@ SVGTextureFilterParseResult ParseSVGTextureFilterAttributes(
   }
 
   auto frequency = ParseFloatList(attributes.baseFrequency);
-  if (frequency.empty() || !IsFinitePositive(frequency[0]) ||
-      (frequency.size() > 1 && !IsFinitePositive(frequency[1]))) {
+  if (frequency.empty() || !IsFiniteNonNegative(frequency[0]) ||
+      (frequency.size() > 1 && !IsFiniteNonNegative(frequency[1]))) {
     return result;
   }
 
-  auto sizeX = 1.0f / frequency[0];
-  auto sizeY = frequency.size() > 1 ? 1.0f / frequency[1] : sizeX;
+  auto sizeX = TextureSVGSize(frequency[0]);
+  auto sizeY = frequency.size() > 1 ? TextureSVGSize(frequency[1]) : sizeX;
   auto sizeXText = Trim(attributes.metadataSizeX);
   auto sizeYText = Trim(attributes.metadataSizeY);
   if ((!sizeXText.empty() && !ParseFiniteFloat(sizeXText, &sizeX)) ||
@@ -156,6 +158,12 @@ SVGTextureFilterParseResult ParseSVGTextureFilterAttributes(
     return result;
   }
   auto radius = std::fabs(scale) * 0.5f;
+  auto radiusText = Trim(attributes.metadataRadius);
+  if (!radiusText.empty() && !ParseFiniteFloat(radiusText, &radius)) {
+    result.warnings.push_back(
+        "TextureFilter radius attribute must be a finite number; filter ignored.");
+    return result;
+  }
   if (!std::isfinite(sizeX) || !std::isfinite(sizeY) || !std::isfinite(radius)) {
     result.warnings.push_back("TextureFilter parameters overflow float range; filter ignored.");
     return result;

@@ -336,15 +336,39 @@ const char* SkipWhitespaceAndComma(const char* ptr, const char* end) {
   return ptr;
 }
 
-bool ParseStrictFloat(const std::string& text, float* outValue) {
+namespace {
+
+enum class FloatEndPolicy {
+  RequireEnd,
+  AllowTrailingWhitespace,
+};
+
+bool ParseFloatWithPolicy(const std::string& text, float* outValue, FloatEndPolicy policy) {
+  if (outValue == nullptr) {
+    return false;
+  }
   const char* start = text.c_str();
   char* endPtr = nullptr;
   float value = strtof(start, &endPtr);
-  if (endPtr == start || *endPtr != '\0' || !std::isfinite(value)) {
+  if (endPtr == start) {
+    return false;
+  }
+  if (policy == FloatEndPolicy::AllowTrailingWhitespace) {
+    while (*endPtr != '\0' && std::isspace(static_cast<unsigned char>(*endPtr)) != 0) {
+      ++endPtr;
+    }
+  }
+  if (*endPtr != '\0' || !std::isfinite(value)) {
     return false;
   }
   *outValue = value;
   return true;
+}
+
+}  // namespace
+
+bool ParseStrictFloat(const std::string& text, float* outValue) {
+  return ParseFloatWithPolicy(text, outValue, FloatEndPolicy::RequireEnd);
 }
 
 bool ParseStrictInt(const std::string& text, int* outValue, bool* outOfRange) {
@@ -877,22 +901,7 @@ std::string FloatToString(float value) {
 }
 
 bool ParseFiniteFloat(const std::string& text, float* value) {
-  if (value == nullptr || text.empty()) {
-    return false;
-  }
-  char* end = nullptr;
-  auto parsed = std::strtof(text.c_str(), &end);
-  if (end == text.c_str()) {
-    return false;
-  }
-  while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end)) != 0) {
-    ++end;
-  }
-  if (*end != '\0' || !std::isfinite(parsed)) {
-    return false;
-  }
-  *value = parsed;
-  return true;
+  return ParseFloatWithPolicy(text, value, FloatEndPolicy::AllowTrailingWhitespace);
 }
 
 std::string CoordToString(float value) {

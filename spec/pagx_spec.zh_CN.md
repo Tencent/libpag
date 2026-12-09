@@ -1341,7 +1341,9 @@ SVG 的 `rotate(θ, cx, cy)` 可以用 `anchor="cx,cy"` 加只含线性部分（
 传入的数值也会执行相同的有限范围规范化作为防御。
 
 当任一尺寸或 `radius` 为零时，SVG 与 HTML 近似输出仍保留一个显式的恒等纹理原语，使滤镜类型
-和可编辑参数能够往返保存。
+和可编辑参数能够往返保存。size 为 0 时序列化为 0 noise frequency；
+`data-pagx-size-x`、`data-pagx-size-y` 和 `data-pagx-radius` 用于保存近似格式无法自行推导的
+精确可编辑值。
 
 图层内的 `filters` 数组顺序就是滤镜应用顺序。图层样式先于图层滤镜应用；纹理保持其原始
 位置，不会相对其他滤镜重排。

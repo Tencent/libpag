@@ -102,6 +102,7 @@ static void AppendTextureFilterPrimitive(HTMLBuilder* defs, const TextureFilter*
   defs->addAttr("data-pagx-seed", std::to_string(params.seed));
   defs->addAttr("data-pagx-size-x", FloatToString(params.sizeX));
   defs->addAttr("data-pagx-size-y", FloatToString(params.sizeY));
+  defs->addAttr("data-pagx-radius", FloatToString(params.radius));
   defs->addAttr("data-pagx-clip-to-shape", params.clipToShape ? "true" : "false");
   defs->addAttr("result", noiseId);
   defs->closeTagSelfClosing();
@@ -129,6 +130,236 @@ static void AppendTextureFilterPrimitive(HTMLBuilder* defs, const TextureFilter*
   defs->closeTagSelfClosing();
   currentInput = clippedId;
 }
+
+namespace {
+
+struct FilterPipelineState {
+  HTMLBuilder* defs = nullptr;
+  HTMLWriterContext* context = nullptr;
+  int resultIndex = 0;
+  std::string currentInput = "SourceGraphic";
+  std::string alphaResult = "SourceAlpha";
+  bool alphaDirty = false;
+};
+
+void WriteFilterFloodId(FilterPipelineState& state, const LayerFilter* filter) {
+  // Colour channels animate flood-color on this element; the surrounding geometry is static.
+  auto floodIt = state.context->animation.filterFloodIds.find(filter);
+  if (floodIt != state.context->animation.filterFloodIds.end()) {
+    state.defs->addAttr("id", floodIt->second);
+  }
+}
+
+void WriteBlurFilterPrimitive(FilterPipelineState& state, const BlurFilter* blur) {
+  // TODO: BlurFilter.tileMode is ignored. SVG feGaussianBlur has no equivalent of
+  // TileMode (Clamp/Repeat/Mirror/Decal); it always uses Decal-like behavior.
+  std::string blurId = "blur" + std::to_string(state.resultIndex++);
+  state.defs->openTag("feGaussianBlur");
+  state.defs->addAttr("in", state.currentInput);
+  std::string sd = CssFloatToString(blur->blurX);
+  if (blur->blurX != blur->blurY) {
+    sd += " " + CssFloatToString(blur->blurY);
+  }
+  state.defs->addAttr("stdDeviation", sd);
+  state.defs->addAttr("result", blurId);
+  state.defs->closeTagSelfClosing();
+  state.currentInput = blurId;
+  state.alphaDirty = true;
+}
+
+void WriteDropShadowFilterPrimitive(FilterPipelineState& state, const DropShadowFilter* shadow) {
+  std::string i = std::to_string(state.resultIndex++);
+  std::string alphaIn = EnsurePipelineAlpha(state.defs, state.resultIndex, state.currentInput,
+                                            state.alphaResult, state.alphaDirty);
+  state.defs->openTag("feGaussianBlur");
+  state.defs->addAttr("in", alphaIn);
+  std::string sd = CssFloatToString(shadow->blurX);
+  if (shadow->blurX != shadow->blurY) {
+    sd += " " + CssFloatToString(shadow->blurY);
+  }
+  state.defs->addAttr("stdDeviation", sd);
+  state.defs->addAttr("result", "sBlur" + i);
+  state.defs->closeTagSelfClosing();
+  std::string offsetRes = "sBlur" + i;
+  if (!FloatNearlyZero(shadow->offsetX) || !FloatNearlyZero(shadow->offsetY)) {
+    state.defs->openTag("feOffset");
+    state.defs->addAttr("in", offsetRes);
+    if (!FloatNearlyZero(shadow->offsetX)) {
+      state.defs->addAttr("dx", CssFloatToString(shadow->offsetX));
+    }
+    if (!FloatNearlyZero(shadow->offsetY)) {
+      state.defs->addAttr("dy", CssFloatToString(shadow->offsetY));
+    }
+    state.defs->addAttr("result", "sOff" + i);
+    state.defs->closeTagSelfClosing();
+    offsetRes = "sOff" + i;
+  }
+  state.defs->openTag("feColorMatrix");
+  state.defs->addAttr("in", offsetRes);
+  state.defs->addAttr("type", "matrix");
+  state.defs->addAttr("values", "0 0 0 0 " + CssFloatToString(shadow->color.red) + " 0 0 0 0 " +
+                                    CssFloatToString(shadow->color.green) + " 0 0 0 0 " +
+                                    CssFloatToString(shadow->color.blue) + " 0 0 0 " +
+                                    CssFloatToString(shadow->color.alpha) + " 0");
+  state.defs->addAttr("result", "sDrop" + i);
+  state.defs->closeTagSelfClosing();
+  if (shadow->shadowOnly) {
+    // The next stage consumes the shadow-coloured alpha without restoring the source.
+    state.currentInput = "sDrop" + i;
+  } else {
+    // feMerge stacks bottom-first, so the shadow is emitted before the source.
+    state.defs->openTag("feMerge");
+    state.defs->addAttr("result", "sMerged" + i);
+    state.defs->closeTagStart();
+    state.defs->openTag("feMergeNode");
+    state.defs->addAttr("in", "sDrop" + i);
+    state.defs->closeTagSelfClosing();
+    state.defs->openTag("feMergeNode");
+    state.defs->addAttr("in", state.currentInput);
+    state.defs->closeTagSelfClosing();
+    state.defs->closeTag();
+    state.currentInput = "sMerged" + i;
+  }
+  state.alphaDirty = true;
+}
+
+void WriteInnerShadowFilterPrimitive(FilterPipelineState& state, const InnerShadowFilter* shadow) {
+  std::string i = std::to_string(state.resultIndex++);
+  std::string alphaIn = EnsurePipelineAlpha(state.defs, state.resultIndex, state.currentInput,
+                                            state.alphaResult, state.alphaDirty);
+  // Invert the source alpha so the blurred result bleeds inward from every edge. The arithmetic
+  // SourceAlpha - offsetAlpha alternative only leaves a faint one-sided band.
+  state.defs->openTag("feComponentTransfer");
+  state.defs->addAttr("in", alphaIn);
+  state.defs->addAttr("result", "iInv" + i);
+  state.defs->closeTagStart();
+  state.defs->openTag("feFuncA");
+  state.defs->addAttr("type", "table");
+  state.defs->addAttr("tableValues", "1 0");
+  state.defs->closeTagSelfClosing();
+  state.defs->closeTag();
+  std::string sd = CssFloatToString(shadow->blurX);
+  if (shadow->blurX != shadow->blurY) {
+    sd += " " + CssFloatToString(shadow->blurY);
+  }
+  state.defs->openTag("feGaussianBlur");
+  state.defs->addAttr("in", "iInv" + i);
+  state.defs->addAttr("stdDeviation", sd);
+  state.defs->addAttr("result", "iBlur" + i);
+  state.defs->closeTagSelfClosing();
+  std::string blurredResult = "iBlur" + i;
+  if (!FloatNearlyZero(shadow->offsetX) || !FloatNearlyZero(shadow->offsetY)) {
+    state.defs->openTag("feOffset");
+    state.defs->addAttr("in", blurredResult);
+    if (!FloatNearlyZero(shadow->offsetX)) {
+      state.defs->addAttr("dx", CssFloatToString(shadow->offsetX));
+    }
+    if (!FloatNearlyZero(shadow->offsetY)) {
+      state.defs->addAttr("dy", CssFloatToString(shadow->offsetY));
+    }
+    state.defs->addAttr("result", "iOff" + i);
+    state.defs->closeTagSelfClosing();
+    blurredResult = "iOff" + i;
+  }
+  state.defs->openTag("feFlood");
+  WriteFilterFloodId(state, shadow);
+  state.defs->addAttr("flood-color", ColorToSVGHex(shadow->color));
+  if (shadow->color.alpha < 1.0f) {
+    state.defs->addAttr("flood-opacity", CssFloatToString(shadow->color.alpha));
+  }
+  state.defs->addAttr("result", "iFlood" + i);
+  state.defs->closeTagSelfClosing();
+  state.defs->openTag("feComposite");
+  state.defs->addAttr("in", "iFlood" + i);
+  state.defs->addAttr("in2", blurredResult);
+  state.defs->addAttr("operator", "in");
+  state.defs->addAttr("result", "iShadow" + i);
+  state.defs->closeTagSelfClosing();
+  state.defs->openTag("feComposite");
+  state.defs->addAttr("in", "iShadow" + i);
+  state.defs->addAttr("in2", alphaIn);
+  state.defs->addAttr("operator", "in");
+  state.defs->addAttr("result", "iClip" + i);
+  state.defs->closeTagSelfClosing();
+  if (shadow->shadowOnly) {
+    state.currentInput = "iClip" + i;
+    state.alphaDirty = true;
+  } else {
+    state.defs->openTag("feMerge");
+    state.defs->addAttr("result", "iMerged" + i);
+    state.defs->closeTagStart();
+    state.defs->openTag("feMergeNode");
+    state.defs->addAttr("in", state.currentInput);
+    state.defs->closeTagSelfClosing();
+    state.defs->openTag("feMergeNode");
+    state.defs->addAttr("in", "iClip" + i);
+    state.defs->closeTagSelfClosing();
+    state.defs->closeTag();
+    state.currentInput = "iMerged" + i;
+    state.alphaResult = alphaIn;
+    state.alphaDirty = false;
+  }
+}
+
+void WriteColorMatrixFilterPrimitive(FilterPipelineState& state,
+                                     const ColorMatrixFilter* colorMatrix) {
+  std::string matrixId = "cm" + std::to_string(state.resultIndex++);
+  state.defs->openTag("feColorMatrix");
+  state.defs->addAttr("in", state.currentInput);
+  state.defs->addAttr("type", "matrix");
+  std::string values;
+  for (size_t j = 0; j < colorMatrix->matrix.size(); j++) {
+    if (j > 0) {
+      values += ' ';
+    }
+    values += CssFloatToString(colorMatrix->matrix[j]);
+  }
+  state.defs->addAttr("values", values);
+  state.defs->addAttr("result", matrixId);
+  state.defs->closeTagSelfClosing();
+  state.currentInput = matrixId;
+  state.alphaDirty = true;
+}
+
+void WriteBlendFilterPrimitive(FilterPipelineState& state, const BlendFilter* blend) {
+  std::string i = std::to_string(state.resultIndex++);
+  std::string alphaIn = EnsurePipelineAlpha(state.defs, state.resultIndex, state.currentInput,
+                                            state.alphaResult, state.alphaDirty);
+  state.defs->openTag("feFlood");
+  WriteFilterFloodId(state, blend);
+  state.defs->addAttr("flood-color", ColorToSVGHex(blend->color));
+  if (blend->color.alpha < 1.0f) {
+    state.defs->addAttr("flood-opacity", CssFloatToString(blend->color.alpha));
+  }
+  state.defs->addAttr("result", "bFlood" + i);
+  state.defs->closeTagSelfClosing();
+  state.defs->openTag("feBlend");
+  state.defs->addAttr("in", "bFlood" + i);
+  state.defs->addAttr("in2", state.currentInput);
+  auto mode = BlendModeToMixBlendMode(blend->blendMode);
+  if (mode) {
+    state.defs->addAttr("mode", mode);
+  }
+  state.defs->addAttr("result", "bBlend" + i);
+  state.defs->closeTagSelfClosing();
+  state.defs->openTag("feComposite");
+  state.defs->addAttr("in", "bBlend" + i);
+  state.defs->addAttr("in2", alphaIn);
+  state.defs->addAttr("operator", "in");
+  state.defs->addAttr("result", "bClip" + i);
+  state.defs->closeTagSelfClosing();
+  state.currentInput = "bClip" + i;
+  // Blend preserves the alpha shape it was clipped against.
+  state.alphaResult = alphaIn;
+  state.alphaDirty = false;
+}
+
+void WriteTextureFilterPrimitive(FilterPipelineState& state, const TextureFilter* texture) {
+  AppendTextureFilterPrimitive(state.defs, texture, state.resultIndex, state.currentInput);
+  state.alphaDirty = true;
+}
+
+}  // namespace
 
 //==============================================================================
 // HTMLWriter – mirror-tile eligibility
@@ -354,252 +585,31 @@ std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters
   writeFilterRegion(plan);
   _defs->closeTagStart();
 
-  // Pipeline state: each filter consumes currentInput (the RGBA result of the preceding filter)
-  // and advances it to its own RGBA output. This mirrors tgfx's ImageFilter::MakeCompose, where a
-  // chain of filters is function composition: filter[n](filter[n-1](...filter[0](source)...)).
-  // alphaResult caches the name of a result whose alpha channel equals the current pipeline alpha;
-  // alphaDirty=true means it is stale and must be recomputed before the next filter that needs
-  // alpha (Drop/Inner), via feColorMatrix extracting the alpha of currentInput.
-  int si = 0;
-  std::string currentInput = "SourceGraphic";
-  std::string alphaResult = "SourceAlpha";
-  bool alphaDirty = false;
-
-  for (auto* f : filters) {
-    switch (f->nodeType()) {
-      case NodeType::BlurFilter: {
-        auto b = static_cast<const BlurFilter*>(f);
-        // TODO: BlurFilter.tileMode is ignored. SVG feGaussianBlur has no equivalent of
-        // TileMode (Clamp/Repeat/Mirror/Decal); it always uses Decal-like behavior.
-        std::string blurId = "blur" + std::to_string(si++);
-        _defs->openTag("feGaussianBlur");
-        _defs->addAttr("in", currentInput);
-        std::string sd = CssFloatToString(b->blurX);
-        if (b->blurX != b->blurY) {
-          sd += " " + CssFloatToString(b->blurY);
-        }
-        _defs->addAttr("stdDeviation", sd);
-        _defs->addAttr("result", blurId);
-        _defs->closeTagSelfClosing();
-        currentInput = blurId;
-        alphaDirty = true;
+  // Each filter consumes the previous RGBA result and advances the shared pipeline. Keeping that
+  // state explicit prevents individual primitives from duplicating the alpha/cache rules.
+  FilterPipelineState state = {};
+  state.defs = _defs;
+  state.context = _ctx;
+  for (auto* filter : filters) {
+    switch (filter->nodeType()) {
+      case NodeType::BlurFilter:
+        WriteBlurFilterPrimitive(state, static_cast<const BlurFilter*>(filter));
         break;
-      }
-      case NodeType::DropShadowFilter: {
-        auto s = static_cast<const DropShadowFilter*>(f);
-        std::string i = std::to_string(si++);
-        std::string alphaIn = EnsurePipelineAlpha(_defs, si, currentInput, alphaResult, alphaDirty);
-        _defs->openTag("feGaussianBlur");
-        _defs->addAttr("in", alphaIn);
-        std::string sd = CssFloatToString(s->blurX);
-        if (s->blurX != s->blurY) {
-          sd += " " + CssFloatToString(s->blurY);
-        }
-        _defs->addAttr("stdDeviation", sd);
-        _defs->addAttr("result", "sBlur" + i);
-        _defs->closeTagSelfClosing();
-        std::string offsetRes = "sBlur" + i;
-        if (!FloatNearlyZero(s->offsetX) || !FloatNearlyZero(s->offsetY)) {
-          _defs->openTag("feOffset");
-          _defs->addAttr("in", offsetRes);
-          if (!FloatNearlyZero(s->offsetX)) {
-            _defs->addAttr("dx", CssFloatToString(s->offsetX));
-          }
-          if (!FloatNearlyZero(s->offsetY)) {
-            _defs->addAttr("dy", CssFloatToString(s->offsetY));
-          }
-          _defs->addAttr("result", "sOff" + i);
-          _defs->closeTagSelfClosing();
-          offsetRes = "sOff" + i;
-        }
-        _defs->openTag("feColorMatrix");
-        _defs->addAttr("in", offsetRes);
-        _defs->addAttr("type", "matrix");
-        _defs->addAttr("values", "0 0 0 0 " + CssFloatToString(s->color.red) + " 0 0 0 0 " +
-                                     CssFloatToString(s->color.green) + " 0 0 0 0 " +
-                                     CssFloatToString(s->color.blue) + " 0 0 0 " +
-                                     CssFloatToString(s->color.alpha) + " 0");
-        _defs->addAttr("result", "sDrop" + i);
-        _defs->closeTagSelfClosing();
-        if (s->shadowOnly) {
-          // Pipeline becomes the shadow-colored offset alpha only.
-          currentInput = "sDrop" + i;
-        } else {
-          // Compose shadow underneath the source: feMerge stacks bottom-first.
-          _defs->openTag("feMerge");
-          _defs->addAttr("result", "sMerged" + i);
-          _defs->closeTagStart();
-          _defs->openTag("feMergeNode");
-          _defs->addAttr("in", "sDrop" + i);
-          _defs->closeTagSelfClosing();
-          _defs->openTag("feMergeNode");
-          _defs->addAttr("in", currentInput);
-          _defs->closeTagSelfClosing();
-          _defs->closeTag();
-          currentInput = "sMerged" + i;
-        }
-        alphaDirty = true;
+      case NodeType::DropShadowFilter:
+        WriteDropShadowFilterPrimitive(state, static_cast<const DropShadowFilter*>(filter));
         break;
-      }
-      case NodeType::InnerShadowFilter: {
-        auto s = static_cast<const InnerShadowFilter*>(f);
-        std::string i = std::to_string(si++);
-        std::string alphaIn = EnsurePipelineAlpha(_defs, si, currentInput, alphaResult, alphaDirty);
-        // Invert current alpha so that exterior becomes opaque and interior becomes transparent.
-        // Blurring the inverted alpha produces a falloff that bleeds into the shape from every
-        // edge, then offsetting and clipping back to the source mask yields the inner shadow.
-        // The arithmetic "SourceAlpha - offsetAlpha" variant only keeps a one-sided edge band
-        // whose blurred energy is too faint to match tgfx's InnerShadowImageFilter.
-        _defs->openTag("feComponentTransfer");
-        _defs->addAttr("in", alphaIn);
-        _defs->addAttr("result", "iInv" + i);
-        _defs->closeTagStart();
-        _defs->openTag("feFuncA");
-        _defs->addAttr("type", "table");
-        _defs->addAttr("tableValues", "1 0");
-        _defs->closeTagSelfClosing();
-        _defs->closeTag();
-        std::string sd = CssFloatToString(s->blurX);
-        if (s->blurX != s->blurY) {
-          sd += " " + CssFloatToString(s->blurY);
-        }
-        _defs->openTag("feGaussianBlur");
-        _defs->addAttr("in", "iInv" + i);
-        _defs->addAttr("stdDeviation", sd);
-        _defs->addAttr("result", "iBlur" + i);
-        _defs->closeTagSelfClosing();
-        std::string blurredResult = "iBlur" + i;
-        if (!FloatNearlyZero(s->offsetX) || !FloatNearlyZero(s->offsetY)) {
-          _defs->openTag("feOffset");
-          _defs->addAttr("in", blurredResult);
-          if (!FloatNearlyZero(s->offsetX)) {
-            _defs->addAttr("dx", CssFloatToString(s->offsetX));
-          }
-          if (!FloatNearlyZero(s->offsetY)) {
-            _defs->addAttr("dy", CssFloatToString(s->offsetY));
-          }
-          _defs->addAttr("result", "iOff" + i);
-          _defs->closeTagSelfClosing();
-          blurredResult = "iOff" + i;
-        }
-        _defs->openTag("feFlood");
-        {
-          // A colour channel animates `flood-color` on this element, which CSS can do; the pipeline's
-          // geometry attributes cannot be animated at all.
-          auto floodIt = _ctx->animation.filterFloodIds.find(f);
-          if (floodIt != _ctx->animation.filterFloodIds.end()) {
-            _defs->addAttr("id", floodIt->second);
-          }
-        }
-        _defs->addAttr("flood-color", ColorToSVGHex(s->color));
-        if (s->color.alpha < 1.0f) {
-          _defs->addAttr("flood-opacity", CssFloatToString(s->color.alpha));
-        }
-        _defs->addAttr("result", "iFlood" + i);
-        _defs->closeTagSelfClosing();
-        _defs->openTag("feComposite");
-        _defs->addAttr("in", "iFlood" + i);
-        _defs->addAttr("in2", blurredResult);
-        _defs->addAttr("operator", "in");
-        _defs->addAttr("result", "iShadow" + i);
-        _defs->closeTagSelfClosing();
-        _defs->openTag("feComposite");
-        _defs->addAttr("in", "iShadow" + i);
-        _defs->addAttr("in2", alphaIn);
-        _defs->addAttr("operator", "in");
-        _defs->addAttr("result", "iClip" + i);
-        _defs->closeTagSelfClosing();
-        if (s->shadowOnly) {
-          currentInput = "iClip" + i;
-          alphaDirty = true;
-        } else {
-          // Compose inner shadow on top of source: feMerge stacks bottom-first, so
-          // currentInput first then iClip over it.
-          _defs->openTag("feMerge");
-          _defs->addAttr("result", "iMerged" + i);
-          _defs->closeTagStart();
-          _defs->openTag("feMergeNode");
-          _defs->addAttr("in", currentInput);
-          _defs->closeTagSelfClosing();
-          _defs->openTag("feMergeNode");
-          _defs->addAttr("in", "iClip" + i);
-          _defs->closeTagSelfClosing();
-          _defs->closeTag();
-          currentInput = "iMerged" + i;
-          // Alpha shape is unchanged by inner shadow (clipped to source), but
-          // the cached alphaResult may point to an upstream result that feMerge
-          // has now superseded; keep alphaIn valid by reusing it.
-          alphaResult = alphaIn;
-          alphaDirty = false;
-        }
+      case NodeType::InnerShadowFilter:
+        WriteInnerShadowFilterPrimitive(state, static_cast<const InnerShadowFilter*>(filter));
         break;
-      }
-      case NodeType::ColorMatrixFilter: {
-        auto cm = static_cast<const ColorMatrixFilter*>(f);
-        std::string cmId = "cm" + std::to_string(si++);
-        _defs->openTag("feColorMatrix");
-        _defs->addAttr("in", currentInput);
-        _defs->addAttr("type", "matrix");
-        std::string v;
-        for (size_t j = 0; j < cm->matrix.size(); j++) {
-          if (j > 0) {
-            v += ' ';
-          }
-          v += CssFloatToString(cm->matrix[j]);
-        }
-        _defs->addAttr("values", v);
-        _defs->addAttr("result", cmId);
-        _defs->closeTagSelfClosing();
-        currentInput = cmId;
-        alphaDirty = true;
+      case NodeType::ColorMatrixFilter:
+        WriteColorMatrixFilterPrimitive(state, static_cast<const ColorMatrixFilter*>(filter));
         break;
-      }
-      case NodeType::BlendFilter: {
-        auto bf = static_cast<const BlendFilter*>(f);
-        std::string i = std::to_string(si++);
-        std::string alphaIn = EnsurePipelineAlpha(_defs, si, currentInput, alphaResult, alphaDirty);
-        _defs->openTag("feFlood");
-        {
-          // A colour channel animates `flood-color` on this element, which CSS can do; the pipeline's
-          // geometry attributes cannot be animated at all.
-          auto floodIt = _ctx->animation.filterFloodIds.find(f);
-          if (floodIt != _ctx->animation.filterFloodIds.end()) {
-            _defs->addAttr("id", floodIt->second);
-          }
-        }
-        _defs->addAttr("flood-color", ColorToSVGHex(bf->color));
-        if (bf->color.alpha < 1.0f) {
-          _defs->addAttr("flood-opacity", CssFloatToString(bf->color.alpha));
-        }
-        _defs->addAttr("result", "bFlood" + i);
-        _defs->closeTagSelfClosing();
-        _defs->openTag("feBlend");
-        _defs->addAttr("in", "bFlood" + i);
-        _defs->addAttr("in2", currentInput);
-        auto ms = BlendModeToMixBlendMode(bf->blendMode);
-        if (ms) {
-          _defs->addAttr("mode", ms);
-        }
-        _defs->addAttr("result", "bBlend" + i);
-        _defs->closeTagSelfClosing();
-        _defs->openTag("feComposite");
-        _defs->addAttr("in", "bBlend" + i);
-        _defs->addAttr("in2", alphaIn);
-        _defs->addAttr("operator", "in");
-        _defs->addAttr("result", "bClip" + i);
-        _defs->closeTagSelfClosing();
-        currentInput = "bClip" + i;
-        // Blend preserves the alpha shape it was clipped against.
-        alphaResult = alphaIn;
-        alphaDirty = false;
+      case NodeType::BlendFilter:
+        WriteBlendFilterPrimitive(state, static_cast<const BlendFilter*>(filter));
         break;
-      }
-      case NodeType::TextureFilter: {
-        auto texture = static_cast<const TextureFilter*>(f);
-        AppendTextureFilterPrimitive(_defs, texture, si, currentInput);
-        alphaDirty = true;
+      case NodeType::TextureFilter:
+        WriteTextureFilterPrimitive(state, static_cast<const TextureFilter*>(filter));
         break;
-      }
       default:
         break;
     }

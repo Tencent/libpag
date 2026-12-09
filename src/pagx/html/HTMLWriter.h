@@ -894,6 +894,28 @@ class HTMLWriter {
     bool useRuntimeBounds = false;
   };
 
+  struct LayerLayoutStyle {
+    std::string style = {};
+    std::string scrollRectStyle = {};
+    bool isFlexContainer = false;
+    bool needScrollRectWrapper = false;
+  };
+
+  struct LayerContentState {
+    const BakedTextureLayer* bakedTexture = nullptr;
+    LayerFilterStyleState filterStyle = {};
+    std::string scrollRectStyle = {};
+    FontSignature fontSignature = {};
+    float layerAlpha = 1.0f;
+    float parentAlpha = 1.0f;
+    bool distributeAlpha = false;
+    bool childDistribute = false;
+    bool fadeActive = false;
+    bool isFlexContainer = false;
+    bool needScrollRectWrapper = false;
+    bool fontHoisted = false;
+  };
+
   // Maps a PAGX Stroke's `align` attribute to a CSS `-webkit-text-stroke` width plus optional
   // `paint-order: stroke fill`, reproducing tgfx's Fill-then-Stroke layering across all text
   // emit paths (writeText, writeTextModifier, writeTextPath, TextBox rich-text / single-span).
@@ -1081,6 +1103,15 @@ class HTMLWriter {
   void applyLayerStylesAndFilters(const Layer* layer, const BakedTextureLayer* bakedTexture,
                                   float layerAlpha, bool* childDistribute, std::string* style,
                                   LayerFilterStyleState* state);
+
+  // Builds the layer's positioning, flex, transform and scrollRect styles. Effects and content are
+  // emitted separately so this layout contract does not depend on the shape of the rendered subtree.
+  LayerLayoutStyle buildLayerLayoutStyle(const Layer* layer, const BakedTextureLayer* bakedTexture,
+                                         bool isFlexItem, LayoutMode parentLayout);
+
+  // Emits the effect layers and actual subtree after writeLayer has opened the outer element.
+  // Scroll and mirror wrappers are owned here so content never reinterprets layer layout state.
+  void writeLayerContent(HTMLBuilder& out, const Layer* layer, LayerContentState state);
 
   // Returns true when the layer is a candidate for the 3x3 mirror-tile DOM emission path used
   // to approximate BlurFilter.tileMode=Mirror in HTML. The path requires a single BlurFilter

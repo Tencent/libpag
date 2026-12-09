@@ -1347,7 +1347,9 @@ error and restores the documented default. Programmatic runtime values use the s
 normalization defensively.
 
 SVG and HTML approximations retain an explicit identity Texture primitive when a size is zero or
-`radius` is zero, so the filter type and editable parameters survive a round trip.
+`radius` is zero, so the filter type and editable parameters survive a round trip. A zero size is
+serialized as zero noise frequency; `data-pagx-size-x`, `data-pagx-size-y`, and
+`data-pagx-radius` preserve the exact editable values when the approximation cannot infer them.
 
 Within a layer, the `filters` array order is the filter application order. Layer styles are
 applied before layer filters; Texture keeps its authored position and is not reordered relative to

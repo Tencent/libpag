@@ -100,4 +100,17 @@ CLI_TEST(StringParserTest, ParseFiniteFloatSharedSemantics) {
   EXPECT_FALSE(pagx::ParseFiniteFloat("nan", &value));
 }
 
+CLI_TEST(StringParserTest, ParseFloatPoliciesKeepTheirGrammarBoundary) {
+  float value = 0;
+  EXPECT_TRUE(pagx::ParseStrictFloat("1.5", &value));
+  EXPECT_FLOAT_EQ(value, 1.5f);
+  EXPECT_FALSE(pagx::ParseStrictFloat("1.5 ", &value));
+  EXPECT_TRUE(pagx::ParseFiniteFloat("1.5 ", &value));
+  EXPECT_FLOAT_EQ(value, 1.5f);
+  EXPECT_FALSE(pagx::ParseStrictFloat("1.5x", &value));
+  EXPECT_FALSE(pagx::ParseFiniteFloat("1.5x", &value));
+  EXPECT_FALSE(pagx::ParseStrictFloat("inf", &value));
+  EXPECT_FALSE(pagx::ParseFiniteFloat("inf", &value));
+}
+
 }  // namespace pag
