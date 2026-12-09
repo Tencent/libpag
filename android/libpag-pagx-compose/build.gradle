@@ -1,0 +1,54 @@
+plugins {
+    id 'com.android.library'
+    id 'org.jetbrains.kotlin.android'
+    id 'org.jetbrains.kotlin.plugin.compose'
+}
+
+project.group = 'com.tencent.tav'
+project.ext.artifactId = 'libpag-pagx-compose'
+
+android {
+    compileSdk 36
+
+    defaultConfig {
+        minSdk 24
+        targetSdk 36
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    sourceSets {
+        androidTest {
+            assets.srcDirs = ["../../resources/pagx/pagxview"]
+        }
+    }
+
+    buildFeatures {
+        compose true
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = '17'
+        languageVersion = '2.0'
+        apiVersion = '2.0'
+    }
+
+    namespace 'org.libpag.pagx.compose'
+}
+
+dependencies {
+    api project(':libpag-pagx-ui')
+    api "androidx.compose.ui:ui:1.9.5"
+    api "androidx.compose.foundation:foundation:1.9.5"
+    androidTestImplementation("junit:junit:4.13.2")
+    androidTestImplementation("androidx.test.ext:junit:1.1.5")
+    androidTestImplementation("androidx.test:runner:1.5.2")
+    androidTestImplementation("androidx.test:core:1.5.0")
+    androidTestImplementation("androidx.activity:activity-compose:1.11.0")
+    androidTestImplementation("androidx.compose.ui:ui-test-junit4:1.9.5")
+    debugImplementation("androidx.compose.ui:ui-test-manifest:1.9.5")
+}
