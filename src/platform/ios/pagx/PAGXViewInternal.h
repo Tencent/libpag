@@ -19,6 +19,7 @@
 #pragma once
 
 #import <QuartzCore/QuartzCore.h>
+#import "PAGXRenderTarget.h"
 #import "PAGXScene.h"
 #import "PAGXView.h"
 
@@ -83,6 +84,18 @@ NS_ASSUME_NONNULL_BEGIN
  * Returns the accessibility elements that expose the hotspots of the view, in drawing order.
  */
 - (NSArray<id>*)testHotspotElements;
+
+@end
+
+/**
+ * Test-only access to the frame signal of a render target. Not part of the framework API.
+ */
+@interface PAGXRenderTarget (Testing)
+
+/**
+ * Returns whether the target is currently asking the system for frames.
+ */
+- (BOOL)testDisplayLinkRunning;
 
 @end
 

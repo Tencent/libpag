@@ -295,6 +295,11 @@ NSArray<PAGXRenderTarget*>* AllTargetsSnapshot() {
   // Frames that are already queued on the render queue must see the new state, so the flag is
   // written before the work is posted.
   _visible.store(visible);
+  if (!visible) {
+    // A target that is not visible needs no frames at all, so it stops asking the system for
+    // them instead of waking up on every refresh.
+    [self stopDisplayLink];
+  }
   auto queue = pagx::PAGXRuntime::Get().renderQueue();
   dispatch_async(queue, ^{
     if (!visible) {
@@ -939,6 +944,18 @@ NSArray<PAGXRenderTarget*>* AllTargetsSnapshot() {
       self->_displayLinkProxy = nil;
     });
   }
+}
+
+// The display link only lives on the main thread, so the answer is read there as well.
+- (BOOL)testDisplayLinkRunning {
+  if ([NSThread isMainThread]) {
+    return _displayLink != nil;
+  }
+  __block BOOL running = NO;
+  dispatch_sync(dispatch_get_main_queue(), ^{
+    running = self->_displayLink != nil;
+  });
+  return running;
 }
 
 @end

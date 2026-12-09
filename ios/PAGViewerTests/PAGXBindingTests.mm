@@ -26,6 +26,7 @@
 #import "PAGXImage.h"
 #import "PAGXRenderTarget.h"
 #import "PAGXScene.h"
+#import "PAGXViewInternal.h"
 #import "PAGXViewModel.h"
 
 namespace {
@@ -666,9 +667,12 @@ destinationBytesPerImage:width * height * 4];
   [self waitForDrawable:layer width:TestWidth];
   XCTAssertTrue([self awaitDrawCountAbove:target minimum:2 timeout:5],
                 @"The timeline never advanced.");
+  XCTAssertTrue([target testDisplayLinkRunning], @"The target never asked for frames.");
 
   [target setVisible:NO];
   [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.2]];
+  XCTAssertFalse([target testDisplayLinkRunning],
+                 @"The hidden target still asks the system for frames.");
   NSInteger drawsBefore = target.drawCount;
   // The scene state itself has to hold still, so the snapshot is taken offscreen: the window is
   // not drawn while the target is hidden, but a timeline that kept advancing would still move the
@@ -684,6 +688,8 @@ destinationBytesPerImage:width * height * 4];
   [target setVisible:YES];
   XCTAssertTrue([self awaitDrawCountAbove:target minimum:drawsBefore + 1 timeout:5],
                 @"The target did not resume once it was visible again.");
+  XCTAssertTrue([target testDisplayLinkRunning],
+                @"The visible target does not ask for frames again.");
   [target releaseTarget];
 }
 
