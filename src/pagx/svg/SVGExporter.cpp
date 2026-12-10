@@ -1502,7 +1502,6 @@ void SVGWriter::writeTextureFilter(const TextureFilter* texture, int& textureInd
   _defs->addAttribute("data-pagx-size-x", FloatToString(params.sizeX));
   _defs->addAttribute("data-pagx-size-y", FloatToString(params.sizeY));
   _defs->addAttribute("data-pagx-radius", FloatToString(params.radius));
-  _defs->addAttribute("data-pagx-clip-to-shape", params.clipToShape ? "true" : "false");
   _defs->addAttribute("result", noiseResult);
   _defs->closeElementSelfClosing();
 

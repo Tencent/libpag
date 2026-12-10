@@ -485,7 +485,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextureFilter) {
   EXPECT_NE(svg.find("yChannelSelector=\"G\""), std::string::npos);
   EXPECT_EQ(svg.find("<feComponentTransfer"), std::string::npos);
   EXPECT_NE(svg.find("operator=\"atop\""), std::string::npos);
-  EXPECT_NE(svg.find("data-pagx-clip-to-shape=\"true\""), std::string::npos);
+  EXPECT_EQ(svg.find("data-pagx-clip-to-shape"), std::string::npos);
   EXPECT_NE(svg.find("x=\"-50%\""), std::string::npos);
   EXPECT_NE(svg.find("width=\"200%\""), std::string::npos);
 
@@ -790,7 +790,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextureFilterClipOff) {
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
   EXPECT_NE(svg.find("<feDisplacementMap"), std::string::npos);
-  EXPECT_NE(svg.find("data-pagx-clip-to-shape=\"false\""), std::string::npos);
+  EXPECT_EQ(svg.find("data-pagx-clip-to-shape"), std::string::npos);
   EXPECT_EQ(svg.find("<feComponentTransfer"), std::string::npos);
   EXPECT_EQ(svg.find("operator=\"atop\""), std::string::npos);
   EXPECT_NE(svg.find("filterUnits=\"userSpaceOnUse\""), std::string::npos);
@@ -1228,7 +1228,6 @@ CLI_TEST(PAGXSVGTextureFilterCliTest, ZeroSizeIsIdentity) {
   EraseAttribute(&withoutMetadata, "data-pagx-size-x");
   EraseAttribute(&withoutMetadata, "data-pagx-size-y");
   EraseAttribute(&withoutMetadata, "data-pagx-radius");
-  EraseAttribute(&withoutMetadata, "data-pagx-clip-to-shape");
   auto stripped = pagx::SVGImporter::ParseString(withoutMetadata);
   ASSERT_NE(stripped, nullptr);
   imported = nullptr;
@@ -1241,6 +1240,43 @@ CLI_TEST(PAGXSVGTextureFilterCliTest, ZeroSizeIsIdentity) {
   ASSERT_NE(imported, nullptr);
   EXPECT_FLOAT_EQ(imported->sizeX, 0.0f);
   EXPECT_FLOAT_EQ(imported->sizeY, 25.0f);
+}
+
+CLI_TEST(PAGXSVGTextureFilterCliTest, UnsupportedTextureAnimationsAreReported) {
+  const std::vector<std::string> svgs = {
+      R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+        <filter id="texture">
+          <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3"
+                        seed="1" result="noise"/>
+          <feDisplacementMap in="SourceGraphic" in2="noise" scale="8"
+                             xChannelSelector="R" yChannelSelector="G">
+            <animate attributeName="scale" values="8;16" dur="1s"/>
+          </feDisplacementMap>
+        </filter>
+        <rect x="20" y="20" width="60" height="60" filter="url(#texture)"/>
+      </svg>)SVG",
+      R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+        <filter id="texture">
+          <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3"
+                        seed="1" result="noise">
+            <animate attributeName="baseFrequency" values="0.05;0.1" dur="1s"/>
+          </feTurbulence>
+          <feDisplacementMap in="SourceGraphic" in2="noise" scale="8"
+                             xChannelSelector="R" yChannelSelector="G"/>
+        </filter>
+        <rect x="20" y="20" width="60" height="60" filter="url(#texture)"/>
+      </svg>)SVG"};
+  for (const auto& svg : svgs) {
+    auto doc = pagx::SVGImporter::ParseString(svg);
+    ASSERT_NE(doc, nullptr);
+    ASSERT_FALSE(doc->layers.empty());
+    ASSERT_FALSE(doc->layers.front()->filters.empty());
+    EXPECT_EQ(doc->layers.front()->filters.front()->nodeType(), pagx::NodeType::TextureFilter);
+    EXPECT_TRUE(std::any_of(doc->errors.begin(), doc->errors.end(), [](const std::string& error) {
+      return error.find("TextureFilter animation") != std::string::npos;
+    }));
+    EXPECT_TRUE(doc->animations.empty());
+  }
 }
 
 /**

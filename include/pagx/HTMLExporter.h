@@ -39,11 +39,9 @@ enum class HTMLOutputMode {
 /**
  * Export options for HTMLExporter.
  *
- * ABI stability: this struct is part of the public API. New optional fields must be appended at
- * the end with sensible defaults so that callers compiled against an older header continue to
- * link and behave correctly. Reordering, removing, or changing the type of an existing field is
- * a breaking change. An appended field must not rely on the value of the padding the older
- * layout left behind: a caller compiled against the older header never initialised it.
+ * ABI stability: this struct is part of the public API. Its fields and layout must not change:
+ * callers compiled against an older header do not provide storage for new fields, and trailing
+ * padding is uninitialized. New options belong in a versioned type paired with new V2 entry points.
  */
 struct HTMLExportOptions {
   /**
@@ -71,6 +69,18 @@ struct HTMLExportOptions {
    * The default is true.
    */
   bool extractStyleSheet = true;
+};
+
+/**
+ * Versioned HTML export options for behavior added after the ABI-stable HTMLExportOptions layout.
+ * Keep HTMLExportOptions unchanged so callers compiled against the original header keep the same
+ * structure and entry-point symbols. New behavior belongs here rather than in old padding.
+ */
+struct HTMLExportOptionsV2 {
+  /**
+   * The ABI-stable base options.
+   */
+  HTMLExportOptions base = {};
 
   /**
    * When true, self-contained layers carrying an effective TextureFilter are rasterized through
@@ -91,13 +101,16 @@ struct HTMLExportOptions {
  * except for the declared fallbacks below. Non-zero shadow-style spread is omitted with a warning.
  * Self-contained effective TextureFilters are rasterized by default; identity filters and
  * backdrop-sampling subtrees use the documented feTurbulence approximation. Setting
- * bakeUnsupported=false selects that approximation for every TextureFilter and reports warnings.
+ * HTMLExportOptionsV2::bakeUnsupported=false selects that approximation for every TextureFilter
+ * and reports warnings. The V2 overloads are named explicitly so existing `{}` calls cannot become
+ * ambiguous with the ABI-stable overloads.
  * GPU locking: callers must not hold the same GPU device's context lock while calling export
  * methods. The exporter acquires and releases device locks internally when rasterizing assets.
  */
 class HTMLExporter {
  public:
   using Options = HTMLExportOptions;
+  using OptionsV2 = HTMLExportOptionsV2;
 
   /**
    * Exports a PAGXDocument to an HTML string. The output is a standalone HTML fragment containing
@@ -148,14 +161,11 @@ class HTMLExporter {
    * @param mode Controls whether the output is a bare HTML fragment or a complete document.
    * @param options Export options controlling output formatting.
    * @param errorMsg Optional pointer to receive a human-readable error description on failure.
-   * @param warnings Optional pointer to receive recoverable export warnings in emission order.
-   *                 When null, warnings are logged to stderr.
    * @return The generated HTML string, or an empty string on failure.
    */
   static std::string ToHTML(PAGXDocument& document, const std::string& resourceDir,
                             HTMLOutputMode mode = HTMLOutputMode::Fragment,
-                            const Options& options = {}, std::string* errorMsg = nullptr,
-                            std::vector<std::string>* warnings = nullptr);
+                            const Options& options = {}, std::string* errorMsg = nullptr);
 
   /**
    * Same as above, with an explicit switch for the authored animations. Both `options` and
@@ -165,14 +175,34 @@ class HTMLExporter {
    *
    * @param exportAnimations True to turn the document's <Animation> keyframes into CSS `@keyframes`
    *                         rules and inline `animation` declarations, false for a static frame.
-   * @param warnings Optional pointer to receive recoverable export warnings in emission order.
-   *                 When null, warnings are logged to stderr.
    * Other parameters and the return value follow the overload above.
    */
   static std::string ToHTML(PAGXDocument& document, const std::string& resourceDir,
                             HTMLOutputMode mode, const Options& options, bool exportAnimations,
-                            std::string* errorMsg = nullptr,
-                            std::vector<std::string>* warnings = nullptr);
+                            std::string* errorMsg = nullptr);
+
+  /**
+   * Warning-collecting overloads preserve the original entry-point symbols above. Passing a null
+   * warnings pointer logs recoverable warnings to stderr.
+   *
+   * @param warnings Optional pointer to receive recoverable export warnings in emission order.
+   */
+  static std::string ToHTML(PAGXDocument& document, const std::string& resourceDir,
+                            HTMLOutputMode mode, const Options& options, std::string* errorMsg,
+                            std::vector<std::string>* warnings);
+
+  static std::string ToHTML(PAGXDocument& document, const std::string& resourceDir,
+                            HTMLOutputMode mode, const Options& options, bool exportAnimations,
+                            std::string* errorMsg, std::vector<std::string>* warnings);
+
+  /**
+   * Versioned overload. `bakeUnsupported=false` keeps TextureFilter on the HTML approximation path
+   * even when no animation requires a live DOM subtree.
+   */
+  static std::string ToHTMLV2(PAGXDocument& document, const std::string& resourceDir,
+                              HTMLOutputMode mode, const OptionsV2& options, bool exportAnimations,
+                              std::string* errorMsg = nullptr,
+                              std::vector<std::string>* warnings = nullptr);
 
   /**
    * Exports a PAGXDocument to an HTML file. Creates parent directories if they do not exist.
@@ -199,14 +229,11 @@ class HTMLExporter {
    *                 library).
    * @param options Export options controlling output formatting.
    * @param errorMsg Optional pointer to receive a human-readable error description on failure.
-   * @param warnings Optional pointer to receive recoverable export warnings in emission order.
-   *                 When null, warnings are logged to stderr.
    * @return True on success, false if the file could not be written or the document has no
    *         content.
    */
   static bool ToFile(PAGXDocument& document, const std::string& filePath,
-                     const Options& options = {}, std::string* errorMsg = nullptr,
-                     std::vector<std::string>* warnings = nullptr);
+                     const Options& options = {}, std::string* errorMsg = nullptr);
 
   /**
    * Same as above, with the animation switch described by the ToHTML overload that takes it. Both
@@ -214,8 +241,25 @@ class HTMLExporter {
    * frame. Other parameters and the return value follow the overload above.
    */
   static bool ToFile(PAGXDocument& document, const std::string& filePath, const Options& options,
-                     bool exportAnimations, std::string* errorMsg = nullptr,
-                     std::vector<std::string>* warnings = nullptr);
+                     bool exportAnimations, std::string* errorMsg = nullptr);
+
+  /**
+   * Warning-collecting counterparts of ToFile that preserve the original entry-point symbols.
+   */
+  static bool ToFile(PAGXDocument& document, const std::string& filePath, const Options& options,
+                     std::string* errorMsg, std::vector<std::string>* warnings);
+
+  static bool ToFile(PAGXDocument& document, const std::string& filePath, const Options& options,
+                     bool exportAnimations, std::string* errorMsg,
+                     std::vector<std::string>* warnings);
+
+  /**
+   * Versioned counterpart of ToFile using HTMLExportOptionsV2.
+   */
+  static bool ToFileV2(PAGXDocument& document, const std::string& filePath,
+                       const OptionsV2& options, bool exportAnimations,
+                       std::string* errorMsg = nullptr,
+                       std::vector<std::string>* warnings = nullptr);
 
   /**
    * Exports a PAGXDocument to an in-memory ZIP archive containing a full HTML
@@ -237,13 +281,10 @@ class HTMLExporter {
    * @param options Export options controlling output formatting.
    * @param errorMsg Optional pointer to receive a human-readable error
    *                 description on failure.
-   * @param warnings Optional pointer to receive recoverable export warnings in emission order.
-   *                 When null, warnings are logged to stderr.
    * @return The complete HTML ZIP archive as Data, or nullptr on failure.
    */
   static std::shared_ptr<Data> ToData(PAGXDocument& document, const Options& options = {},
-                                      std::string* errorMsg = nullptr,
-                                      std::vector<std::string>* warnings = nullptr);
+                                      std::string* errorMsg = nullptr);
 
   /**
    * Same as above, with the animation switch described by the ToHTML overload that takes it. Both
@@ -251,8 +292,24 @@ class HTMLExporter {
    * frame. Other parameters and the return value follow the overload above.
    */
   static std::shared_ptr<Data> ToData(PAGXDocument& document, const Options& options,
-                                      bool exportAnimations, std::string* errorMsg = nullptr,
-                                      std::vector<std::string>* warnings = nullptr);
+                                      bool exportAnimations, std::string* errorMsg = nullptr);
+
+  /**
+   * Warning-collecting counterparts of ToData that preserve the original entry-point symbols.
+   */
+  static std::shared_ptr<Data> ToData(PAGXDocument& document, const Options& options,
+                                      std::string* errorMsg, std::vector<std::string>* warnings);
+
+  static std::shared_ptr<Data> ToData(PAGXDocument& document, const Options& options,
+                                      bool exportAnimations, std::string* errorMsg,
+                                      std::vector<std::string>* warnings);
+
+  /**
+   * Versioned counterpart of ToData using HTMLExportOptionsV2.
+   */
+  static std::shared_ptr<Data> ToDataV2(PAGXDocument& document, const OptionsV2& options,
+                                        bool exportAnimations, std::string* errorMsg = nullptr,
+                                        std::vector<std::string>* warnings = nullptr);
 };
 
 }  // namespace pagx

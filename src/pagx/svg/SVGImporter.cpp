@@ -3112,8 +3112,8 @@ DropShadowFilter* SVGParserContext::createDropShadow(float offsetX, float offset
 }
 
 void SVGParserContext::registerFilterAnimationTarget(
-    LayerFilter* filterNode, const std::shared_ptr<DOMNode>& blurElement,
-    const std::shared_ptr<DOMNode>& offsetElement) {
+    LayerFilter* filterNode, const std::shared_ptr<DOMNode>& primaryElement,
+    const std::shared_ptr<DOMNode>& secondaryElement) {
   if (filterNode == nullptr) {
     return;
   }
@@ -3121,7 +3121,7 @@ void SVGParserContext::registerFilterAnimationTarget(
   // animations. Filters without animations must stay unregistered: an id + nodeMap entry with
   // no AnimationObject referencing it trips the verifier's unreferenced-resource check (and
   // would needlessly bloat exported SVG with the id attribute).
-  if (!hasSmilAnimation(blurElement) && !hasSmilAnimation(offsetElement)) {
+  if (!hasSmilAnimation(primaryElement) && !hasSmilAnimation(secondaryElement)) {
     return;
   }
   // Assign an id and register so AnimationObject.target can resolve the filter node at runtime
@@ -3136,8 +3136,8 @@ void SVGParserContext::registerFilterAnimationTarget(
   // fe* elements are not graphics elements (convertToLayer never visits them), so we also
   // populate _animatedNodeMap here — registerAnimatedElement would otherwise never be called
   // for fe* and buildAnimation would skip their <animate> children.
-  registerFeAnimationTarget(blurElement, filterNode);
-  registerFeAnimationTarget(offsetElement, filterNode);
+  registerFeAnimationTarget(primaryElement, filterNode);
+  registerFeAnimationTarget(secondaryElement, filterNode);
 }
 
 bool SVGParserContext::hasSmilAnimation(const std::shared_ptr<DOMNode>& element) const {

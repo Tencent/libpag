@@ -24,9 +24,17 @@
 #include "pagx/PAGXDocument.h"
 #include "pagx/html/HTMLWriter.h"
 #include "pagx/nodes/BackgroundBlurStyle.h"
+#include "pagx/nodes/ColorSource.h"
 #include "pagx/nodes/Composition.h"
+#include "pagx/nodes/Fill.h"
 #include "pagx/nodes/GlassStyle.h"
+#include "pagx/nodes/Gradient.h"
+#include "pagx/nodes/Group.h"
+#include "pagx/nodes/ImagePattern.h"
 #include "pagx/nodes/Layer.h"
+#include "pagx/nodes/Stroke.h"
+#include "pagx/nodes/TextModifier.h"
+#include "pagx/nodes/TextPath.h"
 #include "pagx/nodes/TextureFilter.h"
 #include "pagx/utils/Base64.h"
 #include "pagx/utils/ExporterUtils.h"
@@ -86,6 +94,148 @@ bool HasEffectiveTextureFilter(const Layer* layer) {
   return false;
 }
 
+bool ContainsAnimatedElement(const Element* element,
+                             const std::unordered_set<const Node*>& animatedNodes, int depth) {
+  if (element == nullptr || depth >= HTMLWriterContext::MAX_RECURSION_DEPTH) {
+    return false;
+  }
+  if (animatedNodes.count(element) != 0) {
+    return true;
+  }
+  switch (element->nodeType()) {
+    case NodeType::Fill: {
+      auto* fill = static_cast<const Fill*>(element);
+      if (fill->color == nullptr) {
+        return false;
+      }
+      if (animatedNodes.count(fill->color) != 0) {
+        return true;
+      }
+      if (fill->color->nodeType() == NodeType::ImagePattern) {
+        auto* pattern = static_cast<const ImagePattern*>(fill->color);
+        return pattern->image != nullptr && animatedNodes.count(pattern->image) != 0;
+      }
+      if (fill->color->nodeType() == NodeType::LinearGradient ||
+          fill->color->nodeType() == NodeType::RadialGradient ||
+          fill->color->nodeType() == NodeType::ConicGradient ||
+          fill->color->nodeType() == NodeType::DiamondGradient) {
+        auto* gradient = static_cast<const Gradient*>(fill->color);
+        for (const auto* stop : gradient->colorStops) {
+          if (stop != nullptr && animatedNodes.count(stop) != 0) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+    case NodeType::Stroke: {
+      auto* stroke = static_cast<const Stroke*>(element);
+      if (stroke->color == nullptr) {
+        return false;
+      }
+      if (animatedNodes.count(stroke->color) != 0) {
+        return true;
+      }
+      if (stroke->color->nodeType() == NodeType::ImagePattern) {
+        auto* pattern = static_cast<const ImagePattern*>(stroke->color);
+        return pattern->image != nullptr && animatedNodes.count(pattern->image) != 0;
+      }
+      if (stroke->color->nodeType() == NodeType::LinearGradient ||
+          stroke->color->nodeType() == NodeType::RadialGradient ||
+          stroke->color->nodeType() == NodeType::ConicGradient ||
+          stroke->color->nodeType() == NodeType::DiamondGradient) {
+        auto* gradient = static_cast<const Gradient*>(stroke->color);
+        for (const auto* stop : gradient->colorStops) {
+          if (stop != nullptr && animatedNodes.count(stop) != 0) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+    case NodeType::Group:
+    case NodeType::TextBox: {
+      auto* group = static_cast<const Group*>(element);
+      for (const auto* child : group->elements) {
+        if (ContainsAnimatedElement(child, animatedNodes, depth + 1)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    case NodeType::TextModifier: {
+      auto* modifier = static_cast<const TextModifier*>(element);
+      for (const auto* selector : modifier->selectors) {
+        if (selector != nullptr && animatedNodes.count(selector) != 0) {
+          return true;
+        }
+      }
+      return false;
+    }
+    case NodeType::TextPath: {
+      auto* textPath = static_cast<const TextPath*>(element);
+      return textPath->path != nullptr && animatedNodes.count(textPath->path) != 0;
+    }
+    default:
+      return false;
+  }
+}
+
+bool LayerNeedsLiveAnimation(const Layer* layer, const HTMLWriterContext& context,
+                             bool allowOuterLayerAnimation, int depth,
+                             std::unordered_set<const Layer*>* visitedLayers) {
+  if (layer == nullptr || depth >= HTMLWriterContext::MAX_RECURSION_DEPTH ||
+      !visitedLayers->insert(layer).second) {
+    return false;
+  }
+  const auto& animation = context.animation;
+  if (allowOuterLayerAnimation) {
+    if (animation.textureBakeUnsafeNodes.count(layer) != 0) {
+      return true;
+    }
+  } else if (animation.textureBakeAnimatedNodes.count(layer) != 0) {
+    return true;
+  }
+  for (const auto* filter : layer->filters) {
+    if (filter != nullptr && animation.textureBakeAnimatedNodes.count(filter) != 0) {
+      return true;
+    }
+  }
+  for (const auto* style : layer->styles) {
+    if (style != nullptr && animation.textureBakeAnimatedNodes.count(style) != 0) {
+      return true;
+    }
+  }
+  for (const auto* element : layer->contents) {
+    if (ContainsAnimatedElement(element, animation.textureBakeAnimatedNodes, depth + 1)) {
+      return true;
+    }
+  }
+  if (layer->mask != nullptr &&
+      LayerNeedsLiveAnimation(layer->mask, context, false, depth + 1, visitedLayers)) {
+    return true;
+  }
+  for (const auto* child : layer->children) {
+    if (LayerNeedsLiveAnimation(child, context, false, depth + 1, visitedLayers)) {
+      return true;
+    }
+  }
+  if (layer->composition != nullptr) {
+    for (const auto* child : layer->composition->layers) {
+      if (LayerNeedsLiveAnimation(child, context, false, depth + 1, visitedLayers)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool LayerNeedsLiveAnimation(const Layer* layer, const HTMLWriterContext& context,
+                             bool allowOuterLayerAnimation) {
+  std::unordered_set<const Layer*> visitedLayers = {};
+  return LayerNeedsLiveAnimation(layer, context, allowOuterLayerAnimation, 0, &visitedLayers);
+}
+
 bool LayerStylesNeedBackdrop(const Layer* layer) {
   for (const auto* style : layer->styles) {
     if (style == nullptr) {
@@ -131,6 +281,7 @@ void CollectMaskTextureBakeCandidates(const std::vector<Layer*>& layers,
 }
 
 bool PrepareTextureFilterBake(const std::vector<Layer*>& layers, int depth,
+                              HTMLWriterContext* context,
                               const std::unordered_set<const Layer*>& maskReferenceLayers,
                               const std::unordered_set<const Layer*>& maskBakeCandidates,
                               std::unordered_set<const Composition*>* activeCompositions,
@@ -153,12 +304,12 @@ bool PrepareTextureFilterBake(const std::vector<Layer*>& layers, int depth,
     bool layerAllowsBake = allowBake && (!isMaskReference || isMaskCandidate);
     bool layerNeedsBackdrop = LayerStylesNeedBackdrop(layer);
     layerNeedsBackdrop |= PrepareTextureFilterBake(
-        layer->children, depth + 1, maskReferenceLayers, maskBakeCandidates, activeCompositions,
-        backdropSubtrees, backdropFallbacks, hasBakeCandidate, layerAllowsBake);
+        layer->children, depth + 1, context, maskReferenceLayers, maskBakeCandidates,
+        activeCompositions, backdropSubtrees, backdropFallbacks, hasBakeCandidate, layerAllowsBake);
     auto* composition = layer->composition;
     if (composition != nullptr && activeCompositions->insert(composition).second) {
       layerNeedsBackdrop |=
-          PrepareTextureFilterBake(composition->layers, depth + 1, maskReferenceLayers,
+          PrepareTextureFilterBake(composition->layers, depth + 1, context, maskReferenceLayers,
                                    maskBakeCandidates, activeCompositions, backdropSubtrees,
                                    backdropFallbacks, hasBakeCandidate, layerAllowsBake);
       activeCompositions->erase(composition);
@@ -166,15 +317,30 @@ bool PrepareTextureFilterBake(const std::vector<Layer*>& layers, int depth,
     if (layerNeedsBackdrop) {
       backdropSubtrees->insert(layer);
     }
+    const bool hasLiveAnimation =
+        (isMaskCandidate || (layerAllowsBake && HasEffectiveTextureFilter(layer))) &&
+        LayerNeedsLiveAnimation(layer, *context, !isMaskCandidate);
     if (isMaskCandidate) {
       if (!layerNeedsBackdrop) {
-        *hasBakeCandidate = true;
+        if (hasLiveAnimation) {
+          context->textureFallbackReasons[layer] =
+              "contains an animation that cannot survive mask rasterization";
+          context->animation.textureBakeBlockedLayers.insert(layer);
+        } else {
+          *hasBakeCandidate = true;
+        }
       } else {
         backdropFallbacks->push_back(layer);
       }
     } else if (layerAllowsBake && HasEffectiveTextureFilter(layer)) {
       if (!layerNeedsBackdrop) {
-        *hasBakeCandidate = true;
+        if (hasLiveAnimation) {
+          context->textureFallbackReasons[layer] =
+              "contains an animation that cannot survive layer rasterization";
+          context->animation.textureBakeBlockedLayers.insert(layer);
+        } else {
+          *hasBakeCandidate = true;
+        }
       } else {
         backdropFallbacks->push_back(layer);
       }
@@ -223,12 +389,14 @@ class TextureLayerBakePass {
       return;
     }
     if (isMaskCandidate) {
-      if (_backdropSubtrees->count(layer) == 0) {
+      if (_backdropSubtrees->count(layer) == 0 &&
+          _context->animation.textureBakeBlockedLayers.count(layer) == 0) {
         bake(layer, true);
       }
       return;
     }
-    if (HasEffectiveTextureFilter(layer)) {
+    if (_context->animation.textureBakeBlockedLayers.count(layer) == 0 &&
+        HasEffectiveTextureFilter(layer)) {
       if (_backdropSubtrees->count(layer) == 0 && bake(layer, false)) {
         return;
       }
@@ -262,7 +430,8 @@ class TextureLayerBakePass {
     }
     bounds.roundOut();
     auto png = RenderMaskedLayer(&_gpu, _buildResult->root, runtimeLayer, runtimeLayer.get(),
-                                 bounds, _rasterScale);
+                                 bounds, _rasterScale,
+                                 forMask ? ExternalMaskMode::Release : ExternalMaskMode::Preserve);
     if (png == nullptr) {
       _context->textureFallbackReasons[layer] = "could not be rasterized";
       return false;
@@ -326,9 +495,9 @@ void HTMLTextureFilterRenderer::RenderAll(
   bool hasBakeCandidate = false;
   CollectMaskTextureBakeCandidates(document.layers, context->maskReferenceLayers,
                                    &activeCompositions, &maskBakeCandidates, 0);
-  PrepareTextureFilterBake(document.layers, 0, context->maskReferenceLayers, maskBakeCandidates,
-                           &activeCompositions, &backdropSubtrees, &backdropFallbacks,
-                           &hasBakeCandidate, true);
+  PrepareTextureFilterBake(document.layers, 0, context, context->maskReferenceLayers,
+                           maskBakeCandidates, &activeCompositions, &backdropSubtrees,
+                           &backdropFallbacks, &hasBakeCandidate, true);
   for (const auto* layer : backdropFallbacks) {
     context->textureFallbackReasons[layer] =
         "has a backdrop-sampling style in its subtree and cannot be isolated";

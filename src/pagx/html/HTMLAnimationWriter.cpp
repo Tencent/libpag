@@ -21,9 +21,14 @@
 #include <utility>
 #include <vector>
 #include "pagx/html/HTMLWriter.h"
+#include "pagx/html/animation/HTMLAnimationChannelRoles.h"
 #include "pagx/html/animation/HTMLAnimationCompiler.h"
 #include "pagx/html/animation/HTMLAnimationDocumentIndex.h"
 #include "pagx/html/animation/HTMLAnimationTargets.h"
+#include "pagx/nodes/Animation.h"
+#include "pagx/nodes/AnimationObject.h"
+#include "pagx/nodes/Channel.h"
+#include "pagx/nodes/Layer.h"
 
 namespace pagx {
 
@@ -31,8 +36,73 @@ namespace {
 
 using html_animation::AnimationMount;
 using html_animation::BuildDocumentIndex;
+using html_animation::LookupChannelRole;
 using html_animation::PrepareAnimationTargets;
+using html_animation::ResolveTargetNode;
+using html_animation::TargetChannelRole;
 using html_animation::TargetResolver;
+
+bool IsOuterLayerAnimationRole(TargetChannelRole role) {
+  switch (role) {
+    case TargetChannelRole::Opacity:
+    case TargetChannelRole::LayerX:
+    case TargetChannelRole::LayerY:
+    case TargetChannelRole::LayerMatrix:
+    case TargetChannelRole::LayerVisibility:
+    case TargetChannelRole::LayerBlendMode:
+    case TargetChannelRole::Rotation:
+    case TargetChannelRole::ScaleX:
+    case TargetChannelRole::ScaleY:
+    case TargetChannelRole::AnchorX:
+    case TargetChannelRole::AnchorY:
+    case TargetChannelRole::AnchorZ:
+    case TargetChannelRole::Skew:
+    case TargetChannelRole::SkewAxis:
+    case TargetChannelRole::LayerSkewX:
+    case TargetChannelRole::LayerSkewY:
+    case TargetChannelRole::LayerRotationX:
+    case TargetChannelRole::LayerRotationY:
+    case TargetChannelRole::LayerZ:
+    case TargetChannelRole::LayerPerspective:
+    case TargetChannelRole::LayerMatrix3D:
+      return true;
+    default:
+      return false;
+  }
+}
+
+void MarkTextureBakeAnimationTargets(PAGXDocument& doc,
+                                     const std::vector<const Animation*>& animations,
+                                     HTMLWriterContext& ctx) {
+  for (const auto* animation : animations) {
+    if (animation == nullptr) {
+      continue;
+    }
+    for (const auto* object : animation->objects) {
+      if (object == nullptr || object->channels.empty()) {
+        continue;
+      }
+      auto* target = ResolveTargetNode(doc, object->target);
+      if (target == nullptr) {
+        continue;
+      }
+      ctx.animation.textureBakeAnimatedNodes.insert(target);
+      bool outerLayerOnly = target->nodeType() == NodeType::Layer;
+      if (outerLayerOnly) {
+        for (const auto* channel : object->channels) {
+          if (channel == nullptr ||
+              !IsOuterLayerAnimationRole(LookupChannelRole(NodeType::Layer, channel->name))) {
+            outerLayerOnly = false;
+            break;
+          }
+        }
+      }
+      if (!outerLayerOnly) {
+        ctx.animation.textureBakeUnsafeNodes.insert(target);
+      }
+    }
+  }
+}
 
 }  // namespace
 
@@ -53,6 +123,7 @@ HTMLAnimationSession::HTMLAnimationSession(PAGXDocument& doc, HTMLWriterContext&
   _maskPathToLayer = std::move(index.maskPathToLayer);
   _timelineOffsets = std::move(index.timelineOffsets);
 
+  MarkTextureBakeAnimationTargets(doc, index.animations, ctx);
   resolveAnimationTargets(index.animations);
 }
 

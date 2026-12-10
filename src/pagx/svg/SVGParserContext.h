@@ -287,13 +287,12 @@ class SVGParserContext {
 
   // Registers a PAGX filter node created by convertFilterElement so it can be targeted by SMIL
   // animations on the fe* primitives that produced it. Assigns an id, registers the filter in the
-  // document's nodeMap, and records each fe* DOM element → filter mapping in _feToFilterMap so
-  // registerAnimatedElement can later resolve <animate> children of feGaussianBlur/feOffset to
-  // this filter node. blurElement/offsetElement may be null when the filter was created without
-  // that primitive (e.g. a solid drop shadow has no feGaussianBlur).
+  // document's nodeMap, and records the contributing fe* DOM elements in _feToFilterMap so
+  // registerAnimatedElement can later resolve their <animate> children to this filter node. Each
+  // source may be null when the filter was created without that primitive.
   void registerFilterAnimationTarget(LayerFilter* filterNode,
-                                     const std::shared_ptr<DOMNode>& blurElement,
-                                     const std::shared_ptr<DOMNode>& offsetElement);
+                                     const std::shared_ptr<DOMNode>& primaryElement,
+                                     const std::shared_ptr<DOMNode>& secondaryElement);
 
   // Records one fe* primitive → filter mapping and, when the primitive carries SMIL animation
   // children, the AnimatedNodeInfo buildAnimation needs to emit its channels.

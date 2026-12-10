@@ -555,6 +555,7 @@ size_t SVGFilterParser::parseTexture(const std::vector<std::shared_ptr<DOMNode>>
   texture->radius = parsed.params.radius;
   texture->seed = parsed.params.seed;
   texture->clipToShape = clipToShape;
+  context_->registerFilterAnimationTarget(texture, turbulence, displacement);
   for (const auto& warning : parsed.warnings) {
     ReportWarning(context_->_document, turbulence.get(), warning);
   }

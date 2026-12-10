@@ -103,7 +103,6 @@ static void AppendTextureFilterPrimitive(HTMLBuilder* defs, const TextureFilter*
   defs->addAttr("data-pagx-size-x", FloatToString(params.sizeX));
   defs->addAttr("data-pagx-size-y", FloatToString(params.sizeY));
   defs->addAttr("data-pagx-radius", FloatToString(params.radius));
-  defs->addAttr("data-pagx-clip-to-shape", params.clipToShape ? "true" : "false");
   defs->addAttr("result", noiseId);
   defs->closeTagSelfClosing();
 
@@ -425,6 +424,12 @@ HTMLWriter::LayerFilterPlan HTMLWriter::buildFilterPlan(const std::vector<LayerF
   LayerFilterPlan plan = {};
   plan.signature = "chain:";
   for (auto* filter : filters) {
+    if (filter != nullptr &&
+        _ctx->animation.filterFloodIds.find(filter) != _ctx->animation.filterFloodIds.end()) {
+      // An animated flood id is part of the definition's observable identity. Reusing a def with
+      // identical parameters would merge two independent feFlood animation targets.
+      plan.cacheable = false;
+    }
     plan.signature += std::to_string(static_cast<int>(filter->nodeType())) + ":";
     switch (filter->nodeType()) {
       case NodeType::BlurFilter: {
@@ -575,9 +580,11 @@ std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters
   }
 
   auto plan = buildFilterPlan(filters, layer, containsTexture);
-  auto cachedId = lookupFilterId(plan.signature);
-  if (!cachedId.empty()) {
-    return "url(#" + cachedId + ")";
+  if (plan.cacheable) {
+    auto cachedId = lookupFilterId(plan.signature);
+    if (!cachedId.empty()) {
+      return "url(#" + cachedId + ")";
+    }
   }
   std::string fid = _ctx->nextId("filter");
   _defs->openTag("filter");
@@ -615,7 +622,9 @@ std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters
     }
   }
   _defs->closeTag();
-  registerFilterId(plan.signature, fid);
+  if (plan.cacheable) {
+    registerFilterId(plan.signature, fid);
+  }
   return "url(#" + fid + ")";
 }
 
