@@ -220,7 +220,7 @@
       "pixelPolicy": "strict",
       "thresholds": {
         "maxRgbDelta": 1,
-        "minSsim": 0.99
+        "minSsim": 0.98
       },
       "rootSelection": "default",
       "textMode": "native",

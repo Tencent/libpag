@@ -214,9 +214,30 @@ test('system-font text cases are native while embedded faces stay fidelity', fun
   assert.equal(loadCase('resources/cli/svg_browser_anim_certified_cases.json', 'text-certified').textMode, 'native');
   assert.equal(loadCase('resources/cli/svg_browser_anim_matrix_cases.json', 'anim-text-matrix').textMode, 'native');
   assert.equal(loadCase('resources/cli/svg_browser_text_case.json', 'text-embedded-anim').textMode, 'fidelity');
+  assert.equal(loadCase('resources/cli/svg_browser_anim_certified_cases.json', 'text-certified')
+    .thresholds.minSsim, 0.98);
+  assert.equal(loadCase('resources/cli/svg_browser_anim_matrix_cases.json', 'anim-text-matrix')
+    .thresholds.minSsim, 0.98);
   const shadow = loadCase('resources/cli/svg_browser_anim_matrix_cases.json', 'anim-shadow-matrix');
   assert.equal(shadow.category, 'raster');
   assert.ok(shadow.softEdgePx >= 27);
+});
+
+test('only native text may use the documented browser grid-fit SSIM floor', function nativeSsimFloor() {
+  const native = caseValue({ textMode: 'native', thresholds: { minSsim: 0.98 } });
+  assert.equal(native.thresholds.minSsim, 0.98);
+  assert.throws(function belowFloor() {
+    caseValue({ textMode: 'native', thresholds: { minSsim: 0.97 } });
+  }, /minSsim/);
+  assert.throws(function fidelityFloor() {
+    caseValue({ textMode: 'fidelity', thresholds: { minSsim: 0.98 } });
+  }, /minSsim/);
+});
+
+test('browser glyph contours close every subpath for the contour certificate', function glyphClosure() {
+  assert.equal(gate.closeGlyphContours('M1 1L2 2'), 'M1 1L2 2Z');
+  assert.equal(gate.closeGlyphContours('M1 1L2 2ZM3 3L4 4'), 'M1 1L2 2ZM3 3L4 4Z');
+  assert.equal(gate.closeGlyphContours('M1 1L2 2ZM3 3L4 4Z'), 'M1 1L2 2ZM3 3L4 4Z');
 });
 
 test('a nonempty unwitnessed case fails even for byte-identical screenshots', function missingWitness() {
@@ -301,7 +322,7 @@ test('export and source render receive identical supplied font files and selecte
   assert.equal(commands.renderArgs[commands.renderArgs.indexOf('--svg-source-witness') + 1], '/tmp/source.json');
 });
 
-function withSourceDOM(sourceDraws, leafValues, run) {
+function withSourceDOM(sourceDraws, leafValues, run, options = {}) {
   const saved = { document: global.document, getComputedStyle: global.getComputedStyle,
     flatten: global.svgGateFlattenContour, certify: global.svgGateCertifySegmentContours };
   const identity = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0,
@@ -309,12 +330,18 @@ function withSourceDOM(sourceDraws, leafValues, run) {
   const svg = { localName: 'svg', parentElement: null,
     getScreenCTM: function matrix() { return identity; } };
   const leaves = leafValues.map(function leaf(value) {
-    return { localName: 'path', parentElement: svg,
+    const element = { localName: value.localName || 'path', parentElement: svg,
       getScreenCTM: function matrix() { return identity; },
-      getAttribute: function attribute(name) { return name === 'data-pagx-draw-id' ? value.id : value.pathData; },
+      getAttribute: function attribute(name) {
+        return name === 'data-pagx-draw-id' ? value.id : value.pathData;
+      },
       style: { display: 'inline', visibility: 'visible', opacity: '1', fill: 'rgb(0, 0, 0)', stroke: 'none',
         fillOpacity: '1', strokeOpacity: '1', fillRule: 'nonzero', filter: 'none', maskImage: 'none',
         clipPath: 'none', mixBlendMode: 'normal', d: `path("${value.pathData}")` } };
+    if (element.localName === 'text') {
+      element.getNumberOfChars = function characterCount() { return value.characters; };
+    }
+    return element;
   });
   svg.querySelectorAll = function all() { return leaves; };
   svg.style = { display: 'inline', visibility: 'visible', opacity: '1' };
@@ -326,8 +353,9 @@ function withSourceDOM(sourceDraws, leafValues, run) {
   global.svgGateFlattenContour = gate.flattenContour;
   global.svgGateCertifySegmentContours = gate.certifySegmentContours;
   try {
-    const result = gate.inspectSourceDraws({ source: frame({ draws: sourceDraws }), glyphCandidates: [],
-      sourceEdges: [], maxEdgeDistance: 0.25, maxChannelDelta: 1 });
+    const result = gate.inspectSourceDraws({ source: frame({ draws: sourceDraws }),
+      glyphCandidates: options.glyphCandidates || [], sourceEdges: [], maxEdgeDistance: 0.25,
+      maxChannelDelta: 1, nativeText: Boolean(options.nativeText) });
     run(result);
   } finally {
     global.document = saved.document;
@@ -336,6 +364,45 @@ function withSourceDOM(sourceDraws, leafValues, run) {
     global.svgGateCertifySegmentContours = saved.certify;
   }
 }
+
+function glyphDraw(values = {}) {
+  return { ...draw(), kind: 'glyph', id: 'run/glyph[0]/base', pathData: 'M1 1L9 1L9 9L1 9Z',
+    inkPathData: 'M1 1L9 1L9 9L1 9Z', matrix: [1, 0, 0, 1, 10, 20], fontSize: 16, glyphId: 7,
+    glyphOrdinal: 0, runId: 'run/glyph[0]/base', runIndex: 0, runGlyphCount: 1,
+    fontResourceId: 'font-0', ...values };
+}
+
+test('native text certifies pinned glyph identity and placement instead of browser hinting', function nativeTextCertificate() {
+  const glyph = glyphDraw();
+  const leaf = { id: glyph.id, localName: 'text', characters: 1 };
+  const candidate = { id: glyph.id, fontSize: 16,
+    glyphs: [{ pathData: 'M0 0L20 0L20 20L0 20Z', matrix: [1, 0, 0, 1, 10, 20], glyphId: 7 }] };
+  withSourceDOM([glyph], [leaf], function native(result) {
+    assert.equal(result.sourceComplete, true);
+    assert.equal(result.sourceDraws[0].certificate.method, 'native-text-grid-fit');
+    assert.equal(result.sourceDraws[0].certificate.bound, 0);
+  }, { glyphCandidates: [candidate], nativeText: true });
+  withSourceDOM([glyph], [leaf], function fidelity(result) {
+    assert.equal(result.sourceComplete, false);
+    assert.match(result.errors.join(' '), /correspondence failed/);
+  }, { glyphCandidates: [candidate] });
+  const wrongGlyph = { ...candidate,
+    glyphs: [{ ...candidate.glyphs[0], glyphId: 8 }] };
+  withSourceDOM([glyph], [leaf], function glyphIdentity(result) {
+    assert.equal(result.sourceComplete, false);
+    assert.match(result.errors.join(' '), /pinned source glyph/);
+  }, { glyphCandidates: [wrongGlyph], nativeText: true });
+  const movedGlyph = { ...candidate,
+    glyphs: [{ ...candidate.glyphs[0], matrix: [1, 0, 0, 1, 30, 20] }] };
+  withSourceDOM([glyph], [leaf], function placement(result) {
+    assert.equal(result.sourceComplete, false);
+    assert.match(result.errors.join(' '), /placement/);
+  }, { glyphCandidates: [movedGlyph], nativeText: true });
+  withSourceDOM([glyph], [leaf], function fontSize(result) {
+    assert.equal(result.sourceComplete, false);
+    assert.match(result.errors.join(' '), /font size/);
+  }, { glyphCandidates: [{ ...candidate, fontSize: 20 }], nativeText: true });
+});
 
 test('the actual inspection path rejects changed serialization identity and painter order', function actualFailures() {
   const expected = draw();

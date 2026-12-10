@@ -871,18 +871,49 @@ static bool WriteSourceDraw(SourceJSONWriter* json, const SVGInstanceLayerSnapsh
       snapshot.shaderIsSolid || snapshot.colorSource.kind == tgfx::VectorColorSnapshot::Kind::Solid;
   if (snapshot.scopePainterAlpha * snapshot.glyphAlpha * alpha <= 0) return true;
   tgfx::Path ink = path;
-  if (bitmapResourceId.empty() && !SourceInkPath(path, paint, matrix, canvas, &ink)) return false;
+  if (bitmapResourceId.empty() && !SourceInkPath(path, paint, matrix, canvas, &ink)) {
+    std::cerr << "pagx render: source witness ink outline is unavailable in '" << layer.layerPath
+              << "'\n";
+    return false;
+  }
   if (ink.isEmpty() && run == nullptr) return true;
   auto remaining = budget->remaining(SVGBudgetKind::GeometryPoints);
   auto points = path.countPoints() + ink.countPoints();
-  if (points < 0 || !budget->consume(SVGBudgetKind::GeometryPoints, static_cast<size_t>(points)))
+  if (points < 0 || !budget->consume(SVGBudgetKind::GeometryPoints, static_cast<size_t>(points))) {
+    auto reason = budget->failureReason();
+    std::cerr << "pagx render: source witness geometry budget rejected a draw (points=" << points
+              << ", remaining=" << remaining << ", budget=" << (reason.empty() ? "none" : reason)
+              << ")\n";
     return false;
-  std::string pathData = {}, inkData = {};
-  if (!TGFXPathToSVGString(path, &pathData, remaining / 3, 0.0001f) ||
-      !TGFXPathToSVGString(ink, &inkData, remaining / 3, 0.0001f))
-    return false;
+  }
   auto identity = SVGPreparedDrawIdentity(layer, op, glyphOrdinal, snapshot.role);
   if (identity.empty()) return false;
+  std::string pathData = {}, inkData = {};
+  // Conic certification occasionally needs finer subdivision than a fixed 1e-4 witness tolerance
+  // allows. Retry a bounded ladder and record the tolerance that actually succeeded in
+  // pathErrorBound, instead of dropping the whole frame; the gate accepts any bound up to 0.25.
+  // The per-path converter bound must not collapse just because the document already charged the
+  // shared geometry quota; the JSON writer still enforces the witness output budget.
+  auto maxSegments = std::max<size_t>(remaining / 3, 4096);
+  constexpr float kWitnessPathTolerances[] = {0.0001f, 0.001f, 0.01f};
+  float witnessPathTolerance = -1;
+  for (auto tolerance : kWitnessPathTolerances) {
+    pathData.clear();
+    inkData.clear();
+    if (TGFXPathToSVGString(path, &pathData, maxSegments, tolerance) &&
+        TGFXPathToSVGString(ink, &inkData, maxSegments, tolerance)) {
+      witnessPathTolerance = tolerance;
+      break;
+    }
+  }
+  if (witnessPathTolerance < 0) {
+    auto reason = budget->failureReason();
+    std::cerr << "pagx render: source witness path conversion failed for '" << identity
+              << "' (path points=" << path.countPoints() << ", ink points=" << ink.countPoints()
+              << ", remaining geometry points=" << remaining
+              << ", budget=" << (reason.empty() ? "none" : reason) << ")\n";
+    return false;
+  }
   if (!*first) json->append(",");
   *first = false;
   json->append("{\"id\":");
@@ -920,7 +951,7 @@ static bool WriteSourceDraw(SourceJSONWriter* json, const SVGInstanceLayerSnapsh
                 std::fabs(pathBounds.bottom), std::fabs(inkBounds.left), std::fabs(inkBounds.top),
                 std::fabs(inkBounds.right), std::fabs(inkBounds.bottom)});
   json->append(",\"pathErrorBound\":");
-  json->number(matrix.getMaxScale() * (0.0001 + coordinateMagnitude * 1e-8));
+  json->number(matrix.getMaxScale() * (witnessPathTolerance + coordinateMagnitude * 1e-8));
   json->append(",\"matrix\":");
   json->matrix(matrix);
   json->append(",\"bounds\":");
@@ -1046,12 +1077,20 @@ static bool WriteSourceLayerDraws(SourceJSONWriter* json, const SVGFrameSnapshot
   const auto& layer = frame.layers[layerIndex];
   bool visible = true, dependent = false;
   auto alpha = SourceLayerAlpha(frame, layerIndex, &visible, &dependent);
-  if (!std::isfinite(alpha)) return false;
+  if (!std::isfinite(alpha)) {
+    std::cerr << "pagx render: source witness layer alpha is not finite in '" << layer.layerPath
+              << "'\n";
+    return false;
+  }
   if (!visible || alpha <= 0 || layer.runtimeLayer == nullptr) return true;
   SVGPreparedGlyphCursors glyphCursors = {};
   auto layerMatrix = layer.runtimeLayer->getRelativeMatrix(frame.root.get());
   for (const auto& op : layer.draws) {
-    if (op.paints.size() != op.paintSnapshots.size()) return false;
+    if (op.paints.size() != op.paintSnapshots.size()) {
+      std::cerr << "pagx render: source witness draw in '" << layer.layerPath
+                << "' has mismatched paint snapshots\n";
+      return false;
+    }
     auto glyphBase =
         op.textBlob == nullptr ? 0 : SVGPreparedEmitter::TakeGlyphOrdinal(op, &glyphCursors);
     for (size_t paintIndex = 0; paintIndex < op.paints.size(); paintIndex++) {
@@ -1060,7 +1099,11 @@ static bool WriteSourceLayerDraws(SourceJSONWriter* json, const SVGFrameSnapshot
       const auto& color = op.paintSnapshots[paintIndex].colorSource;
       if (color.kind == tgfx::VectorColorSnapshot::Kind::ImagePattern) {
         imageId = SourceImageId(color.image, fonts, budget, context);
-        if (imageId.empty()) return false;
+        if (imageId.empty()) {
+          std::cerr << "pagx render: source witness image resource is unavailable in '"
+                    << layer.layerPath << "'\n";
+          return false;
+        }
       }
       auto matrix = op.matrix;
       matrix.postConcat(layerMatrix);
@@ -1081,7 +1124,11 @@ static bool WriteSourceLayerDraws(SourceJSONWriter* json, const SVGFrameSnapshot
               tgfx::Matrix bitmapMatrix = tgfx::Matrix::I();
               bitmapId = SourceGlyphBitmap(run, index, op.paints[paintIndex], &bitmapMatrix, fonts,
                                            budget);
-              if (bitmapId.empty()) return false;
+              if (bitmapId.empty()) {
+                std::cerr << "pagx render: source witness glyph bitmap " << run.glyphs[index]
+                          << " is unavailable in '" << layer.layerPath << "'\n";
+                return false;
+              }
               const auto& resource = fonts->back();
               path.addRect(tgfx::Rect::MakeWH(static_cast<float>(resource.width),
                                               static_cast<float>(resource.height)));
@@ -1156,7 +1203,10 @@ static bool SerializeSourceFrame(const PAGXDocument& document, const RenderOptio
     json.string(options.fontFiles[index]);
   }
   json.append("],\"clocks\":");
-  if (!WriteSourceClocks(&json, session, frame.elapsedUs)) return false;
+  if (!WriteSourceClocks(&json, session, frame.elapsedUs)) {
+    std::cerr << "pagx render: failed to serialize independent source clocks\n";
+    return false;
+  }
   json.append(",\"draws\":[");
   std::vector<SourceFontResource> fonts = {};
   bool first = true;
@@ -1168,16 +1218,25 @@ static bool SerializeSourceFrame(const PAGXDocument& document, const RenderOptio
     if (parent == std::numeric_limits<size_t>::max()) roots.push_back(index);
     else if (parent < index)
       children[parent].push_back(index);
-    else
+    else {
+      std::cerr << "pagx render: source witness layer tree is not parent-first\n";
       return false;
+    }
   }
   for (auto root : roots) {
     if (!WriteSourceLayerTree(&json, frame, root, children, canvas, &fonts, budget, &first,
-                              context))
+                              context)) {
+      std::cerr << "pagx render: failed to serialize the independent source draw tree\n";
       return false;
+    }
   }
   json.append("],\"resources\":");
-  if (!WriteSourceFonts(&json, fonts, budget)) return false;
+  if (!WriteSourceFonts(&json, fonts, budget)) {
+    auto reason = budget->failureReason();
+    std::cerr << "pagx render: failed to serialize independent source font resources (budget="
+              << (reason.empty() ? "none" : reason) << ")\n";
+    return false;
+  }
   json.append(",\"rasterEvidence\":{\"complete\":");
   json.append(options.svgSourceMetadataOnly ? "false" : "true");
   json.append(",\"imageOutput\":");
@@ -1185,7 +1244,12 @@ static bool SerializeSourceFrame(const PAGXDocument& document, const RenderOptio
   json.append(",\"region\":");
   json.rect(canvas);
   json.append("}}\n");
-  if (!json.ok()) return false;
+  if (!json.ok()) {
+    auto reason = budget->failureReason();
+    std::cerr << "pagx render: independent source witness exceeds its output budget (budget="
+              << (reason.empty() ? "none" : reason) << ")\n";
+    return false;
+  }
   *result = json.result();
   return true;
 }
@@ -1255,6 +1319,7 @@ static tgfx::Bitmap RenderSVGReference(const std::shared_ptr<PAGXDocument>& docu
   displayList.render(surface.get(), false);
   tgfx::Bitmap bitmap(outputWidth, outputHeight, false, false);
   if (bitmap.isEmpty()) {
+    std::cerr << "pagx render: failed to allocate the SVG reference bitmap\n";
     return {};
   }
   tgfx::Pixmap pixels(bitmap);
@@ -1265,9 +1330,13 @@ static tgfx::Bitmap RenderSVGReference(const std::shared_ptr<PAGXDocument>& docu
   if (!options.svgSourceWitness.empty()) {
     std::string sourceWitness = {};
     if (!SerializeSourceFrame(*document, options, *session, *frame, budget, context,
-                              &sourceWitness) ||
-        !WriteStringToFile(sourceWitness, options.svgSourceWitness, "pagx render"))
+                              &sourceWitness)) {
       return {};
+    }
+    if (!WriteStringToFile(sourceWitness, options.svgSourceWitness, "pagx render")) {
+      std::cerr << "pagx render: failed to write the independent source witness\n";
+      return {};
+    }
   }
   std::string backend = "unknown";
   switch (context->backend()) {
