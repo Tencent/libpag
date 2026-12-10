@@ -379,7 +379,7 @@ PAGX_TEST(PAGXImporterValidationTest, OutputViewRejectsInvalidTargets) {
       "</pagx>\n";
   auto duplicateDoc = pagx::PAGXImporter::FromXML(duplicate);
   ASSERT_TRUE(duplicateDoc != nullptr);
-  EXPECT_TRUE(HasError(duplicateDoc, "not uniquely reachable"));
+  EXPECT_TRUE(HasError(duplicateDoc, "ambiguous: the id is used by multiple nodes"));
 }
 
 /**

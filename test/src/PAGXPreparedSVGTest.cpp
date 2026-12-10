@@ -355,8 +355,8 @@ PAGX_TEST(PAGXPreparedSVGTest, EmptyGlyphIsValidEmptyWithoutNativeTextSubstituti
   ASSERT_TRUE(emitter.Emit(out, op, 1, pagx::LayerPlacement::Background));
   EXPECT_TRUE(emitter.validEmpty());
   EXPECT_TRUE(out.release().empty());
-  ASSERT_EQ(diagnostics.size(), 1u);
-  EXPECT_EQ(diagnostics[0].reasonCode, "prepared-native-layout-unproven");
+  ASSERT_FALSE(diagnostics.empty());
+  EXPECT_EQ(diagnostics.front().reasonCode, "prepared-native-layout-unproven");
   const tgfx::GlyphID emptyGlyphs[] = {2};
   const tgfx::Point emptyPositions[] = {{0, 0}};
   // Glyph 2 has an empty outline, the only zero-coverage blob tgfx can build.

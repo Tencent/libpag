@@ -368,7 +368,9 @@ PAGX_TEST(PAGXSVGSessionTest, OrdinaryLayerDoesNotSpawnTimeline) {
   EXPECT_FLOAT_EQ(frame->LookupLayer("root", layer)->runtimeLayer->position().x, 0);
 }
 
-PAGX_TEST(PAGXSVGSessionTest, RandomAccessFramesResetMixAndRetainOwnedEndpoints) {
+PAGX_TEST_PRIVATE(PAGXSVGSessionTest, RandomAccessFramesResetMixAndRetainOwnedEndpoints) {
+  // clang-format off
+  PAG_PRIVATE_ACCESS(
   auto document = pagx::PAGXDocument::Make(100, 100);
   auto* layer = MakeSessionLayer(document.get(), "layer");
   layer->alpha = 1;
@@ -394,6 +396,8 @@ PAGX_TEST(PAGXSVGSessionTest, RandomAccessFramesResetMixAndRetainOwnedEndpoints)
   EXPECT_FLOAT_EQ(first->LookupLayer("root", layer)->runtimeLayer->alpha(), 0.5f);
   EXPECT_EQ(layer->alpha, 1);
   EXPECT_TRUE(document->liveScenes.empty());
+      // clang-format on
+  )
 }
 
 PAGX_TEST(PAGXSVGSessionTest, PreparedGeometryAtZeroUsesRuntimeAnimation) {
@@ -821,7 +825,9 @@ PAGX_TEST(PAGXSVGSessionTest, OwnedMaterialRecordsConsumeTheSharedSessionQuota) 
   EXPECT_GT(captured->prepareUsage.geometryPoints, 0u);
 }
 
-PAGX_TEST(PAGXSVGSessionTest, SessionBuildDoesNotPopulateAuthorTextOrFontCaches) {
+PAGX_TEST_PRIVATE(PAGXSVGSessionTest, SessionBuildDoesNotPopulateAuthorTextOrFontCaches) {
+  // clang-format off
+  PAG_PRIVATE_ACCESS(
   auto document = pagx::PAGXDocument::Make(100, 100);
   auto* layer = document->makeNode<pagx::Layer>("layer");
   auto* text = document->makeNode<pagx::Text>("text");
@@ -861,6 +867,8 @@ PAGX_TEST(PAGXSVGSessionTest, SessionBuildDoesNotPopulateAuthorTextOrFontCaches)
   EXPECT_EQ(frame->instances[0]->actors.authorFonts.size(), 1u);
   EXPECT_EQ(text->text, "abc");
   EXPECT_TRUE(document->liveScenes.empty());
+      // clang-format on
+  )
 }
 
 PAGX_TEST(PAGXSVGSessionTest, StrictDuplicateChannelsKeepEveryOrderedWrite) {
