@@ -235,12 +235,19 @@ static bool AccessFillStrokeColor(Node* node, KeyValue* getOut, const KeyValue* 
     return false;
   }
   auto* solid = static_cast<SolidColor*>(colorSource);
-  if (getOut == nullptr && setIn == nullptr) {
-    solid->color = Default<SolidColor>().color;
-    return true;
-  }
   if (getOut != nullptr) {
     *getOut = solid->color;
+    return true;
+  }
+  // A named SolidColor is a shared @id resource: writing it would recolour every layer referencing
+  // the same id, while a full reparse creates a fresh unnamed SolidColor for this one fill. Refuse
+  // both writes and resets so the caller falls back to a full reparse instead of mutating the
+  // shared node. An inline unnamed SolidColor is owned by this fill and stays writable.
+  if (!solid->id.empty()) {
+    return false;
+  }
+  if (getOut == nullptr && setIn == nullptr) {
+    solid->color = Default<SolidColor>().color;
     return true;
   }
   const auto* value = std::get_if<Color>(setIn);

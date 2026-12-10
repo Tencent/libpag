@@ -11058,9 +11058,6 @@ PAGX_PIXEL_TEST(PAGXTest, NoiseFilterAllElements) {
  * export. The blendMode is set to Multiply so the noise composites differently from Normal.
  */
 PAGX_PIXEL_TEST(PAGXTest, NoiseStyleBlendModeOnImage) {
-  pag::DeviceLockScope deviceLock;
-  ASSERT_TRUE(static_cast<bool>(deviceLock));
-  auto* context = deviceLock.context();
   constexpr int canvasW = 200;
   constexpr int canvasH = 200;
   auto doc = pagx::PAGXDocument::Make(canvasW, canvasH);
@@ -11101,14 +11098,21 @@ PAGX_PIXEL_TEST(PAGXTest, NoiseStyleBlendModeOnImage) {
   auto tgfxLayer = pagx::LayerBuilder::Build(doc.get());
   ASSERT_TRUE(tgfxLayer != nullptr);
 
-  auto surface = Surface::Make(context, canvasW, canvasH);
-  ASSERT_TRUE(surface != nullptr);
-  DisplayList displayList;
-  displayList.root()->addChild(tgfxLayer);
-  displayList.render(surface.get(), false);
+  {
+    pag::DeviceLockScope deviceLock;
+    ASSERT_TRUE(static_cast<bool>(deviceLock));
+    auto* context = deviceLock.context();
+    auto surface = Surface::Make(context, canvasW, canvasH);
+    ASSERT_TRUE(surface != nullptr);
+    DisplayList displayList;
+    displayList.root()->addChild(tgfxLayer);
+    displayList.render(surface.get(), false);
 
-  EXPECT_TRUE(Baseline::Compare(surface, "PAGXTest/NoiseStyleBlendModeOnImage"));
+    EXPECT_TRUE(Baseline::Compare(surface, "PAGXTest/NoiseStyleBlendModeOnImage"));
+  }
 
+  // SVGExporter::ToSVG locks the default device internally to resolve a runtime image, so the
+  // device must be released before the export: DeviceLockScope is deliberately non-recursive.
   pagx::SVGExportOptions svgOpts;
   auto svg = pagx::SVGExporter::ToSVG(*doc, svgOpts);
   EXPECT_FALSE(svg.empty());

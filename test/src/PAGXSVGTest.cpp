@@ -16,6 +16,7 @@
 //
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -7994,6 +7995,9 @@ PAGX_TEST(PAGXSVGTest, SVGAnimationCapabilitiesDocIsCurrent) {
   }
   std::ifstream in(expectedPath, std::ios::binary);
   std::string expected((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  // A Windows checkout converts the tracked Markdown to CRLF while the generated text uses LF;
+  // compare the normalized content so the staleness check is line-ending agnostic.
+  expected.erase(std::remove(expected.begin(), expected.end(), '\r'), expected.end());
   EXPECT_EQ(expected, doc) << "capability document is stale; copy " << generatedPath << " to "
                            << expectedPath;
 }
@@ -10721,6 +10725,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_ToFileFailureKeepsExistingFile) {
   std::ifstream written(path, std::ios::binary);
   std::string content((std::istreambuf_iterator<char>(written)), std::istreambuf_iterator<char>());
   EXPECT_NE(content.find("<svg"), std::string::npos);
+  // Windows refuses to delete a file that is still open; close it before cleanup.
+  written.close();
   std::filesystem::remove(path);
 }
 
@@ -11246,7 +11252,10 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextPathForceSpansTexts) {
   layer->contents = {first, second, textPath, MakeSolidFillSVG(doc.get(), 0, 0, 1)};
   doc->layers.push_back(layer);
 
-  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  // This case asserts the Fidelity glyph/WOFF2 output, so it must not follow the Native default.
+  pagx::SVGExporter::Options opts;
+  opts.textMode = pagx::SVGTextExportMode::Fidelity;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, opts);
   ASSERT_FALSE(svg.empty()) << svg;
   // Two advances of 20 on a 100-long path with zero margins place the anchors at x=10 and x=90,
   // so the second glyph shifts by 80 relative to the first instead of restarting at the margin.
@@ -11462,7 +11471,16 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimTrimPathCarriesLoopPhase) {
   // Half a period in, the trim has already reached the first corner; a frozen authored pose would
   // still be a single edge.
   EXPECT_NE(firstValue.find("L100 "), std::string::npos) << firstValue;
-  EXPECT_NE(svg.find("repeatCount=\"indefinite\""), std::string::npos) << svg;
+  // The sampled gates replay through a per-track clock that restarts itself when it ends
+  // (`begin="0s;<clock>.end"`), which is how a compiled track stays indefinite while each gate
+  // keeps its certified duration.
+  auto clockIdPos = svg.rfind("id=\"", marker);
+  ASSERT_NE(clockIdPos, std::string::npos) << svg;
+  auto clockIdEnd = svg.find('"', clockIdPos + 4);
+  ASSERT_NE(clockIdEnd, std::string::npos) << svg;
+  auto clockId = svg.substr(clockIdPos + 4, clockIdEnd - clockIdPos - 4);
+  EXPECT_NE(clockId.find("pagx_clock_"), std::string::npos) << clockId;
+  EXPECT_NE(svg.find("begin=\"0s;" + clockId + ".end\"", marker), std::string::npos) << svg;
 }
 
 // F11: sampling an animated modifier must not rewrite the authored node, so the document is
@@ -11935,6 +11953,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_EmbedFontsSkipsUnreferencedFonts) {
 
   pagx::SVGExportOptions options = {};
   options.embedFontsAsWoff2 = true;
+  // WOFF2 embedding is a Fidelity feature; Native keeps authored text instead.
+  options.textMode = pagx::SVGTextExportMode::Fidelity;
   auto svg = pagx::SVGExporter::ToSVG(*doc, options);
   ASSERT_FALSE(svg.empty());
   size_t count = 0;

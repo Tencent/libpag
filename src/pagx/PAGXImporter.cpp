@@ -111,6 +111,7 @@ static const std::string& EmptyString() {
 static void ReportError(PAGXDocument* doc, const DOMNode* node, const std::string& message) {
   auto fullMessage = "line " + std::to_string(node->line) + ": " + message;
   doc->errors.push_back(fullMessage);
+  doc->diagnostics.push_back({node->line, message});
 #if DEBUG
   LOGE("%s", fullMessage.c_str());
 #endif
@@ -323,12 +324,14 @@ static T* makeNodeFromXML(const DOMNode* xmlNode, PAGXDocument* doc) {
   if (existing != nullptr) {
     ParseCustomData(xmlNode, existing);
     existing->sourceLine = xmlNode->line;
+    existing->endLine = xmlNode->endLine;
     return static_cast<T*>(existing);
   }
   auto* node = doc->makeNode<T>(id);
   if (node) {
     ParseCustomData(xmlNode, node);
     node->sourceLine = xmlNode->line;
+    node->endLine = xmlNode->endLine;
   }
   return node;
 }
@@ -606,11 +609,9 @@ static Layer* ParseLayer(const DOMNode* node, PAGXDocument* doc) {
 
   auto compositionAttr = GetAttribute(node, "composition");
   if (!compositionAttr.empty() && compositionAttr[0] == '@') {
+    // Reference resolution is reported once by ValidateLayerSources after the whole tree is
+    // parsed, when all composition ids are known. Reporting here would duplicate that diagnostic.
     layer->composition = doc->findNode<Composition>(compositionAttr.substr(1));
-    if (!layer->composition) {
-      ReportError(doc, node,
-                  "Resource '" + compositionAttr + "' not found for 'composition' attribute.");
-    }
   } else if (!compositionAttr.empty()) {
     layer->compositionFilePath = compositionAttr;
   }
@@ -1011,10 +1012,12 @@ static Path* ParsePath(const DOMNode* node, PAGXDocument* doc) {
         ReportError(doc, node, "Resource '" + dataAttr + "' not found for 'data' attribute.");
       }
     } else {
-      // Inline path data
+      // Inline path data. PathDataFromSVGString returns a default-constructed node, so restore the
+      // source span after the whole-object assignment instead of setting it beforehand.
       path->data = doc->makeNode<PathData>();
-      path->data->sourceLine = node->line;
       *path->data = PathDataFromSVGString(dataAttr);
+      path->data->sourceLine = node->line;
+      path->data->endLine = node->endLine;
     }
   }
   path->reversed = GetBoolAttribute(node, "reversed", Default<Path>().reversed, doc);
@@ -1279,8 +1282,9 @@ static TextPath* ParseTextPath(const DOMNode* node, PAGXDocument* doc) {
     } else {
       // Inline path data
       textPath->path = doc->makeNode<PathData>();
-      textPath->path->sourceLine = node->line;
       *textPath->path = PathDataFromSVGString(pathAttr);
+      textPath->path->sourceLine = node->line;
+      textPath->path->endLine = node->endLine;
     }
   }
   textPath->baselineOrigin =
@@ -1643,7 +1647,11 @@ static PathData* ParsePathData(const DOMNode* node, PAGXDocument* doc) {
   }
   const auto& data = GetAttribute(node, "data");
   if (!data.empty()) {
+    int sourceLine = pathData->sourceLine;
+    int endLine = pathData->endLine;
     *pathData = PathDataFromSVGString(data);
+    pathData->sourceLine = sourceLine;
+    pathData->endLine = endLine;
   }
   return pathData;
 }
@@ -2451,8 +2459,9 @@ static Glyph* ParseGlyph(const DOMNode* node, PAGXDocument* doc) {
       }
     } else {
       glyph->path = doc->makeNode<PathData>();
-      glyph->path->sourceLine = node->line;
       *glyph->path = PathDataFromSVGString(pathAttr);
+      glyph->path->sourceLine = node->line;
+      glyph->path->endLine = node->endLine;
     }
   }
   const auto& imageAttr = GetAttribute(node, "image");
@@ -3065,25 +3074,25 @@ std::shared_ptr<PAGXDocument> PAGXImporter::FromXML(const std::string& xmlConten
   return FromXML(reinterpret_cast<const uint8_t*>(xmlContent.data()), xmlContent.size());
 }
 
-static bool ValidateLayerSources(const DOMNode* node,
+static bool ValidateLayerSources(PAGXDocument* doc, const DOMNode* node,
                                  const std::unordered_set<std::string>& compositionIds) {
   if (node->name == "svg" || node->name == "html") {
     return true;
   }
   if (node->name == "Layer" && ImportSourcesConflict(!GetAttribute(node, "composition").empty(),
                                                      !GetAttribute(node, "import").empty())) {
-    LOGE("line %d: Layer cannot declare both 'composition' and 'import' sources.", node->line);
+    ReportError(doc, node, "Layer cannot declare both 'composition' and 'import' sources.");
     return false;
   }
   auto composition = GetAttribute(node, "composition");
   if (node->name == "Layer" && !composition.empty() && composition[0] == '@' &&
       compositionIds.find(composition.substr(1)) == compositionIds.end()) {
-    LOGE("line %d: Resource '%s' not found for 'composition' attribute.", node->line,
-         composition.c_str());
+    ReportError(doc, node, "Resource '" + composition + "' not found for 'composition' attribute.");
     return false;
   }
   for (auto child = node->firstChild; child != nullptr; child = child->nextSibling) {
-    if (child->type == DOMNodeType::Element && !ValidateLayerSources(child.get(), compositionIds)) {
+    if (child->type == DOMNodeType::Element &&
+        !ValidateLayerSources(doc, child.get(), compositionIds)) {
       return false;
     }
   }
@@ -3108,7 +3117,7 @@ std::shared_ptr<PAGXDocument> PAGXImporter::ParseXML(const uint8_t* data, size_t
       compositionIds.insert(node->id);
     }
   }
-  if (!ValidateLayerSources(root.get(), compositionIds) && structuralErrorsAreFatal) {
+  if (!ValidateLayerSources(doc.get(), root.get(), compositionIds) && structuralErrorsAreFatal) {
     return nullptr;
   }
   return doc;
