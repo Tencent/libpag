@@ -88,6 +88,7 @@
 #include "tgfx/core/Pixmap.h"
 #include "utils/Baseline.h"
 #include "utils/CliTestUtils.h"
+#include "utils/PAGXTextureTestUtils.h"
 #include "utils/ProjectPath.h"
 #include "woff2/decode.h"
 
@@ -2932,26 +2933,15 @@ CLI_TEST(PAGXHtmlTest, FilterAll) {
 }
 
 CLI_TEST(PAGXHtmlTest, TextureFilterRoundTrip) {
-  auto doc = pagx::PAGXDocument::Make(200, 200);
-  auto* layer = doc->makeNode<pagx::Layer>();
-  layer->width = 200;
-  layer->height = 200;
-  auto* rect = doc->makeNode<pagx::Rectangle>();
-  rect->position = {100, 100};
-  rect->size = {120, 120};
-  auto* fill = doc->makeNode<pagx::Fill>();
-  auto* color = doc->makeNode<pagx::SolidColor>();
-  color->color = {0.2f, 0.4f, 0.8f, 1.0f};
-  fill->color = color;
-  auto* texture = doc->makeNode<pagx::TextureFilter>();
-  texture->sizeX = 32;
-  texture->sizeY = 16;
-  texture->radius = 12;
-  texture->seed = 3491;
-  texture->clipToShape = true;
-  layer->contents = {rect, fill};
-  layer->filters = {texture};
-  doc->layers = {layer};
+  pag::TextureTestDocumentOptions fixtureOptions;
+  fixtureOptions.rectWidth = 120;
+  fixtureOptions.rectHeight = 120;
+  fixtureOptions.sizeX = 32;
+  fixtureOptions.sizeY = 16;
+  fixtureOptions.radius = 12;
+  fixtureOptions.seed = 3491;
+  fixtureOptions.clipToShape = true;
+  auto doc = pag::MakeTextureTestDocument(fixtureOptions).document;
 
   pagx::HTMLExportOptions options;
   options.bakeUnsupported = false;
@@ -2970,13 +2960,7 @@ CLI_TEST(PAGXHtmlTest, TextureFilterRoundTrip) {
   auto wrapped = "<html><body style=\"width:200px;height:200px\">" + html + "</body></html>";
   auto reimported = pagx::HTMLImporter::ParseString(wrapped);
   ASSERT_NE(reimported, nullptr);
-  const pagx::TextureFilter* imported = nullptr;
-  for (const auto& node : reimported->nodes) {
-    if (node->nodeType() == pagx::NodeType::TextureFilter) {
-      imported = static_cast<const pagx::TextureFilter*>(node.get());
-      break;
-    }
-  }
+  const auto* imported = pag::FindTextureFilter(*reimported);
   ASSERT_NE(imported, nullptr);
   EXPECT_FLOAT_EQ(imported->sizeX, 32.0f);
   EXPECT_FLOAT_EQ(imported->sizeY, 16.0f);
@@ -2986,22 +2970,15 @@ CLI_TEST(PAGXHtmlTest, TextureFilterRoundTrip) {
 }
 
 CLI_TEST(PAGXHtmlTest, TextureFilterImportRejectsNonFiniteParameters) {
-  auto doc = pagx::PAGXDocument::Make(100, 100);
-  auto* layer = doc->makeNode<pagx::Layer>();
-  auto* rect = doc->makeNode<pagx::Rectangle>();
-  rect->position = {50, 50};
-  rect->size = {80, 80};
-  auto* fill = doc->makeNode<pagx::Fill>();
-  auto* color = doc->makeNode<pagx::SolidColor>();
-  color->color = {1, 0, 0, 1};
-  fill->color = color;
-  auto* texture = doc->makeNode<pagx::TextureFilter>();
-  texture->sizeX = 8;
-  texture->sizeY = 8;
-  texture->radius = 4;
-  layer->contents = {rect, fill};
-  layer->filters = {texture};
-  doc->layers = {layer};
+  pag::TextureTestDocumentOptions fixtureOptions;
+  fixtureOptions.width = 100;
+  fixtureOptions.height = 100;
+  fixtureOptions.rectX = 50;
+  fixtureOptions.rectY = 50;
+  fixtureOptions.sizeX = 8;
+  fixtureOptions.sizeY = 8;
+  fixtureOptions.color = {1, 0, 0, 1};
+  auto doc = pag::MakeTextureTestDocument(fixtureOptions).document;
 
   pagx::HTMLExportOptions options;
   options.bakeUnsupported = false;
@@ -3019,13 +2996,7 @@ CLI_TEST(PAGXHtmlTest, TextureFilterImportRejectsNonFiniteParameters) {
   auto imported = pagx::HTMLImporter::ParseString(
       "<html><body style=\"width:100px;height:100px\">" + html + "</body></html>");
   ASSERT_NE(imported, nullptr);
-  const pagx::TextureFilter* importedTexture = nullptr;
-  for (const auto& node : imported->nodes) {
-    if (node->nodeType() == pagx::NodeType::TextureFilter) {
-      importedTexture = static_cast<const pagx::TextureFilter*>(node.get());
-      break;
-    }
-  }
+  const auto* importedTexture = pag::FindTextureFilter(*imported);
   EXPECT_EQ(importedTexture, nullptr);
   ASSERT_FALSE(imported->layers.empty());
   EXPECT_TRUE(imported->layers.front()->filters.empty());
@@ -3035,26 +3006,14 @@ CLI_TEST(PAGXHtmlTest, TextureFilterImportRejectsNonFiniteParameters) {
 }
 
 CLI_TEST(PAGXHtmlTest, TextureFilterClipOff) {
-  auto doc = pagx::PAGXDocument::Make(200, 200);
-  auto* layer = doc->makeNode<pagx::Layer>();
-  layer->width = 200;
-  layer->height = 200;
-  auto* rect = doc->makeNode<pagx::Rectangle>();
-  rect->position = {100, 100};
-  rect->size = {120, 120};
-  auto* fill = doc->makeNode<pagx::Fill>();
-  auto* color = doc->makeNode<pagx::SolidColor>();
-  color->color = {0.2f, 0.4f, 0.8f, 1.0f};
-  fill->color = color;
-  auto* texture = doc->makeNode<pagx::TextureFilter>();
-  texture->sizeX = 32;
-  texture->sizeY = 16;
-  texture->radius = 80;
-  texture->seed = 3491;
-  texture->clipToShape = false;
-  layer->contents = {rect, fill};
-  layer->filters = {texture};
-  doc->layers = {layer};
+  pag::TextureTestDocumentOptions fixtureOptions;
+  fixtureOptions.rectWidth = 120;
+  fixtureOptions.rectHeight = 120;
+  fixtureOptions.sizeX = 32;
+  fixtureOptions.sizeY = 16;
+  fixtureOptions.radius = 80;
+  fixtureOptions.seed = 3491;
+  auto doc = pag::MakeTextureTestDocument(fixtureOptions).document;
 
   pagx::HTMLExportOptions options;
   options.bakeUnsupported = false;
@@ -3068,13 +3027,7 @@ CLI_TEST(PAGXHtmlTest, TextureFilterClipOff) {
   auto wrapped = "<html><body style=\"width:200px;height:200px\">" + html + "</body></html>";
   auto reimported = pagx::HTMLImporter::ParseString(wrapped);
   ASSERT_NE(reimported, nullptr);
-  const pagx::TextureFilter* imported = nullptr;
-  for (const auto& node : reimported->nodes) {
-    if (node->nodeType() == pagx::NodeType::TextureFilter) {
-      imported = static_cast<const pagx::TextureFilter*>(node.get());
-      break;
-    }
-  }
+  const auto* imported = pag::FindTextureFilter(*reimported);
   ASSERT_NE(imported, nullptr);
   EXPECT_FALSE(imported->clipToShape);
 }
@@ -3314,24 +3267,11 @@ CLI_TEST(PAGXHtmlTest, NonTextureFilterChainKeepsPercentageRegion) {
 }
 
 CLI_TEST(PAGXHtmlTest, TextureFilterRasterizesByDefault) {
-  auto doc = pagx::PAGXDocument::Make(200, 200);
-  auto* layer = doc->makeNode<pagx::Layer>();
-  layer->width = 200;
-  layer->height = 200;
-  auto* rect = doc->makeNode<pagx::Rectangle>();
-  rect->position = {100, 100};
-  rect->size = {120, 80};
-  auto* fill = doc->makeNode<pagx::Fill>();
-  auto* color = doc->makeNode<pagx::SolidColor>();
-  color->color = {0.2f, 0.4f, 0.8f, 1.0f};
-  fill->color = color;
-  auto* texture = doc->makeNode<pagx::TextureFilter>();
-  texture->sizeX = 10;
-  texture->sizeY = 10;
-  texture->radius = 4;
-  layer->contents = {rect, fill};
-  layer->filters = {texture};
-  doc->layers = {layer};
+  pag::TextureTestDocumentOptions fixtureOptions;
+  fixtureOptions.rectWidth = 120;
+  fixtureOptions.rectHeight = 80;
+  auto fixture = pag::MakeTextureTestDocument(fixtureOptions);
+  auto doc = fixture.document;
 
   std::vector<std::string> warnings;
   auto html = ConvertToHTML(doc, pagx::HTMLExportOptions(), &warnings);
@@ -3344,24 +3284,13 @@ CLI_TEST(PAGXHtmlTest, TextureFilterRasterizesByDefault) {
 }
 
 CLI_TEST(PAGXHtmlTest, TextureBakeUsesIntegerCssBounds) {
-  auto doc = pagx::PAGXDocument::Make(200, 200);
-  auto* layer = doc->makeNode<pagx::Layer>();
-  layer->width = 200;
-  layer->height = 200;
-  auto* rect = doc->makeNode<pagx::Rectangle>();
-  rect->position = {100.125f, 100.125f};
-  rect->size = {80.25f, 60.75f};
-  auto* fill = doc->makeNode<pagx::Fill>();
-  auto* color = doc->makeNode<pagx::SolidColor>();
-  color->color = {0.2f, 0.4f, 0.8f, 1.0f};
-  fill->color = color;
-  auto* texture = doc->makeNode<pagx::TextureFilter>();
-  texture->sizeX = 10;
-  texture->sizeY = 10;
-  texture->radius = 4;
-  layer->contents = {rect, fill};
-  layer->filters = {texture};
-  doc->layers = {layer};
+  pag::TextureTestDocumentOptions fixtureOptions;
+  fixtureOptions.rectX = 100.125f;
+  fixtureOptions.rectY = 100.125f;
+  fixtureOptions.rectWidth = 80.25f;
+  fixtureOptions.rectHeight = 60.75f;
+  auto fixture = pag::MakeTextureTestDocument(fixtureOptions);
+  auto doc = fixture.document;
 
   auto html = ConvertToHTML(doc);
   ASSERT_FALSE(html.empty());
@@ -3379,26 +3308,15 @@ CLI_TEST(PAGXHtmlTest, TextureBakeUsesIntegerCssBounds) {
 CLI_TEST(PAGXHtmlTest, TextureBakeKeepsOuterBlendAndIsolation) {
   for (const bool passThroughBackground : {true, false}) {
     SCOPED_TRACE(passThroughBackground);
-    auto doc = pagx::PAGXDocument::Make(200, 200);
-    auto* layer = doc->makeNode<pagx::Layer>("blend-layer");
-    layer->width = 200;
-    layer->height = 200;
+    pag::TextureTestDocumentOptions fixtureOptions;
+    fixtureOptions.layerId = "blend-layer";
+    fixtureOptions.rectWidth = 120;
+    fixtureOptions.rectHeight = 80;
+    auto fixture = pag::MakeTextureTestDocument(fixtureOptions);
+    auto doc = fixture.document;
+    auto* layer = fixture.layer;
     layer->blendMode = pagx::BlendMode::Multiply;
     layer->passThroughBackground = passThroughBackground;
-    auto* rect = doc->makeNode<pagx::Rectangle>();
-    rect->position = {100, 100};
-    rect->size = {120, 80};
-    auto* fill = doc->makeNode<pagx::Fill>();
-    auto* color = doc->makeNode<pagx::SolidColor>();
-    color->color = {0.2f, 0.4f, 0.8f, 1.0f};
-    fill->color = color;
-    auto* texture = doc->makeNode<pagx::TextureFilter>();
-    texture->sizeX = 10;
-    texture->sizeY = 10;
-    texture->radius = 4;
-    layer->contents = {rect, fill};
-    layer->filters = {texture};
-    doc->layers = {layer};
 
     auto html = ConvertToHTML(doc);
     ASSERT_FALSE(html.empty());
@@ -3412,24 +3330,11 @@ CLI_TEST(PAGXHtmlTest, TextureBakeKeepsOuterBlendAndIsolation) {
 }
 
 CLI_TEST(PAGXHtmlTest, TextureBakeStaysDisabledForAnimatedContent) {
-  auto doc = pagx::PAGXDocument::Make(200, 200);
-  auto* layer = doc->makeNode<pagx::Layer>("textured");
-  layer->width = 200;
-  layer->height = 200;
-  auto* rect = doc->makeNode<pagx::Rectangle>("animatedRect");
-  rect->position = {100, 100};
-  rect->size = {80, 80};
-  auto* fill = doc->makeNode<pagx::Fill>();
-  auto* color = doc->makeNode<pagx::SolidColor>();
-  color->color = {0.2f, 0.4f, 0.8f, 1.0f};
-  fill->color = color;
-  auto* texture = doc->makeNode<pagx::TextureFilter>();
-  texture->sizeX = 10;
-  texture->sizeY = 10;
-  texture->radius = 4;
-  layer->contents = {rect, fill};
-  layer->filters = {texture};
-  doc->layers = {layer};
+  pag::TextureTestDocumentOptions fixtureOptions;
+  fixtureOptions.layerId = "textured";
+  fixtureOptions.rectId = "animatedRect";
+  auto fixture = pag::MakeTextureTestDocument(fixtureOptions);
+  auto doc = fixture.document;
 
   auto* animation = AddTestAnimation(doc, "rect-animation");
   auto* object = AddTestAnimationObject(doc, animation, "animatedRect");
@@ -3445,27 +3350,16 @@ CLI_TEST(PAGXHtmlTest, TextureBakeStaysDisabledForAnimatedContent) {
 }
 
 CLI_TEST(PAGXHtmlTest, TextureBakeStaysDisabledForAnimatedFilter) {
-  auto doc = pagx::PAGXDocument::Make(200, 200);
-  auto* layer = doc->makeNode<pagx::Layer>("textured");
-  layer->width = 200;
-  layer->height = 200;
-  auto* rect = doc->makeNode<pagx::Rectangle>();
-  rect->position = {100, 100};
-  rect->size = {80, 80};
-  auto* fill = doc->makeNode<pagx::Fill>();
-  auto* color = doc->makeNode<pagx::SolidColor>();
-  color->color = {0.2f, 0.4f, 0.8f, 1.0f};
-  fill->color = color;
-  auto* texture = doc->makeNode<pagx::TextureFilter>();
-  texture->sizeX = 10;
-  texture->sizeY = 10;
-  texture->radius = 4;
+  pag::TextureTestDocumentOptions fixtureOptions;
+  fixtureOptions.layerId = "textured";
+  auto fixture = pag::MakeTextureTestDocument(fixtureOptions);
+  auto doc = fixture.document;
+  auto* layer = fixture.layer;
+  auto* texture = fixture.texture;
   auto* blur = doc->makeNode<pagx::BlurFilter>("animatedBlur");
   blur->blurX = 6;
   blur->blurY = 6;
-  layer->contents = {rect, fill};
   layer->filters = {texture, blur};
-  doc->layers = {layer};
 
   auto* animation = AddTestAnimation(doc, "blur-animation");
   auto* object = AddTestAnimationObject(doc, animation, "animatedBlur");
@@ -3480,24 +3374,10 @@ CLI_TEST(PAGXHtmlTest, TextureBakeStaysDisabledForAnimatedFilter) {
 }
 
 CLI_TEST(PAGXHtmlTest, TextureBakeAllowsOuterLayerAnimation) {
-  auto doc = pagx::PAGXDocument::Make(200, 200);
-  auto* layer = doc->makeNode<pagx::Layer>("animatedLayer");
-  layer->width = 200;
-  layer->height = 200;
-  auto* rect = doc->makeNode<pagx::Rectangle>();
-  rect->position = {100, 100};
-  rect->size = {80, 80};
-  auto* fill = doc->makeNode<pagx::Fill>();
-  auto* color = doc->makeNode<pagx::SolidColor>();
-  color->color = {0.2f, 0.4f, 0.8f, 1.0f};
-  fill->color = color;
-  auto* texture = doc->makeNode<pagx::TextureFilter>();
-  texture->sizeX = 10;
-  texture->sizeY = 10;
-  texture->radius = 4;
-  layer->contents = {rect, fill};
-  layer->filters = {texture};
-  doc->layers = {layer};
+  pag::TextureTestDocumentOptions fixtureOptions;
+  fixtureOptions.layerId = "animatedLayer";
+  auto fixture = pag::MakeTextureTestDocument(fixtureOptions);
+  auto doc = fixture.document;
 
   auto* animation = AddTestAnimation(doc, "layer-animation");
   auto* object = AddTestAnimationObject(doc, animation, "animatedLayer");
@@ -3511,25 +3391,12 @@ CLI_TEST(PAGXHtmlTest, TextureBakeAllowsOuterLayerAnimation) {
 }
 
 CLI_TEST(PAGXHtmlTest, TextureBakeAllowsOuterVisibilityAnimation) {
-  auto doc = pagx::PAGXDocument::Make(200, 200);
-  auto* layer = doc->makeNode<pagx::Layer>("animatedVisibility");
+  pag::TextureTestDocumentOptions fixtureOptions;
+  fixtureOptions.layerId = "animatedVisibility";
+  auto fixture = pag::MakeTextureTestDocument(fixtureOptions);
+  auto doc = fixture.document;
+  auto* layer = fixture.layer;
   layer->visible = false;
-  layer->width = 200;
-  layer->height = 200;
-  auto* rect = doc->makeNode<pagx::Rectangle>();
-  rect->position = {100, 100};
-  rect->size = {80, 80};
-  auto* fill = doc->makeNode<pagx::Fill>();
-  auto* color = doc->makeNode<pagx::SolidColor>();
-  color->color = {0.2f, 0.4f, 0.8f, 1.0f};
-  fill->color = color;
-  auto* texture = doc->makeNode<pagx::TextureFilter>();
-  texture->sizeX = 10;
-  texture->sizeY = 10;
-  texture->radius = 4;
-  layer->contents = {rect, fill};
-  layer->filters = {texture};
-  doc->layers = {layer};
 
   auto* animation = AddTestAnimation(doc, "visibility-animation");
   auto* object = AddTestAnimationObject(doc, animation, "animatedVisibility");
@@ -3552,24 +3419,11 @@ CLI_TEST(PAGXHtmlTest, TextureBakeAllowsOuterVisibilityAnimation) {
 }
 
 CLI_TEST(PAGXHtmlTest, UnsupportedTextureAnimationDoesNotDisableBake) {
-  auto doc = pagx::PAGXDocument::Make(200, 200);
-  auto* layer = doc->makeNode<pagx::Layer>("textured");
-  layer->width = 200;
-  layer->height = 200;
-  auto* rect = doc->makeNode<pagx::Rectangle>();
-  rect->position = {100, 100};
-  rect->size = {80, 80};
-  auto* fill = doc->makeNode<pagx::Fill>();
-  auto* color = doc->makeNode<pagx::SolidColor>();
-  color->color = {0.2f, 0.4f, 0.8f, 1.0f};
-  fill->color = color;
-  auto* texture = doc->makeNode<pagx::TextureFilter>("texture");
-  texture->sizeX = 10;
-  texture->sizeY = 10;
-  texture->radius = 4;
-  layer->contents = {rect, fill};
-  layer->filters = {texture};
-  doc->layers = {layer};
+  pag::TextureTestDocumentOptions fixtureOptions;
+  fixtureOptions.layerId = "textured";
+  fixtureOptions.textureId = "texture";
+  auto fixture = pag::MakeTextureTestDocument(fixtureOptions);
+  auto doc = fixture.document;
 
   auto* animation = AddTestAnimation(doc, "texture-animation");
   auto* object = AddTestAnimationObject(doc, animation, "texture");
@@ -3580,15 +3434,8 @@ CLI_TEST(PAGXHtmlTest, UnsupportedTextureAnimationDoesNotDisableBake) {
   ASSERT_FALSE(html.empty());
   EXPECT_NE(html.find("<img"), std::string::npos) << html;
   EXPECT_EQ(html.find("<feTurbulence"), std::string::npos) << html;
-  bool reportedRasterization = false;
-  bool reportedRasterizationBlocker = false;
-  for (const auto& warning : warnings) {
-    reportedRasterization |= warning.find("was rasterized") != std::string::npos;
-    reportedRasterizationBlocker |=
-        warning.find("cannot survive layer rasterization") != std::string::npos;
-  }
-  EXPECT_TRUE(reportedRasterization);
-  EXPECT_FALSE(reportedRasterizationBlocker);
+  EXPECT_TRUE(pag::HasWarningContaining(warnings, "was rasterized"));
+  EXPECT_FALSE(pag::HasWarningContaining(warnings, "cannot survive layer rasterization"));
 }
 
 CLI_TEST(PAGXHtmlTest, TextureBakeResourceNameDoesNotCollideWithExternalImage) {
@@ -3747,12 +3594,16 @@ CLI_TEST(PAGXHtmlTest, TextureBackdropDependenciesUseApproximation) {
 }
 
 CLI_TEST(PAGXHtmlTest, InvisibleTextureLayerIsNotRasterized) {
-  auto doc = pagx::PAGXDocument::Make(100, 100);
-  auto* layer = doc->makeNode<pagx::Layer>("hidden-texture");
+  pag::TextureTestDocumentOptions fixtureOptions;
+  fixtureOptions.width = 100;
+  fixtureOptions.height = 100;
+  fixtureOptions.layerId = "hidden-texture";
+  fixtureOptions.addRect = false;
+  fixtureOptions.addFill = false;
+  auto fixture = pag::MakeTextureTestDocument(fixtureOptions);
+  auto doc = fixture.document;
+  auto* layer = fixture.layer;
   layer->visible = false;
-  auto* texture = doc->makeNode<pagx::TextureFilter>();
-  layer->filters = {texture};
-  doc->layers = {layer};
 
   std::vector<std::string> warnings;
   auto html = ConvertToHTML(doc, pagx::HTMLExportOptions(), &warnings);
@@ -3949,13 +3800,7 @@ CLI_TEST(PAGXHtmlTest, TextureFilterZeroSizeIsIdentity) {
   auto wrapped = "<html><body style=\"width:100px;height:100px\">" + html + "</body></html>";
   auto reimported = pagx::HTMLImporter::ParseString(wrapped);
   ASSERT_NE(reimported, nullptr);
-  const pagx::TextureFilter* imported = nullptr;
-  for (const auto& node : reimported->nodes) {
-    if (node->nodeType() == pagx::NodeType::TextureFilter) {
-      imported = static_cast<const pagx::TextureFilter*>(node.get());
-      break;
-    }
-  }
+  const auto* imported = pag::FindTextureFilter(*reimported);
   ASSERT_NE(imported, nullptr);
   EXPECT_FLOAT_EQ(imported->sizeX, 0.0f);
   EXPECT_FLOAT_EQ(imported->sizeY, 25.0f);
@@ -4068,24 +3913,14 @@ CLI_TEST(PAGXHtmlTest, AnimatedFilterFloodDefinitionsAreNotDeduplicated) {
 }
 
 CLI_TEST(PAGXHtmlTest, ExportOptionsUseDeclaredStructSize) {
-  auto doc = pagx::PAGXDocument::Make(100, 100);
-  auto* layer = doc->makeNode<pagx::Layer>();
-  layer->width = 100;
-  layer->height = 100;
-  auto* rect = doc->makeNode<pagx::Rectangle>();
-  rect->position = {50, 50};
-  rect->size = {80, 80};
-  auto* fill = doc->makeNode<pagx::Fill>();
-  auto* color = doc->makeNode<pagx::SolidColor>();
-  color->color = {0.2f, 0.4f, 0.8f, 1.0f};
-  fill->color = color;
-  auto* texture = doc->makeNode<pagx::TextureFilter>();
-  texture->sizeX = 8;
-  texture->sizeY = 8;
-  texture->radius = 4;
-  layer->contents = {rect, fill};
-  layer->filters = {texture};
-  doc->layers = {layer};
+  pag::TextureTestDocumentOptions fixtureOptions;
+  fixtureOptions.width = 100;
+  fixtureOptions.height = 100;
+  fixtureOptions.rectX = 50;
+  fixtureOptions.rectY = 50;
+  fixtureOptions.sizeX = 8;
+  fixtureOptions.sizeY = 8;
+  auto doc = pag::MakeTextureTestDocument(fixtureOptions).document;
 
   pagx::HTMLExportOptions options;
   EXPECT_EQ(options.structSize, sizeof(options));
@@ -4129,22 +3964,15 @@ CLI_TEST(PAGXHtmlTest, ExportToFile) {
 }
 
 CLI_TEST(PAGXHtmlTest, ExportWarningsForwardedThroughAllEntryPoints) {
-  auto doc = pagx::PAGXDocument::Make(100, 100);
-  auto* layer = doc->makeNode<pagx::Layer>();
-  auto* rect = doc->makeNode<pagx::Rectangle>();
-  rect->position = {50, 50};
-  rect->size = {80, 80};
-  auto* fill = doc->makeNode<pagx::Fill>();
-  auto* color = doc->makeNode<pagx::SolidColor>();
-  color->color = {0.2f, 0.4f, 0.8f, 1.0f};
-  fill->color = color;
-  auto* texture = doc->makeNode<pagx::TextureFilter>("texture-warning");
-  texture->sizeX = 8;
-  texture->sizeY = 8;
-  texture->radius = 4;
-  layer->contents = {rect, fill};
-  layer->filters = {texture};
-  doc->layers = {layer};
+  pag::TextureTestDocumentOptions fixtureOptions;
+  fixtureOptions.width = 100;
+  fixtureOptions.height = 100;
+  fixtureOptions.rectX = 50;
+  fixtureOptions.rectY = 50;
+  fixtureOptions.textureId = "texture-warning";
+  fixtureOptions.sizeX = 8;
+  fixtureOptions.sizeY = 8;
+  auto doc = pag::MakeTextureTestDocument(fixtureOptions).document;
   auto* animation = AddTestAnimation(doc, "texture-animation");
   auto* object = AddTestAnimationObject(doc, animation, "texture-warning");
   AddTestFloatChannel(doc, object, "sizeX", 16);
@@ -4155,11 +3983,6 @@ CLI_TEST(PAGXHtmlTest, ExportWarningsForwardedThroughAllEntryPoints) {
   std::error_code ec;
   std::filesystem::remove_all(root, ec);
   ASSERT_FALSE(ec);
-  auto hasWarning = [](const std::vector<std::string>& warnings, const std::string& text) {
-    return std::any_of(warnings.begin(), warnings.end(), [&](const std::string& warning) {
-      return warning.find(text) != std::string::npos;
-    });
-  };
 
   std::vector<std::string> htmlWarnings;
   auto html = pagx::HTMLExporter::ToHTML(*doc, root + "/assets", pagx::HTMLOutputMode::Fragment,
@@ -4186,23 +4009,26 @@ CLI_TEST(PAGXHtmlTest, ExportWarningsForwardedThroughAllEntryPoints) {
                                  options, true, nullptr, &animatedHtmlWarnings);
   ASSERT_FALSE(animatedHtml.empty());
   ASSERT_EQ(animatedHtmlWarnings.size(), 2u);
-  EXPECT_TRUE(hasWarning(animatedHtmlWarnings, "TextureFilter"));
-  EXPECT_TRUE(hasWarning(animatedHtmlWarnings, "cannot drive target 'texture-warning'"));
+  EXPECT_TRUE(pag::HasWarningContaining(animatedHtmlWarnings, "TextureFilter"));
+  EXPECT_TRUE(
+      pag::HasWarningContaining(animatedHtmlWarnings, "cannot drive target 'texture-warning'"));
 
   std::vector<std::string> animatedDataWarnings;
   auto animatedData =
       pagx::HTMLExporter::ToData(*doc, options, true, nullptr, &animatedDataWarnings);
   ASSERT_NE(animatedData, nullptr);
   ASSERT_EQ(animatedDataWarnings.size(), 2u);
-  EXPECT_TRUE(hasWarning(animatedDataWarnings, "TextureFilter"));
-  EXPECT_TRUE(hasWarning(animatedDataWarnings, "cannot drive target 'texture-warning'"));
+  EXPECT_TRUE(pag::HasWarningContaining(animatedDataWarnings, "TextureFilter"));
+  EXPECT_TRUE(
+      pag::HasWarningContaining(animatedDataWarnings, "cannot drive target 'texture-warning'"));
 
   std::vector<std::string> animatedFileWarnings;
   ASSERT_TRUE(pagx::HTMLExporter::ToFile(*doc, root + "/export-animated.html", options, true,
                                          nullptr, &animatedFileWarnings));
   ASSERT_EQ(animatedFileWarnings.size(), 2u);
-  EXPECT_TRUE(hasWarning(animatedFileWarnings, "TextureFilter"));
-  EXPECT_TRUE(hasWarning(animatedFileWarnings, "cannot drive target 'texture-warning'"));
+  EXPECT_TRUE(pag::HasWarningContaining(animatedFileWarnings, "TextureFilter"));
+  EXPECT_TRUE(
+      pag::HasWarningContaining(animatedFileWarnings, "cannot drive target 'texture-warning'"));
 }
 
 // =============================================================================

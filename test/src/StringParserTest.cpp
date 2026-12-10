@@ -17,6 +17,7 @@
 
 #include <cmath>
 #include <limits>
+#include <vector>
 #include "base/PAGTest.h"
 #include "pagx/utils/StringParser.h"
 
@@ -90,27 +91,31 @@ CLI_TEST(StringParserTest, CssFloatToString_NegativeFraction) {
   EXPECT_EQ(pagx::CssFloatToString(-0.123f), "-0.123");
 }
 
-CLI_TEST(StringParserTest, ParseFiniteFloatSharedSemantics) {
-  float value = 0;
-  EXPECT_TRUE(pagx::ParseFiniteFloat(" 1.5 ", &value));
-  EXPECT_FLOAT_EQ(value, 1.5f);
-  EXPECT_TRUE(pagx::ParseFiniteFloat("0x1p2", &value));
-  EXPECT_FLOAT_EQ(value, 4.0f);
-  EXPECT_FALSE(pagx::ParseFiniteFloat("1.5x", &value));
-  EXPECT_FALSE(pagx::ParseFiniteFloat("nan", &value));
-}
-
 CLI_TEST(StringParserTest, ParseFloatPoliciesKeepTheirGrammarBoundary) {
-  float value = 0;
-  EXPECT_TRUE(pagx::ParseStrictFloat("1.5", &value));
-  EXPECT_FLOAT_EQ(value, 1.5f);
-  EXPECT_FALSE(pagx::ParseStrictFloat("1.5 ", &value));
-  EXPECT_TRUE(pagx::ParseFiniteFloat("1.5 ", &value));
-  EXPECT_FLOAT_EQ(value, 1.5f);
-  EXPECT_FALSE(pagx::ParseStrictFloat("1.5x", &value));
-  EXPECT_FALSE(pagx::ParseFiniteFloat("1.5x", &value));
-  EXPECT_FALSE(pagx::ParseStrictFloat("inf", &value));
-  EXPECT_FALSE(pagx::ParseFiniteFloat("inf", &value));
+  struct TestCase {
+    const char* text;
+    bool strictValid;
+    bool finiteValid;
+    float expected;
+  };
+  const std::vector<TestCase> cases = {
+      {"1.5", true, true, 1.5f},   {" 1.5 ", false, true, 1.5f}, {"1.5 ", false, true, 1.5f},
+      {"0x1p2", true, true, 4.0f}, {"1.5x", false, false, 0.0f}, {"nan", false, false, 0.0f},
+      {"inf", false, false, 0.0f},
+  };
+  for (const auto& testCase : cases) {
+    SCOPED_TRACE(testCase.text);
+    float strictValue = 0;
+    EXPECT_EQ(testCase.strictValid, pagx::ParseStrictFloat(testCase.text, &strictValue));
+    if (testCase.strictValid) {
+      EXPECT_FLOAT_EQ(strictValue, testCase.expected);
+    }
+    float finiteValue = 0;
+    EXPECT_EQ(testCase.finiteValid, pagx::ParseFiniteFloat(testCase.text, &finiteValue));
+    if (testCase.finiteValid) {
+      EXPECT_FLOAT_EQ(finiteValue, testCase.expected);
+    }
+  }
 }
 
 }  // namespace pag

@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -79,6 +80,7 @@
 #include "pagx/xml/XMLBuilder.h"
 #include "renderer/LayerBuilder.h"
 #include "utils/PAGXImageTestUtils.h"
+#include "utils/PAGXTextureTestUtils.h"
 #include "utils/ProjectPath.h"
 #include "utils/TestUtils.h"
 #include "utils/ZipTestUtils.h"
@@ -5076,22 +5078,17 @@ PAGX_TEST(PAGXPPTTest, PerspectiveLayerBakes) {
 }
 
 PAGX_TEST(PAGXPPTTest, TextureFilterAlwaysUsesRasterFallback) {
-  auto doc = pagx::PAGXDocument::Make(200, 200);
-  auto* layer = doc->makeNode<pagx::Layer>();
-  auto* rect = doc->makeNode<pagx::Rectangle>();
-  rect->position = {100, 100};
-  rect->size = {120, 120};
-  layer->contents.push_back(rect);
-  layer->contents.push_back(MakeSolidFill(doc.get(), {0.3f, 0.6f, 0.9f, 1.0f}));
-  auto* texture = doc->makeNode<pagx::TextureFilter>();
-  texture->sizeX = 18;
-  texture->sizeY = 14;
-  texture->radius = 10;
-  texture->clipToShape = false;
-  layer->filters.push_back(texture);
-  doc->layers.push_back(layer);
+  pag::TextureTestDocumentOptions fixtureOptions;
+  fixtureOptions.rectWidth = 120;
+  fixtureOptions.rectHeight = 120;
+  fixtureOptions.sizeX = 18;
+  fixtureOptions.sizeY = 14;
+  fixtureOptions.radius = 10;
+  fixtureOptions.color = {0.3f, 0.6f, 0.9f, 1.0f};
+  auto fixture = pag::MakeTextureTestDocument(fixtureOptions);
+  auto doc = fixture.document;
 
-  auto features = pagx::ProbeLayerFeatures(layer);
+  auto features = pagx::ProbeLayerFeatures(fixture.layer);
   EXPECT_TRUE(features.hasTextureFilter);
   EXPECT_TRUE(features.needsRasterization(false));
   EXPECT_TRUE(features.needsRasterization(true));
@@ -5105,27 +5102,58 @@ PAGX_TEST(PAGXPPTTest, TextureFilterAlwaysUsesRasterFallback) {
 }
 
 PAGX_TEST(PAGXPPTTest, IdentityTextureFilterDoesNotRasterize) {
-  auto doc = pagx::PAGXDocument::Make(200, 200);
-  auto* layer = doc->makeNode<pagx::Layer>();
-  auto* rect = doc->makeNode<pagx::Rectangle>();
-  rect->position = {100, 100};
-  rect->size = {120, 120};
-  layer->contents = {rect, MakeSolidFill(doc.get(), {0.3f, 0.6f, 0.9f, 1.0f})};
-  auto* texture = doc->makeNode<pagx::TextureFilter>();
-  texture->sizeX = 0;
-  texture->sizeY = 18;
-  texture->radius = 10;
-  layer->filters = {texture};
-  doc->layers = {layer};
+  pag::TextureTestDocumentOptions fixtureOptions;
+  fixtureOptions.rectWidth = 120;
+  fixtureOptions.rectHeight = 120;
+  fixtureOptions.sizeX = 0;
+  fixtureOptions.sizeY = 18;
+  fixtureOptions.radius = 10;
+  fixtureOptions.color = {0.3f, 0.6f, 0.9f, 1.0f};
+  auto fixture = pag::MakeTextureTestDocument(fixtureOptions);
+  auto doc = fixture.document;
 
-  auto features = pagx::ProbeLayerFeatures(layer);
+  auto features = pagx::ProbeLayerFeatures(fixture.layer);
   EXPECT_FALSE(features.hasTextureFilter);
   EXPECT_FALSE(features.needsRasterization(false));
 
-  texture->sizeX = 18;
-  features = pagx::ProbeLayerFeatures(layer);
+  fixture.texture->sizeX = 18;
+  features = pagx::ProbeLayerFeatures(fixture.layer);
   EXPECT_TRUE(features.hasTextureFilter);
   EXPECT_TRUE(features.needsRasterization(false));
+}
+
+PAGX_TEST(PAGXPPTTest, ExportOptionsUseDeclaredStructSize) {
+  auto doc = pag::MakeTextureTestDocument().document;
+  pagx::PPTExportOptions options;
+  EXPECT_EQ(options.structSize, sizeof(options));
+  EXPECT_EQ(options.version, pagx::PPTExportOptions::CURRENT_VERSION);
+  options.rasterScale = 1.0f;
+
+  auto readImageWidth = [&](const pagx::PPTExportOptions& exportOptions) {
+    auto data = pagx::PPTExporter::ToData({doc.get()}, exportOptions);
+    if (data == nullptr) {
+      return uint32_t(0);
+    }
+    std::unordered_map<std::string, std::string> entries;
+    std::string error;
+    if (!ExtractZipEntries(data.get(), &entries, &error)) {
+      return uint32_t(0);
+    }
+    auto image = entries.find("ppt/media/image1.png");
+    return image != entries.end() ? ReadPngWidth(image->second) : uint32_t(0);
+  };
+
+  options.structSize = offsetof(pagx::PPTExportOptions, rasterScale);
+  auto partialWidth = readImageWidth(options);
+
+  options.structSize = 0;
+  auto legacyWidth = readImageWidth(options);
+
+  options.structSize = sizeof(options);
+  auto completeWidth = readImageWidth(options);
+  ASSERT_GT(completeWidth, 0u);
+  EXPECT_EQ(partialWidth, completeWidth * 2);
+  EXPECT_EQ(legacyWidth, partialWidth);
 }
 
 PAGX_TEST(PAGXPPTTest, MultipleShadowStylesAndFilters) {

@@ -36,6 +36,7 @@
 #include "pagx/types/Data.h"
 #include "pagx/utils/Base64.h"
 #include "utils/PAGXImageTestUtils.h"
+#include "utils/PAGXTextureTestUtils.h"
 #include "utils/ProjectPath.h"
 #include "utils/ZipTestUtils.h"
 
@@ -133,24 +134,10 @@ PAGX_TEST(PAGXHTMLDataTest, ToData_WithEmbeddedImage) {
 }
 
 PAGX_TEST(PAGXHTMLDataTest, ToData_TextureFilterRasterizesInline) {
-  auto doc = pagx::PAGXDocument::Make(200, 200);
-  auto* layer = doc->makeNode<pagx::Layer>();
-  layer->width = 200;
-  layer->height = 200;
-  auto* rect = doc->makeNode<pagx::Rectangle>();
-  rect->position = {100, 100};
-  rect->size = {120, 80};
-  auto* fill = doc->makeNode<pagx::Fill>();
-  auto* color = doc->makeNode<pagx::SolidColor>();
-  color->color = {0.2f, 0.4f, 0.8f, 1.0f};
-  fill->color = color;
-  auto* texture = doc->makeNode<pagx::TextureFilter>();
-  texture->sizeX = 10;
-  texture->sizeY = 10;
-  texture->radius = 4;
-  layer->contents = {rect, fill};
-  layer->filters = {texture};
-  doc->layers = {layer};
+  pag::TextureTestDocumentOptions fixtureOptions;
+  fixtureOptions.rectWidth = 120;
+  fixtureOptions.rectHeight = 80;
+  auto doc = pag::MakeTextureTestDocument(fixtureOptions).document;
 
   std::string error;
   std::vector<std::string> warnings;
