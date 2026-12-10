@@ -630,6 +630,30 @@ function buildCommands(item, time, svgPath, refPath, witnessPath) {
   return { exportArgs, renderArgs };
 }
 
+function fontDataUri(value) {
+  const comma = value.indexOf(',');
+  if (!value.startsWith('data:') || comma < 0 || !value.slice(5, comma).endsWith(';base64')) return value;
+  const head = Buffer.from(value.slice(comma + 1, comma + 25), 'base64');
+  const signature = head.subarray(0, 4).toString('ascii');
+  let mime = 'application/octet-stream';
+  if (signature === 'OTTO') mime = 'font/otf';
+  else if (signature === 'wOFF') mime = 'font/woff';
+  else if (signature === 'wOF2') mime = 'font/woff2';
+  else if (signature === 'ttcf' || signature === 'true' ||
+           (head[0] === 0 && head[1] === 1 && head[2] === 0 && head[3] === 0)) mime = 'font/ttf';
+  return value.replace(/^data:[^;,]*/, 'data:' + mime);
+}
+
+function sourceFontFaces(source) {
+  const faces = [];
+  for (const resource of source.resources) {
+    if (resource.kind !== 'font' || !resource.family || !resource.dataUri) continue;
+    faces.push({ family: resource.family, style: resource.style || 'Regular',
+      source: fontDataUri(resource.dataUri) });
+  }
+  return faces;
+}
+
 function prepareCaseTimeMatrix(args, item) {
   if (!item.timesFromAnimation) return;
   const witnessPath = path.join(args.outDir, item.id + '.source-clock.json');
@@ -1023,6 +1047,47 @@ function freezeAtDocumentReady() {
 async function settleSvg(options) {
   const svg = document.querySelector('svg');
   if (!svg) throw new Error('export did not produce an SVG root');
+  function visitFontFaces(rules, callback) {
+    for (const rule of rules) {
+      if (rule.type !== CSSRule.FONT_FACE_RULE) {
+        if (rule.cssRules) visitFontFaces(rule.cssRules, callback);
+        continue;
+      }
+      callback(rule);
+    }
+  }
+  function familyName(value) {
+    return value.trim().replace(/^["']|["']$/g, '');
+  }
+  // A fidelity text export names the source family without embedding the file; use the
+  // byte-identical witness font as the fixed @font-face so host fonts cannot change the glyphs.
+  if (options.fontFaces && options.fontFaces.length) {
+    const declared = new Set();
+    for (const style of document.querySelectorAll('style')) {
+      if (style.sheet) visitFontFaces(style.sheet.cssRules, function declaredFamily(rule) {
+        declared.add(familyName(rule.style.getPropertyValue('font-family')));
+      });
+    }
+    const textFamilies = new Set(Array.from(svg.querySelectorAll('text')).map(function textFamily(element) {
+      return familyName(getComputedStyle(element).fontFamily.split(',')[0]);
+    }));
+    function cssString(value) {
+      return '"' + String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
+    }
+    const css = [];
+    for (const face of options.fontFaces) {
+      if (!textFamilies.has(face.family) || declared.has(face.family)) continue;
+      css.push('@font-face{font-family:' + cssString(face.family) +
+        ';font-style:' + (/italic|oblique/i.test(face.style) ? 'italic' : 'normal') +
+        ';font-weight:' + (/bold/i.test(face.style) ? '700' : '400') +
+        ';src:url(' + cssString(face.source) + ')}');
+    }
+    if (css.length) {
+      const style = document.createElementNS('http://www.w3.org/2000/svg', 'style');
+      style.textContent = css.join('\n');
+      svg.insertBefore(style, svg.firstChild);
+    }
+  }
   document.documentElement.style.background = '#fff';
   document.documentElement.style.margin = '0';
   if (document.body) { document.body.style.background = '#fff'; document.body.style.margin = '0'; }
@@ -1088,7 +1153,9 @@ async function settleSvg(options) {
       }
     }
   }
-  for (const style of document.querySelectorAll('style')) collectFontRules(style.sheet.cssRules);
+  for (const style of document.querySelectorAll('style')) {
+    if (style.sheet) collectFontRules(style.sheet.cssRules);
+  }
   // The gate loads a standalone SVG document, so createElement would return a null-namespace
   // element without canvas APIs; create the probe canvases in the XHTML namespace instead.
   const colorCanvas = document.createElementNS('http://www.w3.org/1999/xhtml', 'canvas');
@@ -1884,6 +1951,7 @@ async function runCase(args, item, time, browser, environment) {
   runPagx(args, commands.exportArgs);
   const referenceMetadata = parseReferenceMetadata(runPagx(args, commands.renderArgs));
   const source = validateSourceFrame(JSON.parse(fs.readFileSync(witnessPath, 'utf8')), item, time);
+  const fontFaces = item.textMode === 'fidelity' ? sourceFontFaces(source) : [];
   const timeMatches = time === null ? referenceMetadata.time === null :
     referenceMetadata.timeUs === Math.round(time * 1e6);
   if (referenceMetadata.mode !== item.mode || referenceMetadata.rootSelection !== item.rootSelection ||
@@ -1911,7 +1979,7 @@ async function runCase(args, item, time, browser, environment) {
       'globalThis.svgGateCertifySegmentContours=certifySegmentContours;' });
     await page.goto(pathToFileURL(svgPath).href, { waitUntil: 'domcontentloaded', timeout: args.timeoutMs });
     state = await page.evaluate(settleSvg,
-      { time: referenceMetadata.time, timeoutMs: args.timeoutMs, scale: item.canvas.scale });
+      { time: referenceMetadata.time, timeoutMs: args.timeoutMs, scale: item.canvas.scale, fontFaces });
     const sourceEdges = [];
     for (const draw of source.draws) {
       if (draw.dependentPaint || !draw.inkPathData) continue;
