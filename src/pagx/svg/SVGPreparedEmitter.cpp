@@ -36,6 +36,7 @@
 #include "pagx/nodes/SolidColor.h"
 #include "pagx/nodes/Stroke.h"
 #include "pagx/nodes/Text.h"
+#include "pagx/nodes/TextBox.h"
 #include "pagx/runtime/MatrixDecompose.h"
 #include "pagx/svg/SVGAnimationWriter.h"
 #include "pagx/svg/SVGExportSession.h"
@@ -2640,6 +2641,54 @@ static bool HasMultipleTextBaselines(const Text* text) {
   return false;
 }
 
+// Native text keeps only one glyph origin. RTL paragraphs, tab stops and justified lines need the
+// layout-resolved advances that a re-typeset <text> cannot reproduce, so keep them on the final
+// glyph path until the native writer carries that state.
+static bool ContainsTextDeep(const std::vector<Element*>& elements, const Text* text,
+                             size_t depth) {
+  if (depth > 64) {
+    return false;
+  }
+  for (const auto* element : elements) {
+    if (element == nullptr) {
+      continue;
+    }
+    if (element == text) {
+      return true;
+    }
+    if (element->nodeType() == NodeType::Group || element->nodeType() == NodeType::TextBox) {
+      if (ContainsTextDeep(static_cast<const Group*>(element)->elements, text, depth + 1)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+static bool InsideJustifiedTextBox(const std::vector<Element*>& elements, const Text* text,
+                                   size_t depth) {
+  if (depth > 64) {
+    return false;
+  }
+  for (const auto* element : elements) {
+    if (element == nullptr) {
+      continue;
+    }
+    if (element->nodeType() == NodeType::TextBox) {
+      const auto* box = static_cast<const TextBox*>(element);
+      if (box->textAlign == TextAlign::Justify && ContainsTextDeep(box->elements, text, 0)) {
+        return true;
+      }
+    }
+    if (element->nodeType() == NodeType::Group || element->nodeType() == NodeType::TextBox) {
+      if (InsideJustifiedTextBox(static_cast<const Group*>(element)->elements, text, depth + 1)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 bool SVGPreparedEmitter::canEmitNativeText(const tgfx::VectorDrawOp& op, size_t paintIndex,
                                            size_t glyphIndex, const tgfx::GlyphRun& run) const {
   TextGlyphParams state = {};
@@ -2656,6 +2705,12 @@ bool SVGPreparedEmitter::canEmitNativeText(const tgfx::VectorDrawOp& op, size_t 
     return false;
   }
   if (HasMultipleTextBaselines(authored)) {
+    return false;
+  }
+  const auto* layer = currentLayer();
+  const bool justified = layer != nullptr && layer->source != nullptr &&
+                         InsideJustifiedTextBox(layer->source->contents, authored, 0);
+  if (justified) {
     return false;
   }
   const auto& paint = op.paints[paintIndex];
@@ -2675,6 +2730,9 @@ bool SVGPreparedEmitter::canEmitNativeText(const tgfx::VectorDrawOp& op, size_t 
   }
   const auto emitted = nativeEmittedLines.find(op.sourceTag);
   for (const auto& line : covered) {
+    if (line.text.find('\t') != std::string::npos || HasRTLParagraphBase(line.text)) {
+      return false;
+    }
     const bool alreadyEmitted =
         emitted != nativeEmittedLines.end() && emitted->second.count(line.lineStart) != 0;
     if (alreadyEmitted) {
@@ -2957,11 +3015,14 @@ bool SVGPreparedEmitter::emitWoff2Glyph(XMLBuilder& out, const tgfx::VectorDrawO
   out.addRequiredAttribute("font-size", fontSize);
   out.addRequiredAttribute("font-kerning", "none");
   out.addRequiredAttribute("font-variant-ligatures", "none");
-  // The embedded face is the regular weight only, so faux flags have to travel as CSS.
-  if (run.font.isFauxBold()) {
+  // The embedded face is the regular weight only, so faux flags have to travel as CSS. The flags
+  // may live on the authored Text rather than the run font, exactly like the native path.
+  TextGlyphParams state = {};
+  const bool hasState = effectiveText(op, &state);
+  if (run.font.isFauxBold() || (hasState && state.fauxBold)) {
     out.addAttribute("font-weight", "bold");
   }
-  if (run.font.isFauxItalic()) {
+  if (run.font.isFauxItalic() || (hasState && state.fauxItalic)) {
     out.addAttribute("font-style", "italic");
   }
   paintAttributes(out, op.paints[paintIndex], value, geometry.svgStroke, alpha);
@@ -3144,8 +3205,8 @@ bool SVGPreparedEmitter::emitGlyphs(XMLBuilder& out, const tgfx::VectorDrawOp& o
       tgfx::Path outline = {};
       if (run.font.getPath(run.glyphs[0], &outline) && !outline.isEmpty()) {
         addWarning(
-            "Native text cannot guarantee the authored layout without the exact face; "
-            "Fidelity glyphs are emitted.",
+            "Native text cannot reproduce the authored layout without the exact face and layout "
+            "state; the final shaped glyphs are emitted instead.",
             "text-native-fallback", SVGDiagnosticAction::Approximated,
             authoredElement(op.sourceTag));
       } else {
@@ -3314,7 +3375,7 @@ SVGPreparedEmitResult SVGPreparedEmitter::EmitDraw(XMLBuilder& out, const tgfx::
                                                    float layerAlphaMultiplier,
                                                    LayerPlacement placement, size_t glyphOrdinal) {
   if (failed()) {
-    if (budget->failed() && options.diagnostics != nullptr) {
+    if (options.diagnostics != nullptr) {
       bool budgetReported = false;
       for (const auto& diagnostic : *options.diagnostics) {
         if (diagnostic.reasonCode == "budget-exceeded") {
@@ -3323,7 +3384,13 @@ SVGPreparedEmitResult SVGPreparedEmitter::EmitDraw(XMLBuilder& out, const tgfx::
         }
       }
       if (!budgetReported) {
-        report("budget-exceeded", budget->failureReason(), false);
+        if (budget->failed()) {
+          report("budget-exceeded", budget->failureReason(), false);
+        } else if (out.failed() || (defs != nullptr && defs->failed())) {
+          // A failed XML builder latches the shared output budget before this draw starts. Surface
+          // that quota as budget-exceeded so the later prepared-draw-failed summary is not first.
+          report("budget-exceeded", "Prepared output exceeded its XML budget.", false);
+        }
       }
     }
     return SVGPreparedEmitResult::Failed;

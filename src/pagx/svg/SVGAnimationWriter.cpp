@@ -553,14 +553,14 @@ void WriteClockEvent(XMLBuilder& out, const char* attributeName, const char* tra
   out.closeElementSelfClosing();
 }
 
-// The runtime converts content frames to integer microseconds by truncation, so every gate
-// boundary must land on the same tick. Sequence ratios are what the runtime samples; quantizing
-// both the start and the duration here keeps begin + dur on one shared microsecond grid.
+// The runtime samples integer microseconds before comparing content frames, so a boundary is
+// first visible at ceil(boundary). Rounding the ratio back to the shared microsecond grid lands
+// on that tick instead of one microsecond early from binary noise such as 0.7 - 0.4.
 int64_t SequenceTimeUs(double ratio, const SmilTiming& timing) {
   if (timing.durationUs > 0) {
-    return static_cast<int64_t>(ratio * static_cast<double>(timing.durationUs));
+    return std::llround(ratio * static_cast<double>(timing.durationUs));
   }
-  return static_cast<int64_t>(ratio * timing.durationSeconds * 1000000);
+  return std::llround(ratio * timing.durationSeconds * 1000000);
 }
 
 double SequenceTime(double ratio, const SmilTiming& timing) {

@@ -7652,19 +7652,13 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
     }
     return {};
   }
-  // Mirror PPTExporter: resolve layout before reading the matrix helpers. BuildLayerMatrix composes
-  // each Layer's generated layout position outside its authored x / y and transform, and
-  // BuildGroupMatrix reads each Group's renderPosition().
-  if (!doc.isLayoutApplied()) {
-    doc.applyLayout(options.fontConfig);
-  }
-  if (!doc.isLayoutApplied() || doc.hasUnresolvedImports()) {
-    return {};
-  }
+  // Mirror PPTExporter: resolve the reachable layout before reading the matrix helpers.
+  // BuildLayerMatrix composes each Layer's generated layout position outside its authored x / y
+  // and transform, and BuildGroupMatrix reads each Group's renderPosition().
   const auto* effectiveFontConfig =
       options.fontConfig != nullptr ? options.fontConfig : &doc.fontConfig();
-  // Layout products belong to this export: the authored nodes keep whatever the host already
-  // rendered, and the blocks are detached when this scope ends.
+  // Layout products belong to this export: install the blocks before layout so a document that was
+  // never laid out is measured into export-owned storage instead of mutating the caller's nodes.
   SVGLayoutOwnership layoutOwnership = {};
   std::unordered_set<const PAGXDocument*> laidOutDocuments = {};
   layoutOwnership.install(&doc, &laidOutDocuments);
@@ -7672,6 +7666,9 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
   // Positions keep their sub-pixel fractions here: SVG is resolution-independent, and snapping a
   // centered child to whole pixels would move it off the design's center line.
   doc.applyReachableLayout(effectiveFontConfig, false);
+  if (!doc.isLayoutApplied() || doc.hasUnresolvedImports()) {
+    return {};
+  }
   bool bakeUnsupported = false;
   bool rejectUnsupported = false;
   switch (options.staticPolicy) {

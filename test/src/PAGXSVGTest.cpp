@@ -9011,9 +9011,12 @@ PAGX_TEST(PAGXSVGTest, SVGExport_FontPathRequiresSingleFont) {
   layer->contents = {text, MakeSolidFillSVG(doc.get(), 0, 0, 0)};
   doc->layers.push_back(layer);
 
-  auto svg = pagx::SVGExporter::ToSVG(*doc);
   // ST9: one <text> names one family, so runs of different Fonts keep one host each rather than
-  // collapsing to a single family or falling back to outlines.
+  // collapsing to a single family or falling back to outlines. GlyphRun-only text has no authored
+  // string for Native to re-typeset, so request the embedded glyph face explicitly.
+  pagx::SVGExportOptions options = {};
+  options.textMode = pagx::SVGTextExportMode::Fidelity;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
   auto firstText = svg.find("<text");
   ASSERT_NE(firstText, std::string::npos) << svg;
   EXPECT_NE(svg.find("<text", firstText + 1), std::string::npos) << svg;
@@ -9201,7 +9204,11 @@ PAGX_TEST(PAGXSVGTest, SVGExport_EmbeddedFontCarriesFauxStyle) {
   layer->contents = {text, MakeSolidFillSVG(doc.get(), 0, 0, 0)};
   doc->layers.push_back(layer);
 
-  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  // A GlyphRun-only Text has no authored string for Native to re-typeset; the embedded WOFF2 face
+  // is the only host that can carry the faux style.
+  pagx::SVGExportOptions options = {};
+  options.textMode = pagx::SVGTextExportMode::Fidelity;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
   EXPECT_NE(svg.find("<text"), std::string::npos);
   EXPECT_NE(svg.find("font-weight=\"bold\""), std::string::npos);
   EXPECT_NE(svg.find("font-style=\"italic\""), std::string::npos);
@@ -9262,7 +9269,11 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextModifierBakesIntoGlyphRuns) {
   layer->contents = {text, MakeSolidFillSVG(doc.get(), 0, 0, 0), modifier};
   doc->layers.push_back(layer);
 
-  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  // GlyphRun-only text has no authored string for Native to re-typeset; Fidelity keeps the baked
+  // modifier positions on the embedded face.
+  pagx::SVGExportOptions options = {};
+  options.textMode = pagx::SVGTextExportMode::Fidelity;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
   EXPECT_NE(svg.find("<text"), std::string::npos);
   EXPECT_NE(svg.find("y=\"-100 0\""), std::string::npos);
   EXPECT_EQ(svg.find("data:image/png"), std::string::npos);
@@ -9911,7 +9922,11 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextPathEmitsPlacedGlyphs) {
   layer->contents = {text, textPath, MakeSolidFillSVG(doc.get(), 0, 0, 1)};
   doc->layers.push_back(layer);
 
-  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  // Pre-shaped glyph runs have no authored string; Fidelity is the mode that owns their final
+  // placed positions and the embedded face.
+  pagx::SVGExportOptions options = {};
+  options.textMode = pagx::SVGTextExportMode::Fidelity;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
   EXPECT_EQ(svg.find("data:image/png"), std::string::npos);
   // Fidelity keeps the final glyph run: the three placed glyphs become one anchored <text> whose
   // x list carries the TextPath margins instead of three separate outlines.
@@ -10241,6 +10256,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_EmbedsFontsFromExternalDocument) {
 
   pagx::SVGExportOptions options = {};
   options.embedFontsAsWoff2 = true;
+  // The external Text is a pre-shaped GlyphRun: Native has no authored string to keep, so the WOFF2
+  // pre-scan and <text> output only run in Fidelity mode.
+  options.textMode = pagx::SVGTextExportMode::Fidelity;
   auto svg = pagx::SVGExporter::ToSVG(*root, options);
   EXPECT_NE(svg.find("@font-face"), std::string::npos);
   EXPECT_NE(svg.find("<text"), std::string::npos);
@@ -10260,6 +10278,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_NativeTextBoxKeepsNonTextGeometry) {
   rect->size = {80, 40};
   auto* text = doc->makeNode<pagx::Text>("label");
   text->text = "Hi";
+  text->fontFamily = "Arial";
   text->fontSize = 20;
   auto* fill = doc->makeNode<pagx::Fill>("fill");
   auto* solid = doc->makeNode<pagx::SolidColor>("color");
