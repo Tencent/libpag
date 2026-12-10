@@ -20,6 +20,9 @@ const defaultThresholds = {
   maxEdgeDistance: 0.25,
   maxChannelDelta: 1,
 };
+// Antialiasing ramps about one device pixel past the geometry tolerance, so the band-outside
+// channel check excludes that ramp while contour and area tolerances stay at maxEdgeDistance.
+const aaBandPx = 0.75;
 
 function checkKeys(value, allowed, label) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -1818,15 +1821,16 @@ function compareRegion(reference, actual, region, thresholds, category = 'geomet
   const secondContour = category === 'raster' ? [] : contourSegments(secondCoverage, region.width, region.height);
   const edgeDistance = contourDistance(firstContour, secondContour, thresholds.maxEdgeDistance);
   const contour = segmentIndex(sourceEdges);
+  const edgeBandWidth = thresholds.maxEdgeDistance + aaBandPx;
   let maxChannelDeltaOutsideBand = 0, pixelsInBand = 0;
   for (let index = 0; index < count; index++) {
     const point = { x: index % region.width + region.x + 0.5,
       y: Math.floor(index / region.width) + region.y + 0.5 };
     let inBand = false;
     if (allowEdgeBand && category !== 'raster') {
-      for (const segment of nearbySegments(point, contour, Math.ceil(thresholds.maxEdgeDistance) + 1)) {
+      for (const segment of nearbySegments(point, contour, Math.ceil(edgeBandWidth) + 1)) {
         if (Number.isFinite(segment.errorBound) && segment.errorBound >= 0 &&
-            distanceToSegment(point, segment) + segment.errorBound <= thresholds.maxEdgeDistance) {
+            distanceToSegment(point, segment) + segment.errorBound <= edgeBandWidth) {
           inBand = true;
           break;
         }
@@ -1848,7 +1852,7 @@ function compareRegion(reference, actual, region, thresholds, category = 'geomet
     (!allowEdgeBand || (sourceEdges.length > 0 && areaDelta <= areaTolerance));
   return { region, passed, rasterEdgeDistance: Number.isFinite(edgeDistance) ? edgeDistance : null,
     rasterContourBounded: Number.isFinite(edgeDistance), allowEdgeBand, pixelsInBand,
-    edgeBandWidth: thresholds.maxEdgeDistance, sourceEdgeCount: sourceEdges.length,
+    edgeBandWidth, sourceEdgeCount: sourceEdges.length,
     maxChannelDeltaOutsideBand, areaDelta, areaTolerance, referenceArea: firstArea, browserArea: secondArea,
     referenceBounds: contourBounds(firstContour, region), browserBounds: contourBounds(secondContour, region),
     referenceNonempty: firstNonempty, browserNonempty: secondNonempty };

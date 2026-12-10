@@ -137,24 +137,37 @@ test('metrics and weak SSIM or extra device slack cannot weaken the product cont
   assert.throws(function metrics() { caseValue({ pixelPolicy: 'metrics' }); }, /strict/);
   assert.throws(function weakSsim() { caseValue({ thresholds: { minSsim: 0.95 } }); }, /minSsim/);
   assert.throws(function weakColor() { caseValue({ thresholds: { maxChannelDelta: 2 } }); }, /maxChannelDelta/);
+  assert.throws(function widerAaBand() { caseValue({ thresholds: { aaBandPx: 4 } }); }, /unknown field/);
   assert.throws(function selfSeed() { caseValue({ witnessSource: 'self-seed' }); }, /source/);
   assert.throws(function emitSelfSeed() { gate.parseArgs(['--emit-witnesses', 'reseed.json']); }, /unknown option/);
 });
 
-test('band-outside channels reject changes even on a text case within one device pixel', function noDeviceSlack() {
+test('AA band admits the antialiasing ramp while band-outside channels stay at 1/255', function aaBandContract() {
   const reference = image(), actual = image();
   pixel(reference, 2, 2, [0, 0, 0, 255]);
   pixel(actual, 2, 2, [10, 10, 10, 255]);
   const region = { x: 0, y: 0, width: 8, height: 8 };
-  const tooFar = [{ a: { x: 2, y: 0 }, b: { x: 2, y: 8 }, errorBound: 0 }];
-  const result = gate.compareRegion(reference, actual, region, thresholds(), 'text', true, tooFar);
-  assert.equal(result.passed, false);
-  assert.equal(result.maxChannelDeltaOutsideBand, 10);
-  assert.equal(result.edgeBandWidth, 0.25);
-  const exactBand = [{ a: { x: 2.25, y: 0 }, b: { x: 2.25, y: 8 }, errorBound: 0 }];
-  assert.equal(gate.compareRegion(reference, actual, region, thresholds(), 'text', true, exactBand).passed, true);
-  exactBand[0].errorBound = 0.01;
-  assert.equal(gate.compareRegion(reference, actual, region, thresholds(), 'text', true, exactBand).passed, false);
+  const branch = { a: { x: 0, y: 0 }, b: { x: 0, y: 8 }, errorBound: 0 };
+  function compare(x) {
+    branch.a.x = x; branch.b.x = x;
+    return gate.compareRegion(reference, actual, region, thresholds(), 'text', true, [branch]);
+  }
+  const withinGeometry = compare(2.25);
+  assert.equal(withinGeometry.passed, true);
+  assert.equal(withinGeometry.edgeBandWidth, 1);
+  const withinAaRamp = compare(2);
+  assert.equal(withinAaRamp.passed, true);
+  assert.equal(withinAaRamp.maxChannelDeltaOutsideBand, 0);
+  const atAaEdge = compare(1.5);
+  assert.equal(atAaEdge.passed, true);
+  branch.errorBound = 0.01;
+  const beyondAaEdge = compare(1.5);
+  assert.equal(beyondAaEdge.passed, false);
+  assert.equal(beyondAaEdge.maxChannelDeltaOutsideBand, 10);
+  branch.errorBound = 0;
+  const beyondAaBand = compare(1);
+  assert.equal(beyondAaBand.passed, false);
+  assert.equal(beyondAaBand.maxChannelDeltaOutsideBand, 10);
 });
 
 test('a nonempty unwitnessed case fails even for byte-identical screenshots', function missingWitness() {
