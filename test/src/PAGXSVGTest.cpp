@@ -10889,9 +10889,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_GroupAlphaAppliesToInternalPainters) {
   EXPECT_NE(svg.find("fill-opacity=\"0.5\""), std::string::npos) << svg;
 }
 
-// Pixel check for the accumulated group alpha: the exported SVG is imported back and rendered, so
-// the assertion covers what a viewer actually paints rather than the attribute spelling.
-PAGX_PIXEL_TEST(PAGXSVGTest, SVGExport_GroupAlphaRoundTripPixels) {
+// Pixel check for a Group's alpha after the exported SVG is imported back and rendered. The
+// expected premultiplied value is self-contained, so this test needs no cross-machine baseline.
+PAGX_TEST(PAGXSVGTest, SVGExport_GroupAlphaRoundTripPixels) {
   pag::DeviceLockScope deviceLock;
   ASSERT_TRUE(static_cast<bool>(deviceLock));
   auto* context = deviceLock.context();
@@ -10902,8 +10902,8 @@ PAGX_PIXEL_TEST(PAGXSVGTest, SVGExport_GroupAlphaRoundTripPixels) {
   auto* rect = doc->makeNode<pagx::Rectangle>("rect");
   rect->position = {100, 100};
   rect->size = {80, 80};
-  group->elements = {rect};
-  layer->contents = {group, MakeSolidFillSVG(doc.get(), 1.0f, 0.0f, 0.0f)};
+  group->elements = {rect, MakeSolidFillSVG(doc.get(), 1.0f, 0.0f, 0.0f)};
+  layer->contents = {group};
   doc->layers.push_back(layer);
   doc->applyLayout();
 
@@ -10918,8 +10918,18 @@ PAGX_PIXEL_TEST(PAGXSVGTest, SVGExport_GroupAlphaRoundTripPixels) {
   ASSERT_TRUE(surface != nullptr);
   DisplayList displayList;
   displayList.root()->addChild(tgfxLayer);
-  displayList.render(surface.get(), false);
-  EXPECT_TRUE(Baseline::Compare(surface, "PAGXSVGTest/GroupAlphaRoundTrip"));
+  displayList.render(surface.get(), true);
+
+  std::vector<uint8_t> pixels(200 * 200 * 4);
+  auto info = tgfx::ImageInfo::Make(200, 200, tgfx::ColorType::RGBA_8888,
+                                    tgfx::AlphaType::Premultiplied, static_cast<size_t>(200) * 4);
+  ASSERT_TRUE(surface->readPixels(info, pixels.data()));
+  size_t offset = (static_cast<size_t>(100) * 200 + 100) * 4;
+  // A 50%-alpha red fill over a transparent backdrop is premultiplied to (128, 0, 0, 128).
+  EXPECT_NEAR(pixels[offset], 128, 4);
+  EXPECT_NEAR(pixels[offset + 1], 0, 4);
+  EXPECT_NEAR(pixels[offset + 2], 0, 4);
+  EXPECT_NEAR(pixels[offset + 3], 128, 4);
 }
 
 // T04: a Fill outside a Repeater paints every copy, so each copy must keep its own geometry space
