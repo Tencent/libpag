@@ -70,6 +70,10 @@ static bool IsFinitePoint(const tgfx::Point& point) {
   return std::isfinite(point.x) && std::isfinite(point.y);
 }
 
+// Certification may exceed the estimate's 2^5 cap: at a 1e-4 tolerance a 150x60 ellipse conic
+// needs 2^6 quads, and 2^8 covers the 16384-pixel canvas bound.
+constexpr int MAX_CERTIFIED_CONIC_POWER = 8;
+
 static int ConicQuadPower(const tgfx::Path::Segment& segment, float tolerance) {
   if (!std::isfinite(segment.conicWeight) || segment.conicWeight <= 0) {
     return -1;
@@ -149,7 +153,7 @@ static bool CertifyConicQuads(const tgfx::Path::Segment& segment,
   if (quads.size() != count * 2 + 1) {
     return false;
   }
-  std::array<CertifiedConic, 32> conics = {};
+  std::array<CertifiedConic, size_t{1} << MAX_CERTIFIED_CONIC_POWER> conics = {};
   double magnitude = 0;
   for (size_t i = 0; i < 3; ++i) {
     conics[0].points[i] = {segment.points[i].x, segment.points[i].y};
@@ -182,7 +186,7 @@ static bool ConvertCertifiedConic(const tgfx::Path::Segment& segment, size_t max
   if (power < 0) {
     return false;
   }
-  for (; power <= 5; ++power) {
+  for (; power <= MAX_CERTIFIED_CONIC_POWER; ++power) {
     if ((size_t{1} << power) > maxQuads) {
       return false;
     }
