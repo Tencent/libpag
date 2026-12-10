@@ -18,7 +18,9 @@
 
 #pragma once
 
+#include <cstdint>
 #include <string>
+#include <type_traits>
 #include <vector>
 #include "pagx/PAGXDocument.h"
 
@@ -27,9 +29,23 @@ namespace pagx {
 class FontConfig;
 
 /**
- * Export options for SVGExporter.
+ * Export options for SVGExporter. The struct is extensible by appending fields; `structSize`
+ * bounds the layout that the exporter may read.
  */
 struct SVGExportOptions {
+  static constexpr uint32_t CURRENT_VERSION = 1;
+
+  /**
+   * Size of the options layout supplied by the caller. The exporter only reads fields contained in
+   * this prefix.
+   */
+  uint32_t structSize = sizeof(SVGExportOptions);
+
+  /**
+   * Version of the option semantics. The default is CURRENT_VERSION.
+   */
+  uint32_t version = CURRENT_VERSION;
+
   /**
    * Indentation spaces for the output SVG. The default value is 2.
    */
@@ -111,6 +127,9 @@ struct SVGExportOptions {
    */
   bool embedFontsAsWoff2 = true;
 };
+
+static_assert(std::is_standard_layout<SVGExportOptions>::value,
+              "SVGExportOptions must remain standard-layout.");
 
 /**
  * SVGExporter converts a PAGXDocument into SVG format.

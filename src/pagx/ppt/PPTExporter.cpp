@@ -19,6 +19,7 @@
 #include "pagx/PPTExporter.h"
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -984,6 +985,25 @@ struct SlideBuild {
   std::unique_ptr<PPTWriterContext> context;
 };
 
+PPTExportOptions NormalizePPTExportOptions(const PPTExportOptions& options) {
+  PPTExportOptions result = {};
+  result.convertTextToPath = ReadExportOption(
+      options, offsetof(PPTExportOptions, convertTextToPath), result.convertTextToPath);
+  result.ignoreGlyphRuns = ReadExportOption(options, offsetof(PPTExportOptions, ignoreGlyphRuns),
+                                            result.ignoreGlyphRuns);
+  result.bridgeContours =
+      ReadExportOption(options, offsetof(PPTExportOptions, bridgeContours), result.bridgeContours);
+  result.resolveModifiers = ReadExportOption(options, offsetof(PPTExportOptions, resolveModifiers),
+                                             result.resolveModifiers);
+  result.bakeUnsupported = ReadExportOption(options, offsetof(PPTExportOptions, bakeUnsupported),
+                                            result.bakeUnsupported);
+  result.rasterScale =
+      ReadExportOption(options, offsetof(PPTExportOptions, rasterScale), result.rasterScale);
+  result.fontConfig =
+      ReadExportOption(options, offsetof(PPTExportOptions, fontConfig), result.fontConfig);
+  return result;
+}
+
 // Serializes every document into its own slide. Returns an empty vector when the
 // input is invalid (empty list, nullptr entry, unresolved import, or a newly
 // reported layout error) so callers can bail out. A structurally valid document
@@ -1113,7 +1133,8 @@ bool WriteZipEntries(zipFile zf, const std::vector<SlideBuild>& slides, float sl
 
 bool PPTExporter::ToFile(const std::vector<PAGXDocument*>& documents, const std::string& filePath,
                          const Options& options) {
-  auto slides = BuildSlides(documents, options, nullptr);
+  auto normalized = NormalizePPTExportOptions(options);
+  auto slides = BuildSlides(documents, normalized, nullptr);
   if (slides.empty()) {
     return false;
   }
@@ -1147,8 +1168,9 @@ bool PPTExporter::ToFile(const std::vector<PAGXDocument*>& documents, const std:
 
 std::shared_ptr<Data> PPTExporter::ToData(const std::vector<PAGXDocument*>& documents,
                                           const Options& options, std::string* errorMsg) {
+  auto normalized = NormalizePPTExportOptions(options);
   std::string buildError;
-  auto slides = BuildSlides(documents, options, &buildError);
+  auto slides = BuildSlides(documents, normalized, &buildError);
   if (slides.empty()) {
     if (errorMsg) {
       *errorMsg = buildError.empty() ? "failed to build PPTX slides from the supplied documents."

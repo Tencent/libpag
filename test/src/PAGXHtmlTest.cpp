@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -108,27 +109,10 @@ static std::string ConvertToHTML(const std::shared_ptr<pagx::PAGXDocument>& doc,
                                     exportAnimations, nullptr, warnings);
 }
 
-static std::string ConvertToHTMLV2(const std::shared_ptr<pagx::PAGXDocument>& doc,
-                                   const pagx::HTMLExportOptionsV2& options, bool exportAnimations,
-                                   std::vector<std::string>* warnings = nullptr) {
-  if (doc == nullptr) {
-    return "";
-  }
-  auto tmpAssets = ProjectPath::Absolute("test/out/PAGXHtmlTest/tmp-assets");
-  return pagx::HTMLExporter::ToHTMLV2(*doc, tmpAssets, pagx::HTMLOutputMode::Fragment, options,
-                                      exportAnimations, nullptr, warnings);
-}
-
 static std::string ConvertToHTML(const std::shared_ptr<pagx::PAGXDocument>& doc,
                                  const pagx::HTMLExportOptions& options = {},
                                  std::vector<std::string>* warnings = nullptr) {
   return ConvertToHTML(doc, options, true, warnings);
-}
-
-static std::string ConvertToHTMLV2(const std::shared_ptr<pagx::PAGXDocument>& doc,
-                                   const pagx::HTMLExportOptionsV2& options,
-                                   std::vector<std::string>* warnings = nullptr) {
-  return ConvertToHTMLV2(doc, options, true, warnings);
 }
 
 static std::string LoadAndConvert(const std::string& pagxPath,
@@ -2969,10 +2953,10 @@ CLI_TEST(PAGXHtmlTest, TextureFilterRoundTrip) {
   layer->filters = {texture};
   doc->layers = {layer};
 
-  pagx::HTMLExportOptionsV2 options;
+  pagx::HTMLExportOptions options;
   options.bakeUnsupported = false;
   std::vector<std::string> warnings;
-  auto html = ConvertToHTMLV2(doc, options, &warnings);
+  auto html = ConvertToHTML(doc, options, &warnings);
   ASSERT_FALSE(html.empty());
   ASSERT_EQ(warnings.size(), 1u);
   EXPECT_NE(warnings[0].find("TextureFilter on layer"), std::string::npos);
@@ -3019,9 +3003,9 @@ CLI_TEST(PAGXHtmlTest, TextureFilterImportRejectsNonFiniteParameters) {
   layer->filters = {texture};
   doc->layers = {layer};
 
-  pagx::HTMLExportOptionsV2 options;
+  pagx::HTMLExportOptions options;
   options.bakeUnsupported = false;
-  auto html = ConvertToHTMLV2(doc, options);
+  auto html = ConvertToHTML(doc, options);
   ASSERT_FALSE(html.empty());
   auto replaceOnce = [&](const std::string& from, const std::string& to) {
     auto position = html.find(from);
@@ -3072,9 +3056,9 @@ CLI_TEST(PAGXHtmlTest, TextureFilterClipOff) {
   layer->filters = {texture};
   doc->layers = {layer};
 
-  pagx::HTMLExportOptionsV2 options;
+  pagx::HTMLExportOptions options;
   options.bakeUnsupported = false;
-  auto html = ConvertToHTMLV2(doc, options);
+  auto html = ConvertToHTML(doc, options);
   ASSERT_FALSE(html.empty());
   EXPECT_NE(html.find("<feDisplacementMap"), std::string::npos);
   EXPECT_EQ(html.find("data-pagx-clip-to-shape"), std::string::npos);
@@ -3117,9 +3101,9 @@ CLI_TEST(PAGXHtmlTest, TextureFilterSmallBoundsAndPreciseSizes) {
     layer->filters = {texture};
     doc->layers.push_back(layer);
   }
-  pagx::HTMLExportOptionsV2 options;
+  pagx::HTMLExportOptions options;
   options.bakeUnsupported = false;
-  auto html = ConvertToHTMLV2(doc, options);
+  auto html = ConvertToHTML(doc, options);
   ASSERT_FALSE(html.empty());
   EXPECT_EQ(CountOccurrences(html, "filterUnits=\"userSpaceOnUse\""), 2u) << html;
   EXPECT_NE(html.find("baseFrequency=\"100000 50000\""), std::string::npos) << html;
@@ -3175,9 +3159,9 @@ CLI_TEST(PAGXHtmlTest, TextureFilterRegionIncludesSiblingEffects) {
     doc->layers.push_back(layer);
   }
 
-  pagx::HTMLExportOptionsV2 options;
+  pagx::HTMLExportOptions options;
   options.bakeUnsupported = false;
-  auto html = ConvertToHTMLV2(doc, options);
+  auto html = ConvertToHTML(doc, options);
   ASSERT_FALSE(html.empty());
   EXPECT_EQ(CountOccurrences(html, "filterUnits=\"userSpaceOnUse\""), 2u) << html;
   EXPECT_EQ(CountOccurrences(html, "<filter "), 2u) << html;
@@ -3225,10 +3209,10 @@ CLI_TEST(PAGXHtmlTest, TextureFilterWarningsCoverCachedLayers) {
     doc->layers.push_back(layer);
   }
 
-  pagx::HTMLExportOptionsV2 options;
+  pagx::HTMLExportOptions options;
   options.bakeUnsupported = false;
   std::vector<std::string> warnings;
-  auto html = ConvertToHTMLV2(doc, options, &warnings);
+  auto html = ConvertToHTML(doc, options, &warnings);
   ASSERT_FALSE(html.empty());
   size_t warningCountA = 0;
   size_t warningCountB = 0;
@@ -3294,9 +3278,9 @@ CLI_TEST(PAGXHtmlTest, TextureFilterCacheSignatureUsesNormalizedParameters) {
   addLayer(NAN);
   addLayer(0);
 
-  pagx::HTMLExportOptionsV2 options;
+  pagx::HTMLExportOptions options;
   options.bakeUnsupported = false;
-  auto html = ConvertToHTMLV2(doc, options);
+  auto html = ConvertToHTML(doc, options);
   ASSERT_FALSE(html.empty());
   EXPECT_EQ(CountOccurrences(html, "<filter "), 2u) << html;
   EXPECT_NE(html.find("data-pagx-size-x=\"0.5\""), std::string::npos) << html;
@@ -3867,9 +3851,9 @@ CLI_TEST(PAGXHtmlTest, TextureFilterZeroSizeIsIdentity) {
   EXPECT_NE(defaultHtml.find("<feTurbulence"), std::string::npos) << defaultHtml;
   EXPECT_TRUE(defaultWarnings.empty());
 
-  pagx::HTMLExportOptionsV2 options;
+  pagx::HTMLExportOptions options;
   options.bakeUnsupported = false;
-  auto html = ConvertToHTMLV2(doc, options);
+  auto html = ConvertToHTML(doc, options);
   ASSERT_FALSE(html.empty());
   EXPECT_EQ(html.find("nan"), std::string::npos);
   EXPECT_EQ(html.find("inf"), std::string::npos);
@@ -4002,36 +3986,46 @@ CLI_TEST(PAGXHtmlTest, AnimatedFilterFloodDefinitionsAreNotDeduplicated) {
   EXPECT_EQ(CountOccurrences(html, "id=\"flood"), 2u) << html;
 }
 
-CLI_TEST(PAGXHtmlTest, LegacyHtmlExporterSymbolsRemainAddressable) {
-  static_assert(sizeof(pagx::HTMLExportOptionsV2) > sizeof(pagx::HTMLExportOptions),
-                "V2-only options must not reuse the ABI-stable base layout's trailing padding");
-  using LegacyToHTML =
-      std::string (*)(pagx::PAGXDocument&, const std::string&, pagx::HTMLOutputMode,
-                      const pagx::HTMLExportOptions&, std::string*);
-  using LegacyAnimatedToHTML =
-      std::string (*)(pagx::PAGXDocument&, const std::string&, pagx::HTMLOutputMode,
-                      const pagx::HTMLExportOptions&, bool, std::string*);
-  using LegacyToFile = bool (*)(pagx::PAGXDocument&, const std::string&,
-                                const pagx::HTMLExportOptions&, std::string*);
-  using LegacyAnimatedToFile = bool (*)(pagx::PAGXDocument&, const std::string&,
-                                        const pagx::HTMLExportOptions&, bool, std::string*);
-  using LegacyToData = std::shared_ptr<pagx::Data> (*)(
-      pagx::PAGXDocument&, const pagx::HTMLExportOptions&, std::string*);
-  using LegacyAnimatedToData = std::shared_ptr<pagx::Data> (*)(
-      pagx::PAGXDocument&, const pagx::HTMLExportOptions&, bool, std::string*);
+CLI_TEST(PAGXHtmlTest, ExportOptionsUseDeclaredStructSize) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  layer->width = 100;
+  layer->height = 100;
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {50, 50};
+  rect->size = {80, 80};
+  auto* fill = doc->makeNode<pagx::Fill>();
+  auto* color = doc->makeNode<pagx::SolidColor>();
+  color->color = {0.2f, 0.4f, 0.8f, 1.0f};
+  fill->color = color;
+  auto* texture = doc->makeNode<pagx::TextureFilter>();
+  texture->sizeX = 8;
+  texture->sizeY = 8;
+  texture->radius = 4;
+  layer->contents = {rect, fill};
+  layer->filters = {texture};
+  doc->layers = {layer};
 
-  auto toHTML = static_cast<LegacyToHTML>(&pagx::HTMLExporter::ToHTML);
-  auto animatedToHTML = static_cast<LegacyAnimatedToHTML>(&pagx::HTMLExporter::ToHTML);
-  auto toFile = static_cast<LegacyToFile>(&pagx::HTMLExporter::ToFile);
-  auto animatedToFile = static_cast<LegacyAnimatedToFile>(&pagx::HTMLExporter::ToFile);
-  auto toData = static_cast<LegacyToData>(&pagx::HTMLExporter::ToData);
-  auto animatedToData = static_cast<LegacyAnimatedToData>(&pagx::HTMLExporter::ToData);
-  EXPECT_NE(toHTML, nullptr);
-  EXPECT_NE(animatedToHTML, nullptr);
-  EXPECT_NE(toFile, nullptr);
-  EXPECT_NE(animatedToFile, nullptr);
-  EXPECT_NE(toData, nullptr);
-  EXPECT_NE(animatedToData, nullptr);
+  pagx::HTMLExportOptions options;
+  EXPECT_EQ(options.structSize, sizeof(options));
+  EXPECT_EQ(options.version, pagx::HTMLExportOptions::CURRENT_VERSION);
+  options.bakeUnsupported = false;
+
+  options.structSize = offsetof(pagx::HTMLExportOptions, bakeUnsupported);
+  auto partial = ConvertToHTML(doc, options);
+  ASSERT_FALSE(partial.empty());
+  EXPECT_NE(partial.find("<img"), std::string::npos) << partial;
+
+  options.structSize = 0;
+  auto legacy = ConvertToHTML(doc, options);
+  ASSERT_FALSE(legacy.empty());
+  EXPECT_NE(legacy.find("<img"), std::string::npos) << legacy;
+
+  options.structSize = sizeof(options);
+  auto complete = ConvertToHTML(doc, options);
+  ASSERT_FALSE(complete.empty());
+  EXPECT_EQ(complete.find("<img"), std::string::npos) << complete;
+  EXPECT_NE(complete.find("<feTurbulence"), std::string::npos) << complete;
 }
 
 CLI_TEST(PAGXHtmlTest, ExportToFile) {
@@ -4071,7 +4065,7 @@ CLI_TEST(PAGXHtmlTest, ExportWarningsForwardedThroughAllEntryPoints) {
   layer->filters = {texture};
   doc->layers = {layer};
 
-  pagx::HTMLExportOptionsV2 options;
+  pagx::HTMLExportOptions options;
   options.bakeUnsupported = false;
   auto root = ProjectPath::Absolute("test/out/PAGXHtmlTest/warning-entry-points");
   std::error_code ec;
@@ -4079,42 +4073,42 @@ CLI_TEST(PAGXHtmlTest, ExportWarningsForwardedThroughAllEntryPoints) {
   ASSERT_FALSE(ec);
 
   std::vector<std::string> htmlWarnings;
-  auto html = pagx::HTMLExporter::ToHTMLV2(*doc, root + "/assets", pagx::HTMLOutputMode::Fragment,
-                                           options, false, nullptr, &htmlWarnings);
+  auto html = pagx::HTMLExporter::ToHTML(*doc, root + "/assets", pagx::HTMLOutputMode::Fragment,
+                                         options, false, nullptr, &htmlWarnings);
   ASSERT_FALSE(html.empty());
   ASSERT_EQ(htmlWarnings.size(), 1u);
   EXPECT_NE(htmlWarnings[0].find("TextureFilter"), std::string::npos);
 
   std::vector<std::string> dataWarnings;
-  auto data = pagx::HTMLExporter::ToDataV2(*doc, options, false, nullptr, &dataWarnings);
+  auto data = pagx::HTMLExporter::ToData(*doc, options, false, nullptr, &dataWarnings);
   ASSERT_NE(data, nullptr);
   ASSERT_EQ(dataWarnings.size(), 1u);
   EXPECT_NE(dataWarnings[0].find("TextureFilter"), std::string::npos);
 
   std::vector<std::string> fileWarnings;
-  ASSERT_TRUE(pagx::HTMLExporter::ToFileV2(*doc, root + "/export.html", options, false, nullptr,
-                                           &fileWarnings));
+  ASSERT_TRUE(pagx::HTMLExporter::ToFile(*doc, root + "/export.html", options, false, nullptr,
+                                         &fileWarnings));
   ASSERT_EQ(fileWarnings.size(), 1u);
   EXPECT_NE(fileWarnings[0].find("TextureFilter"), std::string::npos);
 
   std::vector<std::string> animatedHtmlWarnings;
   auto animatedHtml =
-      pagx::HTMLExporter::ToHTMLV2(*doc, root + "/animated-assets", pagx::HTMLOutputMode::Fragment,
-                                   options, true, nullptr, &animatedHtmlWarnings);
+      pagx::HTMLExporter::ToHTML(*doc, root + "/animated-assets", pagx::HTMLOutputMode::Fragment,
+                                 options, true, nullptr, &animatedHtmlWarnings);
   ASSERT_FALSE(animatedHtml.empty());
   ASSERT_EQ(animatedHtmlWarnings.size(), 1u);
   EXPECT_NE(animatedHtmlWarnings[0].find("TextureFilter"), std::string::npos);
 
   std::vector<std::string> animatedDataWarnings;
   auto animatedData =
-      pagx::HTMLExporter::ToDataV2(*doc, options, true, nullptr, &animatedDataWarnings);
+      pagx::HTMLExporter::ToData(*doc, options, true, nullptr, &animatedDataWarnings);
   ASSERT_NE(animatedData, nullptr);
   ASSERT_EQ(animatedDataWarnings.size(), 1u);
   EXPECT_NE(animatedDataWarnings[0].find("TextureFilter"), std::string::npos);
 
   std::vector<std::string> animatedFileWarnings;
-  ASSERT_TRUE(pagx::HTMLExporter::ToFileV2(*doc, root + "/export-animated.html", options, true,
-                                           nullptr, &animatedFileWarnings));
+  ASSERT_TRUE(pagx::HTMLExporter::ToFile(*doc, root + "/export-animated.html", options, true,
+                                         nullptr, &animatedFileWarnings));
   ASSERT_EQ(animatedFileWarnings.size(), 1u);
   EXPECT_NE(animatedFileWarnings[0].find("TextureFilter"), std::string::npos);
 }

@@ -18,8 +18,10 @@
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <vector>
 #include "pagx/PAGXDocument.h"
 
@@ -29,9 +31,23 @@ class FontConfig;
 class Data;
 
 /**
- * Export options for PPTExporter.
+ * Export options for PPTExporter. The struct is extensible by appending fields; `structSize`
+ * bounds the layout that the exporter may read.
  */
 struct PPTExportOptions {
+  static constexpr uint32_t CURRENT_VERSION = 1;
+
+  /**
+   * Size of the options layout supplied by the caller. The exporter only reads fields contained in
+   * this prefix.
+   */
+  uint32_t structSize = sizeof(PPTExportOptions);
+
+  /**
+   * Version of the option semantics. The default is CURRENT_VERSION.
+   */
+  uint32_t version = CURRENT_VERSION;
+
   /**
    * Whether to convert text elements to path geometry using pre-shaped glyph outlines. When
    * enabled, text with GlyphRun data is rendered as custom geometry paths instead of native PPTX
@@ -110,6 +126,9 @@ struct PPTExportOptions {
    */
   FontConfig* fontConfig = nullptr;
 };
+
+static_assert(std::is_standard_layout<PPTExportOptions>::value,
+              "PPTExportOptions must remain standard-layout.");
 
 /**
  * PPTExporter converts one or more PAGXDocuments into PPTX (PowerPoint) format. Each PAGXDocument

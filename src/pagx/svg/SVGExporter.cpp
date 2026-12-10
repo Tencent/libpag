@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -3674,8 +3675,33 @@ std::string SVGWriter::writeScrollRectClipDef(const Layer* layer) {
 // Main Export function
 //==============================================================================
 
+namespace {
+
+SVGExportOptions NormalizeSVGExportOptions(const SVGExportOptions& options) {
+  SVGExportOptions result = {};
+  result.indent = ReadExportOption(options, offsetof(SVGExportOptions, indent), result.indent);
+  result.xmlDeclaration =
+      ReadExportOption(options, offsetof(SVGExportOptions, xmlDeclaration), result.xmlDeclaration);
+  result.convertTextToPath = ReadExportOption(
+      options, offsetof(SVGExportOptions, convertTextToPath), result.convertTextToPath);
+  result.fontConfig =
+      ReadExportOption(options, offsetof(SVGExportOptions, fontConfig), result.fontConfig);
+  result.resolveModifiers = ReadExportOption(options, offsetof(SVGExportOptions, resolveModifiers),
+                                             result.resolveModifiers);
+  result.bakeUnsupported = ReadExportOption(options, offsetof(SVGExportOptions, bakeUnsupported),
+                                            result.bakeUnsupported);
+  result.rasterScale =
+      ReadExportOption(options, offsetof(SVGExportOptions, rasterScale), result.rasterScale);
+  result.embedFontsAsWoff2 = ReadExportOption(
+      options, offsetof(SVGExportOptions, embedFontsAsWoff2), result.embedFontsAsWoff2);
+  return result;
+}
+
+}  // namespace
+
 std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
                                std::vector<std::string>* warnings) {
+  const auto normalized = NormalizeSVGExportOptions(options);
   std::string outputViewError;
   if (!CheckOutputViewExportSupport(doc, "SVG", &outputViewError)) {
     if (warnings != nullptr) {
@@ -3687,7 +3713,7 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
   // each Layer's generated layout position outside its authored x / y and transform, and
   // BuildGroupMatrix reads each Group's renderPosition().
   if (!doc.isLayoutApplied()) {
-    doc.applyLayout(options.fontConfig);
+    doc.applyLayout(normalized.fontConfig);
   }
   if (!doc.isLayoutApplied() || doc.hasUnresolvedImports()) {
     return {};
@@ -3697,11 +3723,11 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
   // bakeUnsupported=true). The upper bound keeps `static_cast<int>(ceilf(width * rasterScale))`
   // away from float→int implementation-defined behaviour on huge canvases. Range matches
   // HTMLExportOptions::rasterScale.
-  float safeRasterScale = std::clamp(options.rasterScale, 0.01f, 4.0f);
-  SVGBuilder svg(true, options.indent);
-  SVGBuilder defs(true, options.indent, 2);
+  float safeRasterScale = std::clamp(normalized.rasterScale, 0.01f, 4.0f);
+  SVGBuilder svg(true, normalized.indent);
+  SVGBuilder defs(true, normalized.indent, 2);
   SVGWriterContext context;
-  auto layoutContext = std::make_unique<LayoutContext>(options.fontConfig);
+  auto layoutContext = std::make_unique<LayoutContext>(normalized.fontConfig);
 
   // Pre-pass: build WOFF2 fonts for embedded vector fonts. Only Font resources whose first glyph
   // carries vector outline data (Glyph.path, no Glyph.image) participate — bitmap CBDT fonts
@@ -3711,7 +3737,7 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
   // resource directory the HTML exporter writes alongside the document. The id-keyed mapping
   // is consumed by writeText / writeTextAsFont below to decide whether to emit <text> with
   // PUA Unicode characters (WOFF2 path) or the SVG <path> outline path.
-  if (options.embedFontsAsWoff2 && options.convertTextToPath == false) {
+  if (normalized.embedFontsAsWoff2 && normalized.convertTextToPath == false) {
     for (auto& nodePtr : doc.nodes) {
       if (nodePtr->nodeType() != NodeType::Font) {
         continue;
@@ -3744,11 +3770,11 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
     }
   }
 
-  SVGWriter writer(&defs, &context, options.indent, options.convertTextToPath, layoutContext.get(),
-                   &doc, options.bakeUnsupported, safeRasterScale, options.resolveModifiers,
-                   warnings);
+  SVGWriter writer(&defs, &context, normalized.indent, normalized.convertTextToPath,
+                   layoutContext.get(), &doc, normalized.bakeUnsupported, safeRasterScale,
+                   normalized.resolveModifiers, warnings);
 
-  if (options.xmlDeclaration) {
+  if (normalized.xmlDeclaration) {
     svg.appendDeclaration();
   }
 
@@ -3760,7 +3786,7 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
   svg.addAttribute("viewBox", viewBox);
   svg.closeElementStart();
 
-  SVGBuilder bodyContent(true, options.indent, 1);
+  SVGBuilder bodyContent(true, normalized.indent, 1);
   for (const auto* layer : doc.layers) {
     writer.writeLayer(bodyContent, layer);
   }
