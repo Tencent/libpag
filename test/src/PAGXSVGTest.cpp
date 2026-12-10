@@ -3722,7 +3722,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_ImagePatternFilePathFallback) {
   doc->layers.push_back(layer);
 
   std::vector<std::string> warnings;
-  auto svg = pagx::SVGExporter::ToSVG(*doc, {}, &warnings);
+  pagx::SVGExporter::Options opts;
+  opts.textMode = pagx::SVGTextExportMode::Fidelity;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, opts, &warnings);
   EXPECT_EQ(svg.find("nonexistent/test_image.png"), std::string::npos);
   EXPECT_FALSE(warnings.empty());
   bool sawWarning = false;
@@ -5056,7 +5058,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_CrossParentMaskUsesRelativeMatrix) {
   doc->layers.push_back(topB);
 
   std::vector<std::string> warnings;
-  auto svg = pagx::SVGExporter::ToSVG(*doc, {}, &warnings);
+  pagx::SVGExporter::Options opts;
+  opts.textMode = pagx::SVGTextExportMode::Fidelity;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, opts, &warnings);
 
   // The mask body is placed in the owner's parent space: translate(10) relative to translate(100)
   // is matrix(1 0 0 1 -90 0). The old implementation applied only the mask layer's own matrix and
@@ -5146,7 +5150,9 @@ static std::shared_ptr<pagx::PAGXDocument> MakeRectDocument(pagx::Rectangle** ou
 static void ExpectStrictChannelRejected(const std::shared_ptr<pagx::PAGXDocument>& doc,
                                         const char* channel, const char* reason) {
   std::vector<std::string> warnings;
-  auto svg = pagx::SVGExporter::ToSVG(*doc, {}, &warnings);
+  pagx::SVGExporter::Options opts;
+  opts.textMode = pagx::SVGTextExportMode::Fidelity;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, opts, &warnings);
   EXPECT_TRUE(svg.empty()) << svg;
   bool reported = false;
   for (const auto& warning : warnings) {
@@ -5997,7 +6003,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimNegativeRadialGradientRejected) {
   AttachTimeline(layer, "anim");
 
   std::vector<std::string> warnings;
-  auto svg = pagx::SVGExporter::ToSVG(*doc, {}, &warnings);
+  pagx::SVGExporter::Options opts;
+  opts.textMode = pagx::SVGTextExportMode::Fidelity;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, opts, &warnings);
   EXPECT_TRUE(svg.empty()) << svg;
   bool reported = false;
   for (const auto& warning : warnings) {
@@ -7330,7 +7338,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimRotationXProjectsAffineTrack) {
   AttachTimeline(doc->layers[0], "anim");
 
   std::vector<std::string> warnings;
-  auto svg = pagx::SVGExporter::ToSVG(*doc, {}, &warnings);
+  pagx::SVGExporter::Options opts;
+  opts.textMode = pagx::SVGTextExportMode::Fidelity;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, opts, &warnings);
   EXPECT_TRUE(warnings.empty()) << svg;
   auto scalePos = svg.find("type=\"scale\"");
   ASSERT_NE(scalePos, std::string::npos) << svg;
@@ -7409,7 +7419,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimRectWidth) {
   AttachTimeline(doc->layers[0], "anim");
 
   std::vector<std::string> warnings;
-  auto svg = pagx::SVGExporter::ToSVG(*doc, {}, &warnings);
+  pagx::SVGExporter::Options opts;
+  opts.textMode = pagx::SVGTextExportMode::Fidelity;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, opts, &warnings);
   EXPECT_NE(svg.find("attributeName=\"width\""), std::string::npos);
   EXPECT_NE(svg.find("values=\"160;200\""), std::string::npos);
   EXPECT_TRUE(warnings.empty()) << (warnings.empty() ? "" : warnings[0]);
@@ -8404,7 +8416,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_DegenerateAnimationIsReported) {
   AttachTimeline(doc->layers[0], "anim");
 
   std::vector<std::string> warnings;
-  auto svg = pagx::SVGExporter::ToSVG(*doc, {}, &warnings);
+  pagx::SVGExporter::Options opts;
+  opts.textMode = pagx::SVGTextExportMode::Fidelity;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, opts, &warnings);
   EXPECT_EQ(svg.find("<animate"), std::string::npos);
   bool reported = false;
   for (const auto& warning : warnings) {
@@ -8655,7 +8669,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_BlendFilterNonFeBlendModeWarns) {
   doc->layers[0]->filters.push_back(blend);
 
   std::vector<std::string> warnings;
-  auto svg = pagx::SVGExporter::ToSVG(*doc, {}, &warnings);
+  pagx::SVGExporter::Options opts;
+  opts.textMode = pagx::SVGTextExportMode::Fidelity;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, opts, &warnings);
   EXPECT_NE(svg.find("<feBlend"), std::string::npos);
   bool warned = false;
   for (const auto& warning : warnings) {
@@ -8801,7 +8817,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_StrokeOnlyContourMaskUsesMask) {
   doc->layers.push_back(owner);
 
   std::vector<std::string> warnings;
-  auto svg = pagx::SVGExporter::ToSVG(*doc, {}, &warnings);
+  pagx::SVGExporter::Options opts;
+  opts.textMode = pagx::SVGTextExportMode::Fidelity;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, opts, &warnings);
   EXPECT_EQ(svg.find("<clipPath"), std::string::npos);
   EXPECT_NE(svg.find("<mask"), std::string::npos);
   EXPECT_NE(svg.find("mask-type:alpha"), std::string::npos);
@@ -8823,7 +8841,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_BackdropStylesAreBaked) {
   doc->layers[0]->styles.push_back(backdrop);
 
   std::vector<std::string> warnings;
-  auto svg = pagx::SVGExporter::ToSVG(*doc, {}, &warnings);
+  pagx::SVGExporter::Options opts;
+  opts.textMode = pagx::SVGTextExportMode::Fidelity;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, opts, &warnings);
   EXPECT_FALSE(svg.empty());
   EXPECT_NE(svg.find("<image"), std::string::npos);
   bool reported = false;
@@ -8895,7 +8915,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextBoxGlyphRunKeepsEmbeddedFontText) {
   doc->layers.push_back(layer);
 
   std::vector<std::string> warnings;
-  auto svg = pagx::SVGExporter::ToSVG(*doc, {}, &warnings);
+  pagx::SVGExporter::Options opts;
+  opts.textMode = pagx::SVGTextExportMode::Fidelity;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, opts, &warnings);
   // A vector font carried by the run becomes one embedded WOFF2 face used by <text>; the Fidelity
   // glyph output is the fallback only when the face cannot be embedded.
   EXPECT_NE(svg.find("<text"), std::string::npos);
@@ -11999,7 +12021,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_CrossParentMaskKeepsDef) {
   doc->layers.push_back(topB);
 
   std::vector<std::string> warnings;
-  auto svg = pagx::SVGExporter::ToSVG(*doc, {}, &warnings);
+  pagx::SVGExporter::Options opts;
+  opts.textMode = pagx::SVGTextExportMode::Fidelity;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, opts, &warnings);
 
   // The instance-relative mask matrix represents a cross-parent reference exactly, so the def is
   // emitted without an approximation warning.
