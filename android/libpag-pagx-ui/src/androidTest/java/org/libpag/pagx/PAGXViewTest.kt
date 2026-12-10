@@ -1857,13 +1857,16 @@ class PAGXViewTest {
                 "The island of the first item gave up its render surface when it left the window.",
                 keptWhileAway
             )
+            // The fallback image is only covered again once a rebuilt surface has been drawn, so it
+            // has to be watched while the item comes back instead of after the list has settled.
             instrumentation.runOnMainSync { list.recyclerView.scrollToPosition(0) }
+            val showedFallback = awaitItemBackWithoutFallback(list, topItem.starView)
             val back = awaitListSettled(list, 0)
             val returned = back.firstOrNull { it.starView === topItem.starView }
                 ?: throw AssertionError("The island of the first item did not come back.")
             assertFalse(
                 "The island that kept its surface shows the fallback image again.",
-                showsFallback(returned.starView)
+                showedFallback || showsFallback(returned.starView)
             )
             // The surface it kept is the one it draws into again, not a surface it had to rebuild.
             assertTrue(
@@ -2326,6 +2329,42 @@ class PAGXViewTest {
             bitmap.getPixel(PAGXThemeTestActivity.ACCENT_SAMPLE_X, PAGXThemeTestActivity.SAMPLE_Y),
             accent
         )
+    }
+
+    /**
+     * Waits until the given island is back in the window, and reports whether the fallback image
+     * covered it at any point on the way. An island that kept its render surface never shows the
+     * fallback image again, so a single frame of it is enough to report it.
+     */
+    private fun awaitItemBackWithoutFallback(list: PAGXListTestActivity, view: PAGXView): Boolean {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val deadline = System.currentTimeMillis() + 8000
+        var sawFallback = false
+        while (System.currentTimeMillis() < deadline) {
+            val attached = arrayOfNulls<Boolean>(1)
+            val fallback = arrayOfNulls<Boolean>(1)
+            instrumentation.runOnMainSync {
+                var inWindow = false
+                for (index in 0 until list.recyclerView.childCount) {
+                    val child = list.recyclerView.getChildAt(index)
+                    if (child is PAGXListItemView &&
+                        (child.starView === view || child.badgeView === view)
+                    ) {
+                        inWindow = true
+                    }
+                }
+                attached[0] = inWindow
+                fallback[0] = showsFallback(view)
+            }
+            if (attached[0] == true && fallback[0] == true) {
+                sawFallback = true
+            }
+            if (attached[0] == true && fallback[0] == false) {
+                return sawFallback
+            }
+            Thread.sleep(10)
+        }
+        return sawFallback
     }
 
     /**

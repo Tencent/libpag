@@ -258,6 +258,12 @@ open class PAGXRenderView : ViewGroup {
     // The surface the host keeps while the view is out of the window, so that a list can hand it
     // back with setSurfaceTexture when it reuses the item view.
     private var retainedTexture: SurfaceTexture? = null
+    // Set once a kept surface was handed back to the texture view, until the view is visible again
+    // or leaves the window. The platform dispatches onWindowVisibilityChanged and
+    // onVisibilityAggregated only after onAttachedToWindow, so the visibility passes that run
+    // while the view comes back still read the flags of the window it just left and would release
+    // the surface that was just restored.
+    private var restoredSurface = false
     private var loadGeneration = 0
     private var degraded = false
     private var sceneLoaded = false
@@ -1278,6 +1284,7 @@ open class PAGXRenderView : ViewGroup {
         super.onAttachedToWindow()
         trackView(this)
         viewTreeObserver.addOnPreDrawListener(preDrawListener)
+        restoredSurface = hasRetainedSurface
         restoreRetainedSurface()
         applyTheme()
         updateVisibility()
@@ -1286,6 +1293,7 @@ open class PAGXRenderView : ViewGroup {
     override fun onDetachedFromWindow() {
         viewTreeObserver.removeOnPreDrawListener(preDrawListener)
         pushVisibility(false)
+        restoredSurface = false
         if (!hasRetainedSurface) {
             detachTarget()
         }
@@ -1388,8 +1396,9 @@ open class PAGXRenderView : ViewGroup {
         val visible = windowVisible && aggregatedVisible && isAttachedToWindow
         pushVisibility(visible)
         if (visible) {
+            restoredSurface = false
             attachTarget()
-        } else if (!hasRetainedSurface) {
+        } else if (!hasRetainedSurface && !restoredSurface) {
             detachTarget()
         }
     }
