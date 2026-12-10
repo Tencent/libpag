@@ -684,7 +684,7 @@ d 和文字共用 final prepare / FrameOracle：稳定 d、Text.x/y、七 shapin
 
 连续 CertifiedG 证明是区间保证；单时刻 geometry / text witness 只是该时刻身份、矩阵、字体 / 字形、paint、bounds 等对应关系，不能替代连续证书。
 
-browser 几何边缘带按允许的 0.25 文档像素误差建立，带外颜色分量仍不超过 1/255；带内检测轮廓位移和面积与证书相符。不得额外加设备像素豁免将误差放大。
+browser 几何与面积容差仍按 0.25 文档像素建立，带外颜色分量仍不超过 1/255；带内检测轮廓位移和面积与证书相符。仅「带外每通道 ≤1/255」检查额外排除 0.75px 的 AA ramp（抗锯齿过渡带约 1 device px，0.25px 排除半径覆盖不了），排除半径上限为 `maxEdgeDistance + 0.75px = 1.0px`，不得继续加宽或再叠加其它设备像素豁免。
 
 AA、虚线和 stroke 依据认证的真实中心线、半宽及覆盖规则比较；complex effects / dependent paint 不能借孤立 geometry witness 豁免。Native 字体差异不以低 SSIM 自动接受，应改用正确 Fidelity 或拒绝。
 
