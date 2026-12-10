@@ -63,8 +63,8 @@ bool VideoSequence::verify() const {
   // bounds below and let an oversized declaration reach the decoder.
   const int64_t declaredWidth = static_cast<int64_t>(alphaStartX) + width;
   const int64_t declaredHeight = static_cast<int64_t>(alphaStartY) + height;
-  if (declaredWidth <= 0 || declaredHeight <= 0 || declaredWidth > frameSize.width ||
-      declaredHeight > frameSize.height) {
+  if (width > frameSize.width || height > frameSize.height || declaredWidth <= 0 ||
+      declaredHeight <= 0 || declaredWidth > frameSize.width || declaredHeight > frameSize.height) {
     VerifyFailed();
     return false;
   }

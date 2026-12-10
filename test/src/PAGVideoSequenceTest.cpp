@@ -16,6 +16,10 @@
 //
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
+#include <cstdint>
+#include "codec/TagHeader.h"
+#include "codec/tags/VideoSequence.h"
+#include "rendering/utils/MemoryCalculator.h"
 #include "utils/TestUtils.h"
 
 namespace pag {
@@ -123,6 +127,88 @@ static void ExpectLoadResult(const std::shared_ptr<tgfx::Data>& sample, bool exp
   }
 }
 
+static std::shared_ptr<tgfx::Data> MakeVideoSizeSample(const SequenceHeader& header, bool vertical,
+                                                       int32_t size, int32_t alphaOffset) {
+  auto bytes = ReadFile(header.path);
+  if (bytes == nullptr || bytes->size() <= 9) {
+    return nullptr;
+  }
+  CodecContext context = {};
+  auto raw = static_cast<const uint8_t*>(bytes->data());
+  DecodeStream source(&context, raw + 9, static_cast<uint32_t>(bytes->size() - 9));
+  EncodeStream body(&context);
+  bool modified = false;
+  while (source.bytesAvailable() > 0 && !context.hasException()) {
+    auto tag = ReadTagHeader(&source);
+    if (tag.code == TagCode::End) {
+      WriteEndTag(&body);
+      break;
+    }
+    auto payload = source.readBytes(tag.length);
+    if (tag.code == TagCode::VideoCompositionBlock) {
+      EncodeStream replacement(&context);
+      replacement.writeEncodedUint32(payload.readEncodedUint32());
+      auto hasAlpha = payload.readBoolean();
+      replacement.writeBoolean(hasAlpha);
+      if (!hasAlpha) {
+        return nullptr;
+      }
+      while (payload.bytesAvailable() > 0 && !context.hasException()) {
+        auto nestedTag = ReadTagHeader(&payload);
+        if (nestedTag.code == TagCode::End) {
+          WriteEndTag(&replacement);
+          break;
+        }
+        auto nestedPayload = payload.readBytes(nestedTag.length);
+        if (nestedTag.code == TagCode::VideoSequence) {
+          std::unique_ptr<VideoSequence> sequence(ReadVideoSequence(&nestedPayload, hasAlpha));
+          if (context.hasException()) {
+            return nullptr;
+          }
+          if (vertical) {
+            if (size != 0) {
+              sequence->height = size;
+            }
+            sequence->alphaStartY = alphaOffset;
+          } else {
+            if (size != 0) {
+              sequence->width = size;
+            }
+            sequence->alphaStartX = alphaOffset;
+          }
+          EncodeStream sequenceBytes(&context);
+          auto parameter = std::make_pair(sequence.get(), hasAlpha);
+          WriteVideoSequence(&sequenceBytes, &parameter);
+          WriteTagHeader(&replacement, &sequenceBytes, nestedTag.code);
+          modified = true;
+        } else {
+          auto original = ByteData::MakeCopy(nestedPayload.data(), nestedPayload.length());
+          WriteTagHeader(&replacement, original.get(), nestedTag.code);
+        }
+      }
+      WriteTagHeader(&body, &replacement, tag.code);
+    } else {
+      auto original = ByteData::MakeCopy(payload.data(), payload.length());
+      WriteTagHeader(&body, original.get(), tag.code);
+    }
+  }
+  if (context.hasException() || !modified) {
+    return nullptr;
+  }
+  EncodeStream result(&context);
+  for (int i = 0; i < 4; i++) {
+    result.writeUint8(raw[i]);
+  }
+  result.writeUint32(body.length());
+  result.writeUint8(raw[8]);
+  result.writeBytes(&body);
+  auto sample = result.release();
+  if (context.hasException() || sample == nullptr) {
+    return nullptr;
+  }
+  return tgfx::Data::MakeWithCopy(sample->data(), sample->length());
+}
+
 // The unmodified assets declare a video size that matches the encoded stream, so they still load.
 PAG_TEST(PAGVideoSequenceTest, AcceptsDeclaredSizeMatchingStream) {
   for (auto& header : SEQUENCE_HEADERS) {
@@ -144,6 +230,75 @@ PAG_TEST(PAGVideoSequenceTest, RejectsAlphaStartBeyondImageSize) {
   for (auto& header : SEQUENCE_HEADERS) {
     ExpectLoadResult(MakeSample(header, header.alphaOffset, header.alphaValue, 4000), false);
   }
+}
+
+/**
+ * 用例描述: 通过公共加载接口拒绝溢出和非正视频尺寸，所有编译器均注册该用例。
+ */
+PAG_TEST(PAGVideoSequenceTest, RejectsVideoSizeOverflowFromFile) {
+  for (size_t i = 0; i < 2; i++) {
+    const auto& header = SEQUENCE_HEADERS[i];
+    auto vertical = i == 0;
+    ExpectLoadResult(MakeVideoSizeSample(header, vertical, 0, header.alphaValue), true);
+    ExpectLoadResult(MakeVideoSizeSample(header, vertical, 0, INT32_MAX), false);
+    ExpectLoadResult(MakeVideoSizeSample(header, vertical, 0, -INT32_MAX), false);
+  }
+}
+
+/**
+ * 用例描述: 负偏移不能用来抵消超过编码尺寸的原始宽高。
+ */
+PAG_TEST(PAGVideoSequenceTest, RejectsOversizedDimensionsWithNegativeOffsets) {
+  for (size_t i = 0; i < 2; i++) {
+    const auto& header = SEQUENCE_HEADERS[i];
+    auto vertical = i != 0;
+    ExpectLoadResult(MakeVideoSizeSample(header, vertical, 2000000000, -1999999500), false);
+  }
+}
+
+/**
+ * 用例描述: 原始尺寸及总尺寸合法时保留历史负偏移兼容性。
+ */
+PAG_TEST(PAGVideoSequenceTest, AcceptsBoundedNegativeOffset) {
+  ExpectLoadResult(MakeVideoSizeSample(SEQUENCE_HEADERS[0], false, 0, -1), true);
+  ExpectLoadResult(MakeVideoSizeSample(SEQUENCE_HEADERS[1], true, 0, -1), true);
+}
+
+/**
+ * 用例描述: 视频和位图资源内存计算使用 64 位乘法。
+ */
+PAG_TEST_PRIVATE(PAGVideoSequenceTest, GraphicsMemoryUses64BitArithmetic) {
+  // clang-format off
+  PAG_PRIVATE_ACCESS(
+    VideoComposition video;
+    auto sequence = new VideoSequence();
+    sequence->width = 16384;
+    sequence->height = 16384;
+    sequence->alphaStartX = 1;
+    video.sequences.push_back(sequence);
+    std::vector<TimeRange> ranges = {{0, 0}};
+    std::unordered_map<void*, std::vector<TimeRange>*> timeRanges = {{&video, &ranges}};
+    std::vector<int64_t> memories(1);
+    int64_t graphicsMemory = 0;
+    MemoryCalculator::FillVideoGraphicsMemories(&video, timeRanges, memories, graphicsMemory);
+    EXPECT_EQ(graphicsMemory, 3221225472LL);
+    EXPECT_EQ(memories[0], 3221225472LL);
+
+    BitmapComposition bitmap;
+    auto bitmapSequence = new BitmapSequence();
+    bitmapSequence->width = 32768;
+    bitmapSequence->height = 32768;
+    bitmap.sequences.push_back(bitmapSequence);
+    timeRanges = {{&bitmap, &ranges}};
+    std::unordered_map<void*, tgfx::Point> scales;
+    memories[0] = 0;
+    graphicsMemory = 0;
+    MemoryCalculator::FillBitmapGraphicsMemories(&bitmap, scales, timeRanges, memories,
+                                                graphicsMemory);
+    EXPECT_EQ(graphicsMemory, 4294967296LL);
+    EXPECT_EQ(memories[0], 4294967296LL);
+  )
+  // clang-format on
 }
 
 }  // namespace pag
