@@ -2,10 +2,12 @@ plugins {
     id 'com.android.library'
     id 'org.jetbrains.kotlin.android'
     id 'org.jetbrains.kotlin.plugin.compose'
+    id 'maven-publish'
 }
 
 project.group = 'com.tencent.tav'
 project.ext.artifactId = 'libpag-pagx-compose'
+version = '4.1.0'
 
 android {
     compileSdk 36
@@ -51,4 +53,53 @@ dependencies {
     androidTestImplementation("androidx.activity:activity-compose:1.11.0")
     androidTestImplementation("androidx.compose.ui:ui-test-junit4:1.9.5")
     debugImplementation("androidx.compose.ui:ui-test-manifest:1.9.5")
+}
+
+task androidSourcesJar(type: Jar) {
+    archiveClassifier.set("sources")
+    from android.sourceSets.main.java.source
+    exclude "**/R.class"
+    exclude "**/BuildConfig.class"
+}
+
+publishing {
+    publications {
+        maven(MavenPublication) {
+            groupId = 'com.tencent.tav'
+            artifactId = 'libpag-pagx-compose'
+
+            artifact("$buildDir/outputs/aar/libpag-pagx-compose-release.aar")
+            artifact androidSourcesJar
+            pom {
+                name = 'libpag-pagx-compose'
+                description = 'The Jetpack Compose wrapper that displays a PAGX island in a composable.'
+                url = 'https://github.com/Tencent/libpag'
+                licenses {
+                    license {
+                        name = 'The Apache License, Version 2.0'
+                        url = 'https://github.com/Tencent/libpag/blob/main/LICENSE.txt'
+                    }
+                }
+                developers {
+                    developer {
+                        id = 'libpag'
+                        name = 'libpag'
+                        email = 'libpag@tencent.com'
+                    }
+                }
+                scm {
+                    url = 'https://github.com/Tencent/libpag'
+                    connection = 'scm:git:github.com/Tencent/libpag.git'
+                    developerConnection = 'scm:git:ssh://git@github.com/Tencent/libpag.git'
+                }
+            }
+        }
+    }
+
+    repositories {
+        maven {
+            name = 'staging'
+            url = layout.buildDirectory.dir('staging-deploy')
+        }
+    }
 }

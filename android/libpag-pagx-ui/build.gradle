@@ -1,10 +1,12 @@
 plugins {
     id 'com.android.library'
     id 'org.jetbrains.kotlin.android'
+    id 'maven-publish'
 }
 
 project.group = 'com.tencent.tav'
 project.ext.artifactId = 'libpag-pagx-ui'
+version = '4.1.0'
 
 android {
     compileSdk 36
@@ -43,4 +45,53 @@ dependencies {
     androidTestImplementation("androidx.test:runner:1.5.2")
     androidTestImplementation("androidx.test:core:1.5.0")
     androidTestImplementation("androidx.recyclerview:recyclerview:1.3.2")
+}
+
+task androidSourcesJar(type: Jar) {
+    archiveClassifier.set("sources")
+    from android.sourceSets.main.java.source
+    exclude "**/R.class"
+    exclude "**/BuildConfig.class"
+}
+
+publishing {
+    publications {
+        maven(MavenPublication) {
+            groupId = 'com.tencent.tav'
+            artifactId = 'libpag-pagx-ui'
+
+            artifact("$buildDir/outputs/aar/libpag-pagx-ui-release.aar")
+            artifact androidSourcesJar
+            pom {
+                name = 'libpag-pagx-ui'
+                description = 'The Android view that displays a PAGX island: its asset, first-frame image, slot views, hotspots and theme.'
+                url = 'https://github.com/Tencent/libpag'
+                licenses {
+                    license {
+                        name = 'The Apache License, Version 2.0'
+                        url = 'https://github.com/Tencent/libpag/blob/main/LICENSE.txt'
+                    }
+                }
+                developers {
+                    developer {
+                        id = 'libpag'
+                        name = 'libpag'
+                        email = 'libpag@tencent.com'
+                    }
+                }
+                scm {
+                    url = 'https://github.com/Tencent/libpag'
+                    connection = 'scm:git:github.com/Tencent/libpag.git'
+                    developerConnection = 'scm:git:ssh://git@github.com/Tencent/libpag.git'
+                }
+            }
+        }
+    }
+
+    repositories {
+        maven {
+            name = 'staging'
+            url = layout.buildDirectory.dir('staging-deploy')
+        }
+    }
 }
