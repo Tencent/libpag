@@ -553,11 +553,22 @@ void WriteClockEvent(XMLBuilder& out, const char* attributeName, const char* tra
   out.closeElementSelfClosing();
 }
 
-double SequenceTime(double ratio, const SmilTiming& timing, bool tickAligned) {
-  if (tickAligned && timing.durationUs > 0) {
-    return std::round(ratio * static_cast<double>(timing.durationUs)) / 1000000;
+// The runtime converts content frames to integer microseconds by truncation, so every gate
+// boundary must land on the same tick. Sequence ratios are what the runtime samples; quantizing
+// both the start and the duration here keeps begin + dur on one shared microsecond grid.
+int64_t SequenceTimeUs(double ratio, const SmilTiming& timing) {
+  if (timing.durationUs > 0) {
+    return static_cast<int64_t>(ratio * static_cast<double>(timing.durationUs));
   }
-  return ratio * timing.durationSeconds;
+  return static_cast<int64_t>(ratio * timing.durationSeconds * 1000000);
+}
+
+double SequenceTime(double ratio, const SmilTiming& timing) {
+  return static_cast<double>(SequenceTimeUs(ratio, timing)) / 1000000;
+}
+
+double SequenceDuration(double start, double end, const SmilTiming& timing) {
+  return static_cast<double>(SequenceTimeUs(end, timing) - SequenceTimeUs(start, timing)) / 1000000;
 }
 
 bool WriteGatedSequence(XMLBuilder& out, const char* attributeName, const char* transformType,
@@ -684,12 +695,8 @@ bool WriteGatedSequence(XMLBuilder& out, const char* attributeName, const char* 
   out.addAttribute("fill", "freeze");
   out.closeElementSelfClosing();
   for (const auto& gate : sequence.gates) {
-    double start = SequenceTime(gate.start, timing, gate.tickAligned);
-    double duration = gate.tickAligned && timing.durationUs > 0
-                          ? (std::round(gate.end * static_cast<double>(timing.durationUs)) -
-                             std::round(gate.start * static_cast<double>(timing.durationUs))) /
-                                1000000
-                          : (gate.end - gate.start) * timing.durationSeconds;
+    double start = SequenceTime(gate.start, timing);
+    double duration = SequenceDuration(gate.start, gate.end, timing);
     std::string begin = sequence.clockId + ".begin+" + FormatSeconds(start);
     if (gate.kind == SVGCompiledSegmentKind::Hold && transformType == nullptr) {
       WriteGateSet(out, attributeName, gate.startValue, begin, FormatSeconds(duration), false,
@@ -729,8 +736,7 @@ bool WriteGatedSequence(XMLBuilder& out, const char* attributeName, const char* 
     }
     WriteClockEvent(out, attributeName, transformType, additiveReplace, sequence.targetId,
                     event.value,
-                    sequence.clockId + ".begin+" +
-                        FormatSeconds(SequenceTime(event.time, timing, event.tickAligned)));
+                    sequence.clockId + ".begin+" + FormatSeconds(SequenceTime(event.time, timing)));
   }
   if (timing.repeatIndefinite || !timing.freezeFinal) {
     return !out.failed();
@@ -1998,12 +2004,8 @@ bool SVGAnimationWriter::WriteImagePatternAnimates(XMLBuilder& out, const ImageP
   out.addAttribute("fill", "freeze");
   out.closeElementSelfClosing();
   for (const auto& gate : sequence.gates) {
-    double start = SequenceTime(gate.start, timing, gate.tickAligned);
-    double duration = gate.tickAligned && timing.durationUs > 0
-                          ? (std::round(gate.end * static_cast<double>(timing.durationUs)) -
-                             std::round(gate.start * static_cast<double>(timing.durationUs))) /
-                                1000000
-                          : (gate.end - gate.start) * timing.durationSeconds;
+    double start = SequenceTime(gate.start, timing);
+    double duration = SequenceDuration(gate.start, gate.end, timing);
     WriteGateSet(out, "href", gate.startValue, sequence.clockId + ".begin+" + FormatSeconds(start),
                  FormatSeconds(duration), false);
   }
