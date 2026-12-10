@@ -6229,7 +6229,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimTextFromEmptyGainsGlyphs) {
       {60, std::string("Hi"), pagx::KeyframeInterpolationType::Hold, {}, {}});
   AttachTimeline(layer, "anim");
 
-  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  pagx::SVGExporter::Options opts;
+  opts.textMode = pagx::SVGTextExportMode::Fidelity;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, opts);
   ASSERT_FALSE(svg.empty()) << svg;
   // The non-empty variant must carry the shaped glyphs rather than an empty element.
   EXPECT_NE(svg.find("<path"), std::string::npos) << svg;
@@ -8929,7 +8931,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_FontPathAdvancesGlyphsWithoutPositions) {
   layer->contents = {text, MakeSolidFillSVG(doc.get(), 0, 0, 0)};
   doc->layers.push_back(layer);
 
-  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  pagx::SVGExporter::Options opts;
+  opts.textMode = pagx::SVGTextExportMode::Fidelity;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, opts);
   EXPECT_NE(svg.find("<text"), std::string::npos);
   EXPECT_NE(svg.find("x=\"0 700\""), std::string::npos);
 }
