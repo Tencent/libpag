@@ -7663,9 +7663,10 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
   std::unordered_set<const PAGXDocument*> laidOutDocuments = {};
   layoutOwnership.install(&doc, &laidOutDocuments);
   // Export owns a reachable-only layout: unmounted definitions must not be measured or activated.
-  // Positions keep their sub-pixel fractions here: SVG is resolution-independent, and snapping a
-  // centered child to whole pixels would move it off the design's center line.
-  doc.applyReachableLayout(effectiveFontConfig, false);
+  // Match the runtime's pixel snapping for layout-generated positions (constraints, container
+  // layout, padding offsets). Elements whose placement the layout pass never assigns keep their
+  // authored sub-pixel position through the preferredX/Y fallback in layoutBounds().
+  doc.applyReachableLayout(effectiveFontConfig, true);
   if (!doc.isLayoutApplied() || doc.hasUnresolvedImports()) {
     return {};
   }
