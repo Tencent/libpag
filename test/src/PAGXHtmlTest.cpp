@@ -3510,6 +3510,87 @@ CLI_TEST(PAGXHtmlTest, TextureBakeAllowsOuterLayerAnimation) {
   EXPECT_NE(html.find("@keyframes"), std::string::npos) << html;
 }
 
+CLI_TEST(PAGXHtmlTest, TextureBakeAllowsOuterVisibilityAnimation) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* layer = doc->makeNode<pagx::Layer>("animatedVisibility");
+  layer->visible = false;
+  layer->width = 200;
+  layer->height = 200;
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {100, 100};
+  rect->size = {80, 80};
+  auto* fill = doc->makeNode<pagx::Fill>();
+  auto* color = doc->makeNode<pagx::SolidColor>();
+  color->color = {0.2f, 0.4f, 0.8f, 1.0f};
+  fill->color = color;
+  auto* texture = doc->makeNode<pagx::TextureFilter>();
+  texture->sizeX = 10;
+  texture->sizeY = 10;
+  texture->radius = 4;
+  layer->contents = {rect, fill};
+  layer->filters = {texture};
+  doc->layers = {layer};
+
+  auto* animation = AddTestAnimation(doc, "visibility-animation");
+  auto* object = AddTestAnimationObject(doc, animation, "animatedVisibility");
+  auto* visible = doc->makeNode<pagx::TypedChannel<bool>>();
+  visible->name = "visible";
+  visible->keyframes.push_back({0, false, pagx::KeyframeInterpolationType::Hold, {}, {}});
+  visible->keyframes.push_back({30, true, pagx::KeyframeInterpolationType::Hold, {}, {}});
+  object->channels.push_back(visible);
+
+  std::vector<std::string> warnings;
+  auto html = ConvertToHTML(doc, pagx::HTMLExportOptions(), &warnings);
+  ASSERT_FALSE(html.empty());
+  EXPECT_NE(html.find("<img"), std::string::npos) << html;
+  EXPECT_EQ(html.find("<feTurbulence"), std::string::npos) << html;
+  EXPECT_NE(html.find("@keyframes"), std::string::npos) << html;
+  EXPECT_NE(html.find("visibility:hidden"), std::string::npos) << html;
+  EXPECT_NE(html.find("visibility: visible"), std::string::npos) << html;
+  ASSERT_EQ(warnings.size(), 1u);
+  EXPECT_NE(warnings[0].find("was rasterized"), std::string::npos);
+}
+
+CLI_TEST(PAGXHtmlTest, UnsupportedTextureAnimationDoesNotDisableBake) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* layer = doc->makeNode<pagx::Layer>("textured");
+  layer->width = 200;
+  layer->height = 200;
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {100, 100};
+  rect->size = {80, 80};
+  auto* fill = doc->makeNode<pagx::Fill>();
+  auto* color = doc->makeNode<pagx::SolidColor>();
+  color->color = {0.2f, 0.4f, 0.8f, 1.0f};
+  fill->color = color;
+  auto* texture = doc->makeNode<pagx::TextureFilter>("texture");
+  texture->sizeX = 10;
+  texture->sizeY = 10;
+  texture->radius = 4;
+  layer->contents = {rect, fill};
+  layer->filters = {texture};
+  doc->layers = {layer};
+
+  auto* animation = AddTestAnimation(doc, "texture-animation");
+  auto* object = AddTestAnimationObject(doc, animation, "texture");
+  AddTestFloatChannel(doc, object, "sizeX", 16);
+
+  std::vector<std::string> warnings;
+  auto html = ConvertToHTML(doc, pagx::HTMLExportOptions(), &warnings);
+  ASSERT_FALSE(html.empty());
+  EXPECT_NE(html.find("<img"), std::string::npos) << html;
+  EXPECT_EQ(html.find("<feTurbulence"), std::string::npos) << html;
+  bool reportedRasterization = false;
+  bool reportedRasterizationBlocker = false;
+  for (const auto& warning : warnings) {
+    reportedRasterization |= warning.find("was rasterized") != std::string::npos;
+    reportedRasterizationBlocker |=
+        warning.find("cannot survive layer rasterization") != std::string::npos;
+  }
+  EXPECT_TRUE(reportedRasterization);
+  EXPECT_FALSE(reportedRasterizationBlocker);
+}
+
 CLI_TEST(PAGXHtmlTest, TextureBakeResourceNameDoesNotCollideWithExternalImage) {
   auto root = ProjectPath::Absolute("test/out/PAGXHtmlTest/texture-resource-collision");
   std::error_code ec;

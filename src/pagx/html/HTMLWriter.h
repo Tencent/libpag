@@ -442,9 +442,10 @@ class HTMLWriterContext {
     // blend-mode channels; content, effect and descendant animations stay live and therefore make
     // their enclosing layers ineligible for native texture baking.
     std::unordered_set<const Node*> textureBakeUnsafeNodes = {};
-    // Every animation target. A normal Texture layer may keep outer-hosted layer channels while its
-    // own DOM container is emitted around the baked image, but any target in a descendant or mask
-    // subtree prevents an ancestor bake from replacing the DOM those animations need.
+    // Every animation target with at least one channel HTML can emit. A normal Texture layer may
+    // keep outer-hosted layer channels while its own DOM container is emitted around the baked
+    // image, but any target in a descendant or mask subtree prevents an ancestor bake from replacing
+    // the DOM those animations need.
     std::unordered_set<const Node*> textureBakeAnimatedNodes = {};
     // Layers whose live animation output requires their normal DOM subtree. The preflight records
     // them so the bake pass keeps descending into children without rasterizing the blocked layer

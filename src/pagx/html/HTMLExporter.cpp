@@ -553,10 +553,9 @@ bool HTMLExporter::ToFile(PAGXDocument& document, const std::string& filePath,
   // ToFile always produces a full HTML document (standalone file needs DOCTYPE). The markup has to
   // reference the final directory name, not the staging one.
   auto normalized = NormalizeHTMLExportOptions(options);
-  auto html =
-      BuildHTMLForDirectory(document, stagingDir.string(), stem + "/", HTMLOutputMode::FullDocument,
-                            normalized, exportAnimations, normalized.bakeUnsupported, errorMsg,
-                            warnings);
+  auto html = BuildHTMLForDirectory(document, stagingDir.string(), stem + "/",
+                                    HTMLOutputMode::FullDocument, normalized, exportAnimations,
+                                    normalized.bakeUnsupported, errorMsg, warnings);
   if (html.empty()) {
     std::filesystem::remove_all(stagingDir, ec);
     if (errorMsg && errorMsg->empty()) {

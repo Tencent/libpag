@@ -36,6 +36,8 @@ namespace {
 
 using html_animation::AnimationMount;
 using html_animation::BuildDocumentIndex;
+using html_animation::HasBindableChannel;
+using html_animation::LookupChannelBinding;
 using html_animation::LookupChannelRole;
 using html_animation::PrepareAnimationTargets;
 using html_animation::ResolveTargetNode;
@@ -86,12 +88,18 @@ void MarkTextureBakeAnimationTargets(PAGXDocument& doc,
       if (target == nullptr) {
         continue;
       }
+      if (!HasBindableChannel(object, target->nodeType())) {
+        continue;
+      }
       ctx.animation.textureBakeAnimatedNodes.insert(target);
       bool outerLayerOnly = target->nodeType() == NodeType::Layer;
       if (outerLayerOnly) {
         for (const auto* channel : object->channels) {
           if (channel == nullptr ||
-              !IsOuterLayerAnimationRole(LookupChannelRole(NodeType::Layer, channel->name))) {
+              LookupChannelBinding(NodeType::Layer, channel->name) == nullptr) {
+            continue;
+          }
+          if (!IsOuterLayerAnimationRole(LookupChannelRole(NodeType::Layer, channel->name))) {
             outerLayerOnly = false;
             break;
           }

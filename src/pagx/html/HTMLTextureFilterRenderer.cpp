@@ -50,24 +50,27 @@ class RuntimeLayerStateGuard {
  public:
   explicit RuntimeLayerStateGuard(const std::shared_ptr<tgfx::Layer>& layer)
       : _layer(layer), _matrix(layer->matrix3D()), _alpha(layer->alpha()),
-        _blendMode(layer->blendMode()) {
+        _blendMode(layer->blendMode()), _visible(layer->visible()) {
   }
 
   ~RuntimeLayerStateGuard() {
     _layer->setMatrix3D(_matrix);
     _layer->setAlpha(_alpha);
     _layer->setBlendMode(_blendMode);
+    _layer->setVisible(_visible);
   }
 
   void prepareForLocalRender() {
     _layer->setMatrix3D(tgfx::Matrix3D::I());
     _layer->setAlpha(1.0f);
     _layer->setBlendMode(tgfx::BlendMode::SrcOver);
+    _layer->setVisible(true);
   }
 
   void prepareForMaskRender() {
     _layer->setMatrix3D(tgfx::Matrix3D::I());
     _layer->setBlendMode(tgfx::BlendMode::SrcOver);
+    _layer->setVisible(true);
   }
 
  private:
@@ -75,6 +78,7 @@ class RuntimeLayerStateGuard {
   tgfx::Matrix3D _matrix;
   float _alpha = 1.0f;
   tgfx::BlendMode _blendMode = tgfx::BlendMode::SrcOver;
+  bool _visible = true;
 };
 
 std::string LayerDescription(const Layer* layer) {
@@ -92,6 +96,10 @@ bool HasEffectiveTextureFilter(const Layer* layer) {
     }
   }
   return false;
+}
+
+bool IsVisibleForTextureBake(const Layer* layer, const HTMLWriterContext& context) {
+  return layer->visible || context.animation.visibleLayers.count(layer) != 0;
 }
 
 bool ContainsAnimatedElement(const Element* element,
@@ -297,7 +305,7 @@ bool PrepareTextureFilterBake(const std::vector<Layer*>& layers, int depth,
       continue;
     }
     bool isMaskCandidate = maskBakeCandidates.count(layer) != 0;
-    if (!layer->visible && !isMaskCandidate) {
+    if (!IsVisibleForTextureBake(layer, *context) && !isMaskCandidate) {
       continue;
     }
     bool isMaskReference = maskReferenceLayers.count(layer) != 0;
@@ -384,7 +392,7 @@ class TextureLayerBakePass {
       return;
     }
     bool isMaskCandidate = _maskBakeCandidates->count(layer) != 0;
-    if ((!layer->visible && !isMaskCandidate) ||
+    if ((!IsVisibleForTextureBake(layer, *_context) && !isMaskCandidate) ||
         (_maskReferenceLayers->count(layer) != 0 && !isMaskCandidate)) {
       return;
     }
