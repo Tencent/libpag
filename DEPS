@@ -12,7 +12,7 @@
       },
       {
         "url": "https://github.com/Tencent/tgfx.git",
-        "commit": "ad274a7f7d20c83c311140b3bc28f76c45aa7357",
+        "commit": "8835913da6dabe9b51f779735875b7531a9bbcdf",
         "dir": "third_party/tgfx"
       },
       {
