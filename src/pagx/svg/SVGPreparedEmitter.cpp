@@ -3296,6 +3296,18 @@ SVGPreparedEmitResult SVGPreparedEmitter::EmitDraw(XMLBuilder& out, const tgfx::
                                                    float layerAlphaMultiplier,
                                                    LayerPlacement placement, size_t glyphOrdinal) {
   if (failed()) {
+    if (budget->failed() && options.diagnostics != nullptr) {
+      bool budgetReported = false;
+      for (const auto& diagnostic : *options.diagnostics) {
+        if (diagnostic.reasonCode == "budget-exceeded") {
+          budgetReported = true;
+          break;
+        }
+      }
+      if (!budgetReported) {
+        report("budget-exceeded", budget->failureReason(), false);
+      }
+    }
     return SVGPreparedEmitResult::Failed;
   }
   ScopedAllocationBudget sourceBudget(budget);

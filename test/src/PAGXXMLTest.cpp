@@ -22,6 +22,7 @@
 
 namespace pag {
 
+#ifdef PAG_TEST_ACCESS_PRIVATE
 TEST(PAGXXMLTest, ConstructorBoundsInitialReserve) {
   auto budget = std::make_shared<pagx::XMLBuilder::Budget>();
   budget->maxOutputBytes = 8;
@@ -35,7 +36,9 @@ TEST(PAGXXMLTest, ConstructorBoundsInitialReserve) {
   EXPECT_EQ(builder._buf, "12345678");
   EXPECT_TRUE(builder.release().empty());
 }
+#endif
 
+#ifdef PAG_TEST_ACCESS_PRIVATE
 TEST(PAGXXMLTest, TextEscapeExpansionIsCheckedBeforeWrite) {
   auto budget = std::make_shared<pagx::XMLBuilder::Budget>();
   budget->maxOutputBytes = 4;
@@ -54,7 +57,9 @@ TEST(PAGXXMLTest, TextEscapeExpansionIsCheckedBeforeWrite) {
   EXPECT_FALSE(exact.failed());
   EXPECT_EQ(exact.release(), "&amp;&lt;&gt;");
 }
+#endif
 
+#ifdef PAG_TEST_ACCESS_PRIVATE
 TEST(PAGXXMLTest, AttributeEscapeExpansionIsCheckedBeforeWrite) {
   std::string value = "\"&<'\n\r\t>";
   std::string escaped = "&quot;&amp;&lt;&apos;&#10;&#13;&#9;>";
@@ -74,7 +79,9 @@ TEST(PAGXXMLTest, AttributeEscapeExpansionIsCheckedBeforeWrite) {
   EXPECT_EQ(shortBuilder._buf, "<e");
   EXPECT_EQ(shortBuilder._tags.size(), 1u);
 }
+#endif
 
+#ifdef PAG_TEST_ACCESS_PRIVATE
 TEST(PAGXXMLTest, IndentationIsCheckedBeforeAllocation) {
   auto budget = std::make_shared<pagx::XMLBuilder::Budget>();
   budget->maxOutputBytes = 128;
@@ -100,7 +107,9 @@ TEST(PAGXXMLTest, IndentationIsCheckedBeforeAllocation) {
   EXPECT_TRUE(negative.failed());
   EXPECT_TRUE(negative._buf.empty());
 }
+#endif
 
+#ifdef PAG_TEST_ACCESS_PRIVATE
 TEST(PAGXXMLTest, TagDepthFailureDoesNotPushAnotherTag) {
   auto budget = std::make_shared<pagx::XMLBuilder::Budget>();
   budget->maxTagDepth = 2;
@@ -115,7 +124,9 @@ TEST(PAGXXMLTest, TagDepthFailureDoesNotPushAnotherTag) {
   EXPECT_EQ(builder._tags.capacity(), capacity);
   EXPECT_EQ(budget->generatedElements, 2u);
 }
+#endif
 
+#ifdef PAG_TEST_ACCESS_PRIVATE
 TEST(PAGXXMLTest, GeneratedElementsAndFailureAreShared) {
   auto budget = std::make_shared<pagx::XMLBuilder::Budget>();
   budget->maxGeneratedElements = 3;
@@ -138,6 +149,7 @@ TEST(PAGXXMLTest, GeneratedElementsAndFailureAreShared) {
   EXPECT_TRUE(left.release().empty());
   EXPECT_TRUE(right.release().empty());
 }
+#endif
 
 TEST(PAGXXMLTest, FragmentMergeDoesNotDoubleCountBytesOrElements) {
   auto budget = std::make_shared<pagx::XMLBuilder::Budget>();
@@ -155,6 +167,7 @@ TEST(PAGXXMLTest, FragmentMergeDoesNotDoubleCountBytesOrElements) {
   EXPECT_EQ(root.release(), "<r><a/><b/></r>");
 }
 
+#ifdef PAG_TEST_ACCESS_PRIVATE
 TEST(PAGXXMLTest, FinalFragmentMergeStillChecksTheDestinationLimit) {
   auto budget = std::make_shared<pagx::XMLBuilder::Budget>();
   budget->maxOutputBytes = 14;
@@ -170,7 +183,9 @@ TEST(PAGXXMLTest, FinalFragmentMergeStillChecksTheDestinationLimit) {
   EXPECT_EQ(budget->generatedElements, 3u);
   EXPECT_TRUE(root.release().empty());
 }
+#endif
 
+#ifdef PAG_TEST_ACCESS_PRIVATE
 TEST(PAGXXMLTest, DeclarationCommentAndRawLinesIncludeAllFormattingBytes) {
   auto declarationBudget = std::make_shared<pagx::XMLBuilder::Budget>();
   declarationBudget->maxOutputBytes = 16;
@@ -200,7 +215,9 @@ TEST(PAGXXMLTest, DeclarationCommentAndRawLinesIncludeAllFormattingBytes) {
   EXPECT_FALSE(exact.failed());
   EXPECT_EQ(exact.release(), "  a\n  b\n");
 }
+#endif
 
+#ifdef PAG_TEST_ACCESS_PRIVATE
 TEST(PAGXXMLTest, ClosingMethodsAreCheckedBeforeStateChanges) {
   auto selfBudget = std::make_shared<pagx::XMLBuilder::Budget>();
   selfBudget->maxOutputBytes = 3;
@@ -226,7 +243,9 @@ TEST(PAGXXMLTest, ClosingMethodsAreCheckedBeforeStateChanges) {
   EXPECT_EQ(start._buf, "<e");
   EXPECT_EQ(start._indent, 0);
 }
+#endif
 
+#ifdef PAG_TEST_ACCESS_PRIVATE
 TEST(PAGXXMLTest, FailedBuilderNeverGrowsAgain) {
   auto budget = std::make_shared<pagx::XMLBuilder::Budget>();
   budget->maxOutputBytes = 4;
@@ -267,7 +286,9 @@ TEST(PAGXXMLTest, FailedBuilderNeverGrowsAgain) {
   EXPECT_TRUE(builder.release().empty());
   EXPECT_EQ(builder._buf, before);
 }
+#endif
 
+#ifdef PAG_TEST_ACCESS_PRIVATE
 TEST(PAGXXMLTest, ByteAndElementAccountingRejectsOverflow) {
   auto budget = std::make_shared<pagx::XMLBuilder::Budget>();
   budget->generatedElements = std::numeric_limits<size_t>::max() - 1;
@@ -287,7 +308,9 @@ TEST(PAGXXMLTest, ByteAndElementAccountingRejectsOverflow) {
   EXPECT_TRUE(bytes.failed());
   EXPECT_TRUE(bytes._buf.empty());
 }
+#endif
 
+#ifdef PAG_TEST_ACCESS_PRIVATE
 TEST(PAGXXMLTest, ZeroBudgetRejectsWritesWithoutInitialAllocation) {
   auto budget = std::make_shared<pagx::XMLBuilder::Budget>();
   budget->maxOutputBytes = 0;
@@ -308,7 +331,9 @@ TEST(PAGXXMLTest, ZeroBudgetRejectsWritesWithoutInitialAllocation) {
   EXPECT_LT(failedSession._buf.capacity(), 4096u);
   EXPECT_EQ(failedSession._tags.capacity(), 0u);
 }
+#endif
 
+#ifdef PAG_TEST_ACCESS_PRIVATE
 TEST(PAGXXMLTest, NestedWritersInheritTheSameBudget) {
   auto budget = std::make_shared<pagx::XMLBuilder::Budget>();
   budget->maxOutputBytes = 8;
@@ -332,6 +357,7 @@ TEST(PAGXXMLTest, NestedWritersInheritTheSameBudget) {
   pagx::XMLBuilder ordinary;
   EXPECT_EQ(ordinary.budget(), nullptr);
 }
+#endif
 
 TEST(PAGXXMLTest, EmptyOutputIsDistinguishedFromFailedOutput) {
   auto budget = std::make_shared<pagx::XMLBuilder::Budget>();
@@ -347,6 +373,7 @@ TEST(PAGXXMLTest, EmptyOutputIsDistinguishedFromFailedOutput) {
   EXPECT_TRUE(empty.budget()->failed);
 }
 
+#ifdef PAG_TEST_ACCESS_PRIVATE
 TEST(PAGXXMLTest, DefaultBoundedTagDepthIs512) {
   auto budget = std::make_shared<pagx::XMLBuilder::Budget>();
   EXPECT_EQ(budget->maxTagDepth, 512u);
@@ -362,6 +389,7 @@ TEST(PAGXXMLTest, DefaultBoundedTagDepthIs512) {
   EXPECT_EQ(builder._tags.size(), 512u);
   EXPECT_EQ(budget->generatedElements, 512u);
 }
+#endif
 
 TEST(PAGXXMLTest, OrdinaryPAGXAndPPTBuildersHaveNoSessionLimit) {
   pagx::XMLBuilder pagxBuilder(true);

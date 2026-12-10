@@ -819,7 +819,7 @@ PAGX_TEST(PAGXPreparedSVGTest, PlacementFilteringAndFailureAreLatched) {
 PAGX_TEST(PAGXPreparedSVGTest, LocalXMLFailureLatchesTheSharedPreparedExportFailure) {
   auto op = PreparedSVGTestData::ShapeDraw();
   auto xmlBudget = std::make_shared<pagx::XMLBuilder::Budget>();
-  xmlBudget->maxOutputBytes = 100;
+  xmlBudget->maxOutputBytes = 10;
   auto budget = std::make_shared<pagx::SVGExportBudget>(pagx::SVGBudget{});
   pagx::XMLBuilder defs;
   pagx::XMLBuilder out(false, 2, 0, 0, xmlBudget);
