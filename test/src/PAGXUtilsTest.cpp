@@ -2945,7 +2945,9 @@ PAGX_TEST(PAGXUtilsTest, ModifierResolver_MergeDoesNotMutateAuthoredFill) {
   EXPECT_TRUE(foundEvenOddFill);
 }
 
-PAGX_TEST(PAGXUtilsTest, ModifierResolver_MergeIncludesGroupGeometry) {
+PAGX_TEST_PRIVATE(PAGXUtilsTest, ModifierResolver_MergeIncludesGroupGeometry) {
+  // clang-format off
+  PAG_PRIVATE_ACCESS(
   auto doc = pagx::PAGXDocument::Make(200, 200);
   auto* group = doc->makeNode<pagx::Group>();
   auto* first = doc->makeNode<pagx::Rectangle>();
@@ -2968,6 +2970,8 @@ PAGX_TEST(PAGXUtilsTest, ModifierResolver_MergeIncludesGroupGeometry) {
   auto bounds = static_cast<pagx::Path*>(resolved[0])->data->getBounds();
   EXPECT_GT(bounds.width, 100.0f);
   EXPECT_GT(bounds.height, 100.0f);
+      // clang-format on
+  )
 }
 
 // PathData bounds are conservative: quadratic/cubic control points participate even when the

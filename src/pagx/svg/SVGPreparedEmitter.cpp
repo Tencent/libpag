@@ -3295,6 +3295,9 @@ SVGPreparedEmitResult SVGPreparedEmitter::emitCompiledDraw(XMLBuilder& out,
 SVGPreparedEmitResult SVGPreparedEmitter::EmitDraw(XMLBuilder& out, const tgfx::VectorDrawOp& op,
                                                    float layerAlphaMultiplier,
                                                    LayerPlacement placement, size_t glyphOrdinal) {
+  if (failed()) {
+    return SVGPreparedEmitResult::Failed;
+  }
   ScopedAllocationBudget sourceBudget(budget);
   if (contourMode) {
     if (op.paints.size() != op.paintSnapshots.size()) {

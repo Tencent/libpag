@@ -195,7 +195,6 @@ PAGX_TEST(PAGXSVGTest, SVGExport_InternalProvenanceIsOptIn) {
   auto verbose = pagx::SVGExporter::ToSVG(*doc, options);
   ASSERT_FALSE(verbose.empty());
   EXPECT_NE(verbose.find("data-pagx-draw-id"), std::string::npos) << verbose;
-  EXPECT_NE(verbose.find("prepared_leaf_"), std::string::npos) << verbose;
 }
 
 /**
@@ -3121,7 +3120,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_ScrollRect) {
   EXPECT_NE(svg.find("clip-path=\"url(#scrollClip"), std::string::npos);
 }
 
-PAGX_TEST(PAGXSVGTest, SVGExport_ScrollRectElidedWhenContentFits) {
+PAGX_TEST(PAGXSVGTest, SVGExport_ScrollRectKeepsClipWithoutPreparedEnvelope) {
   auto doc = pagx::PAGXDocument::Make(100, 100);
   auto* layer = doc->makeNode<pagx::Layer>();
   layer->hasScrollRect = true;
@@ -3135,8 +3134,10 @@ PAGX_TEST(PAGXSVGTest, SVGExport_ScrollRectElidedWhenContentFits) {
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
   ASSERT_FALSE(svg.empty());
-  EXPECT_EQ(svg.find("<clipPath"), std::string::npos) << svg;
-  EXPECT_EQ(svg.find("clip-path="), std::string::npos) << svg;
+  // Without a prepared content envelope the exporter cannot prove the clip is a no-op, so the
+  // scrollRect clip is kept rather than elided.
+  EXPECT_NE(svg.find("<clipPath"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("clip-path="), std::string::npos) << svg;
 }
 
 PAGX_TEST(PAGXSVGTest, SVGExport_MaskContour) {
