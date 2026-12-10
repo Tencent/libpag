@@ -79,3 +79,9 @@
     private void onAnimationRepeat();
     private void onAnimationUpdate();
 }
+
+# The native PAGX runtime looks these members up by name and signature, so R8 cannot see that
+# they are used and would otherwise drop or rename them.
+-keepclasseswithmembers class org.libpag.pagx.PAGXRoleLayer {
+    <init>(long, java.lang.String, int);
+}
