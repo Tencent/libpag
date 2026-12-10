@@ -404,6 +404,16 @@ test('native text certifies pinned glyph identity and placement instead of brows
   }, { glyphCandidates: [{ ...candidate, fontSize: 20 }], nativeText: true });
 });
 
+test('fidelity text records whitespace glyphs without inventing a contour', function emptyGlyph() {
+  const space = glyphDraw({ id: 'run/glyph[3]/base', pathData: '', inkPathData: '', runIndex: 3,
+    runGlyphCount: 4, glyphId: 3 });
+  withSourceDOM([space], [], function skipped(result) {
+    assert.equal(result.sourceComplete, true);
+    assert.equal(result.sourceDraws.length, 1);
+    assert.equal(result.sourceDraws[0].certificate.method, 'empty-glyph');
+  });
+});
+
 test('the actual inspection path rejects changed serialization identity and painter order', function actualFailures() {
   const expected = draw();
   withSourceDOM([expected], [{ id: expected.id, pathData: expected.pathData }], function exact(result) {

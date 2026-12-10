@@ -1365,6 +1365,14 @@ function inspectSourceDraws(options) {
   }
   for (const draw of options.source.draws) {
     let element = byId.get(draw.id), glyphIndex = 0;
+    // A whitespace glyph paints no outline and a fidelity export emits no element for it. Mapping
+    // it onto the run's first glyph would compare an empty contour against that glyph's outline.
+    if (!element && draw.kind === 'glyph' && draw.pathData === '' && draw.inkPathData === '' &&
+        !options.nativeText) {
+      witnesses.push({ id: draw.id, kind: 'glyph', certificate: { passed: true, bound: 0,
+        method: 'empty-glyph' }, paintError: 0, strokeError: null, passed: true });
+      continue;
+    }
     if (!element && draw.kind === 'glyph') { element = byId.get(draw.runId); glyphIndex = draw.runIndex; }
     if (!element) { errors.push(`missing actual source draw ${draw.id}`); continue; }
     if (!covered.has(element)) sourceOrder.push(element);
