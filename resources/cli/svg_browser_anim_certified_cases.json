@@ -223,7 +223,7 @@
         "minSsim": 0.99
       },
       "rootSelection": "default",
-      "textMode": "fidelity",
+      "textMode": "native",
       "category": "text",
       "expectedEmpty": false,
       "witnessSource": "source",

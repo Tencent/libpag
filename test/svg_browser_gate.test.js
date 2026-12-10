@@ -172,6 +172,53 @@ test('AA band admits the antialiasing ramp while band-outside channels stay at 1
   assert.equal(beyondAaBand.maxChannelDeltaOutsideBand, 10);
 });
 
+test('a declared raster soft edge band excuses only the halo near the filtered ink edge', function softBandContract() {
+  const region = { x: 0, y: 0, width: 8, height: 8 };
+  const edge = [{ a: { x: 3.5, y: 0 }, b: { x: 3.5, y: 8 }, errorBound: 0 }];
+  const nearHalo = image();
+  pixel(nearHalo, 4, 4, [245, 245, 245, 255]);
+  const admitted = gate.compareRegion(image(), nearHalo, region, thresholds(), 'raster', false, edge, 2);
+  assert.equal(admitted.passed, true);
+  assert.equal(admitted.maxChannelDeltaOutsideBand, 0);
+  assert.equal(admitted.edgeBandWidth, 2.25);
+  assert.ok(admitted.pixelsInBand > 0);
+  assert.equal(admitted.softEdgePx, 2);
+  const strict = gate.compareRegion(image(), nearHalo, region, thresholds(), 'raster', false, edge, 0);
+  assert.equal(strict.passed, false);
+  assert.equal(strict.maxChannelDeltaOutsideBand, 10);
+  const farHalo = image();
+  pixel(farHalo, 7, 7, [245, 245, 245, 255]);
+  const rejected = gate.compareRegion(image(), farHalo, region, thresholds(), 'raster', false, edge, 2);
+  assert.equal(rejected.passed, false);
+  assert.equal(rejected.maxChannelDeltaOutsideBand, 10);
+  const widened = gate.compareRegion(image(), farHalo, region, thresholds(), 'raster', false, edge, 6);
+  assert.equal(widened.passed, true);
+  const nonRaster = gate.compareRegion(image(), nearHalo, region, thresholds(), 'geometry', false, edge, 2);
+  assert.equal(nonRaster.passed, false);
+  assert.equal(nonRaster.softEdgePx, 0);
+});
+
+test('soft edge bands are declared per case and limited to raster cases', function softBandCase() {
+  assert.equal(caseValue({ category: 'raster', softEdgePx: 28 }).softEdgePx, 28);
+  assert.equal(caseValue({ category: 'raster' }).softEdgePx, 0);
+  assert.throws(function geometryBand() { caseValue({ category: 'geometry', softEdgePx: 4 }); }, /raster/);
+  assert.throws(function negativeBand() { caseValue({ category: 'raster', softEdgePx: -1 }); }, /softEdgePx/);
+  assert.throws(function excessiveBand() { caseValue({ category: 'raster', softEdgePx: 257 }); }, /softEdgePx/);
+});
+
+test('system-font text cases are native while embedded faces stay fidelity', function textModeContract() {
+  function loadCase(file, id) {
+    const metadata = JSON.parse(fs.readFileSync(path.join(root, file), 'utf8'));
+    return metadata.cases.find(function sameId(value) { return value.id === id; });
+  }
+  assert.equal(loadCase('resources/cli/svg_browser_anim_certified_cases.json', 'text-certified').textMode, 'native');
+  assert.equal(loadCase('resources/cli/svg_browser_anim_matrix_cases.json', 'anim-text-matrix').textMode, 'native');
+  assert.equal(loadCase('resources/cli/svg_browser_text_case.json', 'text-embedded-anim').textMode, 'fidelity');
+  const shadow = loadCase('resources/cli/svg_browser_anim_matrix_cases.json', 'anim-shadow-matrix');
+  assert.equal(shadow.category, 'raster');
+  assert.ok(shadow.softEdgePx >= 27);
+});
+
 test('a nonempty unwitnessed case fails even for byte-identical screenshots', function missingWitness() {
   const reference = image(), actual = image();
   pixel(reference, 3, 3, [0, 0, 0, 255]);

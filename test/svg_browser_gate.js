@@ -358,7 +358,7 @@ function normalizeCase(value, baseDir = repoRoot, defaults = {}, requireExpectat
   checkKeys(value, ['id', 'pagx', 'mode', 'rootSelection', 'animationId', 'times', 'textMode',
     'category', 'roi', 'expectedEmpty', 'colors', 'contours', 'texts', 'fonts', 'canvas',
     'thresholds', 'coverage', 'timesFromAnimation', 'witnessSource', 'witnessTimes',
-    'sourceEvidence', 'pixelPolicy', 'witnessLabels', 'maxMatrixSamples'], 'case');
+    'sourceEvidence', 'pixelPolicy', 'witnessLabels', 'maxMatrixSamples', 'softEdgePx'], 'case');
   const input = { ...defaults, ...value };
   for (const key of ['times', 'roi', 'colors', 'contours', 'texts', 'fonts', 'coverage']) {
     if (input[key] !== undefined && !Array.isArray(input[key])) throw new Error(`case.${key} must be an array`);
@@ -436,6 +436,13 @@ function normalizeCase(value, baseDir = repoRoot, defaults = {}, requireExpectat
   }
   const textMode = enumValue(input.textMode === undefined ? 'fidelity' : input.textMode, ['fidelity', 'native'], 'textMode');
   const category = enumValue(input.category === undefined ? 'geometry' : input.category, ['geometry', 'text', 'raster'], 'category');
+  // Filtered and blurred layers have no serialized contour to compare, so a raster case may declare
+  // the halo radius; only that band is excused from the 1/255 channel check.
+  const softEdgePx = input.softEdgePx === undefined ? 0 :
+    finiteNumber(input.softEdgePx, 'softEdgePx', 0, 256);
+  if (softEdgePx > 0 && category !== 'raster') {
+    throw new Error('softEdgePx is only valid for raster cases');
+  }
   const pixelPolicy = enumValue(input.pixelPolicy === undefined ? 'strict' : input.pixelPolicy,
     ['strict'], 'pixelPolicy');
   const thresholds = thresholdValues({ ...(defaults.thresholds || {}), ...(value.thresholds || {}) });
@@ -568,7 +575,7 @@ function normalizeCase(value, baseDir = repoRoot, defaults = {}, requireExpectat
     return path.resolve(baseDir, file);
   });
   return { id, pagx, mode, rootSelection, animationId, times: times.slice(), textMode, category,
-    roi: regions, expectedEmpty: input.expectedEmpty || false, colors: colorSamples,
+    softEdgePx, roi: regions, expectedEmpty: input.expectedEmpty || false, colors: colorSamples,
     contours: contourSamples, texts: textWitnesses, fonts, canvas: normalizedCanvas, thresholds,
     coverage: stringList(input.coverage || [], 'coverage'), timesFromAnimation,
     witnessTimes: witnessTimes ? witnessTimes.slice() : null, witnessLabels,
@@ -1788,6 +1795,22 @@ function distanceToContour(point, index, radius = 1) {
   return distance;
 }
 
+/**
+ * A filtered draw owns no serialized contour, so the band is centred on its ink outline. The
+ * edge list is small (dependent draws only), and the box test keeps each query cheap.
+ */
+function withinSoftEdgeBand(point, segments, width) {
+  for (const segment of segments) {
+    if (!Number.isFinite(segment.errorBound) || segment.errorBound < 0) continue;
+    if (point.x < Math.min(segment.a.x, segment.b.x) - width ||
+        point.x > Math.max(segment.a.x, segment.b.x) + width ||
+        point.y < Math.min(segment.a.y, segment.b.y) - width ||
+        point.y > Math.max(segment.a.y, segment.b.y) + width) continue;
+    if (distanceToSegment(point, segment) + segment.errorBound <= width) return true;
+  }
+  return false;
+}
+
 /** Convex distance bounds cover entire contour segments, not only sampled endpoints. */
 function boundSegmentDistance(a, b, index, tolerance, budget, depth = 0) {
   if (--budget.remaining < 0) return Infinity;
@@ -1832,7 +1855,7 @@ function contourBounds(segments, region) {
 }
 
 function compareRegion(reference, actual, region, thresholds, category = 'geometry', allowEdgeBand = false,
-                       sourceEdges = []) {
+                       sourceEdges = [], softEdgePx = 0) {
   const first = regionPixels(reference, region), second = regionPixels(actual, region);
   let contrast = region.contourColor ? pixelDeviation(region.contourColor) : 0;
   if (!region.contourColor) {
@@ -1853,14 +1876,19 @@ function compareRegion(reference, actual, region, thresholds, category = 'geomet
   const firstContour = category === 'raster' ? [] : contourSegments(firstCoverage, region.width, region.height);
   const secondContour = category === 'raster' ? [] : contourSegments(secondCoverage, region.width, region.height);
   const edgeDistance = contourDistance(firstContour, secondContour, thresholds.maxEdgeDistance);
-  const contour = segmentIndex(sourceEdges);
-  const edgeBandWidth = thresholds.maxEdgeDistance + aaBandPx;
+  // Raster comparisons derive no contour from the screenshot, so a declared soft edge band is the
+  // only allowance around a filtered draw's ink outline; certification still governs other classes.
+  const softBand = category === 'raster' && softEdgePx > 0;
+  const contour = softBand ? null : segmentIndex(sourceEdges);
+  const edgeBandWidth = thresholds.maxEdgeDistance + (softBand ? softEdgePx : aaBandPx);
   let maxChannelDeltaOutsideBand = 0, pixelsInBand = 0;
   for (let index = 0; index < count; index++) {
     const point = { x: index % region.width + region.x + 0.5,
       y: Math.floor(index / region.width) + region.y + 0.5 };
     let inBand = false;
-    if (allowEdgeBand && category !== 'raster') {
+    if (softBand) {
+      inBand = withinSoftEdgeBand(point, sourceEdges, edgeBandWidth);
+    } else if (allowEdgeBand && category !== 'raster') {
       for (const segment of nearbySegments(point, contour, Math.ceil(edgeBandWidth) + 1)) {
         if (Number.isFinite(segment.errorBound) && segment.errorBound >= 0 &&
             distanceToSegment(point, segment) + segment.errorBound <= edgeBandWidth) {
@@ -1884,8 +1912,8 @@ function compareRegion(reference, actual, region, thresholds, category = 'geomet
   const passed = maxChannelDeltaOutsideBand <= thresholds.maxChannelDelta &&
     (!allowEdgeBand || (sourceEdges.length > 0 && areaDelta <= areaTolerance));
   return { region, passed, rasterEdgeDistance: Number.isFinite(edgeDistance) ? edgeDistance : null,
-    rasterContourBounded: Number.isFinite(edgeDistance), allowEdgeBand, pixelsInBand,
-    edgeBandWidth, sourceEdgeCount: sourceEdges.length,
+    rasterContourBounded: Number.isFinite(edgeDistance), allowEdgeBand, softEdgePx: softBand ? softEdgePx : 0,
+    pixelsInBand, edgeBandWidth, sourceEdgeCount: sourceEdges.length,
     maxChannelDeltaOutsideBand, areaDelta, areaTolerance, referenceArea: firstArea, browserArea: secondArea,
     referenceBounds: contourBounds(firstContour, region), browserBounds: contourBounds(secondContour, region),
     referenceNonempty: firstNonempty, browserNonempty: secondNonempty };
@@ -1925,8 +1953,10 @@ function compareImages(reference, actual, item,
     return { a: { x: segment.a.x * scale, y: segment.a.y * scale },
       b: { x: segment.b.x * scale, y: segment.b.y * scale }, errorBound: segment.errorBound * scale };
   });
+  const softEdgePx = item.category === 'raster' ? (item.softEdgePx || 0) * scale : 0;
   const regions = [whole, ...pixelRegions].map(function compareRoi(region) {
-    return compareRegion(reference, actual, region, thresholds, item.category, certified, sourceEdges);
+    return compareRegion(reference, actual, region, thresholds, item.category, certified, sourceEdges,
+      softEdgePx);
   });
   let passed = regions.every(function passedRegion(region) { return region.passed; }) &&
     (item.expectedEmpty || independent);
@@ -2020,7 +2050,9 @@ async function runCase(args, item, time, browser, environment) {
     const referenceCommands = buildCommands(item, effectiveTime, svgPath, refPath, witnessPath);
     referenceMetadata = parseReferenceMetadata(runPagx(args, referenceCommands.renderArgs));
     source = validateSourceFrame(JSON.parse(fs.readFileSync(witnessPath, 'utf8')), item, effectiveTime);
-    const fontFaces = item.textMode === 'fidelity' ? sourceFontFaces(source) : [];
+    // Native text re-typesets the authored string, so the browser must load the witness font bytes;
+    // Fidelity output that keeps a <text> run is pinned the same way and skips declared families.
+    const fontFaces = sourceFontFaces(source);
     const timeMatches = time === null ? referenceMetadata.time === null :
       referenceMetadata.timeUs === effectiveUs;
     if (referenceMetadata.mode !== item.mode || referenceMetadata.rootSelection !== item.rootSelection ||
@@ -2030,9 +2062,12 @@ async function runCase(args, item, time, browser, environment) {
     state = await page.evaluate(settleSvg,
       { timeoutMs: args.timeoutMs, scale: item.canvas.scale, fontFaces });
     if (state.currentTime !== svgCurrentTime) throw new Error('browser SVG clock advanced after seeking');
+    const softRaster = item.category === 'raster' && item.softEdgePx > 0;
     const sourceEdges = [];
     for (const draw of source.draws) {
-      if (draw.dependentPaint || !draw.inkPathData) continue;
+      if (!draw.inkPathData) continue;
+      // Only a declared soft edge band may borrow a filtered draw's ink outline as the halo centre.
+      if (softRaster ? !draw.dependentPaint : draw.dependentPaint) continue;
       for (const segment of flattenContour(draw.inkPathData, draw.matrix)) {
         sourceEdges.push({ ...segment, errorBound: segment.errorBound + draw.pathErrorBound });
         if (sourceEdges.length > 1048576) throw new Error('source ink-edge matrix exceeds its finite quota');

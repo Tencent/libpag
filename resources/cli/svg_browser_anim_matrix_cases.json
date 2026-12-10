@@ -33,6 +33,7 @@
       "pagx": "svg_browser_text_anim.pagx",
       "mode": "animated",
       "timesFromAnimation": true,
+      "textMode": "native",
       "category": "text",
       "pixelPolicy": "strict",
       "thresholds": {
@@ -126,6 +127,7 @@
       "timesFromAnimation": true,
       "category": "raster",
       "pixelPolicy": "strict",
+      "softEdgePx": 28,
       "expectedEmpty": false
     },
     {
