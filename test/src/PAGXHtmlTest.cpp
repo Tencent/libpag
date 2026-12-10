@@ -4138,13 +4138,16 @@ CLI_TEST(PAGXHtmlTest, ExportWarningsForwardedThroughAllEntryPoints) {
   auto* color = doc->makeNode<pagx::SolidColor>();
   color->color = {0.2f, 0.4f, 0.8f, 1.0f};
   fill->color = color;
-  auto* texture = doc->makeNode<pagx::TextureFilter>();
+  auto* texture = doc->makeNode<pagx::TextureFilter>("texture-warning");
   texture->sizeX = 8;
   texture->sizeY = 8;
   texture->radius = 4;
   layer->contents = {rect, fill};
   layer->filters = {texture};
   doc->layers = {layer};
+  auto* animation = AddTestAnimation(doc, "texture-animation");
+  auto* object = AddTestAnimationObject(doc, animation, "texture-warning");
+  AddTestFloatChannel(doc, object, "sizeX", 16);
 
   pagx::HTMLExportOptions options;
   options.bakeUnsupported = false;
@@ -4152,6 +4155,11 @@ CLI_TEST(PAGXHtmlTest, ExportWarningsForwardedThroughAllEntryPoints) {
   std::error_code ec;
   std::filesystem::remove_all(root, ec);
   ASSERT_FALSE(ec);
+  auto hasWarning = [](const std::vector<std::string>& warnings, const std::string& text) {
+    return std::any_of(warnings.begin(), warnings.end(), [&](const std::string& warning) {
+      return warning.find(text) != std::string::npos;
+    });
+  };
 
   std::vector<std::string> htmlWarnings;
   auto html = pagx::HTMLExporter::ToHTML(*doc, root + "/assets", pagx::HTMLOutputMode::Fragment,
@@ -4177,21 +4185,24 @@ CLI_TEST(PAGXHtmlTest, ExportWarningsForwardedThroughAllEntryPoints) {
       pagx::HTMLExporter::ToHTML(*doc, root + "/animated-assets", pagx::HTMLOutputMode::Fragment,
                                  options, true, nullptr, &animatedHtmlWarnings);
   ASSERT_FALSE(animatedHtml.empty());
-  ASSERT_EQ(animatedHtmlWarnings.size(), 1u);
-  EXPECT_NE(animatedHtmlWarnings[0].find("TextureFilter"), std::string::npos);
+  ASSERT_EQ(animatedHtmlWarnings.size(), 2u);
+  EXPECT_TRUE(hasWarning(animatedHtmlWarnings, "TextureFilter"));
+  EXPECT_TRUE(hasWarning(animatedHtmlWarnings, "cannot drive target 'texture-warning'"));
 
   std::vector<std::string> animatedDataWarnings;
   auto animatedData =
       pagx::HTMLExporter::ToData(*doc, options, true, nullptr, &animatedDataWarnings);
   ASSERT_NE(animatedData, nullptr);
-  ASSERT_EQ(animatedDataWarnings.size(), 1u);
-  EXPECT_NE(animatedDataWarnings[0].find("TextureFilter"), std::string::npos);
+  ASSERT_EQ(animatedDataWarnings.size(), 2u);
+  EXPECT_TRUE(hasWarning(animatedDataWarnings, "TextureFilter"));
+  EXPECT_TRUE(hasWarning(animatedDataWarnings, "cannot drive target 'texture-warning'"));
 
   std::vector<std::string> animatedFileWarnings;
   ASSERT_TRUE(pagx::HTMLExporter::ToFile(*doc, root + "/export-animated.html", options, true,
                                          nullptr, &animatedFileWarnings));
-  ASSERT_EQ(animatedFileWarnings.size(), 1u);
-  EXPECT_NE(animatedFileWarnings[0].find("TextureFilter"), std::string::npos);
+  ASSERT_EQ(animatedFileWarnings.size(), 2u);
+  EXPECT_TRUE(hasWarning(animatedFileWarnings, "TextureFilter"));
+  EXPECT_TRUE(hasWarning(animatedFileWarnings, "cannot drive target 'texture-warning'"));
 }
 
 // =============================================================================

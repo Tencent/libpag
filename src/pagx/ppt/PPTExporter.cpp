@@ -692,7 +692,7 @@ bool PPTWriter::rasterizeLayerAsPicture(XMLBuilder& out, const Layer* layer,
     return true;
   }
   // RasterUtils allocates ceil(bounds * rasterScale) pixels. Keep the picture frame on the same
-  // integer logical bounds so PowerPoint does not resample the PNG across a fractional edge.
+  // integer logical bounds so the consumer does not resample the PNG across a fractional edge.
   bounds.roundOut();
 
   auto pixelScale = _rasterScale;
