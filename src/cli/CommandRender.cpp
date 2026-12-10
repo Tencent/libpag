@@ -1323,7 +1323,10 @@ static tgfx::Bitmap RenderCore(const RenderOptions& options, bool* metadataWritt
   if (document == nullptr) {
     return {};
   }
-  FontConfig fontConfig = {};
+  // Start from the document's own font config, matching `pagx export`; replacing it with an empty
+  // config discards fonts recorded at import time and makes text layout/reshape fail in the
+  // reference render even though the SVG export succeeded.
+  FontConfig fontConfig = document->fontConfig();
   if (!LoadFontConfig(&fontConfig, options.fontFiles, options.fallbacks, "pagx render")) {
     return {};
   }

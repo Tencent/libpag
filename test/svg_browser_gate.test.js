@@ -3,6 +3,8 @@
 
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
+const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const gate = require('./svg_browser_gate');
@@ -204,6 +206,41 @@ test('source metadata validates root canvas color font resource identities and e
   }, /color space/);
   assert.throws(function wrongFontSupply() { gate.validateSourceFrame(frame({ fonts: ['host-font.ttf'] }), item, null); }, /font list/);
   assert.throws(function duplicateDraw() { gate.validateSourceFrame(frame({ draws: [draw(), draw()] }), item, null); }, /duplicate actual/);
+});
+
+test('the browser SMIL clock truncation drives the reference microsecond exactly', function browserClock() {
+  assert.equal(gate.effectiveMicroseconds(null, 0), 0);
+  assert.equal(gate.effectiveMicroseconds(1.25, 1.25), 1250000);
+  // Chromium keeps 1.25s for a requested 1.250001s: float narrowing truncates the extra microsecond.
+  assert.equal(gate.effectiveMicroseconds(1.250001, 1.25), 1250000);
+  // 1.2500011s reaches 1250001us internally; getCurrentTime() only exposes the float32 projection.
+  assert.equal(gate.effectiveMicroseconds(1.2500011, Math.fround(1250001 / 1e6)), 1250001);
+  assert.throws(function unprojectedClock() {
+    gate.effectiveMicroseconds(15.000001, 15.000001);
+  }, /does not match/);
+  assert.throws(function negativeTime() { gate.effectiveMicroseconds(-1, 0); }, /microsecond/);
+});
+
+test('report surfaces the svg clock, source witness failures and command stderr', function reportDetails() {
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'svg-gate-report-'));
+  try {
+    gate.writeMarkdownReport({ passed: false, witnessSources: { source: 0, missing: 2 }, cases: [],
+      results: [
+        { case: { id: 'clock-sample' }, time: 1.25, effectiveUs: 1250000, svgCurrentTime: 1.25,
+          witnessSource: 'missing', sourceWitness: { failed: ['missing actual source draw'] },
+          metrics: { pixelDiffRatio: 0, meanRgbDelta: 0, ssim: 1 },
+          checks: { failureReason: 'witness source correspondence failed' },
+          failureReason: 'witness source correspondence failed', passed: false },
+        { case: { id: 'failed-command' }, time: 0, witnessSource: 'missing', passed: false,
+          error: 'Command failed: pagx render', stderr: 'pagx render: error: font reshape failed' },
+      ] }, outDir);
+    const report = fs.readFileSync(path.join(outDir, 'report.md'), 'utf8');
+    assert.match(report, /1\.25 \(1250000us\)/);
+    assert.match(report, /sourceWitness: missing actual source draw/);
+    assert.match(report, /stderr: pagx render: error: font reshape failed/);
+  } finally {
+    fs.rmSync(outDir, { recursive: true, force: true });
+  }
 });
 
 test('export and source render receive identical supplied font files and selected roots', function cliFontProtocol() {

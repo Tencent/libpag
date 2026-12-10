@@ -1047,6 +1047,38 @@ function freezeAtDocumentReady() {
   document.addEventListener('DOMContentLoaded', freezeSvg, { once: true });
 }
 
+/**
+ * Seeks the exported SVG to the requested sample time and reports the clock the browser actually
+ * kept. Chromium narrows setCurrentTime() to float seconds and truncates the result to whole
+ * microseconds, so the requested time and the animated time can differ by a microsecond.
+ */
+function seekSvgTime(options) {
+  const svg = document.querySelector('svg');
+  if (!svg) throw new Error('export did not produce an SVG root');
+  svg.pauseAnimations();
+  svg.setCurrentTime(options.time);
+  return { currentTime: svg.getCurrentTime() };
+}
+
+/**
+ * Recovers the exact microsecond the browser seeks to. getCurrentTime() returns a lossy float32,
+ * so inverting it (floor or round of currentTime * 1e6) is off by a microsecond for ordinary
+ * sample times; apply the same float-narrowing and microsecond truncation to the requested time
+ * and verify the browser clock projects back onto it.
+ */
+function effectiveMicroseconds(requestedTime, currentTime) {
+  const requested = requestedTime === null ? 0 : requestedTime;
+  const effectiveUs = Math.floor(Math.fround(requested) * 1e6);
+  if (!Number.isSafeInteger(effectiveUs) || effectiveUs < 0) {
+    throw new Error('requested SVG time is not a finite non-negative microsecond count');
+  }
+  if (typeof currentTime !== 'number' || !Number.isFinite(currentTime) ||
+      Math.fround(effectiveUs / 1e6) !== currentTime) {
+    throw new Error(`browser SVG clock ${currentTime} does not match ${effectiveUs}us after truncation`);
+  }
+  return effectiveUs;
+}
+
 async function settleSvg(options) {
   const svg = document.querySelector('svg');
   if (!svg) throw new Error('export did not produce an SVG root');
@@ -1132,7 +1164,7 @@ async function settleSvg(options) {
     fonts.push({ family: face.family, style: face.style, weight: face.weight, status: face.status });
   }
   svg.pauseAnimations();
-  svg.setCurrentTime(options.time === null ? 0 : options.time);
+  if (options.seekTime !== undefined) svg.setCurrentTime(options.seekTime);
   await new Promise(function firstPaint(resolve) { requestAnimationFrame(resolve); });
   await new Promise(function secondPaint(resolve) { requestAnimationFrame(resolve); });
   const rect = svg.getBoundingClientRect();
@@ -1165,7 +1197,8 @@ async function settleSvg(options) {
   const colorContext = colorCanvas.getContext('2d', { colorSpace: 'srgb' });
   const gl = document.createElementNS('http://www.w3.org/1999/xhtml', 'canvas').getContext('webgl');
   const debug = gl && gl.getExtension('WEBGL_debug_renderer_info');
-  return { box: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+  return { currentTime: svg.getCurrentTime(),
+    box: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
     resources, fonts, fontRules, fontSources, localFontSources,
     deviceScaleFactor: devicePixelRatio,
     canvasColorAttributes: colorContext.getContextAttributes(),
@@ -1953,15 +1986,6 @@ async function runCase(args, item, time, browser, environment) {
   const witnessPath = path.join(args.outDir, `${stem}.source.json`);
   const commands = buildCommands(item, time, svgPath, refPath, witnessPath);
   runPagx(args, commands.exportArgs);
-  const referenceMetadata = parseReferenceMetadata(runPagx(args, commands.renderArgs));
-  const source = validateSourceFrame(JSON.parse(fs.readFileSync(witnessPath, 'utf8')), item, time);
-  const fontFaces = item.textMode === 'fidelity' ? sourceFontFaces(source) : [];
-  const timeMatches = time === null ? referenceMetadata.time === null :
-    referenceMetadata.timeUs === Math.round(time * 1e6);
-  if (referenceMetadata.mode !== item.mode || referenceMetadata.rootSelection !== item.rootSelection ||
-      !timeMatches || (item.rootSelection === 'named' && referenceMetadata.animationId !== item.animationId)) {
-    throw new Error('SVG reference mode root selection or time does not match the exported case');
-  }
   // Witnesses pinned to specific sample times are only compared there; other samples still run the
   // full raster comparison and record that no direct witness was applied.
   const witnessActive = !item.witnessTimes || item.witnessTimes.some(function witnessTime(value) {
@@ -1972,6 +1996,10 @@ async function runCase(args, item, time, browser, environment) {
   const page = await browser.newPage({ viewport: { width: 1400, height: 900 }, deviceScaleFactor: 1, colorScheme: 'light' });
   page.setDefaultTimeout(args.timeoutMs);
   let state;
+  let source = null;
+  let referenceMetadata = null;
+  let effectiveUs = null;
+  let svgCurrentTime = null;
   try {
     await page.route(/^https?:\/\//, rejectExternalResource);
     await page.addInitScript(freezeAtDocumentReady);
@@ -1982,8 +2010,26 @@ async function runCase(args, item, time, browser, environment) {
     }).join(';\n') + ';globalThis.svgGateFlattenContour=flattenContour;' +
       'globalThis.svgGateCertifySegmentContours=certifySegmentContours;' });
     await page.goto(pathToFileURL(svgPath).href, { waitUntil: 'domcontentloaded', timeout: args.timeoutMs });
+    // The reference frame must be rendered at the microsecond the browser actually holds after
+    // setCurrentTime() truncates the requested sample, or the source witness and the SVG frame
+    // describe different key-boundary neighbours.
+    const seek = await page.evaluate(seekSvgTime, { time: time === null ? 0 : time });
+    svgCurrentTime = seek.currentTime;
+    effectiveUs = effectiveMicroseconds(time, svgCurrentTime);
+    const effectiveTime = effectiveUs / 1e6;
+    const referenceCommands = buildCommands(item, effectiveTime, svgPath, refPath, witnessPath);
+    referenceMetadata = parseReferenceMetadata(runPagx(args, referenceCommands.renderArgs));
+    source = validateSourceFrame(JSON.parse(fs.readFileSync(witnessPath, 'utf8')), item, effectiveTime);
+    const fontFaces = item.textMode === 'fidelity' ? sourceFontFaces(source) : [];
+    const timeMatches = time === null ? referenceMetadata.time === null :
+      referenceMetadata.timeUs === effectiveUs;
+    if (referenceMetadata.mode !== item.mode || referenceMetadata.rootSelection !== item.rootSelection ||
+        !timeMatches || (item.rootSelection === 'named' && referenceMetadata.animationId !== item.animationId)) {
+      throw new Error('SVG reference mode root selection or time does not match the exported case');
+    }
     state = await page.evaluate(settleSvg,
-      { time: referenceMetadata.time, timeoutMs: args.timeoutMs, scale: item.canvas.scale, fontFaces });
+      { timeoutMs: args.timeoutMs, scale: item.canvas.scale, fontFaces });
+    if (state.currentTime !== svgCurrentTime) throw new Error('browser SVG clock advanced after seeking');
     const sourceEdges = [];
     for (const draw of source.draws) {
       if (draw.dependentPaint || !draw.inkPathData) continue;
@@ -2045,9 +2091,11 @@ async function runCase(args, item, time, browser, environment) {
   const fontRules = state.fontRules.map(function fontRuleHash(rule) { return { sha256: hashBytes(rule), bytes: Buffer.byteLength(rule) }; });
   const witnessSource = sourceWitness.passed ? 'source' : 'missing';
   const sourceFailure = !sourceWitness.passed;
-  const result = { case: item, time, witnessSource, witnessActive, sourceWitness,
+  const result = { case: item, time, effectiveUs, svgCurrentTime, witnessSource, witnessActive, sourceWitness,
     svg: svgPath, browserScreenshot: shotPath, reference: refPath,
-    diff: diffPath, commands, environment: { ...environment, reference: referenceMetadata, declaredFonts,
+    diff: diffPath, commands: { exportArgs: commands.exportArgs,
+      renderArgs: buildCommands(item, effectiveUs / 1e6, svgPath, refPath, witnessPath).renderArgs },
+    environment: { ...environment, reference: referenceMetadata, declaredFonts,
       browserFonts: state.fonts, browserFontResources, embeddedFontRules: fontRules, resources, browserGpu: state.browserGpu,
       viewport: { width: 1400, height: 900 }, canvas: { ...item.canvas,
         logicalWidth: state.box.width / item.canvas.scale, logicalHeight: state.box.height / item.canvas.scale,
@@ -2078,23 +2126,33 @@ function sampleLabels(item, time) {
  * Human-readable report for CI artifacts: one row per (case, time) with the witness origin, the
  * time-matrix category and the measured pixel metrics, so a diff can be read without the JSON.
  */
+function oneLine(value) {
+  return String(value).replace(/\s+/g, ' ').trim().replace(/\|/g, '\\|');
+}
+
 function writeMarkdownReport(summary, outDir) {
   const lines = ['# SVG browser gate', '',
     `passed: ${summary.passed}`, ''];
   const sources = summary.witnessSources;
   lines.push(`witnessSources: source=${sources.source} missing=${sources.missing}`, '');
-  lines.push('| case | time | matrix labels | witnessSource | pixelDiff | meanRgbDelta | ssim | passed | failure |');
-  lines.push('|---|---|---|---|---|---|---|---|---|');
+  lines.push('| case | time | svgTime | matrix labels | witnessSource | pixelDiff | meanRgbDelta | ssim | passed | failure |');
+  lines.push('|---|---|---|---|---|---|---|---|---|---|');
   for (const result of summary.results) {
+    const svgTime = result.svgCurrentTime === undefined ? '' :
+      `${result.svgCurrentTime} (${result.effectiveUs}us)`;
     if (result.error) {
-      lines.push(`| ${result.case.id} | ${result.time} | | | | | | false | ${result.error.replace(/\|/g, '\\|')} |`);
+      const detail = result.stderr ? `${result.error} stderr: ${result.stderr}` : result.error;
+      lines.push(`| ${result.case.id} | ${result.time} | ${svgTime} | | | | | | false | ${oneLine(detail)} |`);
       continue;
     }
     const metrics = result.metrics || {};
-    const failure = result.failureReason || result.checks.failureReason || '';
-    lines.push(`| ${result.case.id} | ${result.time} | ${sampleLabels(result.case, result.time).join(' ')} | ` +
+    const witnessFailures = result.sourceWitness && Array.isArray(result.sourceWitness.failed) ?
+      result.sourceWitness.failed : [];
+    const failure = [result.failureReason || result.checks.failureReason || '',
+      witnessFailures.length ? `sourceWitness: ${witnessFailures.join('; ')}` : ''].filter(Boolean).join('; ');
+    lines.push(`| ${result.case.id} | ${result.time} | ${svgTime} | ${sampleLabels(result.case, result.time).join(' ')} | ` +
       `${result.witnessSource} | ${metrics.pixelDiffRatio} | ${metrics.meanRgbDelta} | ${metrics.ssim} | ` +
-      `${result.passed} | ${failure.replace(/\|/g, '\\|')} |`);
+      `${result.passed} | ${oneLine(failure)} |`);
   }
   lines.push('', '## time matrices', '');
   for (const item of summary.cases) {
@@ -2175,8 +2233,12 @@ async function main() {
   writeMarkdownReport(summary, args.outDir);
   console.log(JSON.stringify({ version: 1, passed: summary.passed, witnessSources,
     timeMatrix: summary.timeMatrix, results: results.map(function brief(result) {
-      return { case: result.case.id, time: result.time, witnessSource: result.witnessSource,
-        passed: result.passed, error: result.error,
+      return { case: result.case.id, time: result.time,
+        svgCurrentTime: result.svgCurrentTime, effectiveUs: result.effectiveUs,
+        witnessSource: result.witnessSource,
+        sourceWitnessFailed: result.sourceWitness && Array.isArray(result.sourceWitness.failed) &&
+          result.sourceWitness.failed.length ? result.sourceWitness.failed : undefined,
+        passed: result.passed, error: result.error, stderr: result.stderr,
         failureReason: result.failureReason || (result.checks ? result.checks.failureReason : null) };
     }) }, null, 2));
   return status;
@@ -2185,7 +2247,8 @@ async function main() {
 module.exports = { parseArgs, normalizeCase, loadCases, buildCommands, parseReferenceMetadata,
   compareRegion, compareImages, certifyArcContour, certifySegmentContours, flattenContour,
   contourDistance, contourSegments, animationMetadata, animationTimeMatrix, clockContentTime,
-  validateSourceFrame, inspectSourceDraws, inspectSvgGeometry };
+  validateSourceFrame, inspectSourceDraws, inspectSvgGeometry, effectiveMicroseconds,
+  writeMarkdownReport };
 if (require.main === module) {
   main().then(function finished(status) { process.exitCode = status; }, function failed(error) {
     console.error('svg_browser_gate: ' + error.message);
