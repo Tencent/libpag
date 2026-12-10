@@ -3,6 +3,8 @@ plugins {
     id 'org.jetbrains.kotlin.android'
     id 'org.jetbrains.kotlin.plugin.compose'
     id 'maven-publish'
+    id 'signing'
+    id 'org.jreleaser' version '1.19.0'
 }
 
 project.group = 'com.tencent.tav'
@@ -100,6 +102,52 @@ publishing {
         maven {
             name = 'staging'
             url = layout.buildDirectory.dir('staging-deploy')
+        }
+    }
+}
+
+signing {
+    // Completely disable Gradle signing - JReleaser will handle all signing
+    required { false }
+}
+
+jreleaser {
+    gitRootSearch = true
+
+    project{
+        description = "The Jetpack Compose wrapper that displays a PAGX island in a composable."
+        copyright = "Copyright © 2025 Tencent. All rights reserved."
+    }
+
+    release {
+        github {
+            enabled = true
+            skipTag = true
+            skipRelease = true
+        }
+    }
+
+    signing {
+        active = 'ALWAYS'
+        armored = true
+    }
+
+    deploy {
+        maven {
+            mavenCentral {
+                    sonatype {
+                    active = "ALWAYS"
+                    url = "https://central.sonatype.com/api/v1/publisher"
+                    stagingRepository(layout.buildDirectory.dir("staging-deploy").get().toString())
+                    setAuthorization("Basic")
+                    applyMavenCentralRules = false // Wait for fix: https://github.com/kordamp/pomchecker/issues/21
+                    sign = true
+                    checksums = true
+                    sourceJar = true
+                    javadocJar = true
+                    retryDelay = 60
+                }
+            }
         }
     }
 }
