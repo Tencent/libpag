@@ -5344,7 +5344,10 @@ bool SVGAnimationWriter::AppendRefinedShapeInterval(const SVGShapeBakeContext& c
       error = std::max(error, std::sqrt(dx * dx + dy * dy));
     }
   }
-  if (stable && error <= _budget.tolerance) {
+  // The refined values are path coordinates, so the position tolerance decides whether a linear
+  // blend between two baked frames is exact; the stricter scalar tolerance would over-subdivide
+  // every frame of a sampled geometry track.
+  if (stable && error <= _positionTolerance) {
     return true;
   }
   if (static_cast<size_t>(depth + 1) > _budget.maxDepth ||
@@ -5588,6 +5591,28 @@ bool SVGAnimationWriter::BuildSampledShapeDataTrack(
                 "' use bezier easing; the d track is sampled linearly.");
   }
   bool topologySensitive = !animatedTrims.empty() || !animatedCorners.empty();
+  // A static TrimPath/RoundCorner still makes the emitted `d` a non-linear function of an animated
+  // source geometry: the modifier re-parameterizes the path, so the linear blend of the source keys
+  // is not the source frame. Such a scope needs the topology probe and midpoint certificate below,
+  // but not the every-frame partition reserved for an animated modifier parameter.
+  bool staticOutlineModifier = false;
+  for (const auto* element : scope) {
+    if (element == nullptr) {
+      continue;
+    }
+    if (element->nodeType() == NodeType::TrimPath) {
+      auto* trim = static_cast<const TrimPath*>(element);
+      staticOutlineModifier =
+          std::find(animatedTrims.begin(), animatedTrims.end(), trim) == animatedTrims.end();
+    } else if (element->nodeType() == NodeType::RoundCorner) {
+      auto* corner = static_cast<const RoundCorner*>(element);
+      staticOutlineModifier = std::find(animatedCorners.begin(), animatedCorners.end(), corner) ==
+                              animatedCorners.end();
+    }
+    if (staticOutlineModifier) {
+      break;
+    }
+  }
   for (const auto& entry : sampled) {
     if (entry.target != nullptr && entry.target->nodeType() == NodeType::Polystar &&
         entry.binding->channel->name == "pointCount") {
@@ -5595,6 +5620,10 @@ bool SVGAnimationWriter::BuildSampledShapeDataTrack(
       break;
     }
   }
+  // A static modifier is usually structure-stable, so it needs midpoint-refined keys rather than
+  // the every-frame partition used for a modifier whose own parameter is animated; the probe below
+  // still falls back to per-frame keys if the verb sequence actually changes.
+  bool needsShapeRefinement = topologySensitive || staticOutlineModifier;
   if (topologySensitive && !frames.empty()) {
     // TrimPath and RoundCorner change the path's verb structure as the parameter crosses corners,
     // which a single interpolated `d` animation cannot express; sample every frame (within the
@@ -5621,9 +5650,6 @@ bool SVGAnimationWriter::BuildSampledShapeDataTrack(
   if (frames.size() < 2) {
     return false;
   }
-  if (!_budget.reserve(frames.size(), 0)) {
-    return false;
-  }
 
   SVGShapeBakeContext context = {};
   context.resolver = resolver;
@@ -5641,7 +5667,7 @@ bool SVGAnimationWriter::BuildSampledShapeDataTrack(
   // isolated events. Detect them on the integer grid first: a track without such an event can stay
   // continuous, while an actual event forces the discrete partition its topology needs.
   bool topologyStable = true;
-  if (topologySensitive) {
+  if (needsShapeRefinement) {
     std::vector<PathVerb> previous = {};
     bool havePrevious = false;
     for (double frame = frames.front(); frame <= frames.back(); frame += 1.0) {
@@ -5658,6 +5684,28 @@ bool SVGAnimationWriter::BuildSampledShapeDataTrack(
       havePrevious = true;
     }
   }
+  // A static modifier that still changes the verb structure needs one key per frame; a stable one
+  // is refined between its source keys instead of exploding into an every-frame track.
+  if (staticOutlineModifier && !topologyStable) {
+    auto bounds = std::minmax_element(frames.begin(), frames.end());
+    double first = *bounds.first;
+    double last = *bounds.second;
+    size_t count = static_cast<size_t>(std::max(0.0, last - first)) + 1;
+    size_t cap = std::max<size_t>(2, MaxSamplesForTrack());
+    if (count > cap) {
+      _budget.reject("static-modifier d track exceeds the per-track sample budget");
+      return false;
+    }
+    for (double frame = first; frame <= last; frame += 1.0) {
+      frames.push_back(frame);
+    }
+    frames.push_back(last);
+    std::sort(frames.begin(), frames.end());
+    frames.erase(std::unique(frames.begin(), frames.end()), frames.end());
+  }
+  if (!_budget.reserve(frames.size(), 0)) {
+    return false;
+  }
 
   std::vector<double> keyFrames = frames;
   std::vector<SVGShapeFrame> keyShapes = {};
@@ -5673,7 +5721,7 @@ bool SVGAnimationWriter::BuildSampledShapeDataTrack(
   }
   // A structure-stable track keeps one continuous animation and only adds interior keys where the
   // midpoint residual proves the linear blend is off by more than the position tolerance.
-  if (topologySensitive && topologyStable) {
+  if (needsShapeRefinement && topologyStable) {
     std::vector<double> refinedFrames = {};
     std::vector<SVGShapeFrame> refinedShapes = {};
     refinedFrames.reserve(keyFrames.size());
@@ -5708,7 +5756,7 @@ bool SVGAnimationWriter::BuildSampledShapeDataTrack(
   track->source = sources.front();
   track->animation = animation;
   track->timeline = sampled.front().binding->timeline;
-  track->discrete = allHold || (topologySensitive && !topologyStable);
+  track->discrete = allHold || (needsShapeRefinement && !topologyStable);
   return true;
 }
 
