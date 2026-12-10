@@ -7209,7 +7209,8 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
 
   if (!needsGroup) {
     if (foldLayerTransform) {
-      beginFoldedBodyTransform(BuildLayerMatrix(layer), layer->id);
+      beginFoldedBodyTransform(BuildLayerMatrix(layer),
+                               layer->id.empty() ? std::string() : _context->uniqueId(layer->id));
     }
     writeLayerBody(out, layer, layerPath, perChildAlpha, compositePartial);
     if (foldLayerTransform) {

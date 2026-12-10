@@ -418,7 +418,25 @@ bool SVGPreparedEmitter::checkOutput(const XMLBuilder& out) {
   if (out.failed()) {
     return report("budget-exceeded", "Prepared output exceeded its XML budget.", true);
   }
-  return !failed();
+  if (!failed()) {
+    return true;
+  }
+  // A shared budget can fail while the current builder still reports a valid document. Surface its
+  // reason once here so the first diagnostic names the real quota instead of the later
+  // prepared-draw-failed summary.
+  if (budget->failed() && options.diagnostics != nullptr) {
+    bool budgetReported = false;
+    for (const auto& diagnostic : *options.diagnostics) {
+      if (diagnostic.reasonCode == "budget-exceeded") {
+        budgetReported = true;
+        break;
+      }
+    }
+    if (!budgetReported) {
+      report("budget-exceeded", budget->failureReason(), false);
+    }
+  }
+  return false;
 }
 
 std::string SVGPreparedEmitter::nextDefinition(const char* prefix) {

@@ -1962,8 +1962,6 @@ PAGX_TEST(PAGXSVGTest, SVGExport_ImagePatternEncodedBudgetRejects) {
  * Test SVG export of ImagePattern with Mirror tile mode (requires baking).
  */
 PAGX_TEST(PAGXSVGTest, SVGExport_ImagePatternMirror) {
-  pag::DeviceLockScope deviceLock;
-  ASSERT_TRUE(static_cast<bool>(deviceLock));
   auto doc = pagx::PAGXDocument::Make(400, 300);
   auto* layer = doc->makeNode<pagx::Layer>();
   auto* rect = doc->makeNode<pagx::Rectangle>();
@@ -2003,8 +2001,6 @@ PAGX_TEST(PAGXSVGTest, SVGExport_ImagePatternMirror) {
  * Test SVG export of ImagePattern with Clamp tile mode (requires baking).
  */
 PAGX_TEST(PAGXSVGTest, SVGExport_ImagePatternClamp) {
-  pag::DeviceLockScope deviceLock;
-  ASSERT_TRUE(static_cast<bool>(deviceLock));
   auto doc = pagx::PAGXDocument::Make(400, 300);
   auto* layer = doc->makeNode<pagx::Layer>();
   auto* rect = doc->makeNode<pagx::Rectangle>();
@@ -2069,8 +2065,6 @@ PAGX_TEST(PAGXSVGTest, SVGExport_ImagePatternDecal) {
  * Test SVG export of ImagePattern with mixed tile modes (X=Mirror, Y=Repeat).
  */
 PAGX_TEST(PAGXSVGTest, SVGExport_ImagePatternMixedModes) {
-  pag::DeviceLockScope deviceLock;
-  ASSERT_TRUE(static_cast<bool>(deviceLock));
   auto doc = pagx::PAGXDocument::Make(400, 300);
   auto* layer = doc->makeNode<pagx::Layer>();
   auto* rect = doc->makeNode<pagx::Rectangle>();
@@ -5114,6 +5108,44 @@ static void AttachTimeline(pagx::Layer* layer, const std::string& animationId,
   layer->timelines.push_back(std::move(timeline));
 }
 
+// Collects the values attribute of every animate element carrying `marker`. A track may be emitted
+// as one compact animate or as a clock host plus gated intervals, so consumers must scan all of
+// them instead of assuming the first match holds the whole track.
+static std::vector<std::string> CollectAnimateValues(const std::string& svg, const char* marker) {
+  std::vector<std::string> result;
+  size_t pos = 0;
+  while ((pos = svg.find(marker, pos)) != std::string::npos) {
+    auto elementEnd = svg.find('>', pos);
+    if (elementEnd == std::string::npos) {
+      break;
+    }
+    auto valuesStart = svg.find("values=\"", pos);
+    if (valuesStart == std::string::npos || valuesStart > elementEnd) {
+      pos = elementEnd;
+      continue;
+    }
+    valuesStart += std::strlen("values=\"");
+    auto valuesEnd = svg.find('"', valuesStart);
+    if (valuesEnd == std::string::npos) {
+      break;
+    }
+    result.push_back(svg.substr(valuesStart, valuesEnd - valuesStart));
+    pos = valuesEnd;
+  }
+  return result;
+}
+
+static std::string JoinAnimateValues(const std::vector<std::string>& values) {
+  std::string result;
+  for (const auto& value : values) {
+    if (!result.empty()) {
+      result += ';';
+    }
+    result += value;
+  }
+  return result;
+}
+
 static std::shared_ptr<pagx::PAGXDocument> MakeRectDocument(pagx::Rectangle** outRect = nullptr,
                                                             pagx::Fill** outFill = nullptr,
                                                             pagx::Stroke** outStroke = nullptr) {
@@ -5237,12 +5269,14 @@ PAGX_TEST(PAGXSVGTest, SVGExport_StaticLayerStaysPreparedBesideAnimatedLayer) {
   EXPECT_NE(svg.find("<animate"), std::string::npos) << svg;
   size_t leafCount = 0;
   auto pos = std::string::npos;
-  while ((pos = svg.find("prepared_leaf_", pos + 1)) != std::string::npos) {
+  while ((pos = svg.find("data-pagx-draw-id=", pos + 1)) != std::string::npos) {
     ++leafCount;
   }
   // The animated layer keeps its two prepared paints (fill and stroke) and the static layer its
-  // fill, so no layer fell back to authored element emission.
+  // fill, so no layer fell back to authored element emission. The static layer folds its single
+  // prepared leaf into the element that carries the layer id.
   EXPECT_EQ(leafCount, 3u) << svg;
+  EXPECT_NE(svg.find("id=\"static\""), std::string::npos) << svg;
   for (const auto& warning : warnings) {
     EXPECT_EQ(warning.find("prepared-draw-fallback"), std::string::npos) << warning;
   }
@@ -6523,19 +6557,15 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimTrimPathRebakesData) {
   AttachTimeline(layer, "anim");
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
-  auto marker = svg.find("attributeName=\"d\"");
-  ASSERT_NE(marker, std::string::npos) << svg;
-  auto valuesStart = svg.find("values=\"", marker);
-  ASSERT_NE(valuesStart, std::string::npos);
-  valuesStart += 8;
-  auto valuesEnd = svg.find('"', valuesStart);
-  ASSERT_NE(valuesEnd, std::string::npos);
-  auto values = svg.substr(valuesStart, valuesEnd - valuesStart);
+  auto valuesList = CollectAnimateValues(svg, "attributeName=\"d\"");
+  ASSERT_FALSE(valuesList.empty()) << svg;
+  auto values = JoinAnimateValues(valuesList);
   ASSERT_NE(values.find(';'), std::string::npos) << values;
-  // Trim topology changes split the track into gated records; within one stable verb sequence the
-  // d track keeps many interpolated keys instead of becoming one discrete key per frame.
+  // Trim topology changes split the track into gated records; within one continuous representation
+  // the d track keeps many interpolated keys instead of becoming one discrete key per frame.
   EXPECT_EQ(svg.find("calcMode=\"discrete\""), std::string::npos) << svg;
   EXPECT_NE(values.find(';', values.find(';') + 1), std::string::npos) << values;
+  EXPECT_NE(values.substr(0, values.find(';')), values.substr(values.rfind(';') + 1)) << values;
 }
 
 // A14: a RoundCorner chain re-bakes sampled Rectangle geometry through the same override.
@@ -6680,20 +6710,15 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimPolystarRotationEmitsDataTrack) {
   AttachTimeline(layer, "anim");
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
-  auto marker = svg.find("attributeName=\"d\"");
-  ASSERT_NE(marker, std::string::npos) << svg;
-  auto valuesStart = svg.find("values=\"", marker);
-  ASSERT_NE(valuesStart, std::string::npos);
-  valuesStart += 8;
-  auto valuesEnd = svg.find('"', valuesStart);
-  ASSERT_NE(valuesEnd, std::string::npos);
-  auto values = svg.substr(valuesStart, valuesEnd - valuesStart);
-  // Rotation rebuilds the outline continuously, so the track may carry one key per sampled frame;
-  // the endpoints must still differ.
+  auto valuesList = CollectAnimateValues(svg, "attributeName=\"d\"");
+  ASSERT_FALSE(valuesList.empty()) << svg;
+  auto values = JoinAnimateValues(valuesList);
+  // Rotation rebuilds the outline continuously, so the track may be emitted as gated intervals;
+  // the endpoints of the whole track must still differ.
   ASSERT_NE(values.find(';'), std::string::npos) << values;
   auto firstValue = values.substr(0, values.find(';'));
   auto lastValue = values.substr(values.rfind(';') + 1);
-  EXPECT_NE(firstValue, lastValue);
+  EXPECT_NE(firstValue, lastValue) << values;
 }
 
 // T10: a merged path driven by a shape channel and an animated TrimPath still emits one d track
@@ -7217,13 +7242,14 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimFillColor) {
   AttachTimeline(doc->layers[0], "anim");
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
-  // The compiled paint track certifies the whole interval and keeps exact component values
-  // instead of collapsing the color to two hex endpoints.
+  // The compiled paint track certifies the whole interval and keeps exact component values. The
+  // final component is frozen with a trailing <set> at the clock endpoint because interior gate
+  // ends sample the microsecond-left limit.
   auto fill = svg.find("attributeName=\"fill\"");
   ASSERT_NE(fill, std::string::npos) << svg;
   auto values = svg.find("values=\"rgb(100%,0%,0%)", fill);
   ASSERT_NE(values, std::string::npos) << svg;
-  EXPECT_NE(svg.find(";rgb(0%,0%,100%)\"", values), std::string::npos) << svg;
+  EXPECT_NE(svg.find("rgb(0%,0%,100%)", values), std::string::npos) << svg;
   EXPECT_NE(svg.find("calcMode=\"linear\"", values), std::string::npos) << svg;
 }
 
@@ -8064,14 +8090,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimMultiChannelBezierIsDensified) {
   AttachTimeline(doc->layers[0], "anim");
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
-  auto marker = svg.find("type=\"translate\"");
-  ASSERT_NE(marker, std::string::npos) << svg;
-  auto valuesStart = svg.find("values=\"", marker);
-  ASSERT_NE(valuesStart, std::string::npos);
-  valuesStart += 8;
-  auto valuesEnd = svg.find('"', valuesStart);
-  ASSERT_NE(valuesEnd, std::string::npos);
-  auto values = svg.substr(valuesStart, valuesEnd - valuesStart);
+  auto valuesList = CollectAnimateValues(svg, "type=\"translate\"");
+  ASSERT_FALSE(valuesList.empty()) << svg;
+  auto values = JoinAnimateValues(valuesList);
   size_t separators = 0;
   for (char c : values) {
     if (c == ';') {
