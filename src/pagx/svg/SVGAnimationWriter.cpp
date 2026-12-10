@@ -800,6 +800,42 @@ bool WriteConstantSequence(XMLBuilder& out, const char* attributeName, const cha
   return !out.failed();
 }
 
+// Interior gate ends keep the microsecond-left sample while the next gate starts at the exact
+// boundary, so a continuous track differs by a tiny epsilon instead of matching exactly. A real
+// same-time jump differs by a visible margin and must stay on the gated representation.
+static bool GateValuesAreContinuous(const std::string& left, const std::string& right) {
+  if (left == right) {
+    return true;
+  }
+  size_t leftIndex = 0;
+  size_t rightIndex = 0;
+  while (leftIndex < left.size() || rightIndex < right.size()) {
+    while (leftIndex < left.size() && (left[leftIndex] == ' ' || left[leftIndex] == ',')) {
+      ++leftIndex;
+    }
+    while (rightIndex < right.size() && (right[rightIndex] == ' ' || right[rightIndex] == ',')) {
+      ++rightIndex;
+    }
+    if (leftIndex >= left.size() || rightIndex >= right.size()) {
+      return leftIndex >= left.size() && rightIndex >= right.size();
+    }
+    char* leftEnd = nullptr;
+    char* rightEnd = nullptr;
+    double leftValue = std::strtod(left.c_str() + leftIndex, &leftEnd);
+    double rightValue = std::strtod(right.c_str() + rightIndex, &rightEnd);
+    if (leftEnd == left.c_str() + leftIndex || rightEnd == right.c_str() + rightIndex) {
+      return false;
+    }
+    double scale = std::max(1.0, std::max(std::fabs(leftValue), std::fabs(rightValue)));
+    if (std::fabs(leftValue - rightValue) > scale * 1e-5) {
+      return false;
+    }
+    leftIndex = static_cast<size_t>(leftEnd - left.c_str());
+    rightIndex = static_cast<size_t>(rightEnd - right.c_str());
+  }
+  return true;
+}
+
 bool WriteAnimateElement(XMLBuilder& out, SVGTrackBudget* budget, const char* attributeName,
                          const char* transformType, bool additiveReplace,
                          const SmilSequence& sequence, const SmilTiming& timing,
@@ -871,9 +907,9 @@ bool WriteAnimateElement(XMLBuilder& out, SVGTrackBudget* budget, const char* at
     for (size_t i = 0; i < sequence.gates.size(); ++i) {
       const auto& gate = sequence.gates[i];
       // The compact form keeps one value per gate end, so a same-time jump (previous end differs
-      // from this gate's start) would silently drop the right-hand value. Those sequences stay on
-      // the gated representation.
-      if (i > 0 && gate.startValue != sequence.gates[i - 1].endValue) {
+      // visibly from this gate's start) would silently drop the right-hand value. Those sequences
+      // stay on the gated representation.
+      if (i > 0 && !GateValuesAreContinuous(gate.startValue, sequence.gates[i - 1].endValue)) {
         linear = false;
         bezier = false;
         break;

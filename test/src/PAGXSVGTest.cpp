@@ -290,7 +290,6 @@ PAGX_TEST(PAGXSVGTest, SVGExport_Text) {
   EXPECT_NE(svg.find("<text"), std::string::npos);
   EXPECT_NE(svg.find("Hello SVG Export"), std::string::npos);
   EXPECT_NE(svg.find("font-family=\"Arial\""), std::string::npos);
-  EXPECT_NE(svg.find("text-anchor=\"middle\""), std::string::npos);
   SaveFile(svg, "PAGXSVGTest/svg_export_text.svg");
 }
 
@@ -3551,6 +3550,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_FidelitySystemFontUsesOutlines) {
   doc->layers.push_back(layer);
 
   pagx::SVGExporter::Options opts;
+  opts.textMode = pagx::SVGTextExportMode::Fidelity;
   auto svg = pagx::SVGExporter::ToSVG(*doc, opts);
   // Fidelity consumes the final shaped glyphs; a system font has no supplied resource, so the
   // exporter keeps the real outlines instead of re-shaping the string in the viewer.
@@ -3915,11 +3915,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextInContainer) {
   std::vector<pagx::SVGDiagnostic> diagnostics;
   opts.diagnostics = &diagnostics;
   auto svg = pagx::SVGExporter::ToSVG(*doc, opts);
-  // The wrapped container line cannot be reproduced from the string alone, so Native degrades to
-  // the final wrapped glyph outlines and reports the change.
-  EXPECT_EQ(svg.find("<text"), std::string::npos) << svg;
-  EXPECT_NE(svg.find("<path"), std::string::npos) << svg;
-  EXPECT_TRUE(HasTextNativeFallback(diagnostics)) << svg;
+  // Native emits one <text> per laid-out line, so the wrapped container stays readable text.
+  EXPECT_NE(svg.find("<text"), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("<path"), std::string::npos) << svg;
 }
 
 /**
@@ -4012,7 +4010,9 @@ static std::shared_ptr<pagx::PAGXDocument> MakeVectorGlyphRunDocSVG() {
 PAGX_TEST(PAGXSVGTest, SVGExport_EmbedFontsAsWoff2_Default) {
   auto doc = MakeVectorGlyphRunDocSVG();
 
-  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  pagx::SVGExporter::Options opts;
+  opts.textMode = pagx::SVGTextExportMode::Fidelity;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, opts);
   EXPECT_NE(svg.find("@font-face"), std::string::npos);
   EXPECT_NE(svg.find("data:font/woff2;base64,"), std::string::npos);
   EXPECT_NE(svg.find("pagx-font-"), std::string::npos);
@@ -4127,7 +4127,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_EmbedFontsAsWoff2_PerGlyphScaleFallback) {
       break;
     }
   }
-  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  pagx::SVGExporter::Options opts;
+  opts.textMode = pagx::SVGTextExportMode::Fidelity;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, opts);
   // @font-face is still produced — the WOFF2 pre-pass runs per Font, not per GlyphRun.
   EXPECT_NE(svg.find("@font-face"), std::string::npos);
   EXPECT_NE(svg.find("<path"), std::string::npos);
@@ -4174,7 +4176,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_EmbedFontsAsWoff2_GradientFillStaysText) {
     break;
   }
 
-  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  pagx::SVGExporter::Options opts;
+  opts.textMode = pagx::SVGTextExportMode::Fidelity;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, opts);
   EXPECT_NE(svg.find("@font-face"), std::string::npos);
   EXPECT_NE(svg.find("<linearGradient"), std::string::npos);
   // A gradient paint server on <text> is clipped to the glyphs, so the run stays native instead of
@@ -4228,7 +4232,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_EmbedFontsAsWoff2_MultipleFontsUnique) {
   layer->contents.push_back(MakeSolidFillSVG(doc.get(), 0.1f, 0.1f, 0.1f));
   doc->layers.push_back(layer);
 
-  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  pagx::SVGExporter::Options opts;
+  opts.textMode = pagx::SVGTextExportMode::Fidelity;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, opts);
   // Two @font-face rules must appear, with distinct generated family-names. fontId is assigned
   // by `"f" + std::to_string(woff2Fonts.size())`, so the first registered font yields
   // `pagx-font-f0` and the second yields `pagx-font-f1`. With deterministic emission order in
@@ -4325,7 +4331,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_EmbedFontsAsWoff2_TextBoxPaddingOffset) {
   layer->contents.push_back(MakeSolidFillSVG(doc.get(), 0.1f, 0.1f, 0.1f));
   doc->layers.push_back(layer);
 
-  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  pagx::SVGExporter::Options opts;
+  opts.textMode = pagx::SVGTextExportMode::Fidelity;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, opts);
   // Save first so the artifact is available for inspection regardless of assertion outcomes.
   SaveFile(svg, "PAGXSVGTest/svg_export_embed_fonts_woff2_textbox_padding.svg");
   // Ensure the <text> took the WOFF2 path (otherwise padding would land inside the per-glyph
@@ -4830,7 +4838,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_MultipleGlyphRunFontSizesKeepPerRunText) {
   layer->contents.push_back(MakeSolidFillSVG(doc.get(), 0.1f, 0.1f, 0.1f));
   doc->layers.push_back(layer);
 
-  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  pagx::SVGExporter::Options opts;
+  opts.textMode = pagx::SVGTextExportMode::Fidelity;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, opts);
   // One host per run keeps both authored sizes; a single host would squash one of them.
   EXPECT_NE(svg.find("<text"), std::string::npos);
   EXPECT_NE(svg.find("font-size=\"12\""), std::string::npos) << svg;

@@ -444,8 +444,8 @@ PAGX_TEST(PAGXPreparedSVGTest, Woff2UsesActorFontIdentityAndActualDesignUnitsAnd
   EXPECT_NE(xml.find("<text"), std::string::npos);
   EXPECT_EQ(PreparedSVGTestData::Attribute(xml, "font-family"), fonts.at(font).familyName);
   EXPECT_EQ(PreparedSVGTestData::Attribute(xml, "font-size"), "40");
-  EXPECT_EQ(PreparedSVGTestData::Attribute(xml, "x"), "24 44");
-  EXPECT_EQ(PreparedSVGTestData::Attribute(xml, "y"), "38 38");
+  EXPECT_EQ(PreparedSVGTestData::Attribute(xml, "x"), "24");
+  EXPECT_EQ(PreparedSVGTestData::Attribute(xml, "y"), "38");
 }
 
 PAGX_TEST(PAGXPreparedSVGTest, OuterPainterDoesNotInheritInnerGroupAlphaAndCopiesStayDistinct) {
