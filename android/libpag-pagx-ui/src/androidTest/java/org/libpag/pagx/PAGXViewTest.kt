@@ -84,6 +84,17 @@ class PAGXViewTest {
         private const val REGISTERED_FONT_FAMILY = "Noto Sans CJK SC"
         private const val MISSING_FONT_FAMILY = "PAGX Test Missing"
 
+        // The CJK sample: two text layers with the same string and size, one per system family,
+        // so a test can tell the registered faces apart from a fallback face.
+        private const val CJK_FAMILY = "Noto Sans CJK SC"
+        private const val CJK_SECOND_FAMILY = "Noto Serif CJK SC"
+        private const val CJK_STYLE = "Regular"
+        private const val CJK_WIDTH = 375
+        private const val CJK_HEIGHT = 200
+        private const val CJK_FIRST_TOP = 20
+        private const val CJK_SECOND_TOP = 110
+        private const val CJK_BAND_HEIGHT = 70
+
         // Role rectangles of the samples, as reported by the pagx command line tool.
         private const val CLAIM_CENTER_X = 80f
         private const val CLAIM_CENTER_Y = 64f
@@ -3383,6 +3394,22 @@ class PAGXViewTest {
             differing == 0)
     }
 
+    private fun bandPixels(bitmap: Bitmap, top: Int, height: Int): IntArray {
+        val pixels = IntArray(bitmap.width * height)
+        bitmap.getPixels(pixels, 0, bitmap.width, 0, top, bitmap.width, height)
+        return pixels
+    }
+
+    private fun inkCount(pixels: IntArray): Int {
+        var count = 0
+        for (pixel in pixels) {
+            if (Color.red(pixel) < 200 || Color.green(pixel) < 200 || Color.blue(pixel) < 200) {
+                count++
+            }
+        }
+        return count
+    }
+
     private fun countVisible(bitmap: Bitmap, top: Int = 0, bottom: Int = bitmap.height): Int {
         var count = 0
         for (y in top until bottom) {
@@ -3824,6 +3851,46 @@ class PAGXViewTest {
     }
 
     /**
+     * Covers CJK text typeset with the faces of system fonts: both families resolve from the
+     * system, no font is reported missing, and the two layers differ, which only happens when each
+     * layer is typeset with its own registered face instead of a fallback face.
+     */
+    @Test
+    fun cjk_system_font() {
+        assertTrue(PAGXFonts.registerSystem(CJK_FAMILY, CJK_STYLE))
+        assertTrue(PAGXFonts.registerSystem(CJK_SECOND_FAMILY, CJK_STYLE))
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val firstFrame = CountDownLatch(1)
+        val errors = Collections.synchronizedList(ArrayList<Pair<Int, String>>())
+        var view: PAGXView? = null
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                val pagxView = PAGXView(viewContext)
+                pagxView.setSpec(cjkSpec())
+                pagxView.setOnFirstFrameListener { firstFrame.countDown() }
+                pagxView.setOnErrorListener { code, message -> errors.add(code to message) }
+                activity.content.addView(pagxView, FrameLayout.LayoutParams(CJK_WIDTH, CJK_HEIGHT))
+                view = pagxView
+            }
+            assertTrue("The first frame was not drawn.", firstFrame.await(10, TimeUnit.SECONDS))
+            val rendered = awaitTextureContent(view!!, CJK_WIDTH, CJK_HEIGHT)
+            assertFalse("The island shows the fallback image.", showsFallback(view!!))
+            val first = bandPixels(rendered, CJK_FIRST_TOP, CJK_BAND_HEIGHT)
+            val second = bandPixels(rendered, CJK_SECOND_TOP, CJK_BAND_HEIGHT)
+            assertTrue("The first layer drew no CJK text.", inkCount(first) > 100)
+            assertTrue("The second layer drew no CJK text.", inkCount(second) > 100)
+            assertFalse(
+                "Both layers were typeset with the same face, so a registered face was not used.",
+                first.contentEquals(second)
+            )
+            Thread.sleep(300)
+            val reported = synchronized(errors) { errors.firstOrNull { it.first == PAGXError.FONT_MISSING } }
+            assertTrue("A font of the island was reported as missing: " + reported, reported == null)
+        }
+    }
+
+    /**
      * Covers the slot visibility notification: hiding the layer of a slot through its ViewModel
      * hides the slot view and hands the touches of that area to the hotspot below it.
      */
@@ -3982,6 +4049,16 @@ class PAGXViewTest {
                 PAGXFallbackSlice("fonts.png", 0f, 0f, ROLES_WIDTH.toFloat(), ROLES_HEIGHT.toFloat())
             ),
             size = PAGXSize(ROLES_WIDTH.toFloat(), ROLES_HEIGHT.toFloat())
+        )
+    }
+
+    private fun cjkSpec(): PAGXSpec {
+        return PAGXSpec(
+            asset = "cjk_noto.pag",
+            fallback = listOf(
+                PAGXFallbackSlice("cjk_noto.png", 0f, 0f, CJK_WIDTH.toFloat(), CJK_HEIGHT.toFloat())
+            ),
+            size = PAGXSize(CJK_WIDTH.toFloat(), CJK_HEIGHT.toFloat())
         )
     }
 

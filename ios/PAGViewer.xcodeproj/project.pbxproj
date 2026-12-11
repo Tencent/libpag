@@ -22,6 +22,8 @@
 		C71C0DE1F1E2D3C4B5A69788 /* slot_visibility.png in Resources */ = {isa = PBXBuildFile; fileRef = C81C0DE1F1E2D3C4B5A69788 /* slot_visibility.png */; };
 		C51C0DE2F1E2D3C4B5A69788 /* fonts.pag in Resources */ = {isa = PBXBuildFile; fileRef = C61C0DE2F1E2D3C4B5A69788 /* fonts.pag */; };
 		C71C0DE2F1E2D3C4B5A69788 /* fonts.png in Resources */ = {isa = PBXBuildFile; fileRef = C81C0DE2F1E2D3C4B5A69788 /* fonts.png */; };
+		C51C0DE3F1E2D3C4B5A69788 /* cjk_pingfang.pag in Resources */ = {isa = PBXBuildFile; fileRef = C61C0DE3F1E2D3C4B5A69788 /* cjk_pingfang.pag */; };
+		C71C0DE3F1E2D3C4B5A69788 /* cjk_pingfang.png in Resources */ = {isa = PBXBuildFile; fileRef = C81C0DE3F1E2D3C4B5A69788 /* cjk_pingfang.png */; };
 		D11C0DE0F1E2D3C4B5A69788 /* labels.pag in Resources */ = {isa = PBXBuildFile; fileRef = D21C0DE0F1E2D3C4B5A69788 /* labels.pag */; };
 		D31C0DE0F1E2D3C4B5A69788 /* labels.png in Resources */ = {isa = PBXBuildFile; fileRef = D41C0DE0F1E2D3C4B5A69788 /* labels.png */; };
 		E11C0DE0F1E2D3C4B5A69788 /* motion.pag in Resources */ = {isa = PBXBuildFile; fileRef = E21C0DE0F1E2D3C4B5A69788 /* motion.pag */; };
@@ -166,6 +168,8 @@
 		C81C0DE1F1E2D3C4B5A69788 /* slot_visibility.png */ = {isa = PBXFileReference; includeInIndex = 1; name = slot_visibility.png; path = ../resources/pagx/pagxview/slot_visibility.png; sourceTree = "<group>"; };
 		C61C0DE2F1E2D3C4B5A69788 /* fonts.pag */ = {isa = PBXFileReference; includeInIndex = 1; name = fonts.pag; path = ../resources/pagx/pagxview/fonts.pag; sourceTree = "<group>"; };
 		C81C0DE2F1E2D3C4B5A69788 /* fonts.png */ = {isa = PBXFileReference; includeInIndex = 1; name = fonts.png; path = ../resources/pagx/pagxview/fonts.png; sourceTree = "<group>"; };
+		C61C0DE3F1E2D3C4B5A69788 /* cjk_pingfang.pag */ = {isa = PBXFileReference; includeInIndex = 1; name = cjk_pingfang.pag; path = ../resources/pagx/pagxview/cjk_pingfang.pag; sourceTree = "<group>"; };
+		C81C0DE3F1E2D3C4B5A69788 /* cjk_pingfang.png */ = {isa = PBXFileReference; includeInIndex = 1; name = cjk_pingfang.png; path = ../resources/pagx/pagxview/cjk_pingfang.png; sourceTree = "<group>"; };
 		D21C0DE0F1E2D3C4B5A69788 /* labels.pag */ = {isa = PBXFileReference; includeInIndex = 1; name = labels.pag; path = ../resources/pagx/pagxview/labels.pag; sourceTree = "<group>"; };
 		D41C0DE0F1E2D3C4B5A69788 /* labels.png */ = {isa = PBXFileReference; includeInIndex = 1; name = labels.png; path = ../resources/pagx/pagxview/labels.png; sourceTree = "<group>"; };
 		E21C0DE0F1E2D3C4B5A69788 /* motion.pag */ = {isa = PBXFileReference; includeInIndex = 1; name = motion.pag; path = ../resources/pagx/pagxview/motion.pag; sourceTree = "<group>"; };
@@ -453,6 +457,8 @@
 				C81C0DE1F1E2D3C4B5A69788 /* slot_visibility.png */,
 				C61C0DE2F1E2D3C4B5A69788 /* fonts.pag */,
 				C81C0DE2F1E2D3C4B5A69788 /* fonts.png */,
+				C61C0DE3F1E2D3C4B5A69788 /* cjk_pingfang.pag */,
+				C81C0DE3F1E2D3C4B5A69788 /* cjk_pingfang.png */,
 				D21C0DE0F1E2D3C4B5A69788 /* labels.pag */,
 				D41C0DE0F1E2D3C4B5A69788 /* labels.png */,
 				E21C0DE0F1E2D3C4B5A69788 /* motion.pag */,
@@ -602,6 +608,8 @@
 				C71C0DE1F1E2D3C4B5A69788 /* slot_visibility.png in Resources */,
 				C51C0DE2F1E2D3C4B5A69788 /* fonts.pag in Resources */,
 				C71C0DE2F1E2D3C4B5A69788 /* fonts.png in Resources */,
+				C51C0DE3F1E2D3C4B5A69788 /* cjk_pingfang.pag in Resources */,
+				C71C0DE3F1E2D3C4B5A69788 /* cjk_pingfang.png in Resources */,
 				D11C0DE0F1E2D3C4B5A69788 /* labels.pag in Resources */,
 				D31C0DE0F1E2D3C4B5A69788 /* labels.png in Resources */,
 				E11C0DE0F1E2D3C4B5A69788 /* motion.pag in Resources */,

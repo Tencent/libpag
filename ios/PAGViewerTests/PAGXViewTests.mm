@@ -89,6 +89,17 @@ NSString* const SlotId = @"slot_redeemInput";
 NSString* const ShowSlotField = @"showSlot";
 NSString* const RegisteredFontFamily = @"Noto Sans CJK SC";
 NSString* const MissingFontFamily = @"PAGX Test Missing";
+
+// The CJK sample: two text layers with the same string and size, one per style of the system
+// family, so a test can tell the registered faces apart from a fallback face.
+NSString* const CjkSystemFamily = @"PingFang SC";
+NSString* const CjkRegularStyle = @"Regular";
+NSString* const CjkSemiboldStyle = @"Semibold";
+constexpr int CjkWidth = 375;
+constexpr int CjkHeight = 200;
+constexpr int CjkRegularTop = 20;
+constexpr int CjkSemiboldTop = 110;
+constexpr int CjkBandHeight = 70;
 NSString* const MotionSlotName = @"banner";
 NSString* const MotionSlotId = @"slot_banner";
 
@@ -3338,6 +3349,54 @@ destinationBytesPerImage:width * height * 4];
 }
 
 /**
+ * Covers CJK text typeset with the faces of a system font: both styles resolve from the system, no
+ * font is reported missing, and the two layers differ, which only happens when each layer is
+ * typeset with its own registered face instead of a fallback face.
+ */
+- (void)testCjkSystemFont {
+  XCTAssertTrue([PAGXFonts registerSystemFamily:CjkSystemFamily style:CjkRegularStyle],
+                @"The Regular face of the system font was not registered.");
+  XCTAssertTrue([PAGXFonts registerSystemFamily:CjkSystemFamily style:CjkSemiboldStyle],
+                @"The Semibold face of the system font was not registered.");
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, CjkWidth, CjkHeight)];
+  view.contentScaleFactor = 1;
+  NSMutableArray<NSString*>* errors = [NSMutableArray array];
+  view.onError = ^(NSInteger code, NSString* message) {
+    [errors addObject:[NSString stringWithFormat:@"%ld:%@", (long)code, message]];
+  };
+  view.spec = [self cjkSpec];
+  XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+  view.onFirstFrame = ^{
+    [firstFrame fulfill];
+  };
+  [self.hostView addSubview:view];
+  [self waitForExpectations:@[ firstFrame ] timeout:10];
+
+  NSData* rendered = [self awaitDrawable:view];
+  XCTAssertNotNil(rendered, @"The island drew no content.");
+  XCTAssertEqual(rendered.length, (NSUInteger)(CjkWidth * CjkHeight * 4));
+  for (UIView* subview in view.subviews) {
+    if ([subview isKindOfClass:[UIImageView class]]) {
+      XCTAssertTrue(subview.hidden, @"The fallback image is still visible.");
+    }
+  }
+
+  NSData* regular = [self bandInData:rendered width:CjkWidth top:CjkRegularTop height:CjkBandHeight];
+  NSData* semibold =
+      [self bandInData:rendered width:CjkWidth top:CjkSemiboldTop height:CjkBandHeight];
+  XCTAssertGreaterThan([self inkCountInBand:regular], 100, @"The Regular layer drew no CJK text.");
+  XCTAssertGreaterThan([self inkCountInBand:semibold], 100, @"The Semibold layer drew no CJK text.");
+  XCTAssertFalse([regular isEqualToData:semibold],
+                 @"Both layers were typeset with the same face, so a registered face was not used.");
+
+  [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.3]];
+  for (NSString* entry in errors) {
+    XCTAssertFalse([entry hasPrefix:@"4:"], @"A font of the island was reported as missing: %@",
+                   entry);
+  }
+}
+
+/**
  * Covers the slot visibility notification: hiding the layer of a slot through its ViewModel hides
  * the slot view and hands the touches of that area to the hotspot below it.
  */
@@ -3451,6 +3510,23 @@ destinationBytesPerImage:width * height * 4];
   ];
 }
 
+- (PAGXSpec*)cjkSpec {
+  PAGXFallbackSlice* slice =
+      [[PAGXFallbackSlice alloc] initWithResource:@"cjk_pingfang.png"
+                                             rect:CGRectMake(0, 0, CjkWidth, CjkHeight)];
+  return [[PAGXSpec alloc] initWithAsset:@"cjk_pingfang.pag"
+                            subdirectory:nil
+                                  bundle:[NSBundle bundleForClass:[PAGXViewTests class]]
+                                fallback:@[ slice ]
+                                    size:CGSizeMake(CjkWidth, CjkHeight)
+                                  scroll:PAGXScrollNone
+                                requires:[NSSet set]
+                                hotspots:@[]
+                                   slots:@[]
+                             themeFields:@{}
+  ];
+}
+
 - (PAGXSpec*)slotVisibilitySpec {
   PAGXFallbackSlice* slice =
       [[PAGXFallbackSlice alloc] initWithResource:@"slot_visibility.png"
@@ -3500,6 +3576,32 @@ destinationBytesPerImage:width * height * 4];
     [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
   }
   return NO;
+}
+
+// Copies the rows of one horizontal band into a buffer that starts at the band top, so two
+// bands of the same size can be compared directly.
+- (NSData*)bandInData:(NSData*)data width:(int)width top:(int)top height:(int)height {
+  NSMutableData* band = [NSMutableData dataWithLength:(NSUInteger)width * height * 4];
+  const uint8_t* source = static_cast<const uint8_t*>(data.bytes);
+  uint8_t* target = static_cast<uint8_t*>(band.mutableBytes);
+  for (int y = 0; y < height; y++) {
+    memcpy(target + (size_t)y * width * 4, source + ((size_t)(top + y) * width) * 4,
+           (size_t)width * 4);
+  }
+  return band;
+}
+
+// Counts the pixels of a band that are not the white background of the sample.
+- (NSUInteger)inkCountInBand:(NSData*)band {
+  const uint8_t* pixels = static_cast<const uint8_t*>(band.bytes);
+  NSUInteger count = 0;
+  NSUInteger total = band.length / 4;
+  for (NSUInteger i = 0; i < total; i++) {
+    if (pixels[i * 4] < 200 || pixels[i * 4 + 1] < 200 || pixels[i * 4 + 2] < 200) {
+      count++;
+    }
+  }
+  return count;
 }
 
 - (NSUInteger)visibleCount:(NSData*)data top:(int)top bottom:(int)bottom {
