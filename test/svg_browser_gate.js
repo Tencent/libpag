@@ -1870,6 +1870,14 @@ function withinSoftEdgeBand(point, segments, width) {
   return false;
 }
 
+function withinContourEdgeBand(point, index, width) {
+  for (const segment of nearbySegments(point, index, Math.ceil(width) + 1)) {
+    if (Number.isFinite(segment.errorBound) && segment.errorBound >= 0 &&
+        distanceToSegment(point, segment) + segment.errorBound <= width) return true;
+  }
+  return false;
+}
+
 /** Convex distance bounds cover entire contour segments, not only sampled endpoints. */
 function boundSegmentDistance(a, b, index, tolerance, budget, depth = 0) {
   if (--budget.remaining < 0) return Infinity;
@@ -1914,7 +1922,7 @@ function contourBounds(segments, region) {
 }
 
 function compareRegion(reference, actual, region, thresholds, category = 'geometry', allowEdgeBand = false,
-                       sourceEdges = [], softEdgePx = 0) {
+                       sourceEdges = [], softEdgePx = 0, captureBandMask = false) {
   const first = regionPixels(reference, region), second = regionPixels(actual, region);
   let contrast = region.contourColor ? pixelDeviation(region.contourColor) : 0;
   if (!region.contourColor) {
@@ -1940,6 +1948,7 @@ function compareRegion(reference, actual, region, thresholds, category = 'geomet
   const softBand = category === 'raster' && softEdgePx > 0;
   const contour = softBand ? null : segmentIndex(sourceEdges);
   const edgeBandWidth = thresholds.maxEdgeDistance + (softBand ? softEdgePx : aaBandPx);
+  const bandMask = captureBandMask ? new Uint8Array(count) : null;
   let maxChannelDeltaOutsideBand = 0, pixelsInBand = 0;
   for (let index = 0; index < count; index++) {
     const point = { x: index % region.width + region.x + 0.5,
@@ -1948,16 +1957,12 @@ function compareRegion(reference, actual, region, thresholds, category = 'geomet
     if (softBand) {
       inBand = withinSoftEdgeBand(point, sourceEdges, edgeBandWidth);
     } else if (allowEdgeBand && category !== 'raster') {
-      for (const segment of nearbySegments(point, contour, Math.ceil(edgeBandWidth) + 1)) {
-        if (Number.isFinite(segment.errorBound) && segment.errorBound >= 0 &&
-            distanceToSegment(point, segment) + segment.errorBound <= edgeBandWidth) {
-          inBand = true;
-          break;
-        }
-      }
+      inBand = withinContourEdgeBand(point, contour, edgeBandWidth);
     }
-    if (inBand) pixelsInBand++;
-    else {
+    if (inBand) {
+      pixelsInBand++;
+      if (bandMask) bandMask[index] = 1;
+    } else {
       for (let channel = 0; channel < 4; channel++) {
         maxChannelDeltaOutsideBand = Math.max(maxChannelDeltaOutsideBand,
           Math.abs(first[index * 4 + channel] - second[index * 4 + channel]));
@@ -1970,12 +1975,73 @@ function compareRegion(reference, actual, region, thresholds, category = 'geomet
   const areaTolerance = perimeter * thresholds.maxEdgeDistance + Math.PI * thresholds.maxEdgeDistance ** 2;
   const passed = maxChannelDeltaOutsideBand <= thresholds.maxChannelDelta &&
     (!allowEdgeBand || (sourceEdges.length > 0 && areaDelta <= areaTolerance));
-  return { region, passed, rasterEdgeDistance: Number.isFinite(edgeDistance) ? edgeDistance : null,
+  const result = { region, passed, rasterEdgeDistance: Number.isFinite(edgeDistance) ? edgeDistance : null,
     rasterContourBounded: Number.isFinite(edgeDistance), allowEdgeBand, softEdgePx: softBand ? softEdgePx : 0,
     pixelsInBand, edgeBandWidth, sourceEdgeCount: sourceEdges.length,
     maxChannelDeltaOutsideBand, areaDelta, areaTolerance, referenceArea: firstArea, browserArea: secondArea,
     referenceBounds: contourBounds(firstContour, region), browserBounds: contourBounds(secondContour, region),
     referenceNonempty: firstNonempty, browserNonempty: secondNonempty };
+  // The mask is canvas-sized, so keep it out of JSON result artifacts while compareImages can use it.
+  if (bandMask) Object.defineProperty(result, 'bandMask', { value: bandMask, enumerable: false });
+  return result;
+}
+
+/**
+ * Global perceptual metrics over the pixels the certified 1px ink edge band does not cover.
+ *
+ * The shared tools/html-snapshot/eval/compare.js SSIM is a single window over the whole canvas, so
+ * the band-outside form keeps that same global window and only restricts its population: band
+ * pixels contribute to neither the sums nor the count (they are not neutralized into perfect
+ * matches, which would let the band inflate the reference variance). Every band-outside pixel is
+ * included, so any difference outside the band still moves meanRgbDelta and SSIM; when the channel
+ * contract held at 0 they are exactly 0 and 1. Alpha is flattened over white and luma uses BT.709,
+ * matching pixelMetrics.
+ */
+function bandOutsidePixelMetrics(reference, actual, bandMask) {
+  if (reference.width !== actual.width || reference.height !== actual.height) {
+    throw new Error('browser and oracle canvas dimensions differ');
+  }
+  const count = reference.width * reference.height;
+  if (!bandMask || bandMask.length !== count) throw new Error('band mask must cover the rendered canvas');
+  const lumaA = new Float32Array(count), lumaB = new Float32Array(count);
+  let pixelsOutsideBand = 0, rgbDeltaTotal = 0, sumA = 0, sumB = 0;
+  for (let index = 0; index < count; index++) {
+    if (bandMask[index]) continue;
+    const base = index * 4;
+    const alphaA = reference.data[base + 3] / 255, alphaB = actual.data[base + 3] / 255;
+    const ar = Math.round(reference.data[base] * alphaA + 255 * (1 - alphaA));
+    const ag = Math.round(reference.data[base + 1] * alphaA + 255 * (1 - alphaA));
+    const ab = Math.round(reference.data[base + 2] * alphaA + 255 * (1 - alphaA));
+    const br = Math.round(actual.data[base] * alphaB + 255 * (1 - alphaB));
+    const bg = Math.round(actual.data[base + 1] * alphaB + 255 * (1 - alphaB));
+    const bb = Math.round(actual.data[base + 2] * alphaB + 255 * (1 - alphaB));
+    rgbDeltaTotal += (Math.abs(ar - br) + Math.abs(ag - bg) + Math.abs(ab - bb)) / 3;
+    const a = 0.2126 * ar + 0.7152 * ag + 0.0722 * ab;
+    const b = 0.2126 * br + 0.7152 * bg + 0.0722 * bb;
+    lumaA[pixelsOutsideBand] = a;
+    lumaB[pixelsOutsideBand] = b;
+    sumA += a;
+    sumB += b;
+    pixelsOutsideBand++;
+  }
+  if (!pixelsOutsideBand) return null;
+  const muA = sumA / pixelsOutsideBand, muB = sumB / pixelsOutsideBand;
+  let varA = 0, varB = 0, covAB = 0;
+  for (let index = 0; index < pixelsOutsideBand; index++) {
+    const dA = lumaA[index] - muA, dB = lumaB[index] - muB;
+    varA += dA * dA;
+    varB += dB * dB;
+    covAB += dA * dB;
+  }
+  varA /= pixelsOutsideBand;
+  varB /= pixelsOutsideBand;
+  covAB /= pixelsOutsideBand;
+  const c1 = (0.01 * 255) * (0.01 * 255);
+  const c2 = (0.03 * 255) * (0.03 * 255);
+  const num = (2 * muA * muB + c1) * (2 * covAB + c2);
+  const den = (muA * muA + muB * muB + c1) * (varA + varB + c2);
+  return { pixelsOutsideBand, meanRgbDelta: rgbDeltaTotal / pixelsOutsideBand,
+    ssim: den === 0 ? 1 : num / den };
 }
 
 function compareImages(reference, actual, item,
@@ -2013,10 +2079,17 @@ function compareImages(reference, actual, item,
       b: { x: segment.b.x * scale, y: segment.b.y * scale }, errorBound: segment.errorBound * scale };
   });
   const softEdgePx = item.category === 'raster' ? (item.softEdgePx || 0) * scale : 0;
-  const regions = [whole, ...pixelRegions].map(function compareRoi(region) {
+  const regions = [whole, ...pixelRegions].map(function compareRoi(region, index) {
     return compareRegion(reference, actual, region, thresholds, item.category, certified, sourceEdges,
-      softEdgePx);
+      softEdgePx, index === 0);
   });
+  // The certified band-outside contract only speaks for pixels outside the band. When it holds, the
+  // global perceptual metrics are measured on that same population; otherwise the full frame stays
+  // authoritative, so an uncertified or band-outside-violating case cannot be rescued by the band.
+  const bandOutsideMetrics = certified && regions[0].pixelsInBand > 0 &&
+    regions.every(function bandChecked(region) {
+      return region.maxChannelDeltaOutsideBand <= thresholds.maxChannelDelta;
+    }) ? bandOutsidePixelMetrics(reference, actual, regions[0].bandMask) : null;
   let passed = regions.every(function passedRegion(region) { return region.passed; }) &&
     (item.expectedEmpty || independent);
   if (regions[0].referenceNonempty === item.expectedEmpty || regions[0].browserNonempty === item.expectedEmpty) passed = false;
@@ -2049,11 +2122,27 @@ function compareImages(reference, actual, item,
   return { passed, geometryBoundCertified: Boolean(certified),
     independentSourceComplete: independent,
     pixelPolicy: certified ? 'certified-edge-band' : 'strict-channel-delta',
+    pixelMetricsScope: bandOutsideMetrics ? 'certified-band-outside' : 'full-frame',
+    bandOutsideMetrics,
     failureReason: !item.expectedEmpty && !independent ?
       'nonempty cases require complete actual source frame correspondence' :
       (regions.some(function rejected(region) { return !region.passed; }) ?
         'source edge band or band-outside 1/255 channel contract failed' : null),
     regions, colors: colorResults, contours: contourResults, texts: textResults };
+}
+
+/**
+ * Selects the metrics the gate judges: pixelDiff always stays on the full frame, while
+ * meanRgbDelta/SSIM are replaced by the certified band-outside values only when compareImages
+ * certified the source geometry and the band-outside channel contract held. The full-frame values
+ * stay in the result for diagnosis.
+ */
+function effectivePixelMetrics(metrics, checks) {
+  const band = checks && checks.bandOutsideMetrics;
+  if (!band) return { ...metrics, scope: 'full-frame' };
+  return { ...metrics, meanRgbDelta: band.meanRgbDelta, ssim: band.ssim,
+    scope: 'certified-band-outside', pixelsOutsideBand: band.pixelsOutsideBand,
+    fullFrame: { meanRgbDelta: metrics.meanRgbDelta, ssim: metrics.ssim } };
 }
 
 function gitSha(directory) {
@@ -2174,8 +2263,9 @@ async function runCase(args, item, time, browser, environment) {
     failed: state.geometry.errors, rasterComplete };
   const { pixelMetrics } = require(path.join(snapshotRoot, 'eval/compare.js'));
   const metrics = pixelMetrics(refPath, shotPath, diffPath);
-  const globalPassed = metrics.pixelDiffRatio <= item.thresholds.maxPixelDiff &&
-    metrics.meanRgbDelta <= item.thresholds.maxRgbDelta && metrics.ssim >= item.thresholds.minSsim;
+  const globalMetrics = effectivePixelMetrics(metrics, checks);
+  const globalPassed = globalMetrics.pixelDiffRatio <= item.thresholds.maxPixelDiff &&
+    globalMetrics.meanRgbDelta <= item.thresholds.maxRgbDelta && globalMetrics.ssim >= item.thresholds.minSsim;
   const declaredFonts = [];
   for (const font of item.fonts) declaredFonts.push(await fingerprint(font));
   const resources = [];
@@ -2201,7 +2291,7 @@ async function runCase(args, item, time, browser, environment) {
           return { id: resource.id, kind: resource.kind, sha256: hashBytes(bytes), bytes: bytes.length };
         }) },
       canvasColorAttributes: state.canvasColorAttributes, deviceScaleFactor: state.deviceScaleFactor },
-    box: state.box, metrics, checks, globalPassed,
+    box: state.box, metrics: globalMetrics, checks, globalPassed,
     failureReason: sourceFailure ? 'witness source correspondence failed' : null,
     passed: checks.passed && globalPassed && !sourceFailure };
   fs.writeFileSync(resultPath, JSON.stringify(result, null, 2));
@@ -2229,8 +2319,8 @@ function writeMarkdownReport(summary, outDir) {
     `passed: ${summary.passed}`, ''];
   const sources = summary.witnessSources;
   lines.push(`witnessSources: source=${sources.source} missing=${sources.missing}`, '');
-  lines.push('| case | time | svgTime | matrix labels | witnessSource | pixelDiff | meanRgbDelta | ssim | passed | failure |');
-  lines.push('|---|---|---|---|---|---|---|---|---|---|');
+  lines.push('| case | time | svgTime | matrix labels | witnessSource | metric scope | pixelDiff | meanRgbDelta | ssim | passed | failure |');
+  lines.push('|---|---|---|---|---|---|---|---|---|---|---|');
   for (const result of summary.results) {
     const svgTime = result.svgCurrentTime === undefined ? '' :
       `${result.svgCurrentTime} (${result.effectiveUs}us)`;
@@ -2238,7 +2328,7 @@ function writeMarkdownReport(summary, outDir) {
       const detail = [result.error, result.status !== undefined ? `status: ${result.status}` : '',
         result.signal ? `signal: ${result.signal}` : '', result.stderr ? `stderr: ${result.stderr}` : '',
         result.stdout ? `stdout: ${result.stdout}` : ''].filter(Boolean).join(' ');
-      lines.push(`| ${result.case.id} | ${result.time} | ${svgTime} | | | | | | false | ${oneLine(detail)} |`);
+      lines.push(`| ${result.case.id} | ${result.time} | ${svgTime} | | | | | | | false | ${oneLine(detail)} |`);
       continue;
     }
     const metrics = result.metrics || {};
@@ -2247,7 +2337,7 @@ function writeMarkdownReport(summary, outDir) {
     const failure = [result.failureReason || result.checks.failureReason || '',
       witnessFailures.length ? `sourceWitness: ${witnessFailures.join('; ')}` : ''].filter(Boolean).join('; ');
     lines.push(`| ${result.case.id} | ${result.time} | ${svgTime} | ${sampleLabels(result.case, result.time).join(' ')} | ` +
-      `${result.witnessSource} | ${metrics.pixelDiffRatio} | ${metrics.meanRgbDelta} | ${metrics.ssim} | ` +
+      `${result.witnessSource} | ${metrics.scope || ''} | ${metrics.pixelDiffRatio} | ${metrics.meanRgbDelta} | ${metrics.ssim} | ` +
       `${result.passed} | ${oneLine(failure)} |`);
   }
   lines.push('', '## time matrices', '');
@@ -2346,7 +2436,8 @@ async function main() {
 }
 
 module.exports = { parseArgs, normalizeCase, loadCases, buildCommands, parseReferenceMetadata,
-  compareRegion, compareImages, certifyArcContour, certifySegmentContours, flattenContour,
+  compareRegion, compareImages, effectivePixelMetrics, bandOutsidePixelMetrics,
+  certifyArcContour, certifySegmentContours, flattenContour,
   contourDistance, contourSegments, animationMetadata, animationTimeMatrix, clockContentTime,
   validateSourceFrame, inspectSourceDraws, inspectSvgGeometry, effectiveMicroseconds,
   closeGlyphContours, writeMarkdownReport };

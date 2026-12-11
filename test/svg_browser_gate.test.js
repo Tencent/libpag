@@ -60,6 +60,12 @@ function frame(values = {}) {
     resources: [], draws: [draw()], ...values };
 }
 
+function certifiedGeometry(sourceEdges) {
+  return { sourceOrigin: origin, sourceComplete: true, complete: true, dependentPaint: false,
+    witnesses: [], textWitnesses: [],
+    sourceDraws: [{ passed: true, certificate: { passed: true, bound: 0 } }], sourceEdges };
+}
+
 test('loop uses every key plus true microsecond neighbours over the next complete cycle', function loopMatrix() {
   const matrix = gate.animationTimeMatrix(clockSource([clock()]));
   for (const timeUs of [0, 1, 249999, 250000, 250001, 999999, 1000000, 1000001,
@@ -198,6 +204,73 @@ test('a declared raster soft edge band excuses only the halo near the filtered i
   assert.equal(nonRaster.softEdgePx, 0);
 });
 
+test('a certified band hides only its own pixels from the global metrics', function certifiedBandOutside() {
+  const reference = image(), actual = image();
+  pixel(reference, 6, 6, [0, 0, 0, 255]);
+  pixel(actual, 6, 6, [0, 0, 0, 255]);
+  pixel(actual, 2, 2, [0, 0, 0, 255]);
+  const edge = [{ a: { x: 2, y: 0 }, b: { x: 2, y: 8 }, errorBound: 0 }];
+  const checks = gate.compareImages(reference, actual, caseValue(), certifiedGeometry(edge));
+  assert.equal(checks.passed, true);
+  assert.equal(checks.geometryBoundCertified, true);
+  assert.equal(checks.pixelMetricsScope, 'certified-band-outside');
+  // Only the two columns within one pixel of the declared ink edge are excused; the black pixel
+  // inside that band does not reach the global metrics while the other 48 pixels do.
+  assert.equal(checks.regions[0].pixelsInBand, 16);
+  assert.deepEqual(checks.bandOutsideMetrics, { pixelsOutsideBand: 48, meanRgbDelta: 0, ssim: 1 });
+  const fullFrame = { pixelDiffRatio: 0.008, meanRgbDelta: 1.25, ssim: 0.936 };
+  const effective = gate.effectivePixelMetrics(fullFrame, checks);
+  assert.equal(effective.scope, 'certified-band-outside');
+  assert.equal(effective.pixelsOutsideBand, 48);
+  assert.ok(effective.meanRgbDelta <= 1);
+  assert.ok(effective.ssim >= 0.99);
+  assert.equal(effective.pixelDiffRatio, fullFrame.pixelDiffRatio);
+  assert.deepEqual(effective.fullFrame, { meanRgbDelta: 1.25, ssim: 0.936 });
+  assert.equal(gate.bandOutsidePixelMetrics(reference, actual, new Uint8Array(64).fill(1)), null);
+});
+
+test('a band-outside difference keeps the full-frame metrics failing', function bandOutsideRejected() {
+  const reference = image(), actual = image();
+  pixel(reference, 0, 0, [0, 0, 0, 255]);
+  pixel(actual, 0, 0, [0, 0, 0, 255]);
+  pixel(actual, 6, 6, [0, 0, 0, 255]);
+  const edge = [{ a: { x: 2, y: 0 }, b: { x: 2, y: 8 }, errorBound: 0 }];
+  const checks = gate.compareImages(reference, actual, caseValue(), certifiedGeometry(edge));
+  assert.equal(checks.geometryBoundCertified, true);
+  assert.equal(checks.passed, false);
+  assert.equal(checks.regions[0].maxChannelDeltaOutsideBand, 255);
+  assert.equal(checks.bandOutsideMetrics, null);
+  assert.equal(checks.pixelMetricsScope, 'full-frame');
+  const fullFrame = { pixelDiffRatio: 0.02, meanRgbDelta: 1.8, ssim: 0.9 };
+  const effective = gate.effectivePixelMetrics(fullFrame, checks);
+  assert.equal(effective.scope, 'full-frame');
+  assert.equal(effective.meanRgbDelta, 1.8);
+  assert.equal(effective.ssim, 0.9);
+  assert.ok(effective.meanRgbDelta > 1);
+  assert.ok(effective.ssim < 0.99);
+});
+
+test('an uncertified source frame keeps full-frame metrics even where a band would apply', function uncertifiedFullFrame() {
+  const reference = image(), actual = image();
+  pixel(actual, 2, 2, [0, 0, 0, 255]);
+  const edge = [{ a: { x: 2, y: 0 }, b: { x: 2, y: 8 }, errorBound: 0 }];
+  const geometry = { ...certifiedGeometry(edge),
+    sourceDraws: [{ passed: true, certificate: { passed: false, bound: 0 } }] };
+  const checks = gate.compareImages(reference, actual, caseValue(), geometry);
+  assert.equal(checks.geometryBoundCertified, false);
+  // Without the certificate the ink edge is not even an admitted band, so the diff pixel stays in
+  // the strict channel check and the full frame remains the metric population.
+  assert.equal(checks.regions[0].pixelsInBand, 0);
+  assert.equal(checks.regions[0].maxChannelDeltaOutsideBand, 255);
+  assert.equal(checks.bandOutsideMetrics, null);
+  assert.equal(checks.pixelMetricsScope, 'full-frame');
+  const fullFrame = { pixelDiffRatio: 0.02, meanRgbDelta: 1.4, ssim: 0.92 };
+  const effective = gate.effectivePixelMetrics(fullFrame, checks);
+  assert.equal(effective.scope, 'full-frame');
+  assert.equal(effective.meanRgbDelta, fullFrame.meanRgbDelta);
+  assert.equal(effective.ssim, fullFrame.ssim);
+});
+
 test('soft edge bands are declared per case and limited to raster cases', function softBandCase() {
   assert.equal(caseValue({ category: 'raster', softEdgePx: 28 }).softEdgePx, 28);
   assert.equal(caseValue({ category: 'raster' }).softEdgePx, 0);
@@ -296,7 +369,7 @@ test('report surfaces the svg clock, source witness failures and command stderr'
       results: [
         { case: { id: 'clock-sample' }, time: 1.25, effectiveUs: 1250000, svgCurrentTime: 1.25,
           witnessSource: 'missing', sourceWitness: { failed: ['missing actual source draw'] },
-          metrics: { pixelDiffRatio: 0, meanRgbDelta: 0, ssim: 1 },
+          metrics: { pixelDiffRatio: 0, meanRgbDelta: 0, ssim: 1, scope: 'certified-band-outside' },
           checks: { failureReason: 'witness source correspondence failed' },
           failureReason: 'witness source correspondence failed', passed: false },
         { case: { id: 'failed-command' }, time: 0, witnessSource: 'missing', passed: false,
@@ -304,6 +377,7 @@ test('report surfaces the svg clock, source witness failures and command stderr'
       ] }, outDir);
     const report = fs.readFileSync(path.join(outDir, 'report.md'), 'utf8');
     assert.match(report, /1\.25 \(1250000us\)/);
+    assert.match(report, /certified-band-outside/);
     assert.match(report, /sourceWitness: missing actual source draw/);
     assert.match(report, /stderr: pagx render: error: font reshape failed/);
   } finally {
