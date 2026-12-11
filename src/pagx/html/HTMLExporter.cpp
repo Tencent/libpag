@@ -19,6 +19,7 @@
 #include "pagx/HTMLExporter.h"
 #include <algorithm>
 #include <cctype>
+#include <cstddef>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -26,6 +27,7 @@
 #include "pagx/html/HTMLAnimationWriter.h"
 #include "pagx/html/HTMLBuilder.h"
 #include "pagx/html/HTMLStyleExtractor.h"
+#include "pagx/html/HTMLTextureFilterRenderer.h"
 #include "pagx/html/HTMLWriter.h"
 #if defined(PAG_BUILD_HTML) || defined(PAG_BUILD_PPT)
 #include "pagx/utils/MemZipWriter.h"
@@ -257,7 +259,7 @@ static std::string WrapAsHTMLDocument(const std::string& fragment, float width, 
 namespace {
 
 std::string BuildHTML(PAGXDocument& doc, HTMLOutputMode mode, const HTMLExporter::Options& options,
-                      HTMLWriterContext& ctx, bool exportAnimations,
+                      bool bakeUnsupported, HTMLWriterContext& ctx, bool exportAnimations,
                       std::string* errorMsg = nullptr) {
   if (!doc.isLayoutApplied()) {
     doc.applyLayout();
@@ -310,9 +312,14 @@ std::string BuildHTML(PAGXDocument& doc, HTMLOutputMode mode, const HTMLExporter
     ctx.woff2Fonts[font] = std::move(result);
   }
 
+  CollectMaskReferenceLayers(doc, &ctx.maskReferenceLayers);
+  if (bakeUnsupported) {
+    HTMLTextureFilterRenderer::RenderAll(doc, &ctx, ctx.rasterScale, &ctx.bakedTextureLayers);
+  }
+
   HTMLBuilder html(0, 4096);
   HTMLBuilder defs(2, 4096);
-  HTMLWriter writer(&defs, &ctx);
+  HTMLWriter writer(&defs, &ctx, &doc);
 
   // Root div
   std::string rootStyle = "position:relative;width:" + CssFloatToString(doc.width) +
@@ -324,11 +331,10 @@ std::string BuildHTML(PAGXDocument& doc, HTMLOutputMode mode, const HTMLExporter
 
   // Render layers into body content
   HTMLBuilder body(1, 4096);
-  CollectMaskReferenceLayers(doc, &writer.maskReferenceLayers);
   for (auto* layer : doc.layers) {
     // A layer referenced as another layer's mask is a clip shape, not content. Importers keep it
     // visible for downstream consumers, so the visibility check alone cannot skip it.
-    if (writer.maskReferenceLayers.count(layer) != 0) {
+    if (ctx.maskReferenceLayers.count(layer) != 0) {
       continue;
     }
     writer.writeLayer(body, layer);
@@ -408,28 +414,41 @@ std::string BuildHTML(PAGXDocument& doc, HTMLOutputMode mode, const HTMLExporter
 std::string BuildHTMLForDirectory(PAGXDocument& doc, const std::string& writeDir,
                                   const std::string& urlPrefix, HTMLOutputMode mode,
                                   const HTMLExporter::Options& options, bool exportAnimations,
-                                  std::string* errorMsg = nullptr) {
+                                  bool bakeUnsupported, std::string* errorMsg = nullptr,
+                                  std::vector<std::string>* warnings = nullptr) {
   HTMLWriterContext ctx;
   ctx.docWidth = doc.width;
   ctx.docHeight = doc.height;
   ctx.staticImgDir = writeDir;
   ctx.staticImgUrlPrefix = urlPrefix;
   ctx.rasterScale = std::clamp(options.rasterScale, 0.01f, 4.0f);
+  ctx.warnings = warnings;
 
-  return BuildHTML(doc, mode, options, ctx, exportAnimations, errorMsg);
+  return BuildHTML(doc, mode, options, bakeUnsupported, ctx, exportAnimations, errorMsg);
+}
+
+HTMLExportOptions NormalizeHTMLExportOptions(const HTMLExportOptions& options) {
+  HTMLExportOptions result = {};
+  result.rasterScale =
+      ReadExportOption(options, offsetof(HTMLExportOptions, rasterScale), result.rasterScale);
+  result.extractStyleSheet = ReadExportOption(
+      options, offsetof(HTMLExportOptions, extractStyleSheet), result.extractStyleSheet);
+  result.bakeUnsupported = ReadExportOption(options, offsetof(HTMLExportOptions, bakeUnsupported),
+                                            result.bakeUnsupported);
+  return result;
 }
 
 }  // namespace
 
 std::string HTMLExporter::ToHTML(PAGXDocument& doc, const std::string& resourceDir,
-                                 HTMLOutputMode mode, const Options& options,
-                                 std::string* errorMsg) {
-  return ToHTML(doc, resourceDir, mode, options, false, errorMsg);
+                                 HTMLOutputMode mode, const Options& options, std::string* errorMsg,
+                                 std::vector<std::string>* warnings) {
+  return ToHTML(doc, resourceDir, mode, options, false, errorMsg, warnings);
 }
 
 std::string HTMLExporter::ToHTML(PAGXDocument& doc, const std::string& resourceDir,
                                  HTMLOutputMode mode, const Options& options, bool exportAnimations,
-                                 std::string* errorMsg) {
+                                 std::string* errorMsg, std::vector<std::string>* warnings) {
   if (!CheckOutputViewExportSupport(doc, "HTML", errorMsg)) {
     return {};
   }
@@ -468,17 +487,20 @@ std::string HTMLExporter::ToHTML(PAGXDocument& doc, const std::string& resourceD
     urlPrefix += '/';
   }
 
-  return BuildHTMLForDirectory(doc, resourceDir, urlPrefix, mode, options, exportAnimations,
-                               errorMsg);
+  auto normalized = NormalizeHTMLExportOptions(options);
+  return BuildHTMLForDirectory(doc, resourceDir, urlPrefix, mode, normalized, exportAnimations,
+                               normalized.bakeUnsupported, errorMsg, warnings);
 }
 
 bool HTMLExporter::ToFile(PAGXDocument& document, const std::string& filePath,
-                          const Options& options, std::string* errorMsg) {
-  return ToFile(document, filePath, options, false, errorMsg);
+                          const Options& options, std::string* errorMsg,
+                          std::vector<std::string>* warnings) {
+  return ToFile(document, filePath, options, false, errorMsg, warnings);
 }
 
 bool HTMLExporter::ToFile(PAGXDocument& document, const std::string& filePath,
-                          const Options& options, bool exportAnimations, std::string* errorMsg) {
+                          const Options& options, bool exportAnimations, std::string* errorMsg,
+                          std::vector<std::string>* warnings) {
   if (!CheckOutputViewExportSupport(document, "HTML", errorMsg)) {
     return false;
   }
@@ -530,8 +552,10 @@ bool HTMLExporter::ToFile(PAGXDocument& document, const std::string& filePath,
 
   // ToFile always produces a full HTML document (standalone file needs DOCTYPE). The markup has to
   // reference the final directory name, not the staging one.
+  auto normalized = NormalizeHTMLExportOptions(options);
   auto html = BuildHTMLForDirectory(document, stagingDir.string(), stem + "/",
-                                    HTMLOutputMode::FullDocument, options, exportAnimations);
+                                    HTMLOutputMode::FullDocument, normalized, exportAnimations,
+                                    normalized.bakeUnsupported, errorMsg, warnings);
   if (html.empty()) {
     std::filesystem::remove_all(stagingDir, ec);
     if (errorMsg && errorMsg->empty()) {
@@ -648,26 +672,30 @@ bool HTMLExporter::ToFile(PAGXDocument& document, const std::string& filePath,
 }
 
 std::shared_ptr<Data> HTMLExporter::ToData(PAGXDocument& document, const Options& options,
-                                           std::string* errorMsg) {
-  return ToData(document, options, false, errorMsg);
+                                           std::string* errorMsg,
+                                           std::vector<std::string>* warnings) {
+  return ToData(document, options, false, errorMsg, warnings);
 }
 
 std::shared_ptr<Data> HTMLExporter::ToData(PAGXDocument& document, const Options& options,
-                                           bool exportAnimations, std::string* errorMsg) {
+                                           bool exportAnimations, std::string* errorMsg,
+                                           std::vector<std::string>* warnings) {
   if (!CheckOutputViewExportSupport(document, "HTML", errorMsg)) {
     return nullptr;
   }
 #if defined(PAG_BUILD_HTML) || defined(PAG_BUILD_PPT)
+  auto normalized = NormalizeHTMLExportOptions(options);
   MemZipWriter zipWriter;
   HTMLWriterContext ctx;
   ctx.docWidth = document.width;
   ctx.docHeight = document.height;
   ctx.zipWriter = &zipWriter;
   ctx.staticImgUrlPrefix = "assets/";
-  ctx.rasterScale = std::clamp(options.rasterScale, 0.01f, 4.0f);
+  ctx.rasterScale = std::clamp(normalized.rasterScale, 0.01f, 4.0f);
+  ctx.warnings = warnings;
 
-  auto html =
-      BuildHTML(document, HTMLOutputMode::FullDocument, options, ctx, exportAnimations, errorMsg);
+  auto html = BuildHTML(document, HTMLOutputMode::FullDocument, normalized,
+                        normalized.bakeUnsupported, ctx, exportAnimations, errorMsg);
   if (html.empty()) {
     if (errorMsg && errorMsg->empty()) {
       *errorMsg = "document produced no HTML output.";
@@ -687,6 +715,7 @@ std::shared_ptr<Data> HTMLExporter::ToData(PAGXDocument& document, const Options
 #else
   (void)document;
   (void)options;
+  (void)warnings;
   (void)exportAnimations;
   if (errorMsg) {
     *errorMsg = "HTML ZIP export requires PAG_BUILD_HTML or PAG_BUILD_PPT.";

@@ -17,8 +17,11 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "pagx/html/importer/HTMLSvgFilterDecoder.h"
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <unordered_map>
+#include "pagx/DocumentAccess.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/html/importer/HTMLDetail.h"
 #include "pagx/html/importer/HTMLDiagnosticSink.h"
@@ -29,8 +32,11 @@
 #include "pagx/nodes/ColorMatrixFilter.h"
 #include "pagx/nodes/DropShadowFilter.h"
 #include "pagx/nodes/InnerShadowFilter.h"
+#include "pagx/nodes/TextureFilter.h"
 #include "pagx/svg/SVGBlendMode.h"
+#include "pagx/svg/SVGTextureFilterUtils.h"
 #include "pagx/utils/StringParser.h"
+#include "pagx/utils/TextureFilterUtils.h"
 #include "pagx/xml/XMLDOM.h"
 
 namespace pagx {
@@ -126,9 +132,9 @@ bool IsAlphaExtractMatrix(const std::shared_ptr<DOMNode>& node) {
   if (v.size() != kMatrixSize) return false;
   for (size_t i = 0; i < v.size(); i++) {
     if (i == kAlphaOnAlphaColumn) continue;
-    if (v[i] != 0.0f) return false;
+    if (std::fabs(v[i]) > 1e-6f) return false;
   }
-  return v[kAlphaOnAlphaColumn] != 0.0f;
+  return std::fabs(v[kAlphaOnAlphaColumn]) > 1e-6f;
 }
 
 // True when the feColorMatrix has the DropShadow colour-fill shape: only the three colour constant
@@ -243,8 +249,9 @@ class FilterGraph {
 // as plain methods rather than threading the graph / document through every call.
 class FilterMatcher {
  public:
-  FilterMatcher(FilterGraph& graph, PAGXDocument* document, HTMLValueParser& valueParser)
-      : _graph(graph), _document(document), _valueParser(valueParser) {
+  FilterMatcher(FilterGraph& graph, PAGXDocument* document, HTMLValueParser& valueParser,
+                HTMLDiagnosticSink* diagnostics)
+      : _graph(graph), _document(document), _valueParser(valueParser), _diagnostics(diagnostics) {
   }
 
   // Decodes the whole graph into a filter chain by matching forwards from SourceGraphic, each
@@ -276,6 +283,7 @@ class FilterMatcher {
   FilterGraph& _graph;
   PAGXDocument* _document;
   HTMLValueParser& _valueParser;
+  HTMLDiagnosticSink* _diagnostics;
 
   // Tries each filter sub-graph anchored on the current pipeline input. On a match, writes the
   // PAGX filter to `filter`, marks the consumed primitives, and returns the matched sub-graph's
@@ -285,6 +293,7 @@ class FilterMatcher {
     if ((output = matchDropShadow(inputIndex, filter)) != kNoMatch) return output;
     if ((output = matchInnerShadow(inputIndex, filter)) != kNoMatch) return output;
     if ((output = matchBlend(inputIndex, filter)) != kNoMatch) return output;
+    if ((output = matchTexture(inputIndex, filter)) != kNoMatch) return output;
     if ((output = matchBlur(inputIndex, filter)) != kNoMatch) return output;
     if ((output = matchColorMatrix(inputIndex, filter)) != kNoMatch) return output;
     return kNoMatch;
@@ -401,6 +410,64 @@ class FilterMatcher {
       prim.consumed = true;
       filter = blur;
       return static_cast<int>(i);
+    }
+    return kNoMatch;
+  }
+
+  // ---- TextureFilter: feTurbulence -> feDisplacementMap [-> atop]. ----
+  int matchTexture(int inputIndex, LayerFilter*& filter) {
+    for (size_t i = 0; i < _graph.primitives.size(); i++) {
+      auto& displacement = _graph.primitives[i];
+      if (displacement.consumed || !IsSVGTextureDisplacementNode(displacement.node)) continue;
+      if (!readsInput(displacement, inputIndex)) continue;
+
+      int noiseIndex = _graph.producerOf(displacement.in2);
+      if (noiseIndex < 0) continue;
+      auto& noise = _graph.primitives[static_cast<size_t>(noiseIndex)];
+      if (noise.consumed || !IsSVGTextureNoiseNode(noise.node)) {
+        continue;
+      }
+      int output = static_cast<int>(i);
+      int transferIndex = consumerNamed(output, "feComponentTransfer");
+      if (transferIndex >= 0 && !pagx::IsIdentityAlphaTransfer(
+                                    _graph.primitives[static_cast<size_t>(transferIndex)].node)) {
+        continue;
+      }
+      int compositeIndex =
+          consumerNamed(transferIndex >= 0 ? transferIndex : output, "feComposite");
+      bool clipsToShape = false;
+      if (compositeIndex >= 0) {
+        auto& composite = _graph.primitives[static_cast<size_t>(compositeIndex)];
+        clipsToShape = Trim(Attr(composite.node, "operator")) == "atop" &&
+                       _graph.producerOf(composite.in2) == inputIndex;
+      }
+
+      auto attributes = ReadSVGTextureFilterAttributes(noise.node, displacement.node, clipsToShape);
+      auto parsed = ParseSVGTextureFilterAttributes(attributes);
+      for (const auto& warning : parsed.warnings) {
+        _diagnostics->warn("html: " + warning);
+      }
+      if (!parsed.matched) {
+        continue;
+      }
+      auto* texture = _document->makeNode<TextureFilter>();
+      texture->sizeX = parsed.params.sizeX;
+      texture->sizeY = parsed.params.sizeY;
+      texture->radius = parsed.params.radius;
+      texture->seed = parsed.params.seed;
+      texture->clipToShape = clipsToShape;
+
+      noise.consumed = true;
+      displacement.consumed = true;
+      if (clipsToShape) {
+        if (transferIndex >= 0) {
+          _graph.primitives[static_cast<size_t>(transferIndex)].consumed = true;
+        }
+        _graph.primitives[static_cast<size_t>(compositeIndex)].consumed = true;
+        output = compositeIndex;
+      }
+      filter = texture;
+      return output;
     }
     return kNoMatch;
   }
@@ -623,6 +690,7 @@ void HTMLSvgFilterDecoder::bindDocument(PAGXDocument* document) {
 }
 
 std::vector<LayerFilter*> HTMLSvgFilterDecoder::decode(const std::string& filterId) {
+  auto initialNodeCount = _document->nodes.size();
   auto filterNode = _svgEmitter.lookupSharedDef(filterId);
   if (filterNode == nullptr || !NameIs(filterNode, "filter")) {
     _diagnostics.warn("html: filter references an unknown <filter> id '" + filterId + "'; ignored");
@@ -634,12 +702,13 @@ std::vector<LayerFilter*> HTMLSvgFilterDecoder::decode(const std::string& filter
     return {};
   }
 
-  FilterMatcher matcher(graph, _document, _valueParser);
+  FilterMatcher matcher(graph, _document, _valueParser, &_diagnostics);
   auto result = matcher.run();
   // Success requires that every primitive folded into some matched sub-graph; a leftover primitive
-  // means the filter does something outside the five supported templates, so drop it whole rather
+  // means the filter does something outside the supported templates, so drop it whole rather
   // than emit a partial chain.
   if (!matcher.allConsumed()) {
+    detail::DocumentAccess::RemoveNodesCreatedAfter(*_document, initialNodeCount);
     _diagnostics.warn("html: <filter> '" + filterId +
                       "' uses primitives outside the supported set; ignored");
     return {};

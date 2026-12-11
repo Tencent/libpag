@@ -263,9 +263,9 @@ class PAGXDocument : public Node {
   void adoptNodes(PAGXDocument& other);
 
   /**
-   * Errors collected during parsing. Non-empty errors indicate structural issues in the source
-   * document but do not prevent the document from being returned. The parsed content may be
-   * incomplete where errors occurred.
+   * Parse diagnostics collected by importers. Entries prefixed with `warning:` are recoverable and
+   * describe normalized or unsupported input; unprefixed entries are structural errors. Importers
+   * may still return a usable document when the list contains only warnings.
    */
   std::vector<std::string> errors = {};
 

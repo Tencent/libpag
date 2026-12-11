@@ -80,6 +80,7 @@
 #include "pagx/nodes/TextBox.h"
 #include "pagx/nodes/TextModifier.h"
 #include "pagx/nodes/TextPath.h"
+#include "pagx/nodes/TextureFilter.h"
 #include "pagx/nodes/TransitionCondition.h"
 #include "pagx/nodes/TrimPath.h"
 #include "pagx/nodes/ViewModel.h"
@@ -93,6 +94,7 @@
 #include "pagx/utils/LayerTransformUtils.h"
 #include "pagx/utils/OutputView.h"
 #include "pagx/utils/StringParser.h"
+#include "pagx/utils/TextureFilterUtils.h"
 #include "pagx/xml/XMLDOM.h"
 
 namespace pagx {
@@ -213,6 +215,7 @@ static BlendFilter* ParseBlendFilter(const DOMNode* node, PAGXDocument* doc);
 static ColorMatrixFilter* ParseColorMatrixFilter(const DOMNode* node, PAGXDocument* doc);
 static NoiseStyle* ParseNoiseStyle(const DOMNode* node, PAGXDocument* doc);
 static NoiseFilter* ParseNoiseFilter(const DOMNode* node, PAGXDocument* doc);
+static TextureFilter* ParseTextureFilter(const DOMNode* node, PAGXDocument* doc);
 
 // A `mask="@id"` reference whose target Layer was not yet registered when the owning Layer was
 // parsed. A mask layer is commonly authored as a (later-parsed) descendant of the masked layer —
@@ -677,7 +680,7 @@ static Layer* ParseLayer(const DOMNode* node, PAGXDocument* doc) {
                     " DropShadowStyle, InnerShadowStyle, BackgroundBlurStyle, NoiseStyle,"
                     " GlassStyle,"
                     " BlurFilter, DropShadowFilter, InnerShadowFilter,"
-                    " BlendFilter, ColorMatrixFilter, NoiseFilter.");
+                    " BlendFilter, ColorMatrixFilter, NoiseFilter, TextureFilter.");
   }
 
   return layer;
@@ -747,7 +750,8 @@ static void ParseFilters(const DOMNode* node, Layer* layer, PAGXDocument* doc) {
                   "Element '" + current->name +
                       "' is not allowed in 'filters'."
                       " Expected: BlurFilter, DropShadowFilter,"
-                      " InnerShadowFilter, BlendFilter, ColorMatrixFilter, NoiseFilter.");
+                      " InnerShadowFilter, BlendFilter, ColorMatrixFilter, NoiseFilter,"
+                      " TextureFilter.");
     }
   }
 }
@@ -899,6 +903,9 @@ static LayerFilter* ParseLayerFilter(const DOMNode* node, PAGXDocument* doc) {
   }
   if (node->name == "NoiseFilter") {
     return ParseNoiseFilter(node, doc);
+  }
+  if (node->name == "TextureFilter") {
+    return ParseTextureFilter(node, doc);
   }
   return nullptr;
 }
@@ -2650,6 +2657,54 @@ static NoiseFilter* ParseNoiseFilter(const DOMNode* node, PAGXDocument* doc) {
     filter->secondColor = GetColorAttribute(node, "secondColor", doc);
   }
   filter->opacity = GetFloatAttribute(node, "opacity", Default<NoiseFilter>().opacity, doc);
+  return filter;
+}
+
+static float GetTextureFloatAttribute(const DOMNode* node, const std::string& name,
+                                      float defaultValue, PAGXDocument* doc) {
+  auto* value = node->findAttribute(name);
+  if (value == nullptr || value->empty()) {
+    return defaultValue;
+  }
+  float parsed = 0;
+  if (!ParseFiniteFloat(*value, &parsed)) {
+    ReportError(doc, node, "Invalid finite value '" + *value + "' for '" + name + "' attribute.");
+    return defaultValue;
+  }
+  return parsed;
+}
+
+static TextureFilter* ParseTextureFilter(const DOMNode* node, PAGXDocument* doc) {
+  auto filter = makeNodeFromXML<TextureFilter>(node, doc);
+  if (!filter) {
+    return nullptr;
+  }
+  filter->sizeX = GetTextureFloatAttribute(node, "sizeX", Default<TextureFilter>().sizeX, doc);
+  filter->sizeY = GetTextureFloatAttribute(node, "sizeY", Default<TextureFilter>().sizeY, doc);
+  filter->radius = GetTextureFloatAttribute(node, "radius", Default<TextureFilter>().radius, doc);
+  auto validation = ValidateTextureFilterParams(filter->sizeX, filter->sizeY, filter->radius);
+  if (validation.sizeXClamped) {
+    ReportError(doc, node, "TextureFilter sizeX was clamped to the supported [0,100] range.");
+  }
+  if (validation.sizeYClamped) {
+    ReportError(doc, node, "TextureFilter sizeY was clamped to the supported [0,100] range.");
+  }
+  if (validation.radiusClamped) {
+    ReportError(doc, node, "TextureFilter radius was clamped to the supported [0,100] range.");
+  }
+  filter->sizeX = validation.params.sizeX;
+  filter->sizeY = validation.params.sizeY;
+  filter->radius = validation.params.radius;
+  auto seed = Default<TextureFilter>().seed;
+  auto* seedAttribute = node->findAttribute("seed");
+  if (seedAttribute != nullptr && !seedAttribute->empty() &&
+      !ParseTextureSeed(*seedAttribute, &seed)) {
+    ReportError(doc, node, "TextureFilter seed must be an unsigned 32-bit integer; using 0.");
+    seed = Default<TextureFilter>().seed;
+  }
+  filter->seed = seed;
+  filter->clipToShape =
+      GetBoolAttribute(node, "clipToShape", Default<TextureFilter>().clipToShape, doc);
   return filter;
 }
 

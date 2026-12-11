@@ -18,7 +18,11 @@
 
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <string>
+#include <type_traits>
 #include <unordered_set>
 #include <vector>
 #include "pagx/nodes/Element.h"
@@ -32,7 +36,29 @@
 
 namespace pagx {
 
+/**
+ * Reads one field from an extensible export-options struct. `structSize` describes the readable
+ * prefix supplied by the caller; fields outside that prefix use `fallback`.
+ */
+template <typename Options, typename T>
+T ReadExportOption(const Options& options, std::size_t offset, T fallback) {
+  static_assert(std::is_trivially_copyable<T>::value,
+                "Export option fields must be trivially copyable.");
+  const std::size_t declaredSize = options.structSize;
+  if (declaredSize == 0) {
+    return fallback;
+  }
+  const std::size_t readableSize = declaredSize < sizeof(Options) ? declaredSize : sizeof(Options);
+  if (offset > readableSize || sizeof(T) > readableSize - offset) {
+    return fallback;
+  }
+  T value = fallback;
+  std::memcpy(&value, reinterpret_cast<const char*>(&options) + offset, sizeof(T));
+  return value;
+}
+
 class PAGXDocument;
+class TextureFilter;
 
 struct FillStrokeInfo {
   const Fill* fill = nullptr;
@@ -64,6 +90,10 @@ bool HasForegroundPainter(const std::vector<Element*>& contents);
  * spelling on every <text>/<span> reference, otherwise the browser cannot resolve the font.
  */
 std::string EscapeCssFontFamily(const std::string& family);
+
+// Returns the largest outward texture displacement margin around a unit rectangle, in layer-local
+// units.
+float TextureFilterOutset(const TextureFilter* filter);
 
 /**
  * Escapes a font-family value for safe emission inside a CSS declaration wrapped in single

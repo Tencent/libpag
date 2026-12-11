@@ -61,6 +61,7 @@
 #include "pagx/nodes/TextBox.h"
 #include "pagx/nodes/TextModifier.h"
 #include "pagx/nodes/TextPath.h"
+#include "pagx/nodes/TextureFilter.h"
 #include "pagx/nodes/TrimPath.h"
 #include "pagx/runtime/Matrix3DDecompose.h"
 #include "pagx/utils/LayerTransformUtils.h"
@@ -1001,6 +1002,14 @@ static std::vector<ChannelDef> BuildNoiseFilterFields() {
   };
 }
 
+static std::vector<ChannelDef> BuildTextureFilterFields() {
+  return {
+      FIELD_FLOAT(TextureFilter, "sizeX", sizeX, Anim),
+      FIELD_FLOAT(TextureFilter, "sizeY", sizeY, Anim),
+      FIELD_FLOAT(TextureFilter, "radius", radius, Anim),
+  };
+}
+
 const std::vector<ChannelDef>& ChannelsFor(NodeType type) {
   static const std::vector<ChannelDef> empty = {};
   // Each table is built once on first use. Static locals keep the member-pointer-generated access
@@ -1140,6 +1149,10 @@ const std::vector<ChannelDef>& ChannelsFor(NodeType type) {
     }
     case NodeType::NoiseFilter: {
       static const std::vector<ChannelDef> table = BuildNoiseFilterFields();
+      return table;
+    }
+    case NodeType::TextureFilter: {
+      static const std::vector<ChannelDef> table = BuildTextureFilterFields();
       return table;
     }
     default:

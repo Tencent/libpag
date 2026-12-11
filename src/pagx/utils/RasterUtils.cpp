@@ -104,6 +104,7 @@ struct MaskedLayerDrawer {
   const std::shared_ptr<tgfx::Layer>& targetLayer;
   const tgfx::Layer* coordinateSpace;
   const tgfx::Rect& bounds;
+  ExternalMaskMode externalMaskMode;
 
   bool operator()(tgfx::Canvas* canvas) const {
     canvas->translate(-bounds.left, -bounds.top);
@@ -112,7 +113,7 @@ struct MaskedLayerDrawer {
       return true;
     }
     RasterLayerParent parent;
-    if (!parent.prepare(root, targetLayer, false)) {
+    if (!parent.prepare(root, targetLayer, externalMaskMode == ExternalMaskMode::Release)) {
       return false;
     }
     const auto& wrapper = parent.layer();
@@ -298,8 +299,9 @@ std::shared_ptr<tgfx::Data> RenderMaskedLayer(GPUContext* gpu,
   }
   int width = static_cast<int>(ceilf(globalBounds.width()));
   int height = static_cast<int>(ceilf(globalBounds.height()));
-  auto result = RenderToPNG(context, width, height, pixelScale,
-                            MaskedLayerDrawer{root, targetLayer, root.get(), globalBounds});
+  auto result = RenderToPNG(
+      context, width, height, pixelScale,
+      MaskedLayerDrawer{root, targetLayer, root.get(), globalBounds, ExternalMaskMode::Preserve});
   gpu->unlock();
   return result;
 }
@@ -311,6 +313,44 @@ std::shared_ptr<tgfx::Data> RenderMaskedLayer(GPUContext* gpu,
                                               float pixelScale) {
   auto coordinateSpace = targetCoordinateSpace != nullptr ? targetCoordinateSpace : root.get();
   auto bounds = ComputeRasterizedLayerBoundsInSpace(targetLayer, coordinateSpace);
+  return RenderMaskedLayer(gpu, root, targetLayer, coordinateSpace, bounds, pixelScale);
+}
+
+std::shared_ptr<tgfx::Data> RenderMaskedLayer(GPUContext* gpu,
+                                              const std::shared_ptr<tgfx::Layer>& root,
+                                              const std::shared_ptr<tgfx::Layer>& targetLayer,
+                                              const tgfx::Layer* targetCoordinateSpace,
+                                              const tgfx::Rect& bounds, float pixelScale) {
+  return RenderMaskedLayer(gpu, root, targetLayer, targetCoordinateSpace, bounds, pixelScale,
+                           ExternalMaskMode::Preserve);
+}
+
+std::shared_ptr<tgfx::Data> RenderMaskedLayer(GPUContext* gpu,
+                                              const std::shared_ptr<tgfx::Layer>& root,
+                                              const std::shared_ptr<tgfx::Layer>& targetLayer,
+                                              const tgfx::Layer* targetCoordinateSpace,
+                                              const tgfx::Rect& bounds, float pixelScale,
+                                              ExternalMaskMode externalMaskMode) {
+  if (bounds.isEmpty() || bounds.width() <= 0 || bounds.height() <= 0) {
+    return nullptr;
+  }
+  auto coordinateSpace = targetCoordinateSpace != nullptr ? targetCoordinateSpace : root.get();
+  auto context = gpu->lockContext();
+  if (context == nullptr) {
+    return nullptr;
+  }
+  int width = static_cast<int>(ceilf(bounds.width()));
+  int height = static_cast<int>(ceilf(bounds.height()));
+  auto result =
+      RenderToPNG(context, width, height, pixelScale,
+                  MaskedLayerDrawer{root, targetLayer, coordinateSpace, bounds, externalMaskMode});
+  gpu->unlock();
+  return result;
+}
+
+std::shared_ptr<tgfx::Data> RenderLayerCompositeWithBackdrop(
+    GPUContext* gpu, const std::shared_ptr<tgfx::Layer>& root,
+    const std::shared_ptr<tgfx::Layer>& targetLayer, const tgfx::Rect& bounds, float pixelScale) {
   if (bounds.isEmpty() || bounds.width() <= 0 || bounds.height() <= 0) {
     return nullptr;
   }
@@ -318,33 +358,14 @@ std::shared_ptr<tgfx::Data> RenderMaskedLayer(GPUContext* gpu,
   if (context == nullptr) {
     return nullptr;
   }
-  int width = static_cast<int>(ceilf(bounds.width()));
-  int height = static_cast<int>(ceilf(bounds.height()));
-  auto result = RenderToPNG(context, width, height, pixelScale,
-                            MaskedLayerDrawer{root, targetLayer, coordinateSpace, bounds});
-  gpu->unlock();
-  return result;
-}
-
-std::shared_ptr<tgfx::Data> RenderLayerCompositeWithBackdrop(
-    GPUContext* gpu, const std::shared_ptr<tgfx::Layer>& root,
-    const std::shared_ptr<tgfx::Layer>& targetLayer, float pixelScale) {
-  auto globalBounds = ComputeRasterizedLayerBounds(root, targetLayer);
-  if (globalBounds.isEmpty()) {
-    return nullptr;
-  }
-  auto context = gpu->lockContext();
-  if (context == nullptr) {
-    return nullptr;
-  }
-  int width = static_cast<int>(ceilf(globalBounds.width()));
-  int height = static_cast<int>(ceilf(globalBounds.height()));
+  int width = static_cast<int>(bounds.width());
+  int height = static_cast<int>(bounds.height());
   // Hide every layer that is drawn after the target along its ancestor chain so the bake captures
   // only the target plus its true backdrop (pixels drawn before it). Without this guard the
   // surrounding writer would re-emit those siblings on top of the PNG, double-painting them.
   BackdropSiblingMask hideMask(root, targetLayer);
   auto result =
-      RenderToPNG(context, width, height, pixelScale, BackdropCompositeDrawer{root, globalBounds});
+      RenderToPNG(context, width, height, pixelScale, BackdropCompositeDrawer{root, bounds});
   gpu->unlock();
   return result;
 }

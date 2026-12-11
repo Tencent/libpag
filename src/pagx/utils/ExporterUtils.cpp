@@ -17,10 +17,15 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "pagx/utils/ExporterUtils.h"
+#include <algorithm>
 #include <cmath>
 #include "base/utils/MathUtil.h"
+#include "pagx/PAGXDefaults.h"
 #include "pagx/PAGXDocument.h"
+#include "pagx/nodes/TextureFilter.h"
 #include "pagx/runtime/Matrix3DDecompose.h"
+#include "pagx/utils/TextureFilterUtils.h"
+#include "tgfx/layers/filters/TextureFilter.h"
 
 namespace pagx {
 
@@ -87,6 +92,21 @@ std::string EscapeCssFontFamily(const std::string& family) {
     out += c;
   }
   return out;
+}
+
+float TextureFilterOutset(const TextureFilter* filter) {
+  auto normalized = NormalizeTextureFilterParams(filter->sizeX, filter->sizeY, filter->radius);
+  auto runtime = tgfx::TextureFilter::Make(normalized.sizeX, normalized.sizeY, normalized.radius,
+                                           filter->seed, filter->clipToShape);
+  if (runtime == nullptr) {
+    return 0.0f;
+  }
+  auto bounds = runtime->filterBounds(tgfx::Rect::MakeWH(1.0f, 1.0f), 1.0f);
+  auto left = std::max(0.0f, -bounds.left);
+  auto top = std::max(0.0f, -bounds.top);
+  auto right = std::max(0.0f, bounds.x() + bounds.width() - 1.0f);
+  auto bottom = std::max(0.0f, bounds.y() + bounds.height() - 1.0f);
+  return std::max({left, top, right, bottom});
 }
 
 Matrix BuildLayerMatrix(const Layer* layer) {

@@ -55,6 +55,14 @@ namespace pagx {
 using pag::DegreesToRadians;
 using pag::FloatNearlyZero;
 
+void HTMLWriterContext::addWarning(std::string message) {
+  if (warnings != nullptr) {
+    warnings->push_back(std::move(message));
+  } else {
+    std::cerr << message << std::endl;
+  }
+}
+
 bool HTMLWriterContext::writeResource(const std::string& relativePath, const void* bytes,
                                       size_t size, std::string* errorMsg) {
   if (zipWriter != nullptr) {
@@ -225,7 +233,7 @@ static std::pair<std::string, std::string> SplitStemExt(const std::string& filen
 // returns the relative URL the HTML should reference. Same-source paths are copied at most
 // once per document via ctx->externalImageCopies; distinct sources sharing a basename receive
 // disambiguated names (e.g. "logo.png", "logo_1.png", ...) tracked in
-// ctx->externalImageClaimedNames. Returns an empty string when the destination cannot be
+// ctx->resourceClaimedNames. Returns an empty string when the destination cannot be
 // prepared or the file cannot be copied — the caller falls back to inlining.
 static std::string CopyExternalImageToStaticDir(const std::string& srcPath,
                                                 HTMLWriterContext* ctx) {
@@ -249,7 +257,7 @@ static std::string CopyExternalImageToStaticDir(const std::string& srcPath,
   std::string baseName = SanitizeBasename(srcPath);
   auto [stem, ext] = SplitStemExt(baseName);
   std::string candidate = baseName;
-  for (int suffix = 1; ctx->externalImageClaimedNames.count(candidate) > 0; suffix++) {
+  for (int suffix = 1; !ctx->claimResourceName(candidate); suffix++) {
     candidate = stem + "_" + std::to_string(suffix) + ext;
   }
 
@@ -259,7 +267,6 @@ static std::string CopyExternalImageToStaticDir(const std::string& srcPath,
     return {};
   }
   ctx->externalImageCopies[keyPath] = candidate;
-  ctx->externalImageClaimedNames.insert(candidate);
   return ctx->staticImgUrlPrefix + candidate;
 }
 
@@ -707,11 +714,11 @@ void ReportSkippedAnimationTarget(HTMLWriterContext& ctx, const Animation& anima
   if (!ctx.animation.reportedAnimationSkips.insert({&animation, &target}).second) {
     return;
   }
-  std::cerr << "HTMLExporter: warning: animation '"
-            << (animation.id.empty() ? std::string("<unnamed>") : animation.id)
-            << "' cannot drive target '"
-            << (target.id.empty() ? std::string("<unnamed>") : target.id)
-            << "' and was skipped: " << reason << ". Other animations on that target are kept.\n";
+  ctx.addWarning("HTMLExporter: warning: animation '" +
+                 (animation.id.empty() ? std::string("<unnamed>") : animation.id) +
+                 "' cannot drive target '" +
+                 (target.id.empty() ? std::string("<unnamed>") : target.id) +
+                 "' and was skipped: " + reason + ". Other animations on that target are kept.");
 }
 
 void ReportSkippedAnimationMount(HTMLWriterContext& ctx, const Animation& animation,
@@ -719,12 +726,11 @@ void ReportSkippedAnimationMount(HTMLWriterContext& ctx, const Animation& animat
   if (!ctx.animation.reportedAnimationSkips.insert({&animation, &target}).second) {
     return;
   }
-  std::cerr << "HTMLExporter: warning: animation '"
-            << (animation.id.empty() ? std::string("<unnamed>") : animation.id)
-            << "' cannot drive target '"
-            << (target.id.empty() ? std::string("<unnamed>") : target.id)
-            << "' and was skipped: " << reason
-            << ". The animations sharing this mount are skipped together.\n";
+  ctx.addWarning(
+      "HTMLExporter: warning: animation '" +
+      (animation.id.empty() ? std::string("<unnamed>") : animation.id) + "' cannot drive target '" +
+      (target.id.empty() ? std::string("<unnamed>") : target.id) + "' and was skipped: " + reason +
+      ". The animations sharing this mount are skipped together.");
 }
 
 }  // namespace pagx

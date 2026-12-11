@@ -47,15 +47,6 @@ namespace pagx {
 
 static constexpr float DEFAULT_FONT_SIZE = 16.0f;
 
-static bool ParseInternalFloat(const std::string& value, float* result) {
-  if (value.empty() || result == nullptr) return false;
-  char* end = nullptr;
-  float parsed = std::strtof(value.c_str(), &end);
-  if (end == value.c_str() || *end != '\0' || !std::isfinite(parsed)) return false;
-  *result = parsed;
-  return true;
-}
-
 std::shared_ptr<PAGXDocument> SVGImporter::Parse(const std::string& filePath,
                                                  const Options& options) {
   SVGParserContext parser(options);
@@ -599,8 +590,8 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
     float rotationOriginX = 0.0f;
     float rotationOriginY = 0.0f;
     if (!rotationGroupId.empty() &&
-        ParseInternalFloat(getAttribute(element, "pagx-rotation-origin-x"), &rotationOriginX) &&
-        ParseInternalFloat(getAttribute(element, "pagx-rotation-origin-y"), &rotationOriginY) &&
+        ParseFiniteFloat(getAttribute(element, "pagx-rotation-origin-x"), &rotationOriginX) &&
+        ParseFiniteFloat(getAttribute(element, "pagx-rotation-origin-y"), &rotationOriginY) &&
         !layer->contents.empty()) {
       auto* rotationGroup = _document->makeNode<Group>(rotationGroupId);
       rotationGroup->anchor = {rotationOriginX, rotationOriginY};
@@ -3121,8 +3112,8 @@ DropShadowFilter* SVGParserContext::createDropShadow(float offsetX, float offset
 }
 
 void SVGParserContext::registerFilterAnimationTarget(
-    LayerFilter* filterNode, const std::shared_ptr<DOMNode>& blurElement,
-    const std::shared_ptr<DOMNode>& offsetElement) {
+    LayerFilter* filterNode, const std::shared_ptr<DOMNode>& primaryElement,
+    const std::shared_ptr<DOMNode>& secondaryElement) {
   if (filterNode == nullptr) {
     return;
   }
@@ -3130,7 +3121,7 @@ void SVGParserContext::registerFilterAnimationTarget(
   // animations. Filters without animations must stay unregistered: an id + nodeMap entry with
   // no AnimationObject referencing it trips the verifier's unreferenced-resource check (and
   // would needlessly bloat exported SVG with the id attribute).
-  if (!hasSmilAnimation(blurElement) && !hasSmilAnimation(offsetElement)) {
+  if (!hasSmilAnimation(primaryElement) && !hasSmilAnimation(secondaryElement)) {
     return;
   }
   // Assign an id and register so AnimationObject.target can resolve the filter node at runtime
@@ -3145,8 +3136,8 @@ void SVGParserContext::registerFilterAnimationTarget(
   // fe* elements are not graphics elements (convertToLayer never visits them), so we also
   // populate _animatedNodeMap here — registerAnimatedElement would otherwise never be called
   // for fe* and buildAnimation would skip their <animate> children.
-  registerFeAnimationTarget(blurElement, filterNode);
-  registerFeAnimationTarget(offsetElement, filterNode);
+  registerFeAnimationTarget(primaryElement, filterNode);
+  registerFeAnimationTarget(secondaryElement, filterNode);
 }
 
 bool SVGParserContext::hasSmilAnimation(const std::shared_ptr<DOMNode>& element) const {

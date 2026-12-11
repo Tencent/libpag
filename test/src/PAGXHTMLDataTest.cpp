@@ -31,9 +31,12 @@
 #include "pagx/nodes/ImagePattern.h"
 #include "pagx/nodes/Layer.h"
 #include "pagx/nodes/Rectangle.h"
+#include "pagx/nodes/SolidColor.h"
+#include "pagx/nodes/TextureFilter.h"
 #include "pagx/types/Data.h"
 #include "pagx/utils/Base64.h"
 #include "utils/PAGXImageTestUtils.h"
+#include "utils/PAGXTextureTestUtils.h"
 #include "utils/ProjectPath.h"
 #include "utils/ZipTestUtils.h"
 
@@ -128,6 +131,24 @@ PAGX_TEST(PAGXHTMLDataTest, ToData_WithEmbeddedImage) {
   ASSERT_FALSE(imageEntry.empty());
   EXPECT_FALSE(entries.at(imageEntry).empty());
   EXPECT_NE(entries.at("index.html").find(imageEntry), std::string::npos);
+}
+
+PAGX_TEST(PAGXHTMLDataTest, ToData_TextureFilterRasterizesInline) {
+  pag::TextureTestDocumentOptions fixtureOptions;
+  fixtureOptions.rectWidth = 120;
+  fixtureOptions.rectHeight = 80;
+  auto doc = pag::MakeTextureTestDocument(fixtureOptions).document;
+
+  std::string error;
+  std::vector<std::string> warnings;
+  auto data = pagx::HTMLExporter::ToData(*doc, {}, &error, &warnings);
+  ASSERT_NE(data, nullptr);
+  std::unordered_map<std::string, std::string> entries;
+  ASSERT_TRUE(ExtractZipEntries(data.get(), &entries, &error)) << error;
+  ASSERT_EQ(entries.count("index.html"), 1u);
+  EXPECT_NE(entries.at("index.html").find("data:image/png;base64,"), std::string::npos);
+  ASSERT_EQ(warnings.size(), 1u);
+  EXPECT_NE(warnings[0].find("was rasterized"), std::string::npos);
 }
 
 // An Image referenced only by a "hash:" filePath has no readable bytes, so the image degrades

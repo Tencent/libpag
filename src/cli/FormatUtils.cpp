@@ -403,6 +403,8 @@ const char* NodeTypeName(NodeType type) {
       return "NoiseStyle";
     case NodeType::NoiseFilter:
       return "NoiseFilter";
+    case NodeType::TextureFilter:
+      return "TextureFilter";
     default:
       return "Node";
   }

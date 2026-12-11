@@ -35,6 +35,15 @@ namespace pagx {
 class ImagePattern;
 
 /**
+ * Controls whether a rasterized target that is also used as another layer's mask remains attached
+ * to that owner while it is drawn on its own.
+ */
+enum class ExternalMaskMode {
+  Preserve,
+  Release,
+};
+
+/**
  * Manages a lazily-created GPU device and context for off-screen rendering.
  * Reuse a single instance across multiple render calls to avoid repeated GL context creation
  * (each Devices::MakeDefault() on the GL backend builds a brand-new GL context, which would make
@@ -105,6 +114,9 @@ std::shared_ptr<tgfx::Data> RenderMaskedLayer(GPUContext* gpu,
  * the layer's own scrollRect is auto-applied to both the bounds (so the PNG is sized to the
  * visible window) and the canvas (so pixels outside the window are clipped) — the SVG path can
  * therefore place the resulting `<image>` without an extra `clip-path` wrapper.
+ * This overload remains the coordinate-space convenience path used by internal callers such as
+ * PAGXUtilsTest; it is not an obsolete wrapper. Production exporters that must place the PNG from
+ * precomputed integer bounds use the bounds overload below.
  * Returns nullptr if the layer has zero bounds or rasterization fails.
  */
 std::shared_ptr<tgfx::Data> RenderMaskedLayer(GPUContext* gpu,
@@ -114,17 +126,41 @@ std::shared_ptr<tgfx::Data> RenderMaskedLayer(GPUContext* gpu,
                                               float pixelScale);
 
 /**
+ * Rasterizes a tgfx layer into the supplied logical bounds. The bounds must already be aligned to
+ * integer logical pixels; the encoded PNG then has dimensions ceil(bounds.size * pixelScale) and
+ * callers can place it at the same integer logical bounds without resampling.
+ */
+std::shared_ptr<tgfx::Data> RenderMaskedLayer(GPUContext* gpu,
+                                              const std::shared_ptr<tgfx::Layer>& root,
+                                              const std::shared_ptr<tgfx::Layer>& targetLayer,
+                                              const tgfx::Layer* targetCoordinateSpace,
+                                              const tgfx::Rect& bounds, float pixelScale);
+
+/**
+ * Bounds-based overload that can temporarily release an external mask owner. Use Release only
+ * when the target itself is being rasterized as a mask source; the default Preserve behavior keeps
+ * the target attached for normal layer baking.
+ */
+std::shared_ptr<tgfx::Data> RenderMaskedLayer(GPUContext* gpu,
+                                              const std::shared_ptr<tgfx::Layer>& root,
+                                              const std::shared_ptr<tgfx::Layer>& targetLayer,
+                                              const tgfx::Layer* targetCoordinateSpace,
+                                              const tgfx::Rect& bounds, float pixelScale,
+                                              ExternalMaskMode externalMaskMode);
+
+/**
  * Rasterizes the full scene rooted at `root`, clipped to the global bounds of `targetLayer`, to
  * a PNG-encoded Data object. Unlike RenderMaskedLayer (which draws only the target against an
  * empty canvas), this renders every layer from `root` downward so that backdrop pixels
  * participate in the composite. Use when the target layer's visual result depends on pixels
  * drawn below it — e.g. a non-Normal `Layer.blendMode` that must blend against the backdrop.
- * `pixelScale` controls the output pixel density (see RenderMaskedLayer).
+ * `bounds` must already be aligned to integer logical pixels. `pixelScale` controls the output
+ * pixel density (see RenderMaskedLayer).
  * Returns nullptr if the target has zero bounds or rasterization fails.
  */
 std::shared_ptr<tgfx::Data> RenderLayerCompositeWithBackdrop(
     GPUContext* gpu, const std::shared_ptr<tgfx::Layer>& root,
-    const std::shared_ptr<tgfx::Layer>& targetLayer, float pixelScale);
+    const std::shared_ptr<tgfx::Layer>& targetLayer, const tgfx::Rect& bounds, float pixelScale);
 
 /**
  * Rasterizes a tiled ImagePattern fill to a PNG-encoded Data object. `width`/`height` describe

@@ -980,7 +980,7 @@ Layer 的子元素按类型自动归类为五个集合：
 |-----------|------|------|
 | VectorElement | contents | 几何元素、修改器、绘制器（参与累积处理） |
 | LayerStyle | styles | DropShadowStyle、InnerShadowStyle、BackgroundBlurStyle、NoiseStyle、GlassStyle |
-| LayerFilter | filters | BlurFilter、DropShadowFilter、InnerShadowFilter、BlendFilter、ColorMatrixFilter、NoiseFilter |
+| LayerFilter | filters | BlurFilter、DropShadowFilter、InnerShadowFilter、BlendFilter、ColorMatrixFilter、NoiseFilter、TextureFilter |
 | Timeline | timelines | `<Timelines>` 容器内的 `<Animation ref="@id" playing="..."/>` 和 `<StateMachine ref="@id"/>` 条目，用于驱动引用合成上的动画或状态机 |
 | Layer | children | 嵌套子图层 |
 
@@ -1316,6 +1316,40 @@ SVG 的 `rotate(θ, cx, cy)` 可以用 `anchor="cx,cy"` 加只含线性部分（
 #### 5.4.6 噪声滤镜（NoiseFilter）
 
 在图层上叠加程序化柏林噪声。接受与 NoiseStyle（§5.3.4）相同的噪声参数。
+
+当图层包含 TextBox 或显式布局框时，程序化滤镜锚点使用该布局尺寸，与 TextureFilter 保持一致。
+因此修改布局宽高可能会重新锚定噪声；这是有意共享的行为。
+
+#### 5.4.7 纹理滤镜（TextureFilter）
+
+使用程序化 GPU 噪声纹理对图层内容进行位移。
+
+| 属性 | 类型 | 默认值 | 说明 |
+|------|------|--------|------|
+| `sizeX` | float | 0.5 | 图层局部坐标中的水平纹理单元尺寸，范围 [0, 100]；0 表示恒等 |
+| `sizeY` | float | 0.5 | 图层局部坐标中的垂直纹理单元尺寸，范围 [0, 100]；0 表示恒等 |
+| `radius` | float | 4 | 图层局部坐标中的位移半径，范围 [0, 100] |
+| `seed` | uint32 | 0 | 确定纹理图案的随机种子 |
+| `clipToShape` | boolean | false | 将位移输出裁剪到输入轮廓；位移后的透明样本露出原始输入 |
+
+纹理参数使用图层局部单位，并按 1:1 序列化。动画中的 `sizeX`、`sizeY` 和
+`radius` 在导出前完成数值解析，PAGX 不再执行额外的密度或缩放换算。`seed` 是静态的无符号
+32 位整数，用于保证不同平台选择相同图案。仅 `sizeX`、`sizeY`、`radius` 可动画。
+
+反序列化器会报告 `[0, 100]` 之外的数值，并将有限值限制到该范围。非有限数值字面量属于非法
+输入：HTML 和 SVG 导入会拒绝该滤镜；PAGX XML 导入会报告错误并恢复文档规定的默认值。程序运行时
+传入的数值也会执行相同的有限范围规范化作为防御。
+
+当任一尺寸或 `radius` 为零时，SVG 与 HTML 近似输出仍保留一个显式的恒等纹理原语，使滤镜类型
+和可编辑参数能够往返保存。size 为 0 时序列化为 0 noise frequency；
+`data-pagx-size-x`、`data-pagx-size-y` 和 `data-pagx-radius` 用于保存近似格式无法自行推导的
+精确可编辑值。标准 `baseFrequency` 列表必须包含一个或两个 finite 非负值。size 或 radius
+metadata 有效时优先于标准属性，并在与标准推导值存在实质差异时输出 warning。size 为 0 会强制
+导出的 displacement scale 为 0，此时 radius metadata 仍是权威值且不报告差异。metadata 非法时
+输出 warning 并忽略该 metadata，标准 SVG 属性仍是导入值的推导依据。
+
+图层内的 `filters` 数组顺序就是滤镜应用顺序。图层样式先于图层滤镜应用；纹理保持其原始
+位置，不会相对其他滤镜重排。
 
 ### 5.5 裁剪与遮罩（Clipping and Masking）
 
@@ -2945,7 +2979,7 @@ ViewModel 是属性的模式定义，包含名称、类型、默认值和可选�
 | **ViewModel** | `ViewModel`, `Property`, `DataBind`, `DataConverter` | ViewModel 模式与数据绑定定义。 |
 | **颜色源** | `SolidColor`, `LinearGradient`, `RadialGradient`, `ConicGradient`, `DiamondGradient`, `ImagePattern`, `ColorStop` | 绘制器使用的颜色定义。 |
 | **图层样式** | `DropShadowStyle`, `InnerShadowStyle`, `BackgroundBlurStyle`, `NoiseStyle`, `GlassStyle` | 应用于图层内容的视觉效果。 |
-| **图层滤镜** | `BlurFilter`, `DropShadowFilter`, `InnerShadowFilter`, `BlendFilter`, `ColorMatrixFilter`, `NoiseFilter` | 应用于合成图层的后期处理效果。 |
+| **图层滤镜** | `BlurFilter`, `DropShadowFilter`, `InnerShadowFilter`, `BlendFilter`, `ColorMatrixFilter`, `NoiseFilter`, `TextureFilter` | 应用于合成图层的后期处理效果。 |
 | **几何元素** | `Rectangle`, `Ellipse`, `Polystar`, `Path`, `Text`, `GlyphRun` | 可绘制的几何（形状和文本）。必须在 Layer/Group 内。 |
 | **修改器** | `TrimPath`, `RoundCorner`, `MergePath`, `TextModifier`, `RangeSelector`, `TextPath`, `Repeater` | 变换或组合几何图形和文本。 |
 | **绘制器** | `Fill`, `Stroke` | 对几何图形应用颜色/渐变。必须在 Layer/Group 内。 |
@@ -2962,7 +2996,7 @@ pagx（必需属性：width、height）
 │   ├── <svg>*（导入指令，见 §7）
 │   ├── Timelines? → Animation* (ref="@id", playing) 或 StateMachine* (ref="@id")
 │   ├── LayerStyle*（DropShadow / InnerShadow / BackgroundBlur / Noise / Glass）
-│   ├── LayerFilter*（Blur / DropShadow / InnerShadow / Blend / ColorMatrix / Noise）
+│   ├── LayerFilter*（Blur / DropShadow / InnerShadow / Blend / ColorMatrix / Noise / Texture）
 │   └── Layer*（子图层，递归）
 │
 ├── Resources（可选，可复用定义）
@@ -3305,7 +3339,7 @@ Group 和 TextBox 共享以下变换通道，可对内部元素整体施加动�
 | `lightAngle` | float | 光源方向（角度）[-179, 180] |
 | `lightIntensity` | float | 边缘高光亮度 [0, 100] |
 
-### D.9 滤镜（Blur / DropShadow / InnerShadow / Blend）
+### D.9 滤镜（Blur / DropShadow / InnerShadow / Blend / Noise / Texture）
 
 | 通道 | 值类型 | 说明 |
 |------|--------|------|
@@ -3314,4 +3348,6 @@ Group 和 TextBox 共享以下变换通道，可对内部元素整体施加动�
 | `blurX`, `blurY` | float | 阴影模糊（DropShadowFilter, InnerShadowFilter） |
 | `color` | color | 阴影/混合颜色（DropShadowFilter, InnerShadowFilter, BlendFilter） |
 | `shadowOnly` | boolean | 仅显示阴影（DropShadowFilter, InnerShadowFilter） |
+| `sizeX`, `sizeY` | float | 纹理单元尺寸（TextureFilter） |
+| `radius` | float | 纹理位移半径（TextureFilter） |
 

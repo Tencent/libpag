@@ -20,6 +20,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -66,14 +68,19 @@
 #include "pagx/nodes/TextBox.h"
 #include "pagx/nodes/TextModifier.h"
 #include "pagx/nodes/TextPath.h"
+#include "pagx/nodes/TextureFilter.h"
 #include "pagx/nodes/TrimPath.h"
 #include "pagx/ppt/PPTBoilerplate.h"
 #include "pagx/ppt/PPTFeatureProbe.h"
+#include "pagx/ppt/PPTGeomEmitter.h"
 #include "pagx/ppt/PPTWriter.h"
 #include "pagx/ppt/PPTWriterContext.h"
+#include "pagx/utils/RasterUtils.h"
 #include "pagx/utils/TextUtils.h"
 #include "pagx/xml/XMLBuilder.h"
+#include "renderer/LayerBuilder.h"
 #include "utils/PAGXImageTestUtils.h"
+#include "utils/PAGXTextureTestUtils.h"
 #include "utils/ProjectPath.h"
 #include "utils/TestUtils.h"
 #include "utils/ZipTestUtils.h"
@@ -86,6 +93,16 @@ static std::string PPTOutDir() {
     std::filesystem::create_directories(dir);
   }
   return dir;
+}
+
+static uint32_t ReadPngWidth(const std::string& png) {
+  if (png.size() < 20) {
+    return 0;
+  }
+  return (static_cast<uint32_t>(static_cast<uint8_t>(png[16])) << 24) |
+         (static_cast<uint32_t>(static_cast<uint8_t>(png[17])) << 16) |
+         (static_cast<uint32_t>(static_cast<uint8_t>(png[18])) << 8) |
+         static_cast<uint32_t>(static_cast<uint8_t>(png[19]));
 }
 
 static bool ExportAndVerify(pagx::PAGXDocument& doc, const std::string& name,
@@ -2532,6 +2549,71 @@ PAGX_TEST(PAGXPPTTest, MaskNoBakeProducesSmaller) {
   auto bakedSize = std::filesystem::file_size(bakedPath);
   auto vectorSize = std::filesystem::file_size(vectorPath);
   EXPECT_GT(bakedSize, vectorSize);
+}
+
+PAGX_TEST(PAGXPPTTest, BakedMaskUsesRoundedIntegerLayerBounds) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+
+  auto* maskLayer = doc->makeNode<pagx::Layer>();
+  auto* maskRect = doc->makeNode<pagx::Rectangle>();
+  maskRect->position = {100.25f, 80.25f};
+  maskRect->size = {80.5f, 60.5f};
+  auto* maskFill = doc->makeNode<pagx::Fill>();
+  auto* maskColor = doc->makeNode<pagx::SolidColor>();
+  maskColor->color = {1, 1, 1, 1};
+  maskFill->color = maskColor;
+  maskLayer->contents = {maskRect, maskFill};
+
+  auto* contentLayer = doc->makeNode<pagx::Layer>();
+  auto* contentRect = doc->makeNode<pagx::Rectangle>();
+  contentRect->position = {100.25f, 80.25f};
+  contentRect->size = {80.5f, 50.375f};
+  auto* contentFill = doc->makeNode<pagx::Fill>();
+  auto* contentColor = doc->makeNode<pagx::SolidColor>();
+  contentColor->color = {0.2f, 0.6f, 0.9f, 1.0f};
+  contentFill->color = contentColor;
+  contentLayer->contents = {contentRect, contentFill};
+  contentLayer->mask = maskLayer;
+  contentLayer->maskType = pagx::MaskType::Alpha;
+  doc->layers = {contentLayer};
+  doc->applyLayout();
+
+  auto buildResult = pagx::LayerBuilder::BuildWithMap(doc.get());
+  auto runtimeLayer = buildResult.getLayer(contentLayer);
+  ASSERT_NE(runtimeLayer, nullptr);
+  auto bounds = pagx::ComputeRasterizedLayerBounds(buildResult.root, runtimeLayer);
+  ASSERT_FALSE(bounds.isEmpty());
+  bounds.roundOut();
+
+  pagx::PPTExportOptions options;
+  options.rasterScale = 2.0f;
+  auto data = pagx::PPTExporter::ToData({doc.get()}, options);
+  ASSERT_NE(data, nullptr);
+  std::unordered_map<std::string, std::string> entries;
+  std::string error;
+  ASSERT_TRUE(ExtractZipEntries(data.get(), &entries, &error)) << error;
+  const auto& slide = entries.at("ppt/slides/slide1.xml");
+  auto picturePos = slide.find("<p:pic>");
+  ASSERT_NE(picturePos, std::string::npos) << slide;
+  auto xfrmPos = slide.find("<a:xfrm", picturePos);
+  ASSERT_NE(xfrmPos, std::string::npos) << slide;
+  auto xfrmEnd = slide.find("</a:xfrm>", xfrmPos);
+  ASSERT_NE(xfrmEnd, std::string::npos) << slide;
+  auto xfrm = slide.substr(xfrmPos, xfrmEnd - xfrmPos);
+  EXPECT_NE(xfrm.find("x=\"" + std::to_string(pagx::PxToEMU(bounds.left)) + "\""),
+            std::string::npos)
+      << xfrm;
+  EXPECT_NE(xfrm.find("y=\"" + std::to_string(pagx::PxToEMU(bounds.top)) + "\""), std::string::npos)
+      << xfrm;
+  EXPECT_NE(xfrm.find("cx=\"" + std::to_string(pagx::PxToEMU(bounds.width())) + "\""),
+            std::string::npos)
+      << xfrm;
+  EXPECT_NE(xfrm.find("cy=\"" + std::to_string(pagx::PxToEMU(bounds.height())) + "\""),
+            std::string::npos)
+      << xfrm;
+  const auto& png = entries.at("ppt/media/image1.png");
+  EXPECT_EQ(ReadPngWidth(png),
+            static_cast<uint32_t>(std::ceil(bounds.width() * options.rasterScale)));
 }
 
 PAGX_TEST(PAGXPPTTest, MaskNoBakeWithChildLayers) {
@@ -4993,6 +5075,85 @@ PAGX_TEST(PAGXPPTTest, PerspectiveLayerBakes) {
   features = pagx::ProbeLayerFeatures(layer);
   EXPECT_TRUE(features.hasPreserve3D);
   EXPECT_TRUE(features.needsRasterization(false));
+}
+
+PAGX_TEST(PAGXPPTTest, TextureFilterAlwaysUsesRasterFallback) {
+  pag::TextureTestDocumentOptions fixtureOptions;
+  fixtureOptions.rectWidth = 120;
+  fixtureOptions.rectHeight = 120;
+  fixtureOptions.sizeX = 18;
+  fixtureOptions.sizeY = 14;
+  fixtureOptions.radius = 10;
+  fixtureOptions.color = {0.3f, 0.6f, 0.9f, 1.0f};
+  auto fixture = pag::MakeTextureTestDocument(fixtureOptions);
+  auto doc = fixture.document;
+
+  auto features = pagx::ProbeLayerFeatures(fixture.layer);
+  EXPECT_TRUE(features.hasTextureFilter);
+  EXPECT_TRUE(features.needsRasterization(false));
+  EXPECT_TRUE(features.needsRasterization(true));
+
+  pagx::PPTExportOptions options;
+  options.bakeUnsupported = true;
+  auto data = pagx::PPTExporter::ToData({doc.get()}, options);
+  ASSERT_NE(data, nullptr);
+  std::string bytes(reinterpret_cast<const char*>(data->bytes()), data->size());
+  EXPECT_NE(bytes.find("ppt/media/image1.png"), std::string::npos);
+}
+
+PAGX_TEST(PAGXPPTTest, IdentityTextureFilterDoesNotRasterize) {
+  pag::TextureTestDocumentOptions fixtureOptions;
+  fixtureOptions.rectWidth = 120;
+  fixtureOptions.rectHeight = 120;
+  fixtureOptions.sizeX = 0;
+  fixtureOptions.sizeY = 18;
+  fixtureOptions.radius = 10;
+  fixtureOptions.color = {0.3f, 0.6f, 0.9f, 1.0f};
+  auto fixture = pag::MakeTextureTestDocument(fixtureOptions);
+  auto doc = fixture.document;
+
+  auto features = pagx::ProbeLayerFeatures(fixture.layer);
+  EXPECT_FALSE(features.hasTextureFilter);
+  EXPECT_FALSE(features.needsRasterization(false));
+
+  fixture.texture->sizeX = 18;
+  features = pagx::ProbeLayerFeatures(fixture.layer);
+  EXPECT_TRUE(features.hasTextureFilter);
+  EXPECT_TRUE(features.needsRasterization(false));
+}
+
+PAGX_TEST(PAGXPPTTest, ExportOptionsUseDeclaredStructSize) {
+  auto doc = pag::MakeTextureTestDocument().document;
+  pagx::PPTExportOptions options;
+  EXPECT_EQ(options.structSize, sizeof(options));
+  EXPECT_EQ(options.version, pagx::PPTExportOptions::CURRENT_VERSION);
+  options.rasterScale = 1.0f;
+
+  auto readImageWidth = [&](const pagx::PPTExportOptions& exportOptions) {
+    auto data = pagx::PPTExporter::ToData({doc.get()}, exportOptions);
+    if (data == nullptr) {
+      return uint32_t(0);
+    }
+    std::unordered_map<std::string, std::string> entries;
+    std::string error;
+    if (!ExtractZipEntries(data.get(), &entries, &error)) {
+      return uint32_t(0);
+    }
+    auto image = entries.find("ppt/media/image1.png");
+    return image != entries.end() ? ReadPngWidth(image->second) : uint32_t(0);
+  };
+
+  options.structSize = offsetof(pagx::PPTExportOptions, rasterScale);
+  auto partialWidth = readImageWidth(options);
+
+  options.structSize = 0;
+  auto legacyWidth = readImageWidth(options);
+
+  options.structSize = sizeof(options);
+  auto completeWidth = readImageWidth(options);
+  ASSERT_GT(completeWidth, 0u);
+  EXPECT_EQ(partialWidth, completeWidth * 2);
+  EXPECT_EQ(legacyWidth, partialWidth);
 }
 
 PAGX_TEST(PAGXPPTTest, MultipleShadowStylesAndFilters) {
