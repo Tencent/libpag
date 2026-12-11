@@ -19,25 +19,40 @@
 package org.libpag.pagx.compose
 
 import android.graphics.Bitmap
+import android.graphics.Rect
+import android.graphics.SurfaceTexture
 import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityNodeProvider
+import android.widget.ImageView
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.libpag.pagx.PAGXFallbackSlice
+import org.libpag.pagx.PAGXHotspotRect
 import org.libpag.pagx.PAGXKey
 import org.libpag.pagx.PAGXSize
 import org.libpag.pagx.PAGXSpec
+import java.util.Collections
 
 @RunWith(AndroidJUnit4::class)
 class PAGXComposeViewTest {
@@ -48,6 +63,26 @@ class PAGXComposeViewTest {
         private const val GREEN = 0xFF00FF00.toInt()
         private const val RED = 0xFFFF0000.toInt()
         private const val AWAIT_TIMEOUT_MS = 10000L
+
+        private const val ROLES_WIDTH = 375
+        private const val ROLES_HEIGHT = 200
+        private const val STAR_WIDTH = 100
+        private const val STAR_HEIGHT = 20
+        private const val LIST_WIDTH = 375
+        private const val LIST_HEIGHT = 400
+        private const val ITEM_COUNT = 30
+        private const val LIST_TAG = "list"
+        private const val BUTTON_CLASS_NAME = "android.widget.Button"
+        // The center of the first star of the star sample, in design pixels.
+        private const val STAR_PROBE_X = 10
+        private const val STAR_PROBE_Y = 10
+
+        // Every position of the list writes its own color, so the color an island shows tells which
+        // item it stands for.
+        private fun tintFor(position: Int): Int =
+            0xFF000000.toInt() or (((position * 8 + 16) and 0xFF) shl 16)
+
+        private fun positionOf(color: Int): Int = (((color shr 16) and 0xFF) - 16) / 8
     }
 
     @get:Rule
@@ -74,6 +109,155 @@ class PAGXComposeViewTest {
         assertEquals("Changing a value reloaded the asset.", 1, firstFrames)
     }
 
+    /**
+     * Covers the accessibility nodes of the hotspots: every visible hotspot is exposed as a button
+     * that reads its label, carries the hotspot id as its view id and reports its rectangle, and
+     * activating a node reports the hotspot.
+     */
+    @Test
+    fun compose_hotspot_a11y() {
+        val tapped = Collections.synchronizedList(ArrayList<String>())
+        val showClaim = mutableStateOf(true)
+        rule.setContent {
+            PAGXView(
+                spec = hotspotsSpec(),
+                modifier = Modifier.size(ROLES_WIDTH.dp, ROLES_HEIGHT.dp),
+                values = { set(PAGXKey.boolean("showClaim"), showClaim.value) },
+                hotspotLabels = mapOf("hs_openDetail" to "Open the detail now"),
+                onHotspot = { tapped.add(it) }
+            )
+        }
+        val island = awaitIsland()
+        val nodes = awaitHotspotNodes(
+            island, listOf("hs_claimCoupon", "hs_openDetail", "hs_left", "hs_right")
+        )
+        for (node in nodes) {
+            assertEquals(
+                "The hotspot is not exposed as a button.", BUTTON_CLASS_NAME, node.className
+            )
+            assertTrue("The hotspot node is not clickable.", node.isClickable)
+        }
+        assertEquals(
+            "The label of the asset is not read.", "Claim the coupon", nodes[0].contentDescription
+        )
+        assertEquals(
+            "The label of the caller does not win.", "Open the detail now",
+            nodes[1].contentDescription
+        )
+        assertEquals("The action name is not read.", "left", nodes[2].contentDescription)
+        assertEquals("The action name is not read.", "right", nodes[3].contentDescription)
+        val scale = island.width.toFloat() / ROLES_WIDTH
+        assertNodeRect(nodes[0], 20f * scale, 40f * scale, 120f * scale, 48f * scale)
+        assertNodeRect(nodes[1], 200f * scale, 40f * scale, 120f * scale, 48f * scale)
+        assertNodeRect(nodes[2], 20f * scale, 140f * scale, 60f * scale, 40f * scale)
+        assertNodeRect(nodes[3], 80f * scale, 140f * scale, 60f * scale, 40f * scale)
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        instrumentation.runOnMainSync {
+            nodes[1].performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        }
+        assertEquals(listOf("hs_openDetail"), awaitTapped(tapped, listOf("hs_openDetail")))
+        rule.runOnIdle {
+            showClaim.value = false
+        }
+        rule.waitForIdle()
+        val hidden = awaitHotspotNodes(island, listOf("hs_openDetail", "hs_left", "hs_right"))
+        assertEquals(
+            listOf("hs_openDetail", "hs_left", "hs_right"),
+            hidden.map { it.viewIdResourceName }
+        )
+    }
+
+    /**
+     * Covers the reuse of an island in a list: the island of an item that leaves the window keeps
+     * its render surface and draws into the same surface when the item comes back, so it shows no
+     * fallback image and is not loaded again, and every island shows the values of the item it
+     * stands for after the list reused its node for another item.
+     */
+    @Test
+    fun compose_list_reuse() {
+        val firstFrames = Collections.synchronizedMap(HashMap<Int, Int>())
+        val listState = LazyListState()
+        rule.setContent {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.size(LIST_WIDTH.dp, LIST_HEIGHT.dp).testTag(LIST_TAG)
+            ) {
+                items(ITEM_COUNT) { position ->
+                    PAGXView(
+                        spec = starSpec(),
+                        modifier = Modifier.size(STAR_WIDTH.dp, STAR_HEIGHT.dp),
+                        values = { set(PAGXKey.color("tint"), tintFor(position)) },
+                        onFirstFrame = {
+                            firstFrames[position] = (firstFrames[position] ?: 0) + 1
+                        }
+                    )
+                }
+            }
+        }
+        val island = awaitIsland()
+        awaitColor(island, tintFor(0))
+        val surfaceBefore = surfaceOf(island)
+        assertNotNull("The island of the first item has no surface.", surfaceBefore)
+
+        // The first item leaves the window and its island keeps its render surface.
+        rule.onNodeWithTag(LIST_TAG).performScrollToIndex(ITEM_COUNT - 1)
+        rule.waitForIdle()
+        assertTrue(
+            "The island gave up its render surface when its item left the window.",
+            awaitOutOfWindow(island)
+        )
+
+        // It draws into the surface it kept when the item comes back, so it shows no fallback
+        // image and is not loaded again.
+        rule.onNodeWithTag(LIST_TAG).performScrollToIndex(0)
+        rule.waitForIdle()
+        val showedFallback = awaitBackWithoutFallback(island)
+        assertFalse(
+            "The island that kept its surface shows the fallback image again.",
+            showedFallback || showsFallback(island)
+        )
+        assertTrue(
+            "The island that kept its surface drew into a new surface when it came back.",
+            surfaceOf(island) === surfaceBefore
+        )
+        awaitColor(island, tintFor(0))
+        assertEquals("The island of the first item was loaded again.", 1, firstFrames[0])
+
+        // Every island shows the values of the item it stands for after the list reused the nodes
+        // of the items that left the window.
+        rule.onNodeWithTag(LIST_TAG).performScrollToIndex(ITEM_COUNT - 1)
+        rule.waitForIdle()
+        awaitVisibleValues(listState)
+    }
+
+    /**
+     * Covers the release of an island that leaves the composition: it gives up the render surface
+     * it kept and the scene it loaded.
+     */
+    @Test
+    fun compose_release() {
+        val shown = mutableStateOf(true)
+        rule.setContent {
+            if (shown.value) {
+                PAGXView(
+                    spec = starSpec(),
+                    modifier = Modifier.size(STAR_WIDTH.dp, STAR_HEIGHT.dp),
+                    values = { set(PAGXKey.color("tint"), tintFor(0)) }
+                )
+            }
+        }
+        val island = awaitIsland()
+        awaitColor(island, tintFor(0))
+        rule.runOnIdle {
+            shown.value = false
+        }
+        rule.waitForIdle()
+        assertTrue(
+            "The island kept its scene and its render surface after it left the composition.",
+            awaitReleased(island)
+        )
+    }
+
     private fun valuesSpec(): PAGXSpec {
         return PAGXSpec(
             asset = "values.pag",
@@ -81,6 +265,32 @@ class PAGXComposeViewTest {
                 PAGXFallbackSlice("values.png", 0f, 0f, VALUES_SIZE.toFloat(), VALUES_SIZE.toFloat())
             ),
             size = PAGXSize(VALUES_SIZE.toFloat(), VALUES_SIZE.toFloat())
+        )
+    }
+
+    private fun hotspotsSpec(): PAGXSpec {
+        return PAGXSpec(
+            asset = "hotspots.pag",
+            fallback = listOf(
+                PAGXFallbackSlice("hotspots.png", 0f, 0f, ROLES_WIDTH.toFloat(), ROLES_HEIGHT.toFloat())
+            ),
+            size = PAGXSize(ROLES_WIDTH.toFloat(), ROLES_HEIGHT.toFloat()),
+            hotspots = listOf(
+                PAGXHotspotRect("hs_claimCoupon", 20f, 40f, 120f, 48f, "Claim the coupon"),
+                PAGXHotspotRect("hs_openDetail", 200f, 40f, 120f, 48f, "Open the detail"),
+                PAGXHotspotRect("hs_left", 20f, 140f, 60f, 40f),
+                PAGXHotspotRect("hs_right", 80f, 140f, 60f, 40f)
+            )
+        )
+    }
+
+    private fun starSpec(): PAGXSpec {
+        return PAGXSpec(
+            asset = "star.pag",
+            fallback = listOf(
+                PAGXFallbackSlice("star.png", 0f, 0f, STAR_WIDTH.toFloat(), STAR_HEIGHT.toFloat())
+            ),
+            size = PAGXSize(STAR_WIDTH.toFloat(), STAR_HEIGHT.toFloat())
         )
     }
 
@@ -113,8 +323,271 @@ class PAGXComposeViewTest {
             }
             Thread.sleep(50)
         }
-        throw AssertionError("Timed out waiting for the tint color ${Integer.toHexString(expected)}: " +
-                "the last one was ${Integer.toHexString(last)}.")
+        throw AssertionError(
+            "Timed out waiting for the tint color " + Integer.toHexString(expected) +
+                ": the last one was " + Integer.toHexString(last) + "."
+        )
+    }
+
+    /**
+     * Waits until an island has been laid out and returns it.
+     */
+    private fun awaitIsland(): PAGXComposeRenderView {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val deadline = System.currentTimeMillis() + AWAIT_TIMEOUT_MS
+        while (System.currentTimeMillis() < deadline) {
+            val holder = arrayOfNulls<PAGXComposeRenderView>(1)
+            instrumentation.runOnMainSync {
+                holder[0] = islands().firstOrNull { it.width > 0 && it.height > 0 }
+            }
+            val island = holder[0]
+            if (island != null) {
+                return island
+            }
+            Thread.sleep(50)
+        }
+        throw AssertionError("No island was laid out.")
+    }
+
+    /**
+     * Waits until the island shows the expected color at the center of its first star.
+     */
+    private fun awaitColor(island: PAGXComposeRenderView, expected: Int) {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val deadline = System.currentTimeMillis() + AWAIT_TIMEOUT_MS
+        var last = 0
+        while (System.currentTimeMillis() < deadline) {
+            val holder = arrayOfNulls<Int>(1)
+            instrumentation.runOnMainSync {
+                holder[0] = colorOf(island)
+            }
+            val color = holder[0]
+            if (color != null) {
+                last = color
+                if (color == expected) {
+                    return
+                }
+            }
+            Thread.sleep(50)
+        }
+        throw AssertionError(
+            "Timed out waiting for the color " + Integer.toHexString(expected) +
+                ": the last one was " + Integer.toHexString(last) + "."
+        )
+    }
+
+    /**
+     * Waits until every island of the list shows the values of the item it stands for.
+     */
+    private fun awaitVisibleValues(state: LazyListState) {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val deadline = System.currentTimeMillis() + AWAIT_TIMEOUT_MS
+        var shown = emptyList<Int>()
+        var visible = emptyList<Int>()
+        while (System.currentTimeMillis() < deadline) {
+            instrumentation.runOnMainSync {
+                visible = state.layoutInfo.visibleItemsInfo.map { it.index }.sorted()
+                shown = islands().mapNotNull { island ->
+                    colorOf(island)?.let { color -> positionOf(color) }
+                }.sorted()
+            }
+            if (visible.isNotEmpty() && visible == shown) {
+                return
+            }
+            Thread.sleep(50)
+        }
+        throw AssertionError("The islands show " + shown + " for the items " + visible + ".")
+    }
+
+    /**
+     * Waits until the island has left the window, and reports whether it kept its render surface
+     * while it was out.
+     */
+    private fun awaitOutOfWindow(island: PAGXComposeRenderView): Boolean {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val deadline = System.currentTimeMillis() + AWAIT_TIMEOUT_MS
+        var kept = false
+        while (System.currentTimeMillis() < deadline) {
+            val holder = arrayOfNulls<Boolean>(1)
+            instrumentation.runOnMainSync {
+                holder[0] = !island.isAttachedToWindow && island.keepsSurface
+            }
+            if (holder[0] == true) {
+                return true
+            }
+            kept = kept || holder[0] == true
+            Thread.sleep(30)
+        }
+        return kept
+    }
+
+    /**
+     * Waits until the island is attached again and reports whether it showed the fallback image
+     * while it came back.
+     */
+    private fun awaitBackWithoutFallback(island: PAGXComposeRenderView): Boolean {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val deadline = System.currentTimeMillis() + AWAIT_TIMEOUT_MS
+        var sawFallback = false
+        while (System.currentTimeMillis() < deadline) {
+            val attached = arrayOfNulls<Boolean>(1)
+            val fallback = arrayOfNulls<Boolean>(1)
+            instrumentation.runOnMainSync {
+                attached[0] = island.isAttachedToWindow
+                fallback[0] = showsFallback(island)
+            }
+            if (attached[0] == true && fallback[0] == true) {
+                sawFallback = true
+            }
+            if (attached[0] == true && fallback[0] == false) {
+                return sawFallback
+            }
+            Thread.sleep(10)
+        }
+        return sawFallback
+    }
+
+    /**
+     * Waits until the island gave up the render surface it kept and the scene it loaded.
+     */
+    private fun awaitReleased(island: PAGXComposeRenderView): Boolean {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val deadline = System.currentTimeMillis() + AWAIT_TIMEOUT_MS
+        while (System.currentTimeMillis() < deadline) {
+            val holder = arrayOfNulls<Boolean>(1)
+            instrumentation.runOnMainSync {
+                holder[0] = !island.isAttachedToWindow && !island.keepsSurface &&
+                    !island.hasRenderTarget
+            }
+            if (holder[0] == true) {
+                return true
+            }
+            Thread.sleep(30)
+        }
+        return false
+    }
+
+    private fun awaitHotspotNodes(
+        island: PAGXComposeRenderView,
+        expectedIds: List<String>
+    ): List<AccessibilityNodeInfo> {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val deadline = System.currentTimeMillis() + 5000
+        var nodes: List<AccessibilityNodeInfo> = emptyList()
+        while (System.currentTimeMillis() < deadline) {
+            val holder = arrayOfNulls<List<AccessibilityNodeInfo>>(1)
+            instrumentation.runOnMainSync {
+                holder[0] = hotspotAccessibilityNodes(island)
+            }
+            nodes = holder[0]!!
+            if (nodes.map { it.viewIdResourceName } == expectedIds) {
+                return nodes
+            }
+            Thread.sleep(50)
+        }
+        return nodes
+    }
+
+    private fun awaitTapped(tapped: List<String>, expected: List<String>): List<String> {
+        val deadline = System.currentTimeMillis() + 5000
+        var current = emptyList<String>()
+        while (System.currentTimeMillis() < deadline) {
+            current = synchronized(tapped) { tapped.toList() }
+            if (current == expected) {
+                return current
+            }
+            Thread.sleep(50)
+        }
+        return current
+    }
+
+    private fun assertNodeRect(
+        node: AccessibilityNodeInfo,
+        left: Float,
+        top: Float,
+        width: Float,
+        height: Float
+    ) {
+        val rect = Rect()
+        node.getBoundsInParent(rect)
+        assertEquals("Unexpected hotspot left.", left, rect.left.toFloat(), 1f)
+        assertEquals("Unexpected hotspot top.", top, rect.top.toFloat(), 1f)
+        assertEquals("Unexpected hotspot width.", width, rect.width().toFloat(), 1f)
+        assertEquals("Unexpected hotspot height.", height, rect.height().toFloat(), 1f)
+    }
+
+    private fun hotspotAccessibilityNodes(island: PAGXComposeRenderView): List<AccessibilityNodeInfo> {
+        val host = findAccessibilityHost(island)
+            ?: throw AssertionError("The island exposes no accessibility node provider.")
+        val provider = host.accessibilityNodeProvider!!
+        val root = provider.createAccessibilityNodeInfo(AccessibilityNodeProvider.HOST_VIEW_ID)
+            ?: throw AssertionError("The accessibility host has no node.")
+        root.setQueryFromAppProcessEnabled(host, true)
+        val nodes = ArrayList<AccessibilityNodeInfo>()
+        for (index in 0 until root.childCount) {
+            val child = root.getChild(index)
+                ?: throw AssertionError("The accessibility host has no child at " + index + ".")
+            nodes.add(child)
+        }
+        return nodes
+    }
+
+    private fun findAccessibilityHost(view: ViewGroup): View? {
+        for (index in 0 until view.childCount) {
+            val child = view.getChildAt(index)
+            if (child.accessibilityNodeProvider != null) {
+                return child
+            }
+            if (child is ViewGroup) {
+                val found = findAccessibilityHost(child)
+                if (found != null) {
+                    return found
+                }
+            }
+        }
+        return null
+    }
+
+    private fun islands(): List<PAGXComposeRenderView> {
+        val found = ArrayList<PAGXComposeRenderView>()
+        collectIslands(rule.activity.window.decorView, found)
+        return found
+    }
+
+    private fun collectIslands(view: View, found: MutableList<PAGXComposeRenderView>) {
+        if (view is PAGXComposeRenderView) {
+            found.add(view)
+        }
+        if (view is ViewGroup) {
+            for (index in 0 until view.childCount) {
+                collectIslands(view.getChildAt(index), found)
+            }
+        }
+    }
+
+    private fun colorOf(island: PAGXComposeRenderView): Int? {
+        val texture = island.textureView
+        if (!texture.isAvailable || texture.width <= 0 || texture.height <= 0) {
+            return null
+        }
+        val bitmap = texture.getBitmap(texture.width, texture.height) ?: return null
+        return bitmap.getPixel(
+            STAR_PROBE_X * bitmap.width / STAR_WIDTH,
+            STAR_PROBE_Y * bitmap.height / STAR_HEIGHT
+        )
+    }
+
+    private fun surfaceOf(island: PAGXComposeRenderView): SurfaceTexture? =
+        island.textureView.surfaceTexture
+
+    private fun showsFallback(island: PAGXComposeRenderView): Boolean {
+        for (index in 0 until island.childCount) {
+            val child = island.getChildAt(index)
+            if (child is ImageView && child.visibility == View.VISIBLE) {
+                return true
+            }
+        }
+        return false
     }
 
     private fun findTextureView(view: View): TextureView? {

@@ -46,6 +46,8 @@ android {
 
 dependencies {
     api project(':libpag-pagx-ui')
+
+    implementation("androidx.customview:customview:1.0.0")
     api "androidx.compose.ui:ui:1.9.5"
     api "androidx.compose.foundation:foundation:1.9.5"
     androidTestImplementation("junit:junit:4.13.2")

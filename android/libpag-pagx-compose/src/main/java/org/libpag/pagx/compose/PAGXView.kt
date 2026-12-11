@@ -179,7 +179,11 @@ fun PAGXView(
             factory = {
                 (renderView.parent as? ViewGroup)?.removeView(renderView)
                 renderView
-            }
+            },
+            // A list reuses the node for another item: the island keeps its view and its render
+            // surface and only waits for the values of the new item.
+            onReset = { },
+            onRelease = { view -> view.releaseForComposition() }
         )
         for (slot in slotRecorder.slots) {
             key(slot.name) {

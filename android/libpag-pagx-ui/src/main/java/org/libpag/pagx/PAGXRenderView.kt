@@ -1280,6 +1280,17 @@ open class PAGXRenderView : ViewGroup {
         return texture
     }
 
+    /**
+     * Releases the loaded scene and every render surface the view keeps, so that a host that drops
+     * the view for good leaves nothing behind. A scene that is still loading is dropped as well.
+     */
+    protected fun releaseIsland() {
+        loadGeneration++
+        loadedSpec = null
+        releaseLoadedScene()
+        firstFrameDelivered = false
+    }
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         trackView(this)
