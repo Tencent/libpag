@@ -28,6 +28,7 @@
 #include "pagx/nodes/Font.h"
 #include "pagx/nodes/Gradient.h"
 #include "pagx/nodes/Image.h"
+#include "pagx/nodes/ImagePattern.h"
 #include "pagx/nodes/LinearGradient.h"
 #include "pagx/nodes/Path.h"
 #include "pagx/nodes/Polystar.h"
@@ -1013,8 +1014,69 @@ const Image* SVGPreparedEmitter::sourceImage(const std::shared_ptr<tgfx::Image>&
   return fallback;
 }
 
+const Image* SVGPreparedEmitter::authoredPatternImage() const {
+  const auto* colorSource = AuthoredColorSource(currentPainter);
+  if (colorSource == nullptr || colorSource->nodeType() != NodeType::ImagePattern) {
+    return nullptr;
+  }
+  const auto* image = static_cast<const ImagePattern*>(colorSource)->image;
+  return image != nullptr && image->data != nullptr ? image : nullptr;
+}
+
+static void ConsiderAuthoredImage(const Image* node, const Image** match, bool* ambiguous) {
+  if (node == nullptr || node->data == nullptr) {
+    return;
+  }
+  if (*match != nullptr && *match != node) {
+    *ambiguous = true;
+    return;
+  }
+  *match = node;
+}
+
+const Image* SVGPreparedEmitter::instanceImage(const std::shared_ptr<tgfx::Image>& image) const {
+  if (frame == nullptr || image == nullptr) {
+    return nullptr;
+  }
+  const Image* fallback = nullptr;
+  for (const auto& instance : frame->instances) {
+    const Image* match = nullptr;
+    bool ambiguous = false;
+    for (const auto& entry : instance->actors.imageSources) {
+      if (entry.first == image.get() ||
+          LayerBuilder::GetTGFXImage(LayerBuilder::GetNodeRuntimeImage(entry.second)) == image) {
+        ConsiderAuthoredImage(entry.second, &match, &ambiguous);
+      }
+    }
+    // Resource endpoints retain the same runtime identity even when imageSources lost its key, and
+    // their authored node still owns the encoded stream the embed needs.
+    for (const auto& endpoint : instance->resourceEndpoints) {
+      const auto* node = endpoint.node;
+      if (node == nullptr || node->nodeType() != NodeType::Image) {
+        continue;
+      }
+      const auto* authoredImage = static_cast<const Image*>(node);
+      if (endpoint.identity == image.get() ||
+          LayerBuilder::GetTGFXImage(LayerBuilder::GetNodeRuntimeImage(authoredImage)) == image) {
+        ConsiderAuthoredImage(authoredImage, &match, &ambiguous);
+      }
+    }
+    if (ambiguous || match == nullptr) {
+      continue;
+    }
+    if (instance->instancePath == instancePath) {
+      return match;
+    }
+    if (fallback != nullptr && fallback != match) {
+      return nullptr;
+    }
+    fallback = match;
+  }
+  return fallback;
+}
+
 SVGPreparedEmitter::ImageEntry* SVGPreparedEmitter::imageResource(
-    const std::shared_ptr<tgfx::Image>& image) {
+    const std::shared_ptr<tgfx::Image>& image, bool allowAuthoredFallback) {
   if (image == nullptr) {
     return nullptr;
   }
@@ -1023,12 +1085,31 @@ SVGPreparedEmitter::ImageEntry* SVGPreparedEmitter::imageResource(
       return &entry;
     }
   }
+  const auto* source = sourceImage(image);
+  if (source == nullptr && allowAuthoredFallback) {
+    // A prepared pattern can outlive the actor map that correlated its runtime wrapper with the
+    // authored node. The painter still names the authored Image behind this paint, so its bytes
+    // keep the embed independent of a locked GPU context.
+    source = authoredPatternImage();
+  }
+  if (source == nullptr && allowAuthoredFallback) {
+    source = instanceImage(image);
+  }
+  if (source != nullptr && source->data != nullptr) {
+    for (auto& entry : images) {
+      // Reuse bytes resolved from the same authored stream even when the runtime wrapper changed
+      // between frames.
+      if (entry.resource.sourceImage == source &&
+          entry.resource.actualSourceIdentity == source->data.get()) {
+        return &entry;
+      }
+    }
+  }
   ImageResourceLimits limits = {};
   if (!reserveImage(image->width(), image->height(), &limits)) {
     return nullptr;
   }
   auto* context = gpu ? gpu->lockContext() : nullptr;
-  const auto* source = sourceImage(image);
   std::shared_ptr<const ResourceResult> resolved = nullptr;
   if (session != nullptr && source != nullptr) {
     resolved =
@@ -1044,6 +1125,9 @@ SVGPreparedEmitter::ImageEntry* SVGPreparedEmitter::imageResource(
     resource = *resolved;
   } else {
     resource = SnapshotImageResource(image, limits, context);
+  }
+  if (resource.sourceImage == nullptr && source != nullptr) {
+    resource.sourceImage = source;
   }
   if (context != nullptr) {
     gpu->unlock();
@@ -1111,7 +1195,7 @@ bool SVGPreparedEmitter::emitPattern(const tgfx::VectorPaintSnapshot& snapshot,
     value->bake = true;
     return true;
   }
-  auto* resource = imageResource(source.image);
+  auto* resource = imageResource(source.image, true);
   if (resource == nullptr) {
     if (failed()) {
       return false;

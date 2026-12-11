@@ -18,12 +18,14 @@
 
 #include <cstring>
 #include <limits>
+#include <unordered_set>
 #include "pagx/PAGImage.h"
 #include "pagx/nodes/ColorStop.h"
 #include "pagx/nodes/Fill.h"
 #include "pagx/nodes/Font.h"
 #include "pagx/nodes/GlyphRun.h"
 #include "pagx/nodes/Group.h"
+#include "pagx/nodes/Image.h"
 #include "pagx/nodes/ImagePattern.h"
 #include "pagx/nodes/LinearGradient.h"
 #include "pagx/nodes/Rectangle.h"
@@ -1097,6 +1099,213 @@ PAGX_TEST(PAGXPreparedSVGTest, AuthoredImageBytesBeatTextureBackedRuntime) {
   for (const auto& diagnostic : diagnostics) {
     EXPECT_NE(diagnostic.reasonCode, "prepared-image-failed") << diagnostic.message;
     EXPECT_NE(diagnostic.action, pagx::SVGDiagnosticAction::Rejected) << diagnostic.message;
+  }
+}
+
+// Builds an image-pattern layer plus a solid sibling. The Image keeps an independent runtime
+// wrapper so the prepared draw exists even when the authored bytes are removed, while callers can
+// clear the actor correlation map to force the emitter's authored fallback paths.
+static std::shared_ptr<pagx::PAGXDocument> MakePreparedPatternFallbackDocument(bool withData) {
+  auto document = pagx::PAGXDocument::Make(120, 100);
+  auto* image = MakeTestPNGImage(document.get());
+  auto authoredBytes = image->data;
+  image->filePath = "hash:prepared-pattern-fallback";
+  pagx::ImageRuntimePayload payload = {};
+  payload.owner = document.get();
+  payload.image = image;
+  payload.runtimeImage = pagx::PAGImage::MakeFromData(authoredBytes);
+  if (payload.runtimeImage == nullptr || !document->loadImages({payload})) {
+    return nullptr;
+  }
+  if (!withData) {
+    image->data = nullptr;
+  }
+  auto* pattern = document->makeNode<pagx::ImagePattern>();
+  pattern->image = image;
+  pattern->scaleMode = pagx::ScaleMode::Stretch;
+  pattern->mipmapMode = pagx::MipmapMode::None;
+  auto* imageFill = document->makeNode<pagx::Fill>();
+  imageFill->color = pattern;
+  auto* imageRect = document->makeNode<pagx::Rectangle>();
+  imageRect->size = {40, 40};
+  auto* imageLayer = document->makeNode<pagx::Layer>("image");
+  imageLayer->contents = {imageRect, imageFill};
+  auto* solidRect = document->makeNode<pagx::Rectangle>();
+  solidRect->position = {60, 0};
+  solidRect->size = {40, 40};
+  auto* solidColor = document->makeNode<pagx::SolidColor>();
+  solidColor->color = {0.2f, 0.6f, 0.9f, 1};
+  auto* solidFill = document->makeNode<pagx::Fill>();
+  solidFill->color = solidColor;
+  auto* solidLayer = document->makeNode<pagx::Layer>("solid");
+  solidLayer->contents = {solidRect, solidFill};
+  document->layers = {imageLayer, solidLayer};
+  document->applyLayout();
+  return document;
+}
+
+// Prepares one frame, detaches every actor's runtime image correlation, and emits the owned draws
+// with no GPU context. Only the authored Image bytes can keep the image paint alive in this state.
+static bool EmitPreparedFrameWithoutImageSources(pagx::PAGXDocument* document,
+                                                 const pagx::SVGExportOptions& options,
+                                                 std::string* definitions, std::string* xml,
+                                                 bool* emitterFailed,
+                                                 bool withAuthoredSources = true) {
+  auto session = pagx::SVGExportSession::Make(document, options);
+  if (session == nullptr) {
+    return false;
+  }
+  auto frame = session->PrepareFrame(0);
+  if (frame == nullptr) {
+    return false;
+  }
+  auto ownedFrame = std::const_pointer_cast<pagx::SVGFrameSnapshot>(frame);
+  for (auto& instance : ownedFrame->instances) {
+    instance->actors.imageSources.clear();
+  }
+  pagx::XMLBuilder defs;
+  pagx::XMLBuilder out;
+  std::unordered_set<const pagx::Node*> authoredSources = {};
+  if (withAuthoredSources) {
+    for (const auto& node : document->nodes) {
+      authoredSources.insert(node.get());
+    }
+  }
+  pagx::SVGPreparedEmitter emitter(&defs, options, session->sharedBudget(), ownedFrame.get(),
+                                   nullptr, session.get(), nullptr);
+  if (withAuthoredSources) {
+    emitter.setAuthoredSources(&authoredSources);
+  }
+  bool ok = true;
+  for (const auto& frameLayer : frame->layers) {
+    emitter.setInstancePath(frameLayer.instancePath);
+    emitter.setLayerPath(frameLayer.layerPath);
+    for (const auto& op : frameLayer.draws) {
+      ok = emitter.Emit(out, op, 1, pagx::LayerPlacement::Background) && ok;
+    }
+  }
+  *emitterFailed = emitter.failed();
+  *definitions = defs.release();
+  *xml = out.release();
+  return ok;
+}
+
+// The prepared draw's runtime wrapper does not have to be present in the actor image map: the
+// authored Image behind the current painter still carries the exact encoded stream the embed needs.
+PAGX_TEST(PAGXPreparedSVGTest, ImagePatternAuthoredBytesFallBackWhenImageSourcesMiss) {
+  auto document = MakePreparedPatternFallbackDocument(true);
+  ASSERT_NE(document, nullptr);
+  std::shared_ptr<pagx::Data> authoredBytes = nullptr;
+  for (const auto& node : document->nodes) {
+    if (node->nodeType() != pagx::NodeType::Image) {
+      continue;
+    }
+    const auto* image = static_cast<const pagx::Image*>(node.get());
+    if (image->data != nullptr) {
+      authoredBytes = image->data;
+    }
+  }
+  ASSERT_NE(authoredBytes, nullptr);
+  pagx::SVGExportOptions options = {};
+  options.exportAnimation = false;
+  options.embedFontsAsWoff2 = false;
+  options.staticPolicy = pagx::SVGStaticExportPolicy::BestEffort;
+  std::vector<pagx::SVGDiagnostic> diagnostics = {};
+  options.diagnostics = &diagnostics;
+  std::string definitions;
+  std::string xml;
+  bool emitterFailed = true;
+  ASSERT_TRUE(EmitPreparedFrameWithoutImageSources(document.get(), options, &definitions, &xml,
+                                                   &emitterFailed));
+  EXPECT_FALSE(emitterFailed);
+  EXPECT_FALSE(xml.empty()) << xml;
+  EXPECT_NE(definitions.find("data:image/png;base64,"), std::string::npos) << definitions;
+  // Falling back to authored bytes must keep the original stream instead of snapshotting the
+  // runtime wrapper, which would re-encode it.
+  auto expected = pagx::Base64Encode(authoredBytes->bytes(), authoredBytes->size());
+  EXPECT_NE(definitions.find(expected), std::string::npos) << definitions;
+  for (const auto& diagnostic : diagnostics) {
+    EXPECT_NE(diagnostic.reasonCode, "prepared-image-failed") << diagnostic.message;
+    EXPECT_NE(diagnostic.reasonCode, "budget-exceeded") << diagnostic.message;
+    EXPECT_NE(diagnostic.action, pagx::SVGDiagnosticAction::Rejected) << diagnostic.message;
+  }
+}
+
+// Without a dereferenceable painter tag, the frozen actor resource endpoints still correlate the
+// runtime wrapper with the authored Image that owns the embed bytes.
+PAGX_TEST(PAGXPreparedSVGTest, ImagePatternAuthoredBytesFallBackThroughInstanceEndpoints) {
+  auto document = MakePreparedPatternFallbackDocument(true);
+  ASSERT_NE(document, nullptr);
+  pagx::SVGExportOptions options = {};
+  options.exportAnimation = false;
+  options.embedFontsAsWoff2 = false;
+  options.staticPolicy = pagx::SVGStaticExportPolicy::BestEffort;
+  std::vector<pagx::SVGDiagnostic> diagnostics = {};
+  options.diagnostics = &diagnostics;
+  std::string definitions;
+  std::string xml;
+  bool emitterFailed = true;
+  ASSERT_TRUE(EmitPreparedFrameWithoutImageSources(document.get(), options, &definitions, &xml,
+                                                   &emitterFailed, false));
+  EXPECT_FALSE(emitterFailed);
+  EXPECT_FALSE(xml.empty()) << xml;
+  EXPECT_NE(definitions.find("data:image/png;base64,"), std::string::npos) << definitions;
+  for (const auto& diagnostic : diagnostics) {
+    EXPECT_NE(diagnostic.reasonCode, "prepared-image-failed") << diagnostic.message;
+    EXPECT_NE(diagnostic.action, pagx::SVGDiagnosticAction::Rejected) << diagnostic.message;
+  }
+}
+
+// The same detached actor map without authored bytes has no context-free source: BestEffort drops
+// only the image paint, while PreserveAppearance rejects the document.
+PAGX_TEST(PAGXPreparedSVGTest, ImagePatternAuthoredFallbackWithoutDataDropsOrRejects) {
+  {
+    auto document = MakePreparedPatternFallbackDocument(false);
+    ASSERT_NE(document, nullptr);
+    pagx::SVGExportOptions options = {};
+    options.exportAnimation = false;
+    options.embedFontsAsWoff2 = false;
+    options.staticPolicy = pagx::SVGStaticExportPolicy::BestEffort;
+    std::vector<pagx::SVGDiagnostic> diagnostics = {};
+    options.diagnostics = &diagnostics;
+    std::string definitions;
+    std::string xml;
+    bool emitterFailed = true;
+    EXPECT_TRUE(EmitPreparedFrameWithoutImageSources(document.get(), options, &definitions, &xml,
+                                                     &emitterFailed));
+    EXPECT_FALSE(emitterFailed);
+    EXPECT_FALSE(xml.empty()) << xml;
+    EXPECT_EQ(definitions.find("data:image"), std::string::npos) << definitions;
+    bool dropped = false;
+    for (const auto& diagnostic : diagnostics) {
+      dropped = dropped || (diagnostic.action == pagx::SVGDiagnosticAction::Dropped &&
+                            diagnostic.reasonCode == "prepared-image-failed");
+      EXPECT_NE(diagnostic.reasonCode, "budget-exceeded") << diagnostic.message;
+      EXPECT_NE(diagnostic.action, pagx::SVGDiagnosticAction::Rejected) << diagnostic.message;
+    }
+    EXPECT_TRUE(dropped);
+  }
+  {
+    auto document = MakePreparedPatternFallbackDocument(false);
+    ASSERT_NE(document, nullptr);
+    pagx::SVGExportOptions options = {};
+    options.exportAnimation = false;
+    options.embedFontsAsWoff2 = false;
+    options.staticPolicy = pagx::SVGStaticExportPolicy::PreserveAppearance;
+    std::vector<pagx::SVGDiagnostic> diagnostics = {};
+    options.diagnostics = &diagnostics;
+    std::string definitions;
+    std::string xml;
+    bool emitterFailed = false;
+    EXPECT_FALSE(EmitPreparedFrameWithoutImageSources(document.get(), options, &definitions, &xml,
+                                                      &emitterFailed));
+    EXPECT_TRUE(emitterFailed);
+    bool rejected = false;
+    for (const auto& diagnostic : diagnostics) {
+      rejected = rejected || (diagnostic.action == pagx::SVGDiagnosticAction::Rejected &&
+                              diagnostic.reasonCode == "prepared-image-failed");
+    }
+    EXPECT_TRUE(rejected);
   }
 }
 

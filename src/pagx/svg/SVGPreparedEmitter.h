@@ -406,8 +406,14 @@ class SVGPreparedEmitter {
   bool emitPattern(const tgfx::VectorPaintSnapshot& snapshot, const Geometry& geometry,
                    PaintValue* value);
   bool reserveImage(int width, int height, ImageResourceLimits* limits);
-  ImageEntry* imageResource(const std::shared_ptr<tgfx::Image>& image);
+  /** Resolves the bytes for one runtime image; authored fallbacks apply only to image patterns. */
+  ImageEntry* imageResource(const std::shared_ptr<tgfx::Image>& image,
+                            bool allowAuthoredFallback = false);
   const Image* sourceImage(const std::shared_ptr<tgfx::Image>& image) const;
+  /** Returns the authored Image behind the current painter's ImagePattern when it carries bytes. */
+  const Image* authoredPatternImage() const;
+  /** Matches a runtime image against every actor's authored Image node, preferring this instance. */
+  const Image* instanceImage(const std::shared_ptr<tgfx::Image>& image) const;
   bool emitAlignmentClip(const Geometry& geometry, std::string* id, bool* isMask);
   bool emitAlignmentShape(XMLBuilder& out, const Geometry& geometry, const char* fill);
   const Element* authoredElement(const void* tag) const;
