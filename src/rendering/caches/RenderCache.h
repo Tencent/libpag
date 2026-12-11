@@ -55,7 +55,37 @@ class RenderCache : public Performance {
 
   void detachFromContext();
 
+  /** Prefetches the next frame after delivery validation and publication of the current frame. */
   void prepareNextFrame();
+
+  /** Requires successful sequence reads before publishing exact bitmap frames, rejecting fallback
+   * pixels even when they remain valid for display. This does not change native read timeouts. */
+  void setStrictSequencePublication(bool strict) {
+    strictSequencePublication = strict;
+  }
+
+  /** Returns whether exact bitmap publication rejects decode fallbacks. */
+  bool requiresStrictSequencePublication() const {
+    return strictSequencePublication;
+  }
+
+  /** Returns true if a video texture did not deliver its requested frame in the last draw. */
+  bool hasSequenceFramePending() const {
+    return lastFrameHasSequenceFramePending;
+  }
+
+  /** Returns true when an actually drawn sequence has no valid delivery for publication. */
+  bool hasSequenceFrameUnavailable() const {
+    return lastFrameHasSequenceFrameUnavailable;
+  }
+
+  /** Returns true when the last draw omitted a failed video or used unverified sequence pixels. */
+  bool hasUncacheableSequenceFrames() const {
+    return lastFrameHasUncacheableSequenceFrames;
+  }
+
+  /** Checks submitted sequence reads before publishing the drawn frame. */
+  void checkSequenceDecodeFailure();
 
   bool hasSequenceDecodeFailure() const {
     return lastFrameHasSequenceDecodeFailure;
@@ -196,27 +226,44 @@ class RenderCache : public Performance {
   bool _useDiskCache = false;
   std::unordered_set<ID> usedAssets = {};
   std::unordered_map<ID, Snapshot*> snapshotCaches = {};
+  std::unordered_set<ID> frameSnapshotIDs = {};
   std::list<Snapshot*> snapshotLRU = {};
   std::unordered_map<Snapshot*, std::list<Snapshot*>::iterator> snapshotPositions = {};
   std::unordered_map<ID, std::shared_ptr<tgfx::Image>> assetImages = {};
   struct SequenceUsage {
     SequenceImageQueue* queue = nullptr;
     std::shared_ptr<SequenceReadResult> result = nullptr;
+    std::shared_ptr<tgfx::Image> retryImage = nullptr;
+    bool drawn = false;
+    bool cached = false;
+    bool video = false;
+    bool ignored = false;
   };
 
   std::unordered_map<ID, std::shared_ptr<tgfx::Image>> decodedAssetImages = {};
   struct SequenceFailureState {
     uint32_t consecutiveFailures = 0;
+    int64_t firstFailureTime = 0;
     int64_t retryAfterTime = 0;
+    bool ignored = false;
   };
+  int64_t (*sequenceClock)() = nullptr;
 
   std::unordered_map<ID, std::shared_ptr<SequenceReadResult>> staticSequenceResults = {};
   std::unordered_map<ID, std::shared_ptr<SequenceReadResult>> usedStaticSequences = {};
+  std::unordered_set<ID> drawnStaticSequences = {};
+  std::unordered_set<ID> ignoredStaticSequences = {};
+  std::unordered_set<ID> cachedStaticSequences = {};
+  std::unordered_map<ID, std::shared_ptr<tgfx::Image>> staticRetryImages = {};
   std::unordered_set<ID> staticVideoSequenceIDs = {};
   std::unordered_map<ID, std::vector<SequenceImageQueue*>> sequenceCaches = {};
   std::unordered_map<ID, std::unordered_map<Frame, SequenceUsage>> usedSequences = {};
   std::unordered_map<ID, SequenceFailureState> sequenceFailureStates = {};
   bool lastFrameHasSequenceDecodeFailure = false;
+  bool lastFrameHasSequenceFramePending = false;
+  bool lastFrameHasSequenceFrameUnavailable = false;
+  bool lastFrameHasUncacheableSequenceFrames = false;
+  bool strictSequencePublication = false;
   bool _sequenceCacheInvalidated = false;
 
   // decoded image caches:
@@ -239,8 +286,13 @@ class RenderCache : public Performance {
   void clearStaticSequenceCache(ID uniqueID);
   void clearSequenceCache(ID uniqueID);
   void clearExpiredSequences();
-  void checkSequenceDecodeFailure();
-  bool canRetrySequence(ID uniqueID);
+  void invalidateSequenceFrameRead(ID assetID);
+  void checkSequenceUsage(ID assetID, const SequenceUsage& usage,
+                          std::unordered_set<ID>* failedAssets,
+                          std::unordered_set<ID>* succeededAssets);
+  bool canRetrySequence(ID uniqueID) const;
+  bool isSequenceIgnored(ID uniqueID, bool video) const;
+  void prepareIgnoredSequenceRetry(ID uniqueID);
   void recordSequenceFailure(ID uniqueID);
   void recordSequenceSuccess(ID uniqueID);
 
