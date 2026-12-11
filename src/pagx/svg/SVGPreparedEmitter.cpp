@@ -58,7 +58,9 @@
 namespace pagx {
 
 static std::vector<float> BuildDashPattern(const Stroke* stroke);
-static void WriteDashAttributes(XMLBuilder& out, const Stroke* stroke, double dashPhaseLead);
+static void WriteDashAttributes(XMLBuilder& out, const Stroke* stroke, double dashPhaseLead = 0.0);
+static std::string BuildPrimitiveDashPath(NodeType type, const tgfx::Rect& rect, bool rounded,
+                                          const tgfx::Point& corner, bool reversed);
 static std::string DisplayP3ColorString(const tgfx::Color& color);
 
 // The runtime converts authored DisplayP3 colors to sRGB before preparing draws, so the prepared
@@ -1669,7 +1671,7 @@ void SVGPreparedEmitter::paintAttributes(XMLBuilder& out, const tgfx::LayerPaint
   }
   if (stroke && KeepsDashPattern() && currentPainter != nullptr &&
       currentPainter->nodeType() == NodeType::Stroke) {
-    WriteDashAttributes(out, static_cast<const Stroke*>(currentPainter), 0.0);
+    WriteDashAttributes(out, static_cast<const Stroke*>(currentPainter));
   }
   if (!value.p3Value.empty()) {
     const char* property = stroke ? "stroke" : "fill";
@@ -1863,11 +1865,9 @@ static std::vector<float> BuildDashPattern(const Stroke* stroke) {
   return simplified;
 }
 
-// Emits a kept dash pattern. `dashPhaseLead` is the signed phase subtracted from the authored
-// dashOffset to align the host start. Callers pick its sign and size so the seam of the closed
-// contour falls on the shorter arc between the host start and the authored start. The result is
-// wrapped into half a pattern period to keep the emitted number small without changing the
-// rendered phase.
+// Emits the authored dash pattern and phase. A path host carries the runtime contour, so its
+// phase needs no correction; `dashPhaseLead` is only used by compiled primitives whose primitive
+// host cannot express the runtime start.
 static void WriteDashAttributes(XMLBuilder& out, const Stroke* stroke, double dashPhaseLead) {
   auto dashes = BuildDashPattern(stroke);
   if (dashes.empty()) {
@@ -1885,6 +1885,7 @@ static void WriteDashAttributes(XMLBuilder& out, const Stroke* stroke, double da
   out.addAttribute("stroke-dasharray", pattern);
   double offset = static_cast<double>(stroke->dashOffset) - dashPhaseLead;
   if (dashPhaseLead != 0.0 && std::isfinite(period) && period > 0.0) {
+    // Keep the emitted number small without changing the rendered phase.
     offset = std::fmod(offset, period);
     if (offset > period * 0.5) {
       offset -= period;
@@ -1895,6 +1896,109 @@ static void WriteDashAttributes(XMLBuilder& out, const Stroke* stroke, double da
   if (offset != 0.0) {
     out.addAttribute("stroke-dashoffset", FloatToString(static_cast<float>(offset)));
   }
+}
+
+// Writes a closed primitive contour in the exact order the runtime builds it: a Rectangle starts
+// at the top-right tangent (addRoundRect startIndex=2) and an Ellipse at 12 o'clock, both running
+// clockwise unless reversed. An SVG <rect>/<circle>/<ellipse> host starts at the top-left tangent
+// or at a different clock position, so a kept dash pattern would stay phase-shifted between the
+// two starts on a closed contour; a <path> host keeps the runtime start and direction instead, and
+// the browser's dash phase matches the runtime without any stroke-dashoffset compensation.
+static void AppendDashPathPoint(std::string* path, float x, float y) {
+  path->append(FloatToString(x));
+  path->push_back(' ');
+  path->append(FloatToString(y));
+}
+
+static void AppendDashPathArc(std::string* path, float radiusX, float radiusY, float x, float y,
+                              bool clockwise) {
+  path->append("A");
+  path->append(FloatToString(radiusX));
+  path->push_back(' ');
+  path->append(FloatToString(radiusY));
+  path->append(clockwise ? " 0 0 1 " : " 0 0 0 ");
+  AppendDashPathPoint(path, x, y);
+}
+
+static std::string BuildPrimitiveDashPath(NodeType type, const tgfx::Rect& rect, bool rounded,
+                                          const tgfx::Point& corner, bool reversed) {
+  std::string path = "M";
+  if (type == NodeType::Ellipse) {
+    float radiusX = rect.width() * 0.5f;
+    float radiusY = rect.height() * 0.5f;
+    float centerX = rect.centerX();
+    float centerY = rect.centerY();
+    bool clockwise = !reversed;
+    AppendDashPathPoint(&path, centerX, rect.top);
+    if (clockwise) {
+      AppendDashPathArc(&path, radiusX, radiusY, centerX + radiusX, centerY, true);
+      AppendDashPathArc(&path, radiusX, radiusY, centerX, rect.bottom, true);
+      AppendDashPathArc(&path, radiusX, radiusY, centerX - radiusX, centerY, true);
+    } else {
+      AppendDashPathArc(&path, radiusX, radiusY, centerX - radiusX, centerY, false);
+      AppendDashPathArc(&path, radiusX, radiusY, centerX, rect.bottom, false);
+      AppendDashPathArc(&path, radiusX, radiusY, centerX + radiusX, centerY, false);
+    }
+    AppendDashPathArc(&path, radiusX, radiusY, centerX, rect.top, clockwise);
+    path += "Z";
+    return path;
+  }
+  float left = rect.left;
+  float top = rect.top;
+  float right = rect.right;
+  float bottom = rect.bottom;
+  if (!rounded || corner.x <= 0 || corner.y <= 0) {
+    // addRect starts at the top-right corner for either direction.
+    AppendDashPathPoint(&path, right, top);
+    path += "L";
+    if (reversed) {
+      AppendDashPathPoint(&path, left, top);
+      path += "L";
+      AppendDashPathPoint(&path, left, bottom);
+      path += "L";
+      AppendDashPathPoint(&path, right, bottom);
+    } else {
+      AppendDashPathPoint(&path, right, bottom);
+      path += "L";
+      AppendDashPathPoint(&path, left, bottom);
+      path += "L";
+      AppendDashPathPoint(&path, left, top);
+    }
+    path += "Z";
+    return path;
+  }
+  float radiusX = corner.x;
+  float radiusY = corner.y;
+  AppendDashPathPoint(&path, right, top + radiusY);
+  if (reversed) {
+    AppendDashPathArc(&path, radiusX, radiusY, right - radiusX, top, false);
+    path += "L";
+    AppendDashPathPoint(&path, left + radiusX, top);
+    AppendDashPathArc(&path, radiusX, radiusY, left, top + radiusY, false);
+    path += "L";
+    AppendDashPathPoint(&path, left, bottom - radiusY);
+    AppendDashPathArc(&path, radiusX, radiusY, left + radiusX, bottom, false);
+    path += "L";
+    AppendDashPathPoint(&path, right - radiusX, bottom);
+    AppendDashPathArc(&path, radiusX, radiusY, right, bottom - radiusY, false);
+    path += "L";
+    AppendDashPathPoint(&path, right, top + radiusY);
+  } else {
+    path += "L";
+    AppendDashPathPoint(&path, right, bottom - radiusY);
+    AppendDashPathArc(&path, radiusX, radiusY, right - radiusX, bottom, true);
+    path += "L";
+    AppendDashPathPoint(&path, left + radiusX, bottom);
+    AppendDashPathArc(&path, radiusX, radiusY, left, bottom - radiusY, true);
+    path += "L";
+    AppendDashPathPoint(&path, left, top + radiusY);
+    AppendDashPathArc(&path, radiusX, radiusY, left + radiusX, top, true);
+    path += "L";
+    AppendDashPathPoint(&path, right - radiusX, top);
+    AppendDashPathArc(&path, radiusX, radiusY, right, top + radiusY, true);
+  }
+  path += "Z";
+  return path;
 }
 
 static std::string DisplayP3ColorString(const tgfx::Color& color) {
@@ -2175,17 +2279,20 @@ bool SVGPreparedEmitter::emitPrimitive(XMLBuilder& out, const tgfx::VectorDrawOp
                                     CompiledAttributeVaries(*compiledRecord, "ry"));
   bool circle =
       type == NodeType::Ellipse && !varyingRadii && std::fabs(rect.width() - rect.height()) < 1e-6f;
-  // A kept dash pattern is authored against the tgfx contour: tgfx starts a Rectangle at the
-  // top-right corner (addRRect startIndex=2) and an Ellipse at 12 o'clock, while an SVG
-  // <rect>/<circle>/<ellipse> host starts at the top-left corner or at 3 o'clock. Compensate with
-  // stroke-dashoffset instead of switching to <path>, which would change the host element the
-  // fidelity witness selectors match. A closed contour keeps the host's seam, so the phase lead is
-  // taken along the shorter arc between the two starts; only that arc retains the perimeter
-  // remainder modulo the dash period. Animated dashOffset, animated geometry and reversed contours
-  // cannot be expressed by a static phase shift.
+  // A kept dash pattern is authored against the tgfx contour: the runtime starts a Rectangle at
+  // the top-right tangent (addRRect startIndex=2) and an Ellipse at 12 o'clock, while an SVG
+  // <rect>/<circle>/<ellipse> host starts elsewhere. A closed contour cannot absorb that start
+  // difference: a static stroke-dashoffset still leaves the arc between the two starts one period
+  // remainder out of phase, which is visible on the long top edges. A static dash primitive is
+  // therefore hosted by a <path> carrying the runtime contour, so the browser lays out the dash
+  // pattern exactly where the runtime does. Compiled primitives keep their primitive host because
+  // their geometry channels are animated as primitive attributes and fall back to the best-effort
+  // phase shift below.
   const Stroke* dashStroke = nullptr;
   double dashPhaseLead = 0.0;
   bool adjustDashPhase = false;
+  bool pathDashHost = false;
+  std::string dashPath = {};
   bool animatedGeometry = false;
   if (compiledRecord != nullptr) {
     animatedGeometry = CompiledAttributeVaries(*compiledRecord, "width") ||
@@ -2206,41 +2313,54 @@ bool SVGPreparedEmitter::emitPrimitive(XMLBuilder& out, const tgfx::VectorDrawOp
       dashPhaseAnimated = shapeAnimations->HasPainterAnimates(nullptr, dashStroke);
     }
     if (!dashPhaseAnimated) {
-      constexpr double Pi = 3.14159265358979323846;
-      if (type == NodeType::Rectangle) {
-        const auto* rectangle = static_cast<const Rectangle*>(source);
-        bool uniformCorner = !rounded || std::fabs(corner.x - corner.y) < 1e-6f;
-        if (!rectangle->reversed && uniformCorner) {
-          // The SVG start is the top-left tangent; the top arc to the tgfx top-right start is
-          // always shorter than the rest of the contour, so it carries the seam remainder.
-          double radius = rounded ? static_cast<double>(corner.x) : 0.0;
-          dashPhaseLead = static_cast<double>(rect.width()) - radius * (2.0 - Pi * 0.5);
-          adjustDashPhase = true;
-        }
-      } else {
-        const auto* ellipse = static_cast<const Ellipse*>(source);
-        double radiusX = static_cast<double>(rect.width()) * 0.5;
-        double radiusY = static_cast<double>(rect.height()) * 0.5;
-        if (!ellipse->reversed && radiusX > 0.0 && radiusY > 0.0) {
-          // Same Ramanujan approximation the SVG importer uses for its ellipse phase correction.
-          double sum = radiusX + radiusY;
-          double h = (radiusX - radiusY) * (radiusX - radiusY) / (sum * sum);
-          double perimeter = Pi * sum * (1.0 + 3.0 * h / (10.0 + std::sqrt(4.0 - 3.0 * h)));
-          // The SVG start at 3 o'clock is three quarters of a turn after tgfx's 12 o'clock start;
-          // lead a negative quarter turn so the longer three-quarter arc matches and the shorter
-          // 12-to-3 o'clock arc carries the seam remainder.
-          dashPhaseLead = -perimeter * 0.25;
-          adjustDashPhase = true;
+      if (compiledRecord == nullptr && geometry.svgStroke) {
+        bool reversed = type == NodeType::Rectangle
+                            ? static_cast<const Rectangle*>(source)->reversed
+                            : static_cast<const Ellipse*>(source)->reversed;
+        dashPath = BuildPrimitiveDashPath(type, rect, rounded, corner, reversed);
+        pathDashHost = !dashPath.empty();
+      }
+      if (!pathDashHost) {
+        constexpr double Pi = 3.14159265358979323846;
+        if (type == NodeType::Rectangle) {
+          const auto* rectangle = static_cast<const Rectangle*>(source);
+          bool uniformCorner = !rounded || std::fabs(corner.x - corner.y) < 1e-6f;
+          if (!rectangle->reversed && uniformCorner) {
+            // The SVG start is the top-left tangent; the top arc to the tgfx top-right start is
+            // always shorter than the rest of the contour, so it carries the seam remainder.
+            double radius = rounded ? static_cast<double>(corner.x) : 0.0;
+            dashPhaseLead = static_cast<double>(rect.width()) - radius * (2.0 - Pi * 0.5);
+            adjustDashPhase = true;
+          }
+        } else {
+          const auto* ellipse = static_cast<const Ellipse*>(source);
+          double radiusX = static_cast<double>(rect.width()) * 0.5;
+          double radiusY = static_cast<double>(rect.height()) * 0.5;
+          if (!ellipse->reversed && radiusX > 0.0 && radiusY > 0.0) {
+            // Same Ramanujan approximation the SVG importer uses for its ellipse phase correction.
+            double sum = radiusX + radiusY;
+            double h = (radiusX - radiusY) * (radiusX - radiusY) / (sum * sum);
+            double perimeter = Pi * sum * (1.0 + 3.0 * h / (10.0 + std::sqrt(4.0 - 3.0 * h)));
+            // The SVG start at 3 o'clock is three quarters of a turn after tgfx's 12 o'clock
+            // start; lead a negative quarter turn so the longer three-quarter arc matches and the
+            // shorter 12-to-3 o'clock arc carries the seam remainder.
+            dashPhaseLead = -perimeter * 0.25;
+            adjustDashPhase = true;
+          }
         }
       }
     }
   }
-  const char* tag = circle ? "circle" : (type == NodeType::Ellipse ? "ellipse" : "rect");
+  const char* tag = pathDashHost
+                        ? "path"
+                        : (circle ? "circle" : (type == NodeType::Ellipse ? "ellipse" : "rect"));
   if (!open(out, tag)) {
     return false;
   }
   leafAttributes(out, op, paintIndex, glyphIndex, op.matrix);
-  if (circle) {
+  if (pathDashHost) {
+    out.addRequiredAttribute("d", dashPath);
+  } else if (circle) {
     out.addRequiredAttribute("cx", rect.centerX());
     out.addRequiredAttribute("cy", rect.centerY());
     out.addRequiredAttribute("r", rect.width() / 2);

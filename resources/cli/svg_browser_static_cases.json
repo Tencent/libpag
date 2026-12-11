@@ -263,14 +263,14 @@
           }
         },
         {
-          "selector": "svg > g:nth-of-type(1) > rect:nth-of-type(1)",
+          "selector": "svg > g:nth-of-type(1) > path:nth-of-type(1)",
           "bounds": {
             "x": 30,
             "y": 30,
             "width": 370,
             "height": 200
           },
-          "pathData": "M4 0H366A4 4 0 0 1 370 4V196A4 4 0 0 1 366 200H4A4 4 0 0 1 0 196V4A4 4 0 0 1 4 0Z",
+          "pathData": "M370 4L370 196A4 4 0 0 1 366 200L4 200A4 4 0 0 1 0 196L0 4A4 4 0 0 1 4 0L366 0A4 4 0 0 1 370 4Z",
           "matrix": [
             1,
             0,
@@ -296,14 +296,14 @@
           }
         },
         {
-          "selector": "svg > g:nth-of-type(1) > rect:nth-of-type(2)",
+          "selector": "svg > g:nth-of-type(1) > path:nth-of-type(2)",
           "bounds": {
             "x": 50,
             "y": 50,
             "width": 100,
             "height": 40
           },
-          "pathData": "M22 20H118A2 2 0 0 1 120 22V58A2 2 0 0 1 118 60H22A2 2 0 0 1 20 58V22A2 2 0 0 1 22 20Z",
+          "pathData": "M120 22L120 58A2 2 0 0 1 118 60L22 60A2 2 0 0 1 20 58L20 22A2 2 0 0 1 22 20L118 20A2 2 0 0 1 120 22Z",
           "matrix": [
             1,
             0,
@@ -329,14 +329,14 @@
           }
         },
         {
-          "selector": "svg > g:nth-of-type(1) > rect:nth-of-type(3)",
+          "selector": "svg > g:nth-of-type(1) > path:nth-of-type(3)",
           "bounds": {
             "x": 280,
             "y": 170,
             "width": 100,
             "height": 40
           },
-          "pathData": "M252 140H348A2 2 0 0 1 350 142V178A2 2 0 0 1 348 180H252A2 2 0 0 1 250 178V142A2 2 0 0 1 252 140Z",
+          "pathData": "M350 142L350 178A2 2 0 0 1 348 180L252 180A2 2 0 0 1 250 178L250 142A2 2 0 0 1 252 140L348 140A2 2 0 0 1 350 142Z",
           "matrix": [
             1,
             0,
@@ -362,14 +362,14 @@
           }
         },
         {
-          "selector": "svg > g:nth-of-type(1) > rect:nth-of-type(4)",
+          "selector": "svg > g:nth-of-type(1) > path:nth-of-type(4)",
           "bounds": {
             "x": 165,
             "y": 110,
             "width": 100,
             "height": 40
           },
-          "pathData": "M137 80H233A2 2 0 0 1 235 82V118A2 2 0 0 1 233 120H137A2 2 0 0 1 135 118V82A2 2 0 0 1 137 80Z",
+          "pathData": "M235 82L235 118A2 2 0 0 1 233 120L137 120A2 2 0 0 1 135 118L135 82A2 2 0 0 1 137 80L233 80A2 2 0 0 1 235 82Z",
           "matrix": [
             1,
             0,
@@ -395,14 +395,14 @@
           }
         },
         {
-          "selector": "svg > g:nth-of-type(1) > g > rect:nth-of-type(1)",
+          "selector": "svg > g:nth-of-type(1) > g > path:nth-of-type(1)",
           "bounds": {
             "x": 420,
             "y": 30,
             "width": 370,
             "height": 200
           },
-          "pathData": "M4 0H366A4 4 0 0 1 370 4V196A4 4 0 0 1 366 200H4A4 4 0 0 1 0 196V4A4 4 0 0 1 4 0Z",
+          "pathData": "M370 4L370 196A4 4 0 0 1 366 200L4 200A4 4 0 0 1 0 196L0 4A4 4 0 0 1 4 0L366 0A4 4 0 0 1 370 4Z",
           "matrix": [
             1,
             0,
@@ -428,14 +428,14 @@
           }
         },
         {
-          "selector": "svg > g:nth-of-type(1) > g > rect:nth-of-type(2)",
+          "selector": "svg > g:nth-of-type(1) > g > path:nth-of-type(2)",
           "bounds": {
             "x": 440,
             "y": 40,
             "width": 330,
             "height": 55
           },
-          "pathData": "M22 10H348A2 2 0 0 1 350 12V63A2 2 0 0 1 348 65H22A2 2 0 0 1 20 63V12A2 2 0 0 1 22 10Z",
+          "pathData": "M350 12L350 63A2 2 0 0 1 348 65L22 65A2 2 0 0 1 20 63L20 12A2 2 0 0 1 22 10L348 10A2 2 0 0 1 350 12Z",
           "matrix": [
             1,
             0,
@@ -461,14 +461,14 @@
           }
         },
         {
-          "selector": "svg > g:nth-of-type(1) > g > rect:nth-of-type(3)",
+          "selector": "svg > g:nth-of-type(1) > g > path:nth-of-type(3)",
           "bounds": {
             "x": 460,
             "y": 103,
             "width": 290,
             "height": 55
           },
-          "pathData": "M42 73H328A2 2 0 0 1 330 75V126A2 2 0 0 1 328 128H42A2 2 0 0 1 40 126V75A2 2 0 0 1 42 73Z",
+          "pathData": "M330 75L330 126A2 2 0 0 1 328 128L42 128A2 2 0 0 1 40 126L40 75A2 2 0 0 1 42 73L328 73A2 2 0 0 1 330 75Z",
           "matrix": [
             1,
             0,
@@ -494,14 +494,14 @@
           }
         },
         {
-          "selector": "svg > g:nth-of-type(1) > g > rect:nth-of-type(4)",
+          "selector": "svg > g:nth-of-type(1) > g > path:nth-of-type(4)",
           "bounds": {
             "x": 480,
             "y": 165,
             "width": 250,
             "height": 55
           },
-          "pathData": "M62 135H308A2 2 0 0 1 310 137V188A2 2 0 0 1 308 190H62A2 2 0 0 1 60 188V137A2 2 0 0 1 62 135Z",
+          "pathData": "M310 137L310 188A2 2 0 0 1 308 190L62 190A2 2 0 0 1 60 188L60 137A2 2 0 0 1 62 135L308 135A2 2 0 0 1 310 137Z",
           "matrix": [
             1,
             0,
@@ -527,14 +527,14 @@
           }
         },
         {
-          "selector": "svg > g:nth-of-type(2) > rect:nth-of-type(1)",
+          "selector": "svg > g:nth-of-type(2) > path:nth-of-type(1)",
           "bounds": {
             "x": 30,
             "y": 250,
             "width": 240,
             "height": 200
           },
-          "pathData": "M4 0H236A4 4 0 0 1 240 4V196A4 4 0 0 1 236 200H4A4 4 0 0 1 0 196V4A4 4 0 0 1 4 0Z",
+          "pathData": "M240 4L240 196A4 4 0 0 1 236 200L4 200A4 4 0 0 1 0 196L0 4A4 4 0 0 1 4 0L236 0A4 4 0 0 1 240 4Z",
           "matrix": [
             1,
             0,
@@ -560,14 +560,14 @@
           }
         },
         {
-          "selector": "svg > g:nth-of-type(2) > rect:nth-of-type(2)",
+          "selector": "svg > g:nth-of-type(2) > path:nth-of-type(2)",
           "bounds": {
             "x": 45,
             "y": 270,
             "width": 130,
             "height": 160
           },
-          "pathData": "M17 20H143A2 2 0 0 1 145 22V178A2 2 0 0 1 143 180H17A2 2 0 0 1 15 178V22A2 2 0 0 1 17 20Z",
+          "pathData": "M145 22L145 178A2 2 0 0 1 143 180L17 180A2 2 0 0 1 15 178L15 22A2 2 0 0 1 17 20L143 20A2 2 0 0 1 145 22Z",
           "matrix": [
             1,
             0,
@@ -593,14 +593,14 @@
           }
         },
         {
-          "selector": "svg > g:nth-of-type(2) > g:nth-of-type(1) > rect:nth-of-type(1)",
+          "selector": "svg > g:nth-of-type(2) > g:nth-of-type(1) > path:nth-of-type(1)",
           "bounds": {
             "x": 290,
             "y": 250,
             "width": 240,
             "height": 200
           },
-          "pathData": "M4 0H236A4 4 0 0 1 240 4V196A4 4 0 0 1 236 200H4A4 4 0 0 1 0 196V4A4 4 0 0 1 4 0Z",
+          "pathData": "M240 4L240 196A4 4 0 0 1 236 200L4 200A4 4 0 0 1 0 196L0 4A4 4 0 0 1 4 0L236 0A4 4 0 0 1 240 4Z",
           "matrix": [
             1,
             0,
@@ -626,14 +626,14 @@
           }
         },
         {
-          "selector": "svg > g:nth-of-type(2) > g:nth-of-type(1) > rect:nth-of-type(2)",
+          "selector": "svg > g:nth-of-type(2) > g:nth-of-type(1) > path:nth-of-type(2)",
           "bounds": {
             "x": 310,
             "y": 270,
             "width": 200,
             "height": 160
           },
-          "pathData": "M22 20H218A2 2 0 0 1 220 22V178A2 2 0 0 1 218 180H22A2 2 0 0 1 20 178V22A2 2 0 0 1 22 20Z",
+          "pathData": "M220 22L220 178A2 2 0 0 1 218 180L22 180A2 2 0 0 1 20 178L20 22A2 2 0 0 1 22 20L218 20A2 2 0 0 1 220 22Z",
           "matrix": [
             1,
             0,
@@ -659,14 +659,14 @@
           }
         },
         {
-          "selector": "svg > g:nth-of-type(2) > g:nth-of-type(2) > rect:nth-of-type(1)",
+          "selector": "svg > g:nth-of-type(2) > g:nth-of-type(2) > path:nth-of-type(1)",
           "bounds": {
             "x": 550,
             "y": 250,
             "width": 240,
             "height": 200
           },
-          "pathData": "M4 0H236A4 4 0 0 1 240 4V196A4 4 0 0 1 236 200H4A4 4 0 0 1 0 196V4A4 4 0 0 1 4 0Z",
+          "pathData": "M240 4L240 196A4 4 0 0 1 236 200L4 200A4 4 0 0 1 0 196L0 4A4 4 0 0 1 4 0L236 0A4 4 0 0 1 240 4Z",
           "matrix": [
             1,
             0,
@@ -692,14 +692,14 @@
           }
         },
         {
-          "selector": "svg > g:nth-of-type(2) > g:nth-of-type(2) > rect:nth-of-type(2)",
+          "selector": "svg > g:nth-of-type(2) > g:nth-of-type(2) > path:nth-of-type(2)",
           "bounds": {
             "x": 565,
             "y": 275,
             "width": 185,
             "height": 125
           },
-          "pathData": "M17 25H198A2 2 0 0 1 200 27V148A2 2 0 0 1 198 150H17A2 2 0 0 1 15 148V27A2 2 0 0 1 17 25Z",
+          "pathData": "M200 27L200 148A2 2 0 0 1 198 150L17 150A2 2 0 0 1 15 148L15 27A2 2 0 0 1 17 25L198 25A2 2 0 0 1 200 27Z",
           "matrix": [
             1,
             0,
