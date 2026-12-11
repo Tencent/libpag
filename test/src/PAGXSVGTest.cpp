@@ -3733,6 +3733,89 @@ PAGX_TEST(PAGXSVGTest, SVGExport_ImagePatternFilePathFallback) {
 }
 
 /**
+ * A host that has not delivered an image's bytes must lose only that image under BestEffort: the
+ * prepared image pattern is unavailable, but sibling geometry keeps exporting.
+ */
+PAGX_TEST(PAGXSVGTest, SVGExport_ImagePatternMissingResourceBestEffortKeepsDocument) {
+  auto doc = pagx::PAGXDocument::Make(300, 200);
+
+  auto* imageLayer = doc->makeNode<pagx::Layer>("image");
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {20, 20};
+  rect->size = {120, 80};
+  auto* image = doc->makeNode<pagx::Image>();
+  image->filePath = "missing/unavailable.png";
+  auto* pattern = doc->makeNode<pagx::ImagePattern>();
+  pattern->image = image;
+  pattern->tileModeX = pagx::TileMode::Repeat;
+  pattern->tileModeY = pagx::TileMode::Repeat;
+  auto* fill = doc->makeNode<pagx::Fill>();
+  fill->color = pattern;
+  imageLayer->contents = {rect, fill};
+
+  auto* solidLayer = doc->makeNode<pagx::Layer>("solid");
+  auto* solidRect = doc->makeNode<pagx::Rectangle>();
+  solidRect->position = {180, 20};
+  solidRect->size = {80, 60};
+  solidLayer->contents = {solidRect, MakeSolidFillSVG(doc.get(), 0.2f, 0.6f, 0.9f)};
+
+  doc->layers = {imageLayer, solidLayer};
+
+  pagx::SVGExportOptions options = {};
+  options.staticPolicy = pagx::SVGStaticExportPolicy::BestEffort;
+  std::vector<pagx::SVGDiagnostic> diagnostics;
+  options.diagnostics = &diagnostics;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  ASSERT_FALSE(svg.empty()) << svg;
+  EXPECT_NE(svg.find("<rect"), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("data:image"), std::string::npos) << svg;
+  bool dropped = false;
+  bool rejected = false;
+  for (const auto& diagnostic : diagnostics) {
+    if (diagnostic.action == pagx::SVGDiagnosticAction::Dropped) {
+      dropped = dropped || diagnostic.reasonCode == "resource-missing";
+    }
+    rejected = rejected || diagnostic.action == pagx::SVGDiagnosticAction::Rejected;
+  }
+  EXPECT_TRUE(dropped);
+  EXPECT_FALSE(rejected);
+}
+
+/**
+ * PreserveAppearance keeps rejecting a document whose image bytes cannot be resolved: the caller
+ * may retry with BestEffort, but the default policy must not silently drop the image.
+ */
+PAGX_TEST(PAGXSVGTest, SVGExport_ImagePatternMissingResourcePreserveAppearanceRejects) {
+  auto doc = pagx::PAGXDocument::Make(300, 200);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {20, 20};
+  rect->size = {120, 80};
+  auto* image = doc->makeNode<pagx::Image>();
+  image->filePath = "missing/unavailable.png";
+  auto* pattern = doc->makeNode<pagx::ImagePattern>();
+  pattern->image = image;
+  pattern->tileModeX = pagx::TileMode::Repeat;
+  pattern->tileModeY = pagx::TileMode::Repeat;
+  auto* fill = doc->makeNode<pagx::Fill>();
+  fill->color = pattern;
+  layer->contents = {rect, fill};
+  doc->layers.push_back(layer);
+
+  std::vector<pagx::SVGDiagnostic> diagnostics;
+  pagx::SVGExportOptions options = {};
+  options.diagnostics = &diagnostics;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  EXPECT_TRUE(svg.empty()) << svg;
+  bool rejected = false;
+  for (const auto& diagnostic : diagnostics) {
+    rejected = rejected || (diagnostic.action == pagx::SVGDiagnosticAction::Rejected &&
+                            diagnostic.reasonCode == "resource-missing");
+  }
+  EXPECT_TRUE(rejected);
+}
+
+/**
  * JPEG magic bytes should be detected and produce a data:image/jpeg URI.
  */
 PAGX_TEST(PAGXSVGTest, SVGExport_JpegMimeDetection) {

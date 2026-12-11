@@ -407,6 +407,27 @@ bool SVGPreparedEmitter::report(const std::string& code, const std::string& mess
   return !fatal;
 }
 
+void SVGPreparedEmitter::reportDropped(const std::string& code, const std::string& message,
+                                       const Node* source) {
+  if (warnings) {
+    warnings->push_back(code + ": " + message);
+  }
+  if (options.diagnostics == nullptr) {
+    return;
+  }
+  SVGDiagnostic diagnostic = {};
+  diagnostic.reasonCode = code;
+  diagnostic.instancePath = instancePath;
+  diagnostic.nodeId = source == nullptr ? std::string{} : source->id;
+  diagnostic.sourceLine = source == nullptr ? -1 : source->sourceLine;
+  diagnostic.channelOrOutput = "prepared-draw";
+  diagnostic.outputClass = "native";
+  diagnostic.stateSource = "owned-prepared-draw";
+  diagnostic.message = message;
+  diagnostic.action = SVGDiagnosticAction::Dropped;
+  options.diagnostics->push_back(std::move(diagnostic));
+}
+
 bool SVGPreparedEmitter::open(XMLBuilder& out, const char* tag) {
   if (!budget->consume(SVGBudgetKind::GeneratedElements, 1)) {
     return false;
@@ -1012,7 +1033,17 @@ SVGPreparedEmitter::ImageEntry* SVGPreparedEmitter::imageResource(
     gpu->unlock();
   }
   if (resource.state != ResourceState::Ready || resource.encodedData == nullptr) {
-    report("prepared-image-failed", "Prepared image snapshot failed: " + resource.reason, true);
+    // Budget rejections stay fatal under every policy; only a missing or undecodable image may be
+    // dropped per paint by BestEffort.
+    const bool budgetFailure =
+        budget->failed() || resource.reason.find("budget") != std::string::npos;
+    if (options.staticPolicy == SVGStaticExportPolicy::BestEffort && !budgetFailure) {
+      reportDropped("prepared-image-failed",
+                    "Prepared image snapshot failed and the paint is dropped: " + resource.reason,
+                    sourceImage(image));
+    } else {
+      report("prepared-image-failed", "Prepared image snapshot failed: " + resource.reason, true);
+    }
     return nullptr;
   }
   if (!budget->consume(SVGBudgetKind::EncodedBytes, resource.encodedData->size())) {
@@ -1038,6 +1069,13 @@ bool SVGPreparedEmitter::emitPattern(const tgfx::VectorPaintSnapshot& snapshot,
                                      const Geometry& geometry, PaintValue* value) {
   const auto& source = snapshot.colorSource;
   if (!source.image) {
+    if (options.staticPolicy == SVGStaticExportPolicy::BestEffort) {
+      reportDropped("prepared-pattern-missing",
+                    "A prepared image pattern has no runtime image resource and is dropped.",
+                    currentPainter);
+      value->empty = true;
+      return true;
+    }
     return report("prepared-pattern-missing",
                   "A prepared image pattern has no runtime image resource.", true);
   }
@@ -1058,7 +1096,12 @@ bool SVGPreparedEmitter::emitPattern(const tgfx::VectorPaintSnapshot& snapshot,
   }
   auto* resource = imageResource(source.image);
   if (resource == nullptr) {
-    return false;
+    if (failed()) {
+      return false;
+    }
+    // BestEffort already reported the dropped image; the geometry's other paints stay.
+    value->empty = true;
+    return true;
   }
   auto localBounds = inverse.mapRect(geometry.bounds);
   if (!FiniteRect(localBounds)) {

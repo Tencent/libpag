@@ -6180,6 +6180,7 @@ void SVGWriter::writeTextVariants(SVGBuilder& out, const Layer* layer, float alp
   if (_textVariantSegments.empty() || _textVariants.empty()) {
     return;
   }
+  const bool bestEffort = !_rejectUnsupported && !_bakeUnsupported;
   for (size_t variantIndex = 0; variantIndex < _textVariants.size(); ++variantIndex) {
     bool visibleAtStart = _textVariantSegments.front().variant == variantIndex;
     out.openElement("g");
@@ -6231,9 +6232,16 @@ void SVGWriter::writeTextVariants(SVGBuilder& out, const Layer* layer, float alp
     auto variantResult =
         writePreparedSnapshot(out, layer, alpha, variantFrame, &variant->opacity,
                               &variant->transform, &variant->paint, LayerPlacement::Background);
-    if (variantResult == PreparedWriteResult::Unavailable ||
-        variantResult == PreparedWriteResult::Failed) {
+    if (variantResult == PreparedWriteResult::Failed ||
+        (variantResult == PreparedWriteResult::Unavailable && !bestEffort)) {
       _rejected = true;
+      out.closeElement();
+      return;
+    }
+    if (variantResult == PreparedWriteResult::Unavailable) {
+      addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
+                     "' dropped a text variant whose prepared resources are unavailable.",
+                 "text-variant", SVGDiagnosticAction::Dropped, layer);
       out.closeElement();
       return;
     }
@@ -6571,9 +6579,12 @@ SVGWriter::PreparedWriteResult SVGWriter::writePreparedSnapshot(
       }
       const auto& image = paintSnapshot.colorSource.image;
       if (image == nullptr || image->width() <= 0 || image->height() <= 0) {
+        // A missing decoded image is a resource loss, not a broken draw contract: the caller applies
+        // the static policy, rejecting under PreserveAppearance and dropping this layer's prepared
+        // body under BestEffort while the rest of the document keeps exporting.
         addWarning("An effective prepared image pattern has no valid decoded resource.",
-                   "image-resource-failed", SVGDiagnosticAction::Rejected, layer);
-        return PreparedWriteResult::Failed;
+                   "image-resource-failed", SVGDiagnosticAction::Dropped, layer);
+        return PreparedWriteResult::Unavailable;
       }
     }
   }
@@ -7344,13 +7355,18 @@ void SVGWriter::writeLayerBody(SVGBuilder& out, const Layer* layer, const std::s
       }
       auto textResult =
           writePreparedContents(out, layer, perChildAlpha, LayerPlacement::Background);
-      if (textResult == PreparedWriteResult::Unavailable ||
-          textResult == PreparedWriteResult::Failed) {
+      if (textResult == PreparedWriteResult::Failed ||
+          (textResult == PreparedWriteResult::Unavailable && !bestEffort)) {
         addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
                        "' failed prepared text emission.",
                    "text-animation-track", SVGDiagnosticAction::Rejected, layer);
         _rejected = true;
         return;
+      }
+      if (textResult == PreparedWriteResult::Unavailable) {
+        addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
+                       "' dropped its animated text whose prepared resources are unavailable.",
+                   "text-animation-track", SVGDiagnosticAction::Dropped, layer);
       }
       contentWritten = true;
     } else if (canEmitPreparedContents(layer)) {

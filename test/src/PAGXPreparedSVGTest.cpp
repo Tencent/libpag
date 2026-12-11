@@ -779,6 +779,53 @@ PAGX_TEST(PAGXPreparedSVGTest, OwnedImagePatternRetainsSamplingAndSharedResource
   EXPECT_TRUE(mirrorEmitter.failed());
 }
 
+// A prepared image pattern whose decoded image is gone is a policy decision: BestEffort drops only
+// that paint and keeps the rest of the draw alive, while PreserveAppearance rejects it instead of
+// emitting an image reference that can never resolve.
+PAGX_TEST(PAGXPreparedSVGTest, MissingImagePatternPaintDropsOnlyUnderBestEffort) {
+  auto op = PreparedSVGTestData::ShapeDraw();
+  op.paintSnapshots[0].colorSource.kind = tgfx::VectorColorSnapshot::Kind::ImagePattern;
+  op.paintSnapshots[0].colorSource.image = nullptr;
+
+  pagx::SVGExportOptions bestEffort = {};
+  bestEffort.staticPolicy = pagx::SVGStaticExportPolicy::BestEffort;
+  std::vector<pagx::SVGDiagnostic> diagnostics = {};
+  bestEffort.diagnostics = &diagnostics;
+  pagx::XMLBuilder defs;
+  pagx::XMLBuilder out;
+  pagx::SVGPreparedEmitter emitter(&defs, bestEffort, nullptr, nullptr, nullptr, nullptr);
+  EXPECT_TRUE(emitter.Emit(out, op, 1, pagx::LayerPlacement::Background));
+  EXPECT_TRUE(out.release().empty());
+  EXPECT_FALSE(emitter.failed());
+  bool dropped = false;
+  bool rejected = false;
+  for (const auto& diagnostic : diagnostics) {
+    dropped = dropped || (diagnostic.reasonCode == "prepared-pattern-missing" &&
+                          diagnostic.action == pagx::SVGDiagnosticAction::Dropped);
+    rejected = rejected || diagnostic.action == pagx::SVGDiagnosticAction::Rejected;
+  }
+  EXPECT_TRUE(dropped);
+  EXPECT_FALSE(rejected);
+
+  pagx::SVGExportOptions preserve = {};
+  preserve.staticPolicy = pagx::SVGStaticExportPolicy::PreserveAppearance;
+  std::vector<pagx::SVGDiagnostic> preserveDiagnostics = {};
+  preserve.diagnostics = &preserveDiagnostics;
+  pagx::XMLBuilder preserveDefs;
+  pagx::XMLBuilder preserveOut;
+  pagx::SVGPreparedEmitter preserveEmitter(&preserveDefs, preserve, nullptr, nullptr, nullptr,
+                                           nullptr);
+  EXPECT_FALSE(preserveEmitter.Emit(preserveOut, op, 1, pagx::LayerPlacement::Background));
+  EXPECT_TRUE(preserveEmitter.failed());
+  bool preserveRejected = false;
+  for (const auto& diagnostic : preserveDiagnostics) {
+    preserveRejected =
+        preserveRejected || (diagnostic.reasonCode == "prepared-pattern-missing" &&
+                             diagnostic.action == pagx::SVGDiagnosticAction::Rejected);
+  }
+  EXPECT_TRUE(preserveRejected);
+}
+
 PAGX_TEST(PAGXPreparedSVGTest, FailedBakeDoesNotFallBackToNativeSolidOrReleaseSuccessfulLeaves) {
   auto op = PreparedSVGTestData::ShapeDraw();
   auto& source = op.paintSnapshots[0].colorSource;

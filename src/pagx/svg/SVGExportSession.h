@@ -213,6 +213,9 @@ class SVGExportSession {
                     const AnimationTimeline* timeline, size_t ordinal);
   bool report(const std::string& code, const std::string& path, const Node* source,
               const std::string& message, bool fatal = true);
+  /** Reports one unresolved image that BestEffort keeps exporting without. */
+  void reportDropped(const std::string& code, const std::string& path, const Node* source,
+                     const std::string& message);
   std::shared_ptr<SVGFrameSnapshot> buildActors(bool pinRepeaterCopies = false);
   bool resolveMasks(SVGFrameSnapshot* frame);
   bool captureLayers(SVGFrameSnapshot* frame);

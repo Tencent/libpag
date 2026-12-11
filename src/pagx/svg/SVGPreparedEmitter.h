@@ -385,6 +385,8 @@ class SVGPreparedEmitter {
 
   bool report(const std::string& code, const std::string& message, bool fatal,
               const std::string& outputClass = "none");
+  /** Reports one paint-level loss that BestEffort keeps exporting without. */
+  void reportDropped(const std::string& code, const std::string& message, const Node* source);
   void addWarning(std::string message, const char* reasonCode, SVGDiagnosticAction action,
                   const Node* source);
   bool open(XMLBuilder& out, const char* tag);

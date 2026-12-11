@@ -465,6 +465,26 @@ bool SVGExportSession::report(const std::string& code, const std::string& path, 
   return !fatal;
 }
 
+void SVGExportSession::reportDropped(const std::string& code, const std::string& path,
+                                     const Node* source, const std::string& message) {
+  if (warnings != nullptr) {
+    warnings->push_back(path + ": " + message);
+  }
+  if (options.diagnostics == nullptr) {
+    return;
+  }
+  SVGDiagnostic diagnostic = {};
+  diagnostic.reasonCode = code;
+  diagnostic.instancePath = path;
+  diagnostic.nodeId = source == nullptr ? "" : source->id;
+  diagnostic.sourceLine = source == nullptr ? -1 : source->sourceLine;
+  diagnostic.outputClass = "native";
+  diagnostic.stateSource = "export-session";
+  diagnostic.message = message;
+  diagnostic.action = SVGDiagnosticAction::Dropped;
+  options.diagnostics->push_back(std::move(diagnostic));
+}
+
 bool SVGExportSession::initialize() {
   if (document == nullptr || !document->isLayoutApplied()) {
     return report("session-template-invalid", "root", document,
@@ -715,8 +735,16 @@ std::shared_ptr<SVGFrameSnapshot> SVGExportSession::buildActors(bool pinRepeater
           message += " (" + image->filePath + ")";
         }
       }
-      report(code, scope.instancePath, failure.node, message);
-      return nullptr;
+      if (options.staticPolicy == SVGStaticExportPolicy::BestEffort &&
+          failure.reason.find("budget") == std::string::npos) {
+        // The runtime builder already left the affected paint empty. BestEffort keeps the rest of
+        // the document, matching the export panel's "a missing image only loses that image" rule;
+        // allocation budget failures stay fatal under every policy.
+        reportDropped(code, scope.instancePath, failure.node, message);
+      } else {
+        report(code, scope.instancePath, failure.node, message);
+        return nullptr;
+      }
     }
     if (!instance->actors.textFailures.empty()) {
       const auto& failure = instance->actors.textFailures.front();
