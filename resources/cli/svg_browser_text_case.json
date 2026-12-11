@@ -302,7 +302,7 @@
           }
         },
         {
-          "selector": "svg > g:nth-of-type(1) > path:nth-of-type(1)",
+          "selector": "path[data-pagx-draw-id='root/layer[1]/layer[0]/layer[0]/layer[0]/source/element[0]/painter/element[1]/origin/element[0]/glyph[0]/base']",
           "bounds": {
             "x": 30,
             "y": 30,
@@ -335,7 +335,7 @@
           }
         },
         {
-          "selector": "svg > g:nth-of-type(1) > path:nth-of-type(2)",
+          "selector": "path[data-pagx-draw-id='root/layer[1]/layer[0]/layer[0]/layer[1]/source/element[0]/painter/element[1]/origin/element[0]/glyph[0]/base']",
           "bounds": {
             "x": 50,
             "y": 50,
@@ -368,7 +368,7 @@
           }
         },
         {
-          "selector": "svg > g:nth-of-type(1) > path:nth-of-type(3)",
+          "selector": "path[data-pagx-draw-id='root/layer[1]/layer[0]/layer[0]/layer[2]/source/element[0]/painter/element[1]/origin/element[0]/glyph[0]/base']",
           "bounds": {
             "x": 280,
             "y": 170,
@@ -401,7 +401,7 @@
           }
         },
         {
-          "selector": "svg > g:nth-of-type(1) > path:nth-of-type(4)",
+          "selector": "path[data-pagx-draw-id='root/layer[1]/layer[0]/layer[0]/layer[3]/source/element[0]/painter/element[1]/origin/element[0]/glyph[0]/base']",
           "bounds": {
             "x": 165,
             "y": 110,
@@ -434,7 +434,7 @@
           }
         },
         {
-          "selector": "svg > g:nth-of-type(1) > g > path:nth-of-type(1)",
+          "selector": "path[data-pagx-draw-id='root/layer[1]/layer[0]/layer[1]/layer[0]/source/element[0]/painter/element[1]/origin/element[0]/glyph[0]/base']",
           "bounds": {
             "x": 420,
             "y": 30,
@@ -467,7 +467,7 @@
           }
         },
         {
-          "selector": "svg > g:nth-of-type(1) > g > path:nth-of-type(2)",
+          "selector": "path[data-pagx-draw-id='root/layer[1]/layer[0]/layer[1]/layer[1]/source/element[0]/painter/element[1]/origin/element[0]/glyph[0]/base']",
           "bounds": {
             "x": 440,
             "y": 40,
@@ -500,7 +500,7 @@
           }
         },
         {
-          "selector": "svg > g:nth-of-type(1) > g > path:nth-of-type(3)",
+          "selector": "path[data-pagx-draw-id='root/layer[1]/layer[0]/layer[1]/layer[2]/source/element[0]/painter/element[1]/origin/element[0]/glyph[0]/base']",
           "bounds": {
             "x": 460,
             "y": 103,
@@ -533,7 +533,7 @@
           }
         },
         {
-          "selector": "svg > g:nth-of-type(1) > g > path:nth-of-type(4)",
+          "selector": "path[data-pagx-draw-id='root/layer[1]/layer[0]/layer[1]/layer[3]/source/element[0]/painter/element[1]/origin/element[0]/glyph[0]/base']",
           "bounds": {
             "x": 480,
             "y": 165,
@@ -566,7 +566,7 @@
           }
         },
         {
-          "selector": "svg > g:nth-of-type(2) > path:nth-of-type(1)",
+          "selector": "path[data-pagx-draw-id='root/layer[1]/layer[1]/layer[0]/layer[0]/source/element[0]/painter/element[1]/origin/element[0]/glyph[0]/base']",
           "bounds": {
             "x": 30,
             "y": 250,
@@ -599,7 +599,7 @@
           }
         },
         {
-          "selector": "svg > g:nth-of-type(2) > path:nth-of-type(2)",
+          "selector": "path[data-pagx-draw-id='root/layer[1]/layer[1]/layer[0]/layer[1]/source/element[0]/painter/element[1]/origin/element[0]/glyph[0]/base']",
           "bounds": {
             "x": 45,
             "y": 270,
@@ -632,7 +632,7 @@
           }
         },
         {
-          "selector": "svg > g:nth-of-type(2) > g:nth-of-type(1) > path:nth-of-type(1)",
+          "selector": "path[data-pagx-draw-id='root/layer[1]/layer[1]/layer[1]/layer[0]/source/element[0]/painter/element[1]/origin/element[0]/glyph[0]/base']",
           "bounds": {
             "x": 290,
             "y": 250,
@@ -665,7 +665,7 @@
           }
         },
         {
-          "selector": "svg > g:nth-of-type(2) > g:nth-of-type(1) > path:nth-of-type(2)",
+          "selector": "path[data-pagx-draw-id='root/layer[1]/layer[1]/layer[1]/layer[1]/source/element[0]/painter/element[1]/origin/element[0]/glyph[0]/base']",
           "bounds": {
             "x": 310,
             "y": 270,
@@ -698,7 +698,7 @@
           }
         },
         {
-          "selector": "svg > g:nth-of-type(2) > g:nth-of-type(2) > path:nth-of-type(1)",
+          "selector": "path[data-pagx-draw-id='root/layer[1]/layer[1]/layer[2]/layer[0]/source/element[0]/painter/element[1]/origin/element[0]/glyph[0]/base']",
           "bounds": {
             "x": 550,
             "y": 250,
@@ -731,7 +731,7 @@
           }
         },
         {
-          "selector": "svg > g:nth-of-type(2) > g:nth-of-type(2) > path:nth-of-type(2)",
+          "selector": "path[data-pagx-draw-id='root/layer[1]/layer[1]/layer[2]/layer[1]/source/element[0]/painter/element[1]/origin/element[0]/glyph[0]/base']",
           "bounds": {
             "x": 565,
             "y": 275,
