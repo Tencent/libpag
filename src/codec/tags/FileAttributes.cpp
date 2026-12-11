@@ -28,8 +28,8 @@ void ReadFileAttributes(DecodeStream* stream, pag::FileAttributes* fileAttribute
   fileAttributes->author = stream->readUTF8String();
   fileAttributes->scene = stream->readUTF8String();
 
-  auto warningCount = static_cast<int>(stream->readEncodedUint32());
-  for (int i = 0; i < warningCount; i++) {
+  auto warningCount = stream->readEncodedArrayLength();
+  for (uint32_t i = 0; i < warningCount; i++) {
     if (stream->context->hasException()) {
       break;
     }

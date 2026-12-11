@@ -16,6 +16,7 @@
 //
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
+#include <cstdint>
 #include <map>
 #include <thread>
 #include <vector>
@@ -24,9 +25,20 @@
 #pragma clang diagnostic ignored "-Wdeprecated-literal-operator"
 #include "nlohmann/json.hpp"
 #pragma clang diagnostic pop
+#include "codec/Attributes.h"
+#include "codec/CodecContext.h"
+#include "codec/tags/BitmapSequence.h"
+#include "codec/tags/EditableIndices.h"
+#include "codec/tags/FileAttributes.h"
+#include "codec/tags/FontTables.h"
+#include "codec/tags/ImageScaleModes.h"
+#include "codec/tags/ImageTables.h"
+#include "codec/tags/MarkerTag.h"
+#include "codec/tags/VideoSequence.h"
+#include "codec/tags/effects/EffectCompositingOption.h"
+#include "codec/utils/DecodeStream.h"
 #include "pag/file.h"
 #include "pag/pag.h"
-#include "tgfx/core/Clock.h"
 #include "tgfx/core/Task.h"
 #include "utils/TestUtils.h"
 
@@ -208,6 +220,274 @@ PAG_TEST_PRIVATE(PAGFuzzTest, StaticTimeRangesCycle) {
 
     delete firstComposition;
     delete secondComposition;
+  )
+  // clang-format on
+}
+
+/**
+ * 用例描述: 校验数组长度只有在剩余字节足够容纳时才会被接受。
+ */
+PAG_TEST(PAGFuzzTest, DecodeArrayLength) {
+  // clang-format off
+  static const uint8_t validBytes[] = {0x02, 0x01, 0x02};
+  static const uint8_t packedBitsBytes[] = {0x04, 0xff, 0xff};
+  static const uint8_t oversizedBytes[] = {0xff, 0xff, 0xff, 0xff, 0x0f};
+  static const uint8_t truncatedBytes[] = {0x80};
+  // clang-format on
+
+  CodecContext validContext = {};
+  DecodeStream validStream(&validContext, validBytes, sizeof(validBytes));
+  ASSERT_EQ(validStream.readEncodedArrayLength(), 2u);
+  ASSERT_FALSE(validContext.hasException());
+
+  CodecContext packedBitsContext = {};
+  DecodeStream packedBitsStream(&packedBitsContext, packedBitsBytes, sizeof(packedBitsBytes));
+  ASSERT_EQ(packedBitsStream.readEncodedArrayLength(3), 4u);
+  ASSERT_FALSE(packedBitsContext.hasException());
+
+  CodecContext oversizedContext = {};
+  DecodeStream oversizedStream(&oversizedContext, oversizedBytes, sizeof(oversizedBytes));
+  ASSERT_EQ(oversizedStream.readEncodedArrayLength(), 0u);
+  ASSERT_TRUE(oversizedContext.hasException());
+
+  CodecContext truncatedContext = {};
+  DecodeStream truncatedStream(&truncatedContext, truncatedBytes, sizeof(truncatedBytes));
+  ASSERT_EQ(truncatedStream.readEncodedArrayLength(), 0u);
+  ASSERT_TRUE(truncatedContext.hasException());
+}
+
+/**
+ * 用例描述: 校验过大的数组长度会报错而不是被静默截断。
+ */
+PAG_TEST(PAGFuzzTest, OversizedArrayLength) {
+  static const uint8_t oversizedBytes[] = {0xe8, 0x07, 0x00};
+  static const uint8_t oversizedTexts[] = {0x00, 0xe8, 0x07, 0x00};
+
+  CodecContext imagesContext = {};
+  DecodeStream imagesStream(&imagesContext, oversizedBytes, sizeof(oversizedBytes));
+  ReadEditableIndices(&imagesStream);
+  std::unique_ptr<std::vector<int>> images(imagesContext.editableImages);
+  std::unique_ptr<std::vector<int>> texts(imagesContext.editableTexts);
+  ASSERT_EQ(imagesContext.errorMessages,
+            std::vector<std::string>{"Array length exceeds the remaining bytes."});
+  ASSERT_TRUE(images->empty());
+
+  CodecContext textsContext = {};
+  DecodeStream textsStream(&textsContext, oversizedTexts, sizeof(oversizedTexts));
+  ReadEditableIndices(&textsStream);
+  std::unique_ptr<std::vector<int>> textImages(textsContext.editableImages);
+  std::unique_ptr<std::vector<int>> textIndices(textsContext.editableTexts);
+  ASSERT_EQ(textsContext.errorMessages,
+            std::vector<std::string>{"Array length exceeds the remaining bytes."});
+  ASSERT_TRUE(textIndices->empty());
+
+  CodecContext modesContext = {};
+  DecodeStream modesStream(&modesContext, oversizedBytes, sizeof(oversizedBytes));
+  ReadImageScaleModes(&modesStream);
+  std::unique_ptr<std::vector<PAGScaleMode>> modes(modesContext.imageScaleModes);
+  ASSERT_EQ(modesContext.errorMessages,
+            std::vector<std::string>{"Array length exceeds the remaining bytes."});
+  ASSERT_EQ(modes, nullptr);
+
+  CodecContext pathContext = {};
+  DecodeStream pathStream(&pathContext, oversizedBytes, sizeof(oversizedBytes));
+  auto path = ReadPath(&pathStream);
+  ASSERT_EQ(pathContext.errorMessages,
+            std::vector<std::string>{"Array length exceeds the remaining bytes."});
+  ASSERT_TRUE(path->verbs.empty());
+}
+
+/**
+ * 用例描述: 校验渐变数组的长度和截断错误，并保留合法色标。
+ */
+PAG_TEST(PAGFuzzTest, GradientArrayLength) {
+  static const uint8_t oversizedAlpha[] = {0xe8, 0x07, 0x00};
+  static const uint8_t oversizedColor[] = {0x00, 0xe8, 0x07};
+  const uint8_t* samples[] = {oversizedAlpha, oversizedColor};
+  for (auto sample : samples) {
+    CodecContext context = {};
+    DecodeStream stream(&context, sample, sizeof(oversizedAlpha));
+    auto gradient = ReadGradientColor(&stream);
+    ASSERT_EQ(context.errorMessages,
+              std::vector<std::string>{"Array length exceeds the remaining bytes."});
+    ASSERT_TRUE(gradient->alphaStops.empty());
+    ASSERT_TRUE(gradient->colorStops.empty());
+  }
+
+  static const uint8_t validBytes[] = {1, 1, 0, 0, 0, 0, 255, 0, 0, 0, 0, 12, 34, 56};
+  CodecContext validContext = {};
+  DecodeStream validStream(&validContext, validBytes, sizeof(validBytes));
+  auto gradient = ReadGradientColor(&validStream);
+  ASSERT_FALSE(validContext.hasException());
+  ASSERT_EQ(gradient->alphaStops.size(), 1u);
+  ASSERT_EQ(gradient->colorStops.size(), 1u);
+  ASSERT_EQ(gradient->alphaStops[0].opacity, 255);
+  const Color expectedColor = {12, 34, 56};
+  ASSERT_EQ(gradient->colorStops[0].color, expectedColor);
+
+  static const uint8_t truncatedBytes[17] = {2, 2};
+  CodecContext truncatedContext = {};
+  DecodeStream truncatedStream(&truncatedContext, truncatedBytes, sizeof(truncatedBytes));
+  auto truncated = ReadGradientColor(&truncatedStream);
+  ASSERT_EQ(truncatedContext.errorMessages,
+            std::vector<std::string>{"End of file was encountered."});
+  ASSERT_EQ(truncated->alphaStops.size(), 2u);
+  ASSERT_TRUE(truncated->colorStops.empty());
+}
+
+/**
+ * 用例描述: 校验离散关键帧在分配前检查后续时间字节，截断时不再读取后续阶段。
+ */
+PAG_TEST(PAGFuzzTest, KeyframeArrayLength) {
+  AttributeConfig<bool> config(AttributeType::DiscreteProperty, false);
+  AttributeFlag flag = {true, true, false};
+  static const uint8_t oversizedBytes[] = {0xe8, 0x07, 0x00};
+  CodecContext oversizedContext = {};
+  DecodeStream oversizedStream(&oversizedContext, oversizedBytes, sizeof(oversizedBytes));
+  std::unique_ptr<Property<bool>> oversized(ReadProperty(&oversizedStream, config, flag));
+  ASSERT_EQ(oversized, nullptr);
+  ASSERT_EQ(oversizedContext.errorMessages,
+            std::vector<std::string>{"Array length exceeds the remaining bytes."});
+
+  static const uint8_t validBytes[] = {2, 0, 1, 2, 5};
+  CodecContext validContext = {};
+  DecodeStream validStream(&validContext, validBytes, sizeof(validBytes));
+  std::unique_ptr<Property<bool>> valid(ReadProperty(&validStream, config, flag));
+  ASSERT_NE(valid, nullptr);
+  ASSERT_FALSE(validContext.hasException());
+  ASSERT_TRUE(valid->animatable());
+  auto animatable = static_cast<AnimatableProperty<bool>*>(valid.get());
+  ASSERT_EQ(animatable->keyframes.size(), 2u);
+  EXPECT_EQ(animatable->keyframes[0]->startTime, 0);
+  EXPECT_EQ(animatable->keyframes[0]->endTime, 1);
+  EXPECT_EQ(animatable->keyframes[1]->endTime, 2);
+  EXPECT_TRUE(animatable->keyframes[0]->startValue);
+  EXPECT_FALSE(animatable->keyframes[0]->endValue);
+  EXPECT_TRUE(animatable->keyframes[1]->endValue);
+
+  static const uint8_t truncatedBytes[] = {2, 0, 1};
+  CodecContext truncatedContext = {};
+  DecodeStream truncatedStream(&truncatedContext, truncatedBytes, sizeof(truncatedBytes));
+  std::unique_ptr<Property<bool>> truncated(ReadProperty(&truncatedStream, config, flag));
+  ASSERT_EQ(truncated, nullptr);
+  ASSERT_EQ(truncatedContext.errorMessages,
+            std::vector<std::string>{"End of file was encountered."});
+}
+
+/**
+ * 用例描述: 渐变语料中的合法数组和关键帧继续正常加载。
+ */
+PAG_TEST(PAGFuzzTest, GradientFilesLoad) {
+  auto files = GetAllPAGFiles("resources/gradient");
+  ASSERT_FALSE(files.empty());
+  for (const auto& file : files) {
+    EXPECT_NE(PAGFile::Load(file), nullptr) << file;
+  }
+}
+
+/**
+ * 用例描述: 校验计数驱动的表及序列不会按畸形长度预分配记录。
+ */
+PAG_TEST(PAGFuzzTest, RecordArrayLengths) {
+  static const uint8_t oversizedBytes[] = {0xe8, 0x07};
+  CodecContext fontsContext = {};
+  DecodeStream fontsStream(&fontsContext, oversizedBytes, sizeof(oversizedBytes));
+  ReadFontTables(&fontsStream);
+  ASSERT_EQ(fontsContext.errorMessages,
+            std::vector<std::string>{"Array length exceeds the remaining bytes."});
+  ASSERT_TRUE(fontsContext.fontIDMap.empty());
+
+  CodecContext imagesContext = {};
+  DecodeStream imagesStream(&imagesContext, oversizedBytes, sizeof(oversizedBytes));
+  ReadImageTables(&imagesStream, &imagesContext.images);
+  ASSERT_EQ(imagesContext.errorMessages,
+            std::vector<std::string>{"Array length exceeds the remaining bytes."});
+  ASSERT_TRUE(imagesContext.images.empty());
+
+  CodecContext markersContext = {};
+  DecodeStream markersStream(&markersContext, oversizedBytes, sizeof(oversizedBytes));
+  std::vector<Marker*> markers;
+  ReadMarkerList(&markersStream, &markers);
+  ASSERT_EQ(markersContext.errorMessages,
+            std::vector<std::string>{"Array length exceeds the remaining bytes."});
+  ASSERT_TRUE(markers.empty());
+
+  CodecContext sequenceContext = {};
+  EncodeStream bitmapBytes(&sequenceContext);
+  bitmapBytes.writeEncodedInt32(1);
+  bitmapBytes.writeEncodedInt32(1);
+  bitmapBytes.writeFloat(30);
+  bitmapBytes.writeEncodedUint32(1000);
+  auto bitmapData = bitmapBytes.release();
+  DecodeStream bitmapStream(&sequenceContext, bitmapData->data(), bitmapData->length());
+  std::unique_ptr<BitmapSequence> bitmap(ReadBitmapSequence(&bitmapStream));
+  ASSERT_EQ(sequenceContext.errorMessages,
+            std::vector<std::string>{"Array length exceeds the remaining bytes."});
+  ASSERT_TRUE(bitmap->frames.empty());
+
+  CodecContext videoContext = {};
+  EncodeStream videoBytes(&videoContext);
+  videoBytes.writeEncodedInt32(1);
+  videoBytes.writeEncodedInt32(1);
+  videoBytes.writeFloat(30);
+  videoBytes.writeEncodedUint32(0);
+  videoBytes.writeEncodedUint32(0);
+  videoBytes.writeEncodedUint32(1000);
+  auto videoData = videoBytes.release();
+  DecodeStream videoStream(&videoContext, videoData->data(), videoData->length());
+  std::unique_ptr<VideoSequence> video(ReadVideoSequence(&videoStream, false));
+  ASSERT_EQ(videoContext.errorMessages,
+            std::vector<std::string>{"Array length exceeds the remaining bytes."});
+  ASSERT_TRUE(video->frames.empty());
+
+  CodecContext warningsContext = {};
+  static const uint8_t warningsBytes[] = {0, 0, 0, 0, 0, 0, 0xe8, 0x07};
+  DecodeStream warningsStream(&warningsContext, warningsBytes, sizeof(warningsBytes));
+  FileAttributes attributes = {};
+  ReadFileAttributes(&warningsStream, &attributes);
+  ASSERT_EQ(warningsContext.errorMessages,
+            std::vector<std::string>{"Array length exceeds the remaining bytes."});
+  ASSERT_TRUE(attributes.warnings.empty());
+
+  CodecContext masksContext = {};
+  DecodeStream masksStream(&masksContext, oversizedBytes, sizeof(oversizedBytes));
+  Effect effect;
+  BlockConfig block;
+  EffectCompositingOptionTag(&block, &effect);
+  AttributeFlag flag = {true, false, false};
+  block.configs[1]->readAttribute(&masksStream, flag, block.targets[1]);
+  ASSERT_EQ(masksContext.errorMessages,
+            std::vector<std::string>{"Array length exceeds the remaining bytes."});
+  ASSERT_TRUE(effect.maskReferences.empty());
+}
+
+/**
+ * 用例描述: 校验视频序列声明的尺寸溢出时会被拒绝，且不会回绕成负数。
+ */
+PAG_TEST_PRIVATE(PAGFuzzTest, VideoSequenceSizeOverflow) {
+  // clang-format off
+  PAG_PRIVATE_ACCESS(
+    auto pagFile = LoadPAGFile("resources/apitest/video_sequence_with_mp4header.pag");
+    ASSERT_NE(pagFile, nullptr);
+    auto preComposeLayer = static_cast<const PreComposeLayer*>(pagFile->getLayer());
+    ASSERT_NE(preComposeLayer->composition, nullptr);
+    ASSERT_EQ(preComposeLayer->composition->type(), CompositionType::Video);
+    auto videoComposition = static_cast<VideoComposition*>(preComposeLayer->composition);
+    ASSERT_FALSE(videoComposition->sequences.empty());
+    auto videoSequence = videoComposition->sequences.at(0);
+    ASSERT_TRUE(videoSequence->verify());
+
+    videoSequence->alphaStartX = INT32_MAX;
+    ASSERT_FALSE(videoSequence->verify());
+    ASSERT_EQ(videoSequence->getVideoWidth(), INT32_MAX);
+
+    videoSequence->alphaStartX = 0;
+    videoSequence->alphaStartY = INT32_MIN;
+    ASSERT_FALSE(videoSequence->verify());
+    ASSERT_LE(videoSequence->getVideoHeight(), 0);
+
+    videoSequence->alphaStartY = 0;
+    ASSERT_TRUE(videoSequence->verify());
   )
   // clang-format on
 }
