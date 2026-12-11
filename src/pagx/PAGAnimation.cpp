@@ -18,69 +18,20 @@
 
 #include "pagx/PAGAnimation.h"
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include "pagx/PAGScene.h"
-#include "pagx/PAGStateMachineRegion.h"
-#include "pagx/PAGXDocument.h"
 #include "pagx/nodes/Animation.h"
-#include "pagx/nodes/AnimationObject.h"
 #include "pagx/nodes/Channel.h"
-#include "pagx/runtime/Matrix3DDecompose.h"
+#include "pagx/runtime/AnimationEvaluator.h"
+#include "renderer/LayerBuilder.h"
 
 namespace pagx {
 
-// Returns the animation duration in microseconds. Returns 0 for invalid animations.
 static int64_t DurationMicros(const Animation* animation) {
-  if (animation == nullptr || animation->frameRate <= 0.0f || animation->duration <= 0) {
-    return 0;
-  }
-  return FramesToUs(animation->duration, animation->frameRate);
-}
-
-// Evaluates the given animation at the given microsecond time and writes the results into the
-// supplied runtime binding, using the pre-resolved (target node, channels) pairs to avoid a
-// per-frame node lookup. Stateless: depends only on its arguments.
-static void ApplyResolved(
-    const std::vector<std::pair<Node*, std::vector<Channel*>>>& resolvedTargets,
-    Animation* animation, RuntimeBinding* binding, int64_t microseconds, float mix) {
-  if (animation == nullptr || binding == nullptr) {
-    return;
-  }
-  for (const auto& entry : resolvedTargets) {
-    auto* targetNode = entry.first;
-    for (auto* channel : entry.second) {
-      auto value = channel->evaluateAt(microseconds, animation->frameRate);
-      binding->apply(targetNode, channel->name, value, mix);
-    }
-  }
-}
-
-// Applies the Layer transform priority within one animation, independent of the channel order:
-// matrix3D overrides matrix, x / y / z and the transform components, and matrix overrides x / y
-// and the transform components.
-static void FilterLayerChannels(std::vector<Channel*>* channels) {
-  bool hasMatrix = false;
-  bool hasMatrix3D = false;
-  for (auto* channel : *channels) {
-    hasMatrix = hasMatrix || channel->name == "matrix";
-    hasMatrix3D = hasMatrix3D || channel->name == "matrix3D";
-  }
-  if (!hasMatrix && !hasMatrix3D) {
-    return;
-  }
-  auto component = Matrix3DComponent::RotateX;
-  auto end = channels->begin();
-  for (auto* channel : *channels) {
-    const auto& name = channel->name;
-    bool overridden = name == "x" || name == "y" || Matrix3DComponentFromChannel(name, &component);
-    if (hasMatrix3D) {
-      overridden = overridden || name == "z" || name == "matrix";
-    }
-    if (!overridden) {
-      *end++ = channel;
-    }
-  }
-  channels->erase(end, channels->end());
+  int64_t duration = 0;
+  AnimationDurationUs(animation, &duration);
+  return duration;
 }
 
 PAGAnimation::PAGAnimation(Animation* anim, RuntimeBinding* binding, PAGXDocument* contextDoc,
@@ -89,58 +40,7 @@ PAGAnimation::PAGAnimation(Animation* anim, RuntimeBinding* binding, PAGXDocumen
 }
 
 void PAGAnimation::resolveTargets(const RuntimeBinding* effectiveBinding) {
-  resolvedTargets.clear();
-  if (animation == nullptr || contextDoc == nullptr || effectiveBinding == nullptr) {
-    return;
-  }
-  for (auto* object : animation->objects) {
-    if (object == nullptr) {
-      continue;
-    }
-    auto* targetNode = contextDoc->findNode(object->target);
-    if (targetNode == nullptr) {
-      continue;
-    }
-    // Drop targets outside this binding's scope. findNode does a flat document-wide lookup, so it
-    // can resolve a node living inside a nested composition; that node is bound in the composition's
-    // own binding, not here, so applying to it would cross the composition boundary.
-    if (!effectiveBinding->contains(targetNode)) {
-      continue;
-    }
-    // Objects targeting the same node share one entry so the Layer channel precedence below spans
-    // the whole animation.
-    std::vector<Channel*>* channels = nullptr;
-    for (auto& entry : resolvedTargets) {
-      if (entry.first == targetNode) {
-        channels = &entry.second;
-        break;
-      }
-    }
-    if (channels == nullptr) {
-      resolvedTargets.emplace_back(targetNode, std::vector<Channel*>{});
-      channels = &resolvedTargets.back().second;
-    }
-    for (auto* ch : object->channels) {
-      if (ch != nullptr) {
-        channels->push_back(ch);
-      }
-    }
-  }
-  size_t count = 0;
-  for (size_t i = 0; i < resolvedTargets.size(); ++i) {
-    auto& entry = resolvedTargets[i];
-    if (entry.first->nodeType() == NodeType::Layer) {
-      FilterLayerChannels(&entry.second);
-    }
-    if (entry.second.empty()) {
-      continue;
-    }
-    if (count != i) {
-      resolvedTargets[count] = std::move(entry);
-    }
-    ++count;
-  }
-  resolvedTargets.resize(count);
+  resolvedTargets = ResolveAnimationTargets(animation, effectiveBinding, contextDoc);
 }
 
 const std::string& PAGAnimation::getId() const {
@@ -169,8 +69,6 @@ int64_t PAGAnimation::playbackPosition() const {
   if (period <= 0) {
     return 0;
   }
-  // Once does not repeat: clamp to [0, period] so the position stays at the end after finishing,
-  // instead of wrapping back to 0 (which would make the progress bar jump to the start).
   if (animation->loop == LoopMode::Once) {
     return std::clamp<int64_t>(elapsedUs, 0, period);
   }
@@ -178,10 +76,7 @@ int64_t PAGAnimation::playbackPosition() const {
   if (pos < 0) {
     pos += period;
   }
-  // Keep the very end of a period at period rather than folding to 0. Seeking the progress bar to
-  // the far right lands elapsedUs exactly on a period boundary; without this it would immediately
-  // read back as 0 and snap the bar to the start. Reporting period also lets the consumer's replay
-  // check (currentTime >= duration) trigger for Loop/PingPong at the tail.
+  // Period boundaries stay at the right edge of a playback control instead of snapping to zero.
   if (pos == 0 && elapsedUs > 0) {
     return period;
   }
@@ -192,40 +87,13 @@ void PAGAnimation::setCurrentTime(int64_t microseconds) {
   elapsedUs = std::max<int64_t>(0, microseconds);
 }
 
-// Maps an absolute time to a valid playback position according to the loop mode. Once clamps to
-// [0, duration]; Loop wraps modulo duration; PingPong mirrors over a period of 2 * duration. Pure:
-// has no side effect on playback state.
-static int64_t WrapTime(int64_t time, int64_t duration, LoopMode loop) {
-  if (duration <= 0) {
-    return time;
-  }
-  switch (loop) {
-    case LoopMode::Once:
-      return std::clamp<int64_t>(time, 0, duration);
-    case LoopMode::Loop: {
-      auto pos = time % duration;
-      if (pos < 0) {
-        pos += duration;
-      }
-      return pos;
-    }
-    case LoopMode::PingPong: {
-      auto period = duration * 2;
-      auto pos = time % period;
-      if (pos < 0) {
-        pos += period;
-      }
-      return pos < duration ? pos : period - pos;
-    }
-  }
-  return time;
-}
-
 int64_t PAGAnimation::currentTime() const {
   if (animation == nullptr) {
     return 0;
   }
-  return WrapTime(elapsedUs, DurationMicros(animation), animation->loop);
+  int64_t result = elapsedUs;
+  ResolveAnimationContentTime(animation, elapsedUs, 0, &result);
+  return result;
 }
 
 bool PAGAnimation::advance(int64_t deltaMicroseconds) {
@@ -236,8 +104,7 @@ bool PAGAnimation::advance(int64_t deltaMicroseconds) {
   if (duration <= 0) {
     return false;
   }
-  auto previousPhase = WrapTime(elapsedUs, duration, animation->loop);
-  // Use saturating add to prevent signed overflow UB when deltaMicroseconds is extreme.
+  auto previousPhase = currentTime();
   int64_t next = 0;
   if (deltaMicroseconds > 0 && elapsedUs > INT64_MAX - deltaMicroseconds) {
     next = INT64_MAX;
@@ -247,47 +114,23 @@ bool PAGAnimation::advance(int64_t deltaMicroseconds) {
     next = elapsedUs + deltaMicroseconds;
   }
   elapsedUs = next;
-  auto newPhase = WrapTime(elapsedUs, duration, animation->loop);
-  return newPhase != previousPhase;
+  return currentTime() != previousPhase;
 }
 
 void PAGAnimation::apply(float mix) {
-  if (owner.expired() || animation == nullptr) {
-    return;
-  }
-  auto clamped = std::clamp(mix, 0.0f, 1.0f);
-  if (clamped <= 0.0f) {
+  if (owner.expired() || animation == nullptr || !std::isfinite(mix) || mix <= 0) {
     return;
   }
   RuntimeBinding* effectiveBinding = this->effectiveBinding();
   if (effectiveBinding == nullptr) {
     return;
   }
-  // Re-resolve only when needed: targetsDirty covers an incremental refresh that changed binding
-  // membership in place (same binding pointer, patched members). A runtime-tree rebuild recreates
-  // PAGAnimation instances, so no separate pointer-based invalidation is needed.
   if (targetsDirty) {
     resolveTargets(effectiveBinding);
     targetsDirty = false;
   }
-  // Apply content offset on raw time. Fold first, then subtract, to avoid signed overflow when
-  // elapsedUs is at an int64 extreme (setCurrentTime(INT64_MAX) or sustained rewind). Under Once
-  // the fold is a clamp; under Loop/PingPong it is a mod over the period. The clamped/moded value
-  // is bounded, so the subsequent subtraction cannot overflow. A positive offset delays the first
-  // frame; a negative offset skips ahead.
-  auto duration = DurationMicros(animation);
-  int64_t evaluationTimeUs;
-  if (duration <= 0) {
-    evaluationTimeUs = elapsedUs - evaluationOffsetUs;
-  } else if (animation->loop == LoopMode::Once) {
-    evaluationTimeUs = std::clamp(elapsedUs, evaluationOffsetUs, evaluationOffsetUs + duration) -
-                       evaluationOffsetUs;
-  } else {
-    int64_t period = (animation->loop == LoopMode::PingPong) ? duration * 2 : duration;
-    evaluationTimeUs =
-        WrapTime((elapsedUs % period) - evaluationOffsetUs, duration, animation->loop);
-  }
-  ApplyResolved(resolvedTargets, animation, effectiveBinding, evaluationTimeUs, clamped);
+  ApplyResolvedAnimationToBinding(resolvedTargets, animation, effectiveBinding, contextDoc,
+                                  elapsedUs, evaluationOffsetUs, mix);
 }
 
 }  // namespace pagx

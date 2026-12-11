@@ -23,10 +23,10 @@
 #include <string>
 #include <vector>
 #include "pagx/nodes/Composition.h"
-#include "pagx/nodes/LayoutNode.h"
 #include "pagx/nodes/Element.h"
 #include "pagx/nodes/LayerFilter.h"
 #include "pagx/nodes/LayerStyle.h"
+#include "pagx/nodes/LayoutNode.h"
 #include "pagx/nodes/Node.h"
 #include "pagx/nodes/Timeline.h"
 #include "pagx/types/Alignment.h"
@@ -410,6 +410,11 @@ class Layer : public Node, public LayoutNode {
 
   void performContainerLayout(LayoutContext* context);
   void updateScrollRect();
+
+  // True when scrollRect was produced by clipToBounds during layout rather than authored. A
+  // generated rect must follow the resolved size across re-layouts; an authored one always wins and
+  // is never overwritten.
+  bool scrollRectFromLayout = false;
 
   void updateSize(LayoutContext* context) override;
   void onMeasure(LayoutContext* context) override;

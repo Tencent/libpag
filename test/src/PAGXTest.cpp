@@ -21,6 +21,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include "../../playground/pagx-viewer/src/cpp/PAGXPlaybackClock.h"
 #include "../../playground/pagx-viewer/src/cpp/PAGXSelectionResolver.h"
 #include "cli/CommandResolve.h"
@@ -113,6 +114,7 @@
 #include "pagx/utils/ImportResources.h"
 #include "pagx/utils/StringParser.h"
 #include "renderer/FontEmbedder.h"
+#include "renderer/GlyphRunRenderer.h"
 #include "renderer/ImageEmbedder.h"
 #include "renderer/LayerBuilder.h"
 #include "tgfx/core/Data.h"
@@ -125,6 +127,7 @@
 #include "tgfx/core/Typeface.h"
 #include "tgfx/layers/DisplayList.h"
 #include "tgfx/layers/Layer.h"
+#include "tgfx/layers/VectorDraw.h"
 #include "tgfx/layers/VectorLayer.h"
 #include "tgfx/layers/filters/BlendFilter.h"
 #include "tgfx/layers/filters/BlurFilter.h"
@@ -965,9 +968,9 @@ PAGX_TEST(PAGXTest, NotifyChangeRebuildsTextBlobOnFontEdit) {
   // Building the scene shapes the text and populates the cached TextBlob.
   auto scene = pagx::PAGScene::Make(doc);
   ASSERT_TRUE(scene != nullptr);
-  ASSERT_NE(text->glyphData->textBlob, nullptr);
-  auto oldBlob = text->glyphData->textBlob;
-  float oldHeight = text->textBounds.height;
+  ASSERT_NE(text->glyphData()->textBlob, nullptr);
+  auto oldBlob = text->glyphData()->textBlob;
+  float oldHeight = text->textBounds().height;
 
   // Edit the font size and notify with layoutChanged=true: this re-runs layout (clearing the cached
   // blob) and refreshes the runtime tree in place, re-shaping from the new layout runs.
@@ -975,9 +978,109 @@ PAGX_TEST(PAGXTest, NotifyChangeRebuildsTextBlobOnFontEdit) {
   doc->notifyChange({text}, true);
 
   // The runtime tree now holds a freshly shaped blob (not the original) reflecting the larger font.
-  ASSERT_NE(text->glyphData->textBlob, nullptr);
-  EXPECT_NE(text->glyphData->textBlob, oldBlob);
-  EXPECT_GT(text->textBounds.height, oldHeight);
+  ASSERT_NE(text->glyphData()->textBlob, nullptr);
+  EXPECT_NE(text->glyphData()->textBlob, oldBlob);
+  EXPECT_GT(text->textBounds().height, oldHeight);
+}
+
+/**
+ * T02: a one-shot static build must keep every render-time product in its own context instead of
+ * writing the shaped blob or the built typeface back into the shared template nodes. The runtime
+ * build keeps the previous node-cache contract, so notifyChange can reuse the cached blob.
+ */
+PAGX_TEST(PAGXTest, StaticBuildDoesNotWriteTextProductsToTemplate) {
+  auto doc = pagx::PAGXDocument::Make(200, 100);
+  auto* font = doc->makeNode<pagx::Font>();
+  font->unitsPerEm = 100;
+  auto* glyph = doc->makeNode<pagx::Glyph>();
+  glyph->path = doc->makeNode<pagx::PathData>();
+  *glyph->path = pagx::PathDataFromSVGString("M 0,0 L 20,0 L 20,-20 L 0,-20 Z");
+  glyph->advance = 20;
+  font->glyphs.push_back(glyph);
+
+  auto* layer = doc->makeNode<pagx::Layer>();
+  auto* group = doc->makeNode<pagx::Group>();
+  auto* text = doc->makeNode<pagx::Text>();
+  text->position = {20, 40};
+  text->fontSize = 100;
+  auto* run = doc->makeNode<pagx::GlyphRun>();
+  run->font = font;
+  run->fontSize = 100;
+  run->glyphs = {1};
+  run->positions = {{0, 0}};
+  text->glyphRuns.push_back(run);
+  auto* fill = doc->makeNode<pagx::Fill>();
+  auto* solid = doc->makeNode<pagx::SolidColor>();
+  solid->color = {0, 0, 0, 1};
+  fill->color = solid;
+  group->elements = {text, fill};
+  layer->contents = {group};
+  doc->layers.push_back(layer);
+  doc->applyLayout();
+
+  ASSERT_EQ(text->glyphData()->textBlob, nullptr);
+  auto staticBuild = pagx::LayerBuilder::Build(doc.get(), true);
+  ASSERT_TRUE(staticBuild != nullptr);
+  EXPECT_EQ(text->glyphData()->textBlob, nullptr);
+  EXPECT_EQ(font->renderCache, nullptr);
+
+  auto scene = pagx::PAGScene::Make(doc);
+  ASSERT_TRUE(scene != nullptr);
+  EXPECT_NE(text->glyphData()->textBlob, nullptr);
+  EXPECT_NE(font->renderCache, nullptr);
+}
+
+class SourceTagDrawSink final : public tgfx::VectorDrawSink {
+ public:
+  void drawShape(const tgfx::VectorDrawOp& op) override {
+    shapeTags.push_back(op.sourceTag);
+    painterTags.push_back(op.painterTag);
+  }
+
+  void drawGlyphRun(const tgfx::VectorDrawOp& op) override {
+    glyphTags.push_back(op.sourceTag);
+  }
+
+  void drawOwnGeometry(const tgfx::VectorDrawOp& op) override {
+    ownTags.push_back(op.sourceTag);
+  }
+
+  std::vector<const void*> shapeTags = {};
+  std::vector<const void*> glyphTags = {};
+  std::vector<const void*> ownTags = {};
+  std::vector<const void*> painterTags = {};
+};
+
+/**
+ * T02: an export build attaches the authored PAGX element to every prepared draw so exporters can
+ * recover element identity without re-walking the element tree.
+ */
+PAGX_TEST(PAGXTest, ExportBuildTagsVectorDrawsWithSourceElements) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  auto* rectangle = doc->makeNode<pagx::Rectangle>();
+  rectangle->position = {50, 50};
+  rectangle->size = {40, 40};
+  auto* fill = doc->makeNode<pagx::Fill>();
+  auto* solid = doc->makeNode<pagx::SolidColor>();
+  solid->color = {1, 0, 0, 1};
+  fill->color = solid;
+  layer->contents = {rectangle, fill};
+  doc->layers.push_back(layer);
+  doc->applyLayout();
+
+  auto build = pagx::LayerBuilder::BuildWithMap(doc.get(), true);
+  auto it = build.layerMap.find(layer);
+  ASSERT_TRUE(it != build.layerMap.end());
+  ASSERT_TRUE(it->second != nullptr);
+  ASSERT_EQ(it->second->type(), tgfx::LayerType::Vector);
+  auto* vectorLayer = static_cast<tgfx::VectorLayer*>(it->second.get());
+  SourceTagDrawSink sink = {};
+  ASSERT_TRUE(vectorLayer->prepareDraws(&sink, tgfx::VectorPrepareLimits{}));
+  ASSERT_EQ(sink.shapeTags.size(), 1u);
+  EXPECT_EQ(sink.shapeTags[0], rectangle);
+  ASSERT_EQ(sink.painterTags.size(), 1u);
+  EXPECT_EQ(sink.painterTags[0], fill);
 }
 
 /**
@@ -2365,9 +2468,9 @@ PAGX_TEST(PAGXTest, LayoutHorizontalEqualWidth) {
 
   float expectedChildWidth = 284.0f;
 
-  EXPECT_EQ(card1->layoutWidth, expectedChildWidth);
-  EXPECT_EQ(card2->layoutWidth, expectedChildWidth);
-  EXPECT_EQ(card3->layoutWidth, expectedChildWidth);
+  EXPECT_EQ(card1->layoutWidth(), expectedChildWidth);
+  EXPECT_EQ(card2->layoutWidth(), expectedChildWidth);
+  EXPECT_EQ(card3->layoutWidth(), expectedChildWidth);
 
   EXPECT_EQ(card1->renderPosition().x, 20.0f);
   EXPECT_EQ(card2->renderPosition().x, 20 + 284 + 14);
@@ -2571,8 +2674,8 @@ PAGX_TEST(PAGXTest, LayoutPaddingWithFlex) {
 
   doc->applyLayout();
 
-  EXPECT_EQ(child1->layoutWidth, 190.0f);
-  EXPECT_EQ(child2->layoutWidth, 190.0f);
+  EXPECT_EQ(child1->layoutWidth(), 190.0f);
+  EXPECT_EQ(child2->layoutWidth(), 190.0f);
   EXPECT_EQ(child1->renderPosition().x, 10.0f);
   EXPECT_EQ(child2->renderPosition().x, 200.0f);
 }
@@ -2605,9 +2708,9 @@ PAGX_TEST(PAGXTest, LayoutFlexEqualDistribution) {
 
   doc->applyLayout();
 
-  EXPECT_EQ(child1->layoutWidth, 100.0f);
-  EXPECT_EQ(child2->layoutWidth, 100.0f);
-  EXPECT_EQ(child3->layoutWidth, 100.0f);
+  EXPECT_EQ(child1->layoutWidth(), 100.0f);
+  EXPECT_EQ(child2->layoutWidth(), 100.0f);
+  EXPECT_EQ(child3->layoutWidth(), 100.0f);
   EXPECT_EQ(child1->renderPosition().x, 0.0f);
   EXPECT_EQ(child2->renderPosition().x, 100.0f);
   EXPECT_EQ(child3->renderPosition().x, 200.0f);
@@ -2637,9 +2740,9 @@ PAGX_TEST(PAGXTest, LayoutFlexMixedWithFixed) {
 
   doc->applyLayout();
 
-  EXPECT_EQ(child1->layoutWidth, 100.0f);
-  EXPECT_EQ(child2->layoutWidth, 150.0f);
-  EXPECT_EQ(child3->layoutWidth, 150.0f);
+  EXPECT_EQ(child1->layoutWidth(), 100.0f);
+  EXPECT_EQ(child2->layoutWidth(), 150.0f);
+  EXPECT_EQ(child3->layoutWidth(), 150.0f);
   EXPECT_EQ(child1->renderPosition().x, 0.0f);
   EXPECT_EQ(child2->renderPosition().x, 100.0f);
   EXPECT_EQ(child3->renderPosition().x, 250.0f);
@@ -2669,9 +2772,9 @@ PAGX_TEST(PAGXTest, LayoutFlexWeightedDistribution) {
 
   doc->applyLayout();
 
-  EXPECT_EQ(child1->layoutWidth, 100.0f);
-  EXPECT_EQ(child2->layoutWidth, 200.0f);
-  EXPECT_EQ(child3->layoutWidth, 300.0f);
+  EXPECT_EQ(child1->layoutWidth(), 100.0f);
+  EXPECT_EQ(child2->layoutWidth(), 200.0f);
+  EXPECT_EQ(child3->layoutWidth(), 300.0f);
   EXPECT_EQ(child1->renderPosition().x, 0.0f);
   EXPECT_EQ(child2->renderPosition().x, 100.0f);
   EXPECT_EQ(child3->renderPosition().x, 300.0f);
@@ -2699,7 +2802,7 @@ PAGX_TEST(PAGXTest, LayoutFlexContentMeasuredDefault) {
   doc->applyLayout();
 
   // Content-measured width = 80 (from rectangle).
-  EXPECT_EQ(child->layoutWidth, 80.0f);
+  EXPECT_EQ(child->layoutWidth(), 80.0f);
   EXPECT_EQ(child->renderPosition().x, 0.0f);
 }
 
@@ -2735,9 +2838,9 @@ PAGX_TEST(PAGXTest, LayoutFlexMixedWithContentMeasured) {
   doc->applyLayout();
 
   // fixed=100, measured=80, flex gets 600-100-80=420.
-  EXPECT_EQ(fixedChild->layoutWidth, 100.0f);
-  EXPECT_EQ(measuredChild->layoutWidth, 80.0f);
-  EXPECT_EQ(flexChild->layoutWidth, 420.0f);
+  EXPECT_EQ(fixedChild->layoutWidth(), 100.0f);
+  EXPECT_EQ(measuredChild->layoutWidth(), 80.0f);
+  EXPECT_EQ(flexChild->layoutWidth(), 420.0f);
   EXPECT_EQ(fixedChild->renderPosition().x, 0.0f);
   EXPECT_EQ(measuredChild->renderPosition().x, 100.0f);
   EXPECT_EQ(flexChild->renderPosition().x, 180.0f);
@@ -2932,7 +3035,7 @@ PAGX_TEST(PAGXTest, LayoutNested) {
 
   doc->applyLayout();
 
-  EXPECT_EQ(right->layoutWidth, 300.0f);
+  EXPECT_EQ(right->layoutWidth(), 300.0f);
   EXPECT_EQ(right->renderPosition().x, 200.0f);
 
   EXPECT_EQ(inner1->renderPosition().y, 0.0f);
@@ -2962,8 +3065,8 @@ PAGX_TEST(PAGXTest, LayoutMeasureFromChildren) {
 
   doc->applyLayout();
 
-  EXPECT_EQ(parent->layoutWidth, 220.0f);
-  EXPECT_EQ(parent->layoutHeight, 80.0f);
+  EXPECT_EQ(parent->layoutWidth(), 220.0f);
+  EXPECT_EQ(parent->layoutHeight(), 80.0f);
 }
 
 // =====================================================================================
@@ -2995,13 +3098,13 @@ PAGX_TEST(PAGXTest, LayoutSnapToPixelGrid) {
   doc->applyLayout();
 
   EXPECT_EQ(child1->renderPosition().x, std::round(child1->renderPosition().x));
-  EXPECT_EQ(child1->layoutWidth, std::round(child1->layoutWidth));
+  EXPECT_EQ(child1->layoutWidth(), std::round(child1->layoutWidth()));
   EXPECT_EQ(child2->renderPosition().x, std::round(child2->renderPosition().x));
-  EXPECT_EQ(child2->layoutWidth, std::round(child2->layoutWidth));
+  EXPECT_EQ(child2->layoutWidth(), std::round(child2->layoutWidth()));
   EXPECT_EQ(child3->renderPosition().x, std::round(child3->renderPosition().x));
-  EXPECT_EQ(child3->layoutWidth, std::round(child3->layoutWidth));
+  EXPECT_EQ(child3->layoutWidth(), std::round(child3->layoutWidth()));
 
-  EXPECT_EQ(child1->layoutWidth + child2->layoutWidth + child3->layoutWidth, 100.0f);
+  EXPECT_EQ(child1->layoutWidth() + child2->layoutWidth() + child3->layoutWidth(), 100.0f);
 }
 
 // =====================================================================================
@@ -3028,15 +3131,15 @@ PAGX_TEST(PAGXTest, LayoutMeasureCacheIdempotent) {
   child2->height = 80;
 
   doc->applyLayout();
-  float w1 = child1->layoutWidth;
+  float w1 = child1->layoutWidth();
   float x1 = child1->renderPosition().x;
-  float w2 = child2->layoutWidth;
+  float w2 = child2->layoutWidth();
   float x2 = child2->renderPosition().x;
 
   doc->applyLayout();
-  EXPECT_EQ(child1->layoutWidth, w1);
+  EXPECT_EQ(child1->layoutWidth(), w1);
   EXPECT_EQ(child1->renderPosition().x, x1);
-  EXPECT_EQ(child2->layoutWidth, w2);
+  EXPECT_EQ(child2->layoutWidth(), w2);
   EXPECT_EQ(child2->renderPosition().x, x2);
 }
 
@@ -3941,7 +4044,7 @@ PAGX_TEST(PAGXTest, LayoutContainerIncludeInLayoutMeasure) {
   doc->applyLayout();
 
   // Measured width = 100 + 10 + 100 = 210 (badge excluded).
-  EXPECT_FLOAT_EQ(parent->layoutWidth, 210.0f);
+  EXPECT_FLOAT_EQ(parent->layoutWidth(), 210.0f);
 }
 
 // =====================================================================================
@@ -3971,8 +4074,8 @@ PAGX_TEST(PAGXTest, LayoutContainerStretch) {
 
   doc->applyLayout();
 
-  EXPECT_FLOAT_EQ(child1->layoutHeight, 200.0f);
-  EXPECT_FLOAT_EQ(child2->layoutHeight, 200.0f);
+  EXPECT_FLOAT_EQ(child1->layoutHeight(), 200.0f);
+  EXPECT_FLOAT_EQ(child2->layoutHeight(), 200.0f);
   EXPECT_FLOAT_EQ(child1->renderPosition().y, 0.0f);
   EXPECT_FLOAT_EQ(child2->renderPosition().y, 0.0f);
 }
@@ -3996,7 +4099,7 @@ PAGX_TEST(PAGXTest, LayoutContainerStretchWithPadding) {
 
   doc->applyLayout();
 
-  EXPECT_FLOAT_EQ(child->layoutHeight, 180.0f);
+  EXPECT_FLOAT_EQ(child->layoutHeight(), 180.0f);
   EXPECT_FLOAT_EQ(child->renderPosition().y, 10.0f);
 }
 
@@ -4025,7 +4128,7 @@ PAGX_TEST(PAGXTest, LayoutContainerStretchExplicitSize) {
   // child1 has explicit height, not affected by Stretch.
   EXPECT_FLOAT_EQ(child1->height, 80.0f);
   // child2 has no explicit height, stretched.
-  EXPECT_FLOAT_EQ(child2->layoutHeight, 200.0f);
+  EXPECT_FLOAT_EQ(child2->layoutHeight(), 200.0f);
 }
 
 PAGX_TEST(PAGXTest, LayoutContainerStretchVertical) {
@@ -4046,7 +4149,7 @@ PAGX_TEST(PAGXTest, LayoutContainerStretchVertical) {
 
   doc->applyLayout();
 
-  EXPECT_FLOAT_EQ(child->layoutWidth, 600.0f);
+  EXPECT_FLOAT_EQ(child->layoutWidth(), 600.0f);
   EXPECT_FLOAT_EQ(child->renderPosition().x, 0.0f);
 }
 
@@ -4082,7 +4185,7 @@ PAGX_TEST(PAGXTest, LayoutIncludeInLayoutWithStretch) {
   EXPECT_FLOAT_EQ(badge->renderPosition().y, 5.0f);
 
   // child is stretched.
-  EXPECT_FLOAT_EQ(child->layoutHeight, 200.0f);
+  EXPECT_FLOAT_EQ(child->layoutHeight(), 200.0f);
   EXPECT_FLOAT_EQ(child->renderPosition().x, 0.0f);
 }
 
@@ -4123,7 +4226,7 @@ PAGX_TEST(PAGXTest, LayoutIncludeInLayoutMixedVisibility) {
   doc->applyLayout();
 
   // child2, child3, child4 participate: measured width = 300 + 10 + 100 + 10 + 100 = 520.
-  EXPECT_FLOAT_EQ(parent->layoutWidth, 520.0f);
+  EXPECT_FLOAT_EQ(parent->layoutWidth(), 520.0f);
   // child2 (invisible but still participates) is positioned first.
   EXPECT_FLOAT_EQ(child2->renderPosition().x, 0.0f);
   EXPECT_FLOAT_EQ(child3->renderPosition().x, 310.0f);
@@ -4161,8 +4264,8 @@ PAGX_TEST(PAGXTest, LayoutContainerWithConstraints) {
 
   doc->applyLayout();
 
-  EXPECT_EQ(left->layoutWidth, 300.0f);
-  EXPECT_EQ(right->layoutWidth, 300.0f);
+  EXPECT_EQ(left->layoutWidth(), 300.0f);
+  EXPECT_EQ(right->layoutWidth(), 300.0f);
 
   // rect centered in left (300x400): center at (150, 200)
   auto bounds = rect->layoutBounds();
@@ -4290,7 +4393,7 @@ PAGX_TEST(PAGXTest, LayoutRoundTripAlignmentStretch) {
 
   // Verify stretch behavior works after round-trip.
   doc2->applyLayout();
-  EXPECT_FLOAT_EQ(parent2->children[0]->layoutHeight, 200.0f);
+  EXPECT_FLOAT_EQ(parent2->children[0]->layoutHeight(), 200.0f);
 }
 
 PAGX_TEST(PAGXTest, LayoutRoundTripConstraints) {
@@ -4509,7 +4612,7 @@ PAGX_TEST(PAGXTest, LayerConstraintLeftRightDeriveWidth) {
   // x = left = 30
   EXPECT_FLOAT_EQ(child->renderPosition().x, 30.0f);
   // width = parentWidth - left - right = 400 - 30 - 50 = 320
-  EXPECT_FLOAT_EQ(child->layoutWidth, 320.0f);
+  EXPECT_FLOAT_EQ(child->layoutWidth(), 320.0f);
 }
 
 PAGX_TEST(PAGXTest, LayerConstraintTopBottomDeriveHeight) {
@@ -4533,7 +4636,7 @@ PAGX_TEST(PAGXTest, LayerConstraintTopBottomDeriveHeight) {
   // y = top = 20
   EXPECT_FLOAT_EQ(child->renderPosition().y, 20.0f);
   // height = parentHeight - top - bottom = 300 - 20 - 40 = 240
-  EXPECT_FLOAT_EQ(child->layoutHeight, 240.0f);
+  EXPECT_FLOAT_EQ(child->layoutHeight(), 240.0f);
 }
 
 PAGX_TEST(PAGXTest, LayerConstraintAllFourEdges) {
@@ -4557,8 +4660,8 @@ PAGX_TEST(PAGXTest, LayerConstraintAllFourEdges) {
 
   EXPECT_FLOAT_EQ(child->renderPosition().x, 10.0f);
   EXPECT_FLOAT_EQ(child->renderPosition().y, 30.0f);
-  EXPECT_FLOAT_EQ(child->layoutWidth, 370.0f);   // 400 - 10 - 20
-  EXPECT_FLOAT_EQ(child->layoutHeight, 230.0f);  // 300 - 30 - 40
+  EXPECT_FLOAT_EQ(child->layoutWidth(), 370.0f);   // 400 - 10 - 20
+  EXPECT_FLOAT_EQ(child->layoutHeight(), 230.0f);  // 300 - 30 - 40
 }
 
 PAGX_TEST(PAGXTest, LayerConstraintLeftRightOverridesExplicitWidth) {
@@ -4580,7 +4683,7 @@ PAGX_TEST(PAGXTest, LayerConstraintLeftRightOverridesExplicitWidth) {
   doc->applyLayout();
 
   EXPECT_FLOAT_EQ(child->renderPosition().x, 30.0f);
-  EXPECT_FLOAT_EQ(child->layoutWidth,
+  EXPECT_FLOAT_EQ(child->layoutWidth(),
                   320.0f);  // 400 - 30 - 50, left+right overrides explicit width.
 }
 
@@ -4703,8 +4806,8 @@ PAGX_TEST(PAGXTest, LayerConstraintIncludeInLayoutFalseDeriveSize) {
 
   EXPECT_FLOAT_EQ(overlay->renderPosition().x, 50.0f);
   EXPECT_FLOAT_EQ(overlay->renderPosition().y, 40.0f);
-  EXPECT_FLOAT_EQ(overlay->layoutWidth, 500.0f);   // 600 - 50 - 50
-  EXPECT_FLOAT_EQ(overlay->layoutHeight, 300.0f);  // 400 - 40 - 60
+  EXPECT_FLOAT_EQ(overlay->layoutWidth(), 500.0f);   // 600 - 50 - 50
+  EXPECT_FLOAT_EQ(overlay->layoutHeight(), 300.0f);  // 400 - 40 - 60
 }
 
 // =====================================================================================
@@ -5194,7 +5297,7 @@ PAGX_TEST(PAGXTest, LayerConstraintCenterYMeasurementContribution) {
   doc->applyLayout();
 
   // Parent height should measure from child: |-30| * 2 + 60 = 120
-  EXPECT_FLOAT_EQ(parent->layoutHeight, 120.0f)
+  EXPECT_FLOAT_EQ(parent->layoutHeight(), 120.0f)
       << "Parent should measure centerY contribution as |centerY| * 2 + content_height";
 }
 
@@ -5230,9 +5333,9 @@ PAGX_TEST(PAGXTest, LayoutContainerFlexVsExplicitSize) {
   doc->applyLayout();
 
   // child1: explicit width=150 wins over flex.
-  EXPECT_FLOAT_EQ(child1->layoutWidth, 150.0f) << "Explicit width should override flex";
+  EXPECT_FLOAT_EQ(child1->layoutWidth(), 150.0f) << "Explicit width should override flex";
   // child2: remaining = 600 - 150 - 10(gap) = 440, flex share = 440/1 = 440.
-  EXPECT_FLOAT_EQ(child2->layoutWidth, 440.0f) << "Flex child gets all remaining space";
+  EXPECT_FLOAT_EQ(child2->layoutWidth(), 440.0f) << "Flex child gets all remaining space";
   // Positioning: child1 at x=0, child2 at x=160.
   EXPECT_FLOAT_EQ(child1->renderPosition().x, 0.0f);
   EXPECT_FLOAT_EQ(child2->renderPosition().x, 160.0f);
@@ -5266,7 +5369,7 @@ PAGX_TEST(PAGXTest, LayoutContainerStretchVsExplicitCross) {
   // child1: explicit height=100 preserved despite Stretch.
   EXPECT_FLOAT_EQ(child1->height, 100.0f) << "Explicit cross-axis size overrides Stretch";
   // child2: no explicit height, Stretch fills to container height=300.
-  EXPECT_FLOAT_EQ(child2->layoutHeight, 300.0f)
+  EXPECT_FLOAT_EQ(child2->layoutHeight(), 300.0f)
       << "Stretch fills child without explicit cross-axis size";
 }
 
@@ -5330,10 +5433,11 @@ PAGX_TEST(PAGXTest, LayerConstraintOppositeEdgeOverridesExplicitSize) {
 
   // Horizontal: left+right overrides explicit width.
   EXPECT_FLOAT_EQ(child->renderPosition().x, 10.0f);
-  EXPECT_FLOAT_EQ(child->layoutWidth, 370.0f) << "left+right derives width: 400 - 10 - 20 = 370";
+  EXPECT_FLOAT_EQ(child->layoutWidth(), 370.0f) << "left+right derives width: 400 - 10 - 20 = 370";
   // Vertical: top+bottom overrides explicit height.
   EXPECT_FLOAT_EQ(child->renderPosition().y, 30.0f);
-  EXPECT_FLOAT_EQ(child->layoutHeight, 230.0f) << "top+bottom derives height: 300 - 30 - 40 = 230";
+  EXPECT_FLOAT_EQ(child->layoutHeight(), 230.0f)
+      << "top+bottom derives height: 300 - 30 - 40 = 230";
 }
 
 PAGX_TEST(PAGXTest, LayoutNestedContainers) {
@@ -5372,16 +5476,16 @@ PAGX_TEST(PAGXTest, LayoutNestedContainers) {
   doc->applyLayout();
 
   // Outer Horizontal: each column gets 600 / 2 = 300.
-  EXPECT_FLOAT_EQ(leftCol->layoutWidth, 300.0f) << "Left column flex=1 gets half width";
-  EXPECT_FLOAT_EQ(rightCol->layoutWidth, 300.0f) << "Right column flex=1 gets half width";
+  EXPECT_FLOAT_EQ(leftCol->layoutWidth(), 300.0f) << "Left column flex=1 gets half width";
+  EXPECT_FLOAT_EQ(rightCol->layoutWidth(), 300.0f) << "Right column flex=1 gets half width";
 
   // Left column is stretched to 400 on cross-axis (height).
-  EXPECT_FLOAT_EQ(leftCol->layoutHeight, 400.0f) << "Left column stretched to parent cross-axis";
+  EXPECT_FLOAT_EQ(leftCol->layoutHeight(), 400.0f) << "Left column stretched to parent cross-axis";
 
   // topItem: flex=1 in Vertical, gets remaining = leftCol.height - bottomItem.height = 400 - 100 = 300.
   // centerY should be ignored since parent is Vertical layout.
-  EXPECT_FLOAT_EQ(bottomItem->layoutHeight, 100.0f) << "Bottom item keeps explicit height";
-  EXPECT_FLOAT_EQ(topItem->layoutHeight, 300.0f)
+  EXPECT_FLOAT_EQ(bottomItem->layoutHeight(), 100.0f) << "Bottom item keeps explicit height";
+  EXPECT_FLOAT_EQ(topItem->layoutHeight(), 300.0f)
       << "Top item flex=1 gets remaining: 400 - 100 = 300";
   EXPECT_FLOAT_EQ(topItem->renderPosition().y, 0.0f) << "centerY ignored in container layout";
   EXPECT_FLOAT_EQ(bottomItem->renderPosition().y, 300.0f) << "Bottom item positioned after top";
@@ -5421,7 +5525,7 @@ PAGX_TEST(PAGXTest, LayoutIncludeInLayoutFalseNotAffectingMeasurement) {
 
   // Parent height measured from participating children only: max(80, 120) = 120.
   // overlay's height=500 should NOT influence this.
-  EXPECT_FLOAT_EQ(parent->layoutHeight, 120.0f)
+  EXPECT_FLOAT_EQ(parent->layoutHeight(), 120.0f)
       << "includeInLayout=false child should not affect parent measurement";
   // Participating children positioned normally.
   EXPECT_FLOAT_EQ(child1->renderPosition().x, 0.0f);
@@ -5467,7 +5571,7 @@ PAGX_TEST(PAGXTest, GroupChildConstraintAffectsMeasurement) {
   // With alignment=center, row.x = (400 - 260) / 2 = 70.
   EXPECT_FLOAT_EQ(row->renderPosition().x, 70.0f)
       << "Group child left constraint should contribute to measurement";
-  EXPECT_FLOAT_EQ(row->layoutWidth, 260.0f)
+  EXPECT_FLOAT_EQ(row->layoutWidth(), 260.0f)
       << "Row width should be measured as 260 from Group contents";
 }
 
@@ -5498,7 +5602,7 @@ PAGX_TEST(PAGXTest, GroupChildCenterXConstraintAffectsMeasurement) {
   doc->applyLayout();
 
   // Group measured width = |50| * 2 + 80 = 180.
-  EXPECT_FLOAT_EQ(row->layoutWidth, 180.0f)
+  EXPECT_FLOAT_EQ(row->layoutWidth(), 180.0f)
       << "Group child centerX constraint should contribute to measurement";
   EXPECT_FLOAT_EQ(row->renderPosition().x, 110.0f) << "Row centered: (400 - 180) / 2 = 110";
 }
@@ -5855,8 +5959,8 @@ PAGX_TEST(PAGXTest, ClipToBoundsAutoMeasured) {
   doc->applyLayout();
 
   // After layout, parent should have measured dimensions from children.
-  EXPECT_EQ(parent->layoutWidth, 200);
-  EXPECT_EQ(parent->layoutHeight, 100);
+  EXPECT_EQ(parent->layoutWidth(), 200);
+  EXPECT_EQ(parent->layoutHeight(), 100);
   // clipToBounds writes scrollRect based on layoutWidth/layoutHeight.
   EXPECT_TRUE(parent->hasScrollRect);
   EXPECT_EQ(parent->scrollRect.width, 200);
@@ -5883,8 +5987,8 @@ PAGX_TEST(PAGXTest, LayoutIdempotent) {
   doc->applyLayout();
 
   auto firstBounds = rect->layoutBounds();
-  float layerActualW = layer->layoutWidth;
-  float layerActualH = layer->layoutHeight;
+  float layerActualW = layer->layoutWidth();
+  float layerActualH = layer->layoutHeight();
 
   // Re-layout with empty font config to verify layout results are stable.
   pagx::FontConfig config;
@@ -5895,8 +5999,8 @@ PAGX_TEST(PAGXTest, LayoutIdempotent) {
   EXPECT_FLOAT_EQ(secondBounds.y, firstBounds.y);
   EXPECT_FLOAT_EQ(secondBounds.width, firstBounds.width);
   EXPECT_FLOAT_EQ(secondBounds.height, firstBounds.height);
-  EXPECT_FLOAT_EQ(layer->layoutWidth, layerActualW);
-  EXPECT_FLOAT_EQ(layer->layoutHeight, layerActualH);
+  EXPECT_FLOAT_EQ(layer->layoutWidth(), layerActualW);
+  EXPECT_FLOAT_EQ(layer->layoutHeight(), layerActualH);
 }
 
 PAGX_TEST(PAGXTest, FlexDoesNotWriteBackWidthHeight) {
@@ -5919,8 +6023,8 @@ PAGX_TEST(PAGXTest, FlexDoesNotWriteBackWidthHeight) {
   EXPECT_TRUE(std::isnan(child1->width));
   EXPECT_TRUE(std::isnan(child2->width));
   // Actual sizes should be set.
-  EXPECT_FLOAT_EQ(child1->layoutWidth, 100);
-  EXPECT_FLOAT_EQ(child2->layoutWidth, 200);
+  EXPECT_FLOAT_EQ(child1->layoutWidth(), 100);
+  EXPECT_FLOAT_EQ(child2->layoutWidth(), 200);
 }
 
 PAGX_TEST(PAGXTest, VerifyNestedFlexNoFalsePositive) {
@@ -6000,7 +6104,7 @@ PAGX_TEST(PAGXTest, FlexRoundingErrorPropagation) {
   doc->applyLayout();
 
   // Total should exactly equal container width (100), no gaps.
-  float total = c1->layoutWidth + c2->layoutWidth + c3->layoutWidth;
+  float total = c1->layoutWidth() + c2->layoutWidth() + c3->layoutWidth();
   EXPECT_FLOAT_EQ(total, 100);
 }
 
@@ -6142,14 +6246,14 @@ PAGX_TEST(PAGXTest, LayoutTextPathMeasurement) {
   doc->applyLayout();
 
   // TextPath path bounds: 200x100.
-  EXPECT_FLOAT_EQ(textPath->preferredWidth, 200);
-  EXPECT_FLOAT_EQ(textPath->preferredHeight, 100);
+  EXPECT_FLOAT_EQ(textPath->preferredWidth(), 200);
+  EXPECT_FLOAT_EQ(textPath->preferredHeight(), 100);
 
   // Group should have measured from TextPath bounds.
-  EXPECT_FLOAT_EQ(group->preferredWidth, 200);
-  EXPECT_FLOAT_EQ(group->preferredHeight, 100);
-  EXPECT_FLOAT_EQ(group->layoutWidth, 200);
-  EXPECT_FLOAT_EQ(group->layoutHeight, 100);
+  EXPECT_FLOAT_EQ(group->preferredWidth(), 200);
+  EXPECT_FLOAT_EQ(group->preferredHeight(), 100);
+  EXPECT_FLOAT_EQ(group->layoutWidth(), 200);
+  EXPECT_FLOAT_EQ(group->layoutHeight(), 100);
 }
 
 // =====================================================================================
@@ -6178,9 +6282,9 @@ PAGX_TEST(PAGXTest, LayoutConstraintScalePathSingleAxis) {
   doc->applyLayout();
 
   // scale = 360 / 100 = 3.6
-  EXPECT_FLOAT_EQ(path->layoutWidth, 360);
+  EXPECT_FLOAT_EQ(path->layoutWidth(), 360);
   // Height should scale proportionally: 80 * 3.6 = 288.
-  EXPECT_FLOAT_EQ(path->layoutHeight, 288);
+  EXPECT_FLOAT_EQ(path->layoutHeight(), 288);
 }
 
 PAGX_TEST(PAGXTest, LayoutTextScaledPositionAnchor) {
@@ -6212,7 +6316,7 @@ PAGX_TEST(PAGXTest, LayoutTextScaledPositionAnchor) {
   // Target width = 400 - 50 - 50 = 300.
   // After scaling, text should be centered in the 300px area.
   // Verify the scaled text has a valid actual size.
-  EXPECT_GT(text->layoutWidth, 0);
+  EXPECT_GT(text->layoutWidth(), 0);
   // Original fontSize should be preserved, but renderFontSize() returns scaled value.
   EXPECT_EQ(text->fontSize, 30);
   EXPECT_NE(text->renderFontSize(), 30);
@@ -6285,7 +6389,7 @@ PAGX_TEST(PAGXTest, TextLayoutGlyphRunIntegrity) {
                           typeface->fontFamily(), typeface->fontStyle());
   doc->applyLayout(&fontConfig);
 
-  auto& layoutRuns = text->glyphData->layoutRuns;
+  auto& layoutRuns = text->glyphData()->layoutRuns;
   ASSERT_FALSE(layoutRuns.empty());
 
   size_t totalGlyphs = 0;
@@ -6331,7 +6435,7 @@ PAGX_TEST(PAGXTest, TextBoxLayoutGlyphRunIntegrity) {
                           typeface->fontFamily(), typeface->fontStyle());
   doc->applyLayout(&fontConfig);
 
-  auto& layoutRuns = text->glyphData->layoutRuns;
+  auto& layoutRuns = text->glyphData()->layoutRuns;
   ASSERT_FALSE(layoutRuns.empty());
   size_t totalGlyphs = 0;
   for (auto& run : layoutRuns) {
@@ -6464,6 +6568,102 @@ PAGX_TEST(PAGXTest, FontEmbedderAppliesSynthesizedItalicExactlyOnce) {
   EXPECT_NE(vectorOnly.vectorGlyphPoints, upright.vectorGlyphPoints);
 }
 
+PAGX_TEST(PAGXTest, FontEmbedderPreservesBitmapBlankBitmapGlyphOrder) {
+  auto typeface =
+      tgfx::Typeface::MakeFromPath(ProjectPath::Absolute("resources/font/NotoColorEmoji.ttf"));
+  ASSERT_NE(typeface, nullptr);
+  tgfx::Font font(typeface, 40);
+  auto emoji = font.getGlyphID(0x1F600);
+  auto space = font.getGlyphID(' ');
+  ASSERT_NE(emoji, 0);
+  ASSERT_NE(space, 0);
+  auto document = pagx::PAGXDocument::Make(200, 100);
+  auto* layer = document->makeNode<pagx::Layer>();
+  auto* text = document->makeNode<pagx::Text>();
+  layer->contents = {text};
+  document->layers = {layer};
+  document->applyLayout();
+  pagx::TextLayoutGlyphRun layout = {};
+  layout.font = font;
+  layout.glyphs = {emoji, space, emoji};
+  layout.positions = {{10, 20}, {30, 20}, {50, 20}};
+  text->glyphData()->layoutStatus = pagx::TextLayoutStatus::Ready;
+  text->glyphData()->layoutRuns = {layout};
+  ASSERT_TRUE(pagx::FontEmbedder().embed(document.get()));
+  ASSERT_EQ(text->glyphRuns.size(), 3u);
+  for (size_t index = 0; index < text->glyphRuns.size(); ++index) {
+    auto* run = text->glyphRuns[index];
+    ASSERT_EQ(run->glyphs.size(), 1u);
+    ASSERT_EQ(run->positions.size(), 1u);
+    EXPECT_EQ(run->positions[0], (pagx::Point{10 + 20 * static_cast<float>(index), 20}));
+    ASSERT_NE(run->font, nullptr);
+    auto* glyph = run->font->glyphs[run->glyphs[0] - 1];
+    EXPECT_EQ(glyph->image != nullptr, index != 1);
+    if (index == 1) {
+      EXPECT_EQ(glyph->path, nullptr);
+      EXPECT_FLOAT_EQ(glyph->advance * run->fontSize / run->font->unitsPerEm,
+                      font.getAdvance(space));
+    }
+  }
+  pagx::GlyphRunRenderer::TypefaceCache cache = {};
+  auto built = pagx::GlyphRunRenderer::BuildTextBlob(text, tgfx::Matrix::I(), &cache);
+  ASSERT_EQ(built.status, pagx::TextLayoutStatus::Ready);
+  ASSERT_NE(built.textBlob, nullptr);
+  size_t count = 0;
+  for (const auto& run : *built.textBlob) {
+    ASSERT_EQ(run.glyphCount, 1u);
+    ASSERT_EQ(run.positioning, tgfx::GlyphPositioning::Point);
+    EXPECT_FLOAT_EQ(run.positions[0], 10 + 20 * static_cast<float>(count));
+    ++count;
+  }
+  EXPECT_EQ(count, 3u);
+  auto xml = pagx::PAGXExporter::ToXML(*document);
+  auto reloaded = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_NE(reloaded, nullptr);
+  reloaded->applyLayout();
+  auto* roundTripText = static_cast<pagx::Text*>(reloaded->layers[0]->contents[0]);
+  ASSERT_EQ(roundTripText->glyphRuns.size(), 3u);
+  EXPECT_NE(roundTripText->glyphRuns[0]->font->glyphs[0]->image, nullptr);
+  EXPECT_EQ(roundTripText->glyphRuns[1]->font->glyphs[0]->image, nullptr);
+  EXPECT_NE(roundTripText->glyphRuns[2]->font->glyphs[0]->image, nullptr);
+  auto result = pagx::LayerBuilder::BuildForRuntime(reloaded.get(), true);
+  EXPECT_TRUE(result.textFailures.empty());
+  ASSERT_NE(result.binding.get<tgfx::Text>(roundTripText), nullptr);
+}
+
+PAGX_TEST(PAGXTest, FontEmbedderPreservesOriginBasedGlyphTransforms) {
+  auto typeface =
+      tgfx::Typeface::MakeFromPath(ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf"));
+  ASSERT_NE(typeface, nullptr);
+  tgfx::Font font(typeface, 20);
+  auto document = pagx::PAGXDocument::Make(100, 100);
+  auto* layer = document->makeNode<pagx::Layer>();
+  auto* text = document->makeNode<pagx::Text>();
+  layer->contents = {text};
+  document->layers = {layer};
+  document->applyLayout();
+  pagx::TextLayoutGlyphRun layout = {};
+  layout.font = font;
+  layout.glyphs = {font.getGlyphID('A'), font.getGlyphID('A')};
+  layout.positions = {{10, 20}, {30, 40}};
+  layout.xforms = {tgfx::RSXform::Make(0, 1, 10, 20), tgfx::RSXform::Make(2, 0, 30, 40)};
+  text->glyphData()->layoutStatus = pagx::TextLayoutStatus::Ready;
+  text->glyphData()->layoutRuns = {layout};
+  ASSERT_TRUE(pagx::FontEmbedder().embed(document.get()));
+  pagx::GlyphRunRenderer::TypefaceCache cache = {};
+  auto result = pagx::GlyphRunRenderer::BuildTextBlob(text, tgfx::Matrix::I(), &cache);
+  ASSERT_EQ(result.status, pagx::TextLayoutStatus::Ready);
+  ASSERT_NE(result.textBlob, nullptr);
+  auto run = *result.textBlob->begin();
+  ASSERT_EQ(run.glyphCount, 2u);
+  ASSERT_EQ(run.positioning, tgfx::GlyphPositioning::RSXform);
+  const float expected[] = {0, 1, 10, 20, 2, 0, 30, 40};
+  for (size_t index = 0; index < 8; ++index) {
+    EXPECT_NEAR(run.positions[index], expected[index], 0.0001f);
+  }
+  EXPECT_TRUE(result.anchors.empty());
+}
+
 /**
  * Test case: Vertical text layout produces TextLayoutGlyphRun with rotations.
  */
@@ -6498,7 +6698,7 @@ PAGX_TEST(PAGXTest, VerticalTextLayoutGlyphRun) {
                           typeface->fontFamily(), typeface->fontStyle());
   doc->applyLayout(&fontConfig);
 
-  auto& layoutRuns = text->glyphData->layoutRuns;
+  auto& layoutRuns = text->glyphData()->layoutRuns;
   ASSERT_FALSE(layoutRuns.empty());
 
   // Vertical Latin text should have per-glyph xforms (rotation for sideways glyphs).
@@ -6554,12 +6754,12 @@ PAGX_TEST(PAGXTest, TextBoundsDirectValidation) {
   doc->applyLayout(&fontConfig);
 
   // Standalone Text: textBounds should have positive width and height.
-  auto standaloneBounds = standalone->textBounds;
+  auto standaloneBounds = standalone->textBounds();
   EXPECT_GT(standaloneBounds.width, 0);
   EXPECT_GT(standaloneBounds.height, 0);
 
   // TextBox child Text: textBounds should also have positive dimensions.
-  auto boxTextBounds = boxText->textBounds;
+  auto boxTextBounds = boxText->textBounds();
   EXPECT_GT(boxTextBounds.width, 0);
   EXPECT_GT(boxTextBounds.height, 0);
 }
@@ -6806,7 +7006,7 @@ PAGX_TEST(PAGXTest, AnimationAllTypesRoundTrip) {
   object->channels.push_back(boolProp);
 
   auto intProp = doc->makeNode<pagx::TypedChannel<int>>();
-  intProp->name = "blendMode";
+  intProp->name = "customInteger";
   intProp->keyframes.push_back({0, 1, pagx::KeyframeInterpolationType::Hold, {}, {}});
   intProp->keyframes.push_back({60, 4, pagx::KeyframeInterpolationType::Hold, {}, {}});
   object->channels.push_back(intProp);
@@ -6869,6 +7069,7 @@ PAGX_TEST(PAGXTest, AnimationAllTypesRoundTrip) {
 
   ASSERT_EQ(obj2->channels[2]->valueType(), pagx::ChannelValueType::Int);
   auto* p2 = static_cast<pagx::TypedChannel<int>*>(obj2->channels[2]);
+  EXPECT_EQ(p2->name, "customInteger");
   EXPECT_EQ(p2->keyframes[1].value, 4);
 
   ASSERT_EQ(obj2->channels[3]->valueType(), pagx::ChannelValueType::String);
@@ -6884,6 +7085,396 @@ PAGX_TEST(PAGXTest, AnimationAllTypesRoundTrip) {
   auto* p5 = static_cast<pagx::TypedChannel<pagx::Color>*>(obj2->channels[5]);
   EXPECT_FLOAT_EQ(p5->keyframes[0].value.red, 1.0f);
   EXPECT_FLOAT_EQ(p5->keyframes[1].value.green, 1.0f);
+}
+
+PAGX_TEST(PAGXTest, AnimationChannelTargetTypes) {
+  const std::string xml =
+      "<pagx width=\"100\" height=\"100\">"
+      "<Resources><Image id=\"img\"/><ImagePattern id=\"pattern\" image=\"@img\"/>"
+      "<SolidColor id=\"paint\" color=\"#FF0000\"/></Resources>"
+      "<Animations><Animation id=\"main\" duration=\"60\">"
+      "<Object target=\"L\"><Channel name=\"alpha\"><Key time=\"0\" value=\"0\"/>"
+      "<Key time=\"60\" value=\"1\"/></Channel>"
+      "<Channel name=\"visible\"><Key value=\"1\"/></Channel>"
+      "<Channel name=\"matrix\"><Key value=\"1,0,0,1,20,30\"/></Channel>"
+      "<Channel name=\"matrix3D\"><Key value=\"1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1\"/>"
+      "</Channel></Object>"
+      "<Object target=\"T\"><Channel name=\"text\"><Key value=\"123\"/></Channel></Object>"
+      "<Object target=\"selector\"><Channel name=\"randomSeed\"><Key value=\"42\"/>"
+      "</Channel></Object>"
+      "<Object target=\"paint\"><Channel name=\"color\"><Key value=\"#00FF00\"/>"
+      "</Channel></Object>"
+      "<Object target=\"pattern\"><Channel name=\"image\"><Key value=\"@img\"/>"
+      "</Channel></Object></Animation></Animations>"
+      "<Layer id=\"L\"><Text id=\"T\" text=\"A\"/>"
+      "<TextModifier><RangeSelector id=\"selector\"/></TextModifier></Layer></pagx>";
+  auto doc = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_TRUE(doc != nullptr);
+  ASSERT_TRUE(doc->errors.empty()) << doc->errors.front();
+  ASSERT_EQ(doc->animations.size(), 1u);
+  auto* animation = static_cast<pagx::Animation*>(doc->animations[0]);
+  ASSERT_EQ(animation->objects.size(), 5u);
+  const auto& channels = animation->objects[0]->channels;
+  ASSERT_EQ(channels.size(), 4u);
+  EXPECT_EQ(channels[0]->valueType(), pagx::ChannelValueType::Float);
+  EXPECT_FLOAT_EQ(std::get<float>(channels[0]->evaluateAt(pagx::Frame{30})), 0.5f);
+  EXPECT_EQ(channels[1]->valueType(), pagx::ChannelValueType::Bool);
+  EXPECT_EQ(channels[2]->valueType(), pagx::ChannelValueType::Matrix);
+  EXPECT_EQ(channels[3]->valueType(), pagx::ChannelValueType::Matrix3D);
+  EXPECT_EQ(animation->objects[1]->channels[0]->valueType(), pagx::ChannelValueType::String);
+  EXPECT_EQ(animation->objects[2]->channels[0]->valueType(), pagx::ChannelValueType::Int);
+  EXPECT_EQ(animation->objects[3]->channels[0]->valueType(), pagx::ChannelValueType::Color);
+  EXPECT_EQ(animation->objects[4]->channels[0]->valueType(), pagx::ChannelValueType::ImageRef);
+  const auto* image = pagx::FindAnimationChannelDef(pagx::NodeType::ImagePattern, "image");
+  ASSERT_TRUE(image != nullptr);
+  EXPECT_EQ(image->authorType, pagx::ChannelValueType::ImageRef);
+  EXPECT_EQ(image->runtimeType, pagx::ChannelValueType::PAGImage);
+}
+
+PAGX_TEST(PAGXTest, AnimationChannelExplicitTypeMismatch) {
+  const std::vector<std::string> types = {"int",   "bool",  "string", "enum",
+                                          "image", "color", "matrix", "matrix3D"};
+  for (const auto& type : types) {
+    const std::string xml =
+        "<pagx width=\"100\" height=\"100\">\n"
+        "<Animations><Animation id=\"main\" duration=\"60\"><Object target=\"L\">\n"
+        "<Channel name=\"alpha\" type=\"" +
+        type +
+        "\"><Key value=\"0\"/></Channel>\n"
+        "</Object></Animation></Animations><Layer id=\"L\"/></pagx>";
+    auto doc = pagx::PAGXImporter::FromXML(xml);
+    ASSERT_TRUE(doc != nullptr);
+    ASSERT_EQ(doc->errors.size(), 1u) << type;
+    EXPECT_NE(doc->errors[0].find("line 3"), std::string::npos);
+    EXPECT_NE(doc->errors[0].find("target 'L'"), std::string::npos);
+    EXPECT_NE(doc->errors[0].find("Channel 'alpha'"), std::string::npos);
+    EXPECT_NE(doc->errors[0].find("does not match target type 'float'"), std::string::npos);
+  }
+}
+
+PAGX_TEST(PAGXTest, AnimationChannelEnumAuthorRuntimeTypes) {
+  const std::vector<std::string> types = {"", " type=\"enum\"", " type=\"string\""};
+  for (const auto& type : types) {
+    const std::string xml =
+        "<pagx width=\"100\" height=\"100\"><Layer id=\"L\"/>"
+        "<Animations><Animation id=\"main\" duration=\"60\"><Object target=\"L\">"
+        "<Channel name=\"blendMode\"" +
+        type +
+        "><Key value=\"multiply\"/><Key time=\"60\" value=\"screen\"/></Channel>"
+        "</Object></Animation></Animations></pagx>";
+    auto doc = pagx::PAGXImporter::FromXML(xml);
+    ASSERT_TRUE(doc != nullptr);
+    ASSERT_TRUE(doc->errors.empty()) << doc->errors.front();
+    auto* animation = static_cast<pagx::Animation*>(doc->animations[0]);
+    auto* channel = animation->objects[0]->channels[0];
+    ASSERT_EQ(channel->valueType(), pagx::ChannelValueType::String);
+    EXPECT_EQ(std::get<std::string>(channel->evaluateAt(pagx::Frame{0})), "multiply");
+    const auto* field = pagx::FindAnimationChannelDef(pagx::NodeType::Layer, "blendMode");
+    ASSERT_TRUE(field != nullptr);
+    EXPECT_EQ(field->authorType, pagx::ChannelValueType::String);
+    EXPECT_EQ(field->runtimeType, pagx::ChannelValueType::Int);
+    ASSERT_TRUE(field->convertToRuntime != nullptr);
+    pagx::KeyValue runtimeValue = {};
+    EXPECT_TRUE(field->convertToRuntime(channel->evaluateAt(pagx::Frame{0}), &runtimeValue));
+    EXPECT_EQ(std::get<int>(runtimeValue), static_cast<int>(pagx::BlendMode::Multiply));
+    EXPECT_FALSE(field->convertToRuntime(std::string("invalid"), &runtimeValue));
+    EXPECT_FALSE(field->convertToRuntime(1, &runtimeValue));
+    auto reloaded = pagx::PAGXImporter::FromXML(pagx::PAGXExporter::ToXML(*doc));
+    ASSERT_TRUE(reloaded != nullptr);
+    EXPECT_TRUE(reloaded->errors.empty());
+  }
+  const std::vector<std::string> values = {"invalid", "3"};
+  for (const auto& value : values) {
+    const std::string xml =
+        "<pagx width=\"100\" height=\"100\"><Layer id=\"L\"/>"
+        "<Animations><Animation duration=\"60\"><Object target=\"L\">"
+        "<Channel name=\"blendMode\" type=\"enum\"><Key value=\"" +
+        value + "\"/></Channel></Object></Animation></Animations></pagx>";
+    auto doc = pagx::PAGXImporter::FromXML(xml);
+    ASSERT_TRUE(doc != nullptr);
+    ASSERT_EQ(doc->errors.size(), 1u);
+    EXPECT_NE(doc->errors[0].find("Invalid enum keyframe value"), std::string::npos);
+    EXPECT_NE(doc->errors[0].find("target 'L' Channel 'blendMode'"), std::string::npos);
+  }
+}
+
+PAGX_TEST(PAGXTest, AnimationChannelCompositionForwardTargetAndUnknownFields) {
+  const std::string xml =
+      "<pagx width=\"100\" height=\"100\"><Resources><Composition id=\"C\">"
+      "<Animations><Animation id=\"inner\" duration=\"60\"><Object target=\"innerLayer\">"
+      "<Channel name=\"x\"><Key value=\"10\"/></Channel>"
+      "<Channel name=\"unusedAuthorField\" type=\"string\"><Key value=\"preserved\"/>"
+      "</Channel></Object></Animation></Animations><Layer id=\"innerLayer\"/>"
+      "</Composition></Resources><Layer composition=\"@C\"/></pagx>";
+  auto doc = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_TRUE(doc != nullptr);
+  ASSERT_TRUE(doc->errors.empty()) << doc->errors.front();
+  auto* composition = doc->findNode<pagx::Composition>("C");
+  ASSERT_TRUE(composition != nullptr);
+  ASSERT_EQ(composition->animations.size(), 1u);
+  auto* animation = static_cast<pagx::Animation*>(composition->animations[0]);
+  ASSERT_EQ(animation->objects.size(), 1u);
+  ASSERT_EQ(animation->objects[0]->channels.size(), 2u);
+  EXPECT_EQ(animation->objects[0]->channels[0]->valueType(), pagx::ChannelValueType::Float);
+  EXPECT_EQ(animation->objects[0]->channels[1]->valueType(), pagx::ChannelValueType::String);
+}
+
+PAGX_TEST(PAGXTest, AnimationChannelExternalDocumentTargetTypes) {
+  const std::string parentXML =
+      "<pagx width=\"100\" height=\"100\"><Resources><SolidColor id=\"shared\"/>"
+      "</Resources><Layer id=\"first\" composition=\"child.pagx\"/>"
+      "<Layer id=\"second\" composition=\"child.pagx\"/></pagx>";
+  const std::string childXML =
+      "<pagx width=\"100\" height=\"100\"><Animations><Animation id=\"inner\" duration=\"60\">"
+      "<Object target=\"shared\"><Channel name=\"alpha\"><Key value=\"0\"/>"
+      "<Key time=\"60\" value=\"1\"/></Channel></Object></Animation></Animations>"
+      "<Layer id=\"shared\"/></pagx>";
+  auto doc = pagx::PAGXImporter::FromXML(parentXML);
+  ASSERT_TRUE(doc != nullptr);
+  ASSERT_TRUE(doc->errors.empty()) << doc->errors.front();
+  ASSERT_TRUE(
+      doc->loadFileData("child.pagx", pagx::Data::MakeWithCopy(childXML.data(), childXML.size())));
+  for (auto* layer : doc->layers) {
+    ASSERT_TRUE(layer->externalDoc != nullptr);
+    ASSERT_TRUE(layer->externalDoc->errors.empty());
+    ASSERT_EQ(layer->externalDoc->animations.size(), 1u);
+    auto* animation = static_cast<pagx::Animation*>(layer->externalDoc->animations[0]);
+    ASSERT_EQ(animation->objects.size(), 1u);
+    ASSERT_EQ(animation->objects[0]->channels.size(), 1u);
+    EXPECT_EQ(animation->objects[0]->channels[0]->valueType(), pagx::ChannelValueType::Float);
+    EXPECT_FLOAT_EQ(
+        std::get<float>(animation->objects[0]->channels[0]->evaluateAt(pagx::Frame{30})), 0.5f);
+  }
+}
+
+PAGX_TEST(PAGXTest, AnimationChannelMalformedTypedValues) {
+  const std::vector<std::pair<std::string, std::string>> cases = {
+      {"alpha", "nan"},
+      {"visible", "invalid"},
+      {"blendMode", "3"},
+      {"matrix", "1,0,0,1,10"},
+      {"matrix", "1,0,0,1,nan,10"},
+      {"matrix3D", "1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,nan"}};
+  for (const auto& entry : cases) {
+    const std::string xml =
+        "<pagx width=\"100\" height=\"100\"><Layer id=\"L\"/>"
+        "<Animations><Animation duration=\"60\"><Object target=\"L\">"
+        "<Channel name=\"" +
+        entry.first + "\"><Key value=\"" + entry.second +
+        "\"/></Channel></Object></Animation></Animations></pagx>";
+    auto doc = pagx::PAGXImporter::FromXML(xml);
+    ASSERT_TRUE(doc != nullptr);
+    ASSERT_EQ(doc->errors.size(), 1u) << entry.first << " " << entry.second;
+    EXPECT_NE(doc->errors[0].find("target 'L' Channel '" + entry.first + "'"), std::string::npos);
+  }
+  auto wrongEnumType = pagx::PAGXImporter::FromXML(
+      "<pagx width=\"100\" height=\"100\"><Layer id=\"L\"/>"
+      "<Animations><Animation duration=\"60\"><Object target=\"L\">"
+      "<Channel name=\"blendMode\" type=\"int\"><Key value=\"1\"/></Channel>"
+      "</Object></Animation></Animations></pagx>");
+  ASSERT_TRUE(wrongEnumType != nullptr);
+  ASSERT_EQ(wrongEnumType->errors.size(), 1u);
+  EXPECT_NE(wrongEnumType->errors[0].find("does not match target type 'string'"),
+            std::string::npos);
+}
+
+PAGX_TEST(PAGXTest, AnimationChannelProgrammaticNumericValidation) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* layer = doc->makeNode<pagx::Layer>("L");
+  auto* number = doc->makeNode<pagx::TypedChannel<float>>();
+  number->name = "alpha";
+  number->keyframes = {{-20, 0}, {-20, 1}, {60, 2}};
+  std::string reason = "previous failure";
+  EXPECT_TRUE(pagx::ValidateAnimationChannel(layer, number, &reason));
+  EXPECT_TRUE(reason.empty());
+  auto* color = doc->makeNode<pagx::TypedChannel<pagx::Color>>();
+  color->name = "unknownColor";
+  color->keyframes = {{0, {1, 0, 0, 1}}, {60, {0, 1, 0, 1}}};
+  auto* matrix = doc->makeNode<pagx::TypedChannel<pagx::Matrix>>();
+  matrix->name = "matrix";
+  matrix->keyframes = {{0, {}}, {60, {}}};
+  auto* matrix3D = doc->makeNode<pagx::TypedChannel<pagx::Matrix3D>>();
+  matrix3D->name = "matrix3D";
+  matrix3D->keyframes = {{0, {}}, {60, {}}};
+  const std::vector<float> invalidNumbers = {std::numeric_limits<float>::quiet_NaN(),
+                                             std::numeric_limits<float>::infinity(),
+                                             -std::numeric_limits<float>::infinity()};
+  for (auto value : invalidNumbers) {
+    number->keyframes.back().value = value;
+    EXPECT_FALSE(pagx::ValidateAnimationChannel(layer, number, &reason));
+    EXPECT_NE(reason.find("Key 2"), std::string::npos);
+    color->keyframes.back().value.red = value;
+    EXPECT_FALSE(pagx::ValidateAnimationChannel(layer, color, &reason));
+    color->keyframes.back().value = {0, 1, 0, 1};
+    color->keyframes.back().value.green = value;
+    EXPECT_FALSE(pagx::ValidateAnimationChannel(layer, color, nullptr));
+    color->keyframes.back().value = {0, 1, 0, 1};
+    color->keyframes.back().value.blue = value;
+    EXPECT_FALSE(pagx::ValidateAnimationChannel(layer, color, nullptr));
+    color->keyframes.back().value = {0, 1, 0, 1};
+    color->keyframes.back().value.alpha = value;
+    EXPECT_FALSE(pagx::ValidateAnimationChannel(layer, color, nullptr));
+    color->keyframes.back().value = {0, 1, 0, 1};
+    const std::vector<float pagx::Matrix::*> fields = {&pagx::Matrix::a,  &pagx::Matrix::b,
+                                                       &pagx::Matrix::c,  &pagx::Matrix::d,
+                                                       &pagx::Matrix::tx, &pagx::Matrix::ty};
+    for (auto field : fields) {
+      matrix->keyframes.back().value.*field = value;
+      EXPECT_FALSE(pagx::ValidateAnimationChannel(layer, matrix, &reason));
+      matrix->keyframes.back().value = {};
+    }
+    for (size_t i = 0; i < 16; ++i) {
+      matrix3D->keyframes.back().value.values[i] = value;
+      EXPECT_FALSE(pagx::ValidateAnimationChannel(layer, matrix3D, &reason));
+      matrix3D->keyframes.back().value = {};
+    }
+  }
+  number->keyframes.back().value = 2;
+  EXPECT_TRUE(pagx::ValidateAnimationChannel(layer, number, nullptr));
+  number->keyframes.back().time = -30;
+  EXPECT_FALSE(pagx::ValidateAnimationChannel(layer, number, &reason));
+  EXPECT_NE(reason.find("nondecreasing"), std::string::npos);
+  matrix3D->keyframes.back().value.values[0] = 0;
+  // A finite singular matrix is a valid 3D pose; only non-finite components are rejected here.
+  EXPECT_TRUE(pagx::ValidateAnimationChannel(layer, matrix3D, &reason));
+  matrix3D->keyframes.back().value = {};
+  EXPECT_TRUE(pagx::ValidateAnimationChannel(layer, matrix3D, nullptr));
+  matrix->keyframes.back().value.a = 0;
+  EXPECT_TRUE(pagx::ValidateAnimationChannel(layer, matrix, nullptr));
+  EXPECT_TRUE(pagx::ValidateAnimationChannel(nullptr, color, nullptr));
+}
+
+PAGX_TEST(PAGXTest, AnimationChannelProgrammaticEnumValidation) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* layer = doc->makeNode<pagx::Layer>("L");
+  auto* authorEnum = doc->makeNode<pagx::TypedChannel<std::string>>();
+  authorEnum->name = "blendMode";
+  authorEnum->keyframes = {{0, "normal"}, {60, "multiply"}};
+  std::string reason = {};
+  EXPECT_TRUE(pagx::ValidateAnimationChannel(layer, authorEnum, &reason));
+  authorEnum->keyframes.back().value = "invalid";
+  EXPECT_FALSE(pagx::ValidateAnimationChannel(layer, authorEnum, &reason));
+  authorEnum->name = "unknownAuthorString";
+  EXPECT_TRUE(pagx::ValidateAnimationChannel(layer, authorEnum, nullptr));
+  auto* runtimeEnum = doc->makeNode<pagx::TypedChannel<int>>();
+  runtimeEnum->name = "blendMode";
+  runtimeEnum->keyframes = {{0, static_cast<int>(pagx::BlendMode::Normal)},
+                            {60, static_cast<int>(pagx::BlendMode::Multiply)}};
+  const auto* field = pagx::FindAnimationChannelDef(pagx::NodeType::Layer, "blendMode");
+  ASSERT_TRUE(field != nullptr);
+  ASSERT_TRUE(field->isRuntimeValueValid != nullptr);
+  EXPECT_TRUE(pagx::ValidateAnimationChannel(layer, runtimeEnum, nullptr));
+  EXPECT_TRUE(field->isRuntimeValueValid(static_cast<int>(pagx::BlendMode::PlusDarker)));
+  for (auto value : {std::numeric_limits<int>::min(), -1, std::numeric_limits<int>::max()}) {
+    runtimeEnum->keyframes.back().value = value;
+    EXPECT_FALSE(field->isRuntimeValueValid(value));
+    EXPECT_FALSE(pagx::ValidateAnimationChannel(layer, runtimeEnum, &reason));
+  }
+  runtimeEnum->name = "unknownInteger";
+  EXPECT_TRUE(pagx::ValidateAnimationChannel(layer, runtimeEnum, nullptr));
+  runtimeEnum->name = "alpha";
+  layer->matrix = pagx::Matrix::Translate(20, 30);
+  EXPECT_FALSE(pagx::ValidateAnimationChannel(layer, runtimeEnum, &reason));
+  EXPECT_NE(reason.find("target schema"), std::string::npos);
+  authorEnum->name = "text";
+  authorEnum->keyframes.clear();
+  EXPECT_TRUE(pagx::ValidateAnimationChannel(layer, authorEnum, nullptr));
+}
+
+PAGX_TEST(PAGXTest, AnimationChannelProgrammaticControlPointValidation) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* boolean = doc->makeNode<pagx::TypedChannel<bool>>();
+  boolean->name = "unknownBoolean";
+  boolean->keyframes = {{-10, false}, {-10, true}, {10, true}};
+  auto* reference = doc->makeNode<pagx::TypedChannel<pagx::ImageRef>>();
+  reference->name = "unknownImage";
+  reference->keyframes = {{0, {"image"}}};
+  EXPECT_TRUE(pagx::ValidateAnimationChannel(nullptr, reference, nullptr));
+  const std::vector<float> invalidNumbers = {std::numeric_limits<float>::quiet_NaN(),
+                                             std::numeric_limits<float>::infinity()};
+  std::string reason = {};
+  for (auto value : invalidNumbers) {
+    boolean->keyframes.back().bezierOut.x = value;
+    EXPECT_FALSE(pagx::ValidateAnimationChannel(nullptr, boolean, &reason));
+    boolean->keyframes.back().bezierOut = {};
+    boolean->keyframes.back().bezierOut.y = value;
+    EXPECT_FALSE(pagx::ValidateAnimationChannel(nullptr, boolean, nullptr));
+    boolean->keyframes.back().bezierOut = {};
+    boolean->keyframes.back().bezierIn.x = value;
+    EXPECT_FALSE(pagx::ValidateAnimationChannel(nullptr, boolean, nullptr));
+    boolean->keyframes.back().bezierIn = {};
+    boolean->keyframes.back().bezierIn.y = value;
+    EXPECT_FALSE(pagx::ValidateAnimationChannel(nullptr, boolean, nullptr));
+    boolean->keyframes.back().bezierIn = {};
+  }
+  EXPECT_TRUE(pagx::ValidateAnimationChannel(nullptr, boolean, nullptr));
+  boolean->keyframes.back().interpolation = static_cast<pagx::KeyframeInterpolationType>(255);
+  EXPECT_FALSE(pagx::ValidateAnimationChannel(nullptr, boolean, &reason));
+  EXPECT_NE(reason.find("interpolation"), std::string::npos);
+  boolean->name.clear();
+  EXPECT_FALSE(pagx::ValidateAnimationChannel(nullptr, boolean, nullptr));
+  EXPECT_FALSE(pagx::ValidateAnimationChannel(nullptr, nullptr, nullptr));
+}
+
+PAGX_TEST(PAGXTest, AnimationPathPointChannelValidation) {
+  size_t index = 0;
+  bool isX = false;
+  EXPECT_TRUE(pagx::ParsePathPointChannel("point12.x", &index, &isX));
+  EXPECT_EQ(index, 12u);
+  EXPECT_TRUE(isX);
+  auto largest = std::to_string(std::numeric_limits<size_t>::max());
+  EXPECT_TRUE(pagx::ParsePathPointChannel("point" + largest + ".y", &index, &isX));
+  EXPECT_EQ(index, std::numeric_limits<size_t>::max());
+  EXPECT_FALSE(isX);
+  EXPECT_FALSE(pagx::ParsePathPointChannel("point" + largest + "0.x", &index, &isX));
+  const std::vector<std::string> invalid = {"point.x",   "point-1.x", "point1.z",
+                                            "point1.xy", "point1x",   "point1.2.x"};
+  for (const auto& name : invalid) {
+    EXPECT_FALSE(pagx::ParsePathPointChannel(name, &index, &isX)) << name;
+  }
+  const std::string prefix =
+      "<pagx width=\"100\" height=\"100\"><Animations><Animation duration=\"60\">"
+      "<Object target=\"P\"><Channel name=\"";
+  const std::string suffix =
+      "\"><Key value=\"10\"/></Channel></Object></Animation></Animations>"
+      "<Layer><Path id=\"P\" data=\"M0,0 L20,20 Z\"/></Layer></pagx>";
+  auto doc = pagx::PAGXImporter::FromXML(prefix + "point1.x" + suffix);
+  ASSERT_TRUE(doc != nullptr);
+  ASSERT_TRUE(doc->errors.empty()) << doc->errors.front();
+  auto* animation = static_cast<pagx::Animation*>(doc->animations[0]);
+  EXPECT_EQ(animation->objects[0]->channels[0]->valueType(), pagx::ChannelValueType::Float);
+  auto* path = doc->findNode<pagx::Path>("P");
+  ASSERT_TRUE(path != nullptr);
+  auto* pointChannel = animation->objects[0]->channels[0];
+  std::string reason = {};
+  EXPECT_TRUE(pagx::ValidateAnimationChannel(path, pointChannel, &reason));
+  pointChannel->name = "point2.x";
+  EXPECT_FALSE(pagx::ValidateAnimationChannel(path, pointChannel, &reason));
+  pointChannel->name = "point1.x";
+  auto* wrongPoint = doc->makeNode<pagx::TypedChannel<int>>();
+  wrongPoint->name = "point1.x";
+  wrongPoint->keyframes = {{0, 10}};
+  EXPECT_FALSE(pagx::ValidateAnimationChannel(path, wrongPoint, &reason));
+  EXPECT_TRUE(pagx::IsValidPathPointChannel(path, "point1.y"));
+  EXPECT_FALSE(pagx::IsValidPathPointChannel(path, "point2.x"));
+  path->data->_points.pop_back();
+  EXPECT_FALSE(pagx::IsValidPathPointChannel(path, "point0.x"));
+  EXPECT_FALSE(pagx::ValidateAnimationChannel(path, pointChannel, &reason));
+  path->data->_points.push_back({20, 20});
+  path->data->_verbs.push_back(static_cast<pagx::PathVerb>(255));
+  EXPECT_FALSE(pagx::IsValidPathPointChannel(path, "point0.x"));
+  EXPECT_FALSE(pagx::ValidateAnimationChannel(path, pointChannel, &reason));
+  for (const auto& name : {"point2.x", "point-1.x", "point999999999999999999999999999.x"}) {
+    auto invalidDoc = pagx::PAGXImporter::FromXML(prefix + name + suffix);
+    ASSERT_TRUE(invalidDoc != nullptr);
+    ASSERT_EQ(invalidDoc->errors.size(), 1u);
+    EXPECT_NE(invalidDoc->errors[0].find("target 'P' Channel '" + std::string(name) + "'"),
+              std::string::npos);
+  }
+  auto wrongType = pagx::PAGXImporter::FromXML(prefix + "point1.x\" type=\"int" + suffix);
+  ASSERT_TRUE(wrongType != nullptr);
+  ASSERT_EQ(wrongType->errors.size(), 1u);
+  EXPECT_NE(wrongType->errors[0].find("does not match target type 'float'"), std::string::npos);
 }
 
 /**
@@ -10467,9 +11058,6 @@ PAGX_PIXEL_TEST(PAGXTest, NoiseFilterAllElements) {
  * export. The blendMode is set to Multiply so the noise composites differently from Normal.
  */
 PAGX_PIXEL_TEST(PAGXTest, NoiseStyleBlendModeOnImage) {
-  pag::DeviceLockScope deviceLock;
-  ASSERT_TRUE(static_cast<bool>(deviceLock));
-  auto* context = deviceLock.context();
   constexpr int canvasW = 200;
   constexpr int canvasH = 200;
   auto doc = pagx::PAGXDocument::Make(canvasW, canvasH);
@@ -10510,14 +11098,21 @@ PAGX_PIXEL_TEST(PAGXTest, NoiseStyleBlendModeOnImage) {
   auto tgfxLayer = pagx::LayerBuilder::Build(doc.get());
   ASSERT_TRUE(tgfxLayer != nullptr);
 
-  auto surface = Surface::Make(context, canvasW, canvasH);
-  ASSERT_TRUE(surface != nullptr);
-  DisplayList displayList;
-  displayList.root()->addChild(tgfxLayer);
-  displayList.render(surface.get(), false);
+  {
+    pag::DeviceLockScope deviceLock;
+    ASSERT_TRUE(static_cast<bool>(deviceLock));
+    auto* context = deviceLock.context();
+    auto surface = Surface::Make(context, canvasW, canvasH);
+    ASSERT_TRUE(surface != nullptr);
+    DisplayList displayList;
+    displayList.root()->addChild(tgfxLayer);
+    displayList.render(surface.get(), false);
 
-  EXPECT_TRUE(Baseline::Compare(surface, "PAGXTest/NoiseStyleBlendModeOnImage"));
+    EXPECT_TRUE(Baseline::Compare(surface, "PAGXTest/NoiseStyleBlendModeOnImage"));
+  }
 
+  // SVGExporter::ToSVG locks the default device internally to resolve a runtime image, so the
+  // device must be released before the export: DeviceLockScope is deliberately non-recursive.
   pagx::SVGExportOptions svgOpts;
   auto svg = pagx::SVGExporter::ToSVG(*doc, svgOpts);
   EXPECT_FALSE(svg.empty());

@@ -85,16 +85,18 @@ struct GlyphKeyHash {
   }
 };
 
+using GlyphMapping = std::unordered_map<GlyphKey, tgfx::GlyphID, GlyphKeyHash>;
+
 struct VectorFontBuilder {
   Font* font = nullptr;
-  std::unordered_map<GlyphKey, tgfx::GlyphID, GlyphKeyHash> glyphMapping = {};
+  GlyphMapping glyphMapping = {};
 };
 
 struct BitmapFontBuilder {
   const tgfx::Typeface* typeface = nullptr;
   int backingSize = 0;
   Font* font = nullptr;
-  std::unordered_map<GlyphKey, tgfx::GlyphID, GlyphKeyHash> glyphMapping = {};
+  GlyphMapping glyphMapping = {};
 };
 
 static void CollectVectorGlyph(PAGXDocument* document, const tgfx::Font& font,
@@ -296,94 +298,99 @@ static std::vector<Text*> CollectAllText(PAGXDocument* document) {
   return allText;
 }
 
-static GlyphRun* CreateGlyphRunFromLayoutRun(
-    PAGXDocument* document, const TextLayoutGlyphRun& tlRun, const tgfx::Typeface* typeface,
-    const std::vector<size_t>& indices, Font* embeddedFont, float fontSize,
-    const std::unordered_map<GlyphKey, tgfx::GlyphID, GlyphKeyHash>& glyphMapping) {
+// RSXforms rotate about the origin; compensate the pen while preserving the default glyph anchor.
+static GlyphRun* CreateGlyphRunFromLayoutRun(PAGXDocument* document,
+                                             const TextLayoutGlyphRun& tlRun,
+                                             const tgfx::Typeface* typeface, size_t start,
+                                             size_t end, Font* embeddedFont,
+                                             const GlyphMapping& glyphMapping) {
+  bool hasTransforms = !tlRun.xforms.empty();
+  if (start >= end || end > tlRun.glyphs.size() || embeddedFont == nullptr ||
+      (hasTransforms ? tlRun.xforms.size() < end : tlRun.positions.size() < end)) {
+    return nullptr;
+  }
   auto glyphRun = document->makeNode<GlyphRun>();
   glyphRun->font = embeddedFont;
-  glyphRun->fontSize = fontSize;
-  glyphRun->glyphs.reserve(indices.size());
-  for (auto idx : indices) {
-    GlyphKey key = {typeface, tlRun.glyphs[idx]};
-    auto it = glyphMapping.find(key);
-    glyphRun->glyphs.push_back(it != glyphMapping.end() ? it->second : 0);
-  }
-  bool hasTransforms = !tlRun.xforms.empty();
-  glyphRun->positions.reserve(indices.size());
-  for (auto idx : indices) {
-    if (idx < tlRun.positions.size()) {
-      glyphRun->positions.push_back({tlRun.positions[idx].x, tlRun.positions[idx].y});
+  glyphRun->fontSize = tlRun.font.getSize();
+  glyphRun->glyphs.reserve(end - start);
+  glyphRun->positions.reserve(end - start);
+  bool hasNonDefaultScale = false;
+  bool hasNonDefaultRotation = false;
+  for (size_t index = start; index < end; ++index) {
+    GlyphKey key = {typeface, tlRun.glyphs[index]};
+    auto mapping = glyphMapping.find(key);
+    if (mapping == glyphMapping.end() && tlRun.glyphs[index] != 0) {
+      return nullptr;
+    }
+    glyphRun->glyphs.push_back(mapping != glyphMapping.end() ? mapping->second : 0);
+    if (hasTransforms) {
+      const auto& transform = tlRun.xforms[index];
+      float scale = std::hypot(transform.scos, transform.ssin);
+      float rotation =
+          std::atan2(transform.ssin, transform.scos) * 180.0f / static_cast<float>(M_PI);
+      float center = tlRun.font.getAdvance(tlRun.glyphs[index]) * 0.5f;
+      glyphRun->positions.push_back(
+          {transform.tx + (transform.scos - 1) * center, transform.ty + transform.ssin * center});
+      glyphRun->scales.push_back({scale, scale});
+      glyphRun->rotations.push_back(rotation);
+      hasNonDefaultScale = hasNonDefaultScale || !pag::FloatNearlyEqual(scale, 1.0f);
+      hasNonDefaultRotation = hasNonDefaultRotation || !pag::FloatNearlyZero(rotation);
+    } else {
+      const auto& position = tlRun.positions[index];
+      glyphRun->positions.push_back({position.x, position.y});
     }
   }
-  if (hasTransforms) {
-    glyphRun->scales.reserve(indices.size());
-    glyphRun->rotations.reserve(indices.size());
-    for (auto idx : indices) {
-      if (idx < tlRun.xforms.size()) {
-        auto& xf = tlRun.xforms[idx];
-        float scale = std::hypot(xf.scos, xf.ssin);
-        float rotation = std::atan2(xf.ssin, xf.scos) * 180.0f / static_cast<float>(M_PI);
-        glyphRun->scales.push_back({scale, scale});
-        glyphRun->rotations.push_back(rotation);
-      }
-    }
-    bool hasNonDefaultScale = false;
-    bool hasNonDefaultRotation = false;
-    for (size_t i = 0; i < glyphRun->scales.size(); i++) {
-      if (!pag::FloatNearlyEqual(glyphRun->scales[i].x, 1.0f) ||
-          !pag::FloatNearlyEqual(glyphRun->scales[i].y, 1.0f)) {
-        hasNonDefaultScale = true;
-      }
-      if (!pag::FloatNearlyZero(glyphRun->rotations[i])) {
-        hasNonDefaultRotation = true;
-      }
-    }
-    if (!hasNonDefaultScale) {
-      glyphRun->scales.clear();
-    }
-    if (!hasNonDefaultRotation) {
-      glyphRun->rotations.clear();
-    }
+  if (!hasNonDefaultScale) {
+    glyphRun->scales.clear();
+  }
+  if (!hasNonDefaultRotation) {
+    glyphRun->rotations.clear();
   }
   return glyphRun;
 }
 
-static void CollectSpacingGlyph(
-    PAGXDocument* document, const tgfx::Font& font, tgfx::GlyphID glyphID,
-    std::unordered_map<const tgfx::Typeface*, BitmapFontBuilder>& bitmapBuilders,
-    VectorFontBuilder& vectorBuilder) {
-  float advance = font.getAdvance(glyphID);
-  if (advance <= 0) {
+// Blank glyphs belong to a vector font: bitmap builders require an actual image for every ID.
+static void CollectSpacingGlyph(PAGXDocument* document, const tgfx::Font& font,
+                                tgfx::GlyphID glyphID, VectorFontBuilder& vectorBuilder) {
+  if (glyphID == 0) {
     return;
   }
-  auto* typeface = font.getTypeface().get();
-  GlyphKey key = {typeface, glyphID};
+  GlyphKey key = {font.getTypeface().get(), glyphID};
+  if (vectorBuilder.glyphMapping.count(key) != 0) {
+    return;
+  }
+  if (vectorBuilder.font == nullptr) {
+    vectorBuilder.font = document->makeNode<Font>();
+    vectorBuilder.font->unitsPerEm = VectorFontUnitsPerEm;
+  }
   float runFontSize = font.getSize();
-  if (runFontSize < MinFontSize) {
-    return;
+  auto glyph = document->makeNode<Glyph>();
+  if (runFontSize > 0) {
+    glyph->advance =
+        font.getAdvance(glyphID) * static_cast<float>(VectorFontUnitsPerEm) / runFontSize;
   }
-  auto bitmapIt = bitmapBuilders.find(typeface);
-  if (bitmapIt != bitmapBuilders.end() && bitmapIt->second.font != nullptr) {
-    auto& builder = bitmapIt->second;
-    if (builder.glyphMapping.count(key)) {
-      return;
-    }
-    auto glyph = document->makeNode<Glyph>();
-    float backingSize = static_cast<float>(builder.backingSize);
-    glyph->advance = advance / runFontSize * backingSize;
-    builder.font->glyphs.push_back(glyph);
-    builder.glyphMapping[key] = static_cast<tgfx::GlyphID>(builder.font->glyphs.size());
-  } else if (vectorBuilder.font != nullptr) {
-    if (vectorBuilder.glyphMapping.count(key) > 0) {
-      return;
-    }
-    float scale = static_cast<float>(VectorFontUnitsPerEm) / runFontSize;
-    auto glyph = document->makeNode<Glyph>();
-    glyph->advance = advance * scale;
-    vectorBuilder.font->glyphs.push_back(glyph);
-    vectorBuilder.glyphMapping[key] = static_cast<tgfx::GlyphID>(vectorBuilder.font->glyphs.size());
+  vectorBuilder.font->glyphs.push_back(glyph);
+  vectorBuilder.glyphMapping[key] = static_cast<tgfx::GlyphID>(vectorBuilder.font->glyphs.size());
+}
+
+struct EmbeddedGlyphSource {
+  Font* font = nullptr;
+  const GlyphMapping* mapping = nullptr;
+};
+
+static EmbeddedGlyphSource FindEmbeddedGlyphSource(
+    const GlyphKey& key, const VectorFontBuilder& vectorBuilder,
+    const std::unordered_map<const tgfx::Typeface*, BitmapFontBuilder>& bitmapBuilders) {
+  if (vectorBuilder.font != nullptr &&
+      (key.glyphID == 0 || vectorBuilder.glyphMapping.count(key) != 0)) {
+    return {vectorBuilder.font, &vectorBuilder.glyphMapping};
   }
+  auto bitmap = bitmapBuilders.find(key.typeface);
+  if (bitmap != bitmapBuilders.end() && bitmap->second.font != nullptr &&
+      (key.glyphID == 0 || bitmap->second.glyphMapping.count(key) != 0)) {
+    return {bitmap->second.font, &bitmap->second.glyphMapping};
+  }
+  return {};
 }
 
 // Generates the next __embed_font_N id that does not collide with an existing user node, so
@@ -443,6 +450,19 @@ bool FontEmbedder::embed(PAGXDocument* document) {
     return false;
   }
   auto textOrder = CollectAllText(document);
+  for (const auto* text : textOrder) {
+    const auto* data = text->glyphData();
+    if (data == nullptr || data->layoutStatus == TextLayoutStatus::Failed) {
+      return false;
+    }
+    for (const auto& run : data->layoutRuns) {
+      if (!run.glyphs.empty() && (run.font.getTypeface() == nullptr ||
+                                  (run.xforms.empty() ? run.positions.size() < run.glyphs.size()
+                                                      : run.xforms.size() < run.glyphs.size()))) {
+        return false;
+      }
+    }
+  }
 
   std::unordered_map<GlyphKey, GlyphType, GlyphKeyHash> glyphTypes = {};
   std::unordered_map<GlyphKey, float, GlyphKeyHash> maxFontSizes = {};
@@ -454,7 +474,7 @@ bool FontEmbedder::embed(PAGXDocument* document) {
   // the collection loop then reads it instead of re-probing the font (ClassifyGlyph() asks for both
   // the outline and the image of a glyph, and a document repeats the same glyphs across its texts).
   for (auto* text : textOrder) {
-    for (auto& tlRun : text->glyphData->layoutRuns) {
+    for (auto& tlRun : text->glyphData()->layoutRuns) {
       auto* typeface = tlRun.font.getTypeface().get();
       if (typeface == nullptr) {
         continue;
@@ -481,7 +501,7 @@ bool FontEmbedder::embed(PAGXDocument* document) {
     if (!text->fauxItalic) {
       continue;
     }
-    for (auto& tlRun : text->glyphData->layoutRuns) {
+    for (auto& tlRun : text->glyphData()->layoutRuns) {
       if (!tlRun.font.isFauxItalic()) {
         continue;
       }
@@ -505,7 +525,7 @@ bool FontEmbedder::embed(PAGXDocument* document) {
   // First pass: collect vector/bitmap/spacing glyph data.
   // Uses TextLayoutGlyphRun populated by applyLayout(). Text nodes without layoutRuns are skipped.
   for (auto* text : textOrder) {
-    auto& layoutRuns = text->glyphData->layoutRuns;
+    auto& layoutRuns = text->glyphData()->layoutRuns;
     if (layoutRuns.empty()) {
       continue;
     }
@@ -531,7 +551,7 @@ bool FontEmbedder::embed(PAGXDocument* document) {
             CollectBitmapGlyph(document, collectFont, glyphID, bitmapBuilders, &bitmapTypefaces);
             break;
           case GlyphType::Spacing:
-            CollectSpacingGlyph(document, collectFont, glyphID, bitmapBuilders, vectorBuilder);
+            CollectSpacingGlyph(document, collectFont, glyphID, vectorBuilder);
             break;
           default:
             break;
@@ -565,8 +585,8 @@ bool FontEmbedder::embed(PAGXDocument* document) {
   // Uses TextLayoutGlyphRun (direct mapping). Text nodes without layoutRuns produce no GlyphRuns.
   for (auto* text : textOrder) {
     text->glyphRuns.clear();
-    auto textBounds = text->textBounds;
-    auto& layoutRuns = text->glyphData->layoutRuns;
+    auto textBounds = text->textBounds();
+    auto& layoutRuns = text->glyphData()->layoutRuns;
 
     if (!layoutRuns.empty()) {
       // New path: create GlyphRuns directly from TextLayoutGlyphRun.
@@ -578,38 +598,29 @@ bool FontEmbedder::embed(PAGXDocument* document) {
         if (typeface == nullptr) {
           continue;
         }
-        float fontSize = tlRun.font.getSize();
-
-        // Split glyphs by font type (vector vs bitmap).
-        std::vector<size_t> vectorIndices;
-        std::vector<size_t> bitmapIndices;
-        for (size_t i = 0; i < tlRun.glyphs.size(); i++) {
-          GlyphKey key = {typeface, tlRun.glyphs[i]};
-          if (vectorBuilder.glyphMapping.count(key) > 0) {
-            vectorIndices.push_back(i);
-          } else {
-            auto builderIt = bitmapBuilders.find(typeface);
-            if (builderIt != bitmapBuilders.end() &&
-                builderIt->second.glyphMapping.count(key) > 0) {
-              bitmapIndices.push_back(i);
+        size_t start = 0;
+        while (start < tlRun.glyphs.size()) {
+          auto source = FindEmbeddedGlyphSource({typeface, tlRun.glyphs[start]}, vectorBuilder,
+                                                bitmapBuilders);
+          if (source.font == nullptr || source.mapping == nullptr) {
+            return false;
+          }
+          size_t end = start + 1;
+          while (end < tlRun.glyphs.size()) {
+            auto next = FindEmbeddedGlyphSource({typeface, tlRun.glyphs[end]}, vectorBuilder,
+                                                bitmapBuilders);
+            if (next.font != source.font) {
+              break;
             }
+            ++end;
           }
-        }
-
-        if (!vectorIndices.empty() && vectorBuilder.font != nullptr) {
-          auto glyphRun =
-              CreateGlyphRunFromLayoutRun(document, tlRun, typeface, vectorIndices,
-                                          vectorBuilder.font, fontSize, vectorBuilder.glyphMapping);
+          auto* glyphRun = CreateGlyphRunFromLayoutRun(document, tlRun, typeface, start, end,
+                                                       source.font, *source.mapping);
+          if (glyphRun == nullptr) {
+            return false;
+          }
           text->glyphRuns.push_back(glyphRun);
-        }
-        if (!bitmapIndices.empty()) {
-          auto builderIt = bitmapBuilders.find(typeface);
-          if (builderIt != bitmapBuilders.end() && builderIt->second.font != nullptr) {
-            auto glyphRun = CreateGlyphRunFromLayoutRun(document, tlRun, typeface, bitmapIndices,
-                                                        builderIt->second.font, fontSize,
-                                                        builderIt->second.glyphMapping);
-            text->glyphRuns.push_back(glyphRun);
-          }
+          start = end;
         }
       }
     }

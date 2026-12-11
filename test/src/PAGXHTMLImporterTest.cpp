@@ -2189,7 +2189,7 @@ PAG_TEST(PAGXHTMLImporterTest, SnapshotIntrinsicInlineRowKeepsAdaptiveWidthAfter
   EXPECT_EQ(row->children[0]->customData.count("pagx-intrinsic-width"), 0u);
 
   doc->applyLayout();
-  float originalRowWidth = row->layoutWidth;
+  float originalRowWidth = row->layoutWidth();
   auto* firstTextBox = FindElementOfType<pagx::TextBox>(row->children[0]);
   ASSERT_NE(firstTextBox, nullptr);
   std::vector<pagx::Text*> texts;
@@ -2198,7 +2198,7 @@ PAG_TEST(PAGXHTMLImporterTest, SnapshotIntrinsicInlineRowKeepsAdaptiveWidthAfter
   ASSERT_EQ(texts.size(), 1u);
   texts.front()->text += " with a much longer editable name";
   doc->applyLayout();
-  EXPECT_GT(row->layoutWidth, originalRowWidth);
+  EXPECT_GT(row->layoutWidth(), originalRowWidth);
 }
 #endif
 
@@ -3798,9 +3798,9 @@ PAG_TEST(PAGXHTMLImporterTest, MissingBoldFaceFallsBackWithoutFauxBold) {
                           "Regular");
   doc->applyLayout(&fontConfig);
 
-  ASSERT_NE(text->glyphData, nullptr);
-  ASSERT_FALSE(text->glyphData->layoutRuns.empty());
-  for (const auto& run : text->glyphData->layoutRuns) {
+  ASSERT_NE(text->glyphData(), nullptr);
+  ASSERT_FALSE(text->glyphData()->layoutRuns.empty());
+  for (const auto& run : text->glyphData()->layoutRuns) {
     auto typeface = run.font.getTypeface();
     ASSERT_NE(typeface, nullptr);
     EXPECT_EQ(typeface->fontStyle(), "Regular");
