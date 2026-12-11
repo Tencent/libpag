@@ -416,9 +416,10 @@ std::shared_ptr<const ResourceResult> SVGExportSession::resolveImage(
       result->state == ResourceState::Ready || result->state == ResourceState::ValidEmpty) {
     return result;
   }
-  // Runtime pixels are authoritative only while they can be reproduced. BestEffort drops a
-  // non-budget runtime failure per paint so the rest of the document keeps exporting instead of
-  // latching the shared budget and rejecting every later layer.
+  // Runtime pixels are authoritative only when the image has no authored stream (the cache prefers
+  // authored bytes for image patterns). BestEffort drops a non-budget runtime failure per paint so
+  // the rest of the document keeps exporting instead of latching the shared budget and rejecting
+  // every later layer.
   const char* code =
       result->state == ResourceState::Missing ? "resource-missing" : "resource-failed";
   std::string message =

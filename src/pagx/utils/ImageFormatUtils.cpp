@@ -528,10 +528,10 @@ static ResourceResult DecodeAuthoredImageData(const std::shared_ptr<Data>& sourc
   return DecodeOwnedImage(ToTGFXData(copy), limits);
 }
 
-// Keeps the authored encoded stream as-is when an output consumer only needs the bytes. A locked
-// context is required to reproduce a runtime image through a GPU snapshot, so preferring the
-// authored payload here lets SVG embeds keep the original encoding and MIME without decoding or
-// re-encoding it.
+// Keeps the authored encoded stream as-is when an output consumer only needs the bytes. A runtime
+// image may be a texture-backed rendering cache that requires a locked context to reproduce, so
+// preferring the authored payload here lets SVG embeds keep the original encoding and MIME without
+// decoding, re-encoding or depending on that runtime texture.
 static ResourceResult MakeEncodedAuthoredImageData(const std::shared_ptr<Data>& source,
                                                    const ImageResourceLimits& limits) {
   if (source == nullptr || source->size() == 0) {
@@ -568,14 +568,6 @@ static ResourceResult MakeEncodedAuthoredImageData(const std::shared_ptr<Data>& 
   return result;
 }
 
-// A runtime image is only authoritative when it owns GPU pixels; any other runtime wrapper can be
-// reproduced from the authored stream, which keeps working without a locked context.
-static bool HasTextureBackedRuntimeImage(const Image* image) {
-  auto runtime = LayerBuilder::GetNodeRuntimeImage(image);
-  auto actual = LayerBuilder::GetTGFXImage(runtime);
-  return actual != nullptr && actual->isTextureBacked();
-}
-
 static ResourceResult ResolveImageResourceUncached(const Image* image, ImageConsumer consumer,
                                                    const ImageResourceLimits& limits,
                                                    tgfx::Context* context) {
@@ -583,9 +575,13 @@ static ResourceResult ResolveImageResourceUncached(const Image* image, ImageCons
     return ResourceError(ResourceState::ValidEmpty, "Image reference is empty.");
   }
   if (consumer == ImageConsumer::ImagePattern) {
+    // Authored bytes stay authoritative even when the runtime wrapper owns GPU pixels: the embed
+    // only needs the original encoded stream and must not depend on a locked context. A context is
+    // passed by non-embed consumers (for example a tiled PPT pattern) that also need decoded
+    // pixels, so those keep the decoded view of the same authored bytes.
     auto runtime = LayerBuilder::GetNodeRuntimeImage(image);
-    if (runtime != nullptr && image->data != nullptr && !HasTextureBackedRuntimeImage(image)) {
-      if (context == nullptr) {
+    if (image->data != nullptr) {
+      if (runtime != nullptr && context == nullptr) {
         return MakeEncodedAuthoredImageData(image->data, limits);
       }
       if (image->data->size() > limits.maxEncodedBytes) {
@@ -855,12 +851,10 @@ std::shared_ptr<const ResourceResult> ImageResourceCache::resolve(
                      ? LayerBuilder::GetNodeRuntimeImage(image)
                      : nullptr;
   auto actual = LayerBuilder::GetTGFXImage(runtime);
-  // Authored bytes already carry the exact encoded stream an SVG embed needs. A runtime wrapper
-  // without GPU pixels can only be reproduced by a snapshot that needs a locked context, so prefer
-  // the authored bytes; texture-backed runtime images stay authoritative.
-  const bool preferAuthoredBytes = image != nullptr && image->data != nullptr &&
-                                   runtime != nullptr &&
-                                   !(actual != nullptr && actual->isTextureBacked());
+  // Authored bytes already carry the exact encoded stream an SVG embed needs and never require a
+  // locked context, so an image pattern selects them before any runtime wrapper, including a
+  // texture-backed one. Consumers without authored bytes still resolve their runtime image below.
+  const bool preferAuthoredBytes = image != nullptr && image->data != nullptr;
   if (runtime != nullptr && !preferAuthoredBytes) {
     key.kind = ResourceSourceKind::RuntimeImage;
     key.identity = actual != nullptr ? static_cast<const void*>(actual.get()) : runtime.get();

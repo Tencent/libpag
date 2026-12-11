@@ -34,17 +34,20 @@
 #include "pagx/svg/SVGExportSession.h"
 #include "pagx/svg/SVGPathParser.h"
 #include "pagx/svg/SVGPreparedEmitter.h"
+#include "pagx/tgfx.h"
 #include "pagx/utils/Base64.h"
 #include "pagx/utils/ImageFormatUtils.h"
 #include "pagx/utils/RasterUtils.h"
 #include "pagx/utils/Woff2FontGenerator.h"
 #include "pagx/xml/XMLBuilder.h"
 #include "tgfx/core/Bitmap.h"
+#include "tgfx/core/Canvas.h"
 #include "tgfx/core/CustomTypeface.h"
 #include "tgfx/core/Data.h"
 #include "tgfx/core/ImageCodec.h"
 #include "tgfx/core/PathEffect.h"
 #include "tgfx/core/Pixmap.h"
+#include "tgfx/core/Surface.h"
 #include "tgfx/core/TextBlobBuilder.h"
 #include "utils/PAGXImageTestUtils.h"
 #include "utils/TestUtils.h"
@@ -1009,6 +1012,282 @@ PAGX_TEST_PRIVATE(PAGXPreparedSVGTest, RuntimeImageWithoutContextDropsOnlyUnderB
   EXPECT_TRUE(preserveRejected);
       // clang-format on
   )
+}
+
+// Authored Image.data is the embed's real source. On the web target the runtime image is the
+// editor's texture-backed canvas cache and no GPU context is available to snapshot it, so the
+// authored bytes must win over that runtime image and be emitted unchanged.
+PAGX_TEST(PAGXPreparedSVGTest, AuthoredImageBytesBeatTextureBackedRuntime) {
+  pag::DeviceLockScope lock;
+  if (!static_cast<bool>(lock)) {
+    GTEST_SKIP() << "no GPU device available on this platform";
+  }
+  auto surface = tgfx::Surface::Make(lock.context(), 2, 2);
+  ASSERT_NE(surface, nullptr);
+  surface->getCanvas()->clear(tgfx::Color::Red());
+  auto textureImage = surface->makeImageSnapshot();
+  ASSERT_NE(textureImage, nullptr);
+  if (!textureImage->isTextureBacked()) {
+    GTEST_SKIP() << "the backend did not hand back a texture backed snapshot";
+  }
+  auto document = pagx::PAGXDocument::Make(100, 100);
+  auto* image = MakeTestPNGImage(document.get());
+  ASSERT_NE(image->data, nullptr);
+  auto authoredBytes = image->data;
+  image->filePath = "hash:authored-image";
+  auto runtimeImage = pagx::MakeFrom(textureImage);
+  ASSERT_NE(runtimeImage, nullptr);
+  pagx::ImageRuntimePayload payload = {};
+  payload.owner = document.get();
+  payload.image = image;
+  payload.runtimeImage = runtimeImage;
+  ASSERT_TRUE(document->loadImages({payload}));
+  auto* pattern = document->makeNode<pagx::ImagePattern>();
+  pattern->image = image;
+  pattern->scaleMode = pagx::ScaleMode::Stretch;
+  pattern->mipmapMode = pagx::MipmapMode::None;
+  auto* fill = document->makeNode<pagx::Fill>();
+  fill->color = pattern;
+  auto* rect = document->makeNode<pagx::Rectangle>();
+  rect->size = {20, 20};
+  auto* layer = document->makeNode<pagx::Layer>("image");
+  layer->contents = {rect, fill};
+  document->layers = {layer};
+  document->applyLayout();
+
+  // A texture-backed runtime image must not require a locked context when authored bytes exist.
+  pagx::ImageResourceCache cache(nullptr);
+  pagx::ImageResourceLimits limits = {};
+  auto resource = cache.resolve(image, pagx::ImageConsumer::ImagePattern, limits, nullptr);
+  ASSERT_EQ(resource->state, pagx::ResourceState::Ready) << resource->reason;
+  EXPECT_EQ(resource->mimeType, "image/png");
+  ASSERT_NE(resource->encodedData, nullptr);
+  EXPECT_EQ(resource->encodedData->size(), authoredBytes->size());
+  EXPECT_EQ(
+      std::memcmp(resource->encodedData->bytes(), authoredBytes->bytes(), authoredBytes->size()),
+      0);
+
+  pagx::SVGExportOptions options = {};
+  options.exportAnimation = false;
+  options.embedFontsAsWoff2 = false;
+  options.staticPolicy = pagx::SVGStaticExportPolicy::BestEffort;
+  std::vector<pagx::SVGDiagnostic> diagnostics = {};
+  options.diagnostics = &diagnostics;
+  auto session = pagx::SVGExportSession::Make(document.get(), options);
+  ASSERT_NE(session, nullptr);
+  auto frame = session->PrepareFrame(0);
+  ASSERT_NE(frame, nullptr);
+  pagx::XMLBuilder defs;
+  pagx::XMLBuilder out;
+  // The web emitter has no GPU context; the authored stream is all the embed needs.
+  pagx::SVGPreparedEmitter emitter(&defs, options, session->sharedBudget(), frame.get(), nullptr,
+                                   session.get(), nullptr);
+  bool emitted = false;
+  for (const auto& frameLayer : frame->layers) {
+    for (const auto& op : frameLayer.draws) {
+      emitted = emitter.Emit(out, op, 1, pagx::LayerPlacement::Background) || emitted;
+    }
+  }
+  EXPECT_TRUE(emitted);
+  EXPECT_FALSE(emitter.failed());
+  auto definitions = defs.release();
+  auto xml = out.release();
+  EXPECT_NE(definitions.find("data:image/png;base64,"), std::string::npos) << definitions;
+  EXPECT_FALSE(xml.empty()) << xml;
+  for (const auto& diagnostic : diagnostics) {
+    EXPECT_NE(diagnostic.reasonCode, "prepared-image-failed") << diagnostic.message;
+    EXPECT_NE(diagnostic.action, pagx::SVGDiagnosticAction::Rejected) << diagnostic.message;
+  }
+}
+
+// Builds a document whose image paint cannot resolve at emission: the authored bytes are a
+// truncated PNG while the runtime image is valid, so the prepared draw exists and the failure is
+// reported by the image resolver rather than by the runtime layer builder.
+static std::shared_ptr<pagx::PAGXDocument> MakeUnresolvableImagePaintDocument() {
+  auto document = pagx::PAGXDocument::Make(300, 200);
+  auto* imageLayer = document->makeNode<pagx::Layer>("image");
+  auto* rect = document->makeNode<pagx::Rectangle>();
+  rect->position = {20, 20};
+  rect->size = {120, 80};
+  auto* image = document->makeNode<pagx::Image>();
+  static const uint8_t kTruncatedPNG[] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+  image->data = pagx::Data::MakeWithCopy(kTruncatedPNG, sizeof(kTruncatedPNG));
+  auto runtimeImage = pagx::PAGImage::MakeFromDataURI(
+      "data:image/png;base64,"
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJg"
+      "gg==");
+  pagx::ImageRuntimePayload payload = {};
+  payload.owner = document.get();
+  payload.image = image;
+  payload.runtimeImage = runtimeImage;
+  if (runtimeImage == nullptr || !document->loadImages({payload})) {
+    return nullptr;
+  }
+  auto* pattern = document->makeNode<pagx::ImagePattern>();
+  pattern->image = image;
+  pattern->scaleMode = pagx::ScaleMode::Stretch;
+  pattern->mipmapMode = pagx::MipmapMode::None;
+  auto* fill = document->makeNode<pagx::Fill>();
+  fill->color = pattern;
+  imageLayer->contents = {rect, fill};
+  auto* solidLayer = document->makeNode<pagx::Layer>("solid");
+  auto* solidRect = document->makeNode<pagx::Rectangle>();
+  solidRect->position = {180, 20};
+  solidRect->size = {80, 60};
+  auto* solidColor = document->makeNode<pagx::SolidColor>();
+  solidColor->color = {0.2f, 0.6f, 0.9f, 1};
+  auto* solidFill = document->makeNode<pagx::Fill>();
+  solidFill->color = solidColor;
+  solidLayer->contents = {solidRect, solidFill};
+  document->layers = {imageLayer, solidLayer};
+  document->applyLayout();
+  return document;
+}
+
+// A paint whose image cannot be resolved must lose only that paint under BestEffort: the prepared
+// draw still exists, so the writer must not mark the layer prepared-draw-failed or reject the
+// document.
+PAGX_TEST(PAGXPreparedSVGTest, BestEffortDropsUnresolvableImagePaintWithoutRejectingLayer) {
+  auto document = MakeUnresolvableImagePaintDocument();
+  ASSERT_NE(document, nullptr);
+  pagx::SVGExportOptions options = {};
+  options.staticPolicy = pagx::SVGStaticExportPolicy::BestEffort;
+  std::vector<pagx::SVGDiagnostic> diagnostics = {};
+  options.diagnostics = &diagnostics;
+  auto svg = pagx::SVGExporter::ToSVG(*document, options);
+  EXPECT_FALSE(svg.empty()) << svg;
+  EXPECT_NE(svg.find("<rect"), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("data:image"), std::string::npos) << svg;
+  bool dropped = false;
+  for (const auto& diagnostic : diagnostics) {
+    EXPECT_NE(diagnostic.reasonCode, "prepared-draw-failed") << diagnostic.message;
+    EXPECT_NE(diagnostic.action, pagx::SVGDiagnosticAction::Rejected) << diagnostic.message;
+    dropped = dropped || diagnostic.action == pagx::SVGDiagnosticAction::Dropped;
+  }
+  EXPECT_TRUE(dropped);
+}
+
+// PreserveAppearance must keep rejecting the same prepared image paint: the default policy cannot
+// silently lose an image whose authored bytes are broken.
+PAGX_TEST(PAGXPreparedSVGTest, PreserveAppearanceRejectsUnresolvableImagePaint) {
+  auto document = MakeUnresolvableImagePaintDocument();
+  ASSERT_NE(document, nullptr);
+  pagx::SVGExportOptions options = {};
+  options.staticPolicy = pagx::SVGStaticExportPolicy::PreserveAppearance;
+  std::vector<pagx::SVGDiagnostic> diagnostics = {};
+  options.diagnostics = &diagnostics;
+  EXPECT_TRUE(pagx::SVGExporter::ToSVG(*document, options).empty());
+  bool rejected = false;
+  for (const auto& diagnostic : diagnostics) {
+    rejected = rejected || (diagnostic.action == pagx::SVGDiagnosticAction::Rejected &&
+                            diagnostic.reasonCode == "prepared-image-failed");
+  }
+  EXPECT_TRUE(rejected);
+}
+
+// A paint that needs a GPU bake cannot be hosted without a locked context. BestEffort drops that
+// paint instead of failing the draw; PreserveAppearance still rejects it.
+PAGX_TEST(PAGXPreparedSVGTest, BakeWithoutContextDropsPaintOnlyUnderBestEffort) {
+  tgfx::Bitmap bitmap(2, 2);
+  auto* pixels = bitmap.lockPixels();
+  ASSERT_NE(pixels, nullptr);
+  std::memset(pixels, 255, bitmap.byteSize());
+  bitmap.unlockPixels();
+  auto codec = tgfx::ImageCodec::MakeFrom(bitmap.encode());
+  ASSERT_NE(codec, nullptr);
+  auto image = tgfx::Image::MakeFrom(codec);
+  ASSERT_NE(image, nullptr);
+
+  auto makeOp = [&image]() {
+    auto op = PreparedSVGTestData::ShapeDraw();
+    auto& source = op.paintSnapshots[0].colorSource;
+    source.kind = tgfx::VectorColorSnapshot::Kind::ImagePattern;
+    source.image = image;
+    // A linear mipmap cannot be hosted natively, so this paint requires a bake.
+    source.sampling = tgfx::SamplingOptions(tgfx::FilterMode::Linear, tgfx::MipmapMode::Linear);
+    source.fitMatrix = tgfx::Matrix::I();
+    op.paints[0].shader = tgfx::Shader::MakeColorShader(tgfx::Color::Red());
+    return op;
+  };
+
+  pagx::SVGExportOptions bestEffort = {};
+  bestEffort.staticPolicy = pagx::SVGStaticExportPolicy::BestEffort;
+  std::vector<pagx::SVGDiagnostic> bestEffortDiagnostics = {};
+  bestEffort.diagnostics = &bestEffortDiagnostics;
+  {
+    auto op = makeOp();
+    pagx::XMLBuilder defs;
+    pagx::XMLBuilder out;
+    // No GPU context: a bake cannot run on the web target.
+    pagx::SVGPreparedEmitter emitter(&defs, bestEffort, nullptr, nullptr, nullptr, nullptr);
+    EXPECT_TRUE(emitter.Emit(out, op, 1, pagx::LayerPlacement::Background));
+    EXPECT_FALSE(emitter.failed());
+    EXPECT_TRUE(out.release().empty());
+    bool dropped = false;
+    for (const auto& diagnostic : bestEffortDiagnostics) {
+      dropped = dropped || (diagnostic.action == pagx::SVGDiagnosticAction::Dropped &&
+                            diagnostic.reasonCode == "prepared-bake-context");
+      EXPECT_NE(diagnostic.action, pagx::SVGDiagnosticAction::Rejected) << diagnostic.message;
+    }
+    EXPECT_TRUE(dropped);
+  }
+
+  pagx::SVGExportOptions preserve = {};
+  preserve.staticPolicy = pagx::SVGStaticExportPolicy::PreserveAppearance;
+  std::vector<pagx::SVGDiagnostic> preserveDiagnostics = {};
+  preserve.diagnostics = &preserveDiagnostics;
+  {
+    auto op = makeOp();
+    pagx::XMLBuilder defs;
+    pagx::XMLBuilder out;
+    pagx::SVGPreparedEmitter emitter(&defs, preserve, nullptr, nullptr, nullptr, nullptr);
+    EXPECT_FALSE(emitter.Emit(out, op, 1, pagx::LayerPlacement::Background));
+    EXPECT_TRUE(emitter.failed());
+    bool rejected = false;
+    for (const auto& diagnostic : preserveDiagnostics) {
+      rejected = rejected || (diagnostic.action == pagx::SVGDiagnosticAction::Rejected &&
+                              diagnostic.reasonCode == "prepared-bake-context");
+    }
+    EXPECT_TRUE(rejected);
+  }
+}
+
+// A bitmap glyph's image is resolved through the same cache; a dropped resource must skip only that
+// glyph under BestEffort instead of failing the whole prepared draw.
+PAGX_TEST(PAGXPreparedSVGTest, BestEffortDropsBitmapGlyphImageWithoutFailingDraw) {
+  tgfx::Bitmap bitmap(4, 6);
+  auto* pixels = bitmap.lockPixels();
+  ASSERT_NE(pixels, nullptr);
+  std::memset(pixels, 255, bitmap.byteSize());
+  bitmap.unlockPixels();
+  auto codec = tgfx::ImageCodec::MakeFrom(bitmap.encode());
+  ASSERT_NE(codec, nullptr);
+  tgfx::ImageTypefaceBuilder builder;
+  builder.addGlyph(codec, {3, 5}, 8);
+  const tgfx::GlyphID glyphs[] = {1};
+  const tgfx::Point positions[] = {{20, 30}};
+  auto op = PreparedSVGTestData::ShapeDraw();
+  op.shape = nullptr;
+  op.textBlob = tgfx::TextBlob::MakeFrom(glyphs, positions, 1, tgfx::Font(builder.detach(), 2));
+  op.paints[0].shader = nullptr;
+  pagx::SVGExportOptions options = {};
+  options.staticPolicy = pagx::SVGStaticExportPolicy::BestEffort;
+  options.textMode = pagx::SVGTextExportMode::Fidelity;
+  std::vector<pagx::SVGDiagnostic> diagnostics = {};
+  options.diagnostics = &diagnostics;
+  pagx::XMLBuilder defs;
+  pagx::XMLBuilder out;
+  pagx::SVGPreparedEmitter emitter(&defs, options, nullptr, nullptr, nullptr, nullptr);
+  EXPECT_TRUE(emitter.Emit(out, op, 1, pagx::LayerPlacement::Background));
+  EXPECT_FALSE(emitter.failed());
+  EXPECT_TRUE(out.release().empty());
+  bool dropped = false;
+  for (const auto& diagnostic : diagnostics) {
+    dropped = dropped || (diagnostic.action == pagx::SVGDiagnosticAction::Dropped &&
+                          diagnostic.reasonCode == "prepared-image-failed");
+    EXPECT_NE(diagnostic.action, pagx::SVGDiagnosticAction::Rejected) << diagnostic.message;
+  }
+  EXPECT_TRUE(dropped);
 }
 
 PAGX_TEST(PAGXPreparedSVGTest, FailedBakeDoesNotFallBackToNativeSolidOrReleaseSuccessfulLeaves) {

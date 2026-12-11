@@ -2626,6 +2626,12 @@ bool SVGPreparedEmitter::emitBake(XMLBuilder& out, const tgfx::VectorDrawOp& op,
   }
   const auto& paint = op.paints[paintIndex];
   if (paint.shader == nullptr) {
+    if (options.staticPolicy == SVGStaticExportPolicy::BestEffort) {
+      reportDropped("prepared-shader-missing",
+                    "Prepared bake has no retained shader and the paint is dropped.",
+                    currentPainter);
+      return true;
+    }
     return report("prepared-shader-missing", "Prepared bake requires its actual retained shader.",
                   true);
   }
@@ -2652,8 +2658,18 @@ bool SVGPreparedEmitter::emitBake(XMLBuilder& out, const tgfx::VectorDrawOp& op,
   if (!reserveImage(width, height, &limits)) {
     return false;
   }
+  const size_t rasterPixels = static_cast<size_t>(width) * static_cast<size_t>(height);
   auto* context = gpu ? gpu->lockContext() : nullptr;
   if (!context) {
+    // BestEffort may lose just this bitmap; without a locked GPU context the web exporter must not
+    // fail the whole draw. PreserveAppearance still rejects because the appearance cannot be kept.
+    budget->release(SVGBudgetKind::RasterPixels, rasterPixels);
+    if (options.staticPolicy == SVGStaticExportPolicy::BestEffort) {
+      reportDropped("prepared-bake-context",
+                    "Prepared bake requires a compatible GPU context and the paint is dropped.",
+                    currentPainter);
+      return true;
+    }
     return report("prepared-bake-context", "Prepared bake requires a compatible GPU context.",
                   true);
   }
@@ -2669,6 +2685,13 @@ bool SVGPreparedEmitter::emitBake(XMLBuilder& out, const tgfx::VectorDrawOp& op,
       tgfx::Surface::Make(context, width, height, false, 1, false, 0, std::move(bakeColorSpace));
   if (!surface) {
     gpu->unlock();
+    budget->release(SVGBudgetKind::RasterPixels, rasterPixels);
+    if (options.staticPolicy == SVGStaticExportPolicy::BestEffort) {
+      reportDropped("prepared-bake-surface",
+                    "Prepared bake surface allocation failed and the paint is dropped.",
+                    currentPainter);
+      return true;
+    }
     return report("prepared-bake-surface", "Prepared bake surface allocation failed.", true);
   }
   auto* canvas = surface->getCanvas();
@@ -2700,6 +2723,16 @@ bool SVGPreparedEmitter::emitBake(XMLBuilder& out, const tgfx::VectorDrawOp& op,
   surface.reset();
   gpu->unlock();
   if (resource.state != ResourceState::Ready || resource.encodedData == nullptr) {
+    // Quota failures stay fatal under every policy; a missing or incompatible bake product is a
+    // per-paint loss that BestEffort drops instead of rejecting the layer.
+    const bool budgetFailure = resource.reason.find("budget") != std::string::npos;
+    budget->release(SVGBudgetKind::RasterPixels, rasterPixels);
+    if (options.staticPolicy == SVGStaticExportPolicy::BestEffort && !budgetFailure) {
+      reportDropped("prepared-bake-readback",
+                    "Prepared bake failed and the paint is dropped: " + resource.reason,
+                    currentPainter);
+      return true;
+    }
     return report("prepared-bake-readback", "Prepared bake failed: " + resource.reason, true);
   }
   if (!budget->consume(SVGBudgetKind::EncodedBytes, resource.encodedData->size())) {
@@ -3363,7 +3396,12 @@ bool SVGPreparedEmitter::emitBitmapGlyph(XMLBuilder& out, const tgfx::VectorDraw
   }
   auto* resource = imageResource(image);
   if (!resource) {
-    return false;
+    if (failed()) {
+      return false;
+    }
+    // BestEffort already reported the dropped image resource; skip this glyph without failing the
+    // draw so the rest of the layer keeps its native output.
+    return true;
   }
   imageMatrix.postConcat(matrix);
   const auto& snapshot = op.paintSnapshots[paintIndex];
