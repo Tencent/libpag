@@ -528,6 +528,54 @@ static ResourceResult DecodeAuthoredImageData(const std::shared_ptr<Data>& sourc
   return DecodeOwnedImage(ToTGFXData(copy), limits);
 }
 
+// Keeps the authored encoded stream as-is when an output consumer only needs the bytes. A locked
+// context is required to reproduce a runtime image through a GPU snapshot, so preferring the
+// authored payload here lets SVG embeds keep the original encoding and MIME without decoding or
+// re-encoding it.
+static ResourceResult MakeEncodedAuthoredImageData(const std::shared_ptr<Data>& source,
+                                                   const ImageResourceLimits& limits) {
+  if (source == nullptr || source->size() == 0) {
+    return DecodeOwnedImage(ToTGFXData(source), limits);
+  }
+  if (source->size() > limits.maxEncodedBytes) {
+    return ResourceError(ResourceState::Failed, "Image encoded byte budget exceeded.");
+  }
+  auto copy = Data::MakeWithCopy(source->data(), source->size());
+  if (copy == nullptr) {
+    return ResourceError(ResourceState::Failed, "Image encoded byte allocation failed.");
+  }
+  auto data = ToTGFXData(copy);
+  auto mime = DetectImageMime(data->bytes(), data->size());
+  if (mime == nullptr || !IsCompleteImageStream(data, mime)) {
+    return ResourceError(ResourceState::Invalid,
+                         "Image encoded stream is incomplete or unrecognized.");
+  }
+  auto image = tgfx::Image::MakeFromEncoded(data);
+  if (image == nullptr || image->width() <= 0 || image->height() <= 0) {
+    return ResourceError(ResourceState::Invalid, "Image codec rejected the encoded stream.");
+  }
+  if (!CheckImageResourceBudget(image->width(), image->height(), limits, false)) {
+    return ResourceError(ResourceState::Failed, "Image decoded pixel budget exceeded.");
+  }
+  ResourceResult result = {};
+  result.state = ResourceState::Ready;
+  result.encodedData = std::move(data);
+  result.mimeType = mime;
+  result.width = image->width();
+  result.height = image->height();
+  result.colorSpace = image->colorSpace();
+  result.sourceIdentity = ImageSourceIdentity(result.encodedData);
+  return result;
+}
+
+// A runtime image is only authoritative when it owns GPU pixels; any other runtime wrapper can be
+// reproduced from the authored stream, which keeps working without a locked context.
+static bool HasTextureBackedRuntimeImage(const Image* image) {
+  auto runtime = LayerBuilder::GetNodeRuntimeImage(image);
+  auto actual = LayerBuilder::GetTGFXImage(runtime);
+  return actual != nullptr && actual->isTextureBacked();
+}
+
 static ResourceResult ResolveImageResourceUncached(const Image* image, ImageConsumer consumer,
                                                    const ImageResourceLimits& limits,
                                                    tgfx::Context* context) {
@@ -536,6 +584,15 @@ static ResourceResult ResolveImageResourceUncached(const Image* image, ImageCons
   }
   if (consumer == ImageConsumer::ImagePattern) {
     auto runtime = LayerBuilder::GetNodeRuntimeImage(image);
+    if (runtime != nullptr && image->data != nullptr && !HasTextureBackedRuntimeImage(image)) {
+      if (context == nullptr) {
+        return MakeEncodedAuthoredImageData(image->data, limits);
+      }
+      if (image->data->size() > limits.maxEncodedBytes) {
+        return ResourceError(ResourceState::Failed, "Image encoded byte budget exceeded.");
+      }
+      return DecodeAuthoredImageData(image->data, limits);
+    }
     if (runtime != nullptr) {
       auto decoded = LayerBuilder::GetTGFXImage(runtime);
       if (decoded == nullptr) {
@@ -664,11 +721,14 @@ struct ImageCacheKey {
   const PAGXDocument* owner = nullptr;
   uint64_t generation = 0;
   std::string_view locator = {};
+  // Separates the encoded-only authored view from its decoded view, so a bake consumer never
+  // receives bytes-only pixels and an embed consumer never pays for a decode it does not need.
+  bool encodedOnly = false;
 
   bool operator==(const ImageCacheKey& other) const {
     return kind == other.kind && consumer == other.consumer && identity == other.identity &&
            context == other.context && owner == other.owner && generation == other.generation &&
-           locator == other.locator;
+           locator == other.locator && encodedOnly == other.encodedOnly;
   }
 };
 
@@ -681,6 +741,7 @@ struct ImageCacheKeyHash {
     hash ^= std::hash<uint64_t>{}(key.generation) << 4;
     hash ^= static_cast<size_t>(key.kind) << 5;
     hash ^= static_cast<size_t>(key.consumer) << 6;
+    hash ^= static_cast<size_t>(key.encodedOnly) << 7;
     return hash;
   }
 };
@@ -793,9 +854,15 @@ std::shared_ptr<const ResourceResult> ImageResourceCache::resolve(
   auto runtime = consumer == ImageConsumer::ImagePattern && image != nullptr
                      ? LayerBuilder::GetNodeRuntimeImage(image)
                      : nullptr;
-  if (runtime != nullptr) {
+  auto actual = LayerBuilder::GetTGFXImage(runtime);
+  // Authored bytes already carry the exact encoded stream an SVG embed needs. A runtime wrapper
+  // without GPU pixels can only be reproduced by a snapshot that needs a locked context, so prefer
+  // the authored bytes; texture-backed runtime images stay authoritative.
+  const bool preferAuthoredBytes = image != nullptr && image->data != nullptr &&
+                                   runtime != nullptr &&
+                                   !(actual != nullptr && actual->isTextureBacked());
+  if (runtime != nullptr && !preferAuthoredBytes) {
     key.kind = ResourceSourceKind::RuntimeImage;
-    auto actual = LayerBuilder::GetTGFXImage(runtime);
     key.identity = actual != nullptr ? static_cast<const void*>(actual.get()) : runtime.get();
     key.context = context;
     source = actual != nullptr ? std::shared_ptr<const void>(actual) : runtime;
@@ -822,6 +889,7 @@ std::shared_ptr<const ResourceResult> ImageResourceCache::resolve(
     key.kind = ResourceSourceKind::AuthoredData;
     key.identity = image->data.get();
     key.generation = 0;
+    key.encodedOnly = runtime != nullptr && context == nullptr;
     source = image->data;
   } else if (image != nullptr && !image->filePath.empty()) {
     key.kind =

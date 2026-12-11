@@ -3477,8 +3477,19 @@ PAGX_TEST_PRIVATE(PAGXRuntimeTest, ImageResourceCacheOwnsFiveStatesAndReusesPixe
   EXPECT_EQ(cache->resolve(nullptr, pagx::ImageConsumer::BitmapGlyph, limits, nullptr)->state,
             pagx::ResourceState::ValidEmpty);
   image->runtimeImage = pagx::MakeFrom(first->actualImage);
-  EXPECT_EQ(cache->resolve(image, pagx::ImageConsumer::ImagePattern, limits, nullptr)->state,
-            pagx::ResourceState::Failed);
+  // A non-texture runtime wrapper cannot be snapshotted without a locked context, so the authored
+  // 3x2 bytes above stay authoritative and keep their original encoding. The encoded-only view is
+  // cached separately from the decoded one a bake consumer would need.
+  auto encodedOnly = cache->resolve(image, pagx::ImageConsumer::ImagePattern, limits, nullptr);
+  ASSERT_EQ(encodedOnly->state, pagx::ResourceState::Ready);
+  EXPECT_NE(encodedOnly, replacement);
+  EXPECT_EQ(encodedOnly->width, 3);
+  EXPECT_EQ(encodedOnly->height, 2);
+  EXPECT_EQ(encodedOnly->decodedImage, nullptr);
+  ASSERT_NE(encodedOnly->encodedData, nullptr);
+  auto encodedURI = cache->dataURI(encodedOnly);
+  ASSERT_NE(encodedURI, nullptr);
+  EXPECT_EQ(encodedURI->find("data:image/png;base64,"), 0u);
   EXPECT_EQ(cache->resolve(image, pagx::ImageConsumer::BitmapGlyph, limits, nullptr)->state,
             pagx::ResourceState::Ready);
       // clang-format on

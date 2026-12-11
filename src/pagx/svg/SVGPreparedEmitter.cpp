@@ -449,8 +449,10 @@ bool SVGPreparedEmitter::checkOutput(const XMLBuilder& out) {
   }
   // A shared budget can fail while the current builder still reports a valid document. Surface its
   // reason once here so the first diagnostic names the real quota instead of the later
-  // prepared-draw-failed summary.
-  if (budget->failed() && options.diagnostics != nullptr) {
+  // prepared-draw-failed summary. The budget also latches non-quota failures (for example a missing
+  // GPU context), so only quota reasons may be reported as budget-exceeded.
+  if (budget->failed() && budget->failureReason().find("budget") != std::string::npos &&
+      options.diagnostics != nullptr) {
     bool budgetReported = false;
     for (const auto& diagnostic : *options.diagnostics) {
       if (diagnostic.reasonCode == "budget-exceeded") {
@@ -991,16 +993,24 @@ const Image* SVGPreparedEmitter::sourceImage(const std::shared_ptr<tgfx::Image>&
   if (frame == nullptr || image == nullptr) {
     return nullptr;
   }
+  // A nested instance may write a draw during a probe outside its own scope. The image pointer
+  // still identifies one authored source, so an unambiguous cross-instance match keeps authored
+  // bytes available instead of falling back to a context-dependent runtime snapshot.
+  const Image* fallback = nullptr;
   for (const auto& instance : frame->instances) {
-    if (instance->instancePath != instancePath) {
+    auto found = instance->actors.imageSources.find(image.get());
+    if (found == instance->actors.imageSources.end()) {
       continue;
     }
-    auto found = instance->actors.imageSources.find(image.get());
-    if (found != instance->actors.imageSources.end()) {
+    if (instance->instancePath == instancePath) {
       return found->second;
     }
+    if (fallback != nullptr && fallback != found->second) {
+      return nullptr;
+    }
+    fallback = found->second;
   }
-  return nullptr;
+  return fallback;
 }
 
 SVGPreparedEmitter::ImageEntry* SVGPreparedEmitter::imageResource(
@@ -1023,6 +1033,11 @@ SVGPreparedEmitter::ImageEntry* SVGPreparedEmitter::imageResource(
   if (session != nullptr && source != nullptr) {
     resolved =
         session->resolveImage(source, ImageConsumer::ImagePattern, limits, context, instancePath);
+  } else if (source != nullptr && source->data != nullptr) {
+    // Without a session, authored bytes still avoid a GPU snapshot: the emitted href only needs the
+    // original encoded stream and its dimensions.
+    resolved = std::make_shared<const ResourceResult>(
+        ResolveImageResource(source, ImageConsumer::ImagePattern, limits, context));
   }
   ResourceResult resource = {};
   if (resolved != nullptr) {
@@ -1035,13 +1050,14 @@ SVGPreparedEmitter::ImageEntry* SVGPreparedEmitter::imageResource(
   }
   if (resource.state != ResourceState::Ready || resource.encodedData == nullptr) {
     // Budget rejections stay fatal under every policy; only a missing or undecodable image may be
-    // dropped per paint by BestEffort.
-    const bool budgetFailure =
-        budget->failed() || resource.reason.find("budget") != std::string::npos;
+    // dropped per paint by BestEffort. The shared budget also latches non-budget failures, so the
+    // reason text decides whether this really is a quota rejection.
+    const bool budgetFailure = resource.reason.find("budget") != std::string::npos ||
+                               budget->failureReason().find("budget") != std::string::npos;
     if (options.staticPolicy == SVGStaticExportPolicy::BestEffort && !budgetFailure) {
       reportDropped("prepared-image-failed",
                     "Prepared image snapshot failed and the paint is dropped: " + resource.reason,
-                    sourceImage(image));
+                    source);
     } else {
       report("prepared-image-failed", "Prepared image snapshot failed: " + resource.reason, true);
     }
@@ -3639,7 +3655,7 @@ SVGPreparedEmitResult SVGPreparedEmitter::EmitDraw(XMLBuilder& out, const tgfx::
         }
       }
       if (!budgetReported) {
-        if (budget->failed()) {
+        if (budget->failed() && budget->failureReason().find("budget") != std::string::npos) {
           report("budget-exceeded", budget->failureReason(), false);
         } else if (out.failed() || (defs != nullptr && defs->failed())) {
           // A failed XML builder latches the shared output budget before this draw starts. Surface

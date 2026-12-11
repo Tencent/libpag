@@ -174,7 +174,7 @@ class SVGExportSession {
     return imageResources;
   }
 
-  /** Resolves one actual image consumer and fails the export when its runtime source is unusable. */
+  /** Resolves one actual image consumer; BestEffort drops a non-budget runtime source failure. */
   std::shared_ptr<const ResourceResult> resolveImage(const Image* image, ImageConsumer consumer,
                                                      const ImageResourceLimits& limits,
                                                      tgfx::Context* context,

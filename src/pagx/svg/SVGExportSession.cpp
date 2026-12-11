@@ -416,13 +416,20 @@ std::shared_ptr<const ResourceResult> SVGExportSession::resolveImage(
       result->state == ResourceState::Ready || result->state == ResourceState::ValidEmpty) {
     return result;
   }
-  // A runtime image is authoritative for image patterns; silently falling back to authored bytes
-  // would let href and paint describe different sources.
+  // Runtime pixels are authoritative only while they can be reproduced. BestEffort drops a
+  // non-budget runtime failure per paint so the rest of the document keeps exporting instead of
+  // latching the shared budget and rejecting every later layer.
   const char* code =
       result->state == ResourceState::Missing ? "resource-missing" : "resource-failed";
   std::string message =
       result->reason.empty() ? "The runtime image could not be resolved." : result->reason;
-  report(code, instancePath.empty() ? "root" : instancePath, image, message);
+  const bool budgetFailure = result->reason.find("budget") != std::string::npos ||
+                             budget->failureReason().find("budget") != std::string::npos;
+  if (options.staticPolicy == SVGStaticExportPolicy::BestEffort && !budgetFailure) {
+    reportDropped(code, instancePath.empty() ? "root" : instancePath, image, message);
+  } else {
+    report(code, instancePath.empty() ? "root" : instancePath, image, message);
+  }
   return result;
 }
 
@@ -1046,13 +1053,19 @@ bool SVGExportSession::captureLayers(SVGFrameSnapshot* frame) {
           static_cast<tgfx::VectorLayer*>(runtime)->prepareDraws(&collector, limits, &usage);
       layer.prepareUsage = usage;
       if (!prepared || budget->failed()) {
-        if (budget->failed()) {
+        if (budget->failed() && budget->failureReason().find("budget") != std::string::npos) {
           return report("budget-exceeded", layer.layerPath, layer.source, budget->failureReason());
         }
         auto* limitName = PreparedLimitName(usage.limit);
         if (limitName != nullptr) {
           return report("budget-exceeded", layer.layerPath, layer.source,
                         std::string("budget exceeded: ") + limitName);
+        }
+        if (budget->failed()) {
+          // A non-quota failure already latched the shared budget; name the actual draw failure
+          // instead of relabelling it as a quota rejection.
+          return report("prepared-draw-failed", layer.layerPath, layer.source,
+                        budget->failureReason());
         }
         return report("prepared-draw-failed", layer.layerPath, layer.source,
                       "An actual vector layer failed to prepare its final draws.");

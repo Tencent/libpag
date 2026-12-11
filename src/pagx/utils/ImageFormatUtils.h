@@ -93,7 +93,10 @@ class ImageResourceCache {
   ImageResourceCache(const ImageResourceCache&) = delete;
   ImageResourceCache& operator=(const ImageResourceCache&) = delete;
 
-  /** Resolves consumer priority once per source, context document and generation. */
+  /**
+   * Resolves consumer priority once per source, context document and generation. Complete authored
+   * bytes are reused without a context; texture-backed runtime images still need a locked one.
+   */
   std::shared_ptr<const ResourceResult> resolve(const Image* image, ImageConsumer consumer,
                                                 const ImageResourceLimits& limits,
                                                 tgfx::Context* context,
@@ -179,9 +182,10 @@ class ScopedImageResourceCache {
 };
 
 /**
- * Resolves the source used by consumer into owned bytes and validated decoded pixels. Only image
- * patterns select runtime images before authored bytes. context must be locked and compatible with
- * runtime GPU images; a missing or incompatible context returns Failed without using another source.
+ * Resolves the source used by consumer into owned bytes and validated decoded pixels. Image
+ * patterns prefer complete authored bytes and only require a locked context for texture-backed
+ * runtime images; a missing or incompatible context for such an image returns Failed instead of
+ * using another source.
  */
 ResourceResult ResolveImageResource(const Image* image, ImageConsumer consumer,
                                     const ImageResourceLimits& limits, tgfx::Context* context);

@@ -18,11 +18,13 @@
 
 #include <cstring>
 #include <limits>
+#include "pagx/PAGImage.h"
 #include "pagx/nodes/ColorStop.h"
 #include "pagx/nodes/Fill.h"
 #include "pagx/nodes/Font.h"
 #include "pagx/nodes/GlyphRun.h"
 #include "pagx/nodes/Group.h"
+#include "pagx/nodes/ImagePattern.h"
 #include "pagx/nodes/LinearGradient.h"
 #include "pagx/nodes/Rectangle.h"
 #include "pagx/nodes/Repeater.h"
@@ -33,6 +35,7 @@
 #include "pagx/svg/SVGPathParser.h"
 #include "pagx/svg/SVGPreparedEmitter.h"
 #include "pagx/utils/Base64.h"
+#include "pagx/utils/ImageFormatUtils.h"
 #include "pagx/utils/RasterUtils.h"
 #include "pagx/utils/Woff2FontGenerator.h"
 #include "pagx/xml/XMLBuilder.h"
@@ -43,6 +46,7 @@
 #include "tgfx/core/PathEffect.h"
 #include "tgfx/core/Pixmap.h"
 #include "tgfx/core/TextBlobBuilder.h"
+#include "utils/PAGXImageTestUtils.h"
 #include "utils/TestUtils.h"
 
 namespace pag {
@@ -824,6 +828,187 @@ PAGX_TEST(PAGXPreparedSVGTest, MissingImagePatternPaintDropsOnlyUnderBestEffort)
                              diagnostic.action == pagx::SVGDiagnosticAction::Rejected);
   }
   EXPECT_TRUE(preserveRejected);
+}
+
+// Authored Image.data already carries the encoded stream an SVG embed must reproduce. A runtime
+// wrapper that cannot be snapshotted without a GPU context must not hide those bytes.
+PAGX_TEST_PRIVATE(PAGXPreparedSVGTest, AuthoredImageBytesEmitWithoutGpuContext) {
+  // clang-format off
+  PAG_PRIVATE_ACCESS(
+  auto document = pagx::PAGXDocument::Make(100, 100);
+  auto* image = MakeTestPNGImage(document.get());
+  ASSERT_NE(image->data, nullptr);
+  image->filePath = "hash:authored-image";
+  image->runtimeImage = pagx::PAGImage::MakeFromData(image->data);
+  ASSERT_NE(image->runtimeImage, nullptr);
+  auto* pattern = document->makeNode<pagx::ImagePattern>();
+  pattern->image = image;
+  pattern->scaleMode = pagx::ScaleMode::Stretch;
+  pattern->mipmapMode = pagx::MipmapMode::None;
+  auto* fill = document->makeNode<pagx::Fill>();
+  fill->color = pattern;
+  auto* rect = document->makeNode<pagx::Rectangle>();
+  rect->size = {20, 20};
+  auto* layer = document->makeNode<pagx::Layer>("image");
+  layer->contents = {rect, fill};
+  document->layers = {layer};
+  document->applyLayout();
+
+  pagx::SVGExportOptions options = {};
+  options.exportAnimation = false;
+  options.embedFontsAsWoff2 = false;
+  options.staticPolicy = pagx::SVGStaticExportPolicy::BestEffort;
+  std::vector<pagx::SVGDiagnostic> diagnostics = {};
+  options.diagnostics = &diagnostics;
+  auto session = pagx::SVGExportSession::Make(document.get(), options);
+  ASSERT_NE(session, nullptr);
+  auto frame = session->PrepareFrame(0);
+  ASSERT_NE(frame, nullptr);
+  ASSERT_FALSE(frame->layers.empty());
+
+  pagx::XMLBuilder defs;
+  pagx::XMLBuilder out;
+  pagx::SVGPreparedEmitter emitter(&defs, options, session->sharedBudget(), frame.get(), nullptr,
+                                   session.get(), nullptr);
+  bool emitted = false;
+  for (const auto& frameLayer : frame->layers) {
+    for (const auto& op : frameLayer.draws) {
+      emitted = emitter.Emit(out, op, 1, pagx::LayerPlacement::Background) || emitted;
+    }
+  }
+  EXPECT_TRUE(emitted);
+  EXPECT_FALSE(emitter.failed());
+  auto definitions = defs.release();
+  auto xml = out.release();
+  EXPECT_NE(definitions.find("data:image/png;base64,"), std::string::npos) << definitions;
+  EXPECT_FALSE(xml.empty()) << xml;
+  for (const auto& diagnostic : diagnostics) {
+    EXPECT_NE(diagnostic.reasonCode, "prepared-image-failed") << diagnostic.message;
+    EXPECT_NE(diagnostic.reasonCode, "budget-exceeded") << diagnostic.message;
+    EXPECT_NE(diagnostic.action, pagx::SVGDiagnosticAction::Rejected) << diagnostic.message;
+  }
+
+  pagx::ImageResourceCache cache(nullptr);
+  pagx::ImageResourceLimits limits = {};
+  auto resource = cache.resolve(image, pagx::ImageConsumer::ImagePattern, limits, nullptr);
+  ASSERT_EQ(resource->state, pagx::ResourceState::Ready);
+  EXPECT_EQ(resource->mimeType, "image/png");
+  EXPECT_EQ(resource->width, 2);
+  EXPECT_EQ(resource->height, 2);
+  ASSERT_NE(resource->encodedData, nullptr);
+  EXPECT_EQ(resource->encodedData->size(), image->data->size());
+  EXPECT_EQ(std::memcmp(resource->encodedData->bytes(), image->data->bytes(),
+                        image->data->size()),
+            0);
+      // clang-format on
+  )
+}
+
+// A runtime image with no authored bytes can only be reproduced by a GPU snapshot. BestEffort must
+// lose just that paint while the sibling layer keeps exporting and nothing is rejected.
+PAGX_TEST_PRIVATE(PAGXPreparedSVGTest, RuntimeImageWithoutContextDropsOnlyUnderBestEffort) {
+  // clang-format off
+  PAG_PRIVATE_ACCESS(
+  auto emitAll = [](pagx::PAGXDocument* document, const pagx::SVGExportOptions& options,
+                    std::string* xml, bool* emitterFailed) {
+    auto session = pagx::SVGExportSession::Make(document, options);
+    if (session == nullptr) {
+      return false;
+    }
+    auto frame = session->PrepareFrame(0);
+    if (frame == nullptr) {
+      return false;
+    }
+    pagx::XMLBuilder defs;
+    pagx::XMLBuilder out;
+    pagx::SVGPreparedEmitter emitter(&defs, options, session->sharedBudget(), frame.get(), nullptr,
+                                     session.get(), nullptr);
+    bool ok = true;
+    for (const auto& frameLayer : frame->layers) {
+      for (const auto& op : frameLayer.draws) {
+        ok = emitter.Emit(out, op, 1, pagx::LayerPlacement::Background) && ok;
+      }
+    }
+    *emitterFailed = emitter.failed();
+    *xml = out.release();
+    return ok;
+  };
+  auto makeDocument = []() {
+    auto document = pagx::PAGXDocument::Make(200, 100);
+    auto* image = document->makeNode<pagx::Image>();
+    image->filePath = "hash:runtime-only";
+    image->runtimeImage = pagx::PAGImage::MakeFromDataURI(
+        "data:image/png;base64,"
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==");
+    auto* pattern = document->makeNode<pagx::ImagePattern>();
+    pattern->image = image;
+    pattern->scaleMode = pagx::ScaleMode::Stretch;
+    pattern->mipmapMode = pagx::MipmapMode::None;
+    auto* imageFill = document->makeNode<pagx::Fill>();
+    imageFill->color = pattern;
+    auto* imageRect = document->makeNode<pagx::Rectangle>();
+    imageRect->size = {40, 40};
+    auto* imageLayer = document->makeNode<pagx::Layer>("image");
+    imageLayer->contents = {imageRect, imageFill};
+    auto* solidRect = document->makeNode<pagx::Rectangle>();
+    solidRect->position = {60, 0};
+    solidRect->size = {40, 40};
+    auto* solidColor = document->makeNode<pagx::SolidColor>();
+    solidColor->color = {0.2f, 0.6f, 0.9f, 1};
+    auto* solidFill = document->makeNode<pagx::Fill>();
+    solidFill->color = solidColor;
+    auto* solidLayer = document->makeNode<pagx::Layer>("solid");
+    solidLayer->contents = {solidRect, solidFill};
+    document->layers = {imageLayer, solidLayer};
+    document->applyLayout();
+    return document;
+  };
+
+  auto bestEffortDocument = makeDocument();
+  pagx::SVGExportOptions bestEffort = {};
+  bestEffort.exportAnimation = false;
+  bestEffort.embedFontsAsWoff2 = false;
+  bestEffort.staticPolicy = pagx::SVGStaticExportPolicy::BestEffort;
+  std::vector<pagx::SVGDiagnostic> bestEffortDiagnostics = {};
+  bestEffort.diagnostics = &bestEffortDiagnostics;
+  std::string bestEffortXml;
+  bool bestEffortFailed = true;
+  EXPECT_TRUE(emitAll(bestEffortDocument.get(), bestEffort, &bestEffortXml, &bestEffortFailed));
+  EXPECT_FALSE(bestEffortFailed);
+  EXPECT_FALSE(bestEffortXml.empty());
+  EXPECT_NE(bestEffortXml.find("<rect"), std::string::npos) << bestEffortXml;
+  bool dropped = false;
+  bool rejected = false;
+  for (const auto& diagnostic : bestEffortDiagnostics) {
+    dropped = dropped || (diagnostic.action == pagx::SVGDiagnosticAction::Dropped &&
+                          diagnostic.reasonCode == "prepared-image-failed");
+    rejected = rejected || diagnostic.action == pagx::SVGDiagnosticAction::Rejected;
+    EXPECT_NE(diagnostic.reasonCode, "budget-exceeded") << diagnostic.message;
+  }
+  EXPECT_TRUE(dropped);
+  EXPECT_FALSE(rejected);
+
+  auto preserveDocument = makeDocument();
+  pagx::SVGExportOptions preserve = {};
+  preserve.exportAnimation = false;
+  preserve.embedFontsAsWoff2 = false;
+  preserve.staticPolicy = pagx::SVGStaticExportPolicy::PreserveAppearance;
+  std::vector<pagx::SVGDiagnostic> preserveDiagnostics = {};
+  preserve.diagnostics = &preserveDiagnostics;
+  std::string preserveXml;
+  bool preserveFailed = false;
+  EXPECT_FALSE(emitAll(preserveDocument.get(), preserve, &preserveXml, &preserveFailed));
+  EXPECT_TRUE(preserveFailed);
+  bool preserveRejected = false;
+  for (const auto& diagnostic : preserveDiagnostics) {
+    preserveRejected = preserveRejected ||
+                       (diagnostic.action == pagx::SVGDiagnosticAction::Rejected &&
+                        diagnostic.reasonCode == "prepared-image-failed");
+    EXPECT_NE(diagnostic.reasonCode, "budget-exceeded") << diagnostic.message;
+  }
+  EXPECT_TRUE(preserveRejected);
+      // clang-format on
+  )
 }
 
 PAGX_TEST(PAGXPreparedSVGTest, FailedBakeDoesNotFallBackToNativeSolidOrReleaseSuccessfulLeaves) {
