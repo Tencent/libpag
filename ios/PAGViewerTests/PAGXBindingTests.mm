@@ -434,7 +434,7 @@ destinationBytesPerImage:width * height * 4];
 }
 
 - (void)testSystemFont {
-  XCTAssertTrue([PAGXFonts registerSystemFamily:@"Helvetica Neue" style:@"Regular"]);
+  XCTAssertTrue([PAGXFonts registerSystemFamily:@"PingFang SC" style:@"Regular"]);
   XCTAssertFalse([PAGXFonts registerSystemFamily:@"No Such PAGX Family" style:@"Regular"]);
 }
 
