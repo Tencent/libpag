@@ -2077,6 +2077,69 @@ class PAGXViewTest {
     }
 
     /**
+     * Covers writing null to a theme field: the field keeps the color declared by the asset from
+     * then on, and a later theme switch no longer writes it.
+     */
+    @Test
+    fun theme_null_value() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val firstFrame = CountDownLatch(1)
+        try {
+            ActivityScenario.launch(PAGXThemeTestActivity::class.java).use { scenario ->
+                var view: PAGXView? = null
+                scenario.onActivity { activity ->
+                    PAGXTheme.viewProvider = { context -> themeFor(context) }
+                    val pagxView = PAGXView(activity)
+                    pagxView.setSpec(PAGXThemeTestActivity.themeSpec())
+                    pagxView.setOnFirstFrameListener { firstFrame.countDown() }
+                    activity.content.addView(
+                        pagxView,
+                        FrameLayout.LayoutParams(
+                            PAGXThemeTestActivity.THEME_WIDTH, PAGXThemeTestActivity.THEME_HEIGHT
+                        )
+                    )
+                    view = pagxView
+                }
+                assertTrue("The first frame was not drawn.", firstFrame.await(10, TimeUnit.SECONDS))
+                val pagxView = view!!
+                awaitThemeColor(
+                    pagxView, PAGXThemeTestActivity.LIGHT_BRAND, PAGXThemeTestActivity.LIGHT_ACCENT
+                )
+
+                // Writing null restores the color of the asset, and the field counts as written by
+                // the host from then on.
+                instrumentation.runOnMainSync {
+                    pagxView.setValue(PAGXKey.color(PAGXThemeTestActivity.BRAND_FIELD), null)
+                }
+                awaitThemeColor(
+                    pagxView, PAGXThemeTestActivity.DEFAULT_BRAND,
+                    PAGXThemeTestActivity.LIGHT_ACCENT
+                )
+                instrumentation.runOnMainSync {
+                    pagxView.theme = PAGXTheme(
+                        mapOf(
+                            PAGXThemeTestActivity.BRAND_TOKEN to PAGXThemeTestActivity.DARK_BRAND,
+                            PAGXThemeTestActivity.ACCENT_TOKEN to PAGXThemeTestActivity.DARK_ACCENT
+                        )
+                    )
+                }
+                // The region that follows the theme proves that the new frame reached the window,
+                // and the field the host wrote null to has to keep the color of the asset in it.
+                awaitThemePixel(
+                    pagxView, PAGXThemeTestActivity.ACCENT_SAMPLE_X,
+                    PAGXThemeTestActivity.SAMPLE_Y, PAGXThemeTestActivity.DARK_ACCENT
+                )
+                awaitThemePixel(
+                    pagxView, PAGXThemeTestActivity.BRAND_SAMPLE_X,
+                    PAGXThemeTestActivity.SAMPLE_Y, PAGXThemeTestActivity.DEFAULT_BRAND
+                )
+            }
+        } finally {
+            PAGXTheme.viewProvider = null
+        }
+    }
+
+    /**
      * Covers the islands that only received their spec: the ones inside the items of a list and the
      * one inside a control of the host follow a theme switch as well.
      */

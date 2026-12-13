@@ -3022,6 +3022,48 @@ destinationBytesPerImage:width * height * 4];
 }
 
 /**
+ * Covers writing nil to a theme field: the field keeps the color declared by the asset from then
+ * on, and a later theme switch no longer writes it.
+ */
+- (void)testThemeNullValue {
+  PAGXTheme.viewProvider = ^PAGXTheme*(UITraitCollection* traits) {
+    return ThemeForTraits(traits);
+  };
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, ThemeWidth, ThemeHeight)];
+  view.contentScaleFactor = 1;
+  view.spec = [self themeSpec];
+  XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+  view.onFirstFrame = ^{
+    [firstFrame fulfill];
+  };
+  [self.hostView addSubview:view];
+  [self waitForExpectations:@[ firstFrame ] timeout:10];
+  [self awaitThemeColorsInView:view brand:ThemeLightBrand accent:ThemeLightAccent];
+
+  // Writing nil restores the color of the asset, and the field counts as written by the host from
+  // then on.
+  [view resetField:ThemeBrandField];
+  [self awaitThemeColorsInView:view brand:ThemeDefaultBrand accent:ThemeLightAccent];
+  view.theme = [[PAGXTheme alloc] initWithColorsARGB:@{
+    ThemeBrandToken : @(ThemeDarkBrand),
+    ThemeAccentToken : @(ThemeDarkAccent)
+  }];
+  // The region that follows the theme proves that the new frame reached the window, and the field
+  // the host wrote nil to has to keep the color of the asset in that frame.
+  NSData* pixels = [self awaitPixelInView:view
+                                        x:ThemeAccentSampleX
+                                        y:ThemeSampleY
+                                      red:static_cast<int>((ThemeDarkAccent >> 16) & 0xFF)
+                                    green:static_cast<int>((ThemeDarkAccent >> 8) & 0xFF)
+                                     blue:static_cast<int>(ThemeDarkAccent & 0xFF)
+                                    width:ThemeWidth];
+  [self assertThemePixel:pixels x:ThemeAccentSampleX color:ThemeDarkAccent];
+  [self assertThemePixel:pixels x:ThemeBrandSampleX color:ThemeDefaultBrand];
+
+  PAGXTheme.viewProvider = nil;
+}
+
+/**
  * Covers the islands that only received their spec: the ones inside the items of a list and the one
  * inside a control of the host follow a theme switch as well.
  */
@@ -3117,23 +3159,42 @@ destinationBytesPerImage:width * height * 4];
 }
 
 /**
- * Waits until the two regions driven by theme fields of the island show the given colors.
+ * Waits until the two regions driven by theme fields of the island show the given colors, and
+ * fails when they never do.
  */
 - (void)awaitThemeColorsInView:(PAGXView*)view brand:(uint32_t)brand accent:(uint32_t)accent {
-  [self awaitPixelInView:view
-                       x:ThemeBrandSampleX
-                       y:ThemeSampleY
-                     red:static_cast<int>((brand >> 16) & 0xFF)
-                   green:static_cast<int>((brand >> 8) & 0xFF)
-                    blue:static_cast<int>(brand & 0xFF)
-                   width:ThemeWidth];
-  [self awaitPixelInView:view
-                       x:ThemeAccentSampleX
-                       y:ThemeSampleY
-                     red:static_cast<int>((accent >> 16) & 0xFF)
-                   green:static_cast<int>((accent >> 8) & 0xFF)
-                    blue:static_cast<int>(accent & 0xFF)
-                   width:ThemeWidth];
+  NSData* brandPixels = [self awaitPixelInView:view
+                                            x:ThemeBrandSampleX
+                                            y:ThemeSampleY
+                                          red:static_cast<int>((brand >> 16) & 0xFF)
+                                        green:static_cast<int>((brand >> 8) & 0xFF)
+                                         blue:static_cast<int>(brand & 0xFF)
+                                        width:ThemeWidth];
+  [self assertThemePixel:brandPixels x:ThemeBrandSampleX color:brand];
+  NSData* accentPixels = [self awaitPixelInView:view
+                                             x:ThemeAccentSampleX
+                                             y:ThemeSampleY
+                                           red:static_cast<int>((accent >> 16) & 0xFF)
+                                         green:static_cast<int>((accent >> 8) & 0xFF)
+                                          blue:static_cast<int>(accent & 0xFF)
+                                         width:ThemeWidth];
+  [self assertThemePixel:accentPixels x:ThemeAccentSampleX color:accent];
+}
+
+/**
+ * Fails when the given pixels of the theme sample do not show the given color at the given column.
+ */
+- (void)assertThemePixel:(NSData*)pixels x:(int)x color:(uint32_t)color {
+  XCTAssertNotNil(pixels);
+  auto index = (static_cast<size_t>(ThemeSampleY) * ThemeWidth + x) * 4;
+  XCTAssertGreaterThan(pixels.length, index + 3, @"The window is smaller than the sample point.");
+  const uint8_t* bytes = static_cast<const uint8_t*>(pixels.bytes);
+  XCTAssertEqualWithAccuracy(bytes[index], static_cast<int>((color >> 16) & 0xFF), 2,
+                             @"Red at x=%d.", x);
+  XCTAssertEqualWithAccuracy(bytes[index + 1], static_cast<int>((color >> 8) & 0xFF), 2,
+                             @"Green at x=%d.", x);
+  XCTAssertEqualWithAccuracy(bytes[index + 2], static_cast<int>(color & 0xFF), 2,
+                             @"Blue at x=%d.", x);
 }
 
 /**

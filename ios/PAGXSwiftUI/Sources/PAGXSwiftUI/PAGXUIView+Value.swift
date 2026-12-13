@@ -21,8 +21,9 @@ import libpag
 /// Typed setter for the UIKit view. The extension is generic, so it is not exported to Objective-C
 /// and does not go through key-value coding.
 extension PAGXUIView {
-    /// Sets a typed ViewModel value. Passing nil restores the value declared by the asset. Returns
-    /// false if the field is known not to exist or to have another type.
+    /// Sets a typed ViewModel value. Passing nil restores the value declared by the asset and the
+    /// theme no longer writes the field. Returns false if the field is known not to exist or to have
+    /// another type.
     @discardableResult
     public func setValue<V>(_ value: V?, for key: PAGXKey<V>) -> Bool {
         guard let value = value else {

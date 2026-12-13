@@ -73,7 +73,8 @@ NS_SWIFT_NAME(PAGXUIView)
         forField:(NSString*)name NS_SWIFT_NAME(setImage(_:forField:));
 
 /**
- * Restores the value declared by the asset for the named field of any type.
+ * Restores the value declared by the asset for the named field of any type. The field counts as
+ * written by the host from then on, so a theme no longer writes it.
  */
 - (void)resetField:(NSString*)name;
 

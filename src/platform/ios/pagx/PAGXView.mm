@@ -1608,7 +1608,7 @@ static NSNumber* _testFreezeProgress = nil;
     return;
   }
   self.pendingValues[name] = nil;
-  [self.explicitFields removeObject:name];
+  [self.explicitFields addObject:name];
   PAGXViewModel* viewModel = self.scene.viewModel;
   if (viewModel != nil) {
     [viewModel resetName:name];

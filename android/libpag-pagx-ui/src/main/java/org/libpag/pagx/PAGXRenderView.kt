@@ -440,7 +440,8 @@ open class PAGXRenderView : ViewGroup {
 
     /**
      * Sets a typed ViewModel value. A null value restores the value declared by the asset. Values
-     * set before the scene is loaded are applied once loading finishes.
+     * set before the scene is loaded are applied once loading finishes. A theme never writes a
+     * field the host wrote, including with a null value.
      */
     fun <T : Any> setValue(key: PAGXKey<T>, value: T?) {
         val previous = pendingValues[key.name]
