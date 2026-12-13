@@ -43,7 +43,14 @@ std::shared_ptr<tgfx::EGLDevice> PAGXRuntime::currentDevice() {
   return device;
 }
 
+void PAGXRuntime::setTestForceDeviceFailure(bool value) {
+  testForceDeviceFailure.store(value);
+}
+
 std::shared_ptr<tgfx::EGLDevice> PAGXRuntime::acquireDevice() {
+  if (testForceDeviceFailure.load()) {
+    return nullptr;
+  }
   std::shared_ptr<tgfx::EGLDevice> current = nullptr;
   {
     std::lock_guard<std::mutex> guard(lock);

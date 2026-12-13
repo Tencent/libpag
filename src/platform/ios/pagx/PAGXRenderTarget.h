@@ -132,6 +132,12 @@ PAG_API @interface PAGXRenderTarget : NSObject
 - (void)setFirstFrameHandler:(nullable void (^)(void))handler;
 
 /**
+ * Called on the main queue when the shared GPU device, the window drawable or the window surface
+ * of this target could not be created.
+ */
+- (void)setWindowFailureHandler:(nullable void (^)(void))handler;
+
+/**
  * Called on the main queue after a frame changed the visibility of a slot layer. The dictionary
  * maps the layer id to an NSNumber that holds YES or NO. Only the target that advances the scene
  * reports changes.

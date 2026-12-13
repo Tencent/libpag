@@ -130,6 +130,7 @@ NSArray<PAGXRenderTarget*>* AllTargetsSnapshot() {
 - (void)releaseWindowSurface;
 - (void)attachWindowSurface;
 - (void)releaseWindowSurfaceIfInvisible;
+- (void)notifyWindowFailure;
 @end
 
 @implementation PAGXRenderTarget {
@@ -141,6 +142,7 @@ NSArray<PAGXRenderTarget*>* AllTargetsSnapshot() {
   CADisplayLink* _displayLink;
   PAGXDisplayLinkProxy* _displayLinkProxy;
   void (^_firstFrameHandler)(void);
+  void (^_windowFailureHandler)(void);
   void (^_drawHandler)(void);
   void (^_playbackEndHandler)(void);
   void (^_slotVisibilityHandler)(NSDictionary<NSString*, NSNumber*>*);
@@ -334,17 +336,20 @@ NSArray<PAGXRenderTarget*>* AllTargetsSnapshot() {
     }
     auto device = pagx::PAGXRuntime::Get().acquireDevice();
     if (device == nullptr) {
+      [self notifyWindowFailure];
       return;
     }
     auto drawable = pagx::MetalLayerDrawable::MakeFrom(layer, device);
     if (drawable == nullptr) {
       pagx::PAGXRuntime::Get().releaseDevice();
+      [self notifyWindowFailure];
       return;
     }
     drawable->updateSize();
     auto surface = pagx::PAGSurface::MakeFrom(drawable);
     if (surface == nullptr) {
       pagx::PAGXRuntime::Get().releaseDevice();
+      [self notifyWindowFailure];
       return;
     }
     self->_drawable = drawable;
@@ -394,17 +399,20 @@ NSArray<PAGXRenderTarget*>* AllTargetsSnapshot() {
     }
     auto device = pagx::PAGXRuntime::Get().acquireDevice();
     if (device == nullptr) {
+      [self notifyWindowFailure];
       return;
     }
     auto drawable = pagx::MetalLayerDrawable::MakeFrom(layer, device);
     if (drawable == nullptr) {
       pagx::PAGXRuntime::Get().releaseDevice();
+      [self notifyWindowFailure];
       return;
     }
     drawable->updateSize();
     auto surface = pagx::PAGSurface::MakeFrom(drawable);
     if (surface == nullptr) {
       pagx::PAGXRuntime::Get().releaseDevice();
+      [self notifyWindowFailure];
       return;
     }
     self->_drawable = drawable;
@@ -733,6 +741,22 @@ NSArray<PAGXRenderTarget*>* AllTargetsSnapshot() {
 
 - (void)setFirstFrameHandler:(nullable void (^)(void))handler {
   _firstFrameHandler = [handler copy];
+}
+
+- (void)setWindowFailureHandler:(nullable void (^)(void))handler {
+  _windowFailureHandler = [handler copy];
+}
+
+- (void)notifyWindowFailure {
+  auto handler = _windowFailureHandler;
+  if (handler == nil) {
+    return;
+  }
+  dispatch_async(dispatch_get_main_queue(), handler);
+}
+
++ (void)testSetForceGPUUnavailable:(BOOL)force {
+  pagx::PAGXRuntime::Get().setTestForceDeviceFailure(force);
 }
 
 - (void)setDrawHandler:(nullable void (^)(void))handler {

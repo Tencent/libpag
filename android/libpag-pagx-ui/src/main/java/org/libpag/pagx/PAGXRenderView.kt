@@ -304,6 +304,10 @@ open class PAGXRenderView : ViewGroup {
 
     private var firstFrameListener: (() -> Unit)? = null
     private var errorListener: ((code: Int, message: String) -> Unit)? = null
+    // The last degrading error, so that a listener attached after it was delivered is called at
+    // once. Zero while no degrading error was delivered.
+    private var lastDegradingErrorCode = 0
+    private var lastDegradingErrorMessage = ""
     private var playbackEndListener: (() -> Unit)? = null
     private var hotspotListener: ((id: String) -> Unit)? = null
     private var hotspotPressedListener: ((id: String, pressed: Boolean) -> Unit)? = null
@@ -421,15 +425,17 @@ open class PAGXRenderView : ViewGroup {
         releaseLoadedScene()
         firstFrameDelivered = false
         degraded = false
+        lastDegradingErrorCode = 0
+        lastDegradingErrorMessage = ""
         setupStructure(spec)
         buildFallback(spec)
 
         val unsupported = spec.requires - supportedFeatures
         if (unsupported.isNotEmpty()) {
-            degraded = true
-            showFallback()
-            notifyError(PAGXError.UNSUPPORTED_FEATURE, "Unsupported features: " + unsupported.joinToString(", "))
-            invalidateAccessibility()
+            degrade(
+                PAGXError.UNSUPPORTED_FEATURE,
+                "Unsupported features: " + unsupported.joinToString(", ")
+            )
             requestLayout()
             return
         }
@@ -499,17 +505,27 @@ open class PAGXRenderView : ViewGroup {
     }
 
     /**
-     * Called when the first frame has been drawn and the fallback image has been hidden.
+     * Called when the first frame has been drawn and the fallback image has been hidden. A listener
+     * attached after the first frame was delivered is called at once.
      */
     fun setOnFirstFrameListener(listener: (() -> Unit)?) {
         firstFrameListener = listener
+        if (listener != null && firstFrameDelivered) {
+            mainHandler.post { listener.invoke() }
+        }
     }
 
     /**
-     * Called when the island cannot be displayed or a required font is missing.
+     * Called when the island cannot be displayed or a required font is missing. A listener attached
+     * after a degrading error was delivered is called at once.
      */
     fun setOnErrorListener(listener: ((code: Int, message: String) -> Unit)?) {
         errorListener = listener
+        val code = lastDegradingErrorCode
+        if (listener != null && code != 0) {
+            val message = lastDegradingErrorMessage
+            mainHandler.post { listener.invoke(code, message) }
+        }
     }
 
     /**
@@ -894,6 +910,9 @@ open class PAGXRenderView : ViewGroup {
      * Attaches the render surfaces of the island to their targets.
      */
     protected fun attachTarget() {
+        if (degraded) {
+            return
+        }
         if (hasScrollStrips || tallMode) {
             for (strip in stripList) {
                 attachStrip(strip)
@@ -1748,7 +1767,7 @@ open class PAGXRenderView : ViewGroup {
 
     private fun attachStrip(strip: PAGXStrip) {
         val target = strip.target ?: return
-        if (strip.attached || strip.index < 0) {
+        if (degraded || strip.attached || strip.index < 0) {
             return
         }
         if (!windowVisible || !aggregatedVisible || !isAttachedToWindow) {
@@ -1782,10 +1801,7 @@ open class PAGXRenderView : ViewGroup {
                     return@post
                 }
                 if (loaded == null) {
-                    degraded = true
-                    showFallback()
-                    notifyError(PAGXError.LOAD_FAILED, "Failed to load " + spec.asset)
-                    invalidateAccessibility()
+                    degrade(PAGXError.LOAD_FAILED, "Failed to load " + spec.asset)
                     return@post
                 }
                 onSceneLoaded(loaded)
@@ -1847,6 +1863,13 @@ open class PAGXRenderView : ViewGroup {
     private fun createSingleTarget(scene: PAGXScene) {
         val created = PAGXRenderTarget(scene)
         target = created
+        if (!created.isCreated()) {
+            degrade(PAGXError.LOAD_FAILED, "Failed to create the render target.")
+            return
+        }
+        created.setGPUFailureListener(PAGXRenderTarget.GPUFailureListener {
+            degrade(PAGXError.GPU_UNAVAILABLE, "Failed to create the GPU device or the window surface.")
+        })
         created.setFirstFrameListener(Runnable {
             onFirstFrame()
         })
@@ -1871,6 +1894,13 @@ open class PAGXRenderView : ViewGroup {
         for ((index, strip) in stripList.withIndex()) {
             val created = PAGXRenderTarget(scene)
             strip.target = created
+            if (!created.isCreated()) {
+                degrade(PAGXError.LOAD_FAILED, "Failed to create the render target.")
+                return
+            }
+            created.setGPUFailureListener(PAGXRenderTarget.GPUFailureListener {
+                degrade(PAGXError.GPU_UNAVAILABLE, "Failed to create the GPU device or the window surface.")
+            })
             created.setFirstFrameListener(Runnable {
                 onFirstFrame()
             })
@@ -1951,7 +1981,26 @@ open class PAGXRenderView : ViewGroup {
 
     private fun notifyError(code: Int, message: String) {
         Log.e(TAG, message)
+        if (code == PAGXError.LOAD_FAILED || code == PAGXError.UNSUPPORTED_FEATURE ||
+            code == PAGXError.GPU_UNAVAILABLE) {
+            lastDegradingErrorCode = code
+            lastDegradingErrorMessage = message
+        }
         errorListener?.invoke(code, message)
+    }
+
+    /**
+     * Shows the fallback image, stops attaching render surfaces and reports why the island cannot
+     * be displayed. A view that is already degraded keeps its first report.
+     */
+    private fun degrade(code: Int, message: String) {
+        if (degraded) {
+            return
+        }
+        degraded = true
+        showFallback()
+        notifyError(code, message)
+        invalidateAccessibility()
     }
 
     /**

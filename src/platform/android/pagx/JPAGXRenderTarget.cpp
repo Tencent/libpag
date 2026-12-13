@@ -172,33 +172,39 @@ PAG_API jlong JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeCreate(JNIEnv*
   return reinterpret_cast<jlong>(handle);
 }
 
-PAG_API void JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeAttachSurface(
+PAG_API jboolean JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeAttachSurface(
     JNIEnv* env, jclass, jlong nativeContext, jobject androidSurface, jint width, jint height) {
   auto handle = reinterpret_cast<pagx::PAGXRenderTargetHandle*>(nativeContext);
   if (handle == nullptr || handle->scene == nullptr || androidSurface == nullptr) {
-    return;
+    return JNI_FALSE;
   }
   if (width <= 0 || height <= 0) {
-    return;
+    return JNI_FALSE;
   }
   if (!pagx::AttachWindowSurface(env, handle, androidSurface)) {
-    return;
+    return JNI_FALSE;
   }
   handle->firstFrameDelivered = false;
+  return JNI_TRUE;
 }
 
-PAG_API void JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeReattachSurface(
+PAG_API jboolean JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeReattachSurface(
     JNIEnv* env, jclass, jlong nativeContext, jobject androidSurface, jint width, jint height) {
   auto handle = reinterpret_cast<pagx::PAGXRenderTargetHandle*>(nativeContext);
   if (handle == nullptr || handle->scene == nullptr || androidSurface == nullptr) {
-    return;
+    return JNI_FALSE;
   }
   if (width <= 0 || height <= 0) {
-    return;
+    return JNI_FALSE;
   }
   // The window surface was released by a memory warning, so the first frame stays delivered and
   // the rebuilt surface does not report a second one.
-  pagx::AttachWindowSurface(env, handle, androidSurface);
+  return pagx::AttachWindowSurface(env, handle, androidSurface) ? JNI_TRUE : JNI_FALSE;
+}
+
+PAG_API void JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeSetTestForceDeviceFailure(
+    JNIEnv*, jclass, jboolean force) {
+  pagx::PAGXRuntime::Get().setTestForceDeviceFailure(force == JNI_TRUE);
 }
 
 PAG_API void JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeReleaseWindowSurface(

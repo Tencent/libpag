@@ -70,9 +70,16 @@ bool PAGXRuntime::isRenderQueue() const {
   return dispatch_get_specific(RenderQueueKey) != nullptr;
 }
 
+void PAGXRuntime::setTestForceDeviceFailure(bool value) {
+  testForceDeviceFailure.store(value);
+}
+
 #ifdef TGFX_USE_METAL
 
 std::shared_ptr<tgfx::MetalDevice> PAGXRuntime::acquireDevice() {
+  if (testForceDeviceFailure.load()) {
+    return nullptr;
+  }
   std::lock_guard<std::mutex> guard(lock);
   if (device == nullptr) {
     device = tgfx::MetalDevice::Make();

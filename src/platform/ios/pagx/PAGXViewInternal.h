@@ -97,6 +97,12 @@ NS_ASSUME_NONNULL_BEGIN
  */
 - (BOOL)testDisplayLinkRunning;
 
+/**
+ * Makes every target fail to create its shared GPU device from now on, so that a test can check
+ * how a view reports a GPU that is not available.
+ */
++ (void)testSetForceGPUUnavailable:(BOOL)force;
+
 @end
 
 /**

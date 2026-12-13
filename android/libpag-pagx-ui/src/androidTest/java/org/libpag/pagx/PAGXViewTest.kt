@@ -745,6 +745,156 @@ class PAGXViewTest {
     }
 
     @Test
+    fun degrade_load_failed() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val errors = ArrayList<String>()
+        val tapped = ArrayList<String>()
+        var firstFrameDelivered = false
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            var view: PAGXView? = null
+            scenario.onActivity { activity ->
+                val pagxView = PAGXView(viewContext)
+                pagxView.setOnErrorListener { code, message -> errors.add("$code:$message") }
+                pagxView.setOnFirstFrameListener { firstFrameDelivered = true }
+                pagxView.setOnHotspotListener { id -> tapped.add(id) }
+                pagxView.setSpec(missingAssetSpec())
+                activity.content.addView(pagxView, FrameLayout.LayoutParams(ROLES_WIDTH, ROLES_HEIGHT))
+                view = pagxView
+            }
+            assertEquals(
+                listOf(PAGXError.LOAD_FAILED),
+                awaitErrors(errors, 1).map { it.substringBefore(":").toInt() }
+            )
+            assertTrue("The error does not name the asset.", errors[0].contains("missing.pag"))
+            assertFalse("The degraded view drew a first frame.", firstFrameDelivered)
+            scenario.onActivity {
+                assertFallbackVisible(view!!)
+            }
+            instrumentation.runOnMainSync {
+                val pagxView = view!!
+                tap(pagxView, 50f, 160f)
+                tap(pagxView, 260f, 160f)
+                tap(pagxView, CLAIM_CENTER_X, CLAIM_CENTER_Y)
+            }
+            assertEquals(
+                listOf("hs_claimCoupon", "hs_openDetail"),
+                awaitTapped(tapped, listOf("hs_claimCoupon", "hs_openDetail"))
+            )
+            val nodes = awaitHotspotNodes(view!!, listOf("hs_claimCoupon", "hs_openDetail"))
+            assertNodeRect(nodes[0], 20f, 140f, 60f, 40f)
+            assertNodeRect(nodes[1], 200f, 140f, 120f, 40f)
+        }
+    }
+
+    @Test
+    fun degrade_gpu_unavailable() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val errors = ArrayList<String>()
+        val tapped = ArrayList<String>()
+        var firstFrameDelivered = false
+        PAGXRenderTarget.setTestForceGPUUnavailable(true)
+        try {
+            ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+                var view: PAGXView? = null
+                scenario.onActivity { activity ->
+                    val pagxView = PAGXView(viewContext)
+                    pagxView.setOnErrorListener { code, message -> errors.add("$code:$message") }
+                    pagxView.setOnFirstFrameListener { firstFrameDelivered = true }
+                    pagxView.setOnHotspotListener { id -> tapped.add(id) }
+                    pagxView.setSpec(declaredRectSpec())
+                    activity.content.addView(
+                        pagxView,
+                        FrameLayout.LayoutParams(ROLES_WIDTH, ROLES_HEIGHT)
+                    )
+                    view = pagxView
+                }
+                assertEquals(
+                    listOf(PAGXError.GPU_UNAVAILABLE),
+                    awaitErrors(errors, 1).map { it.substringBefore(":").toInt() }
+                )
+                assertFalse("The degraded view drew a first frame.", firstFrameDelivered)
+                scenario.onActivity {
+                    assertFallbackVisible(view!!)
+                }
+                instrumentation.runOnMainSync {
+                    val pagxView = view!!
+                    tap(pagxView, 50f, 160f)
+                    tap(pagxView, 260f, 160f)
+                    tap(pagxView, CLAIM_CENTER_X, CLAIM_CENTER_Y)
+                }
+                assertEquals(
+                    listOf("hs_claimCoupon", "hs_openDetail"),
+                    awaitTapped(tapped, listOf("hs_claimCoupon", "hs_openDetail"))
+                )
+                val nodes = awaitHotspotNodes(view!!, listOf("hs_claimCoupon", "hs_openDetail"))
+                assertNodeRect(nodes[0], 20f, 140f, 60f, 40f)
+                assertNodeRect(nodes[1], 200f, 140f, 120f, 40f)
+            }
+        } finally {
+            PAGXRenderTarget.setTestForceGPUUnavailable(false)
+        }
+    }
+
+    @Test
+    fun first_frame_redelivery() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val firstFrame = CountDownLatch(1)
+        val redelivered = CountDownLatch(1)
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            var view: PAGXView? = null
+            scenario.onActivity { activity ->
+                val pagxView = PAGXView(viewContext)
+                pagxView.setSpec(basicSpec())
+                pagxView.setOnFirstFrameListener { firstFrame.countDown() }
+                activity.content.addView(
+                    pagxView,
+                    FrameLayout.LayoutParams(BASIC_WIDTH, BASIC_HEIGHT)
+                )
+                view = pagxView
+            }
+            assertTrue("The first frame was not drawn.", firstFrame.await(10, TimeUnit.SECONDS))
+            // The listener is attached after the first frame was delivered, so it is called at once.
+            instrumentation.runOnMainSync {
+                view!!.setOnFirstFrameListener { redelivered.countDown() }
+            }
+            assertTrue(
+                "The listener attached after the first frame was not called.",
+                redelivered.await(5, TimeUnit.SECONDS)
+            )
+        }
+    }
+
+    @Test
+    fun error_redelivery() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val errors = ArrayList<String>()
+        val redelivered = ArrayList<String>()
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            var view: PAGXView? = null
+            scenario.onActivity { activity ->
+                val pagxView = PAGXView(viewContext)
+                pagxView.setOnErrorListener { code, message -> errors.add("$code:$message") }
+                pagxView.setSpec(missingAssetSpec())
+                activity.content.addView(pagxView, FrameLayout.LayoutParams(ROLES_WIDTH, ROLES_HEIGHT))
+                view = pagxView
+            }
+            awaitErrors(errors, 1)
+            // The listener is attached after the error was delivered, so it is called at once.
+            instrumentation.runOnMainSync {
+                view!!.setOnErrorListener { code, message -> redelivered.add("$code:$message") }
+            }
+            assertEquals(
+                listOf(PAGXError.LOAD_FAILED),
+                awaitErrors(redelivered, 1).map { it.substringBefore(":").toInt() }
+            )
+        }
+    }
+
+    @Test
     fun freeze_progress() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val viewContext = instrumentation.context
@@ -3055,6 +3205,36 @@ class PAGXViewTest {
         )
     }
 
+    private fun missingAssetSpec(): PAGXSpec {
+        return PAGXSpec(
+            asset = "missing.pag",
+            fallback = listOf(
+                PAGXFallbackSlice("hotspots.png", 0f, 0f, ROLES_WIDTH.toFloat(), ROLES_HEIGHT.toFloat())
+            ),
+            size = PAGXSize(ROLES_WIDTH.toFloat(), ROLES_HEIGHT.toFloat()),
+            hotspots = listOf(
+                PAGXHotspotRect("hs_claimCoupon", 20f, 140f, 60f, 40f, "Claim"),
+                PAGXHotspotRect("hs_openDetail", 200f, 140f, 120f, 40f)
+            )
+        )
+    }
+
+    private fun declaredRectSpec(): PAGXSpec {
+        return PAGXSpec(
+            asset = "hotspots.pag",
+            fallback = listOf(
+                PAGXFallbackSlice("hotspots.png", 0f, 0f, ROLES_WIDTH.toFloat(), ROLES_HEIGHT.toFloat())
+            ),
+            size = PAGXSize(ROLES_WIDTH.toFloat(), ROLES_HEIGHT.toFloat()),
+            // The declared rectangles differ from the ones in the asset on purpose, so the test can
+            // check that a degraded view hits the rectangles of the spec instead of the scene.
+            hotspots = listOf(
+                PAGXHotspotRect("hs_claimCoupon", 20f, 140f, 60f, 40f, "Claim"),
+                PAGXHotspotRect("hs_openDetail", 200f, 140f, 120f, 40f)
+            )
+        )
+    }
+
     private fun hotspotsSpec(): PAGXSpec {
         return PAGXSpec(
             asset = "hotspots.pag",
@@ -3148,6 +3328,17 @@ class PAGXViewTest {
             Thread.sleep(50)
         }
         return frame
+    }
+
+    private fun awaitErrors(errors: List<String>, expected: Int): List<String> {
+        val deadline = System.currentTimeMillis() + 5000
+        while (System.currentTimeMillis() < deadline) {
+            if (errors.size >= expected) {
+                return errors
+            }
+            Thread.sleep(50)
+        }
+        return errors
     }
 
     private fun awaitTapped(tapped: List<String>, expected: List<String>): List<String> {

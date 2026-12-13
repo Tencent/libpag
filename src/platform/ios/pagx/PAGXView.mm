@@ -239,6 +239,10 @@ NSString* ActionNameOf(NSString* hotspotId) {
   BOOL _degraded;
   BOOL _firstFrameDelivered;
   BOOL _attached;
+  // The last degrading error, so that a listener attached after it was delivered is called at
+  // once. Zero while no degrading error was delivered.
+  NSInteger _lastDegradingErrorCode;
+  NSString* _lastDegradingErrorMessage;
   // Nil until the host calls play or pause; the asset then decides for itself.
   NSNumber* _playbackRequested;
   BOOL _sceneLoaded;
@@ -459,6 +463,8 @@ static NSNumber* _testFreezeProgress = nil;
   [self releaseLoadedScene];
   _firstFrameDelivered = NO;
   _degraded = NO;
+  _lastDegradingErrorCode = 0;
+  _lastDegradingErrorMessage = nil;
   [self setupStructureForSpec:spec];
   if (spec == nil) {
     [self buildFallback:spec];
@@ -471,13 +477,10 @@ static NSNumber* _testFreezeProgress = nil;
   NSMutableSet<NSString*>* unsupported = [NSMutableSet setWithSet:spec.requires];
   [unsupported minusSet:[PAGXView supportedFeatures]];
   if (unsupported.count > 0) {
-    _degraded = YES;
-    [self showFallback];
     NSString* message =
         [NSString stringWithFormat:@"Unsupported features: %@",
                                    [[unsupported allObjects] componentsJoinedByString:@", "]];
-    [self notifyError:PAGXErrorCodeUnsupportedFeature message:message];
-    [self refreshAccessibility];
+    [self degradeWithCode:PAGXErrorCodeUnsupportedFeature message:message];
     [self setNeedsLayout];
     return;
   }
@@ -499,11 +502,8 @@ static NSNumber* _testFreezeProgress = nil;
         return;
       }
       if (scene == nil) {
-        self->_degraded = YES;
-        [self showFallback];
-        [self notifyError:PAGXErrorCodeLoadFailed
-                  message:[NSString stringWithFormat:@"Failed to load %@", spec.asset]];
-        [self refreshAccessibility];
+        [self degradeWithCode:PAGXErrorCodeLoadFailed
+                      message:[NSString stringWithFormat:@"Failed to load %@", spec.asset]];
         return;
       }
       [self didLoadScene:scene];
@@ -526,7 +526,10 @@ static NSNumber* _testFreezeProgress = nil;
   if (_scrollView != nil || _tallMode) {
     [self createStripTargets:scene];
   } else {
-    PAGXRenderTarget* target = [[PAGXRenderTarget alloc] initWithScene:scene];
+    PAGXRenderTarget* target = [self makeTargetForScene:scene];
+    if (target == nil) {
+      return;
+    }
     self.target = target;
     __weak PAGXView* weakSelf = self;
     [target setFirstFrameHandler:^{
@@ -570,7 +573,10 @@ static NSNumber* _testFreezeProgress = nil;
   NSMutableArray<PAGXRenderTarget*>* targets = [NSMutableArray array];
   for (NSUInteger slot = 0; slot < _strips.count; slot++) {
     PAGXStrip* strip = _strips[slot];
-    PAGXRenderTarget* target = [[PAGXRenderTarget alloc] initWithScene:scene];
+    PAGXRenderTarget* target = [self makeTargetForScene:scene];
+    if (target == nil) {
+      return;
+    }
     strip.target = target;
     __weak PAGXView* weakSelf = self;
     [target setFirstFrameHandler:^{
@@ -697,7 +703,8 @@ static NSNumber* _testFreezeProgress = nil;
     view.frame = CGRectMake(rect.origin.x * scale, rect.origin.y * scale, rect.size.width * scale,
                             rect.size.height * scale);
   }
-  if (self.target != nil && !_attached && drawableSize.width > 0 && drawableSize.height > 0) {
+  if (self.target != nil && !_attached && !_degraded && drawableSize.width > 0 &&
+      drawableSize.height > 0) {
     _attached = YES;
     [self.target attachMetalLayer:layer];
   }
@@ -1094,7 +1101,10 @@ static NSNumber* _testFreezeProgress = nil;
   [_strips removeAllObjects];
   self.renderView.hidden = NO;
   if (self.scene != nil) {
-    PAGXRenderTarget* target = [[PAGXRenderTarget alloc] initWithScene:self.scene];
+    PAGXRenderTarget* target = [self makeTargetForScene:self.scene];
+    if (target == nil) {
+      return;
+    }
     self.target = target;
     __weak PAGXView* weakSelf = self;
     [target setFirstFrameHandler:^{
@@ -1398,7 +1408,7 @@ static NSNumber* _testFreezeProgress = nil;
 
 - (void)attachStrip:(PAGXStrip*)strip {
   PAGXRenderTarget* target = strip.target;
-  if (target == nil || strip.attached || strip.index < 0) {
+  if (target == nil || _degraded || strip.attached || strip.index < 0) {
     return;
   }
   strip.attached = YES;
@@ -1519,9 +1529,66 @@ static NSNumber* _testFreezeProgress = nil;
 
 - (void)notifyError:(NSInteger)code message:(NSString*)message {
   NSLog(@"PAGXView: %@", message);
+  if (code == PAGXErrorCodeLoadFailed || code == PAGXErrorCodeUnsupportedFeature ||
+      code == PAGXErrorCodeGPUUnavailable) {
+    _lastDegradingErrorCode = code;
+    _lastDegradingErrorMessage = message;
+  }
   if (self.onError != nil) {
     self.onError(code, message);
   }
+}
+
+// A listener attached after the first frame was delivered is called at once.
+- (void)setOnFirstFrame:(void (^)(void))onFirstFrame {
+  _onFirstFrame = [onFirstFrame copy];
+  if (_firstFrameDelivered && _onFirstFrame != nil) {
+    dispatch_async(dispatch_get_main_queue(), _onFirstFrame);
+  }
+}
+
+// A listener attached after a degrading error was delivered is called at once.
+- (void)setOnError:(void (^)(NSInteger code, NSString* message))onError {
+  _onError = [onError copy];
+  if (_onError != nil && _lastDegradingErrorCode != 0) {
+    NSInteger code = _lastDegradingErrorCode;
+    NSString* message = _lastDegradingErrorMessage;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      onError(code, message);
+    });
+  }
+}
+
+/**
+ * Shows the fallback image, stops attaching render surfaces and reports why the island cannot be
+ * displayed. A view that is already degraded keeps its first report.
+ */
+- (void)degradeWithCode:(NSInteger)code message:(NSString*)message {
+  if (_degraded) {
+    return;
+  }
+  _degraded = YES;
+  [self showFallback];
+  [self notifyError:code message:message];
+  [self refreshAccessibility];
+}
+
+/**
+ * Creates one render target for the scene and reports a target that could not be created. Returns
+ * nil when the island has to stay degraded.
+ */
+- (PAGXRenderTarget*)makeTargetForScene:(PAGXScene*)scene {
+  PAGXRenderTarget* target = [[PAGXRenderTarget alloc] initWithScene:scene];
+  if (target == nil) {
+    [self degradeWithCode:PAGXErrorCodeLoadFailed message:@"Failed to create the render target."];
+    return nil;
+  }
+  __weak PAGXView* weakSelf = self;
+  [target setWindowFailureHandler:^{
+    [weakSelf degradeWithCode:PAGXErrorCodeGPUUnavailable
+                      message:@"Failed to create the GPU device or the window surface."];
+  }];
+  return target;
 }
 
 - (BOOL)setValue:(id)value type:(PAGXValueType)type forField:(NSString*)name {
@@ -2175,12 +2242,17 @@ static NSNumber* _testFreezeProgress = nil;
     height = contentHeight > 1.0 ? contentHeight : 1.0;
   }
   CGFloat contentTop = full ? 0 : [self contentTop];
-  UIImage* image = [[self queryTarget] snapshotWithSize:CGSizeMake(width, height)
-                                                   zoom:_displayZoom
-                                                offsetX:0
-                                                offsetY:static_cast<float>(-contentTop)];
+  // The island is rendered at the pixels of the screen: the offscreen surface has the size of the
+  // view in pixels, the content offset moves it by the same amount in pixels, and the renderer
+  // keeps the size in points so that the image scales like the layer it was drawn from.
+  CGFloat screenScale = self.contentScaleFactor;
+  UIImage* image =
+      [[self queryTarget] snapshotWithSize:CGSizeMake(width * screenScale, height * screenScale)
+                                      zoom:_displayZoom
+                                   offsetX:0
+                                   offsetY:static_cast<float>(-contentTop * screenScale)];
   UIGraphicsImageRendererFormat* format = [UIGraphicsImageRendererFormat defaultFormat];
-  format.scale = 1;
+  format.scale = screenScale;
   UIGraphicsImageRenderer* renderer =
       [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(width, height) format:format];
   return [renderer imageWithActions:^(UIGraphicsImageRendererContext* context) {

@@ -54,6 +54,12 @@ class PAGXRuntime {
   std::shared_ptr<tgfx::EGLDevice> acquireDevice();
 
   /**
+   * Makes acquireDevice() fail from now on, so that a test can check how a view reports a GPU that
+   * is not available. Only for verification.
+   */
+  void setTestForceDeviceFailure(bool value);
+
+  /**
    * Returns the shared device without taking another window reference, creating it on first use.
    * Returns nullptr if no EGL context can be created on the calling thread.
    */
@@ -117,6 +123,7 @@ class PAGXRuntime {
   int windowCount = 0;
   int createdDevices = 0;
   std::atomic<uint32_t> deviceGeneration{0};
+  std::atomic<bool> testForceDeviceFailure{false};
 };
 
 }  // namespace pagx

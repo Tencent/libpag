@@ -921,6 +921,190 @@ PAGXTheme* ThemeForTraits(UITraitCollection* traits) {
   [self assertElement:elements[1] frame:CGRectMake(200, 140, 120, 40)];
 }
 
+- (void)testDegradeLoadFailed {
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, RolesWidth, RolesHeight)];
+  view.contentScaleFactor = 1;
+  NSMutableArray<NSString*>* errors = [NSMutableArray array];
+  NSMutableArray<NSString*>* tapped = [NSMutableArray array];
+  __block BOOL firstFrameDelivered = NO;
+  view.onError = ^(NSInteger code, NSString* message) {
+    [errors addObject:[NSString stringWithFormat:@"%ld:%@", (long)code, message]];
+  };
+  view.onFirstFrame = ^{
+    firstFrameDelivered = YES;
+  };
+  view.onHotspot = ^(NSString* hotspotId) {
+    [tapped addObject:hotspotId];
+  };
+  view.spec = [self missingAssetSpec];
+  [self.hostView addSubview:view];
+  [view layoutIfNeeded];
+
+  NSString* reported = [self awaitErrorIn:errors containing:@"missing.pag"];
+  XCTAssertNotNil(reported, @"The missing asset was not reported.");
+  XCTAssertTrue([reported hasPrefix:@"1:"], @"Unexpected error: %@", reported);
+  XCTAssertFalse(firstFrameDelivered, @"The degraded view drew a first frame.");
+  BOOL sawFallback = NO;
+  for (UIView* subview in view.subviews) {
+    if ([subview isKindOfClass:[UIImageView class]]) {
+      sawFallback = YES;
+      XCTAssertFalse(subview.hidden, @"The fallback image is not visible.");
+    }
+  }
+  XCTAssertTrue(sawFallback, @"The view has no fallback image.");
+
+  XCTAssertTrue([view testTouchBeganAtPoint:CGPointMake(50, 160) timestamp:0]);
+  XCTAssertTrue([view testTouchEndedAtPoint:CGPointMake(50, 160) timestamp:0.03]);
+  XCTAssertTrue([view testTouchBeganAtPoint:CGPointMake(260, 160) timestamp:0]);
+  XCTAssertTrue([view testTouchEndedAtPoint:CGPointMake(260, 160) timestamp:0.03]);
+  XCTAssertFalse([view testTouchBeganAtPoint:CGPointMake(ClaimCenterX, ClaimCenterY) timestamp:0]);
+  XCTAssertEqualObjects((@[ @"hs_claimCoupon", @"hs_openDetail" ]), tapped);
+
+  NSArray<id>* elements = [self awaitHotspotIds:@[ @"hs_claimCoupon", @"hs_openDetail" ] inView:view];
+  XCTAssertEqual(2, elements.count);
+  [self assertElement:elements[0] frame:CGRectMake(20, 140, 60, 40)];
+  [self assertElement:elements[1] frame:CGRectMake(200, 140, 120, 40)];
+}
+
+- (void)testDegradeGPUUnavailable {
+  [PAGXRenderTarget testSetForceGPUUnavailable:YES];
+  @try {
+    PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, RolesWidth, RolesHeight)];
+    view.contentScaleFactor = 1;
+    NSMutableArray<NSString*>* errors = [NSMutableArray array];
+    NSMutableArray<NSString*>* tapped = [NSMutableArray array];
+    __block BOOL firstFrameDelivered = NO;
+    view.onError = ^(NSInteger code, NSString* message) {
+      [errors addObject:[NSString stringWithFormat:@"%ld:%@", (long)code, message]];
+    };
+    view.onFirstFrame = ^{
+      firstFrameDelivered = YES;
+    };
+    view.onHotspot = ^(NSString* hotspotId) {
+      [tapped addObject:hotspotId];
+    };
+    view.spec = [self declaredRectSpec];
+    [self.hostView addSubview:view];
+    [view layoutIfNeeded];
+
+    NSString* reported = [self awaitErrorIn:errors containing:@"3:"];
+    XCTAssertNotNil(reported, @"The GPU failure was not reported.");
+    XCTAssertFalse(firstFrameDelivered, @"The degraded view drew a first frame.");
+    BOOL sawFallback = NO;
+    for (UIView* subview in view.subviews) {
+      if ([subview isKindOfClass:[UIImageView class]]) {
+        sawFallback = YES;
+        XCTAssertFalse(subview.hidden, @"The fallback image is not visible.");
+      }
+    }
+    XCTAssertTrue(sawFallback, @"The view has no fallback image.");
+
+    XCTAssertTrue([view testTouchBeganAtPoint:CGPointMake(50, 160) timestamp:0]);
+    XCTAssertTrue([view testTouchEndedAtPoint:CGPointMake(50, 160) timestamp:0.03]);
+    XCTAssertTrue([view testTouchBeganAtPoint:CGPointMake(260, 160) timestamp:0]);
+    XCTAssertTrue([view testTouchEndedAtPoint:CGPointMake(260, 160) timestamp:0.03]);
+    XCTAssertFalse([view testTouchBeganAtPoint:CGPointMake(ClaimCenterX, ClaimCenterY) timestamp:0]);
+    XCTAssertEqualObjects((@[ @"hs_claimCoupon", @"hs_openDetail" ]), tapped);
+
+    NSArray<id>* elements = [self awaitHotspotIds:@[ @"hs_claimCoupon", @"hs_openDetail" ] inView:view];
+    XCTAssertEqual(2, elements.count);
+    [self assertElement:elements[0] frame:CGRectMake(20, 140, 60, 40)];
+    [self assertElement:elements[1] frame:CGRectMake(200, 140, 120, 40)];
+  } @finally {
+    [PAGXRenderTarget testSetForceGPUUnavailable:NO];
+  }
+}
+
+- (void)testFirstFrameRedelivery {
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, BasicWidth, BasicHeight)];
+  view.contentScaleFactor = 1;
+  view.spec = [self basicSpec];
+  XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+  view.onFirstFrame = ^{
+    [firstFrame fulfill];
+  };
+  [self.hostView addSubview:view];
+  [self waitForExpectations:@[ firstFrame ] timeout:10];
+
+  // The listener is attached after the first frame was delivered, so it is called at once.
+  XCTestExpectation* redelivered = [self expectationWithDescription:@"redelivered first frame"];
+  view.onFirstFrame = ^{
+    [redelivered fulfill];
+  };
+  [self waitForExpectations:@[ redelivered ] timeout:5];
+}
+
+- (void)testErrorRedelivery {
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, RolesWidth, RolesHeight)];
+  view.contentScaleFactor = 1;
+  NSMutableArray<NSString*>* errors = [NSMutableArray array];
+  view.onError = ^(NSInteger code, NSString* message) {
+    [errors addObject:[NSString stringWithFormat:@"%ld:%@", (long)code, message]];
+  };
+  view.spec = [self missingAssetSpec];
+  [self.hostView addSubview:view];
+  [view layoutIfNeeded];
+  XCTAssertNotNil([self awaitErrorIn:errors containing:@"missing.pag"],
+                  @"The missing asset was not reported.");
+
+  // The listener is attached after the error was delivered, so it is called at once.
+  NSMutableArray<NSString*>* redelivered = [NSMutableArray array];
+  view.onError = ^(NSInteger code, NSString* message) {
+    [redelivered addObject:[NSString stringWithFormat:@"%ld:%@", (long)code, message]];
+  };
+  NSString* again = [self awaitErrorIn:redelivered containing:@"missing.pag"];
+  XCTAssertNotNil(again, @"The listener attached after the error was not called.");
+  XCTAssertTrue([again hasPrefix:@"1:"], @"Unexpected error: %@", again);
+}
+
+- (void)testSnapshotScreenPixels {
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, RolesWidth, RolesHeight)];
+  view.contentScaleFactor = 2;
+  UIView* slotView = [[UIView alloc] initWithFrame:CGRectZero];
+  slotView.backgroundColor = [UIColor magentaColor];
+  [view setSlotView:slotView forName:SlotName];
+  view.spec = [self slotsSpec];
+  XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+  view.onFirstFrame = ^{
+    [firstFrame fulfill];
+  };
+  [self.hostView addSubview:view];
+  [self waitForExpectations:@[ firstFrame ] timeout:10];
+
+  CGRect expectedSlot = CGRectMake(SlotX, SlotY, SlotWidth, SlotHeight);
+  CGRect slotFrame = [self awaitSlotFrame:slotView inView:view expected:expectedSlot];
+
+  NSData* rendered = [self awaitDrawable:view];
+  XCTAssertNotNil(rendered);
+  XCTAssertEqual(rendered.length, (NSUInteger)(RolesWidth * 2 * RolesHeight * 2 * 4));
+
+  // The snapshot holds one pixel per screen pixel, like the window it is compared with.
+  UIImage* snapshot = [view snapshotFull:NO];
+  XCTAssertNotNil(snapshot);
+  XCTAssertEqualWithAccuracy(snapshot.scale, 2, 0.001);
+  XCTAssertEqualWithAccuracy(snapshot.size.width, RolesWidth, 0.5);
+  XCTAssertEqualWithAccuracy(snapshot.size.height, RolesHeight, 0.5);
+  NSData* snapshotPixels =
+      [self rgbaFromImage:snapshot size:CGSizeMake(RolesWidth * 2, RolesHeight * 2)];
+  XCTAssertNotNil(snapshotPixels);
+  XCTAssertEqual(snapshotPixels.length, rendered.length);
+
+  CGRect slotRectInPixels =
+      CGRectMake(slotFrame.origin.x * 2, slotFrame.origin.y * 2, slotFrame.size.width * 2,
+                 slotFrame.size.height * 2);
+  [self assertPixels:rendered
+      closeToOutside:snapshotPixels
+                 rect:slotRectInPixels
+                width:RolesWidth * 2];
+  [self assertPixelInData:snapshotPixels
+                       x:static_cast<int>(CGRectGetMidX(slotFrame) * 2)
+                       y:static_cast<int>(CGRectGetMidY(slotFrame) * 2)
+                     red:255
+                   green:0
+                    blue:255
+                   width:RolesWidth * 2];
+}
+
 - (void)testFreezeProgress {
   UIImage* motionFirstFrame = [self imageNamed:@"motion"];
   UIImage* stateFirstFrame = [self imageNamed:@"states"];
@@ -2222,6 +2406,54 @@ PAGXTheme* ThemeForTraits(UITraitCollection* traits) {
                                     size:CGSizeMake(RolesWidth, RolesHeight)
                                   scroll:PAGXScrollNone
                                 requires:[NSSet setWithObjects:@"viewModel", @"futureFeature", nil]
+                                hotspots:@[ claim, detail ]
+                                   slots:@[]
+                             themeFields:@{}
+  ];
+}
+
+- (PAGXSpec*)missingAssetSpec {
+  PAGXFallbackSlice* slice =
+      [[PAGXFallbackSlice alloc] initWithResource:@"hotspots.png"
+                                             rect:CGRectMake(0, 0, RolesWidth, RolesHeight)];
+  PAGXHotspotRect* claim = [[PAGXHotspotRect alloc] initWithId:@"hs_claimCoupon"
+                                                         rect:CGRectMake(20, 140, 60, 40)
+                                                        label:@"Claim"];
+  PAGXHotspotRect* detail = [[PAGXHotspotRect alloc] initWithId:@"hs_openDetail"
+                                                          rect:CGRectMake(200, 140, 120, 40)
+                                                         label:nil];
+  return [[PAGXSpec alloc] initWithAsset:@"missing.pag"
+                            subdirectory:nil
+                                  bundle:[NSBundle bundleForClass:[PAGXViewTests class]]
+                                fallback:@[ slice ]
+                                    size:CGSizeMake(RolesWidth, RolesHeight)
+                                  scroll:PAGXScrollNone
+                                requires:[NSSet set]
+                                hotspots:@[ claim, detail ]
+                                   slots:@[]
+                             themeFields:@{}
+  ];
+}
+
+- (PAGXSpec*)declaredRectSpec {
+  PAGXFallbackSlice* slice =
+      [[PAGXFallbackSlice alloc] initWithResource:@"hotspots.png"
+                                             rect:CGRectMake(0, 0, RolesWidth, RolesHeight)];
+  // The declared rectangles differ from the ones in the asset on purpose, so the test can check
+  // that a degraded view hits the rectangles of the spec instead of the scene.
+  PAGXHotspotRect* claim = [[PAGXHotspotRect alloc] initWithId:@"hs_claimCoupon"
+                                                         rect:CGRectMake(20, 140, 60, 40)
+                                                        label:@"Claim"];
+  PAGXHotspotRect* detail = [[PAGXHotspotRect alloc] initWithId:@"hs_openDetail"
+                                                          rect:CGRectMake(200, 140, 120, 40)
+                                                         label:nil];
+  return [[PAGXSpec alloc] initWithAsset:@"hotspots.pag"
+                            subdirectory:nil
+                                  bundle:[NSBundle bundleForClass:[PAGXViewTests class]]
+                                fallback:@[ slice ]
+                                    size:CGSizeMake(RolesWidth, RolesHeight)
+                                  scroll:PAGXScrollNone
+                                requires:[NSSet set]
                                 hotspots:@[ claim, detail ]
                                    slots:@[]
                              themeFields:@{}

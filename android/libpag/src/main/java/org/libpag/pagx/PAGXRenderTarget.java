@@ -39,6 +39,14 @@ public final class PAGXRenderTarget {
         void onSlotVisibilityChanged(String[] changes);
     }
 
+    /**
+     * Receives the failure of creating the shared GPU device, the window drawable or the window
+     * surface of a target. Called on the main thread.
+     */
+    interface GPUFailureListener {
+        void onGPUUnavailable();
+    }
+
     private final PAGXScene scene;
     private long nativeContext;
     private SurfaceTexture surfaceTexture;
@@ -54,6 +62,7 @@ public final class PAGXRenderTarget {
     private Runnable drawListener;
     private Runnable playbackEndListener;
     private SlotVisibilityListener slotVisibilityListener;
+    private GPUFailureListener gpuFailureListener;
     private boolean firstFrameDelivered = false;
 
     PAGXRenderTarget(PAGXScene scene) {
@@ -63,6 +72,22 @@ public final class PAGXRenderTarget {
         if (nativeContext != 0) {
             PAGXRenderThread.registerTarget(this);
         }
+    }
+
+    /**
+     * Returns whether the native target was created. A target that could not be created draws
+     * nothing.
+     */
+    boolean isCreated() {
+        return nativeContext != 0;
+    }
+
+    /**
+     * Makes every target fail to create its shared GPU device from now on, so that a test can
+     * check how a view reports a GPU that is not available. Only for verification.
+     */
+    static void setTestForceGPUUnavailable(boolean force) {
+        nativeSetTestForceDeviceFailure(force);
     }
 
     /**
@@ -85,7 +110,10 @@ public final class PAGXRenderTarget {
         PAGXRenderThread.post(new Runnable() {
             @Override
             public void run() {
-                nativeAttachSurface(handle, newSurface, width, height);
+                if (!nativeAttachSurface(handle, newSurface, width, height)) {
+                    notifyGPUUnavailable();
+                    return;
+                }
                 PAGXRenderThread.requestFrame();
             }
         });
@@ -111,7 +139,10 @@ public final class PAGXRenderTarget {
                 final Surface currentSurface = surface;
                 if (currentSurface != null && windowReleased) {
                     windowReleased = false;
-                    nativeReattachSurface(handle, currentSurface, surfaceWidth, surfaceHeight);
+                    if (!nativeReattachSurface(handle, currentSurface, surfaceWidth, surfaceHeight)) {
+                        notifyGPUUnavailable();
+                        return;
+                    }
                 }
                 // The target stopped asking for frames while it was hidden, so the first frame
                 // after it comes back has to be requested here.
@@ -463,6 +494,27 @@ public final class PAGXRenderTarget {
     }
 
     /**
+     * Sets the listener that is called on the main thread when the shared GPU device, the window
+     * drawable or the window surface of this target could not be created.
+     */
+    void setGPUFailureListener(GPUFailureListener listener) {
+        gpuFailureListener = listener;
+    }
+
+    private void notifyGPUUnavailable() {
+        final GPUFailureListener listener = gpuFailureListener;
+        if (listener == null) {
+            return;
+        }
+        new Handler(Looper.getMainLooper()).post(new Runnable() {
+            @Override
+            public void run() {
+                listener.onGPUUnavailable();
+            }
+        });
+    }
+
+    /**
      * Called on the main thread after a frame changed the visibility of a slot layer. Only the
      * target that owns the clock of the scene reports changes.
      */
@@ -621,11 +673,13 @@ public final class PAGXRenderTarget {
 
     private static native long nativeCreate(long sceneContext);
 
-    private static native void nativeAttachSurface(long nativeContext, Surface surface, int width,
-                                                  int height);
+    private static native boolean nativeAttachSurface(long nativeContext, Surface surface, int width,
+                                                      int height);
 
-    private static native void nativeReattachSurface(long nativeContext, Surface surface, int width,
-                                                     int height);
+    private static native boolean nativeReattachSurface(long nativeContext, Surface surface,
+                                                        int width, int height);
+
+    private static native void nativeSetTestForceDeviceFailure(boolean force);
 
     private static native void nativeReleaseWindowSurface(long nativeContext);
 

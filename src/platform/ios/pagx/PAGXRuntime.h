@@ -69,6 +69,12 @@ class PAGXRuntime {
     backgrounded.store(value);
   }
 
+  /**
+   * Makes acquireDevice() fail from now on, so that a test can check how a view reports a GPU that
+   * is not available. Only for verification.
+   */
+  void setTestForceDeviceFailure(bool value);
+
 #ifdef TGFX_USE_METAL
   /**
    * Returns the shared Metal device, creating it on first use. Each successful call must be
@@ -114,6 +120,7 @@ class PAGXRuntime {
   std::shared_ptr<tgfx::MetalDevice> device = nullptr;
 #endif
   std::atomic<bool> backgrounded{false};
+  std::atomic<bool> testForceDeviceFailure{false};
   int windowCount = 0;
   int createdDevices = 0;
 };
