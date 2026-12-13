@@ -106,6 +106,9 @@ struct TextLayoutLineInfo {
   // Set when overflow="ellipsis" ended this line with an ellipsis. The byte range then covers only
   // the text kept in front of it, and is empty when the line kept none of its text.
   bool endsWithEllipsis = false;
+  // Set when that ellipsis was drawn as three U+002E, because the font of the Text whose style it
+  // takes has no U+2026. Writers that output text write the ellipsis the renderer draws.
+  bool ellipsisUsesDots = false;
 };
 
 class TextLayoutResult {

@@ -1109,9 +1109,11 @@ class TextLayoutContext {
     std::unordered_map<Text*, std::pair<uint32_t, uint32_t>> perTextClusterRange;
     // The Text whose style the ellipsis takes, which is not always the one that kept text.
     Text* ellipsisText = nullptr;
+    bool ellipsisUsesDots = false;
     for (auto& g : line.glyphs) {
       if (g.isEllipsis) {
         ellipsisText = g.sourceText;
+        ellipsisUsesDots = g.unichar == '.';
         continue;
       }
       if (g.unichar == '\n' || g.unichar == '\t' || g.sourceText == nullptr) {
@@ -1140,6 +1142,7 @@ class TextLayoutContext {
       lineInfo.byteStart = range.first;
       lineInfo.byteEnd = byteEnd;
       lineInfo.endsWithEllipsis = text == ellipsisText;
+      lineInfo.ellipsisUsesDots = lineInfo.endsWithEllipsis && ellipsisUsesDots;
       result.textLines[text].push_back(lineInfo);
     }
     if (ellipsisText != nullptr &&
@@ -1152,6 +1155,7 @@ class TextLayoutContext {
       lineInfo.startX = xOffset;
       lineInfo.lineWidth = lineWidth;
       lineInfo.endsWithEllipsis = true;
+      lineInfo.ellipsisUsesDots = ellipsisUsesDots;
       result.textLines[ellipsisText].push_back(lineInfo);
     }
   }

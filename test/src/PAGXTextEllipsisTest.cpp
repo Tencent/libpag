@@ -1769,4 +1769,68 @@ PAGX_TEST(PAGXTextEllipsisTest, ppt_export) {
 }
 #endif
 
+// Asserts that an export writes three U+002E at the end of the cut line of no_ellipsis_glyph.pagx
+// and no U+2026 anywhere: the font the ellipsis takes has no U+2026, so the renderer draws three
+// dots and the export mirrors that.
+static void ExpectExportedDots(const std::vector<std::string>& texts, const std::string& dump) {
+  EXPECT_EQ(dump.find("…"), std::string::npos) << dump;
+  int dotted = 0;
+  for (const auto& text : texts) {
+    if (text.size() >= 3 && text.compare(text.size() - 3, 3, "...") == 0) {
+      dotted++;
+    }
+  }
+  EXPECT_GE(dotted, 1) << dump;
+}
+
+/**
+ * Test case: SVG export writes three U+002E when the font the ellipsis takes has no U+2026.
+ */
+PAGX_TEST(PAGXTextEllipsisTest, svg_export_no_ellipsis_glyph) {
+  auto document = pagx::PAGXImporter::FromFile(SamplePath("no_ellipsis_glyph.pagx"));
+  ASSERT_TRUE(document != nullptr);
+  pagx::FontConfig fontConfig = {};
+  fontConfig.registerFont(EmojiFontPath(), 0);
+  fontConfig.addFallbackFont(FontPath(), 0);
+  document->applyLayout(&fontConfig);
+  ASSERT_TRUE(document->errors.empty()) << document->errors.front();
+
+  pagx::SVGExportOptions options = {};
+  options.fontConfig = &fontConfig;
+  auto svg = pagx::SVGExporter::ToSVG(*document, options);
+  ASSERT_FALSE(svg.empty());
+
+  auto texts = ElementTexts(svg, "tspan");
+  auto plain = ElementTexts(svg, "text");
+  texts.insert(texts.end(), plain.begin(), plain.end());
+  ExpectExportedDots(texts, svg);
+}
+
+#ifdef PAG_BUILD_PPT
+/**
+ * Test case: PPT export writes three U+002E when the font the ellipsis takes has no U+2026.
+ */
+PAGX_TEST(PAGXTextEllipsisTest, ppt_export_no_ellipsis_glyph) {
+  auto document = pagx::PAGXImporter::FromFile(SamplePath("no_ellipsis_glyph.pagx"));
+  ASSERT_TRUE(document != nullptr);
+  pagx::FontConfig fontConfig = {};
+  fontConfig.registerFont(EmojiFontPath(), 0);
+  fontConfig.addFallbackFont(FontPath(), 0);
+  document->applyLayout(&fontConfig);
+  ASSERT_TRUE(document->errors.empty()) << document->errors.front();
+
+  pagx::PPTExportOptions options = {};
+  options.fontConfig = &fontConfig;
+  auto data = pagx::PPTExporter::ToData({document.get()}, options);
+  ASSERT_TRUE(data != nullptr);
+
+  std::unordered_map<std::string, std::string> entries = {};
+  std::string error = {};
+  ASSERT_TRUE(ExtractZipEntries(data.get(), &entries, &error)) << error;
+  auto slide = entries.at("ppt/slides/slide1.xml");
+
+  ExpectExportedDots(ElementTexts(slide, "a:t"), slide);
+}
+#endif
+
 }  // namespace pag

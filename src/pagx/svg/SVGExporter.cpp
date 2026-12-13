@@ -2754,7 +2754,7 @@ void SVGWriter::writeTextWithLayout(SVGBuilder& out, const Text* text, const Fil
       lineText = text->text.substr(lineInfo.byteStart, lineInfo.byteEnd - lineInfo.byteStart);
     }
     if (lineInfo.endsWithEllipsis) {
-      lineText += "…";
+      lineText += lineInfo.ellipsisUsesDots ? "..." : "…";
     }
     if (lineText.empty()) {
       continue;
@@ -2799,6 +2799,7 @@ struct SVGLineEntry {
   uint32_t byteStart = 0;
   uint32_t byteEnd = 0;
   bool endsWithEllipsis = false;
+  bool ellipsisUsesDots = false;
 };
 
 }  // namespace
@@ -2841,8 +2842,8 @@ void SVGWriter::writeTextBoxGroup(SVGBuilder& out, const TextBox* textBox,
         if (li.byteStart >= li.byteEnd && !li.endsWithEllipsis) {
           continue;
         }
-        lineEntries.push_back(
-            {i, li.baselineY, li.lineWidth, li.byteStart, li.byteEnd, li.endsWithEllipsis});
+        lineEntries.push_back({i, li.baselineY, li.lineWidth, li.byteStart, li.byteEnd,
+                               li.endsWithEllipsis, li.ellipsisUsesDots});
       }
     }
     if (useLineLayout && lineEntries.empty()) {
@@ -2939,7 +2940,7 @@ void SVGWriter::writeTextBoxGroup(SVGBuilder& out, const TextBox* textBox,
         lineText = run.text->text.substr(entry.byteStart, entry.byteEnd - entry.byteStart);
       }
       if (entry.endsWithEllipsis) {
-        lineText += "…";
+        lineText += entry.ellipsisUsesDots ? "..." : "…";
       }
       if (lineText.empty()) {
         ++i;

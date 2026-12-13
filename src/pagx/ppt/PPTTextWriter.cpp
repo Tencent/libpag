@@ -581,7 +581,7 @@ void PPTWriter::emitNativeTextBody(XMLBuilder& out, const Text* text,
         line = text->text.substr(lineInfo.byteStart, lineInfo.byteEnd - lineInfo.byteStart);
       }
       if (lineInfo.endsWithEllipsis) {
-        line += "…";
+        line += lineInfo.ellipsisUsesDots ? "..." : "…";
       }
       if (!line.empty()) {
         writeParagraphRun(out, line, style);
@@ -1037,7 +1037,7 @@ void PPTWriter::emitTextBoxBody(const std::vector<RichTextRun>& runs,
           fragment = src.substr(entry.byteStart, entry.byteEnd - entry.byteStart);
         }
         if (entry.endsWithEllipsis) {
-          fragment += "…";
+          fragment += entry.ellipsisUsesDots ? "..." : "…";
         }
         emitter.emitRun(fragment, runStyles[entry.runIndex]);
       }
@@ -1209,7 +1209,8 @@ void PPTWriter::writeTextBoxGroup(XMLBuilder& out, const Group* textBox,
       if (li.byteStart >= li.byteEnd && !li.endsWithEllipsis) {
         continue;
       }
-      lineEntries.push_back({i, li.baselineY, li.byteStart, li.byteEnd, li.endsWithEllipsis});
+      lineEntries.push_back(
+          {i, li.baselineY, li.byteStart, li.byteEnd, li.endsWithEllipsis, li.ellipsisUsesDots});
     }
   }
   if (useLineLayout && lineEntries.empty()) {
