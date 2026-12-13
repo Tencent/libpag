@@ -486,6 +486,7 @@ destinationBytesPerImage:width * height * 4];
   // this case starts with instead of the totals of the process.
   NSInteger createdBefore = [PAGXRenderTarget createdDeviceCount];
   NSInteger attachedBefore = [PAGXRenderTarget attachedWindowCount];
+  CFTimeInterval start = CACurrentMediaTime();
   for (int i = 0; i < total; i++) {
     BOOL small = i < smallCount;
     auto layer = [self makeLayer:small ? CGSizeMake(22, 22) : CGSizeMake(375, 200)];
@@ -501,6 +502,8 @@ destinationBytesPerImage:width * height * 4];
     [expectations addObject:firstFrame];
   }
   [self waitForExpectations:expectations timeout:30];
+  NSLog(@"PAGX shared device: every window drew its first frame after %.1f ms.",
+        (CACurrentMediaTime() - start) * 1000);
   XCTAssertLessThanOrEqual([PAGXRenderTarget createdDeviceCount] - createdBefore,
                             static_cast<NSInteger>(1), @"More than one shared device was created.");
   XCTAssertEqual([PAGXRenderTarget attachedWindowCount] - attachedBefore,
@@ -526,6 +529,70 @@ destinationBytesPerImage:width * height * 4];
   }
   [PAGXRenderTarget trimMemory];
   [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.2]];
+}
+
+/**
+ * Records how long one full-screen scene takes from creating its render target and attaching the
+ * window to the first frame. The scene is loaded before the measurement starts, and the first run
+ * includes creating the shared device.
+ */
+- (void)testPerfFirstFrame {
+  auto scene = [self loadSceneNamed:@"full_screen" width:375 height:667];
+  XCTAssertNotNil(scene);
+  const int runs = 5;
+  NSMutableArray<NSNumber*>* durations = [NSMutableArray arrayWithCapacity:runs];
+  for (int i = 0; i < runs; i++) {
+    auto layer = [self makeLayer:CGSizeMake(375, 667)];
+    auto firstFrame = [self expectationWithDescription:@"first frame"];
+    CFTimeInterval start = CACurrentMediaTime();
+    auto target = [[PAGXRenderTarget alloc] initWithScene:scene];
+    XCTAssertNotNil(target);
+    [target setFirstFrameHandler:^{
+      [firstFrame fulfill];
+    }];
+    [target attachMetalLayer:layer];
+    [self waitForExpectations:@[firstFrame] timeout:10];
+    [durations addObject:@((CACurrentMediaTime() - start) * 1000)];
+    [target releaseTarget];
+  }
+  NSArray<NSNumber*>* sorted = [durations sortedArrayUsingSelector:@selector(compare:)];
+  NSMutableString* message =
+      [NSMutableString stringWithString:@"PAGX perf: first frame of a 375x667 scene took"];
+  for (NSNumber* duration in durations) {
+    [message appendFormat:@" %.2f ms", duration.doubleValue];
+  }
+  [message appendFormat:@", median %.2f ms.", sorted[runs / 2].doubleValue];
+  NSLog(@"%@", message);
+}
+
+/**
+ * Records the frame time of one full-screen scene that keeps playing: the frames drawn into the
+ * window during two seconds after a half-second warm-up.
+ */
+- (void)testPerfSteadyFrame {
+  auto scene = [self loadSceneNamed:@"full_screen" width:375 height:667];
+  XCTAssertNotNil(scene);
+  auto layer = [self makeLayer:CGSizeMake(375, 667)];
+  auto firstFrame = [self expectationWithDescription:@"first frame"];
+  auto target = [[PAGXRenderTarget alloc] initWithScene:scene];
+  XCTAssertNotNil(target);
+  [target setFirstFrameHandler:^{
+    [firstFrame fulfill];
+  }];
+  [target attachMetalLayer:layer];
+  [self waitForExpectations:@[firstFrame] timeout:10];
+  [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.5]];
+  NSInteger startCount = target.drawCount;
+  CFTimeInterval start = CACurrentMediaTime();
+  [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:2.0]];
+  CFTimeInterval elapsedMs = (CACurrentMediaTime() - start) * 1000;
+  NSInteger frames = target.drawCount - startCount;
+  XCTAssertGreaterThan(frames, 0, @"The target stopped drawing frames.");
+  NSLog(@"PAGX perf: %ld frames in %.1f ms, %.2f ms per frame.", static_cast<long>(frames),
+        elapsedMs, elapsedMs / frames);
+  [self waitForDrawable:layer width:375];
+  [self assertPixels:[self readPixels:layer] width:375 x:100 y:80 r:45 g:108 b:223 a:255];
+  [target releaseTarget];
 }
 
 - (void)testWindowDraw {

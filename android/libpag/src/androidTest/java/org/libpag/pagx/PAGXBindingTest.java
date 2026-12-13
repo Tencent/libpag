@@ -55,8 +55,11 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class PAGXBindingTest {
     private static final String SAMPLE = "binding.pagx";
     private static final String HIDDEN_FRAMES = "hidden_frames.pagx";
+    private static final String FULL_SCREEN = "full_screen.pagx";
     private static final int WIDTH = 160;
     private static final int HEIGHT = 160;
+    private static final int FULL_WIDTH = 375;
+    private static final int FULL_HEIGHT = 667;
 
     @BeforeClass
     public static void registerFont() {
@@ -394,6 +397,7 @@ public class PAGXBindingTest {
             final CountDownLatch firstFrames = new CountDownLatch(total);
             int[] beforeStats = PAGXRenderTarget.deviceStats();
             long pssBefore = currentPssKb();
+            long startNanos = System.nanoTime();
             for (int i = 0; i < total; i++) {
                 boolean small = i < smallCount;
                 int width = small ? 22 : 375;
@@ -416,6 +420,8 @@ public class PAGXBindingTest {
             }
             assertTrue("Not every window drew a first frame.",
                 firstFrames.await(30, TimeUnit.SECONDS));
+            System.out.println("PAGX shared device: every window drew its first frame after " +
+                ((System.nanoTime() - startNanos) / 1000000) + " ms.");
 
             int[] stats = PAGXRenderTarget.deviceStats();
             assertTrue("More than one shared device was created.", stats[0] - beforeStats[0] <= 1);
@@ -450,6 +456,108 @@ public class PAGXBindingTest {
                 }
             }
             scenario.close();
+        }
+    }
+
+    /**
+     * Records how long one full-screen scene takes from creating its render target and attaching
+     * the window to the first frame. The scene is loaded before the measurement starts, and the
+     * first run includes creating the shared device.
+     */
+    @Test
+    public void perf_first_frame() throws Exception {
+        PAGXScene scene = loadSampleNamed(FULL_SCREEN, FULL_WIDTH, FULL_HEIGHT);
+        try (ActivityScenario<PAGXTestActivity> scenario =
+                 ActivityScenario.launch(PAGXTestActivity.class)) {
+            final int runs = 5;
+            long[] durations = new long[runs];
+            for (int i = 0; i < runs; i++) {
+                final CountDownLatch surfaceAvailable = new CountDownLatch(1);
+                final SurfaceTexture[] textureHolder = new SurfaceTexture[1];
+                TextureView textureView = addTextureView(scenario, FULL_WIDTH, FULL_HEIGHT,
+                    surfaceAvailable, textureHolder);
+                assertTrue("SurfaceTexture is not available.",
+                    surfaceAvailable.await(5, TimeUnit.SECONDS));
+                final CountDownLatch firstFrame = new CountDownLatch(1);
+                long start = System.nanoTime();
+                PAGXRenderTarget target = new PAGXRenderTarget(scene);
+                try {
+                    target.setFirstFrameListener(new Runnable() {
+                        @Override
+                        public void run() {
+                            firstFrame.countDown();
+                        }
+                    });
+                    target.attachSurfaceTexture(textureHolder[0], FULL_WIDTH, FULL_HEIGHT);
+                    assertTrue("The first window frame was not drawn.",
+                        firstFrame.await(10, TimeUnit.SECONDS));
+                    durations[i] = (System.nanoTime() - start) / 1000;
+                } finally {
+                    target.detachSurface();
+                    target.release();
+                    removeTextureView(scenario, textureView);
+                }
+            }
+            StringBuilder message = new StringBuilder("PAGX perf: first frame of a " + FULL_WIDTH +
+                "x" + FULL_HEIGHT + " scene took");
+            for (long duration : durations) {
+                message.append(' ').append(duration / 1000.0).append(" ms");
+            }
+            long[] sorted = durations.clone();
+            Arrays.sort(sorted);
+            message.append(", median ").append(sorted[runs / 2] / 1000.0).append(" ms.");
+            System.out.println(message);
+        } finally {
+            scene.release();
+        }
+    }
+
+    /**
+     * Records the frame time of one full-screen scene that keeps playing: the frames drawn into the
+     * window during two seconds after a half-second warm-up.
+     */
+    @Test
+    public void perf_steady_frame() throws Exception {
+        PAGXScene scene = loadSampleNamed(FULL_SCREEN, FULL_WIDTH, FULL_HEIGHT);
+        try (ActivityScenario<PAGXTestActivity> scenario =
+                 ActivityScenario.launch(PAGXTestActivity.class)) {
+            final CountDownLatch surfaceAvailable = new CountDownLatch(1);
+            final SurfaceTexture[] textureHolder = new SurfaceTexture[1];
+            TextureView textureView = addTextureView(scenario, FULL_WIDTH, FULL_HEIGHT,
+                surfaceAvailable, textureHolder);
+            assertTrue("SurfaceTexture is not available.",
+                surfaceAvailable.await(5, TimeUnit.SECONDS));
+            PAGXRenderTarget target = new PAGXRenderTarget(scene);
+            try {
+                final CountDownLatch firstFrame = new CountDownLatch(1);
+                target.setFirstFrameListener(new Runnable() {
+                    @Override
+                    public void run() {
+                        firstFrame.countDown();
+                    }
+                });
+                target.attachSurfaceTexture(textureHolder[0], FULL_WIDTH, FULL_HEIGHT);
+                assertTrue("The first window frame was not drawn.",
+                    firstFrame.await(10, TimeUnit.SECONDS));
+                Thread.sleep(500);
+                int startCount = target.drawnFrameCount();
+                long start = System.nanoTime();
+                Thread.sleep(2000);
+                double elapsedMs = (System.nanoTime() - start) / 1000000.0;
+                int frames = target.drawnFrameCount() - startCount;
+                assertTrue("The target stopped drawing frames.", frames > 0);
+                System.out.println("PAGX perf: " + frames + " frames in " + elapsedMs +
+                    " ms, " + (elapsedMs / frames) + " ms per frame.");
+                Bitmap content = awaitContent(textureView, FULL_WIDTH, FULL_HEIGHT);
+                assertNotNull(content);
+                assertEquals(0xFF2D6CDF, content.getPixel(100, 80));
+            } finally {
+                target.detachSurface();
+                target.release();
+                removeTextureView(scenario, textureView);
+            }
+        } finally {
+            scene.release();
         }
     }
 

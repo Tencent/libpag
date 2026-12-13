@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- A full-screen scene with a looping default timeline for the performance cases: the square
+     travels along x and returns, so a target that plays it keeps drawing frames. -->
+<pagx width="375" height="667">
+  <Layer id="background" width="375" height="667">
+    <Rectangle width="375" height="667"/>
+    <Fill color="#FFFFFF"/>
+  </Layer>
+  <Layer id="banner" width="375" height="200">
+    <Rectangle width="375" height="200"/>
+    <Fill color="#2D6CDF"/>
+  </Layer>
+  <Layer id="card" left="24" top="232" width="327" height="120">
+    <Rectangle width="327" height="120"/>
+    <Fill color="#F2F2F2"/>
+  </Layer>
+  <Layer id="mover" top="400" width="60" height="60">
+    <Rectangle width="60" height="60"/>
+    <Fill color="#FF3B30"/>
+  </Layer>
+  <Animations>
+    <Animation id="slide" duration="600" frameRate="60" loop="loop">
+      <Object target="mover">
+        <Channel name="x" type="float">
+          <Key time="0" value="0" interpolation="linear"/>
+          <Key time="300" value="315"/>
+          <Key time="600" value="0"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+</pagx>

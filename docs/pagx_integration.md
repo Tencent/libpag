@@ -82,6 +82,18 @@ out HarfBuzz, which the option turns on. The Android `.so` files are stripped.
 | `libpag-pagx-compose` AAR | — | 63.8 KiB | — |
 | `PAGXSwiftUI` object file (arm64) | — | 250.8 KiB | — |
 
+## Performance baseline
+
+The SDK records four numbers in its own test suites and enforces no threshold on them. Run the
+suites on the device you want to measure.
+
+| Metric | Where it is recorded |
+|---|---|
+| First frame of one 375×667 scene | `PAGXBindingTest.perf_first_frame` (Android) and `PAGXBindingTests.testPerfFirstFrame` (iOS): the time from creating the render target and attaching its window to the first-frame callback, with the asset already loaded. Five runs are logged with their median, and the first run includes creating the shared GPU device. |
+| Steady frame time | `perf_steady_frame` / `testPerfSteadyFrame`: the frames drawn into the window during two seconds after a half-second warm-up, and the average time per frame. |
+| Memory added per window | `shared_device_many_views` / `testSharedDeviceManyViews`: the growth of the process footprint (iOS) or PSS (Android) on a page with 50 small and 5 wide windows, divided by the window count. |
+| First frame of that page | the same case: the time from creating the first window to the last first-frame callback. |
+
 ## Building from source
 
 - Android: `cd android && ./gradlew :libpag:assembleRelease` builds the core AAR, and
