@@ -614,6 +614,11 @@ elseif (IOS)
         configure_file(src/platform/ios/libpag.h.in ${CMAKE_CURRENT_BINARY_DIR}/ios/libpag.h @ONLY)
         file(GLOB_RECURSE PLATFORM_FILES src/platform/ios/*.* src/platform/cocoa/*.*)
         list(FILTER PLATFORM_FILES EXCLUDE REGEX "${PAG_APPLE_EXCLUDED_BACKEND_REGEX}|\\.h\\.in$")
+        # The PAGX platform bindings are compiled only when PAGX is enabled. Their sources are not
+        # all guarded by the macro, so an OFF build would fail to compile or link them.
+        if (NOT PAG_BUILD_PAGX)
+            list(FILTER PLATFORM_FILES EXCLUDE REGEX "src/platform/(ios|cocoa)/pagx/")
+        endif ()
         list(APPEND PLATFORM_FILES ${CMAKE_CURRENT_BINARY_DIR}/ios/libpag.h)
         list(APPEND PAG_FILES ${PLATFORM_FILES})
         # The cocoa layer is compiled under manual reference counting, where the __weak zeroing
@@ -726,6 +731,11 @@ elseif (ANDROID)
         find_library(EGL_LIB EGL)
         list(APPEND PAG_SHARED_LIBS ${EGL_LIB})
         file(GLOB_RECURSE PLATFORM_FILES src/platform/android/*.*)
+        # The PAGX platform bindings are compiled only when PAGX is enabled. Their sources are not
+        # all guarded by the macro, so an OFF build would fail to compile or link them.
+        if (NOT PAG_BUILD_PAGX)
+            list(FILTER PLATFORM_FILES EXCLUDE REGEX "src/platform/android/pagx/")
+        endif ()
         list(APPEND PAG_FILES ${PLATFORM_FILES})
     endif ()
 elseif (WIN32)
