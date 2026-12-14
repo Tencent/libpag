@@ -27,7 +27,6 @@
 #include "tgfx/core/ImageBuffer.h"
 
 namespace pag {
-
 enum class SequenceReadStatus {
   Pending,
   // Buffer preparation completed. Final delivery must be checked through the associated FrameRead.
