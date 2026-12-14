@@ -1015,6 +1015,86 @@ PAGXTheme* ThemeForTraits(UITraitCollection* traits) {
   }
 }
 
+- (void)testDegradeTargetCreationFailed {
+  [PAGXRenderTarget testSetForceTargetCreationFailure:YES];
+  @try {
+    PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, RolesWidth, RolesHeight)];
+    view.contentScaleFactor = 1;
+    NSMutableArray<NSString*>* errors = [NSMutableArray array];
+    NSMutableArray<NSString*>* tapped = [NSMutableArray array];
+    __block BOOL firstFrameDelivered = NO;
+    view.onError = ^(NSInteger code, NSString* message) {
+      [errors addObject:[NSString stringWithFormat:@"%ld:%@", (long)code, message]];
+    };
+    view.onFirstFrame = ^{
+      firstFrameDelivered = YES;
+    };
+    view.onHotspot = ^(NSString* hotspotId) {
+      [tapped addObject:hotspotId];
+    };
+    view.spec = [self declaredRectSpec];
+    [self.hostView addSubview:view];
+    [view layoutIfNeeded];
+
+    NSString* reported = [self awaitErrorIn:errors containing:@"render target"];
+    XCTAssertNotNil(reported, @"The failed render target was not reported.");
+    XCTAssertTrue([reported hasPrefix:@"1:"], @"Unexpected error: %@", reported);
+    XCTAssertFalse(firstFrameDelivered, @"The degraded view drew a first frame.");
+    BOOL sawFallback = NO;
+    for (UIView* subview in view.subviews) {
+      if ([subview isKindOfClass:[UIImageView class]]) {
+        sawFallback = YES;
+        XCTAssertFalse(subview.hidden, @"The fallback image is not visible.");
+      }
+    }
+    XCTAssertTrue(sawFallback, @"The view has no fallback image.");
+
+    XCTAssertTrue([view testTouchBeganAtPoint:CGPointMake(50, 160) timestamp:0]);
+    XCTAssertTrue([view testTouchEndedAtPoint:CGPointMake(50, 160) timestamp:0.03]);
+    XCTAssertTrue([view testTouchBeganAtPoint:CGPointMake(260, 160) timestamp:0]);
+    XCTAssertTrue([view testTouchEndedAtPoint:CGPointMake(260, 160) timestamp:0.03]);
+    XCTAssertFalse([view testTouchBeganAtPoint:CGPointMake(ClaimCenterX, ClaimCenterY) timestamp:0]);
+    XCTAssertEqualObjects((@[ @"hs_claimCoupon", @"hs_openDetail" ]), tapped);
+
+    NSArray<id>* elements = [self awaitHotspotIds:@[ @"hs_claimCoupon", @"hs_openDetail" ] inView:view];
+    XCTAssertEqual(2, elements.count);
+    [self assertElement:elements[0] frame:CGRectMake(20, 140, 60, 40)];
+    [self assertElement:elements[1] frame:CGRectMake(200, 140, 120, 40)];
+  } @finally {
+    [PAGXRenderTarget testSetForceTargetCreationFailure:NO];
+  }
+}
+
+- (void)testDegradeSnapshotShowsFallback {
+  UIImage* fallback = [self imageNamed:@"basic"];
+  XCTAssertNotNil(fallback);
+  [PAGXRenderTarget testSetForceGPUUnavailable:YES];
+  @try {
+    PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, RolesWidth, RolesHeight)];
+    view.contentScaleFactor = 1;
+    NSMutableArray<NSString*>* errors = [NSMutableArray array];
+    view.onError = ^(NSInteger code, NSString* message) {
+      [errors addObject:[NSString stringWithFormat:@"%ld:%@", (long)code, message]];
+    };
+    view.spec = [self mismatchedFallbackSpec];
+    [self.hostView addSubview:view];
+    [view layoutIfNeeded];
+    XCTAssertNotNil([self awaitErrorIn:errors containing:@"3:"], @"The GPU failure was not reported.");
+
+    // The island itself still renders offscreen, so the snapshot has to hold the fallback image the
+    // degraded view shows on screen instead of the scene.
+    UIImage* snapshot = [view snapshotFull:NO];
+    XCTAssertNotNil(snapshot);
+    NSData* expected = [self rgbaFromImage:fallback size:CGSizeMake(RolesWidth, RolesHeight)];
+    NSData* actual = [self rgbaFromImage:snapshot size:CGSizeMake(RolesWidth, RolesHeight)];
+    XCTAssertNotNil(expected);
+    XCTAssertNotNil(actual);
+    [self assertPixels:expected closeTo:actual];
+  } @finally {
+    [PAGXRenderTarget testSetForceGPUUnavailable:NO];
+  }
+}
+
 - (void)testFirstFrameRedelivery {
   PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, BasicWidth, BasicHeight)];
   view.contentScaleFactor = 1;
@@ -2455,6 +2535,25 @@ PAGXTheme* ThemeForTraits(UITraitCollection* traits) {
                                   scroll:PAGXScrollNone
                                 requires:[NSSet set]
                                 hotspots:@[ claim, detail ]
+                                   slots:@[]
+                             themeFields:@{}
+  ];
+}
+
+- (PAGXSpec*)mismatchedFallbackSpec {
+  // The fallback image is the one of another island on purpose, so a snapshot that still renders
+  // the scene cannot pass for the fallback image.
+  PAGXFallbackSlice* slice =
+      [[PAGXFallbackSlice alloc] initWithResource:@"basic.png"
+                                             rect:CGRectMake(0, 0, RolesWidth, RolesHeight)];
+  return [[PAGXSpec alloc] initWithAsset:@"hotspots.pag"
+                            subdirectory:nil
+                                  bundle:[NSBundle bundleForClass:[PAGXViewTests class]]
+                                fallback:@[ slice ]
+                                    size:CGSizeMake(RolesWidth, RolesHeight)
+                                  scroll:PAGXScrollNone
+                                requires:[NSSet set]
+                                hotspots:@[]
                                    slots:@[]
                              themeFields:@{}
   ];

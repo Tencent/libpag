@@ -18,6 +18,7 @@
 
 #include <android/bitmap.h>
 #include <android/native_window_jni.h>
+#include <atomic>
 #include "../JNIHelper.h"
 #include "PAGXJNI.h"
 #include "PAGXRuntime.h"
@@ -28,6 +29,10 @@
 #include "tgfx/gpu/Context.h"
 #include "tgfx/gpu/GPU.h"
 #include "tgfx/gpu/opengl/egl/EGLDevice.h"
+
+namespace {
+std::atomic<bool> testForceTargetCreationFailure{false};
+}
 
 namespace pagx {
 
@@ -160,6 +165,9 @@ extern "C" {
 
 PAG_API jlong JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeCreate(JNIEnv*, jclass,
                                                                          jlong sceneContext) {
+  if (testForceTargetCreationFailure.load()) {
+    return 0;
+  }
   auto sceneHandle = reinterpret_cast<pagx::PAGXSceneHandle*>(sceneContext);
   if (sceneHandle == nullptr || sceneHandle->scene == nullptr) {
     return 0;
@@ -205,6 +213,11 @@ PAG_API jboolean JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeReattachSur
 PAG_API void JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeSetTestForceDeviceFailure(
     JNIEnv*, jclass, jboolean force) {
   pagx::PAGXRuntime::Get().setTestForceDeviceFailure(force == JNI_TRUE);
+}
+
+PAG_API void JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeSetTestForceTargetCreationFailure(
+    JNIEnv*, jclass, jboolean force) {
+  testForceTargetCreationFailure.store(force == JNI_TRUE);
 }
 
 PAG_API void JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeReleaseWindowSurface(

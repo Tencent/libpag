@@ -2246,17 +2246,39 @@ static NSNumber* _testFreezeProgress = nil;
   // view in pixels, the content offset moves it by the same amount in pixels, and the renderer
   // keeps the size in points so that the image scales like the layer it was drawn from.
   CGFloat screenScale = self.contentScaleFactor;
-  UIImage* image =
-      [[self queryTarget] snapshotWithSize:CGSizeMake(width * screenScale, height * screenScale)
-                                      zoom:_displayZoom
-                                   offsetX:0
-                                   offsetY:static_cast<float>(-contentTop * screenScale)];
+  // A degraded view shows the fallback image on screen, so its snapshot holds the same image and
+  // does not render the island offscreen.
+  BOOL degraded = _degraded;
+  UIImage* image = nil;
+  if (!degraded) {
+    image =
+        [[self queryTarget] snapshotWithSize:CGSizeMake(width * screenScale, height * screenScale)
+                                        zoom:_displayZoom
+                                     offsetX:0
+                                     offsetY:static_cast<float>(-contentTop * screenScale)];
+  }
+  NSArray* fallbackImages = _fallbackImages;
   UIGraphicsImageRendererFormat* format = [UIGraphicsImageRendererFormat defaultFormat];
   format.scale = screenScale;
   UIGraphicsImageRenderer* renderer =
       [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(width, height) format:format];
   return [renderer imageWithActions:^(UIGraphicsImageRendererContext* context) {
-    [image drawInRect:CGRectMake(0, 0, width, height)];
+    if (degraded && spec != nil && spec.size.width > 0) {
+      CGFloat scale = width / spec.size.width;
+      for (NSUInteger index = 0; index < spec.fallback.count && index < fallbackImages.count;
+           index++) {
+        id candidate = fallbackImages[index];
+        if (candidate == [NSNull null]) {
+          continue;
+        }
+        CGRect rect = spec.fallback[index].rect;
+        [(UIImage*)candidate
+            drawInRect:CGRectMake(rect.origin.x * scale, rect.origin.y * scale - contentTop,
+                                  rect.size.width * scale, rect.size.height * scale)];
+      }
+    } else if (image != nil) {
+      [image drawInRect:CGRectMake(0, 0, width, height)];
+    }
     for (UIView* view in self.slotViews.allValues) {
       if (view.hidden) {
         continue;

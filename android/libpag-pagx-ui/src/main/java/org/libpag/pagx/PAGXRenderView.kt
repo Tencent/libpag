@@ -793,8 +793,43 @@ open class PAGXRenderView : ViewGroup {
      * Renders the island offscreen at the given size and content offset, in pixels.
      */
     protected fun snapshotTarget(width: Int, height: Int, contentTop: Int): Bitmap {
+        // A degraded view shows the fallback image on screen, so its snapshot holds the same image
+        // and does not render the island offscreen.
+        if (degraded) {
+            return fallbackSnapshot(width, height, contentTop)
+        }
         return driverTarget()?.snapshot(width, height, displayZoom, 0f, -contentTop.toFloat())
             ?: Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+    }
+
+    /**
+     * Draws the fallback image of a degraded view into a bitmap of the given size, the way the
+     * covers of the strips draw it.
+     */
+    private fun fallbackSnapshot(width: Int, height: Int, contentTop: Int): Bitmap {
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val spec = this.spec ?: return bitmap
+        if (spec.size.width <= 0) {
+            return bitmap
+        }
+        val canvas = Canvas(bitmap)
+        val pointScale = width / spec.size.width
+        for (index in spec.fallback.indices) {
+            val image = fallbackBitmaps.getOrNull(index) ?: continue
+            val slice = spec.fallback[index]
+            canvas.drawBitmap(
+                image,
+                null,
+                RectF(
+                    slice.x * pointScale,
+                    slice.y * pointScale - contentTop,
+                    (slice.x + slice.width) * pointScale,
+                    (slice.y + slice.height) * pointScale - contentTop
+                ),
+                null
+            )
+        }
+        return bitmap
     }
 
     /**

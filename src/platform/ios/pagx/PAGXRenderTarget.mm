@@ -38,6 +38,8 @@
 #include "pagx/runtime/PlaybackController.h"
 #include "pagx/runtime/SlotVisibilityTracker.h"
 
+static std::atomic<bool> testForceTargetCreationFailure{false};
+
 #ifdef TGFX_USE_METAL
 #include "platform/cocoa/pagx/MetalLayerDrawable.h"
 #include "tgfx/gpu/metal/MetalDevice.h"
@@ -173,6 +175,9 @@ NSArray<PAGXRenderTarget*>* AllTargetsSnapshot() {
 - (nullable instancetype)initWithScene:(PAGXScene*)scene {
   self = [super init];
   if (self != nil) {
+    if (testForceTargetCreationFailure.load()) {
+      return nil;
+    }
     auto pagScene = [scene pagScene];
     if (pagScene == nullptr) {
       return nil;
@@ -757,6 +762,10 @@ NSArray<PAGXRenderTarget*>* AllTargetsSnapshot() {
 
 + (void)testSetForceGPUUnavailable:(BOOL)force {
   pagx::PAGXRuntime::Get().setTestForceDeviceFailure(force);
+}
+
++ (void)testSetForceTargetCreationFailure:(BOOL)force {
+  testForceTargetCreationFailure.store(force);
 }
 
 - (void)setDrawHandler:(nullable void (^)(void))handler {

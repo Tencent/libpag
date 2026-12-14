@@ -91,6 +91,14 @@ public final class PAGXRenderTarget {
     }
 
     /**
+     * Makes every target fail to be created from now on, so that a test can check how a view
+     * reports a render target that could not be created. Only for verification.
+     */
+    static void setTestForceTargetCreationFailure(boolean force) {
+        nativeSetTestForceTargetCreationFailure(force);
+    }
+
+    /**
      * Attaches a SurfaceTexture as the window the target draws into. The texture must already be
      * attached to a GL context. The size is applied to the texture's default buffer before the
      * first frame and cannot be changed here afterwards; call {@link #resize(int, int)} for that.
@@ -680,6 +688,8 @@ public final class PAGXRenderTarget {
                                                         int width, int height);
 
     private static native void nativeSetTestForceDeviceFailure(boolean force);
+
+    private static native void nativeSetTestForceTargetCreationFailure(boolean force);
 
     private static native void nativeReleaseWindowSurface(long nativeContext);
 

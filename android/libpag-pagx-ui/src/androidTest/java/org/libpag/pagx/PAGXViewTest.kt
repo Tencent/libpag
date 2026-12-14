@@ -838,6 +838,92 @@ class PAGXViewTest {
     }
 
     @Test
+    fun degrade_target_creation_failed() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val errors = ArrayList<String>()
+        val tapped = ArrayList<String>()
+        var firstFrameDelivered = false
+        PAGXRenderTarget.setTestForceTargetCreationFailure(true)
+        try {
+            ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+                var view: PAGXView? = null
+                scenario.onActivity { activity ->
+                    val pagxView = PAGXView(viewContext)
+                    pagxView.setOnErrorListener { code, message -> errors.add("$code:$message") }
+                    pagxView.setOnFirstFrameListener { firstFrameDelivered = true }
+                    pagxView.setOnHotspotListener { id -> tapped.add(id) }
+                    pagxView.setSpec(declaredRectSpec())
+                    activity.content.addView(
+                        pagxView,
+                        FrameLayout.LayoutParams(ROLES_WIDTH, ROLES_HEIGHT)
+                    )
+                    view = pagxView
+                }
+                assertEquals(
+                    listOf(PAGXError.LOAD_FAILED),
+                    awaitErrors(errors, 1).map { it.substringBefore(":").toInt() }
+                )
+                assertTrue("The error does not name the render target.", errors[0].contains("render target"))
+                assertFalse("The degraded view drew a first frame.", firstFrameDelivered)
+                scenario.onActivity {
+                    assertFallbackVisible(view!!)
+                }
+                instrumentation.runOnMainSync {
+                    val pagxView = view!!
+                    tap(pagxView, 50f, 160f)
+                    tap(pagxView, 260f, 160f)
+                    tap(pagxView, CLAIM_CENTER_X, CLAIM_CENTER_Y)
+                }
+                assertEquals(
+                    listOf("hs_claimCoupon", "hs_openDetail"),
+                    awaitTapped(tapped, listOf("hs_claimCoupon", "hs_openDetail"))
+                )
+                val nodes = awaitHotspotNodes(view!!, listOf("hs_claimCoupon", "hs_openDetail"))
+                assertNodeRect(nodes[0], 20f, 140f, 60f, 40f)
+                assertNodeRect(nodes[1], 200f, 140f, 120f, 40f)
+            }
+        } finally {
+            PAGXRenderTarget.setTestForceTargetCreationFailure(false)
+        }
+    }
+
+    @Test
+    fun degrade_snapshot_shows_fallback() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val fallback = viewContext.assets.open("basic.png").use { BitmapFactory.decodeStream(it) }
+        val errors = ArrayList<String>()
+        PAGXRenderTarget.setTestForceGPUUnavailable(true)
+        try {
+            ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+                var view: PAGXView? = null
+                scenario.onActivity { activity ->
+                    val pagxView = PAGXView(viewContext)
+                    pagxView.setOnErrorListener { code, message -> errors.add("$code:$message") }
+                    pagxView.setSpec(mismatchedFallbackSpec())
+                    activity.content.addView(
+                        pagxView,
+                        FrameLayout.LayoutParams(ROLES_WIDTH, ROLES_HEIGHT)
+                    )
+                    view = pagxView
+                }
+                assertEquals(
+                    listOf(PAGXError.GPU_UNAVAILABLE),
+                    awaitErrors(errors, 1).map { it.substringBefore(":").toInt() }
+                )
+                // The island itself still renders offscreen, so the snapshot has to hold the
+                // fallback image the degraded view shows on screen instead of the scene.
+                val snapshotHolder = arrayOfNulls<Bitmap>(1)
+                instrumentation.runOnMainSync { snapshotHolder[0] = view!!.snapshot() }
+                assertBitmapsClose(fallback, snapshotHolder[0]!!)
+            }
+        } finally {
+            PAGXRenderTarget.setTestForceGPUUnavailable(false)
+        }
+    }
+
+    @Test
     fun first_frame_redelivery() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val viewContext = instrumentation.context
@@ -3232,6 +3318,18 @@ class PAGXViewTest {
                 PAGXHotspotRect("hs_claimCoupon", 20f, 140f, 60f, 40f, "Claim"),
                 PAGXHotspotRect("hs_openDetail", 200f, 140f, 120f, 40f)
             )
+        )
+    }
+
+    private fun mismatchedFallbackSpec(): PAGXSpec {
+        // The fallback image is the one of another island on purpose, so a snapshot that still
+        // renders the scene cannot pass for the fallback image.
+        return PAGXSpec(
+            asset = "hotspots.pag",
+            fallback = listOf(
+                PAGXFallbackSlice("basic.png", 0f, 0f, ROLES_WIDTH.toFloat(), ROLES_HEIGHT.toFloat())
+            ),
+            size = PAGXSize(ROLES_WIDTH.toFloat(), ROLES_HEIGHT.toFloat())
         )
     }
 

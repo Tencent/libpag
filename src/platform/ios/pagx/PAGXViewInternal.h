@@ -103,6 +103,12 @@ NS_ASSUME_NONNULL_BEGIN
  */
 + (void)testSetForceGPUUnavailable:(BOOL)force;
 
+/**
+ * Makes every target fail to be created from now on, so that a test can check how a view reports
+ * a render target that could not be created.
+ */
++ (void)testSetForceTargetCreationFailure:(BOOL)force;
+
 @end
 
 /**
