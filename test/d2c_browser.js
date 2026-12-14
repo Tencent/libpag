@@ -221,6 +221,58 @@ async function visibilityLayout(browser, cli, out) {
   }
 }
 
+async function visibilityPixels(browser, cli, out) {
+  const src = path.join(out, 'coverage.pagx');
+  const square = (id, x, attrs = '', radius = 0, effects = '') =>
+    `<Layer id="${id}" includeInLayout="false" x="${x}" y="48" width="40" height="40" ${attrs}>
+      <Rectangle position="20,20" size="40,40" roundness="${radius}"/>
+      <Fill color="${id.startsWith('under') ? '#FF0000' : '#123456'}"/>${effects}</Layer>`;
+  fs.writeFileSync(src, `<pagx width="320" height="100">
+    <Layer width="320" height="100" data-node-type="15" layout="horizontal" gap="4">
+      <Layer id="hidden" width="20" height="20" visible="false"><Text text="Hidden"/></Layer>
+      <Layer id="zero" width="30" height="20" alpha="0"><Text text="Invisible"/></Layer>
+      <Layer id="visible" width="48" height="20"><Text text="Visible"/></Layer>
+      ${square('underSolid', 0)}${square('solid', 0)}
+      ${square('underRound', 56)}${square('round', 56, '', 16)}
+      ${square('underAlpha', 112)}${square('alpha', 112, 'alpha="0.5"')}
+      ${square('underMask', 168)}${square('mask', 168, 'visible="false"', 12)}
+      ${square('masked', 168, 'mask="@mask"')}
+      ${square('underBlur', 224)}${square('blur', 224, '', 0, '<BackgroundBlurStyle blurX="8" blurY="8"/>')}
+      ${square('overBlur', 224)}
+    </Layer></pagx>`);
+  const shots = [];
+  for (const cull of [false, true]) {
+    const dst = path.join(out, cull ? 'pruned.html' : 'unpruned.html');
+    execFileSync(cli, ['export', '--html-profile', 'd2c', '--html-fit', 'none',
+      '--input', src, '--output', dst, ...(cull ? [] : ['--html-no-cull'])]);
+    const page = await openPage(browser, dst, 320);
+    try {
+      const state = await page.evaluate(() => {
+        const root = document.querySelector('.page');
+        const defs = document.querySelector('template[data-pagx-source-map]').content;
+        const ids = ['hidden', 'zero', 'underSolid', 'underRound', 'underAlpha', 'underMask', 'underBlur'];
+        const records = ids.map(id => defs.querySelector('[data-node-id="' + id + '"]').dataset);
+        return {
+          omitted: records.map(d => d.pagxOmitted || null),
+          live: records.map(d => Boolean(root.querySelector('[data-node-id="' + d.nodeId +
+            '"],[data-pagx-source-ref="' + d.pagxSourceDef + '"]'))),
+          text: root.textContent.trim(),
+          left: root.querySelector('[data-node-id="visible"]').getBoundingClientRect().left -
+            root.getBoundingClientRect().left,
+          slots: [...root.querySelectorAll(':scope > [aria-hidden="true"]')].map(e => e.offsetWidth),
+        };
+      });
+      assert.deepEqual(state.omitted, ['hidden', 'zero-opacity', cull ? 'covered' : null, null, null, null, null]);
+      assert.deepEqual(state.live, [false, false, !cull, true, true, true, true]);
+      assert.deepEqual(state.slots, [20, 30]);
+      assert.equal(state.left, 58);
+      assert.equal(state.text, 'Visible');
+      shots.push(Buffer.from(await page.screenshot({ clip: { x: 0, y: 0, width: 320, height: 100 } })));
+    } finally { await page.close(); }
+  }
+  assert(shots[0].equals(shots[1]), 'occlusion changed visible pixels');
+}
+
 async function textBoxLayout(browser, cli, out) {
   const src = path.join(out, 'text-boxes.pagx'), dst = path.join(out, 'text-boxes.html');
   const run = (value, size = 14) => `<Text text="${value}" fontSize="${size}"/>`;
@@ -386,6 +438,7 @@ async function responsive(browser, args) {
   fs.mkdirSync(out, { recursive: true });
   await themedPaint(browser, cli, out);
   await visibilityLayout(browser, cli, out);
+  await visibilityPixels(browser, cli, out);
   await textBoxLayout(browser, cli, out);
   await localFlow(browser, cli, out);
   await paintedLayout(browser, cli, out);
