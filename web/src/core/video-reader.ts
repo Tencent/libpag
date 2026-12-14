@@ -3,6 +3,7 @@ import {
   VIDEO_DECODE_SEEK_TIMEOUT_FRAME,
   VIDEO_PLAYBACK_RATE_MAX,
   VIDEO_PLAYBACK_RATE_MIN,
+  VIDEO_PRESENT_TIMEOUT_FRAME,
 } from '../constant';
 import { addListener, removeListener } from '../utils/video-listener';
 import { IPHONE, WECHAT, SAFARI_OR_IOS_WEBVIEW } from '../utils/ua';
@@ -11,6 +12,7 @@ import { isInstanceOf } from '../utils/type-utils';
 
 const UHD_RESOLUTION = 3840;
 const VIDEO_WAIT_TIMEOUT = 1000;
+const VIDEO_FRAME_TOLERANCE = 1e-6;
 
 type RegisterVideoWait = (complete: () => void, fail: (error: any) => void) => () => void;
 
@@ -111,6 +113,11 @@ export class VideoReader {
   private error: any = null;
   private owner: VideoReaderOwner | null = null;
   private currentFrame = -1;
+  private presentedTime = -1;
+  private trackingPresentation = false;
+  private presentationHandle = 0;
+  private readonly framePresentedCallback = this.onFramePresented.bind(this);
+  private presentationWait: { targetFrame: number; complete: () => void } | null = null;
   private objectURL: string | null = null;
   private prepareOperation: VideoReaderOperation | null = null;
   private playOperation: VideoReaderOperation | null = null;
@@ -131,6 +138,7 @@ export class VideoReader {
     this.disablePlaybackRate = UHD_RESOLUTION < width || UHD_RESOLUTION < height;
     try {
       this.initializeVideo(source, width, height);
+      this.trackPresentation();
       this.isPlaying = owner.isVideoPlaying();
       this.owner = owner;
       owner.linkVideoReader(this);
@@ -159,6 +167,7 @@ export class VideoReader {
       return false;
     } finally {
       if (this.prepareOperation === operation) {
+        if (!prepared) this.currentFrame = -1;
         this.finishOperation(operation, prepared);
         this.prepareOperation = null;
       }
@@ -170,8 +179,7 @@ export class VideoReader {
     // playback is intended (isPlaying), pausing here would reject the in-flight play() promise
     // with AbortError, and per-frame setProgress() invalidations would thrash play/pause and
     // keep postponing playback startup.
-    const pausePlayback =
-      !this.isPlaying && (this.temporaryPlayback !== null || this.playRequest !== null);
+    const pausePlayback = !this.isPlaying && (this.temporaryPlayback !== null || this.playRequest !== null);
     this.prepareOperation?.cancel();
     this.playOperation?.cancel();
     this.prepareOperation = null;
@@ -241,6 +249,7 @@ export class VideoReader {
     const video = this.videoEl;
     const objectURL = this.objectURL;
     this.objectURL = null;
+    this.stopPresentation();
     this.videoEl = null;
     this.bitmap = null;
     this.isDestroyed = true;
@@ -277,11 +286,27 @@ export class VideoReader {
   private async prepareTargetFrame(operation: VideoReaderOperation, targetFrame: number): Promise<boolean> {
     if (!this.isActive(operation)) return false;
     const video = this.videoEl!;
+    if (video.error) throw video.error;
+    if (targetFrame !== 0 && !IPHONE) {
+      if (!(await this.waitUntilMetadata(operation)) || !this.isActive(operation)) return false;
+      if (this.lastFrame() < 0 || targetFrame > this.lastFrame()) {
+        throw new Error('Requested video frame is outside the media duration.');
+      }
+    }
     const targetTime = targetFrame / this.frameRate;
     const currentTime = video.currentTime;
     const atTarget = !video.seeking && Math.round(currentTime * this.frameRate) === targetFrame;
-    if (atTarget && targetFrame === this.currentFrame) return true;
+    if (atTarget && targetFrame === this.currentFrame && !video.ended) return true;
     if (!video.seeking && currentTime === 0 && targetTime === 0) return this.prepareFirstFrame(operation);
+    const lastFrame = this.lastFrame();
+    if (
+      !IPHONE &&
+      lastFrame >= 0 &&
+      targetFrame === lastFrame &&
+      (SAFARI_OR_IOS_WEBVIEW || typeof video.requestVideoFrameCallback === 'function')
+    ) {
+      return this.prepareLastFrame(operation, targetFrame);
+    }
     if (atTarget) return true;
     if (this.staticTimeRanges.contains(targetFrame)) return this.seek(operation, targetTime);
     if (
@@ -293,6 +318,145 @@ export class VideoReader {
       return this.seek(operation, targetTime);
     }
     return true;
+  }
+
+  /**
+   * The video element presents frames slightly behind its currentTime, and Safari presents the
+   * previous frame when seeking to an exact frame boundary. Both are corrected by the frame that
+   * follows, but the last frame has no next frame, so it would keep a stale picture. Waits for the
+   * live presentation first, then forces the frame with a mid-frame seek when playback stops on the
+   * wrong picture instead of waiting for the next frame.
+   *
+   * An ended video already presented the last frame, but it still cannot skip the seek:
+   * coordinatePlayback() resumes playback, and play() rewinds ended media to its beginning, so the
+   * tail would be replaced by the first frame. Seeking back clears the ended state first.
+   */
+  private async prepareLastFrame(operation: VideoReaderOperation, targetFrame: number): Promise<boolean> {
+    const video = this.videoEl!;
+    if (!video.seeking && !video.ended && this.presentedFrame() === targetFrame) return true;
+    if (!video.paused && !video.ended && typeof video.requestVideoFrameCallback === 'function') {
+      this.isSought = true;
+      try {
+        const presented = await operation.wait(
+          this.registerFramePresented.bind(this, targetFrame),
+          Math.min(
+            VIDEO_WAIT_TIMEOUT,
+            (1000 / this.frameRate / Math.max(Math.abs(video.playbackRate), VIDEO_PLAYBACK_RATE_MIN)) *
+              VIDEO_PRESENT_TIMEOUT_FRAME,
+          ),
+          'Video presentation timed out.',
+        );
+        if (presented) return true;
+        return false;
+      } catch (error) {
+        if (video.error) throw error;
+      }
+    }
+    return this.seekToLastFrame(operation, targetFrame);
+  }
+
+  private waitUntilMetadata(operation: VideoReaderOperation): Promise<boolean> {
+    const video = this.videoEl!;
+    if (video.readyState >= HTMLMediaElement.HAVE_METADATA && this.lastFrame() >= 0) {
+      return Promise.resolve(true);
+    }
+    return operation.wait(
+      this.registerVideoEvent.bind(this, 'loadedmetadata'),
+      VIDEO_WAIT_TIMEOUT,
+      'Video metadata timed out.',
+    );
+  }
+
+  private lastFrame(): number {
+    const video = this.videoEl;
+    if (video === null || this.frameRate <= 0 || !isFinite(video.duration) || video.duration <= 0) {
+      return -1;
+    }
+    return Math.round(video.duration * this.frameRate) - 1;
+  }
+
+  private presentedFrame(): number {
+    return this.presentedTime < 0 ? -1 : Math.floor(this.presentedTime * this.frameRate + VIDEO_FRAME_TOLERANCE);
+  }
+
+  private trackPresentation() {
+    if (this.trackingPresentation) return;
+    const video = this.videoEl;
+    if (IPHONE || video === null || typeof video.requestVideoFrameCallback !== 'function') return;
+    this.trackingPresentation = true;
+    this.presentationHandle = video.requestVideoFrameCallback(this.framePresentedCallback);
+  }
+
+  private onFramePresented(_now: number, metadata: VideoFrameCallbackMetadata) {
+    const video = this.videoEl;
+    if (!this.trackingPresentation || video === null) return;
+    if (!video.seeking) this.presentedTime = metadata.mediaTime;
+    this.presentationHandle = video.requestVideoFrameCallback(this.framePresentedCallback);
+    if (!video.seeking && this.presentationWait?.targetFrame === this.presentedFrame()) {
+      this.presentationWait.complete();
+    }
+  }
+
+  private stopPresentation() {
+    this.trackingPresentation = false;
+    if (this.videoEl !== null && this.presentationHandle !== 0) {
+      this.videoEl.cancelVideoFrameCallback(this.presentationHandle);
+    }
+    this.presentationHandle = 0;
+    this.presentedTime = -1;
+  }
+
+  private async seekToLastFrame(operation: VideoReaderOperation, targetFrame: number): Promise<boolean> {
+    const video = this.videoEl;
+    if (video === null) return false;
+    // Aim at the middle of the frame: seeking to the frame start makes Safari present the previous
+    // frame because of how the media timeline is rounded.
+    const targetTime = (targetFrame + 0.5) / this.frameRate;
+    this.isSought = true;
+    // Pause before seeking: a playing video keeps presenting frames while the seek is in flight, so
+    // the uploaded picture may still be the previous one. coordinatePlayback() resumes playback
+    // afterwards, which also presents the seeked frame to the texture uploader.
+    if (!video.paused) video.pause();
+    // The seek skips waitUntilReady(): a video that already reached its end often stays below
+    // HAVE_FUTURE_DATA afterwards, so waiting for canplay would time out before the seek that
+    // brings the current frame back is issued.
+    const sought = await operation.wait(
+      this.registerSeek.bind(this, targetTime, true),
+      (1000 / this.frameRate) * VIDEO_DECODE_SEEK_TIMEOUT_FRAME,
+      'Seek operation timed out.',
+    );
+    if (!sought || !this.isActive(operation)) return false;
+    const landingTime = video.currentTime;
+    let uploaded = false;
+    try {
+      uploaded = await operation.wait(
+        this.registerAnimationFrame.bind(this),
+        VIDEO_WAIT_TIMEOUT,
+        'Video frame timed out.',
+      );
+      uploaded = uploaded && this.isActive(operation);
+      if (!uploaded) return false;
+      this.presentedTime = landingTime;
+      return true;
+    } finally {
+      if (!uploaded) this.presentedTime = -1;
+    }
+  }
+
+  private registerFramePresented(targetFrame: number, complete: () => void, fail: (error: any) => void): () => void {
+    const video = this.videoEl!;
+    const reader = this;
+    const wait = { targetFrame, complete };
+    this.presentationWait = wait;
+    function onEnded() {
+      fail(new Error('Video ended before presenting the requested frame.'));
+    }
+    const removeError = this.registerVideoEvent('ended', onEnded, fail);
+    function cleanup() {
+      removeError();
+      if (reader.presentationWait === wait) reader.presentationWait = null;
+    }
+    return cleanup;
   }
 
   private async prepareFirstFrame(operation: VideoReaderOperation): Promise<boolean> {
@@ -357,7 +521,7 @@ export class VideoReader {
   private async seek(operation: VideoReaderOperation, targetTime: number): Promise<boolean> {
     if (!(await this.waitUntilReady(operation)) || !this.isActive(operation)) return false;
     return operation.wait(
-      this.registerSeek.bind(this, targetTime),
+      this.registerSeek.bind(this, targetTime, false),
       (1000 / this.frameRate) * VIDEO_DECODE_SEEK_TIMEOUT_FRAME,
       'Seek operation timed out.',
     );
@@ -398,7 +562,11 @@ export class VideoReader {
     return played;
   }
 
-  private registerVideoEvent(event: 'canplay' | 'seeked', complete: () => void, fail: (error: any) => void) {
+  private registerVideoEvent(
+    event: 'canplay' | 'seeked' | 'loadedmetadata' | 'ended',
+    complete: () => void,
+    fail: (error: any) => void,
+  ) {
     const video = this.videoEl!;
     function onError() {
       fail(video.error ?? new Error(`Video ${event} failed.`));
@@ -412,15 +580,23 @@ export class VideoReader {
     return cleanup;
   }
 
-  private registerSeek(targetTime: number, complete: () => void, fail: (error: any) => void) {
+  private registerSeek(targetTime: number, tailSeek: boolean, complete: () => void, fail: (error: any) => void) {
     const video = this.videoEl!;
     const frameRate = this.frameRate;
     function onSeeked() {
-      if (!video.seeking && Math.round(video.currentTime * frameRate) === Math.round(targetTime * frameRate)) {
+      const landedFrame = tailSeek
+        ? Math.floor(video.currentTime * frameRate + VIDEO_FRAME_TOLERANCE)
+        : Math.round(video.currentTime * frameRate);
+      const targetFrame = tailSeek
+        ? Math.floor(targetTime * frameRate + VIDEO_FRAME_TOLERANCE)
+        : Math.round(targetTime * frameRate);
+      if (!video.seeking && landedFrame === targetFrame) {
         complete();
       }
     }
     const cleanup = this.registerVideoEvent('seeked', onSeeked, fail);
+    this.stopPresentation();
+    this.trackPresentation();
     try {
       video.currentTime = targetTime;
     } catch (error) {
@@ -430,10 +606,16 @@ export class VideoReader {
     return cleanup;
   }
 
-  private registerAnimationFrame(complete: () => void) {
+  private registerAnimationFrame(complete: () => void, fail: (error: any) => void) {
+    const video = this.videoEl!;
     const handle = requestAnimationFrame(complete);
+    function onError() {
+      fail(video.error ?? new Error('Video frame failed.'));
+    }
+    addListener(video, 'error', onError);
     function cleanup() {
       cancelAnimationFrame(handle);
+      removeListener(video, 'error', onError);
     }
     return cleanup;
   }

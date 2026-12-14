@@ -44,6 +44,7 @@
 #include "pagx/types/PathVerb.h"
 #include "pagx/utils/ImportFormat.h"
 #include "pagx/utils/LayerTransformUtils.h"
+#include "pagx/utils/OutputView.h"
 #include "pagx/utils/VerifyUtils.h"
 
 namespace pagx {
@@ -160,6 +161,19 @@ int OptimizeLayerList(PAGXDocument* doc, std::vector<Layer*>& layers,
 // ----------------------------------------------------------------------------
 // Helper definitions start here.
 // ----------------------------------------------------------------------------
+
+// Keeps the document's default output target out of the prune/merge keep-set's blind spot: an
+// empty or shell-like target layer is still semantically required, so it must survive every
+// optimization pass that otherwise drops unreferenced layers. Only the reference is resolved here:
+// a document whose view is unsupported at runtime (animations, data binds or missing/illegal
+// bounds) must still keep the declared target instead of degrading its diagnostic into a missing
+// reference after export.
+void PreserveOutputTarget(PAGXDocument* doc, std::unordered_set<const Layer*>& keepSet) {
+  auto* target = ResolveOutputTargetLayer(doc, nullptr);
+  if (target != nullptr) {
+    keepSet.insert(target);
+  }
+}
 
 // A painter paints every geometry that precedes it in the same element list; every non-painter
 // element acts as geometry for that purpose.
@@ -291,6 +305,7 @@ Group* WrapShellLayerAsGroup(PAGXDocument* doc, Layer* layer) {
   layer->customData.clear();
   if (group->sourceLine == -1) {
     group->sourceLine = layer->sourceLine;
+    group->endLine = layer->endLine;
   }
   return group;
 }
@@ -481,6 +496,7 @@ Element* TryCanonicalizePath(PAGXDocument* doc, Path* path,
     rect->position = {path->position.x + cx, path->position.y + cy};
     rect->size = {w, h};
     rect->sourceLine = path->sourceLine;
+    rect->endLine = path->endLine;
     return rect;
   }
   if (TryReadEllipse(path->data, cx, cy, w, h)) {
@@ -488,6 +504,7 @@ Element* TryCanonicalizePath(PAGXDocument* doc, Path* path,
     ellipse->position = {path->position.x + cx, path->position.y + cy};
     ellipse->size = {w, h};
     ellipse->sourceLine = path->sourceLine;
+    ellipse->endLine = path->endLine;
     return ellipse;
   }
   return path;
@@ -1100,6 +1117,7 @@ bool MergeAdjacentShellLayersInList(PAGXDocument* doc, std::vector<Layer*>& laye
     // Build a new wrapper layer containing one Group per source.
     auto* wrapper = doc->makeNode<Layer>();
     wrapper->sourceLine = layers[i]->sourceLine;
+    wrapper->endLine = layers[j - 1]->endLine;
     for (size_t k = i; k < j; k++) {
       auto* src = layers[k];
       if (src->contents.empty() && src->customData.empty()) {
@@ -1833,6 +1851,7 @@ int OptimizeLayerList(PAGXDocument* doc, std::vector<Layer*>& layers,
       }
       if (rmChanged) {
         RecomputeMaskRefs(doc, maskRefs);
+        PreserveOutputTarget(doc, maskRefs);
         changed = true;
       }
     }
@@ -1905,6 +1924,7 @@ PAGXOptimizer::Result OptimizeWithOptions(PAGXDocument* doc, const PAGXOptimizer
 
   std::unordered_set<const Layer*> maskRefs;
   RecomputeMaskRefs(doc, maskRefs);
+  PreserveOutputTarget(doc, maskRefs);
 
   std::unordered_set<std::string> animatedTargets;
   CollectAnimatedTargets(doc, animatedTargets);

@@ -18,27 +18,19 @@
 
 #include "DevicePool.h"
 #include "rendering/gpu/Devices.h"
-#if defined(TGFX_USE_METAL)
-#include "utils/MetalTestSupport.h"
-#endif
 
 namespace pag {
 thread_local std::shared_ptr<tgfx::Device> cachedDevice = nullptr;
 
 std::shared_ptr<tgfx::Device> DevicePool::Make() {
-  auto device = cachedDevice;
-  if (device == nullptr) {
-    device = Devices::MakeDefault();
-    cachedDevice = device;
-  }
-  return device;
-}
-
-bool DevicePool::ResetAtlasForComparison() {
-#if defined(TGFX_USE_METAL)
-  return ResetMetalAtlasForComparison();
+#if PAG_TEST_HAS_SHARED_GLYPH_ATLAS
+  // Device-removal tests can replace the shared default. Keep reset and rendering on that device.
+  cachedDevice = Devices::MakeDefault();
 #else
-  return false;
+  if (cachedDevice == nullptr) {
+    cachedDevice = Devices::MakeDefault();
+  }
 #endif
+  return cachedDevice;
 }
 }  // namespace pag

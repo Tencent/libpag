@@ -42,10 +42,12 @@
 #include "pagx/runtime/Matrix3DDecompose.h"
 #include "pagx/svg/SVGFeatureProbe.h"
 #include "pagx/svg/SVGPathParser.h"
+#include "pagx/utils/Base64.h"
 #include "pagx/utils/ExporterUtils.h"
 #include "pagx/utils/ImageFormatUtils.h"
 #include "pagx/utils/ImageMime.h"
 #include "pagx/utils/RasterUtils.h"
+#include "pagx/utils/ResourcePath.h"
 #include "pagx/utils/StrokeGeometryUtils.h"
 #include "pagx/utils/TextUtils.h"
 #include "renderer/LayerBuilder.h"
@@ -1128,6 +1130,22 @@ PAGX_TEST(PAGXUtilsTest, GetImagePNGDimensions_WithData) {
                    0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x10,  // width = 16
                    0x00, 0x00, 0x00, 0x20};                                     // height = 32
   image->data = pagx::Data::MakeWithCopy(png, sizeof(png));
+  int w = 0, h = 0;
+  EXPECT_TRUE(pagx::GetImagePNGDimensions(image, &w, &h));
+  EXPECT_EQ(w, 16);
+  EXPECT_EQ(h, 32);
+}
+
+PAGX_TEST(PAGXUtilsTest, GetImagePNGDimensions_UppercaseDataUriScheme) {
+  uint8_t png[] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00,
+                   0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x10,  // width = 16
+                   0x00, 0x00, 0x00, 0x20};                                     // height = 32
+  auto uri = pagx::ImageDataUri(png, sizeof(png));
+  ASSERT_EQ(uri.compare(0, 5, "data:"), 0);
+  uri.replace(0, 5, "DATA:");
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto image = doc->makeNode<pagx::Image>();
+  image->filePath = uri;
   int w = 0, h = 0;
   EXPECT_TRUE(pagx::GetImagePNGDimensions(image, &w, &h));
   EXPECT_EQ(w, 16);
@@ -2936,6 +2954,81 @@ PAGX_TEST(PAGXUtilsTest, IsSupportedImageMimePinsTheSpecSet) {
   EXPECT_FALSE(pagx::IsSupportedImageMime("image/svg+xml"));
   EXPECT_FALSE(pagx::IsSupportedImageMime("application/octet-stream"));
   EXPECT_FALSE(pagx::IsSupportedImageMime(nullptr));
+}
+
+PAGX_TEST(PAGXUtilsTest, DecodeBase64DataURIAsciiEncodingMetadata) {
+  const std::string payload = "AbCdEf";
+  auto encoded =
+      pagx::Base64Encode(reinterpret_cast<const uint8_t*>(payload.data()), payload.size());
+  const std::string metadata[] = {"data:image/svg+xml ;base64,", "DaTa:ImAgE/SvG+XmL;BaSe64,",
+                                  "DATA:IMAGE/SVG+XML;CHARSET=UTF-8;BASE64,",
+                                  "data:;base64;charset=utf-8,"};
+  for (const auto& meta : metadata) {
+    SCOPED_TRACE(meta);
+    auto uri = meta + encoded;
+    auto data = pagx::DecodeBase64DataURI(uri);
+    ASSERT_NE(data, nullptr);
+    ASSERT_EQ(data->size(), payload.size());
+    EXPECT_EQ(std::memcmp(data->bytes(), payload.data(), payload.size()), 0);
+    auto prefix = pagx::DecodeBase64DataURIPrefix(uri, 3);
+    ASSERT_NE(prefix, nullptr);
+    ASSERT_EQ(prefix->size(), 3u);
+    EXPECT_EQ(std::memcmp(prefix->bytes(), payload.data(), prefix->size()), 0);
+  }
+}
+
+PAGX_TEST(PAGXUtilsTest, DecodeBase64DataURIRejectsInvalidEncodingMetadata) {
+  const std::string uris[] = {
+      "data:image/svg+xml;base64junk,QUJD",      "data:image/svg+xml;BASE64JUNK,QUJD",
+      "data:image/svg+xml;encoding=base64,QUJD", "data:image/svg+xml;base64=1,QUJD",
+      "data:image/svg+xml;notbase64,QUJD",       "data:base64,QUJD",
+      "data:image/svg+xml,QUJD;base64,",         "data:image/svg+xml;base64",
+      "https://example.com/;base64,QUJD"};
+  for (const auto& uri : uris) {
+    SCOPED_TRACE(uri);
+    EXPECT_EQ(pagx::DecodeBase64DataURI(uri), nullptr);
+    EXPECT_EQ(pagx::DecodeBase64DataURIPrefix(uri, 3), nullptr);
+  }
+}
+
+// Resource discovery, image embedding, import resolution and the HTML exporter all need the same
+// answer for "scheme, drive path, absolute path or relative path"; pin that classification here.
+PAGX_TEST(PAGXUtilsTest, ResourcePathClassification) {
+  EXPECT_EQ(pagx::GetUriScheme("https://example.com/x.png"), "https");
+  EXPECT_EQ(pagx::GetUriScheme("data:image/png;base64,AA=="), "data");
+  EXPECT_EQ(pagx::GetUriScheme("file:///tmp/x.png"), "file");
+  EXPECT_EQ(pagx::GetUriScheme("C:/images/x.png"), "");
+  EXPECT_EQ(pagx::GetUriScheme("C:\\images\\x.png"), "");
+  EXPECT_EQ(pagx::GetUriScheme("\\\\?\\C:\\images\\x.png"), "");
+  EXPECT_EQ(pagx::GetUriScheme("\\\\server\\share\\x.png"), "");
+  EXPECT_EQ(pagx::GetUriScheme("dir/a:b.png"), "");
+  EXPECT_EQ(pagx::GetUriScheme(""), "");
+
+  EXPECT_TRUE(pagx::HasUriScheme("mailto:user@example.com"));
+  EXPECT_FALSE(pagx::HasUriScheme("C:/images/x.png"));
+  EXPECT_FALSE(pagx::HasUriScheme("images/x.png"));
+  EXPECT_FALSE(pagx::HasUriScheme(""));
+
+  EXPECT_TRUE(pagx::IsDataUri("DATA:image/png;base64,AA=="));
+  EXPECT_TRUE(pagx::IsDataUri("data:image/png;base64,AA=="));
+  EXPECT_FALSE(pagx::IsDataUri("https://example.com/x.png"));
+
+  EXPECT_TRUE(pagx::IsRelativeFilePath("images/x.png"));
+  EXPECT_TRUE(pagx::IsRelativeFilePath("dir/a:b.png"));
+  EXPECT_FALSE(pagx::IsRelativeFilePath("C:/images/x.png"));
+  EXPECT_FALSE(pagx::IsRelativeFilePath("C:relative.png"));
+  EXPECT_FALSE(pagx::IsRelativeFilePath("\\\\?\\C:\\images\\x.png"));
+  EXPECT_FALSE(pagx::IsRelativeFilePath("/abs/x.png"));
+  EXPECT_FALSE(pagx::IsRelativeFilePath("https://example.com/x.png"));
+  EXPECT_FALSE(pagx::IsRelativeFilePath(""));
+
+  EXPECT_TRUE(pagx::IsLocalFilePath("images/x.png"));
+  EXPECT_TRUE(pagx::IsLocalFilePath("C:/images/x.png"));
+  EXPECT_TRUE(pagx::IsLocalFilePath("\\\\?\\C:\\images\\x.png"));
+  EXPECT_TRUE(pagx::IsLocalFilePath("\\\\server\\share\\x.png"));
+  EXPECT_FALSE(pagx::IsLocalFilePath("https://example.com/x.png"));
+  EXPECT_FALSE(pagx::IsLocalFilePath("data:image/png;base64,AA=="));
+  EXPECT_FALSE(pagx::IsLocalFilePath(""));
 }
 
 }  // namespace pag

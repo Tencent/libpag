@@ -12,7 +12,26 @@ if (PAG_USE_METAL AND NOT DEFINED DEPLOYMENT_TARGET AND PLATFORM MATCHES "^(OS|S
     set(DEPLOYMENT_TARGET "15.0" CACHE STRING "Minimum iOS deployment target" FORCE)
 endif ()
 
+# xcode-gen reads this declaration to derive the workspace project name. Keep a single plain
+# declaration so metadata-only probes cannot change the generated iOS project references.
 project(PAG)
+
+function(GetPAGTestToolchain output)
+    set(compilerName "${CMAKE_CXX_COMPILER_ID}")
+    if (MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        set(compilerName "clang-cl")
+    endif ()
+    set(${output} "${compilerName} ${CMAKE_CXX_COMPILER_VERSION} $<CONFIG>" PARENT_SCOPE)
+endfunction()
+
+# This metadata-only entry point detects the current compiler without installing dependencies or
+# configuring libpag targets. Cache identity includes the version, not the installation path.
+if (PAG_TOOLCHAIN_ONLY)
+    GetPAGTestToolchain(toolchain)
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/baseline-toolchain-$<CONFIG>.txt"
+            CONTENT "${toolchain}\n")
+    return()
+endif ()
 
 if (APPLE)
     enable_language(OBJC OBJCXX)
@@ -1200,6 +1219,11 @@ if (PAG_BUILD_CLI)
         endif ()
     endif ()
     target_link_libraries(pagx-cli pag ${PAG_SHARED_LIBS} ${CLI_EXTRA_LIBS})
+    if (WIN32 AND MSVC)
+        # The HTML importer recurses up to MAX_HTML_RECURSION_DEPTH (128); the default 1 MB Windows
+        # stack is not enough for a Debug build of that path. Match the test binaries.
+        target_link_options(pagx-cli PRIVATE "/STACK:8388608")
+    endif ()
 
     # HTML browser-fidelity eval target. Not a gtest binary: it drives the
     # snapshot -> import -> render -> compare pipeline (tools/html-snapshot/eval)
@@ -1286,7 +1310,10 @@ if (PAG_BUILD_TESTS)
     endif ()
 
     file(GLOB_RECURSE SRC_FILES test/src/*.*)
-    list(FILTER SRC_FILES EXCLUDE REGEX "/MetalTestSupport\\.(cpp|h)$")
+    list(FILTER SRC_FILES EXCLUDE REGEX "/AtlasTestSupport\\.cpp$")
+    if (NOT PAG_USE_METAL AND NOT PAG_USE_D3D12)
+        list(FILTER SRC_FILES EXCLUDE REGEX "PAGAtlasTest\\.cpp$")
+    endif ()
     if (NOT PAG_USE_D3D12)
         list(FILTER SRC_FILES EXCLUDE REGEX "PAGD3D12(Device|Surface)Test\\.cpp$")
     endif ()
@@ -1294,12 +1321,12 @@ if (PAG_BUILD_TESTS)
         # VTDecodeContextPoolTest links the VideoToolbox decode-context pool, which only the native
         # Apple platforms compile; the swiftshader/non-native builds omit src/platform/cocoa.
         list(FILTER SRC_FILES EXCLUDE REGEX
-                "PAG(Metal(Surface|Texture|Atlas)|CocoaSurface(Header)?)Test\\.mm$|VTDecodeContextPoolTest\\.cpp$")
+                "PAG(Metal(Surface|Texture)|CocoaSurface(Header)?)Test\\.mm$|VTDecodeContextPoolTest\\.cpp$")
     else ()
         set_source_files_properties(test/src/PAGCocoaSurfaceTest.mm test/src/PAGCocoaSurfaceHeaderTest.mm
                 PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
         if (NOT PAG_USE_METAL)
-            list(FILTER SRC_FILES EXCLUDE REGEX "PAGMetal(Surface|Texture|Atlas)Test\\.mm$")
+            list(FILTER SRC_FILES EXCLUDE REGEX "PAGMetal(Surface|Texture)Test\\.mm$")
         endif ()
     endif ()
     file(GLOB_RECURSE CLI_TEST_FILES src/cli/*.cpp src/cli/*.h)
@@ -1310,21 +1337,24 @@ if (PAG_BUILD_TESTS)
     # woff2 decoder + brotli dec, test-only: lets font-export tests decompress the generated
     # WOFF2 data and validate the embedded CFF structure (the pag library only embeds the encoder).
     if (PAG_BUILD_PAGX)
+        # Selection resolution is host policy, but it is testable without emscripten. Link the
+        # production resolver into tests so the climb-to-reference-layer behavior cannot regress.
+        list(APPEND PAG_TEST_FILES playground/pagx-viewer/src/cpp/PAGXSelectionResolver.cpp
+                playground/pagx-viewer/src/cpp/PAGXPlaybackClock.cpp)
         file(GLOB BROTLI_DEC_SOURCES ${BROTLI_DIR}/c/dec/*.c)
         list(APPEND PAG_TEST_FILES ${WOFF2_DIR}/src/woff2_dec.cc ${BROTLI_DEC_SOURCES})
         set_source_files_properties(${WOFF2_DIR}/src/woff2_dec.cc ${BROTLI_DEC_SOURCES}
                 PROPERTIES COMPILE_OPTIONS "-w")
+        include(pagx/imagecorrection/ImageCorrectionSources.cmake)
+        list(APPEND PAG_TEST_FILES ${PAGX_IMAGE_CORRECTION_SOURCES})
     endif ()
     list(APPEND PAG_TEST_LIBS pag ${PAG_SHARED_LIBS})
     set(GOOGLE_TEST_DIR ${TGFX_DIR}/third_party/googletest/googletest)
     list(APPEND PAG_TEST_INCLUDES ${PAG_INCLUDES} test/src
+            ${CMAKE_CURRENT_SOURCE_DIR}/pagx
             ${GOOGLE_TEST_DIR} ${GOOGLE_TEST_DIR}/include
             ${TGFX_DIR}/third_party/json/include
             ${CMAKE_CURRENT_BINARY_DIR}/generated)
-    if (PAG_USE_METAL)
-        set_source_files_properties(test/src/utils/DevicePool.cpp PROPERTIES
-                INCLUDE_DIRECTORIES "${TGFX_DIR}/src;${TGFX_DIR}/third_party/concurrentqueue")
-    endif ()
 
     add_vendor_target(test-vendor STATIC_VENDORS googletest CONFIG_DIR ${TGFX_DIR})
     find_vendor_libraries(test-vendor STATIC TEST_VENDOR_STATIC_LIBRARIES)
@@ -1352,6 +1382,12 @@ if (PAG_BUILD_TESTS)
         list(APPEND PAG_TEST_COMPILE_OPTIONS -fno-access-control)
         list(APPEND PAG_TEST_DEFINES PAG_TEST_ACCESS_PRIVATE)
     endif ()
+    GetPAGTestToolchain(PAG_TEST_TOOLCHAIN)
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/baseline-toolchain-$<CONFIG>.txt"
+            CONTENT "${PAG_TEST_TOOLCHAIN}\n")
+    set_property(SOURCE test/src/utils/Baseline.cpp test/src/BaselineRegistrationTest.cpp
+            APPEND PROPERTY COMPILE_DEFINITIONS
+            "PAG_BASELINE_TOOLCHAIN=\"${PAG_TEST_TOOLCHAIN}\"")
     list(APPEND PAG_TEST_DEFINES ${PAG_DEFINES} PAG_BACKEND_NAME="${PAG_BACKEND_NAME}")
     if (FFAVC_LIB)
         list(APPEND PAG_TEST_DEFINES PAG_HAS_EXTERNAL_FFAVC)
@@ -1395,6 +1431,19 @@ if (PAG_BUILD_TESTS)
     target_compile_options(PAGFullTest_${TEST_TARGET_SUFFIX} PUBLIC ${PAG_TEST_COMPILE_OPTIONS})
     target_link_libraries(PAGFullTest_${TEST_TARGET_SUFFIX} ${PAG_TEST_LIBS})
 
+    # Windows gives the main thread a 1 MB stack by default, while macOS and Linux test processes
+    # get 8 MB. The HTML importer intentionally recurses up to MAX_HTML_RECURSION_DEPTH (128) and a
+    # Debug frame in that path costs about 9 KB, so the limit is reached only after the default
+    # stack is exhausted. Raise the test stack instead of lowering the importer limit, which would
+    # change the imported output on every platform. The shipped pagx-cli gets the same reserve
+    # above; host applications must provide their own stack budget.
+    if (WIN32 AND MSVC)
+        foreach (TEST_STACK_TARGET UpdateBaseline_${TEST_TARGET_SUFFIX}
+                PAGUnitTest_${TEST_TARGET_SUFFIX} PAGFullTest_${TEST_TARGET_SUFFIX})
+            target_link_options(${TEST_STACK_TARGET} PRIVATE "/STACK:8388608")
+        endforeach ()
+    endif ()
+
     # Compile the public C API headers with a real C compiler in every test build. When the C API
     # is enabled, also link the D3D12 entry points so their ABI cannot regress silently.
     add_library(pag-c-api-check OBJECT test/c/CApiCheck.c)
@@ -1407,19 +1456,19 @@ if (PAG_BUILD_TESTS)
         target_sources(${C_API_TEST_TARGET} PRIVATE $<TARGET_OBJECTS:pag-c-api-check>)
     endforeach ()
 
-    if (PAG_USE_METAL)
+    if (PAG_USE_METAL OR PAG_USE_D3D12)
         # Only this object target sees tgfx's private atlas headers. Revalidate it on tgfx upgrades;
         # replace this private API when tgfx provides a supported test-reset hook.
-        add_library(pag-metal-test-support OBJECT test/src/utils/MetalTestSupport.cpp)
-        add_dependencies(pag-metal-test-support ${PAG_DEPEND_TARGETS})
-        target_include_directories(pag-metal-test-support PRIVATE ${PAG_INCLUDES}
+        add_library(pag-atlas-test-support OBJECT test/src/utils/AtlasTestSupport.cpp)
+        add_dependencies(pag-atlas-test-support ${PAG_DEPEND_TARGETS})
+        target_include_directories(pag-atlas-test-support PRIVATE ${PAG_INCLUDES}
                 ${TGFX_DIR}/src ${TGFX_DIR}/third_party/concurrentqueue)
-        target_compile_definitions(pag-metal-test-support PRIVATE ${PAG_TEST_DEFINES})
-        target_compile_options(pag-metal-test-support PRIVATE ${PAG_TEST_COMPILE_OPTIONS})
-        foreach (METAL_TEST_TARGET UpdateBaseline_${TEST_TARGET_SUFFIX}
+        target_compile_definitions(pag-atlas-test-support PRIVATE ${PAG_TEST_DEFINES})
+        target_compile_options(pag-atlas-test-support PRIVATE ${PAG_TEST_COMPILE_OPTIONS})
+        foreach (ATLAS_TEST_TARGET UpdateBaseline_${TEST_TARGET_SUFFIX}
                 PAGUnitTest_${TEST_TARGET_SUFFIX} PAGFullTest_${TEST_TARGET_SUFFIX})
-            target_sources(${METAL_TEST_TARGET} PRIVATE $<TARGET_OBJECTS:pag-metal-test-support>)
-            add_dependencies(${METAL_TEST_TARGET} pag-metal-test-support)
+            target_sources(${ATLAS_TEST_TARGET} PRIVATE $<TARGET_OBJECTS:pag-atlas-test-support>)
+            add_dependencies(${ATLAS_TEST_TARGET} pag-atlas-test-support)
         endforeach ()
     endif ()
 

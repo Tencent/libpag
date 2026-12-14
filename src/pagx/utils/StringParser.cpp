@@ -19,6 +19,8 @@
 #include "StringParser.h"
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstdlib>
 #include <unordered_map>
@@ -330,6 +332,45 @@ const char* SkipWhitespaceAndComma(const char* ptr, const char* end) {
     ++ptr;
   }
   return ptr;
+}
+
+bool ParseStrictFloat(const std::string& text, float* outValue) {
+  const char* start = text.c_str();
+  char* endPtr = nullptr;
+  float value = strtof(start, &endPtr);
+  if (endPtr == start || *endPtr != '\0' || !std::isfinite(value)) {
+    return false;
+  }
+  *outValue = value;
+  return true;
+}
+
+bool ParseStrictInt(const std::string& text, int* outValue, bool* outOfRange) {
+  const char* start = text.c_str();
+  char* endPtr = nullptr;
+  errno = 0;
+  long long value = strtoll(start, &endPtr, 10);
+  bool malformed = endPtr == start || *endPtr != '\0';
+  if (outOfRange != nullptr) {
+    *outOfRange = !malformed && (errno == ERANGE || value < INT_MIN || value > INT_MAX);
+  }
+  if (malformed || errno == ERANGE || value < INT_MIN || value > INT_MAX) {
+    return false;
+  }
+  *outValue = static_cast<int>(value);
+  return true;
+}
+
+bool ParseStrictBool(const std::string& text, bool* outValue) {
+  if (text == "true" || text == "1") {
+    *outValue = true;
+    return true;
+  }
+  if (text == "false" || text == "0") {
+    *outValue = false;
+    return true;
+  }
+  return false;
 }
 
 Color ParseColor(const std::string& str, bool* outValid) {
@@ -802,17 +843,25 @@ std::string FloatToString(float value) {
   std::string s(buf);
   // %g may pick scientific notation for very large or very small magnitudes. Re-emit those
   // in fixed form so the result always matches the schema's decimal patterns. We deliberately
-  // do NOT snap small magnitudes to zero here: even sub-pixel residuals (e.g. sin/cos of an
-  // angle that almost lines up with a multiple of pi/2) still round-trip through XML losslessly
-  // and changing them would alter rendered output for baseline-sensitive callers.
+  // do NOT snap small magnitudes to zero here: even sub-pixel residuals can affect rendered
+  // output for baseline-sensitive callers.
   if (s.find('e') != std::string::npos || s.find('E') != std::string::npos) {
-    // Use 9 fractional digits: this matches FLT_DECIMAL_DIG, the minimum precision that
-    // guarantees every distinct float value serializes to a distinct decimal string and
-    // round-trips back to the same bit pattern. Fewer digits would collapse near-denormal
-    // values (e.g. 1e-30f) onto 0 after the scientific-notation branch is rewritten. Trailing
-    // zeros are stripped below so typical values stay short.
+    // Use 9 fractional digits for the initial fixed form, which can lose significant digits.
     snprintf(buf, sizeof(buf), "%.9f", value);
     s = buf;
+    if (s.find_first_not_of("-0.") == std::string::npos) {
+      // Nine fractional digits collapse smaller non-zero magnitudes (e.g. 1e-30f) onto zero, which
+      // would turn a positive dimension into an invalid zero. Re-emit with the fractional-digit
+      // count that keeps FLT_DECIMAL_DIG significant digits so the value round-trips instead.
+      snprintf(buf, sizeof(buf), "%.9e", value);
+      std::string scientific(buf);
+      auto exponentPos = scientific.find('e');
+      auto exponent =
+          exponentPos != std::string::npos ? atoi(scientific.c_str() + exponentPos + 1) : 0;
+      snprintf(buf, sizeof(buf), "%.*f", exponent < 0 ? 8 - exponent : 0, value);
+      s = buf;
+    }
+    // Trailing zeros are stripped below so typical values stay short.
     auto dot = s.find('.');
     if (dot != std::string::npos) {
       auto last = s.find_last_not_of('0');

@@ -41,6 +41,57 @@ export interface StringVector {
 }
 
 /**
+ * Surface-space bounds of a layer, in backing-store pixels (canvas.width space, includes DPR).
+ * textHeight is the layer's own text element's laid-out height in the same space, or 0 when the
+ * layer has no own text; the host overlay uses it to decide selection-outline slack.
+ */
+export interface NodeBounds {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  textHeight: number;
+}
+
+/**
+ * The result of a hit test: the source node under a surface point with its start line.
+ * startLine points at the reference node: when the hit lands inside a <Layer composition="@X">
+ * instance it refers to that reference rather than the internal definition node. Bounds come from
+ * getNodeBounds() and the full source span from getNodeSourceMap().
+ */
+export interface HitTestResult {
+  /** Index of the source node in the main document's node list. */
+  index: number;
+  /** 1-based source line of the node's start tag; -1 when unavailable. */
+  startLine: number;
+}
+
+/**
+ * One node's source span and incrementable channels, as exported by getNodeSourceMap.
+ */
+export interface NodeSourceEntry {
+  /** Index of the node in the document's node list. */
+  index: number;
+  /** 1-based source line of the start tag; -1 when unavailable. */
+  startLine: number;
+  /** 1-based source line of the end tag; -1 when unavailable. */
+  endLine: number;
+  /** NodeType enum int (see NodeType.h). */
+  nodeType: number;
+  /** Incrementable channel names (e.g. "alpha", "position.x"). */
+  channels: string[];
+}
+
+/**
+ * A schema-level PAGX diagnostic produced by validatePAGX: valid XML that violates the PAGX
+ * schema, such as unknown elements, invalid attribute values, or unresolved references.
+ */
+export interface PagxSchemaDiagnostic {
+  message: string;
+  line: number;
+}
+
+/**
  * The native PAGX View instance bound from C++.
  */
 export interface _PAGXView {
@@ -56,7 +107,7 @@ export interface _PAGXView {
    * This is a convenience method that calls parsePAGX() and buildLayers().
    * @param data PAGX file binary data
    */
-  _loadPAGX(data: Uint8Array): void;
+  _loadPAGX(data: Uint8Array): boolean;
 
   /**
    * Parses PAGX data without building layers.
@@ -84,7 +135,7 @@ export interface _PAGXView {
    * Builds the layer tree after parsing and loading external files.
    * Must be called after parsePAGX() and any loadFileData() calls.
    */
-  _buildLayers(): void;
+  _buildLayers(): boolean;
 
   /**
    * Updates the view size to match the canvas dimensions.
@@ -156,6 +207,13 @@ export interface _PAGXView {
   _durationMicros(): number;
 
   /**
+   * Returns true when the document has a default timeline at all — even one without a queryable
+   * duration (e.g. a state machine). Used to keep the playback bar visible in a greyed-out
+   * fallback mode instead of hiding it entirely.
+   */
+  _hasTimeline(): boolean;
+
+  /**
    * Returns the frame rate of the animation.
    */
   _frameRate(): number;
@@ -177,6 +235,42 @@ export interface _PAGXView {
    * Returns whether playback is set to loop.
    */
   _isLoop(): boolean;
+
+  /**
+   * Returns the source node under the surface point as a HitTestResult, or null when nothing
+   * is hit. Surface coordinates are backing-store pixels (canvas.width space, includes DPR).
+   */
+  _hitTest(surfaceX: number, surfaceY: number): HitTestResult | null;
+
+  /**
+   * Exports every node's source span and incrementable channel list as a JS array of
+   * { index, startLine, endLine, nodeType, channels }. Rebuilt by the host after each load.
+   * Returns a plain JS value (emscripten::val), no manual delete() needed.
+   */
+  _getNodeSourceMap(): NodeSourceEntry[];
+
+  /**
+   * Returns the current-frame surface bounds { x, y, w, h } of every runtime layer instance
+   * built from nodes[index] — one array entry per instance when the node is referenced by
+   * several composition layers — or null if index is out of range or has no runtime layer.
+   */
+  _getNodeBounds(index: number): NodeBounds[] | null;
+
+  /**
+   * Validates UTF-8 PAGX XML without replacing the currently loaded document. Returns a plain JS
+   * array of { message, line } schema diagnostics.
+   */
+  _validatePAGX(data: Uint8Array): PagxSchemaDiagnostic[];
+
+  /**
+   * Sets a channel on nodes[index] from its raw PAGX attribute string and refreshes the scene in
+   * place. Returns false when the index is invalid, the channel is unknown for the node type, or
+   * the string cannot be parsed (the caller should fall back to a full reparse).
+   * @param index Node index from the source map
+   * @param channel Channel name (e.g. "alpha", "color", "position.x")
+   * @param value Value in PAGX attribute string form
+   */
+  _setNodeChannel(index: number, channel: string, value: string): boolean;
 
   /**
    * Releases the native resources. Must be called when done.

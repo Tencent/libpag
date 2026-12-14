@@ -28,7 +28,7 @@ void HTMLIdAllocator::collectAll(const std::shared_ptr<DOMNode>& node, HTMLDiagn
                                  int depth) {
   if (!node) return;
   if (depth >= MAX_HTML_RECURSION_DEPTH) {
-    sink.warn("html: maximum recursion depth reached during id collection; subtree skipped");
+    sink.warn("html: maximum recursion depth reached; deeper content is skipped");
     return;
   }
   if (node->type == DOMNodeType::Element) {

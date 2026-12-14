@@ -81,6 +81,7 @@
 #include "pagx/nodes/Stroke.h"
 #include "pagx/nodes/Text.h"
 #include "pagx/nodes/TextBox.h"
+#include "pagx/utils/Base64.h"
 #include "pagx/xml/XMLDOM.h"
 #include "renderer/LayerBuilder.h"
 #include "tgfx/layers/Layer.h"
@@ -9568,6 +9569,93 @@ PAG_TEST(PAGXHTMLImporterTest, ImgSvgDataUriRoutesAsImportDirective) {
   EXPECT_TRUE(layer->importDirective.source.empty());
   EXPECT_NE(layer->importDirective.content.find("<path"), std::string::npos);
   EXPECT_FALSE(HasImagePatternFill(layer));
+}
+
+PAG_TEST(PAGXHTMLImporterTest, ImgMixedCaseSvgDataUriRoutesAsImportDirective) {
+  const std::string svg =
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" "
+      "viewBox=\"0 0 24 24\"><path d=\"M0 0L24 24\"/></svg>";
+  auto payload = pagx::Base64Encode(reinterpret_cast<const uint8_t*>(svg.data()), svg.size());
+  const std::string metadata[] = {"DATA:IMAGE/SVG+XML;BASE64,", "DaTa:ImAgE/SvG+XmL;BaSe64,"};
+  for (const auto& meta : metadata) {
+    SCOPED_TRACE(meta);
+    auto doc = ParseRaw("<html><body style=\"width:50px;height:50px\"><img src=\"" + meta +
+                        payload + "\" style=\"width:50px;height:50px\"/></body></html>");
+    ASSERT_NE(doc, nullptr);
+    ASSERT_FALSE(doc->layers.empty());
+    ASSERT_FALSE(doc->layers.front()->children.empty());
+    auto* layer = doc->layers.front()->children.front();
+    EXPECT_EQ(layer->importDirective.format, "svg");
+    EXPECT_TRUE(layer->importDirective.source.empty());
+    EXPECT_EQ(layer->importDirective.content, svg);
+    EXPECT_FALSE(HasImagePatternFill(layer));
+  }
+}
+
+PAG_TEST(PAGXHTMLImporterTest, ImgSvgDataUriWithMimeWhitespaceRoutesAsImportDirective) {
+  const std::string svg =
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" "
+      "viewBox=\"0 0 24 24\"><path d=\"M0 0L24 24\"/></svg>";
+  auto payload = pagx::Base64Encode(reinterpret_cast<const uint8_t*>(svg.data()), svg.size());
+  const std::string metadata[] = {"data:image/svg+xml ;base64,",
+                                  "data: \timage/svg+xml\r\n;base64,",
+                                  "DaTa: ImAgE/SvG+XmL \t;CHARSET=UTF-8;BASE64,"};
+  for (const auto& meta : metadata) {
+    SCOPED_TRACE(meta);
+    auto doc = ParseRaw("<html><body style=\"width:50px;height:50px\"><img src=\"" + meta +
+                        payload + "\" style=\"width:50px;height:50px\"/></body></html>");
+    ASSERT_NE(doc, nullptr);
+    ASSERT_FALSE(doc->layers.empty());
+    ASSERT_FALSE(doc->layers.front()->children.empty());
+    auto* layer = doc->layers.front()->children.front();
+    EXPECT_EQ(layer->importDirective.format, "svg");
+    EXPECT_EQ(layer->importDirective.content, svg);
+    EXPECT_FALSE(HasImagePatternFill(layer));
+  }
+}
+
+PAG_TEST(PAGXHTMLImporterTest, ImgPercentEncodedSvgDataUriPreservesPayload) {
+  const std::string payload =
+      "%3Csvg%20width=%2224%22%20height=%2224%22%20viewBox=%220%200%2024%2024%22%3E"
+      "%3Cpath%20id=%22MiXeD%22%20d=%22M0%200L24%2024%22/%3E%3C/svg%3E";
+  const std::string svg =
+      "<svg width=\"24\" height=\"24\" viewBox=\"0 0 24 24\">"
+      "<path id=\"MiXeD\" d=\"M0 0L24 24\"/></svg>";
+  const std::string metadata[] = {"data:image/svg+xml,", "data:image/svg+xml ,",
+                                  "DaTa: ImAgE/SvG+XmL \t;CHARSET=UTF-8,"};
+  for (const auto& meta : metadata) {
+    SCOPED_TRACE(meta);
+    auto doc = ParseRaw("<html><body style=\"width:50px;height:50px\"><img src=\"" + meta +
+                        payload + "\" style=\"width:50px;height:50px\"/></body></html>");
+    ASSERT_NE(doc, nullptr);
+    ASSERT_FALSE(doc->layers.empty());
+    ASSERT_FALSE(doc->layers.front()->children.empty());
+    auto* layer = doc->layers.front()->children.front();
+    EXPECT_EQ(layer->importDirective.format, "svg");
+    EXPECT_EQ(layer->importDirective.content, svg);
+    EXPECT_FALSE(HasImagePatternFill(layer));
+  }
+}
+
+PAG_TEST(PAGXHTMLImporterTest, ImgSvgDataUriRejectsInvalidMimeAndEncoding) {
+  const std::string svg = "<svg width=\"24\" height=\"24\"/>";
+  auto payload = pagx::Base64Encode(reinterpret_cast<const uint8_t*>(svg.data()), svg.size());
+  const std::string metadata[] = {
+      "data:image/svg+xmlz;base64,",    "DATA:IMAGE/SVG+XMLZ ;BASE64,",
+      "data:image/png;base64,",         "data:image/svg+xml;base64junk,",
+      "data:image/svg+xml;BASE64JUNK,", "data:image/svg+xml;encoding=base64,",
+      "data:image/svg+xml;base64=1,"};
+  for (const auto& meta : metadata) {
+    SCOPED_TRACE(meta);
+    auto doc = ParseRaw("<html><body style=\"width:50px;height:50px\"><img src=\"" + meta +
+                        payload + "\" style=\"width:50px;height:50px\"/></body></html>");
+    ASSERT_NE(doc, nullptr);
+    ASSERT_FALSE(doc->layers.empty());
+    ASSERT_FALSE(doc->layers.front()->children.empty());
+    auto* layer = doc->layers.front()->children.front();
+    EXPECT_EQ(FindSvgImportLayer(layer), nullptr);
+    EXPECT_TRUE(HasImagePatternFill(layer));
+  }
 }
 
 PAG_TEST(PAGXHTMLImporterTest, SvgDataUriPrologStrippedFromImportDirective) {

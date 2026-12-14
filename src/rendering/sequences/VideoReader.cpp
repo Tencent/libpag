@@ -123,7 +123,13 @@ std::shared_ptr<tgfx::ImageBuffer> VideoReader::onMakeBuffer(
     if (lastBuffer) {
       currentRenderedTime = currentDecodedTime;
     } else {
+#ifdef PAG_BUILD_FOR_WEB
+      if (!videoDecoder->isHardwareBacked()) {
+        fallbackPending = true;
+      }
+#else
       fallbackPending = true;
+#endif
       return keepFallbackBuffer(std::move(fallbackBuffer), result);
     }
   }

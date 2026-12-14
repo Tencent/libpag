@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Tests: an outside stroke next to another draw, with the two coalesced into one viewport. The
+     stroke's clip compares a padded extent against the shape, so the merged path has to keep that
+     padding or the whole stroke disappears.
+     Target: Stroke  Channel: color  Type: color
+     Ref: - -->
+<pagx width="320" height="200">
+  <Layer left="0" right="0" top="0" bottom="0">
+    <Rectangle left="0" right="0" top="0" bottom="0"/>
+    <Fill color="#F8FAFC"/>
+  </Layer>
+  <Layer id="coalescedStack" left="0" right="0" top="0" bottom="0">
+    <Rectangle position="90,100" size="90,70" roundness="10"/>
+    <Fill color="#FDE68A"/>
+    <Polystar position="210,100" type="polygon" pointCount="6" outerRadius="55" rotation="-90"/>
+    <Fill color="#0E7490"/>
+    <Stroke id="outline" color="#0F172A" width="12" align="outside"/>
+  </Layer>
+  <Animations>
+    <Animation id="outlineTint" duration="60" frameRate="60" loop="once">
+      <Object target="outline">
+        <Channel name="color" type="color">
+          <Key time="0" value="#0F172A" interpolation="linear"/>
+          <Key time="60" value="#B91C1C"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+</pagx>

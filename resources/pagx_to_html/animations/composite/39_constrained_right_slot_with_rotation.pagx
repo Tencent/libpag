@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Tests: a layer placed by right/bottom constraints whose own rotation animates. The constraint
+     slot is outside the pose, so the animated transform must not replace it.
+     Target: Composite  Channel: rotation.z  Type: float
+     Ref: - -->
+<pagx width="320" height="240">
+  <Layer width="320" height="240">
+    <Rectangle position="160,120" size="320,240"/>
+    <Fill color="#F8FAFC"/>
+  </Layer>
+  <Layer id="cornerBox" right="24" bottom="24" width="80" height="50">
+    <Rectangle position="40,25" size="80,50" roundness="6"/>
+    <Fill color="#1D4ED8"/>
+  </Layer>
+  <Animations>
+    <Animation id="cornerSpin" duration="60" frameRate="60" loop="once">
+      <Object target="cornerBox">
+        <Channel name="rotation.z" type="float">
+          <Key time="0" value="0" interpolation="linear"/>
+          <Key time="60" value="45"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+</pagx>

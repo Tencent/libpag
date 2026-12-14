@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Tests: a reversed dashed rounded rectangle keeps its native contour direction and convex
+     corners in the HTML export. The native contour starts at the upper tangent on the right edge
+     and immediately rounds the top-right corner counter-clockwise. A single long gap marks the
+     direction; the dash period of 359 does not divide the perimeter (~628.50).
+     Keep the Rectangle directly in the Layer, without Group or Trim, to exercise RectToPathData.
+     Ref: - -->
+<pagx width="320" height="200">
+  <Layer left="0" right="0" top="0" bottom="0">
+    <Rectangle left="0" right="0" top="0" bottom="0"/>
+    <Fill color="#F8FAFC"/>
+  </Layer>
+  <Layer left="0" right="0" top="0" bottom="0">
+    <Rectangle position="160,100" size="200,140" roundness="30" reversed="true"/>
+    <Fill color="#FFFFFF"/>
+    <Stroke color="#0E7490" width="8"
+            dashes="16,12,16,12,16,12,16,12,16,12,16,12,16,12,16,12,16,12,16,12,16,63"/>
+  </Layer>
+</pagx>
