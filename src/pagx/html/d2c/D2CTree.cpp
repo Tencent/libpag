@@ -454,9 +454,15 @@ void Converter::buildPaintPhase(std::vector<D2CNode>& out, const Layer* l, Layer
   view->contents = std::move(selected);
   auto first = out.size();
   build(out, view, false, offset, parentWidth);
+  // A stroke overlays its host with a transparent interior. Keep that interior clickable
+  // even when inference is disabled. Filled shapes, text and asset slots retain hit testing.
+  const bool strokeOnly = phase == LayerPlacement::Foreground &&
+                          First<Stroke>(view->contents, NodeType::Stroke) &&
+                          !First<Fill>(view->contents, NodeType::Fill);
   for (size_t i = first; i < out.size(); ++i) {
     out[i].source = l;
     out[i].partialLayerPaint = l->composition || !l->children.empty();
+    if (strokeOnly && out[i].kind == Kind::Shape) out[i].passThrough = true;
   }
 }
 void Converter::build(std::vector<D2CNode>& out, const Layer* l, bool flow, Point offset,

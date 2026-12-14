@@ -1097,6 +1097,9 @@ CLI_TEST(PAGXHTMLD2CTest, NativePainterOrder) {
   EXPECT_EQ(host.children[0].paint.at("background"), "#123456");
   EXPECT_EQ(host.children[1].plainText(), "between");
   EXPECT_TRUE(host.children[2].paint.count("box-shadow"));
+  EXPECT_TRUE(host.children[2].passThrough);
+  EXPECT_FALSE(host.children[0].passThrough);
+  EXPECT_FALSE(host.children[1].passThrough);
   EXPECT_FALSE(host.paint.count("box-shadow"));
 }
 
@@ -1152,8 +1155,8 @@ CLI_TEST(PAGXHTMLD2CTest, PaintedPanelKeepsContentInFlowBetweenItsPaintPhases) {
 }
 
 CLI_TEST(PAGXHTMLD2CTest, PaintedArtboardKeepsOverlapAndExplicitPositioning) {
-  for (std::string placement :
-       {"x=\"22\"", "x=\"80\" data-stack-positioning=\"absolute\"", "matrix=\"0,1,-1,0,110,12\""}) {
+  for (std::string placement : {"x=\"22\"", "x=\"80\" data-stack-positioning=\"absolute\"",
+                                "matrix=\"0,1,-1,0,110,12\"", "x=\"80\" z=\"5\""}) {
     auto doc = pagx::PAGXImporter::FromXML(
         R"(<pagx width="200" height="80">
       <Layer data-node-type="15" width="200" height="80">

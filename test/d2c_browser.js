@@ -415,6 +415,10 @@ async function paintedLayout(browser, cli, out) {
       <Layer id="clip" width="120" height="140" scrollRect="-4,-6,128,152">${paint}
         ${label('title', 0, 0, 100)}${label('footer', 0, 120, 120)}${label('body', 0, 20, 110)}
       </Layer>
+      <Layer id="explicit" width="40" height="40" layout="vertical">
+        <Rectangle position="20,20" size="40,40"/><Fill color="#FFFFFF"/>
+        <Stroke color="#123456" width="1" placement="foreground"/>${label('ok', 0, 0, 32)}
+      </Layer>
     </Layer></pagx>`);
   execFileSync(cli, ['export', '--html-profile', 'd2c', '--html-fit', 'none', '--input', src, '--output', dst]);
   for (const width of [320, 375]) {
@@ -428,7 +432,7 @@ async function paintedLayout(browser, cli, out) {
           const r = get(id).getBoundingClientRect();
           return [r.x - host.x, r.y - host.y, r.width, r.height];
         });
-        const hit = ids.map(id => {
+        const hit = [...ids, 'ok'].map(id => {
           const r = get(id).getBoundingClientRect();
           return document.elementFromPoint(r.x + 2, r.y + 2)?.dataset.nodeId;
         });
@@ -448,7 +452,7 @@ async function paintedLayout(browser, cli, out) {
       assert.deepEqual(result.layout, ['flex', 'grid']);
       assert.equal(result.clipped, 'hidden');
       assert.deepEqual(result.order, ['clip', 'title', 'footer', 'body', 'clip']);
-      assert.deepEqual(result.hit, result.ids);
+      assert.deepEqual(result.hit, [...result.ids, 'ok']);
       assert.deepEqual(result.before, [[5, 8, 42, 20], [52, 10, 55, 20], [6, 40, 105, 20],
         [4, 6, 100, 20], [4, 126, 120, 20], [4, 26, 110, 20]]);
       assert.deepEqual(result.edited, result.before);

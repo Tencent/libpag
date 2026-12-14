@@ -21,6 +21,7 @@
 #include <numeric>
 #include <regex>
 #include "pagx/html/d2c/D2CConverter.h"
+#include "pagx/utils/LayerTransformUtils.h"
 
 namespace pagx::d2c {
 namespace {
@@ -453,7 +454,10 @@ void GroupLocalRun(D2CNode& n) {
 std::string Converter::flowPaintedContent(D2CNode& n, const Expanded& ex, size_t first,
                                           size_t end) {
   auto& nodes = n.children;
-  if (ex.children.size() != end - first || n.source->mask || !Translation(placement(n.source)))
+  auto translated = [&](const Layer* layer) {
+    return !HasLayer3DTransform(layer) && !layer->preserve3D && Translation(placement(layer));
+  };
+  if (ex.children.size() != end - first || n.source->mask || !translated(n.source))
     return "ambiguous painted content bounds";
   const Node* parent = nullptr;
   bool intrinsic = false;
@@ -473,7 +477,7 @@ std::string Converter::flowPaintedContent(D2CNode& n, const Expanded& ex, size_t
       return "different content scopes";
     parent = owner->second;
     if (!FlowItem(layer) || k.flow || k.staticAnchor) return "explicit positioning";
-    if (layer->mask || !Translation(placement(layer)) || !k.transform.empty() || k.inkBounds)
+    if (layer->mask || !translated(layer) || !k.transform.empty() || k.inkBounds)
       return "masked or transformed child";
     if (k.box.isEmpty() || !Contains(viewport, k.box, 0.01f)) return "content exceeds container";
     intrinsic |= k.centeredText || k.truncate || (k.kind == Kind::Text && !k.fixedHeight);
@@ -512,8 +516,6 @@ std::string Converter::flowPaintedContent(D2CNode& n, const Expanded& ex, size_t
   n.layout.emplace();
   n.inferred = true;
   n.fits = false;
-  for (size_t i = 0; i < nodes.size(); ++i)
-    if (i < first || i >= end) nodes[i].passThrough = true;
   size_t dest = first;
   float bottom = 0;
   for (const auto& row : rows) {
