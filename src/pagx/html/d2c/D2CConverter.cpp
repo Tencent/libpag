@@ -39,6 +39,11 @@ bool LayoutWrapper(const Layer* l) {
   return l->name == "__layout" && l->layout != LayoutMode::None && l->contents.empty() &&
          !l->mask && !l->hasScrollRect && !l->clipToBounds && TransparentWrapper(l);
 }
+bool ClipWrapper(const Layer* l) {
+  return l && l->name == "__clip" && l->mask && l->mask != l && l->contents.empty() &&
+         Metadata(l, "node-id").empty() && Metadata(l, "node-type").empty() &&
+         TransparentWrapper(l);
+}
 bool Big(const Layer* l) {
   return l->width >= 320 && l->height >= 320;
 }
@@ -323,23 +328,47 @@ void Converter::cull(const Layer* root) {
   occluded = std::move(marks);
 }
 
-// Imported clip helpers may be selected as the artboard. Include the owning layer's paint
-// when the helper is its only visible child and the viewport is in the same coordinate space.
-Frame Converter::drawingFrame(const Frame& frame) const {
-  auto* layer = frame.layer;
-  if (!layer || layer->name != "__clip" || !layer->mask || !TransparentWrapper(layer)) return frame;
+// A real design layer can also be named __clip. Only an anonymous viewport with a sibling
+// mask and an unambiguous owner can inherit that owner's paint or design identity.
+const Layer* Converter::clipOwner(const Layer* layer) const {
   auto it = sourceParents.find(layer);
   if (it == sourceParents.end() || !it->second || it->second->nodeType() != NodeType::Layer)
-    return frame;
+    return nullptr;
   auto* owner = static_cast<const Layer*>(it->second);
-  if (owner == layer || owner->composition || !owner->visible ||
-      std::any_of(owner->children.begin(), owner->children.end(), [&](const Layer* sibling) {
-        return sibling && sibling != layer && !masks.count(sibling) && sibling->visible &&
-               sibling->alpha > 0;
-      })) return frame;
+  auto mask = sourceParents.find(layer->mask);
+  if (owner == layer || owner->composition || !owner->visible || mask == sourceParents.end() ||
+      mask->second != owner)
+    return nullptr;
+  for (auto* sibling : owner->children) {
+    if (!sibling || sibling == layer || sibling == layer->mask) continue;
+    if (Metadata(sibling, "node-type") == "15" ||
+        (!masks.count(sibling) && sibling->visible && sibling->alpha > 0))
+      return nullptr;
+  }
+  return owner;
+}
+
+Frame Converter::drawingFrame(const Frame& frame) const {
   auto result = frame;
-  result.layer = owner;
+  if (ClipWrapper(frame.layer)) {
+    if (auto* owner = clipOwner(frame.layer)) result.layer = owner;
+  }
   return result;
+}
+
+const Layer* Converter::sourceRoot(const Layer* root, HTMLD2CFrameReport& report) const {
+  // Source traversal may span several wrappers. Never change the selected viewport or
+  // re-run occlusion on the expanded metadata scope.
+  std::unordered_set<const Layer*> seen;
+  while (ClipWrapper(root)) {
+    auto* owner = clipOwner(root);
+    if (!owner || !seen.insert(root).second) {
+      report.diagnostics.push_back("unresolved clip owner: " + root->id);
+      break;
+    }
+    root = owner;
+  }
+  return root;
 }
 
 std::vector<Frame> Converter::frames(std::string* error) {

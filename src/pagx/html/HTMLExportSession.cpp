@@ -96,7 +96,7 @@ struct Session {
     if (converter) converter->selectPage(drawing.layer);
     std::optional<d2c::SourceMap> sources;
     if (options.sourceMap) {
-      sources.emplace(drawing.layer, document.layers, *converter);
+      sources.emplace(converter->sourceRoot(drawing.layer, stats), document.layers, *converter);
       ctx.sources = &*sources;
     }
     stats.name = f.name;

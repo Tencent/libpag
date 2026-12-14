@@ -301,6 +301,78 @@ CLI_TEST(PAGXHTMLD2CTest, DesignIdentitySurvivesFoldingAndSharedDefinitions) {
   EXPECT_EQ(graph.find("data-node-id=\"shared\"", shared + 1), std::string::npos);
 }
 
+CLI_TEST(PAGXHTMLD2CTest, ClipSelectionRetainsDesignOwnerWithoutChangingTheViewport) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="800" height="600">
+    <Layer id="owner" name="Panel" data-node-id="design" data-node-type="4" x="80" y="30"
+           width="440" height="360" data-component-id="panel" data-component-properties="">
+      <Rectangle size="440,360" position="220,180"/><Fill color="#AC3456"/>
+      <Layer id="outerMask" visible="false"><Rectangle size="440,360"/><Fill/></Layer>
+      <Layer id="outer" name="__clip" mask="@outerMask" width="440" height="360">
+        <Layer id="innerMask" visible="false"><Rectangle size="420,340"/><Fill/></Layer>
+        <Layer id="inner" name="__clip" mask="@innerMask" width="420" height="340">
+          <Layer id="title" data-node-type="13"><Text text="Heading"/></Layer>
+        </Layer>
+      </Layer>
+    </Layer></pagx>)");
+  ASSERT_TRUE(doc);
+  auto dir = ProjectPath::Absolute("test/out/ClipSource");
+  auto render = pagx::HTMLExportRequest{};
+  render.frameIndex = 1;
+  render.sourceMap = true;
+  auto handoff = render;
+  handoff.graphics = pagx::HTMLGraphicsMode::Handoff;
+  for (auto request : {render, handoff, pagx::HTMLExportRequest::D2C()}) {
+    pagx::HTMLD2CReport report;
+    std::string error;
+    auto html = pagx::HTMLExporter::ToHTML(*doc, dir, pagx::HTMLOutputMode::Fragment, request,
+                                           &report, &error);
+    ASSERT_FALSE(html.empty()) << error;
+    ASSERT_EQ(report.frames.size(), 1u);
+    EXPECT_EQ(report.frames[0].sourceId, "inner");
+    EXPECT_EQ(report.frames[0].width, 420);
+    EXPECT_EQ(report.frames[0].height, 340);
+    auto start = html.find("<template data-pagx-source-map");
+    ASSERT_NE(start, std::string::npos);
+    auto graph = html.substr(start, html.find("</template>", start) - start);
+    EXPECT_NE(graph.find("data-node-id=\"design\""), std::string::npos);
+    EXPECT_NE(graph.find("data-component-properties=\"\""), std::string::npos);
+    EXPECT_NE(graph.find("data-node-id=\"outer\""), std::string::npos);
+    EXPECT_NE(graph.find("data-node-id=\"inner\""), std::string::npos);
+    EXPECT_NE(graph.find("data-node-id=\"title\""), std::string::npos);
+    EXPECT_EQ(html.substr(0, start).find("#AC3456"), std::string::npos);
+    auto zip = pagx::HTMLExporter::ToData(*doc, request, &report, &error);
+    ASSERT_TRUE(zip) << error;
+    std::unordered_map<std::string, std::string> entries;
+    ASSERT_TRUE(ExtractZipEntries(zip.get(), &entries, &error)) << error;
+    EXPECT_NE(entries.at("index.html").find(graph), std::string::npos);
+  }
+}
+
+CLI_TEST(PAGXHTMLD2CTest, NamedBoardAndSiblingBoardsKeepIndependentSources) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="800" height="600">
+    <Layer id="owner" data-node-type="4">
+      <Layer id="mask" visible="false"><Rectangle size="400,400"/><Fill/></Layer>
+      <Layer id="first" name="__clip" mask="@mask" data-node-type="15" width="400" height="400"/>
+      <Layer id="other" name="Second" data-node-type="15" width="400" height="400"/>
+    </Layer></pagx>)");
+  ASSERT_TRUE(doc);
+  auto request = pagx::HTMLExportRequest::D2C();
+  request.frameIndex = 1;
+  for (bool hideSibling : {false, true}) {
+    doc->findNode<pagx::Layer>("other")->visible = !hideSibling;
+    for (auto graphics : {pagx::HTMLGraphicsMode::Handoff, pagx::HTMLGraphicsMode::Render}) {
+      request.graphics = graphics;
+      auto html =
+          pagx::HTMLExporter::ToHTML(*doc, ProjectPath::Absolute("test/out/ClipSource"),
+                                     pagx::HTMLOutputMode::FullDocument, request, nullptr, nullptr);
+      ASSERT_NE(html.find("data-node-id=\"first\""), std::string::npos);
+      EXPECT_NE(html.find("data-node-id=\"mask\""), std::string::npos);
+      EXPECT_EQ(html.find("data-node-id=\"other\""), std::string::npos);
+      EXPECT_EQ(html.find("data-node-id=\"owner\""), std::string::npos);
+    }
+  }
+}
+
 CLI_TEST(PAGXHTMLD2CTest, BoundPaintSurvivesRoundTripAndStyleOptimization) {
   auto doc = pagx::PAGXImporter::FromXML(R"xml(<pagx width="220" height="80">
     <Layer><Text text="Brand"/><Fill><SolidColor color="#334455" data-css-color="color :  var(--c1, var(--brand-2px, #ABCDEF))"/></Fill></Layer>

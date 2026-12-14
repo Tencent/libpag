@@ -82,6 +82,7 @@ class Converter {
   void selectPage(const Layer* root);
   D2CNode buildPage(const Frame& frame, HTMLD2CFrameReport& report);
   Frame drawingFrame(const Frame& frame) const;
+  const Layer* sourceRoot(const Layer* drawingRoot, HTMLD2CFrameReport& report) const;
   Rect localBounds(const Layer* layer);
   Rect parentBounds(const Layer* layer, bool maskAware = false);
   const Expanded& expand(const Layer* layer);
@@ -109,6 +110,7 @@ class Converter {
   std::unordered_map<const Layer*, Rect> extents = {};
   std::unordered_map<const Layer*, Stats> statistics = {};
   std::unordered_map<const Layer*, const Node*> sourceParents = {};
+  const Layer* clipOwner(const Layer* layer) const;
   std::unordered_set<const Layer*> building = {};
   std::vector<const Layer*> instances = {};
   std::shared_ptr<PAGXDocument> paintScopes = {};
