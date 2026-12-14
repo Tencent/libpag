@@ -6,7 +6,7 @@
 2. [全局端到端执行流程图](#2-全局端到端执行流程图)
 3. [目录文件划分与核心数据结构](#3-目录文件划分与核心数据结构)
 4. [分阶段深度执行流程解析](#4-分阶段深度执行流程解析)
-   - [阶段 0：多态入口、会话校验与文档准备（`D2CExporter.cpp`）](#阶段-0多态入口会话校验与文档准备d2cexportercpp)
+   - [阶段 0：多态入口、会话校验与文档准备（`HTMLExportSession.cpp`）](#阶段-0多态入口会话校验与文档准备htmlexportsessioncpp)
    - [阶段 1：文档建索引、模式探测与保守遮挡剔除（`D2CConverter.cpp`）](#阶段-1文档建索引模式探测与保守遮挡剔除d2cconvertercpp)
    - [阶段 2：画板发现、包装层展开与多坐标系几何解算（`D2CConverter.cpp` / `D2CGeometry.cpp`）](#阶段-2画板发现包装层展开与多坐标系几何解算d2cconvertercpp--d2cgeometrycpp)
    - [阶段 3：逐画板递归构建 IR 树与单子折叠（`D2CTree.cpp` / `D2CGraphics.cpp` / `D2CText.cpp` / `D2CSvg.cpp`）](#阶段-3逐画板递归构建-ir-树与单子折叠d2ctreecpp--d2cgraphicscpp--d2ctextcpp--d2csvgcpp)
@@ -39,33 +39,31 @@
 
 ```mermaid
 flowchart TD
-    subgraph Stage0 ["阶段 0：多态入口、会话校验与文档准备 (D2CExporter.cpp)"]
+    subgraph Stage0 ["阶段 0：多态入口、会话校验与文档准备 (HTMLExportSession.cpp)"]
         direction TB
         CLI(["CLI: pagx export --format html --html-profile d2c<br/>CommandExport::ExportToHTML()"]) --> Load["PAGXImporter::FromFile()<br/>PrepareDocumentForRendering()"]
         Load --> API_Files(["HTMLExporter::ToD2CFiles(doc, filePath, opts)"])
-        API_HTML(["HTMLExporter::ToD2CHTML(doc, resourceDir, mode, opts)"]) --> OpenSingle["Session::open(doc, single=true)"]
+        API_HTML(["HTMLExporter::ToD2CHTML(doc, resourceDir, mode, opts)"]) --> OpenSingle["Session::open(single=true)"]
         API_Data(["HTMLExporter::ToD2CData(doc, opts)"]) --> OpenSingle
-        API_Files --> OpenBatch["Session::open(doc, single=false)"]
+        API_Files --> OpenBatch["Session::open(single=false)"]
 
-        OpenSingle --> Validate["参数校验 (iconMax / scopeId / fontCSS)<br/>调用共享 PrepareHTMLDocument(doc)：按需 applyLayout() 并检查未解析导入"]
+        OpenSingle --> Validate["参数校验 (iconMax / scopeId / fontCSS)<br/>按需 applyLayout() 并检查未解析导入"]
         OpenBatch --> Validate
     end
 
-    subgraph Stage1_2 ["阶段 1 & 2：文档级建索引、保守遮挡剔除与画板选择 (D2CConverter.cpp)"]
+    subgraph Stage1_2 ["阶段 1 & 2：建立文档索引并选择画板 (D2CConverter.cpp)"]
         direction TB
         Validate --> InitConv["构造 d2c::Converter(doc, opts)：<br/>1. CollectMaskReferenceLayers() 标记蒙版引用层<br/>2. 探测 design 设计稿标志与 staticLayout 静态布局门禁<br/>3. 记录唯一 sourceParents 与定位标记冲突数 conflicts"]
-        InitConv --> NeedCull{"opts.cullOccluded<br/>且 staticLayout?"}
-        NeedCull -- "是" --> DoCull["Converter::cull() 保守遮挡剔除：<br/>同父兄弟逆序扫描，仅当上层为完全不透明无圆角矩形<br/>且完全覆盖下层可证明绘制范围/裁剪窗（无混合/毛玻璃屏障）时剔除"]
-        NeedCull -- "否" --> FindFrames["Converter::frames() 发现与筛选画板：<br/>· design 稿优先选 node-type=15 及同级 &gt;=320 的 4/16 层<br/>· 无画板线索回退整张文档画布 nullptr ('page')<br/>· 单页入口要求唯一匹配，批量入口生成防冲突文件名清单"]
-        DoCull --> FindFrames
+        InitConv --> FindFrames["Converter::frames() 筛选画板<br/>单页入口检查唯一匹配，批量入口生成文件名"]
     end
 
     subgraph Stage3_5 ["阶段 3 ~ 5：逐画板 IR 构建、流式布局推断与语义标注"]
         direction TB
         FindFrames --> FrameLoop["按场景顺序遍历每个选中画板 Frame → Session::render()"]
-        FrameLoop --> BuildIR["阶段 3：Converter::buildPage(frame, stats)<br/>扣除一次画板原点偏移 (-bounds.x, -bounds.y)<br/>递归调用 build() 构建六类 D2CNode 子树 (穿透包装层 + Collapse 单子折叠)"]
-        BuildIR --> SubFlow["阶段 4a (容器返回前)：对无显式布局的 Box 子容器<br/>执行自底向上 Flowify(node, root=false)"]
-        SubFlow --> PageFlow["阶段 4b (整页级)：若 staticLayout 且 !page.layout<br/>执行顶层 Flowify(page, root=true)"]
+        FrameLoop --> SelectPage["selectPage 按绘制根执行静态遮挡分析<br/>sourceRoot 只决定来源图范围"]
+        SelectPage --> BuildIR["阶段 3：Converter::buildPage(frame, stats)<br/>扣除一次画板原点偏移 (-bounds.x, -bounds.y)<br/>递归调用 build() 构建六类 D2CNode 子树 (穿透包装层 + Collapse 单子折叠)"]
+        BuildIR --> SubFlow["阶段 4a 容器布局<br/>静态、无显式布局的普通容器使用 Flowify<br/>绘制分段的容器单独推断真实内容"]
+        SubFlow --> PageFlow["阶段 4b 整页布局<br/>有绘制分段时复用内容推断<br/>普通静态画板使用 Flowify(page, root=true)"]
         PageFlow --> SemPass["阶段 5：Annotate(page) 整页语义标注<br/>识别 button / h1~h3~p~span / header / nav / footer / section<br/>沿树向下传播 semanticContext 生成语义类名提示 hint"]
     end
 
@@ -93,20 +91,20 @@ flowchart TD
 | :--- | ---: | :--- | :--- |
 | `include/pagx/HTMLD2COptions.h` | 71 | `HTMLD2CFit`、`HTMLD2COptions`、`HTMLD2CReport` | 定义视口适配枚举、选板/剔除/图标/资源目录/作用域/字体等配置项，以及文档级与画板级诊断报告结构 |
 | `include/pagx/HTMLExporter.h` | 210 | `ToD2CHTML`、`ToD2CFiles`、`ToD2CData` | 在 `HTMLExporter` 上声明三态 D2C 静态导出入口，保持原有 `HTMLExportOptions` 二进制 ABI 兼容 |
-| `D2CExporter.cpp` | 220 | `Session`、`Destinations`、`d2c::Publish` | 会话生命周期管理、选项正则校验、多画板重名安全落盘路径推导、临时目录原子发布（`rename`）与内存 ZIP 编排 |
-| `D2CNode.h` | 150 | `D2CNode`、`Layout`、`TextRun`、`SvgContent`、`Frame` | 定义 6 类 IR 节点（`Box/Text/Input/Shape/Placeholder/Slot`）、弹性盒描述、富文本分片与 SVG 载荷 |
-| `D2CConverter.h` / `D2CConverter.cpp` | 491 | `Converter::Converter`、`expand`、`cull`、`frames` | 文档级索引初始化、`design`/`staticLayout` 判定、`__layout`/`__clip` 透明展开、保守遮挡剔除及画板发现过滤 |
+| `HTMLExportSession.cpp` | 316 | `Session`、`Destinations`、`Publish` | 会话生命周期管理、选项正则校验、多画板重名安全落盘路径推导、临时目录原子发布（`rename`）与内存 ZIP 编排 |
+| `D2CNode.h` | 153 | `D2CNode`、`Layout`、`TextRun`、`SvgContent`、`Frame` | 定义 6 类 IR 节点（`Box/Text/Input/Shape/Placeholder/Slot`）、Flex 和 Grid 描述、富文本分片与 SVG 载荷 |
+| `D2CConverter.h` / `D2CConverter.cpp` | 578 | `Converter::Converter`、`expand`、`cull`、`frames`、`sourceRoot` | 文档级索引初始化、`design`/`staticLayout` 判定、`__layout`/`__clip` 透明展开、保守遮挡剔除及画板发现过滤 |
 | `D2CGeometry.cpp` | 260 | `placement`、`localBounds`、`parentBounds`、`subtreeExtent` | 区分设计稿作者矩阵与布局解算坐标、计算本地包围盒/父系包围盒/未裁剪子树外延，提供 CSS 数值格式化工具 |
-| `D2CTree.cpp` | 646 | `buildPage`、`build`、`graphic`、`Collapse`、`SelectPaint` | 递归将 `Layer` 子树编译为 `D2CNode` 树：分流槽位、纯文本、蒙版组、图形/占位、复杂插画、四阶段混合绘制容器与单子折叠 |
+| `D2CTree.cpp` | 696 | `buildPage`、`build`、`graphic`、`Collapse`、`SelectPaint` | 递归将 `Layer` 子树编译为 `D2CNode` 树：分流槽位、纯文本、蒙版组、图形/占位、复杂插画、四阶段混合绘制容器与单子折叠 |
 | `D2CGraphics.cpp` | 355 | `Converter::paint`、`PaintValue`、`RoundRect` | 将填充、线性/径向渐变、三次贝塞尔圆角路径、细线、虚线/实线描边、内外阴影、背景模糊与亮度滤镜转译为 CSS 属性表 |
 | `D2CText.cpp` | 220 | `Converter::textNode`、`RestoreLines` | 提取富文本 `TextRun`（含渐变字、描边字、大小写、阴影），从 `GlyphRun` 基线恢复隐式换行，判定定宽折行与单行省略 |
 | `D2CSvg.cpp` | 324 | `Converter::svg`、`SvgWriter` | 在 `--html-svg-icons` 开启时将复杂矢量层（含 `MergePath`/`RoundCorner`/`TrimPath`/`Polystar` 修饰器与蒙版）转为内联 SVG 载荷（上限 1500 步） |
-| `D2CFlowLayout.cpp` | 469 | `Flowify`、`Infer`、`Region`、`InputField`、`GroupLocalRun` | 吸收全铺背景，沿 Y/X 轴投影递归恢复行列 Flex 与 `<label><input>`；失败时回退至局部穿透 Flex 条带与静态撑高锚点 |
+| `D2CFlowLayout.cpp` | 574 | `Flowify`、`flowPaintedContent`、`Infer`、`Region`、`GroupLocalRun` | 恢复行列 Flex 和输入框，单独处理绘制分段的容器及需要保持绘制顺序的 Grid 行 |
 | `D2CSemantics.cpp` | 227 | `Annotate`、`Button`、`Meaningful` | 整页布局定型后标注 `button`、`h1~h3/p/span`、`header`、`nav`、`footer`、`section`，并向下传播语义上下文生成类名提示 |
 | `D2CColorBinding.h/.cpp` | 187 | `ColorBinding::Read`、`cssValue`、`cssProperty` | 解析画笔与共享色源上的 `data-css-color` 主题变量绑定（支持嵌套 `var()` 与颜色函数 fallback，以及 `color-mix` 独立透明度合成） |
 | `D2CSourceMap.h/.cpp` | 224 | `SourceMap` | 构建画板级 `<template data-pagx-source-map>` 原始节点图，并为可见 DOM 元素生成 `data-pagx-owner/source-ref/instance-path` 属性 |
 | `D2CEmitter.h/.cpp` | 451 | `Emitter::prepare`、`emit`、`symbol`、`write` | 预扫描自定义变量与主字体，遍历 IR 生成 HTML 标签、`<svg class="sprite">` 精灵图、组件 `<template>` 及缩放脚本 |
-| `D2CStyle.cpp` | 399 | `Emitter::nodeStyle`、`stylesheet`、`Units` | 计算节点级盒模型/Flex/文本/图片适配 CSS，提取高频调色板 `--cN` 与字体 `--ff-*`，在保护 `var()` 前提下执行响应式单位换算 |
+| `D2CStyle.cpp` | 421 | `Emitter::nodeStyle`、`stylesheet`、`Units` | 计算节点级盒模型/Flex/Grid/文本/图片适配 CSS，提取高频调色板 `--cN` 与字体 `--ff-*`，在保护 `var()` 前提下执行响应式单位换算 |
 | `D2CAssets.cpp` | 124 | `Assets::resolve`、`Assets::pathFor` | 按优先级解析内存 `Image::data`、`data:` URI、`hash:` 资源目录与相对路径图片，防目录穿越并写出磁盘或 ZIP 资源 |
 
 ### 3.2 核心 IR 结构 `D2CNode`
@@ -130,70 +128,30 @@ flowchart TD
 
 ## 4. 分阶段深度执行流程解析
 
-### 阶段 0：多态入口、会话校验与文档准备（`D2CExporter.cpp`）
+### 阶段 0：多态入口、会话校验与文档准备（`HTMLExportSession.cpp`）
 
-三个公共静态接口均通过内部 `Session` 结构（`D2CExporter.cpp` 第 37–88 行）统一调度：
+三个公共入口共用 [HTMLExportSession.cpp](../HTMLExportSession.cpp) 的 `Session`。导出会话校验选项并准备资源，按需执行 `applyLayout()` 和检查外部导入。选板、来源映射、布局推断或 Handoff 等功能需要分析设计树时，会话建立一次 `Converter` 索引。
 
-```45:84:src/pagx/html/d2c/D2CExporter.cpp
-  bool open(PAGXDocument& doc, bool single) {
-    if (error) error->clear();
-    if (report) *report = {};
-    if (!std::isfinite(options.iconMax) || options.iconMax <= 0)
-      return Fail(error, "iconMax must be positive and finite");
-    static const std::regex scope("[A-Za-z_][A-Za-z0-9_-]*");
-    if (!options.scopeId.empty() && !std::regex_match(options.scopeId, scope))
-      return Fail(error, "invalid D2C scopeId");
-    static const std::regex cssURL(R"re(https?://[^\s<>"']+)re");
-    if (!options.fontCSS.empty() && !std::regex_match(options.fontCSS, cssURL))
-      return Fail(error, "fontCSS must be an HTTP(S) stylesheet URL");
-    if (!PrepareHTMLDocument(doc))
-      return Fail(error, "document layout failed or external imports are unresolved");
-    converter.emplace(doc, options);
-    frames = converter->frames(error);
-    if (report) {
-      report->positioningConflicts = converter->conflicts;
-      report->occluded = converter->occludedCount();
-    }
-    if (frames.empty()) return false;
-    if (single && frames.size() > 1) {
-      std::string message = "select one D2C frame by name or one-based index:";
-      for (auto& f : frames) message += " " + std::to_string(f.index) + "='" + f.name + "'";
-      return Fail(error, message);
-    }
-    return true;
-  }
-  std::string render(const Frame& f, HTMLOutputMode mode, HTMLWriterContext& ctx,
-                     HTMLD2CFrameReport& stats) {
-    auto page = converter->buildPage(f, stats);
-    d2c::Assets assets(ctx, options);
-    d2c::SourceMap sources(f.layer, document.layers, *converter);
-    d2c::Emitter emitter(options, stats, assets, sources);
-    auto html = emitter.write(page, mode);
-    if (!assets.error.empty()) {
-      Fail(error, "frame '" + f.name + "': " + assets.error);
-      return {};
-    }
-    return html;
-  }
-```
+1. `open` 按配置选择画板或整个文档画布。
+2. `render` 为每页区分选定视口、绘制根与来源根。绘制根限定遮挡分析范围，来源根决定 `SourceMap` 的定义范围，报告仍使用选定画板的名称、ID 和尺寸。
+3. `BuildHTML` 生成页面，`completed` 汇总每页的遮挡数量和诊断。
 
-- **共享文档前置准备**：调用 `HTMLExporter.cpp` 中的 `PrepareHTMLDocument(doc)`，在 `!doc.isLayoutApplied()` 时自动执行 `doc.applyLayout()` 解算约束、百分比与文本 `GlyphRun`，并拦截含未解析外部导入（`hasUnresolvedImports()`）的文档。
-- **单画板 vs 批量多画板路由**：
+- **单画板与批量导出**
   - `ToD2CHTML` / `ToD2CData` 传入 `single = true`，若匹配画板多于 1 张则返回候选序号与名称提示调用方显式指定 `frameName` 或 `frameIndex`。
   - `ToD2CFiles` 传入 `single = false`，只建立一次 `Converter` 文档索引，通过 `Destinations()` 为多画板生成 `<stem>-<清洗后画板名>.html`（对 `Board/A` 与 `Board:A` 等清洗后同名路径自动追加 `-2`、`-3` 大小写不敏感去重后缀），每张画板拥有独立同名资源目录。
-- **无损原子发布（`d2c::Publish`）**：磁盘写入 HTML 页面和图片资源时，先在目标父目录下创建独占临时目录 `.pagx-stage-N/content` 完成完整写入并校验流状态，再通过 `fs::rename` 原子替换目标路径，避免异常中断留下半截损坏文件。
+- **写入磁盘**　`Publish` 先把页面或单个资源完整写入目标父目录中的临时文件，再通过 `fs::rename` 替换目标文件。
 
 ---
 
 ### 阶段 1：文档建索引、模式探测与保守遮挡剔除（`D2CConverter.cpp`）
 
-`Converter` 构造函数（第 102–137 行）在遍历图层前建立三类全局上下文：
+`Converter` 与导出会话分别负责文档索引和逐页分析。
 
 1. **蒙版定义层隔离**：调用 `CollectMaskReferenceLayers(doc, &masks)` 收集所有被 `Layer::mask` 引用的图层；此后 `Converter::omitted(layer)` 按优先级区分四类省略原因：`"hidden"`（`!visible`）、`"zero-opacity"`（`alpha <= 0`）、`"mask"`（作为蒙版被引用）、`"covered"`（被上层完全遮挡）。
 2. **双模式与静态性门禁**：
    - **`design` 模式**：只要任一图层带有 `customData["node-type"]` 或存在 `__layout` 辅助包装层，即置 `design = true`，启用设计稿元数据语义（如 `stack-positioning`、`cocraft-width-size-type`、画板搜索规则与布局偏移剥离）。
    - **`staticLayout` 门禁**：当文档包含动画（`Animation` / `timelines`）、数据绑定（`DataBind` / `ViewModel` / `vmContext`）、状态机（`StateMachine`）或外部挂载合成（`isMountedComposition` / `externalDoc`）时置 `staticLayout = false`，**自动跳过静态遮挡剔除与启发式 `Flowify` 布局重构**，防止破坏运行时动态属性。
-3. **保守遮挡剔除（`Converter::cull()`，第 178–296 行）**：
+3. **逐页遮挡剔除**（`Converter::selectPage` 和 `Converter::cull`）
    - 当 `options.cullOccluded && staticLayout` 时触发，按同父子列表逆序考察上层 `upper` 对下层兄弟 `lower` 的覆盖关系：
    - **上层不透明矩形证明（`Cover(upper)`）**：要求 `upper` 无圆角（`roundness == 0`）、`alpha == 1`、`BlendMode::Normal`、无蒙版/滤镜/图层样式/3D 变换/约束，且画笔为无 `ColorBinding` 主题变量绑定的纯不透明实色或全不透明色标渐变（防止主题切换为半透明色时漏出底层）；矩阵仅允许平移、缩放、镜像或 90° 整倍旋转。
    - **中间采样屏障（`backdrop`）**：若某兄弟子树含非 `Normal` 混合模式或 `BackgroundBlurStyle`（毛玻璃需采样底层画布），立即中断（`break`）越过该层的向下剔除。
@@ -204,10 +162,10 @@ flowchart TD
 
 ### 阶段 2：画板发现、包装层展开与多坐标系几何解算（`D2CConverter.cpp` / `D2CGeometry.cpp`）
 
-1. **画板发现与回退（`Converter::frames`，`D2CConverter.cpp` 第 298–358 行）**：
+1. **画板发现与回退（`Converter::frames`）**：
    - **设计稿模式（`design == true`）**：按层级扫描可见层（自动穿透顶层 `__layout`）。若某级出现 `node-type == "15"`（标准画板），选取该级所有 `15` 以及宽高均 `>= 320` 的 `4 / 16` 大容器层；若全树无 `15`，则从顶层沿仅含大尺寸候选（`>= 320×320`）的单层包装链向下剥离，取该级所有非文本层（`node-type != "13"`）。
    - **普通画布回退**：若仍无候选（普通 PAGX 文档，或设计稿顶层仅有纯文本），推入 `layer = nullptr`（名称 `"page"`，尺寸 `doc.width × doc.height`）。
-2. **透明辅助层展开（`Converter::expand`，`D2CConverter.cpp` 第 150–176 行）**：
+2. **透明辅助层展开（`Converter::expand`）**：
    - 在 `design` 模式下穿透两类编译器/设计器生成的透明包装层：
      - `__layout`：将子层的 `LayoutMode` 提升赋给当前容器 `result.layout`，并直接提升孙层为流内候选；
      - `__clip`：当满足透明无变换且 `scrollRect` 原点为 `(0, 0)` 时，标记 `result.clip = true` 并递归拍平其子层列表。
@@ -264,7 +222,11 @@ flowchart TD
 
 ### 阶段 4：自底向上与整页布局推断（`D2CFlowLayout.cpp`）
 
-对于未携带显式自动布局（`!n.layout`）的容器，`Flowify(node, root, report)`（第 439–468 行）在子节点几何齐备后尝试将绝对坐标还原为响应式文档流：
+静态容器优先使用原稿中的显式布局。无显式布局时，推断方式取决于容器是否拆分自身绘制。
+
+- `buildContents` 在背景和前景之间标记真实子层的范围。`flowPaintedContent` 验证坐标系、父层、合成实例、变换和几何范围。绘制顺序与行列顺序一致时复用 `MakeRun` 生成 Flex 行。每行只有一个内容项、行间互不重叠且顺序不同时，`Layout::gridRows` 和 `D2CNode::gridRow` 指定视觉位置，DOM 保持原有顺序。固定绘制边界内的内容不会触发外层的 `staticAnchor`。
+- 无法完整分行时，仅在确认独立的连续兄弟范围内尝试局部 Flex。合成展开、显式绝对定位、三维变换或跨蒙版的候选保留原定位。前景纯描边允许指针穿透，正文、填充与资源占位保留命中能力。
+- 普通容器在子节点几何齐备后调用 `Flowify(node, root, report)`，下图描述这条路径。
 
 ```mermaid
 flowchart TD
@@ -327,11 +289,11 @@ flowchart TD
 
 ### 阶段 6：源码映射、样式去重、资源解析与响应式封装（`D2CSourceMap.cpp` / `D2CEmitter.cpp` / `D2CStyle.cpp` / `D2CAssets.cpp`）
 
-进入 `Session::render()` 后，由 `SourceMap`、`Assets` 与 `Emitter` 协同生成最终 HTML：
+`Session::render()` 保留选定画板的名称和视口，对绘制根执行 `selectPage`。启用来源映射时，`sourceRoot` 从绘制根沿可确认归属的匿名裁剪层向上查找所属设计容器。扩大来源范围只影响定义图，绘制与遮挡分析仍限于原来的范围。
 
 ```mermaid
 flowchart TD
-    RenderIn(["Session::render(frame, mode, ctx, stats)"]) --> GenMap["1. SourceMap 构造 (D2CSourceMap.cpp)：<br/>从 frame.layer 或 doc.layers 出发 BFS 编码原始图层与预合成<br/>记录 data-pagx-omitted 与画笔/滤镜元数据节点<br/>产出 &lt;template data-pagx-source-map&gt;"]
+    RenderIn(["Session::render(frame, mode, ctx, stats)"]) --> GenMap["1. SourceMap 构造 (D2CSourceMap.cpp)：<br/>从 sourceRoot 或 doc.layers 出发 BFS 编码原始图层与预合成<br/>记录 data-pagx-omitted 与画笔/滤镜元数据节点<br/>产出 &lt;template data-pagx-source-map&gt;"]
 
     GenMap --> Prepare["2. Emitter::prepare(page) (D2CEmitter.cpp)：<br/>· 扫描全部 var(--*) 记入 authoredVariables 防命名冲突<br/>· 选出自适应单位变量名 (--u / --u2...)<br/>· 统计出现最多的主字体 dominant 与组件复用次数 components"]
 
@@ -341,7 +303,7 @@ flowchart TD
 
     subgraph NodeEmit ["单节点发射流水线 Emitter::emit()"]
         direction TB
-        NStart["若 useImageAsset 且无 svg → Assets::resolve(image)<br/>(优先级: Image::data → data: URI → assetsDirectory 哈希图 → 本地相对路径)"] --> CalcCSS["nodeStyle() 计算盒模型 / Flex / 文本折行省略 / object-fit<br/>classFor(hint, css) 以规范化 Style 映射去重分配类名<br/>(inkBounds 外溢路径额外生成 ::before 伪元素规则)"]
+        NStart["若 useImageAsset 且无 svg → Assets::resolve(image)<br/>(优先级: Image::data → data: URI → assetsDirectory 哈希图 → 本地相对路径)"] --> CalcCSS["nodeStyle() 计算盒模型 / Flex 或 Grid / 文本折行省略 / object-fit<br/>classFor(hint, css) 以规范化 Style 映射去重分配类名<br/>(inkBounds 外溢路径额外生成 ::before 伪元素规则)"]
         CalcCSS --> KindDispatch{"按 D2CNode::Kind<br/>分流标签与内容"}
         KindDispatch -- "Box" --> TagBox["输出 div / header / nav / section / footer / button / label<br/>递归调用 emitChildren()"]
         KindDispatch -- "Text" --> TagText["输出 h1~h3 / p / span + runHTML() 富文本内联分片<br/>(含显式换行时挂载 .pagx-lines 保护末尾空行)"]
