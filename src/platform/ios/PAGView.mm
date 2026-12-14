@@ -21,6 +21,7 @@
 #endif
 #import "PAGView.h"
 
+#include <atomic>
 #include <mutex>
 
 #import "PAGPlayer.h"
@@ -42,6 +43,7 @@
   std::mutex lock;
   NSHashTable* listeners;
   std::mutex listenerLock;
+  std::atomic<int64_t> _cachedDuration;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -53,6 +55,7 @@
 
 - (void)initPAG {
   _isVisible = FALSE;
+  _cachedDuration.store(0);
   filePath = nil;
   self.contentScaleFactor = [UIScreen mainScreen].scale;
   self.backgroundColor = [UIColor clearColor];
@@ -154,7 +157,7 @@
   }
   _isVisible = visible;
   if (_isVisible) {
-    [animator setDuration:[pagPlayer duration]];
+    [animator setDuration:_cachedDuration.load()];
     if (pagSurface == nil) {
       [self initPAGSurface];
     }
@@ -224,8 +227,10 @@
     return;
   }
   [pagPlayer setProgress:progress];
+  auto duration = [pagPlayer duration];
+  _cachedDuration.store(duration);
   if (_isVisible) {
-    [animator setDuration:[pagPlayer duration]];
+    [animator setDuration:duration];
   }
   [pagPlayer flush];
 }
@@ -312,8 +317,9 @@
 - (void)setCompositionInternal:(PAGComposition*)newComposition {
   [pagPlayer setComposition:newComposition];
   [animator setProgress:[pagPlayer getProgress]];
+  _cachedDuration.store([pagPlayer duration]);
   if (_isVisible) {
-    [animator setDuration:[pagPlayer duration]];
+    [animator setDuration:_cachedDuration.load()];
   }
 }
 
@@ -374,7 +380,7 @@
 }
 
 - (int64_t)duration {
-  return [pagPlayer duration];
+  return _cachedDuration.load();
 }
 
 - (double)getProgress {
