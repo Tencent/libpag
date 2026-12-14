@@ -1133,6 +1133,11 @@ SVGPreparedEmitter::ImageEntry* SVGPreparedEmitter::imageResource(
     gpu->unlock();
   }
   if (resource.state != ResourceState::Ready || resource.encodedData == nullptr) {
+    LOG(WARNING) << "[svg][image-resolve] source=" << (source != nullptr ? source->id : std::string("null"))
+                 << " filePath=" << (source != nullptr ? source->filePath : std::string())
+                 << " dataBytes=" << (source != nullptr && source->data != nullptr ? source->data->size() : 0)
+                 << " context=" << (context != nullptr ? "locked" : "null")
+                 << " reason=" << resource.reason;
     // Budget rejections stay fatal under every policy; only a missing or undecodable image may be
     // dropped per paint by BestEffort. The shared budget also latches non-budget failures, so the
     // reason text decides whether this really is a quota rejection.
