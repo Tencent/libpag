@@ -82,12 +82,22 @@ function compare(reference, native) {
   const index = snapshot => new Map(snapshot.anchors.map(a => [a.key, a]));
   const a = index(reference), b = index(native);
   const missing = [], extra = [], geometry = [], styles = [];
+  const pairs = new Set(), positioning = [];
   for (const [key, anchor] of a) {
     if (!b.has(key)) {
       missing.push(anchor);
       continue;
     }
-    const left = reference.tree[anchor.index], right = native.tree[b.get(key).index];
+    const other = b.get(key);
+    const left = reference.tree[anchor.index], right = native.tree[other.index];
+    // A component may also be a text or asset anchor. Count each matched element pair once.
+    const pair = anchor.index + '/' + other.index;
+    if (!pairs.has(pair)) {
+      pairs.add(pair);
+      if ((left.style.position === 'absolute') !== (right.style.position === 'absolute')) {
+        positioning.push({ key, reference: left.style.position, native: right.style.position });
+      }
+    }
     const delta = Math.max(...left.box.map((v, i) => Math.abs(v - right.box[i])));
     if (delta > 0.5) geometry.push({ key, delta, reference: left.box, native: right.box });
     const changed = Object.keys(left.style).filter(k => left.style[k] !== right.style[k]);
@@ -96,7 +106,7 @@ function compare(reference, native) {
   for (const [key, anchor] of b) if (!a.has(key)) extra.push(anchor);
   const structure = s => s.tree.map(n => [n.tag, n.parent, n.text, n.component, n.ph]);
   const equalTree = JSON.stringify(structure(reference)) === JSON.stringify(structure(native));
-  return { equalTree, missing, extra, geometry, styles };
+  return { equalTree, missing, extra, geometry, styles, matchedElements: pairs.size, positioning };
 }
 
 async function corpus(browser, args) {
@@ -130,6 +140,9 @@ async function corpus(browser, args) {
         failures += textChanges + native.broken.length;
         const row = { mode, frame: stem, width, equalTree: diff.equalTree, textChanges,
           missing: diff.missing.length, extra: diff.extra.length, geometry: diff.geometry.length,
+          matchedElements: diff.matchedElements,
+          extraAbsolute: diff.positioning.filter(p => p.native === 'absolute').length,
+          missingAbsolute: diff.positioning.filter(p => p.reference === 'absolute').length,
           maxDelta: Math.max(0, ...diff.geometry.map(e => e.delta)), broken: native.broken.length };
         summary.push(row);
         console.log(JSON.stringify(row));
