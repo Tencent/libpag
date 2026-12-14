@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include "base/utils/Log.h"
 #include "pagx/nodes/ColorStop.h"
 #include "pagx/nodes/Ellipse.h"
 #include "pagx/nodes/Fill.h"
@@ -1133,11 +1134,11 @@ SVGPreparedEmitter::ImageEntry* SVGPreparedEmitter::imageResource(
     gpu->unlock();
   }
   if (resource.state != ResourceState::Ready || resource.encodedData == nullptr) {
-    LOG(WARNING) << "[svg][image-resolve] source=" << (source != nullptr ? source->id : std::string("null"))
-                 << " filePath=" << (source != nullptr ? source->filePath : std::string())
-                 << " dataBytes=" << (source != nullptr && source->data != nullptr ? source->data->size() : 0)
-                 << " context=" << (context != nullptr ? "locked" : "null")
-                 << " reason=" << resource.reason;
+    LOGE("[svg][image-resolve] source=%s filePath=%s dataBytes=%zu context=%s reason=%s",
+         source != nullptr ? source->id.c_str() : "null",
+         source != nullptr ? source->filePath.c_str() : "",
+         source != nullptr && source->data != nullptr ? source->data->size() : 0,
+         context != nullptr ? "locked" : "null", resource.reason.c_str());
     // Budget rejections stay fatal under every policy; only a missing or undecodable image may be
     // dropped per paint by BestEffort. The shared budget also latches non-budget failures, so the
     // reason text decides whether this really is a quota rejection.
