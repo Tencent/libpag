@@ -515,7 +515,7 @@ jobs:
           depsync
         shell: bash
 
-      - uses: awalsh128/cache-apt-pkgs-action@latest
+      - uses: awalsh128/cache-apt-pkgs-action@v2.0.4
         with:
           packages: libx11-dev libfontconfig1-dev libegl1-mesa-dev libgles2-mesa-dev
           version: 1.0
