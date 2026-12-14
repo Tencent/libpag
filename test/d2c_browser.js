@@ -153,6 +153,8 @@ async function themedPaint(browser, cli, out) {
     <Layer name="A" data-component-id="a" composition="@icon" width="20" height="20"/>
     <Layer name="B" data-component-id="b" composition="@icon" x="40" width="20" height="20"/>
     <Layer id="caption" y="50"><Text text="Brand"/><Fill alpha="0.5" data-css-color="var(--theme, #123456)"/></Layer>
+    <Layer id="nested" y="85"><Text text="Nested"/>
+      <Fill color="#444444" data-css-color="color: var(--accent, var(--secondary, #334455))"/></Layer>
     </pagx>`);
   execFileSync(cli, ['export', '--html-profile', 'd2c', '--html-fit', 'none', '--html-svg-icons', '--input', src, '--output', dst]);
   const page = await openPage(browser, dst, 320);
@@ -170,12 +172,22 @@ async function themedPaint(browser, cli, out) {
       });
       const caption = document.querySelector('.page [data-node-id="caption"]');
       caption.style.setProperty('--theme', 'rgba(20,40,60,0.5)');
+      const label = document.querySelector('.page [data-node-id="nested"]');
+      const read = () => getComputedStyle(label).color;
+      const nested = [read()];
+      for (const [name, color] of [['--secondary', '#112233'], ['--accent', '#123456'],
+        ['--accent', ''], ['--secondary', '']]) {
+        label.style.setProperty(name, color);
+        nested.push(read());
+      }
       const canvas = document.createElement('canvas').getContext('2d');
       canvas.fillStyle = getComputedStyle(caption).color;
       canvas.fillRect(0, 0, 1, 1);
-      return { fallback, paints, alpha: canvas.getImageData(0, 0, 1, 1).data[3] };
+      return { fallback, paints, nested, alpha: canvas.getImageData(0, 0, 1, 1).data[3] };
     });
     assert.equal(values.fallback, 'rgb(18, 52, 86)');
+    assert.deepEqual(values.nested, ['rgb(51, 68, 85)', 'rgb(17, 34, 51)', 'rgb(18, 52, 86)',
+      'rgb(17, 34, 51)', 'rgb(51, 68, 85)']);
     assert.deepEqual(values.paints, ['rgb(170, 0, 0)', 'rgb(0, 0, 170)'].map(c => [c, '1', c, true]));
     assert(Math.abs(values.alpha - 64) <= 1);
   } finally {
@@ -521,7 +533,7 @@ async function responsive(browser, args) {
       }
     }
   }
-  console.log('Passed themed paints, invisible flex items, local flow hit testing, fragment isolation, text box sizing, editable line breaks and 24 viewport/fit checks.');
+  console.log('Passed theme fallbacks, visibility pixels, flex and grid hit testing, fragment isolation, text sizing and 24 viewport/fit checks.');
 }
 
 async function editableTextBoxes(browser, cli, out) {

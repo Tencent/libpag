@@ -379,6 +379,7 @@ CLI_TEST(PAGXHTMLD2CTest, BoundPaintSurvivesRoundTripAndStyleOptimization) {
     <Layer x="40"><Text text="Muted"/><Fill alpha="0.5" data-css-color="var(--u, #ABCDEF)"/></Layer>
     <Layer x="80"><Rectangle size="20,20" position="10,10"/><Fill color="#334455" data-css-color="background-color: var(--bg, #ABCDEF)"/></Layer>
     <Layer x="120"><Text text="Literal"/><Fill color="#334455" data-css-color="color: var(--bad); display: none"/></Layer>
+    <Layer x="160"><Text text="Token"/><Fill color="#334455" data-css-color="color: var(--xxx, #ff)"/></Layer>
     </pagx>)xml");
   ASSERT_TRUE(doc);
   doc = pagx::PAGXImporter::FromXML(pagx::PAGXExporter::ToXML(*doc));
@@ -391,6 +392,9 @@ CLI_TEST(PAGXHTMLD2CTest, BoundPaintSurvivesRoundTripAndStyleOptimization) {
   EXPECT_NE(css.find("color :  var(--c1, var(--brand-2px, #ABCDEF))"), std::string::npos);
   EXPECT_NE(css.find("color-mix(in srgb, var(--u, #ABCDEF) 50%, transparent)"), std::string::npos);
   EXPECT_NE(css.find("background-color: var(--bg, #ABCDEF)"), std::string::npos);
+  // A custom property fallback is a token sequence. Keep the original spelling even when
+  // the fallback alone would not resolve to a CSS color.
+  EXPECT_NE(css.find("color: var(--xxx, #ff)"), std::string::npos);
   EXPECT_EQ(css.find("--u:"), std::string::npos);
   EXPECT_EQ(css.find("--bad"), std::string::npos);
 }
