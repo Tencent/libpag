@@ -195,8 +195,7 @@ void PAGPlayer::setMatrix(const Matrix& matrix) {
 }
 
 int64_t PAGPlayer::duration() {
-  LockGuard autoLock(rootLocker);
-  return durationInternal();
+  return stage->getRootDuration();
 }
 
 int64_t PAGPlayer::durationInternal() {

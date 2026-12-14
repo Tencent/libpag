@@ -16,6 +16,11 @@
 //
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunknown-warning-option"
 #pragma clang diagnostic ignored "-Wdeprecated-literal-operator"
@@ -38,6 +43,220 @@ PAG_TEST(PAGPlayerTest, setComposition) {
   TestPAGPlayer->setComposition(container);
   ASSERT_NE(TestPAGPlayer->getComposition(), nullptr);
 }
+
+/**
+ * Player duration follows in-place file edits without requiring a flush.
+ */
+PAG_TEST(PAGPlayerTest, durationAfterFileEdits) {
+  PAGPlayer player;
+  EXPECT_EQ(player.duration(), 0);
+  auto file = LoadPAGFile("resources/apitest/test.pag");
+  ASSERT_NE(file, nullptr);
+  ASSERT_EQ(file->frameRate(), 25);
+  player.setComposition(file);
+  EXPECT_EQ(player.duration(), 10000000);
+  file->setDuration(2000000);
+  EXPECT_EQ(player.duration(), 2000000);
+  file->setDuration(3000000);
+  EXPECT_EQ(player.duration(), 3000000);
+  file->setStartTime(1000000);
+  EXPECT_EQ(player.duration(), 3000000);
+  player.setComposition(nullptr);
+  EXPECT_EQ(player.duration(), 0);
+}
+
+/**
+ * Dynamic roots publish zero-to-positive transitions and layer removals immediately.
+ */
+PAG_TEST(PAGPlayerTest, durationAfterDynamicEdits) {
+  PAGPlayer player;
+  auto root = PAGComposition::Make(100, 100);
+  auto solid = PAGSolidLayer::Make(1000000, 100, 100, Red);
+  ASSERT_TRUE(root->addLayer(solid));
+  player.setComposition(root);
+  EXPECT_EQ(player.duration(), 1000000);
+  EXPECT_EQ(root->removeLayer(solid), solid);
+  EXPECT_EQ(player.duration(), 0);
+  ASSERT_TRUE(root->addLayer(solid));
+  EXPECT_EQ(player.duration(), 1000000);
+  solid->setStartTime(2000000);
+  EXPECT_EQ(player.duration(), 3000000);
+  root->removeAllLayers();
+  EXPECT_EQ(player.duration(), 0);
+  ASSERT_TRUE(root->addLayer(solid));
+  EXPECT_EQ(player.duration(), 3000000);
+}
+
+/**
+ * Nested dynamic timelines propagate child edits, but a root start time is not its duration.
+ */
+PAG_TEST(PAGPlayerTest, durationAfterNestedEdits) {
+  PAGPlayer player;
+  auto root = PAGComposition::Make(100, 100);
+  auto nested = PAGComposition::Make(100, 100);
+  auto solid = PAGSolidLayer::Make(1000000, 100, 100, Red);
+  ASSERT_TRUE(nested->addLayer(solid));
+  ASSERT_TRUE(root->addLayer(nested));
+  player.setComposition(root);
+  EXPECT_EQ(player.duration(), 1000000);
+  solid->setStartTime(2000000);
+  EXPECT_EQ(player.duration(), 3000000);
+  nested->setStartTime(1000000);
+  EXPECT_EQ(player.duration(), 4000000);
+  root->setStartTime(5000000);
+  EXPECT_EQ(player.duration(), 4000000);
+  EXPECT_EQ(root->removeLayer(nested), nested);
+  EXPECT_EQ(player.duration(), 0);
+  ASSERT_TRUE(root->addLayer(nested));
+  EXPECT_EQ(player.duration(), 4000000);
+  EXPECT_EQ(nested->removeLayer(solid), solid);
+  EXPECT_EQ(player.duration(), 1000000);
+  nested->setStartTime(0);
+  EXPECT_EQ(player.duration(), 0);
+  ASSERT_TRUE(nested->addLayer(solid));
+  EXPECT_EQ(player.duration(), 3000000);
+}
+
+/**
+ * Moving a root between players and parent compositions updates both stages.
+ */
+PAG_TEST(PAGPlayerTest, durationAfterTransfers) {
+  PAGPlayer firstPlayer;
+  PAGPlayer secondPlayer;
+  auto root = PAGComposition::Make(100, 100);
+  auto solid = PAGSolidLayer::Make(1000000, 100, 100, Red);
+  ASSERT_TRUE(root->addLayer(solid));
+  firstPlayer.setComposition(root);
+  EXPECT_EQ(firstPlayer.duration(), 1000000);
+  secondPlayer.setComposition(root);
+  EXPECT_EQ(firstPlayer.duration(), 0);
+  EXPECT_EQ(secondPlayer.duration(), 1000000);
+  auto parent = PAGComposition::Make(100, 100);
+  ASSERT_TRUE(parent->addLayer(root));
+  EXPECT_EQ(secondPlayer.duration(), 0);
+  firstPlayer.setComposition(parent);
+  EXPECT_EQ(firstPlayer.duration(), 1000000);
+  root->setStartTime(1000000);
+  EXPECT_EQ(firstPlayer.duration(), 2000000);
+  secondPlayer.setComposition(root);
+  EXPECT_EQ(firstPlayer.duration(), 0);
+  EXPECT_EQ(secondPlayer.duration(), 1000000);
+  auto stage = root->parent();
+  ASSERT_NE(stage, nullptr);
+  EXPECT_EQ(stage->removeLayer(root), root);
+  EXPECT_EQ(secondPlayer.duration(), 0);
+  secondPlayer.setComposition(root);
+  EXPECT_EQ(secondPlayer.duration(), 1000000);
+  secondPlayer.setComposition(nullptr);
+  EXPECT_EQ(secondPlayer.duration(), 0);
+}
+
+/**
+ * The first root determines duration even when stage duration is unchanged or layers reorder.
+ */
+PAG_TEST(PAGPlayerTest, durationAfterStageRootChanges) {
+  PAGPlayer player;
+  auto first = PAGComposition::Make(100, 100);
+  auto second = PAGComposition::Make(100, 100);
+  auto firstSolid = PAGSolidLayer::Make(1000000, 100, 100, Red);
+  auto secondSolid = PAGSolidLayer::Make(3000000, 100, 100, Red);
+  ASSERT_TRUE(first->addLayer(firstSolid));
+  ASSERT_TRUE(second->addLayer(secondSolid));
+  player.setComposition(first);
+  auto stage = first->parent();
+  ASSERT_NE(stage, nullptr);
+  ASSERT_TRUE(stage->addLayer(second));
+  EXPECT_EQ(player.duration(), 1000000);
+  auto longerSolid = PAGSolidLayer::Make(2000000, 100, 100, Red);
+  ASSERT_TRUE(first->addLayer(longerSolid));
+  EXPECT_EQ(player.duration(), 2000000);
+  EXPECT_EQ(first->removeLayer(longerSolid), longerSolid);
+  EXPECT_EQ(player.duration(), 1000000);
+  stage->swapLayer(first, second);
+  EXPECT_EQ(player.duration(), 3000000);
+  stage->setLayerIndex(first, 0);
+  EXPECT_EQ(player.duration(), 1000000);
+  ASSERT_TRUE(stage->addLayer(first));
+  EXPECT_EQ(player.duration(), 3000000);
+  ASSERT_TRUE(stage->addLayerAt(first, 0));
+  EXPECT_EQ(player.duration(), 1000000);
+  stage->swapLayerAt(0, 1);
+  EXPECT_EQ(player.duration(), 3000000);
+  auto nonComposition = PAGSolidLayer::Make(4000000, 100, 100, Red);
+  ASSERT_TRUE(stage->addLayerAt(nonComposition, 0));
+  EXPECT_EQ(player.duration(), 0);
+  EXPECT_EQ(stage->removeLayerAt(0), nonComposition);
+  EXPECT_EQ(player.duration(), 3000000);
+  EXPECT_EQ(stage->removeLayer(second), second);
+  EXPECT_EQ(player.duration(), 1000000);
+  stage->removeAllLayers();
+  EXPECT_EQ(player.duration(), 0);
+}
+
+#ifdef PAG_TEST_ACCESS_PRIVATE
+namespace {
+struct DurationLockState {
+  std::mutex mutex;
+  std::condition_variable condition;
+  bool locked = false;
+  bool releaseRequested = false;
+  bool released = false;
+};
+
+/**
+ * Holds the render mutex until the query finishes, with a timeout to rescue an old blocking getter.
+ */
+void HoldDurationRootLock(std::shared_ptr<std::mutex> rootLocker, DurationLockState* state) {
+  std::lock_guard<std::mutex> rootLock(*rootLocker);
+  std::unique_lock<std::mutex> stateLock(state->mutex);
+  state->locked = true;
+  state->condition.notify_all();
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!state->releaseRequested) {
+    if (state->condition.wait_until(stateLock, deadline) == std::cv_status::timeout) {
+      break;
+    }
+  }
+  state->released = true;
+}
+}  // namespace
+
+/**
+ * Public duration completes while a background render operation still owns rootLocker.
+ */
+PAG_TEST(PAGPlayerTest, durationDoesNotWaitForRootLock) {
+  PAGPlayer player;
+  auto root = PAGComposition::Make(100, 100);
+  auto solid = PAGSolidLayer::Make(1000000, 100, 100, Red);
+  ASSERT_TRUE(root->addLayer(solid));
+  player.setComposition(root);
+  DurationLockState state;
+  std::thread worker(HoldDurationRootLock, root->rootLocker, &state);
+  bool locked = false;
+  {
+    std::unique_lock<std::mutex> stateLock(state.mutex);
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!state.locked) {
+      if (state.condition.wait_until(stateLock, deadline) == std::cv_status::timeout) {
+        break;
+      }
+    }
+    locked = state.locked;
+  }
+  auto duration = locked ? player.duration() : 0;
+  bool completedBeforeRelease = false;
+  {
+    std::lock_guard<std::mutex> stateLock(state.mutex);
+    completedBeforeRelease = locked && !state.released;
+    state.releaseRequested = true;
+    state.condition.notify_all();
+  }
+  worker.join();
+  EXPECT_TRUE(locked);
+  EXPECT_TRUE(completedBeforeRelease);
+  EXPECT_EQ(duration, 1000000);
+}
+#endif
 
 /**
  * 用例描述: PAGPlayerTest基础功能

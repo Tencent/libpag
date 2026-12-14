@@ -63,6 +63,15 @@ std::shared_ptr<PAGComposition> PAGStage::getRootComposition() {
   return std::static_pointer_cast<PAGComposition>(layer);
 }
 
+int64_t PAGStage::getRootDuration() const {
+  return rootDuration.load();
+}
+
+void PAGStage::updateRootDuration() {
+  auto root = getRootComposition();
+  rootDuration.store(root ? root->durationInternal() : 0);
+}
+
 uint32_t PAGStage::getContentVersion() const {
   return contentVersion;
 }

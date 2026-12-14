@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cfloat>
 #include <map>
 #include <optional>
@@ -57,6 +58,16 @@ class PAGStage : public PAGComposition {
    * Returns the first root composition.
    */
   std::shared_ptr<PAGComposition> getRootComposition();
+
+  /**
+   * Returns the published root duration without acquiring rootLocker.
+   */
+  int64_t getRootDuration() const;
+
+  /**
+   * Publishes the root duration. The caller must hold rootLocker.
+   */
+  void updateRootDuration();
 
   /**
    * Returns the version of current content.
@@ -110,6 +121,7 @@ class PAGStage : public PAGComposition {
  private:
   float _cacheScale = 1.0f;
   int64_t rootVersion = -1;
+  std::atomic<int64_t> rootDuration = 0;
   std::unordered_map<PAGLayer*, Frame> layerStartTimeMap = {};
   std::unordered_map<ID, std::vector<PAGLayer*>> layerReferenceMap = {};
   std::unordered_map<ID, std::pair<float, float>> scaleFactorCache = {};
