@@ -21,10 +21,13 @@
 namespace pag {
 void ReadImageScaleModes(DecodeStream* stream) {
   auto context = static_cast<CodecContext*>(stream->context);
-  auto count = stream->readEncodedUint32();
+  auto count = stream->readEncodedArrayLength();
   if (count > 0) {
     context->imageScaleModes = new std::vector<PAGScaleMode>(count);
     for (uint32_t i = 0; i < count; i++) {
+      if (stream->context->hasException()) {
+        return;
+      }
       context->imageScaleModes->at(i) = static_cast<PAGScaleMode>(stream->readEncodedUint32());
     }
   }

@@ -20,7 +20,7 @@
 
 namespace pag {
 void ReadFontTables(DecodeStream* stream) {
-  auto count = stream->readEncodedUint32();
+  auto count = stream->readEncodedArrayLength(16);
   auto context = static_cast<CodecContext*>(stream->context);
   auto fontIDMap = &(context->fontIDMap);
   for (uint32_t id = 0; id < count; id++) {

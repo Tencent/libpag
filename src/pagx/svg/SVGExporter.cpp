@@ -21,6 +21,7 @@
 #include <cctype>
 #include <cerrno>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -79,6 +80,7 @@
 #include "pagx/nodes/TextBox.h"
 #include "pagx/nodes/TextModifier.h"
 #include "pagx/nodes/TextPath.h"
+#include "pagx/nodes/TextureFilter.h"
 #include "pagx/svg/SVGAnimationPlan.h"
 #include "pagx/svg/SVGAnimationWriter.h"
 #include "pagx/svg/SVGBlendMode.h"
@@ -92,6 +94,7 @@
 #include "pagx/svg/SVGPathParser.h"
 #include "pagx/svg/SVGPreparedEmitter.h"
 #include "pagx/svg/SVGPreparedTrackCompiler.h"
+#include "pagx/svg/SVGTextureFilterUtils.h"
 #include "pagx/svg/SVGTrackCompiler.h"
 #include "pagx/types/Rect.h"
 #include "pagx/utils/Base64.h"
@@ -107,12 +110,14 @@
 #include "pagx/utils/TextPathUtils.h"
 #include "pagx/utils/TextSelectorUtils.h"
 #include "pagx/utils/TextUtils.h"
+#include "pagx/utils/TextureFilterUtils.h"
 #include "pagx/utils/Woff2FontGenerator.h"
 #include "pagx/xml/XMLBuilder.h"
 #include "renderer/LayerBuilder.h"
 #include "renderer/ToTGFX.h"
 #include "tgfx/core/Data.h"
 #include "tgfx/core/PathEffect.h"
+#include "tgfx/layers/Layer.h"
 #include "tgfx/layers/VectorDraw.h"
 #include "tgfx/layers/VectorLayer.h"
 #include "tgfx/layers/vectors/ImagePattern.h"
@@ -161,6 +166,10 @@ static std::string ColorToSVGString(const Color& color) {
   char buf[8];
   snprintf(buf, sizeof(buf), "#%02X%02X%02X", r, g, b);
   return buf;
+}
+
+static bool IsTextureFilterNode(const LayerFilter* filter) {
+  return filter != nullptr && filter->nodeType() == NodeType::TextureFilter;
 }
 
 // Emits a CSS color(display-p3 ...) value. Only used when the color source has
@@ -870,6 +879,8 @@ class SVGWriter {
   enum class RasterizeResult { Baked, ValidEmpty, Failed };
 
   RasterizeResult rasterizeLayerAsImage(SVGBuilder& out, const Layer* layer);
+  bool renderLayerAsImage(const Layer* layer, ExternalMaskMode maskMode, tgfx::Rect* bounds,
+                          std::string* href);
 
   // Tries one layer's closed source scope before the isolated masked-layer raster. Returns false
   // when the plan cannot splice this layer at the current output position.
@@ -1027,6 +1038,8 @@ class SVGWriter {
   std::string writeDropShadowFragment(float blurX, float blurY, float offsetX, float offsetY,
                                       const Color& color, int shadowIndex, const Node* owner,
                                       float spread, const std::string& alphaInput);
+  void writeDropShadowFilter(const DropShadowFilter* shadow, int& shadowIndex,
+                             std::string& currentSource);
   // Emits an inner-shadow fragment (blur + offset + invert composite + color matrix)
   // and returns the result name of the final colored inner shadow. Shared between
   // InnerShadowFilter and InnerShadowStyle.
@@ -1051,6 +1064,8 @@ class SVGWriter {
   std::string writeNoiseMultiCore(float size, float density, float seed, float opacity,
                                   const std::string& id, const Node* owner);
   void writeNoiseFilter(const NoiseFilter* noise, int& noiseIndex, std::string& currentSource);
+  void writeTextureFilter(const TextureFilter* texture, int& textureIndex,
+                          std::string& currentSource);
   void writeNoiseResultBlend(const std::string& clippedResult, const std::string& filterId,
                              BlendMode blendMode, std::string& currentSource);
   void writeNoiseStyleClip(const std::string& noiseResult, const std::string& styleId);
@@ -1072,7 +1087,8 @@ class SVGWriter {
                         std::string* mergedSource);
   std::string writeFilterAndStyleDefs(const std::vector<LayerFilter*>& filters,
                                       const std::vector<LayerStyle*>& styles, const Layer* owner,
-                                      const SVGShadowOverrides* overrides = nullptr);
+                                      const SVGShadowOverrides* overrides = nullptr,
+                                      bool applyScrollRect = true);
 
   // Unavailable keeps the legacy aggregated filter, Emitted means the actual stack was written
   // natively (possibly as a proven no-op), Rejected means the policy refused the whole layer.
@@ -1132,16 +1148,19 @@ class SVGWriter {
   // layers are emitted separately after closeElementStart() in writeLayer.
   // Used for the no-mask path that emits a single <g>; with a mask the writer
   // splits attributes across an outer/inner pair via the helpers below.
-  void writeLayerGroupAttributes(SVGBuilder& out, const Layer* layer, bool scrollRectClip);
+  void writeLayerGroupAttributes(SVGBuilder& out, const Layer* layer, const std::string& filterId,
+                                 bool scrollRectClip);
   // Outer-<g> attributes (no transform). These are interpreted in the layer's
   // *parent* coordinate space — crucial for mask/clip-path so the mask
   // userSpaceOnUse coordinates land in the same space tgfx evaluates the
   // mask in (Layer::getMaskData uses mask->getRelativeMatrix3D(owner), which
   // resolves to the parent space when mask and owner share a parent).
   void writeLayerOuterAttributes(SVGBuilder& out, const Layer* layer);
-  // Inner-<g> attributes (transform + scrollRect clip). Applied below the
-  // outer <g> so the layer's own transform never reinterprets the mask.
-  void writeLayerInnerAttributes(SVGBuilder& out, const Layer* layer, bool scrollRectClip);
+  // Inner-<g> attributes (transform + filter + scrollRect clip). Applied below the outer <g> so
+  // the layer's own transform never reinterprets the mask, and so userSpaceOnUse filter bounds
+  // stay in the same local space as the content.
+  void writeLayerInnerAttributes(SVGBuilder& out, const Layer* layer, const std::string& filterId,
+                                 bool scrollRectClip);
   // Emits contents + composition layers + child layers. Used both for the
   // needs-group path (inside the <g>) and for the bare-through path.
   // suppressOwnBackground skips this layer's background draws because a closed
@@ -1285,6 +1304,50 @@ std::string SVGWriter::writeDropShadowFragment(float blurX, float blurY, float o
                            spread, alphaInput);
   writeShadowColorMatrix(color, offsetResult, shadowResult, owner);
   return shadowResult;
+}
+
+void SVGWriter::writeDropShadowFilter(const DropShadowFilter* shadow, int& shadowIndex,
+                                      std::string& currentSource) {
+  auto idx = std::to_string(shadowIndex++);
+  auto alphaResult = "filterShadowAlpha" + idx;
+  _defs->openElement("feColorMatrix");
+  _defs->addAttribute("in", currentSource);
+  _defs->addAttribute("type", "matrix");
+  _defs->addAttribute("values", "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0");
+  _defs->addAttribute("result", alphaResult);
+  _defs->closeElementSelfClosing();
+
+  auto blurResult = "filterShadowBlur" + idx;
+  auto offsetResult = "filterShadowOffset" + idx;
+  writeShadowBlurAndOffset(shadow->blurX, shadow->blurY, shadow->offsetX, shadow->offsetY,
+                           blurResult, offsetResult, shadow, 0.0f, alphaResult);
+
+  auto shadowResult = "filterShadow" + idx;
+  writeShadowColorMatrix(shadow->color, offsetResult, shadowResult, shadow);
+  bool shadowOnly = shadow->shadowOnly;
+  if (_shadowOverrides != nullptr) {
+    auto iter = _shadowOverrides->shadowOnly.find(shadow);
+    if (iter != _shadowOverrides->shadowOnly.end()) {
+      shadowOnly = iter->second;
+    }
+  }
+  if (shadowOnly) {
+    currentSource = shadowResult;
+    return;
+  }
+
+  auto mergedResult = "filterShadowMerged" + idx;
+  _defs->openElement("feMerge");
+  _defs->addAttribute("result", mergedResult);
+  _defs->closeElementStart();
+  _defs->openElement("feMergeNode");
+  _defs->addAttribute("in", shadowResult);
+  _defs->closeElementSelfClosing();
+  _defs->openElement("feMergeNode");
+  _defs->addAttribute("in", currentSource);
+  _defs->closeElementSelfClosing();
+  _defs->closeElement();
+  currentSource = mergedResult;
 }
 
 std::string SVGWriter::writeInnerShadowFragment(float blurX, float blurY, float offsetX,
@@ -1709,12 +1772,59 @@ void SVGWriter::writeNoiseStyleClip(const std::string& noiseResult, const std::s
   _defs->closeElementSelfClosing();
 }
 
+void SVGWriter::writeTextureFilter(const TextureFilter* texture, int& textureIndex,
+                                   std::string& currentSource) {
+  auto params = MakeSVGTextureFilterParams(texture);
+
+  // Keep the primitive for identity parameters. Removing it would preserve the pixels but lose the
+  // TextureFilter type and editable parameters during SVG round-trip.
+  auto filterId = std::to_string(textureIndex++);
+  auto noiseResult = "textureNoise" + filterId;
+  _defs->openElement("feTurbulence");
+  _defs->addAttribute("baseFrequency",
+                      FloatToString(params.frequencyX) + " " + FloatToString(params.frequencyY));
+  _defs->addAttribute("type", "fractalNoise");
+  _defs->addAttribute("numOctaves", "3");
+  _defs->addAttribute("seed", std::to_string(params.svgSeed));
+  _defs->addAttribute("data-pagx-seed", std::to_string(params.seed));
+  _defs->addAttribute("data-pagx-size-x", FloatToString(params.sizeX));
+  _defs->addAttribute("data-pagx-size-y", FloatToString(params.sizeY));
+  _defs->addAttribute("data-pagx-radius", FloatToString(params.radius));
+  _defs->addAttribute("result", noiseResult);
+  _defs->closeElementSelfClosing();
+
+  auto displacedResult = "textureDisplaced" + filterId;
+  _defs->openElement("feDisplacementMap");
+  _defs->addAttribute("in", currentSource);
+  _defs->addAttribute("in2", noiseResult);
+  _defs->addAttribute("scale", FloatToString(params.displacementScale));
+  _defs->addAttribute("xChannelSelector", "R");
+  _defs->addAttribute("yChannelSelector", "G");
+  _defs->addAttribute("result", displacedResult);
+  _defs->closeElementSelfClosing();
+  if (!params.clipToShape) {
+    currentSource = displacedResult;
+    return;
+  }
+
+  auto atopResult = "textureAtop" + filterId;
+  _defs->openElement("feComposite");
+  _defs->addAttribute("in", displacedResult);
+  _defs->addAttribute("in2", currentSource);
+  _defs->addAttribute("operator", "atop");
+  _defs->addAttribute("result", atopResult);
+  _defs->closeElementSelfClosing();
+  currentSource = atopResult;
+}
+
 void SVGWriter::writeFilterList(const std::vector<LayerFilter*>& filters, int& shadowIndex,
                                 std::string& currentSource) {
   int colorMatrixIndex = 0;
   int blurIndex = 0;
   int noiseIndex = 0;
   int alphaIndex = 0;
+  int textureIndex = 0;
+  const bool hasTextureFilter = std::any_of(filters.begin(), filters.end(), IsTextureFilterNode);
   for (const auto* filter : filters) {
     switch (filter->nodeType()) {
       case NodeType::BlurFilter: {
@@ -1736,20 +1846,27 @@ void SVGWriter::writeFilterList(const std::vector<LayerFilter*>& filters, int& s
       }
       case NodeType::DropShadowFilter: {
         auto shadow = static_cast<const DropShadowFilter*>(filter);
-        // Filters chain: the shadow reads the alpha of the previous stage's complete output, so a
-        // second shadow accumulates the first one's offset instead of restarting from the source.
-        std::string alphaInput = alphaChainInput(currentSource, &alphaIndex);
-        std::string shadowResult =
-            writeDropShadowFragment(shadow->blurX, shadow->blurY, shadow->offsetX, shadow->offsetY,
-                                    shadow->color, shadowIndex++, filter, 0.0f, alphaInput);
-        bool shadowOnly = shadow->shadowOnly;
-        if (_shadowOverrides != nullptr) {
-          auto iter = _shadowOverrides->shadowOnly.find(filter);
-          if (iter != _shadowOverrides->shadowOnly.end()) {
-            shadowOnly = iter->second;
+        if (hasTextureFilter) {
+          // Texture makes filter order observable because DropShadow must consume the displaced
+          // source. Preserve the established aggregate output for non-texture chains.
+          writeDropShadowFilter(shadow, shadowIndex, currentSource);
+        } else {
+          // Filters chain: the shadow reads the alpha of the previous stage's complete output, so
+          // a second shadow accumulates the first one's offset instead of restarting from the
+          // source.
+          std::string alphaInput = alphaChainInput(currentSource, &alphaIndex);
+          std::string shadowResult = writeDropShadowFragment(
+              shadow->blurX, shadow->blurY, shadow->offsetX, shadow->offsetY, shadow->color,
+              shadowIndex++, filter, 0.0f, alphaInput);
+          bool shadowOnly = shadow->shadowOnly;
+          if (_shadowOverrides != nullptr) {
+            auto iter = _shadowOverrides->shadowOnly.find(filter);
+            if (iter != _shadowOverrides->shadowOnly.end()) {
+              shadowOnly = iter->second;
+            }
           }
+          currentSource = mergeShadowIntoChain(shadowResult, currentSource, shadowOnly);
         }
-        currentSource = mergeShadowIntoChain(shadowResult, currentSource, shadowOnly);
         break;
       }
       case NodeType::InnerShadowFilter: {
@@ -1777,6 +1894,9 @@ void SVGWriter::writeFilterList(const std::vector<LayerFilter*>& filters, int& s
         break;
       case NodeType::NoiseFilter:
         writeNoiseFilter(static_cast<const NoiseFilter*>(filter), noiseIndex, currentSource);
+        break;
+      case NodeType::TextureFilter:
+        writeTextureFilter(static_cast<const TextureFilter*>(filter), textureIndex, currentSource);
         break;
       default:
         break;
@@ -1951,7 +2071,8 @@ void SVGWriter::writeShadowMerge(const ShadowAggregate& agg, const std::string& 
 std::string SVGWriter::writeFilterAndStyleDefs(const std::vector<LayerFilter*>& filters,
                                                const std::vector<LayerStyle*>& styles,
                                                const Layer* owner,
-                                               const SVGShadowOverrides* overrides) {
+                                               const SVGShadowOverrides* overrides,
+                                               bool applyScrollRect) {
   if (filters.empty() && styles.empty()) {
     return {};
   }
@@ -1985,10 +2106,8 @@ std::string SVGWriter::writeFilterAndStyleDefs(const std::vector<LayerFilter*>& 
   // outward by ~3*stdDeviation + offset in each direction; blur filters
   // expand symmetrically by ~3*stdDeviation. Inner shadows and background
   // blur are clipped to the source and need no extra room.
-  // The SVG filter region is specified as a percentage of the source bbox,
-  // so we use a fixed baseline of 50% and bump it up when any effect needs
-  // more. Using percentages (rather than absolute pixels) keeps the region
-  // correct regardless of the element's actual size.
+  // Existing filters use percentage regions. Texture chains instead use the runtime's local
+  // output bounds so displacement margins remain correct for small artwork.
   float marginLeft = 0;
   float marginRight = 0;
   float marginTop = 0;
@@ -1999,6 +2118,7 @@ std::string SVGWriter::writeFilterAndStyleDefs(const std::vector<LayerFilter*>& 
   float accumulatedOffsetX = 0;
   float accumulatedOffsetY = 0;
 
+  bool hasEffectiveTexture = false;
   for (const auto* filter : filters) {
     switch (filter->nodeType()) {
       case NodeType::BlurFilter: {
@@ -2024,6 +2144,12 @@ std::string SVGWriter::writeFilterAndStyleDefs(const std::vector<LayerFilter*>& 
         marginRight = std::max(marginRight, ex + accumulatedOffsetX);
         marginTop = std::max(marginTop, ey + accumulatedOffsetY);
         marginBottom = std::max(marginBottom, ey + accumulatedOffsetY);
+        break;
+      }
+      case NodeType::TextureFilter: {
+        auto texture = static_cast<const TextureFilter*>(filter);
+        hasEffectiveTexture |=
+            !IsTextureFilterIdentity(texture->sizeX, texture->sizeY, texture->radius);
         break;
       }
       default:
@@ -2060,13 +2186,41 @@ std::string SVGWriter::writeFilterAndStyleDefs(const std::vector<LayerFilter*>& 
   float pctBottom =
       boxHeight > 0 ? std::max(50.0f, std::ceil(marginBottom / boxHeight * 100.0f)) : 50.0f;
 
+  if (hasEffectiveTexture && owner != nullptr) {
+    addWarning("layer '" + (owner->id.empty() ? std::string("(unnamed)") : owner->id) +
+               "' uses an feTurbulence approximation for TextureFilter; rendered pixels may "
+               "differ from the native PAGX output.");
+  }
+
   std::string filterId = generateId("filter");
   _defs->openElement("filter");
   _defs->addAttribute("id", filterId);
-  _defs->addAttribute("x", "-" + FloatToString(pctLeft) + "%");
-  _defs->addAttribute("y", "-" + FloatToString(pctTop) + "%");
-  _defs->addAttribute("width", FloatToString(100.0f + pctLeft + pctRight) + "%");
-  _defs->addAttribute("height", FloatToString(100.0f + pctTop + pctBottom) + "%");
+  tgfx::Rect textureBounds = {};
+  if (hasEffectiveTexture && owner != nullptr) {
+    auto& buildResult = ensureBuildResult();
+    auto layerIt = buildResult.layerMap.find(owner);
+    if (layerIt != buildResult.layerMap.end() && layerIt->second != nullptr) {
+      textureBounds = layerIt->second->getBounds(layerIt->second.get());
+      if (applyScrollRect && owner->hasScrollRect) {
+        // The SVG scrollRect wrapper shifts content to (-scrollRect.x, -scrollRect.y) before the
+        // filter is applied, so the userSpaceOnUse region must use the same local origin.
+        textureBounds.offset(-owner->scrollRect.x, -owner->scrollRect.y);
+      }
+    }
+  }
+  if (!textureBounds.isEmpty()) {
+    // Absolute bounds keep displacement in local units even when layout and artwork sizes differ.
+    _defs->addAttribute("filterUnits", "userSpaceOnUse");
+    _defs->addRequiredAttribute("x", textureBounds.left);
+    _defs->addRequiredAttribute("y", textureBounds.top);
+    _defs->addRequiredAttribute("width", textureBounds.width());
+    _defs->addRequiredAttribute("height", textureBounds.height());
+  } else {
+    _defs->addAttribute("x", "-" + FloatToString(pctLeft) + "%");
+    _defs->addAttribute("y", "-" + FloatToString(pctTop) + "%");
+    _defs->addAttribute("width", FloatToString(100.0f + pctLeft + pctRight) + "%");
+    _defs->addAttribute("height", FloatToString(100.0f + pctTop + pctBottom) + "%");
+  }
   _defs->addAttribute("color-interpolation-filters", "sRGB");
   _defs->closeElementStart();
 
@@ -2239,15 +2393,6 @@ SVGWriter::EffectDefsResult SVGWriter::writeNativeEffectDefs(const Layer* layer,
   if (bounds.isEmpty()) {
     return rejectNativeEffectDefs(layer, "the layer has no finite source bounds.");
   }
-  if (hasValidMask(layer)) {
-    // The filter sits on the outer <g> that has no transform, so its user-space region must be
-    // expressed in that parent space.
-    auto matrix = ToTGFX(BuildLayerMatrix(layer));
-    if (!matrix.isFinite()) {
-      return rejectNativeEffectDefs(layer, "the layer transform is not finite.");
-    }
-    bounds = matrix.mapRect(bounds);
-  }
   auto documentMatrix = ToTGFX(accumulatedLayerMatrix(layer));
   SVGEffectNativeContext context = {};
   context.scope = snapshot->layerPath.empty() ? snapshot->instancePath : snapshot->layerPath;
@@ -2419,6 +2564,18 @@ std::string SVGWriter::writeMaskOrClipDef(const Layer* maskLayer, const Layer* o
   if (cached != _context->emittedMaskDefs.end()) {
     return cached->second;
   }
+  // Mask layers are referenced through Layer::mask and are not part of doc.layers, so the document
+  // layout pass never measures them. Measure the mask subtree here; otherwise its geometry resolves
+  // to a zero preferred size and the mask body is emitted empty.
+  auto* layoutMask = static_cast<LayoutNode*>(const_cast<Layer*>(maskLayer));
+  layoutMask->updateSize(_layoutContext);
+  auto features = ProbeLayerFeaturesForSVG(maskLayer);
+  tgfx::Rect bakedBounds = {};
+  std::string bakedHref;
+  bool baked = false;
+  if (!isClipPath && _bakeUnsupported && features.hasTextureFilterUnsupportedChain) {
+    baked = renderLayerAsImage(maskLayer, ExternalMaskMode::Release, &bakedBounds, &bakedHref);
+  }
   // When `maskLayer->id` is non-empty, the same layer used under multiple MaskType values
   // would otherwise produce colliding def ids (e.g. one `<mask id="m">` and one
   // `<clipPath id="m">`). Suffix the layer id with a MaskType-specific tag so each
@@ -2447,41 +2604,59 @@ std::string SVGWriter::writeMaskOrClipDef(const Layer* maskLayer, const Layer* o
     }
     defId = _context->uniqueId(desired);
   }
-  // Mask layers are referenced through Layer::mask and are not part of doc.layers, so the document
-  // layout pass never measures them. Measure the mask subtree here; otherwise its geometry resolves
-  // to a zero preferred size and the mask body is emitted empty.
-  auto* layoutMask = static_cast<LayoutNode*>(const_cast<Layer*>(maskLayer));
-  layoutMask->updateSize(_layoutContext);
   // A mask body can itself be masked. The inner def must exist before the outer <mask> start tag
   // is written, because a def cannot be nested inside another def's body.
   std::string nestedMaskId = {};
-  if (!isClipPath && hasValidMask(maskLayer)) {
+  if (!baked && !isClipPath && hasValidMask(maskLayer)) {
     nestedMaskId = writeMaskDef(maskLayer->mask, maskLayer, maskLayer->maskType);
   }
-  SVGBuilder paintDefs(true, _indentSpaces, 0, 4096, _context->xmlBudget);
   _defs->openElement(tag);
   _defs->addAttribute("id", defId);
+  if (baked) {
+    _defs->addAttribute("maskUnits", "userSpaceOnUse");
+    _defs->addRequiredAttribute("x", bakedBounds.left);
+    _defs->addRequiredAttribute("y", bakedBounds.top);
+    _defs->addRequiredAttribute("width", bakedBounds.width());
+    _defs->addRequiredAttribute("height", bakedBounds.height());
+  }
   if (maskType == MaskType::Alpha) {
     _defs->addAttribute("style", "mask-type:alpha");
   }
   _defs->closeElementStart();
-  SVGWriter nestedWriter(&paintDefs, _context, _indentSpaces, _convertTextToPath, _layoutContext,
-                         _doc, _bakeUnsupported, _rasterScale, _warnings, _animWriter.plan(),
-                         _rejectUnsupported, _animationStrict, _diagnostics, _budget, _nativeText);
-  nestedWriter._maskContentTransform = maskRelativeMatrix(maskLayer, owner);
-  nestedWriter._maskBodySnapshot = actualMask(owner);
-  if (nestedWriter._maskBodySnapshot == nullptr ||
-      nestedWriter._maskBodySnapshot->source != maskLayer) {
-    nestedWriter._maskBodySnapshot = scopedSnapshot(maskLayer);
+  std::string paintDefsStr;
+  if (baked) {
+    _defs->openElement("image");
+    _defs->addAttribute("href", bakedHref);
+    _defs->addRequiredAttribute("x", bakedBounds.left);
+    _defs->addRequiredAttribute("y", bakedBounds.top);
+    _defs->addRequiredAttribute("width", bakedBounds.width());
+    _defs->addRequiredAttribute("height", bakedBounds.height());
+    _defs->closeElementSelfClosing();
+  } else {
+    if (features.hasTextureFilterUnsupportedChain && (!_bakeUnsupported || isClipPath)) {
+      addWarning("mask layer '" +
+                 (maskLayer->id.empty() ? std::string("(unnamed)") : maskLayer->id) +
+                 "' uses SVG-unsupported features and remains a best-effort vector mask.");
+    }
+    SVGBuilder paintDefs(true, _indentSpaces, 0, 4096, _context->xmlBudget);
+    SVGWriter nestedWriter(&paintDefs, _context, _indentSpaces, _convertTextToPath, _layoutContext,
+                           _doc, _bakeUnsupported, _rasterScale, _warnings, _animWriter.plan(),
+                           _rejectUnsupported, _animationStrict, _diagnostics, _budget, _nativeText);
+    nestedWriter._maskContentTransform = maskRelativeMatrix(maskLayer, owner);
+    nestedWriter._maskBodySnapshot = actualMask(owner);
+    if (nestedWriter._maskBodySnapshot == nullptr ||
+        nestedWriter._maskBodySnapshot->source != maskLayer) {
+      nestedWriter._maskBodySnapshot = scopedSnapshot(maskLayer);
+    }
+    nestedWriter._nestedMaskRef = nestedMaskId;
+    nestedWriter._clipPathContent = isClipPath;
+    nestedWriter.BeginLayerInstance(currentScopePath());
+    (nestedWriter.*writer)(*_defs, maskLayer);
+    nestedWriter.EndLayerInstance();
+    _rejected = _rejected || nestedWriter.rejected();
+    paintDefsStr = paintDefs.release();
   }
-  nestedWriter._nestedMaskRef = nestedMaskId;
-  nestedWriter._clipPathContent = isClipPath;
-  nestedWriter.BeginLayerInstance(currentScopePath());
-  (nestedWriter.*writer)(*_defs, maskLayer);
-  nestedWriter.EndLayerInstance();
-  _rejected = _rejected || nestedWriter.rejected();
   _defs->closeElement();
-  std::string paintDefsStr = paintDefs.release();
   if (!paintDefsStr.empty()) {
     _defs->addRawContent(paintDefsStr);
   }
@@ -2519,7 +2694,7 @@ void SVGWriter::writeMaskContent(SVGBuilder& out, const Layer* layer) {
   std::string transform = MatrixToSVGTransform(_maskContentTransform);
   std::string filterId;
   if (!layer->filters.empty() || !layer->styles.empty()) {
-    filterId = writeFilterAndStyleDefs(layer->filters, layer->styles, layer);
+    filterId = writeFilterAndStyleDefs(layer->filters, layer->styles, layer, nullptr, false);
   }
   const char* blendStr =
       layer->blendMode != BlendMode::Normal ? BlendModeToSVGString(layer->blendMode) : nullptr;
@@ -2977,15 +3152,44 @@ const LayerBuildResult& SVGWriter::ensureBuildResult() {
   return _buildResult;
 }
 
-SVGWriter::RasterizeResult SVGWriter::rasterizeLayerAsImage(SVGBuilder& out, const Layer* layer) {
-  const auto failureAction = (!_rejectUnsupported && !_bakeUnsupported)
-                                 ? SVGDiagnosticAction::Dropped
-                                 : SVGDiagnosticAction::Rejected;
-  // A closed consumption keeps the layer's real mask/alpha/effect closure; the isolated masked
-  // bake below remains for positions the plan cannot close at this output point.
-  if (tryClosedLayerConsumption(out, layer)) {
-    return RasterizeResult::Baked;
+namespace {
+
+class LayerScrollRectGuard {
+ public:
+  LayerScrollRectGuard(const std::shared_ptr<tgfx::Layer>& layer, bool clear)
+      : _layer(layer), _saved(layer != nullptr ? layer->scrollRect() : tgfx::Rect::MakeEmpty()),
+        _active(clear && layer != nullptr && !_saved.isEmpty()) {
+    if (_active) {
+      _layer->setScrollRect(tgfx::Rect::MakeEmpty());
+    }
   }
+
+  ~LayerScrollRectGuard() {
+    if (_active) {
+      _layer->setScrollRect(_saved);
+    }
+  }
+
+  LayerScrollRectGuard(const LayerScrollRectGuard&) = delete;
+  LayerScrollRectGuard& operator=(const LayerScrollRectGuard&) = delete;
+
+ private:
+  std::shared_ptr<tgfx::Layer> _layer = nullptr;
+  tgfx::Rect _saved = {};
+  bool _active = false;
+};
+
+}  // namespace
+
+bool SVGWriter::renderLayerAsImage(const Layer* layer, ExternalMaskMode maskMode,
+                                   tgfx::Rect* bounds, std::string* href) {
+  if (layer == nullptr || bounds == nullptr || href == nullptr) {
+    return false;
+  }
+  const auto failureAction =
+      maskMode == ExternalMaskMode::Release || (!_rejectUnsupported && !_bakeUnsupported)
+          ? SVGDiagnosticAction::Dropped
+          : SVGDiagnosticAction::Rejected;
   auto& buildResult = ensureBuildResult();
   auto layerIt = buildResult.layerMap.find(layer);
   if (layerIt == buildResult.layerMap.end() || layerIt->second == nullptr) {
@@ -2993,7 +3197,7 @@ SVGWriter::RasterizeResult SVGWriter::rasterizeLayerAsImage(SVGBuilder& out, con
                    (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
                    "' has no entry in the LayerBuilder map.",
                "bake-unavailable", failureAction, layer);
-    return RasterizeResult::Failed;
+    return false;
   }
   auto tgfxLayer = layerIt->second;
   // The <image> is emitted into `out`, which is the parent <g>'s body — that <g>'s transform
@@ -3004,25 +3208,26 @@ SVGWriter::RasterizeResult SVGWriter::rasterizeLayerAsImage(SVGBuilder& out, con
   // so the behavior matches).
   auto coordinateSpace =
       tgfxLayer->parent() != nullptr ? tgfxLayer->parent() : buildResult.root.get();
+  // Mask sources ignore their own scrollRect in the native and vector paths. Clear it while
+  // rasterizing a mask source so its image covers the same content as <mask>/<clipPath>.
+  LayerScrollRectGuard scrollRectGuard(tgfxLayer, maskMode == ExternalMaskMode::Release);
   // Compute the on-canvas placement bounds in the same coordinate space and with the same
   // scrollRect intersection that RenderMaskedLayer applies internally, so the <image>'s x/y/w/h
   // exactly cover the rasterized PNG's pixel region. Without intersecting scrollRect here the
   // <image> would be placed at the unclipped layer bounds while the PNG carries scrollRect-clipped
   // pixels, leaking transparent borders outside the visible window.
-  auto bounds = ComputeRasterizedLayerBoundsInSpace(tgfxLayer, coordinateSpace);
-  if (bounds.isEmpty()) {
-    if (layer->contents.empty() && layer->children.empty() && layer->composition == nullptr) {
-      return RasterizeResult::ValidEmpty;
-    }
+  auto renderedBounds = ComputeRasterizedLayerBoundsInSpace(tgfxLayer, coordinateSpace);
+  if (renderedBounds.isEmpty()) {
     addWarning("rasterize failed: layer '" +
                    (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
                    "' has content but reported empty raster bounds.",
                "bake-unavailable", failureAction, layer);
-    return RasterizeResult::Failed;
+    return false;
   }
+  renderedBounds.roundOut();
   auto pixelScale = _rasterScale;
-  double pixelWidth = std::ceil(static_cast<double>(bounds.width()) * pixelScale);
-  double pixelHeight = std::ceil(static_cast<double>(bounds.height()) * pixelScale);
+  double pixelWidth = std::ceil(static_cast<double>(renderedBounds.width()) * pixelScale);
+  double pixelHeight = std::ceil(static_cast<double>(renderedBounds.height()) * pixelScale);
   // Edge and int range are checked before the cast: a huge finite double would otherwise make the
   // conversion itself undefined.
   if (!std::isfinite(pixelWidth) || !std::isfinite(pixelHeight) || pixelWidth < 1 ||
@@ -3034,7 +3239,7 @@ SVGWriter::RasterizeResult SVGWriter::rasterizeLayerAsImage(SVGBuilder& out, con
                    (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
                    "' has non-finite or oversized raster dimensions.",
                "bake-unavailable", failureAction, layer);
-    return RasterizeResult::Failed;
+    return false;
   }
   auto width = static_cast<int>(pixelWidth);
   auto height = static_cast<int>(pixelHeight);
@@ -3056,7 +3261,7 @@ SVGWriter::RasterizeResult SVGWriter::rasterizeLayerAsImage(SVGBuilder& out, con
     if (_context->budget != nullptr) {
       _context->budget->reject("budget exceeded: maxRasterPixels", currentScopePath(), layer);
     }
-    return RasterizeResult::Failed;
+    return false;
   }
   size_t encodedBound = 0;
   if (!GetImagePNGEncodingBound(width, height, &encodedBound)) {
@@ -3064,7 +3269,7 @@ SVGWriter::RasterizeResult SVGWriter::rasterizeLayerAsImage(SVGBuilder& out, con
                    (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
                    "' has an unrepresentable PNG encoding bound.",
                "bake-unavailable", failureAction, layer);
-    return RasterizeResult::Failed;
+    return false;
   }
   if (_context->budget != nullptr &&
       (!_context->budget->consume(SVGBudgetKind::RasterPixels,
@@ -3074,20 +3279,50 @@ SVGWriter::RasterizeResult SVGWriter::rasterizeLayerAsImage(SVGBuilder& out, con
                    (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
                    "' exceeds the shared raster budget.",
                "budget-exceeded", SVGDiagnosticAction::Rejected, layer);
-    return RasterizeResult::Failed;
+    return false;
   }
-  auto pngData = RenderMaskedLayer(&_gpu, buildResult.root, tgfxLayer, coordinateSpace, pixelScale);
+  auto pngData = RenderMaskedLayer(&_gpu, buildResult.root, tgfxLayer, coordinateSpace,
+                                   renderedBounds, pixelScale, maskMode);
   if (!pngData || pngData->size() == 0) {
     addWarning("rasterize failed: PNG bake for layer '" +
                    (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
                    "' produced no pixel data.",
                "bake-failed", failureAction, layer);
-    return RasterizeResult::Failed;
+    return false;
   }
   if (_context->budget != nullptr && encodedBound > pngData->size()) {
     _context->budget->release(SVGBudgetKind::EncodedBytes, encodedBound - pngData->size());
   }
-  std::string href = "data:image/png;base64," + Base64Encode(pngData->bytes(), pngData->size());
+  *bounds = renderedBounds;
+  *href = "data:image/png;base64," + Base64Encode(pngData->bytes(), pngData->size());
+  return true;
+}
+
+SVGWriter::RasterizeResult SVGWriter::rasterizeLayerAsImage(SVGBuilder& out, const Layer* layer) {
+  // A closed consumption keeps the layer's real mask/alpha/effect closure; the isolated masked
+  // bake below remains for positions the plan cannot close at this output point. Texture layers
+  // use the bounded isolated raster so the replacement image keeps integer placement bounds.
+  const bool hasTextureFilter =
+      std::any_of(layer->filters.begin(), layer->filters.end(), IsTextureFilterNode);
+  if (!hasTextureFilter && tryClosedLayerConsumption(out, layer)) {
+    return RasterizeResult::Baked;
+  }
+  auto& buildResult = ensureBuildResult();
+  auto layerIt = buildResult.layerMap.find(layer);
+  if (layerIt != buildResult.layerMap.end() && layerIt->second != nullptr &&
+      layer->contents.empty() && layer->children.empty() && layer->composition == nullptr) {
+    auto coordinateSpace = layerIt->second->parent() != nullptr
+                               ? layerIt->second->parent()
+                               : buildResult.root.get();
+    if (ComputeRasterizedLayerBoundsInSpace(layerIt->second, coordinateSpace).isEmpty()) {
+      return RasterizeResult::ValidEmpty;
+    }
+  }
+  tgfx::Rect bounds = {};
+  std::string href;
+  if (!renderLayerAsImage(layer, ExternalMaskMode::Preserve, &bounds, &href)) {
+    return RasterizeResult::Failed;
+  }
   out.openElement("image");
   out.addAttribute("href", href);
   // The bake renders the layer in isolation, so the blend against the real backdrop has to be
@@ -7058,9 +7293,9 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
   // rasterization is enabled, bake the whole layer to a
   // PNG so the visual result is preserved. The alternative (silently dropping unsupported
   // elements / degrading gradients to radial) is what the vector path below does.
-  // Note: the SVG feature probe only covers layer->contents; layer styles (including
-  // BackgroundBlurStyle and GlassStyle, which SVG has no portable primitive for) are handled
-  // separately by the explicit skip in writeStyleList / writeFilterAndStyleDefs.
+  // The probe covers layer contents and TextureFilter chains that combine with styles or filters
+  // requiring rasterization. Standalone layer styles, including BackgroundBlurStyle and GlassStyle,
+  // remain handled separately by the explicit skip in writeStyleList / writeFilterAndStyleDefs.
   auto features = compositePartial ? SVGFeatureFlags{} : ProbeLayerFeaturesForSVG(layer);
   // TextModifier is resolvable when every target Text carries full GlyphRun channels: the resolver
   // bakes the per-character transform into the glyphs, so the layer can stay vector.
@@ -7117,16 +7352,20 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
       if (_bakeUnsupported) {
         addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
                        "' is animated and uses SVG-unsupported features (TextPath / "
-                       "TextModifier / diamond or conic gradient); PreserveAppearance cannot bake "
-                       "without freezing the animation.",
+                       "TextModifier / diamond or conic gradient / non-affine perspective / "
+                       "TextureFilter combined with layer styles, InnerShadowFilter, or "
+                       "NoiseFilter); PreserveAppearance cannot bake without freezing the "
+                       "animation.",
                    "unsupported-feature", SVGDiagnosticAction::Rejected);
         _rejected = true;
         return;
       }
       addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
                      "' is animated and uses SVG-unsupported features (TextPath / "
-                     "TextModifier / diamond or conic gradient); the layer is kept as "
-                     "best-effort vector with those features dropped or downgraded.",
+                     "TextModifier / diamond or conic gradient / non-affine perspective / "
+                     "TextureFilter combined with layer styles, InnerShadowFilter, or "
+                     "NoiseFilter); the layer is kept as best-effort vector with those features "
+                     "dropped or downgraded.",
                  "unsupported-feature", SVGDiagnosticAction::Approximated);
     } else if (_bakeUnsupported) {
       auto result = rasterizeLayerAsImage(out, layer);
@@ -7141,9 +7380,11 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
       return;
     } else {
       addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
-                     "' uses SVG-unsupported features (TextPath / TextModifier / diamond "
-                     "or conic gradient) and the static policy keeps vector output; emitting as "
-                     "best-effort vector with those features dropped or downgraded to radial.",
+                     "' uses SVG-unsupported features (TextPath / TextModifier / diamond or "
+                     "conic gradient / non-affine perspective / TextureFilter combined with layer "
+                     "styles, InnerShadowFilter, or NoiseFilter) and the static policy keeps "
+                     "vector output; emitting as best-effort vector with those features dropped "
+                     "or downgraded to radial.",
                  "unsupported-feature", SVGDiagnosticAction::Approximated);
     }
   }
@@ -7243,16 +7484,32 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
   // visibly drifting away from where the renderer places it.
   //
   // Solution: when the layer has a mask (alpha/luminance/contour), split into
-  // an outer <g> (mask + filter + opacity + blend, NO transform) and an inner
-  // <g> (transform + scrollRect clip). For layers without a mask, both sets
-  // collapse onto a single <g> as before.
+  // an outer <g> (mask + opacity + blend, NO transform/filter) and an inner
+  // <g> (transform + filter + scrollRect clip). Keeping the filter on the
+  // transformed group preserves layer-local units for userSpaceOnUse filter
+  // regions even when the mask lives in the parent coordinate space. For layers
+  // without a mask, both sets collapse onto a single <g> as before.
   bool hasMask = hasValidMask(layer);
+
+  std::string filterId;
+  if (!_filterVariants.empty()) {
+    filterId = _filterVariants.front().id;
+  } else if (!layer->filters.empty() || !layer->styles.empty()) {
+    const bool hasTextureFilter =
+        std::any_of(layer->filters.begin(), layer->filters.end(), IsTextureFilterNode);
+    // TextureFilter uses the legacy primitive emitter, whose feTurbulence approximation is a
+    // vector output and must not be rejected by the native effect planner.
+    if (hasTextureFilter ||
+        writeNativeEffectDefs(layer, &filterId) == EffectDefsResult::Unavailable) {
+      filterId = writeFilterAndStyleDefs(layer->filters, layer->styles, layer);
+    }
+  }
 
   out.openElement("g");
   if (hasMask) {
     writeLayerOuterAttributes(out, layer);
   } else {
-    writeLayerGroupAttributes(out, layer, scrollRectClip);
+    writeLayerGroupAttributes(out, layer, filterId, scrollRectClip);
   }
 
   if (!hasContent) {
@@ -7267,24 +7524,29 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
     return;
   }
 
+  bool transformAnimated = _animWriter.HasTransformAnimation(layer);
+
+  // Inner <g> carrying the layer's own transform + filter + scrollRect clip. Only
+  // emitted when the outer <g> took the mask attribute; otherwise everything
+  // already lives on the outer <g>.
+  bool needsInnerWrapper =
+      hasMask && (!BuildLayerTransform(layer).empty() || scrollRectClip || transformAnimated ||
+                  !filterId.empty());
+
   out.closeElementStart();
-  writeFilterStructureAnimates(out);
+  if (!needsInnerWrapper) {
+    writeFilterStructureAnimates(out);
+  }
 
   if (animated) {
     _animWriter.WriteLayerOuterAnimates(out, layer);
   }
 
-  bool transformAnimated = _animWriter.HasTransformAnimation(layer);
-
-  // Inner <g> carrying the layer's own transform + scrollRect clip. Only
-  // emitted when the outer <g> took the mask attribute; otherwise everything
-  // already lives on the outer <g>.
-  bool needsInnerWrapper =
-      hasMask && (!BuildLayerTransform(layer).empty() || scrollRectClip || transformAnimated);
   if (needsInnerWrapper) {
     out.openElement("g");
-    writeLayerInnerAttributes(out, layer, scrollRectClip);
+    writeLayerInnerAttributes(out, layer, filterId, scrollRectClip);
     out.closeElementStart();
+    writeFilterStructureAnimates(out);
     if (transformAnimated) {
       writeLayerTransformTracks(out, layer);
     }
@@ -7511,18 +7773,6 @@ void SVGWriter::writeLayerOuterAttributes(SVGBuilder& out, const Layer* layer) {
     }
   }
 
-  if (!_filterVariants.empty()) {
-    out.addAttribute("filter", "url(#" + _filterVariants.front().id + ")");
-  } else if (!layer->filters.empty() || !layer->styles.empty()) {
-    std::string filterId = {};
-    if (writeNativeEffectDefs(layer, &filterId) == EffectDefsResult::Unavailable) {
-      filterId = writeFilterAndStyleDefs(layer->filters, layer->styles, layer);
-    }
-    if (!filterId.empty()) {
-      out.addAttribute("filter", "url(#" + filterId + ")");
-    }
-  }
-
   if (hasValidMask(layer)) {
     if (layer->maskType == MaskType::Contour && !ContourMaskNeedsAlpha(layer->mask)) {
       // Contour masking uses <clipPath> which only supports geometry clipping.
@@ -7539,7 +7789,7 @@ void SVGWriter::writeLayerOuterAttributes(SVGBuilder& out, const Layer* layer) {
 }
 
 void SVGWriter::writeLayerInnerAttributes(SVGBuilder& out, const Layer* layer,
-                                          bool scrollRectClip) {
+                                          const std::string& filterId, bool scrollRectClip) {
   // An animated transform is emitted as additive <animateTransform> children, so the static
   // attribute becomes the frame-0 baseline that applies before the timeline starts.
   bool transformAnimated = _animWriter.HasTransformAnimation(layer);
@@ -7548,6 +7798,9 @@ void SVGWriter::writeLayerInnerAttributes(SVGBuilder& out, const Layer* layer,
                               : BuildLayerTransform(layer);
   if (!transform.empty()) {
     out.addAttribute("transform", transform);
+  }
+  if (!filterId.empty()) {
+    out.addAttribute("filter", "url(#" + filterId + ")");
   }
 
   // scrollRect clips the layer's content to a viewport rectangle and offsets
@@ -7563,12 +7816,12 @@ void SVGWriter::writeLayerInnerAttributes(SVGBuilder& out, const Layer* layer,
 }
 
 void SVGWriter::writeLayerGroupAttributes(SVGBuilder& out, const Layer* layer,
-                                          bool scrollRectClip) {
+                                          const std::string& filterId, bool scrollRectClip) {
   // No mask path: outer and inner attributes collapse onto the same <g>. The
   // contour-clip and scrollRect both want `clip-path`, but a no-mask layer
   // never produces a contour clip, so there's no collision here.
   writeLayerOuterAttributes(out, layer);
-  writeLayerInnerAttributes(out, layer, scrollRectClip);
+  writeLayerInnerAttributes(out, layer, filterId, scrollRectClip);
 }
 
 std::string SVGWriter::writeScrollRectClipDef(const Layer* layer) {
@@ -7634,8 +7887,44 @@ static SVGBudget ResolveBudget(const SVGBudget& budget) {
   return resolved;
 }
 
+namespace {
+
+SVGExportOptions NormalizeSVGExportOptions(const SVGExportOptions& options) {
+  SVGExportOptions result = {};
+  result.indent = ReadExportOption(options, offsetof(SVGExportOptions, indent), result.indent);
+  result.staticPolicy =
+      ReadExportOption(options, offsetof(SVGExportOptions, staticPolicy), result.staticPolicy);
+  result.textMode =
+      ReadExportOption(options, offsetof(SVGExportOptions, textMode), result.textMode);
+  result.xmlDeclaration =
+      ReadExportOption(options, offsetof(SVGExportOptions, xmlDeclaration), result.xmlDeclaration);
+  result.fontConfig =
+      ReadExportOption(options, offsetof(SVGExportOptions, fontConfig), result.fontConfig);
+  result.diagnostics =
+      ReadExportOption(options, offsetof(SVGExportOptions, diagnostics), result.diagnostics);
+  result.budget = ReadExportOption(options, offsetof(SVGExportOptions, budget), result.budget);
+  result.rasterScale =
+      ReadExportOption(options, offsetof(SVGExportOptions, rasterScale), result.rasterScale);
+  result.embedFontsAsWoff2 = ReadExportOption(
+      options, offsetof(SVGExportOptions, embedFontsAsWoff2), result.embedFontsAsWoff2);
+  result.exportAnimation = ReadExportOption(options, offsetof(SVGExportOptions, exportAnimation),
+                                            result.exportAnimation);
+  result.includeProvenance = ReadExportOption(options,
+                                              offsetof(SVGExportOptions, includeProvenance),
+                                              result.includeProvenance);
+  const size_t readableSize = std::min<size_t>(options.structSize, sizeof(SVGExportOptions));
+  if (options.structSize != 0 && offsetof(SVGExportOptions, animation) <= readableSize &&
+      sizeof(SVGAnimationOptions) <= readableSize - offsetof(SVGExportOptions, animation)) {
+    result.animation = options.animation;
+  }
+  return result;
+}
+
+}  // namespace
+
 std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
                                std::vector<std::string>* warnings) {
+  const auto normalized = NormalizeSVGExportOptions(options);
   std::string outputViewError;
   if (!CheckOutputViewExportSupport(doc, "SVG", &outputViewError)) {
     if (warnings != nullptr) {
@@ -7643,14 +7932,14 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
     }
     return {};
   }
-  const SVGBudget budget = ResolveBudget(options.budget);
+  const SVGBudget budget = ResolveBudget(normalized.budget);
   auto sharedBudget = std::make_shared<SVGExportBudget>(budget);
   ScopedAllocationBudget sourceBudget(sharedBudget);
-  if (!ValidateReachableInput(&doc, options, sharedBudget)) {
+  if (!ValidateReachableInput(&doc, normalized, sharedBudget)) {
     if (warnings != nullptr) {
       warnings->push_back(sharedBudget->failureReason());
     }
-    if (options.diagnostics != nullptr) {
+    if (normalized.diagnostics != nullptr) {
       SVGDiagnostic diagnostic = {};
       diagnostic.reasonCode = sharedBudget->failureReason().find("budget exceeded") == 0
                                   ? "budget-exceeded"
@@ -7664,7 +7953,7 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
       diagnostic.stateSource = "template-static";
       diagnostic.message = sharedBudget->failureReason();
       diagnostic.action = SVGDiagnosticAction::Rejected;
-      options.diagnostics->push_back(std::move(diagnostic));
+      normalized.diagnostics->push_back(std::move(diagnostic));
     }
     return {};
   }
@@ -7672,7 +7961,7 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
   // BuildLayerMatrix composes each Layer's generated layout position outside its authored x / y
   // and transform, and BuildGroupMatrix reads each Group's renderPosition().
   const auto* effectiveFontConfig =
-      options.fontConfig != nullptr ? options.fontConfig : &doc.fontConfig();
+      normalized.fontConfig != nullptr ? normalized.fontConfig : &doc.fontConfig();
   // Layout products belong to this export: install the blocks before layout so a document that was
   // never laid out is measured into export-owned storage instead of mutating the caller's nodes.
   SVGLayoutOwnership layoutOwnership = {};
@@ -7688,7 +7977,7 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
   }
   bool bakeUnsupported = false;
   bool rejectUnsupported = false;
-  switch (options.staticPolicy) {
+  switch (normalized.staticPolicy) {
     case SVGStaticExportPolicy::VectorOnly:
       bakeUnsupported = false;
       rejectUnsupported = true;
@@ -7703,19 +7992,19 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
       break;
   }
   bool convertTextToPath = false;
-  bool nativeText = options.textMode == SVGTextExportMode::Native;
+  bool nativeText = normalized.textMode == SVGTextExportMode::Native;
   // Clamp rasterScale to a sane range. 0 / negative would silently produce a zero-pixel surface
   // (the bake then fails and the exporter falls through to the vector path, contradicting the
   // PreserveAppearance policy). The upper bound keeps `static_cast<int>(ceilf(width * rasterScale))`
   // away from float→int implementation-defined behaviour on huge canvases. Range matches
   // HTMLExportOptions::rasterScale.
-  float safeRasterScale = std::clamp(options.rasterScale, 0.01f, 4.0f);
+  float safeRasterScale = std::clamp(normalized.rasterScale, 0.01f, 4.0f);
   auto xmlBudget = std::make_shared<SVGBuilder::Budget>();
   xmlBudget->maxOutputBytes = budget.maxOutputBytes;
   xmlBudget->maxGeneratedElements = budget.maxGeneratedElements;
   xmlBudget->maxTagDepth = 512;
-  SVGBuilder svg(true, options.indent, 0, 4096, xmlBudget);
-  SVGBuilder defs(true, options.indent, 2, 4096, xmlBudget);
+  SVGBuilder svg(true, normalized.indent, 0, 4096, xmlBudget);
+  SVGBuilder defs(true, normalized.indent, 2, 4096, xmlBudget);
   SVGWriterContext context;
   context.budget = sharedBudget;
   context.xmlBudget = xmlBudget;
@@ -7731,7 +8020,7 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
   // Pre-pass: resolve every active AnimationTimeline into per-node channel bindings. The writer
   // consults the plan at each emission point to inject SMIL children, so a document without
   // animations produces exactly the same output as before.
-  context.session = SVGExportSession::Make(&doc, options, warnings, sharedBudget);
+  context.session = SVGExportSession::Make(&doc, normalized, warnings, sharedBudget);
   if (context.session == nullptr) {
     return {};
   }
@@ -7758,9 +8047,9 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
       }
     }
   }
-  if (options.exportAnimation) {
+  if (normalized.exportAnimation) {
     if (animationPlan != nullptr && animationPlan->rejected()) {
-      if (options.diagnostics != nullptr) {
+      if (normalized.diagnostics != nullptr) {
         SVGDiagnostic diagnostic = {};
         diagnostic.reasonCode = "animation-rejected";
         diagnostic.channelOrOutput = "animation";
@@ -7769,7 +8058,7 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
         diagnostic.message =
             "animation policy Strict rejected a channel SVG cannot express; nothing is emitted.";
         diagnostic.action = SVGDiagnosticAction::Rejected;
-        options.diagnostics->push_back(std::move(diagnostic));
+        normalized.diagnostics->push_back(std::move(diagnostic));
       }
       return {};
     }
@@ -7779,8 +8068,8 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
   // layer. VectorOnly cannot add a replacement bitmap; PreserveAppearance plans closed composite
   // ranges instead of freezing the whole document, while BestEffort keeps the reported vector drop.
   const bool hasBackdropStyles = DocumentHasBackdropStyle(&doc);
-  if (hasBackdropStyles && options.staticPolicy == SVGStaticExportPolicy::VectorOnly) {
-    if (options.diagnostics != nullptr) {
+  if (hasBackdropStyles && normalized.staticPolicy == SVGStaticExportPolicy::VectorOnly) {
+    if (normalized.diagnostics != nullptr) {
       SVGDiagnostic diagnostic = {};
       diagnostic.reasonCode = "backdrop-requires-bake";
       diagnostic.channelOrOutput = "layerStyles";
@@ -7790,7 +8079,7 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
           "backdrop-dependent layer styles need a closed replacement bitmap; the policy "
           "rejected it.";
       diagnostic.action = SVGDiagnosticAction::Rejected;
-      options.diagnostics->push_back(std::move(diagnostic));
+      normalized.diagnostics->push_back(std::move(diagnostic));
     }
     return {};
   }
@@ -7803,7 +8092,7 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
   // resource directory the HTML exporter writes alongside the document. The id-keyed mapping
   // is consumed by the prepared text emitter to decide whether to emit <text> with
   // PUA Unicode characters (WOFF2 path) or the SVG <path> outline path.
-  if (options.embedFontsAsWoff2 && !convertTextToPath && !nativeText) {
+  if (normalized.embedFontsAsWoff2 && !convertTextToPath && !nativeText) {
     // The font encoder consumes image resources through the same session cache as body emission.
     ScopedImageResourceCache woff2Resources(context.session->imageResourceCache(), nullptr, &doc);
     std::vector<Font*> fonts = {};
@@ -7843,19 +8132,19 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
   }
 
   SVGWriter writer(
-      &defs, &context, options.indent, convertTextToPath, layoutContext.get(), &doc,
+      &defs, &context, normalized.indent, convertTextToPath, layoutContext.get(), &doc,
       bakeUnsupported, safeRasterScale, warnings, animationPlan, rejectUnsupported,
-      options.exportAnimation && options.animation.policy == SVGAnimationPolicy::Strict,
-      options.diagnostics, budget, nativeText, options);
+      normalized.exportAnimation && normalized.animation.policy == SVGAnimationPolicy::Strict,
+      normalized.diagnostics, budget, nativeText, normalized);
 
   // Every replacement is rendered before body output, so a failed plan never leaves a
   // half-consumed layer in the emitted document.
-  if (hasBackdropStyles && options.staticPolicy == SVGStaticExportPolicy::PreserveAppearance &&
+  if (hasBackdropStyles && normalized.staticPolicy == SVGStaticExportPolicy::PreserveAppearance &&
       !writer.prepareClosedCompositeBakes() && writer.rejected()) {
     return {};
   }
 
-  if (options.xmlDeclaration) {
+  if (normalized.xmlDeclaration) {
     svg.appendDeclaration();
   }
 
@@ -7867,7 +8156,7 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
   svg.addAttribute("viewBox", viewBox);
   svg.closeElementStart();
 
-  SVGBuilder bodyContent(true, options.indent, 1, 4096, xmlBudget);
+  SVGBuilder bodyContent(true, normalized.indent, 1, 4096, xmlBudget);
   for (size_t index = 0; index < doc.layers.size(); index++) {
     const auto* layer = doc.layers[index];
     if (layer == nullptr) {
@@ -7893,7 +8182,7 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
     if (warnings != nullptr && !failureReason.empty()) {
       warnings->push_back("root: " + failureReason);
     }
-    if (options.diagnostics != nullptr && !failureReason.empty()) {
+    if (normalized.diagnostics != nullptr && !failureReason.empty()) {
       SVGDiagnostic diagnostic = {};
       diagnostic.reasonCode = "animation-rejected";
       diagnostic.channelOrOutput = "animation";
@@ -7901,7 +8190,7 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
       diagnostic.stateSource = "template-static";
       diagnostic.message = failureReason;
       diagnostic.action = SVGDiagnosticAction::Rejected;
-      options.diagnostics->push_back(std::move(diagnostic));
+      normalized.diagnostics->push_back(std::move(diagnostic));
     }
     return {};
   }
@@ -7947,7 +8236,7 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
 
   std::string result = svg.release();
   if (xmlBudget->failed || sharedBudget->failed() || result.size() > budget.maxOutputBytes) {
-    if (options.diagnostics != nullptr) {
+    if (normalized.diagnostics != nullptr) {
       const auto& failureReason = sharedBudget->failureReason();
       bool budgetFailure = result.size() > budget.maxOutputBytes || failureReason.empty() ||
                            failureReason.find("budget") != std::string::npos;
@@ -7959,7 +8248,7 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
       diagnostic.message =
           budgetFailure ? "SVG output exceeded maxOutputBytes; nothing is emitted." : failureReason;
       diagnostic.action = SVGDiagnosticAction::Rejected;
-      options.diagnostics->push_back(std::move(diagnostic));
+      normalized.diagnostics->push_back(std::move(diagnostic));
     }
     return {};
   }

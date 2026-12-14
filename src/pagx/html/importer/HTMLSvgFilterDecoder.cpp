@@ -17,8 +17,11 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "pagx/html/importer/HTMLSvgFilterDecoder.h"
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <unordered_map>
+#include "pagx/DocumentAccess.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/html/importer/HTMLDetail.h"
 #include "pagx/html/importer/HTMLDiagnosticSink.h"
@@ -29,8 +32,11 @@
 #include "pagx/nodes/ColorMatrixFilter.h"
 #include "pagx/nodes/DropShadowFilter.h"
 #include "pagx/nodes/InnerShadowFilter.h"
+#include "pagx/nodes/TextureFilter.h"
 #include "pagx/svg/SVGBlendMode.h"
+#include "pagx/svg/SVGTextureFilterUtils.h"
 #include "pagx/utils/StringParser.h"
+#include "pagx/utils/TextureFilterUtils.h"
 #include "pagx/xml/XMLDOM.h"
 
 namespace pagx {
@@ -51,9 +57,13 @@ constexpr size_t kAlphaOnAlphaColumn = 18;  // alpha-output coefficient on the a
 constexpr const char* kSourceGraphic = "SourceGraphic";
 constexpr const char* kSourceAlpha = "SourceAlpha";
 
-// Sentinel producer index meaning "a built-in source / unresolved reference", as opposed to a
-// real primitive index (>= 0).
+// Sentinel producer index meaning "SourceGraphic", as opposed to a real primitive index (>= 0).
 constexpr int kBuiltinSource = -1;
+// Sentinel producer indexes for alpha-only and unknown references. Keeping them distinct from
+// SourceGraphic prevents a missing or alpha-only reference from satisfying a full-graphic input,
+// while alpha-derived shadows and blends can still recognize a valid SourceAlpha input.
+constexpr int kBuiltinAlpha = -4;
+constexpr int kUnknownSource = -3;
 
 bool NameIs(const std::shared_ptr<DOMNode>& node, const char* name) {
   return node && node->type == DOMNodeType::Element && node->name == name;
@@ -206,6 +216,9 @@ class FilterGraph {
       p.in2 = Trim(Attr(children[i], "in2"));
       p.result = Trim(Attr(children[i], "result"));
       if (p.in.empty()) p.in = previousOutput;
+      if (p.in2.empty() && children[i]->name == "feDisplacementMap") {
+        p.in2 = previousOutput;
+      }
       std::string output = p.result.empty() ? syntheticName(i) : p.result;
       _byResult[output] = i;
       previousOutput = output;
@@ -213,16 +226,26 @@ class FilterGraph {
     }
   }
 
-  // The producer index for an input name, or kBuiltinSource for a built-in / unknown reference.
+  // The producer index for an input name. SourceGraphic and SourceAlpha keep distinct sentinels so
+  // callers can tell a full-graphic input from an alpha-only one, and unknown references remain
+  // unresolved.
   int producerOf(const std::string& inputName) const {
     auto it = _byResult.find(inputName);
-    return it == _byResult.end() ? kBuiltinSource : static_cast<int>(it->second);
+    if (it != _byResult.end()) {
+      return static_cast<int>(it->second);
+    }
+    if (inputName == kSourceGraphic) {
+      return kBuiltinSource;
+    }
+    return inputName == kSourceAlpha ? kBuiltinAlpha : kUnknownSource;
   }
 
   // The output name of a producer index (a real primitive's result, or SourceGraphic for the
   // initial pipeline input). Lets callers match a consumer either by producer index or by name.
   std::string outputNameOf(int producerIndex) const {
-    if (producerIndex < 0) return kSourceGraphic;
+    if (producerIndex == kBuiltinSource) return kSourceGraphic;
+    if (producerIndex == kBuiltinAlpha) return kSourceAlpha;
+    if (producerIndex < 0) return {};
     const auto& p = primitives[static_cast<size_t>(producerIndex)];
     return p.result.empty() ? syntheticName(static_cast<size_t>(producerIndex)) : p.result;
   }
@@ -243,8 +266,9 @@ class FilterGraph {
 // as plain methods rather than threading the graph / document through every call.
 class FilterMatcher {
  public:
-  FilterMatcher(FilterGraph& graph, PAGXDocument* document, HTMLValueParser& valueParser)
-      : _graph(graph), _document(document), _valueParser(valueParser) {
+  FilterMatcher(FilterGraph& graph, PAGXDocument* document, HTMLValueParser& valueParser,
+                HTMLDiagnosticSink* diagnostics)
+      : _graph(graph), _document(document), _valueParser(valueParser), _diagnostics(diagnostics) {
   }
 
   // Decodes the whole graph into a filter chain by matching forwards from SourceGraphic, each
@@ -276,6 +300,7 @@ class FilterMatcher {
   FilterGraph& _graph;
   PAGXDocument* _document;
   HTMLValueParser& _valueParser;
+  HTMLDiagnosticSink* _diagnostics;
 
   // Tries each filter sub-graph anchored on the current pipeline input. On a match, writes the
   // PAGX filter to `filter`, marks the consumed primitives, and returns the matched sub-graph's
@@ -285,6 +310,7 @@ class FilterMatcher {
     if ((output = matchDropShadow(inputIndex, filter)) != kNoMatch) return output;
     if ((output = matchInnerShadow(inputIndex, filter)) != kNoMatch) return output;
     if ((output = matchBlend(inputIndex, filter)) != kNoMatch) return output;
+    if ((output = matchTexture(inputIndex, filter)) != kNoMatch) return output;
     if ((output = matchBlur(inputIndex, filter)) != kNoMatch) return output;
     if ((output = matchColorMatrix(inputIndex, filter)) != kNoMatch) return output;
     return kNoMatch;
@@ -405,6 +431,70 @@ class FilterMatcher {
     return kNoMatch;
   }
 
+  // ---- TextureFilter: feTurbulence -> feDisplacementMap [-> atop]. ----
+  int matchTexture(int inputIndex, LayerFilter*& filter) {
+    for (size_t i = 0; i < _graph.primitives.size(); i++) {
+      auto& displacement = _graph.primitives[i];
+      if (displacement.consumed || !IsSVGTextureDisplacementNode(displacement.node)) continue;
+      const bool readsSource = inputIndex == kBuiltinSource ? displacement.in == kSourceGraphic
+                                                            : readsInput(displacement, inputIndex);
+      if (!readsSource) continue;
+
+      int noiseIndex = _graph.producerOf(displacement.in2);
+      if (noiseIndex < 0) continue;
+      auto& noise = _graph.primitives[static_cast<size_t>(noiseIndex)];
+      if (noise.consumed || !IsSVGTextureNoiseNode(noise.node)) {
+        continue;
+      }
+      int output = static_cast<int>(i);
+      int transferIndex = consumerNamed(output, "feComponentTransfer");
+      if (transferIndex >= 0 && !pagx::IsIdentityAlphaTransfer(
+                                    _graph.primitives[static_cast<size_t>(transferIndex)].node)) {
+        continue;
+      }
+      int compositeIndex =
+          consumerNamed(transferIndex >= 0 ? transferIndex : output, "feComposite");
+      bool clipsToShape = false;
+      if (compositeIndex >= 0) {
+        auto& composite = _graph.primitives[static_cast<size_t>(compositeIndex)];
+        clipsToShape = Trim(Attr(composite.node, "operator")) == "atop" &&
+                       _graph.producerOf(composite.in2) == inputIndex;
+      }
+      if (compositeIndex >= 0 && !clipsToShape) {
+        continue;
+      }
+
+      auto attributes = ReadSVGTextureFilterAttributes(noise.node, displacement.node, clipsToShape);
+      auto parsed = ParseSVGTextureFilterAttributes(attributes);
+      for (const auto& warning : parsed.warnings) {
+        _diagnostics->warn("html: " + warning.message);
+      }
+      if (!parsed.matched) {
+        continue;
+      }
+      auto* texture = _document->makeNode<TextureFilter>();
+      texture->sizeX = parsed.params.sizeX;
+      texture->sizeY = parsed.params.sizeY;
+      texture->radius = parsed.params.radius;
+      texture->seed = parsed.params.seed;
+      texture->clipToShape = clipsToShape;
+
+      noise.consumed = true;
+      displacement.consumed = true;
+      if (transferIndex >= 0) {
+        _graph.primitives[static_cast<size_t>(transferIndex)].consumed = true;
+        output = transferIndex;
+      }
+      if (clipsToShape && compositeIndex >= 0) {
+        _graph.primitives[static_cast<size_t>(compositeIndex)].consumed = true;
+        output = compositeIndex;
+      }
+      filter = texture;
+      return output;
+    }
+    return kNoMatch;
+  }
+
   // ---- DropShadowFilter: feGaussianBlur(from alpha) -> [feOffset] -> drop colour fill
   //      [-> feMerge with source]. The colour fill is a tint feColorMatrix or feFlood+composite. --
   int matchDropShadow(int inputIndex, LayerFilter*& filter) {
@@ -413,8 +503,9 @@ class FilterMatcher {
       if (blurPrim.consumed || !NameIs(blurPrim.node, "feGaussianBlur")) continue;
       int prePass = kBuiltinSource;
       int resolved = resolveThroughAlphaPrepass(blurPrim.in, prePass);
-      bool fromPipeline = (resolved == inputIndex) ||
-                          (inputIndex == kBuiltinSource && IsBuiltinSourceName(blurPrim.in));
+      bool fromPipeline =
+          resolved == inputIndex || (inputIndex == kBuiltinSource &&
+                                     (resolved == kBuiltinSource || resolved == kBuiltinAlpha));
       if (!fromPipeline) continue;
 
       int offsetIndex = consumerNamed(static_cast<int>(i), "feOffset");
@@ -476,8 +567,9 @@ class FilterMatcher {
       if (invertPrim.consumed || !IsAlphaInvertTransfer(invertPrim.node)) continue;
       int prePass = kBuiltinSource;
       int resolved = resolveThroughAlphaPrepass(invertPrim.in, prePass);
-      bool fromPipeline = (resolved == inputIndex) ||
-                          (inputIndex == kBuiltinSource && IsBuiltinSourceName(invertPrim.in));
+      bool fromPipeline =
+          resolved == inputIndex || (inputIndex == kBuiltinSource &&
+                                     (resolved == kBuiltinSource || resolved == kBuiltinAlpha));
       if (!fromPipeline) continue;
 
       int blurIndex = consumerNamed(static_cast<int>(i), "feGaussianBlur");
@@ -537,6 +629,12 @@ class FilterMatcher {
       if (!blendsInput) continue;
       int compositeIndex = consumerMatching(blendIndex, &IsCompositeIn);
       if (compositeIndex < 0) continue;
+      if (inputIndex != kBuiltinSource) {
+        int prePass = kBuiltinSource;
+        auto& composite = _graph.primitives[static_cast<size_t>(compositeIndex)];
+        resolveThroughAlphaPrepass(composite.in2, prePass);
+        markConsumed(prePass);
+      }
 
       auto* blendFilter = _document->makeNode<BlendFilter>();
       blendFilter->color = ReadFlood(floodPrim.node, _valueParser);
@@ -623,6 +721,7 @@ void HTMLSvgFilterDecoder::bindDocument(PAGXDocument* document) {
 }
 
 std::vector<LayerFilter*> HTMLSvgFilterDecoder::decode(const std::string& filterId) {
+  auto initialNodeCount = _document->nodes.size();
   auto filterNode = _svgEmitter.lookupSharedDef(filterId);
   if (filterNode == nullptr || !NameIs(filterNode, "filter")) {
     _diagnostics.warn("html: filter references an unknown <filter> id '" + filterId + "'; ignored");
@@ -634,12 +733,13 @@ std::vector<LayerFilter*> HTMLSvgFilterDecoder::decode(const std::string& filter
     return {};
   }
 
-  FilterMatcher matcher(graph, _document, _valueParser);
+  FilterMatcher matcher(graph, _document, _valueParser, &_diagnostics);
   auto result = matcher.run();
   // Success requires that every primitive folded into some matched sub-graph; a leftover primitive
-  // means the filter does something outside the five supported templates, so drop it whole rather
+  // means the filter does something outside the supported templates, so drop it whole rather
   // than emit a partial chain.
   if (!matcher.allConsumed()) {
+    detail::DocumentAccess::RemoveNodesCreatedAfter(*_document, initialNodeCount);
     _diagnostics.warn("html: <filter> '" + filterId +
                       "' uses primitives outside the supported set; ignored");
     return {};

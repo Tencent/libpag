@@ -174,6 +174,16 @@ class DecodeStream final {
   uint32_t readEncodedUint32();
 
   /**
+   * Reads the length of an array from the byte stream, rejecting lengths that the remaining bytes
+   * cannot hold. Every item of a PAG array occupies at least minBitsPerItem bits, so a length above
+   * bytesAvailable() * 8 / minBitsPerItem is always corrupt data, and allocating from it would let
+   * a few input bytes reserve an arbitrarily large buffer.
+   * @param minBitsPerItem The minimum number of bits that one item occupies. Defaults to 8.
+   * @return The decoded length, or 0 if reading failed or the length exceeds the remaining bits.
+   */
+  uint32_t readEncodedArrayLength(uint32_t minBitsPerItem = 8);
+
+  /**
    * Reads an encoded signed 64-bit integer from the byte stream.
    */
   int64_t readEncodedInt64();

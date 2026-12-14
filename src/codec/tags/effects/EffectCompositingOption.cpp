@@ -21,7 +21,7 @@
 namespace pag {
 void ReadEffectCompositingMasks(DecodeStream* stream, void* target) {
   auto effect = reinterpret_cast<Effect*>(target);
-  auto length = stream->readEncodedUint32();
+  auto length = stream->readEncodedArrayLength();
   for (uint32_t i = 0; i < length; i++) {
     if (stream->context->hasException()) {
       break;

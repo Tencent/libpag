@@ -53,6 +53,24 @@ std::ostream& CommandError(const std::string& command) {
   return std::cerr << command << ": error: ";
 }
 
+void PrintWarning(const std::string& command, const std::string& message) {
+  constexpr char kWarningPrefix[] = "warning: ";
+  std::cerr << command << ": ";
+  if (message.compare(0, sizeof(kWarningPrefix) - 1, kWarningPrefix) != 0) {
+    std::cerr << kWarningPrefix;
+  }
+  std::cerr << message << '\n';
+}
+
+void PrintDiagnostic(const std::string& command, const std::string& message) {
+  constexpr char kWarningPrefix[] = "warning: ";
+  if (message.compare(0, sizeof(kWarningPrefix) - 1, kWarningPrefix) == 0) {
+    PrintWarning(command, message);
+  } else {
+    CommandError(command) << message << '\n';
+  }
+}
+
 bool ParseVideoFrameRate(const char* text, VideoFrameRate* frameRate) {
   if (text == nullptr || frameRate == nullptr) {
     return false;
@@ -137,7 +155,7 @@ std::shared_ptr<PAGXDocument> LoadDocument(const std::string& filePath,
     return nullptr;
   }
   for (auto& error : document->errors) {
-    std::cerr << command << ": warning: " << error << "\n";
+    PrintDiagnostic(command, error);
   }
   return document;
 }
@@ -152,7 +170,7 @@ bool PrepareDocumentForRendering(PAGXDocument* document, const FontConfig* fontC
     document->applyLayout(fontConfig);
   }
   for (size_t i = errorCount; i < document->errors.size(); i++) {
-    std::cerr << command << ": warning: " << document->errors[i] << "\n";
+    PrintDiagnostic(command, document->errors[i]);
   }
   if (!document->isLayoutApplied()) {
     std::cerr << command << ": error: document layout failed\n";

@@ -19,6 +19,8 @@
 #if defined(__APPLE__)
 
 #import <TargetConditionals.h>
+#include <chrono>
+#include <condition_variable>
 #include <thread>
 #include "base/PAGTest.h"
 #import "platform/cocoa/PAGPlayer.h"
@@ -36,6 +38,9 @@
 
 @interface PAGView (CocoaSurfaceTests)
 - (void)initPAGSurface;
+#if TARGET_OS_IPHONE
+- (void)scheduleWindowSizeUpdate;
+#endif
 @end
 
 static void ProbeViewMutex(std::mutex* mutex, bool* acquired) {
@@ -43,6 +48,21 @@ static void ProbeViewMutex(std::mutex* mutex, bool* acquired) {
   if (*acquired) {
     mutex->unlock();
   }
+}
+
+struct WindowSizeUpdateState {
+  std::mutex mutex;
+  std::condition_variable condition;
+  bool completed = false;
+  bool updated = false;
+};
+
+static void ProbeWindowSizeUpdate(std::mutex* mutex, WindowSizeUpdateState* state) {
+  auto updated = pag::cocoa::PAGViewSurface::TryUpdateWindowSize(nil, nil, *mutex);
+  std::lock_guard<std::mutex> stateLock(state->mutex);
+  state->updated = updated;
+  state->completed = true;
+  state->condition.notify_all();
 }
 
 static void CheckInvalidHost(id host) {
@@ -146,6 +166,36 @@ PAG_TEST(PAGCocoaSurfaceTest, ViewBackendLockPolicy) {
 }
 
 /**
+ * Window updates never wait for a busy mutex, and OpenGL no-op updates do not acquire it.
+ */
+PAG_TEST(PAGCocoaSurfaceTest, WindowSizeUpdateDoesNotBlock) {
+  std::mutex mutex;
+  EXPECT_TRUE(pag::cocoa::PAGViewSurface::TryUpdateWindowSize(nil, nil, mutex));
+  WindowSizeUpdateState state;
+  std::unique_lock<std::mutex> viewLock(mutex);
+  std::thread worker(ProbeWindowSizeUpdate, &mutex, &state);
+  bool completedWhileLocked = false;
+  {
+    std::unique_lock<std::mutex> stateLock(state.mutex);
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!state.completed) {
+      if (state.condition.wait_until(stateLock, deadline) == std::cv_status::timeout) {
+        break;
+      }
+    }
+    completedWhileLocked = state.completed;
+  }
+  viewLock.unlock();
+  worker.join();
+  EXPECT_TRUE(completedWhileLocked);
+#if defined(TGFX_USE_METAL)
+  EXPECT_FALSE(state.updated);
+#else
+  EXPECT_TRUE(state.updated);
+#endif
+}
+
+/**
  * Verifies that both view backends retain one surface while resizing, including synchronous updates
  * after growing from zero size.
  */
@@ -182,6 +232,26 @@ PAG_TEST(PAGCocoaSurfaceTest, ViewSurfaceSurvivesResize) {
 }
 
 #if TARGET_OS_IPHONE
+/**
+ * Deferred window updates coalesce and finish without retrying after the view leaves its window.
+ */
+PAG_TEST(PAGCocoaSurfaceTest, DeferredWindowSizeUpdateStopsAfterDetaching) {
+  @autoreleasepool {
+    ASSERT_TRUE([NSThread isMainThread]);
+    auto view = [[PAGView alloc] initWithFrame:CGRectMake(0, 0, 16, 16)];
+    [view scheduleWindowSizeUpdate];
+    [view scheduleWindowSizeUpdate];
+    EXPECT_TRUE([[view valueForKey:@"windowSizeUpdateScheduled"] boolValue]);
+    NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:5];
+    while ([[view valueForKey:@"windowSizeUpdateScheduled"] boolValue] &&
+           [deadline timeIntervalSinceNow] > 0) {
+      [[NSRunLoop mainRunLoop] runMode:NSDefaultRunLoopMode
+                           beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    }
+    EXPECT_FALSE([[view valueForKey:@"windowSizeUpdateScheduled"] boolValue]);
+  }
+}
+
 /**
  * Verifies that the backend-agnostic pixel-buffer factory reaches the selected private backend
  * method when only the main class entry point is called.

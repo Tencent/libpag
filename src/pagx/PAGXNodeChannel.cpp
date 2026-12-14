@@ -64,10 +64,12 @@
 #include "pagx/nodes/TextBox.h"
 #include "pagx/nodes/TextModifier.h"
 #include "pagx/nodes/TextPath.h"
+#include "pagx/nodes/TextureFilter.h"
 #include "pagx/nodes/TrimPath.h"
 #include "pagx/runtime/Matrix3DDecompose.h"
 #include "pagx/utils/LayerTransformUtils.h"
 #include "pagx/utils/StringParser.h"
+#include "pagx/utils/TextureFilterUtils.h"
 
 namespace pagx {
 
@@ -123,6 +125,30 @@ static bool AccessSkewAngle(Node* node, KeyValue* getOut, const KeyValue* setIn)
     return false;
   }
   self->*Field = *value;
+  return true;
+}
+
+template <auto Field, int Component>
+static bool AccessTextureFilterParam(Node* node, KeyValue* getOut, const KeyValue* setIn) {
+  auto* self = static_cast<TextureFilter*>(node);
+  if (getOut == nullptr && setIn == nullptr) {
+    self->*Field = Default<TextureFilter>().*Field;
+    return true;
+  }
+  if (getOut != nullptr) {
+    *getOut = self->*Field;
+    return true;
+  }
+  const auto* value = std::get_if<float>(setIn);
+  if (value == nullptr || !std::isfinite(*value)) {
+    return false;
+  }
+  float parameters[3] = {self->sizeX, self->sizeY, self->radius};
+  parameters[Component] = *value;
+  auto normalized = NormalizeTextureFilterParams(parameters[0], parameters[1], parameters[2]);
+  self->sizeX = normalized.sizeX;
+  self->sizeY = normalized.sizeY;
+  self->radius = normalized.radius;
   return true;
 }
 
@@ -510,6 +536,8 @@ static bool IsRuntimeEnumValueValid(const KeyValue& value) {
   FIELD_TYPED(name, cls, (&AccessSizeAxis<T, &T::member, true>), Float)
 #define FIELD_SIZE_H(T, name, member, cls) \
   FIELD_TYPED(name, cls, (&AccessSizeAxis<T, &T::member, false>), Float)
+#define FIELD_TEXTURE_FLOAT(name, member, component, cls) \
+  FIELD_TYPED(name, cls, (&AccessTextureFilterParam<&TextureFilter::member, component>), Float)
 #define FIELD_PADDING_L(T, name, member, cls) \
   FIELD_TYPED(name, cls, (&AccessPaddingComp<T, &T::member, 0>), Float)
 #define FIELD_PADDING_T(T, name, member, cls) \
@@ -1015,6 +1043,14 @@ static std::vector<ChannelDef> BuildNoiseFilterFields() {
   };
 }
 
+static std::vector<ChannelDef> BuildTextureFilterFields() {
+  return {
+      FIELD_TEXTURE_FLOAT("sizeX", sizeX, 0, Anim),
+      FIELD_TEXTURE_FLOAT("sizeY", sizeY, 1, Anim),
+      FIELD_TEXTURE_FLOAT("radius", radius, 2, Anim),
+  };
+}
+
 const std::vector<ChannelDef>& ChannelsFor(NodeType type) {
   static const std::vector<ChannelDef> empty = {};
   // Each table is built once on first use. Static locals keep the member-pointer-generated access
@@ -1154,6 +1190,10 @@ const std::vector<ChannelDef>& ChannelsFor(NodeType type) {
     }
     case NodeType::NoiseFilter: {
       static const std::vector<ChannelDef> table = BuildNoiseFilterFields();
+      return table;
+    }
+    case NodeType::TextureFilter: {
+      static const std::vector<ChannelDef> table = BuildTextureFilterFields();
       return table;
     }
     default:
