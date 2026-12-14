@@ -583,7 +583,7 @@ void Converter::build(std::vector<D2CNode>& out, const Layer* l, bool flow, Poin
   n.flowText = HasFlowText(n);
   if (staticLayout && !n.layout && !splitPaint && !expandComposition)
     Flowify(n, false, *diagnostics);
-  n.fits = Fits(n);
+  n.fits = n.fits && Fits(n);
   out.push_back(Collapse(std::move(n)));
 }
 
@@ -620,6 +620,7 @@ void Converter::buildContents(D2CNode& n, const Layer* l, Point childOffset, boo
     n.layout->rowGap = n.layout->gap;
     n.layout->gap = std::find_if(ex.children.begin(), ex.children.end(), wrapRow)->layer->gap;
   }
+  const auto first = n.children.size();
   for (auto c : ex.children) {
     if (wrap && wrapRow(c)) {
       for (auto* g : c.layer->children) build(n.children, g, FlowItem(g), {}, n.box.width);
@@ -627,8 +628,17 @@ void Converter::buildContents(D2CNode& n, const Layer* l, Point childOffset, boo
       build(n.children, c.layer, n.layout && c.inLayout && FlowItem(c.layer), childOffset,
             n.box.width);
   }
-  if (splitPaint)
-    buildPaintPhase(n.children, l, LayerPlacement::Foreground, childOffset, n.box.width);
+  if (!splitPaint) return;
+  const auto end = n.children.size();
+  buildPaintPhase(n.children, l, LayerPlacement::Foreground, childOffset, n.box.width);
+  if (n.layout || end - first < 2) return;
+  std::string reason;
+  if (!staticLayout) reason = "dynamic layout";
+  else if (expandComposition || TextSize(l->contents) > 0)
+    reason = "mixed text or composition";
+  else
+    reason = flowPaintedContent(n, ex, first, end);
+  if (!reason.empty()) diagnostics->diagnostics.push_back(l->id + ": " + reason);
 }
 
 D2CNode Converter::buildPage(const Frame& frame, HTMLD2CFrameReport& report) {

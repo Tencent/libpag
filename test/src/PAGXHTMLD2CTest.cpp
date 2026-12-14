@@ -1096,6 +1096,84 @@ CLI_TEST(PAGXHTMLD2CTest, NativePainterOrder) {
   EXPECT_FALSE(host.paint.count("box-shadow"));
 }
 
+CLI_TEST(PAGXHTMLD2CTest, PaintedPanelKeepsContentInFlowBetweenItsPaintPhases) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="540" height="320">
+    <Layer data-node-type="15" width="540" height="320">
+      <Layer id="panel" width="488" height="109" x="12" y="24">
+        <Rectangle position="244,54.5" size="488,109" roundness="10"/><Fill color="#FFFFFF"/>
+        <Stroke color="#123456" width="2" align="inside" placement="foreground"/>
+        <Layer id="icon" width="27" height="27" x="19" y="21">
+          <Rectangle position="13.5,13.5" size="27,27"/><Fill color="#6699CC"/>
+        </Layer>
+        <Layer id="label" x="59" y="19">
+          <TextBox width="260" height="27"><Text text="Label"/></TextBox>
+        </Layer>
+        <Layer id="detail" x="20" y="64">
+          <TextBox width="445" height="24" overflow="hidden"><Text text="Detail"/></TextBox>
+        </Layer>
+      </Layer>
+    </Layer></pagx>)");
+  ASSERT_TRUE(doc);
+  doc->applyLayout();
+  pagx::HTMLD2COptions options;
+  Converter converter(*doc, options);
+  pagx::HTMLD2CFrameReport report;
+  auto page = converter.buildPage(converter.frames(nullptr).front(), report);
+  ASSERT_EQ(page.children.size(), 1u);
+  auto& panel = page.children.front();
+  ASSERT_TRUE(panel.layout && !panel.layout->row);
+  ASSERT_EQ(panel.children.size(), 4u);
+  auto& background = panel.children.front();
+  auto& stroke = panel.children.back();
+  EXPECT_FALSE(background.flow || stroke.flow);
+  EXPECT_EQ(background.paint.at("background"), "#FFFFFF");
+  EXPECT_TRUE(stroke.paint.count("box-shadow"));
+  EXPECT_TRUE(stroke.passThrough);
+  auto& row = panel.children[1];
+  ASSERT_TRUE(row.flow && row.layout && row.layout->row);
+  EXPECT_FALSE(row.source);
+  EXPECT_EQ(row.marginLeft, 19);
+  EXPECT_EQ(row.marginTop, 19);
+  ASSERT_EQ(row.children.size(), 2u);
+  EXPECT_TRUE(row.children[0].flow && row.children[1].flow);
+  EXPECT_EQ(row.children[0].marginTop, 2);
+  EXPECT_EQ(row.children[1].marginLeft, 13);
+  EXPECT_EQ(row.children[1].plainText(), "Label");
+  auto& detail = panel.children[2];
+  EXPECT_TRUE(detail.flow);
+  EXPECT_EQ(detail.marginLeft, 20);
+  EXPECT_EQ(detail.marginTop, 16);
+  EXPECT_EQ(detail.fixedHeight, 24);
+  EXPECT_FALSE(detail.alignSelf);
+}
+
+CLI_TEST(PAGXHTMLD2CTest, PaintedArtboardKeepsOverlapAndExplicitPositioning) {
+  for (std::string placement :
+       {"x=\"22\"", "x=\"80\" data-stack-positioning=\"absolute\"", "matrix=\"0,1,-1,0,110,12\""}) {
+    auto doc = pagx::PAGXImporter::FromXML(
+        R"(<pagx width="200" height="80">
+      <Layer data-node-type="15" width="200" height="80">
+        <Rectangle size="200,80" position="100,40"/><Fill color="#FFFFFF"/>
+        <Stroke color="#333333" width="2" placement="foreground"/>
+        <Layer id="first" x="10" y="12"><TextBox width="40" height="24"><Text text="A"/></TextBox></Layer>
+        <Layer id="second" y="12" )" +
+        placement + R"(><TextBox width="40" height="24"><Text text="B"/></TextBox></Layer>
+      </Layer></pagx>)");
+    ASSERT_TRUE(doc);
+    doc->applyLayout();
+    pagx::HTMLD2COptions options;
+    Converter converter(*doc, options);
+    pagx::HTMLD2CFrameReport report;
+    auto page = converter.buildPage(converter.frames(nullptr).front(), report);
+    ASSERT_FALSE(page.layout) << placement;
+    ASSERT_EQ(page.children.size(), 4u);
+    EXPECT_EQ(page.children[1].plainText(), "A");
+    EXPECT_EQ(page.children[2].plainText(), "B");
+    EXPECT_FALSE(page.children[1].flow || page.children[2].flow);
+    EXPECT_FALSE(report.diagnostics.empty()) << placement;
+  }
+}
+
 CLI_TEST(PAGXHTMLD2CTest, ArtboardsPaintOwnContentAndSharedCompositionInOrder) {
   auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="300" height="100"><Resources>
     <Composition id="shared" width="100" height="30"><Layer data-node-type="13">

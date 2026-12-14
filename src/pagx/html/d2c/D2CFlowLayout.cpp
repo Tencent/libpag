@@ -36,18 +36,18 @@ void ToFlow(D2CNode& n) {
   if (n.widthType == Sizing::Fill) n.widthType = Sizing::Fixed;
   if (n.heightType == Sizing::Fill) n.heightType = Sizing::Fixed;
 }
-Groups Split(const Nodes& nodes, bool row) {
+Groups Split(const Nodes& nodes, bool row, size_t first, size_t endIndex, float tolerance) {
   auto start = [&](size_t i) { return row ? nodes[i].box.x : nodes[i].box.y; };
   auto end = [&](size_t i) { return row ? Right(nodes[i].box) : Bottom(nodes[i].box); };
-  std::vector<size_t> order(nodes.size());
-  std::iota(order.begin(), order.end(), 0);
+  std::vector<size_t> order(endIndex - first);
+  std::iota(order.begin(), order.end(), first);
   std::stable_sort(order.begin(), order.end(), [&](auto a, auto b) {
     return start(a) == start(b) ? nodes[a].z < nodes[b].z : start(a) < start(b);
   });
   Groups groups;
   float last = 0;
   for (auto i : order) {
-    if (groups.empty() || start(i) >= last - 0.5f) {
+    if (groups.empty() || start(i) >= last - tolerance) {
       groups.emplace_back();
       last = end(i);
     } else
@@ -57,6 +57,9 @@ Groups Split(const Nodes& nodes, bool row) {
   for (auto& g : groups)
     std::stable_sort(g.begin(), g.end(), [&](auto a, auto b) { return nodes[a].z < nodes[b].z; });
   return groups;
+}
+Groups Split(const Nodes& nodes, bool row) {
+  return Split(nodes, row, 0, nodes.size(), 0.5f);
 }
 D2CNode* Background(Nodes& nodes) {
   if (nodes.empty()) return nullptr;
@@ -334,9 +337,9 @@ struct Run {
 };
 
 bool LocalItem(const D2CNode& n, const Rect& viewport) {
-  if (n.flow || !n.children.empty() || !n.transform.empty() || n.inkBounds || n.box.isEmpty() ||
-      !Contains(viewport, n.box) || n.paint.count("filter") || n.paint.count("box-shadow") ||
-      n.paint.count("outline") ||
+  if (n.partialLayerPaint || n.flow || !n.children.empty() || !n.transform.empty() || n.inkBounds ||
+      n.box.isEmpty() || !Contains(viewport, n.box) || n.paint.count("filter") ||
+      n.paint.count("box-shadow") || n.paint.count("outline") ||
       (n.source && Metadata(n.source, "stack-positioning") == "absolute"))
     return false;
   return n.kind == Kind::Placeholder || n.kind == Kind::Shape ||
@@ -391,30 +394,28 @@ Run FindRun(const Nodes& nodes, const Rect& viewport, bool row) {
   return best;
 }
 
-void GroupLocalRun(D2CNode& n) {
-  Rect viewport = {0, 0, n.box.width, n.box.height};
-  auto run = FindRun(n.children, viewport, true);
-  auto column = FindRun(n.children, viewport, false);
-  if (column.count > run.count) run = column;
-  if (!run.count) return;
+D2CNode MakeRun(Nodes& nodes, const Run& run, Sizing size) {
   D2CNode group;
   group.tag = "div";
-  group.passThrough = group.inferred = group.flowText = true;
+  group.passThrough = group.inferred = true;
+  group.flowText = size == Sizing::Hug;
+  group.fits = size == Sizing::Hug;
   group.box = run.box;
-  group.widthType = group.heightType = Sizing::Hug;
+  group.widthType = group.heightType = size;
   group.layout.emplace().row = run.row;
   float cursor = 0;
   // Use the same serialized design coordinates as position:absolute. Reserve a text run's
   // measured advance separately from its editable ink so a shorter fallback font moves no peers.
   auto css = [](float v) { return static_cast<float>(std::round(100.0 * v) / 100.0); };
   for (size_t j = run.first; j < run.first + run.count; ++j) {
-    auto item = std::move(n.children[j]);
+    auto item = std::move(nodes[j]);
+    group.flowText |= item.kind == Kind::Text || item.flowText;
     ToFlow(item);
     item.box.x = css(item.box.x) - css(group.box.x);
     item.box.y = css(item.box.y) - css(group.box.y);
     auto pos = run.row ? item.box.x : item.box.y;
     auto extent = run.row ? item.box.width : item.box.height;
-    if (item.kind == Kind::Text && j + 1 < run.first + run.count) {
+    if (size == Sizing::Hug && item.kind == Kind::Text && j + 1 < run.first + run.count) {
       D2CNode cell;
       cell.tag = "div";
       cell.passThrough = cell.inferred = cell.flow = cell.flowText = true;
@@ -431,11 +432,101 @@ void GroupLocalRun(D2CNode& n) {
     cursor = pos + css(extent);
     group.children.push_back(std::move(item));
   }
+  return group;
+}
+
+void GroupLocalRun(D2CNode& n) {
+  Rect viewport = {0, 0, n.box.width, n.box.height};
+  auto run = FindRun(n.children, viewport, true);
+  auto column = FindRun(n.children, viewport, false);
+  if (column.count > run.count) run = column;
+  if (!run.count) return;
+  auto group = MakeRun(n.children, run, Sizing::Hug);
   auto at = n.children.begin() + static_cast<ptrdiff_t>(run.first);
   *at = std::move(group);
   n.children.erase(at + 1, at + static_cast<ptrdiff_t>(run.count));
 }
 }  // namespace
+
+// A painted host already has its own background and foreground. Plan only the intervening
+// siblings, without folding a background, guessing alignment or changing the paint order.
+std::string Converter::flowPaintedContent(D2CNode& n, const Expanded& ex, size_t first,
+                                          size_t end) {
+  auto& nodes = n.children;
+  if (ex.children.size() != end - first || n.source->mask || !Translation(placement(n.source)))
+    return "ambiguous painted content bounds";
+  const Node* parent = nullptr;
+  bool intrinsic = false;
+  Rect viewport = {0, 0, n.box.width, n.box.height};
+  for (size_t i = 0; i < nodes.size(); ++i) {
+    const auto& k = nodes[i];
+    if (i < first || i >= end) {
+      if (k.kind != Kind::Shape || !k.partialLayerPaint || !k.transform.empty() || k.inkBounds)
+        return "non-decorative paint phase";
+      continue;
+    }
+    auto* layer = ex.children[i - first].layer;
+    auto owner = sourceParents.find(layer);
+    if (owner == sourceParents.end() || !owner->second || owner->second == layer ||
+        (parent && owner->second != parent) || k.instances != n.instances ||
+        (k.source != layer && k.componentSource != layer))
+      return "different content scopes";
+    parent = owner->second;
+    if (!FlowItem(layer) || k.flow || k.staticAnchor) return "explicit positioning";
+    if (layer->mask || !Translation(placement(layer)) || !k.transform.empty() || k.inkBounds)
+      return "masked or transformed child";
+    if (k.box.isEmpty() || !Contains(viewport, k.box, 0.01f)) return "content exceeds container";
+    intrinsic |= k.centeredText || k.truncate || (k.kind == Kind::Text && !k.fixedHeight);
+  }
+
+  // An isolated run can still be grouped at its original paint index. Paint phases are
+  // never candidates for the run, even when a foreground rule looks like a small icon.
+  auto local = [&](const char* reason) {
+    GroupLocalRun(n);
+    return reason;
+  };
+  if (intrinsic) return local("intrinsic text size");
+  auto bands = Split(nodes, false, first, end, 0.01f);
+  std::vector<Run> rows;
+  size_t next = first;
+  for (auto& band : bands) {
+    std::stable_sort(band.begin(), band.end(),
+                     [&](auto a, auto b) { return nodes[a].box.x < nodes[b].box.x; });
+    const auto& start = nodes[band.front()].box;
+    float top = start.y, bottom = Bottom(start), right = start.x;
+    for (auto i : band) {
+      if (i != next++) return "content order differs from paint order";
+      const auto& box = nodes[i].box;
+      if (box.x < right - 0.01f) return local("overlapping children");
+      top = std::min(top, box.y);
+      bottom = std::max(bottom, Bottom(box));
+      right = Right(box);
+    }
+    rows.push_back({band.front(), band.size(), true, Rect::MakeLTRB(start.x, top, right, bottom)});
+  }
+
+  // No mutations before this point. Keep the design margins, including asymmetric insets.
+  // The paint bounds are fixed, so text must not stretch the enclosing panel.
+  n.layout.emplace();
+  n.inferred = true;
+  n.fits = false;
+  for (size_t i = 0; i < nodes.size(); ++i)
+    if (i < first || i >= end) nodes[i].passThrough = true;
+  size_t dest = first;
+  float bottom = 0;
+  for (const auto& row : rows) {
+    auto item = row.count == 1 ? std::move(nodes[row.first]) : MakeRun(nodes, row, Sizing::Fixed);
+    ToFlow(item);
+    item.marginTop = item.box.y - bottom;
+    item.marginLeft = item.box.x;
+    bottom = Bottom(item.box);
+    nodes[dest++] = std::move(item);
+  }
+  nodes.erase(nodes.begin() + static_cast<ptrdiff_t>(dest),
+              nodes.begin() + static_cast<ptrdiff_t>(end));
+  return {};
+}
+
 void Flowify(D2CNode& n, bool root, HTMLD2CFrameReport& report) {
   if (n.children.empty()) return;
   auto& b = n.children.front();

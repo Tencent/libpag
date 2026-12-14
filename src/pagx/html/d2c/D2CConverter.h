@@ -123,6 +123,7 @@ class Converter {
              float parentWidth);
   void buildContents(D2CNode& node, const Layer* layer, Point offset, bool splitPaint,
                      bool expandComposition);
+  std::string flowPaintedContent(D2CNode& node, const Expanded& expanded, size_t first, size_t end);
   Style containerPaint(const Layer* layer, const Rect& bounds, bool separatePaint);
   void buildPaintPhase(std::vector<D2CNode>& out, const Layer* layer, LayerPlacement phase,
                        Point offset, float parentWidth);
