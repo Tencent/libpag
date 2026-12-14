@@ -44,6 +44,7 @@
   NSHashTable* listeners;
   std::mutex listenerLock;
   std::atomic<int64_t> _cachedDuration;
+  BOOL _windowSizeUpdateScheduled;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -56,6 +57,7 @@
 - (void)initPAG {
   _isVisible = FALSE;
   _cachedDuration.store(0);
+  _windowSizeUpdateScheduled = NO;
   filePath = nil;
   self.contentScaleFactor = [UIScreen mainScreen].scale;
   self.backgroundColor = [UIColor clearColor];
@@ -134,10 +136,38 @@
 - (void)didMoveToWindow {
   [super didMoveToWindow];
   if (self.window != nil) {
-    auto autoLock = pag::cocoa::PAGViewSurface::Lock(lock);
-    pag::cocoa::PAGViewSurface::UpdateWindowSize(self, pagSurface);
+    auto autoLock = pag::cocoa::PAGViewSurface::TryLock(lock);
+    if (autoLock.owns_lock()) {
+      pag::cocoa::PAGViewSurface::UpdateWindowSize(self, pagSurface);
+    } else {
+      [self scheduleWindowSizeUpdate];
+    }
   }
   [self checkVisible];
+}
+
+- (void)applyWindowSizeUpdate {
+  _windowSizeUpdateScheduled = NO;
+  if (self.window == nil) {
+    return;
+  }
+  auto autoLock = pag::cocoa::PAGViewSurface::TryLock(lock);
+  if (autoLock.owns_lock()) {
+    pag::cocoa::PAGViewSurface::UpdateWindowSize(self, pagSurface);
+  } else {
+    [self scheduleWindowSizeUpdate];
+  }
+}
+
+- (void)scheduleWindowSizeUpdate {
+  if (_windowSizeUpdateScheduled) {
+    return;
+  }
+  _windowSizeUpdateScheduled = YES;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.01 * NSEC_PER_SEC)),
+                 dispatch_get_main_queue(), ^{
+                   [self applyWindowSizeUpdate];
+                 });
 }
 
 - (void)setAlpha:(CGFloat)alpha {

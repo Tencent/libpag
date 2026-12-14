@@ -64,6 +64,12 @@ class __attribute__((visibility("hidden"))) PAGViewSurface {
    * updates can reenter rendering and cancellation can wait for an in-flight rendering task.
    */
   static std::unique_lock<std::mutex> Lock(std::mutex& mutex);
+
+  /**
+   * Tries to lock the view-owned mutex without blocking. Returns an empty lock if the mutex is
+   * busy. The caller must defer its update and retry later.
+   */
+  static std::unique_lock<std::mutex> TryLock(std::mutex& mutex);
 };
 
 }  // namespace pag::cocoa
