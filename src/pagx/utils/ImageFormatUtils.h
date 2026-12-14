@@ -197,6 +197,10 @@ ResourceResult ResolveImageResource(const Image* image, ImageConsumer consumer,
 ResourceResult SnapshotImageResource(const std::shared_ptr<tgfx::Image>& image,
                                      const ImageResourceLimits& limits, tgfx::Context* context);
 
+/** Encodes a top-left-oriented CPU image codec to owned PNG bytes without a GPU context. */
+ResourceResult EncodeImageCodecAsPNG(const tgfx::ImageCodec& codec,
+                                     const ImageResourceLimits& limits);
+
 /**
  * Reads an existing surface into owned PNG bytes after checking pixel and encoded allocation limits.
  */

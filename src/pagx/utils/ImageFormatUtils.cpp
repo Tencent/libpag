@@ -612,12 +612,11 @@ static ResourceResult ResolveImageResourceUncached(const Image* image, ImageCons
   return ReadFileResource(image->filePath, limits);
 }
 
-static ResourceResult SnapshotSurfaceResourceUncached(const std::shared_ptr<tgfx::Surface>& surface,
-                                                      const ImageResourceLimits& limits) {
-  if (surface == nullptr) {
-    return ResourceError(ResourceState::Failed, "Image readback surface is unavailable.");
-  }
-  if (!CheckImageResourceBudget(surface->width(), surface->height(), limits, true)) {
+template <typename PixelSource>
+static ResourceResult EncodeReadableImageAsPNG(PixelSource& source,
+                                               const ImageResourceLimits& limits,
+                                               const char* readError) {
+  if (!CheckImageResourceBudget(source.width(), source.height(), limits, true)) {
     return ResourceError(ResourceState::Failed, "Image snapshot allocation budget exceeded.");
   }
   auto budget = GetAllocationBudget();
@@ -629,16 +628,16 @@ static ResourceResult SnapshotSurfaceResourceUncached(const std::shared_ptr<tgfx
   auto storage = std::make_shared<AllocationReservation>(budget, AllocationKind::WorkingBytes);
   auto outputStorage =
       std::make_shared<AllocationReservation>(budget, AllocationKind::WorkingBytes);
-  if (!CheckedAllocationSize(static_cast<size_t>(surface->width()),
-                             static_cast<size_t>(surface->height()), &pixelCount) ||
+  if (!CheckedAllocationSize(static_cast<size_t>(source.width()),
+                             static_cast<size_t>(source.height()), &pixelCount) ||
       !CheckedAllocationSize(pixelCount, 4, &bytes) ||
-      !GetImagePNGEncodingBound(surface->width(), surface->height(), &encodedBound) ||
+      !GetImagePNGEncodingBound(source.width(), source.height(), &encodedBound) ||
       !pixels.resize(pixelCount) || !encoded.resize(encodedBound) || !storage->resize(bytes) ||
       !outputStorage->resize(encodedBound)) {
     return ResourceError(ResourceState::Failed, "Image snapshot storage budget exceeded.");
   }
-  auto bitmap = std::make_shared<tgfx::Bitmap>(surface->width(), surface->height(), false, false,
-                                               surface->colorSpace());
+  auto bitmap = std::make_shared<tgfx::Bitmap>(source.width(), source.height(), false, false,
+                                               source.colorSpace());
   if (bitmap->isEmpty()) {
     return ResourceError(ResourceState::Failed, "Image snapshot pixel allocation failed.");
   }
@@ -646,11 +645,11 @@ static ResourceResult SnapshotSurfaceResourceUncached(const std::shared_ptr<tgfx
   bitmap = RetainAllocation(std::move(bitmap), storage);
   std::shared_ptr<tgfx::Data> data = {};
   {
-    // The Pixmap holds the pixel lock until the last copy is destroyed, so it must not outlive this
-    // scope: MakeReadyImageResource adopts the same bitmap and locks its pixels again.
+    // Release the Pixmap's pixel lock before MakeReadyImageResource adopts the bitmap.
     tgfx::Pixmap pixmap(*bitmap);
-    if (!surface->readPixels(pixmap.info(), pixmap.writablePixels())) {
-      return ResourceError(ResourceState::Failed, "Image GPU pixel readback failed.");
+    auto* writablePixels = pixmap.writablePixels();
+    if (writablePixels == nullptr || !source.readPixels(pixmap.info(), writablePixels)) {
+      return ResourceError(ResourceState::Failed, readError);
     }
     data = tgfx::ImageCodec::Encode(pixmap, tgfx::EncodedFormat::PNG, 100);
   }
@@ -665,6 +664,22 @@ static ResourceResult SnapshotSurfaceResourceUncached(const std::shared_ptr<tgfx
   data = RetainAllocation(std::move(data), std::move(outputStorage));
   return MakeReadyImageResource(std::move(data), std::move(bitmap), tgfx::Orientation::TopLeft,
                                 storage, "image/png");
+}
+
+static ResourceResult SnapshotSurfaceResourceUncached(const std::shared_ptr<tgfx::Surface>& surface,
+                                                      const ImageResourceLimits& limits) {
+  if (surface == nullptr) {
+    return ResourceError(ResourceState::Failed, "Image readback surface is unavailable.");
+  }
+  return EncodeReadableImageAsPNG(*surface, limits, "Image GPU pixel readback failed.");
+}
+
+ResourceResult EncodeImageCodecAsPNG(const tgfx::ImageCodec& codec,
+                                     const ImageResourceLimits& limits) {
+  if (codec.orientation() != tgfx::Orientation::TopLeft) {
+    return ResourceError(ResourceState::Failed, "CPU image encoding requires top-left pixels.");
+  }
+  return EncodeReadableImageAsPNG(codec, limits, "Image codec pixel decoding failed.");
 }
 
 static ResourceResult SnapshotImageResourceUncached(const std::shared_ptr<tgfx::Image>& image,

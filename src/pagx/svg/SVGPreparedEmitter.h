@@ -373,6 +373,7 @@ class SVGPreparedEmitter {
     bool stroked = false;
     tgfx::Matrix matrix = tgfx::Matrix::I();
     std::shared_ptr<tgfx::Image> image = nullptr;
+    std::shared_ptr<tgfx::ImageCodec> codec = nullptr;
   };
 
   static bool FiniteMatrix(const tgfx::Matrix& matrix);
@@ -405,10 +406,10 @@ class SVGPreparedEmitter {
   bool writeGradientAnimates(const Gradient* gradient);
   bool emitPattern(const tgfx::VectorPaintSnapshot& snapshot, const Geometry& geometry,
                    PaintValue* value);
+  bool checkImageLimits(int width, int height, ImageResourceLimits* limits);
   bool reserveImage(int width, int height, ImageResourceLimits* limits);
-  /** Resolves the bytes for one runtime image; authored fallbacks apply only to image patterns. */
   ImageEntry* imageResource(const std::shared_ptr<tgfx::Image>& image,
-                            bool allowAuthoredFallback = false);
+                            const tgfx::ImageCodec* glyphCodec);
   const Image* sourceImage(const std::shared_ptr<tgfx::Image>& image) const;
   /** Returns the authored Image behind the current painter's ImagePattern when it carries bytes. */
   const Image* authoredPatternImage() const;

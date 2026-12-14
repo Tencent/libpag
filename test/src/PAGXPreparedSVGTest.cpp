@@ -1461,9 +1461,7 @@ PAGX_TEST(PAGXPreparedSVGTest, BakeWithoutContextDropsPaintOnlyUnderBestEffort) 
   }
 }
 
-// A bitmap glyph's image is resolved through the same cache; a dropped resource must skip only that
-// glyph under BestEffort instead of failing the whole prepared draw.
-PAGX_TEST(PAGXPreparedSVGTest, BestEffortDropsBitmapGlyphImageWithoutFailingDraw) {
+PAGX_TEST(PAGXPreparedSVGTest, BitmapGlyphExportsWithoutGpuContext) {
   tgfx::Bitmap bitmap(4, 6);
   auto* pixels = bitmap.lockPixels();
   ASSERT_NE(pixels, nullptr);
@@ -1480,23 +1478,36 @@ PAGX_TEST(PAGXPreparedSVGTest, BestEffortDropsBitmapGlyphImageWithoutFailingDraw
   op.textBlob = tgfx::TextBlob::MakeFrom(glyphs, positions, 1, tgfx::Font(builder.detach(), 2));
   op.paints[0].shader = nullptr;
   pagx::SVGExportOptions options = {};
-  options.staticPolicy = pagx::SVGStaticExportPolicy::BestEffort;
+  options.staticPolicy = pagx::SVGStaticExportPolicy::PreserveAppearance;
   options.textMode = pagx::SVGTextExportMode::Fidelity;
   std::vector<pagx::SVGDiagnostic> diagnostics = {};
   options.diagnostics = &diagnostics;
   pagx::XMLBuilder defs;
   pagx::XMLBuilder out;
   pagx::SVGPreparedEmitter emitter(&defs, options, nullptr, nullptr, nullptr, nullptr);
-  EXPECT_TRUE(emitter.Emit(out, op, 1, pagx::LayerPlacement::Background));
+  ASSERT_TRUE(emitter.Emit(out, op, 1, pagx::LayerPlacement::Background));
   EXPECT_FALSE(emitter.failed());
-  EXPECT_TRUE(out.release().empty());
-  bool dropped = false;
-  for (const auto& diagnostic : diagnostics) {
-    dropped = dropped || (diagnostic.action == pagx::SVGDiagnosticAction::Dropped &&
-                          diagnostic.reasonCode == "prepared-image-failed");
-    EXPECT_NE(diagnostic.action, pagx::SVGDiagnosticAction::Rejected) << diagnostic.message;
+  auto xml = out.release();
+  EXPECT_NE(xml.find("<image"), std::string::npos);
+  EXPECT_EQ(PreparedSVGTestData::Attribute(xml, "transform"), "matrix(2 0 0 2 26 40)");
+  auto bytes = pagx::DecodeBase64DataURI(PreparedSVGTestData::Attribute(xml, "href"));
+  ASSERT_NE(bytes, nullptr);
+  int width = 0;
+  int height = 0;
+  ASSERT_TRUE(pagx::GetPNGDimensions(bytes->bytes(), bytes->size(), &width, &height));
+  EXPECT_EQ(width, 4);
+  EXPECT_EQ(height, 6);
+  auto exportedCodec =
+      tgfx::ImageCodec::MakeFrom(tgfx::Data::MakeWithCopy(bytes->bytes(), bytes->size()));
+  ASSERT_NE(exportedCodec, nullptr);
+  tgfx::Bitmap exportedBitmap(width, height);
+  {
+    tgfx::Pixmap pixmap(exportedBitmap);
+    ASSERT_NE(pixmap.writablePixels(), nullptr);
+    ASSERT_TRUE(exportedCodec->readPixels(pixmap.info(), pixmap.writablePixels()));
   }
-  EXPECT_TRUE(dropped);
+  EXPECT_FLOAT_EQ(exportedBitmap.getColor(1, 1).alpha, 1.0f);
+  EXPECT_TRUE(diagnostics.empty());
 }
 
 PAGX_TEST(PAGXPreparedSVGTest, FailedBakeDoesNotFallBackToNativeSolidOrReleaseSuccessfulLeaves) {

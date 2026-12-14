@@ -22,7 +22,6 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
-#include "base/utils/Log.h"
 #include "pagx/nodes/ColorStop.h"
 #include "pagx/nodes/Ellipse.h"
 #include "pagx/nodes/Fill.h"
@@ -53,6 +52,7 @@
 #include "pagx/xml/XMLBuilder.h"
 #include "tgfx/core/Canvas.h"
 #include "tgfx/core/Data.h"
+#include "tgfx/core/ImageCodec.h"
 #include "tgfx/core/RRect.h"
 #include "tgfx/core/Surface.h"
 #include "tgfx/core/TextBlobBuilder.h"
@@ -976,7 +976,7 @@ bool SVGPreparedEmitter::preparePaint(const tgfx::VectorPaintSnapshot& snapshot,
   return !failed();
 }
 
-bool SVGPreparedEmitter::reserveImage(int width, int height, ImageResourceLimits* limits) {
+bool SVGPreparedEmitter::checkImageLimits(int width, int height, ImageResourceLimits* limits) {
   limits->maxPixels = budget->remaining(SVGBudgetKind::RasterPixels);
   limits->maxEncodedBytes = budget->remaining(SVGBudgetKind::EncodedBytes);
   limits->maxPixelBytes = limits->maxPixels > std::numeric_limits<size_t>::max() / 4
@@ -986,6 +986,13 @@ bool SVGPreparedEmitter::reserveImage(int width, int height, ImageResourceLimits
       static_cast<size_t>(height) > options.budget.maxRasterEdge ||
       !CheckImageResourceBudget(width, height, *limits, true)) {
     return report("budget-exceeded", "Prepared image exceeds the shared allocation limits.", true);
+  }
+  return true;
+}
+
+bool SVGPreparedEmitter::reserveImage(int width, int height, ImageResourceLimits* limits) {
+  if (!checkImageLimits(width, height, limits)) {
+    return false;
   }
   return budget->consume(SVGBudgetKind::RasterPixels,
                          static_cast<size_t>(width) * static_cast<size_t>(height));
@@ -1077,7 +1084,7 @@ const Image* SVGPreparedEmitter::instanceImage(const std::shared_ptr<tgfx::Image
 }
 
 SVGPreparedEmitter::ImageEntry* SVGPreparedEmitter::imageResource(
-    const std::shared_ptr<tgfx::Image>& image, bool allowAuthoredFallback) {
+    const std::shared_ptr<tgfx::Image>& image, const tgfx::ImageCodec* glyphCodec) {
   if (image == nullptr) {
     return nullptr;
   }
@@ -1086,14 +1093,16 @@ SVGPreparedEmitter::ImageEntry* SVGPreparedEmitter::imageResource(
       return &entry;
     }
   }
-  const auto* source = sourceImage(image);
-  if (source == nullptr && allowAuthoredFallback) {
+  const bool useCpuCodec =
+      glyphCodec != nullptr && glyphCodec->orientation() == tgfx::Orientation::TopLeft;
+  const auto* source = glyphCodec == nullptr ? sourceImage(image) : nullptr;
+  if (source == nullptr && glyphCodec == nullptr) {
     // A prepared pattern can outlive the actor map that correlated its runtime wrapper with the
     // authored node. The painter still names the authored Image behind this paint, so its bytes
     // keep the embed independent of a locked GPU context.
     source = authoredPatternImage();
   }
-  if (source == nullptr && allowAuthoredFallback) {
+  if (source == nullptr && glyphCodec == nullptr) {
     source = instanceImage(image);
   }
   if (source != nullptr && source->data != nullptr) {
@@ -1107,38 +1116,33 @@ SVGPreparedEmitter::ImageEntry* SVGPreparedEmitter::imageResource(
     }
   }
   ImageResourceLimits limits = {};
-  if (!reserveImage(image->width(), image->height(), &limits)) {
-    return nullptr;
-  }
-  auto* context = gpu ? gpu->lockContext() : nullptr;
-  std::shared_ptr<const ResourceResult> resolved = nullptr;
-  if (session != nullptr && source != nullptr) {
-    resolved =
-        session->resolveImage(source, ImageConsumer::ImagePattern, limits, context, instancePath);
-  } else if (source != nullptr && source->data != nullptr) {
-    // Without a session, authored bytes still avoid a GPU snapshot: the emitted href only needs the
-    // original encoded stream and its dimensions.
-    resolved = std::make_shared<const ResourceResult>(
-        ResolveImageResource(source, ImageConsumer::ImagePattern, limits, context));
-  }
   ResourceResult resource = {};
-  if (resolved != nullptr) {
-    resource = *resolved;
+  if (useCpuCodec) {
+    if (!checkImageLimits(image->width(), image->height(), &limits)) {
+      return nullptr;
+    }
+    resource = EncodeImageCodecAsPNG(*glyphCodec, limits);
   } else {
-    resource = SnapshotImageResource(image, limits, context);
+    if (!reserveImage(image->width(), image->height(), &limits)) {
+      return nullptr;
+    }
+    auto* context = gpu ? gpu->lockContext() : nullptr;
+    if (session != nullptr && source != nullptr) {
+      resource = *session->resolveImage(source, ImageConsumer::ImagePattern, limits, context,
+                                        instancePath);
+    } else if (source != nullptr && source->data != nullptr) {
+      resource = ResolveImageResource(source, ImageConsumer::ImagePattern, limits, context);
+    } else {
+      resource = SnapshotImageResource(image, limits, context);
+    }
+    if (context != nullptr) {
+      gpu->unlock();
+    }
   }
   if (resource.sourceImage == nullptr && source != nullptr) {
     resource.sourceImage = source;
   }
-  if (context != nullptr) {
-    gpu->unlock();
-  }
   if (resource.state != ResourceState::Ready || resource.encodedData == nullptr) {
-    LOGE("[svg][image-resolve] source=%s filePath=%s dataBytes=%zu context=%s reason=%s",
-         source != nullptr ? source->id.c_str() : "null",
-         source != nullptr ? source->filePath.c_str() : "",
-         source != nullptr && source->data != nullptr ? source->data->size() : 0,
-         context != nullptr ? "locked" : "null", resource.reason.c_str());
     // Budget rejections stay fatal under every policy; only a missing or undecodable image may be
     // dropped per paint by BestEffort. The shared budget also latches non-budget failures, so the
     // reason text decides whether this really is a quota rejection.
@@ -1153,7 +1157,7 @@ SVGPreparedEmitter::ImageEntry* SVGPreparedEmitter::imageResource(
     }
     return nullptr;
   }
-  if (!budget->consume(SVGBudgetKind::EncodedBytes, resource.encodedData->size())) {
+  if (!useCpuCodec && !budget->consume(SVGBudgetKind::EncodedBytes, resource.encodedData->size())) {
     return nullptr;
   }
   auto encodedSize = resource.encodedData->size();
@@ -1201,7 +1205,7 @@ bool SVGPreparedEmitter::emitPattern(const tgfx::VectorPaintSnapshot& snapshot,
     value->bake = true;
     return true;
   }
-  auto* resource = imageResource(source.image, true);
+  auto* resource = imageResource(source.image, nullptr);
   if (resource == nullptr) {
     if (failed()) {
       return false;
@@ -3442,18 +3446,20 @@ bool SVGPreparedEmitter::emitBitmapGlyph(XMLBuilder& out, const tgfx::VectorDraw
   const auto& paint = op.paints[paintIndex];
   const bool stroked = !glyphFont.hasColor() && paint.style == tgfx::PaintStyle::Stroke;
   std::shared_ptr<tgfx::Image> image = nullptr;
+  std::shared_ptr<tgfx::ImageCodec> codec = nullptr;
   tgfx::Matrix imageMatrix = tgfx::Matrix::I();
   for (const auto& entry : glyphImages) {
     if (entry.font == glyphFont && entry.glyph == glyphID && entry.stroked == stroked &&
         (!stroked || entry.stroke == paint.stroke)) {
       image = entry.image;
+      codec = entry.codec;
       imageMatrix = entry.matrix;
       break;
     }
   }
   if (!image) {
     const auto* stroke = stroked ? &paint.stroke : nullptr;
-    auto codec = glyphFont.getImage(glyphID, stroke, &imageMatrix);
+    codec = glyphFont.getImage(glyphID, stroke, &imageMatrix);
     if (!codec) {
       return report("prepared-glyph-image", "A nonempty prepared glyph has no image or outline.",
                     true);
@@ -3478,13 +3484,14 @@ bool SVGPreparedEmitter::emitBitmapGlyph(XMLBuilder& out, const tgfx::VectorDraw
     entry.stroke = paint.stroke;
     entry.matrix = imageMatrix;
     entry.image = image;
+    entry.codec = codec;
     glyphImages.push_back(std::move(entry));
   }
   if (!FiniteMatrix(imageMatrix)) {
     return report("prepared-glyph-transform", "Prepared glyph image placement must be finite.",
                   true);
   }
-  auto* resource = imageResource(image);
+  auto* resource = imageResource(image, codec.get());
   if (!resource) {
     if (failed()) {
       return false;
