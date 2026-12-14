@@ -334,12 +334,12 @@ bool PAGSurface::draw(RenderCache* cache, std::shared_ptr<Graphic> graphic,
     canvas->clear();
   }
   onDraw(graphic, surface, cache);
-  std::unique_ptr<tgfx::Recording> recording = nullptr;
-  if (signalSemaphore == nullptr) {
-    recording = context->flush();
-  } else {
-    tgfx::BackendSemaphore semaphore = {};
-    recording = context->flush(&semaphore);
+  auto recording = context->flush();
+  cache->detachFromContext();
+  tgfx::BackendSemaphore semaphore = {};
+  const bool submitted = context->submit(std::move(recording), false,
+                                         signalSemaphore == nullptr ? nullptr : &semaphore);
+  if (submitted && signalSemaphore != nullptr) {
     // The context hands back a semaphore for whichever backend it was built on. Every tgfx
     // backend enum is listed explicitly (no default), so adding a new tgfx backend without
     // handling it here fails -Wswitch at compile time instead of silently dropping the semaphore.
@@ -356,7 +356,7 @@ bool PAGSurface::draw(RenderCache* cache, std::shared_ptr<Graphic> graphic,
         // forwarded through the public API yet. The caller's semaphore stays uninitialized.
         break;
       case tgfx::Backend::Unknown:
-        // The flush produced nothing to synchronize on, so the context left the semaphore
+        // The submission produced nothing to synchronize on, so the context left the semaphore
         // default-constructed. The caller's semaphore simply stays uninitialized — not an error,
         // and logging it would fire on every frame.
         break;
@@ -372,8 +372,6 @@ bool PAGSurface::draw(RenderCache* cache, std::shared_ptr<Graphic> graphic,
         break;
     }
   }
-  cache->detachFromContext();
-  context->submit(std::move(recording));
   cache->prepareNextFrame();
   drawable->setTimeStamp(pagPlayer->getTimeStampInternal());
   drawable->present(context);
