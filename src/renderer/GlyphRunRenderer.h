@@ -19,6 +19,7 @@
 #pragma once
 
 #include <memory>
+#include <string>
 #include <vector>
 #include "tgfx/core/Matrix.h"
 #include "tgfx/core/TextBlob.h"
@@ -51,15 +52,23 @@ class GlyphRunRenderer {
    * Side effect: lazily caches a built tgfx::Typeface on each referenced pagx::Font node, so
    * concurrent calls touching overlapping Font nodes are not safe; callers must serialize per
    * PAGXDocument.
+   *
+   * @param actualText Original text that produced the glyphs, stored on the TextBlob for backends
+   * that emit selectable/copyable text (e.g. PDF ActualText). Empty when unavailable.
    */
-  static void BuildTextBlob(Text* text, const tgfx::Matrix& inverseMatrix);
+  static void BuildTextBlob(Text* text, const tgfx::Matrix& inverseMatrix,
+                            const std::string& actualText);
 
   /**
    * Builds a TextBlob from runtime layout glyph runs (TextLayoutGlyphRun), applying the inverse
    * matrix to convert from layout coordinates to Text local coordinates.
+   *
+   * @param actualText Original text that produced the glyphs, stored on the TextBlob. Empty when
+   * unavailable.
    */
   static std::shared_ptr<tgfx::TextBlob> BuildTextBlobFromLayoutRuns(
-      const std::vector<TextLayoutGlyphRun>& runs, const tgfx::Matrix& inverseMatrix);
+      const std::vector<TextLayoutGlyphRun>& runs, const tgfx::Matrix& inverseMatrix,
+      const std::string& actualText);
 
  private:
   static std::shared_ptr<tgfx::Typeface> BuildTypefaceFromFont(Font* fontNode);

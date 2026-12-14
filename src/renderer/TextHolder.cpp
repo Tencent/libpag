@@ -171,7 +171,8 @@ void TextHolder::flush(FontConfig* fontConfig) {
     // Bake the container padding offset into the run positions the same way TextBox::updateLayout
     // does, so a reshaped TextBox child stays aligned with its box inset.
     ApplyPaddingToRuns(runs, entry.paddingLeft, entry.paddingTop);
-    auto textBlob = GlyphRunRenderer::BuildTextBlobFromLayoutRuns(runs, entry.inverseMatrix);
+    auto textBlob = GlyphRunRenderer::BuildTextBlobFromLayoutRuns(
+        runs, entry.inverseMatrix, entry.glyph.text);
     if (textBlob == nullptr) {
       continue;
     }

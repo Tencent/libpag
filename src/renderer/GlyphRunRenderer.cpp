@@ -135,7 +135,7 @@ std::shared_ptr<tgfx::Typeface> GlyphRunRenderer::BuildTypefaceFromFont(Font* fo
 
   std::shared_ptr<tgfx::Typeface> typeface = nullptr;
   if (hasPath) {
-    tgfx::PathTypefaceBuilder builder;
+    tgfx::PathTypefaceBuilder builder(fontNode->unitsPerEm);
     for (const auto& glyph : fontNode->glyphs) {
       if (glyph->path != nullptr) {
         auto path = ToTGFX(*glyph->path);
@@ -149,7 +149,7 @@ std::shared_ptr<tgfx::Typeface> GlyphRunRenderer::BuildTypefaceFromFont(Font* fo
     }
     typeface = builder.detach();
   } else {
-    tgfx::ImageTypefaceBuilder builder;
+    tgfx::ImageTypefaceBuilder builder(fontNode->unitsPerEm);
     for (const auto& glyph : fontNode->glyphs) {
       if (glyph->image == nullptr) {
         continue;
@@ -177,8 +177,10 @@ std::shared_ptr<tgfx::Typeface> GlyphRunRenderer::BuildTypefaceFromFont(Font* fo
   return typeface;
 }
 
-void GlyphRunRenderer::BuildTextBlob(Text* text, const tgfx::Matrix& inverseMatrix) {
+void GlyphRunRenderer::BuildTextBlob(Text* text, const tgfx::Matrix& inverseMatrix,
+                                     const std::string& actualText) {
   tgfx::TextBlobBuilder builder = {};
+  builder.setActualText(actualText);
   std::vector<tgfx::Point> anchors;
 
   for (const auto& run : text->glyphRuns) {
@@ -191,12 +193,7 @@ void GlyphRunRenderer::BuildTextBlob(Text* text, const tgfx::Matrix& inverseMatr
       continue;
     }
 
-    int unitsPerEm = run->font->unitsPerEm;
-    if (unitsPerEm <= 0) {
-      unitsPerEm = 1;
-    }
-    float fontSizeForTypeface = run->fontSize / static_cast<float>(unitsPerEm);
-    tgfx::Font font(typeface, fontSizeForTypeface);
+    tgfx::Font font(typeface, run->fontSize);
     font.setFauxBold(text->fauxBold);
     font.setFauxItalic(text->fauxItalic);
     size_t count = run->glyphs.size();
@@ -290,8 +287,10 @@ void GlyphRunRenderer::BuildTextBlob(Text* text, const tgfx::Matrix& inverseMatr
 }
 
 std::shared_ptr<tgfx::TextBlob> GlyphRunRenderer::BuildTextBlobFromLayoutRuns(
-    const std::vector<TextLayoutGlyphRun>& runs, const tgfx::Matrix& inverseMatrix) {
+    const std::vector<TextLayoutGlyphRun>& runs, const tgfx::Matrix& inverseMatrix,
+    const std::string& actualText) {
   tgfx::TextBlobBuilder builder = {};
+  builder.setActualText(actualText);
 
   for (auto& run : runs) {
     if (run.glyphs.empty() || run.font.getTypeface() == nullptr) {

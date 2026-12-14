@@ -1320,10 +1320,10 @@ class LayerBuilderContext {
   // For TextBox children, inverseMatrix cancels the cumulative Group transforms.
   static void PrepareTextBlob(Text* text, const tgfx::Matrix& inverseMatrix) {
     if (!text->glyphData->layoutRuns.empty()) {
-      text->glyphData->textBlob =
-          GlyphRunRenderer::BuildTextBlobFromLayoutRuns(text->glyphData->layoutRuns, inverseMatrix);
+      text->glyphData->textBlob = GlyphRunRenderer::BuildTextBlobFromLayoutRuns(
+          text->glyphData->layoutRuns, inverseMatrix, text->text);
     } else if (!text->glyphRuns.empty()) {
-      GlyphRunRenderer::BuildTextBlob(text, inverseMatrix);
+      GlyphRunRenderer::BuildTextBlob(text, inverseMatrix, text->text);
     }
   }
 
@@ -1386,6 +1386,8 @@ class LayerBuilderContext {
       FnvMixVector(&h, run->skews);
       FnvMixVector(&h, run->anchors);
     }
+    // 5. Actual text stored on the TextBlob (PDF copy layer).
+    FnvMixVector(&h, text->text);
     return h;
   }
 
