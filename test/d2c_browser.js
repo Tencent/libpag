@@ -805,12 +805,81 @@ async function fidelityCorpus(browser, [cli, inputs, out]) {
   fs.writeFileSync(path.join(out, 'summary.json'), JSON.stringify(counts, null, 2) + '\n');
 }
 
+// Exercise the slot contract locally. pagx render supplies a known composite instead of
+// requiring editor credentials or a network connection. Only this test needs a render device.
+async function handoff(browser, [cli, out]) {
+  assert(out, 'handoff PAGX_CLI OUTPUT_DIR');
+  fs.mkdirSync(out, { recursive: true });
+  for (const [name, color] of [['base', '#FF0000'], ['overlay', '#0000FF']]) {
+    const file = path.join(out, name + '.pagx');
+    fs.writeFileSync(file, `<pagx width="80" height="60"><Layer>
+      <Rectangle position="40,30" size="80,60"/><Fill color="${color}"/></Layer></pagx>`);
+    execFileSync(cli, ['render', file, '-o', path.join(out, name + '.png')]);
+  }
+  const src = path.join(out, 'compound.pagx'), dst = path.join(out, 'compound.html');
+  fs.writeFileSync(src, `<pagx width="260" height="100"><Resources>
+    <Image id="base" source="base.png"/><Image id="overlay" source="overlay.png"/>
+    </Resources><Layer width="260" height="100" layout="horizontal" gap="8" data-node-type="15">
+    <Layer id="20:1" name="Photo badge" width="80" height="60" data-node-type="4">
+      <Layer id="20:2" width="80" height="60"><Rectangle size="80,60" position="40,30"/>
+        <Fill><ImagePattern image="@base"/></Fill></Layer>
+      <Layer id="20:3" x="20" y="20" alpha="0.5" width="40" height="40">
+        <Ellipse size="40,40" position="20,20"/><Fill><ImagePattern image="@overlay"/></Fill></Layer>
+    </Layer>
+    <Layer id="caption"><TextBox width="140" height="20"><Text text="Badge caption"/></TextBox></Layer>
+    </Layer></pagx>`);
+  execFileSync(cli, ['export', '--html-profile', 'd2c', '--html-fit', 'none', '--input', src, '--output', dst]);
+  const page = await openPage(browser, dst, 260);
+  try {
+    const slot = await page.evaluate(() => {
+      const slots = document.querySelectorAll('.page [data-export]');
+      const d = slots[0].dataset;
+      const defs = document.querySelector('template[data-pagx-source-map]').content;
+      const def = ref => defs.querySelector('[data-pagx-source-def="' + ref + '"]');
+      const root = def(d.pagxSourceRef);
+      return { count: slots.length, id: d.nodeId, name: d.ph, format: d.export, source: root.dataset.nodeId,
+        children: [...root.children].map(e => def(e.dataset.pagxSourceRef).dataset.nodeId),
+        caption: document.querySelector('.page [data-node-id="caption"]').textContent };
+    });
+    assert.deepEqual(slot, { count: 1, id: '20:1', name: 'Photo badge', format: 'png', source: '20:1',
+      children: ['20:2', '20:3'], caption: 'Badge caption' });
+    const image = path.join(out, 'badge.png');
+    execFileSync(cli, ['render', src, '--id', slot.id, '-o', image]);
+    const sizes = await page.evaluate(async png => {
+      const slot = document.querySelector('.page [data-export]');
+      const measure = () => [slot.offsetWidth, slot.offsetHeight, slot.nextElementSibling.offsetLeft];
+      const before = measure();
+      const img = new Image();
+      img.src = 'data:image/png;base64,' + png;
+      await img.decode();
+      slot.classList.remove('ph', 'ph-img');
+      slot.replaceChildren(img);
+      return [before, measure(), [img.naturalWidth, img.naturalHeight]];
+    }, fs.readFileSync(image, 'base64'));
+    assert.deepEqual(sizes, [[80, 60, 88], [80, 60, 88], [80, 60]]);
+    const pixels = await page.screenshot({ clip: { x: 0, y: 0, width: 80, height: 60 }, encoding: 'base64' });
+    const samples = await page.evaluate(async png => {
+      const img = new Image();
+      img.src = 'data:image/png;base64,' + png;
+      await img.decode();
+      const ctx = new OffscreenCanvas(80, 60).getContext('2d');
+      ctx.drawImage(img, 0, 0);
+      return [[5, 5], [21, 21], [40, 40]].map(([x, y]) => [...ctx.getImageData(x, y, 1, 1).data]);
+    }, pixels);
+    assert.deepEqual(samples.slice(0, 2), [[255, 0, 0, 255], [255, 0, 0, 255]]);
+    assert(samples[2].every((v, i) => Math.abs(v - [128, 0, 128, 255][i]) <= 1), JSON.stringify(samples));
+    console.log('Passed local compound image handoff, source references, geometry and blended pixels.');
+  } finally { await page.close(); }
+}
+
 async function main() {
   const [mode, ...args] = process.argv.slice(2);
-  assert(['compare', 'responsive', 'integrated', 'fidelity'].includes(mode), 'expected compare, responsive, integrated or fidelity');
+  assert(['compare', 'responsive', 'integrated', 'fidelity', 'handoff'].includes(mode),
+    'expected compare, responsive, integrated, fidelity or handoff');
   const browser = await puppeteer.launch({ headless: true, args: ['--no-sandbox', '--hide-scrollbars'] });
   try {
     if (mode === 'compare') await corpus(browser, args);
+    else if (mode === 'handoff') await handoff(browser, args);
     else if (mode === 'fidelity') await fidelityCorpus(browser, args);
     else if (mode === 'integrated') await integrated(browser, args);
     else await responsive(browser, args);
