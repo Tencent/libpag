@@ -489,13 +489,14 @@ std::string Converter::flowPaintedContent(D2CNode& n, const Expanded& ex, size_t
   auto bands = Split(nodes, false, first, end, 0.01f);
   std::vector<Run> rows;
   size_t next = first;
+  bool reordered = false;
   for (auto& band : bands) {
     std::stable_sort(band.begin(), band.end(),
                      [&](auto a, auto b) { return nodes[a].box.x < nodes[b].box.x; });
     const auto& start = nodes[band.front()].box;
     float top = start.y, bottom = Bottom(start), right = start.x;
     for (auto i : band) {
-      if (i != next++) return "content order differs from paint order";
+      reordered |= i != next++;
       const auto& box = nodes[i].box;
       if (box.x < right - 0.01f) return local("overlapping children");
       top = std::min(top, box.y);
@@ -504,6 +505,7 @@ std::string Converter::flowPaintedContent(D2CNode& n, const Expanded& ex, size_t
     }
     rows.push_back({band.front(), band.size(), true, Rect::MakeLTRB(start.x, top, right, bottom)});
   }
+  if (reordered && rows.size() != end - first) return "interleaved content rows";
 
   // No mutations before this point. Keep the design margins, including asymmetric insets.
   // The paint bounds are fixed, so text must not stretch the enclosing panel.
@@ -515,12 +517,23 @@ std::string Converter::flowPaintedContent(D2CNode& n, const Expanded& ex, size_t
   size_t dest = first;
   float bottom = 0;
   for (const auto& row : rows) {
-    auto item = row.count == 1 ? std::move(nodes[row.first]) : MakeRun(nodes, row, Sizing::Fixed);
+    // Assign disjoint rows without moving DOM nodes or using CSS order. In particular a
+    // backdrop-filter must still sample exactly the same preceding siblings.
+    if (!reordered) {
+      if (row.count > 1) nodes[dest] = MakeRun(nodes, row, Sizing::Fixed);
+      else if (dest != row.first)
+        nodes[dest] = std::move(nodes[row.first]);
+    }
+    auto& item = nodes[reordered ? row.first : dest];
+    ++dest;
     ToFlow(item);
     item.marginTop = item.box.y - bottom;
     item.marginLeft = item.box.x;
+    if (reordered) {
+      n.layout->gridRows.push_back(Bottom(item.box) - bottom);
+      item.gridRow = n.layout->gridRows.size();
+    }
     bottom = Bottom(item.box);
-    nodes[dest++] = std::move(item);
   }
   nodes.erase(nodes.begin() + static_cast<ptrdiff_t>(dest),
               nodes.begin() + static_cast<ptrdiff_t>(end));

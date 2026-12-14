@@ -98,12 +98,27 @@ Style SizeStyle(const D2CNode& n, bool parentRow, bool parentStretch) {
     axis("width", n.widthType, n.box.width, parentRow);
     axis("height", n.heightType, n.box.height, !parentRow);
     if (n.alignSelf) css["align-self"] = Align(*n.alignSelf);
+    if (n.gridRow) {
+      css["grid-column"] = "1";
+      css["grid-row"] = std::to_string(n.gridRow);
+    }
     if (std::abs(n.marginTop) >= 0.005) css["margin-top"] = Pixels(n.marginTop);
     if (std::abs(n.marginLeft) >= 0.005) css["margin-left"] = Pixels(n.marginLeft);
   }
   return css;
 }
-void FlexCSS(Style& css, const Layout& l) {
+void LayoutCSS(Style& css, const Layout& l) {
+  if (!l.gridRows.empty()) {
+    css["display"] = "grid";
+    css["grid-template-columns"] = "100%";
+    css["place-items"] = "start";
+    auto& tracks = css["grid-template-rows"];
+    for (auto height : l.gridRows) {
+      if (!tracks.empty()) tracks += " ";
+      tracks += Pixels(height);
+    }
+    return;
+  }
   css["display"] = "flex";
   if (!l.row) css["flex-direction"] = "column";
   if (l.wrap) css["flex-wrap"] = "wrap";
@@ -260,7 +275,7 @@ Style Emitter::nodeStyle(const D2CNode& n, bool parentRow, bool image, bool pare
                                             [](auto& c) { return !c.flow; })))
       css["position"] = "relative";
     if (n.layout) {
-      FlexCSS(css, *n.layout);
+      LayoutCSS(css, *n.layout);
       if (n.flow && n.layout->row && n.widthType == Sizing::Hug &&
           std::any_of(n.children.begin(), n.children.end(),
                       [](auto& c) { return c.flow && c.truncate; }))

@@ -35,6 +35,8 @@ enum class Sizing { Fixed, Hug, Fill };
 
 struct Layout {
   bool row = false;
+  // A single grid column preserves the original paint order of out-of-order visual rows.
+  std::vector<float> gridRows = {};
   float gap = 0;
   float rowGap = 0;
   Padding padding = {};
@@ -91,6 +93,7 @@ struct D2CNode {
   float paddingBottom = 0;
   float marginLeft = 0;
   float marginTop = 0;
+  size_t gridRow = 0;
   std::optional<Alignment> alignSelf = {};
   size_t z = 0;
   bool clip = false;

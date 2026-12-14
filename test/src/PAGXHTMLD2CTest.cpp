@@ -1174,6 +1174,55 @@ CLI_TEST(PAGXHTMLD2CTest, PaintedArtboardKeepsOverlapAndExplicitPositioning) {
   }
 }
 
+CLI_TEST(PAGXHTMLD2CTest, ClippedColumnKeepsPaintOrderWhenVisualRowsAreReversed) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="200" height="200">
+    <Layer data-node-type="15" width="200" height="200" layout="vertical">
+      <Layer id="window" width="120" height="140" scrollRect="-4,-6,128,152">
+        <Rectangle size="120,140" position="60,70"/><Fill color="#FFFFFF"/>
+        <Stroke color="#333333" width="4" align="outside" placement="foreground"/>
+        <Layer id="top"><TextBox width="100" height="20"><Text text="Title"/></TextBox></Layer>
+        <Layer id="bottom" width="120" height="24" y="116">
+          <Rectangle size="120,24" position="60,12"/><Fill color="#EEEEEE"/>
+          <BackgroundBlurStyle blurX="8" blurY="8"/>
+        </Layer>
+        <Layer id="content" y="20"><TextBox width="110" height="70"><Text text="Body"/></TextBox></Layer>
+      </Layer>
+    </Layer></pagx>)");
+  ASSERT_TRUE(doc);
+  doc->applyLayout();
+  pagx::HTMLD2COptions options;
+  Converter converter(*doc, options);
+  pagx::HTMLD2CFrameReport report;
+  auto page = converter.buildPage(converter.frames(nullptr).front(), report);
+  ASSERT_EQ(page.children.size(), 1u);
+  auto& panel = page.children.front();
+  ASSERT_TRUE(panel.clip && panel.layout);
+  EXPECT_EQ(panel.layout->gridRows, (std::vector<float>{26, 70, 50}));
+  EXPECT_EQ(panel.box.width, 128);
+  EXPECT_EQ(panel.box.height, 152);
+  ASSERT_EQ(panel.children.size(), 5u);
+  ASSERT_EQ(panel.children[1].sourceId, "top");
+  ASSERT_EQ(panel.children[2].sourceId, "bottom");
+  ASSERT_EQ(panel.children[3].sourceId, "content");
+  EXPECT_EQ(panel.children[1].gridRow, 1u);
+  EXPECT_EQ(panel.children[2].gridRow, 3u);
+  EXPECT_EQ(panel.children[3].gridRow, 2u);
+  EXPECT_EQ(panel.children[1].marginTop, 6);
+  EXPECT_EQ(panel.children[2].marginTop, 26);
+  EXPECT_EQ(panel.children[3].marginTop, 0);
+  for (size_t i = 1; i <= 3; ++i) {
+    EXPECT_TRUE(panel.children[i].flow);
+    EXPECT_EQ(panel.children[i].marginLeft, 4);
+  }
+  EXPECT_FALSE(panel.children.front().flow || panel.children.back().flow);
+  D2CNode outer;
+  outer.box = {0, 0, 120, 140};
+  outer.children.push_back(std::move(panel));
+  Flowify(outer, false, report);
+  EXPECT_FALSE(outer.children.front().staticAnchor);
+  EXPECT_FALSE(outer.paddingTop);
+}
+
 CLI_TEST(PAGXHTMLD2CTest, ArtboardsPaintOwnContentAndSharedCompositionInOrder) {
   auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="300" height="100"><Resources>
     <Composition id="shared" width="100" height="30"><Layer data-node-type="13">

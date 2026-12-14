@@ -108,6 +108,9 @@ bool SimpleShape(const Layer* l) {
 }
 
 bool HasFlowText(const D2CNode& n) {
+  // Text laid out inside fixed paint bounds cannot make the host a height anchor in its
+  // parent. A scroll viewport can be larger than that parent's measured content.
+  if (n.inferred && !n.fits) return false;
   return std::any_of(n.children.begin(), n.children.end(),
                      [](const auto& k) { return k.flow && (k.kind == Kind::Text || k.flowText); });
 }

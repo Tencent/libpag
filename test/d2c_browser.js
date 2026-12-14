@@ -324,6 +324,62 @@ async function localFlow(browser, cli, out) {
   }
 }
 
+async function paintedLayout(browser, cli, out) {
+  const src = path.join(out, 'painted.pagx'), dst = path.join(out, 'painted.html');
+  const paint = `<Rectangle position="60,70" size="120,140"/><Fill color="#FFFFFF"/>
+    <Stroke color="#123456" width="2" align="inside" placement="foreground"/>`;
+  const label = (id, x, y, w) => `<Layer id="${id}" x="${x}" y="${y}">
+    <TextBox width="${w}" height="20" overflow="hidden"><Text text="${id}"/></TextBox></Layer>`;
+  fs.writeFileSync(src, `<pagx width="320" height="200">
+    <Layer data-node-type="15" width="320" height="200" layout="horizontal" gap="16">
+      <Layer id="card" width="120" height="140">${paint}
+        ${label('start', 5, 8, 42)}${label('end', 52, 10, 55)}${label('note', 6, 40, 105)}
+      </Layer>
+      <Layer id="clip" width="120" height="140" scrollRect="-4,-6,128,152">${paint}
+        ${label('title', 0, 0, 100)}${label('footer', 0, 120, 120)}${label('body', 0, 20, 110)}
+      </Layer>
+    </Layer></pagx>`);
+  execFileSync(cli, ['export', '--html-profile', 'd2c', '--html-fit', 'none', '--input', src, '--output', dst]);
+  for (const width of [320, 375]) {
+    const page = await openPage(browser, dst, width);
+    try {
+      const result = await page.evaluate(() => {
+        const get = id => document.querySelector('.page [data-node-id="' + id + '"]');
+        const ids = ['start', 'end', 'note', 'title', 'footer', 'body'];
+        const measure = () => ids.map((id, i) => {
+          const host = get(i < 3 ? 'card' : 'clip').getBoundingClientRect();
+          const r = get(id).getBoundingClientRect();
+          return [r.x - host.x, r.y - host.y, r.width, r.height];
+        });
+        const hit = ids.map(id => {
+          const r = get(id).getBoundingClientRect();
+          return document.elementFromPoint(r.x + 2, r.y + 2)?.dataset.nodeId;
+        });
+        const before = measure();
+        get('start').textContent = 'longer label '.repeat(30);
+        get('body').textContent = 'more text '.repeat(30);
+        const edited = measure();
+        for (const id of ['start', 'body']) get(id).textContent = id;
+        return { before, edited, restored: measure(), hit, ids,
+          flow: ids.every(id => getComputedStyle(get(id)).position !== 'absolute'),
+          layout: ['card', 'clip'].map(id => getComputedStyle(get(id)).display),
+          order: [...get('clip').children].map(el => el.dataset.nodeId),
+          clipped: getComputedStyle(get('clip')).overflow,
+          border: getComputedStyle(get('card').lastElementChild).boxShadow };
+      });
+      assert(result.flow && result.border.includes('inset'));
+      assert.deepEqual(result.layout, ['flex', 'grid']);
+      assert.equal(result.clipped, 'hidden');
+      assert.deepEqual(result.order, ['clip', 'title', 'footer', 'body', 'clip']);
+      assert.deepEqual(result.hit, result.ids);
+      assert.deepEqual(result.before, [[5, 8, 42, 20], [52, 10, 55, 20], [6, 40, 105, 20],
+        [4, 6, 100, 20], [4, 126, 120, 20], [4, 26, 110, 20]]);
+      assert.deepEqual(result.edited, result.before);
+      assert.deepEqual(result.restored, result.before);
+    } finally { await page.close(); }
+  }
+}
+
 async function responsive(browser, args) {
   const [cli, fragmentPair, out] = args;
   assert(out, 'responsive PAGX_CLI FRAGMENT_PAIR OUTPUT_DIR');
@@ -332,6 +388,7 @@ async function responsive(browser, args) {
   await visibilityLayout(browser, cli, out);
   await textBoxLayout(browser, cli, out);
   await localFlow(browser, cli, out);
+  await paintedLayout(browser, cli, out);
   const near = (v, expected) => assert(Math.abs(v - expected) <= 0.5, v + ' differs from ' + expected);
   const page = await openPage(browser, fragmentPair, 900);
   try {
