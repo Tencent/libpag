@@ -1272,7 +1272,7 @@ class LayerBuilderContext {
       text->glyphData->textBlob = GlyphRunRenderer::BuildTextBlobFromLayoutRuns(
           text->glyphData->layoutRuns, inverseMatrix, text->text);
     } else if (!text->glyphRuns.empty()) {
-      GlyphRunRenderer::BuildTextBlob(text, inverseMatrix, text->text);
+      GlyphRunRenderer::BuildTextBlob(text, inverseMatrix);
     }
   }
 
@@ -1335,7 +1335,7 @@ class LayerBuilderContext {
       FnvMixVector(&h, run->skews);
       FnvMixVector(&h, run->anchors);
     }
-    // 5. Actual text stored on the TextBlob (PDF copy layer).
+    // 5. Source text consumed to derive the TextBlob actualText.
     FnvMixVector(&h, text->text);
     return h;
   }

@@ -45,6 +45,8 @@ struct TextLayoutGlyphRun {
   std::vector<tgfx::GlyphID> glyphs = {};
   std::vector<tgfx::Point> positions = {};
   std::vector<tgfx::RSXform> xforms = {};
+  // UTF-8 text of the glyphs in this run, in glyph order.
+  std::string actualText = {};
 };
 
 struct Text::GlyphData {
@@ -77,6 +79,7 @@ void ApplyPaddingToRuns(std::vector<TextLayoutGlyphRun>& runs, float paddingLeft
 
 struct PositionedGlyph {
   tgfx::GlyphID glyphID = 0;
+  tgfx::Unichar unichar = 0;
   tgfx::Font font = {};
   float x = 0;
   float y = 0;
@@ -84,6 +87,7 @@ struct PositionedGlyph {
 
 struct VerticalPositionedGlyph {
   tgfx::GlyphID glyphID = 0;
+  tgfx::Unichar unichar = 0;
   tgfx::Font font = {};
   bool useRSXform = false;
   tgfx::Point position = {};

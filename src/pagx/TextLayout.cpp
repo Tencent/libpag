@@ -795,6 +795,7 @@ class TextLayoutContext {
         for (size_t i = runStart; i < runEnd; i++) {
           run.glyphs.push_back(glyphs[i].glyphID);
           run.positions.push_back(tgfx::Point::Make(glyphs[i].x, glyphs[i].y));
+          run.actualText += tgfx::UTF::ToUTF8(glyphs[i].unichar);
         }
         runs.push_back(std::move(run));
         runStart = runEnd;
@@ -825,6 +826,7 @@ class TextLayoutContext {
         }
         for (size_t i = runStart; i < runEnd; i++) {
           run.glyphs.push_back(glyphs[i].glyphID);
+          run.actualText += tgfx::UTF::ToUTF8(glyphs[i].unichar);
           if (runUseRSXform) {
             run.positions.push_back(tgfx::Point::Make(glyphs[i].xform.tx, glyphs[i].xform.ty));
             run.xforms.push_back(glyphs[i].xform);
@@ -1139,6 +1141,7 @@ class TextLayoutContext {
         }
         PositionedGlyph pg = {};
         pg.glyphID = g.glyphID;
+        pg.unichar = g.unichar;
         pg.font = g.font;
         pg.x = g.xPosition + xOffset + justifyOffset + g.xOffset;
         pg.y = baselineY - g.yOffset;
@@ -1541,6 +1544,7 @@ class TextLayoutContext {
           auto& g = vg.glyphs.front();
           VerticalPositionedGlyph vpg = {};
           vpg.glyphID = g.glyphID;
+          vpg.unichar = g.unichar;
           vpg.font = g.font;
           vpg.useRSXform = true;
           float absAscent = fabsf(g.ascent);
@@ -1554,6 +1558,7 @@ class TextLayoutContext {
           auto& g = vg.glyphs.front();
           VerticalPositionedGlyph vpg = {};
           vpg.glyphID = g.glyphID;
+          vpg.unichar = g.unichar;
           vpg.font = g.font;
           vpg.useRSXform = false;
           auto offset = g.font.getVerticalOffset(g.glyphID);

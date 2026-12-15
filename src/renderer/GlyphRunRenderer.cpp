@@ -33,8 +33,30 @@
 #include "tgfx/core/Path.h"
 #include "tgfx/core/RSXform.h"
 #include "tgfx/core/TextBlobBuilder.h"
+#include "tgfx/core/UTF.h"
 
 namespace pagx {
+
+struct UTF8Codepoint {
+  const char* data = nullptr;
+  size_t length = 0;
+};
+
+static void ParseUTF8Codepoints(const std::string& text, std::vector<UTF8Codepoint>* codepoints) {
+  const char* ptr = text.data();
+  const char* end = ptr + text.size();
+  while (ptr < end) {
+    const char* start = ptr;
+    auto unicode = tgfx::UTF::NextUTF8(&ptr, end);
+    if (unicode < 0) {
+      break;
+    }
+    UTF8Codepoint codepoint = {};
+    codepoint.data = start;
+    codepoint.length = static_cast<size_t>(ptr - start);
+    codepoints->push_back(codepoint);
+  }
+}
 
 // Returns true if the matrix can be represented as an RSXform (uniform scale + rotation +
 // translation), i.e. the matrix has the form [scos, -ssin, tx; ssin, scos, ty; 0, 0, 1].
@@ -177,19 +199,25 @@ std::shared_ptr<tgfx::Typeface> GlyphRunRenderer::BuildTypefaceFromFont(Font* fo
   return typeface;
 }
 
-void GlyphRunRenderer::BuildTextBlob(Text* text, const tgfx::Matrix& inverseMatrix,
-                                     const std::string& actualText) {
+void GlyphRunRenderer::BuildTextBlob(Text* text, const tgfx::Matrix& inverseMatrix) {
   tgfx::TextBlobBuilder builder = {};
-  builder.setActualText(actualText);
   std::vector<tgfx::Point> anchors;
+  std::vector<UTF8Codepoint> codepoints = {};
+  ParseUTF8Codepoints(text->text, &codepoints);
+  size_t codepointIndex = 0;
+  std::string actualText = {};
 
   for (const auto& run : text->glyphRuns) {
-    if (run->glyphs.empty()) {
+    if (run == nullptr || run->glyphs.empty()) {
       continue;
     }
 
     auto typeface = BuildTypefaceFromFont(run->font);
     if (typeface == nullptr) {
+      if (codepointIndex < codepoints.size()) {
+        size_t remaining = codepoints.size() - codepointIndex;
+        codepointIndex += run->glyphs.size() < remaining ? run->glyphs.size() : remaining;
+      }
       continue;
     }
 
@@ -197,6 +225,16 @@ void GlyphRunRenderer::BuildTextBlob(Text* text, const tgfx::Matrix& inverseMatr
     font.setFauxBold(text->fauxBold);
     font.setFauxItalic(text->fauxItalic);
     size_t count = run->glyphs.size();
+
+    for (size_t i = 0; i < count; i++) {
+      if (codepointIndex >= codepoints.size()) {
+        break;
+      }
+      if (run->glyphs[i] != 0) {
+        actualText.append(codepoints[codepointIndex].data, codepoints[codepointIndex].length);
+      }
+      codepointIndex++;
+    }
 
     // Collect anchors for each glyph in this run.
     if (!run->anchors.empty()) {
@@ -282,6 +320,7 @@ void GlyphRunRenderer::BuildTextBlob(Text* text, const tgfx::Matrix& inverseMatr
     WriteGlyphsWithMode(builder, font, run->glyphs.data(), count, glyphMatrices, mode);
   }
 
+  builder.setActualText(actualText);
   text->glyphData->textBlob = builder.build();
   text->glyphData->anchors = std::move(anchors);
 }
@@ -290,7 +329,8 @@ std::shared_ptr<tgfx::TextBlob> GlyphRunRenderer::BuildTextBlobFromLayoutRuns(
     const std::vector<TextLayoutGlyphRun>& runs, const tgfx::Matrix& inverseMatrix,
     const std::string& actualText) {
   tgfx::TextBlobBuilder builder = {};
-  builder.setActualText(actualText);
+  std::string layoutActualText = {};
+  bool hasActualText = false;
 
   for (auto& run : runs) {
     if (run.glyphs.empty() || run.font.getTypeface() == nullptr) {
@@ -328,8 +368,13 @@ std::shared_ptr<tgfx::TextBlob> GlyphRunRenderer::BuildTextBlobFromLayoutRuns(
 
     // Step 3: Write glyphs into the TextBlob with the determined mode.
     WriteGlyphsWithMode(builder, run.font, run.glyphs.data(), count, glyphMatrices, mode);
+    if (!run.actualText.empty()) {
+      hasActualText = true;
+    }
+    layoutActualText += run.actualText;
   }
 
+  builder.setActualText(hasActualText ? layoutActualText : actualText);
   return builder.build();
 }
 
