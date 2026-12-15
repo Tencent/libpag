@@ -330,7 +330,8 @@ static const float DEFAULT_MAX_FRAMERATE = 30.0;
       [self submitToImageView];
     }
   }
-  if (self.memoryCacheEnabled && self.currentUIImage) {
+  if (self.memoryCacheEnabled && self.currentUIImage &&
+      !decoder->checkFrameChanged(static_cast<int>(frameIndex))) {
     if (imagesMap == nil) {
       imagesMap = [NSMutableDictionary new];
     }

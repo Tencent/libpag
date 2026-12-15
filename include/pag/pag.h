@@ -1262,8 +1262,15 @@ class PAG_API PAGSurface {
   void updateSize();
 
   /**
-   * Erases all pixels of the surface with transparent color. Returns true if the content has
-   * changed.
+   * Clears the current render target to transparent and requests presentation. Android window-backed
+   * surfaces clear their staging target before copying it to the window. If presentation
+   * preparation fails, the staging target may be cleared while the previously presented frame
+   * remains visible.
+   *
+   * @return true if the target was cleared and presentation was requested, even if it was already
+   *         transparent. Returns false if the context or target is unavailable, or presentation
+   *         preparation fails. A false result does not guarantee that pixels are unchanged, and
+   *         a true result does not confirm that the display has presented the cleared frame.
    */
   bool clearAll();
 
@@ -1280,8 +1287,20 @@ class PAG_API PAGSurface {
   HardwareBufferRef getHardwareBuffer();
 
   /**
-   * Copies pixels from current PAGSurface to dstPixels with specified color type, alpha type and
-   * row bytes. Returns true if pixels are copied to dstPixels.
+   * Copies the most recent drawing result from the current render target to dstPixels. For Android
+   * window-backed surfaces, this reads the staging target, which may contain a frame that was not
+   * presented. This method does not draw another frame or guarantee pixels from the most recently
+   * presented frame. Synchronous readback may wait for GPU work on supported backends.
+   *
+   * @param colorType The destination pixel color format.
+   * @param alphaType The destination alpha representation.
+   * @param dstPixels Writable memory large enough for every row of the surface in the specified
+   *                  format and stride. Must not be nullptr.
+   * @param dstRowBytes The number of bytes between successive destination rows. Must be at least
+   *                    the surface width times the bytes per pixel, or zero for tightly packed rows.
+   * @return true if pixels were copied. Returns false if no render target is available, the context
+   *         cannot be acquired, the destination parameters are invalid, or readback is unsupported
+   *         or fails. A true result does not imply that the copied frame was presented.
    */
   bool readPixels(ColorType colorType, AlphaType alphaType, void* dstPixels, size_t dstRowBytes);
 
@@ -1518,19 +1537,26 @@ class PAG_API PAGPlayer {
   bool wait(const BackendSemaphore& waitSemaphore);
 
   /**
-   * Apply all pending changes to the target surface immediately. Returns true if the content has
-   * changed.
+   * Applies pending changes to the target surface immediately. Returns false if the content is
+   * unchanged, a required sequence frame is not delivered, the surface cannot present, or there is
+   * no target surface. Only Android window-backed surfaces guarantee that a rejected frame leaves
+   * the last presented pixels visible; other window backends may already have submitted the
+   * rejected frame when the result is checked.
    */
   bool flush();
 
   /**
-   * Apply all pending changes to the target surface immediately. Returns true if the content has
-   * changed. After issuing all commands, the signalSemaphore will be signaled by the GPU.
+   * Applies pending changes to the target surface immediately. Returns false if the content is
+   * unchanged, a required sequence frame is not delivered, the surface cannot present, or there is
+   * no target surface. Android window-backed surfaces copy and signal only accepted frames; other
+   * window backends may already have submitted the frame. After issuing commands, signalSemaphore
+   * is signaled by the GPU.
    *
    * If the signalSemaphore is not null and uninitialized, a new semaphore is created and
    * initializes BackendSemaphore.
    *
-   * The caller must delete the semaphore returned in signalSemaphore.
+   * The caller must delete any semaphore returned in signalSemaphore, even if this function
+   * returns false.
    * BackendSemaphore can be deleted as soon as this function returns.
    *
    * If the back-end API is OpenGL only uninitialized backend semaphores are supported.
@@ -1666,8 +1692,12 @@ class PAG_API PAGDecoder {
   float frameRate();
 
   /**
-   * Returns true if the frame at the given index has changed since the last readFrame() call. The
-   * caller should skip the corresponding reading call if the frame has not changed.
+   * Returns whether the frame must be read again. The caller should skip reading an unchanged
+   * frame. After a successful read, this remains true for display-only pixels with an ignored video
+   * or unverified delivery; such pixels must not enter a persistent or all-frames memory cache.
+   *
+   * @param index The zero-based index of the image frame.
+   * @returns True if the frame needs another read, including a display-only result.
    */
   bool checkFrameChanged(int index);
 
@@ -1676,7 +1706,16 @@ class PAG_API PAGDecoder {
    * false if failed. Note that caller must ensure that colorType, alphaType, and dstRowBytes stay
    * the same throughout every reading call. Otherwise, it may return false. When a frame render
    * fails, the decoder enters a cooldown and returns false immediately for any frame not yet
-   * cached on disk until the cooldown elapses, instead of re-rendering on every call.
+   * cached on disk until the cooldown elapses, instead of re-rendering on every call. Persistent
+   * video failures may produce display-only pixels with that video omitted. These and unverified
+   * frames are not written to the decoder's disk cache and leave checkFrameChanged(index) true.
+   *
+   * @param index The zero-based index of the image frame.
+   * @param pixels The destination memory for decoded pixels.
+   * @param rowBytes The number of bytes between successive rows in the destination.
+   * @param colorType The destination pixel color format.
+   * @param alphaType The destination alpha representation.
+   * @returns True if displayable pixels were read; false if the read failed or is still pending.
    */
   bool readFrame(int index, void* pixels, size_t rowBytes,
                  ColorType colorType = ColorType::RGBA_8888,
@@ -1687,7 +1726,12 @@ class PAG_API PAGDecoder {
    * false if failed. Reading image frames into HardwareBuffer usually has better performance than
    * reading into memory. When a frame render fails, the decoder enters a cooldown and returns false
    * immediately for any frame not yet cached on disk until the cooldown elapses, instead of
-   * re-rendering on every call.
+   * re-rendering on every call. A successful display-only read can omit a persistently failing
+   * video or contain unverified pixels; it leaves checkFrameChanged(index) true and is not cached.
+   *
+   * @param index The zero-based index of the image frame.
+   * @param hardwareBuffer The destination hardware buffer for decoded pixels.
+   * @returns True if displayable pixels were read; false if the read failed or is still pending.
    */
   bool readFrame(int index, HardwareBufferRef hardwareBuffer);
 

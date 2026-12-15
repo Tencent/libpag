@@ -76,7 +76,7 @@ list(FILTER TEST_SOURCES EXCLUDE REGEX "TestMain\\.cpp$")
 list(FILTER TEST_SOURCES EXCLUDE REGEX "(AtlasTestSupport|PAGAtlasTest)\\.cpp$")
 # Phase-1 exclusions (see README.md "Excluded on the web"):
 list(FILTER TEST_SOURCES EXCLUDE REGEX "MultiThreadCase\\.cpp$")            # pthreads
-list(FILTER TEST_SOURCES EXCLUDE REGEX "PAGANRRegressionTest\\.cpp$")       # pthreads
+list(FILTER TEST_SOURCES EXCLUDE REGEX "(PAGANRRegressionTest|SequenceReadRetryTest)\\.cpp$") # pthreads
 list(FILTER TEST_SOURCES EXCLUDE REGEX "PAGDiskCacheTest\\.cpp$")           # pthreads + MEMFS disk cache
 # The suite asserts sequence/image cache counts driven by the native 500ms prefetch window
 # (DECODING_VISIBLE_DISTANCE); the web build prefetches the whole timeline in

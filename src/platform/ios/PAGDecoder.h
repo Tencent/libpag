@@ -74,7 +74,8 @@ PAG_API @interface PAGDecoder : NSObject
 /**
  * Returns true if the frame at the given index has changed since the last copyFrameTo(),
  * readFrameTo(), or frameAtIndex() call. The caller should skip the corresponding call if
- * the frame has not changed.
+ * the frame has not changed. A successful display-only read that omits a persistently failing
+ * video or contains unverified pixels remains changed and must not enter an all-frames cache.
  */
 - (BOOL)checkFrameChanged:(int)index;
 

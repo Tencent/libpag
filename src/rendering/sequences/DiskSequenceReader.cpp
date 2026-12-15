@@ -62,7 +62,7 @@ int DiskSequenceReader::height() const {
 }
 
 std::shared_ptr<tgfx::ImageBuffer> DiskSequenceReader::onMakeBuffer(
-    Frame targetFrame, const std::shared_ptr<SequenceReadResult>&) {
+    Frame targetFrame, const std::shared_ptr<SequenceReadResult>& result) {
   // Need a locker here in case there are other threads are decoding at the same time.
   std::lock_guard<std::mutex> autoLock(locker);
   if (pagDecoder == nullptr) {
@@ -121,6 +121,9 @@ std::shared_ptr<tgfx::ImageBuffer> DiskSequenceReader::onMakeBuffer(
   if (!success) {
     LOGE("DiskSequenceReader: Error on readFrame.\n");
     return nullptr;
+  }
+  if (result != nullptr && pagDecoder->checkFrameChanged(static_cast<int>(targetFrame))) {
+    result->getFrameRead()->verification = FrameVerification::Unverified;
   }
   if (frontHardWareBuffer) {
     if (backHardwareBuffer) {
