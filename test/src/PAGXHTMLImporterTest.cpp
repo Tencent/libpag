@@ -5595,16 +5595,18 @@ PAG_TEST(PAGXHTMLImporterTest, BackgroundImageRepeatMapsToNoneTiled) {
   ASSERT_NE(fill, nullptr);
   auto* pattern = As<pagx::ImagePattern>(fill->color);
   ASSERT_NE(pattern, nullptr);
-  EXPECT_EQ(pattern->scaleMode, pagx::ScaleMode::Stretch);
+  EXPECT_EQ(pattern->scaleMode, pagx::ScaleMode::None);
+  EXPECT_EQ(pattern->tileModeX, pagx::TileMode::Repeat);
+  EXPECT_EQ(pattern->tileModeY, pagx::TileMode::Repeat);
+  EXPECT_FLOAT_EQ(pattern->matrix.tx, -20);
+  EXPECT_FLOAT_EQ(pattern->matrix.ty, -30);
   std::vector<pagx::Repeater*> repeats;
   CollectPaintElements(layer, repeats);
-  ASSERT_EQ(repeats.size(), 2u);
-  EXPECT_FLOAT_EQ(repeats[0]->copies, 2);
-  EXPECT_FLOAT_EQ(repeats[1]->copies, 2);
+  EXPECT_TRUE(repeats.empty());
   auto* run = FindBackgroundTileLayer(layer);
   ASSERT_NE(run, nullptr);
-  EXPECT_FLOAT_EQ(run->left, -20);
-  EXPECT_FLOAT_EQ(run->top, -30);
+  EXPECT_FLOAT_EQ(run->width, 160);
+  EXPECT_FLOAT_EQ(run->height, 120);
 }
 
 // Chromium's computed value for `background-position: center` is `50% 50%`, and a percentage

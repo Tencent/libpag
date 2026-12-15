@@ -614,6 +614,17 @@ bool HTMLLayerBuilder::applyBackgroundLayers(Layer* layer, const HTMLBoxAttribut
     if (layout.x.count == 0 || layout.y.count == 0 || layout.clip.width <= 0 ||
         layout.clip.height <= 0)
       continue;
+    if (layout.nativeOrigin && image.color && image.color->nodeType() == NodeType::ImagePattern) {
+      // The file may become available only at render time. Paint one continuous pattern
+      // over the clip so its real period and phase survive without a second repeater.
+      auto* pattern = static_cast<ImagePattern*>(image.color);
+      pattern->scaleMode = ScaleMode::None;
+      pattern->tileModeX = layout.x.contiguous ? TileMode::Repeat : TileMode::Decal;
+      pattern->tileModeY = layout.y.contiguous ? TileMode::Repeat : TileMode::Decal;
+      pattern->matrix = Matrix::Translate(layout.nativeOrigin->x, layout.nativeOrigin->y);
+      layout.x = {box.widthPx, 0, 0, 1, false};
+      layout.y = {box.heightPx, 0, 0, 1, false};
+    }
     if (!image.color && !image.isVector()) {
       image.color = parseGradientByValue(value, layout.x.size, layout.y.size);
     }

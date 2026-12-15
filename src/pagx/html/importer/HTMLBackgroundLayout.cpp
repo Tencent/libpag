@@ -121,6 +121,9 @@ bool ResolveBackgroundLayout(const HTMLBoxAttributes& box, size_t index, float i
   if (intrinsicWidth > 0 && intrinsicHeight > 0) intrinsicRatio = intrinsicWidth / intrinsicHeight;
   bool intrinsic = intrinsicRatio > 0;
   HTMLImageIntrinsicSize natural = {intrinsicWidth, intrinsicHeight, intrinsicRatio};
+  if (intrinsicWidth == 0 && intrinsicHeight == 0) {
+    natural.width = natural.height = NAN;
+  }
   bool autoX = true, autoY = true;
   float tw = NAN, th = NAN;
   if (size == "contain" || size == "cover") {
@@ -166,6 +169,11 @@ bool ResolveBackgroundLayout(const HTMLBoxAttributes& box, size_t index, float i
   if (!ResolveBackgroundPosition(BackgroundListEntry(box.backgroundPosition, index, "0% 0%"),
                                  w - result.x.size, h - result.y.size, parser, x, y))
     return false;
+  if (autoX && autoY && !intrinsic && !std::isfinite(natural.width) &&
+      !std::isfinite(natural.height) && repeats[0] != "round" && repeats[1] != "round") {
+    // Preserve the authored phase before clipping shifts it by whole placeholder tiles.
+    result.nativeOrigin = Point{result.origin.x + x, result.origin.y + y};
+  }
   return ResolveAxis(result.origin.x, w, result.clip.x, result.clip.width, x, repeats[0],
                      result.x) &&
          ResolveAxis(result.origin.y, h, result.clip.y, result.clip.height, y, repeats[1],

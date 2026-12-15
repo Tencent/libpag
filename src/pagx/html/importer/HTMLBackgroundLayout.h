@@ -17,7 +17,9 @@
 
 #pragma once
 
+#include <optional>
 #include "pagx/html/importer/HTMLBoxAttributes.h"
+#include "pagx/types/Point.h"
 
 namespace pagx {
 
@@ -43,6 +45,8 @@ struct HTMLBackgroundLayout {
   HTMLBackgroundRect clip;
   HTMLBackgroundAxis x;
   HTMLBackgroundAxis y;
+  // An external raster with unknown dimensions can keep its natural size at render time.
+  std::optional<Point> nativeOrigin;
 };
 
 // A shorter CSS list cycles, including entries corresponding to `none` images.
@@ -53,7 +57,8 @@ HTMLBackgroundRect BackgroundBoxRect(const HTMLBoxAttributes& box, const std::st
 bool ResolveBackgroundPosition(const std::string& value, float slackX, float slackY,
                                HTMLValueParser& parser, float& x, float& y);
 
-// No intrinsic dimensions means a generated image, not an image with the box's aspect ratio.
+// Missing dimensions (NaN or the 0 x 0 sentinel) do not imply the box's aspect ratio.
+// A zero length specified by background-size still suppresses painting.
 // Returns false for unsupported/invalid syntax; zero-sized tiles are valid and have zero copies.
 bool ResolveBackgroundLayout(const HTMLBoxAttributes& box, size_t index, float intrinsicWidth,
                              float intrinsicHeight, HTMLValueParser& parser,
