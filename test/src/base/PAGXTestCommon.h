@@ -43,6 +43,28 @@ inline constexpr int PAGX_TEST_DOC_SIZE = 200;
 // therefore tightens that suite tenfold, and the full test run passes at the stricter bound.
 inline constexpr float PAGX_TEST_EPSILON = 0.001f;
 
+// Finds the public layer handle by source node, independent of runtime helper layers.
+inline std::shared_ptr<pagx::PAGLayer> LayerHandleFor(pagx::PAGScene* scene,
+                                                      const pagx::Layer* node) {
+  if (scene == nullptr || node == nullptr) {
+    return nullptr;
+  }
+  std::vector<std::shared_ptr<pagx::PAGLayer>> pending = {scene->rootComposition()};
+  while (!pending.empty()) {
+    auto layer = pending.back();
+    pending.pop_back();
+    if (layer == nullptr) {
+      continue;
+    }
+    if (layer->getNode() == node) {
+      return layer;
+    }
+    const auto& children = layer->getChildren();
+    pending.insert(pending.end(), children.begin(), children.end());
+  }
+  return nullptr;
+}
+
 /**
  * Renders one frame of `doc` through the runtime path (`PAGScene` + `PAGSurface`), which is how the
  * CLI and the player draw, and returns tightly packed RGBA pixels. `timeUs` seeks the document

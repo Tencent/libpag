@@ -41,7 +41,6 @@
 #include "pagx/PAGXOptimizer.h"
 #include "pagx/SVGImporter.h"
 #include "pagx/SystemFonts.h"
-#include "pagx/TextLayout.h"
 #include "pagx/html/importer/HTMLBackgroundLayout.h"
 #include "pagx/html/importer/HTMLCssCascade.h"
 #include "pagx/html/importer/HTMLDetail.h"
@@ -92,8 +91,9 @@
 #include "pagx/utils/Base64.h"
 #include "pagx/xml/XMLDOM.h"
 #include "renderer/LayerBuilder.h"
-#include "tgfx/core/Font.h"
+#include "tgfx/core/TextBlob.h"
 #include "tgfx/layers/Layer.h"
+#include "tgfx/layers/vectors/Text.h"
 #include "utils/PAGXTestUtils.h"
 #include "utils/ProjectPath.h"
 
@@ -4032,7 +4032,22 @@ PAG_TEST(PAGXHTMLImporterTest, FontWeightNumericMapsToBold) {
   EXPECT_FALSE(text->fauxItalic);
 }
 
-#ifdef PAG_TEST_ACCESS_PRIVATE
+// Inspect the glyphs produced by the document's layout through the same text blob used for drawing.
+static std::shared_ptr<tgfx::TextBlob> BuildTextBlob(pagx::PAGXDocument* doc,
+                                                     const pagx::Text* text) {
+  auto tree = pagx::LayerBuilder::BuildWithMap(doc);
+  auto rendered = tree.binding.get<tgfx::Text>(text);
+  return rendered ? rendered->textBlob() : nullptr;
+}
+
+static std::shared_ptr<tgfx::Typeface> FirstRenderedTypeface(pagx::PAGXDocument* doc,
+                                                             const pagx::Text* text) {
+  auto blob = BuildTextBlob(doc, text);
+  if (!blob) return nullptr;
+  auto first = blob->begin();
+  return first != blob->end() ? (*first).font.getTypeface() : nullptr;
+}
+
 PAG_TEST(PAGXHTMLImporterTest, MissingBoldFaceFallsBackWithoutFauxBold) {
   constexpr const char* family = "HTML Missing Bold Test";
   auto doc = ParseFromString(R"HTML(
@@ -4054,9 +4069,9 @@ PAG_TEST(PAGXHTMLImporterTest, MissingBoldFaceFallsBackWithoutFauxBold) {
                           "Regular");
   doc->applyLayout(&fontConfig);
 
-  ASSERT_NE(text->glyphData, nullptr);
-  ASSERT_FALSE(text->glyphData->layoutRuns.empty());
-  for (const auto& run : text->glyphData->layoutRuns) {
+  auto blob = BuildTextBlob(doc.get(), text);
+  ASSERT_NE(blob, nullptr);
+  for (const auto& run : *blob) {
     auto typeface = run.font.getTypeface();
     ASSERT_NE(typeface, nullptr);
     EXPECT_EQ(typeface->fontStyle(), "Regular");
@@ -4064,7 +4079,6 @@ PAG_TEST(PAGXHTMLImporterTest, MissingBoldFaceFallsBackWithoutFauxBold) {
   }
   EXPECT_FALSE(text->fauxBold);
 }
-#endif
 
 PAG_TEST(PAGXHTMLImporterTest, SystemRegularTextUsesResolvedRegularFace) {
   for (const auto* family : {"Helvetica", "Arial", "PingFang SC", "DejaVu Sans"}) {
@@ -4077,9 +4091,9 @@ PAG_TEST(PAGXHTMLImporterTest, SystemRegularTextUsesResolvedRegularFace) {
     auto* text = FindElementOfType<pagx::Text>(doc->layers.front()->children.front());
     ASSERT_NE(text, nullptr);
     doc->applyLayout();
-    ASSERT_NE(text->glyphData, nullptr);
-    ASSERT_FALSE(text->glyphData->layoutRuns.empty());
-    for (const auto& run : text->glyphData->layoutRuns) {
+    auto blob = BuildTextBlob(doc.get(), text);
+    ASSERT_NE(blob, nullptr);
+    for (const auto& run : *blob) {
       auto actual = run.font.getTypeface();
       ASSERT_NE(actual, nullptr);
       EXPECT_TRUE(pagx::SystemFonts::FontNamesMatch(actual->fontStyle(), expected->fontStyle()))
@@ -4175,9 +4189,8 @@ PAG_TEST(PAGXHTMLImporterTest, RegisteredCSSFacesUseMetadataAndKeepAliasKeys) {
     EXPECT_EQ(text->fontFamily, "CSS Registered Fixture");
     EXPECT_EQ(text->fontStyle, entry.second);
     doc->applyLayout();
-    ASSERT_NE(text->glyphData, nullptr);
-    ASSERT_FALSE(text->glyphData->layoutRuns.empty());
-    auto face = text->glyphData->layoutRuns.front().font.getTypeface();
+    auto face = FirstRenderedTypeface(doc.get(), text);
+    ASSERT_NE(face, nullptr);
     EXPECT_EQ(face->fontStyle(), entry.first == "100%" ? "Bold" : "Condensed Black");
   }
 }
@@ -7435,10 +7448,15 @@ PAG_TEST(PAGXHTMLImporterTest, DuplicateBodyIsMergedBySubsetTransformer) {
 // Web fonts: local @font-face registration for matching (spec/html_subset.md §3.5)
 //==================================================================================================
 
+// Use forward slashes in CSS url() strings because a backslash starts a CSS escape.
+static std::string CSSResourcePath(const std::string& path) {
+  return std::filesystem::path(ProjectPath::Absolute(path)).generic_string();
+}
+
 // A WOFF2 subset font whose glyphs sit at Private Use Area codepoints from U+E000 under the family
 // "pagx-font-f0", so only the file itself can render the test text.
 static std::string PuaWoff2FontPath() {
-  return ProjectPath::Absolute("resources/html/corpus/cli/spec/glyph_run/fonts/font_f0.woff2");
+  return CSSResourcePath("resources/html/corpus/cli/spec/glyph_run/fonts/font_f0.woff2");
 }
 
 static std::string WebFontPage(const std::string& fontPath) {
@@ -7493,8 +7511,9 @@ static void ExpectWebFontImported(const std::shared_ptr<pagx::PAGXDocument>& doc
   ASSERT_NE(text, nullptr);
   EXPECT_EQ(text->fontFamily, "pagx-font-f0");
   doc->applyLayout();
-  ASSERT_FALSE(text->glyphData->layoutRuns.empty());
-  for (auto& run : text->glyphData->layoutRuns) {
+  auto blob = BuildTextBlob(doc.get(), text);
+  ASSERT_NE(blob, nullptr);
+  for (const auto& run : *blob) {
     ASSERT_NE(run.font.getTypeface(), nullptr);
     EXPECT_EQ(run.font.getTypeface()->fontFamily(), "pagx-font-f0");
   }
@@ -7512,7 +7531,7 @@ PAG_TEST(PAGXHTMLImporterTest, FontFaceRulesSharingFamilyStayReachable) {
   auto puaDataURI =
       "data:font/woff2;base64," +
       pagx::Base64Encode(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
-  auto cjkPath = ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf");
+  auto cjkPath = CSSResourcePath("resources/font/NotoSansSC-Regular.otf");
   pagx::HTMLImporter::Options options;
   for (const auto& puaSource : {puaPath, puaDataURI}) {
     auto doc = pagx::HTMLImporter::ParseString(
@@ -7526,16 +7545,17 @@ PAG_TEST(PAGXHTMLImporterTest, FontFaceRulesSharingFamilyStayReachable) {
     auto* text = FindFirstText(doc.get());
     ASSERT_NE(text, nullptr);
     doc->applyLayout();
-    ASSERT_NE(text->glyphData, nullptr);
+    auto blob = BuildTextBlob(doc.get(), text);
+    ASSERT_NE(blob, nullptr);
     bool shapedWithPua = false;
     bool shapedWithCjk = false;
-    for (auto& run : text->glyphData->layoutRuns) {
+    for (const auto& run : *blob) {
       ASSERT_NE(run.font.getTypeface(), nullptr);
       auto family = run.font.getTypeface()->fontFamily();
       shapedWithPua |= family == "pagx-font-f0";
       shapedWithCjk |= family == "Noto Sans SC";
-      for (auto glyph : run.glyphs) {
-        EXPECT_NE(glyph, 0);
+      for (size_t i = 0; i < run.glyphCount; ++i) {
+        EXPECT_NE(run.glyphs[i], 0);
       }
     }
     EXPECT_TRUE(shapedWithPua);
@@ -7556,7 +7576,7 @@ PAG_TEST(PAGXHTMLImporterTest, FontFaceLocalFileRegistersForMatching) {
 
 // A relative `url()` resolves against the importer's base path, the same anchor `<img src>` uses.
 PAG_TEST(PAGXHTMLImporterTest, DocumentResourcePolicyAppliesBeforeLoadingAndAfterRoundTrip) {
-  auto font = ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf");
+  auto font = CSSResourcePath("resources/font/NotoSansSC-Regular.otf");
   auto svg = std::string("<svg xmlns='http://www.w3.org/2000/svg' width='5' height='5'>") +
              "<image href='private-file.png' width='5' height='5'/></svg>";
   auto data = "data:image/svg+xml;base64," +
@@ -7617,8 +7637,9 @@ PAG_TEST(PAGXHTMLImporterTest, FontFaceRelativeUrlResolvesAgainstBasePath) {
   auto* text = FindFirstText(doc.get());
   ASSERT_NE(text, nullptr);
   doc->applyLayout();
-  ASSERT_FALSE(text->glyphData->layoutRuns.empty());
-  EXPECT_EQ(text->glyphData->layoutRuns[0].font.getTypeface()->fontFamily(), "pagx-font-f0");
+  auto face = FirstRenderedTypeface(doc.get(), text);
+  ASSERT_NE(face, nullptr);
+  EXPECT_EQ(face->fontFamily(), "pagx-font-f0");
 }
 
 // The tokenizer resolves CSS escapes in `@font-face` strings, keeps every url() source in order,
@@ -8300,30 +8321,33 @@ PAG_TEST(PAGXHTMLImporterTest, TranslationAnimationTargetsSourceLayerAcrossLayou
   ASSERT_NE(doc, nullptr);
   doc = pagx::PAGXImporter::FromXML(pagx::PAGXExporter::ToXML(*doc));
   ASSERT_NE(doc, nullptr);
+  auto* host = doc->findNode<pagx::Layer>("host");
   auto* flow = doc->findNode<pagx::Layer>("flow");
   auto* absolute = doc->findNode<pagx::Layer>("absolute");
+  ASSERT_NE(host, nullptr);
   ASSERT_NE(flow, nullptr);
   ASSERT_NE(absolute, nullptr);
   EXPECT_TRUE(flow->children.empty());
   EXPECT_TRUE(absolute->children.empty());
   for (float width : {200.f, 300.f}) {
-    doc->findNode<pagx::Layer>("host")->width = width;
+    host->width = width;
     doc->applyLayout();
     auto scene = pagx::PAGScene::Make(doc);
     ASSERT_NE(scene, nullptr);
     auto timeline = scene->getDefaultTimeline();
     ASSERT_NE(timeline, nullptr);
-    auto* binding = scene->mutableBinding();
-    auto flowRuntime = binding->get<tgfx::Layer>(flow);
-    auto absoluteRuntime = binding->get<tgfx::Layer>(absolute);
+    auto flowRuntime = LayerHandleFor(scene.get(), flow);
+    auto absoluteRuntime = LayerHandleFor(scene.get(), absolute);
     ASSERT_NE(flowRuntime, nullptr);
     ASSERT_NE(absoluteRuntime, nullptr);
     for (int step = 0; step <= 4; ++step) {
       timeline->advanceAndApply(step == 0 ? 0 : 250'000);
-      EXPECT_NEAR(flowRuntime->matrix3D().getRowColumn(0, 3), 22 + step * 10, .001f);
-      EXPECT_NEAR(flowRuntime->matrix3D().getRowColumn(1, 3), 14 + step * 5, .001f);
-      EXPECT_NEAR(absoluteRuntime->matrix3D().getRowColumn(0, 3), width - 17 + step * 10, .001f);
-      EXPECT_NEAR(absoluteRuntime->matrix3D().getRowColumn(1, 3), 81 + step * 5, .001f);
+      auto flowMatrix = flowRuntime->getGlobalMatrix();
+      auto absoluteMatrix = absoluteRuntime->getGlobalMatrix();
+      EXPECT_NEAR(flowMatrix.tx, 22 + step * 10, kEps);
+      EXPECT_NEAR(flowMatrix.ty, 14 + step * 5, kEps);
+      EXPECT_NEAR(absoluteMatrix.tx, width - 17 + step * 10, kEps);
+      EXPECT_NEAR(absoluteMatrix.ty, 81 + step * 5, kEps);
     }
   }
 }
@@ -15417,8 +15441,9 @@ TEST(PAGXFontMappingTest, AppliesExactTargetFaceBeforeLayoutWithoutSourceAttribu
   EXPECT_EQ(mapped->fontStyle, "Bold");
   EXPECT_NE(unmatched->fontFamily, "Target");
   doc->applyLayout();
-  ASSERT_FALSE(mapped->glyphData->layoutRuns.empty());
-  EXPECT_EQ(mapped->glyphData->layoutRuns[0].font.getTypeface()->fontFamily(), "Noto Sans SC");
+  auto face = FirstRenderedTypeface(doc.get(), mapped);
+  ASSERT_NE(face, nullptr);
+  EXPECT_EQ(face->fontFamily(), "Noto Sans SC");
   EXPECT_EQ(mapped->fontStyle, "Bold");
   ASSERT_TRUE(doc->embed());
   EXPECT_FALSE(mapped->glyphRuns.empty());
@@ -15457,7 +15482,7 @@ TEST(PAGXFontMappingTest, MatchesExactNumericWeightBeforeFaceRounding) {
 }
 
 TEST(PAGXFontMappingTest, CanonicalTargetNamesResolveCapturedFontFilesAndData) {
-  auto path = ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf");
+  auto path = CSSResourcePath("resources/font/NotoSansSC-Regular.otf");
   std::ifstream file(path, std::ios::binary);
   std::string bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
   ASSERT_FALSE(bytes.empty());
@@ -15480,10 +15505,10 @@ TEST(PAGXFontMappingTest, CanonicalTargetNamesResolveCapturedFontFilesAndData) {
     EXPECT_EQ(text->fontFamily, "noto sans sc");
     EXPECT_EQ(text->fontStyle, "regular");
     doc->applyLayout();
-    ASSERT_NE(text->glyphData, nullptr);
-    ASSERT_FALSE(text->glyphData->layoutRuns.empty());
-    EXPECT_EQ(text->glyphData->layoutRuns[0].font.getTypeface()->fontFamily(), "Noto Sans SC");
-    EXPECT_EQ(text->glyphData->layoutRuns[0].font.getTypeface()->fontStyle(), "Regular");
+    auto face = FirstRenderedTypeface(doc.get(), text);
+    ASSERT_NE(face, nullptr);
+    EXPECT_EQ(face->fontFamily(), "Noto Sans SC");
+    EXPECT_EQ(face->fontStyle(), "Regular");
     ASSERT_TRUE(doc->embed());
     EXPECT_FALSE(text->glyphRuns.empty());
     EXPECT_EQ(text->fontFamily, "noto sans sc");
