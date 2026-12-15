@@ -2963,8 +2963,9 @@ PAGX_TEST(PAGXViewModelTest, TextFontSizeReshapeFromViewModel) {
   ASSERT_NE(scene, nullptr);
   ASSERT_NE(surface, nullptr);
 
-  auto* sizeValue = doc->viewModel->properties[0];
-  sizeValue->defaultNumber = 20.0f;
+  auto* defaultSize = scene->viewModel()->propertyNumber("size");
+  ASSERT_NE(defaultSize, nullptr);
+  defaultSize->value(20.0f);
   EXPECT_TRUE(scene->draw(surface));
   auto binding = scene->mutableBinding();
   ASSERT_NE(binding, nullptr);
