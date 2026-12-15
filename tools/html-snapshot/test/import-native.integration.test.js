@@ -34,6 +34,30 @@ nativeTest('native bridge preserves arguments, child exit code, and the invoking
     scale: 1.234567891234567 });
 });
 
+nativeTest('captured line fragments inherit animated paint without animating explicit colors', async () => {
+  const input = path.join(dir, 'paint.html');
+  const output = path.join(dir, 'paint.pagx');
+  fs.writeFileSync(input, [
+    '<!DOCTYPE html><style>@keyframes tint { from { color: red } to { color: blue } }</style>',
+    '<div style="width:480px;height:80px;color:#111;animation:tint 1s linear forwards">',
+    '<span>First</span><span style="font-weight:bold">Second</span>',
+    '<span style="color:#111">Same</span><span style="color:black">Black</span>',
+    '<span style="color:lime">Fixed</span></div>',
+  ].join(''));
+  await run(['import', input, '--html-capture-animations', '-o', output]);
+  const { DOMParser } = require('@xmldom/xmldom');
+  const doc = new DOMParser().parseFromString(fs.readFileSync(output, 'utf8'), 'application/xml');
+  const paints = {};
+  for (const text of Array.from(doc.getElementsByTagName('Text'))) {
+    paints[text.getAttribute('text')] = text.parentNode.getElementsByTagName('Fill')[0].getAttribute('color');
+  }
+  expect(paints).toMatchObject({ Same: '#111111', Black: '#000000', Fixed: '#00FF00' });
+  const targets = Array.from(doc.getElementsByTagName('Object'))
+    .filter(object => Array.from(object.getElementsByTagName('Channel')).some(ch => ch.getAttribute('name') === 'color'))
+    .map(object => '@' + object.getAttribute('target'));
+  for (const label of ['First', 'Second']) expect(targets).toContain(paints[label]);
+});
+
 nativeTest('output aliases never overwrite the source', async () => {
   const source = path.join(dir, 'source.svg');
   const content = '<svg width="16" height="12"><rect width="16" height="12"/></svg>';

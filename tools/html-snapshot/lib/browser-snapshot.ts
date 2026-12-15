@@ -1758,10 +1758,21 @@ function buildStyle(left, top, width, height, computed, opts) {
     appendMaskFitting(parts, computed);
   }
 
+  const animatedColor = TEXT_COLOR_ANIMATIONS.size > 0 &&
+    animationNamesFor(computed).some(name => TEXT_COLOR_ANIMATIONS.has(name));
   if (opts.text) {
     const textColor = computed.getPropertyValue('color').trim();
     const ctx = { textColor, textColorOverride: opts.textColorOverride };
     for (const entry of STYLE_SCHEMA_TEXT) {
+      if (entry.prop === 'color' && TEXT_COLOR_ANIMATIONS.size) {
+        // The line is a synthetic child of this same animated element. Its computed
+        // resting color must not sever inheritance. Preserve fragment overrides and
+        // explicit static black, even when black matches the schema default.
+        if (opts.suppressAnimation && animatedColor && !ctx.textColorOverride &&
+            textColor === computed.color) continue;
+        appendStyleProp(parts, computed, { ...entry, defaults: null }, ctx);
+        continue;
+      }
       appendStyleProp(parts, computed, entry, ctx);
     }
     appendTextStroke(parts, computed);
@@ -1785,6 +1796,8 @@ function buildStyle(left, top, width, height, computed, opts) {
     // family must ride along on the wrapper for the importer to see it.
     appendStyleProp(parts, computed, STYLE_SCHEMA_BY_PROP.get('color'));
     appendStyleProp(parts, computed, STYLE_SCHEMA_BY_PROP.get('font-family'));
+  } else if (animatedColor && !opts.suppressAnimation) {
+    appendStyleProp(parts, computed, { ...STYLE_SCHEMA_BY_PROP.get('color'), defaults: null });
   }
 
   // Forward the host's resolved CSS `transform` (and `transform-origin`) when
@@ -4508,8 +4521,9 @@ function renderTextLeaf(el, parentRect, rect, left, top, computed, directText, o
         : [];
       return `<div style="${boxStyle}">${revealSpans.join('')}${overlays}</div>`;
     }
+    const isPure = !opts.flexMainSizePinned && isPureInlineTextLeaf(el, computed);
     const baseTextStyle = buildStyle(0, 0, 0, 0, computed, {
-      box: false, text: true, positioned: false,
+      box: false, text: true, positioned: false, suppressAnimation: !isPure,
     });
     const textStyle = withNowrap(baseTextStyle);
     // Pure-inline text leaf (no box visuals, no padding, no rounding, no
@@ -4522,7 +4536,6 @@ function renderTextLeaf(el, parentRect, rect, left, top, computed, directText, o
     // The flex container's `gap` and `align-items` continue to drive
     // sibling spacing because PAGX takes the layer's intrinsic content
     // width as its main-axis size when no explicit width is authored.
-    const isPure = !opts.flexMainSizePinned && isPureInlineTextLeaf(el, computed);
     if (isPure) {
       // Pure-inline branch sidesteps `buildStyle`'s flexItem header (no
       // `position: relative`, no `width/height`), so the parent loop's
@@ -4760,7 +4773,7 @@ function renderFlexTextItem(child, parentComputed) {
   const lineHeightPx = readNum(parentComputed, 'line-height');
   const height = lineHeightPx > r.height + 0.1 ? lineHeightPx : r.height;
   const baseStyle = buildStyle(0, 0, 0, 0, parentComputed, {
-    box: false, text: true, positioned: false,
+    box: false, text: true, positioned: false, suppressAnimation: true,
   });
   const flexBits = `height: ${px(height)}; flex-shrink: 0`;
   const style = withNowrap([baseStyle, flexBits].filter(Boolean).join('; '));
@@ -5640,6 +5653,18 @@ function snapshotMainImpl(opts) {
   // Rewrite captured keyframes that carry their own `perspective()` into the camera-wrapper form
   // before any element is rendered: the elements consult `pagxAnimCameras()` while emitting.
   const keyframeNode = document.getElementById('__pagx_anim_keyframes');
+  // Read the sampler's canonical tracks once. Only a color track moves text paint onto
+  // a wrapper. Opacity and background-color must leave the text's own paint intact.
+  TEXT_COLOR_ANIMATIONS.clear();
+  const sheet = keyframeNode && keyframeNode.tagName === 'STYLE' && keyframeNode.sheet;
+  if (sheet) {
+    for (const rule of sheet.cssRules) {
+      if (!rule.name || !rule.name.startsWith('pagxAnim') || !rule.cssRules) continue;
+      if (Array.from(rule.cssRules).some(stop => stop.style?.getPropertyValue('color'))) {
+        TEXT_COLOR_ANIMATIONS.add(rule.name);
+      }
+    }
+  }
   // Per-run registries: reset both here so the ordering stays visible in one place (the keyframe
   // walker only reads them).
   window.__pagxCameraSkips = {};
@@ -5967,6 +5992,7 @@ const JUSTIFY_CONTENT_ALIAS = new Map([
   ['normal', 'flex-start'],
 ]);
 
+const TEXT_COLOR_ANIMATIONS = new Set();
 const STYLE_SCHEMA = [
   { prop: 'background-color', scope: 'box',  defaults: ['rgba(0, 0, 0, 0)', 'transparent'] },
   { prop: 'background-image', scope: 'box',  defaults: ['none'], normalize: normalizeBackgroundImage },
