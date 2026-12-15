@@ -455,7 +455,16 @@ PAG_TEST(PAGFuzzTest, RecordArrayLengths) {
   BlockConfig block;
   EffectCompositingOptionTag(&block, &effect);
   AttributeFlag flag = {true, false, false};
-  block.configs[1]->readAttribute(&masksStream, flag, block.targets[1]);
+  ASSERT_EQ(block.configs.size(), block.targets.size());
+  size_t masksIndex = block.configs.size();
+  for (size_t i = 0; i < block.configs.size(); i++) {
+    if (block.configs[i]->attributeType == AttributeType::Custom) {
+      ASSERT_EQ(masksIndex, block.configs.size()) << "存在多个 Custom 属性，无法唯一定位遮罩引用。";
+      masksIndex = i;
+    }
+  }
+  ASSERT_LT(masksIndex, block.configs.size()) << "未找到遮罩引用的 Custom 属性。";
+  block.configs[masksIndex]->readAttribute(&masksStream, flag, block.targets[masksIndex]);
   ASSERT_EQ(masksContext.errorMessages,
             std::vector<std::string>{"Array length exceeds the remaining bytes."});
   ASSERT_TRUE(effect.maskReferences.empty());

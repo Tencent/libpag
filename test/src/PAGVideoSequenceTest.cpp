@@ -129,12 +129,23 @@ static void ExpectLoadResult(const std::shared_ptr<tgfx::Data>& sample, bool exp
 
 static std::shared_ptr<tgfx::Data> MakeVideoSizeSample(const SequenceHeader& header, bool vertical,
                                                        int32_t size, int32_t alphaOffset) {
+  SCOPED_TRACE(header.path);
   auto bytes = ReadFile(header.path);
   if (bytes == nullptr || bytes->size() <= 9) {
+    ADD_FAILURE() << "视频样本不存在或文件头不完整。";
     return nullptr;
   }
   CodecContext context = {};
   auto raw = static_cast<const uint8_t*>(bytes->data());
+  if (memcmp(raw, "PAG", 3) != 0 || raw[8] != 'U') {
+    ADD_FAILURE() << "视频样本必须是未压缩的 PAG 文件。";
+    return nullptr;
+  }
+  DecodeStream fileHeader(&context, raw + 4, 4);
+  if (fileHeader.readUint32() != bytes->size() - 9) {
+    ADD_FAILURE() << "视频样本的文件体长度与文件头不符。";
+    return nullptr;
+  }
   DecodeStream source(&context, raw + 9, static_cast<uint32_t>(bytes->size() - 9));
   EncodeStream body(&context);
   bool modified = false;
@@ -151,6 +162,7 @@ static std::shared_ptr<tgfx::Data> MakeVideoSizeSample(const SequenceHeader& hea
       auto hasAlpha = payload.readBoolean();
       replacement.writeBoolean(hasAlpha);
       if (!hasAlpha) {
+        ADD_FAILURE() << "视频样本必须包含独立 alpha 通道。";
         return nullptr;
       }
       while (payload.bytesAvailable() > 0 && !context.hasException()) {
@@ -162,7 +174,8 @@ static std::shared_ptr<tgfx::Data> MakeVideoSizeSample(const SequenceHeader& hea
         auto nestedPayload = payload.readBytes(nestedTag.length);
         if (nestedTag.code == TagCode::VideoSequence) {
           std::unique_ptr<VideoSequence> sequence(ReadVideoSequence(&nestedPayload, hasAlpha));
-          if (context.hasException()) {
+          if (context.hasException() || sequence == nullptr) {
+            ADD_FAILURE() << "视频样本的 VideoSequence 无法解码。";
             return nullptr;
           }
           if (vertical) {
@@ -193,6 +206,7 @@ static std::shared_ptr<tgfx::Data> MakeVideoSizeSample(const SequenceHeader& hea
     }
   }
   if (context.hasException() || !modified) {
+    ADD_FAILURE() << "视频样本标签布局不符或缺少 VideoSequence。";
     return nullptr;
   }
   EncodeStream result(&context);
@@ -204,6 +218,7 @@ static std::shared_ptr<tgfx::Data> MakeVideoSizeSample(const SequenceHeader& hea
   result.writeBytes(&body);
   auto sample = result.release();
   if (context.hasException() || sample == nullptr) {
+    ADD_FAILURE() << "修改后的视频样本编码失败。";
     return nullptr;
   }
   return tgfx::Data::MakeWithCopy(sample->data(), sample->length());
@@ -267,38 +282,38 @@ PAG_TEST(PAGVideoSequenceTest, AcceptsBoundedNegativeOffset) {
 /**
  * 用例描述: 视频和位图资源内存计算使用 64 位乘法。
  */
-PAG_TEST_PRIVATE(PAGVideoSequenceTest, GraphicsMemoryUses64BitArithmetic) {
-  // clang-format off
-  PAG_PRIVATE_ACCESS(
-    VideoComposition video;
-    auto sequence = new VideoSequence();
-    sequence->width = 16384;
-    sequence->height = 16384;
-    sequence->alphaStartX = 1;
-    video.sequences.push_back(sequence);
-    std::vector<TimeRange> ranges = {{0, 0}};
-    std::unordered_map<void*, std::vector<TimeRange>*> timeRanges = {{&video, &ranges}};
-    std::vector<int64_t> memories(1);
-    int64_t graphicsMemory = 0;
-    MemoryCalculator::FillVideoGraphicsMemories(&video, timeRanges, memories, graphicsMemory);
-    EXPECT_EQ(graphicsMemory, 3221225472LL);
-    EXPECT_EQ(memories[0], 3221225472LL);
+PAG_TEST(PAGVideoSequenceTest, GraphicsMemoryUses64BitArithmetic) {
+  VideoComposition video;
+  video.duration = 1;
+  auto sequence = new VideoSequence();
+  sequence->width = 16384;
+  sequence->height = 16384;
+  sequence->alphaStartX = 1;
+  video.sequences.push_back(sequence);
+  auto videoLayer = PreComposeLayer::Wrap(&video);
+  std::vector<TimeRange> ranges = {{0, 0}};
+  std::unordered_map<void*, std::vector<TimeRange>*> timeRanges = {{&video, &ranges}};
+  std::unordered_map<void*, tgfx::Point> scales;
+  auto memories =
+      MemoryCalculator::GetRootLayerGraphicsMemoriesPreFrame(videoLayer.get(), scales, timeRanges);
+  EXPECT_EQ(memories, std::vector<int64_t>{3221225472LL});
 
-    BitmapComposition bitmap;
-    auto bitmapSequence = new BitmapSequence();
-    bitmapSequence->width = 32768;
-    bitmapSequence->height = 32768;
-    bitmap.sequences.push_back(bitmapSequence);
-    timeRanges = {{&bitmap, &ranges}};
-    std::unordered_map<void*, tgfx::Point> scales;
-    memories[0] = 0;
-    graphicsMemory = 0;
-    MemoryCalculator::FillBitmapGraphicsMemories(&bitmap, scales, timeRanges, memories,
-                                                graphicsMemory);
-    EXPECT_EQ(graphicsMemory, 4294967296LL);
-    EXPECT_EQ(memories[0], 4294967296LL);
-  )
-  // clang-format on
+  sequence->alphaStartX = 0;
+  memories =
+      MemoryCalculator::GetRootLayerGraphicsMemoriesPreFrame(videoLayer.get(), scales, timeRanges);
+  EXPECT_EQ(memories, std::vector<int64_t>{2147483648LL});
+
+  BitmapComposition bitmap;
+  bitmap.duration = 1;
+  auto bitmapSequence = new BitmapSequence();
+  bitmapSequence->width = 32768;
+  bitmapSequence->height = 32768;
+  bitmap.sequences.push_back(bitmapSequence);
+  auto bitmapLayer = PreComposeLayer::Wrap(&bitmap);
+  timeRanges = {{&bitmap, &ranges}};
+  memories =
+      MemoryCalculator::GetRootLayerGraphicsMemoriesPreFrame(bitmapLayer.get(), scales, timeRanges);
+  EXPECT_EQ(memories, std::vector<int64_t>{4294967296LL});
 }
 
 }  // namespace pag
