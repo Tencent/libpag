@@ -47,9 +47,9 @@ class GlyphRunRenderer {
   /**
    * Builds a TextBlob from a Text element's embedded GlyphRuns (pagx::GlyphRun), applying the
    * inverse matrix to convert from layout coordinates to Text local coordinates. Writes the
-   * resulting TextBlob and per-glyph anchors directly into text->glyphData. The stored actualText
-   * contains the characters of text->text that correspond to written non-zero glyphs, in run and
-   * glyph order.
+   * resulting TextBlob and per-glyph anchors directly into text->glyphData. Each written run stores
+   * the characters of text->text that correspond to its non-zero glyphs, so TextBlob::text()
+   * concatenates them in run and glyph order.
    *
    * Side effect: lazily caches a built tgfx::Typeface on each referenced pagx::Font node, so
    * concurrent calls touching overlapping Font nodes are not safe; callers must serialize per
@@ -59,10 +59,11 @@ class GlyphRunRenderer {
 
   /**
    * Builds a TextBlob from runtime layout glyph runs (TextLayoutGlyphRun), applying the inverse
-   * matrix to convert from layout coordinates to Text local coordinates. Concatenates the
-   * actualText of the written runs onto the TextBlob.
+   * matrix to convert from layout coordinates to Text local coordinates. Each written run stores
+   * its own actualText on the corresponding GlyphRun.
    *
-   * @param actualText Fallback text stored on the TextBlob when no written run carries actualText.
+   * @param actualText Fallback text assigned to the first written run when no written run carries
+   * actualText.
    */
   static std::shared_ptr<tgfx::TextBlob> BuildTextBlobFromLayoutRuns(
       const std::vector<TextLayoutGlyphRun>& runs, const tgfx::Matrix& inverseMatrix,

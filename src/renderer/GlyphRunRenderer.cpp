@@ -87,7 +87,7 @@ static GlyphPositionMode PromoteMode(GlyphPositionMode a, GlyphPositionMode b) {
 static void WriteGlyphsWithMode(tgfx::TextBlobBuilder& builder, const tgfx::Font& font,
                                 const tgfx::GlyphID* glyphs, size_t count,
                                 const std::vector<tgfx::Matrix>& glyphMatrices,
-                                GlyphPositionMode mode) {
+                                GlyphPositionMode mode, const std::string& actualText) {
   if (mode == GlyphPositionMode::Matrix) {
     auto& buffer = builder.allocRunMatrix(font, count);
     memcpy(buffer.glyphs, glyphs, count * sizeof(tgfx::GlyphID));
@@ -101,6 +101,7 @@ static void WriteGlyphsWithMode(tgfx::TextBlobBuilder& builder, const tgfx::Font
       buffer.positions[offset + 4] = m.getScaleY();
       buffer.positions[offset + 5] = m.getTranslateY();
     }
+    buffer.text->assign(actualText);
   } else if (mode == GlyphPositionMode::RSXform) {
     auto& buffer = builder.allocRunRSXform(font, count);
     memcpy(buffer.glyphs, glyphs, count * sizeof(tgfx::GlyphID));
@@ -110,6 +111,7 @@ static void WriteGlyphsWithMode(tgfx::TextBlobBuilder& builder, const tgfx::Font
       xforms[i] =
           tgfx::RSXform::Make(m.getScaleX(), m.getSkewY(), m.getTranslateX(), m.getTranslateY());
     }
+    buffer.text->assign(actualText);
   } else {
     auto& buffer = builder.allocRunPos(font, count);
     memcpy(buffer.glyphs, glyphs, count * sizeof(tgfx::GlyphID));
@@ -118,6 +120,7 @@ static void WriteGlyphsWithMode(tgfx::TextBlobBuilder& builder, const tgfx::Font
       positions[i] =
           tgfx::Point::Make(glyphMatrices[i].getTranslateX(), glyphMatrices[i].getTranslateY());
     }
+    buffer.text->assign(actualText);
   }
 }
 
@@ -205,7 +208,6 @@ void GlyphRunRenderer::BuildTextBlob(Text* text, const tgfx::Matrix& inverseMatr
   std::vector<UTF8Codepoint> codepoints = {};
   ParseUTF8Codepoints(text->text, &codepoints);
   size_t codepointIndex = 0;
-  std::string actualText = {};
 
   for (const auto& run : text->glyphRuns) {
     if (run == nullptr || run->glyphs.empty()) {
@@ -225,13 +227,14 @@ void GlyphRunRenderer::BuildTextBlob(Text* text, const tgfx::Matrix& inverseMatr
     font.setFauxBold(text->fauxBold);
     font.setFauxItalic(text->fauxItalic);
     size_t count = run->glyphs.size();
+    std::string runText = {};
 
     for (size_t i = 0; i < count; i++) {
       if (codepointIndex >= codepoints.size()) {
         break;
       }
       if (run->glyphs[i] != 0) {
-        actualText.append(codepoints[codepointIndex].data, codepoints[codepointIndex].length);
+        runText.append(codepoints[codepointIndex].data, codepoints[codepointIndex].length);
       }
       codepointIndex++;
     }
@@ -317,10 +320,9 @@ void GlyphRunRenderer::BuildTextBlob(Text* text, const tgfx::Matrix& inverseMatr
     }
 
     // Step 3: Write glyphs into the TextBlob with the determined mode.
-    WriteGlyphsWithMode(builder, font, run->glyphs.data(), count, glyphMatrices, mode);
+    WriteGlyphsWithMode(builder, font, run->glyphs.data(), count, glyphMatrices, mode, runText);
   }
 
-  builder.setActualText(actualText);
   text->glyphData->textBlob = builder.build();
   text->glyphData->anchors = std::move(anchors);
 }
@@ -329,8 +331,20 @@ std::shared_ptr<tgfx::TextBlob> GlyphRunRenderer::BuildTextBlobFromLayoutRuns(
     const std::vector<TextLayoutGlyphRun>& runs, const tgfx::Matrix& inverseMatrix,
     const std::string& actualText) {
   tgfx::TextBlobBuilder builder = {};
-  std::string layoutActualText = {};
-  bool hasActualText = false;
+  bool hasRunActualText = false;
+  for (const auto& run : runs) {
+    if (run.glyphs.empty() || run.font.getTypeface() == nullptr) {
+      continue;
+    }
+    if (run.positions.size() < run.glyphs.size()) {
+      continue;
+    }
+    if (!run.actualText.empty()) {
+      hasRunActualText = true;
+      break;
+    }
+  }
+  bool useFallbackText = !hasRunActualText;
 
   for (auto& run : runs) {
     if (run.glyphs.empty() || run.font.getTypeface() == nullptr) {
@@ -367,14 +381,14 @@ std::shared_ptr<tgfx::TextBlob> GlyphRunRenderer::BuildTextBlobFromLayoutRuns(
     }
 
     // Step 3: Write glyphs into the TextBlob with the determined mode.
-    WriteGlyphsWithMode(builder, run.font, run.glyphs.data(), count, glyphMatrices, mode);
-    if (!run.actualText.empty()) {
-      hasActualText = true;
+    std::string runText = run.actualText;
+    if (useFallbackText) {
+      runText = actualText;
+      useFallbackText = false;
     }
-    layoutActualText += run.actualText;
+    WriteGlyphsWithMode(builder, run.font, run.glyphs.data(), count, glyphMatrices, mode, runText);
   }
 
-  builder.setActualText(hasActualText ? layoutActualText : actualText);
   return builder.build();
 }
 
