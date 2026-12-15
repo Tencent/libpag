@@ -20,8 +20,13 @@ snapshot.js (Chromium)  ->  pagx import  ->  pagx render  ->  与 Chromium 基�
 |------|------|------|------|
 | `cases/` | 单特性 importer 语料 | 187 个 `.html` | 每个文件隔离一个 HTML/CSS 特性，便于把回归定位到具体构造。含 `manifest.csv`、`coverage.md`、`README.md`（详见 [cases/README.md](cases/README.md)）。 |
 | `corpus/cli/` | pagx CLI / 导出往返语料 | 276 个 `.html` + 必要图片/字体 | 按 `cli/ layout/ pagx_to_html/ spec/ text/` 分类，多为 `HTMLExporter` 产物，用于往返保真。 |
+| `html_to_ui/` | 整页 UI 示例 | 16 个 `.html` | `ui` 语料覆盖中英文字体、图集、表格、SVG、深层堆叠和移动端布局。页面内嵌图片和字体，评测默认启用 `--embed-fonts`。 |
 | `corpus/websites/` | 真实网页手写快照 | 26 个 `.html` | 移动端页面的静态化版本，图片/字体一律运行时按需从 CDN 拉取，不入库。 |
 | `corpus/generated/` | 多模型生成的演示/技术页 | 162 个 `.html` | 按模型分子目录（`case/`、`glm5.1/`、`ima-*`、`tech-*`），多使用 Tailwind CDN + web 字体。 |
+
+使用 `test/run_html_eval.sh ui` 可单独检查整页导入。脚本把随页面提供的字体嵌入 PAGX，
+以便 Chromium 和原生渲染器使用相同的字体资源。页面资源可离线读取，首次安装评测工具和
+浏览器仍可能需要联网。`html-ui` 使用与 `cases` 相同的均值容忍值。
 
 ### 语料源码与必要资源
 
@@ -63,8 +68,8 @@ git lfs pull
 
 ```bash
 cmake -G Ninja -DPAG_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Debug -B cmake-build-debug
-cmake --build cmake-build-debug --target pagx      # 产出 cmake-build-debug/pagx
-cmake --build cmake-build-debug --target HTMLTest  # 对四套语料整链评测并出报告
+cmake --build cmake-build-debug --target pagx-cli  # 产出 cmake-build-debug/pagx
+cmake --build cmake-build-debug --target HTMLTest  # 对五套语料整链评测并出报告
 ```
 
 `HTMLTest` 会依赖并先构建 `pagx-cli`，然后调用 [`test/run_html_eval.sh`](../../test/run_html_eval.sh)。
@@ -72,10 +77,10 @@ cmake --build cmake-build-debug --target HTMLTest  # 对四套语料整链评测
 ### 方式二：直接跑驱动脚本
 
 ```bash
-# 全部四套语料
+# 全部五套语料
 test/run_html_eval.sh
 
-# 只跑指定语料（cases / cli / websites / generated 任意组合）
+# 只跑指定语料（cases / cli / ui / websites / generated 任意组合）
 test/run_html_eval.sh cases cli
 
 # 指定 pagx 路径 / 透传额外 run.sh 参数
@@ -104,10 +109,10 @@ CONCURRENCY=8 BROWSER_ENGINE=puppeteer test/run_html_eval.sh
 - 均值持平或改善 → PASS
 - 任一语料 FAIL，脚本整体返回非零
 
-`baseline.json` 结构为 `corpora.<label>`（`label` 即 `html-cases` / `html-cli` /
+`baseline.json` 结构为 `corpora.<label>`（`label` 即 `html-cases` / `html-cli` / `html-ui` /
 `html-websites` / `html-generated`），每套记录 `ssimMean` / `pdMean` / `rgbMean` 三个均值
 和一个可选的 `tolerance`。`websites` / `generated` 联网拉取 CDN 资源、天然更抖，默认给了
-更宽松的容忍值（`ssim 0.05 / pd 0.05 / rgb 5.0`），`cases` / `cli` 为 `ssim 0.02 / pd 0.02
+更宽松的容忍值（`ssim 0.05 / pd 0.05 / rgb 5.0`），`cases` / `cli` / `ui` 为 `ssim 0.02 / pd 0.02
 / rgb 2.0`。若某套语料的均值为 `null`（尚未 seed），则该套**只出报告、不参与门禁**。
 
 ### 更新基准
@@ -121,15 +126,15 @@ HTML_EVAL_UPDATE_BASELINE=1 cmake --build cmake-build-debug --target HTMLTest
 HTML_EVAL_UPDATE_BASELINE=1 test/run_html_eval.sh
 ```
 
-`--update-baseline` 只在**本次所有语料都成功**时才会改写 `baseline.json`（部分语料失败时
-拒绝写入，避免丢掉缺失语料的基准）；它会保留你手工调过的 `tolerance`，只覆盖三个均值。
+`--update-baseline` 只在本次所选语料全部成功且报告完整时更新 `baseline.json`。
+更新指定语料会保留其他语料的记录和原有容忍值。用 `--only` 筛选部分页面时不能更新均值。
 更新后请把 `baseline.json` 的变更一并提交，并在 PR/commit 说明保真度变化的原因。
 
 也可用 `HTML_BASELINE=/path/to/baseline.json` 指向其他基准文件。
 
 ### 方式三：直接用底层 eval（单套语料、灵活调参）
 
-驱动脚本对每套语料就是以下形式调用（仅语料目录不同），`pagx` 路径通过 `PAGX_BIN`
+驱动脚本对每套语料使用以下调用形式，`ui` 额外传入 `--embed-fonts`，`pagx` 路径通过 `PAGX_BIN`
 环境变量传入：
 
 ```bash
@@ -154,12 +159,12 @@ open out/html-cases/index.html
 | `--skip-existing` | 复用已生成的 PNG，仅重算指标 |
 
 > `pagx` 二进制通过 `PAGX_BIN` 环境变量传入（驱动脚本会导出；默认 `cmake-build-debug/pagx`），
-> 因此每套语料的调用与裸 `eval/run.sh` 完全对齐，仅语料目录不同。若真实网页/生成页需要
+> 单独复现 `ui` 的底层调用时应加上 `--embed-fonts`。若真实网页或生成页需要
 > 联网拉取字体与图片，用 `EVAL_EXTRA_ARGS="--download-fonts --download-images"` 传入。
 
 ## 输出与指标
 
-输出位于 `tools/html-snapshot/eval/out/html-<corpus>/`（`<corpus>` 为 `cases`/`cli`/`websites`/`generated`）：
+输出位于 `tools/html-snapshot/eval/out/html-<corpus>/`（`<corpus>` 为 `cases`/`cli`/`ui`/`websites`/`generated`）：
 
 - `report.md` —— 顶部是语料级均值汇总，下面是逐例明细表。
 - `report.csv` —— 机器可读的逐例数据。
@@ -176,7 +181,7 @@ open out/html-cases/index.html
 ```bash
 node tools/html-snapshot/eval/summary.js --out tools/html-snapshot/eval/out \
      --baseline resources/html/baseline.json \
-     html-cases html-cli html-websites html-generated
+     html-cases html-cli html-ui html-websites html-generated
 ```
 
 指标含义（`ssim` / `pixelDiffRatio` / `meanRgbDelta` / `flex*` / `importerWarnings` 等）详见

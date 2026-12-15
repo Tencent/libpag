@@ -1,6 +1,6 @@
 {
   "_comment": "Corpus-level mean baseline for HTMLTest. Update only via a trusted run: HTML_EVAL_UPDATE_BASELINE=1 test/run_html_eval.sh. Do not hand-edit means.",
-  "updatedAt": "2026-07-24T08:30:05.822Z",
+  "updatedAt": "2026-12-15T07:28:28.022Z",
   "corpora": {
     "html-cases": {
       "ssimMean": 0.8705,
@@ -45,6 +45,12 @@
         "pd": 0.05,
         "rgb": 5
       }
+    },
+    "html-ui": {
+      "ssimMean": 0.9117,
+      "pdMean": 0.0206,
+      "rgbMean": 4.31,
+      "cases": 16
     }
   }
 }

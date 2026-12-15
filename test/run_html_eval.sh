@@ -23,6 +23,7 @@
 # Usage:
 #   test/run_html_eval.sh                 # all corpora
 #   test/run_html_eval.sh cases cli       # only the named corpora
+#   test/run_html_eval.sh ui              # full UI pages with embedded fonts
 #   PAGX_BIN=/path/to/pagx test/run_html_eval.sh
 #   EVAL_EXTRA_ARGS="--only bilibili" test/run_html_eval.sh websites
 #   CONCURRENCY=8 BROWSER_ENGINE=puppeteer test/run_html_eval.sh
@@ -51,6 +52,7 @@ corpus_dir() {
   case "$1" in
     cases)     echo "cases" ;;
     cli)       echo "corpus/cli" ;;
+    ui)        echo "html_to_ui" ;;
     websites)  echo "corpus/websites" ;;
     generated) echo "corpus/generated" ;;
     *)         echo "" ;;
@@ -58,7 +60,7 @@ corpus_dir() {
 }
 
 # Single source of truth for the corpus set; the error hint derives from it.
-DEFAULT_CORPORA=(cases cli websites generated)
+DEFAULT_CORPORA=(cases cli ui websites generated)
 ALL_CORPORA="${DEFAULT_CORPORA[*]}"
 if [ "$#" -gt 0 ]; then
   CORPORA=("$@")
@@ -79,6 +81,12 @@ export PAGX_BIN
 
 if ! command -v node >/dev/null 2>&1; then
   echo "run_html_eval: node is required but was not found on PATH" >&2
+  exit 1
+fi
+
+# A case filter selects a sample, which cannot establish a corpus mean.
+if [ "$HTML_EVAL_UPDATE_BASELINE" = 1 ] && [[ "$EVAL_EXTRA_ARGS" =~ (^|[[:space:]])--only([[:space:]]|$) ]]; then
+  echo "run_html_eval: cannot update corpus means with --only" >&2
   exit 1
 fi
 
@@ -160,9 +168,15 @@ for name in "${CORPORA[@]}"; do
   rm -f "$out/report.csv" "$out/report.md" "$out/index.html"
   # Aligned with: run.sh --recursive --corpus <dir> --label <name> \
   #                       --concurrency 16 --browser-engine playwright
+  # UI pages exercise inlined @font-face data. Use the captured faces on both sides of
+  # the comparison so local font substitutions do not determine the measured fidelity.
+  corpus_args=""
+  if [ "$name" = ui ]; then
+    corpus_args="--embed-fonts"
+  fi
   # shellcheck disable=SC2086
   if "$EVAL" --recursive --corpus "$dir" --label "$label" \
-             --concurrency "$CONCURRENCY" --browser-engine "$BROWSER_ENGINE" $EVAL_EXTRA_ARGS; then
+             --concurrency "$CONCURRENCY" --browser-engine "$BROWSER_ENGINE" $corpus_args $EVAL_EXTRA_ARGS; then
     if [ -f "$out/report.csv" ] && [ -f "$out/report.md" ] && [ -f "$out/index.html" ]; then
       REPORTS+=("$out")
       LABELS+=("$label")
