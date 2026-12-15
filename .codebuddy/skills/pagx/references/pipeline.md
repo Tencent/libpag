@@ -155,7 +155,30 @@ combined with a positional/`--input` source, `--output-name`, `-o`/`--output`, o
 `--skip-existing` reuses a complete artifact set recorded in `<base>.import.json` only when its
 source, native binary, options and recorded artifact stamps still match; an existing PAGX alone
 is insufficient. `--dry-run` lists planned work without starting the browser or creating outputs.
-Both options are batch-only.
+
+### Import a ZIP website
+
+An archive with one HTML page accepts `pagx import single-page.zip -o page.pagx`.
+For a site packaged under `site/`, check the plan before exporting all pages.
+
+```bash
+pagx import website.zip --html-root site --output-dir out --dry-run
+pagx import website.zip --html-root site --output-dir out --skip-existing
+```
+
+By default the ZIP root is served as `/`. The importer visits every `.html` and `.htm`
+under the selected root, including unlinked pages. Multiple pages require `--output-dir`.
+For example, `site/news/index.htm` produces `out/news/index.htm.pagx` with the root above.
+Check `out/import-manifest.json` for partial results, failed pages and diagnostics.
+The dry run checks the archive index without extracting it or starting Chromium.
+
+The browser can access only the packaged origin by default. Repeat
+`--html-allow-origin https://cdn.example.com` for each required HTTP(S) resource origin.
+Redirect destinations need their own allowance. Enabling any remote origin disables
+`--skip-existing`. Otherwise the archive bytes, root, page, options and runtime must
+match a complete previous export. Keep ZIP imports separate from `--html-scenario`,
+`--html-batch`, `--output-name` and `--html-no-snapshot`.
+
 
 `--preview` assembles the current run's successfully rendered PNGs into contact sheets; it does
 not replay the source. Ordinary and scenario sheets use `<base>.preview/sheet-NNN.png`; batches

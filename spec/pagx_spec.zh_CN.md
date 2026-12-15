@@ -640,7 +640,7 @@ PAGX 文档采用层级结构组织内容：
 | `layout` | LayoutMode | none | 子图层容器布局模式 |
 | `gap` | float | 0 | 相邻子 Layer 之间的间距 |
 | `flex` | float | 0 | 主轴弹性权重。子元素无显式主轴尺寸时：`flex=0`（默认）使用内容测量尺寸；`flex>0` 按权重按比例分配剩余空间。设置了显式 `width`/`height` 时忽略此属性 |
-| `padding` | float 或 "t,r,b,l" | 0 | 内缩布局内容区域和所有内容（VectorElements 和子 Layers）的约束参考系。支持单值（四边均匀）、两值（垂直,水平）、四值（上,右,下,左），与 CSS shorthand 一致 |
+| `padding` | float 或 "t,r,b,l" | 0 | 内缩布局内容区域，并设置矢量内容和子 Layer 的默认约束参考系。支持单值（四边均匀）、两值（垂直,水平）、四值（上,右,下,左），与 CSS shorthand 一致 |
 | `alignment` | Alignment | stretch | 交叉轴对齐方式 |
 | `arrangement` | Arrangement | start | 主轴排布方式 |
 | `includeInLayout` | bool | true | 是否参与父容器的布局排列，设为 false 时脱离布局流 |
@@ -687,21 +687,30 @@ PAGX 文档采用层级结构组织内容：
 
 内容区域为 `width × height` 减去各边 `padding`。
 
+#### 独立的布局参考区域
+
+| Layer 属性 | 默认值 | 作用 |
+|-----------|--------|------|
+| `contentsPadding` | 本 Layer 的 `padding` | 设置本 Layer 矢量内容的参考区域，子 Layer 的布局仍使用 `padding`。 |
+| `referencePadding` | 父 Layer 的 `padding` | 设置本 Layer 的约束和百分比尺寸相对于父 Layer 使用的内边距。参与 flex 排列的子 Layer 忽略此属性。 |
+
+两个属性都支持与 `padding` 相同的单值、双值和四值写法。显式指定的值替换对应的默认内边距。测量时每个参考区域只计入一次内边距，父容器尺寸变化后，百分比尺寸和右侧、底部约束随各自的参考区域重新计算。
+
 #### 背景填充与 Padding
 
-由于 `padding` 会内缩所有内容的约束参考系，在有 padding 的 Layer 中使用 `width="100%" height="100%"` 的背景 Rectangle 只会填满内缩后的区域。如果背景需要铺满整个 Layer，应使用双层结构：外层放置背景，内层承载 `padding`：
+在同一个 Layer 上设置 `padding="16"` 和 `contentsPadding="0"`，背景矩形就能铺满整个 Layer，子 Layer 仍在内缩 16 的区域中排列。
 
 ```xml
-<Layer width="300" height="200">
+<Layer width="300" height="200" layout="horizontal" gap="8"
+       padding="16" contentsPadding="0">
   <Rectangle width="100%" height="100%" roundness="12"/>
   <Fill color="#FFF"/>
-  <Layer width="100%" height="100%" layout="horizontal" gap="8" padding="16">
-    <!-- 内容 -->
-  </Layer>
+  <Layer width="100" height="100%"/>
+  <Layer width="160" height="100%"/>
 </Layer>
 ```
 
-内层容器的选择：需要容器布局（`layout`、`gap`、`alignment`、`arrangement`）时使用 `Layer`；仅需 `padding` 内缩 VectorElements 时使用更轻量的 `Group`。
+若同一 Layer 中的部分矢量内容需要单独的内缩区域和绘制范围，可将这些内容放入带 `padding` 的 Group。需要独立裁剪或效果时可使用子 Layer。
 
 对内容测量的容器（未显式设置 `width`/`height`），padding 会加到测量值上，例如一个包裹 100×50 Rectangle 且 `padding="20"` 的 Group 测量尺寸为 140×90。
 

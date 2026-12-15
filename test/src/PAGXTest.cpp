@@ -12548,8 +12548,8 @@ PAGX_TEST(PAGXTest, LayerTranslationWriteUsesDecomposedTranslationUnderPerspecti
 }
 
 /**
- * Test case: the constraint layout position stays outside the local transform. Authored x / y add
- * to it, and a matrix3D write replaces only the local transform.
+ * Verify that vector contents, flex children and absolute children keep their independent
+ * padding reference frames through parent resizing and XML serialization.
  */
 PAGX_TEST(PAGXTest, LayerIndependentLayoutFramesSurviveResizeAndSerialization) {
   auto doc = pagx::PAGXImporter::FromXML(R"XML(<pagx width="400" height="240">
@@ -12614,6 +12614,10 @@ PAGX_TEST(PAGXTest, LayerIndependentFramesMeasureIntrinsicContentOnce) {
   }
 }
 
+/**
+ * Test case: the constraint layout position stays outside the local transform. Authored x / y add
+ * to it, and a matrix3D write replaces only the local transform.
+ */
 PAGX_TEST(PAGXTest, LayerLayoutPositionStaysOutsideLocalTransform) {
   auto doc = pagx::PAGXDocument::Make(200, 100);
   auto* parent = doc->makeNode<pagx::Layer>("parent");

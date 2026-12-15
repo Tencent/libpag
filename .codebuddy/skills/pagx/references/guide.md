@@ -153,24 +153,22 @@ pagx (required: width, height)
 **Layer arrangement = CSS Flexbox.** Never fall back to constraint positioning when the
 layout is expressible as nested flex containers.
 
-`padding` works on **all Layers, Groups, and TextBoxes** — it insets the layout content
-area and the constraint reference frame for all contents. This means `left="0" top="0"`
-inside a padded container resolves to the padding inner edge, not the Layer edge.
+`padding` insets the layout area on Layers, Groups, and TextBoxes. By default,
+`left="0" top="0"` resolves to the inner edge of the padding.
 
-**Nested container structure**: When a container needs both edge-to-edge elements
-(background fills, dividers, borders that span the full bounds) and padded content, split
-them across an outer and inner container. The outer container holds edge elements without
-padding; the inner container carries `padding` for content. Either container can be a
-Layer or Group — use Layer when it needs `layout` or child Layers, use Group otherwise.
+A Layer can give its vector contents a separate reference rectangle. Set
+`contentsPadding="0"` for an edge-to-edge background while the child Layers
+use `padding`. A child outside flex flow can use `referencePadding` to override
+the parent padding for its own constraints and percentage sizes. Both overrides
+accept the same one, two or four values as `padding`. Each replaces the default
+inset for its reference rectangle.
 
 ```xml
-<!-- Outer: background (no padding). Inner: padded layout content. -->
-<Layer>
+<Layer width="300" height="200" layout="vertical" gap="8" padding="16" contentsPadding="0">
   <Rectangle width="100%" height="100%" roundness="12"/>
   <Fill color="#FFF"/>
-  <Layer width="100%" height="100%" layout="vertical" gap="8" padding="16">
-    <!-- content here -->
-  </Layer>
+  <Layer width="100%" height="40"/>
+  <Layer width="100%" height="20"/>
 </Layer>
 
 <!-- Button: outer background, inner Group for padded text -->
@@ -191,7 +189,7 @@ Layer or Group — use Layer when it needs `layout` or child Layers, use Group o
 | `flex-direction` | `layout` | `row` → `horizontal`, `column` → `vertical` |
 | `flex` / `flex-grow` | `flex` | Same semantics |
 | `gap` | `gap` | Same semantics |
-| `padding` | `padding` | Insets all content constraints. Same shorthand (`"20"`, `"10,20"`, `"10,20,10,20"`) |
+| `padding` | `padding` | Sets the default insets for content constraints. Same shorthand (`"20"`, `"10,20"`, `"10,20,10,20"`) |
 | `align-items` | `alignment` | `stretch`/`flex-start`/`center`/`flex-end` → `stretch`/`start`/`center`/`end` |
 | `justify-content` | `arrangement` | `flex-start`/`center`/... → `start`/`center`/`end`/`spaceBetween`/`spaceEvenly`/`spaceAround` |
 
@@ -823,27 +821,16 @@ finalizing any PAGX output, verify that none of these anti-patterns appear in yo
   </Layer>
   ```
 
-- **NEVER** put `padding` on a Layer that also has stretch-fill background VectorElements
-  (`width="100%" height="100%"`) — `padding` insets the constraint reference
-  frame for **all contents** including VectorElements, so the background shrinks away from
-  the Layer edges instead of filling them. MUST use nested container structure: outer Layer
-  for edge-to-edge background (no padding), inner Layer for padded content layout.
+- **Check which padding applies to a background.** A 100% Rectangle uses the
+  Layer's `padding` by default. Set `contentsPadding="0"` to fill the Layer
+  while keeping its child layout inset. Use a nested Group for a separate
+  vector paint scope or a child Layer for independent clipping or effects.
 
   ```xml
-  <!-- ❌ padding shrinks the Rectangle — background has 12px gap around all edges -->
-  <Layer layout="vertical" gap="8" padding="12">
+  <Layer width="320" height="80" layout="vertical" padding="12" contentsPadding="0">
     <Rectangle width="100%" height="100%" roundness="8"/>
     <Fill color="#F8F9FA"/>
-    <!-- content starts at same offset as background — no visual padding -->
-  </Layer>
-
-  <!-- ✅ Outer holds background, inner carries padding -->
-  <Layer>
-    <Rectangle width="100%" height="100%" roundness="8"/>
-    <Fill color="#F8F9FA"/>
-    <Layer width="100%" height="100%" layout="vertical" gap="8" padding="12">
-      <!-- content has 12px visual padding inside the background -->
-    </Layer>
+    <Layer width="100%" height="56"/>
   </Layer>
   ```
 
