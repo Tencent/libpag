@@ -1454,11 +1454,7 @@ class PAG_API PAGPlayer {
   void setMatrix(const Matrix& matrix);
 
   /**
-   * Returns the composition duration in microseconds without waiting for rendering. Concurrent
-   * queries read the last published duration. Replacing the composition publishes once after the
-   * replacement completes, so a query may see the old or new duration but not an intermediate one.
-   * Completed timeline edits are reflected without requiring a flush. Returns 0 if no root
-   * composition is attached.
+   * The duration of composition in microseconds.
    */
   int64_t duration();
 
