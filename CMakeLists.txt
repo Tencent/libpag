@@ -1387,6 +1387,8 @@ if (PAG_BUILD_TESTS)
         list(APPEND PAG_TEST_COMPILE_OPTIONS /clang:-fno-access-control)
         list(APPEND PAG_TEST_DEFINES PAG_TEST_ACCESS_PRIVATE)
     elseif (MSVC)
+        # Large GoogleTest translation units can exceed the default COFF section limit (C1128).
+        list(APPEND PAG_TEST_COMPILE_OPTIONS /bigobj)
         # MSVC cannot disable access control. Tests that inspect private members are compiled
         # out through PAG_TEST_PRIVATE / PAG_PRIVATE_ACCESS, matching tgfx's test setup.
         message(STATUS "MSVC cannot disable access control; private-access tests are disabled.")
