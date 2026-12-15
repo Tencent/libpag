@@ -36,6 +36,42 @@
 
 namespace pag {
 
+static void SubmitRecording(tgfx::Context* context, std::unique_ptr<tgfx::Recording> recording,
+                            BackendSemaphore* signalSemaphore) {
+  tgfx::BackendSemaphore semaphore = {};
+  // PAG's public BackendSemaphore currently exposes only OpenGL sync objects. Request a native
+  // signal only on OpenGL so backends that PAG cannot forward or release do not transfer ownership
+  // of an unreachable native semaphore.
+  auto* requestedSemaphore =
+      signalSemaphore != nullptr && context->backend() == tgfx::Backend::OpenGL ? &semaphore
+                                                                                : nullptr;
+  auto submitted = context->submit(std::move(recording), false, requestedSemaphore);
+  if (requestedSemaphore == nullptr || !submitted) {
+    return;
+  }
+  // The context assigns a semaphore only when the target batch was submitted and its signal was
+  // encoded. Every tgfx backend enum is listed explicitly so adding a new backend without handling
+  // it here fails -Wswitch at compile time instead of silently dropping the semaphore.
+  switch (semaphore.backend()) {
+    case tgfx::Backend::OpenGL: {
+      tgfx::GLSyncInfo glInfo = {};
+      if (semaphore.getGLSync(&glInfo)) {
+        signalSemaphore->initGL(glInfo.sync);
+      }
+      break;
+    }
+    case tgfx::Backend::Metal:
+    case tgfx::Backend::WebGPU:
+    case tgfx::Backend::Vulkan:
+    case tgfx::Backend::D3D12:
+      // These backends have no public PAG BackendSemaphore ABI.
+      break;
+    case tgfx::Backend::Unknown:
+      // The context submitted the batch without producing a usable signal.
+      break;
+  }
+}
+
 static ReadbackStatus ToPAGReadbackStatus(tgfx::ReadbackStatus status) {
   switch (status) {
     case tgfx::ReadbackStatus::Ready:
@@ -174,8 +210,15 @@ bool PAGSurface::clearAll() {
   contentVersion = 0;  // 清空画布后 contentVersion 还原为初始值 0.
   auto canvas = surface->getCanvas();
   canvas->clear();
-  context->flush();
+  context->flushAndSubmit();
   drawable->setTimeStamp(0);
+  if (!drawable->preparePresent(context)) {
+    unlockContext();
+    return false;
+  }
+  if (drawable->needsPresentationCopy()) {
+    context->flushAndSubmit();
+  }
   drawable->present(context);
   unlockContext();
   return true;
@@ -326,7 +369,6 @@ bool PAGSurface::draw(RenderCache* cache, std::shared_ptr<Graphic> graphic,
     unlockContext();
     return false;
   }
-  contentVersion = cache->getContentVersion();
   cache->clearSequenceCacheInvalidation();
   cache->attachToContext(context);
   auto canvas = surface->getCanvas();
@@ -334,42 +376,29 @@ bool PAGSurface::draw(RenderCache* cache, std::shared_ptr<Graphic> graphic,
     canvas->clear();
   }
   onDraw(graphic, surface, cache);
+  auto needsPresentationCopy = drawable->needsPresentationCopy();
   auto recording = context->flush();
-  tgfx::BackendSemaphore semaphore = {};
-  // PAG's public BackendSemaphore currently exposes only OpenGL sync objects. Request a native
-  // signal only on OpenGL so backends that PAG cannot forward or release do not transfer ownership
-  // of an unreachable native semaphore.
-  auto* requestedSemaphore =
-      signalSemaphore != nullptr && context->backend() == tgfx::Backend::OpenGL ? &semaphore
-                                                                                : nullptr;
   cache->detachFromContext();
-  auto submitted = context->submit(std::move(recording), false, requestedSemaphore);
-  if (requestedSemaphore != nullptr && submitted) {
-    // The context assigns a semaphore only when the target batch was submitted and its signal was
-    // encoded. Every tgfx backend enum is listed explicitly so adding a new backend without
-    // handling it here fails -Wswitch at compile time instead of silently dropping the semaphore.
-    switch (semaphore.backend()) {
-      case tgfx::Backend::OpenGL: {
-        tgfx::GLSyncInfo glInfo = {};
-        if (semaphore.getGLSync(&glInfo)) {
-          signalSemaphore->initGL(glInfo.sync);
-        }
-        break;
-      }
-      case tgfx::Backend::Metal:
-      case tgfx::Backend::WebGPU:
-      case tgfx::Backend::Vulkan:
-      case tgfx::Backend::D3D12:
-        // These backends have no public PAG BackendSemaphore ABI.
-        break;
-      case tgfx::Backend::Unknown:
-        // The context submitted the batch without producing a usable signal.
-        break;
-    }
+  SubmitRecording(context, std::move(recording), needsPresentationCopy ? nullptr : signalSemaphore);
+  cache->checkSequenceDecodeFailure();
+  if (cache->hasSequenceFramePending() || cache->hasSequenceFrameUnavailable() ||
+      (cache->requiresStrictSequencePublication() && cache->hasSequenceDecodeFailure())) {
+    unlockContext();
+    return false;
   }
-  cache->prepareNextFrame();
   drawable->setTimeStamp(pagPlayer->getTimeStampInternal());
+  if (!drawable->preparePresent(context)) {
+    contentVersion = 0;
+    unlockContext();
+    return false;
+  }
+  if (needsPresentationCopy) {
+    // Create the caller-owned semaphore only for an accepted window-copy submission.
+    SubmitRecording(context, context->flush(), signalSemaphore);
+  }
+  contentVersion = cache->getContentVersion();
   drawable->present(context);
+  cache->prepareNextFrame();
   unlockContext();
   return true;
 }
