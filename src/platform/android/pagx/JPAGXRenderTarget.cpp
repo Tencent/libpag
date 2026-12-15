@@ -26,6 +26,8 @@
 #include "base/utils/Log.h"
 #include "pagx/PAGAnimation.h"
 #include "pagx/PAGDisplayOptions.h"
+#include "pagx/runtime/OffscreenDrawable.h"
+#include "rendering/gpu/Devices.h"
 #include "tgfx/gpu/Context.h"
 #include "tgfx/gpu/GPU.h"
 #include "tgfx/gpu/opengl/egl/EGLDevice.h"
@@ -130,10 +132,17 @@ void ApplyDisplay(pagx::PAGXRenderTargetHandle* handle) {
 
 /**
  * Renders the scene into an offscreen surface of the given size and returns the pixels as an
- * android.graphics.Bitmap, or nullptr when rendering fails.
+ * android.graphics.Bitmap, or nullptr when rendering fails. The offscreen surface is kept on the
+ * target, because building one per snapshot creates a new GPU device and context each time, which
+ * leaves the caches of the scene pointing at a context that no longer exists.
  */
-jobject SnapshotScene(JNIEnv* env, const std::shared_ptr<PAGScene>& scene, int width, int height) {
-  auto surface = PAGSurface::MakeOffscreen(width, height);
+jobject SnapshotScene(JNIEnv* env, PAGXRenderTargetHandle* handle, int width, int height) {
+  auto scene = handle->scene;
+  if (handle->snapshotDevice == nullptr) {
+    handle->snapshotDevice = pag::Devices::MakeDefault();
+  }
+  auto surface =
+      PAGSurface::MakeFrom(OffscreenDrawable::Make(handle->snapshotDevice, width, height));
   if (surface == nullptr) {
     return nullptr;
   }
@@ -453,7 +462,7 @@ PAG_API jobject JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeSnapshot(JNI
     return nullptr;
   }
   pagx::ApplyDisplay(handle);
-  return pagx::SnapshotScene(env, handle->scene, width, height);
+  return pagx::SnapshotScene(env, handle, width, height);
 }
 
 PAG_API jobject JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeSnapshotWithDisplay(
@@ -472,7 +481,7 @@ PAG_API jobject JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeSnapshotWith
   auto previousMode = options->getRenderMode();
   options->setZoomScale(zoom);
   options->setContentOffset(offsetX, offsetY);
-  auto bitmap = pagx::SnapshotScene(env, handle->scene, width, height);
+  auto bitmap = pagx::SnapshotScene(env, handle, width, height);
   options->setZoomScale(previousZoom);
   options->setContentOffset(previousOffset.x, previousOffset.y);
   options->setRenderMode(previousMode);

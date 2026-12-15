@@ -22,11 +22,12 @@
 namespace pagx {
 
 std::shared_ptr<OffscreenDrawable> OffscreenDrawable::Make(int width, int height) {
-  if (width <= 0 || height <= 0) {
-    return nullptr;
-  }
-  auto device = pag::Devices::MakeDefault();
-  if (device == nullptr) {
+  return Make(pag::Devices::MakeDefault(), width, height);
+}
+
+std::shared_ptr<OffscreenDrawable> OffscreenDrawable::Make(std::shared_ptr<tgfx::Device> device,
+                                                           int width, int height) {
+  if (width <= 0 || height <= 0 || device == nullptr) {
     return nullptr;
   }
   return std::shared_ptr<OffscreenDrawable>(
@@ -38,13 +39,17 @@ OffscreenDrawable::OffscreenDrawable(int width, int height, std::shared_ptr<tgfx
 }
 
 std::shared_ptr<tgfx::Surface> OffscreenDrawable::getSurface(tgfx::Context* context) {
-  if (surface != nullptr) {
-    return surface;
+  // A cached surface belongs to the context that created it. Drawing into it after that context
+  // is gone records operations on a render target without a context, so it is rebuilt instead.
+  if (surface != nullptr && surface->getContext() != context) {
+    surface = nullptr;
   }
-  if (context == nullptr) {
-    return nullptr;
+  if (surface == nullptr) {
+    if (context == nullptr) {
+      return nullptr;
+    }
+    surface = tgfx::Surface::Make(context, _width, _height);
   }
-  surface = tgfx::Surface::Make(context, _width, _height);
   return surface;
 }
 

@@ -32,6 +32,14 @@ class OffscreenDrawable : public Drawable {
  public:
   static std::shared_ptr<OffscreenDrawable> Make(int width, int height);
 
+  /**
+   * Creates an OffscreenDrawable on the given device. Callers that take several snapshots keep one
+   * device, because every new device builds a new GPU context and the caches of the scene would
+   * then point at a context that no longer exists.
+   */
+  static std::shared_ptr<OffscreenDrawable> Make(std::shared_ptr<tgfx::Device> device, int width,
+                                                 int height);
+
   int width() const override {
     return _width;
   }

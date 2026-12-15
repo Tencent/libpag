@@ -30,6 +30,7 @@
 #include "pagx/PAGSurface.h"
 #include "pagx/PAGViewModel.h"
 #include "pagx/PAGXDocument.h"
+#include "pagx/runtime/Drawable.h"
 #include "pagx/runtime/PlaybackController.h"
 #include "pagx/runtime/SlotVisibilityTracker.h"
 
@@ -60,6 +61,11 @@ struct PAGXRenderTargetHandle {
   std::shared_ptr<PAGScene> scene = nullptr;
   std::shared_ptr<PAGSurface> surface = nullptr;
   std::shared_ptr<Drawable> drawable = nullptr;
+  // The device that snapshots render on. It is kept across snapshots, because every new device
+  // builds a new GPU context and the caches of the scene would then point at a context that no
+  // longer exists. The surface itself is still built per snapshot, so a partial redraw never
+  // reads pixels of the previous one.
+  std::shared_ptr<tgfx::Device> snapshotDevice = nullptr;
   PlaybackController playback = {};
   SlotVisibilityTracker slotVisibility = {};
   // The slot layers whose visibility changed in the last frame, until the host takes them.
