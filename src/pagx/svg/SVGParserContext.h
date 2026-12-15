@@ -121,6 +121,18 @@ class SVGParserContext {
 
   Layer* convertToLayer(const std::shared_ptr<DOMNode>& element, const InheritedStyle& parentStyle,
                         int depth = 0);
+  bool populateGroup(Layer* layer, const std::shared_ptr<DOMNode>& element,
+                     const InheritedStyle& inheritedStyle, int depth);
+  Layer* wrapGroupPivot(Layer* layer, const std::shared_ptr<DOMNode>& element, int depth);
+  void populateUseLayer(Layer* layer, const std::shared_ptr<DOMNode>& element,
+                        const InheritedStyle& inheritedStyle, ShadowOnlyType shadowOnlyType,
+                        int depth);
+  void populateShapeLayer(Layer* layer, const std::shared_ptr<DOMNode>& element,
+                          const InheritedStyle& inheritedStyle, ShadowOnlyType shadowOnlyType,
+                          int depth);
+  Layer* wrapMarkers(Layer* layer, const std::shared_ptr<DOMNode>& element,
+                     const InheritedStyle& inheritedStyle);
+
   // Instantiates a symbol or SVG reference with the use's viewport and preserveAspectRatio fit.
   Layer* convertUseViewport(const std::shared_ptr<DOMNode>& useElement,
                             const std::shared_ptr<DOMNode>& refElement,

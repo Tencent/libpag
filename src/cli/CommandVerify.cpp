@@ -19,7 +19,6 @@
 #include "cli/CommandVerify.h"
 #include <libxml/parser.h>
 #include <libxml/tree.h>
-#include <libxml/xmlschemas.h>
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
@@ -38,6 +37,7 @@
 #include "cli/CommandResolve.h"
 #include "cli/FormatUtils.h"
 #include "cli/LayoutUtils.h"
+#include "cli/VerifyXML.h"
 #include "pagx/FontConfig.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/nodes/Animation.h"
@@ -84,7 +84,6 @@
 #include "pagx/utils/Base64.h"
 #include "pagx/utils/ExporterUtils.h"
 #include "pagx/utils/ImageMime.h"
-#include "pagx_xsd.h"
 #include "tgfx/core/ImageCodec.h"
 #include "tgfx/core/Pixmap.h"
 
@@ -93,11 +92,6 @@ namespace pagx::cli {
 // ============================================================================
 // Data Structures
 // ============================================================================
-
-struct VerifyDiagnostic {
-  std::vector<int> lines;
-  std::string message;
-};
 
 struct VerifyOptions {
   std::string inputFile;
@@ -625,132 +619,6 @@ static void DetectUnreferencedResources(const PAGXDocument* doc,
 }
 
 // ============================================================================
-// XML DOM Signature Infrastructure
-// ============================================================================
-
-using LineNodeMap = std::unordered_multimap<int, xmlNodePtr>;
-
-static void BuildLineNodeMap(xmlNodePtr node, LineNodeMap& map) {
-  for (auto cur = node; cur != nullptr; cur = cur->next) {
-    if (cur->type == XML_ELEMENT_NODE) {
-      map.insert({static_cast<int>(cur->line), cur});
-      BuildLineNodeMap(cur->children, map);
-    }
-  }
-}
-
-// ============================================================================
-// XSD Schema Validation
-// ============================================================================
-
-static void XsdValidationCallback(void* ctx, const xmlError* error) {
-  if (error == nullptr || error->message == nullptr) {
-    return;
-  }
-  // Skip errors about "data-*" attributes — PAGX allows custom data attributes on any element
-  // but XSD cannot express prefix-based wildcard attributes.
-  std::string msg(error->message);
-  if (msg.find("data-") != std::string::npos && msg.find("attribute") != std::string::npos) {
-    return;
-  }
-  // Trim trailing newline.
-  while (!msg.empty() && msg.back() == '\n') {
-    msg.pop_back();
-  }
-  auto* diags = static_cast<std::vector<VerifyDiagnostic>*>(ctx);
-  int line = error->line > 0 ? error->line : 0;
-  AddDiagnostic(*diags, line, msg);
-}
-
-static void RunXsdValidation(xmlDocPtr xmlDoc, std::vector<VerifyDiagnostic>& diagnostics) {
-  auto& xsdContent = PagxXsdContent();
-  auto* parserCtxt =
-      xmlSchemaNewMemParserCtxt(xsdContent.data(), static_cast<int>(xsdContent.size()));
-  if (parserCtxt == nullptr) {
-    return;
-  }
-  auto* schema = xmlSchemaParse(parserCtxt);
-  xmlSchemaFreeParserCtxt(parserCtxt);
-  if (schema == nullptr) {
-    return;
-  }
-  auto* validCtxt = xmlSchemaNewValidCtxt(schema);
-  if (validCtxt == nullptr) {
-    xmlSchemaFree(schema);
-    return;
-  }
-  xmlSchemaSetValidStructuredErrors(validCtxt, XsdValidationCallback, &diagnostics);
-  xmlSchemaValidateDoc(validCtxt, xmlDoc);
-  xmlSchemaFreeValidCtxt(validCtxt);
-  xmlSchemaFree(schema);
-}
-
-static xmlNodePtr FindXmlNode(const LineNodeMap& map, int sourceLine, const char* elementName) {
-  auto range = map.equal_range(sourceLine);
-  for (auto it = range.first; it != range.second; ++it) {
-    if (xmlStrcmp(it->second->name, reinterpret_cast<const xmlChar*>(elementName)) == 0) {
-      return it->second;
-    }
-  }
-  return nullptr;
-}
-
-static void StripAttribute(xmlNodePtr node, const char* attrName) {
-  auto* attr = xmlHasProp(node, reinterpret_cast<const xmlChar*>(attrName));
-  if (attr != nullptr) {
-    xmlRemoveProp(attr);
-  }
-}
-
-static void StripDataAttributes(xmlNodePtr node) {
-  auto* attr = node->properties;
-  while (attr != nullptr) {
-    auto* next = attr->next;
-    auto name = std::string(reinterpret_cast<const char*>(attr->name));
-    if (name.compare(0, 5, "data-") == 0) {
-      xmlRemoveProp(attr);
-    }
-    attr = next;
-  }
-}
-
-static void StripCommonAttrsRecursive(xmlNodePtr node) {
-  for (auto cur = node; cur != nullptr; cur = cur->next) {
-    if (cur->type != XML_ELEMENT_NODE) {
-      continue;
-    }
-    StripAttribute(cur, "id");
-    StripAttribute(cur, "name");
-    StripDataAttributes(cur);
-    StripCommonAttrsRecursive(cur->children);
-  }
-}
-
-static std::string GenerateNodeSignature(xmlNodePtr node,
-                                         const std::vector<const char*>& extraStripAttrs,
-                                         bool stripChildIdentity = true) {
-  auto* copy = xmlCopyNode(node, 1);
-  if (copy == nullptr) {
-    return {};
-  }
-  ReorderAttributesRecursive(copy);
-  if (stripChildIdentity) {
-    StripCommonAttrsRecursive(copy);
-  } else {
-    StripAttribute(copy, "id");
-    StripAttribute(copy, "name");
-    StripDataAttributes(copy);
-  }
-  for (auto* attr : extraStripAttrs) {
-    StripAttribute(copy, attr);
-  }
-  std::string output;
-  SerializeNode(output, copy, 0, 2);
-  xmlFreeNode(copy);
-  return output;
-}
-
-// ============================================================================
 // Static Detection: Duplicate PathData
 // ============================================================================
 
@@ -843,25 +711,6 @@ static bool HasDefaultGroupTransform(const Group* group) {
     return false;
   }
   return true;
-}
-
-static std::string SerializePainterSignature(xmlNodePtr groupNode) {
-  std::string sig;
-  bool foundPainter = false;
-  for (auto child = groupNode->children; child != nullptr; child = child->next) {
-    if (child->type != XML_ELEMENT_NODE) {
-      continue;
-    }
-    auto childName = std::string(reinterpret_cast<const char*>(child->name));
-    bool isPainter = (childName == "Fill" || childName == "Stroke");
-    if (isPainter) {
-      foundPainter = true;
-      sig += GenerateNodeSignature(child, {});
-    } else if (foundPainter) {
-      break;
-    }
-  }
-  return sig;
 }
 
 static void DetectMergeableGroups(const std::vector<Element*>& elements,
@@ -1162,26 +1011,6 @@ static void DetectPathToPrimitives(const Path* path, std::vector<VerifyDiagnosti
 // ============================================================================
 // Static Detection: Structurally Identical Layers
 // ============================================================================
-
-// Attributes to strip from the root Layer node for Composition extraction comparison.
-// These are positional/identity attributes that don't affect the structural content.
-// clang-format off
-static const std::vector<const char*> LAYER_ROOT_STRIP_ATTRS = {
-    "x", "y", "matrix", "matrix3D", "anchor",
-    "left", "right", "top", "bottom", "centerX", "centerY",
-    "flex", "includeInLayout",
-};
-// clang-format on
-
-static std::string GenerateLayerSignature(const LineNodeMap& lineNodeMap, int sourceLine) {
-  auto* xmlNode = FindXmlNode(lineNodeMap, sourceLine, "Layer");
-  if (xmlNode == nullptr) {
-    return {};
-  }
-  // The instance can retain the root's identity, but sharing a Composition would merge the
-  // identities of its descendants. Keep those attributes when comparing candidate subtrees.
-  return GenerateNodeSignature(xmlNode, LAYER_ROOT_STRIP_ATTRS, false);
-}
 
 // Count total Layer nodes in a subtree (including the root).
 static int CountLayerNodes(const Layer* layer) {
@@ -2876,10 +2705,9 @@ static void DetectContentCenteringAsymmetry(const Layer* layer, const Layer* par
                                             std::vector<VerifyDiagnostic>& diagnostics) {
   // A union of independently framed decorations and children has no single padding-relative
   // center. Checking it against the flow padding would flag a correctly centered border box.
-  if (layer->contentsPadding ||
-      std::any_of(layer->children.begin(), layer->children.end(),
-                  [](const Layer* child) { return child->referencePadding.has_value(); })) {
-    return;
+  if (layer->contentsPadding) return;
+  for (const auto* child : layer->children) {
+    if (child->referencePadding) return;
   }
   bool checkX = !std::isnan(layer->centerX) && layer->centerX == 0.0f;
   bool checkY = !std::isnan(layer->centerY) && layer->centerY == 0.0f;

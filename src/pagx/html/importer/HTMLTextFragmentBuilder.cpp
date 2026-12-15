@@ -408,6 +408,19 @@ void HTMLTextFragmentBuilder::collectFragments(const std::shared_ptr<DOMNode>& e
   }
 }
 
+static void SetTextForeground(const std::vector<Element*>& elements) {
+  for (auto* element : elements) {
+    auto type = element->nodeType();
+    if (type == NodeType::Fill) {
+      static_cast<Fill*>(element)->placement = LayerPlacement::Foreground;
+    } else if (type == NodeType::Stroke) {
+      static_cast<Stroke*>(element)->placement = LayerPlacement::Foreground;
+    } else if (type == NodeType::Group || type == NodeType::TextBox) {
+      SetTextForeground(static_cast<Group*>(element)->elements);
+    }
+  }
+}
+
 Layer* HTMLTextFragmentBuilder::convertTextLeaf(const std::shared_ptr<DOMNode>& element,
                                                 const HTMLBoxAttributes& box,
                                                 const HTMLInheritedStyle& inherited) {
@@ -534,19 +547,7 @@ Layer* HTMLTextFragmentBuilder::convertTextLeaf(const std::shared_ptr<DOMNode>& 
     scope->padding = box.padding;
     if (!textHost->children.empty() || HTMLLayerBuilder::usesBackgroundLayout(box)) {
       // Tiled backgrounds are child layers. Text must paint above that background stack.
-      auto foreground = [&](auto&& self, const std::vector<Element*>& elements) -> void {
-        for (auto* element : elements) {
-          auto type = element->nodeType();
-          if (type == NodeType::Fill) {
-            static_cast<Fill*>(element)->placement = LayerPlacement::Foreground;
-          } else if (type == NodeType::Stroke) {
-            static_cast<Stroke*>(element)->placement = LayerPlacement::Foreground;
-          } else if (type == NodeType::Group || type == NodeType::TextBox) {
-            self(self, static_cast<Group*>(element)->elements);
-          }
-        }
-      };
-      foreground(foreground, scope->elements);
+      SetTextForeground(scope->elements);
     }
     textHost->contents.push_back(scope);
   } else {

@@ -420,152 +420,184 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
     viewport->matrix = origin;
     layer->children.push_back(viewport);
   } else if (tag == "g") {
-    // Group: convert children as child layers.
-    auto child = element->getFirstChild();
-    while (child) {
-      auto childLayer = convertToLayer(child, inheritedStyle, depth + 1);
-      if (childLayer) {
-        layer->children.push_back(childLayer);
-      }
-      child = child->getNextSibling();
-    }
-    // Skip empty <g> elements that have no renderable content and no visual effects.
-    if (tag == "g" && layer->children.empty() && layer->contents.empty() &&
-        layer->mask == nullptr && layer->filters.empty() && layer->styles.empty()) {
+    if (!populateGroup(layer, element, inheritedStyle, depth)) {
       return nullptr;
     }
-
-    // A rotate animation about a point ("angle cx cy") becomes a matrix with the pivot baked into
-    // tx/ty. Consumers that decompose the matrix see a translation track, so hoist the pivot onto
-    // a parent layer and let the animated layer rotate about its own origin instead.
-    if (layer->matrix.isIdentity() && layer->contents.empty() && !layer->children.empty()) {
-      auto smilIt = _smilAnimations.find(element.get());
-      if (smilIt != _smilAnimations.end()) {
-        float pivotX = 0.0f;
-        float pivotY = 0.0f;
-        bool hasPivot = false;
-        for (const auto& transformElement : smilIt->second.animateTransforms) {
-          if (getAttribute(transformElement, "type") != "rotate") {
-            continue;
-          }
-          auto valuesAttribute = getAttribute(transformElement, "values");
-          std::string first = valuesAttribute.empty()
-                                  ? getAttribute(transformElement, "from")
-                                  : valuesAttribute.substr(0, valuesAttribute.find(';'));
-          auto params = ParseTransformParams(first);
-          if (params.size() >= 3) {
-            pivotX = params[1];
-            pivotY = params[2];
-            hasPivot = true;
-          }
-          break;
-        }
-        if (hasPivot && (pivotX != 0.0f || pivotY != 0.0f)) {
-          // Registration normally happens after the content branch; the early return below skips
-          // it, so the animated layer must be registered here.
-          layer = applyMaskReferences(layer, element, depth);
-          registerAnimatedElement(element, layer);
-          // The compensation has to sit on a wrapper instead of the child's own matrix: a child
-          // with a replace transform animation overwrites its matrix channel, which would drop the
-          // T(-pivot) and shift the child to the pivot's origin.
-          auto* compensation = _document->makeNode<Layer>();
-          compensation->matrix = Matrix::Translate(-pivotX, -pivotY);
-          compensation->children = std::move(layer->children);
-          layer->children = {compensation};
-          auto* pivotLayer = _document->makeNode<Layer>();
-          pivotLayer->matrix = Matrix::Translate(pivotX, pivotY);
-          pivotLayer->children.push_back(layer);
-          layer->matrix = Matrix::Identity();
-          _pivotNormalizedLayers[layer] = {pivotX, pivotY};
-          return pivotLayer;
-        }
-      }
+    if (auto* pivot = wrapGroupPivot(layer, element, depth)) {
+      return pivot;
     }
   } else if (tag == "use") {
-    // Instantiate the complete referenced element so its own styles, effects and paint servers
-    // survive. Symbols and SVG roots additionally establish the use's viewport.
-    std::string refId = resolveUrl(getHrefAttribute(element));
-    auto refIt = refId.empty() ? _elementsById.end() : _elementsById.find(refId);
-    bool handledAsContainer = false;
-    if (_options.expandUseReferences && refIt != _elementsById.end() &&
-        _useStack.count(refId) == 0) {
-      if (refIt->second->name == "symbol" || refIt->second->name == "svg") {
-        auto* useGroup = convertUseViewport(element, refIt->second, inheritedStyle, depth);
-        if (useGroup) layer->children.push_back(useGroup);
-      } else {
-        _useStack.insert(refId);
-        auto offset = _document->makeNode<Layer>();
-        offset->matrix = Matrix::Translate(parseLength(getAttribute(element, "x"), _viewBoxWidth),
-                                           parseLength(getAttribute(element, "y"), _viewBoxHeight));
-        SVGValueScope<Matrix> useContextScope(_contextPaintTransform);
-        _contextPaintTransform = _contextPaintTransform * offset->matrix;
-        auto referenced = convertToLayer(refIt->second, inheritedStyle, depth + 1);
-        if (referenced) {
-          offset->children.push_back(referenced);
-          layer->children.push_back(offset);
-        }
-        _useStack.erase(refId);
-      }
-      handledAsContainer = true;
-    }
-    if (!handledAsContainer) {
-      convertChildren(element, layer->contents, inheritedStyle, shadowOnlyType);
-      // A <use> referencing a shape converts that shape's content into this layer, so the
-      // referenced element's SMIL animations belong to this instance as well. Registering them on
-      // the <use> element itself would find nothing: the animations live on the referenced node.
-      if (refIt != _elementsById.end() && refIt->second != element) {
-        registerAnimatedElement(refIt->second, layer);
-      }
-    }
+    populateUseLayer(layer, element, inheritedStyle, shadowOnlyType, depth);
   } else {
-    // Shape element: convert to vector contents.
-    // Pass the shadow-only type to determine how to handle fill.
-    auto fillPattern = _convertingClipPath ? nullptr : patternForPaint(inheritedStyle.fill);
-    auto strokePattern = _convertingClipPath ? nullptr : patternForPaint(inheritedStyle.stroke);
-    bool shape = tag == "path" || tag == "rect" || tag == "circle" || tag == "ellipse" ||
-                 tag == "line" || tag == "polygon" || tag == "polyline";
-    if (shape && shadowOnlyType == ShadowOnlyType::None && (fillPattern || strokePattern)) {
-      // Fill and stroke are independent paints. Their opacity applies after compositing the tile
-      // content; the element's transform, opacity and effects stay on the common outer layer.
-      for (bool stroke : {false, true}) {
-        auto pattern = stroke ? strokePattern : fillPattern;
-        if (pattern) {
-          auto paint = convertPatternPaint(element, pattern, inheritedStyle, stroke, depth + 1);
-          if (paint) layer->children.push_back(paint);
-        } else {
-          auto style = inheritedStyle;
-          if (stroke) style.fill = "none";
-          else
-            style.stroke = "none";
-          auto paint = _document->makeNode<Layer>();
-          convertChildren(element, paint->contents, style);
-          layer->children.push_back(paint);
-        }
-      }
-    } else {
-      convertChildren(element, layer->contents, inheritedStyle, shadowOnlyType);
-    }
-
-    // HTMLImporter marks transform-animated inline-SVG leaf shapes with a private Group id and a
-    // resolved pixel pivot. Wrapping the vector elements here lets the HTML animation builder emit
-    // a scalar Group.rotation channel for pure rotations. The static position and anchor cancel,
-    // so the wrapper is visually neutral before animation is applied.
-    std::string rotationGroupId = getAttribute(element, "pagx-rotation-group");
-    float rotationOriginX = 0.0f;
-    float rotationOriginY = 0.0f;
-    if (!rotationGroupId.empty() &&
-        ParseInternalFloat(getAttribute(element, "pagx-rotation-origin-x"), &rotationOriginX) &&
-        ParseInternalFloat(getAttribute(element, "pagx-rotation-origin-y"), &rotationOriginY) &&
-        !layer->contents.empty()) {
-      auto* rotationGroup = _document->makeNode<Group>(rotationGroupId);
-      rotationGroup->anchor = {rotationOriginX, rotationOriginY};
-      rotationGroup->position = rotationGroup->anchor;
-      rotationGroup->elements = std::move(layer->contents);
-      layer->contents.push_back(rotationGroup);
-    }
+    populateShapeLayer(layer, element, inheritedStyle, shadowOnlyType, depth);
   }
 
   auto* contentLayer = layer;
+  layer = wrapMarkers(layer, element, inheritedStyle);
+  layer = applyMaskReferences(layer, element, depth);
+  registerAnimatedElement(element, layer, contentLayer);
+  return layer;
+}
+
+bool SVGParserContext::populateGroup(Layer* layer, const std::shared_ptr<DOMNode>& element,
+                                     const InheritedStyle& inheritedStyle, int depth) {
+  // Group: convert children as child layers.
+  auto child = element->getFirstChild();
+  while (child) {
+    auto childLayer = convertToLayer(child, inheritedStyle, depth + 1);
+    if (childLayer) {
+      layer->children.push_back(childLayer);
+    }
+    child = child->getNextSibling();
+  }
+  // Skip empty <g> elements that have no renderable content and no visual effects.
+  return !layer->children.empty() || !layer->contents.empty() || layer->mask != nullptr ||
+         !layer->filters.empty() || !layer->styles.empty();
+}
+
+Layer* SVGParserContext::wrapGroupPivot(Layer* layer, const std::shared_ptr<DOMNode>& element,
+                                        int depth) {
+  // A rotate animation about a point ("angle cx cy") becomes a matrix with the pivot baked into
+  // tx/ty. Consumers that decompose the matrix see a translation track, so hoist the pivot onto
+  // a parent layer and let the animated layer rotate about its own origin instead.
+  if (!layer->matrix.isIdentity() || !layer->contents.empty() || layer->children.empty()) {
+    return nullptr;
+  }
+  auto smilIt = _smilAnimations.find(element.get());
+  if (smilIt == _smilAnimations.end()) {
+    return nullptr;
+  }
+  float pivotX = 0.0f;
+  float pivotY = 0.0f;
+  for (const auto& transformElement : smilIt->second.animateTransforms) {
+    if (getAttribute(transformElement, "type") != "rotate") {
+      continue;
+    }
+    auto valuesAttribute = getAttribute(transformElement, "values");
+    std::string first = valuesAttribute.empty()
+                            ? getAttribute(transformElement, "from")
+                            : valuesAttribute.substr(0, valuesAttribute.find(';'));
+    auto params = ParseTransformParams(first);
+    if (params.size() >= 3) {
+      pivotX = params[1];
+      pivotY = params[2];
+    }
+    break;
+  }
+  if (pivotX == 0.0f && pivotY == 0.0f) {
+    return nullptr;
+  }
+  // Registration normally happens after the content branch; the early return below skips
+  // it, so the animated layer must be registered here.
+  layer = applyMaskReferences(layer, element, depth);
+  registerAnimatedElement(element, layer);
+  // The compensation has to sit on a wrapper instead of the child's own matrix: a child
+  // with a replace transform animation overwrites its matrix channel, which would drop the
+  // T(-pivot) and shift the child to the pivot's origin.
+  auto* compensation = _document->makeNode<Layer>();
+  compensation->matrix = Matrix::Translate(-pivotX, -pivotY);
+  compensation->children = std::move(layer->children);
+  layer->children = {compensation};
+  auto* pivotLayer = _document->makeNode<Layer>();
+  pivotLayer->matrix = Matrix::Translate(pivotX, pivotY);
+  pivotLayer->children.push_back(layer);
+  layer->matrix = Matrix::Identity();
+  _pivotNormalizedLayers[layer] = {pivotX, pivotY};
+  return pivotLayer;
+}
+
+void SVGParserContext::populateUseLayer(Layer* layer, const std::shared_ptr<DOMNode>& element,
+                                        const InheritedStyle& inheritedStyle,
+                                        ShadowOnlyType shadowOnlyType, int depth) {
+  // Instantiate the complete referenced element so its own styles, effects and paint servers
+  // survive. Symbols and SVG roots additionally establish the use's viewport.
+  std::string refId = resolveUrl(getHrefAttribute(element));
+  auto refIt = refId.empty() ? _elementsById.end() : _elementsById.find(refId);
+  bool handledAsContainer = false;
+  if (_options.expandUseReferences && refIt != _elementsById.end() && _useStack.count(refId) == 0) {
+    if (refIt->second->name == "symbol" || refIt->second->name == "svg") {
+      auto* useGroup = convertUseViewport(element, refIt->second, inheritedStyle, depth);
+      if (useGroup) layer->children.push_back(useGroup);
+    } else {
+      _useStack.insert(refId);
+      auto offset = _document->makeNode<Layer>();
+      offset->matrix = Matrix::Translate(parseLength(getAttribute(element, "x"), _viewBoxWidth),
+                                         parseLength(getAttribute(element, "y"), _viewBoxHeight));
+      SVGValueScope<Matrix> useContextScope(_contextPaintTransform);
+      _contextPaintTransform = _contextPaintTransform * offset->matrix;
+      auto referenced = convertToLayer(refIt->second, inheritedStyle, depth + 1);
+      if (referenced) {
+        offset->children.push_back(referenced);
+        layer->children.push_back(offset);
+      }
+      _useStack.erase(refId);
+    }
+    handledAsContainer = true;
+  }
+  if (!handledAsContainer) {
+    convertChildren(element, layer->contents, inheritedStyle, shadowOnlyType);
+    // A <use> referencing a shape converts that shape's content into this layer, so the
+    // referenced element's SMIL animations belong to this instance as well. Registering them on
+    // the <use> element itself would find nothing: the animations live on the referenced node.
+    if (refIt != _elementsById.end() && refIt->second != element) {
+      registerAnimatedElement(refIt->second, layer);
+    }
+  }
+}
+
+void SVGParserContext::populateShapeLayer(Layer* layer, const std::shared_ptr<DOMNode>& element,
+                                          const InheritedStyle& inheritedStyle,
+                                          ShadowOnlyType shadowOnlyType, int depth) {
+  const auto& tag = element->name;
+  // Shape element: convert to vector contents.
+  // Pass the shadow-only type to determine how to handle fill.
+  auto fillPattern = _convertingClipPath ? nullptr : patternForPaint(inheritedStyle.fill);
+  auto strokePattern = _convertingClipPath ? nullptr : patternForPaint(inheritedStyle.stroke);
+  bool shape = tag == "path" || tag == "rect" || tag == "circle" || tag == "ellipse" ||
+               tag == "line" || tag == "polygon" || tag == "polyline";
+  if (shape && shadowOnlyType == ShadowOnlyType::None && (fillPattern || strokePattern)) {
+    // Fill and stroke are independent paints. Their opacity applies after compositing the tile
+    // content; the element's transform, opacity and effects stay on the common outer layer.
+    for (bool stroke : {false, true}) {
+      auto pattern = stroke ? strokePattern : fillPattern;
+      if (pattern) {
+        auto paint = convertPatternPaint(element, pattern, inheritedStyle, stroke, depth + 1);
+        if (paint) layer->children.push_back(paint);
+      } else {
+        auto style = inheritedStyle;
+        if (stroke) style.fill = "none";
+        else
+          style.stroke = "none";
+        auto paint = _document->makeNode<Layer>();
+        convertChildren(element, paint->contents, style);
+        layer->children.push_back(paint);
+      }
+    }
+  } else {
+    convertChildren(element, layer->contents, inheritedStyle, shadowOnlyType);
+  }
+
+  // HTMLImporter marks transform-animated inline-SVG leaf shapes with a private Group id and a
+  // resolved pixel pivot. Wrapping the vector elements here lets the HTML animation builder emit
+  // a scalar Group.rotation channel for pure rotations. The static position and anchor cancel,
+  // so the wrapper is visually neutral before animation is applied.
+  std::string rotationGroupId = getAttribute(element, "pagx-rotation-group");
+  float rotationOriginX = 0.0f;
+  float rotationOriginY = 0.0f;
+  if (!rotationGroupId.empty() &&
+      ParseInternalFloat(getAttribute(element, "pagx-rotation-origin-x"), &rotationOriginX) &&
+      ParseInternalFloat(getAttribute(element, "pagx-rotation-origin-y"), &rotationOriginY) &&
+      !layer->contents.empty()) {
+    auto* rotationGroup = _document->makeNode<Group>(rotationGroupId);
+    rotationGroup->anchor = {rotationOriginX, rotationOriginY};
+    rotationGroup->position = rotationGroup->anchor;
+    rotationGroup->elements = std::move(layer->contents);
+    layer->contents.push_back(rotationGroup);
+  }
+}
+
+Layer* SVGParserContext::wrapMarkers(Layer* layer, const std::shared_ptr<DOMNode>& element,
+                                     const InheritedStyle& inheritedStyle) {
   // Expand SVG marker references into additional child layers.
   if (!_convertingClipPath &&
       (!inheritedStyle.markerStart.empty() || !inheritedStyle.markerMid.empty() ||
@@ -596,11 +628,9 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
       layer = wrapperLayer;
     }
   }
-
-  layer = applyMaskReferences(layer, element, depth);
-  registerAnimatedElement(element, layer, contentLayer);
   return layer;
 }
+
 struct SVGMarkerVertex {
   Point point = {};
   Point incoming = {};
@@ -3568,7 +3598,7 @@ ColorSource* SVGParserContext::getColorSourceForRef(const std::string& refId,
   }
 
   // Convert the SVG def to a ColorSource.
-  ColorSource* colorSource = nullptr;
+  Gradient* colorSource = nullptr;
   if (defName == "linearGradient") {
     colorSource = convertLinearGradient(defNode, bounds);
   } else if (defName == "radialGradient") {
@@ -3586,13 +3616,7 @@ ColorSource* SVGParserContext::getColorSourceForRef(const std::string& refId,
     if (!ToTGFX(_contextPaintTransform).invert(&inverse)) return nullptr;
     Matrix matrix = {inverse.getScaleX(), inverse.getSkewY(),      inverse.getSkewX(),
                      inverse.getScaleY(), inverse.getTranslateX(), inverse.getTranslateY()};
-    if (defName == "linearGradient" || defName == "radialGradient") {
-      auto gradient = static_cast<Gradient*>(colorSource);
-      gradient->matrix = matrix * gradient->matrix;
-    } else if (defName == "pattern") {
-      auto pattern = static_cast<ImagePattern*>(colorSource);
-      pattern->matrix = matrix * pattern->matrix;
-    }
+    colorSource->matrix = matrix * colorSource->matrix;
   }
 
   parseCustomData(defNode, colorSource);

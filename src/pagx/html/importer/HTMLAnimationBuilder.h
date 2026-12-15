@@ -113,6 +113,8 @@ class HTMLAnimationBuilder {
                            bool needsTrailingBaseline);
   void setAnimationTiming(Animation* animation, LoopMode loopMode, Frame durationFrames,
                           Frame delayFrames, bool needsTrailingBaseline, Frame originalDelayFrames);
+  void emitColor(Animation* animation, std::vector<Keyframe<Color>>& keys, SolidColor* target,
+                 const char* property, const std::string& fillMode, bool loopOnce, Frame activeEnd);
   void addAnimation(Animation* animation, Frame originalDelayFrames);
 
   HTMLDiagnosticSink& _diagnostics;

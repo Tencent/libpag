@@ -874,6 +874,34 @@ bool HTMLValueParser::buildRepeatingLinearStops(const std::vector<std::string>& 
   return tileRepeatingStops(out);
 }
 
+static bool BeforeGradientStop(float t, const std::pair<float, Color>& stop) {
+  return t < stop.first;
+}
+
+static bool StartsAtZero(const std::pair<float, Color>& stop) {
+  return stop.first == 0;
+}
+
+// Interpolate premultiplied colors, taking the last color at a hard stop.
+static Color SampleGradient(const HTMLValueParser::GradientStops& stops, float t) {
+  auto next = std::upper_bound(stops.begin(), stops.end(), t, BeforeGradientStop);
+  if (next == stops.begin()) return next->second;
+  if (next == stops.end()) return stops.back().second;
+  const auto& a = *(next - 1);
+  const auto& b = *next;
+  float f = (t - a.first) / (b.first - a.first);
+  float alpha = a.second.alpha * (1 - f) + b.second.alpha * f;
+  Color c = {0, 0, 0, alpha, a.second.colorSpace};
+  if (alpha > 0) {
+    c.red = (a.second.red * a.second.alpha * (1 - f) + b.second.red * b.second.alpha * f) / alpha;
+    c.green =
+        (a.second.green * a.second.alpha * (1 - f) + b.second.green * b.second.alpha * f) / alpha;
+    c.blue =
+        (a.second.blue * a.second.alpha * (1 - f) + b.second.blue * b.second.alpha * f) / alpha;
+  }
+  return c;
+}
+
 bool HTMLValueParser::tileRepeatingStops(GradientStops& stops) {
   if (stops.size() < 2 || !finaliseGradientStops(stops)) return false;
   double origin = stops.front().first;
@@ -917,32 +945,13 @@ bool HTMLValueParser::tileRepeatingStops(GradientStops& stops) {
   }
   // Retain the enclosing ramp endpoints (not every off-screen period). Conic gradients clip
   // these to the visible turn; linear/radial gradients need normalized endpoints as well.
-  auto sample = [&](float t) {
-    auto next = std::upper_bound(out.begin(), out.end(), t,
-                                 [](float value, const auto& stop) { return value < stop.first; });
-    if (next == out.begin()) return next->second;
-    if (next == out.end()) return out.back().second;
-    const auto& a = *(next - 1);
-    const auto& b = *next;
-    float f = (t - a.first) / (b.first - a.first);
-    float alpha = a.second.alpha * (1 - f) + b.second.alpha * f;
-    Color c = {0, 0, 0, alpha, a.second.colorSpace};
-    if (alpha > 0) {
-      c.red = (a.second.red * a.second.alpha * (1 - f) + b.second.red * b.second.alpha * f) / alpha;
-      c.green =
-          (a.second.green * a.second.alpha * (1 - f) + b.second.green * b.second.alpha * f) / alpha;
-      c.blue =
-          (a.second.blue * a.second.alpha * (1 - f) + b.second.blue * b.second.alpha * f) / alpha;
-    }
-    return c;
-  };
-  GradientStops visible = {{0, sample(0)}};
+  GradientStops visible = {{0, SampleGradient(out, 0)}};
   for (const auto& stop : out) {
     if (stop.first >= 0 && stop.first <= 1) visible.push_back(stop);
   }
   // At exactly 1 a hard edge must keep its left-hand color; otherwise a terminal duplicated
   // stop can leak the next period's color into the last interpolation interval.
-  if (visible.back().first < 1) visible.emplace_back(1, sample(1));
+  if (visible.back().first < 1) visible.emplace_back(1, SampleGradient(out, 1));
   stops = std::move(visible);
   return true;
 }
@@ -1234,36 +1243,15 @@ ConicGradient* HTMLValueParser::parseConicGradient(const std::string& value, boo
                  Matrix::Translate(-cx, -cy);
   // Clip the visible turn only after stop fixup. Clamping authored offsets individually
   // changes interpolated boundary colors when a stop lies outside 0..360 degrees.
-  auto boundaryColor = [&](float t) {
-    if (t <= stops.front().first) return stops.front().second;
-    for (size_t i = 1; i < stops.size(); ++i) {
-      if (t >= stops[i].first) continue;
-      const auto& a = stops[i - 1];
-      const auto& b = stops[i];
-      float f = (t - a.first) / (b.first - a.first);
-      float alpha = a.second.alpha * (1 - f) + b.second.alpha * f;
-      Color c = {0, 0, 0, alpha, a.second.colorSpace};
-      if (alpha > 0) {
-        c.red =
-            (a.second.red * a.second.alpha * (1 - f) + b.second.red * b.second.alpha * f) / alpha;
-        c.green =
-            (a.second.green * a.second.alpha * (1 - f) + b.second.green * b.second.alpha * f) /
-            alpha;
-        c.blue =
-            (a.second.blue * a.second.alpha * (1 - f) + b.second.blue * b.second.alpha * f) / alpha;
-      }
-      return c;
-    }
-    return stops.back().second;
-  };
   GradientStops visible;
-  if (std::none_of(stops.begin(), stops.end(), [](const auto& s) { return s.first == 0; })) {
-    visible.emplace_back(0, boundaryColor(0));
+  if (std::none_of(stops.begin(), stops.end(), StartsAtZero)) {
+    visible.emplace_back(0, SampleGradient(stops, 0));
   }
   for (const auto& stop : stops) {
     if (stop.first >= 0 && stop.first <= 1) visible.push_back(stop);
   }
-  if (visible.empty() || visible.back().first < 1) visible.emplace_back(1, boundaryColor(1));
+  if (visible.empty() || visible.back().first < 1)
+    visible.emplace_back(1, SampleGradient(stops, 1));
   stops = std::move(visible);
   emitColorStops(grad->colorStops, stops);
   return grad;

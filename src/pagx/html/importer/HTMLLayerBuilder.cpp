@@ -569,15 +569,19 @@ Layer* HTMLLayerBuilder::makeVectorTile(const HTMLBackgroundImage& image, float 
   return host;
 }
 
+static void AppendBackgroundRepeater(PAGXDocument* document, Group* group, int count, float dx,
+                                     float dy) {
+  if (count <= 1) return;
+  auto* repeater = document->makeNode<Repeater>();
+  repeater->copies = static_cast<float>(count);
+  repeater->position = {dx, dy};
+  group->elements.push_back(repeater);
+}
+
 bool HTMLLayerBuilder::applyBackgroundLayers(Layer* layer, const HTMLBoxAttributes& box) {
   if (box.widthPx <= 0 || box.heightPx <= 0) return false;
   auto images = SplitTopLevelCommas(box.backgroundImage);
-  auto* stack = _document->makeNode<Layer>();
-  stack->width = box.widthPx;
-  stack->height = box.heightPx;
-  stack->includeInLayout = false;
-  // Background blend modes see only this element's background, not its ancestors or content.
-  stack->passThroughBackground = false;
+  std::vector<Layer*> paints;
   if (box.backgroundColorSet) {
     auto rect = BackgroundBoxRect(
         box, BackgroundListEntry(box.backgroundClip, images.empty() ? 0 : images.size() - 1,
@@ -591,7 +595,7 @@ bool HTMLLayerBuilder::applyBackgroundLayers(Layer* layer, const HTMLBoxAttribut
     auto* fill = buildSolidFill(box.backgroundColor);
     _paintTargets[layer].background = static_cast<SolidColor*>(fill->color);
     color->contents.push_back(fill);
-    stack->children.push_back(color);
+    paints.push_back(color);
   }
   for (size_t i = images.size(); i-- > 0;) {
     auto value = Trim(images[i]);
@@ -627,7 +631,7 @@ bool HTMLLayerBuilder::applyBackgroundLayers(Layer* layer, const HTMLBoxAttribut
     auto* clip = makeBackgroundClip(box, layout.clip);
     clip->blendMode =
         resolveBackgroundBlendMode(BackgroundListEntry(box.backgroundBlendMode, i, "normal"));
-    stack->children.push_back(clip);
+    paints.push_back(clip);
     if (image.isVector()) {
       auto* host = makeVectorTile(image, layout.x.size, layout.y.size);
       Composition* shared = nullptr;
@@ -690,20 +694,22 @@ bool HTMLLayerBuilder::applyBackgroundLayers(Layer* layer, const HTMLBoxAttribut
         auto* fill = _document->makeNode<Fill>();
         fill->color = image.color;
         group->elements.push_back(fill);
-        auto repeat = [&](int count, float dx, float dy) {
-          if (count <= 1) return;
-          auto* repeater = _document->makeNode<Repeater>();
-          repeater->copies = static_cast<float>(count);
-          repeater->position = {dx, dy};
-          group->elements.push_back(repeater);
-        };
-        repeat(layout.x.contiguous ? layout.x.count : 1, layout.x.step, 0);
-        repeat(layout.y.contiguous ? layout.y.count : 1, 0, layout.y.step);
+        if (layout.x.contiguous)
+          AppendBackgroundRepeater(_document, group, layout.x.count, layout.x.step, 0);
+        if (layout.y.contiguous)
+          AppendBackgroundRepeater(_document, group, layout.y.count, 0, layout.y.step);
         paint->contents.push_back(group);
       }
     }
   }
-  if (stack->children.empty()) return false;
+  if (paints.empty()) return false;
+  auto* stack = _document->makeNode<Layer>();
+  stack->width = box.widthPx;
+  stack->height = box.heightPx;
+  stack->includeInLayout = false;
+  // Background blend modes see only this element's background, not its ancestors or content.
+  stack->passThroughBackground = false;
+  stack->children = std::move(paints);
   layer->children.push_back(stack);
   return true;
 }

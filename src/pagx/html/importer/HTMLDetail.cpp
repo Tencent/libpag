@@ -206,6 +206,24 @@ std::string JoinStyleTokens(const std::vector<std::string>& tokens) {
   return out;
 }
 
+std::string JoinBackgroundLayers(const std::vector<std::string>& values,
+                                 const std::string& initial) {
+  bool allInitial = true;
+  for (const auto& value : values) {
+    if (value != initial) {
+      allInitial = false;
+      break;
+    }
+  }
+  if (allInitial) return {};
+  std::string result;
+  for (const auto& value : values) {
+    if (!result.empty()) result += ", ";
+    result += value;
+  }
+  return result;
+}
+
 // Applies one `background` declaration at its exact position in a declaration list. Empty values
 // are intentional cascade tombstones: they override lower-priority/earlier longhands but are
 // omitted by the property filter and style emitter, thereby representing the shorthand's initial
@@ -266,23 +284,12 @@ void ApplyBackgroundShorthand(const std::string& value,
   }
 
   if (!imageLayers.empty()) {
-    auto join = [](const std::vector<std::string>& values, const std::string& initial) {
-      if (std::all_of(values.begin(), values.end(),
-                      [&](const std::string& v) { return v == initial; }))
-        return std::string();
-      std::string result;
-      for (const auto& v : values) {
-        if (!result.empty()) result += ", ";
-        result += v;
-      }
-      return result;
-    };
-    out["background-image"] = join(imageLayers, "none");
-    out["background-position"] = join(positions, "0% 0%");
-    out["background-size"] = join(sizes, "auto");
-    out["background-repeat"] = join(repeats, "repeat");
-    out["background-origin"] = join(origins, "padding-box");
-    out["background-clip"] = join(clips, "border-box");
+    out["background-image"] = JoinBackgroundLayers(imageLayers, "none");
+    out["background-position"] = JoinBackgroundLayers(positions, "0% 0%");
+    out["background-size"] = JoinBackgroundLayers(sizes, "auto");
+    out["background-repeat"] = JoinBackgroundLayers(repeats, "repeat");
+    out["background-origin"] = JoinBackgroundLayers(origins, "padding-box");
+    out["background-clip"] = JoinBackgroundLayers(clips, "border-box");
   }
   if (!colorToken.empty()) {
     out["background-color"] = std::move(colorToken);

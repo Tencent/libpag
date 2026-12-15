@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <functional>
 #include <set>
 #include <utility>
 #include "pagx/FontConfig.h"
@@ -483,7 +484,7 @@ std::shared_ptr<PAGXDocument> HTMLParserContext::parseDOM(const std::shared_ptr<
   _imageResources->bindDocument(_document.get());
   _layerBuilder->bindDocument(_document.get());
   _layerBuilder->setBackgroundImageResolver(
-      [this](const std::string& value) { return resolveBackgroundImage(value); });
+      std::bind(&HTMLParserContext::resolveBackgroundImage, this, std::placeholders::_1));
   _textFragmentBuilder->bindDocument(_document.get());
   _animationBuilder->bindDocument(_document.get());
   _animationBuilder->setKeyframes(&_styleCascade->keyframes());

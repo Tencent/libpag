@@ -33,6 +33,26 @@
 namespace pagx {
 using namespace html;
 
+static float SVGDimension(const DOMNode& root,
+                          const std::unordered_map<std::string, std::string>& style,
+                          HTMLValueParser& parser, const char* name) {
+  auto it = style.find(name);
+  auto* value = it == style.end() ? root.findAttribute(name) : &it->second;
+  if (!value || value->empty() || value->find('%') != std::string::npos) return NAN;
+  // SVG presentation dimensions also allow unitless user units.
+  float number = 0;
+  if (ParseScalarFloat(*value, number) && number >= 0) return number;
+  HTMLLengthPercentage length;
+  if (!ParseHTMLLengthPercentage(*value, parser, length) || length.pixels < 0) return NAN;
+  return length.pixels;
+}
+
+static void ReadNaturalDimension(const DOMNode& element, const char* name, float& value) {
+  const auto* attr = element.findAttribute(name);
+  float number = 0;
+  if (attr && ParseScalarFloat(*attr, number) && number > 0) value = number;
+}
+
 HTMLImageIntrinsicSize HTMLParserContext::imageIntrinsicSize(
     const std::shared_ptr<DOMNode>& element, Image* image, const std::string& svgSource,
     const std::string& svgContent) {
@@ -59,27 +79,8 @@ HTMLImageIntrinsicSize HTMLParserContext::imageIntrinsicSize(
       if (root && root->name == "svg") {
         std::unordered_map<std::string, std::string> style;
         if (auto* attr = root->findAttribute("style")) ParseStyleString(*attr, style);
-        auto dimension = [&](const char* name) {
-          auto* attr = root->findAttribute(name);
-          auto value = style.count(name) ? style[name] : (attr ? *attr : "");
-          HTMLLengthPercentage length;
-          if (value.empty() || value.find('%') != std::string::npos ||
-              !ParseHTMLLengthPercentage(value, *_valueParser, length) || length.pixels < 0)
-            return NAN;
-          return length.pixels;
-        };
-        // SVG presentation dimensions also allow unitless user units.
-        auto svgDimension = [&](const char* name) {
-          auto* attr = root->findAttribute(name);
-          auto value = style.count(name) ? style[name] : (attr ? *attr : "");
-          char* end = nullptr;
-          float number = std::strtof(value.c_str(), &end);
-          if (end != value.c_str() && Trim(end).empty() && std::isfinite(number) && number >= 0)
-            return number;
-          return dimension(name);
-        };
-        intrinsic.width = svgDimension("width");
-        intrinsic.height = svgDimension("height");
+        intrinsic.width = SVGDimension(*root, style, *_valueParser, "width");
+        intrinsic.height = SVGDimension(*root, style, *_valueParser, "height");
         if (intrinsic.width > 0 && intrinsic.height > 0)
           intrinsic.ratio = intrinsic.width / intrinsic.height;
         else if (auto* attr = root->findAttribute("viewBox")) {
@@ -95,20 +96,10 @@ HTMLImageIntrinsicSize HTMLParserContext::imageIntrinsicSize(
   // Browser-supplied natural sizes are per instance (density, orientation, and the browser's
   // fallback viewport for dimensionless SVG). They must never replace the cached resource
   // dimensions: a bare SVG viewBox supplies an aspect ratio, not a natural width/height.
-  {
-    auto read = [&](const char* name, float& value) {
-      if (auto* attr = element->findAttribute(name)) {
-        char* end = nullptr;
-        float number = std::strtof(attr->c_str(), &end);
-        if (end != attr->c_str() && Trim(end).empty() && std::isfinite(number) && number > 0)
-          value = number;
-      }
-    };
-    read("data-pagx-image-width", intrinsic.width);
-    read("data-pagx-image-height", intrinsic.height);
-    if (intrinsic.width > 0 && intrinsic.height > 0)
-      intrinsic.ratio = intrinsic.width / intrinsic.height;
-  }
+  ReadNaturalDimension(*element, "data-pagx-image-width", intrinsic.width);
+  ReadNaturalDimension(*element, "data-pagx-image-height", intrinsic.height);
+  if (intrinsic.width > 0 && intrinsic.height > 0)
+    intrinsic.ratio = intrinsic.width / intrinsic.height;
   return intrinsic;
 }
 
