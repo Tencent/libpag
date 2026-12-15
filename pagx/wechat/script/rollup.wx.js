@@ -34,7 +34,11 @@ const banner = readFileSync(fileHeaderPath, 'utf-8');
 const isRelease = process.env.BUILD_MODE === 'release';
 
 const plugins = [
-  esbuild({ tsconfig: path.resolve(__dirname, "../tsconfig.json"), minify: isRelease }),
+  // This must stay false: replaceFunc() below patches the emscripten glue by exact source text, and
+  // any minifier running before it makes every indexOf() in script/plugin/replace-config.js miss
+  // silently, dropping the WeChat adaptations and breaking the module at init. The mini program
+  // loads the viewer from a subpackage, so bundle size is not worth that risk.
+  esbuild({ tsconfig: path.resolve(__dirname, "../tsconfig.json"), minify: false }),
   json(),
   alias({
     entries: [{ find: '@tgfx', replacement: path.resolve(__dirname, '../../../third_party/tgfx/web/src') }],

@@ -22,6 +22,7 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 #include "pagx/PAGXDocument.h"
 #include "pagx/nodes/ImagePattern.h"
 #include "pagx/types/Matrix.h"
@@ -87,17 +88,30 @@ bool ResolveImagePatternMatrix(pagx::ImagePattern* pattern,
 void ResolveAllImagePatternMatrices(pagx::PAGXDocument* document,
                                     const ImageOriginalSizeMap* origSizeMap = nullptr);
 
+struct ImagePatternMatrixChange {
+  pagx::ImagePattern* pattern = nullptr;
+  pagx::Matrix previous = {};
+};
+
+// Result of refreshing the matrices of one image path. The original values are retained so a
+// caller can roll them back when the image installation that motivated the refresh is rejected.
+struct ImagePatternMatrixUpdate {
+  size_t resolved = 0;
+  std::vector<ImagePatternMatrixChange> changes = {};
+  void rollback() const;
+};
+
 // Resolves ImagePattern transform matrices for every pattern whose backing Image node has the
-// given filePath. Returns the number of patterns whose matrix was refreshed. Intended for the
-// progressive image upgrade path: when a higher-resolution image replaces the initial one, the
-// baked pattern matrix must be recomputed against the new image dimensions.
+// given filePath. Returns the number of patterns whose matrix was refreshed together with the
+// previous values needed for rollback. Intended for the progressive image upgrade path: when a
+// higher-resolution image replaces the initial one, the baked pattern matrix must be recomputed
+// against the new image dimensions.
 //
 // overrideWidth/overrideHeight, when positive, are forwarded to ResolveImagePatternMatrix as
 // the actual image pixel dimensions instead of reading them from the Image node's runtimeImage.
-size_t ResolveImagePatternMatricesByFilePath(pagx::PAGXDocument* document,
-                                             const std::string& filePath,
-                                             const ImageOriginalSizeMap* origSizeMap = nullptr,
-                                             float overrideWidth = 0.0f,
-                                             float overrideHeight = 0.0f);
+ImagePatternMatrixUpdate ResolveImagePatternMatricesByFilePath(
+    pagx::PAGXDocument* document, const std::string& filePath,
+    const ImageOriginalSizeMap* origSizeMap = nullptr, float overrideWidth = 0.0f,
+    float overrideHeight = 0.0f);
 
 }  // namespace pagx

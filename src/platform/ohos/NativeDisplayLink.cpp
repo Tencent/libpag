@@ -55,9 +55,12 @@ bool NativeDisplayLink::InitThreadSafeFunction(napi_env env) {
 }
 
 NativeDisplayLink::NativeDisplayLink(std::function<void()> callback) : callback(callback) {
+  // Do not call OH_DisplaySoloist_SetExpectedFrameRateRange here. Requesting a fixed high rate
+  // (e.g. 120) votes the whole screen up to that refresh rate and makes the render service
+  // composite every frame at that rate, which noticeably increases power consumption. PAG content
+  // rarely exceeds 60 fps and unchanged frames are skipped anyway, so let the system pick the
+  // refresh rate dynamically, as recommended by the HarmonyOS variable frame rate guidelines.
   displaySoloist = OH_DisplaySoloist_Create(true);
-  DisplaySoloist_ExpectedRateRange expectedRateRange{60, 120, 120};
-  OH_DisplaySoloist_SetExpectedFrameRateRange(displaySoloist, &expectedRateRange);
 }
 
 void NativeDisplayLink::start() {

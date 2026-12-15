@@ -14,6 +14,15 @@ describe('PAGPlayer', () => {
   let pagPlayer: PAGPlayer;
   let pagFile: PAGFile;
   let resources: { destroy: () => void; isDestroyed?: boolean }[] = [];
+  let sequenceRetryDelayMs = 0;
+
+  before(function readRetryPolicy() {
+    cy.readFile('../src/rendering/sequences/SequenceRetryPolicy.h').then(function read(source: string) {
+      const match = source.match(/SEQUENCE_RETRY_INITIAL_DELAY = ([0-9]+)/);
+      expect(match).not.to.equal(null);
+      sequenceRetryDelayMs = Number(match![1]) / 1000;
+    });
+  });
 
   beforeEach(() => {
     resources = [];
@@ -105,6 +114,74 @@ describe('PAGPlayer', () => {
     expect(await pagPlayer.flush()).to.equal(true);
     expect(await reader.getError()).to.equal(null);
     expect(await pagPlayer.flush()).to.equal(false);
+  });
+
+  it('Retries the same video tail after a failed prepare without caching the stale buffer', async function () {
+    await skipOnSoftwareWebGPU(this);
+    const buffer = await global.fetch('/demo/assets/particle_video.pag').then(function read(response) {
+      return response.arrayBuffer();
+    });
+    const file = await PAG.PAGFile.load(buffer);
+    resources.push(file);
+    expect(file.numVideos()).to.equal(1);
+    pagPlayer.setComposition(file);
+    pagPlayer.setProgress(0.5);
+    expect(await pagPlayer.flush()).to.equal(true);
+
+    async function snapshot(canvas: HTMLCanvasElement): Promise<string> {
+      const image = await global.createImageBitmap(canvas);
+      try {
+        const probe = global.document.createElement('canvas');
+        probe.width = canvas.width;
+        probe.height = canvas.height;
+        probe.getContext('2d')!.drawImage(image, 0, 0);
+        return probe.toDataURL();
+      } finally {
+        image.close();
+      }
+    }
+
+    const canvas = global.document.getElementById('pag') as HTMLCanvasElement;
+    const previous = await snapshot(canvas);
+    const referenceCanvas = global.document.createElement('canvas');
+    referenceCanvas.id = 'video-tail-reference';
+    referenceCanvas.width = canvas.width;
+    referenceCanvas.height = canvas.height;
+    global.document.body.appendChild(referenceCanvas);
+    const referenceFile = file.copyOriginal();
+    const referenceSurface = PAG.PAGSurface.fromCanvas('#video-tail-reference');
+    const reference = PAG.PAGPlayer.create();
+    resources.push(referenceFile, referenceSurface, reference);
+    reference.setComposition(referenceFile);
+    reference.setSurface(referenceSurface);
+    reference.setProgress(1);
+    try {
+      expect(await reference.flush()).to.equal(true);
+      const expected = await snapshot(referenceCanvas);
+      expect(expected).not.to.equal(previous);
+      const reader = pagPlayer.videoReaders[0];
+      const failedPreparation = cy.stub(reader, 'prepare').resolves(false);
+      try {
+        pagPlayer.setProgress(1);
+        await pagPlayer.flush();
+        expect(failedPreparation.callCount).to.equal(1);
+      } finally {
+        failedPreparation.restore();
+      }
+      const failed = await snapshot(canvas);
+      expect(failed).not.to.equal(expected);
+      await new Promise<void>(function waitForRetry(resolve) {
+        global.setTimeout(resolve, sequenceRetryDelayMs + 1);
+      });
+      await pagPlayer.flush();
+      expect(await reader.getError()).to.equal(null);
+      expect(await snapshot(canvas)).to.equal(expected);
+      expect(await pagPlayer.flush()).to.equal(false);
+    } finally {
+      reference.destroy();
+      referenceSurface.destroy();
+      referenceCanvas.remove();
+    }
   });
 
   it('Prepares a nonzero video frame without starting playback', async () => {

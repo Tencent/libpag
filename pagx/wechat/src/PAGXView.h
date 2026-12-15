@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -233,6 +234,11 @@ class PAGXView {
    *
    * @return A JavaScript Array of entries:
    *         [ { filePath, origWidth, origHeight,
+   *             variantCount,        number of Image nodes referencing this path
+   *             activeVariantCount,  how many of them request color correction
+   *             estimatedExtraBytes, GPU bytes the corrected textures of this path will add
+   *             correctionState,     worst ColorCorrectionState of its nodes, so a release build
+   *                                  (which strips LOG*) can still report invalid parameters
    *             usages: [ { nodeWidth, nodeHeight, scaleMode, scaleFactor }, ... ] }, ... ]
    */
   emscripten::val getImageMetadata() const;
@@ -398,6 +404,8 @@ class PAGXView {
   void captureFitSnapshot(tgfx::Context* context);
 
   void applyDocumentCustomData();
+  bool updateOutputBounds();
+  Point outputOrigin() const;
 
   // Shared contain-mode fit scale used by both the content matrix and the JS-facing content
   // transform. Keeping a single source of truth prevents comment pins from drifting relative to
@@ -475,16 +483,17 @@ class PAGXView {
     uint64_t sizeBytes = 0;
   };
   std::vector<PendingUpload> pendingUploads = {};
-  // Running sum of sizeBytes for thumbnail-quality entries currently in pendingUploads. Lets
-  // attachNativeImage(Thumbnail) compare against thumbnailBudget in O(1) without re-walking
-  // the queue (and without bouncing into JS for width/height). Maintained alongside every
-  // push_back / clear / swap that touches pendingUploads.
+  // Running sum of the bytes reserved for thumbnail-quality uploads currently in pendingUploads,
+  // including the corrected images the flush will add, so attachNativeImage(Thumbnail) can compare
+  // against thumbnailBudget in O(1) without re-walking the queue (and without bouncing into JS for
+  // width/height). Maintained alongside every push_back / clear / swap that touches pendingUploads.
   uint64_t pendingThumbnailBytes = 0;
   // Mirror of pendingThumbnailBytes for full-quality entries. Used by attachNativeImage(Full)
   // to project the post-flush total before queuing so we can run a proactive
   // enforceFullBudget() pass and avoid the "attach 8 fulls → enforceFullBudget evicts in
   // bulk after flush" two-phase oscillation that wasted both upload bandwidth and triggered
   // visible thumbnail-fallback flicker on the freshly evicted paths.
+  // Includes the reserved corrected images, like pendingThumbnailBytes.
   uint64_t pendingFullBytes = 0;
 
   // Backing storage for backend-texture images uploaded by the host. Each entry pins one
@@ -501,7 +510,13 @@ class PAGXView {
   // LRU pressure entirely.
   struct ExternalTextureEntry {
     std::shared_ptr<PAGImage> image = nullptr;
+    // Color corrected images produced for this source, keyed by their parameters. The map is the
+    // holding and the accounting of what one upload produced, not a cache across uploads: a new
+    // source replaces it as a whole, because every corrected image was computed from the old one.
+    std::unordered_map<std::string, std::shared_ptr<PAGImage>> corrected = {};
     uint64_t sizeBytes = 0;
+    // Total estimated size of the corrected images, mipmap chain included.
+    uint64_t correctedBytes = 0;
     unsigned textureId = 0;
   };
   // Full-quality cache: subject to per-frame LRU eviction once externalTexturesTotalBytes
@@ -567,6 +582,41 @@ class PAGXView {
   // pre-attach window. Cleared on parsePAGX() and on each successful attachNativeImage(Full).
   std::unordered_set<std::string> evictedFullPaths = {};
 
+  // Corrected textures produced by the byte-loading path (loadFileData) belong to no host texture
+  // entry: they derive from Image::data and live only as long as a node references them. They
+  // therefore need their own accounting and cap, because neither the thumbnail/full budgets nor the
+  // tgfx resource cache can reclaim them (the runtime pass allocates its target with an empty
+  // UniqueKey, which keeps it out of the purgeable cache).
+  //
+  // Over the cap, the largest off-viewport paths lose their correction first. The path keeps its
+  // source bytes and parameters, so RestoreVisibleCorrections() rebuilds the corrected image the
+  // next time it is on screen. Releasing a correction is a quality downgrade, never a blank frame:
+  // the node falls back to Image::data.
+  struct ByteCorrectionEntry {
+    uint64_t bytes = 0;
+    uint32_t variants = 0;
+  };
+  std::unordered_map<std::string, ByteCorrectionEntry> byteCorrections = {};
+  uint64_t byteCorrectionsTotalBytes = 0;
+  std::unordered_set<std::string> evictedCorrections = {};
+  // Frame of the last restore sweep. The sweep needs the viewport and the per-path bounds, so it is
+  // throttled to keep a permanently over-budget document from walking the tree every draw.
+  uint64_t lastCorrectionRestoreFrame = 0;
+  // Corrected textures are an enhancement rather than content that must stay resident, so they back
+  // off well below the 256MB soft full budget that holds the images themselves.
+  size_t correctionBudget = 128ULL * 1024 * 1024;
+
+  // Decodes the source bytes of `filePath`, installs the corrected images under correctionBudget
+  // and records the accounting. Returns false when the path has nothing to correct, the bytes cannot
+  // be decoded, or the correction does not fit even after eviction; the caller keeps the original.
+  bool ApplyCorrectionForPath(const std::string& filePath, const char* stage);
+  // Releases off-viewport corrections until `neededBytes` is covered. `protectedPath` is never
+  // released, and visible corrections are retained even when that means the new correction cannot
+  // be installed.
+  uint64_t EvictCorrectionsUntilFits(uint64_t neededBytes, const std::string& protectedPath);
+  // Rebuilds evicted corrections that are back on screen, a few paths per draw.
+  void RestoreVisibleCorrections();
+
   // Original (authoring-time) pixel dimensions for external images, populated by the host
   // through setImageOriginalSize(). New PAGX exports bake ImagePattern.matrix in the
   // original-image pixel coordinate system; when the host attaches a downscaled CDN variant
@@ -605,6 +655,15 @@ class PAGXView {
   // entry is later evicted or replaced. Called from draw() after lockContext() succeeds and
   // before any rendering happens.
   void flushPendingUploads(tgfx::Context* context);
+
+  // Commits one flushed upload: refreshes the ImagePattern matrices against the new pixel size,
+  // overwrites the runtime image of every Image node of that path with its corrected image, and
+  // only then replaces the cache entry of the matching quality. Returns false when the injection
+  // was rejected, in which case the entry and every node keep their previous payload and the
+  // caller owns the freshly uploaded texture.
+  bool commitUploadedImage(const PendingUpload& upload, unsigned textureId,
+                           const std::shared_ptr<tgfx::Image>& tgfxImage,
+                           const std::shared_ptr<PAGImage>& pagImage);
 
   // Evicts full-quality entries until externalTexturesTotalBytes drops at or below fullBudget.
   // Candidates are restricted to paths whose union bounds fall outside the (1.2x-expanded)
@@ -649,10 +708,8 @@ class PAGXView {
   std::unordered_map<std::string, std::vector<tgfx::Rect>> collectRootLocalImageBounds() const;
 
   // Returns the given runtime layer's bounds in the root composition's local coordinate space.
-  // PAGScene only exposes getGlobalBounds (surface space = root-local * zoom + offset), so this
-  // inverts that uniform-scale-plus-translate transform to recover the root-local rect. Returns an
-  // empty rect when the scene is missing, the layer is null, the effective zoom is non-positive, or
-  // the surface bounds are empty.
+  // Returns an empty rect when the scene is missing, the layer is null, the effective zoom is
+  // non-positive, or the surface bounds are empty.
   tgfx::Rect rootLocalBounds(const std::shared_ptr<PAGLayer>& layer) const;
 
   // Attempts to free at least neededBytes from the thumbnail cache by evicting entries in
@@ -684,6 +741,7 @@ class PAGXView {
   void emitTextureEvict(const std::vector<std::string>& filePaths);
   float pagxWidth = 0.0f;
   float pagxHeight = 0.0f;
+  std::optional<Rect> outputBounds = std::nullopt;
   int canvasWidth = 0;
   int canvasHeight = 0;
   FontConfig fontConfig = {};

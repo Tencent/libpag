@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Tests: a matrix tween from identity to a mirror. The runtime decomposes each key and mixes the
+     components, which flattens the box vertically then rebuilds it mirrored; CSS's own matrix()
+     decomposition puts the negative determinant into a different component and flattens it the other
+     way, so the endpoints must be emitted as a function list instead.
+     Target: Layer  Channel: matrix  Type: matrix
+     Ref: - -->
+<pagx width="320" height="200">
+  <Layer left="0" right="0" top="0" bottom="0">
+    <Rectangle left="0" right="0" top="0" bottom="0"/>
+    <Fill color="#F8FAFC"/>
+  </Layer>
+  <Layer id="mirrorBox" x="0" y="0" width="320" height="200">
+    <Rectangle position="220,100" size="160,50" roundness="10"/>
+    <Fill color="#1D4ED8"/>
+  </Layer>
+  <Animations>
+    <Animation id="mirrorFlip" duration="60" frameRate="60" loop="once">
+      <Object target="mirrorBox">
+        <Channel name="matrix" type="matrix">
+          <Key time="0" value="1,0,0,1,0,0" interpolation="linear"/>
+          <Key time="60" value="-1,0,0,1,320,0"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+</pagx>

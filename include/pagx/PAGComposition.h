@@ -81,6 +81,12 @@ class PAGComposition : public PAGLayer {
   bool isTimelinePlaying(const std::string& id) const;
 
  protected:
+  // Returns true when this composition itself spawned any timeline. Used only by PAGScene's
+  // whole-tree traversal; the root composition never spawns one.
+  bool hasTimelines() const {
+    return !timelines.empty();
+  }
+
   // Constructs a runtime composition node bound to the given source layer (null for the root
   // composition), its built subtree root, and the root PAGScene. The subtree, binding, timelines,
   // and children are populated by the PAGComposition/PAGScene factories after construction.

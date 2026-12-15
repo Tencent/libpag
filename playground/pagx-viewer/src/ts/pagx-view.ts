@@ -16,7 +16,13 @@
 //
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
-import type { _PAGXView } from './types';
+import type {
+  _PAGXView,
+  HitTestResult,
+  NodeBounds,
+  NodeSourceEntry,
+  PagxSchemaDiagnostic,
+} from './types';
 import { getPAGXModule } from './pagx-module';
 import { destroyVerify } from './decorators';
 
@@ -135,7 +141,12 @@ export class PAGXView {
    * @param data PAGX file binary data
    */
   public loadPAGX(data: Uint8Array): void {
-    this.nativeView._loadPAGX(data);
+    if (!this.nativeView._loadPAGX(data)) {
+      this.nativeView._draw();
+      throw new Error(
+        'PAGXView: failed to load the document, or its output view is invalid or unsupported.'
+      );
+    }
   }
 
   /**
@@ -144,6 +155,7 @@ export class PAGXView {
    */
   public clear(): void {
     this.nativeView._loadPAGX(new Uint8Array(0));
+    this.nativeView._draw();
   }
 
   /**
@@ -188,7 +200,12 @@ export class PAGXView {
    * Must be called after parsePAGX() and any loadFileData() calls.
    */
   public buildLayers(): void {
-    this.nativeView._buildLayers();
+    if (!this.nativeView._buildLayers()) {
+      this.nativeView._draw();
+      throw new Error(
+        'PAGXView: failed to build the scene, or its output view is invalid or unsupported.'
+      );
+    }
   }
 
   /**
@@ -331,6 +348,15 @@ export class PAGXView {
   }
 
   /**
+   * Returns true when the loaded document has a default timeline — even one without a queryable
+   * duration (e.g. a state machine). Used to keep the playback bar visible in a greyed-out
+   * fallback mode instead of hiding it entirely.
+   */
+  public hasTimeline(): boolean {
+    return this.nativeView._hasTimeline();
+  }
+
+  /**
    * Returns the frame rate of the animation. Returns 0 if no content is loaded.
    */
   public frameRate(): number {
@@ -363,6 +389,54 @@ export class PAGXView {
    */
   public isLoop(): boolean {
     return this.nativeView._isLoop();
+  }
+
+  /**
+   * Returns the source node under the surface point (index and start line), or null when nothing
+   * is hit. Coordinates are surface (backing-store) pixels; convert from CSS pixels via
+   * canvas.width / rect.width so DPR is absorbed.
+   */
+  public hitTest(surfaceX: number, surfaceY: number): HitTestResult | null {
+    return this.nativeView._hitTest(surfaceX, surfaceY);
+  }
+
+  /**
+   * Exports every node's source span and incrementable channel list. Call after buildLayers()
+   * and rebuild on full reload. Returns a plain JS array (emscripten::val, no delete() needed).
+   */
+  public getNodeSourceMap(): NodeSourceEntry[] {
+    return this.nativeView._getNodeSourceMap();
+  }
+
+  /**
+   * Returns the current-frame surface bounds { x, y, w, h } of every runtime layer instance
+   * built from nodes[index] — one array entry per instance when the node is referenced by
+   * several composition layers — or null if the index is out of range or has no runtime layer.
+   */
+  public getNodeBounds(index: number): NodeBounds[] | null {
+    return this.nativeView._getNodeBounds(index);
+  }
+
+  /**
+   * Validates well-formed PAGX XML against the importer schema without changing the document
+   * currently being rendered. XML syntax errors are handled separately by the source editor;
+   * this returns importer diagnostics for valid XML with invalid PAGX semantics.
+   */
+  public validatePAGX(data: Uint8Array): PagxSchemaDiagnostic[] {
+    return this.nativeView._validatePAGX(data);
+  }
+
+  /**
+   * Sets a channel on nodes[index] from its raw PAGX attribute string and refreshes the scene in
+   * place (the incremental fast path for a source-editor attribute edit). Returns false when the
+   * index is invalid, the channel is unknown for the node type, or the string cannot be parsed;
+   * the caller should then fall back to a full reparse.
+   * @param index Node index from the source map
+   * @param channel Channel name (e.g. `'alpha'`, `'color'`, `'position.x'`)
+   * @param value Value in PAGX attribute string form
+   */
+  public setNodeChannel(index: number, channel: string, value: string): boolean {
+    return this.nativeView._setNodeChannel(index, channel, value);
   }
 
   /**

@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Tests: a matrix channel with pivotInterpolation. The runtime spells every intermediate pose from
+     the key pair's fixed point, so the arm sweeps an arc; emitting the endpoints as plain matrices
+     would drag the pivot along a chord instead.
+     Target: Layer  Channel: matrix  Type: matrix
+     Ref: - -->
+<pagx width="320" height="200">
+  <Layer left="0" right="0" top="0" bottom="0">
+    <Rectangle left="0" right="0" top="0" bottom="0"/>
+    <Fill color="#F8FAFC"/>
+  </Layer>
+  <Layer id="pivotArm" x="0" y="0" width="320" height="200">
+    <Rectangle position="220,100" size="120,24" roundness="12"/>
+    <Fill color="#B91C1C"/>
+  </Layer>
+  <Animations>
+    <Animation id="pivotSweep" duration="60" frameRate="60" loop="once">
+      <Object target="pivotArm">
+        <Channel name="matrix" type="matrix" pivotInterpolation="true">
+          <Key time="0" value="1,0,0,1,0,0" interpolation="linear"/>
+          <Key time="60" value="0,1,-1,0,260,-60"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+</pagx>

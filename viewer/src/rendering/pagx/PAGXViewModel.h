@@ -55,6 +55,7 @@ class PAGXViewModel : public ContentViewModel {
 
   int getWidth() const override;
   int getHeight() const override;
+  QSizeF getLogicalContentSize() const override;
   bool hasAnimation() const override;
   bool isSeekable() const override;
   bool isPlaying() const override;
@@ -185,8 +186,8 @@ class PAGXViewModel : public ContentViewModel {
     // Non-null only when the default timeline is an animation; state machines have no time base.
     std::shared_ptr<pagx::PAGAnimation> animation;
     pagx::LoopMode loopMode = pagx::LoopMode::Once;
-    int contentWidth = 0;
-    int contentHeight = 0;
+    qreal contentWidth = 0;
+    qreal contentHeight = 0;
     bool isPlaying = false;
     double progress = 0.0;
     bool seekRequested = false;
@@ -256,15 +257,14 @@ class PAGXViewModel : public ContentViewModel {
 
  private:
   void clearContent();
+  void clearContentOnLoadFailure();
   void clearDocumentXml();
   // Installs a freshly built document and scene, replacing whatever was loaded before. Callers must
   // hold renderMutex, which is what makes the new objects visible to the render thread safely.
-  void installDocument(const std::shared_ptr<pagx::PAGXDocument>& document,
+  bool installDocument(const std::shared_ptr<pagx::PAGXDocument>& document,
                        const std::shared_ptr<pagx::PAGScene>& newScene);
   // Emits the content-level change signals shared by loadFile and applyXmlChanges.
   void notifyDocumentReplaced();
-  // Drops the editor text and the file path of a load that could not produce a document.
-  void failLoad();
   Q_SLOT void appendEditorChunk();
   Q_SLOT void onEditorContentsChange();
   void rebuildEditorGeometry();
@@ -291,7 +291,7 @@ class PAGXViewModel : public ContentViewModel {
   QQuickWindow* window = nullptr;
   std::atomic_bool needsRender = false;
   std::atomic<bool> pendingSeek = false;
-  std::mutex renderMutex = {};
+  mutable std::mutex renderMutex = {};
   std::shared_ptr<pagx::PAGXDocument> pagxDocument = nullptr;
   std::shared_ptr<pagx::PAGScene> scene = nullptr;
   std::shared_ptr<pagx::PAGTimeline> defaultTimeline = nullptr;
@@ -299,6 +299,7 @@ class PAGXViewModel : public ContentViewModel {
   pagx::LoopMode defaultLoopMode = pagx::LoopMode::Once;
   int pagxWidth = 0;
   int pagxHeight = 0;
+  QSizeF logicalContentSize = {};
   std::string currentFilePath = {};
   // XML text of the loaded file, published to the editor through documentXmlChanged.
   QString documentXmlText = {};

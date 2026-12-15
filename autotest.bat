@@ -76,9 +76,20 @@ if errorlevel 1 (
   exit /b 1
 )
 
+where node >nul 2>nul
+if errorlevel 1 (
+  echo Error: Node.js was not found.
+  exit /b 1
+)
+
 rem Validate the main cache independently of version changes and new keys in the working tree.
 if not exist "%CACHE_DIR%\md5.json" (
   echo Error: no baseline cache for '%BACKEND_NAME%'. Run "%REFRESH_COMMAND%" first.
+  exit /b 1
+)
+node "%WORKSPACE%\test\baseline-cache.js" "%CACHE_DIR%"
+if not "%ERRORLEVEL%"=="0" (
+  echo Error: the baseline cache for '%BACKEND_NAME%' is invalid. Run "%REFRESH_COMMAND%" first.
   exit /b 1
 )
 git diff --quiet --ignore-cr-at-eol origin/main:test/baseline/version.json "%CACHE_DIR%\version.json" >nul 2>nul
@@ -155,11 +166,6 @@ if /i not "%CACHED_TOOLCHAIN%"=="%EXPECTED_TOOLCHAIN%" (
   exit /b 1
 )
 
-where node >nul 2>nul
-if errorlevel 1 (
-  echo Error: Node.js was not found.
-  exit /b 1
-)
 where depsync >nul 2>nul
 if not errorlevel 1 goto :depsync_ready
 echo Installing depsync...

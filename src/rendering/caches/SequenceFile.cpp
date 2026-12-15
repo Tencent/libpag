@@ -24,8 +24,44 @@
 #include "rendering/utils/Directory.h"
 #include "tgfx/core/Buffer.h"
 #include "tgfx/core/DataView.h"
+#include "tgfx/core/Pixmap.h"
 
 namespace pag {
+namespace {
+// Every queued frame reserves its raw snapshot plus the worst-case LZ4 output and frame header.
+// This is a process-wide reservation budget, not a per-file allowance. Two slots do not guarantee
+// that two frames fit: even one 4096 x 2160 RGBA frame needs more than 64 MiB for raw + scratch.
+constexpr size_t MAX_ASYNC_FRAME_BYTES = 64u * 1024u * 1024u;
+constexpr size_t MAX_ASYNC_FRAME_COUNT = 2;
+struct AsyncFrameBudget {
+  std::mutex locker = {};
+  size_t bytes = 0;
+  size_t count = 0;
+};
+
+static AsyncFrameBudget& GetAsyncFrameBudget() {
+  // Intentional leak: snapshots can be released by the process-lifetime worker during shutdown.
+  static auto& budget = *new AsyncFrameBudget();
+  return budget;
+}
+}  // namespace
+
+struct AsyncFrameSnapshot {
+  explicit AsyncFrameSnapshot(size_t reservedBytes) : reservedBytes(reservedBytes) {
+  }
+
+  ~AsyncFrameSnapshot() {
+    pixels.reset();
+    auto& budget = GetAsyncFrameBudget();
+    std::lock_guard<std::mutex> lock(budget.locker);
+    budget.bytes -= reservedBytes;
+    budget.count--;
+  }
+
+  tgfx::Buffer pixels = {};
+  const size_t reservedBytes;
+};
+
 static constexpr uint8_t FILE_VERSION = 1;
 /**
  * [version: uint8_t]
@@ -51,6 +87,42 @@ static constexpr uint32_t TIME_RANGE_SIZE = 8;
  */
 static constexpr uint32_t FRAME_HEAD_SIZE = 12;
 
+struct AsyncFrameBudgetRejection {
+  bool rejected = false;
+  size_t scratchBytes = 0;
+  size_t usedBytes = 0;
+  size_t usedCount = 0;
+};
+
+static std::shared_ptr<AsyncFrameSnapshot> ReserveFrameSnapshot(
+    size_t byteSize, AsyncFrameBudgetRejection* rejection) {
+  if (byteSize == 0) {
+    return nullptr;
+  }
+  // The output scratch is GetMaxOutputSize(raw) + 12: raw + raw / 255 + 16 + 12 for
+  // bundled LZ4, or raw + 12 for system LZ4. It coexists with the immutable raw snapshot,
+  // so budgeting only one raw frame can admit almost twice the intended allocation.
+  if (byteSize <= MAX_ASYNC_FRAME_BYTES) {
+    rejection->scratchBytes = LZ4Encoder::GetMaxOutputSize(byteSize) + FRAME_HEAD_SIZE;
+  }
+  auto& budget = GetAsyncFrameBudget();
+  {
+    std::lock_guard<std::mutex> lock(budget.locker);
+    if (byteSize > MAX_ASYNC_FRAME_BYTES ||
+        rejection->scratchBytes > MAX_ASYNC_FRAME_BYTES - byteSize ||
+        budget.count >= MAX_ASYNC_FRAME_COUNT ||
+        byteSize + rejection->scratchBytes > MAX_ASYNC_FRAME_BYTES - budget.bytes) {
+      rejection->rejected = true;
+      rejection->usedBytes = budget.bytes;
+      rejection->usedCount = budget.count;
+      return nullptr;
+    }
+    budget.bytes += byteSize + rejection->scratchBytes;
+    budget.count++;
+  }
+  return std::make_shared<AsyncFrameSnapshot>(byteSize + rejection->scratchBytes);
+}
+
 std::shared_ptr<SequenceFile> SequenceFile::Open(const std::string& filePath,
                                                  const tgfx::ImageInfo& info, int frameCount,
                                                  float frameRate,
@@ -60,6 +132,7 @@ std::shared_ptr<SequenceFile> SequenceFile::Open(const std::string& filePath,
   }
   auto sequenceFile = std::shared_ptr<SequenceFile>(
       new SequenceFile(filePath, info, frameCount, frameRate, staticTimeRanges));
+  sequenceFile->weakThis = sequenceFile;
   return sequenceFile->file ? sequenceFile : nullptr;
 }
 
@@ -209,7 +282,10 @@ bool SequenceFile::writeFileHead() {
     data.setUint32(offset + 4, static_cast<uint32_t>(_staticTimeRanges[i].end));
   }
   auto writeLength = fwrite(data.bytes(), 1, data.size(), file);
-  _fileSize = writeLength;
+  {
+    std::lock_guard<std::mutex> lock(locker);
+    _fileSize = writeLength;
+  }
   if (writeLength != data.size()) {
     LOGE("SequenceFile::writeFileHead() write file head failed!");
     return false;
@@ -228,36 +304,72 @@ bool SequenceFile::isComplete() {
 }
 
 bool SequenceFile::readFrame(int index, std::shared_ptr<BitmapBuffer> bitmap) {
-  std::lock_guard<std::mutex> autoLock(locker);
+  return readFrameInternal(index, std::move(bitmap), false) == SequenceCacheReadStatus::Hit;
+}
+
+SequenceCacheReadStatus SequenceFile::tryReadFrame(int index,
+                                                   std::shared_ptr<BitmapBuffer> bitmap) {
+  return readFrameInternal(index, std::move(bitmap), true);
+}
+
+SequenceCacheReadStatus SequenceFile::readFrameInternal(int index,
+                                                        std::shared_ptr<BitmapBuffer> bitmap,
+                                                        bool nonBlocking) {
   if (index < 0 || index >= _numFrames || bitmap == nullptr) {
     LOGE("SequenceFile::readFrame() invalid index or pixels!");
-    return false;
+    return SequenceCacheReadStatus::Failed;
   }
   if (bitmap->info() != _info) {
     LOGE("SequenceFile::readFrame() the info of the specified bitmap is different from ours!");
-    return false;
+    return SequenceCacheReadStatus::Failed;
   }
-  const auto& frame = frames[index];
+  FrameLocation frame = {};
+  std::shared_ptr<AsyncFrameSnapshot> snapshot = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(locker);
+    frame = frames[index];
+    if (nonBlocking && frame.size == 0 && pendingIndex >= 0 && pendingSnapshot != nullptr &&
+        GetTimeRangeContains(_staticTimeRanges, index).start == pendingIndex) {
+      snapshot = pendingSnapshot;
+    }
+  }
+  if (snapshot != nullptr) {
+    auto pixels = bitmap->lockPixels();
+    if (pixels == nullptr) {
+      return SequenceCacheReadStatus::Failed;
+    }
+    auto success = tgfx::Pixmap(_info, snapshot->pixels.bytes()).readPixels(bitmap->info(), pixels);
+    bitmap->unlockPixels();
+    return success ? SequenceCacheReadStatus::Hit : SequenceCacheReadStatus::Failed;
+  }
   if (frame.size == 0) {
-    return false;
+    return SequenceCacheReadStatus::Miss;
   }
-  if (!checkScratchBuffer()) {
-    return false;
+  std::unique_lock<std::mutex> ioLock(ioLocker, std::defer_lock);
+  if (nonBlocking && !isComplete()) {
+    if (!ioLock.try_lock()) {
+      return SequenceCacheReadStatus::Busy;
+    }
+  } else {
+    ioLock.lock();
+  }
+  if (!checkScratchBuffer() || frame.size > scratchBuffer.size()) {
+    return SequenceCacheReadStatus::Failed;
   }
   if (fseek(file, static_cast<long>(frame.offset), SEEK_SET)) {
     LOGE("SequenceFile::readFrame() fseek failed! (offset: %zu)", frame.offset);
-    return false;
+    return SequenceCacheReadStatus::Failed;
   }
   auto encodedLength = fread(scratchBuffer.bytes(), 1, frame.size, file);
   if (encodedLength != frame.size) {
     LOGE("SequenceFile::readFrame() fread failed! (size: %zu)", frame.size);
-    return false;
+    return SequenceCacheReadStatus::Failed;
   }
   auto byteSize = _info.byteSize();
   auto pixels = bitmap->lockPixels();
   if (pixels == nullptr) {
     LOGE("SequenceFile::readFrame() failed to lock pixels from the specified bitmap!");
-    return false;
+    return SequenceCacheReadStatus::Failed;
   }
   auto decodedLength = decoder->decode(reinterpret_cast<uint8_t*>(pixels), byteSize,
                                        scratchBuffer.bytes(), encodedLength);
@@ -265,13 +377,18 @@ bool SequenceFile::readFrame(int index, std::shared_ptr<BitmapBuffer> bitmap) {
   if (decodedLength != byteSize) {
     LOGE("SequenceFile::readFrame() decode failed! (decoded: %zu, expected: %zu)", decodedLength,
          byteSize);
-    return false;
+    return SequenceCacheReadStatus::Failed;
   }
-  return true;
+  return SequenceCacheReadStatus::Hit;
 }
 
 bool SequenceFile::writeFrame(int index, std::shared_ptr<BitmapBuffer> bitmap) {
-  std::lock_guard<std::mutex> autoLock(locker);
+  return writeFrameInternal(index, std::move(bitmap), nullptr);
+}
+
+bool SequenceFile::writeFrameInternal(int index, std::shared_ptr<BitmapBuffer> bitmap,
+                                      const std::shared_ptr<AsyncFrameSnapshot>& snapshot) {
+  std::unique_lock<std::mutex> ioLock(ioLocker);
   if (index < 0 || index >= _numFrames || bitmap == nullptr) {
     LOGE("SequenceFile::writeFrame() invalid index or pixels!");
     return false;
@@ -281,8 +398,12 @@ bool SequenceFile::writeFrame(int index, std::shared_ptr<BitmapBuffer> bitmap) {
     return false;
   }
   auto timeRange = GetTimeRangeContains(_staticTimeRanges, index);
-  if (frames[timeRange.start].size != 0) {
-    return false;
+  {
+    std::lock_guard<std::mutex> lock(locker);
+    if (cacheWriteFailed || frames[timeRange.start].size != 0 ||
+        (pendingIndex == timeRange.start && (snapshot == nullptr || pendingSnapshot != snapshot))) {
+      return false;
+    }
   }
   auto pixels = bitmap->lockPixels();
   if (pixels == nullptr) {
@@ -294,32 +415,114 @@ bool SequenceFile::writeFrame(int index, std::shared_ptr<BitmapBuffer> bitmap) {
   if (compressedSize == 0) {
     return false;
   }
-  if (_fileSize == 0 && !writeFileHead()) {
+  auto oldSize = fileSize();
+  if ((oldSize == 0 && !writeFileHead()) || fseek(file, 0, SEEK_END) != 0 ||
+      fwrite(scratchBuffer.bytes(), 1, compressedSize, file) != compressedSize ||
+      fflush(file) != 0) {
+    std::lock_guard<std::mutex> lock(locker);
+    cacheWriteFailed = true;
+    LOGE("SequenceFile::writeFrame() failed to commit the compressed frame");
     return false;
   }
-  if (fseek(file, 0, SEEK_END)) {
-    LOGE("SequenceFile::writeFrame() failed to seek to the end of the file");
-    return false;
+  bool complete = false;
+  size_t committedSize = 0;
+  {
+    std::lock_guard<std::mutex> lock(locker);
+    for (auto i = timeRange.start; i <= timeRange.end; i++) {
+      auto& frame = frames[i];
+      frame.offset = _fileSize + FRAME_HEAD_SIZE;
+      frame.size = compressedSize - FRAME_HEAD_SIZE;
+      cachedFrames++;
+    }
+    _fileSize += compressedSize;
+    committedSize = _fileSize;
+    complete = cachedFrames == _numFrames;
   }
-  if (fwrite(scratchBuffer.bytes(), 1, compressedSize, file) != compressedSize) {
-    LOGE("SequenceFile::writeFrame() failed to write the compressed frame to disk");
-    return false;
-  }
-  for (auto i = timeRange.start; i <= timeRange.end; i++) {
-    auto& frame = frames[i];
-    frame.offset = _fileSize + FRAME_HEAD_SIZE;
-    frame.size = compressedSize - FRAME_HEAD_SIZE;
-    cachedFrames++;
-  }
-  _fileSize += compressedSize;
-  if (cachedFrames == _numFrames) {
+  if (complete) {
     scratchBuffer.reset();
     encoder = nullptr;
   }
+  ioLock.unlock();
   if (diskCache) {
-    diskCache->notifyFileSizeChanged(fileID, _fileSize);
+    diskCache->notifyFileSizeChanged(fileID, committedSize);
   }
   return true;
+}
+
+bool SequenceFile::writeFrameAsync(int index, std::shared_ptr<BitmapBuffer> bitmap) {
+  if (bitmap == nullptr || index < 0 || index >= _numFrames || bitmap->info() != _info) {
+    return false;
+  }
+  auto self = weakThis.lock();
+  if (self == nullptr) {
+    return false;
+  }
+  auto representative = static_cast<int>(GetTimeRangeContains(_staticTimeRanges, index).start);
+  {
+    std::lock_guard<std::mutex> lock(locker);
+    if (cacheWriteFailed || frames[representative].size != 0 || pendingIndex >= 0) {
+      return false;
+    }
+    pendingIndex = representative;
+  }
+  AsyncFrameBudgetRejection rejection = {};
+  auto snapshot = ReserveFrameSnapshot(_info.byteSize(), &rejection);
+  if (snapshot != nullptr) {
+    snapshot->pixels.alloc(_info.byteSize());
+    if (!snapshot->pixels.isEmpty()) {
+      auto pixels = bitmap->lockPixels();
+      if (pixels != nullptr) {
+        memcpy(snapshot->pixels.bytes(), pixels, _info.byteSize());
+        bitmap->unlockPixels();
+        {
+          std::lock_guard<std::mutex> lock(locker);
+          pendingSnapshot = snapshot;
+          asyncBudgetRejectionReported = false;
+        }
+        DiskIOWorker::GetFrameCacheInstance()->submit(
+            std::bind(&SequenceFile::finishAsyncWrite, std::move(self), representative, snapshot));
+        return true;
+      }
+    }
+  }
+  bool reportRejection = false;
+  {
+    std::lock_guard<std::mutex> lock(locker);
+    pendingIndex = -1;
+    if (rejection.rejected && !asyncBudgetRejectionReported) {
+      asyncBudgetRejectionReported = true;
+      reportRejection = true;
+    }
+  }
+  if (reportRejection) {
+    if (_info.byteSize() > MAX_ASYNC_FRAME_BYTES) {
+      LOGI(
+          "SequenceFile::writeFrameAsync() skipped caching %dx%d: raw=%zu exceeds the global "
+          "%zu-byte budget before LZ4 scratch is included.",
+          _info.width(), _info.height(), _info.byteSize(), MAX_ASYNC_FRAME_BYTES);
+    } else {
+      LOGI(
+          "SequenceFile::writeFrameAsync() skipped caching %dx%d: raw=%zu, LZ4 scratch=%zu, "
+          "global reserved=%zu/%zu bytes, frames=%zu/%zu. Rendering continues without this write.",
+          _info.width(), _info.height(), _info.byteSize(), rejection.scratchBytes,
+          rejection.usedBytes, MAX_ASYNC_FRAME_BYTES, rejection.usedCount, MAX_ASYNC_FRAME_COUNT);
+    }
+  }
+  return false;
+}
+
+void SequenceFile::finishAsyncWrite(int index,
+                                    const std::shared_ptr<AsyncFrameSnapshot>& snapshot) {
+  auto success =
+      writeFrameInternal(index, BitmapBuffer::Wrap(_info, snapshot->pixels.bytes()), snapshot);
+  if (!success) {
+    // A failed encode leaves an unusable encoder behind; the scratch buffer stays reusable.
+    std::lock_guard<std::mutex> ioLock(ioLocker);
+    encoder = nullptr;
+  }
+  std::lock_guard<std::mutex> lock(locker);
+  pendingSnapshot = nullptr;
+  pendingIndex = -1;
 }
 
 size_t SequenceFile::compressFrame(int index, const void* pixels, size_t byteSize) {

@@ -65,8 +65,9 @@ ContentViewModel::ViewTransform ContentViewModel::getViewTransform() const {
 
 void ContentViewModel::zoomAt(double factor, double anchorX, double anchorY,
                               const QSizeF& viewportSize) {
-  auto contentWidth = static_cast<double>(getWidth());
-  auto contentHeight = static_cast<double>(getHeight());
+  auto contentSize = getLogicalContentSize();
+  auto contentWidth = contentSize.width();
+  auto contentHeight = contentSize.height();
   if (viewportSize.isEmpty() || contentWidth <= 0 || contentHeight <= 0) {
     return;
   }
@@ -105,8 +106,9 @@ void ContentViewModel::panBy(double deltaX, double deltaY, const QSizeF& viewpor
   if (std::abs(deltaX) < TRANSFORM_EPSILON && std::abs(deltaY) < TRANSFORM_EPSILON) {
     return;
   }
-  auto contentWidth = static_cast<double>(getWidth());
-  auto contentHeight = static_cast<double>(getHeight());
+  auto contentSize = getLogicalContentSize();
+  auto contentWidth = contentSize.width();
+  auto contentHeight = contentSize.height();
   if (viewportSize.isEmpty() || contentWidth <= 0 || contentHeight <= 0) {
     return;
   }

@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Tests: a residual blend stage on a layer the parent lays out as a flex item. Such a host is not
+     pinned absolutely, so it cannot take the wrapper that the residual stage normally rides on; the
+     stage has to stay in the host's own filter list and still be applied exactly once.
+     Target: BlendFilter  Channel: color  Type: color
+     Ref: - -->
+<pagx width="320" height="200">
+  <Layer left="0" right="0" top="0" bottom="0">
+    <Rectangle left="0" right="0" top="0" bottom="0"/>
+    <Fill color="#F8FAFC"/>
+  </Layer>
+  <Layer left="0" right="0" top="0" bottom="0" layout="horizontal">
+    <Layer id="flexCard" width="160" height="120">
+      <Rectangle position="80,60" size="160,120"/>
+      <Fill color="#1D4ED8"/>
+      <BlendFilter id="flexBlend" color="#F59E0B" blendMode="multiply"/>
+      <BlurFilter id="flexBlur" blurX="2" blurY="2"/>
+    </Layer>
+  </Layer>
+  <Animations>
+    <Animation id="flexBlendAnim" duration="60" frameRate="60" loop="once">
+      <Object target="flexBlend">
+        <Channel name="color" type="color">
+          <Key time="0" value="#F59E0B" interpolation="linear"/>
+          <Key time="60" value="#0284C7"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+</pagx>
