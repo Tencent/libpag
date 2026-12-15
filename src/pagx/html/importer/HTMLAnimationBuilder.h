@@ -53,6 +53,11 @@ struct CssKeyframesRule;
  */
 class HTMLAnimationBuilder {
  public:
+  /** Whether the first supported animation overrides inherited text color. */
+  static bool AnimatesTextColor(
+      const std::unordered_map<std::string, std::string>& style,
+      const std::unordered_map<std::string, html::CssKeyframesRule>& keyframes);
+
   HTMLAnimationBuilder(HTMLDiagnosticSink& sink, HTMLValueParser& valueParser,
                        HTMLIdAllocator& idAllocator);
 

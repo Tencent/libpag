@@ -772,6 +772,25 @@ CLI_TEST(PAGXOptimizerTest, MergeAdjacentGroupsIdenticalSolidColor) {
   ASSERT_EQ(doc->layers[0]->contents.size(), 2u);
 }
 
+CLI_TEST(PAGXOptimizerTest, PreserveNamedPaintWhenAdjacentLiteralHasSameColor) {
+  for (int namedIndex : {0, 1}) {
+    auto doc = PAGXDocument::Make(100, 100);
+    auto* layer = AddTopLayer(doc.get());
+    for (int i = 0; i < 2; ++i) {
+      auto* group = MakeFilledRectGroup(doc.get(), 10, 10, 1, 0, 0);
+      if (i == namedIndex) static_cast<Fill*>(group->elements.back())->color->id = "animated";
+      layer->contents.push_back(group);
+    }
+    PAGXOptimizer::Optimize(doc.get());
+    ASSERT_EQ(layer->contents.size(), 2u);
+    for (int i = 0; i < 2; ++i) {
+      auto* group = static_cast<Group*>(layer->contents[i]);
+      auto* fill = static_cast<Fill*>(group->elements.back());
+      EXPECT_EQ(fill->color->id, i == namedIndex ? "animated" : "");
+    }
+  }
+}
+
 CLI_TEST(PAGXOptimizerTest, MergeDoesNotCollapseDifferentColors) {
   auto doc = PAGXDocument::Make(100, 100);
   auto* layer = AddTopLayer(doc.get());

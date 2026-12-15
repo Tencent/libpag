@@ -708,6 +708,8 @@ bool ColorSourcesEqual(const ColorSource* a, const ColorSource* b) {
   if (a == nullptr || b == nullptr) {
     return false;
   }
+  // Named paints may be targeted independently even when their initial values agree.
+  if (!a->id.empty() || !b->id.empty()) return false;
   if (a->nodeType() != b->nodeType()) {
     return false;
   }
@@ -782,6 +784,8 @@ bool PaintersEqual(const Element* a, const Element* b) {
   if (a == nullptr || b == nullptr) {
     return false;
   }
+  // Named paints may be targeted independently even when their initial values agree.
+  if (!a->id.empty() || !b->id.empty()) return false;
   if (a->nodeType() != b->nodeType()) {
     return false;
   }

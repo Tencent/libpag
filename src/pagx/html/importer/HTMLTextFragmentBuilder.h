@@ -21,6 +21,7 @@
 #include <cmath>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include "pagx/html/importer/HTMLBoxAttributes.h"
 #include "pagx/types/Color.h"
@@ -75,6 +76,7 @@ class HTMLTextFragmentBuilder {
     bool fauxItalic = false;
     float fontSize = HTML_DEFAULT_FONT_SIZE;
     float letterSpacing = 0.0f;
+    const DOMNode* colorOwner = nullptr;
     Color color = {0, 0, 0, 1, ColorSpace::SRGB};
     std::string textDecoration = {};
     // CSS `-webkit-text-stroke` resolved into a stroke width (px) and colour. `strokeWidth` is
@@ -117,6 +119,9 @@ class HTMLTextFragmentBuilder {
   /** Wires the document handle. Must be called once after the document has been constructed. */
   void bindDocument(PAGXDocument* document);
 
+  /** Returns the shared paint for every glyph inheriting this element's animated color. */
+  SolidColor* animatedTextColor(const DOMNode* owner) const;
+
   /** Registers a local @font-face source used by rendered text hosts. Returns false when the file
    *  holds no usable face. @param internalFamily when not null, receives the family name stored
    *  inside the file. */
@@ -154,6 +159,7 @@ class HTMLTextFragmentBuilder {
   Stroke* buildTextStroke(const TextFragment& fragment);
 
  private:
+  std::unordered_map<const DOMNode*, SolidColor*> _animatedTextColors = {};
   TextFragment makeFragment(const HTMLInheritedStyle& inherited);
 
   /** Overlays the data-pagx-* round-trip metadata (original text / font family / font style /
@@ -215,8 +221,7 @@ class HTMLTextFragmentBuilder {
   void populateTextHostContents(std::vector<Element*>& contents,
                                 const std::vector<TextFragment>& fragments,
                                 const HTMLInheritedStyle& inherited, const HTMLBoxAttributes& box,
-                                bool needsTextBox, bool isVertical, bool hasNoWrap,
-                                SolidColor*& textTarget);
+                                bool needsTextBox, bool isVertical, bool hasNoWrap);
 
   /** Emits underline / line-through decoration lines onto `textHost` derived from the
    *  inherited `text-decoration` and `text-decoration-color`. `<overline>` is unsupported

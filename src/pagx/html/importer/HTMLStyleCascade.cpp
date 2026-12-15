@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 #include "base/utils/MathUtil.h"
+#include "pagx/html/importer/HTMLAnimationBuilder.h"
 #include "pagx/html/importer/HTMLCssCascade.h"
 #include "pagx/html/importer/HTMLDetail.h"
 #include "pagx/html/importer/HTMLDiagnosticSink.h"
@@ -363,7 +364,15 @@ HTMLInheritedStyle HTMLStyleCascade::resolveInheritedStyle(const std::shared_ptr
   out.parentCamera.localOrigin.x = NAN;
   out.parentCamera.localOrigin.y = NAN;
   const auto& props = getResolvedStyle(element);
-  CopyProperty(props, "color", out.color);
+  auto color = props.count("color") ? ToLower(Trim(props.at("color"))) : std::string();
+  if (!color.empty() && color != "inherit" && color != "unset" && color != "currentcolor") {
+    out.color = color == "initial" ? HTML_DEFAULT_TEXT_COLOR : props.at("color");
+    out.colorOwner = nullptr;
+  }
+  if ((props.count("animation") || props.count("animation-name")) &&
+      HTMLAnimationBuilder::AnimatesTextColor(props, _keyframes)) {
+    out.colorOwner = element.get();
+  }
   CopyProperty(props, "font-family", out.fontFamily);
   // A replacement may have changed the parent's resolved family without changing its CSS.
   // Rebuild from source CSS so an unmatched child cannot inherit the mapped family.

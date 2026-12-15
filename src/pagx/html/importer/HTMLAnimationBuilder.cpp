@@ -872,6 +872,25 @@ static Frame AnimationGroupingLength(LoopMode loop, Frame cycle, Frame delay, bo
   return loop == LoopMode::Once ? cycle + delay + (trailing ? 1 : 0) : cycle;
 }
 
+bool HTMLAnimationBuilder::AnimatesTextColor(
+    const std::unordered_map<std::string, std::string>& style,
+    const std::unordered_map<std::string, html::CssKeyframesRule>& keyframes) {
+  AnimationSpec spec = {};
+  bool multiple = false;
+  auto shorthand = style.find("animation");
+  if (shorthand != style.end()) ParseAnimationShorthand(shorthand->second, spec, multiple);
+  ApplyAnimationLonghands(style, spec, multiple);
+  auto rule = keyframes.find(spec.name);
+  if (rule == keyframes.end() || spec.durationSeconds <= 0 || AnimationSuppressesPlayback(spec))
+    return false;
+  for (const auto& stop : rule->second.stops) {
+    std::unordered_map<std::string, std::string> properties;
+    ParseStyleString(stop.declarations, properties);
+    if (properties.count("color")) return true;
+  }
+  return false;
+}
+
 void HTMLAnimationBuilder::prepareTiming(const std::unordered_map<std::string, std::string>& style,
                                          bool inlineSvg) {
   auto shorthand = style.find("animation");

@@ -8571,6 +8571,42 @@ PAG_TEST(PAGXHTMLImporterTest, TextAndBackgroundAnimationsBindIndependentPaints)
   }
 }
 
+PAG_TEST(PAGXHTMLImporterTest, InheritedAnimationSharesOnlyTheOwnersTextPaint) {
+  const std::string html = R"HTML(
+    <html><head><style>
+      @keyframes tint {from {color:red} to {color:blue}}
+    </style></head><body style="width:320px;height:130px">
+      <div style="width:290px;height:110px;color:#111111;animation:tint 1s linear forwards">
+        <div><span>First</span><span style="font-weight:bold">Second</span><span style="color:#111111">Same</span><span style="color:lime">Fixed</span></div>
+        <div style="color:inherit">Block</div>
+      </div>
+    </body></html>
+  )HTML";
+  for (bool normalize : {false, true}) {
+    SCOPED_TRACE(normalize);
+    auto doc = normalize ? ParseFromString(html) : ParseRaw(html);
+    ASSERT_NE(doc, nullptr);
+    doc = pagx::PAGXImporter::FromXML(pagx::PAGXExporter::ToXML(*doc));
+    ASSERT_NE(doc, nullptr);
+    ASSERT_EQ(doc->animations.size(), 1u);
+    auto* animation = static_cast<pagx::Animation*>(doc->animations.front());
+    ASSERT_EQ(animation->objects.size(), 1u);
+    auto* target = doc->findNode<pagx::SolidColor>(animation->objects.front()->target);
+    ASSERT_NE(target, nullptr);
+    size_t bound = 0;
+    size_t fixed = 0;
+    for (auto& node : doc->nodes) {
+      if (node->nodeType() != pagx::NodeType::Fill) continue;
+      auto* color = static_cast<pagx::Fill*>(node.get())->color;
+      if (color == target) ++bound;
+      else
+        ++fixed;
+    }
+    EXPECT_EQ(bound, 3u);
+    EXPECT_EQ(fixed, 2u);
+  }
+}
+
 PAG_TEST(PAGXHTMLImporterTest, BackgroundAnimationDoesNotBindDescendantText) {
   auto doc = ParseRaw(R"HTML(
     <html><head><style>

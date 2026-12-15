@@ -33,6 +33,8 @@
 
 namespace pagx {
 
+struct DOMNode;
+
 /**
  * Default CSS font-size used for HTML text leaves before any user style is applied.
  */
@@ -86,6 +88,8 @@ struct HTMLInheritedStyle {
   float parentWidthPx = NAN;
   float parentHeightPx = NAN;
   std::string color = {};
+  // The element whose animated CSS color is inherited by this run.
+  const DOMNode* colorOwner = nullptr;
   std::string fontFamily = {};
   std::string fontSize = {};
   std::string fontWeight = {};

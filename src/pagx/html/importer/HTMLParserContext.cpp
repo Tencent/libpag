@@ -526,7 +526,9 @@ std::shared_ptr<PAGXDocument> HTMLParserContext::parseDOM(const std::shared_ptr<
   // (including the semantic paints bound to color channels) exists. See spec §13.
   for (auto& entry : _pendingAnimations) {
     const auto& style = _styleCascade->getResolvedStyle(entry.element);
-    _animationBuilder->buildForElement(style, entry.layer, _layerBuilder->paintTargets(entry.layer),
+    auto paints = _layerBuilder->paintTargets(entry.layer);
+    paints.text = _textFragmentBuilder->animatedTextColor(entry.element.get());
+    _animationBuilder->buildForElement(style, entry.layer, paints,
                                        _styleCascade->getTransformReferenceSize(entry.element));
   }
   // Inline-SVG shape animations (`fill` / `stroke` / `stroke-dashoffset` on `<path>` etc.). Their
