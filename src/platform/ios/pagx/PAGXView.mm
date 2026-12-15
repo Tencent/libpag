@@ -2283,16 +2283,15 @@ static NSNumber* _testFreezeProgress = nil;
       if (view.hidden) {
         continue;
       }
-      // drawViewHierarchyInRect: renders the view where it already sits, so the context is not
-      // moved for it. UIKit refuses to render a hierarchy when the host is not on screen, which
-      // happens in a test host, so the layer is rendered at the slot position in that case.
-      if ([view drawViewHierarchyInRect:view.bounds afterScreenUpdates:YES]) {
-        continue;
-      }
+      // drawViewHierarchyInRect: draws into the given rect of the current context, so the context
+      // has to be moved to the slot position first. UIKit refuses to render a hierarchy when the
+      // host is not on screen, which happens in a test host, so the layer is rendered instead.
       CGContextSaveGState(context.CGContext);
       CGContextTranslateCTM(context.CGContext, view.frame.origin.x,
                             view.frame.origin.y - contentTop);
-      [view.layer renderInContext:context.CGContext];
+      if (![view drawViewHierarchyInRect:view.bounds afterScreenUpdates:YES]) {
+        [view.layer renderInContext:context.CGContext];
+      }
       CGContextRestoreGState(context.CGContext);
     }
   }];

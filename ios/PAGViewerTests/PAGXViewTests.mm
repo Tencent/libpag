@@ -500,6 +500,9 @@ PAGXTheme* ThemeForTraits(UITraitCollection* traits) {
   self.continueAfterFailure = NO;
   self.window = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 414, 400)];
   self.window.rootViewController = [[UIViewController alloc] init];
+  // The theme cases expect the light colors first, so the appearance is pinned here instead of
+  // following the system setting of the device the suite runs on.
+  self.window.overrideUserInterfaceStyle = UIUserInterfaceStyleLight;
   [self.window makeKeyAndVisible];
   self.hostView = [[UIView alloc] initWithFrame:self.window.bounds];
   [self.window.rootViewController.view addSubview:self.hostView];
