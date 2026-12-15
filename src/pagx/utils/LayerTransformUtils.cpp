@@ -28,6 +28,28 @@ bool IsFiniteMatrix(const Matrix& matrix) {
          std::isfinite(matrix.d) && std::isfinite(matrix.tx) && std::isfinite(matrix.ty);
 }
 
+bool IsLayerChannelMaskedByStaticTransform(const Layer* layer, const std::string& channel) {
+  if (layer == nullptr) {
+    return false;
+  }
+  bool hasStaticMatrix = !layer->matrix.isIdentity() && IsFiniteMatrix(layer->matrix);
+  bool hasStaticMatrix3D = !layer->matrix3D.isIdentity() && IsFiniteMatrix3D(layer->matrix3D);
+  if (!hasStaticMatrix && !hasStaticMatrix3D) {
+    return false;
+  }
+  Matrix3DComponent component = Matrix3DComponent::RotateX;
+  if (Matrix3DComponentFromChannel(channel, &component)) {
+    return true;
+  }
+  if (channel == "x" || channel == "y") {
+    return true;
+  }
+  if (channel == "matrix") {
+    return hasStaticMatrix3D;
+  }
+  return channel == "z" && hasStaticMatrix3D;
+}
+
 bool HasPerspective(const Matrix3D& matrix) {
   return matrix.getRowColumn(3, 0) != 0 || matrix.getRowColumn(3, 1) != 0 ||
          matrix.getRowColumn(3, 2) != 0;

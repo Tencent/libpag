@@ -18,11 +18,20 @@
 
 #pragma once
 
+#include <memory>
 #include <vector>
+#include "pagx/SVGExporter.h"
 #include "pagx/nodes/Element.h"
 #include "pagx/nodes/Layer.h"
 
 namespace pagx {
+
+class PAGXDocument;
+class SVGExportBudget;
+
+/** Validates reachable references and bounded source geometry before recursive layout or rendering. */
+bool ValidateReachableInput(PAGXDocument* document, const SVGExportOptions& options,
+                            const std::shared_ptr<SVGExportBudget>& budget);
 
 /**
  * Result of probing a Layer (or sub-tree of Elements) for features that the SVG emitter cannot

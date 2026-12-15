@@ -28,15 +28,15 @@ void Rectangle::onMeasure(LayoutContext*) {
   float h = std::isnan(height) ? size.height : height;
   // position specifies the rectangle center. When position.x/y is NaN, the rectangle's top-left is
   // placed at the origin (0, 0).
-  preferredX = std::isnan(position.x) ? 0 : (position.x - w * 0.5f);
-  preferredY = std::isnan(position.y) ? 0 : (position.y - h * 0.5f);
-  preferredWidth = w;
-  preferredHeight = h;
+  preferredX() = std::isnan(position.x) ? 0 : (position.x - w * 0.5f);
+  preferredY() = std::isnan(position.y) ? 0 : (position.y - h * 0.5f);
+  preferredWidth() = w;
+  preferredHeight() = h;
 }
 
 void Rectangle::setLayoutSize(LayoutContext*, float targetWidth, float targetHeight) {
-  layoutWidth = !std::isnan(targetWidth) ? targetWidth : preferredWidth;
-  layoutHeight = !std::isnan(targetHeight) ? targetHeight : preferredHeight;
+  layoutWidth() = !std::isnan(targetWidth) ? targetWidth : preferredWidth();
+  layoutHeight() = !std::isnan(targetHeight) ? targetHeight : preferredHeight();
 }
 
 Point Rectangle::renderPosition() const {

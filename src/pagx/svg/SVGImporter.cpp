@@ -125,6 +125,22 @@ std::shared_ptr<PAGXDocument> SVGParserContext::parseFile(const std::string& fil
 // LayerBuilder::resolvePendingMasks' own setVisible(true)).
 static void RestoreMaskLayerVisibility(Layer* layer);
 
+// SVG resolves mask/clipPath content in the user space of the referencing element, while every
+// converted mask layer is hoisted to the document root. Baking the referencing element's
+// accumulated matrix into the mask layer keeps the mask geometry at the SVG position.
+static void BakeMaskOwnerSpace(Layer* layer, const Matrix& parentMatrix) {
+  if (layer == nullptr) {
+    return;
+  }
+  Matrix global = parentMatrix * layer->matrix;
+  if (layer->mask != nullptr) {
+    layer->mask->matrix = global * layer->mask->matrix;
+  }
+  for (auto* child : layer->children) {
+    BakeMaskOwnerSpace(child, global);
+  }
+}
+
 std::shared_ptr<PAGXDocument> SVGParserContext::parseDOM(const std::shared_ptr<XMLDOM>& dom) {
   auto root = dom->getRootNode();
   if (!root || root->name != "svg") {
@@ -259,6 +275,12 @@ std::shared_ptr<PAGXDocument> SVGParserContext::parseDOM(const std::shared_ptr<X
   // downstream consumers once merging is done.
   for (auto* layer : convertedLayers) {
     RestoreMaskLayerVisibility(layer);
+  }
+
+  // Mask layers sit at the document root, so the referencing element's accumulated matrix has to
+  // be baked in before any viewBox wrapper introduces a shared parent transform.
+  for (auto* layer : convertedLayers) {
+    BakeMaskOwnerSpace(layer, Matrix::Identity());
   }
 
   // Apply content transform if needed. The viewBox -> target mapping must affect both the
@@ -419,23 +441,27 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
     std::string clipId = resolveUrl(clipPathAttr);
     auto clipIt = _defs.find(clipId);
     if (clipIt != _defs.end()) {
-      // Check if the clipPath is a single full-canvas rect, which has no visual effect.
-      bool isFullCanvasClip = false;
       auto clipElement = clipIt->second;
       auto firstChild = clipElement->getFirstChild();
-      if (firstChild && !firstChild->getNextSibling() && firstChild->name == "rect") {
-        std::string rectTransform = getAttribute(firstChild, "transform");
-        if (rectTransform.empty()) {
-          float cx = parseLength(getAttribute(firstChild, "x"), _viewBoxWidth);
-          float cy = parseLength(getAttribute(firstChild, "y"), _viewBoxHeight);
-          float cw = parseLength(getAttribute(firstChild, "width"), _viewBoxWidth);
-          float ch = parseLength(getAttribute(firstChild, "height"), _viewBoxHeight);
-          if (cx <= 0 && cy <= 0 && cw >= _viewBoxWidth && ch >= _viewBoxHeight) {
-            isFullCanvasClip = true;
-          }
+      // A single plain rect keeps clipping as scrollRect only when it starts at the origin: TGFX
+      // applies scrollRect as a content translation, so a non-zero origin would move the clipped
+      // content instead of just clipping it. Everything else uses the contour mask.
+      bool mappedToScrollRect = false;
+      if (firstChild && !firstChild->getNextSibling() && firstChild->name == "rect" &&
+          getAttribute(firstChild, "transform").empty() && getAttribute(firstChild, "rx").empty() &&
+          getAttribute(firstChild, "ry").empty() &&
+          getAttribute(clipElement, "clipPathUnits") != "objectBoundingBox") {
+        float cx = parseLength(getAttribute(firstChild, "x"), _viewBoxWidth);
+        float cy = parseLength(getAttribute(firstChild, "y"), _viewBoxHeight);
+        float cw = parseLength(getAttribute(firstChild, "width"), _viewBoxWidth);
+        float ch = parseLength(getAttribute(firstChild, "height"), _viewBoxHeight);
+        if (cx == 0.0f && cy == 0.0f && cw > 0 && ch > 0) {
+          layer->hasScrollRect = true;
+          layer->scrollRect = Rect::MakeXYWH(cx, cy, cw, ch);
+          mappedToScrollRect = true;
         }
       }
-      if (!isFullCanvasClip) {
+      if (!mappedToScrollRect) {
         // Convert clipPath element to a mask layer.
         auto clipLayer = convertMaskElement(clipElement, inheritedStyle);
         if (clipLayer) {
@@ -445,7 +471,7 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
             // so that the mask stays on the inner layer and clip-path goes on the outer layer.
             auto wrapperLayer = _document->makeNode<Layer>();
             wrapperLayer->mask = clipLayer;
-            wrapperLayer->maskType = MaskType::Alpha;
+            wrapperLayer->maskType = clipPathMaskType(clipElement);
             // Move properties from layer to wrapper.
             wrapperLayer->id = std::move(layer->id);
             wrapperLayer->matrix = layer->matrix;
@@ -458,8 +484,7 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
             layer = wrapperLayer;
           } else {
             layer->mask = clipLayer;
-            // SVG clip-path uses alpha (shape outline) for clipping.
-            layer->maskType = MaskType::Alpha;
+            layer->maskType = clipPathMaskType(clipElement);
             // Add clip layer as invisible layer to the document.
             _maskLayers.push_back(clipLayer);
           }
@@ -1145,6 +1170,65 @@ static bool IsUrlPaint(const std::string& paint) {
   return paint.rfind("url(", 0) == 0;
 }
 
+// Resolves the CSS text-transform values that change only ASCII letter case. full-width and
+// full-size-kana require character folding and are left to the viewer.
+static int ResolveTextTransform(const std::string& value) {
+  if (value.find("uppercase") != std::string::npos) {
+    return 1;
+  }
+  if (value.find("lowercase") != std::string::npos) {
+    return 2;
+  }
+  if (value.find("capitalize") != std::string::npos) {
+    return 3;
+  }
+  return 0;
+}
+
+static void ApplyTextTransform(std::string* text, int textTransform) {
+  if (text == nullptr) {
+    return;
+  }
+  if (textTransform == 1) {
+    for (auto& ch : *text) {
+      if (ch >= 'a' && ch <= 'z') {
+        ch = static_cast<char>(ch - ('a' - 'A'));
+      }
+    }
+    return;
+  }
+  if (textTransform == 2) {
+    for (auto& ch : *text) {
+      if (ch >= 'A' && ch <= 'Z') {
+        ch = static_cast<char>(ch + ('a' - 'A'));
+      }
+    }
+    return;
+  }
+  if (textTransform == 3) {
+    bool wordStart = true;
+    for (auto& ch : *text) {
+      const bool letter = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+      if (letter && wordStart && ch >= 'a' && ch <= 'z') {
+        ch = static_cast<char>(ch - ('a' - 'A'));
+      }
+      wordStart = !letter && ch != '\'';
+    }
+  }
+}
+
+// Maps the SVG text-decoration tokens Ardot can represent. Overline has no Ardot enum and is
+// ignored; when both underline and line-through are present underline wins.
+static int ResolveTextDecoration(const std::string& value) {
+  if (value.find("underline") != std::string::npos) {
+    return 1;
+  }
+  if (value.find("line-through") != std::string::npos) {
+    return 2;
+  }
+  return 0;
+}
+
 Group* SVGParserContext::convertText(const std::shared_ptr<DOMNode>& element,
                                      const InheritedStyle& inheritedStyle) {
   auto group = _document->makeNode<Group>();
@@ -1188,14 +1272,20 @@ Group* SVGParserContext::convertText(const std::shared_ptr<DOMNode>& element,
   if (state.textPathElement) {
     auto normalized = NormalizeTextWhitespace(state.textContent);
     if (!normalized.empty()) {
-      emittedRuns.push_back(TextLine{x, y, normalized});
+      emittedRuns.push_back(TextLine{x,
+                                     y,
+                                     normalized,
+                                     {},
+                                     1.0f,
+                                     ResolveTextDecoration(inheritedStyle.textDecoration),
+                                     ResolveTextTransform(inheritedStyle.textTransform)});
     }
   } else {
     for (const auto& line : state.lines) {
       auto normalized = NormalizeTextWhitespace(line.text);
       if (!normalized.empty()) {
-        emittedRuns.push_back(
-            TextLine{line.startX, line.baseline, normalized, line.fill, line.fillOpacity});
+        emittedRuns.push_back(TextLine{line.startX, line.baseline, normalized, line.fill,
+                                       line.fillOpacity, line.decoration, line.textTransform});
       }
     }
   }
@@ -1292,7 +1382,9 @@ Group* SVGParserContext::convertText(const std::shared_ptr<DOMNode>& element,
     for (const auto& run : emittedRuns) {
       auto text = _document->makeNode<Text>();
       text->position = {run.startX, run.baseline};
-      text->text = run.text;
+      std::string transformedText = run.text;
+      ApplyTextTransform(&transformedText, run.textTransform);
+      text->text = transformedText;
       if (!fontFamily.empty()) {
         text->fontFamily = fontFamily;
       }
@@ -1304,6 +1396,9 @@ Group* SVGParserContext::convertText(const std::shared_ptr<DOMNode>& element,
         text->letterSpacing = letterSpacingValue;
       }
       text->textAnchor = textAnchorValue;
+      if (run.decoration != 0) {
+        text->customData["text-decoration"] = std::to_string(run.decoration);
+      }
       auto fill = run.fill.empty() ? elementFill : run.fill;
       if (!uniformFill && fill != "none") {
         auto runGroup = _document->makeNode<Group>();
@@ -1425,7 +1520,9 @@ void SVGParserContext::collectTextRuns(const std::shared_ptr<DOMNode>& element,
       bool opacityChanged = currentLine != nullptr && currentLine->fillOpacity != fillOpacity &&
                             anchored && IsSolidTextPaint(fill);
       if (opensLine || fillChanged || opacityChanged) {
-        state->lines.push_back(TextLine{state->currentX, state->currentY, "", fill, fillOpacity});
+        state->lines.push_back(TextLine{state->currentX, state->currentY, "", fill, fillOpacity,
+                                        ResolveTextDecoration(childStyle.textDecoration),
+                                        ResolveTextTransform(childStyle.textTransform)});
         state->currentLineIndex = static_cast<int>(state->lines.size()) - 1;
         currentLine = &state->lines.back();
       }
@@ -1702,7 +1799,7 @@ Layer* SVGParserContext::convertUseContainer(const std::shared_ptr<DOMNode>& use
           // mask stays on the inner one.
           auto* wrapper = _document->makeNode<Layer>();
           wrapper->mask = clipLayer;
-          wrapper->maskType = MaskType::Alpha;
+          wrapper->maskType = clipPathMaskType(clipIt->second);
           wrapper->matrix = group->matrix;
           wrapper->alpha = group->alpha;
           group->matrix = Matrix::Identity();
@@ -1712,7 +1809,7 @@ Layer* SVGParserContext::convertUseContainer(const std::shared_ptr<DOMNode>& use
           group = wrapper;
         } else {
           group->mask = clipLayer;
-          group->maskType = MaskType::Alpha;
+          group->maskType = clipPathMaskType(clipIt->second);
           _maskLayers.push_back(clipLayer);
         }
       }
@@ -2010,12 +2107,53 @@ static void EnsureOpaqueClipMaskFill(const std::shared_ptr<PAGXDocument>& docume
   EnsureOpaqueClipFill(document, layer->contents);
 }
 
+static bool IsClipPathShape(const std::shared_ptr<DOMNode>& node) {
+  const std::string& name = node->name;
+  return name == "rect" || name == "circle" || name == "ellipse" || name == "path" ||
+         name == "polygon" || name == "polyline" || name == "line";
+}
+
+bool SVGParserContext::clipPathContentHasStroke(const std::shared_ptr<DOMNode>& element,
+                                                bool inheritedStroke) {
+  if (element == nullptr) {
+    return false;
+  }
+  bool stroked = inheritedStroke;
+  std::string stroke = getAttribute(element, "stroke");
+  if (!stroke.empty()) {
+    stroked = stroke != "none";
+  }
+  if (IsClipPathShape(element)) {
+    return stroked;
+  }
+  // A <use> can resolve to a stroked shape the walker cannot inspect from here.
+  if (element->name == "use") {
+    return true;
+  }
+  for (auto child = element->getFirstChild(); child; child = child->getNextSibling()) {
+    if (clipPathContentHasStroke(child, stroked)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+MaskType SVGParserContext::clipPathMaskType(const std::shared_ptr<DOMNode>& clipElement) {
+  if (clipElement == nullptr) {
+    return MaskType::Alpha;
+  }
+  if (getAttribute(clipElement, "clipPathUnits") == "objectBoundingBox") {
+    return MaskType::Alpha;
+  }
+  return clipPathContentHasStroke(clipElement, false) ? MaskType::Alpha : MaskType::Contour;
+}
+
 Layer* SVGParserContext::convertMaskElement(const std::shared_ptr<DOMNode>& maskElement,
                                             const InheritedStyle& parentStyle) {
   auto maskLayer = _document->makeNode<Layer>();
   maskLayer->id = getAttribute(maskElement, "id");
   maskLayer->name = maskLayer->id;
-  maskLayer->visible = false;
+  maskLayer->visible = true;
 
   // Compute inherited style from the mask element itself (it may have fill="white" etc.).
   InheritedStyle maskStyle = computeInheritedStyle(maskElement, parentStyle);
@@ -2586,6 +2724,8 @@ InheritedStyle SVGParserContext::computeInheritedStyle(const std::shared_ptr<DOM
       {"font-style", &InheritedStyle::fontStyle},
       {"letter-spacing", &InheritedStyle::letterSpacing},
       {"text-anchor", &InheritedStyle::textAnchor},
+      {"text-decoration", &InheritedStyle::textDecoration},
+      {"text-transform", &InheritedStyle::textTransform},
   };
 
   for (const auto& [propName, memberPtr] : StyleProperties) {
@@ -3366,6 +3506,10 @@ static bool isSimpleShapeLayer(const Layer* layer, const Element*& outGeometry,
     return false;
   }
   if (layer->mask != nullptr) {
+    return false;
+  }
+  // Merging copies only the id, so a scrollRect clip would be dropped with the source layer.
+  if (layer->hasScrollRect) {
     return false;
   }
   if (!layer->matrix.isIdentity() || layer->alpha != 1.0f) {

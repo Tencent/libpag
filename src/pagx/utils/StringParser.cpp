@@ -23,6 +23,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <unordered_map>
 #include "base/utils/Log.h"
 
@@ -32,15 +33,20 @@ namespace pagx {
 // Helper macro for enum string conversions
 //==============================================================================
 
+template <typename EnumType>
+static std::unordered_map<std::string, EnumType> ReverseEnumMap(
+    const std::unordered_map<EnumType, std::string>& values) {
+  std::unordered_map<std::string, EnumType> result;
+  for (const auto& pair : values) {
+    result[pair.second] = pair.first;
+  }
+  return result;
+}
+
 #define DEFINE_ENUM_CONVERSION(EnumType, DefaultValue, ...)                                     \
   static const std::unordered_map<EnumType, std::string> EnumType##ToStringMap = {__VA_ARGS__}; \
-  static const std::unordered_map<std::string, EnumType> StringTo##EnumType##Map = [] {         \
-    std::unordered_map<std::string, EnumType> map = {};                                         \
-    for (const auto& pair : EnumType##ToStringMap) {                                            \
-      map[pair.second] = pair.first;                                                            \
-    }                                                                                           \
-    return map;                                                                                 \
-  }();                                                                                          \
+  static const std::unordered_map<std::string, EnumType> StringTo##EnumType##Map =              \
+      ReverseEnumMap(EnumType##ToStringMap);                                                    \
   std::string EnumType##ToString(EnumType value) {                                              \
     auto it = EnumType##ToStringMap.find(value);                                                \
     return it != EnumType##ToStringMap.end() ? it->second : "";                                 \
@@ -593,6 +599,19 @@ float NormaliseHueDegrees(float value, const std::string& unit) {
   return deg;
 }
 
+bool ConsumeCSSColorChannel(const char*& ptr, const char* end, float& out) {
+  float value = 0;
+  if (!ConsumeNumber(ptr, end, value)) {
+    return false;
+  }
+  auto unit = ConsumeUnit(ptr, end);
+  if (!unit.empty() && unit != "%") {
+    return false;
+  }
+  out = unit == "%" ? value / 100.0f : value;
+  return true;
+}
+
 float HueToRgbChannel(float p, float q, float t) {
   if (t < 0.0f) t += 1.0f;
   if (t > 1.0f) t -= 1.0f;
@@ -765,22 +784,10 @@ bool ParseCSSColorFunction(const std::string& value, Color& out) {
   // targeted diagnostic instead of silently picking the wrong primaries.
   if (space != "srgb") return false;
 
-  auto consumeChannel = [&](float& outValue) -> bool {
-    float v = 0;
-    if (!ConsumeNumber(ptr, end, v)) return false;
-    std::string unit = ConsumeUnit(ptr, end);
-    // CSS Color 4: a percentage is mapped to the 0..1 channel range; unitless values are
-    // already on 0..1. Anything else (deg/em/...) is invalid here.
-    if (!unit.empty() && unit != "%") return false;
-    if (unit == "%") v /= 100.0f;
-    outValue = v;
-    return true;
-  };
-
   float r = 0, g = 0, b = 0, a = 1.0f;
-  if (!consumeChannel(r)) return false;
-  if (!consumeChannel(g)) return false;
-  if (!consumeChannel(b)) return false;
+  if (!ConsumeCSSColorChannel(ptr, end, r)) return false;
+  if (!ConsumeCSSColorChannel(ptr, end, g)) return false;
+  if (!ConsumeCSSColorChannel(ptr, end, b)) return false;
   while (ptr < end && (*ptr == ' ' || *ptr == '\t' || *ptr == '\n' || *ptr == '\r')) {
     ++ptr;
   }

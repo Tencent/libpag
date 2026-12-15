@@ -33,6 +33,10 @@ Matrix3D LiftMatrixToMatrix3D(const Matrix& matrix, float z);
 // Returns true if all values of the 2D matrix are finite.
 bool IsFiniteMatrix(const Matrix& matrix);
 
+// Returns true when a non-identity authored matrix already overrides channel, so the runtime target
+// ignores the write instead of rejecting the actor as invalid.
+bool IsLayerChannelMaskedByStaticTransform(const Layer* layer, const std::string& channel);
+
 // Returns true if the matrix projects with a w that depends on the point, i.e. its perspective row
 // has a non-zero x, y or z coefficient. A scaled homogeneous row (m33 != 1) is still affine.
 bool HasPerspective(const Matrix3D& matrix);

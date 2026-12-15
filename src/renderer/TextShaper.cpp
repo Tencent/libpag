@@ -19,6 +19,8 @@
 #ifdef PAG_USE_HARFBUZZ
 
 #include "TextShaper.h"
+#include <cmath>
+#include <limits>
 #include <list>
 #include <map>
 #include <memory>
@@ -45,10 +47,16 @@ static void DestroyDataPointerTypeface(void* ctx) {
   delete reinterpret_cast<DataPointer<tgfx::Typeface>*>(ctx);
 }
 
+// Typeface owns table allocation; the visible table is bounded before the shaping provider uses it.
 static hb_blob_t* GetTable(hb_face_t*, hb_tag_t tag, void* userData) {
   auto typeface = reinterpret_cast<DataPointer<tgfx::Typeface>*>(userData)->data;
   auto tableData = typeface->copyTableData(tag);
   if (tableData == nullptr) {
+    return nullptr;
+  }
+  auto budget = GetAllocationBudget();
+  if (tableData->size() > std::numeric_limits<unsigned int>::max() ||
+      !CheckAllocationCount(budget, AllocationKind::WorkingBytes, tableData->size())) {
     return nullptr;
   }
   auto wrapper = new DataPointer<tgfx::Data>(tableData);
@@ -155,9 +163,8 @@ static std::shared_ptr<hb_font_t> CreateHBFont(const std::shared_ptr<tgfx::Typef
 }
 
 // Shapes a single run. The run must be homogeneous in font and script.
-static std::vector<ShapedGlyph> ShapeRun(const std::string& text, size_t byteOffset,
-                                         size_t byteLength, const tgfx::Font& font,
-                                         hb_script_t script, bool vertical, bool rtl) {
+static ShapingResult ShapeRun(const std::string& text, size_t byteOffset, size_t byteLength,
+                              const tgfx::Font& font, hb_script_t script, bool vertical, bool rtl) {
   auto typeface = font.getTypeface();
   auto hbFont = CreateHBFont(typeface);
   if (hbFont == nullptr) {
@@ -193,21 +200,45 @@ static std::vector<ShapedGlyph> ShapeRun(const std::string& text, size_t byteOff
   }
 
   hb_shape(hbFont.get(), buffer.get(), features, featureCount);
+  if (!hb_buffer_allocation_successful(buffer.get())) {
+    return {};
+  }
 
   unsigned int glyphCount = 0;
   auto* infos = hb_buffer_get_glyph_infos(buffer.get(), &glyphCount);
-  auto* positions = hb_buffer_get_glyph_positions(buffer.get(), &glyphCount);
+  unsigned int positionCount = 0;
+  auto* positions = hb_buffer_get_glyph_positions(buffer.get(), &positionCount);
+  if (glyphCount != positionCount ||
+      (glyphCount > 0 && (infos == nullptr || positions == nullptr))) {
+    return {};
+  }
 
   auto upem = static_cast<float>(typeface->unitsPerEm());
-  if (upem == 0) {
-    upem = 1;
+  if (upem <= 0) {
+    return {};
   }
   auto fontSize = font.getSize();
   auto scale = fontSize / upem;
 
-  std::vector<ShapedGlyph> result;
-  result.reserve(glyphCount);
+  ShapingResult result = {};
+  auto budget = GetAllocationBudget();
+  AllocationReservation glyphs(budget, AllocationKind::Glyphs);
+  size_t bytes = 0;
+  if (!glyphs.resize(glyphCount) ||
+      !CheckedAllocationSize(glyphCount, sizeof(ShapedGlyph), &bytes)) {
+    budget->reject("shaped glyph allocation size is invalid");
+    return {};
+  }
+  result.storage = std::make_shared<AllocationReservation>(budget, AllocationKind::WorkingBytes);
+  if (!result.storage->resize(bytes)) {
+    return {};
+  }
+  result.glyphs.reserve(glyphCount);
+  glyphs.commit();
   for (unsigned int i = 0; i < glyphCount; ++i) {
+    if (infos[i].codepoint == 0 || infos[i].codepoint > std::numeric_limits<tgfx::GlyphID>::max()) {
+      return {};
+    }
     ShapedGlyph glyph = {};
     glyph.glyphID = static_cast<tgfx::GlyphID>(infos[i].codepoint);
     glyph.cluster = infos[i].cluster;
@@ -216,8 +247,13 @@ static std::vector<ShapedGlyph> ShapeRun(const std::string& text, size_t byteOff
     glyph.xOffset = static_cast<float>(positions[i].x_offset) * scale;
     glyph.yOffset = static_cast<float>(positions[i].y_offset) * scale;
     glyph.font = font;
-    result.push_back(glyph);
+    if (!std::isfinite(glyph.xAdvance) || !std::isfinite(glyph.yAdvance) ||
+        !std::isfinite(glyph.xOffset) || !std::isfinite(glyph.yOffset)) {
+      return {};
+    }
+    result.glyphs.push_back(glyph);
   }
+  result.success = true;
   return result;
 }
 
@@ -247,8 +283,9 @@ static hb_script_t ResolveScript(int32_t codepoint, hb_script_t lastScript) {
 // Performs combined font + script itemization. Each character is assigned the best available font
 // and an effective script. Adjacent characters sharing both font and script are merged into runs.
 static std::vector<ShapingRun> ItemizeRuns(const std::string& text, const tgfx::Font& primaryFont,
-                                           LayoutContext& layoutContext) {
+                                           LayoutContext& layoutContext, size_t characterCount) {
   std::vector<ShapingRun> runs;
+  runs.reserve(characterCount);
   size_t pos = 0;
   const tgfx::Font* lastFont = nullptr;
   hb_script_t lastScript = HB_SCRIPT_COMMON;
@@ -308,28 +345,64 @@ static std::vector<ShapingRun> ItemizeRuns(const std::string& text, const tgfx::
   return runs;
 }
 
-std::vector<ShapedGlyph> TextShaper::Shape(const std::string& text, const tgfx::Font& primaryFont,
-                                           LayoutContext& layoutContext, bool vertical, bool rtl) {
-  if (text.empty()) {
+ShapingResult TextShaper::Shape(const std::string& text, const tgfx::Font& primaryFont,
+                                LayoutContext& layoutContext, bool vertical, bool rtl) {
+  if (text.size() > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+      !std::isfinite(primaryFont.getSize())) {
     return {};
   }
-
-  // Phase 1: Combined font + script itemization.
-  auto shapingRuns = ItemizeRuns(text, primaryFont, layoutContext);
+  auto budget = layoutContext.getAllocationBudget();
+  ScopedAllocationBudget allocationScope(budget);
+  if (budget->failed()) {
+    return {};
+  }
+  if (text.empty()) {
+    return {true, {}, nullptr};
+  }
+  size_t characterCount = 0;
+  for (size_t position = 0; position < text.size();) {
+    if (characterCount >= budget->remaining(AllocationKind::Glyphs)) {
+      budget->reject("source allocation budget exceeded: shaping input glyphs");
+      return {};
+    }
+    position += UTF8CharLength(text.data() + position, text.size() - position);
+    ++characterCount;
+  }
+  size_t itemBytes = 0;
+  if (!CheckedAllocationSize(characterCount, sizeof(ShapingRun) + sizeof(tgfx::Font) + 128,
+                             &itemBytes)) {
+    budget->reject("shaping itemization allocation size overflow");
+    return {};
+  }
+  AllocationReservation itemStorage(budget, AllocationKind::WorkingBytes);
+  if (!itemStorage.resize(itemBytes)) {
+    return {};
+  }
+  auto shapingRuns = ItemizeRuns(text, primaryFont, layoutContext, characterCount);
   if (shapingRuns.empty()) {
     return {};
   }
-
-  // Phase 2: Per-run shaping — shape each run independently with full text context.
-  std::vector<ShapedGlyph> result;
-  result.reserve(text.size() / 2 + 1);
-
-  for (auto& run : shapingRuns) {
+  ShapingResult result = {};
+  result.storage = std::make_shared<AllocationReservation>(budget, AllocationKind::WorkingBytes);
+  for (const auto& run : shapingRuns) {
     auto shaped = ShapeRun(text, run.byteStart, run.byteEnd - run.byteStart, run.font, run.script,
                            vertical, rtl);
-    result.insert(result.end(), shaped.begin(), shaped.end());
+    if (!shaped.success ||
+        shaped.glyphs.size() > std::numeric_limits<size_t>::max() - result.glyphs.size()) {
+      return {};
+    }
+    size_t count = result.glyphs.size() + shaped.glyphs.size();
+    size_t bytes = 0;
+    AllocationReservation copyGlyphs(budget, AllocationKind::Glyphs);
+    if (!CheckedAllocationSize(count, sizeof(ShapedGlyph), &bytes) ||
+        !copyGlyphs.resize(shaped.glyphs.size()) || !result.storage->resize(bytes)) {
+      return {};
+    }
+    result.glyphs.reserve(count);
+    result.glyphs.insert(result.glyphs.end(), shaped.glyphs.begin(), shaped.glyphs.end());
+    copyGlyphs.commit();
   }
-
+  result.success = true;
   return result;
 }
 

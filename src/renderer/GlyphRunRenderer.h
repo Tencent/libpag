@@ -19,7 +19,9 @@
 #pragma once
 
 #include <memory>
+#include <unordered_map>
 #include <vector>
+#include "pagx/TextLayout.h"
 #include "tgfx/core/Matrix.h"
 #include "tgfx/core/TextBlob.h"
 #include "tgfx/core/Typeface.h"
@@ -44,25 +46,37 @@ struct TextLayoutGlyphRun;
 class GlyphRunRenderer {
  public:
   /**
-   * Builds a TextBlob from a Text element's embedded GlyphRuns (pagx::GlyphRun), applying the
-   * inverse matrix to convert from layout coordinates to Text local coordinates. Writes the
-   * resulting TextBlob and per-glyph anchors directly into text->glyphData.
-   *
-   * Side effect: lazily caches a built tgfx::Typeface on each referenced pagx::Font node, so
-   * concurrent calls touching overlapping Font nodes are not safe; callers must serialize per
-   * PAGXDocument.
+   * Per-build typeface cache. An entry with a null value records a failed build so pathological
+   * fonts are not retried, matching the node-level render cache semantics without writing into
+   * the shared Font node.
    */
-  static void BuildTextBlob(Text* text, const tgfx::Matrix& inverseMatrix);
+  using TypefaceCache = std::unordered_map<const Font*, std::shared_ptr<tgfx::Typeface>>;
+
+  struct BuildResult {
+    TextLayoutStatus status = TextLayoutStatus::Failed;
+    std::shared_ptr<tgfx::TextBlob> textBlob = nullptr;
+    std::vector<tgfx::Point> anchors = {};
+  };
 
   /**
-   * Builds a TextBlob from runtime layout glyph runs (TextLayoutGlyphRun), applying the inverse
-   * matrix to convert from layout coordinates to Text local coordinates.
+   * Builds embedded runs atomically without modifying Text. A null cache uses the Font render
+   * cache; export callers supply a private cache. ValidEmpty is distinct from a failed build.
    */
-  static std::shared_ptr<tgfx::TextBlob> BuildTextBlobFromLayoutRuns(
-      const std::vector<TextLayoutGlyphRun>& runs, const tgfx::Matrix& inverseMatrix);
+  static BuildResult BuildTextBlob(const Text* text, const tgfx::Matrix& inverseMatrix,
+                                   TypefaceCache* typefaceCache = nullptr);
+
+  /**
+   * Builds layout runs atomically in Text-local coordinates. Invalid fonts, placement data and
+   * blob allocation reject the entire result rather than returning partial glyphs.
+   */
+  static BuildResult BuildTextBlobFromLayoutRuns(const std::vector<TextLayoutGlyphRun>& runs,
+                                                 const tgfx::Matrix& inverseMatrix);
 
  private:
-  static std::shared_ptr<tgfx::Typeface> BuildTypefaceFromFont(Font* fontNode);
+  static std::shared_ptr<tgfx::Typeface> BuildTypefaceFromFont(Font* fontNode,
+                                                               TypefaceCache* typefaceCache);
+
+  static std::shared_ptr<tgfx::Typeface> BuildTypefaceUncached(Font* fontNode);
 };
 
 }  // namespace pagx

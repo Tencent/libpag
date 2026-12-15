@@ -1055,8 +1055,8 @@ CLI_TEST(PAGXCliTest, Export_VideoOptionsAreRejectedForVectorFormats) {
 CLI_TEST(PAGXCliTest, Export_NonVideoOptionsAreRejectedForMp4) {
   auto inputPath = TestResourcePath("render_animated_timelines.pagx");
   const std::vector<std::vector<std::string>> unsupportedOptions = {
-      {"--svg-indent", "4"},         {"--svg-no-xml-declaration"}, {"--text-to-path"},
-      {"--ppt-no-bake-unsupported"}, {"--ppt-ignore-glyphruns"},
+      {"--svg-indent", "4"}, {"--svg-no-xml-declaration"},  {"--svg-provenance"},
+      {"--text-to-path"},    {"--ppt-no-bake-unsupported"}, {"--ppt-ignore-glyphruns"},
   };
   for (const auto& option : unsupportedOptions) {
     std::vector<std::string> arguments = {"export", "--input", inputPath, "--output",
@@ -1077,21 +1077,31 @@ CLI_TEST(PAGXCliTest, Export_NonVideoOptionsAreRejectedForMp4) {
 
 CLI_TEST(PAGXCliTest, Export_FontOptionsAreRejectedForNonVideoFormats) {
   auto inputPath = TestResourcePath("render_animated_timelines.pagx");
-  for (const auto* format : {"svg", "pptx", "html"}) {
-    for (const auto* option : {"--font", "--fallback"}) {
-      std::string errors;
-      int ret = 0;
-      {
-        StreamCapture capturedErr(std::cerr);
-        ret = CallRun(pagx::cli::RunExport,
-                      {"export", "--input", inputPath, "--output",
-                       TempDir() + "/font_options." + format, option, "missing.ttf"});
-        errors = capturedErr.str();
-      }
-      EXPECT_EQ(ret, 1);
-      EXPECT_NE(errors.find(std::string(option) + " is only supported for video formats"),
-                std::string::npos);
+  for (const auto* format : {"pptx", "html"}) {
+    std::string errors;
+    int ret = 0;
+    {
+      StreamCapture capturedErr(std::cerr);
+      ret = CallRun(pagx::cli::RunExport,
+                    {"export", "--input", inputPath, "--output",
+                     TempDir() + "/font_options." + format, "--font", "missing.ttf"});
+      errors = capturedErr.str();
     }
+    EXPECT_EQ(ret, 1);
+    EXPECT_NE(errors.find("--font requires SVG output"), std::string::npos);
+  }
+  for (const auto* format : {"svg", "pptx", "html"}) {
+    std::string errors;
+    int ret = 0;
+    {
+      StreamCapture capturedErr(std::cerr);
+      ret = CallRun(pagx::cli::RunExport,
+                    {"export", "--input", inputPath, "--output",
+                     TempDir() + "/fallback_options." + format, "--fallback", "missing.ttf"});
+      errors = capturedErr.str();
+    }
+    EXPECT_EQ(ret, 1);
+    EXPECT_NE(errors.find("--fallback is only supported for video formats"), std::string::npos);
   }
 }
 

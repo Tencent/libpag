@@ -26,6 +26,8 @@
 #include "pagx/nodes/Font.h"
 #include "pagx/nodes/Image.h"
 #include "pagx/nodes/PathData.h"
+#include "pagx/utils/AllocationBudget.h"
+#include "pagx/utils/ImageFormatUtils.h"
 #include "renderer/ToTGFX.h"
 #include "tgfx/core/Data.h"
 #include "tgfx/core/ImageCodec.h"
@@ -84,15 +86,82 @@ static FontExportMetrics ResolveFontExportMetrics(const Font* font) {
   return metrics;
 }
 
+class FontEncodingAllocation {
+ public:
+  explicit FontEncodingAllocation(std::shared_ptr<AllocationBudget> budget)
+      : budget(std::move(budget)), storage(this->budget, AllocationKind::WorkingBytes),
+        previous(CurrentSlot()) {
+    CurrentSlot() = this;
+  }
+
+  ~FontEncodingAllocation() {
+    CurrentSlot() = previous;
+  }
+
+  bool append(size_t current, size_t amount) {
+    size_t bytes = 0;
+    if (amount > std::numeric_limits<size_t>::max() - current ||
+        !CheckAllocationCount(budget, AllocationKind::EncodedBytes, current + amount) ||
+        !CheckedAllocationSize(amount, 2, &bytes)) {
+      budget->reject("font encoding allocation size overflow");
+      return false;
+    }
+    return storage.grow(bytes);
+  }
+
+  bool reserveStorage(size_t bytes) {
+    return storage.grow(bytes);
+  }
+
+  static FontEncodingAllocation* Current() {
+    return CurrentSlot();
+  }
+
+ private:
+  static FontEncodingAllocation*& CurrentSlot() {
+    static thread_local FontEncodingAllocation* current = nullptr;
+    return current;
+  }
+
+  std::shared_ptr<AllocationBudget> budget = nullptr;
+  AllocationReservation storage;
+  FontEncodingAllocation* previous = nullptr;
+};
+
+static bool ReserveFontBytes(size_t current, size_t amount) {
+  auto* allocation = FontEncodingAllocation::Current();
+  return allocation != nullptr && allocation->append(current, amount);
+}
+
+static bool ReserveFontStorage(size_t count, size_t elementSize) {
+  size_t bytes = 0;
+  auto* allocation = FontEncodingAllocation::Current();
+  if (!CheckedAllocationSize(count, elementSize, &bytes) || allocation == nullptr) {
+    GetAllocationBudget()->reject("font metadata allocation size overflow");
+    return false;
+  }
+  return allocation->reserveStorage(bytes);
+}
+
+static bool AppendFontBytes(std::vector<uint8_t>& output, const std::vector<uint8_t>& input) {
+  if (!ReserveFontBytes(output.size(), input.size())) {
+    return false;
+  }
+  output.insert(output.end(), input.begin(), input.end());
+  return true;
+}
+
 // --- Big-endian write helpers ---
 
 static void WriteU8(std::vector<uint8_t>& buf, uint8_t v) {
-  buf.push_back(v);
+  if (ReserveFontBytes(buf.size(), 1)) {
+    buf.push_back(v);
+  }
 }
 
 static void WriteU16(std::vector<uint8_t>& buf, uint16_t v) {
-  buf.push_back(static_cast<uint8_t>(v >> 8));
-  buf.push_back(static_cast<uint8_t>(v));
+  WriteU8(buf, static_cast<uint8_t>(v >> 8));
+  WriteU8(buf, static_cast<uint8_t>(v));
 }
 
 static void WriteI16(std::vector<uint8_t>& buf, int16_t v) {
@@ -100,26 +169,27 @@ static void WriteI16(std::vector<uint8_t>& buf, int16_t v) {
 }
 
 static void WriteU32(std::vector<uint8_t>& buf, uint32_t v) {
-  buf.push_back(static_cast<uint8_t>(v >> 24));
-  buf.push_back(static_cast<uint8_t>(v >> 16));
-  buf.push_back(static_cast<uint8_t>(v >> 8));
-  buf.push_back(static_cast<uint8_t>(v));
+  WriteU8(buf, static_cast<uint8_t>(v >> 24));
+  WriteU8(buf, static_cast<uint8_t>(v >> 16));
+  WriteU8(buf, static_cast<uint8_t>(v >> 8));
+  WriteU8(buf, static_cast<uint8_t>(v));
 }
 
 static void WriteI8(std::vector<uint8_t>& buf, int8_t v) {
-  buf.push_back(static_cast<uint8_t>(v));
+  WriteU8(buf, static_cast<uint8_t>(v));
 }
 
 static void WriteTag(std::vector<uint8_t>& buf, const char* tag) {
-  buf.push_back(static_cast<uint8_t>(tag[0]));
-  buf.push_back(static_cast<uint8_t>(tag[1]));
-  buf.push_back(static_cast<uint8_t>(tag[2]));
-  buf.push_back(static_cast<uint8_t>(tag[3]));
+  WriteU8(buf, static_cast<uint8_t>(tag[0]));
+  WriteU8(buf, static_cast<uint8_t>(tag[1]));
+  WriteU8(buf, static_cast<uint8_t>(tag[2]));
+  WriteU8(buf, static_cast<uint8_t>(tag[3]));
 }
 
 static void PadTo4(std::vector<uint8_t>& buf) {
-  while (buf.size() % 4 != 0) {
-    buf.push_back(0);
+  size_t padding = (4 - buf.size() % 4) % 4;
+  for (size_t index = 0; index < padding; ++index) {
+    WriteU8(buf, 0);
   }
 }
 
@@ -307,6 +377,10 @@ static void WriteOffsetValue(std::vector<uint8_t>& buf, uint32_t off, uint8_t of
 
 static void WriteCFFIndex(std::vector<uint8_t>& buf,
                           const std::vector<std::vector<uint8_t>>& items) {
+  if (items.size() > std::numeric_limits<uint16_t>::max()) {
+    GetAllocationBudget()->reject("font CFF index count overflow");
+    return;
+  }
   uint16_t count = static_cast<uint16_t>(items.size());
   WriteU16(buf, count);
   if (count == 0) {
@@ -315,6 +389,10 @@ static void WriteCFFIndex(std::vector<uint8_t>& buf,
   // Calculate total data size to determine offSize
   size_t totalSize = 0;
   for (auto& item : items) {
+    if (item.size() > std::numeric_limits<uint32_t>::max() - 1 - totalSize) {
+      GetAllocationBudget()->reject("font CFF index byte size overflow");
+      return;
+    }
     totalSize += item.size();
   }
   uint8_t offSize;
@@ -337,7 +415,9 @@ static void WriteCFFIndex(std::vector<uint8_t>& buf,
   }
   // Write data
   for (auto& item : items) {
-    buf.insert(buf.end(), item.begin(), item.end());
+    if (!AppendFontBytes(buf, item)) {
+      return;
+    }
   }
 }
 
@@ -372,6 +452,9 @@ struct CFFCharStringVisitor {
   // exact straight edge. Updating curX/curY after every emitted segment keeps our state aligned
   // with the Type 2 interpreter instead of pretending a clamped operand reached the target.
   void emitLinearMovement(float targetX, float targetY, uint8_t op) {
+    if (GetAllocationBudget()->failed()) {
+      return;
+    }
     float startX = curX;
     float startY = curY;
     float maxDelta = std::max(std::abs(targetX - startX), std::abs(targetY - startY));
@@ -379,6 +462,9 @@ struct CFFCharStringVisitor {
     // where this conversion could overflow.
     int segmentCount = std::max(1, static_cast<int>(std::ceil(maxDelta / MaxCharStringOperand)));
     for (int index = 1; index <= segmentCount; index++) {
+      if (GetAllocationBudget()->failed()) {
+        return;
+      }
       float amount = static_cast<float>(index) / static_cast<float>(segmentCount);
       float nextX = startX + (targetX - startX) * amount;
       float nextY = startY + (targetY - startY) * amount;
@@ -391,6 +477,9 @@ struct CFFCharStringVisitor {
   }
 
   void emitCubic(float cp1X, float cp1Y, float cp2X, float cp2Y, float endX, float endY) {
+    if (GetAllocationBudget()->failed()) {
+      return;
+    }
     float dx1 = cp1X - curX;
     float dy1 = cp1Y - curY;
     float dx2 = cp2X - cp1X;
@@ -470,6 +559,9 @@ struct CFFCharStringVisitor {
 
 static void WriteTGFXPathToCharString(const tgfx::Path& path, CFFCharStringVisitor* visitor) {
   for (const auto& segment : path) {
+    if (GetAllocationBudget()->failed()) {
+      return;
+    }
     switch (segment.verb) {
       case tgfx::PathVerb::Move:
         visitor->moveTo(segment.points[0].x, segment.points[0].y);
@@ -500,14 +592,51 @@ static void WriteTGFXPathToCharString(const tgfx::Path& path, CFFCharStringVisit
   }
 }
 
-tgfx::Path ResolveWoff2GlyphPath(const PathData& path) {
+// Self-union avoids the empty-operand fast path; PathOps is foreign, so check its visible result
+// before allocating owned charstrings in addition to reserving its source input.
+std::optional<tgfx::Path> ResolveWoff2GlyphPath(const PathData& path) {
+  auto budget = GetAllocationBudget();
+  AllocationReservation geometry(budget, AllocationKind::GeometryPoints);
+  AllocationReservation storage(budget, AllocationKind::WorkingBytes);
+  size_t bytes = 0;
+  size_t verbBytes = 0;
+  if (!geometry.resize(path.countPoints()) ||
+      !CheckedAllocationSize(path.countPoints(), 4 * sizeof(tgfx::Point), &bytes) ||
+      !CheckedAllocationSize(path.verbs().size(), 8, &verbBytes) ||
+      verbBytes > std::numeric_limits<size_t>::max() - bytes ||
+      !storage.resize(bytes + verbBytes)) {
+    return std::nullopt;
+  }
   auto sourcePath = ToTGFX(path);
-  tgfx::Path normalizedPath;
-  normalizedPath.addPath(sourcePath, tgfx::PathOp::Union);
-  return normalizedPath.isEmpty() ? sourcePath : normalizedPath;
+  geometry.commit();
+  auto normalizedPath = sourcePath;
+  if (!normalizedPath.addPath(sourcePath, tgfx::PathOp::Union)) {
+    return std::nullopt;
+  }
+  size_t points = 0;
+  for (const auto& segment : normalizedPath) {
+    switch (segment.verb) {
+      case tgfx::PathVerb::Move:
+      case tgfx::PathVerb::Line:
+        ++points;
+        break;
+      case tgfx::PathVerb::Quad:
+        points += 2;
+        break;
+      case tgfx::PathVerb::Cubic:
+        points += 3;
+        break;
+      default:
+        break;
+    }
+    if (!CheckAllocationCount(budget, AllocationKind::GeometryPoints, points)) {
+      return std::nullopt;
+    }
+  }
+  return normalizedPath;
 }
 
-static std::vector<uint8_t> BuildCharString(const PathData* path,
+static std::vector<uint8_t> BuildCharString(const PathData* path, const Point& offset,
                                             const FontExportMetrics& metrics) {
   std::vector<uint8_t> cs;
   // Unencodable outlines degrade to an endchar-only (blank) glyph, matching how a glyph without a
@@ -524,20 +653,44 @@ static std::vector<uint8_t> BuildCharString(const PathData* path,
   // strokes. Resolve the winding fill into a non-overlapping outline before encoding so winding
   // and parity rasterizers produce the same silhouette.
   auto normalizedPath = ResolveWoff2GlyphPath(*path);
+  if (!normalizedPath.has_value()) {
+    return {};
+  }
+  for (const auto& point : path->points()) {
+    float x = (point.x + offset.x) * metrics.designScale;
+    float y = (point.y + offset.y) * metrics.designScale;
+    if (!std::isfinite(x) || !std::isfinite(y) || std::abs(x) > MaxCharStringCoordinate ||
+        std::abs(y) > MaxCharStringCoordinate) {
+      return {};
+    }
+  }
+  normalizedPath->transform(tgfx::Matrix::MakeTrans(offset.x, offset.y));
 
   // PAGX uses screen coordinates (Y axis points down), but CFF/OpenType uses typographic
   // coordinates (Y axis points up). Negate all Y values during charstring encoding.
   CFFCharStringVisitor visitor(cs, metrics.designScale);
-  WriteTGFXPathToCharString(normalizedPath, &visitor);
+  WriteTGFXPathToCharString(*normalizedPath, &visitor);
 
   WriteU8(cs, 14);  // endchar
   return cs;
 }
 
 std::vector<uint8_t> BuildWoff2GlyphCharString(const PathData& path, float designScale) {
+  auto budget = GetAllocationBudget();
+  ScopedAllocationBudget allocationScope(budget);
+  FontEncodingAllocation fontAllocation(budget);
   FontExportMetrics metrics = {};
   metrics.designScale = designScale;
-  return BuildCharString(&path, metrics);
+  auto result = BuildCharString(&path, {}, metrics);
+  if (budget->failed()) {
+    return {};
+  }
+  AllocationReservation encoded(budget, AllocationKind::EncodedBytes);
+  if (!encoded.resize(result.size())) {
+    return {};
+  }
+  encoded.commit();
+  return result;
 }
 
 // --- Table builders ---
@@ -580,6 +733,11 @@ static std::vector<uint8_t> BuildCFF(const Font* font, const std::string& family
 
   // Name INDEX
   std::vector<std::vector<uint8_t>> names;
+  if (!ReserveFontStorage(1, sizeof(std::vector<uint8_t>)) ||
+      !ReserveFontBytes(0, familyName.size())) {
+    return {};
+  }
+  names.reserve(1);
   names.push_back(std::vector<uint8_t>(familyName.begin(), familyName.end()));
   WriteCFFIndex(cff, names);
 
@@ -592,6 +750,9 @@ static std::vector<uint8_t> BuildCFF(const Font* font, const std::string& family
   std::vector<std::vector<uint8_t>> stringEntries;
   if (numGlyphs > CFFStandardStringCount) {
     uint16_t extraCount = numGlyphs - CFFStandardStringCount;
+    if (!ReserveFontStorage(extraCount, sizeof(std::vector<uint8_t>) + 32)) {
+      return {};
+    }
     stringEntries.reserve(extraCount);
     for (uint16_t i = 0; i < extraCount; i++) {
       auto name = "g" + std::to_string(CFFStandardStringCount + i);
@@ -603,13 +764,21 @@ static std::vector<uint8_t> BuildCFF(const Font* font, const std::string& family
   std::vector<std::vector<uint8_t>> emptyIndex;
 
   std::vector<std::vector<uint8_t>> charStrings;
+  if (!ReserveFontStorage(numGlyphs, sizeof(std::vector<uint8_t>))) {
+    return {};
+  }
+  charStrings.reserve(numGlyphs);
   // .notdef glyph
   std::vector<uint8_t> notdef;
   WriteU8(notdef, 14);  // endchar
   charStrings.push_back(std::move(notdef));
   // Font glyphs
   for (auto* glyph : font->glyphs) {
-    charStrings.push_back(BuildCharString(glyph->path, metrics));
+    auto charString = BuildCharString(glyph->path, glyph->offset, metrics);
+    if (charString.empty()) {
+      return {};
+    }
+    charStrings.push_back(std::move(charString));
   }
 
   // Build charset (format 2: single range)
@@ -666,6 +835,11 @@ static std::vector<uint8_t> BuildCFF(const Font* font, const std::string& family
 
   auto topDict = BuildCFFTopDict(0, 0, 0, 0);
   std::vector<std::vector<uint8_t>> topDictItems;
+  if (!ReserveFontStorage(1, sizeof(std::vector<uint8_t>)) ||
+      !ReserveFontBytes(0, topDict.size())) {
+    return {};
+  }
+  topDictItems.reserve(1);
   topDictItems.push_back(topDict);
   std::vector<uint8_t> topDictIndex;
   WriteCFFIndex(topDictIndex, topDictItems);
@@ -680,22 +854,18 @@ static std::vector<uint8_t> BuildCFF(const Font* font, const std::string& family
   auto finalDict = BuildCFFTopDict(charsetOffset, charStringsOffset,
                                    static_cast<uint32_t>(privateDict.size()), privateDictOffset);
   topDictItems.clear();
+  if (!ReserveFontBytes(0, finalDict.size())) {
+    return {};
+  }
   topDictItems.push_back(finalDict);
   topDictIndex.clear();
   WriteCFFIndex(topDictIndex, topDictItems);
 
-  // Write Top DICT INDEX
-  cff.insert(cff.end(), topDictIndex.begin(), topDictIndex.end());
-  // Write String INDEX
-  cff.insert(cff.end(), stringIndex.begin(), stringIndex.end());
-  // Write Global Subr INDEX
-  cff.insert(cff.end(), globalSubrIndex.begin(), globalSubrIndex.end());
-  // Write charset
-  cff.insert(cff.end(), charset.begin(), charset.end());
-  // Write CharStrings INDEX
-  cff.insert(cff.end(), charStringsData.begin(), charStringsData.end());
-  // Write Private DICT
-  cff.insert(cff.end(), privateDict.begin(), privateDict.end());
+  if (!AppendFontBytes(cff, topDictIndex) || !AppendFontBytes(cff, stringIndex) ||
+      !AppendFontBytes(cff, globalSubrIndex) || !AppendFontBytes(cff, charset) ||
+      !AppendFontBytes(cff, charStringsData) || !AppendFontBytes(cff, privateDict)) {
+    return {};
+  }
 
   return cff;
 }
@@ -939,7 +1109,9 @@ static std::vector<uint8_t> BuildName(const std::string& familyName) {
   }
 
   // String storage
-  table.insert(table.end(), utf16Name.begin(), utf16Name.end());
+  if (!AppendFontBytes(table, utf16Name)) {
+    return {};
+  }
   return table;
 }
 
@@ -1004,18 +1176,18 @@ static std::vector<uint8_t> BuildCBDT(const Font* font, const FontExportMetrics&
   // For each glyph: format 17 data (smallGlyphMetrics + dataLen + PNG bytes)
   for (auto* glyph : font->glyphs) {
     const Image* image = glyph->image;
-    const uint8_t* pngBytes = image->data->bytes();
-    size_t pngSize = image->data->size();
-
-    // Decode image to get dimensions
-    auto tgfxData = tgfx::Data::MakeWithCopy(pngBytes, pngSize);
-    auto codec = tgfx::ImageCodec::MakeFrom(std::move(tgfxData));
-    uint8_t width = 0;
-    uint8_t height = 0;
-    if (codec) {
-      width = static_cast<uint8_t>(std::min(codec->width(), 255));
-      height = static_cast<uint8_t>(std::min(codec->height(), 255));
+    auto resources = ScopedImageResourceCache::Current();
+    ImageResourceLimits limits = {};
+    auto resource = resources->resolve(image, ImageConsumer::BitmapGlyph, limits, nullptr,
+                                       ScopedImageResourceCache::CurrentDocument());
+    if (resource->state != ResourceState::Ready || resource->mimeType != "image/png" ||
+        resource->encodedData == nullptr || resource->encodedData->size() > UINT32_MAX) {
+      return {};
     }
+    const uint8_t* pngBytes = resource->encodedData->bytes();
+    size_t pngSize = resource->encodedData->size();
+    auto width = static_cast<uint8_t>(std::min(resource->width, 255));
+    auto height = static_cast<uint8_t>(std::min(resource->height, 255));
 
     // SmallGlyphMetrics BearingY: distance from bitmap top to baseline (positive = above).
     // Setting BearingY = ppem - offset.y places the bitmap at em-box top when offset=0,
@@ -1041,6 +1213,9 @@ static std::vector<uint8_t> BuildCBDT(const Font* font, const FontExportMetrics&
     WriteU32(table, static_cast<uint32_t>(pngSize));
 
     // Raw PNG data
+    if (!ReserveFontBytes(table.size(), pngSize)) {
+      return {};
+    }
     table.insert(table.end(), pngBytes, pngBytes + pngSize);
   }
 
@@ -1109,18 +1284,15 @@ static std::vector<uint8_t> BuildCBLC(const Font* font, const FontExportMetrics&
     WriteU32(table, currentOffset);
 
     const Image* image = font->glyphs[i]->image;
-    if (!image || !image->data) {
+    auto resources = ScopedImageResourceCache::Current();
+    ImageResourceLimits limits = {};
+    auto resource = resources->resolve(image, ImageConsumer::BitmapGlyph, limits, nullptr,
+                                       ScopedImageResourceCache::CurrentDocument());
+    if (resource->state != ResourceState::Ready || resource->mimeType != "image/png" ||
+        resource->encodedData == nullptr || resource->encodedData->size() > UINT32_MAX - 9) {
       return {};
     }
-    size_t pngSize = image->data->size();
-
-    // Decode to get dimensions for height/width in metrics
-    auto tgfxData = tgfx::Data::MakeWithCopy(image->data->bytes(), pngSize);
-    auto codec = tgfx::ImageCodec::MakeFrom(std::move(tgfxData));
-    (void)codec;  // dimensions already accounted for in CBDT
-
-    // Each glyph entry: 5 (metrics) + 4 (dataLen) + pngSize
-    size_t glyphSize = 5 + 4 + pngSize;
+    size_t glyphSize = 9 + resource->encodedData->size();
     if (currentOffset > UINT32_MAX - glyphSize) {
       return {};
     }
@@ -1177,6 +1349,9 @@ static std::vector<uint8_t> AssembleSFNT(std::vector<TableEntry>& tables, bool i
   // Align data start to 4 bytes (already is since 12 + N*16 is always divisible by 4)
 
   // Compute offsets for each table
+  if (!ReserveFontStorage(numTables, sizeof(uint32_t))) {
+    return {};
+  }
   std::vector<uint32_t> offsets(numTables);
   uint32_t currentOffset = static_cast<uint32_t>(dataStart);
   for (size_t i = 0; i < numTables; i++) {
@@ -1201,7 +1376,9 @@ static std::vector<uint8_t> AssembleSFNT(std::vector<TableEntry>& tables, bool i
 
   // Write table data
   for (size_t i = 0; i < numTables; i++) {
-    sfnt.insert(sfnt.end(), tables[i].data.begin(), tables[i].data.end());
+    if (!AppendFontBytes(sfnt, tables[i].data)) {
+      return {};
+    }
     PadTo4(sfnt);
   }
 
@@ -1260,7 +1437,7 @@ Woff2FontResult BuildWoff2FromFont(const Font* font, const std::string& fontId) 
   // a path are treated as blank/space glyphs (advance only, no outline).
   for (auto* glyph : font->glyphs) {
     if (isBitmapFont) {
-      if (glyph->image == nullptr || glyph->image->data == nullptr) {
+      if (glyph->image == nullptr) {
         return result;
       }
     } else {
@@ -1273,6 +1450,19 @@ Woff2FontResult BuildWoff2FromFont(const Font* font, const std::string& fontId) 
     }
   }
 
+  auto budget = GetAllocationBudget();
+  ScopedAllocationBudget allocationScope(budget);
+  FontEncodingAllocation fontAllocation(budget);
+  auto resources = ScopedImageResourceCache::Current();
+  if (resources == nullptr) {
+    resources = std::make_shared<ImageResourceCache>(budget);
+  }
+  ScopedImageResourceCache resourceScope(resources, ScopedImageResourceCache::CurrentContext(),
+                                         ScopedImageResourceCache::CurrentDocument());
+  if (fontId.size() > std::numeric_limits<size_t>::max() - 11 ||
+      !ReserveFontBytes(0, fontId.size() + 11)) {
+    return result;
+  }
   std::string familyName = "pagx-font-" + fontId;
   uint16_t numGlyphs = static_cast<uint16_t>(font->glyphs.size() + 1);
   auto metrics = ResolveFontExportMetrics(font);
@@ -1280,6 +1470,10 @@ Woff2FontResult BuildWoff2FromFont(const Font* font, const std::string& fontId) 
   result.designScale = metrics.designScale;
 
   std::vector<TableEntry> tables;
+  if (!ReserveFontStorage(12, sizeof(TableEntry))) {
+    return result;
+  }
+  tables.reserve(12);
 
   if (isBitmapFont) {
     // --- Bitmap font: TrueType with CBDT/CBLC ---
@@ -1358,10 +1552,12 @@ Woff2FontResult BuildWoff2FromFont(const Font* font, const std::string& fontId) 
       }
       auto& points = glyph->path->points();
       for (auto& pt : points) {
-        auto px = ClampToI16(std::floor(pt.x * metrics.designScale));
-        auto py = ClampToI16(std::floor(-pt.y * metrics.designScale));
-        auto pxMax = ClampToI16(std::ceil(pt.x * metrics.designScale));
-        auto pyMax = ClampToI16(std::ceil(-pt.y * metrics.designScale));
+        auto x = (pt.x + glyph->offset.x) * metrics.designScale;
+        auto y = -(pt.y + glyph->offset.y) * metrics.designScale;
+        auto px = ClampToI16(std::floor(x));
+        auto py = ClampToI16(std::floor(y));
+        auto pxMax = ClampToI16(std::ceil(x));
+        auto pyMax = ClampToI16(std::ceil(y));
         if (!hasBounds) {
           xMin = std::min(px, pxMax);
           yMin = std::min(py, pyMax);
@@ -1380,6 +1576,9 @@ Woff2FontResult BuildWoff2FromFont(const Font* font, const std::string& fontId) 
     TableEntry cffEntry;
     strcpy(cffEntry.tag, "CFF ");
     cffEntry.data = BuildCFF(font, familyName, metrics);
+    if (cffEntry.data.empty()) {
+      return result;
+    }
     tables.push_back(std::move(cffEntry));
 
     TableEntry os2Entry;
@@ -1425,6 +1624,9 @@ Woff2FontResult BuildWoff2FromFont(const Font* font, const std::string& fontId) 
 
   // Assemble SFNT
   std::vector<uint8_t> ttfData = AssembleSFNT(tables, isBitmapFont);
+  if (budget->failed() || ttfData.empty()) {
+    return {};
+  }
   auto writtenUnitsPerEm = ReadHeadUnitsPerEm(ttfData);
   if (writtenUnitsPerEm < MinOpenTypeUnitsPerEm || writtenUnitsPerEm > MaxOpenTypeUnitsPerEm) {
     return result;
@@ -1437,15 +1639,28 @@ Woff2FontResult BuildWoff2FromFont(const Font* font, const std::string& fontId) 
   params.allow_transforms = !isBitmapFont;
   size_t maxSize =
       woff2::MaxWOFF2CompressedSize(ttfData.data(), ttfData.size(), params.extended_metadata);
+  maxSize = std::min(maxSize, budget->remaining(AllocationKind::EncodedBytes));
+  AllocationReservation encoded(budget, AllocationKind::EncodedBytes);
+  auto outputStorage =
+      std::make_shared<AllocationReservation>(budget, AllocationKind::WorkingBytes);
+  if (maxSize == 0 || !encoded.resize(maxSize) || !outputStorage->resize(maxSize)) {
+    budget->reject("font output allocation quota exhausted");
+    return {};
+  }
   std::vector<uint8_t> woff2Buf(maxSize);
   size_t woff2Size = maxSize;
   if (!woff2::ConvertTTFToWOFF2(ttfData.data(), ttfData.size(), woff2Buf.data(), &woff2Size,
                                 params)) {
     return result;
   }
+  if (woff2Size > maxSize || !encoded.resize(woff2Size)) {
+    budget->reject("font output exceeds allocation quota");
+    return {};
+  }
   woff2Buf.resize(woff2Size);
-
+  encoded.commit();
   result.woff2Data = std::move(woff2Buf);
+  result.storage = std::move(outputStorage);
   result.familyName = familyName;
   return result;
 }
