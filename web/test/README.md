@@ -79,7 +79,7 @@ npm run autotest:webgl                   # 仅运行（复用 build-webgl）
 | `AsyncDecodeTest.cpp` | 断言依赖原生 500ms 预取窗口驱动的序列/图片缓存计数；web 构建在 `RenderCache::prepareLayers` 中全时间线预取，计数与原生语义永久不一致 |
 | `PAGXCliTest.cpp` | 原生 CLI 测试 |
 | `PAGXNodeToolTest.cpp` | 需要原生子进程和可执行文件路径 |
-| `PAGXVideoCliTest.cpp`、`PAGXVideoExporterTest.cpp`、`CliTestUtils.cpp` | 视频导出及进程测试为 native-only；共享 CLI 测试工具也不参与 web 构建 |
+| `PAGXVideoCliTest.cpp`、`PAGXVideoExporterTest.cpp` | 需要原生视频导出或进程接口。`PAGXHtmlTest` 仍使用 `CliTestUtils.cpp` 中可在 Web 上运行的文件读写函数。 |
 | `CommandExport.cpp`、`VideoEncoder.cpp`、`VideoEncoderProcess_posix.cpp`、`VideoEncoderProcess_win.cpp`、`VideoFrameSource.cpp` | 依赖外部进程或 native-only `VideoExporter`，不编入 web 测试；`CommandRender.cpp` 保留静态渲染，帧序列路径在开关关闭时裁掉 |
 | `PAGXHTMLImporterTest.cpp` | 使用 `dynamic_cast`；tgfx 的 embind typeinfo 是 no-rtti 编译，无法开启 RTTI。由原生车道覆盖 |
 | `*.mm`（Metal/Cocoa） | 平台测试在 Emscripten 下永远无法编译 |

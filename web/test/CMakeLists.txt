@@ -82,11 +82,10 @@ list(FILTER TEST_SOURCES EXCLUDE REGEX "PAGDiskCacheTest\\.cpp$")           # pt
 # (DECODING_VISIBLE_DISTANCE); the web build prefetches the whole timeline in
 # RenderCache::prepareLayers(), so the counts permanently differ from the native semantics.
 list(FILTER TEST_SOURCES EXCLUDE REGEX "AsyncDecodeTest\\.cpp$")            # web full-timeline prefetch
-list(FILTER TEST_SOURCES EXCLUDE REGEX "PAGXCliTest\\.cpp$")                # CLI sources excluded
+list(FILTER TEST_SOURCES EXCLUDE REGEX "PAGXCliTest\\.cpp$")                # native CLI process tests
 list(FILTER TEST_SOURCES EXCLUDE REGEX "PAGXNodeToolTest\\.cpp$")           # native Node processes
 list(FILTER TEST_SOURCES EXCLUDE REGEX "PAGXVideoCliTest\\.cpp$")           # native process tests
 list(FILTER TEST_SOURCES EXCLUDE REGEX "PAGXVideoExporterTest\\.cpp$")      # native-only exporter
-list(FILTER TEST_SOURCES EXCLUDE REGEX "CliTestUtils\\.cpp$")               # native CLI helper
 # The legacy HTML-importer suite uses dynamic_cast. RTTI cannot be enabled to accommodate it:
 # tgfx's emscripten bindings are compiled no-rtti with synthetic typeinfo, so an RTTI libpag in
 # the same embind registry splits type identities and breaks all JS-to-C++ calls at runtime.
@@ -103,6 +102,11 @@ endforeach ()
 if (TEST_EXCLUDE_FILES)
     list(REMOVE_ITEM TEST_SOURCES ${TEST_EXCLUDE_FILES})
 endif ()
+
+# PAGXHtmlTest uses the portable file helpers in CliTestUtils.cpp. The retained PAGX
+# suites also exercise the same viewer selection and playback logic as the native tests.
+list(APPEND TEST_SOURCES ${ROOT}/playground/pagx-viewer/src/cpp/PAGXSelectionResolver.cpp
+        ${ROOT}/playground/pagx-viewer/src/cpp/PAGXPlaybackClock.cpp)
 
 # Image correction helpers live outside the pag library because the WeChat and playground viewers
 # compile them as application sources. The web tests exercise the same implementation directly.
@@ -122,6 +126,11 @@ list(FILTER CLI_SOURCES EXCLUDE REGEX "VideoEncoder\\.cpp$")
 list(FILTER CLI_SOURCES EXCLUDE REGEX "VideoEncoderProcess_(posix|win)\\.cpp$")
 list(FILTER CLI_SOURCES EXCLUDE REGEX "VideoFrameSource\\.cpp$")
 list(APPEND TEST_SOURCES ${CLI_SOURCES})
+
+# This test includes tgfx's RenderTargetProxy and its private ReturnQueue dependency.
+# Mirror the native test's per-source include path without exposing it to the entire suite.
+set_source_files_properties(${ROOT}/test/src/WindowSubmissionTest.cpp PROPERTIES
+        INCLUDE_DIRECTORIES "${TGFX_DIR}/third_party/concurrentqueue")
 
 # The vendor's prebuilt gtest static library is compiled with -fno-rtti and therefore lacks
 # the typeinfo the RTTI-enabled test translation units reference. Compile gtest from source
