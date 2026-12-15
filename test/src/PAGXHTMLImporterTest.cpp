@@ -15377,6 +15377,21 @@ TEST(PAGXFontMappingTest, AppliesExactTargetFaceBeforeLayoutWithoutSourceAttribu
   EXPECT_FALSE(mapped->glyphRuns.empty());
 }
 
+TEST(PAGXFontMappingTest, RejectInvalidOrDuplicateNormalizedSource) {
+  const std::string html = "<html><body style='width:200px;height:100px'>Fixture</body></html>";
+  pagx::HTMLImporter::Options options;
+  options.fontReplacements = {{"Source, sans-serif", 550.5f, "normal", "Target", "Book"},
+                              {"'SOURCE',sans-serif", 550.5f, "normal", "Target", "Medium"}};
+  EXPECT_EQ(pagx::HTMLImporter::ParseString(html, options), nullptr);
+  options.fontReplacements.back().families = "sans-serif, Source";
+  EXPECT_NE(pagx::HTMLImporter::ParseString(html, options), nullptr);
+  options.fontReplacements.back().weight = NAN;
+  EXPECT_EQ(pagx::HTMLImporter::ParseString(html, options), nullptr);
+  options.fontReplacements.back().weight = 400;
+  options.fontReplacements.back().style = "upright";
+  EXPECT_EQ(pagx::HTMLImporter::ParseString(html, options), nullptr);
+}
+
 TEST(PAGXFontMappingTest, MatchesExactNumericWeightBeforeFaceRounding) {
   pagx::HTMLImporter::Options options;
   options.fontReplacements.push_back({"Source", 650, "normal", "Target", "Book"});

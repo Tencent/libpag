@@ -94,6 +94,7 @@ struct HTMLInheritedStyle {
   std::string fontSize = {};
   std::string fontWeight = {};
   std::string fontStyle = {};
+  bool fontReplaced = false;
   std::string fontStretch = {};
   CSSFontStyle fontRequest = {};
   std::string fontStyleName = {};  // real-face style label, e.g. "Light" / "Bold" / "Italic" / ""

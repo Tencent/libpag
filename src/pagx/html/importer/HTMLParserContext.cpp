@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <set>
 #include <utility>
 #include "pagx/FontConfig.h"
 #include "pagx/LayoutContext.h"
@@ -244,7 +245,6 @@ HTMLParserContext::HTMLParserContext(const HTMLImporter::Options& options) : _op
   _imageResources = std::make_unique<HTMLImageResources>(*_idAllocator);
   _svgEmitter = std::make_unique<HTMLInlineSvgEmitter>();
   _styleCascade = std::make_unique<HTMLStyleCascade>(*_diagnostics, *_valueParser);
-  _styleCascade->setFontReplacements(_options.fontReplacements);
   _animationBuilder =
       std::make_unique<HTMLAnimationBuilder>(*_diagnostics, *_valueParser, *_idAllocator);
   _layerBuilder =
@@ -386,6 +386,7 @@ std::shared_ptr<PAGXDocument> HTMLParserContext::parse(const uint8_t* data, size
 }
 
 std::shared_ptr<PAGXDocument> HTMLParserContext::parseDOM(const std::shared_ptr<XMLDOM>& dom) {
+  if (!_styleCascade->setFontReplacements(_options.fontReplacements)) return nullptr;
   auto root = dom->getRootNode();
   if (!root) {
     return nullptr;
@@ -711,24 +712,43 @@ static bool IsLocalFontSource(const std::string& source) {
   return !IsInlineFontSource(source) && source.find("://") == std::string::npos;
 }
 
-void HTMLParserContext::registerMappedFontAliases(const void* bytes, size_t length) {
-  if (_options.fontReplacements.empty()) return;
-  auto faces = MakeTypefacesFromBytes(bytes, length);
-  for (size_t faceIndex = 0; faceIndex < faces.size(); faceIndex++) {
-    auto index = static_cast<int>(faceIndex);
-    auto& face = faces[faceIndex];
+bool HTMLParserContext::loadFontSource(const std::string& family, const std::string& source) {
+  std::vector<std::shared_ptr<tgfx::Typeface>> faces;
+  if (IsInlineFontSource(source)) {
+    auto bytes = DecodeBase64DataURI(source);
+    if (!bytes) {
+      warn("html: @font-face '" + family +
+           "' inlined source is not a base64 data URI; skipped (subset:font-face-unloadable)");
+      return false;
+    }
+    faces = MakeTypefacesFromBytes(bytes->data(), bytes->size());
+  } else {
+    if (!IsLocalFontSource(source)) return false;
+    auto path = _imageResources->resolveSource(source);
+    if (path.empty()) return false;
+    faces = MakeTypefacesFromFile(path);
+  }
+  if (faces.empty()) {
+    warn("html: @font-face '" + family +
+         "' source cannot be loaded as a font; skipped "
+         "(subset:font-face-unloadable)");
+    return false;
+  }
+  auto& config = _document->fontConfig();
+  // Each unicode-range subset also joins the fallback chain, even when the primary key repeats.
+  for (const auto& face : faces) {
+    FontFileLoader::RegisterFace(config, face, family, face->fontStyle());
+    std::set<std::pair<std::string, std::string>> aliases = {{family, face->fontStyle()}};
     for (const auto& replacement : _options.fontReplacements) {
-      if (!SystemFonts::FontNamesMatch(replacement.targetFamily, face->fontFamily()) ||
-          !SystemFonts::FontNamesMatch(replacement.targetStyle, face->fontStyle())) {
-        continue;
+      if (SystemFonts::FontNamesMatch(replacement.targetFamily, face->fontFamily()) &&
+          SystemFonts::FontNamesMatch(replacement.targetStyle, face->fontStyle()) &&
+          aliases.emplace(replacement.targetFamily, replacement.targetStyle).second) {
+        FontFileLoader::RegisterFace(config, face, replacement.targetFamily,
+                                     replacement.targetStyle);
       }
-      // A caller's canonical spelling must resolve to the same face without renaming the output.
-      _document->fontConfig().registerFont(bytes, length, index, replacement.targetFamily,
-                                           replacement.targetStyle);
-      _document->fontConfig().addFallbackFont(bytes, length, index, replacement.targetFamily,
-                                              replacement.targetStyle);
     }
   }
+  return true;
 }
 
 void HTMLParserContext::loadWebFontFiles() {
@@ -737,39 +757,10 @@ void HTMLParserContext::loadWebFontFiles() {
     const auto& rule = fontFaces[index];
     bool registered = false;
     for (const auto& source : rule.sources) {
-      if (IsInlineFontSource(source)) {
-        auto bytes = DecodeBase64DataURI(source);
-        if (bytes == nullptr) {
-          warn("html: @font-face '" + rule.family +
-               "' inlined source is not a base64 data URI; skipped "
-               "(subset:font-face-unloadable)");
-          continue;
-        }
-        if (!_textFragmentBuilder->registerFontData(rule.family, *bytes)) {
-          warn("html: @font-face '" + rule.family +
-               "' inlined font bytes hold no usable face; skipped "
-               "(subset:font-face-unloadable)");
-          continue;
-        }
-        registerMappedFontAliases(bytes->data(), bytes->size());
+      if (loadFontSource(rule.family, source)) {
         registered = true;
         break;
       }
-      if (!IsLocalFontSource(source)) {
-        continue;
-      }
-      auto path = _imageResources->resolveSource(source);
-      if (!_textFragmentBuilder->registerFontFile(rule.family, path)) {
-        warn("html: @font-face '" + rule.family + "' source '" + path +
-             "' cannot be loaded as a font; skipped (subset:font-face-unloadable)");
-        continue;
-      }
-      if (!_options.fontReplacements.empty()) {
-        auto bytes = tgfx::Data::MakeFromFile(path);
-        if (bytes != nullptr) registerMappedFontAliases(bytes->data(), bytes->size());
-      }
-      registered = true;
-      break;
     }
     if (!registered) {
       warn("html: @font-face '" + rule.family +

@@ -2162,6 +2162,11 @@ CLI_TEST(PAGXCliTest, Import_HTMLFontReplacementUsesExactFace) {
                     {"import", "--input", input, "--output", output, "--html-no-snapshot",
                      "--font-replacement", "Source", "NaN", "normal", "Target", "Bold"}),
             0);
+  EXPECT_EQ(CallRun(pagx::cli::RunImport,
+                    {"import", "--input", input, "--output", output, "--html-no-snapshot",
+                     "--font-replacement", "Source", "600", "normal", "Target", "Bold",
+                     "--font-replacement", "source", "600", "normal", "Other", "Medium"}),
+            2);
 }
 
 // A CSS font stack can start with a hyphenated family (-apple-system), which the positional value

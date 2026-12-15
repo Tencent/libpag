@@ -18,8 +18,10 @@
 
 #pragma once
 
+#include <map>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 #include "pagx/HTMLImporter.h"
@@ -48,8 +50,12 @@ class HTMLValueParser;
 class HTMLStyleCascade {
  public:
   /** Supplies font matching results for conversion, without modifying the source DOM. */
-  void setFontReplacements(const std::vector<HTMLImporter::FontReplacement>& replacements) {
-    _fontReplacements = replacements;
+  using FontKey = std::tuple<std::vector<std::string>, float, std::string>;
+  using FontMap = std::map<FontKey, std::pair<std::string, std::string>>;
+  /** Validates and indexes ordered CSS source stacks for both CLI and native callers. */
+  static bool BuildFontMap(const std::vector<HTMLImporter::FontReplacement>& entries, FontMap& map);
+  bool setFontReplacements(const std::vector<HTMLImporter::FontReplacement>& replacements) {
+    return BuildFontMap(replacements, _fontReplacements);
   }
 
   using PropertyMap = std::unordered_map<std::string, std::string>;
@@ -140,7 +146,7 @@ class HTMLStyleCascade {
 
  private:
   bool applyFontReplacement(HTMLInheritedStyle& style);
-  std::vector<HTMLImporter::FontReplacement> _fontReplacements = {};
+  FontMap _fontReplacements = {};
 
   void parseStyleBlock(const std::shared_ptr<DOMNode>& styleNode);
   void mergeClassRules(const std::string& classAttribute, PropertyMap& out);

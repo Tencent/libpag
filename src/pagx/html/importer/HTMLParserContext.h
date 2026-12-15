@@ -430,7 +430,7 @@ class HTMLParserContext {
 
   // Registers local or inline @font-face sources before matching text against their descriptors.
   void loadWebFontFiles();
-  void registerMappedFontAliases(const void* bytes, size_t length);
+  bool loadFontSource(const std::string& family, const std::string& source);
 };
 
 }  // namespace pagx

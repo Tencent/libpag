@@ -43,6 +43,7 @@
 #include "pagx/PAGXExporter.h"
 #include "pagx/PAGXOptimizer.h"
 #include "pagx/SVGImporter.h"
+#include "pagx/html/importer/HTMLStyleCascade.h"
 #include "pagx/utils/ImportFormat.h"
 
 namespace pagx::cli {
@@ -689,6 +690,9 @@ static int ParseOptions(int argc, char* argv[], ImportOptions* options) {
   std::string formatError;
   o.format = ResolveFileImportFormat(o.inputFile, o.format, &formatError);
   if (!formatError.empty()) return ImportArgumentError(formatError);
+  HTMLStyleCascade::FontMap replacements;
+  if (!HTMLStyleCascade::BuildFontMap(o.formatOptions.fontReplacements, replacements))
+    return ImportArgumentError("invalid or duplicate --font-replacement source");
   if (!o.formatOptions.fontReplacements.empty() && o.format != "html")
     return ImportArgumentError("--font-replacement requires HTML input");
   if (o.format != "html" && o.format != "svg")

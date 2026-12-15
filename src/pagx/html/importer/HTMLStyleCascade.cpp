@@ -155,20 +155,16 @@ void HTMLStyleCascade::applyFontFaceNames(HTMLInheritedStyle& out,
   if (out.primaryFontFamily.empty()) {
     return;
   }
-  applyFontFaceSelection(out);
-  if (_fontFaceNameThunk == nullptr) {
-    return;
-  }
-  // The parent already resolved this exact request — same family, same width, slant and weight —
-  // so its names are the answer here too. Comparing the request rather than the style label keeps a
-  // child that changes only the weight from inheriting the face its parent selected.
-  if (out.primaryFontFamily == parent.primaryFontFamily &&
+  if (_fontFaceNameThunk && !parent.fontReplaced &&
+      out.primaryFontFamily == parent.primaryFontFamily &&
       out.fontRequest.weight == parent.fontRequest.weight &&
       out.fontRequest.width == parent.fontRequest.width &&
       out.fontRequest.slant == parent.fontRequest.slant) {
     out.fontStyleName = parent.fontStyleName;
     return;
   }
+  applyFontFaceSelection(out);
+  if (!_fontFaceNameThunk) return;
   _fontFaceNameThunk(_fontFaceNameUserData, out.primaryFontFamily, out.fontStyleName,
                      out.fontRequest);
 }
@@ -330,6 +326,24 @@ std::string HTMLStyleCascade::getStyleProperty(const std::shared_ptr<DOMNode>& n
   return fallback;
 }
 
+bool HTMLStyleCascade::BuildFontMap(const std::vector<HTMLImporter::FontReplacement>& entries,
+                                    FontMap& map) {
+  map.clear();
+  for (const auto& entry : entries) {
+    auto families = html::ParseFontFamilyTokens(entry.families);
+    if (families.empty() || !std::isfinite(entry.weight) || entry.weight < 1 ||
+        entry.weight > 1000 ||
+        (entry.style != "normal" && entry.style != "italic" && entry.style != "oblique") ||
+        Trim(entry.targetFamily).empty() || Trim(entry.targetStyle).empty())
+      return false;
+    for (auto& family : families) family = ToLower(family);
+    FontKey key = {std::move(families), entry.weight, entry.style};
+    if (!map.emplace(std::move(key), std::make_pair(entry.targetFamily, entry.targetStyle)).second)
+      return false;
+  }
+  return true;
+}
+
 bool HTMLStyleCascade::applyFontReplacement(HTMLInheritedStyle& style) {
   if (_fontReplacements.empty()) return false;
   auto families = html::ParseFontFamilyTokens(style.fontFamily);
@@ -340,18 +354,13 @@ bool HTMLStyleCascade::applyFontReplacement(HTMLInheritedStyle& style) {
                                        : std::strtof(cssWeight.c_str(), nullptr);
   auto slant = ToLower(style.fontStyle);
   slant = slant.find("oblique") == 0 ? "oblique" : slant == "italic" ? "italic" : "normal";
-  for (const auto& replacement : _fontReplacements) {
-    if (weight != replacement.weight || slant != replacement.style) continue;
-    auto expected = html::ParseFontFamilyTokens(replacement.families);
-    for (auto& family : expected) family = ToLower(family);
-    if (families != expected) continue;
-    style.primaryFontFamily = replacement.targetFamily;
-    style.fontStyleName = replacement.targetStyle;
-    style.fauxBold = false;
-    style.fauxItalic = false;
-    return true;
-  }
-  return false;
+  auto match = _fontReplacements.find({std::move(families), weight, slant});
+  if (match == _fontReplacements.end()) return false;
+  style.primaryFontFamily = match->second.first;
+  style.fontStyleName = match->second.second;
+  style.fauxBold = false;
+  style.fauxItalic = false;
+  return true;
 }
 
 HTMLInheritedStyle HTMLStyleCascade::resolveInheritedStyle(const std::shared_ptr<DOMNode>& element,
@@ -481,7 +490,8 @@ HTMLInheritedStyle HTMLStyleCascade::resolveInheritedStyle(const std::shared_ptr
   // A caller-supplied replacement is authoritative: its target family/style is what the document
   // must carry, so the platform face lookup is skipped for the element it matched. An <svg> root
   // keeps the lookup so its own font stack still resolves against the platform.
-  if (ToLower(element->name) == "svg" || !applyFontReplacement(out)) {
+  out.fontReplaced = ToLower(element->name) != "svg" && applyFontReplacement(out);
+  if (!out.fontReplaced) {
     applyFontFaceNames(out, parent);
   }
 

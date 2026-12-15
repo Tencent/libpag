@@ -158,22 +158,12 @@ std::vector<std::shared_ptr<tgfx::Typeface>> MakeTypefacesFromFile(const std::st
     return bytes != nullptr ? MakeTypefacesFromBytes(bytes->bytes(), bytes->size())
                             : std::vector<std::shared_ptr<tgfx::Typeface>>{};
   }
-  auto header = ReadFileHeader(path);
-  if (HasWOFF2Signature(header.data(), header.size())) {
-    auto sfnt = DecodeWOFF2File(path);
-    return sfnt != nullptr ? MakeTypefacesFromSFNT(sfnt)
-                           : std::vector<std::shared_ptr<tgfx::Typeface>>{};
+  auto data = tgfx::Data::MakeFromFile(path);
+  if (!data) return {};
+  if (HasWOFF2Signature(data->data(), data->size())) {
+    data = DecodeWOFF2(data->data(), data->size());
   }
-  std::vector<std::shared_ptr<tgfx::Typeface>> faces = {};
-  auto faceCount = CountFontFaces(header.data(), header.size());
-  for (int index = 0; index < faceCount; index++) {
-    auto typeface = tgfx::Typeface::MakeFromPath(path, index);
-    if (typeface == nullptr) {
-      break;
-    }
-    faces.push_back(std::move(typeface));
-  }
-  return faces;
+  return data ? MakeTypefacesFromSFNT(data) : std::vector<std::shared_ptr<tgfx::Typeface>>{};
 }
 
 std::vector<std::shared_ptr<tgfx::Typeface>> MakeTypefacesFromBytes(const void* bytes,
@@ -186,67 +176,6 @@ std::vector<std::shared_ptr<tgfx::Typeface>> MakeTypefacesFromBytes(const void* 
   }
   return sfnt != nullptr ? MakeTypefacesFromSFNT(sfnt)
                          : std::vector<std::shared_ptr<tgfx::Typeface>>{};
-}
-
-static int RegisterFontDataFacesInternal(FontConfig* fontConfig, const void* bytes, size_t length,
-                                         bool addToFallbackChain, const std::string& familyOverride,
-                                         std::string* internalFamily) {
-  // The font is copied (or decoded) once and the same buffer backs every face's registration and
-  // fallback entry: taking the bytes overloads per face would hold one full copy per face per list.
-  std::shared_ptr<const std::vector<uint8_t>> buffer = nullptr;
-  if (HasWOFF2Signature(bytes, length)) {
-    auto sfnt = DecodeWOFF2(bytes, length);
-    if (sfnt != nullptr && sfnt->size() > 0) {
-      auto* decoded = static_cast<const uint8_t*>(sfnt->data());
-      buffer = std::make_shared<const std::vector<uint8_t>>(decoded, decoded + sfnt->size());
-    }
-  } else if (bytes != nullptr && length > 0) {
-    auto* data = static_cast<const uint8_t*>(bytes);
-    buffer = std::make_shared<const std::vector<uint8_t>>(data, data + length);
-  }
-  if (buffer == nullptr || buffer->empty()) {
-    return 0;
-  }
-  // Faces are enumerated through a no-copy view: the typefaces built here only report their
-  // family and style, and the buffer itself is owned by the registrations that follow.
-  auto sfnt = tgfx::Data::MakeWithoutCopy(buffer->data(), buffer->size());
-  int faceCount = 0;
-  auto faceLimit = CountFontFaces(buffer->data(), buffer->size());
-  for (int index = 0; index < faceLimit; index++) {
-    auto typeface = tgfx::Typeface::MakeFromData(sfnt, index);
-    if (typeface == nullptr) {
-      break;
-    }
-    if (index == 0 && internalFamily != nullptr) *internalFamily = typeface->fontFamily();
-    auto family = familyOverride.empty() ? typeface->fontFamily() : familyOverride;
-    auto style = typeface->fontStyle();
-    fontConfig->registerFont(buffer, index, family, style);
-    if (addToFallbackChain) {
-      fontConfig->addFallbackFont(buffer, index, family, style);
-    }
-    faceCount++;
-  }
-  return faceCount;
-}
-
-int RegisterFontDataFaces(FontConfig* fontConfig, const void* bytes, size_t length,
-                          bool addToFallbackChain, const std::string& familyOverride) {
-  return RegisterFontDataFacesInternal(fontConfig, bytes, length, addToFallbackChain,
-                                       familyOverride, nullptr);
-}
-
-int RegisterFontFileFaces(FontConfig* fontConfig, const std::string& path, bool addToFallbackChain,
-                          const std::string& familyOverride, std::string* internalFamily) {
-  if (path.find("data:") == 0) {
-    auto bytes = DecodeBase64DataURI(path);
-    if (bytes == nullptr) return 0;
-    return RegisterFontDataFacesInternal(fontConfig, bytes->bytes(), bytes->size(),
-                                         addToFallbackChain, familyOverride, internalFamily);
-  }
-  auto bytes = tgfx::Data::MakeFromFile(path);
-  if (bytes == nullptr) return 0;
-  return RegisterFontDataFacesInternal(fontConfig, bytes->data(), bytes->size(), addToFallbackChain,
-                                       familyOverride, internalFamily);
 }
 
 }  // namespace pagx

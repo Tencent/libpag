@@ -59,7 +59,7 @@ class HTMLImporter {
   struct FontReplacement {
     /** Source CSS font-family value, including its ordered fallback families. */
     std::string families = {};
-    /** Source numeric CSS weight, before rounding to a named face. */
+    /** Finite CSS weight in [1, 1000], matched exactly before rounding to a named face. */
     float weight = 400;
     /** Source CSS slant: normal, italic or oblique. */
     std::string style = "normal";
@@ -148,7 +148,9 @@ class HTMLImporter {
     /**
      * Font matching results applied during import, before text layout and embedding.
      * Unmatched CSS requests retain normal font resolution. No source metadata is written
-     * to the returned document. Source keys must be unique. Inline SVG is not affected.
+     * to the returned document. Keys use the ordered, ASCII case-insensitive CSS family names,
+     * exact weight and lower-case slant. Invalid or duplicate keys and empty targets make parsing
+     * fail. Inline SVG is not affected.
      */
     std::vector<FontReplacement> fontReplacements = {};
 
