@@ -31,7 +31,10 @@
 #include "pagx/PAGXImporter.h"
 #include "utils/PAGXTestUtils.h"
 #include "utils/ProjectPath.h"
-#ifndef _WIN32
+#ifdef _WIN32
+#include <windows.h>
+#include "cli/CliUtils.h"
+#else
 #include <sys/wait.h>
 #include <unistd.h>
 #include <cerrno>
@@ -44,6 +47,33 @@ namespace fs = std::filesystem;
 
 class ScopedEnvironment {
  public:
+#ifdef _WIN32
+  // Use the same Unicode process environment as NodeTool, independent of the CRT code page.
+  ScopedEnvironment(const char* key, const char* value) : name(pagx::cli::UTF8ToWide(key)) {
+    // The required size includes the terminator, so an empty value is distinct from an unset one.
+    auto size = GetEnvironmentVariableW(name.c_str(), nullptr, 0);
+    if (size > 0) {
+      saved.resize(size);
+      EXPECT_EQ(GetEnvironmentVariableW(name.c_str(), saved.data(), size), size - 1);
+    }
+    set(value ? pagx::cli::UTF8ToWide(value).c_str() : nullptr);
+  }
+
+  ~ScopedEnvironment() {
+    set(saved.empty() ? nullptr : saved.data());
+  }
+
+ private:
+  void set(const wchar_t* value) {
+    if (!SetEnvironmentVariableW(name.c_str(), value)) {
+      auto error = GetLastError();
+      EXPECT_TRUE(value == nullptr && error == ERROR_ENVVAR_NOT_FOUND) << error;
+    }
+  }
+
+  std::wstring name;
+  std::vector<wchar_t> saved;
+#else
   ScopedEnvironment(const char* name, const char* value) : name(name) {
     const char* previous = std::getenv(name);
     wasSet = previous != nullptr;
@@ -57,18 +87,15 @@ class ScopedEnvironment {
 
  private:
   void set(const char* value) {
-#ifdef _WIN32
-    _putenv_s(name.c_str(), value ? value : "");
-#else
     if (value) setenv(name.c_str(), value, 1);
     else
       unsetenv(name.c_str());
-#endif
   }
 
   std::string name;
   std::string saved;
   bool wasSet = false;
+#endif
 };
 
 class ScopedCurrentPath {
@@ -119,19 +146,24 @@ class PAGXNodeToolTest : public testing::Test {
     if (!root.empty()) fs::remove_all(root, ec);
   }
 
-  static std::string WriteFile(const fs::path& path, const std::string& contents = "") {
+  static fs::path WriteFile(const fs::path& path, const std::string& contents = "") {
     fs::create_directories(path.parent_path());
     std::ofstream file(path, std::ios::binary);
     file << contents;
     EXPECT_TRUE(file.good()) << path;
-    return path.u8string();
+    return path;
   }
 
-  std::string resolve() const {
-    return pagx::cli::ResolveHTMLTool("PAGX_TEST_HTML_TOOL", entry.c_str(), entry.c_str());
+  fs::path writeCheckout() const {
+    return WriteFile(root / "tools" / "html-snapshot" / entry);
   }
 
-  std::string WriteBundled(const fs::path& parent) {
+  fs::path resolve(const char* sourceEntry = nullptr) const {
+    return fs::u8path(pagx::cli::ResolveHTMLTool("PAGX_TEST_HTML_TOOL", entry.c_str(),
+                                                 sourceEntry ? sourceEntry : entry.c_str()));
+  }
+
+  fs::path WriteBundled(const fs::path& parent) {
     auto dir = parent / "html-snapshot";
     if (fs::create_directory(dir)) bundledDirectories.push_back(dir);
     auto file = dir / entry;
@@ -170,7 +202,8 @@ class PAGXNodeToolTest : public testing::Test {
     return WriteFile(root / fs::u8path("运行时 'quoted' $driver.sh"),
                      "if [ \"$#\" -gt 0 ]; then printf '%s\\0' \"$@\"; fi > "
                      "\"$PAGX_TEST_ARGUMENTS\"\n" +
-                         body);
+                         body)
+        .u8string();
   }
 
   static std::string SnapshotOutput() {
@@ -199,18 +232,19 @@ TEST_F(PAGXNodeToolTest, CurrentExecutableIsCanonicalAbsoluteFile) {
 TEST_F(PAGXNodeToolTest, NodeRuntimeDefaultsAndExplicitOverride) {
   ScopedEnvironment unset("PAGX_NODE_BIN", nullptr);
   EXPECT_EQ(pagx::cli::NodeExecutablePath(), "node");
+  auto runtime = (root / fs::u8path("自定义 node")).u8string();
+  ScopedEnvironment configured("PAGX_NODE_BIN", runtime.c_str());
+  EXPECT_EQ(pagx::cli::NodeExecutablePath(), runtime);
   {
     ScopedEnvironment empty("PAGX_NODE_BIN", "");
     EXPECT_EQ(pagx::cli::NodeExecutablePath(), "node");
   }
-  auto runtime = (root / fs::u8path("自定义 node")).u8string();
-  ScopedEnvironment configured("PAGX_NODE_BIN", runtime.c_str());
   EXPECT_EQ(pagx::cli::NodeExecutablePath(), runtime);
 }
 
 TEST_F(PAGXNodeToolTest, ConfiguredToolOverridesCheckoutAndResolvesRelativeUnicodePath) {
   ScopedCurrentPath cwd(root);
-  WriteFile(root / "tools/html-snapshot" / entry);
+  writeCheckout();
   const std::string relative = "脚本 'quoted'/driver.js";
   auto configuredPath = WriteFile(root / fs::u8path(relative));
   ScopedEnvironment configured("PAGX_TEST_HTML_TOOL", relative.c_str());
@@ -219,7 +253,7 @@ TEST_F(PAGXNodeToolTest, ConfiguredToolOverridesCheckoutAndResolvesRelativeUnico
 
 TEST_F(PAGXNodeToolTest, InvalidConfiguredToolDoesNotFallBackToCheckout) {
   ScopedCurrentPath cwd(root);
-  WriteFile(root / "tools/html-snapshot" / entry);
+  writeCheckout();
   for (const auto& path : {root, root / "missing.js"}) {
     SCOPED_TRACE(path.u8string());
     auto value = path.u8string();
@@ -231,14 +265,14 @@ TEST_F(PAGXNodeToolTest, InvalidConfiguredToolDoesNotFallBackToCheckout) {
 TEST_F(PAGXNodeToolTest, EmptyOverrideFindsRuntimeInCurrentDirectoryWithoutGit) {
   ScopedCurrentPath cwd(root);
   ScopedEnvironment configured("PAGX_TEST_HTML_TOOL", "");
-  auto script = WriteFile(root / "tools/html-snapshot" / entry);
+  auto script = writeCheckout();
   EXPECT_EQ(resolve(), script);
 }
 
 TEST_F(PAGXNodeToolTest, BundledLayoutsTakePriorityOverCheckoutAndPreferNearestRuntime) {
   ScopedCurrentPath cwd(root);
   ScopedEnvironment configured("PAGX_TEST_HTML_TOOL", nullptr);
-  WriteFile(root / "tools/html-snapshot" / entry);
+  writeCheckout();
   auto bin = fs::u8path(pagx::cli::CurrentExecutablePath()).parent_path();
   // npm's bin/<platform>-<arch>/pagx, a bin/pagx install, and a standalone pagx install.
   for (const auto& parent : {bin.parent_path().parent_path(), bin.parent_path(), bin}) {
@@ -246,13 +280,13 @@ TEST_F(PAGXNodeToolTest, BundledLayoutsTakePriorityOverCheckoutAndPreferNearestR
     EXPECT_EQ(resolve(), script);
   }
   auto explicitScript = WriteFile(root / "override.js");
-  ScopedEnvironment explicitOverride("PAGX_TEST_HTML_TOOL", explicitScript.c_str());
+  ScopedEnvironment explicitOverride("PAGX_TEST_HTML_TOOL", explicitScript.u8string().c_str());
   EXPECT_EQ(resolve(), explicitScript);
 }
 
 TEST_F(PAGXNodeToolTest, AncestorCheckoutSupportsGitDirectoryAndWorktreeFile) {
   ScopedEnvironment configured("PAGX_TEST_HTML_TOOL", nullptr);
-  auto script = WriteFile(root / "tools/html-snapshot" / entry);
+  auto script = writeCheckout();
   auto nested = root / "nested/work";
   fs::create_directories(nested);
   ScopedCurrentPath cwd(nested);
@@ -266,7 +300,7 @@ TEST_F(PAGXNodeToolTest, AncestorCheckoutSupportsGitDirectoryAndWorktreeFile) {
 TEST_F(PAGXNodeToolTest, NearestGitRootStopsAncestorLookup) {
   ScopedEnvironment configured("PAGX_TEST_HTML_TOOL", nullptr);
   fs::create_directory(root / ".git");
-  WriteFile(root / "tools/html-snapshot" / entry);
+  writeCheckout();
   auto nested = root / "nested";
   fs::create_directories(nested / ".git");
   fs::create_directories(nested / "work");
@@ -277,7 +311,7 @@ TEST_F(PAGXNodeToolTest, NearestGitRootStopsAncestorLookup) {
 TEST_F(PAGXNodeToolTest, AncestorLookupHasBoundedDepth) {
   ScopedEnvironment configured("PAGX_TEST_HTML_TOOL", nullptr);
   fs::create_directory(root / ".git");
-  auto script = WriteFile(root / "tools/html-snapshot" / entry);
+  auto script = writeCheckout();
   auto nested = root;
   for (int depth = 0; depth < 7; ++depth) nested /= "nested";
   fs::create_directories(nested / "too-deep");
@@ -303,8 +337,7 @@ TEST_F(PAGXNodeToolTest, CheckoutNextToExecutableWorksFromUnrelatedDirectory) {
   }
   ScopedEnvironment configured("PAGX_TEST_HTML_TOOL", nullptr);
   ScopedCurrentPath cwd(root);
-  EXPECT_EQ(pagx::cli::ResolveHTMLTool("PAGX_TEST_HTML_TOOL", entry.c_str(), "snapshot.js"),
-            (checkout / "tools/html-snapshot/snapshot.js").u8string());
+  EXPECT_EQ(resolve("snapshot.js"), checkout / "tools" / "html-snapshot" / "snapshot.js");
 }
 
 TEST_F(PAGXNodeToolTest, ImportReportsMissingRuntime) {
@@ -317,7 +350,7 @@ TEST_F(PAGXNodeToolTest, ImportReportsMissingRuntime) {
 }
 
 TEST_F(PAGXNodeToolTest, ImportReportsNodeLaunchFailure) {
-  auto script = WriteFile(root / "import.js");
+  auto script = WriteFile(root / "import.js").u8string();
   auto missingNode = (root / "missing-node").u8string();
   ScopedEnvironment configured("PAGX_IMPORT_BIN", script.c_str());
   ScopedEnvironment node("PAGX_NODE_BIN", missingNode.c_str());
@@ -344,7 +377,7 @@ TEST_F(PAGXNodeToolTest, NodeLaunchFailureWithDefaultPathAndNonExecutableFile) {
   CaptureError error;
   EXPECT_EQ(pagx::cli::RunNodeTool("unused.js", {}), 1);
   EXPECT_NE(error.str().find("pagx: failed to start Node"), std::string::npos);
-  auto denied = WriteFile(root / "not-executable");
+  auto denied = WriteFile(root / "not-executable").u8string();
   ScopedEnvironment overrideNode("PAGX_NODE_BIN", denied.c_str());
   EXPECT_EQ(pagx::cli::RunNodeTool("unused.js", {"--help"}), 1);
   EXPECT_NE(error.str().find(std::strerror(EACCES)), std::string::npos);

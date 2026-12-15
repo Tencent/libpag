@@ -104,6 +104,12 @@ static std::string TempSubdir(const std::string& subdir) {
   return dir;
 }
 
+static void ExpectWriteFailure(int (*run)(int, char*[]), std::vector<std::string> args) {
+  StreamCapture errors(std::cerr);
+  EXPECT_EQ(CallRun(run, std::move(args)), 1);
+  EXPECT_NE(errors.str().find("failed to write"), std::string::npos) << errors.str();
+}
+
 static std::string CopyToTemp(const std::string& resourceName, const std::string& tempName,
                               const std::string& subdir = {}) {
   auto src = TestResourcePath(resourceName);
@@ -2342,10 +2348,9 @@ CLI_TEST(PAGXCliTest, Export_PagxToPptx_DefaultOutput) {
 
 CLI_TEST(PAGXCliTest, Export_PagxToPptx_WriteFailure) {
   auto inputPath = TestResourcePath("render_basic.pagx");
-  auto outputPath = "/nonexistent_dir_xyz/output.pptx";
-  auto ret =
-      CallRun(pagx::cli::RunExport, {"export", "--input", inputPath, "--output", outputPath});
-  EXPECT_NE(ret, 0);
+  auto outputPath = TempSubdir("ExportWriteFailure.pptx");
+  ExpectWriteFailure(pagx::cli::RunExport,
+                     {"export", "--input", inputPath, "--output", outputPath});
 }
 
 CLI_TEST(PAGXCliTest, Export_PagxToPptx_Scale) {
@@ -2482,10 +2487,9 @@ CLI_TEST(PAGXCliTest, Export_DefaultOutputNoExtInput) {
 
 CLI_TEST(PAGXCliTest, Export_WriteFailure) {
   auto inputPath = TestResourcePath("render_basic.pagx");
-  auto outputPath = "/nonexistent_dir_xyz/output.svg";
-  auto ret =
-      CallRun(pagx::cli::RunExport, {"export", "--input", inputPath, "--output", outputPath});
-  EXPECT_NE(ret, 0);
+  auto outputPath = TempSubdir("ExportWriteFailure.svg");
+  ExpectWriteFailure(pagx::cli::RunExport,
+                     {"export", "--input", inputPath, "--output", outputPath});
 }
 
 // Multiple --input flags are only meaningful for the multi-slide pptx deck; every
@@ -2557,10 +2561,11 @@ CLI_TEST(PAGXCliTest, Export_RejectsFormatScopedFlagOnOtherFormat) {
 }
 
 CLI_TEST(PAGXCliTest, Import_WriteFailure) {
-  auto svgPath = ExportToSVG("render_basic.pagx", "ImportSVG_WriteFail.svg");
-  auto outputPath = "/nonexistent_dir_xyz/output.pagx";
-  auto ret = CallRun(pagx::cli::RunImport, {"import", "--input", svgPath, "--output", outputPath});
-  EXPECT_NE(ret, 0);
+  auto svgPath = TestResourcePath("import_external.svg");
+  auto outputPath = TempDir() + "/ImportWriteFailure.pagx";
+  // Import rejects directories during argument parsing. Block the temporary file it writes instead.
+  std::filesystem::create_directories(outputPath + ".tmp");
+  ExpectWriteFailure(pagx::cli::RunImport, {"import", "--input", svgPath, "--output", outputPath});
 }
 
 CLI_TEST(PAGXCliTest, Import_DefaultOutputNoExtInput) {
@@ -4084,14 +4089,8 @@ CLI_TEST(PAGXCliTest, Resolve_UnexpectedArgument) {
 CLI_TEST(PAGXCliTest, Resolve_WriteFailure) {
   auto pagxPath = CopyToTemp("import_node_basic.pagx", "resolve_write_fail_input.pagx");
   CopyToTemp("import_external.svg", "import_external.svg");
-  std::streambuf* old = std::cerr.rdbuf();
-  std::ostringstream oss;
-  std::cerr.rdbuf(oss.rdbuf());
-  auto ret =
-      CallRun(pagx::cli::RunResolve, {"resolve", pagxPath, "-o", "/nonexistent_dir_xyz/out.pagx"});
-  std::cerr.rdbuf(old);
-  EXPECT_NE(ret, 0);
-  EXPECT_NE(oss.str().find("failed to write"), std::string::npos);
+  auto outputPath = TempSubdir("ResolveWriteFailure.pagx");
+  ExpectWriteFailure(pagx::cli::RunResolve, {"resolve", pagxPath, "-o", outputPath});
 }
 
 CLI_TEST(PAGXCliTest, Resolve_SvgFlattenTransformsOption) {
