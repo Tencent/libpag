@@ -38,7 +38,6 @@ class CodecContext : public StreamContext {
   std::vector<Composition*> releaseCompositions();
   std::vector<ImageBytes*> releaseImages();
 
-  std::vector<std::string> errorMessages;
   std::unordered_map<std::string, FontDescriptor*> fontNameMap;
   std::unordered_map<int, FontDescriptor*> fontIDMap;
   std::vector<Composition*> compositions;

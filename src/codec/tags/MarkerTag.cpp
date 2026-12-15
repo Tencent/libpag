@@ -23,7 +23,7 @@ namespace pag {
 void ReadMarkerList(DecodeStream* stream, std::vector<Marker*>* markers) {
   std::vector<bool> flagList;
 
-  auto count = stream->readEncodedUint32();
+  auto count = stream->readEncodedArrayLength(16);
   for (size_t i = 0; i < count; i++) {
     if (stream->context->hasException()) {
       break;
@@ -33,6 +33,9 @@ void ReadMarkerList(DecodeStream* stream, std::vector<Marker*>* markers) {
   }
 
   for (auto hasDuration : flagList) {
+    if (stream->context->hasException()) {
+      break;
+    }
     auto marker = new Marker();
     marker->startTime = ReadTime(stream);
     if (hasDuration) {

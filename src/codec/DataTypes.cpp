@@ -123,8 +123,8 @@ Point3D ReadPoint3D(DecodeStream* stream) {
   return point;
 }
 
-static void ReadPathInternal(DecodeStream* stream, PathData* value, const Enum records[],
-                             int64_t numVerbs) {
+static void ReadPathInternal(DecodeStream* stream, PathData* value, const uint8_t records[],
+                             uint32_t numVerbs) {
   auto numBits = stream->readNumBits();
   float lastX = 0;
   float lastY = 0;
@@ -201,13 +201,17 @@ static void ReadPathInternal(DecodeStream* stream, PathData* value, const Enum r
 
 PathHandle ReadPath(DecodeStream* stream) {
   auto value = new PathData();
-  int64_t numVerbs = stream->readEncodedUint32();
+  auto numVerbs = stream->readEncodedArrayLength(3);
   if (numVerbs == 0) {
     return PathHandle(value);
   }
-  auto records = new Enum[static_cast<size_t>(numVerbs)];
+  auto records = new uint8_t[numVerbs];
   for (uint32_t i = 0; i < numVerbs; i++) {
-    records[i] = static_cast<Enum>(stream->readUBits(3));
+    if (stream->context->hasException()) {
+      delete[] records;
+      return PathHandle(value);
+    }
+    records[i] = static_cast<uint8_t>(stream->readUBits(3));
   }
   ReadPathInternal(stream, value, records, numVerbs);
   delete[] records;
@@ -301,8 +305,11 @@ GradientColorHandle ReadGradientColor(DecodeStream* stream) {
   auto value = new GradientColor();
   auto& alphaStops = value->alphaStops;
   auto& colorStops = value->colorStops;
-  auto alphaCount = stream->readEncodedUint32();
-  auto colorCount = stream->readEncodedUint32();
+  auto alphaCount = stream->readEncodedArrayLength(40);
+  auto colorCount = stream->readEncodedArrayLength(56);
+  if (stream->context->hasException()) {
+    return GradientColorHandle(value);
+  }
   for (uint32_t i = 0; i < alphaCount; i++) {
     if (stream->context->hasException()) {
       break;
@@ -311,6 +318,9 @@ GradientColorHandle ReadGradientColor(DecodeStream* stream) {
     stop.position = stream->readUint16() * GRADIENT_PRECISION;
     stop.midpoint = stream->readUint16() * GRADIENT_PRECISION;
     stop.opacity = stream->readUint8();
+    if (stream->context->hasException()) {
+      return GradientColorHandle(value);
+    }
     alphaStops.push_back(stop);
   }
   for (uint32_t i = 0; i < colorCount; i++) {
@@ -321,6 +331,9 @@ GradientColorHandle ReadGradientColor(DecodeStream* stream) {
     stop.position = stream->readUint16() * GRADIENT_PRECISION;
     stop.midpoint = stream->readUint16() * GRADIENT_PRECISION;
     stop.color = ReadColor(stream);
+    if (stream->context->hasException()) {
+      return GradientColorHandle(value);
+    }
     colorStops.push_back(stop);
   }
   std::sort(alphaStops.begin(), alphaStops.end(),
