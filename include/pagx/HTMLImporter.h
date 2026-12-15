@@ -69,6 +69,17 @@ class HTMLImporter {
     std::string targetStyle = {};
   };
 
+  /** File access granted to document-authored images, fonts, masks and SVG references. */
+  enum class ResourcePolicy {
+    /** Compatibility mode for trusted local documents, including absolute file paths. */
+    TrustedLocal,
+    /** Only relative files under a fixed, caller-controlled base directory. The directory must
+     * remain immutable during import and any later use of the resulting document. */
+    BaseDirectory,
+    /** Only inline data and document-local references. Use this for remote or uploaded content. */
+    InlineOnly
+  };
+
   struct Options {
     /**
      * Target document width. When not NaN, overrides the canvas size implied by the HTML
@@ -153,6 +164,10 @@ class HTMLImporter {
      * fail. Inline SVG is not affected.
      */
     std::vector<FontReplacement> fontReplacements = {};
+
+    /** BaseDirectory requires an explicit basePath for memory input. A file input supplies
+     * its own parent. Both restricted policies require nested SVG images to be inline. */
+    ResourcePolicy resourcePolicy = ResourcePolicy::TrustedLocal;
 
     Options() {
     }

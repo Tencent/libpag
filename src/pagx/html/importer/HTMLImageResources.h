@@ -20,6 +20,7 @@
 
 #include <string>
 #include <unordered_map>
+#include "pagx/HTMLImporter.h"
 
 namespace pagx {
 
@@ -38,7 +39,9 @@ class PAGXDocument;
  */
 class HTMLImageResources {
  public:
-  explicit HTMLImageResources(HTMLIdAllocator& idAllocator);
+  explicit HTMLImageResources(
+      HTMLIdAllocator& idAllocator,
+      HTMLImporter::ResourcePolicy policy = HTMLImporter::ResourcePolicy::TrustedLocal);
 
   /** Wires the document handle. Must be called once after the document has been constructed
    *  and before any `registerResource` call. */
@@ -49,9 +52,7 @@ class HTMLImageResources {
    *  and pass through unchanged). */
   void setBasePath(std::string basePath);
 
-  /** Resolves a raw `src` URL to a final image source path: absolute URLs (file paths, schemes,
-   *  data URIs, Windows drive letters) pass through; relative paths are prefixed with the
-   *  configured base path. */
+  /** Returns an empty source for any document path outside the host's resource policy. */
   std::string resolveSource(const std::string& src) const;
 
   /** Registers an image resource for the given (already-resolved) source path. Repeated calls
@@ -66,6 +67,7 @@ class HTMLImageResources {
 
  private:
   HTMLIdAllocator& _idAllocator;
+  HTMLImporter::ResourcePolicy _policy;
   PAGXDocument* _document = nullptr;
   std::string _basePath = {};
   std::unordered_map<std::string, Image*> _sourceToImage = {};

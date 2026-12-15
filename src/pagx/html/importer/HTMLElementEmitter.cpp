@@ -688,9 +688,12 @@ Layer* HTMLParserContext::convertImage(const std::shared_ptr<DOMNode>& element,
   const auto* srcAttr = element->findAttribute("src");
   const std::string src = srcAttr ? *srcAttr : std::string();
   std::string svgContent;
-  bool svg = IsSvgImportSource(src, &svgContent);
-  std::string svgSource = svg && svgContent.empty() ? resolveImageSource(src) : std::string();
-  Image* image = svg || src.empty() ? nullptr : registerImageResource(resolveImageSource(src));
+  std::string svgSource;
+  bool svg = resolveSvgSource(src, svgSource, svgContent);
+  Image* image =
+      svg || src.empty() || IsExternalSvgSrc(src) || DeclaredDataUriMime(src) == "image/svg+xml"
+          ? nullptr
+          : registerImageResource(resolveImageSource(src));
   if (!svg && !image) {
     warn("html: <img> missing src; image preserved with unresolved source");
     image = _imageResources->createPlaceholder();
@@ -822,7 +825,7 @@ Layer* HTMLParserContext::convertInlineSvg(const std::shared_ptr<DOMNode>& eleme
       layer->children.push_back(borderOverlay);
     }
   }
-  importHost->importDirective.content = _svgEmitter->serialize(element);
+  importHost->importDirective.content = restrictSvg(_svgEmitter->serialize(element));
   importHost->importDirective.format = "svg";
   importHost->importDirective.useSVGViewport = true;
   auto* wrapper = _layerBuilder->maybeSplitBoxShadowFromClip(layer);
@@ -1020,7 +1023,7 @@ void HTMLParserContext::applyMaskOrClip(Layer* layer, const HTMLBoxAttributes& b
     maskType = MaskType::Contour;
   }
 
-  auto svgDoc = SVGImporter::ParseString(svgContent);
+  auto svgDoc = SVGImporter::ParseString(restrictSvg(svgContent));
   if (svgDoc == nullptr || svgDoc->layers.empty()) {
     warn("html: failed to rebuild mask geometry from SVG; ignored");
     return;
@@ -1259,8 +1262,8 @@ HTMLBackgroundImage HTMLParserContext::resolveBackgroundImage(const std::string&
   auto src = ExtractCssUrl(value);
   if (src.empty()) return result;
   std::string svgContent;
-  if (IsSvgImportSource(src, &svgContent) && IsResolvableSvgSource(src, svgContent)) {
-    auto source = resolveImageSource(src);
+  std::string source;
+  if (resolveSvgSource(src, source, svgContent) && IsResolvableSvgSource(src, svgContent)) {
     if (source.empty() && svgContent.empty()) return result;
     auto intrinsic = imageIntrinsicSize(nullptr, nullptr, source, svgContent);
     result.intrinsicWidth = intrinsic.width;
@@ -1271,6 +1274,9 @@ HTMLBackgroundImage HTMLParserContext::resolveBackgroundImage(const std::string&
       result.svgContent = std::move(svgContent);
     return result;
   }
+  if (_options.resourcePolicy != HTMLImporter::ResourcePolicy::TrustedLocal &&
+      (IsExternalSvgSrc(src) || DeclaredDataUriMime(src) == "image/svg+xml"))
+    return result;
   auto* image = registerImageResource(resolveImageSource(src));
   if (!image) return result;
   auto size = imageIntrinsicSize(nullptr, image, {}, {});
@@ -1342,8 +1348,50 @@ void HTMLParserContext::warnIfUnsupportedImageSource(const std::string& imageSou
        "platform");
 }
 
+std::string HTMLParserContext::restrictSvg(const std::string& content, const std::string& file) {
+  if (_options.resourcePolicy == HTMLImporter::ResourcePolicy::TrustedLocal) return content;
+  auto dom = file.empty()
+                 ? XMLDOM::Make(reinterpret_cast<const uint8_t*>(content.data()), content.size())
+                 : XMLDOM::MakeFromFile(file);
+  auto root = dom ? dom->getRootNode() : nullptr;
+  if (!root || ToLower(root->name) != "svg") return {};
+  std::vector<std::shared_ptr<DOMNode>> pending = {root};
+  while (!pending.empty()) {
+    auto node = pending.back();
+    pending.pop_back();
+    for (auto& attr : node->attributes) {
+      auto name = ToLower(attr.name);
+      if (name != "href" && name != "xlink:href") continue;
+      auto value = Trim(attr.value);
+      if (value.empty() || value.front() == '#' || IsDataUri(attr.value)) continue;
+      attr.value.clear();
+      warn("html: external SVG resource omitted by resource policy");
+    }
+    for (auto child = node->firstChild; child; child = child->nextSibling) pending.push_back(child);
+  }
+  return _svgEmitter->serialize(root);
+}
+
+bool HTMLParserContext::resolveSvgSource(const std::string& src, std::string& file,
+                                         std::string& content) {
+  if (!IsSvgImportSource(src, &content)) return false;
+  if (content.empty()) {
+    file = resolveImageSource(src);
+    if (file.empty()) return false;
+  }
+  if (_options.resourcePolicy != HTMLImporter::ResourcePolicy::TrustedLocal) {
+    content = restrictSvg(content, file);
+    file.clear();
+    return !content.empty();
+  }
+  return true;
+}
+
 std::string HTMLParserContext::resolveImageSource(const std::string& src) const {
-  return _imageResources->resolveSource(src);
+  auto resolved = _imageResources->resolveSource(src);
+  if (resolved.empty() && !src.empty())
+    _diagnostics->warn("html: external image omitted by resource policy");
+  return resolved;
 }
 
 }  // namespace pagx

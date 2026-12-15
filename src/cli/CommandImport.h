@@ -42,6 +42,7 @@ struct ImportFormatOptions {
   bool svgFlattenTransforms = false;
   bool svgPreserveUnknown = false;
   bool svgUseTargetAsViewport = false;
+  bool inlineResourcesOnly = false;
 };
 
 // Acquisition applies only to the current document, never to nested import directives.

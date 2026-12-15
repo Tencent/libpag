@@ -109,12 +109,12 @@ export class SnapshotAssets {
     return selected;
   }
 
-  async exportHtml(html: string, imageDir?: string, warn?: (message: string) => void): Promise<string> {
+  async exportHtml(html: string, imageDir?: string, warn?: (message: string) => void, inline = false): Promise<string> {
     const paths = new Map<string, string>();
     if (imageDir) {
       const images = new Map([...this.referenced(html)].filter(([, asset]) => asset.contentType.startsWith('image/')));
       for (const image of await saveDownloadedImages(images, imageDir, warn)) {
-        paths.set(image.url, image.path.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/'/g, '&#39;'));
+        if (!inline) paths.set(image.url, image.path.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/'/g, '&#39;'));
       }
     }
     let bytes = Buffer.byteLength(html);

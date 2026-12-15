@@ -242,7 +242,7 @@ HTMLParserContext::HTMLParserContext(const HTMLImporter::Options& options) : _op
   _diagnostics = std::make_unique<HTMLDiagnosticSink>(_options.strict);
   _idAllocator = std::make_unique<HTMLIdAllocator>();
   _valueParser = std::make_unique<HTMLValueParser>(*_diagnostics, _canvasWidth, _canvasHeight);
-  _imageResources = std::make_unique<HTMLImageResources>(*_idAllocator);
+  _imageResources = std::make_unique<HTMLImageResources>(*_idAllocator, _options.resourcePolicy);
   _svgEmitter = std::make_unique<HTMLInlineSvgEmitter>();
   _styleCascade = std::make_unique<HTMLStyleCascade>(*_diagnostics, *_valueParser);
   _animationBuilder =
@@ -370,7 +370,10 @@ std::shared_ptr<PAGXDocument> HTMLParserContext::parseFile(const std::string& fi
   if (!dom) {
     return nullptr;
   }
-  _imageResources->setBasePath(DirectoryOf(filePath));
+  auto base = DirectoryOf(filePath);
+  if (base.empty() && _options.resourcePolicy == HTMLImporter::ResourcePolicy::BaseDirectory)
+    base = "./";
+  _imageResources->setBasePath(base);
   return parseDOM(dom);
 }
 

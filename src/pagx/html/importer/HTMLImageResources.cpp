@@ -17,15 +17,19 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "pagx/html/importer/HTMLImageResources.h"
+#include <filesystem>
 #include <utility>
 #include "pagx/PAGXDocument.h"
 #include "pagx/html/importer/HTMLDetail.h"
 #include "pagx/html/importer/HTMLIdAllocator.h"
 #include "pagx/nodes/Image.h"
+#include "pagx/utils/Base64.h"
 
 namespace pagx {
 
-HTMLImageResources::HTMLImageResources(HTMLIdAllocator& idAllocator) : _idAllocator(idAllocator) {
+HTMLImageResources::HTMLImageResources(HTMLIdAllocator& idAllocator,
+                                       HTMLImporter::ResourcePolicy policy)
+    : _idAllocator(idAllocator), _policy(policy) {
 }
 
 void HTMLImageResources::bindDocument(PAGXDocument* document) {
@@ -37,7 +41,23 @@ void HTMLImageResources::setBasePath(std::string basePath) {
 }
 
 std::string HTMLImageResources::resolveSource(const std::string& src) const {
-  return pagx::html::LooksAbsolutePath(src) ? src : (_basePath + src);
+  if (src.empty() || IsDataUri(src)) return src;
+  if (_policy == HTMLImporter::ResourcePolicy::TrustedLocal) {
+    return html::LooksAbsolutePath(src) ? src : (_basePath + src);
+  }
+  if (_policy != HTMLImporter::ResourcePolicy::BaseDirectory || _basePath.empty() ||
+      src.find(':') != std::string::npos || src.find('\\') != std::string::npos ||
+      src.front() == '/' || src.find('\0') != std::string::npos)
+    return {};
+  namespace fs = std::filesystem;
+  std::error_code error;
+  auto root = fs::canonical(fs::u8path(_basePath), error);
+  if (error || !fs::is_directory(root, error)) return {};
+  auto target = fs::canonical(root / fs::u8path(src), error);
+  if (error || !fs::is_regular_file(target, error)) return {};
+  auto relative = target.lexically_relative(root);
+  if (relative.empty() || relative.is_absolute() || *relative.begin() == "..") return {};
+  return target.u8string();
 }
 
 Image* HTMLImageResources::registerResource(const std::string& imageSource) {

@@ -74,6 +74,7 @@ interface SpawnPagxImportResult {
 }
 
 export interface NativeImportOptions {
+  inlineResourcesOnly?: boolean;
   deferImageStorage?: boolean;
   fontReplacements?: FontReplacement[];
   input: string;
@@ -91,6 +92,7 @@ export function nativeImportArgs(opts: NativeImportOptions): string[] {
   const { input, pagxFile, format = 'html' } = opts;
   const args = ['import', '--input', input, '--output', pagxFile, '--format', format];
   if (format === 'html') args.push('--html-no-snapshot');
+  if (format === 'html' && opts.inlineResourcesOnly) args.push('--inline-resources-only');
   if (opts.resolve === false) args.push('--no-resolve');
   if (opts.imageStorage) args.push('--images', opts.imageStorage);
   if (opts.deferImageStorage) args.push('--defer-image-storage');
@@ -110,7 +112,7 @@ function spawnPagxImport(
   { pagxBin, htmlPath, outPath, fontReplacements = [], task }: SpawnPagxImportArgs,
 ): Promise<SpawnPagxImportResult> {
   // HTTP clients resolve their own import directives.
-  const args = nativeImportArgs({ input: htmlPath, pagxFile: outPath, resolve: false, fontReplacements });
+  const args = nativeImportArgs({ input: htmlPath, pagxFile: outPath, resolve: false, inlineResourcesOnly: true, fontReplacements });
   return runProcess(pagxBin, args, { task }).then(result => {
     task?.checkpoint();
     if (result.code !== 0) throw new PagxImportError('pagx import failed', result);

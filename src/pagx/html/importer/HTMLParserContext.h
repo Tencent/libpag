@@ -226,6 +226,9 @@ class HTMLParserContext {
 
   // Resolves a raw `<img src>` URL via `_imageResources->resolveSource`.
   std::string resolveImageSource(const std::string& src) const;
+  // Seal nested references before SVG is stored for a later resolve or mount.
+  std::string restrictSvg(const std::string& content, const std::string& file = {});
+  bool resolveSvgSource(const std::string& src, std::string& file, std::string& content);
 
   // Inline SVG capture -----------------------------------------------------------------
   // Serialises the given <svg> DOM node back into XML so that we can use it as a PAGX

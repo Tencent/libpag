@@ -40,6 +40,7 @@ const { PAGX_CAMERA_SKIP_BLOCK_LEVEL_REASONS } = require('./dist/lib/browser-sna
 const { launchBrowser, formatLaunchHint } = require('./dist/lib/browser-engine');
 const { writeFileAtomic } = require('./dist/lib/atomic-write');
 const { ConversionTask } = require('./dist/lib/conversion-task');
+const { portableCapture } = require('./dist/lib/website-snapshot');
 const { runSnapshot } = require('./dist/lib/snapshot-runner');
 const { parseScenario, selectCheckpoint, runScenario } = require('./dist/lib/interaction');
 
@@ -95,6 +96,9 @@ async function main(task) {
     const result = scenario
       ? (await runScenario(engineHandle, targetUrl, scenario, { ...runOpts, checkpoint }))[0]
       : await runSnapshot(engineHandle, targetUrl, runOpts);
+    if (opts.isUrl && (result.images?.length || result.fonts?.length)) {
+      result.html = portableCapture(result, result.warnings ??= []);
+    }
     for (const warning of result.warnings || []) console.error(`${LOG_PREFIX}${warning}`);
 
     task.checkpoint('publish');

@@ -10,7 +10,7 @@ import { generateContactSheet, validatePreviewOptions, type ContactSheetItem, ty
 import { launchBrowser, type LaunchOptions } from './browser-engine';
 import { SharedBrowser } from './shared-browser';
 import { withConversionTask, type ConversionTask } from './conversion-task';
-import { portableWebsiteSnapshot } from './website-snapshot';
+import { portableCapture } from './website-snapshot';
 import { runSnapshot } from './snapshot-runner';
 import { FontPreparation } from './font-download';
 import { errMessage } from './common';
@@ -156,10 +156,8 @@ function makeInProcessSnapshot(browsers: SharedBrowser, website = false): Snapsh
         log(`partial: prepare-timeout (${task.readiness.stages.join(', ')})`);
       }
       if (navigationError) throw new Error(navigationError);
-      const capturedFiles = new Map<string, string>();
       warnings.push(...(result.warnings || []));
-      for (const font of result.fonts || []) for (const url of font.urls || [font.url]) capturedFiles.set(url, font.path);
-      const html = website ? portableWebsiteSnapshot(result.html, snapshotArgs.imageDir, warnings, capturedFiles) : result.html;
+      const html = website || isHttpUrl(snapshotArgs.input) ? portableCapture(result, warnings) : result.html;
       await writeFileAtomic(snapshotArgs.output, html, { reuseExisting: false, task });
       task.checkpoint();
       const stderr = stderrChunks.join('\n');

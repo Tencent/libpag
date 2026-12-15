@@ -292,6 +292,8 @@ static HTMLImporter::Options ToHTMLOptions(const ImportFormatOptions& formatOpti
   options.targetWidth = targetWidth;
   options.targetHeight = targetHeight;
   options.fontReplacements = formatOptions.fontReplacements;
+  if (formatOptions.inlineResourcesOnly)
+    options.resourcePolicy = HTMLImporter::ResourcePolicy::InlineOnly;
   return options;
 }
 
@@ -324,6 +326,7 @@ ImportResult ImportFile(const std::string& filePath, const std::string& format,
         SVGImporter::Parse(filePath, ToSVGOptions(formatOptions, targetWidth, targetHeight));
   } else if (effectiveFormat == "html") {
     auto htmlOptions = ToHTMLOptions(formatOptions, targetWidth, targetHeight);
+    if (isUrl) htmlOptions.resourcePolicy = HTMLImporter::ResourcePolicy::InlineOnly;
     if (snapshotEnabled) {
       // Run snapshot.js as a subprocess and feed its stdout (a flat, absolute-positioned
       // subset HTML) straight to the importer. No temp file touches the disk; the HTML
@@ -519,6 +522,7 @@ static int ParseOptions(int argc, char* argv[], ImportOptions* options) {
       {"--verbose", &o.verbose},
       // Internal handoff: the JS runtime owns publication of external resources.
       {"--defer-image-storage", &o.deferImageStorage},
+      {"--inline-resources-only", &o.formatOptions.inlineResourcesOnly},
       {"-v", &o.verbose},
       {"--render", &o.render},
       {"--preview", &o.preview},
@@ -702,6 +706,8 @@ static int ParseOptions(int argc, char* argv[], ImportOptions* options) {
     return ImportArgumentError("--html-* options require HTML input");
   if (IsHttpUrl(o.inputFile) && (o.format != "html" || h.noSnapshot))
     return ImportArgumentError("URL inputs require HTML browser snapshotting");
+  if (o.formatOptions.inlineResourcesOnly && (o.format != "html" || !h.noSnapshot))
+    return ImportArgumentError("--inline-resources-only requires a prepared HTML subset");
   if (h.noSnapshot && snapshotOptions)
     return ImportArgumentError("--html-no-snapshot cannot be combined with HTML capture options");
   if (!h.checkpoint.empty() && h.scenario.empty())

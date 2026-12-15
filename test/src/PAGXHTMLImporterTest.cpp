@@ -7553,6 +7553,51 @@ PAG_TEST(PAGXHTMLImporterTest, FontFaceLocalFileRegistersForMatching) {
 }
 
 // A relative `url()` resolves against the importer's base path, the same anchor `<img src>` uses.
+PAG_TEST(PAGXHTMLImporterTest, DocumentResourcePolicyAppliesBeforeLoadingAndAfterRoundTrip) {
+  auto font = ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf");
+  auto svg = std::string("<svg xmlns='http://www.w3.org/2000/svg' width='5' height='5'>") +
+             "<image href='private-file.png' width='5' height='5'/></svg>";
+  auto data = "data:image/svg+xml;base64," +
+              pagx::Base64Encode(reinterpret_cast<const uint8_t*>(svg.data()), svg.size());
+  auto html = "<html><head><style>@font-face{font-family:RestrictedFont;src:url('" + font +
+              "')}</style></head><body style='width:200px;height:100px'>"
+              "<div style='background-image:url(private-file.png);width:5px;height:5px'></div>"
+              "<img src='../private-file.png'/><img src='private-file.svg'/><img src='" +
+              data + "'/>" + svg + "</body></html>";
+  pagx::HTMLImporter::Options options;
+  options.resourcePolicy = pagx::HTMLImporter::ResourcePolicy::InlineOnly;
+  options.basePath = ProjectPath::Absolute("resources/font/");
+  auto doc = pagx::HTMLImporter::ParseString(html, options);
+  ASSERT_NE(doc, nullptr);
+  EXPECT_FALSE(doc->fontConfig().containsFamily("RestrictedFont"));
+  auto xml = pagx::PAGXExporter::ToXML(*doc);
+  EXPECT_EQ(xml.find("private-file"), std::string::npos);
+  EXPECT_NE(xml.find("<svg"), std::string::npos);
+  auto restored = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_NE(restored, nullptr);
+  restored->applyLayout();
+  EXPECT_EQ(pagx::PAGXExporter::ToXML(*restored).find("private-file"), std::string::npos);
+}
+
+PAG_TEST(PAGXHTMLImporterTest, RestrictedLocalFontsRequireAContainedRelativePath) {
+  pagx::HTMLImporter::Options options;
+  options.resourcePolicy = pagx::HTMLImporter::ResourcePolicy::BaseDirectory;
+  const std::string html =
+      "<html><head><style>"
+      "@font-face{font-family:Inside;src:url(NotoSansSC-Regular.otf)}"
+      "@font-face{font-family:Outside;src:url(../html/corpus/cli/spec/glyph_run/fonts/"
+      "font_f0.woff2)}"
+      "</style></head><body style='width:200px;height:100px'></body></html>";
+  auto missing = pagx::HTMLImporter::ParseString(html, options);
+  ASSERT_NE(missing, nullptr);
+  EXPECT_FALSE(missing->fontConfig().containsFamily("Inside"));
+  options.basePath = ProjectPath::Absolute("resources/font");
+  auto doc = pagx::HTMLImporter::ParseString(html, options);
+  ASSERT_NE(doc, nullptr);
+  EXPECT_TRUE(doc->fontConfig().containsFamily("Inside"));
+  EXPECT_FALSE(doc->fontConfig().containsFamily("Outside"));
+}
+
 PAG_TEST(PAGXHTMLImporterTest, FontFaceRelativeUrlResolvesAgainstBasePath) {
   auto fontPath = PuaWoff2FontPath();
   auto fontDir = std::filesystem::path(fontPath).parent_path().string() + "/";
