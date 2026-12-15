@@ -42,6 +42,7 @@
   std::mutex lock;
   NSHashTable* listeners;
   std::mutex listenerLock;
+  BOOL _windowSizeUpdateScheduled;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -53,6 +54,7 @@
 
 - (void)initPAG {
   _isVisible = FALSE;
+  _windowSizeUpdateScheduled = NO;
   filePath = nil;
   self.contentScaleFactor = [UIScreen mainScreen].scale;
   self.backgroundColor = [UIColor clearColor];
@@ -130,11 +132,30 @@
 
 - (void)didMoveToWindow {
   [super didMoveToWindow];
-  if (self.window != nil) {
-    auto autoLock = pag::cocoa::PAGViewSurface::Lock(lock);
-    pag::cocoa::PAGViewSurface::UpdateWindowSize(self, pagSurface);
-  }
+  [self applyWindowSizeUpdate];
   [self checkVisible];
+}
+
+- (void)applyWindowSizeUpdate {
+  if (self.window != nil &&
+      !pag::cocoa::PAGViewSurface::TryUpdateWindowSize(self, pagSurface, lock)) {
+    [self scheduleWindowSizeUpdate];
+  }
+}
+
+- (void)scheduleWindowSizeUpdate {
+  if (_windowSizeUpdateScheduled) {
+    return;
+  }
+  _windowSizeUpdateScheduled = YES;
+  // Wait off the main queue and release the mutex before dispatching the drawable update.
+  dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+    { auto autoLock = pag::cocoa::PAGViewSurface::Lock(lock); }
+    dispatch_async(dispatch_get_main_queue(), ^{
+      _windowSizeUpdateScheduled = NO;
+      [self applyWindowSizeUpdate];
+    });
+  });
 }
 
 - (void)setAlpha:(CGFloat)alpha {

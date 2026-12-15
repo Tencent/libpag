@@ -52,4 +52,8 @@ std::unique_lock<std::mutex> PAGViewSurface::Lock(std::mutex& mutex) {
   return std::unique_lock<std::mutex>(mutex);
 }
 
+bool PAGViewSurface::TryUpdateWindowSize(id, ::PAGSurface*, std::mutex&) {
+  return true;
+}
+
 }  // namespace pag::cocoa

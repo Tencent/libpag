@@ -58,16 +58,12 @@ void PAGPlayer::setComposition(std::shared_ptr<PAGComposition> newComposition) {
     return;
   }
   if (pagComposition) {
-    auto index = stage->getLayerIndexInternal(pagComposition);
-    if (index >= 0) {
-      stage->doRemoveLayer(index);
-    }
     delete reporter;
     reporter = nullptr;
   }
+  stage->setRootComposition(newComposition);
   pagComposition = newComposition;
   if (pagComposition) {
-    stage->doAddLayer(pagComposition, 0);
     reporter = FileReporter::Make(pagComposition).release();
     updateScaleModeIfNeed();
   }
@@ -195,13 +191,7 @@ void PAGPlayer::setMatrix(const Matrix& matrix) {
 }
 
 int64_t PAGPlayer::duration() {
-  LockGuard autoLock(rootLocker);
-  return durationInternal();
-}
-
-int64_t PAGPlayer::durationInternal() {
-  auto pagComposition = stage->getRootComposition();
-  return pagComposition ? pagComposition->durationInternal() : 0;
+  return stage->getRootDuration();
 }
 
 void PAGPlayer::nextFrame() {
