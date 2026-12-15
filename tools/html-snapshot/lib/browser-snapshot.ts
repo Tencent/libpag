@@ -6467,80 +6467,6 @@ async function inlineExternalImages(cachedMap) {
   const cache = Array.isArray(cachedMap)
     ? Object.fromEntries(cachedMap[0].map(([url, index]) => [url, cachedMap[1][index]]))
     : cachedMap || {};
-  const imgs = Array.from(document.querySelectorAll('img'));
-  // Resource pixels and CSS natural size are different for density-selected sources. Read
-  // selected resources without srcset once, using the browser's decoded-resource cache.
-  const pixelSizes = new Map();
-  await Promise.all(imgs.map(async img => {
-    if (!(img.getAttribute('srcset') || '').trim() && img.parentElement?.tagName !== 'PICTURE') return;
-    const selected = img.currentSrc;
-    if (!selected || !img.naturalWidth) return;
-    if (!pixelSizes.has(selected)) pixelSizes.set(selected, (async () => {
-      if (resources) return resources.imageWidth(cache[selected] || selected);
-      const probe = new Image();
-      probe.src = selected;
-      try { await probe.decode(); return probe.naturalWidth; } catch (_) { return 0; }
-    })());
-    const width = await pixelSizes.get(selected);
-    if (width > 0) img.setAttribute('data-snapshot-image-pixel-width', String(width));
-  }));
-  // `pending` needs a fetch; `inlinePending` already holds its bytes (a response-cache hit, or a
-  // data URI the page authored) and only needs normalising.
-  const pending = [];
-  const inlinePending = [];
-  for (const img of imgs) {
-    // A placeholder <img> whose `src`/`srcset` attributes are empty or missing
-    // is not a real image, but the IDL getters below (`currentSrc` / `img.src`)
-    // resolve an empty `src=""` against the document base URL — i.e. they hand
-    // back the *page's own URL* (e.g. `file://.../slide-3.html`). Left
-    // unchecked, that self-URL gets stamped onto `data-snapshot-src` and the
-    // downstream importer emits an `<Image source="....html">` pointing at the
-    // page itself. Guard on the raw attributes so these placeholders are
-    // skipped outright.
-    const rawSrc = (img.getAttribute('src') || '').trim();
-    const rawSrcset = (img.getAttribute('srcset') || '').trim();
-    const pictureSource = img.parentElement?.tagName === 'PICTURE' && img.currentSrc;
-    if (!rawSrc && !rawSrcset && !pictureSource) continue;
-    // Skip images an earlier pass already inlined (a `data:` URI or local path
-    // stamped on `data-snapshot-src`). This function may run more than once on
-    // a JS-driven page — components can mount fresh <img>s after the first pass
-    // (e.g. once the animation-capture virtual clock advances) — so this guard
-    // keeps the repeat pass from needlessly re-fetching every already-inlined
-    // image and only lets the newly mounted ones fall through.
-    if ((img.getAttribute('data-snapshot-src') || '').trim()) continue;
-    const src = img.currentSrc || img.src || img.getAttribute('src') || '';
-    if (!src) continue;
-    if (src.startsWith('data:')) {
-      // A page that inlines its own images still has to be normalised: the data URI may carry a
-      // format PAGX cannot (an AVIF the author embedded, for instance), and no later stage would
-      // re-encode it. A supported format is returned unchanged, so this costs a string compare.
-      inlinePending.push({ img, src });
-      continue;
-    }
-    // Local image referenced by a relative (or absolute-but-relative-to-the-
-    // source) path: the browser has already resolved it to an absolute
-    // `file://` URL. Emit that as a plain absolute filesystem path so the
-    // subset HTML keeps working no matter which directory it is written to —
-    // PAGX otherwise resolves a bare relative `src` against the subset's own
-    // location, which breaks the moment the subset and the image files no
-    // longer share a directory (e.g. the eval pipeline writes the subset under
-    // out/<label>/<case>/ while the images live elsewhere).
-    if (/^file:/i.test(src)) {
-      const fsPath = fileUrlToPath(src);
-      if (fsPath) img.setAttribute('data-snapshot-src', fsPath);
-      continue;
-    }
-    if (!/^(?:https?|blob):/i.test(src)) continue;
-    const cached = cache[src];
-    if (cached) {
-      // Re-encoding an unsupported format needs the browser's codec, so it runs in the same
-      // chunked pass as the fetches below instead of one await per element here.
-      inlinePending.push({ img, src: cached });
-      continue;
-    }
-    pending.push({ img, src });
-  }
-
   const downloads = new Map();
   function download(url) {
     if (!downloads.has(url)) downloads.set(url, (async () => {
@@ -6552,105 +6478,187 @@ async function inlineExternalImages(cachedMap) {
     return downloads.get(url);
   }
 
-  async function processOne(entry) {
-    try { entry.img.setAttribute('data-snapshot-src', await download(entry.src)); }
-    catch (error) {
-      if (failure) throw failure;
-      reportMissing(entry.src);
-      entry.img.setAttribute('data-snapshot-src', transparent());
-    }
-  }
-
   // Same-origin browsers cap parallel connections at ~6, and many CDNs
   // throttle aggressively past that. Keeping the in-flight window at 8
   // lets us saturate the bottleneck without queueing surprises.
   const FETCH_CHUNK_SIZE = 8;
-  async function applyInlineSource(entry) {
-    entry.img.setAttribute('data-snapshot-src', await normalizeSource(entry.src));
-  }
-  for (let i = 0; i < inlinePending.length; i += FETCH_CHUNK_SIZE) {
-    const slice = inlinePending.slice(i, i + FETCH_CHUNK_SIZE);
-    await Promise.all(slice.map(applyInlineSource));
-  }
-  for (let i = 0; i < pending.length; i += FETCH_CHUNK_SIZE) {
-    const slice = pending.slice(i, i + FETCH_CHUNK_SIZE);
-    await Promise.all(slice.map(processOne));
+
+  async function inlineImageElements() {
+    const imgs = Array.from(document.querySelectorAll('img'));
+    // Resource pixels and CSS natural size are different for density-selected sources. Read
+    // selected resources without srcset once, using the browser's decoded-resource cache.
+    const pixelSizes = new Map();
+    await Promise.all(imgs.map(async img => {
+      if (!(img.getAttribute('srcset') || '').trim() && img.parentElement?.tagName !== 'PICTURE') return;
+      const selected = img.currentSrc;
+      if (!selected || !img.naturalWidth) return;
+      if (!pixelSizes.has(selected)) pixelSizes.set(selected, (async () => {
+        if (resources) return resources.imageWidth(cache[selected] || selected);
+        const probe = new Image();
+        probe.src = selected;
+        try { await probe.decode(); return probe.naturalWidth; } catch (_) { return 0; }
+      })());
+      const width = await pixelSizes.get(selected);
+      if (width > 0) img.setAttribute('data-snapshot-image-pixel-width', String(width));
+    }));
+    // `pending` needs a fetch; `inlinePending` already holds its bytes (a response-cache hit, or a
+    // data URI the page authored) and only needs normalising.
+    const pending = [];
+    const inlinePending = [];
+    for (const img of imgs) {
+      // A placeholder <img> whose `src`/`srcset` attributes are empty or missing
+      // is not a real image, but the IDL getters below (`currentSrc` / `img.src`)
+      // resolve an empty `src=""` against the document base URL — i.e. they hand
+      // back the *page's own URL* (e.g. `file://.../slide-3.html`). Left
+      // unchecked, that self-URL gets stamped onto `data-snapshot-src` and the
+      // downstream importer emits an `<Image source="....html">` pointing at the
+      // page itself. Guard on the raw attributes so these placeholders are
+      // skipped outright.
+      const rawSrc = (img.getAttribute('src') || '').trim();
+      const rawSrcset = (img.getAttribute('srcset') || '').trim();
+      const pictureSource = img.parentElement?.tagName === 'PICTURE' && img.currentSrc;
+      if (!rawSrc && !rawSrcset && !pictureSource) continue;
+      // Skip images an earlier pass already inlined (a `data:` URI or local path
+      // stamped on `data-snapshot-src`). This function may run more than once on
+      // a JS-driven page — components can mount fresh <img>s after the first pass
+      // (e.g. once the animation-capture virtual clock advances) — so this guard
+      // keeps the repeat pass from needlessly re-fetching every already-inlined
+      // image and only lets the newly mounted ones fall through.
+      if ((img.getAttribute('data-snapshot-src') || '').trim()) continue;
+      const src = img.currentSrc || img.src || img.getAttribute('src') || '';
+      if (!src) continue;
+      if (src.startsWith('data:')) {
+        // A page that inlines its own images still has to be normalised: the data URI may carry a
+        // format PAGX cannot (an AVIF the author embedded, for instance), and no later stage would
+        // re-encode it. A supported format is returned unchanged, so this costs a string compare.
+        inlinePending.push({ img, src });
+        continue;
+      }
+      // Local image referenced by a relative (or absolute-but-relative-to-the-
+      // source) path: the browser has already resolved it to an absolute
+      // `file://` URL. Emit that as a plain absolute filesystem path so the
+      // subset HTML keeps working no matter which directory it is written to —
+      // PAGX otherwise resolves a bare relative `src` against the subset's own
+      // location, which breaks the moment the subset and the image files no
+      // longer share a directory (e.g. the eval pipeline writes the subset under
+      // out/<label>/<case>/ while the images live elsewhere).
+      if (/^file:/i.test(src)) {
+        const fsPath = fileUrlToPath(src);
+        if (fsPath) img.setAttribute('data-snapshot-src', fsPath);
+        continue;
+      }
+      if (!/^(?:https?|blob):/i.test(src)) continue;
+      const cached = cache[src];
+      if (cached) {
+        // Re-encoding an unsupported format needs the browser's codec, so it runs in the same
+        // chunked pass as the fetches below instead of one await per element here.
+        inlinePending.push({ img, src: cached });
+        continue;
+      }
+      pending.push({ img, src });
+    }
+
+    async function processOne(entry) {
+      try { entry.img.setAttribute('data-snapshot-src', await download(entry.src)); }
+      catch (error) {
+        if (failure) throw failure;
+        reportMissing(entry.src);
+        entry.img.setAttribute('data-snapshot-src', transparent());
+      }
+    }
+
+    async function applyInlineSource(entry) {
+      entry.img.setAttribute('data-snapshot-src', await normalizeSource(entry.src));
+    }
+    for (let i = 0; i < inlinePending.length; i += FETCH_CHUNK_SIZE) {
+      const slice = inlinePending.slice(i, i + FETCH_CHUNK_SIZE);
+      await Promise.all(slice.map(applyInlineSource));
+    }
+    for (let i = 0; i < pending.length; i += FETCH_CHUNK_SIZE) {
+      const slice = pending.slice(i, i + FETCH_CHUNK_SIZE);
+      await Promise.all(slice.map(processOne));
+    }
   }
 
-  // Pass 2: remote CSS `background-image: url(...)`. Chromium reports the url already resolved
-  // to an absolute form. Local `file://` urls are handled at emit time by
-  // `normalizeBackgroundImage` (stripped to a plain path the importer loads directly), so only
-  // remote `http(s)` bytes need inlining here — fetch them and overwrite the element's inline
-  // `background-image` with a `data:` URI so the walker emits a self-contained reference.
-  function cssUrls(value) {
-    return Array.from(value.matchAll(/url\(\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^)]*)\s*\)/gi));
-  }
-  const bgPending = [];
-  const bgInlinePending = [];
-  const allEls = Array.from(document.querySelectorAll('*'));
-  for (const el of allEls) {
-    const computed = getComputedStyle(el);
-    for (const property of ['background-image', 'mask-image']) {
-      const bg = computed.getPropertyValue(property).trim();
-      const matches = cssUrls(bg);
-      // Each element owns one mutable token list. Concurrent downloads replace their own token;
-      // writing from the original string on each completion would erase previously inlined layers.
-      const state = { el, property, bg, matches, replacements: matches.map(m => m[0]) };
-      for (let index = 0; index < matches.length; index++) {
-        const token = matches[index][0];
-        let url = token.slice(token.indexOf('(') + 1, -1).trim();
-        if (url[0] === '"' || url[0] === "'") url = url.slice(1, -1);
-        url = url.replace(/\\(['"\\])/g, '$1');
-        if (!url || /^file:/i.test(url)) continue;
-        if (url.startsWith('data:')) {
-          bgInlinePending.push({ state, index, src: url, current: url });
-        } else if (/^(?:https?|blob):/i.test(url)) {
-          if (cache[url]) bgInlinePending.push({ state, index, src: cache[url], current: url });
-          else bgPending.push({ state, index, url });
+  async function inlineCssImages() {
+    // Pass 2: remote CSS `background-image: url(...)`. Chromium reports the url already resolved
+    // to an absolute form. Local `file://` urls are handled at emit time by
+    // `normalizeBackgroundImage` (stripped to a plain path the importer loads directly), so only
+    // remote `http(s)` bytes need inlining here — fetch them and overwrite the element's inline
+    // `background-image` with a `data:` URI so the walker emits a self-contained reference.
+    function cssUrls(value) {
+      return Array.from(value.matchAll(/url\(\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^)]*)\s*\)/gi));
+    }
+    const bgPending = [];
+    const bgInlinePending = [];
+    const allEls = Array.from(document.querySelectorAll('*'));
+    for (const el of allEls) {
+      const computed = getComputedStyle(el);
+      for (const property of ['background-image', 'mask-image']) {
+        const bg = computed.getPropertyValue(property).trim();
+        const matches = cssUrls(bg);
+        // Each element owns one mutable token list. Concurrent downloads replace their own token;
+        // writing from the original string on each completion would erase previously inlined layers.
+        const state = { el, property, bg, matches, replacements: matches.map(m => m[0]) };
+        for (let index = 0; index < matches.length; index++) {
+          const token = matches[index][0];
+          let url = token.slice(token.indexOf('(') + 1, -1).trim();
+          if (url[0] === '"' || url[0] === "'") url = url.slice(1, -1);
+          url = url.replace(/\\(['"\\])/g, '$1');
+          if (!url || /^file:/i.test(url)) continue;
+          if (url.startsWith('data:')) {
+            bgInlinePending.push({ state, index, src: url, current: url });
+          } else if (/^(?:https?|blob):/i.test(url)) {
+            if (cache[url]) bgInlinePending.push({ state, index, src: cache[url], current: url });
+            else bgPending.push({ state, index, url });
+          }
         }
       }
     }
+
+    function writeInlinedBackground(entry, value) {
+      const state = entry.state;
+      state.replacements[entry.index] = `url('${value.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}')`;
+      let at = 0, result = '';
+      for (let i = 0; i < state.matches.length; i++) {
+        const match = state.matches[i];
+        result += state.bg.slice(at, match.index) + state.replacements[i];
+        at = match.index + match[0].length;
+      }
+      state.el.style.setProperty(state.property, result + state.bg.slice(at));
+    }
+
+    async function processOneBg(entry) {
+      try { writeInlinedBackground(entry, await download(entry.url)); }
+      catch (error) {
+        if (failure) throw failure;
+        reportMissing(entry.url);
+        writeInlinedBackground(entry, transparent());
+      }
+    }
+
+    async function applyInlineBgSource(entry) {
+      const normalized = await normalizeSource(entry.src);
+      // Skip the write only when the element already declares the value it would receive: an
+      // authored data URI that needed no re-encode stays untouched, so a page full of icon data
+      // URIs does not pay for a pointless style invalidation per element. Everything else — a cache
+      // hit above all — has to replace whatever the element declares now.
+      if (normalized !== entry.current) {
+        writeInlinedBackground(entry, normalized);
+      }
+    }
+    for (let i = 0; i < bgInlinePending.length; i += FETCH_CHUNK_SIZE) {
+      const slice = bgInlinePending.slice(i, i + FETCH_CHUNK_SIZE);
+      await Promise.all(slice.map(applyInlineBgSource));
+    }
+    for (let i = 0; i < bgPending.length; i += FETCH_CHUNK_SIZE) {
+      const slice = bgPending.slice(i, i + FETCH_CHUNK_SIZE);
+      await Promise.all(slice.map(processOneBg));
+    }
   }
 
-  function writeInlinedBackground(entry, value) {
-    const state = entry.state;
-    state.replacements[entry.index] = `url('${value.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}')`;
-    let at = 0, result = '';
-    for (let i = 0; i < state.matches.length; i++) {
-      const match = state.matches[i];
-      result += state.bg.slice(at, match.index) + state.replacements[i];
-      at = match.index + match[0].length;
-    }
-    state.el.style.setProperty(state.property, result + state.bg.slice(at));
-  }
-
-  async function processOneBg(entry) {
-    try { writeInlinedBackground(entry, await download(entry.url)); }
-    catch (error) {
-      if (failure) throw failure;
-      reportMissing(entry.url);
-      writeInlinedBackground(entry, transparent());
-    }
-  }
-
-  async function applyInlineBgSource(entry) {
-    const normalized = await normalizeSource(entry.src);
-    // Skip the write only when the element already declares the value it would receive: an
-    // authored data URI that needed no re-encode stays untouched, so a page full of icon data
-    // URIs does not pay for a pointless style invalidation per element. Everything else — a cache
-    // hit above all — has to replace whatever the element declares now.
-    if (normalized !== entry.current) {
-      writeInlinedBackground(entry, normalized);
-    }
-  }
-  for (let i = 0; i < bgInlinePending.length; i += FETCH_CHUNK_SIZE) {
-    const slice = bgInlinePending.slice(i, i + FETCH_CHUNK_SIZE);
-    await Promise.all(slice.map(applyInlineBgSource));
-  }
-  for (let i = 0; i < bgPending.length; i += FETCH_CHUNK_SIZE) {
-    const slice = bgPending.slice(i, i + FETCH_CHUNK_SIZE);
-    await Promise.all(slice.map(processOneBg));
-  }
+  await inlineImageElements();
+  await inlineCssImages();
   if (bounded) return { pixels: usedPixels, warnings: [...warnings] };
 }
 
@@ -6911,36 +6919,32 @@ async function materializeDecorativePseudoElements(resolvedContents) {
   // snapshot already passes the SVG through verbatim.
   const pseudoOffRules = [];
   const pendingHosts = [];
-  const all = document.querySelectorAll('*');
-  for (let i = 0; i < all.length; i++) {
-    const el = all[i];
-    if (!(el instanceof Element)) continue;
+  function isPseudoHost(el) {
+    if (!(el instanceof Element)) return false;
     const tag = el.tagName.toLowerCase();
     if (tag === 'script' || tag === 'style' || tag === 'meta' ||
         tag === 'link' || tag === 'title' || tag === 'head' || tag === 'html') {
-      continue;
+      return false;
     }
     // Don't descend into SVG content; stylesheets rarely target ::before/
     // ::after on SVG elements and the snapshot ships SVG opaquely.
-    if (el.closest('svg') && tag !== 'svg') continue;
+    if (el.closest('svg') && tag !== 'svg') return false;
     // Skip our own synthetic nodes from a previous pass (defensive — the
     // pipeline today calls this exactly once per page, but the in-page
     // helpers can also be invoked manually). A host that already went
     // through materialisation is skipped entirely so a second pass cannot
     // stack a second stand-in next to the first.
-    if (el.hasAttribute('data-snapshot-pseudo')) continue;
-    if (el.hasAttribute('data-snapshot-pseudo-host')) continue;
+    if (el.hasAttribute('data-snapshot-pseudo')) return false;
+    if (el.hasAttribute('data-snapshot-pseudo-host')) return false;
     // A host whose icon-font pseudo was already converted to an inline `<svg>` (the icon-font pass
     // runs before this one) is rendered by `renderInlineIconSvg`; materialising its pseudo box too
     // would draw the raw glyph next to the converted icon.
-    if (el.hasAttribute('data-snapshot-icon-svg-id')) continue;
+    if (el.hasAttribute('data-snapshot-icon-svg-id')) return false;
 
-    // Two-phase decision: first read both pseudos, then decide per pseudo. Every pseudo on the
-    // host shares one fallback — appending a stand-in marks the host with
-    // `data-snapshot-pseudo-host`, which turns `renderPseudoTextLeaf` off for the *whole* host.
-    // A stand-in therefore has to carry every text-bearing pseudo of that host, or the ones left
-    // behind silently lose their glyphs; a host whose text pseudos do not all materialise keeps
-    // the text-leaf path untouched.
+    return true;
+  }
+
+  function readPseudos(el) {
     const pseudoData = [];
     let hasTextPseudo = false;
     for (const pseudo of PSEUDO_TYPES) {
@@ -6957,6 +6961,17 @@ async function materializeDecorativePseudoElements(resolvedContents) {
       if (pseudoText !== '') hasTextPseudo = true;
       pseudoData.push({ cs, pseudoText, pseudo });
     }
+    return { pseudoData, hasTextPseudo };
+  }
+
+  function planPseudos(el) {
+    // Two-phase decision: first read both pseudos, then decide per pseudo. Every pseudo on the
+    // host shares one fallback — appending a stand-in marks the host with
+    // `data-snapshot-pseudo-host`, which turns `renderPseudoTextLeaf` off for the *whole* host.
+    // A stand-in therefore has to carry every text-bearing pseudo of that host, or the ones left
+    // behind silently lose their glyphs; a host whose text pseudos do not all materialise keeps
+    // the text-leaf path untouched.
+    const { pseudoData, hasTextPseudo } = readPseudos(el);
     const decisions = pseudoData.map((slot) => {
       if (!slot) return null;
       return shouldMaterialise(slot.cs, slot.pseudoText);
@@ -6967,7 +6982,7 @@ async function materializeDecorativePseudoElements(resolvedContents) {
         const slot = pseudoData[i];
         if (slot && slot.pseudoText !== '' && !decisions[i].ok) textLeftBehind = true;
       }
-      if (textLeftBehind) continue;
+      if (textLeftBehind) return null;
     }
 
     const pending = { el, pseudos: [], skippedReason: '' };
@@ -6976,9 +6991,7 @@ async function materializeDecorativePseudoElements(resolvedContents) {
       if (!slot) continue;
       const decision = decisions[i];
       if (!decision.ok) {
-        if (decision.reason !== 'text-content') {
-          pending.skippedReason = decision.reason;
-        }
+        pending.skippedReason = decision.reason;
         continue;
       }
 
@@ -6993,10 +7006,10 @@ async function materializeDecorativePseudoElements(resolvedContents) {
         text: applyPseudoTextTransform(slot.pseudoText, restingCs),
       });
     }
-    if (pending.pseudos.length > 0 || pending.skippedReason) pendingHosts.push(pending);
+    return pending.pseudos.length > 0 || pending.skippedReason ? pending : null;
   }
 
-  for (const pending of pendingHosts) {
+  function insertPseudos(pending) {
     const el = pending.el;
     if (pending.skippedReason) {
       el.setAttribute('data-snapshot-pseudo-skipped', pending.skippedReason);
@@ -7046,6 +7059,14 @@ async function materializeDecorativePseudoElements(resolvedContents) {
       el.setAttribute('data-snapshot-pseudo-host', '');
     }
   }
+
+  // Read all live styles before changing layout.
+  for (const el of document.querySelectorAll('*')) {
+    if (!isPseudoHost(el)) continue;
+    const plan = planPseudos(el);
+    if (plan) pendingHosts.push(plan);
+  }
+  for (const pending of pendingHosts) insertPseudos(pending);
 
   // Switch off every in-flow pseudo that now has a layout stand-in. The rule
   // lives in the snapshot's <head> style block, so it keeps guarding the

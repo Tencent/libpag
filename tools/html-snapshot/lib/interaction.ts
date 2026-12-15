@@ -316,26 +316,25 @@ export async function waitForCaptureReady(page: Page, timeoutMs: number, stableM
   extent = 'viewport'): Promise<string[]> {
   return page.evaluate(async (cfg: { timeoutMs: number; stableMs: number; extent: string }) => {
     const deadline = performance.now() + cfg.timeoutMs;
-    let last = '', since = performance.now();
+    let last: unknown[] | undefined, since = performance.now();
     while (performance.now() < deadline) {
-      const images = Array.from(document.images).filter(img => {
-        const rect = img.getBoundingClientRect();
-        const c = getComputedStyle(img);
-        return c.display !== 'none' && c.visibility !== 'hidden' && rect.width > 0 && rect.height > 0 &&
-          (cfg.extent === 'document' || (rect.bottom > 0 && rect.right > 0 && rect.top < innerHeight && rect.left < innerWidth));
-      });
-      const resourceReady = document.fonts.status === 'loaded' && images.every(img => img.complete);
-      const nodes = Array.from(document.body.querySelectorAll('*')).filter(el => {
+      const images: HTMLImageElement[] = [];
+      const fingerprint: unknown[] = [];
+      for (const el of document.body.querySelectorAll('*')) {
         const r = el.getBoundingClientRect();
-        return cfg.extent === 'document' || (r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth);
-      });
-      const fingerprint = JSON.stringify(nodes.map(el => {
-        const r = el.getBoundingClientRect(), c = getComputedStyle(el);
-        return [r.x, r.y, r.width, r.height, c.opacity, c.visibility, c.transform,
+        if (cfg.extent !== 'document' && !(r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth)) continue;
+        const c = getComputedStyle(el);
+        if (el instanceof HTMLImageElement && c.display !== 'none' && c.visibility !== 'hidden' &&
+            r.width > 0 && r.height > 0) images.push(el);
+        fingerprint.push(r.x, r.y, r.width, r.height, c.opacity, c.visibility, c.transform,
           c.backgroundColor, c.backgroundImage, c.color, c.filter, c.boxShadow, c.clipPath,
-          el.childElementCount ? '' : el.textContent];
-      }));
-      if (fingerprint !== last || !resourceReady) { since = performance.now(); last = fingerprint; }
+          el.childElementCount ? '' : el.textContent);
+      }
+      const resourceReady = document.fonts.status === 'loaded' && images.every(img => img.complete);
+      if (!resourceReady || last?.length !== fingerprint.length || fingerprint.some((value, i) => last![i] !== value)) {
+        since = performance.now();
+        last = fingerprint;
+      }
       if (resourceReady && performance.now() - since >= cfg.stableMs) {
         const warnings: string[] = [];
         let timer: ReturnType<typeof setTimeout> | undefined;

@@ -42,15 +42,21 @@ function nameScore(left: string, right: string): number {
   if (minLength < 6 || maxLength > 64) return 0;
   if ((left.endsWith(right) || right.endsWith(left)) && minLength / maxLength >= 0.5) return 0.94;
   if (Math.abs(left.length - right.length) > 2) return 0;
-  let previous = Array.from({ length: right.length + 1 }, (_, index) => index);
+  // Only edit distances up to two contribute to the score.
+  let previous = new Uint8Array(right.length + 1), current = new Uint8Array(right.length + 1);
+  for (let j = 0; j <= right.length; j++) previous[j] = j;
   for (let i = 1; i <= left.length; i++) {
-    const current = [i];
-    for (let j = 1; j <= right.length; j++) {
+    const start = Math.max(1, i - 2), end = Math.min(right.length, i + 2);
+    current[start - 1] = start === 1 ? i : 3;
+    if (end < right.length) current[end + 1] = 3;
+    let best = 3;
+    for (let j = start; j <= end; j++) {
       current[j] = Math.min(current[j - 1] + 1, previous[j] + 1,
         previous[j - 1] + (left[i - 1] === right[j - 1] ? 0 : 1));
+      best = Math.min(best, current[j]);
     }
-    if (Math.min(...current) > 2) return 0;
-    previous = current;
+    if (best > 2) return 0;
+    [previous, current] = [current, previous];
   }
   return previous[right.length] <= 2 ? 1 - previous[right.length] / maxLength : 0;
 }
@@ -81,6 +87,8 @@ export class FontMatcher {
   private families = new Map<string, FontTarget[]>();
   private normalized = new Map<string, Set<string>>();
   private compact = new Map<string, Set<string>>();
+  private lengths = new Map<number, string[]>();
+  private suffixes = new Map<string, string[]>();
   private familyCache = new Map<string, string | null>();
   private requestCache = new Map<string, FontTarget | null>();
 
@@ -99,6 +107,25 @@ export class FontMatcher {
         if (!index.has(name)) index.set(name, new Set());
         index.get(name)!.add(family);
       }
+    }
+    for (const name of this.compact.keys()) {
+      if (name.length < 6 || name.length > 64) continue;
+      const suffix = name.slice(-6);
+      if (!this.lengths.has(name.length)) this.lengths.set(name.length, []);
+      if (!this.suffixes.has(suffix)) this.suffixes.set(suffix, []);
+      this.lengths.get(name.length)!.push(name);
+      this.suffixes.get(suffix)!.push(name);
+    }
+  }
+
+  private *candidates(name: string) {
+    if (name.length < 6 || name.length > 64) return;
+    for (let length = name.length - 2; length <= name.length + 2; length++) {
+      yield* this.lengths.get(length) ?? [];
+    }
+    // Suffix matches can exceed the edit-distance bound. Do not count a face twice.
+    for (const candidate of this.suffixes.get(name.slice(-6)) ?? []) {
+      if (Math.abs(candidate.length - name.length) > 2) yield candidate;
     }
   }
 
@@ -147,7 +174,8 @@ export class FontMatcher {
     const exact = this.compact.get(compact);
     if (exact) return exact.size === 1 ? [...exact][0] : null;
     let best: string | null = null, bestScore = 0, runnerUp = 0;
-    for (const [candidate, families] of this.compact) {
+    for (const candidate of this.candidates(compact)) {
+      const families = this.compact.get(candidate)!;
       const score = nameScore(compact, candidate);
       for (const family of families) {
         if (score > bestScore) {

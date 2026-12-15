@@ -9,7 +9,7 @@ import * as path from 'path';
 import { runProcess, type ProcessOptions } from './process-runner';
 import { ConversionTask, withConversionTask, type ConversionReadiness } from './conversion-task';
 
-import { defaultPagxBin, filterKnownWarnings } from './pagx-runner';
+import { defaultPagxBin, filterKnownWarnings, nativeImportArgs, type NativeImportOptions } from './pagx-runner';
 import { isHttpUrl } from './common';
 import type { FontReplacement } from './snapshot-fonts';
 import { ChildProcessError, type ChildProcessErrorInit } from './errors';
@@ -35,9 +35,7 @@ export class PipelineStepError extends ChildProcessError {
   }
 }
 
-export interface SpawnCaptureOptions extends ProcessOptions {
-  stderrPath?: string;
-}
+export type SpawnCaptureOptions = ProcessOptions;
 
 export interface SpawnCaptureResult {
   warnings?: string[];
@@ -56,11 +54,7 @@ export interface SpawnCaptureResult {
 // rejects on a child failure — the resolve shape is the per-step contract.
 export async function spawnCapture(cmd: string, args: string[],
     opts: SpawnCaptureOptions = {}): Promise<SpawnCaptureResult> {
-  const result = await runProcess(cmd, args, opts);
-  if (opts.stderrPath) {
-    try { fs.writeFileSync(opts.stderrPath, result.stderr, 'utf8'); } catch { /* Diagnostics cannot mask the process result. */ }
-  }
-  return result;
+  return runProcess(cmd, args, opts);
 }
 
 export interface BuildSnapshotArgsOptions {
@@ -159,18 +153,8 @@ export async function forkSnapshotCli(opts: Partial<ForkSnapshotCliOptions> = {}
   }
 }
 
-export interface RunPagxImportToFileOptions extends SpawnCaptureOptions {
-  deferImageStorage?: boolean;
-  fontReplacements?: FontReplacement[];
+export interface RunPagxImportToFileOptions extends SpawnCaptureOptions, Partial<NativeImportOptions> {
   pagxBin?: string;
-  input?: string;
-  format?: 'html' | 'svg';
-  pagxFile?: string;
-  resolve?: boolean;
-  imageStorage?: 'external' | 'embed';
-  imageBaseDir?: string;
-  svgOptions?: string[];
-  verbose?: boolean;
   log?: (line: string) => void;
 }
 
@@ -180,20 +164,7 @@ export async function runPagxImportToFile(opts: RunPagxImportToFileOptions = {})
   if (!pagxBin) throw new Error('runPagxImportToFile: pagxBin is required');
   if (!input) throw new Error('runPagxImportToFile: input is required');
   if (!pagxFile) throw new Error('runPagxImportToFile: pagxFile is required');
-  const args = ['import', '--input', input, '--output', pagxFile, '--format', format];
-  if (format === 'html') args.push('--html-no-snapshot');
-  if (opts.resolve === false) args.push('--no-resolve');
-  if (opts.imageStorage) args.push('--images', opts.imageStorage);
-  if (opts.deferImageStorage) args.push('--defer-image-storage');
-  if (opts.imageBaseDir) args.push('--image-base-dir', opts.imageBaseDir);
-  if (opts.verbose) args.push('--verbose');
-  if (opts.svgOptions) args.push(...opts.svgOptions);
-  for (const replacement of opts.fontReplacements || []) {
-    args.push(...(replacement.families.startsWith('-')
-      ? [`--font-replacement=${replacement.families}`] : ['--font-replacement', replacement.families]),
-      String(replacement.weight),
-      replacement.style, replacement.targetFamily, replacement.targetStyle);
-  }
+  const args = nativeImportArgs({ ...opts, input, pagxFile, format });
   const result = await spawnCapture(pagxBin, args, { stderrPath, timeoutMs, task: opts.task });
   if (log) {
     const filtered = filterKnownWarnings(result.stderr);

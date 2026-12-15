@@ -73,29 +73,44 @@ interface SpawnPagxImportResult {
   stderr: string;
 }
 
-// Spawn the import command and wait for it to settle. We resolve with
-// stderr text (so the caller can log filtered diagnostics) but never fail
-// just because pagx printed a warning — only the exit code and the
-// existence of the output file matter.
+export interface NativeImportOptions {
+  deferImageStorage?: boolean;
+  fontReplacements?: FontReplacement[];
+  input: string;
+  format?: 'html' | 'svg';
+  pagxFile: string;
+  resolve?: boolean;
+  imageStorage?: 'external' | 'embed';
+  imageBaseDir?: string;
+  svgOptions?: string[];
+  verbose?: boolean;
+}
+
+// Only accept native conversion flags here. Browser and batch options belong to the parent.
+export function nativeImportArgs(opts: NativeImportOptions): string[] {
+  const { input, pagxFile, format = 'html' } = opts;
+  const args = ['import', '--input', input, '--output', pagxFile, '--format', format];
+  if (format === 'html') args.push('--html-no-snapshot');
+  if (opts.resolve === false) args.push('--no-resolve');
+  if (opts.imageStorage) args.push('--images', opts.imageStorage);
+  if (opts.deferImageStorage) args.push('--defer-image-storage');
+  if (opts.imageBaseDir) args.push('--image-base-dir', opts.imageBaseDir);
+  if (opts.verbose) args.push('--verbose');
+  if (opts.svgOptions) args.push(...opts.svgOptions);
+  for (const replacement of opts.fontReplacements || []) {
+    args.push(...(replacement.families.startsWith('-')
+      ? [`--font-replacement=${replacement.families}`] : ['--font-replacement', replacement.families]),
+      String(replacement.weight),
+      replacement.style, replacement.targetFamily, replacement.targetStyle);
+  }
+  return args;
+}
+
 function spawnPagxImport(
   { pagxBin, htmlPath, outPath, fontReplacements = [], task }: SpawnPagxImportArgs,
 ): Promise<SpawnPagxImportResult> {
-  const args = [
-    'import',
-    '--format', 'html',
-    '--input', htmlPath,
-    '--output', outPath,
-    // `pagx import` resolves import directives by default; the server returns the raw imported
-    // PAGX and leaves resolution to the caller (see the response comment in server.js), so opt
-    // out here to preserve that contract and avoid work the caller may not want.
-    '--no-resolve', '--html-no-snapshot',
-  ];
-  for (const replacement of fontReplacements) {
-    args.push(...(replacement.families.startsWith('-')
-    ? [`--font-replacement=${replacement.families}`] : ['--font-replacement', replacement.families]),
-    String(replacement.weight),
-      replacement.style, replacement.targetFamily, replacement.targetStyle);
-  }
+  // HTTP clients resolve their own import directives.
+  const args = nativeImportArgs({ input: htmlPath, pagxFile: outPath, resolve: false, fontReplacements });
   return runProcess(pagxBin, args, { task }).then(result => {
     task?.checkpoint();
     if (result.code !== 0) throw new PagxImportError('pagx import failed', result);

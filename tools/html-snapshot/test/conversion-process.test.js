@@ -65,3 +65,20 @@ test('a failed kill does not release files while the process may still use them'
   expect(cleanup).toHaveBeenCalledTimes(1);
   expect(jest.getTimerCount()).toBe(0);
 });
+
+test('large child diagnostics retain both ends and stream the complete log to disk', async () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'pagx-diagnostics-'));
+  const stderrPath = path.join(dir, 'stderr');
+  try {
+    const result = await runProcess(process.execPath, ['-e',
+      "for(const stream of [process.stdout,process.stderr])stream.write('start'+'文'.repeat(500000)+'end')"], { stderrPath });
+    expect(result.code).toBe(0);
+    for (const text of [result.stdout, result.stderr]) {
+      expect(text).toMatch(/^start文+\n\[output truncated\]\n文+end$/);
+      expect(Buffer.byteLength(text)).toBeLessThan(525000);
+    }
+    expect(fs.readFileSync(stderrPath, 'utf8')).toBe('start' + '文'.repeat(500000) + 'end');
+  } finally { fs.rmSync(dir, { recursive: true }); }
+});

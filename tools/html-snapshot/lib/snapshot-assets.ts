@@ -80,9 +80,20 @@ export class SnapshotAssets {
   get encodedLimit(): number { return 4 * Math.ceil(this.budget.maxResourceBytes / 3) + 2048; }
 
   putData(uri: string): string {
-    const comma = uri.indexOf(',');
-    const payload = uri.slice(comma + 1);
-    return this.put(Buffer.from(payload.includes('%') ? decodeURIComponent(payload) : payload, 'base64'), uri.slice(5, comma - ';base64'.length));
+    if (uri.length > this.encodedLimit) this.budget.exceed('Encoded asset exceeds the resource byte limit');
+    const header = /^data:((?:[\w.+-]+\/[\w.+-]+)?(?:;[\w.-]+=[^,;]+)*);base64,/i.exec(uri);
+    if (!header) throw new Error('Expected a base64 data URI');
+    let payload = uri.slice(header[0].length);
+    if (payload.includes('%')) {
+      try { payload = decodeURIComponent(payload); }
+      catch { throw new Error('Invalid percent encoding in data URI'); }
+    }
+    payload = payload.replace(/[\t\n\f\r ]/g, '');
+    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(payload) || payload.length % 4 === 1 ||
+        (payload.endsWith('=') && payload.length % 4 !== 0)) throw new Error('Invalid base64 in data URI');
+    const bytes = Math.floor(payload.length * 3 / 4) - (payload.endsWith('==') ? 2 : payload.endsWith('=') ? 1 : 0);
+    if (bytes > this.budget.maxResourceBytes) this.budget.exceed('Asset exceeds the resource byte limit');
+    return this.put(Buffer.from(payload, 'base64'), header[1]);
   }
 
   private pattern(): RegExp {
