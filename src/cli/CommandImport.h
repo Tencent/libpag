@@ -41,7 +41,6 @@ struct ImportFormatOptions {
   bool svgExpandUse = true;
   bool svgFlattenTransforms = false;
   bool svgPreserveUnknown = false;
-  bool svgUseTargetAsViewport = false;
   bool inlineResourcesOnly = false;
 };
 
@@ -57,11 +56,12 @@ void ParseFormatOptions(int argc, char* argv[], ImportFormatOptions* options);
 /**
  * Imports a file and converts it to a PAGXDocument. Format is inferred from file extension
  * when `format` is empty. When both target dimensions are set, SVG content is uniformly scaled
- * to fit by default. svgUseTargetAsViewport uses those dimensions as the SVG viewport.
+ * to fit by default. useViewport uses those dimensions as the SVG viewport.
  */
 ImportResult ImportFile(const std::string& filePath, const std::string& format,
                         const ImportFormatOptions& formatOptions, float targetWidth = NAN,
-                        float targetHeight = NAN, HTMLSource htmlSource = HTMLSource::Page);
+                        float targetHeight = NAN, HTMLSource htmlSource = HTMLSource::Page,
+                        bool useViewport = false);
 
 /**
  * Imports from string content and converts it to a PAGXDocument. Format is inferred from
@@ -70,7 +70,7 @@ ImportResult ImportFile(const std::string& filePath, const std::string& format,
  */
 ImportResult ImportString(const std::string& content, const std::string& format,
                           const ImportFormatOptions& formatOptions, float targetWidth = NAN,
-                          float targetHeight = NAN);
+                          float targetHeight = NAN, bool useViewport = false);
 
 /**
  * Imports a file from another format (e.g. SVG) and converts it to PAGX.

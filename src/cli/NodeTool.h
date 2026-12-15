@@ -28,7 +28,9 @@ std::string NodeExecutablePath();
 // Explicit override, bundled runtime next to the executable, then repository checkout.
 std::string ResolveHTMLTool(const char* environment, const char* bundledEntry,
                             const char* sourceEntry);
-// Inherits stdio. POSIX replaces the process so signals/exit codes are preserved.
-int RunNodeTool(const std::string& script, const std::vector<std::string>& arguments);
+// Without output, inherit stdio and replace the POSIX process to preserve signals and exit codes.
+// With output, drain stdout as a document payload and leave stderr attached for diagnostics.
+int RunNodeTool(const std::string& script, const std::vector<std::string>& arguments,
+                std::string* output = nullptr);
 
 }  // namespace pagx::cli

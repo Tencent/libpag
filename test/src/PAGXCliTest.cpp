@@ -2144,6 +2144,15 @@ CLI_TEST(PAGXCliTest, Import_ImagesEmbed) {
   EXPECT_TRUE(std::filesystem::exists(outputPath));
 }
 
+CLI_TEST(PAGXCliTest, ImportRejectsIncompleteAndNonFiniteNumbers) {
+  for (const std::string value : {"0.25px", "nan", "inf", "1e309", "1e-400", " ", "0"}) {
+    EXPECT_EQ(CallRun(pagx::cli::RunImport,
+                      {"import", "sample.html", "--render", "--render-scale", value}),
+              2)
+        << value;
+  }
+}
+
 CLI_TEST(PAGXCliTest, Import_HTMLFontReplacementUsesExactFace) {
   auto input = TempDir() + "/font-replacement.html";
   auto output = TempDir() + "/font-replacement.pagx";

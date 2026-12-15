@@ -142,7 +142,7 @@ static bool CanDowngradeMatrixToGroup(const Matrix& matrix) {
 }
 
 static bool ResolveOneLayer(Layer* layer, const std::string& baseDir,
-                            ImportFormatOptions formatOptions, PAGXDocument* doc) {
+                            const ImportFormatOptions& formatOptions, PAGXDocument* doc) {
   bool hasImportSource = !layer->importDirective.source.empty();
   bool hasImportContent = !layer->importDirective.content.empty();
 
@@ -171,16 +171,16 @@ static bool ResolveOneLayer(Layer* layer, const std::string& baseDir,
 
   ImportResult result;
   std::string resolvedFromDesc;
-  formatOptions.svgUseTargetAsViewport = layer->importDirective.useSVGViewport;
+  const bool useViewport = layer->importDirective.useSVGViewport;
 
   if (hasImportSource) {
     auto filePath = JoinPath(baseDir, layer->importDirective.source);
     result = ImportFile(filePath, layer->importDirective.format, formatOptions, layer->width,
-                        layer->height);
+                        layer->height, HTMLSource::Page, useViewport);
     resolvedFromDesc = layer->importDirective.source;
   } else {
     result = ImportString(layer->importDirective.content, layer->importDirective.format,
-                          formatOptions, layer->width, layer->height);
+                          formatOptions, layer->width, layer->height, useViewport);
     resolvedFromDesc = "inline svg";
   }
 

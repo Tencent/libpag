@@ -21,6 +21,7 @@
 #include <windows.h>
 #include "cli/CliUtils.h"
 #else
+#include <sys/wait.h>
 #include <unistd.h>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
@@ -77,21 +78,23 @@ std::string NodeExecutablePath() {
   return node.empty() ? "node" : node;
 }
 
+static bool IsRegularFile(const fs::path& path) {
+  std::error_code ec;
+  return fs::is_regular_file(path, ec) && !ec;
+}
+
+static std::string AbsoluteToolPath(const fs::path& path) {
+  std::error_code ec;
+  auto result = fs::absolute(path, ec);
+  return ec ? std::string() : result.u8string();
+}
+
 std::string ResolveHTMLTool(const char* environment, const char* bundledEntry,
                             const char* sourceEntry) {
-  auto regular = [](const fs::path& path) {
-    std::error_code ec;
-    return fs::is_regular_file(path, ec) && !ec;
-  };
-  auto absolute = [](const fs::path& path) {
-    std::error_code ec;
-    auto result = fs::absolute(path, ec);
-    return ec ? std::string() : result.u8string();
-  };
   auto configured = EnvironmentValue(environment);
   if (!configured.empty()) {
     auto file = fs::u8path(configured);
-    return regular(file) ? absolute(file) : std::string();
+    return IsRegularFile(file) ? AbsoluteToolPath(file) : std::string();
   }
   const auto executable = fs::u8path(CurrentExecutablePath());
   if (!executable.empty()) {
@@ -99,7 +102,7 @@ std::string ResolveHTMLTool(const char* environment, const char* bundledEntry,
     // Standalone layout and npm's bin/<platform>-<arch>/pagx layout.
     for (int depth = 0; depth < 3; ++depth) {
       auto file = parent / "html-snapshot" / bundledEntry;
-      if (regular(file)) return absolute(file);
+      if (IsRegularFile(file)) return AbsoluteToolPath(file);
       parent = parent.parent_path();
     }
   }
@@ -107,12 +110,12 @@ std::string ResolveHTMLTool(const char* environment, const char* bundledEntry,
   auto cwd = fs::current_path(ec);
   if (ec) return {};
   auto relative = fs::path("tools") / "html-snapshot" / sourceEntry;
-  if (regular(cwd / relative)) return absolute(cwd / relative);
+  if (IsRegularFile(cwd / relative)) return AbsoluteToolPath(cwd / relative);
   for (const auto& start : {cwd, executable.parent_path()}) {
     auto current = start;
     for (int depth = 0; depth < 8 && !current.empty(); ++depth) {
       if (fs::exists(current / ".git", ec) && !ec) {
-        if (regular(current / relative)) return absolute(current / relative);
+        if (IsRegularFile(current / relative)) return AbsoluteToolPath(current / relative);
         break;
       }
       auto parent = current.parent_path();
@@ -130,7 +133,44 @@ static BOOL WINAPI HandleConsoleSignal(DWORD event) {
 }
 #endif
 
-int RunNodeTool(const std::string& script, const std::vector<std::string>& arguments) {
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+static int CaptureNodeOutput(char* const* argv, std::string& output) {
+  int streams[2] = {};
+  if (pipe(streams) != 0) return 1;
+  auto pid = fork();
+  if (pid == 0) {
+    close(streams[0]);
+    if (dup2(streams[1], STDOUT_FILENO) == -1) _exit(1);
+    if (streams[1] != STDOUT_FILENO) close(streams[1]);
+    execvp(argv[0], argv);
+    _exit(127);
+  }
+  close(streams[1]);
+  if (pid < 0) {
+    close(streams[0]);
+    return 1;
+  }
+  char buffer[16384];
+  ssize_t length = 0;
+  while (true) {
+    length = read(streams[0], buffer, sizeof(buffer));
+    if (length < 0 && errno == EINTR) continue;
+    if (length <= 0) break;
+    output.append(buffer, static_cast<size_t>(length));
+  }
+  close(streams[0]);
+  int status = 0;
+  while (waitpid(pid, &status, 0) == -1) {
+    if (errno != EINTR) return 1;
+  }
+  if (length < 0 || !WIFEXITED(status)) return 1;
+  return WEXITSTATUS(status);
+}
+#endif
+
+int RunNodeTool(const std::string& script, const std::vector<std::string>& arguments,
+                std::string* output) {
+  if (output) output->clear();
   std::vector<std::string> args = {NodeExecutablePath(), script};
   args.insert(args.end(), arguments.begin(), arguments.end());
 #ifdef _WIN32
@@ -153,22 +193,40 @@ int RunNodeTool(const std::string& script, const std::vector<std::string>& argum
     std::cerr << "pagx: failed to configure Node process lifetime\n";
     return 1;
   }
+  HANDLE readPipe = nullptr;
+  HANDLE writePipe = nullptr;
+  if (output) {
+    SECURITY_ATTRIBUTES security = {sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+    if (!CreatePipe(&readPipe, &writePipe, &security, 0) ||
+        !SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0)) {
+      if (readPipe) CloseHandle(readPipe);
+      if (writePipe) CloseHandle(writePipe);
+      CloseHandle(job);
+      return 1;
+    }
+  }
   STARTUPINFOW startup = {};
   startup.cb = sizeof(startup);
   startup.dwFlags = STARTF_USESTDHANDLES;
   startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-  startup.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+  startup.hStdOutput = output ? writePipe : GetStdHandle(STD_OUTPUT_HANDLE);
   startup.hStdError = GetStdHandle(STD_ERROR_HANDLE);
   PROCESS_INFORMATION process = {};
   if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE, CREATE_SUSPENDED, nullptr,
                       nullptr, &startup, &process)) {
     auto error = GetLastError();
+    if (output) {
+      CloseHandle(readPipe);
+      CloseHandle(writePipe);
+    }
     CloseHandle(job);
     std::cerr << "pagx: failed to start Node (Windows error " << error
               << "); install Node.js or set PAGX_NODE_BIN\n";
     return 1;
   }
+  if (output) CloseHandle(writePipe);
   if (!AssignProcessToJobObject(job, process.hProcess)) {
+    if (output) CloseHandle(readPipe);
     TerminateProcess(process.hProcess, 1);
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
@@ -179,17 +237,34 @@ int RunNodeTool(const std::string& script, const std::vector<std::string>& argum
   SetConsoleCtrlHandler(HandleConsoleSignal, TRUE);
   ResumeThread(process.hThread);
   CloseHandle(process.hThread);
+  bool readFailed = false;
+  if (output) {
+    char buffer[16384];
+    DWORD length = 0;
+    while (true) {
+      if (!ReadFile(readPipe, buffer, sizeof(buffer), &length, nullptr)) {
+        readFailed = GetLastError() != ERROR_BROKEN_PIPE;
+        break;
+      }
+      if (!length) break;
+      output->append(buffer, length);
+    }
+    CloseHandle(readPipe);
+  }
   WaitForSingleObject(process.hProcess, INFINITE);
   DWORD code = 1;
   GetExitCodeProcess(process.hProcess, &code);
   SetConsoleCtrlHandler(HandleConsoleSignal, FALSE);
   CloseHandle(process.hProcess);
   CloseHandle(job);
-  return static_cast<int>(code);
+  return readFailed ? 1 : static_cast<int>(code);
+#elif defined(__EMSCRIPTEN__)
+  return 1;
 #else
   std::vector<char*> argv;
   for (auto& arg : args) argv.push_back(arg.data());
   argv.push_back(nullptr);
+  if (output) return CaptureNodeOutput(argv.data(), *output);
   execvp(argv[0], argv.data());
   std::cerr << "pagx: failed to start Node: " << std::strerror(errno)
             << "; install Node.js or set PAGX_NODE_BIN\n";
