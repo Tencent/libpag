@@ -1894,7 +1894,7 @@ std::string SVGWriter::writeMaskOrClipDef(const Layer* maskLayer, MaskType maskT
   tgfx::Rect bakedBounds = {};
   std::string bakedHref;
   bool baked = false;
-  if (!isClipPath && _bakeUnsupported && features.needsRasterization()) {
+  if (!isClipPath && _bakeUnsupported && features.hasTextureFilterUnsupportedChain) {
     baked = renderLayerAsImage(maskLayer, ExternalMaskMode::Release, &bakedBounds, &bakedHref);
   }
   // When `maskLayer->id` is non-empty, the same layer used under multiple MaskType values
@@ -1942,7 +1942,7 @@ std::string SVGWriter::writeMaskOrClipDef(const Layer* maskLayer, MaskType maskT
     _defs->addRequiredAttribute("height", bakedBounds.height());
     _defs->closeElementSelfClosing();
   } else {
-    if (features.needsRasterization() && (!_bakeUnsupported || isClipPath)) {
+    if (features.hasTextureFilterUnsupportedChain && (!_bakeUnsupported || isClipPath)) {
       addWarning("mask layer '" +
                  (maskLayer->id.empty() ? std::string("(unnamed)") : maskLayer->id) +
                  "' uses SVG-unsupported features and remains a best-effort vector mask.");
@@ -1971,8 +1971,8 @@ void SVGWriter::writeMaskContent(SVGBuilder& out, const Layer* layer) {
   // matrix moves the mask shape correctly without leaking onto the owner.
   std::string transform = BuildLayerTransform(layer);
   std::string filterId;
-  if (!layer->filters.empty() || !layer->styles.empty()) {
-    filterId = writeFilterAndStyleDefs(layer->filters, layer->styles, layer, false);
+  if (!layer->filters.empty()) {
+    filterId = writeFilterAndStyleDefs(layer->filters, {}, layer, false);
   }
   bool needsWrapper = !transform.empty() || !filterId.empty();
   if (needsWrapper) {

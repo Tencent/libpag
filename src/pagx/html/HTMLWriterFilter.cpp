@@ -145,10 +145,7 @@ void WriteFilterFloodId(FilterPipelineState& state, const LayerFilter* filter) {
   // Colour channels animate flood-color on this element; the surrounding geometry is static.
   auto floodIt = state.context->animation.filterFloodIds.find(filter);
   if (floodIt != state.context->animation.filterFloodIds.end()) {
-    auto floodId = state.context->claimAnimatedDomId({filter});
-    if (!floodId.empty()) {
-      state.defs->addAttr("id", floodId);
-    }
+    state.defs->addAttr("id", floodIt->second);
   }
 }
 
@@ -477,20 +474,15 @@ HTMLWriter::LayerFilterPlan HTMLWriter::buildFilterPlan(const std::vector<LayerF
       default:
         break;
     }
-    auto floodIt = _ctx->animation.filterFloodIds.find(filter);
-    if (floodIt != _ctx->animation.filterFloodIds.end()) {
-      // The flood id and mount scope are part of the filter's observable identity. Keying them
-      // lets repeated instances of the same node share one animation target while distinct
-      // animated filters never collapse into the same <feFlood>.
-      plan.signature += "@" + floodIt->second + ":" + std::to_string(_ctx->animation.scope);
-    }
     plan.signature += "|";
   }
 
   plan.layoutBounds = layer->layoutBounds();
   // Identity TextureFilters have no visual effect, so keep the legacy percentage region instead of
-  // tightening the chain to the static content bounds.
-  plan.useRuntimeBounds = hasEffectiveTexture;
+  // tightening the chain to the static content bounds. Live animation can outgrow those bounds, so
+  // keep the percentage region when animation blocked native baking.
+  plan.useRuntimeBounds =
+      hasEffectiveTexture && _ctx->animation.textureBakeAnimatedLayers.count(layer) == 0;
   if (plan.useRuntimeBounds) {
     auto runtimeLayer = ensureBuildResult().getLayer(layer);
     if (runtimeLayer != nullptr) {
@@ -518,6 +510,10 @@ HTMLWriter::LayerFilterPlan HTMLWriter::buildFilterPlan(const std::vector<LayerF
                         FloatToString(plan.layoutBounds.width) + "," +
                         FloatToString(plan.layoutBounds.height);
     }
+  } else if (plan.textureMargin > 0.0f) {
+    // Percentage regions depend on the layer size through textureMargin / layoutBounds.
+    plan.signature += "pct:" + FloatToString(plan.layoutBounds.width) + "," +
+                      FloatToString(plan.layoutBounds.height);
   }
   return plan;
 }
@@ -597,11 +593,9 @@ std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters
   }
 
   auto plan = buildFilterPlan(filters, layer, containsEffectiveTexture);
-  if (plan.cacheable) {
-    auto cachedId = lookupFilterId(plan.signature);
-    if (!cachedId.empty()) {
-      return "url(#" + cachedId + ")";
-    }
+  auto cachedId = lookupFilterId(plan.signature);
+  if (!cachedId.empty()) {
+    return "url(#" + cachedId + ")";
   }
   std::string fid = _ctx->nextId("filter");
   _defs->openTag("filter");
@@ -639,9 +633,7 @@ std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters
     }
   }
   _defs->closeTag();
-  if (plan.cacheable) {
-    registerFilterId(plan.signature, fid);
-  }
+  registerFilterId(plan.signature, fid);
   return "url(#" + fid + ")";
 }
 
@@ -731,23 +723,7 @@ std::string HTMLWriter::writeMaskCSS(const Layer* mask, MaskType type) {
   } else {
     int gradientIndex = 0;
     writeMaskGeometry(svg, mask, Matrix::Translate(-minX, -minY), type, 1.0f, gradientIndex);
-    bool hasEffectiveTexture = false;
-    for (const auto* filter : mask->filters) {
-      if (filter != nullptr && filter->nodeType() == NodeType::TextureFilter) {
-        auto* texture = static_cast<const TextureFilter*>(filter);
-        hasEffectiveTexture |=
-            !IsTextureFilterIdentity(texture->sizeX, texture->sizeY, texture->radius);
-      }
-    }
-    if (hasEffectiveTexture && _ctx->textureFallbackLayers.insert(mask).second) {
-      auto reason = _ctx->textureFallbackReasons.find(mask);
-      auto suffix = reason != _ctx->textureFallbackReasons.end()
-                        ? reason->second
-                        : std::string("could not be rasterized");
-      _ctx->addWarning("HTMLExporter: warning: TextureFilter on mask layer '" +
-                       (mask->id.empty() ? std::string("(unnamed)") : mask->id) + "' " + suffix +
-                       "; the mask filter was omitted.");
-    }
+    warnOmittedMaskTextureFilter(mask);
   }
   svg.closeTag();  // </svg>
 
@@ -848,9 +824,31 @@ std::string HTMLWriter::writeAnimatedMaskDef(const Layer* mask, MaskType type) {
   _defs->addAttr("style", type == MaskType::Luminance ? "mask-type:luminance" : "mask-type:alpha");
   _defs->closeTagStart();
   int gradientIndex = 0;
+  warnOmittedMaskTextureFilter(mask);
   writeMaskGeometry(*_defs, mask, {}, type, 1.0f, gradientIndex);
   _defs->closeTag();
   return id;
+}
+
+void HTMLWriter::warnOmittedMaskTextureFilter(const Layer* mask) {
+  bool hasEffectiveTexture = false;
+  for (const auto* filter : mask->filters) {
+    if (filter != nullptr && filter->nodeType() == NodeType::TextureFilter) {
+      auto* texture = static_cast<const TextureFilter*>(filter);
+      hasEffectiveTexture |=
+          !IsTextureFilterIdentity(texture->sizeX, texture->sizeY, texture->radius);
+    }
+  }
+  if (!hasEffectiveTexture || !_ctx->textureFallbackLayers.insert(mask).second) {
+    return;
+  }
+  auto reason = _ctx->textureFallbackReasons.find(mask);
+  auto suffix = reason != _ctx->textureFallbackReasons.end()
+                    ? reason->second
+                    : std::string("could not be rasterized");
+  _ctx->addWarning("HTMLExporter: warning: TextureFilter on mask layer '" +
+                   (mask->id.empty() ? std::string("(unnamed)") : mask->id) + "' " + suffix +
+                   "; the mask filter was omitted.");
 }
 
 void HTMLWriter::ExpandElementBounds(const Element* element, const Matrix& combined, float& minX,

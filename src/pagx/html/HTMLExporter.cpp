@@ -387,6 +387,9 @@ std::string BuildHTML(PAGXDocument& doc, HTMLOutputMode mode, const HTMLExporter
 
   CollectMaskReferenceLayers(doc, &ctx.maskReferenceLayers);
   CollectSharedMaskBakeScopes(doc, &ctx);
+  if (ctx.animationsActive) {
+    HTMLTextureFilterRenderer::CollectAnimatedTextureLayers(doc, &ctx);
+  }
   if (bakeUnsupported) {
     HTMLTextureFilterRenderer::RenderAll(doc, &ctx, ctx.rasterScale, &ctx.bakedTextureLayers);
   }

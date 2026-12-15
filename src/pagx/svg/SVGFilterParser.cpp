@@ -71,10 +71,6 @@ void ReportTextureWarnings(const std::shared_ptr<PAGXDocument>& document,
   }
 }
 
-bool HasSecondaryInput(const std::string& name) {
-  return name == "feBlend" || name == "feComposite" || name == "feDisplacementMap";
-}
-
 }  // namespace
 
 SVGFilterParser::SVGFilterParser(SVGParserContext* context) : context_(context) {
@@ -93,7 +89,7 @@ std::vector<SVGFilterParser::Primitive> SVGFilterParser::resolvePrimitives(
     auto input2 = context_->getAttribute(primitive.node, "in2");
     if (!input2.empty()) {
       primitive.input2 = input2;
-    } else if (HasSecondaryInput(primitive.node->name)) {
+    } else if (primitive.node->name == "feDisplacementMap") {
       primitive.input2 = previousOutput;
     }
     auto result = context_->getAttribute(primitive.node, "result");
@@ -126,6 +122,36 @@ bool SVGFilterParser::parse(const std::shared_ptr<DOMNode>& filterElement,
 
   const bool shadowOnly = !hasMerge;
 
+  // A blur merged back with the sharp source is a glow composite; blurring the layer itself
+  // would soften the artwork instead of adding a halo, so keep the graphic sharp.
+  bool blurMergesWithSource = false;
+  for (const auto& primitive : primitives) {
+    if (primitive->name != "feMerge") {
+      continue;
+    }
+    auto mergeChild = primitive->getFirstChild();
+    while (mergeChild) {
+      if (mergeChild->name == "feMergeNode" &&
+          context_->getAttribute(mergeChild, "in") == "SourceGraphic") {
+        blurMergesWithSource = true;
+        break;
+      }
+      mergeChild = mergeChild->getNextSibling();
+    }
+    if (blurMergesWithSource) {
+      break;
+    }
+  }
+  // Preserve the legacy glow rule for non-texture filters. For a texture chain, decide per blur so
+  // a shadow's own earlier SourceGraphic merge does not suppress an unrelated foreground blur.
+  bool hasTextureStage = false;
+  for (const auto& primitive : primitives) {
+    if (primitive != nullptr && primitive->name == "feDisplacementMap") {
+      hasTextureStage = true;
+      break;
+    }
+  }
+
   if (parseNoise(primitives, filters) > 0) {
     return true;
   }
@@ -157,7 +183,10 @@ bool SVGFilterParser::parse(const std::shared_ptr<DOMNode>& filterElement,
     } else if (node->name == "feOffset") {
       consumed = parseOffsetShadow(primitives, index, shadowOnly, filters, styles);
     } else if (node->name == "feGaussianBlur") {
-      consumed = parseForegroundBlur(primitives, graph, index, currentFilterResult, filters);
+      consumed = parseForegroundBlur(
+          primitives, graph, index,
+          hasTextureStage ? reachesSourceGraphicMerge(graph, index) : blurMergesWithSource,
+          currentFilterResult, filters);
     }
 
     if (consumed > 0) {
@@ -372,6 +401,24 @@ size_t SVGFilterParser::parseCurrentResultShadow(
     return 0;
   }
   const bool hasMerge = index + 4 < size && primitives[index + 4]->name == "feMerge";
+  if (hasMerge) {
+    const auto shadowOutput = graph[index + 3].output;
+    const auto sourceInput = graph[index].input;
+    bool hasShadow = false;
+    bool hasSource = false;
+    for (auto child = primitives[index + 4]->getFirstChild(); child != nullptr;
+         child = child->getNextSibling()) {
+      if (child->name != "feMergeNode") {
+        continue;
+      }
+      const auto input = context_->getAttribute(child, "in");
+      hasShadow |= input == shadowOutput;
+      hasSource |= input == sourceInput;
+    }
+    if (!hasShadow || !hasSource) {
+      return 0;
+    }
+  }
 
   auto [blurX, blurY] = context_->parseFilterBlur(primitives[index + 1]);
   auto [offsetX, offsetY] = context_->parseFilterOffset(primitives[index + 2]);
@@ -476,6 +523,7 @@ size_t SVGFilterParser::parseOffsetShadow(const std::vector<std::shared_ptr<DOMN
 
 size_t SVGFilterParser::parseForegroundBlur(const std::vector<std::shared_ptr<DOMNode>>& primitives,
                                             const std::vector<Primitive>& graph, size_t index,
+                                            bool blurMergesWithSource,
                                             const std::string& currentFilterResult,
                                             std::vector<LayerFilter*>& filters) {
   const auto& node = graph[index].node;
@@ -483,7 +531,7 @@ size_t SVGFilterParser::parseForegroundBlur(const std::vector<std::shared_ptr<DO
   if (!sourceGraphic && index > 0 && primitives[index - 1]->name == "feBlend") {
     sourceGraphic = isBlendOfSourceGraphic(primitives, index - 1);
   }
-  if (!sourceGraphic || reachesSourceGraphicMerge(graph, index)) {
+  if (!sourceGraphic || blurMergesWithSource) {
     return 0;
   }
 

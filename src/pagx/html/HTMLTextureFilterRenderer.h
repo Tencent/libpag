@@ -42,6 +42,10 @@ struct BakedTextureLayer {
  */
 class HTMLTextureFilterRenderer {
  public:
+  // Records layers whose effective TextureFilter falls back to the HTML approximation because
+  // live content animation can outgrow static runtime bounds.
+  static void CollectAnimatedTextureLayers(const PAGXDocument& document,
+                                           HTMLWriterContext* context);
   static void RenderAll(PAGXDocument& document, HTMLWriterContext* context, float rasterScale,
                         std::unordered_map<const Layer*, BakedTextureLayer>* out);
 };

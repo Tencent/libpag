@@ -458,6 +458,9 @@ class HTMLWriterContext {
     // them so the bake pass keeps descending into children without rasterizing the blocked layer
     // merely because another safe Texture candidate enabled the pass.
     std::unordered_set<const Layer*> textureBakeBlockedLayers = {};
+    // Layers whose TextureFilter bake was blocked specifically by live animation. Their
+    // approximation path cannot pin the filter region to static runtime bounds.
+    std::unordered_set<const Layer*> textureBakeAnimatedLayers = {};
     // Number of tags already emitted for each animated base id.
     std::unordered_map<std::string, size_t> domIdUseCount = {};
 
@@ -913,7 +916,6 @@ class HTMLWriter {
     Rect layoutBounds = {};
     float textureMargin = 0;
     bool useRuntimeBounds = false;
-    bool cacheable = true;
   };
 
   struct LayerLayoutStyle {
@@ -1148,6 +1150,7 @@ class HTMLWriter {
   // content stays a live SVG subtree, so the weaving pass can animate the path data with CSS
   // instead of freezing a rasterized mask and clipping it with a polygon.
   std::string writeAnimatedMaskDef(const Layer* mask, MaskType type);
+  void warnOmittedMaskTextureFilter(const Layer* mask);
   void writeClipContent(HTMLBuilder& out, const Layer* layer, const Matrix& parent);
 
   // Two-pass mask geometry walk. writeMaskCSS emits a self-contained SVG whose viewBox must

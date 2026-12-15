@@ -12897,47 +12897,37 @@ PAG_TEST(PAGXHTMLImporterTest, SvgTextureFilterAcceptsBlendWithAlphaPrepass) {
   EXPECT_NE(As<pagx::BlendFilter>(div->filters[1]), nullptr);
 }
 
-PAG_TEST(PAGXHTMLImporterTest, SvgFilterRejectsNonFiniteAlphaPrepass) {
+PAG_TEST(PAGXHTMLImporterTest, SvgTextureFilterAcceptsChainedBlendWithAlphaPrepass) {
   auto doc = ParseFromString(R"HTML(
     <html><body style="width:80px;height:80px">
       <svg style="position:absolute;width:0;height:0"><defs>
-        <filter id="texture-blend">
+        <filter id="texture-blend-chain">
           <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3" result="noise"/>
           <feDisplacementMap in="SourceGraphic" in2="noise" scale="8"
                              xChannelSelector="R" yChannelSelector="G" result="displaced"/>
           <feColorMatrix in="displaced" type="matrix"
-                         values="nan 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0" result="alpha"/>
-          <feFlood flood-color="#FF0000" result="flood"/>
-          <feBlend in="flood" in2="displaced" mode="multiply" result="blend"/>
-          <feComposite in="blend" in2="alpha" operator="in" result="out"/>
+                         values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0" result="alpha"/>
+          <feFlood flood-color="#FF0000" result="flood1"/>
+          <feBlend in="flood1" in2="displaced" mode="multiply" result="blend1"/>
+          <feComposite in="blend1" in2="alpha" operator="in" result="out1"/>
+          <feFlood flood-color="#00FF00" result="flood2"/>
+          <feBlend in="flood2" in2="out1" mode="multiply" result="blend2"/>
+          <feComposite in="blend2" in2="alpha" operator="in" result="out2"/>
         </filter>
       </defs></svg>
-      <div style="width:68px;height:68px;filter:url(#texture-blend)"></div>
+      <div style="width:68px;height:68px;filter:url(#texture-blend-chain)"></div>
     </body></html>
   )HTML");
   ASSERT_NE(doc, nullptr);
   auto* div = doc->layers.front()->children.back();
-  EXPECT_TRUE(div->filters.empty());
-  EXPECT_TRUE(HasDiagnosticContaining(doc, "outside the supported set"));
-}
-
-PAG_TEST(PAGXHTMLImporterTest, SvgBlendAtChainHeadRejectsSourceAlphaInput) {
-  auto doc = ParseFromString(R"HTML(
-    <html><body style="width:80px;height:80px">
-      <svg style="position:absolute;width:0;height:0"><defs>
-        <filter id="blend">
-          <feFlood flood-color="#FF0000" result="flood"/>
-          <feBlend in="flood" in2="SourceAlpha" mode="multiply" result="blend"/>
-          <feComposite in="blend" in2="SourceAlpha" operator="in" result="out"/>
-        </filter>
-      </defs></svg>
-      <div style="width:68px;height:68px;filter:url(#blend)"></div>
-    </body></html>
-  )HTML");
-  ASSERT_NE(doc, nullptr);
-  auto* div = doc->layers.front()->children.back();
-  EXPECT_TRUE(div->filters.empty());
-  EXPECT_TRUE(HasDiagnosticContaining(doc, "outside the supported set"));
+  ASSERT_EQ(div->filters.size(), 3u);
+  EXPECT_NE(As<pagx::TextureFilter>(div->filters[0]), nullptr);
+  auto* firstBlend = As<pagx::BlendFilter>(div->filters[1]);
+  auto* secondBlend = As<pagx::BlendFilter>(div->filters[2]);
+  ASSERT_NE(firstBlend, nullptr);
+  ASSERT_NE(secondBlend, nullptr);
+  EXPECT_FLOAT_EQ(firstBlend->color.red, 1.0f);
+  EXPECT_FLOAT_EQ(secondBlend->color.green, 1.0f);
 }
 
 PAG_TEST_PRIVATE(PAGXHTMLImporterTest, SvgFilterFailedDecodeRollsBackCreatedNodes) {

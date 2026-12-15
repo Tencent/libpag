@@ -95,9 +95,10 @@ struct HTMLExportOptions {
    * When true, self-contained layers carrying an effective TextureFilter are rasterized through
    * the native tgfx renderer and emitted as PNG-backed <img> elements. This preserves PAGX pixels
    * at the cost of turning the affected layer subtree into an image. Identity filters and layers
-   * whose subtree samples the backdrop remain on the HTML approximation path. When false,
-   * TextureFilter is emitted as an feTurbulence approximation and a warning is returned. If
-   * rasterization is unavailable, the exporter falls back to the approximation and reports why.
+   * whose subtree samples the backdrop remain on the HTML approximation path. When false, non-mask
+   * TextureFilters are emitted as an feTurbulence approximation and a warning is returned. If
+   * rasterization is unavailable, non-mask TextureFilters fall back to the approximation and
+   * report why; non-rasterized alpha/luminance mask-root TextureFilters are omitted with a warning.
    *
    * The default is true, matching SVGExporter and PPTExporter fidelity-first behavior.
    */
@@ -115,8 +116,8 @@ static_assert(offsetof(HTMLExportOptions, structSize) == 0,
  * except for the declared fallbacks below. Non-zero shadow-style spread is omitted with a warning.
  * Self-contained effective TextureFilters are rasterized by default; identity filters and
  * backdrop-sampling subtrees use the documented feTurbulence approximation. Setting
- * HTMLExportOptions::bakeUnsupported=false selects that approximation for every TextureFilter and
- * reports warnings.
+ * HTMLExportOptions::bakeUnsupported=false selects that approximation for non-mask TextureFilters
+ * and reports warnings; non-rasterized mask-root TextureFilters are omitted with a warning.
  * GPU locking: callers must not hold the same GPU device's context lock while calling export
  * methods. The exporter acquires and releases device locks internally when rasterizing assets.
  */

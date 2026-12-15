@@ -254,6 +254,29 @@ bool LayerNeedsLiveAnimation(const Layer* layer, const HTMLWriterContext& contex
   return LayerNeedsLiveAnimation(layer, context, allowOuterLayerAnimation, 0, &visitedLayers);
 }
 
+void CollectAnimatedTextureLayersInLayers(
+    const std::vector<Layer*>& layers, HTMLWriterContext* context,
+    std::unordered_set<const Composition*>& activeCompositions, int depth) {
+  if (depth >= HTMLWriterContext::MAX_RECURSION_DEPTH) {
+    return;
+  }
+  for (const auto* layer : layers) {
+    if (layer == nullptr) {
+      continue;
+    }
+    if (HasEffectiveTextureFilter(layer) && LayerNeedsLiveAnimation(layer, *context, true)) {
+      context->animation.textureBakeAnimatedLayers.insert(layer);
+    }
+    CollectAnimatedTextureLayersInLayers(layer->children, context, activeCompositions, depth + 1);
+    auto* composition = layer->composition;
+    if (composition != nullptr && activeCompositions.insert(composition).second) {
+      CollectAnimatedTextureLayersInLayers(composition->layers, context, activeCompositions,
+                                           depth + 1);
+      activeCompositions.erase(composition);
+    }
+  }
+}
+
 bool LayerStylesNeedBackdrop(const Layer* layer) {
   for (const auto* style : layer->styles) {
     if (style == nullptr) {
@@ -353,6 +376,7 @@ bool PrepareTextureFilterBake(const std::vector<Layer*>& layers, int depth,
           context->textureFallbackReasons[layer] =
               "contains an animation that cannot survive mask rasterization";
           context->animation.textureBakeBlockedLayers.insert(layer);
+          context->animation.textureBakeAnimatedLayers.insert(layer);
         } else {
           *hasBakeCandidate = true;
         }
@@ -367,6 +391,7 @@ bool PrepareTextureFilterBake(const std::vector<Layer*>& layers, int depth,
           context->textureFallbackReasons[layer] =
               "contains an animation that cannot survive layer rasterization";
           context->animation.textureBakeBlockedLayers.insert(layer);
+          context->animation.textureBakeAnimatedLayers.insert(layer);
         } else {
           *hasBakeCandidate = true;
         }
@@ -507,6 +532,15 @@ class TextureLayerBakePass {
 };
 
 }  // namespace
+
+void HTMLTextureFilterRenderer::CollectAnimatedTextureLayers(const PAGXDocument& document,
+                                                             HTMLWriterContext* context) {
+  if (context == nullptr) {
+    return;
+  }
+  std::unordered_set<const Composition*> activeCompositions = {};
+  CollectAnimatedTextureLayersInLayers(document.layers, context, activeCompositions, 0);
+}
 
 void HTMLTextureFilterRenderer::RenderAll(
     PAGXDocument& document, HTMLWriterContext* context, float rasterScale,

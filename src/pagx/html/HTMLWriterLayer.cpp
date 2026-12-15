@@ -2141,10 +2141,6 @@ std::string HTMLWriter::emitInnerShadowFilterDef(const InnerShadowStyle* is) {
   std::string signature = "iss:" + CssFloatToString(is->offsetX) + "," +
                           CssFloatToString(is->offsetY) + "," + CssFloatToString(is->blurX) + "," +
                           CssFloatToString(is->blurY) + "," + ColorToRGBA(is->color);
-  auto floodIt = _ctx->animation.filterFloodIds.find(is);
-  if (floodIt != _ctx->animation.filterFloodIds.end()) {
-    signature += "|anim:" + floodIt->second + ":" + std::to_string(_ctx->animation.scope);
-  }
   std::string fid = lookupFilterId(signature);
   if (fid.empty()) {
     fid = _ctx->nextId("filter");
@@ -2195,11 +2191,9 @@ std::string HTMLWriter::emitInnerShadowFilterDef(const InnerShadowStyle* is) {
     _defs->openTag("feFlood");
     {
       // A colour channel animates flood-color on this element, which CSS can do.
+      auto floodIt = _ctx->animation.filterFloodIds.find(is);
       if (floodIt != _ctx->animation.filterFloodIds.end()) {
-        auto floodId = _ctx->claimAnimatedDomId({is});
-        if (!floodId.empty()) {
-          _defs->addAttr("id", floodId);
-        }
+        _defs->addAttr("id", floodIt->second);
       }
     }
     _defs->addAttr("flood-color", ColorToSVGHex(is->color));
@@ -2742,6 +2736,12 @@ void HTMLWriter::writeLayerContent(HTMLBuilder& out, const Layer* layer, LayerCo
     // positioned in layer-local bounds, so subtract that parent shift to avoid applying it twice.
     float imageLeft = state.bakedTexture->bounds.x - _ctx->repeaterOriginOffsetX;
     float imageTop = state.bakedTexture->bounds.y - _ctx->repeaterOriginOffsetY;
+    if (layer->hasScrollRect) {
+      // Baked bounds already intersect the scrollRect in local space; the DOM viewport starts at
+      // zero and shifts its content by -scrollRect, so place the raster at the same origin.
+      imageLeft -= layer->scrollRect.x;
+      imageTop -= layer->scrollRect.y;
+    }
     std::string imageStyle = "position:absolute;left:" + CssFloatToString(imageLeft) +
                              "px;top:" + CssFloatToString(imageTop) +
                              "px;width:" + CssFloatToString(state.bakedTexture->bounds.width) +

@@ -123,10 +123,6 @@ bool IsBuiltinSourceName(const std::string& name) {
   return name == kSourceGraphic || name == kSourceAlpha;
 }
 
-bool HasSecondaryInput(const std::string& name) {
-  return name == "feBlend" || name == "feComposite" || name == "feDisplacementMap";
-}
-
 // True when the feColorMatrix only re-derives the alpha channel as a scalar multiple of the input
 // alpha (every coefficient zero except the alpha-on-alpha term, which is non-zero). The exporter
 // emits this `1`-multiplier alpha-extract before a Drop / Inner / Blend filter; other tools emit
@@ -139,11 +135,10 @@ bool IsAlphaExtractMatrix(const std::shared_ptr<DOMNode>& node) {
   auto v = ParseFloatList(Attr(node, "values"));
   if (v.size() != kMatrixSize) return false;
   for (size_t i = 0; i < v.size(); i++) {
-    if (!std::isfinite(v[i])) return false;
     if (i == kAlphaOnAlphaColumn) continue;
-    if (std::fabs(v[i]) > 1e-6f) return false;
+    if (v[i] != 0.0f) return false;
   }
-  return std::fabs(v[kAlphaOnAlphaColumn]) > 1e-6f;
+  return v[kAlphaOnAlphaColumn] != 0.0f;
 }
 
 // True when the feColorMatrix has the DropShadow colour-fill shape: only the three colour constant
@@ -221,7 +216,7 @@ class FilterGraph {
       p.in2 = Trim(Attr(children[i], "in2"));
       p.result = Trim(Attr(children[i], "result"));
       if (p.in.empty()) p.in = previousOutput;
-      if (p.in2.empty() && HasSecondaryInput(children[i]->name)) {
+      if (p.in2.empty() && children[i]->name == "feDisplacementMap") {
         p.in2 = previousOutput;
       }
       std::string output = p.result.empty() ? syntheticName(i) : p.result;
@@ -321,14 +316,15 @@ class FilterMatcher {
     return kNoMatch;
   }
 
-  // True when `prim.in` reads the pipeline input `inputIndex`. At the chain head this is only
-  // SourceGraphic; shadows and blends that intentionally consume alpha check SourceAlpha
-  // separately.
+  // True when `prim.in` reads the pipeline input `inputIndex` (or the SourceGraphic / SourceAlpha
+  // built-ins when the pipeline is at its start). Drop / Inner / Blend consume alpha, so a built-in
+  // SourceAlpha at the chain head also counts as reading the input.
   bool readsInput(const Primitive& prim, int inputIndex) const {
+    if (_graph.producerOf(prim.in) == inputIndex && inputIndex != kBuiltinSource) return true;
     if (inputIndex == kBuiltinSource) {
-      return prim.in == kSourceGraphic;
+      return prim.in == _graph.outputNameOf(kBuiltinSource) || IsBuiltinSourceName(prim.in);
     }
-    return _graph.producerOf(prim.in) == inputIndex;
+    return prim.in == _graph.outputNameOf(inputIndex);
   }
 
   // Returns the upstream producer of `inName`, transparently skipping an alpha pre-pass
@@ -440,7 +436,9 @@ class FilterMatcher {
     for (size_t i = 0; i < _graph.primitives.size(); i++) {
       auto& displacement = _graph.primitives[i];
       if (displacement.consumed || !IsSVGTextureDisplacementNode(displacement.node)) continue;
-      if (!readsInput(displacement, inputIndex)) continue;
+      const bool readsSource = inputIndex == kBuiltinSource ? displacement.in == kSourceGraphic
+                                                            : readsInput(displacement, inputIndex);
+      if (!readsSource) continue;
 
       int noiseIndex = _graph.producerOf(displacement.in2);
       if (noiseIndex < 0) continue;
@@ -626,17 +624,17 @@ class FilterMatcher {
       auto& blend = _graph.primitives[static_cast<size_t>(blendIndex)];
       bool blendsInput =
           (_graph.producerOf(blend.in2) == inputIndex && inputIndex != kBuiltinSource) ||
-          (inputIndex == kBuiltinSource && blend.in2 == kSourceGraphic) ||
+          (inputIndex == kBuiltinSource && IsBuiltinSourceName(blend.in2)) ||
           blend.in2 == _graph.outputNameOf(inputIndex);
       if (!blendsInput) continue;
       int compositeIndex = consumerMatching(blendIndex, &IsCompositeIn);
       if (compositeIndex < 0) continue;
-      int prePass = kBuiltinSource;
-      auto& composite = _graph.primitives[static_cast<size_t>(compositeIndex)];
-      int alphaProducer = resolveThroughAlphaPrepass(composite.in2, prePass);
-      bool clipsToInput = alphaProducer == inputIndex ||
-                          (inputIndex == kBuiltinSource && alphaProducer == kBuiltinAlpha);
-      if (!clipsToInput) continue;
+      if (inputIndex != kBuiltinSource) {
+        int prePass = kBuiltinSource;
+        auto& composite = _graph.primitives[static_cast<size_t>(compositeIndex)];
+        resolveThroughAlphaPrepass(composite.in2, prePass);
+        markConsumed(prePass);
+      }
 
       auto* blendFilter = _document->makeNode<BlendFilter>();
       blendFilter->color = ReadFlood(floodPrim.node, _valueParser);
@@ -645,7 +643,6 @@ class FilterMatcher {
 
       floodPrim.consumed = true;
       blend.consumed = true;
-      markConsumed(prePass);
       _graph.primitives[static_cast<size_t>(compositeIndex)].consumed = true;
       filter = blendFilter;
       return compositeIndex;

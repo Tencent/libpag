@@ -279,7 +279,7 @@ SVGTextureFilterParseResult ParseSVGTextureFilterAttributes(
   }
   auto validation = ValidateTextureFilterParams(sizeX, sizeY, radius);
   if (validation.sizeXClamped || validation.sizeYClamped || validation.radiusClamped) {
-    auto source = (validation.sizeXClamped || validation.sizeYClamped || radiusText.empty())
+    auto source = (validation.sizeXClamped || validation.sizeYClamped || !radiusText.empty())
                       ? SVGTextureFilterWarningSource::Noise
                       : SVGTextureFilterWarningSource::Displacement;
     AppendWarning(&result, source,

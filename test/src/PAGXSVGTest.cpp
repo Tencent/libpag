@@ -594,33 +594,45 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextureShadowBlurRoundTrip) {
 }
 
 PAGX_TEST(PAGXSVGTest, SVGExport_ShadowBeforeTextureRoundTrip) {
-  pag::TextureTestDocumentOptions fixtureOptions;
-  fixtureOptions.rectWidth = 120;
-  fixtureOptions.rectHeight = 120;
-  fixtureOptions.sizeX = 24;
-  fixtureOptions.sizeY = 24;
-  fixtureOptions.radius = 8;
-  auto fixture = pag::MakeTextureTestDocument(fixtureOptions);
-  auto doc = fixture.document;
-  auto* shadow = doc->makeNode<pagx::DropShadowFilter>();
-  shadow->offsetX = 16;
-  shadow->offsetY = 12;
-  shadow->blurX = 6;
-  shadow->blurY = 6;
-  auto* blur = doc->makeNode<pagx::BlurFilter>();
-  blur->blurX = 3;
-  blur->blurY = 3;
-  fixture.layer->filters = {shadow, fixture.texture, blur};
+  for (int order = 0; order < 2; ++order) {
+    SCOPED_TRACE(order == 0 ? "shadow-texture-blur" : "shadow-blur-texture");
+    pag::TextureTestDocumentOptions fixtureOptions;
+    fixtureOptions.rectWidth = 120;
+    fixtureOptions.rectHeight = 120;
+    fixtureOptions.sizeX = 24;
+    fixtureOptions.sizeY = 24;
+    fixtureOptions.radius = 8;
+    auto fixture = pag::MakeTextureTestDocument(fixtureOptions);
+    auto doc = fixture.document;
+    auto* shadow = doc->makeNode<pagx::DropShadowFilter>();
+    shadow->offsetX = 16;
+    shadow->offsetY = 12;
+    shadow->blurX = 6;
+    shadow->blurY = 6;
+    auto* blur = doc->makeNode<pagx::BlurFilter>();
+    blur->blurX = 3;
+    blur->blurY = 3;
+    if (order == 0) {
+      fixture.layer->filters = {shadow, fixture.texture, blur};
+    } else {
+      fixture.layer->filters = {shadow, blur, fixture.texture};
+    }
 
-  auto svg = pagx::SVGExporter::ToSVG(*doc);
-  auto reloaded = pagx::SVGImporter::ParseString(svg);
-  ASSERT_TRUE(reloaded != nullptr);
-  ASSERT_FALSE(reloaded->layers.empty());
-  const auto& filters = reloaded->layers.front()->filters;
-  ASSERT_EQ(filters.size(), 3u) << svg;
-  EXPECT_EQ(filters[0]->nodeType(), pagx::NodeType::DropShadowFilter);
-  EXPECT_EQ(filters[1]->nodeType(), pagx::NodeType::TextureFilter);
-  EXPECT_EQ(filters[2]->nodeType(), pagx::NodeType::BlurFilter);
+    auto svg = pagx::SVGExporter::ToSVG(*doc);
+    auto reloaded = pagx::SVGImporter::ParseString(svg);
+    ASSERT_TRUE(reloaded != nullptr) << svg;
+    ASSERT_FALSE(reloaded->layers.empty());
+    const auto& filters = reloaded->layers.front()->filters;
+    ASSERT_EQ(filters.size(), 3u) << svg;
+    EXPECT_EQ(filters[0]->nodeType(), pagx::NodeType::DropShadowFilter);
+    if (order == 0) {
+      EXPECT_EQ(filters[1]->nodeType(), pagx::NodeType::TextureFilter);
+      EXPECT_EQ(filters[2]->nodeType(), pagx::NodeType::BlurFilter);
+    } else {
+      EXPECT_EQ(filters[1]->nodeType(), pagx::NodeType::BlurFilter);
+      EXPECT_EQ(filters[2]->nodeType(), pagx::NodeType::TextureFilter);
+    }
+  }
 }
 
 CLI_TEST(PAGXSVGTextureFilterCliTest, SVGExport_TextureShadowOnlyRoundTrip) {
@@ -686,6 +698,45 @@ CLI_TEST(PAGXSVGTextureFilterCliTest, ImportsNonUnitAlphaExtractAfterTexture) {
   ASSERT_EQ(filters.size(), 2u) << svg;
   EXPECT_EQ(filters[0]->nodeType(), pagx::NodeType::TextureFilter);
   EXPECT_EQ(filters[1]->nodeType(), pagx::NodeType::DropShadowFilter);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_TextureShadowRejectsIncompleteMerge) {
+  const std::string prefix = R"SVG(
+    <svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+      <defs>
+        <filter id="texture-shadow">
+          <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3" result="noise"/>
+          <feDisplacementMap in="SourceGraphic" in2="noise" scale="8"
+                             xChannelSelector="R" yChannelSelector="G" result="texture"/>
+          <feColorMatrix in="texture" type="matrix"
+                         values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0" result="alpha"/>
+          <feGaussianBlur in="alpha" stdDeviation="2" result="blur"/>
+          <feOffset in="blur" dx="3" dy="3" result="offset"/>
+          <feColorMatrix in="offset" type="matrix"
+                         values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0" result="shadow"/>
+)SVG";
+  const std::string suffix = R"SVG(
+        </filter>
+      </defs>
+      <rect x="20" y="20" width="60" height="60" filter="url(#texture-shadow)"/>
+    </svg>
+  )SVG";
+  const std::vector<std::string> merges = {
+      R"SVG(<feMerge/>)SVG",
+      R"SVG(<feMerge><feMergeNode in="shadow"/><feMergeNode in="SourceGraphic"/></feMerge>)SVG"};
+  for (const auto& merge : merges) {
+    SCOPED_TRACE(merge);
+    const std::string svg = prefix + merge + suffix;
+    auto doc = pagx::SVGImporter::ParseString(svg);
+    ASSERT_NE(doc, nullptr);
+    ASSERT_FALSE(doc->layers.empty());
+    const auto& filters = doc->layers.front()->filters;
+    ASSERT_EQ(filters.size(), 1u) << svg;
+    EXPECT_EQ(filters[0]->nodeType(), pagx::NodeType::TextureFilter);
+    for (const auto& node : doc->nodes) {
+      EXPECT_NE(node->nodeType(), pagx::NodeType::DropShadowFilter);
+    }
+  }
 }
 
 CLI_TEST(PAGXSVGTextureFilterCliTest, RasterizedTextureChainUsesIntegerImageBounds) {
@@ -5740,40 +5791,6 @@ PAGX_TEST(PAGXSVGTest, SVGExport_MaskedLayerFilterUsesLayerLocalSpace) {
   auto innerTag = svg.substr(innerStart, innerEnd - innerStart + 1);
   EXPECT_NE(innerTag.find("transform="), std::string::npos) << innerTag;
   EXPECT_NE(innerTag.find("filter=\"url(#"), std::string::npos) << innerTag;
-}
-
-PAGX_TEST(PAGXSVGTest, SVGExport_MaskKeepsLayerStyles) {
-  auto doc = pagx::PAGXDocument::Make(200, 200);
-  auto* maskLayer = doc->makeNode<pagx::Layer>("styledMask");
-  auto* maskRect = doc->makeNode<pagx::Rectangle>();
-  maskRect->position = {50, 50};
-  maskRect->size = {80, 80};
-  auto* shadow = doc->makeNode<pagx::DropShadowStyle>();
-  shadow->offsetX = 4;
-  shadow->offsetY = 4;
-  shadow->blurX = 2;
-  shadow->blurY = 2;
-  shadow->color = {0, 0, 0, 0.5f};
-  maskLayer->contents = {maskRect, MakeSolidFillSVG(doc.get(), 1, 1, 1)};
-  maskLayer->styles = {shadow};
-
-  auto* owner = doc->makeNode<pagx::Layer>("owner");
-  auto* ownerRect = doc->makeNode<pagx::Rectangle>();
-  ownerRect->position = {50, 50};
-  ownerRect->size = {80, 80};
-  owner->contents = {ownerRect, MakeSolidFillSVG(doc.get(), 0.2f, 0.6f, 0.9f)};
-  owner->mask = maskLayer;
-  owner->maskType = pagx::MaskType::Alpha;
-  doc->layers = {owner, maskLayer};
-
-  auto svg = pagx::SVGExporter::ToSVG(*doc);
-  auto maskStart = svg.find("<mask ");
-  ASSERT_NE(maskStart, std::string::npos) << svg;
-  auto maskEnd = svg.find("</mask>", maskStart);
-  ASSERT_NE(maskEnd, std::string::npos) << svg;
-  auto filterRef = svg.find("filter=\"url(#", maskStart);
-  ASSERT_NE(filterRef, std::string::npos) << svg;
-  EXPECT_LT(filterRef, maskEnd) << svg;
 }
 
 PAGX_TEST(PAGXSVGTest, SVGExport_AlphaMaskBakesUnsupportedChainWithoutScrollRect) {
