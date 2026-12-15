@@ -2141,6 +2141,10 @@ std::string HTMLWriter::emitInnerShadowFilterDef(const InnerShadowStyle* is) {
   std::string signature = "iss:" + CssFloatToString(is->offsetX) + "," +
                           CssFloatToString(is->offsetY) + "," + CssFloatToString(is->blurX) + "," +
                           CssFloatToString(is->blurY) + "," + ColorToRGBA(is->color);
+  auto floodIt = _ctx->animation.filterFloodIds.find(is);
+  if (floodIt != _ctx->animation.filterFloodIds.end()) {
+    signature += "|anim:" + floodIt->second + ":" + std::to_string(_ctx->animation.scope);
+  }
   std::string fid = lookupFilterId(signature);
   if (fid.empty()) {
     fid = _ctx->nextId("filter");
@@ -2191,9 +2195,11 @@ std::string HTMLWriter::emitInnerShadowFilterDef(const InnerShadowStyle* is) {
     _defs->openTag("feFlood");
     {
       // A colour channel animates flood-color on this element, which CSS can do.
-      auto floodIt = _ctx->animation.filterFloodIds.find(is);
       if (floodIt != _ctx->animation.filterFloodIds.end()) {
-        _defs->addAttr("id", floodIt->second);
+        auto floodId = _ctx->claimAnimatedDomId({is});
+        if (!floodId.empty()) {
+          _defs->addAttr("id", floodId);
+        }
       }
     }
     _defs->addAttr("flood-color", ColorToSVGHex(is->color));
@@ -2742,8 +2748,8 @@ void HTMLWriter::writeLayerContent(HTMLBuilder& out, const Layer* layer, LayerCo
                              "px;height:" + CssFloatToString(state.bakedTexture->bounds.height) +
                              "px";
     float imageAlpha = state.childDistribute ? state.layerAlpha : 1.0f;
-    if (imageAlpha < 1.0f) {
-      imageStyle += ";opacity:" + CssFloatToString(imageAlpha);
+    if (!_ctx->fadeVars.empty() || imageAlpha < 1.0f) {
+      imageStyle += PaintOpacityCss(_ctx->fadeVars, imageAlpha);
     }
     out.openTag("img");
     out.addAttr("src", state.bakedTexture->imageSrc);

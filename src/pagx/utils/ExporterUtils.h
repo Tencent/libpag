@@ -38,7 +38,8 @@ namespace pagx {
 
 /**
  * Reads one field from an extensible export-options struct. `structSize` describes the readable
- * prefix supplied by the caller; fields outside that prefix use `fallback`.
+ * prefix supplied by the caller; fields outside that prefix use `fallback`. A zero `structSize`
+ * makes every field use `fallback`.
  * New exporter option structs that need to remain readable across header versions should opt in
  * by placing a `structSize` field at offset 0 and using this helper for appended fields.
  */

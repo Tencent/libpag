@@ -1342,7 +1342,7 @@ platform selects the same pattern. Only `sizeX`, `sizeY`, and `radius` are anima
 
 Deserializers report values outside `[0, 100]` and clamp finite values into that range. Non-finite
 numeric literals are invalid and are rejected by HTML and SVG import; PAGX XML import reports the
-error and restores the documented default. Programmatic runtime values use the same finite range
+warning and restores the documented default. Programmatic runtime values use the same finite range
 normalization defensively.
 
 SVG and HTML approximations retain an explicit identity Texture primitive when a size is zero or

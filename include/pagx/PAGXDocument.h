@@ -264,14 +264,16 @@ class PAGXDocument : public Node {
 
   /**
    * Parse diagnostics collected by importers. Entries prefixed with `warning:` are recoverable and
-   * describe normalized or unsupported input; unprefixed entries are structural errors. Importers
-   * may still return a usable document when the list contains only warnings.
+   * describe normalized or unsupported input. Unprefixed entries are error-level diagnostics and
+   * are not guaranteed to indicate structural failures. Importers may still return a usable
+   * document when the list contains only warnings.
    */
   std::vector<std::string> errors = {};
 
   /**
-   * Structured parse diagnostics, parallel to errors. Each importer error is recorded here with
-   * its 1-based source line so editors can place markers without parsing the error strings.
+   * Structured parse diagnostics, parallel to errors. Importers record entries here with their
+   * 1-based source line (or -1 when document-wide) so editors can place markers without parsing
+   * the error strings.
    */
   std::vector<PAGXDiagnostic> diagnostics = {};
 

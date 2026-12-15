@@ -12787,6 +12787,159 @@ PAG_TEST(PAGXHTMLImporterTest, SvgTextureFilterRequiresExplicitOctaveCount) {
   EXPECT_TRUE(HasDiagnosticContaining(doc, "outside the supported set"));
 }
 
+PAG_TEST(PAGXHTMLImporterTest, SvgTextureFilterRejectsSourceAlphaAndUnknownNoise) {
+  const std::vector<std::string> inputs = {
+      R"HTML(<html><body style="width:80px;height:80px">
+        <svg style="position:absolute;width:0;height:0"><defs>
+          <filter id="texture">
+            <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3" result="noise"/>
+            <feDisplacementMap in="SourceAlpha" in2="noise" scale="8"
+                               xChannelSelector="R" yChannelSelector="G"/>
+          </filter>
+        </defs></svg>
+        <div style="width:68px;height:68px;filter:url(#texture)"></div>
+      </body></html>)HTML",
+      R"HTML(<html><body style="width:80px;height:80px">
+        <svg style="position:absolute;width:0;height:0"><defs>
+          <filter id="texture">
+            <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3" result="noise"/>
+            <feDisplacementMap in="SourceGraphic" in2="missing" scale="8"
+                               xChannelSelector="R" yChannelSelector="G"/>
+          </filter>
+        </defs></svg>
+        <div style="width:68px;height:68px;filter:url(#texture)"></div>
+      </body></html>)HTML",
+      R"HTML(<html><body style="width:80px;height:80px">
+        <svg style="position:absolute;width:0;height:0"><defs>
+          <filter id="texture">
+            <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3" result="noise"/>
+            <feDisplacementMap in="SourceGraphic" in2="SourceAlpha" scale="8"
+                               xChannelSelector="R" yChannelSelector="G"/>
+          </filter>
+        </defs></svg>
+        <div style="width:68px;height:68px;filter:url(#texture)"></div>
+      </body></html>)HTML"};
+  for (const auto& html : inputs) {
+    SCOPED_TRACE(html);
+    auto doc = ParseFromString(html);
+    ASSERT_NE(doc, nullptr);
+    auto* div = doc->layers.front()->children.back();
+    EXPECT_TRUE(div->filters.empty());
+    EXPECT_TRUE(HasDiagnosticContaining(doc, "outside the supported set"));
+  }
+}
+
+PAG_TEST(PAGXHTMLImporterTest, SvgTextureFilterUsesImplicitNoiseInput) {
+  auto doc = ParseFromString(R"HTML(
+    <html><body style="width:80px;height:80px">
+      <svg style="position:absolute;width:0;height:0"><defs>
+        <filter id="texture">
+          <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3"/>
+          <feDisplacementMap in="SourceGraphic" scale="8"
+                             xChannelSelector="R" yChannelSelector="G"/>
+        </filter>
+      </defs></svg>
+      <div style="width:68px;height:68px;filter:url(#texture)"></div>
+    </body></html>
+  )HTML");
+  ASSERT_NE(doc, nullptr);
+  auto* div = doc->layers.front()->children.back();
+  ASSERT_EQ(div->filters.size(), 1u);
+  EXPECT_NE(As<pagx::TextureFilter>(div->filters.front()), nullptr);
+}
+
+PAG_TEST(PAGXHTMLImporterTest, SvgTextureFilterAcceptsIdentityTransferWithoutComposite) {
+  auto doc = ParseFromString(R"HTML(
+    <html><body style="width:80px;height:80px">
+      <svg style="position:absolute;width:0;height:0"><defs>
+        <filter id="texture">
+          <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3" result="noise"/>
+          <feDisplacementMap in="SourceGraphic" in2="noise" scale="8"
+                             xChannelSelector="R" yChannelSelector="G" result="texture"/>
+          <feComponentTransfer in="texture" result="identity">
+            <feFuncR type="identity"/>
+          </feComponentTransfer>
+        </filter>
+      </defs></svg>
+      <div style="width:68px;height:68px;filter:url(#texture)"></div>
+    </body></html>
+  )HTML");
+  ASSERT_NE(doc, nullptr);
+  auto* div = doc->layers.front()->children.back();
+  ASSERT_EQ(div->filters.size(), 1u);
+  auto* texture = As<pagx::TextureFilter>(div->filters.front());
+  ASSERT_NE(texture, nullptr);
+  EXPECT_FALSE(texture->clipToShape);
+}
+
+PAG_TEST(PAGXHTMLImporterTest, SvgTextureFilterAcceptsBlendWithAlphaPrepass) {
+  auto doc = ParseFromString(R"HTML(
+    <html><body style="width:80px;height:80px">
+      <svg style="position:absolute;width:0;height:0"><defs>
+        <filter id="texture-blend">
+          <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3" result="noise"/>
+          <feDisplacementMap in="SourceGraphic" in2="noise" scale="8"
+                             xChannelSelector="R" yChannelSelector="G" result="displaced"/>
+          <feColorMatrix in="displaced" type="matrix"
+                         values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0" result="alpha"/>
+          <feFlood flood-color="#FF0000" result="flood"/>
+          <feBlend in="flood" in2="displaced" mode="multiply" result="blend"/>
+          <feComposite in="blend" in2="alpha" operator="in" result="out"/>
+        </filter>
+      </defs></svg>
+      <div style="width:68px;height:68px;filter:url(#texture-blend)"></div>
+    </body></html>
+  )HTML");
+  ASSERT_NE(doc, nullptr);
+  auto* div = doc->layers.front()->children.back();
+  ASSERT_EQ(div->filters.size(), 2u);
+  EXPECT_NE(As<pagx::TextureFilter>(div->filters[0]), nullptr);
+  EXPECT_NE(As<pagx::BlendFilter>(div->filters[1]), nullptr);
+}
+
+PAG_TEST(PAGXHTMLImporterTest, SvgFilterRejectsNonFiniteAlphaPrepass) {
+  auto doc = ParseFromString(R"HTML(
+    <html><body style="width:80px;height:80px">
+      <svg style="position:absolute;width:0;height:0"><defs>
+        <filter id="texture-blend">
+          <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3" result="noise"/>
+          <feDisplacementMap in="SourceGraphic" in2="noise" scale="8"
+                             xChannelSelector="R" yChannelSelector="G" result="displaced"/>
+          <feColorMatrix in="displaced" type="matrix"
+                         values="nan 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0" result="alpha"/>
+          <feFlood flood-color="#FF0000" result="flood"/>
+          <feBlend in="flood" in2="displaced" mode="multiply" result="blend"/>
+          <feComposite in="blend" in2="alpha" operator="in" result="out"/>
+        </filter>
+      </defs></svg>
+      <div style="width:68px;height:68px;filter:url(#texture-blend)"></div>
+    </body></html>
+  )HTML");
+  ASSERT_NE(doc, nullptr);
+  auto* div = doc->layers.front()->children.back();
+  EXPECT_TRUE(div->filters.empty());
+  EXPECT_TRUE(HasDiagnosticContaining(doc, "outside the supported set"));
+}
+
+PAG_TEST(PAGXHTMLImporterTest, SvgBlendAtChainHeadRejectsSourceAlphaInput) {
+  auto doc = ParseFromString(R"HTML(
+    <html><body style="width:80px;height:80px">
+      <svg style="position:absolute;width:0;height:0"><defs>
+        <filter id="blend">
+          <feFlood flood-color="#FF0000" result="flood"/>
+          <feBlend in="flood" in2="SourceAlpha" mode="multiply" result="blend"/>
+          <feComposite in="blend" in2="SourceAlpha" operator="in" result="out"/>
+        </filter>
+      </defs></svg>
+      <div style="width:68px;height:68px;filter:url(#blend)"></div>
+    </body></html>
+  )HTML");
+  ASSERT_NE(doc, nullptr);
+  auto* div = doc->layers.front()->children.back();
+  EXPECT_TRUE(div->filters.empty());
+  EXPECT_TRUE(HasDiagnosticContaining(doc, "outside the supported set"));
+}
+
 PAG_TEST_PRIVATE(PAGXHTMLImporterTest, SvgFilterFailedDecodeRollsBackCreatedNodes) {
   auto doc = ParseFromString(R"HTML(
     <html><body style="width:80px;height:80px">

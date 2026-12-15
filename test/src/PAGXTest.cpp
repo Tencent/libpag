@@ -861,11 +861,61 @@ PAGX_TEST(PAGXTest, TextureFilterReportsInvalidNumericParameters) {
       "sizeX=\"nan\" sizeY=\"150\" radius=\"-1\"/></Layer></pagx>");
   ASSERT_TRUE(doc != nullptr);
   EXPECT_EQ(doc->errors.size(), 3u);
+  ASSERT_EQ(doc->diagnostics.size(), 3u);
+  for (size_t i = 0; i < doc->errors.size(); ++i) {
+    EXPECT_EQ(doc->errors[i].rfind("warning: line 1: ", 0), 0u) << doc->errors[i];
+    EXPECT_EQ(doc->diagnostics[i].line, 1);
+    EXPECT_FALSE(doc->diagnostics[i].message.empty());
+  }
   auto* texture = doc->findNode<pagx::TextureFilter>("texture");
   ASSERT_NE(texture, nullptr);
   EXPECT_FLOAT_EQ(texture->sizeX, pagx::Default<pagx::TextureFilter>().sizeX);
   EXPECT_FLOAT_EQ(texture->sizeY, 100.0f);
   EXPECT_FLOAT_EQ(texture->radius, 0.0f);
+}
+
+PAGX_TEST(PAGXTest, TextureFilterChannelWritesClampAndRejectNonFinite) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* texture = doc->makeNode<pagx::TextureFilter>();
+
+  EXPECT_TRUE(pagx::SetNodeChannel(texture, "sizeX", pagx::KeyValue(-10.0f)));
+  EXPECT_FLOAT_EQ(texture->sizeX, 0.0f);
+  EXPECT_TRUE(pagx::SetNodeChannel(texture, "sizeY", pagx::KeyValue(150.0f)));
+  EXPECT_FLOAT_EQ(texture->sizeY, 100.0f);
+
+  texture->radius = 7.0f;
+  EXPECT_FALSE(pagx::SetNodeChannel(texture, "radius", pagx::KeyValue(NAN)));
+  EXPECT_FLOAT_EQ(texture->radius, 7.0f);
+  EXPECT_FALSE(pagx::SetNodeChannel(texture, "radius", pagx::KeyValue(INFINITY)));
+  EXPECT_FLOAT_EQ(texture->radius, 7.0f);
+
+  EXPECT_TRUE(pagx::SetNodeChannel(texture, "radius", pagx::KeyValue(200.0f)));
+  EXPECT_FLOAT_EQ(texture->radius, 100.0f);
+}
+
+PAGX_TEST(PAGXTest, DuplicateIdAcrossResourceAndTextureFilterKeepsTypesSafe) {
+  auto doc = pagx::PAGXImporter::FromXML(
+      "<pagx width=\"100\" height=\"100\">"
+      "<Resources><Image id=\"shared\"/></Resources>"
+      "<Layer><TextureFilter id=\"shared\" sizeX=\"8\" sizeY=\"8\" radius=\"4\"/></Layer>"
+      "</pagx>");
+  ASSERT_NE(doc, nullptr);
+
+  auto* indexed = doc->findNode("shared");
+  ASSERT_NE(indexed, nullptr);
+  EXPECT_EQ(indexed->nodeType(), pagx::NodeType::TextureFilter);
+
+  int imageCount = 0;
+  int textureCount = 0;
+  for (const auto& node : doc->nodes) {
+    imageCount += node->nodeType() == pagx::NodeType::Image ? 1 : 0;
+    textureCount += node->nodeType() == pagx::NodeType::TextureFilter ? 1 : 0;
+  }
+  EXPECT_EQ(imageCount, 1);
+  EXPECT_EQ(textureCount, 1);
+  EXPECT_TRUE(std::any_of(doc->errors.begin(), doc->errors.end(), [](const std::string& error) {
+    return error.find("Duplicate node id 'shared'") != std::string::npos;
+  }));
 }
 
 static std::vector<uint8_t> RenderTextureOrderScene(bool blurFirst) {
@@ -1062,6 +1112,10 @@ CLI_TEST(PAGXTextureFilterCliTest, SeedUsesStrictUnsignedDecimal) {
         std::string(seed) + "\"/></Layer></pagx>");
     ASSERT_NE(doc, nullptr);
     EXPECT_FALSE(doc->errors.empty());
+    EXPECT_EQ(doc->errors.front().rfind("warning: line 1: ", 0), 0u) << doc->errors.front();
+    ASSERT_EQ(doc->diagnostics.size(), 1u);
+    EXPECT_EQ(doc->diagnostics.front().line, 1);
+    EXPECT_NE(doc->diagnostics.front().message.find("seed"), std::string::npos);
     auto* texture = doc->findNode<pagx::TextureFilter>("texture");
     ASSERT_NE(texture, nullptr);
     EXPECT_EQ(texture->seed, 0U);
@@ -1072,6 +1126,7 @@ CLI_TEST(PAGXTextureFilterCliTest, SeedUsesStrictUnsignedDecimal) {
       "seed=\"3599059538\"/></Layer></pagx>");
   ASSERT_NE(valid, nullptr);
   EXPECT_TRUE(valid->errors.empty());
+  EXPECT_TRUE(valid->diagnostics.empty());
   auto* texture = valid->findNode<pagx::TextureFilter>("texture");
   ASSERT_NE(texture, nullptr);
   EXPECT_EQ(texture->seed, 3599059538U);
@@ -8845,6 +8900,36 @@ PAGX_TEST(PAGXTest, ExternalPAGXCompositionLoadFileData) {
   auto tgfxChild = slotTree.get<tgfx::Layer>(externalChild);
   ASSERT_TRUE(tgfxChild != nullptr);
   EXPECT_NEAR(tgfxChild->alpha(), 0.5f, 1.0e-3f);
+}
+
+PAGX_TEST(PAGXTest, ExternalCompositionForwardingPreservesWarningPrefix) {
+  auto doc = pagx::PAGXImporter::FromXML(
+      "<pagx width=\"100\" height=\"100\"><Layer id=\"slot\" composition=\"child.pagx\"/></pagx>");
+  ASSERT_NE(doc, nullptr);
+
+  std::string childXML =
+      "<pagx width=\"50\" height=\"50\">\n"
+      "  <Layer><TextureFilter id=\"texture\" sizeY=\"150\"/></Layer>\n"
+      "</pagx>\n";
+  ASSERT_TRUE(doc->loadFileData("child.pagx", MakePAGXData(childXML)));
+  ASSERT_FALSE(doc->errors.empty());
+  EXPECT_EQ(doc->errors.front().rfind("warning: [child.pagx] line ", 0), 0u) << doc->errors.front();
+  EXPECT_NE(doc->errors.front().find("sizeY was clamped"), std::string::npos)
+      << doc->errors.front();
+
+  auto errorDoc = pagx::PAGXImporter::FromXML(
+      "<pagx width=\"100\" height=\"100\"><Layer id=\"slot\" composition=\"error.pagx\"/></pagx>");
+  ASSERT_NE(errorDoc, nullptr);
+  std::string errorXML =
+      "<pagx width=\"50\" height=\"50\">\n"
+      "  <Layer visible=\"maybe\"/>\n"
+      "</pagx>\n";
+  ASSERT_TRUE(errorDoc->loadFileData("error.pagx", MakePAGXData(errorXML)));
+  ASSERT_FALSE(errorDoc->errors.empty());
+  EXPECT_EQ(errorDoc->errors.front().rfind("[error.pagx] ", 0), 0u) << errorDoc->errors.front();
+  EXPECT_NE(errorDoc->errors.front().find("Invalid value 'maybe' for 'visible' attribute."),
+            std::string::npos)
+      << errorDoc->errors.front();
 }
 
 /**

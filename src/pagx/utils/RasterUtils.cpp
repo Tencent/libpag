@@ -200,11 +200,15 @@ class BackdropSiblingMask {
 // surrounding native content the writer will emit separately.
 struct BackdropCompositeDrawer {
   const std::shared_ptr<tgfx::Layer>& root;
-  const tgfx::Rect& globalBounds;
+  const tgfx::Rect& surfaceBounds;
+  const tgfx::Rect& clipBounds;
+
   bool operator()(tgfx::Canvas* canvas) const {
-    canvas->translate(-globalBounds.left, -globalBounds.top);
-    canvas->clipRect(globalBounds);
+    canvas->save();
+    canvas->translate(-surfaceBounds.left, -surfaceBounds.top);
+    canvas->clipRect(clipBounds);
     root->draw(canvas);
+    canvas->restore();
     return true;
   }
 };
@@ -350,7 +354,8 @@ std::shared_ptr<tgfx::Data> RenderMaskedLayer(GPUContext* gpu,
 
 std::shared_ptr<tgfx::Data> RenderLayerCompositeWithBackdrop(
     GPUContext* gpu, const std::shared_ptr<tgfx::Layer>& root,
-    const std::shared_ptr<tgfx::Layer>& targetLayer, const tgfx::Rect& bounds, float pixelScale) {
+    const std::shared_ptr<tgfx::Layer>& targetLayer, const tgfx::Rect& bounds,
+    const tgfx::Rect& clipBounds, float pixelScale) {
   if (bounds.isEmpty() || bounds.width() <= 0 || bounds.height() <= 0) {
     return nullptr;
   }
@@ -364,8 +369,8 @@ std::shared_ptr<tgfx::Data> RenderLayerCompositeWithBackdrop(
   // only the target plus its true backdrop (pixels drawn before it). Without this guard the
   // surrounding writer would re-emit those siblings on top of the PNG, double-painting them.
   BackdropSiblingMask hideMask(root, targetLayer);
-  auto result =
-      RenderToPNG(context, width, height, pixelScale, BackdropCompositeDrawer{root, bounds});
+  auto result = RenderToPNG(context, width, height, pixelScale,
+                            BackdropCompositeDrawer{root, bounds, clipBounds});
   gpu->unlock();
   return result;
 }

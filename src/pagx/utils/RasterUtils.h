@@ -149,18 +149,20 @@ std::shared_ptr<tgfx::Data> RenderMaskedLayer(GPUContext* gpu,
                                               ExternalMaskMode externalMaskMode);
 
 /**
- * Rasterizes the full scene rooted at `root`, clipped to the global bounds of `targetLayer`, to
+ * Rasterizes the full scene rooted at `root`, clipped to `clipBounds` and placed at `bounds`, to
  * a PNG-encoded Data object. Unlike RenderMaskedLayer (which draws only the target against an
  * empty canvas), this renders every layer from `root` downward so that backdrop pixels
  * participate in the composite. Use when the target layer's visual result depends on pixels
  * drawn below it — e.g. a non-Normal `Layer.blendMode` that must blend against the backdrop.
- * `bounds` must already be aligned to integer logical pixels. `pixelScale` controls the output
- * pixel density (see RenderMaskedLayer).
+ * `bounds` must already be aligned to integer logical pixels; `clipBounds` is the exact scene-space
+ * clip (normally the unrounded bounds that `bounds` was rounded out from), so the padding introduced
+ * by integer alignment stays transparent instead of re-compositing the backdrop.
  * Returns nullptr if the target has zero bounds or rasterization fails.
  */
 std::shared_ptr<tgfx::Data> RenderLayerCompositeWithBackdrop(
     GPUContext* gpu, const std::shared_ptr<tgfx::Layer>& root,
-    const std::shared_ptr<tgfx::Layer>& targetLayer, const tgfx::Rect& bounds, float pixelScale);
+    const std::shared_ptr<tgfx::Layer>& targetLayer, const tgfx::Rect& bounds,
+    const tgfx::Rect& clipBounds, float pixelScale);
 
 /**
  * Rasterizes a tiled ImagePattern fill to a PNG-encoded Data object. `width`/`height` describe

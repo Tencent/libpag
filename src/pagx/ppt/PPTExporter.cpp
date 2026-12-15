@@ -693,11 +693,12 @@ bool PPTWriter::rasterizeLayerAsPicture(XMLBuilder& out, const Layer* layer,
   }
   // RasterUtils allocates ceil(bounds * rasterScale) pixels. Keep the picture frame on the same
   // integer logical bounds so the consumer does not resample the PNG across a fractional edge.
+  auto clipBounds = bounds;
   bounds.roundOut();
 
   auto pixelScale = _rasterScale;
   auto pngData = withBackdrop ? RenderLayerCompositeWithBackdrop(&_gpu, buildResult.root, tgfxLayer,
-                                                                 bounds, pixelScale)
+                                                                 bounds, clipBounds, pixelScale)
                               : RenderMaskedLayer(&_gpu, buildResult.root, tgfxLayer,
                                                   buildResult.root.get(), bounds, pixelScale);
   if (!pngData) {

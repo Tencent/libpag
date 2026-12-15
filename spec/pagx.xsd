@@ -921,7 +921,7 @@
       </xs:simpleType>
     </xs:attribute>
     <xs:attribute name="seed" type="xs:unsignedInt" default="0"/>
-    <xs:attribute name="clipToShape" type="xs:boolean" default="false"/>
+    <xs:attribute name="clipToShape" type="BoolType" default="false"/>
   </xs:complexType>
 
   <!-- ========================= VectorElement Group ========================= -->

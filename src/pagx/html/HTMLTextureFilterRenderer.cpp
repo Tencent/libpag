@@ -54,6 +54,9 @@ class RuntimeLayerStateGuard {
   }
 
   ~RuntimeLayerStateGuard() {
+    if (_clearedScrollRect) {
+      _layer->setScrollRect(_scrollRect);
+    }
     _layer->setMatrix3D(_matrix);
     _layer->setAlpha(_alpha);
     _layer->setBlendMode(_blendMode);
@@ -68,6 +71,11 @@ class RuntimeLayerStateGuard {
   }
 
   void prepareForMaskRender() {
+    _scrollRect = _layer->scrollRect();
+    if (!_scrollRect.isEmpty()) {
+      _layer->setScrollRect(tgfx::Rect::MakeEmpty());
+      _clearedScrollRect = true;
+    }
     _layer->setMatrix3D(tgfx::Matrix3D::I());
     _layer->setBlendMode(tgfx::BlendMode::SrcOver);
     _layer->setVisible(true);
@@ -79,6 +87,8 @@ class RuntimeLayerStateGuard {
   float _alpha = 1.0f;
   tgfx::BlendMode _blendMode = tgfx::BlendMode::SrcOver;
   bool _visible = true;
+  tgfx::Rect _scrollRect = {};
+  bool _clearedScrollRect = false;
 };
 
 std::string LayerDescription(const Layer* layer) {
@@ -310,6 +320,7 @@ bool PrepareTextureFilterBake(const std::vector<Layer*>& layers, int depth,
     }
     bool isMaskReference = maskReferenceLayers.count(layer) != 0;
     bool layerAllowsBake = allowBake && (!isMaskReference || isMaskCandidate);
+    bool sharedMaskBlocksBake = context->sharedMaskSubtrees.count(layer) != 0;
     bool layerNeedsBackdrop = LayerStylesNeedBackdrop(layer);
     layerNeedsBackdrop |= PrepareTextureFilterBake(
         layer->children, depth + 1, context, maskReferenceLayers, maskBakeCandidates,
@@ -325,11 +336,19 @@ bool PrepareTextureFilterBake(const std::vector<Layer*>& layers, int depth,
     if (layerNeedsBackdrop) {
       backdropSubtrees->insert(layer);
     }
+    if (sharedMaskBlocksBake &&
+        (isMaskCandidate || (layerAllowsBake && HasEffectiveTextureFilter(layer)))) {
+      context->textureFallbackReasons[layer] =
+          "shares a mask layer that cannot be isolated for native rasterization";
+      context->animation.textureBakeBlockedLayers.insert(layer);
+    }
     const bool hasLiveAnimation =
         (isMaskCandidate || (layerAllowsBake && HasEffectiveTextureFilter(layer))) &&
         LayerNeedsLiveAnimation(layer, *context, !isMaskCandidate);
     if (isMaskCandidate) {
-      if (!layerNeedsBackdrop) {
+      if (sharedMaskBlocksBake) {
+        // The shared-mask fallback reason and bake block were recorded above.
+      } else if (!layerNeedsBackdrop) {
         if (hasLiveAnimation) {
           context->textureFallbackReasons[layer] =
               "contains an animation that cannot survive mask rasterization";
@@ -341,7 +360,9 @@ bool PrepareTextureFilterBake(const std::vector<Layer*>& layers, int depth,
         backdropFallbacks->push_back(layer);
       }
     } else if (layerAllowsBake && HasEffectiveTextureFilter(layer)) {
-      if (!layerNeedsBackdrop) {
+      if (sharedMaskBlocksBake) {
+        // The shared-mask fallback reason and bake block were recorded above.
+      } else if (!layerNeedsBackdrop) {
         if (hasLiveAnimation) {
           context->textureFallbackReasons[layer] =
               "contains an animation that cannot survive layer rasterization";

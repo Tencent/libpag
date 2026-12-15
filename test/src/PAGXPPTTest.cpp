@@ -5099,6 +5099,12 @@ PAGX_TEST(PAGXPPTTest, TextureFilterAlwaysUsesRasterFallback) {
   ASSERT_NE(data, nullptr);
   std::string bytes(reinterpret_cast<const char*>(data->bytes()), data->size());
   EXPECT_NE(bytes.find("ppt/media/image1.png"), std::string::npos);
+
+  options.bakeUnsupported = false;
+  data = pagx::PPTExporter::ToData({doc.get()}, options);
+  ASSERT_NE(data, nullptr);
+  bytes.assign(reinterpret_cast<const char*>(data->bytes()), data->size());
+  EXPECT_NE(bytes.find("ppt/media/image1.png"), std::string::npos);
 }
 
 PAGX_TEST(PAGXPPTTest, IdentityTextureFilterDoesNotRasterize) {
@@ -5116,10 +5122,25 @@ PAGX_TEST(PAGXPPTTest, IdentityTextureFilterDoesNotRasterize) {
   EXPECT_FALSE(features.hasTextureFilter);
   EXPECT_FALSE(features.needsRasterization(false));
 
+  pagx::PPTExportOptions options;
+  options.bakeUnsupported = false;
+  auto identityData = pagx::PPTExporter::ToData({doc.get()}, options);
+  ASSERT_NE(identityData, nullptr);
+  std::unordered_map<std::string, std::string> identityEntries;
+  std::string error;
+  ASSERT_TRUE(ExtractZipEntries(identityData.get(), &identityEntries, &error)) << error;
+  EXPECT_TRUE(identityEntries.find("ppt/media/image1.png") == identityEntries.end());
+
   fixture.texture->sizeX = 18;
   features = pagx::ProbeLayerFeatures(fixture.layer);
   EXPECT_TRUE(features.hasTextureFilter);
   EXPECT_TRUE(features.needsRasterization(false));
+
+  auto texturedData = pagx::PPTExporter::ToData({doc.get()}, options);
+  ASSERT_NE(texturedData, nullptr);
+  std::unordered_map<std::string, std::string> texturedEntries;
+  ASSERT_TRUE(ExtractZipEntries(texturedData.get(), &texturedEntries, &error)) << error;
+  EXPECT_TRUE(texturedEntries.find("ppt/media/image1.png") != texturedEntries.end());
 }
 
 PAGX_TEST(PAGXPPTTest, ExportOptionsUseDeclaredStructSize) {

@@ -145,7 +145,10 @@ void WriteFilterFloodId(FilterPipelineState& state, const LayerFilter* filter) {
   // Colour channels animate flood-color on this element; the surrounding geometry is static.
   auto floodIt = state.context->animation.filterFloodIds.find(filter);
   if (floodIt != state.context->animation.filterFloodIds.end()) {
-    state.defs->addAttr("id", floodIt->second);
+    auto floodId = state.context->claimAnimatedDomId({filter});
+    if (!floodId.empty()) {
+      state.defs->addAttr("id", floodId);
+    }
   }
 }
 
@@ -420,16 +423,11 @@ bool HTMLWriter::NeedsSVGFilter(const std::vector<LayerFilter*>& filters) {
 }
 
 HTMLWriter::LayerFilterPlan HTMLWriter::buildFilterPlan(const std::vector<LayerFilter*>& filters,
-                                                        const Layer* layer, bool containsTexture) {
+                                                        const Layer* layer,
+                                                        bool hasEffectiveTexture) {
   LayerFilterPlan plan = {};
   plan.signature = "chain:";
   for (auto* filter : filters) {
-    if (filter != nullptr &&
-        _ctx->animation.filterFloodIds.find(filter) != _ctx->animation.filterFloodIds.end()) {
-      // An animated flood id is part of the definition's observable identity. Reusing a def with
-      // identical parameters would merge two independent feFlood animation targets.
-      plan.cacheable = false;
-    }
     plan.signature += std::to_string(static_cast<int>(filter->nodeType())) + ":";
     switch (filter->nodeType()) {
       case NodeType::BlurFilter: {
@@ -479,15 +477,35 @@ HTMLWriter::LayerFilterPlan HTMLWriter::buildFilterPlan(const std::vector<LayerF
       default:
         break;
     }
+    auto floodIt = _ctx->animation.filterFloodIds.find(filter);
+    if (floodIt != _ctx->animation.filterFloodIds.end()) {
+      // The flood id and mount scope are part of the filter's observable identity. Keying them
+      // lets repeated instances of the same node share one animation target while distinct
+      // animated filters never collapse into the same <feFlood>.
+      plan.signature += "@" + floodIt->second + ":" + std::to_string(_ctx->animation.scope);
+    }
     plan.signature += "|";
   }
 
   plan.layoutBounds = layer->layoutBounds();
-  plan.useRuntimeBounds = containsTexture && plan.textureMargin > 0.0f;
+  // Identity TextureFilters have no visual effect, so keep the legacy percentage region instead of
+  // tightening the chain to the static content bounds.
+  plan.useRuntimeBounds = hasEffectiveTexture;
   if (plan.useRuntimeBounds) {
     auto runtimeLayer = ensureBuildResult().getLayer(layer);
     if (runtimeLayer != nullptr) {
       plan.runtimeBounds = runtimeLayer->getBounds(runtimeLayer.get());
+      // The filter is applied to the layer div, whose contents are shifted by both the Repeater
+      // origin adjustment and scrollRect's (-x, -y) viewport translation.
+      float offsetX = _ctx->repeaterOriginOffsetX;
+      float offsetY = _ctx->repeaterOriginOffsetY;
+      if (layer->hasScrollRect) {
+        offsetX += layer->scrollRect.x;
+        offsetY += layer->scrollRect.y;
+      }
+      if (!FloatNearlyZero(offsetX) || !FloatNearlyZero(offsetY)) {
+        plan.runtimeBounds.offset(-offsetX, -offsetY);
+      }
     }
     if (!plan.runtimeBounds.isEmpty()) {
       plan.signature += "bounds:" + FloatToString(plan.runtimeBounds.left) + "," +
@@ -537,11 +555,9 @@ std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters
   if (filters.empty()) {
     return {};
   }
-  bool containsTexture = false;
   bool containsEffectiveTexture = false;
   for (const auto* filter : filters) {
     if (filter != nullptr && filter->nodeType() == NodeType::TextureFilter) {
-      containsTexture = true;
       auto* texture = static_cast<const TextureFilter*>(filter);
       containsEffectiveTexture |=
           !IsTextureFilterIdentity(texture->sizeX, texture->sizeY, texture->radius);
@@ -580,7 +596,7 @@ std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters
     return css;
   }
 
-  auto plan = buildFilterPlan(filters, layer, containsTexture);
+  auto plan = buildFilterPlan(filters, layer, containsEffectiveTexture);
   if (plan.cacheable) {
     auto cachedId = lookupFilterId(plan.signature);
     if (!cachedId.empty()) {

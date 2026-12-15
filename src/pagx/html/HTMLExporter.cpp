@@ -24,6 +24,8 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include "pagx/html/HTMLAnimationWriter.h"
 #include "pagx/html/HTMLBuilder.h"
 #include "pagx/html/HTMLStyleExtractor.h"
@@ -32,6 +34,7 @@
 #if defined(PAG_BUILD_HTML) || defined(PAG_BUILD_PPT)
 #include "pagx/utils/MemZipWriter.h"
 #endif
+#include "pagx/nodes/Composition.h"
 #include "pagx/nodes/Font.h"
 #include "pagx/utils/ExporterUtils.h"
 #include "pagx/utils/OutputView.h"
@@ -258,6 +261,76 @@ static std::string WrapAsHTMLDocument(const std::string& fragment, float width, 
 
 namespace {
 
+void CountMaskReferences(const Layer* layer, std::unordered_map<const Layer*, int>* counts,
+                         std::unordered_set<const Composition*>* activeCompositions, int depth) {
+  if (layer == nullptr || depth >= HTMLWriterContext::MAX_RECURSION_DEPTH) {
+    return;
+  }
+  if (layer->mask != nullptr) {
+    (*counts)[layer->mask]++;
+  }
+  for (const auto* child : layer->children) {
+    CountMaskReferences(child, counts, activeCompositions, depth + 1);
+  }
+  auto* composition = layer->composition;
+  if (composition != nullptr && activeCompositions->insert(composition).second) {
+    for (const auto* compLayer : composition->layers) {
+      CountMaskReferences(compLayer, counts, activeCompositions, depth + 1);
+    }
+    activeCompositions->erase(composition);
+  }
+}
+
+bool MarkSharedMaskSubtrees(const Layer* layer,
+                            const std::unordered_set<const Layer*>& sharedMaskLayers,
+                            std::unordered_set<const Layer*>* sharedMaskSubtrees,
+                            std::unordered_set<const Composition*>* activeCompositions, int depth) {
+  if (layer == nullptr || depth >= HTMLWriterContext::MAX_RECURSION_DEPTH) {
+    return false;
+  }
+  bool containsSharedMask = layer->mask != nullptr && sharedMaskLayers.count(layer->mask) != 0;
+  for (const auto* child : layer->children) {
+    containsSharedMask |= MarkSharedMaskSubtrees(child, sharedMaskLayers, sharedMaskSubtrees,
+                                                 activeCompositions, depth + 1);
+  }
+  auto* composition = layer->composition;
+  if (composition != nullptr && activeCompositions->insert(composition).second) {
+    for (const auto* compLayer : composition->layers) {
+      containsSharedMask |= MarkSharedMaskSubtrees(compLayer, sharedMaskLayers, sharedMaskSubtrees,
+                                                   activeCompositions, depth + 1);
+    }
+    activeCompositions->erase(composition);
+  }
+  if (containsSharedMask) {
+    sharedMaskSubtrees->insert(layer);
+  }
+  return containsSharedMask;
+}
+
+void CollectSharedMaskBakeScopes(const PAGXDocument& document, HTMLWriterContext* ctx) {
+  if (ctx == nullptr) {
+    return;
+  }
+  std::unordered_map<const Layer*, int> counts = {};
+  std::unordered_set<const Composition*> activeCompositions = {};
+  for (const auto* layer : document.layers) {
+    CountMaskReferences(layer, &counts, &activeCompositions, 0);
+  }
+  for (const auto& entry : counts) {
+    if (entry.second > 1) {
+      ctx->sharedMaskLayers.insert(entry.first);
+    }
+  }
+  if (ctx->sharedMaskLayers.empty()) {
+    return;
+  }
+  activeCompositions.clear();
+  for (const auto* layer : document.layers) {
+    MarkSharedMaskSubtrees(layer, ctx->sharedMaskLayers, &ctx->sharedMaskSubtrees,
+                           &activeCompositions, 0);
+  }
+}
+
 std::string BuildHTML(PAGXDocument& doc, HTMLOutputMode mode, const HTMLExporter::Options& options,
                       bool bakeUnsupported, HTMLWriterContext& ctx, bool exportAnimations,
                       std::string* errorMsg = nullptr) {
@@ -313,6 +386,7 @@ std::string BuildHTML(PAGXDocument& doc, HTMLOutputMode mode, const HTMLExporter
   }
 
   CollectMaskReferenceLayers(doc, &ctx.maskReferenceLayers);
+  CollectSharedMaskBakeScopes(doc, &ctx);
   if (bakeUnsupported) {
     HTMLTextureFilterRenderer::RenderAll(doc, &ctx, ctx.rasterScale, &ctx.bakedTextureLayers);
   }

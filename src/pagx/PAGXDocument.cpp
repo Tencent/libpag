@@ -199,8 +199,14 @@ static bool LoadExternalComposition(PAGXDocument* root, PAGXDocument* document, 
   if (externalDoc == nullptr) {
     return false;
   }
+  static constexpr char kWarningPrefix[] = "warning: ";
   for (const auto& error : externalDoc->errors) {
-    document->errors.push_back("[" + filePath + "] " + error);
+    if (error.compare(0, sizeof(kWarningPrefix) - 1, kWarningPrefix) == 0) {
+      document->errors.push_back("warning: [" + filePath + "] " +
+                                 error.substr(sizeof(kWarningPrefix) - 1));
+    } else {
+      document->errors.push_back("[" + filePath + "] " + error);
+    }
   }
   for (const auto& node : externalDoc->nodes) {
     if (node->nodeType() == NodeType::Layer) {

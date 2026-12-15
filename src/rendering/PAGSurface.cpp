@@ -42,9 +42,13 @@ static void SubmitRecording(tgfx::Context* context, std::unique_ptr<tgfx::Record
   // PAG's public BackendSemaphore currently exposes only OpenGL sync objects. Request a native
   // signal only on OpenGL so backends that PAG cannot forward or release do not transfer ownership
   // of an unreachable native semaphore.
-  auto* requestedSemaphore =
-      signalSemaphore != nullptr && context->backend() == tgfx::Backend::OpenGL ? &semaphore
-                                                                                : nullptr;
+  bool canSignalNative = context->backend() == tgfx::Backend::OpenGL;
+#ifdef PAG_BUILD_FOR_WEB
+  // WebGL reports Backend::OpenGL but runs on Emscripten's single global GL context, where a native
+  // GL sync object has no consumer.
+  canSignalNative = false;
+#endif
+  auto* requestedSemaphore = signalSemaphore != nullptr && canSignalNative ? &semaphore : nullptr;
   auto submitted = context->submit(std::move(recording), false, requestedSemaphore);
   if (requestedSemaphore == nullptr || !submitted) {
     return;

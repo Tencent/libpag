@@ -63,10 +63,20 @@ struct SVGTextureFilterAttributes {
   bool clipToShape = false;
 };
 
+enum class SVGTextureFilterWarningSource {
+  Noise,
+  Displacement,
+};
+
+struct SVGTextureFilterWarning {
+  SVGTextureFilterWarningSource source = SVGTextureFilterWarningSource::Noise;
+  std::string message = {};
+};
+
 struct SVGTextureFilterParseResult {
   bool matched = false;
   SVGTextureFilterParams params = {};
-  std::vector<std::string> warnings = {};
+  std::vector<SVGTextureFilterWarning> warnings = {};
 };
 
 /**
@@ -94,8 +104,9 @@ SVGTextureFilterParseResult ParseSVGTextureFilterAttributes(
     const SVGTextureFilterAttributes& attributes);
 
 /**
- * Returns true when a filter primitive is exactly one feComponentTransfer containing only
- * `<feFuncA type="identity"/>`.
+ * Returns true when a feComponentTransfer leaves every channel unchanged. Missing channel entries
+ * and an omitted `type` are identity per SVG, while any non-identity transfer function rejects the
+ * primitive.
  */
 bool IsIdentityAlphaTransfer(const std::shared_ptr<DOMNode>& node);
 

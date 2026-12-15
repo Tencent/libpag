@@ -58,6 +58,11 @@ std::string Trim(std::string value) {
   return value.substr(first, last - first);
 }
 
+void AppendWarning(SVGTextureFilterParseResult* result, SVGTextureFilterWarningSource source,
+                   const std::string& message) {
+  result->warnings.push_back({source, message});
+}
+
 // The generic SVG float-list parser is a tolerant scanner. Texture round-trip attributes use this
 // variant so malformed tails and surplus values cannot silently change the represented filter.
 bool ParseStrictFiniteFloatList(const std::string& text, size_t minCount, size_t maxCount,
@@ -196,7 +201,8 @@ SVGTextureFilterParseResult ParseSVGTextureFilterAttributes(
   if (!ParseStrictFiniteFloatList(attributes.baseFrequency, 1, 2, &frequency) ||
       !IsFiniteNonNegative(frequency[0]) ||
       (frequency.size() > 1 && !IsFiniteNonNegative(frequency[1]))) {
-    result.warnings.push_back(
+    AppendWarning(
+        &result, SVGTextureFilterWarningSource::Noise,
         "TextureFilter baseFrequency must contain one or two finite non-negative numbers; "
         "filter ignored.");
     return result;
@@ -209,12 +215,13 @@ SVGTextureFilterParseResult ParseSVGTextureFilterAttributes(
   if (!sizeXText.empty()) {
     float metadataSizeX = 0;
     if (!ParseFiniteFloat(sizeXText, &metadataSizeX)) {
-      result.warnings.push_back(
-          "TextureFilter data-pagx-size-x must be a finite number; metadata ignored.");
+      AppendWarning(&result, SVGTextureFilterWarningSource::Noise,
+                    "TextureFilter data-pagx-size-x must be a finite number; metadata ignored.");
     } else {
       if (!TextureValuesMatch(metadataSizeX, sizeX)) {
-        result.warnings.push_back(
-            "TextureFilter data-pagx-size-x overrides a different baseFrequency-derived size.");
+        AppendWarning(&result, SVGTextureFilterWarningSource::Noise,
+                      "TextureFilter data-pagx-size-x overrides a different "
+                      "baseFrequency-derived size.");
       }
       sizeX = metadataSizeX;
     }
@@ -222,12 +229,13 @@ SVGTextureFilterParseResult ParseSVGTextureFilterAttributes(
   if (!sizeYText.empty()) {
     float metadataSizeY = 0;
     if (!ParseFiniteFloat(sizeYText, &metadataSizeY)) {
-      result.warnings.push_back(
-          "TextureFilter data-pagx-size-y must be a finite number; metadata ignored.");
+      AppendWarning(&result, SVGTextureFilterWarningSource::Noise,
+                    "TextureFilter data-pagx-size-y must be a finite number; metadata ignored.");
     } else {
       if (!TextureValuesMatch(metadataSizeY, sizeY)) {
-        result.warnings.push_back(
-            "TextureFilter data-pagx-size-y overrides a different baseFrequency-derived size.");
+        AppendWarning(&result, SVGTextureFilterWarningSource::Noise,
+                      "TextureFilter data-pagx-size-y overrides a different "
+                      "baseFrequency-derived size.");
       }
       sizeY = metadataSizeY;
     }
@@ -236,8 +244,8 @@ SVGTextureFilterParseResult ParseSVGTextureFilterAttributes(
   float scale = 0.0f;
   auto scaleText = Trim(attributes.displacementScale);
   if (!scaleText.empty() && !ParseFiniteFloat(scaleText, &scale)) {
-    result.warnings.push_back(
-        "TextureFilter displacement scale must be a finite number; filter ignored.");
+    AppendWarning(&result, SVGTextureFilterWarningSource::Displacement,
+                  "TextureFilter displacement scale must be a finite number; filter ignored.");
     return result;
   }
   auto radius = std::fabs(scale) * 0.5f;
@@ -245,27 +253,37 @@ SVGTextureFilterParseResult ParseSVGTextureFilterAttributes(
   if (!radiusText.empty()) {
     float metadataRadius = 0;
     if (!ParseFiniteFloat(radiusText, &metadataRadius)) {
-      result.warnings.push_back(
-          "TextureFilter data-pagx-radius must be a finite number; metadata ignored.");
+      AppendWarning(&result, SVGTextureFilterWarningSource::Noise,
+                    "TextureFilter data-pagx-radius must be a finite number; metadata ignored.");
     } else {
       // A zero size forces the exported displacement scale to zero, so the standard attributes
       // cannot carry the authored radius of an identity Texture. Metadata owns that radius.
       bool radiusIsIdentityEncoded = (sizeX <= 0.0f || sizeY <= 0.0f) && scale == 0.0f;
       if (!radiusIsIdentityEncoded && !TextureValuesMatch(metadataRadius, radius)) {
-        result.warnings.push_back(
-            "TextureFilter data-pagx-radius overrides a different displacement-scale radius.");
+        AppendWarning(&result, SVGTextureFilterWarningSource::Noise,
+                      "TextureFilter data-pagx-radius overrides a different "
+                      "displacement-scale radius.");
       }
       radius = metadataRadius;
     }
   }
-  if (!std::isfinite(sizeX) || !std::isfinite(sizeY) || !std::isfinite(radius)) {
-    result.warnings.push_back("TextureFilter parameters overflow float range; filter ignored.");
+  if (!std::isfinite(sizeX) || !std::isfinite(sizeY)) {
+    AppendWarning(&result, SVGTextureFilterWarningSource::Noise,
+                  "TextureFilter parameters overflow float range; filter ignored.");
+    return result;
+  }
+  if (!std::isfinite(radius)) {
+    AppendWarning(&result, SVGTextureFilterWarningSource::Displacement,
+                  "TextureFilter parameters overflow float range; filter ignored.");
     return result;
   }
   auto validation = ValidateTextureFilterParams(sizeX, sizeY, radius);
   if (validation.sizeXClamped || validation.sizeYClamped || validation.radiusClamped) {
-    result.warnings.push_back(
-        "TextureFilter parameters were clamped to the supported [0,100] range.");
+    auto source = (validation.sizeXClamped || validation.sizeYClamped || radiusText.empty())
+                      ? SVGTextureFilterWarningSource::Noise
+                      : SVGTextureFilterWarningSource::Displacement;
+    AppendWarning(&result, source,
+                  "TextureFilter parameters were clamped to the supported [0,100] range.");
   }
   result.params.sizeX = validation.params.sizeX;
   result.params.sizeY = validation.params.sizeY;
@@ -276,11 +294,22 @@ SVGTextureFilterParseResult ParseSVGTextureFilterAttributes(
                                         ? 2.0f * validation.params.radius
                                         : 0.0f;
 
-  auto originalSeed = attributes.metadataSeed;
-  auto seedText = originalSeed.empty() ? attributes.seed : originalSeed;
   uint32_t seed = 0;
-  if (!seedText.empty() && !ParseTextureSeed(seedText, &seed)) {
-    result.warnings.push_back("invalid Texture seed '" + seedText + "'; using 0.");
+  if (!attributes.metadataSeed.empty()) {
+    if (!ParseTextureSeed(attributes.metadataSeed, &seed)) {
+      if (!attributes.seed.empty() && ParseTextureSeed(attributes.seed, &seed)) {
+        AppendWarning(&result, SVGTextureFilterWarningSource::Noise,
+                      "invalid Texture seed metadata '" + attributes.metadataSeed +
+                          "'; using standard seed.");
+      } else {
+        AppendWarning(&result, SVGTextureFilterWarningSource::Noise,
+                      "invalid Texture seed '" + attributes.metadataSeed + "'; using 0.");
+        seed = 0;
+      }
+    }
+  } else if (!attributes.seed.empty() && !ParseTextureSeed(attributes.seed, &seed)) {
+    AppendWarning(&result, SVGTextureFilterWarningSource::Noise,
+                  "invalid Texture seed '" + attributes.seed + "'; using 0.");
     seed = 0;
   }
   result.params.seed = seed;
@@ -294,17 +323,16 @@ bool IsIdentityAlphaTransfer(const std::shared_ptr<DOMNode>& node) {
   if (!node || node->name != "feComponentTransfer") {
     return false;
   }
-  auto child = node->getFirstChild();
-  if (!child || child->name != "feFuncA") {
-    return false;
-  }
-  auto* type = child->findAttribute("type");
-  if (type == nullptr || Trim(*type) != "identity") {
-    return false;
-  }
-  for (auto sibling = child->getNextSibling(); sibling != nullptr;
-       sibling = sibling->getNextSibling()) {
-    if (sibling->type == DOMNodeType::Element) {
+  for (auto child = node->getFirstChild(); child != nullptr; child = child->getNextSibling()) {
+    if (child->type != DOMNodeType::Element) {
+      continue;
+    }
+    if (child->name != "feFuncR" && child->name != "feFuncG" && child->name != "feFuncB" &&
+        child->name != "feFuncA") {
+      continue;
+    }
+    auto* type = child->findAttribute("type");
+    if (type != nullptr && Trim(*type) != "identity") {
       return false;
     }
   }

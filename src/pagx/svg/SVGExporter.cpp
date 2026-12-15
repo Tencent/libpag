@@ -436,6 +436,8 @@ class SVGWriter {
   const LayerBuildResult& ensureBuildResult();
 
   bool rasterizeLayerAsImage(SVGBuilder& out, const Layer* layer);
+  bool renderLayerAsImage(const Layer* layer, ExternalMaskMode maskMode, tgfx::Rect* bounds,
+                          std::string* href);
 
   struct AccumulatedGeometry {
     const Element* element = nullptr;
@@ -540,7 +542,8 @@ class SVGWriter {
                       ShadowAggregate& agg);
   void writeShadowMerge(const ShadowAggregate& agg, const std::string& currentSource);
   std::string writeFilterAndStyleDefs(const std::vector<LayerFilter*>& filters,
-                                      const std::vector<LayerStyle*>& styles, const Layer* layer);
+                                      const std::vector<LayerStyle*>& styles, const Layer* layer,
+                                      bool applyScrollRect);
 
   // Mask / clip-path defs
   using ContentWriter = void (SVGWriter::*)(SVGBuilder&, const Layer*);
@@ -568,16 +571,17 @@ class SVGWriter {
   // layers are emitted separately after closeElementStart() in writeLayer.
   // Used for the no-mask path that emits a single <g>; with a mask the writer
   // splits attributes across an outer/inner pair via the helpers below.
-  void writeLayerGroupAttributes(SVGBuilder& out, const Layer* layer);
+  void writeLayerGroupAttributes(SVGBuilder& out, const Layer* layer, const std::string& filterId);
   // Outer-<g> attributes (no transform). These are interpreted in the layer's
   // *parent* coordinate space — crucial for mask/clip-path so the mask
   // userSpaceOnUse coordinates land in the same space tgfx evaluates the
   // mask in (Layer::getMaskData uses mask->getRelativeMatrix3D(owner), which
   // resolves to the parent space when mask and owner share a parent).
   void writeLayerOuterAttributes(SVGBuilder& out, const Layer* layer);
-  // Inner-<g> attributes (transform + scrollRect clip). Applied below the
-  // outer <g> so the layer's own transform never reinterprets the mask.
-  void writeLayerInnerAttributes(SVGBuilder& out, const Layer* layer);
+  // Inner-<g> attributes (transform + filter + scrollRect clip). Applied below the outer <g> so
+  // the layer's own transform never reinterprets the mask, and so userSpaceOnUse filter bounds
+  // stay in the same local space as the content.
+  void writeLayerInnerAttributes(SVGBuilder& out, const Layer* layer, const std::string& filterId);
   // Emits contents + composition layers + child layers. Used both for the
   // needs-group path (inside the <g>) and for the bare-through path.
   void writeLayerBody(SVGBuilder& out, const Layer* layer, float perChildAlpha = 1.0f);
@@ -1724,7 +1728,7 @@ void SVGWriter::writeShadowMerge(const ShadowAggregate& agg, const std::string& 
 
 std::string SVGWriter::writeFilterAndStyleDefs(const std::vector<LayerFilter*>& filters,
                                                const std::vector<LayerStyle*>& styles,
-                                               const Layer* layer) {
+                                               const Layer* layer, bool applyScrollRect) {
   if (filters.empty() && styles.empty()) {
     return {};
   }
@@ -1758,7 +1762,6 @@ std::string SVGWriter::writeFilterAndStyleDefs(const std::vector<LayerFilter*>& 
   float marginBottom = 0;
   constexpr float BLUR_MULTIPLIER = 3.0f;
 
-  float textureMargin = 0.0f;
   bool hasEffectiveTexture = false;
   for (const auto* filter : filters) {
     switch (filter->nodeType()) {
@@ -1784,7 +1787,6 @@ std::string SVGWriter::writeFilterAndStyleDefs(const std::vector<LayerFilter*>& 
       }
       case NodeType::TextureFilter: {
         auto texture = static_cast<const TextureFilter*>(filter);
-        textureMargin += TextureFilterOutset(texture);
         hasEffectiveTexture |=
             !IsTextureFilterIdentity(texture->sizeX, texture->sizeY, texture->radius);
         break;
@@ -1822,19 +1824,24 @@ std::string SVGWriter::writeFilterAndStyleDefs(const std::vector<LayerFilter*>& 
   _defs->openElement("filter");
   _defs->addAttribute("id", filterId);
   tgfx::Rect textureBounds = {};
-  if (textureMargin > 0.0f) {
+  if (hasEffectiveTexture && layer != nullptr) {
     auto runtimeLayer = ensureBuildResult().getLayer(layer);
     if (runtimeLayer != nullptr) {
       textureBounds = runtimeLayer->getBounds(runtimeLayer.get());
+      if (applyScrollRect && layer->hasScrollRect) {
+        // The SVG scrollRect wrapper shifts content to (-scrollRect.x, -scrollRect.y) before the
+        // filter is applied, so the userSpaceOnUse region must use the same local origin.
+        textureBounds.offset(-layer->scrollRect.x, -layer->scrollRect.y);
+      }
     }
   }
   if (!textureBounds.isEmpty()) {
     // Absolute bounds keep displacement in local units even when layout and artwork sizes differ.
     _defs->addAttribute("filterUnits", "userSpaceOnUse");
-    _defs->addAttribute("x", textureBounds.left);
-    _defs->addAttribute("y", textureBounds.top);
-    _defs->addAttribute("width", textureBounds.width());
-    _defs->addAttribute("height", textureBounds.height());
+    _defs->addRequiredAttribute("x", textureBounds.left);
+    _defs->addRequiredAttribute("y", textureBounds.top);
+    _defs->addRequiredAttribute("width", textureBounds.width());
+    _defs->addRequiredAttribute("height", textureBounds.height());
   } else {
     _defs->addAttribute("x", "-" + FloatToString(pctLeft) + "%");
     _defs->addAttribute("y", "-" + FloatToString(pctTop) + "%");
@@ -1883,6 +1890,13 @@ std::string SVGWriter::writeMaskOrClipDef(const Layer* maskLayer, MaskType maskT
   if (cached != _context->emittedMaskDefs.end()) {
     return cached->second;
   }
+  auto features = ProbeLayerFeaturesForSVG(maskLayer);
+  tgfx::Rect bakedBounds = {};
+  std::string bakedHref;
+  bool baked = false;
+  if (!isClipPath && _bakeUnsupported && features.needsRasterization()) {
+    baked = renderLayerAsImage(maskLayer, ExternalMaskMode::Release, &bakedBounds, &bakedHref);
+  }
   // When `maskLayer->id` is non-empty, the same layer used under multiple MaskType values
   // would otherwise produce colliding def ids (e.g. one `<mask id="m">` and one
   // `<clipPath id="m">`). Suffix the layer id with a MaskType-specific tag so each
@@ -1905,18 +1919,41 @@ std::string SVGWriter::writeMaskOrClipDef(const Layer* maskLayer, MaskType maskT
         break;
     }
   }
-  SVGBuilder paintDefs(true, _indentSpaces);
   _defs->openElement(tag);
   _defs->addAttribute("id", defId);
+  if (baked) {
+    _defs->addAttribute("maskUnits", "userSpaceOnUse");
+    _defs->addRequiredAttribute("x", bakedBounds.left);
+    _defs->addRequiredAttribute("y", bakedBounds.top);
+    _defs->addRequiredAttribute("width", bakedBounds.width());
+    _defs->addRequiredAttribute("height", bakedBounds.height());
+  }
   if (maskType == MaskType::Alpha) {
     _defs->addAttribute("style", "mask-type:alpha");
   }
   _defs->closeElementStart();
-  SVGWriter nestedWriter(&paintDefs, _context, _indentSpaces, _convertTextToPath, _layoutContext,
-                         _doc, _bakeUnsupported, _rasterScale, _resolveModifiers, _warnings);
-  (nestedWriter.*writer)(*_defs, maskLayer);
+  std::string paintDefsStr;
+  if (baked) {
+    _defs->openElement("image");
+    _defs->addAttribute("href", bakedHref);
+    _defs->addRequiredAttribute("x", bakedBounds.left);
+    _defs->addRequiredAttribute("y", bakedBounds.top);
+    _defs->addRequiredAttribute("width", bakedBounds.width());
+    _defs->addRequiredAttribute("height", bakedBounds.height());
+    _defs->closeElementSelfClosing();
+  } else {
+    if (features.needsRasterization() && (!_bakeUnsupported || isClipPath)) {
+      addWarning("mask layer '" +
+                 (maskLayer->id.empty() ? std::string("(unnamed)") : maskLayer->id) +
+                 "' uses SVG-unsupported features and remains a best-effort vector mask.");
+    }
+    SVGBuilder paintDefs(true, _indentSpaces);
+    SVGWriter nestedWriter(&paintDefs, _context, _indentSpaces, _convertTextToPath, _layoutContext,
+                           _doc, _bakeUnsupported, _rasterScale, _resolveModifiers, _warnings);
+    (nestedWriter.*writer)(*_defs, maskLayer);
+    paintDefsStr = paintDefs.release();
+  }
   _defs->closeElement();
-  std::string paintDefsStr = paintDefs.release();
   if (!paintDefsStr.empty()) {
     _defs->addRawContent(paintDefsStr);
   }
@@ -1934,8 +1971,8 @@ void SVGWriter::writeMaskContent(SVGBuilder& out, const Layer* layer) {
   // matrix moves the mask shape correctly without leaking onto the owner.
   std::string transform = BuildLayerTransform(layer);
   std::string filterId;
-  if (!layer->filters.empty()) {
-    filterId = writeFilterAndStyleDefs(layer->filters, {}, layer);
+  if (!layer->filters.empty() || !layer->styles.empty()) {
+    filterId = writeFilterAndStyleDefs(layer->filters, layer->styles, layer, false);
   }
   bool needsWrapper = !transform.empty() || !filterId.empty();
   if (needsWrapper) {
@@ -3172,7 +3209,40 @@ const LayerBuildResult& SVGWriter::ensureBuildResult() {
   return _buildResult;
 }
 
-bool SVGWriter::rasterizeLayerAsImage(SVGBuilder& out, const Layer* layer) {
+namespace {
+
+class LayerScrollRectGuard {
+ public:
+  LayerScrollRectGuard(const std::shared_ptr<tgfx::Layer>& layer, bool clear)
+      : _layer(layer), _saved(layer != nullptr ? layer->scrollRect() : tgfx::Rect::MakeEmpty()),
+        _active(clear && layer != nullptr && !_saved.isEmpty()) {
+    if (_active) {
+      _layer->setScrollRect(tgfx::Rect::MakeEmpty());
+    }
+  }
+
+  ~LayerScrollRectGuard() {
+    if (_active) {
+      _layer->setScrollRect(_saved);
+    }
+  }
+
+  LayerScrollRectGuard(const LayerScrollRectGuard&) = delete;
+  LayerScrollRectGuard& operator=(const LayerScrollRectGuard&) = delete;
+
+ private:
+  std::shared_ptr<tgfx::Layer> _layer = nullptr;
+  tgfx::Rect _saved = {};
+  bool _active = false;
+};
+
+}  // namespace
+
+bool SVGWriter::renderLayerAsImage(const Layer* layer, ExternalMaskMode maskMode,
+                                   tgfx::Rect* bounds, std::string* href) {
+  if (layer == nullptr || bounds == nullptr || href == nullptr) {
+    return false;
+  }
   auto& buildResult = ensureBuildResult();
   auto tgfxLayer = buildResult.getLayer(layer);
   if (!tgfxLayer) {
@@ -3189,29 +3259,42 @@ bool SVGWriter::rasterizeLayerAsImage(SVGBuilder& out, const Layer* layer) {
   // so the behavior matches).
   auto coordinateSpace =
       tgfxLayer->parent() != nullptr ? tgfxLayer->parent() : buildResult.root.get();
+  // Mask sources ignore their own scrollRect in the native and vector paths. Clear it while
+  // rasterizing a mask source so its image covers the same content as <mask>/<clipPath>.
+  LayerScrollRectGuard scrollRectGuard(tgfxLayer, maskMode == ExternalMaskMode::Release);
   // Compute the on-canvas placement bounds in the same coordinate space and with the same
   // scrollRect intersection that RenderMaskedLayer applies internally, so the <image>'s x/y/w/h
   // exactly cover the rasterized PNG's pixel region. Without intersecting scrollRect here the
   // <image> would be placed at the unclipped layer bounds while the PNG carries scrollRect-clipped
   // pixels, leaking transparent borders outside the visible window.
-  auto bounds = ComputeRasterizedLayerBoundsInSpace(tgfxLayer, coordinateSpace);
-  if (bounds.isEmpty()) {
+  auto renderedBounds = ComputeRasterizedLayerBoundsInSpace(tgfxLayer, coordinateSpace);
+  if (renderedBounds.isEmpty()) {
     addWarning("rasterize skipped: layer '" +
                (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
                "' reported empty bounds; falling back to vector emission.");
     return false;
   }
-  bounds.roundOut();
+  renderedBounds.roundOut();
   auto pixelScale = _rasterScale;
-  auto pngData =
-      RenderMaskedLayer(&_gpu, buildResult.root, tgfxLayer, coordinateSpace, bounds, pixelScale);
+  auto pngData = RenderMaskedLayer(&_gpu, buildResult.root, tgfxLayer, coordinateSpace,
+                                   renderedBounds, pixelScale, maskMode);
   if (!pngData || pngData->size() == 0) {
     addWarning("rasterize failed: PNG bake for layer '" +
                (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
                "' produced no pixel data; falling back to vector emission.");
     return false;
   }
-  std::string href = "data:image/png;base64," + Base64Encode(pngData->bytes(), pngData->size());
+  *bounds = renderedBounds;
+  *href = "data:image/png;base64," + Base64Encode(pngData->bytes(), pngData->size());
+  return true;
+}
+
+bool SVGWriter::rasterizeLayerAsImage(SVGBuilder& out, const Layer* layer) {
+  tgfx::Rect bounds = {};
+  std::string href;
+  if (!renderLayerAsImage(layer, ExternalMaskMode::Preserve, &bounds, &href)) {
+    return false;
+  }
   out.openElement("image");
   out.addAttribute("href", href);
   out.addRequiredAttribute("x", bounds.left);
@@ -3490,16 +3573,23 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer) {
   // visibly drifting away from where the renderer places it.
   //
   // Solution: when the layer has a mask (alpha/luminance/contour), split into
-  // an outer <g> (mask + filter + opacity + blend, NO transform) and an inner
-  // <g> (transform + scrollRect clip). For layers without a mask, both sets
-  // collapse onto a single <g> as before.
+  // an outer <g> (mask + opacity + blend, NO transform/filter) and an inner
+  // <g> (transform + filter + scrollRect clip). Keeping the filter on the
+  // transformed group preserves layer-local TextureFilter units even when the
+  // mask lives in the parent coordinate space. For layers without a mask, both
+  // sets collapse onto a single <g> as before.
   bool hasMask = layer->mask != nullptr;
+
+  std::string filterId;
+  if (!layer->filters.empty() || !layer->styles.empty()) {
+    filterId = writeFilterAndStyleDefs(layer->filters, layer->styles, layer, true);
+  }
 
   out.openElement("g");
   if (hasMask) {
     writeLayerOuterAttributes(out, layer);
   } else {
-    writeLayerGroupAttributes(out, layer);
+    writeLayerGroupAttributes(out, layer, filterId);
   }
 
   if (!hasContent) {
@@ -3512,10 +3602,11 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer) {
   // Inner <g> carrying the layer's own transform + scrollRect clip. Only
   // emitted when the outer <g> took the mask attribute; otherwise everything
   // already lives on the outer <g>.
-  bool needsInnerWrapper = hasMask && (!BuildLayerTransform(layer).empty() || layer->hasScrollRect);
+  bool needsInnerWrapper =
+      hasMask && (!BuildLayerTransform(layer).empty() || layer->hasScrollRect || !filterId.empty());
   if (needsInnerWrapper) {
     out.openElement("g");
-    writeLayerInnerAttributes(out, layer);
+    writeLayerInnerAttributes(out, layer, filterId);
     out.closeElementStart();
   }
 
@@ -3612,13 +3703,6 @@ void SVGWriter::writeLayerOuterAttributes(SVGBuilder& out, const Layer* layer) {
     }
   }
 
-  if (!layer->filters.empty() || !layer->styles.empty()) {
-    auto filterId = writeFilterAndStyleDefs(layer->filters, layer->styles, layer);
-    if (!filterId.empty()) {
-      out.addAttribute("filter", "url(#" + filterId + ")");
-    }
-  }
-
   if (layer->mask != nullptr) {
     if (layer->maskType == MaskType::Contour) {
       // Contour masking uses <clipPath> which only supports geometry clipping.
@@ -3632,10 +3716,14 @@ void SVGWriter::writeLayerOuterAttributes(SVGBuilder& out, const Layer* layer) {
   }
 }
 
-void SVGWriter::writeLayerInnerAttributes(SVGBuilder& out, const Layer* layer) {
+void SVGWriter::writeLayerInnerAttributes(SVGBuilder& out, const Layer* layer,
+                                          const std::string& filterId) {
   std::string transform = BuildLayerTransform(layer);
   if (!transform.empty()) {
     out.addAttribute("transform", transform);
+  }
+  if (!filterId.empty()) {
+    out.addAttribute("filter", "url(#" + filterId + ")");
   }
 
   // scrollRect clips the layer's content to a viewport rectangle and offsets
@@ -3649,12 +3737,13 @@ void SVGWriter::writeLayerInnerAttributes(SVGBuilder& out, const Layer* layer) {
   }
 }
 
-void SVGWriter::writeLayerGroupAttributes(SVGBuilder& out, const Layer* layer) {
+void SVGWriter::writeLayerGroupAttributes(SVGBuilder& out, const Layer* layer,
+                                          const std::string& filterId) {
   // No mask path: outer and inner attributes collapse onto the same <g>. The
   // contour-clip and scrollRect both want `clip-path`, but a no-mask layer
   // never produces a contour clip, so there's no collision here.
   writeLayerOuterAttributes(out, layer);
-  writeLayerInnerAttributes(out, layer);
+  writeLayerInnerAttributes(out, layer, filterId);
 }
 
 std::string SVGWriter::writeScrollRectClipDef(const Layer* layer) {

@@ -289,7 +289,9 @@ class SVGParserContext {
   // animations on the fe* primitives that produced it. Assigns an id, registers the filter in the
   // document's nodeMap, and records the contributing fe* DOM elements in _feToFilterMap so
   // registerAnimatedElement can later resolve their <animate> children to this filter node. Each
-  // source may be null when the filter was created without that primitive.
+  // source may be null when the filter was created without that primitive. TextureFilter is the
+  // exception: its animations are rejected, so only the primitive mappings are recorded to surface
+  // diagnostics without leaving an unreferenced filter id in the document.
   void registerFilterAnimationTarget(LayerFilter* filterNode,
                                      const std::shared_ptr<DOMNode>& primaryElement,
                                      const std::shared_ptr<DOMNode>& secondaryElement);

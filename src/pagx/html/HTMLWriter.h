@@ -363,6 +363,11 @@ class HTMLWriterContext {
   // mask roots with an effective TextureFilter are rasterized for writeMaskCSS, while contour masks
   // remain geometry-only. The DOM writer shares this set so mask layers never appear as content.
   std::unordered_set<const Layer*> maskReferenceLayers = {};
+  // Masks referenced by more than one layer instance, and every layer whose subtree contains one.
+  // tgfx gives a mask layer a single maskOwner, so baking such a subtree from LayerBuilder would
+  // drop the mask from all but the last owner; these scopes fall back to vector masks instead.
+  std::unordered_set<const Layer*> sharedMaskLayers = {};
+  std::unordered_set<const Layer*> sharedMaskSubtrees = {};
 
   // Set by writeLayer before calling writeRepeater, when the layer div was shifted into
   // negative quadrants to cover every Repeater copy's union bounds. Each copy's transform
@@ -1110,7 +1115,7 @@ class HTMLWriter {
   std::string writeFilterDefs(const std::vector<LayerFilter*>& filters, const Layer* layer);
   static bool NeedsSVGFilter(const std::vector<LayerFilter*>& filters);
   LayerFilterPlan buildFilterPlan(const std::vector<LayerFilter*>& filters, const Layer* layer,
-                                  bool containsTexture);
+                                  bool hasEffectiveTexture);
   void writeFilterRegion(const LayerFilterPlan& plan);
   // Lazily builds the tgfx layer tree used to obtain authoritative filter-chain output bounds.
   const LayerBuildResult& ensureBuildResult();

@@ -3124,6 +3124,13 @@ void SVGParserContext::registerFilterAnimationTarget(
   if (!hasSmilAnimation(primaryElement) && !hasSmilAnimation(secondaryElement)) {
     return;
   }
+  if (filterNode->nodeType() == NodeType::TextureFilter) {
+    // Texture animations are rejected by the SMIL parser, so keep the contributing primitive
+    // mappings for diagnostics without assigning an otherwise-unreferenced filter id.
+    registerFeAnimationTarget(primaryElement, filterNode);
+    registerFeAnimationTarget(secondaryElement, filterNode);
+    return;
+  }
   // Assign an id and register so AnimationObject.target can resolve the filter node at runtime
   // and in tests. Without this, findNode(filterId) would return nullptr.
   if (filterNode->id.empty()) {

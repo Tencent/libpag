@@ -479,8 +479,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextureFilter) {
   EXPECT_EQ(svg.find("<feComponentTransfer"), std::string::npos);
   EXPECT_NE(svg.find("operator=\"atop\""), std::string::npos);
   EXPECT_EQ(svg.find("data-pagx-clip-to-shape"), std::string::npos);
-  EXPECT_NE(svg.find("x=\"-50%\""), std::string::npos);
-  EXPECT_NE(svg.find("width=\"200%\""), std::string::npos);
+  EXPECT_NE(svg.find("filterUnits=\"userSpaceOnUse\""), std::string::npos);
+  EXPECT_EQ(svg.find("x=\"-50%\""), std::string::npos);
 
   auto reloaded = pagx::SVGImporter::ParseString(svg);
   ASSERT_TRUE(reloaded != nullptr);
@@ -497,6 +497,38 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextureFilter) {
   EXPECT_EQ(reloaded->layers.front()->filters[1]->nodeType(), pagx::NodeType::TextureFilter);
 
   SaveFile(svg, "PAGXSVGTest/svg_export_texture.svg");
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_TextureRegionKeepsZeroOriginAttributes) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  layer->width = 100;
+  layer->height = 100;
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {50, 50};
+  rect->size = {100, 100};
+  auto* fill = doc->makeNode<pagx::Fill>();
+  auto* color = doc->makeNode<pagx::SolidColor>();
+  color->color = {0.2f, 0.4f, 0.8f, 1.0f};
+  fill->color = color;
+  auto* texture = doc->makeNode<pagx::TextureFilter>();
+  texture->sizeX = 10;
+  texture->sizeY = 10;
+  texture->radius = 4;
+  texture->clipToShape = true;
+  layer->contents = {rect, fill};
+  layer->filters = {texture};
+  doc->layers = {layer};
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  auto filterStart = svg.find("<filter ");
+  ASSERT_NE(filterStart, std::string::npos) << svg;
+  auto filterEnd = svg.find('>', filterStart);
+  ASSERT_NE(filterEnd, std::string::npos) << svg;
+  auto filterTag = svg.substr(filterStart, filterEnd - filterStart + 1);
+  EXPECT_NE(filterTag.find("filterUnits=\"userSpaceOnUse\""), std::string::npos) << filterTag;
+  EXPECT_NE(filterTag.find("x=\"0\""), std::string::npos) << filterTag;
+  EXPECT_NE(filterTag.find("y=\"0\""), std::string::npos) << filterTag;
 }
 
 PAGX_TEST(PAGXSVGTest, SVGExport_TextureBeforeBlurRoundTrip) {
@@ -558,6 +590,36 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextureShadowBlurRoundTrip) {
   ASSERT_EQ(filters.size(), 3u);
   EXPECT_EQ(filters[0]->nodeType(), pagx::NodeType::TextureFilter);
   EXPECT_EQ(filters[1]->nodeType(), pagx::NodeType::DropShadowFilter);
+  EXPECT_EQ(filters[2]->nodeType(), pagx::NodeType::BlurFilter);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_ShadowBeforeTextureRoundTrip) {
+  pag::TextureTestDocumentOptions fixtureOptions;
+  fixtureOptions.rectWidth = 120;
+  fixtureOptions.rectHeight = 120;
+  fixtureOptions.sizeX = 24;
+  fixtureOptions.sizeY = 24;
+  fixtureOptions.radius = 8;
+  auto fixture = pag::MakeTextureTestDocument(fixtureOptions);
+  auto doc = fixture.document;
+  auto* shadow = doc->makeNode<pagx::DropShadowFilter>();
+  shadow->offsetX = 16;
+  shadow->offsetY = 12;
+  shadow->blurX = 6;
+  shadow->blurY = 6;
+  auto* blur = doc->makeNode<pagx::BlurFilter>();
+  blur->blurX = 3;
+  blur->blurY = 3;
+  fixture.layer->filters = {shadow, fixture.texture, blur};
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  auto reloaded = pagx::SVGImporter::ParseString(svg);
+  ASSERT_TRUE(reloaded != nullptr);
+  ASSERT_FALSE(reloaded->layers.empty());
+  const auto& filters = reloaded->layers.front()->filters;
+  ASSERT_EQ(filters.size(), 3u) << svg;
+  EXPECT_EQ(filters[0]->nodeType(), pagx::NodeType::DropShadowFilter);
+  EXPECT_EQ(filters[1]->nodeType(), pagx::NodeType::TextureFilter);
   EXPECT_EQ(filters[2]->nodeType(), pagx::NodeType::BlurFilter);
 }
 
@@ -728,8 +790,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextureComplexChainWithoutBakeWarns) {
   auto svg = pagx::SVGExporter::ToSVG(*doc, options, &warnings);
   EXPECT_NE(svg.find("<feTurbulence"), std::string::npos) << svg;
   EXPECT_TRUE(std::any_of(warnings.begin(), warnings.end(), [](const std::string& warning) {
-    return warning.find("TextureFilter combined with layer styles") != std::string::npos ||
-           warning.find("TextureFilter") != std::string::npos;
+    return warning.find("bakeUnsupported is false") != std::string::npos;
   }));
 }
 
@@ -806,6 +867,10 @@ PAGX_TEST(PAGXSVGTest, SVGImport_InvalidTextureSeedFallsBackToZero) {
   EXPECT_EQ(texture->seed, 0U);
   EXPECT_FALSE(doc->errors.empty());
   EXPECT_EQ(doc->errors.front().rfind("warning: line ", 0), 0u);
+  EXPECT_TRUE(
+      std::any_of(doc->diagnostics.begin(), doc->diagnostics.end(), [](const auto& diagnostic) {
+        return diagnostic.line > 0 && diagnostic.message.find("seed") != std::string::npos;
+      }));
 }
 
 PAGX_TEST(PAGXSVGTest, SVGImport_IgnoresNonFiniteTextureSizeMetadata) {
@@ -1016,6 +1081,10 @@ PAGX_TEST(PAGXSVGTest, SVGImport_ReportsFiniteTextureRangeClamp) {
     return error.find("clamped") != std::string::npos;
   }));
   EXPECT_EQ(doc->errors.front().rfind("warning: line ", 0), 0u);
+  EXPECT_TRUE(
+      std::any_of(doc->diagnostics.begin(), doc->diagnostics.end(), [](const auto& diagnostic) {
+        return diagnostic.line > 0 && diagnostic.message.find("clamped") != std::string::npos;
+      }));
 }
 
 PAGX_TEST(PAGXSVGTest, SVGImport_TextureRequiresThreeOctaves) {
@@ -1114,6 +1183,207 @@ PAGX_TEST(PAGXSVGTest, SVGImport_TextureClipTransferKeepsTexture) {
   EXPECT_EQ(doc->layers.front()->filters.front()->nodeType(), pagx::NodeType::TextureFilter);
   auto* texture = static_cast<const pagx::TextureFilter*>(doc->layers.front()->filters.front());
   EXPECT_TRUE(texture->clipToShape);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_TextureUsesImplicitNoiseOutput) {
+  const std::string svg = R"SVG(
+    <svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+      <defs>
+        <filter id="texture">
+          <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3"/>
+          <feDisplacementMap in="SourceGraphic" scale="8"
+                             xChannelSelector="R" yChannelSelector="G"/>
+        </filter>
+      </defs>
+      <rect x="20" y="20" width="60" height="60" filter="url(#texture)"/>
+    </svg>
+  )SVG";
+  auto doc = pagx::SVGImporter::ParseString(svg);
+  ASSERT_TRUE(doc != nullptr);
+  ASSERT_FALSE(doc->layers.empty());
+  ASSERT_EQ(doc->layers.front()->filters.size(), 1u);
+  EXPECT_EQ(doc->layers.front()->filters.front()->nodeType(), pagx::NodeType::TextureFilter);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_TextureIdentityTransferWithoutCompositeKeepsTexture) {
+  const std::string svg = R"SVG(
+    <svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+      <defs>
+        <filter id="texture">
+          <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3"
+                        seed="7" result="noise"/>
+          <feDisplacementMap in="SourceGraphic" in2="noise" scale="8"
+                             xChannelSelector="R" yChannelSelector="G" result="texture"/>
+          <feComponentTransfer in="texture" result="identity">
+            <feFuncR type="identity"/>
+          </feComponentTransfer>
+        </filter>
+      </defs>
+      <rect x="20" y="20" width="60" height="60" filter="url(#texture)"/>
+    </svg>
+  )SVG";
+  auto doc = pagx::SVGImporter::ParseString(svg);
+  ASSERT_TRUE(doc != nullptr);
+  ASSERT_FALSE(doc->layers.empty());
+  const auto& filters = doc->layers.front()->filters;
+  ASSERT_EQ(filters.size(), 1u);
+  EXPECT_EQ(filters.front()->nodeType(), pagx::NodeType::TextureFilter);
+  auto* texture = static_cast<const pagx::TextureFilter*>(filters.front());
+  EXPECT_FALSE(texture->clipToShape);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_TextureRejectsInvalidSourceAndForwardNoise) {
+  const std::vector<std::string> svgs = {
+      R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+        <defs><filter id="texture">
+          <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3" result="noise"/>
+          <feDisplacementMap in="SourceAlpha" in2="noise" scale="8"
+                             xChannelSelector="R" yChannelSelector="G"/>
+        </filter></defs>
+        <rect x="20" y="20" width="60" height="60" filter="url(#texture)"/>
+      </svg>)SVG",
+      R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+        <defs><filter id="texture">
+          <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3" result="noise"/>
+          <feDisplacementMap in="SourceGraphic" in2="missing" scale="8"
+                             xChannelSelector="R" yChannelSelector="G"/>
+        </filter></defs>
+        <rect x="20" y="20" width="60" height="60" filter="url(#texture)"/>
+      </svg>)SVG",
+      R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+        <defs><filter id="texture">
+          <feDisplacementMap in="SourceGraphic" in2="noise" scale="8"
+                             xChannelSelector="R" yChannelSelector="G"/>
+          <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3" result="noise"/>
+        </filter></defs>
+        <rect x="20" y="20" width="60" height="60" filter="url(#texture)"/>
+      </svg>)SVG"};
+  for (const auto& svg : svgs) {
+    SCOPED_TRACE(svg);
+    auto doc = pagx::SVGImporter::ParseString(svg);
+    ASSERT_NE(doc, nullptr);
+    ASSERT_FALSE(doc->layers.empty());
+    EXPECT_TRUE(doc->layers.front()->filters.empty());
+    for (const auto& node : doc->nodes) {
+      EXPECT_NE(node->nodeType(), pagx::NodeType::TextureFilter);
+    }
+  }
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_IgnoresNonFiniteAlphaMatrixAfterTexture) {
+  const std::string svg = R"SVG(
+    <svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+      <defs>
+        <filter id="texture-shadow">
+          <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3"
+                        seed="7" result="noise"/>
+          <feDisplacementMap in="SourceGraphic" in2="noise" scale="8"
+                             xChannelSelector="R" yChannelSelector="G" result="texture"/>
+          <feColorMatrix in="texture" type="matrix"
+                         values="nan 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0"
+                         result="alpha"/>
+          <feGaussianBlur in="alpha" stdDeviation="2" result="blur"/>
+          <feOffset in="blur" dx="3" dy="3" result="offset"/>
+          <feColorMatrix in="offset" type="matrix"
+                         values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0"
+                         result="shadow"/>
+          <feMerge>
+            <feMergeNode in="shadow"/>
+            <feMergeNode in="texture"/>
+          </feMerge>
+        </filter>
+      </defs>
+      <rect x="20" y="20" width="60" height="60" filter="url(#texture-shadow)"/>
+    </svg>
+  )SVG";
+  auto doc = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(doc, nullptr);
+  ASSERT_FALSE(doc->layers.empty());
+  const auto& filters = doc->layers.front()->filters;
+  ASSERT_EQ(filters.size(), 1u);
+  EXPECT_EQ(filters.front()->nodeType(), pagx::NodeType::TextureFilter);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_TextureWarningsUseContributingPrimitiveLine) {
+  struct WarningCase {
+    std::string svg;
+    std::string marker;
+    std::string message;
+  };
+  const std::vector<WarningCase> cases = {{R"SVG(
+<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+  <defs>
+    <filter id="texture">
+      <feTurbulence type="fractalNoise" baseFrequency="nan" numOctaves="3" result="noise"/>
+      <feDisplacementMap in="SourceGraphic" in2="noise" scale="8"
+                         xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+  </defs>
+  <rect x="20" y="20" width="60" height="60" filter="url(#texture)"/>
+</svg>
+)SVG",
+                                           "baseFrequency=\"nan\"", "baseFrequency"},
+                                          {R"SVG(
+<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+  <defs>
+    <filter id="texture">
+      <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3" result="noise"/>
+      <feDisplacementMap in="SourceGraphic" in2="noise" scale="nan"
+                         xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+  </defs>
+  <rect x="20" y="20" width="60" height="60" filter="url(#texture)"/>
+</svg>
+)SVG",
+                                           "scale=\"nan\"", "displacement scale"}};
+
+  for (const auto& testCase : cases) {
+    SCOPED_TRACE(testCase.marker);
+    const auto markerPos = testCase.svg.find(testCase.marker);
+    ASSERT_NE(markerPos, std::string::npos);
+    const int expectedLine =
+        1 + static_cast<int>(
+                std::count(testCase.svg.begin(),
+                           testCase.svg.begin() + static_cast<std::ptrdiff_t>(markerPos), '\n'));
+    auto doc = pagx::SVGImporter::ParseString(testCase.svg);
+    ASSERT_NE(doc, nullptr);
+    bool found = false;
+    for (const auto& diagnostic : doc->diagnostics) {
+      if (diagnostic.message.find(testCase.message) == std::string::npos) {
+        continue;
+      }
+      found = true;
+      EXPECT_EQ(diagnostic.line, expectedLine);
+    }
+    EXPECT_TRUE(found) << testCase.svg;
+    EXPECT_EQ(doc->errors.front().rfind("warning: line " + std::to_string(expectedLine) + ":", 0),
+              0u)
+        << doc->errors.front();
+  }
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_InvalidSeedMetadataFallsBackToStandardSeed) {
+  const std::string svg = R"SVG(
+    <svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+      <defs>
+        <filter id="texture">
+          <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3"
+                        seed="7" data-pagx-seed="bad" result="noise"/>
+          <feDisplacementMap in="SourceGraphic" in2="noise" scale="8"
+                             xChannelSelector="R" yChannelSelector="G"/>
+        </filter>
+      </defs>
+      <rect x="20" y="20" width="60" height="60" filter="url(#texture)"/>
+    </svg>
+  )SVG";
+  auto doc = pagx::SVGImporter::ParseString(svg);
+  ASSERT_TRUE(doc != nullptr);
+  const auto* texture = pag::FindTextureFilter(*doc);
+  ASSERT_NE(texture, nullptr);
+  EXPECT_EQ(texture->seed, 7U);
+  EXPECT_TRUE(std::any_of(doc->diagnostics.begin(), doc->diagnostics.end(), [](const auto& diag) {
+    return diag.line > 0 && diag.message.find("using standard seed") != std::string::npos;
+  }));
 }
 
 CLI_TEST(PAGXSVGTextureFilterCliTest, SmallArtworkUsesLocalOutputBounds) {
@@ -1226,13 +1496,31 @@ CLI_TEST(PAGXSVGTextureFilterCliTest, UnsupportedTextureAnimationsAreReported) {
                              xChannelSelector="R" yChannelSelector="G"/>
         </filter>
         <rect x="20" y="20" width="60" height="60" filter="url(#texture)"/>
+      </svg>)SVG",
+      R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+        <filter id="texture">
+          <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3"
+                        seed="1" result="noise"/>
+          <feDisplacementMap in="SourceGraphic" in2="noise" scale="8"
+                             xChannelSelector="R" yChannelSelector="G" result="texture"/>
+          <feComponentTransfer in="texture">
+            <animate attributeName="in" values="texture;texture" dur="1s"/>
+            <feFuncA type="identity"/>
+          </feComponentTransfer>
+        </filter>
+        <rect x="20" y="20" width="60" height="60" filter="url(#texture)"/>
       </svg>)SVG"};
   for (const auto& svg : svgs) {
+    SCOPED_TRACE(svg);
     auto doc = pagx::SVGImporter::ParseString(svg);
     ASSERT_NE(doc, nullptr);
     ASSERT_FALSE(doc->layers.empty());
     ASSERT_FALSE(doc->layers.front()->filters.empty());
     EXPECT_EQ(doc->layers.front()->filters.front()->nodeType(), pagx::NodeType::TextureFilter);
+    EXPECT_TRUE(doc->layers.front()->filters.front()->id.empty());
+    for (const auto& node : doc->nodes) {
+      EXPECT_NE(node->id.rfind("anim_filter", 0), 0u) << node->id;
+    }
     EXPECT_TRUE(std::any_of(doc->errors.begin(), doc->errors.end(), [](const std::string& error) {
       return error.find("TextureFilter animation") != std::string::npos;
     }));
@@ -5408,6 +5696,169 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AlphaMaskKeepsRootTextureFilter) {
   EXPECT_NE(svg.find("filter=\"url(#"), std::string::npos) << svg;
   ASSERT_EQ(warnings.size(), 1u);
   EXPECT_NE(warnings[0].find("TextureFilter"), std::string::npos) << warnings[0];
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_MaskedLayerFilterUsesLayerLocalSpace) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* maskLayer = doc->makeNode<pagx::Layer>("mask");
+  auto* maskRect = doc->makeNode<pagx::Rectangle>();
+  maskRect->position = {50, 50};
+  maskRect->size = {80, 80};
+  maskLayer->contents = {maskRect, MakeSolidFillSVG(doc.get(), 1, 1, 1)};
+
+  auto* owner = doc->makeNode<pagx::Layer>("owner");
+  owner->matrix = pagx::Matrix::Translate(40, 30);
+  auto* ownerRect = doc->makeNode<pagx::Rectangle>();
+  ownerRect->position = {50, 50};
+  ownerRect->size = {80, 80};
+  auto* blur = doc->makeNode<pagx::BlurFilter>();
+  blur->blurX = 2;
+  blur->blurY = 2;
+  owner->contents = {ownerRect, MakeSolidFillSVG(doc.get(), 0.2f, 0.6f, 0.9f)};
+  owner->filters = {blur};
+  owner->mask = maskLayer;
+  owner->maskType = pagx::MaskType::Alpha;
+  doc->layers = {owner, maskLayer};
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  auto maskAttr = svg.find("mask=\"url(#");
+  ASSERT_NE(maskAttr, std::string::npos) << svg;
+  auto outerStart = svg.rfind("<g", maskAttr);
+  ASSERT_NE(outerStart, std::string::npos) << svg;
+  auto outerEnd = svg.find('>', outerStart);
+  ASSERT_NE(outerEnd, std::string::npos) << svg;
+  auto outerTag = svg.substr(outerStart, outerEnd - outerStart + 1);
+  EXPECT_EQ(outerTag.find("filter="), std::string::npos) << outerTag;
+  EXPECT_EQ(outerTag.find("transform="), std::string::npos) << outerTag;
+
+  auto filterAttr = svg.find("filter=\"url(#", outerEnd);
+  ASSERT_NE(filterAttr, std::string::npos) << svg;
+  auto innerStart = svg.rfind("<g", filterAttr);
+  ASSERT_GT(innerStart, outerEnd) << svg;
+  auto innerEnd = svg.find('>', innerStart);
+  ASSERT_NE(innerEnd, std::string::npos) << svg;
+  auto innerTag = svg.substr(innerStart, innerEnd - innerStart + 1);
+  EXPECT_NE(innerTag.find("transform="), std::string::npos) << innerTag;
+  EXPECT_NE(innerTag.find("filter=\"url(#"), std::string::npos) << innerTag;
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_MaskKeepsLayerStyles) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* maskLayer = doc->makeNode<pagx::Layer>("styledMask");
+  auto* maskRect = doc->makeNode<pagx::Rectangle>();
+  maskRect->position = {50, 50};
+  maskRect->size = {80, 80};
+  auto* shadow = doc->makeNode<pagx::DropShadowStyle>();
+  shadow->offsetX = 4;
+  shadow->offsetY = 4;
+  shadow->blurX = 2;
+  shadow->blurY = 2;
+  shadow->color = {0, 0, 0, 0.5f};
+  maskLayer->contents = {maskRect, MakeSolidFillSVG(doc.get(), 1, 1, 1)};
+  maskLayer->styles = {shadow};
+
+  auto* owner = doc->makeNode<pagx::Layer>("owner");
+  auto* ownerRect = doc->makeNode<pagx::Rectangle>();
+  ownerRect->position = {50, 50};
+  ownerRect->size = {80, 80};
+  owner->contents = {ownerRect, MakeSolidFillSVG(doc.get(), 0.2f, 0.6f, 0.9f)};
+  owner->mask = maskLayer;
+  owner->maskType = pagx::MaskType::Alpha;
+  doc->layers = {owner, maskLayer};
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  auto maskStart = svg.find("<mask ");
+  ASSERT_NE(maskStart, std::string::npos) << svg;
+  auto maskEnd = svg.find("</mask>", maskStart);
+  ASSERT_NE(maskEnd, std::string::npos) << svg;
+  auto filterRef = svg.find("filter=\"url(#", maskStart);
+  ASSERT_NE(filterRef, std::string::npos) << svg;
+  EXPECT_LT(filterRef, maskEnd) << svg;
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_AlphaMaskBakesUnsupportedChainWithoutScrollRect) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* maskLayer = doc->makeNode<pagx::Layer>("mask");
+  auto* maskRect = doc->makeNode<pagx::Rectangle>();
+  maskRect->position = {50, 50};
+  maskRect->size = {80, 80};
+  auto* texture = doc->makeNode<pagx::TextureFilter>();
+  texture->sizeX = 8;
+  texture->sizeY = 8;
+  texture->radius = 4;
+  texture->clipToShape = true;
+  auto* noise = doc->makeNode<pagx::NoiseFilter>();
+  noise->size = 5;
+  noise->color = {1, 1, 1, 0.5f};
+  maskLayer->contents = {maskRect, MakeSolidFillSVG(doc.get(), 1, 1, 1)};
+  maskLayer->filters = {texture, noise};
+  maskLayer->hasScrollRect = true;
+  maskLayer->scrollRect = {10, 10, 20, 20};
+
+  auto* owner = doc->makeNode<pagx::Layer>("owner");
+  auto* ownerRect = doc->makeNode<pagx::Rectangle>();
+  ownerRect->position = {50, 50};
+  ownerRect->size = {80, 80};
+  owner->contents = {ownerRect, MakeSolidFillSVG(doc.get(), 0.2f, 0.6f, 0.9f)};
+  owner->mask = maskLayer;
+  owner->maskType = pagx::MaskType::Alpha;
+  doc->layers = {owner, maskLayer};
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  auto maskStart = svg.find("<mask ");
+  ASSERT_NE(maskStart, std::string::npos) << svg;
+  auto maskTagEnd = svg.find('>', maskStart);
+  ASSERT_NE(maskTagEnd, std::string::npos) << svg;
+  auto maskTag = svg.substr(maskStart, maskTagEnd - maskStart + 1);
+  EXPECT_NE(maskTag.find("maskUnits=\"userSpaceOnUse\""), std::string::npos) << maskTag;
+  EXPECT_NE(maskTag.find("width=\"80\""), std::string::npos) << maskTag;
+  EXPECT_NE(maskTag.find("height=\"80\""), std::string::npos) << maskTag;
+  auto imagePos = svg.find("<image", maskStart);
+  auto maskEnd = svg.find("</mask>", maskStart);
+  ASSERT_NE(imagePos, std::string::npos) << svg;
+  EXPECT_LT(imagePos, maskEnd) << svg;
+
+  pagx::SVGExportOptions options;
+  options.bakeUnsupported = false;
+  std::vector<std::string> warnings;
+  auto vectorSvg = pagx::SVGExporter::ToSVG(*doc, options, &warnings);
+  EXPECT_NE(vectorSvg.find("<feTurbulence"), std::string::npos) << vectorSvg;
+  EXPECT_TRUE(std::any_of(warnings.begin(), warnings.end(), [](const std::string& warning) {
+    return warning.find("best-effort vector mask") != std::string::npos;
+  }));
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_ContourMaskUnsupportedChainWarns) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* maskLayer = doc->makeNode<pagx::Layer>("mask");
+  auto* maskRect = doc->makeNode<pagx::Rectangle>();
+  maskRect->position = {50, 50};
+  maskRect->size = {80, 80};
+  auto* texture = doc->makeNode<pagx::TextureFilter>();
+  texture->sizeX = 8;
+  texture->sizeY = 8;
+  texture->radius = 4;
+  auto* noise = doc->makeNode<pagx::NoiseFilter>();
+  noise->size = 5;
+  noise->color = {1, 1, 1, 0.5f};
+  maskLayer->contents = {maskRect, MakeSolidFillSVG(doc.get(), 1, 1, 1)};
+  maskLayer->filters = {texture, noise};
+
+  auto* owner = doc->makeNode<pagx::Layer>("owner");
+  auto* ownerRect = doc->makeNode<pagx::Rectangle>();
+  ownerRect->position = {50, 50};
+  ownerRect->size = {80, 80};
+  owner->contents = {ownerRect, MakeSolidFillSVG(doc.get(), 0.2f, 0.6f, 0.9f)};
+  owner->mask = maskLayer;
+  owner->maskType = pagx::MaskType::Contour;
+  doc->layers = {owner, maskLayer};
+
+  std::vector<std::string> warnings;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, {}, &warnings);
+  EXPECT_EQ(svg.find("<image"), std::string::npos) << svg;
+  EXPECT_TRUE(std::any_of(warnings.begin(), warnings.end(), [](const std::string& warning) {
+    return warning.find("best-effort vector mask") != std::string::npos;
+  }));
 }
 
 /**

@@ -51,7 +51,10 @@ struct HTMLExportOptions {
   static constexpr uint32_t CURRENT_VERSION = 1;
 
   /**
-   * Size of the options layout supplied by the caller. Use the default value unless constructing a
+   * Size of the options layout supplied by the caller. Use default initialization (`{}` or default
+   * construction) so this field is populated with `sizeof(HTMLExportOptions)`. A zero value means no
+   * fields are readable and every option falls back to its default; do not use `{0}` or `memset`
+   * and then assign fields without restoring `structSize`. Only override it when constructing a
    * compatibility wrapper with an older, smaller layout.
    */
   uint32_t structSize = sizeof(HTMLExportOptions);
