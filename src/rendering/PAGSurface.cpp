@@ -86,8 +86,15 @@ bool PAGSurface::clearAll() {
   contentVersion = 0;  // 清空画布后 contentVersion 还原为初始值 0.
   auto canvas = surface->getCanvas();
   canvas->clear();
-  context->flush();
+  context->flushAndSubmit();
   drawable->setTimeStamp(0);
+  if (!drawable->preparePresent(context)) {
+    unlockContext();
+    return false;
+  }
+  if (drawable->needsPresentationCopy()) {
+    context->flushAndSubmit();
+  }
   drawable->present(context);
   unlockContext();
   return true;
@@ -212,7 +219,6 @@ bool PAGSurface::draw(RenderCache* cache, std::shared_ptr<Graphic> graphic,
     unlockContext();
     return false;
   }
-  contentVersion = cache->getContentVersion();
   cache->clearSequenceCacheInvalidation();
   cache->attachToContext(context);
   auto canvas = surface->getCanvas();
@@ -220,7 +226,8 @@ bool PAGSurface::draw(RenderCache* cache, std::shared_ptr<Graphic> graphic,
     canvas->clear();
   }
   onDraw(graphic, surface, cache);
-  if (signalSemaphore == nullptr) {
+  auto needsPresentationCopy = drawable->needsPresentationCopy();
+  if (needsPresentationCopy || signalSemaphore == nullptr) {
     context->flush();
   } else {
     tgfx::BackendSemaphore semaphore = {};
@@ -232,8 +239,35 @@ bool PAGSurface::draw(RenderCache* cache, std::shared_ptr<Graphic> graphic,
   }
   cache->detachFromContext();
   context->submit();
+  cache->checkSequenceDecodeFailure();
+  if (cache->hasSequenceFramePending() || cache->hasSequenceFrameUnavailable() ||
+      (cache->requiresStrictSequencePublication() && cache->hasSequenceDecodeFailure())) {
+    unlockContext();
+    return false;
+  }
   drawable->setTimeStamp(pagPlayer->getTimeStampInternal());
+  if (!drawable->preparePresent(context)) {
+    contentVersion = 0;
+    unlockContext();
+    return false;
+  }
+  if (needsPresentationCopy) {
+    // Create the caller-owned semaphore only for an accepted window-copy submission.
+    if (signalSemaphore == nullptr) {
+      context->flush();
+    } else {
+      tgfx::BackendSemaphore semaphore = {};
+      context->flush(&semaphore);
+      tgfx::GLSyncInfo signalInfo = {};
+      if (semaphore.getGLSync(&signalInfo)) {
+        signalSemaphore->initGL(signalInfo.sync);
+      }
+    }
+    context->submit();
+  }
+  contentVersion = cache->getContentVersion();
   drawable->present(context);
+  cache->prepareNextFrame();
   unlockContext();
   return true;
 }

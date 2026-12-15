@@ -48,11 +48,13 @@ GPUDrawable::~GPUDrawable() {
 }
 
 void GPUDrawable::updateSize() {
-  _width = ANativeWindow_getWidth(nativeWindow);
-  _height = ANativeWindow_getHeight(nativeWindow);
-  if (window) {
+  auto width = ANativeWindow_getWidth(nativeWindow);
+  auto height = ANativeWindow_getHeight(nativeWindow);
+  if (window && (width != _width || height != _height)) {
     window->invalidSize();
   }
+  _width = width;
+  _height = height;
 }
 
 void GPUDrawable::freeSurface() {
@@ -78,8 +80,8 @@ std::shared_ptr<tgfx::Device> GPUDrawable::getDevice() {
   return window ? window->getDevice() : nullptr;
 }
 
-std::shared_ptr<tgfx::Surface> GPUDrawable::onCreateSurface(tgfx::Context* context) {
-  return window ? window->getSurface(context) : nullptr;
+std::shared_ptr<tgfx::Window> GPUDrawable::getWindow() {
+  return window;
 }
 
 void GPUDrawable::onFreeSurface() {
@@ -92,7 +94,7 @@ void GPUDrawable::present(tgfx::Context* context) {
   if (window == nullptr) {
     return;
   }
-  return window->present(context, currentTimeStamp);
+  window->present(context, currentTimeStamp);
 }
 
 void GPUDrawable::setTimeStamp(int64_t timeStamp) {
