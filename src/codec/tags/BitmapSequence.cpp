@@ -24,7 +24,7 @@ BitmapSequence* ReadBitmapSequence(DecodeStream* stream) {
   sequence->width = stream->readEncodedInt32();
   sequence->height = stream->readEncodedInt32();
   sequence->frameRate = stream->readFloat();
-  auto count = stream->readEncodedUint32();
+  auto count = stream->readEncodedArrayLength();
   for (uint32_t i = 0; i < count; i++) {
     if (stream->context->hasException()) {
       return sequence;
@@ -34,8 +34,11 @@ BitmapSequence* ReadBitmapSequence(DecodeStream* stream) {
     bitmapFrame->isKeyframe = stream->readBitBoolean();
   }
   for (uint32_t i = 0; i < count; i++) {
+    if (stream->context->hasException()) {
+      return sequence;
+    }
     auto bitmapFrame = sequence->frames[i];
-    uint32_t bitmapCount = stream->readEncodedUint32();
+    auto bitmapCount = stream->readEncodedArrayLength(24);
     for (uint32_t j = 0; j < bitmapCount; j++) {
       if (stream->context->hasException()) {
         break;

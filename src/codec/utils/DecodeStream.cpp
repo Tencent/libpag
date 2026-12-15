@@ -192,6 +192,22 @@ uint32_t DecodeStream::readEncodedUint32() {
   return value;
 }
 
+uint32_t DecodeStream::readEncodedArrayLength(uint32_t minBitsPerItem) {
+  auto count = readEncodedUint32();
+  if (context->hasException()) {
+    return 0;
+  }
+  if (minBitsPerItem == 0) {
+    minBitsPerItem = 8;
+  }
+  const uint64_t maxCount = static_cast<uint64_t>(bytesAvailable()) * 8 / minBitsPerItem;
+  if (count > maxCount) {
+    PAGThrowError(context, "Array length exceeds the remaining bytes.");
+    return 0;
+  }
+  return count;
+}
+
 int64_t DecodeStream::readEncodedInt64() {
   auto data = readEncodedUint64();
   auto value = static_cast<int64_t>(data >> 1);
