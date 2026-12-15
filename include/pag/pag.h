@@ -1454,7 +1454,11 @@ class PAG_API PAGPlayer {
   void setMatrix(const Matrix& matrix);
 
   /**
-   * The duration of composition in microseconds.
+   * Returns the composition duration in microseconds without waiting for rendering. Concurrent
+   * queries read the last published duration. Replacing the composition publishes once after the
+   * replacement completes, so a query may see the old or new duration but not an intermediate one.
+   * Completed timeline edits are reflected without requiring a flush. Returns 0 if no root
+   * composition is attached.
    */
   int64_t duration();
 
@@ -1608,7 +1612,6 @@ class PAG_API PAGPlayer {
   void setSurfaceInternal(std::shared_ptr<PAGSurface> newSurface);
   int64_t getTimeStampInternal();
   void prepareInternal();
-  int64_t durationInternal();
 
   friend class PAGSurface;
   friend class CompositionReader;

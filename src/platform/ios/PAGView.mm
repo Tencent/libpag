@@ -132,26 +132,13 @@
 
 - (void)didMoveToWindow {
   [super didMoveToWindow];
-  if (self.window != nil) {
-    auto autoLock = pag::cocoa::PAGViewSurface::TryLock(lock);
-    if (autoLock.owns_lock()) {
-      pag::cocoa::PAGViewSurface::UpdateWindowSize(self, pagSurface);
-    } else {
-      [self scheduleWindowSizeUpdate];
-    }
-  }
+  [self applyWindowSizeUpdate];
   [self checkVisible];
 }
 
 - (void)applyWindowSizeUpdate {
-  _windowSizeUpdateScheduled = NO;
-  if (self.window == nil) {
-    return;
-  }
-  auto autoLock = pag::cocoa::PAGViewSurface::TryLock(lock);
-  if (autoLock.owns_lock()) {
-    pag::cocoa::PAGViewSurface::UpdateWindowSize(self, pagSurface);
-  } else {
+  if (self.window != nil &&
+      !pag::cocoa::PAGViewSurface::TryUpdateWindowSize(self, pagSurface, lock)) {
     [self scheduleWindowSizeUpdate];
   }
 }
@@ -161,10 +148,14 @@
     return;
   }
   _windowSizeUpdateScheduled = YES;
-  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.01 * NSEC_PER_SEC)),
-                 dispatch_get_main_queue(), ^{
-                   [self applyWindowSizeUpdate];
-                 });
+  // Wait off the main queue and release the mutex before dispatching the drawable update.
+  dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+    { auto autoLock = pag::cocoa::PAGViewSurface::Lock(lock); }
+    dispatch_async(dispatch_get_main_queue(), ^{
+      _windowSizeUpdateScheduled = NO;
+      [self applyWindowSizeUpdate];
+    });
+  });
 }
 
 - (void)setAlpha:(CGFloat)alpha {
@@ -254,9 +245,8 @@
     return;
   }
   [pagPlayer setProgress:progress];
-  auto duration = [pagPlayer duration];
   if (_isVisible) {
-    [animator setDuration:duration];
+    [animator setDuration:[pagPlayer duration]];
   }
   [pagPlayer flush];
 }

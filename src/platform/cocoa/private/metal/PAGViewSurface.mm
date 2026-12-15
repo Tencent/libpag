@@ -84,8 +84,13 @@ std::unique_lock<std::mutex> PAGViewSurface::Lock(std::mutex& mutex) {
   return std::unique_lock<std::mutex>(mutex);
 }
 
-std::unique_lock<std::mutex> PAGViewSurface::TryLock(std::mutex& mutex) {
-  return std::unique_lock<std::mutex>(mutex, std::try_to_lock);
+bool PAGViewSurface::TryUpdateWindowSize(id view, ::PAGSurface* surface, std::mutex& mutex) {
+  auto autoLock = std::unique_lock<std::mutex>(mutex, std::try_to_lock);
+  if (!autoLock.owns_lock()) {
+    return false;
+  }
+  UpdateWindowSize(view, surface);
+  return true;
 }
 
 }  // namespace pag::cocoa

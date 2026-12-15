@@ -16,6 +16,7 @@
 //
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
@@ -61,6 +62,13 @@ PAG_TEST(PAGPlayerTest, durationAfterFileEdits) {
   EXPECT_EQ(player.duration(), 3000000);
   file->setStartTime(1000000);
   EXPECT_EQ(player.duration(), 3000000);
+  file->setDuration(0);
+  EXPECT_EQ(player.duration(), 10000000);
+  file->setDuration(2000000);
+  file->setDuration(-1);
+  EXPECT_EQ(player.duration(), 10000000);
+  file->setDuration(2030000);
+  EXPECT_EQ(player.duration(), 2000000);
   player.setComposition(nullptr);
   EXPECT_EQ(player.duration(), 0);
 }
@@ -193,70 +201,197 @@ PAG_TEST(PAGPlayerTest, durationAfterStageRootChanges) {
   EXPECT_EQ(player.duration(), 0);
 }
 
-#ifdef PAG_TEST_ACCESS_PRIVATE
 namespace {
-struct DurationLockState {
-  std::mutex mutex;
-  std::condition_variable condition;
-  bool locked = false;
-  bool releaseRequested = false;
-  bool released = false;
+class DurationTestPlayer : public PAGPlayer {
+ public:
+  std::shared_ptr<std::mutex> getRootLocker() {
+    return rootLocker;
+  }
 };
 
-/**
- * Holds the render mutex until the query finishes, with a timeout to rescue an old blocking getter.
- */
-void HoldDurationRootLock(std::shared_ptr<std::mutex> rootLocker, DurationLockState* state) {
-  std::lock_guard<std::mutex> rootLock(*rootLocker);
-  std::unique_lock<std::mutex> stateLock(state->mutex);
-  state->locked = true;
-  state->condition.notify_all();
-  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-  while (!state->releaseRequested) {
-    if (state->condition.wait_until(stateLock, deadline) == std::cv_status::timeout) {
-      break;
-    }
+class DurationProbeComposition : public PAGComposition {
+ public:
+  static std::shared_ptr<DurationProbeComposition> Make(PAGPlayer* player) {
+    auto composition =
+        std::shared_ptr<DurationProbeComposition>(new DurationProbeComposition(player));
+    composition->weakThis = composition;
+    return composition;
   }
-  state->released = true;
+
+  int64_t durationOnAdd = -1;
+  int64_t durationOnRemove = -1;
+
+ protected:
+  void onAddToStage(PAGStage* pagStage) override {
+    durationOnAdd = player->duration();
+    PAGComposition::onAddToStage(pagStage);
+  }
+
+  void onRemoveFromStage() override {
+    durationOnRemove = player->duration();
+    PAGComposition::onRemoveFromStage();
+  }
+
+ private:
+  PAGPlayer* player;
+
+  explicit DurationProbeComposition(PAGPlayer* player) : PAGComposition(100, 100), player(player) {
+  }
+};
+
+struct DurationQueryState {
+  std::mutex mutex;
+  std::condition_variable condition;
+  bool started = false;
+  bool completed = false;
+  int64_t duration = 0;
+};
+
+void QueryPlayerDuration(PAGPlayer* player, DurationQueryState* state) {
+  {
+    std::lock_guard<std::mutex> stateLock(state->mutex);
+    state->started = true;
+    state->condition.notify_all();
+  }
+  auto duration = player->duration();
+  std::lock_guard<std::mutex> stateLock(state->mutex);
+  state->duration = duration;
+  state->completed = true;
+  state->condition.notify_all();
+}
+
+struct DurationReadState {
+  std::atomic<bool> stop = false;
+  std::atomic<int> reads = 0;
+  int invalidReads = 0;
+};
+
+void ObservePlayerDuration(PAGPlayer* player, DurationReadState* state) {
+  while (!state->stop.load()) {
+    auto duration = player->duration();
+    if (duration != 1000000 && duration != 3000000) {
+      state->invalidReads++;
+    }
+    state->reads++;
+  }
 }
 }  // namespace
 
 /**
- * Public duration completes while a background render operation still owns rootLocker.
+ * Public duration completes while another thread still owns rootLocker on every compiler.
  */
 PAG_TEST(PAGPlayerTest, durationDoesNotWaitForRootLock) {
-  PAGPlayer player;
+  DurationTestPlayer player;
   auto root = PAGComposition::Make(100, 100);
   auto solid = PAGSolidLayer::Make(1000000, 100, 100, Red);
   ASSERT_TRUE(root->addLayer(solid));
   player.setComposition(root);
-  DurationLockState state;
-  std::thread worker(HoldDurationRootLock, root->rootLocker, &state);
-  bool locked = false;
+  DurationQueryState state;
+  std::unique_lock<std::mutex> rootLock(*player.getRootLocker());
+  std::thread worker(QueryPlayerDuration, &player, &state);
+  bool started = false;
+  bool completedWhileLocked = false;
   {
     std::unique_lock<std::mutex> stateLock(state.mutex);
     auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (!state.locked) {
+    while (!state.started) {
       if (state.condition.wait_until(stateLock, deadline) == std::cv_status::timeout) {
         break;
       }
     }
-    locked = state.locked;
+    started = state.started;
+    deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (started && !state.completed) {
+      if (state.condition.wait_until(stateLock, deadline) == std::cv_status::timeout) {
+        break;
+      }
+    }
+    completedWhileLocked = state.completed;
   }
-  auto duration = locked ? player.duration() : 0;
-  bool completedBeforeRelease = false;
-  {
-    std::lock_guard<std::mutex> stateLock(state.mutex);
-    completedBeforeRelease = locked && !state.released;
-    state.releaseRequested = true;
-    state.condition.notify_all();
-  }
+  rootLock.unlock();
   worker.join();
-  EXPECT_TRUE(locked);
-  EXPECT_TRUE(completedBeforeRelease);
-  EXPECT_EQ(duration, 1000000);
+  EXPECT_TRUE(started);
+  EXPECT_TRUE(completedWhileLocked);
+  EXPECT_EQ(state.duration, 1000000);
 }
-#endif
+
+/**
+ * Removing and attaching roots during replacement preserves the previous published duration.
+ */
+PAG_TEST(PAGPlayerTest, durationPublishesAfterCompositionReplacement) {
+  PAGPlayer player;
+  auto first = DurationProbeComposition::Make(&player);
+  auto second = DurationProbeComposition::Make(&player);
+  ASSERT_TRUE(first->addLayer(PAGSolidLayer::Make(1000000, 100, 100, Red)));
+  ASSERT_TRUE(second->addLayer(PAGSolidLayer::Make(3000000, 100, 100, Red)));
+  player.setComposition(first);
+  EXPECT_EQ(first->durationOnAdd, 0);
+  EXPECT_EQ(player.duration(), 1000000);
+  player.setComposition(second);
+  EXPECT_EQ(first->durationOnRemove, 1000000);
+  EXPECT_EQ(second->durationOnAdd, 1000000);
+  EXPECT_EQ(player.duration(), 3000000);
+  player.setComposition(nullptr);
+  EXPECT_EQ(second->durationOnRemove, 3000000);
+  EXPECT_EQ(player.duration(), 0);
+}
+
+/**
+ * Concurrent readers see complete root durations while roots are replaced and edited.
+ */
+PAG_TEST(PAGPlayerTest, durationDuringConcurrentEdits) {
+  PAGPlayer player;
+  auto first = PAGComposition::Make(100, 100);
+  auto second = PAGComposition::Make(100, 100);
+  auto firstSolid = PAGSolidLayer::Make(1000000, 100, 100, Red);
+  auto secondSolid = PAGSolidLayer::Make(3000000, 100, 100, Red);
+  ASSERT_TRUE(first->addLayer(firstSolid));
+  ASSERT_TRUE(second->addLayer(secondSolid));
+  player.setComposition(first);
+  DurationReadState state;
+  std::thread worker(ObservePlayerDuration, &player, &state);
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (state.reads.load() == 0 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::yield();
+  }
+  for (int index = 0; index < 1000; index++) {
+    player.setComposition(second);
+    secondSolid->setStartTime(-2000000);
+    secondSolid->setStartTime(0);
+    player.setComposition(first);
+    firstSolid->setStartTime(2000000);
+    firstSolid->setStartTime(0);
+  }
+  state.stop = true;
+  worker.join();
+  EXPECT_GT(state.reads.load(), 0);
+  EXPECT_EQ(state.invalidReads, 0);
+  EXPECT_EQ(player.duration(), 1000000);
+}
+
+/**
+ * Root duration retains frame conversion semantics when child frame rates differ.
+ */
+PAG_TEST(PAGPlayerTest, durationAfterMixedFrameRateEdits) {
+  PAGPlayer player;
+  auto root = PAGComposition::Make(100, 100);
+  auto file = LoadPAGFile("resources/apitest/test.pag");
+  ASSERT_NE(file, nullptr);
+  ASSERT_EQ(file->frameRate(), 25);
+  auto solid = PAGSolidLayer::Make(1000000, 100, 100, Red);
+  ASSERT_EQ(solid->frameRate(), 60);
+  ASSERT_TRUE(root->addLayer(file));
+  ASSERT_TRUE(root->addLayer(solid));
+  player.setComposition(root);
+  file->setDuration(2030000);
+  EXPECT_EQ(file->duration(), 2000000);
+  EXPECT_EQ(player.duration(), root->duration());
+  EXPECT_EQ(player.duration(), 2000000);
+  file->setStartTime(70000);
+  EXPECT_EQ(player.duration(), root->duration());
+  EXPECT_EQ(root->removeLayer(solid), solid);
+  EXPECT_EQ(player.duration(), file->startTime() + file->duration());
+}
 
 /**
  * 用例描述: PAGPlayerTest基础功能

@@ -63,13 +63,29 @@ std::shared_ptr<PAGComposition> PAGStage::getRootComposition() {
   return std::static_pointer_cast<PAGComposition>(layer);
 }
 
+void PAGStage::setRootComposition(std::shared_ptr<PAGComposition> composition) {
+  rootCompositionChanging = true;
+  auto root = getRootComposition();
+  if (root) {
+    doRemoveLayer(0);
+  }
+  if (composition) {
+    doAddLayer(composition, 0);
+  }
+  rootCompositionChanging = false;
+  updateRootDuration();
+}
+
 int64_t PAGStage::getRootDuration() const {
-  return rootDuration.load();
+  return publishedRootDuration.load();
 }
 
 void PAGStage::updateRootDuration() {
+  if (rootCompositionChanging) {
+    return;
+  }
   auto root = getRootComposition();
-  rootDuration.store(root ? root->durationInternal() : 0);
+  publishedRootDuration.store(root ? root->durationInternal() : 0);
 }
 
 uint32_t PAGStage::getContentVersion() const {

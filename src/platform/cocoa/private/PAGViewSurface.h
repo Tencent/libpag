@@ -66,10 +66,10 @@ class __attribute__((visibility("hidden"))) PAGViewSurface {
   static std::unique_lock<std::mutex> Lock(std::mutex& mutex);
 
   /**
-   * Tries to lock the view-owned mutex without blocking. Returns an empty lock if the mutex is
-   * busy. The caller must defer its update and retry later.
+   * Updates window-dependent drawable sizes without blocking. Returns false only when the
+   * view-owned mutex is busy. Backends requiring no window update return true without locking.
    */
-  static std::unique_lock<std::mutex> TryLock(std::mutex& mutex);
+  static bool TryUpdateWindowSize(id view, ::PAGSurface* surface, std::mutex& mutex);
 };
 
 }  // namespace pag::cocoa
