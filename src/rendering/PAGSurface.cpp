@@ -390,8 +390,8 @@ bool PAGSurface::draw(RenderCache* cache, std::shared_ptr<Graphic> graphic,
     auto copyRecording = context->flush();
     const bool hadCopyRecording = copyRecording != nullptr;
     tgfx::BackendSemaphore copySemaphore = {};
-    const bool copySubmitted = context->submit(
-        std::move(copyRecording), false, requestSemaphore ? &copySemaphore : nullptr);
+    const bool copySubmitted = context->submit(std::move(copyRecording), false,
+                                               requestSemaphore ? &copySemaphore : nullptr);
     if (hadCopyRecording && !copySubmitted) {
       contentVersion = 0;
       unlockContext();
