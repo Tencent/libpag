@@ -467,7 +467,8 @@ class TextureLayerBakePass {
       baked.imageSrc = "data:image/png;base64," + Base64Encode(png->bytes(), png->size());
     }
     (*_out)[layer] = std::move(baked);
-    _context->addWarning("HTMLExporter: TextureFilter on layer '" + LayerDescription(layer) +
+    _context->addWarning("HTMLExporter: warning: TextureFilter on layer '" +
+                         LayerDescription(layer) +
                          "' was rasterized to preserve native PAGX pixels.");
     return true;
   }
@@ -521,7 +522,7 @@ void HTMLTextureFilterRenderer::RenderAll(
   auto& buildResult = *context->layerBuildResult;
   if (buildResult.root == nullptr) {
     context->addWarning(
-        "HTMLExporter: failed to build the tgfx layer tree for TextureFilter "
+        "HTMLExporter: warning: failed to build the tgfx layer tree for TextureFilter "
         "rasterization; using native approximation.");
     return;
   }

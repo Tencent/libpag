@@ -1320,9 +1320,8 @@ Transforms colors using a 4×5 color matrix.
 
 Overlays procedural Perlin noise on the layer. Accepts the same noise parameters as NoiseStyle (§5.3.4).
 
-When a layer has a TextBox or an explicit layout frame, the procedural filter anchor uses that
-layout size, matching TextureFilter. Changing the layout width or height can therefore re-anchor
-the noise; this shared behavior is intentional.
+Procedural filters anchor to the layer's rendered content bounds. Changing a layout frame alone
+does not re-anchor the noise unless the rendered content bounds also change.
 
 #### 5.4.7 TextureFilter
 
@@ -1334,7 +1333,7 @@ Displaces the layer content with a procedural GPU noise texture.
 | `sizeY` | float | 0.5 | Vertical texture cell size in layer-local units in [0, 100]; zero is identity |
 | `radius` | float | 4 | Displacement radius in layer-local units in [0, 100] |
 | `seed` | uint32 | 0 | Deterministic texture pattern selector |
-| `clipToShape` | boolean | false | Clip displaced output to the input silhouette; transparent displaced samples reveal the undisplaced input |
+| `clipToShape` | boolean | false | Clip displaced output to the input silhouette; transparent displaced samples smoothly converge to the undisplaced input color |
 
 Texture parameters use layer-local units and are serialized 1:1. Animated
 `sizeX`, `sizeY`, and `radius` values are resolved before serialization; PAGX does not apply an

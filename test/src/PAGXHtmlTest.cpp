@@ -2902,6 +2902,8 @@ CLI_TEST(PAGXHtmlTest, ShadowSpreadWarnings) {
         EXPECT_TRUE(warnings.empty());
       } else {
         ASSERT_EQ(warnings.size(), 2u);
+        EXPECT_EQ(warnings[0].rfind("HTMLExporter: warning:", 0), 0u);
+        EXPECT_EQ(warnings[1].rfind("HTMLExporter: warning:", 0), 0u);
         EXPECT_NE(warnings[0].find("DropShadowStyle spread"), std::string::npos);
         EXPECT_NE(warnings[1].find("InnerShadowStyle spread"), std::string::npos);
         EXPECT_NE(warnings[0].find("layer 'panel'"), std::string::npos);
@@ -2949,6 +2951,7 @@ CLI_TEST(PAGXHtmlTest, TextureFilterRoundTrip) {
   auto html = ConvertToHTML(doc, options, &warnings);
   ASSERT_FALSE(html.empty());
   ASSERT_EQ(warnings.size(), 1u);
+  EXPECT_EQ(warnings[0].rfind("HTMLExporter: warning:", 0), 0u);
   EXPECT_NE(warnings[0].find("TextureFilter on layer"), std::string::npos);
   EXPECT_NE(warnings[0].find("feTurbulence approximation"), std::string::npos);
   EXPECT_NE(html.find("<feTurbulence"), std::string::npos);
@@ -3280,6 +3283,7 @@ CLI_TEST(PAGXHtmlTest, TextureFilterRasterizesByDefault) {
   EXPECT_NE(html.find("tmp-assets/texture_"), std::string::npos) << html;
   EXPECT_EQ(html.find("<feTurbulence"), std::string::npos) << html;
   ASSERT_EQ(warnings.size(), 1u);
+  EXPECT_EQ(warnings[0].rfind("HTMLExporter: warning:", 0), 0u);
   EXPECT_NE(warnings[0].find("was rasterized"), std::string::npos);
 }
 

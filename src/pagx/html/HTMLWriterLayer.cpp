@@ -2296,7 +2296,8 @@ void HTMLWriter::applyLayerStylesAndFilters(const Layer* layer,
         auto shadow = static_cast<const DropShadowStyle*>(layerStyle);
         if (shadow->spread != 0) {
           _ctx->addWarning(
-              "HTMLExporter: DropShadowStyle spread is not supported and was ignored on layer '" +
+              "HTMLExporter: warning: DropShadowStyle spread is not supported and was ignored on "
+              "layer '" +
               (layer->id.empty() ? std::string("(unnamed)") : layer->id) + "'.");
         }
         if (hasBlendMode) {
@@ -2396,7 +2397,8 @@ void HTMLWriter::applyLayerStylesAndFilters(const Layer* layer,
         auto shadow = static_cast<const InnerShadowStyle*>(layerStyle);
         if (shadow->spread != 0) {
           _ctx->addWarning(
-              "HTMLExporter: InnerShadowStyle spread is not supported and was ignored on layer '" +
+              "HTMLExporter: warning: InnerShadowStyle spread is not supported and was ignored on "
+              "layer '" +
               (layer->id.empty() ? std::string("(unnamed)") : layer->id) + "'.");
         }
         if (hasBlendMode) {

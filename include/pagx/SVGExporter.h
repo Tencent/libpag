@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <type_traits>
@@ -42,7 +43,8 @@ struct SVGExportOptions {
   uint32_t structSize = sizeof(SVGExportOptions);
 
   /**
-   * Version of the option semantics. The default is CURRENT_VERSION.
+   * Reserved for future semantic compatibility checks. The exporter currently ignores this field;
+   * `structSize` alone determines which option fields are readable.
    */
   uint32_t version = CURRENT_VERSION;
 
@@ -130,6 +132,8 @@ struct SVGExportOptions {
 
 static_assert(std::is_standard_layout<SVGExportOptions>::value,
               "SVGExportOptions must remain standard-layout.");
+static_assert(offsetof(SVGExportOptions, structSize) == 0,
+              "SVGExportOptions::structSize must remain the first field.");
 
 /**
  * SVGExporter converts a PAGXDocument into SVG format.

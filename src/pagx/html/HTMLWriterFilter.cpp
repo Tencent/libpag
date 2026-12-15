@@ -551,11 +551,12 @@ std::string HTMLWriter::writeFilterDefs(const std::vector<LayerFilter*>& filters
     auto name = layer != nullptr && !layer->id.empty() ? layer->id : std::string("(unnamed)");
     auto reason = _ctx->textureFallbackReasons.find(layer);
     if (reason != _ctx->textureFallbackReasons.end()) {
-      _ctx->addWarning("HTMLExporter: TextureFilter on layer '" + name + "' " + reason->second +
+      _ctx->addWarning("HTMLExporter: warning: TextureFilter on layer '" + name + "' " +
+                       reason->second +
                        "; using the HTML feTurbulence approximation because rendered pixels may "
                        "differ from the native PAGX output.");
     } else {
-      _ctx->addWarning("HTMLExporter: TextureFilter on layer '" + name +
+      _ctx->addWarning("HTMLExporter: warning: TextureFilter on layer '" + name +
                        "' uses an feTurbulence approximation; rendered pixels may differ from the "
                        "native PAGX output.");
     }
@@ -727,7 +728,7 @@ std::string HTMLWriter::writeMaskCSS(const Layer* mask, MaskType type) {
       auto suffix = reason != _ctx->textureFallbackReasons.end()
                         ? reason->second
                         : std::string("could not be rasterized");
-      _ctx->addWarning("HTMLExporter: TextureFilter on mask layer '" +
+      _ctx->addWarning("HTMLExporter: warning: TextureFilter on mask layer '" +
                        (mask->id.empty() ? std::string("(unnamed)") : mask->id) + "' " + suffix +
                        "; the mask filter was omitted.");
     }

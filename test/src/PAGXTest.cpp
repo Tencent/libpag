@@ -828,7 +828,7 @@ PAGX_TEST(PAGXTest, TextureFilterOutsetUsesFilterBoundsAndNormalization) {
   const auto defaultOutset = pagx::TextureFilterOutset(texture);
   texture->radius = 20;
   texture->clipToShape = false;
-  EXPECT_FLOAT_EQ(pagx::TextureFilterOutset(texture), 53.0f);
+  EXPECT_FLOAT_EQ(pagx::TextureFilterOutset(texture), 50.0f);
 
   texture->clipToShape = true;
   EXPECT_FLOAT_EQ(pagx::TextureFilterOutset(texture), 0.0f);
@@ -982,12 +982,6 @@ PAGX_TEST(PAGXTest, TextureFilterRoundTripAndRuntime) {
   ASSERT_TRUE(binding != nullptr);
   auto runtimeTexture = binding->get<tgfx::TextureFilter>(reloadedTexture);
   ASSERT_TRUE(runtimeTexture != nullptr);
-  auto runtimeLayer = binding->get<pagx::PAGXVectorLayer>(reloaded->layers.front());
-  ASSERT_TRUE(runtimeLayer != nullptr);
-  auto filterContentSize = runtimeLayer->filterContentSize();
-  ASSERT_TRUE(filterContentSize.has_value());
-  EXPECT_FLOAT_EQ(filterContentSize->width, 200.0f);
-  EXPECT_FLOAT_EQ(filterContentSize->height, 150.0f);
   EXPECT_FLOAT_EQ(runtimeTexture->sizeX(), 36.0f);
   EXPECT_FLOAT_EQ(runtimeTexture->sizeY(), 18.0f);
   EXPECT_FLOAT_EQ(runtimeTexture->radius(), 12.0f);
@@ -1028,126 +1022,6 @@ PAGX_TEST(PAGXTest, TextureFilterRuntimeNormalizesParameters) {
   EXPECT_FLOAT_EQ(runtimeFilter->sizeX(), 0.0f);
   EXPECT_FLOAT_EQ(runtimeFilter->sizeY(), 100.0f);
   EXPECT_FLOAT_EQ(runtimeFilter->radius(), pagx::Default<pagx::TextureFilter>().radius);
-}
-
-// A TextBox resize can leave the rendered glyph bounds unchanged. The texture phase must still
-// follow the layout frame so it matches design-tool behavior.
-PAGX_TEST(PAGXTest, TextureFilterFollowsTextBoxFilterContentSize) {
-  auto doc = pagx::PAGXDocument::Make(400, 180);
-  auto layer = doc->makeNode<pagx::Layer>();
-  layer->width = 400;
-  layer->height = 180;
-  doc->layers.push_back(layer);
-
-  auto typeface =
-      Typeface::MakeFromPath(ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf"));
-  ASSERT_TRUE(typeface != nullptr);
-  pagx::FontConfig fontConfig;
-  fontConfig.registerFont(ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf"), 0,
-                          typeface->fontFamily(), typeface->fontStyle());
-
-  auto textBox = doc->makeNode<pagx::TextBox>();
-  textBox->width = 200.0f;
-  textBox->height = 80.0f;
-  auto text = doc->makeNode<pagx::Text>();
-  text->text = "Texture";
-  text->fontFamily = typeface->fontFamily();
-  text->fontStyle = typeface->fontStyle();
-  text->fontSize = 52.0f;
-  auto fill = doc->makeNode<pagx::Fill>();
-  auto color = doc->makeNode<pagx::SolidColor>();
-  color->color = {0.0f, 0.0f, 1.0f, 1.0f};
-  fill->color = color;
-  textBox->elements = {text, fill};
-  layer->contents.push_back(textBox);
-
-  auto texture = doc->makeNode<pagx::TextureFilter>("texture");
-  texture->sizeX = 16.0f;
-  texture->sizeY = 12.0f;
-  texture->radius = 8.0f;
-  texture->seed = 3491;
-  texture->clipToShape = false;
-  layer->filters.push_back(texture);
-
-  doc->applyLayout(&fontConfig);
-  const auto textBoundsBefore = text->layoutBounds();
-  auto scene = pagx::PAGScene::Make(doc);
-  ASSERT_TRUE(scene != nullptr);
-
-  auto readScenePixels = [&] {
-    constexpr int Width = 400;
-    constexpr int Height = 180;
-    auto surface = pagx::PAGSurface::MakeOffscreen(Width, Height);
-    EXPECT_TRUE(surface != nullptr);
-    if (surface == nullptr || !scene->draw(surface)) {
-      return std::vector<uint8_t>{};
-    }
-    std::vector<uint8_t> pixels(static_cast<size_t>(Width) * Height * 4);
-    if (!surface->readPixels(pixels.data(), Width * 4)) {
-      pixels.clear();
-    }
-    return pixels;
-  };
-  auto checkFilterContentSize = [&](float expectedWidth) {
-    auto runtimeLayer = scene->mutableBinding()->get<pagx::PAGXVectorLayer>(layer);
-    ASSERT_TRUE(runtimeLayer != nullptr);
-    auto size = runtimeLayer->filterContentSize();
-    ASSERT_TRUE(size.has_value());
-    EXPECT_FLOAT_EQ(size->width, expectedWidth);
-    EXPECT_FLOAT_EQ(size->height, 80.0f);
-  };
-
-  checkFilterContentSize(200.0f);
-  auto compactPixels = readScenePixels();
-  ASSERT_FALSE(compactPixels.empty());
-
-  textBox->width = 400.0f;
-  doc->notifyChange({layer}, /*layoutChanged=*/true);
-  EXPECT_EQ(text->layoutBounds().width, textBoundsBefore.width);
-  EXPECT_EQ(text->layoutBounds().height, textBoundsBefore.height);
-  checkFilterContentSize(400.0f);
-
-  auto widePixels = readScenePixels();
-  ASSERT_EQ(widePixels.size(), compactPixels.size());
-  auto changedPixels = pag::CountChangedPixels(compactPixels, widePixels);
-  ASSERT_GE(changedPixels, 0);
-  EXPECT_GT(changedPixels, 100);
-
-  auto runtimeLayer = scene->mutableBinding()->get<pagx::PAGXVectorLayer>(layer);
-  ASSERT_TRUE(runtimeLayer != nullptr);
-  runtimeLayer->setFilterContentSize(tgfx::Size::Make(0.0f, 0.0f));
-  EXPECT_FALSE(runtimeLayer->filterContentSize().has_value());
-}
-
-PAGX_TEST(PAGXTest, NoiseFilterSharesTextBoxFilterContentSize) {
-  auto doc = pagx::PAGXDocument::Make(400, 180);
-  auto* layer = doc->makeNode<pagx::Layer>();
-  layer->width = 400;
-  layer->height = 180;
-  auto* textBox = doc->makeNode<pagx::TextBox>();
-  textBox->width = 200;
-  textBox->height = 80;
-  auto* noise = doc->makeNode<pagx::NoiseFilter>("noise");
-  layer->contents = {textBox};
-  layer->filters = {noise};
-  doc->layers = {layer};
-  doc->applyLayout();
-
-  auto scene = pagx::PAGScene::Make(doc);
-  ASSERT_NE(scene, nullptr);
-  auto runtimeNoise = scene->mutableBinding()->get<tgfx::NoiseFilter>(noise);
-  ASSERT_NE(runtimeNoise, nullptr);
-  auto runtimeLayer = scene->mutableBinding()->get<pagx::PAGXVectorLayer>(layer);
-  ASSERT_NE(runtimeLayer, nullptr);
-  ASSERT_TRUE(runtimeLayer->filterContentSize().has_value());
-  EXPECT_FLOAT_EQ(runtimeLayer->filterContentSize()->width, 200.0f);
-  EXPECT_FLOAT_EQ(runtimeLayer->filterContentSize()->height, 80.0f);
-
-  textBox->width = 400;
-  doc->notifyChange({layer}, true);
-  ASSERT_TRUE(runtimeLayer->filterContentSize().has_value());
-  EXPECT_FLOAT_EQ(runtimeLayer->filterContentSize()->width, 400.0f);
-  EXPECT_FLOAT_EQ(runtimeLayer->filterContentSize()->height, 80.0f);
 }
 
 CLI_TEST(PAGXTextureFilterCliTest, ZeroSizeAndRangeClamp) {
@@ -1201,35 +1075,6 @@ CLI_TEST(PAGXTextureFilterCliTest, SeedUsesStrictUnsignedDecimal) {
   auto* texture = valid->findNode<pagx::TextureFilter>("texture");
   ASSERT_NE(texture, nullptr);
   EXPECT_EQ(texture->seed, 3599059538U);
-}
-
-CLI_TEST(PAGXTextureFilterCliTest, RemovingProceduralFilterClearsLayoutContentSize) {
-  auto doc = pagx::PAGXDocument::Make(200, 100);
-  auto* layer = doc->makeNode<pagx::Layer>();
-  layer->width = 200;
-  layer->height = 100;
-  auto* rect = doc->makeNode<pagx::Rectangle>();
-  rect->position = {100, 50};
-  rect->size = {80, 40};
-  auto* fill = doc->makeNode<pagx::Fill>();
-  auto* color = doc->makeNode<pagx::SolidColor>();
-  color->color = {0.2f, 0.4f, 0.8f, 1.0f};
-  fill->color = color;
-  auto* noise = doc->makeNode<pagx::NoiseFilter>();
-  layer->contents = {rect, fill};
-  layer->filters = {noise};
-  doc->layers = {layer};
-  doc->applyLayout();
-
-  auto scene = pagx::PAGScene::Make(doc);
-  ASSERT_NE(scene, nullptr);
-  auto runtimeLayer = scene->mutableBinding()->get<pagx::PAGXVectorLayer>(layer);
-  ASSERT_NE(runtimeLayer, nullptr);
-  ASSERT_TRUE(runtimeLayer->filterContentSize().has_value());
-
-  layer->filters.clear();
-  doc->notifyChange({layer}, false);
-  EXPECT_FALSE(runtimeLayer->filterContentSize().has_value());
 }
 
 /**

@@ -8594,20 +8594,20 @@
     "PAGXTest": {
         "GetRequiredFontsCrossDocument": "d4a6fd2e9",
         "LayerBuilderAPIConsistency": "60a88e548",
-        "NoiseFilterAllElements": "a23eae586",
+        "NoiseFilterAllElements": "3d4d94157",
         "NoiseFilterAnimation": {
             "frame_0": "3b3694731",
             "frame_1": "3b3694731",
-            "frame_10": "5f853ca7b",
-            "frame_11": "5f853ca7b",
+            "frame_10": "3d4d94157",
+            "frame_11": "3d4d94157",
             "frame_2": "3b3694731",
             "frame_3": "3b3694731",
             "frame_4": "3b3694731",
             "frame_5": "3b3694731",
-            "frame_6": "5f853ca7b",
-            "frame_7": "5f853ca7b",
-            "frame_8": "5f853ca7b",
-            "frame_9": "5f853ca7b"
+            "frame_6": "3d4d94157",
+            "frame_7": "3d4d94157",
+            "frame_8": "3d4d94157",
+            "frame_9": "3d4d94157"
         },
         "NoiseFilterModes": "3b3694731",
         "NoiseStyleBlendModeOnImage": "3b3694731",

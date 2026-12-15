@@ -417,6 +417,8 @@ class HTMLWriterContext {
   std::unordered_set<const Layer*> textureFallbackLayers = {};
   std::unordered_map<const Layer*, std::string> textureFallbackReasons = {};
 
+  // Every HTML exporter warning uses the `HTMLExporter: warning:` prefix so callers can classify
+  // entries consistently when they are collected in `warnings`.
   void addWarning(std::string message);
 
   // State that only the animation export needs. Keeping it in one place separates keyframe

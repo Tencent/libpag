@@ -52,7 +52,7 @@ class TextureFilter : public LayerFilter {
 
   /**
    * Clip the displaced output to the input shape. Forward output bounds stay inside the input
-   * silhouette, and transparent displaced samples reveal the undisplaced input.
+   * silhouette, and transparent displaced samples smoothly converge to the undisplaced input color.
    */
   bool clipToShape = false;
 

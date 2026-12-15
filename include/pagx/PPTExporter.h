@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -44,7 +45,8 @@ struct PPTExportOptions {
   uint32_t structSize = sizeof(PPTExportOptions);
 
   /**
-   * Version of the option semantics. The default is CURRENT_VERSION.
+   * Reserved for future semantic compatibility checks. The exporter currently ignores this field;
+   * `structSize` alone determines which option fields are readable.
    */
   uint32_t version = CURRENT_VERSION;
 
@@ -129,6 +131,8 @@ struct PPTExportOptions {
 
 static_assert(std::is_standard_layout<PPTExportOptions>::value,
               "PPTExportOptions must remain standard-layout.");
+static_assert(offsetof(PPTExportOptions, structSize) == 0,
+              "PPTExportOptions::structSize must remain the first field.");
 
 /**
  * PPTExporter converts one or more PAGXDocuments into PPTX (PowerPoint) format. Each PAGXDocument

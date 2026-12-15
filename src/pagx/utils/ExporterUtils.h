@@ -39,6 +39,8 @@ namespace pagx {
 /**
  * Reads one field from an extensible export-options struct. `structSize` describes the readable
  * prefix supplied by the caller; fields outside that prefix use `fallback`.
+ * New exporter option structs that need to remain readable across header versions should opt in
+ * by placing a `structSize` field at offset 0 and using this helper for appended fields.
  */
 template <typename Options, typename T>
 T ReadExportOption(const Options& options, std::size_t offset, T fallback) {
