@@ -33,6 +33,9 @@ namespace detail {
  * kept here: anything outside the import implementation has no reason to reach for it.
  */
 struct DocumentAccess {
+  // Measures the in-progress layer tree without mounting imports or marking layout complete.
+  static void MeasureLayers(PAGXDocument& document);
+  static void ClearMeasurements(PAGXDocument& document);
   static void RegisterNode(PAGXDocument& document, Node* node, const std::string& id);
 };
 

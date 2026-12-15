@@ -375,6 +375,15 @@ std::string TransformTransformOrigin(const std::string& value, const PropertyCon
   return Trim(value);
 }
 
+std::string TransformBorderRadius(const std::string& value, const PropertyContext& ctx,
+                                  HTMLTransformContext& diagnostics) {
+  auto slash = value.find('/');
+  if (slash == std::string::npos) return ResolveLengthShorthand(value, ctx, diagnostics);
+  auto x = ResolveLengthShorthand(value.substr(0, slash), ctx, diagnostics);
+  auto y = ResolveLengthShorthand(value.substr(slash + 1), ctx, diagnostics);
+  return x.empty() || y.empty() ? std::string() : x + " / " + y;
+}
+
 struct PropertyEntry {
   const char* name;
   PropAction action;
@@ -435,8 +444,7 @@ const PropertyEntry SubsetPropertyEntries[] = {
     // (polygon/path/circle/ellipse/inset) are also kept and synthesised into the same contour mask.
     {"clip-path", PropAction::Transform, &TransformClipPath, nullptr},
     {"border", PropAction::Transform, &TransformBorder, nullptr},
-    // border-radius accepts 1-4 lengths or percentages; ResolveLengthShorthand handles both.
-    {"border-radius", PropAction::Transform, &ResolveLengthShorthand, nullptr},
+    {"border-radius", PropAction::Transform, &TransformBorderRadius, nullptr},
     {"box-shadow", PropAction::Keep, nullptr, nullptr},
     {"filter", PropAction::Keep, nullptr, nullptr},
     {"backdrop-filter", PropAction::Keep, nullptr, nullptr},

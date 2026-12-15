@@ -271,6 +271,8 @@ struct HTMLBoxAttributes {
   float borderRadiusTRPx = 0.0f;
   float borderRadiusBRPx = 0.0f;
   float borderRadiusBLPx = 0.0f;
+  // Vertical radii for the optional second half of the CSS slash syntax.
+  float borderRadiusY[4] = {NAN, NAN, NAN, NAN};
   bool borderRadiusSet = false;
   bool borderRadiusUniform = true;
   // True when every corner's horizontal radius equals half the box width and every corner's

@@ -112,33 +112,7 @@ class HTMLParserContext {
                         const std::string& svgSource, const std::string& svgContent);
   void finishImageLayouts();
 
-  // Recovers a CSS `url(...)` background into an `ImagePattern` Fill appended to `layer`
-  // (the inverse of `HTMLWriter`'s ImagePattern emission). `background-size` selects the
-  // scaleMode (contain/cover/100% 100% → LetterBox/Zoom/Stretch); any explicit pixel size or a
-  // tiling `background-repeat` falls back to ScaleMode::None with the pattern matrix carrying the
-  // per-axis scale and the position offset. Returns true when a fill was emitted. The layer's
-  // background geometry must already be present (added by `applyBackgroundVisuals`).
-  bool applyBackgroundImageFill(const HTMLBoxAttributes& box, Layer* layer);
   HTMLBackgroundImage resolveBackgroundImage(const std::string& value);
-
-  // Recovers a CSS `url(...)` background whose source is an SVG — an inline `data:image/svg+xml`
-  // URI (`svgContent` carries the decoded payload) or an external `.svg` reference
-  // (`svgContent` empty, `svgSource` the path) — as an inline-`<svg>` import directive instead of
-  // a raster `ImagePattern`. `<Image>` only carries the formats every renderer is required to
-  // decode (PNG/JPEG/WebP/GIF), so an SVG registered as an image would never paint anywhere;
-  // routing it through the directive keeps the icon as editable vector nodes after `pagx resolve`.
-  // `background-size` / `background-position` replay onto the directive host with the same CSS
-  // model as the raster path. A tiling `background-repeat` whose tile is smaller than the element
-  // box needs repeated copies that a single directive cannot express, and returns false so the
-  // caller falls back to the raster path. Returns true when the directive was emitted. The layer's
-  // background geometry must already be present (added by `applyBackgroundVisuals`).
-  bool applyVectorBackgroundImageFill(const HTMLBoxAttributes& box, Layer* layer,
-                                      const std::string& svgSource, const std::string& svgContent);
-
-  // Intrinsic size in CSS pixels of an SVG payload or local file, or {NaN, NaN} when the source
-  // does not parse or carries no resolvable size. `sourceIsFile` selects SVGImporter::Parse()
-  // instead of ParseString(); results are memoised by source kind and value.
-  std::pair<float, float> resolveSvgIntrinsicSize(const std::string& svgSource, bool sourceIsFile);
 
   // Folds the standard CSS rounded-image wrapper pattern (a container whose only role is
   // to round-clip a single <img> child via `border-radius` + `overflow: hidden`) into a
@@ -412,10 +386,6 @@ class HTMLParserContext {
   // Memoises `resolveFontFaceNames` (family + '\n' + style -> the resolved pair) so each distinct
   // authored pair pays for the platform font lookup at most once.
   std::unordered_map<std::string, std::pair<std::string, std::string>> _fontFaceNameCache = {};
-
-  // Memoises `resolveSvgIntrinsicSize` so a payload or local file shared by many background layers
-  // is parsed once.
-  std::unordered_map<std::string, std::pair<float, float>> _svgIntrinsicSizeCache = {};
 
   float _canvasWidth = 0;
   float _canvasHeight = 0;

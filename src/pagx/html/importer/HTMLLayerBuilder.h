@@ -47,8 +47,13 @@ struct HTMLBackgroundImage {
   ColorSource* color = nullptr;
   float intrinsicWidth = NAN;
   float intrinsicHeight = NAN;
-  // SVG stays vector. The factory creates a fresh import host for each visible tile.
-  std::function<Layer*(float, float)> vectorTile;
+  float intrinsicRatio = NAN;
+  std::string svgSource;
+  std::string svgContent;
+
+  bool isVector() const {
+    return !svgSource.empty() || !svgContent.empty();
+  }
 };
 
 /**
@@ -71,6 +76,11 @@ class HTMLLayerBuilder {
     return _paintTargets[layer];
   }
   void setBackgroundImageResolver(std::function<HTMLBackgroundImage(const std::string&)> resolver);
+  bool hasPendingBackgrounds() const {
+    return !_pendingBackgrounds.empty();
+  }
+  /** Uses measured dimensions for backgrounds on auto, percentage and flex boxes. */
+  void finishBackgrounds();
   static bool usesBackgroundLayout(const HTMLBoxAttributes& box);
 
   // Geometry / fills ------------------------------------------------------------------
@@ -156,6 +166,14 @@ class HTMLLayerBuilder {
                               float bottom, float centerY);
 
  private:
+  struct PendingBackground {
+    Layer* layer;
+    HTMLBoxAttributes box;
+    Fill* foreground;
+  };
+  std::vector<PendingBackground> _pendingBackgrounds;
+  Layer* makeVectorTile(const HTMLBackgroundImage& image, float width, float height);
+  bool applyBackgroundPaint(Layer* layer, const HTMLBoxAttributes& box, Fill* foregroundFill);
   bool applyBackgroundLayers(Layer* layer, const HTMLBoxAttributes& box);
   void applyBackgroundFill(Layer* layer, const HTMLBoxAttributes& box, Element* geometry,
                            bool& emitted);

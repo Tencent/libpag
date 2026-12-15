@@ -57,6 +57,6 @@ bool ResolveBackgroundPosition(const std::string& value, float slackX, float sla
 // Returns false for unsupported/invalid syntax; zero-sized tiles are valid and have zero copies.
 bool ResolveBackgroundLayout(const HTMLBoxAttributes& box, size_t index, float intrinsicWidth,
                              float intrinsicHeight, HTMLValueParser& parser,
-                             HTMLBackgroundLayout& result);
+                             HTMLBackgroundLayout& result, float intrinsicRatio = NAN);
 
 }  // namespace pagx

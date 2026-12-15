@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include "pagx/html/importer/HTMLCSSPosition.h"
 #include "pagx/html/importer/HTMLDetail.h"
+#include "pagx/html/importer/HTMLObjectLayout.h"
 #include "pagx/html/importer/HTMLValueParser.h"
 
 namespace pagx {
@@ -106,7 +107,7 @@ bool ResolveBackgroundPosition(const std::string& value, float slackX, float sla
 
 bool ResolveBackgroundLayout(const HTMLBoxAttributes& box, size_t index, float intrinsicWidth,
                              float intrinsicHeight, HTMLValueParser& parser,
-                             HTMLBackgroundLayout& result) {
+                             HTMLBackgroundLayout& result, float intrinsicRatio) {
   result = {};
   auto origin = BackgroundListEntry(box.backgroundOrigin, index, "padding-box");
   auto clip = BackgroundListEntry(box.backgroundClip, index, "border-box");
@@ -117,18 +118,13 @@ bool ResolveBackgroundLayout(const HTMLBoxAttributes& box, size_t index, float i
   float w = result.origin.width, h = result.origin.height;
   auto size = BackgroundListEntry(box.backgroundSize, index, "auto");
   auto sizes = SplitTopLevelWhitespace(size);
-  bool intrinsic = intrinsicWidth > 0 && intrinsicHeight > 0;
+  if (intrinsicWidth > 0 && intrinsicHeight > 0) intrinsicRatio = intrinsicWidth / intrinsicHeight;
+  bool intrinsic = intrinsicRatio > 0;
+  HTMLImageIntrinsicSize natural = {intrinsicWidth, intrinsicHeight, intrinsicRatio};
   bool autoX = true, autoY = true;
   float tw = NAN, th = NAN;
   if (size == "contain" || size == "cover") {
-    tw = w;
-    th = h;
-    if (intrinsic) {
-      float sx = w / intrinsicWidth, sy = h / intrinsicHeight;
-      float scale = size == "contain" ? std::min(sx, sy) : std::max(sx, sy);
-      tw = intrinsicWidth * scale;
-      th = intrinsicHeight * scale;
-    }
+    if (!ResolveHTMLObjectSize(natural, size, w, h, tw, th)) return false;
     autoX = autoY = false;
   } else {
     if (sizes.empty() || sizes.size() > 2) return false;
@@ -137,12 +133,11 @@ bool ResolveBackgroundLayout(const HTMLBoxAttributes& box, size_t index, float i
     if (!autoX && !Length(sizes[0], w, parser, tw)) return false;
     if (!autoY && !Length(sizes[1], h, parser, th)) return false;
     if (autoX && autoY) {
-      tw = intrinsic ? intrinsicWidth : w;
-      th = intrinsic ? intrinsicHeight : h;
+      if (!ResolveHTMLObjectSize(natural, "none", w, h, tw, th)) return false;
     } else if (autoX) {
-      tw = intrinsic ? th * intrinsicWidth / intrinsicHeight : w;
+      tw = intrinsic ? th * intrinsicRatio : (intrinsicWidth > 0 ? intrinsicWidth : w);
     } else if (autoY) {
-      th = intrinsic ? tw * intrinsicHeight / intrinsicWidth : h;
+      th = intrinsic ? tw / intrinsicRatio : (intrinsicHeight > 0 ? intrinsicHeight : h);
     }
   }
   if (tw < 0 || th < 0 || !std::isfinite(tw) || !std::isfinite(th)) return false;

@@ -21,6 +21,7 @@
 #include <cmath>
 #include <string>
 #include <utility>
+#include "pagx/DocumentAccess.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/html/HTMLWriter.h"
 #include "pagx/html/importer/HTMLDetail.h"
@@ -33,6 +34,7 @@
 #include "pagx/nodes/BlurFilter.h"
 #include "pagx/nodes/ColorMatrixFilter.h"
 #include "pagx/nodes/ColorStop.h"
+#include "pagx/nodes/Composition.h"
 #include "pagx/nodes/ConicGradient.h"
 #include "pagx/nodes/DropShadowFilter.h"
 #include "pagx/nodes/DropShadowStyle.h"
@@ -175,6 +177,7 @@ void HTMLLayerBuilder::bindDocument(PAGXDocument* document) {
   _document = document;
   _outerBoxShadows.clear();
   _paintTargets.clear();
+  _pendingBackgrounds.clear();
   _filterDecoder.bindDocument(document);
 }
 
@@ -316,6 +319,53 @@ void HTMLLayerBuilder::applyLayoutAttributes(Layer* layer, const HTMLBoxAttribut
   }
 }
 
+static void BuildBackgroundOutline(PathData* data, const HTMLBoxAttributes& box,
+                                   const HTMLBackgroundRect& rect) {
+  // CSS derives each inner corner by subtracting the corresponding two edge insets.
+  float rx[4] = {box.borderRadiusTLPx, box.borderRadiusTRPx, box.borderRadiusBRPx,
+                 box.borderRadiusBLPx};
+  float ry[4] = {};
+  for (int i = 0; i < 4; ++i) {
+    ry[i] = std::isfinite(box.borderRadiusY[i]) ? box.borderRadiusY[i] : rx[i];
+  }
+  if (box.borderRadiusEllipse) {
+    for (int i = 0; i < 4; ++i) {
+      rx[i] = box.widthPx * .5f;
+      ry[i] = box.heightPx * .5f;
+    }
+  }
+  float right = box.widthPx - rect.x - rect.width;
+  float bottom = box.heightPx - rect.y - rect.height;
+  float dx[4] = {rect.x, right, right, rect.x};
+  float dy[4] = {rect.y, rect.y, bottom, bottom};
+  for (int i = 0; i < 4; ++i) {
+    rx[i] = std::max(0.0f, rx[i] - dx[i]);
+    ry[i] = std::max(0.0f, ry[i] - dy[i]);
+  }
+  float scale = 1;
+  for (auto pair :
+       {std::make_pair(rect.width, rx[0] + rx[1]), std::make_pair(rect.width, rx[2] + rx[3]),
+        std::make_pair(rect.height, ry[0] + ry[3]), std::make_pair(rect.height, ry[1] + ry[2])}) {
+    if (pair.second > 0) scale = std::min(scale, pair.first / pair.second);
+  }
+  for (int i = 0; i < 4; ++i) {
+    rx[i] *= scale;
+    ry[i] *= scale;
+  }
+
+  float w = rect.width, h = rect.height, k = 1 - BEZIER_KAPPA;
+  data->moveTo(rx[0], 0);
+  data->lineTo(w - rx[1], 0);
+  data->cubicTo(w - rx[1] * k, 0, w, ry[1] * k, w, ry[1]);
+  data->lineTo(w, h - ry[2]);
+  data->cubicTo(w, h - ry[2] * k, w - rx[2] * k, h, w - rx[2], h);
+  data->lineTo(rx[3], h);
+  data->cubicTo(rx[3] * k, h, 0, h - ry[3] * k, 0, h - ry[3]);
+  data->lineTo(0, ry[0]);
+  data->cubicTo(0, ry[0] * k, rx[0] * k, 0, rx[0], 0);
+  data->close();
+}
+
 Element* HTMLLayerBuilder::buildBackgroundGeometry(const HTMLBoxAttributes& box) {
   // `border-radius: 50%` (and the equivalent `50% / 50%`) inscribes a true ellipse in the box.
   // PAGX `Rectangle` only carries a single scalar roundness, so on a non-square box it would
@@ -363,9 +413,13 @@ Element* HTMLLayerBuilder::buildBackgroundGeometry(const HTMLBoxAttributes& box)
   }
 
   auto* data = _document->makeNode<PathData>();
-  BuildPerCornerRoundedRectPathData(*data, box.widthPx, box.heightPx, box.borderRadiusTLPx,
-                                    box.borderRadiusTRPx, box.borderRadiusBRPx,
-                                    box.borderRadiusBLPx);
+  if (std::isfinite(box.borderRadiusY[0])) {
+    BuildBackgroundOutline(data, box, {0, 0, box.widthPx, box.heightPx});
+  } else {
+    BuildPerCornerRoundedRectPathData(*data, box.widthPx, box.heightPx, box.borderRadiusTLPx,
+                                      box.borderRadiusTRPx, box.borderRadiusBRPx,
+                                      box.borderRadiusBLPx);
+  }
   auto* path = _document->makeNode<Path>();
   path->data = data;
   // Path geometry uses the parent layer's local coordinate space (already laid out at the
@@ -379,22 +433,14 @@ Element* HTMLLayerBuilder::buildBackgroundGeometry(const HTMLBoxAttributes& box)
 bool HTMLLayerBuilder::applyBackgroundVisuals(Layer* layer, const HTMLBoxAttributes& box,
                                               Fill* foregroundFill) {
   if (!ClipsBackgroundToText(box) && usesBackgroundLayout(box)) {
-    bool emitted = applyBackgroundLayers(layer, box);
-    applyBoxShadows(layer, box, emitted);
-    // A Layer's contents paint below all of its children. Put replaced content and border
-    // together after the background stack so tiled backgrounds cannot cover the <img>.
-    if (foregroundFill || box.borderSet) {
-      auto* foreground = _document->makeNode<Layer>();
-      foreground->includeInLayout = false;
-      foreground->width = box.widthPx;
-      foreground->height = box.heightPx;
-      auto* geometry = buildBackgroundGeometry(box);
-      foreground->contents.push_back(geometry);
-      if (foregroundFill) foreground->contents.push_back(foregroundFill);
-      applyBorderStroke(foreground, box, geometry, emitted);
-      layer->children.push_back(foreground);
-      emitted = true;
+    bool emitted = false;
+    if (!std::isfinite(box.widthPx) || !std::isfinite(box.heightPx) ||
+        (box.flexGrowSet && box.flexGrow > 0)) {
+      _pendingBackgrounds.push_back({layer, box, foregroundFill});
+    } else {
+      emitted = applyBackgroundPaint(layer, box, foregroundFill);
     }
+    applyBoxShadows(layer, box, emitted);
     applyBackdropFilter(layer, box, emitted);
     return emitted;
   }
@@ -432,8 +478,41 @@ void HTMLLayerBuilder::setBackgroundImageResolver(
   _backgroundImageResolver = std::move(resolver);
 }
 
+bool HTMLLayerBuilder::applyBackgroundPaint(Layer* layer, const HTMLBoxAttributes& box,
+                                            Fill* foregroundFill) {
+  bool emitted = applyBackgroundLayers(layer, box);
+  // A Layer's contents paint below all of its children. Put replaced content and border
+  // together after the background stack so tiled backgrounds cannot cover the <img>.
+  if (foregroundFill || box.borderSet) {
+    auto* foreground = _document->makeNode<Layer>();
+    foreground->includeInLayout = false;
+    foreground->width = box.widthPx;
+    foreground->height = box.heightPx;
+    auto* geometry = buildBackgroundGeometry(box);
+    foreground->contents.push_back(geometry);
+    if (foregroundFill) foreground->contents.push_back(foregroundFill);
+    applyBorderStroke(foreground, box, geometry, emitted);
+    layer->children.push_back(foreground);
+    emitted = true;
+  }
+  return emitted;
+}
+
+void HTMLLayerBuilder::finishBackgrounds() {
+  for (auto& pending : _pendingBackgrounds) {
+    auto* layer = pending.layer;
+    auto bounds = layer->layoutBounds();
+    pending.box.widthPx = bounds.width;
+    pending.box.heightPx = bounds.height;
+    auto content = std::move(layer->children);
+    layer->children.clear();
+    applyBackgroundPaint(layer, pending.box, pending.foreground);
+    layer->children.insert(layer->children.end(), content.begin(), content.end());
+  }
+  _pendingBackgrounds.clear();
+}
+
 bool HTMLLayerBuilder::usesBackgroundLayout(const HTMLBoxAttributes& box) {
-  if (!std::isfinite(box.widthPx) || !std::isfinite(box.heightPx)) return false;
   if (!box.backgroundClip.empty()) return true;
   if (box.backgroundImage.empty()) return false;
   return ToLower(box.backgroundImage).find("url(") != std::string::npos ||
@@ -457,46 +536,8 @@ Layer* HTMLLayerBuilder::makeBackgroundClip(const HTMLBoxAttributes& box,
   mask->height = rect.height;
   mask->left = rect.x;
   mask->top = rect.y;
-  // CSS derives each inner corner by subtracting the corresponding two edge insets.
-  float rx[4] = {box.borderRadiusTLPx, box.borderRadiusTRPx, box.borderRadiusBRPx,
-                 box.borderRadiusBLPx};
-  float ry[4] = {rx[0], rx[1], rx[2], rx[3]};
-  if (box.borderRadiusEllipse) {
-    for (int i = 0; i < 4; ++i) {
-      rx[i] = box.widthPx * .5f;
-      ry[i] = box.heightPx * .5f;
-    }
-  }
-  float right = box.widthPx - rect.x - rect.width;
-  float bottom = box.heightPx - rect.y - rect.height;
-  float dx[4] = {rect.x, right, right, rect.x};
-  float dy[4] = {rect.y, rect.y, bottom, bottom};
-  for (int i = 0; i < 4; ++i) {
-    rx[i] = std::max(0.0f, rx[i] - dx[i]);
-    ry[i] = std::max(0.0f, ry[i] - dy[i]);
-  }
-  float scale = 1;
-  for (auto pair :
-       {std::make_pair(rect.width, rx[0] + rx[1]), std::make_pair(rect.width, rx[2] + rx[3]),
-        std::make_pair(rect.height, ry[0] + ry[3]), std::make_pair(rect.height, ry[1] + ry[2])}) {
-    if (pair.second > 0) scale = std::min(scale, pair.first / pair.second);
-  }
-  for (int i = 0; i < 4; ++i) {
-    rx[i] *= scale;
-    ry[i] *= scale;
-  }
   auto* data = _document->makeNode<PathData>();
-  float w = rect.width, h = rect.height, k = 1 - BEZIER_KAPPA;
-  data->moveTo(rx[0], 0);
-  data->lineTo(w - rx[1], 0);
-  data->cubicTo(w - rx[1] * k, 0, w, ry[1] * k, w, ry[1]);
-  data->lineTo(w, h - ry[2]);
-  data->cubicTo(w, h - ry[2] * k, w - rx[2] * k, h, w - rx[2], h);
-  data->lineTo(rx[3], h);
-  data->cubicTo(rx[3] * k, h, 0, h - ry[3] * k, 0, h - ry[3]);
-  data->lineTo(0, ry[0]);
-  data->cubicTo(0, ry[0] * k, rx[0] * k, 0, rx[0], 0);
-  data->close();
+  BuildBackgroundOutline(data, box, rect);
   auto* path = _document->makeNode<Path>();
   path->data = data;
   path->position = {0, 0};
@@ -505,6 +546,26 @@ Layer* HTMLLayerBuilder::makeBackgroundClip(const HTMLBoxAttributes& box,
   host->mask = mask;
   host->maskType = MaskType::Contour;
   host->children.push_back(mask);
+  return host;
+}
+
+Layer* HTMLLayerBuilder::makeVectorTile(const HTMLBackgroundImage& image, float width,
+                                        float height) {
+  auto* host = _document->makeNode<Layer>();
+  host->includeInLayout = false;
+  host->width = width;
+  host->height = height;
+  host->clipToBounds = true;
+  auto* svg = _document->makeNode<Layer>();
+  svg->includeInLayout = false;
+  svg->width = image.intrinsicWidth > 0 ? image.intrinsicWidth : width;
+  svg->height = image.intrinsicHeight > 0 ? image.intrinsicHeight : height;
+  svg->matrix = Matrix::Scale(width / svg->width, height / svg->height);
+  svg->importDirective.source = image.svgSource;
+  svg->importDirective.content = image.svgContent;
+  svg->importDirective.format = "svg";
+  svg->importDirective.useSVGViewport = true;
+  host->children.push_back(svg);
   return host;
 }
 
@@ -517,7 +578,6 @@ bool HTMLLayerBuilder::applyBackgroundLayers(Layer* layer, const HTMLBoxAttribut
   stack->includeInLayout = false;
   // Background blend modes see only this element's background, not its ancestors or content.
   stack->passThroughBackground = false;
-  layer->children.push_back(stack);
   if (box.backgroundColorSet) {
     auto rect = BackgroundBoxRect(
         box, BackgroundListEntry(box.backgroundClip, images.empty() ? 0 : images.size() - 1,
@@ -542,7 +602,7 @@ bool HTMLLayerBuilder::applyBackgroundLayers(Layer* layer, const HTMLBoxAttribut
     }
     HTMLBackgroundLayout layout;
     if (!ResolveBackgroundLayout(box, i, image.intrinsicWidth, image.intrinsicHeight, _valueParser,
-                                 layout)) {
+                                 layout, image.intrinsicRatio)) {
       _diagnostics.warn("html: unsupported background layout or repeat budget exceeded at layer " +
                         std::to_string(i) + "; omitted");
       continue;
@@ -550,16 +610,16 @@ bool HTMLLayerBuilder::applyBackgroundLayers(Layer* layer, const HTMLBoxAttribut
     if (layout.x.count == 0 || layout.y.count == 0 || layout.clip.width <= 0 ||
         layout.clip.height <= 0)
       continue;
-    if (!image.color && !image.vectorTile) {
+    if (!image.color && !image.isVector()) {
       image.color = parseGradientByValue(value, layout.x.size, layout.y.size);
     }
-    if (!image.color && !image.vectorTile) {
+    if (!image.color && !image.isVector()) {
       _diagnostics.warn("html: unsupported background image at layer " + std::to_string(i));
       continue;
     }
     // Repeater is compact on disk but still costs geometry/render work per visible copy.
     if (static_cast<int64_t>(layout.x.count) * layout.y.count > 65536 ||
-        (image.vectorTile && static_cast<int64_t>(layout.x.count) * layout.y.count > 4096)) {
+        (image.isVector() && static_cast<int64_t>(layout.x.count) * layout.y.count > 4096)) {
       _diagnostics.warn("html: background tile budget exceeded at layer " + std::to_string(i) +
                         "; omitted");
       continue;
@@ -568,10 +628,27 @@ bool HTMLLayerBuilder::applyBackgroundLayers(Layer* layer, const HTMLBoxAttribut
     clip->blendMode =
         resolveBackgroundBlendMode(BackgroundListEntry(box.backgroundBlendMode, i, "normal"));
     stack->children.push_back(clip);
-    if (image.vectorTile) {
+    if (image.isVector()) {
+      auto* host = makeVectorTile(image, layout.x.size, layout.y.size);
+      Composition* shared = nullptr;
+      if (layout.x.count > 1 || layout.y.count > 1) {
+        shared = _document->makeNode<Composition>();
+        shared->width = layout.x.size;
+        shared->height = layout.y.size;
+        shared->layers.push_back(host);
+        detail::DocumentAccess::RegisterNode(*_document, shared,
+                                             _idAllocator.generateUnique("tile"));
+      }
       for (int y = 0; y < layout.y.count; ++y) {
         for (int x = 0; x < layout.x.count; ++x) {
-          auto* tile = image.vectorTile(layout.x.size, layout.y.size);
+          auto* tile = host;
+          if (shared) {
+            tile = _document->makeNode<Layer>();
+            tile->composition = shared;
+            tile->includeInLayout = false;
+            tile->width = shared->width;
+            tile->height = shared->height;
+          }
           tile->left = layout.x.first + x * layout.x.step;
           tile->top = layout.y.first + y * layout.y.step;
           clip->children.push_back(tile);
@@ -626,6 +703,8 @@ bool HTMLLayerBuilder::applyBackgroundLayers(Layer* layer, const HTMLBoxAttribut
       }
     }
   }
+  if (stack->children.empty()) return false;
+  layer->children.push_back(stack);
   return true;
 }
 

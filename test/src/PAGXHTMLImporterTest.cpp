@@ -62,6 +62,7 @@
 #include "pagx/nodes/BlurFilter.h"
 #include "pagx/nodes/Channel.h"
 #include "pagx/nodes/ColorMatrixFilter.h"
+#include "pagx/nodes/Composition.h"
 #include "pagx/nodes/ConicGradient.h"
 #include "pagx/nodes/DropShadowFilter.h"
 #include "pagx/nodes/DropShadowStyle.h"
@@ -6397,26 +6398,21 @@ PAG_TEST(PAGXHTMLImporterTest, RawSingleTransformIsAccepted) {
   }
 }
 
-PAG_TEST(PAGXHTMLImporterTest, RawEllipticalBorderRadiusDropped) {
-  // Elliptical syntax `<h>/<v>` cannot be expressed with PAGX's uniform roundness; warn and skip.
-  pagx::HTMLImporter::Options opts;
-  opts.autoNormalize = false;
-  auto doc = pagx::HTMLImporter::ParseString(R"HTML(
+PAG_TEST(PAGXHTMLImporterTest, EllipticalBorderRadiusUsesBothAxes) {
+  const std::string html = R"HTML(
     <html><body style="width:50px;height:50px">
       <div style="width:50px;height:50px;background-color:#000;border-radius:10px / 5px"></div>
     </body></html>
-  )HTML",
-                                             opts);
-  ASSERT_NE(doc, nullptr);
-  auto* div = doc->layers.front()->children.front();
-  auto* rect = FindElementOfType<pagx::Rectangle>(div);
-  ASSERT_NE(rect, nullptr);
-  EXPECT_FLOAT_EQ(rect->roundness, 0.0f);
-  bool warned = false;
-  for (const auto& msg : doc->errors) {
-    if (msg.find("elliptical border-radius") != std::string::npos) warned = true;
+  )HTML";
+  for (auto doc : {ParseRaw(html), ParseFromString(html)}) {
+    ASSERT_NE(doc, nullptr);
+    auto* div = doc->layers.front()->children.front();
+    auto* path = FindElementOfType<pagx::Path>(div);
+    ASSERT_NE(path, nullptr);
+    ASSERT_NE(path->data, nullptr);
+    EXPECT_NE(pagx::PAGXExporter::ToXML(*doc).find("M10 0L40 0"), std::string::npos);
+    EXPECT_NE(pagx::PAGXExporter::ToXML(*doc).find("50 5L50 45"), std::string::npos);
   }
-  EXPECT_TRUE(warned);
 }
 
 // Per-corner `border-radius` (e.g. the shorthand `4px 12px` which expands to TL=BR=4 /
@@ -11002,6 +10998,24 @@ PAG_TEST(PAGXHTMLImporterTest, BackgroundImageSvgDataUriRoutesAsImportDirective)
 }
 
 // Repeating SVG images retain one vector import host per visible tile.
+PAG_TEST(PAGXHTMLImporterTest, PercentageBackgroundUsesMeasuredBoxWithoutEmptyStacks) {
+  auto doc = ParseRaw(R"HTML(
+    <html><body style="width:200px;height:120px">
+      <div style="width:50%;height:60px;background-image:linear-gradient(red,blue);
+                  background-size:50% 100%;background-repeat:no-repeat"><div style="width:3px;height:3px"></div></div>
+      <div style="width:50px;height:50px;background-image:unknown(red);background-size:10px 10px"></div>
+    </body></html>
+  )HTML");
+  ASSERT_NE(doc, nullptr);
+  ASSERT_EQ(doc->layers.front()->children.size(), 2u);
+  auto* host = doc->layers.front()->children.front();
+  ASSERT_EQ(host->children.size(), 2u);
+  EXPECT_FLOAT_EQ(host->children.front()->width, 100);
+  EXPECT_FLOAT_EQ(host->children.back()->width, 3);
+  EXPECT_TRUE(doc->layers.front()->children.back()->children.empty());
+  EXPECT_FALSE(doc->isLayoutApplied());
+}
+
 PAG_TEST(PAGXHTMLImporterTest, TiledSvgBackgroundPreservesVectorTiles) {
   auto doc = ParseFromString(R"HTML(
     <html><body style="width:100px;height:100px">
@@ -11013,9 +11027,20 @@ PAG_TEST(PAGXHTMLImporterTest, TiledSvgBackgroundPreservesVectorTiles) {
   ASSERT_FALSE(doc->layers.front()->children.empty());
   auto* layer = doc->layers.front()->children.front();
   EXPECT_FALSE(HasImagePatternFill(layer));
-  EXPECT_NE(FindSvgImportLayer(layer), nullptr);
   auto* clip = layer->children.front()->children.front();
-  EXPECT_EQ(clip->children.size(), 26u);  // 25 SVG tiles and one contour mask.
+  ASSERT_EQ(clip->children.size(), 26u);  // 25 SVG tiles and one contour mask.
+  auto* shared = clip->children.back()->composition;
+  ASSERT_NE(shared, nullptr);
+  ASSERT_EQ(shared->layers.size(), 1u);
+  EXPECT_NE(FindSvgImportLayer(shared->layers.front()), nullptr);
+  for (auto* tile : clip->children) {
+    if (tile != clip->mask) EXPECT_EQ(tile->composition, shared);
+  }
+  auto restored = pagx::PAGXImporter::FromXML(pagx::PAGXExporter::ToXML(*doc));
+  ASSERT_NE(restored, nullptr);
+  auto stats = pagx::cli::ResolveDocument(restored.get(), "", {});
+  EXPECT_EQ(stats.resolvedCount, 1);
+  EXPECT_EQ(stats.errorCount, 0);
   EXPECT_FALSE(HasDiagnosticContaining(doc, "tiled SVG background"));
 }
 
@@ -15524,6 +15549,10 @@ PAG_TEST(PAGXHTMLImporterTest, SvgImageViewportSurvivesRoundTripAndResolve) {
     auto doc = ParseRaw("<html><body style=\"width:40px;height:20px\"><img src=\"" + src +
                         "\" style=\"width:40px;height:20px\"/></body></html>");
     ASSERT_NE(doc, nullptr);
+    EXPECT_FALSE(doc->isLayoutApplied());
+    auto* original = FindSvgImportLayer(doc->layers.front());
+    ASSERT_NE(original, nullptr);
+    EXPECT_EQ(original->externalDoc, nullptr);
     doc = pagx::PAGXImporter::FromXML(pagx::PAGXExporter::ToXML(*doc));
     ASSERT_NE(doc, nullptr);
     ASSERT_FALSE(doc->layers.empty());

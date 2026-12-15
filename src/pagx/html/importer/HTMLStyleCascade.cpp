@@ -1080,26 +1080,8 @@ void HTMLStyleCascade::resolveUsedBoxSize(HTMLBoxAttributes& box,
 }
 
 void HTMLStyleCascade::parseBorderRadius(HTMLBoxAttributes& box, const PropertyMap& props) {
-  // CSS `border-radius` shorthand accepts up to 4 lengths or percentages (top-left,
-  // top-right, bottom-right, bottom-left), with an optional '/' separating horizontal
-  // and vertical radii for elliptical corners. PAGX has two shapes that can carry the
-  // result — `Ellipse` (a center+size oval) and `Rectangle` (single uniform `roundness`):
-  //   - ellipse case: when every corner's horizontal radius equals half the box width and
-  //     every corner's vertical radius equals half the box height, the rounded rectangle
-  //     degenerates into an inscribed ellipse. This covers the canonical `border-radius: 50%`
-  //     (on both square and non-square boxes) and the explicit `50% / 50%` form, and is the
-  //     only configuration in which PAGX can represent a true two-axis radius. Marked with
-  //     `borderRadiusEllipse` so the layer builder emits an `Ellipse`.
-  //   - elliptical form (containing '/') that is NOT a full ellipse: PAGX has no per-axis
-  //     corner-radius primitive, so warn and drop the value.
-  //   - 1-4 length / percentage tokens: expand to per-corner (TL, TR, BR, BL). When all four
-  //     resolved values are equal the layer builder emits a `Rectangle` with that uniform
-  //     `roundness`; when they differ it synthesises a `Path` tracing the rounded outline so
-  //     the "single rounded corner" patterns used as corner decorations (e.g. Tailwind
-  //     `rounded-bl-full`) round-trip exactly.
-  //   - percentage tokens in the non-ellipse single-axis path resolve per corner against
-  //     `min(widthPx, heightPx)`. Percentages on elements without fixed px sizes are dropped
-  //     with a warning, and the affected corner stays at 0.
+  // Both axes use CSS shorthand expansion. An inscribed ellipse can stay a native Ellipse,
+  // while a box with independent corner radii needs a path shared with the clip geometry.
   const std::string& br = LookupProperty(props, "border-radius");
 
   // Split the optional '/' into horizontal and vertical token groups; without a '/' the vertical
@@ -1129,6 +1111,25 @@ void HTMLStyleCascade::parseBorderRadius(HTMLBoxAttributes& box, const PropertyM
         box.borderRadiusBLPx = halfW;
         box.borderRadiusUniform = true;
         box.borderRadiusEllipse = true;
+        box.borderRadiusSet = true;
+        return;
+      }
+      if (slashPos != std::string::npos) {
+        float scale = 1;
+        ClampBorderRadiusScale(h.top + h.right, box.widthPx, scale);
+        ClampBorderRadiusScale(h.bottom + h.left, box.widthPx, scale);
+        ClampBorderRadiusScale(v.top + v.left, box.heightPx, scale);
+        ClampBorderRadiusScale(v.right + v.bottom, box.heightPx, scale);
+        box.borderRadiusTLPx = h.top * scale;
+        box.borderRadiusTRPx = h.right * scale;
+        box.borderRadiusBRPx = h.bottom * scale;
+        box.borderRadiusBLPx = h.left * scale;
+        box.borderRadiusY[0] = v.top * scale;
+        box.borderRadiusY[1] = v.right * scale;
+        box.borderRadiusY[2] = v.bottom * scale;
+        box.borderRadiusY[3] = v.left * scale;
+        box.borderRadiusUniform = false;
+        box.borderRadiusEllipse = false;
         box.borderRadiusSet = true;
         return;
       }

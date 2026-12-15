@@ -552,7 +552,7 @@ Layer* HTMLTextFragmentBuilder::convertTextLeaf(const std::shared_ptr<DOMNode>& 
       scope->elements = std::move(contents);
     }
     scope->padding = box.padding;
-    if (!textHost->children.empty()) {
+    if (!textHost->children.empty() || HTMLLayerBuilder::usesBackgroundLayout(box)) {
       // Tiled backgrounds are child layers. Text must paint above that background stack.
       auto foreground = [&](auto&& self, const std::vector<Element*>& elements) -> void {
         for (auto* element : elements) {

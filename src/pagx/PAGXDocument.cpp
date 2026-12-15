@@ -1389,6 +1389,15 @@ const std::vector<const Layer*>& PAGXDocument::findLayersByImageFilePath(
   return it->second;
 }
 
+void detail::DocumentAccess::MeasureLayers(PAGXDocument& document) {
+  LayoutContext context(&document.fontConfig());
+  PAGXDocument::layoutLayers(document.layers, document.width, document.height, &context);
+}
+
+void detail::DocumentAccess::ClearMeasurements(PAGXDocument& document) {
+  document.resetLayoutState();
+}
+
 void detail::DocumentAccess::RegisterNode(PAGXDocument& document, Node* node,
                                           const std::string& id) {
   document.registerNode(node, id);

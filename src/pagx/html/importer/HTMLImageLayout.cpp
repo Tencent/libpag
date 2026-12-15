@@ -16,6 +16,7 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include <cstdlib>
+#include "pagx/DocumentAccess.h"
 #include "pagx/html/importer/HTMLBackgroundLayout.h"
 #include "pagx/html/importer/HTMLParserContext.h"
 #include "pagx/nodes/Fill.h"
@@ -35,7 +36,9 @@ using namespace html;
 HTMLImageIntrinsicSize HTMLParserContext::imageIntrinsicSize(
     const std::shared_ptr<DOMNode>& element, Image* image, const std::string& svgSource,
     const std::string& svgContent) {
-  std::string key = image ? "raster:" + image->id : "svg:" + svgSource + svgContent;
+  if (!image && svgSource.empty() && svgContent.empty()) return {};
+  std::string key = image ? "raster:" + image->id
+                          : (svgContent.empty() ? "file:" + svgSource : "data:" + svgContent);
   auto found = _imageIntrinsicSizes.find(key);
   HTMLImageIntrinsicSize intrinsic;
   if (found != _imageIntrinsicSizes.end()) intrinsic = found->second;
@@ -88,6 +91,7 @@ HTMLImageIntrinsicSize HTMLParserContext::imageIntrinsicSize(
     }
     _imageIntrinsicSizes[key] = intrinsic;
   }
+  if (!element) return intrinsic;
   // Browser-supplied natural sizes are per instance (density, orientation, and the browser's
   // fallback viewport for dimensionless SVG). They must never replace the cached resource
   // dimensions: a bare SVG viewBox supplies an aspect ratio, not a natural width/height.
@@ -191,26 +195,37 @@ void HTMLParserContext::emitImageContent(Layer* layer, const HTMLBoxAttributes& 
   }
 }
 
-void HTMLParserContext::finishImageLayouts() {
-  if (_pendingImageLayouts.empty()) return;
-  std::unordered_map<Layer*, Layer*> parents;
-  auto visit = [&](auto&& self, Layer* parent) -> void {
-    for (auto* child : parent->children) {
-      parents[child] = parent;
-      self(self, child);
-    }
-  };
-  for (auto* layer : _document->layers) visit(visit, layer);
-  for (auto& pending : _pendingImageLayouts) {
-    auto found = parents.find(pending.layer);
-    if (pending.layer->flex <= 0 || found == parents.end()) continue;
-    // PAGX flex assigns its main-axis size only when that axis is not explicitly fixed.
-    if (found->second->layout == LayoutMode::Horizontal) pending.layer->width = NAN;
-    if (found->second->layout == LayoutMode::Vertical) pending.layer->height = NAN;
+static void CollectImageParents(Layer* parent, std::unordered_map<Layer*, Layer*>& parents) {
+  for (auto* child : parent->children) {
+    parents[child] = parent;
+    CollectImageParents(child, parents);
   }
-  _document->applyLayout();
+}
+
+void HTMLParserContext::finishImageLayouts() {
+  bool measure = _layerBuilder->hasPendingBackgrounds();
+  std::unordered_map<Layer*, Layer*> parents;
+  for (const auto& pending : _pendingImageLayouts) {
+    if (pending.layer->flex > 0 && parents.empty()) {
+      for (auto* root : _document->layers) CollectImageParents(root, parents);
+    }
+    auto found = parents.find(pending.layer);
+    if (pending.layer->flex > 0 && found != parents.end()) {
+      // Flex allocates the main axis only if that dimension isn't fixed.
+      if (found->second->layout == LayoutMode::Horizontal) pending.layer->width = NAN;
+      if (found->second->layout == LayoutMode::Vertical) pending.layer->height = NAN;
+    }
+    if (!std::isfinite(pending.box.widthPx) || !std::isfinite(pending.box.heightPx) ||
+        pending.layer->flex > 0)
+      measure = true;
+  }
+  if (measure) {
+    detail::DocumentAccess::MeasureLayers(*_document);
+    _layerBuilder->finishBackgrounds();
+  }
   for (auto& pending : _pendingImageLayouts) {
-    auto bounds = pending.layer->layoutBounds();
+    auto bounds = measure ? pending.layer->layoutBounds()
+                          : Rect::MakeXYWH(0, 0, pending.box.widthPx, pending.box.heightPx);
     auto box = pending.box;
     _styleCascade->resolveUsedBoxSize(box, pending.element, bounds.width, bounds.height);
     // Keep the parent's layout slot separate from the fixed captured content and decorations.
@@ -218,6 +233,7 @@ void HTMLParserContext::finishImageLayouts() {
     paint->width = bounds.width;
     paint->height = bounds.height;
     paint->includeInLayout = false;
+    box.flexGrowSet = false;
     _layerBuilder->applyBackgroundVisuals(paint, box);
     _layerBuilder->paintTargets(pending.layer) = _layerBuilder->paintTargets(paint);
     emitImageContent(paint, box, pending.intrinsic, pending.image, pending.svgSource,
@@ -227,6 +243,6 @@ void HTMLParserContext::finishImageLayouts() {
     applyMaskOrClip(pending.layer, box);
   }
   _pendingImageLayouts.clear();
-  _document->applyLayout();
+  if (measure) detail::DocumentAccess::ClearMeasurements(*_document);
 }
 }  // namespace pagx
