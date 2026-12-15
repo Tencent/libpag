@@ -19,6 +19,7 @@ else setInterval(() => {}, 1000);
     `require('./server').startServer({host:'127.0.0.1',port:0,browserEngine:'puppeteer',maxBodyBytes:1048576,pagxBin:${JSON.stringify(native)}})`],
   { cwd: path.resolve(__dirname, '..'), env: { ...process.env, HTML_SNAPSHOT_TIMEOUT_MS: '6000', HTML_SNAPSHOT_SETTLE_TIMEOUT_MS: '4000' } });
   let logs = '';
+  const closed = new Promise(resolve => child.once('close', resolve));
   const started = new Promise((resolve, reject) => {
     const data = value => { logs += value; const match = logs.match(/listening on (http:\/\/[^\s]+)/); if (match) resolve(match[1]); };
     child.stdout.on('data', data); child.stderr.on('data', data);
@@ -31,6 +32,17 @@ else setInterval(() => {}, 1000);
       body: JSON.stringify({ html: `<!doctype html><body><p>${text}</p></body>`, format,
         options: { waitMs: 0, inlineIconFonts: false, ...options } }), signal,
     });
+    const waitForActiveRequests = async expected => {
+      const signal = AbortSignal.timeout(5000);
+      let active;
+      while (!signal.aborted) {
+        const health = await (await fetch(origin + '/health', { signal })).json();
+        active = health.activeRequests;
+        if (active === expected) return;
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      throw new Error(`Expected ${expected} active requests, got ${active}\n${logs}`);
+    };
     const [blocked, unaffected] = await Promise.all([request('pagx', 'stalled native'), request('html', 'another request')]);
     expect(blocked.status).toBe(408);
     expect((await blocked.json()).error).toMatch(/timed out during import/);
@@ -47,18 +59,20 @@ else setInterval(() => {}, 1000);
     expect((await tooLarge.json()).error).toMatch(/pixel limit/);
     const controller = new AbortController();
     const cancelled = request('html', 'disconnect', { waitMs: 10000 }, controller.signal).catch(error => error);
-    await new Promise(resolve => setTimeout(resolve, 100));
+    // Wait for acceptance before disconnecting. A client-side abort does not
+    // imply that the server has already finished releasing the request.
+    await waitForActiveRequests(1);
     controller.abort();
     expect((await cancelled).name).toBe('AbortError');
-    expect((await request('html', 'still available')).status).toBe(200);
-    const health = await (await fetch(origin + '/health')).json();
-    expect(health.activeRequests).toBe(0);
-    expect(logs).not.toMatch(/cleanup did not complete/);
+    const next = await request('html', 'still available');
+    expect(next.status).toBe(200);
+    expect((await next.json()).html).toContain('still available');
+    await waitForActiveRequests(0);
   } finally {
-    if (child.exitCode === null) {
-      const exited = new Promise(resolve => child.once('exit', resolve));
-      child.kill('SIGTERM'); await exited;
-    }
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
+    await closed;
     fs.rmSync(directory, { recursive: true, force: true });
   }
+  expect(logs).toContain('Snapshot client disconnected');
+  expect(logs).not.toMatch(/cleanup did not complete/);
 }, 40000);

@@ -1,6 +1,40 @@
 // Copyright (C) 2026 Tencent. Licensed under the Apache License, Version 2.0.
-import { newPage, type Browser, type EngineWrapper, type NewPageOptions } from './browser-engine';
+import { newPage, type Browser, type EngineWrapper, type NewPageOptions, type Page } from './browser-engine';
 import type { ConversionTask, OwnedResource } from './conversion-task';
+
+// Closing a context between target creation and attachment can leave Puppeteer's
+// newPage() waiting for a target that no longer exists. Leave time for close()
+// within the task's cleanup grace even if the driver stops responding.
+const PAGE_CREATION_GRACE_MS = 2000;
+
+export async function ownBrowserContext(task: ConversionTask, { engine, browser }: EngineWrapper,
+    connected: (browser: Browser) => boolean = () => true): Promise<OwnedResource<EngineWrapper>> {
+  const opening = new Set<Promise<Page>>();
+  const owned = await task.own<Browser>(
+    () => engine === 'playwright' ? browser.newContext() : browser.createBrowserContext(),
+    async context => {
+      if (opening.size) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            Promise.allSettled(opening),
+            new Promise<void>(resolve => { timer = setTimeout(resolve, PAGE_CREATION_GRACE_MS); }),
+          ]);
+        } finally { clearTimeout(timer); }
+      }
+      try { await context.close(); }
+      catch (error) { if (connected(browser)) throw error; }
+    });
+  const handle = { engine, browser: owned.value };
+  const openPage = async (options?: NewPageOptions) => {
+    task.checkpoint();
+    const pending = newPage(handle, options);
+    opening.add(pending);
+    try { return await pending; }
+    finally { opening.delete(pending); }
+  };
+  return { value: { ...handle, openPage }, close: owned.close };
+}
 
 /** A server or batch owns the process. Each input owns its context and page. */
 export class SharedBrowser {
@@ -40,15 +74,8 @@ export class SharedBrowser {
     task.checkpoint();
     let handle = await this.get();
     let retried = false;
-    let owned: OwnedResource<Browser>;
-    const create = () => {
-      const { engine, browser } = handle;
-      return task.own<Browser>(() => engine === 'playwright' ? browser.newContext() : browser.createBrowserContext(),
-        async context => {
-          try { await context.close(); }
-          catch (error) { if (this.connected(browser)) throw error; }
-        });
-    };
+    let owned: OwnedResource<EngineWrapper>;
+    const create = () => ownBrowserContext(task, handle, browser => this.connected(browser));
     const recover = async (error: unknown) => {
       task.checkpoint();
       if (retried || this.connected(handle.browser)) throw error;
@@ -57,15 +84,14 @@ export class SharedBrowser {
     };
     try { owned = await create(); }
     catch (error) { await recover(error); owned = await create(); }
-    const wrapper: EngineWrapper = { engine: handle.engine, browser: owned.value, openPage: async (options?: NewPageOptions) => {
-      const open = () => newPage({ engine: handle.engine, browser: owned.value }, options);
-      try { return await open(); }
+    const wrapper: EngineWrapper = { ...owned.value, openPage: async options => {
+      try { return await newPage(owned.value, options); }
       catch (error) {
         await recover(error);
         await owned.close();
         owned = await create();
-        wrapper.browser = owned.value;
-        return open();
+        wrapper.browser = owned.value.browser;
+        return newPage(owned.value, options);
       }
     } };
     return { value: wrapper, close: () => owned.close() };

@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Tencent. Licensed under the Apache License, Version 2.0.
 'use strict';
 const childProcess = require('node:child_process');
-const { EventEmitter } = require('node:events');
+const { EventEmitter, once } = require('node:events');
 const { ConversionTask } = require('../dist/lib/conversion-task');
 const { runProcess } = require('../dist/lib/process-runner');
 
@@ -42,6 +42,24 @@ test('cancellation terminates a real child and waits for its actual exit', async
   }
 });
 
+(process.platform === 'win32' ? test.skip : test)('cancellation closes pipes inherited by a running grandchild', async () => {
+  const spawn = jest.spyOn(childProcess, 'spawn');
+  const task = new ConversionTask();
+  const reason = new Error('request cancelled');
+  // Cancel only after the shell has forked a process holding both pipes.
+  const result = runProcess('/bin/sh', ['-c', 'sleep 3 & echo ready >&2; wait'], { task, killGraceMs: 100 })
+    .catch(error => error);
+  const child = spawn.mock.results[0].value;
+  try {
+    await once(child.stderr, 'data');
+    task.abort(reason);
+    expect(await result).toBe(reason);
+    expect(await task.finish(1000)).toBe(true);
+  } finally {
+    await task.finish();
+  }
+});
+
 test('a failed kill does not release files while the process may still use them', async () => {
   jest.useFakeTimers();
   const child = Object.assign(new EventEmitter(), {
@@ -49,12 +67,17 @@ test('a failed kill does not release files while the process may still use them'
     kill: jest.fn(() => { child.emit('error', new Error('EPERM')); return false; }),
   });
   jest.spyOn(childProcess, 'spawn').mockReturnValue(child);
+  const kill = jest.spyOn(process, 'kill').mockImplementation(() => { throw new Error('EPERM'); });
   const task = new ConversionTask({ totalMs: 100, settleMs: 30 });
   const cleanup = jest.fn(async () => {});
   const result = runProcess('/fake', [], { task, killGraceMs: 10 }).catch(error => error);
   task.abort(new Error('cancelled'));
   task.deferCleanup(cleanup);
   await jest.advanceTimersByTimeAsync(10);
+  if (process.platform !== 'win32') {
+    expect(kill.mock.calls).toEqual([[-child.pid, 'SIGTERM'], [-child.pid, 'SIGKILL']]);
+  }
+  expect(child.kill.mock.calls).toEqual([['SIGTERM'], ['SIGKILL']]);
   expect(await result).toEqual(new Error('cancelled'));
   const finishing = task.finish(20);
   await jest.advanceTimersByTimeAsync(20);

@@ -5,6 +5,7 @@ import { ConversionTask, withConversionTask } from './conversion-task';
 import { openAndSettlePage } from './page-loader';
 import { captureCurrentPage, type CaptureOptions, type CurrentStateResult } from './current-state';
 import { launchBrowser, type EngineWrapper, type Page, type CookieParam } from './browser-engine';
+import { ownBrowserContext } from './shared-browser';
 import { StateResources } from './state-resources';
 import { FontPreparation } from './font-download';
 
@@ -393,22 +394,21 @@ async function captureScenario(
   if (options.checkpoint && !scenario.steps.some(s => s.type === 'capture' && s.name === options.checkpoint)) {
     throw new Error(`Unknown checkpoint '${options.checkpoint}'`);
   }
-  const { browser, engine } = engineHandle;
+  const { engine } = engineHandle;
   const resourceCapture = new StateResources(engine, options.log, options.task!.capture);
   const fontPreparation = options.downloadFonts ? new FontPreparation() : undefined;
   if (engine !== 'playwright' && scenario.steps.some(s => s.target?.role)) {
     throw new Error('Role locators require --browser-engine playwright');
   }
   const task = options.task!;
-  const ownedContext = await task.own<EngineWrapper['browser']>(() => engine === 'playwright' ? browser.newContext() : browser.createBrowserContext(), context => context.close());
-  const context = ownedContext.value;
+  const ownedContext = await ownBrowserContext(task, engineHandle);
   let mirror: EngineWrapper | undefined;
   let closeMirror: (() => Promise<void>) | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let cancelled = false;
   const deadline = performance.now() + scenario.timeoutMs;
   const work = async () => {
-    const page = await openAndSettlePage({ engine, browser: context }, url, {
+    const page = await openAndSettlePage(ownedContext.value, url, {
       task,
       viewportWidth: scenario.viewport.width, viewportHeight: scenario.viewport.height,
       waitMs: 0, reducedMotion: false, autoScroll: false,

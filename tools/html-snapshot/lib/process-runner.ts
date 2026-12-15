@@ -72,6 +72,7 @@ class Diagnostics {
 export function runProcess(command: string, args: string[], options: ProcessOptions = {}): Promise<ProcessResult> {
   throwIfCancelled();
   const { task, killGraceMs = 5000 } = options;
+  const useProcessGroup = process.platform !== 'win32';
   task?.checkpoint();
   const timeoutMs = task?.remaining(options.timeoutMs ?? Infinity) ?? options.timeoutMs ?? 180000;
   return new Promise((resolve, reject) => {
@@ -97,20 +98,35 @@ export function runProcess(command: string, args: string[], options: ProcessOpti
       releaseCli();
       releaseExit();
     };
+    // A wrapper can exit while its descendants still hold the output pipes.
+    // Signal only the group we created, including on escalation after the leader exits.
+    const signal = (name: 'SIGTERM' | 'SIGKILL') => {
+      if (useProcessGroup && child.pid && child.pid > 1) {
+        try { process.kill(-child.pid, name); return; }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ESRCH') stderr.append(`\n${String(error)}`);
+        }
+      }
+      try { child.kill(name); } catch (error) { stderr.append(`\n${String(error)}`); }
+    };
     const stop = () => {
       if (stopped || exited) return;
       stopped = true;
       clearTimeout(timer);
-      try { child.kill('SIGTERM'); } catch (error) { stderr.append(`\n${String(error)}`); }
+      signal('SIGTERM');
       if (exited) return;
       killTimer = setTimeout(() => {
-        try { child.kill('SIGKILL'); } catch (error) { stderr.append(`\n${String(error)}`); }
+        signal('SIGKILL');
         if (task?.signal.aborted) reject(task.signal.reason);
         else resolve(result(null));
       }, killGraceMs);
     };
     const abort = () => stop();
-    try { child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'], env: options.env ?? process.env }); }
+    try {
+      child = spawn(command, args, {
+        stdio: ['ignore', 'pipe', 'pipe'], env: options.env ?? process.env, detached: useProcessGroup,
+      });
+    }
     catch (error) { stderr.append(`\n${String(error)}`); finish(); resolve(result(null)); return; }
     child.stdout?.on('data', (data: Buffer) => { stdout.append(data); });
     child.stderr?.on('data', (data: Buffer) => { stderr.append(data); });
