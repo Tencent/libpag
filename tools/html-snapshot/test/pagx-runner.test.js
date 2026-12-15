@@ -24,7 +24,7 @@ describe('defaultPagxBin', () => {
   test('falls back to the canonical cmake-build-debug path', () => {
     delete process.env.PAGX_BIN;
     const bin = defaultPagxBin();
-    expect(bin.endsWith(path.join('cmake-build-debug', 'pagx'))).toBe(true);
+    expect(bin.endsWith(path.join('cmake-build-debug', process.platform === 'win32' ? 'pagx.exe' : 'pagx'))).toBe(true);
     expect(path.isAbsolute(bin)).toBe(true);
   });
 });

@@ -21,6 +21,9 @@
 #include <woff2/output.h>
 #include <algorithm>
 #include <cstring>
+#ifdef _WIN32
+#include <filesystem>
+#endif
 #include <fstream>
 #include "pagx/FontConfig.h"
 #include "pagx/utils/Base64.h"
@@ -39,7 +42,11 @@ static bool HasWOFF2Signature(const void* bytes, size_t length) {
 
 // The leading bytes of a file: enough for the WOFF2 signature and a collection's face count.
 static std::string ReadFileHeader(const std::string& path) {
+#ifdef _WIN32
+  std::ifstream file(std::filesystem::u8path(path), std::ios::binary);
+#else
   std::ifstream file(path, std::ios::binary);
+#endif
   char header[12] = {};
   file.read(header, sizeof(header));
   return std::string(header, static_cast<size_t>(file.gcount()));

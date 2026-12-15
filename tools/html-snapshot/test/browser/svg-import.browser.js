@@ -10,8 +10,7 @@ const { PNG } = require('pngjs');
 const { launchBrowser } = require('../../dist/lib/browser-engine');
 const { takeSnapshot } = require('../../dist/lib/browser-snapshot');
 
-const binary = process.env.PAGX_SVG_TEST_BIN ||
-  path.resolve(__dirname, '../../../../cmake-build-debug/pagx');
+const binary = require('../native-binary')(process.env.PAGX_SVG_TEST_BIN);
 
 describe('SVG rendering agrees with Chromium', { skip: !fs.existsSync(binary) }, () => {
   let browser;

@@ -271,8 +271,8 @@ bool WriteStringToFile(const std::string& content, const std::string& filePath,
   auto tempPath = filePath + ".tmp";
   // Use filesystem::path for both creation and replacement so Windows converts the narrow path
   // once, instead of creating through the ANSI CRT path and moving through a UTF-8 conversion.
-  std::filesystem::path tempNativePath = tempPath;
-  std::filesystem::path fileNativePath = filePath;
+  auto tempNativePath = std::filesystem::u8path(tempPath);
+  auto fileNativePath = std::filesystem::u8path(filePath);
   {
     std::ofstream out(tempNativePath);
     if (!out.is_open()) {

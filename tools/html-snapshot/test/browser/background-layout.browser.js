@@ -10,8 +10,7 @@ const { PNG } = require('pngjs');
 const { launchBrowser } = require('../../dist/lib/browser-engine');
 const { takeSnapshot, inlineExternalImages } = require('../../dist/lib/browser-snapshot');
 
-const binary = process.env.PAGX_HTML_TEST_BIN ||
-  path.resolve(__dirname, '../../../../cmake-build-debug/pagx');
+const binary = require('../native-binary')(process.env.PAGX_HTML_TEST_BIN);
 const checker = 'repeating-conic-gradient(#e5e5e5 0 25%,white 0 50%)';
 const png = new PNG({ width: 120, height: 80 });
 for (let y = 0; y < 80; y++) for (let x = 0; x < 120; x++) {

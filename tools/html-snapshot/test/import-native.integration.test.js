@@ -9,7 +9,7 @@ const { promisify } = require('util');
 const { PNG } = require('pngjs');
 const exec = promisify(execFile);
 const root = path.resolve(__dirname, '../../..');
-const pagx = process.env.PAGX_TEST_BIN || path.join(root, 'cmake-build-debug', process.platform === 'win32' ? 'pagx.exe' : 'pagx');
+const pagx = require('./native-binary')();
 const nativeTest = fs.existsSync(pagx) ? test : test.skip;
 const fixture = path.join(__dirname, 'fixtures/interaction.html');
 const scenario = path.join(__dirname, 'fixtures/interaction.scenario.json');

@@ -18,6 +18,7 @@
 
 #include "cli/CommandResolve.h"
 #include <cmath>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -462,7 +463,7 @@ int RunResolve(int argc, char* argv[]) {
   }
 
   auto xml = PAGXExporter::ToXML(*doc);
-  std::ofstream out(options.outputFile);
+  std::ofstream out(std::filesystem::u8path(options.outputFile));
   if (!out.is_open()) {
     std::cerr << "pagx resolve: error: failed to write '" << options.outputFile << "'\n";
     return 1;

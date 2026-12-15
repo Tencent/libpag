@@ -45,7 +45,7 @@ export function defaultPagxBin(): string {
   // Source layout (lib/<file>) and compiled layout (dist/lib/<file>) both
   // resolve correctly: __dirname is the location of the running .js file.
   const repoRoot = path.resolve(__dirname, '..', '..', '..', '..');
-  return path.join(repoRoot, 'cmake-build-debug', 'pagx');
+  return path.join(repoRoot, 'cmake-build-debug', process.platform === 'win32' ? 'pagx.exe' : 'pagx');
 }
 
 // Tagged error type so the caller (HTTP handler) can distinguish a pagx

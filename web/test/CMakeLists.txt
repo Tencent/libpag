@@ -83,6 +83,7 @@ list(FILTER TEST_SOURCES EXCLUDE REGEX "PAGDiskCacheTest\\.cpp$")           # pt
 # RenderCache::prepareLayers(), so the counts permanently differ from the native semantics.
 list(FILTER TEST_SOURCES EXCLUDE REGEX "AsyncDecodeTest\\.cpp$")            # web full-timeline prefetch
 list(FILTER TEST_SOURCES EXCLUDE REGEX "PAGXCliTest\\.cpp$")                # CLI sources excluded
+list(FILTER TEST_SOURCES EXCLUDE REGEX "PAGXNodeToolTest\\.cpp$")           # native Node processes
 list(FILTER TEST_SOURCES EXCLUDE REGEX "PAGXVideoCliTest\\.cpp$")           # native process tests
 list(FILTER TEST_SOURCES EXCLUDE REGEX "PAGXVideoExporterTest\\.cpp$")      # native-only exporter
 list(FILTER TEST_SOURCES EXCLUDE REGEX "CliTestUtils\\.cpp$")               # native CLI helper

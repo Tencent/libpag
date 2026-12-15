@@ -97,7 +97,7 @@ static std::string ResolveFileImportFormat(const std::string& filePath, const st
   }
   auto inferred = ResolveImportFormat(format, filePath, {});
   if (!inferred.empty()) return inferred;
-  std::ifstream input(filePath, std::ios::binary);
+  std::ifstream input(std::filesystem::u8path(filePath), std::ios::binary);
   if (!input) {
     *error = "Failed to read import source: " + filePath;
     return {};

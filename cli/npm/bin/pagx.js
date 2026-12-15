@@ -48,29 +48,21 @@ if (!binPath) {
   process.exit(1);
 }
 
-// Point the native binary's html-snapshot bridge at the bundled snapshot
-// tool so `pagx import` of HTML works without a libpag checkout (HTML import
-// always renders through snapshot.js). The launcher lazily installs the
-// headless browser on first use. A user-supplied PAGX_HTML_SNAPSHOT_BIN always wins.
-//
-// The published package keeps this wrapper in `bin/` while `html-snapshot/`
-// lives at the package root, so check both layouts (sibling and parent).
-if (!process.env.PAGX_HTML_SNAPSHOT_BIN) {
-  const candidates = [
-    path.join(__dirname, "html-snapshot", "launch.js"),
-    path.join(__dirname, "..", "html-snapshot", "launch.js"),
-  ];
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) {
-      process.env.PAGX_HTML_SNAPSHOT_BIN = candidate;
-      break;
+// Explicit overrides are validated by the native launcher.
+function configureLauncher(variable, entry) {
+  if (process.env[variable]) return;
+  for (const parent of [__dirname, path.dirname(__dirname)]) {
+    const candidate = path.join(parent, 'html-snapshot', entry);
+    if (fs.statSync(candidate, { throwIfNoEntry: false })?.isFile()) {
+      process.env[variable] = candidate;
+      return;
     }
   }
 }
 
-// Keep Node identity and the import runtime independent of PATH/cwd.
 process.env.PAGX_NODE_BIN ||= process.execPath;
-process.env.PAGX_IMPORT_BIN ||= path.join(__dirname, '..', 'html-snapshot', 'launch-import.js');
+configureLauncher('PAGX_HTML_SNAPSHOT_BIN', 'launch.js');
+configureLauncher('PAGX_IMPORT_BIN', 'launch-import.js');
 
 function relay(command, args) {
   runProcess(command, args).then(code => { process.exitCode = code; }).catch(error => {

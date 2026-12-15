@@ -10,7 +10,7 @@ const { PNG } = require('pngjs');
 const { launchBrowser } = require('../../dist/lib/browser-engine');
 const { takeSnapshot } = require('../../dist/lib/browser-snapshot');
 
-const binary = process.env.PAGX_HTML_TEST_BIN || path.resolve(__dirname, '../../../../cmake-build-debug/pagx');
+const binary = require('../native-binary')(process.env.PAGX_HTML_TEST_BIN);
 
 describe('CSS spread shadows agree with Chromium', { skip: !fs.existsSync(binary) }, () => {
   let browser, page;
