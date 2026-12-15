@@ -2,7 +2,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
-import { inspectZip, prepareZip, type ZipPlan, type ZipOptions } from './zip-source';
+import { ZipSourceError, inspectZip, prepareZip, type ZipPlan, type ZipOptions } from './zip-source';
 import { startWebsiteServer } from './website-server';
 import { startWebsiteProxy, websiteOrigins } from './website-proxy';
 import { runBatchInputs, type BatchInput, type BatchInputResult, type RunBatchOptions, type RunBatchResult } from './batch';
@@ -41,6 +41,14 @@ function pathKey(file: string): string {
 }
 
 export function planArchiveImport(opts: ArchiveImportOptions, source: ZipPlan): ArchivePlan {
+  try { return buildArchivePlan(opts, source); }
+  catch (error) {
+    if (error instanceof Error && !('code' in error)) throw new ZipSourceError(error.message);
+    throw error;
+  }
+}
+
+function buildArchivePlan(opts: ArchiveImportOptions, source: ZipPlan): ArchivePlan {
   websiteOrigins(opts.allowOrigins);
   if (opts.outputName) throw new Error('ZIP inputs derive output names from page paths; --output-name is not supported');
   if (!opts.outputFile && !opts.outputDir) throw new Error('ZIP input requires --output-dir (or --output for one page)');
@@ -94,8 +102,8 @@ export function planArchiveImport(opts: ArchiveImportOptions, source: ZipPlan): 
 }
 
 /** Async read-only preflight, also used by the npm launcher before installing a browser. */
-export async function preflightArchiveImport(opts: ArchiveImportOptions): Promise<ArchivePlan> {
-  const source = await inspectZip(opts.input, { ...opts.zipOptions, root: opts.archiveRoot, signal: opts.signal });
+export async function preflightArchiveImport(opts: ArchiveImportOptions, indexOnly = false): Promise<ArchivePlan> {
+  const source = await inspectZip(opts.input, { ...opts.zipOptions, root: opts.archiveRoot, signal: opts.signal }, indexOnly);
   return planArchiveImport(opts, source);
 }
 
@@ -135,7 +143,9 @@ function signatureOptions(opts: ArchiveImportOptions): unknown {
   };
 }
 
-export async function runArchiveImport(opts: ArchiveImportOptions): Promise<RunBatchResult & { manifest: ArchiveManifest; manifestFile: string }> {
+// Trusted process state stays separate from the serialized import request.
+export async function runArchiveImport(opts: ArchiveImportOptions,
+    runtime: { uploadDigest?: string; checkBrowser?: () => void } = {}): Promise<RunBatchResult & { manifest: ArchiveManifest; manifestFile: string }> {
   const controller = new AbortController();
   const cancel = () => controller.abort(opts.signal?.reason || new Error('ZIP import cancelled'));
   const release = trackCliResource(cancel);
@@ -152,13 +162,17 @@ export async function runArchiveImport(opts: ArchiveImportOptions): Promise<RunB
     throwIfCancelled(); controller.signal.throwIfAborted();
     if (opts.dryRun) plan = await preflightArchiveImport(options);
     else {
-      website = await prepareZip(opts.input, { ...opts.zipOptions, root: opts.archiveRoot, signal: controller.signal });
+      website = await prepareZip(opts.input, { ...opts.zipOptions, root: opts.archiveRoot, signal: controller.signal }, runtime.uploadDigest);
       plan = planArchiveImport(opts, website);
+      runtime.checkBrowser?.();
     }
-    const fingerprint = await runtimeFingerprint(options), settings = signatureOptions(opts);
-    for (const item of plan.inputs) item.signature = JSON.stringify({ version: 1, archive: plan.source.digest,
-      root: plan.source.root, page: item.relative, output: item.outputFile || path.join(item.outputDir, `${item.outputName}.pagx`),
-      runtime: fingerprint, settings });
+    const cacheable = runtime.uploadDigest === undefined && !opts.allowOrigins?.length;
+    if (cacheable && (!opts.dryRun || opts.skipExisting)) {
+      const fingerprint = await runtimeFingerprint(options), settings = signatureOptions(opts);
+      for (const item of plan.inputs) item.signature = JSON.stringify({ version: 1, archive: plan.source.digest,
+        root: plan.source.root, page: item.relative, output: item.outputFile || path.join(item.outputDir, `${item.outputName}.pagx`),
+        runtime: fingerprint, settings });
+    }
     manifest = { version: 1, source: { sha256: plan.source.digest, root: plan.source.root }, status: 'running',
       outputs: plan.inputs.map(item => ({ source: item.relative, status: 'pending' })) };
     if (!opts.dryRun) {
@@ -172,11 +186,10 @@ export async function runArchiveImport(opts: ArchiveImportOptions): Promise<RunB
       signal: controller.signal, website: true, embedFonts: true, downloadFonts: true,
       keepSubsetHtml: !!opts.keepSubsetHtml, doRender: !!opts.doRender || !!opts.preview,
       // Remote assets can change independently of the archive, so they cannot use archive-only caching.
-      skipExisting: opts.skipExisting && !opts.allowOrigins?.length, includeSkippedPreview: true,
-      launchOptions: { args: ['--font-render-hinting=none', '--disable-quic',
+      cacheable, skipExisting: opts.skipExisting && cacheable, includeSkippedPreview: true,
+      launchOptions: { sandbox: process.env.HTML_SNAPSHOT_ZIP_NO_SANDBOX !== '1', args: ['--font-render-hinting=none', '--disable-quic',
         '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
-        `--proxy-server=${proxy?.url}`, '--proxy-bypass-list=<-loopback>',
-        ...(process.env.HTML_SNAPSHOT_ZIP_NO_SANDBOX === '1' ? ['--no-sandbox'] : [])] },
+        `--proxy-server=${proxy?.url}`, '--proxy-bypass-list=<-loopback>'] },
       onResult: async (input, outcome) => {
         const relative = (file: string) => path.relative(plan!.outputRoot, file).split(path.sep).join('/');
         manifest!.outputs[plan!.inputs.indexOf(input)] = { ...outcome, source: input.relative,

@@ -615,7 +615,10 @@ ZIP browsers can access the package origin only. Add repeatable
 resource origins; redirects to other origins require their own allowance. The
 browser proxy also applies to worker traffic. Native helper font reads use captured
 bytes. Uploaded websites must still run in appropriately isolated service workers
-or containers; the origin policy is not an OS sandbox. ZIP browsers retain the
+or containers; the origin policy is not an OS sandbox. The service image runs as the non-root
+node user. Mount a readable, executable Linux pagx binary and allow Chromium to
+create user namespaces under your host's seccomp policy. Verify sandbox support
+in the deployment environment before accepting uploads. ZIP browsers retain the
 Chromium sandbox; only deployments that provide external isolation should set
 `HTML_SNAPSHOT_ZIP_NO_SANDBOX=1` when Chromium cannot sandbox itself.
 

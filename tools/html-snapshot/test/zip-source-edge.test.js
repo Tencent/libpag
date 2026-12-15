@@ -75,6 +75,7 @@ test.each(['cancel', 'deadline'])('%s interrupts an active copy and removes its 
   await started;
   if (mode === 'cancel') controller.abort(new Error('caller cancelled'));
   await rejected;
+  if (mode === 'deadline') await expect(pending).rejects.toMatchObject({ status: 400, exitCode: 2 });
   expect(stalled.destroyed).toBe(true);
   expect(fs.existsSync(workspace)).toBe(false);
 });

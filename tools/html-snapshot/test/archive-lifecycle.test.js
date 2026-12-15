@@ -63,7 +63,7 @@ afterEach(async () => {
 
 test('publishes relative manifests and previews, including cached pages on a repeat import', async () => {
   const opts = { ...options, preview: true, previewColumns: 2, skipExisting: true };
-  const first = await runArchiveImport(opts);
+  const first = await runArchiveImport({ ...opts, skipExisting: false });
   expect(first).toMatchObject({ processed: 2, skipped: 0, failed: 0, total: 2 });
   expect(first.manifest).toMatchObject({ status: 'complete', outputs: [
     { source: 'a.html', status: 'complete', pagx: 'a.html.pagx', png: 'a.html.png' },

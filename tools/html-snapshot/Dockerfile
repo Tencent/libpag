@@ -151,6 +151,10 @@ ENV NODE_ENV=production \
     PORT=8787 \
     PAGX_BIN=/usr/local/bin/pagx
 
+# Untrusted ZIP pages use the Chromium sandbox and a per-user profile.
+USER node
+ENV HOME=/home/node
+
 EXPOSE 8787
 
 # Liveness probe. `node -e` avoids pulling in curl/wget at runtime and

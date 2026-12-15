@@ -152,8 +152,7 @@ export function importNeedsBrowser(opts: ImportRequest): boolean {
 
 export async function validateImportArchive(opts: ImportRequest, scriptDir: string): Promise<void> {
   if (!isZipInput(opts.input)) return;
-  try { await preflightArchiveImport({ ...opts, scriptDir }); }
-  catch (error) { throw new ImportRequestError(error instanceof Error ? error.message : String(error)); }
+  await preflightArchiveImport({ ...opts, scriptDir }, true);
 }
 
 export function preflightImport(opts: ImportRequest): void {
@@ -178,13 +177,14 @@ export function importErrorMessage(error: unknown): string {
 
 export async function runImportRequest(opts: ImportRequest, scriptDir: string): Promise<number> {
   validateImportRequest(opts);
-  await validateImportArchive(opts, scriptDir);
   preflightImport(opts);
-  if (importNeedsBrowser(opts)) checkBrowserRuntime(opts.browserEngine);
+  if (!isZipInput(opts.input) && importNeedsBrowser(opts)) checkBrowserRuntime(opts.browserEngine);
   const log = (line: string) => process.stderr.write(line + '\n');
   return withCliLifecycle(async () => {
     if (isZipInput(opts.input)) {
-      const result = await runArchiveImport({ ...opts, scriptDir, log });
+      const result = await runArchiveImport({ ...opts, scriptDir, log }, {
+        checkBrowser: () => checkBrowserRuntime(opts.browserEngine),
+      });
       return result.failed ? 1 : 0;
     }
     if (opts.batchDir) {

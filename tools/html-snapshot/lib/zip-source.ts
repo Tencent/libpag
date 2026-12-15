@@ -79,7 +79,7 @@ async function operation<T>(options: ZipOptions, work: (limits: ZipLimits, signa
   const abort = () => controller.abort(options.signal!.reason);
   if (options.signal?.aborted) abort();
   else options.signal?.addEventListener('abort', abort, { once: true });
-  const timer = setTimeout(() => controller.abort(new Error('ZIP preparation timed out')), limits.prepareMs);
+  const timer = setTimeout(() => controller.abort(new ZipSourceError('ZIP preparation timed out')), limits.prepareMs);
   try { controller.signal.throwIfAborted(); return await work(limits, controller.signal); }
   catch (error) {
     controller.signal.throwIfAborted();
@@ -97,7 +97,7 @@ async function closeZip(zip: yauzl.ZipFile): Promise<void> {
   await closed;
 }
 
-async function inspect(file: string, root: string, limits: ZipLimits, signal: AbortSignal): Promise<ZipPlan> {
+async function inspect(file: string, root: string, limits: ZipLimits, signal: AbortSignal, digest?: string): Promise<ZipPlan> {
   const stat = await fs.promises.stat(file);
   if (!stat.isFile() || stat.size > limits.archiveBytes) throw new Error('ZIP exceeds archive size limit or is not a file');
   const zip = await yauzl.openPromise(file, { autoClose: false, strictFileNames: true, validateEntrySizes: true });
@@ -139,6 +139,7 @@ async function inspect(file: string, root: string, limits: ZipLimits, signal: Ab
   const pages = files.filter(name => /\.html?$/i.test(name));
   if (!pages.length) throw new Error(`No HTML pages found in ZIP root: ${root || '/'}`);
   if (pages.length > limits.pages) throw new Error('ZIP exceeds page count limit');
+  if (digest !== undefined) return { root, pages, files, digest };
   const hash = createHash('sha256');
   let read = 0;
   for await (const bytes of fs.createReadStream(file, { signal })) {
@@ -150,9 +151,9 @@ async function inspect(file: string, root: string, limits: ZipLimits, signal: Ab
 }
 
 /** Read-only planning: no extraction, browser initialization, or output directories. */
-export async function inspectZip(file: string, options: ZipOptions = {}): Promise<ZipPlan> {
-  const root = rootPath(options.root);
-  return operation(options, (limits, signal) => inspect(file, root, limits, signal));
+export async function inspectZip(file: string, options: ZipOptions = {}, indexOnly = false): Promise<ZipPlan> {
+  return operation(options, (limits, signal) =>
+    inspect(file, rootPath(options.root), limits, signal, indexOnly ? '' : undefined));
 }
 
 // Incremental CRC-32, also available on Node 18 (zlib.crc32 requires newer Node).
@@ -167,19 +168,27 @@ export function updateCrc32(bytes: Buffer, crc = 0): number {
 }
 
 /** Own an immutable copy, so inspection, fingerprinting and extraction use the same bytes. */
-export async function prepareZip(file: string, options: ZipOptions = {}): Promise<ZipWebsite> {
-  const root = rootPath(options.root);
+export async function prepareZip(file: string, options: ZipOptions = {}, uploadDigest?: string): Promise<ZipWebsite> {
   return operation(options, async (limits, signal) => {
+    const root = rootPath(options.root);
     const workspace = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'pagx-website-'));
     const dispose = () => fs.promises.rm(workspace, { recursive: true, force: true });
     try {
-      const archive = path.join(workspace, 'source.zip');
-      let copied = 0;
-      await pipeline(fs.createReadStream(file), new Transform({ transform(chunk: Buffer, _, callback) {
-        copied += chunk.length;
-        callback(copied > limits.archiveBytes ? new Error('ZIP exceeds archive size limit') : null, chunk);
-      } }), fs.createWriteStream(archive, { flags: 'wx' }), { signal });
-      const plan = await inspect(archive, root, limits, signal);
+      // HTTP has already streamed the body into its private request directory.
+      let archive = file, digest = uploadDigest;
+      if (digest === undefined) {
+        archive = path.join(workspace, 'source.zip');
+        let copied = 0;
+        const hash = createHash('sha256');
+        await pipeline(fs.createReadStream(file), new Transform({ transform(chunk: Buffer, _, callback) {
+          copied += chunk.length;
+          if (copied > limits.archiveBytes) return callback(new Error('ZIP exceeds archive size limit'));
+          hash.update(chunk);
+          callback(null, chunk);
+        } }), fs.createWriteStream(archive, { flags: 'wx' }), { signal });
+        digest = hash.digest('hex');
+      }
+      const plan = await inspect(archive, root, limits, signal, digest);
       const directory = path.join(workspace, 'site');
       await fs.promises.mkdir(directory);
       const zip = await yauzl.openPromise(archive, { autoClose: false, strictFileNames: true, validateEntrySizes: true });

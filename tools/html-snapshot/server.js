@@ -721,7 +721,7 @@ function handlePostArchive(req, res, ctx) {
   ctx.archiveControllers.add(controller);
   ctx.activeRequests += 1;
   handleArchiveHttp(req, res, { pagxBin: ctx.opts.pagxBin, browserEngine: ctx.opts.browserEngine,
-    scriptDir: __dirname, maxBodyBytes: ctx.opts.maxBodyBytes, readBody, log, signal: controller.signal })
+    scriptDir: __dirname, maxBodyBytes: ctx.opts.maxBodyBytes, idleTimeoutMs: REQUEST_IDLE_TIMEOUT_MS, log, signal: controller.signal })
     .catch(error => {
       const status = error instanceof HttpError || error instanceof ConversionTimeoutError || error instanceof CaptureLimitError || error instanceof ZipSourceError
         ? error.status : 500;

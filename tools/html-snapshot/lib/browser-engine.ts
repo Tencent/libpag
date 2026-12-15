@@ -120,6 +120,7 @@ export interface LaunchOptions {
   engine?: string | null;
   headless?: boolean;
   args?: string[];
+  sandbox?: boolean;
   executablePath?: string;
 }
 
@@ -154,6 +155,12 @@ export async function launchBrowser(opts?: LaunchOptions): Promise<EngineWrapper
       '--allow-file-access-from-files',
     ],
   };
+  if (opts?.sandbox !== undefined) {
+    launchOpts.args = launchOpts.args.filter((arg: string) =>
+      arg !== '--no-sandbox' && arg !== '--allow-file-access-from-files');
+    if (engine === 'playwright') launchOpts.chromiumSandbox = opts.sandbox;
+    else if (!opts.sandbox) launchOpts.args.push('--no-sandbox');
+  }
   // Engine-specific executablePath plumbing:
   //   - puppeteer auto-reads PUPPETEER_EXECUTABLE_PATH; we don't have to
   //     forward anything.
@@ -170,7 +177,12 @@ export async function launchBrowser(opts?: LaunchOptions): Promise<EngineWrapper
       || '';
     if (exe) launchOpts.executablePath = exe;
   }
-  const browser = await launcher.launch(launchOpts);
+  const browser = await launcher.launch(launchOpts).catch((error: Error) => {
+    if (opts?.sandbox && /sandbox|namespace/i.test(error.message)) {
+      throw new Error('ZIP browser requires a non-root user and Chromium sandbox support. ' + error.message, { cause: error });
+    }
+    throw error;
+  });
   const release = trackCliResource(() => browser.close());
   browser.once?.('disconnected', release);
   throwIfCancelled();

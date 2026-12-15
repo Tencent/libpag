@@ -326,6 +326,18 @@ describe('launchBrowser — package loading & options', () => {
       .rejects.toThrow(/failed to load 'puppeteer' for browser engine 'puppeteer'/);
   });
 
+  test.each(['puppeteer', 'playwright'])('%s respects ZIP sandbox policy', async engine => {
+    const launch = jest.fn().mockResolvedValue({});
+    const mod = loadWithMock(engine, () => engine === 'playwright' ? { chromium: { launch } } : { launch });
+    for (const sandbox of [true, false]) {
+      await mod.launchBrowser({ engine, sandbox, args: ['--proxy-server=test', '--no-sandbox', '--allow-file-access-from-files'] });
+      const options = launch.mock.lastCall[0];
+      expect(options.args).toEqual(!sandbox && engine === 'puppeteer'
+        ? ['--proxy-server=test', '--no-sandbox'] : ['--proxy-server=test']);
+      if (engine === 'playwright') expect(options.chromiumSandbox).toBe(sandbox);
+    }
+  });
+
   test('passes default headless + args to puppeteer.launch', async () => {
     const launches = [];
     const mod = loadWithMock('puppeteer', () => ({
