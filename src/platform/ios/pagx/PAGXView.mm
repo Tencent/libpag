@@ -2260,6 +2260,9 @@ static NSNumber* _testFreezeProgress = nil;
   NSArray* fallbackImages = _fallbackImages;
   UIGraphicsImageRendererFormat* format = [UIGraphicsImageRendererFormat defaultFormat];
   format.scale = screenScale;
+  // The automatic range follows the screen and yields an extended sRGB image on newer systems,
+  // whose colors shift when they are read back as standard sRGB pixels.
+  format.preferredRange = UIGraphicsImageRendererFormatRangeStandard;
   UIGraphicsImageRenderer* renderer =
       [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(width, height) format:format];
   return [renderer imageWithActions:^(UIGraphicsImageRendererContext* context) {
