@@ -149,6 +149,26 @@
       "expectedEmpty": false
     },
     {
+      "id": "anim-anchored-translate-opacity-matrix",
+      "pagx": "svg_browser_anchored_translate_opacity.pagx",
+      "mode": "animated",
+      "timesFromAnimation": true,
+      "category": "geometry",
+      "pixelPolicy": "strict",
+      "expectedEmpty": false,
+      "coverage": ["anchored-single-axis-y", "bezier-key-easing", "opacity-fade", "loop-seam", "second-cycle"]
+    },
+    {
+      "id": "anim-transform-precedence-matrix",
+      "pagx": "svg_browser_transform_precedence.pagx",
+      "mode": "animated",
+      "timesFromAnimation": true,
+      "category": "geometry",
+      "pixelPolicy": "strict",
+      "expectedEmpty": false,
+      "coverage": ["multi-host-transform", "non-uniform-scale-rotation-order", "fixed-anchor", "concurrent-transform-ops"]
+    },
+    {
       "id": "clock-scopes-default",
       "pagx": "svg_browser_clock_scopes.pagx",
       "mode": "animated",

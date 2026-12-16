@@ -161,6 +161,26 @@ std::vector<std::string> SMILSplit(const std::string& value, char separator) {
   return result;
 }
 
+const SMILTestElement* FindSMILClockById(const std::vector<SMILTestElement>& clocks,
+                                         const std::string& id) {
+  for (const auto& clock : clocks) {
+    if (SMILAttribute(clock, "id") == id) {
+      return &clock;
+    }
+  }
+  return nullptr;
+}
+
+bool SMILIdHasPrefix(const SMILTestElement& element, const char* prefix) {
+  auto id = SMILAttribute(element, "id");
+  std::string expected(prefix);
+  return id.size() >= expected.size() && id.compare(0, expected.size(), expected) == 0;
+}
+
+bool SMILHasCustomMetadata(const SMILTestElement& element) {
+  return element.attributes.find("data-pagx") != std::string::npos;
+}
+
 std::vector<SMILTestElement> SMILElements(const std::string& xml) {
   std::vector<SMILTestElement> result;
   size_t cursor = 0;
@@ -283,7 +303,15 @@ bool SMILValueAt(const SMILTestElement& element, const std::vector<SMILTestEleme
     *value = SMILAttribute(element, "to");
     return true;
   }
-  auto values = SMILSplit(SMILAttribute(element, "values"), ';');
+  auto valuesText = SMILAttribute(element, "values");
+  auto values = SMILSplit(valuesText, ';');
+  if (valuesText.empty()) {
+    auto from = SMILAttribute(element, "from");
+    auto to = SMILAttribute(element, "to");
+    if (!from.empty() && !to.empty()) {
+      values = {from, to};
+    }
+  }
   if (values.empty()) {
     return false;
   }
@@ -305,7 +333,8 @@ bool SMILValueAt(const SMILTestElement& element, const std::vector<SMILTestEleme
     }
   }
   size_t index = 0;
-  while (index + 1 < times.size() && progress >= times[index + 1]) {
+  // Exact microsecond boundaries are compared in seconds, so absorb binary rounding at keyTimes.
+  while (index + 1 < times.size() && progress + 1e-12 >= times[index + 1]) {
     ++index;
   }
   if (index + 1 >= values.size() || SMILAttribute(element, "calcMode") == "discrete" ||
@@ -407,6 +436,46 @@ pagx::Matrix RotationMatrix(float degrees) {
   return matrix;
 }
 
+pagx::TypedChannel<float>* MakeConstantTestChannel(pagx::PAGXDocument* document, const char* name,
+                                                   float value, pagx::Frame duration) {
+  auto* channel = MakeTestChannel<float>(document);
+  channel->name = name;
+  channel->keyframes = {{0, value, pagx::KeyframeInterpolationType::Hold, {}, {}},
+                        {duration / 2, value, pagx::KeyframeInterpolationType::Hold, {}, {}},
+                        {duration, value, pagx::KeyframeInterpolationType::Hold, {}, {}}};
+  return channel;
+}
+
+void AttachLayerAnimation(pagx::PAGXDocument* document, pagx::Layer* layer,
+                          const std::vector<pagx::Channel*>& channels) {
+  auto* animation = MakeSceneAnimation(document, "move", layer->id, channels, 360, 60);
+  animation->loop = pagx::LoopMode::Loop;
+  document->layers = {layer};
+  document->animations = {animation};
+  document->applyLayout();
+}
+
+std::string ExportLayerTransformAnimates(pagx::PAGXDocument* document, const pagx::Layer* layer,
+                                         std::string* failure) {
+  pagx::SVGExportOptions options = {};
+  options.animation.selection = pagx::SVGAnimationSelection::All;
+  auto session = pagx::SVGExportSession::Make(document, options);
+  if (session == nullptr) {
+    *failure = "SVG export session creation failed";
+    return {};
+  }
+  pagx::SVGAnimationWriter writer(session->animationPlan());
+  writer.setFrameOracle(session.get());
+  pagx::XMLBuilder output;
+  output.openElement("g").closeElementStart();
+  if (!writer.WriteLayerTransformAnimates(output, layer) || writer.failed()) {
+    *failure = writer.failureReason();
+    return {};
+  }
+  output.closeElement();
+  return output.release();
+}
+
 class QuadraticEvaluator : public pagx::SVGNumericTrackEvaluator {
  public:
   bool evaluate(double frame, std::vector<double>* values) const override {
@@ -494,12 +563,18 @@ TEST(PAGXSVGAnimationTest, OvershootHasContinuousResidualCertificates) {
   budget.tolerance = 0.01;
   pagx::SVGCompiledTrack track = {};
   ASSERT_TRUE(pagx::SVGTrackCompiler::Compile(channel, clock, &budget, &track));
-  ASSERT_GT(track.segments.size(), 8u);
-  ASSERT_EQ(track.certificates.size(), track.segments.size());
-  for (const auto& certificate : track.certificates) {
-    EXPECT_LE(certificate.approximationError + certificate.quantizationError, budget.tolerance);
-    EXPECT_GT(certificate.quantizationError, 0);
-  }
+  ASSERT_EQ(track.segments.size(), 1u);
+  EXPECT_EQ(track.segments.front().kind, pagx::SVGCompiledSegmentKind::Bezier);
+  EXPECT_DOUBLE_EQ(track.segments.front().spline[0], 0);
+  EXPECT_DOUBLE_EQ(track.segments.front().spline[1], 2);
+  EXPECT_DOUBLE_EQ(track.segments.front().spline[2], 1);
+  EXPECT_DOUBLE_EQ(track.segments.front().spline[3], -1);
+  ASSERT_EQ(track.certificates.size(), 1u);
+  EXPECT_LE(
+      track.certificates.front().approximationError + track.certificates.front().quantizationError,
+      budget.tolerance);
+  EXPECT_DOUBLE_EQ(track.certificates.front().approximationError, 0);
+  EXPECT_GT(track.certificates.front().quantizationError, 0);
   for (int frame = 0; frame <= 600; ++frame) {
     double position = frame / 10.0;
     auto expected = pagx::SVGTrackCompiler::Evaluate(channel, position);
@@ -1897,6 +1972,56 @@ TEST(PAGXSVGAnimationTest, ActualWriterRejectsInvalidPrimitivePayloadInEveryPoli
     EXPECT_TRUE(output.release().empty());
   }
 }
+
+TEST(PAGXSVGAnimationTest, WriterFastPathSingleGeometryKeepsSourceSplineKeys) {
+  auto document = pagx::PAGXDocument::Make(200, 200);
+  auto* rectangle = document->makeNode<pagx::Rectangle>();
+  rectangle->position = {100, 80};
+  rectangle->size = {100, 40};
+  auto* layer = document->makeNode<pagx::Layer>("layer");
+  layer->contents = {rectangle};
+  document->layers = {layer};
+  document->applyLayout();
+  auto* width = MakeTestChannel<float>(document.get());
+  width->name = "size.width";
+  width->keyframes = {{0, 100, pagx::KeyframeInterpolationType::Bezier, {0.4f, 0}, {}},
+                      {30, 120, pagx::KeyframeInterpolationType::Bezier, {0.4f, 0}, {0.2f, 1}},
+                      {60, 100, pagx::KeyframeInterpolationType::Linear, {}, {0.2f, 1}}};
+  auto* animation = MakeSceneAnimation(document.get(), "width", "rect", {width}, 60, 60);
+  pagx::SVGAnimationBinding binding;
+  binding.animation = animation;
+  binding.channel = width;
+  pagx::SVGAnimationPlan plan;
+  plan._instanceBindings["root"][rectangle] = {binding};
+  pagx::SVGAnimationWriter writer(&plan);
+  pagx::XMLBuilder output;
+  output.openElement("rect").closeElementStart();
+  ASSERT_TRUE(writer.WriteShapeGeometryAnimates(output, rectangle, nullptr))
+      << writer.failureReason();
+  output.closeElement();
+  auto xml = output.release();
+  auto elements = SMILElements(xml);
+  ASSERT_EQ(elements.size(), 2u) << xml;
+  const SMILTestElement* widthElement = nullptr;
+  const SMILTestElement* xElement = nullptr;
+  for (const auto& element : elements) {
+    if (SMILAttribute(element, "attributeName") == "width") {
+      widthElement = &element;
+    } else if (SMILAttribute(element, "attributeName") == "x") {
+      xElement = &element;
+    }
+  }
+  ASSERT_NE(widthElement, nullptr) << xml;
+  ASSERT_NE(xElement, nullptr) << xml;
+  EXPECT_EQ(SMILAttribute(*widthElement, "values"), "100;120;100");
+  EXPECT_EQ(SMILAttribute(*widthElement, "keyTimes"), "0;0.5;1");
+  EXPECT_EQ(SMILAttribute(*widthElement, "calcMode"), "spline");
+  EXPECT_EQ(SMILAttribute(*widthElement, "keySplines"), "0.4 0 0.2 1;0.4 0 0.2 1");
+  EXPECT_EQ(SMILAttribute(*xElement, "values"), "50;40;50");
+  EXPECT_EQ(SMILAttribute(*xElement, "keyTimes"), "0;0.5;1");
+  EXPECT_EQ(SMILAttribute(*xElement, "calcMode"), "spline");
+  EXPECT_EQ(SMILAttribute(*xElement, "keySplines"), "0.4 0 0.2 1;0.4 0 0.2 1");
+}
 #endif
 
 TEST(PAGXSVGAnimationTest, DiscreteBoundariesAndLeftValuesUseActualContentTicks) {
@@ -2079,6 +2204,448 @@ TEST(PAGXSVGAnimationTest, AffineMatrix3DZeroAxesHaveRealGeneratedRepresentation
     EXPECT_NEAR(actual.d * 1000, expected.getRowColumn(1, 1) * 1000, 0.25) << time;
   }
   EXPECT_FALSE(writer.failed());
+}
+
+TEST(PAGXSVGAnimationTest, ExactLayerTranslateAndOpacityUseCompactLocalClocks) {
+  auto document = pagx::PAGXDocument::Make(200, 200);
+  auto* layer = document->makeNode<pagx::Layer>("layer");
+  layer->anchor = {179.5f, 22.0f};
+  layer->x = 10;
+  auto* y = MakeTestChannel<float>(document.get());
+  y->name = "y";
+  y->keyframes = {{38, 14, pagx::KeyframeInterpolationType::Hold, {}, {}},
+                  {106, 14, pagx::KeyframeInterpolationType::Bezier, {0, 0}, {}},
+                  {258, 0, pagx::KeyframeInterpolationType::Hold, {}, {0.58f, 1}},
+                  {300, 0, pagx::KeyframeInterpolationType::Hold, {}, {}},
+                  {398, 0, pagx::KeyframeInterpolationType::Hold, {}, {}}};
+  auto* alpha = MakeTestChannel<float>(document.get());
+  alpha->name = "alpha";
+  alpha->keyframes = {{38, 0, pagx::KeyframeInterpolationType::Hold, {}, {}},
+                      {106, 0, pagx::KeyframeInterpolationType::Bezier, {0, 0}, {}},
+                      {258, 1, pagx::KeyframeInterpolationType::Bezier, {0, 0}, {0.58f, 1}},
+                      {300, 0, pagx::KeyframeInterpolationType::Hold, {}, {0.58f, 1}},
+                      {398, 0, pagx::KeyframeInterpolationType::Hold, {}, {}}};
+  auto* animation = MakeSceneAnimation(document.get(), "move", "layer", {y, alpha}, 441, 60);
+  animation->loop = pagx::LoopMode::Loop;
+  document->layers = {layer};
+  document->animations = {animation};
+  document->applyLayout();
+  pagx::SVGExportOptions options = {};
+  options.animation.selection = pagx::SVGAnimationSelection::All;
+  auto session = pagx::SVGExportSession::Make(document.get(), options);
+  ASSERT_NE(session, nullptr);
+  pagx::SVGAnimationWriter writer(session->animationPlan());
+  writer.setFrameOracle(session.get());
+  pagx::XMLBuilder output;
+  output.openElement("g").closeElementStart();
+  ASSERT_TRUE(writer.WriteLayerOuterAnimates(output, layer));
+  ASSERT_TRUE(writer.WriteLayerTransformAnimates(output, layer)) << writer.failureReason();
+  output.closeElement();
+  auto xml = output.release();
+  ASSERT_FALSE(xml.empty());
+  EXPECT_FALSE(writer.failed());
+  EXPECT_NE(xml.find("pagx_key_clock_"), std::string::npos) << xml;
+  EXPECT_EQ(xml.find("id=\"pagx_clock_"), std::string::npos) << xml;
+  EXPECT_EQ(xml.find("data-pagx"), std::string::npos) << xml;
+  EXPECT_EQ(xml.find("additive=\"sum\""), std::string::npos) << xml;
+
+  auto elements = SMILElements(xml);
+  std::vector<SMILTestElement> clocks = {};
+  std::vector<SMILTestElement> transforms = {};
+  std::vector<SMILTestElement> transformPreludes = {};
+  std::vector<SMILTestElement> opacities = {};
+  std::vector<SMILTestElement> opacityPreludes = {};
+  for (const auto& element : elements) {
+    auto attributeName = SMILAttribute(element, "attributeName");
+    if (SMILIdHasPrefix(element, "pagx_key_clock_")) {
+      clocks.push_back(element);
+    } else if (SMILIdHasPrefix(element, "pagx_key_track_")) {
+      if (attributeName == "transform") {
+        transforms.push_back(element);
+      } else if (attributeName == "opacity") {
+        opacities.push_back(element);
+      }
+    } else if (SMILIdHasPrefix(element, "pagx_key_prelude_")) {
+      if (attributeName == "transform") {
+        transformPreludes.push_back(element);
+      } else if (attributeName == "opacity") {
+        opacityPreludes.push_back(element);
+      }
+    }
+  }
+  ASSERT_EQ(clocks.size(), 2u) << xml;
+  ASSERT_EQ(transforms.size(), 1u) << xml;
+  ASSERT_EQ(transformPreludes.size(), 1u) << xml;
+  ASSERT_EQ(opacities.size(), 1u) << xml;
+  ASSERT_EQ(opacityPreludes.size(), 1u) << xml;
+
+  const auto& transform = transforms.front();
+  EXPECT_EQ(transform.tag, "animateTransform");
+  EXPECT_TRUE(SMILIdHasPrefix(transform, "pagx_key_track_")) << xml;
+  EXPECT_EQ(SMILAttribute(transform, "attributeName"), "transform");
+  EXPECT_EQ(SMILAttribute(transform, "type"), "translate");
+  EXPECT_EQ(SMILAttribute(transform, "additive"), "replace");
+  EXPECT_EQ(SMILAttribute(transform, "values"), "10 14;10 14;10 0;10 0;10 0");
+  EXPECT_EQ(SMILAttribute(transform, "calcMode"), "spline");
+  EXPECT_EQ(SMILAttribute(transform, "dur"), "6s");
+  EXPECT_EQ(SMILAttribute(transform, "fill"), "freeze");
+  EXPECT_FALSE(SMILHasCustomMetadata(transform)) << xml;
+  EXPECT_EQ(SMILAttribute(transform, "keySplines"), "0 0 1 1;0 0 0.58 1;0 0 1 1;0 0 1 1");
+  EXPECT_EQ(SMILSplit(SMILAttribute(transform, "values"), ';').size(), 5u);
+  EXPECT_EQ(SMILSplit(SMILAttribute(transform, "keySplines"), ';').size(), 4u);
+
+  const auto& opacity = opacities.front();
+  EXPECT_EQ(opacity.tag, "animate");
+  EXPECT_TRUE(SMILIdHasPrefix(opacity, "pagx_key_track_")) << xml;
+  EXPECT_EQ(SMILAttribute(opacity, "attributeName"), "opacity");
+  EXPECT_EQ(SMILAttribute(opacity, "values"), "0;0;1;0;0");
+  EXPECT_EQ(SMILAttribute(opacity, "calcMode"), "spline");
+  EXPECT_EQ(SMILAttribute(opacity, "dur"), "6s");
+  EXPECT_EQ(SMILAttribute(opacity, "fill"), "freeze");
+  EXPECT_FALSE(SMILHasCustomMetadata(opacity)) << xml;
+  EXPECT_EQ(SMILAttribute(opacity, "keySplines"), "0 0 1 1;0 0 0.58 1;0 0 0.58 1;0 0 1 1");
+  EXPECT_EQ(SMILSplit(SMILAttribute(opacity, "values"), ';').size(), 5u);
+  EXPECT_EQ(SMILSplit(SMILAttribute(opacity, "keySplines"), ';').size(), 4u);
+  EXPECT_EQ(SMILAttribute(transform, "repeatCount"), "");
+  EXPECT_EQ(SMILAttribute(opacity, "repeatCount"), "");
+
+  auto transformBegin = SMILAttribute(transform, "begin");
+  auto transformDot = transformBegin.find(".begin");
+  ASSERT_NE(transformDot, std::string::npos) << transformBegin;
+  auto transformClockId = transformBegin.substr(0, transformDot);
+  EXPECT_EQ(transformBegin.substr(transformDot), ".begin+0.633333s");
+  EXPECT_EQ(transformClockId.rfind("pagx_key_clock_", 0), 0u) << transformClockId;
+  const auto* transformClock = FindSMILClockById(clocks, transformClockId);
+  ASSERT_NE(transformClock, nullptr) << xml;
+  EXPECT_EQ(transformClock->tag, "animate");
+  EXPECT_EQ(SMILAttribute(*transformClock, "attributeName"), "visibility");
+  EXPECT_EQ(SMILAttribute(*transformClock, "href"), "#" + transformClockId);
+  EXPECT_EQ(SMILAttribute(*transformClock, "values"), "visible;visible");
+  EXPECT_EQ(SMILAttribute(*transformClock, "from"), "");
+  EXPECT_EQ(SMILAttribute(*transformClock, "to"), "");
+  EXPECT_EQ(SMILAttribute(*transformClock, "begin"), "0s;" + transformClockId + ".end");
+  EXPECT_EQ(SMILAttribute(*transformClock, "dur"), "7.35s");
+  EXPECT_EQ(SMILAttribute(*transformClock, "fill"), "freeze");
+  EXPECT_EQ(SMILAttribute(*transformClock, "keyTimes"), "");
+  EXPECT_EQ(SMILAttribute(*transformClock, "repeatCount"), "");
+  EXPECT_FALSE(SMILHasCustomMetadata(*transformClock)) << xml;
+
+  auto opacityBegin = SMILAttribute(opacity, "begin");
+  auto opacityDot = opacityBegin.find(".begin");
+  ASSERT_NE(opacityDot, std::string::npos) << opacityBegin;
+  auto opacityClockId = opacityBegin.substr(0, opacityDot);
+  EXPECT_EQ(opacityBegin.substr(opacityDot), ".begin+0.633333s");
+  EXPECT_EQ(opacityClockId.rfind("pagx_key_clock_", 0), 0u) << opacityClockId;
+  EXPECT_NE(transformClockId, opacityClockId);
+  const auto* opacityClock = FindSMILClockById(clocks, opacityClockId);
+  ASSERT_NE(opacityClock, nullptr) << xml;
+  EXPECT_EQ(opacityClock->tag, "animate");
+  EXPECT_EQ(SMILAttribute(*opacityClock, "attributeName"), "visibility");
+  EXPECT_EQ(SMILAttribute(*opacityClock, "href"), "#" + opacityClockId);
+  EXPECT_EQ(SMILAttribute(*opacityClock, "values"), "visible;visible");
+  EXPECT_EQ(SMILAttribute(*opacityClock, "from"), "");
+  EXPECT_EQ(SMILAttribute(*opacityClock, "to"), "");
+  EXPECT_EQ(SMILAttribute(*opacityClock, "begin"), "0s;" + opacityClockId + ".end");
+  EXPECT_EQ(SMILAttribute(*opacityClock, "dur"), "7.35s");
+  EXPECT_EQ(SMILAttribute(*opacityClock, "fill"), "freeze");
+  EXPECT_EQ(SMILAttribute(*opacityClock, "keyTimes"), "");
+  EXPECT_EQ(SMILAttribute(*opacityClock, "repeatCount"), "");
+  EXPECT_FALSE(SMILHasCustomMetadata(*opacityClock)) << xml;
+
+  const auto& transformPrelude = transformPreludes.front();
+  EXPECT_EQ(transformPrelude.tag, "animateTransform");
+  EXPECT_TRUE(SMILIdHasPrefix(transformPrelude, "pagx_key_prelude_")) << xml;
+  EXPECT_EQ(SMILAttribute(transformPrelude, "attributeName"), "transform");
+  EXPECT_EQ(SMILAttribute(transformPrelude, "type"), "translate");
+  EXPECT_EQ(SMILAttribute(transformPrelude, "additive"), "replace");
+  EXPECT_EQ(SMILAttribute(transformPrelude, "from"), "10 14");
+  EXPECT_EQ(SMILAttribute(transformPrelude, "to"), "10 14");
+  EXPECT_EQ(SMILAttribute(transformPrelude, "begin"), transformClockId + ".begin");
+  EXPECT_EQ(SMILAttribute(transformPrelude, "dur"), "0.633333s");
+  EXPECT_EQ(SMILAttribute(transformPrelude, "fill"), "remove");
+  EXPECT_EQ(SMILAttribute(transformPrelude, "repeatCount"), "");
+  EXPECT_FALSE(SMILHasCustomMetadata(transformPrelude)) << xml;
+  EXPECT_EQ(SMILAttribute(transformPrelude, "values"), "");
+  EXPECT_EQ(SMILAttribute(transformPrelude, "keyTimes"), "");
+  EXPECT_EQ(SMILAttribute(transform, "href"), SMILAttribute(transformPrelude, "href"));
+
+  const auto& opacityPrelude = opacityPreludes.front();
+  EXPECT_EQ(opacityPrelude.tag, "set");
+  EXPECT_TRUE(SMILIdHasPrefix(opacityPrelude, "pagx_key_prelude_")) << xml;
+  EXPECT_EQ(SMILAttribute(opacityPrelude, "attributeName"), "opacity");
+  EXPECT_EQ(SMILAttribute(opacityPrelude, "from"), "");
+  EXPECT_EQ(SMILAttribute(opacityPrelude, "to"), "0");
+  EXPECT_EQ(SMILAttribute(opacityPrelude, "begin"), opacityClockId + ".begin");
+  EXPECT_EQ(SMILAttribute(opacityPrelude, "dur"), "0.633333s");
+  EXPECT_EQ(SMILAttribute(opacityPrelude, "fill"), "remove");
+  EXPECT_EQ(SMILAttribute(opacityPrelude, "repeatCount"), "");
+  EXPECT_FALSE(SMILHasCustomMetadata(opacityPrelude)) << xml;
+  EXPECT_EQ(SMILAttribute(opacityPrelude, "values"), "");
+  EXPECT_EQ(SMILAttribute(opacityPrelude, "keyTimes"), "");
+  EXPECT_EQ(SMILAttribute(opacity, "href"), SMILAttribute(opacityPrelude, "href"));
+
+  const double frames[] = {38, 106, 258, 300, 398};
+  const SMILTestElement* tracks[] = {&transform, &opacity};
+  for (const auto* element : tracks) {
+    auto keyTimes = SMILAttribute(*element, "keyTimes");
+    EXPECT_EQ(keyTimes.find_first_of("eE"), std::string::npos) << keyTimes;
+    auto split = SMILSplit(keyTimes, ';');
+    ASSERT_EQ(split.size(), 5u) << keyTimes;
+    EXPECT_EQ(split.front(), "0");
+    EXPECT_EQ(split.back(), "1");
+    for (size_t i = 0; i < split.size(); ++i) {
+      EXPECT_EQ(split[i].find_first_of("eE"), std::string::npos) << split[i];
+      EXPECT_NEAR(std::strtod(split[i].c_str(), nullptr),
+                  (frames[i] - frames[0]) / (frames[4] - frames[0]), 1e-9)
+          << keyTimes;
+    }
+    auto dur = SMILAttribute(*element, "dur");
+    EXPECT_EQ(dur.find_first_of("eE"), std::string::npos) << dur;
+    auto begin = SMILAttribute(*element, "begin");
+    EXPECT_EQ(begin.find_first_of("eE"), std::string::npos) << begin;
+  }
+
+  const int64_t times[] = {0,       10000,   300000,  550000,  700000, 1800000,
+                           5500000, 6000000, 6500000, 6900000, 7300000};
+  for (auto elapsedUs : times) {
+    auto actual = ReconstructedTransformAt(xml, elapsedUs);
+    EXPECT_NEAR(actual.tx, 10, 0.001) << elapsedUs;
+    EXPECT_NEAR(actual.ty, std::get<float>(y->evaluateAt(elapsedUs, 60)), 0.01) << elapsedUs;
+    auto opacityText = ReconstructedAttributeAt(xml, "opacity", elapsedUs, "0");
+    EXPECT_NEAR(std::strtod(opacityText.c_str(), nullptr),
+                std::get<float>(alpha->evaluateAt(elapsedUs, 60)), 1e-3)
+        << elapsedUs << opacityText;
+  }
+  EXPECT_EQ(ReconstructedAttributeAt(xml, "opacity", 5500000, "1"), "0");
+}
+
+TEST(PAGXSVGAnimationTest, MultiOperationLayerTransformUsesOrderedNestedHosts) {
+  auto document = pagx::PAGXDocument::Make(200, 200);
+  auto* layer = document->makeNode<pagx::Layer>("layer");
+  layer->anchor = {5, 10};
+  layer->y = 20;
+  layer->rotationZ = 30;
+  layer->scaleX = 2;
+  layer->scaleY = 3;
+  auto* x = MakeTestChannel<float>(document.get());
+  x->name = "x";
+  x->keyframes = {{0, 10, pagx::KeyframeInterpolationType::Linear, {}, {}},
+                  {60, 40, pagx::KeyframeInterpolationType::Linear, {}, {}}};
+  auto* animation = MakeSceneAnimation(document.get(), "move", "layer", {x}, 60, 60);
+  document->layers = {layer};
+  document->animations = {animation};
+  document->applyLayout();
+  pagx::SVGExportOptions options = {};
+  options.animation.selection = pagx::SVGAnimationSelection::All;
+  auto session = pagx::SVGExportSession::Make(document.get(), options);
+  ASSERT_NE(session, nullptr);
+  pagx::SVGAnimationWriter writer(session->animationPlan());
+  writer.setFrameOracle(session.get());
+  bool hosted = false;
+  ASSERT_TRUE(writer.PrepareLayerTransform(layer, &hosted)) << writer.failureReason();
+  EXPECT_TRUE(hosted);
+  auto initial = writer.LayerTransformBaseMatrix(layer);
+  pagx::XMLBuilder output;
+  output.openElement("g").closeElementStart();
+  size_t hostCount = 0;
+  ASSERT_TRUE(writer.WriteLayerTransformHosts(output, layer, &hostCount)) << writer.failureReason();
+  EXPECT_EQ(hostCount, 4u);
+  output.openElement("rect").addAttribute("width", "10").addAttribute("height", "10");
+  output.closeElementSelfClosing();
+  for (size_t i = 0; i < hostCount; ++i) {
+    output.closeElement();
+  }
+  output.closeElement();
+  auto xml = output.release();
+
+  auto elements = SMILElements(xml);
+  std::vector<SMILTestElement> transforms = {};
+  for (const auto& element : elements) {
+    if (element.tag == "animateTransform" &&
+        SMILAttribute(element, "attributeName") == "transform") {
+      transforms.push_back(element);
+    }
+  }
+  ASSERT_EQ(transforms.size(), 4u) << xml;
+  EXPECT_EQ(xml.find("/><animateTransform"), std::string::npos) << xml;
+  for (const auto& element : transforms) {
+    EXPECT_EQ(SMILAttribute(element, "href"), "") << xml;
+  }
+  EXPECT_EQ(SMILAttribute(transforms[0], "type"), "translate");
+  EXPECT_EQ(SMILAttribute(transforms[0], "additive"), "replace");
+  EXPECT_EQ(SMILAttribute(transforms[0], "values"), "15 30;45 30");
+  EXPECT_EQ(SMILAttribute(transforms[1], "type"), "rotate");
+  EXPECT_EQ(SMILAttribute(transforms[1], "additive"), "sum");
+  EXPECT_EQ(SMILAttribute(transforms[1], "values"), "30;30");
+  EXPECT_EQ(SMILAttribute(transforms[2], "type"), "scale");
+  EXPECT_EQ(SMILAttribute(transforms[2], "additive"), "sum");
+  EXPECT_EQ(SMILAttribute(transforms[2], "values"), "2 3;2 3");
+  EXPECT_EQ(SMILAttribute(transforms[3], "type"), "translate");
+  EXPECT_EQ(SMILAttribute(transforms[3], "additive"), "sum");
+  EXPECT_EQ(SMILAttribute(transforms[3], "values"), "-5 -10;-5 -10");
+
+  const int64_t times[] = {0, 1, 125000, 250000, 499999, 500000, 999999, 1000000};
+  const pagx::Point points[] = {{0, 0}, {10, 10}, {-10, 10}, {100, 100}};
+  for (auto elapsedUs : times) {
+    auto frame = session->PrepareFrame(elapsedUs);
+    ASSERT_NE(frame, nullptr);
+    const auto* snapshot = frame->LookupLayer("root", layer);
+    ASSERT_NE(snapshot, nullptr);
+    auto actual = ReconstructedTransformAt(xml, elapsedUs, initial);
+    auto w = snapshot->matrix3D.getRowColumn(3, 3);
+    for (const auto& point : points) {
+      auto mapped = actual.mapPoint(point);
+      auto expectedX = (snapshot->matrix3D.getRowColumn(0, 0) * point.x +
+                        snapshot->matrix3D.getRowColumn(0, 1) * point.y +
+                        snapshot->matrix3D.getRowColumn(0, 3)) /
+                       w;
+      auto expectedY = (snapshot->matrix3D.getRowColumn(1, 0) * point.x +
+                        snapshot->matrix3D.getRowColumn(1, 1) * point.y +
+                        snapshot->matrix3D.getRowColumn(1, 3)) /
+                       w;
+      EXPECT_NEAR(mapped.x, expectedX, 0.25) << elapsedUs << xml;
+      EXPECT_NEAR(mapped.y, expectedY, 0.25) << elapsedUs << xml;
+    }
+  }
+  EXPECT_FALSE(writer.failed());
+}
+
+TEST(PAGXSVGAnimationTest, ConstantYAxisUsesNativeTranslateSplineKeys) {
+  auto document = pagx::PAGXDocument::Make(200, 200);
+  auto* layer = document->makeNode<pagx::Layer>("layer");
+  auto* x = MakeTestChannel<float>(document.get());
+  x->name = "x";
+  x->keyframes = {{0, 2, pagx::KeyframeInterpolationType::Bezier, {0.4f, 0}, {}},
+                  {180, 456, pagx::KeyframeInterpolationType::Bezier, {0.4f, 0}, {0.2f, 1}},
+                  {360, 2, pagx::KeyframeInterpolationType::Linear, {}, {0.2f, 1}}};
+  auto* y = MakeConstantTestChannel(document.get(), "y", 40, 360);
+  AttachLayerAnimation(document.get(), layer, {x, y});
+  std::string failure;
+  auto xml = ExportLayerTransformAnimates(document.get(), layer, &failure);
+  ASSERT_FALSE(xml.empty()) << failure;
+  auto elements = SMILElements(xml);
+  ASSERT_EQ(elements.size(), 1u) << xml;
+  const auto& transform = elements.front();
+  EXPECT_EQ(transform.tag, "animateTransform");
+  EXPECT_EQ(SMILAttribute(transform, "attributeName"), "transform");
+  EXPECT_EQ(SMILAttribute(transform, "type"), "translate");
+  EXPECT_EQ(SMILAttribute(transform, "additive"), "replace");
+  EXPECT_EQ(SMILAttribute(transform, "values"), "2 40;456 40;2 40");
+  EXPECT_EQ(SMILSplit(SMILAttribute(transform, "values"), ';').size(), 3u);
+  EXPECT_EQ(SMILAttribute(transform, "keyTimes"), "0;0.5;1");
+  EXPECT_EQ(SMILAttribute(transform, "calcMode"), "spline");
+  EXPECT_EQ(SMILAttribute(transform, "keySplines"), "0.4 0 0.2 1;0.4 0 0.2 1");
+  EXPECT_EQ(SMILSplit(SMILAttribute(transform, "keySplines"), ';').size(), 2u);
+  EXPECT_EQ(SMILAttribute(transform, "dur"), "6s");
+  EXPECT_EQ(SMILAttribute(transform, "repeatCount"), "indefinite");
+  EXPECT_EQ(SMILAttribute(transform, "fill"), "freeze");
+  EXPECT_EQ(xml.find("pagx_clock"), std::string::npos) << xml;
+  EXPECT_EQ(xml.find("<set "), std::string::npos) << xml;
+}
+
+TEST(PAGXSVGAnimationTest, OvershootBezierKeepsNativeTranslateSplineKeys) {
+  auto document = pagx::PAGXDocument::Make(200, 200);
+  auto* layer = document->makeNode<pagx::Layer>("layer");
+  auto* x = MakeTestChannel<float>(document.get());
+  x->name = "x";
+  x->keyframes = {
+      {0, 2, pagx::KeyframeInterpolationType::Bezier, {0.68f, -0.55f}, {}},
+      {180, 456, pagx::KeyframeInterpolationType::Bezier, {0.68f, -0.55f}, {0.27f, 1.55f}},
+      {360, 2, pagx::KeyframeInterpolationType::Linear, {}, {0.27f, 1.55f}}};
+  auto* y = MakeConstantTestChannel(document.get(), "y", 40, 360);
+  AttachLayerAnimation(document.get(), layer, {x, y});
+  std::string failure;
+  auto xml = ExportLayerTransformAnimates(document.get(), layer, &failure);
+  ASSERT_FALSE(xml.empty()) << failure;
+  auto elements = SMILElements(xml);
+  ASSERT_EQ(elements.size(), 1u) << xml;
+  const auto& transform = elements.front();
+  EXPECT_EQ(transform.tag, "animateTransform");
+  EXPECT_EQ(SMILAttribute(transform, "attributeName"), "transform");
+  EXPECT_EQ(SMILAttribute(transform, "type"), "translate");
+  EXPECT_EQ(SMILAttribute(transform, "additive"), "replace");
+  EXPECT_EQ(SMILAttribute(transform, "values"), "2 40;456 40;2 40");
+  EXPECT_EQ(SMILSplit(SMILAttribute(transform, "values"), ';').size(), 3u);
+  EXPECT_EQ(SMILAttribute(transform, "keyTimes"), "0;0.5;1");
+  EXPECT_EQ(SMILAttribute(transform, "calcMode"), "spline");
+  EXPECT_EQ(SMILAttribute(transform, "keySplines"), "0.68 -0.55 0.27 1.55;0.68 -0.55 0.27 1.55");
+  EXPECT_EQ(SMILSplit(SMILAttribute(transform, "keySplines"), ';').size(), 2u);
+  EXPECT_EQ(SMILAttribute(transform, "dur"), "6s");
+  EXPECT_EQ(SMILAttribute(transform, "repeatCount"), "indefinite");
+  EXPECT_EQ(SMILAttribute(transform, "fill"), "freeze");
+  EXPECT_EQ(xml.find("pagx_clock"), std::string::npos) << xml;
+  EXPECT_EQ(xml.find("<set "), std::string::npos) << xml;
+}
+
+TEST(PAGXSVGAnimationTest, HoldStepsCollapseToDiscreteTranslateKeys) {
+  auto document = pagx::PAGXDocument::Make(200, 200);
+  auto* layer = document->makeNode<pagx::Layer>("layer");
+  auto* x = MakeTestChannel<float>(document.get());
+  x->name = "x";
+  x->keyframes = {{0, 2, pagx::KeyframeInterpolationType::Hold, {}, {}},
+                  {180, 456, pagx::KeyframeInterpolationType::Hold, {}, {}},
+                  {360, 2, pagx::KeyframeInterpolationType::Hold, {}, {}}};
+  auto* y = MakeConstantTestChannel(document.get(), "y", 40, 360);
+  AttachLayerAnimation(document.get(), layer, {x, y});
+  std::string failure;
+  auto xml = ExportLayerTransformAnimates(document.get(), layer, &failure);
+  ASSERT_FALSE(xml.empty()) << failure;
+  auto elements = SMILElements(xml);
+  ASSERT_EQ(elements.size(), 1u) << xml;
+  const auto& transform = elements.front();
+  EXPECT_EQ(transform.tag, "animateTransform");
+  EXPECT_EQ(SMILAttribute(transform, "attributeName"), "transform");
+  EXPECT_EQ(SMILAttribute(transform, "type"), "translate");
+  EXPECT_EQ(SMILAttribute(transform, "additive"), "replace");
+  EXPECT_EQ(SMILAttribute(transform, "values"), "2 40;456 40;2 40");
+  EXPECT_EQ(SMILSplit(SMILAttribute(transform, "values"), ';').size(), 3u);
+  EXPECT_EQ(SMILAttribute(transform, "keyTimes"), "0;0.5;1");
+  EXPECT_EQ(SMILAttribute(transform, "calcMode"), "discrete");
+  EXPECT_EQ(SMILAttribute(transform, "keySplines"), "");
+  EXPECT_EQ(SMILAttribute(transform, "dur"), "6s");
+  EXPECT_EQ(SMILAttribute(transform, "repeatCount"), "indefinite");
+  EXPECT_EQ(SMILAttribute(transform, "fill"), "freeze");
+  EXPECT_EQ(xml.find("pagx_clock"), std::string::npos) << xml;
+  EXPECT_EQ(xml.find("<set "), std::string::npos) << xml;
+  EXPECT_EQ(xml.find("dur=\"3s\""), std::string::npos) << xml;
+}
+
+TEST(PAGXSVGAnimationTest, BothAnimatedAxesKeepGenericTransformPath) {
+  auto document = pagx::PAGXDocument::Make(200, 200);
+  auto* layer = document->makeNode<pagx::Layer>("layer");
+  auto* x = MakeTestChannel<float>(document.get());
+  x->name = "x";
+  x->keyframes = {{0, 10, pagx::KeyframeInterpolationType::Bezier, {0.4f, 0}, {}},
+                  {180, 50, pagx::KeyframeInterpolationType::Bezier, {0.4f, 0}, {0.2f, 1}},
+                  {360, 10, pagx::KeyframeInterpolationType::Bezier, {}, {0.2f, 1}}};
+  auto* y = MakeTestChannel<float>(document.get());
+  y->name = "y";
+  y->keyframes = {{0, 40, pagx::KeyframeInterpolationType::Linear, {}, {}},
+                  {180, 80, pagx::KeyframeInterpolationType::Linear, {}, {}},
+                  {360, 40, pagx::KeyframeInterpolationType::Linear, {}, {}}};
+  AttachLayerAnimation(document.get(), layer, {x, y});
+  std::string failure;
+  auto xml = ExportLayerTransformAnimates(document.get(), layer, &failure);
+  ASSERT_FALSE(xml.empty()) << failure;
+  auto elements = SMILElements(xml);
+  size_t transformCount = 0;
+  bool sampled = false;
+  for (const auto& element : elements) {
+    if (element.tag != "animateTransform" ||
+        SMILAttribute(element, "attributeName") != "transform") {
+      continue;
+    }
+    ++transformCount;
+    sampled = sampled || SMILSplit(SMILAttribute(element, "values"), ';').size() > 3;
+  }
+  EXPECT_EQ(transformCount, 1u) << xml;
+  EXPECT_TRUE(sampled) << xml;
+  const int64_t times[] = {0, 1500000, 3000000, 4500000, 6000000};
+  for (auto elapsedUs : times) {
+    auto actual = ReconstructedTransformAt(xml, elapsedUs);
+    EXPECT_NEAR(actual.tx, std::get<float>(x->evaluateAt(elapsedUs, 60)), 0.1) << elapsedUs << xml;
+    EXPECT_NEAR(actual.ty, std::get<float>(y->evaluateAt(elapsedUs, 60)), 0.1) << elapsedUs << xml;
+  }
 }
 
 }  // namespace pag

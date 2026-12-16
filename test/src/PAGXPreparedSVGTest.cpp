@@ -430,6 +430,7 @@ PAGX_TEST(PAGXPreparedSVGTest, Woff2UsesActorFontIdentityAndActualDesignUnitsAnd
   auto* font = PreparedSVGTestData::AuthorFont(document.get());
   font->glyphs[0]->offset = {100, 200};
   auto* text = PreparedSVGTestData::AuthorText(document.get(), font);
+  text->text = "AA";
   auto* color = document->makeNode<pagx::SolidColor>();
   color->color = {1, 0, 0, 1};
   auto* fill = document->makeNode<pagx::Fill>();
@@ -444,23 +445,31 @@ PAGX_TEST(PAGXPreparedSVGTest, Woff2UsesActorFontIdentityAndActualDesignUnitsAnd
   ASSERT_NE(frame, nullptr);
   const auto* snapshot = frame->LookupLayer("root", layer);
   ASSERT_NE(snapshot, nullptr);
+  pagx::Woff2UnicodeMap unicodeMapping = {{static_cast<uint32_t>('A'), 1}};
   std::unordered_map<const pagx::Font*, pagx::Woff2FontResult> fonts = {};
-  fonts.emplace(font, pagx::BuildWoff2FromFont(font, "actual"));
+  fonts.emplace(font, pagx::BuildWoff2FromFont(font, "actual", &unicodeMapping));
   ASSERT_FALSE(fonts.at(font).woff2Data.empty());
+  pagx::SVGExportOptions options = {};
+  options.textMode = pagx::SVGTextExportMode::Fidelity;
   pagx::XMLBuilder defs;
   pagx::XMLBuilder out;
-  pagx::SVGPreparedEmitter emitter(&defs, {}, session->sharedBudget(), frame.get(), nullptr,
+  pagx::SVGPreparedEmitter emitter(&defs, options, session->sharedBudget(), frame.get(), nullptr,
                                    nullptr);
   emitter.setWoff2Fonts(&fonts);
   for (const auto& op : snapshot->draws) {
     ASSERT_TRUE(emitter.Emit(out, op, 1, pagx::LayerPlacement::Background));
   }
   auto xml = out.release();
-  EXPECT_NE(xml.find("<text"), std::string::npos);
+  EXPECT_NE(xml.find("<text"), std::string::npos) << xml;
   EXPECT_EQ(PreparedSVGTestData::Attribute(xml, "font-family"), fonts.at(font).familyName);
   EXPECT_EQ(PreparedSVGTestData::Attribute(xml, "font-size"), "40");
-  EXPECT_EQ(PreparedSVGTestData::Attribute(xml, "x"), "24");
-  EXPECT_EQ(PreparedSVGTestData::Attribute(xml, "y"), "38");
+  EXPECT_EQ(PreparedSVGTestData::Attribute(xml, "x"), "24 44");
+  EXPECT_EQ(PreparedSVGTestData::Attribute(xml, "y"), "38 38");
+  EXPECT_EQ(PreparedSVGTestData::Attribute(xml, "font-weight"), "");
+  EXPECT_EQ(PreparedSVGTestData::Attribute(xml, "font-style"), "");
+  EXPECT_EQ(PreparedSVGTestData::Attribute(xml, "text-anchor"), "");
+  EXPECT_NE(xml.find(">AA</text>"), std::string::npos) << xml;
+  EXPECT_EQ(xml.find("data-pagx"), std::string::npos) << xml;
 }
 
 PAGX_TEST(PAGXPreparedSVGTest, OuterPainterDoesNotInheritInnerGroupAlphaAndCopiesStayDistinct) {
@@ -1674,6 +1683,25 @@ PAGX_TEST(PAGXPreparedSVGTest, StableLeafIdentitySurvivesAnAbsentBaseAndChanging
                           op, 3, tgfx::VectorPaintSnapshot::Role::Base, &second));
   second.elementPaths[&secondPainterEndpoint] = "/element[2]";
   EXPECT_FALSE(key == pagx::SVGPreparedEmitter::LeafKey(op, 3, role, &second));
+}
+
+PAGX_TEST(PAGXPreparedSVGTest, FoldedLayerIdNormalizesIllegalIdAndKeepsLegalId) {
+  auto emitWithFoldedId = [](const std::string& layerId) {
+    auto op = PreparedSVGTestData::ShapeDraw();
+    pagx::XMLBuilder defs;
+    pagx::XMLBuilder out;
+    pagx::SVGPreparedEmitter emitter(&defs, {}, nullptr, nullptr, nullptr, nullptr);
+    emitter.setFoldedLayerId(layerId);
+    EXPECT_TRUE(emitter.Emit(out, op, 1, pagx::LayerPlacement::Background));
+    return out.release();
+  };
+  auto illegal = emitWithFoldedId("2:86");
+  ASSERT_FALSE(illegal.empty());
+  EXPECT_NE(illegal.find("id=\"pagx_id_323a3836\""), std::string::npos) << illegal;
+  EXPECT_EQ(illegal.find("id=\"2:86\""), std::string::npos) << illegal;
+  auto legal = emitWithFoldedId("abc");
+  ASSERT_FALSE(legal.empty());
+  EXPECT_NE(legal.find("id=\"abc\""), std::string::npos) << legal;
 }
 
 }  // namespace pag

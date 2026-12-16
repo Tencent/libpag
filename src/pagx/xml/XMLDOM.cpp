@@ -60,8 +60,12 @@ class DOMParser : public XMLParser {
   }
 
   bool onText(const std::string& text) override {
-    // Ignore text if it is empty or contains only whitespace.
-    if (text.find_first_not_of(" \n\r\t") != std::string::npos) {
+    // Ignore whitespace-only text unless an ancestor or the current element opts into
+    // xml:space="preserve"; SVG text inside such a scope needs its real spaces kept.
+    const bool preserveSpace = _needToFlush
+                                   ? currentPreserveSpace()
+                                   : (!_parentStack.empty() && _parentStack.top().preserveSpace);
+    if (preserveSpace || text.find_first_not_of(" \n\r\t") != std::string::npos) {
       startCommon(text, DOMNodeType::Text);
       onEndElement(_elementName.c_str());
     }
@@ -69,7 +73,18 @@ class DOMParser : public XMLParser {
   }
 
  private:
+  bool currentPreserveSpace() const {
+    bool preserveSpace = !_parentStack.empty() && _parentStack.top().preserveSpace;
+    for (const auto& attribute : _attributes) {
+      if (attribute.name == "xml:space") {
+        return attribute.value == "preserve";
+      }
+    }
+    return preserveSpace;
+  }
+
   void flushAttributes() {
+    const bool preserveSpace = currentPreserveSpace();
     auto node = std::make_shared<DOMNode>();
     node->name = _elementName;
     node->firstChild = nullptr;
@@ -91,7 +106,7 @@ class DOMParser : public XMLParser {
       }
       parent.lastChild = node;
     }
-    _parentStack.push({node, nullptr});
+    _parentStack.push({node, nullptr, preserveSpace});
     _attributes.clear();
   }
 
@@ -109,6 +124,7 @@ class DOMParser : public XMLParser {
   struct ParentEntry {
     std::shared_ptr<DOMNode> node = nullptr;
     std::shared_ptr<DOMNode> lastChild = nullptr;
+    bool preserveSpace = false;
   };
 
   std::stack<ParentEntry> _parentStack;
