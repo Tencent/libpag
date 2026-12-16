@@ -51,6 +51,7 @@
 
 namespace pag {
 
+#ifdef PAG_TEST_ACCESS_PRIVATE
 struct CountingObserver {
   int* count = nullptr;
 
@@ -60,7 +61,9 @@ struct CountingObserver {
     }
   }
 };
+#endif
 
+#ifdef PAG_TEST_ACCESS_PRIVATE
 static pagx::AnimationObject* AddAnimationObject(pagx::PAGXDocument* doc,
                                                  pagx::Animation* animation,
                                                  const std::string& target) {
@@ -78,6 +81,7 @@ static pagx::TypedChannel<float>* AddFloatChannel(pagx::PAGXDocument* doc,
   object->channels.push_back(channel);
   return channel;
 }
+#endif
 
 static pagx::StateMachine* AddNumberStateMachine(pagx::PAGXDocument* doc, const std::string& id,
                                                  const std::string& inputName,
@@ -174,6 +178,7 @@ PAGX_TEST(PAGXSpringStateRegressionTest, StateMachineNumberInputKeepsRawValueFor
  * Test case: an overshooting Bezier sample on alpha is mixed with the current runtime value before
  * the [0, 1] clamp, so a partial mix keeps the expected blend.
  */
+#ifdef PAG_TEST_ACCESS_PRIVATE
 PAGX_TEST(PAGXSpringStateRegressionTest, BezierPartialMixAlphaKeepsOvershoot) {
   auto doc = pagx::PAGXDocument::Make(100, 100);
   auto* layer = doc->makeNode<pagx::Layer>("L");
@@ -211,10 +216,12 @@ PAGX_TEST(PAGXSpringStateRegressionTest, BezierPartialMixAlphaKeepsOvershoot) {
   timeline->apply(0.5f);
   EXPECT_NEAR(tgfxLayer->alpha(), 0.725f, 1.0e-5f);
 }
+#endif
 
 /**
  * Test case: full-weight Spring alpha overshoot is clamped to [0, 1] at the Layer alpha writer.
  */
+#ifdef PAG_TEST_ACCESS_PRIVATE
 PAGX_TEST(PAGXSpringStateRegressionTest, SpringAlphaOvershootClampsToUnitRange) {
   auto doc = pagx::PAGXDocument::Make(100, 100);
   auto* layer = doc->makeNode<pagx::Layer>("L");
@@ -250,10 +257,12 @@ PAGX_TEST(PAGXSpringStateRegressionTest, SpringAlphaOvershootClampsToUnitRange) 
   timeline->apply(1.0f);
   EXPECT_FLOAT_EQ(tgfxLayer->alpha(), 1.0f);
 }
+#endif
 
 /**
  * Test case: Spring overshoot on Polystar innerRadius is clamped to non-negative at the writer.
  */
+#ifdef PAG_TEST_ACCESS_PRIVATE
 PAGX_TEST(PAGXSpringStateRegressionTest, SpringInnerRadiusOvershootClampsToNonNegative) {
   auto doc = pagx::PAGXDocument::Make(100, 100);
   auto* layer = doc->makeNode<pagx::Layer>("L");
@@ -300,12 +309,14 @@ PAGX_TEST(PAGXSpringStateRegressionTest, SpringInnerRadiusOvershootClampsToNonNe
   EXPECT_GE(tgfxStar->innerRadius(), 0.0f);
   EXPECT_FLOAT_EQ(tgfxStar->innerRadius(), 0.0f);
 }
+#endif
 
 /**
  * Test case: a Display P3 color with an out-of-range component converts through ToTGFX without
  * pre-clamping in source space, and a TwoWay binding does not write back when the target is
  * unchanged.
  */
+#ifdef PAG_TEST_ACCESS_PRIVATE
 PAGX_TEST(PAGXSpringStateRegressionTest, DisplayP3ColorSkipsPreClampInTwoWayBinding) {
   const pagx::Color p3 = {1.2f, 0.5f, 0.3f, 1.0f, pagx::ColorSpace::DisplayP3};
   auto doc = pagx::PAGXDocument::Make(100, 100);
@@ -361,11 +372,13 @@ PAGX_TEST(PAGXSpringStateRegressionTest, DisplayP3ColorSkipsPreClampInTwoWayBind
   EXPECT_FLOAT_EQ(vmColor->value().red, 1.2f);
   EXPECT_NEAR(solid->color().red, expected.red, 1.0e-5f);
 }
+#endif
 
 /**
  * Test case: a cached top-level animation handle re-resolves replacement animation objects after an
  * Animation structure notification clears the scene's timeline cache.
  */
+#ifdef PAG_TEST_ACCESS_PRIVATE
 PAGX_TEST(PAGXSpringStateRegressionTest, TopLevelAnimationHandleReResolvesAfterStructureEdit) {
   auto doc = pagx::PAGXDocument::Make(100, 100);
   auto* firstLayer = doc->makeNode<pagx::Layer>("first");
@@ -413,5 +426,6 @@ PAGX_TEST(PAGXSpringStateRegressionTest, TopLevelAnimationHandleReResolvesAfterS
   fresh->apply(1.0f);
   EXPECT_FLOAT_EQ(secondView->alpha(), 0.75f);
 }
+#endif
 
 }  // namespace pag
