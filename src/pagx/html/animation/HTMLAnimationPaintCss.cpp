@@ -120,9 +120,8 @@ void EmitPaintCssAtFrame(const BundleChannelSet& chSet, const std::string& tagNa
   }
   if (chSet.miterLimitCh != nullptr) {
     const Stroke* miterStroke = chSet.strokePainter;
-    float limit =
-        EvalFloatChannel(chSet, chSet.miterLimitCh, t,
-                         miterStroke != nullptr ? miterStroke->miterLimit : 4.0f);
+    float limit = EvalFloatChannel(chSet, chSet.miterLimitCh, t,
+                                   miterStroke != nullptr ? miterStroke->miterLimit : 4.0f);
     AppendCssDecl(decls, "stroke-miterlimit", CssFloatToString(limit));
   }
   if (chSet.dashOffsetCh != nullptr) {

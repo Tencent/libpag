@@ -64,8 +64,8 @@ void AppendDiscreteCssAtFrame(const DomTargetBundle& bundle, const BundleChannel
   if (chSet.blendModeCh != nullptr && bundle.primaryHost != nullptr &&
       bundle.primaryHost->nodeType() == NodeType::Layer) {
     auto* host = static_cast<const Layer*>(bundle.primaryHost);
-    auto mode = static_cast<BlendMode>(EvalIntChannel(chSet, chSet.blendModeCh, t,
-                                                      static_cast<int>(host->blendMode)));
+    auto mode = static_cast<BlendMode>(
+        EvalIntChannel(chSet, chSet.blendModeCh, t, static_cast<int>(host->blendMode)));
     auto css = BlendModeToMixBlendMode(mode);
     AppendCssDecl(decls, "mix-blend-mode", css != nullptr ? css : "normal");
   }

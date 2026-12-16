@@ -184,9 +184,8 @@ static std::string FindRuleContaining(const std::string& html, const std::string
 static std::vector<HtmlKeyframeStop> ParseKeyframeStops(const std::string& rule) {
   std::vector<HtmlKeyframeStop> stops = {};
   size_t bodyStart = rule.find('{');
-  size_t bodyEnd = bodyStart == std::string::npos
-                       ? std::string::npos
-                       : FindMatchingBrace(rule, bodyStart);
+  size_t bodyEnd =
+      bodyStart == std::string::npos ? std::string::npos : FindMatchingBrace(rule, bodyStart);
   if (bodyStart == std::string::npos || bodyEnd == std::string::npos || bodyEnd <= bodyStart) {
     return stops;
   }
@@ -247,7 +246,8 @@ static bool FindStopForFrame(const std::string& rule, double frame, double durat
   return FindStopByPercent(rule, frame * 100.0 / duration, outStop);
 }
 
-static std::string FindCssDeclaration(const std::string& declarations, const std::string& property) {
+static std::string FindCssDeclaration(const std::string& declarations,
+                                      const std::string& property) {
   size_t pos = 0;
   while (pos <= declarations.size()) {
     size_t end = declarations.find(';', pos);
@@ -256,8 +256,7 @@ static std::string FindCssDeclaration(const std::string& declarations, const std
     }
     const std::string part = TrimHtmlText(declarations.substr(pos, end - pos));
     const size_t colon = part.find(':');
-    if (colon != std::string::npos &&
-        TrimHtmlText(part.substr(0, colon)) == property) {
+    if (colon != std::string::npos && TrimHtmlText(part.substr(0, colon)) == property) {
       return TrimHtmlText(part.substr(colon + 1));
     }
     if (end >= declarations.size()) {
@@ -385,7 +384,8 @@ static const pagx::TypedChannel<float>* FindFloatChannel(const pagx::PAGXDocumen
 }
 
 static pagx::TypedChannel<float>* AddBezierHtmlChannel(pagx::PAGXDocument* doc,
-                                                     const std::string& name, float from, float to) {
+                                                       const std::string& name, float from,
+                                                       float to) {
   auto* channel = doc->makeNode<pagx::TypedChannel<float>>();
   channel->name = name;
   pagx::Keyframe<float> start = {};
@@ -403,7 +403,8 @@ static pagx::TypedChannel<float>* AddBezierHtmlChannel(pagx::PAGXDocument* doc,
 }
 
 static pagx::TypedChannel<float>* AddSpringHtmlChannel(pagx::PAGXDocument* doc,
-                                                    const std::string& name, float from, float to) {
+                                                       const std::string& name, float from,
+                                                       float to) {
   auto* channel = doc->makeNode<pagx::TypedChannel<float>>();
   channel->name = name;
   channel->keyframes = {MakeSpringFloatKey(0, from, MakeNormalizedSpring(0.5f)),
@@ -462,17 +463,18 @@ static std::string BuildPhysicalTailLoopXML(const std::string& loopMode) {
 }
 
 static std::string BuildManySpringSegmentsXML(int segmentCount, pagx::Frame segmentFrames) {
-  std::string xml = "<pagx width=\"200\" height=\"200\">\n"
-                    "  <Layer id=\"budgetBox\" width=\"100\" height=\"100\">\n"
-                    "    <Rectangle width=\"100\" height=\"100\"/>\n"
-                    "    <Fill color=\"#FF0000\"/>\n"
-                    "  </Layer>\n"
-                    "  <Animations>\n"
-                    "    <Animation id=\"budgetMove\" duration=\"" +
-                    std::to_string(segmentCount * segmentFrames) +
-                    "\" frameRate=\"60\" loop=\"once\">\n"
-                    "      <Object target=\"budgetBox\">\n"
-                    "        <Channel name=\"x\" type=\"float\">\n";
+  std::string xml =
+      "<pagx width=\"200\" height=\"200\">\n"
+      "  <Layer id=\"budgetBox\" width=\"100\" height=\"100\">\n"
+      "    <Rectangle width=\"100\" height=\"100\"/>\n"
+      "    <Fill color=\"#FF0000\"/>\n"
+      "  </Layer>\n"
+      "  <Animations>\n"
+      "    <Animation id=\"budgetMove\" duration=\"" +
+      std::to_string(segmentCount * segmentFrames) +
+      "\" frameRate=\"60\" loop=\"once\">\n"
+      "      <Object target=\"budgetBox\">\n"
+      "        <Channel name=\"x\" type=\"float\">\n";
   for (int index = 0; index <= segmentCount; ++index) {
     const pagx::Frame time = static_cast<pagx::Frame>(index) * segmentFrames;
     const float value = static_cast<float>(index) * 10.0f;
@@ -483,11 +485,12 @@ static std::string BuildManySpringSegmentsXML(int segmentCount, pagx::Frame segm
     }
     xml += "/>\n";
   }
-  xml += "        </Channel>\n"
-         "      </Object>\n"
-         "    </Animation>\n"
-         "  </Animations>\n"
-         "</pagx>\n";
+  xml +=
+      "        </Channel>\n"
+      "      </Object>\n"
+      "    </Animation>\n"
+      "  </Animations>\n"
+      "</pagx>\n";
   return xml;
 }
 
@@ -725,8 +728,8 @@ PAGX_TEST(PAGXSpringHtmlRegressionTest, MixedSpringAndBezierChannelsSampleBezier
       continue;
     }
     const double frame = std::llround(stop.percent * 60.0 / 100.0);
-    const float expectedY = pagx::EvaluateKeyframeSequence<float>(
-        yChannel->keyframes, frame, false, 60.0f);
+    const float expectedY =
+        pagx::EvaluateKeyframeSequence<float>(yChannel->keyframes, frame, false, 60.0f);
     const float linearY =
         expectedY30 + (100.0f - expectedY30) * static_cast<float>((frame - 30.0) / 30.0);
     if (std::fabs(expectedY - linearY) < 1.0f) {
@@ -843,8 +846,7 @@ PAGX_TEST(PAGXSpringHtmlRegressionTest, SpringSegmentsShareBudgetAndExportDeterm
   constexpr int SEGMENT_COUNT = 20;
   constexpr pagx::Frame SEGMENT_FRAMES = 300;
   constexpr pagx::Frame TOTAL_FRAMES = SEGMENT_COUNT * SEGMENT_FRAMES;
-  auto doc = pagx::PAGXImporter::FromXML(
-      BuildManySpringSegmentsXML(SEGMENT_COUNT, SEGMENT_FRAMES));
+  auto doc = pagx::PAGXImporter::FromXML(BuildManySpringSegmentsXML(SEGMENT_COUNT, SEGMENT_FRAMES));
   ASSERT_NE(doc, nullptr);
   const auto* channel = FindFloatChannel(*doc, "budgetBox", "x");
   ASSERT_NE(channel, nullptr);
@@ -871,8 +873,8 @@ PAGX_TEST(PAGXSpringHtmlRegressionTest, SpringSegmentsShareBudgetAndExportDeterm
     if (segment == SEGMENT_COUNT - 1 && frame > segmentStart + 0.5 &&
         frame < static_cast<double>(TOTAL_FRAMES) - 0.5) {
       const double roundedFrame = std::llround(frame);
-      const float expected = pagx::EvaluateKeyframeSequence<float>(
-          channel->keyframes, roundedFrame, false, 60.0f);
+      const float expected =
+          pagx::EvaluateKeyframeSequence<float>(channel->keyframes, roundedFrame, false, 60.0f);
       EXPECT_NEAR(StopTranslateX(stop.declarations), expected, 0.1)
           << stop.percentText << " " << stop.declarations;
       foundLastSegmentStop = true;
@@ -914,9 +916,8 @@ PAGX_TEST(PAGXSpringHtmlRegressionTest, RepeaterSpringPeakCopiesCoverOvershoot) 
   double peak = 0.0;
   for (int i = 0; i <= 6000; ++i) {
     const double position = static_cast<double>(i) / 100.0;
-    peak = std::max(peak, static_cast<double>(
-                               pagx::EvaluateKeyframeSequence<float>(channel->keyframes, position,
-                                                                     false, 60.0f)));
+    peak = std::max(peak, static_cast<double>(pagx::EvaluateKeyframeSequence<float>(
+                              channel->keyframes, position, false, 60.0f)));
   }
   const int expectedCopies = static_cast<int>(std::ceil(peak));
   EXPECT_GT(expectedCopies, 3);
@@ -968,16 +969,14 @@ PAGX_TEST(PAGXSpringHtmlRegressionTest, PolystarSpringPointCountSamplesMultipleC
   bool roseBackAfterDrop = false;
   int previousFloor = -1;
   for (const auto& stop : stops) {
-    const long long frame =
-        std::clamp<long long>(std::llround(stop.percent * 60.0 / 100.0), 0, 60);
+    const long long frame = std::clamp<long long>(std::llround(stop.percent * 60.0 / 100.0), 0, 60);
     const float pointCount = pagx::EvaluateKeyframeSequence<float>(
         channel->keyframes, static_cast<double>(frame), false, 60.0f);
     const int expectedPoints = static_cast<int>(std::floor(pointCount));
     const std::string pathData = FindCssPathData(stop.declarations);
     ASSERT_FALSE(pathData.empty()) << stop.declarations;
     const int lineCount = static_cast<int>(std::count(pathData.begin(), pathData.end(), 'L'));
-    EXPECT_EQ(lineCount, std::max(expectedPoints - 1, 0))
-        << stop.percentText << " " << pathData;
+    EXPECT_EQ(lineCount, std::max(expectedPoints - 1, 0)) << stop.percentText << " " << pathData;
     observedFloors.insert(expectedPoints);
     if (previousFloor == 8 && expectedPoints == 7) {
       droppedAfterPeak = true;
@@ -1046,11 +1045,10 @@ PAGX_TEST(PAGXSpringHtmlRegressionTest, RangeSelectorSpringStartUsesCurve) {
       continue;
     }
     const double frame = stop.percent * 60.0 / 100.0;
-    const float start = pagx::EvaluateKeyframeSequence<float>(startChannel->keyframes, frame, false,
-                                                              60.0f);
-    const float factor =
-        pagx::ComputeRangeSelectorFactor(selector, 1, 2, start, 1.0f, 0.0f, selector->easeIn,
-                                         selector->easeOut, selector->weight);
+    const float start =
+        pagx::EvaluateKeyframeSequence<float>(startChannel->keyframes, frame, false, 60.0f);
+    const float factor = pagx::ComputeRangeSelectorFactor(
+        selector, 1, 2, start, 1.0f, 0.0f, selector->easeIn, selector->easeOut, selector->weight);
     const double expectedOffsetY = -18.0f * static_cast<double>(factor);
     EXPECT_NEAR(offsetY, expectedOffsetY, 0.1) << stop.percentText << " " << stop.declarations;
     if (std::fabs(expectedOffsetY - staticOffsetY) > 0.5) {
@@ -1110,16 +1108,15 @@ PAGX_TEST(PAGXSpringHtmlRegressionTest, RangeSelectorChannelEvaluationUsesRuntim
               pagx::EvaluateKeyframeSequence<float>(springChannel->keyframes, 30.0, false, 60.0f),
               1.0e-4);
   EXPECT_GT(springValue, 0.0);
-  const double holdValue =
-      pagx::html_animation::EvalChannelFloatAt(chSet, holdChannel, 30.0, -1.0);
+  const double holdValue = pagx::html_animation::EvalChannelFloatAt(chSet, holdChannel, 30.0, -1.0);
   EXPECT_DOUBLE_EQ(holdValue, 25.0);
 
   const double tailValue =
       pagx::html_animation::EvalChannelFloatAt(chSet, physicalChannel, 60.0, -1.0);
-  EXPECT_NEAR(tailValue,
-              pagx::EvaluateKeyframeSequence<float>(physicalChannel->keyframes, 60.0, false, 60.0f,
-                                                    true),
-              1.0e-4);
+  EXPECT_NEAR(
+      tailValue,
+      pagx::EvaluateKeyframeSequence<float>(physicalChannel->keyframes, 60.0, false, 60.0f, true),
+      1.0e-4);
   chSet.suppressTrailingSpringTailAtEnd = true;
   chSet.trailingSpringTailWindowEnd = 60;
   const double suppressedValue =
@@ -1373,9 +1370,8 @@ PAGX_TEST(PAGXSpringHtmlRegressionTest, ModifierSpringPositionSamplesGlyphStops)
   ASSERT_NE(selector, nullptr);
   const float positionAt30 =
       pagx::EvaluateKeyframeSequence<float>(channel->keyframes, 30.0, false, 60.0f);
-  const float factor =
-      pagx::ComputeRangeSelectorFactor(selector, 1, 2, 0.0f, 1.0f, 0.0f, selector->easeIn,
-                                       selector->easeOut, selector->weight);
+  const float factor = pagx::ComputeRangeSelectorFactor(
+      selector, 1, 2, 0.0f, 1.0f, 0.0f, selector->easeIn, selector->easeOut, selector->weight);
   const float expectedOffsetY = positionAt30 * factor;
 
   auto html = ConvertSpringDocToHTML(doc);
@@ -1388,8 +1384,7 @@ PAGX_TEST(PAGXSpringHtmlRegressionTest, ModifierSpringPositionSamplesGlyphStops)
   ASSERT_TRUE(FindStopByPercent(rule, 50.0, &stopAt50)) << rule;
   double offsetX = 0.0;
   double offsetY = std::numeric_limits<double>::quiet_NaN();
-  ASSERT_TRUE(GetTranslate(stopAt50.declarations, 1, &offsetX, &offsetY))
-      << stopAt50.declarations;
+  ASSERT_TRUE(GetTranslate(stopAt50.declarations, 1, &offsetX, &offsetY)) << stopAt50.declarations;
   EXPECT_NEAR(offsetY, expectedOffsetY, 0.05) << stopAt50.declarations;
 }
 

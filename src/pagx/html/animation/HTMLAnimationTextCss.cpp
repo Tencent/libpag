@@ -112,9 +112,8 @@ void EmitTextCssAtFrame(const DomTargetBundle& bundle, const BundleChannelSet& c
     }
   }
   if (chSet.letterSpacingCh != nullptr) {
-    float spacing =
-        EvalFloatChannel(chSet, chSet.letterSpacingCh, t,
-                         text != nullptr ? text->letterSpacing : 0.0f);
+    float spacing = EvalFloatChannel(chSet, chSet.letterSpacingCh, t,
+                                     text != nullptr ? text->letterSpacing : 0.0f);
     AppendCssDecl(decls, "letter-spacing", CssFloatToString(spacing) + "px");
   }
 }
@@ -150,8 +149,7 @@ void EmitTextShapeCssAtFrame(const DomTargetBundle& bundle, const BundleChannelS
     }
   }
   if (animatedText != nullptr && chSet.fontFamilyCh != nullptr) {
-    std::string family =
-        EvalStringChannel(chSet, chSet.fontFamilyCh, t, animatedText->fontFamily);
+    std::string family = EvalStringChannel(chSet, chSet.fontFamilyCh, t, animatedText->fontFamily);
     // Same escaping the static path uses: a font name may legitimately contain a quote, and an
     // untrusted one must not be able to close the CSS string or the `<style>` raw-text element.
     AppendCssDecl(decls, "font-family", "'" + EscapeCssFontFamily(family) + "'");
@@ -160,8 +158,7 @@ void EmitTextShapeCssAtFrame(const DomTargetBundle& bundle, const BundleChannelS
     // Same mapping the static text path uses: a simplified bold/normal split dropped the weights it
     // already handles (Light 300, Medium 500, SemiBold 600, Black 900) and flattened Oblique into
     // italic, so an animated fontStyle disagreed with the same face rendered statically.
-    std::string style =
-        EvalStringChannel(chSet, chSet.fontStyleCh, t, animatedText->fontStyle);
+    std::string style = EvalStringChannel(chSet, chSet.fontStyleCh, t, animatedText->fontStyle);
     auto fontProps = ParseFontStyleToCSS(style);
     AppendCssDecl(decls, "font-weight", fontProps.weightString());
     AppendCssDecl(decls, "font-style",
@@ -172,10 +169,9 @@ void EmitTextShapeCssAtFrame(const DomTargetBundle& bundle, const BundleChannelS
     bool bold = EvalBoolChannel(chSet, chSet.fauxBoldCh, t, text->fauxBold);
     // PAGX emboldens by stroking the outline, so the CSS stroke must use PAGX's stroke width
     // rather than an eyeballed constant: a measured 0.09em is almost 3x too wide for large sizes.
-    float size =
-        chSet.fontSizeCh != nullptr
-            ? EvalFloatChannel(chSet, chSet.fontSizeCh, t, text->renderFontSize())
-            : text->renderFontSize();
+    float size = chSet.fontSizeCh != nullptr
+                     ? EvalFloatChannel(chSet, chSet.fontSizeCh, t, text->renderFontSize())
+                     : text->renderFontSize();
     float width = bold ? FauxBoldStrokeWidth(size) : 0.0f;
     if (chSet.hasFauxBoldBaseWidth) {
       // The span also paints a real Stroke: the emulation thickens that outline instead of owning

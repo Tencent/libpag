@@ -42,8 +42,8 @@
 namespace pag {
 
 static double SpringEasingProgress(const pagx::SpringEasing& spring, double progress) {
-  return pagx::EvaluateKeyframeInterpolationProgress(pagx::KeyframeInterpolationType::Spring,
-                                                     pagx::Point{}, pagx::Point{}, spring, progress);
+  return pagx::EvaluateKeyframeInterpolationProgress(
+      pagx::KeyframeInterpolationType::Spring, pagx::Point{}, pagx::Point{}, spring, progress);
 }
 
 static double NormalizedSpringPeak(float bounce) {
@@ -101,8 +101,8 @@ static void ExpectClampedLinearSpringFallback(const pagx::SpringEasing& spring, 
   EXPECT_DOUBLE_EQ(PhysicalSpringValue(spring, 0.999, duration), 0.999);
   EXPECT_DOUBLE_EQ(PhysicalSpringValue(spring, 1.0, duration), 1.0);
   EXPECT_DOUBLE_EQ(PhysicalSpringValue(spring, 1.5, duration), 1.0);
-  EXPECT_DOUBLE_EQ(
-      PhysicalSpringValue(spring, std::numeric_limits<double>::quiet_NaN(), duration), 0.0);
+  EXPECT_DOUBLE_EQ(PhysicalSpringValue(spring, std::numeric_limits<double>::quiet_NaN(), duration),
+                   0.0);
 }
 
 /**
@@ -391,9 +391,9 @@ PAGX_TEST(PAGXSpringRuntimeTest, PhysicalSpringZeroDurationFallsBackToClampedLin
   EXPECT_DOUBLE_EQ(PhysicalSpringValue(physical, std::numeric_limits<double>::quiet_NaN(), 0.0),
                    0.0);
   // A normalized curve would deviate from the straight chord at the midpoint.
-  EXPECT_GT(std::fabs(PhysicalSpringValue(physical, 0.5, 0.0) -
-                      NormalizedSpringProgress(0.5f, 0.5)),
-            0.1);
+  EXPECT_GT(
+      std::fabs(PhysicalSpringValue(physical, 0.5, 0.0) - NormalizedSpringProgress(0.5f, 0.5)),
+      0.1);
 }
 
 /**
@@ -468,8 +468,8 @@ PAGX_TEST(PAGXSpringRuntimeTest, PhysicalSpringInvalidDurationFallsBackToLinear)
     EXPECT_DOUBLE_EQ(PhysicalSpringValue(spring, 0.4, duration), 0.4);
     EXPECT_DOUBLE_EQ(PhysicalSpringValue(spring, 1.0, duration), 1.0);
     EXPECT_DOUBLE_EQ(PhysicalSpringValue(spring, 1.5, duration), 1.0);
-    EXPECT_DOUBLE_EQ(PhysicalSpringValue(spring, std::numeric_limits<double>::quiet_NaN(), duration),
-                     0.0);
+    EXPECT_DOUBLE_EQ(
+        PhysicalSpringValue(spring, std::numeric_limits<double>::quiet_NaN(), duration), 0.0);
   }
 }
 
@@ -518,33 +518,33 @@ PAGX_TEST(PAGXSpringRuntimeTest, EvaluateKeyframeInterpolationProgressHoldNoneAn
   const pagx::KeyframeInterpolationType stepTypes[] = {pagx::KeyframeInterpolationType::None,
                                                        pagx::KeyframeInterpolationType::Hold};
   for (auto type : stepTypes) {
-    EXPECT_DOUBLE_EQ(
-        pagx::EvaluateKeyframeInterpolationProgress(type, pagx::Point{}, pagx::Point{}, spring, 0.0),
-        0.0);
-    EXPECT_DOUBLE_EQ(
-        pagx::EvaluateKeyframeInterpolationProgress(type, pagx::Point{}, pagx::Point{}, spring, 0.4),
-        0.0);
+    EXPECT_DOUBLE_EQ(pagx::EvaluateKeyframeInterpolationProgress(type, pagx::Point{}, pagx::Point{},
+                                                                 spring, 0.0),
+                     0.0);
+    EXPECT_DOUBLE_EQ(pagx::EvaluateKeyframeInterpolationProgress(type, pagx::Point{}, pagx::Point{},
+                                                                 spring, 0.4),
+                     0.0);
     EXPECT_DOUBLE_EQ(pagx::EvaluateKeyframeInterpolationProgress(type, pagx::Point{}, pagx::Point{},
                                                                  spring, 0.999),
                      0.0);
-    EXPECT_DOUBLE_EQ(
-        pagx::EvaluateKeyframeInterpolationProgress(type, pagx::Point{}, pagx::Point{}, spring, 1.0),
-        1.0);
+    EXPECT_DOUBLE_EQ(pagx::EvaluateKeyframeInterpolationProgress(type, pagx::Point{}, pagx::Point{},
+                                                                 spring, 1.0),
+                     1.0);
     EXPECT_DOUBLE_EQ(pagx::EvaluateKeyframeInterpolationProgress(type, pagx::Point{}, pagx::Point{},
                                                                  spring, 1.5),
                      1.0);
   }
-  EXPECT_DOUBLE_EQ(pagx::EvaluateKeyframeInterpolationProgress(
-                       pagx::KeyframeInterpolationType::Linear, pagx::Point{}, pagx::Point{},
-                       spring, -0.5),
-                   -0.5);
-  EXPECT_DOUBLE_EQ(pagx::EvaluateKeyframeInterpolationProgress(
-                       pagx::KeyframeInterpolationType::Linear, pagx::Point{}, pagx::Point{},
-                       spring, 1.5),
-                   1.5);
-  EXPECT_NEAR(pagx::EvaluateKeyframeInterpolationProgress(
-                  pagx::KeyframeInterpolationType::Bezier, pagx::Point{0.4f, 0.0f},
-                  pagx::Point{0.2f, 1.0f}, spring, 0.6),
+  EXPECT_DOUBLE_EQ(
+      pagx::EvaluateKeyframeInterpolationProgress(pagx::KeyframeInterpolationType::Linear,
+                                                  pagx::Point{}, pagx::Point{}, spring, -0.5),
+      -0.5);
+  EXPECT_DOUBLE_EQ(
+      pagx::EvaluateKeyframeInterpolationProgress(pagx::KeyframeInterpolationType::Linear,
+                                                  pagx::Point{}, pagx::Point{}, spring, 1.5),
+      1.5);
+  EXPECT_NEAR(pagx::EvaluateKeyframeInterpolationProgress(pagx::KeyframeInterpolationType::Bezier,
+                                                          pagx::Point{0.4f, 0.0f},
+                                                          pagx::Point{0.2f, 1.0f}, spring, 0.6),
               pagx::SolveBezierEasing(0.4, 0.0, 0.2, 1.0, 0.6), 1.0e-6);
 
   for (auto type : stepTypes) {
@@ -572,7 +572,8 @@ PAGX_TEST(PAGXSpringRuntimeTest, EvaluateKeyframeInterpolationProgressHoldNoneAn
  * the settle tolerance, and distinguishes undamped, invalid and normalized springs.
  */
 PAGX_TEST(PAGXSpringRuntimeTest, SpringSettleDuration) {
-  auto critical = pagx::EvaluateSpringSettleDurationSeconds(MakePhysicalSpring(100.0f, 20.0f, 1.0f));
+  auto critical =
+      pagx::EvaluateSpringSettleDurationSeconds(MakePhysicalSpring(100.0f, 20.0f, 1.0f));
   auto under = pagx::EvaluateSpringSettleDurationSeconds(MakePhysicalSpring(100.0f, 10.0f, 1.0f));
   auto over = pagx::EvaluateSpringSettleDurationSeconds(MakePhysicalSpring(100.0f, 40.0f, 1.0f));
   ASSERT_TRUE(critical.has_value());
@@ -585,8 +586,8 @@ PAGX_TEST(PAGXSpringRuntimeTest, SpringSettleDuration) {
   auto undamped = pagx::EvaluateSpringSettleDurationSeconds(MakePhysicalSpring(100.0f, 0.0f, 1.0f));
   ASSERT_TRUE(undamped.has_value());
   EXPECT_TRUE(std::isinf(*undamped));
-  EXPECT_FALSE(pagx::EvaluateSpringSettleDurationSeconds(MakePhysicalSpring(0.0f, 20.0f, 1.0f))
-                   .has_value());
+  EXPECT_FALSE(
+      pagx::EvaluateSpringSettleDurationSeconds(MakePhysicalSpring(0.0f, 20.0f, 1.0f)).has_value());
 
   auto normalized = MakeNormalizedSpring(0.5f);
   auto normalizedSettle = pagx::EvaluateSpringSettleDurationSeconds(normalized);
@@ -797,9 +798,9 @@ PAGX_TEST(PAGXSpringRuntimeTest, ChannelFrameRateAndTrailingTailSemantics) {
   float atDefaultRate = std::get<float>(channel->evaluateAt(pagx::Frame{30}, 60.0f));
   EXPECT_FLOAT_EQ(std::get<float>(channel->evaluateAt(pagx::Frame{30}, 0.0f)), atDefaultRate);
   EXPECT_FLOAT_EQ(std::get<float>(channel->evaluateAt(pagx::Frame{30}, -30.0f)), atDefaultRate);
-  EXPECT_FLOAT_EQ(
-      std::get<float>(channel->evaluateAt(pagx::Frame{30}, std::numeric_limits<float>::quiet_NaN())),
-      atDefaultRate);
+  EXPECT_FLOAT_EQ(std::get<float>(channel->evaluateAt(pagx::Frame{30},
+                                                      std::numeric_limits<float>::quiet_NaN())),
+                  atDefaultRate);
   float byTime = std::get<float>(channel->evaluateAtTime(500'000, 60.0f));
   EXPECT_FLOAT_EQ(byTime, atDefaultRate);
   EXPECT_FLOAT_EQ(std::get<float>(channel->evaluateAtTime(500'000, 0.0f)), byTime);

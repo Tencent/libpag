@@ -63,9 +63,8 @@ std::string TrimAsciiWhitespace(const std::string& text) {
                          text[begin] == '\r')) {
     ++begin;
   }
-  while (end > begin &&
-         (text[end - 1] == ' ' || text[end - 1] == '\t' || text[end - 1] == '\n' ||
-          text[end - 1] == '\r')) {
+  while (end > begin && (text[end - 1] == ' ' || text[end - 1] == '\t' || text[end - 1] == '\n' ||
+                         text[end - 1] == '\r')) {
     --end;
   }
   return text.substr(begin, end - begin);

@@ -40,8 +40,7 @@ void Append3DAnchor(std::string& tf, float x, float y, float z) {
 
 void AppendProjection(std::string& tf, const BundleChannelSet& chSet, const Layer* hostLayer,
                       Frame t) {
-  float persist =
-      EvalFloatChannel(chSet, chSet.layerPerspectiveCh, t, hostLayer->perspective);
+  float persist = EvalFloatChannel(chSet, chSet.layerPerspectiveCh, t, hostLayer->perspective);
   if (persist > 0.0f) {
     AppendTransformPart(tf, "perspective(" + CssFloatToString(persist) + "px)");
   }
@@ -146,8 +145,7 @@ void EmitTransform3DCssAtFrame(const DomTargetBundle& bundle, const BundleChanne
   // decomposition.
   std::string tf;
   if (chSet.layerMatrix3DCh != nullptr) {
-    Matrix3D matrix =
-        EvalMatrix3DChannel(chSet, chSet.layerMatrix3DCh, t, hostLayer->matrix3D);
+    Matrix3D matrix = EvalMatrix3DChannel(chSet, chSet.layerMatrix3DCh, t, hostLayer->matrix3D);
     auto anchored = ApplyAnchorToMatrix(matrix, hostLayer->anchor, hostLayer->anchorZ);
     AppendCssDecl(decls, "transform", Matrix3DToCSS(anchored));
     needsZeroOrigin = true;

@@ -1228,8 +1228,7 @@ class LayerBuilderContext {
   // are not registered as plain writers here.
   void bindLayerChannels(const Layer* node) {
     _result.binding.setAccessor(
-        node, "alpha",
-        WriteMixedAlpha<tgfx::Layer, &tgfx::Layer::alpha, &tgfx::Layer::setAlpha>,
+        node, "alpha", WriteMixedAlpha<tgfx::Layer, &tgfx::Layer::alpha, &tgfx::Layer::setAlpha>,
         ReadScalar<tgfx::Layer, &tgfx::Layer::alpha>);
     _result.binding.setAccessor(node, "visible", WriteLayerVisible,
                                 ReadBoolean<tgfx::Layer, &tgfx::Layer::visible>);
@@ -2010,11 +2009,10 @@ class LayerBuilderContext {
         auto tgfxSolid = tgfx::SolidColor::Make(ToTGFX(solid->color));
         if (tgfxSolid) {
           _result.binding.set(solid, tgfxSolid);
-          _result.binding.setAccessor(
-              solid, "color",
-              WriteMixedColor<tgfx::SolidColor, &tgfx::SolidColor::color,
-                              &tgfx::SolidColor::setColor>,
-              ReadSolidColor);
+          _result.binding.setAccessor(solid, "color",
+                                      WriteMixedColor<tgfx::SolidColor, &tgfx::SolidColor::color,
+                                                      &tgfx::SolidColor::setColor>,
+                                      ReadSolidColor);
         }
         return tgfxSolid;
       }
@@ -3061,11 +3059,10 @@ class LayerBuilderContext {
         node, "size",
         WriteMixedPositive<tgfx::NoiseStyle, &tgfx::NoiseStyle::size, &tgfx::NoiseStyle::setSize>,
         ReadScalar<tgfx::NoiseStyle, &tgfx::NoiseStyle::size>);
-    _result.binding.setAccessor(
-        node, "density",
-        WriteMixedAlpha<tgfx::NoiseStyle, &tgfx::NoiseStyle::density,
-                        &tgfx::NoiseStyle::setDensity>,
-        ReadScalar<tgfx::NoiseStyle, &tgfx::NoiseStyle::density>);
+    _result.binding.setAccessor(node, "density",
+                                WriteMixedAlpha<tgfx::NoiseStyle, &tgfx::NoiseStyle::density,
+                                                &tgfx::NoiseStyle::setDensity>,
+                                ReadScalar<tgfx::NoiseStyle, &tgfx::NoiseStyle::density>);
     _result.binding.setAccessor(
         node, "seed",
         WriteMixedFloat<tgfx::NoiseStyle, &tgfx::NoiseStyle::seed, &tgfx::NoiseStyle::setSeed>,
@@ -3199,16 +3196,14 @@ class LayerBuilderContext {
   }
 
   void bindNoiseFilterChannels(const pagx::NoiseFilter* node) {
-    _result.binding.setAccessor(
-        node, "size",
-        WriteMixedPositive<tgfx::NoiseFilter, &tgfx::NoiseFilter::size,
-                           &tgfx::NoiseFilter::setSize>,
-        ReadScalar<tgfx::NoiseFilter, &tgfx::NoiseFilter::size>);
-    _result.binding.setAccessor(
-        node, "density",
-        WriteMixedAlpha<tgfx::NoiseFilter, &tgfx::NoiseFilter::density,
-                        &tgfx::NoiseFilter::setDensity>,
-        ReadScalar<tgfx::NoiseFilter, &tgfx::NoiseFilter::density>);
+    _result.binding.setAccessor(node, "size",
+                                WriteMixedPositive<tgfx::NoiseFilter, &tgfx::NoiseFilter::size,
+                                                   &tgfx::NoiseFilter::setSize>,
+                                ReadScalar<tgfx::NoiseFilter, &tgfx::NoiseFilter::size>);
+    _result.binding.setAccessor(node, "density",
+                                WriteMixedAlpha<tgfx::NoiseFilter, &tgfx::NoiseFilter::density,
+                                                &tgfx::NoiseFilter::setDensity>,
+                                ReadScalar<tgfx::NoiseFilter, &tgfx::NoiseFilter::density>);
     _result.binding.setAccessor(
         node, "seed",
         WriteMixedFloat<tgfx::NoiseFilter, &tgfx::NoiseFilter::seed, &tgfx::NoiseFilter::setSeed>,

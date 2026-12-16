@@ -166,11 +166,9 @@ int MaxRepeaterCopies(const Channel* channel, const Repeater* repeater, const An
       sampleCount = MAX_SPRING_SAMPLES;
     }
     for (int index = 0; index <= sampleCount; ++index) {
-      const double position =
-          static_cast<double>(start) +
-          span * static_cast<double>(index) / static_cast<double>(sampleCount);
-      const bool includeTail =
-          !(suppressAtEnd && position >= static_cast<double>(duration));
+      const double position = static_cast<double>(start) +
+                              span * static_cast<double>(index) / static_cast<double>(sampleCount);
+      const bool includeTail = !(suppressAtEnd && position >= static_cast<double>(duration));
       const float sampled =
           EvaluateKeyframeSequence<float>(copiesKeys, position, false, frameRate, includeTail);
       if (std::isfinite(sampled)) {

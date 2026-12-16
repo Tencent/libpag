@@ -400,8 +400,7 @@ struct SpringTransitionFixture {
   std::shared_ptr<tgfx::Layer> layerView = nullptr;
 };
 
-static SpringTransitionFixture MakeSpringTransitionFixture(float frameRate,
-                                                           pagx::Frame duration,
+static SpringTransitionFixture MakeSpringTransitionFixture(float frameRate, pagx::Frame duration,
                                                            const pagx::SpringEasing& spring) {
   SpringTransitionFixture fixture = {};
   fixture.doc = pagx::PAGXDocument::Make(100, 100);
