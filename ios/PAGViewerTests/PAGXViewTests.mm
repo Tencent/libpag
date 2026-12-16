@@ -3744,6 +3744,32 @@ destinationBytesPerImage:width * height * 4];
 }
 
 /**
+ * Covers the positive path of the font check: an island whose fonts are all registered reports no
+ * missing font.
+ */
+- (void)testFontRegistered {
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, ValuesSize, ValuesSize)];
+  view.contentScaleFactor = 1;
+  NSMutableArray<NSString*>* errors = [NSMutableArray array];
+  view.onError = ^(NSInteger code, NSString* message) {
+    [errors addObject:[NSString stringWithFormat:@"%ld:%@", (long)code, message]];
+  };
+  view.spec = [self valuesSpec];
+  XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+  view.onFirstFrame = ^{
+    [firstFrame fulfill];
+  };
+  [self.hostView addSubview:view];
+  [self waitForExpectations:@[ firstFrame ] timeout:10];
+  XCTAssertNotNil([self awaitDrawable:view], @"The island drew no content.");
+  [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.3]];
+  for (NSString* entry in errors) {
+    XCTAssertFalse([entry hasPrefix:@"4:"], @"A registered font was reported as missing: %@",
+                   entry);
+  }
+}
+
+/**
  * Covers CJK text typeset with the faces of a system font: both styles resolve from the system, no
  * font is reported missing, and the two layers differ, which only happens when each layer is
  * typeset with its own registered face instead of a fallback face.
@@ -3888,6 +3914,42 @@ destinationBytesPerImage:width * height * 4];
   XCTAssertTrue(showsFirstWindow, @"The first window was not drawn again.");
 }
 
+/**
+ * A view that left the window keeps its render surface, so that a list can reuse it. A memory
+ * warning releases that surface, and the view draws again once it is back without showing the
+ * fallback image.
+ */
+- (void)testMemoryWarningRetainedSurface {
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, BasicWidth, BasicHeight)];
+  view.contentScaleFactor = 1;
+  view.spec = [self basicSpec];
+  XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+  view.onFirstFrame = ^{
+    [firstFrame fulfill];
+  };
+  [self.hostView addSubview:view];
+  [self waitForExpectations:@[ firstFrame ] timeout:10];
+  XCTAssertNotNil([self awaitDrawable:view], @"The island drew no content.");
+  NSInteger windows = [PAGXRenderTarget attachedWindowCount];
+
+  [view removeFromSuperview];
+  XCTAssertTrue([self awaitWindowCount:windows], @"The view did not keep its render surface.");
+
+  [[NSNotificationCenter defaultCenter]
+      postNotificationName:UIApplicationDidReceiveMemoryWarningNotification
+                    object:nil];
+  XCTAssertTrue([self awaitWindowCount:windows - 1],
+                @"The view still keeps its render surface.");
+
+  [self.hostView addSubview:view];
+  XCTAssertNotNil([self awaitDrawable:view], @"The view did not draw again.");
+  for (UIView* subview in view.subviews) {
+    if ([subview isKindOfClass:[UIImageView class]]) {
+      XCTAssertTrue(subview.hidden, @"The view shows the fallback image again.");
+    }
+  }
+}
+
 - (PAGXSpec*)fontsSpec {
   PAGXFallbackSlice* slice =
       [[PAGXFallbackSlice alloc] initWithResource:@"fonts.png"
@@ -3958,6 +4020,17 @@ destinationBytesPerImage:width * height * 4];
     [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
   }
   return nil;
+}
+
+- (BOOL)awaitWindowCount:(NSInteger)count {
+  NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:5];
+  while ([deadline timeIntervalSinceNow] > 0) {
+    if ([PAGXRenderTarget attachedWindowCount] == count) {
+      return YES;
+    }
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+  }
+  return NO;
 }
 
 - (BOOL)awaitSlotView:(UIView*)slotView hidden:(BOOL)hidden inView:(PAGXView*)view {
