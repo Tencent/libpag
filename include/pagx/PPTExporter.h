@@ -18,8 +18,11 @@
 
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <vector>
 #include "pagx/PAGXDocument.h"
 
@@ -29,9 +32,27 @@ class FontConfig;
 class Data;
 
 /**
- * Export options for PPTExporter.
+ * Export options for PPTExporter. The struct is extensible by appending fields; `structSize`
+ * bounds the layout that the exporter may read.
  */
 struct PPTExportOptions {
+  static constexpr uint32_t CURRENT_VERSION = 1;
+
+  /**
+   * Size of the options layout supplied by the caller. Use default initialization (`{}` or default
+   * construction) so this field is populated with `sizeof(PPTExportOptions)`. A zero value means no
+   * fields are readable and every option falls back to its default; do not use `{0}` or `memset`
+   * and then assign fields without restoring `structSize`. Only override it when constructing a
+   * compatibility wrapper with an older, smaller layout.
+   */
+  uint32_t structSize = sizeof(PPTExportOptions);
+
+  /**
+   * Reserved for future semantic compatibility checks. The exporter currently ignores this field;
+   * `structSize` alone determines which option fields are readable.
+   */
+  uint32_t version = CURRENT_VERSION;
+
   /**
    * Whether to convert text elements to path geometry using pre-shaped glyph outlines. When
    * enabled, text with GlyphRun data is rendered as custom geometry paths instead of native PPTX
@@ -83,10 +104,10 @@ struct PPTExportOptions {
    * clamped to sRGB), preserving full editability at the cost of visual fidelity. Tiled image
    * patterns are always baked regardless of this flag because the native OOXML a:tile mechanism
    * produces inconsistent scaling across PowerPoint and Keynote. Features with no meaningful
-   * vector fallback (TextPath, TextModifier, ColorMatrix, conic/diamond gradients, shear
-   * transforms) are always baked regardless of this flag. The default value is true, favouring
-   * visual fidelity over editability — callers that need editable vector output for unsupported
-   * features should set this to false explicitly.
+   * vector fallback (TextPath, TextModifier, ColorMatrix, TextureFilter, conic/diamond gradients,
+   * shear transforms) are always baked regardless of this flag. The default value is true,
+   * favouring visual fidelity over editability — callers that need editable vector output for
+   * unsupported features should set this to false explicitly.
    */
   bool bakeUnsupported = true;
 
@@ -110,6 +131,11 @@ struct PPTExportOptions {
    */
   FontConfig* fontConfig = nullptr;
 };
+
+static_assert(std::is_standard_layout<PPTExportOptions>::value,
+              "PPTExportOptions must remain standard-layout.");
+static_assert(offsetof(PPTExportOptions, structSize) == 0,
+              "PPTExportOptions::structSize must remain the first field.");
 
 /**
  * PPTExporter converts one or more PAGXDocuments into PPTX (PowerPoint) format. Each PAGXDocument

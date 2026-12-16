@@ -20,6 +20,7 @@
 
 #include <initializer_list>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -29,6 +30,7 @@
 #include "pagx/html/FontSignature.h"
 #include "pagx/html/HTMLBuilder.h"
 #include "pagx/html/HTMLPlusDarkerRenderer.h"
+#include "pagx/html/HTMLTextureFilterRenderer.h"
 #include "pagx/nodes/ColorSource.h"
 #include "pagx/nodes/ColorStop.h"
 #include "pagx/nodes/Composition.h"
@@ -50,12 +52,14 @@
 #include "pagx/types/Rect.h"
 #include "pagx/types/SelectorTypes.h"
 #include "pagx/utils/Woff2FontGenerator.h"
+#include "tgfx/core/Rect.h"
 
 namespace pagx {
 
 class Animation;
 class AnimationObject;
 class Group;
+struct LayerBuildResult;
 class MemZipWriter;
 class HTMLWriterContext;
 class LinearGradient;
@@ -336,10 +340,10 @@ class HTMLWriterContext {
 
   // Cache: source absolute file path → assigned filename inside staticImgDir. Used by
   // GetImageSrc to deduplicate identical source paths (one source copied at most once per
-  // document) and to track already-claimed filenames so distinct sources sharing the same
-  // basename receive disambiguated copies (e.g. "logo.png", "logo_1.png").
+  // document) and to track filenames claimed by Texture rasters or external copies. Distinct
+  // sources sharing a basename receive disambiguated copies (e.g. "logo.png", "logo_1.png").
   std::unordered_map<std::string, std::string> externalImageCopies = {};
-  std::unordered_set<std::string> externalImageClaimedNames = {};
+  std::unordered_set<std::string> resourceClaimedNames = {};
 
   // ToData only: Image* → assigned assets/ filename, so one Image is embedded
   // at most once into the archive.
@@ -350,6 +354,20 @@ class HTMLWriterContext {
   // composites the backdrop via feImage + feComposite arithmetic instead of the mix-blend-mode
   // approximation.
   std::unordered_map<const Layer*, PlusDarkerBackdrop> plusDarkerBackdrops = {};
+  std::unordered_map<const Layer*, BakedTextureLayer> bakedTextureLayers = {};
+
+  // Shared PAGX -> tgfx build used by Texture rasterization and filter-region calculation.
+  std::shared_ptr<LayerBuildResult> layerBuildResult = nullptr;
+
+  // Layers referenced as masks define clip geometry rather than visible content. Alpha and luminance
+  // mask roots with an effective TextureFilter are rasterized for writeMaskCSS, while contour masks
+  // remain geometry-only. The DOM writer shares this set so mask layers never appear as content.
+  std::unordered_set<const Layer*> maskReferenceLayers = {};
+  // Masks referenced by more than one layer instance, and every layer whose subtree contains one.
+  // tgfx gives a mask layer a single maskOwner, so baking such a subtree from LayerBuilder would
+  // drop the mask from all but the last owner; these scopes fall back to vector masks instead.
+  std::unordered_set<const Layer*> sharedMaskLayers = {};
+  std::unordered_set<const Layer*> sharedMaskSubtrees = {};
 
   // Set by writeLayer before calling writeRepeater, when the layer div was shifted into
   // negative quadrants to cover every Repeater copy's union bounds. Each copy's transform
@@ -400,6 +418,13 @@ class HTMLWriterContext {
   // chain). Signature is a string concatenation of filter parameters, prefixed with the
   // emission-site tag ("chain:", "dss:", "iss:", "issb:") so different sites never collide.
   std::unordered_map<std::string, std::string> filterDefIds = {};
+  std::vector<std::string>* warnings = nullptr;
+  std::unordered_set<const Layer*> textureFallbackLayers = {};
+  std::unordered_map<const Layer*, std::string> textureFallbackReasons = {};
+
+  // Every HTML exporter warning uses the `HTMLExporter: warning:` prefix so callers can classify
+  // entries consistently when they are collected in `warnings`.
+  void addWarning(std::string message);
 
   // State that only the animation export needs. Keeping it in one place separates keyframe
   // bookkeeping from the generic writer's own state and lets the session drop it as a unit.
@@ -419,6 +444,23 @@ class HTMLWriterContext {
     // Layers whose animated pose carries the authored x/y inside the transform, so the tag must not
     // also emit them as left/top.
     std::unordered_set<const Layer*> poseDrivenLayers = {};
+    // Animation targets that cannot survive replacing their owning Texture layer with one static
+    // PNG. A target on the layer's outer DOM host is safe only for transform, alpha, visibility and
+    // blend-mode channels; content, effect and descendant animations stay live and therefore make
+    // their enclosing layers ineligible for native texture baking.
+    std::unordered_set<const Node*> textureBakeUnsafeNodes = {};
+    // Every animation target with at least one channel HTML can emit. A normal Texture layer may
+    // keep outer-hosted layer channels while its own DOM container is emitted around the baked
+    // image, but any target in a descendant or mask subtree prevents an ancestor bake from replacing
+    // the DOM those animations need.
+    std::unordered_set<const Node*> textureBakeAnimatedNodes = {};
+    // Layers whose live animation output requires their normal DOM subtree. The preflight records
+    // them so the bake pass keeps descending into children without rasterizing the blocked layer
+    // merely because another safe Texture candidate enabled the pass.
+    std::unordered_set<const Layer*> textureBakeBlockedLayers = {};
+    // Layers whose TextureFilter bake was blocked specifically by live animation. Their
+    // approximation path cannot pin the filter region to static runtime bounds.
+    std::unordered_set<const Layer*> textureBakeAnimatedLayers = {};
     // Number of tags already emitted for each animated base id.
     std::unordered_map<std::string, size_t> domIdUseCount = {};
 
@@ -683,6 +725,10 @@ class HTMLWriterContext {
     return prefix + std::to_string(_id++);
   }
 
+  bool claimResourceName(const std::string& name) {
+    return resourceClaimedNames.insert(name).second;
+  }
+
  private:
   int _id = 0;
 };
@@ -794,7 +840,8 @@ bool TextBlockPlacement(const std::string& fontFamily, const std::string& fontSt
 
 class HTMLWriter {
  public:
-  HTMLWriter(HTMLBuilder* defs, HTMLWriterContext* ctx) : _defs(defs), _ctx(ctx) {
+  HTMLWriter(HTMLBuilder* defs, HTMLWriterContext* ctx, PAGXDocument* document)
+      : _defs(defs), _ctx(ctx), _document(document) {
   }
 
   // `parentLayout` is the flex layout mode of the layer's immediate PAGX parent. It is used to
@@ -807,14 +854,12 @@ class HTMLWriter {
                   bool distributeAlpha = false, bool isFlexItem = false,
                   LayoutMode parentLayout = LayoutMode::None);
 
-  // Layers referenced through Layer::mask, collected once per document. Nested siblings of their
-  // owner are mask definitions too, so writeLayer consults this set as well.
-  std::unordered_set<const Layer*> maskReferenceLayers = {};
-
  private:
   friend struct ElementDispatchStateGuard;
   HTMLBuilder* _defs = nullptr;
   HTMLWriterContext* _ctx = nullptr;
+  PAGXDocument* _document = nullptr;
+  std::shared_ptr<LayerBuildResult> _buildResult = nullptr;
 
   struct GeoInfo {
     NodeType type = NodeType::Rectangle;
@@ -853,6 +898,46 @@ class HTMLWriter {
     MergePathMode mergeMode = MergePathMode::Append;
     const TextPath* curTextPath = nullptr;
     const TextModifier* curTextModifier = nullptr;
+  };
+
+  struct LayerFilterStyleState {
+    std::vector<std::pair<NodeType, const LayerStyle*>> belowStyles = {};
+    std::vector<std::pair<NodeType, const LayerStyle*>> aboveStyles = {};
+    std::vector<std::pair<std::string, std::string>> pendingSiblingShadows = {};
+    bool useMirrorTile = false;
+    float mirrorTileWidth = 0;
+    float mirrorTileHeight = 0;
+    bool suppressGroupOpacity = false;
+  };
+
+  struct LayerFilterPlan {
+    std::string signature = {};
+    tgfx::Rect runtimeBounds = {};
+    Rect layoutBounds = {};
+    float textureMargin = 0;
+    bool useRuntimeBounds = false;
+  };
+
+  struct LayerLayoutStyle {
+    std::string style = {};
+    std::string scrollRectStyle = {};
+    bool isFlexContainer = false;
+    bool needScrollRectWrapper = false;
+  };
+
+  struct LayerContentState {
+    const BakedTextureLayer* bakedTexture = nullptr;
+    LayerFilterStyleState filterStyle = {};
+    std::string scrollRectStyle = {};
+    FontSignature fontSignature = {};
+    float layerAlpha = 1.0f;
+    float parentAlpha = 1.0f;
+    bool distributeAlpha = false;
+    bool childDistribute = false;
+    bool fadeActive = false;
+    bool isFlexContainer = false;
+    bool needScrollRectWrapper = false;
+    bool fontHoisted = false;
   };
 
   // Maps a PAGX Stroke's `align` attribute to a CSS `-webkit-text-stroke` width plus optional
@@ -1029,7 +1114,28 @@ class HTMLWriter {
   float computeGeoPathLength(const GeoInfo& geo);
 
   // Filter defs
-  std::string writeFilterDefs(const std::vector<LayerFilter*>& filters);
+  std::string writeFilterDefs(const std::vector<LayerFilter*>& filters, const Layer* layer);
+  static bool NeedsSVGFilter(const std::vector<LayerFilter*>& filters);
+  LayerFilterPlan buildFilterPlan(const std::vector<LayerFilter*>& filters, const Layer* layer,
+                                  bool hasEffectiveTexture);
+  void writeFilterRegion(const LayerFilterPlan& plan);
+  // Lazily builds the tgfx layer tree used to obtain authoritative filter-chain output bounds.
+  const LayerBuildResult& ensureBuildResult();
+
+  // Applies LayerStyle and LayerFilter CSS/SVG definitions to the layer's outer style and returns
+  // the deferred elements that must be emitted around the layer contents.
+  void applyLayerStylesAndFilters(const Layer* layer, const BakedTextureLayer* bakedTexture,
+                                  float layerAlpha, bool* childDistribute, std::string* style,
+                                  LayerFilterStyleState* state);
+
+  // Builds the layer's positioning, flex, transform and scrollRect styles. Effects and content are
+  // emitted separately so this layout contract does not depend on the shape of the rendered subtree.
+  LayerLayoutStyle buildLayerLayoutStyle(const Layer* layer, const BakedTextureLayer* bakedTexture,
+                                         bool isFlexItem, LayoutMode parentLayout);
+
+  // Emits the effect layers and actual subtree after writeLayer has opened the outer element.
+  // Scroll and mirror wrappers are owned here so content never reinterprets layer layout state.
+  void writeLayerContent(HTMLBuilder& out, const Layer* layer, LayerContentState state);
 
   // Returns true when the layer is a candidate for the 3x3 mirror-tile DOM emission path used
   // to approximate BlurFilter.tileMode=Mirror in HTML. The path requires a single BlurFilter
@@ -1044,6 +1150,7 @@ class HTMLWriter {
   // content stays a live SVG subtree, so the weaving pass can animate the path data with CSS
   // instead of freezing a rasterized mask and clipping it with a polygon.
   std::string writeAnimatedMaskDef(const Layer* mask, MaskType type);
+  void warnOmittedMaskTextureFilter(const Layer* mask);
   void writeClipContent(HTMLBuilder& out, const Layer* layer, const Matrix& parent);
 
   // Two-pass mask geometry walk. writeMaskCSS emits a self-contained SVG whose viewBox must

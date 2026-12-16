@@ -177,7 +177,6 @@ enum class NodeType {
    * A noise filter.
    */
   NoiseFilter,
-
   // Elements (geometry, painters, modifiers, containers)
   /**
    * A rectangle shape with optional rounded corners.
@@ -266,7 +265,12 @@ enum class NodeType {
    * A converter that transforms ViewModel property values before they are applied to render node
    * channels.
    */
-  DataConverter
+  DataConverter,
+  // Keep new node types at the end so existing public enum values remain stable.
+  /**
+   * A procedural texture displacement filter.
+   */
+  TextureFilter
 };
 
 /**

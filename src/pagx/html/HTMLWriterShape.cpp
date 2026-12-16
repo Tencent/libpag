@@ -19,7 +19,6 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
-#include <iostream>
 #include <string>
 #include <vector>
 #include "base/utils/MathUtil.h"
@@ -2156,8 +2155,8 @@ static const TrimPath* ResolveDashTrimFallback(HTMLWriterContext& context, const
                          !FloatNearlyZero(trim->offset) ||
                          context.animation.elementIds.count(trim) > 0;
   if (hasWindow && context.ignoredDashTrims[stroke].insert(trim).second) {
-    std::cerr << "HTMLExporter: warning: trim was ignored on dashed stroke '" << stroke->id
-              << "'; the stroke dash pattern and dashOffset were retained.\n";
+    context.addWarning("HTMLExporter: warning: trim was ignored on dashed stroke '" + stroke->id +
+                       "'; the stroke dash pattern and dashOffset were retained.");
   }
   return nullptr;
 }

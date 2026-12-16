@@ -34,10 +34,12 @@
 #include "pagx/nodes/SolidColor.h"
 #include "pagx/nodes/Stroke.h"
 #include "pagx/nodes/TextBox.h"
+#include "pagx/nodes/TextureFilter.h"
 #include "pagx/types/BlendMode.h"
 #include "pagx/types/Color.h"
 #include "pagx/types/Matrix.h"
 #include "pagx/utils/ExporterUtils.h"
+#include "pagx/utils/TextureFilterUtils.h"
 
 namespace pagx {
 
@@ -90,6 +92,7 @@ static void Merge(PPTFeatureFlags* dst, const PPTFeatureFlags& src) {
   dst->hasTextModifier |= src.hasTextModifier;
   dst->hasUnsupportedBlend |= src.hasUnsupportedBlend;
   dst->hasColorMatrix |= src.hasColorMatrix;
+  dst->hasTextureFilter |= src.hasTextureFilter;
   dst->hasWideGamutColor |= src.hasWideGamutColor;
   dst->hasDiamondGradient |= src.hasDiamondGradient;
   dst->hasConicGradient |= src.hasConicGradient;
@@ -226,6 +229,10 @@ PPTFeatureFlags ProbeLayerFeatures(const Layer* layer) {
     auto type = filter->nodeType();
     if (type == NodeType::ColorMatrixFilter) {
       out.hasColorMatrix = true;
+    } else if (type == NodeType::TextureFilter) {
+      auto* texture = static_cast<const TextureFilter*>(filter);
+      out.hasTextureFilter |=
+          !IsTextureFilterIdentity(texture->sizeX, texture->sizeY, texture->radius);
     } else if (type == NodeType::BlendFilter) {
       auto* blend = static_cast<const BlendFilter*>(filter);
       if (!IsSupportedBlendFilterMode(blend->blendMode)) {

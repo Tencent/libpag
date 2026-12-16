@@ -452,6 +452,8 @@ void PreparePathTarget(TargetResolver& resolver, Node* targetNode, const Animati
   PrepareGeometryTarget(resolver, targetNode, obj);
 }
 
+}  // namespace
+
 // True when at least one channel of the object has a CSS mapping on that node type. A channel the
 // binding table does not know has no CSS form, so an object made only of such channels cannot drive
 // its target at all and would otherwise vanish without a word.
@@ -473,8 +475,6 @@ bool HasBindableChannel(const AnimationObject* obj, NodeType nodeType) {
   }
   return false;
 }
-
-}  // namespace
 
 void PrepareAnimationTargets(TargetResolver& resolver,
                              const std::vector<const Animation*>& animations) {

@@ -18,7 +18,6 @@
 
 #include "pagx/html/animation/HTMLAnimationCompiler.h"
 #include <algorithm>
-#include <iostream>
 #include <map>
 #include <set>
 #include <string>
@@ -354,8 +353,9 @@ void ApplyDashTrimFallback(CompileContext& context, const BundleElement& element
                        channels.trimEndCh != nullptr || channels.trimOffsetCh != nullptr;
   if (hasTrim && channels.dashOffsetCh != nullptr) {
     if ((channels.propertyGroups & 2) != 0 && context.warnedDashOffsets.insert(element.id).second) {
-      std::cerr << "HTMLExporter: warning: stroke dashOffset was ignored on solid paint '"
-                << element.id << "'; trim was retained.\n";
+      context.ctx.addWarning(
+          "HTMLExporter: warning: stroke dashOffset was ignored on solid paint '" + element.id +
+          "'; trim was retained.");
     }
     channels.dashOffsetCh = nullptr;
   }

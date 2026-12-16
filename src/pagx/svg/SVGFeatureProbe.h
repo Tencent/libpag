@@ -39,6 +39,9 @@ struct SVGFeatureFlags {
   bool hasTextModifier = false;     // TextModifier / RangeSelector (per-glyph animation styling).
   bool hasConicGradient = false;    // No SVG conic/sweep gradient primitive.
   bool hasDiamondGradient = false;  // No SVG diamond gradient primitive.
+  // Texture with a layer style, InnerShadowFilter, or NoiseFilter cannot currently be emitted as
+  // one losslessly round-trippable SVG filter graph.
+  bool hasTextureFilterUnsupportedChain = false;
   // Perspective and shared 3D depth compositing require rasterization of the entire layer subtree.
   bool hasPerspectiveTransform = false;
   bool hasPreserve3D = false;
@@ -48,14 +51,14 @@ struct SVGFeatureFlags {
    */
   bool needsRasterization() const {
     return hasTextPath || hasTextModifier || hasConicGradient || hasDiamondGradient ||
-           hasPerspectiveTransform || hasPreserve3D;
+           hasTextureFilterUnsupportedChain || hasPerspectiveTransform || hasPreserve3D;
   }
 };
 
 /**
  * Examines a single layer in isolation: its own elements (recursing through nested Group /
- * TextBox). Composition layers and child layers are NOT traversed — they are visited independently
- * by the writer.
+ * TextBox), filters, styles, and local transform. Composition layers and child layers are NOT
+ * traversed — they are visited independently by the writer.
  */
 SVGFeatureFlags ProbeLayerFeaturesForSVG(const Layer* layer);
 

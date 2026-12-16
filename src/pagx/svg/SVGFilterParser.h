@@ -20,6 +20,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <string>
 #include <vector>
 #include "pagx/svg/SVGParserContext.h"
 
@@ -38,6 +39,15 @@ class SVGFilterParser {
              std::vector<LayerStyle*>& styles, ShadowOnlyType* outShadowOnlyType);
 
  private:
+  struct Primitive {
+    std::shared_ptr<DOMNode> node = nullptr;
+    std::string input = {};
+    std::string input2 = {};
+    std::string output = {};
+  };
+
+  std::vector<Primitive> resolvePrimitives(
+      const std::vector<std::shared_ptr<DOMNode>>& primitives) const;
   size_t parseNoise(const std::vector<std::shared_ptr<DOMNode>>& primitives,
                     std::vector<LayerFilter*>& filters);
   size_t parseColorMatrixShadow(const std::vector<std::shared_ptr<DOMNode>>& primitives,
@@ -47,15 +57,25 @@ class SVGFilterParser {
   size_t parseOffsetShadow(const std::vector<std::shared_ptr<DOMNode>>& primitives, size_t index,
                            bool shadowOnly, std::vector<LayerFilter*>& filters,
                            std::vector<LayerStyle*>& styles);
-  size_t parseForegroundBlur(const std::vector<std::shared_ptr<DOMNode>>& primitives, size_t index,
-                             bool blurMergesWithSource, std::vector<LayerFilter*>& filters);
+  size_t parseForegroundBlur(const std::vector<std::shared_ptr<DOMNode>>& primitives,
+                             const std::vector<Primitive>& graph, size_t index,
+                             bool blurMergesWithSource, const std::string& currentFilterResult,
+                             std::vector<LayerFilter*>& filters);
+  size_t parseTexture(const std::vector<std::shared_ptr<DOMNode>>& primitives,
+                      const std::vector<Primitive>& graph, size_t index,
+                      const std::string& currentFilterResult, std::vector<LayerFilter*>& filters);
+  size_t parseCurrentResultShadow(const std::vector<std::shared_ptr<DOMNode>>& primitives,
+                                  const std::vector<Primitive>& graph, size_t index,
+                                  std::vector<LayerFilter*>& filters);
 
   bool isInnerShadowComposite(const std::shared_ptr<DOMNode>& node) const;
+  bool isAlphaExtractMatrix(const std::shared_ptr<DOMNode>& node) const;
   bool isMorphologyInput(const std::shared_ptr<DOMNode>& node, float* spread) const;
   bool isBlendOfSourceGraphic(const std::vector<std::shared_ptr<DOMNode>>& primitives,
                               size_t blendIndex) const;
   bool isOffsetSourceInput(const std::vector<std::shared_ptr<DOMNode>>& primitives,
                            size_t offsetIndex) const;
+  bool reachesSourceGraphicMerge(const std::vector<Primitive>& graph, size_t blurIndex) const;
 
   InnerShadowFilter* createInnerShadow(float offsetX, float offsetY, float blurX, float blurY,
                                        const Color& color, bool shadowOnly);

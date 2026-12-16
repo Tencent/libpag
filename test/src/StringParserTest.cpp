@@ -17,6 +17,7 @@
 
 #include <cmath>
 #include <limits>
+#include <vector>
 #include "base/PAGTest.h"
 #include "pagx/utils/StringParser.h"
 
@@ -88,6 +89,33 @@ CLI_TEST(StringParserTest, CssFloatToString_StripsAllZerosAndDot) {
 
 CLI_TEST(StringParserTest, CssFloatToString_NegativeFraction) {
   EXPECT_EQ(pagx::CssFloatToString(-0.123f), "-0.123");
+}
+
+CLI_TEST(StringParserTest, ParseFloatPoliciesKeepTheirGrammarBoundary) {
+  struct TestCase {
+    const char* text;
+    bool strictValid;
+    bool finiteValid;
+    float expected;
+  };
+  const std::vector<TestCase> cases = {
+      {"1.5", true, true, 1.5f},   {" 1.5 ", false, true, 1.5f}, {"1.5 ", false, true, 1.5f},
+      {"0x1p2", true, true, 4.0f}, {"1.5x", false, false, 0.0f}, {"nan", false, false, 0.0f},
+      {"inf", false, false, 0.0f},
+  };
+  for (const auto& testCase : cases) {
+    SCOPED_TRACE(testCase.text);
+    float strictValue = 0;
+    EXPECT_EQ(testCase.strictValid, pagx::ParseStrictFloat(testCase.text, &strictValue));
+    if (testCase.strictValid) {
+      EXPECT_FLOAT_EQ(strictValue, testCase.expected);
+    }
+    float finiteValue = 0;
+    EXPECT_EQ(testCase.finiteValid, pagx::ParseFiniteFloat(testCase.text, &finiteValue));
+    if (testCase.finiteValid) {
+      EXPECT_FLOAT_EQ(finiteValue, testCase.expected);
+    }
+  }
 }
 
 }  // namespace pag

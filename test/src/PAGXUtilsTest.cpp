@@ -144,6 +144,56 @@ PAGX_TEST(PAGXUtilsTest, RasterLayerUsesParentCompositing) {
   EXPECT_EQ(parent->getChildIndex(target), index);
 }
 
+PAGX_TEST(PAGXUtilsTest, BackdropCompositeClipStaysInsideExactBounds) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* background = doc->makeNode<pagx::Layer>("background");
+  auto* backgroundRect = doc->makeNode<pagx::Rectangle>();
+  backgroundRect->position = {50, 50};
+  backgroundRect->size = {100, 100};
+  auto* backgroundFill = doc->makeNode<pagx::Fill>();
+  auto* backgroundColor = doc->makeNode<pagx::SolidColor>();
+  backgroundColor->color = {1, 0, 0, 1};
+  backgroundFill->color = backgroundColor;
+  background->contents = {backgroundRect, backgroundFill};
+
+  auto* target = doc->makeNode<pagx::Layer>("target");
+  target->blendMode = pagx::BlendMode::Multiply;
+  auto* targetRect = doc->makeNode<pagx::Rectangle>();
+  targetRect->position = {50, 50};
+  targetRect->size = {60, 60};
+  auto* targetFill = doc->makeNode<pagx::Fill>();
+  auto* targetColor = doc->makeNode<pagx::SolidColor>();
+  targetColor->color = {0, 0, 1, 1};
+  targetFill->color = targetColor;
+  target->contents = {targetRect, targetFill};
+
+  doc->layers = {background, target};
+  doc->applyLayout();
+  auto build = pagx::LayerBuilder::BuildWithMap(doc.get());
+  ASSERT_NE(build.root, nullptr);
+  auto runtimeTarget = build.getLayer(target);
+  ASSERT_NE(runtimeTarget, nullptr);
+
+  auto clipBounds = tgfx::Rect::MakeXYWH(30, 30, 40, 40);
+  auto surfaceBounds = clipBounds;
+  surfaceBounds.outset(2, 2);
+  pagx::GPUContext gpu;
+  auto data = pagx::RenderLayerCompositeWithBackdrop(&gpu, build.root, runtimeTarget, surfaceBounds,
+                                                     clipBounds, 1.0f);
+  ASSERT_NE(data, nullptr);
+  auto codec = tgfx::ImageCodec::MakeFrom(data);
+  ASSERT_NE(codec, nullptr);
+  EXPECT_EQ(codec->width(), static_cast<int>(surfaceBounds.width()));
+  EXPECT_EQ(codec->height(), static_cast<int>(surfaceBounds.height()));
+  tgfx::Bitmap bitmap(codec->width(), codec->height(), false, false);
+  tgfx::Pixmap pixmap(bitmap);
+  ASSERT_TRUE(codec->readPixels(pixmap.info(), pixmap.writablePixels()));
+  auto interior = pixmap.getColor(codec->width() / 2, codec->height() / 2);
+  EXPECT_GT(interior.alpha, 0.99f);
+  auto outside = pixmap.getColor(codec->width() - 1, codec->height() - 1);
+  EXPECT_LE(outside.alpha, 0.01f);
+}
+
 PAGX_TEST(PAGXUtilsTest, SVGExportPreservesDepthWithoutPerspective) {
   const std::string xml =
       "<pagx width=\"100\" height=\"100\"><Layer preserve3D=\"true\">"

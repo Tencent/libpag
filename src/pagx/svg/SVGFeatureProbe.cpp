@@ -20,9 +20,13 @@
 #include "pagx/nodes/ColorSource.h"
 #include "pagx/nodes/Fill.h"
 #include "pagx/nodes/Group.h"
+#include "pagx/nodes/InnerShadowFilter.h"
+#include "pagx/nodes/NoiseFilter.h"
 #include "pagx/nodes/Stroke.h"
 #include "pagx/nodes/TextBox.h"
+#include "pagx/nodes/TextureFilter.h"
 #include "pagx/utils/LayerTransformUtils.h"
+#include "pagx/utils/TextureFilterUtils.h"
 
 namespace pagx {
 
@@ -32,6 +36,7 @@ static void Merge(SVGFeatureFlags* dst, const SVGFeatureFlags& src) {
   dst->hasPerspectiveTransform |= src.hasPerspectiveTransform;
   dst->hasConicGradient |= src.hasConicGradient;
   dst->hasDiamondGradient |= src.hasDiamondGradient;
+  dst->hasTextureFilterUnsupportedChain |= src.hasTextureFilterUnsupportedChain;
 }
 
 static void ProbeColorSource(const ColorSource* source, SVGFeatureFlags* out) {
@@ -92,7 +97,25 @@ SVGFeatureFlags ProbeLayerFeaturesForSVG(const Layer* layer) {
   // entire sub-tree into one PNG when any grandchild trips the probe, which both blows up the
   // output size and turns surrounding native content into non-editable raster. Composition
   // layers and child layers are visited separately by writeLayer, each running its own probe.
+  // Filters and styles still belong to this layer, so they participate in the local probe.
   Merge(&out, ProbeElementsFeaturesForSVG(layer->contents));
+  bool hasEffectiveTexture = false;
+  bool hasUnsupportedTextureCompanion = false;
+  for (const auto* filter : layer->filters) {
+    if (filter == nullptr) {
+      continue;
+    }
+    if (filter->nodeType() == NodeType::TextureFilter) {
+      auto* texture = static_cast<const TextureFilter*>(filter);
+      hasEffectiveTexture |=
+          !IsTextureFilterIdentity(texture->sizeX, texture->sizeY, texture->radius);
+    } else if (filter->nodeType() == NodeType::InnerShadowFilter ||
+               filter->nodeType() == NodeType::NoiseFilter) {
+      hasUnsupportedTextureCompanion = true;
+    }
+  }
+  out.hasTextureFilterUnsupportedChain =
+      hasEffectiveTexture && (hasUnsupportedTextureCompanion || !layer->styles.empty());
   // Mirrors tgfx Layer::canPreserve3D(): effects, a mask or a scrollRect flatten the subtree, so
   // such a layer keeps its vector output.
   out.hasPreserve3D = layer->preserve3D && layer->filters.empty() && layer->styles.empty() &&

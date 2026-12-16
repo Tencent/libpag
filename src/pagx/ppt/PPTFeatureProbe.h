@@ -39,6 +39,7 @@ struct PPTFeatureFlags {
   bool hasUnsupportedBlend = false;  // Blend mode outside of {Normal, Multiply, Screen, Darken,
                                      // Lighten} on a layer or BlendFilter in the layer chain.
   bool hasColorMatrix = false;       // ColorMatrixFilter on the layer.
+  bool hasTextureFilter = false;     // Effective TextureFilter on the layer.
   bool hasWideGamutColor = false;    // Any ColorSource references a non-sRGB color space.
   bool hasDiamondGradient = false;   // OOXML has no diamond-gradient primitive; the closest preset
                                      // (rectangular path gradient) does not produce a diamond
@@ -67,16 +68,16 @@ struct PPTFeatureFlags {
   /**
    * Returns true when at least one unsupported feature is present and the exporter should fall
    * back to baking the layer to a PNG patch. Features with no meaningful vector fallback
-   * (TextPath, TextModifier, ColorMatrix, conic/diamond gradients, shear, perspective, preserve3D)
-   * always trigger a bake. Features that have a degraded-but-valid vector fallback (unsupported
-   * blend modes fall back to Normal, wide-gamut colors clamp to sRGB, backdrop styles are dropped)
-   * trigger a bake only when the caller opts in via `bakeUnsupported`.
+   * (TextPath, TextModifier, ColorMatrix, TextureFilter, conic/diamond gradients, shear, perspective,
+   * preserve3D) always trigger a bake. Features that have a degraded-but-valid vector fallback
+   * (unsupported blend modes fall back to Normal, wide-gamut colors clamp to sRGB, backdrop styles
+   * are dropped) trigger a bake only when the caller opts in via `bakeUnsupported`.
    */
   // preserve3D bakes the whole subtree even though a fully 2D subtree would flatten identically:
   // preserving depth changes the offscreen group-opacity semantics, so the conservative raster
   // output is intentional.
   bool needsRasterization(bool bakeUnsupported) const {
-    if (hasTextPath || hasTextModifier || hasColorMatrix || hasConicGradient ||
+    if (hasTextPath || hasTextModifier || hasColorMatrix || hasTextureFilter || hasConicGradient ||
         hasDiamondGradient || hasShearTransform || hasPerspectiveTransform || hasPreserve3D) {
       return true;
     }

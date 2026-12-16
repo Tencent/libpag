@@ -234,7 +234,8 @@ std::string ColorToHexString(const Color& color, bool withAlpha = false);
  * and leaves *outValue untouched on malformed input. Document import and incremental channel writes
  * share these functions so the two paths cannot accept different grammars.
  * ParseStrictInt can optionally report a numeric-but-out-of-range value via outOfRange so callers
- * can emit a specific diagnostic without parsing the string twice.
+ * can emit a specific diagnostic without parsing the string twice. Use ParseFiniteFloat instead
+ * for tolerant SVG/HTML numeric attributes that permit trailing whitespace.
  */
 bool ParseStrictFloat(const std::string& text, float* outValue);
 bool ParseStrictInt(const std::string& text, int* outValue, bool* outOfRange = nullptr);
@@ -275,6 +276,12 @@ Matrix MatrixFromString(const std::string& str);
 const char* SkipWhitespaceAndComma(const char* ptr, const char* end);
 std::vector<float> ParseFloatList(const std::string& str);
 std::string FloatToString(float value);
+
+/**
+ * Parses one finite SVG/HTML numeric attribute. Unlike ParseStrictFloat, trailing whitespace is
+ * accepted; leading whitespace and hexadecimal floats follow strtof in both functions.
+ */
+bool ParseFiniteFloat(const std::string& text, float* value);
 
 /**
  * Parses a CSS `hsl()` / `hsla()` color string per CSS Color Module Level 4. Supports both

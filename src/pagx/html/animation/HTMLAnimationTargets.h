@@ -24,6 +24,7 @@
 #include <vector>
 #include "pagx/html/animation/HTMLAnimationDocumentIndex.h"
 #include "pagx/nodes/Keyframe.h"
+#include "pagx/nodes/Node.h"
 
 namespace pagx {
 
@@ -73,6 +74,12 @@ std::string TargetDomId(const Node* node, const std::string& target, PAGXDocumen
  * authoring tool puts in front of ids.
  */
 Node* ResolveTargetNode(PAGXDocument& doc, const std::string& target);
+
+/**
+ * Returns true when at least one channel of the object has an HTML animation mapping for the target
+ * node type.
+ */
+bool HasBindableChannel(const AnimationObject* object, NodeType nodeType);
 
 /**
  * The id a target's tag will carry, assigning one when the node has none. The assigned id is

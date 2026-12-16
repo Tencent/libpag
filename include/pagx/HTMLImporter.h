@@ -39,8 +39,8 @@ class FontConfig;
  * targets.
  *
  * Input that uses constructs outside the subset is accepted on a best-effort basis: the
- * offending elements/properties are skipped or downgraded and a diagnostic is emitted via
- * `PAGXDocument::errors` (CLI surfaces these as warnings).
+ * offending elements/properties are skipped or downgraded and a `warning:` diagnostic is emitted
+ * via `PAGXDocument::errors` (CLI surfaces these as warnings).
  *
  * Traversal is bounded to 128 nested elements. Because document-wide ID collection visits the
  * whole tree before conversion, an over-deep document always reports at least one diagnostic via

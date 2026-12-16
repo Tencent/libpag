@@ -187,7 +187,7 @@ static bool ResolveOneLayer(Layer* layer, const std::string& baseDir,
     return false;
   }
   for (auto& warning : result.warnings) {
-    std::cerr << "pagx resolve: warning: " << warning << "\n";
+    PrintWarning("pagx resolve", warning);
   }
 
   auto& svgDoc = result.document;
