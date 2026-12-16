@@ -1621,6 +1621,33 @@ CLI_TEST(PAGXCliTest, Verify_UnknownAttribute) {
   EXPECT_TRUE(output.find("attribute 'rotation' is not allowed") != std::string::npos);
 }
 
+CLI_TEST(PAGXCliTest, Verify_WarningKeepsSourceLine) {
+  auto inputPath = TempDir() + "/VerifyWarningSourceLine.pagx";
+  std::ofstream inputFile(inputPath);
+  ASSERT_TRUE(inputFile.is_open());
+  inputFile << R"PAGX(<pagx width="100" height="100">
+  <Layer width="100" height="100">
+    <TextureFilter id="texture" sizeY="150"/>
+  </Layer>
+</pagx>
+)PAGX";
+  inputFile.close();
+
+  StreamCapture capturedOut(std::cout);
+  StreamCapture capturedErr(std::cerr);
+  auto ret = CallRun(pagx::cli::RunVerify,
+                     {"verify", "--json", "--skip-render", "--skip-layout", inputPath});
+  auto stdoutText = capturedOut.str();
+  auto stderrText = capturedErr.str();
+
+  EXPECT_NE(ret, 0) << stderrText;
+  EXPECT_NE(stderrText.find("pagx verify: warning: line 3:"), std::string::npos) << stderrText;
+  EXPECT_EQ(stderrText.find("warning: warning:"), std::string::npos) << stderrText;
+  EXPECT_NE(stdoutText.find("\"lines\": [3]"), std::string::npos) << stdoutText;
+  EXPECT_NE(stdoutText.find("warning: TextureFilter sizeY was clamped"), std::string::npos)
+      << stdoutText;
+}
+
 CLI_TEST(PAGXCliTest, Verify_IncludeInLayoutNoParent) {
   auto inputPath = TestResourcePath("verify_include_in_layout_no_parent.pagx");
   std::streambuf* old = std::cerr.rdbuf();
@@ -2064,6 +2091,83 @@ CLI_TEST(PAGXCliTest, Import_Verbose) {
                      {"import", "--input", svgPath, "--output", outputPath, "--verbose"});
   EXPECT_EQ(ret, 0);
   EXPECT_TRUE(std::filesystem::exists(outputPath));
+}
+
+CLI_TEST(PAGXCliTest, Import_VerboseDoesNotDuplicateWarningPrefix) {
+  auto svgPath = TempDir() + "/ImportVerboseWarning.svg";
+  std::ofstream svgFile(svgPath);
+  ASSERT_TRUE(svgFile.is_open());
+  svgFile << R"SVG(
+<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+  <defs>
+    <filter id="texture">
+      <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3"
+                    seed="-1" data-pagx-seed="-1" result="noise"/>
+      <feDisplacementMap in="SourceGraphic" in2="noise" scale="8"
+                         xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+  </defs>
+  <rect x="20" y="20" width="60" height="60" filter="url(#texture)"/>
+</svg>
+)SVG";
+  svgFile.close();
+
+  auto outputPath = TempDir() + "/ImportVerboseWarning.pagx";
+  StreamCapture capturedErr(std::cerr);
+  auto ret = CallRun(pagx::cli::RunImport,
+                     {"import", "--input", svgPath, "--output", outputPath, "--verbose"});
+  auto stderrText = capturedErr.str();
+  EXPECT_EQ(ret, 0) << stderrText;
+  EXPECT_NE(stderrText.find("pagx import: warning: line "), std::string::npos) << stderrText;
+  EXPECT_EQ(stderrText.find("warning: warning:"), std::string::npos) << stderrText;
+}
+
+CLI_TEST(PAGXCliTest, LoadDocumentUsesCanonicalDiagnosticSeverity) {
+  auto inputPath = TempDir() + "/CliUnprefixedDiagnostic.pagx";
+  std::ofstream inputFile(inputPath);
+  ASSERT_TRUE(inputFile.is_open());
+  inputFile << R"PAGX(<pagx width="100" height="100">
+  <Layer visible="maybe"/>
+</pagx>
+)PAGX";
+  inputFile.close();
+
+  StreamCapture capturedErr(std::cerr);
+  auto doc = pagx::cli::LoadDocument(inputPath, "pagx verify");
+  auto stderrText = capturedErr.str();
+  ASSERT_NE(doc, nullptr);
+  EXPECT_NE(
+      stderrText.find("pagx verify: error: line 2: Invalid value 'maybe' for 'visible' attribute."),
+      std::string::npos)
+      << stderrText;
+  EXPECT_EQ(stderrText.find("warning:"), std::string::npos) << stderrText;
+}
+
+CLI_TEST(PAGXCliTest, ExportHtmlUsesCanonicalWarningPrefix) {
+  auto inputPath = TempDir() + "/CliTextureWarning.pagx";
+  std::ofstream inputFile(inputPath);
+  ASSERT_TRUE(inputFile.is_open());
+  inputFile << R"PAGX(<pagx width="100" height="100">
+  <Layer width="100" height="100">
+    <Rectangle position="50,50" size="80,80"/>
+    <Fill color="#3366CC"/>
+    <TextureFilter sizeX="8" sizeY="8" radius="4"/>
+  </Layer>
+</pagx>
+)PAGX";
+  inputFile.close();
+
+  auto outputPath = TempDir() + "/CliTextureWarning.html";
+  std::filesystem::remove(outputPath);
+  StreamCapture capturedErr(std::cerr);
+  auto ret =
+      CallRun(pagx::cli::RunExport, {"export", "--input", inputPath, "--output", outputPath});
+  auto stderrText = capturedErr.str();
+  EXPECT_EQ(ret, 0) << stderrText;
+  EXPECT_NE(stderrText.find("pagx export: warning: TextureFilter"), std::string::npos)
+      << stderrText;
+  EXPECT_EQ(stderrText.find("HTMLExporter:"), std::string::npos) << stderrText;
+  EXPECT_EQ(stderrText.find("warning: warning:"), std::string::npos) << stderrText;
 }
 
 // RunImport with --images external (the default, spelled explicitly) succeeds.

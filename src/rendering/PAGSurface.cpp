@@ -36,16 +36,49 @@
 
 namespace pag {
 
-static void InitSignalSemaphore(BackendSemaphore* signalSemaphore,
-                                const tgfx::BackendSemaphore& semaphore) {
-  if (signalSemaphore == nullptr || semaphore.backend() != tgfx::Backend::OpenGL) {
-    return;
+static bool SubmitRecording(tgfx::Context* context, std::unique_ptr<tgfx::Recording> recording,
+                            BackendSemaphore* signalSemaphore) {
+  tgfx::BackendSemaphore semaphore = {};
+  // PAG's public BackendSemaphore currently exposes only OpenGL sync objects. Request a native
+  // signal only on OpenGL so backends that PAG cannot forward or release do not transfer ownership
+  // of an unreachable native semaphore.
+  bool canSignalNative = context->backend() == tgfx::Backend::OpenGL;
+#ifdef PAG_BUILD_FOR_WEB
+  // WebGL reports Backend::OpenGL but runs on Emscripten's single global GL context, where a native
+  // GL sync object has no consumer.
+  canSignalNative = false;
+#endif
+  auto* requestedSemaphore = signalSemaphore != nullptr && canSignalNative ? &semaphore : nullptr;
+  const bool hadRecording = recording != nullptr;
+  auto submitted = context->submit(std::move(recording), false, requestedSemaphore);
+  if (hadRecording && !submitted) {
+    return false;
   }
-  // tgfx leaves the semaphore default-constructed when no GL sync object was created.
-  tgfx::GLSyncInfo glInfo = {};
-  if (semaphore.getGLSync(&glInfo)) {
-    signalSemaphore->initGL(glInfo.sync);
+  if (requestedSemaphore == nullptr || !submitted) {
+    return true;
   }
+  // The context assigns a semaphore only when the target batch was submitted and its signal was
+  // encoded. Every tgfx backend enum is listed explicitly so adding a new backend without handling
+  // it here fails -Wswitch at compile time instead of silently dropping the semaphore.
+  switch (semaphore.backend()) {
+    case tgfx::Backend::OpenGL: {
+      tgfx::GLSyncInfo glInfo = {};
+      if (semaphore.getGLSync(&glInfo)) {
+        signalSemaphore->initGL(glInfo.sync);
+      }
+      break;
+    }
+    case tgfx::Backend::Metal:
+    case tgfx::Backend::WebGPU:
+    case tgfx::Backend::Vulkan:
+    case tgfx::Backend::D3D12:
+      // These backends have no public PAG BackendSemaphore ABI.
+      break;
+    case tgfx::Backend::Unknown:
+      // The context submitted the batch without producing a usable signal.
+      break;
+  }
+  return true;
 }
 
 static ReadbackStatus ToPAGReadbackStatus(tgfx::ReadbackStatus status) {
@@ -353,26 +386,15 @@ bool PAGSurface::draw(RenderCache* cache, std::shared_ptr<Graphic> graphic,
   }
   onDraw(graphic, surface, cache);
   auto needsPresentationCopy = drawable->needsPresentationCopy();
-  // PAG's BackendSemaphore only carries OpenGL sync handles, while tgfx allocates backend-native
-  // semaphores. Request one only on OpenGL so other backends never create a semaphore that cannot
-  // be forwarded.
-  const bool requestSemaphore =
-      signalSemaphore != nullptr && context->backend() == tgfx::Backend::OpenGL;
-  const bool firstSubmitSignals = requestSemaphore && !needsPresentationCopy;
   auto recording = context->flush();
-  const bool hadRecording = recording != nullptr;
   cache->detachFromContext();
-  tgfx::BackendSemaphore semaphore = {};
-  const bool submitted =
-      context->submit(std::move(recording), false, firstSubmitSignals ? &semaphore : nullptr);
+  const bool submitted = SubmitRecording(context, std::move(recording),
+                                         needsPresentationCopy ? nullptr : signalSemaphore);
   cache->checkSequenceDecodeFailure();
-  if (hadRecording && !submitted) {
+  if (!submitted) {
     contentVersion = 0;
     unlockContext();
     return false;
-  }
-  if (submitted && firstSubmitSignals) {
-    InitSignalSemaphore(signalSemaphore, semaphore);
   }
   if (cache->hasSequenceFramePending() || cache->hasSequenceFrameUnavailable() ||
       (cache->requiresStrictSequencePublication() && cache->hasSequenceDecodeFailure())) {
@@ -386,19 +408,11 @@ bool PAGSurface::draw(RenderCache* cache, std::shared_ptr<Graphic> graphic,
     return false;
   }
   if (needsPresentationCopy) {
-    // Signal only the accepted window-copy submission; rejected frames create no semaphore.
-    auto copyRecording = context->flush();
-    const bool hadCopyRecording = copyRecording != nullptr;
-    tgfx::BackendSemaphore copySemaphore = {};
-    const bool copySubmitted = context->submit(std::move(copyRecording), false,
-                                               requestSemaphore ? &copySemaphore : nullptr);
-    if (hadCopyRecording && !copySubmitted) {
+    // Create the caller-owned semaphore only for an accepted window-copy submission.
+    if (!SubmitRecording(context, context->flush(), signalSemaphore)) {
       contentVersion = 0;
       unlockContext();
       return false;
-    }
-    if (copySubmitted && requestSemaphore) {
-      InitSignalSemaphore(signalSemaphore, copySemaphore);
     }
   }
   contentVersion = cache->getContentVersion();

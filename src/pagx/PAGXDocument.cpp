@@ -199,8 +199,14 @@ static bool LoadExternalComposition(PAGXDocument* root, PAGXDocument* document, 
   if (externalDoc == nullptr) {
     return false;
   }
+  static constexpr char kWarningPrefix[] = "warning: ";
   for (const auto& error : externalDoc->errors) {
-    document->errors.push_back("[" + filePath + "] " + error);
+    if (error.compare(0, sizeof(kWarningPrefix) - 1, kWarningPrefix) == 0) {
+      document->errors.push_back("warning: [" + filePath + "] " +
+                                 error.substr(sizeof(kWarningPrefix) - 1));
+    } else {
+      document->errors.push_back("[" + filePath + "] " + error);
+    }
   }
   for (const auto& node : externalDoc->nodes) {
     if (node->nodeType() == NodeType::Layer) {
@@ -1384,6 +1390,18 @@ const std::vector<const Layer*>& PAGXDocument::findLayersByImageFilePath(
 void detail::DocumentAccess::RegisterNode(PAGXDocument& document, Node* node,
                                           const std::string& id) {
   document.registerNode(node, id);
+}
+
+void detail::DocumentAccess::RemoveNodesCreatedAfter(PAGXDocument& document,
+                                                     size_t initialNodeCount) {
+  if (initialNodeCount >= document.nodes.size()) {
+    return;
+  }
+  std::unordered_set<Node*> nodesToRemove = {};
+  for (size_t index = initialNodeCount; index < document.nodes.size(); ++index) {
+    nodesToRemove.insert(document.nodes[index].get());
+  }
+  document.removeNodes(nodesToRemove);
 }
 
 }  // namespace pagx

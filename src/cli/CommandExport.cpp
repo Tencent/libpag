@@ -615,7 +615,7 @@ static int ExportToSVG(const ExportOptions& options) {
   std::vector<std::string> warnings;
   auto written = SVGExporter::ToFile(*document, options.outputFile, svgOptions, &warnings);
   for (const auto& warning : warnings) {
-    std::cerr << "pagx export: warning: " << warning << "\n";
+    PrintWarning("pagx export", warning);
   }
   if (!written) {
     std::cerr << "pagx export: error: failed to write '" << options.outputFile << "'\n";
@@ -634,7 +634,7 @@ static int ExportToHTML(const ExportOptions& options) {
     return 1;
   }
   for (auto& error : document->errors) {
-    std::cerr << "pagx export: warning: " << error << "\n";
+    PrintDiagnostic("pagx export", error);
   }
   if (!PrepareDocumentForRendering(document.get(), nullptr, "pagx export")) {
     return 1;
@@ -648,8 +648,17 @@ static int ExportToHTML(const ExportOptions& options) {
   pagx::HTMLExportOptions htmlOptions = {};
 
   std::string errorMsg;
-  if (!HTMLExporter::ToFile(*document, options.outputFile, htmlOptions,
-                            options.htmlExportAnimations, &errorMsg)) {
+  std::vector<std::string> warnings;
+  auto written = HTMLExporter::ToFile(*document, options.outputFile, htmlOptions,
+                                      options.htmlExportAnimations, &errorMsg, &warnings);
+  constexpr char kHtmlWarningPrefix[] = "HTMLExporter: ";
+  for (auto& warning : warnings) {
+    if (warning.compare(0, sizeof(kHtmlWarningPrefix) - 1, kHtmlWarningPrefix) == 0) {
+      warning.erase(0, sizeof(kHtmlWarningPrefix) - 1);
+    }
+    PrintWarning("pagx export", warning);
+  }
+  if (!written) {
     std::cerr << "pagx export: error: " << (errorMsg.empty() ? "export failed" : errorMsg) << "\n";
     return 1;
   }
@@ -668,7 +677,7 @@ static int ExportToPPT(const ExportOptions& options) {
       return 1;
     }
     for (auto& error : document->errors) {
-      std::cerr << "pagx export: warning: " << error << "\n";
+      PrintDiagnostic("pagx export", error);
     }
     auto errorCount = document->errors.size();
     if (!PrepareDocumentForRendering(document.get(), nullptr, "pagx export")) {

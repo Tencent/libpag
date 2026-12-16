@@ -18,7 +18,10 @@
 
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <string>
+#include <type_traits>
 #include <vector>
 #include "pagx/PAGXDocument.h"
 
@@ -27,9 +30,27 @@ namespace pagx {
 class FontConfig;
 
 /**
- * Export options for SVGExporter.
+ * Export options for SVGExporter. The struct is extensible by appending fields; `structSize`
+ * bounds the layout that the exporter may read.
  */
 struct SVGExportOptions {
+  static constexpr uint32_t CURRENT_VERSION = 1;
+
+  /**
+   * Size of the options layout supplied by the caller. Use default initialization (`{}` or default
+   * construction) so this field is populated with `sizeof(SVGExportOptions)`. A zero value means no
+   * fields are readable and every option falls back to its default; do not use `{0}` or `memset`
+   * and then assign fields without restoring `structSize`. Only override it when constructing a
+   * compatibility wrapper with an older, smaller layout.
+   */
+  uint32_t structSize = sizeof(SVGExportOptions);
+
+  /**
+   * Reserved for future semantic compatibility checks. The exporter currently ignores this field;
+   * `structSize` alone determines which option fields are readable.
+   */
+  uint32_t version = CURRENT_VERSION;
+
   /**
    * Indentation spaces for the output SVG. The default value is 2.
    */
@@ -72,10 +93,13 @@ struct SVGExportOptions {
    * Whether to bake layers that carry features SVG cannot losslessly represent (TextPath,
    * TextModifier, diamond/conic gradient) into embedded PNG patches. When true, such a layer is
    * baked to an embedded PNG and emitted as an &lt;image&gt; so the visual result is preserved.
-   * When false, the exporter falls through to the vector path and those features degrade silently
-   * (TextPath / TextModifier drop, diamond/conic gradient fall back to radial). BackgroundBlurStyle
-   * and GlassStyle are always kept as vector output with the backdrop effect silently dropped,
-   * since SVG has no portable backdrop-blur / glass primitive. Naming is aligned with
+   * When false, the exporter falls through to the vector path, emits those features on a
+   * best-effort basis (TextPath / TextModifier drop, diamond/conic gradient fall back to radial),
+   * and reports the degradation. BackgroundBlurStyle and GlassStyle remain vector output with the
+   * backdrop effect silently dropped, since SVG has no portable backdrop-blur / glass primitive.
+   * When bakeUnsupported is true, TextureFilter chains combined with layer styles,
+   * InnerShadowFilter, or NoiseFilter are baked because their source-order semantics are not
+   * currently losslessly representable by the SVG emitter. Naming is aligned with
    * PPTExportOptions::bakeUnsupported.
    * The default value is true.
    */
@@ -108,6 +132,11 @@ struct SVGExportOptions {
    */
   bool embedFontsAsWoff2 = true;
 };
+
+static_assert(std::is_standard_layout<SVGExportOptions>::value,
+              "SVGExportOptions must remain standard-layout.");
+static_assert(offsetof(SVGExportOptions, structSize) == 0,
+              "SVGExportOptions::structSize must remain the first field.");
 
 /**
  * SVGExporter converts a PAGXDocument into SVG format.

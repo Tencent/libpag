@@ -80,6 +80,7 @@
 #include "pagx/nodes/TextBox.h"
 #include "pagx/nodes/TextModifier.h"
 #include "pagx/nodes/TextPath.h"
+#include "pagx/nodes/TextureFilter.h"
 #include "pagx/nodes/TransitionCondition.h"
 #include "pagx/nodes/TrimPath.h"
 #include "pagx/nodes/ViewModel.h"
@@ -93,6 +94,7 @@
 #include "pagx/utils/LayerTransformUtils.h"
 #include "pagx/utils/OutputView.h"
 #include "pagx/utils/StringParser.h"
+#include "pagx/utils/TextureFilterUtils.h"
 #include "pagx/xml/XMLDOM.h"
 
 namespace pagx {
@@ -108,6 +110,15 @@ static const std::string& EmptyString() {
 
 static void ReportError(PAGXDocument* doc, const DOMNode* node, const std::string& message) {
   auto fullMessage = "line " + std::to_string(node->line) + ": " + message;
+  doc->errors.push_back(fullMessage);
+  doc->diagnostics.push_back({node->line, message});
+#if DEBUG
+  LOGE("%s", fullMessage.c_str());
+#endif
+}
+
+static void ReportWarning(PAGXDocument* doc, const DOMNode* node, const std::string& message) {
+  auto fullMessage = "warning: line " + std::to_string(node->line) + ": " + message;
   doc->errors.push_back(fullMessage);
   doc->diagnostics.push_back({node->line, message});
 #if DEBUG
@@ -213,6 +224,7 @@ static BlendFilter* ParseBlendFilter(const DOMNode* node, PAGXDocument* doc);
 static ColorMatrixFilter* ParseColorMatrixFilter(const DOMNode* node, PAGXDocument* doc);
 static NoiseStyle* ParseNoiseStyle(const DOMNode* node, PAGXDocument* doc);
 static NoiseFilter* ParseNoiseFilter(const DOMNode* node, PAGXDocument* doc);
+static TextureFilter* ParseTextureFilter(const DOMNode* node, PAGXDocument* doc);
 
 // A `mask="@id"` reference whose target Layer was not yet registered when the owning Layer was
 // parsed. A mask layer is commonly authored as a (later-parsed) descendant of the masked layer —
@@ -296,10 +308,17 @@ static void ParseCustomData(const DOMNode* xmlNode, Node* node) {
 }
 
 template <typename T>
-static T* makeNodeFromXML(const DOMNode* xmlNode, PAGXDocument* doc) {
+static T* makeNodeFromXML(const DOMNode* xmlNode, PAGXDocument* doc,
+                          std::optional<NodeType> expectedType = std::nullopt) {
   auto id = GetAttribute(xmlNode, "id");
   // If a node with this ID was pre-registered, reuse it instead of creating a duplicate.
   auto* existing = id.empty() ? nullptr : doc->findNode(id);
+  if (existing != nullptr && expectedType.has_value() && existing->nodeType() != *expectedType) {
+    // Duplicate ids across different node types cannot be reused as T. Fall through to makeNode,
+    // which records the duplicate-id diagnostic and replaces the id index without casting the
+    // wrong object.
+    existing = nullptr;
+  }
   if (existing) {
     ParseCustomData(xmlNode, existing);
     existing->sourceLine = xmlNode->line;
@@ -677,7 +696,7 @@ static Layer* ParseLayer(const DOMNode* node, PAGXDocument* doc) {
                     " DropShadowStyle, InnerShadowStyle, BackgroundBlurStyle, NoiseStyle,"
                     " GlassStyle,"
                     " BlurFilter, DropShadowFilter, InnerShadowFilter,"
-                    " BlendFilter, ColorMatrixFilter, NoiseFilter.");
+                    " BlendFilter, ColorMatrixFilter, NoiseFilter, TextureFilter.");
   }
 
   return layer;
@@ -747,7 +766,8 @@ static void ParseFilters(const DOMNode* node, Layer* layer, PAGXDocument* doc) {
                   "Element '" + current->name +
                       "' is not allowed in 'filters'."
                       " Expected: BlurFilter, DropShadowFilter,"
-                      " InnerShadowFilter, BlendFilter, ColorMatrixFilter, NoiseFilter.");
+                      " InnerShadowFilter, BlendFilter, ColorMatrixFilter, NoiseFilter,"
+                      " TextureFilter.");
     }
   }
 }
@@ -899,6 +919,9 @@ static LayerFilter* ParseLayerFilter(const DOMNode* node, PAGXDocument* doc) {
   }
   if (node->name == "NoiseFilter") {
     return ParseNoiseFilter(node, doc);
+  }
+  if (node->name == "TextureFilter") {
+    return ParseTextureFilter(node, doc);
   }
   return nullptr;
 }
@@ -2628,7 +2651,7 @@ static GlassStyle* ParseGlassStyle(const DOMNode* node, PAGXDocument* doc) {
 //==============================================================================
 
 static NoiseFilter* ParseNoiseFilter(const DOMNode* node, PAGXDocument* doc) {
-  auto filter = makeNodeFromXML<NoiseFilter>(node, doc);
+  auto filter = makeNodeFromXML<NoiseFilter>(node, doc, NodeType::NoiseFilter);
   if (!filter) {
     return nullptr;
   }
@@ -2653,8 +2676,56 @@ static NoiseFilter* ParseNoiseFilter(const DOMNode* node, PAGXDocument* doc) {
   return filter;
 }
 
+static float GetTextureFloatAttribute(const DOMNode* node, const std::string& name,
+                                      float defaultValue, PAGXDocument* doc) {
+  auto* value = node->findAttribute(name);
+  if (value == nullptr || value->empty()) {
+    return defaultValue;
+  }
+  float parsed = 0;
+  if (!ParseFiniteFloat(*value, &parsed)) {
+    ReportWarning(doc, node, "Invalid finite value '" + *value + "' for '" + name + "' attribute.");
+    return defaultValue;
+  }
+  return parsed;
+}
+
+static TextureFilter* ParseTextureFilter(const DOMNode* node, PAGXDocument* doc) {
+  auto filter = makeNodeFromXML<TextureFilter>(node, doc, NodeType::TextureFilter);
+  if (!filter) {
+    return nullptr;
+  }
+  filter->sizeX = GetTextureFloatAttribute(node, "sizeX", Default<TextureFilter>().sizeX, doc);
+  filter->sizeY = GetTextureFloatAttribute(node, "sizeY", Default<TextureFilter>().sizeY, doc);
+  filter->radius = GetTextureFloatAttribute(node, "radius", Default<TextureFilter>().radius, doc);
+  auto validation = ValidateTextureFilterParams(filter->sizeX, filter->sizeY, filter->radius);
+  if (validation.sizeXClamped) {
+    ReportWarning(doc, node, "TextureFilter sizeX was clamped to the supported [0,100] range.");
+  }
+  if (validation.sizeYClamped) {
+    ReportWarning(doc, node, "TextureFilter sizeY was clamped to the supported [0,100] range.");
+  }
+  if (validation.radiusClamped) {
+    ReportWarning(doc, node, "TextureFilter radius was clamped to the supported [0,100] range.");
+  }
+  filter->sizeX = validation.params.sizeX;
+  filter->sizeY = validation.params.sizeY;
+  filter->radius = validation.params.radius;
+  auto seed = Default<TextureFilter>().seed;
+  auto* seedAttribute = node->findAttribute("seed");
+  if (seedAttribute != nullptr && !seedAttribute->empty() &&
+      !ParseTextureSeed(*seedAttribute, &seed)) {
+    ReportWarning(doc, node, "TextureFilter seed must be an unsigned 32-bit integer; using 0.");
+    seed = Default<TextureFilter>().seed;
+  }
+  filter->seed = seed;
+  filter->clipToShape =
+      GetBoolAttribute(node, "clipToShape", Default<TextureFilter>().clipToShape, doc);
+  return filter;
+}
+
 static BlurFilter* ParseBlurFilter(const DOMNode* node, PAGXDocument* doc) {
-  auto filter = makeNodeFromXML<BlurFilter>(node, doc);
+  auto filter = makeNodeFromXML<BlurFilter>(node, doc, NodeType::BlurFilter);
   if (!filter) {
     return nullptr;
   }
@@ -2665,7 +2736,7 @@ static BlurFilter* ParseBlurFilter(const DOMNode* node, PAGXDocument* doc) {
 }
 
 static DropShadowFilter* ParseDropShadowFilter(const DOMNode* node, PAGXDocument* doc) {
-  auto filter = makeNodeFromXML<DropShadowFilter>(node, doc);
+  auto filter = makeNodeFromXML<DropShadowFilter>(node, doc, NodeType::DropShadowFilter);
   if (!filter) {
     return nullptr;
   }
@@ -2677,7 +2748,7 @@ static DropShadowFilter* ParseDropShadowFilter(const DOMNode* node, PAGXDocument
 }
 
 static InnerShadowFilter* ParseInnerShadowFilter(const DOMNode* node, PAGXDocument* doc) {
-  auto filter = makeNodeFromXML<InnerShadowFilter>(node, doc);
+  auto filter = makeNodeFromXML<InnerShadowFilter>(node, doc, NodeType::InnerShadowFilter);
   if (!filter) {
     return nullptr;
   }
@@ -2689,7 +2760,7 @@ static InnerShadowFilter* ParseInnerShadowFilter(const DOMNode* node, PAGXDocume
 }
 
 static BlendFilter* ParseBlendFilter(const DOMNode* node, PAGXDocument* doc) {
-  auto filter = makeNodeFromXML<BlendFilter>(node, doc);
+  auto filter = makeNodeFromXML<BlendFilter>(node, doc, NodeType::BlendFilter);
   if (!filter) {
     return nullptr;
   }
@@ -2702,7 +2773,7 @@ static BlendFilter* ParseBlendFilter(const DOMNode* node, PAGXDocument* doc) {
 }
 
 static ColorMatrixFilter* ParseColorMatrixFilter(const DOMNode* node, PAGXDocument* doc) {
-  auto filter = makeNodeFromXML<ColorMatrixFilter>(node, doc);
+  auto filter = makeNodeFromXML<ColorMatrixFilter>(node, doc, NodeType::ColorMatrixFilter);
   if (!filter) {
     return nullptr;
   }

@@ -375,6 +375,8 @@ if (PAG_BUILD_PAGX)
         src/pagx/svg/SVGTransformParser.cpp
         src/pagx/svg/SVGCssRules.cpp
         src/pagx/svg/SVGCssRules.h
+        src/pagx/svg/SVGTextureFilterUtils.cpp
+        src/pagx/svg/SVGTextureFilterUtils.h
     )
     list(APPEND PAG_FILES ${PAGX_CORE_SOURCES} ${PAGX_UTILS_SOURCES} ${PAGX_XML_SOURCES})
     # renderer module (text layout, font embedding, etc.)

@@ -1958,23 +1958,30 @@ static void RunStaticDetection(const PAGXDocument* doc, const LineNodeMap& lineN
                               diagnostics);
   }
 
+  constexpr char kWarningPrefix[] = "warning: ";
   for (const auto& err : doc->errors) {
     VerifyDiagnostic diag;
-    if (err.compare(0, 5, "line ") == 0) {
-      auto colonPos = err.find(':', 5);
+    auto message = err;
+    auto severityPrefix = std::string();
+    if (message.compare(0, sizeof(kWarningPrefix) - 1, kWarningPrefix) == 0) {
+      severityPrefix = kWarningPrefix;
+      message.erase(0, sizeof(kWarningPrefix) - 1);
+    }
+    if (message.compare(0, 5, "line ") == 0) {
+      auto colonPos = message.find(':', 5);
       if (colonPos != std::string::npos) {
-        auto lineStr = err.substr(5, colonPos - 5);
+        auto lineStr = message.substr(5, colonPos - 5);
         char* endPtr = nullptr;
         long lineNum = strtol(lineStr.c_str(), &endPtr, 10);
         if (endPtr != lineStr.c_str() && *endPtr == '\0') {
           diag.lines.push_back(static_cast<int>(lineNum));
         }
-        diag.message = err.substr(colonPos + 2);
+        diag.message = severityPrefix + message.substr(colonPos + 2);
       } else {
-        diag.message = err;
+        diag.message = severityPrefix + message;
       }
     } else {
-      diag.message = err;
+      diag.message = severityPrefix + message;
     }
     if (diag.lines.empty()) {
       diag.lines.push_back(0);
