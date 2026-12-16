@@ -23,45 +23,66 @@
 namespace pagx {
 
 /**
- * Cubic-bezier easing progress with implicit endpoints (0,0) and (1,1). Control points are used as
- * authored: x values outside [0,1] are not clamped, so existing documents keep their original
- * evaluation; y values outside [0,1] express overshoot and the returned value is not clamped.
- * Input progress outside [0,1] returns the curve endpoints.
- */
-double SolveCubicBezierEasing(double p1x, double p1y, double p2x, double p2y, double progress);
-
-/**
  * Physical spring parameters. The damping ratio is c / (2 * sqrt(k * m)) and the natural frequency
  * is sqrt(k / m); no bounce conversion is applied.
  */
 struct SpringParameters {
+  /**
+   * Spring stiffness in force units per unit displacement. Must be positive and finite.
+   */
   double stiffness = 0.0;
+
+  /**
+   * Viscous damping coefficient. Must be non-negative and finite; zero yields an undamped
+   * oscillation.
+   */
   double damping = 0.0;
+
+  /**
+   * Mass of the oscillating body. Must be positive and finite.
+   */
   double mass = 0.0;
 };
 
 /**
- * Physical spring progress at elapsedSeconds from a zero-velocity start. Values beyond the
- * keyframe interval are allowed so callers can keep the tail. Returns std::nullopt when the
- * parameters or time are not finite, or when stiffness/mass are not positive or damping is
- * negative.
+ * Evaluates a physical spring's unit step response at elapsedSeconds from a zero-velocity start.
+ * Values beyond the keyframe interval are allowed so callers can keep the tail. Damping may be
+ * zero for an undamped oscillation.
+ *
+ * @param spring the physical spring parameters; stiffness and mass must be positive and damping
+ *        non-negative.
+ * @param elapsedSeconds elapsed time since the start of the step, in seconds; non-positive values
+ *        return 0.
+ * @return the spring progress, or std::nullopt when the parameters or elapsedSeconds are not
+ *         finite or the parameters are out of range.
  */
 std::optional<double> EvaluatePhysicalSpring(const SpringParameters& spring, double elapsedSeconds);
 
 /**
- * Time spring progress for a normalized interval position in [0,1]. The curve is the physical
+ * Evaluates a time spring over a normalized interval position in [0,1]. The curve is the physical
  * response scaled so its envelope reaches 0.1% of the step at progress 1; the normalization blends
  * smoothly through critical damping so nearby damping ratios stay continuous. The endpoint is
  * exactly 1. The shape depends on the damping ratio only, so the same parameters produce the same
- * progress for intervals of different durations. Returns std::nullopt for invalid parameters;
- * stiffness and mass must be positive and damping must be positive.
+ * progress for intervals of different durations. Damping must be positive: an undamped spring has
+ * no envelope that converges within the interval, so no normalized frequency exists for it.
+ *
+ * @param spring the physical spring parameters; stiffness and mass must be positive and damping
+ *        must be positive.
+ * @param progress normalized interval position. Values <= 0 return 0 and values >= 1 return 1;
+ *        the input must be finite.
+ * @return the spring progress, or std::nullopt for invalid parameters or non-finite progress.
  */
 std::optional<double> EvaluateTimeSpring(const SpringParameters& spring, double progress);
 
 /**
- * Time in seconds after which the spring response envelope reaches 0.1% of the step. Uses the same
- * tolerance and critical transition as EvaluateTimeSpring. Returns std::nullopt for invalid
- * parameters; stiffness and mass must be positive and damping must be positive.
+ * Returns the time in seconds after which the spring response envelope reaches 0.1% of the step.
+ * Uses the same tolerance and critical transition as EvaluateTimeSpring. A valid undamped spring
+ * (damping == 0) never settles and returns positive infinity.
+ *
+ * @param spring the physical spring parameters; stiffness and mass must be positive and damping
+ *        must be non-negative.
+ * @return the settle time in seconds, positive infinity for an undamped spring, or std::nullopt
+ *         for invalid parameters.
  */
 std::optional<double> SpringSettleDurationSeconds(const SpringParameters& spring);
 

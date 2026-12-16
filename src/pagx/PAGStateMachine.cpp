@@ -18,6 +18,7 @@
 
 #include "pagx/PAGStateMachine.h"
 #include <algorithm>
+#include <cmath>
 #include <set>
 #include "base/utils/Log.h"
 #include "base/utils/MathUtil.h"
@@ -54,28 +55,22 @@ const State* FindStateByName(const StateRegion* region, const std::string& name)
   return nullptr;
 }
 
+// Non-positive or non-finite frame rates fall back to 60 fps so the crossfade duration and its
+// easing curve share the same time base.
+float EffectiveTransitionFrameRate(float frameRate) {
+  return frameRate > 0.0f && std::isfinite(frameRate) ? frameRate : 60.0f;
+}
+
 float CurveMix(const StateTransition* transition, float t) {
   if (transition == nullptr) {
     return t;
   }
-  switch (transition->interpolation) {
-    case KeyframeInterpolationType::None:
-    case KeyframeInterpolationType::Hold:
-      return t >= 1.0f ? 1.0f : 0.0f;
-    case KeyframeInterpolationType::Bezier:
-    case KeyframeInterpolationType::Spring: {
-      double durationSeconds =
-          transition->frameRate > 0.0f
-              ? static_cast<double>(transition->duration) / transition->frameRate
-              : 0.0;
-      return static_cast<float>(EvaluateKeyframeInterpolationProgress(
-          transition->interpolation, transition->bezierOut, transition->bezierIn,
-          transition->spring, t, durationSeconds));
-    }
-    case KeyframeInterpolationType::Linear:
-    default:
-      return t;
-  }
+  float frameRate = EffectiveTransitionFrameRate(transition->frameRate);
+  double durationSeconds =
+      static_cast<double>(transition->duration) / static_cast<double>(frameRate);
+  return static_cast<float>(EvaluateKeyframeInterpolationProgress(
+      transition->interpolation, transition->bezierOut, transition->bezierIn, transition->spring,
+      static_cast<double>(t), durationSeconds));
 }
 
 }  // namespace
@@ -365,6 +360,7 @@ void PAGStateMachine::changeState(RegionInstance& ri, const StateTransition* t) 
   ri.currentTimeline = createTimelineForState(ri.currentState);
   ri.transition = t;
   ri.mix = (t->duration <= 0) ? 1.0f : 0.0f;
+  ri.peakIncomingWeight = 0.0f;
   if (ri.mix >= 1.0f) {
     ri.fadingOut.clear();
     ri.transition = nullptr;
@@ -408,7 +404,7 @@ bool PAGStateMachine::advanceMix(RegionInstance& ri, int64_t deltaUs) {
   }
   // The crossfade duration is authored in frames and converted using the transition's own frame
   // rate, so the crossfade speed does not depend on which state animations it connects.
-  float frameRate = ri.transition->frameRate > 0.0f ? ri.transition->frameRate : 60.0f;
+  float frameRate = EffectiveTransitionFrameRate(ri.transition->frameRate);
   int64_t mixDurationUs = FramesToUs(ri.transition->duration, frameRate);
   float previous = ri.mix;
   if (mixDurationUs <= 0) {
@@ -498,13 +494,20 @@ void PAGStateMachine::apply(float smMix) {
   // This is a "new-over-old" model, matching rive's crossfade semantics, not a bidirectional fade.
   for (auto& ri : regions) {
     for (const auto& f : ri.fadingOut) {
-      float weight = clamped * CurveMix(ri.transition, f.mixFrom);
+      float fadeMix = std::clamp(CurveMix(ri.transition, f.mixFrom), 0.0f, 1.0f);
+      float weight = clamped * fadeMix;
       if (weight <= 0.0f || f.timeline == nullptr) {
         continue;
       }
       f.timeline->apply(weight);
     }
-    float weight = clamped * CurveMix(ri.transition, ri.mix);
+    // Spring curves overshoot and ring, so saturate the incoming weight at its high-water mark to
+    // keep the new state from receding and letting the outgoing state bleed back after the peak.
+    float incomingMix = std::clamp(CurveMix(ri.transition, ri.mix), 0.0f, 1.0f);
+    if (incomingMix > ri.peakIncomingWeight) {
+      ri.peakIncomingWeight = incomingMix;
+    }
+    float weight = clamped * ri.peakIncomingWeight;
     if (weight <= 0.0f || ri.currentTimeline == nullptr) {
       continue;
     }

@@ -22,8 +22,11 @@
 #include <cerrno>
 #include <climits>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <unordered_map>
+#include <utility>
 #include "base/utils/Log.h"
 
 namespace pagx {
@@ -397,6 +400,129 @@ bool ParseStrictBool(const std::string& text, bool* outValue) {
     return true;
   }
   return false;
+}
+
+bool ParseExactDecimal(const std::string& text, ExactDecimal* outValue) {
+  if (outValue == nullptr || text.empty()) {
+    return false;
+  }
+  size_t pos = 0;
+  bool negative = false;
+  if (text[pos] == '+' || text[pos] == '-') {
+    negative = text[pos] == '-';
+    ++pos;
+  }
+  std::string integerDigits;
+  std::string fractionDigits;
+  bool seenDigit = false;
+  bool seenDot = false;
+  bool integerNonZero = false;
+  for (; pos < text.size(); ++pos) {
+    const char c = text[pos];
+    if (c >= '0' && c <= '9') {
+      seenDigit = true;
+      if (!seenDot) {
+        if (c != '0' || integerNonZero) {
+          integerNonZero = true;
+          integerDigits.push_back(c);
+        }
+      } else {
+        fractionDigits.push_back(c);
+      }
+    } else if (c == '.' && !seenDot) {
+      seenDot = true;
+    } else {
+      return false;
+    }
+  }
+  if (!seenDigit) {
+    return false;
+  }
+  while (!fractionDigits.empty() && fractionDigits.back() == '0') {
+    fractionDigits.pop_back();
+  }
+  const bool isZero = integerDigits.empty() && fractionDigits.empty();
+  outValue->negative = !isZero && negative;
+  outValue->integerDigits = std::move(integerDigits);
+  outValue->fractionDigits = std::move(fractionDigits);
+  return true;
+}
+
+namespace {
+
+int CompareExactDecimalMagnitude(const ExactDecimal& a, const ExactDecimal& b) {
+  if (a.integerDigits.size() != b.integerDigits.size()) {
+    return a.integerDigits.size() < b.integerDigits.size() ? -1 : 1;
+  }
+  if (a.integerDigits != b.integerDigits) {
+    return a.integerDigits < b.integerDigits ? -1 : 1;
+  }
+  const size_t count = std::max(a.fractionDigits.size(), b.fractionDigits.size());
+  for (size_t i = 0; i < count; ++i) {
+    const char aDigit = i < a.fractionDigits.size() ? a.fractionDigits[i] : '0';
+    const char bDigit = i < b.fractionDigits.size() ? b.fractionDigits[i] : '0';
+    if (aDigit != bDigit) {
+      return aDigit < bDigit ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+ExactDecimal MakeMaxFiniteFloatDecimal() {
+  char buffer[64] = {};
+  snprintf(buffer, sizeof(buffer), "%.0f", static_cast<double>(std::numeric_limits<float>::max()));
+  ExactDecimal value = {};
+  ParseExactDecimal(buffer, &value);
+  return value;
+}
+
+const ExactDecimal& MaxFiniteFloatDecimal() {
+  static const ExactDecimal value = MakeMaxFiniteFloatDecimal();
+  return value;
+}
+
+}  // namespace
+
+int ExactDecimal::CompareTo(const ExactDecimal& other) const {
+  if (IsZero() && other.IsZero()) {
+    return 0;
+  }
+  if (negative != other.negative) {
+    return negative ? -1 : 1;
+  }
+  const int magnitude = CompareExactDecimalMagnitude(*this, other);
+  return negative ? -magnitude : magnitude;
+}
+
+bool ExactDecimal::ToFloat(float* outValue) const {
+  if (outValue == nullptr) {
+    return false;
+  }
+  if (IsZero()) {
+    *outValue = 0.0f;
+    return true;
+  }
+  std::string text;
+  if (negative) {
+    text.push_back('-');
+  }
+  if (integerDigits.empty()) {
+    text.push_back('0');
+  } else {
+    text += integerDigits;
+  }
+  if (!fractionDigits.empty()) {
+    text.push_back('.');
+    text += fractionDigits;
+  }
+  char* endPtr = nullptr;
+  const float value = std::strtof(text.c_str(), &endPtr);
+  if (endPtr != text.c_str() + text.size() || !std::isfinite(value) || value == 0.0f ||
+      CompareExactDecimalMagnitude(*this, MaxFiniteFloatDecimal()) > 0) {
+    return false;
+  }
+  *outValue = value;
+  return true;
 }
 
 Color ParseColor(const std::string& str, bool* outValid) {

@@ -40,13 +40,14 @@ namespace html_animation {
  * timing splits and the sampling grid a composition CSS cannot interpolate requires. Matrix-covered
  * channels are dropped first, so an overridden pose component cannot rebuild the transform behind
  * the matrix. `frameRate` is the owning animation's rate, stored on the result for channel
- * evaluation.
+ * evaluation. `suppressTrailingSpringTailAtEnd` records that a Once timeline freezes at
+ * `samplingLimit` instead of showing a trailing physical spring tail.
  */
 BundleChannelSet CollectBundleChannels(
     PAGXDocument& doc, const DomTargetBundle& bundle,
     const std::unordered_map<const SolidColor*, const Node*>& solidToPainter,
     const std::unordered_map<const Path*, Layer*>& maskPathToLayer, Frame samplingLimit,
-    float frameRate,
+    float frameRate, bool suppressTrailingSpringTailAtEnd,
     const std::unordered_map<const AnimationObject*, const Animation*>& objectOwner);
 
 }  // namespace html_animation

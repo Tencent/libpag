@@ -40,6 +40,7 @@
 #include "pagx/nodes/Text.h"
 #include "pagx/nodes/TextModifier.h"
 #include "pagx/nodes/TrimPath.h"
+#include "pagx/runtime/KeyframeEvaluatorImpl.h"
 
 namespace pagx {
 namespace html_animation {
@@ -97,10 +98,10 @@ std::string EnsureNodeId(TargetResolver& resolver, const Node* node, const char*
 
 namespace {
 
-// The peak copy count a `copies` channel reaches. A Bezier easing may overshoot past both endpoints,
-// so the peak can sit inside a segment: the curve is sampled instead of trusting only the keys, or
-// the DOM runs out of copies mid-playback.
-int MaxRepeaterCopies(const Channel* channel, const Repeater* repeater) {
+// The peak copy count a `copies` channel reaches. A Bezier or spring easing may overshoot past both
+// endpoints, so the peak can sit inside a segment: the curve is sampled instead of trusting only
+// the keys, or the DOM runs out of copies mid-playback.
+int MaxRepeaterCopies(const Channel* channel, const Repeater* repeater, const Animation* anim) {
   float maxCopies = std::isfinite(repeater->copies) ? repeater->copies : 0.0f;
   const auto& copiesKeys = static_cast<const TypedChannel<float>*>(channel)->keyframes;
   for (const auto& key : copiesKeys) {
@@ -128,6 +129,50 @@ int MaxRepeaterCopies(const Channel* channel, const Repeater* repeater) {
       double u = static_cast<double>(sample) / COPIES_SAMPLES;
       double eased = CubicBezierEase(out.x, out.y, in.x, in.y, u);
       auto sampled = static_cast<float>(v0 + (v1 - v0) * eased);
+      if (std::isfinite(sampled)) {
+        maxCopies = std::max(maxCopies, sampled);
+      }
+    }
+  }
+  if (anim == nullptr || copiesKeys.empty() || anim->duration <= 0) {
+    return static_cast<int>(std::ceil(std::max(maxCopies, 0.0f)));
+  }
+  ChannelTimingExtraction extracted = {};
+  ExtractChannelTimesAndEasing(channel, extracted);
+  const Frame duration = anim->duration;
+  const float frameRate =
+      anim->frameRate > 0.0f && std::isfinite(anim->frameRate) ? anim->frameRate : 60.0f;
+  const bool suppressAtEnd = anim->loop == LoopMode::Once;
+  constexpr int MAX_SPRING_SAMPLES = 4096;
+  for (const auto& entry : extracted.springSegments) {
+    const SpringSegmentRange& range = entry.second;
+    const Frame rangeEnd = range.extendToWindowEnd ? duration : std::min(range.end, duration);
+    const Frame start = std::max<Frame>(entry.first, 0);
+    const Frame end = std::min(rangeEnd, duration);
+    if (end < start) {
+      continue;
+    }
+    Frame activeEnd = SpringActiveEndFrame(range, entry.first, end, frameRate);
+    activeEnd = std::clamp(activeEnd, entry.first, end);
+    if (activeEnd < start) {
+      activeEnd = start;
+    }
+    const double span = static_cast<double>(activeEnd - start);
+    int sampleCount = static_cast<int>(std::ceil(span * 4.0));
+    if (sampleCount < 1) {
+      sampleCount = 1;
+    }
+    if (sampleCount > MAX_SPRING_SAMPLES) {
+      sampleCount = MAX_SPRING_SAMPLES;
+    }
+    for (int index = 0; index <= sampleCount; ++index) {
+      const double position =
+          static_cast<double>(start) +
+          span * static_cast<double>(index) / static_cast<double>(sampleCount);
+      const bool includeTail =
+          !(suppressAtEnd && position >= static_cast<double>(duration));
+      const float sampled =
+          EvaluateKeyframeSequence<float>(copiesKeys, position, false, frameRate, includeTail);
       if (std::isfinite(sampled)) {
         maxCopies = std::max(maxCopies, sampled);
       }
@@ -366,7 +411,8 @@ void PrepareMaskTarget(TargetResolver& resolver, const Path* pathNode, Layer* ho
   resolver.ctx.animation.animatedMaskHosts.insert(hostLayer);
 }
 
-void PrepareRepeaterTarget(TargetResolver& resolver, Node* targetNode, const AnimationObject* obj) {
+void PrepareRepeaterTarget(TargetResolver& resolver, Node* targetNode, const AnimationObject* obj,
+                           const Animation* anim) {
   auto nType = targetNode->nodeType();
   if (nType == NodeType::Repeater) {
     auto* repeater = static_cast<Repeater*>(targetNode);
@@ -386,7 +432,7 @@ void PrepareRepeaterTarget(TargetResolver& resolver, Node* targetNode, const Ani
       if (repeaterRole == TargetChannelRole::RepeaterCopies &&
           ch->valueType() == ChannelValueType::Float) {
         auto& slot = resolver.ctx.animation.repeaterMaxCopies[repeater];
-        slot = std::max(slot, MaxRepeaterCopies(ch, repeater));
+        slot = std::max(slot, MaxRepeaterCopies(ch, repeater, anim));
       }
     }
     return;
@@ -394,7 +440,6 @@ void PrepareRepeaterTarget(TargetResolver& resolver, Node* targetNode, const Ani
   if (nType == NodeType::RangeSelector) {
     auto* selector = static_cast<RangeSelector*>(targetNode);
     bool bound = false;
-    bool exact = true;
     for (auto* ch : obj->channels) {
       if (ch == nullptr) {
         continue;
@@ -405,13 +450,12 @@ void PrepareRepeaterTarget(TargetResolver& resolver, Node* targetNode, const Ani
           role == TargetChannelRole::RangeSelectorOffset ||
           role == TargetChannelRole::RangeEaseIn || role == TargetChannelRole::RangeEaseOut ||
           role == TargetChannelRole::RangeWeight) {
-        bound = true;
-        exact = exact && IsLinearOrHoldFloatChannel(ch);
+        bound = bound || ch->valueType() == ChannelValueType::Float;
       }
     }
-    // Eased keys would compose the bezier with the rational factor curve, which one fitted easing
-    // per piece cannot reproduce; such a selector keeps its static pose.
-    if (bound && exact) {
+    // Channel evaluation covers Linear, Hold, Bezier and Spring selector channels; the factor
+    // sampler fits or splits each piece against the evaluated values.
+    if (bound) {
       resolver.ctx.animation.animatedRangeSelectors.insert(selector);
       EnsureNodeId(resolver, selector, "animRS");
     }
@@ -510,7 +554,7 @@ void PrepareAnimationTargets(TargetResolver& resolver,
         PrepareLayerTarget(resolver, targetNode, obj);
       } else if (nType == NodeType::Repeater || nType == NodeType::RangeSelector ||
                  nType == NodeType::TextModifier) {
-        PrepareRepeaterTarget(resolver, targetNode, obj);
+        PrepareRepeaterTarget(resolver, targetNode, obj, anim);
       } else if (nType == NodeType::Text) {
         PrepareTextTarget(resolver, targetNode, obj);
       } else if (nType == NodeType::Path) {

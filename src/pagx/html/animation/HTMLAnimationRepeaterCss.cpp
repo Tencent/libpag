@@ -39,19 +39,19 @@ namespace {
 // Every Repeater channel of this bundle evaluated at `t`, on top of the authored pose.
 RepeaterValues EvaluateRepeaterValues(const BundleChannelSet& chSet, Frame t, const Repeater* rep) {
   RepeaterValues values = RepeaterValuesFrom(rep);
-  values.rotation = EvalFloatChannel(chSet.repeaterRotationCh, t, rep->rotation, chSet.frameRate);
+  values.rotation = EvalFloatChannel(chSet, chSet.repeaterRotationCh, t, rep->rotation);
   values.startAlpha =
-      EvalFloatChannel(chSet.repeaterStartAlphaCh, t, rep->startAlpha, chSet.frameRate);
-  values.endAlpha = EvalFloatChannel(chSet.repeaterEndAlphaCh, t, rep->endAlpha, chSet.frameRate);
-  values.offset = EvalFloatChannel(chSet.repeaterOffsetCh, t, rep->offset, chSet.frameRate);
+      EvalFloatChannel(chSet, chSet.repeaterStartAlphaCh, t, rep->startAlpha);
+  values.endAlpha = EvalFloatChannel(chSet, chSet.repeaterEndAlphaCh, t, rep->endAlpha);
+  values.offset = EvalFloatChannel(chSet, chSet.repeaterOffsetCh, t, rep->offset);
   values.positionX =
-      EvalFloatChannel(chSet.repeaterPositionXCh, t, rep->position.x, chSet.frameRate);
+      EvalFloatChannel(chSet, chSet.repeaterPositionXCh, t, rep->position.x);
   values.positionY =
-      EvalFloatChannel(chSet.repeaterPositionYCh, t, rep->position.y, chSet.frameRate);
-  values.scaleX = EvalFloatChannel(chSet.repeaterScaleXCh, t, rep->scale.x, chSet.frameRate);
-  values.scaleY = EvalFloatChannel(chSet.repeaterScaleYCh, t, rep->scale.y, chSet.frameRate);
-  values.anchorX = EvalFloatChannel(chSet.repeaterAnchorXCh, t, rep->anchor.x, chSet.frameRate);
-  values.anchorY = EvalFloatChannel(chSet.repeaterAnchorYCh, t, rep->anchor.y, chSet.frameRate);
+      EvalFloatChannel(chSet, chSet.repeaterPositionYCh, t, rep->position.y);
+  values.scaleX = EvalFloatChannel(chSet, chSet.repeaterScaleXCh, t, rep->scale.x);
+  values.scaleY = EvalFloatChannel(chSet, chSet.repeaterScaleYCh, t, rep->scale.y);
+  values.anchorX = EvalFloatChannel(chSet, chSet.repeaterAnchorXCh, t, rep->anchor.x);
+  values.anchorY = EvalFloatChannel(chSet, chSet.repeaterAnchorYCh, t, rep->anchor.y);
   return values;
 }
 
@@ -67,7 +67,7 @@ struct CopyCoverage {
 CopyCoverage ResolveCopyIndexAndCoverage(const BundleChannelSet& chSet, Frame t,
                                          const Repeater* rep) {
   CopyCoverage coverage = {};
-  float copiesValue = EvalFloatChannel(chSet.repeaterCopiesCh, t, rep->copies, chSet.frameRate);
+  float copiesValue = EvalFloatChannel(chSet, chSet.repeaterCopiesCh, t, rep->copies);
   // A non-finite key would make the copy count meaningless (and the cast undefined); the static
   // path already treats such an authored value as "no copies", so the frame does the same.
   copiesValue = std::isfinite(copiesValue) ? std::max(copiesValue, 0.0f) : 0.0f;

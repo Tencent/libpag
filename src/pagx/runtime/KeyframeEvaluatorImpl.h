@@ -228,7 +228,7 @@ static bool ResolveTrailingPhysicalSpring(const std::vector<Keyframe<T>>& keyfra
   }
   const Keyframe<T>& last = keyframes.back();
   const Keyframe<T>& previous = keyframes[keyframes.size() - 2];
-  if (previous.interpolation != KeyframeInterpolationType::Spring ||
+  if (previous.interpolation != KeyframeInterpolationType::Spring || !previous.spring.valid ||
       previous.spring.model != SpringEasingModel::PhysicalV1) {
     return false;
   }
@@ -255,6 +255,52 @@ static bool ResolveTrailingPhysicalSpring(const std::vector<Keyframe<T>>& keyfra
   return true;
 }
 
+// Result of locating framePosition in a keyframe sequence. blend is false when the caller should
+// return left->value directly (boundary clamp, Hold/None, or zero-span segment); otherwise
+// left..right are mixed by fraction.
+template <typename T>
+struct ResolvedSequencePosition {
+  const Keyframe<T>* left = nullptr;
+  const Keyframe<T>* right = nullptr;
+  double fraction = 0.0;
+  bool blend = false;
+};
+
+// Shared position resolution for keyframe sequences: clamp-to-end boundaries, the trailing
+// physical spring tail for continuous types, and segment easing. Callers only blend or sanitize
+// the resolved values. A NaN framePosition behaves like the start clamp.
+template <typename T>
+ResolvedSequencePosition<T> ResolveSequencePosition(const std::vector<Keyframe<T>>& keyframes,
+                                                    double framePosition, float frameRate,
+                                                    bool includeTrailingSpringTail) {
+  ResolvedSequencePosition<T> result = {};
+  if (keyframes.empty()) {
+    return result;
+  }
+  if (!(framePosition > static_cast<double>(keyframes.front().time))) {
+    result.left = &keyframes.front();
+    return result;
+  }
+  if (framePosition >= static_cast<double>(keyframes.back().time)) {
+    if constexpr (IsContinuousKeyframeValue<T>::value) {
+      if (includeTrailingSpringTail &&
+          ResolveTrailingPhysicalSpring(keyframes, framePosition, frameRate, &result.left,
+                                        &result.right, &result.fraction)) {
+        result.blend = true;
+        return result;
+      }
+    }
+    result.left = &keyframes.back();
+    return result;
+  }
+  if (!ResolveKeyframeSegment(keyframes, framePosition, frameRate, &result.left, &result.right,
+                              &result.fraction)) {
+    return result;
+  }
+  result.blend = true;
+  return result;
+}
+
 // Evaluates a Hold/None/Linear/Bezier/Spring-segmented keyframe sequence at the given continuous
 // frame position. Boundary policy is clamp-to-end: positions outside [keyframes.front().time,
 // keyframes.back().time] return the boundary value.
@@ -272,30 +318,13 @@ T EvaluateKeyframeSequence(const std::vector<Keyframe<T>>& keyframes, double fra
   if (keyframes.empty()) {
     return T{};
   }
-  if (framePosition <= static_cast<double>(keyframes.front().time)) {
-    return keyframes.front().value;
+  auto resolved =
+      ResolveSequencePosition(keyframes, framePosition, frameRate, includeTrailingSpringTail);
+  if (!resolved.blend) {
+    return resolved.left->value;
   }
-  if (framePosition >= static_cast<double>(keyframes.back().time)) {
-    if constexpr (IsContinuousKeyframeValue<T>::value) {
-      const Keyframe<T>* left = nullptr;
-      const Keyframe<T>* right = nullptr;
-      double progress = 0.0;
-      if (includeTrailingSpringTail &&
-          ResolveTrailingPhysicalSpring(keyframes, framePosition, frameRate, &left, &right,
-                                        &progress)) {
-        return LerpKeyframeValueWithMode<T>(left->value, right->value, progress,
-                                            pivotInterpolation);
-      }
-    }
-    return keyframes.back().value;
-  }
-  const Keyframe<T>* left = nullptr;
-  const Keyframe<T>* right = nullptr;
-  double fraction = 0.0;
-  if (!ResolveKeyframeSegment(keyframes, framePosition, frameRate, &left, &right, &fraction)) {
-    return left->value;
-  }
-  return LerpKeyframeValueWithMode<T>(left->value, right->value, fraction, pivotInterpolation);
+  return LerpKeyframeValueWithMode<T>(resolved.left->value, resolved.right->value,
+                                      resolved.fraction, pivotInterpolation);
 }
 
 // Evaluates a perspective distance sequence. Segment selection, easing and the clamp-to-end
@@ -311,28 +340,13 @@ inline float EvaluatePerspectiveSequence(const std::vector<Keyframe<float>>& key
   if (keyframes.empty()) {
     return 0.0f;
   }
-  if (framePosition <= static_cast<double>(keyframes.front().time)) {
-    return SanitizePerspectiveDistance(keyframes.front().value);
+  auto resolved =
+      ResolveSequencePosition(keyframes, framePosition, frameRate, includeTrailingSpringTail);
+  if (!resolved.blend) {
+    return SanitizePerspectiveDistance(resolved.left->value);
   }
-  if (framePosition >= static_cast<double>(keyframes.back().time)) {
-    if (includeTrailingSpringTail) {
-      const Keyframe<float>* left = nullptr;
-      const Keyframe<float>* right = nullptr;
-      double progress = 0.0;
-      if (ResolveTrailingPhysicalSpring(keyframes, framePosition, frameRate, &left, &right,
-                                        &progress)) {
-        return MixPerspectiveDistance(left->value, right->value, static_cast<float>(progress));
-      }
-    }
-    return SanitizePerspectiveDistance(keyframes.back().value);
-  }
-  const Keyframe<float>* left = nullptr;
-  const Keyframe<float>* right = nullptr;
-  double fraction = 0.0;
-  if (!ResolveKeyframeSegment(keyframes, framePosition, frameRate, &left, &right, &fraction)) {
-    return SanitizePerspectiveDistance(left->value);
-  }
-  return MixPerspectiveDistance(left->value, right->value, static_cast<float>(fraction));
+  return MixPerspectiveDistance(resolved.left->value, resolved.right->value,
+                                static_cast<float>(resolved.fraction));
 }
 
 }  // namespace pagx

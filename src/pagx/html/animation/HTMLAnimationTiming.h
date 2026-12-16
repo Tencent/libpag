@@ -18,6 +18,8 @@
 
 #pragma once
 
+#include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -25,6 +27,7 @@
 #include "base/utils/MathUtil.h"
 #include "pagx/nodes/Keyframe.h"
 #include "pagx/runtime/BezierEasing.h"
+#include "pagx/runtime/KeyframeEvaluator.h"
 #include "pagx/types/Color.h"
 #include "pagx/types/Matrix.h"
 #include "pagx/types/Matrix3D.h"
@@ -111,6 +114,9 @@ struct SpringSegmentRange {
   // A physical spring on the last key segment keeps oscillating past the last keyframe until the
   // playable window ends, so its samples run to windowEnd.
   bool extendToWindowEnd = false;
+  // Time in seconds for a physical spring to settle within the runtime tolerance. Zero bounds the
+  // segment by its keys and positive infinity means the spring never settles.
+  double settleSeconds = 0.0;
 };
 
 bool IsHoldInterpolation(KeyframeInterpolationType type);
@@ -125,6 +131,11 @@ SegmentEasing SegmentEasingBetween(const Keyframe<T>& key, const Keyframe<T>& ne
   // `steps(1, end)` and freeze it.
   seg.type =
       IsHoldInterpolation(key.interpolation) ? KeyframeInterpolationType::Hold : key.interpolation;
+  if (seg.type == KeyframeInterpolationType::Spring && !key.spring.valid) {
+    // A spring declaration that failed validation plays as clamped linear, so no consumer may
+    // sample or mark it as a spring.
+    seg.type = KeyframeInterpolationType::Linear;
+  }
   if (seg.type == KeyframeInterpolationType::Bezier) {
     // The segment's handles are the left key's `out` and the right key's `in`, exactly as the
     // runtime reads them. Borrowing the left key's `in` (which belongs to the previous segment)
@@ -158,53 +169,71 @@ struct BundleChannelSet;
 // gets it too - it used to return early and lose the hold, so a held value played as a ramp.
 void AppendStopTimingFunction(const BundleChannelSet& chSet, Frame t, std::string& decls);
 
-void ExtractChannelTimesAndEasing(const Channel* ch, std::set<Frame>& timesOut,
-                                  std::unordered_map<Frame, SegmentEasing>& easingOut,
-                                  std::set<Frame>& mixedOut, std::set<Frame>& holdPinOut,
-                                  std::unordered_map<Frame, std::set<Frame>>& holdEndsByStart,
-                                  std::unordered_map<Frame, Frame>& segmentEndOut,
-                                  std::unordered_map<Frame, SpringSegmentRange>& springSegmentsOut);
+// Timing data extracted from one channel. Kept as one structure so extraction and accumulation
+// pass a single value instead of seven parallel outputs.
+struct ChannelTimingExtraction {
+  std::set<Frame> times = {};
+  std::unordered_map<Frame, SegmentEasing> easings = {};
+  std::set<Frame> mixed = {};
+  std::set<Frame> holdPins = {};
+  std::unordered_map<Frame, std::set<Frame>> holdEndsByStart = {};
+  std::unordered_map<Frame, Frame> segmentEnds = {};
+  std::map<Frame, SpringSegmentRange> springSegments = {};
+};
+
+// Merges one spring range into the ordered map at `start`: the later end, the OR of
+// extendToWindowEnd and the longer settle time win.
+void MergeSpringSegmentRange(std::map<Frame, SpringSegmentRange>& target, Frame start,
+                             const SpringSegmentRange& range);
+
+// Last frame at which a spring segment still responds inside [startKey, end]. A trailing physical
+// spring is cut at its settle time; a non-finite settle time or a non-trailing range keeps `end`.
+Frame SpringActiveEndFrame(const SpringSegmentRange& range, Frame startKey, Frame end,
+                           float frameRate);
+
+void ExtractChannelTimesAndEasing(const Channel* ch, ChannelTimingExtraction& out);
 
 // y of the cubic-bezier(x1, y1, x2, y2) timing function at progress x.
 double CubicBezierEase(double x1, double y1, double x2, double y2, double x);
 
 /**
- * True when every key of a float channel interpolates linearly or holds, so the channel's value is
- * linear in time between its keys.
- */
-bool IsLinearOrHoldFloatChannel(const Channel* ch);
-
-/**
- * True when a float channel has a spring-interpolated segment.
+ * True when a float channel has a valid spring-interpolated segment.
  */
 bool ChannelHasSpringSegment(const Channel* ch);
 
-int EvalIntChannel(const Channel* ch, Frame frame, int fallback, float frameRate);
+// True when a channel evaluation at `frame` must suppress a trailing physical spring tail: a Once
+// rule freezes on its last key at its window end instead of showing the tail.
+bool ShouldSuppressTrailingSpringTail(const BundleChannelSet& chSet, double frame);
 
-bool EvalBoolChannel(const Channel* ch, Frame frame, bool fallback, float frameRate);
+int EvalIntChannel(const BundleChannelSet& chSet, const Channel* ch, Frame frame, int fallback);
 
-float EvalFloatChannel(const Channel* ch, Frame frame, float fallback, float frameRate);
+bool EvalBoolChannel(const BundleChannelSet& chSet, const Channel* ch, Frame frame, bool fallback);
 
-std::string EvalStringChannel(const Channel* ch, Frame frame, const std::string& fallback,
-                              float frameRate);
+float EvalFloatChannel(const BundleChannelSet& chSet, const Channel* ch, Frame frame,
+                       float fallback);
 
-Color EvalColorChannel(const Channel* ch, Frame frame, const Color& fallback, float frameRate);
+std::string EvalStringChannel(const BundleChannelSet& chSet, const Channel* ch, Frame frame,
+                              const std::string& fallback);
 
-Matrix EvalMatrixChannel(const Channel* ch, Frame frame, const Matrix& fallback, float frameRate);
+Color EvalColorChannel(const BundleChannelSet& chSet, const Channel* ch, Frame frame,
+                       const Color& fallback);
 
-Matrix3D EvalMatrix3DChannel(const Channel* ch, Frame frame, const Matrix3D& fallback,
-                             float frameRate);
+Matrix EvalMatrixChannel(const BundleChannelSet& chSet, const Channel* ch, Frame frame,
+                         const Matrix& fallback);
+
+Matrix3D EvalMatrix3DChannel(const BundleChannelSet& chSet, const Channel* ch, Frame frame,
+                             const Matrix3D& fallback);
 
 void AddBoundedSample(std::set<Frame>& times, Frame t, Frame limit);
 
 // Adds the stop frames that sample every spring segment of `chSet` inside [windowStart, windowEnd].
-// A segment is sampled every frame, or uniformly downsampled when its span exceeds the per-segment
-// budget, and clamping keeps every stop inside the window.
+// The ordered segments share the stop budget deterministically, a trailing physical spring is
+// sampled every frame until it settles, and clamping keeps every stop inside the window.
 void AddSpringSampleStops(const BundleChannelSet& chSet, Frame windowStart, Frame windowEnd,
                           std::set<Frame>& times, bool* outSampled);
 
-std::vector<Frame> ValueCrossingFrames(const Channel* channel, double v0, double v1, Frame t0,
-                                       Frame t1, Frame limit, float frameRate);
+std::vector<Frame> ValueCrossingFrames(const BundleChannelSet& chSet, const Channel* channel,
+                                       double v0, double v1, Frame t0, Frame t1, Frame limit);
 
 Frame PausedPoseFrame(const BundleTimingInfo& timing);
 

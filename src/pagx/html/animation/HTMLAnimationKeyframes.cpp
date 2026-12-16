@@ -51,7 +51,7 @@ void AppendDiscreteCssAtFrame(const DomTargetBundle& bundle, const BundleChannel
     // key); a paused mount holds its frame, so that override must not outrank it.
     float a = (alphaOverride != nullptr && chSet.pausedFrame < 0)
                   ? *alphaOverride
-                  : EvalFloatChannel(chSet.alphaCh, t, 1.0f, chSet.frameRate);
+                  : EvalFloatChannel(chSet, chSet.alphaCh, t, 1.0f);
     if (!chSet.fadeVarName.empty()) {
       // The paints read only the fading layers' variables, so the stop publishes this frame's
       // absolute alpha. A ratio against the authored value would divide by zero on a layer that
@@ -64,16 +64,15 @@ void AppendDiscreteCssAtFrame(const DomTargetBundle& bundle, const BundleChannel
   if (chSet.blendModeCh != nullptr && bundle.primaryHost != nullptr &&
       bundle.primaryHost->nodeType() == NodeType::Layer) {
     auto* host = static_cast<const Layer*>(bundle.primaryHost);
-    auto mode = static_cast<BlendMode>(
-        EvalIntChannel(chSet.blendModeCh, t, static_cast<int>(host->blendMode), chSet.frameRate));
+    auto mode = static_cast<BlendMode>(EvalIntChannel(chSet, chSet.blendModeCh, t,
+                                                      static_cast<int>(host->blendMode)));
     auto css = BlendModeToMixBlendMode(mode);
     AppendCssDecl(decls, "mix-blend-mode", css != nullptr ? css : "normal");
   }
   if (wantsStepped && chSet.visibleCh != nullptr && bundle.primaryHost != nullptr &&
       bundle.primaryHost->nodeType() == NodeType::Layer) {
-    bool visible =
-        EvalBoolChannel(chSet.visibleCh, t, static_cast<const Layer*>(bundle.primaryHost)->visible,
-                        chSet.frameRate);
+    bool visible = EvalBoolChannel(chSet, chSet.visibleCh, t,
+                                   static_cast<const Layer*>(bundle.primaryHost)->visible);
     AppendCssDecl(decls, "visibility", visible ? "visible" : "hidden");
   }
 }
@@ -85,15 +84,15 @@ void AppendTrimCssAtFrame(const BundleChannelSet& chSet, Frame t, std::string& d
     return;
   }
   // The visible run is [start, end]; pathLength="1" keeps both in path fractions.
-  float start = EvalFloatChannel(chSet.trimStartCh, t, chSet.trimTarget->start, chSet.frameRate);
-  float end = EvalFloatChannel(chSet.trimEndCh, t, chSet.trimTarget->end, chSet.frameRate);
+  float start = EvalFloatChannel(chSet, chSet.trimStartCh, t, chSet.trimTarget->start);
+  float end = EvalFloatChannel(chSet, chSet.trimEndCh, t, chSet.trimTarget->end);
   float visibleLength = std::clamp(end - start, 0.0f, 1.0f);
   AppendCssDecl(decls, "stroke-dasharray",
                 CssFloatToString(visibleLength) + " " + CssFloatToString(1.0f - visibleLength));
   // The dash pattern starts at the path origin, so the shift places the visible run at `start`.
   // `offset` slides the whole run along the path and is authored in degrees (360 = one lap).
   float offsetFrac =
-      EvalFloatChannel(chSet.trimOffsetCh, t, chSet.trimTarget->offset, chSet.frameRate) / 360.0f;
+      EvalFloatChannel(chSet, chSet.trimOffsetCh, t, chSet.trimTarget->offset) / 360.0f;
   if (chSet.trimStartCh != nullptr || chSet.trimOffsetCh != nullptr || !FloatNearlyZero(start) ||
       !FloatNearlyZero(offsetFrac)) {
     AppendCssDecl(decls, "stroke-dashoffset", CssFloatToString(-(start + offsetFrac)));
@@ -109,7 +108,7 @@ void AppendPointPathCssAtFrame(const DomTargetBundle& bundle, const BundleChanne
     return;
   }
   std::string dStr = RebuildAnimatedPathSVGString(chSet.pointPath, chSet.pointX, chSet.pointY, t,
-                                                  chSet.frameRate, PathRebuildMatrix(chSet));
+                                                  chSet, PathRebuildMatrix(chSet));
   // A contour mask is an outline the host clips to, so its moving geometry becomes a clip path.
   // Any other Path is painted geometry: the runtime moves the shape itself, so the frame rewrites
   // `d` and leaves the element's own clip alone.

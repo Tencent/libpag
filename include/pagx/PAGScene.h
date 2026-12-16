@@ -265,9 +265,11 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
 
   void onOutputViewChanged();
 
-  // Marks every instantiated timeline's resolved target cache stale so its next apply() re-resolves
-  // against the current animation objects and channels. Playback clocks and pause state are kept.
   void markTimelineTargetsDirty();
+
+  void refreshRuntimeTree(const std::vector<Node*>& dirtyNodes);
+  void resetTimelinesForStructureChange();
+  void reapplyTimelinesForDirtyNodes(const std::vector<Node*>& dirtyNodes);
 
   // Dispatch target for PAGXDocument::notifyChange when <Image> resource nodes change (e.g. host
   // loadFileData). Re-decodes any ViewModel image value built from a changed Image node, unless the

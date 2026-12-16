@@ -36,10 +36,13 @@ struct RangeValues {
 };
 
 /**
- * Value of a linear / hold float channel at a fractional frame. A glyph's factor crosses the
- * selector edges between keys, so its stops do not land on whole frames.
+ * Value of a float channel at a fractional frame position, evaluated through the runtime
+ * keyframe sequence so Linear, Hold, Bezier and Spring interpolation (with the bundle's frame
+ * rate and trailing-spring policy) all match the runtime. A glyph's factor crosses the selector
+ * edges between keys, so its stops do not land on whole frames.
  */
-double EvalLinearFloatAt(const Channel* ch, double t, double fallback);
+double EvalChannelFloatAt(const BundleChannelSet& chSet, const Channel* ch, double t,
+                          double fallback);
 
 inline constexpr int RANGE_GLYPH_EDGE_COUNT = 7;
 

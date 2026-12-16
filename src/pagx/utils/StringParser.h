@@ -241,6 +241,52 @@ bool ParseStrictFloat(const std::string& text, float* outValue);
 bool ParseStrictInt(const std::string& text, int* outValue, bool* outOfRange = nullptr);
 bool ParseStrictBool(const std::string& text, bool* outValue);
 
+//==============================================================================
+// Exact decimal
+//==============================================================================
+
+/**
+ * ExactDecimal holds a normalized base-10 value parsed by ParseExactDecimal. Digits are stored
+ * without leading integer zeros or trailing fractional zeros, and zero is always non-negative with
+ * both digit strings empty, so comparisons never round through float or long double.
+ */
+struct ExactDecimal {
+  bool negative = false;
+  std::string integerDigits = {};
+  std::string fractionDigits = {};
+
+  bool IsZero() const {
+    return integerDigits.empty() && fractionDigits.empty();
+  }
+
+  /**
+   * Returns -1 when negative, 0 when zero and 1 when positive.
+   */
+  int CompareToZero() const {
+    if (IsZero()) {
+      return 0;
+    }
+    return negative ? -1 : 1;
+  }
+
+  /**
+   * Compares two exact decimals, returning -1, 0 or 1.
+   */
+  int CompareTo(const ExactDecimal& other) const;
+
+  /**
+   * Converts to float. Returns false when the value overflows or a non-zero value underflows to
+   * zero; subnormal results are preserved. Zero converts to 0.
+   */
+  bool ToFloat(float* outValue) const;
+};
+
+/**
+ * Parses a strict base-10 decimal with an optional sign, an optional decimal point and at least
+ * one digit. Exponent notation, hexadecimal floats and surrounding whitespace are rejected.
+ */
+bool ParseExactDecimal(const std::string& text, ExactDecimal* outValue);
+
 /**
  * Parses a PAGX color attribute string into a Color. Accepts the three formats permitted by the
  * PAGX schema: hex (`#RGB`, `#RRGGBB`, `#RRGGBBAA`, sRGB), functional sRGB (`srgb(r, g, b[, a])`),

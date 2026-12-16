@@ -36,13 +36,14 @@ struct DomTargetBundle;
 
 /**
  * Rebuilds a Path's SVG `d` with its animated point channels applied at `frame`, then baked through
- * `transform`. `transform` is the mask matrix composed with the flattened Group's, which is why the
- * path's own placement (`maskMatrix * pathLocal`) is applied inside this function.
+ * `transform`. `chSet` supplies the frame rate and trailing-spring policy for channel evaluation.
+ * `transform` is the mask matrix composed with the flattened Group's, which is why the path's own
+ * placement (`maskMatrix * pathLocal`) is applied inside this function.
  */
 std::string RebuildAnimatedPathSVGString(const Path* pathNode,
                                          const std::unordered_map<size_t, const Channel*>& xChs,
                                          const std::unordered_map<size_t, const Channel*>& yChs,
-                                         Frame frame, float frameRate,
+                                         Frame frame, const BundleChannelSet& chSet,
                                          const Matrix& transform = {});
 
 /**

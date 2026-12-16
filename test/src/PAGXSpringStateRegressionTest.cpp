@@ -16,10 +16,13 @@
 //
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
+#include <algorithm>
+#include <cmath>
 #include <string>
 #include "base/PAGTest.h"
 #include "pagx/PAGAnimation.h"
 #include "pagx/PAGScene.h"
+#include "pagx/PAGStateMachine.h"
 #include "pagx/PAGSurface.h"
 #include "pagx/PAGViewModel.h"
 #include "pagx/PAGViewModelValueColor.h"
@@ -43,6 +46,7 @@
 #include "pagx/nodes/TransitionCondition.h"
 #include "pagx/nodes/ViewModel.h"
 #include "pagx/nodes/ViewModelProperty.h"
+#include "pagx/runtime/EasingMath.h"
 #include "pagx/utils/ColorSpaceUtils.h"
 #include "renderer/LayerBuilder.h"
 #include "tgfx/layers/Layer.h"
@@ -208,7 +212,7 @@ PAGX_TEST(PAGXSpringStateRegressionTest, BezierPartialMixAlphaKeepsOvershoot) {
   ASSERT_NE(timeline, nullptr);
   auto tgfxLayer = scene->mutableBinding()->get<tgfx::Layer>(layer);
   ASSERT_NE(tgfxLayer, nullptr);
-  auto evaluated = std::get<float>(channel->evaluateAt(int64_t{500000}, 60.0f));
+  auto evaluated = std::get<float>(channel->evaluateAtTime(int64_t{500000}, 60.0f));
   EXPECT_NEAR(evaluated, 1.25f, 1.0e-5f);
 
   tgfxLayer->setAlpha(0.2f);
@@ -250,7 +254,7 @@ PAGX_TEST(PAGXSpringStateRegressionTest, SpringAlphaOvershootClampsToUnitRange) 
   ASSERT_NE(timeline, nullptr);
   auto tgfxLayer = scene->mutableBinding()->get<tgfx::Layer>(layer);
   ASSERT_NE(tgfxLayer, nullptr);
-  auto evaluated = std::get<float>(channel->evaluateAt(int64_t{273000}, 60.0f));
+  auto evaluated = std::get<float>(channel->evaluateAtTime(int64_t{273000}, 60.0f));
   ASSERT_GT(evaluated, 1.0f);
 
   timeline->setCurrentTime(273000);
@@ -301,7 +305,7 @@ PAGX_TEST(PAGXSpringStateRegressionTest, SpringInnerRadiusOvershootClampsToNonNe
   ASSERT_NE(timeline, nullptr);
   auto tgfxStar = scene->mutableBinding()->get<tgfx::Polystar>(star);
   ASSERT_NE(tgfxStar, nullptr);
-  auto evaluated = std::get<float>(channel->evaluateAt(int64_t{273000}, 60.0f));
+  auto evaluated = std::get<float>(channel->evaluateAtTime(int64_t{273000}, 60.0f));
   ASSERT_LT(evaluated, 0.0f);
 
   timeline->setCurrentTime(273000);
@@ -371,6 +375,158 @@ PAGX_TEST(PAGXSpringStateRegressionTest, DisplayP3ColorSkipsPreClampInTwoWayBind
   EXPECT_EQ(vmColor->value().colorSpace, pagx::ColorSpace::DisplayP3);
   EXPECT_FLOAT_EQ(vmColor->value().red, 1.2f);
   EXPECT_NEAR(solid->color().red, expected.red, 1.0e-5f);
+}
+#endif
+
+#ifdef PAG_TEST_ACCESS_PRIVATE
+static void AddHoldAlphaAnimation(pagx::PAGXDocument* doc, const std::string& id, float alpha) {
+  auto* animation = doc->makeNode<pagx::Animation>(id);
+  animation->duration = 60;
+  animation->frameRate = 60.0f;
+  doc->animations.push_back(animation);
+  auto* object = doc->makeNode<pagx::AnimationObject>();
+  object->target = "L";
+  animation->objects.push_back(object);
+  auto* channel = doc->makeNode<pagx::TypedChannel<float>>();
+  channel->name = "alpha";
+  channel->keyframes.push_back({0, alpha, pagx::KeyframeInterpolationType::Hold, {}, {}});
+  object->channels.push_back(channel);
+}
+
+struct SpringTransitionFixture {
+  std::shared_ptr<pagx::PAGXDocument> doc = nullptr;
+  std::shared_ptr<pagx::PAGScene> scene = nullptr;
+  std::shared_ptr<pagx::PAGStateMachine> timeline = nullptr;
+  std::shared_ptr<tgfx::Layer> layerView = nullptr;
+};
+
+static SpringTransitionFixture MakeSpringTransitionFixture(float frameRate,
+                                                           pagx::Frame duration,
+                                                           const pagx::SpringEasing& spring) {
+  SpringTransitionFixture fixture = {};
+  fixture.doc = pagx::PAGXDocument::Make(100, 100);
+  auto* layer = fixture.doc->makeNode<pagx::Layer>("L");
+  layer->width = 50;
+  layer->height = 50;
+  fixture.doc->layers.push_back(layer);
+  AddHoldAlphaAnimation(fixture.doc.get(), "idleAnim", 0.0f);
+  AddHoldAlphaAnimation(fixture.doc.get(), "activeAnim", 1.0f);
+
+  auto* sm = fixture.doc->makeNode<pagx::StateMachine>("sm");
+  fixture.doc->animations.push_back(sm);
+  auto* input = fixture.doc->makeNode<pagx::StateMachineInput>();
+  input->name = "go";
+  input->type = pagx::StateMachineInputType::Bool;
+  input->defaultBool = false;
+  sm->inputs.push_back(input);
+  auto* region = fixture.doc->makeNode<pagx::StateRegion>();
+  region->name = "main";
+  region->initialState = "idle";
+  auto* idle = fixture.doc->makeNode<pagx::AnimationState>();
+  idle->name = "idle";
+  idle->animationId = "idleAnim";
+  region->states.push_back(idle);
+  auto* active = fixture.doc->makeNode<pagx::AnimationState>();
+  active->name = "active";
+  active->animationId = "activeAnim";
+  region->states.push_back(active);
+  auto* transition = fixture.doc->makeNode<pagx::StateTransition>();
+  transition->from = "idle";
+  transition->to = "active";
+  transition->duration = duration;
+  transition->frameRate = frameRate;
+  transition->interpolation = pagx::KeyframeInterpolationType::Spring;
+  transition->spring = spring;
+  auto* condition = fixture.doc->makeNode<pagx::TransitionCondition>();
+  condition->inputName = "go";
+  condition->op = pagx::TransitionConditionOp::Equal;
+  condition->valueBool = true;
+  transition->conditions.push_back(condition);
+  region->transitions.push_back(transition);
+  sm->regions.push_back(region);
+
+  fixture.scene = pagx::PAGScene::Make(fixture.doc);
+  if (fixture.scene == nullptr) {
+    return fixture;
+  }
+  fixture.timeline = fixture.scene->getStateMachineTimeline("sm");
+  fixture.layerView = fixture.scene->mutableBinding()->get<tgfx::Layer>(layer);
+  return fixture;
+}
+#endif
+
+/**
+ * Test case: a spring state-machine transition applies a monotonic incoming weight that saturates
+ * at its high-water mark instead of receding when the spring rings back.
+ */
+#ifdef PAG_TEST_ACCESS_PRIVATE
+PAGX_TEST(PAGXSpringStateRegressionTest, SpringTransitionWeightIsMonotonicAndSaturates) {
+  pagx::SpringEasing spring = {};
+  spring.model = pagx::SpringEasingModel::NormalizedV1;
+  spring.bounce = 0.5f;
+  auto fixture = MakeSpringTransitionFixture(60.0f, 60, spring);
+  ASSERT_NE(fixture.scene, nullptr);
+  ASSERT_NE(fixture.timeline, nullptr);
+  ASSERT_NE(fixture.layerView, nullptr);
+
+  ASSERT_TRUE(fixture.timeline->setBool("go", true));
+  fixture.timeline->advance(0);
+  fixture.timeline->apply(1.0f);
+  EXPECT_FLOAT_EQ(fixture.layerView->alpha(), 0.0f);
+
+  float previous = 0.0f;
+  bool reachedTarget = false;
+  for (int i = 0; i < 50; ++i) {
+    fixture.timeline->advance(20'000);
+    fixture.timeline->apply(1.0f);
+    const float alpha = fixture.layerView->alpha();
+    EXPECT_GE(alpha, previous - 1.0e-4f) << i;
+    if (alpha >= 1.0f - 1.0e-4f) {
+      reachedTarget = true;
+    }
+    if (reachedTarget) {
+      EXPECT_GE(alpha, 1.0f - 1.0e-4f) << i;
+    }
+    previous = alpha;
+  }
+  EXPECT_TRUE(reachedTarget);
+  EXPECT_NEAR(fixture.layerView->alpha(), 1.0f, 1.0e-4f);
+}
+#endif
+
+/**
+ * Test case: a non-positive transition frame rate falls back to 60 fps for both the mix mapping
+ * and the physical spring time base.
+ */
+#ifdef PAG_TEST_ACCESS_PRIVATE
+PAGX_TEST(PAGXSpringStateRegressionTest, SpringTransitionNonPositiveFrameRateUses60Fps) {
+  pagx::SpringEasing spring = {};
+  spring.model = pagx::SpringEasingModel::PhysicalV1;
+  spring.stiffness = 100.0f;
+  spring.damping = 20.0f;
+  spring.mass = 1.0f;
+  const float rates[] = {0.0f, -30.0f, 60.0f};
+  float alphas[3] = {0.0f, 0.0f, 0.0f};
+  for (size_t i = 0; i < 3; ++i) {
+    auto fixture = MakeSpringTransitionFixture(rates[i], 30, spring);
+    ASSERT_NE(fixture.scene, nullptr) << rates[i];
+    ASSERT_NE(fixture.timeline, nullptr) << rates[i];
+    ASSERT_NE(fixture.layerView, nullptr) << rates[i];
+    ASSERT_TRUE(fixture.timeline->setBool("go", true));
+    fixture.timeline->advance(0);
+    fixture.timeline->advance(250'000);
+    fixture.timeline->apply(1.0f);
+    alphas[i] = fixture.layerView->alpha();
+  }
+  auto physical = pagx::EvaluatePhysicalSpring({100.0, 20.0, 1.0}, 0.25);
+  ASSERT_TRUE(physical.has_value());
+  const float expected = static_cast<float>(std::clamp(*physical, 0.0, 1.0));
+  for (size_t i = 0; i < 3; ++i) {
+    EXPECT_NEAR(alphas[i], expected, 1.0e-4f) << rates[i];
+    EXPECT_NEAR(alphas[i], alphas[2], 1.0e-5f) << rates[i];
+  }
+  EXPECT_GT(alphas[0], 0.0f);
+  EXPECT_LT(alphas[0], 1.0f);
 }
 #endif
 
