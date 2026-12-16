@@ -107,6 +107,11 @@ bool IsPureTranslationBundle(PAGXDocument& doc, const DomTargetBundle& bundle) {
         continue;
       }
       if (role == TargetChannelRole::LayerX || role == TargetChannelRole::LayerY) {
+        // Spring segments have no CSS timing function, so they cannot be emitted as raw key
+        // tracks; the per-stop path samples them into linear pieces.
+        if (ChannelHasSpringSegment(channel)) {
+          return false;
+        }
         sawAxis = true;
         continue;
       }
@@ -247,6 +252,9 @@ bool EmitPoseTrackRules(const DomTargetBundle& bundle, const BundleChannelSet& c
   const Channel* xCh = chSet.xCh;
   const Channel* yCh = chSet.yCh;
   if (xCh == nullptr && yCh == nullptr) {
+    return false;
+  }
+  if (ChannelHasSpringSegment(xCh) || ChannelHasSpringSegment(yCh)) {
     return false;
   }
   if (!HasStrictlyIncreasingKeys(xCh) || !HasStrictlyIncreasingKeys(yCh)) {

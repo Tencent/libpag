@@ -69,10 +69,11 @@ void EmitPaintCssAtFrame(const BundleChannelSet& chSet, const std::string& tagNa
   if (chSet.fillColorCh != nullptr || chSet.fillAlphaCh != nullptr) {
     const Fill* fill = chSet.fillPainter;
     const ColorSource* source = fill != nullptr ? fill->color : nullptr;
-    float painterAlpha =
-        EvalFloatChannel(chSet.fillAlphaCh, t, fill != nullptr ? fill->alpha : 1.0f);
+    float painterAlpha = EvalFloatChannel(chSet.fillAlphaCh, t,
+                                          fill != nullptr ? fill->alpha : 1.0f, chSet.frameRate);
     if (HasSolidPaint(source)) {
-      Color color = EvalColorChannel(chSet.fillColorCh, t, StaticPainterColor(source));
+      Color color =
+          EvalColorChannel(chSet.fillColorCh, t, StaticPainterColor(source), chSet.frameRate);
       if (isSvgShape) {
         AppendCssDecl(decls, "fill", ColorToSVGHex(color));
         AppendCssDecl(decls, "fill-opacity", CssFloatToString(color.alpha * painterAlpha));
@@ -93,10 +94,11 @@ void EmitPaintCssAtFrame(const BundleChannelSet& chSet, const std::string& tagNa
   if (chSet.strokeColorCh != nullptr || chSet.strokeAlphaCh != nullptr) {
     const Stroke* stroke = chSet.strokePainter;
     const ColorSource* source = stroke != nullptr ? stroke->color : nullptr;
-    float painterAlpha =
-        EvalFloatChannel(chSet.strokeAlphaCh, t, stroke != nullptr ? stroke->alpha : 1.0f);
+    float painterAlpha = EvalFloatChannel(
+        chSet.strokeAlphaCh, t, stroke != nullptr ? stroke->alpha : 1.0f, chSet.frameRate);
     if (HasSolidPaint(source)) {
-      Color color = EvalColorChannel(chSet.strokeColorCh, t, StaticPainterColor(source));
+      Color color =
+          EvalColorChannel(chSet.strokeColorCh, t, StaticPainterColor(source), chSet.frameRate);
       if (isSvgShape) {
         AppendCssDecl(decls, "stroke", ColorToSVGHex(color));
         AppendCssDecl(decls, "stroke-opacity", CssFloatToString(color.alpha * painterAlpha));
@@ -110,7 +112,7 @@ void EmitPaintCssAtFrame(const BundleChannelSet& chSet, const std::string& tagNa
     }
   }
   if (chSet.strokeWidthCh != nullptr) {
-    float sw = EvalFloatChannel(chSet.strokeWidthCh, t, 1.0f);
+    float sw = EvalFloatChannel(chSet.strokeWidthCh, t, 1.0f, chSet.frameRate);
     // Chromium does not interpolate `-webkit-text-stroke-width`: a stop holding it steps between
     // values at the animation midpoint, so a span stroke popped instead of growing. The width is
     // animated through a registered custom property instead (see TEXT_STROKE_WIDTH_VAR), which the
@@ -120,12 +122,13 @@ void EmitPaintCssAtFrame(const BundleChannelSet& chSet, const std::string& tagNa
   }
   if (chSet.miterLimitCh != nullptr) {
     const Stroke* miterStroke = chSet.strokePainter;
-    float limit = EvalFloatChannel(chSet.miterLimitCh, t,
-                                   miterStroke != nullptr ? miterStroke->miterLimit : 4.0f);
+    float limit =
+        EvalFloatChannel(chSet.miterLimitCh, t,
+                         miterStroke != nullptr ? miterStroke->miterLimit : 4.0f, chSet.frameRate);
     AppendCssDecl(decls, "stroke-miterlimit", CssFloatToString(limit));
   }
   if (chSet.dashOffsetCh != nullptr) {
-    float doff = EvalFloatChannel(chSet.dashOffsetCh, t, 0.0f);
+    float doff = EvalFloatChannel(chSet.dashOffsetCh, t, 0.0f, chSet.frameRate);
     AppendCssDecl(decls, "stroke-dashoffset", CssFloatToString(doff));
   }
 }
@@ -138,7 +141,7 @@ void EmitPaintCssAtFrame(const BundleChannelSet& chSet, const std::string& tagNa
 void EmitGradientCssAtFrame(const BundleChannelSet& chSet, const std::string& tagName, Frame t,
                             std::string& decls) {
   if (chSet.stopColorCh != nullptr && tagName == "stop") {
-    Color color = EvalColorChannel(chSet.stopColorCh, t, chSet.stopBaseColor);
+    Color color = EvalColorChannel(chSet.stopColorCh, t, chSet.stopBaseColor, chSet.frameRate);
     AppendCssDecl(decls, "stop-color", ColorToSVGHex(color));
     AppendCssDecl(decls, "stop-opacity", CssFloatToString(color.alpha));
     return;
@@ -152,10 +155,10 @@ void EmitGradientCssAtFrame(const BundleChannelSet& chSet, const std::string& ta
     // The def keeps objectBoundingBox units for a single-shape fill, so both the attributes and the
     // transform are in normalised fractions. (A shared fill converts the def to userSpaceOnUse
     // pixels, where these units would not line up; that path leaves the gradient static.)
-    float x1 = EvalFloatChannel(chSet.gradStartXCh, t, g->startPoint.x);
-    float y1 = EvalFloatChannel(chSet.gradStartYCh, t, g->startPoint.y);
-    float x2 = EvalFloatChannel(chSet.gradEndXCh, t, g->endPoint.x);
-    float y2 = EvalFloatChannel(chSet.gradEndYCh, t, g->endPoint.y);
+    float x1 = EvalFloatChannel(chSet.gradStartXCh, t, g->startPoint.x, chSet.frameRate);
+    float y1 = EvalFloatChannel(chSet.gradStartYCh, t, g->startPoint.y, chSet.frameRate);
+    float x2 = EvalFloatChannel(chSet.gradEndXCh, t, g->endPoint.x, chSet.frameRate);
+    float y2 = EvalFloatChannel(chSet.gradEndYCh, t, g->endPoint.y, chSet.frameRate);
     double dx = g->endPoint.x - g->startPoint.x;
     double dy = g->endPoint.y - g->startPoint.y;
     double ndx = x2 - x1;
@@ -191,9 +194,9 @@ void EmitGradientCssAtFrame(const BundleChannelSet& chSet, const std::string& ta
       fitsToGeometry = g->fitsToGeometry;
     }
     (void)fitsToGeometry;
-    float cx = EvalFloatChannel(chSet.gradCenterXCh, t, center.x);
-    float cy = EvalFloatChannel(chSet.gradCenterYCh, t, center.y);
-    float nextRadius = EvalFloatChannel(chSet.gradRadiusCh, t, radius);
+    float cx = EvalFloatChannel(chSet.gradCenterXCh, t, center.x, chSet.frameRate);
+    float cy = EvalFloatChannel(chSet.gradCenterYCh, t, center.y, chSet.frameRate);
+    float nextRadius = EvalFloatChannel(chSet.gradRadiusCh, t, radius, chSet.frameRate);
     std::string transform =
         "translate(" + CssFloatToString(cx) + "px, " + CssFloatToString(cy) + "px)";
     if (radius > 1e-6f && nextRadius > 1e-6f) {
@@ -213,7 +216,7 @@ void EmitFloodColorCssAtFrame(const BundleChannelSet& chSet, const std::string& 
   if (chSet.floodColorCh == nullptr || (tagName != "feFlood" && tagName != "feflood")) {
     return;
   }
-  Color color = EvalColorChannel(chSet.floodColorCh, t, chSet.floodBaseColor);
+  Color color = EvalColorChannel(chSet.floodColorCh, t, chSet.floodBaseColor, chSet.frameRate);
   AppendCssDecl(decls, "flood-color", ColorToSVGHex(color));
   if (color.alpha < 1.0f) {
     AppendCssDecl(decls, "flood-opacity", CssFloatToString(color.alpha));

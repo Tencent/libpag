@@ -1194,7 +1194,7 @@ class LayerBuilderContext {
       return;
     }
     auto* layer = static_cast<tgfx::Layer*>(object);
-    layer->setAlpha(MixFloat(layer->alpha(), *v, mix));
+    layer->setAlpha(ClampUnit(MixFloat(layer->alpha(), *v, mix)));
   }
 
   static void WriteLayerVisible(void* object, const KeyValue& value, float) {
@@ -1463,6 +1463,23 @@ class LayerBuilderContext {
     return result;
   }
 
+  static float ClampUnit(float value) {
+    return std::clamp(value, 0.0f, 1.0f);
+  }
+
+  static float ClampNonNegative(float value) {
+    return std::max(0.0f, value);
+  }
+
+  static tgfx::Color ClampTGFXColor(const tgfx::Color& color) {
+    tgfx::Color result = color;
+    result.red = ClampUnit(result.red);
+    result.green = ClampUnit(result.green);
+    result.blue = ClampUnit(result.blue);
+    result.alpha = ClampUnit(result.alpha);
+    return result;
+  }
+
   // Templated writer for the common "scalar float channel = setter(Mix(getter, value, mix))"
   // pattern, eliminating one near-identical writer per animatable float property.
   template <typename T, auto Getter, auto Setter>
@@ -1475,6 +1492,28 @@ class LayerBuilderContext {
     (obj->*Setter)(MixFloat((obj->*Getter)(), *v, mix));
   }
 
+  // Templated writers for float channels bounded to [0, 1] or [0, infinity). Clamping runs after
+  // mixing so partial blends and easing overshoot land inside the renderable domain.
+  template <typename T, auto Getter, auto Setter>
+  static void WriteMixedAlpha(void* object, const KeyValue& value, float mix) {
+    const auto* v = std::get_if<float>(&value);
+    if (v == nullptr) {
+      return;
+    }
+    auto* obj = static_cast<T*>(object);
+    (obj->*Setter)(ClampUnit(MixFloat((obj->*Getter)(), *v, mix)));
+  }
+
+  template <typename T, auto Getter, auto Setter>
+  static void WriteMixedNonNegative(void* object, const KeyValue& value, float mix) {
+    const auto* v = std::get_if<float>(&value);
+    if (v == nullptr) {
+      return;
+    }
+    auto* obj = static_cast<T*>(object);
+    (obj->*Setter)(ClampNonNegative(MixFloat((obj->*Getter)(), *v, mix)));
+  }
+
   // Templated writer for tgfx Color channels (setter takes const Color&).
   template <typename T, auto Getter, auto Setter>
   static void WriteMixedColor(void* object, const KeyValue& value, float mix) {
@@ -1483,7 +1522,7 @@ class LayerBuilderContext {
       return;
     }
     auto* obj = static_cast<T*>(object);
-    (obj->*Setter)(MixTGFXColor((obj->*Getter)(), ToTGFX(*v), mix));
+    (obj->*Setter)(ClampTGFXColor(MixTGFXColor((obj->*Getter)(), ToTGFX(*v), mix)));
   }
 
   // Templated writer for a width/height component of a tgfx Size-valued property. WidthAxis selects
@@ -1497,9 +1536,9 @@ class LayerBuilderContext {
     auto* obj = static_cast<T*>(object);
     auto size = (obj->*Getter)();
     if (WidthAxis) {
-      size.width = MixFloat(size.width, *v, mix);
+      size.width = ClampNonNegative(MixFloat(size.width, *v, mix));
     } else {
-      size.height = MixFloat(size.height, *v, mix);
+      size.height = ClampNonNegative(MixFloat(size.height, *v, mix));
     }
     (obj->*Setter)(size);
   }
@@ -1567,7 +1606,7 @@ class LayerBuilderContext {
     }
     auto* rect = static_cast<tgfx::Rectangle*>(object);
     float current = rect->roundness()[0];
-    rect->setRoundness(MixFloat(current, *v, mix));
+    rect->setRoundness(ClampNonNegative(MixFloat(current, *v, mix)));
   }
 
   static bool ReadRectangleRoundness(const void* object, KeyValue* out) {
@@ -1650,12 +1689,12 @@ class LayerBuilderContext {
                                                 &tgfx::Polystar::setPointCount>,
                                 ReadScalar<tgfx::Polystar, &tgfx::Polystar::pointCount>);
     _result.binding.setAccessor(node, "outerRadius",
-                                WriteMixedFloat<tgfx::Polystar, &tgfx::Polystar::outerRadius,
-                                                &tgfx::Polystar::setOuterRadius>,
+                                WriteMixedNonNegative<tgfx::Polystar, &tgfx::Polystar::outerRadius,
+                                                      &tgfx::Polystar::setOuterRadius>,
                                 ReadScalar<tgfx::Polystar, &tgfx::Polystar::outerRadius>);
     _result.binding.setAccessor(node, "innerRadius",
-                                WriteMixedFloat<tgfx::Polystar, &tgfx::Polystar::innerRadius,
-                                                &tgfx::Polystar::setInnerRadius>,
+                                WriteMixedNonNegative<tgfx::Polystar, &tgfx::Polystar::innerRadius,
+                                                      &tgfx::Polystar::setInnerRadius>,
                                 ReadScalar<tgfx::Polystar, &tgfx::Polystar::innerRadius>);
     _result.binding.setAccessor(node, "outerRoundness",
                                 WriteMixedFloat<tgfx::Polystar, &tgfx::Polystar::outerRoundness,
@@ -1822,7 +1861,7 @@ class LayerBuilderContext {
       }
       _result.binding.setAccessor(
           node, "alpha",
-          WriteMixedFloat<tgfx::FillStyle, &tgfx::FillStyle::alpha, &tgfx::FillStyle::setAlpha>,
+          WriteMixedAlpha<tgfx::FillStyle, &tgfx::FillStyle::alpha, &tgfx::FillStyle::setAlpha>,
           ReadScalar<tgfx::FillStyle, &tgfx::FillStyle::alpha>);
     }
     return fill;
@@ -1875,18 +1914,20 @@ class LayerBuilderContext {
       _result.binding.setAccessor(node, "color", WritePainterColor<tgfx::StrokeStyle>,
                                   ReadPainterColor<tgfx::StrokeStyle>);
     }
-    _result.binding.setAccessor(node, "width",
-                                WriteMixedFloat<tgfx::StrokeStyle, &tgfx::StrokeStyle::strokeWidth,
-                                                &tgfx::StrokeStyle::setStrokeWidth>,
-                                ReadScalar<tgfx::StrokeStyle, &tgfx::StrokeStyle::strokeWidth>);
+    _result.binding.setAccessor(
+        node, "width",
+        WriteMixedNonNegative<tgfx::StrokeStyle, &tgfx::StrokeStyle::strokeWidth,
+                              &tgfx::StrokeStyle::setStrokeWidth>,
+        ReadScalar<tgfx::StrokeStyle, &tgfx::StrokeStyle::strokeWidth>);
     _result.binding.setAccessor(
         node, "alpha",
-        WriteMixedFloat<tgfx::StrokeStyle, &tgfx::StrokeStyle::alpha, &tgfx::StrokeStyle::setAlpha>,
+        WriteMixedAlpha<tgfx::StrokeStyle, &tgfx::StrokeStyle::alpha, &tgfx::StrokeStyle::setAlpha>,
         ReadScalar<tgfx::StrokeStyle, &tgfx::StrokeStyle::alpha>);
-    _result.binding.setAccessor(node, "miterLimit",
-                                WriteMixedFloat<tgfx::StrokeStyle, &tgfx::StrokeStyle::miterLimit,
-                                                &tgfx::StrokeStyle::setMiterLimit>,
-                                ReadScalar<tgfx::StrokeStyle, &tgfx::StrokeStyle::miterLimit>);
+    _result.binding.setAccessor(
+        node, "miterLimit",
+        WriteMixedNonNegative<tgfx::StrokeStyle, &tgfx::StrokeStyle::miterLimit,
+                              &tgfx::StrokeStyle::setMiterLimit>,
+        ReadScalar<tgfx::StrokeStyle, &tgfx::StrokeStyle::miterLimit>);
     _result.binding.setAccessor(node, "dashOffset",
                                 WriteMixedFloat<tgfx::StrokeStyle, &tgfx::StrokeStyle::dashOffset,
                                                 &tgfx::StrokeStyle::setDashOffset>,
@@ -1902,7 +1943,7 @@ class LayerBuilderContext {
     }
     auto* solid = static_cast<tgfx::SolidColor*>(object);
     auto target = ToTGFX(*v);
-    solid->setColor(MixTGFXColor(solid->color(), target, mix));
+    solid->setColor(ClampTGFXColor(MixTGFXColor(solid->color(), target, mix)));
   }
 
   static void WriteImagePatternImage(void* object, const KeyValue& value, float) {
@@ -2007,7 +2048,7 @@ class LayerBuilderContext {
       return;
     }
     auto target = ToTGFX(*v);
-    colors[stop->index] = MixTGFXColor(colors[stop->index], target, mix);
+    colors[stop->index] = ClampTGFXColor(MixTGFXColor(colors[stop->index], target, mix));
     stop->gradient->setColors(std::move(colors));
   }
 
@@ -2146,8 +2187,8 @@ class LayerBuilderContext {
           ReadPointAxis<tgfx::RadialGradient, &tgfx::RadialGradient::center, false>);
       _result.binding.setAccessor(
           node, "radius",
-          WriteMixedFloat<tgfx::RadialGradient, &tgfx::RadialGradient::radius,
-                          &tgfx::RadialGradient::setRadius>,
+          WriteMixedNonNegative<tgfx::RadialGradient, &tgfx::RadialGradient::radius,
+                                &tgfx::RadialGradient::setRadius>,
           ReadScalar<tgfx::RadialGradient, &tgfx::RadialGradient::radius>);
     }
     return result;
@@ -2206,8 +2247,8 @@ class LayerBuilderContext {
           ReadPointAxis<tgfx::DiamondGradient, &tgfx::DiamondGradient::center, false>);
       _result.binding.setAccessor(
           node, "radius",
-          WriteMixedFloat<tgfx::DiamondGradient, &tgfx::DiamondGradient::radius,
-                          &tgfx::DiamondGradient::setRadius>,
+          WriteMixedNonNegative<tgfx::DiamondGradient, &tgfx::DiamondGradient::radius,
+                                &tgfx::DiamondGradient::setRadius>,
           ReadScalar<tgfx::DiamondGradient, &tgfx::DiamondGradient::radius>);
     }
     return result;
@@ -2341,8 +2382,8 @@ class LayerBuilderContext {
     round->setRadius(node->radius);
     _result.binding.set(node, round);
     _result.binding.setAccessor(node, "radius",
-                                WriteMixedFloat<tgfx::RoundCorner, &tgfx::RoundCorner::radius,
-                                                &tgfx::RoundCorner::setRadius>,
+                                WriteMixedNonNegative<tgfx::RoundCorner, &tgfx::RoundCorner::radius,
+                                                      &tgfx::RoundCorner::setRadius>,
                                 ReadScalar<tgfx::RoundCorner, &tgfx::RoundCorner::radius>);
     return round;
   }
@@ -2380,12 +2421,12 @@ class LayerBuilderContext {
         WriteMixedFloat<tgfx::Repeater, &tgfx::Repeater::rotation, &tgfx::Repeater::setRotation>,
         ReadScalar<tgfx::Repeater, &tgfx::Repeater::rotation>);
     _result.binding.setAccessor(node, "startAlpha",
-                                WriteMixedFloat<tgfx::Repeater, &tgfx::Repeater::startAlpha,
+                                WriteMixedAlpha<tgfx::Repeater, &tgfx::Repeater::startAlpha,
                                                 &tgfx::Repeater::setStartAlpha>,
                                 ReadScalar<tgfx::Repeater, &tgfx::Repeater::startAlpha>);
     _result.binding.setAccessor(
         node, "endAlpha",
-        WriteMixedFloat<tgfx::Repeater, &tgfx::Repeater::endAlpha, &tgfx::Repeater::setEndAlpha>,
+        WriteMixedAlpha<tgfx::Repeater, &tgfx::Repeater::endAlpha, &tgfx::Repeater::setEndAlpha>,
         ReadScalar<tgfx::Repeater, &tgfx::Repeater::endAlpha>);
     _result.binding.setAccessor(
         node, "anchor.x",
@@ -2424,7 +2465,8 @@ class LayerBuilderContext {
     auto* modifier = static_cast<tgfx::TextModifier*>(object);
     auto target = ToTGFX(*v);
     auto current = modifier->fillColor();
-    modifier->setFillColor(current.has_value() ? MixTGFXColor(*current, target, mix) : target);
+    modifier->setFillColor(current.has_value() ? ClampTGFXColor(MixTGFXColor(*current, target, mix))
+                                               : ClampTGFXColor(target));
   }
 
   static void WriteTextModifierStrokeColor(void* object, const KeyValue& value, float mix) {
@@ -2435,7 +2477,9 @@ class LayerBuilderContext {
     auto* modifier = static_cast<tgfx::TextModifier*>(object);
     auto target = ToTGFX(*v);
     auto current = modifier->strokeColor();
-    modifier->setStrokeColor(current.has_value() ? MixTGFXColor(*current, target, mix) : target);
+    modifier->setStrokeColor(current.has_value()
+                                 ? ClampTGFXColor(MixTGFXColor(*current, target, mix))
+                                 : ClampTGFXColor(target));
   }
 
   static void WriteTextModifierStrokeWidth(void* object, const KeyValue& value, float mix) {
@@ -2445,7 +2489,8 @@ class LayerBuilderContext {
     }
     auto* modifier = static_cast<tgfx::TextModifier*>(object);
     auto current = modifier->strokeWidth();
-    modifier->setStrokeWidth(current.has_value() ? MixFloat(*current, *v, mix) : *v);
+    auto mixed = current.has_value() ? MixFloat(*current, *v, mix) : *v;
+    modifier->setStrokeWidth(ClampNonNegative(mixed));
   }
 
   // Optional-valued TextModifier readers: report the resolved value, or return false when the
@@ -2515,7 +2560,7 @@ class LayerBuilderContext {
                                                 &tgfx::TextModifier::setSkewAxis>,
                                 ReadScalar<tgfx::TextModifier, &tgfx::TextModifier::skewAxis>);
     _result.binding.setAccessor(node, "alpha",
-                                WriteMixedFloat<tgfx::TextModifier, &tgfx::TextModifier::alpha,
+                                WriteMixedAlpha<tgfx::TextModifier, &tgfx::TextModifier::alpha,
                                                 &tgfx::TextModifier::setAlpha>,
                                 ReadScalar<tgfx::TextModifier, &tgfx::TextModifier::alpha>);
     _result.binding.setAccessor(
@@ -2674,7 +2719,7 @@ class LayerBuilderContext {
                                 ReadScalar<tgfx::VectorGroup, &tgfx::VectorGroup::rotation>);
     _result.binding.setAccessor(
         node, "alpha",
-        WriteMixedFloat<tgfx::VectorGroup, &tgfx::VectorGroup::alpha, &tgfx::VectorGroup::setAlpha>,
+        WriteMixedAlpha<tgfx::VectorGroup, &tgfx::VectorGroup::alpha, &tgfx::VectorGroup::setAlpha>,
         ReadScalar<tgfx::VectorGroup, &tgfx::VectorGroup::alpha>);
     _result.binding.setAccessor(
         node, "skew",
@@ -2901,7 +2946,7 @@ class LayerBuilderContext {
       return;
     }
     auto* style = static_cast<tgfx::DropShadowStyle*>(object);
-    style->setBlurrinessX(MixFloat(style->blurrinessX(), *v, mix));
+    style->setBlurrinessX(ClampNonNegative(MixFloat(style->blurrinessX(), *v, mix)));
   }
 
   static void WriteDropShadowStyleBlurY(void* object, const KeyValue& value, float mix) {
@@ -2910,7 +2955,7 @@ class LayerBuilderContext {
       return;
     }
     auto* style = static_cast<tgfx::DropShadowStyle*>(object);
-    style->setBlurrinessY(MixFloat(style->blurrinessY(), *v, mix));
+    style->setBlurrinessY(ClampNonNegative(MixFloat(style->blurrinessY(), *v, mix)));
   }
 
   static void WriteDropShadowStyleColor(void* object, const KeyValue& value, float mix) {
@@ -2920,7 +2965,7 @@ class LayerBuilderContext {
     }
     auto* style = static_cast<tgfx::DropShadowStyle*>(object);
     auto target = ToTGFX(*v);
-    style->setColor(MixTGFXColor(style->color(), target, mix));
+    style->setColor(ClampTGFXColor(MixTGFXColor(style->color(), target, mix)));
   }
 
   static void WriteDropShadowStyleShowBehindLayer(void* object, const KeyValue& value, float) {
@@ -2979,7 +3024,7 @@ class LayerBuilderContext {
       return;
     }
     auto* style = static_cast<tgfx::InnerShadowStyle*>(object);
-    style->setBlurrinessX(MixFloat(style->blurrinessX(), *v, mix));
+    style->setBlurrinessX(ClampNonNegative(MixFloat(style->blurrinessX(), *v, mix)));
   }
 
   static void WriteInnerShadowStyleBlurY(void* object, const KeyValue& value, float mix) {
@@ -2988,7 +3033,7 @@ class LayerBuilderContext {
       return;
     }
     auto* style = static_cast<tgfx::InnerShadowStyle*>(object);
-    style->setBlurrinessY(MixFloat(style->blurrinessY(), *v, mix));
+    style->setBlurrinessY(ClampNonNegative(MixFloat(style->blurrinessY(), *v, mix)));
   }
 
   static void WriteInnerShadowStyleColor(void* object, const KeyValue& value, float mix) {
@@ -2998,7 +3043,7 @@ class LayerBuilderContext {
     }
     auto* style = static_cast<tgfx::InnerShadowStyle*>(object);
     auto target = ToTGFX(*v);
-    style->setColor(MixTGFXColor(style->color(), target, mix));
+    style->setColor(ClampTGFXColor(MixTGFXColor(style->color(), target, mix)));
   }
 
   void bindInnerShadowStyleChannels(const InnerShadowStyle* node) {
@@ -3030,7 +3075,7 @@ class LayerBuilderContext {
       return;
     }
     auto* style = static_cast<tgfx::BackgroundBlurStyle*>(object);
-    style->setBlurrinessX(MixFloat(style->blurrinessX(), *v, mix));
+    style->setBlurrinessX(ClampNonNegative(MixFloat(style->blurrinessX(), *v, mix)));
   }
 
   static void WriteBackgroundBlurStyleBlurY(void* object, const KeyValue& value, float mix) {
@@ -3039,7 +3084,7 @@ class LayerBuilderContext {
       return;
     }
     auto* style = static_cast<tgfx::BackgroundBlurStyle*>(object);
-    style->setBlurrinessY(MixFloat(style->blurrinessY(), *v, mix));
+    style->setBlurrinessY(ClampNonNegative(MixFloat(style->blurrinessY(), *v, mix)));
   }
 
   void bindBackgroundBlurStyleChannels(const BackgroundBlurStyle* node) {
@@ -3116,7 +3161,7 @@ class LayerBuilderContext {
     }
     auto* style = static_cast<tgfx::MonoNoiseStyle*>(object);
     auto target = ToTGFX(*v);
-    style->setColor(MixTGFXColor(style->color(), target, mix));
+    style->setColor(ClampTGFXColor(MixTGFXColor(style->color(), target, mix)));
   }
 
   static void WriteNoiseStyleFirstColor(void* object, const KeyValue& value, float mix) {
@@ -3126,7 +3171,7 @@ class LayerBuilderContext {
     }
     auto* style = static_cast<tgfx::DuoNoiseStyle*>(object);
     auto target = ToTGFX(*v);
-    style->setFirstColor(MixTGFXColor(style->firstColor(), target, mix));
+    style->setFirstColor(ClampTGFXColor(MixTGFXColor(style->firstColor(), target, mix)));
   }
 
   static void WriteNoiseStyleSecondColor(void* object, const KeyValue& value, float mix) {
@@ -3136,7 +3181,7 @@ class LayerBuilderContext {
     }
     auto* style = static_cast<tgfx::DuoNoiseStyle*>(object);
     auto target = ToTGFX(*v);
-    style->setSecondColor(MixTGFXColor(style->secondColor(), target, mix));
+    style->setSecondColor(ClampTGFXColor(MixTGFXColor(style->secondColor(), target, mix)));
   }
 
   static void WriteNoiseStyleOpacity(void* object, const KeyValue& value, float mix) {
@@ -3145,7 +3190,7 @@ class LayerBuilderContext {
       return;
     }
     auto* style = static_cast<tgfx::MultiNoiseStyle*>(object);
-    style->setOpacity(MixFloat(style->opacity(), *v, mix));
+    style->setOpacity(ClampUnit(MixFloat(style->opacity(), *v, mix)));
   }
 
   void bindNoiseStyleChannels(const pagx::NoiseStyle* node) {
@@ -3183,7 +3228,7 @@ class LayerBuilderContext {
       return;
     }
     auto* filter = static_cast<tgfx::BlurFilter*>(object);
-    filter->setBlurrinessX(MixFloat(filter->blurrinessX(), *v, mix));
+    filter->setBlurrinessX(ClampNonNegative(MixFloat(filter->blurrinessX(), *v, mix)));
   }
 
   static void WriteBlurFilterY(void* object, const KeyValue& value, float mix) {
@@ -3192,7 +3237,7 @@ class LayerBuilderContext {
       return;
     }
     auto* filter = static_cast<tgfx::BlurFilter*>(object);
-    filter->setBlurrinessY(MixFloat(filter->blurrinessY(), *v, mix));
+    filter->setBlurrinessY(ClampNonNegative(MixFloat(filter->blurrinessY(), *v, mix)));
   }
 
   void bindBlurFilterChannels(const BlurFilter* node) {
@@ -3226,7 +3271,7 @@ class LayerBuilderContext {
       return;
     }
     auto* filter = static_cast<tgfx::DropShadowFilter*>(object);
-    filter->setBlurrinessX(MixFloat(filter->blurrinessX(), *v, mix));
+    filter->setBlurrinessX(ClampNonNegative(MixFloat(filter->blurrinessX(), *v, mix)));
   }
 
   static void WriteDropShadowFilterBlurY(void* object, const KeyValue& value, float mix) {
@@ -3235,7 +3280,7 @@ class LayerBuilderContext {
       return;
     }
     auto* filter = static_cast<tgfx::DropShadowFilter*>(object);
-    filter->setBlurrinessY(MixFloat(filter->blurrinessY(), *v, mix));
+    filter->setBlurrinessY(ClampNonNegative(MixFloat(filter->blurrinessY(), *v, mix)));
   }
 
   static void WriteDropShadowFilterColor(void* object, const KeyValue& value, float mix) {
@@ -3245,7 +3290,7 @@ class LayerBuilderContext {
     }
     auto* filter = static_cast<tgfx::DropShadowFilter*>(object);
     auto target = ToTGFX(*v);
-    filter->setColor(MixTGFXColor(filter->color(), target, mix));
+    filter->setColor(ClampTGFXColor(MixTGFXColor(filter->color(), target, mix)));
   }
 
   static void WriteDropShadowFilterShadowOnly(void* object, const KeyValue& value, float) {
@@ -3301,7 +3346,7 @@ class LayerBuilderContext {
       return;
     }
     auto* filter = static_cast<tgfx::InnerShadowFilter*>(object);
-    filter->setBlurrinessX(MixFloat(filter->blurrinessX(), *v, mix));
+    filter->setBlurrinessX(ClampNonNegative(MixFloat(filter->blurrinessX(), *v, mix)));
   }
 
   static void WriteInnerShadowFilterBlurY(void* object, const KeyValue& value, float mix) {
@@ -3310,7 +3355,7 @@ class LayerBuilderContext {
       return;
     }
     auto* filter = static_cast<tgfx::InnerShadowFilter*>(object);
-    filter->setBlurrinessY(MixFloat(filter->blurrinessY(), *v, mix));
+    filter->setBlurrinessY(ClampNonNegative(MixFloat(filter->blurrinessY(), *v, mix)));
   }
 
   static void WriteInnerShadowFilterColor(void* object, const KeyValue& value, float mix) {
@@ -3320,7 +3365,7 @@ class LayerBuilderContext {
     }
     auto* filter = static_cast<tgfx::InnerShadowFilter*>(object);
     auto target = ToTGFX(*v);
-    filter->setColor(MixTGFXColor(filter->color(), target, mix));
+    filter->setColor(ClampTGFXColor(MixTGFXColor(filter->color(), target, mix)));
   }
 
   static void WriteInnerShadowFilterShadowOnly(void* object, const KeyValue& value, float) {
@@ -3359,7 +3404,7 @@ class LayerBuilderContext {
     }
     auto* filter = static_cast<tgfx::BlendFilter*>(object);
     auto target = ToTGFX(*v);
-    filter->setColor(MixTGFXColor(filter->color(), target, mix));
+    filter->setColor(ClampTGFXColor(MixTGFXColor(filter->color(), target, mix)));
   }
 
   void bindBlendFilterChannels(const BlendFilter* node) {
@@ -3401,7 +3446,7 @@ class LayerBuilderContext {
     }
     auto* filter = static_cast<tgfx::MonoNoiseFilter*>(object);
     auto target = ToTGFX(*v);
-    filter->setColor(MixTGFXColor(filter->color(), target, mix));
+    filter->setColor(ClampTGFXColor(MixTGFXColor(filter->color(), target, mix)));
   }
 
   static void WriteNoiseFilterFirstColor(void* object, const KeyValue& value, float mix) {
@@ -3411,7 +3456,7 @@ class LayerBuilderContext {
     }
     auto* filter = static_cast<tgfx::DuoNoiseFilter*>(object);
     auto target = ToTGFX(*v);
-    filter->setFirstColor(MixTGFXColor(filter->firstColor(), target, mix));
+    filter->setFirstColor(ClampTGFXColor(MixTGFXColor(filter->firstColor(), target, mix)));
   }
 
   static void WriteNoiseFilterSecondColor(void* object, const KeyValue& value, float mix) {
@@ -3421,7 +3466,7 @@ class LayerBuilderContext {
     }
     auto* filter = static_cast<tgfx::DuoNoiseFilter*>(object);
     auto target = ToTGFX(*v);
-    filter->setSecondColor(MixTGFXColor(filter->secondColor(), target, mix));
+    filter->setSecondColor(ClampTGFXColor(MixTGFXColor(filter->secondColor(), target, mix)));
   }
 
   static void WriteNoiseFilterOpacity(void* object, const KeyValue& value, float mix) {
@@ -3430,7 +3475,7 @@ class LayerBuilderContext {
       return;
     }
     auto* filter = static_cast<tgfx::MultiNoiseFilter*>(object);
-    filter->setOpacity(MixFloat(filter->opacity(), *v, mix));
+    filter->setOpacity(ClampUnit(MixFloat(filter->opacity(), *v, mix)));
   }
 
   void bindNoiseFilterChannels(const pagx::NoiseFilter* node) {

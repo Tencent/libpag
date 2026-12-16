@@ -42,7 +42,8 @@ struct DomTargetBundle;
 std::string RebuildAnimatedPathSVGString(const Path* pathNode,
                                          const std::unordered_map<size_t, const Channel*>& xChs,
                                          const std::unordered_map<size_t, const Channel*>& yChs,
-                                         Frame frame, const Matrix& transform = {});
+                                         Frame frame, float frameRate,
+                                         const Matrix& transform = {});
 
 /**
  * The transform a rebuilt path carries: the mask's own matrix, then the flattened Group's. A

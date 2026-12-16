@@ -124,12 +124,13 @@ void AccumulateChannelTiming(const DomTargetBundle& bundle, const Channel* ch,
   std::set<Frame> unusedPins = {};
   std::unordered_map<Frame, std::set<Frame>> unusedHoldEnds = {};
   std::unordered_map<Frame, Frame> unusedSegmentEnds = {};
+  std::unordered_map<Frame, SpringSegmentRange> unusedSpringSegments = {};
   if (bundle.composedGlyph) {
     std::set<Frame> times;
     std::unordered_map<Frame, SegmentEasing> easings;
     std::set<Frame> mixed;
     ExtractChannelTimesAndEasing(ch, times, easings, mixed, unusedPins, unusedHoldEnds,
-                                 unusedSegmentEnds);
+                                 unusedSegmentEnds, unusedSpringSegments);
     for (auto time = times.begin(); time != times.end(); ++time) {
       auto next = std::next(time);
       auto easing = easings.find(*time);
@@ -148,12 +149,13 @@ void AccumulateChannelTiming(const DomTargetBundle& bundle, const Channel* ch,
     std::unordered_map<Frame, SegmentEasing> ignoredEasings = {};
     std::set<Frame> ignoredMixed = {};
     ExtractChannelTimesAndEasing(ch, countTimes, ignoredEasings, ignoredMixed, unusedPins,
-                                 unusedHoldEnds, unusedSegmentEnds);
+                                 unusedHoldEnds, unusedSegmentEnds, unusedSpringSegments);
     out.keyTimes.insert(countTimes.begin(), countTimes.end());
     return;
   }
   ExtractChannelTimesAndEasing(ch, out.keyTimes, out.stopEasings, out.mixedEasingTimes,
-                               out.holdPinTimes, out.holdEndsByStart, out.easingSegmentEnds);
+                               out.holdPinTimes, out.holdEndsByStart, out.easingSegmentEnds,
+                               out.springSegments);
   // Opacity and visibility are their own property group: they can ride their own animation
   // without colliding with the transform/paint group.
   bool stepped =
@@ -162,14 +164,15 @@ void AccumulateChannelTiming(const DomTargetBundle& bundle, const Channel* ch,
   if (stepped) {
     ExtractChannelTimesAndEasing(ch, out.steppedGroupTimes, out.steppedGroupEasings,
                                  out.steppedGroupMixed, unusedPins, out.holdEndsByStart,
-                                 out.steppedGroupEasingEnds);
+                                 out.steppedGroupEasingEnds, out.steppedGroupSpringSegments);
   } else {
     ExtractChannelTimesAndEasing(
         ch, opacityGroup ? out.opacityGroupTimes : out.transformGroupTimes,
         opacityGroup ? out.opacityGroupEasings : out.transformGroupEasings,
         opacityGroup ? out.opacityGroupMixed : out.transformGroupMixed,
         opacityGroup ? unusedPins : out.transformGroupHoldPinTimes, out.holdEndsByStart,
-        opacityGroup ? out.opacityGroupEasingEnds : out.transformGroupEasingEnds);
+        opacityGroup ? out.opacityGroupEasingEnds : out.transformGroupEasingEnds,
+        opacityGroup ? out.opacityGroupSpringSegments : out.transformGroupSpringSegments);
   }
 }
 
@@ -241,7 +244,7 @@ void PlanGeometryEvents(BundleChannelSet& out, Frame samplingLimit) {
         continue;
       }
       for (Frame crossing : ValueCrossingFrames(out.starPointCountCh, v0, v1, keys[k].time,
-                                                keys[k + 1].time, samplingLimit)) {
+                                                keys[k + 1].time, samplingLimit, out.frameRate)) {
         // Hold the old point count up to the crossing, then switch: CSS would otherwise morph the
         // two outlines into each other across the whole interval.
         AddBoundedSample(out.keyTimes, crossing - CROSSING_EPSILON, samplingLimit);
@@ -335,7 +338,14 @@ bool ApplyRepeaterTrackVars(const DomTargetBundle& bundle, BundleChannelSet& out
   // applied as `transform-origin`, which the browser conjugates natively.
   const bool rotationTrackable =
       out.repeaterRotationCh == nullptr || out.repeaterOffsetCh == nullptr;
-  const bool trackable = (out.repeaterScaleXCh != nullptr || out.repeaterScaleYCh != nullptr ||
+  // A spring segment has no CSS timing function, so a registered variable carrying raw keys would
+  // linearize it; such channels keep the sampled stop path.
+  const bool hasSpringTrack = ChannelHasSpringSegment(out.repeaterScaleXCh) ||
+                              ChannelHasSpringSegment(out.repeaterScaleYCh) ||
+                              ChannelHasSpringSegment(out.repeaterOffsetCh) ||
+                              ChannelHasSpringSegment(out.repeaterRotationCh);
+  const bool trackable = !hasSpringTrack &&
+                         (out.repeaterScaleXCh != nullptr || out.repeaterScaleYCh != nullptr ||
                           out.repeaterOffsetCh != nullptr || out.repeaterRotationCh != nullptr) &&
                          rep->scale.x > 0.0f && rep->scale.y > 0.0f && offsetTrackable &&
                          rotationTrackable && out.repeaterCopiesCh == nullptr;
@@ -368,10 +378,12 @@ bool ApplyRepeaterTrackVars(const DomTargetBundle& bundle, BundleChannelSet& out
   out.repeaterOrigin = Point{rep->anchor.x, rep->anchor.y};
   // The copy's own rule now carries no per-frame numbers: the scale and the offset come from their
   // own variables, so a sample inserted to reconcile two channels' curves has nothing left to
-  // express.
-  out.mixedEasingTimes.clear();
-  // A curve on a stop that repeats the same declarations would only be noise.
-  out.stopEasings.clear();
+  // express. A spring channel in another factor still needs its sampled stops.
+  if (out.springSegments.empty()) {
+    out.mixedEasingTimes.clear();
+    // A curve on a stop that repeats the same declarations would only be noise.
+    out.stopEasings.clear();
+  }
   return true;
 }
 
@@ -392,13 +404,15 @@ bool RepeaterCopiesOnly(const BundleChannelSet& out) {
 // `R` is a constant matrix. Two keys then interpolate exactly - the grid only existed because the
 // anchor used to be folded into a matrix computed per frame.
 bool RepeaterAnchorOnly(const BundleChannelSet& out, const Repeater* rep) {
+  // A spring anchor has no CSS timing function and still needs its sampled stops.
   return (out.repeaterAnchorXCh != nullptr) != (out.repeaterAnchorYCh != nullptr) &&
-         out.repeaterCopiesCh == nullptr && out.repeaterOffsetCh == nullptr &&
-         out.repeaterScaleXCh == nullptr && out.repeaterScaleYCh == nullptr &&
-         out.repeaterRotationCh == nullptr && out.repeaterStartAlphaCh == nullptr &&
-         out.repeaterEndAlphaCh == nullptr && out.repeaterPositionXCh == nullptr &&
-         out.repeaterPositionYCh == nullptr && FloatNearlyZero(rep->scale.x - 1.0f) &&
-         FloatNearlyZero(rep->scale.y - 1.0f);
+         !ChannelHasSpringSegment(out.repeaterAnchorXCh) &&
+         !ChannelHasSpringSegment(out.repeaterAnchorYCh) && out.repeaterCopiesCh == nullptr &&
+         out.repeaterOffsetCh == nullptr && out.repeaterScaleXCh == nullptr &&
+         out.repeaterScaleYCh == nullptr && out.repeaterRotationCh == nullptr &&
+         out.repeaterStartAlphaCh == nullptr && out.repeaterEndAlphaCh == nullptr &&
+         out.repeaterPositionXCh == nullptr && out.repeaterPositionYCh == nullptr &&
+         FloatNearlyZero(rep->scale.x - 1.0f) && FloatNearlyZero(rep->scale.y - 1.0f);
 }
 
 void PlanRepeaterCopiesCrossings(BundleChannelSet& out, Frame samplingLimit) {
@@ -423,7 +437,7 @@ void PlanRepeaterCopiesCrossings(BundleChannelSet& out, Frame samplingLimit) {
     // frame right after the key already shows the shifted layout.
     AddBoundedSample(out.keyTimes, keys[k].time + CROSSING_EPSILON, samplingLimit);
     for (Frame crossing : ValueCrossingFrames(out.repeaterCopiesCh, v0, v1, keys[k].time,
-                                              keys[k + 1].time, samplingLimit)) {
+                                              keys[k + 1].time, samplingLimit, out.frameRate)) {
       AddBoundedSample(out.keyTimes, crossing, samplingLimit);
       AddBoundedSample(out.keyTimes, crossing + CROSSING_EPSILON, samplingLimit);
     }
@@ -497,8 +511,10 @@ BundleChannelSet CollectBundleChannels(
     PAGXDocument& doc, const DomTargetBundle& bundle,
     const std::unordered_map<const SolidColor*, const Node*>& solidToPainter,
     const std::unordered_map<const Path*, Layer*>& maskPathToLayer, Frame samplingLimit,
+    float frameRate,
     const std::unordered_map<const AnimationObject*, const Animation*>& objectOwner) {
   BundleChannelSet result = {};
+  result.frameRate = frameRate;
   // Channels a matrix covers inside their own animation never reach the bundle.
   std::unordered_set<const Channel*> matrixCovered = {};
   CollectMatrixCoveredChannels(bundle, objectOwner, matrixCovered);

@@ -125,26 +125,26 @@ ModifierValues ResolveModifierValues(const RangeSelectorGlyph& glyph, const Bund
   values.factor = glyph.factor;
   if (glyph.selector != nullptr) {
     const auto* selector = glyph.selector;
-    values.factor =
-        ComputeRangeSelectorFactor(selector, glyph.glyphIndex, glyph.totalGlyphs,
-                                   EvalFloatChannel(chSet.rangeStartCh, t, selector->start),
-                                   EvalFloatChannel(chSet.rangeEndCh, t, selector->end),
-                                   EvalFloatChannel(chSet.rangeOffsetCh, t, selector->offset),
-                                   EvalFloatChannel(chSet.rangeEaseInCh, t, selector->easeIn),
-                                   EvalFloatChannel(chSet.rangeEaseOutCh, t, selector->easeOut),
-                                   EvalFloatChannel(chSet.rangeWeightCh, t, selector->weight));
+    values.factor = ComputeRangeSelectorFactor(
+        selector, glyph.glyphIndex, glyph.totalGlyphs,
+        EvalFloatChannel(chSet.rangeStartCh, t, selector->start, chSet.frameRate),
+        EvalFloatChannel(chSet.rangeEndCh, t, selector->end, chSet.frameRate),
+        EvalFloatChannel(chSet.rangeOffsetCh, t, selector->offset, chSet.frameRate),
+        EvalFloatChannel(chSet.rangeEaseInCh, t, selector->easeIn, chSet.frameRate),
+        EvalFloatChannel(chSet.rangeEaseOutCh, t, selector->easeOut, chSet.frameRate),
+        EvalFloatChannel(chSet.rangeWeightCh, t, selector->weight, chSet.frameRate));
   }
   values.absFactor = std::abs(values.factor);
-  values.posX = EvalFloatChannel(chSet.modPosXCh, t, modifier->position.x);
-  values.posY = EvalFloatChannel(chSet.modPosYCh, t, modifier->position.y);
-  values.rotation = EvalFloatChannel(chSet.modRotationCh, t, modifier->rotation);
-  values.scaleX = EvalFloatChannel(chSet.modScaleXCh, t, modifier->scale.x);
-  values.scaleY = EvalFloatChannel(chSet.modScaleYCh, t, modifier->scale.y);
-  values.skew = EvalFloatChannel(chSet.modSkewCh, t, modifier->skew);
-  values.skewAxis = EvalFloatChannel(chSet.modSkewAxisCh, t, modifier->skewAxis);
-  values.anchorX = EvalFloatChannel(chSet.modAnchorXCh, t, modifier->anchor.x);
-  values.anchorY = EvalFloatChannel(chSet.modAnchorYCh, t, modifier->anchor.y);
-  values.alpha = EvalFloatChannel(chSet.modAlphaCh, t, modifier->alpha);
+  values.posX = EvalFloatChannel(chSet.modPosXCh, t, modifier->position.x, chSet.frameRate);
+  values.posY = EvalFloatChannel(chSet.modPosYCh, t, modifier->position.y, chSet.frameRate);
+  values.rotation = EvalFloatChannel(chSet.modRotationCh, t, modifier->rotation, chSet.frameRate);
+  values.scaleX = EvalFloatChannel(chSet.modScaleXCh, t, modifier->scale.x, chSet.frameRate);
+  values.scaleY = EvalFloatChannel(chSet.modScaleYCh, t, modifier->scale.y, chSet.frameRate);
+  values.skew = EvalFloatChannel(chSet.modSkewCh, t, modifier->skew, chSet.frameRate);
+  values.skewAxis = EvalFloatChannel(chSet.modSkewAxisCh, t, modifier->skewAxis, chSet.frameRate);
+  values.anchorX = EvalFloatChannel(chSet.modAnchorXCh, t, modifier->anchor.x, chSet.frameRate);
+  values.anchorY = EvalFloatChannel(chSet.modAnchorYCh, t, modifier->anchor.y, chSet.frameRate);
+  values.alpha = EvalFloatChannel(chSet.modAlphaCh, t, modifier->alpha, chSet.frameRate);
   return values;
 }
 
@@ -206,7 +206,8 @@ void AppendGlyphFill(std::string& decls, const RangeSelectorGlyph& glyph,
       !(modifier->fillColor.has_value() && (glyph.composed || glyph.selector != nullptr))) {
     return;
   }
-  Color tint = EvalColorChannel(chSet.modFillColorCh, t, modifier->fillColor.value_or(Color()));
+  Color tint = EvalColorChannel(chSet.modFillColorCh, t, modifier->fillColor.value_or(Color()),
+                                chSet.frameRate);
   // The static writer blends the modifier colour into the text's own fill by the glyph factor and
   // paints the untouched base colour at factor 0. Mirror both branches with this frame's factor:
   // painting the modifier colour at factor 0 would tint a glyph the modifier does not reach.
@@ -234,13 +235,14 @@ void AppendSpanStroke(std::string& decls, const RangeSelectorGlyph& glyph,
   // width.
   Color strokeColor = glyph.baseStrokeColor;
   if (chSet.modStrokeColorCh != nullptr) {
-    Color tint = EvalColorChannel(chSet.modStrokeColorCh, t,
-                                  modifier->strokeColor.value_or(glyph.baseStrokeColor));
+    Color tint =
+        EvalColorChannel(chSet.modStrokeColorCh, t,
+                         modifier->strokeColor.value_or(glyph.baseStrokeColor), chSet.frameRate);
     strokeColor = (glyph.hasBaseStrokeColor && absF > 0.0f)
                       ? LerpColor(glyph.baseStrokeColor, tint, absF)
                       : tint;
   }
-  float width = EvalFloatChannel(chSet.modStrokeWidthCh, t, glyph.baseStrokeWidth);
+  float width = EvalFloatChannel(chSet.modStrokeWidthCh, t, glyph.baseStrokeWidth, chSet.frameRate);
   width = glyph.baseStrokeWidth + (width - glyph.baseStrokeWidth) * absF;
   // `-webkit-text-stroke` takes a single colour, so the painter's own alpha has to ride in it: the
   // static tag uses `ColorToRGBA(colour, stroke->alpha)` for the same reason.
@@ -255,8 +257,8 @@ void AppendSvgStroke(std::string& decls, const RangeSelectorGlyph& glyph,
                      const BundleChannelSet& chSet, Frame t, float absF) {
   const TextModifier* modifier = glyph.modifier;
   if (chSet.modStrokeColorCh != nullptr && glyph.hasBaseStrokeColor) {
-    Color tint =
-        EvalColorChannel(chSet.modStrokeColorCh, t, modifier->strokeColor.value_or(Color()));
+    Color tint = EvalColorChannel(chSet.modStrokeColorCh, t,
+                                  modifier->strokeColor.value_or(Color()), chSet.frameRate);
     // The glyph keeps its own outline and the modifier colour is mixed in by the selector factor:
     // scaling the alpha instead measured 0.917 against 0.971 for the mix.
     Color painted = (glyph.hasBaseStrokeColor && absF > 0.0f)
@@ -265,7 +267,8 @@ void AppendSvgStroke(std::string& decls, const RangeSelectorGlyph& glyph,
     AppendCssDecl(decls, "stroke", ColorToSVGHex(painted));
   }
   if (chSet.modStrokeWidthCh != nullptr && glyph.hasBaseStrokeWidth) {
-    float width = EvalFloatChannel(chSet.modStrokeWidthCh, t, modifier->strokeWidth.value_or(0.0f));
+    float width = EvalFloatChannel(chSet.modStrokeWidthCh, t, modifier->strokeWidth.value_or(0.0f),
+                                   chSet.frameRate);
     // Same mix, against the text's own stroke width rather than zero.
     width = glyph.baseStrokeWidth + (width - glyph.baseStrokeWidth) * absF;
     // A negative width is not a valid CSS length: the declaration would be dropped and the tag's
@@ -309,7 +312,7 @@ std::string ModifierGlyphDecls(const RangeSelectorGlyph& glyph, const BundleChan
 // channel, so the keys alone describe it; a bundle whose channels disagree on easing falls back to
 // evenly spaced linear stops.
 std::string EmitModifierGlyphStops(const BundleChannelSet& chSet, const BundleTimingInfo& timing,
-                                   bool* outSampled) {
+                                   bool* outSampled, bool* outSpringSampled) {
   if (timing.effectiveDuration <= 0 || chSet.rangeGlyph == nullptr) {
     return {};
   }
@@ -363,6 +366,7 @@ std::string EmitModifierGlyphStops(const BundleChannelSet& chSet, const BundleTi
       }
     }
   }
+  AddSpringSampleStops(chSet, windowStart, windowEnd, times, outSpringSampled);
   std::string stops = {};
   for (Frame t : times) {
     std::string decls = ModifierGlyphDecls(glyph, chSet, t);

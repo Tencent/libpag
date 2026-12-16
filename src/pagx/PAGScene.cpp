@@ -1256,6 +1256,9 @@ void PAGScene::onNodesChanged(const std::vector<Node*>& dirtyNodes,
     }
   }
   if (timelineStructureDirty) {
+    // Cached top-level timeline handles outlive this rebuild, so invalidate their resolved targets
+    // before dropping the scene-owned instances.
+    markTimelineTargetsDirty();
     if (_rootComposition != nullptr) {
       _rootComposition->resetTimelines();
     }

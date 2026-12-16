@@ -20,6 +20,8 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
+#include <vector>
 #include "pagx/types/Color.h"
 #include "pagx/types/Point.h"
 
@@ -72,8 +74,7 @@ enum class SpringEasingModel : uint8_t {
   /**
    * Interval-normalized spring. The segment duration is one normalized time unit; bounce maps to
    * damping (0 = critical, positive = underdamped, negative = overdamped) and the decay is chosen
-   * so both the displacement and velocity residuals at the segment end stay within the settle
-   * tolerance.
+   * so the response envelope reaches the settle tolerance at the segment end.
    */
   NormalizedV1 = 0,
   /**
@@ -125,6 +126,18 @@ struct SpringEasing {
    * The parameter-to-curve mapping used to evaluate the spring.
    */
   SpringEasingModel model = SpringEasingModel::NormalizedV1;
+
+  /**
+   * Whether the authored spring declaration failed validation and its attributes are kept
+   * verbatim in rawAttributes. Exporters write rawAttributes instead of the parsed fields.
+   */
+  bool preserveRaw = false;
+
+  /**
+   * The authored spring attribute name/value pairs in document order, populated when preserveRaw
+   * is true. Empty when the declaration carried no spring attributes.
+   */
+  std::vector<std::pair<std::string, std::string>> rawAttributes = {};
 };
 
 /**

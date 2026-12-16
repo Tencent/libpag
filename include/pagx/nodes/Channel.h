@@ -64,20 +64,47 @@ class Channel : public Node {
    * @return the interpolated value at the given frame.
    */
   KeyValue evaluateAt(Frame frame) const {
-    return onEvaluateAtFrame(frame);
+    return onEvaluateAtFrame(frame, 60.0f);
+  }
+
+  /**
+   * Evaluates the channel value at the given Frame index using the supplied frameRate as the
+   * time base for physical springs. The frame position is sampled directly at the integer frame,
+   * so exact keyframe times resolve at their keyframe boundary. Non-positive frame rates fall
+   * back to the PAGX default of 60 fps.
+   * @param frame the frame index to sample.
+   * @param frameRate the animation frame rate used by physical springs; non-positive values use
+   *        the PAGX default of 60 fps.
+   * @return the interpolated value at the given frame.
+   */
+  KeyValue evaluateAtFrame(Frame frame, float frameRate) const {
+    return onEvaluateAtFrame(frame, frameRate > 0.0f ? frameRate : 60.0f);
   }
 
   /**
    * Evaluates the channel value at the given time in microseconds, using the supplied frameRate
    * to convert microseconds to a continuous frame position. Implementations perform interpolation
    * in double precision to avoid losing precision when the timeline is driven by microsecond
-   * deltas.
+   * deltas. Trailing physical spring tails are enabled.
    * @param microseconds the time to sample, in microseconds.
    * @param frameRate the frame rate used to map microseconds to a frame position.
    * @return the interpolated value at the given time.
    */
   KeyValue evaluateAt(int64_t microseconds, float frameRate) const {
-    return onEvaluateAtMicros(microseconds, frameRate);
+    return onEvaluateAtMicros(microseconds, frameRate, true);
+  }
+
+  /**
+   * Evaluates the channel value at the given time in microseconds, optionally suppressing a
+   * trailing physical spring tail.
+   * @param microseconds the time to sample, in microseconds.
+   * @param frameRate the frame rate used to map microseconds to a frame position.
+   * @param includeTrailingSpringTail when false, a physical spring in the last segment returns the
+   *        last keyframe value at and beyond its time instead of evaluating the spring response.
+   * @return the interpolated value at the given time.
+   */
+  KeyValue evaluateAt(int64_t microseconds, float frameRate, bool includeTrailingSpringTail) const {
+    return onEvaluateAtMicros(microseconds, frameRate, includeTrailingSpringTail);
   }
 
   NodeType nodeType() const override {
@@ -88,8 +115,9 @@ class Channel : public Node {
   Channel() = default;
 
  private:
-  virtual KeyValue onEvaluateAtFrame(Frame frame) const = 0;
-  virtual KeyValue onEvaluateAtMicros(int64_t microseconds, float frameRate) const = 0;
+  virtual KeyValue onEvaluateAtFrame(Frame frame, float frameRate) const = 0;
+  virtual KeyValue onEvaluateAtMicros(int64_t microseconds, float frameRate,
+                                      bool includeTrailingSpringTail) const = 0;
 
   friend class PAGXDocument;
 };
@@ -116,8 +144,9 @@ class TypedChannel : public Channel {
   // PAGImage alternative is excluded since it is not interpolated. The implementation runs through
   // the runtime KeyframeEvaluator helper so that bezier easing and Color/float lerp logic stay out
   // of this public header.
-  KeyValue onEvaluateAtFrame(Frame frame) const override;
-  KeyValue onEvaluateAtMicros(int64_t microseconds, float frameRate) const override;
+  KeyValue onEvaluateAtFrame(Frame frame, float frameRate) const override;
+  KeyValue onEvaluateAtMicros(int64_t microseconds, float frameRate,
+                              bool includeTrailingSpringTail) const override;
 
   friend class PAGXDocument;
 };

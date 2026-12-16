@@ -1228,11 +1228,12 @@
     <xs:attribute name="springStiffness" type="SpringStiffnessType"/>
     <xs:attribute name="springDamping" type="SpringDampingType"/>
     <xs:attribute name="springMass" type="SpringMassType"/>
-    <xs:attribute name="springModel" type="SpringEasingModelType" default="normalized-v1"/>
-    <!-- springBounce is required for springModel="normalized-v1"; springStiffness,
-         springDamping and springMass are required for springModel="physical-v1". Attributes from
-         the other model are rejected, and all spring attributes are rejected on other
-         interpolation types. -->
+    <xs:attribute name="springModel" type="SpringEasingModelType"/>
+    <!-- springModel defaults to normalized-v1 when omitted on Spring interpolation; the importer
+         applies that default. springBounce is required for springModel="normalized-v1";
+         springStiffness, springDamping and springMass are required for springModel="physical-v1".
+         Attributes from the other model are rejected, and all spring attributes are rejected on
+         other interpolation types. -->
     <!-- Deprecated aliases for bezierOut/bezierIn, kept for backward compatibility. -->
     <xs:attribute name="bezier-out" type="PointType"/>
     <xs:attribute name="bezier-in" type="PointType"/>
@@ -1320,11 +1321,12 @@
     <xs:attribute name="springStiffness" type="SpringStiffnessType"/>
     <xs:attribute name="springDamping" type="SpringDampingType"/>
     <xs:attribute name="springMass" type="SpringMassType"/>
-    <xs:attribute name="springModel" type="SpringEasingModelType" default="normalized-v1"/>
-    <!-- springBounce is required for springModel="normalized-v1"; springStiffness,
-         springDamping and springMass are required for springModel="physical-v1". Attributes from
-         the other model are rejected, and all spring attributes are rejected on other
-         interpolation types. -->
+    <xs:attribute name="springModel" type="SpringEasingModelType"/>
+    <!-- springModel defaults to normalized-v1 when omitted on Spring interpolation; the importer
+         applies that default. springBounce is required for springModel="normalized-v1";
+         springStiffness, springDamping and springMass are required for springModel="physical-v1".
+         Attributes from the other model are rejected, and all spring attributes are rejected on
+         other interpolation types. -->
     <!-- Deprecated aliases for bezierOut/bezierIn, kept for backward compatibility. -->
     <xs:attribute name="bezier-out" type="PointType"/>
     <xs:attribute name="bezier-in" type="PointType"/>

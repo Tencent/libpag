@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cmath>
 #include <string>
+#include <type_traits>
 #include <vector>
 #include "pagx/nodes/Keyframe.h"
 #include "pagx/runtime/EasingMath.h"
@@ -33,6 +34,24 @@
 #include "pagx/utils/ColorSpaceUtils.h"
 
 namespace pagx {
+
+// Value types that interpolate continuously between keyframes. Discrete value types keep the
+// left value inside a segment and switch to the last keyframe at the end boundary without
+// evaluating a trailing physical spring tail.
+template <typename T>
+struct IsContinuousKeyframeValue : std::false_type {};
+
+template <>
+struct IsContinuousKeyframeValue<float> : std::true_type {};
+
+template <>
+struct IsContinuousKeyframeValue<Color> : std::true_type {};
+
+template <>
+struct IsContinuousKeyframeValue<Matrix> : std::true_type {};
+
+template <>
+struct IsContinuousKeyframeValue<Matrix3D> : std::true_type {};
 
 // Continuous lerp for value types that support smooth interpolation. Discrete types specialize
 // below to ignore the eased fraction and return the start value (Hold semantics). The primary
@@ -244,10 +263,12 @@ static bool ResolveTrailingPhysicalSpring(const std::vector<Keyframe<T>>& keyfra
 // segment start) per the ownership rule: keyframes[i].interpolation describes the i -> i+1
 // segment, with keyframes[i].bezierOut and keyframes[i+1].bezierIn forming the Bezier handles and
 // keyframes[i].spring carrying the Spring parameters. frameRate converts the segment span to
-// seconds for physical springs.
+// seconds for physical springs. includeTrailingSpringTail controls whether a physical spring in
+// the last segment keeps evaluating past the last keyframe; continuous types only.
 template <typename T>
 T EvaluateKeyframeSequence(const std::vector<Keyframe<T>>& keyframes, double framePosition,
-                           bool pivotInterpolation = false, float frameRate = 60.0f) {
+                           bool pivotInterpolation = false, float frameRate = 60.0f,
+                           bool includeTrailingSpringTail = true) {
   if (keyframes.empty()) {
     return T{};
   }
@@ -255,12 +276,16 @@ T EvaluateKeyframeSequence(const std::vector<Keyframe<T>>& keyframes, double fra
     return keyframes.front().value;
   }
   if (framePosition >= static_cast<double>(keyframes.back().time)) {
-    const Keyframe<T>* left = nullptr;
-    const Keyframe<T>* right = nullptr;
-    double progress = 0.0;
-    if (ResolveTrailingPhysicalSpring(keyframes, framePosition, frameRate, &left, &right,
-                                      &progress)) {
-      return LerpKeyframeValueWithMode<T>(left->value, right->value, progress, pivotInterpolation);
+    if constexpr (IsContinuousKeyframeValue<T>::value) {
+      const Keyframe<T>* left = nullptr;
+      const Keyframe<T>* right = nullptr;
+      double progress = 0.0;
+      if (includeTrailingSpringTail &&
+          ResolveTrailingPhysicalSpring(keyframes, framePosition, frameRate, &left, &right,
+                                        &progress)) {
+        return LerpKeyframeValueWithMode<T>(left->value, right->value, progress,
+                                            pivotInterpolation);
+      }
     }
     return keyframes.back().value;
   }
@@ -278,9 +303,11 @@ T EvaluateKeyframeSequence(const std::vector<Keyframe<T>>& keyframes, double fra
 // distance has to mix its projection coefficient to stay in step with a browser's perspective().
 // Every value returned from a keyframe goes through SanitizePerspectiveDistance, so an invalid
 // negative key reads as "no projection" at the endpoints and in a hold segment just as it does
-// inside a blended segment.
+// inside a blended segment. includeTrailingSpringTail has the same meaning as in
+// EvaluateKeyframeSequence.
 inline float EvaluatePerspectiveSequence(const std::vector<Keyframe<float>>& keyframes,
-                                         double framePosition, float frameRate = 60.0f) {
+                                         double framePosition, float frameRate = 60.0f,
+                                         bool includeTrailingSpringTail = true) {
   if (keyframes.empty()) {
     return 0.0f;
   }
@@ -288,12 +315,14 @@ inline float EvaluatePerspectiveSequence(const std::vector<Keyframe<float>>& key
     return SanitizePerspectiveDistance(keyframes.front().value);
   }
   if (framePosition >= static_cast<double>(keyframes.back().time)) {
-    const Keyframe<float>* left = nullptr;
-    const Keyframe<float>* right = nullptr;
-    double progress = 0.0;
-    if (ResolveTrailingPhysicalSpring(keyframes, framePosition, frameRate, &left, &right,
-                                      &progress)) {
-      return MixPerspectiveDistance(left->value, right->value, static_cast<float>(progress));
+    if (includeTrailingSpringTail) {
+      const Keyframe<float>* left = nullptr;
+      const Keyframe<float>* right = nullptr;
+      double progress = 0.0;
+      if (ResolveTrailingPhysicalSpring(keyframes, framePosition, frameRate, &left, &right,
+                                        &progress)) {
+        return MixPerspectiveDistance(left->value, right->value, static_cast<float>(progress));
+      }
     }
     return SanitizePerspectiveDistance(keyframes.back().value);
   }

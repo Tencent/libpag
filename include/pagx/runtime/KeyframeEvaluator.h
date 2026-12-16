@@ -76,7 +76,7 @@ KeyValue EvaluateKeyframeSegment(const KeyValue& leftValue, const KeyValue& righ
 
 /**
  * Returns the time in seconds after which a physical spring's response envelope stays within the
- * settle tolerance used by the normalized model (about 1% of the span).
+ * settle tolerance used by the normalized model (0.1% of the span).
  *
  * Only PhysicalV1 has a real-time base; NormalizedV1 returns 0 because its duration is defined by
  * the keyframe interval. Undamped physical springs never settle and return positive infinity.
