@@ -19,6 +19,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -128,16 +129,21 @@ struct SpringEasing {
   SpringEasingModel model = SpringEasingModel::NormalizedV1;
 
   /**
-   * Whether the authored spring declaration failed validation and its attributes are kept
-   * verbatim in rawAttributes. Exporters write rawAttributes instead of the parsed fields.
+   * Whether this spring declaration is valid. Importer sets false when the authored spring
+   * parameters fail validation; runtime evaluation falls back to linear for invalid springs.
    */
-  bool preserveRaw = false;
+  bool valid = true;
+};
 
+/**
+ * SpringEasingRawDeclaration holds the authored spring attributes of a keyframe or transition
+ * whose spring declaration failed validation, so exporters can write them back verbatim.
+ */
+struct SpringEasingRawDeclaration {
   /**
-   * The authored spring attribute name/value pairs in document order, populated when preserveRaw
-   * is true. Empty when the declaration carried no spring attributes.
+   * The authored spring attribute name/value pairs in document order.
    */
-  std::vector<std::pair<std::string, std::string>> rawAttributes = {};
+  std::vector<std::pair<std::string, std::string>> attributes = {};
 };
 
 /**
@@ -195,6 +201,12 @@ struct Keyframe {
    * segment from this keyframe to the next and are ignored by other interpolation types.
    */
   SpringEasing spring = {};
+
+  /**
+   * The authored spring attributes retained for lossless export only when spring validation
+   * failed; null when the declaration parsed successfully.
+   */
+  std::shared_ptr<const SpringEasingRawDeclaration> rawSpring = nullptr;
 };
 
 }  // namespace pagx

@@ -203,6 +203,9 @@ void AppendRulePlan(std::vector<RulePlan>& plans, const BundleChannelSet& channe
   RulePlan plan = {};
   plan.channels = channels;
   plan.timing = timing;
+  if (plan.channels.suppressTrailingSpringTailAtEnd) {
+    plan.channels.trailingSpringTailWindowEnd = timing.bundleShiftFrames + timing.effectiveDuration;
+  }
   plans.push_back(std::move(plan));
 }
 
@@ -281,12 +284,7 @@ std::vector<RulePlan> PlanBundleRules(const BundleChannelSet& chSet, const Bundl
     restSet.easingSegmentEnds.insert(ends);
   }
   for (const auto& spring : chSet.opacityGroupSpringSegments) {
-    auto inserted = restSet.springSegments.emplace(spring.first, spring.second);
-    if (!inserted.second) {
-      inserted.first->second.end = std::max(inserted.first->second.end, spring.second.end);
-      inserted.first->second.extendToWindowEnd =
-          inserted.first->second.extendToWindowEnd || spring.second.extendToWindowEnd;
-    }
+    MergeSpringSegmentRange(restSet.springSegments, spring.first, spring.second);
   }
   for (Frame frame : chSet.opacityGroupMixed) {
     restSet.mixedEasingTimes.insert(frame);
@@ -322,7 +320,7 @@ bool CompileMaskBundle(CompileContext& c, const MountGroup& group, const DomTarg
   for (Frame t : stopTimes) {
     // The tag already carries the mask's ancestor transform; d stays in its own frame.
     std::string d = RebuildAnimatedPathSVGString(bundle.maskPath, chSet.pointX, chSet.pointY,
-                                                 EvalFrameFor(chSet, t), chSet.frameRate);
+                                                 EvalFrameFor(chSet, t), chSet);
     Frame relTime = (t >= windowStart) ? (t - windowStart) : 0;
     // The mask writes `d` directly instead of going through the CSS emitters, so it has to carry its
     // own timing: a hold key on a mask point used to be sampled like any other and the vertex crept
@@ -578,7 +576,8 @@ BundlePlan PrepareBundleChannels(CompileContext& c, const MountGroup& group,
   // rule below collapses onto that frame.
   const bool pausedMount = !group.playing;
   chSet = CollectBundleChannels(c.doc, bundle, c.solidToPainter, c.maskPathToLayer, anim->duration,
-                                anim->frameRate, c.ctx.animation.objectOwner);
+                                anim->frameRate, anim->loop == LoopMode::Once,
+                                c.ctx.animation.objectOwner);
   if (bundle.rangeGlyphIndex >= 0) {
     chSet.rangeGlyph = &c.ctx.animation.rangeSelectorGlyphs[bundle.rangeGlyphIndex];
   }
@@ -610,6 +609,10 @@ BundlePlan PrepareBundleChannels(CompileContext& c, const MountGroup& group,
     return BundlePlan::Skip;
   }
   timing = ComputeBundleTiming(anim, group.offset, chSet);
+  if (anim->loop == LoopMode::Once) {
+    chSet.suppressTrailingSpringTailAtEnd = true;
+    chSet.trailingSpringTailWindowEnd = timing.bundleShiftFrames + timing.effectiveDuration;
+  }
   if (pausedMount) {
     // Layout and every keyed output must evaluate the same held frame.
     chSet.pausedFrame = PausedPoseFrame(timing);

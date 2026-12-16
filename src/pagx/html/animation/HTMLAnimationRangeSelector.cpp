@@ -26,14 +26,16 @@
 #include "pagx/nodes/Channel.h"
 #include "pagx/nodes/RangeSelector.h"
 #include "pagx/nodes/TextModifier.h"
+#include "pagx/runtime/KeyframeEvaluatorImpl.h"
 #include "pagx/utils/StringParser.h"
 
 namespace pagx {
 namespace html_animation {
 
-// Value of a linear / hold float channel at a fractional frame. A glyph's factor crosses the
-// selector edges between keys, so its stops do not land on whole frames.
-double EvalLinearFloatAt(const Channel* ch, double t, double fallback) {
+// Value of a float channel at a fractional frame position. A glyph's factor crosses the selector
+// edges between keys, so its stops do not land on whole frames.
+double EvalChannelFloatAt(const BundleChannelSet& chSet, const Channel* ch, double t,
+                          double fallback) {
   if (ch == nullptr || ch->valueType() != ChannelValueType::Float) {
     return fallback;
   }
@@ -41,43 +43,32 @@ double EvalLinearFloatAt(const Channel* ch, double t, double fallback) {
   if (keys.empty()) {
     return fallback;
   }
-  if (t <= static_cast<double>(keys.front().time)) {
-    return keys.front().value;
-  }
-  for (size_t k = 0; k + 1 < keys.size(); ++k) {
-    double t1 = static_cast<double>(keys[k + 1].time);
-    if (t >= t1) {
-      continue;
-    }
-    if (keys[k].interpolation != KeyframeInterpolationType::Linear) {
-      return keys[k].value;
-    }
-    double t0 = static_cast<double>(keys[k].time);
-    double u = t1 > t0 ? (t - t0) / (t1 - t0) : 1.0;
-    return keys[k].value + (keys[k + 1].value - keys[k].value) * u;
-  }
-  return keys.back().value;
+  const bool includeTrailingSpringTail =
+      !ShouldSuppressTrailingSpringTail(chSet, t);
+  return EvaluateKeyframeSequence<float>(keys, t, false, chSet.frameRate,
+                                         includeTrailingSpringTail);
 }
 
 RangeValues RangeValuesAt(const BundleChannelSet& chSet, double t) {
   const RangeSelector* selector = chSet.rangeGlyph->selector;
   t = EvalFrameForAt(chSet, t);
-  return {EvalLinearFloatAt(chSet.rangeStartCh, t, selector->start),
-          EvalLinearFloatAt(chSet.rangeEndCh, t, selector->end),
-          EvalLinearFloatAt(chSet.rangeOffsetCh, t, selector->offset)};
+  return {EvalChannelFloatAt(chSet, chSet.rangeStartCh, t, selector->start),
+          EvalChannelFloatAt(chSet, chSet.rangeEndCh, t, selector->end),
+          EvalChannelFloatAt(chSet, chSet.rangeOffsetCh, t, selector->offset)};
 }
 
 // The glyph's combined factor at time t, clamped exactly like the static export.
 double RangeGlyphFactorAt(const BundleChannelSet& chSet, double t) {
   const RangeSelectorGlyph* glyph = chSet.rangeGlyph;
+  t = EvalFrameForAt(chSet, t);
   RangeValues values = RangeValuesAt(chSet, t);
   const RangeSelector* selector = glyph->selector;
   float factor = ComputeRangeSelectorFactor(
       selector, glyph->glyphIndex, glyph->totalGlyphs, static_cast<float>(values.start),
       static_cast<float>(values.end), static_cast<float>(values.offset),
-      EvalLinearFloatAt(chSet.rangeEaseInCh, t, selector->easeIn),
-      EvalLinearFloatAt(chSet.rangeEaseOutCh, t, selector->easeOut),
-      EvalLinearFloatAt(chSet.rangeWeightCh, t, selector->weight));
+      EvalChannelFloatAt(chSet, chSet.rangeEaseInCh, t, selector->easeIn),
+      EvalChannelFloatAt(chSet, chSet.rangeEaseOutCh, t, selector->easeOut),
+      EvalChannelFloatAt(chSet, chSet.rangeWeightCh, t, selector->weight));
   return std::clamp(static_cast<double>(factor), -1.0, 1.0);
 }
 

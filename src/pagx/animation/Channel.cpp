@@ -48,17 +48,17 @@ KeyValue EvaluateChannel(const std::vector<Keyframe<T>>& keyframes, double frame
 }  // namespace
 
 template <typename T>
-KeyValue TypedChannel<T>::onEvaluateAtFrame(Frame frame, float frameRate) const {
+KeyValue TypedChannel<T>::onEvaluateAtFrame(Frame frame, float frameRate,
+                                            bool includeTrailingSpringTail) const {
   return EvaluateChannel(keyframes, static_cast<double>(frame), name, pivotInterpolation, frameRate,
-                         true);
+                         includeTrailingSpringTail);
 }
 
 template <typename T>
 KeyValue TypedChannel<T>::onEvaluateAtMicros(int64_t microseconds, float frameRate,
                                              bool includeTrailingSpringTail) const {
   double framePosition =
-      frameRate > 0.0f ? static_cast<double>(microseconds) * static_cast<double>(frameRate) / 1.0e6
-                       : 0.0;
+      static_cast<double>(microseconds) * static_cast<double>(frameRate) / 1.0e6;
   return EvaluateChannel(keyframes, framePosition, name, pivotInterpolation, frameRate,
                          includeTrailingSpringTail);
 }

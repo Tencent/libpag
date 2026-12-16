@@ -40,9 +40,9 @@ void EmitShadowStyleCssAtFrame(const DomTargetBundle& bundle, const BundleChanne
   }
   auto* style = static_cast<const DropShadowStyle*>(chSet.shadowStyleTarget);
   const auto& box = bundle.shadowBox;
-  float spread = EvalFloatChannel(chSet.shadowSpreadCh, t, style->spread, chSet.frameRate);
-  float dx = EvalFloatChannel(chSet.shadowOffsetXCh, t, style->offsetX, chSet.frameRate);
-  float dy = EvalFloatChannel(chSet.shadowOffsetYCh, t, style->offsetY, chSet.frameRate);
+  float spread = EvalFloatChannel(chSet, chSet.shadowSpreadCh, t, style->spread);
+  float dx = EvalFloatChannel(chSet, chSet.shadowOffsetXCh, t, style->offsetX);
+  float dy = EvalFloatChannel(chSet, chSet.shadowOffsetYCh, t, style->offsetY);
   AppendCssDecl(decls, "left", CssFloatToString(box.left + dx - spread) + "px");
   AppendCssDecl(decls, "top", CssFloatToString(box.top + dy - spread) + "px");
   AppendCssDecl(decls, "width", CssFloatToString(box.width + 2.0f * spread) + "px");
@@ -54,7 +54,7 @@ void EmitShadowStyleCssAtFrame(const DomTargetBundle& bundle, const BundleChanne
   if (chSet.shadowColorCh != nullptr) {
     AppendCssDecl(
         decls, "background-color",
-        ColorToRGBA(EvalColorChannel(chSet.shadowColorCh, t, style->color, chSet.frameRate)));
+        ColorToRGBA(EvalColorChannel(chSet, chSet.shadowColorCh, t, style->color)));
   }
 }
 
@@ -79,8 +79,8 @@ void EmitFilterCssAtFrame(const DomTargetBundle& bundle, const BundleChannelSet&
     const FilterChannelSlot* fc = (fIt != chSet.filterChMap.end()) ? &fIt->second : nullptr;
     if (f->nodeType() == NodeType::BlurFilter) {
       auto* bf = static_cast<const BlurFilter*>(f);
-      float bx = fc ? EvalFloatChannel(fc->blurX, t, bf->blurX, chSet.frameRate) : bf->blurX;
-      float by = fc ? EvalFloatChannel(fc->blurY, t, bf->blurY, chSet.frameRate) : bf->blurY;
+      float bx = fc ? EvalFloatChannel(chSet, fc->blurX, t, bf->blurX) : bf->blurX;
+      float by = fc ? EvalFloatChannel(chSet, fc->blurY, t, bf->blurY) : bf->blurY;
       // CSS blur() takes a single radius applied to both axes, so differing blurX and blurY can only
       // be approximated. Averaging them is what the static shadow-box path does, so the same authored
       // value renders the same way whether or not the layer is animated. A per-axis blur needs an SVG
@@ -90,11 +90,11 @@ void EmitFilterCssAtFrame(const DomTargetBundle& bundle, const BundleChannelSet&
       filterVal += "blur(" + CssFloatToString(r) + "px)";
     } else if (f->nodeType() == NodeType::DropShadowFilter) {
       auto* ds = static_cast<const DropShadowFilter*>(f);
-      float ox = fc ? EvalFloatChannel(fc->offsetX, t, ds->offsetX, chSet.frameRate) : ds->offsetX;
-      float oy = fc ? EvalFloatChannel(fc->offsetY, t, ds->offsetY, chSet.frameRate) : ds->offsetY;
-      float bx = fc ? EvalFloatChannel(fc->blurX, t, ds->blurX, chSet.frameRate) : ds->blurX;
-      float by = fc ? EvalFloatChannel(fc->blurY, t, ds->blurY, chSet.frameRate) : ds->blurY;
-      Color col = fc ? EvalColorChannel(fc->color, t, ds->color, chSet.frameRate) : ds->color;
+      float ox = fc ? EvalFloatChannel(chSet, fc->offsetX, t, ds->offsetX) : ds->offsetX;
+      float oy = fc ? EvalFloatChannel(chSet, fc->offsetY, t, ds->offsetY) : ds->offsetY;
+      float bx = fc ? EvalFloatChannel(chSet, fc->blurX, t, ds->blurX) : ds->blurX;
+      float by = fc ? EvalFloatChannel(chSet, fc->blurY, t, ds->blurY) : ds->blurY;
+      Color col = fc ? EvalColorChannel(chSet, fc->color, t, ds->color) : ds->color;
       // `ColorToRGBA(color, extra)` already multiplies by `color.alpha`, and this filter has no
       // separate alpha field (the runtime uses the colour as-is), so handing it `col.alpha` again
       // squared a 0.5 shadow down to 0.25 whenever any channel of the chain was animated.

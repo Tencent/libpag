@@ -52,7 +52,7 @@ static void ApplyResolved(
     auto* targetNode = entry.first;
     for (auto* channel : entry.second) {
       auto value =
-          channel->evaluateAt(microseconds, animation->frameRate, includeTrailingSpringTail);
+          channel->evaluateAtTime(microseconds, animation->frameRate, includeTrailingSpringTail);
       binding->apply(targetNode, channel->name, value, mix);
     }
   }

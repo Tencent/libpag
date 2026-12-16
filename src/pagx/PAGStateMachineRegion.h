@@ -60,6 +60,9 @@ struct PAGStateMachine::RegionInstance {
   const State* currentState = nullptr;
   std::shared_ptr<PAGAnimation> currentTimeline;
   float mix = 1.0f;
+  // High-water mark of the incoming state's crossfade weight; spring curves ring after peaking,
+  // so the applied weight is saturated here to keep the incoming state from receding.
+  float peakIncomingWeight = 0.0f;
   const StateTransition* transition = nullptr;
   std::vector<FadingState> fadingOut;
   std::set<std::string> consumedTriggers;

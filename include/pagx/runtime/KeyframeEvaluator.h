@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <optional>
 #include "pagx/nodes/KeyValue.h"
 #include "pagx/nodes/Keyframe.h"
 #include "pagx/types/Point.h"
@@ -29,9 +30,12 @@ namespace pagx {
  * playback (EvaluateKeyframeSequence), segment sampling and state-machine crossfades, so a curve
  * cannot diverge between the canvas, the curve editor and exported frames.
  *
- * None and Hold return 0 (the segment start). Linear returns progress unchanged and may
- * extrapolate outside [0, 1]. Bezier and Spring clamp progress to [0, 1]; their result may lie
- * outside [0, 1] to express overshoot.
+ * None and Hold return 0 before the segment end and 1 at progress >= 1. Linear returns progress
+ * unchanged and may extrapolate outside [0, 1]. Bezier and Spring clamp progress to [0, 1]; their
+ * result may lie outside [0, 1] to express overshoot. Spring maps NaN progress to 0 and falls back
+ * to the clamped linear progress when the spring is invalid, its model is unknown, or a PhysicalV1
+ * segment lacks a finite positive duration; NormalizedV1 derives its damping ratio from the
+ * clamped bounce value.
  *
  * @param interpolation the interpolation mode from the segment's left keyframe.
  * @param bezierOut the outgoing bezier handle of the left keyframe.
@@ -39,8 +43,8 @@ namespace pagx {
  * @param spring the spring parameters of the left keyframe.
  * @param progress the normalized position within the segment.
  * @param segmentDurationSeconds the segment length in seconds, used by physical springs. Values
- *        less than or equal to zero make a physical spring fall back to the normalized model
- *        with the damping ratio derived from its physical parameters.
+ *        less than or equal to zero or non-finite make a physical spring fall back to the clamped
+ *        linear progress.
  * @return the eased fraction used to interpolate the segment's values.
  */
 double EvaluateKeyframeInterpolationProgress(KeyframeInterpolationType interpolation,
@@ -51,9 +55,10 @@ double EvaluateKeyframeInterpolationProgress(KeyframeInterpolationType interpola
 /**
  * Evaluates the interpolated value between two adjacent keyframes at a given point within their
  * span. The caller computes `progress = (framePosition - keyIn.time) / (keyOut.time - keyIn.time)`
- * and passes it in; this function only applies the interpolation behavior. The caller is
- * expected to pass `progress` in [0, 1]; for Hold, Bezier and Spring modes, out-of-range values
- * are clamped to the boundaries, while Linear may extrapolate outside that range.
+ * and passes it in; this function only applies the interpolation behavior. None and Hold return
+ * leftValue. The caller is expected to pass `progress` in [0, 1]; for Bezier and Spring modes,
+ * out-of-range values are clamped to the boundaries, while Linear may extrapolate outside that
+ * range.
  *
  * Supported KeyValue types: float, bool, int, std::string, ImageRef, Color, Matrix, PAGImage.
  *
@@ -64,7 +69,8 @@ double EvaluateKeyframeInterpolationProgress(KeyframeInterpolationType interpola
  * @param bezierOut the outgoing bezier handle from keyIn, used when interp is Bezier.
  * @param bezierIn the incoming bezier handle from keyOut, used when interp is Bezier.
  * @param spring the spring parameters from keyIn, used when interp is Spring. A null pointer
- *        selects the default critically damped spring.
+ *        selects the default critically damped spring. Invalid spring parameters fall back to
+ *        linear interpolation.
  * @param segmentDurationSeconds the segment length in seconds, used by physical springs.
  * @return the interpolated KeyValue at the given position.
  */
@@ -75,17 +81,18 @@ KeyValue EvaluateKeyframeSegment(const KeyValue& leftValue, const KeyValue& righ
                                  double segmentDurationSeconds = 0.0);
 
 /**
- * Returns the time in seconds after which a physical spring's response envelope stays within the
- * settle tolerance used by the normalized model (0.1% of the span).
+ * Returns the time in seconds after which a spring's response envelope stays within the settle
+ * tolerance used by the normalized model (0.1% of the span).
  *
- * Only PhysicalV1 has a real-time base; NormalizedV1 returns 0 because its duration is defined by
- * the keyframe interval. Undamped physical springs never settle and return positive infinity.
- * Invalid spring parameters also return 0.
+ * NormalizedV1 returns 0 because its duration is defined by the keyframe interval. PhysicalV1
+ * returns its real-time settle duration; an undamped physical spring (damping == 0) never settles
+ * and returns positive infinity. Invalid parameters, an invalid spring (spring.valid == false) or
+ * an unknown model return std::nullopt.
  *
  * @param spring the spring parameters to measure.
- * @return the settle duration in seconds, 0 when no real-time base applies, or positive infinity
- *         for an undamped spring.
+ * @return the settle duration in seconds, 0 for NormalizedV1, positive infinity for an undamped
+ *         PhysicalV1 spring, or std::nullopt when the spring cannot be measured.
  */
-double EvaluateSpringSettleDurationSeconds(const SpringEasing& spring);
+std::optional<double> EvaluateSpringSettleDurationSeconds(const SpringEasing& spring);
 
 }  // namespace pagx

@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -260,13 +261,17 @@ struct BundleChannelSet {
   // Frame rate of the animation that owns this rule. Channel evaluation converts frame positions
   // with this rate so physical springs use the real-time segment span.
   float frameRate = 60.0f;
+  // A Once animation freezes on its last key at the end of its rule window; channel evaluation at
+  // or past this frame suppresses a trailing physical spring tail.
+  Frame trailingSpringTailWindowEnd = 0;
+  bool suppressTrailingSpringTailAtEnd = false;
   std::unordered_map<Frame, SegmentEasing> stopEasings = {};
   // Times where a stop must be split into linear sub-stops: two channels disagree on the curve, or
   // a spring segment starts there (CSS has no spring timing function).
   std::set<Frame> mixedEasingTimes = {};
   // Start time -> sampled range of spring segments in this rule. Spring easing has no CSS timing
   // function, so each segment is sampled into linear stops across its span.
-  std::unordered_map<Frame, SpringSegmentRange> springSegments = {};
+  std::map<Frame, SpringSegmentRange> springSegments = {};
   std::set<Frame> holdEnds = {};
   // Start time -> end times of the hold segments in this bundle. A hold ends at its own next key,
   // which is not necessarily the next stop of the rule: another channel may have keys in between.
@@ -305,9 +310,9 @@ struct BundleChannelSet {
   std::unordered_map<Frame, Frame> steppedGroupEasingEnds = {};
   std::unordered_map<Frame, Frame> opacityGroupEasingEnds = {};
   std::unordered_map<Frame, Frame> transformGroupEasingEnds = {};
-  std::unordered_map<Frame, SpringSegmentRange> steppedGroupSpringSegments = {};
-  std::unordered_map<Frame, SpringSegmentRange> opacityGroupSpringSegments = {};
-  std::unordered_map<Frame, SpringSegmentRange> transformGroupSpringSegments = {};
+  std::map<Frame, SpringSegmentRange> steppedGroupSpringSegments = {};
+  std::map<Frame, SpringSegmentRange> opacityGroupSpringSegments = {};
+  std::map<Frame, SpringSegmentRange> transformGroupSpringSegments = {};
   // This rule drives a distributing layer's alpha. The stops write that layer's registered variable
   // (a ratio) instead of `opacity`, because the paints consume it themselves. Each layer has its own
   // name so nested fades multiply instead of overwriting each other.

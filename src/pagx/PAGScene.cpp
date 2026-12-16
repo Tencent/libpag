@@ -162,6 +162,53 @@ void ApplyTimelinesForDirtyNodes(PAGComposition* comp, const TimelineReplayAcces
   }
 }
 
+bool HasForeignDirtyNode(const PAGXDocument* document, const std::vector<Node*>& dirtyNodes) {
+  for (auto* node : dirtyNodes) {
+    if (node != nullptr && (document == nullptr || !document->ownsNode(node))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool HasDocumentDirtyNode(const std::vector<Node*>& dirtyNodes) {
+  for (auto* node : dirtyNodes) {
+    if (node != nullptr && node->nodeType() == NodeType::Document) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool IsTimelineDataOnlyBatch(const std::vector<Node*>& dirtyNodes) {
+  for (auto* node : dirtyNodes) {
+    if (node == nullptr) {
+      continue;
+    }
+    auto type = node->nodeType();
+    if (type != NodeType::Channel && type != NodeType::AnimationObject) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool HasTimelineStructureDirtyNode(const std::vector<Node*>& dirtyNodes) {
+  for (auto* node : dirtyNodes) {
+    if (node == nullptr) {
+      continue;
+    }
+    auto type = node->nodeType();
+    if (type == NodeType::Animation || type == NodeType::StateMachine ||
+        type == NodeType::StateRegion || type == NodeType::State ||
+        type == NodeType::StateTransition || type == NodeType::TransitionCondition ||
+        type == NodeType::StateMachineInput) {
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 // Decodes an <Image> resource node into a PAGImage using the same precedence as the renderer's
@@ -1178,14 +1225,7 @@ void PAGScene::onNodesChanged(const std::vector<Node*>& dirtyNodes,
   // this scene embeds. A child document dispatches to this scene through its own notifyChange; in
   // that case the nodes are not owned here, and an external composition is built into the runtime
   // tree once, so it cannot be patched in place — rebuild the whole runtime tree from the document.
-  bool foreign = false;
-  for (auto* node : dirtyNodes) {
-    if (node != nullptr && (document == nullptr || !document->ownsNode(node))) {
-      foreign = true;
-      break;
-    }
-  }
-  if (foreign) {
+  if (HasForeignDirtyNode(document.get(), dirtyNodes)) {
     buildRuntimeTree(false);
     return;
   }
@@ -1193,40 +1233,16 @@ void PAGScene::onNodesChanged(const std::vector<Node*>& dirtyNodes,
   // PAGXDocument::width/height are reflected in the root runtime layer. Must be checked AFTER
   // the foreign-node path above so a Document node from an external document does not bypass
   // the foreign rebuild branch.
-  for (auto* node : dirtyNodes) {
-    if (node != nullptr && node->nodeType() == NodeType::Document) {
-      buildRuntimeTree(false);
-      return;
-    }
+  if (HasDocumentDirtyNode(dirtyNodes)) {
+    buildRuntimeTree(false);
+    return;
   }
-  // Channel and AnimationObject edits only change animation data or references. They cannot alter
-  // layer runtime objects or layout, so skip the runtime-tree refresh and timeline reset; only
-  // invalidate resolved timeline targets so the next apply re-resolves. The playback clocks and
-  // pause state stay as they are.
-  bool timelineDataOnly = !dirtyNodes.empty();
-  for (auto* node : dirtyNodes) {
-    if (node == nullptr) {
-      continue;
-    }
-    auto type = node->nodeType();
-    if (type != NodeType::Channel && type != NodeType::AnimationObject) {
-      timelineDataOnly = false;
-      break;
-    }
-  }
-  if (!timelineDataOnly && _rootComposition != nullptr) {
-    // The root composition has no source Composition node (it represents the document body), so the
-    // ancestor path begins empty. refreshNodes pushes each child composition's source as it
-    // descends.
-    std::unordered_set<const Node*> dirtySet(dirtyNodes.begin(), dirtyNodes.end());
-    std::unordered_set<const Composition*> visited = {};
-    _rootComposition->refreshNodes(dirtyNodes, dirtySet, visited);
-    // refreshNodes may have replaced a binding's textHolders (RefreshLayerInPlace moves a fresh
-    // binding in and back out, rebuilding its holder vector), and syncChildren /
-    // refreshPlainContainerChildren can add or remove child compositions. Re-collect the flat list
-    // from the current tree so flushTextHolders / hasContentChanged stay consistent with the
-    // binding state.
-    collectTextHolders();
+  // Channel and AnimationObject edits only change animation data or references, so they skip the
+  // runtime-tree refresh and timeline reset; an empty batch also takes this path and returns after
+  // declaration validation. Playback clocks and pause state stay as they are.
+  bool timelineDataOnly = IsTimelineDataOnlyBatch(dirtyNodes);
+  if (!timelineDataOnly) {
+    refreshRuntimeTree(dirtyNodes);
   }
   // Declaration validation applies to every semantic notification, even when the collapsed Layer
   // set is empty (for example an Image used only by a ViewModel default has no owning Layer). A
@@ -1237,32 +1253,15 @@ void PAGScene::onNodesChanged(const std::vector<Node*>& dirtyNodes,
   } else {
     resolveOutputTarget();
   }
+  if (dirtyNodes.empty()) {
+    return;
+  }
   // Rebuild the timeline tree only when a node that defines drivers or timeline structure changed.
   // Animation and state-machine nodes add or remove drivers, timelines and cached per-state data,
   // so the whole tree is rebuilt and stale instances are dropped instead of running off dangling
   // pointers.
-  bool timelineStructureDirty = false;
-  for (auto* node : dirtyNodes) {
-    if (node == nullptr) {
-      continue;
-    }
-    auto type = node->nodeType();
-    if (type == NodeType::Animation || type == NodeType::StateMachine ||
-        type == NodeType::StateRegion || type == NodeType::State ||
-        type == NodeType::StateTransition || type == NodeType::TransitionCondition ||
-        type == NodeType::StateMachineInput) {
-      timelineStructureDirty = true;
-      break;
-    }
-  }
-  if (timelineStructureDirty) {
-    // Cached top-level timeline handles outlive this rebuild, so invalidate their resolved targets
-    // before dropping the scene-owned instances.
-    markTimelineTargetsDirty();
-    if (_rootComposition != nullptr) {
-      _rootComposition->resetTimelines();
-    }
-    instantiatedTimelines.clear();
+  if (HasTimelineStructureDirtyNode(dirtyNodes)) {
+    resetTimelinesForStructureChange();
     return;
   }
   // A layer or content edit can add or remove layers, changing binding membership without
@@ -1273,6 +1272,35 @@ void PAGScene::onNodesChanged(const std::vector<Node*>& dirtyNodes,
   if (timelineDataOnly) {
     return;
   }
+  reapplyTimelinesForDirtyNodes(dirtyNodes);
+}
+
+void PAGScene::refreshRuntimeTree(const std::vector<Node*>& dirtyNodes) {
+  if (_rootComposition == nullptr) {
+    return;
+  }
+  // The root composition has no source Composition node (it represents the document body), so the
+  // ancestor path begins empty. refreshNodes pushes each child composition's source as it descends.
+  std::unordered_set<const Node*> dirtySet(dirtyNodes.begin(), dirtyNodes.end());
+  std::unordered_set<const Composition*> visited = {};
+  _rootComposition->refreshNodes(dirtyNodes, dirtySet, visited);
+  // refreshNodes may replace a binding's textHolders and add or remove child compositions, so
+  // re-collect the flat list from the current tree to keep flushTextHolders and hasContentChanged
+  // consistent with the binding state.
+  collectTextHolders();
+}
+
+void PAGScene::resetTimelinesForStructureChange() {
+  // Cached top-level timeline handles outlive this rebuild, so invalidate their resolved targets
+  // before dropping the scene-owned instances.
+  markTimelineTargetsDirty();
+  if (_rootComposition != nullptr) {
+    _rootComposition->resetTimelines();
+  }
+  instantiatedTimelines.clear();
+}
+
+void PAGScene::reapplyTimelinesForDirtyNodes(const std::vector<Node*>& dirtyNodes) {
   if (_rootComposition == nullptr) {
     return;
   }

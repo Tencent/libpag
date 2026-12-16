@@ -20,7 +20,6 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
-#include <cfloat>
 #include <climits>
 #include <cmath>
 #include <cstdlib>
@@ -31,6 +30,7 @@
 #include <vector>
 #include "base/utils/Log.h"
 #include "pagx/PAGXDefaults.h"
+#include "pagx/SpringEasingParser.h"
 #include "pagx/nodes/Animation.h"
 #include "pagx/nodes/AnimationObject.h"
 #include "pagx/nodes/AnimationTimeline.h"
@@ -1718,215 +1718,6 @@ static KeyframeInterpolationType ParseKeyframeInterpolation(const std::string& v
   return KeyframeInterpolationType::Linear;
 }
 
-static bool IsSpringAttributeName(const std::string& name) {
-  return name == "springBounce" || name == "springStiffness" || name == "springDamping" ||
-         name == "springMass" || name == "springModel";
-}
-
-static bool HasSpringAttributes(const DOMNode* node) {
-  for (const auto& attribute : node->attributes) {
-    if (IsSpringAttributeName(attribute.name)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-static SpringEasing MakeRawSpringEasing(const DOMNode* node) {
-  SpringEasing spring = {};
-  spring.preserveRaw = true;
-  for (const auto& attribute : node->attributes) {
-    if (IsSpringAttributeName(attribute.name)) {
-      spring.rawAttributes.emplace_back(attribute.name, attribute.value);
-    }
-  }
-  return spring;
-}
-
-static bool ParseSpringDecimal(const std::string& text, long double* outValue) {
-  size_t begin = 0;
-  size_t end = text.size();
-  while (begin < end && (text[begin] == ' ' || text[begin] == '\t' || text[begin] == '\n' ||
-                         text[begin] == '\r')) {
-    ++begin;
-  }
-  while (end > begin && (text[end - 1] == ' ' || text[end - 1] == '\t' || text[end - 1] == '\n' ||
-                         text[end - 1] == '\r')) {
-    --end;
-  }
-  if (begin == end) {
-    return false;
-  }
-  bool negative = false;
-  size_t pos = begin;
-  if (text[pos] == '+' || text[pos] == '-') {
-    negative = text[pos] == '-';
-    ++pos;
-  }
-  long double mantissa = 0.0L;
-  size_t fractionDigits = 0;
-  bool seenDigit = false;
-  bool seenDot = false;
-  for (; pos < end; ++pos) {
-    const char c = text[pos];
-    if (c >= '0' && c <= '9') {
-      seenDigit = true;
-      mantissa = mantissa * 10.0L + static_cast<long double>(c - '0');
-      if (!std::isfinite(mantissa)) {
-        return false;
-      }
-      if (seenDot) {
-        ++fractionDigits;
-      }
-    } else if (c == '.' && !seenDot) {
-      seenDot = true;
-    } else {
-      return false;
-    }
-  }
-  if (!seenDigit) {
-    return false;
-  }
-  if (mantissa == 0.0L) {
-    *outValue = 0.0L;
-    return true;
-  }
-  long double divisor = 1.0L;
-  for (size_t i = 0; i < fractionDigits; ++i) {
-    divisor *= 10.0L;
-    if (!std::isfinite(divisor)) {
-      return false;
-    }
-  }
-  const long double value = mantissa / divisor;
-  if (!std::isfinite(value)) {
-    return false;
-  }
-  *outValue = negative ? -value : value;
-  return true;
-}
-
-enum class SpringFloatRange { Bounce, Stiffness, Damping, Mass };
-
-static bool IsSpringValueInRange(long double value, SpringFloatRange range) {
-  switch (range) {
-    case SpringFloatRange::Bounce:
-      return value >= static_cast<long double>(MinSpringBounce) &&
-             value <= static_cast<long double>(MaxSpringBounce);
-    case SpringFloatRange::Stiffness:
-    case SpringFloatRange::Mass:
-      return value > 0.0L;
-    case SpringFloatRange::Damping:
-      return value >= 0.0L;
-  }
-  return false;
-}
-
-static const char* SpringRangeErrorMessage(SpringFloatRange range) {
-  switch (range) {
-    case SpringFloatRange::Bounce:
-      return "springBounce must be within [-0.5, 1].";
-    case SpringFloatRange::Stiffness:
-      return "springStiffness must be greater than 0.";
-    case SpringFloatRange::Damping:
-      return "springDamping must be greater than or equal to 0.";
-    case SpringFloatRange::Mass:
-      return "springMass must be greater than 0.";
-  }
-  return "";
-}
-
-static bool ParseSpringFloatAttribute(const DOMNode* node, const char* name, SpringFloatRange range,
-                                      PAGXDocument* doc, float* result) {
-  auto* text = node->findAttribute(name);
-  if (text == nullptr || text->empty()) {
-    ReportError(doc, node,
-                std::string("Spring interpolation requires a '") + name +
-                    "' attribute for this springModel.");
-    return false;
-  }
-  long double value = 0.0L;
-  if (!ParseSpringDecimal(*text, &value)) {
-    ReportError(doc, node,
-                std::string("Invalid value '") + *text + "' for '" + name + "' attribute.");
-    return false;
-  }
-  if (!IsSpringValueInRange(value, range)) {
-    ReportError(doc, node, SpringRangeErrorMessage(range));
-    return false;
-  }
-  if (value < -static_cast<long double>(FLT_MAX) || value > static_cast<long double>(FLT_MAX)) {
-    ReportError(doc, node,
-                std::string("Invalid value '") + *text + "' for '" + name + "' attribute.");
-    return false;
-  }
-  const float narrowed = static_cast<float>(value);
-  if (!std::isfinite(narrowed) ||
-      !IsSpringValueInRange(static_cast<long double>(narrowed), range)) {
-    ReportError(doc, node, SpringRangeErrorMessage(range));
-    return false;
-  }
-  *result = narrowed;
-  return true;
-}
-
-// Reads the spring parameters of one keyframe or transition. Invalid declarations report an
-// error and keep the authored attributes verbatim so exporting does not invent a default curve.
-static SpringEasing ParseSpringEasing(const DOMNode* node, PAGXDocument* doc) {
-  auto* modelText = node->findAttribute("springModel");
-  if (modelText != nullptr && *modelText != "normalized-v1" && *modelText != "physical-v1") {
-    if (modelText->empty()) {
-      ReportError(doc, node, "springModel must not be empty.");
-    } else {
-      ReportError(doc, node, "Unsupported springModel '" + *modelText + "'.");
-    }
-    return MakeRawSpringEasing(node);
-  }
-  SpringEasing spring = {};
-  const bool physical = modelText != nullptr && *modelText == "physical-v1";
-  spring.model = physical ? SpringEasingModel::PhysicalV1 : SpringEasingModel::NormalizedV1;
-  if (!physical) {
-    if (node->findAttribute("springStiffness") != nullptr ||
-        node->findAttribute("springDamping") != nullptr ||
-        node->findAttribute("springMass") != nullptr) {
-      ReportError(doc, node,
-                  "springStiffness, springDamping and springMass require "
-                  "springModel=\"physical-v1\".");
-      return MakeRawSpringEasing(node);
-    }
-    if (!ParseSpringFloatAttribute(node, "springBounce", SpringFloatRange::Bounce, doc,
-                                   &spring.bounce)) {
-      return MakeRawSpringEasing(node);
-    }
-    return spring;
-  }
-  if (node->findAttribute("springBounce") != nullptr) {
-    ReportError(doc, node, "springBounce requires springModel=\"normalized-v1\".");
-    return MakeRawSpringEasing(node);
-  }
-  if (!ParseSpringFloatAttribute(node, "springStiffness", SpringFloatRange::Stiffness, doc,
-                                 &spring.stiffness) ||
-      !ParseSpringFloatAttribute(node, "springDamping", SpringFloatRange::Damping, doc,
-                                 &spring.damping) ||
-      !ParseSpringFloatAttribute(node, "springMass", SpringFloatRange::Mass, doc, &spring.mass)) {
-    return MakeRawSpringEasing(node);
-  }
-  return spring;
-}
-
-static SpringEasing ParseNodeSpringAttributes(const DOMNode* node,
-                                              KeyframeInterpolationType interpolation,
-                                              PAGXDocument* doc) {
-  if (interpolation == KeyframeInterpolationType::Spring) {
-    return ParseSpringEasing(node, doc);
-  }
-  if (HasSpringAttributes(node)) {
-    ReportError(doc, node, "Spring attributes require interpolation=\"spring\".");
-    return MakeRawSpringEasing(node);
-  }
-  return {};
-}
-
 static bool LooksLikeInteger(const std::string& value) {
   if (value.empty()) {
     return false;
@@ -2102,7 +1893,12 @@ static void ParseKeyframes(const DOMNode* channelNode, TypedChannel<T>* channel,
         key.value = ParseTypedValue<T>(GetAttribute(child.get(), "value"), doc, child.get());
         key.interpolation = ParseKeyframeInterpolation(GetAttribute(child.get(), "interpolation"),
                                                        doc, child.get());
-        key.spring = ParseNodeSpringAttributes(child.get(), key.interpolation, doc);
+        auto springResult = ParseSpringAttributes(child.get(), key.interpolation);
+        key.spring = springResult.spring;
+        key.rawSpring = springResult.raw;
+        for (const auto& message : springResult.errors) {
+          ReportError(doc, child.get(), message);
+        }
         auto bezierOut = GetAttribute(child.get(), "bezierOut");
         if (bezierOut.empty()) {
           bezierOut = GetAttribute(child.get(), "bezier-out");
@@ -2358,6 +2154,9 @@ static StateTransition* ParseTransition(const DOMNode* node, PAGXDocument* doc) 
   }
   transition->duration = GetInt64Attribute(node, "duration", 0, doc);
   transition->frameRate = GetFloatAttribute(node, "frameRate", 60.0f, doc);
+  if (transition->frameRate <= 0.0f || !std::isfinite(transition->frameRate)) {
+    ReportError(doc, node, "Transition frameRate must be greater than 0.");
+  }
   auto interp = GetAttribute(node, "interpolation", "linear");
   transition->interpolation = ParseKeyframeInterpolation(interp, doc, node);
   if (transition->interpolation == KeyframeInterpolationType::Bezier) {
@@ -2366,7 +2165,12 @@ static StateTransition* ParseTransition(const DOMNode* node, PAGXDocument* doc) 
     transition->bezierOut = GetPointAttribute(node, bezierOutName, {0.0f, 0.0f}, doc);
     transition->bezierIn = GetPointAttribute(node, bezierInName, {0.0f, 0.0f}, doc);
   }
-  transition->spring = ParseNodeSpringAttributes(node, transition->interpolation, doc);
+  auto springResult = ParseSpringAttributes(node, transition->interpolation);
+  transition->spring = springResult.spring;
+  transition->rawSpring = springResult.raw;
+  for (const auto& message : springResult.errors) {
+    ReportError(doc, node, message);
+  }
   transition->enableEarlyExit = GetBoolAttribute(node, "earlyExit", false, doc);
   transition->pauseOnExit = GetBoolAttribute(node, "pauseOnExit", false, doc);
   auto child = node->firstChild;

@@ -19,6 +19,7 @@
 #include <limits>
 #include <string>
 #include <vector>
+#include "PAGXSpringTestUtils.h"
 #include "pagx/PAGScene.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/PAGXExporter.h"
@@ -595,36 +596,18 @@ PAGX_TEST(PAGXImporterValidationTest, AbsentOutputViewStaysAbsentAfterExport) {
   EXPECT_NE(pagx::PAGScene::Make(reloaded), nullptr);
 }
 
-static std::shared_ptr<pagx::PAGXDocument> ParseSpringKey(const std::string& keyAttributes) {
-  std::string xml =
-      "<pagx width=\"100\" height=\"100\">\n"
-      "  <Layer id=\"box\">\n"
-      "    <Rectangle position=\"50,50\" size=\"80,60\"/>\n"
-      "    <Fill color=\"#00FF00\"/>\n"
-      "  </Layer>\n"
-      "  <Animations>\n"
-      "    <Animation id=\"a\" duration=\"60\" frameRate=\"60\">\n"
-      "      <Object target=\"box\">\n"
-      "        <Channel name=\"alpha\" type=\"float\">\n"
-      "          <Key time=\"0\" value=\"0\" " +
-      keyAttributes +
-      "/>\n"
-      "          <Key time=\"60\" value=\"1\"/>\n"
-      "        </Channel>\n"
-      "      </Object>\n"
-      "    </Animation>\n"
-      "  </Animations>\n"
-      "</pagx>\n";
-  return pagx::PAGXImporter::FromXML(xml);
-}
-
 /**
  * Test case: a spring keyframe omitting springModel uses the documented normalized-v1 default.
  */
 PAGX_TEST(PAGXImporterValidationTest, SpringModelDefaultsToNormalizedV1) {
-  auto doc = ParseSpringKey("interpolation=\"spring\" springBounce=\"0.2\"");
+  auto doc = MakeSpringKey("interpolation=\"spring\" springBounce=\"0.2\"");
   ASSERT_TRUE(doc != nullptr);
   EXPECT_TRUE(doc->errors.empty());
+  const auto* spring = FirstKeySpring(doc);
+  ASSERT_NE(spring, nullptr);
+  EXPECT_EQ(spring->model, pagx::SpringEasingModel::NormalizedV1);
+  EXPECT_FLOAT_EQ(spring->bounce, 0.2f);
+  EXPECT_TRUE(spring->valid);
 }
 
 /**
@@ -632,7 +615,7 @@ PAGX_TEST(PAGXImporterValidationTest, SpringModelDefaultsToNormalizedV1) {
  * silently playing another curve.
  */
 PAGX_TEST(PAGXImporterValidationTest, SpringMissingBounceRejected) {
-  auto doc = ParseSpringKey("interpolation=\"spring\"");
+  auto doc = MakeSpringKey("interpolation=\"spring\"");
   ASSERT_TRUE(doc != nullptr);
   EXPECT_TRUE(HasError(doc, "requires a 'springBounce'"));
 }
@@ -641,7 +624,7 @@ PAGX_TEST(PAGXImporterValidationTest, SpringMissingBounceRejected) {
  * Test case: a springBounce outside the supported range reports an error.
  */
 PAGX_TEST(PAGXImporterValidationTest, SpringOutOfRangeBounceRejected) {
-  auto doc = ParseSpringKey("interpolation=\"spring\" springBounce=\"1.5\"");
+  auto doc = MakeSpringKey("interpolation=\"spring\" springBounce=\"1.5\"");
   ASSERT_TRUE(doc != nullptr);
   EXPECT_TRUE(HasError(doc, "springBounce must be within [-0.5, 1]"));
 }
@@ -652,7 +635,7 @@ PAGX_TEST(PAGXImporterValidationTest, SpringOutOfRangeBounceRejected) {
  */
 PAGX_TEST(PAGXImporterValidationTest, SpringUnknownModelRejected) {
   auto doc =
-      ParseSpringKey("interpolation=\"spring\" springBounce=\"0.2\" springModel=\"normalized-v2\"");
+      MakeSpringKey("interpolation=\"spring\" springBounce=\"0.2\" springModel=\"normalized-v2\"");
   ASSERT_TRUE(doc != nullptr);
   EXPECT_TRUE(HasError(doc, "Unsupported springModel"));
 }
@@ -661,7 +644,7 @@ PAGX_TEST(PAGXImporterValidationTest, SpringUnknownModelRejected) {
  * Test case: spring attributes on a non-spring keyframe report an error rather than being dropped.
  */
 PAGX_TEST(PAGXImporterValidationTest, SpringAttributesWithoutSpringRejected) {
-  auto doc = ParseSpringKey("interpolation=\"linear\" springBounce=\"0.2\"");
+  auto doc = MakeSpringKey("interpolation=\"linear\" springBounce=\"0.2\"");
   ASSERT_TRUE(doc != nullptr);
   EXPECT_TRUE(HasError(doc, "require interpolation=\"spring\""));
 }
@@ -671,7 +654,7 @@ PAGX_TEST(PAGXImporterValidationTest, SpringAttributesWithoutSpringRejected) {
  * evaluating with a zero value.
  */
 PAGX_TEST(PAGXImporterValidationTest, PhysicalSpringMissingParameterRejected) {
-  auto doc = ParseSpringKey(
+  auto doc = MakeSpringKey(
       "interpolation=\"spring\" springModel=\"physical-v1\" springStiffness=\"100\" "
       "springDamping=\"10\"");
   ASSERT_TRUE(doc != nullptr);
@@ -682,19 +665,19 @@ PAGX_TEST(PAGXImporterValidationTest, PhysicalSpringMissingParameterRejected) {
  * Test case: non-positive stiffness or mass and negative damping report errors.
  */
 PAGX_TEST(PAGXImporterValidationTest, PhysicalSpringInvalidValuesRejected) {
-  auto stiffness = ParseSpringKey(
+  auto stiffness = MakeSpringKey(
       "interpolation=\"spring\" springModel=\"physical-v1\" springStiffness=\"0\" "
       "springDamping=\"10\" springMass=\"1\"");
   ASSERT_TRUE(stiffness != nullptr);
   EXPECT_TRUE(HasError(stiffness, "springStiffness must be greater than 0"));
 
-  auto damping = ParseSpringKey(
+  auto damping = MakeSpringKey(
       "interpolation=\"spring\" springModel=\"physical-v1\" springStiffness=\"100\" "
       "springDamping=\"-1\" springMass=\"1\"");
   ASSERT_TRUE(damping != nullptr);
   EXPECT_TRUE(HasError(damping, "springDamping must be greater than or equal to 0"));
 
-  auto mass = ParseSpringKey(
+  auto mass = MakeSpringKey(
       "interpolation=\"spring\" springModel=\"physical-v1\" springStiffness=\"100\" "
       "springDamping=\"10\" springMass=\"0\"");
   ASSERT_TRUE(mass != nullptr);
@@ -705,7 +688,7 @@ PAGX_TEST(PAGXImporterValidationTest, PhysicalSpringInvalidValuesRejected) {
  * Test case: mixing normalized and physical spring attributes in one keyframe reports an error.
  */
 PAGX_TEST(PAGXImporterValidationTest, PhysicalSpringRejectsBounce) {
-  auto doc = ParseSpringKey(
+  auto doc = MakeSpringKey(
       "interpolation=\"spring\" springModel=\"physical-v1\" springBounce=\"0.2\" "
       "springStiffness=\"100\" springDamping=\"10\" springMass=\"1\"");
   ASSERT_TRUE(doc != nullptr);
@@ -717,9 +700,28 @@ PAGX_TEST(PAGXImporterValidationTest, PhysicalSpringRejectsBounce) {
  */
 PAGX_TEST(PAGXImporterValidationTest, NormalizedSpringRejectsPhysicalAttributes) {
   auto doc =
-      ParseSpringKey("interpolation=\"spring\" springBounce=\"0.2\" springStiffness=\"100\"");
+      MakeSpringKey("interpolation=\"spring\" springBounce=\"0.2\" springStiffness=\"100\"");
   ASSERT_TRUE(doc != nullptr);
   EXPECT_TRUE(HasError(doc, "require springModel=\"physical-v1\""));
+}
+
+/**
+ * Test case: a transition frame rate must be positive; zero and negative values are rejected.
+ */
+PAGX_TEST(PAGXImporterValidationTest, TransitionFrameRateMustBePositive) {
+  const char* rates[] = {"0", "-30"};
+  for (const auto* rate : rates) {
+    auto doc = pagx::PAGXImporter::FromXML(
+        MakeSpringTransitionDocument(std::string("frameRate=\"") + rate + "\""));
+    ASSERT_NE(doc, nullptr) << rate;
+    EXPECT_TRUE(HasSpringError(doc, "Transition frameRate must be greater than 0.")) << rate;
+  }
+  auto valid = pagx::PAGXImporter::FromXML(MakeSpringTransitionDocument("frameRate=\"60\""));
+  ASSERT_NE(valid, nullptr);
+  EXPECT_TRUE(valid->errors.empty());
+  const auto* transition = FirstStateTransition(valid);
+  ASSERT_NE(transition, nullptr);
+  EXPECT_FLOAT_EQ(transition->frameRate, 60.0f);
 }
 
 }  // namespace pag

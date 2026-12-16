@@ -118,23 +118,25 @@ void ApplyTransformPrecedence(bool poseComponentInObject, bool matrixFromEarlier
   }
 }
 
+// Accumulated timing data per rule group. Kept as separate extraction structures until binding
+// finishes, then moved into the bundle's property-group fields.
+struct ChannelTimingGroups {
+  ChannelTimingExtraction main = {};
+  ChannelTimingExtraction stepped = {};
+  ChannelTimingExtraction opacity = {};
+  ChannelTimingExtraction transform = {};
+};
+
 void AccumulateChannelTiming(const DomTargetBundle& bundle, const Channel* ch,
-                             TargetChannelRole role, BundleChannelSet& out) {
-  // Throwaway sinks for the extractions that do not feed a pinned hold.
-  std::set<Frame> unusedPins = {};
-  std::unordered_map<Frame, std::set<Frame>> unusedHoldEnds = {};
-  std::unordered_map<Frame, Frame> unusedSegmentEnds = {};
-  std::unordered_map<Frame, SpringSegmentRange> unusedSpringSegments = {};
+                             TargetChannelRole role, BundleChannelSet& out,
+                             ChannelTimingGroups& timing) {
   if (bundle.composedGlyph) {
-    std::set<Frame> times;
-    std::unordered_map<Frame, SegmentEasing> easings;
-    std::set<Frame> mixed;
-    ExtractChannelTimesAndEasing(ch, times, easings, mixed, unusedPins, unusedHoldEnds,
-                                 unusedSegmentEnds, unusedSpringSegments);
-    for (auto time = times.begin(); time != times.end(); ++time) {
+    ChannelTimingExtraction extracted = {};
+    ExtractChannelTimesAndEasing(ch, extracted);
+    for (auto time = extracted.times.begin(); time != extracted.times.end(); ++time) {
       auto next = std::next(time);
-      auto easing = easings.find(*time);
-      if (next != times.end() && easing != easings.end() &&
+      auto easing = extracted.easings.find(*time);
+      if (next != extracted.times.end() && easing != extracted.easings.end() &&
           easing->second.type == KeyframeInterpolationType::Hold) {
         out.holdEnds.insert(*next);
       }
@@ -144,42 +146,36 @@ void AccumulateChannelTiming(const DomTargetBundle& bundle, const Channel* ch,
     // The point count decides how many vertices the outline has, which CSS cannot interpolate;
     // the crossing stops and the floored `d` already express its jump. Letting its `hold` keys
     // into the bundle's shared easings made every linear channel beside it step as well
-    // (a star froze in 4-frame jumps that way). Only its times are needed.
-    std::set<Frame> countTimes = {};
-    std::unordered_map<Frame, SegmentEasing> ignoredEasings = {};
-    std::set<Frame> ignoredMixed = {};
-    ExtractChannelTimesAndEasing(ch, countTimes, ignoredEasings, ignoredMixed, unusedPins,
-                                 unusedHoldEnds, unusedSegmentEnds, unusedSpringSegments);
-    out.keyTimes.insert(countTimes.begin(), countTimes.end());
+    // (a star froze in 4-frame jumps that way). Its spring segments and their sample times are
+    // still kept so the outline can follow spring overshoot.
+    ChannelTimingExtraction extracted = {};
+    ExtractChannelTimesAndEasing(ch, extracted);
+    timing.main.times.insert(extracted.times.begin(), extracted.times.end());
+    for (const auto& entry : extracted.springSegments) {
+      timing.main.mixed.insert(entry.first);
+      MergeSpringSegmentRange(timing.main.springSegments, entry.first, entry.second);
+    }
     return;
   }
-  ExtractChannelTimesAndEasing(ch, out.keyTimes, out.stopEasings, out.mixedEasingTimes,
-                               out.holdPinTimes, out.holdEndsByStart, out.easingSegmentEnds,
-                               out.springSegments);
+  ExtractChannelTimesAndEasing(ch, timing.main);
   // Opacity and visibility are their own property group: they can ride their own animation
   // without colliding with the transform/paint group.
   bool stepped =
       role == TargetChannelRole::TextFauxBold || role == TargetChannelRole::LayerVisibility;
   bool opacityGroup = !stepped && role == TargetChannelRole::Opacity;
   if (stepped) {
-    ExtractChannelTimesAndEasing(ch, out.steppedGroupTimes, out.steppedGroupEasings,
-                                 out.steppedGroupMixed, unusedPins, out.holdEndsByStart,
-                                 out.steppedGroupEasingEnds, out.steppedGroupSpringSegments);
+    ExtractChannelTimesAndEasing(ch, timing.stepped);
+  } else if (opacityGroup) {
+    ExtractChannelTimesAndEasing(ch, timing.opacity);
   } else {
-    ExtractChannelTimesAndEasing(
-        ch, opacityGroup ? out.opacityGroupTimes : out.transformGroupTimes,
-        opacityGroup ? out.opacityGroupEasings : out.transformGroupEasings,
-        opacityGroup ? out.opacityGroupMixed : out.transformGroupMixed,
-        opacityGroup ? unusedPins : out.transformGroupHoldPinTimes, out.holdEndsByStart,
-        opacityGroup ? out.opacityGroupEasingEnds : out.transformGroupEasingEnds,
-        opacityGroup ? out.opacityGroupSpringSegments : out.transformGroupSpringSegments);
+    ExtractChannelTimesAndEasing(ch, timing.transform);
   }
 }
 
 void BindObjectChannels(PAGXDocument& doc, const DomTargetBundle& bundle,
                         const std::unordered_map<const SolidColor*, const Node*>& solidToPainter,
                         const std::unordered_set<const Channel*>& matrixCovered,
-                        BundleChannelSet& out) {
+                        BundleChannelSet& out, ChannelTimingGroups& timing) {
   for (auto* obj : bundle.objects) {
     Node* objTarget = ResolveTargetNode(doc, obj->target);
     if (objTarget == nullptr) {
@@ -205,7 +201,7 @@ void BindObjectChannels(PAGXDocument& doc, const DomTargetBundle& bundle,
         } else if (IsPoseComponentRole(role)) {
           poseComponentInObject = true;
         }
-        AccumulateChannelTiming(bundle, ch, role, out);
+        AccumulateChannelTiming(bundle, ch, role, out, timing);
       }
     }
     ApplyTransformPrecedence(poseComponentInObject, matrixFromEarlierObject, matrixInObject, out);
@@ -224,6 +220,49 @@ void DetectTimingGroupConflicts(BundleChannelSet& out) {
                         (!out.opacityGroupTimes.empty() || !out.transformGroupTimes.empty());
 }
 
+bool IsValidSpringSegment(const Keyframe<float>& key) {
+  return key.interpolation == KeyframeInterpolationType::Spring && key.spring.valid;
+}
+
+// A spring point count can cross the same integer several times (overshoot and rebound), so the
+// monotone bisection of ValueCrossingFrames cannot see those crossings. Sample the spring range
+// frame by frame, including a trailing physical spring tail, and add the jump stops wherever the
+// floored point count changes.
+void AddSpringPointCountCrossings(BundleChannelSet& out, Frame samplingLimit) {
+  if (out.starPointCountCh == nullptr ||
+      out.starPointCountCh->valueType() != ChannelValueType::Float) {
+    return;
+  }
+  ChannelTimingExtraction extracted = {};
+  ExtractChannelTimesAndEasing(out.starPointCountCh, extracted);
+  if (extracted.springSegments.empty()) {
+    return;
+  }
+  const auto& keys = static_cast<const TypedChannel<float>*>(out.starPointCountCh)->keyframes;
+  const float fallback = keys.empty() ? 0.0f : keys.front().value;
+  constexpr Frame CROSSING_EPSILON = 1;
+  for (const auto& entry : extracted.springSegments) {
+    const SpringSegmentRange& range = entry.second;
+    const Frame rangeEnd = range.extendToWindowEnd ? samplingLimit : range.end;
+    const Frame start = std::max<Frame>(entry.first, 0);
+    const Frame end = std::min(rangeEnd, samplingLimit);
+    if (end <= start) {
+      continue;
+    }
+    float previous = EvalFloatChannel(out, out.starPointCountCh, start, fallback);
+    for (Frame t = start + 1; t <= end; ++t) {
+      const float current = EvalFloatChannel(out, out.starPointCountCh, t, fallback);
+      if (std::floor(current) != std::floor(previous)) {
+        const Frame before = std::clamp(t - CROSSING_EPSILON, Frame(0), samplingLimit);
+        const Frame after = std::clamp(t + CROSSING_EPSILON, Frame(0), samplingLimit);
+        AddBoundedSample(out.keyTimes, before, samplingLimit);
+        AddBoundedSample(out.keyTimes, after, samplingLimit);
+      }
+      previous = current;
+    }
+  }
+}
+
 void PlanGeometryEvents(BundleChannelSet& out, Frame samplingLimit) {
   if (out.starPointCountCh != nullptr &&
       out.starPointCountCh->valueType() == ChannelValueType::Float) {
@@ -237,14 +276,18 @@ void PlanGeometryEvents(BundleChannelSet& out, Frame samplingLimit) {
       // segment: hold the previous count until the frame before the final key.
       out.keyTimes.insert(keys.back().time - CROSSING_EPSILON);
     }
+    AddSpringPointCountCrossings(out, samplingLimit);
     for (size_t k = 0; k + 1 < keys.size(); ++k) {
       double v0 = keys[k].value;
       double v1 = keys[k + 1].value;
       if (v1 == v0) {
         continue;
       }
-      for (Frame crossing : ValueCrossingFrames(out.starPointCountCh, v0, v1, keys[k].time,
-                                                keys[k + 1].time, samplingLimit, out.frameRate)) {
+      if (IsValidSpringSegment(keys[k])) {
+        continue;
+      }
+      for (Frame crossing : ValueCrossingFrames(out, out.starPointCountCh, v0, v1, keys[k].time,
+                                                keys[k + 1].time, samplingLimit)) {
         // Hold the old point count up to the crossing, then switch: CSS would otherwise morph the
         // two outlines into each other across the whole interval.
         AddBoundedSample(out.keyTimes, crossing - CROSSING_EPSILON, samplingLimit);
@@ -436,8 +479,8 @@ void PlanRepeaterCopiesCrossings(BundleChannelSet& out, Frame samplingLimit) {
     // A key that lands exactly on an integer starts a new copy count immediately after it, so the
     // frame right after the key already shows the shifted layout.
     AddBoundedSample(out.keyTimes, keys[k].time + CROSSING_EPSILON, samplingLimit);
-    for (Frame crossing : ValueCrossingFrames(out.repeaterCopiesCh, v0, v1, keys[k].time,
-                                              keys[k + 1].time, samplingLimit, out.frameRate)) {
+    for (Frame crossing : ValueCrossingFrames(out, out.repeaterCopiesCh, v0, v1, keys[k].time,
+                                              keys[k + 1].time, samplingLimit)) {
       AddBoundedSample(out.keyTimes, crossing, samplingLimit);
       AddBoundedSample(out.keyTimes, crossing + CROSSING_EPSILON, samplingLimit);
     }
@@ -511,14 +554,40 @@ BundleChannelSet CollectBundleChannels(
     PAGXDocument& doc, const DomTargetBundle& bundle,
     const std::unordered_map<const SolidColor*, const Node*>& solidToPainter,
     const std::unordered_map<const Path*, Layer*>& maskPathToLayer, Frame samplingLimit,
-    float frameRate,
+    float frameRate, bool suppressTrailingSpringTailAtEnd,
     const std::unordered_map<const AnimationObject*, const Animation*>& objectOwner) {
   BundleChannelSet result = {};
   result.frameRate = frameRate;
+  result.suppressTrailingSpringTailAtEnd = suppressTrailingSpringTailAtEnd;
+  result.trailingSpringTailWindowEnd = samplingLimit;
   // Channels a matrix covers inside their own animation never reach the bundle.
   std::unordered_set<const Channel*> matrixCovered = {};
   CollectMatrixCoveredChannels(bundle, objectOwner, matrixCovered);
-  BindObjectChannels(doc, bundle, solidToPainter, matrixCovered, result);
+  ChannelTimingGroups timing = {};
+  BindObjectChannels(doc, bundle, solidToPainter, matrixCovered, result, timing);
+  result.keyTimes = std::move(timing.main.times);
+  result.stopEasings = std::move(timing.main.easings);
+  result.mixedEasingTimes = std::move(timing.main.mixed);
+  result.holdPinTimes = std::move(timing.main.holdPins);
+  result.holdEndsByStart = std::move(timing.main.holdEndsByStart);
+  result.easingSegmentEnds = std::move(timing.main.segmentEnds);
+  result.springSegments = std::move(timing.main.springSegments);
+  result.steppedGroupTimes = std::move(timing.stepped.times);
+  result.steppedGroupEasings = std::move(timing.stepped.easings);
+  result.steppedGroupMixed = std::move(timing.stepped.mixed);
+  result.steppedGroupEasingEnds = std::move(timing.stepped.segmentEnds);
+  result.steppedGroupSpringSegments = std::move(timing.stepped.springSegments);
+  result.opacityGroupTimes = std::move(timing.opacity.times);
+  result.opacityGroupEasings = std::move(timing.opacity.easings);
+  result.opacityGroupMixed = std::move(timing.opacity.mixed);
+  result.opacityGroupEasingEnds = std::move(timing.opacity.segmentEnds);
+  result.opacityGroupSpringSegments = std::move(timing.opacity.springSegments);
+  result.transformGroupTimes = std::move(timing.transform.times);
+  result.transformGroupEasings = std::move(timing.transform.easings);
+  result.transformGroupMixed = std::move(timing.transform.mixed);
+  result.transformGroupEasingEnds = std::move(timing.transform.segmentEnds);
+  result.transformGroupSpringSegments = std::move(timing.transform.springSegments);
+  result.transformGroupHoldPinTimes = std::move(timing.transform.holdPins);
   DetectTimingGroupConflicts(result);
   PlanGeometryEvents(result, samplingLimit);
   PlanRepeaterOutput(bundle, samplingLimit, result);

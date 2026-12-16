@@ -20,6 +20,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include "PAGXSpringTestUtils.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/PAGXExporter.h"
 #include "pagx/PAGXImporter.h"
@@ -33,91 +34,6 @@
 #include "utils/TestUtils.h"
 
 namespace pag {
-
-static bool HasSpringError(const std::shared_ptr<pagx::PAGXDocument>& doc,
-                           const std::string& needle) {
-  for (const auto& error : doc->errors) {
-    if (error.find(needle) != std::string::npos) {
-      return true;
-    }
-  }
-  return false;
-}
-
-static std::string MakeSpringKeyDocument(const std::string& keyAttributes) {
-  return "<pagx width=\"100\" height=\"100\">\n"
-         "  <Layer id=\"box\">\n"
-         "    <Rectangle position=\"50,50\" size=\"80,60\"/>\n"
-         "    <Fill color=\"#00FF00\"/>\n"
-         "  </Layer>\n"
-         "  <Animations>\n"
-         "    <Animation id=\"a\" duration=\"60\" frameRate=\"60\">\n"
-         "      <Object target=\"box\">\n"
-         "        <Channel name=\"alpha\" type=\"float\">\n"
-         "          <Key time=\"0\" value=\"0\" " +
-         keyAttributes +
-         "/>\n"
-         "          <Key time=\"60\" value=\"1\"/>\n"
-         "        </Channel>\n"
-         "      </Object>\n"
-         "    </Animation>\n"
-         "  </Animations>\n"
-         "</pagx>\n";
-}
-
-static std::string MakeSpringTransitionDocument(const std::string& transitionAttributes) {
-  return "<pagx width=\"100\" height=\"100\">\n"
-         "  <Animations>\n"
-         "    <StateMachine id=\"sm\">\n"
-         "      <StateRegion name=\"main\" initialState=\"idle\">\n"
-         "        <States>\n"
-         "          <State name=\"idle\"/>\n"
-         "        </States>\n"
-         "        <Transitions>\n"
-         "          <Transition from=\"idle\" to=\"idle\" duration=\"10\" " +
-         transitionAttributes +
-         "/>\n"
-         "        </Transitions>\n"
-         "      </StateRegion>\n"
-         "    </StateMachine>\n"
-         "  </Animations>\n"
-         "</pagx>\n";
-}
-
-static const pagx::SpringEasing* FirstKeySpring(const std::shared_ptr<pagx::PAGXDocument>& doc) {
-  if (doc == nullptr || doc->animations.empty()) {
-    return nullptr;
-  }
-  auto* animation = static_cast<pagx::Animation*>(doc->animations[0]);
-  if (animation == nullptr || animation->objects.empty() || animation->objects[0] == nullptr ||
-      animation->objects[0]->channels.empty()) {
-    return nullptr;
-  }
-  auto* channel = static_cast<pagx::TypedChannel<float>*>(animation->objects[0]->channels[0]);
-  if (channel == nullptr || channel->keyframes.empty()) {
-    return nullptr;
-  }
-  return &channel->keyframes[0].spring;
-}
-
-static const pagx::StateTransition* FirstStateTransition(
-    const std::shared_ptr<pagx::PAGXDocument>& doc) {
-  if (doc == nullptr) {
-    return nullptr;
-  }
-  for (const auto& node : doc->nodes) {
-    if (node == nullptr || node->nodeType() != pagx::NodeType::StateMachine) {
-      continue;
-    }
-    auto* machine = static_cast<pagx::StateMachine*>(node.get());
-    if (machine->regions.empty() || machine->regions[0] == nullptr ||
-        machine->regions[0]->transitions.empty()) {
-      continue;
-    }
-    return machine->regions[0]->transitions[0];
-  }
-  return nullptr;
-}
 
 PAGX_TEST(PAGXSpringFormatRegressionTest, FloatToStringRoundTripsFixedDecimal) {
   const float tiny = 0.0000000016f;
@@ -251,7 +167,7 @@ PAGX_TEST(PAGXSpringFormatRegressionTest, MissingSpringBounceStaysMissingOnExpor
   EXPECT_TRUE(HasSpringError(modelOnlyReloaded, "requires a 'springBounce'"));
 }
 
-PAGX_TEST(PAGXSpringFormatRegressionTest, BezierTransitionSpringAttributesPreserved) {
+PAGX_TEST(PAGXSpringFormatRegressionTest, BezierTransitionSpringAttributesDroppedOnExport) {
   auto doc = pagx::PAGXImporter::FromXML(MakeSpringTransitionDocument(
       "interpolation=\"bezier\" bezierOut=\"0.2,0\" bezierIn=\"0.8,1\" "
       "springBounce=\"0.25\""));
@@ -260,14 +176,25 @@ PAGX_TEST(PAGXSpringFormatRegressionTest, BezierTransitionSpringAttributesPreser
 
   const std::string exported = pagx::PAGXExporter::ToXML(*doc);
   EXPECT_NE(exported.find("interpolation=\"bezier\""), std::string::npos);
-  EXPECT_NE(exported.find("springBounce=\"0.25\""), std::string::npos);
+  EXPECT_NE(exported.find("bezierOut="), std::string::npos);
+  EXPECT_NE(exported.find("bezierIn="), std::string::npos);
+  EXPECT_EQ(exported.find("springBounce"), std::string::npos);
+  EXPECT_EQ(exported.find("springModel"), std::string::npos);
 
   auto reloaded = pagx::PAGXImporter::FromXML(exported);
   ASSERT_NE(reloaded, nullptr);
-  EXPECT_TRUE(HasSpringError(reloaded, "require interpolation=\"spring\""));
+  EXPECT_TRUE(reloaded->errors.empty());
+  EXPECT_FALSE(HasSpringError(reloaded, "require interpolation=\"spring\""));
+  const auto* transition = FirstStateTransition(reloaded);
+  ASSERT_NE(transition, nullptr);
+  EXPECT_EQ(transition->interpolation, pagx::KeyframeInterpolationType::Bezier);
+  EXPECT_NEAR(transition->bezierOut.x, 0.2f, 1.0e-6f);
+  EXPECT_NEAR(transition->bezierOut.y, 0.0f, 1.0e-6f);
+  EXPECT_NEAR(transition->bezierIn.x, 0.8f, 1.0e-6f);
+  EXPECT_NEAR(transition->bezierIn.y, 1.0f, 1.0e-6f);
 }
 
-PAGX_TEST(PAGXSpringFormatRegressionTest, NonSpringKeySpringAttributesPreserved) {
+PAGX_TEST(PAGXSpringFormatRegressionTest, NonSpringKeySpringAttributesDroppedOnExport) {
   auto doc = pagx::PAGXImporter::FromXML(
       MakeSpringKeyDocument("interpolation=\"hold\" springBounce=\"0.25\""));
   ASSERT_NE(doc, nullptr);
@@ -275,11 +202,16 @@ PAGX_TEST(PAGXSpringFormatRegressionTest, NonSpringKeySpringAttributesPreserved)
 
   const std::string exported = pagx::PAGXExporter::ToXML(*doc);
   EXPECT_NE(exported.find("interpolation=\"hold\""), std::string::npos);
-  EXPECT_NE(exported.find("springBounce=\"0.25\""), std::string::npos);
+  EXPECT_EQ(exported.find("springBounce"), std::string::npos);
+  EXPECT_EQ(exported.find("springModel"), std::string::npos);
 
   auto reloaded = pagx::PAGXImporter::FromXML(exported);
   ASSERT_NE(reloaded, nullptr);
-  EXPECT_TRUE(HasSpringError(reloaded, "require interpolation=\"spring\""));
+  EXPECT_FALSE(HasSpringError(reloaded, "require interpolation=\"spring\""));
+  auto* channel = FirstFloatChannel(reloaded);
+  ASSERT_NE(channel, nullptr);
+  ASSERT_FALSE(channel->keyframes.empty());
+  EXPECT_EQ(channel->keyframes[0].interpolation, pagx::KeyframeInterpolationType::Hold);
 }
 
 PAGX_TEST(PAGXSpringFormatRegressionTest, SpringAttributesUseStrictDecimalParsing) {
@@ -298,6 +230,61 @@ PAGX_TEST(PAGXSpringFormatRegressionTest, SpringAttributesUseStrictDecimalParsin
   ASSERT_NE(outOfRange, nullptr);
   EXPECT_TRUE(HasSpringError(outOfRange, "springBounce must be within [-0.5, 1]"));
 
+  auto longOutOfRange = pagx::PAGXImporter::FromXML(
+      MakeSpringKeyDocument("interpolation=\"spring\" springBounce=\"1.0000000000000001\""));
+  ASSERT_NE(longOutOfRange, nullptr);
+  EXPECT_TRUE(HasSpringError(longOutOfRange, "springBounce must be within [-0.5, 1]"));
+
+  auto longNegativeOutOfRange = pagx::PAGXImporter::FromXML(MakeSpringKeyDocument(
+      "interpolation=\"spring\" springBounce=\"-0.50000000000000001\""));
+  ASSERT_NE(longNegativeOutOfRange, nullptr);
+  EXPECT_TRUE(
+      HasSpringError(longNegativeOutOfRange, "springBounce must be within [-0.5, 1]"));
+
+  auto longTrailingZeros = pagx::PAGXImporter::FromXML(MakeSpringKeyDocument(
+      "interpolation=\"spring\" springBounce=\"0.500000000000000000000000000000000000000000\""));
+  ASSERT_NE(longTrailingZeros, nullptr);
+  EXPECT_TRUE(longTrailingZeros->errors.empty());
+  const auto* longTrailingSpring = FirstKeySpring(longTrailingZeros);
+  ASSERT_NE(longTrailingSpring, nullptr);
+  EXPECT_FLOAT_EQ(longTrailingSpring->bounce, 0.5f);
+
+  const std::string hugeBounceText(400, '9');
+  auto hugeBounce = pagx::PAGXImporter::FromXML(
+      MakeSpringKeyDocument("interpolation=\"spring\" springBounce=\"" + hugeBounceText + "\""));
+  ASSERT_NE(hugeBounce, nullptr);
+  EXPECT_TRUE(HasSpringError(
+      hugeBounce, "Invalid value '" + hugeBounceText + "' for 'springBounce' attribute."));
+
+  auto overflow = pagx::PAGXImporter::FromXML(MakeSpringKeyDocument(
+      "interpolation=\"spring\" springModel=\"physical-v1\" "
+      "springStiffness=\"999999999999999999999999999999999999999999\" "
+      "springDamping=\"10\" springMass=\"1\""));
+  ASSERT_NE(overflow, nullptr);
+  EXPECT_TRUE(HasSpringError(
+      overflow, "Invalid value '999999999999999999999999999999999999999999' for "
+                "'springStiffness' attribute."));
+
+  const std::string underflowText = "0." + std::string(320, '0') + "1";
+  auto underflow = pagx::PAGXImporter::FromXML(MakeSpringKeyDocument(
+      "interpolation=\"spring\" springModel=\"physical-v1\" springStiffness=\"" + underflowText +
+      "\" springDamping=\"10\" springMass=\"1\""));
+  ASSERT_NE(underflow, nullptr);
+  EXPECT_TRUE(HasSpringError(underflow, "Invalid value '" + underflowText +
+                                            "' for 'springStiffness' attribute."));
+
+  const float subnormal = std::numeric_limits<float>::denorm_min();
+  const std::string subnormalText = pagx::FloatToString(subnormal);
+  EXPECT_EQ(subnormalText.find('e'), std::string::npos);
+  auto validSubnormal = pagx::PAGXImporter::FromXML(MakeSpringKeyDocument(
+      "interpolation=\"spring\" springModel=\"physical-v1\" springStiffness=\"" + subnormalText +
+      "\" springDamping=\"10\" springMass=\"1\""));
+  ASSERT_NE(validSubnormal, nullptr);
+  EXPECT_TRUE(validSubnormal->errors.empty()) << subnormalText;
+  const auto* subnormalSpring = FirstKeySpring(validSubnormal);
+  ASSERT_NE(subnormalSpring, nullptr);
+  EXPECT_FLOAT_EQ(subnormalSpring->stiffness, subnormal);
+
   auto emptyModel = pagx::PAGXImporter::FromXML(
       MakeSpringKeyDocument("interpolation=\"spring\" springBounce=\"0.35\" springModel=\"\""));
   ASSERT_NE(emptyModel, nullptr);
@@ -310,6 +297,7 @@ PAGX_TEST(PAGXSpringFormatRegressionTest, SpringAttributesUseStrictDecimalParsin
   const auto* normalizedSpring = FirstKeySpring(validNormalized);
   ASSERT_NE(normalizedSpring, nullptr);
   EXPECT_FLOAT_EQ(normalizedSpring->bounce, 0.35f);
+  EXPECT_TRUE(normalizedSpring->valid);
 
   auto validPhysical = pagx::PAGXImporter::FromXML(MakeSpringKeyDocument(
       "interpolation=\"spring\" springModel=\"physical-v1\" springStiffness=\"120\" "

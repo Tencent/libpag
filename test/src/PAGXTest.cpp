@@ -7504,56 +7504,6 @@ PAGX_TEST(PAGXTest, KeyframeInterpolationRoundTrip) {
 }
 
 /**
- * Test case: Spring interpolation preserves Bounce and the model through XML round-trip.
- */
-PAGX_TEST(PAGXTest, SpringInterpolationRoundTrip) {
-  auto doc = pagx::PAGXDocument::Make(100, 100);
-  auto layer = doc->makeNode<pagx::Layer>("L");
-  doc->layers.push_back(layer);
-
-  auto animation = doc->makeNode<pagx::Animation>("spring");
-  animation->duration = 60;
-  doc->animations.push_back(animation);
-
-  auto object = doc->makeNode<pagx::AnimationObject>();
-  object->target = "L";
-  animation->objects.push_back(object);
-
-  auto prop = doc->makeNode<pagx::TypedChannel<float>>();
-  prop->name = "alpha";
-
-  pagx::Keyframe<float> first = {};
-  first.time = 0;
-  first.value = 0.0f;
-  first.interpolation = pagx::KeyframeInterpolationType::Spring;
-  first.spring.bounce = 0.35f;
-  prop->keyframes.push_back(first);
-
-  pagx::Keyframe<float> second = {};
-  second.time = 60;
-  second.value = 1.0f;
-  prop->keyframes.push_back(second);
-  object->channels.push_back(prop);
-
-  auto xml = pagx::PAGXExporter::ToXML(*doc);
-  EXPECT_NE(xml.find("interpolation=\"spring\""), std::string::npos);
-  EXPECT_NE(xml.find("springModel=\"normalized-v1\""), std::string::npos);
-
-  auto loaded = pagx::PAGXImporter::FromXML(xml);
-  ASSERT_TRUE(loaded != nullptr);
-  ASSERT_TRUE(loaded->errors.empty());
-  ASSERT_EQ(loaded->animations.size(), 1u);
-  auto* loadedAnimation = static_cast<pagx::Animation*>(loaded->animations[0]);
-  auto* loadedProp =
-      static_cast<pagx::TypedChannel<float>*>(loadedAnimation->objects[0]->channels[0]);
-  ASSERT_EQ(loadedProp->keyframes.size(), 2u);
-  EXPECT_EQ(loadedProp->keyframes[0].interpolation, pagx::KeyframeInterpolationType::Spring);
-  EXPECT_FLOAT_EQ(loadedProp->keyframes[0].spring.bounce, 0.35f);
-  EXPECT_EQ(loadedProp->keyframes[0].spring.model, pagx::SpringEasingModel::NormalizedV1);
-  EXPECT_EQ(loadedProp->keyframes[1].interpolation, pagx::KeyframeInterpolationType::Linear);
-}
-
-/**
  * Test case: Layer.timelines attribute round-trip (comma-separated names).
  */
 PAGX_TEST(PAGXTest, LayerTimelinesRoundTrip) {
@@ -8339,11 +8289,11 @@ PAGX_TEST(PAGXTest, KeyframeLinearFloat) {
   prop->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
   prop->keyframes.push_back({60, 1.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
 
-  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAt(0, 60.0f)), 0.0f);
-  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAt(500'000, 60.0f)), 0.5f);
-  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAt(1'000'000, 60.0f)), 1.0f);
-  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAt(2'000'000, 60.0f)), 1.0f);  // clamp end
-  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAt(-100'000, 60.0f)), 0.0f);   // clamp start
+  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAtTime(0, 60.0f)), 0.0f);
+  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAtTime(500'000, 60.0f)), 0.5f);
+  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAtTime(1'000'000, 60.0f)), 1.0f);
+  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAtTime(2'000'000, 60.0f)), 1.0f);  // clamp end
+  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAtTime(-100'000, 60.0f)), 0.0f);   // clamp start
 }
 
 /**
@@ -8355,10 +8305,10 @@ PAGX_TEST(PAGXTest, KeyframeHoldFloat) {
   prop->keyframes.push_back({0, 0.25f, pagx::KeyframeInterpolationType::Hold, {}, {}});
   prop->keyframes.push_back({60, 0.75f, pagx::KeyframeInterpolationType::Hold, {}, {}});
 
-  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAt(0, 60.0f)), 0.25f);
-  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAt(300'000, 60.0f)), 0.25f);
-  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAt(900'000, 60.0f)), 0.25f);
-  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAt(1'000'000, 60.0f)), 0.75f);
+  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAtTime(0, 60.0f)), 0.25f);
+  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAtTime(300'000, 60.0f)), 0.25f);
+  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAtTime(900'000, 60.0f)), 0.25f);
+  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAtTime(1'000'000, 60.0f)), 0.75f);
 }
 
 /**
@@ -8374,16 +8324,16 @@ PAGX_TEST(PAGXTest, KeyframeBezierFloatStandardEase) {
       {60, 1.0f, pagx::KeyframeInterpolationType::None, {}, pagx::Point{0.58f, 1.0f}});
 
   // Endpoints anchor exactly.
-  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAt(0, 60.0f)), 0.0f);
-  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAt(1'000'000, 60.0f)), 1.0f);
+  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAtTime(0, 60.0f)), 0.0f);
+  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAtTime(1'000'000, 60.0f)), 1.0f);
 
   // Symmetric ease should pass through 0.5 at the temporal midpoint.
-  auto mid = std::get<float>(prop->evaluateAt(500'000, 60.0f));
+  auto mid = std::get<float>(prop->evaluateAtTime(500'000, 60.0f));
   EXPECT_NEAR(mid, 0.5f, 1.0e-3f);
 
   // Monotonic increasing.
-  auto q1 = std::get<float>(prop->evaluateAt(250'000, 60.0f));
-  auto q3 = std::get<float>(prop->evaluateAt(750'000, 60.0f));
+  auto q1 = std::get<float>(prop->evaluateAtTime(250'000, 60.0f));
+  auto q3 = std::get<float>(prop->evaluateAtTime(750'000, 60.0f));
   EXPECT_GT(q1, 0.0f);
   EXPECT_LT(q1, mid);
   EXPECT_GT(q3, mid);
@@ -8401,7 +8351,7 @@ PAGX_TEST(PAGXTest, KeyframeLinearColor) {
   prop->keyframes.push_back({0, red, pagx::KeyframeInterpolationType::Linear, {}, {}});
   prop->keyframes.push_back({60, blue, pagx::KeyframeInterpolationType::Linear, {}, {}});
 
-  auto mid = std::get<pagx::Color>(prop->evaluateAt(500'000, 60.0f));
+  auto mid = std::get<pagx::Color>(prop->evaluateAtTime(500'000, 60.0f));
   EXPECT_FLOAT_EQ(mid.red, 0.5f);
   EXPECT_FLOAT_EQ(mid.green, 0.0f);
   EXPECT_FLOAT_EQ(mid.blue, 0.5f);
@@ -8418,26 +8368,26 @@ PAGX_TEST(PAGXTest, KeyframeDiscreteHold) {
   auto* boolProp = doc->makeNode<pagx::TypedChannel<bool>>();
   boolProp->keyframes.push_back({0, false, pagx::KeyframeInterpolationType::Linear, {}, {}});
   boolProp->keyframes.push_back({60, true, pagx::KeyframeInterpolationType::Linear, {}, {}});
-  EXPECT_FALSE(std::get<bool>(boolProp->evaluateAt(500'000, 60.0f)));
-  EXPECT_TRUE(std::get<bool>(boolProp->evaluateAt(1'000'000, 60.0f)));
+  EXPECT_FALSE(std::get<bool>(boolProp->evaluateAtTime(500'000, 60.0f)));
+  EXPECT_TRUE(std::get<bool>(boolProp->evaluateAtTime(1'000'000, 60.0f)));
 
   auto* intProp = doc->makeNode<pagx::TypedChannel<int>>();
   intProp->keyframes.push_back({0, 1, pagx::KeyframeInterpolationType::Linear, {}, {}});
   intProp->keyframes.push_back({60, 4, pagx::KeyframeInterpolationType::Linear, {}, {}});
-  EXPECT_EQ(std::get<int>(intProp->evaluateAt(500'000, 60.0f)), 1);
-  EXPECT_EQ(std::get<int>(intProp->evaluateAt(1'000'000, 60.0f)), 4);
+  EXPECT_EQ(std::get<int>(intProp->evaluateAtTime(500'000, 60.0f)), 1);
+  EXPECT_EQ(std::get<int>(intProp->evaluateAtTime(1'000'000, 60.0f)), 4);
 
   auto* strProp = doc->makeNode<pagx::TypedChannel<std::string>>();
   strProp->keyframes.push_back(
       {0, std::string("a"), pagx::KeyframeInterpolationType::Linear, {}, {}});
   strProp->keyframes.push_back(
       {60, std::string("b"), pagx::KeyframeInterpolationType::Linear, {}, {}});
-  EXPECT_EQ(std::get<std::string>(strProp->evaluateAt(500'000, 60.0f)), "a");
-  EXPECT_EQ(std::get<std::string>(strProp->evaluateAt(1'000'000, 60.0f)), "b");
+  EXPECT_EQ(std::get<std::string>(strProp->evaluateAtTime(500'000, 60.0f)), "a");
+  EXPECT_EQ(std::get<std::string>(strProp->evaluateAtTime(1'000'000, 60.0f)), "b");
 }
 
 /**
- * Test case: evaluateAt(microseconds, frameRate) is consistent with evaluateAt(frame) at exact
+ * Test case: evaluateAtTime(microseconds, frameRate) is consistent with evaluateAt(frame) at exact
  * keyframe times for Linear interpolation, and continuous in between for the float path.
  */
 PAGX_TEST(PAGXTest, KeyframeMicrosVsFrameAlignment) {
@@ -8447,7 +8397,7 @@ PAGX_TEST(PAGXTest, KeyframeMicrosVsFrameAlignment) {
   prop->keyframes.push_back({60, 1.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
 
   // Frame 30 corresponds to 500_000 microseconds at 60 fps.
-  auto byMicros = std::get<float>(prop->evaluateAt(500'000, 60.0f));
+  auto byMicros = std::get<float>(prop->evaluateAtTime(500'000, 60.0f));
   auto byFrame = std::get<float>(prop->evaluateAt(30));
   EXPECT_NEAR(byMicros, byFrame, 1.0e-6f);
 }
@@ -11706,147 +11656,6 @@ PAGX_TEST(PAGXTest, NotifyChangeKeepsTimelineWhenNoTimelineNodeDirty) {
   tgfxLayer->setAlpha(1.0f);
   timeline->apply(1.0f);
   EXPECT_FLOAT_EQ(tgfxLayer->alpha(), 0.5f);
-}
-
-/**
- * Test case: editing a Channel keeps the existing timeline instance and its playback time. The
- * edited keyframes are re-evaluated at the preserved time on the next apply instead of restarting
- * from frame zero.
- */
-PAGX_TEST(PAGXTest, NotifyChangeKeepsTimelineOnChannelEdit) {
-  auto doc = pagx::PAGXDocument::Make(100, 100);
-  auto layer = doc->makeNode<pagx::Layer>("L");
-  layer->width = 50;
-  layer->height = 50;
-  doc->layers.push_back(layer);
-  auto anim = doc->makeNode<pagx::Animation>("anim");
-  anim->duration = 60;
-  anim->frameRate = 60;
-  doc->animations.push_back(anim);
-  auto* object = doc->makeNode<pagx::AnimationObject>();
-  object->target = "L";
-  anim->objects.push_back(object);
-  auto* alphaChannel = doc->makeNode<pagx::TypedChannel<float>>();
-  alphaChannel->name = "alpha";
-  alphaChannel->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
-  alphaChannel->keyframes.push_back({60, 1.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
-  object->channels.push_back(alphaChannel);
-
-  auto scene = pagx::PAGScene::Make(doc);
-  ASSERT_TRUE(scene != nullptr);
-  auto timeline = std::static_pointer_cast<pagx::PAGAnimation>(scene->getDefaultTimeline());
-  ASSERT_TRUE(timeline != nullptr);
-  auto tgfxLayer = scene->mutableBinding()->get<tgfx::Layer>(layer);
-  ASSERT_TRUE(tgfxLayer != nullptr);
-
-  // Advance to frame 30: the linear ramp writes alpha = 0.5.
-  timeline->advance(500'000);
-  timeline->apply(1.0f);
-  EXPECT_NEAR(tgfxLayer->alpha(), 0.5f, 1.0e-3f);
-  auto timeBeforeEdit = timeline->currentTime();
-
-  // Move both ends so the value at frame 30 differs from the old value and from the start value.
-  alphaChannel->keyframes[0].value = 0.2f;
-  alphaChannel->keyframes[1].value = 0.6f;
-  doc->notifyChange({alphaChannel}, true);
-
-  EXPECT_EQ(scene->getDefaultTimeline().get(), timeline.get());
-  EXPECT_EQ(timeline->currentTime(), timeBeforeEdit);
-
-  // At the preserved frame 30 the edited curve evaluates to 0.2 + (0.6 - 0.2) * 0.5 = 0.4.
-  timeline->apply(1.0f);
-  EXPECT_NEAR(tgfxLayer->alpha(), 0.4f, 1.0e-3f);
-}
-
-/**
- * Test case: removing a Channel keeps the timeline alive with its playback time, and a replacement
- * Channel re-resolves on the next apply so the old channel is no longer driven.
- */
-PAGX_TEST(PAGXTest, NotifyChangeRemovedChannelKeepsTimeline) {
-  auto doc = pagx::PAGXDocument::Make(100, 100);
-  auto layer = doc->makeNode<pagx::Layer>("L");
-  layer->width = 50;
-  layer->height = 50;
-  doc->layers.push_back(layer);
-  auto anim = doc->makeNode<pagx::Animation>("anim");
-  anim->duration = 60;
-  anim->frameRate = 60;
-  doc->animations.push_back(anim);
-  auto* object = doc->makeNode<pagx::AnimationObject>();
-  object->target = "L";
-  anim->objects.push_back(object);
-  auto* alphaChannel = doc->makeNode<pagx::TypedChannel<float>>();
-  alphaChannel->name = "alpha";
-  alphaChannel->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
-  alphaChannel->keyframes.push_back({60, 1.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
-  object->channels.push_back(alphaChannel);
-
-  auto scene = pagx::PAGScene::Make(doc);
-  ASSERT_TRUE(scene != nullptr);
-  auto timeline = std::static_pointer_cast<pagx::PAGAnimation>(scene->getDefaultTimeline());
-  ASSERT_TRUE(timeline != nullptr);
-  auto tgfxLayer = scene->mutableBinding()->get<tgfx::Layer>(layer);
-  ASSERT_TRUE(tgfxLayer != nullptr);
-
-  timeline->advance(500'000);
-  timeline->apply(1.0f);
-  EXPECT_NEAR(tgfxLayer->alpha(), 0.5f, 1.0e-3f);
-  auto timeBeforeEdit = timeline->currentTime();
-
-  object->channels.clear();
-  doc->notifyChange({alphaChannel}, true);
-  EXPECT_EQ(scene->getDefaultTimeline().get(), timeline.get());
-  EXPECT_EQ(timeline->currentTime(), timeBeforeEdit);
-  timeline->apply(1.0f);
-
-  auto* replacement = doc->makeNode<pagx::TypedChannel<float>>();
-  replacement->name = "alpha";
-  replacement->keyframes.push_back({0, 0.2f, pagx::KeyframeInterpolationType::Linear, {}, {}});
-  replacement->keyframes.push_back({60, 0.6f, pagx::KeyframeInterpolationType::Linear, {}, {}});
-  object->channels.push_back(replacement);
-  doc->notifyChange({replacement}, true);
-
-  EXPECT_EQ(scene->getDefaultTimeline().get(), timeline.get());
-  EXPECT_EQ(timeline->currentTime(), timeBeforeEdit);
-  timeline->apply(1.0f);
-  EXPECT_NEAR(tgfxLayer->alpha(), 0.4f, 1.0e-3f);
-}
-
-/**
- * Test case: a Channel edit inside a nested composition keeps that composition's timeline alive, so
- * reapplying at the preserved time uses the edited keyframes instead of restarting at frame zero.
- */
-PAGX_TEST(PAGXTest, NotifyChangeKeepsNestedTimelineOnChannelEdit) {
-  auto doc = pagx::PAGXDocument::Make(100, 100);
-  auto fx = MakeAlphaComposition(doc.get(), "comp", "anim", "child");
-
-  auto slot = doc->makeNode<pagx::Layer>("slot");
-  slot->composition = fx.comp;
-  slot->width = 50;
-  slot->height = 50;
-  auto driver = std::make_unique<pagx::AnimationTimeline>();
-  driver->animationId = fx.animationId;
-  driver->playing = true;
-  slot->timelines.push_back(std::move(driver));
-  doc->layers.push_back(slot);
-
-  auto scene = pagx::PAGScene::Make(doc);
-  ASSERT_TRUE(scene != nullptr);
-  auto& slotTree =
-      *static_cast<pagx::PAGComposition*>(scene->rootComposition()->children[0].get())->binding;
-  auto tgfxChild = slotTree.get<tgfx::Layer>(fx.childLayer);
-  ASSERT_TRUE(tgfxChild != nullptr);
-
-  scene->advanceAndApply(500'000);
-  EXPECT_NEAR(tgfxChild->alpha(), 0.5f, 1.0e-3f);
-
-  fx.alphaChannel->keyframes[0].value = 0.2f;
-  fx.alphaChannel->keyframes[1].value = 0.6f;
-  doc->notifyChange({fx.alphaChannel}, true);
-
-  // No time advance: the edited curve is evaluated at the preserved frame 30.
-  scene->advanceAndApply(0);
-  EXPECT_NEAR(tgfxChild->alpha(), 0.4f, 1.0e-3f);
 }
 
 /**
@@ -15208,168 +15017,6 @@ PAGX_TEST(PAGXTest, StateMachineRoundTrip) {
   ASSERT_EQ(loadedSM->regions[0]->transitions.size(), 1u);
   EXPECT_EQ(loadedSM->regions[0]->transitions[0]->from, "normal");
   EXPECT_EQ(loadedSM->regions[0]->transitions[0]->duration, 10);
-}
-
-/**
- * Test case: physical spring parameters survive XML round-trip.
- */
-PAGX_TEST(PAGXTest, PhysicalSpringInterpolationRoundTrip) {
-  auto doc = pagx::PAGXDocument::Make(100, 100);
-  auto layer = doc->makeNode<pagx::Layer>("L");
-  doc->layers.push_back(layer);
-
-  auto animation = doc->makeNode<pagx::Animation>("spring");
-  animation->duration = 60;
-  doc->animations.push_back(animation);
-
-  auto object = doc->makeNode<pagx::AnimationObject>();
-  object->target = "L";
-  animation->objects.push_back(object);
-
-  auto prop = doc->makeNode<pagx::TypedChannel<float>>();
-  prop->name = "alpha";
-
-  pagx::Keyframe<float> first = {};
-  first.time = 0;
-  first.value = 0.0f;
-  first.interpolation = pagx::KeyframeInterpolationType::Spring;
-  first.spring.model = pagx::SpringEasingModel::PhysicalV1;
-  first.spring.stiffness = 120.0f;
-  first.spring.damping = 18.0f;
-  first.spring.mass = 1.0f;
-  prop->keyframes.push_back(first);
-
-  pagx::Keyframe<float> second = {};
-  second.time = 60;
-  second.value = 1.0f;
-  prop->keyframes.push_back(second);
-  object->channels.push_back(prop);
-
-  auto xml = pagx::PAGXExporter::ToXML(*doc);
-  EXPECT_NE(xml.find("interpolation=\"spring\""), std::string::npos);
-  EXPECT_NE(xml.find("springModel=\"physical-v1\""), std::string::npos);
-  EXPECT_NE(xml.find("springStiffness=\"120\""), std::string::npos);
-  EXPECT_NE(xml.find("springDamping=\"18\""), std::string::npos);
-  EXPECT_NE(xml.find("springMass=\"1\""), std::string::npos);
-  EXPECT_EQ(xml.find("springBounce"), std::string::npos);
-
-  auto loaded = pagx::PAGXImporter::FromXML(xml);
-  ASSERT_TRUE(loaded != nullptr);
-  ASSERT_TRUE(loaded->errors.empty());
-  ASSERT_EQ(loaded->animations.size(), 1u);
-  auto* loadedAnimation = static_cast<pagx::Animation*>(loaded->animations[0]);
-  auto* loadedProp =
-      static_cast<pagx::TypedChannel<float>*>(loadedAnimation->objects[0]->channels[0]);
-  ASSERT_EQ(loadedProp->keyframes.size(), 2u);
-  EXPECT_EQ(loadedProp->keyframes[0].spring.model, pagx::SpringEasingModel::PhysicalV1);
-  EXPECT_FLOAT_EQ(loadedProp->keyframes[0].spring.stiffness, 120.0f);
-  EXPECT_FLOAT_EQ(loadedProp->keyframes[0].spring.damping, 18.0f);
-  EXPECT_FLOAT_EQ(loadedProp->keyframes[0].spring.mass, 1.0f);
-}
-
-/**
- * Test case: a Transition using Spring interpolation preserves its Bounce and model through XML
- * round-trip.
- */
-PAGX_TEST(PAGXTest, StateTransitionSpringRoundTrip) {
-  auto doc = pagx::PAGXDocument::Make(100, 100);
-
-  auto sm = doc->makeNode<pagx::StateMachine>("btnSM");
-  doc->animations.push_back(sm);
-
-  auto region = doc->makeNode<pagx::StateRegion>();
-  region->name = "visual";
-  region->initialState = "normal";
-  sm->regions.push_back(region);
-
-  auto state = doc->makeNode<pagx::AnimationState>();
-  state->name = "normal";
-  region->states.push_back(state);
-
-  auto transition = doc->makeNode<pagx::StateTransition>();
-  transition->from = "normal";
-  transition->to = "normal";
-  transition->duration = 10;
-  transition->interpolation = pagx::KeyframeInterpolationType::Spring;
-  transition->spring.bounce = -0.2f;
-  region->transitions.push_back(transition);
-
-  auto xml = pagx::PAGXExporter::ToXML(*doc);
-  EXPECT_NE(xml.find("interpolation=\"spring\""), std::string::npos);
-
-  auto loaded = pagx::PAGXImporter::FromXML(xml);
-  ASSERT_TRUE(loaded != nullptr);
-  ASSERT_TRUE(loaded->errors.empty());
-
-  pagx::StateMachine* loadedSM = nullptr;
-  for (const auto& node : loaded->nodes) {
-    if (node->nodeType() == pagx::NodeType::StateMachine) {
-      loadedSM = static_cast<pagx::StateMachine*>(node.get());
-      break;
-    }
-  }
-  ASSERT_TRUE(loadedSM != nullptr);
-  ASSERT_EQ(loadedSM->regions.size(), 1u);
-  ASSERT_EQ(loadedSM->regions[0]->transitions.size(), 1u);
-  auto* loadedTransition = loadedSM->regions[0]->transitions[0];
-  EXPECT_EQ(loadedTransition->interpolation, pagx::KeyframeInterpolationType::Spring);
-  EXPECT_FLOAT_EQ(loadedTransition->spring.bounce, -0.2f);
-  EXPECT_EQ(loadedTransition->spring.model, pagx::SpringEasingModel::NormalizedV1);
-}
-
-/**
- * Test case: a Transition using a physical spring preserves its three parameters through XML
- * round-trip.
- */
-PAGX_TEST(PAGXTest, StateTransitionPhysicalSpringRoundTrip) {
-  auto doc = pagx::PAGXDocument::Make(100, 100);
-
-  auto sm = doc->makeNode<pagx::StateMachine>("btnSM");
-  doc->animations.push_back(sm);
-
-  auto region = doc->makeNode<pagx::StateRegion>();
-  region->name = "visual";
-  region->initialState = "normal";
-  sm->regions.push_back(region);
-
-  auto state = doc->makeNode<pagx::AnimationState>();
-  state->name = "normal";
-  region->states.push_back(state);
-
-  auto transition = doc->makeNode<pagx::StateTransition>();
-  transition->from = "normal";
-  transition->to = "normal";
-  transition->duration = 10;
-  transition->interpolation = pagx::KeyframeInterpolationType::Spring;
-  transition->spring.model = pagx::SpringEasingModel::PhysicalV1;
-  transition->spring.stiffness = 120.0f;
-  transition->spring.damping = 18.0f;
-  transition->spring.mass = 1.0f;
-  region->transitions.push_back(transition);
-
-  auto xml = pagx::PAGXExporter::ToXML(*doc);
-  EXPECT_NE(xml.find("springModel=\"physical-v1\""), std::string::npos);
-
-  auto loaded = pagx::PAGXImporter::FromXML(xml);
-  ASSERT_TRUE(loaded != nullptr);
-  ASSERT_TRUE(loaded->errors.empty());
-
-  pagx::StateMachine* loadedSM = nullptr;
-  for (const auto& node : loaded->nodes) {
-    if (node->nodeType() == pagx::NodeType::StateMachine) {
-      loadedSM = static_cast<pagx::StateMachine*>(node.get());
-      break;
-    }
-  }
-  ASSERT_TRUE(loadedSM != nullptr);
-  ASSERT_EQ(loadedSM->regions.size(), 1u);
-  ASSERT_EQ(loadedSM->regions[0]->transitions.size(), 1u);
-  auto* loadedTransition = loadedSM->regions[0]->transitions[0];
-  EXPECT_EQ(loadedTransition->spring.model, pagx::SpringEasingModel::PhysicalV1);
-  EXPECT_FLOAT_EQ(loadedTransition->spring.stiffness, 120.0f);
-  EXPECT_FLOAT_EQ(loadedTransition->spring.damping, 18.0f);
-  EXPECT_FLOAT_EQ(loadedTransition->spring.mass, 1.0f);
-  EXPECT_EQ(loadedTransition->spring.bounce, 0.0f);
 }
 
 PAGX_TEST(PAGXTest, StateMachineTimelineRoundTrip) {
