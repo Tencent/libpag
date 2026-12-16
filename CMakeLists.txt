@@ -476,10 +476,6 @@ list(APPEND PAG_FILES ${COMMON_FILES})
 
 if (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     list(APPEND PAG_COMPILE_OPTIONS -Werror -Wall -Wextra -Weffc++ -pedantic -Werror=return-type -Wno-unused-command-line-argument)
-    if (APPLE)
-        # Newer Apple SDK headers trigger extension warnings that -Werror turns into errors.
-        list(APPEND PAG_COMPILE_OPTIONS -Wno-error)
-    endif ()
 endif ()
 
 if (MSVC)
@@ -977,12 +973,6 @@ else ()
         list(APPEND PAG_STATIC_LIBS $<TARGET_FILE:tgfx>)
         list(APPEND PAG_DEPEND_TARGETS tgfx)
     endif ()
-endif ()
-
-if (APPLE AND TARGET tgfx)
-    # tgfx dropped its Apple -Wno-error suppression; newer Apple SDK headers trigger extension
-    # warnings that -Werror turns into errors on Apple toolchains.
-    target_compile_options(tgfx PRIVATE -Wno-error)
 endif ()
 
 add_vendor_target(pag-vendor STATIC_VENDORS ${PAG_STATIC_VENDORS} SHARED_VENDORS ${PAG_SHARED_VENDORS})
