@@ -82,6 +82,7 @@ static void ExpectDiscreteTrailingSpringReturnsLast(const T& firstValue, const T
   EXPECT_EQ(pagx::EvaluateKeyframeSequence<T>(keyframes, 167.0, false, 60.0f), lastValue);
 }
 
+#ifdef PAG_TEST_ACCESS_PRIVATE
 static float ReadLayerX(const pagx::RuntimeBinding* binding, const pagx::Layer* layer) {
   if (binding == nullptr || layer == nullptr) {
     return std::numeric_limits<float>::quiet_NaN();
@@ -93,6 +94,7 @@ static float ReadLayerX(const pagx::RuntimeBinding* binding, const pagx::Layer* 
   const auto* x = std::get_if<float>(&value);
   return x != nullptr ? *x : std::numeric_limits<float>::quiet_NaN();
 }
+#endif
 
 /**
  * Test case: discrete keyframe values switch to the last keyframe at its boundary and do not
@@ -187,6 +189,7 @@ PAGX_TEST(PAGXSpringRuntimeRegressionTest, ChannelCanSuppressTrailingSpringTail)
  * Test case: a Once animation that reaches its duration returns the last keyframe value instead
  * of the trailing physical spring overshoot, while earlier samples keep the physical response.
  */
+#ifdef PAG_TEST_ACCESS_PRIVATE
 PAGX_TEST(PAGXSpringRuntimeRegressionTest, AnimationOnceEndUsesLastKeyframeValue) {
   auto doc = pagx::PAGXDocument::Make(100, 100);
   auto* layer = doc->makeNode<pagx::Layer>("L");
@@ -247,6 +250,7 @@ PAGX_TEST(PAGXSpringRuntimeRegressionTest, AnimationOnceEndUsesLastKeyframeValue
   EXPECT_FLOAT_EQ(ReadLayerX(binding, layer), 150.0f);
   EXPECT_EQ(timeline->currentTime(), 1'000'000);
 }
+#endif
 
 /**
  * Test case: normalized and physical spring responses and settle durations stay continuous across

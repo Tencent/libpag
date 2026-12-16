@@ -1407,6 +1407,7 @@ PAGX_TEST(PAGXRuntimeTest, SpringEasingColorClampsOvershoot) {
 /**
  * Test case: Spring overshoot on an alpha channel is clamped to [0, 1] at the runtime writer.
  */
+#ifdef PAG_TEST_ACCESS_PRIVATE
 PAGX_TEST(PAGXRuntimeTest, SpringOvershootClampsAlpha) {
   auto doc = pagx::PAGXDocument::Make(100, 100);
   auto* layer = doc->makeNode<pagx::Layer>("L");
@@ -1446,6 +1447,7 @@ PAGX_TEST(PAGXRuntimeTest, SpringOvershootClampsAlpha) {
   timeline->apply();
   EXPECT_FLOAT_EQ(tgfxLayer->alpha(), 1.0f);
 }
+#endif
 
 /**
  * Test case: EvaluateKeyframeSegment handles Hold semantics for discrete value types — bool, int,
